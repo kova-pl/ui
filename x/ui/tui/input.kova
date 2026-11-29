@@ -1,0 +1,596 @@
+//! Streaming ANSI/VT input decoding for the terminal backend.
+
+package x.ui.tui.input
+
+import std.collections.{Vec}
+import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, parse_i64, starts_with}
+
+import x.ui.tui.cell_buffer.{ansi_escape, decode_utf8_prefix, encode_utf8}
+
+pub enum KeyCode {
+    None,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Tab,
+    Enter,
+    Escape,
+    Backspace,
+    Delete,
+    Insert,
+    Function(i32),
+    Character(u32),
+}
+
+pub enum InputEventKind {
+    Key,
+    Text,
+    Paste,
+    MouseDown,
+    MouseUp,
+    MouseMove,
+    Wheel,
+    FocusIn,
+    FocusOut,
+}
+
+pub struct InputEvent {
+    pub kind: InputEventKind = InputEventKind.Key,
+    pub key: KeyCode = KeyCode.None,
+    pub text: String = "",
+    pub shift: bool = false,
+    pub alt: bool = false,
+    pub ctrl: bool = false,
+    pub button: i32 = 0,
+    pub x: i32 = 0,
+    pub y: i32 = 0,
+    pub scroll_x: i32 = 0,
+    pub scroll_y: i32 = 0,
+}
+
+fn key_event(key: KeyCode) -> InputEvent {
+    return InputEvent { kind: InputEventKind.Key, key: key }
+}
+
+fn text_event(text: String, code: u32) -> InputEvent {
+    return InputEvent { kind: InputEventKind.Text, key: KeyCode.Character(code), text: text }
+}
+
+fn paste_start() -> String {
+    return ansi_escape() ++ "[200~"
+}
+
+fn paste_end() -> String {
+    return ansi_escape() ++ "[201~"
+}
+
+fn parse_field(text: String, wanted: i32) -> i32 {
+    let size = byte_len(text)
+    let mut field: i32 = 0
+    let mut start: i32 = 0
+    let mut index: i32 = 0
+    while index as i64 <= size {
+        let at_end = index as i64 == size
+        let separator = if at_end { false } else { byte_at(text, index as i64) == 59 }
+        if at_end || separator {
+            if field == wanted {
+                if start == index {
+                    return 0
+                }
+                let value = parse_i64(byte_slice(
+                    text,
+                    start as i64,
+                    index as i64,
+                )) orelse { return -1 }
+                return if value >= 0 && value <= 2147483647 { value as i32 } else { -1 }
+            }
+            field += 1
+            start = index + 1
+        }
+        index += 1
+    }
+    return -1
+}
+
+fn last_field(text: String) -> i32 {
+    let size = byte_len(text)
+    if size == 0 {
+        return 1
+    }
+    let mut field: i32 = 0
+    let mut index: i64 = 0
+    while index < size {
+        if byte_at(text, index) == 59 {
+            field += 1
+        }
+        index += 1
+    }
+    return parse_field(text, field)
+}
+
+fn modifier_field(text: String) -> String {
+    let size = byte_len(text)
+    let mut index = 0
+    while index < size {
+        if byte_at(text, index) == 59 {
+            return byte_slice(text, index + 1, size)
+        }
+        index += 1
+    }
+    return ""
+}
+
+fn apply_modifiers(event: InputEvent, params: String) -> InputEvent {
+    let modifier = last_field(params)
+    if modifier <= 1 {
+        return event
+    }
+    let mask = modifier - 1
+    return InputEvent {
+        shift: (mask & 1) != 0,
+        alt: (mask & 2) != 0,
+        ctrl: (mask & 4) != 0,
+        ..event,
+    }
+}
+
+fn normalize_paste(text: String) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let size = byte_len(text)
+    let mut index = 0
+    while index < size {
+        let byte = byte_at(text, index)
+        if byte == 13 {
+            if index + 1 < size && byte_at(text, index + 1) == 10 {
+                index += 1
+            }
+            unsafe { keel_buf_push_byte(buffer, 10) }
+        } else if byte == 9 || byte == 10 || (byte >= 32 && byte != 127) {
+            unsafe { keel_buf_push_byte(buffer, byte) }
+        }
+        index += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+fn decoded_text(text: String, offset: i64, code: u32, bytes: i32) -> String {
+    if code == 0xfffd && bytes == 1 {
+        return "�"
+    }
+    return byte_slice(text, offset, offset + bytes as i64)
+}
+
+fn mouse_event(button_bits: i32, x: i32, y: i32, released: bool) -> InputEvent {
+    let event = InputEvent {
+        x: if x > 0 { x - 1 } else { 0 },
+        y: if y > 0 { y - 1 } else { 0 },
+        shift: (button_bits & 4) != 0,
+        alt: (button_bits & 8) != 0,
+        ctrl: (button_bits & 16) != 0,
+    }
+    if (button_bits & 64) != 0 {
+        let direction = button_bits & 3
+        return InputEvent {
+            kind: InputEventKind.Wheel,
+            scroll_x: if direction == 2 { -1 } else if direction == 3 { 1 } else { 0 },
+            scroll_y: if direction == 0 { -1 } else if direction == 1 { 1 } else { 0 },
+            ..event,
+        }
+    }
+    if (button_bits & 32) != 0 {
+        return InputEvent { kind: InputEventKind.MouseMove, button: (button_bits & 3) + 1,..event }
+    }
+    let release = released || (button_bits & 3) == 3
+    let number = button_bits & 3
+    return InputEvent {
+        kind: if release { InputEventKind.MouseUp } else { InputEventKind.MouseDown },
+        button: if number == 3 { 0 } else { number + 1 },
+        ..event,
+    }
+}
+
+pub struct InputParser {
+    pending: String = "",
+    paste: bool = false,
+    skip_lf: bool = false,
+}
+
+impl InputParser {
+    pub fn create() -> InputParser {
+        return InputParser {}
+    }
+
+    // Arm the escape timeout while a key and an incomplete control sequence
+    // share the same prefix. A split Alt+UTF-8 key can only be completed by feed.
+    pub fn escape_pending(self) -> bool {
+        let size = byte_len(self.pending)
+        if self.paste || size == 0 || byte_at(self.pending, 0) != 27 {
+            return false
+        }
+        if size == 1 {
+            return true
+        }
+        let second = byte_at(self.pending, 1)
+        if second == 91 {
+            // ESC [ M begins an X10 mouse report with three payload bytes.
+            return size == 2 || byte_at(self.pending, 2) != 77
+        }
+        return second == 79 || second == 93 || second == 80
+    }
+
+    pub fn in_paste(self) -> bool {
+        return self.paste
+    }
+
+    pub fn pending_len(self) -> i32 {
+        return byte_len(self.pending) as i32
+    }
+
+    fn consume(mut self, bytes: i32) -> void {
+        let size = byte_len(self.pending)
+        if bytes <= 0 {
+            return
+        }
+        if bytes as i64 >= size {
+            self.pending = ""
+            return
+        }
+        self.pending = byte_slice(self.pending, bytes as i64, size)
+    }
+
+    fn process_paste(mut self, events: Vec[InputEvent]) -> bool {
+        let end = paste_end()
+        let found = find_byte_offset(self.pending, end, 0) orelse { return false }
+        let text = byte_slice(self.pending, 0, found)
+        events.push(InputEvent { kind: InputEventKind.Paste, text: normalize_paste(text) })
+        self.paste = false
+        self.consume((found + byte_len(end)) as i32)
+        return true
+    }
+
+    fn process_csi(mut self, events: Vec[InputEvent]) -> bool {
+        let size = byte_len(self.pending)
+        if size < 3 {
+            return false
+        }
+        let mut final_index = 2
+        let mut final = 0
+        while final_index < size {
+            let byte = byte_at(self.pending, final_index)
+            if byte >= 0x40 && byte <= 0x7e {
+                final = byte
+                break
+            }
+            if byte < 0x20 || byte > 0x3f {
+                self.consume(final_index as i32)
+                return true
+            }
+            final_index += 1
+        }
+        if final == 0 {
+            return false
+        }
+        let params = byte_slice(self.pending, 2, final_index)
+        if final == 77 && params == "" {
+            if final_index + 3 >= size {
+                return false
+            }
+            let bits = (byte_at(self.pending, final_index + 1) - 32) as i32
+            let x = (byte_at(self.pending, final_index + 2) - 32) as i32
+            let y = (byte_at(self.pending, final_index + 3) - 32) as i32
+            events.push(mouse_event(bits, x, y, false))
+            self.consume((final_index + 4) as i32)
+            return true
+        }
+        if starts_with(params, "<") {
+            let fields = byte_slice(params, 1, byte_len(params))
+            let button = parse_field(fields, 0)
+            let x = parse_field(fields, 1)
+            let y = parse_field(fields, 2)
+            if (final == 77 || final == 109) && button >= 0 && x > 0 && y > 0 {
+                events.push(mouse_event(button, x, y, final == 109))
+            }
+            self.consume((final_index + 1) as i32)
+            return true
+        }
+        let modifiers = modifier_field(params)
+        match final {
+            65 => events.push(apply_modifiers(key_event(KeyCode.Up), modifiers)),
+            66 => events.push(apply_modifiers(key_event(KeyCode.Down), modifiers)),
+            67 => events.push(apply_modifiers(key_event(KeyCode.Right), modifiers)),
+            68 => events.push(apply_modifiers(key_event(KeyCode.Left), modifiers)),
+            70 => events.push(apply_modifiers(key_event(KeyCode.End), modifiers)),
+            72 => events.push(apply_modifiers(key_event(KeyCode.Home), modifiers)),
+            73 => events.push(InputEvent { kind: InputEventKind.FocusIn }),
+            79 => events.push(InputEvent { kind: InputEventKind.FocusOut }),
+            90 => {
+                let event = apply_modifiers(key_event(KeyCode.Tab), modifiers)
+                events.push(InputEvent { shift: true,..event })
+            },
+            126 => {
+                let code = parse_field(params, 0)
+                let event = match code {
+                    1 | 7 => key_event(KeyCode.Home),
+                    2 => key_event(KeyCode.Insert),
+                    3 => key_event(KeyCode.Delete),
+                    4 | 8 => key_event(KeyCode.End),
+                    5 => key_event(KeyCode.PageUp),
+                    6 => key_event(KeyCode.PageDown),
+                    11 => key_event(KeyCode.Function(1)),
+                    12 => key_event(KeyCode.Function(2)),
+                    13 => key_event(KeyCode.Function(3)),
+                    14 => key_event(KeyCode.Function(4)),
+                    15 => key_event(KeyCode.Function(5)),
+                    17 => key_event(KeyCode.Function(6)),
+                    18 => key_event(KeyCode.Function(7)),
+                    19 => key_event(KeyCode.Function(8)),
+                    20 => key_event(KeyCode.Function(9)),
+                    21 => key_event(KeyCode.Function(10)),
+                    23 => key_event(KeyCode.Function(11)),
+                    24 => key_event(KeyCode.Function(12)),
+                    200 => {
+                        self.paste = true
+                        key_event(KeyCode.None)
+                    },
+                    _ => key_event(KeyCode.None),
+                }
+                if event.key != KeyCode.None {
+                    events.push(apply_modifiers(event, modifiers))
+                }
+            },
+            _ => {},
+        }
+        self.consume((final_index + 1) as i32)
+        return true
+    }
+
+    fn process_ss3(mut self, events: Vec[InputEvent]) -> bool {
+        if byte_len(self.pending) < 3 {
+            return false
+        }
+        let code = byte_at(self.pending, 2)
+        let event = match code {
+            65 => key_event(KeyCode.Up),
+            66 => key_event(KeyCode.Down),
+            67 => key_event(KeyCode.Right),
+            68 => key_event(KeyCode.Left),
+            70 => key_event(KeyCode.End),
+            72 => key_event(KeyCode.Home),
+            80 => key_event(KeyCode.Function(1)),
+            81 => key_event(KeyCode.Function(2)),
+            82 => key_event(KeyCode.Function(3)),
+            83 => key_event(KeyCode.Function(4)),
+            _ => key_event(KeyCode.None),
+        }
+        if event.key != KeyCode.None {
+            events.push(event)
+        }
+        self.consume(3)
+        return true
+    }
+
+    fn process_osc(mut self) -> bool {
+        let size = byte_len(self.pending)
+        let mut index = 2
+        while index < size {
+            let byte = byte_at(self.pending, index)
+            if byte == 7 {
+                self.consume((index + 1) as i32)
+                return true
+            }
+            if byte == 27 && index + 1 < size && byte_at(self.pending, index + 1) == 92 {
+                self.consume((index + 2) as i32)
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+
+    fn process_dcs(mut self) -> bool {
+        let size = byte_len(self.pending)
+        let mut index = 2
+        while index + 1 < size {
+            if byte_at(self.pending, index) == 27 && byte_at(self.pending, index + 1) == 92 {
+                self.consume((index + 2) as i32)
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+
+    fn process_alt(mut self, events: Vec[InputEvent]) -> bool {
+        let size = byte_len(self.pending)
+        if size < 2 {
+            return false
+        }
+        let second = byte_at(self.pending, 1)
+        if second == 27 {
+            events.push(key_event(KeyCode.Escape))
+            self.consume(1)
+            return true
+        }
+        if second < 128 {
+            if second == 9 {
+                events.push(InputEvent { alt: true,..key_event(KeyCode.Tab) })
+            } else if second == 13 || second == 10 {
+                events.push(InputEvent { alt: true,..key_event(KeyCode.Enter) })
+            } else if second >= 32 && second != 127 {
+                events.push(InputEvent {
+                    alt: true,
+                    ..text_event(encode_utf8(second as u32), second as u32),
+                })
+            } else if second >= 1 && second <= 26 {
+                let letter = 96 + second as u32
+                events.push(InputEvent {
+                    kind: InputEventKind.Key, key: KeyCode.Character(letter), alt: true, ctrl: true,
+                })
+            } else {
+                events.push(InputEvent { alt: true,..key_event(KeyCode.None) })
+            }
+            self.consume(2)
+            return true
+        }
+        let scalar = decode_utf8_prefix(self.pending, 1)
+        if scalar.bytes <= 0 {
+            return false
+        }
+        events.push(InputEvent {
+            alt: true,
+            ..text_event(decoded_text(self.pending, 1, scalar.code, scalar.bytes), scalar.code),
+        })
+        self.consume(1 + scalar.bytes)
+        return true
+    }
+
+    fn process_plain(mut self, events: Vec[InputEvent]) -> bool {
+        let byte = byte_at(self.pending, 0)
+        if byte == 9 {
+            events.push(key_event(KeyCode.Tab))
+            self.consume(1)
+            return true
+        }
+        if byte == 13 {
+            self.skip_lf = true
+            self.consume(1)
+            events.push(key_event(KeyCode.Enter))
+            return true
+        }
+        if byte == 10 {
+            events.push(key_event(KeyCode.Enter))
+            self.consume(1)
+            return true
+        }
+        if byte == 127 || byte == 8 {
+            events.push(key_event(KeyCode.Backspace))
+            self.consume(1)
+            return true
+        }
+        if byte == 0 {
+            events.push(InputEvent {
+                kind: InputEventKind.Key,
+                key: KeyCode.Character(32),
+                ctrl: true,
+            })
+            self.consume(1)
+            return true
+        }
+        if byte >= 1 && byte <= 26 {
+            let letter = 96 + byte as u32
+            events.push(InputEvent {
+                kind: InputEventKind.Key,
+                key: KeyCode.Character(letter),
+                ctrl: true,
+            })
+            self.consume(1)
+            return true
+        }
+        if byte > 127 {
+            let scalar = decode_utf8_prefix(self.pending, 0)
+            if scalar.bytes <= 0 {
+                return false
+            }
+            if scalar.code >= 0x80 && scalar.code <= 0x9f {
+                self.consume(scalar.bytes)
+                return true
+            }
+            events.push(text_event(decoded_text(self.pending, 0, scalar.code, scalar.bytes), scalar.code))
+            self.consume(scalar.bytes)
+            return true
+        }
+        events.push(text_event(encode_utf8(byte as u32), byte as u32))
+        self.consume(1)
+        return true
+    }
+
+    fn drain(mut self, events: Vec[InputEvent]) -> void {
+        let mut progressed = true
+        while progressed && byte_len(self.pending) > 0 {
+            progressed = false
+            if self.paste {
+                progressed = self.process_paste(events)
+                continue
+            }
+            let first = byte_at(self.pending, 0)
+            if self.skip_lf {
+                self.skip_lf = false
+                if first == 10 {
+                    self.consume(1)
+                    progressed = true
+                    continue
+                }
+            }
+            if first == 27 {
+                if byte_len(self.pending) < 2 {
+                    return
+                }
+                let second = byte_at(self.pending, 1)
+                if second == 91 {
+                    progressed = self.process_csi(events)
+                } else if second == 79 {
+                    progressed = self.process_ss3(events)
+                } else if second == 93 {
+                    progressed = self.process_osc()
+                } else if second == 80 {
+                    progressed = self.process_dcs()
+                } else {
+                    progressed = self.process_alt(events)
+                }
+            } else {
+                progressed = self.process_plain(events)
+            }
+        }
+    }
+
+    // Byte-stream decoder. Incomplete UTF-8, CSI, OSC and paste sequences stay
+    // pending until another feed completes them.
+    pub fn feed(mut self, bytes: String) -> Vec[InputEvent] {
+        let events = Vec[InputEvent].with_capacity(4)
+        if byte_len(bytes) > 0 {
+            self.pending = self.pending ++ bytes
+        }
+        self.drain(events)
+        return events
+    }
+
+    fn resolve_escape(mut self, events: Vec[InputEvent]) -> void {
+        if byte_len(self.pending) == 1 {
+            events.push(key_event(KeyCode.Escape))
+            self.consume(1)
+        } else {
+            let _ = self.process_alt(events)
+            self.drain(events)
+        }
+    }
+
+    // Call after the short escape timeout. Replayed bytes may begin another
+    // split sequence, which stays pending for the next feed or timeout.
+    pub fn flush_escape(mut self) -> Vec[InputEvent] {
+        let events = Vec[InputEvent].with_capacity(1)
+        if self.escape_pending() {
+            self.resolve_escape(events)
+        }
+        return events
+    }
+
+    // At EOF, resolve ambiguous escape prefixes and discard incomplete UTF-8,
+    // paste payloads and X10 mouse reports.
+    pub fn flush(mut self) -> Vec[InputEvent] {
+        let events = Vec[InputEvent].with_capacity(1)
+        while self.escape_pending() {
+            self.resolve_escape(events)
+        }
+        self.pending = ""
+        self.paste = false
+        self.skip_lf = false
+        return events
+    }
+}
