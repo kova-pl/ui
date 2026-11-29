@@ -166,6 +166,8 @@ struct AgentMount {
     // Attach shortcuts and palette actions to declared semantic actions.
     std::vector<AgentCommandBinding> commands;
     std::optional<VirtualDataSource> virtual_source;
+    // Simulator text actions identify the edited node independently of the preview anchor.
+    NodeId text_target = kNoNode;
 };
 
 struct AgentQuery {

@@ -19,6 +19,11 @@
 
 struct IDCompositionVisual;
 struct IDXGISwapChain1;
+#ifdef _WIN32
+struct ITfContextOwner;
+#endif
+
+namespace kovar::ui { struct TextInputClient; }
 
 namespace kovar::ui_host {
 
@@ -306,6 +311,18 @@ public:
     // Pass nullptr to detach before destroying the editor. An optional
     // ITfContext* is retained for the duration of the binding.
     [[nodiscard]] bool bind_native_editor(NodeId node, void* editor, void* tsf_context = nullptr);
+
+    // Attach a custom Canvas or View to the interactive window's input
+    // context. kNoNode clears human text focus. Pass nullptr to detach.
+    bool bind_text_input(NodeId node, std::shared_ptr<const ui::TextInputClient> client);
+    bool focus_text_input(NodeId node);
+    [[nodiscard]] bool text_input_composing(NodeId node) const;
+#ifdef _WIN32
+    // Returns an AddRef'd TSF geometry sink for the focused custom surface.
+    // A TSF consumer can register it with ITfSource::AdviseSink. The caller
+    // releases its reference on the UI thread.
+    [[nodiscard]] ITfContextOwner* text_input_context_owner(NodeId node) const noexcept;
+#endif
 
     // Install one bridge for this host lifetime. Use the host UI thread for
     // the tools and marshal transport requests to it. With no trusted

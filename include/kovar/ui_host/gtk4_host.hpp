@@ -20,9 +20,12 @@
 
 struct _GtkWidget;
 struct _GtkGLArea;
+struct _GtkIMContext;
 struct _GskRenderNode;
 struct _GdkTexture;
 struct _GDBusConnection;
+
+namespace kovar::ui { struct TextInputClient; }
 
 namespace kovar::ui_host {
 
@@ -328,6 +331,12 @@ public:
     void flush_deferred_text();
     [[nodiscard]] size_t deferred_text_updates() const noexcept;
 
+    // The surface and the GTK widget share the host UI thread. Bind before or
+    // after initialization. Passing nullptr detaches the client.
+    bool bind_text_input(NodeId id, std::shared_ptr<const ui::TextInputClient> client);
+    bool focus_text_input(NodeId id);
+    [[nodiscard]] bool text_input_composing(NodeId id) const;
+
     // Attaches an external frame to a live Canvas (the GpuView mount primitive).
     // The producer must hand off completed, immutable content. Keep each plane
     // FD and pixel span valid through its owner until the host and renderer
@@ -368,6 +377,7 @@ public:
     [[nodiscard]] _GtkWidget* native_window() const noexcept;
     [[nodiscard]] _GtkWidget* native_root() const noexcept;
     [[nodiscard]] _GtkWidget* native_widget(NodeId id) const noexcept;
+    [[nodiscard]] _GtkIMContext* native_input_context(NodeId id) const noexcept;
     [[nodiscard]] ui::Hatch<ui::Gtk4View> hatch(NodeId id = ui::kNoNode);
     // Mount in a Canvas or a node with a native child container. Null detaches and stops
     // the renderer. Texture mode imports DMA-BUF on Linux with GTK 4.14+.

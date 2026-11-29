@@ -6,6 +6,7 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -377,6 +378,207 @@ void check_rgba(CGColorRef color, const std::array<int, 4>& expected) {
     for (size_t i = 0; i < expected.size(); ++i) {
         check(std::abs(components[i] - expected[i] / 255.0) < 0.000001);
     }
+}
+
+void test_custom_text_input() {
+    MacOsNativeHost host;
+    auto sim = std::make_shared<SimWindow>(Viewport{240, 160});
+    const auto root = sim->create_node(kNoNode, {.primitive = View});
+    const auto canvas = sim->create_node(root, {.primitive = Canvas, .style = {.height = 160}});
+    const auto content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 340, 260)];
+    const auto container = [[NSView alloc] initWithFrame:NSMakeRect(29, 41, 240, 160)];
+    [content addSubview:container];
+    const auto window = make_human_window(NSMakeRect(80, 90, 340, 260), content);
+    host.attach_to_view((__bridge void*)container);
+    host.apply(sim->commit());
+
+    std::optional<kovar::ui::Utf16Range> mark;
+    std::optional<kovar::ui::Utf16Range> replacement;
+    kovar::ui::Utf16Range selected{};
+    std::u16string text;
+    float caret_y = 30;
+    unsigned commands = 0;
+    bool detach_on_text_query = false;
+    std::weak_ptr<const TextInputClient> bound_surface;
+    auto surface = std::make_shared<TextInputClient>(TextInputClient{
+        .replace_text = [&](auto range, auto value) { replacement = range; text = value; mark.reset(); },
+        .set_marked_text = [&](auto range, auto value, kovar::ui::Utf16Range local) {
+            replacement = range;
+            text = value;
+            selected = {local.start + 2, local.end + 2};
+            if (value.empty()) mark.reset();
+            else mark = kovar::ui::Utf16Range{2, 2 + static_cast<uint32_t>(value.size())};
+        },
+        .unmark_text = [&] { mark.reset(); },
+        .insert_newline = [&] { commands |= 1; },
+        .delete_backward = [&] { commands |= 2; },
+        .delete_forward = [&] { commands |= 4; },
+        .selection = [&] { return TextSelection{selected.end, selected.start}; },
+        .marked_range = [&] { return mark; },
+        .text_for_range = [&](kovar::ui::Utf16Range range) {
+            if (detach_on_text_query) {
+                check(host.bind_text_input(canvas, nullptr));
+                check(!bound_surface.expired(), "the lookup retains its client during the callback");
+            }
+            return text.substr(range.start - 2, range.end - range.start);
+        },
+        .bounds_for_range = [&](kovar::ui::Utf16Range range) -> std::optional<kovar::ui::Rect> {
+            if (range.start < 2) return {};
+            return kovar::ui::Rect{15, caret_y, 4, 12};
+        },
+        .character_index_at = [&](TextPoint point) -> std::optional<uint32_t> {
+            return std::abs(point.x - 15) < 0.01 && std::abs(point.y - caret_y) < 0.01
+                ? std::optional<uint32_t>{2} : std::nullopt;
+        },
+    });
+    check(host.bind_text_input(canvas, surface) && host.focus_text_input(canvas));
+    id<NSTextInputClient> input = (id<NSTextInputClient>)native(host, canvas);
+    check(window.firstResponder == native(host, canvas) && host.focused_editing_node() == canvas);
+
+    [window orderFront:nil];
+    [window makeKeyWindow];
+    check(bind_input(host, sim));
+    unsigned key_events = 0;
+    bool consume_enter = true;
+    sim->on_input_event(canvas, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        const auto& key = std::get<KeyEvent>(event);
+        check(id == canvas && key.key == Key::Enter && key.code == PhysicalKey::Enter && key.timestamp_ms == 18000);
+        ++key_events;
+        return consume_enter;
+    });
+    const auto enter = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+        timestamp:18 windowNumber:window.windowNumber context:nil characters:@"\r"
+        charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
+    [NSApp sendEvent:enter];
+    check(key_events == 1 && commands == 0, "consumed key should bypass AppKit text commands");
+    consume_enter = false;
+    [NSApp sendEvent:enter];
+    check(key_events == 2 && commands == 1, "unconsumed key should reach AppKit text commands");
+    check(bind_input(host, {}));
+    commands = 0;
+
+    [input setMarkedText:@"nihao" selectedRange:NSMakeRange(2, 3) replacementRange:NSMakeRange(2, 0)];
+    check(text == u"nihao" && replacement == kovar::ui::Utf16Range{2, 2} && host.is_human_editing());
+    [input setMarkedText:[[NSAttributedString alloc] initWithString:@"你𠮷"]
+           selectedRange:NSMakeRange(1, 2) replacementRange:NSMakeRange(NSNotFound, 0)];
+    check(host.has_marked_text() && NSEqualRanges(input.markedRange, NSMakeRange(2, 3)));
+    check(NSEqualRanges(input.selectedRange, NSMakeRange(3, 2)) && !replacement);
+    NSRange actual;
+    check([[input attributedSubstringForProposedRange:NSMakeRange(2, 3) actualRange:&actual].string
+        isEqualToString:@"你𠮷"]);
+    check(NSEqualRanges(actual, NSMakeRange(2, 3)));
+    for (float y : {30.0f, 45.0f}) {
+        caret_y = y;
+        const auto rect = [input firstRectForCharacterRange:NSMakeRange(2, 0) actualRange:&actual];
+        const auto expected = [window convertRectToScreen:
+            [container convertRect:NSMakeRect(15, NSHeight(container.bounds) - y - 12, 4, 12) toView:nil]];
+        check(NSEqualRects(rect, expected) && NSEqualRanges(actual, NSMakeRange(2, 0)));
+        check([input characterIndexForPoint:NSMakePoint(NSMinX(rect), NSMaxY(rect))] == 2);
+    }
+    // Capture the AppKit call without opening a system dictionary window.
+    const auto definition = class_getInstanceMethod(NSView.class,
+        @selector(showDefinitionForAttributedString:atPoint:));
+    __block NSPoint definition_point = NSZeroPoint;
+    __block NSString* definition_text = nil;
+    const auto capture = imp_implementationWithBlock(^(NSView*, NSAttributedString* value, NSPoint point) {
+        definition_text = value.string;
+        definition_point = point;
+    });
+    const auto original = method_setImplementation(definition, capture);
+    const auto shown = host.show_text_definition(canvas, {2, 5});
+    method_setImplementation(definition, original);
+    imp_removeBlock(capture);
+    check(shown && [definition_text isEqualToString:@"你𠮷"]);
+    const auto baseline = NSMakePoint(15, NSHeight(container.bounds) - caret_y - 12);
+    check(NSEqualPoints(definition_point, [native(host, canvas) convertPoint:baseline fromView:container]));
+
+    [input doCommandBySelector:@selector(cancelOperation:)];
+    check(text.empty() && !host.has_marked_text() && !host.is_human_editing());
+    [input setMarkedText:@"你好" selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    [input insertText:@"您好" replacementRange:NSMakeRange(2, 2)];
+    check(text == u"您好" && replacement == kovar::ui::Utf16Range{2, 4} && !host.has_marked_text());
+    [input doCommandBySelector:@selector(insertNewline:)];
+    [input doCommandBySelector:@selector(deleteBackward:)];
+    [input doCommandBySelector:@selector(deleteForward:)];
+    check(commands == 7);
+    bound_surface = surface;
+    surface.reset();
+    detach_on_text_query = true;
+    check(!host.show_text_definition(canvas, {2, 4}));
+    check(bound_surface.expired() && window.firstResponder != native(host, canvas));
+    [window close];
+}
+
+void test_input_rebinding() {
+    MacOsNativeHost host({.width = 100, .height = 80});
+    auto scene = std::make_shared<SimWindow>(Viewport{100, 80});
+    const auto node = scene->create_node(kNoNode, {});
+    (void)scene->commit();
+    unsigned cancels = 0;
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == PointerKind::Cancel)
+            ++cancels;
+        return false;
+    });
+    const auto down = PointerEvent{PointerKind::Down, 10, 10, PointerButton::Primary};
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(scene->has_pointer_capture());
+    check(bind_input(host, scene) && scene->has_pointer_capture());
+    auto replacement = std::make_shared<SimWindow>(Viewport{100, 80});
+    check(bind_input(host, replacement));
+    check(!scene->has_pointer_capture() && cancels == 1);
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(scene->has_pointer_capture());
+    check(bind_input(host, {}));
+    check(!scene->has_pointer_capture() && cancels == 2);
+
+    bool dragging = false;
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        const auto* pointer = std::get_if<PointerEvent>(&event);
+        if (!pointer) return false;
+        if (pointer->kind == PointerKind::Down) {
+            check(bind_input(host, replacement));
+            check(!scene->has_pointer_capture() && cancels == 2);
+            dragging = true;
+        } else if (pointer->kind == PointerKind::Cancel) {
+            check(dragging);
+            dragging = false;
+            ++cancels;
+        }
+        return false;
+    });
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(!dragging && !scene->has_pointer_capture() && cancels == 3);
+}
+
+void test_native_transfer() {
+    MacOsNativeHost host;
+    auto* board = [NSPasteboard pasteboardWithUniqueName];
+    const auto transfer = host_transfer(host, (__bridge void*)board);
+    const TransferData expected{
+        {{{"text/plain", {'a', 'b'}}, {"text/html", {'<', 'p', '>'}},
+          {"application/x-keel-cells", {0, 2, 0}}}},
+        {{{"image/webp", {'R', 'I', 'F', 'F', 0}}, {"image/png", {0x89, 0x50, 0}}}},
+    };
+    check(transfer.write_clipboard(expected));
+    check(board.pasteboardItems.count == 2);
+    check([board.pasteboardItems[0].types containsObject:NSPasteboardTypeHTML]);
+    check([board.pasteboardItems[1].types containsObject:NSPasteboardTypePNG]);
+    transfer.read_clipboard([&](auto data) { check(data == expected); });
+
+    [board clearContents];
+    auto* external = [[NSPasteboardItem alloc] init];
+    check([external setString:@"Grüße" forType:NSPasteboardTypeString]);
+    check([board writeObjects:@[external]]);
+    transfer.read_clipboard([](auto data) {
+        const std::string utf8 = "Grüße";
+        check(data && data->size() == 1 &&
+              data->front().formats.at("text/plain") == TransferBytes(utf8.begin(), utf8.end()));
+    });
+    [board releaseGlobally];
 }
 
 void test_native_paint_order() {
@@ -1867,6 +2069,9 @@ void test_agent_dispatch_generation_recheck() {
 
 int main() {
     @autoreleasepool {
+        test_input_rebinding();
+        test_native_transfer();
+        std::cout << "PASS native multi-MIME clipboard\n";
         test_native_paint_order();
         std::cout << "PASS native CSS paint order\n";
         test_native_mount_and_parity();
@@ -1881,6 +2086,8 @@ int main() {
         std::cout << "PASS non-activating confirmation preserves focus\n";
         test_ime_and_selection_survive_agent_updates();
         std::cout << "PASS IME and selection survive agent updates\n";
+        test_custom_text_input();
+        std::cout << "PASS custom text input protocol\n";
         test_agent_settings_fixture_parity();
         std::cout << "PASS Settings fixture snapshot parity\n";
         test_agent_actions_policies_and_generations();
@@ -1895,6 +2102,6 @@ int main() {
         std::cout << "PASS agent exact closed integer domains\n";
         test_agent_dispatch_generation_recheck();
         std::cout << "PASS agent dispatch generation recheck\n";
-        std::cout << "13/13 macOS native host contracts passed\n";
+        std::cout << "15/15 macOS native host contracts passed\n";
     }
 }

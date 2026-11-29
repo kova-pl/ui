@@ -16,6 +16,29 @@
 #include <variant>
 
 namespace kovar::ui {
+
+bool TextInputClient::complete() const noexcept {
+    return replace_text && set_marked_text && unmark_text && insert_newline &&
+           delete_backward && delete_forward && selection && marked_range &&
+           text_for_range && bounds_for_range && character_index_at;
+}
+
+bool TextInputClient::composing() const {
+    const auto mark = marked_range();
+    return mark && mark->start < mark->end;
+}
+
+std::optional<Rect> TextInputClient::caret_bounds() const {
+    const auto caret = selection().focus;
+    return bounds_for_range({caret, caret});
+}
+
+bool TextInputClient::cancel_composition() const {
+    if (!composing()) return false;
+    set_marked_text(std::nullopt, {}, {});
+    return true;
+}
+
 namespace {
 
 using namespace view_backend;
@@ -68,6 +91,11 @@ template<class T>
 T style_enum(uint32_t tag, T last) {
     require(tag <= static_cast<uint32_t>(last), "invalid HIR style enum");
     return static_cast<T>(tag);
+}
+
+CursorStyle cursor_style(const Literal& value) {
+    require(value.bits <= static_cast<uint64_t>(CursorStyle::NotAllowed), "invalid HIR cursor style");
+    return static_cast<CursorStyle>(value.bits);
 }
 
 void apply_style(Style& s, PropertyId property, const Literal& v) {
@@ -182,6 +210,94 @@ void accessibility_json(std::ostream& out, const SimWindow& window, NodeId id) {
 }
 
 } // namespace
+
+bool transfer_mime_supported(std::string_view mime) noexcept {
+    constexpr std::string_view types[] = {"text/html", "text/plain", "text/tab-separated-values",
+        "image/png", "image/webp", "image/jpeg"};
+    if (std::ranges::find(types, mime) != std::end(types)) return true;
+    constexpr std::string_view prefix = "application/x-keel-";
+    if (mime == kTransferEnvelope || mime.size() <= prefix.size() || mime.size() > 127 ||
+        !mime.starts_with(prefix)) return false;
+    return std::ranges::all_of(mime.substr(prefix.size()), [](char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.';
+    });
+}
+
+namespace {
+constexpr size_t max_transfer_items = 256, max_transfer_formats = 64;
+constexpr uint8_t transfer_magic[] = {'K', 'V', 'T', '1'};
+
+std::optional<size_t> transfer_size(const TransferData& data) {
+    if (data.size() > max_transfer_items) return {};
+    size_t size = 8;
+    for (const auto& item : data) {
+        if (item.formats.empty() || item.formats.size() > max_transfer_formats) return {};
+        size += 4;
+        for (const auto& [mime, bytes] : item.formats) {
+            if (!transfer_mime_supported(mime) || bytes.size() > kMaxTransferBytes) return {};
+            size += 8 + mime.size() + bytes.size();
+            if (size > kMaxTransferBytes) return {};
+        }
+    }
+    return size;
+}
+} // namespace
+
+std::optional<TransferBytes> encode_transfer(const TransferData& data) {
+    const auto size = transfer_size(data);
+    if (!size) return {};
+    TransferBytes out;
+    out.reserve(*size);
+    out.insert(out.end(), std::begin(transfer_magic), std::end(transfer_magic));
+    const auto put = [&](size_t value) {
+        for (unsigned shift = 0; shift < 32; shift += 8)
+            out.push_back(static_cast<uint8_t>(value >> shift));
+    };
+    put(data.size());
+    for (const auto& item : data) {
+        put(item.formats.size());
+        for (const auto& [mime, bytes] : item.formats) {
+            put(mime.size());
+            put(bytes.size());
+            out.insert(out.end(), mime.begin(), mime.end());
+            out.insert(out.end(), bytes.begin(), bytes.end());
+        }
+    }
+    return out;
+}
+
+std::optional<TransferData> decode_transfer(std::span<const uint8_t> bytes) {
+    if (bytes.size() < 8 || bytes.size() > kMaxTransferBytes ||
+        !std::ranges::equal(bytes.first(4), transfer_magic)) return {};
+    bytes = bytes.subspan(4);
+    const auto take_u32 = [&]() -> std::optional<uint32_t> {
+        if (bytes.size() < 4) return {};
+        const uint32_t value = bytes[0] | uint32_t{bytes[1]} << 8 |
+            uint32_t{bytes[2]} << 16 | uint32_t{bytes[3]} << 24;
+        bytes = bytes.subspan(4);
+        return value;
+    };
+    const auto items = take_u32();
+    if (!items || *items > max_transfer_items) return {};
+    TransferData out(*items);
+    for (auto& item : out) {
+        const auto count = take_u32();
+        if (!count || *count == 0 || *count > max_transfer_formats) return {};
+        for (uint32_t index = 0; index < *count; ++index) {
+            const auto mime_length = take_u32();
+            const auto data_length = take_u32();
+            if (!mime_length || !data_length || *mime_length > bytes.size() ||
+                *data_length > bytes.size() - *mime_length) return {};
+            std::string mime(reinterpret_cast<const char*>(bytes.data()), *mime_length);
+            if (!transfer_mime_supported(mime) || item.formats.contains(mime)) return {};
+            bytes = bytes.subspan(*mime_length);
+            item.formats.emplace(std::move(mime), TransferBytes(bytes.begin(), bytes.begin() + *data_length));
+            bytes = bytes.subspan(*data_length);
+        }
+    }
+    if (!bytes.empty()) return {};
+    return out;
+}
 
 struct SimClock::State {
     static constexpr uint64_t max_callbacks_per_drive = 512;
@@ -325,10 +441,26 @@ struct SimWindow::State {
     };
     struct NodeState {
         std::array<std::shared_ptr<EventHandler>, 3> handlers;
+        std::shared_ptr<InputHandler> input_handler;
+        std::optional<CursorStyle> cursor;
         std::vector<std::pair<uint32_t, CallbackImport>> events;
         std::vector<SubscriptionId> subscriptions;
         std::vector<Group> groups;
+        std::shared_ptr<const TextInputClient> text_input;
         bool hir = false;
+    };
+    struct InputCallbacks {
+        NodeId node;
+        std::shared_ptr<InputHandler> handler;
+        std::optional<CallbackImport> import;
+    };
+    struct PendingPointerCancel {
+        PointerEvent event;
+        std::vector<InputCallbacks> route;
+    };
+    struct EndDispatch {
+        bool& active;
+        ~EndDispatch() { active = false; }
     };
     struct Subscription {
         NodeId node;
@@ -338,6 +470,7 @@ struct SimWindow::State {
     struct PlannedGroup;
     struct PlannedNode {
         NodeSpec spec;
+        std::optional<CursorStyle> cursor;
         std::unique_ptr<ShaderView> shader;
         std::vector<Property> properties;
         std::vector<std::pair<uint32_t, CallbackImport>> events;
@@ -356,7 +489,7 @@ struct SimWindow::State {
     };
     struct SignalUpdate {
         SubscriptionId subscription;
-        std::variant<std::string, Style, GroupSyncPlan> value;
+        std::variant<std::string, Style, CursorStyle, GroupSyncPlan> value;
     };
 
     State(Viewport viewport, TextMeasure measure, TextBackend backend, Viewport quantum)
@@ -364,14 +497,30 @@ struct SimWindow::State {
 
     LayoutPipeline layout;
     double frame_ms = 0;
+    FrameTrace last_trace;
+    std::set<NodeId> dirty_cursors;
     bool updating_frame = false;
-    MountBatch finish_frame(std::chrono::steady_clock::time_point start) {
+    MountBatch finish_frame(SimWindow& sim, std::chrono::steady_clock::time_point start) {
+        flush_input_events(sim);
         auto batch = layout.commit();
+        last_trace = layout.trace();
+        last_trace.composite_ops += dirty_cursors.size();
+        dirty_cursors.clear();
         frame_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
         return batch;
     }
     SimClock clock;
+    NodeId text_focus = kNoNode;
+    NodeId input_focus = kNoNode;
+    NodeId notified_input_focus = kNoNode;
+    std::vector<InputCallbacks> pending_blur;
+    NodeId pointer_hover = kNoNode;
+    NodeId drop_hover = kNoNode;
+    std::shared_ptr<TransferData> clipboard;
+    NodeId pointer_capture = kNoNode;
+    PointerButton capture_button = PointerButton::None;
+    std::optional<PendingPointerCancel> pending_pointer_cancel;
     HirHostBindings host;
     std::shared_ptr<AgentBridge> agent;
     uint64_t next_agent_generation = 1;
@@ -398,9 +547,20 @@ struct SimWindow::State {
     std::vector<NodeId> mount_nodes(NodeId parent, NodeId before, std::vector<PlannedNode> plans);
     void subscribe(NodeId id, std::optional<Property> property, size_t group = 0);
     void forget(NodeId id);
+    void clear_capture_if_inactive();
+    void invalidate_input_focus(std::span<const NodeId> subtrees);
     std::optional<GroupSyncPlan> plan_sync_group(const Group& group, const ProposedSignal* proposed = nullptr);
     void apply_sync_group(NodeId parent, size_t index, GroupSyncPlan plan);
     void dispatch(SimWindow& sim, SimEvent event);
+    std::optional<uint32_t> hir_input_event(BuiltinEventId kind) const;
+    InputCallbacks input_callbacks(NodeId id, std::optional<uint32_t> event_id) const;
+    std::vector<InputCallbacks> input_route(NodeId id, BuiltinEventId kind) const;
+    bool dispatch_input(SimWindow& sim, NodeId id, BuiltinEventId kind, const InputEvent& event);
+    void dispatch_input_route(SimWindow& sim, const std::vector<InputCallbacks>& route, const InputEvent& event);
+    void flush_input_events(SimWindow& sim);
+    std::optional<bool> step_text_input(SimWindow& sim, TextInputStep step,
+                                        std::chrono::steady_clock::time_point start);
+    NodeId key_target(const SimWindow& sim, NodeId native_focus) const;
 };
 
 SimWindow::State::Expression SimWindow::State::expression(Unit unit, const std::vector<ExprInstruction>& code) {
@@ -558,8 +718,16 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
         plan.spec.role = a.role;
         plan.spec.name = std::move(a.name);
     }
+    const auto apply = [&](const PropertyWrite& p) {
+        if (p.property_id == PropertyId::Cursor) {
+            check_property(p.property_id, p.dirty_tier, p.value);
+            plan.cursor = cursor_style(p.value);
+        } else {
+            apply_property(plan.spec, p);
+        }
+    };
     if (n.style_idx != kNoIndex) {
-        for (const auto& p : unit->style_constants.at(n.style_idx).props) apply_property(plan.spec, p);
+        for (const auto& p : unit->style_constants.at(n.style_idx).props) apply(p);
     }
     const Literal* shader_source = nullptr;
     const Literal* shader_uniforms = nullptr;
@@ -570,7 +738,7 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
             require(!value, "duplicate shader property");
             value = &p.value;
         } else {
-            apply_property(plan.spec, p);
+            apply(p);
         }
     }
     require(!shader_uniforms || shader_source, "shader uniforms without a source");
@@ -585,18 +753,23 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
     }
     for (const auto& bag : n.platform_bags) {
         if (bag.platform_mask & PLATFORM_SIM) {
-            for (const auto& p : bag.props) apply_property(plan.spec, p);
+            for (const auto& p : bag.props) apply(p);
         }
     }
     for (const auto& rx : n.rx_bindings) {
         auto e = expression(unit, rx.expression);
-        apply_property(plan.spec, {rx.property_id, rx.dirty_tier, evaluate(e, proposed)});
+        apply({rx.property_id, rx.dirty_tier, evaluate(e, proposed)});
         if (!e.dependencies.empty()) plan.properties.push_back({rx.property_id, rx.dirty_tier, std::move(e)});
     }
     LayoutPipeline::validate_style(plan.spec.style);
     for (const auto& event : n.event_bindings) {
         const auto& import = unit->callback_imports.at(event.callback_idx);
-        require(import.role == CallbackRole::EventVoid && bool(host.dispatch_event), "unbound HIR event import");
+        const bool legacy = std::ranges::find(host.event_ids, event.event_id) != host.event_ids.end();
+        const bool rich = !legacy && event.event_id >= static_cast<uint32_t>(BuiltinEventId::Key) &&
+            event.event_id <= static_cast<uint32_t>(BuiltinEventId::TextInput);
+        require(import.role == CallbackRole::EventInput ? rich && bool(host.dispatch_input) :
+                import.role == CallbackRole::EventVoid && bool(host.dispatch_event),
+                "unbound HIR event import");
         plan.events.emplace_back(event.event_id, import);
     }
     for (const auto& child : n.children) {
@@ -638,6 +811,7 @@ std::vector<NodeId> SimWindow::State::mount_nodes(
         roots.push_back(id);
         auto& state = runtime[id];
         state.hir = true;
+        state.cursor = plan.cursor;
         state.events = std::move(plan.events);
         for (auto& property : plan.properties) subscribe(id, std::move(property));
         for (auto& child : plan.groups) {
@@ -655,6 +829,8 @@ void SimWindow::State::forget(NodeId id) {
     for (NodeId child = layout.node(id).first_child; child != kNoNode; child = layout.node(child).next_sibling) {
         forget(child);
     }
+    dirty_cursors.erase(id);
+    if (text_focus == id) text_focus = kNoNode;
     const auto it = runtime.find(id);
     if (it == runtime.end()) return;
     for (auto subscription : it->second.subscriptions) {
@@ -664,6 +840,37 @@ void SimWindow::State::forget(NodeId id) {
         subscriptions.erase(subscription);
     }
     runtime.erase(it);
+}
+
+void SimWindow::State::clear_capture_if_inactive() {
+    if (pointer_capture == kNoNode) return;
+    NodeId id = pointer_capture;
+    if (!layout.contains(id)) {
+        pointer_capture = kNoNode;
+        capture_button = PointerButton::None;
+        return;
+    }
+    for (; id != kNoNode; id = layout.node(id).parent) {
+        if (!layout.node(id).inactive) continue;
+        pointer_capture = kNoNode;
+        capture_button = PointerButton::None;
+        return;
+    }
+}
+
+void SimWindow::State::invalidate_input_focus(std::span<const NodeId> subtrees) {
+    const auto contains = [&](NodeId id) {
+        for (; id != kNoNode; id = layout.node(id).parent) {
+            if (std::ranges::find(subtrees, id) != subtrees.end()) return true;
+        }
+        return false;
+    };
+    if (contains(notified_input_focus)) {
+        // Retain the old bubbling route through deactivation or removal.
+        pending_blur = input_route(notified_input_focus, BuiltinEventId::Focus);
+        notified_input_focus = kNoNode;
+    }
+    if (contains(input_focus)) input_focus = kNoNode;
 }
 
 std::optional<SimWindow::State::GroupSyncPlan> SimWindow::State::plan_sync_group(
@@ -709,6 +916,7 @@ void SimWindow::State::apply_sync_group(NodeId parent, size_t index, GroupSyncPl
 
     // Discard obsolete instances in their previous sibling order.
     for (NodeId id : plan.obsolete) {
+        invalidate_input_focus({&id, 1});
         forget(id);
         layout.remove_node(id);
     }
@@ -729,6 +937,7 @@ void SimWindow::State::apply_sync_group(NodeId parent, size_t index, GroupSyncPl
     }
     group.keys = std::move(plan.keys);
     group.roots = std::move(plan.roots);
+    clear_capture_if_inactive();
 }
 
 void SimWindow::State::dispatch(SimWindow& sim, SimEvent event) {
@@ -746,12 +955,66 @@ void SimWindow::State::dispatch(SimWindow& sim, SimEvent event) {
     }
 
     dispatching = true;
-    struct EndDispatch {
-        bool& active;
-        ~EndDispatch() { active = false; }
-    } finish{dispatching};
+    EndDispatch finish{dispatching};
     if (import) host.dispatch_event(sim, *import, event);
     if (handler && layout.contains(event.node_id)) (*handler)(sim, event);
+}
+
+std::optional<uint32_t> SimWindow::State::hir_input_event(BuiltinEventId kind) const {
+    const auto event_id = static_cast<uint32_t>(kind);
+    if (host.dispatch_input && std::ranges::find(host.event_ids, event_id) == host.event_ids.end())
+        return event_id;
+    return std::nullopt;
+}
+
+SimWindow::State::InputCallbacks SimWindow::State::input_callbacks(
+    NodeId id, std::optional<uint32_t> event_id) const {
+    InputCallbacks callbacks{.node = id};
+    const auto node = runtime.find(id);
+    if (node == runtime.end()) return callbacks;
+    callbacks.handler = node->second.input_handler;
+    if (event_id) {
+        const auto match = std::ranges::find(node->second.events, *event_id,
+                                            &std::pair<uint32_t, CallbackImport>::first);
+        if (match != node->second.events.end() && match->second.role == CallbackRole::EventInput)
+            callbacks.import = match->second;
+    }
+    return callbacks;
+}
+
+std::vector<SimWindow::State::InputCallbacks> SimWindow::State::input_route(NodeId id, BuiltinEventId kind) const {
+    const auto event_id = hir_input_event(kind);
+    std::vector<InputCallbacks> route;
+    for (; id != kNoNode; id = layout.node(id).parent)
+        route.push_back(input_callbacks(id, event_id));
+    return route;
+}
+
+void SimWindow::State::dispatch_input_route(SimWindow& sim, const std::vector<InputCallbacks>& route,
+                                           const InputEvent& event) {
+    dispatching = true;
+    EndDispatch finish{dispatching};
+    for (const auto& [id, handler, import] : route) {
+        if (import && host.dispatch_input(sim, *import, id, event)) return;
+        if (handler && (*handler)(sim, id, event)) return;
+    }
+}
+
+bool SimWindow::State::dispatch_input(SimWindow& sim, NodeId id, BuiltinEventId kind,
+                                      const InputEvent& event) {
+    require(!dispatching && !updating_frame, "nested SimWindow event");
+    if (!sim.is_interactive(id)) return false;
+    dispatching = true;
+    EndDispatch finish{dispatching};
+    const auto event_id = hir_input_event(kind);
+    while (sim.is_interactive(id)) {
+        const auto parent = layout.node(id).parent;
+        const auto callbacks = input_callbacks(id, event_id);
+        if (callbacks.import && host.dispatch_input(sim, *callbacks.import, id, event)) return true;
+        if (callbacks.handler && sim.is_interactive(id) && (*callbacks.handler)(sim, id, event)) return true;
+        id = parent;
+    }
+    return false;
 }
 
 SimWindow::SimWindow(Viewport viewport, TextMeasure measure, TextBackend backend, Viewport quantum)
@@ -785,7 +1048,7 @@ void SimWindow::mount_view_hir(const ViewHirUnit& unit, HirHostBindings host) {
         s.runtime[parent].hir = true;
     }
     (void)s.mount_nodes(parent, kNoNode, std::move(plans));
-    (void)s.finish_frame(start);
+    (void)s.finish_frame(*this, start);
 }
 
 NodeId SimWindow::create_node(NodeId parent, NodeSpec spec, NodeId before) {
@@ -799,19 +1062,40 @@ void SimWindow::refresh_hir_children(NodeId parent, uint32_t slot) {
     const auto& groups = s.runtime.at(parent).groups;
     for (size_t i = 0; i < groups.size(); ++i) {
         if (groups[i].kind == ChildKind::Each && groups[i].slot == slot) {
-            if (auto plan = s.plan_sync_group(groups[i])) s.apply_sync_group(parent, i, std::move(*plan));
+            if (auto plan = s.plan_sync_group(groups[i])) {
+                s.apply_sync_group(parent, i, std::move(*plan));
+                s.flush_input_events(*this);
+            }
             return;
         }
     }
     throw std::invalid_argument("unknown HIR Each slot");
 }
 
+void SimWindow::detach_nodes(std::span<const NodeId> roots) {
+    if (roots.empty()) return;
+    auto& s = *state_;
+    for (const auto id : roots) {
+        const auto parent = s.layout.node(id).parent;
+        const auto it = s.runtime.find(parent);
+        require(it == s.runtime.end() || !it->second.hir, "HIR owns its child order");
+    }
+
+    // Reserve mount operations and snapshot blur before changing either subtree.
+    s.layout.reserve_node_removals(roots.size());
+    s.invalidate_input_focus(roots);
+    for (const auto id : roots) {
+        s.forget(id);
+        s.layout.remove_node(id);
+    }
+    s.clear_capture_if_inactive();
+}
+
+void SimWindow::flush_input_events() { state_->flush_input_events(*this); }
+
 void SimWindow::remove_node(NodeId id) {
-    const auto parent = layout().node(id).parent;
-    const auto it = state_->runtime.find(parent);
-    require(it == state_->runtime.end() || !it->second.hir, "HIR owns its child order");
-    state_->forget(id);
-    state_->layout.remove_node(id);
+    detach_nodes({&id, 1});
+    flush_input_events();
 }
 
 void SimWindow::reorder_children(NodeId parent, std::span<const NodeId> order) {
@@ -835,6 +1119,8 @@ void SimWindow::set_property(NodeId id, PropertyId property, const Literal& valu
     require(schema && schema->codec_id == value.codec_id, "invalid SimWindow property codec");
     if (property == PropertyId::Text) {
         set_text(id, value.text);
+    } else if (property == PropertyId::Cursor) {
+        set_cursor(id, cursor_style(value));
     } else {
         auto style = layout().node(id).style;
         apply_style(style, property, value);
@@ -884,6 +1170,8 @@ void SimWindow::set_signal(SignalId id, Literal value) {
             check_property(p.id, p.tier, result);
             if (p.id == PropertyId::Text) {
                 updates.push_back({subscription, std::move(result.text)});
+            } else if (p.id == PropertyId::Cursor) {
+                updates.push_back({subscription, cursor_style(result)});
             } else {
                 auto& style = styles.try_emplace(binding.node, s.layout.node(binding.node).style).first->second;
                 apply_style(style, p.id, result);
@@ -907,10 +1195,13 @@ void SimWindow::set_signal(SignalId id, Literal value) {
             set_text(binding.node, *text);
         } else if (const auto* style = std::get_if<Style>(&update.value)) {
             set_style(binding.node, *style);
+        } else if (const auto* cursor = std::get_if<CursorStyle>(&update.value)) {
+            set_cursor(binding.node, *cursor);
         } else {
             s.apply_sync_group(binding.node, binding.group, std::move(std::get<State::GroupSyncPlan>(update.value)));
         }
     }
+    s.flush_input_events(*this);
 }
 
 void SimWindow::on(NodeId id, EventKind event, EventHandler handler) {
@@ -920,7 +1211,18 @@ void SimWindow::on(NodeId id, EventKind event, EventHandler handler) {
 }
 
 void SimWindow::set_subtree_inactive(NodeId id, bool inactive) {
+    // Snapshot blur before deactivating the subtree so allocation failure leaves it active.
+    if (inactive) state_->invalidate_input_focus({&id, 1});
     state_->layout.set_subtree_inactive(id, inactive);
+    if (!inactive) return;
+    state_->clear_capture_if_inactive();
+    if (state_->text_focus != kNoNode && !is_interactive(state_->text_focus)) {
+        // This may be called during an existing frame.
+        const auto node = std::exchange(state_->text_focus, kNoNode);
+        const auto client = state_->runtime.at(node).text_input;
+        client->cancel_composition();
+    }
+    state_->flush_input_events(*this);
 }
 
 bool SimWindow::is_interactive(NodeId id) const {
@@ -950,7 +1252,7 @@ bool SimWindow::click_by_role(Role role, std::string_view name) {
     const auto root = layout().root();
     if (root == kNoNode || !search(search, root) || match == kNoNode) return false;
     state_->dispatch(*this, {EventKind::Click, match, {}});
-    (void)state_->finish_frame(start);
+    (void)state_->finish_frame(*this, start);
     return true;
 }
 
@@ -959,7 +1261,7 @@ void SimWindow::click_node(NodeId id) {
     require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
     if (!is_interactive(id)) return;
     state_->dispatch(*this, {EventKind::Click, id, {}});
-    (void)state_->finish_frame(start);
+    (void)state_->finish_frame(*this, start);
 }
 
 void SimWindow::input_text(NodeId id, std::string_view text) {
@@ -970,7 +1272,7 @@ void SimWindow::input_text(NodeId id, std::string_view text) {
     const std::string value(text);
     set_text(id, value);
     state_->dispatch(*this, {EventKind::Input, id, value});
-    (void)state_->finish_frame(start);
+    (void)state_->finish_frame(*this, start);
 }
 
 void SimWindow::scroll_node(NodeId id, float dx, float dy) {
@@ -985,7 +1287,313 @@ void SimWindow::scroll_node(NodeId id, float dx, float dy) {
     style.composite.scroll_y += dy;
     set_style(id, style);
     state_->dispatch(*this, {EventKind::Scroll, id, {}, dx, dy});
-    (void)state_->finish_frame(start);
+    (void)state_->finish_frame(*this, start);
+}
+
+void SimWindow::on_input_event(NodeId id, InputHandler handler) {
+    (void)layout().node(id);
+    state_->runtime[id].input_handler = handler ? std::make_shared<InputHandler>(std::move(handler)) : nullptr;
+}
+
+void SimWindow::State::flush_input_events(SimWindow& sim) {
+    if (dispatching || updating_frame) return;
+    while (pending_pointer_cancel || !pending_blur.empty() || input_focus != notified_input_focus) {
+        if (pending_pointer_cancel) {
+            const auto cancel = std::exchange(pending_pointer_cancel, std::nullopt);
+            dispatch_input_route(sim, cancel->route, cancel->event);
+        } else if (!pending_blur.empty()) {
+            const auto route = std::exchange(pending_blur, {});
+            dispatch_input_route(sim, route, FocusEvent{route.front().node, false});
+        } else if (notified_input_focus != kNoNode) {
+            const auto previous = std::exchange(notified_input_focus, kNoNode);
+            dispatch_input(sim, previous, BuiltinEventId::Focus, FocusEvent{previous, false});
+        } else {
+            notified_input_focus = input_focus;
+            dispatch_input(sim, notified_input_focus, BuiltinEventId::Focus,
+                           FocusEvent{notified_input_focus, true});
+        }
+    }
+}
+
+bool SimWindow::focus_input(NodeId id) {
+    if (id != kNoNode && !is_interactive(id)) return false;
+    state_->input_focus = id;
+    state_->flush_input_events(*this);
+    return true;
+}
+
+NodeId SimWindow::hit_test(float x, float y) const {
+    const auto hit = [&](const auto& self, NodeId id) -> NodeId {
+        if (id == kNoNode) return kNoNode;
+        const auto& node = layout().node(id);
+        if (node.inactive || node.style.composite.opacity <= 0) return kNoNode;
+        const auto& box = node.hitbox.rect;
+        const bool inside = x >= box.x && y >= box.y && x < box.x + box.w && y < box.y + box.h;
+        if (!inside && (node.primitive == PrimitiveKind::Scroll || node.primitive == PrimitiveKind::VirtualList))
+            return kNoNode;
+        NodeId top = kNoNode;
+        uint32_t rank = 0;
+        for (NodeId child = node.first_child; child != kNoNode; child = layout().node(child).next_sibling) {
+            const auto child_rank = layout().node(child).hitbox.z_index;
+            if (top != kNoNode && child_rank < rank) continue;
+            if (const auto target = self(self, child); target != kNoNode) {
+                top = target;
+                rank = child_rank;
+            }
+        }
+        if (top != kNoNode) return top;
+        return inside ? id : kNoNode;
+    };
+    return hit(hit, layout().root());
+}
+
+void SimWindow::set_cursor(NodeId id, CursorStyle style) {
+    (void)layout().node(id);
+    require(style <= CursorStyle::NotAllowed, "invalid cursor style");
+    auto& cursor = state_->runtime[id].cursor;
+    if (cursor == style) return;
+    state_->dirty_cursors.insert(id);
+    cursor = style;
+}
+
+CursorStyle SimWindow::cursor_at(float x, float y) const {
+    auto target = state_->pointer_capture;
+    if (!is_interactive(target)) target = hit_test(x, y);
+    for (; target != kNoNode; target = layout().node(target).parent) {
+        if (const auto found = state_->runtime.find(target);
+            found != state_->runtime.end() && found->second.cursor) return *found->second.cursor;
+    }
+    return CursorStyle::Auto;
+}
+
+bool SimWindow::has_pointer_capture() const {
+    return state_->pointer_capture != kNoNode;
+}
+
+NodeId SimWindow::State::key_target(const SimWindow& sim, NodeId native_focus) const {
+    if (sim.is_interactive(native_focus)) return native_focus;
+    if (sim.is_interactive(text_focus)) return text_focus;
+    if (sim.is_interactive(input_focus)) return input_focus;
+    return layout.root();
+}
+
+bool SimWindow::key_event(KeyEvent event, bool text_fallback, NodeId native_focus) {
+    auto& s = *state_;
+    const auto start = std::chrono::steady_clock::now();
+    if (event.timestamp_ms == 0) event.timestamp_ms = clock().now_ms();
+    const auto target = s.key_target(*this, native_focus);
+    if (s.dispatch_input(*this, target, BuiltinEventId::Key, event)) {
+        (void)s.finish_frame(*this, start);
+        return true;
+    }
+    s.flush_input_events(*this);
+    if (text_fallback && !(event.mods & (Modifier::Control | Modifier::Alt | Modifier::Meta))) {
+        using Kind = TextInputStep::Kind;
+        const auto translate = [&](Kind kind, std::u16string_view text = {}) {
+            return s.step_text_input(*this, {kind, {}, text, {}}, start);
+        };
+        switch (event.key) {
+        case Key::Escape: if (const auto handled = translate(Kind::Escape)) return *handled; break;
+        case Key::Enter: if (const auto handled = translate(Kind::Newline)) return *handled; break;
+        case Key::Backspace: if (const auto handled = translate(Kind::DeleteBackward)) return *handled; break;
+        case Key::Delete: if (const auto handled = translate(Kind::DeleteForward)) return *handled; break;
+        default: {
+            const auto scalar = static_cast<uint32_t>(event.key);
+            if (scalar >= 0x20 && scalar <= 0x10ffff && !(scalar >= 0x7f && scalar <= 0x9f) &&
+                !(scalar >= 0xd800 && scalar <= 0xdfff)) {
+                const auto offset = scalar - 0x10000;
+                const char16_t text[] = {
+                    static_cast<char16_t>(scalar < 0x10000 ? scalar : 0xd800 + (offset >> 10)),
+                    static_cast<char16_t>(0xdc00 + (offset & 0x3ff)),
+                };
+                if (const auto handled = translate(Kind::Replace, {text, scalar < 0x10000 ? 1u : 2u}))
+                    return *handled;
+            }
+            break;
+        }
+        }
+    }
+    if (target != kNoNode) (void)s.finish_frame(*this, start);
+    return false;
+}
+
+bool SimWindow::pointer_event(PointerEvent event) {
+    auto& s = *state_;
+    if (event.timestamp_ms == 0) event.timestamp_ms = clock().now_ms();
+    // A host can detach from inside an input handler or frame update.
+    // Retain the route before the active handler can deactivate or remove it.
+    if (event.kind == PointerKind::Cancel && (s.dispatching || s.updating_frame)) {
+        if (s.pointer_capture != kNoNode) {
+            s.pending_pointer_cancel.emplace(event, s.input_route(s.pointer_capture, BuiltinEventId::Pointer));
+            s.pointer_capture = kNoNode;
+        }
+        s.capture_button = PointerButton::None;
+        return false;
+    }
+    require(!s.dispatching && !s.updating_frame, "nested SimWindow event");
+    const auto start = std::chrono::steady_clock::now();
+    using enum PointerKind;
+    const auto hit = event.kind == Leave || event.kind == Cancel ? kNoNode : hit_test(event.x, event.y);
+    const bool was_captured = has_pointer_capture();
+    if (event.kind == Down && hit != kNoNode && !was_captured) {
+        s.pointer_capture = s.input_focus = hit;
+        s.capture_button = event.button;
+    }
+    const auto dispatch = [&](NodeId target, PointerEvent value) {
+        return s.dispatch_input(*this, target, BuiltinEventId::Pointer, value);
+    };
+    bool handled = false;
+    const auto update_hover = [&] {
+        const auto previous = std::exchange(s.pointer_hover, hit);
+        if (previous == hit) return;
+        auto crossing = event;
+        crossing.button = PointerButton::None;
+        crossing.clicks = 0;
+        crossing.kind = Leave;
+        handled = dispatch(previous, crossing) || handled;
+        crossing.kind = Enter;
+        handled = dispatch(hit, crossing) || handled;
+    };
+    if (!was_captured && event.kind != Cancel) update_hover();
+    const auto capture = s.pointer_capture;
+    const bool released = event.kind == Up && s.capture_button == event.button;
+    if (event.kind == Cancel || released) {
+        s.pointer_capture = kNoNode;
+        s.capture_button = PointerButton::None;
+    }
+    if (event.kind != Enter && event.kind != Leave)
+        handled = dispatch(capture ? capture : hit, event) || handled;
+    if (was_captured && released) update_hover();
+    if (hit || capture || handled || event.kind == Leave) (void)s.finish_frame(*this, start);
+    return handled;
+}
+
+bool SimWindow::wheel_event(float x, float y, WheelEvent event) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto target = hit_test(x, y);
+    const bool handled = state_->dispatch_input(*this, target, BuiltinEventId::Wheel, event);
+    if (target != kNoNode) (void)state_->finish_frame(*this, start);
+    return handled;
+}
+
+bool SimWindow::context_menu(float x, float y) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto target = hit_test(x, y);
+    const bool handled = state_->dispatch_input(*this, target, BuiltinEventId::ContextMenu, ContextMenuEvent{x, y});
+    if (target != kNoNode) (void)state_->finish_frame(*this, start);
+    return handled;
+}
+
+bool SimWindow::context_menu(NodeId native_focus) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto target = state_->key_target(*this, native_focus);
+    if (target == kNoNode) return false;
+    const auto& box = layout().node(target).hitbox.rect;
+    const bool handled = state_->dispatch_input(*this, target, BuiltinEventId::ContextMenu,
+                                              ContextMenuEvent{box.x + box.w / 2, box.y + box.h / 2});
+    (void)state_->finish_frame(*this, start);
+    return handled;
+}
+
+bool SimWindow::drop_event(DropEvent event) {
+    auto& s = *state_;
+    require(!s.dispatching && !s.updating_frame, "nested SimWindow event");
+    if (!transfer_size(event.items)) return false;
+    const auto start = std::chrono::steady_clock::now();
+    const auto hit = event.phase == DropPhase::Leave ? kNoNode : hit_test(event.x, event.y);
+    const auto previous = std::exchange(s.drop_hover, event.phase == DropPhase::Hover ? hit : kNoNode);
+    if (previous == kNoNode && hit == kNoNode) return false;
+    if (previous != kNoNode && previous != hit)
+        s.dispatch_input(*this, previous, BuiltinEventId::Drop,
+                         DropEvent{event.x, event.y, DropPhase::Leave, {}});
+    bool accepted = false;
+    if (hit != kNoNode) accepted = s.dispatch_input(*this, hit, BuiltinEventId::Drop, std::move(event));
+    (void)s.finish_frame(*this, start);
+    return accepted;
+}
+
+Transfer SimWindow::transfer() {
+    auto& clipboard = state_->clipboard;
+    if (!clipboard) clipboard = std::make_shared<TransferData>();
+    return {
+        .write_clipboard = [clipboard](const TransferData& data) {
+            if (data.empty() || !transfer_size(data)) return false;
+            auto copy = data;
+            clipboard->swap(copy);
+            return true;
+        },
+        .read_clipboard = [clipboard](TransferRead complete) { complete(*clipboard); },
+    };
+}
+
+void SimWindow::bind_text_input(NodeId id, std::shared_ptr<const TextInputClient> client) {
+    const auto kind = layout().node(id).primitive;
+    require(kind == PrimitiveKind::Canvas || kind == PrimitiveKind::View,
+            "text input requires a Canvas or View");
+    require(!client || client->complete(), "incomplete text input client");
+    auto previous = std::exchange(state_->runtime[id].text_input, std::move(client));
+    if (state_->text_focus == id && previous != state_->runtime.at(id).text_input) {
+        state_->text_focus = kNoNode;
+        previous->cancel_composition();
+    }
+}
+
+bool SimWindow::focus_text_input(NodeId id) {
+    if (id != kNoNode) {
+        const auto it = state_->runtime.find(id);
+        if (!is_interactive(id) || it == state_->runtime.end() || !it->second.text_input) return false;
+    }
+    if (state_->text_focus == id) return true;
+    const auto previous = focused_text_input();
+    state_->text_focus = id;
+    if (previous) previous->cancel_composition();
+    return true;
+}
+
+std::shared_ptr<const TextInputClient> SimWindow::focused_text_input() const {
+    const auto node = state_->text_focus;
+    return is_interactive(node) ? state_->runtime.at(node).text_input : nullptr;
+}
+
+bool SimWindow::step_text_input(TextInputStep step) {
+    return state_->step_text_input(*this, step, std::chrono::steady_clock::now()).value_or(false);
+}
+
+// An engaged result means the translated event ran and published its frame.
+std::optional<bool> SimWindow::State::step_text_input(SimWindow& sim, TextInputStep step,
+                                                      std::chrono::steady_clock::time_point start) {
+    using enum TextInputStep::Kind;
+    if (step.replacement && step.replacement->start > step.replacement->end) return {};
+    const auto selection = step.selected_in_preedit;
+    if (step.kind == SetMarked && (selection.start > selection.end || selection.end > step.text.size())) {
+        return {};
+    }
+    const auto client = sim.focused_text_input();
+    const auto target = client ? text_focus : input_focus;
+    if (!sim.is_interactive(target)) return {};
+    const auto valid_replacement = [&] {
+        return !client || !step.replacement || (step.kind != Replace && step.kind != SetMarked) ||
+            (client->document_length && step.replacement->end <= client->document_length());
+    };
+    if (!valid_replacement()) return {};
+    const bool handled = dispatch_input(sim, target, BuiltinEventId::TextInput, step);
+    if (handled || !client || text_focus != target || sim.focused_text_input() != client ||
+        !valid_replacement() || (step.kind == Escape && !client->composing())) {
+        (void)finish_frame(sim, start);
+        return handled;
+    }
+    (void)sim.frame([&] {
+        switch (step.kind) {
+        case SetMarked: client->set_marked_text(step.replacement, step.text, step.selected_in_preedit); break;
+        case Replace: client->replace_text(step.replacement, step.text); break;
+        case Unmark: client->unmark_text(); break;
+        case Newline: client->insert_newline(); break;
+        case DeleteBackward: client->delete_backward(); break;
+        case DeleteForward: client->delete_forward(); break;
+        case Escape: client->cancel_composition(); break;
+        }
+    });
+    return true;
 }
 
 SimClock& SimWindow::clock() noexcept { return state_->clock; }
@@ -1031,7 +1639,24 @@ AgentHandle SimWindow::mount_agent(AgentMount mount) {
             return layout().node(node).hitbox.rect;
         };
     }
+    if (mount.text_target != kNoNode && mount.dispatch) {
+        mount.dispatch = [this, text_target = mount.text_target, dispatch = std::move(mount.dispatch)](
+                             const AgentInvocation& call, std::stop_token cancel) {
+            if (call.change.source == ChangeSource::Agent && state_->text_focus == text_target) {
+                const auto client = focused_text_input();
+                if (client && client->composing()) {
+                    return AgentDispatch{.error = "text input composition active; retry the action after it ends"};
+                }
+            }
+            return dispatch(call, cancel);
+        };
+    }
     return bridge->mount(std::move(mount));
+}
+
+AgentHandle SimWindow::mount_agent(AgentMount mount, NodeId text_target) {
+    mount.text_target = text_target;
+    return mount_agent(std::move(mount));
 }
 
 bool SimWindow::unmount_agent(AgentHandle handle) {
@@ -1106,7 +1731,7 @@ std::string SimWindow::undo_source(UndoSource source, std::stop_token cancel) {
 
 MountBatch SimWindow::commit() {
     require(!state_->dispatching && !state_->updating_frame, "SimWindow commits after the update returns");
-    return state_->finish_frame(std::chrono::steady_clock::now());
+    return state_->finish_frame(*this, std::chrono::steady_clock::now());
 }
 
 MountBatch SimWindow::frame(const std::function<void()>& update) {
@@ -1120,7 +1745,7 @@ MountBatch SimWindow::frame(const std::function<void()>& update) {
         throw;
     }
     state_->updating_frame = false;
-    return state_->finish_frame(start);
+    return state_->finish_frame(*this, start);
 }
 
 double SimWindow::frame_ms() const noexcept { return state_->frame_ms; }
@@ -1130,10 +1755,11 @@ MountBatch SimWindow::last_batch() const { return layout().last_batch(); }
 
 void SimWindow::clear_trace() noexcept {
     state_->layout.clear_trace();
+    state_->last_trace = {};
     state_->frame_ms = 0;
 }
 
-const FrameTrace& SimWindow::trace() const noexcept { return layout().trace(); }
+const FrameTrace& SimWindow::trace() const noexcept { return state_->last_trace; }
 
 std::string SimWindow::trace_json() const {
     std::ostringstream out;
@@ -1144,11 +1770,11 @@ std::string SimWindow::trace_json() const {
     return result;
 }
 
-size_t SimWindow::last_commit_mount_ops() const noexcept { return layout().trace().mount_ops; }
-size_t SimWindow::last_commit_relayout_nodes() const noexcept { return layout().trace().relayout_nodes; }
-size_t SimWindow::last_commit_repaint_layers() const noexcept { return layout().trace().repaint_layers; }
-size_t SimWindow::last_commit_composite_ops() const noexcept { return layout().trace().composite_ops; }
-size_t SimWindow::frame_heap_allocs() const noexcept { return layout().trace().heap_allocs; }
+size_t SimWindow::last_commit_mount_ops() const noexcept { return trace().mount_ops; }
+size_t SimWindow::last_commit_relayout_nodes() const noexcept { return trace().relayout_nodes; }
+size_t SimWindow::last_commit_repaint_layers() const noexcept { return trace().repaint_layers; }
+size_t SimWindow::last_commit_composite_ops() const noexcept { return trace().composite_ops; }
+size_t SimWindow::frame_heap_allocs() const noexcept { return trace().heap_allocs; }
 bool SimWindow::has_layout_overflow() const noexcept { return layout().has_layout_overflow(); }
 bool SimWindow::has_overlapping_hitboxes() const noexcept { return layout().has_overlapping_hitboxes(); }
 const LayoutPipeline& SimWindow::layout() const noexcept { return state_->layout; }
@@ -1210,3 +1836,60 @@ void write_trace(std::ostream& out, const SimWindow& sim) {
 }
 
 } // namespace kovar::ui
+
+namespace {
+struct TransferTicket {
+    int64_t status = -1; // -1 pending, -2 failed, otherwise the encoded length.
+    kovar::ui::TransferBytes bytes;
+};
+using SharedTransferTicket = std::shared_ptr<TransferTicket>;
+} // namespace
+
+extern "C" uintptr_t kovar_transfer_write(const kovar::ui::Transfer* endpoint,
+                                          const uint8_t* data, size_t size) noexcept {
+    if (!endpoint || !endpoint->write_clipboard || !data) return 0;
+    try {
+        auto decoded = kovar::ui::decode_transfer({data, size});
+        if (!decoded || decoded->empty()) return 0;
+        auto ticket = std::make_unique<SharedTransferTicket>(std::make_shared<TransferTicket>());
+        (*ticket)->status = endpoint->write_clipboard(*decoded) ? 0 : -2;
+        return reinterpret_cast<uintptr_t>(ticket.release());
+    } catch (...) { return 0; }
+}
+
+extern "C" uintptr_t kovar_transfer_read(const kovar::ui::Transfer* endpoint) noexcept {
+    if (!endpoint || !endpoint->read_clipboard) return 0;
+    try {
+        auto ticket = std::make_unique<SharedTransferTicket>(std::make_shared<TransferTicket>());
+        endpoint->read_clipboard([weak = std::weak_ptr<TransferTicket>(*ticket)](auto data) {
+            const auto live = weak.lock();
+            if (!live || live->status != -1) return;
+            live->status = -2;
+            if (data) {
+                try {
+                    if (auto bytes = kovar::ui::encode_transfer(*data)) {
+                        live->bytes = std::move(*bytes);
+                        live->status = static_cast<int64_t>(live->bytes.size());
+                    }
+                } catch (...) {}
+            }
+        });
+        return reinterpret_cast<uintptr_t>(ticket.release());
+    } catch (...) { return 0; }
+}
+
+extern "C" int64_t kovar_transfer_poll(uintptr_t ticket) noexcept {
+    return ticket ? (*reinterpret_cast<SharedTransferTicket*>(ticket))->status : -2;
+}
+
+extern "C" int32_t kovar_transfer_copy(uintptr_t ticket, uint8_t* out, size_t size) noexcept {
+    if (!ticket || !out) return 0;
+    const auto& request = **reinterpret_cast<SharedTransferTicket*>(ticket);
+    if (request.status < 0 || size != request.bytes.size()) return 0;
+    std::ranges::copy(request.bytes, out);
+    return 1;
+}
+
+extern "C" void kovar_transfer_destroy(uintptr_t ticket) noexcept {
+    delete reinterpret_cast<SharedTransferTicket*>(ticket);
+}

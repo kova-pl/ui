@@ -20,6 +20,8 @@
 #include <string_view>
 #include <vector>
 
+namespace kovar::ui { struct TextInputClient; struct Utf16Range; }
+
 namespace kovar::ui_host {
 
 #ifdef __APPLE__
@@ -74,6 +76,12 @@ public:
     // Embed into the supplied NSView and fill its bounds. Pass nullptr to
     // detach. This preserves composites on trees mounted before embedding.
     void attach_to_view(void* parent_view);
+
+    // Bind a mounted Canvas or View. The surface can become first responder
+    // via normal AppKit focus or focus_text_input. Pass nullptr to detach.
+    bool bind_text_input(ui::NodeId id, std::shared_ptr<const ui::TextInputClient> client);
+    bool focus_text_input(ui::NodeId id);
+    bool show_text_definition(ui::NodeId id, ui::Utf16Range range);
 
     // A human editing control is guarded even when it is not an input node yet
     // (for example, an application-owned NSTextView field editor).

@@ -336,6 +336,26 @@ void check_align_auto() {
           "Align.Auto remains valid for Style.align_self");
 }
 
+void check_rich_input_diagnostics() {
+    constexpr std::string_view props = R"(["struct","InputProps",)";
+    const auto with_field = [&](std::string_view field, std::string_view value) {
+        std::string source = kControls;
+        source.insert(source.find(props) + props.size(),
+                      "\"" + std::string(field) + "=\"," + std::string(value) + ',');
+        return lower_analysis_json(source);
+    };
+    for (const auto* field : {"on_key", "on_pointer", "on_wheel", "on_context_menu", "on_drop", "cursor"}) {
+        check_lowered(with_field(field, R"(["wrap","none","opt:","void"])"));
+        const auto rejected = with_field(field, R"(["wrap","some","opt:","void",["var","binding"]])");
+        check(!rejected.ok() && rejected.views.empty() && rejected.view_hir_jsonl.empty(), field);
+        check(rejected.diagnostics.size() == 1 && rejected.diagnostics.front().code == "E_UI_VIEW_HIR" &&
+              rejected.diagnostics.front().message.find("`" + std::string(field) + "`") != std::string::npos,
+              "diagnostic must identify the unsupported input or cursor property");
+    }
+    check(!with_field("on_pointer", R"(["var","maybe_handler"])").ok(),
+          "an unresolved optional could contain an input handler");
+}
+
 void check_diagnostics() {
     check(!lower_analysis_json("[]").ok(), "invalid schema");
     check(!lower_analysis_json("{").ok(), "invalid JSON");
@@ -500,6 +520,7 @@ int main(int argc, char** argv) {
         check_canvas_tape();
         check_align_self_boundaries();
         check_align_auto();
+        check_rich_input_diagnostics();
         check_diagnostics();
         const std::string_view mode = argc > 1 ? argv[1] : "";
         if (argc == 4 && mode == "--oracle") check_oracle(argv[2], argv[3]);

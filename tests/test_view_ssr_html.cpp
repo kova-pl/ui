@@ -569,6 +569,23 @@ void test_reactive_css() {
     check(html.find("opacity:0.5;") != html.npos);
 }
 
+void test_cursor_css() {
+    ViewHirUnit hir;
+    hir.field_imports = {{8, 1, EnumTag32, 4, 0, 4}};
+    hir.callback_imports = {{1, 2, CallbackRole::EventInput}};
+    auto panel = node(11);
+    panel.event_bindings = {{static_cast<uint32_t>(BuiltinEventId::Drop), 0}};
+    rx(panel, Cursor, {field(0)});
+    hir.templates = {{0, {panel}}};
+    const auto compiled = compile_view_hir_to_ssr(hir);
+    const std::array expected{"auto", "default", "text", "pointer", "crosshair", "ew-resize",
+                              "ns-resize", "grab", "grabbing", "not-allowed"};
+    for (uint32_t tag = 0; tag < expected.size(); ++tag) {
+        const auto html = render(compiled, {.state = bytes(tag)});
+        check(html.find(std::string("cursor:") + expected[tag] + ";") != html.npos);
+    }
+}
+
 void test_resumability(bool emit_fixture = false) {
     struct Item {
         kovar_str_t key;
@@ -792,6 +809,7 @@ int main(int argc, char** argv) {
     test_checked_arithmetic_parity();
     test_css_string_safety();
     test_reactive_css();
+    test_cursor_css();
     test_resumability();
     test_agent_marker_ssg();
     test_streaming_budget();

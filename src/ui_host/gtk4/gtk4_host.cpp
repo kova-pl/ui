@@ -1,6 +1,7 @@
 #include "kovar/ui_host/gtk4_host.hpp"
 
 #include "kovar/ui/paint_color.hpp"
+#include "kovar/ui/sim_window.hpp"
 
 #include <algorithm>
 #include <array>
@@ -719,6 +720,614 @@ std::optional<std::string> sanitize_gtk_css_class(std::string_view text) {
     return std::string(text);
 }
 
+#if defined(KOVAR_HAVE_GTK4)
+namespace {
+
+// gtk_im_context_get_preedit_string reports character counts in UTF-8.
+// Convert the cursor and text independently so astral characters count twice.
+std::optional<std::u16string> input_utf16(const char* utf8, glong bytes = -1) {
+    glong length = 0;
+    std::unique_ptr<gunichar2, decltype(&g_free)> utf16(
+        g_utf8_to_utf16(utf8, bytes, nullptr, &length, nullptr), g_free);
+    if (!utf16 || static_cast<unsigned long>(length) > std::numeric_limits<uint32_t>::max()) return {};
+    return std::u16string(utf16.get(), utf16.get() + length);
+}
+
+ui::ModMask input_modifiers(GdkModifierType flags) {
+    using kovar::view_backend::Modifier;
+    return ((flags & GDK_SHIFT_MASK) ? Modifier::Shift : 0) |
+           ((flags & GDK_CONTROL_MASK) ? Modifier::Control : 0) |
+           ((flags & GDK_ALT_MASK) ? Modifier::Alt : 0) |
+           ((flags & (GDK_SUPER_MASK | GDK_META_MASK)) ? Modifier::Meta : 0) |
+           ((flags & GDK_LOCK_MASK) ? Modifier::CapsLock : 0);
+}
+
+ui::PhysicalKey physical_key(guint keycode) {
+    // GDK X11 and Wayland keyboard events use XKB codes (evdev + 8).
+    constexpr uint8_t usages[] = {
+        0,41,30,31,32,33,34,35,36,37,38,39,45,46,42,43,
+        20,26,8,21,23,28,24,12,18,19,47,48,40,224,4,22,
+        7,9,10,11,13,14,15,51,52,53,225,49,29,27,6,25,
+        5,17,16,54,55,56,229,85,226,44,57,58,59,60,61,62,
+        63,64,65,66,67,83,71,95,96,97,86,92,93,94,87,89,
+        90,91,98,99,0,0,100,68,69,0,0,0,0,0,0,0,
+        88,228,84,70,230,0,74,82,75,80,79,77,81,78,73,76,
+        0,0,0,0,102,103,0,72,0,0,0,0,0,227,231,101,
+    };
+    return keycode >= 8 && keycode - 8 < std::size(usages)
+        ? static_cast<ui::PhysicalKey>(usages[keycode - 8]) : ui::PhysicalKey::Unknown;
+}
+
+ui::Key logical_key(guint keyval) {
+    using enum ui::Key;
+    switch (keyval) {
+    case GDK_KEY_Return: case GDK_KEY_KP_Enter: return Enter;
+    case GDK_KEY_Tab: case GDK_KEY_ISO_Left_Tab: return Tab;
+    case GDK_KEY_Escape: return Escape;
+    case GDK_KEY_BackSpace: return Backspace;
+    case GDK_KEY_Delete: case GDK_KEY_KP_Delete: return Delete;
+    case GDK_KEY_Insert: case GDK_KEY_KP_Insert: return Insert;
+    case GDK_KEY_Home: case GDK_KEY_KP_Home: return Home;
+    case GDK_KEY_End: case GDK_KEY_KP_End: return End;
+    case GDK_KEY_Page_Up: case GDK_KEY_KP_Page_Up: return PageUp;
+    case GDK_KEY_Page_Down: case GDK_KEY_KP_Page_Down: return PageDown;
+    case GDK_KEY_Left: case GDK_KEY_KP_Left: return ArrowLeft;
+    case GDK_KEY_Right: case GDK_KEY_KP_Right: return ArrowRight;
+    case GDK_KEY_Up: case GDK_KEY_KP_Up: return ArrowUp;
+    case GDK_KEY_Down: case GDK_KEY_KP_Down: return ArrowDown;
+    case GDK_KEY_Shift_L: case GDK_KEY_Shift_R: return Shift;
+    case GDK_KEY_Control_L: case GDK_KEY_Control_R: return Control;
+    case GDK_KEY_Alt_L: case GDK_KEY_Alt_R: return Alt;
+    case GDK_KEY_Super_L: case GDK_KEY_Super_R: return Meta;
+    case GDK_KEY_Caps_Lock: return CapsLock;
+    default:
+        if (keyval >= GDK_KEY_F1 && keyval <= GDK_KEY_F12)
+            return static_cast<ui::Key>(static_cast<uint32_t>(F1) + keyval - GDK_KEY_F1);
+        return static_cast<ui::Key>(gdk_keyval_to_unicode(keyval));
+    }
+}
+
+constexpr auto kRichInputKey = "kovar-rich-input";
+constexpr auto kRichInputNodeId = "kovar-input-node-id";
+
+const char* cursor_name(ui::CursorStyle style) {
+    using enum ui::CursorStyle;
+    switch (style) {
+    case Auto: return nullptr;
+    case Default: return "default";
+    case IBeam: return "text";
+    case Pointer: return "pointer";
+    case Crosshair: return "crosshair";
+    case ResizeEW: return "ew-resize";
+    case ResizeNS: return "ns-resize";
+    case Grab: return "grab";
+    case Grabbing: return "grabbing";
+    case NotAllowed: return "not-allowed";
+    }
+    return nullptr;
+}
+
+struct GtkRichInput {
+    GtkWidget* root;
+    std::weak_ptr<ui::SimWindow> scene;
+    std::unordered_set<guint> down;
+    graphene_point_t point{};
+    graphene_point_t last_click{};
+    guint32 click_time = 0;
+    guint click_button = 0;
+    uint8_t clicks = 0;
+    bool scrolling = false;
+    bool pointer_inside = false;
+    GtkWidget* cursor_widget = nullptr;
+    GdkCursor* old_cursor = nullptr;
+    bool root_cursor = false;
+    ui::CursorStyle active_cursor = ui::CursorStyle::Auto;
+
+    ~GtkRichInput() { reset_cursor(); }
+
+    void reset_cursor() {
+        const auto widget = own_object(std::exchange(cursor_widget, nullptr));
+        const auto cursor = own_object(std::exchange(old_cursor, nullptr));
+        const auto restore_root = std::exchange(root_cursor, false);
+        active_cursor = ui::CursorStyle::Auto;
+        // Setting a cursor emits notify::cursor synchronously.
+        if (widget) gtk_widget_set_cursor(widget.get(), cursor.get());
+        else if (restore_root) gtk_widget_set_cursor(root, cursor.get());
+    }
+
+    void refresh_cursor() {
+        const auto target = scene.lock();
+        const auto style = target && (pointer_inside || target->has_pointer_capture())
+            ? target->cursor_at(point.x, point.y) : ui::CursorStyle::Auto;
+        const auto* name = cursor_name(style);
+        GtkWidget* widget = name ? gtk_widget_pick(root, point.x, point.y, GTK_PICK_DEFAULT) : nullptr;
+        if (!widget && name) widget = root;
+        if (style == active_cursor && widget == (root_cursor ? root : cursor_widget)) return;
+        const auto picked = own_object(widget ? GTK_WIDGET(g_object_ref(widget)) : nullptr);
+        reset_cursor();
+        if (!widget || scene.lock() != target) return;
+        auto* cursor = gdk_cursor_new_from_name(name, nullptr);
+        if (!cursor) return;
+        // GTK's text widgets can provide their own cursor. Preserve it while
+        // a Keel cursor is installed on the widget under the pointer.
+        root_cursor = widget == root;
+        if (!root_cursor) cursor_widget = GTK_WIDGET(g_object_ref(widget));
+        old_cursor = gtk_widget_get_cursor(widget);
+        if (old_cursor) g_object_ref(old_cursor);
+        active_cursor = style;
+        gtk_widget_set_cursor(widget, cursor);
+        g_object_unref(cursor);
+    }
+
+    bool event(GdkEvent* event) {
+        const auto target = scene.lock();
+        if (!target) return false;
+        const auto type = gdk_event_get_event_type(event);
+        const auto mods = input_modifiers(gdk_event_get_modifier_state(event));
+        const auto time = gdk_event_get_time(event);
+        if (type == GDK_KEY_PRESS || type == GDK_KEY_RELEASE) {
+            const auto code = gdk_key_event_get_keycode(event);
+            if (type == GDK_KEY_RELEASE) {
+                down.erase(code);
+                return false;
+            }
+            const auto keyval = gdk_key_event_get_keyval(event);
+            const bool repeat = !down.insert(code).second;
+            NodeId focused = ui::kNoNode;
+            if (auto* window = gtk_widget_get_root(root); window && GTK_IS_WINDOW(window)) {
+                for (auto* widget = gtk_window_get_focus(GTK_WINDOW(window)); widget && widget != root;
+                     widget = gtk_widget_get_parent(widget)) {
+                    focused = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(widget), kRichInputNodeId));
+                    if (focused != ui::kNoNode) break;
+                }
+            }
+            return target->key_event({logical_key(keyval), physical_key(code), mods, repeat, time}, false, focused) ||
+                ((keyval == GDK_KEY_Menu || (keyval == GDK_KEY_F10 &&
+                  (mods & kovar::view_backend::Modifier::Shift))) && target->context_menu(focused));
+        }
+
+        if (type == GDK_GRAB_BROKEN || (type == GDK_FOCUS_CHANGE && !gdk_focus_event_get_in(event))) {
+            down.clear();
+            scrolling = false;
+            if (target->has_pointer_capture())
+                target->pointer_event({ui::PointerKind::Cancel, point.x, point.y, {}, 0, mods, time});
+            return false;
+        }
+
+        double x = 0, y = 0;
+        if (gdk_event_get_position(event, &x, &y)) {
+            auto* native = gtk_widget_get_native(root);
+            if (!native || gdk_event_get_surface(event) != gtk_native_get_surface(native)) return false;
+            double offset_x = 0, offset_y = 0;
+            gtk_native_get_surface_transform(native, &offset_x, &offset_y);
+            const graphene_point_t position{static_cast<float>(x + offset_x), static_cast<float>(y + offset_y)};
+            if (!gtk_widget_compute_point(GTK_WIDGET(native), root, &position, &point)) return false;
+        }
+        if (type == GDK_SCROLL) {
+            double dx = 0, dy = 0;
+            const auto direction = gdk_scroll_event_get_direction(event);
+            const bool precise = direction == GDK_SCROLL_SMOOTH;
+            auto phase = ui::WheelPhase::None;
+            if (precise) {
+                gdk_scroll_event_get_deltas(event, &dx, &dy);
+                const bool stop = gdk_scroll_event_is_stop(event);
+                phase = stop ? ui::WheelPhase::End : scrolling ? ui::WheelPhase::Update : ui::WheelPhase::Begin;
+                scrolling = !stop;
+            } else {
+                dx = direction == GDK_SCROLL_RIGHT ? 1 : direction == GDK_SCROLL_LEFT ? -1 : 0;
+                dy = direction == GDK_SCROLL_DOWN ? 1 : direction == GDK_SCROLL_UP ? -1 : 0;
+            }
+            return target->wheel_event(point.x, point.y,
+                {static_cast<float>(dx), static_cast<float>(dy), precise, phase, mods});
+        }
+
+        using enum ui::PointerKind;
+        using Button = ui::PointerButton;
+        ui::PointerEvent pointer{Move, point.x, point.y, Button::None, 0, mods, time};
+        switch (type) {
+        case GDK_BUTTON_PRESS:
+        case GDK_BUTTON_RELEASE: {
+            const auto button = gdk_button_event_get_button(event);
+            pointer.kind = type == GDK_BUTTON_PRESS ? Down : Up;
+            switch (button) {
+            case 1: pointer.button = Button::Primary; break;
+            case 2: pointer.button = Button::Middle; break;
+            case 3: pointer.button = Button::Secondary; break;
+            case 8: pointer.button = Button::Back; break;
+            case 9: pointer.button = Button::Forward; break;
+            }
+            if (pointer.kind == Down) {
+                gint interval = 0, distance = 0;
+                g_object_get(gtk_widget_get_settings(root), "gtk-double-click-time", &interval,
+                             "gtk-double-click-distance", &distance, nullptr);
+                const bool consecutive = button == click_button && time - click_time <= guint(interval) &&
+                    std::abs(point.x - last_click.x) <= distance && std::abs(point.y - last_click.y) <= distance;
+                clicks = consecutive ? static_cast<uint8_t>(std::min(255, clicks + 1)) : 1;
+                click_time = time;
+                click_button = button;
+                last_click = point;
+            }
+            if (button == click_button) pointer.clicks = clicks;
+            break;
+        }
+        case GDK_MOTION_NOTIFY: break;
+        case GDK_ENTER_NOTIFY: pointer.kind = Enter; break;
+        case GDK_LEAVE_NOTIFY: pointer.kind = Leave; break;
+        default: return false;
+        }
+        pointer_inside = pointer.kind != Leave && point.x >= 0 && point.y >= 0 &&
+            point.x < gtk_widget_get_width(root) && point.y < gtk_widget_get_height(root);
+        const bool handled = target->pointer_event(pointer);
+        refresh_cursor();
+        return (pointer.kind == Down && gdk_event_triggers_context_menu(event) &&
+                target->context_menu(point.x, point.y)) || handled;
+    }
+};
+
+using GtkMimeList = std::vector<std::pair<std::string, std::string>>;
+
+GtkMimeList transfer_mimes(GdkContentFormats* formats) {
+    gsize count = 0;
+    const auto types = gdk_content_formats_get_mime_types(formats, &count);
+    GtkMimeList result;
+    if (gdk_content_formats_contain_mime_type(formats, ui::kTransferEnvelope.data()))
+        result.emplace_back(ui::kTransferEnvelope, ui::kTransferEnvelope);
+    for (gsize i = 0; i < count && result.size() < 65; ++i) {
+        const std::string_view native = types[i];
+        const auto mime = native == "text/plain;charset=utf-8" || native == "UTF8_STRING"
+            ? std::string_view("text/plain") : native;
+        if (!ui::transfer_mime_supported(mime)) continue;
+        const auto found = std::ranges::find(result, mime, &GtkMimeList::value_type::first);
+        if (found == result.end()) result.emplace_back(mime, native);
+        else if (native == mime) found->second = native;
+    }
+    return result;
+}
+
+GdkContentProvider* transfer_provider(const ui::TransferData& data) {
+    const auto envelope = ui::encode_transfer(data);
+    if (!envelope || data.empty()) return nullptr;
+    std::map<std::string, const ui::TransferBytes*, std::less<>> formats;
+    formats.emplace(ui::kTransferEnvelope, &*envelope);
+    for (const auto& item : data)
+        for (const auto& [mime, bytes] : item.formats) formats.try_emplace(mime, &bytes);
+    if (const auto plain = formats.find("text/plain"); plain != formats.end())
+        formats.emplace("text/plain;charset=utf-8", plain->second);
+    std::vector<GdkContentProvider*> providers;
+    providers.reserve(formats.size());
+    for (const auto& [mime, bytes] : formats) {
+        auto* value = g_bytes_new(bytes->data(), bytes->size());
+        providers.push_back(gdk_content_provider_new_for_bytes(mime.c_str(), value));
+        g_bytes_unref(value);
+    }
+    return gdk_content_provider_new_union(providers.data(), providers.size());
+}
+
+// Read each advertised type without blocking the display's dispatch thread.
+struct GtkTransferRead {
+    GObject* source;
+    GtkMimeList formats;
+    ui::TransferRead complete;
+    GInputStream* stream = nullptr;
+    GCancellable* cancel = nullptr;
+    gulong changed = 0;
+    size_t index = 0;
+    bool open_failed = false;
+    size_t remaining = ui::kMaxTransferBytes;
+    std::array<const char*, 2> native{};
+    ui::TransferItem item;
+    ui::TransferBytes bytes;
+
+    GtkTransferRead(GObject* value, GtkMimeList types, ui::TransferRead callback)
+        : source(G_OBJECT(g_object_ref(value))), formats(std::move(types)), complete(std::move(callback)) {}
+
+    ~GtkTransferRead() {
+        if (changed) g_signal_handler_disconnect(source, changed);
+        g_clear_object(&cancel);
+        g_clear_object(&stream);
+        g_object_unref(source);
+    }
+
+    static void finish(std::unique_ptr<GtkTransferRead> self, std::optional<ui::TransferData> data) noexcept {
+        try { self->complete(std::move(data)); }
+        catch (...) {}
+    }
+
+    static void next(std::unique_ptr<GtkTransferRead> self) noexcept {
+        if (self->cancel && g_cancellable_is_cancelled(self->cancel))
+            return finish(std::move(self), std::nullopt);
+        if (self->index == self->formats.size()) {
+            if (self->open_failed && self->item.formats.empty())
+                return finish(std::move(self), std::nullopt);
+            ui::TransferData result;
+            try {
+                if (!self->item.formats.empty()) result.push_back(std::move(self->item));
+            } catch (...) { return finish(std::move(self), std::nullopt); }
+            return finish(std::move(self), std::move(result));
+        }
+        self->native[0] = self->formats[self->index].second.c_str();
+        auto* read = self.release();
+        if (GDK_IS_CLIPBOARD(read->source))
+            gdk_clipboard_read_async(GDK_CLIPBOARD(read->source), read->native.data(),
+                                     G_PRIORITY_DEFAULT, read->cancel, opened, read);
+        else
+            gdk_drop_read_async(GDK_DROP(read->source), read->native.data(),
+                                G_PRIORITY_DEFAULT, read->cancel, opened, read);
+    }
+
+    static void opened(GObject* source, GAsyncResult* result, gpointer data) noexcept {
+        auto self = std::unique_ptr<GtkTransferRead>(static_cast<GtkTransferRead*>(data));
+        const char* mime = nullptr;
+        self->stream = GDK_IS_CLIPBOARD(source)
+            ? gdk_clipboard_read_finish(GDK_CLIPBOARD(source), result, &mime, nullptr)
+            : gdk_drop_read_finish(GDK_DROP(source), result, &mime, nullptr);
+        if (self->stream) return read_chunk(std::move(self));
+        self->open_failed = true;
+        ++self->index;
+        next(std::move(self));
+    }
+
+    static void read_chunk(std::unique_ptr<GtkTransferRead> self) noexcept {
+        auto* read = self.release();
+        g_input_stream_read_bytes_async(read->stream, 64 * 1024, G_PRIORITY_DEFAULT, read->cancel,
+                                        chunk, read);
+    }
+
+    static void chunk(GObject* source, GAsyncResult* result, gpointer data) noexcept {
+        auto self = std::unique_ptr<GtkTransferRead>(static_cast<GtkTransferRead*>(data));
+        auto value = std::unique_ptr<GBytes, decltype(&g_bytes_unref)>(
+            g_input_stream_read_bytes_finish(G_INPUT_STREAM(source), result, nullptr), g_bytes_unref);
+        try {
+            if (!value || (self->cancel && g_cancellable_is_cancelled(self->cancel)))
+                return finish(std::move(self), std::nullopt);
+            gsize size = 0;
+            const auto* bytes = static_cast<const uint8_t*>(g_bytes_get_data(value.get(), &size));
+            if (size) {
+                if (self->bytes.size() > self->remaining || size > self->remaining - self->bytes.size())
+                    return finish(std::move(self), std::nullopt);
+                self->bytes.insert(self->bytes.end(), bytes, bytes + size);
+                return read_chunk(std::move(self));
+            }
+            const auto& [mime, native] = self->formats[self->index++];
+            if (mime == ui::kTransferEnvelope) {
+                if (auto decoded = ui::decode_transfer(self->bytes))
+                    return finish(std::move(self), std::move(decoded));
+            } else {
+                const size_t used = 12 + mime.size() + self->bytes.size();
+                if (used > self->remaining) return finish(std::move(self), std::nullopt);
+                self->remaining -= used;
+                self->item.formats.emplace(mime, std::move(self->bytes));
+            }
+            self->bytes.clear();
+            g_clear_object(&self->stream);
+            next(std::move(self));
+        } catch (...) {
+            if (self) finish(std::move(self), std::nullopt);
+        }
+    }
+};
+
+void start_transfer_read(GObject* source, GtkMimeList formats, ui::TransferRead complete) {
+    auto read = std::make_unique<GtkTransferRead>(source, std::move(formats), std::move(complete));
+    if (GDK_IS_CLIPBOARD(source)) {
+        read->cancel = g_cancellable_new();
+        read->changed = g_signal_connect_swapped(source, "changed", G_CALLBACK(g_cancellable_cancel), read->cancel);
+    }
+    GtkTransferRead::next(std::move(read));
+}
+
+struct GtkDropBinding {
+    std::weak_ptr<ui::SimWindow> scene;
+    float x = 0, y = 0;
+};
+
+using GtkDropBindingRef = std::shared_ptr<GtkDropBinding>;
+constexpr auto kDropTargetKey = "kovar-drop-target";
+constexpr auto kDragSourceKey = "kovar-drag-source";
+
+GdkDragAction hover_drop(GtkDropTargetAsync*, GdkDrop* drop, double x, double y, gpointer opaque) {
+    const auto binding = *static_cast<GtkDropBindingRef*>(opaque);
+    binding->x = static_cast<float>(x);
+    binding->y = static_cast<float>(y);
+    const auto scene = binding->scene.lock();
+    if (!scene) return static_cast<GdkDragAction>(0);
+    try {
+        ui::TransferItem item;
+        for (const auto& [mime, format] : transfer_mimes(gdk_drop_get_formats(drop)))
+            if (mime != ui::kTransferEnvelope) item.formats.try_emplace(mime);
+        ui::TransferData offer;
+        if (!item.formats.empty()) offer.push_back(std::move(item));
+        if ((gdk_drop_get_actions(drop) & GDK_ACTION_COPY) &&
+            scene->drop_event({binding->x, binding->y, ui::DropPhase::Hover, std::move(offer)}))
+            return GDK_ACTION_COPY;
+    } catch (...) {}
+    return static_cast<GdkDragAction>(0);
+}
+
+class GtkSurfaceInput : public std::enable_shared_from_this<GtkSurfaceInput> {
+public:
+    GtkSurfaceInput(GtkWidget* widget, GtkWidget* root, std::shared_ptr<const ui::TextInputClient> client)
+        : widget_(widget), root_(root), client_(std::move(client)), context_(gtk_im_multicontext_new()),
+          was_focusable_(gtk_widget_get_focusable(widget)) {
+        gtk_im_context_set_client_widget(context_, widget_);
+        gtk_im_context_set_use_preedit(context_, TRUE);
+        g_signal_connect(context_, "preedit-changed", G_CALLBACK(+[](GtkIMContext*, gpointer data) {
+            auto self = static_cast<GtkSurfaceInput*>(data)->shared_from_this();
+            self->preedit_changed();
+        }), this);
+        g_signal_connect(context_, "commit", G_CALLBACK(+[](GtkIMContext*, const char* value, gpointer data) {
+            auto self = static_cast<GtkSurfaceInput*>(data)->shared_from_this();
+            if (!self->focused_ || self->resetting_) return;
+            if (const auto text = input_utf16(value)) {
+                self->clear_cancel();
+                self->client_->replace_text(std::nullopt, *text);
+                self->update_geometry();
+            }
+        }), this);
+        g_signal_connect(widget_, "notify::has-focus", G_CALLBACK(+[](GtkWidget*, GParamSpec*, gpointer data) {
+            auto self = static_cast<GtkSurfaceInput*>(data)->shared_from_this();
+            self->update_focus();
+        }), this);
+        keys_ = gtk_event_controller_legacy_new();
+        gtk_event_controller_set_propagation_phase(keys_, GTK_PHASE_CAPTURE);
+        g_signal_connect(keys_, "event", G_CALLBACK(+[](GtkEventController*, GdkEvent* event, gpointer data) -> gboolean {
+            auto self = static_cast<GtkSurfaceInput*>(data)->shared_from_this();
+            return self->key(event);
+        }), this);
+        gtk_widget_add_controller(widget_, keys_);
+    }
+
+    ~GtkSurfaceInput() { g_object_unref(context_); }
+
+    void attach() {
+        gtk_widget_set_focusable(widget_, TRUE);
+        update_focus();
+    }
+
+    void disconnect(bool cancel) {
+        clear_cancel();
+        if (!widget_) return;
+        g_signal_handlers_disconnect_by_data(widget_, this);
+        g_signal_handlers_disconnect_by_data(context_, this);
+        g_signal_handlers_disconnect_by_data(keys_, this);
+        GtkWidget* widget = std::exchange(widget_, nullptr);
+        gtk_widget_remove_controller(widget, keys_);
+        if (std::exchange(focused_, false)) gtk_im_context_focus_out(context_);
+        gtk_im_context_set_client_widget(context_, nullptr);
+        gtk_widget_set_focusable(widget, was_focusable_);
+        if (cancel) client_->cancel_composition();
+    }
+
+    [[nodiscard]] GtkIMContext* context() const noexcept { return context_; }
+    [[nodiscard]] bool focused() const noexcept { return focused_; }
+    [[nodiscard]] bool composing() const { return focused_ && client_->composing(); }
+
+    void update_geometry() const {
+        if (!focused_) return;
+        const auto bounds = client_->caret_bounds();
+        if (!widget_ || !bounds || !valid_rect(*bounds)) return;
+        graphene_matrix_t transform;
+        if (!gtk_widget_compute_transform(root_, widget_, &transform)) return;
+        const auto rect = GRAPHENE_RECT_INIT(bounds->x, bounds->y, bounds->w, bounds->h);
+        graphene_rect_t local;
+        graphene_matrix_transform_bounds(&transform, &rect, &local);
+        if (!valid_rect({local.origin.x, local.origin.y, local.size.width, local.size.height})) return;
+        // Saturate before converting to the platform integer coordinates.
+        const auto pixel = [](double value) {
+            return static_cast<int>(std::clamp(value, double(INT_MIN), double(INT_MAX)));
+        };
+        const GdkRectangle caret{
+            pixel(std::floor(local.origin.x)), pixel(std::floor(local.origin.y)),
+            pixel(std::ceil(local.size.width)), pixel(std::ceil(local.size.height)),
+        };
+        gtk_im_context_set_cursor_location(context_, &caret);
+    }
+
+private:
+    void update_focus() {
+        if (!widget_) return;
+        const bool focused = gtk_widget_has_focus(widget_);
+        if (focused == focused_) return;
+        focused_ = focused;
+        if (focused) {
+            gtk_im_context_focus_in(context_);
+            update_geometry();
+        } else {
+            gtk_im_context_focus_out(context_);
+            cancel_composition();
+        }
+    }
+
+    void clear_cancel() {
+        if (cancel_idle_) g_source_remove(std::exchange(cancel_idle_, 0));
+    }
+
+    void cancel_composition() {
+        clear_cancel();
+        resetting_ = true;
+        gtk_im_context_reset(context_);
+        client_->cancel_composition();
+        resetting_ = false;
+        update_geometry();
+    }
+
+    void preedit_changed() {
+        if (!focused_ || resetting_) return;
+        char* utf8 = nullptr;
+        int cursor = 0;
+        gtk_im_context_get_preedit_string(context_, &utf8, nullptr, &cursor);
+        const std::unique_ptr<char, decltype(&g_free)> value(utf8, g_free);
+        if (!widget_ || !focused_ || resetting_) return;
+        if (!utf8 || *utf8 == '\0') {
+            // IMs may clear preedit and emit commit in either order. Keep the
+            // replacement target live until the current dispatch completes.
+            if (cancel_idle_ || !client_->composing()) return;
+            if (!widget_ || !focused_ || resetting_ || cancel_idle_) return;
+            using WeakInput = std::weak_ptr<GtkSurfaceInput>;
+            cancel_idle_ = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, +[](gpointer data) -> gboolean {
+                if (auto self = static_cast<WeakInput*>(data)->lock()) {
+                    self->cancel_idle_ = 0;
+                    self->client_->cancel_composition();
+                    self->update_geometry();
+                }
+                return G_SOURCE_REMOVE;
+            }, new WeakInput(weak_from_this()), +[](gpointer data) {
+                delete static_cast<WeakInput*>(data);
+            });
+            return;
+        }
+        const auto text = input_utf16(utf8);
+        if (!text) return;
+        const auto chars = g_utf8_strlen(utf8, -1);
+        const auto prefix = g_utf8_offset_to_pointer(utf8, std::clamp<glong>(cursor, 0, chars));
+        const auto before_caret = input_utf16(utf8, prefix - utf8);
+        if (!before_caret) return;
+        const auto caret = static_cast<uint32_t>(before_caret->size());
+        clear_cancel();
+        client_->set_marked_text(std::nullopt, *text, {caret, caret});
+        update_geometry();
+    }
+
+    bool key(GdkEvent* event) {
+        const auto type = gdk_event_get_event_type(event);
+        if (!focused_ || (type != GDK_KEY_PRESS && type != GDK_KEY_RELEASE)) return false;
+        const bool escape = type == GDK_KEY_PRESS && gdk_key_event_get_keyval(event) == GDK_KEY_Escape;
+        const bool cancel = escape && client_->composing();
+        update_geometry();
+        if (!focused_) return false;
+        const bool handled = gtk_im_context_filter_keypress(context_, event);
+        if (cancel) {
+            if (focused_ && (!handled || cancel_idle_)) cancel_composition();
+            return true;
+        }
+        if (handled || !focused_ || type != GDK_KEY_PRESS) return handled;
+        if (gdk_event_get_modifier_state(event) & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK)) return false;
+        switch (gdk_key_event_get_keyval(event)) {
+        case GDK_KEY_Return:
+        case GDK_KEY_KP_Enter: client_->insert_newline(); break;
+        case GDK_KEY_BackSpace: client_->delete_backward(); break;
+        case GDK_KEY_Delete:
+        case GDK_KEY_KP_Delete: client_->delete_forward(); break;
+        default: return false;
+        }
+        update_geometry();
+        return true;
+    }
+
+    GtkWidget* widget_;
+    GtkWidget* root_;
+    std::shared_ptr<const ui::TextInputClient> client_;
+    GtkIMContext* context_;
+    GtkEventController* keys_ = nullptr;
+    guint cancel_idle_ = 0;
+    bool focused_ = false;
+    bool resetting_ = false;
+    bool was_focusable_;
+};
+
+} // namespace
+#endif
+
 struct Gtk4NativeHost::Impl {
     struct Spring {
         float value = 0;
@@ -755,6 +1364,7 @@ struct Gtk4NativeHost::Impl {
         bool has_composite = false;
         uint32_t paint_order = 0;
         std::optional<GpuAttachment> gpu;
+        std::shared_ptr<const ui::TextInputClient> text_input;
         bool native_focus = false;
         bool native_marked = false;
 
@@ -1398,6 +2008,7 @@ struct Gtk4NativeHost::Impl {
         Impl* host = nullptr;
         NodeId id = ui::kNoNode;
         GtkEventController* focus_controller = nullptr;
+        std::shared_ptr<GtkSurfaceInput> text_input;
         std::array<ScrollAxis, 2> scroll;
     };
 
@@ -1675,16 +2286,31 @@ struct Gtk4NativeHost::Impl {
             GTK_ACCESSIBLE_PROPERTY_LABEL, node.name.empty() ? nullptr : node.name.c_str(), -1);
         native.host = this;
         native.id = id;
+        g_object_set_data(G_OBJECT(native.widget), kRichInputNodeId, GUINT_TO_POINTER(id));
         auto& mounted = native_nodes.emplace(id, std::move(native)).first->second;
         if (node.primitive == PrimitiveKind::Input) native_connect_editor(mounted);
         if (GTK_IS_SCROLLED_WINDOW(mounted.widget)) native_connect_scroll(mounted);
         native_apply_css(id);
+        if (auto client = require(id).text_input) native_bind_text_input(id, std::move(client));
+    }
+
+    void native_bind_text_input(NodeId id, std::shared_ptr<const ui::TextInputClient> client) {
+        const auto found = native_nodes.find(id);
+        if (found == native_nodes.end()) return;
+        if (auto previous = std::exchange(found->second.text_input, nullptr)) previous->disconnect(true);
+        if (!client) return;
+        const auto live = native_nodes.find(id);
+        if (live == native_nodes.end() || require(id).text_input != client || live->second.text_input) return;
+        auto input = std::make_shared<GtkSurfaceInput>(live->second.widget, native_root_widget, std::move(client));
+        live->second.text_input = input;
+        input->attach();
     }
 
     void native_destroy_node(NodeId id) {
         const auto found = native_nodes.find(id);
         if (found == native_nodes.end()) return;
         auto& native = found->second;
+        if (auto input = std::exchange(native.text_input, nullptr)) input->disconnect(false);
         hatches.revoke(native.hatch);
         gpu_mounts.erase(id);
         if (native.focus_controller) {
@@ -1920,6 +2546,16 @@ struct Gtk4NativeHost::Impl {
             (void)native;
             native_apply_presented_composite(id, require(id).presented_composite());
         }
+        native_refresh_text_input();
+    }
+
+    void native_refresh_text_input() const {
+        const auto found = std::ranges::find_if(native_nodes, [](const auto& entry) {
+            return entry.second.text_input && entry.second.text_input->focused();
+        });
+        if (found == native_nodes.end()) return;
+        const auto input = found->second.text_input;
+        input->update_geometry();
     }
 
     void native_sync_structure() {
@@ -1973,6 +2609,7 @@ struct Gtk4NativeHost::Impl {
         for (const NodeId id : updates) native_sync_node(id);
         native_present_gpu_frames();
         native_clear_dirty();
+        native_refresh_text_input();
     }
 
     bool native_initialize(std::string* error) {
@@ -2005,8 +2642,19 @@ struct Gtk4NativeHost::Impl {
         return true;
     }
 
-    void native_shutdown() {
+    void native_shutdown(bool retain_bindings = false) {
         finish_confirmation(ui::AgentDecision::Cancel);
+        NodeId focused = ui::kNoNode;
+        std::shared_ptr<const ui::TextInputClient> client;
+        if (retain_bindings) {
+            for (const auto& [id, native] : native_nodes) {
+                if (native.text_input && native.text_input->focused()) {
+                    focused = id;
+                    client = require(id).text_input;
+                    break;
+                }
+            }
+        }
         if (native_root_widget && native_tick_id != 0) {
             gtk_widget_remove_tick_callback(native_root_widget, native_tick_id);
         }
@@ -2025,6 +2673,17 @@ struct Gtk4NativeHost::Impl {
             detail::cancel_native_file_choosers(window);
             gtk_window_destroy(GTK_WINDOW(window));
             g_object_unref(window);
+        }
+        const auto still_bound = [&] {
+            const auto found = nodes.find(focused);
+            return found != nodes.end() && found->second.text_input == client;
+        };
+        try {
+            if (client && still_bound() && client->composing() && still_bound()) {
+                client->set_marked_text(std::nullopt, u"", {});
+            }
+        } catch (...) {
+            // Text callbacks must not unwind through native teardown.
         }
     }
 #endif
@@ -2049,6 +2708,16 @@ Gtk4NativeHost& Gtk4NativeHost::operator=(Gtk4NativeHost&&) noexcept = default;
 void Gtk4NativeHost::apply_mount_batch(const MountBatch& batch) {
     if (batch.bytes().empty()) return;
     impl_->apply_batch(batch);
+#if defined(KOVAR_HAVE_GTK4)
+    if (auto* root = native_root()) {
+        if (auto* controller = g_object_get_data(G_OBJECT(root), kRichInputKey)) {
+            // A cursor notification can replace the binding during refresh.
+            const auto retained_controller = own_object(G_OBJECT(g_object_ref(controller)));
+            auto* input = static_cast<GtkRichInput*>(g_object_get_data(retained_controller.get(), kRichInputKey));
+            input->refresh_cursor();
+        }
+    }
+#endif
 }
 
 void Gtk4NativeHost::set_linux_props(NodeId id, const LinuxProps& props) {
@@ -2200,11 +2869,22 @@ void Gtk4NativeHost::set_human_editing(NodeId id, bool focused, bool composing) 
 }
 
 bool Gtk4NativeHost::has_marked_text() const noexcept {
+#if defined(KOVAR_HAVE_GTK4)
+    for (const auto& [id, node] : impl_->native_nodes) {
+        const auto input = node.text_input;
+        if (input && input->composing()) return true;
+    }
+#endif
     return impl_->explicit_marked.has_value() ||
            std::ranges::any_of(impl_->nodes, [](const auto& pair) { return pair.second.native_marked; });
 }
 
 std::optional<NodeId> Gtk4NativeHost::focused_editing_node() const noexcept {
+#if defined(KOVAR_HAVE_GTK4)
+    for (const auto& [id, node] : impl_->native_nodes) {
+        if (node.text_input && node.text_input->focused()) return id;
+    }
+#endif
     for (const auto& [id, state] : impl_->nodes) {
         if (state.native_focus) return id;
     }
@@ -2220,6 +2900,218 @@ void Gtk4NativeHost::end_human_editing() {
 void Gtk4NativeHost::flush_deferred_text() { impl_->flush_deferred_text(); }
 
 size_t Gtk4NativeHost::deferred_text_updates() const noexcept { return impl_->deferred_text.size(); }
+
+bool bind_input(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
+#ifdef KOVAR_HAVE_GTK4
+    auto* root = host.native_root();
+    if (!root) return false;
+    const auto root_ref = own_object(GTK_WIDGET(g_object_ref(root)));
+    const auto next = scene.lock();
+    std::shared_ptr<ui::SimWindow> previous;
+    graphene_point_t point{};
+    auto* previous_controller = static_cast<GtkEventController*>(g_object_get_data(G_OBJECT(root), kRichInputKey));
+    const auto retained_controller = own_object(
+        previous_controller ? GTK_EVENT_CONTROLLER(g_object_ref(previous_controller)) : nullptr);
+    GtkRichInput* previous_input = nullptr;
+    if (previous_controller) {
+        previous_input = static_cast<GtkRichInput*>(g_object_get_data(G_OBJECT(previous_controller), kRichInputKey));
+        previous = previous_input->scene.lock();
+        if (previous && previous == next) return true;
+        point = previous_input->point;
+        previous_input->scene.reset();
+    }
+    GtkEventController* controller = nullptr;
+    if (next) {
+        controller = gtk_event_controller_legacy_new();
+        gtk_event_controller_set_propagation_phase(controller, GTK_PHASE_CAPTURE);
+        auto* input = new GtkRichInput{root, std::move(scene)};
+        g_signal_connect_data(controller, "event",
+            G_CALLBACK(+[](GtkEventController*, GdkEvent* event, gpointer data) -> gboolean {
+                try { return static_cast<GtkRichInput*>(data)->event(event); }
+                catch (...) { return FALSE; }
+            }), input, +[](gpointer data, GClosure*) { delete static_cast<GtkRichInput*>(data); },
+            G_CONNECT_DEFAULT);
+        g_object_set_data(G_OBJECT(controller), kRichInputKey, input);
+    }
+    // A cursor notification can rebind again. Publish the new binding before
+    // restoring the old cursor, and retain the old controller through the call.
+    g_object_set_data(G_OBJECT(root), kRichInputKey, controller);
+    if (controller) gtk_widget_add_controller(root, controller);
+    if (previous_controller) {
+        gtk_widget_remove_controller(root, previous_controller);
+        previous_input->reset_cursor();
+    }
+    if (previous && previous->has_pointer_capture()) {
+        try { previous->pointer_event({ui::PointerKind::Cancel, point.x, point.y}); }
+        catch (...) {}
+    }
+    return true;
+#else
+    (void)host;
+    (void)scene;
+    return false;
+#endif
+}
+
+ui::Transfer host_transfer(Gtk4NativeHost& host, void* clipboard) {
+#ifdef KOVAR_HAVE_GTK4
+    auto* root = host.native_root();
+    auto* native = clipboard ? GDK_CLIPBOARD(clipboard) : root ? gtk_widget_get_clipboard(root) : nullptr;
+    if (!native) return {};
+    const auto board = std::shared_ptr<GdkClipboard>(GDK_CLIPBOARD(g_object_ref(native)), g_object_unref);
+    return {
+        .write_clipboard = [board](const ui::TransferData& data) {
+            auto* provider = transfer_provider(data);
+            if (!provider) return false;
+            const bool result = gdk_clipboard_set_content(board.get(), provider);
+            g_object_unref(provider);
+            return result;
+        },
+        .read_clipboard = [board](ui::TransferRead complete) {
+            start_transfer_read(G_OBJECT(board.get()), transfer_mimes(gdk_clipboard_get_formats(board.get())),
+                                std::move(complete));
+        },
+    };
+#else
+    (void)host;
+    (void)clipboard;
+    return {};
+#endif
+}
+
+bool bind_drop_target(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
+#ifdef KOVAR_HAVE_GTK4
+    auto* root = host.native_root();
+    if (!root) return false;
+    auto* controller = static_cast<GtkEventController*>(g_object_get_data(G_OBJECT(root), kDropTargetKey));
+    if (controller) {
+        g_object_set_data(G_OBJECT(root), kDropTargetKey, nullptr);
+        gtk_widget_remove_controller(root, controller);
+    }
+    if (scene.expired()) return true;
+    auto* target = gtk_drop_target_async_new(nullptr, GDK_ACTION_COPY);
+    auto* binding = new GtkDropBindingRef(std::make_shared<GtkDropBinding>(GtkDropBinding{std::move(scene)}));
+    g_object_set_data_full(G_OBJECT(target), kDropTargetKey, binding,
+                           +[](gpointer data) { delete static_cast<GtkDropBindingRef*>(data); });
+    g_signal_connect(target, "accept", G_CALLBACK(+[](GtkDropTargetAsync*, GdkDrop* drop, gpointer data) -> gboolean {
+        const auto live = *static_cast<GtkDropBindingRef*>(data);
+        try { return !live->scene.expired() && !transfer_mimes(gdk_drop_get_formats(drop)).empty(); }
+        catch (...) { return FALSE; }
+    }), binding);
+    g_signal_connect(target, "drag-enter", G_CALLBACK(hover_drop), binding);
+    g_signal_connect(target, "drag-motion", G_CALLBACK(hover_drop), binding);
+    g_signal_connect(target, "drag-leave", G_CALLBACK(+[](GtkDropTargetAsync*, GdkDrop*, gpointer data) {
+        const auto live = *static_cast<GtkDropBindingRef*>(data);
+        try {
+            if (const auto scene = live->scene.lock())
+                scene->drop_event({live->x, live->y, ui::DropPhase::Leave, {}});
+        } catch (...) {}
+    }), binding);
+    g_signal_connect(target, "drop", G_CALLBACK((+[](GtkDropTargetAsync*, GdkDrop* drop,
+                                                  double x, double y, gpointer data) -> gboolean {
+        const auto live = *static_cast<GtkDropBindingRef*>(data);
+        if (live->scene.expired() || !(gdk_drop_get_actions(drop) & GDK_ACTION_COPY)) return FALSE;
+        try {
+            auto formats = transfer_mimes(gdk_drop_get_formats(drop));
+            if (formats.empty()) return FALSE;
+            auto complete = [weak = std::weak_ptr<GtkDropBinding>(live), drop, x, y](auto items) {
+                bool accepted = false;
+                try {
+                    if (const auto active = weak.lock()) {
+                        if (const auto scene = active->scene.lock(); scene && items && !items->empty())
+                            accepted = scene->drop_event({float(x), float(y), ui::DropPhase::Drop, std::move(*items)});
+                    }
+                } catch (...) {}
+                gdk_drop_finish(drop, accepted ? GDK_ACTION_COPY : static_cast<GdkDragAction>(0));
+            };
+            start_transfer_read(G_OBJECT(drop), std::move(formats), std::move(complete));
+            return TRUE;
+        } catch (...) { return FALSE; }
+    })), binding);
+    gtk_widget_add_controller(root, GTK_EVENT_CONTROLLER(target));
+    g_object_set_data(G_OBJECT(root), kDropTargetKey, target);
+    return true;
+#else
+    (void)host;
+    (void)scene;
+    return false;
+#endif
+}
+
+bool set_drag_data(Gtk4NativeHost& host, const ui::TransferData& data) {
+#ifdef KOVAR_HAVE_GTK4
+    auto* root = host.native_root();
+    if (!root) return false;
+    auto* provider = data.empty() ? nullptr : transfer_provider(data);
+    if (!data.empty() && !provider) return false;
+    auto* source = static_cast<GtkDragSource*>(g_object_get_data(G_OBJECT(root), kDragSourceKey));
+    if (!source && !provider) return true;
+    if (!source) {
+        source = gtk_drag_source_new();
+        gtk_drag_source_set_actions(source, GDK_ACTION_COPY);
+        g_signal_connect(source, "drag-begin", G_CALLBACK((+[](GtkDragSource* drag,
+                                                              GdkDrag*, gpointer data) {
+            // GdkDrag retains the provider for the active session.
+            gtk_drag_source_set_content(drag, nullptr);
+            auto* root = GTK_WIDGET(data);
+            auto* controller = g_object_get_data(G_OBJECT(root), kRichInputKey);
+            if (!controller) return;
+            auto* input = static_cast<GtkRichInput*>(g_object_get_data(G_OBJECT(controller), kRichInputKey));
+            const auto scene = input->scene.lock();
+            try {
+                if (scene && scene->has_pointer_capture())
+                    scene->pointer_event({ui::PointerKind::Cancel, input->point.x, input->point.y});
+            } catch (...) {}
+        })), root);
+        gtk_widget_add_controller(root, GTK_EVENT_CONTROLLER(source));
+        g_object_set_data(G_OBJECT(root), kDragSourceKey, source);
+    }
+    gtk_drag_source_set_content(source, provider);
+    if (provider) g_object_unref(provider);
+    return true;
+#else
+    (void)host;
+    (void)data;
+    return false;
+#endif
+}
+
+bool Gtk4NativeHost::bind_text_input(NodeId id, std::shared_ptr<const ui::TextInputClient> client) {
+    const auto found = impl_->nodes.find(id);
+    if (found == impl_->nodes.end() || (client && !client->complete())) return false;
+    auto& state = found->second;
+    if (state.node.primitive != PrimitiveKind::Canvas && state.node.primitive != PrimitiveKind::View) return false;
+    if (state.text_input == client) return true;
+    state.text_input = client;
+#if defined(KOVAR_HAVE_GTK4)
+    impl_->native_bind_text_input(id, std::move(client));
+#endif
+    return true;
+}
+
+bool Gtk4NativeHost::focus_text_input(NodeId id) {
+#if defined(KOVAR_HAVE_GTK4)
+    const auto found = impl_->native_nodes.find(id);
+    return found != impl_->native_nodes.end() && found->second.text_input &&
+           gtk_widget_grab_focus(found->second.widget);
+#else
+    (void)id;
+    return false;
+#endif
+}
+
+bool Gtk4NativeHost::text_input_composing(NodeId id) const {
+#if defined(KOVAR_HAVE_GTK4)
+    const auto found = impl_->native_nodes.find(id);
+    if (found != impl_->native_nodes.end()) {
+        const auto input = found->second.text_input;
+        return input && input->composing();
+    }
+#else
+    (void)id;
+#endif
+    return false;
+}
 
 Gtk4GpuSurface Gtk4NativeHost::submit_gpu_frame(NodeId id, Gtk4GpuFrame frame) {
     auto& node = impl_->require(id);
@@ -2368,7 +3260,7 @@ bool Gtk4NativeHost::initialize_native(std::string* error) {
 }
 
 void Gtk4NativeHost::shutdown_native() noexcept {
-    impl_->native_shutdown();
+    impl_->native_shutdown(true);
     if (!impl_->deferred_text.empty()) impl_->flush_deferred_text();
 }
 
@@ -2392,6 +3284,12 @@ _GtkWidget* Gtk4NativeHost::native_root() const noexcept {
 _GtkWidget* Gtk4NativeHost::native_widget(NodeId id) const noexcept {
     const auto found = impl_->native_nodes.find(id);
     return found == impl_->native_nodes.end() ? nullptr : found->second.widget;
+}
+
+_GtkIMContext* Gtk4NativeHost::native_input_context(NodeId id) const noexcept {
+    const auto found = impl_->native_nodes.find(id);
+    return found != impl_->native_nodes.end() && found->second.text_input
+        ? found->second.text_input->context() : nullptr;
 }
 
 _GtkWidget* gtk4_view(ui::HatchView<ui::Gtk4View> view) noexcept {

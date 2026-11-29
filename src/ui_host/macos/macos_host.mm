@@ -4,14 +4,17 @@
 
 #include "../apple_common/agent_bridge.hpp"
 #include "kovar/ui/paint_color.hpp"
+#include "kovar/ui/sim_window.hpp"
 #include "../../ui/prepared_text_coretext.hpp"
 
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -19,6 +22,523 @@
 @end
 @implementation KovarFlippedView
 - (BOOL)isFlipped { return YES; }
+@end
+
+namespace {
+namespace ui = kovar::ui;
+using kovar::ui::Utf16Range;
+const char mounted_node_id = 0;
+
+ui::ModMask input_modifiers(NSEventModifierFlags flags) {
+    using kovar::view_backend::Modifier;
+    return ((flags & NSEventModifierFlagShift) ? Modifier::Shift : 0) |
+           ((flags & NSEventModifierFlagControl) ? Modifier::Control : 0) |
+           ((flags & NSEventModifierFlagOption) ? Modifier::Alt : 0) |
+           ((flags & NSEventModifierFlagCommand) ? Modifier::Meta : 0) |
+           ((flags & NSEventModifierFlagCapsLock) ? Modifier::CapsLock : 0);
+}
+
+ui::PhysicalKey physical_key(unsigned code) {
+    // AppKit virtual key codes (ANSI, ISO and keypad) to HID usages.
+    constexpr uint8_t usages[] = {
+        4,22,7,9,11,10,29,27,6,25,100,5,20,26,8,21,28,23,
+        30,31,32,33,35,34,46,38,36,45,37,39,48,18,24,47,12,19,
+        40,15,13,52,14,51,49,54,56,17,16,55,43,44,53,42,0,41,
+        231,227,225,57,226,224,229,230,228,0,0,0,108,99,0,85,0,87,0,83,
+        0,0,0,84,88,0,86,109,110,103,98,89,90,91,92,93,94,95,111,96,97,
+        0,0,0,62,63,64,60,65,61,66,107,68,0,69,0,104,0,105,0,106,
+        0,0,73,74,75,76,67,77,59,78,58,80,79,81,82,
+    };
+    return code < std::size(usages) ? static_cast<ui::PhysicalKey>(usages[code]) : ui::PhysicalKey::Unknown;
+}
+
+ui::Key logical_key(NSEvent* event) {
+    using enum ui::Key;
+    NSString* chars = event.characters;
+    if (chars.length == 0) return Unknown;
+    if (event.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagCommand))
+        chars = event.charactersIgnoringModifiers;
+    if (chars.length == 0) return Unknown;
+    const auto first = [chars characterAtIndex:0];
+    switch (first) {
+    case '\r': case '\n': case 3: return Enter;
+    case '\t': case NSBackTabCharacter: return Tab;
+    case 0x1b: return Escape;
+    case 8: case 0x7f: return Backspace;
+    case NSDeleteFunctionKey: return Delete;
+    case NSInsertFunctionKey: return Insert;
+    case NSHomeFunctionKey: return Home;
+    case NSEndFunctionKey: return End;
+    case NSPageUpFunctionKey: return PageUp;
+    case NSPageDownFunctionKey: return PageDown;
+    case NSLeftArrowFunctionKey: return ArrowLeft;
+    case NSRightArrowFunctionKey: return ArrowRight;
+    case NSUpArrowFunctionKey: return ArrowUp;
+    case NSDownArrowFunctionKey: return ArrowDown;
+    default:
+        if (first >= NSF1FunctionKey && first <= NSF12FunctionKey)
+            return static_cast<ui::Key>(static_cast<uint32_t>(F1) + first - NSF1FunctionKey);
+        if (first >= 0xd800 && first <= 0xdbff && chars.length >= 2) {
+            const auto second = [chars characterAtIndex:1];
+            return static_cast<ui::Key>(CFStringGetLongCharacterForSurrogatePair(first, second));
+        }
+        return first < 0xf700 || first > 0xf8ff ? static_cast<ui::Key>(first) : Unknown;
+    }
+}
+
+ui::WheelPhase input_wheel_phase(NSEvent* event) {
+    using enum ui::WheelPhase;
+    if (event.momentumPhase) return event.momentumPhase == NSEventPhaseEnded ? End : Momentum;
+    switch (event.phase) {
+    case NSEventPhaseBegan: return Begin;
+    case NSEventPhaseChanged: return Update;
+    case NSEventPhaseEnded: return End;
+    case NSEventPhaseCancelled: return Cancel;
+    default: return None;
+    }
+}
+
+
+
+NSPasteboardType transfer_type(std::string_view mime) {
+    if (mime == "text/plain") return NSPasteboardTypeString;
+    if (mime == "text/html") return NSPasteboardTypeHTML;
+    if (mime == "text/tab-separated-values") return NSPasteboardTypeTabularText;
+    if (mime == "image/png") return NSPasteboardTypePNG;
+    if (mime == "image/jpeg") return @"public.jpeg";
+    if (mime == "image/webp") return @"org.webmproject.webp";
+    if (mime == ui::kTransferEnvelope) return @"org.keel.transfer-envelope.v1";
+    constexpr std::string_view prefix = "application/x-keel-";
+    constexpr char hex[] = "0123456789abcdef";
+    std::string uti = "org.keel.transfer.";
+    for (unsigned char byte : mime.substr(prefix.size())) {
+        uti.push_back(hex[byte >> 4]);
+        uti.push_back(hex[byte & 15]);
+    }
+    return [NSString stringWithUTF8String:uti.c_str()];
+}
+
+std::string transfer_mime(NSPasteboardType type) {
+    if ([type isEqualToString:NSPasteboardTypeString]) return "text/plain";
+    if ([type isEqualToString:NSPasteboardTypeHTML]) return "text/html";
+    if ([type isEqualToString:NSPasteboardTypeTabularText]) return "text/tab-separated-values";
+    if ([type isEqualToString:NSPasteboardTypePNG]) return "image/png";
+    if ([type isEqualToString:@"public.jpeg"]) return "image/jpeg";
+    if ([type isEqualToString:@"org.webmproject.webp"] || [type isEqualToString:@"public.webp"])
+        return "image/webp";
+    constexpr std::string_view prefix = "org.keel.transfer.";
+    const auto* name = type.UTF8String;
+    std::string_view encoded = name ? name : "";
+    if (!encoded.starts_with(prefix)) return {};
+    encoded.remove_prefix(prefix.size());
+    if (encoded.size() % 2 || encoded.size() > 216) return {};
+    const auto digit = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+        return -1;
+    };
+    std::string mime = "application/x-keel-";
+    for (size_t index = 0; index < encoded.size(); index += 2) {
+        const int first = digit(encoded[index]), second = digit(encoded[index + 1]);
+        if (first < 0 || second < 0) return {};
+        mime.push_back(static_cast<char>((first << 4) | second));
+    }
+    return mime;
+}
+
+NSArray<NSPasteboardItem*>* pasteboard_items(const ui::TransferData& data) {
+    const auto envelope = ui::encode_transfer(data);
+    if (!envelope || data.empty()) return nil;
+    auto* items = [NSMutableArray<NSPasteboardItem*> arrayWithCapacity:data.size()];
+    for (const auto& item : data) {
+        auto* native = [[NSPasteboardItem alloc] init];
+        for (const auto& [mime, bytes] : item.formats) {
+            if (![native setData:[NSData dataWithBytes:bytes.data() length:bytes.size()]
+                          forType:transfer_type(mime)]) return nil;
+        }
+        if (items.count == 0 && ![native setData:[NSData dataWithBytes:envelope->data() length:envelope->size()]
+                                         forType:transfer_type(ui::kTransferEnvelope)]) return nil;
+        [items addObject:native];
+    }
+    return items;
+}
+
+std::optional<ui::TransferData> read_pasteboard(NSPasteboard* pasteboard, bool offer = false) {
+    auto* items = pasteboard.pasteboardItems;
+    if (items.count > 256) return {};
+    if (!offer && items.count) {
+        NSData* envelope = [items[0] dataForType:transfer_type(ui::kTransferEnvelope)];
+        if (envelope.length) {
+            if (auto data = ui::decode_transfer({static_cast<const uint8_t*>(envelope.bytes), envelope.length}))
+                return data;
+        }
+    }
+    size_t budget = ui::kMaxTransferBytes;
+    ui::TransferData data;
+    for (NSPasteboardItem* native in items) {
+        ui::TransferItem item;
+        for (NSPasteboardType type in native.types) {
+            const auto mime = transfer_mime(type);
+            if (!ui::transfer_mime_supported(mime) || item.formats.contains(mime)) continue;
+            if (item.formats.size() == 64 || budget < mime.size() + 12) return {};
+            budget -= mime.size() + 12;
+            auto* bytes = offer ? nil : [native dataForType:type];
+            if (!offer && !bytes) continue;
+            if (bytes.length > budget) return {};
+            budget -= bytes.length;
+            ui::TransferBytes value;
+            if (bytes.length) {
+                const auto* start = static_cast<const uint8_t*>(bytes.bytes);
+                value.assign(start, start + bytes.length);
+            }
+            item.formats.emplace(mime, std::move(value));
+        }
+        if (!item.formats.empty()) data.push_back(std::move(item));
+    }
+    return data;
+}
+
+std::optional<Utf16Range> text_range(NSRange range) {
+    constexpr auto limit = std::numeric_limits<uint32_t>::max();
+    if (range.location == NSNotFound || range.location > limit ||
+        range.length > limit - range.location) return {};
+    return Utf16Range{static_cast<uint32_t>(range.location), static_cast<uint32_t>(NSMaxRange(range))};
+}
+
+NSRange ns_range(Utf16Range range) {
+    return NSMakeRange(range.start, range.end - range.start);
+}
+
+std::u16string input_string(id value) {
+    NSString* string = [value isKindOfClass:NSAttributedString.class] ? [value string] : value;
+    std::u16string text(string.length, u'\0');
+    [string getCharacters:reinterpret_cast<unichar*>(text.data()) range:NSMakeRange(0, string.length)];
+    return text;
+}
+
+NSAttributedString* attributed_text(std::u16string_view text) {
+    NSString* string = [[NSString alloc] initWithCharacters:
+        reinterpret_cast<const unichar*>(text.data()) length:text.size()];
+    return [[NSAttributedString alloc] initWithString:string];
+}
+
+NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
+    const auto bounds = root.bounds;
+    const auto y = root.flipped ? NSMinY(bounds) + rect.y : NSMaxY(bounds) - rect.y - rect.h;
+    return NSMakeRect(NSMinX(bounds) + rect.x, y, rect.w, rect.h);
+}
+} // namespace
+
+@interface KovarInputRoot : KovarFlippedView<NSDraggingSource> {
+@public
+    std::weak_ptr<kovar::ui::SimWindow> inputScene;
+    std::weak_ptr<kovar::ui::SimWindow> dropScene;
+    NSArray<NSPasteboardItem*>* pendingDrag;
+    id monitor;
+    id resignObserver;
+    NSTrackingArea* tracking;
+    NSPoint lastPoint;
+    BOOL cursorOverridden;
+}
+- (NSEvent*)routeInput:(NSEvent*)event;
+- (void)refreshInputCursor;
+@end
+
+@implementation KovarInputRoot
+- (void)dealloc {
+    if (monitor) [NSEvent removeMonitor:monitor];
+    if (resignObserver) [NSNotificationCenter.defaultCenter removeObserver:resignObserver];
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (tracking) [self removeTrackingArea:tracking];
+    tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingCursorUpdate | NSTrackingActiveInKeyWindow |
+                NSTrackingInVisibleRect owner:self userInfo:nil];
+    [self addTrackingArea:tracking];
+}
+- (void)refreshInputCursor {
+    if (!self.window || !self.window.keyWindow) return;
+    const auto point = [self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+    const auto scene = inputScene.lock();
+    const bool over = NSPointInRect(point, self.visibleRect);
+    const auto style = scene && (over || scene->has_pointer_capture())
+        ? scene->cursor_at(static_cast<float>(point.x), static_cast<float>(point.y)) : ui::CursorStyle::Auto;
+    using enum ui::CursorStyle;
+    NSCursor* cursor = nil;
+    switch (style) {
+    case Auto: break;
+    case Default: cursor = NSCursor.arrowCursor; break;
+    case IBeam: cursor = NSCursor.IBeamCursor; break;
+    case Pointer: cursor = NSCursor.pointingHandCursor; break;
+    case Crosshair: cursor = NSCursor.crosshairCursor; break;
+    case ResizeEW: cursor = NSCursor.resizeLeftRightCursor; break;
+    case ResizeNS: cursor = NSCursor.resizeUpDownCursor; break;
+    case Grab: cursor = NSCursor.openHandCursor; break;
+    case Grabbing: cursor = NSCursor.closedHandCursor; break;
+    case NotAllowed: cursor = NSCursor.operationNotAllowedCursor; break;
+    }
+    if (!cursor && cursorOverridden && over) {
+        const auto parent_point = [self.superview convertPoint:point fromView:self];
+        auto* hit = [self hitTest:parent_point];
+        cursor = [hit isKindOfClass:NSTextField.class] && ((NSTextField*)hit).isSelectable
+            ? NSCursor.IBeamCursor : NSCursor.arrowCursor;
+    }
+    if (!cursor && cursorOverridden) cursor = NSCursor.arrowCursor;
+    cursorOverridden = style != Auto;
+    [cursor set];
+}
+- (void)cursorUpdate:(NSEvent*)event {
+    [super cursorUpdate:event];
+    [self refreshInputCursor];
+}
+- (NSDragOperation)sendDrop:(id<NSDraggingInfo>)drag phase:(ui::DropPhase)phase {
+    const auto scene = dropScene.lock();
+    if (!scene) return NSDragOperationNone;
+    const auto point = [self convertPoint:drag.draggingLocation fromView:nil];
+    try {
+        auto items = phase == ui::DropPhase::Leave ? std::optional(ui::TransferData{})
+            : read_pasteboard(drag.draggingPasteboard, phase == ui::DropPhase::Hover);
+        if (!items || (phase == ui::DropPhase::Drop && items->empty())) return NSDragOperationNone;
+        const auto accepted = scene->drop_event({float(point.x), float(point.y), phase, std::move(*items)});
+        return accepted && (drag.draggingSourceOperationMask & NSDragOperationCopy)
+            ? NSDragOperationCopy : NSDragOperationNone;
+    } catch (...) { return NSDragOperationNone; }
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)drag {
+    return [self sendDrop:drag phase:ui::DropPhase::Hover];
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)drag {
+    return [self sendDrop:drag phase:ui::DropPhase::Hover];
+}
+- (void)draggingExited:(id<NSDraggingInfo>)drag { [self sendDrop:drag phase:ui::DropPhase::Leave]; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)drag {
+    return [self sendDrop:drag phase:ui::DropPhase::Drop] != NSDragOperationNone;
+}
+- (NSDragOperation)draggingSession:(NSDraggingSession*)session sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    return NSDragOperationCopy;
+}
+- (BOOL)startPendingDrag:(NSEvent*)event {
+    if (!pendingDrag || event.type != NSEventTypeLeftMouseDragged) return NO;
+    auto* items = [NSMutableArray<NSDraggingItem*> arrayWithCapacity:pendingDrag.count];
+    const auto point = [self convertPoint:event.locationInWindow fromView:nil];
+    auto* image = [[NSImage alloc] initWithSize:NSMakeSize(1, 1)];
+    for (NSPasteboardItem* writer in pendingDrag) {
+        auto* item = [[NSDraggingItem alloc] initWithPasteboardWriter:writer];
+        [item setDraggingFrame:NSMakeRect(point.x, point.y, 1, 1) contents:image];
+        [items addObject:item];
+    }
+    pendingDrag = nil;
+    if (const auto scene = inputScene.lock(); scene && scene->has_pointer_capture())
+        scene->pointer_event({ui::PointerKind::Cancel, float(point.x), float(point.y)});
+    return [self beginDraggingSessionWithItems:items event:event source:self] != nil;
+}
+- (NSEvent*)routeInput:(NSEvent*)event {
+    const auto scene = inputScene.lock();
+    if (!self.window || event.window != self.window) return event;
+    if (!scene && pendingDrag && event.type == NSEventTypeLeftMouseDragged)
+        return [self startPendingDrag:event] ? nil : event;
+    if (!scene) return event;
+    const auto mods = input_modifiers(event.modifierFlags);
+    const auto time = static_cast<uint64_t>(event.timestamp * 1000);
+    if (event.type == NSEventTypeKeyDown) {
+        id responder = self.window.firstResponder;
+        if ([responder isKindOfClass:NSTextView.class] && ((NSTextView*)responder).isFieldEditor)
+            responder = ((NSTextView*)responder).delegate;
+        ui::NodeId focus = ui::kNoNode;
+        if (responder != self.window) {
+            if (![responder isKindOfClass:NSView.class] || ![(NSView*)responder isDescendantOf:self])
+                return event;
+            for (auto* view = (NSView*)responder; view != self; view = view.superview) {
+                auto* id = (NSNumber*)objc_getAssociatedObject(view, &mounted_node_id);
+                if (id) { focus = id.unsignedIntValue; break; }
+            }
+        }
+        return scene->key_event({logical_key(event), physical_key(event.keyCode), mods,
+                                 bool(event.isARepeat), time}, false, focus) ? nil : event;
+    }
+    const auto point = [self convertPoint:event.locationInWindow fromView:nil];
+    if (!scene->has_pointer_capture() && !NSPointInRect(point, self.visibleRect) &&
+        event.type != NSEventTypeMouseExited) return event;
+    if ((event.type == NSEventTypeMouseEntered || event.type == NSEventTypeMouseExited) &&
+        event.trackingArea != tracking) return event;
+    lastPoint = point;
+    const auto x = static_cast<float>(point.x);
+    const auto y = static_cast<float>(point.y);
+    if (event.type == NSEventTypeScrollWheel)
+        return scene->wheel_event(x, y, {static_cast<float>(-event.scrollingDeltaX),
+            static_cast<float>(-event.scrollingDeltaY), bool(event.hasPreciseScrollingDeltas),
+            input_wheel_phase(event), mods}) ? nil : event;
+
+    using enum ui::PointerKind;
+    ui::PointerKind kind;
+    switch (event.type) {
+    case NSEventTypeLeftMouseDown: case NSEventTypeRightMouseDown: case NSEventTypeOtherMouseDown:
+        kind = Down; break;
+    case NSEventTypeLeftMouseUp: case NSEventTypeRightMouseUp: case NSEventTypeOtherMouseUp:
+        kind = Up; break;
+    case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged:
+    case NSEventTypeOtherMouseDragged: kind = Move; break;
+    case NSEventTypeMouseEntered: kind = Enter; break;
+    case NSEventTypeMouseExited: kind = Leave; break;
+    default: return event;
+    }
+    constexpr ui::PointerButton buttons[] = {ui::PointerButton::Primary, ui::PointerButton::Secondary,
+        ui::PointerButton::Middle, ui::PointerButton::Back, ui::PointerButton::Forward};
+    const bool button_event = kind == Down || kind == Up;
+    const auto button = button_event && event.buttonNumber >= 0 && event.buttonNumber < std::size(buttons)
+        ? buttons[event.buttonNumber] : ui::PointerButton::None;
+    const auto clicks = button_event ? static_cast<uint8_t>(std::clamp<NSInteger>(event.clickCount, 0, 255)) : 0;
+    const bool handled = scene->pointer_event({kind, x, y, button, static_cast<uint8_t>(clicks), mods, time});
+    const bool menu = kind == Down && (button == ui::PointerButton::Secondary ||
+        (button == ui::PointerButton::Primary && (mods & kovar::view_backend::Modifier::Control)));
+    return [self startPendingDrag:event] || (menu && scene->context_menu(x, y)) || handled ? nil : event;
+}
+@end
+
+@interface KovarTextInputView : KovarFlippedView<NSTextInputClient> {
+@public
+    std::shared_ptr<const kovar::ui::TextInputClient> client;
+    __weak NSView* hostRoot;
+}
+- (BOOL)showTextDefinition:(kovar::ui::Utf16Range)range;
+@end
+
+@implementation KovarTextInputView
+- (BOOL)acceptsFirstResponder { return bool(client); }
+- (void)mouseDown:(NSEvent*)event {
+    if (client) [self.window makeFirstResponder:self];
+    [super mouseDown:event];
+}
+- (BOOL)resignFirstResponder {
+    const auto active = client;
+    if (active && active->cancel_composition()) [self.inputContext discardMarkedText];
+    return [super resignFirstResponder];
+}
+- (void)keyDown:(NSEvent*)event {
+    if (client) [self interpretKeyEvents:@[event]];
+    else [super keyDown:event];
+}
+- (void)insertText:(id)value replacementRange:(NSRange)range {
+    const auto active = client;
+    if (active && (range.location == NSNotFound || text_range(range))) {
+        active->replace_text(text_range(range), input_string(value));
+        [self.inputContext invalidateCharacterCoordinates];
+    }
+}
+- (void)setMarkedText:(id)value selectedRange:(NSRange)selected replacementRange:(NSRange)range {
+    const auto active = client;
+    if (!active || (range.location != NSNotFound && !text_range(range))) return;
+    const auto text = input_string(value);
+    if (text.size() > std::numeric_limits<uint32_t>::max()) return;
+    const auto end = static_cast<uint32_t>(text.size());
+    const auto local = text_range(selected).value_or(kovar::ui::Utf16Range{end, end});
+    active->set_marked_text(text_range(range), text, {std::min(local.start, end), std::min(local.end, end)});
+    [self.inputContext invalidateCharacterCoordinates];
+}
+- (void)unmarkText {
+    const auto active = client;
+    if (active && active->composing()) active->unmark_text();
+    [self.inputContext invalidateCharacterCoordinates];
+}
+- (void)doCommandBySelector:(SEL)selector {
+    const auto active = client;
+    if (!active) return;
+    if (selector == @selector(insertNewline:)) active->insert_newline();
+    else if (selector == @selector(deleteBackward:)) active->delete_backward();
+    else if (selector == @selector(deleteForward:)) active->delete_forward();
+    else if (selector == @selector(cancelOperation:) && active->cancel_composition()) {
+        [self.inputContext discardMarkedText];
+    } else {
+        [self.nextResponder tryToPerform:selector with:self];
+        return;
+    }
+    [self.inputContext invalidateCharacterCoordinates];
+}
+- (NSRange)selectedRange { return client ? ns_range(client->selection().range()) : NSMakeRange(NSNotFound, 0); }
+- (NSRange)markedRange {
+    const auto mark = client ? client->marked_range() : std::nullopt;
+    return mark && mark->start < mark->end ? ns_range(*mark) : NSMakeRange(NSNotFound, 0);
+}
+- (BOOL)hasMarkedText { return self.markedRange.location != NSNotFound; }
+- (NSArray<NSAttributedStringKey>*)validAttributesForMarkedText { return [NSArray array]; }
+- (NSAttributedString*)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actual {
+    const auto requested = text_range(range);
+    if (actual) *actual = NSMakeRange(NSNotFound, 0);
+    if (!client || !requested) return nil;
+    const auto text = client->text_for_range(*requested);
+    if (text.empty() && range.length != 0) return nil;
+    if (actual) *actual = NSMakeRange(range.location, text.size());
+    return attributed_text(text);
+}
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actual {
+    const auto requested = text_range(range);
+    if (actual) *actual = NSMakeRange(NSNotFound, 0);
+    const auto active = client;
+    NSWindow* window = self.window;
+    NSView* root = hostRoot;
+    if (!active || !requested || !window || root.window != window) return NSZeroRect;
+    const auto bounds = active->bounds_for_range(*requested);
+    if (!bounds || client != active || self.window != window) return NSZeroRect;
+    if (actual) *actual = range;
+    return [window convertRectToScreen:[root convertRect:host_rect(root, *bounds) toView:nil]];
+}
+- (NSUInteger)characterIndexForPoint:(NSPoint)point {
+    const auto active = client;
+    NSWindow* window = self.window;
+    NSView* root = hostRoot;
+    if (!active || !window || root.window != window) return NSNotFound;
+    const auto local = [root convertPoint:[window convertPointFromScreen:point] fromView:nil];
+    const auto bounds = root.bounds;
+    const auto index = active->character_index_at({
+        static_cast<float>(local.x - NSMinX(bounds)),
+        static_cast<float>(root.flipped ? local.y - NSMinY(bounds) : NSMaxY(bounds) - local.y)});
+    return index && client == active && self.window == window ? static_cast<NSUInteger>(*index) : NSNotFound;
+}
+- (BOOL)showTextDefinition:(kovar::ui::Utf16Range)range {
+    const auto active = client;
+    NSWindow* window = self.window;
+    NSView* root = hostRoot;
+    if (!active || !window || root.window != window || range.start >= range.end) return NO;
+    const auto text = active->text_for_range(range);
+    if (text.empty() || client != active || self.window != window) return NO;
+    const auto rect = active->bounds_for_range(range);
+    if (!rect || client != active || self.window != window) return NO;
+    const auto anchor = host_rect(root, *rect);
+    const auto baseline = NSMakePoint(NSMinX(anchor), root.flipped ? NSMaxY(anchor) : NSMinY(anchor));
+    [self showDefinitionForAttributedString:attributed_text(text)
+                                    atPoint:[self convertPoint:baseline fromView:root]];
+    return YES;
+}
+- (void)quickLookWithEvent:(NSEvent*)event {
+    const auto active = client;
+    NSWindow* window = self.window;
+    if (active && window) {
+        const auto point = [window convertPointToScreen:event.locationInWindow];
+        const auto index = [self characterIndexForPoint:point];
+        if (client != active || self.window != window) return;
+        if (index != NSNotFound) {
+            const auto selected = active->selection().range();
+            if (client != active || self.window != window) return;
+            if (index >= selected.start && index < selected.end && [self showTextDefinition:selected]) return;
+            if (client != active || self.window != window) return;
+            constexpr uint32_t context = 64;
+            const auto offset = static_cast<uint32_t>(index);
+            const auto start = offset > context ? offset - context : 0;
+            const auto end = offset + std::min(context, std::numeric_limits<uint32_t>::max() - offset);
+            const auto text = active->text_for_range({start, end});
+            if (client != active || self.window != window) return;
+            if (offset - start < text.size()) {
+                auto word = [attributed_text(text) doubleClickAtIndex:offset - start];
+                if (word.location != NSNotFound) {
+                    word.location += start;
+                    if (auto range = text_range(word); range && [self showTextDefinition:*range]) return;
+                }
+            }
+        }
+    }
+    [super quickLookWithEvent:event];
+}
 @end
 
 @interface KovarPreparedLabel : NSTextField {
@@ -161,6 +681,7 @@ NSView* make_view(PrimitiveKind kind) {
     switch (kind) {
     case PrimitiveKind::View:
     case PrimitiveKind::Canvas:
+        return [[KovarTextInputView alloc] initWithFrame:NSZeroRect];
     case PrimitiveKind::Overlay:
         return [[KovarFlippedView alloc] initWithFrame:NSZeroRect];
     case PrimitiveKind::Text: {
@@ -415,6 +936,10 @@ bool node_is_editing(const Node& node) {
     return node.view.window != nil && node.view.window.firstResponder == node.field;
 }
 
+KovarTextInputView* text_input_view(NSResponder* responder) {
+    return [responder isKindOfClass:KovarTextInputView.class] ? (KovarTextInputView*)responder : nil;
+}
+
 } // namespace
 
 struct MacOsNativeHost::State {
@@ -477,6 +1002,7 @@ struct MacOsNativeHost::State {
         const auto has_text_responder = [](NSWindow* candidate) {
             NSResponder* responder = candidate.firstResponder;
             if ([responder isKindOfClass:NSTextView.class]) return true;
+            if (auto* view = text_input_view(responder); view && view->client) return true;
             if (![responder isKindOfClass:NSTextField.class]) return false;
             NSTextField* field = (NSTextField*)responder;
             return field.editable || field.currentEditor != nil;
@@ -492,6 +1018,11 @@ struct MacOsNativeHost::State {
         if (id == kNoNode) return false;
         const auto found = nodes.find(id);
         return found != nodes.end() && node_is_editing(found->second);
+    }
+
+    void refresh_text_input_geometry() const {
+        auto* view = text_input_view(human_window().firstResponder);
+        if (view && view->client) [view.inputContext invalidateCharacterCoordinates];
     }
 
     void flush_deferred_text() {
@@ -566,6 +1097,8 @@ struct MacOsNativeHost::State {
         NSString* label = copy_string(batch.string(create.name));
         Node node;
         node.view = make_view(kind);
+        objc_setAssociatedObject(node.view, &mounted_node_id, @(id), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (auto* view = text_input_view(node.view)) view->hostRoot = root.view;
         node.kind = kind;
         node.role = role;
         node.parent = create.placement.parent;
@@ -602,6 +1135,7 @@ struct MacOsNativeHost::State {
         siblings.erase(std::find(siblings.begin(), siblings.end(), id));
         [node.view removeFromSuperview];
         for (NodeId removed : subtree) {
+            if (auto* view = text_input_view(nodes.at(removed).view)) view->client.reset();
             gpu_mounts.erase(removed);
             if (auto hatch = hatch_keys.find(removed); hatch != hatch_keys.end()) {
                 hatches.revoke(hatch->second);
@@ -638,7 +1172,7 @@ MacOsNativeHost::MacOsNativeHost(MacOsHostOptions options) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     }
     state_ = std::make_unique<State>(std::move(options));
-    state_->root.view = [[KovarFlippedView alloc] initWithFrame:NSZeroRect];
+    state_->root.view = [[KovarInputRoot alloc] initWithFrame:NSZeroRect];
     state_->root.view.wantsLayer = YES;
 }
 
@@ -658,6 +1192,9 @@ MacOsNativeHost::~MacOsNativeHost() {
             [state_->root.view removeFromSuperview];
         }
         state_->panel = nil;
+    }
+    for (auto& [id, node] : state_->nodes) {
+        if (auto* view = text_input_view(node.view)) view->client.reset();
     }
     [state_->root.view removeFromSuperview];
     for (NodeId id : state_->root.children) [state_->nodes.at(id).view removeFromSuperview];
@@ -690,6 +1227,132 @@ void MacOsNativeHost::attach_to_view(void* parent_view) {
     }
     const LayerTransaction transaction;
     for (const auto& entry : state_->nodes) entry.second.apply_transform();
+    state_->refresh_text_input_geometry();
+}
+
+static bool install_input_monitor(KovarInputRoot* root) {
+    if (root->monitor) return true;
+    __weak KovarInputRoot* weak = root;
+    constexpr auto mask = NSEventMaskKeyDown | NSEventMaskMouseMoved | NSEventMaskMouseEntered |
+        NSEventMaskMouseExited | NSEventMaskScrollWheel | NSEventMaskLeftMouseDown |
+        NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDown |
+        NSEventMaskRightMouseUp | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDown |
+        NSEventMaskOtherMouseUp | NSEventMaskOtherMouseDragged;
+    root->monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent*(NSEvent* event) {
+        auto* active = weak;
+        if (!active) return event;
+        try {
+            NSEvent* routed = [active routeInput:event];
+            if (event.window == active.window) [active refreshInputCursor];
+            return routed;
+        }
+        catch (...) { return event; }
+    }];
+    root->resignObserver = [NSNotificationCenter.defaultCenter
+        addObserverForName:NSWindowDidResignKeyNotification object:nil queue:nil
+        usingBlock:^(NSNotification* note) {
+            auto* active = weak;
+            if (!active || note.object != active.window) return;
+            if (const auto bound = active->inputScene.lock(); bound && bound->has_pointer_capture()) {
+                try {
+                    bound->pointer_event({ui::PointerKind::Cancel, static_cast<float>(active->lastPoint.x),
+                                          static_cast<float>(active->lastPoint.y)});
+                } catch (...) {}
+            }
+        }];
+    return root->monitor != nil;
+}
+
+bool bind_input(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
+    require_main_thread();
+    auto* root = (__bridge KovarInputRoot*)host.native_view();
+    const auto previous = root->inputScene.lock();
+    const auto next = scene.lock();
+    if (next && !install_input_monitor(root)) return false;
+    root->inputScene = std::move(scene);
+    if (previous && previous != next && previous->has_pointer_capture()) {
+        try {
+            previous->pointer_event({ui::PointerKind::Cancel, float(root->lastPoint.x), float(root->lastPoint.y)});
+        } catch (...) {}
+    }
+    [root refreshInputCursor];
+    return true;
+}
+
+ui::Transfer host_transfer(MacOsNativeHost&, void* pasteboard) {
+    require_main_thread();
+    NSPasteboard* board = pasteboard ? (__bridge NSPasteboard*)pasteboard : NSPasteboard.generalPasteboard;
+    return {
+        .write_clipboard = [board](const ui::TransferData& data) {
+            require_main_thread();
+            auto* items = pasteboard_items(data);
+            if (!items) return false;
+            [board clearContents];
+            return bool([board writeObjects:items]);
+        },
+        .read_clipboard = [board](ui::TransferRead complete) {
+            require_main_thread();
+            complete(read_pasteboard(board));
+        },
+    };
+}
+
+bool bind_drop_target(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene,
+                      std::span<const std::string_view> custom_mimes) {
+    require_main_thread();
+    auto* root = (__bridge KovarInputRoot*)host.native_view();
+    if (scene.expired()) {
+        root->dropScene.reset();
+        [root unregisterDraggedTypes];
+        return true;
+    }
+    auto* types = [NSMutableArray<NSPasteboardType> arrayWithArray:@[NSPasteboardTypeString, NSPasteboardTypeHTML,
+        NSPasteboardTypeTabularText, NSPasteboardTypePNG, @"public.jpeg", @"public.webp", @"org.webmproject.webp",
+        transfer_type(ui::kTransferEnvelope)]];
+    for (auto mime : custom_mimes) {
+        if (!ui::transfer_mime_supported(mime)) return false;
+        [types addObject:transfer_type(mime)];
+    }
+    root->dropScene = std::move(scene);
+    [root registerForDraggedTypes:types];
+    return true;
+}
+
+bool set_drag_data(MacOsNativeHost& host, const ui::TransferData& data) {
+    require_main_thread();
+    auto* root = (__bridge KovarInputRoot*)host.native_view();
+    auto* items = data.empty() ? nil : pasteboard_items(data);
+    if (!data.empty() && (!items || !install_input_monitor(root))) return false;
+    root->pendingDrag = items;
+    return true;
+}
+
+bool MacOsNativeHost::bind_text_input(NodeId id, std::shared_ptr<const ui::TextInputClient> client) {
+    require_main_thread();
+    const auto node = state_->nodes.find(id);
+    if (node == state_->nodes.end() || (client && !client->complete())) return false;
+    auto* view = text_input_view(node->second.view);
+    if (!view) return false;
+    const auto previous = view->client;
+    if (previous == client) return true;
+    if (previous && previous->cancel_composition()) [view.inputContext discardMarkedText];
+    view->client = std::move(client);
+    if (!view->client && view.window.firstResponder == view) [view.window makeFirstResponder:nil];
+    state_->refresh_text_input_geometry();
+    return true;
+}
+
+bool MacOsNativeHost::focus_text_input(NodeId id) {
+    require_main_thread();
+    auto* view = text_input_view((__bridge NSView*)native_view_of(id));
+    return view && view->client && [view.window makeFirstResponder:view];
+}
+
+bool MacOsNativeHost::show_text_definition(NodeId id, ui::Utf16Range range) {
+    require_main_thread();
+    KovarTextInputView* view __attribute__((objc_precise_lifetime)) =
+        text_input_view((__bridge NSView*)native_view_of(id));
+    return [view showTextDefinition:range];
 }
 
 void MacOsNativeHost::set_human_editing(bool editing) noexcept {
@@ -706,6 +1369,7 @@ bool MacOsNativeHost::is_human_editing() const {
     NSWindow* window = state_->human_window();
     if (!window) return false;
     NSResponder* responder = window.firstResponder;
+    if (auto* view = text_input_view(responder)) return view.hasMarkedText;
     if ([responder isKindOfClass:NSTextView.class]) return YES;
     if ([responder isKindOfClass:NSTextField.class]) {
         return ((NSTextField*)responder).editable;
@@ -715,7 +1379,9 @@ bool MacOsNativeHost::is_human_editing() const {
 
 bool MacOsNativeHost::has_marked_text() const {
     require_main_thread();
-    NSTextView* editor = active_text_editor(state_->human_window());
+    auto* window = state_->human_window();
+    if (auto* view = text_input_view(window.firstResponder)) return view.hasMarkedText;
+    NSTextView* editor = active_text_editor(window);
     return editor != nil && editor.hasMarkedText;
 }
 
@@ -724,6 +1390,11 @@ std::optional<ui::NodeId> MacOsNativeHost::focused_editing_node() const {
     NSWindow* window = state_->human_window();
     if (!window) return std::nullopt;
     NSResponder* responder = window.firstResponder;
+    if (auto* view = text_input_view(responder); view && view->client) {
+        for (const auto& [id, node] : state_->nodes) {
+            if (node.view == view) return id;
+        }
+    }
     NSText* editor = nil;
     if ([responder isKindOfClass:NSTextView.class]) editor = (NSTextView*)responder;
     else if ([responder isKindOfClass:NSTextField.class]) {
@@ -1028,6 +1699,9 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
             if (state_->nodes.contains(id)) state_->sync_scroll_document(id);
         }
     }
+    state_->refresh_text_input_geometry();
+    auto* root = (KovarInputRoot*)state_->root.view;
+    [root refreshInputCursor];
 }
 
 void MacOsNativeHost::set_spring(NodeId id, std::optional<Spring> spring) {
@@ -1057,6 +1731,7 @@ bool MacOsNativeHost::step_animations(double dt_sec) {
         }
         node.apply_transform();
     }
+    state_->refresh_text_input_geometry();
     return !state_->animating.empty();
 }
 

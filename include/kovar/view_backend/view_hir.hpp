@@ -40,7 +40,7 @@ enum class CodecId : uint16_t {
 
 enum class CallbackRole : uint8_t {
     EventVoid = 0, PureMemoThunk = 1, PackageHostFn = 2,
-    PureChangeValidator = 3, AgentActionEntry = 4,
+    PureChangeValidator = 3, AgentActionEntry = 4, EventInput = 5,
 };
 
 // Stable IDs shared by static props, reactive writes, and style constants.
@@ -57,7 +57,11 @@ enum class PropertyId : uint16_t {
     RowGap = 40, ColumnGap = 41, Order = 42, FontVariantNumeric = 43,
     GridTemplateColumns = 44, GridTemplateRows = 45, GridColumn = 46, GridRow = 47,
     UseSafeArea = 48, UseKeyboardInset = 49,
-    ShaderSource = 50, ShaderUniforms = 51,
+    ShaderSource = 50, ShaderUniforms = 51, Cursor = 52,
+};
+
+enum class CursorStyle : uint8_t {
+    Auto, Default, IBeam, Pointer, Crosshair, ResizeEW, ResizeNS, Grab, Grabbing, NotAllowed,
 };
 
 struct PropertySchema {
@@ -146,7 +150,64 @@ struct ReactiveBinding {
     bool operator==(const ReactiveBinding&) const = default;
 };
 
-enum class BuiltinEventId : uint32_t { Click = 0, Input = 1 };
+enum class BuiltinEventId : uint32_t {
+    Click = 0, Input = 1, Key = 2, Pointer = 3, Wheel = 4, ContextMenu = 5, Drop = 6,
+    Focus = 7, TextInput = 8,
+};
+
+// Printable logical keys are Unicode scalar values. Named keys start above Unicode.
+enum class Key : uint32_t {
+    Unknown = 0, Enter = 0x110000, Tab, Escape, Backspace, Delete, Insert,
+    Home, End, PageUp, PageDown, ArrowLeft, ArrowRight, ArrowUp, ArrowDown,
+    Shift, Control, Alt, Meta, CapsLock, F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+};
+
+// USB HID keyboard usages, independent of the active keyboard layout.
+enum class PhysicalKey : uint16_t {
+    Unknown = 0,
+    A = 4, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    Digit1 = 30, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9, Digit0,
+    Enter = 40, Escape, Backspace, Tab, Space, Minus, Equal, BracketLeft, BracketRight,
+    Backslash, IntlHash, Semicolon, Quote, Backquote, Comma, Period, Slash, CapsLock,
+    F1 = 58, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, PrintScreen, ScrollLock, Pause,
+    Insert, Home, PageUp, Delete, End, PageDown, ArrowRight, ArrowLeft, ArrowDown, ArrowUp,
+    NumLock, NumpadDivide, NumpadMultiply, NumpadSubtract, NumpadAdd, NumpadEnter,
+    Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8, Numpad9,
+    Numpad0, NumpadDecimal, IntlBackslash, ContextMenu, Power, NumpadEqual,
+    ControlLeft = 224, ShiftLeft, AltLeft, MetaLeft, ControlRight, ShiftRight, AltRight, MetaRight,
+};
+
+using ModMask = uint8_t;
+enum Modifier : ModMask { Shift = 1, Control = 2, Alt = 4, Meta = 8, CapsLock = 16 };
+
+struct KeyEvent {
+    Key key = Key::Unknown;
+    PhysicalKey code = PhysicalKey::Unknown;
+    ModMask mods = 0;
+    bool repeat = false;
+    uint64_t timestamp_ms = 0;
+};
+
+enum class PointerKind : uint8_t { Down, Move, Up, Cancel, Enter, Leave };
+enum class PointerButton : uint8_t { None, Primary, Secondary, Middle, Back, Forward };
+struct PointerEvent {
+    PointerKind kind;
+    float x, y;
+    PointerButton button = PointerButton::None;
+    uint8_t clicks = 0;
+    ModMask mods = 0;
+    uint64_t timestamp_ms = 0;
+};
+
+enum class WheelPhase : uint8_t { None, Begin, Update, End, Cancel, Momentum };
+struct WheelEvent {
+    float dx, dy;
+    bool precise = false;
+    WheelPhase phase = WheelPhase::None;
+    ModMask mods = 0;
+};
+
+struct ContextMenuEvent { float x, y; };
 
 struct EventBinding {
     uint32_t event_id = 0;

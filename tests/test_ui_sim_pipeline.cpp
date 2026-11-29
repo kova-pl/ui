@@ -1,4 +1,5 @@
 #include "kovar/ui/sim_window.hpp"
+#include "kovar/ui/workbench.hpp"
 
 #include "evidence.hpp"
 #include "settings_suite.hpp"
@@ -17,6 +18,7 @@
 #include <new>
 #include <source_location>
 #include <sstream>
+#include <utility>
 #if defined(_WIN32)
 #include <malloc.h>
 #endif
@@ -25,8 +27,10 @@ namespace {
 
 thread_local bool count_allocations = false;
 thread_local size_t observed_allocations = 0;
+thread_local bool fail_next_allocation = false;
 
 void observe_allocation() {
+    if (std::exchange(fail_next_allocation, false)) throw std::bad_alloc();
     if (count_allocations) ++observed_allocations;
 }
 
@@ -428,8 +432,8 @@ struct AgentLifecycleFixture {
         sim.attach_agent(unit, sidecar, std::move(host));
     }
 
-    AgentHandle mount() {
-        return sim.mount_agent({
+    AgentMount binding() {
+        return {
             .template_id = 0,
             .structural_slot_id = 1,
             .read = [this] {
@@ -441,8 +445,10 @@ struct AgentLifecycleFixture {
                 if (during_dispatch) during_dispatch();
                 return AgentDispatch{.committed = true};
             },
-        });
+        };
     }
+
+    AgentHandle mount() { return sim.mount_agent(binding()); }
 
     SimWindow sim{{320, 200}};
     ViewHirUnit unit;
@@ -1467,6 +1473,555 @@ void test_sim_agent_generation_across_attachments() {
     check(fresh.at("ok").flag() && fixture.dispatches == 1);
 }
 
+void test_rich_input() {
+    using enum PointerKind;
+    SimWindow sim({120, 80});
+    const auto root = sim.create_node(kNoNode, {.style = {.direction = Direction::Row}});
+    const auto scroll = sim.create_node(root, {.primitive = PrimitiveKind::Scroll,
+                                              .style = {.width = 60, .height = 30}});
+    const auto canvas = sim.create_node(scroll, {.primitive = PrimitiveKind::Canvas,
+                                                .style = {.width = 60, .height = 80}});
+    const auto other = sim.create_node(root, {.style = {.width = 60}});
+    (void)sim.commit();
+    check(sim.hit_test(20, 20) == canvas);
+    check(sim.hit_test(20, 45) == root);
+    check(sim.hit_test(70, 20) == other);
+    sim.clock().advance(17);
+    std::vector<PointerKind> seen;
+    std::vector<PointerKind> other_pointers;
+    int key = 0, wheel = 0, menu = 0, other_keys = 0;
+    sim.on_input_event(canvas, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        check(id == canvas);
+        if (const auto* pointer = std::get_if<PointerEvent>(&event)) {
+            check(pointer->timestamp_ms == 17);
+            seen.push_back(pointer->kind);
+            if (pointer->kind == Down)
+                check(pointer->button == PointerButton::Primary && pointer->clicks == 2);
+        } else if (const auto* press = std::get_if<KeyEvent>(&event)) {
+            check(press->timestamp_ms == 17 && press->key == static_cast<Key>('z') &&
+                  press->code == PhysicalKey::Y && press->mods == kovar::view_backend::Modifier::Control && press->repeat);
+            ++key;
+            return true;
+        }
+        return false;
+    });
+    sim.on_input_event(root, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* scroll = std::get_if<WheelEvent>(&event)) {
+            check(scroll->precise && scroll->phase == WheelPhase::Momentum && scroll->dy == -2);
+            ++wheel;
+            return true;
+        }
+        if (const auto* context = std::get_if<ContextMenuEvent>(&event)) {
+            check(context->x == 10 && context->y == 20);
+            ++menu;
+            return true;
+        }
+        return false;
+    });
+    sim.on_input_event(other, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* pointer = std::get_if<PointerEvent>(&event)) other_pointers.push_back(pointer->kind);
+        if (std::holds_alternative<KeyEvent>(event)) {
+            ++other_keys;
+            return true;
+        }
+        return false;
+    });
+    sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
+    check(sim.has_pointer_capture());
+    sim.pointer_event({Move, 90, 20});
+    sim.pointer_event({Up, 140, 20, PointerButton::Primary});
+    check(!sim.has_pointer_capture() && other_pointers.empty());
+    check((seen == std::vector{Enter, Down, Move, Up, Leave}));
+    check(sim.key_event({Key::Tab}, false, other) && other_keys == 1 && key == 0);
+    check(sim.key_event({static_cast<Key>('z'), PhysicalKey::Y, kovar::view_backend::Modifier::Control, true}));
+    check(sim.wheel_event(10, 20, {0, -2, true, WheelPhase::Momentum}));
+    check(sim.context_menu(10, 20) && key == 1 && wheel == 1 && menu == 1);
+
+    sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
+    sim.pointer_event({Cancel, -20, -20});
+    check(!sim.has_pointer_capture() && seen.back() == Cancel);
+    sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
+    (void)sim.frame([&] {
+        check(sim.has_pointer_capture() && seen.back() == Down);
+        sim.pointer_event({Cancel, -20, -20});
+        sim.pointer_event({Cancel, -20, -20});
+        check(!sim.has_pointer_capture() && seen.back() == Down);
+    });
+    check(seen.back() == Cancel && std::count(seen.begin(), seen.end(), Cancel) == 2);
+    sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
+    sim.remove_node(canvas);
+    sim.pointer_event({Up, 90, 20, PointerButton::Primary});
+    check(!sim.has_pointer_capture());
+
+    SimWindow invalidation({100, 60});
+    NodeSpec root_spec;
+    root_spec.style.direction = Direction::Row;
+    const auto invalidation_root = invalidation.create_node(kNoNode, root_spec);
+    const auto left = invalidation.create_node(invalidation_root, {.style = {.width = 50, .height = 60}});
+    const auto target = invalidation.create_node(left, {.style = {.width = 50, .height = 60}});
+    const auto right = invalidation.create_node(invalidation_root, {.style = {.width = 50, .height = 60}});
+    (void)invalidation.commit();
+    check(invalidation.hit_test(10, 10) == target);
+    invalidation.pointer_event({Down, 10, 10, PointerButton::Primary});
+    check(invalidation.has_pointer_capture());
+    invalidation.set_subtree_inactive(left, true);
+    check(!invalidation.has_pointer_capture());
+    invalidation.set_subtree_inactive(left, false);
+    (void)invalidation.commit();
+
+    check(invalidation.hit_test(10, 10) == target);
+    invalidation.pointer_event({Down, 10, 10, PointerButton::Secondary});
+    check(invalidation.has_pointer_capture());
+    invalidation.remove_node(left);
+    check(!invalidation.has_pointer_capture());
+    (void)invalidation.commit();
+
+    const auto remaining = invalidation.layout().node(right).hitbox.rect;
+    const auto x = remaining.x + remaining.w / 2;
+    const auto y = remaining.y + remaining.h / 2;
+    check(invalidation.hit_test(x, y) == right);
+    invalidation.pointer_event({Down, x, y, PointerButton::Primary});
+    check(invalidation.has_pointer_capture());
+    invalidation.pointer_event({Up, x, y, PointerButton::Secondary});
+    check(invalidation.has_pointer_capture());
+    invalidation.pointer_event({Up, x, y, PointerButton::Primary});
+    check(!invalidation.has_pointer_capture());
+}
+
+void test_transfer_service() {
+    SimWindow sim({80, 40});
+    const auto root = sim.create_node(kNoNode, {});
+    (void)sim.commit();
+    const TransferData data{
+        {{{"text/plain", {'h', 'i'}}, {"text/html", {'<', 'b', '>'}},
+          {"text/tab-separated-values", {'a', '\t', 'b'}}, {"application/x-keel-grid", {0, 12, 0}}}},
+        {{{"image/png", {0x89, 0x50, 0, 0xff}}, {"image/webp", {0, 0xab}}, {"image/jpeg", {0xff, 0xd8}}}},
+    };
+    auto wire = encode_transfer(data);
+    check(wire && decode_transfer(*wire) == data);
+    for (size_t length = 0; length < wire->size(); ++length)
+        check(!decode_transfer(std::span(*wire).first(length)));
+    const auto transfer = sim.transfer();
+    const auto written = kovar_transfer_write(&transfer, wire->data(), wire->size());
+    check(written && kovar_transfer_poll(written) == 0);
+    kovar_transfer_destroy(written);
+    const auto ticket = kovar_transfer_read(&transfer);
+    check(kovar_transfer_poll(ticket) == static_cast<int64_t>(wire->size()));
+    TransferBytes result(wire->size());
+    check(!kovar_transfer_copy(ticket, result.data(), result.size() - 1));
+    check(kovar_transfer_copy(ticket, result.data(), result.size()) && result == *wire);
+    kovar_transfer_destroy(ticket);
+    check(!transfer.write_clipboard({{{{"unsupported/type", {}}}}}));
+    transfer.read_clipboard([&](auto read) { check(read == data); });
+
+    TransferRead complete;
+    const Transfer async{.read_clipboard = [&](TransferRead read) { complete = std::move(read); }};
+    const auto pending = kovar_transfer_read(&async);
+    check(kovar_transfer_poll(pending) == -1);
+    kovar_transfer_destroy(pending);
+    complete(data);
+
+    std::vector<DropPhase> seen;
+    sim.on_input_event(root, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        check(id == root);
+        const auto& drop = std::get<DropEvent>(event);
+        seen.push_back(drop.phase);
+        if (drop.phase == DropPhase::Hover)
+            check(drop.items[0].formats.contains("text/plain") && drop.items[0].formats.at("text/plain").empty());
+        if (drop.phase == DropPhase::Drop) check(drop.items == data);
+        return true;
+    });
+    check(sim.drop_event({10, 10, DropPhase::Hover, {{{{"text/plain", {}}}}}}));
+    check(sim.drop_event({10, 10, DropPhase::Drop, data}));
+    check(sim.drop_event({10, 10, DropPhase::Hover, {{{{"text/plain", {}}}}}}));
+    check(!sim.drop_event({100, 10, DropPhase::Leave, {}}));
+    check((seen == std::vector{DropPhase::Hover, DropPhase::Drop, DropPhase::Hover, DropPhase::Leave}));
+}
+
+void test_cursor_composition() {
+    SimWindow sim({80, 40});
+    const auto root = sim.create_node(kNoNode, {.style = {.direction = Direction::Row}});
+    const auto child = sim.create_node(root, {.style = {.width = 40}});
+    const auto signal = sim.create_signal({EnumTag32, static_cast<uint64_t>(CursorStyle::Grab), {}});
+    sim.bind_signal(root, PropertyId::Cursor, signal);
+    (void)sim.commit();
+    check(sim.cursor_at(10, 10) == CursorStyle::Grab);
+    check(sim.cursor_at(100, 10) == CursorStyle::Auto);
+    check(property_schema(PropertyId::Cursor)->dirty_tier == DIRTY_COMPOSITE);
+
+    sim.pointer_event({PointerKind::Down, 10, 10, PointerButton::Primary});
+    sim.set_signal(signal, {EnumTag32, static_cast<uint64_t>(CursorStyle::Grabbing), {}});
+    const auto batch = sim.commit();
+    check(batch.size() == 0 && sim.last_commit_composite_ops() == 1);
+    check(sim.last_commit_relayout_nodes() == 0 && sim.last_commit_repaint_layers() == 0);
+    check(sim.cursor_at(100, 10) == CursorStyle::Grabbing);
+
+    sim.pointer_event({PointerKind::Cancel, 100, 10});
+    sim.set_cursor(child, CursorStyle::Auto);
+    (void)sim.commit();
+    check(sim.cursor_at(10, 10) == CursorStyle::Auto && sim.cursor_at(50, 10) == CursorStyle::Grabbing);
+    sim.set_cursor(child, CursorStyle::Auto);
+    (void)sim.commit();
+    check(sim.last_commit_composite_ops() == 0);
+}
+
+void test_deferred_pointer_cancel() {
+    using enum PointerKind;
+    for (bool remove : {false, true}) {
+        SimWindow sim({100, 80});
+        const auto root = sim.create_node(kNoNode, {});
+        const auto parent = sim.create_node(root, {.style = {.width = 100, .height = 80}});
+        const auto target = sim.create_node(parent, {.style = {.width = 100, .height = 80}});
+        (void)sim.commit();
+        check(sim.hit_test(10, 10) == target);
+
+        std::vector<NodeId> canceled;
+        sim.on_input_event(parent, [&](SimWindow&, NodeId id, const InputEvent& event) {
+            if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == Cancel)
+                canceled.push_back(id);
+            return false;
+        });
+        sim.on_input_event(target, [&](SimWindow& window, NodeId id, const InputEvent& event) {
+            const auto* pointer = std::get_if<PointerEvent>(&event);
+            if (!pointer) return false;
+            if (pointer->kind == Move) {
+                check(window.has_pointer_capture());
+                window.pointer_event({Cancel, pointer->x, pointer->y});
+                check(!window.has_pointer_capture());
+                if (remove) window.remove_node(parent);
+                else window.set_subtree_inactive(parent, true);
+                check(canceled.empty(), "cancel must wait for the active input handler");
+            } else if (pointer->kind == Cancel) {
+                check(!window.is_interactive(id) && pointer->x == 110 && pointer->y == 90);
+                canceled.push_back(id);
+            }
+            return false;
+        });
+
+        sim.pointer_event({Down, 10, 10, PointerButton::Primary});
+        sim.pointer_event({Move, 110, 90});
+        sim.pointer_event({Cancel, 110, 90});
+        check(canceled == std::vector{target, parent}, "cancel must bubble once through its original route");
+        check(!sim.has_pointer_capture());
+    }
+}
+
+void test_dock_prune_retries_after_blur_route_allocation_failure() {
+    SimWindow sim({400, 300});
+    DockArea dock(sim, kNoNode, {400, 300});
+    const auto group = dock.root_group();
+    const auto split = dock.split(group, Direction::Row).value();
+    const auto tab = dock.add_tab(group, "Closing");
+    const auto remaining = dock.add_tab(split.group, "Remaining");
+    const auto panel = dock.tab_panel(tab);
+    const auto pane = sim.layout().node(sim.layout().node(panel).parent).parent;
+    const auto sash = dock.sash_node(split.sash);
+    unsigned blurs = 0;
+    sim.on_input_event(pane, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* focus = std::get_if<FocusEvent>(&event); focus && !focus->focused) {
+            ++blurs;
+            check(!sim.layout().contains(pane) && !sim.layout().contains(sash));
+            check(!dock.group_of(tab) && dock.sash_node(split.sash) == kNoNode);
+        }
+        return false;
+    });
+    (void)sim.commit();
+    check(sim.focus_input(pane));
+
+    // The committed layout has room for both removals. Fail the blur route snapshot.
+    fail_next_allocation = true;
+    bool failed = false;
+    try {
+        (void)dock.close_group(group);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    check(failed, "expected allocation failure while pruning focused pane");
+    check(dock.group_of(tab) == group && dock.active_tab(group) == tab);
+    check(dock.sash_node(split.sash) == sash);
+    check(sim.layout().contains(pane) && sim.layout().contains(panel) && sim.layout().contains(sash));
+    (void)sim.commit();
+    check(blurs == 0);
+
+    check(dock.close_group(group));
+    check(blurs == 1 && dock.pane_count() == 1 && dock.root_group() == split.group);
+    check(dock.tab_count() == 1 && dock.active_tab(split.group) == remaining);
+    const auto batch = sim.commit();
+    bool removed_pane = false, removed_sash = false;
+    for (uint32_t i = 0; i < batch.size(); ++i) {
+        const auto op = batch.op(i);
+        if (op.opcode != KOVAR_MOUNT_REMOVE_NODE) continue;
+        removed_pane |= op.node_id == pane;
+        removed_sash |= op.node_id == sash;
+    }
+    check(removed_pane && removed_sash);
+}
+
+void test_rich_hir_input() {
+    using namespace kovar::view_backend;
+    ViewHirUnit unit;
+    unit.callback_imports.push_back({5, 7, CallbackRole::EventInput});
+    ViewNode node;
+    node.event_bindings.push_back({static_cast<uint32_t>(BuiltinEventId::Key), 0});
+    node.event_bindings.push_back({static_cast<uint32_t>(BuiltinEventId::Focus), 0});
+    unit.templates.push_back({0, {node}});
+    SimWindow sim({100, 100});
+    NodeId target = kNoNode;
+    int keys = 0;
+    std::vector<bool> focus;
+    HirHostBindings host;
+    host.dispatch_input = [&](SimWindow&, const CallbackImport& import, NodeId id, const InputEvent& event) {
+        check(import.callback_id == 5 && id == target);
+        if (const auto* change = std::get_if<FocusEvent>(&event)) {
+            check(change->target == target && sim.layout().contains(target) == change->focused);
+            focus.push_back(change->focused);
+        } else {
+            check(std::get<KeyEvent>(event).key == Key::Enter);
+            ++keys;
+        }
+        return true;
+    };
+    sim.mount_view_hir(unit, std::move(host));
+    target = sim.layout().root();
+    check(sim.key_event({Key::Enter}) && keys == 1);
+    check(sim.focus_input(target));
+    sim.remove_node(target);
+    check(focus == std::vector<bool>({true, false}));
+}
+
+void test_rich_focus_and_text_input() {
+    SimWindow sim({100, 80});
+    const auto root = sim.create_node(kNoNode, {});
+    const auto first = sim.create_node(root, {});
+    const auto second = sim.create_node(root, {.primitive = PrimitiveKind::Text});
+    (void)sim.commit();
+    std::vector<std::pair<NodeId, bool>> focus;
+    sim.on_input_event(root, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        check(id == root);
+        if (const auto* change = std::get_if<FocusEvent>(&event))
+            focus.emplace_back(change->target, change->focused);
+        return false;
+    });
+    std::vector<std::u16string> text;
+    sim.on_input_event(first, [&](SimWindow& window, NodeId id, const InputEvent& event) {
+        if (const auto* key = std::get_if<KeyEvent>(&event); key && key->key == Key::Tab)
+            return window.focus_input(second);
+        if (const auto* step = std::get_if<TextInputStep>(&event)) {
+            check(id == first && step->kind == TextInputStep::Kind::Replace && !step->replacement);
+            text.emplace_back(step->text);
+            return true;
+        }
+        return false;
+    });
+
+    check(sim.focus_input(first) && sim.focus_input(first));
+    check(focus == (std::vector<std::pair<NodeId, bool>>{{first, true}}));
+    check(sim.step_text_input({.kind = TextInputStep::Kind::Replace, .text = u"你好"}));
+    constexpr auto supplementary = static_cast<Key>(0x1f600);
+    check(!sim.key_event({supplementary}, false));
+    check(sim.key_event({supplementary}));
+    check(text == (std::vector<std::u16string>{u"你好", u"😀"}));
+    check(sim.key_event({Key::Tab}));
+    sim.on_input_event(second, [](SimWindow& window, NodeId id, const InputEvent& event) {
+        if (std::holds_alternative<TextInputStep>(event)) window.set_text(id, "observed");
+        return false;
+    });
+    check(!sim.key_event({static_cast<Key>('a')}));
+    check(sim.layout().node(second).text == "observed" && sim.last_batch().size() > 0);
+    check(sim.focus_input(kNoNode));
+    check(focus == (std::vector<std::pair<NodeId, bool>>{
+        {first, true}, {first, false}, {second, true}, {second, false}}));
+    check(!sim.step_text_input({.kind = TextInputStep::Kind::Replace, .text = u"unfocused"}));
+
+    focus.clear();
+    check(sim.focus_input(first));
+    sim.on_input_event(first, [&](SimWindow& window, NodeId, const InputEvent& event) {
+        if (!std::holds_alternative<KeyEvent>(event)) return false;
+        window.set_subtree_inactive(root, true);
+        check(focus.size() == 1 && !window.is_interactive(first));
+        return true;
+    });
+    check(sim.key_event({Key::Escape}));
+    check(focus == (std::vector<std::pair<NodeId, bool>>{{first, true}, {first, false}}));
+    sim.set_subtree_inactive(root, false);
+    check(!sim.step_text_input({.kind = TextInputStep::Kind::Replace, .text = u"still unfocused"}));
+    check(focus.size() == 2);
+    check(sim.focus_input(first) && focus.size() == 3 && focus.back() == std::pair{first, true});
+}
+
+void test_subtree_deactivation_retries_after_blur_route_allocation_failure() {
+    SimWindow sim({100, 80});
+    const auto root = sim.create_node(kNoNode, {});
+    const auto subtree = sim.create_node(root, {});
+    const auto target = sim.create_node(subtree, {});
+    (void)sim.commit();
+
+    std::vector<bool> focus;
+    sim.on_input_event(target, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* change = std::get_if<FocusEvent>(&event)) focus.push_back(change->focused);
+        return std::holds_alternative<KeyEvent>(event);
+    });
+    check(sim.focus_input(target));
+
+    // Layout storage is already reserved, so the next allocation is for the blur route.
+    fail_next_allocation = true;
+    bool failed = false;
+    try {
+        sim.set_subtree_inactive(subtree, true);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    check(failed, "expected blur route allocation to fail");
+    check(sim.is_interactive(target), "failed blur snapshot must leave the subtree active");
+    check(sim.key_event({Key::Escape}));
+    check(focus == std::vector{true});
+
+    sim.set_subtree_inactive(subtree, true);
+    check(!sim.is_interactive(target));
+    sim.set_subtree_inactive(subtree, false);
+    check(!sim.key_event({Key::Escape}), "reactivation must not restore stale keyboard focus");
+    check(sim.focus_input(target));
+    check(focus == std::vector{true, false, true});
+}
+
+void test_sim_text_input() {
+    AgentLifecycleFixture fixture;
+    auto& sim = fixture.sim;
+    const auto view = sim.create_node(kNoNode, {.primitive = PrimitiveKind::View});
+    const auto canvas = sim.create_node(view, {.primitive = PrimitiveKind::Canvas});
+    fixture.attach();
+    auto rect_binding = fixture.binding();
+    rect_binding.preview_rect = [] { return Rect{10, 20, 30, 40}; };
+    rect_binding.text_target = canvas;
+    const auto with_rect_preview = sim.mount_agent(std::move(rect_binding));
+    std::u16string text = u"😀abc";
+    const Utf16Range original_selection{2, 5};
+    Utf16Range selected = original_selection;
+    std::optional<Utf16Range> mark;
+    auto range_or_selection = [&](auto range) { return range.value_or(mark.value_or(selected)); };
+    const auto client = std::make_shared<TextInputClient>(TextInputClient{
+        .replace_text = [&](auto range, auto replacement) {
+            const auto target = range_or_selection(range);
+            text.replace(target.start, target.end - target.start, replacement);
+            const auto caret = target.start + static_cast<uint32_t>(replacement.size());
+            selected = {caret, caret};
+            mark.reset();
+        },
+        .set_marked_text = [&](auto range, auto preedit, Utf16Range local) {
+            const auto target = range_or_selection(range);
+            if (preedit.empty()) {
+                text.replace(target.start, target.end - target.start, u"abc");
+                selected = original_selection;
+                mark.reset();
+                return;
+            }
+            text.replace(target.start, target.end - target.start, preedit);
+            mark = Utf16Range{target.start, target.start + static_cast<uint32_t>(preedit.size())};
+            selected = {target.start + local.start, target.start + local.end};
+        },
+        .unmark_text = [&] { mark.reset(); },
+        .insert_newline = [&] { text.push_back(u'\n'); },
+        .delete_backward = [&] { text.pop_back(); },
+        .delete_forward = [&] { text.erase(selected.end); },
+        .selection = [&] { return TextSelection{selected.start, selected.end}; },
+        .marked_range = [&] { return mark; },
+        .text_for_range = [&](Utf16Range range) { return text.substr(range.start, range.end - range.start); },
+        .bounds_for_range = [](Utf16Range range) -> std::optional<Rect> {
+            return Rect{8.0f * range.start, 30, 8.0f * (range.end - range.start), 16};
+        },
+        .character_index_at = [](TextPoint point) -> std::optional<uint32_t> {
+            return static_cast<uint32_t>(point.x / 8);
+        },
+        .document_length = [&] { return text.size(); },
+    });
+    sim.bind_text_input(canvas, client);
+    check(sim.focus_text_input(canvas));
+    fixture.during_dispatch = [&] { client->replace_text(std::nullopt, u"!"); };
+    auto hit = [&] {
+        return Reply(sim.act(R"({"steps":[{"ref":"Lifecycle action","action":"press","args":[]}]})"));
+    };
+    using enum TextInputStep::Kind;
+    check(sim.step_text_input({.kind = SetMarked, .text = u"nihao", .selected_in_preedit = {2, 5}}));
+    check(mark == Utf16Range{2, 7} && selected == Utf16Range{4, 7});
+    check(!sim.step_text_input({.kind = Replace, .replacement = Utf16Range{5, 2}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = Replace, .replacement = Utf16Range{8, 8}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = Replace, .replacement = Utf16Range{6, 8}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = SetMarked, .replacement = Utf16Range{5, 2}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = SetMarked, .replacement = Utf16Range{6, 8}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = SetMarked, .text = u"𠮷", .selected_in_preedit = {2, 1}}));
+    check(!sim.step_text_input({.kind = SetMarked, .text = u"𠮷", .selected_in_preedit = {1, 3}}));
+    check(!sim.step_text_input({.kind = SetMarked, .selected_in_preedit = {1, 1}}));
+    check(text == u"😀nihao" && mark == Utf16Range{2, 7} && selected == Utf16Range{4, 7});
+
+    check(sim.step_text_input({.kind = SetMarked, .text = u"你好𠮷", .selected_in_preedit = {1, 4}}));
+    check(mark == Utf16Range{2, 6} && selected == Utf16Range{3, 6});
+    check(client->text_for_range(*mark) == u"你好𠮷");
+    check(client->caret_bounds()->x == 48 && client->character_index_at({48, 30}) == 6);
+    check(!hit().at("ok").flag() && !hit().at("ok").flag() && fixture.dispatches == 0);
+    check(text == u"😀你好𠮷");
+    check(sim.unmount_agent(with_rect_preview));
+    auto view_binding = fixture.binding();
+    view_binding.preview_node = view;
+    (void)sim.mount_agent(std::move(view_binding), canvas);
+    check(!hit().at("ok").flag() && fixture.dispatches == 0);
+
+    check(sim.step_text_input({.kind = Escape}));
+    check(!sim.step_text_input({.kind = Escape}) && text == u"😀abc" && selected == original_selection);
+    check(sim.step_text_input({.kind = SetMarked, .text = u"你好", .selected_in_preedit = {2, 2}}));
+    check(sim.step_text_input({.kind = Replace, .replacement = mark, .text = u"您好"}));
+    check(text == u"😀您好" && !client->composing());
+    check(hit().at("ok").flag() && fixture.dispatches == 1 && text == u"😀您好!");
+    unsigned translated = 0;
+    bool consume_text = true;
+    sim.on_input_event(canvas, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        check(id == canvas);
+        if (const auto* key = std::get_if<KeyEvent>(&event)) return key->key == Key::Backspace;
+        const auto& step = std::get<TextInputStep>(event);
+        check(step.kind == Newline);
+        ++translated;
+        return consume_text;
+    });
+    check(sim.key_event({Key::Backspace}) && text == u"😀您好!" && translated == 0);
+    check(!sim.key_event({Key::Enter}, false) && text == u"😀您好!" && translated == 0);
+    check(sim.key_event({Key::Enter}) && text == u"😀您好!" && translated == 1);
+    consume_text = false;
+    check(sim.key_event({Key::Enter}) && text == u"😀您好!\n" && translated == 2);
+    sim.on_input_event(canvas, {});
+    check(sim.step_text_input({.kind = DeleteBackward}) && text == u"😀您好!");
+    check(sim.step_text_input({.kind = DeleteForward}) && text == u"😀您好!");
+    check(sim.step_text_input({.kind = Replace, .replacement = Utf16Range{5, 5}, .text = u"?"}));
+    check(text == u"😀您好!?" && selected == Utf16Range{6, 6});
+
+    const auto original_text = text;
+    unsigned shrinks = 0;
+    sim.on_input_event(canvas, [&](SimWindow&, NodeId, const InputEvent& event) {
+        const auto& step = std::get<TextInputStep>(event);
+        check(step.replacement == Utf16Range{5, 6});
+        text.resize(2);
+        selected = {2, 2};
+        ++shrinks;
+        return false;
+    });
+    for (const auto kind : {Replace, SetMarked}) {
+        text = original_text;
+        check(!sim.step_text_input({.kind = kind, .replacement = Utf16Range{5, 6}, .text = u"rejected"}));
+        check(text == u"😀" && !mark);
+    }
+    check(shrinks == 2);
+    sim.on_input_event(canvas, {});
+    text = original_text;
+    selected = {6, 6};
+
+    auto implicit_client = std::make_shared<TextInputClient>(*client);
+    implicit_client->document_length = {};
+    sim.bind_text_input(canvas, implicit_client);
+    check(sim.focus_text_input(canvas));
+    check(!sim.step_text_input({.kind = Replace, .replacement = Utf16Range{0, 2}, .text = u"rejected"}));
+    check(sim.step_text_input({.kind = Replace, .text = u"!"}) && text == u"😀您好!?!");
+    sim.remove_node(view);
+    check(!sim.focused_text_input() && !sim.step_text_input({.kind = Unmark}));
+}
+
 void test_settings_agent_full_loop() {
     SettingsPage page(ApprovalMode::Allow);
     const auto snapshot_fixture = load_fixture("settings_snapshot.expected.json");
@@ -2055,6 +2610,15 @@ int main(int argc, char** argv) {
     test_sim_agent_generation_scope();
     test_sim_agent_detach_during_callbacks();
     test_sim_agent_generation_across_attachments();
+    test_rich_input();
+    test_deferred_pointer_cancel();
+    test_dock_prune_retries_after_blur_route_allocation_failure();
+    test_rich_hir_input();
+    test_cursor_composition();
+    test_transfer_service();
+    test_rich_focus_and_text_input();
+    test_subtree_deactivation_retries_after_blur_route_allocation_failure();
+    test_sim_text_input();
     test_settings_agent_full_loop();
     test_settings_agent_denied_and_expired();
     test_settings_reject_after_commit();

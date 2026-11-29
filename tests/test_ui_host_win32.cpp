@@ -25,6 +25,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <objbase.h>
+#include <imm.h>
+#include <msctf.h>
+#include "../src/ui_host/win32/win32_transfer.hpp"
 #endif
 
 namespace {
@@ -605,6 +608,90 @@ void test_spring_and_host_animation() {
 }
 
 #ifdef _WIN32
+void test_native_pointer_down_up() {
+    Win32NativeHost host({.width = 120, .height = 80});
+    check(host.create_window() && host.show_window());
+    const auto window = static_cast<HWND>(host.native_window_handle());
+    auto scene = std::make_shared<SimWindow>(Viewport{120, 80});
+    auto item = box(40, 40);
+    const auto node = scene->create_node(kNoNode, item);
+    (void)scene->commit();
+
+    std::vector<PointerKind> seen;
+    std::vector<PointerButton> buttons;
+    scene->on_input_event(node, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        const auto* pointer = std::get_if<PointerEvent>(&event);
+        if (!pointer || (pointer->kind != PointerKind::Down && pointer->kind != PointerKind::Up)) return false;
+        check(id == node);
+        seen.push_back(pointer->kind);
+        buttons.push_back(pointer->button);
+        return false;
+    });
+    check(bind_input(host, scene));
+
+    const auto send = [&](UINT message, WPARAM wparam) {
+        return SendMessageW(window, message, wparam, MAKELPARAM(20, 20));
+    };
+    const auto check_button = [&](UINT down, UINT up, WPARAM pressed, WPARAM released, PointerButton button) {
+        seen.clear();
+        buttons.clear();
+        send(down, pressed);
+        check(scene->has_pointer_capture() && GetCapture() == window);
+        send(up, released);
+        check(!scene->has_pointer_capture() && GetCapture() != window);
+        check(seen == std::vector{PointerKind::Down, PointerKind::Up});
+        check(buttons == std::vector{button, button});
+    };
+    check_button(WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON, 0, PointerButton::Primary);
+    check_button(WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON, 0, PointerButton::Secondary);
+    check_button(WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON, 0, PointerButton::Middle);
+    check_button(WM_XBUTTONDOWN, WM_XBUTTONUP, MAKEWPARAM(MK_XBUTTON1, XBUTTON1),
+                 MAKEWPARAM(0, XBUTTON1), PointerButton::Back);
+    check_button(WM_XBUTTONDOWN, WM_XBUTTONUP, MAKEWPARAM(MK_XBUTTON2, XBUTTON2),
+                 MAKEWPARAM(0, XBUTTON2), PointerButton::Forward);
+
+    unsigned cancels = 0;
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == PointerKind::Cancel)
+            ++cancels;
+        return false;
+    });
+    send(WM_LBUTTONDOWN, MK_LBUTTON);
+    check(scene->has_pointer_capture() && GetCapture() == window);
+    auto replacement = std::make_shared<SimWindow>(Viewport{120, 80});
+    check(bind_input(host, replacement));
+    check(!scene->has_pointer_capture() && GetCapture() != window && cancels == 1);
+    check(bind_input(host, scene));
+    send(WM_LBUTTONDOWN, MK_LBUTTON);
+    check(scene->has_pointer_capture() && GetCapture() == window);
+    check(bind_input(host, {}));
+    check(!scene->has_pointer_capture() && GetCapture() != window && cancels == 2);
+
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        const auto* pointer = std::get_if<PointerEvent>(&event);
+        if (!pointer) return false;
+        if (pointer->kind == PointerKind::Move) {
+            check(bind_input(host, replacement));
+            check(!scene->has_pointer_capture() && GetCapture() != window && cancels == 2);
+        } else if (pointer->kind == PointerKind::Cancel) {
+            ++cancels;
+        }
+        return false;
+    });
+    check(bind_input(host, scene));
+    send(WM_LBUTTONDOWN, MK_LBUTTON);
+    check(scene->has_pointer_capture() && GetCapture() == window);
+    send(WM_MOUSEMOVE, MK_LBUTTON);
+    check(!scene->has_pointer_capture() && GetCapture() != window && cancels == 3);
+
+    check(bind_input(host, scene));
+    send(WM_LBUTTONDOWN, MK_LBUTTON);
+    check(scene->has_pointer_capture() && GetCapture() == window);
+    scene.reset();
+    check(bind_input(host, {}) && GetCapture() != window);
+    host.close_window();
+}
+
 void test_webview_binding_can_replace_and_remove_itself_during_paint() {
     Win32NativeHost host({.width = 100, .height = 80, .window_mode = Win32WindowMode::Accessory});
     check(host.create_window());
@@ -917,6 +1004,121 @@ void test_human_editing_guard() {
 #else
     check(!host.bind_native_editor(other, nullptr));
 #endif
+}
+
+void test_custom_text_input() {
+    SimWindow sim({200, 100});
+    const auto canvas = sim.create_node(kNoNode, {.primitive = PrimitiveKind::Canvas});
+    Win32NativeHost host;
+    host.apply(sim.commit());
+    std::optional<Utf16Range> mark;
+    std::u16string text;
+    Rect caret{16, 24, 2, 10};
+    unsigned commands = 0;
+    unsigned cancels = 0;
+    auto client = std::make_shared<TextInputClient>(TextInputClient{
+        .replace_text = [&](auto range, auto value) {
+            check(!range);
+            text = value;
+            mark.reset();
+        },
+        .set_marked_text = [&](auto, auto value, Utf16Range) {
+            text = value;
+            if (text.empty()) {
+                ++cancels;
+                mark.reset();
+            } else {
+                mark = Utf16Range{2, 2 + static_cast<uint32_t>(text.size())};
+            }
+        },
+        .unmark_text = [&] { mark.reset(); },
+        .insert_newline = [&] { commands |= 1; },
+        .delete_backward = [&] { commands |= 2; },
+        .delete_forward = [&] { commands |= 4; },
+        .selection = [] { return TextSelection{2, 4}; },
+        .marked_range = [&] { return mark; },
+        .text_for_range = [](Utf16Range) { return std::u16string{}; },
+        .bounds_for_range = [&](Utf16Range range) -> std::optional<Rect> {
+            check(range == Utf16Range{4, 4});
+            return caret;
+        },
+        .character_index_at = [&](TextPoint point) -> std::optional<uint32_t> {
+            return approximately(point.x, caret.x) && approximately(point.y, caret.y)
+                ? std::optional<uint32_t>{4} : std::nullopt;
+        },
+    });
+    check(host.bind_text_input(canvas, client));
+    check(!host.focus_text_input(canvas));
+#ifdef _WIN32
+    check(host.create_window() && host.show_window() && host.focus_text_input(canvas));
+    host.set_dpi(144);
+    const auto window = static_cast<HWND>(host.native_window_handle());
+    const auto start = [&] {
+        SendMessageW(window, WM_IME_STARTCOMPOSITION, 0, 0);
+        client->set_marked_text(std::nullopt, u"\u4f60\U00020bb7", {1, 3});
+        check(host.text_input_composing(canvas) && mark == Utf16Range{2, 5});
+    };
+    start();
+    auto* owner = host.text_input_context_owner(canvas);
+    check(owner != nullptr);
+#if defined(__ITfContextOwner_INTERFACE_DEFINED__)
+    for (const float y : {24.0f, 34.0f}) {
+        caret.y = y;
+        const auto physical = scaled_rect(caret, 144);
+        POINT origin{static_cast<LONG>(physical.x), static_cast<LONG>(physical.y)};
+        check(ClientToScreen(window, &origin));
+        RECT bounds{};
+        BOOL clipped = TRUE;
+        check(owner->GetTextExt(4, 4, &bounds, &clipped) == S_OK && !clipped);
+        check(bounds.left == origin.x && bounds.top == origin.y &&
+              bounds.right == origin.x + physical.w && bounds.bottom == origin.y + physical.h);
+        LONG index = 0;
+        check(owner->GetACPFromPoint(&origin, 0, &index) == S_OK && index == 4);
+    }
+#endif
+    SendMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0);
+    check(!host.text_input_composing(canvas) && cancels == 1);
+    start();
+    SendMessageW(window, WM_IME_ENDCOMPOSITION, 0, 0);
+    check(!host.text_input_composing(canvas) && cancels == 2);
+    SendMessageW(window, WM_CHAR, 0xd83d, 0);
+    check(text.empty());
+    SendMessageW(window, WM_CHAR, 0xde00, 0);
+    check(text == u"\U0001f600");
+    SendMessageW(window, WM_IME_CHAR, L'\u597d', 0);
+    check(text == u"\u597d");
+    SendMessageW(window, WM_CHAR, L'\r', 0);
+    SendMessageW(window, WM_CHAR, L'\b', 0);
+    SendMessageW(window, WM_KEYDOWN, VK_DELETE, 0);
+    check(commands == 7);
+    start();
+    host.close_window();
+    check(!host.window_created() && !mark && cancels == 3);
+    check(!host.text_input_context_owner(canvas));
+#if defined(__ITfContextOwner_INTERFACE_DEFINED__)
+    HWND detached = window;
+    check(FAILED(owner->GetWnd(&detached)) && !detached);
+    owner->Release();
+#else
+    reinterpret_cast<IUnknown*>(owner)->Release();
+#endif
+    check(host.create_window() && host.show_window() && host.focus_text_input(canvas));
+    check(!host.text_input_composing(canvas));
+    const auto recreated = static_cast<HWND>(host.native_window_handle());
+    client->set_marked_text(std::nullopt, u"\u4f60", {1, 1});
+    check(host.text_input_composing(canvas));
+    SendMessageW(recreated, WM_CLOSE, 0, 0);
+    check(!host.window_created() && !mark && cancels == 4);
+    MSG quit{};
+    PeekMessageW(&quit, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE);
+    check(host.bind_text_input(canvas, nullptr));
+#else
+    check(!host.text_input_composing(canvas));
+    check(host.bind_text_input(canvas, nullptr));
+#endif
+    sim.remove_node(canvas);
+    host.apply(sim.commit());
+    check(!host.bind_text_input(canvas, std::move(client)));
 }
 
 void test_unbound_input_text_reconciliation() {
@@ -1491,6 +1693,24 @@ void test_settings_fixture() {
     check(host.agent_bridge() == nullptr);
 }
 
+#ifdef _WIN32
+void test_ole_transfer_data_object() {
+    const TransferData expected{
+        {{{"text/plain", {'c', 'a', 'f', 0xc3, 0xa9}}, {"text/html", {'<', 'p', '>'}},
+          {"application/x-keel-table", {0, 2, 0xff}}}},
+        {{{"image/png", {0x89, 'P', 'N', 'G', 0}}, {"image/webp", {'R', 'I', 'F', 'F', 0}}}},
+    };
+    const auto object = detail::make_clipboard_object(expected);
+    check(object && detail::read_clipboard_object(*object.Get()) == expected);
+    const auto offer = detail::clipboard_offer(*object.Get());
+    check(offer.contains("application/x-keel-table") && offer.contains("image/png"));
+    const auto html = detail::read_medium(*object.Get(), detail::clipboard_format("HTML Format"), 1024);
+    check(html && detail::html_fragment(*html) == expected[0].formats.at("text/html"));
+    const auto text = detail::read_medium(*object.Get(), CF_UNICODETEXT, 1024);
+    check(text && detail::utf8_clipboard_text(*text) == expected[0].formats.at("text/plain"));
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -1508,10 +1728,13 @@ int main() {
     test_empty_frames();
     test_accessory_window_policy();
     test_human_editing_guard();
+    test_custom_text_input();
     test_unbound_input_text_reconciliation();
     test_agent_binding_lifetime();
     test_settings_fixture();
 #ifdef _WIN32
+    test_native_pointer_down_up();
+    test_ole_transfer_data_object();
     test_webview_binding_can_replace_and_remove_itself_during_paint();
     test_accessory_recreation_com_lifetime();
     test_subtree_pixels();

@@ -5,18 +5,126 @@
 
 #include <functional>
 #include <iosfwd>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <variant>
+
+namespace kovar::ui_host {
+class MacOsNativeHost;
+class Win32NativeHost;
+class Gtk4NativeHost;
+}
 
 namespace kovar::ui {
 
 using view_backend::Literal;
 using view_backend::PropertyId;
 using view_backend::ViewHirUnit;
+using view_backend::ContextMenuEvent;
+using view_backend::CursorStyle;
+using view_backend::Key;
+using view_backend::KeyEvent;
+using view_backend::ModMask;
+using view_backend::PhysicalKey;
+using view_backend::PointerButton;
+using view_backend::PointerEvent;
+using view_backend::PointerKind;
+using view_backend::WheelEvent;
+using view_backend::WheelPhase;
 
 class SimWindow;
 using SignalId = uint32_t;
+
+// Each MIME representation contains its original bytes. Representations of a
+// single item are alternatives, and the item order is preserved.
+using TransferBytes = std::vector<uint8_t>;
+struct TransferItem {
+    std::map<std::string, TransferBytes, std::less<>> formats;
+    bool operator==(const TransferItem&) const = default;
+};
+using TransferData = std::vector<TransferItem>;
+
+enum class DropPhase : uint8_t { Hover, Drop, Leave };
+struct DropEvent {
+    float x, y;
+    DropPhase phase;
+    // During Hover, values are empty and the MIME keys advertise the offer.
+    TransferData items;
+};
+
+using TransferRead = std::function<void(std::optional<TransferData>)>;
+struct Transfer {
+    std::function<bool(const TransferData&)> write_clipboard;
+    // Invokes the completion once on the UI thread. An empty optional signals
+    // failure. A successful read may contain zero matching items.
+    std::function<void(TransferRead)> read_clipboard;
+};
+
+inline constexpr std::string_view kTransferEnvelope = "application/x-keel-transfer-v1";
+inline constexpr size_t kMaxTransferBytes = 64 * 1024 * 1024;
+[[nodiscard]] bool transfer_mime_supported(std::string_view mime) noexcept;
+[[nodiscard]] std::optional<TransferBytes> encode_transfer(const TransferData& data);
+[[nodiscard]] std::optional<TransferData> decode_transfer(std::span<const uint8_t> bytes);
+
+// The mounted surface owns the document, selection and rendering of preedit.
+// All offsets are half-open UTF-16 code units. Geometry is in logical units
+// from the top left of the host content area, after layout, scrolling and scale.
+struct Utf16Range {
+    uint32_t start = 0, end = 0;
+    bool operator==(const Utf16Range&) const = default;
+};
+
+struct TextSelection {
+    uint32_t anchor = 0, focus = 0;
+    [[nodiscard]] Utf16Range range() const noexcept {
+        return anchor <= focus ? Utf16Range{anchor, focus} : Utf16Range{focus, anchor};
+    }
+};
+
+struct TextPoint { float x, y; };
+
+// Callbacks run synchronously on the UI thread. An unspecified replacement
+// targets the mark if present, otherwise the selection. The selection passed
+// to set_marked_text is relative to the new preedit. Empty preedit restores the
+// original text and selection. Unmark accepts the current preedit as text.
+struct TextInputClient {
+    std::function<void(std::optional<Utf16Range>, std::u16string_view)> replace_text;
+    std::function<void(std::optional<Utf16Range>, std::u16string_view, Utf16Range)> set_marked_text;
+    std::function<void()> unmark_text, insert_newline, delete_backward, delete_forward;
+    std::function<TextSelection()> selection;
+    std::function<std::optional<Utf16Range>()> marked_range;
+    std::function<std::u16string(Utf16Range)> text_for_range;
+    std::function<std::optional<Rect>(Utf16Range)> bounds_for_range;
+    std::function<std::optional<uint32_t>(TextPoint)> character_index_at;
+    // Read-only UTF-16 length of the current document, including preedit.
+    // Required for simulator edits that supply an explicit replacement range.
+    std::function<size_t()> document_length;
+
+    [[nodiscard]] bool complete() const noexcept;
+    [[nodiscard]] bool composing() const;
+    [[nodiscard]] std::optional<Rect> caret_bounds() const;
+    bool cancel_composition() const;
+};
+
+struct TextInputStep {
+    enum class Kind { SetMarked, Replace, Unmark, Newline, DeleteBackward, DeleteForward, Escape };
+    Kind kind;
+    std::optional<Utf16Range> replacement;
+    std::u16string_view text;
+    Utf16Range selected_in_preedit;
+};
+
+struct FocusEvent {
+    NodeId target;
+    bool focused;
+};
+
+// TextInputStep borrows its text for the duration of the dispatch.
+using InputEvent = std::variant<KeyEvent, PointerEvent, WheelEvent, ContextMenuEvent, DropEvent,
+                                FocusEvent, TextInputStep>;
+using InputHandler = std::function<bool(SimWindow&, NodeId, const InputEvent&)>;
 
 enum class EventKind : uint8_t { Click, Input, Scroll };
 
@@ -52,6 +160,8 @@ struct HirHostBindings {
     std::function<std::vector<uint64_t>(HirLocation, uint32_t count)> item_keys;
     std::function<Accessibility(HirLocation)> accessibility;
     std::array<std::optional<uint32_t>, 3> event_ids{}; // Click, Input, Scroll
+    std::function<bool(SimWindow&, const view_backend::CallbackImport&, NodeId,
+                       const InputEvent&)> dispatch_input;
 };
 
 // UI-thread timer queue with explicit virtual time. Driver operations never
@@ -127,6 +237,36 @@ public:
     void input_text(NodeId id, std::string_view text);
     void scroll_node(NodeId id, float dx, float dy);
 
+    // Rich events bubble from the hit/focused node until consumed.
+    // Pointer positions are logical host coordinates relative to the content origin.
+    void on_input_event(NodeId id, InputHandler handler);
+    // Pass kNoNode to clear rich input focus. Focus changes bubble from their target.
+    bool focus_input(NodeId id);
+    [[nodiscard]] NodeId hit_test(float x, float y) const;
+    // Cursor metadata is delivered alongside the render batch by the scene
+    // binding. It does not create a render operation.
+    void set_cursor(NodeId id, CursorStyle style);
+    [[nodiscard]] CursorStyle cursor_at(float x, float y) const;
+    [[nodiscard]] bool has_pointer_capture() const;
+    // Native hosts pass false to let the OS own text translation and IME.
+    bool key_event(KeyEvent event, bool text_fallback = true, NodeId native_focus = kNoNode);
+    bool pointer_event(PointerEvent event);
+    bool wheel_event(float x, float y, WheelEvent event);
+    bool context_menu(float x, float y);
+    bool context_menu(NodeId native_focus = kNoNode);
+    bool drop_event(DropEvent event);
+    // Returns an isolated in-memory clipboard. A retained service can outlive
+    // the simulator that created it.
+    [[nodiscard]] Transfer transfer();
+
+    // An empty binding detaches the client. Focus is explicitly driven by the
+    // simulator and is independent of any virtual agent focus.
+    void bind_text_input(NodeId id, std::shared_ptr<const TextInputClient> client);
+    bool focus_text_input(NodeId id);
+    [[nodiscard]] std::shared_ptr<const TextInputClient> focused_text_input() const;
+    // Routes translated text before applying an unconsumed step to the focused client.
+    bool step_text_input(TextInputStep step);
+
     [[nodiscard]] SimClock& clock() noexcept;
     [[nodiscard]] const SimClock& clock() const noexcept;
 
@@ -142,6 +282,8 @@ public:
     [[nodiscard]] const AgentBridge& agent() const;
 
     AgentHandle mount_agent(AgentMount mount);
+    // Convenience overload for setting AgentMount::text_target.
+    AgentHandle mount_agent(AgentMount mount, NodeId text_target);
     bool unmount_agent(AgentHandle handle);
     [[nodiscard]] std::optional<GhostPreviewOverlay> ghost_preview() const;
     bool cancel_ghost_preview();
@@ -179,6 +321,12 @@ public:
                                           float size, float width);
 
 private:
+    friend class DockArea;
+
+    // Detach disjoint subtrees and leave input notifications queued.
+    void detach_nodes(std::span<const NodeId> roots);
+    void flush_input_events();
+
     struct State;
     std::unique_ptr<State> state_;
 };
@@ -187,3 +335,41 @@ private:
 void write_trace(std::ostream& out, const SimWindow& sim);
 
 } // namespace kovar::ui
+
+namespace kovar::ui_host {
+
+// Bind a mounted scene to the host on its UI thread. On Win32 and GTK the
+// native window must already exist. An empty pointer clears the binding.
+bool bind_input(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene);
+bool bind_input(Win32NativeHost& host, std::weak_ptr<ui::SimWindow> scene);
+bool bind_input(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene);
+
+// Pass a borrowed NSPasteboard for an isolated or application-owned clipboard.
+// The default is AppKit's general clipboard.
+[[nodiscard]] ui::Transfer host_transfer(MacOsNativeHost& host, void* pasteboard = nullptr);
+bool bind_drop_target(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene,
+                      std::span<const std::string_view> custom_mimes = {});
+// Arm the next primary-button drag. Empty data clears the source.
+bool set_drag_data(MacOsNativeHost& host, const ui::TransferData& data);
+
+// The default is the clipboard belonging to the host's display.
+[[nodiscard]] ui::Transfer host_transfer(Gtk4NativeHost& host, void* clipboard = nullptr);
+bool bind_drop_target(Gtk4NativeHost& host, std::weak_ptr<ui::SimWindow> scene);
+bool set_drag_data(Gtk4NativeHost& host, const ui::TransferData& data);
+
+[[nodiscard]] ui::Transfer host_transfer(Win32NativeHost& host);
+bool bind_drop_target(Win32NativeHost& host, std::weak_ptr<ui::SimWindow> scene);
+bool set_drag_data(Win32NativeHost& host, const ui::TransferData& data);
+
+} // namespace kovar::ui_host
+
+// The application passes a borrowed pointer to a UI-thread Transfer endpoint
+// when passing x.ui.Transfer. Each operation returns an independently owned
+// ticket which can outlive the endpoint and be polled or discarded.
+extern "C" {
+uintptr_t kovar_transfer_write(const kovar::ui::Transfer* endpoint, const uint8_t* data, size_t size) noexcept;
+uintptr_t kovar_transfer_read(const kovar::ui::Transfer* endpoint) noexcept;
+int64_t kovar_transfer_poll(uintptr_t ticket) noexcept;
+int32_t kovar_transfer_copy(uintptr_t ticket, uint8_t* out, size_t size) noexcept;
+void kovar_transfer_destroy(uintptr_t ticket) noexcept;
+}

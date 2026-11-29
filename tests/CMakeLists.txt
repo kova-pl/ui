@@ -77,7 +77,7 @@ kovar_ui_test(kovar_rt_kview_vm_tests test_rt_kview_vm.cpp kovar_kview_rt kovar_
 kovar_ui_test(kovar_ed25519_sandbox_tests test_ed25519_sandbox.cpp kovar_kview_rt)
 kovar_ui_test(test_kovar_ui_lowerer test_kovar_ui_lowerer.cpp kovar_ui_lowerer kovar_ui kovar_kview_rt)
 add_executable(kovar_ui_sim_pipeline_tests test_ui_sim_pipeline.cpp)
-target_link_libraries(kovar_ui_sim_pipeline_tests PRIVATE kovar_ui kovar_ui_conformance)
+target_link_libraries(kovar_ui_sim_pipeline_tests PRIVATE kovar_ui_workbench kovar_ui_conformance)
 target_compile_definitions(kovar_ui_sim_pipeline_tests PRIVATE
     KOVAR_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 add_test(NAME kovar_ui_sim_pipeline_tests
@@ -139,6 +139,13 @@ kovar_ui_test(kovar_ui_host_gpui_tests test_ui_host_gpui.cpp kovar_ui_host_gpui)
 set_tests_properties(kovar_ui_host_gpui_tests PROPERTIES TIMEOUT 20)
 
 kovar_ui_test(kovar_ui_host_gtk4_tests test_ui_host_gtk4.cpp kovar_ui_host_gtk4)
+if(KOVAR_UI_ENABLE_GTK4 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(X11 QUIET)
+    if(X11_FOUND)
+        target_link_libraries(kovar_ui_host_gtk4_tests PRIVATE X11::X11)
+        target_compile_definitions(kovar_ui_host_gtk4_tests PRIVATE KOVAR_GTK4_TEST_X11=1)
+    endif()
+endif()
 kovar_ui_test(kovar_ui_host_win32_tests test_ui_host_win32.cpp kovar_ui_host_win32)
 target_compile_definitions(kovar_ui_host_win32_tests PRIVATE
     KOVAR_UI_FIXTURES_DIR="${PROJECT_SOURCE_DIR}/conformance/fixtures")
@@ -238,7 +245,9 @@ set_tests_properties(kovar_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PRO
     add_test(NAME kovar_stage1_ui_rx_selector COMMAND "${CMAKE_COMMAND}" -E env "KOVAR_CACHE_DIR=${PROJECT_BINARY_DIR}/.kovar-cache" "${KOVAR_UI_KOVAR_BIN}" run "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_rx_selector.kova")
     add_test(NAME kovar_stage1_ui_behaviors_base COMMAND "${KOVAR_UI_KOVAR_BIN}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_behaviors_base.kova")
-    set_tests_properties(kovar_stage1_ui_behaviors_base PROPERTIES
+    add_test(NAME kovar_stage1_ui_text_input_client COMMAND "${KOVAR_UI_KOVAR_BIN}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_text_input_client.kova")
+    set_tests_properties(kovar_stage1_ui_behaviors_base kovar_stage1_ui_text_input_client PROPERTIES
         TIMEOUT 60 ENVIRONMENT "KOVAR_CACHE_DIR=${PROJECT_BINARY_DIR}/.kovar-cache")
     add_test(NAME kovar_showcase_app COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/test_showcase.py" "$<TARGET_FILE:kovar-ui>"
@@ -255,6 +264,8 @@ if(KOVAR_NODE_EXECUTABLE)
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_shader.mjs")
     add_test(NAME kovar_wasm_ui_resume COMMAND "${KOVAR_NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_resume.mjs")
+    add_test(NAME kovar_web_transfer COMMAND "${KOVAR_NODE_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_web_transfer.mjs")
     set_tests_properties(kovar_wasm_ui_resume PROPERTIES
         ENVIRONMENT "KOVAR_SSR_TEST_BINARY=$<TARGET_FILE:kovar_view_ssr_html_tests>")
 endif()

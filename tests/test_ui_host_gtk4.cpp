@@ -12,6 +12,7 @@
 #include <iostream>
 #include <source_location>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -20,6 +21,12 @@
 #if defined(KOVAR_HAVE_GTK4)
 #include "../src/ui_host/gtk4/gtk4_agent_bridge.hpp"
 #include <gtk/gtk.h>
+#if defined(KOVAR_GTK4_TEST_X11) && defined(GDK_WINDOWING_X11)
+#include <gdk/x11/gdkx.h>
+#undef None
+#undef Status
+#undef Success
+#endif
 #if defined(__linux__) && GTK_CHECK_VERSION(4, 14, 0) && __has_include(<linux/dma-heap.h>)
 #include <fcntl.h>
 #include <linux/dma-heap.h>
@@ -941,6 +948,340 @@ void test_native_text_wraps_at_content_width() {
 }
 #endif
 
+#if defined(KOVAR_HAVE_GTK4)
+void test_input_rebinding() {
+    Gtk4NativeHost host({100, 80});
+    if (!host.initialize_native()) return;
+    auto scene = std::make_shared<SimWindow>(Viewport{100, 80});
+    const auto node = scene->create_node(kNoNode, {});
+    (void)scene->commit();
+    unsigned cancels = 0;
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == PointerKind::Cancel)
+            ++cancels;
+        return false;
+    });
+    const auto down = PointerEvent{PointerKind::Down, 10, 10, PointerButton::Primary};
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(scene->has_pointer_capture());
+    auto replacement = std::make_shared<SimWindow>(Viewport{100, 80});
+    check(bind_input(host, replacement));
+    check(!scene->has_pointer_capture() && cancels == 1);
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(scene->has_pointer_capture());
+    check(bind_input(host, {}));
+    check(!scene->has_pointer_capture() && cancels == 2);
+
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        const auto* pointer = std::get_if<PointerEvent>(&event);
+        if (!pointer) return false;
+        if (pointer->kind == PointerKind::Move) {
+            check(bind_input(host, replacement));
+            check(!scene->has_pointer_capture() && cancels == 2);
+        } else if (pointer->kind == PointerKind::Cancel) {
+            ++cancels;
+        }
+        return false;
+    });
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(scene->has_pointer_capture());
+    scene->pointer_event({PointerKind::Move, 20, 20});
+    check(!scene->has_pointer_capture() && cancels == 3);
+}
+
+#if defined(KOVAR_GTK4_TEST_X11) && defined(GDK_WINDOWING_X11)
+void check_input_rebinding_from_cursor_notification(bool apply_batch) {
+    Gtk4NativeHost host({100, 80});
+    if (!host.initialize_native()) return;
+    auto* root = host.native_root();
+    auto* display = gtk_widget_get_display(root);
+    if (!GDK_IS_X11_DISPLAY(display)) return;
+    auto* xdisplay = gdk_x11_display_get_xdisplay(display);
+    auto scene = std::make_shared<SimWindow>(Viewport{100, 80});
+    const auto node = scene->create_node(kNoNode, primitive_box(View, 100, 80));
+    scene->set_cursor(node, CursorStyle::Crosshair);
+    host.apply(scene->commit());
+
+    auto* controllers = gtk_widget_observe_controllers(root);
+    const auto controller_count = g_list_model_get_n_items(controllers);
+    g_object_unref(controllers);
+    host.present_native();
+    auto* window = host.native_window();
+    gtk_test_widget_wait_for_draw(window);
+    const graphene_point_t point{20, 20};
+    auto* widget = gtk_widget_pick(root, point.x, point.y, GTK_PICK_DEFAULT);
+    check(widget != nullptr);
+    auto* original_cursor = gdk_cursor_new_from_name("default", nullptr);
+    check(original_cursor != nullptr);
+    gtk_widget_set_cursor(widget, original_cursor);
+    check(bind_input(host, scene));
+
+    auto* native = GTK_NATIVE(window);
+    auto* surface = gtk_native_get_surface(native);
+    const auto xid = gdk_x11_surface_get_xid(surface);
+    Window pointer_root = 0, pointer_child = 0;
+    int old_x = 0, old_y = 0, window_x = 0, window_y = 0;
+    unsigned pointer_mask = 0;
+    const bool restore_pointer = XQueryPointer(xdisplay, xid, &pointer_root, &pointer_child,
+        &old_x, &old_y, &window_x, &window_y, &pointer_mask);
+    graphene_point_t native_point{};
+    check(gtk_widget_compute_point(root, window, &point, &native_point));
+    double offset_x = 0, offset_y = 0;
+    gtk_native_get_surface_transform(native, &offset_x, &offset_y);
+    const auto scale = gdk_surface_get_scale_factor(surface);
+    const auto x = std::lround((native_point.x - offset_x) * scale);
+    const auto y = std::lround((native_point.y - offset_y) * scale);
+    XWarpPointer(xdisplay, 0, xid, 0, 0, 0, 0, x - 1, y);
+    XWarpPointer(xdisplay, 0, xid, 0, 0, 0, 0, x, y);
+    XFlush(xdisplay);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (gtk_widget_get_cursor(widget) == original_cursor && std::chrono::steady_clock::now() < deadline) {
+        if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);
+    }
+    auto* installed = gtk_widget_get_cursor(widget);
+    const auto* cursor_name = installed ? gdk_cursor_get_name(installed) : nullptr;
+    check(cursor_name && std::string_view(cursor_name) == "crosshair");
+
+    struct Rebind {
+        Gtk4NativeHost& host;
+        std::shared_ptr<SimWindow> scene;
+        unsigned notifications = 0;
+    } rebind{host, std::make_shared<SimWindow>(Viewport{100, 80})};
+    rebind.scene->create_node(kNoNode, {});
+    (void)rebind.scene->commit();
+    const auto handler = g_signal_connect(widget, "notify::cursor", G_CALLBACK(+[](
+        GtkWidget*, GParamSpec*, gpointer data) {
+        auto& binding = *static_cast<Rebind*>(data);
+        ++binding.notifications;
+        check(bind_input(binding.host, binding.scene));
+    }), &rebind);
+
+    if (apply_batch) {
+        // Use another explicit cursor so refresh would install it after restoring the old cursor.
+        scene->set_cursor(node, CursorStyle::Grab);
+        scene->set_name(node, "Cursor change");
+        const auto batch = scene->commit();
+        check(batch.size() > 0);
+        host.apply_mount_batch(batch);
+    } else {
+        auto replacement = std::make_shared<SimWindow>(Viewport{100, 80});
+        check(bind_input(host, replacement));
+    }
+    g_signal_handler_disconnect(widget, handler);
+    check(rebind.notifications == 1 && gtk_widget_get_cursor(widget) == original_cursor);
+    g_object_unref(original_cursor);
+    rebind.scene->pointer_event({PointerKind::Down, 10, 10, PointerButton::Primary});
+    check(rebind.scene->has_pointer_capture());
+    check(bind_input(host, {}) && !rebind.scene->has_pointer_capture());
+    controllers = gtk_widget_observe_controllers(root);
+    check(g_list_model_get_n_items(controllers) == controller_count);
+    g_object_unref(controllers);
+    if (restore_pointer) XWarpPointer(xdisplay, 0, pointer_root, 0, 0, 0, 0, old_x, old_y);
+    XFlush(xdisplay);
+}
+
+void test_input_rebinding_from_cursor_notification() {
+    check_input_rebinding_from_cursor_notification(false);
+    check_input_rebinding_from_cursor_notification(true);
+}
+#endif
+
+void test_native_transfer() {
+    Gtk4NativeHost host({100, 80});
+    if (!host.initialize_native()) return;
+    auto scene = std::make_shared<SimWindow>(Viewport{100, 80});
+    check(bind_drop_target(host, scene) && bind_drop_target(host, {}));
+    const TransferData expected{
+        {{{"text/plain", {'t', 'x', 't'}}, {"text/html", {'<', 'b', '>'}},
+          {"application/x-keel-grid", {0, 1, 0}}}},
+        {{{"image/jpeg", {0xff, 0xd8, 0}}}},
+    };
+    check(set_drag_data(host, expected) && set_drag_data(host, {}));
+    // Use an isolated GdkClipboard to leave the display clipboard untouched.
+    auto* display = gtk_widget_get_display(host.native_root());
+    auto* clipboard = GDK_CLIPBOARD(g_object_new(GDK_TYPE_CLIPBOARD, "display", display, nullptr));
+    const auto transfer = host_transfer(host, clipboard);
+    const auto check_read = [&](const TransferData& items) {
+        bool done = false;
+        transfer.read_clipboard([&](auto data) { check(data == items); done = true; });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!done && std::chrono::steady_clock::now() < deadline) {
+            g_main_context_iteration(nullptr, FALSE);
+        }
+        check(done, "GdkClipboard did not complete the read");
+    };
+    check_read({});
+    check(transfer.write_clipboard(expected));
+    check_read(expected);
+
+    // Advertise a zero-byte representation without the Keel envelope.
+    auto* bytes = g_bytes_new_static("", 0);
+    auto* provider = gdk_content_provider_new_for_bytes("text/plain", bytes);
+    g_bytes_unref(bytes);
+    check(gdk_clipboard_set_content(clipboard, provider));
+    g_object_unref(provider);
+    check_read({{{{"text/plain", {}}}}});
+    g_object_unref(clipboard);
+}
+
+void test_custom_text_input() {
+    SimWindow sim({300, 160});
+    const auto root = sim.create_node(kNoNode, primitive_box(View, 300, 160));
+    const auto canvas = sim.create_node(root, primitive_box(Canvas, 220, 80, Role::TextBox));
+    Gtk4NativeHost host({300, 160});
+    host.apply(sim.commit());
+    std::optional<Utf16Range> mark;
+    std::u16string text;
+    Utf16Range selected;
+    Rect caret{22, 31, 2, 14};
+    unsigned cancels = 0;
+    bool detach_on_mark_query = false;
+    bool throw_on_mark_query = false;
+    bool throw_on_cancel = false;
+    unsigned teardown_exceptions = 0;
+    auto client = std::make_shared<TextInputClient>(TextInputClient{
+        .replace_text = [&](auto range, auto value) {
+            check(!range && mark == Utf16Range{2, 5});
+            text = value;
+            mark.reset();
+        },
+        .set_marked_text = [&](auto range, auto value, Utf16Range local) {
+            check(!range);
+            if (throw_on_cancel && value.empty()) {
+                ++teardown_exceptions;
+                throw std::runtime_error("text cancellation failed");
+            }
+            selected = local;
+            text = value;
+            if (text.empty()) {
+                ++cancels;
+                mark.reset();
+            } else {
+                mark = Utf16Range{2, 2 + static_cast<uint32_t>(text.size())};
+            }
+        },
+        .unmark_text = [] {},
+        .insert_newline = [] {},
+        .delete_backward = [] {},
+        .delete_forward = [] {},
+        .selection = [] { return TextSelection{2, 4}; },
+        .marked_range = [&] {
+            if (throw_on_mark_query) {
+                ++teardown_exceptions;
+                throw std::runtime_error("marked range query failed");
+            }
+            const auto result = mark;
+            if (detach_on_mark_query) check(host.bind_text_input(canvas, nullptr));
+            return result;
+        },
+        .text_for_range = [](Utf16Range) { return std::u16string{}; },
+        .bounds_for_range = [&](Utf16Range range) -> std::optional<Rect> {
+            check(range == Utf16Range{4, 4});
+            return caret;
+        },
+        .character_index_at = [](TextPoint) -> std::optional<uint32_t> { return {}; },
+    });
+    check(host.bind_text_input(canvas, client));
+    if (!host.initialize_native()) return;
+    host.present_native();
+    gtk_test_widget_wait_for_draw(host.native_window());
+    check(host.focus_text_input(canvas) && host.focused_editing_node() == canvas);
+    auto* im = host.native_input_context(canvas);
+    check(GTK_IS_IM_MULTICONTEXT(im));
+
+    // Replace the two IM vfuncs temporarily so the test can control the
+    // signal sequence and observe the rectangle delivered to the IM module.
+    struct ImeState { const char* text; int cursor; GdkRectangle anchor; };
+    ImeState ime{"nihao", 3, {}};
+    g_object_set_data(G_OBJECT(im), "kovar-test-ime", &ime);
+    auto* klass = GTK_IM_CONTEXT_GET_CLASS(im);
+    const auto get_preedit = klass->get_preedit_string;
+    const auto set_cursor = klass->set_cursor_location;
+    klass->get_preedit_string = +[](GtkIMContext* context, char** value, PangoAttrList** attrs, int* cursor) {
+        const auto& state = *static_cast<ImeState*>(g_object_get_data(G_OBJECT(context), "kovar-test-ime"));
+        if (value) *value = g_strdup(state.text);
+        if (attrs) *attrs = pango_attr_list_new();
+        if (cursor) *cursor = state.cursor;
+    };
+    klass->set_cursor_location = +[](GtkIMContext* context, GdkRectangle* range) {
+        static_cast<ImeState*>(g_object_get_data(G_OBJECT(context), "kovar-test-ime"))->anchor = *range;
+    };
+    g_signal_emit_by_name(im, "preedit-changed");
+    check(text == u"nihao" && selected == Utf16Range{3, 3});
+    check(host.has_marked_text() && host.text_input_composing(canvas) && !host.text_input_composing(root));
+    ime.text = "𠮷好";
+    ime.cursor = 1;
+    g_signal_emit_by_name(im, "preedit-changed");
+    check(text == u"𠮷好" && selected == Utf16Range{2, 2} && mark == Utf16Range{2, 5});
+    const auto first_anchor = ime.anchor;
+    caret.y += 12;
+    host.apply(sim.commit());
+    check(ime.anchor.x == first_anchor.x && ime.anchor.y == first_anchor.y + 12);
+
+    ime.text = "";
+    ime.cursor = 0;
+    g_signal_emit_by_name(im, "preedit-changed");
+    check(host.has_marked_text());
+    g_signal_emit_by_name(im, "commit", "您好");
+    while (g_main_context_iteration(nullptr, FALSE)) {}
+    check(text == u"您好" && !mark && cancels == 0);
+
+    ime.text = "你好";
+    ime.cursor = 2;
+    g_signal_emit_by_name(im, "preedit-changed");
+    ime.text = "";
+    ime.cursor = 0;
+    g_signal_emit_by_name(im, "preedit-changed");
+    while (g_main_context_iteration(nullptr, FALSE)) {}
+    check(text.empty() && !host.has_marked_text() && cancels == 1);
+
+    ime.text = "你好";
+    ime.cursor = 2;
+    g_signal_emit_by_name(im, "preedit-changed");
+    ime.text = "";
+    ime.cursor = 0;
+    detach_on_mark_query = true;
+    g_object_ref(im);
+    g_signal_emit_by_name(im, "preedit-changed");
+    while (g_main_context_iteration(nullptr, FALSE)) {}
+    check(!host.native_input_context(canvas) && !mark && cancels == 2);
+    klass->get_preedit_string = get_preedit;
+    klass->set_cursor_location = set_cursor;
+    g_object_unref(im);
+
+    detach_on_mark_query = false;
+    check(host.bind_text_input(canvas, client) && host.focus_text_input(canvas));
+    client->set_marked_text(std::nullopt, u"你好", {2, 2});
+    check(host.has_marked_text());
+    host.shutdown_native();
+    check(!mark && cancels == 3);
+    check(host.initialize_native() && host.native_input_context(canvas));
+    host.present_native();
+    gtk_test_widget_wait_for_draw(host.native_window());
+    check(host.focus_text_input(canvas) && !host.has_marked_text());
+    host.shutdown_native();
+    check(cancels == 3);
+
+    for (bool query_throws : {true, false}) {
+        check(host.initialize_native() && host.native_input_context(canvas));
+        host.present_native();
+        gtk_test_widget_wait_for_draw(host.native_window());
+        check(host.focus_text_input(canvas));
+        client->set_marked_text(std::nullopt, u"你好", {2, 2});
+        throw_on_mark_query = query_throws;
+        throw_on_cancel = !query_throws;
+        host.shutdown_native();
+        check(!host.native_ready() && !host.native_window() && !host.native_input_context(canvas));
+        check(teardown_exceptions == (query_throws ? 1u : 2u));
+        throw_on_mark_query = false;
+        throw_on_cancel = false;
+    }
+}
+#endif
+
 void test_ime_deferral() {
     SimWindow sim({300, 160});
     auto spec = primitive_box(Input, 220, 40, Role::TextBox);
@@ -1815,9 +2156,15 @@ int main() {
         test_invalid_operations,
         test_prepared_text,
 #if defined(KOVAR_HAVE_GTK4)
+        test_input_rebinding,
+#if defined(KOVAR_GTK4_TEST_X11) && defined(GDK_WINDOWING_X11)
+        test_input_rebinding_from_cursor_notification,
+#endif
+        test_native_transfer,
         test_native_text_typography,
         test_native_text_wraps_at_content_width,
         test_native_scroll_composite_updates,
+        test_custom_text_input,
 #endif
         test_ime_deferral,
         test_scroll_offsets,

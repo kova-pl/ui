@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <memory>
 #include <source_location>
 #include <stdexcept>
 
@@ -225,6 +226,163 @@ void dock_move_focus() {
     check(dock.active_tab(source) == foreground && dock.active_tab(split->group) == background);
     check(focused == dock.tab_panel(background) && window.is_interactive(focused));
     check(dock.activate(destination) && focused == input);
+}
+
+void dock_close_during_blur() {
+    SimWindow window({400, 300});
+    NodeId focused = kNoNode;
+    DockArea dock(window, kNoNode, {400, 300}, {
+        [&] { return focused; },
+        [&](NodeId node) {
+            focused = node;
+            check(window.focus_input(node));
+        },
+    });
+    const auto group = dock.root_group();
+    const auto tab = dock.add_tab(group, "Closing");
+    const auto replacement = dock.add_tab(group, "Remaining");
+    const auto panel = dock.tab_panel(tab);
+    unsigned blurs = 0;
+    window.on_input_event(panel, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* focus = std::get_if<FocusEvent>(&event); focus && !focus->focused) {
+            ++blurs;
+            check(!dock.close(tab));
+            check(!dock.group_of(tab) && dock.active_tab(group) == replacement);
+        }
+        return false;
+    });
+    check(dock.activate(tab) && focused == panel);
+
+    check(dock.close(tab));
+    check(blurs == 1 && dock.tab_count() == 1 && !window.layout().contains(panel));
+    check(dock.active_tab(group) == replacement && focused == dock.tab_panel(replacement));
+}
+
+void dock_close_unmounts_on_blur_exception() {
+    for (const bool focus_button : {true, false}) {
+        SimWindow window({400, 300});
+        DockArea dock(window, kNoNode, {400, 300});
+        const auto group = dock.root_group();
+        const auto tab = dock.add_tab(group, "Closing");
+        const auto replacement = dock.add_tab(group, "Remaining");
+        const auto panel = dock.tab_panel(tab);
+        const auto body = window.layout().node(panel).parent;
+        const auto group_node = window.layout().node(body).parent;
+        const auto bar = window.layout().node(group_node).first_child;
+        const auto button = window.layout().node(bar).first_child;
+        const auto target = focus_button ? button : panel;
+        window.on_input_event(target, [](SimWindow&, NodeId, const InputEvent& event) {
+            if (const auto* focus = std::get_if<FocusEvent>(&event); focus && !focus->focused)
+                throw std::invalid_argument("blur failed");
+            return false;
+        });
+        (void)window.commit();
+        check(window.focus_input(target));
+
+        try {
+            dock.close(tab);
+            check(false);
+        } catch (const std::invalid_argument& error) {
+            check(std::string_view(error.what()) == "blur failed");
+        }
+        check(!dock.group_of(tab) && dock.active_tab(group) == replacement);
+        check(!window.layout().contains(button) && !window.layout().contains(panel));
+
+        const auto batch = window.commit();
+        bool removed_button = false, removed_panel = false;
+        for (uint32_t i = 0; i < batch.size(); ++i) {
+            const auto op = batch.op(i);
+            if (op.opcode != KOVAR_MOUNT_REMOVE_NODE) continue;
+            removed_button |= op.node_id == button;
+            removed_panel |= op.node_id == panel;
+        }
+        check(removed_button && removed_panel);
+    }
+}
+
+void dock_close_when_blur_destroys_dock() {
+    for (const bool throw_on_blur : {true, false}) {
+        SimWindow window({400, 300});
+        auto dock = std::make_unique<DockArea>(window, kNoNode, Viewport{400, 300});
+        const auto group = dock->root_group();
+        const auto tab = dock->add_tab(group, "Closing");
+        const auto root = dock->node();
+        const auto group_node = window.layout().node(root).first_child;
+        const auto bar = window.layout().node(group_node).first_child;
+        const auto button = window.layout().node(bar).first_child;
+        window.on_input_event(button, [&](SimWindow&, NodeId, const InputEvent& event) {
+            if (const auto* focus = std::get_if<FocusEvent>(&event); focus && !focus->focused) {
+                dock.reset();
+                if (throw_on_blur) throw std::invalid_argument("blur destroyed dock");
+            }
+            return false;
+        });
+        (void)window.commit();
+        check(window.focus_input(button));
+
+        try {
+            check(dock->close(tab) && !throw_on_blur);
+        } catch (const std::invalid_argument& error) {
+            check(throw_on_blur && std::string_view(error.what()) == "blur destroyed dock");
+        }
+        check(!dock && window.layout().root() == kNoNode);
+        const auto batch = window.commit();
+        bool removed_root = false;
+        for (uint32_t i = 0; i < batch.size(); ++i) {
+            const auto op = batch.op(i);
+            removed_root |= op.opcode == KOVAR_MOUNT_REMOVE_NODE && op.node_id == root;
+        }
+        check(removed_root);
+    }
+}
+
+void dock_close_prunes_split_on_blur_exception() {
+    SimWindow window({400, 300});
+    DockArea dock(window, kNoNode, {400, 300});
+    const auto first = dock.root_group();
+    const auto split = dock.split(first, Direction::Row);
+    check(split.has_value());
+    const auto closing = dock.add_tab(first, "Closing");
+    const auto remaining = dock.add_tab(split->group, "Remaining");
+    const auto panel = dock.tab_panel(closing);
+    const auto body = window.layout().node(panel).parent;
+    const auto pane = window.layout().node(body).parent;
+    const auto bar = window.layout().node(pane).first_child;
+    const auto button = window.layout().node(bar).first_child;
+    const auto sash = dock.sash_node(split->sash);
+    check(sash != kNoNode);
+    unsigned button_blurs = 0, pane_blurs = 0;
+    window.on_input_event(button, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* focus = std::get_if<FocusEvent>(&event); focus && !focus->focused) {
+            ++button_blurs;
+            check(window.focus_input(pane));
+            throw std::invalid_argument("button blur");
+        }
+        return false;
+    });
+    window.on_input_event(pane, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* focus = std::get_if<FocusEvent>(&event); focus && !focus->focused) {
+            ++pane_blurs;
+            throw std::invalid_argument("pane blur");
+        }
+        return false;
+    });
+    (void)window.commit();
+    check(window.focus_input(button));
+
+    try {
+        (void)dock.close(closing);
+        check(false);
+    } catch (const std::invalid_argument& error) {
+        check(std::string_view(error.what()) == "button blur");
+    }
+    check(button_blurs == 1 && pane_blurs == 1);
+    check(!dock.group_of(closing) && dock.tab_count() == 1);
+    check(dock.pane_count() == 1 && dock.root_group() == split->group);
+    check(dock.active_tab(split->group) == remaining);
+    check(dock.sash_node(split->sash) == kNoNode);
+    check(!window.layout().contains(pane) && !window.layout().contains(sash));
+    check(dock.add_tab(dock.root_group(), "After") != 0);
 }
 
 void dock_area() {
@@ -590,6 +748,10 @@ int main() {
         data_table_accessible_names();
         dock_mount_reentrancy();
         dock_move_focus();
+        dock_close_during_blur();
+        dock_close_unmounts_on_blur_exception();
+        dock_close_when_blur_destroys_dock();
+        dock_close_prunes_split_on_blur_exception();
         dock_area();
         code_editor();
         code_editor_long_line();

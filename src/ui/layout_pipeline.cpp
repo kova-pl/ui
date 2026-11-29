@@ -1427,9 +1427,13 @@ void LayoutPipeline::retire_subtree(NodeId id) {
     retired_.push_back(id);
 }
 
+void LayoutPipeline::reserve_node_removals(size_t count) {
+    reserve_frame(nodes_.size(), string_bytes_, tree_changes_.size() + count);
+}
+
 void LayoutPipeline::remove_node(NodeId id) {
     const NodeId parent = require_node(id).parent;
-    reserve_frame(nodes_.size(), string_bytes_, tree_changes_.size() + 1);
+    reserve_node_removals(1);
     unlink(id);
     retire_subtree(id);
     tree_changes_.push_back({RemoveNode, id, {parent, kNoNode}});

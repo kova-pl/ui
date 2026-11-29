@@ -154,6 +154,7 @@ constexpr std::array kProperties{
     PropertySchema{UseKeyboardInset, "use_keyboard_inset", DIRTY_LAYOUT, Bool},
     PropertySchema{ShaderSource, "shader_source", DIRTY_PAINT, GermanString24},
     PropertySchema{ShaderUniforms, "shader_uniforms", DIRTY_PAINT, GermanString24},
+    PropertySchema{Cursor, "cursor", DIRTY_COMPOSITE, EnumTag32},
 };
 
 static_assert([] {
