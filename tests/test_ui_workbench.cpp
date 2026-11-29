@@ -492,12 +492,12 @@ void diff_long_line() {
     check(has_text(window.layout(), view.node(), "🐈", 0xffbfc4ff));
     check(has_text(window.layout(), view.node(), "🐉", 0xb8edc8ff));
     check(has_text(window.layout(), view.node(), " [CRLF]", 0xb8edc8ff));
-    const auto& cache = window.layout().text_cache();
-    const auto measures = cache.cache_hits() + cache.cache_misses();
+    const auto& bridge = window.layout().text_measure_bridge();
+    const auto measures = bridge.cache_hits() + bridge.cache_misses();
     for (size_t i = 1; i <= 20; ++i) {
         (void)window.frame([&] { view.scroll_to(0, x + i * 0.25); });
         check_budget(window);
-        check(window.last_commit_relayout_nodes() == 0 && cache.cache_hits() + cache.cache_misses() == measures);
+        check(window.last_commit_relayout_nodes() == 0 && bridge.cache_hits() + bridge.cache_misses() == measures);
     }
 
     const auto heading = window.layout().node(view.node()).first_child;

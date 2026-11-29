@@ -3,6 +3,7 @@
 #include "../tools/kovar_ui/view_hir_lowerer.hpp"
 
 #include "kovar/runtime/rt_kview_vm.h"
+#include "kovar/ui/canvas.hpp"
 #include "kovar/ui/sim_window.hpp"
 #include "kovar/view_backend/html_emitter.hpp"
 #include "kovar/view_backend/kview_verifier.hpp"
@@ -252,6 +253,41 @@ void check_declarative_layout() {
     }
 }
 
+void check_canvas_tape() {
+    const auto result = lower_analysis_json(R"json({
+      "schema":"kovar.analysis.v1","pointer_bytes":8,
+      "sources":[{"id":1,"package":"x.ui","from_bundled":true}],
+      "functions":[{"name":"chart","package":"charts","link_name":"chart",
+        "annotations":[{"qualified_name":"x.ui.view"}],
+        "kir_body":[["FN","chart","struct:UiNode"],["RET",["call","Canvas",["struct","CanvasProps",
+          "style=",["struct","Style","width=",["int","48"],"height=",["int","24"],
+            "repaint_boundary=",["int","1"]]]]]]}],
+      "symbols":[{"name":"Canvas","link_name":"Canvas","package":"x.ui","span":{"source_id":1}}]
+    })json");
+    check_lowered(result);
+    const auto& unit = result.views.at(0);
+    const auto& view = unit.templates.at(0);
+    const auto& node = view.nodes.at(0);
+    check(node.primitive == PrimitiveKind::Canvas && node.dirty_tier == DirtyTier::DIRTY_LAYOUT &&
+          (node.boundary_flags & BOUNDARY_REPAINT_LAYER), "lowered Canvas geometry and repaint boundary");
+
+    kovar::ui::CanvasRecorder recorder;
+    recorder.rect(0, 0, 12, 12);
+    recorder.fill();
+    const auto tape = recorder.snapshot_tape();
+    const std::array records{KviewCanvasTape{view.template_id, node.structural_slot_id, tape}};
+    const auto wire = encode_kview_module(unit, {.canvas_tapes = records});
+    ViewHostRegistry registry;
+    registry.target_abi_id = unit.target_abi_id;
+    registry.state_layout_fingerprint = unit.state_layout_fingerprint;
+    const auto verified = verify_kview_module(wire, registry, false);
+    check(bool(verified), verified.diagnostic);
+    const auto assets = render_ssg(compile_view_hir_to_ssr(unit, {.canvas_tapes = records}));
+    check(assets && assets->html.find("data-kovar-canvas-tape=") != std::string::npos &&
+          assets->css.find("contain:size layout paint") != std::string::npos,
+          "lowered Canvas tape needs a contained bitmap");
+}
+
 void check_align_self_boundaries() {
     for (const bool stretch : {false, true}) {
         std::string source = kControls;
@@ -461,6 +497,7 @@ int main(int argc, char** argv) {
         check_legacy_view();
         check_baked_first_frame();
         check_declarative_layout();
+        check_canvas_tape();
         check_align_self_boundaries();
         check_align_auto();
         check_diagnostics();

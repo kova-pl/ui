@@ -7,12 +7,14 @@
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 namespace kovar::view_backend {
 
 inline constexpr uint32_t kKviewMagic = 0x3157564b;
 inline constexpr uint16_t kKviewMajor = 1;
-inline constexpr uint16_t kKviewMinor = 1;
+inline constexpr uint16_t kKviewMinor = 2;
+inline constexpr uint16_t kKviewCanvasProseMinor = 2;
 inline constexpr uint32_t kKviewHeaderSize = 32;
 inline constexpr uint32_t kKviewDirectoryEntrySize = 16;
 inline constexpr uint32_t kKviewSectionAlignment = 4;
@@ -28,16 +30,19 @@ enum RequiredFeature : uint32_t {
     FEAT_ED25519_SIGNED = 1u << 2,
     FEAT_EXPR_BYTECODE = 1u << 3,
     FEAT_AGENT_SCHEMA = 1u << 4,
+    FEAT_CANVAS_TAPE = 1u << 5,
+    FEAT_CANVAS_PROSE = 1u << 6,
 };
 
 // The package envelope owns signature verification. KVW1 has no signature payload.
 inline constexpr uint32_t kSupportedKviewFeatures =
-    FEAT_SSR_SECTION | FEAT_SANDBOX_PKG | FEAT_EXPR_BYTECODE | FEAT_AGENT_SCHEMA;
+    FEAT_SSR_SECTION | FEAT_SANDBOX_PKG | FEAT_EXPR_BYTECODE | FEAT_AGENT_SCHEMA | FEAT_CANVAS_TAPE |
+    FEAT_CANVAS_PROSE;
 
 enum class SectionTag : uint32_t {
     STRP = 0x50525453, STYL = 0x4c595453, FIMP = 0x504d4946, CIMP = 0x504d4943,
     CHLD = 0x444c4843, PROG = 0x474f5250, HTML = 0x4c4d5448, SMAP = 0x50414d53,
-    AGNT = 0x544e4741,
+    AGNT = 0x544e4741, CTAP = 0x50415443,
 };
 
 struct KviewHeader {
@@ -96,11 +101,35 @@ struct KviewHtml {
     std::vector<std::string> atomic_css;
 };
 
+// CTAP (KVW1 1.1+) holds count packed records, ordered by template and slot:
+// Tapes with paragraph, mask or bitmap commands require FEAT_CANVAS_PROSE (1.2).
+// {template_id:u32, structural_slot_id:u32, byte_length:u32, CanvasTape bytes}.
+// Tapes contain resolved f32 operands and are copied verbatim with no padding.
+struct KviewCanvasTape {
+    static constexpr DirtyTier dirty_tier = DirtyTier::DIRTY_PAINT;
+
+    uint32_t template_id;
+    uint32_t structural_slot_id;
+    std::span<const std::byte> bytes;
+};
+
+[[nodiscard]] constexpr bool is_canvas_tape_target(PrimitiveKind primitive, DirtyTier tier,
+                                                  uint8_t boundary_flags) noexcept {
+    return primitive == PrimitiveKind::Canvas &&
+           (tier == KviewCanvasTape::dirty_tier || tier == DirtyTier::DIRTY_LAYOUT) &&
+           (boundary_flags & BOUNDARY_REPAINT_LAYER) != 0;
+}
+
+[[nodiscard]] constexpr bool is_canvas_tape_target(const ViewNode& node) noexcept {
+    return is_canvas_tape_target(node.primitive, node.dirty_tier, node.boundary_flags);
+}
+
 struct KviewEncodeOptions {
     uint32_t required_features = 0;
     std::optional<KviewHtml> html;
     bool include_source_map = false;
     bool include_agent_schema = true;
+    std::span<const KviewCanvasTape> canvas_tapes = {};
 };
 
 [[nodiscard]] constexpr uint32_t target_abi_id(uint8_t ptr_bytes) noexcept {
@@ -146,8 +175,8 @@ private:
 
 class KviewModuleView {
 public:
-    // Validates envelope and directory. Use verify_kview_module for authority
-    // and payload validation before handing a module to a host.
+    // Validates the envelope, directory and CTAP payload. Use verify_kview_module
+    // for authority and program validation before handing a module to a host.
     [[nodiscard]] static KviewModuleView read(std::span<const uint8_t> bytes);
     [[nodiscard]] const KviewHeader& header() const noexcept { return header_; }
     [[nodiscard]] std::optional<KviewSection> section(SectionTag tag) const noexcept;
@@ -155,7 +184,23 @@ public:
 private:
     KviewModuleView() = default;
     KviewHeader header_{};
-    std::array<KviewSection, 9> sections_{};
+    std::array<KviewSection, 10> sections_{};
+};
+
+class KviewCanvasTapeReader {
+public:
+    explicit KviewCanvasTapeReader(const KviewSection& section);
+    [[nodiscard]] bool done() const noexcept { return remaining_ == 0; }
+    // True once a record containing a prose command has been read.
+    [[nodiscard]] bool uses_prose() const noexcept { return uses_prose_; }
+    // The returned tape borrows the module's bytes.
+    [[nodiscard]] KviewCanvasTape next();
+
+private:
+    KviewCursor cursor_;
+    uint32_t remaining_;
+    std::optional<std::pair<uint32_t, uint32_t>> previous_;
+    bool uses_prose_ = false;
 };
 
 struct KviewProgram {

@@ -3,9 +3,10 @@
 package x.ui.canvas
 
 import std.bytes.{Bytes}
+import x.ui.text_layout.{ShapedParagraph}
 
 // Handles alias their native object. Use the context and slots on its engine
-// thread. Destroy each Canvas, Path2D and ExportRequest once after all uses.
+// thread. Destroy each Canvas, Path2D, BitmapHandle and ExportRequest once after all uses.
 pub enum CanvasError {
     InvalidSize,
     InvalidPath,
@@ -16,6 +17,7 @@ pub enum CanvasError {
 pub enum FillRule { NonZero, EvenOdd }
 pub enum CanvasPaint { Fill, Stroke }
 pub enum CanvasImageFormat { PNG, WebP }
+enum GradientKind { Linear, Radial, Mask }
 
 pub struct CanvasValue {
     word: u64 = 0,
@@ -129,6 +131,21 @@ impl Path2D {
     pub fn destroy(self) -> void { unsafe { kovar_canvas_path_destroy(self.handle) } }
 }
 
+pub struct BitmapHandle {
+    handle: usize,
+}
+
+impl BitmapHandle {
+    // PNG and WebP decoding runs in the background. The input bytes are copied for the job.
+    pub fn decode(encoded: Bytes) -> Result[BitmapHandle, CanvasError] {
+        let handle = unsafe { kovar_canvas_decode_bitmap(encoded.as_mut_ptr(), encoded.len() as usize) }
+        if handle == 0 { return Err(CanvasError.Backend) }
+        return Ok(BitmapHandle { handle: handle })
+    }
+
+    pub fn destroy(self) -> void { unsafe { kovar_canvas_bitmap_destroy(self.handle) } }
+}
+
 pub struct CanvasContext2D {
     handle: usize,
 }
@@ -215,7 +232,7 @@ impl CanvasContext2D {
     pub fn set_stroke_color(self, c: CanvasColor) -> void { self.command(17, 0, [c.r, c.g, c.b, c.a]) }
     pub fn set_stroke_width(self, width: CanvasValue) -> void { self.command(18, 0, [width]) }
 
-    fn gradient(self, radial: u32, paint: CanvasPaint, values: []CanvasValue,
+    fn gradient(self, kind: GradientKind, paint: CanvasPaint, values: []CanvasValue,
                 stops: []ColorStop) -> Result[void, CanvasError] {
         let length = stops.len.checked_mul(40) orelse { return Err(CanvasError.OutOfMemory) }
         let buffer = Bytes.with_capacity(length) catch |_| { return Err(CanvasError.OutOfMemory) }
@@ -231,10 +248,22 @@ impl CanvasContext2D {
             }
             i += 1
         }
-        let ok = unsafe {
-            kovar_canvas_gradient(self.handle, radial, paint_flag(paint), self.word_at(values, 0),
-                                 self.word_at(values, 1), self.word_at(values, 2), self.word_at(values, 3),
-                                 self.word_at(values, 4), self.word_at(values, 5), data, stops.len as usize)
+        let a = self.word_at(values, 0)
+        let b = self.word_at(values, 1)
+        let c = self.word_at(values, 2)
+        let d = self.word_at(values, 3)
+        let count = stops.len as usize
+        let ok = match kind {
+            GradientKind.Linear => unsafe {
+                kovar_canvas_gradient(self.handle, 0, paint_flag(paint), a, b, c, d, 0, 0, data, count)
+            },
+            GradientKind.Radial => unsafe {
+                kovar_canvas_gradient(self.handle, 1, paint_flag(paint), a, b, c, d,
+                                      self.word_at(values, 4), self.word_at(values, 5), data, count)
+            },
+            GradientKind.Mask => unsafe {
+                kovar_canvas_push_linear_gradient_mask(self.handle, a, b, c, d, data, count)
+            },
         }
         if ok == 0 { return Err(CanvasError.Backend) }
         return Ok(void)
@@ -242,14 +271,22 @@ impl CanvasContext2D {
 
     pub fn set_linear_gradient(self, paint: CanvasPaint, x0: CanvasValue, y0: CanvasValue,
                                 x1: CanvasValue, y1: CanvasValue, stops: []ColorStop) -> Result[void, CanvasError] {
-        return self.gradient(0, paint, [x0, y0, x1, y1], stops)
+        return self.gradient(GradientKind.Linear, paint, [x0, y0, x1, y1], stops)
     }
 
     pub fn set_radial_gradient(self, paint: CanvasPaint, x0: CanvasValue, y0: CanvasValue, r0: CanvasValue,
                                 x1: CanvasValue, y1: CanvasValue, r1: CanvasValue,
                                 stops: []ColorStop) -> Result[void, CanvasError] {
-        return self.gradient(1, paint, [x0, y0, r0, x1, y1, r1], stops)
+        return self.gradient(GradientKind.Radial, paint, [x0, y0, r0, x1, y1, r1], stops)
     }
+
+    // Stops contribute alpha to one composited group. Pair each push with pop_mask().
+    pub fn push_linear_gradient_mask(self, x0: CanvasValue, y0: CanvasValue, x1: CanvasValue, y1: CanvasValue,
+                                     stops: []ColorStop) -> Result[void, CanvasError] {
+        return self.gradient(GradientKind.Mask, CanvasPaint.Fill, [x0, y0, x1, y1], stops)
+    }
+
+    pub fn pop_mask(self) -> void { self.command(29, 0, []) }
 
     pub fn set_shadow(self, c: CanvasColor, x: CanvasValue, y: CanvasValue, blur: CanvasValue) -> void {
         self.command(22, 0, [c.r, c.g, c.b, c.a, x, y, blur])
@@ -271,6 +308,39 @@ impl CanvasContext2D {
         }
         if ok == 0 { return Err(CanvasError.Backend) }
         return Ok(void)
+    }
+
+    // The origin is the paragraph's top-left corner. Supply one color per span.
+    pub fn draw_paragraph_colors(self, paragraph: ShapedParagraph, x: CanvasValue, y: CanvasValue,
+                                 colors: []CanvasColor) -> Result[void, CanvasError] {
+        let length = colors.len.checked_mul(32) orelse { return Err(CanvasError.OutOfMemory) }
+        let buffer = Bytes.with_capacity(length) catch |_| { return Err(CanvasError.OutOfMemory) }
+        defer buffer.destroy()
+        let data = buffer.as_mut_ptr()
+        let mut i: i64 = 0
+        while i < colors.len {
+            let c = colors[i]
+            unsafe {
+                kovar_canvas_write_color(data, i as usize, self.word(c.r), self.word(c.g), self.word(c.b), self.word(c.a))
+            }
+            i += 1
+        }
+        let ok = unsafe {
+            kovar_canvas_draw_paragraph_colors(self.handle, paragraph.native_handle(), self.word(x), self.word(y),
+                                              data, colors.len as usize)
+        }
+        if ok == 0 { return Err(CanvasError.Backend) }
+        return Ok(void)
+    }
+
+    // Returns false while decoding. Once recorded, the frame owns the bitmap pixels.
+    pub fn draw_bitmap(self, bitmap: BitmapHandle, x: CanvasValue, y: CanvasValue,
+                       w: CanvasValue, h: CanvasValue) -> Result[bool, CanvasError] {
+        let result = unsafe {
+            kovar_canvas_draw_bitmap(self.handle, bitmap.handle, self.word(x), self.word(y), self.word(w), self.word(h))
+        }
+        if result < 0 { return Err(CanvasError.Backend) }
+        return Ok(result == 1)
     }
 
     pub fn measure_text(self, text: String, font: CanvasFont) -> Result[CanvasTextMetrics, CanvasError] {
@@ -373,11 +443,19 @@ extern "c" fn kovar_canvas_write_stop(buffer: *mut u8, index: usize, offset: u64
                                     r: u64, g: u64, b: u64, a: u64) -> void
 extern "c" fn kovar_canvas_gradient(handle: usize, radial: u32, stroke: u32, a: u64, b: u64, c: u64,
                                   d: u64, e: u64, f: u64, buffer: *u8, count: usize) -> i32
+extern "c" fn kovar_canvas_push_linear_gradient_mask(handle: usize, x0: u64, y0: u64, x1: u64, y1: u64,
+                                                   buffer: *u8, count: usize) -> i32
 extern "c" fn kovar_canvas_path_parse(svg: *u8, length: usize) -> usize
 extern "c" fn kovar_canvas_path_destroy(path: usize) -> void
 extern "c" fn kovar_canvas_append_path(handle: usize, path: usize) -> i32
 extern "c" fn kovar_canvas_draw_text(handle: usize, text: *u8, length: usize, x: u64, y: u64,
                                    font: *u8, font_length: usize, size: u64, tabular: u32) -> i32
+extern "c" fn kovar_canvas_write_color(buffer: *mut u8, index: usize, r: u64, g: u64, b: u64, a: u64) -> void
+extern "c" fn kovar_canvas_draw_paragraph_colors(handle: usize, paragraph: usize, x: u64, y: u64,
+                                               buffer: *u8, count: usize) -> i32
+extern "c" fn kovar_canvas_decode_bitmap(buffer: *u8, length: usize) -> usize
+extern "c" fn kovar_canvas_bitmap_destroy(bitmap: usize) -> void
+extern "c" fn kovar_canvas_draw_bitmap(handle: usize, bitmap: usize, x: u64, y: u64, w: u64, h: u64) -> i32
 extern "c" fn kovar_canvas_measure_text(handle: usize, text: *u8, length: usize, font: *u8, font_length: usize,
                                       size: u64, tabular: u32, out: *mut u8) -> i32
 extern "c" fn kovar_canvas_hit_test(handle: usize, x: f32, y: f32, stroke: u32, even_odd: u32) -> i32

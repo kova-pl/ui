@@ -1,10 +1,12 @@
 #pragma once
 
-#include "kovar/view_backend/view_hir.hpp"
+#include "kovar/view_backend/kview_wire.hpp"
 
 #include <cstddef>
 #include <memory>
 #include <optional>
+
+namespace kovar::ui { struct CanvasTape; }
 
 namespace kovar::view_backend {
 
@@ -89,7 +91,18 @@ struct SsrCompileOptions {
     bool inline_critical_css = false;
     // Advertise on-demand agent support on entry roots using inert HTML metadata.
     bool enable_agent = false;
+    // Static frames, including slices borrowed from a KVW1 CTAP section.
+    // The compiler copies them into its HTML. Each slot must be a Canvas paint layer.
+    std::span<const KviewCanvasTape> canvas_tapes = {};
 };
+
+// Encodes a resolved frame for the data-kovar-canvas-tape attribute emitted by
+// SSR. Updating that attribute on the mounted canvas schedules a Canvas2D
+// repaint. Paragraph outlines, masks and bitmap pixels are replayed by the
+// same script. Read the last painted paragraph geometry with
+// document[Symbol.for("kovar.canvas2d")].paragraphs(canvas).
+// An empty tape clears the Canvas. Throws std::runtime_error for invalid tapes.
+[[nodiscard]] std::string encode_ssr_canvas_tape(ui::CanvasTape tape);
 
 struct SsrValue {
     CodecId codec = CodecId::Bool;

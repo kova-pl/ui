@@ -1,5 +1,6 @@
 #include "canvas_replay.hpp"
 
+#include <webp/decode.h>
 #include <webp/encode.h>
 
 #include <algorithm>
@@ -146,11 +147,11 @@ cairo_status_t write_png(void* closure, const unsigned char* data, unsigned int 
     }
 }
 
-class ExportQueue {
+class ImageWorker {
 public:
-    ExportQueue() : worker_([this] { run(); }) {}
+    ImageWorker() : worker_([this] { run(); }) {}
 
-    ~ExportQueue() {
+    ~ImageWorker() {
         {
             const std::lock_guard lock(mutex_);
             stopping_ = true;
@@ -159,11 +160,12 @@ public:
         worker_.join();
     }
 
-    std::future<CanvasExport> submit(std::packaged_task<CanvasExport()> task) {
+    template<class Result>
+    std::future<Result> submit(std::packaged_task<Result()> task) {
         auto result = task.get_future();
         {
             const std::lock_guard lock(mutex_);
-            tasks_.push_back(std::move(task));
+            tasks_.emplace_back(std::move(task));
         }
         ready_.notify_one();
         return result;
@@ -172,7 +174,7 @@ public:
 private:
     void run() {
         for (;;) {
-            std::packaged_task<CanvasExport()> task;
+            std::packaged_task<void()> task;
             {
                 std::unique_lock lock(mutex_);
                 ready_.wait(lock, [this] { return stopping_ || !tasks_.empty(); });
@@ -186,10 +188,77 @@ private:
 
     std::mutex mutex_;
     std::condition_variable ready_;
-    std::deque<std::packaged_task<CanvasExport()>> tasks_;
+    std::deque<std::packaged_task<void()>> tasks_;
     bool stopping_ = false;
     std::thread worker_;
 };
+
+ImageWorker& image_worker() {
+    static ImageWorker worker;
+    return worker;
+}
+
+cairo_status_t read_png(void* data, unsigned char* out, unsigned int length) noexcept {
+    auto& bytes = *static_cast<std::span<const uint8_t>*>(data);
+    if (length > bytes.size()) return CAIRO_STATUS_READ_ERROR;
+    std::memcpy(out, bytes.data(), length);
+    bytes = bytes.subspan(length);
+    return CAIRO_STATUS_SUCCESS;
+}
+
+CanvasBitmap decode_bitmap(std::span<const uint8_t> bytes) {
+    constexpr std::array<uint8_t, 8> png_magic{137, 80, 78, 71, 13, 10, 26, 10};
+    if (bytes.size() >= 24 && std::ranges::equal(bytes.first(8), png_magic)) {
+        const auto png_word = [&](size_t start) {
+            uint32_t word = 0;
+            for (unsigned i = 0; i < 4; ++i) word = (word << 8) | bytes[start + i];
+            return word;
+        };
+        const auto width = png_word(16), height = png_word(20);
+        if (png_word(8) != 13 || png_word(12) != 0x49484452 || !valid_bitmap_size(width, height))
+            throw std::invalid_argument("invalid canvas PNG dimensions");
+        const Surface image(cairo_image_surface_create_from_png_stream(read_png, &bytes), cairo_surface_destroy);
+        check_status(cairo_surface_status(image.get()));
+        const auto format = cairo_image_surface_get_format(image.get());
+        if ((format != CAIRO_FORMAT_ARGB32 && format != CAIRO_FORMAT_RGB24) ||
+            cairo_image_surface_get_width(image.get()) != static_cast<int>(width) ||
+            cairo_image_surface_get_height(image.get()) != static_cast<int>(height))
+            throw std::invalid_argument("unsupported canvas PNG image");
+        CanvasBitmap result{width, height, std::vector<uint8_t>(size_t{width} * height * 4)};
+        cairo_surface_flush(image.get());
+        const auto* pixels = cairo_image_surface_get_data(image.get());
+        const size_t stride = cairo_image_surface_get_stride(image.get());
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) {
+                const auto* at = pixels + y * stride + size_t{x} * 4;
+                RgbaPixel pixel;
+                if (format == CAIRO_FORMAT_RGB24) {
+                    uint32_t rgb;
+                    std::memcpy(&rgb, at, sizeof(rgb));
+                    pixel = {static_cast<uint8_t>(rgb >> 16), static_cast<uint8_t>(rgb >> 8),
+                             static_cast<uint8_t>(rgb), 255};
+                } else {
+                    pixel = read_pixel(at);
+                }
+                const auto offset = (size_t{y} * width + x) * 4;
+                result.rgba[offset] = pixel.r;
+                result.rgba[offset + 1] = pixel.g;
+                result.rgba[offset + 2] = pixel.b;
+                result.rgba[offset + 3] = pixel.a;
+            }
+        }
+        return result;
+    }
+    int width, height;
+    if (!WebPGetInfo(bytes.data(), bytes.size(), &width, &height) ||
+        !valid_bitmap_size(static_cast<uint32_t>(width), static_cast<uint32_t>(height)))
+        throw std::invalid_argument("invalid canvas WebP image");
+    CanvasBitmap result{static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+                        std::vector<uint8_t>(size_t(width) * height * 4)};
+    if (!WebPDecodeRGBAInto(bytes.data(), bytes.size(), result.rgba.data(), result.rgba.size(), width * 4))
+        throw std::invalid_argument("could not decode canvas WebP image");
+    return result;
+}
 
 uint64_t new_request_id() {
     static std::atomic<uint64_t> next{1};
@@ -202,6 +271,15 @@ uint64_t new_request_id() {
 }
 
 } // namespace
+
+BitmapHandle decode_canvas_bitmap(std::span<const uint8_t> encoded) {
+    if (encoded.empty() || encoded.size() > CanvasTape::max_bytes)
+        throw std::invalid_argument("invalid encoded canvas bitmap size");
+    return image_worker().submit(std::packaged_task<CanvasBitmap()>(
+        [bytes = std::vector<uint8_t>(encoded.begin(), encoded.end())] {
+            return decode_bitmap(bytes);
+        })).share();
+}
 
 struct CanvasRaster::Image {
     Image(int w, int h) : width(w), height(h), surface(make_image(CAIRO_FORMAT_ARGB32, w, h)) {}
@@ -219,6 +297,11 @@ CanvasRaster::~CanvasRaster() = default;
 void CanvasRaster::render(CanvasFrame frame, AnimSnapshot slots) {
     const Rect area{0, 0, static_cast<float>(image_->width), static_cast<float>(image_->height)};
     redraw(frame, slots, std::span(&area, 1));
+}
+
+void CanvasRaster::render_tape(CanvasTape tape) {
+    validate_canvas_tape(tape);
+    render(tape.bytes);
 }
 
 void CanvasRaster::redraw(CanvasFrame frame, AnimSnapshot slots, std::span<const Rect> damage) {
@@ -320,8 +403,7 @@ CanvasExportRequest OffscreenCanvas::export_image(CanvasImageFormat format) cons
         raster.render(bytes, slots);
         return CanvasExport{id, raster.encode(format)};
     };
-    static ExportQueue queue;
-    return {id, queue.submit(std::packaged_task<CanvasExport()>(std::move(job)))};
+    return {id, image_worker().submit(std::packaged_task<CanvasExport()>(std::move(job)))};
 }
 
 bool OffscreenCanvas::probe_far_corner(RgbaPixel expected) const {

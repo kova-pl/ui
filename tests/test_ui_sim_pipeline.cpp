@@ -1196,14 +1196,15 @@ void test_text_cache() {
     const auto root = pipeline.create_node(kNoNode, {});
     (void)pipeline.create_node(root, text("A long string with UTF-8 字 and a newline.\nIt wraps."));
     (void)pipeline.commit();
-    const auto misses = pipeline.text_cache().cache_misses();
-    const auto hits = pipeline.text_cache().cache_hits();
+    const auto& bridge = pipeline.text_measure_bridge();
+    check(bridge.cache_misses() == 1, "initial width needs one paragraph measurement");
+    const auto hits = bridge.cache_hits();
     for (size_t i = 0; i < 25; ++i) {
         pipeline.resize({i % 2 ? 80.01f : 80.21f, 90});
         (void)pipeline.commit();
     }
-    check(pipeline.text_cache().cache_hits() > hits);
-    check(pipeline.text_cache().cache_misses() == misses, "stable width bucket must hit on every layout");
+    check(bridge.cache_hits() > hits);
+    check(bridge.cache_misses() == 2, "each distinct width needs one paragraph measurement");
 }
 
 void test_text_run() {
@@ -1971,6 +1972,12 @@ void test_release_gate() {
     check(sim.last_commit_relayout_nodes() == 10000);
     check(!sim.has_layout_overflow(), "dashboard layout overflow");
     check(!sim.has_overlapping_hitboxes(), "dashboard sibling hitboxes overlap");
+
+    // Populate the paragraph cache for both texts before checking warm-frame allocations.
+    for (const uint64_t value : {1001, 1002}) {
+        sim.set_signal(text_signal, {I64, value, {}});
+        (void)sim.commit();
+    }
 
     const auto run = [&](DirtyTier tier, SignalId signal, MountOpcode opcode) {
         std::array<double, samples> latencies{};

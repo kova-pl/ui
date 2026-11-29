@@ -34,6 +34,23 @@ struct Request {
 };
 
 constexpr size_t stop_size = 5 * sizeof(uint64_t);
+constexpr size_t color_size = 4 * sizeof(uint64_t);
+
+CanvasColor unpack_color(const uint64_t* words) {
+    return {unpack(words[0]), unpack(words[1]), unpack(words[2]), unpack(words[3])};
+}
+
+std::vector<ColorStop> read_stops(const std::byte* buffer, size_t count) {
+    if (!buffer && count) throw std::invalid_argument("missing canvas gradient stops");
+    std::vector<ColorStop> stops;
+    stops.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t words[5];
+        std::memcpy(words, buffer + i * stop_size, stop_size);
+        stops.push_back({unpack(words[0]), unpack_color(words + 1)});
+    }
+    return stops;
+}
 } // namespace
 
 CANVAS_ABI OffscreenCanvas* kovar_canvas_create(int32_t width, int32_t height) noexcept {
@@ -102,6 +119,7 @@ CANVAS_ABI int32_t kovar_canvas_command(Canvas* canvas, uint32_t opcode, uint32_
         case CanvasOpcode::Clip: ctx.clip(rule); break;
         case CanvasOpcode::Fill: ctx.fill(rule); break;
         case CanvasOpcode::Stroke: ctx.stroke(); break;
+        case CanvasOpcode::PopMask: ctx.pop_mask(); break;
         default: return 0;
         }
         return 1;
@@ -119,19 +137,22 @@ CANVAS_ABI int32_t kovar_canvas_gradient(Canvas* canvas, uint32_t radial, uint32
                                         uint64_t e, uint64_t f, const std::byte* buffer,
                                         size_t count) noexcept {
     return call([&] {
-        std::vector<ColorStop> stops;
-        stops.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
-            uint64_t words[5];
-            std::memcpy(words, buffer + i * stop_size, stop_size);
-            stops.push_back({unpack(words[0]), {unpack(words[1]), unpack(words[2]),
-                                               unpack(words[3]), unpack(words[4])}});
-        }
+        const auto stops = read_stops(buffer, count);
         const auto paint = stroke ? CanvasPaint::Stroke : CanvasPaint::Fill;
         auto& ctx = canvas->context();
         if (radial) ctx.set_radial_gradient(paint, unpack(a), unpack(b), unpack(c),
                                             unpack(d), unpack(e), unpack(f), stops);
         else ctx.set_linear_gradient(paint, unpack(a), unpack(b), unpack(c), unpack(d), stops);
+        return 1;
+    }, 0);
+}
+
+CANVAS_ABI int32_t kovar_canvas_push_linear_gradient_mask(
+    Canvas* canvas, uint64_t x0, uint64_t y0, uint64_t x1, uint64_t y1,
+    const std::byte* buffer, size_t count) noexcept {
+    return call([&] {
+        const auto stops = read_stops(buffer, count);
+        canvas->context().push_linear_gradient_mask(unpack(x0), unpack(y0), unpack(x1), unpack(y1), stops);
         return 1;
     }, 0);
 }
@@ -154,6 +175,46 @@ CANVAS_ABI int32_t kovar_canvas_draw_text(Canvas* canvas, const char* text, size
                                     {{font, font_length}, unpack(size), tabular != 0});
         return 1;
     }, 0);
+}
+
+CANVAS_ABI void kovar_canvas_write_color(std::byte* buffer, size_t index, uint64_t r,
+                                        uint64_t g, uint64_t b, uint64_t a) noexcept {
+    const uint64_t words[]{r, g, b, a};
+    std::memcpy(buffer + index * color_size, words, color_size);
+}
+
+CANVAS_ABI int32_t kovar_canvas_draw_paragraph_colors(
+    Canvas* canvas, const ShapedParagraphHandle* paragraph, uint64_t x, uint64_t y,
+    const std::byte* buffer, size_t count) noexcept {
+    return call([&] {
+        if (!paragraph || !*paragraph || count != (*paragraph)->span_count() || (!buffer && count)) return 0;
+        std::vector<CanvasColor> colors;
+        colors.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            uint64_t words[4];
+            std::memcpy(words, buffer + i * color_size, color_size);
+            colors.push_back(unpack_color(words));
+        }
+        canvas->context().draw_paragraph_colors(**paragraph, unpack(x), unpack(y), colors);
+        return 1;
+    }, 0);
+}
+
+CANVAS_ABI BitmapHandle* kovar_canvas_decode_bitmap(const uint8_t* buffer, size_t length) noexcept {
+    return call([&] {
+        if (!buffer) return static_cast<BitmapHandle*>(nullptr);
+        return new BitmapHandle(decode_canvas_bitmap({buffer, length}));
+    }, static_cast<BitmapHandle*>(nullptr));
+}
+
+CANVAS_ABI void kovar_canvas_bitmap_destroy(BitmapHandle* bitmap) noexcept { delete bitmap; }
+
+CANVAS_ABI int32_t kovar_canvas_draw_bitmap(Canvas* canvas, const BitmapHandle* bitmap,
+                                           uint64_t x, uint64_t y, uint64_t w, uint64_t h) noexcept {
+    return call([&] {
+        if (!bitmap) return int32_t{-1};
+        return int32_t(canvas->context().draw_bitmap(*bitmap, unpack(x), unpack(y), unpack(w), unpack(h)));
+    }, int32_t{-1});
 }
 
 CANVAS_ABI int32_t kovar_canvas_measure_text(Canvas* canvas, const char* text, size_t length,

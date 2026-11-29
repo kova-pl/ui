@@ -16,6 +16,7 @@ using enum CodecId;
 using enum Opcode;
 using FieldKey = std::pair<uint64_t, uint32_t>;
 using CallbackKey = std::tuple<uint64_t, uint64_t, CallbackRole>;
+using CanvasSlots = std::set<std::pair<uint32_t, uint32_t>>;
 struct AgentPrograms {
     std::unordered_map<uint64_t, PrimitiveKind> slots;
     std::unordered_set<uint32_t> row_templates;
@@ -258,6 +259,7 @@ struct ProgramContext {
     std::span<const CallbackContract* const> callbacks;
     bool expressions_enabled;
     AgentPrograms* agent_programs;
+    CanvasSlots& canvas_slots;
 };
 
 class ProgramVerifier {
@@ -355,10 +357,14 @@ private:
         require(++depth_ <= kMaxViewDepth, "KVW1 nesting depth exceeds 1024");
         const auto primitive = static_cast<PrimitiveKind>(cursor.read<uint8_t>());
         require(primitive <= PrimitiveKind::Overlay, "unknown KVW1 primitive");
-        require(cursor.read<uint8_t>() <= static_cast<uint8_t>(DirtyTier::DIRTY_TREE),
-                "unknown KVW1 node dirty tier");
-        require((cursor.read<uint8_t>() & ~kBoundaryMask) == 0, "invalid KVW1 boundary flags");
+        const auto tier = static_cast<DirtyTier>(cursor.read<uint8_t>());
+        require(tier <= DirtyTier::DIRTY_TREE, "unknown KVW1 node dirty tier");
+        const auto boundary_flags = cursor.read<uint8_t>();
+        require((boundary_flags & ~kBoundaryMask) == 0, "invalid KVW1 boundary flags");
         const auto id = slot(cursor);
+        if (!context_.canvas_slots.empty() && context_.canvas_slots.erase({template_id, id}))
+            require(is_canvas_tape_target(primitive, tier, boundary_flags),
+                    "KVW1 canvas tape requires a Canvas paint layer");
         if (context_.agent_programs)
             context_.agent_programs->slots.emplace(agent_slot_key(template_id, id), primitive);
         const auto style = cursor.read<uint32_t>();
@@ -512,6 +518,7 @@ void verify_programs(const KviewSection& section, const ProgramContext& context,
     }
     require(next_offset == section.length, "unclaimed KVW1 program bytes");
     for (auto& view : templates) ProgramVerifier(context, ids, source_map).verify(view);
+    require(context.canvas_slots.empty(), "unknown KVW1 canvas tape slot");
     source_map.finish();
     verify_template_graph(templates);
     if (context.agent_programs) {
@@ -657,10 +664,18 @@ KviewVerificationResult verify_module(
         if (const auto html = module.section(SectionTag::HTML)) verify_html(*html, strings.count);
         SourceMapVerifier source_map(module.section(SectionTag::SMAP), strings.count);
         AgentPrograms agent_programs;
+        CanvasSlots canvas_slots;
+        if (const auto canvas = module.section(SectionTag::CTAP)) {
+            KviewCanvasTapeReader reader(*canvas);
+            while (!reader.done()) {
+                const auto record = reader.next();
+                canvas_slots.emplace(record.template_id, record.structural_slot_id);
+            }
+        }
         verify_programs(*module.section(SectionTag::PROG),
                         {strings.count, styles.count, children.count, fields, callbacks,
                          bool(header.required_features & FEAT_EXPR_BYTECODE),
-                         agents ? &agent_programs : nullptr}, source_map);
+                         agents ? &agent_programs : nullptr, canvas_slots}, source_map);
         if (!sidecar_json.empty()) {
             const std::string_view view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
             auto sidecar = read_agent_sidecar(view, sidecar_json);

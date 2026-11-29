@@ -502,7 +502,16 @@ void test_core_text_cache() {
     const auto label = pipeline.create_node(root, spec);
     (void)pipeline.commit();
     check(pipeline.node(label).bounds.h == expected.h);
-    check(pipeline.text_cache().cache_hits() > 0, "native measurements reused during layout");
+    const auto& bridge = pipeline.text_measure_bridge();
+    check(bridge.cache_misses() == 1, "initial width needs one CoreText measurement");
+    const auto hits = bridge.cache_hits();
+    for (const float width : {299.75f, 300.0f, 299.75f}) {
+        pipeline.resize({width, 120});
+        (void)pipeline.commit();
+        check(pipeline.node(label).bounds.h == expected.h);
+    }
+    check(bridge.cache_hits() > hits && bridge.cache_misses() == 2,
+          "CoreText measurements are reused at each distinct width");
 }
 
 void test_dirty_updates_and_teardown() {
@@ -557,10 +566,26 @@ void test_dirty_updates_and_teardown() {
         canvas.repaint_boundary = false;
         ws.sim.set_style(ws.canvas, canvas);
         batch = ws.sim.commit();
+        check(batch.size() == 0, "Canvas keeps its implicit repaint boundary");
+        check(native(ws.host, ws.canvas).layer == painted && ws.host.layer_backed(ws.canvas));
+        check(native(ws.host, ws.canvas).layerContentsRedrawPolicy == NSViewLayerContentsRedrawOnSetNeedsDisplay);
+
+        auto image = ws.sim.layout().node(ws.image).style;
+        image.repaint_boundary = true;
+        ws.sim.set_style(ws.image, image);
+        batch = ws.sim.commit();
         check(batch.size() == 1 && count_ops(batch, SetRepaintLayer) == 1);
         ws.host.apply(batch);
-        check(native(ws.host, ws.canvas).layer == painted && ws.host.layer_backed(ws.canvas));
-        check(native(ws.host, ws.canvas).layerContentsRedrawPolicy != NSViewLayerContentsRedrawOnSetNeedsDisplay);
+        NSView* image_view = native(ws.host, ws.image);
+        check(image_view.layerContentsRedrawPolicy == NSViewLayerContentsRedrawOnSetNeedsDisplay);
+        CALayer* image_layer = image_view.layer;
+        image.repaint_boundary = false;
+        ws.sim.set_style(ws.image, image);
+        batch = ws.sim.commit();
+        check(batch.size() == 1 && count_ops(batch, SetRepaintLayer) == 1);
+        ws.host.apply(batch);
+        check(image_view.layer == image_layer && ws.host.layer_backed(ws.image));
+        check(image_view.layerContentsRedrawPolicy != NSViewLayerContentsRedrawOnSetNeedsDisplay);
 
         // Apply a copied, unaligned batch and overwrite its bytes immediately.
         const std::string updated = "検索 Montréal 🦀";

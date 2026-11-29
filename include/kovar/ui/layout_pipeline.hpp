@@ -7,10 +7,14 @@
 #include "kovar/view_backend/grid_style.hpp"
 
 #include <array>
+#include <cstdint>
 #include <memory>
+#include <string_view>
 #include <unordered_map>
 
 namespace kovar::ui {
+
+struct CanvasTape;
 
 using view_backend::BOUNDARY_RELAYOUT_RIGID;
 using view_backend::BOUNDARY_REPAINT_LAYER;
@@ -19,6 +23,57 @@ using view_backend::PrimitiveKind;
 
 using Composite = KovarMountComposite;
 using Paint = KovarMountPaint;
+
+// The simulator pins its Unicode data instead of consulting the host ICU/Pango
+// version. Keeping these constants public makes layout digests reproducible
+// when the surrounding toolchain changes.
+struct SimFontMetrics {
+    static constexpr std::string_view unicode_version = "15.1.0";
+    static constexpr uint32_t uax14_revision = 51;
+    static constexpr float line_height_ratio = 1.2f;
+    static constexpr float latin_advance_ratio = 0.5f;
+    static constexpr float mono_advance_ratio = 0.6f;
+
+    [[nodiscard]] static ShapedText measure(std::string_view text, uint32_t font_token,
+                                            float font_size, float max_width_px);
+    [[nodiscard]] static bool is_east_asian_wide(uint32_t scalar) noexcept;
+};
+
+// A bounded paragraph-measurement cache around a host shaper. The cache key is
+// deliberately independent of paint state: text content, font token, font size
+// and the exact maximum line width, plus numeric formatting for prepared runs.
+// Host callbacks run outside the cache lock.
+// invalidate() advances a generation so late results cannot be retained.
+class TextMeasureBridge {
+public:
+    explicit TextMeasureBridge(size_t capacity = 256, TextMeasure host_measure = nullptr,
+                               TextBackend backend = TextBackend::Deterministic);
+    ~TextMeasureBridge();
+    TextMeasureBridge(const TextMeasureBridge&) = delete;
+    TextMeasureBridge& operator=(const TextMeasureBridge&) = delete;
+
+    [[nodiscard]] ShapedText measure(std::string_view text, uint32_t font_token,
+                                     float font_size, float max_width_px);
+    void invalidate();
+    [[nodiscard]] uint64_t generation() const noexcept;
+    [[nodiscard]] size_t capacity() const noexcept;
+    [[nodiscard]] size_t size() const noexcept;
+    [[nodiscard]] uint64_t cache_hits() const noexcept;
+    [[nodiscard]] uint64_t cache_misses() const noexcept;
+    [[nodiscard]] uint64_t evictions() const noexcept;
+    [[nodiscard]] uint64_t measurement_calls() const noexcept;
+
+private:
+    friend class LayoutPipeline;
+    struct Result {
+        ShapedText bounds;
+        PreparedTextHandle prepared;
+    };
+    [[nodiscard]] Result lookup(std::string_view text, TextFingerprint content, uint32_t font_token,
+                                float font_size, float max_width_px, FontVariantNumeric numeric);
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 enum class Role : uint8_t {
     None, Group, Heading, Text, Button, Link, Image, List, ListItem, Option,
@@ -131,6 +186,7 @@ class LayoutPipeline {
 public:
     // Non-zero quantum axes round padding and border insets up to whole
     // terminal cells before intrinsic layout and painting metrics diverge.
+    // Native layout gets its metrics from the prepared runs it mounts.
     explicit LayoutPipeline(Viewport viewport, size_t text_cache_capacity = 256,
                             TextMeasure measure = nullptr,
                             TextBackend backend = TextBackend::Deterministic,
@@ -151,6 +207,10 @@ public:
     // Feedback for a retired node is ignored while the host catches up.
     void sync_scroll_offset(NodeId id, ScrollAxis axis, float offset);
     void set_text(NodeId id, std::string_view text);
+    // Canvas commands are retained independently of layout and mount ABI.
+    void set_canvas_tape(NodeId id, CanvasTape tape);
+    // The view remains valid until the tape is replaced or the node is removed.
+    [[nodiscard]] CanvasTape canvas_tape(NodeId id) const;
     void set_shader(NodeId id, std::unique_ptr<ShaderView> shader);
     [[nodiscard]] ShaderView* shader(NodeId id);
     [[nodiscard]] const ShaderView* shader(NodeId id) const;
@@ -173,11 +233,14 @@ public:
     [[nodiscard]] const RetainedNode& node(NodeId id) const;
     [[nodiscard]] bool contains(NodeId id) const;
     [[nodiscard]] const ShapedTextCache& text_cache() const noexcept { return text_cache_; }
+    [[nodiscard]] const TextMeasureBridge& text_measure_bridge() const noexcept { return measure_bridge_; }
+    [[nodiscard]] TextMeasureBridge& text_measure_bridge() noexcept { return measure_bridge_; }
     [[nodiscard]] ShapedText measure_text(std::string_view text, FontToken font,
                                          float size, float width);
 
 private:
     struct Node : RetainedNode {
+        std::vector<std::byte> canvas_bytes;
         uint32_t depth = 1;
         uint8_t declared_boundaries = 0;
         uint8_t pending = 0;
@@ -252,7 +315,7 @@ private:
     float flex_baseline(NodeId id, float width, float height);
     void layout_child(NodeId id, Rect rect, uint32_t z, bool ordered);
     void layout_overlays(NodeId id, Rect inner, uint32_t z, bool ordered);
-    ShapedText measure_text(const Node& node, float width);
+    [[nodiscard]] TextMeasureBridge::Result measure_text(const Node& node, float width);
     void update_prepared_text(Node& node, Rect inner);
     Viewport measure(NodeId id, Viewport available, Viewport forced = {-1, -1});
     void prepaint(NodeId id);
@@ -287,6 +350,7 @@ private:
     std::pmr::vector<FlexLine> flex_lines_{&frame_memory_};
     FrameArena arena_{4096, &frame_memory_};
     PreparedTextCache text_cache_;
+    TextMeasureBridge measure_bridge_;
     TextBackend text_backend_;
     FrameTrace trace_;
     uint64_t frame_ = 0, trace_frame_ = 0;

@@ -1,5 +1,9 @@
 #include "kovar/ui/layout_pipeline.hpp"
+#include "kovar/common/sha256.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <iostream>
 #include <initializer_list>
@@ -16,6 +20,12 @@ void check(bool condition, std::source_location location = std::source_location:
                                              std::to_string(location.line()));
 }
 
+void check(bool condition, std::string_view message,
+           std::source_location location = std::source_location::current()) {
+    if (!condition) throw std::runtime_error(std::string(message) + " at line " +
+                                             std::to_string(location.line()));
+}
+
 void expect_rect(const LayoutPipeline& layout, NodeId node, Rect expected,
                  std::source_location location = std::source_location::current()) {
     const auto rect = layout.node(node).bounds;
@@ -26,6 +36,13 @@ void expect_rect(const LayoutPipeline& layout, NodeId node, Rect expected,
         std::cerr << "actual rect " << rect.x << ' ' << rect.y << ' ' << rect.w << ' ' << rect.h << '\n';
         check(false, location);
     }
+}
+
+std::atomic<uint64_t> host_measure_calls = 0;
+
+ShapedText host_measure(std::string_view text, uint32_t font, float size, float width) {
+    ++host_measure_calls;
+    return {width + static_cast<float>(text.size()), size, font + 1};
 }
 
 void browser_rects(std::ostream* out, const LayoutPipeline& layout,
@@ -245,6 +262,434 @@ void test_prepared_cache() {
     check(first->glyphs.back().y == 12);
 }
 
+void test_shaped_paragraph_geometry() {
+    ShapedParagraphCache cache(1);
+    const std::string_view text = "A中🙂B\nZ";
+    const TextSpan spans[]{
+        {{0, 1}, 0, 10, 700},
+        {{1, 4}, 0, 20, 400, true},
+        {{4, 9}, 4, 10, 400, false, true, true},
+    };
+    const InlineBoxSpec boxes[]{{4, 8, 24, 3}, {4, 2, 2, 1}};
+    const auto handle = cache.shape(text, spans, boxes, 50);
+    check(handle == cache.shape(text, spans, boxes, 50));
+    check(cache.cache_hits() == 1 && cache.cache_misses() == 1);
+    const auto lines = handle->lines();
+    check(lines.size() == 3);
+    check(lines[0].utf16_start == 0 && lines[0].utf16_end == 4);
+    check(lines[1].utf16_start == 4 && lines[1].utf16_end == 5);
+    check(lines[2].utf16_start == 6 && lines[2].utf16_end == 7);
+    const auto first = handle->inline_box_rect(0);
+    const auto second = handle->inline_box_rect(1);
+    check(first.x == 25 && first.y == 0 && first.w == 8 && first.h == 27);
+    check(second.x == 33 && second.y == 22 && second.w == 2);
+    const auto before_box = handle->hit_test(first.x + 1, first.y + 1);
+    const auto after_box = handle->hit_test(second.x + second.w - 0.1f, second.y);
+    check(before_box.utf16_offset == 2 && before_box.trailing_affinity &&
+          handle->caret_metrics(2, true).rect.x == first.x);
+    check(after_box.utf16_offset == 2 && !after_box.trailing_affinity &&
+          handle->caret_metrics(2, false).rect.x == second.x + second.w);
+    const auto caret = handle->caret_metrics(4, true);
+    check(caret.baseline == lines[0].baseline && caret.rect.x == 45);
+    check(handle->caret_metrics(4, false).baseline == lines[1].baseline);
+    check(handle->caret_metrics(3, false).rect.x == 35);
+    const auto hit = handle->hit_test(44, 20);
+    check(hit.utf16_offset == 4 && hit.trailing_affinity && hit.line_index == 0);
+    const auto selected = handle->selection_rects(1, 5);
+    check(selected.size() == 5 && selected.front().x == 5 && selected.front().w == 20);
+    check(handle->selection_rects(3, 3).empty());
+    check(cache.shape("", {}, {})->lines().size() == 1);
+    check(handle->inline_box_rect(0).w == 8);
+    check(cache.shape(text, spans, boxes, 50) != handle);
+
+    try {
+        (void)cache.shape(text, {}, std::array{InlineBoxSpec{2, 4, 4, 4}});
+        check(false, "accepted an inline offset inside a UTF-8 scalar");
+    } catch (const std::invalid_argument&) {}
+}
+
+void test_wrapped_inline_box_caret() {
+    ShapedParagraphCache cache;
+    const InlineBoxSpec box{1, 8, 9, 2};
+    const TextSpan spans[]{{{0, 1}, 0, 20}};
+    const auto paragraph = cache.shape("Aא", spans, std::span(&box, 1), 15);
+    const auto lines = paragraph->lines();
+    check(lines.size() == 2, "inline box should wrap onto a second line");
+    const auto rect = paragraph->inline_box_rect(0);
+    const auto hit = paragraph->hit_test(rect.x + 1, rect.y + 1);
+    check(hit.utf16_offset == 1 && hit.trailing_affinity && hit.line_index == 1,
+          "hit the leading edge of the wrapped box");
+    const auto caret = paragraph->caret_metrics_for_hit(hit);
+    check(caret.baseline == lines[1].baseline && caret.rect.x == rect.x,
+          "the caret should stay on the hit's line");
+    check(paragraph->caret_metrics(hit.utf16_offset, hit.trailing_affinity).baseline == lines[0].baseline,
+          "offset-only lookup should still use the preceding text edge");
+    check(paragraph->caret_metrics_on_line(0, false, hit.line_index).baseline == lines[0].baseline,
+          "missing offset on the requested line should fall back to offset-only lookup");
+
+    const auto trailing_hit = paragraph->hit_test(rect.x + rect.w - 1, rect.y + 1);
+    check(trailing_hit.utf16_offset == 1 && !trailing_hit.trailing_affinity && trailing_hit.line_index == 1,
+          "hit the trailing edge of the wrapped box");
+    const auto trailing_caret = paragraph->caret_metrics_for_hit(trailing_hit);
+    check(trailing_caret.baseline == lines[1].baseline && trailing_caret.rect.x == rect.x + rect.w,
+          "the caret should stay on the wrapped box's trailing edge before RTL text");
+    check(paragraph->caret_metrics_on_line(1, false, 1).rect.x == rect.x + rect.w,
+          "line-aware offset lookup should still use the wrapped box's edge");
+
+    const auto hebrew_edge = lines[1].width;
+    check(hebrew_edge > rect.x + rect.w, "the RTL leading edge should be distinct from the box edge");
+    const auto hebrew_hit = paragraph->hit_test(hebrew_edge - 1, lines[1].baseline);
+    check(hebrew_hit.utf16_offset == 1 && !hebrew_hit.trailing_affinity && hebrew_hit.line_index == 1 &&
+          hebrew_hit.cell_index != trailing_hit.cell_index, "hit the leading edge of the Hebrew glyph");
+    const auto hebrew_caret = paragraph->caret_metrics_for_hit(hebrew_hit);
+    check(hebrew_caret.baseline == lines[1].baseline && hebrew_caret.rect.x == hebrew_edge,
+          "the caret should stay on the Hebrew glyph's leading edge");
+    check(paragraph->caret_metrics(1, false).rect.x == hebrew_edge,
+          "offset-only lookup should still use the RTL text's leading edge");
+}
+
+void test_deterministic_rtl_paragraph() {
+    ShapedParagraphCache cache(4);
+    const TextSpan spans[]{
+        {{0, 2}, 0, 20},
+        {{2, 4}, 0, 20},
+    };
+    const auto paragraph = cache.shape("אב", spans, {});
+    const auto line = paragraph->lines().front();
+    const auto left = paragraph->hit_test(1, line.baseline);
+    const auto right = paragraph->hit_test(line.width - 1, line.baseline);
+    check(left.utf16_offset == 2 && left.trailing_affinity, "RTL hit at the visual left");
+    check(right.utf16_offset == 0 && !right.trailing_affinity, "RTL hit at the visual right");
+    check(paragraph->caret_metrics(2, true).rect.x == 0 &&
+          paragraph->caret_metrics(0, false).rect.x == line.width, "RTL caret edges");
+    const auto selected = paragraph->selection_rects(0, 1);
+    check(selected.size() == 1 && selected.front().x == line.width / 2, "RTL logical selection");
+    const auto outlines = paragraph->outlines();
+    check(outlines.size() == 2 && outlines[0].span_index == 1 && outlines[1].span_index == 0,
+          "RTL outlines must be in visual order");
+    check(outlines[0].elements.front().points[0] < outlines[1].elements.front().points[0],
+          "RTL outlines must be positioned in visual order");
+
+    // A wrapped line starts with a neutral but inherits its paragraph's RTL direction.
+    const auto wrapped = cache.shape("אב (ג", spans, {}, 20);
+    check(wrapped->lines().size() == 2, "RTL paragraph wraps");
+    const auto first = wrapped->selection_rects(0, 2);
+    check(first.size() == 1 && first.front().x == 0 && first.front().w == wrapped->lines()[0].width,
+          "RTL trailing space must leave visible text inside the line width");
+    const auto second = wrapped->lines()[1];
+    check(wrapped->hit_test(0, second.baseline).utf16_offset == 5, "wrapped RTL line");
+}
+
+void test_deterministic_rtl_bracket_outlines() {
+    ShapedParagraphCache cache;
+    const TextSpan spans[]{{{5, 6}}, {{10, 11}}};
+    const auto paragraph = cache.shape("אב (גד)", spans, {});
+    const auto check_mirrored = [&](uint32_t span, uint32_t offset, std::string_view mirror) {
+        const auto reference = cache.shape(mirror, {}, {});
+        const auto reference_outlines = reference->outlines();
+        check(reference_outlines.size() == 1, "reference parenthesis should have an outline");
+        const auto& expected = reference_outlines.front().elements;
+        const auto outlines = paragraph->outlines();
+        const auto actual = std::ranges::find(outlines, span, &TextOutline::span_index);
+        check(actual != outlines.end() && actual->elements.size() == expected.size(),
+              "RTL parenthesis should use the mirrored glyph outline");
+        const auto cell = paragraph->selection_rects(offset, offset + 1);
+        check(cell.size() == 1, "parenthesis should occupy one cell");
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const auto& element = actual->elements[i];
+            check(element.verb == expected[i].verb, "mirrored glyph outline verb");
+            if (element.verb == TextOutlineVerb::Close) continue;
+            const int points = element.verb == TextOutlineVerb::Cubic ? 6 : 2;
+            for (int n = 0; n < points; n += 2) {
+                check(std::abs(element.points[n] - cell.front().x - expected[i].points[n]) < 0.001f &&
+                      std::abs(element.points[n + 1] - expected[i].points[n + 1]) < 0.001f,
+                      "RTL parenthesis outline should face inward");
+            }
+        }
+    };
+    check_mirrored(0, 3, ")");
+    check_mirrored(1, 6, "(");
+}
+
+void test_native_paragraph_geometry() {
+    ShapedParagraphCache cache(4, TextBackend::Native);
+    const std::string_view text = "A中ffi\r\n🙂";
+    const TextSpan spans[]{
+        {{0, 1}, 0, 16, 700},
+        {{1, 4}, 0, 24, 400, true},
+        {{4, 7}, 4, 13, 400, false, true, true},
+    };
+    const InlineBoxSpec inline_box{4, 17, 37, 6};
+    const auto paragraph = cache.shape(text, spans, std::span(&inline_box, 1));
+    const auto lines = paragraph->lines();
+    check(lines.size() == 2 && lines[0].utf16_end == 5);
+    check(lines[1].utf16_start == 7 && lines[1].utf16_end == 9);
+    check(lines[0].ascent >= inline_box.ascent && lines[0].descent >= inline_box.descent);
+    const auto box = paragraph->inline_box_rect(0);
+    check(box.x > 0 && std::abs(box.y + inline_box.ascent - lines[0].baseline) < 0.01f);
+    check(box.w == inline_box.width && box.h == inline_box.ascent + inline_box.descent);
+    const auto hit = paragraph->hit_test(box.x + box.w * 0.5f, lines[0].baseline);
+    check(hit.utf16_offset == 2 && hit.line_index == 0);
+    check(paragraph->caret_metrics(2, true).baseline == lines[0].baseline);
+    check(!paragraph->selection_rects(1, 8).empty());
+    for (uint32_t span = 0; span < 3; ++span) {
+        check(std::ranges::any_of(paragraph->outlines(), [=](const auto& outline) {
+            return outline.span_index == span && !outline.elements.empty();
+        }));
+    }
+    check(cache.shape("a\n", {}, {})->lines().size() == 2);
+#if defined(__APPLE__)
+    check(!cache.shape("🙂", {}, {})->outlines().empty(), "bitmap-only glyph should retain recolorable ink");
+#endif
+}
+
+void test_sim_font_metrics() {
+    using kovar::ui::SimFontMetrics;
+    check(SimFontMetrics::unicode_version == "15.1.0", "Unicode version is pinned");
+    check(SimFontMetrics::is_east_asian_wide(U'界'), "CJK ideographs are wide");
+    check(SimFontMetrics::is_east_asian_wide(0x1f469), "emoji are wide");
+    check(!SimFontMetrics::is_east_asian_wide(U'e'), "Latin text is narrow");
+    check(SimFontMetrics::measure("界", 0, 10, 100) == ShapedText{10, 12, 1}, "wide CJK advance");
+    check(SimFontMetrics::measure("👩‍💻", 0, 10, 100) == ShapedText{10, 12, 1},
+          "ZWJ emoji is one grapheme cluster");
+    check(SimFontMetrics::measure("e\u0301", 0, 10, 100) == ShapedText{5, 12, 1},
+          "combining sequence uses one base advance");
+    check(SimFontMetrics::measure("\t", 0, 10, 100) == ShapedText{20, 12, 1}, "tab advance");
+    check(SimFontMetrics::measure("a\r\nb", 0, 10, 100).lines == 2, "CRLF is one mandatory break");
+    check(SimFontMetrics::measure("中文👩‍💻", 0, 10, 20) == ShapedText{20, 24, 2},
+          "mixed CJK and emoji wrap at wide break opportunities");
+    check(SimFontMetrics::measure("中文👩‍💻", 0, 10, std::nextafter(20.0f, 0.0f)) ==
+              ShapedText{10, 36, 3},
+          "the exact width determines whether two wide clusters fit");
+    check(SimFontMetrics::measure("ab👩‍💻cd", 0, 10, 20) == ShapedText{20, 24, 2},
+          "mixed Latin and emoji wrap without clipping an emoji cluster");
+    check(SimFontMetrics::measure("👩‍💻", 0, 10, 1).w == 10,
+          "a single oversized grapheme cluster advances instead of clipping");
+    check(SimFontMetrics::measure("🇨🇳🏳️‍🌈1️⃣", 0, 10, 10) == ShapedText{10, 36, 3},
+          "flags, variation selectors and keycaps stay in whole clusters");
+    check(SimFontMetrics::measure("中（文", 0, 10, 20) == ShapedText{20, 24, 2},
+          "opening punctuation wraps with the following ideograph");
+    check(SimFontMetrics::measure("中  文", 0, 10, 10) == ShapedText{10, 24, 2},
+          "trailing spaces fit at an otherwise full break");
+    check(SimFontMetrics::measure("a\v\u2028b", 0, 10, 100).lines == 3,
+          "all mandatory line breaks count, including empty lines");
+    check(SimFontMetrics::measure("a\u200bb", 0, 10, 10) == ShapedText{10, 12, 1},
+          "zero-width space contributes no advance");
+    check(SimFontMetrics::measure("A界", static_cast<uint32_t>(FontToken::Mono), 10, 100) ==
+              ShapedText{16, 12, 1}, "monospace Latin and wide CJK keep distinct advances");
+    check(SimFontMetrics::measure("a\n\n", 0, 10, 100) == ShapedText{5, 36, 3},
+          "consecutive and trailing breaks retain empty lines");
+}
+
+void test_text_measure_bridge() {
+    host_measure_calls = 0;
+    TextMeasureBridge bridge(2, host_measure);
+    const auto first = bridge.measure("alpha", 0, 10, 80);
+    check(host_measure_calls == 1 && bridge.cache_misses() == 1 && bridge.cache_hits() == 0,
+          "cold measurement delegates to the host");
+    check(bridge.measure("alpha", 0, 10, 80) == first, "cache hit result");
+    check(host_measure_calls == 1 && bridge.cache_hits() == 1, "warm measurement skips the host");
+    (void)bridge.measure("alpha", 0, 10, 81);
+    (void)bridge.measure("beta", 0, 10, 80);
+    check(bridge.evictions() == 1 && bridge.size() == 2, "bounded LRU eviction");
+    (void)bridge.measure("alpha", 0, 10, 80);
+    check(host_measure_calls == 4, "evicted measurement is delegated again");
+
+    host_measure_calls = 0;
+    TextMeasureBridge keys(8, host_measure);
+    (void)keys.measure("text", 0, 10, 80);
+    const auto cached = keys.measure("text", 0, 10, 80);
+    check(cached == keys.measure("text", 0, 10, 80), "same-key cache reuse");
+    (void)keys.measure("text", 1, 10, 80);
+    (void)keys.measure("text", 0, 11, 80);
+    (void)keys.measure("text", 0, 10, 81);
+    check(host_measure_calls == 4 && keys.cache_hits() == 2,
+          "font token, size and exact maximum width all participate in the key");
+
+    const auto old_generation = keys.generation();
+    keys.invalidate();
+    check(keys.generation() == old_generation + 1 && keys.size() == 0,
+          "invalidation advances the metrics generation and clears entries");
+    (void)keys.measure("text", 0, 10, 80);
+    check(host_measure_calls == 5, "invalidation forces remeasurement");
+
+    TextMeasureBridge uncached(0, host_measure);
+    check(uncached.measure("text", 0, 10, 80) == uncached.measure("text", 0, 10, 80) &&
+          uncached.measurement_calls() == 2 && uncached.cache_hits() == 0 && uncached.size() == 0,
+          "zero capacity delegates every request");
+
+    host_measure_calls = 0;
+    LayoutPipeline layout({120, 60}, 8);
+    NodeSpec root_spec;
+    root_spec.style.width = 120;
+    root_spec.style.height = 60;
+    const auto root = layout.create_node(kNoNode, root_spec);
+    NodeSpec first_spec;
+    first_spec.primitive = PrimitiveKind::Text;
+    first_spec.text = "中文👩‍💻";
+    first_spec.style.font_size = 10;
+    first_spec.style.width = 20;
+    first_spec.style.paint.bg = 0x112233ff;
+    const auto first_node = layout.create_node(root, first_spec);
+    NodeSpec second_spec = first_spec;
+    second_spec.style.paint.bg = 0x445566ff;
+    const auto second_node = layout.create_node(root, second_spec);
+    (void)layout.commit();
+    check(layout.node(first_node).bounds.h == 24 && layout.node(second_node).bounds.h == 24,
+          "simulator paragraph wraps mixed scripts in layout");
+    check(!layout.has_layout_overflow(), "wrapped mixed-script text fits without clipping");
+    const auto digest = [&] {
+        std::string bytes;
+        for (const auto id : {root, first_node, second_node}) {
+            const auto rect = layout.node(id).bounds;
+            for (float field : {rect.x, rect.y, rect.w, rect.h}) {
+                const auto bits = std::bit_cast<uint32_t>(field);
+                for (unsigned i = 0; i < 32; i += 8) bytes.push_back(static_cast<char>(bits >> i));
+            }
+        }
+        return kovar::common::sha256_hex(bytes);
+    };
+    const auto first_digest = digest();
+    check(first_digest == "55d5ba68e0cd0dbe746c1be287455fe47cf462d07449f4951467cf060fc6f539",
+          "mixed text layout matches the platform-independent geometry digest");
+    auto& bridge_after_layout = layout.text_measure_bridge();
+    check(bridge_after_layout.measurement_calls() == 1 && bridge_after_layout.cache_hits() > 0,
+          "equal layout keys reuse a measurement across nodes with different colors");
+    const auto generation = bridge_after_layout.generation();
+    const auto calls = bridge_after_layout.measurement_calls();
+    const auto hits = bridge_after_layout.cache_hits();
+    auto style = layout.node(first_node).style;
+    style.paint.bg = 0x778899ff;
+    layout.set_style(first_node, style);
+    const auto paint = layout.commit();
+    check(paint.size() > 0 && layout.trace().relayout_nodes == 0 &&
+          bridge_after_layout.generation() == generation && bridge_after_layout.measurement_calls() == calls &&
+          digest() == first_digest,
+          "a paint update leaves paragraph geometry and its cache generation stable");
+    check(layout.measure_text(first_spec.text, FontToken::Body, 10, 20) == ShapedText{20, 24, 2} &&
+          bridge_after_layout.cache_hits() == hits + 1 && bridge_after_layout.measurement_calls() == calls,
+          "direct measurement after repaint hits the same cache entry");
+}
+
+void test_native_wrapped_paragraph(TextMeasure measure) {
+    constexpr std::string_view paragraph = "Latin 中文 👩‍💻 mixed text 日本語 🚀 with more words";
+    constexpr float width = 96;
+    constexpr float font_size = 14;
+    LayoutPipeline layout({width, 200}, 16, measure, TextBackend::Native);
+    const auto root = layout.create_node(kNoNode, {});
+    NodeSpec spec;
+    spec.primitive = PrimitiveKind::Text;
+    spec.text = paragraph;
+    spec.style.width = width;
+    spec.style.font_size = font_size;
+    const auto label = layout.create_node(root, spec);
+    const auto mount = layout.commit();
+    PreparedTextHandle prepared;
+    for (uint32_t i = 0; i < mount.size(); ++i) {
+        const auto op = mount.op(i);
+        if (op.node_id == label && op.opcode == KOVAR_MOUNT_SET_TEXT)
+            prepared = mount.prepared_text(op.payload.text);
+    }
+    check(prepared && prepared->bounds.lines > 1 && prepared->bounds.w <= width &&
+          prepared->first_baseline > 0, "native mixed-script paragraph wraps within the width");
+#if defined(__APPLE__)
+    check(prepared->format == PreparedTextFormat::CoreText);
+#elif defined(_WIN32)
+    check(prepared->format == PreparedTextFormat::DirectWrite);
+#endif
+    check(layout.node(label).bounds.h == prepared->bounds.h && !layout.has_layout_overflow(),
+          "native paragraph height fits its mounted runs");
+    const auto& bridge = layout.text_measure_bridge();
+    const auto calls = bridge.measurement_calls();
+    check(layout.measure_text(paragraph, FontToken::Body, font_size, width) == prepared->bounds &&
+          bridge.measurement_calls() == calls, "native mount and measurement reuse the same cached run");
+    const auto wide = layout.measure_text(paragraph, FontToken::Body, font_size, 1000);
+    check(wide.lines == 1 && wide.h < prepared->bounds.h && bridge.measurement_calls() == calls + 1,
+          "a different wrap width delegates a new native measurement");
+    spec.style.height = font_size;
+    layout.set_style(label, spec.style);
+    (void)layout.commit();
+    check(layout.has_layout_overflow(), "a short text box clips the mounted runs and reports overflow");
+}
+
+void test_stack_shrinks_native_text() {
+    LayoutPipeline layout({30, 100}, 16, nullptr, TextBackend::Native);
+    NodeSpec row;
+    row.style.direction = Direction::Row;
+    row.style.align = Align::Start;
+    const auto root = layout.create_node(kNoNode, row);
+    NodeSpec spec;
+    spec.primitive = PrimitiveKind::Text;
+    spec.text = "0123456789";
+    spec.style.font_size = 10;
+    spec.style.width = 100;
+    spec.style.flex_shrink = 1;
+    const auto label = layout.create_node(root, spec);
+    const auto mount = layout.commit();
+    PreparedTextHandle prepared;
+    for (uint32_t i = 0; i < mount.size(); ++i) {
+        const auto op = mount.op(i);
+        if (op.node_id == label && op.opcode == KOVAR_MOUNT_SET_TEXT)
+            prepared = mount.prepared_text(op.payload.text);
+    }
+    check(prepared && prepared->bounds.lines > 1, "native text wraps at the shrunken width");
+    check(layout.node(label).bounds == Rect{0, 0, 30, prepared->bounds.h} && !layout.has_layout_overflow(),
+          "a shrinking Stack item fits every mounted line");
+}
+
+void test_sim_tabular_paragraph() {
+    LayoutPipeline layout({100, 100});
+    const auto root = layout.create_node(kNoNode, {});
+    for (const auto font : {FontToken::Body, FontToken::TabularNums}) {
+        NodeSpec spec;
+        spec.primitive = PrimitiveKind::Text;
+        spec.text = "界界";
+        spec.style.width = 15;
+        spec.style.font_size = 10;
+        spec.style.font_token = static_cast<uint32_t>(font);
+        if (font == FontToken::Body) spec.style.font_variant_numeric = FontVariantNumeric::TabularNums;
+        const auto label = layout.create_node(root, spec);
+        const auto mount = layout.commit();
+        PreparedTextHandle prepared;
+        for (uint32_t i = 0; i < mount.size(); ++i) {
+            const auto op = mount.op(i);
+            if (op.node_id == label && op.opcode == KOVAR_MOUNT_SET_TEXT)
+                prepared = mount.prepared_text(op.payload.text);
+        }
+        const auto measured = layout.measure_text(spec.text, font, 10, 15);
+        check(measured == ShapedText{10, 24, 2} && prepared && prepared->bounds == measured &&
+              layout.node(label).bounds.h == measured.h && !layout.has_layout_overflow(),
+              "tabular CJK measurement, preparation and mounted height agree");
+        check(prepared->glyphs == std::vector<ShapedGlyph>{{U'界', 0, 3, 0, 0, 10},
+                                                           {U'界', 3, 3, 0, 12, 10}},
+              "tabular CJK runs preserve UTF-8 offsets and wrap by grapheme");
+    }
+}
+
+void test_sim_tabular_fractional_padding() {
+    LayoutPipeline layout({100, 100});
+    const auto root = layout.create_node(kNoNode, {});
+    NodeSpec spec;
+    spec.primitive = PrimitiveKind::Text;
+    spec.text = "12";
+    spec.style.width = 10.3f;
+    spec.style.font_size = 10.1f;
+    spec.style.font_variant_numeric = FontVariantNumeric::TabularNums;
+    spec.style.padding = Edges::all(0.1f);
+    const auto label = layout.create_node(root, spec);
+    const auto mount = layout.commit();
+    PreparedTextHandle prepared;
+    for (uint32_t i = 0; i < mount.size(); ++i) {
+        const auto op = mount.op(i);
+        if (op.node_id == label && op.opcode == KOVAR_MOUNT_SET_TEXT)
+            prepared = mount.prepared_text(op.payload.text);
+    }
+    check(prepared && prepared->bounds.lines == 1 && !layout.has_layout_overflow(),
+          "both digits fit on one mounted line with fractional padding");
+    check(layout.text_measure_bridge().measurement_calls() == 1,
+          "sizing and mount use the same exact paragraph width");
+}
+
 void test_counter(TextBackend backend, bool formatted) {
     LayoutPipeline layout({250, 100}, 32, nullptr, backend);
     NodeSpec row;
@@ -301,6 +746,20 @@ int main(int argc, char** argv) {
         test_grid_intrinsic_and_implicit_rows();
         test_environment_insets(oracle);
         test_prepared_cache();
+        test_sim_font_metrics();
+        test_shaped_paragraph_geometry();
+        test_wrapped_inline_box_caret();
+        test_deterministic_rtl_paragraph();
+        test_deterministic_rtl_bracket_outlines();
+        test_native_paragraph_geometry();
+        test_text_measure_bridge();
+        test_native_wrapped_paragraph(nullptr);
+        test_native_wrapped_paragraph([](std::string_view, uint32_t, float, float) {
+            return ShapedText{10, 10, 1};
+        });
+        test_stack_shrinks_native_text();
+        test_sim_tabular_paragraph();
+        test_sim_tabular_fractional_padding();
         for (bool formatted : {false, true}) {
             test_counter(TextBackend::Deterministic, formatted);
             test_counter(TextBackend::Native, formatted);
