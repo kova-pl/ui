@@ -8,6 +8,9 @@ import sys
 import unittest
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "text" / "editing-model"))
+
 import editing_model.graphemes as grapheme_module
 from editing_model.unicode_properties import bidi_class
 
@@ -42,7 +45,6 @@ from editing_model import (
 )
 
 
-ROOT = Path(__file__).resolve().parents[3]
 FIXTURE_PATH = (
     ROOT / "contracts" / "host-semantics" / "fixtures" / "scenarios"
     / "text-position.v1.json"
