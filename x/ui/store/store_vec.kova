@@ -1,0 +1,164 @@
+//! Ordered keyed projections. Row slots survive reordering. Structural
+//! observers track the order revision, row observers track their own leaves,
+//! and selection bindings use the graph's sparse Selector buckets.
+
+package x.ui.store
+
+import std.collections.{HashKey, HashMap, Vec}
+import x.ui.{OwnerHandle, Rx, SelectorHandle, SignalHandle, TrackCtx, UiKey, WriteCtx}
+
+struct StoreRow[T] {
+    fields: T,
+    owner: OwnerHandle,
+    token: i64,
+}
+
+struct OrderedKey[K] {
+    key: K,
+    token: i64,
+}
+
+pub struct StoreVec[K, T] {
+    rows: HashMap[K, StoreRow[T]],
+    order: Vec[OrderedKey[K]],
+    owner: OwnerHandle,
+    revision: SignalHandle,
+    selected: SignalHandle,
+    selector: SelectorHandle,
+}
+
+impl[K: HashKey, T] StoreVec[K, T] {
+    pub fn create(write: WriteCtx) -> StoreVec[K, T] {
+        let mut graph = write
+        let previous = graph.current_owner()
+        let owner = graph.push_owner()
+        defer { graph.restore_owner(previous) }
+        let selected = graph.create_i64(0)
+        return StoreVec[K, T] {
+            rows: HashMap[K, StoreRow[T]].create(),
+            order: Vec[OrderedKey[K]].create(),
+            owner: owner,
+            revision: graph.create_i64(0),
+            selected: selected,
+            selector: graph.create_selector(selected),
+        }
+    }
+
+    // Use the creating graph and memory scope. Destroy once, before releasing
+    // that scope. The graph can dispose the row owners earlier on unmount.
+    pub fn destroy(self, write: WriteCtx) {
+        let mut graph = write
+        assert(!graph.is_in_compute_phase())
+        let _ = graph.dispose_owner(self.owner)
+        let rows = self.rows
+        let order = self.order
+        rows.destroy()
+        order.destroy()
+    }
+
+    // Track this only when reading the list's membership or order.
+    @no_suspend pub fn order_revision(self, track: TrackCtx) -> Option[i64] {
+        return track.get_i64(self.revision)
+    }
+
+    pub fn len(self) -> i64 { return self.order.len() }
+
+    pub fn key_at(self, index: i64) -> Option[K] {
+        let entry = self.order.get(index) orelse { return None }
+        return Some(entry.key)
+    }
+
+    pub fn row(self, key: K) -> Option[T] {
+        let entry = self.rows.get(key) orelse { return None }
+        return Some(entry.fields)
+    }
+
+    fn next_revision(self, write: WriteCtx) -> Option[i64] {
+        if write.is_in_compute_phase() { return None }
+        let current = write.peek_i64(self.revision) orelse { return None }
+        return current.checked_add(1)
+    }
+
+    // Construct the row's lenses inside its owner. A duplicate key leaves the
+    // existing row and the order revision intact. Projection can flush effects
+    // that change membership, so commit only after it returns.
+    pub fn append(self, write: WriteCtx, key: K, project: fn(WriteCtx) -> T) -> Option[T] {
+        if self.rows.get(key).is_some() { return None }
+        let mut graph = write
+        let previous = graph.current_owner()
+        let owner = graph.push_owner_under(self.owner) orelse { return None }
+        let fields = project(graph)
+        graph.restore_owner(previous)
+
+        if self.rows.get(key).is_some() {
+            let _ = graph.dispose_owner(owner)
+            return None
+        }
+        let revision = self.next_revision(graph) orelse {
+            let _ = graph.dispose_owner(owner)
+            return None
+        }
+        let _ = self.rows.insert(key, StoreRow[T] { fields: fields, owner: owner, token: revision })
+        self.order.push(OrderedKey[K] { key: key, token: revision })
+        let _ = graph.set_i64(self.revision, revision)
+        return Some(fields)
+    }
+
+    fn index_of(self, token: i64) -> i64 {
+        let mut index = 0
+        while index < self.order.len() {
+            if self.order.index_get(index).token == token { return index }
+            index += 1
+        }
+        return -1
+    }
+
+    pub fn move_to(self, write: WriteCtx, key: K, index: i64) -> bool {
+        if index < 0 || index >= self.order.len() { return false }
+        let entry = self.rows.get(key) orelse { return false }
+        let from = self.index_of(entry.token)
+        if from < 0 || from == index { return false }
+        let revision = self.next_revision(write) orelse { return false }
+        let stored_key = self.order.index_get(from)
+        let step = if from < index { 1 } else { -1 }
+        let mut cursor = from
+        while cursor != index {
+            let _ = self.order.set(cursor, self.order.index_get(cursor + step))
+            cursor += step
+        }
+        let _ = self.order.set(index, stored_key)
+        let mut graph = write
+        return graph.set_i64(self.revision, revision)
+    }
+
+    pub fn remove(self, write: WriteCtx, key: K) -> bool {
+        let revision = self.next_revision(write) orelse { return false }
+        let entry = self.rows.remove(key) orelse { return false }
+        let _ = self.order.remove(self.index_of(entry.token))
+        let mut graph = write
+        if (graph.peek_i64(self.selected) orelse 0) == entry.token {
+            let _ = graph.set_i64(self.selected, 0)
+        }
+        let _ = graph.dispose_owner(entry.owner)
+        return graph.set_i64(self.revision, revision)
+    }
+
+    pub fn select(self, write: WriteCtx, key: Option[K]) -> bool {
+        let token = match key {
+            Some(value) => {
+                let entry = self.rows.get(value) orelse { return false }
+                entry.token
+            },
+            None => 0,
+        }
+        let mut graph = write
+        return graph.set_i64(self.selected, token)
+    }
+
+    // Tokens are never reused when a key is removed and reinserted.
+    pub fn selected_rx(self, write: WriteCtx, key: K) -> Option[Rx[bool]] {
+        let selected = write.peek_i64(self.selected) orelse { return None }
+        let entry = self.rows.get(key) orelse { return None }
+        return Some(Rx[bool].selected(self.selector, UiKey.Signed(entry.token), selected == entry.token))
+    }
+}

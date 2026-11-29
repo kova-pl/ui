@@ -1,0 +1,180 @@
+import std.mem.{ArenaMgr, malloc, free}
+import x.ui.{BindingHandle, BindingSlot, BindingSource, DIRTY_PAINT, ReactiveGraph, TrackCtx, WriteCtx}
+import x.ui.store.{Lens, StoreVec, store_batch}
+
+struct Row {
+    value: Lens[i64],
+}
+
+struct Probe {
+    other: Lens[i64],
+    row_runs: i64 = 0,
+    selections: i64 = 0,
+}
+
+fn project(write: WriteCtx) -> Row {
+    return Row { value: Lens[i64].create(write, 0) }
+}
+
+@no_suspend fn compute_append(_track: TrackCtx, _ctx: i64) -> i64 { return 0 }
+
+fn append_inner(write: WriteCtx, _value: i64, ctx: i64) {
+    let rows = unsafe { ptr_load[StoreVec[String, Row]](ctx, 0) }
+    assert(rows.append(write, "inner", project).is_some())
+}
+
+fn project_and_flush(write: WriteCtx) -> Row {
+    let row = project(write)
+    assert(store_batch(write, |_batch: WriteCtx| {}))
+    return row
+}
+
+fn verify_reentrant_append(mut write: WriteCtx, key: String) {
+    let rows = StoreVec[String, Row].create(write)
+    let baseline = write.active_nodes()
+    let ctx = unsafe { malloc(sizeof[StoreVec[String, Row]]()) }
+    defer { unsafe { free(ctx) } }
+    unsafe { ptr_store[StoreVec[String, Row]](ctx, 0, rows) }
+    let watch = write.push_owner()
+    let _ = write.create_effect(compute_append, append_inner, ctx)
+    write.pop_owner()
+
+    let outer = rows.append(write, key, project_and_flush)
+    assert(write.dispose_owner(watch))
+    if key == "inner" {
+        assert(outer.is_none())
+    } else {
+        assert(outer.is_some())
+        assert_eq(rows.len(), 2)
+        assert_eq(rows.key_at(1) orelse "", key)
+        assert(rows.remove(write, key))
+    }
+    assert_eq(rows.len(), 1)
+    assert_eq(rows.key_at(0) orelse "", "inner")
+    assert(rows.row("inner").is_some())
+    assert_eq(write.active_nodes(), baseline + 1)
+    rows.destroy(write)
+    assert_eq(write.active_nodes(), 0)
+}
+
+@no_suspend fn read_other(track: TrackCtx, ctx: i64) -> i64 {
+    let mut p = unsafe { ptr_load[Probe](ctx, 0) }
+    p.row_runs += 1
+    unsafe { ptr_store[Probe](ctx, 0, p) }
+    return p.other.get(track) orelse -1
+}
+
+fn show_other(_slot: BindingSlot, value: i64, _ctx: i64) { assert_eq(value, 0) }
+
+fn show_selection(_slot: BindingSlot, _value: bool, ctx: i64) {
+    let mut p = unsafe { ptr_load[Probe](ctx, 0) }
+    p.selections += 1
+    unsafe { ptr_store[Probe](ctx, 0, p) }
+}
+
+fn bind(mut write: WriteCtx, rows: StoreVec[String, Row], key: String, ctx: i64) -> Option[BindingHandle] {
+    let rx = rows.selected_rx(write, key) orelse { return None }
+    return match rx.binding {
+        .Selected(selector, token) => write.bind_bool(
+            BindingSource.Selected { selector: selector, key: token }, 0, 0, DIRTY_PAINT, show_selection, ctx,
+        ),
+        _ => None,
+    }
+}
+
+fn binding_version(read: WriteCtx, binding: BindingHandle) -> i64 {
+    let slot = read.binding_slot(binding) orelse { return -1 }
+    return slot.last_seen_version as i64
+}
+
+fn verify(mut write: WriteCtx) {
+    let rows = StoreVec[String, Row].create(write)
+    let first = rows.append(write, "one", project) orelse {
+        assert_msg(false, "expected live row or binding")
+        return
+    }
+    let _ = rows.append(write, "two", project)
+    let other = rows.append(write, "other", project) orelse {
+        assert_msg(false, "expected live row or binding")
+        return
+    }
+    assert(rows.append(write, "one", project).is_none())
+
+    let ctx = unsafe { malloc(sizeof[Probe]()) }
+    defer { unsafe { free(ctx) } }
+    unsafe { ptr_store[Probe](ctx, 0, Probe { other: other.value }) }
+    let watch = write.push_owner()
+    let memo = write.create_memo(read_other, ctx)
+    assert(write.bind_i64(BindingSource.Memo(memo), 0, 0, DIRTY_PAINT, show_other, ctx).is_some())
+    let first_binding = bind(write, rows, "one", ctx) orelse {
+        assert_msg(false, "expected live row or binding")
+        return
+    }
+    let second_binding = bind(write, rows, "two", ctx) orelse {
+        assert_msg(false, "expected live row or binding")
+        return
+    }
+    let other_binding = bind(write, rows, "other", ctx) orelse {
+        assert_msg(false, "expected live row or binding")
+        return
+    }
+    assert(rows.select(write, Some("one")))
+    assert(write.flush_frame())
+
+    assert(first.value.set(write, 25))
+    assert(!write.flush_frame())
+    assert(rows.move_to(write, "one", 2))
+    assert_eq(rows.key_at(2) orelse "", "one")
+    let moved = rows.row("one") orelse {
+        assert_msg(false, "expected live row or binding")
+        return
+    }
+    assert_eq(moved.value.field_id().index as i64, first.value.field_id().index as i64)
+    assert(!write.flush_frame())
+    let mounted = unsafe { ptr_load[Probe](ctx, 0) }
+    assert_eq(mounted.row_runs, 1)
+    assert_eq(mounted.selections, 3)
+
+    let first_version = binding_version(write, first_binding)
+    let second_version = binding_version(write, second_binding)
+    let other_version = binding_version(write, other_binding)
+    assert(store_batch(write, |batch: WriteCtx| {
+        assert(rows.select(batch, Some("other")))
+        assert(rows.select(batch, Some("two")))
+    }))
+    let switched = unsafe { ptr_load[Probe](ctx, 0) }
+    assert_eq(switched.selections - mounted.selections, 2)
+    assert_eq(switched.row_runs - mounted.row_runs, 0)
+    assert_eq(binding_version(write, first_binding) - first_version, 1)
+    assert_eq(binding_version(write, second_binding) - second_version, 1)
+    assert_eq(binding_version(write, other_binding) - other_version, 0)
+
+    assert(rows.remove(write, "two"))
+    assert(rows.row("two").is_none())
+    assert(!rows.select(write, Some("two")))
+    let _ = rows.append(write, "two", project)
+    assert(rows.select(write, Some("two")))
+    assert(write.flush_frame())
+    let replaced = unsafe { ptr_load[Probe](ctx, 0) }
+    assert_eq(replaced.selections - switched.selections, 1)
+    assert_eq(replaced.row_runs - mounted.row_runs, 0)
+
+    assert(rows.remove(write, "one"))
+    let _ = rows.append(write, "one", project)
+    assert(!first.value.set(write, 100))
+    assert(write.dispose_owner(watch))
+    rows.destroy(write)
+    assert_eq(write.active_nodes(), 0)
+}
+
+fn main() {
+    let arena = ArenaMgr.create(1048576)
+    defer { arena.destroy() }
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(verify)
+        graph.with_write(|write: WriteCtx| { verify_reentrant_append(write, "outer") })
+        graph.with_write(|write: WriteCtx| { verify_reentrant_append(write, "inner") })
+        graph.destroy()
+    }
+}
