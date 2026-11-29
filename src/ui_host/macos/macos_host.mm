@@ -18,10 +18,78 @@
 #include <unordered_map>
 #include <unordered_set>
 
-@interface KovarFlippedView : NSView
+@interface KovarAccessibilityElement : NSAccessibilityElement
+@property (nonatomic) NSInteger headingLevel;
 @end
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@implementation KovarAccessibilityElement
+- (NSArray<NSAccessibilityAttributeName>*)accessibilityAttributeNames {
+    NSArray* names = [super accessibilityAttributeNames] ?: [NSArray array];
+    return self.headingLevel ? [names arrayByAddingObject:@"AXHeadingLevel"] : names;
+}
+- (id)accessibilityAttributeValue:(NSAccessibilityAttributeName)attribute {
+    if (self.headingLevel && [attribute isEqualToString:@"AXHeadingLevel"]) return @(self.headingLevel);
+    return [super accessibilityAttributeValue:attribute];
+}
+@end
+#pragma clang diagnostic pop
+
+@interface KovarFlippedView : NSView {
+@public
+    std::shared_ptr<kovar::ui::VirtualAccessibilityScene> accessibilityScene;
+    __weak KovarFlippedView* accessibilityRoot;
+    kovar::ui::NodeId accessibilitySurface;
+    NSDictionary<NSString*, KovarAccessibilityElement*>* virtualElements;
+}
+@end
+
 @implementation KovarFlippedView
 - (BOOL)isFlipped { return YES; }
+
+- (NSArray*)accessibilityChildren {
+    NSArray* children = [super accessibilityChildren] ?: [NSArray array];
+    KovarFlippedView* root = accessibilityRoot ?: self;
+    const auto scene = root->accessibilityScene;
+    if (!scene) return children;
+    try {
+        scene->set_active(true);
+        if (!scene->contains(accessibilitySurface)) {
+            virtualElements = nil;
+            return children;
+        }
+        const auto fragments = scene->project(accessibilitySurface);
+        NSMutableArray* result = [children mutableCopy];
+        NSMutableDictionary* elements = [NSMutableDictionary dictionaryWithCapacity:fragments.size()];
+        for (const auto& fragment : fragments) {
+            namespace apple = kovar::ui_host::apple_common;
+            const auto& descriptor = fragment.descriptor;
+            NSString* key = apple::copy_string(descriptor.stable_key);
+            if (!key) continue;
+            KovarAccessibilityElement* element = virtualElements[key] ?: [KovarAccessibilityElement new];
+            element.accessibilityParent = self;
+            const auto nativeRole = apple::accessibility_role(descriptor.role);
+            if (nativeRole.empty()) continue;
+            element.accessibilityElement = YES;
+            element.accessibilityRole = apple::copy_string(nativeRole);
+            element.accessibilityLabel = apple::copy_string(descriptor.label);
+            element.accessibilityValue = apple::copy_string(descriptor.value);
+            element.accessibilityRoleDescription = descriptor.metadata.role_description.empty()
+                ? nil : apple::copy_string(descriptor.metadata.role_description);
+            element.headingLevel = descriptor.metadata.heading_level.value_or(0);
+            const auto [x, y, w, h] = fragment.bounds;
+            element.accessibilityFrame = NSAccessibilityFrameInView(root, NSMakeRect(x, y, w, h));
+            elements[key] = element;
+            [result addObject:element];
+        }
+        virtualElements = elements;
+        return result;
+    } catch (...) {
+        virtualElements = nil;
+        return children;
+    }
+}
 @end
 
 namespace {
@@ -785,6 +853,7 @@ struct Node {
     float legacy_width = -1;
     bool legacy_text = false;
     Role role = Role::None;
+    ui::AccessibilityMetadata accessibility;
     apple_common::CompositeSpring spring;
 
     NSView* child_container() const { return scroll ? scroll.documentView : view; }
@@ -1097,10 +1166,16 @@ struct MacOsNativeHost::State {
         NSString* label = copy_string(batch.string(create.name));
         Node node;
         node.view = make_view(kind);
+        if (kind == PrimitiveKind::View || kind == PrimitiveKind::Canvas) {
+            auto* view = (KovarFlippedView*)node.view;
+            view->accessibilityRoot = (KovarFlippedView*)root.view;
+            view->accessibilitySurface = id;
+        }
         objc_setAssociatedObject(node.view, &mounted_node_id, @(id), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (auto* view = text_input_view(node.view)) view->hostRoot = root.view;
         node.kind = kind;
         node.role = role;
+        node.accessibility = ui::mount_accessibility(batch, create);
         node.parent = create.placement.parent;
         node.view.autoresizingMask = NSViewNotSizable;
         node.view.wantsLayer = YES;
@@ -1108,6 +1183,16 @@ struct MacOsNativeHost::State {
         node.view.accessibilityElement = native_role != nil;
         node.view.accessibilityRole = native_role;
         node.view.accessibilityLabel = label;
+        if (node.accessibility.heading_level) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [node.view accessibilitySetOverrideValue:@(*node.accessibility.heading_level)
+                                        forAttribute:@"AXHeadingLevel"];
+#pragma clang diagnostic pop
+        }
+        if (!node.accessibility.role_description.empty()) {
+            node.view.accessibilityRoleDescription = copy_string(node.accessibility.role_description);
+        }
         if (role == Role::Dialog) node.view.accessibilitySubrole = NSAccessibilityDialogSubrole;
         if (kind == PrimitiveKind::Scroll || kind == PrimitiveKind::VirtualList) {
             node.scroll = (NSScrollView*)node.view;
@@ -1701,6 +1786,7 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
     }
     state_->refresh_text_input_geometry();
     auto* root = (KovarInputRoot*)state_->root.view;
+    if (batch.virtual_accessibility()) root->accessibilityScene = batch.virtual_accessibility();
     [root refreshInputCursor];
 }
 
@@ -1838,6 +1924,8 @@ bool MacOsNativeHost::has_visual_effect_backdrop(NodeId id) const {
 
 std::string MacOsNativeHost::accessibility_tree_json() const {
     require_main_thread();
+    const auto scene = ((KovarInputRoot*)state_->root.view)->accessibilityScene;
+    if (scene) scene->set_active(true);
     return apple_common::accessibility_tree_json(state_->root.children, [&](NodeId id) {
         const auto& node = state_->nodes.at(id);
         const auto frame = node.view.frame;
@@ -1846,6 +1934,8 @@ std::string MacOsNativeHost::accessibility_tree_json() const {
             utf8(node.view.accessibilityLabel),
             {frame.origin.x, frame.origin.y, frame.size.width, frame.size.height},
             node.children,
+            node.accessibility,
+            scene ? scene->project(id) : std::vector<ui::ProjectedAccessNode>{},
         };
     });
 }
@@ -1907,6 +1997,10 @@ void MacOsAgentBridge::set_host(MacOsNativeHost* host) noexcept {
 
 void MacOsAgentBridge::set_options(MacOsAgentOptions options) {
     impl_->options = std::move(options);
+}
+
+std::string MacOsAgentBridge::accessibility_tree_json() const {
+    return impl_->host ? impl_->host->accessibility_tree_json() : "null";
 }
 
 std::string MacOsAgentBridge::snapshot() {

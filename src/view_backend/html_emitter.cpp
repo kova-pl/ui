@@ -1,3 +1,4 @@
+#include "kovar/ui/accessibility_role.hpp"
 #include "kovar/view_backend/html_emitter.hpp"
 #include "kovar/view_backend/grid_style.hpp"
 
@@ -1489,6 +1490,7 @@ private:
         for (const auto& binding : node.rx_bindings) {
             const auto id = binding.property_id;
             require(property_schema(id), "unknown SSR reactive property");
+            require(id < PropertyId::AccessibilityRole, "accessibility properties are static");
             if (id == PropertyId::Text) {
                 require(!text_binding, "duplicate SSR reactive text binding");
                 text_binding = &binding.expression;
@@ -1556,8 +1558,35 @@ private:
             html += '"';
             canvas->second.reset();
         }
-        if (anchor_node || dynamic_text || !node.event_bindings.empty())
+        const bool virtual_accessibility = properties.contains(PropertyId::VirtualAccessibility);
+        if (anchor_node || dynamic_text || !node.event_bindings.empty() || virtual_accessibility)
             html += " data-kovar-node=\"" + number(node.structural_slot_id) + '"';
+        if (virtual_accessibility) {
+            const auto& provider = *properties.at(PropertyId::VirtualAccessibility);
+            require(provider.codec_id == CodecId::Bool && provider.bits == 1 &&
+                    (node.primitive == PrimitiveKind::Canvas || node.primitive == PrimitiveKind::View),
+                    "invalid SSR virtual accessibility surface");
+            html += " data-kovar-virtual-accessibility";
+        }
+        auto role = ui::Role::None;
+        if (const auto entry = properties.find(PropertyId::AccessibilityRole); entry != properties.end()) {
+            require(entry->second->codec_id == CodecId::EnumTag32 &&
+                    entry->second->bits <= static_cast<uint8_t>(ui::Role::Paragraph), "invalid SSR role");
+            role = static_cast<ui::Role>(entry->second->bits);
+        }
+        if (const auto aria = ui::aria_role(role); !aria.empty()) {
+            html += " role=\"";
+            html += aria;
+            html += '"';
+        }
+        if (const auto entry = properties.find(PropertyId::HeadingLevel); entry != properties.end()) {
+            const auto& level = *entry->second;
+            require(level.codec_id == CodecId::U32 && role == ui::Role::Heading &&
+                    level.bits >= 1 && level.bits <= 6, "invalid SSR heading level");
+            html += " aria-level=\"" + number(level.bits) + '"';
+        } else if (role == ui::Role::Heading) {
+            html += " aria-level=\"2\"";
+        }
         emit_events(builder, node, slot);
         for (const auto& [attribute, expression] : attrs) {
             html += ' ';
@@ -1583,6 +1612,7 @@ private:
             }
             html += '"';
         };
+        emit_property_attribute(PropertyId::RoleDescription, "aria-roledescription", HoleContext::Attribute);
         if (node.primitive == PrimitiveKind::Image && !attrs.contains(SsrWebAttribute::Src))
             emit_property_attribute(PropertyId::Src, "src", HoleContext::Url);
         if (node.primitive == PrimitiveKind::Input)

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kovar/ui/mount_batch.hpp"
+#include "kovar/ui/virtual_accessibility.hpp"
 #include "kovar/ui/prepared_text.hpp"
 #include "kovar/ui/shader_view.hpp"
 #include "kovar/view_backend/view_hir.hpp"
@@ -21,7 +21,6 @@ using view_backend::BOUNDARY_REPAINT_LAYER;
 using view_backend::DirtyTier;
 using view_backend::PrimitiveKind;
 
-using Composite = KovarMountComposite;
 using Paint = KovarMountPaint;
 
 // The simulator pins its Unicode data instead of consulting the host ICU/Pango
@@ -75,11 +74,6 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-enum class Role : uint8_t {
-    None, Group, Heading, Text, Button, Link, Image, List, ListItem, Option,
-    TextBox, Dialog, Status, Menu, MenuItem, TabList, Tab, TabPanel, Tree, TreeItem,
-    Table, Row, Cell, ColumnHeader, Separator,
-};
 enum class Display : uint8_t { Stack, Flex, Grid };
 enum class Direction : uint8_t { Row, Column, RowReverse, ColumnReverse };
 enum class FlexWrap : uint8_t { NoWrap, Wrap, WrapReverse };
@@ -159,6 +153,8 @@ struct NodeSpec {
     std::string text;
     uint32_t structural_slot_id = 0;
     uint8_t boundary_flags = 0;
+    AccessibilityMetadata accessibility;
+    VirtualAccessibilityProvider virtual_accessibility;
 };
 
 struct Hitbox {
@@ -193,6 +189,7 @@ public:
                             Viewport quantum = {});
     explicit LayoutPipeline(Viewport viewport, size_t text_cache_capacity, TextMeasure measure,
                             Viewport quantum);
+    ~LayoutPipeline();
     LayoutPipeline(const LayoutPipeline&) = delete;
     LayoutPipeline& operator=(const LayoutPipeline&) = delete;
 
@@ -215,6 +212,10 @@ public:
     [[nodiscard]] ShaderView* shader(NodeId id);
     [[nodiscard]] const ShaderView* shader(NodeId id) const;
     void set_name(NodeId id, std::string_view name);
+    void set_virtual_accessibility(NodeId id, VirtualAccessibilityProvider provider);
+    [[nodiscard]] const std::shared_ptr<VirtualAccessibilityScene>& virtual_accessibility() const noexcept {
+        return accessibility_;
+    }
     void set_subtree_inactive(NodeId id, bool inactive);
     void resize(Viewport viewport);
     void set_environment(LayoutEnvironment environment);
@@ -222,7 +223,9 @@ public:
 
     [[nodiscard]] MountBatch commit();
     [[nodiscard]] MountBatch last_batch() const {
-        return trace_frame_ == 0 ? MountBatch{} : arena_.last_batch();
+        if (trace_frame_ == 0) return {};
+        const auto batch = arena_.last_batch();
+        return MountBatch{batch.bytes(), batch.prepared_texts(), committed_accessibility_};
     }
     [[nodiscard]] const FrameTrace& trace() const noexcept { return trace_; }
     void clear_trace() noexcept;
@@ -251,7 +254,7 @@ private:
         bool layer_dirty = true, paint_dirty = true, overflow = false, overlap = false, text_overflow = false;
         bool composite_visible = true;
         bool inactive_in_tree = false;
-        bool name_dirty = false;
+        bool name_dirty = false, has_virtual_accessibility = false;
         NodeId last_child = kNoNode, prev_sibling = kNoNode, repaint_layer = kNoNode;
         uint64_t layout_frame = 0, paint_frame = 0, prepaint_frame = 0, overlap_frame = 0;
         uint64_t measure_frame = 0;
@@ -356,6 +359,8 @@ private:
     TextMeasureBridge measure_bridge_;
     TextBackend text_backend_;
     FrameTrace trace_;
+    std::shared_ptr<VirtualAccessibilityScene> accessibility_ = std::make_shared<VirtualAccessibilityScene>();
+    std::shared_ptr<VirtualAccessibilityScene> committed_accessibility_;
     uint64_t frame_ = 0, trace_frame_ = 0;
     size_t string_bytes_ = 0, overflow_count_ = 0, overlap_count_ = 0;
 };

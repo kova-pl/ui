@@ -58,6 +58,7 @@ enum class PropertyId : uint16_t {
     GridTemplateColumns = 44, GridTemplateRows = 45, GridColumn = 46, GridRow = 47,
     UseSafeArea = 48, UseKeyboardInset = 49,
     ShaderSource = 50, ShaderUniforms = 51, Cursor = 52,
+    AccessibilityRole = 53, HeadingLevel = 54, RoleDescription = 55, VirtualAccessibility = 56,
 };
 
 enum class CursorStyle : uint8_t {

@@ -80,6 +80,40 @@ std::string render(const ViewHirUnit& unit, const ViewHostRegistry& registry, co
     return std::string(out.written());
 }
 
+void check_virtual_accessibility() {
+    std::string analysis = R"json({
+      "schema":"kovar.analysis.v1","pointer_bytes":8,
+      "sources":[{"id":1,"package":"x.ui","from_bundled":true}],
+      "functions":[{
+        "name":"chapter","package":"reader","link_name":"chapter",
+        "annotations":[{"qualified_name":"x.ui.view"}],
+        "span":{"file":"reader.kova","line":3,"col":1},
+        "kir_body":[["FN","chapter","struct:UiNode"],["RET",["call","Canvas",["struct","CanvasProps",
+          "role=",["enum","Role","Heading","2"],
+          "heading_level=",["wrap","some","opt:u8",["scalar","u8","6"]],
+          "role_description=",["str","\"Document section\""],
+          "virtual_accessibility=",["wrap","some","opt:",["closure:",[],":",["struct:ListItems"]],
+            ["CLOSURE",["closure:",[],":",["struct:ListItems"]],"read"]]
+        ]]]]
+      }],
+      "symbols":[{"name":"Canvas","link_name":"Canvas","package":"x.ui","span":{"source_id":1}}]
+    })json";
+    const auto result = lower_analysis_json(analysis);
+    check_lowered(result);
+    const auto& unit = result.views.at(0);
+    const auto view = compile_view_hir_to_ssr(unit);
+    std::array<char, 1024> buffer;
+    SsrBuffer out(buffer);
+    check(render_ssr_stream(view, {}, out) == SsrRenderResult::Ok, "could not render accessible canvas");
+    check(out.written().find("data-kovar-virtual-accessibility role=\"heading\" aria-level=\"6\" "
+                             "aria-roledescription=\"Document section\"") != std::string_view::npos,
+          "lowered Canvas omits accessibility properties");
+    const auto level = analysis.find("\"u8\",\"6\"");
+    check(level != analysis.npos, "fixture heading level missing");
+    analysis.replace(level, std::string_view("\"u8\",\"6\"").size(), "\"u8\",\"7\"");
+    check(!lower_analysis_json(analysis).ok(), "lowerer accepted out-of-range heading");
+}
+
 void check_controls(const LowerResult& result) {
     check_lowered(result);
     check(result.views.size() == 1, "expected one view");
@@ -514,6 +548,7 @@ void check_oracle(const fs::path& baseline, const fs::path& analysis) {
 int main(int argc, char** argv) {
     try {
         check_controls(lower_analysis_json(kControls));
+        check_virtual_accessibility();
         check_legacy_view();
         check_baked_first_frame();
         check_declarative_layout();

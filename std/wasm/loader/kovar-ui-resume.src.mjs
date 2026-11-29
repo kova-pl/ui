@@ -116,6 +116,7 @@ export function dispose(state) {
   state.loading.clear()
   for (const gpu of state.gpuCanvases?.values() ?? []) gpu.dispose()
   state.htmlHatches?.clear()
+  state.accessibilityOverlay?.dispose()
   state.stopTrackingComposition()
 }
 
@@ -410,10 +411,20 @@ export function createKovarRoot(root, options = {}) {
   trackComposition(state)
   indexSubtree(state, [root], [])
   resumedRoots.set(root, state)
+  if (options.accessibility?.active) loadVirtualAccessibility(state).catch(error => { state.lastError = error })
   return state
 }
 
 export {createKovarRoot as resumeKovarRoot}
+
+// Import the overlay only for apps which bind virtual semantics or request inspection.
+export async function loadVirtualAccessibility(state) {
+  if (!state || state.disposed) return null
+  return state.accessibilityLoading ??= import("./kovar-ui-a11y.mjs").then(({createAccessibilityOverlay}) => {
+    if (state.disposed) return null
+    return state.accessibilityOverlay = createAccessibilityOverlay(state, state.options.accessibility)
+  })
+}
 
 const styles = new Map()
 for (const [tier, names] of [
@@ -579,5 +590,6 @@ export function applyMountBatch(state, batch) {
         state.lastError = error
       }
     }
+  state?.accessibilityOverlay?.schedule()
   return state?.trace ?? null
 }

@@ -27,6 +27,9 @@
 #include <objbase.h>
 #include <imm.h>
 #include <msctf.h>
+#include <uiautomationcore.h>
+#include <uiautomationclient.h>
+#include <uiautomationcoreapi.h>
 #include "../src/ui_host/win32/win32_transfer.hpp"
 #endif
 
@@ -605,6 +608,95 @@ void test_spring_and_host_animation() {
     check(approximately(host.node(panel_id)->composite.opacity, 1.0f));
     host.clear_animations();
     check(host.transitions().empty());
+}
+
+void test_virtual_accessibility_snapshot() {
+    Win32NativeHost host;
+    SimWindow sim({240, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    NodeSpec scroll_spec{.primitive = PrimitiveKind::Scroll};
+    scroll_spec.style.height = 40;
+    const auto scroll = sim.create_node(root, scroll_spec);
+    NodeSpec view_spec{.primitive = PrimitiveKind::View};
+    view_spec.style.height = 200;
+    size_t calls = 0;
+    bool include_roleless = false;
+    view_spec.virtual_accessibility = [&] {
+        ++calls;
+        std::vector<VirtualAccessNode> fragments;
+        if (include_roleless) {
+            fragments.push_back({.stable_key = "decoration", .role = Role::None,
+                .label = "Decoration", .bounds_in_surface = {10, 30, 50, 20}});
+        }
+        fragments.push_back({.stable_key = "price", .role = Role::Cell,
+            .label = "Total", .value = "$42", .bounds_in_surface = {10, 30, 50, 20}});
+        return fragments;
+    };
+    sim.create_node(scroll, std::move(view_spec));
+    host.apply(sim.commit());
+    sim.scroll_node(scroll, 0, 15);
+    host.apply(sim.last_batch());
+    check(calls == 0 && !sim.assistive_tech_active());
+    ViewHirUnit unit;
+    unit.view_id = 1;
+    unit.templates = {{0, {{.structural_slot_id = 1}}}};
+    const auto view_hir = serialize_view_hir_json(unit);
+    auto& agent = host.install_agent_bridge(view_hir, generate_view_hir_agent_sidecar(view_hir));
+    const auto json = agent.accessibility_tree_json();
+    check(sim.assistive_tech_active() && calls == 1);
+    check(json == sim.accessibility_tree_json());
+    check(json.find("\"stable_key\":\"price\",\"role\":\"Cell\",\"name\":\"Total\",\"value\":\"$42\"") !=
+          std::string::npos);
+    check(json.find("\"bounds\":{\"x\":10,\"y\":15,\"w\":50,\"h\":20}") != std::string::npos);
+    include_roleless = true;
+    check(agent.accessibility_tree_json() == json, "Win32 agent JSON must omit roleless virtual fragments");
+    sim.set_assistive_tech_active(false);
+    sim.scroll_node(scroll, 0, 40);
+    host.apply(sim.last_batch());
+    check(calls == 3 && !sim.assistive_tech_active());
+    check(host.accessibility_tree_json().find("stable_key") == std::string::npos);
+}
+
+void test_reset_during_accessibility_projection() {
+    const auto exercise = [](auto inspect) {
+        Win32NativeHost host;
+        SimWindow sim({120, 80});
+        const auto root = sim.create_node(kNoNode, {});
+        size_t reset_calls = 0;
+        size_t sibling_calls = 0;
+        auto child = box(40, 20);
+        child.virtual_accessibility = [&] {
+            ++reset_calls;
+            host.reset();
+            return std::vector<VirtualAccessNode>{{.stable_key = "retired", .role = Role::Text,
+                .bounds_in_surface = {0, 0, 10, 10}}};
+        };
+        sim.create_node(root, child);
+        child.virtual_accessibility = [&] {
+            ++sibling_calls;
+            return std::vector<VirtualAccessNode>{};
+        };
+        sim.create_node(root, child);
+        host.apply(sim.commit());
+
+        inspect(host);
+        check(reset_calls == 1 && sibling_calls == 0, "reset must interrupt accessibility projection");
+        check(host.root_ids().empty() && host.accessibility_tree_json() == "null");
+
+        SimWindow replacement({120, 80});
+        replacement.create_node(kNoNode, {.name = "Replacement"});
+        host.apply(replacement.commit());
+        check(host.accessibility_tree_json().find("Replacement") != std::string::npos);
+    };
+    exercise([](Win32NativeHost& host) { check(host.accessibility_tree_json() == "null"); });
+#ifdef _WIN32
+    exercise([](Win32NativeHost& host) {
+        check(host.create_window());
+        const auto window = static_cast<HWND>(host.native_window_handle());
+        check(SendMessageW(window, WM_GETOBJECT, 0, UiaRootObjectId) == 0,
+              "UIA must discard the interrupted tree");
+    });
+#endif
 }
 
 #ifdef _WIN32
@@ -1722,6 +1814,8 @@ int main() {
     test_utf8_to_utf16();
     test_dispatch_all_ops_and_owned_text();
     test_all_primitives_dpi_and_accessibility();
+    test_virtual_accessibility_snapshot();
+    test_reset_during_accessibility_projection();
     test_visual_hierarchy_and_removal();
     test_keyed_reorder_and_removal();
     test_spring_and_host_animation();

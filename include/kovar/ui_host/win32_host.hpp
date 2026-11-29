@@ -130,6 +130,7 @@ struct Win32ContractNode {
     bool repaint_layer = false;
     PrimitiveKind primitive = PrimitiveKind::View;
     Role role = Role::None;
+    ui::AccessibilityMetadata accessibility;
     Win32Surface surface = Win32Surface::View;
     Win32UiaRole uia;
     std::string name;

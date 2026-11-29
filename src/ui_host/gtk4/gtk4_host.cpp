@@ -1,3 +1,4 @@
+#include "kovar/ui/accessibility_json.hpp"
 #include "kovar/ui_host/gtk4_host.hpp"
 
 #include "kovar/ui/paint_color.hpp"
@@ -16,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -461,6 +463,58 @@ void kovar_gtk_mount_class_init(KovarGtkMountClass* klass) {
 
 void kovar_gtk_mount_init(KovarGtkMount*) {}
 
+struct KovarGtkVirtualLayer {
+    GtkFixed parent_instance;
+    void (*inspect)(void*) noexcept;
+    void* host;
+};
+struct KovarGtkVirtualLayerClass {
+    GtkFixedClass parent_class;
+};
+
+#if GTK_CHECK_VERSION(4, 10, 0)
+void kovar_gtk_virtual_layer_accessible_init(GtkAccessibleInterface* iface) {
+    iface->get_first_accessible_child = +[](GtkAccessible* accessible) -> GtkAccessible* {
+        auto* layer = reinterpret_cast<KovarGtkVirtualLayer*>(accessible);
+        if (layer->inspect) layer->inspect(layer->host);
+        auto* child = gtk_widget_get_first_child(GTK_WIDGET(layer));
+        return child ? GTK_ACCESSIBLE(g_object_ref(child)) : nullptr;
+    };
+    // The inherited GtkWidget implementation supplies the context, parent and bounds.
+}
+G_DEFINE_TYPE_WITH_CODE(KovarGtkVirtualLayer, kovar_gtk_virtual_layer, GTK_TYPE_FIXED,
+    G_IMPLEMENT_INTERFACE(GTK_TYPE_ACCESSIBLE, kovar_gtk_virtual_layer_accessible_init))
+#else
+G_DEFINE_TYPE(KovarGtkVirtualLayer, kovar_gtk_virtual_layer, GTK_TYPE_FIXED)
+#endif
+
+void kovar_gtk_virtual_layer_class_init(KovarGtkVirtualLayerClass* klass) {
+    gtk_widget_class_set_accessible_role(GTK_WIDGET_CLASS(klass), GTK_ACCESSIBLE_ROLE_GROUP);
+}
+
+void kovar_gtk_virtual_layer_init(KovarGtkVirtualLayer* layer) {
+    gtk_widget_set_can_target(GTK_WIDGET(layer), false);
+    gtk_widget_set_visible(GTK_WIDGET(layer), false);
+}
+
+struct KovarGtkVirtualElement {
+    GtkWidget parent_instance;
+};
+struct KovarGtkVirtualElementClass {
+    GtkWidgetClass parent_class;
+};
+G_DEFINE_TYPE(KovarGtkVirtualElement, kovar_gtk_virtual_element, GTK_TYPE_WIDGET)
+
+void kovar_gtk_virtual_element_class_init(KovarGtkVirtualElementClass* klass) {
+    GTK_WIDGET_CLASS(klass)->snapshot = +[](GtkWidget*, GtkSnapshot*) {};
+}
+
+void kovar_gtk_virtual_element_init(KovarGtkVirtualElement* element) {
+    auto* widget = GTK_WIDGET(element);
+    gtk_widget_set_can_target(widget, false);
+    gtk_widget_set_focusable(widget, false);
+}
+
 template <typename T>
 void release_surface(gpointer data) {
     delete static_cast<std::shared_ptr<const T>*>(data);
@@ -604,65 +658,11 @@ void write_css_rgba(std::ostream& css, uint32_t bits) {
 } // namespace
 
 AccessibleRole accessible_role_for(Role role) noexcept {
-    switch (role) {
-    case Role::None: return AccessibleRole::None;
-    case Role::Group: return AccessibleRole::Group;
-    case Role::Heading: return AccessibleRole::Heading;
-    case Role::Text: return AccessibleRole::Text;
-    case Role::Button: return AccessibleRole::Button;
-    case Role::Link: return AccessibleRole::Link;
-    case Role::Image: return AccessibleRole::Image;
-    case Role::List: return AccessibleRole::List;
-    case Role::ListItem: return AccessibleRole::ListItem;
-    case Role::Option: return AccessibleRole::Option;
-    case Role::TextBox: return AccessibleRole::TextBox;
-    case Role::Dialog: return AccessibleRole::Dialog;
-    case Role::Status: return AccessibleRole::Status;
-    case Role::Menu: return AccessibleRole::Menu;
-    case Role::MenuItem: return AccessibleRole::MenuItem;
-    case Role::TabList: return AccessibleRole::TabList;
-    case Role::Tab: return AccessibleRole::Tab;
-    case Role::TabPanel: return AccessibleRole::TabPanel;
-    case Role::Tree: return AccessibleRole::Tree;
-    case Role::TreeItem: return AccessibleRole::TreeItem;
-    case Role::Table: return AccessibleRole::Table;
-    case Role::Row: return AccessibleRole::Row;
-    case Role::Cell: return AccessibleRole::Cell;
-    case Role::ColumnHeader: return AccessibleRole::ColumnHeader;
-    case Role::Separator: return AccessibleRole::Separator;
-    }
-    return AccessibleRole::None;
+    return ui::valid_role(role) ? role : Role::None;
 }
 
 std::string_view accessible_role_name(AccessibleRole role) noexcept {
-    switch (role) {
-    case AccessibleRole::None: return "None";
-    case AccessibleRole::Group: return "Group";
-    case AccessibleRole::Heading: return "Heading";
-    case AccessibleRole::Text: return "Text";
-    case AccessibleRole::Button: return "Button";
-    case AccessibleRole::Link: return "Link";
-    case AccessibleRole::Image: return "Image";
-    case AccessibleRole::List: return "List";
-    case AccessibleRole::ListItem: return "ListItem";
-    case AccessibleRole::Option: return "Option";
-    case AccessibleRole::TextBox: return "TextBox";
-    case AccessibleRole::Dialog: return "Dialog";
-    case AccessibleRole::Status: return "Status";
-    case AccessibleRole::Menu: return "Menu";
-    case AccessibleRole::MenuItem: return "MenuItem";
-    case AccessibleRole::TabList: return "TabList";
-    case AccessibleRole::Tab: return "Tab";
-    case AccessibleRole::TabPanel: return "TabPanel";
-    case AccessibleRole::Tree: return "Tree";
-    case AccessibleRole::TreeItem: return "TreeItem";
-    case AccessibleRole::Table: return "Table";
-    case AccessibleRole::Row: return "Row";
-    case AccessibleRole::Cell: return "Cell";
-    case AccessibleRole::ColumnHeader: return "ColumnHeader";
-    case AccessibleRole::Separator: return "Separator";
-    }
-    return "None";
+    return ui::role_name(role);
 }
 
 std::string_view atspi_role_name(AccessibleRole role) noexcept {
@@ -692,6 +692,7 @@ std::string_view atspi_role_name(AccessibleRole role) noexcept {
     case AccessibleRole::Cell: return "table cell";
     case AccessibleRole::ColumnHeader: return "column header";
     case AccessibleRole::Separator: return "separator";
+    case AccessibleRole::Paragraph: return "paragraph";
     }
     return "unknown";
 }
@@ -1397,6 +1398,7 @@ struct Gtk4NativeHost::Impl {
     Viewport view_size;
     NodeId root_id = ui::kNoNode;
     std::unordered_map<NodeId, NodeState> nodes;
+    std::shared_ptr<ui::VirtualAccessibilityScene> accessibility_scene;
     std::map<NodeId, GskLayer> layers;
     HostStats stats;
     uint64_t next_gsk_render_id = 1;
@@ -1692,7 +1694,7 @@ struct Gtk4NativeHost::Impl {
             throw std::invalid_argument("GTK4 host node ID is invalid or duplicated");
         }
         if (create.primitive > static_cast<uint8_t>(PrimitiveKind::Overlay) ||
-            create.role > static_cast<uint8_t>(Role::Separator) ||
+            !ui::valid_role(static_cast<Role>(create.role)) ||
             (create.boundary_flags & static_cast<uint8_t>(~(
                 ui::BOUNDARY_RELAYOUT_RIGID | ui::BOUNDARY_REPAINT_LAYER))) != 0) {
             throw std::invalid_argument("invalid GTK4 host node metadata");
@@ -1704,6 +1706,7 @@ struct Gtk4NativeHost::Impl {
         state.node.primitive = static_cast<PrimitiveKind>(create.primitive);
         state.node.role = static_cast<Role>(create.role);
         state.node.name = batch.string(create.name);
+        state.node.accessibility = ui::mount_accessibility(batch, create);
         state.node.boundary_flags = create.boundary_flags;
         state.node.repaint_boundary = (create.boundary_flags & ui::BOUNDARY_REPAINT_LAYER) != 0;
         const auto initial_composite = composite_fields(state.node.composite);
@@ -1899,6 +1902,10 @@ struct Gtk4NativeHost::Impl {
     }
 
     void apply_batch(const MountBatch& batch) {
+        if (batch.virtual_accessibility()) accessibility_scene = batch.virtual_accessibility();
+#if defined(KOVAR_HAVE_GTK4)
+        ++virtual_revision;
+#endif
         ++stats.batches;
         stats.ops += batch.size();
         for (uint32_t i = 0; i < batch.size(); ++i) {
@@ -1969,8 +1976,10 @@ struct Gtk4NativeHost::Impl {
         result.role = accessible_role_for(state.node.role);
         result.name = state.node.name;
         result.bounds = state.node.bounds;
+        result.metadata = state.node.accessibility;
         result.children.reserve(state.node.children.size());
         for (const NodeId child : state.node.children) result.children.push_back(accessibility(child));
+        if (accessibility_scene) result.fragments = accessibility_scene->project(id);
         return result;
     }
 
@@ -2017,6 +2026,10 @@ struct Gtk4NativeHost::Impl {
     GtkWidget* native_overlay_widget = nullptr;
     GtkWidget* native_confirmation = nullptr;
     GtkWidget* native_root_widget = nullptr;
+    KovarGtkVirtualLayer* virtual_layer = nullptr;
+    std::map<std::pair<NodeId, std::string>, GtkWidget*> virtual_widgets;
+    uint64_t virtual_revision = 1, virtual_published_revision = 0;
+    bool inspecting_virtual = false;
     std::unordered_map<NodeId, NativeNode> native_nodes;
     std::unordered_map<NodeId, std::unique_ptr<GtkGpuMount>> gpu_mounts;
     ui::HatchRegistry hatches;
@@ -2196,8 +2209,116 @@ struct Gtk4NativeHost::Impl {
         case Role::Cell: return GTK_ACCESSIBLE_ROLE_CELL;
         case Role::ColumnHeader: return GTK_ACCESSIBLE_ROLE_COLUMN_HEADER;
         case Role::Separator: return GTK_ACCESSIBLE_ROLE_SEPARATOR;
+        case Role::Paragraph:
+#if GTK_CHECK_VERSION(4, 14, 0)
+            return GTK_ACCESSIBLE_ROLE_PARAGRAPH;
+#else
+            return GTK_ACCESSIBLE_ROLE_LABEL;
+#endif
         }
         return GTK_ACCESSIBLE_ROLE_NONE;
+    }
+
+    void native_refresh_virtual(bool demand) noexcept {
+        if (!native_initialized || inspecting_virtual) return;
+        const auto scene = accessibility_scene;
+        if (!virtual_layer && (!scene || scene->empty())) return;
+        struct InspectGuard {
+            bool& inspecting;
+            ~InspectGuard() { inspecting = false; }
+        } guard{inspecting_virtual};
+        inspecting_virtual = true;
+        try {
+            const auto revision = virtual_revision;
+            const bool was_active = scene && scene->active();
+            const bool visible = scene && !scene->empty();
+            if (demand && visible) scene->set_active(true);
+            if (revision != virtual_revision) return;
+            const bool active = visible && scene->active();
+            if (active && was_active && virtual_published_revision == revision) return;
+
+            // Attach the inspection callback before running providers so GTK can retry a failed refresh.
+            if (!virtual_layer) {
+                virtual_layer = static_cast<KovarGtkVirtualLayer*>(
+                    g_object_new(kovar_gtk_virtual_layer_get_type(), nullptr));
+                virtual_layer->host = this;
+                virtual_layer->inspect = +[](void* host) noexcept {
+                    static_cast<Impl*>(host)->native_refresh_virtual(true);
+                };
+                gtk_overlay_add_overlay(GTK_OVERLAY(native_overlay_widget), GTK_WIDGET(virtual_layer));
+                gtk_overlay_set_measure_overlay(GTK_OVERLAY(native_overlay_widget), GTK_WIDGET(virtual_layer), false);
+            }
+            auto* layer = GTK_WIDGET(virtual_layer);
+            gtk_widget_set_visible(layer, visible);
+            if (!active) {
+                for (const auto& [key, widget] : virtual_widgets) gtk_fixed_remove(GTK_FIXED(layer), widget);
+                virtual_widgets.clear();
+                virtual_published_revision = 0;
+                return;
+            }
+
+            // Keep the last published widgets intact until every provider succeeds.
+            std::vector<std::pair<NodeId, std::vector<ui::ProjectedAccessNode>>> projections;
+            for (const auto surface : scene->surfaces()) {
+                if (!nodes.contains(surface)) continue;
+                auto fragments = scene->project(surface);
+                if (revision != virtual_revision || !scene->active()) return;
+                if (!fragments.empty()) projections.emplace_back(surface, std::move(fragments));
+            }
+
+            std::set<std::pair<NodeId, std::string>> seen;
+            GtkWidget* previous = nullptr;
+            for (const auto& [surface, fragments] : projections) {
+                for (const auto& fragment : fragments) {
+                    const auto& descriptor = fragment.descriptor;
+                    if (descriptor.role == Role::None) continue;
+                    const auto role = native_role(descriptor.role);
+                    const auto key = std::pair{surface, descriptor.stable_key};
+                    seen.insert(key);
+                    auto& widget = virtual_widgets[key];
+                    if (widget && gtk_accessible_get_accessible_role(GTK_ACCESSIBLE(widget)) != role) {
+                        gtk_fixed_remove(GTK_FIXED(layer), widget);
+                        widget = nullptr;
+                    }
+                    const auto [x, y, w, h] = fragment.bounds;
+                    if (!widget) {
+                        widget = GTK_WIDGET(g_object_new(kovar_gtk_virtual_element_get_type(),
+                                                         "accessible-role", role, nullptr));
+                        gtk_fixed_put(GTK_FIXED(layer), widget, x, y);
+                    } else {
+                        gtk_fixed_move(GTK_FIXED(layer), widget, x, y);
+                    }
+                    gtk_widget_set_size_request(widget, pixel_extent(w), pixel_extent(h));
+                    if (gtk_widget_get_prev_sibling(widget) != previous) {
+                        gtk_widget_insert_after(widget, layer, previous);
+                    }
+                    previous = widget;
+                    auto* accessible = GTK_ACCESSIBLE(widget);
+                    gtk_accessible_update_property(accessible,
+                        GTK_ACCESSIBLE_PROPERTY_LABEL, descriptor.label.c_str(),
+                        GTK_ACCESSIBLE_PROPERTY_VALUE_TEXT, descriptor.value.c_str(),
+                        GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, descriptor.value.c_str(),
+                        GTK_ACCESSIBLE_PROPERTY_ROLE_DESCRIPTION, descriptor.metadata.role_description.c_str(), -1);
+                    if (descriptor.metadata.heading_level) {
+                        gtk_accessible_update_property(accessible, GTK_ACCESSIBLE_PROPERTY_LEVEL,
+                                                       int(*descriptor.metadata.heading_level), -1);
+                    } else {
+                        gtk_accessible_reset_property(accessible, GTK_ACCESSIBLE_PROPERTY_LEVEL);
+                    }
+                }
+            }
+            for (auto it = virtual_widgets.begin(); it != virtual_widgets.end();) {
+                if (seen.contains(it->first)) {
+                    ++it;
+                    continue;
+                }
+                if (it->second) gtk_fixed_remove(GTK_FIXED(layer), it->second);
+                it = virtual_widgets.erase(it);
+            }
+            virtual_published_revision = revision;
+        } catch (...) {
+            virtual_published_revision = 0;
+        }
     }
 
     static int pixel_extent(float value) {
@@ -2284,6 +2405,14 @@ struct Gtk4NativeHost::Impl {
                      static_cast<int>(native_role(node.role)), nullptr);
         gtk_accessible_update_property(GTK_ACCESSIBLE(native.widget),
             GTK_ACCESSIBLE_PROPERTY_LABEL, node.name.empty() ? nullptr : node.name.c_str(), -1);
+        if (node.accessibility.heading_level) {
+            gtk_accessible_update_property(GTK_ACCESSIBLE(native.widget),
+                GTK_ACCESSIBLE_PROPERTY_LEVEL, int(*node.accessibility.heading_level), -1);
+        }
+        if (!node.accessibility.role_description.empty()) {
+            gtk_accessible_update_property(GTK_ACCESSIBLE(native.widget),
+                GTK_ACCESSIBLE_PROPERTY_ROLE_DESCRIPTION, node.accessibility.role_description.c_str(), -1);
+        }
         native.host = this;
         native.id = id;
         g_object_set_data(G_OBJECT(native.widget), kRichInputNodeId, GUINT_TO_POINTER(id));
@@ -2608,6 +2737,7 @@ struct Gtk4NativeHost::Impl {
         updates.insert(composite_dirty.begin(), composite_dirty.end());
         for (const NodeId id : updates) native_sync_node(id);
         native_present_gpu_frames();
+        native_refresh_virtual(false);
         native_clear_dirty();
         native_refresh_text_input();
     }
@@ -2667,6 +2797,13 @@ struct Gtk4NativeHost::Impl {
         native_clear_dirty();
         native_initialized = false;
         native_root_widget = nullptr;
+        if (virtual_layer) {
+            virtual_layer->inspect = nullptr;
+            virtual_layer->host = nullptr;
+            virtual_layer = nullptr;
+        }
+        virtual_widgets.clear();
+        ++virtual_revision;
         native_overlay_widget = nullptr;
         native_box_widget = nullptr;
         if (auto* window = std::exchange(native_window_widget, nullptr)) {
@@ -2793,12 +2930,17 @@ std::vector<NodeId> Gtk4NativeHost::preorder() const {
 const HostStats& Gtk4NativeHost::stats() const noexcept { return impl_->stats; }
 
 AccessibilityNode Gtk4NativeHost::accessibility_tree() const {
+    if (impl_->accessibility_scene) impl_->accessibility_scene->set_active(true);
+#if defined(KOVAR_HAVE_GTK4)
+    impl_->native_refresh_virtual(false);
+#endif
     if (impl_->root_id == ui::kNoNode) return {};
     return impl_->accessibility(impl_->root_id);
 }
 
 std::string Gtk4NativeHost::accessibility_tree_json() const {
-    if (impl_->root_id == ui::kNoNode) return "null";
+    const auto tree = accessibility_tree();
+    if (tree.id == ui::kNoNode) return "null";
     std::ostringstream out;
     out.imbue(std::locale::classic());
     const auto write = [&](const auto& self, const AccessibilityNode& node) -> void {
@@ -2806,14 +2948,21 @@ std::string Gtk4NativeHost::accessibility_tree_json() const {
         json_string(out, accessible_role_name(node.role));
         out << ",\"name\":";
         json_string(out, node.name);
+        ui::write_accessibility_metadata(out, node.metadata);
         out << ",\"children\":[";
         for (size_t i = 0; i < node.children.size(); ++i) {
             if (i != 0) out << ',';
             self(self, node.children[i]);
         }
+        bool comma = !node.children.empty();
+        for (const auto& fragment : node.fragments) {
+            if (comma) out << ',';
+            comma = true;
+            ui::write_virtual_accessibility(out, fragment);
+        }
         out << "]}";
     };
-    write(write, impl_->accessibility(impl_->root_id));
+    write(write, tree);
     return out.str();
 }
 

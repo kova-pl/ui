@@ -2067,6 +2067,51 @@ void test_agent_dispatch_generation_recheck() {
 
 } // namespace
 
+void test_native_virtual_accessibility() {
+    MacOsNativeHost host;
+    SimWindow sim({160, 90});
+    const auto root = sim.create_node(kNoNode, {});
+    NodeSpec scroll_spec{.primitive = Scroll};
+    scroll_spec.style.height = 40;
+    const auto scroll = sim.create_node(root, scroll_spec);
+    NodeSpec canvas_spec{.primitive = Canvas};
+    canvas_spec.style.height = 120;
+    size_t calls = 0;
+    canvas_spec.virtual_accessibility = [&] {
+        ++calls;
+        return std::vector<VirtualAccessNode>{{.stable_key = "heading", .role = Role::Heading,
+            .label = "Introduction", .value = "Version 2", .metadata = {3, "Chapter"},
+            .bounds_in_surface = {8, 15, 80, 12}}};
+    };
+    const auto canvas = sim.create_node(scroll, std::move(canvas_spec));
+    host.apply(sim.commit());
+    sim.scroll_node(scroll, 0, 20);
+    host.apply(sim.last_batch());
+    check(!sim.assistive_tech_active() && calls == 0);
+    NSView* view = (__bridge NSView*)host.native_view_of(canvas);
+    auto* element = (NSAccessibilityElement*)view.accessibilityChildren.lastObject;
+    check([element isKindOfClass:NSAccessibilityElement.class]);
+    check([element.accessibilityRole isEqualToString:@"AXHeading"]);
+    check([element.accessibilityLabel isEqualToString:@"Introduction"]);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    check([[element accessibilityAttributeValue:@"AXHeadingLevel"] isEqual:@3]);
+#pragma clang diagnostic pop
+    check([element.accessibilityValue isEqualToString:@"Version 2"]);
+    check([element.accessibilityRoleDescription isEqualToString:@"Chapter"]);
+    check(sim.assistive_tech_active() && calls == 1);
+    check(view.accessibilityChildren.lastObject == element);
+    MacOsAgentBridge agent(&host);
+    const auto tree = agent.accessibility_tree_json();
+    check(tree.find("\"heading_level\":3,\"role_description\":\"Chapter\"") != std::string::npos);
+    check(tree.find("\"bounds\":{\"x\":8,\"y\":0,\"w\":80,\"h\":7},\"children\":[]") != std::string::npos);
+    sim.set_assistive_tech_active(false);
+    sim.scroll_node(scroll, 0, 20);
+    host.apply(sim.last_batch());
+    check(calls == 3 && !sim.assistive_tech_active());
+    check(view.accessibilityChildren.count == 0 && sim.assistive_tech_active());
+}
+
 int main() {
     @autoreleasepool {
         test_input_rebinding();
@@ -2074,6 +2119,7 @@ int main() {
         std::cout << "PASS native multi-MIME clipboard\n";
         test_native_paint_order();
         std::cout << "PASS native CSS paint order\n";
+        test_native_virtual_accessibility();
         test_native_mount_and_parity();
         std::cout << "PASS native mount and layout/accessibility parity\n";
         test_core_text_cache();
@@ -2102,6 +2148,6 @@ int main() {
         std::cout << "PASS agent exact closed integer domains\n";
         test_agent_dispatch_generation_recheck();
         std::cout << "PASS agent dispatch generation recheck\n";
-        std::cout << "15/15 macOS native host contracts passed\n";
+        std::cout << "16/16 macOS native host contracts passed\n";
     }
 }

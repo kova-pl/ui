@@ -138,7 +138,7 @@ struct Scene {
             const auto& create = op.payload.create;
             require(id && !nodes.contains(id), "duplicate or zero GPUI node ID");
             require(create.primitive <= static_cast<uint8_t>(PrimitiveKind::Overlay) &&
-                    create.role <= static_cast<uint8_t>(Role::Status), "invalid GPUI node kind");
+                    valid_role(static_cast<Role>(create.role)), "invalid GPUI node kind");
             (void)batch.string(create.name);
             const auto parent = create.placement.parent;
             const auto depth = parent ? get(parent).depth + 1 : 1;

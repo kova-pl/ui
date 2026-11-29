@@ -11,6 +11,7 @@ import {
   OP_INSERT_NODE, OP_MOVE_NODE, OP_REMOVE_NODE, OP_REPLACE_SLOT,
   OP_SET_ATTR, OP_SET_COMPOSITE, OP_SET_PAINT, OP_SET_TEXT,
   applyMountBatch, attachWebGpuCanvas, createAgent, createHtmlHatches, dispose, registerWebMcpTools, createKovarRoot,
+  loadVirtualAccessibility,
 } from "../../std/wasm/loader/kovar-ui-resume.mjs"
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
@@ -54,6 +55,25 @@ class DOMNode {
   set textContent(value) {
     for (const child of [...this.childNodes]) this.removeChild(child)
     if (String(value) !== "") this.appendChild(this.ownerDocument.createTextNode(String(value)))
+  }
+
+  get firstChild() { return this.childNodes[0] ?? null }
+
+  get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null }
+
+  contains(node) {
+    for (; node; node = node.parentNode) if (node === this) return true
+    return false
+  }
+
+  compareDocumentPosition(other) {
+    const ordered = []
+    const visit = node => {
+      ordered.push(node)
+      for (const child of node.childNodes) visit(child)
+    }
+    visit(this.ownerDocument)
+    return ordered.indexOf(other) > ordered.indexOf(this) ? 4 : 2
   }
 
   get nextSibling() {
@@ -191,6 +211,15 @@ class DOMElement extends DOMNode {
   getAttribute(name) {
     name = String(name)
     return this.attributes.has(name) ? this.attributes.get(name) : null
+  }
+
+  removeAttribute(name) { this.attributes.delete(name) }
+
+  querySelectorAll(selector) {
+    const attribute = selector.slice(1, -1)
+    return this.childNodes.flatMap(child => child.nodeType !== 1 ? [] : [
+      ...(child.hasAttribute(attribute) ? [child] : []), ...child.querySelectorAll(selector),
+    ])
   }
 
   getAttributeNames() {
@@ -1336,6 +1365,102 @@ test("HTML Hatch validates kind, generation, and callback scope", () => {
   assert.equal(acquire(key, 4), 0n)
   state.dispose()
   assert.equal(acquire(replacement, 4), 0n)
+})
+
+test("virtual canvas accessibility builds a clipped ARIA overlay only on demand", async () => {
+  const document = new DOMDocument()
+  const body = document.body = document.createElement("body")
+  document.appendChild(body)
+  const root = document.createElement("div"), scroller = document.createElement("div")
+  const canvas = document.createElement("canvas"), view = document.createElement("div")
+  body.appendChild(root)
+  root.appendChild(scroller)
+  scroller.appendChild(canvas)
+  scroller.appendChild(view)
+  canvas.setAttribute("data-kovar-virtual-accessibility", "")
+  canvas.setAttribute("data-kovar-node", "4")
+  const rect = (left, top, width, height) => ({left, top, right: left + width, bottom: top + height})
+  const styles = new Map([[canvas, {transform: "matrix(2, 0, 0, 1, 0, 0)"}], [scroller, {overflowY: "auto"}]])
+  let canvasY = 0
+  scroller.getBoundingClientRect = () => rect(8, 10, 140, 60)
+  canvas.getBoundingClientRect = () => rect(8, canvasY, 160, 800)
+  canvas.offsetWidth = 80
+  canvas.offsetHeight = 800
+  view.getBoundingClientRect = () => rect(20, 40, 20, 20)
+  view.offsetWidth = view.offsetHeight = 20
+  const listeners = new Map(), frames = new Map()
+  let nextFrame = 0
+  document.defaultView = {
+    innerWidth: 200, innerHeight: 90,
+    Node: {DOCUMENT_POSITION_FOLLOWING: 4},
+    getComputedStyle: element => ({opacity: "1", overflowX: "visible", overflowY: "visible", ...styles.get(element)}),
+    DOMMatrixReadOnly: class { a = 2; b = 0; c = 0; d = 1; is2D = true },
+    addEventListener: (type, listener) => listeners.set(type, listener),
+    removeEventListener: type => listeners.delete(type),
+    requestAnimationFrame: callback => { frames.set(++nextFrame, callback); return nextFrame },
+    cancelAnimationFrame: id => frames.delete(id),
+  }
+  const animate = () => {
+    for (const [id, callback] of [...frames]) {
+      frames.delete(id)
+      callback()
+    }
+  }
+  const activity = []
+  let calls = 0, value = "Draft"
+  const state = createKovarRoot(root, {accessibility: {
+    onActivity: active => activity.push(active),
+    readSurface(surface, slot) {
+      assert.equal(surface, canvas)
+      assert.equal(slot, "4")
+      calls++
+      return Array.from({length: 5000}, (_, i) => ({
+        stable_key: String(i), role: i === 0 ? "Heading" : "Paragraph",
+        heading_level: i === 0 ? 4 : null, role_description: i === 0 ? "Chapter" : "",
+        label: "Notes", value, bounds_in_surface: {x: 2, y: i === 0 ? 6 : 25 + i * 12, w: 30, h: 12},
+      }))
+    },
+  }})
+  const manager = await loadVirtualAccessibility(state)
+  const detach = manager.attach(view, () => [{
+    stable_key: "cover", role: "Image", label: "Book cover",
+    bounds_in_surface: {x: 0, y: 0, w: 20, h: 20},
+  }])
+  for (let i = 0; i < 8; i++) {
+    canvasY -= 0.5
+    applyMountBatch(state, [])
+    animate()
+  }
+  assert.equal(calls, 0)
+  assert.equal(body.childNodes.length, 1)
+  assert.equal(manager.active, false)
+  const snapshot = manager.snapshot()
+  const layer = body.childNodes.at(-1), heading = layer.firstChild
+  assert.deepEqual(activity, [true])
+  assert.deepEqual(snapshot[0].bounds, {x: 12, y: 10, w: 60, h: 4})
+  assert.equal(snapshot[0].value, "Draft")
+  assert.equal(snapshot.at(-1).role, "Image")
+  assert.equal(layer.style.pointerEvents, "none")
+  assert.equal(heading.getAttribute("role"), "heading")
+  assert.equal(heading.getAttribute("aria-level"), "4")
+  assert.equal(heading.getAttribute("aria-roledescription"), "Chapter")
+  assert.equal(heading.getAttribute("aria-description"), "Draft")
+  assert.equal(heading.getAttribute("tabindex"), null)
+  value = "Edited"
+  applyMountBatch(state, [])
+  animate()
+  assert.equal(layer.firstChild, heading)
+  assert.equal(heading.getAttribute("aria-description"), "Edited")
+  detach()
+  assert.ok(manager.snapshot().every(node => node.role !== "Image"))
+  manager.setActive(false)
+  applyMountBatch(state, [])
+  animate()
+  assert.equal(calls, 3)
+  assert.equal(body.childNodes.length, 1)
+  assert.deepEqual(activity, [true, false])
+  dispose(state)
+  assert.equal(listeners.size + frames.size, 0)
 })
 
 test("gzip byte budgets for the resume module and on-demand agent", () => {

@@ -215,7 +215,8 @@ add_library(kovar_ui STATIC
     src/ui/offscreen_canvas.cpp
     src/ui/prepared_text.cpp
     src/ui/shader_view.cpp
-    src/ui/sim_window.cpp)
+    src/ui/sim_window.cpp
+    src/ui/virtual_accessibility.cpp)
 target_link_libraries(kovar_ui PUBLIC kovar_view_backend
     PRIVATE kovar_obs ICU::uc ICU::i18n Threads::Threads PkgConfig::KOVAR_CANVAS PkgConfig::KOVAR_WEBP)
 set_target_properties(kovar_ui PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -252,7 +253,9 @@ target_link_libraries(kovar_ui_host_win32 PUBLIC kovar_ui)
 if(WIN32)
     target_sources(kovar_ui PRIVATE src/ui/prepared_text_dwrite.cpp)
     target_link_libraries(kovar_ui PRIVATE dwrite)
-    target_link_libraries(kovar_ui_host_win32 PRIVATE d2d1 dwrite d3d11 dxgi dcomp dwmapi ole32 imm32)
+    target_sources(kovar_ui_host_win32 PRIVATE src/ui_host/win32/win32_accessibility.cpp)
+    target_link_libraries(kovar_ui_host_win32 PRIVATE
+        d2d1 dwrite d3d11 dxgi dcomp dwmapi ole32 oleaut32 imm32 uiautomationcore)
 endif()
 
 if(APPLE)
@@ -282,7 +285,8 @@ add_subdirectory(benchmarks)
 
 install(FILES std/wasm/loader/kovar-ui-resume.mjs std/wasm/loader/kovar-ui-resume.src.mjs
     std/wasm/loader/kovar-ui-agent.mjs std/wasm/loader/kovar-ui-agent.src.mjs
-    std/wasm/loader/kovar-ui-shader.mjs std/wasm/loader/kovar-ui-hatch.c
+    std/wasm/loader/kovar-ui-shader.mjs std/wasm/loader/kovar-ui-a11y.mjs
+    std/wasm/loader/kovar-ui-hatch.c
     DESTINATION std/wasm/loader)
 install(FILES std/ui/gpu_view.kova DESTINATION std/ui)
 install(DIRECTORY x/ui DESTINATION x)

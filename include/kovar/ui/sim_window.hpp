@@ -140,6 +140,8 @@ using EventHandler = std::function<void(SimWindow&, const SimEvent&)>;
 struct Accessibility {
     Role role = Role::None;
     std::string name;
+    AccessibilityMetadata metadata;
+    VirtualAccessibilityProvider virtual_accessibility;
 };
 
 struct HirLocation {
@@ -158,6 +160,7 @@ struct HirHostBindings {
     std::function<void(SimWindow&, const view_backend::CallbackImport&, const SimEvent&)> dispatch_event;
     std::function<const ViewHirUnit*(const view_backend::ChildViewImport&)> resolve_child;
     std::function<std::vector<uint64_t>(HirLocation, uint32_t count)> item_keys;
+    // Supply the provider closure for HIR slots declaring VirtualAccessibility.
     std::function<Accessibility(HirLocation)> accessibility;
     std::array<std::optional<uint32_t>, 3> event_ids{}; // Click, Input, Scroll
     std::function<bool(SimWindow&, const view_backend::CallbackImport&, NodeId,
@@ -315,6 +318,9 @@ public:
     [[nodiscard]] size_t frame_heap_allocs() const noexcept;
     [[nodiscard]] bool has_layout_overflow() const noexcept;
     [[nodiscard]] bool has_overlapping_hitboxes() const noexcept;
+    void set_virtual_accessibility(NodeId surface, VirtualAccessibilityProvider provider);
+    [[nodiscard]] bool assistive_tech_active() const noexcept;
+    void set_assistive_tech_active(bool active);
     [[nodiscard]] std::string accessibility_tree_json() const;
     [[nodiscard]] const LayoutPipeline& layout() const noexcept;
     [[nodiscard]] ShapedText measure_text(std::string_view text, FontToken font,

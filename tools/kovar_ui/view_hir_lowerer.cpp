@@ -1,3 +1,4 @@
+#include "kovar/ui/accessibility_role.hpp"
 #include "view_hir_lowerer.hpp"
 #include "kovar/view_backend/grid_style.hpp"
 
@@ -931,6 +932,40 @@ private:
                                                                   encode_shader_uniforms(bytes)}));
     }
 
+    void lower_accessibility(ViewNode& node, Term props) {
+        const auto role = resolve(field(props, "role"));
+        const auto literal = scalar(role, CodecId::EnumTag32);
+        if (role && (!literal || literal->bits > static_cast<uint8_t>(ui::Role::Paragraph))) {
+            fail(node.source_span, "property `role`");
+        } else if (literal && literal->bits != 0) {
+            node.props.push_back(write(PropertyId::AccessibilityRole, *literal));
+        }
+
+        const auto heading = resolve(field(props, "heading_level"));
+        if (heading && !none(heading)) {
+            const auto level = scalar(resolve(payload(heading)), CodecId::U32);
+            if (!level || level->bits < 1 || level->bits > 6 ||
+                !literal || literal->bits != static_cast<uint8_t>(ui::Role::Heading)) {
+                fail(node.source_span, "heading_level requires role Heading and a constant level from 1 to 6");
+            } else {
+                node.props.push_back(write(PropertyId::HeadingLevel, *level));
+            }
+        }
+
+        const auto description = resolve(field(props, "role_description"));
+        if (description) {
+            auto text = scalar(description, CodecId::GermanString24);
+            if (!text) fail(node.source_span, "property `role_description`");
+            else if (!text->text.empty()) node.props.push_back(write(PropertyId::RoleDescription, std::move(*text)));
+        }
+
+        const auto provider = resolve(field(props, "virtual_accessibility"));
+        if (provider && !none(provider)) {
+            // The renderer binds the typed callback at this template and slot.
+            node.props.push_back(write(PropertyId::VirtualAccessibility, {CodecId::Bool, 1, {}}));
+        }
+    }
+
     void lower_primitive(ViewNode& node, std::vector<ViewNode>& nodes, Term props,
                          const std::string& builder, unsigned depth, ChildLayout parent) {
         const auto& where = node.source_span;
@@ -938,8 +973,7 @@ private:
         node.style_idx = style(props, builder, where);
         const auto offers = layout(node, field(props, "style"), builder, parent);
         platform_bags(node, props);
-        const auto role = resolve(field(props, "role"));
-        if (role && !(role.op() == "enum" && role.at(3).text() == "0")) fail(where, "property `role`");
+        lower_accessibility(node, props);
 
         switch (node.primitive) {
         case PrimitiveKind::Text:

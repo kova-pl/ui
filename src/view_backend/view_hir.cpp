@@ -155,6 +155,10 @@ constexpr std::array kProperties{
     PropertySchema{ShaderSource, "shader_source", DIRTY_PAINT, GermanString24},
     PropertySchema{ShaderUniforms, "shader_uniforms", DIRTY_PAINT, GermanString24},
     PropertySchema{Cursor, "cursor", DIRTY_COMPOSITE, EnumTag32},
+    PropertySchema{AccessibilityRole, "role", DIRTY_TREE, EnumTag32},
+    PropertySchema{HeadingLevel, "heading_level", DIRTY_TREE, U32},
+    PropertySchema{RoleDescription, "role_description", DIRTY_TREE, GermanString24},
+    PropertySchema{VirtualAccessibility, "virtual_accessibility", DIRTY_TREE, Bool},
 };
 
 static_assert([] {

@@ -16,8 +16,10 @@
 #include <iostream>
 #include <memory>
 #include <new>
+#include <semaphore>
 #include <source_location>
 #include <sstream>
+#include <thread>
 #include <utility>
 #if defined(_WIN32)
 #include <malloc.h>
@@ -966,6 +968,306 @@ void test_mount_abi() {
         check(false, "out-of-range string was accepted");
     } catch (const std::out_of_range&) {
     }
+}
+
+void test_accessibility_metadata() {
+    SimWindow sim({200, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    for (uint8_t tag = 0; tag <= static_cast<uint8_t>(Role::Paragraph); ++tag) {
+        const auto role = static_cast<Role>(tag);
+        check(valid_role(role) && !role_name(role).empty());
+        sim.create_node(root, {.role = role});
+    }
+    for (uint8_t level : {0, 7}) {
+        try {
+            sim.create_node(root, {.role = Role::Heading, .accessibility = {level, {}}});
+            check(false, "invalid heading level was accepted");
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    const auto heading = sim.create_node(root, {.role = Role::Heading,
+        .accessibility = {6, "Chapter title"}});
+    const auto batch = sim.commit();
+    bool found = false;
+    for (uint32_t i = 0; i < batch.size(); ++i) {
+        const auto op = batch.op(i);
+        if (op.opcode != KOVAR_MOUNT_CREATE_NODE || op.node_id != heading) continue;
+        const auto metadata = mount_accessibility(batch, op.payload.create);
+        check(metadata.heading_level == 6 && metadata.role_description == "Chapter title");
+        found = true;
+    }
+    check(found);
+    const auto tree = sim.accessibility_tree_json();
+    check(tree.find("\"heading_level\":6,\"role_description\":\"Chapter title\"") != std::string::npos);
+}
+
+void test_virtual_accessibility() {
+    SimWindow sim({180, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    auto scroll_spec = box(120, 60);
+    scroll_spec.primitive = PrimitiveKind::Scroll;
+    scroll_spec.style.margin = {.top = 10, .left = 5};
+    const auto scroll = sim.create_node(root, scroll_spec);
+    auto canvas_spec = box(100, 50000);
+    canvas_spec.primitive = PrimitiveKind::Canvas;
+    canvas_spec.style.composite.a = 2;
+    canvas_spec.style.composite.tx = 3;
+    size_t calls = 0, descriptors_built = 0;
+    std::string value = "draft";
+    canvas_spec.virtual_accessibility = [&] {
+        ++calls;
+        std::vector<VirtualAccessNode> nodes;
+        nodes.reserve(5000);
+        for (int i = 0; i < 5000; ++i) {
+            constexpr Role roles[] = {Role::Heading, Role::Paragraph, Role::Text, Role::ListItem,
+                                      Role::Table, Role::Cell, Role::Image};
+            const auto role = roles[i % std::size(roles)];
+            nodes.push_back({.stable_key = std::to_string(i), .role = role, .label = "Block",
+                .value = value,
+                .metadata = {role == Role::Heading ? std::optional<uint8_t>{4} : std::nullopt,
+                             role == Role::Heading ? "Chapter" : ""},
+                .bounds_in_surface = {2, float(i * 8), 10, 8}});
+            ++descriptors_built;
+        }
+        return nodes;
+    };
+    const auto canvas = sim.create_node(scroll, std::move(canvas_spec));
+    const auto editor = sim.create_node(root, {.primitive = PrimitiveKind::Input});
+    sim.on(editor, EventKind::Input, [&](SimWindow&, const SimEvent& event) { value = event.text; });
+    const auto batch = sim.commit();
+    auto scene = OwnedMountBatch(batch).view().virtual_accessibility();
+    std::vector<bool> demand;
+    scene->on_activity([&](bool active) { demand.push_back(active); });
+    check(!sim.assistive_tech_active() && scene->project(canvas).empty());
+    for (int i = 0; i < 8; ++i) {
+        sim.scroll_node(scroll, 0, 0.5f);
+        sim.input_text(editor, "edited");
+        sim.clock().advance(16);
+        check(sim.trace_json().find("stable_key") == std::string::npos);
+    }
+    check(calls == 0 && descriptors_built == 0 && demand == std::vector<bool>{false});
+    check(sim.hit_test(12, 11) == canvas);
+    check(!sim.click_by_role(Role::Heading, "Block"));
+
+    const auto tree = sim.accessibility_tree_json();
+    check(sim.assistive_tech_active() && calls == 1 && descriptors_built == 5000);
+    check(demand == std::vector<bool>{false, true});
+    check(tree.find("\"stable_key\":\"0\",\"role\":\"Heading\",\"name\":\"Block\",\"value\":\"edited\","
+                    "\"heading_level\":4,\"role_description\":\"Chapter\","
+                    "\"bounds\":{\"x\":12,\"y\":10,\"w\":20,\"h\":4}") != std::string::npos);
+    for (auto role : {"Paragraph", "Text", "ListItem", "Table", "Cell", "Image"}) {
+        check(tree.find(std::string("\"role\":\"") + role + '"') != std::string::npos);
+    }
+    check(tree.find("\"stable_key\":\"4999\"") == std::string::npos);
+    check(sim.hit_test(12, 11) == canvas);
+
+    sim.set_assistive_tech_active(false);
+    sim.scroll_node(scroll, 0, 4);
+    sim.input_text(editor, "final");
+    check(calls == 1 && descriptors_built == 5000 && scene->project(canvas).empty());
+    const auto next = sim.accessibility_tree_json();
+    check(next.find("\"stable_key\":\"0\"") == std::string::npos);
+    check(next.find("\"stable_key\":\"1\",\"role\":\"Paragraph\",\"name\":\"Block\",\"value\":\"final\"") !=
+          std::string::npos);
+    check(demand == std::vector<bool>{false, true, false, true});
+
+    sim.set_subtree_inactive(scroll, true);
+    (void)sim.commit();
+    check(sim.accessibility_tree_json().find("stable_key") == std::string::npos && calls == 2);
+    sim.remove_node(scroll);
+    (void)sim.commit();
+    check(!scene->contains(canvas));
+}
+
+void test_owned_virtual_accessibility_clipping() {
+    SimWindow sim({220, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    NodeSpec scroll_spec{.primitive = PrimitiveKind::Scroll};
+    scroll_spec.style.height = 45;
+    const auto scroll = sim.create_node(root, scroll_spec);
+    NodeSpec canvas_spec{.primitive = PrimitiveKind::Canvas};
+    canvas_spec.style.height = 200;
+    size_t calls = 0;
+    canvas_spec.virtual_accessibility = [&] {
+        ++calls;
+        return std::vector<VirtualAccessNode>{{.stable_key = "title", .role = Role::Heading,
+            .bounds_in_surface = {5, 24, 100, 30}}};
+    };
+    const auto canvas = sim.create_node(scroll, std::move(canvas_spec));
+    const OwnedMountBatch first(sim.commit());
+    sim.scroll_node(scroll, 0, 30);
+    const OwnedMountBatch second(sim.last_batch());
+    sim.scroll_node(scroll, 0, 60);
+    const auto latest = sim.last_batch().virtual_accessibility();
+    check(calls == 0 && !latest->active());
+
+    const auto original = first.view().virtual_accessibility();
+    const auto scrolled = second.view().virtual_accessibility();
+    original->set_active(true);
+    check(sim.assistive_tech_active() && scrolled->active() && latest->active());
+    check(latest->project(canvas).empty() && calls == 1);
+    const auto first_fragments = original->project(canvas);
+    check(first_fragments.size() == 1 && first_fragments.front().bounds == Rect{5, 24, 100, 21},
+          "the original batch must retain its clipping");
+    const auto second_fragments = scrolled->project(canvas);
+    check(second_fragments.size() == 1 && second_fragments.front().bounds == Rect{5, 0, 100, 24},
+          "the scrolled batch must retain its clipping");
+}
+
+void test_layout_commit_retries_after_snapshot_allocation_failure() {
+    LayoutPipeline layout({100, 80});
+    const auto surface = layout.create_node(kNoNode, {.primitive = PrimitiveKind::Canvas,
+        .virtual_accessibility = [] {
+            return std::vector<VirtualAccessNode>{{.stable_key = "content", .role = Role::Text,
+                .bounds_in_surface = {0, 0, 100, 20}}};
+        }});
+    const OwnedMountBatch original(layout.commit());
+    const auto scene = original.view().virtual_accessibility();
+    scene->set_active(true);
+
+    layout.resize({60, 80});
+    layout.set_name(surface, "Updated");
+    layout.create_node(surface, box(10, 10));
+    // The frame has reserved storage and no text shaping. The next allocation
+    // belongs to the snapshot needed for the resized surface.
+    fail_next_allocation = true;
+    bool failed = false;
+    try {
+        (void)layout.commit();
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    check(failed, "expected accessibility snapshot allocation to fail");
+    const auto last = layout.last_batch();
+    check(std::ranges::equal(last.bytes(), original.view().bytes()) && last.virtual_accessibility() == scene,
+          "a failed commit must preserve the previous mount batch and its snapshot");
+    const auto previous = scene->project(surface);
+    check(previous.size() == 1 && previous.front().bounds == Rect{0, 0, 100, 20});
+
+    const auto retry = layout.commit();
+    check(count_ops(retry, CreateNode) == 1 && count_ops(retry, SetBounds) == 2 &&
+          count_ops(retry, SetName) == 1, "retry must emit the pending tree, bounds and name changes");
+    const auto fragments = retry.virtual_accessibility()->project(surface);
+    check(fragments.size() == 1 && fragments.front().bounds == Rect{0, 0, 60, 20},
+          "retry must publish geometry for the resized surface");
+    check(layout.commit().size() == 0, "the next commit must have no pending changes");
+}
+
+void test_layout_commit_removes_provider_during_text_measurement() {
+    static std::function<void()> on_measure;
+    LayoutPipeline layout({100, 80}, 256, [](std::string_view, uint32_t, float, float) {
+        if (on_measure) std::exchange(on_measure, {})();
+        return ShapedText{20, 10, 1};
+    });
+    const auto provider = [] {
+        return std::vector<VirtualAccessNode>{{.stable_key = "content", .role = Role::Text,
+            .bounds_in_surface = {0, 0, 100, 20}}};
+    };
+    const auto root = layout.create_node(kNoNode, {.virtual_accessibility = provider});
+    auto surface_spec = box(100, 20);
+    surface_spec.primitive = PrimitiveKind::Canvas;
+    surface_spec.virtual_accessibility = provider;
+    const auto surface = layout.create_node(root, std::move(surface_spec));
+    const auto label = layout.create_node(root, text("Before"));
+    const auto original_scene = layout.commit().virtual_accessibility();
+    original_scene->set_active(true);
+    check(original_scene->contains(surface));
+
+    layout.resize({60, 80});
+    layout.set_text(label, "After");
+    layout.set_name(root, "Updated");
+    on_measure = [&] { layout.set_virtual_accessibility(surface, {}); };
+    const auto batch = layout.commit();
+    check(!on_measure, "expected text measurement to remove the provider during commit");
+    check(count_ops(batch, SetBounds) > 0 && count_ops(batch, SetText) == 1 && count_ops(batch, SetName) == 1);
+    const auto scene = batch.virtual_accessibility();
+    check(layout.last_batch().bytes().data() == batch.bytes().data() &&
+          layout.last_batch().virtual_accessibility() == scene);
+    check(!original_scene->contains(surface) && scene->surfaces() == std::vector<NodeId>{root});
+    const auto previous = original_scene->project(root);
+    const auto current = scene->project(root);
+    check(previous.size() == 1 && previous.front().bounds == Rect{0, 0, 100, 20});
+    check(current.size() == 1 && current.front().bounds == Rect{0, 0, 60, 20});
+
+    layout.set_virtual_accessibility(surface, provider);
+    check(!scene->contains(surface), "the committed frame must exclude the detached surface");
+    const auto next = layout.commit();
+    check(next.size() == 0 && next.virtual_accessibility()->contains(surface));
+}
+
+void test_owned_virtual_accessibility_lifetime() {
+    std::shared_ptr<VirtualAccessibilityScene> scene;
+    {
+        LayoutPipeline layout({120, 80});
+        std::binary_semaphore entered{0}, proceed{0};
+        const auto surface = layout.create_node(kNoNode, {.primitive = PrimitiveKind::Canvas,
+            .virtual_accessibility = [&] {
+                check(scene->active() && !scene->empty());
+                entered.release();
+                check(proceed.try_acquire_for(std::chrono::seconds(5)), "provider did not resume");
+                return std::vector<VirtualAccessNode>{{.stable_key = "retired", .role = Role::Text,
+                    .label = "Old content", .bounds_in_surface = {0, 0, 10, 10}}};
+            }});
+        const OwnedMountBatch batch(layout.commit());
+        scene = batch.view().virtual_accessibility();
+        std::vector<ProjectedAccessNode> fragments;
+        std::jthread host([&] {
+            scene->set_active(true);
+            fragments = scene->project(surface);
+        });
+        check(entered.try_acquire_for(std::chrono::seconds(5)), "host did not inspect the surface");
+        layout.remove_node(surface);
+        (void)layout.commit();
+        proceed.release();
+        host.join();
+        check(fragments.empty() && !scene->contains(surface));
+    }
+    scene->set_active(true);
+    check(!scene->active() && scene->empty());
+}
+
+void test_agent_virtual_accessibility() {
+    AgentLifecycleFixture fixture;
+    fixture.attach();
+    auto& sim = fixture.sim;
+    const auto view = sim.create_node(kNoNode, {.role = Role::Group});
+    size_t calls = 0;
+    sim.set_virtual_accessibility(view, [&] {
+        ++calls;
+        return std::vector<VirtualAccessNode>{{.stable_key = "picture", .role = Role::Image,
+            .label = "Cover", .bounds_in_surface = {0, 0, 32, 16}}};
+    });
+    (void)sim.commit();
+    (void)sim.agent().snapshot();
+    check(calls == 0 && !sim.assistive_tech_active());
+    check(sim.agent().accessibility_tree_json().find("\"stable_key\":\"picture\"") != std::string::npos);
+    check(calls == 1 && sim.assistive_tech_active());
+}
+
+void test_hir_virtual_accessibility() {
+    ViewNode surface{.structural_slot_id = 1, .primitive = PrimitiveKind::Canvas};
+    surface.props = {
+        {PropertyId::Width, DIRTY_LAYOUT, f32(80)},
+        {PropertyId::Height, DIRTY_LAYOUT, f32(30)},
+        {PropertyId::AccessibilityRole, DIRTY_TREE, {EnumTag32, uint8_t(Role::Heading), {}}},
+        {PropertyId::HeadingLevel, DIRTY_TREE, {U32, 3, {}}},
+        {PropertyId::RoleDescription, DIRTY_TREE, word("Panel")},
+        {PropertyId::VirtualAccessibility, DIRTY_TREE, {Bool, 1, {}}},
+    };
+    ViewHirUnit hir;
+    hir.templates = {{0, {surface}}};
+    SimWindow sim({160, 80});
+    sim.mount_view_hir(hir, {.accessibility = [](HirLocation at) -> Accessibility {
+        check(at.structural_slot_id == 1);
+        return {.name = "Result", .virtual_accessibility = [] {
+            return std::vector<VirtualAccessNode>{{.stable_key = "result", .role = Role::Paragraph,
+                .label = "Pending", .bounds_in_surface = {1, 1, 40, 20}}};
+        }};
+    }});
+    const auto tree = sim.accessibility_tree_json();
+    check(tree.find("\"role\":\"Heading\",\"name\":\"Result\",\"heading_level\":3,\"role_description\":\"Panel\"") !=
+          std::string::npos);
+    check(tree.find("\"stable_key\":\"result\",\"role\":\"Paragraph\"") != std::string::npos);
 }
 
 void test_dirty_tiers() {
@@ -2597,6 +2899,14 @@ int main(int argc, char** argv) {
         check(argc == 1, "usage: kovar_ui_sim_pipeline_tests [--case-results <file>]");
 
     test_mount_abi();
+    test_accessibility_metadata();
+    test_virtual_accessibility();
+    test_owned_virtual_accessibility_clipping();
+    test_layout_commit_retries_after_snapshot_allocation_failure();
+    test_layout_commit_removes_provider_during_text_measurement();
+    test_owned_virtual_accessibility_lifetime();
+    test_agent_virtual_accessibility();
+    test_hir_virtual_accessibility();
     test_dirty_tiers();
     test_flex_layout();
     test_stack_flex_minimums();

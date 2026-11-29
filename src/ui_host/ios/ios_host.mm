@@ -107,6 +107,7 @@ void configure_accessibility(UIView* view, Role role, NSString* label) {
     view.isAccessibilityElement = YES;
     switch (role) {
     case Role::Heading: view.accessibilityTraits |= UIAccessibilityTraitHeader; break;
+    case Role::Paragraph:
     case Role::Text: view.accessibilityTraits |= UIAccessibilityTraitStaticText; break;
     case Role::Button:
     case Role::Option: view.accessibilityTraits |= UIAccessibilityTraitButton; break;
@@ -146,6 +147,7 @@ struct Node {
     std::vector<NodeId> children;
     PrimitiveKind kind = PrimitiveKind::View;
     Role role = Role::None;
+    ui::AccessibilityMetadata accessibility;
     std::string name;
     NSString* text = @"";
     ui::Rect bounds{};
@@ -375,6 +377,7 @@ struct IosNativeHost::State {
         Node node;
         node.kind = static_cast<PrimitiveKind>(create.primitive);
         node.role = static_cast<Role>(create.role);
+        node.accessibility = ui::mount_accessibility(batch, create);
         node.parent = create.placement.parent;
         auto& parent = get(node.parent);
         (void)apple_common::accessibility_role(node.role);
@@ -880,7 +883,7 @@ std::string IosNativeHost::accessibility_tree_json() const {
         const auto& node = state_->nodes.at(id);
         const auto [x, y, w, h] = node.bounds;
         return apple_common::AccessibilityNode{
-            std::string(apple_common::accessibility_role(node.role)), node.name, {x, y, w, h}, node.children,
+            std::string(apple_common::accessibility_role(node.role)), node.name, {x, y, w, h}, node.children, node.accessibility,
         };
     });
 }

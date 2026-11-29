@@ -94,6 +94,8 @@ struct AgentHost {
     // Run the final guard check and controller entry on the controller or UI
     // thread and return when entry returns. Run inline if omitted.
     std::function<void(const std::function<void()>&)> dispatch_to_ui;
+    // Trusted in-process inspection of the rendered accessibility tree.
+    std::function<std::string()> inspect_accessibility;
 };
 
 struct AgentState {
@@ -220,6 +222,7 @@ public:
                        std::optional<view_backend::Literal> value, ChangeMeta change);
     void record_removal(AgentHandle item, AgentHandle collection, ChangeMeta change);
 
+    [[nodiscard]] std::string accessibility_tree_json() const;
     [[nodiscard]] std::string snapshot();
     [[nodiscard]] std::string query(const AgentQuery& request, std::stop_token cancel = {});
     [[nodiscard]] std::string query(std::string_view request, std::stop_token cancel = {});

@@ -1610,6 +1610,16 @@ void AgentBridge::record_removal(AgentHandle item, AgentHandle collection, Chang
                   Literal{CodecId::Bool, 0, {}}, change, owner);
 }
 
+std::string AgentBridge::accessibility_tree_json() const {
+    const auto inspect = impl_->host.inspect_accessibility;
+    if (!inspect) return "null";
+    const auto dispatch = impl_->host.dispatch_to_ui;
+    if (!dispatch) return inspect();
+    std::string result;
+    dispatch([&] { result = inspect(); });
+    return result;
+}
+
 std::string AgentBridge::snapshot() {
     const Impl::Turn turn(*impl_);
     std::vector<std::pair<NodePtr, AgentState>> entries;

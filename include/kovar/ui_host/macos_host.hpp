@@ -238,6 +238,8 @@ public:
     void set_host(MacOsNativeHost* host) noexcept;
     void set_options(MacOsAgentOptions options);
 
+    [[nodiscard]] std::string accessibility_tree_json() const;
+
     // Wire-shaped JSON matching contracts/agent_bridge_protocol.md.
     [[nodiscard]] std::string snapshot();
     [[nodiscard]] std::string query(std::string_view request);

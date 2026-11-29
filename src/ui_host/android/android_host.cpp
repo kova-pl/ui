@@ -67,7 +67,7 @@ void encode(Frame& frame, ui::MountBatch batch, KovarMountOp op) {
     case ui::MountOpcode::CreateNode: {
         const auto& create = op.payload.create;
         if (create.primitive > uint8_t(ui::PrimitiveKind::Overlay) ||
-            create.role > uint8_t(ui::Role::Status))
+            !ui::valid_role(static_cast<ui::Role>(create.role)))
             throw std::invalid_argument("invalid Android node kind");
         frame.command(Create, op.node_id);
         frame.put(create.placement);

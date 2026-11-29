@@ -129,6 +129,10 @@ void Gtk4AgentBridge::set_options(Gtk4AgentOptions options) {
     impl_->options = std::move(options);
 }
 
+std::string Gtk4AgentBridge::accessibility_tree_json() const {
+    return impl_->host ? impl_->host->accessibility_tree_json() : "null";
+}
+
 std::string Gtk4AgentBridge::snapshot() { return impl_->bridge->snapshot(); }
 std::string Gtk4AgentBridge::query(std::string_view request, std::stop_token cancel) {
     return impl_->bridge->query(request, cancel);

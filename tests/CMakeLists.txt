@@ -139,6 +139,8 @@ kovar_ui_test(kovar_ui_host_gpui_tests test_ui_host_gpui.cpp kovar_ui_host_gpui)
 set_tests_properties(kovar_ui_host_gpui_tests PROPERTIES TIMEOUT 20)
 
 kovar_ui_test(kovar_ui_host_gtk4_tests test_ui_host_gtk4.cpp kovar_ui_host_gtk4)
+add_test(NAME kovar_ui_host_gtk4_virtual_accessibility
+    COMMAND kovar_ui_host_gtk4_tests --virtual-accessibility)
 if(KOVAR_UI_ENABLE_GTK4 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(X11 QUIET)
     if(X11_FOUND)

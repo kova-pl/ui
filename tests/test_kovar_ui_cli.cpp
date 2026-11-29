@@ -744,6 +744,7 @@ void test_ssr_events(const fs::path& tool, const fs::path& fixture) {
                               "--emit-view-hir=" + hir.string()}), 0);
     const auto unit = kovar::view_backend::parse_view_hir_json(read_file(hir));
     const auto html = read_file(web / "index.html");
+    require(fs::is_regular_file(web / "kovar-ui-a11y.mjs"), "accessibility module missing from Web output");
     const auto& bindings = unit.templates.at(0).nodes.at(0).event_bindings;
     require(bindings.size() == 2, "expected both lowered events");
     for (const auto& [id, callback] : bindings) {

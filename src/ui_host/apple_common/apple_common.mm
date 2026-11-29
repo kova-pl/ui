@@ -1,4 +1,8 @@
 #include "kovar/ui_host/apple_common.hpp"
+#include "kovar/ui/accessibility_json.hpp"
+
+#include <locale>
+#include <sstream>
 
 #import <ImageIO/ImageIO.h>
 
@@ -155,6 +159,7 @@ std::string_view accessibility_role(Role role) {
     case Role::Group:
     case Role::Dialog: return "AXGroup";
     case Role::Heading: return "AXHeading";
+    case Role::Paragraph:
     case Role::Text:
     case Role::Status: return "AXStaticText";
     case Role::Button: return "AXButton";
@@ -220,11 +225,28 @@ std::string accessibility_tree_json(
             out += "{\"node_id\":" + std::to_string(id);
             out += ",\"role\":" + json_quote(node.role);
             out += ",\"label\":" + json_quote(node.label);
+            if (node.metadata.heading_level) {
+                out += ",\"heading_level\":" + std::to_string(*node.metadata.heading_level);
+            }
+            if (!node.metadata.role_description.empty()) {
+                out += ",\"role_description\":" + json_quote(node.metadata.role_description);
+            }
             out += ",\"bounds\":{\"x\":" + std::to_string(x);
             out += ",\"y\":" + std::to_string(y);
             out += ",\"w\":" + std::to_string(w);
             out += ",\"h\":" + std::to_string(h) + "},\"children\":[";
             self(node.children, self);
+            if (!node.fragments.empty()) {
+                std::ostringstream fragments;
+                fragments.imbue(std::locale::classic());
+                bool comma = !node.children.empty();
+                for (const auto& fragment : node.fragments) {
+                    if (comma) fragments << ',';
+                    ui::write_virtual_accessibility(fragments, fragment);
+                    comma = true;
+                }
+                out += fragments.str();
+            }
             out += "]}";
         }
     };

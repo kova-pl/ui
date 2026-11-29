@@ -64,8 +64,9 @@ typedef struct KovarMountCreate {
     uint8_t primitive;
     uint8_t role;
     uint8_t boundary_flags;
-    uint8_t reserved;
+    uint8_t heading_level; /* Zero is absent. */
     KovarMountString name;
+    KovarMountString role_description;
 } KovarMountCreate;
 
 typedef struct KovarMountComposite {
@@ -119,11 +120,13 @@ typedef struct KovarMountOp {
 
 #ifdef __cplusplus
 #include "kovar/ui/prepared_text.hpp"
+#include "kovar/ui/accessibility_role.hpp"
 
 #include <bit>
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <memory_resource>
 #include <span>
 #include <stdexcept>
@@ -135,6 +138,9 @@ namespace kovar::ui {
 using NodeId = uint32_t;
 inline constexpr NodeId kNoNode = 0;
 using Rect = KovarUiRect;
+using Composite = KovarMountComposite;
+
+class VirtualAccessibilityScene;
 
 enum class MountOpcode : uint8_t {
     CreateNode = KOVAR_MOUNT_CREATE_NODE, RemoveNode = KOVAR_MOUNT_REMOVE_NODE,
@@ -147,6 +153,7 @@ enum class MountOpcode : uint8_t {
 static_assert(std::endian::native == std::endian::little);
 static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 static_assert(sizeof(KovarMountBatchHeader) == 16);
+static_assert(offsetof(KovarMountCreate, name) == 16 && sizeof(KovarMountCreate) == 32);
 static_assert(sizeof(KovarMountOp) == 44 && offsetof(KovarMountOp, payload) == 8);
 
 // A borrowed view of a sealed message. The bytes can be copied as a single
@@ -155,8 +162,9 @@ class MountBatch {
 public:
     MountBatch() = default;
     explicit MountBatch(std::span<const std::byte> bytes,
-                        std::span<const PreparedTextHandle> prepared = {})
-        : bytes_(bytes), prepared_(prepared) {
+                        std::span<const PreparedTextHandle> prepared = {},
+                        std::shared_ptr<VirtualAccessibilityScene> accessibility = {})
+        : bytes_(bytes), prepared_(prepared), accessibility_(std::move(accessibility)) {
         const auto h = header();
         if (h.magic != KOVAR_MOUNT_MAGIC || h.version != KOVAR_MOUNT_VERSION ||
             h.reserved != 0 || h.byte_size != bytes_.size() ||
@@ -175,6 +183,9 @@ public:
     [[nodiscard]] std::span<const std::byte> bytes() const noexcept { return bytes_; }
     [[nodiscard]] uint32_t size() const noexcept { return op_count_; }
     [[nodiscard]] std::span<const PreparedTextHandle> prepared_texts() const noexcept { return prepared_; }
+    [[nodiscard]] const std::shared_ptr<VirtualAccessibilityScene>& virtual_accessibility() const noexcept {
+        return accessibility_;
+    }
     [[nodiscard]] PreparedTextHandle prepared_text(const KovarMountText& text) const noexcept {
         return text.prepared_index > 0 && text.prepared_index <= prepared_.size()
             ? prepared_[text.prepared_index - 1] : PreparedTextHandle{};
@@ -201,23 +212,35 @@ public:
 private:
     std::span<const std::byte> bytes_;
     std::span<const PreparedTextHandle> prepared_;
+    std::shared_ptr<VirtualAccessibilityScene> accessibility_;
     uint32_t op_count_ = 0;
 };
 
-// Copy a sealed frame across threads while retaining its immutable render data.
+[[nodiscard]] inline AccessibilityMetadata mount_accessibility(const MountBatch& batch,
+                                                               const KovarMountCreate& create) {
+    const auto level = create.heading_level
+        ? std::optional<uint8_t>{create.heading_level} : std::nullopt;
+    validate_accessibility(static_cast<Role>(create.role), level);
+    return {level, std::string(batch.string(create.role_description))};
+}
+
+// Copy a sealed frame across threads while retaining its immutable render data
+// and committed virtual accessibility geometry.
 class OwnedMountBatch {
 public:
     explicit OwnedMountBatch(const MountBatch& batch)
         : bytes_(batch.bytes().begin(), batch.bytes().end()),
-          prepared_(batch.prepared_texts().begin(), batch.prepared_texts().end()) {}
+          prepared_(batch.prepared_texts().begin(), batch.prepared_texts().end()),
+          accessibility_(batch.virtual_accessibility()) {}
 
     [[nodiscard]] MountBatch view() const {
-        return bytes_.empty() ? MountBatch{} : MountBatch{bytes_, prepared_};
+        return bytes_.empty() ? MountBatch{} : MountBatch{bytes_, prepared_, accessibility_};
     }
 
 private:
     std::vector<std::byte> bytes_;
     std::vector<PreparedTextHandle> prepared_;
+    std::shared_ptr<VirtualAccessibilityScene> accessibility_;
 };
 
 // Ops bump from the front and strings from the back. Sealing makes the two

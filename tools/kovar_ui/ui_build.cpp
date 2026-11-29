@@ -262,6 +262,8 @@ void emit_web(const LowerResult& lowered, const fs::path& output, const fs::path
         "<!doctype html><html><head><meta charset=\"utf-8\">"
         "<link rel=\"stylesheet\" href=\"app.css\">" + shader_script + "</head><body>" + html + "</body></html>\n");
     fs::copy_file(loader, output / loader.filename(), fs::copy_options::overwrite_existing);
+    const auto accessibility = loader_path("kovar-ui-a11y.mjs");
+    fs::copy_file(accessibility, output / accessibility.filename(), fs::copy_options::overwrite_existing);
 }
 
 } // namespace

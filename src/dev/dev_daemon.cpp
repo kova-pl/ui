@@ -1152,7 +1152,7 @@ struct DevPreviewServer::Impl {
 #endif
     std::shared_ptr<DevPatchEngine::Impl> engine;
     DevPreviewOptions options;
-    std::string resume_module;
+    std::string resume_module, accessibility_module;
     std::string shader_module;
     Socket listener;
     std::atomic<bool> stopping = false;
@@ -1219,6 +1219,10 @@ struct DevPreviewServer::Impl {
         }
         if (path == "/kovar-ui-resume.mjs" && query.empty()) {
             respond(socket, "200 OK", "text/javascript; charset=utf-8", resume_module, stopping);
+            return;
+        }
+        if (path == "/kovar-ui-a11y.mjs" && query.empty() && !accessibility_module.empty()) {
+            respond(socket, "200 OK", "text/javascript; charset=utf-8", accessibility_module, stopping);
             return;
         }
         if (path == "/kovar-ui-shader.mjs" && query.empty()) {
@@ -1323,6 +1327,9 @@ uint16_t DevPreviewServer::start(uint16_t port) {
     auto& server = *impl_;
     if (server.listener) throw std::logic_error("dev preview is already running");
     server.resume_module = read_file(server.options.resume_module, fs::file_size(server.options.resume_module));
+    const auto accessibility = server.options.resume_module.parent_path() / "kovar-ui-a11y.mjs";
+    if (fs::is_regular_file(accessibility))
+        server.accessibility_module = read_file(accessibility, fs::file_size(accessibility));
     server.shader_module = read_file(server.options.shader_module, fs::file_size(server.options.shader_module));
     Socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (!listener || !set_nonblocking(listener.get())) throw_socket_error("open preview socket");

@@ -1,3 +1,4 @@
+#include "kovar/ui/accessibility_role.hpp"
 #include "kovar/view_backend/html_emitter.hpp"
 
 #include "kovar/common/sha256.hpp"
@@ -157,6 +158,25 @@ std::string_view class_for(std::string_view css, std::string_view declaration) {
     check(token.starts_with(".k_") && token.ends_with('{') &&
           token.find_first_not_of("0123456789abcdef", 3) == 11, "expected eight-digit CSS class hash");
     return token.substr(1, 10);
+}
+
+void test_accessibility_metadata() {
+    using kovar::ui::Role;
+    ViewHirUnit hir;
+    auto heading = node(1, PrimitiveKind::Text);
+    heading.props = {prop(AccessibilityRole, literal(EnumTag32, static_cast<uint8_t>(Role::Heading))),
+                     prop(HeadingLevel, literal(U32, 6)),
+                     prop(RoleDescription, literal("Section \"title\"")),
+                     prop(Text, literal("Introduction"))};
+    auto canvas = node(2, PrimitiveKind::Canvas);
+    canvas.props = {prop(VirtualAccessibility, literal(Bool, 1))};
+    hir.templates = {{0, {heading, canvas}}};
+    const auto html = render(compile_view_hir_to_ssr(hir));
+    check(html.find("role=\"heading\" aria-level=\"6\" aria-roledescription=\"Section &quot;title&quot;\"") !=
+          html.npos);
+    check(html.find("data-kovar-node=\"2\" data-kovar-virtual-accessibility") != html.npos);
+    hir.templates.front().nodes.front().props[1].value.bits = 7;
+    rejects([&] { (void)compile_view_hir_to_ssr(hir); });
 }
 
 void test_static_css_and_ssg() {
@@ -801,6 +821,7 @@ int main(int argc, char** argv) {
         test_resumability(true);
         return 0;
     }
+    test_accessibility_metadata();
     test_static_css_and_ssg();
     test_atomic_class_collision();
     test_xss();
