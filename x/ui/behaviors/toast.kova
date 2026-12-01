@@ -1,0 +1,330 @@
+//! Bounded, non-focus-stealing toast notification queue driven by UiClock.
+
+package x.ui.behaviors.toast
+
+import std.collections.{Vec}
+import x.ui.clock.{TimerHandle, UiClock}
+import x.ui.controller.{ChangeMeta}
+import x.ui.behaviors.focus.{DualFocusChannel}
+
+pub enum ToastSeverity {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl ToastSeverity {
+    @pure @no_alloc @no_suspend
+    pub fn default_duration_ms(self) -> u64 {
+        return match self {
+            .Info | .Success => 4000 as u64,
+            .Warning => 6000 as u64,
+            .Error => 0 as u64,
+        }
+    }
+}
+
+pub struct ToastSpec[T] {
+    pub payload: T,
+    pub severity: ToastSeverity = ToastSeverity.Info,
+    pub dedupe_key: String = "",
+    // None uses severity.default_duration_ms(); Some(0) keeps the toast sticky.
+    pub duration_ms: Option[u64] = None,
+}
+
+pub struct ToastView[T] {
+    pub id: u64,
+    pub severity: ToastSeverity,
+    pub dedupe_key: String,
+    pub payload: T,
+    pub remaining_ms: u64,
+    pub sticky: bool,
+}
+
+struct ToastRecord[T] {
+    id: u64,
+    severity: ToastSeverity,
+    dedupe_key: String,
+    payload: T,
+    remaining_ms: u64,
+    started_at_ms: u64,
+    sticky: bool,
+    timer: Option[TimerHandle] = None,
+}
+
+struct ToastQueueState {
+    next_id: u64 = 1,
+    paused: bool = false,
+    paused_at_ms: u64 = 0,
+    expired_count: u64 = 0,
+}
+
+pub struct ToastQueue[T] {
+    pub max_visible: i64 = 3,
+    pub max_queued: i64 = 32,
+    state: Vec[ToastQueueState],
+    visible: Vec[ToastRecord[T]],
+    waiting: Vec[ToastRecord[T]],
+}
+
+impl[T] ToastQueue[T] {
+    pub fn create(max_visible: i64, max_queued: i64) -> ToastQueue[T] {
+        let vis_cap = if max_visible > 0 { max_visible } else { 1 }
+        let queue_cap = if max_queued >= 0 { max_queued } else { 0 }
+        let state = Vec[ToastQueueState].with_capacity(1)
+        state.push(ToastQueueState {})
+        return ToastQueue[T] {
+            max_visible: vis_cap,
+            max_queued: queue_cap,
+            state: state,
+            visible: Vec[ToastRecord[T]].with_capacity(vis_cap),
+            waiting: Vec[ToastRecord[T]].create(),
+        }
+    }
+
+    pub fn visible_count(self) -> i64 { return self.visible.len() }
+
+    pub fn queued_count(self) -> i64 { return self.waiting.len() }
+
+    pub fn is_paused(self) -> bool { return self.state.index_get(0).paused }
+
+    pub fn expired_count(self) -> u64 { return self.state.index_get(0).expired_count }
+
+    pub fn visible_at(self, index: i64) -> Option[ToastView[T]] {
+        if index < 0 || index >= self.visible.len() { return None }
+        let rec = self.visible.index_get(index)
+        return Some(ToastView[T] {
+            id: rec.id,
+            severity: rec.severity,
+            dedupe_key: rec.dedupe_key,
+            payload: rec.payload,
+            remaining_ms: rec.remaining_ms,
+            sticky: rec.sticky,
+        })
+    }
+
+    fn find_by_dedupe(records: Vec[ToastRecord[T]], key: String) -> i64 {
+        if key.len == 0 { return -1 }
+        let mut i = 0
+        while i < records.len() {
+            if records.index_get(i).dedupe_key == key { return i }
+            i += 1
+        }
+        return -1
+    }
+
+    fn find_by_id(records: Vec[ToastRecord[T]], id: u64) -> i64 {
+        let mut i = 0
+        while i < records.len() {
+            if records.index_get(i).id == id { return i }
+            i += 1
+        }
+        return -1
+    }
+
+    @no_suspend
+    fn arm_record[C: UiClock](self, clock: C, index: i64) -> void {
+        let state = self.state.index_get(0)
+        let mut rec = self.visible.index_get(index)
+        if let Some(old_timer) = rec.timer {
+            clock.cancel(old_timer)
+            rec.timer = None
+        }
+        if state.paused || rec.sticky || rec.remaining_ms == 0 {
+            let _ = self.visible.set(index, rec)
+            return
+        }
+        let toast_id = rec.id
+        let delay = rec.remaining_ms
+        rec.started_at_ms = clock.now_ms()
+        rec.timer = Some(clock.schedule(delay, || {
+            self.expire_on_timer(clock, toast_id)
+        }))
+        let _ = self.visible.set(index, rec)
+    }
+
+    @no_suspend
+    fn promote_waiting[C: UiClock](self, clock: C) -> void {
+        while self.visible.len() < self.max_visible && !self.waiting.is_empty() {
+            let next = self.waiting.remove(0) orelse { return }
+            let idx = self.visible.len()
+            self.visible.push(next)
+            self.arm_record(clock, idx)
+        }
+    }
+
+    @no_suspend
+    fn expire_on_timer[C: UiClock](self, clock: C, toast_id: u64) -> void {
+        let idx = ToastQueue[T].find_by_id(self.visible, toast_id)
+        if idx < 0 { return }
+        let _ = self.visible.remove(idx)
+        let mut st = self.state.index_get(0)
+        st.expired_count += 1
+        let _ = self.state.set(0, st)
+        self.promote_waiting(clock)
+    }
+
+    // Enqueue or deduplicate a toast without touching DualFocusChannel.
+    pub fn push[C: UiClock](self, clock: C, spec: ToastSpec[T]) -> Option[u64] {
+        let duration = spec.duration_ms orelse spec.severity.default_duration_ms()
+        let sticky = duration == 0
+        if spec.dedupe_key.len > 0 {
+            let vis_idx = ToastQueue[T].find_by_dedupe(self.visible, spec.dedupe_key)
+            if vis_idx >= 0 {
+                let mut existing = self.visible.index_get(vis_idx)
+                existing.payload = spec.payload
+                existing.severity = spec.severity
+                existing.remaining_ms = duration
+                existing.sticky = sticky
+                let _ = self.visible.set(vis_idx, existing)
+                self.arm_record(clock, vis_idx)
+                return Some(existing.id)
+            }
+            let wait_idx = ToastQueue[T].find_by_dedupe(self.waiting, spec.dedupe_key)
+            if wait_idx >= 0 {
+                let mut queued = self.waiting.index_get(wait_idx)
+                queued.payload = spec.payload
+                queued.severity = spec.severity
+                queued.remaining_ms = duration
+                queued.sticky = sticky
+                let _ = self.waiting.set(wait_idx, queued)
+                return Some(queued.id)
+            }
+        }
+
+        if self.visible.len() >= self.max_visible && self.waiting.len() >= self.max_queued {
+            return None
+        }
+        let mut st = self.state.index_get(0)
+        let id = st.next_id
+        st.next_id += 1
+        let _ = self.state.set(0, st)
+
+        let record = ToastRecord[T] {
+            id: id,
+            severity: spec.severity,
+            dedupe_key: spec.dedupe_key,
+            payload: spec.payload,
+            remaining_ms: duration,
+            started_at_ms: clock.now_ms(),
+            sticky: sticky,
+        }
+        if self.visible.len() < self.max_visible {
+            let idx = self.visible.len()
+            self.visible.push(record)
+            self.arm_record(clock, idx)
+        } else {
+            self.waiting.push(record)
+        }
+        return Some(id)
+    }
+
+    pub fn pause[C: UiClock](self, clock: C) -> bool {
+        let mut st = self.state.index_get(0)
+        if st.paused { return false }
+        let now = clock.now_ms()
+        st.paused = true
+        st.paused_at_ms = now
+        let _ = self.state.set(0, st)
+        let mut i = 0
+        while i < self.visible.len() {
+            let mut rec = self.visible.index_get(i)
+            if let Some(handle) = rec.timer {
+                clock.cancel(handle)
+                rec.timer = None
+            }
+            if !rec.sticky {
+                let elapsed = if now > rec.started_at_ms { now - rec.started_at_ms } else { 0 as u64 }
+                rec.remaining_ms = if rec.remaining_ms > elapsed {
+                    rec.remaining_ms - elapsed
+                } else {
+                    1 as u64
+                }
+            }
+            let _ = self.visible.set(i, rec)
+            i += 1
+        }
+        return true
+    }
+
+    pub fn resume[C: UiClock](self, clock: C) -> bool {
+        let mut st = self.state.index_get(0)
+        if !st.paused { return false }
+        st.paused = false
+        let _ = self.state.set(0, st)
+        let mut i = 0
+        while i < self.visible.len() {
+            self.arm_record(clock, i)
+            i += 1
+        }
+        return true
+    }
+
+    // Synchronize hover or keyboard focus inside the toast region without
+    // stealing human focus or interrupting IME composition.
+    pub fn sync_region_interaction[C: UiClock](
+        self,
+        clock: C,
+        pointer_hovered: bool,
+        region_node_id: i64,
+        focus: DualFocusChannel,
+    ) -> void {
+        let human_inside = match focus.human().target {
+            Some(target) => target == region_node_id && region_node_id >= 0,
+            None => false,
+        }
+        if pointer_hovered || human_inside {
+            let _ = self.pause(clock)
+        } else {
+            let _ = self.resume(clock)
+        }
+    }
+
+    pub fn dismiss[C: UiClock](
+        self,
+        clock: C,
+        toast_id: u64,
+        change: ChangeMeta,
+        focus: DualFocusChannel,
+    ) -> bool {
+        if !change.committed { return false }
+        if let .EscapeKey = change.reason {
+            if focus.human().composing { return false }
+        }
+        let vis_idx = ToastQueue[T].find_by_id(self.visible, toast_id)
+        if vis_idx >= 0 {
+            let removed = self.visible.remove(vis_idx) orelse { return false }
+            if let Some(handle) = removed.timer {
+                clock.cancel(handle)
+            }
+            self.promote_waiting(clock)
+            return true
+        }
+        let wait_idx = ToastQueue[T].find_by_id(self.waiting, toast_id)
+        if wait_idx >= 0 {
+            let _ = self.waiting.remove(wait_idx)
+            return true
+        }
+        return false
+    }
+
+    pub fn clear[C: UiClock](self, clock: C) -> void {
+        while let Some(rec) = self.visible.pop() {
+            if let Some(handle) = rec.timer {
+                clock.cancel(handle)
+            }
+        }
+        self.waiting.clear()
+    }
+
+    pub fn destroy[C: UiClock](self, clock: C) -> void {
+        self.clear(clock)
+        let visible = self.visible
+        let waiting = self.waiting
+        let state = self.state
+        visible.destroy()
+        waiting.destroy()
+        state.destroy()
+    }
+}
