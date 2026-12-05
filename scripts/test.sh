@@ -2,9 +2,15 @@
 set -eu
 
 repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-if [ -z "${KOVAR_BIN:-}" ]; then
-    KOVAR_BIN=$(command -v kovar || true)
-    KOVAR_BIN=${KOVAR_BIN:-/Users/jihuayu/code/kovar/build/kovar}
+KOVAR_BIN=${KOVAR_BIN:-${KEEL_BIN:-}}
+if [ -z "$KOVAR_BIN" ] && [ -x "$repo_dir/../keel/build/keelc" ]; then
+    KOVAR_BIN="$repo_dir/../keel/build/keelc"
+fi
+if [ -z "$KOVAR_BIN" ] && [ -x "$repo_dir/../kovar/build/kovar" ]; then
+    KOVAR_BIN="$repo_dir/../kovar/build/kovar"
+fi
+if [ -z "$KOVAR_BIN" ]; then
+    KOVAR_BIN=$(command -v kovar || command -v keelc || true)
 fi
 if ! compiler=$(command -v "$KOVAR_BIN"); then
     printf 'Cannot find kovar at %s. Set KOVAR_BIN to the compiler executable.\n' "$KOVAR_BIN" >&2

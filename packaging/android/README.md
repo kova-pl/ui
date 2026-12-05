@@ -4,7 +4,7 @@ From the repository root, with JDK 17, Android SDK 36, CMake 3.22.1, and
 Gradle 8.13 or later installed:
 
 ```sh
-export ANDROID_HOME=/Users/jihuayu/Library/Android/sdk
+export ANDROID_HOME="$HOME/Library/Android/sdk"
 /opt/homebrew/bin/gradle -p packaging/android :assembleRelease
 /opt/homebrew/bin/gradle -p packaging/android :assembleRelease -PkovarNdkVersion=28.2.13676358
 ```
