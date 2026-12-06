@@ -19,6 +19,7 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "research" / "ui_dev_loop" / "uir01_edit_to_image"))
 
 from linux_gtk3_fast_capture_ab import run_ab_benchmark  # noqa: E402
+from linux_gtk3_100x_full_pipeline_bench import run_100x_full_pipeline_benchmark  # noqa: E402
 from tools.ui_cdp_server.capture_adapter import CaptureFrameBuffer, NativeCaptureAdapter  # noqa: E402
 from tools.ui_cdp_server.cdp_server import NativeCdpServer  # noqa: E402
 from tools.ui_cdp_server.screencast_adapter import NativeScreencastAdapter  # noqa: E402
@@ -135,12 +136,27 @@ def run_tests() -> None:
         ws.close()
         srv.close()
 
+    # 3. Full-Pipeline >100x Micro-Tile + SHM Zero-Copy Benchmark & Stress Suites
+    fp_out = REPO_ROOT / "research" / "ui_dev_loop" / "uir01_edit_to_image" / "baselines" / "linux_gtk3_100x_full_pipeline.json"
+    fp = run_100x_full_pipeline_benchmark(out_path=fp_out)
+    s = fp["summary"]
+    st_suites = fp["production_stress_suites"]
+    assert s["arm_c_ok"] == 24 and s["arm_d_ok"] == 24
+    assert s["speedup_shm_zero_copy_d_vs_a_x"] >= 100.0, f"expected >=100x p50 speedup, got {s}"
+    assert s["speedup_shm_zero_copy_d_p95_vs_a_x"] >= 80.0, f"expected >=80x p95 speedup, got {s}"
+    assert st_suites["diagonal_l_shape_sparse_update"]["pixel_waste_reduction_x"] >= 10.0
+    assert st_suites["desktop_1080p_production_update"]["speedup_1080p_x"] >= 200.0
+    assert st_suites["dirty_composite_scroll_blit"]["pixel_reduction_pct"] >= 90.0
+    assert st_suites["content_hash_tile_memoization"]["dirty_pixels_rasterized"] == 0
+    checks += 7
+
     print(
         json.dumps(
             {
                 "status": "ok",
                 "checks": checks,
                 "linux_gtk3_ab": cmp,
+                "full_pipeline_100x": s,
             },
             indent=2,
         )
