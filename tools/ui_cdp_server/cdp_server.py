@@ -98,6 +98,30 @@ class NativeCdpServer:
         with self._lock:
             self._handlers[method] = fn
 
+    def emit_target_event(self, target_id: str, method: str, params: dict[str, Any]) -> int:
+        """Push a target-scoped CDP event to all connections/sessions attached to target_id."""
+        with self._lock:
+            deliveries: list[tuple[_WsClientConn, str | None]] = []
+            for sess in self._sessions.values():
+                if sess.target_id == target_id:
+                    conn = self._conns.get(sess.conn_id)
+                    if conn is not None:
+                        deliveries.append((conn, sess.session_id))
+            for conn in self._conns.values():
+                if conn.default_target_id == target_id:
+                    deliveries.append((conn, None))
+        sent = 0
+        for conn, sid in deliveries:
+            payload: dict[str, Any] = {"method": method, "params": params}
+            if sid is not None:
+                payload["sessionId"] = sid
+            try:
+                conn.send_json(payload)
+                sent += 1
+            except Exception:
+                pass
+        return sent
+
     def add_target(self, title: str, target_type: str = "native_window", target_id: str | None = None) -> str:
         tid = target_id or f"tgt_{secrets.token_hex(6)}"
         with self._lock:
