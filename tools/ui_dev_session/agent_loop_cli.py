@@ -29,6 +29,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tools.ui_cdp_server.shm_tile_compositor import ShmDeltaClientReconstructor  # noqa: E402
 from tools.ui_cdp_server.ws_transport import RawCdpClient  # noqa: E402
 from tools.ui_dev_session.evidence_bundle import write_evidence_bundle  # noqa: E402
 
@@ -83,6 +84,7 @@ class AgentUiLoopClient:
         self._last_dom_ax: dict[str, Any] | None = None
         self._last_provenance: dict[str, Any] | None = None
         self._last_timings: dict[str, Any] = {}
+        self._shm_recon: ShmDeltaClientReconstructor | None = None
 
     def _call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         resp = self._ws.send_command(method, params or {}, session_id=self._session_id)
@@ -231,7 +233,33 @@ class AgentUiLoopClient:
     def raw_call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._call(method, params)
 
+    def attach_fast_shm_ring(self, initial_bgra: bytes) -> dict[str, Any]:
+        info = self._call("KovaDev.getShmDeltaRingInfo", {})
+        self._shm_recon = ShmDeltaClientReconstructor(
+            pathlib.Path(info["shmPath"]),
+            int(info["capacityBytes"]),
+            int(info["width"]),
+            int(info["height"]),
+            int(info["stride"]),
+            initial_bgra,
+        )
+        return info
+
+    def pull_fast_shm_delta(self) -> dict[str, Any]:
+        if self._shm_recon is None:
+            raise AgentLoopError("unsupported_capability", "SHM delta ring not attached")
+        t0 = time.perf_counter_ns()
+        meta = self._call("KovaDev.pullTileDelta", {"inlineBytes": False})
+        fid, bbox, changed_rows = self._shm_recon.apply_latest_shm_delta()
+        elapsed_us = round((time.perf_counter_ns() - t0) / 1e3, 2)
+        self._last_timings["fast_shm_delta_us"] = elapsed_us
+        self.actions.append({"type": "pull_fast_shm_delta", "frame_id": fid, "bbox": bbox, "elapsed_us": elapsed_us})
+        return {"frame_id": fid, "diff_bbox": bbox, "changed_rows": changed_rows, "meta": meta, "elapsed_us": elapsed_us}
+
     def close(self) -> None:
+        if self._shm_recon is not None:
+            self._shm_recon.close()
+            self._shm_recon = None
         self._ws.close()
 
 

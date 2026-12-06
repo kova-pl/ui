@@ -38,6 +38,7 @@ from tools.ui_cdp_server.dom_ax_adapter import DomAxAdapter  # noqa: E402
 from tools.ui_cdp_server.frame_barrier import FrameObservationBarrier  # noqa: E402
 from tools.ui_cdp_server.input_adapter import TargetedInputAdapter  # noqa: E402
 from tools.ui_cdp_server.screencast_adapter import NativeScreencastAdapter  # noqa: E402
+from tools.ui_cdp_server.shm_tile_compositor import RetainedPrimitive, ShmMicroTileCompositor  # noqa: E402
 from tools.ui_dev_session.agent_loop_cli import AgentLoopError, AgentUiLoopClient  # noqa: E402
 from tools.ui_dev_session.evidence_bundle import diff_evidence_bundles, verify_evidence_bundle  # noqa: E402
 
@@ -75,6 +76,8 @@ def run_tests() -> None:
     sc.attach_to_server()
     barrier = FrameObservationBarrier(max_ring_size=16)
     barrier.attach_to_server(srv)
+    shm_comp = ShmMicroTileCompositor(320, 240, tile_size=32, gtk_window=host.win)
+    shm_comp.attach_to_server(srv)
 
     ws_url = f"ws://127.0.0.1:{srv.port}/devtools/page/{tid}"
     client = AgentUiLoopClient(ws_url)
@@ -157,6 +160,12 @@ def run_tests() -> None:
             )
             diff = diff_evidence_bundles(dir_a, dir_b)
             assert diff["visual"]["changed_pixels"] > 0
+            # Verify zero-copy SHM delta fast-path via AgentUiLoopClient
+            client.attach_fast_shm_ring(bytes(shm_comp.surface.get_data()))
+            shm_comp.commit_mutation(upserts=[RetainedPrimitive('fast_btn', 'button', 24, 24, 96, 32, label='Fast100x')])
+            fast_delta = client.pull_fast_shm_delta()
+            assert fast_delta["diff_bbox"] is not None and fast_delta["changed_rows"] > 0
+            checks += 2
             assert len(diff["semantic"]["added_nodes"]) == 1 and len(diff["semantic"]["removed_nodes"]) == 1
             checks += 5
 
@@ -218,6 +227,7 @@ def run_tests() -> None:
 
     finally:
         client.close()
+        shm_comp.close()
         srv.close()
         host.close()
 
