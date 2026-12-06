@@ -25,3 +25,12 @@
 - **Verified on Linux Sandbox (`headless_cdp_harness`)**: Full 24-patch corpus, `t0`–`t5` instrumentation, cold/warm separation, real PNG encoding + HTTP delivery, pixel-diff region cross-validation, stale-texture fault rejection, and P50/P95 CSV/JSONL receipt generation.
 - **Unobserved / Pending macOS Hardware (`macos_appkit`)**: Real AppKit `NSButton` / `NSTextField` / `WindowServer` compositor readback latency cannot be measured on a Linux container. Running `harness.py --backend macos_appkit` on Apple Silicon macOS populates real AppKit receipts without changing schema or patch corpus.
 - **Research Verdict**: `Inconclusive (Linux harness verified; macOS AppKit hardware run required before adopting refresh defaults)` — never claims "1ms UI".
+
+## 3. Real Linux GTK3/X11 Baseline Receipt (`baselines/linux_gtk3_x11_baseline.json`)
+
+- **Environment**: `Linux-6.12.105+-x86_64-with-glibc2.36`, Python `3.11.2`, GTK `3.24.38`, X11 `DISPLAY=:1`, viewport `320x240`
+- **Coverage**: 4 real GTK3 widget pages (`Gtk.Button`, `Gtk.ListBox`, `Gtk.Entry`, Cairo-backed `Gtk.Image`) × 24 patches × 2 modes = **48/48 ok**, plus stale-texture-with-new-version fault injection caught (`2/2` rejected)
+- **Measured Timings (`synthetic_1ms_sensitivity`)**:
+  - **Cold (n=24)**: e2e P50 = `38.44ms` (P95 = `48.63ms`) — layout + X11 readback P50 = `35.51ms` (`92.4%`), PNG encode P50 = `0.67ms`, HTTP deliver P50 = `1.18ms`
+  - **Warm (n=24)**: e2e P50 = `37.02ms` (P95 = `38.37ms`) — layout + X11 readback P50 = `35.22ms` (`95.1%`), PNG encode P50 = `0.66ms`, HTTP deliver P50 = `1.09ms`
+- **Bottleneck Finding**: Even with 1ms local compile sensitivity, native layout/pump + X11 framebuffer readback accounts for >92% of end-to-end `edit-to-image` latency; next optimization lever is frame-ready notification + damage-rect capture rather than shrinking compile below 1ms.
