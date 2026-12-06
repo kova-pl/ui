@@ -1,8 +1,8 @@
-# kovar-lang/ui
+# kova-pl/ui
 
-> **Experimental:** Kovar and its ecosystem packages are under active early development. APIs, syntax, tooling, and binary formats may change without notice and are not yet recommended for production use.
+> **Experimental:** Kova and its ecosystem packages are under active early development. APIs, syntax, tooling, and binary formats may change without notice and are not yet recommended for production use.
 
-Experimental user-interface framework and rendering runtime for the Kovar programming language. This repository contains Kovar UI packages, the ViewHIR and KView runtime, a deterministic headless simulator, native platform host adapters, and standalone contract test fixtures (including the Python text-editing reference model).
+Experimental user-interface framework and rendering runtime for the Kova programming language. This repository contains Kova UI packages, the ViewHIR and KView runtime, a deterministic headless simulator, native platform host adapters, and standalone contract test fixtures (including the Python text-editing reference model).
 
 ## License
 

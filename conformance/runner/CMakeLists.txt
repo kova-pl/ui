@@ -1,4 +1,4 @@
-add_library(kovar_ui_conformance STATIC settings_suite.cpp evidence.cpp)
-target_include_directories(kovar_ui_conformance PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(kovar_ui_conformance PUBLIC kovar_view_backend)
-target_compile_features(kovar_ui_conformance PUBLIC cxx_std_20)
+add_library(kova_ui_conformance STATIC settings_suite.cpp evidence.cpp)
+target_include_directories(kova_ui_conformance PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(kova_ui_conformance PUBLIC kova_view_backend)
+target_compile_features(kova_ui_conformance PUBLIC cxx_std_20)

@@ -12,7 +12,7 @@
 #include <cmath>
 #include <limits>
 
-namespace kovar::ui {
+namespace kova::ui {
 namespace {
 
 template<class T>
@@ -355,4 +355,4 @@ std::shared_ptr<ParagraphData> shape_platform_paragraph(const ParagraphInput& in
 
 } // namespace text_detail
 
-} // namespace kovar::ui
+} // namespace kova::ui

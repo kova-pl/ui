@@ -1,5 +1,5 @@
-#include "kovar/ui/canvas.hpp"
-#include "kovar/view_backend/kview_verifier.hpp"
+#include "kova/ui/canvas.hpp"
+#include "kova/view_backend/kview_verifier.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,7 +9,7 @@
 #include <iostream>
 #include <source_location>
 
-using namespace kovar::view_backend;
+using namespace kova::view_backend;
 
 namespace {
 
@@ -183,7 +183,7 @@ void test_round_trip() {
     const auto sample = fixture();
     const auto& hir = sample.unit;
     const auto json = serialize_view_hir_json(hir);
-    check(json.starts_with("{\"schema\":\"kovar.view_hir.v1\",\"view_id\":18446744073709551615"));
+    check(json.starts_with("{\"schema\":\"kova.view_hir.v1\",\"view_id\":18446744073709551615"));
     const auto parsed = parse_view_hir_json("\t\n " + json + "\r");
     check(parsed == hir);
     check(serialize_view_hir_json(parsed) == json);
@@ -298,7 +298,7 @@ void test_round_trip() {
 
 void test_json_and_digests() {
     check(compute_view_hir_digest(ViewHirUnit{}) ==
-          "2b8c6164b3c11830874a95df01255b1d5010e7c045573593e112272b197b61cf");
+          "65ed05b15e96473e3efa69f7abfaa42cd11500f54aaf3659b10dfa657cc5a340");
     const auto sample = fixture();
     const auto& parent = sample.unit;
     ViewHirUnit child;
@@ -327,7 +327,7 @@ void test_json_and_digests() {
 
     const auto json = serialize_view_hir_json(parent);
     throws([&] { (void)parse_view_hir_json(json + " trailing"); });
-    throws([&] { (void)parse_view_hir_json("{\"schema\":\"kovar.view_hir.v1\"}"); });
+    throws([&] { (void)parse_view_hir_json("{\"schema\":\"kova.view_hir.v1\"}"); });
     throws([&] { (void)parse_view_hir_json("{\"schema\":\"a\"," + json.substr(1)); });
     throws([&] { (void)parse_view_hir_json("{\"child_body\":{}," + json.substr(1)); });
     auto wrong_schema = json;
@@ -509,7 +509,7 @@ void test_authority() {
 }
 
 void test_canvas_tape_wire() {
-    using kovar::ui::CanvasOpcode;
+    using kova::ui::CanvasOpcode;
     ViewHirUnit hir;
     hir.target_abi_id = target_abi_id(8);
     hir.state_layout_fingerprint = compute_state_layout_fingerprint(hir.target_abi_id, {});
@@ -624,7 +624,7 @@ void test_canvas_tape_wire() {
 }
 
 void test_canvas_prose_wire() {
-    using kovar::ui::CanvasOpcode;
+    using kova::ui::CanvasOpcode;
     ViewHirUnit hir;
     hir.target_abi_id = target_abi_id(8);
     hir.state_layout_fingerprint = compute_state_layout_fingerprint(hir.target_abi_id, {});

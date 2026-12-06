@@ -1,12 +1,12 @@
 #pragma once
 
-#include "kovar/ui_host/win32_host.hpp"
+#include "kova/ui_host/win32_host.hpp"
 
 #include <atomic>
 #include <mutex>
 #include <windows.h>
 
-namespace kovar::ui_host::detail {
+namespace kova::ui_host::detail {
 
 struct UiaNode {
     NodeId surface = ui::kNoNode;
@@ -44,4 +44,4 @@ private:
 bool is_uia_root_request(LPARAM object_id) noexcept;
 LRESULT uia_window_provider(const std::shared_ptr<UiaWindow>& window, WPARAM wparam, LPARAM lparam);
 
-} // namespace kovar::ui_host::detail
+} // namespace kova::ui_host::detail

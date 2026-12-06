@@ -1,4 +1,4 @@
-# Kovar UI Playground
+# Kova UI Playground
 
 The playground is a dependency-free static shell for compiler experiments. It
 uses local ES modules, renders preview trees inside a scriptless sandboxed
@@ -36,7 +36,7 @@ No build step, package install, CDN, remote font, or network API is required.
 The host accepts `compile_result`, `diagnostics`, `preview_patch`, `heartbeat`,
 and `terminated` messages only when all of the following are true:
 
-1. The protocol version is `kovar.playground.worker/1`.
+1. The protocol version is `kova.playground.worker/1`.
 2. The message revision equals the active revision.
 3. The message request id equals the active request id.
 

@@ -81,7 +81,7 @@ const counterPreview = {
             type: "element",
             tag: "p",
             attrs: { class: "eyebrow" },
-            children: [{ type: "text", text: "Kovar UI / counter" }],
+            children: [{ type: "text", text: "Kova UI / counter" }],
           },
           {
             type: "element",

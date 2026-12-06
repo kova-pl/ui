@@ -1,7 +1,7 @@
-#include "kovar/ui_host/ios_host.hpp"
+#include "kova/ui_host/ios_host.hpp"
 
 #include "../apple_common/agent_bridge.hpp"
-#include "kovar/ui/paint_color.hpp"
+#include "kova/ui/paint_color.hpp"
 
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -12,21 +12,21 @@
 #include <unordered_map>
 #include <unordered_set>
 
-@interface KovarIosTextView : UIView
-@property(nonatomic, copy) NSString* kovarText;
-@property(nonatomic) uint32_t kovarFontToken;
-@property(nonatomic) CGFloat kovarFontSize;
-@property(nonatomic, strong) UIColor* kovarColor;
+@interface KovaIosTextView : UIView
+@property(nonatomic, copy) NSString* kovaText;
+@property(nonatomic) uint32_t kovaFontToken;
+@property(nonatomic) CGFloat kovaFontSize;
+@property(nonatomic, strong) UIColor* kovaColor;
 @end
 
-@implementation KovarIosTextView
+@implementation KovaIosTextView
 - (void)drawRect:(CGRect)rect {
     (void)rect;
-    if (self.kovarText.length == 0) return;
+    if (self.kovaText.length == 0) return;
     auto context = UIGraphicsGetCurrentContext();
-    auto frame = kovar::ui_host::apple_common::create_text_frame(
-        self.kovarText, self.kovarFontToken, self.kovarFontSize,
-        [self.kovarColor resolvedColorWithTraitCollection:self.traitCollection].CGColor, self.bounds.size);
+    auto frame = kova::ui_host::apple_common::create_text_frame(
+        self.kovaText, self.kovaFontToken, self.kovaFontSize,
+        [self.kovaColor resolvedColorWithTraitCollection:self.traitCollection].CGColor, self.bounds.size);
     CGContextSaveGState(context);
     CGContextSetTextMatrix(context, CGAffineTransformIdentity);
     CGContextTranslateCTM(context, 0, self.bounds.size.height);
@@ -44,25 +44,25 @@
 }
 @end
 
-@interface KovarIosCanvasLayer : CALayer
-@property(nonatomic) BOOL kovarHasSurface;
+@interface KovaIosCanvasLayer : CALayer
+@property(nonatomic) BOOL kovaHasSurface;
 @end
 
-@implementation KovarIosCanvasLayer
+@implementation KovaIosCanvasLayer
 - (void)display {
     // Preserve the producer's contents across UIKit repaint invalidations.
-    if (!self.kovarHasSurface) [super display];
+    if (!self.kovaHasSurface) [super display];
 }
 @end
 
-@interface KovarIosCanvasView : UIView
+@interface KovaIosCanvasView : UIView
 @end
 
-@implementation KovarIosCanvasView
-+ (Class)layerClass { return KovarIosCanvasLayer.class; }
+@implementation KovaIosCanvasView
++ (Class)layerClass { return KovaIosCanvasLayer.class; }
 @end
 
-namespace kovar::ui_host {
+namespace kova::ui_host {
 namespace {
 
 using apple_common::copy_string;
@@ -141,7 +141,7 @@ struct Node {
     UIScrollView* scroll = nil;
     UITextField* field = nil;
     UITextView* editor = nil;
-    KovarIosTextView* label = nil;
+    KovaIosTextView* label = nil;
     UIImageView* image = nil;
     NodeId parent = kNoNode;
     std::vector<NodeId> children;
@@ -161,7 +161,7 @@ struct Node {
         return input() && (guard || view.isFirstResponder || input().markedTextRange != nil);
     }
 
-    void set_bounds(const KovarMountBounds& spec) {
+    void set_bounds(const KovaMountBounds& spec) {
         if (bounds != spec.rect) {
             bounds = spec.rect;
             view.layer.position = CGPointMake(bounds.x, bounds.y);
@@ -192,8 +192,8 @@ struct Node {
         layer.shadowOffset = CGSizeMake(0, offset[shadow]);
         if (label || field || editor) {
             UIColor* color = paint.color ? rgba(paint.color) : UIColor.labelColor;
-            if (label && ![label.kovarColor isEqual:color]) {
-                label.kovarColor = color;
+            if (label && ![label.kovaColor isEqual:color]) {
+                label.kovaColor = color;
                 [label setNeedsDisplay];
             }
             if (field && ![field.textColor isEqual:color]) field.textColor = color;
@@ -213,9 +213,9 @@ struct Node {
                 if (![editor.text isEqualToString:value]) editor.text = value;
             }
         } else if (label) {
-            label.kovarText = value;
-            label.kovarFontToken = font_token;
-            label.kovarFontSize = font_size;
+            label.kovaText = value;
+            label.kovaFontToken = font_token;
+            label.kovaFontSize = font_size;
             if (name.empty()) label.accessibilityLabel = value;
             [label setNeedsDisplay];
         }
@@ -372,7 +372,7 @@ struct IosNativeHost::State {
         }
     }
 
-    void create(NodeId id, const KovarMountCreate& create, ui::MountBatch batch) {
+    void create(NodeId id, const KovaMountCreate& create, ui::MountBatch batch) {
         if (id == kNoNode || nodes.contains(id)) throw std::invalid_argument("duplicate MountBatch node");
         Node node;
         node.kind = static_cast<PrimitiveKind>(create.primitive);
@@ -386,10 +386,10 @@ struct IosNativeHost::State {
         switch (node.kind) {
         case PrimitiveKind::View:
         case PrimitiveKind::Overlay: node.view = [UIView new]; break;
-        case PrimitiveKind::Canvas: node.view = [KovarIosCanvasView new]; break;
+        case PrimitiveKind::Canvas: node.view = [KovaIosCanvasView new]; break;
         case PrimitiveKind::Text:
-            node.view = node.label = [KovarIosTextView new];
-            node.label.kovarColor = UIColor.labelColor;
+            node.view = node.label = [KovaIosTextView new];
+            node.label.kovaColor = UIColor.labelColor;
             node.label.opaque = NO;
             node.label.userInteractionEnabled = NO;
             node.label.contentMode = UIViewContentModeRedraw;
@@ -829,8 +829,8 @@ void IosNativeHost::set_gpu_surface(NodeId id, IOSurfaceRef surface, double cont
         throw std::invalid_argument("invalid GpuView contents scale");
     }
     const LayerTransaction transaction;
-    auto layer = (KovarIosCanvasLayer*)node.view.layer;
-    layer.kovarHasSurface = surface != nullptr;
+    auto layer = (KovaIosCanvasLayer*)node.view.layer;
+    layer.kovaHasSurface = surface != nullptr;
     layer.contentsScale = contents_scale;
     layer.contents = (__bridge ::id)surface;
 }
@@ -954,4 +954,4 @@ std::string IosAgentBridge::act(std::string_view request) {
     return impl_->act(request);
 }
 
-} // namespace kovar::ui_host
+} // namespace kova::ui_host

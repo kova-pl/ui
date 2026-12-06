@@ -1,9 +1,9 @@
-#include "kovar_client.hpp"
+#include "kova_client.hpp"
 
 #include "evidence.hpp"
 #include "settings_suite.hpp"
 
-#include "kovar/common/json.hpp"
+#include "kova/common/json.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -18,9 +18,9 @@
 namespace {
 
 namespace fs = std::filesystem;
-using kovar::ui_tool::Arguments;
-using kovar::ui_tool::ProcessOutput;
-using kovar::ui_tool::run_process;
+using kova::ui_tool::Arguments;
+using kova::ui_tool::ProcessOutput;
+using kova::ui_tool::run_process;
 
 void check(bool condition, std::string_view message = {},
            const std::source_location at = std::source_location::current()) {
@@ -49,7 +49,7 @@ public:
         std::random_device random;
         for (int attempt = 0; attempt < 32; ++attempt) {
             path = fs::temp_directory_path() /
-                ("kovar-ui-verify-cli-" + std::to_string(random()) + "-" +
+                ("kova-ui-verify-cli-" + std::to_string(random()) + "-" +
                  std::to_string(random()));
             if (fs::create_directory(path)) break;
         }
@@ -64,16 +64,16 @@ public:
 };
 
 void expect_json(const ProcessOutput& output) {
-    const auto reply = kovar::common::JsonReader(output.out).read();
-    check(std::holds_alternative<kovar::common::Json::Object>(reply.at("evidence").value),
+    const auto reply = kova::common::JsonReader(output.out).read();
+    check(std::holds_alternative<kova::common::Json::Object>(reply.at("evidence").value),
           "JSON evidence must be an object");
-    check(std::holds_alternative<kovar::common::Json::Array>(reply.at("errors").value),
+    check(std::holds_alternative<kova::common::Json::Array>(reply.at("errors").value),
           "JSON errors must be an array");
 }
 
 void expect_success(const ProcessOutput& output) {
     check(output.status == 0, output.err + output.out);
-    const auto reply = kovar::common::JsonReader(output.out).read();
+    const auto reply = kova::common::JsonReader(output.out).read();
     check(reply.at("ok").flag(), output.out);
     expect_json(output);
 }
@@ -82,7 +82,7 @@ void expect_failure(const ProcessOutput& output, std::string_view diagnostic,
                     int status = 1) {
     check(output.status == status, output.out + output.err);
     expect_json(output);
-    const auto reply = kovar::common::JsonReader(output.out).read();
+    const auto reply = kova::common::JsonReader(output.out).read();
     check(!reply.at("ok").flag(), output.out);
     bool found = false;
     for (const auto& error : reply.at("errors").items())
@@ -90,9 +90,9 @@ void expect_failure(const ProcessOutput& output, std::string_view diagnostic,
     check(found, output.out + output.err);
 }
 
-kovar::conformance::CaseResults case_results(
-    const kovar::conformance::SettingsConformance& suite, std::string host) {
-    kovar::conformance::CaseResults results{
+kova::conformance::CaseResults case_results(
+    const kova::conformance::SettingsConformance& suite, std::string host) {
+    kova::conformance::CaseResults results{
         .host = std::move(host),
         .input_digest = suite.input_digest,
         .view_digest = suite.view_digest,
@@ -111,17 +111,17 @@ kovar::conformance::CaseResults case_results(
 }
 
 void write_results(const fs::path& path,
-                   const kovar::conformance::CaseResults& results) {
-    write_text(path, kovar::conformance::serialize_case_results(results) + "\n");
+                   const kova::conformance::CaseResults& results) {
+    write_text(path, kova::conformance::serialize_case_results(results) + "\n");
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    check(argc == 2, "usage: test_ui_verify_cli <kovar-ui>");
+    check(argc == 2, "usage: test_ui_verify_cli <kova-ui>");
     const fs::path cli = fs::absolute(argv[1]);
-    const fs::path fixtures = fs::path(KOVAR_UI_SOURCE_DIR) / "conformance/fixtures";
-    const auto suite = kovar::conformance::verify_settings_suite(fixtures);
+    const fs::path fixtures = fs::path(KOVA_UI_SOURCE_DIR) / "conformance/fixtures";
+    const auto suite = kova::conformance::verify_settings_suite(fixtures);
     Scratch scratch;
     const auto evidence = scratch.path / "ui-evidence.jsonl";
     const auto partial_evidence = scratch.path / "partial-evidence.jsonl";

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Execute the Kovar UI host-semantics v1 reference fixtures."""
+"""Execute the Kova UI host-semantics v1 reference fixtures."""
 
 from __future__ import annotations
 
@@ -2413,7 +2413,7 @@ def summary(report, verifier):
     )
     return {
         "status": "pass" if not report.errors else "fail",
-        "contract": "kovar.ui.host-semantics.v1",
+        "contract": "kova.ui.host-semantics.v1",
         "hosts": list(verifier.hosts),
         "schemas": len(SCHEMA_FILES),
         "cases": case_count,

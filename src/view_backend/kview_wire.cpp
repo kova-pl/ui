@@ -1,15 +1,15 @@
-#include "kovar/view_backend/kview_wire.hpp"
+#include "kova/view_backend/kview_wire.hpp"
 
-#include "kovar/common/sha256.hpp"
-#include "kovar/ui/canvas.hpp"
-#include "kovar/view_backend/agent_schema.hpp"
+#include "kova/common/sha256.hpp"
+#include "kova/ui/canvas.hpp"
+#include "kova/view_backend/agent_schema.hpp"
 #include "utf8.hpp"
 
 #include <algorithm>
 #include <map>
 #include <tuple>
 
-namespace kovar::view_backend {
+namespace kova::view_backend {
 namespace {
 
 constexpr std::array kTags{
@@ -685,4 +685,4 @@ KviewAgentActionRecord read_kview_agent_action(KviewCursor& cursor) {
     return {name, callback, arg_count, cursor.take(size_t(arg_count) * sizeof(uint32_t))};
 }
 
-} // namespace kovar::view_backend
+} // namespace kova::view_backend

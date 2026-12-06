@@ -4,7 +4,7 @@
 #include <cmath>
 #include <limits>
 
-namespace kovar::ui {
+namespace kova::ui {
 namespace {
 
 constexpr float scale = PANGO_SCALE;
@@ -77,4 +77,4 @@ PreparedTextHandle shape_platform_text(std::string_view text, uint32_t font, flo
 }
 #endif
 
-} // namespace kovar::ui
+} // namespace kova::ui

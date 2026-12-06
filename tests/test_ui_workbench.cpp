@@ -1,5 +1,5 @@
-#include "kovar/ui/workbench.hpp"
-#include "kovar/common/json.hpp"
+#include "kova/ui/workbench.hpp"
+#include "kova/common/json.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -7,7 +7,7 @@
 #include <source_location>
 #include <stdexcept>
 
-using namespace kovar::ui;
+using namespace kova::ui;
 
 namespace {
 
@@ -100,7 +100,7 @@ void data_table() {
         check(page.rows.size() == 50 && page.from == 110'050);
         check(page.rows.front().label == source.label(110'000));
         check(table.visible_rows() == rows && table.visible_columns() == columns);
-        const auto trace = kovar::common::JsonReader(window.trace_json()).read();
+        const auto trace = kova::common::JsonReader(window.trace_json()).read();
         check(trace.at("frame_within_budget").flag());
         std::cout << "DataTable peak frame " << peak << " ms\n";
     }
@@ -292,7 +292,7 @@ void dock_close_unmounts_on_blur_exception() {
         bool removed_button = false, removed_panel = false;
         for (uint32_t i = 0; i < batch.size(); ++i) {
             const auto op = batch.op(i);
-            if (op.opcode != KOVAR_MOUNT_REMOVE_NODE) continue;
+            if (op.opcode != KOVA_MOUNT_REMOVE_NODE) continue;
             removed_button |= op.node_id == button;
             removed_panel |= op.node_id == panel;
         }
@@ -330,7 +330,7 @@ void dock_close_when_blur_destroys_dock() {
         bool removed_root = false;
         for (uint32_t i = 0; i < batch.size(); ++i) {
             const auto op = batch.op(i);
-            removed_root |= op.opcode == KOVAR_MOUNT_REMOVE_NODE && op.node_id == root;
+            removed_root |= op.opcode == KOVA_MOUNT_REMOVE_NODE && op.node_id == root;
         }
         check(removed_root);
     }

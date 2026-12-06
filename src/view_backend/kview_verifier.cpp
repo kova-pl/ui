@@ -1,4 +1,4 @@
-#include "kovar/view_backend/agent_schema.hpp"
+#include "kova/view_backend/agent_schema.hpp"
 
 #include "utf8.hpp"
 
@@ -9,7 +9,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace kovar::view_backend {
+namespace kova::view_backend {
 namespace {
 
 using enum CodecId;
@@ -715,4 +715,4 @@ KviewVerificationResult verify_kview_module(
     return verify_module(bytes, registry, sandbox_mode, sidecar_json, &verified_agents);
 }
 
-} // namespace kovar::view_backend
+} // namespace kova::view_backend

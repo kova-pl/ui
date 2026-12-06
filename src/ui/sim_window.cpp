@@ -1,5 +1,5 @@
-#include "kovar/ui/accessibility_json.hpp"
-#include "kovar/ui/sim_window.hpp"
+#include "kova/ui/accessibility_json.hpp"
+#include "kova/ui/sim_window.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -16,7 +16,7 @@
 #include <utility>
 #include <variant>
 
-namespace kovar::ui {
+namespace kova::ui {
 
 bool TextInputClient::complete() const noexcept {
     return replace_text && set_marked_text && unmark_text && insert_newline &&
@@ -1854,16 +1854,16 @@ void write_trace(std::ostream& out, const SimWindow& sim) {
         out << "{\"op\":";
         json_string(out, op_names[op.opcode]);
         out << ",\"node_id\":" << op.node_id;
-        if (op.opcode == KOVAR_MOUNT_CREATE_NODE) {
+        if (op.opcode == KOVA_MOUNT_CREATE_NODE) {
             out << ",\"parent\":" << op.payload.create.placement.parent
                 << ",\"before\":" << op.payload.create.placement.before
                 << ",\"slot\":" << op.payload.create.structural_slot_id;
-        } else if (op.opcode == KOVAR_MOUNT_MOVE_NODE) {
+        } else if (op.opcode == KOVA_MOUNT_MOVE_NODE) {
             out << ",\"parent\":" << op.payload.move.parent << ",\"before\":" << op.payload.move.before;
-        } else if (op.opcode == KOVAR_MOUNT_SET_TEXT) {
+        } else if (op.opcode == KOVA_MOUNT_SET_TEXT) {
             out << ",\"text\":";
             json_string(out, batch.string(op.payload.text.text));
-        } else if (op.opcode == KOVAR_MOUNT_SET_NAME) {
+        } else if (op.opcode == KOVA_MOUNT_SET_NAME) {
             out << ",\"name\":";
             json_string(out, batch.string(op.payload.name));
         }
@@ -1876,21 +1876,21 @@ void write_trace(std::ostream& out, const SimWindow& sim) {
     out << "}\n";
 }
 
-} // namespace kovar::ui
+} // namespace kova::ui
 
 namespace {
 struct TransferTicket {
     int64_t status = -1; // -1 pending, -2 failed, otherwise the encoded length.
-    kovar::ui::TransferBytes bytes;
+    kova::ui::TransferBytes bytes;
 };
 using SharedTransferTicket = std::shared_ptr<TransferTicket>;
 } // namespace
 
-extern "C" uintptr_t kovar_transfer_write(const kovar::ui::Transfer* endpoint,
+extern "C" uintptr_t kova_transfer_write(const kova::ui::Transfer* endpoint,
                                           const uint8_t* data, size_t size) noexcept {
     if (!endpoint || !endpoint->write_clipboard || !data) return 0;
     try {
-        auto decoded = kovar::ui::decode_transfer({data, size});
+        auto decoded = kova::ui::decode_transfer({data, size});
         if (!decoded || decoded->empty()) return 0;
         auto ticket = std::make_unique<SharedTransferTicket>(std::make_shared<TransferTicket>());
         (*ticket)->status = endpoint->write_clipboard(*decoded) ? 0 : -2;
@@ -1898,7 +1898,7 @@ extern "C" uintptr_t kovar_transfer_write(const kovar::ui::Transfer* endpoint,
     } catch (...) { return 0; }
 }
 
-extern "C" uintptr_t kovar_transfer_read(const kovar::ui::Transfer* endpoint) noexcept {
+extern "C" uintptr_t kova_transfer_read(const kova::ui::Transfer* endpoint) noexcept {
     if (!endpoint || !endpoint->read_clipboard) return 0;
     try {
         auto ticket = std::make_unique<SharedTransferTicket>(std::make_shared<TransferTicket>());
@@ -1908,7 +1908,7 @@ extern "C" uintptr_t kovar_transfer_read(const kovar::ui::Transfer* endpoint) no
             live->status = -2;
             if (data) {
                 try {
-                    if (auto bytes = kovar::ui::encode_transfer(*data)) {
+                    if (auto bytes = kova::ui::encode_transfer(*data)) {
                         live->bytes = std::move(*bytes);
                         live->status = static_cast<int64_t>(live->bytes.size());
                     }
@@ -1919,11 +1919,11 @@ extern "C" uintptr_t kovar_transfer_read(const kovar::ui::Transfer* endpoint) no
     } catch (...) { return 0; }
 }
 
-extern "C" int64_t kovar_transfer_poll(uintptr_t ticket) noexcept {
+extern "C" int64_t kova_transfer_poll(uintptr_t ticket) noexcept {
     return ticket ? (*reinterpret_cast<SharedTransferTicket*>(ticket))->status : -2;
 }
 
-extern "C" int32_t kovar_transfer_copy(uintptr_t ticket, uint8_t* out, size_t size) noexcept {
+extern "C" int32_t kova_transfer_copy(uintptr_t ticket, uint8_t* out, size_t size) noexcept {
     if (!ticket || !out) return 0;
     const auto& request = **reinterpret_cast<SharedTransferTicket*>(ticket);
     if (request.status < 0 || size != request.bytes.size()) return 0;
@@ -1931,6 +1931,6 @@ extern "C" int32_t kovar_transfer_copy(uintptr_t ticket, uint8_t* out, size_t si
     return 1;
 }
 
-extern "C" void kovar_transfer_destroy(uintptr_t ticket) noexcept {
+extern "C" void kova_transfer_destroy(uintptr_t ticket) noexcept {
     delete reinterpret_cast<SharedTransferTicket*>(ticket);
 }

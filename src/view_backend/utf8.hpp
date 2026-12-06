@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string_view>
 
-namespace kovar::view_backend::detail {
+namespace kova::view_backend::detail {
 
 inline bool valid_utf8(std::string_view bytes) noexcept {
     for (size_t i = 0; i < bytes.size();) {
@@ -24,4 +24,4 @@ inline bool valid_utf8(std::string_view bytes) noexcept {
     return true;
 }
 
-} // namespace kovar::view_backend::detail
+} // namespace kova::view_backend::detail

@@ -1,8 +1,8 @@
-#include "kovar/ui/agent_bridge.hpp"
+#include "kova/ui/agent_bridge.hpp"
 
-#include "kovar/common/json.hpp"
-#include "kovar/ui/sim_window.hpp"
-#include "kovar_client.hpp"
+#include "kova/common/json.hpp"
+#include "kova/ui/sim_window.hpp"
+#include "kova_client.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -13,10 +13,10 @@
 #include <stdexcept>
 #include <thread>
 
-using namespace kovar::ui;
-using namespace kovar::view_backend;
-using kovar::common::Json;
-using kovar::common::JsonReader;
+using namespace kova::ui;
+using namespace kova::view_backend;
+using kova::common::Json;
+using kova::common::JsonReader;
 
 namespace {
 
@@ -944,7 +944,7 @@ void reveal_and_snapshot_limits() {
     check(std::ranges::none_of(panels, &Panel::open));
 }
 
-constexpr std::string_view kovar_program = R"KOVAR(
+constexpr std::string_view kova_program = R"KOVA(
 import std.collections.{Vec}
 import x.ui.agent
 import x.ui.command_reg
@@ -998,10 +998,10 @@ fn main() {
     commands.destroy()
     enabled.destroy()
 }
-)KOVAR";
+)KOVA";
 
-int run_kovar(const std::filesystem::path& root, const std::filesystem::path& compiler) {
-    using namespace kovar::ui_tool;
+int run_kova(const std::filesystem::path& root, const std::filesystem::path& compiler) {
+    using namespace kova::ui_tool;
     namespace fs = std::filesystem;
     const ScratchDirectory fixture;
     const auto relative = fs::path("x") / "ui";
@@ -1009,7 +1009,7 @@ int run_kovar(const std::filesystem::path& root, const std::filesystem::path& co
     fs::create_directories(modules);
     for (const auto file : {"agent.kova", "command_reg.kova", "controller.kova", "history.kova", "observe.kova"})
         fs::copy_file(root / relative / file, modules / file);
-    write_file(fixture.path() / "main.kova", kovar_program);
+    write_file(fixture.path() / "main.kova", kova_program);
     const auto result = run_process(compiler, {"run", "main.kova"}, fixture.path());
     if (result.status != 0) std::cerr << result.out << result.err;
     return result.status == 0 ? 0 : 1;
@@ -1019,7 +1019,7 @@ int run_kovar(const std::filesystem::path& root, const std::filesystem::path& co
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 4 && std::string_view(argv[1]) == "--kovar") return run_kovar(argv[2], argv[3]);
+        if (argc == 4 && std::string_view(argv[1]) == "--kova") return run_kova(argv[2], argv[3]);
         stale_handles_and_authentication();
         semantic_resolution();
         same_row_and_virtual_query();

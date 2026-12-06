@@ -1,5 +1,5 @@
-#include "kovar/ui/layout_pipeline.hpp"
-#include "kovar/common/sha256.hpp"
+#include "kova/ui/layout_pipeline.hpp"
+#include "kova/common/sha256.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -13,7 +13,7 @@
 
 namespace {
 
-using namespace kovar::ui;
+using namespace kova::ui;
 
 void check(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) throw std::runtime_error("layout parity assertion failed at line " +
@@ -444,7 +444,7 @@ void test_native_paragraph_geometry() {
 }
 
 void test_sim_font_metrics() {
-    using kovar::ui::SimFontMetrics;
+    using kova::ui::SimFontMetrics;
     check(SimFontMetrics::unicode_version == "15.1.0", "Unicode version is pinned");
     check(SimFontMetrics::is_east_asian_wide(U'界'), "CJK ideographs are wide");
     check(SimFontMetrics::is_east_asian_wide(0x1f469), "emoji are wide");
@@ -547,7 +547,7 @@ void test_text_measure_bridge() {
                 for (unsigned i = 0; i < 32; i += 8) bytes.push_back(static_cast<char>(bits >> i));
             }
         }
-        return kovar::common::sha256_hex(bytes);
+        return kova::common::sha256_hex(bytes);
     };
     const auto first_digest = digest();
     check(first_digest == "55d5ba68e0cd0dbe746c1be287455fe47cf462d07449f4951467cf060fc6f539",
@@ -587,7 +587,7 @@ void test_native_wrapped_paragraph(TextMeasure measure) {
     PreparedTextHandle prepared;
     for (uint32_t i = 0; i < mount.size(); ++i) {
         const auto op = mount.op(i);
-        if (op.node_id == label && op.opcode == KOVAR_MOUNT_SET_TEXT)
+        if (op.node_id == label && op.opcode == KOVA_MOUNT_SET_TEXT)
             prepared = mount.prepared_text(op.payload.text);
     }
     check(prepared && prepared->bounds.lines > 1 && prepared->bounds.w <= width &&
@@ -629,7 +629,7 @@ void test_stack_shrinks_native_text() {
     PreparedTextHandle prepared;
     for (uint32_t i = 0; i < mount.size(); ++i) {
         const auto op = mount.op(i);
-        if (op.node_id == label && op.opcode == KOVAR_MOUNT_SET_TEXT)
+        if (op.node_id == label && op.opcode == KOVA_MOUNT_SET_TEXT)
             prepared = mount.prepared_text(op.payload.text);
     }
     check(prepared && prepared->bounds.lines > 1, "native text wraps at the shrunken width");
@@ -653,7 +653,7 @@ void test_sim_tabular_paragraph() {
         PreparedTextHandle prepared;
         for (uint32_t i = 0; i < mount.size(); ++i) {
             const auto op = mount.op(i);
-            if (op.node_id == label && op.opcode == KOVAR_MOUNT_SET_TEXT)
+            if (op.node_id == label && op.opcode == KOVA_MOUNT_SET_TEXT)
                 prepared = mount.prepared_text(op.payload.text);
         }
         const auto measured = layout.measure_text(spec.text, font, 10, 15);
@@ -681,7 +681,7 @@ void test_sim_tabular_fractional_padding() {
     PreparedTextHandle prepared;
     for (uint32_t i = 0; i < mount.size(); ++i) {
         const auto op = mount.op(i);
-        if (op.node_id == label && op.opcode == KOVAR_MOUNT_SET_TEXT)
+        if (op.node_id == label && op.opcode == KOVA_MOUNT_SET_TEXT)
             prepared = mount.prepared_text(op.payload.text);
     }
     check(prepared && prepared->bounds.lines == 1 && !layout.has_layout_overflow(),
@@ -707,7 +707,7 @@ void test_counter(TextBackend backend, bool formatted) {
     const auto prepared_in = [](MountBatch batch) {
         for (uint32_t i = 0; i < batch.size(); ++i) {
             auto op = batch.op(i);
-            if (op.opcode == KOVAR_MOUNT_SET_TEXT) return batch.prepared_text(op.payload.text);
+            if (op.opcode == KOVA_MOUNT_SET_TEXT) return batch.prepared_text(op.payload.text);
         }
         return PreparedTextHandle{};
     };

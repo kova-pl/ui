@@ -1,15 +1,15 @@
-#include "kovar/ui_host/android_host.hpp"
-#include "kovar/common/json.hpp"
+#include "kova/ui_host/android_host.hpp"
+#include "kova/common/json.hpp"
 
 #include <array>
 #include <iostream>
 #include <memory>
 #include <source_location>
 
-using namespace kovar::ui;
-using namespace kovar::ui_host;
-using namespace kovar::view_backend;
-using kovar::common::JsonReader;
+using namespace kova::ui;
+using namespace kova::ui_host;
+using namespace kova::view_backend;
+using kova::common::JsonReader;
 
 namespace {
 
@@ -98,7 +98,7 @@ void mount_frames() {
             check(reader.string() == batch.string(op.payload.create.name));
             break;
         case MountOpcode::SetBounds:
-            check(reader.take<KovarMountBounds>().rect == op.payload.bounds.rect);
+            check(reader.take<KovaMountBounds>().rect == op.payload.bounds.rect);
             break;
         case MountOpcode::SetText:
             check(reader.take<uint32_t>() == kAndroidTabularNums);
@@ -125,10 +125,10 @@ void mount_frames() {
     check(reader.take<uint8_t>() == 1 && reader.empty());
 
     FrameArena changes;
-    KovarMountOp move{.opcode = KOVAR_MOUNT_MOVE_NODE, .node_id = id};
+    KovaMountOp move{.opcode = KOVA_MOUNT_MOVE_NODE, .node_id = id};
     move.payload.move = {root, sibling};
     changes.push(move);
-    changes.push({.opcode = KOVAR_MOUNT_REMOVE_NODE, .node_id = sibling});
+    changes.push({.opcode = KOVA_MOUNT_REMOVE_NODE, .node_id = sibling});
     host.apply(changes.seal());
     reader = Reader(std::span(frames.back()).subspan(16));
     reader.command(AndroidMountOpcode::Move, id);

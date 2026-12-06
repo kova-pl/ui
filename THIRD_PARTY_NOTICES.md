@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This file documents third-party components and data included in or optionally used by kovar-lang/ui.
+This file documents third-party components and data included in or optionally used by kova-pl/ui.
 
 ## Unicode Character Database (Unicode 15.1.0 & 16.0.0)
 
@@ -55,5 +55,5 @@ authorization of the copyright holder.
 
 ## Optional Dynamically-Linked Host Dependencies (Not Vendored)
 
-- **GTK 4 / Pango**: `LGPL-2.1-or-later`. GTK 4 integration is optional and disabled with `-DKOVAR_UI_ENABLE_GTK4=OFF`. When enabled, GTK 4 and Pango are dynamically linked at host runtime and are never vendored or statically bundled.
-- **Android ICU**: `Unicode-3.0` / ICU. Android builds use an external ICU supplied through `KOVAR_ANDROID_ICU_ROOT`; it is not vendored.
+- **GTK 4 / Pango**: `LGPL-2.1-or-later`. GTK 4 integration is optional and disabled with `-DKOVA_UI_ENABLE_GTK4=OFF`. When enabled, GTK 4 and Pango are dynamically linked at host runtime and are never vendored or statically bundled.
+- **Android ICU**: `Unicode-3.0` / ICU. Android builds use an external ICU supplied through `KOVA_ANDROID_ICU_ROOT`; it is not vendored.

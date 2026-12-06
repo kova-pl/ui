@@ -1,7 +1,7 @@
-#include "kovar/ui/gpu_view.hpp"
-#include "kovar/ui/shader_view.hpp"
-#include "kovar/ui/sim_window.hpp"
-#include "kovar/view_backend/view_hir.hpp"
+#include "kova/ui/gpu_view.hpp"
+#include "kova/ui/shader_view.hpp"
+#include "kova/ui/sim_window.hpp"
+#include "kova/view_backend/view_hir.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,8 +27,8 @@
 
 namespace {
 
-using namespace kovar::ui;
-using namespace kovar::view_backend;
+using namespace kova::ui;
+using namespace kova::view_backend;
 using Clock = std::chrono::steady_clock;
 
 constexpr size_t kReactiveNodes = 10000;
@@ -74,7 +74,7 @@ Options parse_options(int argc, char** argv) {
         };
         if (arg == "--help" || arg == "-h") {
             std::cout
-                << "usage: kovar_ui_runtime_bench [--mode=all|reactive|fps] [--samples=N]\n"
+                << "usage: kova_ui_runtime_bench [--mode=all|reactive|fps] [--samples=N]\n"
                    "       [--warmup=N] [--frames=N] [--smoke] [--json]\n";
             std::exit(0);
         }
@@ -455,7 +455,7 @@ std::string json_timing(std::string_view name, const TimingSummary& timing) {
 
 void print_json(const Options& options, const ReactiveBenchmark* reactive,
                 const FrameBenchmark* frames) {
-    std::cout << "{\"schema\":\"kovar.ui.bench.runtime.v1\"";
+    std::cout << "{\"schema\":\"kova.ui.bench.runtime.v1\"";
     if (reactive) {
         std::cout << ",\"reactive\":{\"nodes\":" << reactive->nodes
                   << ",\"total_nodes\":" << reactive->total_nodes
@@ -524,7 +524,7 @@ int main(int argc, char** argv) {
         else print_text(reactive ? &*reactive : nullptr, frames ? &*frames : nullptr);
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << "kovar-ui-runtime-bench: " << error.what() << '\n';
+        std::cerr << "kova-ui-runtime-bench: " << error.what() << '\n';
         return 2;
     }
 }

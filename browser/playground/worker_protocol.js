@@ -7,7 +7,7 @@
  * than relying on transport ordering.
  */
 
-export const PROTOCOL_VERSION = "kovar.playground.worker/1";
+export const PROTOCOL_VERSION = "kova.playground.worker/1";
 
 export const MESSAGE_KIND = Object.freeze({
   COMPILE_REQUEST: "compile_request",

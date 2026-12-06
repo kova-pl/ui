@@ -1,5 +1,5 @@
 # These members are called by name from the shared native library.
--keep class org.kovar.ui.KovarView { *; }
--keep class org.kovar.ui.KovarTextMeasure { *; }
--keep class org.kovar.ui.KovarGpuView { *; }
--keep class org.kovar.ui.KovarConfirmation { *; }
+-keep class org.kova.ui.KovaView { *; }
+-keep class org.kova.ui.KovaTextMeasure { *; }
+-keep class org.kova.ui.KovaGpuView { *; }
+-keep class org.kova.ui.KovaConfirmation { *; }

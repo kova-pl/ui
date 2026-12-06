@@ -9,5 +9,5 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
-printf 'Running Kovar playground tests with Node %s\n' "$(node --version)"
+printf 'Running Kova playground tests with Node %s\n' "$(node --version)"
 node --test tests/*.test.mjs

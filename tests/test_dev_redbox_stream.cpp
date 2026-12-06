@@ -1,6 +1,6 @@
-#include "kovar/dev/redbox_stream.hpp"
-#include "kovar/sema/json.hpp"
-#include "kovar/view_backend/kview_wire.hpp"
+#include "kova/dev/redbox_stream.hpp"
+#include "kova/sema/json.hpp"
+#include "kova/view_backend/kview_wire.hpp"
 
 #include <array>
 #include <barrier>
@@ -21,8 +21,8 @@
 #include <unistd.h>
 #endif
 
-using namespace kovar::dev;
-using namespace kovar::view_backend;
+using namespace kova::dev;
+using namespace kova::view_backend;
 
 namespace {
 
@@ -67,13 +67,13 @@ SourceMapFixture make_source_map_fixture() {
     return {std::move(bytes), std::move(*decoded), entry};
 }
 
-kovar::sema::Json parse_line(const std::string& line) {
+kova::sema::Json parse_line(const std::string& line) {
     check(!line.empty() && line.back() == '\n', "JSONL line must end with a newline");
     check(line.find('\n') == line.size() - 1,
           "JSONL line contains an unescaped interior newline");
-    kovar::sema::JsonReader reader(std::string_view(line).substr(0, line.size() - 1));
+    kova::sema::JsonReader reader(std::string_view(line).substr(0, line.size() - 1));
     auto result = reader.read();
-    check(std::holds_alternative<kovar::sema::Json::Object>(result.value),
+    check(std::holds_alternative<kova::sema::Json::Object>(result.value),
           "JSONL line must parse as an object");
     return result;
 }

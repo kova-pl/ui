@@ -1,4 +1,4 @@
-#include "kovar/ui/canvas.hpp"
+#include "kova/ui/canvas.hpp"
 #include "prepared_text_platform.hpp"
 
 #include "../view_backend/utf8.hpp"
@@ -8,7 +8,7 @@
 #include <cmath>
 #include <numbers>
 
-namespace kovar::ui {
+namespace kova::ui {
 namespace {
 
 template<class Bytes>
@@ -429,7 +429,7 @@ Path2D Path2D::from_svg(std::string_view svg) {
     return path;
 }
 
-} // namespace kovar::ui
+} // namespace kova::ui
 
 #if defined(_WIN32)
 #define TEXT_ABI extern "C" __declspec(dllexport)
@@ -438,7 +438,7 @@ Path2D Path2D::from_svg(std::string_view svg) {
 #endif
 
 namespace {
-using namespace kovar::ui;
+using namespace kova::ui;
 
 struct NativeSpan {
     uint32_t start, end, font_token;
@@ -474,17 +474,17 @@ R text_call(F operation, R failure) noexcept {
 }
 } // namespace
 
-TEXT_ABI void kovar_paragraph_write_span(NativeSpan* out, size_t i, uint32_t start, uint32_t end,
+TEXT_ABI void kova_paragraph_write_span(NativeSpan* out, size_t i, uint32_t start, uint32_t end,
                                          uint32_t font, float size, uint32_t weight, uint32_t flags) noexcept {
     out[i] = {start, end, font, size, weight, flags};
 }
 
-TEXT_ABI void kovar_paragraph_write_box(InlineBoxSpec* out, size_t i, uint32_t offset,
+TEXT_ABI void kova_paragraph_write_box(InlineBoxSpec* out, size_t i, uint32_t offset,
                                         float width, float ascent, float descent) noexcept {
     out[i] = {offset, width, ascent, descent};
 }
 
-TEXT_ABI ShapedParagraphHandle* kovar_paragraph_shape(
+TEXT_ABI ShapedParagraphHandle* kova_paragraph_shape(
     const char* text, size_t length, const NativeSpan* spans, size_t count,
     const InlineBoxSpec* boxes, size_t box_count, float width, uint32_t deterministic) noexcept {
     return text_call([&] {
@@ -506,9 +506,9 @@ TEXT_ABI ShapedParagraphHandle* kovar_paragraph_shape(
     }, static_cast<ShapedParagraphHandle*>(nullptr));
 }
 
-TEXT_ABI void kovar_paragraph_destroy(ShapedParagraphHandle* handle) noexcept { delete handle; }
+TEXT_ABI void kova_paragraph_destroy(ShapedParagraphHandle* handle) noexcept { delete handle; }
 
-TEXT_ABI int32_t kovar_paragraph_hit(const ShapedParagraphHandle* handle, float x, float y,
+TEXT_ABI int32_t kova_paragraph_hit(const ShapedParagraphHandle* handle, float x, float y,
                                     NativeCaretHit* out) noexcept {
     return text_call([&] {
         *out = native_caret_hit((*handle)->hit_test(x, y));
@@ -516,7 +516,7 @@ TEXT_ABI int32_t kovar_paragraph_hit(const ShapedParagraphHandle* handle, float 
     }, int32_t{0});
 }
 
-TEXT_ABI int32_t kovar_paragraph_hit_with_cell(const ShapedParagraphHandle* handle, float x, float y,
+TEXT_ABI int32_t kova_paragraph_hit_with_cell(const ShapedParagraphHandle* handle, float x, float y,
                                               NativeCaretHitWithCell* out) noexcept {
     return text_call([&] {
         const auto hit = (*handle)->hit_test(x, y);
@@ -525,49 +525,49 @@ TEXT_ABI int32_t kovar_paragraph_hit_with_cell(const ShapedParagraphHandle* hand
     }, int32_t{0});
 }
 
-TEXT_ABI void kovar_paragraph_caret(const ShapedParagraphHandle* handle, uint32_t offset,
+TEXT_ABI void kova_paragraph_caret(const ShapedParagraphHandle* handle, uint32_t offset,
                                    uint32_t trailing, CaretMetrics* out) noexcept {
     *out = (*handle)->caret_metrics(offset, trailing != 0);
 }
 
-TEXT_ABI void kovar_paragraph_caret_on_line(const ShapedParagraphHandle* handle, uint32_t offset,
+TEXT_ABI void kova_paragraph_caret_on_line(const ShapedParagraphHandle* handle, uint32_t offset,
                                            uint32_t trailing, uint32_t line, CaretMetrics* out) noexcept {
     *out = (*handle)->caret_metrics_on_line(offset, trailing != 0, line);
 }
 
-TEXT_ABI void kovar_paragraph_caret_for_hit(const ShapedParagraphHandle* handle, uint32_t offset,
+TEXT_ABI void kova_paragraph_caret_for_hit(const ShapedParagraphHandle* handle, uint32_t offset,
                                            uint32_t trailing, uint32_t line, uint32_t cell,
                                            CaretMetrics* out) noexcept {
     *out = (*handle)->caret_metrics_for_hit({offset, trailing != 0, line, cell});
 }
 
-TEXT_ABI int32_t kovar_paragraph_box(const ShapedParagraphHandle* handle, size_t i, TextRect* out) noexcept {
+TEXT_ABI int32_t kova_paragraph_box(const ShapedParagraphHandle* handle, size_t i, TextRect* out) noexcept {
     return text_call([&] {
         *out = (*handle)->inline_box_rect(i);
         return int32_t{1};
     }, int32_t{0});
 }
 
-TEXT_ABI size_t kovar_paragraph_line_count(const ShapedParagraphHandle* handle) noexcept {
+TEXT_ABI size_t kova_paragraph_line_count(const ShapedParagraphHandle* handle) noexcept {
     return (*handle)->lines().size();
 }
 
-TEXT_ABI void kovar_paragraph_line(const ShapedParagraphHandle* handle, size_t i, LineMetrics* out) noexcept {
+TEXT_ABI void kova_paragraph_line(const ShapedParagraphHandle* handle, size_t i, LineMetrics* out) noexcept {
     *out = (*handle)->lines()[i];
 }
 
-TEXT_ABI SelectionRects* kovar_paragraph_select(const ShapedParagraphHandle* handle,
+TEXT_ABI SelectionRects* kova_paragraph_select(const ShapedParagraphHandle* handle,
                                                uint32_t start, uint32_t end) noexcept {
     return text_call([&] { return new SelectionRects{(*handle)->selection_rects(start, end)}; },
                      static_cast<SelectionRects*>(nullptr));
 }
 
-TEXT_ABI size_t kovar_paragraph_selection_count(const SelectionRects* selection) noexcept {
+TEXT_ABI size_t kova_paragraph_selection_count(const SelectionRects* selection) noexcept {
     return selection->rects.size();
 }
 
-TEXT_ABI void kovar_paragraph_selection_rect(const SelectionRects* selection, size_t i, TextRect* out) noexcept {
+TEXT_ABI void kova_paragraph_selection_rect(const SelectionRects* selection, size_t i, TextRect* out) noexcept {
     *out = selection->rects[i];
 }
 
-TEXT_ABI void kovar_paragraph_selection_destroy(SelectionRects* selection) noexcept { delete selection; }
+TEXT_ABI void kova_paragraph_selection_destroy(SelectionRects* selection) noexcept { delete selection; }

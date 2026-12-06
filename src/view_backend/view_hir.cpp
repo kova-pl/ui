@@ -1,7 +1,7 @@
-#include "kovar/view_backend/view_hir.hpp"
+#include "kova/view_backend/view_hir.hpp"
 
-#include "kovar/common/sha256.hpp"
-#include "kovar/sema/json.hpp"
+#include "kova/common/sha256.hpp"
+#include "kova/sema/json.hpp"
 #include "utf8.hpp"
 
 #include <array>
@@ -11,7 +11,7 @@
 #include <cmath>
 #include <type_traits>
 
-namespace kovar::view_backend {
+namespace kova::view_backend {
 namespace {
 
 using enum PropertyId;
@@ -405,7 +405,7 @@ void apply_literal_operator(ExprOp op, std::vector<Literal>& stack) {
     case Equal: {
         const auto b = pop(), a = pop();
         require(a.codec_id == b.codec_id, "invalid HIR equality operands");
-        stack.push_back(numeric(a.codec_id) ? arithmetic(op, a, b) : kovar::view_backend::Literal{Bool, a == b, {}});
+        stack.push_back(numeric(a.codec_id) ? arithmetic(op, a, b) : kova::view_backend::Literal{Bool, a == b, {}});
         break;
     }
     case Add: case Subtract: case Multiply: case Divide: case Less: {
@@ -460,7 +460,7 @@ std::vector<ViewHirUnit> parse_view_hir_records(std::string_view json) {
             document = sema::JsonReader(json).read();
             remaining = {};
         }
-        if (document.at("schema").text() != "kovar.ui_state_schemas.v1")
+        if (document.at("schema").text() != "kova.ui_state_schemas.v1")
             units.push_back(read_view_hir(std::move(document)));
         first_record = false;
     }
@@ -484,4 +484,4 @@ std::string compute_view_hir_digest(const ViewHirUnit& unit) {
     return common::sha256_hex(serialize_view_hir_json(unit));
 }
 
-} // namespace kovar::view_backend
+} // namespace kova::view_backend

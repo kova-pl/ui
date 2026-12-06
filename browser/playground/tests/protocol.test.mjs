@@ -50,7 +50,7 @@ test("protocol rejects invalid revisions, versions, and payloads", () => {
 
   const wrongVersion = {
     ...createCancel({ revision: 1, requestId: "r1", reason: "manual" }),
-    protocol: "kovar.playground.worker/0",
+    protocol: "kova.playground.worker/0",
   };
   assert.equal(inspectMessage(wrongVersion).valid, false);
 

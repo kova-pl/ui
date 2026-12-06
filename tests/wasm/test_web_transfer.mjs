@@ -60,27 +60,27 @@ assert.equal(await (await clipboard.data[0].getType("text/plain")).text(), "plai
 const memory = new WebAssembly.Memory({initial: 1});
 new Uint8Array(memory.buffer, 100, wire.length).set(wire);
 const bridge = createTransferImports(() => memory, transfer);
-assert.equal(bridge.kovar_transfer_write(1, 100, wire.length - 1), 0);
-const writing = bridge.kovar_transfer_write(1, 100, wire.length);
-assert.equal(bridge.kovar_transfer_poll(writing), -1n);
+assert.equal(bridge.kova_transfer_write(1, 100, wire.length - 1), 0);
+const writing = bridge.kova_transfer_write(1, 100, wire.length);
+assert.equal(bridge.kova_transfer_poll(writing), -1n);
 await flush();
-assert.equal(bridge.kovar_transfer_poll(writing), 0n);
-bridge.kovar_transfer_destroy(writing);
-assert.equal(bridge.kovar_transfer_poll(writing), -2n);
+assert.equal(bridge.kova_transfer_poll(writing), 0n);
+bridge.kova_transfer_destroy(writing);
+assert.equal(bridge.kova_transfer_poll(writing), -2n);
 
-const reading = bridge.kovar_transfer_read(1);
+const reading = bridge.kova_transfer_read(1);
 await flush();
-assert.equal(bridge.kovar_transfer_poll(reading), BigInt(wire.length));
+assert.equal(bridge.kova_transfer_poll(reading), BigInt(wire.length));
 memory.grow(1);
-assert.equal(bridge.kovar_transfer_copy(reading, 1000, wire.length - 1), 0);
-assert.equal(bridge.kovar_transfer_copy(reading, 1000, wire.length), 1);
+assert.equal(bridge.kova_transfer_copy(reading, 1000, wire.length - 1), 0);
+assert.equal(bridge.kova_transfer_copy(reading, 1000, wire.length), 1);
 assert.deepEqual(new Uint8Array(memory.buffer, 1000, wire.length), wire);
-bridge.kovar_transfer_destroy(reading);
+bridge.kova_transfer_destroy(reading);
 clipboard.write = async () => { throw new Error("Permission denied"); };
-const failure = bridge.kovar_transfer_write(1, 100, wire.length);
+const failure = bridge.kova_transfer_write(1, 100, wire.length);
 await flush();
-assert.equal(bridge.kovar_transfer_poll(failure), -2n);
-bridge.kovar_transfer_destroy(failure);
+assert.equal(bridge.kova_transfer_poll(failure), -2n);
+bridge.kova_transfer_destroy(failure);
 
 class Element extends EventTarget {
     draggable = false;

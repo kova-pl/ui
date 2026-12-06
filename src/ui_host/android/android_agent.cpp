@@ -1,6 +1,6 @@
-#include "kovar/ui_host/android_host.hpp"
+#include "kova/ui_host/android_host.hpp"
 
-namespace kovar::ui_host {
+namespace kova::ui_host {
 namespace {
 
 using HostState = AndroidNativeHost::State;
@@ -68,4 +68,4 @@ std::string AndroidAgentBridge::act(std::string_view request, std::stop_token ca
     return bridge_.act(request, cancel);
 }
 
-} // namespace kovar::ui_host
+} // namespace kova::ui_host

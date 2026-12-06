@@ -2,7 +2,7 @@
 
 #include "../view_backend/utf8.hpp"
 
-namespace kovar::ui {
+namespace kova::ui {
 namespace {
 using namespace workbench;
 using view_backend::detail::valid_utf8;
@@ -608,4 +608,4 @@ bool CodeEditor::composing() const noexcept { return impl_->preedit.has_value();
 WorkbenchRange CodeEditor::visible_lines() const noexcept { return impl_->lines; }
 NodeId CodeEditor::node() const noexcept { return impl_->root; }
 
-} // namespace kovar::ui
+} // namespace kova::ui

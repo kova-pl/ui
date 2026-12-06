@@ -5,17 +5,17 @@ defines the card, control, and preview styles.
 
 ```sh
 # Live preview server
-KOVAR_BIN=/path/to/kovar ./build/kovar-ui dev examples/showcase
+KOVA_BIN=/path/to/kova ./build/kova-ui dev examples/showcase
 
 # Static SSR/Web bundle
-./build/kovar-ui build examples/showcase/main.kova --target=web \
+./build/kova-ui build examples/showcase/main.kova --target=web \
   -o examples/showcase/dist
 
 # Headless source and SSR checks
-./build/kovar-ui check examples/showcase/main.kova
+./build/kova-ui check examples/showcase/main.kova
 
 # Exercise the mounted controls and print their rendered values
-/path/to/kovar run examples/showcase/main.kova
+/path/to/kova run examples/showcase/main.kova
 ```
 
 The native command mounts a reactive graph and dispatches the controls against

@@ -1,4 +1,4 @@
-"""Standalone Unicode text editing model for Kovar UI host semantics v1."""
+"""Standalone Unicode text editing model for Kova UI host semantics v1."""
 
 from .bidi import (
     Affinity,

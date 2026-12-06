@@ -1,7 +1,7 @@
-#include "kovar/ui/canvas.hpp"
-#include "kovar/ui/layout_pipeline.hpp"
-#include "kovar/view_backend/html_emitter.hpp"
-#include "kovar/view_backend/kview_verifier.hpp"
+#include "kova/ui/canvas.hpp"
+#include "kova/ui/layout_pipeline.hpp"
+#include "kova/view_backend/html_emitter.hpp"
+#include "kova/view_backend/kview_verifier.hpp"
 
 #include "../src/ui/canvas_replay.hpp"
 
@@ -14,7 +14,7 @@
 #include <iostream>
 #include <numbers>
 
-using namespace kovar::ui;
+using namespace kova::ui;
 
 namespace {
 
@@ -63,7 +63,7 @@ void test_retained_tape() {
     spec.style.height = 24;
     const auto node = layout.create_node(root, spec);
     (void)layout.commit();
-    check((layout.node(node).boundary_flags & kovar::view_backend::BOUNDARY_REPAINT_LAYER) != 0, "canvas owns a paint layer");
+    check((layout.node(node).boundary_flags & kova::view_backend::BOUNDARY_REPAINT_LAYER) != 0, "canvas owns a paint layer");
 
     CanvasRecorder recorder;
     recorder.save();
@@ -95,7 +95,7 @@ void test_retained_tape() {
     check(layout.trace().relayout_nodes == 0 && !layout.visited_in_last_layout(root),
           "canvas update leaves parent layout untouched");
     check(layout.trace().repaint_layers == 1 && repaint.size() == 1 &&
-          repaint.op(0).opcode == KOVAR_MOUNT_SET_PAINT && repaint.op(0).node_id == node,
+          repaint.op(0).opcode == KOVA_MOUNT_SET_PAINT && repaint.op(0).node_id == node,
           "canvas update repaints only its own layer");
     actual.render_tape(layout.canvas_tape(node));
     for (int y = 0; y < 24; ++y) {
@@ -303,7 +303,7 @@ void test_singular_gradient_mask() {
 }
 
 void test_canvas_html(std::ostream* browser) {
-    using namespace kovar::view_backend;
+    using namespace kova::view_backend;
     CanvasRecorder recorder;
     recorder.save();
     recorder.rect(0, 0, 36, 24);
@@ -378,14 +378,14 @@ void test_canvas_html(std::ostream* browser) {
     check(assets && assets->css.find("contain:size paint") != std::string::npos,
           "HTML Canvas2D needs a contained paint layer");
     const auto payload = encode_ssr_canvas_tape({first});
-    const auto marker = "data-kovar-canvas-tape=\"" + payload + '"';
+    const auto marker = "data-kova-canvas-tape=\"" + payload + '"';
     check(assets->html.find(marker) != std::string::npos &&
           assets->html.find("getContext('2d')") != std::string::npos &&
-          assets->html.find("data-kovar-wgsl") == std::string::npos, "SSR Canvas2D payload or replay is missing");
+          assets->html.find("data-kova-wgsl") == std::string::npos, "SSR Canvas2D payload or replay is missing");
     check(assets->html.find("</script>") == assets->html.rfind("</script>"),
           "canvas text escaped its binary attribute");
     const auto plain = render_ssg(compile_view_hir_to_ssr(hir));
-    check(plain && plain->html.find("data-kovar-canvas-tape") == std::string::npos &&
+    check(plain && plain->html.find("data-kova-canvas-tape") == std::string::npos &&
           plain->html.find("<script") == std::string::npos, "plain Canvas picked up a replay script");
     std::vector<char> storage(assets->html.size());
     SsrBuffer output(storage);
@@ -456,7 +456,7 @@ const assert = (test, message) => { if (!test) throw new Error(message); };
 const canvas = document.querySelector('canvas');
 const ctx = canvas.getContext('2d', {willReadFrequently: true});
 const parent = canvas.parentElement;
-const attribute = 'data-kovar-canvas-tape';
+const attribute = 'data-kova-canvas-tape';
 const width = canvas.getBoundingClientRect().width;
 const height = canvas.getBoundingClientRect().height;
 const geometry = () => JSON.stringify([parent.getBoundingClientRect(), canvas.getBoundingClientRect()]);
@@ -503,7 +503,7 @@ new MutationObserver(records => mutations.push(...records)).observe(parent, {att
             }
         }
         assert(redInk > 0 && blueInk > 0, 'paragraph span inks missing');
-        const geometryApi = document[Symbol.for('kovar.canvas2d')];
+        const geometryApi = document[Symbol.for('kova.canvas2d')];
         const paragraphs = geometryApi.paragraphs(canvas);
         assert(paragraphs.length === 2 && paragraphs[0].origin_x === 1.125, 'paragraph geometry missing');
         const paragraph = paragraphs[0];

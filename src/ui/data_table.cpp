@@ -2,7 +2,7 @@
 
 #include <set>
 
-namespace kovar::ui {
+namespace kova::ui {
 namespace {
 using namespace workbench;
 
@@ -285,4 +285,4 @@ WorkbenchRange DataTable::visible_rows() const noexcept { return impl_->rows; }
 WorkbenchRange DataTable::visible_columns() const noexcept { return impl_->cols; }
 std::optional<TableSort> DataTable::sort_order() const noexcept { return impl_->sort; }
 
-} // namespace kovar::ui
+} // namespace kova::ui

@@ -386,10 +386,10 @@ function renderPreview(state) {
   if (key !== lastPreviewKey) {
     lastPreviewKey = key;
     elements.previewFrame.title =
-      `Kovar UI preview for revision ${preview.revision}`;
+      `Kova UI preview for revision ${preview.revision}`;
     elements.previewFrame.srcdoc = renderPreviewDocument(preview.tree, {
       revision: preview.revision,
-      title: `Kovar UI preview \u00b7 revision ${preview.revision}`,
+      title: `Kova UI preview \u00b7 revision ${preview.revision}`,
     });
   }
 }

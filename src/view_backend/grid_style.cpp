@@ -1,10 +1,10 @@
-#include "kovar/view_backend/grid_style.hpp"
+#include "kova/view_backend/grid_style.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
 
-namespace kovar::view_backend {
+namespace kova::view_backend {
 namespace {
 
 constexpr std::string_view whitespace = " \t\r\n\f";
@@ -76,4 +76,4 @@ std::optional<GridPlacement> parse_grid_placement(std::string_view text) {
     return {};
 }
 
-} // namespace kovar::view_backend
+} // namespace kova::view_backend

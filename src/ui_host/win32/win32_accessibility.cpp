@@ -13,7 +13,7 @@
 #include <climits>
 #include <ranges>
 
-namespace kovar::ui_host::detail {
+namespace kova::ui_host::detail {
 
 std::shared_ptr<const UiaTree> UiaWindow::read() const {
     const auto window = hwnd();
@@ -302,4 +302,4 @@ LRESULT uia_window_provider(const std::shared_ptr<UiaWindow>& window, WPARAM wpa
     return result;
 }
 
-} // namespace kovar::ui_host::detail
+} // namespace kova::ui_host::detail

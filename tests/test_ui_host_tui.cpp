@@ -1,6 +1,6 @@
-#include "kovar/common/json.hpp"
-#include "kovar/ui_host/tui_host.hpp"
-#include "kovar_client.hpp"
+#include "kova/common/json.hpp"
+#include "kova/ui_host/tui_host.hpp"
+#include "kova_client.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -9,7 +9,7 @@
 #include <source_location>
 #include <thread>
 
-#ifdef KOVAR_TUI_TEST_PTY
+#ifdef KOVA_TUI_TEST_PTY
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -24,11 +24,11 @@
 
 namespace {
 
-using namespace kovar::ui;
-using namespace kovar::ui_host;
-using namespace kovar::view_backend;
-using namespace kovar::ui_tool;
-using kovar::common::JsonReader;
+using namespace kova::ui;
+using namespace kova::ui_host;
+using namespace kova::view_backend;
+using namespace kova::ui_tool;
+using kova::common::JsonReader;
 using namespace std::chrono_literals;
 
 void check(bool condition, std::source_location at = std::source_location::current()) {
@@ -432,7 +432,7 @@ void test_agent_policy_and_overlay() {
     check(remounted.has_value());
 }
 
-#ifdef KOVAR_TUI_TEST_PTY
+#ifdef KOVA_TUI_TEST_PTY
 void test_pty_renderer() {
     int terminal, process;
     winsize size{5, 20, 0, 0};
@@ -543,7 +543,7 @@ void test_cli(const std::filesystem::path& tool) {
     check(simulated.status == 0 && simulated.out.starts_with("Terminal view\nDraft👩‍💻\n"));
     check(simulated.out.find('\x1b') == std::string::npos);
     check(run_process(tool, {"run", "--target=tui", view_path.string(), "--size=0x10"}).status == 2);
-#ifdef KOVAR_TUI_TEST_PTY
+#ifdef KOVA_TUI_TEST_PTY
     test_cli_pty(tool, view_path);
 #endif
 }
@@ -560,7 +560,7 @@ int main(int argc, char** argv) {
     test_focus_and_scroll();
     test_terminal_intrinsic_insets();
     test_agent_policy_and_overlay();
-#ifdef KOVAR_TUI_TEST_PTY
+#ifdef KOVA_TUI_TEST_PTY
     test_pty_renderer();
 #endif
 }

@@ -1,16 +1,16 @@
 #pragma once
 
-#include "kovar/common/json.hpp"
-#include "kovar/ui_host/apple_common.hpp"
+#include "kova/common/json.hpp"
+#include "kova/ui_host/apple_common.hpp"
 
 #include <TargetConditionals.h>
 
 #if TARGET_OS_IOS || (TARGET_OS_OSX && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 260000)
-#define KOVAR_APPLE_LEGACY_CHARCONV 1
+#define KOVA_APPLE_LEGACY_CHARCONV 1
 #else
-#define KOVAR_APPLE_LEGACY_CHARCONV 0
+#define KOVA_APPLE_LEGACY_CHARCONV 0
 #endif
-#if KOVAR_APPLE_LEGACY_CHARCONV
+#if KOVA_APPLE_LEGACY_CHARCONV
 #include <cerrno>
 #include <xlocale.h>
 #endif
@@ -27,7 +27,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace kovar::ui_host::apple_common {
+namespace kova::ui_host::apple_common {
 
 using common::Json;
 using view_backend::AgentDomainKind;
@@ -63,7 +63,7 @@ inline const char* boolean_json(bool value) {
     return value ? "true" : "false";
 }
 
-#if KOVAR_APPLE_LEGACY_CHARCONV
+#if KOVA_APPLE_LEGACY_CHARCONV
 // Older Apple deployments lack libc++'s floating-point charconv entry points.
 inline locale_t numeric_locale() {
     static const locale_t locale = newlocale(LC_NUMERIC_MASK, "C", nullptr);
@@ -74,7 +74,7 @@ inline locale_t numeric_locale() {
 template<class T>
 std::optional<T> parse_floating(std::string_view text) {
     T value = 0;
-#if KOVAR_APPLE_LEGACY_CHARCONV
+#if KOVA_APPLE_LEGACY_CHARCONV
     const std::string terminated(text);
     char* end = nullptr;
     errno = 0;
@@ -92,7 +92,7 @@ std::optional<T> parse_floating(std::string_view text) {
 template<class T>
 std::string number_json(T value) {
     char buffer[96];
-#if KOVAR_APPLE_LEGACY_CHARCONV
+#if KOVA_APPLE_LEGACY_CHARCONV
     if constexpr (std::is_floating_point_v<T>) {
         if (!std::isfinite(value)) return "null";
         for (int digits = 1; digits <= std::numeric_limits<T>::max_digits10; ++digits) {
@@ -1394,6 +1394,6 @@ struct AgentBridge {
     }
 };
 
-} // namespace kovar::ui_host::apple_common
+} // namespace kova::ui_host::apple_common
 
-#undef KOVAR_APPLE_LEGACY_CHARCONV
+#undef KOVA_APPLE_LEGACY_CHARCONV

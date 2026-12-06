@@ -1,7 +1,7 @@
-#include "kovar/dev/dev_daemon.hpp"
-#include "kovar/view_backend/html_emitter.hpp"
-#include "kovar/view_backend/kview_wire.hpp"
-#include "kovar/view_backend/view_hir.hpp"
+#include "kova/dev/dev_daemon.hpp"
+#include "kova/view_backend/html_emitter.hpp"
+#include "kova/view_backend/kview_wire.hpp"
+#include "kova/view_backend/view_hir.hpp"
 #include "view_hir_lowerer.hpp"
 
 #include <algorithm>
@@ -26,8 +26,8 @@
 namespace {
 
 namespace fs = std::filesystem;
-using namespace kovar::dev;
-using namespace kovar::view_backend;
+using namespace kova::dev;
+using namespace kova::view_backend;
 using Clock = std::chrono::steady_clock;
 
 constexpr size_t kSsrDynamicNodes = 1000;
@@ -83,7 +83,7 @@ Options parse_options(int argc, char** argv) {
         };
         if (arg == "--help" || arg == "-h") {
             std::cout
-                << "usage: kovar_ui_b9_bench [--iterations=N] [--warmup=N] [--packages=N]\n"
+                << "usage: kova_ui_b9_bench [--iterations=N] [--warmup=N] [--packages=N]\n"
                    "       [--smoke] [--json] [--check]\n"
                    "       [--ssr-budget-us=N] [--refresh-budget-ms=N]\n";
             std::exit(0);
@@ -237,7 +237,7 @@ public:
         std::random_device random;
         do {
             root = fs::temp_directory_path() /
-                ("kovar-ui-b9-" + std::to_string(random()) + "-" +
+                ("kova-ui-b9-" + std::to_string(random()) + "-" +
                  std::to_string(Clock::now().time_since_epoch().count()));
         } while (!fs::create_directory(root));
     }
@@ -279,7 +279,7 @@ std::string_view after(std::string_view source, std::string_view prefix) {
 }
 
 ViewHirUnit lower_card(std::string_view package, std::string_view source) {
-    using kovar::ui_tool::detail::quote;
+    using kova::ui_tool::detail::quote;
     const auto padding = after(source, "padding: Edges.all(");
     uint32_t result = 0;
     const auto parsed = std::from_chars(padding.data(), padding.data() + padding.size(), result);
@@ -287,10 +287,10 @@ ViewHirUnit lower_card(std::string_view package, std::string_view source) {
               *parsed.ptr == ')', "benchmark source padding is invalid");
     const auto text = after(source, "text: Rx.const(\"");
 
-    // Minimal kovar.analysis.v1 fixture for the card, with the edited literals
-    // substituted at save time. Use the same ViewHIR lowerer as kovar-ui dev.
+    // Minimal kova.analysis.v1 fixture for the card, with the edited literals
+    // substituted at save time. Use the same ViewHIR lowerer as kova-ui dev.
     const auto document = R"json({
-        "schema":"kovar.analysis.v1","pointer_bytes":8,"byte_order":"little",
+        "schema":"kova.analysis.v1","pointer_bytes":8,"byte_order":"little",
         "sources":[{"id":1,"from_bundled":true}],
         "structs":[{"type_ref":"struct:Style","qualified_name":"x.ui.Style"}],
         "enums":[{"type_ref":"enum:ColorToken","qualified_name":"x.ui.ColorToken"}],
@@ -313,7 +313,7 @@ ViewHirUnit lower_card(std::string_view package, std::string_view source) {
                  "text=",["call","$impl.Rx.const$str$",["str",)json" +
                     quote(quote(text.substr(0, text.find('"')))) + R"json(]]]]]]}]
     })json";
-    auto lowered = kovar::ui_tool::lower_analysis_json(document, {.emit_view_hir_jsonl = false});
+    auto lowered = kova::ui_tool::lower_analysis_json(document, {.emit_view_hir_jsonl = false});
     if (!lowered.ok()) throw std::runtime_error(lowered.diagnostics.front().message);
     check(lowered.views.size() == 1, "benchmark card did not lower to one view");
     return std::move(lowered.views.front());
@@ -432,7 +432,7 @@ void print_json(const Options& options, const SsrResult& ssr, const RefreshResul
     const bool budget_pass = ssr.timings.p95 <= options.ssr_p95_budget_us &&
         refresh.timings.p95 <= options.refresh_p95_budget_ms;
     std::cout << std::fixed << std::setprecision(4)
-              << "{\"schema\":\"kovar.ui.bench.b9.v1\""
+              << "{\"schema\":\"kova.ui.bench.b9.v1\""
               << ",\"ssr\":{\"nodes\":" << ssr.nodes
               << ",\"iterations\":" << options.ssr_iterations
               << ",\"warmup\":" << options.ssr_warmup
@@ -490,7 +490,7 @@ int main(int argc, char** argv) {
             refresh.timings.p95 <= options.refresh_p95_budget_ms;
         return options.enforce_budget && !budget_pass ? 1 : 0;
     } catch (const std::exception& error) {
-        std::cerr << "kovar-ui-b9-bench: " << error.what() << '\n';
+        std::cerr << "kova-ui-b9-bench: " << error.what() << '\n';
         return 2;
     }
 }

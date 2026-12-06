@@ -1,8 +1,8 @@
 #pragma once
 
-#include "kovar/ui/prepared_text.hpp"
+#include "kova/ui/prepared_text.hpp"
 
-namespace kovar::ui {
+namespace kova::ui {
 
 PreparedTextHandle shape_platform_text(std::string_view text, uint32_t font, float size, float width,
                                        FontVariantNumeric numeric);
@@ -68,4 +68,4 @@ void append_grapheme_outline(TextOutline& outline, std::string_view text, const 
 
 } // namespace text_detail
 
-} // namespace kovar::ui
+} // namespace kova::ui

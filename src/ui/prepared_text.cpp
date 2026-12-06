@@ -1,12 +1,12 @@
-#include "kovar/ui/prepared_text.hpp"
+#include "kova/ui/prepared_text.hpp"
 #include "prepared_text_platform.hpp"
-#include "kovar/ui/layout_pipeline.hpp"
+#include "kova/ui/layout_pipeline.hpp"
 
 #include <unicode/ubidi.h>
 #include <unicode/ubrk.h>
 #include <unicode/uchar.h>
 #include <pango/pangocairo.h>
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
 #include "prepared_text_pango.hpp"
 #endif
 
@@ -23,7 +23,7 @@
 #include <thread>
 #include <type_traits>
 
-namespace kovar::ui {
+namespace kova::ui {
 namespace {
 
 constexpr float infinity = std::numeric_limits<float>::infinity();
@@ -293,7 +293,7 @@ TextEngine& text_engine() {
 
 } // namespace
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
 PreparedTextHandle prepare_pango_text(std::string_view text, uint32_t font, float size, float width,
                                      FontVariantNumeric numeric) {
     return text_engine().run([=] { return shape_pango_text(text, font, size, width, numeric); });
@@ -304,7 +304,7 @@ PreparedTextHandle prepare_native_text(std::string_view text, uint32_t font, flo
                                        FontVariantNumeric numeric) {
     if (!std::isfinite(size) || size <= 0 || std::isnan(width) || width < 0)
         throw std::invalid_argument("invalid prepared text dimensions");
-#if defined(__APPLE__) || defined(_WIN32) || defined(KOVAR_HAVE_GTK4)
+#if defined(__APPLE__) || defined(_WIN32) || defined(KOVA_HAVE_GTK4)
     if (auto prepared = text_engine().run([=] { return shape_platform_text(text, font, size, width, numeric); }))
         return prepared;
 #endif
@@ -1058,4 +1058,4 @@ ShapedParagraphHandle ShapedParagraphCache::shape(std::string_view text, std::sp
     return handle;
 }
 
-} // namespace kovar::ui
+} // namespace kova::ui

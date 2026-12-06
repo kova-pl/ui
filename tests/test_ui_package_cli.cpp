@@ -1,5 +1,5 @@
-#include "kovar_client.hpp"
-#include "kovar/common/json.hpp"
+#include "kova_client.hpp"
+#include "kova/common/json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,8 +11,8 @@
 namespace {
 
 namespace fs = std::filesystem;
-using kovar::common::JsonReader;
-using namespace kovar::ui_tool;
+using kova::common::JsonReader;
+using namespace kova::ui_tool;
 
 void check(bool condition, std::string_view message,
            std::source_location at = std::source_location::current()) {
@@ -68,13 +68,13 @@ bool is_package_compiler_target(std::string_view target) {
 }
 
 int packager(const std::string& name, const Arguments& args) {
-    std::ofstream log(std::getenv("KOVAR_UI_PACKAGE_TEST_LOG"), std::ios::app);
+    std::ofstream log(std::getenv("KOVA_UI_PACKAGE_TEST_LOG"), std::ios::app);
     log << name << '\n';
     log.close();
-    if (const auto fail = std::getenv("KOVAR_UI_PACKAGE_TEST_FAIL"); fail && fail == name) return 17;
-    if (name == "kovar") {
+    if (const auto fail = std::getenv("KOVA_UI_PACKAGE_TEST_FAIL"); fail && fail == name) return 17;
+    if (name == "kova") {
         if (args.front() == "build") {
-            if (std::getenv("KOVAR_UI_PACKAGE_TEST_SKIP_BUILD")) return 0;
+            if (std::getenv("KOVA_UI_PACKAGE_TEST_SKIP_BUILD")) return 0;
             check(fs::exists(args.at(1)), "compiler input path preserved");
             const auto output = after(args, "-o");
             check(fs::is_regular_file(property(args, "--link-lib=")), "compiler runtime archive");
@@ -83,7 +83,7 @@ int packager(const std::string& name, const Arguments& args) {
             check(args.front() == "check" && is_package_compiler_target(property(args, "--target=")),
                   "package compiler target");
             make_file(property(args, "--emit-analysis="), R"json({
-                "schema":"kovar.analysis.v1","pointer_bytes":8,
+                "schema":"kova.analysis.v1","pointer_bytes":8,
                 "sources":[{"id":1,"package":"x.ui","from_bundled":true}],
                 "functions":[{
                     "name":"page","package":"fixture","link_name":"page",
@@ -97,7 +97,7 @@ int packager(const std::string& name, const Arguments& args) {
     } else if (name == "gradle") {
         check(fs::is_regular_file(fs::path(after(args, "-p")) / "settings.gradle.kts"), "Gradle project");
         check(std::ranges::find(args, ":assembleRelease") != args.end(), "Gradle assemble");
-        const auto assets = fs::path(property(args, "-PkovarAssets=")) / "kovar";
+        const auto assets = fs::path(property(args, "-PkovaAssets=")) / "kova";
         size_t views = 0;
         for (const auto& entry : fs::directory_iterator(assets)) {
             check(entry.path().extension() == ".kview", "AAR portable app assets");
@@ -105,7 +105,7 @@ int packager(const std::string& name, const Arguments& args) {
             ++views;
         }
         check(views == 1, "AAR view count");
-        make_file(fs::path(property(args, "-PkovarBuildDir=")) / "outputs/aar/kovar-android-release.aar", "AAR");
+        make_file(fs::path(property(args, "-PkovaBuildDir=")) / "outputs/aar/kova-android-release.aar", "AAR");
     } else if (name == "xcrun") {
         if (args.front() == "lipo") {
             check(args.size() == 6 && fs::exists(args[2]) && fs::exists(args[3]), "lipo two valid slices");
@@ -113,7 +113,7 @@ int packager(const std::string& name, const Arguments& args) {
         } else if (args.at(2) == "clang") {
             const auto source = read_file(after(args, "-c"));
             check(source.find("0x4b,0x56,0x57,0x31") != source.npos, "Apple KView bytes");
-            check(source.find("kovar_demo_package_resources") != source.npos, "Apple resource accessor");
+            check(source.find("kova_demo_package_resources") != source.npos, "Apple resource accessor");
             make_file(after(args, "-o"), "object file");
         } else {
             check(args.at(2) == "libtool" && fs::is_regular_file(args.back()), "libtool object");
@@ -124,24 +124,24 @@ int packager(const std::string& name, const Arguments& args) {
         for (size_t i = 1; i + 1 < args.size(); ++i) {
             if (args[i] == "-library") check(fs::is_regular_file(args[i + 1]), "XCFramework library");
             if (args[i] == "-headers")
-                check(fs::is_regular_file(fs::path(args[i + 1]) / "kovar_demo_package_resources.h"),
+                check(fs::is_regular_file(fs::path(args[i + 1]) / "kova_demo_package_resources.h"),
                       "XCFramework header");
         }
         make_file(fs::path(after(args, "-output")) / "Info.plist", "XCFramework");
     } else if (name == "appimagetool") {
         const fs::path app = args.front();
-        check(read_file(app / "org.kovar.app_demo_package.desktop").find("Exec=demo-package") != std::string::npos,
+        check(read_file(app / "org.kova.app_demo_package.desktop").find("Exec=demo-package") != std::string::npos,
               "AppImage desktop entry");
         check(fs::exists(app / "usr/bin/demo-package") && fs::exists(app / "AppRun"), "AppImage launcher");
         make_file(args.at(1), "AppImage");
     } else if (name == "flatpak") {
         if (args.front() == "build-init") {
-            check(args.at(2) == "org.kovar.app_demo_package", "Flatpak app ID");
+            check(args.at(2) == "org.kova.app_demo_package", "Flatpak app ID");
             fs::create_directories(args.at(1));
         } else if (args.front() == "build-finish") {
             const fs::path app = args.back();
             check(fs::is_regular_file(app / "files/bin/demo-package") &&
-                  fs::is_regular_file(app / "files/share/applications/org.kovar.app_demo_package.desktop"),
+                  fs::is_regular_file(app / "files/share/applications/org.kova.app_demo_package.desktop"),
                   "Flatpak executable and desktop entry");
         } else if (args.front() == "build-export") {
             fs::create_directories(args.at(1));
@@ -158,7 +158,7 @@ int packager(const std::string& name, const Arguments& args) {
 
 void fake_tools(const fs::path& self, const fs::path& tools) {
     fs::create_directory(tools);
-    for (const auto* name : {"kovar", "xcrun", "xcodebuild", "appimagetool", "flatpak"}) {
+    for (const auto* name : {"kova", "xcrun", "xcodebuild", "appimagetool", "flatpak"}) {
         const auto tool = tools / (std::string(name) + self.extension().string());
         fs::copy_file(self, tool);
     }
@@ -169,17 +169,17 @@ void fake_tools(const fs::path& self, const fs::path& tools) {
     constexpr char separator = ':';
 #endif
     environment("PATH", tools.string() + separator + (previous_path ? previous_path : ""));
-    environment("KOVAR_BIN", (tools / ("kovar" + self.extension().string())).string());
+    environment("KOVA_BIN", (tools / ("kova" + self.extension().string())).string());
 #ifdef _WIN32
     const auto launcher = tools / "launchers" / ("gradle" + self.extension().string());
     fs::create_directories(launcher.parent_path());
     fs::copy_file(self, launcher);
     write_file(tools / "gradle.bat", "@\"%~dp0launchers\\gradle.exe\" %*\r\n");
-    environment("KOVAR_GRADLE", "");
+    environment("KOVA_GRADLE", "");
 #else
     const auto gradle = tools / ("gradle" + self.extension().string());
     fs::copy_file(self, gradle);
-    environment("KOVAR_GRADLE", (tools / ("gradle" + self.extension().string())).string());
+    environment("KOVA_GRADLE", (tools / ("gradle" + self.extension().string())).string());
 #endif
 }
 
@@ -212,11 +212,11 @@ void package_cli(const fs::path& self, const fs::path& built_tool) {
     batch_arguments_reject_cmd_expansion(tools);
     batch_launcher_ignores_working_directory(root, self);
 #endif
-    environment("KOVAR_UI_PACKAGE_TEST_LOG", log.string());
+    environment("KOVA_UI_PACKAGE_TEST_LOG", log.string());
     const auto tool = tools / built_tool.filename();
     fs::copy_file(built_tool, tool);
     for (const auto* platform : {"apple-darwin", "unknown-linux-gnu", "pc-windows-msvc"}) {
-        make_file(tools / "lib" / (std::string(test_arch()) + '-' + platform) / "libkovar_kview_rt.a", "archive");
+        make_file(tools / "lib" / (std::string(test_arch()) + '-' + platform) / "libkova_kview_rt.a", "archive");
     }
 
     // Spaces and shell metacharacters exercise argv passing without shell parsing.
@@ -246,7 +246,7 @@ void package_cli(const fs::path& self, const fs::path& built_tool) {
           "deterministic dry run");
     check(!fs::exists(output) && !fs::exists(log), "dry run has no tool or output side effects");
     const auto parsed = JsonReader(dry.out).read();
-    check(parsed.at("schema").text() == "kovar.ui.package.v1", "manifest version");
+    check(parsed.at("schema").text() == "kova.ui.package.v1", "manifest version");
     const auto& artifacts = parsed.at("artifacts").items();
     constexpr std::array targets{"android", "ios", "macos", "linux", "windows", "web"};
     constexpr std::array formats{"aar", "xcframework", "app", "appimage", "exe", "web"};
@@ -263,7 +263,7 @@ void package_cli(const fs::path& self, const fs::path& built_tool) {
     status(mac_library, 0);
     check(mac_library.out.find("macosx") != std::string::npos && mac_library.out.find("lipo") != std::string::npos &&
           mac_library.out.find("iphoneos") == std::string::npos, "macOS xcframework plan");
-    const auto project = root / "kovar project";
+    const auto project = root / "kova project";
     fs::create_directory(project);
     status(run_process(tool, {"package", "--target=web", "--input=" + project.string(),
                               "--out=" + output.string(), "--dry-run"}), 0);
@@ -279,7 +279,7 @@ void package_cli(const fs::path& self, const fs::path& built_tool) {
     status(run_process(tool, {"package", "--target=web", "--input=" + source.string(),
                               "--out=" + source.string(), "--dry-run"}), 2);
     const auto overlap = root / "overlap";
-    const auto exact_input = overlap / "web" / "kovar-project";
+    const auto exact_input = overlap / "web" / "kova-project";
     const auto ancestor_input = overlap / "web" / "nested" / "nested";
     make_file(exact_input / "keep.txt", "exact");
     make_file(ancestor_input / "keep.txt", "ancestor");
@@ -314,26 +314,26 @@ void package_cli(const fs::path& self, const fs::path& built_tool) {
     check(read_file(output / "windows/demo-package.exe") == "native executable", "Windows artifact");
     const auto web = output / "web/demo-package";
     check(read_file(web / "index.html").find("Package fixture") != std::string::npos &&
-          fs::is_regular_file(web / "kovar-ui-resume.mjs"), "static SSR web artifact");
+          fs::is_regular_file(web / "kova-ui-resume.mjs"), "static SSR web artifact");
     check(read_file(log).find("appimagetool") != std::string::npos, "platform packagers executed");
 
     // A failed tool preserves the already published release even if prior
     // targets in the same plan finished successfully.
     write_file(output / "android/demo-package.aar", "prior Android release");
-    environment("KOVAR_UI_PACKAGE_TEST_FAIL", "appimagetool");
+    environment("KOVA_UI_PACKAGE_TEST_FAIL", "appimagetool");
     const auto failed = package("all", {"--json"});
     status(failed, 17);
     check(failed.out.empty() && failed.err.find("appimagetool") != std::string::npos, "tool failure surfaced");
     check(read_file(output / "android/demo-package.aar") == "prior Android release" &&
           read_file(manifest_file) == dry.out, "failed build preserved outputs");
-    environment("KOVAR_UI_PACKAGE_TEST_FAIL", "");
+    environment("KOVA_UI_PACKAGE_TEST_FAIL", "");
 
-    environment("KOVAR_UI_PACKAGE_TEST_SKIP_BUILD", "1");
+    environment("KOVA_UI_PACKAGE_TEST_SKIP_BUILD", "1");
     const auto incomplete = package("macos", {"--json"});
     status(incomplete, 1);
     check(incomplete.out.empty() && incomplete.err.find("incomplete app bundle") != std::string::npos &&
           read_file(manifest_file) == dry.out, "incomplete bundle preserved manifest");
-    environment("KOVAR_UI_PACKAGE_TEST_SKIP_BUILD", "");
+    environment("KOVA_UI_PACKAGE_TEST_SKIP_BUILD", "");
 
     status(package("linux", {"--format=flatpak"}), 0);
     check(read_file(output / "linux/demo-package.flatpak") == "Flatpak", "Flatpak artifact");
@@ -344,15 +344,15 @@ void package_cli(const fs::path& self, const fs::path& built_tool) {
     status(package("web"), 0);
     check(!fs::exists(web / "stale.html"), "repeat build replaces complete web bundle");
     for (const auto& entry : fs::directory_iterator(output))
-        check(!entry.path().filename().string().starts_with("kovar-ui-"), "scratch cleanup");
+        check(!entry.path().filename().string().starts_with("kova-ui-"), "scratch cleanup");
 }
 
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (std::getenv("KOVAR_UI_PACKAGE_TEST_LOG"))
+    if (std::getenv("KOVA_UI_PACKAGE_TEST_LOG"))
         return packager(fs::path(argv[0]).stem().string(), Arguments(argv + 1, argv + argc));
-    check(argc == 2, "expected kovar-ui path");
+    check(argc == 2, "expected kova-ui path");
     package_cli(fs::canonical(argv[0]), fs::canonical(argv[1]));
     return 0;
 } catch (const std::exception& error) {

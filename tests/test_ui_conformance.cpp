@@ -1,7 +1,7 @@
 #include "evidence.hpp"
 #include "settings_suite.hpp"
 
-#include "kovar/common/sha256.hpp"
+#include "kova/common/sha256.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -53,12 +53,12 @@ public:
         std::random_device random;
         for (int attempt = 0; attempt < 32; ++attempt) {
             path = fs::temp_directory_path() /
-                ("kovar-ui-conformance-" + std::to_string(random()) + "-" +
+                ("kova-ui-conformance-" + std::to_string(random()) + "-" +
                  std::to_string(random()));
             if (fs::create_directory(path)) break;
         }
         check(!path.empty() && fs::is_directory(path), "create fixture copy");
-        fs::copy(fs::path(KOVAR_UI_SOURCE_DIR) / "conformance/fixtures", path,
+        fs::copy(fs::path(KOVA_UI_SOURCE_DIR) / "conformance/fixtures", path,
                  fs::copy_options::recursive | fs::copy_options::overwrite_existing);
     }
     ~FixtureCopy() {
@@ -75,7 +75,7 @@ public:
 
 void expect_failure(const fs::path& path, std::string_view diagnostic) {
     try {
-        (void)kovar::conformance::verify_settings_suite(path);
+        (void)kova::conformance::verify_settings_suite(path);
     } catch (const std::runtime_error& error) {
         check(std::string_view(error.what()).find(diagnostic) != std::string_view::npos,
               error.what());
@@ -90,14 +90,14 @@ void test_policy_change_invalidates_sidecar() {
         const auto view_path = copy.fixture("settings_page.view.json");
         auto view = read_text(view_path);
         view = replace_once(std::move(view),
-            R"("kind": "input", "label": "Project name", "value": "Kovar UI")",
-            R"("kind": "input", "label": "Project name", "policy": "Confirm", "confirmation_prompt": "Change project name?", "value": "Kovar UI")");
+            R"("kind": "input", "label": "Project name", "value": "Kova UI")",
+            R"("kind": "input", "label": "Project name", "policy": "Confirm", "confirmation_prompt": "Change project name?", "value": "Kova UI")");
         write_text(view_path, view);
         const auto manifest_path = copy.fixture("settings_page.agent.v1.json");
         auto manifest = read_text(manifest_path);
         manifest = replace_once(std::move(manifest),
-            "5caa8abc94977fcf408af1f747754ae6128afea3563175bec87ae393dd62cbef",
-            kovar::common::sha256_hex(view));
+            "5ac498b9cf9155668cfedc56c50d58667e8aac397ec622d336e095c440dafb4b",
+            kova::common::sha256_hex(view));
         write_text(manifest_path, manifest);
         expect_failure(copy.path, "policy differs for d:2:1");
     }
@@ -112,8 +112,8 @@ void test_policy_change_invalidates_sidecar() {
         const auto manifest_path = copy.fixture("settings_page.agent.v1.json");
         auto manifest = read_text(manifest_path);
         manifest = replace_once(std::move(manifest),
-            "5caa8abc94977fcf408af1f747754ae6128afea3563175bec87ae393dd62cbef",
-            kovar::common::sha256_hex(view));
+            "5ac498b9cf9155668cfedc56c50d58667e8aac397ec622d336e095c440dafb4b",
+            kova::common::sha256_hex(view));
         write_text(manifest_path, manifest);
         expect_failure(copy.path, "policy differs for d:2:3");
     }
@@ -155,7 +155,7 @@ void test_snapshot_requires_complete_active_inventory() {
         FixtureCopy copy;
         const auto snapshot_path = copy.fixture("settings_snapshot.expected.json");
         auto snapshot = read_text(snapshot_path);
-        snapshot = replace_once(std::move(snapshot), R"("value": "Kovar UI")",
+        snapshot = replace_once(std::move(snapshot), R"("value": "Kova UI")",
                                 R"("value": "A different view")");
         write_text(snapshot_path, snapshot);
         expect_failure(copy.path, "snapshot entry differs at value");
@@ -188,8 +188,8 @@ void test_trajectory_replays_decisions_state_and_history() {
         const auto trajectory_path = copy.fixture("settings_trajectory.expected.json");
         auto trajectory = read_text(trajectory_path);
         trajectory = replace_once(std::move(trajectory),
-            R"("previous": "Kovar UI", "value": "Agent project")",
-            R"("previous": "Kovar UI", "value": "Wrong history")");
+            R"("previous": "Kova UI", "value": "Agent project")",
+            R"("previous": "Kova UI", "value": "Wrong history")");
         write_text(trajectory_path, trajectory);
         expect_failure(copy.path, "history differs at value");
     }
@@ -255,12 +255,12 @@ void test_trajectory_replays_decisions_state_and_history() {
     }
 }
 
-std::vector<kovar::conformance::EvidenceRecord> evidence_for(
-    const kovar::conformance::SettingsConformance& suite,
+std::vector<kova::conformance::EvidenceRecord> evidence_for(
+    const kova::conformance::SettingsConformance& suite,
     std::string_view host, std::string_view build_digest) {
-    std::vector<kovar::conformance::EvidenceRecord> records;
+    std::vector<kova::conformance::EvidenceRecord> records;
     for (const auto& item : suite.cases) {
-        records.push_back(kovar::conformance::make_evidence_record(
+        records.push_back(kova::conformance::make_evidence_record(
             std::string(host), item.id, "pass", item.expected_approval,
             std::string(build_digest), suite));
     }
@@ -268,7 +268,7 @@ std::vector<kovar::conformance::EvidenceRecord> evidence_for(
 }
 
 void expect_evidence_error(
-    const kovar::conformance::EvidenceValidation& validation,
+    const kova::conformance::EvidenceValidation& validation,
     std::string_view diagnostic) {
     check(!validation.ok(), "invalid evidence unexpectedly verified");
     check(std::ranges::any_of(validation.errors, [&](const std::string& error) {
@@ -278,9 +278,9 @@ void expect_evidence_error(
 }
 
 void test_evidence_policy_and_approval_invalidation() {
-    using namespace kovar::conformance;
+    using namespace kova::conformance;
     const auto suite = verify_settings_suite(
-        fs::path(KOVAR_UI_SOURCE_DIR) / "conformance/fixtures");
+        fs::path(KOVA_UI_SOURCE_DIR) / "conformance/fixtures");
     const std::string host_build = "simulator-binary-v1";
     const auto build_digest = compute_evidence_build_digest(
         "sim", std::span(reinterpret_cast<const uint8_t*>(host_build.data()),
@@ -358,7 +358,7 @@ void test_evidence_policy_and_approval_invalidation() {
 
     try {
         (void)read_evidence_jsonl(
-            R"({"schema":"kovar.ui.evidence.v1","input_digest":"short","build_digest":"short","policy_digest":"bad","host":"sim","case_id":"x","status":"pass","approval":"not_required","trace":{"mount_ops":0,"relayout_nodes":0}})");
+            R"({"schema":"kova.ui.evidence.v1","input_digest":"short","build_digest":"short","policy_digest":"bad","host":"sim","case_id":"x","status":"pass","approval":"not_required","trace":{"mount_ops":0,"relayout_nodes":0}})");
         check(false, "malformed evidence parsed");
     } catch (const std::runtime_error& error) {
         check(std::string_view(error.what()).starts_with("line 1:"));
@@ -368,11 +368,11 @@ void test_evidence_policy_and_approval_invalidation() {
 } // namespace
 
 int main() {
-    using namespace kovar::conformance;
+    using namespace kova::conformance;
     const auto suite = verify_settings_suite(
-        std::filesystem::path(KOVAR_UI_SOURCE_DIR) / "conformance/fixtures");
+        std::filesystem::path(KOVA_UI_SOURCE_DIR) / "conformance/fixtures");
     check(suite.view_digest ==
-          "5caa8abc94977fcf408af1f747754ae6128afea3563175bec87ae393dd62cbef");
+          "5ac498b9cf9155668cfedc56c50d58667e8aac397ec622d336e095c440dafb4b");
     check(suite.policy_digest ==
           "2f579a47b814b23c0ad0ff71015ce0215fab8bcdcceb25629e14b5ebe299ede5");
     check(suite.cases.size() == 7);

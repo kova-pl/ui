@@ -1,14 +1,14 @@
-#include "kovar/ui_host/gtk4_host.hpp"
+#include "kova/ui_host/gtk4_host.hpp"
 
 #include <algorithm>
 #include <list>
 #include <utility>
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
 #include <gtk/gtk.h>
 #endif
 
-namespace kovar::ui_host {
+namespace kova::ui_host {
 namespace {
 
 constexpr std::string_view kAppearanceNamespace = "org.freedesktop.appearance";
@@ -19,7 +19,7 @@ const T* portal_value(const Gtk4PortalSettings& settings, std::string_view key) 
     return found == settings.values.end() ? nullptr : std::get_if<T>(&found->second);
 }
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
 constexpr auto kPortalService = "org.freedesktop.portal.Desktop";
 constexpr auto kPortalPath = "/org/freedesktop/portal/desktop";
 constexpr auto kSettingsInterface = "org.freedesktop.portal.Settings";
@@ -67,7 +67,7 @@ void append_uris(Gtk4FileDialogResult& result, GListModel* files) {
 
 struct FileOperation;
 using FileOperations = std::list<std::shared_ptr<FileOperation>>;
-constexpr auto kPendingFileChoosers = "kovar-gtk4-pending-file-choosers";
+constexpr auto kPendingFileChoosers = "kova-gtk4-pending-file-choosers";
 
 struct FileOperation {
     FileOperation(Gtk4FileDialogMode mode, Gtk4FileDialogCompletion completion)
@@ -327,7 +327,7 @@ private:
 
 } // namespace
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
 namespace detail {
 
 void cancel_native_file_choosers(GtkWidget* parent) {
@@ -361,10 +361,10 @@ Gtk4Appearance Gtk4NativeHost::portal_appearance() const {
     return appearance;
 }
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
 std::shared_ptr<Gtk4PortalBackend> make_gtk4_portal_backend(GDBusConnection* connection) {
     return std::make_shared<NativePortalBackend>(connection);
 }
 #endif
 
-} // namespace kovar::ui_host
+} // namespace kova::ui_host

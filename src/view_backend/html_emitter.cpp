@@ -1,12 +1,12 @@
-#include "kovar/ui/accessibility_role.hpp"
-#include "kovar/view_backend/html_emitter.hpp"
-#include "kovar/view_backend/grid_style.hpp"
+#include "kova/ui/accessibility_role.hpp"
+#include "kova/view_backend/html_emitter.hpp"
+#include "kova/view_backend/grid_style.hpp"
 
-#include "kovar/common/sha256.hpp"
-#include "kovar/runtime/rt_types.h"
-#include "kovar/ui/canvas.hpp"
-#include "kovar/view_backend/kview_verifier.hpp"
-#include "kovar/view_backend/wgsl.hpp"
+#include "kova/common/sha256.hpp"
+#include "kova/runtime/rt_types.h"
+#include "kova/ui/canvas.hpp"
+#include "kova/view_backend/kview_verifier.hpp"
+#include "kova/view_backend/wgsl.hpp"
 #include "utf8.hpp"
 
 #include <algorithm>
@@ -24,12 +24,12 @@
 #include <utility>
 
 #if defined(_MSC_VER)
-#define KOVAR_HTML_NOINLINE __declspec(noinline)
+#define KOVA_HTML_NOINLINE __declspec(noinline)
 #else
-#define KOVAR_HTML_NOINLINE [[gnu::noinline]]
+#define KOVA_HTML_NOINLINE [[gnu::noinline]]
 #endif
 
-namespace kovar::view_backend {
+namespace kova::view_backend {
 namespace detail {
 
 enum class HoleContext { Text, Attribute, Url, Capture };
@@ -540,13 +540,13 @@ std::string canvas_2d_bootstrap() {
               ", cellWords = " + number(ui::canvas_detail::cell_record_words) +
               ", boxWords = " + number(ui::canvas_detail::box_record_words) + ";\n";
     script += R"JS(
-const installed = Symbol.for('kovar.canvas2d');
+const installed = Symbol.for('kova.canvas2d');
 if (document[installed]) return;
 const geometries = new WeakMap();
 const empty = Object.freeze([]);
 document[installed] = Object.freeze({paragraphs: canvas => geometries.get(canvas) || empty});
-const attribute = 'data-kovar-canvas-tape';
-const selector = 'canvas[data-kovar-canvas-2d]';
+const attribute = 'data-kova-canvas-tape';
+const selector = 'canvas[data-kova-canvas-2d]';
 const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
 const clamp = (value, high = 1) => Math.max(0, Math.min(high, value));
 const rgba = (r, g, b, a) => `rgba(${clamp(r) * 255},${clamp(g) * 255},${clamp(b) * 255},${clamp(a)})`;
@@ -1285,7 +1285,7 @@ private:
                 }))
                 throw std::runtime_error("invalid SSR DOM event name for event " + number(id));
             require(names.insert(name).second, "duplicate SSR DOM event name");
-            html += " data-kovar-on-";
+            html += " data-kova-on-";
             html += name;
             html += "=\"" + number(descriptor->chunk) + ':' + number(callback->callback_id) + ':';
             if (!descriptor->capture.empty())
@@ -1456,10 +1456,10 @@ private:
         }
         std::string classes;
         add_class(classes, "position:absolute;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none");
-        html += "<canvas aria-hidden=\"true\" class=\"" + classes + "\" data-kovar-wgsl=\"";
+        html += "<canvas aria-hidden=\"true\" class=\"" + classes + "\" data-kova-wgsl=\"";
         write_html_string(HoleContext::Attribute, wgsl.text, append_to(html));
-        html += "\" data-kovar-uniforms=\"" + packed + '"';
-        if (checked.is_static) html += " data-kovar-shader-static";
+        html += "\" data-kova-uniforms=\"" + packed + '"';
+        if (checked.is_static) html += " data-kova-shader-static";
         html += "></canvas>";
     }
 
@@ -1546,27 +1546,27 @@ private:
         html += '<';
         html += tag;
         if (options_.enable_agent && depth == 1 && &build.view == &unit_.templates.front())
-            html += " data-kovar-agent";
-        if (properties.contains(PropertyId::ShaderSource)) html += " data-kovar-shader";
+            html += " data-kova-agent";
+        if (properties.contains(PropertyId::ShaderSource)) html += " data-kova-shader";
         emit_classes(html, node, slot, properties,
                      properties.contains(PropertyId::Direction) || reactive_styles.contains(PropertyId::Direction),
                      properties.contains(PropertyId::BorderWidth) || reactive_styles.contains(PropertyId::BorderWidth),
                      has_canvas_tape);
         if (has_canvas_tape) {
-            html += " data-kovar-canvas-2d data-kovar-canvas-tape=\"";
+            html += " data-kova-canvas-2d data-kova-canvas-tape=\"";
             html += encode_ssr_canvas_tape(*canvas->second);
             html += '"';
             canvas->second.reset();
         }
         const bool virtual_accessibility = properties.contains(PropertyId::VirtualAccessibility);
         if (anchor_node || dynamic_text || !node.event_bindings.empty() || virtual_accessibility)
-            html += " data-kovar-node=\"" + number(node.structural_slot_id) + '"';
+            html += " data-kova-node=\"" + number(node.structural_slot_id) + '"';
         if (virtual_accessibility) {
             const auto& provider = *properties.at(PropertyId::VirtualAccessibility);
             require(provider.codec_id == CodecId::Bool && provider.bits == 1 &&
                     (node.primitive == PrimitiveKind::Canvas || node.primitive == PrimitiveKind::View),
                     "invalid SSR virtual accessibility surface");
-            html += " data-kovar-virtual-accessibility";
+            html += " data-kova-virtual-accessibility";
         }
         auto role = ui::Role::None;
         if (const auto entry = properties.find(PropertyId::AccessibilityRole); entry != properties.end()) {
@@ -1764,16 +1764,16 @@ bool read_field(const FieldImport& field, const SsrDataSource& data, const SsrRo
         case 4: result.bits = load<uint32_t>(ptr); return true;
         case 8: result.bits = load<uint64_t>(ptr); return true;
         case 24: {
-            static_assert(sizeof(kovar_str_t) == 24);
-            const auto meta = load<uint8_t>(ptr + offsetof(kovar_str_t, u.sso.meta));
-            switch (meta & KOVAR_STR_TAG_MASK) {
-                case KOVAR_STR_TAG_SSO:
-                    if (meta > KOVAR_STR_INLINE_CAP) return false;
+            static_assert(sizeof(kova_str_t) == 24);
+            const auto meta = load<uint8_t>(ptr + offsetof(kova_str_t, u.sso.meta));
+            switch (meta & KOVA_STR_TAG_MASK) {
+                case KOVA_STR_TAG_SSO:
+                    if (meta > KOVA_STR_INLINE_CAP) return false;
                     result.text = {reinterpret_cast<const char*>(ptr), meta};
                     return true;
-                case KOVAR_STR_TAG_STATIC: case KOVAR_STR_TAG_ISLAND: {
-                    const auto len = load<uint32_t>(ptr + offsetof(kovar_str_t, u.view.len));
-                    const auto* text = load<const char*>(ptr + offsetof(kovar_str_t, u.view.ptr));
+                case KOVA_STR_TAG_STATIC: case KOVA_STR_TAG_ISLAND: {
+                    const auto len = load<uint32_t>(ptr + offsetof(kova_str_t, u.view.len));
+                    const auto* text = load<const char*>(ptr + offsetof(kova_str_t, u.view.ptr));
                     if (len && !text) return false;
                     if (len) result.text = {text, len};
                     return true;
@@ -2002,7 +2002,7 @@ private:
         return evaluate_program(expression, row, result);
     }
 
-    KOVAR_HTML_NOINLINE bool evaluate_program(const detail::HtmlExpression& expression,
+    KOVA_HTML_NOINLINE bool evaluate_program(const detail::HtmlExpression& expression,
                                              const SsrRowScope* row, SsrValue& result) noexcept {
         std::array<SsrValue, kMaxViewDepth> stack;
         size_t size = 0;
@@ -2061,7 +2061,7 @@ private:
         return true;
     }
 
-    KOVAR_HTML_NOINLINE bool render_css(const HtmlInstruction& instruction, SsrValue value) noexcept {
+    KOVA_HTML_NOINLINE bool render_css(const HtmlInstruction& instruction, SsrValue value) noexcept {
         const auto css = css_property(instruction.property);
         bool began = false;
         const bool valid_or_written = write_css_value(css, value.bits, value.text, [&](std::string_view part) {
@@ -2081,11 +2081,11 @@ private:
         return true;
     }
 
-    static constexpr auto row_prefix = "<!--kovar-row:"sv;
+    static constexpr auto row_prefix = "<!--kova-row:"sv;
     static constexpr auto row_suffix = "-->"sv;
     static constexpr size_t short_key_limit = 32;
 
-    KOVAR_HTML_NOINLINE bool write_long_row_start(std::string_view key) noexcept {
+    KOVA_HTML_NOINLINE bool write_long_row_start(std::string_view key) noexcept {
         auto sink = [this](std::string_view bytes) { return write(bytes); };
         return write(row_prefix) && encode_bytes<false>(key, sink) && write(row_suffix);
     }
@@ -2140,7 +2140,7 @@ private:
                 row.key = format_key(buffer, key.bits);
             }
             if (!write_row_start<StringKeys>(*row.key, row_start) ||
-                !render_template(child.target, &row) || !write("<!--/kovar-row-->")) return false;
+                !render_template(child.target, &row) || !write("<!--/kova-row-->")) return false;
         }
         return true;
     }
@@ -2160,7 +2160,7 @@ private:
         return true;
     }
 
-    KOVAR_HTML_NOINLINE bool render_child(const detail::HtmlChild& child, const SsrRowScope* row) noexcept {
+    KOVA_HTML_NOINLINE bool render_child(const detail::HtmlChild& child, const SsrRowScope* row) noexcept {
         if (child.kind == ChildKind::View) {
             if (!data_.render_child) return false;
             const auto result = data_.render_child(data_.context, program_.child_imports[child.target], row, out_);
@@ -2231,7 +2231,7 @@ Literal fold_expression(const detail::HtmlExpression& expression) {
     }
 }
 
-#undef KOVAR_HTML_NOINLINE
+#undef KOVA_HTML_NOINLINE
 
 } // namespace
 
@@ -2359,4 +2359,4 @@ SsrRenderResult render_ssr_stream(const SsrCompiledView& view, const SsrDataSour
     return HtmlRenderer(*view.program_, data, out, scratch).render();
 }
 
-} // namespace kovar::view_backend
+} // namespace kova::view_backend

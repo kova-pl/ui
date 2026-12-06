@@ -1,8 +1,8 @@
-#include "kovar/common/json.hpp"
-#include "kovar/common/sha256.hpp"
-#include "kovar/ui/paint_color.hpp"
-#include "kovar/ui/sim_window.hpp"
-#include "kovar/ui_host/win32_host.hpp"
+#include "kova/common/json.hpp"
+#include "kova/common/sha256.hpp"
+#include "kova/ui/paint_color.hpp"
+#include "kova/ui/sim_window.hpp"
+#include "kova/ui_host/win32_host.hpp"
 
 #include <algorithm>
 #include <array>
@@ -35,12 +35,12 @@
 
 namespace {
 
-using namespace kovar::ui;
-using namespace kovar::ui_host;
-using namespace kovar::view_backend;
+using namespace kova::ui;
+using namespace kova::ui_host;
+using namespace kova::view_backend;
 using enum CodecId;
-using kovar::common::Json;
-using kovar::common::JsonReader;
+using kova::common::Json;
+using kova::common::JsonReader;
 
 void check(bool condition, std::string_view message = "check failed",
            std::source_location at = std::source_location::current()) {
@@ -183,11 +183,11 @@ void test_utf8_to_utf16() {
     check(encoded_surrogate == u"\ufffd");
 }
 
-KovarMountOp make_create(FrameArena& arena, NodeId id, NodeId parent, NodeId before,
+KovaMountOp make_create(FrameArena& arena, NodeId id, NodeId parent, NodeId before,
                         uint32_t slot, PrimitiveKind primitive, Role role,
                         uint8_t boundary_flags, std::string_view name) {
-    KovarMountOp op{};
-    op.opcode = KOVAR_MOUNT_CREATE_NODE;
+    KovaMountOp op{};
+    op.opcode = KOVA_MOUNT_CREATE_NODE;
     op.node_id = id;
     op.payload.create.placement = {parent, before};
     op.payload.create.structural_slot_id = slot;
@@ -198,17 +198,17 @@ KovarMountOp make_create(FrameArena& arena, NodeId id, NodeId parent, NodeId bef
     return op;
 }
 
-KovarMountOp make_bounds(NodeId id, Rect rect, float border_width = 0) {
-    KovarMountOp op{};
-    op.opcode = KOVAR_MOUNT_SET_BOUNDS;
+KovaMountOp make_bounds(NodeId id, Rect rect, float border_width = 0) {
+    KovaMountOp op{};
+    op.opcode = KOVA_MOUNT_SET_BOUNDS;
     op.node_id = id;
     op.payload.bounds = {rect, border_width};
     return op;
 }
 
-KovarMountOp make_paint(NodeId id, uint32_t bg, uint32_t backdrop = 0) {
-    KovarMountOp op{};
-    op.opcode = KOVAR_MOUNT_SET_PAINT;
+KovaMountOp make_paint(NodeId id, uint32_t bg, uint32_t backdrop = 0) {
+    KovaMountOp op{};
+    op.opcode = KOVA_MOUNT_SET_PAINT;
     op.node_id = id;
     op.payload.paint.bg = bg;
     op.payload.paint.backdrop = backdrop;
@@ -216,9 +216,9 @@ KovarMountOp make_paint(NodeId id, uint32_t bg, uint32_t backdrop = 0) {
     return op;
 }
 
-KovarMountOp make_composite(NodeId id, float opacity) {
-    KovarMountOp op{};
-    op.opcode = KOVAR_MOUNT_SET_COMPOSITE;
+KovaMountOp make_composite(NodeId id, float opacity) {
+    KovaMountOp op{};
+    op.opcode = KOVA_MOUNT_SET_COMPOSITE;
     op.node_id = id;
     op.payload.composite = {1, 0, 0, 1, 0, 0, opacity, 0, 0};
     return op;
@@ -237,26 +237,26 @@ void test_dispatch_all_ops_and_owned_text() {
                           static_cast<uint32_t>(WinBackdrop::Mica)));
     arena.push(make_composite(2, 0.8f));
 
-    KovarMountOp text{};
-    text.opcode = KOVAR_MOUNT_SET_TEXT;
+    KovaMountOp text{};
+    text.opcode = KOVA_MOUNT_SET_TEXT;
     text.node_id = 2;
     text.payload.text = {arena.copy_string("A\xF0\x90\x90\x80Z"), 7, 18};
     arena.push(text);
 
-    KovarMountOp layer{};
-    layer.opcode = KOVAR_MOUNT_SET_REPAINT_LAYER;
+    KovaMountOp layer{};
+    layer.opcode = KOVA_MOUNT_SET_REPAINT_LAYER;
     layer.node_id = 2;
     layer.payload.repaint_layer = 1;
     arena.push(layer);
 
-    KovarMountOp move{};
-    move.opcode = KOVAR_MOUNT_MOVE_NODE;
+    KovaMountOp move{};
+    move.opcode = KOVA_MOUNT_MOVE_NODE;
     move.node_id = 3;
     move.payload.move = {1, 2};
     arena.push(move);
 
-    KovarMountOp remove{};
-    remove.opcode = KOVAR_MOUNT_REMOVE_NODE;
+    KovaMountOp remove{};
+    remove.opcode = KOVA_MOUNT_REMOVE_NODE;
     remove.node_id = 3;
     arena.push(remove);
     const auto sealed = arena.seal();
@@ -814,8 +814,8 @@ void test_webview_binding_can_replace_and_remove_itself_during_paint() {
             }
             ++replacement_binds;
             FrameArena removal;
-            KovarMountOp op{};
-            op.opcode = KOVAR_MOUNT_REMOVE_NODE;
+            KovaMountOp op{};
+            op.opcode = KOVA_MOUNT_REMOVE_NODE;
             op.node_id = 2;
             removal.push(op);
             host.apply(removal.seal());
@@ -1002,7 +1002,7 @@ void test_human_editing_guard() {
     auto input = box(140, 30);
     input.primitive = PrimitiveKind::Input;
     input.role = Role::TextBox;
-    input.text = "Kovar UI";
+    input.text = "Kova UI";
     const auto name = sim.create_node(root, input);
     input.text = "before";
     const auto other = sim.create_node(root, input);
@@ -1015,7 +1015,7 @@ void test_human_editing_guard() {
     sim.set_text(other, "agent update");
     sim.set_text(name, "competing update");
     host.apply(sim.commit());
-    check(host.node(other)->text == "agent update" && host.node(name)->text == "Kovar UI");
+    check(host.node(other)->text == "agent update" && host.node(name)->text == "Kova UI");
     check(host.text_edit_state(name) == draft && host.human_editing(name));
     check(host.last_frame().text_updates == 1);
 
@@ -1024,7 +1024,7 @@ void test_human_editing_guard() {
     host.set_text_edit_state(name, selection);
     sim.set_text(name, "latest controller update");
     host.apply(sim.commit());
-    check(host.node(name)->text == "Kovar UI" && host.text_edit_state(name) == selection);
+    check(host.node(name)->text == "Kova UI" && host.text_edit_state(name) == selection);
 
     host.set_text_edit_state(name, {});
     check(!host.human_editing(name));
@@ -1226,8 +1226,8 @@ void test_unbound_input_text_reconciliation() {
         host.set_text_edit_state(id, {.focused = true});
         {
             FrameArena arena;
-            KovarMountOp op{};
-            op.opcode = KOVAR_MOUNT_SET_TEXT;
+            KovaMountOp op{};
+            op.opcode = KOVA_MOUNT_SET_TEXT;
             op.node_id = id;
             op.payload.text = {arena.copy_string(text), 4, 18, arena.add_prepared_text(prepared), 7, 3, 1};
             arena.push(op);
@@ -1322,7 +1322,7 @@ void test_agent_binding_lifetime() {
     check(AgentReply(bridge.act(request(ref))).error_code() == "stale_ref");
     check(approvals == 2 && dispatches == 1);
     FrameArena frame;
-    frame.push({.opcode = KOVAR_MOUNT_REMOVE_NODE, .node_id = 1});
+    frame.push({.opcode = KOVA_MOUNT_REMOVE_NODE, .node_id = 1});
     host.apply(frame.seal());
     check(AgentReply(bridge.snapshot()).root.items().empty());
 
@@ -1333,7 +1333,7 @@ void test_agent_binding_lifetime() {
 }
 
 std::string read_settings_fixture(std::string_view name) {
-    std::ifstream file(std::filesystem::path(KOVAR_UI_FIXTURES_DIR) / name, std::ios::binary);
+    std::ifstream file(std::filesystem::path(KOVA_UI_FIXTURES_DIR) / name, std::ios::binary);
     check(file.is_open(), "open Settings fixture");
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
@@ -1649,7 +1649,7 @@ void test_settings_approval(const Json& view, std::string_view hir, std::string_
     const AgentReply receipt(settings.bridge.act(events.at(1).at("request").source));
     check(receipt.root.at("ok").flag(), receipt.wire);
     check(settings.prompts == 1 && settings.deletes == 1 && settings.tab->value->text == "notifications");
-    check(settings.host.node(settings.project)->text == "Kovar UI" && settings.weekly->value->bits == 1);
+    check(settings.host.node(settings.project)->text == "Kova UI" && settings.weekly->value->bits == 1);
     check(settings.host.text_edit_state(settings.project) ==
           Win32TextEditState{.focused = true, .selection_start = 17, .selection_end = 17});
 
@@ -1678,7 +1678,7 @@ void test_settings_approval(const Json& view, std::string_view hir, std::string_
         check_fixture_json(restored.front().at(field), expected_item.at(field), refs);
     check(settings.mateo.back().generation != old_button.generation);
     check(restored.front().at("generation").number<uint64_t>() == settings.mateo.back().generation);
-    check(settings.project_state->value->text == "Kovar UI workspace" && settings.weekly->value->bits == 0);
+    check(settings.project_state->value->text == "Kova UI workspace" && settings.weekly->value->bits == 0);
     check(settings.host.human_editing(settings.project));
 
     const AgentReply history(settings.bridge.history());
@@ -1705,7 +1705,7 @@ void test_settings_fixture() {
     const auto view = read_settings_fixture("settings_page.view.json");
     const AgentReply fixture(view);
     const AgentReply manifest(read_settings_fixture("settings_page.agent.v1.json"));
-    check(kovar::common::sha256_hex(view) == manifest.root.at("view_digest").text());
+    check(kova::common::sha256_hex(view) == manifest.root.at("view_digest").text());
     auto unit = settings_hir(fixture.root, manifest.root);
     const auto hir = serialize_view_hir_json(unit);
     const auto sidecar = generate_view_hir_agent_sidecar(hir);
@@ -1759,7 +1759,7 @@ void test_settings_fixture() {
         for (const auto key : {"history_after_undo", "expected_history_entries"}) {
             if (!scenario.at(key).source.empty()) check_fixture_json(history.root, scenario.at(key));
         }
-        check(settings.host.node(settings.project)->text == "Kovar UI");
+        check(settings.host.node(settings.project)->text == "Kova UI");
         check(settings.host.text_edit_state(settings.project) == draft);
     }
 
@@ -1807,7 +1807,7 @@ void test_ole_transfer_data_object() {
 
 int main() {
     test_composition_paint_order();
-    constexpr auto color = kovar::ui::rgba8_from_rrggbbaa(0x1258b980);
+    constexpr auto color = kova::ui::rgba8_from_rrggbbaa(0x1258b980);
     static_assert(color.r == 0x12 && color.g == 0x58 &&
                   color.b == 0xb9 && color.a == 0x80);
     test_role_and_primitive_mapping();

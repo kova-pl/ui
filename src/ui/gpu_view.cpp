@@ -1,4 +1,4 @@
-#include "kovar/ui/gpu_view.hpp"
+#include "kova/ui/gpu_view.hpp"
 
 #include <algorithm>
 #include <array>
@@ -9,7 +9,7 @@
 #include <thread>
 #include <utility>
 
-namespace kovar::ui {
+namespace kova::ui {
 namespace {
 
 // One slot belongs to each endpoint. Exchanging the third slot transfers
@@ -134,4 +134,4 @@ void GpuViewHost::shutdown() noexcept {
     impl_->frames.clear();
 }
 
-} // namespace kovar::ui
+} // namespace kova::ui

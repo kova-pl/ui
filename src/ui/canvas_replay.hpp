@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kovar/ui/canvas.hpp"
+#include "kova/ui/canvas.hpp"
 
 #include <cairo.h>
 
@@ -8,7 +8,7 @@
 #include <functional>
 #include <memory>
 
-namespace kovar::ui::canvas_detail {
+namespace kova::ui::canvas_detail {
 
 using Color = std::array<double, 4>;
 using Surface = std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)>;
@@ -41,4 +41,4 @@ Rect intersect(Rect a, Rect b);
 Rect unite(Rect a, Rect b);
 double shadow_radius(const Shadow& shadow);
 
-} // namespace kovar::ui::canvas_detail
+} // namespace kova::ui::canvas_detail

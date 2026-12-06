@@ -1,6 +1,6 @@
-#include "kovar/runtime/rt_kview_vm.h"
-#include "kovar/runtime/rt_types.h"
-#include "kovar/view_backend/agent_schema.hpp"
+#include "kova/runtime/rt_kview_vm.h"
+#include "kova/runtime/rt_types.h"
+#include "kova/view_backend/agent_schema.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,7 +29,7 @@ extern "C" int __sanitizer_install_malloc_and_free_hooks(
 
 namespace {
 
-using namespace kovar::view_backend;
+using namespace kova::view_backend;
 using enum CodecId;
 using enum DirtyTier;
 using enum ExprOp;
@@ -94,11 +94,11 @@ Verification verifier_for(const ViewHirUnit& hir) {
     return verification;
 }
 
-KovarKviewModule native_module(const Bytes& bytes, Verification& verification) {
-    KovarKviewModule module{};
-    const auto status = kovar_kview_prepare_native(&module, bytes.data(), bytes.size(),
+KovaKviewModule native_module(const Bytes& bytes, Verification& verification) {
+    KovaKviewModule module{};
+    const auto status = kova_kview_prepare_native(&module, bytes.data(), bytes.size(),
                                                  verify, &verification);
-    if (status != KOVAR_KVIEW_OK)
+    if (status != KOVA_KVIEW_OK)
         throw std::runtime_error("Native module rejected: " + verification.diagnostic);
     check(!verification.sandbox, "native verifier receives native mode");
     return module;
@@ -132,17 +132,17 @@ void test_agent_module_admission() {
     check(verification.calls == 3 && module.programs.count == 1,
           "native prepare admits KVW1 1.1 with a verified AGNT sidecar");
 
-    KovarKviewModule rejected{};
+    KovaKviewModule rejected{};
     verification.sidecar = {};
-    check(kovar_kview_prepare_native(&rejected, artifact.view.data(), artifact.view.size(),
-                                   verify, &verification) == KOVAR_KVIEW_MODULE_REJECTED &&
+    check(kova_kview_prepare_native(&rejected, artifact.view.data(), artifact.view.size(),
+                                   verify, &verification) == KOVA_KVIEW_MODULE_REJECTED &&
           verification.calls == 4 && !rejected.programs.bytes,
           "native prepare rejects AGNT when the verifier has no sidecar");
 
     auto unsupported = artifact.view;
     unsupported[6] = kKviewMinor + 1;
-    check(kovar_kview_prepare_native(&rejected, unsupported.data(), unsupported.size(),
-                                   verify, &verification) == KOVAR_KVIEW_MODULE_REJECTED &&
+    check(kova_kview_prepare_native(&rejected, unsupported.data(), unsupported.size(),
+                                   verify, &verification) == KOVA_KVIEW_MODULE_REJECTED &&
           verification.calls == 4, "native prepare rejects unsupported minor before verification");
 }
 
@@ -172,22 +172,22 @@ ReactiveBinding as_text(std::vector<ExprInstruction> expression) {
     return {PropertyId::Text, DIRTY_LAYOUT, std::move(expression)};
 }
 
-std::span<const KovarKviewOp> ops(const KovarKviewFrame& frame) {
+std::span<const KovaKviewOp> ops(const KovaKviewFrame& frame) {
     return {frame.ops, frame.op_count};
 }
 
-std::vector<std::string_view> text_ops(const KovarKviewFrame& frame) {
+std::vector<std::string_view> text_ops(const KovaKviewFrame& frame) {
     std::vector<std::string_view> text;
     for (const auto& op : ops(frame)) {
-        if (op.kind == KOVAR_KVIEW_SET_TEXT)
+        if (op.kind == KOVA_KVIEW_SET_TEXT)
             text.emplace_back(op.data.value.text.data, op.data.value.text.length);
     }
     return text;
 }
 
-const KovarKviewOp& prop(const KovarKviewFrame& frame, PropertyId id) {
-    const auto it = std::ranges::find_if(ops(frame), [id](const KovarKviewOp& op) {
-        return op.kind == KOVAR_KVIEW_SET_PROP && op.property_id == static_cast<uint16_t>(id);
+const KovaKviewOp& prop(const KovaKviewFrame& frame, PropertyId id) {
+    const auto it = std::ranges::find_if(ops(frame), [id](const KovaKviewOp& op) {
+        return op.kind == KOVA_KVIEW_SET_PROP && op.property_id == static_cast<uint16_t>(id);
     });
     check(it != ops(frame).end(), "expected scalar property");
     return *it;
@@ -205,8 +205,8 @@ void test_native_fields() {
     struct Owner {
         int64_t counter = -9007199254740993;
         bool draggable = true;
-        kovar_str_t short_text{};
-        kovar_str_t long_text{};
+        kova_str_t short_text{};
+        kova_str_t long_text{};
         int32_t signed32 = -28;
         uint32_t count = 4;
         uint64_t unsigned64 = UINT64_MAX - 1;
@@ -215,10 +215,10 @@ void test_native_fields() {
         uint32_t backdrop = 7;
         uint64_t signal = 0xa123456789abcdef;
     } owner;
-    static_assert(sizeof(kovar_str_t) == 24);
+    static_assert(sizeof(kova_str_t) == 24);
     constexpr std::string_view short_text = "exactly 23 inline bytes";
     constexpr std::string_view long_text = "a longer string that is individually heap allocated";
-    static_assert(short_text.size() == KOVAR_STR_INLINE_CAP && long_text.size() > KOVAR_STR_INLINE_CAP);
+    static_assert(short_text.size() == KOVA_STR_INLINE_CAP && long_text.size() > KOVA_STR_INLINE_CAP);
     std::memcpy(owner.short_text.u.sso.buf, short_text.data(), short_text.size());
     owner.short_text.u.sso.meta = static_cast<uint8_t>(short_text.size());
 #if defined(KVIEW_ASAN_HEAP_HOOKS)
@@ -234,13 +234,13 @@ void test_native_fields() {
     std::memcpy(backing.get(), long_text.data(), long_text.size());
     owner.long_text.u.view.ptr = reinterpret_cast<const uint8_t*>(backing.get());
     owner.long_text.u.view.len = static_cast<uint32_t>(long_text.size());
-    owner.long_text.u.view.meta = KOVAR_STR_TAG_ISLAND;
+    owner.long_text.u.view.meta = KOVA_STR_TAG_ISLAND;
 
     auto hir = unit({
         field(1, I64, alignof(int64_t), offsetof(Owner, counter), sizeof(owner.counter)),
         field(2, Bool, alignof(bool), offsetof(Owner, draggable), sizeof(owner.draggable)),
-        field(3, GermanString24, alignof(kovar_str_t), offsetof(Owner, short_text), sizeof(kovar_str_t)),
-        field(4, GermanString24, alignof(kovar_str_t), offsetof(Owner, long_text), sizeof(kovar_str_t)),
+        field(3, GermanString24, alignof(kova_str_t), offsetof(Owner, short_text), sizeof(kova_str_t)),
+        field(4, GermanString24, alignof(kova_str_t), offsetof(Owner, long_text), sizeof(kova_str_t)),
         field(5, I32, alignof(int32_t), offsetof(Owner, signed32), sizeof(owner.signed32)),
         field(6, U32, alignof(uint32_t), offsetof(Owner, count), sizeof(owner.count)),
         field(7, U64, alignof(uint64_t), offsetof(Owner, unsigned64), sizeof(owner.unsigned64)),
@@ -283,24 +283,24 @@ void test_native_fields() {
     auto verification = verifier_for(hir);
     verification.registry.signal_value_codecs[{owner_id, 11}] = F32;
     const auto module = native_module(bytes, verification);
-    KovarKviewBinding binding{&module, &owner, sizeof(owner), owner_id};
-    KovarKviewHost host{};
+    KovaKviewBinding binding{&module, &owner, sizeof(owner), owner_id};
+    KovaKviewHost host{};
     host.platform_mask = PLATFORM_SIM;
-    host.read_signal = [](void*, KovarKviewLocation loc, uint64_t owner_type, uint32_t id,
-                           uint64_t handle, KovarKviewValue* out) {
+    host.read_signal = [](void*, KovaKviewLocation loc, uint64_t owner_type, uint32_t id,
+                           uint64_t handle, KovaKviewValue* out) {
         if (loc.structural_slot_id != 1 || owner_type != owner_id || id != 11 ||
             handle != UINT64_C(0xa123456789abcdef)) return false;
-        *out = {KOVAR_KVIEW_F32, f32(9.5f), {"side data", 9}};
+        *out = {KOVA_KVIEW_F32, f32(9.5f), {"side data", 9}};
         return true;
     };
 
-    alignas(KovarKviewOp) Arena arena;
-    KovarKviewFrame frame{};
+    alignas(KovaKviewOp) Arena arena;
+    KovaKviewFrame frame{};
     auto execute = [&] {
-        return kovar_kview_execute(&binding, &host, nullptr, arena.data() + 1,
+        return kova_kview_execute(&binding, &host, nullptr, arena.data() + 1,
                                  arena.size() - 1, &frame);
     };
-    check(execute() == KOVAR_KVIEW_OK, "first native frame");
+    check(execute() == KOVA_KVIEW_OK, "first native frame");
     const auto first = frame.stats;
 
 #if defined(KVIEW_ASAN_HEAP_HOOKS)
@@ -310,7 +310,7 @@ void test_native_fields() {
     bool steady = true;
     for (unsigned i = 0; i < 64; ++i) {
         const auto status = execute();
-        steady &= status == KOVAR_KVIEW_OK && frame.stats.heap_allocs == 0 &&
+        steady &= status == KOVA_KVIEW_OK && frame.stats.heap_allocs == 0 &&
                   frame.stats.nodes_emitted == first.nodes_emitted &&
                   frame.stats.steps_executed == first.steps_executed &&
                   frame.stats.arena_bytes_used == first.arena_bytes_used;
@@ -320,9 +320,9 @@ void test_native_fields() {
     check(heap_calls.load(std::memory_order_relaxed) == 0, "ASan observed no steady-state allocations");
 #endif
     check(steady && first.nodes_emitted == 8 && first.steps_executed > 0 &&
-              first.arena_bytes_used > frame.op_count * sizeof(KovarKviewOp),
+              first.arena_bytes_used > frame.op_count * sizeof(KovaKviewOp),
           "steady-state native stats");
-    check(reinterpret_cast<uintptr_t>(frame.ops) % alignof(KovarKviewOp) == 0, "aligned op records");
+    check(reinterpret_cast<uintptr_t>(frame.ops) % alignof(KovaKviewOp) == 0, "aligned op records");
 
     backing.reset();
     owner.short_text = {};
@@ -332,7 +332,7 @@ void test_native_fields() {
     };
     check(std::ranges::equal(text_ops(frame), expected), "owned text outlives native backing");
     for (const auto& op : ops(frame)) {
-        if (op.kind != KOVAR_KVIEW_SET_TEXT) continue;
+        if (op.kind != KOVA_KVIEW_SET_TEXT) continue;
         const auto text = op.data.value.text;
         const auto offset = reinterpret_cast<uintptr_t>(text.data) -
                             reinterpret_cast<uintptr_t>(arena.data());
@@ -353,11 +353,11 @@ void test_native_fields() {
           "style keeps property tier and node boundary");
     unsigned opens = 0, closes = 0;
     for (const auto& op : ops(frame)) {
-        if (op.kind == KOVAR_KVIEW_CREATE_NODE) {
+        if (op.kind == KOVA_KVIEW_CREATE_NODE) {
             check(op.primitive == opens && op.location.structural_slot_id == opens + 1,
                   "all eight primitive tags and slots round trip");
             ++opens;
-        } else if (op.kind == KOVAR_KVIEW_CLOSE_NODE) {
+        } else if (op.kind == KOVA_KVIEW_CLOSE_NODE) {
             check(op.primitive == closes && op.location.structural_slot_id == closes + 1,
                   "close matches node identity");
             ++closes;
@@ -367,9 +367,9 @@ void test_native_fields() {
           "flat create and close sequence");
 
     binding.owner_size = 0;
-    check(execute() == KOVAR_KVIEW_BINDING_ERROR && !frame.ops && !frame.op_count,
+    check(execute() == KOVA_KVIEW_BINDING_ERROR && !frame.ops && !frame.op_count,
           "truncated Owner is rejected without publishing a frame");
-    check(kovar_kview_execute(&binding, &host, nullptr, arena.data(), 1, &frame) == KOVAR_KVIEW_ARENA_FULL &&
+    check(kova_kview_execute(&binding, &host, nullptr, arena.data(), 1, &frame) == KOVA_KVIEW_ARENA_FULL &&
               !frame.ops && !frame.op_count, "arena exhaustion is recoverable");
 }
 
@@ -384,7 +384,7 @@ void test_arithmetic_errors() {
         Case{U64, Subtract, 0, 1},
     };
     Arena arena;
-    const KovarKviewHost host{};
+    const KovaKviewHost host{};
     for (const auto& test : cases) {
         auto hir = unit();
         auto root = node(1, Text);
@@ -394,30 +394,30 @@ void test_arithmetic_errors() {
         auto verification = verifier_for(hir);
         const auto bytes = encode_kview_module(hir);
         const auto module = native_module(bytes, verification);
-        const KovarKviewBinding binding{&module, nullptr, 0, 0};
-        KovarKviewFrame frame{};
-        check(kovar_kview_execute(&binding, &host, nullptr, arena.data(), arena.size(), &frame) ==
-                  KOVAR_KVIEW_ARITHMETIC_ERROR && !frame.ops, "checked integer arithmetic aborts frame");
+        const KovaKviewBinding binding{&module, nullptr, 0, 0};
+        KovaKviewFrame frame{};
+        check(kova_kview_execute(&binding, &host, nullptr, arena.data(), arena.size(), &frame) ==
+                  KOVA_KVIEW_ARITHMETIC_ERROR && !frame.ops, "checked integer arithmetic aborts frame");
     }
 }
 
 struct ControlHost {
-    const KovarKviewModule* child;
+    const KovaKviewModule* child;
     std::array<uint64_t, 3> keys{30, 0, UINT64_MAX};
     unsigned events = 0;
     uint64_t event_key = 0;
 };
 
-bool resolve_control_callback(void*, uint64_t id, uint64_t signature, KovarKviewCallbackRole role,
-                              KovarKviewCallback* callback) {
-    static constexpr KovarKviewCodec event_params[] = {KOVAR_KVIEW_U32};
-    static constexpr KovarKviewCodec thunk_params[] = {KOVAR_KVIEW_STRING};
-    if (id == 16 && signature == 93 && role == KOVAR_KVIEW_EVENT_VOID) {
+bool resolve_control_callback(void*, uint64_t id, uint64_t signature, KovaKviewCallbackRole role,
+                              KovaKviewCallback* callback) {
+    static constexpr KovaKviewCodec event_params[] = {KOVA_KVIEW_U32};
+    static constexpr KovaKviewCodec thunk_params[] = {KOVA_KVIEW_STRING};
+    if (id == 16 && signature == 93 && role == KOVA_KVIEW_EVENT_VOID) {
         *callback = {event_params, 1, {}, true,
-            [](void* context, KovarKviewLocation loc, const KovarKviewValue* args, size_t count,
-               KovarKviewValue* result) {
+            [](void* context, KovaKviewLocation loc, const KovaKviewValue* args, size_t count,
+               KovaKviewValue* result) {
                 if (count != 1 || args[0].bits != 5 || result || !loc.scope ||
-                    loc.scope->kind != KOVAR_KVIEW_EACH_SCOPE || loc.scope->structural_slot_id != 22)
+                    loc.scope->kind != KOVA_KVIEW_EACH_SCOPE || loc.scope->structural_slot_id != 22)
                     return false;
                 auto& data = *static_cast<ControlHost*>(context);
                 ++data.events;
@@ -426,11 +426,11 @@ bool resolve_control_callback(void*, uint64_t id, uint64_t signature, KovarKview
             }};
         return true;
     }
-    if (id == 17 && signature == 94 && role == KOVAR_KVIEW_PURE_MEMO) {
-        *callback = {thunk_params, 1, KOVAR_KVIEW_STRING, true,
-            [](void*, KovarKviewLocation loc, const KovarKviewValue* args, size_t count,
-               KovarKviewValue* result) {
-                if (count != 1 || !result || !loc.scope || loc.scope->kind != KOVAR_KVIEW_EACH_SCOPE)
+    if (id == 17 && signature == 94 && role == KOVA_KVIEW_PURE_MEMO) {
+        *callback = {thunk_params, 1, KOVA_KVIEW_STRING, true,
+            [](void*, KovaKviewLocation loc, const KovaKviewValue* args, size_t count,
+               KovaKviewValue* result) {
+                if (count != 1 || !result || !loc.scope || loc.scope->kind != KOVA_KVIEW_EACH_SCOPE)
                     return false;
                 *result = args[0];
                 return true;
@@ -473,19 +473,19 @@ void test_control_flow() {
     verification.registry.callback_imports = {{hir.callback_imports[0], {U32}, std::nullopt},
                                                {hir.callback_imports[1], {GermanString24}, GermanString24}};
     const auto module = native_module(bytes, verification);
-    const KovarKviewBinding binding{&module, &owner, sizeof(owner), owner_id};
+    const KovaKviewBinding binding{&module, &owner, sizeof(owner), owner_id};
     ControlHost data{&child_module};
-    KovarKviewHost host{};
+    KovaKviewHost host{};
     host.context = &data;
     host.generation = 110;
     host.resolve_callback = resolve_control_callback;
-    host.resolve_child = [](void* context, KovarKviewLocation loc, uint64_t id, uint64_t hash,
-                            KovarKviewBinding* out) {
+    host.resolve_child = [](void* context, KovaKviewLocation loc, uint64_t id, uint64_t hash,
+                            KovaKviewBinding* out) {
         if (loc.structural_slot_id != 23 || loc.scope || id != 461 || hash != 692) return false;
         *out = {static_cast<ControlHost*>(context)->child, nullptr, 0, 0};
         return true;
     };
-    host.each_key = [](void* context, KovarKviewLocation loc, uint32_t ordinal, uint64_t* key) {
+    host.each_key = [](void* context, KovaKviewLocation loc, uint32_t ordinal, uint64_t* key) {
         auto& keys = static_cast<ControlHost*>(context)->keys;
         if (loc.structural_slot_id != 22 || loc.scope || ordinal >= keys.size()) return false;
         *key = keys[ordinal];
@@ -493,25 +493,25 @@ void test_control_flow() {
     };
 
     Arena arena;
-    KovarKviewFrame frame{};
+    KovaKviewFrame frame{};
     auto execute = [&] {
-        return kovar_kview_execute(&binding, &host, nullptr, arena.data(), arena.size(), &frame);
+        return kova_kview_execute(&binding, &host, nullptr, arena.data(), arena.size(), &frame);
     };
     auto check_output = [&](std::string_view branch, uint32_t template_id) {
         check(text_ops(frame) == std::vector<std::string_view>{branch, "row!", "row!", "row!", "child"} &&
                   frame.stats.nodes_emitted == 6, "branch, keyed items and imported child execute");
-        std::array<const KovarKviewOp*, 3> events{};
+        std::array<const KovaKviewOp*, 3> events{};
         size_t index = 0;
         for (const auto& op : ops(frame)) {
             if (!op.location.scope) continue;
             const auto& scope = *op.location.scope;
             check(!scope.parent && op.location.structural_slot_id == 2, "local slot within scope");
-            if (scope.kind == KOVAR_KVIEW_WHEN_SCOPE)
+            if (scope.kind == KOVA_KVIEW_WHEN_SCOPE)
                 check(scope.structural_slot_id == 21 && scope.key == template_id, "branch scope");
-            if (scope.kind == KOVAR_KVIEW_CHILD_SCOPE)
+            if (scope.kind == KOVA_KVIEW_CHILD_SCOPE)
                 check(scope.structural_slot_id == 23 && scope.key == 461, "child scope");
-            if (op.kind != KOVAR_KVIEW_BIND_EVENT) continue;
-            check(index < events.size() && scope.kind == KOVAR_KVIEW_EACH_SCOPE &&
+            if (op.kind != KOVA_KVIEW_BIND_EVENT) continue;
+            check(index < events.size() && scope.kind == KOVA_KVIEW_EACH_SCOPE &&
                       scope.structural_slot_id == 22 && scope.key == data.keys[index],
                   "each key follows item order");
             check(op.data.event.callback_id == 16 && op.data.event.signature_id == 93 &&
@@ -523,43 +523,43 @@ void test_control_flow() {
         return events;
     };
 
-    check(execute() == KOVAR_KVIEW_OK, "initial control frame");
+    check(execute() == KOVA_KVIEW_OK, "initial control frame");
     auto events = check_output("else", 6);
-    const KovarKviewValue args[] = {{KOVAR_KVIEW_U32, 5, {}}};
-    check(kovar_kview_dispatch_event(&host, nullptr, events[0], args, 1) == KOVAR_KVIEW_OK &&
+    const KovaKviewValue args[] = {{KOVA_KVIEW_U32, 5, {}}};
+    check(kova_kview_dispatch_event(&host, nullptr, events[0], args, 1) == KOVA_KVIEW_OK &&
               data.events == 1 && data.event_key == 30, "event dispatch receives keyed location");
     ++host.generation;
-    check(kovar_kview_dispatch_event(&host, nullptr, events[0], args, 1) == KOVAR_KVIEW_STALE_EVENT &&
+    check(kova_kview_dispatch_event(&host, nullptr, events[0], args, 1) == KOVA_KVIEW_STALE_EVENT &&
               data.events == 1, "stale event cannot invoke current callback");
 
     owner.which = false;
     std::ranges::rotate(data.keys, data.keys.begin() + 1);
-    check(execute() == KOVAR_KVIEW_OK, "reordered control frame");
+    check(execute() == KOVA_KVIEW_OK, "reordered control frame");
     events = check_output("then", 9);
-    check(kovar_kview_dispatch_event(&host, nullptr, events[2], args, 1) == KOVAR_KVIEW_OK &&
+    check(kova_kview_dispatch_event(&host, nullptr, events[2], args, 1) == KOVA_KVIEW_OK &&
               data.events == 2 && data.event_key == 30, "key retains identity after reorder");
 
     data.keys[2] = data.keys[0];
-    check(execute() == KOVAR_KVIEW_DUPLICATE_KEY && !frame.ops && !frame.op_count,
+    check(execute() == KOVA_KVIEW_DUPLICATE_KEY && !frame.ops && !frame.op_count,
           "duplicate list key aborts frame");
     owner.count = 0;
-    check(execute() == KOVAR_KVIEW_OK && text_ops(frame) == std::vector<std::string_view>{"then", "child"},
+    check(execute() == KOVA_KVIEW_OK && text_ops(frame) == std::vector<std::string_view>{"then", "child"},
           "empty Each emits no item");
 }
 
 struct PackageSigner {
-    std::array<uint8_t, KOVAR_ED25519_SEED_SIZE> seed{11, 52, 93};
-    KovarViewTrustedRoot root{{'k', 'v', 'i', 'e', 'w', '-', 'v', 'm'}, {}};
+    std::array<uint8_t, KOVA_ED25519_SEED_SIZE> seed{11, 52, 93};
+    KovaViewTrustedRoot root{{'k', 'v', 'i', 'e', 'w', '-', 'v', 'm'}, {}};
 
-    PackageSigner() { kovar_ed25519_public_key_from_seed(root.public_key, seed.data()); }
+    PackageSigner() { kova_ed25519_public_key_from_seed(root.public_key, seed.data()); }
 
     Bytes sign(const Bytes& payload) const {
-        constexpr size_t signature = 5 + KOVAR_VPKG_KEY_ID_SIZE;
-        constexpr size_t lengths = signature + KOVAR_ED25519_SIGNATURE_SIZE;
+        constexpr size_t signature = 5 + KOVA_VPKG_KEY_ID_SIZE;
+        constexpr size_t lengths = signature + KOVA_ED25519_SIGNATURE_SIZE;
         constexpr std::string_view manifest = R"({"name":"vm-test"})";
-        Bytes package(KOVAR_VPKG_HEADER_SIZE);
+        Bytes package(KOVA_VPKG_HEADER_SIZE);
         std::memcpy(package.data(), "KVPK", 4);
-        package[4] = KOVAR_VPKG_VERSION;
+        package[4] = KOVA_VPKG_VERSION;
         std::copy(std::begin(root.key_id), std::end(root.key_id), package.begin() + 5);
         const auto write_length = [&](size_t offset, size_t size) {
             for (unsigned i = 0; i < 4; ++i)
@@ -571,14 +571,14 @@ struct PackageSigner {
         package.insert(package.end(), payload.begin(), payload.end());
         Bytes message(package.begin(), package.begin() + signature);
         message.insert(message.end(), package.begin() + lengths, package.end());
-        kovar_ed25519_sign(package.data() + signature, seed.data(), message.data(), message.size());
+        kova_ed25519_sign(package.data() + signature, seed.data(), message.data(), message.size());
         return package;
     }
 };
 
 struct SignedModule {
     Bytes package;
-    KovarKviewModule module{};
+    KovaKviewModule module{};
     Verification verification;
 
     SignedModule(const PackageSigner& signer, const ViewHirUnit& hir, Verification verifier)
@@ -587,43 +587,43 @@ struct SignedModule {
         options.required_features = FEAT_SANDBOX_PKG;
         const auto payload = encode_kview_module(hir, options);
         package = signer.sign(payload);
-        KovarViewPackageStatus envelope{};
-        const auto status = kovar_kview_prepare_package(&module, package.data(), package.size(),
+        KovaViewPackageStatus envelope{};
+        const auto status = kova_kview_prepare_package(&module, package.data(), package.size(),
                                                       &signer.root, 1, verify, &verification, &envelope);
-        if (status != KOVAR_KVIEW_OK)
+        if (status != KOVA_KVIEW_OK)
             throw std::runtime_error("Signed module rejected: " + verification.diagnostic);
-        check(envelope == KOVAR_VPKG_OK && verification.calls == 1 && verification.sandbox &&
+        check(envelope == KOVA_VPKG_OK && verification.calls == 1 && verification.sandbox &&
                   verification.bytes == package.data() + package.size() - payload.size() &&
                   verification.size == payload.size(),
               "sandbox verifier sees exactly the signed payload");
     }
 };
 
-KovarKviewStatus sandbox_frame(const KovarKviewModule& module, const KovarKviewHost& host,
-                             KovarViewBudget& budget, Arena& arena, KovarKviewFrame& frame) {
+KovaKviewStatus sandbox_frame(const KovaKviewModule& module, const KovaKviewHost& host,
+                             KovaViewBudget& budget, Arena& arena, KovaKviewFrame& frame) {
     // The transport uses schema slots even when a populated Owner is supplied.
     const uint64_t unrelated_owner = UINT64_C(0xdeadbeef);
-    const KovarKviewBinding binding{&module, &unrelated_owner, sizeof(unrelated_owner), owner_id};
-    kovar_view_budget_begin_event(&budget);
+    const KovaKviewBinding binding{&module, &unrelated_owner, sizeof(unrelated_owner), owner_id};
+    kova_view_budget_begin_event(&budget);
 #if defined(KVIEW_ASAN_HEAP_HOOKS)
     heap_calls.store(0, std::memory_order_relaxed);
     watch_heap.store(true, std::memory_order_relaxed);
 #endif
-    const auto status = kovar_kview_execute(&binding, &host, &budget, arena.data(), arena.size(), &frame);
+    const auto status = kova_kview_execute(&binding, &host, &budget, arena.data(), arena.size(), &frame);
 #if defined(KVIEW_ASAN_HEAP_HOOKS)
     watch_heap.store(false, std::memory_order_relaxed);
     check(heap_calls.load(std::memory_order_relaxed) == 0, "sandbox frame makes no heap allocations");
 #endif
     check(frame.stats.heap_allocs == 0 && frame.stats.steps_executed == budget.event_steps_used,
           "sandbox frame reports exact charged steps");
-    if (status != KOVAR_KVIEW_OK)
+    if (status != KOVA_KVIEW_OK)
         check(frame.ops == nullptr && frame.op_count == 0, "failed sandbox frame is never published");
     return status;
 }
 
 void test_signed_packages() {
     const PackageSigner signer;
-    auto hir = unit({field(500, GermanString24, 8, 4096, sizeof(kovar_str_t))});
+    auto hir = unit({field(500, GermanString24, 8, 4096, sizeof(kova_str_t))});
     hir.callback_imports = {{121, 74, CallbackRole::EventVoid, true, "activate"}};
     auto root = node(1, View);
     root.rx_bindings = {as_text({expr(ReadField, 0)})};
@@ -638,24 +638,24 @@ void test_signed_packages() {
     const SignedModule signed_view(signer, hir, verification);
 
     struct HostData { unsigned invocations = 0; } data;
-    KovarKviewHost host{};
+    KovaKviewHost host{};
     host.context = &data;
     host.generation = 11;
     // An ordinary text value that resembles a URL must still render as text.
     static constexpr std::string_view caption = "https://unlisted.test/visible-as-text";
-    host.read_slot = [](void*, KovarKviewLocation loc, uint64_t owner_type, uint32_t field_id,
-                        KovarKviewCodec codec, KovarKviewValue* out) {
-        if (owner_type != owner_id || field_id != 500 || codec != KOVAR_KVIEW_STRING ||
+    host.read_slot = [](void*, KovaKviewLocation loc, uint64_t owner_type, uint32_t field_id,
+                        KovaKviewCodec codec, KovaKviewValue* out) {
+        if (owner_type != owner_id || field_id != 500 || codec != KOVA_KVIEW_STRING ||
             loc.scope || loc.structural_slot_id != 1) return false;
         *out = {codec, 0, {caption.data(), caption.size()}};
         return true;
     };
-    host.resolve_callback = [](void*, uint64_t id, uint64_t signature, KovarKviewCallbackRole role,
-                               KovarKviewCallback* out) {
-        if (id != 121 || signature != 74 || role != KOVAR_KVIEW_EVENT_VOID) return false;
+    host.resolve_callback = [](void*, uint64_t id, uint64_t signature, KovaKviewCallbackRole role,
+                               KovaKviewCallback* out) {
+        if (id != 121 || signature != 74 || role != KOVA_KVIEW_EVENT_VOID) return false;
         *out = {nullptr, 0, {}, true,
-            [](void* context, KovarKviewLocation loc, const KovarKviewValue*, size_t count,
-               KovarKviewValue* result) {
+            [](void* context, KovaKviewLocation loc, const KovaKviewValue*, size_t count,
+               KovaKviewValue* result) {
                 if (loc.scope || loc.structural_slot_id != 1 || count || result) return false;
                 ++static_cast<HostData*>(context)->invocations;
                 return true;
@@ -664,39 +664,39 @@ void test_signed_packages() {
     };
 
     const char* hosts[] = {"images.example.test"};
-    KovarViewBudget budget;
-    kovar_view_budget_init(&budget, hosts, std::size(hosts));
+    KovaViewBudget budget;
+    kova_view_budget_init(&budget, hosts, std::size(hosts));
     budget.max_view_nodes = 2;
     budget.max_view_depth = 2;
     Arena arena;
-    KovarKviewFrame frame{};
+    KovaKviewFrame frame{};
     for (unsigned i = 0; i < 2; ++i) {
-        check(sandbox_frame(signed_view.module, host, budget, arena, frame) == KOVAR_KVIEW_OK &&
+        check(sandbox_frame(signed_view.module, host, budget, arena, frame) == KOVA_KVIEW_OK &&
                   budget.live_view_nodes == 2 && budget.current_depth == 0 &&
                   frame.stats.nodes_emitted == 2 &&
                   text_ops(frame) == std::vector<std::string_view>{caption, allowed_url},
               "signed image and schema slot render at exact quota");
     }
-    const auto event = std::ranges::find(ops(frame), KOVAR_KVIEW_BIND_EVENT, &KovarKviewOp::kind);
+    const auto event = std::ranges::find(ops(frame), KOVA_KVIEW_BIND_EVENT, &KovaKviewOp::kind);
     check(event != ops(frame).end() && event->data.event.sandboxed, "sandbox event token");
-    check(kovar_kview_dispatch_event(&host, nullptr, &*event, nullptr, 0) == KOVAR_KVIEW_INVALID_ARGUMENT,
+    check(kova_kview_dispatch_event(&host, nullptr, &*event, nullptr, 0) == KOVA_KVIEW_INVALID_ARGUMENT,
           "package dispatch requires budget");
-    check(kovar_kview_dispatch_event(&host, &budget, &*event, nullptr, 0) == KOVAR_KVIEW_OK &&
+    check(kova_kview_dispatch_event(&host, &budget, &*event, nullptr, 0) == KOVA_KVIEW_OK &&
               data.invocations == 1, "permitted package callback runs");
     budget.max_event_steps = budget.event_steps_used;
-    check(kovar_kview_dispatch_event(&host, &budget, &*event, nullptr, 0) == KOVAR_KVIEW_STEP_LIMIT &&
+    check(kova_kview_dispatch_event(&host, &budget, &*event, nullptr, 0) == KOVA_KVIEW_STEP_LIMIT &&
               data.invocations == 1, "exhausted package event cannot dispatch");
-    const KovarKviewBinding binding{&signed_view.module, nullptr, 0, 0};
-    check(kovar_kview_execute(&binding, &host, nullptr, arena.data(), arena.size(), &frame) ==
-              KOVAR_KVIEW_INVALID_ARGUMENT && !frame.ops, "package execution requires budget");
+    const KovaKviewBinding binding{&signed_view.module, nullptr, 0, 0};
+    check(kova_kview_execute(&binding, &host, nullptr, arena.data(), arena.size(), &frame) ==
+              KOVA_KVIEW_INVALID_ARGUMENT && !frame.ops, "package execution requires budget");
 
-    KovarKviewModule refused = signed_view.module;
+    KovaKviewModule refused = signed_view.module;
     Bytes tampered = signed_view.package;
     tampered.back() ^= 1;
-    KovarViewPackageStatus envelope{};
-    check(kovar_kview_prepare_package(&refused, tampered.data(), tampered.size(), &signer.root, 1,
-                                   verify, &verification, &envelope) == KOVAR_KVIEW_PACKAGE_REJECTED &&
-              envelope == KOVAR_VPKG_ERR_BAD_SIG && verification.calls == 0 && !refused.mode,
+    KovaViewPackageStatus envelope{};
+    check(kova_kview_prepare_package(&refused, tampered.data(), tampered.size(), &signer.root, 1,
+                                   verify, &verification, &envelope) == KOVA_KVIEW_PACKAGE_REJECTED &&
+              envelope == KOVA_VPKG_ERR_BAD_SIG && verification.calls == 0 && !refused.mode,
           "tampered package never reaches the bytecode verifier");
 
     // Without a sandbox feature flag, only the verifier's explicit mode
@@ -706,27 +706,27 @@ void test_signed_packages() {
     check(bool(verify_kview_module(private_payload, verification.registry, false)),
           "private callback is valid for native use");
     const auto private_package = signer.sign(private_payload);
-    check(kovar_kview_prepare_package(&refused, private_package.data(), private_package.size(), &signer.root,
-                                   1, verify, &verification, &envelope) == KOVAR_KVIEW_MODULE_REJECTED &&
-              envelope == KOVAR_VPKG_OK && verification.calls == 1 && verification.sandbox && !refused.mode,
+    check(kova_kview_prepare_package(&refused, private_package.data(), private_package.size(), &signer.root,
+                                   1, verify, &verification, &envelope) == KOVA_KVIEW_MODULE_REJECTED &&
+              envelope == KOVA_VPKG_OK && verification.calls == 1 && verification.sandbox && !refused.mode,
           "valid signature cannot authorize a sandbox-private callback");
     const auto& authenticated = signed_view.verification;
-    check(kovar_kview_prepare_native(&refused, authenticated.bytes, authenticated.size, verify,
-                                  &verification) == KOVAR_KVIEW_MODULE_REJECTED && !refused.mode,
+    check(kova_kview_prepare_native(&refused, authenticated.bytes, authenticated.size, verify,
+                                  &verification) == KOVA_KVIEW_MODULE_REJECTED && !refused.mode,
           "package-only bytecode cannot enter native mode");
 }
 
 void test_sandbox_limits() {
     const PackageSigner signer;
-    KovarKviewHost host{};
+    KovaKviewHost host{};
     Arena arena;
-    KovarKviewFrame frame{};
-    KovarViewBudget budget;
+    KovaKviewFrame frame{};
+    KovaViewBudget budget;
     const char* hosts[] = {"images.example.test"};
-    kovar_view_budget_init(&budget, hosts, std::size(hosts));
+    kova_view_budget_init(&budget, hosts, std::size(hosts));
     budget.live_view_nodes = 2;
     budget.current_depth = 1;
-    const auto check_failure = [&](const KovarKviewModule& module, KovarKviewStatus expected) {
+    const auto check_failure = [&](const KovaKviewModule& module, KovaKviewStatus expected) {
         check(sandbox_frame(module, host, budget, arena, frame) == expected,
               "sandbox breach returns its exact status");
         check(budget.live_view_nodes == 2 && budget.current_depth == 1,
@@ -737,11 +737,11 @@ void test_sandbox_limits() {
     hir.templates = {{1, {node(1, View), node(2, Overlay), node(3, Canvas)}}};
     const SignedModule too_many_nodes(signer, hir, verifier_for(hir));
     budget.max_view_nodes = 2;
-    check_failure(too_many_nodes.module, KOVAR_KVIEW_NODE_LIMIT);
+    check_failure(too_many_nodes.module, KOVA_KVIEW_NODE_LIMIT);
     check(frame.stats.nodes_emitted == 2 && frame.stats.steps_executed == 5, "third create is metered");
 
     budget.max_event_steps = 1;
-    check_failure(too_many_nodes.module, KOVAR_KVIEW_STEP_LIMIT);
+    check_failure(too_many_nodes.module, KOVA_KVIEW_STEP_LIMIT);
     check(frame.stats.nodes_emitted == 1 && frame.stats.steps_executed == 1, "next opcode is blocked");
     budget.max_event_steps = 100;
 
@@ -750,14 +750,14 @@ void test_sandbox_limits() {
     hir.templates = {{1, {root}}, {2, {}}};
     const SignedModule empty_branch(signer, hir, verifier_for(hir));
     budget.max_view_depth = 2;
-    check_failure(empty_branch.module, KOVAR_KVIEW_DEPTH_LIMIT);
+    check_failure(empty_branch.module, KOVA_KVIEW_DEPTH_LIMIT);
     check(frame.stats.nodes_emitted == 1, "empty template still consumes depth");
 
     root.children = {{ChildKind::Each, 2, kNoIndex, 3, {scalar(U32, UINT32_MAX)}}};
     hir.templates = {{1, {root}}, {2, {}}};
     const SignedModule empty_loop(signer, hir, verifier_for(hir));
     budget.max_view_depth = 30;
-    check_failure(empty_loop.module, KOVAR_KVIEW_STEP_LIMIT);
+    check_failure(empty_loop.module, KOVA_KVIEW_STEP_LIMIT);
     check(frame.stats.nodes_emitted == 1, "empty Each is still subject to steps");
 
     root.children = {{ChildKind::Each, 2, kNoIndex, 3, {scalar(U32, 20000)}}};
@@ -765,12 +765,12 @@ void test_sandbox_limits() {
     const SignedModule oversized_list(signer, hir, verifier_for(hir));
     unsigned keys_read = 0;
     host.context = &keys_read;
-    host.each_key = [](void* context, KovarKviewLocation, uint32_t ordinal, uint64_t* key) {
+    host.each_key = [](void* context, KovaKviewLocation, uint32_t ordinal, uint64_t* key) {
         ++*static_cast<unsigned*>(context);
         *key = ordinal;
         return true;
     };
-    check_failure(oversized_list.module, KOVAR_KVIEW_NODE_LIMIT);
+    check_failure(oversized_list.module, KOVA_KVIEW_NODE_LIMIT);
     check(frame.stats.nodes_emitted == 2 && keys_read == 2,
           "large keyed Each meters visited items before reserving unvisited keys");
     host = {};
@@ -780,21 +780,21 @@ void test_sandbox_limits() {
     hir.child_imports = {{52, 93, "recursive_child"}};
     SignedModule recursive_child(signer, hir, verifier_for(hir));
     host.context = &recursive_child.module;
-    host.resolve_child = [](void* context, KovarKviewLocation loc, uint64_t id, uint64_t hash,
-                            KovarKviewBinding* out) {
+    host.resolve_child = [](void* context, KovaKviewLocation loc, uint64_t id, uint64_t hash,
+                            KovaKviewBinding* out) {
         if (loc.structural_slot_id != 3 || id != 52 || hash != 93) return false;
-        *out = {static_cast<const KovarKviewModule*>(context), nullptr, 0, 0};
+        *out = {static_cast<const KovaKviewModule*>(context), nullptr, 0, 0};
         return true;
     };
     budget.max_view_depth = 4;
-    check_failure(recursive_child.module, KOVAR_KVIEW_DEPTH_LIMIT);
+    check_failure(recursive_child.module, KOVA_KVIEW_DEPTH_LIMIT);
     check(frame.stats.nodes_emitted == 2, "recursive imported child stays within combined depth");
 
     const auto native_bytes = encode_kview_module(hir);
     auto native_verifier = verifier_for(hir);
     auto native_child = native_module(native_bytes, native_verifier);
     host.context = &native_child;
-    check_failure(recursive_child.module, KOVAR_KVIEW_BINDING_ERROR);
+    check_failure(recursive_child.module, KOVA_KVIEW_BINDING_ERROR);
     check(frame.stats.nodes_emitted == 1, "package cannot invoke a native-only child");
 
     host = {};
@@ -828,14 +828,14 @@ void test_sandbox_limits() {
             case Write::HostSink:
                 image.primitive = Input;
                 image.props = {text_prop(std::string(disallowed))};
-                host.is_url_property = [](void*, KovarKviewPrimitive primitive, uint16_t property) {
-                    return primitive == KOVAR_KVIEW_INPUT && property == static_cast<uint16_t>(PropertyId::Text);
+                host.is_url_property = [](void*, KovaKviewPrimitive primitive, uint16_t property) {
+                    return primitive == KOVA_KVIEW_INPUT && property == static_cast<uint16_t>(PropertyId::Text);
                 };
                 break;
         }
         url_hir.templates = {{1, {std::move(image)}}};
         const SignedModule denied(signer, url_hir, verifier_for(url_hir));
-        check_failure(denied.module, KOVAR_KVIEW_EGRESS_DENIED);
+        check_failure(denied.module, KOVA_KVIEW_EGRESS_DENIED);
     }
 
     constexpr uint32_t nesting = 24;
@@ -854,10 +854,10 @@ void test_sandbox_limits() {
     const SignedModule deep_package(signer, deep_hir, verifier_for(deep_hir));
     budget.max_view_nodes = nesting;
     budget.max_view_depth = 18;
-    check_failure(deep_package.module, KOVAR_KVIEW_DEPTH_LIMIT);
+    check_failure(deep_package.module, KOVA_KVIEW_DEPTH_LIMIT);
     check(frame.stats.nodes_emitted == 17, "direct node nesting grows until the depth limit");
     budget.max_view_depth = nesting + 1;
-    check(sandbox_frame(deep_package.module, host, budget, arena, frame) == KOVAR_KVIEW_OK &&
+    check(sandbox_frame(deep_package.module, host, budget, arena, frame) == KOVA_KVIEW_OK &&
               budget.current_depth == 1 && budget.live_view_nodes == nesting &&
               prop(frame, PropertyId::Items).data.value.bits == nesting,
           "larger node and expression stacks remain in the frame arena");

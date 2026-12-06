@@ -1,15 +1,15 @@
-# Kovar UI host semantics v1
+# Kova UI host semantics v1
 
-Status: normative contract for Kovar UI v0.5.0.
+Status: normative contract for Kova UI v0.5.0.
 
-Contract identifier: `kovar.ui.host-semantics.v1`.
+Contract identifier: `kova.ui.host-semantics.v1`.
 
 The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT and MAY are to be
 interpreted as described in RFC 2119 and RFC 8174.
 
 ## 1. Scope
 
-A Kovar UI host adapter MUST preserve the following semantic model across
+A Kova UI host adapter MUST preserve the following semantic model across
 macOS/AppKit, Windows/Win32, Linux/GTK 4, iOS/UIKit and Android/Views:
 
 1. focus ownership, focus scopes and keyboard traversal;
@@ -55,7 +55,7 @@ pixels.
 | `android` | mobile | Android Views | `InputConnection` | `AccessibilityNodeInfo` |
 
 The `linux` ID denotes the GTK 4 desktop adapter and matches the corresponding
-`kovar.ui.evidence.v1` host identifier.
+`kova.ui.evidence.v1` host identifier.
 
 Every host MUST provide a complete adapter descriptor. Missing role, state,
 action, text, grant-source or lifecycle-event mappings are conformance failures.
@@ -292,13 +292,13 @@ does not release a composition; commit or cancel remains explicit.
 
 ### 6.1 Authority vocabulary
 
-File grants use the core `kovar.authority` capability atom:
+File grants use the core `kova.authority` capability atom:
 
 ```text
 Capability = (domain, action, scoped-resource)
 ```
 
-Kovar authority has four domains: `fs`, `net`, `proc` and `env`. File dialogs,
+Kova authority has four domains: `fs`, `net`, `proc` and `env`. File dialogs,
 drag-and-drop and clipboard file transfer issue only `fs` capabilities at the
 `native_ui` boundary. A file grant can never authorize another domain.
 
@@ -477,7 +477,7 @@ qualification remain separate integration gates.
 
 ## 9. Versioning
 
-`kovar.ui.host-semantics.v1` is frozen at the `1.x` document version. Additive
+`kova.ui.host-semantics.v1` is frozen at the `1.x` document version. Additive
 roles, states, actions or events require a minor version and corresponding host
 mapping updates. Removing or reinterpreting a field, changing a text unit, or
 weakening authority requires a new major contract identifier.

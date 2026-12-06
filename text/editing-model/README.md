@@ -1,6 +1,6 @@
 # Standalone text editing model
 
-This directory implements the `kovar.ui.host-semantics.v1` text-position
+This directory implements the `kova.ui.host-semantics.v1` text-position
 model independently of the native host adapters. It is a dependency-free
 Python 3.10+ package.
 

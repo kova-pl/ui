@@ -1,7 +1,7 @@
-#include "kovar/ui_host/apple_common.hpp"
-#include "kovar/ui/sim_window.hpp"
-#include "kovar/ui_host/macos_host.hpp"
-#include "kovar/common/json.hpp"
+#include "kova/ui_host/apple_common.hpp"
+#include "kova/ui/sim_window.hpp"
+#include "kova/ui_host/macos_host.hpp"
+#include "kova/common/json.hpp"
 
 #import <Cocoa/Cocoa.h>
 #import <CoreText/CoreText.h>
@@ -23,12 +23,12 @@
 
 namespace {
 
-using namespace kovar::ui;
-using kovar::ui_host::MacOsNativeHost;
-using namespace kovar::ui_host;
-using namespace kovar::view_backend;
-using kovar::common::Json;
-using kovar::common::JsonReader;
+using namespace kova::ui;
+using kova::ui_host::MacOsNativeHost;
+using namespace kova::ui_host;
+using namespace kova::view_backend;
+using kova::common::Json;
+using kova::common::JsonReader;
 using enum MountOpcode;
 using enum PrimitiveKind;
 
@@ -101,7 +101,7 @@ bool json_equal(const Json& left, const Json& right) {
 }
 
 std::string read_text(std::string_view relative) {
-    const auto path = std::filesystem::path(KOVAR_UI_SOURCE_DIR) / relative;
+    const auto path = std::filesystem::path(KOVA_UI_SOURCE_DIR) / relative;
     std::ifstream input(path);
     if (!input) throw std::runtime_error("cannot open fixture " + path.string());
     std::ostringstream contents;
@@ -211,11 +211,11 @@ NodeId add(SimWindow& sim, NodeId parent, PrimitiveKind kind, Role role,
 }
 
 struct Workspace {
-    SimWindow sim{{420, 360}, nullptr, kovar::ui::TextBackend::Native};
+    SimWindow sim{{420, 360}, nullptr, kova::ui::TextBackend::Native};
     MacOsNativeHost host;
     NodeId root = add(sim, kNoNode, View, Role::Group, "Workspace", -1, -1);
     NodeId header = add(sim, root, View, Role::Group, "Header", 370, 35);
-    NodeId title = add(sim, header, Text, Role::Heading, "Heading", 160, 26, "Kovar 日本語");
+    NodeId title = add(sim, header, Text, Role::Heading, "Heading", 160, 26, "Kova 日本語");
     NodeId button = add(sim, header, View, Role::Button, "Refresh", 80, 26);
     NodeId button_text = add(sim, button, Text, Role::Text, "Refresh label", 80, 26, "Refresh");
     NodeId image = add(sim, root, Image, Role::Image, "Preview", 76, 34);
@@ -392,9 +392,9 @@ void test_custom_text_input() {
     host.attach_to_view((__bridge void*)container);
     host.apply(sim->commit());
 
-    std::optional<kovar::ui::Utf16Range> mark;
-    std::optional<kovar::ui::Utf16Range> replacement;
-    kovar::ui::Utf16Range selected{};
+    std::optional<kova::ui::Utf16Range> mark;
+    std::optional<kova::ui::Utf16Range> replacement;
+    kova::ui::Utf16Range selected{};
     std::u16string text;
     float caret_y = 30;
     unsigned commands = 0;
@@ -402,12 +402,12 @@ void test_custom_text_input() {
     std::weak_ptr<const TextInputClient> bound_surface;
     auto surface = std::make_shared<TextInputClient>(TextInputClient{
         .replace_text = [&](auto range, auto value) { replacement = range; text = value; mark.reset(); },
-        .set_marked_text = [&](auto range, auto value, kovar::ui::Utf16Range local) {
+        .set_marked_text = [&](auto range, auto value, kova::ui::Utf16Range local) {
             replacement = range;
             text = value;
             selected = {local.start + 2, local.end + 2};
             if (value.empty()) mark.reset();
-            else mark = kovar::ui::Utf16Range{2, 2 + static_cast<uint32_t>(value.size())};
+            else mark = kova::ui::Utf16Range{2, 2 + static_cast<uint32_t>(value.size())};
         },
         .unmark_text = [&] { mark.reset(); },
         .insert_newline = [&] { commands |= 1; },
@@ -415,16 +415,16 @@ void test_custom_text_input() {
         .delete_forward = [&] { commands |= 4; },
         .selection = [&] { return TextSelection{selected.end, selected.start}; },
         .marked_range = [&] { return mark; },
-        .text_for_range = [&](kovar::ui::Utf16Range range) {
+        .text_for_range = [&](kova::ui::Utf16Range range) {
             if (detach_on_text_query) {
                 check(host.bind_text_input(canvas, nullptr));
                 check(!bound_surface.expired(), "the lookup retains its client during the callback");
             }
             return text.substr(range.start - 2, range.end - range.start);
         },
-        .bounds_for_range = [&](kovar::ui::Utf16Range range) -> std::optional<kovar::ui::Rect> {
+        .bounds_for_range = [&](kova::ui::Utf16Range range) -> std::optional<kova::ui::Rect> {
             if (range.start < 2) return {};
-            return kovar::ui::Rect{15, caret_y, 4, 12};
+            return kova::ui::Rect{15, caret_y, 4, 12};
         },
         .character_index_at = [&](TextPoint point) -> std::optional<uint32_t> {
             return std::abs(point.x - 15) < 0.01 && std::abs(point.y - caret_y) < 0.01
@@ -458,7 +458,7 @@ void test_custom_text_input() {
     commands = 0;
 
     [input setMarkedText:@"nihao" selectedRange:NSMakeRange(2, 3) replacementRange:NSMakeRange(2, 0)];
-    check(text == u"nihao" && replacement == kovar::ui::Utf16Range{2, 2} && host.is_human_editing());
+    check(text == u"nihao" && replacement == kova::ui::Utf16Range{2, 2} && host.is_human_editing());
     [input setMarkedText:[[NSAttributedString alloc] initWithString:@"你𠮷"]
            selectedRange:NSMakeRange(1, 2) replacementRange:NSMakeRange(NSNotFound, 0)];
     check(host.has_marked_text() && NSEqualRanges(input.markedRange, NSMakeRange(2, 3)));
@@ -496,7 +496,7 @@ void test_custom_text_input() {
     check(text.empty() && !host.has_marked_text() && !host.is_human_editing());
     [input setMarkedText:@"你好" selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
     [input insertText:@"您好" replacementRange:NSMakeRange(2, 2)];
-    check(text == u"您好" && replacement == kovar::ui::Utf16Range{2, 4} && !host.has_marked_text());
+    check(text == u"您好" && replacement == kova::ui::Utf16Range{2, 4} && !host.has_marked_text());
     [input doCommandBySelector:@selector(insertNewline:)];
     [input doCommandBySelector:@selector(deleteBackward:)];
     [input doCommandBySelector:@selector(deleteForward:)];
@@ -619,8 +619,8 @@ void test_native_mount_and_parity() {
 
     auto* label = (NSTextField*)native(ws.host, ws.title);
     check([label isKindOfClass:NSTextField.class] && !label.editable);
-    check([label.stringValue isEqualToString:@"Kovar 日本語"]);
-    check(ws.host.text_of(ws.title) == "Kovar 日本語" && ws.host.text_of(ws.input) == "調べる");
+    check([label.stringValue isEqualToString:@"Kova 日本語"]);
+    check(ws.host.text_of(ws.title) == "Kova 日本語" && ws.host.text_of(ws.input) == "調べる");
     auto* input = (NSTextField*)native(ws.host, ws.input);
     check([input isKindOfClass:NSTextField.class] && input.editable && input.selectable);
     check(input.acceptsFirstResponder, "editable control can acquire the AppKit field editor");
@@ -673,7 +673,7 @@ void test_core_text_cache() {
     check(MacOsNativeHost::measure_text("🦀", 0, font_size, 0).lines == 1);
 
     // A measurement and render token can request CoreText's tabular figures.
-    constexpr auto tabular = kovar::ui_host::apple_common::tabular_nums;
+    constexpr auto tabular = kova::ui_host::apple_common::tabular_nums;
     const auto ones = MacOsNativeHost::measure_text("1111", tabular, font_size, unbounded);
     const auto eights = MacOsNativeHost::measure_text("8888", tabular, font_size, unbounded);
     check(ones.w == eights.w && ones.w > 0);
@@ -1204,7 +1204,7 @@ void test_agent_actions_policies_and_generations() {
             size_t writes = 0;
             MacOsAgentHandle handle;
         };
-        Field project_field{.state = {.value = text_value("Kovar UI")}};
+        Field project_field{.state = {.value = text_value("Kova UI")}};
         Field secret_field{.state = {.value = text_value("fixture-token-initial")}};
         Field redact_field{.state = {.value = text_value("billing@example.invalid"),
                                      .is_set = true}};

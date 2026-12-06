@@ -1,4 +1,4 @@
-#include "kovar/dev/fast_refresh.hpp"
+#include "kova/dev/fast_refresh.hpp"
 
 #include <chrono>
 #include <stdexcept>
@@ -11,7 +11,7 @@
 #include <dlfcn.h>
 #endif
 
-namespace kovar::dev {
+namespace kova::dev {
 
 FastRefreshPath classify_refresh_path(const ArtifactContract& old_contract,
                                       const ArtifactContract& new_contract) noexcept {
@@ -410,4 +410,4 @@ RefreshResult FastRefreshCoordinator::refresh(RefreshRequest request) {
     return {RefreshStatus::Published, path, MigrationError::None, {}};
 }
 
-} // namespace kovar::dev
+} // namespace kova::dev

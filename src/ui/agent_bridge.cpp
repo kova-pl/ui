@@ -1,7 +1,7 @@
-#include "kovar/ui/agent_bridge.hpp"
+#include "kova/ui/agent_bridge.hpp"
 
-#include "kovar/common/json.hpp"
-#include "kovar/obs/agent_stream.hpp"
+#include "kova/common/json.hpp"
+#include "kova/obs/agent_stream.hpp"
 
 #include <unicode/brkiter.h>
 #include <unicode/normalizer2.h>
@@ -17,7 +17,7 @@
 #include <ranges>
 #include <stdexcept>
 
-namespace kovar::ui {
+namespace kova::ui {
 namespace {
 
 using namespace view_backend;
@@ -1820,4 +1820,4 @@ std::string AgentBridge::undo_source(UndoSource source, std::stop_token cancel) 
     throw std::invalid_argument("unknown undo source");
 }
 
-} // namespace kovar::ui
+} // namespace kova::ui

@@ -1,10 +1,10 @@
-#include "kovar/ui_host/macos_host.hpp"
+#include "kova/ui_host/macos_host.hpp"
 
-#include "kovar/ui_host/apple_common.hpp"
+#include "kova/ui_host/apple_common.hpp"
 
 #include "../apple_common/agent_bridge.hpp"
-#include "kovar/ui/paint_color.hpp"
-#include "kovar/ui/sim_window.hpp"
+#include "kova/ui/paint_color.hpp"
+#include "kova/ui/sim_window.hpp"
 #include "../../ui/prepared_text_coretext.hpp"
 
 #import <Cocoa/Cocoa.h>
@@ -18,13 +18,13 @@
 #include <unordered_map>
 #include <unordered_set>
 
-@interface KovarAccessibilityElement : NSAccessibilityElement
+@interface KovaAccessibilityElement : NSAccessibilityElement
 @property (nonatomic) NSInteger headingLevel;
 @end
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-@implementation KovarAccessibilityElement
+@implementation KovaAccessibilityElement
 - (NSArray<NSAccessibilityAttributeName>*)accessibilityAttributeNames {
     NSArray* names = [super accessibilityAttributeNames] ?: [NSArray array];
     return self.headingLevel ? [names arrayByAddingObject:@"AXHeadingLevel"] : names;
@@ -36,21 +36,21 @@
 @end
 #pragma clang diagnostic pop
 
-@interface KovarFlippedView : NSView {
+@interface KovaFlippedView : NSView {
 @public
-    std::shared_ptr<kovar::ui::VirtualAccessibilityScene> accessibilityScene;
-    __weak KovarFlippedView* accessibilityRoot;
-    kovar::ui::NodeId accessibilitySurface;
-    NSDictionary<NSString*, KovarAccessibilityElement*>* virtualElements;
+    std::shared_ptr<kova::ui::VirtualAccessibilityScene> accessibilityScene;
+    __weak KovaFlippedView* accessibilityRoot;
+    kova::ui::NodeId accessibilitySurface;
+    NSDictionary<NSString*, KovaAccessibilityElement*>* virtualElements;
 }
 @end
 
-@implementation KovarFlippedView
+@implementation KovaFlippedView
 - (BOOL)isFlipped { return YES; }
 
 - (NSArray*)accessibilityChildren {
     NSArray* children = [super accessibilityChildren] ?: [NSArray array];
-    KovarFlippedView* root = accessibilityRoot ?: self;
+    KovaFlippedView* root = accessibilityRoot ?: self;
     const auto scene = root->accessibilityScene;
     if (!scene) return children;
     try {
@@ -63,11 +63,11 @@
         NSMutableArray* result = [children mutableCopy];
         NSMutableDictionary* elements = [NSMutableDictionary dictionaryWithCapacity:fragments.size()];
         for (const auto& fragment : fragments) {
-            namespace apple = kovar::ui_host::apple_common;
+            namespace apple = kova::ui_host::apple_common;
             const auto& descriptor = fragment.descriptor;
             NSString* key = apple::copy_string(descriptor.stable_key);
             if (!key) continue;
-            KovarAccessibilityElement* element = virtualElements[key] ?: [KovarAccessibilityElement new];
+            KovaAccessibilityElement* element = virtualElements[key] ?: [KovaAccessibilityElement new];
             element.accessibilityParent = self;
             const auto nativeRole = apple::accessibility_role(descriptor.role);
             if (nativeRole.empty()) continue;
@@ -93,12 +93,12 @@
 @end
 
 namespace {
-namespace ui = kovar::ui;
-using kovar::ui::Utf16Range;
+namespace ui = kova::ui;
+using kova::ui::Utf16Range;
 const char mounted_node_id = 0;
 
 ui::ModMask input_modifiers(NSEventModifierFlags flags) {
-    using kovar::view_backend::Modifier;
+    using kova::view_backend::Modifier;
     return ((flags & NSEventModifierFlagShift) ? Modifier::Shift : 0) |
            ((flags & NSEventModifierFlagControl) ? Modifier::Control : 0) |
            ((flags & NSEventModifierFlagOption) ? Modifier::Alt : 0) |
@@ -290,17 +290,17 @@ NSAttributedString* attributed_text(std::u16string_view text) {
     return [[NSAttributedString alloc] initWithString:string];
 }
 
-NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
+NSRect host_rect(NSView* root, kova::ui::Rect rect) {
     const auto bounds = root.bounds;
     const auto y = root.flipped ? NSMinY(bounds) + rect.y : NSMaxY(bounds) - rect.y - rect.h;
     return NSMakeRect(NSMinX(bounds) + rect.x, y, rect.w, rect.h);
 }
 } // namespace
 
-@interface KovarInputRoot : KovarFlippedView<NSDraggingSource> {
+@interface KovaInputRoot : KovaFlippedView<NSDraggingSource> {
 @public
-    std::weak_ptr<kovar::ui::SimWindow> inputScene;
-    std::weak_ptr<kovar::ui::SimWindow> dropScene;
+    std::weak_ptr<kova::ui::SimWindow> inputScene;
+    std::weak_ptr<kova::ui::SimWindow> dropScene;
     NSArray<NSPasteboardItem*>* pendingDrag;
     id monitor;
     id resignObserver;
@@ -312,7 +312,7 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
 - (void)refreshInputCursor;
 @end
 
-@implementation KovarInputRoot
+@implementation KovaInputRoot
 - (void)dealloc {
     if (monitor) [NSEvent removeMonitor:monitor];
     if (resignObserver) [NSNotificationCenter.defaultCenter removeObserver:resignObserver];
@@ -459,20 +459,20 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
     const auto clicks = button_event ? static_cast<uint8_t>(std::clamp<NSInteger>(event.clickCount, 0, 255)) : 0;
     const bool handled = scene->pointer_event({kind, x, y, button, static_cast<uint8_t>(clicks), mods, time});
     const bool menu = kind == Down && (button == ui::PointerButton::Secondary ||
-        (button == ui::PointerButton::Primary && (mods & kovar::view_backend::Modifier::Control)));
+        (button == ui::PointerButton::Primary && (mods & kova::view_backend::Modifier::Control)));
     return [self startPendingDrag:event] || (menu && scene->context_menu(x, y)) || handled ? nil : event;
 }
 @end
 
-@interface KovarTextInputView : KovarFlippedView<NSTextInputClient> {
+@interface KovaTextInputView : KovaFlippedView<NSTextInputClient> {
 @public
-    std::shared_ptr<const kovar::ui::TextInputClient> client;
+    std::shared_ptr<const kova::ui::TextInputClient> client;
     __weak NSView* hostRoot;
 }
-- (BOOL)showTextDefinition:(kovar::ui::Utf16Range)range;
+- (BOOL)showTextDefinition:(kova::ui::Utf16Range)range;
 @end
 
-@implementation KovarTextInputView
+@implementation KovaTextInputView
 - (BOOL)acceptsFirstResponder { return bool(client); }
 - (void)mouseDown:(NSEvent*)event {
     if (client) [self.window makeFirstResponder:self];
@@ -500,7 +500,7 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
     const auto text = input_string(value);
     if (text.size() > std::numeric_limits<uint32_t>::max()) return;
     const auto end = static_cast<uint32_t>(text.size());
-    const auto local = text_range(selected).value_or(kovar::ui::Utf16Range{end, end});
+    const auto local = text_range(selected).value_or(kova::ui::Utf16Range{end, end});
     active->set_marked_text(text_range(range), text, {std::min(local.start, end), std::min(local.end, end)});
     [self.inputContext invalidateCharacterCoordinates];
 }
@@ -563,7 +563,7 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
         static_cast<float>(root.flipped ? local.y - NSMinY(bounds) : NSMaxY(bounds) - local.y)});
     return index && client == active && self.window == window ? static_cast<NSUInteger>(*index) : NSNotFound;
 }
-- (BOOL)showTextDefinition:(kovar::ui::Utf16Range)range {
+- (BOOL)showTextDefinition:(kova::ui::Utf16Range)range {
     const auto active = client;
     NSWindow* window = self.window;
     NSView* root = hostRoot;
@@ -609,19 +609,19 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
 }
 @end
 
-@interface KovarPreparedLabel : NSTextField {
+@interface KovaPreparedLabel : NSTextField {
 @public
-    kovar::ui::PreparedTextHandle prepared;
+    kova::ui::PreparedTextHandle prepared;
     NSPoint textOrigin;
 }
 @end
-@implementation KovarPreparedLabel
+@implementation KovaPreparedLabel
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
-    if (!prepared || prepared->format != kovar::ui::PreparedTextFormat::CoreText ||
+    if (!prepared || prepared->format != kova::ui::PreparedTextFormat::CoreText ||
         !prepared->platform_runs) return;
-    const auto& lines = *static_cast<const kovar::ui::CoreTextLines*>(prepared->platform_runs.get());
+    const auto& lines = *static_cast<const kova::ui::CoreTextLines*>(prepared->platform_runs.get());
     CGContextRef context = NSGraphicsContext.currentContext.CGContext;
     CGContextSaveGState(context);
     CGContextClipToRect(context, NSRectToCGRect(self.bounds));
@@ -637,65 +637,65 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
 }
 @end
 
-@interface KovarGpuSurfaceView : KovarFlippedView
+@interface KovaGpuSurfaceView : KovaFlippedView
 @end
-@implementation KovarGpuSurfaceView
+@implementation KovaGpuSurfaceView
 - (NSView*)hitTest:(NSPoint)point {
     (void)point;
     return nil;
 }
 @end
 
-@interface KovarDisplayTarget : NSObject
+@interface KovaDisplayTarget : NSObject
 @property (nonatomic, copy) void (^tick)(void);
 - (void)displayTick:(id)sender;
 @end
-@implementation KovarDisplayTarget
+@implementation KovaDisplayTarget
 - (void)displayTick:(id)sender {
     (void)sender;
     if (self.tick) self.tick();
 }
 @end
 
-@interface KovarImageView : NSImageView
+@interface KovaImageView : NSImageView
 @end
-@implementation KovarImageView
+@implementation KovaImageView
 - (BOOL)isFlipped { return YES; }
 @end
 
-@interface KovarScrollView : NSScrollView
+@interface KovaScrollView : NSScrollView
 @end
-@implementation KovarScrollView
+@implementation KovaScrollView
 - (BOOL)isFlipped { return YES; }
 @end
 
-@interface KovarBackdropView : NSVisualEffectView
+@interface KovaBackdropView : NSVisualEffectView
 @end
-@implementation KovarBackdropView
+@implementation KovaBackdropView
 - (NSView*)hitTest:(NSPoint)point {
     (void)point;
     return nil;
 }
 @end
 
-@interface KovarPanel : NSPanel
-@property (nonatomic, assign) BOOL kovarNonActivating;
+@interface KovaPanel : NSPanel
+@property (nonatomic, assign) BOOL kovaNonActivating;
 @end
-@implementation KovarPanel
+@implementation KovaPanel
 - (BOOL)canBecomeKeyWindow {
-    return !self.kovarNonActivating && [super canBecomeKeyWindow];
+    return !self.kovaNonActivating && [super canBecomeKeyWindow];
 }
 - (BOOL)canBecomeMainWindow {
     return NO;
 }
 @end
 
-@interface KovarConfirmationTarget : NSObject
+@interface KovaConfirmationTarget : NSObject
 @property (nonatomic, copy, nullable) void (^resolution)(BOOL approved);
 - (void)approve:(id)sender;
 - (void)deny:(id)sender;
 @end
-@implementation KovarConfirmationTarget
+@implementation KovaConfirmationTarget
 - (void)approve:(id)sender {
     (void)sender;
     void (^completion)(BOOL) = self.resolution;
@@ -710,7 +710,7 @@ NSRect host_rect(NSView* root, kovar::ui::Rect rect) {
 }
 @end
 
-namespace kovar::ui_host {
+namespace kova::ui_host {
 namespace {
 
 using ui::Composite;
@@ -749,11 +749,11 @@ NSView* make_view(PrimitiveKind kind) {
     switch (kind) {
     case PrimitiveKind::View:
     case PrimitiveKind::Canvas:
-        return [[KovarTextInputView alloc] initWithFrame:NSZeroRect];
+        return [[KovaTextInputView alloc] initWithFrame:NSZeroRect];
     case PrimitiveKind::Overlay:
-        return [[KovarFlippedView alloc] initWithFrame:NSZeroRect];
+        return [[KovaFlippedView alloc] initWithFrame:NSZeroRect];
     case PrimitiveKind::Text: {
-        KovarPreparedLabel* label = [[KovarPreparedLabel alloc] initWithFrame:NSZeroRect];
+        KovaPreparedLabel* label = [[KovaPreparedLabel alloc] initWithFrame:NSZeroRect];
         label.bordered = NO;
         label.bezeled = NO;
         label.drawsBackground = NO;
@@ -762,20 +762,20 @@ NSView* make_view(PrimitiveKind kind) {
         return label;
     }
     case PrimitiveKind::Image:
-        return [[KovarImageView alloc] initWithFrame:NSZeroRect];
+        return [[KovaImageView alloc] initWithFrame:NSZeroRect];
     case PrimitiveKind::Scroll:
     case PrimitiveKind::VirtualList: {
-        NSScrollView* scroll = [[KovarScrollView alloc] initWithFrame:NSZeroRect];
+        NSScrollView* scroll = [[KovaScrollView alloc] initWithFrame:NSZeroRect];
         scroll.drawsBackground = NO;
         scroll.scrollerStyle = NSScrollerStyleOverlay;
         scroll.hasVerticalScroller = YES;
         scroll.hasHorizontalScroller = YES;
-        scroll.documentView = [[KovarFlippedView alloc] initWithFrame:NSZeroRect];
+        scroll.documentView = [[KovaFlippedView alloc] initWithFrame:NSZeroRect];
         return scroll;
     }
     case PrimitiveKind::Input: {
         NSTextField* field = [[NSTextField alloc] initWithFrame:NSZeroRect];
-        // Kovar paints the field chrome. AppKit's bezel tracks clip visibility
+        // Kova paints the field chrome. AppKit's bezel tracks clip visibility
         // and can invalidate its internal layout during a scroll.
         field.bordered = NO;
         field.bezeled = NO;
@@ -849,7 +849,7 @@ struct Node {
     std::vector<NodeId> children;
     PrimitiveKind kind = PrimitiveKind::View;
     uint32_t text_color = 0, paint_order = 0;
-    KovarMountText text_spec{};
+    KovaMountText text_spec{};
     float legacy_width = -1;
     bool legacy_text = false;
     Role role = Role::None;
@@ -869,7 +869,7 @@ struct Node {
         }
     }
 
-    void set_bounds(const KovarMountBounds& bounds) {
+    void set_bounds(const KovaMountBounds& bounds) {
         const auto [x, y, w, h] = bounds.rect;
         const NSRect frame = NSMakeRect(x, y, w, h);
         if (!NSEqualRects(view.frame, frame)) {
@@ -888,7 +888,7 @@ struct Node {
         if (paint.backdrop != 0) {
             auto backdrop_material = material(paint.backdrop);
             if (!backdrop) {
-                backdrop = [[KovarBackdropView alloc] initWithFrame:view.bounds];
+                backdrop = [[KovaBackdropView alloc] initWithFrame:view.bounds];
                 backdrop.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
                 backdrop.blendingMode = NSVisualEffectBlendingModeWithinWindow;
                 backdrop.accessibilityElement = NO;
@@ -917,12 +917,12 @@ struct Node {
         }
     }
 
-    void set_text(NSString* string, const KovarMountText& spec, ui::PreparedTextHandle prepared) {
+    void set_text(NSString* string, const KovaMountText& spec, ui::PreparedTextHandle prepared) {
         if (kind != PrimitiveKind::Text) {
             set_text(string, spec.font_token, spec.font_size);
             return;
         }
-        auto* label = (KovarPreparedLabel*)field;
+        auto* label = (KovaPreparedLabel*)field;
         label.stringValue = string;
         label->textOrigin = NSMakePoint(spec.origin_x, spec.origin_y);
         legacy_text = !prepared || prepared->format != ui::PreparedTextFormat::CoreText;
@@ -934,7 +934,7 @@ struct Node {
 
     void sync_legacy_text() {
         if (!legacy_text) return;
-        auto* label = (KovarPreparedLabel*)field;
+        auto* label = (KovaPreparedLabel*)field;
         const float width = std::max<CGFloat>(0, label.bounds.size.width - 2 * label.layer.borderWidth);
         if (width == legacy_width) return;
         const bool tabular_nums = text_spec.tabular_nums ||
@@ -1005,8 +1005,8 @@ bool node_is_editing(const Node& node) {
     return node.view.window != nil && node.view.window.firstResponder == node.field;
 }
 
-KovarTextInputView* text_input_view(NSResponder* responder) {
-    return [responder isKindOfClass:KovarTextInputView.class] ? (KovarTextInputView*)responder : nil;
+KovaTextInputView* text_input_view(NSResponder* responder) {
+    return [responder isKindOfClass:KovaTextInputView.class] ? (KovaTextInputView*)responder : nil;
 }
 
 } // namespace
@@ -1025,7 +1025,7 @@ struct MacOsNativeHost::State {
             display_link = nil;
             display_timer = nil;
         } else if (!display_link && !display_timer) {
-            KovarDisplayTarget* target = [KovarDisplayTarget new];
+            KovaDisplayTarget* target = [KovaDisplayTarget new];
             target.tick = ^{ host->present_gpu_frames(); };
             if (@available(macOS 14.0, *)) {
                 display_link = [root.view displayLinkWithTarget:target selector:@selector(displayTick:)];
@@ -1052,10 +1052,10 @@ struct MacOsNativeHost::State {
     std::unordered_set<NodeId> animating;
     bool human_editing = false;
     std::unordered_map<NodeId, DeferredText> deferred_text;
-    KovarPanel* panel = nil;
+    KovaPanel* panel = nil;
     bool panel_non_activating = true;
-    KovarPanel* confirmation_panel = nil;
-    KovarConfirmationTarget* confirmation_target = nil;
+    KovaPanel* confirmation_panel = nil;
+    KovaConfirmationTarget* confirmation_target = nil;
     std::function<void(bool)> confirmation_resolution;
     std::string confirmation_text;
 
@@ -1156,7 +1156,7 @@ struct MacOsNativeHost::State {
         } context:(__bridge void*)ranks];
     }
 
-    void create(NodeId id, const KovarMountCreate& create, const ui::MountBatch& batch) {
+    void create(NodeId id, const KovaMountCreate& create, const ui::MountBatch& batch) {
         if (id == kNoNode || nodes.contains(id)) throw std::invalid_argument("duplicate MountBatch node");
         auto& parent = get(create.placement.parent);
         const auto role = static_cast<Role>(create.role);
@@ -1167,8 +1167,8 @@ struct MacOsNativeHost::State {
         Node node;
         node.view = make_view(kind);
         if (kind == PrimitiveKind::View || kind == PrimitiveKind::Canvas) {
-            auto* view = (KovarFlippedView*)node.view;
-            view->accessibilityRoot = (KovarFlippedView*)root.view;
+            auto* view = (KovaFlippedView*)node.view;
+            view->accessibilityRoot = (KovaFlippedView*)root.view;
             view->accessibilitySurface = id;
         }
         objc_setAssociatedObject(node.view, &mounted_node_id, @(id), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1257,7 +1257,7 @@ MacOsNativeHost::MacOsNativeHost(MacOsHostOptions options) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     }
     state_ = std::make_unique<State>(std::move(options));
-    state_->root.view = [[KovarInputRoot alloc] initWithFrame:NSZeroRect];
+    state_->root.view = [[KovaInputRoot alloc] initWithFrame:NSZeroRect];
     state_->root.view.wantsLayer = YES;
 }
 
@@ -1315,9 +1315,9 @@ void MacOsNativeHost::attach_to_view(void* parent_view) {
     state_->refresh_text_input_geometry();
 }
 
-static bool install_input_monitor(KovarInputRoot* root) {
+static bool install_input_monitor(KovaInputRoot* root) {
     if (root->monitor) return true;
-    __weak KovarInputRoot* weak = root;
+    __weak KovaInputRoot* weak = root;
     constexpr auto mask = NSEventMaskKeyDown | NSEventMaskMouseMoved | NSEventMaskMouseEntered |
         NSEventMaskMouseExited | NSEventMaskScrollWheel | NSEventMaskLeftMouseDown |
         NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDown |
@@ -1350,7 +1350,7 @@ static bool install_input_monitor(KovarInputRoot* root) {
 
 bool bind_input(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
     require_main_thread();
-    auto* root = (__bridge KovarInputRoot*)host.native_view();
+    auto* root = (__bridge KovaInputRoot*)host.native_view();
     const auto previous = root->inputScene.lock();
     const auto next = scene.lock();
     if (next && !install_input_monitor(root)) return false;
@@ -1385,7 +1385,7 @@ ui::Transfer host_transfer(MacOsNativeHost&, void* pasteboard) {
 bool bind_drop_target(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene,
                       std::span<const std::string_view> custom_mimes) {
     require_main_thread();
-    auto* root = (__bridge KovarInputRoot*)host.native_view();
+    auto* root = (__bridge KovaInputRoot*)host.native_view();
     if (scene.expired()) {
         root->dropScene.reset();
         [root unregisterDraggedTypes];
@@ -1405,7 +1405,7 @@ bool bind_drop_target(MacOsNativeHost& host, std::weak_ptr<ui::SimWindow> scene,
 
 bool set_drag_data(MacOsNativeHost& host, const ui::TransferData& data) {
     require_main_thread();
-    auto* root = (__bridge KovarInputRoot*)host.native_view();
+    auto* root = (__bridge KovaInputRoot*)host.native_view();
     auto* items = data.empty() ? nil : pasteboard_items(data);
     if (!data.empty() && (!items || !install_input_monitor(root))) return false;
     root->pendingDrag = items;
@@ -1435,7 +1435,7 @@ bool MacOsNativeHost::focus_text_input(NodeId id) {
 
 bool MacOsNativeHost::show_text_definition(NodeId id, ui::Utf16Range range) {
     require_main_thread();
-    KovarTextInputView* view __attribute__((objc_precise_lifetime)) =
+    KovaTextInputView* view __attribute__((objc_precise_lifetime)) =
         text_input_view((__bridge NSView*)native_view_of(id));
     return [view showTextDefinition:range];
 }
@@ -1519,12 +1519,12 @@ void* MacOsNativeHost::create_panel() {
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                               NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable;
     if (state_->options.non_activating_panel) style |= NSWindowStyleMaskNonactivatingPanel;
-    KovarPanel* panel = [[KovarPanel alloc]
+    KovaPanel* panel = [[KovaPanel alloc]
         initWithContentRect:NSMakeRect(0, 0, state_->options.width, state_->options.height)
                   styleMask:style
                     backing:NSBackingStoreBuffered
                       defer:NO];
-    panel.kovarNonActivating = state_->options.non_activating_panel;
+    panel.kovaNonActivating = state_->options.non_activating_panel;
     panel.title = copy_string(state_->options.title);
     panel.level = NSFloatingWindowLevel;
     panel.hidesOnDeactivate = NO;
@@ -1533,7 +1533,7 @@ void* MacOsNativeHost::create_panel() {
     panel.collectionBehavior |= NSWindowCollectionBehaviorCanJoinAllSpaces |
                                 NSWindowCollectionBehaviorIgnoresCycle |
                                 NSWindowCollectionBehaviorTransient;
-    panel.contentView = [[KovarFlippedView alloc]
+    panel.contentView = [[KovaFlippedView alloc]
         initWithFrame:NSMakeRect(0, 0, state_->options.width, state_->options.height)];
     panel.initialFirstResponder = nil;
     state_->panel = panel;
@@ -1563,7 +1563,7 @@ bool MacOsNativeHost::panel_created() const noexcept {
 
 bool MacOsNativeHost::panel_non_activating() const {
     require_main_thread();
-    return state_->panel ? state_->panel.kovarNonActivating : state_->panel_non_activating;
+    return state_->panel ? state_->panel.kovaNonActivating : state_->panel_non_activating;
 }
 
 bool MacOsNativeHost::panel_can_become_key_window() const {
@@ -1601,13 +1601,13 @@ void MacOsNativeHost::present_confirmation(std::string prompt,
             constexpr CGFloat height = 168;
             NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                       NSWindowStyleMaskNonactivatingPanel;
-            KovarPanel* panel = [[KovarPanel alloc]
+            KovaPanel* panel = [[KovaPanel alloc]
                 initWithContentRect:NSMakeRect(0, 0, width, height)
                           styleMask:style
                             backing:NSBackingStoreBuffered
                               defer:NO];
-            panel.kovarNonActivating = YES;
-            panel.title = @"Kovar agent confirmation";
+            panel.kovaNonActivating = YES;
+            panel.title = @"Kova agent confirmation";
             panel.level = NSFloatingWindowLevel;
             panel.hidesOnDeactivate = NO;
             panel.releasedWhenClosed = NO;
@@ -1616,7 +1616,7 @@ void MacOsNativeHost::present_confirmation(std::string prompt,
                                         NSWindowCollectionBehaviorIgnoresCycle |
                                         NSWindowCollectionBehaviorTransient;
 
-            NSView* content = [[KovarFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+            NSView* content = [[KovaFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
             NSTextField* label = [NSTextField labelWithString:@""];
             label.frame = NSMakeRect(20, 86, width - 40, 54);
             label.lineBreakMode = NSLineBreakByWordWrapping;
@@ -1626,7 +1626,7 @@ void MacOsNativeHost::present_confirmation(std::string prompt,
             label.accessibilityLabel = @"Agent confirmation prompt";
             [content addSubview:label];
 
-            KovarConfirmationTarget* target = [[KovarConfirmationTarget alloc] init];
+            KovaConfirmationTarget* target = [[KovaConfirmationTarget alloc] init];
             NSButton* deny = [NSButton buttonWithTitle:@"Deny" target:target action:@selector(deny:)];
             deny.frame = NSMakeRect(width - 200, 30, 80, 32);
             deny.refusesFirstResponder = YES;
@@ -1654,8 +1654,8 @@ void MacOsNativeHost::present_confirmation(std::string prompt,
         NSTextField* label = (NSTextField*)state_->confirmation_panel.contentView.subviews.firstObject;
         label.stringValue = copy_string(state_->confirmation_text);
         state_->confirmation_resolution = std::move(resolution);
-        __weak KovarPanel* panel = state_->confirmation_panel;
-        KovarConfirmationTarget* target = state_->confirmation_target;
+        __weak KovaPanel* panel = state_->confirmation_panel;
+        KovaConfirmationTarget* target = state_->confirmation_target;
         target.resolution = ^(BOOL approved) {
             auto completion = std::move(state_->confirmation_resolution);
             state_->confirmation_resolution = {};
@@ -1773,7 +1773,7 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
         }
         for (uint32_t i = 0; i < batch.size(); ++i) {
             const auto op = batch.op(i);
-            if (op.opcode != KOVAR_MOUNT_SET_TEXT && op.opcode != KOVAR_MOUNT_SET_BOUNDS) continue;
+            if (op.opcode != KOVA_MOUNT_SET_TEXT && op.opcode != KOVA_MOUNT_SET_BOUNDS) continue;
             if (const auto found = state_->nodes.find(op.node_id); found != state_->nodes.end())
                 found->second.sync_legacy_text();
         }
@@ -1785,7 +1785,7 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
         }
     }
     state_->refresh_text_input_geometry();
-    auto* root = (KovarInputRoot*)state_->root.view;
+    auto* root = (KovaInputRoot*)state_->root.view;
     if (batch.virtual_accessibility()) root->accessibilityScene = batch.virtual_accessibility();
     [root refreshInputCursor];
 }
@@ -1851,7 +1851,7 @@ void MacOsNativeHost::set_gpu_view(NodeId id, std::shared_ptr<ui::GpuViewHost> h
         const LayerTransaction transaction;
         auto mount = std::make_unique<GpuMount>();
         mount->host = std::move(host);
-        mount->view = [[KovarGpuSurfaceView alloc] initWithFrame:node.view.bounds];
+        mount->view = [[KovaGpuSurfaceView alloc] initWithFrame:node.view.bounds];
         mount->view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         CALayer* layer = [CALayer layer];
         layer.masksToBounds = YES;
@@ -1924,7 +1924,7 @@ bool MacOsNativeHost::has_visual_effect_backdrop(NodeId id) const {
 
 std::string MacOsNativeHost::accessibility_tree_json() const {
     require_main_thread();
-    const auto scene = ((KovarInputRoot*)state_->root.view)->accessibilityScene;
+    const auto scene = ((KovaInputRoot*)state_->root.view)->accessibilityScene;
     if (scene) scene->set_active(true);
     return apple_common::accessibility_tree_json(state_->root.children, [&](NodeId id) {
         const auto& node = state_->nodes.at(id);
@@ -2015,4 +2015,4 @@ std::string MacOsAgentBridge::act(std::string_view request) {
     return impl_->act(request);
 }
 
-} // namespace kovar::ui_host
+} // namespace kova::ui_host

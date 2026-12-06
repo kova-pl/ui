@@ -1,4 +1,4 @@
-#include "kovar/ui/virtual_accessibility.hpp"
+#include "kova/ui/virtual_accessibility.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -7,7 +7,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace kovar::ui {
+namespace kova::ui {
 
 struct VirtualAccessibilityScene::State {
     struct Surface {
@@ -226,4 +226,4 @@ std::vector<ProjectedAccessNode> VirtualAccessibilityScene::project(NodeId surfa
     return result;
 }
 
-} // namespace kovar::ui
+} // namespace kova::ui

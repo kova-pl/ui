@@ -1,0 +1,1100 @@
+#include "kova/runtime/rt_core.h"
+#include "kova/runtime/rt_debug.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_types.h"
+
+#if !defined(KOVA_WASM_MINIMAL)
+#include "kova/runtime/rt_test.h"
+#endif
+#if !defined(KOVA_WASM_MINIMAL) && !defined(KOVA_RT_COMPACT)
+#include "kova/runtime/rt_perf_counters.h"
+#include "rt_stackless_internal.h"
+bool kova_debug_crash_output_requested(void);
+void kova_debug_wait_crash_packet(void);
+void kova_debug_dump_fatal_trap(const kova_fatal_packet_t* fatal,
+                               const kova_fatal_trap_summary_t* summary);
+#endif
+
+#include <stdbool.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(_WIN32)
+#include <direct.h>
+#include <windows.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#else
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+static kova_domain_t g_default_domain;
+static _Atomic bool g_default_domain_booted;
+static atomic_flag g_default_domain_gate = ATOMIC_FLAG_INIT;
+
+void kova_trap(const char* msg);
+
+static void destroy_runtime_roots(kova_domain_t* domain, kova_shutdown_phase_t phase, void* ctx);
+
+static void kova_lock_default_domain(void) {
+    while (atomic_flag_test_and_set_explicit(&g_default_domain_gate, memory_order_acquire)) {}
+}
+
+void kova_rt_domain_boot(void) {
+    kova_lock_default_domain();
+    if (!atomic_load_explicit(&g_default_domain_booted, memory_order_relaxed)) {
+#if !defined(KOVA_WASM_MINIMAL)
+        kova_alloc_track_start_from_env();
+#endif
+#if !defined(KOVA_WASM_MINIMAL) && !defined(KOVA_RT_COMPACT)
+        kova_perf_counters_start_from_env();
+        (void)kova_debug_install_crash_handlers(NULL);
+#endif
+        kova_domain_boot(&g_default_domain, 1, 64LL * 1024LL * 1024LL, 0x9e3779b97f4a7c15ULL);
+        if (!kova_domain_on_shutdown(&g_default_domain, KOVA_SHUTDOWN_DESTROY_ROOT_MEM,
+                                     destroy_runtime_roots, NULL)) abort();
+        atomic_store_explicit(&g_default_domain_booted, true, memory_order_release);
+    }
+    atomic_flag_clear_explicit(&g_default_domain_gate, memory_order_release);
+}
+
+void kova_rt_domain_shutdown(void) {
+    kova_lock_default_domain();
+    if (atomic_load_explicit(&g_default_domain_booted, memory_order_relaxed)) {
+        kova_domain_shutdown(&g_default_domain);
+        atomic_store_explicit(&g_default_domain_booted, false, memory_order_release);
+    } else {
+        destroy_runtime_roots(NULL, KOVA_SHUTDOWN_DESTROY_ROOT_MEM, NULL);
+    }
+    atomic_flag_clear_explicit(&g_default_domain_gate, memory_order_release);
+}
+
+static void kova_trap_write(const char* text, size_t len) {
+#if defined(_WIN32)
+    DWORD written;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), text, (DWORD)len, &written, NULL);
+#else
+    while (len != 0) {
+        ssize_t written = write(STDERR_FILENO, text, len);
+        if (written <= 0) return;
+        text += written;
+        len -= (size_t)written;
+    }
+#endif
+}
+
+/* ============================================================
+ * ErrorManager trap isolation
+ * ============================================================ */
+
+static KOVA_THREAD_LOCAL kova_scope_stacks_t g_tls_scopes;
+
+static KOVA_THREAD_LOCAL kova_cleanup_node_t* g_tls_cleanup_top;
+static KOVA_THREAD_LOCAL kova_isolation_state_t g_tls_isolation;
+
+static kova_cleanup_node_t** cleanup_slot(void) {
+    kova_exec_rec_t* exec = kova_carrier_bound();
+    return exec ? kova_carrier_cleanup_slot(exec) : &g_tls_cleanup_top;
+}
+
+kova_cleanup_node_t* kova_cleanup_top(void) { return *cleanup_slot(); }
+
+void kova_cleanup_push(kova_cleanup_node_t* node, kova_cleanup_kind_t kind,
+                       kova_cleanup_fn_t fn, void* ctx) {
+    kova_cleanup_node_t** slot = cleanup_slot();
+    *node = (kova_cleanup_node_t){*slot, fn, ctx, kind, 1};
+    *slot = node;
+}
+
+void kova_cleanup_pop(kova_cleanup_node_t* node) {
+    kova_cleanup_node_t** slot = cleanup_slot();
+    if (!node || *slot != node) kova_rt_fatal_trap("cleanup pop out of order");
+    *slot = node->prev;
+    node->armed = 0;
+}
+
+void kova_cleanup_disarm(kova_cleanup_node_t* node) { node->armed = 0; }
+
+void kova_cleanup_unwind_to(kova_cleanup_node_t* target_top, kova_cleanup_reason_t reason) {
+    kova_cleanup_node_t** slot = cleanup_slot();
+    while (*slot != target_top) {
+        kova_cleanup_node_t* node = *slot;
+        if (!node) kova_rt_fatal_trap("cleanup mark is outside the current chain");
+        *slot = node->prev;
+        bool armed = node->armed;
+        node->armed = 0;
+        if (armed && node->fn &&
+            (node->kind != KOVA_CLEANUP_KIND_ERRDEFER || reason != KOVA_CLEANUP_NORMAL)) {
+            node->fn(node->ctx, reason);
+        }
+    }
+}
+
+typedef struct kova_isolation_frame {
+    struct kova_isolation_frame* prev;
+    kova_cleanup_node_t cleanup_mark;
+    kova_chunk_mgr_t* mem_mgr;
+    kova_cancel_shield_state_t shield;
+    kova_trap_handler_fn on_trap;
+    kova_trap_decide_fn decide;
+    void* handler_ctx;
+    kova_trap_info_t* trap_out;
+    kova_trap_regs_t regs;
+#if defined(_WIN32)
+    volatile bool recovering;
+#endif
+} kova_isolation_frame_t;
+
+bool kova_cleanup_try_remove(kova_cleanup_node_t* node) {
+    kova_cleanup_node_t** link = cleanup_slot();
+    while (*link && *link != node) link = &(*link)->prev;
+    if (!*link) return false;
+    *link = node->prev;
+    node->armed = 0;
+    return true;
+}
+
+void kova_cleanup_remove(kova_cleanup_node_t* node) {
+    if (!kova_cleanup_try_remove(node)) kova_rt_fatal_trap("cleanup node is outside the current chain");
+}
+
+static kova_scope_stacks_t* current_scopes(void) {
+    kova_exec_rec_t* exec = kova_carrier_bound();
+    return exec ? kova_carrier_scopes(exec) : &g_tls_scopes;
+}
+
+static kova_isolation_state_t* current_isolation_state(void) {
+    kova_exec_rec_t* exec = kova_carrier_bound();
+    return exec ? kova_carrier_isolation(exec) : &g_tls_isolation;
+}
+
+const char* kova_rt_last_trap_message(void) {
+    return current_isolation_state()->last_trap;
+}
+
+static void remember_trap_message(kova_isolation_state_t* state, const char* msg) {
+    size_t size = 0;
+    while (size + 1 < sizeof(state->last_trap) && msg[size]) ++size;
+    memmove(state->last_trap, msg, size);
+    state->last_trap[size] = '\0';
+}
+
+bool kova_trap_policy_active(void) { return current_isolation_state()->in_trap_handler; }
+bool kova_trap_unwinding(void) { return current_isolation_state()->unwinding_trap; }
+
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+#endif
+static bool isolate_call(kova_isolated_fn fn, void* arg, kova_trap_handler_fn legacy,
+                         kova_trap_decide_fn decide, void* ctx, int64_t* volatile result_out,
+                         kova_trap_info_t* trap_out) {
+    if (result_out) *result_out = 0;
+    if (trap_out) *trap_out = (kova_trap_info_t){0};
+    if (!fn) return true;
+    kova_isolation_state_t* volatile state = current_isolation_state();
+    kova_isolation_frame_t frame;
+    frame.prev = state->isolation_top;
+    frame.mem_mgr = kova_current_frame()->mem_mgr;
+    frame.shield = kova_task_shield_state();
+    frame.on_trap = legacy;
+    frame.decide = decide;
+    frame.handler_ctx = ctx;
+    frame.trap_out = trap_out;
+#if defined(_WIN32)
+    frame.recovering = false;
+    kova_trap_save_regs(&frame.regs);
+    /* After a restore, read only the recovery flag in the saved frame. */
+    if (frame.recovering) return false;
+#else
+    if (kova_trap_save_regs(&frame.regs)) return false;
+#endif
+    kova_cleanup_push(&frame.cleanup_mark, KOVA_CLEANUP_KIND_DEFER, NULL, NULL);
+    state->isolation_top = &frame;
+    int64_t result = fn(arg);
+    state->isolation_top = frame.prev;
+    kova_cleanup_remove(&frame.cleanup_mark);
+    if (result_out) *result_out = result;
+    return true;
+}
+
+bool kova_rt_isolate_call(kova_isolated_fn fn, void* arg,
+                          kova_trap_decide_fn decide, void* decide_ctx,
+                          int64_t* result_out, kova_trap_info_t* trap_out) {
+    return isolate_call(fn, arg, NULL, decide, decide_ctx, result_out, trap_out);
+}
+
+int64_t kova_rt_trap_try_call(kova_isolated_fn fn, void* arg,
+                             kova_trap_handler_fn on_trap, void* handler_ctx,
+                             int64_t* volatile trapped_out) {
+    if (trapped_out) *trapped_out = 0;
+    int64_t result;
+    bool ok = isolate_call(fn, arg, on_trap, NULL, handler_ctx, &result, NULL);
+    if (!ok && trapped_out) *trapped_out = 1;
+    return result;
+}
+
+static uint64_t default_domain_id(void) {
+    return atomic_load_explicit(&g_default_domain_booted, memory_order_acquire) ? 1 : 0;
+}
+
+#if !defined(KOVA_WASM_MINIMAL) && !defined(KOVA_RT_COMPACT)
+static void capture_trap_summary(kova_fatal_trap_summary_t* out, kova_trap_kind_t kind,
+                                 bool holding_shared_lock) {
+    const kova_cleanup_node_t* node = kova_cleanup_top();
+    *out = (kova_fatal_trap_summary_t){
+        .trap_kind = kind,
+        .holding_shared_lock = holding_shared_lock,
+        .cleanup_top_kind = node ? node->kind : KOVA_FATAL_TRAP_NO_CLEANUP,
+    };
+    /* This runs on the controlled path before unwinding the live chain. */
+    for (; node && out->cleanup_depth < KOVA_FATAL_TRAP_MAX_CLEANUP_DEPTH; node = node->prev)
+        ++out->cleanup_depth;
+    kova_async_frame_hdr_t** head = kova_async_frame_slot();
+    if (head && *head) out->async_site_id = (*head)->suspend_point;
+}
+#endif
+
+static _Noreturn void fatal_trap(const char* kind, const char* text, const kova_trap_info_t* info,
+                                 uint64_t domain_id, uint64_t task_id,
+                                 const kova_fatal_trap_summary_t* summary) {
+    bool recorded = info
+        ? kova_rt_record_fatal_trap(kind, info, domain_id, task_id)
+        : kova_rt_record_fatal_packet(kind, text, domain_id, task_id);
+    if (recorded) {
+        static const char prefix[] = "kova runtime trap: ";
+        const kova_fatal_packet_t* packet = kova_rt_get_fatal_packet();
+        kova_trap_write(prefix, sizeof(prefix) - 1);
+        kova_trap_write(packet->message, strlen(packet->message));
+        kova_trap_write("\n", 1);
+#if !defined(KOVA_WASM_MINIMAL) && !defined(KOVA_RT_COMPACT)
+        if (kova_debug_crash_output_requested()) {
+            kova_fatal_trap_summary_t current;
+            if (!summary) {
+                capture_trap_summary(&current, packet->trap_kind,
+                                     kova_current_frame()->shared_write_lock_depth > 0);
+                summary = &current;
+            }
+            kova_debug_dump_fatal_trap(packet, summary);
+        }
+#else
+        (void)summary;
+#endif
+        kova_rt_mark_fatal_emitted();
+    } else {
+        kova_rt_wait_fatal_emitted();
+#if !defined(KOVA_WASM_MINIMAL) && !defined(KOVA_RT_COMPACT)
+        kova_debug_wait_crash_packet();
+#endif
+    }
+    _Exit(101);
+}
+
+void kova_rt_fatal_trap(const char* msg) {
+    fatal_trap("RuntimeTrap", msg ? msg : "unknown trap", NULL, default_domain_id(), 0, NULL);
+}
+
+static const char* trap_kind_name(kova_trap_kind_t kind) {
+    switch (kind) {
+        case KOVA_TRAP_KIND_RUNTIME: return "RuntimeTrap";
+        case KOVA_TRAP_KIND_QUOTA_EXCEEDED: return "QuotaExceeded";
+        case KOVA_TRAP_KIND_BOUNDS_OUT_OF_RANGE: return "BoundsOutOfRange";
+        case KOVA_TRAP_KIND_ARITHMETIC_OVERFLOW: return "ArithmeticOverflow";
+        case KOVA_TRAP_KIND_DIV_BY_ZERO: return "DivByZero";
+        case KOVA_TRAP_KIND_POISONED_LOCK: return "PoisonedLock";
+        case KOVA_TRAP_KIND_REENTRANT_ITER: return "ReentrantIter";
+        case KOVA_TRAP_KIND_ISLAND_VIOLATION: return "IslandViolation";
+        case KOVA_TRAP_KIND_EXPLICIT_PANIC: return "ExplicitPanic";
+    }
+    return "RuntimeTrap";
+}
+
+static kova_trap_decision_t decide_trap(kova_isolation_state_t* state,
+                                       const kova_trap_info_t* info) {
+    kova_isolation_frame_t* target = state->isolation_top;
+    kova_trap_handler_fn legacy = target ? target->on_trap : NULL;
+    kova_trap_decide_fn decide = target ? target->decide : NULL;
+    void* ctx = target ? target->handler_ctx : NULL;
+    kova_evidence_frame_t* evidence = current_scopes()->err_top;
+    if (evidence) {
+        kova_error_manager_t* manager = evidence->payload;
+        legacy = NULL;
+        decide = manager ? manager->decide : NULL;
+        ctx = manager ? manager->ctx : NULL;
+    }
+    kova_trap_decision_t decision = KOVA_TRAP_DECISION_ISOLATE_TASK;
+    state->in_trap_handler = true;
+    if (decide) {
+        decision = decide(ctx, info, info->holding_shared_lock);
+    } else if (legacy) {
+        int64_t action = legacy(ctx, trap_kind_name(info->kind), info->message,
+                                info->holding_shared_lock);
+        if (action != KOVA_TRAP_ISOLATE_TASK) decision = KOVA_TRAP_DECISION_POISON_AND_ABORT;
+    }
+    state->in_trap_handler = false;
+    return info->holding_shared_lock ? KOVA_TRAP_DECISION_POISON_AND_ABORT : decision;
+}
+
+void kova_trap_with_kind(kova_trap_kind_t kind, const char* msg) {
+    const char* text = msg ? msg : "unknown trap";
+    kova_isolation_state_t* state = current_isolation_state();
+    kova_fatal_trap_summary_t summary = {0};
+    if (state->in_trap_handler || state->unwinding_trap) {
+#if !defined(KOVA_WASM_MINIMAL) && !defined(KOVA_RT_COMPACT)
+        if (kova_debug_crash_output_requested())
+            capture_trap_summary(&summary, kind, kova_current_frame()->shared_write_lock_depth > 0);
+#endif
+        fatal_trap(trap_kind_name(kind), text, NULL, default_domain_id(), 0, &summary);
+    }
+
+    const kova_context_frame_t* context = kova_current_frame();
+    uint64_t domain_id = context->domain ? context->domain->domain_id : default_domain_id();
+    uint64_t task_id = (uintptr_t)kova_carrier_bound();
+    kova_trap_info_t info = {
+        .kind = kind, .message = text,
+        .holding_shared_lock = context->shared_write_lock_depth > 0,
+    };
+#if defined(__GNUC__) || defined(__clang__)
+    kova_trap_capture_pcs(&info, (uintptr_t)__builtin_frame_address(0),
+                          (uintptr_t)__builtin_return_address(0));
+#elif defined(_MSC_VER)
+    kova_trap_capture_pcs(&info, 0, (uintptr_t)_ReturnAddress());
+#endif
+    kova_trap_decision_t decision = decide_trap(state, &info);
+    kova_isolation_frame_t* target = state->isolation_top;
+    bool recover = target && decision == KOVA_TRAP_DECISION_ISOLATE_TASK;
+#if !defined(KOVA_WASM_MINIMAL) && !defined(KOVA_RT_COMPACT)
+    if (!recover && kova_debug_crash_output_requested())
+        capture_trap_summary(&summary, kind, info.holding_shared_lock);
+#endif
+    remember_trap_message(state, text);
+    info.message = state->last_trap;
+
+    state->unwinding_trap = true;
+    kova_cleanup_unwind_to(recover ? &target->cleanup_mark : NULL, KOVA_CLEANUP_TRAP);
+    state->unwinding_trap = false;
+    if (recover) {
+        state->isolation_top = target->prev;
+        kova_cleanup_pop(&target->cleanup_mark);
+        kova_current_frame()->mem_mgr = target->mem_mgr;
+        kova_task_restore_shield(target->shield);
+        if (target->trap_out) *target->trap_out = info;
+#if defined(_WIN32)
+        target->recovering = true;
+#endif
+        kova_trap_restore_regs(&target->regs);
+    }
+    fatal_trap(trap_kind_name(kind), info.message, &info, domain_id, task_id, &summary);
+}
+
+void kova_trap(const char* msg) { kova_trap_with_kind(KOVA_TRAP_KIND_RUNTIME, msg); }
+
+void kova_println(const char* s) {
+    puts(s ? s : "");
+}
+
+void kova_print_str(const char* s) {
+    fputs(s ? s : "", stdout);
+}
+
+void kova_print_i64(int64_t v) {
+    printf("%lld\n", (long long)v);
+}
+
+void kova_print_f64(double v) {
+    printf("%g\n", v);
+}
+
+void kova_print_bool(bool b) {
+    puts(b ? "true" : "false");
+}
+
+void kova_assert_eq(int64_t a, int64_t b) {
+    if (a != b) {
+        fprintf(stderr, "assertion failed: %lld != %lld\n", (long long)a, (long long)b);
+        exit(1);
+    }
+}
+
+/* ============================================================
+ * MemManager 64KB Chunk/Slab Bridge (`new T` & `with (mem: ...)`)
+ * ============================================================ */
+static _Atomic(kova_chunk_mgr_t*) g_virtual_root_arena;
+
+/* Custom MemManager handles are generation-tagged slot indices. Bit 0 marks a
+ * custom handle so the arena hot path only pays one branch and real chunk
+ * pointers stay untagged. Descriptors live in a reusable table: destroying one
+ * returns its slot to the free list, so repeated `with (mem: custom)` scopes
+ * use O(1) control-plane memory and a stale handle cannot alias a newer scope. */
+#define KOVA_CUSTOM_MEM_TAG ((uintptr_t)1)
+#define KOVA_CUSTOM_MEM_SLOTS 1024
+#define KOVA_CUSTOM_MEM_INDEX_BITS 10
+#define KOVA_CUSTOM_MEM_INDEX_MASK ((uintptr_t)(KOVA_CUSTOM_MEM_SLOTS - 1))
+#define KOVA_CUSTOM_MEM_GEN_SHIFT (KOVA_CUSTOM_MEM_INDEX_BITS + 1)
+
+typedef struct {
+    uint64_t generation;
+    void* state;
+    kova_custom_alloc_fn alloc_fn;
+    kova_custom_destroy_fn destroy_fn;
+    kova_custom_used_fn used_fn;
+    bool live;
+} kova_custom_mem_mgr_t;
+
+static kova_custom_mem_mgr_t g_custom_mem_slots[KOVA_CUSTOM_MEM_SLOTS];
+static uint16_t g_custom_mem_free[KOVA_CUSTOM_MEM_SLOTS];
+static size_t g_custom_mem_free_top;
+static size_t g_custom_mem_high_water;
+static size_t g_custom_mem_live;
+static atomic_flag g_custom_mem_gate = ATOMIC_FLAG_INIT;
+
+static void lock_custom_mem(void) {
+    while (atomic_flag_test_and_set_explicit(&g_custom_mem_gate, memory_order_acquire)) {}
+}
+
+static void unlock_custom_mem(void) {
+    atomic_flag_clear_explicit(&g_custom_mem_gate, memory_order_release);
+}
+
+static bool handle_is_custom(const void* handle) {
+    return ((uintptr_t)handle & KOVA_CUSTOM_MEM_TAG) != 0;
+}
+
+static bool custom_mem_parts(const void* handle, size_t* index_out, uint64_t* generation_out) {
+    const uintptr_t bits = (uintptr_t)handle;
+    if ((bits & KOVA_CUSTOM_MEM_TAG) == 0) return false;
+    const size_t index = (size_t)((bits >> 1) & KOVA_CUSTOM_MEM_INDEX_MASK);
+    const uint64_t generation = (uint64_t)bits >> KOVA_CUSTOM_MEM_GEN_SHIFT;
+    if (index >= KOVA_CUSTOM_MEM_SLOTS) return false;
+    *index_out = index;
+    *generation_out = generation;
+    return true;
+}
+
+static kova_custom_mem_mgr_t* custom_mem_mgr(const void* handle) {
+    size_t index;
+    uint64_t generation;
+    if (!custom_mem_parts(handle, &index, &generation)) return NULL;
+    kova_custom_mem_mgr_t* slot = &g_custom_mem_slots[index];
+    lock_custom_mem();
+    const bool valid = slot->live && slot->generation == generation;
+    unlock_custom_mem();
+    return valid ? slot : NULL;
+}
+
+int64_t kova_custom_mem_mgr_create(void* state, kova_custom_alloc_fn alloc_fn,
+                                   kova_custom_destroy_fn destroy_fn,
+                                   kova_custom_used_fn used_fn) {
+    if (!alloc_fn) return 0;
+    lock_custom_mem();
+    size_t index;
+    if (g_custom_mem_free_top) {
+        index = g_custom_mem_free[--g_custom_mem_free_top];
+    } else if (g_custom_mem_high_water < KOVA_CUSTOM_MEM_SLOTS) {
+        index = g_custom_mem_high_water++;
+    } else {
+        unlock_custom_mem();
+        return 0;
+    }
+    kova_custom_mem_mgr_t* slot = &g_custom_mem_slots[index];
+    if (++slot->generation == 0) slot->generation = 1;
+    slot->state = state;
+    slot->alloc_fn = alloc_fn;
+    slot->destroy_fn = destroy_fn;
+    slot->used_fn = used_fn;
+    slot->live = true;
+    ++g_custom_mem_live;
+    const uint64_t handle = (slot->generation << KOVA_CUSTOM_MEM_GEN_SHIFT) |
+                            ((uint64_t)index << 1) | KOVA_CUSTOM_MEM_TAG;
+    unlock_custom_mem();
+    return (int64_t)handle;
+}
+
+void kova_custom_mem_mgr_destroy(int64_t handle) {
+    size_t index;
+    uint64_t generation;
+    if (!custom_mem_parts((void*)(uintptr_t)handle, &index, &generation)) return;
+    kova_custom_mem_mgr_t* mgr = &g_custom_mem_slots[index];
+    kova_custom_destroy_fn destroy_fn = NULL;
+    void* state = NULL;
+    lock_custom_mem();
+    if (mgr->live && mgr->generation == generation) {
+        destroy_fn = mgr->destroy_fn;
+        state = mgr->state;
+        mgr->live = false;
+        mgr->state = NULL;
+        mgr->alloc_fn = NULL;
+        mgr->destroy_fn = NULL;
+        mgr->used_fn = NULL;
+        g_custom_mem_free[g_custom_mem_free_top++] = (uint16_t)index;
+        --g_custom_mem_live;
+    }
+    unlock_custom_mem();
+    if (destroy_fn) destroy_fn(state);
+}
+
+int64_t kova_custom_mem_mgr_used(int64_t handle) {
+    size_t index;
+    uint64_t generation;
+    if (!custom_mem_parts((void*)(uintptr_t)handle, &index, &generation)) return -1;
+    kova_custom_mem_mgr_t* mgr = &g_custom_mem_slots[index];
+    lock_custom_mem();
+    kova_custom_used_fn used_fn = NULL;
+    void* state = NULL;
+    bool valid = false;
+    if (mgr->live && mgr->generation == generation) {
+        valid = true;
+        used_fn = mgr->used_fn;
+        state = mgr->state;
+    }
+    unlock_custom_mem();
+    if (!valid) return -1;
+    return used_fn ? used_fn(state) : 0;
+}
+
+size_t kova_custom_mem_mgr_live_count(void) {
+    lock_custom_mem();
+    const size_t live = g_custom_mem_live;
+    unlock_custom_mem();
+    return live;
+}
+
+static void* custom_mem_alloc_aligned(kova_custom_mem_mgr_t* mgr, int64_t size, int64_t align) {
+    if (size <= 0) size = 8;
+    if (align <= 0) align = 16;
+    void* ptr = mgr->alloc_fn(mgr->state, size, align);
+    if (ptr && ((uintptr_t)ptr % (uintptr_t)align) != 0) {
+        kova_trap("custom MemManager returned misaligned storage");
+    }
+    return ptr;
+}
+
+static void* custom_mem_alloc(kova_custom_mem_mgr_t* mgr, int64_t size) {
+    return custom_mem_alloc_aligned(mgr, size, 16);
+}
+
+static void evidence_push(kova_evidence_frame_t** slot, kova_evidence_frame_t* frame,
+                           kova_cleanup_node_t* cleanup, void* payload, kova_cleanup_fn_t restore) {
+    *frame = (kova_evidence_frame_t){*slot, payload};
+    kova_cleanup_push(cleanup, KOVA_CLEANUP_KIND_EVIDENCE, restore, frame);
+    *slot = frame;
+}
+
+static void evidence_pop(kova_evidence_frame_t* frame, kova_cleanup_node_t* cleanup) {
+    if (cleanup->ctx != frame) kova_rt_fatal_trap("evidence frame and cleanup do not match");
+    kova_cleanup_remove(cleanup);
+    cleanup->fn(frame, KOVA_CLEANUP_NORMAL);
+}
+
+static void evidence_restore(kova_evidence_frame_t** slot, kova_evidence_frame_t* frame) {
+    if (*slot != frame) kova_rt_fatal_trap("evidence pop out of order");
+    *slot = frame->prev;
+}
+
+static void restore_mem(void* ctx, kova_cleanup_reason_t reason) {
+    (void)reason;
+    kova_evidence_frame_t* frame = ctx;
+    evidence_restore(&current_scopes()->mem_top, frame);
+    kova_current_frame()->mem_mgr = frame->payload;
+}
+
+static void restore_ctx(void* ctx, kova_cleanup_reason_t reason) {
+    (void)reason;
+    evidence_restore(&current_scopes()->ctx_top, ctx);
+}
+
+static void restore_err(void* ctx, kova_cleanup_reason_t reason) {
+    (void)reason;
+    evidence_restore(&current_scopes()->err_top, ctx);
+}
+
+static void restore_task(void* ctx, kova_cleanup_reason_t reason) {
+    (void)reason;
+    evidence_restore(&current_scopes()->task_top, ctx);
+}
+
+static void push_mem(kova_evidence_frame_t* frame, kova_cleanup_node_t* cleanup, void* mgr,
+                     kova_cleanup_fn_t restore) {
+    kova_context_frame_t* context = kova_current_frame();
+    evidence_push(&current_scopes()->mem_top, frame, cleanup, context->mem_mgr, restore);
+    context->mem_mgr = mgr;
+}
+
+void kova_evidence_mem_push(kova_evidence_frame_t* frame, kova_cleanup_node_t* cleanup, void* mgr) {
+    push_mem(frame, cleanup, mgr, restore_mem);
+}
+
+void kova_evidence_mem_pop(kova_evidence_frame_t* frame, kova_cleanup_node_t* cleanup) {
+    evidence_pop(frame, cleanup);
+}
+
+void kova_evidence_ctx_push(kova_evidence_frame_t* frame, kova_cleanup_node_t* cleanup,
+                            kova_ctx_evidence_t* entry) {
+    evidence_push(&current_scopes()->ctx_top, frame, cleanup, entry, restore_ctx);
+}
+
+void kova_evidence_ctx_pop(kova_evidence_frame_t* frame, kova_cleanup_node_t* cleanup) {
+    evidence_pop(frame, cleanup);
+}
+
+void kova_evidence_err_push(kova_evidence_frame_t* frame, kova_cleanup_node_t* cleanup,
+                            kova_error_manager_t* mgr) {
+    evidence_push(&current_scopes()->err_top, frame, cleanup, mgr, restore_err);
+}
+
+void kova_evidence_err_pop(kova_evidence_frame_t* frame, kova_cleanup_node_t* cleanup) {
+    evidence_pop(frame, cleanup);
+}
+
+void kova_evidence_task_push(kova_evidence_frame_t* frame, kova_cleanup_node_t* cleanup, void* mgr) {
+    evidence_push(&current_scopes()->task_top, frame, cleanup, mgr, restore_task);
+}
+
+void kova_evidence_task_pop(kova_evidence_frame_t* frame, kova_cleanup_node_t* cleanup) {
+    evidence_pop(frame, cleanup);
+}
+
+void* kova_evidence_task_current(void) {
+    kova_evidence_frame_t* frame = current_scopes()->task_top;
+    return frame ? frame->payload : NULL;
+}
+
+static void restore_legacy_mem(void* ctx, kova_cleanup_reason_t reason) {
+    restore_mem(ctx, reason);
+    --current_scopes()->mem_depth;
+}
+
+static void restore_legacy_ctx(void* ctx, kova_cleanup_reason_t reason) {
+    restore_ctx(ctx, reason);
+    --current_scopes()->ctx_depth;
+}
+
+static void restore_legacy_err(void* ctx, kova_cleanup_reason_t reason) {
+    restore_err(ctx, reason);
+    --current_scopes()->err_depth;
+}
+
+static kova_trap_decision_t legacy_err_decide(void* ctx, const kova_trap_info_t* info, bool locked) {
+    kova_legacy_err_evidence_t* entry = ctx;
+    return entry->handler(entry->ctx, trap_kind_name(info->kind), info->message, locked) ==
+                   KOVA_TRAP_ISOLATE_TASK
+        ? KOVA_TRAP_DECISION_ISOLATE_TASK : KOVA_TRAP_DECISION_POISON_AND_ABORT;
+}
+
+void kova_err_mgr_push(kova_trap_handler_fn on_trap, void* ctx) {
+    kova_scope_stacks_t* scopes = current_scopes();
+    if (scopes->err_depth == KOVA_ERR_MGR_MAX) kova_trap("ErrorManager stack overflow");
+    kova_legacy_err_evidence_t* entry = &scopes->legacy_err[scopes->err_depth++];
+    entry->handler = on_trap;
+    entry->ctx = ctx;
+    entry->manager = (kova_error_manager_t){on_trap ? legacy_err_decide : NULL, entry};
+    evidence_push(&scopes->err_top, &entry->binding.frame, &entry->binding.cleanup,
+                  &entry->manager, restore_legacy_err);
+}
+
+void kova_err_mgr_pop(void) {
+    kova_scope_stacks_t* scopes = current_scopes();
+    if (!scopes->err_depth) return;
+    kova_evidence_binding_t* binding = &scopes->legacy_err[scopes->err_depth - 1].binding;
+    if (scopes->err_top == &binding->frame) evidence_pop(&binding->frame, &binding->cleanup);
+}
+
+#if defined(_WIN32)
+static INIT_ONCE arena_key_once = INIT_ONCE_STATIC_INIT;
+static DWORD arena_key;
+static void CALLBACK dispose_thread_arena(void* arg) { kova_chunk_mgr_dispose(arg); }
+static BOOL CALLBACK create_arena_key(PINIT_ONCE once, PVOID arg, PVOID* context) {
+    (void)once; (void)arg; (void)context;
+    arena_key = FlsAlloc(dispose_thread_arena);
+    return arena_key != FLS_OUT_OF_INDEXES;
+}
+static bool init_arena_key(void) {
+    return InitOnceExecuteOnce(&arena_key_once, create_arena_key, NULL, NULL) != 0;
+}
+static kova_chunk_mgr_t* get_thread_arena(void) { return FlsGetValue(arena_key); }
+static bool set_thread_arena(kova_chunk_mgr_t* arena) { return FlsSetValue(arena_key, arena) != 0; }
+#else
+static pthread_once_t arena_key_once = PTHREAD_ONCE_INIT;
+static pthread_key_t arena_key;
+static bool arena_key_ready;
+static void dispose_thread_arena(void* arg) { kova_chunk_mgr_dispose(arg); }
+static void create_arena_key(void) { arena_key_ready = pthread_key_create(&arena_key, dispose_thread_arena) == 0; }
+static bool init_arena_key(void) { return pthread_once(&arena_key_once, create_arena_key) == 0 && arena_key_ready; }
+static kova_chunk_mgr_t* get_thread_arena(void) { return pthread_getspecific(arena_key); }
+static bool set_thread_arena(kova_chunk_mgr_t* arena) { return pthread_setspecific(arena_key, arena) == 0; }
+#endif
+
+static kova_chunk_mgr_t* thread_root_arena(void) {
+    if (!init_arena_key()) return NULL;
+    kova_chunk_mgr_t* arena = get_thread_arena();
+    if (arena) return arena;
+    arena = kova_chunk_mgr_create(KOVA_CHUNK_SIZE);
+    if (arena && !set_thread_arena(arena)) {
+        kova_chunk_mgr_dispose(arena);
+        return NULL;
+    }
+    return arena;
+}
+
+static kova_chunk_mgr_t* virtual_root_arena(void) {
+    if (!atomic_load_explicit(&g_default_domain_booted, memory_order_acquire)) kova_rt_domain_boot();
+    kova_chunk_mgr_t* existing = atomic_load_explicit(&g_virtual_root_arena, memory_order_acquire);
+    if (existing) return existing;
+    kova_chunk_mgr_t* arena = kova_chunk_mgr_create(KOVA_CHUNK_SIZE);
+    if (!arena) return NULL;
+    if (atomic_compare_exchange_strong_explicit(&g_virtual_root_arena, &existing, arena,
+                                                 memory_order_acq_rel, memory_order_acquire)) return arena;
+    kova_chunk_mgr_dispose(arena);
+    return existing;
+}
+
+static void destroy_runtime_roots(kova_domain_t* domain, kova_shutdown_phase_t phase, void* ctx) {
+    (void)domain; (void)phase; (void)ctx;
+    kova_chunk_mgr_dispose(atomic_exchange_explicit(&g_virtual_root_arena, NULL, memory_order_acq_rel));
+    if (init_arena_key()) {
+        kova_chunk_mgr_t* arena = get_thread_arena();
+        if (arena && set_thread_arena(NULL)) kova_chunk_mgr_dispose(arena);
+    }
+}
+
+void* kova_arena_create(int64_t capacity) {
+    if (capacity <= 0) capacity = (int64_t)KOVA_CHUNK_SIZE;
+    kova_chunk_mgr_t* m = kova_chunk_mgr_create(capacity);
+    if (!m) kova_trap("out of memory creating 64KB chunk MemManager");
+    return m;
+}
+
+void kova_arena_destroy(void* mgr) {
+    if (handle_is_custom(mgr)) {
+        kova_custom_mem_mgr_destroy((int64_t)(uintptr_t)mgr);
+        return;
+    }
+    kova_chunk_mgr_dispose(mgr);
+}
+
+int64_t kova_arena_used(void* mgr) {
+    if (handle_is_custom(mgr)) return kova_custom_mem_mgr_used((int64_t)(uintptr_t)mgr);
+    return kova_chunk_mgr_stats(mgr).used_bytes;
+}
+
+int64_t kova_arena_live(void* mgr) {
+    if (handle_is_custom(mgr)) return 0;
+    return kova_chunk_mgr_stats(mgr).live_objects;
+}
+
+void* kova_mem_current(void) {
+    kova_chunk_mgr_t* mgr = kova_current_frame()->mem_mgr;
+    if (mgr || current_scopes()->mem_top) return mgr;
+    return kova_carrier_is_coroutine() ? virtual_root_arena() : thread_root_arena();
+}
+
+void kova_mem_push(void* mgr) {
+    kova_scope_stacks_t* scopes = current_scopes();
+    if (scopes->mem_depth == KOVA_SCOPE_MEM_MAX) kova_trap("context.mem stack overflow");
+    kova_evidence_binding_t* binding = &scopes->legacy_mem[scopes->mem_depth++];
+    push_mem(&binding->frame, &binding->cleanup, mgr, restore_legacy_mem);
+}
+
+void kova_mem_pop(void) {
+    kova_scope_stacks_t* scopes = current_scopes();
+    if (!scopes->mem_depth) return;
+    kova_evidence_binding_t* binding = &scopes->legacy_mem[scopes->mem_depth - 1];
+    if (scopes->mem_top == &binding->frame) evidence_pop(&binding->frame, &binding->cleanup);
+}
+
+void* kova_arena_alloc(void* mgr, int64_t size) {
+    void* target = mgr ? mgr : kova_mem_current();
+    if (size <= 0) size = 8;
+    if (handle_is_custom(target)) {
+        kova_custom_mem_mgr_t* custom = custom_mem_mgr(target);
+        if (!custom) kova_trap("invalid custom MemManager handle");
+        void* ptr = custom_mem_alloc(custom, size);
+        if (!ptr) {
+            int64_t used = custom->used_fn ? custom->used_fn(custom->state) : 0;
+            kova_trap(used ? "MemManager budget exceeded" : "allocation from destroyed MemManager");
+        }
+        return ptr;
+    }
+    kova_chunk_mgr_t* m = (kova_chunk_mgr_t*)target;
+    kova_managed_ref_t ref = kova_chunk_mgr_alloc(m, (size_t)size);
+    if (!ref.ptr) {
+        kova_trap(kova_chunk_mgr_stats(m).used_bytes ? "MemManager budget exceeded"
+                                                    : "allocation from destroyed MemManager");
+    }
+    return ref.ptr;
+}
+
+void* kova_chunk_mgr_alloc_aligned(kova_chunk_mgr_t* mgr, size_t size, size_t align) {
+    if (size == 0) size = 8;
+    if (align == 0) align = 16;
+    if ((align & (align - 1)) != 0) {
+        kova_trap("invalid scoped allocation alignment");
+    }
+    if (align <= 16) return kova_chunk_mgr_alloc_bytes(mgr, size);
+    const size_t padding = align - 16;
+    if (size > SIZE_MAX - padding) return NULL;
+    unsigned char* base = kova_chunk_mgr_alloc_bytes(mgr, size + padding);
+    if (!base) return NULL;
+    return base + ((-(uintptr_t)base) & (align - 1));
+}
+
+void* kova_mem_scoped_alloc(void* arena, size_t size, size_t align) {
+    if (!arena) return NULL;
+    if ((align & (align - 1)) != 0) {
+        kova_trap("invalid scoped allocation alignment");
+    }
+    if (handle_is_custom(arena)) {
+        kova_custom_mem_mgr_t* custom = custom_mem_mgr(arena);
+        if (!custom) kova_trap("invalid custom MemManager handle");
+        return custom_mem_alloc_aligned(custom, size == 0 ? 8 : (int64_t)size,
+                                        align == 0 ? 16 : (int64_t)align);
+    }
+    return kova_chunk_mgr_alloc_aligned((kova_chunk_mgr_t*)arena, size, align);
+}
+
+kova_chunk_mgr_t* kova_mem_scoped_arena(void) {
+    if (!current_scopes()->mem_top && !kova_carrier_is_coroutine()) return NULL;
+    return kova_current_frame()->mem_mgr;
+}
+
+bool kova_mem_has_scoped_arena(void) {
+    return kova_mem_scoped_arena() != NULL;
+}
+
+char* kova_rt_alloc_cstr(size_t len) {
+    if (len == SIZE_MAX) return NULL;
+    void* arena = kova_mem_scoped_arena();
+    if (!arena) return malloc(len + 1);
+    if (handle_is_custom(arena)) {
+        kova_custom_mem_mgr_t* custom = custom_mem_mgr(arena);
+        if (!custom) kova_trap("invalid custom MemManager handle");
+        return custom_mem_alloc(custom, (int64_t)(len + 1));
+    }
+    return kova_chunk_mgr_alloc_bytes((kova_chunk_mgr_t*)arena, len + 1);
+}
+
+void kova_ctx_push(uint64_t type_id, const void* ptr) {
+    kova_scope_stacks_t* scopes = current_scopes();
+    if (scopes->ctx_depth == KOVA_SCOPE_CTX_MAX) kova_trap("context stack overflow");
+    kova_legacy_ctx_evidence_t* entry = &scopes->legacy_ctx[scopes->ctx_depth++];
+    entry->entry = (kova_ctx_evidence_t){type_id, ptr};
+    evidence_push(&scopes->ctx_top, &entry->binding.frame, &entry->binding.cleanup,
+                  &entry->entry, restore_legacy_ctx);
+}
+
+void kova_ctx_pop(uint64_t type_id) {
+    kova_scope_stacks_t* scopes = current_scopes();
+    if (!scopes->ctx_depth) return;
+    kova_legacy_ctx_evidence_t* entry = &scopes->legacy_ctx[scopes->ctx_depth - 1];
+    if (scopes->ctx_top == &entry->binding.frame && entry->entry.type_id == type_id) {
+        evidence_pop(&entry->binding.frame, &entry->binding.cleanup);
+    }
+}
+
+const void* kova_ctx_get(uint64_t type_id) {
+    for (kova_evidence_frame_t* frame = current_scopes()->ctx_top; frame; frame = frame->prev) {
+        const kova_ctx_evidence_t* entry = frame->payload;
+        if (entry->type_id == type_id) return entry->value;
+    }
+    return NULL;
+}
+
+/* ============================================================
+ * Phase A3: CLI args, stderr, exit, and minimal OS File I/O
+ * ============================================================ */
+static int g_kova_argc = 0;
+static char** g_kova_argv = NULL;
+
+void kova_rt_set_args(int argc, char** argv) {
+    g_kova_argc = argc;
+    g_kova_argv = argv;
+}
+
+int64_t kova_argc(void) { return (int64_t)g_kova_argc; }
+
+const char* kova_argv(int64_t idx) {
+    if (idx < 0 || idx >= (int64_t)g_kova_argc || !g_kova_argv) return "";
+    return g_kova_argv[idx] ? g_kova_argv[idx] : "";
+}
+
+void kova_eprintln(const char* s) {
+    fprintf(stderr, "%s\n", s ? s : "");
+}
+
+void kova_exit(int64_t code) {
+    kova_rt_domain_shutdown();
+    exit((int)code);
+}
+
+int64_t kova_file_exists(const char* path) {
+    if (!path) return 0;
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+const char* kova_read_file(const char* path) {
+    if (!path) return "";
+    FILE* f = fopen(path, "rb");
+    if (!f) return "";
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0) { fclose(f); return ""; }
+    char* buf = (char*)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return ""; }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+
+int64_t kova_write_file(const char* path, const char* content) {
+    if (!path || !content) return -1;
+    FILE* f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t len = strlen(content);
+    size_t w = fwrite(content, 1, len, f);
+    fclose(f);
+    return w == len ? 0 : -1;
+}
+
+/* Stage-1 CLI helpers. Successful path results are owned by the caller. */
+int64_t kova_run_cmd(const char* cmd) {
+    if (!cmd) return -1;
+    const int rc = system(cmd);
+#if defined(_WIN32)
+    return rc;
+#else
+    if (rc == -1) return -1;
+    if (WIFEXITED(rc)) return WEXITSTATUS(rc);
+    if (WIFSIGNALED(rc)) return 128 + WTERMSIG(rc);
+    return -1;
+#endif
+}
+
+int64_t kova_remove_file(const char* path) {
+    return path && remove(path) == 0 ? 0 : -1;
+}
+
+int64_t kova_remove_dir(const char* path) {
+    if (!path) return -1;
+#if defined(_WIN32)
+    return _rmdir(path);
+#else
+    return rmdir(path);
+#endif
+}
+
+static bool kova_path_is_separator(char c) {
+    return c == '/' || c == '\\';
+}
+
+static size_t kova_path_root_length(const char* path, size_t length) {
+    if (length == 0) return 0;
+    if (kova_path_is_separator(path[0])) return 1;
+    const bool drive = (path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z');
+    return length >= 3 && drive && path[1] == ':' && kova_path_is_separator(path[2]) ? 3 : 0;
+}
+
+static char* kova_path_copy(const char* path, size_t length) {
+    char* copy = (char*)malloc(length + 1);
+    if (!copy) return NULL;
+    memcpy(copy, path, length);
+    copy[length] = '\0';
+    return copy;
+}
+
+const char* kova_path_dirname(const char* path) {
+    if (!path) return kova_path_copy(".", 1);
+    size_t end = strlen(path);
+    const size_t root = kova_path_root_length(path, end);
+    while (end > root && kova_path_is_separator(path[end - 1])) --end;
+    while (end > root && !kova_path_is_separator(path[end - 1])) --end;
+    while (end > root && kova_path_is_separator(path[end - 1])) --end;
+    return end == 0 ? kova_path_copy(".", 1) : kova_path_copy(path, end);
+}
+
+const char* kova_path_join(const char* a, const char* b) {
+    if (!a) a = "";
+    if (!b) b = "";
+    size_t left = strlen(a);
+    const size_t right = strlen(b);
+    if (left == 0 || kova_path_root_length(b, right) != 0) return kova_path_copy(b, right);
+    if (right == 0) return kova_path_copy(a, left);
+    while (left > 0 && kova_path_is_separator(a[left - 1])) --left;
+    if (left > SIZE_MAX - right || left + right > SIZE_MAX - 2) return NULL;
+
+    char* path = (char*)malloc(left + right + 2);
+    if (!path) return NULL;
+    memcpy(path, a, left);
+    path[left] = '/';
+    memcpy(path + left + 1, b, right + 1);
+    return path;
+}
+
+const char* kova_path_realpath(const char* path) {
+    if (!path || !*path) return "";
+#if defined(_WIN32)
+    char resolved[_MAX_PATH];
+    if (!_fullpath(resolved, path, _MAX_PATH)) return "";
+    char* result = kova_path_copy(resolved, strlen(resolved));
+#else
+    char* result = realpath(path, NULL);
+#endif
+    return result ? result : "";
+}
+
+const char* kova_make_temp_dir(const char* prefix) {
+    if (!prefix) prefix = "";
+    if (strpbrk(prefix, "/\\")) return "";
+#if defined(_WIN32)
+    char root[MAX_PATH + 1];
+    DWORD len = GetTempPathA((DWORD)sizeof(root), root);
+    if (!len || len >= sizeof(root)) return "";
+
+    static volatile LONG counter = 0;
+    const unsigned long pid = GetCurrentProcessId();
+    char path[MAX_PATH + 1];
+    for (;;) {
+        const unsigned long id = (unsigned long)InterlockedIncrement(&counter);
+        const int n = snprintf(path, sizeof(path), "%s%s%lu-%lu", root, prefix, pid, id);
+        if (n < 0 || (size_t)n >= sizeof(path)) return "";
+        if (CreateDirectoryA(path, NULL)) {
+            char* result = kova_path_copy(path, (size_t)n);
+            if (result) return result;
+            kova_remove_dir(path);
+            return "";
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) return "";
+    }
+#else
+    const char* root = getenv("TMPDIR");
+    if (!root || !*root) root = "/tmp";
+    const size_t root_len = strlen(root);
+    const char* sep = root[root_len - 1] == '/' ? "" : "/";
+    const size_t prefix_len = strlen(prefix);
+    const size_t suffix_space = sizeof("/XXXXXX");
+    if (root_len > SIZE_MAX - suffix_space || prefix_len > SIZE_MAX - suffix_space - root_len) return "";
+    const size_t path_size = root_len + prefix_len + suffix_space;
+    char* path = (char*)malloc(path_size);
+    if (!path) return "";
+    snprintf(path, path_size, "%s%s%sXXXXXX", root, sep, prefix);
+    if (mkdtemp(path)) return path;
+    free(path);
+    return "";
+#endif
+}
+
+const char* kova_env_get(const char* name) {
+    const char* value = name ? getenv(name) : NULL;
+    return value ? value : "";
+}

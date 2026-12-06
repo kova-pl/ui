@@ -1,5 +1,5 @@
-#include "kovar/ui_host/tui_host.hpp"
-#include "kovar/ui/paint_color.hpp"
+#include "kova/ui_host/tui_host.hpp"
+#include "kova/ui/paint_color.hpp"
 
 #include <unicode/ubrk.h>
 #include <unicode/uchar.h>
@@ -16,7 +16,7 @@
 #include <ranges>
 #include <utility>
 
-namespace kovar::ui_host {
+namespace kova::ui_host {
 namespace {
 
 using namespace ui;
@@ -1056,4 +1056,4 @@ std::optional<std::string> TuiNativeHost::confirmation() const {
     return {};
 }
 
-} // namespace kovar::ui_host
+} // namespace kova::ui_host

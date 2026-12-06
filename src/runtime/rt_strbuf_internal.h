@@ -5,14 +5,14 @@ typedef struct {
     size_t len;
     size_t cap;
     void* arena;
-} kovar_c_strbuf_t;
+} kova_c_strbuf_t;
 
-#if defined(KOVAR_WASM_MINIMAL)
-#define KOVAR_STRBUF_INTERNAL static
+#if defined(KOVA_WASM_MINIMAL)
+#define KOVA_STRBUF_INTERNAL static
 #else
-#define KOVAR_STRBUF_INTERNAL
+#define KOVA_STRBUF_INTERNAL
 #endif
 
-KOVAR_STRBUF_INTERNAL int64_t kovar_strbuf_push_byte(int64_t h, int64_t ch);
-KOVAR_STRBUF_INTERNAL int64_t kovar_strbuf_push_str(int64_t h, const char* s);
-KOVAR_STRBUF_INTERNAL int64_t kovar_strbuf_push_i64(int64_t h, int64_t v);
+KOVA_STRBUF_INTERNAL int64_t kova_strbuf_push_byte(int64_t h, int64_t ch);
+KOVA_STRBUF_INTERNAL int64_t kova_strbuf_push_str(int64_t h, const char* s);
+KOVA_STRBUF_INTERNAL int64_t kova_strbuf_push_i64(int64_t h, int64_t v);

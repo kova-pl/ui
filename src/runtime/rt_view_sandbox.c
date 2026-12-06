@@ -1,11 +1,11 @@
-#include "kovar/runtime/rt_view_sandbox.h"
+#include "kova/runtime/rt_view_sandbox.h"
 
 enum {
     key_id_offset = 5,
-    signature_offset = key_id_offset + KOVAR_VPKG_KEY_ID_SIZE,
-    lengths_offset = signature_offset + KOVAR_ED25519_SIGNATURE_SIZE,
+    signature_offset = key_id_offset + KOVA_VPKG_KEY_ID_SIZE,
+    lengths_offset = signature_offset + KOVA_ED25519_SIGNATURE_SIZE,
 };
-_Static_assert(KOVAR_VPKG_HEADER_SIZE == lengths_offset + 8, "KVPK v1 header layout");
+_Static_assert(KOVA_VPKG_HEADER_SIZE == lengths_offset + 8, "KVPK v1 header layout");
 
 static uint32_t read_le32(const uint8_t bytes[4]) {
     return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
@@ -13,7 +13,7 @@ static uint32_t read_le32(const uint8_t bytes[4]) {
 }
 
 static bool key_id_equal(const uint8_t* a, const uint8_t* b) {
-    for (size_t i = 0; i < KOVAR_VPKG_KEY_ID_SIZE; ++i) {
+    for (size_t i = 0; i < KOVA_VPKG_KEY_ID_SIZE; ++i) {
         if (a[i] != b[i]) return false;
     }
     return true;
@@ -42,95 +42,95 @@ static bool valid_utf8(const uint8_t* text, size_t len) {
     return true;
 }
 
-KovarViewPackageStatus kovar_kviewpkg_verify(const uint8_t* pkg_bytes, size_t pkg_len,
-                                          const KovarViewTrustedRoot* trusted_root_pubkeys,
-                                          size_t root_count, KovarViewPackage* out_view) {
-    if (out_view == NULL) return KOVAR_VPKG_ERR_FORMAT;
+KovaViewPackageStatus kova_kviewpkg_verify(const uint8_t* pkg_bytes, size_t pkg_len,
+                                          const KovaViewTrustedRoot* trusted_root_pubkeys,
+                                          size_t root_count, KovaViewPackage* out_view) {
+    if (out_view == NULL) return KOVA_VPKG_ERR_FORMAT;
     out_view->manifest = NULL;
     out_view->manifest_len = 0;
     out_view->payload = NULL;
     out_view->payload_len = 0;
 
-    if (pkg_bytes == NULL || pkg_len < KOVAR_VPKG_HEADER_SIZE ||
+    if (pkg_bytes == NULL || pkg_len < KOVA_VPKG_HEADER_SIZE ||
         pkg_bytes[0] != 'K' || pkg_bytes[1] != 'V' || pkg_bytes[2] != 'P' ||
-        pkg_bytes[3] != 'K' || pkg_bytes[4] != KOVAR_VPKG_VERSION) return KOVAR_VPKG_ERR_FORMAT;
+        pkg_bytes[3] != 'K' || pkg_bytes[4] != KOVA_VPKG_VERSION) return KOVA_VPKG_ERR_FORMAT;
 
     uint32_t payload_len = read_le32(pkg_bytes + lengths_offset);
     uint32_t manifest_len = read_le32(pkg_bytes + lengths_offset + 4);
-    size_t body_len = pkg_len - KOVAR_VPKG_HEADER_SIZE;
+    size_t body_len = pkg_len - KOVA_VPKG_HEADER_SIZE;
     if (manifest_len > body_len || payload_len != body_len - manifest_len)
-        return KOVAR_VPKG_ERR_FORMAT;
+        return KOVA_VPKG_ERR_FORMAT;
 
-    const KovarViewTrustedRoot* root = NULL;
-    if (trusted_root_pubkeys == NULL) return KOVAR_VPKG_ERR_UNTRUSTED_KEY;
+    const KovaViewTrustedRoot* root = NULL;
+    if (trusted_root_pubkeys == NULL) return KOVA_VPKG_ERR_UNTRUSTED_KEY;
     for (size_t i = 0; i < root_count; ++i) {
         if (key_id_equal(pkg_bytes + key_id_offset, trusted_root_pubkeys[i].key_id)) {
-            if (root != NULL) return KOVAR_VPKG_ERR_UNTRUSTED_KEY;
+            if (root != NULL) return KOVA_VPKG_ERR_UNTRUSTED_KEY;
             root = &trusted_root_pubkeys[i];
         }
     }
-    if (root == NULL) return KOVAR_VPKG_ERR_UNTRUSTED_KEY;
-    if (!kovar_ed25519_verify_parts(pkg_bytes + signature_offset, root->public_key,
+    if (root == NULL) return KOVA_VPKG_ERR_UNTRUSTED_KEY;
+    if (!kova_ed25519_verify_parts(pkg_bytes + signature_offset, root->public_key,
                                    pkg_bytes, signature_offset,
                                    pkg_bytes + lengths_offset, pkg_len - lengths_offset))
-        return KOVAR_VPKG_ERR_BAD_SIG;
+        return KOVA_VPKG_ERR_BAD_SIG;
 
-    const uint8_t* manifest = pkg_bytes + KOVAR_VPKG_HEADER_SIZE;
-    if (!valid_utf8(manifest, manifest_len)) return KOVAR_VPKG_ERR_FORMAT;
+    const uint8_t* manifest = pkg_bytes + KOVA_VPKG_HEADER_SIZE;
+    if (!valid_utf8(manifest, manifest_len)) return KOVA_VPKG_ERR_FORMAT;
     out_view->manifest = manifest;
     out_view->manifest_len = manifest_len;
     out_view->payload = manifest + manifest_len;
     out_view->payload_len = payload_len;
-    return KOVAR_VPKG_OK;
+    return KOVA_VPKG_OK;
 }
 
-void kovar_view_budget_init(KovarViewBudget* budget,
+void kova_view_budget_init(KovaViewBudget* budget,
                            const char* const* allowed_egress_hosts, size_t host_count) {
-    budget->max_view_nodes = KOVAR_VIEW_DEFAULT_MAX_NODES;
+    budget->max_view_nodes = KOVA_VIEW_DEFAULT_MAX_NODES;
     budget->live_view_nodes = 0;
-    budget->max_view_depth = KOVAR_VIEW_DEFAULT_MAX_DEPTH;
+    budget->max_view_depth = KOVA_VIEW_DEFAULT_MAX_DEPTH;
     budget->current_depth = 0;
-    budget->max_event_steps = KOVAR_VIEW_DEFAULT_MAX_EVENT_STEPS;
+    budget->max_event_steps = KOVA_VIEW_DEFAULT_MAX_EVENT_STEPS;
     budget->event_steps_used = 0;
     budget->allowed_egress_hosts = allowed_egress_hosts;
     budget->allowed_egress_host_count = host_count;
 }
 
-void kovar_view_budget_begin_event(KovarViewBudget* budget) {
+void kova_view_budget_begin_event(KovaViewBudget* budget) {
     budget->event_steps_used = 0;
 }
 
-KovarViewBudgetStatus kovar_view_budget_alloc_node(KovarViewBudget* budget) {
+KovaViewBudgetStatus kova_view_budget_alloc_node(KovaViewBudget* budget) {
     if (budget == NULL || budget->live_view_nodes >= budget->max_view_nodes)
-        return KOVAR_VBUDGET_NODE_LIMIT;
+        return KOVA_VBUDGET_NODE_LIMIT;
     ++budget->live_view_nodes;
-    return KOVAR_VBUDGET_OK;
+    return KOVA_VBUDGET_OK;
 }
 
-KovarViewBudgetStatus kovar_view_budget_free_node(KovarViewBudget* budget) {
-    if (budget == NULL || budget->live_view_nodes == 0) return KOVAR_VBUDGET_NODE_LIMIT;
+KovaViewBudgetStatus kova_view_budget_free_node(KovaViewBudget* budget) {
+    if (budget == NULL || budget->live_view_nodes == 0) return KOVA_VBUDGET_NODE_LIMIT;
     --budget->live_view_nodes;
-    return KOVAR_VBUDGET_OK;
+    return KOVA_VBUDGET_OK;
 }
 
-KovarViewBudgetStatus kovar_view_budget_enter_depth(KovarViewBudget* budget) {
+KovaViewBudgetStatus kova_view_budget_enter_depth(KovaViewBudget* budget) {
     if (budget == NULL || budget->current_depth >= budget->max_view_depth)
-        return KOVAR_VBUDGET_DEPTH_LIMIT;
+        return KOVA_VBUDGET_DEPTH_LIMIT;
     ++budget->current_depth;
-    return KOVAR_VBUDGET_OK;
+    return KOVA_VBUDGET_OK;
 }
 
-KovarViewBudgetStatus kovar_view_budget_leave_depth(KovarViewBudget* budget) {
-    if (budget == NULL || budget->current_depth == 0) return KOVAR_VBUDGET_DEPTH_LIMIT;
+KovaViewBudgetStatus kova_view_budget_leave_depth(KovaViewBudget* budget) {
+    if (budget == NULL || budget->current_depth == 0) return KOVA_VBUDGET_DEPTH_LIMIT;
     --budget->current_depth;
-    return KOVAR_VBUDGET_OK;
+    return KOVA_VBUDGET_OK;
 }
 
-KovarViewBudgetStatus kovar_view_budget_charge_steps(KovarViewBudget* budget, uint64_t steps) {
+KovaViewBudgetStatus kova_view_budget_charge_steps(KovaViewBudget* budget, uint64_t steps) {
     if (budget == NULL || budget->event_steps_used > budget->max_event_steps ||
-        steps > budget->max_event_steps - budget->event_steps_used) return KOVAR_VBUDGET_STEP_LIMIT;
+        steps > budget->max_event_steps - budget->event_steps_used) return KOVA_VBUDGET_STEP_LIMIT;
     budget->event_steps_used += (uint32_t)steps;
-    return KOVAR_VBUDGET_OK;
+    return KOVA_VBUDGET_OK;
 }
 
 static unsigned char ascii_lower(unsigned char c) {
@@ -249,43 +249,43 @@ static bool valid_port(const char* start, const char* end) {
     return true;
 }
 
-KovarViewBudgetStatus kovar_view_sandbox_check_egress(const KovarViewBudget* budget,
+KovaViewBudgetStatus kova_view_sandbox_check_egress(const KovaViewBudget* budget,
                                                     const char* url) {
     if (budget == NULL || budget->allowed_egress_hosts == NULL || url == NULL)
-        return KOVAR_VBUDGET_EGRESS_DENIED;
+        return KOVA_VBUDGET_EGRESS_DENIED;
     const char* host;
     if (ascii_prefix(url, "https://")) host = url + 8;
     else if (ascii_prefix(url, "http://")) host = url + 7;
-    else return KOVAR_VBUDGET_EGRESS_DENIED;
+    else return KOVA_VBUDGET_EGRESS_DENIED;
 
     /* At most 253 host bytes plus a colon and a five-digit port. */
     const char* authority_end = host;
     while (*authority_end != '\0' && *authority_end != '/' &&
            *authority_end != '?' && *authority_end != '#') {
-        if (authority_end - host == 259) return KOVAR_VBUDGET_EGRESS_DENIED;
+        if (authority_end - host == 259) return KOVA_VBUDGET_EGRESS_DENIED;
         ++authority_end;
     }
-    if (authority_end == host) return KOVAR_VBUDGET_EGRESS_DENIED;
+    if (authority_end == host) return KOVA_VBUDGET_EGRESS_DENIED;
 
     const char* host_end = host;
     bool dns = false;
     if (*host == '[') {
         while (host_end != authority_end && *host_end != ']') ++host_end;
         if (host_end == authority_end || !valid_ipv6(host + 1, host_end))
-            return KOVAR_VBUDGET_EGRESS_DENIED;
+            return KOVA_VBUDGET_EGRESS_DENIED;
         ++host_end;
     } else {
         while (host_end != authority_end && *host_end != ':') ++host_end;
-        if (!valid_dns_or_ipv4(host, host_end, &dns)) return KOVAR_VBUDGET_EGRESS_DENIED;
+        if (!valid_dns_or_ipv4(host, host_end, &dns)) return KOVA_VBUDGET_EGRESS_DENIED;
     }
     if (host_end != authority_end &&
         (*host_end != ':' || !valid_port(host_end + 1, authority_end)))
-        return KOVAR_VBUDGET_EGRESS_DENIED;
+        return KOVA_VBUDGET_EGRESS_DENIED;
 
     /* Reject characters HTTP clients may strip or treat as delimiters. */
     for (const char* p = authority_end; *p != '\0'; ++p) {
         unsigned char c = (unsigned char)*p;
-        if (c <= ' ' || c == 0x7f || c == '\\') return KOVAR_VBUDGET_EGRESS_DENIED;
+        if (c <= ' ' || c == 0x7f || c == '\\') return KOVA_VBUDGET_EGRESS_DENIED;
     }
 
     for (size_t i = 0; i < budget->allowed_egress_host_count; ++i) {
@@ -294,11 +294,11 @@ KovarViewBudgetStatus kovar_view_sandbox_check_egress(const KovarViewBudget* bud
         if (dns && pattern[0] == '*' && pattern[1] == '.') {
             for (const char* dot = host; dot != host_end; ++dot) {
                 if (*dot == '.' && matches_host(dot + 1, (size_t)(host_end - dot - 1), pattern + 2))
-                    return KOVAR_VBUDGET_OK;
+                    return KOVA_VBUDGET_OK;
             }
         } else if (matches_host(host, (size_t)(host_end - host), pattern)) {
-            return KOVAR_VBUDGET_OK;
+            return KOVA_VBUDGET_OK;
         }
     }
-    return KOVAR_VBUDGET_EGRESS_DENIED;
+    return KOVA_VBUDGET_EGRESS_DENIED;
 }

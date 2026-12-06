@@ -195,7 +195,7 @@ export function createTransferImports(memory, transfer = createWebTransfer()) {
         return id;
     };
     return {
-        kovar_transfer_write(endpoint, pointer, length) {
+        kova_transfer_write(endpoint, pointer, length) {
             if (endpoint !== 1) return 0;
             try {
                 const data = decodeTransfer(view(pointer, length));
@@ -203,17 +203,17 @@ export function createTransferImports(memory, transfer = createWebTransfer()) {
                 return start(async () => { await transfer.writeClipboard(data); });
             } catch { return 0; }
         },
-        kovar_transfer_read(endpoint) {
+        kova_transfer_read(endpoint) {
             return endpoint === 1 ? start(async () => encodeTransfer(await transfer.readClipboard())) : 0;
         },
-        kovar_transfer_poll(id) { return tickets.get(id)?.status ?? -2n; },
-        kovar_transfer_copy(id, pointer, length) {
+        kova_transfer_poll(id) { return tickets.get(id)?.status ?? -2n; },
+        kova_transfer_copy(id, pointer, length) {
             const bytes = tickets.get(id)?.bytes;
             if (!bytes || bytes.length !== length) return 0;
             try { view(pointer, length).set(bytes); return 1; }
             catch { return 0; }
         },
-        kovar_transfer_destroy(id) { tickets.delete(id); },
+        kova_transfer_destroy(id) { tickets.delete(id); },
     };
 }
 

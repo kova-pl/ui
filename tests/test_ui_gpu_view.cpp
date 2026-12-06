@@ -1,14 +1,14 @@
-#include "kovar/ui/gpu_view.hpp"
-#include "kovar/ui_host/win32_host.hpp"
+#include "kova/ui/gpu_view.hpp"
+#include "kova/ui_host/win32_host.hpp"
 
 #ifdef __APPLE__
-#include "kovar/ui_host/macos_host.hpp"
+#include "kova/ui_host/macos_host.hpp"
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 #endif
 
-#if defined(KOVAR_HAVE_GTK4)
-#include "kovar/ui_host/gtk4_host.hpp"
+#if defined(KOVA_HAVE_GTK4)
+#include "kova/ui_host/gtk4_host.hpp"
 #include <gtk/gtk.h>
 #endif
 
@@ -19,11 +19,11 @@
 #include <semaphore>
 #include <thread>
 
-extern "C" int64_t kovar_ui_hatch_acquire(int64_t key, uint32_t kind) noexcept;
-extern "C" uint64_t kovar_ui_hatch_resolve(int64_t lease, uint32_t kind) noexcept;
-extern "C" void kovar_ui_hatch_release(int64_t lease) noexcept;
+extern "C" int64_t kova_ui_hatch_acquire(int64_t key, uint32_t kind) noexcept;
+extern "C" uint64_t kova_ui_hatch_resolve(int64_t lease, uint32_t kind) noexcept;
+extern "C" void kova_ui_hatch_release(int64_t lease) noexcept;
 
-using namespace kovar::ui;
+using namespace kova::ui;
 using namespace std::chrono_literals;
 
 namespace {
@@ -146,13 +146,13 @@ void test_hatch() {
 
     const auto appkit = static_cast<uint32_t>(NativeViewKind::AppKit);
     const auto win32 = static_cast<uint32_t>(NativeViewKind::Win32);
-    check(!kovar_ui_hatch_acquire(key.key(), win32), "wrong native kind was accepted at the ABI");
-    const auto lease = kovar_ui_hatch_acquire(key.key(), appkit);
-    check(lease && kovar_ui_hatch_resolve(lease, appkit) == raw &&
-              !kovar_ui_hatch_resolve(lease, win32), "ABI lease did not check its kind");
-    check(registry.revoke(key) && !kovar_ui_hatch_resolve(lease, appkit),
+    check(!kova_ui_hatch_acquire(key.key(), win32), "wrong native kind was accepted at the ABI");
+    const auto lease = kova_ui_hatch_acquire(key.key(), appkit);
+    check(lease && kova_ui_hatch_resolve(lease, appkit) == raw &&
+              !kova_ui_hatch_resolve(lease, win32), "ABI lease did not check its kind");
+    check(registry.revoke(key) && !kova_ui_hatch_resolve(lease, appkit),
           "unmount left an active lease valid");
-    kovar_ui_hatch_release(lease);
+    kova_ui_hatch_release(lease);
     const auto replacement = registry.publish<AppKitView>(raw);
     check(replacement.key() != key.key() && !HatchRegistry::with_view(key, [](auto) {}),
           "stale hatch resolved a replacement view");
@@ -166,7 +166,7 @@ void test_hatch() {
 }
 
 void test_win32_layer_plan() {
-    using namespace kovar::ui_host;
+    using namespace kova::ui_host;
     Win32ContractNode scroll;
     scroll.id = 1;
     scroll.surface = Win32Surface::Scroll;
@@ -227,7 +227,7 @@ void test_win32_layer_plan() {
           "mixed subtree backgrounds, surfaces, and foreground bands must share their opacity groups");
 
     const auto& layer = layered[5];
-    const auto clip = layer.scroll_clip.value_or(kovar::ui::Rect{});
+    const auto clip = layer.scroll_clip.value_or(kova::ui::Rect{});
     check(layer.transform == std::array<float, 6>{1, 0, 0, 1, 34, 44} &&
               layer.viewport == GpuViewport{180, 60, 2} && layer.opacity == 1 &&
               layer.radius == 8 && layer.local_clip.w == 180 && layer.local_clip.h == 60 &&
@@ -237,20 +237,20 @@ void test_win32_layer_plan() {
     Win32NativeHost host;
     FrameArena arena;
     for (const auto& node : tree) {
-        KovarMountOp create{};
+        KovaMountOp create{};
         create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
         create.node_id = node.id;
         create.payload.create.placement.parent = node.parent;
         create.payload.create.primitive = static_cast<uint8_t>(
             node.surface == Win32Surface::Overlay ? PrimitiveKind::Overlay : PrimitiveKind::View);
         arena.push(create);
-        KovarMountOp bounds{};
-        bounds.opcode = KOVAR_MOUNT_SET_BOUNDS;
+        KovaMountOp bounds{};
+        bounds.opcode = KOVA_MOUNT_SET_BOUNDS;
         bounds.node_id = node.id;
         bounds.payload.bounds.rect = node.bounds;
         arena.push(bounds);
-        KovarMountOp composite{};
-        composite.opcode = KOVAR_MOUNT_SET_COMPOSITE;
+        KovaMountOp composite{};
+        composite.opcode = KOVA_MOUNT_SET_COMPOSITE;
         composite.node_id = node.id;
         composite.payload.composite = node.composite;
         arena.push(composite);
@@ -265,7 +265,7 @@ void test_win32_layer_plan() {
               mounted[5].parent_group == 2 && mounted[8].parent_group == 1 &&
               mounted.back().overlay_nodes == layered.back().overlay_nodes,
           "the host did not use the layered paint plan");
-    KovarMountOp remove{};
+    KovaMountOp remove{};
     remove.opcode = static_cast<uint8_t>(MountOpcode::RemoveNode);
     remove.node_id = 2;
     arena.push(remove);
@@ -291,7 +291,7 @@ public:
             IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
             check(surface != nullptr, "IOSurface allocation failed");
             id_.store(IOSurfaceGetID(surface));
-            auto frame = kovar::ui_host::macos_gpu_surface(surface);
+            auto frame = kova::ui_host::macos_gpu_surface(surface);
             CFRelease(surface);
             return frame;
         }
@@ -305,16 +305,16 @@ private:
 };
 
 void test_macos_composition() {
-    using namespace kovar::ui_host;
+    using namespace kova::ui_host;
     MacOsNativeHost mac;
     FrameArena arena;
     const auto make_node = [&](NodeId id, NodeId parent) {
-        KovarMountOp create{};
+        KovaMountOp create{};
         create.node_id = id;
         create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
         create.payload.create.placement.parent = parent;
         arena.push(create);
-        KovarMountOp bounds{};
+        KovaMountOp bounds{};
         bounds.node_id = id;
         bounds.opcode = static_cast<uint8_t>(MountOpcode::SetBounds);
         bounds.payload.bounds.rect = {0, 0, 24, 12};
@@ -350,7 +350,7 @@ void test_macos_composition() {
               IOSurfaceGetWidth(surface) == 24 && IOSurfaceGetHeight(surface) == 12,
           "CALayer did not receive the original IOSurface");
 
-    KovarMountOp remove{};
+    KovaMountOp remove{};
     remove.node_id = 1;
     remove.opcode = static_cast<uint8_t>(MountOpcode::RemoveNode);
     arena.push(remove);
@@ -361,15 +361,15 @@ void test_macos_composition() {
 }
 #endif
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
 class GtkRenderer final : public GpuRenderer {
 public:
     void resize(GpuViewport viewport) noexcept override { viewport_ = viewport; }
     std::shared_ptr<const GpuSurface> render(std::stop_token) noexcept override {
-        auto memory = std::make_shared<kovar::ui_host::Gtk4MemorySurface>();
+        auto memory = std::make_shared<kova::ui_host::Gtk4MemorySurface>();
         memory->stride = viewport_.pixel_width * 4;
         memory->bytes.resize(memory->stride * viewport_.pixel_height, std::byte{0xff});
-        auto frame = std::make_shared<kovar::ui_host::Gtk4DmaBufSurface>();
+        auto frame = std::make_shared<kova::ui_host::Gtk4DmaBufSurface>();
         frame->fallback = std::move(memory);
         return frame;
     }
@@ -379,7 +379,7 @@ private:
 };
 
 void test_gtk4_composition() {
-    using namespace kovar::ui_host;
+    using namespace kova::ui_host;
     Gtk4NativeHost gtk;
     if (!gtk.initialize_native()) {
         std::cout << "GTK4 presentation test skipped because no display is available\n";
@@ -387,13 +387,13 @@ void test_gtk4_composition() {
     }
     FrameArena arena;
     for (const NodeId id : {1u, 2u}) {
-        KovarMountOp create{};
+        KovaMountOp create{};
         create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
         create.node_id = id;
         create.payload.create.placement.parent = id == 1 ? kNoNode : 1;
-        if (id == 2) create.payload.create.primitive = static_cast<uint8_t>(kovar::ui_host::PrimitiveKind::Canvas);
+        if (id == 2) create.payload.create.primitive = static_cast<uint8_t>(kova::ui_host::PrimitiveKind::Canvas);
         arena.push(create);
-        KovarMountOp bounds{};
+        KovaMountOp bounds{};
         bounds.node_id = id;
         bounds.opcode = static_cast<uint8_t>(MountOpcode::SetBounds);
         bounds.payload.bounds.rect = {0, 0, 24, 12};
@@ -440,7 +440,7 @@ int main() {
 #ifdef __APPLE__
     @autoreleasepool { test_macos_composition(); }
 #endif
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
     test_gtk4_composition();
 #endif
 }

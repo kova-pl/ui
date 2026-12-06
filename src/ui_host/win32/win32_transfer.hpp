@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kovar/ui/sim_window.hpp"
+#include "kova/ui/sim_window.hpp"
 
 #include <ole2.h>
 #include <wrl/client.h>
@@ -12,7 +12,7 @@
 #include <cstring>
 #include <utility>
 
-namespace kovar::ui_host::detail {
+namespace kova::ui_host::detail {
 
 using Microsoft::WRL::ComPtr;
 
@@ -438,7 +438,7 @@ struct WinTransferState {
     ComPtr<IDataObject> pending_drag;
     std::optional<POINT> down;
 
-    static constexpr wchar_t property[] = L"Kovar.Transfer";
+    static constexpr wchar_t property[] = L"Kova.Transfer";
 
     static WinTransferState* find(HWND window) {
         return static_cast<WinTransferState*>(GetPropW(window, property));
@@ -464,4 +464,4 @@ struct WinTransferState {
     }
 };
 
-} // namespace kovar::ui_host::detail
+} // namespace kova::ui_host::detail

@@ -13,16 +13,16 @@ from urllib.request import urlopen
 
 COMPILER = Path(sys.argv[1]).resolve()
 if len(sys.argv) == 2:
-    WIRE_TEST = COMPILER.with_name("kovar_view_wire_tests" + COMPILER.suffix)
+    WIRE_TEST = COMPILER.with_name("kova_view_wire_tests" + COMPILER.suffix)
     FIXTURES = Path(__file__).resolve().with_name("stage1_conformance")
-    UI_TOOL = COMPILER.with_name("kovar-ui" + COMPILER.suffix)
+    UI_TOOL = COMPILER.with_name("kova-ui" + COMPILER.suffix)
 else:
     WIRE_TEST, FIXTURES = map(Path, sys.argv[2:4])
-    UI_TOOL = Path(sys.argv[4]) if len(sys.argv) > 4 else COMPILER.with_name("kovar-ui" + COMPILER.suffix)
+    UI_TOOL = Path(sys.argv[4]) if len(sys.argv) > 4 else COMPILER.with_name("kova-ui" + COMPILER.suffix)
 
 
 def ui_env(env=None):
-    return {**(os.environ if env is None else env), "KOVAR_BIN": str(COMPILER)}
+    return {**(os.environ if env is None else env), "KOVA_BIN": str(COMPILER)}
 
 
 def compile_source(*args, expected=0, env=None):
@@ -64,9 +64,9 @@ def check_basic(temp):
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
 
     unit, = emit_view(fixture, temp / "panel.jsonl")
-    debug, = emit_view(fixture, temp / "panel-debug.jsonl", env={**os.environ, "KOVAR_KIR_LOCS": "1"})
+    debug, = emit_view(fixture, temp / "panel-debug.jsonl", env={**os.environ, "KOVA_KIR_LOCS": "1"})
     assert unit == debug
-    assert unit["schema"] == "kovar.view_hir.v1"
+    assert unit["schema"] == "kova.view_hir.v1"
     assert unit["module"] == "conformance.ui_view_basic" and unit["fn_name"] == "panel"
     assert unit["target_abi_id"] in (65540, 65544)
     entry, then, otherwise = unit["templates"]
@@ -193,12 +193,12 @@ pub fn Text(props: TextProps) -> UiNode {
     return UiNode { text: "dependency label" }
 }
 """)
-    (dependency / "kovar.mod").write_text('{name: "custom_ui", version: "0.1.0"}\n')
+    (dependency / "kova.mod").write_text('{name: "custom_ui", version: "0.1.0"}\n')
     for alias in ("x", "vendor"):
         app = temp / f"override-{alias}"
         source = app / "src/main.kova"
         source.parent.mkdir(parents=True)
-        (app / "kovar.mod").write_text(
+        (app / "kova.mod").write_text(
             f'{{name: "app", deps: {{{alias}: {{package: "custom_ui", path: "../dependency"}}}}}}\n'
         )
         source.write_text(f"""import {alias}.ui
@@ -612,7 +612,7 @@ def check_gpu_view(temp):
 
 
 # Generated source files resolve the standalone x.ui package from an ancestor.
-with TemporaryDirectory(prefix=".kovar-ui-views-", dir=FIXTURES.parent) as work:
+with TemporaryDirectory(prefix=".kova-ui-views-", dir=FIXTURES.parent) as work:
     temp = Path(work)
     check_basic(temp)
     check_base_controls(temp)

@@ -1,9 +1,9 @@
-#include "kovar/ui/shader_view.hpp"
+#include "kova/ui/shader_view.hpp"
 
 #include <algorithm>
 #include <cmath>
 
-namespace kovar::ui {
+namespace kova::ui {
 
 bool ShaderClip::contains(float x, float y) const noexcept {
     const auto [left, top, width, height] = local_bounds;
@@ -67,4 +67,4 @@ void ShaderView::composite(NodeId node, ShaderCompositor& compositor, float time
     compositor.paint_children(node);
 }
 
-} // namespace kovar::ui
+} // namespace kova::ui

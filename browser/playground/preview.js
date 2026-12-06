@@ -432,7 +432,7 @@ const PREVIEW_STYLES = `
 
 export function renderPreviewDocument(
   tree,
-  { revision = 0, title = "Kovar UI preview" } = {},
+  { revision = 0, title = "Kova UI preview" } = {},
 ) {
   validateRenderTree(tree);
   return `<!doctype html>

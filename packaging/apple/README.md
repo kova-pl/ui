@@ -1,7 +1,7 @@
-# Kovar Apple host SDK
+# Kova Apple host SDK
 
 Run `scripts/build_xcframework.sh` on a Mac with Xcode and Python 3.9 or later. It creates
-`build/KovarAppleHost.xcframework` by default and accepts a different output path. The script
+`build/KovaAppleHost.xcframework` by default and accepts a different output path. The script
 builds and checks these static-library variants against the active Xcode SDKs.
 [Apple’s XCFramework packaging guide](https://developer.apple.com/documentation/xcode/creating-a-multi-platform-binary-framework-bundle)
 
@@ -12,10 +12,10 @@ builds and checks these static-library variants against the active Xcode SDKs.
 | macOS | arm64, x86_64 | 14.0 |
 
 Add the XCFramework to your target as a static dependency. In an Objective-C++ translation
-unit, include `kovar/ui_host/ios_host.hpp` or `kovar/ui_host/macos_host.hpp` and use C++20.
+unit, include `kova/ui_host/ios_host.hpp` or `kova/ui_host/macos_host.hpp` and use C++20.
 Link Foundation, CoreText, CoreGraphics, ImageIO, and QuartzCore on both platforms. Add UIKit
 and IOSurface for iOS or Cocoa for macOS. The bundle includes the host and its shared
-Apple code. Build the separate Kovar UI engine if your app needs to produce MountBatch
+Apple code. Build the separate Kova UI engine if your app needs to produce MountBatch
 messages with `LayoutPipeline`.
 
 For UIKit, retain an `IosNativeHost` on the main thread and set its
@@ -32,17 +32,17 @@ Build and run the macOS suite and public SDK gate with CMake and CTest.
 
 ```sh
 cmake -S . -B build/apple-mac
-cmake --build build/apple-mac --target kovar_ui_host_macos_tests inspect-public-api
-ctest --test-dir build/apple-mac -R 'kovar_ui_host_macos_tests|inspect-public-api' --output-on-failure
+cmake --build build/apple-mac --target kova_ui_host_macos_tests inspect-public-api
+ctest --test-dir build/apple-mac -R 'kova_ui_host_macos_tests|inspect-public-api' --output-on-failure
 ```
 
-For UIKit tests, pass a booted iPhone or iPad simulator's UDID to `KOVAR_IOS_SIMULATOR`.
+For UIKit tests, pass a booted iPhone or iPad simulator's UDID to `KOVA_IOS_SIMULATOR`.
 
 ```sh
 cmake -S . -B build/apple-sim -DCMAKE_SYSTEM_NAME=iOS \
     -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphonesimulator --show-sdk-path)" \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DKOVAR_IOS_SIMULATOR="$SIMULATOR_UDID"
-cmake --build build/apple-sim --target kovar_ui_host_ios_tests inspect-public-api
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DKOVA_IOS_SIMULATOR="$SIMULATOR_UDID"
+cmake --build build/apple-sim --target kova_ui_host_ios_tests inspect-public-api
 ctest --test-dir build/apple-sim --output-on-failure
 ```
 

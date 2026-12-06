@@ -7,7 +7,7 @@
 #include <unordered_map>
 #include <variant>
 
-namespace kovar::ui {
+namespace kova::ui {
 namespace {
 using namespace workbench;
 
@@ -572,4 +572,4 @@ NodeId DockArea::node() const noexcept { return impl_->root; }
 size_t DockArea::pane_count() const noexcept { return impl_->panes.size(); }
 size_t DockArea::tab_count() const noexcept { return impl_->tabs.size(); }
 
-} // namespace kovar::ui
+} // namespace kova::ui

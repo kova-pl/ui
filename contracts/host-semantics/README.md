@@ -1,6 +1,6 @@
-# Kovar UI host semantics v1
+# Kova UI host semantics v1
 
-This directory is the executable contract for the five Kovar UI hosts covered by
+This directory is the executable contract for the five Kova UI hosts covered by
 the v0.5.0 release:
 
 - macOS / AppKit
@@ -14,7 +14,7 @@ adapter code remains responsible for translating the semantics to platform
 focus, accessibility, text input, file-picker, drag-and-drop, clipboard and
 window-lifecycle APIs.
 
-File grants use the `kovar.authority` capability vocabulary: the `native_ui`
+File grants use the `kova.authority` capability vocabulary: the `native_ui`
 boundary, `fs.read`/`fs.write` actions, and absolute path or terminal `/**`
 resource selectors. Dialog, drag-and-drop and clipboard acquisition only narrow
 that authority.

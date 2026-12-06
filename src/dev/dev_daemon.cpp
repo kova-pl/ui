@@ -14,8 +14,8 @@
 #include <unistd.h>
 #endif
 
-#include "kovar/dev/dev_daemon.hpp"
-#include "kovar/common/sha256.hpp"
+#include "kova/dev/dev_daemon.hpp"
+#include "kova/common/sha256.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -34,7 +34,7 @@
 #include <thread>
 #include <utility>
 
-namespace kovar::dev {
+namespace kova::dev {
 namespace {
 
 namespace fs = std::filesystem;
@@ -449,7 +449,7 @@ using namespace view_backend;
 using Clock = std::chrono::steady_clock;
 using ArtifactIds = std::map<fs::path, std::set<uint64_t>>;
 
-constexpr std::string_view child_marker = "<!--kovar-dev-child:";
+constexpr std::string_view child_marker = "<!--kova-dev-child:";
 
 SsrRenderResult mark_child(void*, const ChildViewImport& child, const SsrRowScope*,
                            SsrBuffer& out) noexcept {
@@ -1023,7 +1023,7 @@ void respond(SocketHandle client, std::string_view status, std::string_view type
     header += "\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Type: ";
     header += type;
     header += "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
-    if (generation) header += "X-Kovar-Generation: " + std::to_string(*generation) + "\r\n";
+    if (generation) header += "X-Kova-Generation: " + std::to_string(*generation) + "\r\n";
     header += "\r\n";
     if (send_all(client, header, stopping)) (void)send_all(client, body, stopping);
 }
@@ -1051,18 +1051,18 @@ void append_preview_html(std::string& page, const PreviewViews& views, uint64_t 
 
 constexpr std::string_view browser_hook = R"JS(
 <script type="module">
-import '/kovar-ui-shader.mjs';
-import { createKovarRoot, dispose } from '/kovar-ui-resume.mjs';
-const root = document.getElementById('kovar-dev-root');
-const css = document.getElementById('kovar-dev-css');
-let resumed = createKovarRoot(root);
+import '/kova-ui-shader.mjs';
+import { createKovaRoot, dispose } from '/kova-ui-resume.mjs';
+const root = document.getElementById('kova-dev-root');
+const css = document.getElementById('kova-dev-css');
+let resumed = createKovaRoot(root);
 const events = new EventSource('/events?generation=' + root.dataset.generation);
 let pending;
 let refreshing = false;
 
 function sameKind(a, b) {
     return a.nodeType === b.nodeType && a.localName === b.localName &&
-        a.getAttribute?.('data-kovar-node') === b.getAttribute?.('data-kovar-node');
+        a.getAttribute?.('data-kova-node') === b.getAttribute?.('data-kova-node');
 }
 
 function sync(current, incoming) {
@@ -1086,7 +1086,7 @@ function sync(current, incoming) {
         } else {
             let match = child?.nextSibling;
             while (match && !match.isEqualNode(next) &&
-                !(next.hasAttribute?.('data-kovar-node') && sameKind(match, next))) match = match.nextSibling;
+                !(next.hasAttribute?.('data-kova-node') && sameKind(match, next))) match = match.nextSibling;
             current.insertBefore(match ?? next.cloneNode(true), child);
             if (match) sync(match, next);
         }
@@ -1121,9 +1121,9 @@ async function refresh(event) {
                     if (selection && focused.selectionStart != null) focused.setSelectionRange(...selection);
                 }
                 dispose(resumed);
-                resumed = createKovarRoot(root);
+                resumed = createKovaRoot(root);
             }
-            root.dispatchEvent(new CustomEvent('kovar:hot-patch', {detail}));
+            root.dispatchEvent(new CustomEvent('kova:hot-patch', {detail}));
         }
     } catch (error) {
         console.error(error);
@@ -1217,15 +1217,15 @@ struct DevPreviewServer::Impl {
             serve_events(socket, since);
             return;
         }
-        if (path == "/kovar-ui-resume.mjs" && query.empty()) {
+        if (path == "/kova-ui-resume.mjs" && query.empty()) {
             respond(socket, "200 OK", "text/javascript; charset=utf-8", resume_module, stopping);
             return;
         }
-        if (path == "/kovar-ui-a11y.mjs" && query.empty() && !accessibility_module.empty()) {
+        if (path == "/kova-ui-a11y.mjs" && query.empty() && !accessibility_module.empty()) {
             respond(socket, "200 OK", "text/javascript; charset=utf-8", accessibility_module, stopping);
             return;
         }
-        if (path == "/kovar-ui-shader.mjs" && query.empty()) {
+        if (path == "/kova-ui-shader.mjs" && query.empty()) {
             respond(socket, "200 OK", "text/javascript; charset=utf-8", shader_module, stopping);
             return;
         }
@@ -1276,9 +1276,9 @@ struct DevPreviewServer::Impl {
             }
 
             std::string page = "<!doctype html><html><head><meta charset=\"utf-8\">"
-                               "<title>Kovar Preview</title><style id=\"kovar-dev-css\">";
+                               "<title>Kova Preview</title><style id=\"kova-dev-css\">";
             page += css;
-            page += "</style></head><body><div id=\"kovar-dev-root\" data-generation=\"";
+            page += "</style></head><body><div id=\"kova-dev-root\" data-generation=\"";
             page += std::to_string(generation) + "\">";
             std::set<uint64_t> ancestors;
             if (!views.empty())
@@ -1327,7 +1327,7 @@ uint16_t DevPreviewServer::start(uint16_t port) {
     auto& server = *impl_;
     if (server.listener) throw std::logic_error("dev preview is already running");
     server.resume_module = read_file(server.options.resume_module, fs::file_size(server.options.resume_module));
-    const auto accessibility = server.options.resume_module.parent_path() / "kovar-ui-a11y.mjs";
+    const auto accessibility = server.options.resume_module.parent_path() / "kova-ui-a11y.mjs";
     if (fs::is_regular_file(accessibility))
         server.accessibility_module = read_file(accessibility, fs::file_size(accessibility));
     server.shader_module = read_file(server.options.shader_module, fs::file_size(server.options.shader_module));
@@ -1378,4 +1378,4 @@ void DevPreviewServer::stop() noexcept {
 
 uint16_t DevPreviewServer::port() const noexcept { return impl_->port; }
 
-} // namespace kovar::dev
+} // namespace kova::dev

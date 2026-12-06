@@ -71,9 +71,9 @@ class FixtureParityTests(unittest.TestCase):
 
     def test_fixture_metadata_and_case_inventory(self):
         self.assertEqual(
-            self.fixture["schema"], "kovar.ui.host-semantics.scenario.v1"
+            self.fixture["schema"], "kova.ui.host-semantics.scenario.v1"
         )
-        self.assertEqual(self.fixture["contract"], "kovar.ui.host-semantics.v1")
+        self.assertEqual(self.fixture["contract"], "kova.ui.host-semantics.v1")
         self.assertEqual(self.fixture["domain"], "text-position")
         self.assertEqual(len(self.cases), len(self.fixture["cases"]))
         self.assertEqual(

@@ -8,7 +8,7 @@
 #include <dlfcn.h>
 #include <stdexcept>
 
-namespace kovar::ui {
+namespace kova::ui {
 
 CTFontRef create_coretext_font(uint32_t token, CGFloat size, FontVariantNumeric numeric) {
     if (!std::isfinite(size) || size <= 0) throw std::invalid_argument("invalid UI font size");
@@ -116,7 +116,7 @@ CGFloat box_width(void* p) { return static_cast<const InlineBoxSpec*>(p)->width;
 void append_coretext_glyphs(TextOutline& outline, CTRunRef run, CTFontRef font, float baseline,
                             const ParagraphInput& input, size_t first, size_t end) {
     // CoreText loads CoreGraphics, whose path visitor is not re-exported
-    // by the CoreText framework linked by kovar_ui.
+    // by the CoreText framework linked by kova_ui.
     static const auto apply = reinterpret_cast<decltype(&CGPathApply)>(dlsym(RTLD_DEFAULT, "CGPathApply"));
     if (!apply) throw std::runtime_error("could not resolve CoreGraphics path visitor");
     const auto count = CTRunGetGlyphCount(run);
@@ -208,7 +208,7 @@ std::shared_ptr<ParagraphData> shape_platform_paragraph(const ParagraphInput& in
                                                            length:input.utf16.size()];
         if (!string) return {};
         NSMutableAttributedString* attributed = [[NSMutableAttributedString alloc] initWithString:string];
-        static NSString* const span_key = @"KovarParagraphSpan";
+        static NSString* const span_key = @"KovaParagraphSpan";
         const CTRunDelegateCallbacks callbacks{kCTRunDelegateVersion1, nullptr, box_ascent, box_descent, box_width};
         for (const auto& segment : input.segments) {
             const auto& style = input.style(segment.span_index);
@@ -368,4 +368,4 @@ std::shared_ptr<ParagraphData> shape_platform_paragraph(const ParagraphInput& in
 
 } // namespace text_detail
 
-} // namespace kovar::ui
+} // namespace kova::ui

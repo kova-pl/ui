@@ -10,9 +10,9 @@
 #include <unistd.h>
 #endif
 
-#include "kovar/dev/dev_daemon.hpp"
-#include "kovar/sema/json.hpp"
-#include "kovar/view_backend/kview_verifier.hpp"
+#include "kova/dev/dev_daemon.hpp"
+#include "kova/sema/json.hpp"
+#include "kova/view_backend/kview_verifier.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -32,8 +32,8 @@
 namespace {
 
 namespace fs = std::filesystem;
-using namespace kovar::dev;
-using namespace kovar::view_backend;
+using namespace kova::dev;
+using namespace kova::view_backend;
 
 void check(bool condition, std::string_view message = "check failed",
            const std::source_location location = std::source_location::current()) {
@@ -47,7 +47,7 @@ public:
     TempWorkspace() {
         std::random_device random;
         do {
-            root = fs::temp_directory_path() / ("kovar-dev-daemon-" + std::to_string(random()));
+            root = fs::temp_directory_path() / ("kova-dev-daemon-" + std::to_string(random()));
         } while (!fs::create_directory(root));
     }
 
@@ -404,7 +404,7 @@ void test_multi_view_artifact_refresh_and_deletion() {
     const auto write_artifact = [&] {
         workspace.write(file, serialize_view_hir_json(first) + "\r\n \t\r\n" +
             serialize_view_hir_json(second) + "\n" +
-            R"({"schema":"kovar.ui_state_schemas.v1","target_abi_id":1,"ui_state_schemas":[]})" + "\n");
+            R"({"schema":"kova.ui_state_schemas.v1","target_abi_id":1,"ui_state_schemas":[]})" + "\n");
     };
     write_artifact();
     DevPatchEngine engine(WorkspaceWatcher(workspace.root, {{".", target}}));
@@ -582,7 +582,7 @@ void expect_event(std::string_view message, uint64_t generation, uint64_t view) 
     check(message.starts_with("id: " + std::to_string(generation) + "\n"
                               "event: fast_refresh_path0\n"));
     const auto data = after(message, "data: ");
-    const auto payload = kovar::sema::JsonReader(data).read();
+    const auto payload = kova::sema::JsonReader(data).read();
     check(payload.at("generation").number<uint64_t>() == generation);
     const auto& ids = payload.at("dirty_views").items();
     check(ids.size() == 1 && ids.front().text() == std::to_string(view));
@@ -627,21 +627,21 @@ void test_loopback_preview_and_agent_stream() {
     check(port != 0 && port == server.port());
     const auto initial = get(port, "/");
     check(initial.header.starts_with("HTTP/1.1 200 OK\r\n"));
-    check(initial.header.find("X-Kovar-Generation: 7\r\n") != initial.header.npos);
+    check(initial.header.find("X-Kova-Generation: 7\r\n") != initial.header.npos);
     check(initial.body.find("workspace shell") != initial.body.npos);
     check(initial.body.find("initial card") != initial.body.npos);
-    check(initial.body.find("<style id=\"kovar-dev-css\">") != initial.body.npos);
+    check(initial.body.find("<style id=\"kova-dev-css\">") != initial.body.npos);
     check(initial.body.find("padding:8px") != initial.body.npos);
-    check(initial.body.find("import { createKovarRoot, dispose } from '/kovar-ui-resume.mjs'") !=
+    check(initial.body.find("import { createKovaRoot, dispose } from '/kova-ui-resume.mjs'") !=
           initial.body.npos);
-    check(initial.body.find("import '/kovar-ui-shader.mjs'") != initial.body.npos);
-    const auto module = get(port, "/kovar-ui-resume.mjs");
+    check(initial.body.find("import '/kova-ui-shader.mjs'") != initial.body.npos);
+    const auto module = get(port, "/kova-ui-resume.mjs");
     check(module.header.find("Content-Type: text/javascript") != module.header.npos);
-    check(module.body.find("export function createKovarRoot") != module.body.npos);
-    const auto shader = get(port, "/kovar-ui-shader.mjs");
+    check(module.body.find("export function createKovaRoot") != module.body.npos);
+    const auto shader = get(port, "/kova-ui-shader.mjs");
     check(shader.header.find("Content-Type: text/javascript") != shader.header.npos);
     check(shader.body.find("new MutationObserver") != shader.body.npos &&
-          shader.body.find("data-kovar-wgsl") != shader.body.npos, "shader observer was not served");
+          shader.body.find("data-kova-wgsl") != shader.body.npos, "shader observer was not served");
     const auto root_wire = get(port, "/patch.kview");
     check(root_wire.body.starts_with("KVW1"));
     const auto root_output = engine.cached_view(root_id);
@@ -706,7 +706,7 @@ void test_loopback_preview_and_agent_stream() {
     check(css.body.find("padding:8px") == css.body.npos);
 
     const auto leaf_wire = get(port, "/patch.kview");
-    check(leaf_wire.header.find("X-Kovar-Generation: 8\r\n") != leaf_wire.header.npos);
+    check(leaf_wire.header.find("X-Kova-Generation: 8\r\n") != leaf_wire.header.npos);
     const auto span = std::span(reinterpret_cast<const uint8_t*>(leaf_wire.body.data()), leaf_wire.body.size());
     const auto& patch = refresh.patch->dirty_views.front();
     check(patch.view_id == leaf_id && std::ranges::equal(span, patch.kview_bytes()));
@@ -721,7 +721,7 @@ void test_loopback_preview_and_agent_stream() {
     check(std::feof(stream.get()) && !std::ferror(stream.get()));
     const std::string_view agent_jsonl(jsonl_buffer, length);
     check(agent_jsonl.ends_with('\n') && agent_jsonl.find('\n') == agent_jsonl.size() - 1);
-    const auto event = kovar::sema::JsonReader(agent_jsonl).read();
+    const auto event = kova::sema::JsonReader(agent_jsonl).read();
     check(event.at("event").text() == "fast_refresh_path0");
     check(event.at("path").text() == "path0");
     check(event.at("generation").number<uint64_t>() == 8 && isolation.active_generation() == 8);

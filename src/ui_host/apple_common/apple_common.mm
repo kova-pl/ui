@@ -1,5 +1,5 @@
-#include "kovar/ui_host/apple_common.hpp"
-#include "kovar/ui/accessibility_json.hpp"
+#include "kova/ui_host/apple_common.hpp"
+#include "kova/ui/accessibility_json.hpp"
 
 #include <locale>
 #include <sstream>
@@ -9,7 +9,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace kovar::ui_host::apple_common {
+namespace kova::ui_host::apple_common {
 namespace {
 
 using ui::Composite;
@@ -316,4 +316,4 @@ SpringSample CompositeSpring::sample() const {
             std::clamp(value(6), 0.0, 1.0)};
 }
 
-} // namespace kovar::ui_host::apple_common
+} // namespace kova::ui_host::apple_common

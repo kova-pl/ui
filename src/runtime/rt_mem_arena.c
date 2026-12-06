@@ -1,13 +1,13 @@
-#if !defined(KOVAR_WASM_MINIMAL) && defined(__linux__) && !defined(_GNU_SOURCE)
+#if !defined(KOVA_WASM_MINIMAL) && defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
 #include "rt_mem_internal.h"
 
-#if !defined(KOVAR_WASM_MINIMAL)
-#include "kovar/runtime/rt_perf_counters.h"
-#include "kovar/runtime/rt_collections.h"
-#include "kovar/runtime/rt_test.h"
-#include "kovar/runtime/rt_types.h"
+#if !defined(KOVA_WASM_MINIMAL)
+#include "kova/runtime/rt_perf_counters.h"
+#include "kova/runtime/rt_collections.h"
+#include "kova/runtime/rt_test.h"
+#include "kova/runtime/rt_types.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -20,70 +20,70 @@
 #include <unistd.h>
 #endif
 
-static KOVAR_RT_ATOMIC(bool) perf_enabled;
-static KOVAR_RT_ATOMIC(uint64_t) perf_totals[KOVAR_PERF_EVENT_COUNT];
-static KOVAR_RT_ATOMIC(uint64_t) perf_frame_peak;
-static KOVAR_RT_ATOMIC(uint64_t) perf_heap_alloc_start;
+static KOVA_RT_ATOMIC(bool) perf_enabled;
+static KOVA_RT_ATOMIC(uint64_t) perf_totals[KOVA_PERF_EVENT_COUNT];
+static KOVA_RT_ATOMIC(uint64_t) perf_frame_peak;
+static KOVA_RT_ATOMIC(uint64_t) perf_heap_alloc_start;
 
-void kovar_perf_count(kovar_perf_event_t event, uint64_t amount) {
-    if (kovar_rt_atomic_load(&perf_enabled, memory_order_relaxed)) {
-        kovar_rt_atomic_add(&perf_totals[event], amount, memory_order_relaxed);
+void kova_perf_count(kova_perf_event_t event, uint64_t amount) {
+    if (kova_rt_atomic_load(&perf_enabled, memory_order_relaxed)) {
+        kova_rt_atomic_add(&perf_totals[event], amount, memory_order_relaxed);
     }
 }
 
-void kovar_perf_record_frame_size(size_t bytes) {
-    if (!kovar_rt_atomic_load(&perf_enabled, memory_order_relaxed)) return;
-    uint64_t peak = kovar_rt_atomic_load(&perf_frame_peak, memory_order_relaxed);
+void kova_perf_record_frame_size(size_t bytes) {
+    if (!kova_rt_atomic_load(&perf_enabled, memory_order_relaxed)) return;
+    uint64_t peak = kova_rt_atomic_load(&perf_frame_peak, memory_order_relaxed);
     while (bytes > peak &&
-           !kovar_rt_atomic_cas_weak(&perf_frame_peak, &peak, (uint64_t)bytes,
+           !kova_rt_atomic_cas_weak(&perf_frame_peak, &peak, (uint64_t)bytes,
                                     memory_order_relaxed, memory_order_relaxed)) {}
 }
 
-void kovar_perf_counters_reset(void) {
-    for (size_t i = 0; i < KOVAR_PERF_EVENT_COUNT; ++i) {
-        kovar_rt_atomic_store(&perf_totals[i], 0, memory_order_relaxed);
+void kova_perf_counters_reset(void) {
+    for (size_t i = 0; i < KOVA_PERF_EVENT_COUNT; ++i) {
+        kova_rt_atomic_store(&perf_totals[i], 0, memory_order_relaxed);
     }
-    kovar_rt_atomic_store(&perf_frame_peak, 0, memory_order_relaxed);
-    kovar_rt_atomic_store(&perf_heap_alloc_start, (uint64_t)kovar_rt_audit_alloc_total(), memory_order_relaxed);
-    kovar_rt_atomic_store(&perf_enabled, true, memory_order_relaxed);
+    kova_rt_atomic_store(&perf_frame_peak, 0, memory_order_relaxed);
+    kova_rt_atomic_store(&perf_heap_alloc_start, (uint64_t)kova_rt_audit_alloc_total(), memory_order_relaxed);
+    kova_rt_atomic_store(&perf_enabled, true, memory_order_relaxed);
 }
 
-void kovar_perf_counters_snapshot(kovar_perf_counters_t* out) {
-#define KOVAR_PERF_READ(name) out->name = kovar_rt_atomic_load(&perf_totals[KOVAR_PERF_##name], memory_order_relaxed);
-    KOVAR_PERF_EVENT_TOTALS(KOVAR_PERF_READ)
-#undef KOVAR_PERF_READ
-    out->stackless_frame_bytes_peak = kovar_rt_atomic_load(&perf_frame_peak, memory_order_relaxed);
-    out->heap_alloc_total = (uint64_t)kovar_rt_audit_alloc_total() -
-        kovar_rt_atomic_load(&perf_heap_alloc_start, memory_order_relaxed);
-    out->cold_err_live_final = kovar_cold_err_live_count();
-    out->heap_live_bytes_final = kovar_rt_audit_live_bytes();
-    out->heap_live_handles_final = kovar_rt_audit_live_handles();
+void kova_perf_counters_snapshot(kova_perf_counters_t* out) {
+#define KOVA_PERF_READ(name) out->name = kova_rt_atomic_load(&perf_totals[KOVA_PERF_##name], memory_order_relaxed);
+    KOVA_PERF_EVENT_TOTALS(KOVA_PERF_READ)
+#undef KOVA_PERF_READ
+    out->stackless_frame_bytes_peak = kova_rt_atomic_load(&perf_frame_peak, memory_order_relaxed);
+    out->heap_alloc_total = (uint64_t)kova_rt_audit_alloc_total() -
+        kova_rt_atomic_load(&perf_heap_alloc_start, memory_order_relaxed);
+    out->cold_err_live_final = kova_cold_err_live_count();
+    out->heap_live_bytes_final = kova_rt_audit_live_bytes();
+    out->heap_live_handles_final = kova_rt_audit_live_handles();
 }
 
-int kovar_perf_counters_format_json(const kovar_perf_counters_t* snap, char* out, size_t cap) {
-#define KOVAR_PERF_JSON_UNSIGNED(name) "\"" #name "\":%" PRIu64 ","
-#define KOVAR_PERF_JSON_VALUE(name) snap->name,
-    return snprintf(out, cap, "{" KOVAR_PERF_TOTALS(KOVAR_PERF_JSON_UNSIGNED)
-                    KOVAR_PERF_PEAKS(KOVAR_PERF_JSON_UNSIGNED)
+int kova_perf_counters_format_json(const kova_perf_counters_t* snap, char* out, size_t cap) {
+#define KOVA_PERF_JSON_UNSIGNED(name) "\"" #name "\":%" PRIu64 ","
+#define KOVA_PERF_JSON_VALUE(name) snap->name,
+    return snprintf(out, cap, "{" KOVA_PERF_TOTALS(KOVA_PERF_JSON_UNSIGNED)
+                    KOVA_PERF_PEAKS(KOVA_PERF_JSON_UNSIGNED)
                     "\"cold_err_live_final\":%" PRId64 ",\"heap_live_bytes_final\":%" PRId64
                     ",\"heap_live_handles_final\":%" PRId64 "}",
-                    KOVAR_PERF_TOTALS(KOVAR_PERF_JSON_VALUE) KOVAR_PERF_PEAKS(KOVAR_PERF_JSON_VALUE)
+                    KOVA_PERF_TOTALS(KOVA_PERF_JSON_VALUE) KOVA_PERF_PEAKS(KOVA_PERF_JSON_VALUE)
                     snap->cold_err_live_final, snap->heap_live_bytes_final, snap->heap_live_handles_final);
-#undef KOVAR_PERF_JSON_VALUE
-#undef KOVAR_PERF_JSON_UNSIGNED
+#undef KOVA_PERF_JSON_VALUE
+#undef KOVA_PERF_JSON_UNSIGNED
 }
 
 #if !defined(__wasm__)
-#include "kovar/runtime/rt_debug.h"
+#include "kova/runtime/rt_debug.h"
 
 static const char* perf_pmu_reason;
 
 static bool perf_write_build_id(FILE* output) {
-    kovar_debug_image_record_t images[KOVAR_CRASH_MAX_IMAGES];
-    const size_t count = kovar_debug_snapshot_images(images, KOVAR_CRASH_MAX_IMAGES);
+    kova_debug_image_record_t images[KOVA_CRASH_MAX_IMAGES];
+    const size_t count = kova_debug_snapshot_images(images, KOVA_CRASH_MAX_IMAGES);
     for (size_t i = 0; i < count; ++i) {
         const char* id = images[i].build_id;
-        if ((images[i].flags & KOVAR_DEBUG_IMAGE_MAIN) && *id &&
+        if ((images[i].flags & KOVA_DEBUG_IMAGE_MAIN) && *id &&
             id[strspn(id, "0123456789abcdefABCDEF")] == '\0') {
             return fprintf(output, ",\"build_id\":\"%s\"", id) >= 0;
         }
@@ -137,21 +137,21 @@ static bool perf_pmu_stop(uint64_t* instructions) {
 #endif
 #endif
 
-int kovar_perf_counters_dump_env(void) {
+int kova_perf_counters_dump_env(void) {
 #if defined(__wasm__)
     return 0;
 #else
-    const char* path = getenv("KOVAR_BENCH_COUNTERS_OUT");
+    const char* path = getenv("KOVA_BENCH_COUNTERS_OUT");
     if (!path || !*path) return 0;
 
-    kovar_perf_counters_t snap;
+    kova_perf_counters_t snap;
     char json[1024];
 #if defined(__linux__)
     uint64_t instructions;
     const bool measured = perf_pmu_stop(&instructions);
 #endif
-    kovar_perf_counters_snapshot(&snap);
-    const int length = kovar_perf_counters_format_json(&snap, json, sizeof(json));
+    kova_perf_counters_snapshot(&snap);
+    const int length = kova_perf_counters_format_json(&snap, json, sizeof(json));
     if (length < 0 || (size_t)length >= sizeof(json)) return -1;
 
     FILE* output = fopen(path, "w");
@@ -173,15 +173,15 @@ int kovar_perf_counters_dump_env(void) {
 }
 
 #if !defined(__wasm__)
-static void perf_dump_at_exit(void) { (void)kovar_perf_counters_dump_env(); }
+static void perf_dump_at_exit(void) { (void)kova_perf_counters_dump_env(); }
 
-void kovar_perf_counters_start_from_env(void) {
+void kova_perf_counters_start_from_env(void) {
     static bool started;
-    const char* path = getenv("KOVAR_BENCH_COUNTERS_OUT");
+    const char* path = getenv("KOVA_BENCH_COUNTERS_OUT");
     if (started || !path || !*path || atexit(perf_dump_at_exit) != 0) return;
     started = true;
-    kovar_perf_counters_reset();
-    const char* pmu = getenv("KOVAR_BENCH_PMU");
+    kova_perf_counters_reset();
+    const char* pmu = getenv("KOVA_BENCH_PMU");
     if (pmu && strcmp(pmu, "1") == 0) {
 #if defined(__linux__)
         perf_pmu_start();
@@ -193,25 +193,25 @@ void kovar_perf_counters_start_from_env(void) {
 #endif
 #endif
 
-KOVAR_WASM_ABI kovar_chunk_hdr_t* kovar_chunk_from_ptr(const void* ptr) {
-    return (kovar_chunk_hdr_t*)((uintptr_t)ptr & KOVAR_CHUNK_MASK);
+KOVA_WASM_ABI kova_chunk_hdr_t* kova_chunk_from_ptr(const void* ptr) {
+    return (kova_chunk_hdr_t*)((uintptr_t)ptr & KOVA_CHUNK_MASK);
 }
 
-#if defined(KOVAR_WASM_LEAN_MEM)
+#if defined(KOVA_WASM_LEAN_MEM)
 typedef struct {
-    kovar_chunk_mgr_t public;
-    kovar_chunk_hdr_t* current;
-    kovar_chunk_mgr_stats_t stats;
+    kova_chunk_mgr_t public;
+    kova_chunk_hdr_t* current;
+    kova_chunk_mgr_stats_t stats;
     uint32_t island_flags;
     size_t refs;
 } arena_mgr_t;
 
 static uint64_t next_generation = 1;
 
-static kovar_chunk_hdr_t* arena_add_chunk(arena_mgr_t* mgr, size_t pages) {
-    kovar_chunk_hdr_t* chunk = kovar_wasm_acquire_pages(pages);
+static kova_chunk_hdr_t* arena_add_chunk(arena_mgr_t* mgr, size_t pages) {
+    kova_chunk_hdr_t* chunk = kova_wasm_acquire_pages(pages);
     if (!chunk) return NULL;
-    *chunk = (kovar_chunk_hdr_t){
+    *chunk = (kova_chunk_hdr_t){
         .mgr_id = mgr->public.mgr_id,
         .generation = mgr->public.generation,
         .used_bytes = ARENA_START,
@@ -223,13 +223,13 @@ static kovar_chunk_hdr_t* arena_add_chunk(arena_mgr_t* mgr, size_t pages) {
     return chunk;
 }
 
-KOVAR_WASM_ABI kovar_chunk_mgr_t* kovar_chunk_mgr_create(int64_t budget_bytes) {
+KOVA_WASM_ABI kova_chunk_mgr_t* kova_chunk_mgr_create(int64_t budget_bytes) {
     arena_mgr_t* mgr = calloc(1, sizeof(*mgr));
     if (!mgr) return NULL;
     uint64_t id = next_generation++;
-    mgr->public = (kovar_chunk_mgr_t){
+    mgr->public = (kova_chunk_mgr_t){
         .mgr_id = id, .generation = id,
-        .budget_bytes = budget_bytes > 0 ? budget_bytes : (int64_t)KOVAR_CHUNK_SIZE,
+        .budget_bytes = budget_bytes > 0 ? budget_bytes : (int64_t)KOVA_CHUNK_SIZE,
     };
     mgr->current = arena_add_chunk(mgr, 1);
     if (!mgr->current) {
@@ -245,46 +245,46 @@ static void arena_drop_ref(arena_mgr_t* mgr) {
     if (--mgr->refs == 0) free(mgr);
 }
 
-KOVAR_WASM_ABI void kovar_chunk_mgr_destroy(kovar_chunk_mgr_t* public) {
+KOVA_WASM_ABI void kova_chunk_mgr_destroy(kova_chunk_mgr_t* public) {
     if (!public) return;
     arena_mgr_t* mgr = (arena_mgr_t*)public;
     while (public->chunk) {
-        kovar_chunk_hdr_t* chunk = public->chunk;
+        kova_chunk_hdr_t* chunk = public->chunk;
         public->chunk = chunk->next;
         if (chunk->origin) arena_drop_ref((arena_mgr_t*)chunk->origin);
-        kovar_wasm_release_pages(chunk, chunk->pages);
+        kova_wasm_release_pages(chunk, chunk->pages);
     }
     mgr->current = NULL;
-    mgr->stats = (kovar_chunk_mgr_stats_t){0};
+    mgr->stats = (kova_chunk_mgr_stats_t){0};
 }
 
-KOVAR_WASM_ABI void kovar_chunk_mgr_dispose(kovar_chunk_mgr_t* mgr) {
+KOVA_WASM_ABI void kova_chunk_mgr_dispose(kova_chunk_mgr_t* mgr) {
     if (!mgr) return;
-    kovar_chunk_mgr_destroy(mgr);
+    kova_chunk_mgr_destroy(mgr);
     arena_drop_ref((arena_mgr_t*)mgr);
 }
 
-KOVAR_WASM_ABI kovar_chunk_mgr_stats_t kovar_chunk_mgr_stats(const kovar_chunk_mgr_t* mgr) {
-    return mgr ? ((const arena_mgr_t*)mgr)->stats : (kovar_chunk_mgr_stats_t){0};
+KOVA_WASM_ABI kova_chunk_mgr_stats_t kova_chunk_mgr_stats(const kova_chunk_mgr_t* mgr) {
+    return mgr ? ((const arena_mgr_t*)mgr)->stats : (kova_chunk_mgr_stats_t){0};
 }
 
-static kovar_managed_ref_t alloc_from_arena(kovar_chunk_mgr_t* public, size_t size, size_t alignment) {
-    const kovar_managed_ref_t empty = {NULL, 0};
-    if (!public || size > SIZE_MAX - KOVAR_CHUNK_SIZE - ARENA_START) return empty;
+static kova_managed_ref_t alloc_from_arena(kova_chunk_mgr_t* public, size_t size, size_t alignment) {
+    const kova_managed_ref_t empty = {NULL, 0};
+    if (!public || size > SIZE_MAX - KOVA_CHUNK_SIZE - ARENA_START) return empty;
 #if SIZE_MAX > INT64_MAX
-    if (size > INT64_MAX - KOVAR_CHUNK_SIZE) return empty;
+    if (size > INT64_MAX - KOVA_CHUNK_SIZE) return empty;
 #endif
     arena_mgr_t* mgr = (arena_mgr_t*)public;
-    kovar_chunk_hdr_t* chunk = mgr->current;
-    if (!chunk || (mgr->island_flags & KOVAR_CHUNK_FROZEN)) return empty;
+    kova_chunk_hdr_t* chunk = mgr->current;
+    if (!chunk || (mgr->island_flags & KOVA_CHUNK_FROZEN)) return empty;
     size_t start = ALIGN_TO((size_t)chunk->used_bytes, alignment);
     size_t aligned = ALIGN_TO(size ? size : 1, alignment);
     bool oversized = size > ARENA_LARGE_THRESHOLD;
-    bool grow = oversized || start + aligned > KOVAR_CHUNK_SIZE;
+    bool grow = oversized || start + aligned > KOVA_CHUNK_SIZE;
     int64_t charge = (int64_t)(aligned + (grow ? ARENA_START : start - (size_t)chunk->used_bytes));
     if (charge > public->budget_bytes - mgr->stats.used_bytes) return empty;
     if (grow) {
-        size_t pages = ALIGN_TO(aligned + ARENA_START, KOVAR_CHUNK_SIZE) / KOVAR_CHUNK_SIZE;
+        size_t pages = ALIGN_TO(aligned + ARENA_START, KOVA_CHUNK_SIZE) / KOVA_CHUNK_SIZE;
         chunk = arena_add_chunk(mgr, pages);
         if (!chunk) return empty;
         if (!oversized) mgr->current = chunk;
@@ -294,26 +294,26 @@ static kovar_managed_ref_t alloc_from_arena(kovar_chunk_mgr_t* public, size_t si
     ++chunk->live_objects;
     mgr->stats.used_bytes += charge;
     ++mgr->stats.live_objects;
-    return (kovar_managed_ref_t){(uint8_t*)chunk + start, chunk->generation};
+    return (kova_managed_ref_t){(uint8_t*)chunk + start, chunk->generation};
 }
 
-bool kovar_mem_arena_owns(const kovar_chunk_mgr_t* mgr, const void* ptr) {
-    for (const kovar_chunk_hdr_t* chunk = mgr->chunk; chunk; chunk = chunk->next) {
-        if (kovar_mem_arena_contains(chunk, ptr)) return true;
+bool kova_mem_arena_owns(const kova_chunk_mgr_t* mgr, const void* ptr) {
+    for (const kova_chunk_hdr_t* chunk = mgr->chunk; chunk; chunk = chunk->next) {
+        if (kova_mem_arena_contains(chunk, ptr)) return true;
     }
     return false;
 }
 
-void kovar_mem_arena_freeze(kovar_chunk_mgr_t* mgr) {
-    ((arena_mgr_t*)mgr)->island_flags = KOVAR_CHUNK_FROZEN;
+void kova_mem_arena_freeze(kova_chunk_mgr_t* mgr) {
+    ((arena_mgr_t*)mgr)->island_flags = KOVA_CHUNK_FROZEN;
 }
 
-void kovar_mem_arena_adopt(kovar_chunk_mgr_t* parent, kovar_chunk_mgr_t* child) {
+void kova_mem_arena_adopt(kova_chunk_mgr_t* parent, kova_chunk_mgr_t* child) {
     arena_mgr_t* dst = (arena_mgr_t*)parent;
     arena_mgr_t* src = (arena_mgr_t*)child;
-    kovar_chunk_hdr_t** link = &child->chunk;
+    kova_chunk_hdr_t** link = &child->chunk;
     for (; *link; link = &(*link)->next) {
-        kovar_chunk_hdr_t* chunk = *link;
+        kova_chunk_hdr_t* chunk = *link;
         chunk->mgr_id = parent->mgr_id;
         chunk->island_flags = &dst->island_flags;
         /* Existing German values still carry their original arena pointer. */
@@ -328,28 +328,28 @@ void kovar_mem_arena_adopt(kovar_chunk_mgr_t* parent, kovar_chunk_mgr_t* child) 
     dst->stats.used_bytes += src->stats.used_bytes;
     dst->stats.live_objects += src->stats.live_objects;
     child->chunk = NULL;
-    kovar_chunk_mgr_dispose(child);
+    kova_chunk_mgr_dispose(child);
 }
 #else
 #if defined(__wasm__)
-#define KOVAR_THREAD_LOCAL KOVAR_WASM_TLS
+#define KOVA_THREAD_LOCAL KOVA_WASM_TLS
 #elif defined(_WIN32)
 #include <malloc.h>
 #else
 #include <sys/mman.h>
 #endif
 
-static void* kovar_aligned_alloc(size_t alignment, size_t size) {
+static void* kova_aligned_alloc(size_t alignment, size_t size) {
 #if defined(_WIN32)
     return _aligned_malloc(size, alignment);
 #elif defined(__wasm__)
-    return kovar_wasm_aligned_alloc(alignment, size);
+    return kova_wasm_aligned_alloc(alignment, size);
 #else
     return aligned_alloc(alignment, size);
 #endif
 }
 
-static void kovar_aligned_free(void* ptr) {
+static void kova_aligned_free(void* ptr) {
 #if defined(_WIN32)
     _aligned_free(ptr);
 #else
@@ -359,22 +359,22 @@ static void kovar_aligned_free(void* ptr) {
 
 #define CHUNK_BUCKETS 1024
 static chunk_record_t* chunk_index[CHUNK_BUCKETS];
-kovar_chunk_pool_t kovar_mem_global_chunks;
-chunk_chain_t kovar_mem_cached_arena_chunks;
+kova_chunk_pool_t kova_mem_global_chunks;
+chunk_chain_t kova_mem_cached_arena_chunks;
 
-static KOVAR_RT_ATOMIC(int) sanitize_mem;
+static KOVA_RT_ATOMIC(int) sanitize_mem;
 
-void kovar_mem_set_sanitize(bool enabled) {
-    kovar_rt_atomic_store(&sanitize_mem, enabled ? 2 : 1, memory_order_relaxed);
+void kova_mem_set_sanitize(bool enabled) {
+    kova_rt_atomic_store(&sanitize_mem, enabled ? 2 : 1, memory_order_relaxed);
 }
 
-bool kovar_mem_sanitize_enabled(void) {
-    int state = kovar_rt_atomic_load(&sanitize_mem, memory_order_relaxed);
+bool kova_mem_sanitize_enabled(void) {
+    int state = kova_rt_atomic_load(&sanitize_mem, memory_order_relaxed);
 #if !defined(__wasm__)
     if (!state) {
-        const char* value = getenv("KOVAR_SANITIZE_MEM");
+        const char* value = getenv("KOVA_SANITIZE_MEM");
         int initial = value && *value && strcmp(value, "0") != 0 ? 2 : 1;
-        if (kovar_rt_atomic_cas(&sanitize_mem, &state, initial,
+        if (kova_rt_atomic_cas(&sanitize_mem, &state, initial,
                                                     memory_order_relaxed, memory_order_relaxed)) {
             state = initial;
         }
@@ -383,90 +383,90 @@ bool kovar_mem_sanitize_enabled(void) {
     return state == 2;
 }
 
-#if !defined(KOVAR_WASM_MINIMAL) && !defined(__wasm__)
-static KOVAR_RT_ATOMIC(int) sanitize_quarantine;
-static bool kovar_mem_quarantine_enabled(void) {
-    int state = kovar_rt_atomic_load(&sanitize_quarantine, memory_order_relaxed);
+#if !defined(KOVA_WASM_MINIMAL) && !defined(__wasm__)
+static KOVA_RT_ATOMIC(int) sanitize_quarantine;
+static bool kova_mem_quarantine_enabled(void) {
+    int state = kova_rt_atomic_load(&sanitize_quarantine, memory_order_relaxed);
     if (!state) {
-        const char* value = getenv("KOVAR_SANITIZE_QUARANTINE");
+        const char* value = getenv("KOVA_SANITIZE_QUARANTINE");
         state = value && strcmp(value, "1") == 0 ? 2 : 1;
-        kovar_rt_atomic_store(&sanitize_quarantine, state, memory_order_relaxed);
+        kova_rt_atomic_store(&sanitize_quarantine, state, memory_order_relaxed);
     }
     return state == 2;
 }
 
-#define KOVAR_CHUNK_QUARANTINE_CAP 8u
-static void* quarantined_chunks[KOVAR_CHUNK_QUARANTINE_CAP];
+#define KOVA_CHUNK_QUARANTINE_CAP 8u
+static void* quarantined_chunks[KOVA_CHUNK_QUARANTINE_CAP];
 static unsigned quarantine_next;
 
 static bool protect_quarantined_chunk(void* base, bool protect) {
 #if defined(_WIN32)
     DWORD old;
-    return VirtualProtect(base, KOVAR_CHUNK_SIZE, protect ? PAGE_NOACCESS : PAGE_READWRITE, &old) != 0;
+    return VirtualProtect(base, KOVA_CHUNK_SIZE, protect ? PAGE_NOACCESS : PAGE_READWRITE, &old) != 0;
 #else
-    return mprotect(base, KOVAR_CHUNK_SIZE, protect ? PROT_NONE : PROT_READ | PROT_WRITE) == 0;
+    return mprotect(base, KOVA_CHUNK_SIZE, protect ? PROT_NONE : PROT_READ | PROT_WRITE) == 0;
 #endif
 }
 
 /* Called under chunk_gate. Remove metadata before protecting the old payload. */
 static void quarantine_chunk(chunk_record_t* entry) {
     void* base = entry->base;
-    kovar_mem_detach_chunk(entry);
+    kova_mem_detach_chunk(entry);
     if (!protect_quarantined_chunk(base, true)) {
-        kovar_aligned_free(base);
+        kova_aligned_free(base);
         return;
     }
     void* evicted = quarantined_chunks[quarantine_next];
     if (evicted) {
         if (!protect_quarantined_chunk(evicted, false)) abort();
-        kovar_aligned_free(evicted);
+        kova_aligned_free(evicted);
     }
     quarantined_chunks[quarantine_next] = base;
-    quarantine_next = (quarantine_next + 1) % KOVAR_CHUNK_QUARANTINE_CAP;
+    quarantine_next = (quarantine_next + 1) % KOVA_CHUNK_QUARANTINE_CAP;
 }
 #endif
 
-static KOVAR_RT_ATOMIC(uint64_t) next_generation = 1;
+static KOVA_RT_ATOMIC(uint64_t) next_generation = 1;
 
-uint64_t kovar_mem_next_id(void) {
-    return kovar_rt_atomic_add(&next_generation, 1, memory_order_relaxed);
+uint64_t kova_mem_next_id(void) {
+    return kova_rt_atomic_add(&next_generation, 1, memory_order_relaxed);
 }
 
-static KOVAR_RT_ATOMIC(uint64_t) next_owner_id = 1;
-static KOVAR_THREAD_LOCAL uint64_t owner_id;
+static KOVA_RT_ATOMIC(uint64_t) next_owner_id = 1;
+static KOVA_THREAD_LOCAL uint64_t owner_id;
 #if !defined(_WIN32) && (!defined(__wasm__) || !defined(__wasm_atomics__))
-static KOVAR_THREAD_LOCAL arena_cache_t* local_cache;
+static KOVA_THREAD_LOCAL arena_cache_t* local_cache;
 #endif
-arena_cache_t* kovar_mem_arena_caches;
+arena_cache_t* kova_mem_arena_caches;
 
 /* The gate protects the address index, pools, and shared reference counts.
  * Live arena metadata requires exclusive admission through the lease state.
  * Borrow guards hold no gate while client code uses the object. */
 #if defined(__wasm__)
-static kovar_wasm_lock_t chunk_gate;
-void kovar_mem_lock_chunks(void) { kovar_wasm_lock(&chunk_gate); }
-void kovar_mem_unlock_chunks(void) { kovar_wasm_unlock(&chunk_gate); }
+static kova_wasm_lock_t chunk_gate;
+void kova_mem_lock_chunks(void) { kova_wasm_lock(&chunk_gate); }
+void kova_mem_unlock_chunks(void) { kova_wasm_unlock(&chunk_gate); }
 #else
 #if defined(_WIN32)
-static kovar_os_mutex_t chunk_gate;
+static kova_os_mutex_t chunk_gate;
 static INIT_ONCE chunk_once = INIT_ONCE_STATIC_INIT;
 
 static BOOL CALLBACK chunk_gate_init(PINIT_ONCE once, PVOID arg, PVOID* context) {
     (void)once; (void)arg; (void)context;
-    return kovar_os_mutex_init(&chunk_gate);
+    return kova_os_mutex_init(&chunk_gate);
 }
 
-void kovar_mem_lock_chunks(void) {
+void kova_mem_lock_chunks(void) {
     if (!InitOnceExecuteOnce(&chunk_once, chunk_gate_init, NULL, NULL)) abort();
-    kovar_os_mutex_lock(&chunk_gate);
+    kova_os_mutex_lock(&chunk_gate);
 }
 #else
-static kovar_os_mutex_t chunk_gate = PTHREAD_MUTEX_INITIALIZER;
+static kova_os_mutex_t chunk_gate = PTHREAD_MUTEX_INITIALIZER;
 
-void kovar_mem_lock_chunks(void) { kovar_os_mutex_lock(&chunk_gate); }
+void kova_mem_lock_chunks(void) { kova_os_mutex_lock(&chunk_gate); }
 #endif
 
-void kovar_mem_unlock_chunks(void) { kovar_os_mutex_unlock(&chunk_gate); }
+void kova_mem_unlock_chunks(void) { kova_os_mutex_unlock(&chunk_gate); }
 #endif
 
 static void chain_append(chunk_chain_t* chain, chunk_record_t* entry) {
@@ -487,7 +487,7 @@ static void chain_remove(chunk_chain_t* chain, chunk_record_t* entry) {
     --chain->count;
 }
 
-void kovar_mem_chain_splice(chunk_chain_t* dst, chunk_chain_t* src) {
+void kova_mem_chain_splice(chunk_chain_t* dst, chunk_chain_t* src) {
     if (!src->first) return;
     src->first->arena_prev = dst->last;
     if (dst->last) dst->last->arena_next = src->first;
@@ -497,36 +497,36 @@ void kovar_mem_chain_splice(chunk_chain_t* dst, chunk_chain_t* src) {
     *src = (chunk_chain_t){0};
 }
 
-void kovar_mem_release_arena_lease(arena_lease_t* lease) {
+void kova_mem_release_arena_lease(arena_lease_t* lease) {
     if (--lease->refs == 0) free((char*)lease - offsetof(arena_mgr_t, lease));
 }
 
 static void detach_arena(chunk_record_t* entry) {
     if (!entry->arena) return;
-    kovar_rt_atomic_store(&entry->binding, 0, memory_order_relaxed);
+    kova_rt_atomic_store(&entry->binding, 0, memory_order_relaxed);
     if (entry->origin) {
-        kovar_mem_release_arena_lease(entry->origin);
+        kova_mem_release_arena_lease(entry->origin);
         entry->origin = NULL;
     }
-    ((kovar_chunk_hdr_t*)entry->base)->island_flags = NULL;
-    kovar_mem_release_arena_lease(entry->arena);
+    ((kova_chunk_hdr_t*)entry->base)->island_flags = NULL;
+    kova_mem_release_arena_lease(entry->arena);
     entry->arena = NULL;
 }
 
 static size_t chunk_bucket(const void* base) {
-    return ((uintptr_t)base / KOVAR_CHUNK_SIZE) % CHUNK_BUCKETS;
+    return ((uintptr_t)base / KOVA_CHUNK_SIZE) % CHUNK_BUCKETS;
 }
 
-chunk_record_t* kovar_mem_find_chunk(const void* base) {
+chunk_record_t* kova_mem_find_chunk(const void* base) {
     for (chunk_record_t* entry = chunk_index[chunk_bucket(base)]; entry; entry = entry->hash_next) {
         if (entry->base == base) return entry;
     }
     return NULL;
 }
 
-void kovar_mem_detach_chunk(chunk_record_t* entry) {
-#if !defined(KOVAR_WASM_MINIMAL)
-    kovar_alloc_track_domain_release(entry->base, KOVAR_ALLOC_TRACK_CHUNK);
+void kova_mem_detach_chunk(chunk_record_t* entry) {
+#if !defined(KOVA_WASM_MINIMAL)
+    kova_alloc_track_domain_release(entry->base, KOVA_ALLOC_TRACK_CHUNK);
 #endif
     *entry->hash_link = entry->hash_next;
     if (entry->hash_next) entry->hash_next->hash_link = entry->hash_link;
@@ -537,27 +537,27 @@ void kovar_mem_detach_chunk(chunk_record_t* entry) {
     free(entry);
 }
 
-void kovar_mem_delete_chunk(chunk_record_t* entry) {
+void kova_mem_delete_chunk(chunk_record_t* entry) {
     void* base = entry->base;
 #if defined(__wasm__)
     size_t pages = entry->pages;
-    kovar_mem_detach_chunk(entry);
-    kovar_wasm_release_pages(base, pages);
+    kova_mem_detach_chunk(entry);
+    kova_wasm_release_pages(base, pages);
 #else
-    kovar_mem_detach_chunk(entry);
-    kovar_aligned_free(base);
+    kova_mem_detach_chunk(entry);
+    kova_aligned_free(base);
 #endif
 }
 
-static chunk_record_t* allocate_chunk(kovar_chunk_pool_t* pool, size_t size) {
+static chunk_record_t* allocate_chunk(kova_chunk_pool_t* pool, size_t size) {
     chunk_record_t* entry = calloc(1, sizeof(*entry));
     if (!entry) return NULL;
-    kovar_rt_atomic_init(&entry->binding, 0);
+    kova_rt_atomic_init(&entry->binding, 0);
 #if defined(__wasm__)
-    entry->pages = size / KOVAR_CHUNK_SIZE;
-    entry->base = kovar_wasm_acquire_pages(entry->pages);
+    entry->pages = size / KOVA_CHUNK_SIZE;
+    entry->base = kova_wasm_acquire_pages(entry->pages);
 #else
-    entry->base = kovar_aligned_alloc(KOVAR_CHUNK_SIZE, size);
+    entry->base = kova_aligned_alloc(KOVA_CHUNK_SIZE, size);
 #endif
     if (!entry->base) {
         free(entry);
@@ -576,11 +576,11 @@ static chunk_record_t* allocate_chunk(kovar_chunk_pool_t* pool, size_t size) {
     return entry;
 }
 
-void kovar_mem_delete_first_chunk(chunk_chain_t* chain) {
+void kova_mem_delete_first_chunk(chunk_chain_t* chain) {
     chunk_record_t* entry = chain->first;
     if (entry) {
         chain_remove(chain, entry);
-        kovar_mem_delete_chunk(entry);
+        kova_mem_delete_chunk(entry);
     }
 }
 
@@ -589,9 +589,9 @@ static bool advise_chunk_reclaim(void* base) {
     (void)base;
     return false;
 #elif defined(MADV_FREE)
-    return madvise(base, KOVAR_CHUNK_SIZE, MADV_FREE) == 0;
+    return madvise(base, KOVA_CHUNK_SIZE, MADV_FREE) == 0;
 #elif defined(MADV_DONTNEED)
-    return madvise(base, KOVAR_CHUNK_SIZE, MADV_DONTNEED) == 0;
+    return madvise(base, KOVA_CHUNK_SIZE, MADV_DONTNEED) == 0;
 #else
     (void)base;
     return false;
@@ -599,14 +599,14 @@ static bool advise_chunk_reclaim(void* base) {
 }
 
 static void reclaim_arena_cache_overflow(void) {
-    while (kovar_mem_cached_arena_chunks.count > KOVAR_CHUNK_POOL_CAP) {
-        kovar_mem_delete_first_chunk(&kovar_mem_cached_arena_chunks);
+    while (kova_mem_cached_arena_chunks.count > KOVA_CHUNK_POOL_CAP) {
+        kova_mem_delete_first_chunk(&kova_mem_cached_arena_chunks);
     }
 }
 
 #if defined(__wasm__)
 #if !defined(__wasm_atomics__)
-arena_cache_t* kovar_mem_current_cache(void) { return local_cache; }
+arena_cache_t* kova_mem_current_cache(void) { return local_cache; }
 static bool init_cache_key(void) { return true; }
 static bool set_cache(arena_cache_t* cache) {
     local_cache = cache;
@@ -614,7 +614,7 @@ static bool set_cache(arena_cache_t* cache) {
 }
 #else
 /* Without OS thread-exit hooks, use the shared pool for threaded WASM. */
-arena_cache_t* kovar_mem_current_cache(void) { return NULL; }
+arena_cache_t* kova_mem_current_cache(void) { return NULL; }
 static bool init_cache_key(void) { return false; }
 static bool set_cache(arena_cache_t* cache) { (void)cache; return false; }
 #endif
@@ -623,15 +623,15 @@ static void destroy_thread_cache(arena_cache_t* cache) {
 #if !defined(_WIN32)
     local_cache = NULL;
 #endif
-    kovar_mem_lock_chunks();
-    arena_cache_t** link = &kovar_mem_arena_caches;
+    kova_mem_lock_chunks();
+    arena_cache_t** link = &kova_mem_arena_caches;
     while (*link != cache) link = &(*link)->next;
     *link = cache->next;
-    unsigned count = kovar_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
-    kovar_mem_global_chunks.checked_out -= count;
-    kovar_mem_global_chunks.total_reused += kovar_rt_atomic_load(&cache->reused, memory_order_relaxed);
-    for (unsigned i = 0; i < count; ++i) kovar_mem_delete_chunk(cache->chunks[i]);
-    kovar_mem_unlock_chunks();
+    unsigned count = kova_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
+    kova_mem_global_chunks.checked_out -= count;
+    kova_mem_global_chunks.total_reused += kova_rt_atomic_load(&cache->reused, memory_order_relaxed);
+    for (unsigned i = 0; i < count; ++i) kova_mem_delete_chunk(cache->chunks[i]);
+    kova_mem_unlock_chunks();
     for (unsigned i = 0; i < cache->manager_count; ++i) free(cache->managers[i]);
     free(cache);
 }
@@ -657,7 +657,7 @@ static bool init_cache_key(void) {
     return InitOnceExecuteOnce(&cache_once, create_cache_key, NULL, NULL) != 0;
 }
 /* FLS keeps the cleanup callback attached to the fiber that owns this cache. */
-arena_cache_t* kovar_mem_current_cache(void) {
+arena_cache_t* kova_mem_current_cache(void) {
     return init_cache_key() ? FlsGetValue(cache_key) : NULL;
 }
 static bool set_cache(arena_cache_t* cache) { return FlsSetValue(cache_key, cache) != 0; }
@@ -673,7 +673,7 @@ static void create_cache_key(void) {
 static bool init_cache_key(void) {
     return pthread_once(&cache_once, create_cache_key) == 0 && cache_key_ready;
 }
-arena_cache_t* kovar_mem_current_cache(void) { return local_cache; }
+arena_cache_t* kova_mem_current_cache(void) { return local_cache; }
 static bool set_cache(arena_cache_t* cache) {
     if (pthread_setspecific(cache_key, cache) != 0) return false;
     local_cache = cache;
@@ -682,47 +682,47 @@ static bool set_cache(arena_cache_t* cache) {
 #endif
 
 static void drain_arena_cache(void) {
-    arena_cache_t* cache = kovar_mem_current_cache();
+    arena_cache_t* cache = kova_mem_current_cache();
     if (cache && set_cache(NULL)) destroy_thread_cache(cache);
-    kovar_mem_lock_chunks();
-    while (kovar_mem_cached_arena_chunks.first) kovar_mem_delete_first_chunk(&kovar_mem_cached_arena_chunks);
-    kovar_mem_unlock_chunks();
+    kova_mem_lock_chunks();
+    while (kova_mem_cached_arena_chunks.first) kova_mem_delete_first_chunk(&kova_mem_cached_arena_chunks);
+    kova_mem_unlock_chunks();
 }
 #endif
 
 static arena_cache_t* thread_cache(void) {
-    arena_cache_t* cache = kovar_mem_current_cache();
+    arena_cache_t* cache = kova_mem_current_cache();
     if (cache || !init_cache_key()) return cache;
     cache = calloc(1, sizeof(*cache));
     if (!cache) return NULL;
-    kovar_rt_atomic_init(&cache->chunk_count, 0);
-    kovar_rt_atomic_init(&cache->reused, 0);
+    kova_rt_atomic_init(&cache->chunk_count, 0);
+    kova_rt_atomic_init(&cache->reused, 0);
     if (!set_cache(cache)) { free(cache); return NULL; }
-    kovar_mem_lock_chunks();
-    cache->next = kovar_mem_arena_caches;
-    kovar_mem_arena_caches = cache;
-    kovar_mem_unlock_chunks();
+    kova_mem_lock_chunks();
+    cache->next = kova_mem_arena_caches;
+    kova_mem_arena_caches = cache;
+    kova_mem_unlock_chunks();
     return cache;
 }
 
 static chunk_record_t* take_cached_chunk(arena_cache_t* cache) {
     if (!cache) return NULL;
-    unsigned count = kovar_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
+    unsigned count = kova_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
     if (!count) return NULL;
-    kovar_rt_atomic_store(&cache->chunk_count, count - 1, memory_order_relaxed);
-    uint64_t reused = kovar_rt_atomic_load(&cache->reused, memory_order_relaxed);
-    kovar_rt_atomic_store(&cache->reused, reused + 1, memory_order_relaxed);
-#if !defined(KOVAR_WASM_MINIMAL)
-    kovar_perf_count(KOVAR_PERF_chunk_acquires, 1);
-    kovar_alloc_track_domain_record(cache->chunks[count - 1]->base, KOVAR_ALLOC_TRACK_CHUNK, KOVAR_CHUNK_SIZE);
+    kova_rt_atomic_store(&cache->chunk_count, count - 1, memory_order_relaxed);
+    uint64_t reused = kova_rt_atomic_load(&cache->reused, memory_order_relaxed);
+    kova_rt_atomic_store(&cache->reused, reused + 1, memory_order_relaxed);
+#if !defined(KOVA_WASM_MINIMAL)
+    kova_perf_count(KOVA_PERF_chunk_acquires, 1);
+    kova_alloc_track_domain_record(cache->chunks[count - 1]->base, KOVA_ALLOC_TRACK_CHUNK, KOVA_CHUNK_SIZE);
 #endif
     return cache->chunks[count - 1];
 }
 
 static uint64_t new_arena_id(arena_cache_t* cache) {
-    if (!cache) return kovar_mem_next_id();
+    if (!cache) return kova_mem_next_id();
     if (!cache->ids_left) {
-        cache->next_id = kovar_rt_atomic_add(&next_generation, ARENA_ID_BATCH,
+        cache->next_id = kova_rt_atomic_add(&next_generation, ARENA_ID_BATCH,
                                                    memory_order_relaxed);
         cache->ids_left = ARENA_ID_BATCH;
     }
@@ -730,57 +730,57 @@ static uint64_t new_arena_id(arena_cache_t* cache) {
     return cache->next_id++;
 }
 
-chunk_record_t* kovar_mem_acquire_chunk(kovar_chunk_pool_t* pool) {
+chunk_record_t* kova_mem_acquire_chunk(kova_chunk_pool_t* pool) {
     if (pool->closed) return NULL;
     chunk_record_t* entry;
-    if (pool == &kovar_mem_global_chunks && kovar_mem_cached_arena_chunks.first) {
-        entry = kovar_mem_cached_arena_chunks.last;
-        chain_remove(&kovar_mem_cached_arena_chunks, entry);
+    if (pool == &kova_mem_global_chunks && kova_mem_cached_arena_chunks.first) {
+        entry = kova_mem_cached_arena_chunks.last;
+        chain_remove(&kova_mem_cached_arena_chunks, entry);
         detach_arena(entry);
         ++pool->total_reused;
     } else if (pool->free_count) {
-        entry = kovar_mem_find_chunk(pool->free_chunks[--pool->free_count]);
+        entry = kova_mem_find_chunk(pool->free_chunks[--pool->free_count]);
         pool->free_chunks[pool->free_count] = NULL;
         ++pool->total_reused;
     } else {
-        entry = allocate_chunk(pool, KOVAR_CHUNK_SIZE);
+        entry = allocate_chunk(pool, KOVA_CHUNK_SIZE);
         if (!entry) return NULL;
         ++pool->total_allocated;
     }
     entry->kind = CHUNK_RAW;
     entry->state = CHUNK_LEASED;
     ++pool->checked_out;
-#if !defined(KOVAR_WASM_MINIMAL)
-    kovar_perf_count(KOVAR_PERF_chunk_acquires, 1);
-    kovar_alloc_track_domain_record(entry->base, KOVAR_ALLOC_TRACK_CHUNK, KOVAR_CHUNK_SIZE);
+#if !defined(KOVA_WASM_MINIMAL)
+    kova_perf_count(KOVA_PERF_chunk_acquires, 1);
+    kova_alloc_track_domain_record(entry->base, KOVA_ALLOC_TRACK_CHUNK, KOVA_CHUNK_SIZE);
 #endif
     return entry;
 }
 
-void kovar_mem_release_chunk(chunk_record_t* entry, bool advise_reclaim) {
-#if !defined(KOVAR_WASM_MINIMAL)
-    kovar_alloc_track_domain_release(entry->base, KOVAR_ALLOC_TRACK_CHUNK);
+void kova_mem_release_chunk(chunk_record_t* entry, bool advise_reclaim) {
+#if !defined(KOVA_WASM_MINIMAL)
+    kova_alloc_track_domain_release(entry->base, KOVA_ALLOC_TRACK_CHUNK);
 #endif
-    kovar_chunk_pool_t* pool = entry->pool;
+    kova_chunk_pool_t* pool = entry->pool;
     --pool->checked_out;
     if (entry->state == CHUNK_FROZEN) {
         entry->state = CHUNK_FROZEN_RETURNED;
         return;
     }
-    if (kovar_mem_sanitize_enabled()) {
-        memset(entry->base, KOVAR_MEM_POISON_BYTE, KOVAR_CHUNK_SIZE);
-#if !defined(KOVAR_WASM_MINIMAL) && !defined(__wasm__)
-        if (kovar_mem_quarantine_enabled()) {
+    if (kova_mem_sanitize_enabled()) {
+        memset(entry->base, KOVA_MEM_POISON_BYTE, KOVA_CHUNK_SIZE);
+#if !defined(KOVA_WASM_MINIMAL) && !defined(__wasm__)
+        if (kova_mem_quarantine_enabled()) {
             quarantine_chunk(entry);
             return;
         }
 #endif
     }
-    if (pool->closed || pool->free_count == KOVAR_CHUNK_POOL_CAP) {
-        kovar_mem_delete_chunk(entry);
+    if (pool->closed || pool->free_count == KOVA_CHUNK_POOL_CAP) {
+        kova_mem_delete_chunk(entry);
         return;
     }
-    if ((advise_reclaim || pool->free_count >= KOVAR_CHUNK_POOL_RECLAIM_WATERMARK) &&
+    if ((advise_reclaim || pool->free_count >= KOVA_CHUNK_POOL_RECLAIM_WATERMARK) &&
         advise_chunk_reclaim(entry->base)) ++pool->lazy_reclaims;
     entry->kind = CHUNK_RAW;
     entry->slab = NULL;
@@ -788,7 +788,7 @@ void kovar_mem_release_chunk(chunk_record_t* entry, bool advise_reclaim) {
     pool->free_chunks[pool->free_count++] = entry->base;
 }
 
-bool kovar_mem_is_arena_chunk(const chunk_record_t* entry) {
+bool kova_mem_is_arena_chunk(const chunk_record_t* entry) {
     return entry->kind == CHUNK_ARENA || entry->kind == CHUNK_ARENA_LARGE;
 }
 
@@ -797,43 +797,43 @@ static chunk_chain_t* arena_chain(chunk_record_t* entry) {
 }
 
 /* A caller holding admission must release it before taking chunk_gate. */
-enum arena_state kovar_mem_admit_arena(arena_lease_t* lease) {
-    int state = kovar_rt_atomic_load(&lease->state, memory_order_acquire);
+enum arena_state kova_mem_admit_arena(arena_lease_t* lease) {
+    int state = kova_rt_atomic_load(&lease->state, memory_order_acquire);
     for (;;) {
         if (state == ARENA_PRIVATE_BUSY || state == ARENA_SHARED_BUSY) {
-            state = kovar_rt_atomic_load(&lease->state, memory_order_acquire);
+            state = kova_rt_atomic_load(&lease->state, memory_order_acquire);
             continue;
         }
         int busy;
         if (state == ARENA_PRIVATE) busy = ARENA_PRIVATE_BUSY;
         else if (state == ARENA_SHARED) busy = ARENA_SHARED_BUSY;
         else return state;
-        if (kovar_rt_atomic_cas(&lease->state, &state, busy,
+        if (kova_rt_atomic_cas(&lease->state, &state, busy,
                                                     memory_order_acquire, memory_order_acquire)) {
             return busy;
         }
     }
 }
 
-void kovar_mem_publish_arena(arena_lease_t* lease, enum arena_state state) {
-    kovar_rt_atomic_store(&lease->state, state, memory_order_release);
+void kova_mem_publish_arena(arena_lease_t* lease, enum arena_state state) {
+    kova_rt_atomic_store(&lease->state, state, memory_order_release);
 }
 
-void kovar_mem_leave_arena(arena_lease_t* lease, enum arena_state state) {
-    if (state == ARENA_PRIVATE_BUSY) kovar_mem_publish_arena(lease, ARENA_PRIVATE);
-    if (state == ARENA_SHARED_BUSY) kovar_mem_publish_arena(lease, ARENA_SHARED);
+void kova_mem_leave_arena(arena_lease_t* lease, enum arena_state state) {
+    if (state == ARENA_PRIVATE_BUSY) kova_mem_publish_arena(lease, ARENA_PRIVATE);
+    if (state == ARENA_SHARED_BUSY) kova_mem_publish_arena(lease, ARENA_SHARED);
 }
 
 /* Chunks are indexed before binding. Exclusive admission publishes the
  * transition and gives each indexed chunk one lease reference. */
 static enum arena_state share_arena(arena_lease_t* lease) {
     lease->refs += lease->available.count + lease->oversized.count;
-    kovar_mem_publish_arena(lease, ARENA_SHARED_BUSY);
+    kova_mem_publish_arena(lease, ARENA_SHARED_BUSY);
     return ARENA_SHARED_BUSY;
 }
 
 static enum arena_state admit_manager(arena_mgr_t* mgr) {
-    enum arena_state state = kovar_mem_admit_arena(&mgr->lease);
+    enum arena_state state = kova_mem_admit_arena(&mgr->lease);
     if (state == ARENA_PRIVATE_BUSY && mgr->owner_id != owner_id) return share_arena(&mgr->lease);
     return state;
 }
@@ -841,14 +841,14 @@ static enum arena_state admit_manager(arena_mgr_t* mgr) {
 static chunk_record_t* acquire_arena_chunk(enum chunk_kind kind, size_t size) {
     chunk_record_t* entry;
     if (kind == CHUNK_ARENA) {
-        entry = kovar_mem_acquire_chunk(&kovar_mem_global_chunks);
+        entry = kova_mem_acquire_chunk(&kova_mem_global_chunks);
     } else {
-        entry = allocate_chunk(&kovar_mem_global_chunks, size);
+        entry = allocate_chunk(&kova_mem_global_chunks, size);
         if (entry) {
-            ++kovar_mem_global_chunks.checked_out;
-#if !defined(KOVAR_WASM_MINIMAL)
-            kovar_perf_count(KOVAR_PERF_chunk_acquires, 1);
-            kovar_alloc_track_domain_record(entry->base, KOVAR_ALLOC_TRACK_CHUNK, size);
+            ++kova_mem_global_chunks.checked_out;
+#if !defined(KOVA_WASM_MINIMAL)
+            kova_perf_count(KOVA_PERF_chunk_acquires, 1);
+            kova_alloc_track_domain_record(entry->base, KOVA_ALLOC_TRACK_CHUNK, size);
 #endif
         }
     }
@@ -857,7 +857,7 @@ static chunk_record_t* acquire_arena_chunk(enum chunk_kind kind, size_t size) {
 }
 
 static void bind_arena_chunk(arena_mgr_t* mgr, chunk_record_t* entry, bool shared) {
-    kovar_chunk_hdr_t* hdr = entry->base;
+    kova_chunk_hdr_t* hdr = entry->base;
     hdr->mgr_id = mgr->public.mgr_id;
     hdr->generation = mgr->public.generation;
     hdr->used_bytes = ARENA_START;
@@ -869,50 +869,50 @@ static void bind_arena_chunk(arena_mgr_t* mgr, chunk_record_t* entry, bool share
     entry->arena = &mgr->lease;
     chain_append(arena_chain(entry), entry);
     if (entry->kind == CHUNK_ARENA) mgr->current = entry;
-    kovar_rt_atomic_store(&entry->binding, ARENA_BOUND, memory_order_release);
+    kova_rt_atomic_store(&entry->binding, ARENA_BOUND, memory_order_release);
 }
 
-kovar_chunk_mgr_t* kovar_mem_create_chunk_mgr(int64_t budget_bytes, bool modal) {
+kova_chunk_mgr_t* kova_mem_create_chunk_mgr(int64_t budget_bytes, bool modal) {
     arena_cache_t* cache = thread_cache();
     arena_mgr_t* mgr;
     if (cache && cache->manager_count) {
         mgr = cache->managers[--cache->manager_count];
-        kovar_mem_publish_arena(&mgr->lease, ARENA_PRIVATE_BUSY);
+        kova_mem_publish_arena(&mgr->lease, ARENA_PRIVATE_BUSY);
     } else {
         mgr = malloc(sizeof(*mgr));
         if (!mgr) return NULL;
-        kovar_rt_atomic_init(&mgr->lease.state, ARENA_PRIVATE_BUSY);
+        kova_rt_atomic_init(&mgr->lease.state, ARENA_PRIVATE_BUSY);
     }
     chunk_record_t* entry = take_cached_chunk(cache);
     if (!entry) {
-        kovar_mem_lock_chunks();
-        entry = acquire_arena_chunk(CHUNK_ARENA, KOVAR_CHUNK_SIZE);
-        kovar_mem_unlock_chunks();
+        kova_mem_lock_chunks();
+        entry = acquire_arena_chunk(CHUNK_ARENA, KOVA_CHUNK_SIZE);
+        kova_mem_unlock_chunks();
         if (!entry) { free(mgr); return NULL; }
     }
-    if (!owner_id) owner_id = kovar_rt_atomic_add(&next_owner_id, 1, memory_order_relaxed);
+    if (!owner_id) owner_id = kova_rt_atomic_add(&next_owner_id, 1, memory_order_relaxed);
     mgr->owner_id = owner_id;
     mgr->modal = modal;
     mgr->island_flags = 0;
     uint64_t id = new_arena_id(cache);
-    mgr->public = (kovar_chunk_mgr_t){entry->base, id, id,
-                                    budget_bytes > 0 ? budget_bytes : (int64_t)KOVAR_CHUNK_SIZE};
+    mgr->public = (kova_chunk_mgr_t){entry->base, id, id,
+                                    budget_bytes > 0 ? budget_bytes : (int64_t)KOVA_CHUNK_SIZE};
     mgr->lease.available = (chunk_chain_t){0};
     mgr->lease.oversized = (chunk_chain_t){0};
-    mgr->lease.stats = (kovar_chunk_mgr_stats_t){.used_bytes = ARENA_START};
+    mgr->lease.stats = (kova_chunk_mgr_stats_t){.used_bytes = ARENA_START};
     mgr->lease.refs = 1;
     bind_arena_chunk(mgr, entry, modal);
-    kovar_mem_publish_arena(&mgr->lease, modal ? ARENA_SHARED : ARENA_PRIVATE);
+    kova_mem_publish_arena(&mgr->lease, modal ? ARENA_SHARED : ARENA_PRIVATE);
     return &mgr->public;
 }
 
-KOVAR_WASM_ABI kovar_chunk_mgr_t* kovar_chunk_mgr_create(int64_t budget_bytes) {
-    return kovar_mem_create_chunk_mgr(budget_bytes, false);
+KOVA_WASM_ABI kova_chunk_mgr_t* kova_chunk_mgr_create(int64_t budget_bytes) {
+    return kova_mem_create_chunk_mgr(budget_bytes, false);
 }
 
 static void poison_arena_chunk(chunk_record_t* entry) {
-    kovar_chunk_hdr_t* hdr = entry->base;
-    memset((unsigned char*)hdr + ARENA_START, KOVAR_MEM_POISON_BYTE,
+    kova_chunk_hdr_t* hdr = entry->base;
+    memset((unsigned char*)hdr + ARENA_START, KOVA_MEM_POISON_BYTE,
            (size_t)hdr->used_bytes - ARENA_START);
 }
 
@@ -933,91 +933,91 @@ static void retire_cached(arena_mgr_t* mgr, arena_cache_t* cache, unsigned cache
     arena_lease_t* lease = &mgr->lease;
     bool pinned = false;
     for (chunk_record_t* entry = lease->available.first; entry; entry = entry->arena_next) {
-        unsigned old = kovar_rt_atomic_and(&entry->binding, ~ARENA_BOUND, memory_order_acq_rel);
+        unsigned old = kova_rt_atomic_and(&entry->binding, ~ARENA_BOUND, memory_order_acq_rel);
         pinned |= (old & ARENA_PINNED) != 0;
     }
-    if (kovar_mem_sanitize_enabled()) poison_arena_chain(&lease->available);
+    if (kova_mem_sanitize_enabled()) poison_arena_chain(&lease->available);
     clear_arena_handle(mgr);
     lease->refs = 1;
-    kovar_mem_publish_arena(lease, ARENA_RETIRED_CACHED);
+    kova_mem_publish_arena(lease, ARENA_RETIRED_CACHED);
     if (pinned) {
         /* The lookup holds the gate until it drops its pin. Publish retirement
          * first so a lookup waiting for admission cannot deadlock with us. */
-        kovar_mem_lock_chunks();
-        kovar_mem_unlock_chunks();
+        kova_mem_lock_chunks();
+        kova_mem_unlock_chunks();
     }
     for (chunk_record_t* entry = lease->available.first; entry; entry = entry->arena_next) {
         entry->arena = NULL;
-#if !defined(KOVAR_WASM_MINIMAL)
-        kovar_alloc_track_domain_release(entry->base, KOVAR_ALLOC_TRACK_CHUNK);
+#if !defined(KOVA_WASM_MINIMAL)
+        kova_alloc_track_domain_release(entry->base, KOVA_ALLOC_TRACK_CHUNK);
 #endif
         cache->chunks[cached++] = entry;
     }
-    kovar_rt_atomic_store(&cache->chunk_count, cached, memory_order_relaxed);
+    kova_rt_atomic_store(&cache->chunk_count, cached, memory_order_relaxed);
 }
 
 static void retire_shared(arena_mgr_t* mgr) {
     arena_lease_t* lease = &mgr->lease;
-    bool poison = kovar_mem_sanitize_enabled();
+    bool poison = kova_mem_sanitize_enabled();
     if (poison) {
         poison_arena_chain(&lease->available);
         poison_arena_chain(&lease->oversized);
     }
     clear_arena_handle(mgr);
-    kovar_mem_publish_arena(lease, ARENA_RETIRED_SHARED);
-    kovar_mem_global_chunks.checked_out -= lease->available.count + lease->oversized.count;
+    kova_mem_publish_arena(lease, ARENA_RETIRED_SHARED);
+    kova_mem_global_chunks.checked_out -= lease->available.count + lease->oversized.count;
     while (lease->available.first) {
         chunk_record_t* entry = lease->available.first;
         chain_remove(&lease->available, entry);
-#if !defined(KOVAR_WASM_MINIMAL)
-        kovar_alloc_track_domain_release(entry->base, KOVAR_ALLOC_TRACK_CHUNK);
+#if !defined(KOVA_WASM_MINIMAL)
+        kova_alloc_track_domain_release(entry->base, KOVA_ALLOC_TRACK_CHUNK);
 #endif
-#if !defined(KOVAR_WASM_MINIMAL) && !defined(__wasm__)
-        if (poison && kovar_mem_quarantine_enabled()) {
+#if !defined(KOVA_WASM_MINIMAL) && !defined(__wasm__)
+        if (poison && kova_mem_quarantine_enabled()) {
             quarantine_chunk(entry);
             continue;
         }
 #endif
-        if (kovar_mem_cached_arena_chunks.count >= KOVAR_CHUNK_POOL_CAP) {
-            kovar_mem_delete_chunk(entry);
+        if (kova_mem_cached_arena_chunks.count >= KOVA_CHUNK_POOL_CAP) {
+            kova_mem_delete_chunk(entry);
             continue;
         }
         /* Sanitized islands retain their poison while the chunk is cached. */
-        if (!(mgr->modal && poison) && kovar_mem_cached_arena_chunks.count >= KOVAR_CHUNK_POOL_RECLAIM_WATERMARK &&
-            advise_chunk_reclaim(entry->base)) ++kovar_mem_global_chunks.lazy_reclaims;
-        chain_append(&kovar_mem_cached_arena_chunks, entry);
+        if (!(mgr->modal && poison) && kova_mem_cached_arena_chunks.count >= KOVA_CHUNK_POOL_RECLAIM_WATERMARK &&
+            advise_chunk_reclaim(entry->base)) ++kova_mem_global_chunks.lazy_reclaims;
+        chain_append(&kova_mem_cached_arena_chunks, entry);
     }
-    while (lease->oversized.first) kovar_mem_delete_first_chunk(&lease->oversized);
+    while (lease->oversized.first) kova_mem_delete_first_chunk(&lease->oversized);
 }
 
 static bool try_retire_cached(arena_mgr_t* mgr) {
     arena_lease_t* lease = &mgr->lease;
     enum arena_state state = admit_manager(mgr);
     if (state != ARENA_PRIVATE_BUSY && state != ARENA_SHARED_BUSY) return state == ARENA_RETIRED_CACHED;
-    arena_cache_t* cache = kovar_mem_current_cache();
+    arena_cache_t* cache = kova_mem_current_cache();
     if (!mgr->modal && cache && !lease->oversized.count && !lease->stats.active_borrows
-#if !defined(KOVAR_WASM_MINIMAL) && !defined(__wasm__)
-        && !(kovar_mem_sanitize_enabled() && kovar_mem_quarantine_enabled())
+#if !defined(KOVA_WASM_MINIMAL) && !defined(__wasm__)
+        && !(kova_mem_sanitize_enabled() && kova_mem_quarantine_enabled())
 #endif
     ) {
-        unsigned cached = kovar_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
+        unsigned cached = kova_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
         if (cached <= ARENA_CACHE_HOT_CHUNKS &&
             lease->available.count <= ARENA_CACHE_HOT_CHUNKS - cached) {
             retire_cached(mgr, cache, cached);
             return true;
         }
     }
-    kovar_mem_leave_arena(lease, state);
+    kova_mem_leave_arena(lease, state);
     return false;
 }
 
-static void finish_arena(kovar_chunk_mgr_t* mgr, bool dispose) {
+static void finish_arena(kova_chunk_mgr_t* mgr, bool dispose) {
     if (!mgr) return;
     arena_mgr_t* impl = (arena_mgr_t*)mgr;
     arena_lease_t* lease = &impl->lease;
     if (!impl->modal && try_retire_cached(impl)) {
         if (dispose) {
-            arena_cache_t* cache = kovar_mem_current_cache();
+            arena_cache_t* cache = kova_mem_current_cache();
             if (cache && cache->manager_count < ARENA_CACHE_CAP) {
                 cache->managers[cache->manager_count++] = impl;
             } else {
@@ -1026,59 +1026,59 @@ static void finish_arena(kovar_chunk_mgr_t* mgr, bool dispose) {
         }
         return;
     }
-    kovar_mem_lock_chunks();
-    enum arena_state state = kovar_mem_admit_arena(lease);
+    kova_mem_lock_chunks();
+    enum arena_state state = kova_mem_admit_arena(lease);
     if (state == ARENA_PRIVATE_BUSY) state = share_arena(lease);
     if (state == ARENA_SHARED_BUSY) retire_shared(impl);
     /* A locally retired handle has already closed its bindings.
      * Dispose requires any concurrent handle operations to have finished. */
-    if (dispose) kovar_mem_release_arena_lease(lease);
-    kovar_mem_unlock_chunks();
+    if (dispose) kova_mem_release_arena_lease(lease);
+    kova_mem_unlock_chunks();
 }
 
-KOVAR_WASM_ABI void kovar_chunk_mgr_destroy(kovar_chunk_mgr_t* mgr) { finish_arena(mgr, false); }
-KOVAR_WASM_ABI void kovar_chunk_mgr_dispose(kovar_chunk_mgr_t* mgr) { finish_arena(mgr, true); }
+KOVA_WASM_ABI void kova_chunk_mgr_destroy(kova_chunk_mgr_t* mgr) { finish_arena(mgr, false); }
+KOVA_WASM_ABI void kova_chunk_mgr_dispose(kova_chunk_mgr_t* mgr) { finish_arena(mgr, true); }
 
-KOVAR_WASM_ABI kovar_chunk_mgr_stats_t kovar_chunk_mgr_stats(const kovar_chunk_mgr_t* mgr) {
-    kovar_chunk_mgr_stats_t stats = {0};
+KOVA_WASM_ABI kova_chunk_mgr_stats_t kova_chunk_mgr_stats(const kova_chunk_mgr_t* mgr) {
+    kova_chunk_mgr_stats_t stats = {0};
     if (!mgr) return stats;
     arena_mgr_t* impl = (arena_mgr_t*)mgr;
     arena_lease_t* lease = &impl->lease;
     enum arena_state state = admit_manager(impl);
     if (state == ARENA_PRIVATE_BUSY || state == ARENA_SHARED_BUSY) stats = lease->stats;
-    kovar_mem_leave_arena(lease, state);
+    kova_mem_leave_arena(lease, state);
     return stats;
 }
 
-static kovar_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t size, size_t alignment,
+static kova_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t size, size_t alignment,
                                       bool shared, bool locked, bool* needs_gate) {
-    kovar_managed_ref_t ref = {NULL, 0};
+    kova_managed_ref_t ref = {NULL, 0};
     arena_lease_t* lease = &mgr->lease;
-    if (mgr->island_flags & KOVAR_CHUNK_FROZEN) return ref;
+    if (mgr->island_flags & KOVA_CHUNK_FROZEN) return ref;
     chunk_record_t* entry = mgr->current;
-    kovar_chunk_hdr_t* hdr = entry->base;
+    kova_chunk_hdr_t* hdr = entry->base;
     int64_t start = (int64_t)ALIGN_TO((size_t)hdr->used_bytes, alignment);
     int64_t aligned = (int64_t)ALIGN_TO(size ? size : 1, alignment);
     bool oversized = size > ARENA_LARGE_THRESHOLD;
-    bool grow = oversized || start > (int64_t)KOVAR_CHUNK_SIZE - aligned;
+    bool grow = oversized || start > (int64_t)KOVA_CHUNK_SIZE - aligned;
     int64_t charge = aligned + (grow ? (int64_t)ARENA_START : start - hdr->used_bytes);
     if (charge > mgr->public.budget_bytes - lease->stats.used_bytes) return ref;
     if (grow) {
-        entry = !oversized ? take_cached_chunk(kovar_mem_current_cache()) : NULL;
+        entry = !oversized ? take_cached_chunk(kova_mem_current_cache()) : NULL;
         if (!entry) {
             if (!locked) { *needs_gate = true; return ref; }
-            size_t block = oversized ? ALIGN_TO(aligned + ARENA_START, KOVAR_CHUNK_SIZE) : KOVAR_CHUNK_SIZE;
+            size_t block = oversized ? ALIGN_TO(aligned + ARENA_START, KOVA_CHUNK_SIZE) : KOVA_CHUNK_SIZE;
             entry = acquire_arena_chunk(oversized ? CHUNK_ARENA_LARGE : CHUNK_ARENA, block);
             if (!entry) return ref;
         }
-#if !defined(KOVAR_WASM_MINIMAL)
-        kovar_perf_count(oversized ? KOVAR_PERF_chunk_slow_path_oversized : KOVAR_PERF_chunk_slow_path_growth, 1);
+#if !defined(KOVA_WASM_MINIMAL)
+        kova_perf_count(oversized ? KOVA_PERF_chunk_slow_path_oversized : KOVA_PERF_chunk_slow_path_growth, 1);
 #endif
         bind_arena_chunk(mgr, entry, shared);
         hdr = entry->base;
         start = ARENA_START;
     }
-    ref = (kovar_managed_ref_t){(uint8_t*)hdr + start, hdr->generation};
+    ref = (kova_managed_ref_t){(uint8_t*)hdr + start, hdr->generation};
     hdr->used_bytes = start + aligned;
     ++hdr->live_objects;
     lease->stats.used_bytes += charge;
@@ -1086,11 +1086,11 @@ static kovar_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t size, size_t ali
     return ref;
 }
 
-static kovar_managed_ref_t alloc_from_arena(kovar_chunk_mgr_t* mgr, size_t size, size_t alignment) {
-    kovar_managed_ref_t ref = {NULL, 0};
-    if (!mgr || size > SIZE_MAX - KOVAR_CHUNK_SIZE - ARENA_START) return ref;
+static kova_managed_ref_t alloc_from_arena(kova_chunk_mgr_t* mgr, size_t size, size_t alignment) {
+    kova_managed_ref_t ref = {NULL, 0};
+    if (!mgr || size > SIZE_MAX - KOVA_CHUNK_SIZE - ARENA_START) return ref;
 #if SIZE_MAX > INT64_MAX
-    if (size > INT64_MAX - KOVAR_CHUNK_SIZE) return ref;
+    if (size > INT64_MAX - KOVA_CHUNK_SIZE) return ref;
 #endif
     arena_mgr_t* impl = (arena_mgr_t*)mgr;
     arena_lease_t* lease = &impl->lease;
@@ -1098,43 +1098,43 @@ static kovar_managed_ref_t alloc_from_arena(kovar_chunk_mgr_t* mgr, size_t size,
     enum arena_state state = admit_manager(impl);
     if (state != ARENA_PRIVATE_BUSY && state != ARENA_SHARED_BUSY) return ref;
     ref = arena_alloc(impl, size, alignment, state == ARENA_SHARED_BUSY, false, &needs_gate);
-    kovar_mem_leave_arena(lease, state);
+    kova_mem_leave_arena(lease, state);
     if (!needs_gate) return ref;
-    kovar_mem_lock_chunks();
+    kova_mem_lock_chunks();
     state = admit_manager(impl);
     if (state == ARENA_PRIVATE_BUSY || state == ARENA_SHARED_BUSY) {
         ref = arena_alloc(impl, size, alignment, state == ARENA_SHARED_BUSY, true, &needs_gate);
-        kovar_mem_leave_arena(lease, state);
+        kova_mem_leave_arena(lease, state);
     }
-    kovar_mem_unlock_chunks();
+    kova_mem_unlock_chunks();
     return ref;
 }
 
 /* chunk_gate pins the index record itself. Pin the binding before reading the
  * lease pointer, since cached retirement can detach it without the gate.
  * Keep shared admission for live refs, or the gate alone for retired borrows. */
-bool kovar_mem_admit_arena_ref(chunk_record_t* entry, const void* ptr, const uint64_t* generation,
+bool kova_mem_admit_arena_ref(chunk_record_t* entry, const void* ptr, const uint64_t* generation,
                             bool ending, enum arena_state* admitted) {
     unsigned expected = ARENA_BOUND;
-    if (!kovar_rt_atomic_cas(&entry->binding, &expected, ARENA_BOUND | ARENA_PINNED,
+    if (!kova_rt_atomic_cas(&entry->binding, &expected, ARENA_BOUND | ARENA_PINNED,
                                                 memory_order_acquire, memory_order_relaxed)) return false;
     arena_lease_t* lease = entry->arena;
-    enum arena_state state = kovar_mem_admit_arena(lease);
-    const kovar_chunk_hdr_t* hdr = entry->base;
+    enum arena_state state = kova_mem_admit_arena(lease);
+    const kova_chunk_hdr_t* hdr = entry->base;
     bool valid = (state == ARENA_SHARED_BUSY || (ending ? state == ARENA_RETIRED_SHARED
                                                        : state == ARENA_PRIVATE_BUSY)) &&
-                 (!generation || hdr->generation == *generation) && kovar_mem_arena_contains(hdr, ptr);
+                 (!generation || hdr->generation == *generation) && kova_mem_arena_contains(hdr, ptr);
     if (valid) {
         *admitted = state == ARENA_PRIVATE_BUSY ? share_arena(lease) : state;
     } else {
-        kovar_mem_leave_arena(lease, state);
+        kova_mem_leave_arena(lease, state);
     }
-    kovar_rt_atomic_and(&entry->binding, ~ARENA_PINNED, memory_order_release);
+    kova_rt_atomic_and(&entry->binding, ~ARENA_PINNED, memory_order_release);
     return valid;
 }
 
-void kovar_mem_adjust_arena_borrows(chunk_record_t* entry, int delta, enum arena_state state) {
-    kovar_chunk_hdr_t* hdr = entry->base;
+void kova_mem_adjust_arena_borrows(chunk_record_t* entry, int delta, enum arena_state state) {
+    kova_chunk_hdr_t* hdr = entry->base;
     arena_lease_t* lease = entry->arena;
     lease->stats.active_borrows += delta;
     if (delta > 0 && hdr->active_borrows == 1) {
@@ -1145,45 +1145,45 @@ void kovar_mem_adjust_arena_borrows(chunk_record_t* entry, int delta, enum arena
         if (state == ARENA_SHARED_BUSY) {
             chain_append(arena_chain(entry), entry);
         } else {
-            const bool poison = kovar_mem_sanitize_enabled();
+            const bool poison = kova_mem_sanitize_enabled();
             if (poison) poison_arena_chunk(entry);
-            --kovar_mem_global_chunks.checked_out;
-#if !defined(KOVAR_WASM_MINIMAL)
-            kovar_alloc_track_domain_release(entry->base, KOVAR_ALLOC_TRACK_CHUNK);
+            --kova_mem_global_chunks.checked_out;
+#if !defined(KOVA_WASM_MINIMAL)
+            kova_alloc_track_domain_release(entry->base, KOVA_ALLOC_TRACK_CHUNK);
 #endif
             if (entry->kind == CHUNK_ARENA) {
-#if !defined(KOVAR_WASM_MINIMAL) && !defined(__wasm__)
-                if (poison && kovar_mem_quarantine_enabled()) {
+#if !defined(KOVA_WASM_MINIMAL) && !defined(__wasm__)
+                if (poison && kova_mem_quarantine_enabled()) {
                     quarantine_chunk(entry);
                     return;
                 }
 #endif
-                chain_append(&kovar_mem_cached_arena_chunks, entry);
+                chain_append(&kova_mem_cached_arena_chunks, entry);
                 reclaim_arena_cache_overflow();
             } else {
-                kovar_mem_delete_chunk(entry);
+                kova_mem_delete_chunk(entry);
             }
         }
     }
 }
 #endif
 
-KOVAR_WASM_ABI uint32_t kovar_chunk_flags(const kovar_chunk_hdr_t* chunk) {
+KOVA_WASM_ABI uint32_t kova_chunk_flags(const kova_chunk_hdr_t* chunk) {
     return chunk && chunk->island_flags ? *chunk->island_flags : 0;
 }
 
-KOVAR_WASM_ABI kovar_managed_ref_t kovar_chunk_mgr_alloc(kovar_chunk_mgr_t* mgr, size_t size) {
+KOVA_WASM_ABI kova_managed_ref_t kova_chunk_mgr_alloc(kova_chunk_mgr_t* mgr, size_t size) {
     return alloc_from_arena(mgr, size, ARENA_ALIGNMENT);
 }
 
-KOVAR_WASM_ABI void* kovar_chunk_mgr_alloc_bytes(kovar_chunk_mgr_t* mgr, size_t size) {
+KOVA_WASM_ABI void* kova_chunk_mgr_alloc_bytes(kova_chunk_mgr_t* mgr, size_t size) {
     return alloc_from_arena(mgr, size, ARENA_BYTE_ALIGNMENT).ptr;
 }
 
-KOVAR_WASM_ABI void* kovar_mem_cell_alloc(int64_t size, int64_t align) {
+KOVA_WASM_ABI void* kova_mem_cell_alloc(int64_t size, int64_t align) {
     void* cell = size >= 0 && align > 0
-        ? kovar_mem_scoped_alloc(kovar_mem_current(), (size_t)size, (size_t)align)
+        ? kova_mem_scoped_alloc(kova_mem_current(), (size_t)size, (size_t)align)
         : NULL;
-    if (!cell) kovar_trap(KOVAR_RT_TRAP_TEXT("UnsafeCell allocation failed"));
+    if (!cell) kova_trap(KOVA_RT_TRAP_TEXT("UnsafeCell allocation failed"));
     return cell;
 }

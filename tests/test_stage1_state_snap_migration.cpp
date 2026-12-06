@@ -1,6 +1,6 @@
-#include "kovar/dev/fast_refresh.hpp"
-#include "kovar/runtime/rt_types.h"
-#include "kovar/sema/json.hpp"
+#include "kova/dev/fast_refresh.hpp"
+#include "kova/runtime/rt_types.h"
+#include "kova/sema/json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,10 +12,10 @@
 
 namespace {
 
-using namespace kovar::dev;
-using kovar::sema::Json;
-using kovar::view_backend::CodecId;
-using kovar::view_backend::ViewHostRegistry;
+using namespace kova::dev;
+using kova::sema::Json;
+using kova::view_backend::CodecId;
+using kova::view_backend::ViewHostRegistry;
 using Bytes = std::vector<uint8_t>;
 
 void require(bool condition, const char* message) {
@@ -39,17 +39,17 @@ Generation read_generation(const char* path) {
     require(input_file.is_open(), "cannot open compiler schema");
     std::istreambuf_iterator<char> input(input_file.rdbuf());
     const std::string contents(input, {});
-    const auto metadata = kovar::sema::JsonReader(contents).read();
+    const auto metadata = kova::sema::JsonReader(contents).read();
     const auto& schemas = metadata.at("ui_state_schemas").items();
     require(schemas.size() == 1, "expected a single state schema");
     Generation generation;
     generation.contract.state_layout_fingerprint = metadata.at("state_layout_fingerprint").number<uint64_t>().value();
-    const auto hir = kovar::view_backend::parse_view_hir_json(contents);
+    const auto hir = kova::view_backend::parse_view_hir_json(contents);
     auto registry = std::make_shared<ViewHostRegistry>();
     registry->target_abi_id = hir.target_abi_id;
     registry->state_layout_fingerprint = hir.state_layout_fingerprint;
     generation.registry = std::move(registry);
-    generation.view = {RefreshViewFormat::Kview, kovar::view_backend::encode_kview_module(hir)};
+    generation.view = {RefreshViewFormat::Kview, kova::view_backend::encode_kview_module(hir)};
     for (const auto& field : schemas.front().at("fields").items()) {
         StateSchemaField schema;
         schema.instance_key = {1, std::nullopt};
@@ -111,9 +111,9 @@ StateSnapshot export_store(const Island& island, const Generation& generation) {
                 field.value_bytes = island.signal_value;
                 break;
             case CodecId::GermanString24: {
-                const auto title = island.load<kovar_str_t>(offset);
-                const auto* text = kovar_str_data(&title);
-                field.value_bytes.assign(text, text + kovar_str_len(title));
+                const auto title = island.load<kova_str_t>(offset);
+                const auto* text = kova_str_data(&title);
+                field.value_bytes.assign(text, text + kova_str_len(title));
                 break;
             }
             case CodecId::Bool:
@@ -144,9 +144,9 @@ IslandHandle import_store(const StateSnapshot& snapshot, const Generation& gener
                 break;
             case CodecId::GermanString24: {
                 const auto& text = value.value_bytes;
-                require(text.size() <= KOVAR_STR_INLINE_CAP, "fixture title should fit inline");
+                require(text.size() <= KOVA_STR_INLINE_CAP, "fixture title should fit inline");
                 bool valid = false;
-                const auto title = kovar_str_from_utf8(text.data(), text.size(), &valid);
+                const auto title = kova_str_from_utf8(text.data(), text.size(), &valid);
                 require(valid, "invalid title bytes");
                 island->write(field->offset, title);
                 break;
@@ -197,7 +197,7 @@ void run(char** args) {
             [&](const RefreshGeneration& generation) {
                 const auto island = std::static_pointer_cast<Island>(generation.island);
                 const auto verify = reinterpret_cast<bool (*)(int64_t)>(generation.dispatch->entries.at(native_probe));
-                require(verify(island->address()), "new Kovar generation read incorrect imported fields");
+                require(verify(island->address()), "new Kova generation read incorrect imported fields");
             },
         },
     });

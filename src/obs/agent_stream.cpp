@@ -1,4 +1,4 @@
-#include "kovar/obs/agent_stream.hpp"
+#include "kova/obs/agent_stream.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -13,7 +13,7 @@
 #include <unistd.h>
 #endif
 
-namespace kovar::obs {
+namespace kova::obs {
 namespace {
 
 bool is_continuation(unsigned char byte) noexcept {
@@ -288,4 +288,4 @@ bool AgentStreamSink::emit(std::string_view event) {
     return emit(event, JsonValue::object());
 }
 
-} // namespace kovar::obs
+} // namespace kova::obs
