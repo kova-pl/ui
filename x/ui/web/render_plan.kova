@@ -1,0 +1,195 @@
+//! Pure-Kova RoutePlan, RenderPlan, boundary stage machine, cache invalidation
+//! policy, and deployment host capability contract (KOV-706 / Web S1).
+
+package x.ui.web
+
+import std.collections.{Vec}
+
+pub enum RenderMode {
+    Ssg,
+    Ssr,
+    Spa,
+}
+
+pub enum ClientHostKind {
+    WebBrowser,
+    NativeDesktopOrMobile,
+}
+
+pub enum ServerExecHostKind {
+    NoneStaticOnly,
+    NativeSsrWorker,
+    NodeFetchEsmWorker,
+    WasmEdgeWorker,
+}
+
+pub enum DeployAdapterKind {
+    PureStaticStorage,
+    HybridStaticPlusSsr,
+    DynamicSsrServer,
+    NativeAppBundle,
+}
+
+pub enum BoundaryStage {
+    BuildSnapshot,
+    PreFlushRequestGuard,
+    StreamingShellFlush,
+    DeferredIslandBoundary,
+    BrowserProgressiveResume,
+}
+
+pub enum CacheVisibility {
+    PublicImmutable,
+    PublicStaleWhileRevalidate,
+    PublicTagRevalidate,
+    PrivateNoStore,
+}
+
+pub enum S1DiagCode {
+    Ks1001NonWebMustUseSpa,
+    Ks1002StaticAdapterRejectsRequestInput,
+    Ks1003PublicCacheForbidsPrivateCookieOrAuth,
+    Ks1004SsgRequiresFixedClockAndSeed,
+    Ks1005MissingDynamicBoundaryEndpoint,
+    Ks1006MissingBuildOrSchemaIdentity,
+}
+
+pub struct S1Diagnostic {
+    pub code: S1DiagCode,
+    pub route_id: String,
+    pub message: String,
+}
+
+pub struct CacheContract {
+    pub visibility: CacheVisibility,
+    pub max_age_secs: u32 = 0,
+    pub swr_secs: u32 = 0,
+    pub vary_headers: Vec[String],
+    pub cache_tags: Vec[String],
+}
+
+pub struct BoundarySpec {
+    pub boundary_id: String,
+    pub stage: BoundaryStage,
+    pub reads_request_cookies_or_auth: bool = false,
+    pub reads_wall_clock_or_unseeded_random: bool = false,
+    pub dynamic_endpoint: String = "",
+    pub fallback_template_id: String = "",
+}
+
+pub struct RoutePlan {
+    pub route_id: String,
+    pub pattern: String,
+    pub locale: String = "zh-CN",
+    pub mode: RenderMode,
+    pub client_host: ClientHostKind,
+    pub server_exec_host: ServerExecHostKind,
+    pub adapter: DeployAdapterKind,
+    pub build_id: String,
+    pub abi_version: u32 = 1,
+    pub state_schema_hash: String,
+    pub view_template_id: String,
+    pub zero_client_js_allowed: bool = false,
+    pub fixed_build_epoch_iso: String = "",
+    pub fixed_random_seed: Option[u64] = None,
+    pub cache: CacheContract,
+    pub boundaries: Vec[BoundarySpec],
+}
+
+@pure @no_suspend
+pub fn validate_route_plan(plan: RoutePlan) -> Result[void, S1Diagnostic] {
+    if plan.build_id == "" || plan.state_schema_hash == "" || plan.view_template_id == "" {
+        return Err(S1Diagnostic {
+            code: S1DiagCode.Ks1006MissingBuildOrSchemaIdentity,
+            route_id: plan.route_id,
+            message: "RoutePlan requires explicit build_id, state_schema_hash, and view_template_id",
+        })
+    }
+
+    let is_native_client = match plan.client_host {
+        .WebBrowser => false,
+        .NativeDesktopOrMobile => true,
+    }
+    if is_native_client {
+        let ok_mode = match plan.mode {
+            .Spa => true,
+            .Ssg => false,
+            .Ssr => false,
+        }
+        if !ok_mode {
+            return Err(S1Diagnostic {
+                code: S1DiagCode.Ks1001NonWebMustUseSpa,
+                route_id: plan.route_id,
+                message: "non-Web client host must use RenderMode.Spa; server-side native SSR targets WebBrowser only",
+            })
+        }
+    }
+
+    let is_pure_static_adapter = match plan.adapter {
+        .PureStaticStorage => true,
+        .HybridStaticPlusSsr => false,
+        .DynamicSsrServer => false,
+        .NativeAppBundle => false,
+    }
+    let is_ssg_mode = match plan.mode {
+        .Ssg => true,
+        .Ssr => false,
+        .Spa => false,
+    }
+    let is_public_cache = match plan.cache.visibility {
+        .PrivateNoStore => false,
+        .PublicImmutable => true,
+        .PublicStaleWhileRevalidate => true,
+        .PublicTagRevalidate => true,
+    }
+
+    let mut i = 0
+    while i < plan.boundaries.len() {
+        let b = plan.boundaries.index_get(i)
+        let is_deferred_island = match b.stage {
+            .DeferredIslandBoundary => true,
+            .BuildSnapshot => false,
+            .PreFlushRequestGuard => false,
+            .StreamingShellFlush => false,
+            .BrowserProgressiveResume => false,
+        }
+
+        if b.reads_request_cookies_or_auth {
+            if is_pure_static_adapter && b.dynamic_endpoint == "" {
+                return Err(S1Diagnostic {
+                    code: S1DiagCode.Ks1002StaticAdapterRejectsRequestInput,
+                    route_id: plan.route_id,
+                    message: "PureStaticStorage cannot evaluate request cookies/auth without an explicit dynamic_endpoint",
+                })
+            }
+            if is_public_cache && !is_deferred_island {
+                return Err(S1Diagnostic {
+                    code: S1DiagCode.Ks1003PublicCacheForbidsPrivateCookieOrAuth,
+                    route_id: plan.route_id,
+                    message: "publicly cached shell cannot inline private cookie/auth state outside a deferred dynamic island",
+                })
+            }
+        }
+
+        if is_ssg_mode && !is_deferred_island && b.reads_wall_clock_or_unseeded_random {
+            if plan.fixed_build_epoch_iso == "" {
+                return Err(S1Diagnostic {
+                    code: S1DiagCode.Ks1004SsgRequiresFixedClockAndSeed,
+                    route_id: plan.route_id,
+                    message: "SSG build boundary reading time/random requires fixed_build_epoch_iso and deterministic seed",
+                })
+            }
+        }
+
+        if is_deferred_island && is_ssg_mode && b.dynamic_endpoint == "" {
+            return Err(S1Diagnostic {
+                code: S1DiagCode.Ks1005MissingDynamicBoundaryEndpoint,
+                route_id: plan.route_id,
+                message: "SSG shell with DeferredIslandBoundary must declare explicit dynamic_endpoint and fallback_template_id",
+            })
+        }
+        i += 1
+    }
+
+    return Ok(())
+}
