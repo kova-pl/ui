@@ -2221,6 +2221,9 @@ void LayoutPipeline::set_style(NodeId id, Style style) {
         if ((a.opacity > 0) != (b.opacity > 0)
             || std::tie(a.a, a.b, a.c, a.d, a.tx, a.ty, a.scroll_x, a.scroll_y) !=
             std::tie(b.a, b.b, b.c, b.d, b.tx, b.ty, b.scroll_x, b.scroll_y)) schedule_prepaint(id);
+        if (n.has_deferred_layout_children && (a.scroll_x != b.scroll_x || a.scroll_y != b.scroll_y)) {
+            materialize_visible_deferred_children(id);
+        }
         queue(id, DIRTY_COMPOSITE);
     }
     if (old.font_token != style.font_token || old.font_size != style.font_size ||
@@ -2385,6 +2388,7 @@ void LayoutPipeline::sync_scroll_offset(NodeId id, ScrollAxis axis, float offset
     if (current == offset) return;
     current = offset;
     n.retained_fast_dirty = true;
+    if (n.has_deferred_layout_children) materialize_visible_deferred_children(id);
     schedule_prepaint(id);
 }
 
@@ -2790,6 +2794,7 @@ void LayoutPipeline::update_prepared_text(Node& n, Rect inner) {
 bool LayoutPipeline::layout(NodeId id, Rect rect) {
     mark_self_and_ancestors_subtree_dirty(id);
     auto& n = get(id);
+    n.layout_deferred = false;
     const auto& s = *n.base_style;
     n.boundary_flags = boundaries(n);
     n.layout_frame = frame_;
@@ -2844,6 +2849,36 @@ void LayoutPipeline::layout_child(NodeId id, Rect rect, uint32_t z, bool ordered
     child.paint_order = order;
     child.retained_fast_dirty = true;
     (void)layout(id, rect);
+}
+
+void LayoutPipeline::materialize_visible_deferred_children(NodeId scroll_id) {
+    auto& parent = get(scroll_id);
+    if (!parent.has_deferred_layout_children) return;
+    const auto& s = *parent.base_style;
+    const Axis axis{is_row(s.direction)};
+    const auto insets = box_insets(effective_padding(s), s.border_width, quantum_);
+    const auto inner = insets.content_rect({parent.bounds.w, parent.bounds.h});
+    const float scroll_pos = axis.row ? parent.composite.scroll_x : parent.composite.scroll_y;
+    const float view_len = axis.main({inner.w, inner.h});
+    const float overscan = std::max(128.0f, view_len * 0.5f);
+    const float vis_min = scroll_pos - overscan;
+    const float vis_max = scroll_pos + view_len + overscan;
+    const float main_origin = axis.main({inner.x, inner.y});
+
+    bool any_remaining = false;
+    for (NodeId c = parent.first_child; c != kNoNode; c = get(c).next_sibling) {
+        auto& child = get(c);
+        if (!child.layout_deferred) continue;
+        const float c_start = (axis.row ? child.bounds.x : child.bounds.y) - main_origin;
+        const float c_end = c_start + (axis.row ? child.bounds.w : child.bounds.h);
+        if (c_end >= vis_min && c_start <= vis_max) {
+            child.layout_deferred = false;
+            queue(c, DIRTY_LAYOUT);
+        } else {
+            any_remaining = true;
+        }
+    }
+    parent.has_deferred_layout_children = any_remaining;
 }
 
 void LayoutPipeline::layout_overlays(NodeId id, Rect inner, uint32_t z, bool ordered) {
@@ -3047,8 +3082,37 @@ Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
             position += reverse ? axis.trailing(cs.margin) : axis.leading(cs.margin);
             const float main = reverse ? axis.main(inside) - position - item.main : position;
             if (wrap_reverse) cross = available_cross - cross - extent;
-            layout_child(item.id, axis.rect(main_origin + main, cross_origin + cross, item.main, extent),
-                         static_cast<uint32_t>(j), ordered);
+            const Rect child_rect = axis.rect(main_origin + main, cross_origin + cross, item.main, extent);
+            bool defer_subtree = false;
+            if (scroll && !wrap && !reverse && active_geometry_observers_ == 0 &&
+                flow.size() > 64 && child.first_child != kNoNode &&
+                cs.width >= 0 && cs.height >= 0 &&
+                !child.has_virtual_accessibility && !child.has_shader &&
+                (child.layout_frame == 0 || child.layout_deferred)) {
+                const float scroll_pos = axis.row ? parent.composite.scroll_x : parent.composite.scroll_y;
+                const float view_len = axis.main(inside);
+                const float overscan = std::max(128.0f, view_len * 0.5f);
+                if (main > scroll_pos + view_len + overscan || main + item.main < scroll_pos - overscan) {
+                    defer_subtree = true;
+                }
+            }
+            if (defer_subtree) {
+                child.hitbox_z = static_cast<uint32_t>(j);
+                const uint32_t order = ordered ? static_cast<uint32_t>(j) + 1 : 0;
+                if (child.bounds != child_rect || child.paint_order != order ||
+                    child.sent_border_width != cs.border_width) {
+                    child.bounds = child_rect;
+                    child.paint_order = order;
+                    child.sent_border_width = cs.border_width;
+                    child.bounds_dirty = false;
+                    emit(item.id, SetBounds);
+                }
+                child.layout_deferred = true;
+                child.retained_fast_dirty = true;
+                get(id).has_deferred_layout_children = true;
+            } else {
+                layout_child(item.id, child_rect, static_cast<uint32_t>(j), ordered);
+            }
             position += item.main + (reverse ? axis.leading(cs.margin) : axis.trailing(cs.margin)) +
                         main_gap + distribution.between;
         }
@@ -3291,7 +3355,7 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip,
     n.overflow = overflow;
     if (n.layout_frame == frame_ && (n.first_child != kNoNode || n.overlap)) schedule_overlap(id);
 
-    if (n.first_child == kNoNode) {
+    if (n.first_child == kNoNode || n.layout_deferred) {
         n.children_prepaint_dirty = false;
         n.ever_prepainted = true;
         return;

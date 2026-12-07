@@ -353,6 +353,8 @@ private:
         mutable bool ever_prepainted : 1 = false;
         mutable bool children_prepaint_dirty : 1 = false;
         mutable bool in_deferred_prepaint : 1 = false;
+        bool layout_deferred : 1 = false;
+        bool has_deferred_layout_children : 1 = false;
         mutable bool retained_fast_dirty : 1 = true;
         mutable bool retained_full_dirty : 1 = true;
     };
@@ -601,6 +603,7 @@ private:
     Edges effective_padding(const Style& style) const;
     float flex_baseline(NodeId id, float width, float height);
     void layout_child(NodeId id, Rect rect, uint32_t z, bool ordered);
+    void materialize_visible_deferred_children(NodeId scroll_id);
     void layout_overlays(NodeId id, Rect inner, uint32_t z, bool ordered);
     [[nodiscard]] TextMeasureBridge::Result measure_text(const Node& node, float width);
     void update_prepared_text(Node& node, Rect inner);
