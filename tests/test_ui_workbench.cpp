@@ -139,6 +139,30 @@ void data_table_failed_resize() {
     check(table.visible_rows() == WorkbenchRange{0, 5});
 }
 
+void data_table_window_recycling_and_fractional_scroll() {
+    Orders source;
+    SimWindow window({320, 144});
+    DataTable table(window, kNoNode, source, {{"ID", 80}, {"Status", 120}, {"Owner", 120}, {"Extra", 80}},
+                    {320, 144});
+    (void)window.commit();
+    check(table.visible_rows() == WorkbenchRange{0, 5});
+    check(table.mounted_row_count() == 5);
+
+    // Sub-row vertical scroll stays within [0, 5) and must emit zero relayouts and only body SetComposite.
+    const auto fractional = window.frame([&] { table.scroll_to(0, 6); });
+    check(table.visible_rows() == WorkbenchRange{0, 6});
+    check(table.mounted_row_count() == 6);
+    const auto fractional2 = window.frame([&] { table.scroll_to(0, 10); });
+    check(table.visible_rows() == WorkbenchRange{0, 6});
+    check(window.last_commit_relayout_nodes() == 0);
+    check(fractional2.size() == 1 && fractional2.op(0).opcode == KOVA_MOUNT_SET_COMPOSITE);
+
+    // Selecting a single row only repaints that row's background (1 SetPaint op, 0 relayouts).
+    const auto sel_batch = window.frame([&] { table.select(2, TableSelection::Replace); });
+    check(window.last_commit_relayout_nodes() == 0 && sel_batch.size() == 1 &&
+          sel_batch.op(0).opcode == KOVA_MOUNT_SET_PAINT);
+}
+
 void data_table_accessible_names() {
     Orders source;
     SimWindow window({80, 48});
@@ -746,6 +770,7 @@ int main() {
         data_table();
         data_table_failed_resize();
         data_table_accessible_names();
+        data_table_window_recycling_and_fractional_scroll();
         dock_mount_reentrancy();
         dock_move_focus();
         dock_close_during_blur();

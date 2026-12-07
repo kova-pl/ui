@@ -6,12 +6,29 @@ namespace kova::ui {
 namespace {
 using namespace workbench;
 
-struct MountedRow {
-    NodeId node;
-    std::vector<NodeId> cells;
-    TableRowKey key;
+struct MountedHeader {
+    NodeId node = kNoNode;
+    float width = -1;
+    float height = -1;
+    std::string title;
 };
-}
+
+struct MountedCell {
+    NodeId node = kNoNode;
+    float width = -1;
+    float height = -1;
+    std::string text;
+};
+
+struct MountedRow {
+    NodeId node = kNoNode;
+    float width = -1;
+    float height = -1;
+    uint32_t bg = UINT32_MAX;
+    TableRowKey key = 0;
+    std::vector<MountedCell> cells;
+};
+} // namespace
 
 struct DataTable::Impl {
     SimWindow& window;
@@ -23,8 +40,20 @@ struct DataTable::Impl {
     double x = 0, y = 0;
     std::vector<double> column_edges;
     WorkbenchRange rows, cols;
-    std::vector<NodeId> headers;
+    std::vector<MountedHeader> headers;
     std::vector<MountedRow> body_rows;
+    std::vector<TableRowKey> row_keys_scratch;
+    std::vector<std::string> cells_scratch;
+    std::string header_title_scratch;
+    Viewport cached_root_viewport{-1, -1};
+    float cached_head_height = -1;
+    float cached_head_scroll_x = -1;
+    float cached_body_height = -1;
+    float cached_body_scroll_x = -1;
+    float cached_body_scroll_y = -1;
+    WorkbenchRange cached_header_cols{1, 0};
+    std::optional<TableSort> cached_header_sort;
+    uint64_t columns_revision = 1, cached_header_columns_rev = 0;
     std::optional<TableSort> sort;
     std::set<TableRowKey> keys, excluded;
     std::optional<size_t> anchor, cursor;
@@ -38,6 +67,7 @@ struct DataTable::Impl {
     void index_columns() {
         column_edges.assign(1, 0);
         for (const auto& column : columns) column_edges.push_back(column_edges.back() + column.width);
+        ++columns_revision;
     }
 
     WorkbenchRange column_window(double x, float width) const {
@@ -57,11 +87,14 @@ struct DataTable::Impl {
     }
 
     void paint_row(size_t index) {
-        const auto& row = body_rows[index];
+        auto& row = body_rows[index];
         const auto logical = rows.begin + index;
-        auto style = window.layout().node(row.node).style;
-        style.paint.bg = selected(logical, row.key) ? 0xdbeafeff : 0;
-        patch(window, row.node, style);
+        const uint32_t next_bg = selected(logical, row.key) ? 0xdbeafeffu : 0u;
+        if (row.bg == next_bg) return;
+        auto style = box(row.width, row.height, Direction::Row);
+        style.paint.bg = next_bg;
+        window.set_style(row.node, style);
+        row.bg = next_bg;
     }
 
     void render(Viewport next_viewport, double next_x, double next_y);
@@ -81,6 +114,7 @@ DataTable::DataTable(SimWindow& window, NodeId parent, TableDataSource& source,
     for (const auto& column : t.columns) validate_extent(column.width);
     t.index_columns();
     t.root = mount(window, parent, PrimitiveKind::View, Role::Table, box(viewport.w, viewport.h));
+    t.cached_root_viewport = viewport;
     t.header = mount(window, t.root, PrimitiveKind::Scroll, Role::Row, {});
     t.body = mount(window, t.root, PrimitiveKind::Scroll, Role::Group, {});
     window.on(t.body, EventKind::Scroll, [this](SimWindow&, const SimEvent& event) {
@@ -100,92 +134,157 @@ void DataTable::Impl::render(Viewport next_viewport, double next_x, double next_
     const auto next_rows = fixed_window(count, row_height, next_y, body_height);
     const auto next_cols = column_window(next_x, next_viewport.w);
 
-    // Source callbacks can throw. Keep the mounted window intact until every read succeeds.
-    std::vector<TableRowKey> row_keys;
-    row_keys.reserve(next_rows.size());
-    std::vector<std::string> cells;
+    // Source callbacks can throw. Stage reads into reusable buffers before mutating the mounted tree.
+    const size_t row_count_win = next_rows.size();
+    const size_t col_count_win = next_cols.size();
+    const size_t total_cells = row_count_win * col_count_win;
+    row_keys_scratch.clear();
+    if (row_keys_scratch.capacity() < row_count_win) row_keys_scratch.reserve(row_count_win);
+    if (cells_scratch.size() < total_cells) cells_scratch.resize(total_cells);
+    size_t write_idx = 0;
     for (size_t row = next_rows.begin; row < next_rows.end; ++row) {
-        row_keys.push_back(source.row_key(row));
-        for (size_t column = next_cols.begin; column < next_cols.end; ++column)
-            cells.push_back(source.cell(row, column));
+        row_keys_scratch.push_back(source.row_key(row));
+        for (size_t column = next_cols.begin; column < next_cols.end; ++column) {
+            cells_scratch[write_idx++] = source.cell(row, column);
+        }
     }
 
+    const bool viewport_changed = (viewport != next_viewport);
     viewport = next_viewport;
     x = next_x;
     y = next_y;
     rows = next_rows;
     cols = next_cols;
 
-    patch(window, root, box(viewport.w, viewport.h));
-    auto head_style = box(viewport.w, head, Direction::Row);
-    head_style.paint.bg = 0xf1f5f9ff;
-    head_style.composite.scroll_x = static_cast<float>(x - column_edges[cols.begin]);
-    patch(window, header, head_style);
-    auto body_style = box(viewport.w, body_height);
-    body_style.composite.scroll_x = head_style.composite.scroll_x;
-    body_style.composite.scroll_y = rows.size() ? static_cast<float>(y - double(rows.begin) * row_height) : 0;
-    patch(window, body, body_style);
-
-    while (headers.size() > cols.size()) {
-        window.remove_node(headers.back());
-        headers.pop_back();
+    if (cached_root_viewport != viewport) {
+        window.set_style(root, box(viewport.w, viewport.h));
+        cached_root_viewport = viewport;
     }
-    for (size_t i = 0; i < cols.size(); ++i) {
-        const auto column = cols.begin + i;
-        auto style = box(columns[column].width, head);
-        style.paint.color = 0x172033ff;
-        if (i == headers.size()) {
-            headers.push_back(mount(window, header, PrimitiveKind::Text, Role::ColumnHeader, style));
-            window.on(headers.back(), EventKind::Click, [this, i](SimWindow&, const SimEvent&) {
-                sort_by(cols.begin + i);
-            });
+
+    const float head_scroll_x = static_cast<float>(x - column_edges[cols.begin]);
+    if (viewport_changed || cached_head_height != head || cached_head_scroll_x != head_scroll_x) {
+        auto head_style = box(viewport.w, head, Direction::Row);
+        head_style.paint.bg = 0xf1f5f9ff;
+        head_style.composite.scroll_x = head_scroll_x;
+        window.set_style(header, head_style);
+        cached_head_height = head;
+        cached_head_scroll_x = head_scroll_x;
+    }
+
+    const float body_scroll_y = rows.size() ? static_cast<float>(y - double(rows.begin) * row_height) : 0.0f;
+    if (viewport_changed || cached_body_height != body_height ||
+        cached_body_scroll_x != head_scroll_x || cached_body_scroll_y != body_scroll_y) {
+        auto body_style = box(viewport.w, body_height);
+        body_style.composite.scroll_x = head_scroll_x;
+        body_style.composite.scroll_y = body_scroll_y;
+        window.set_style(body, body_style);
+        cached_body_height = body_height;
+        cached_body_scroll_x = head_scroll_x;
+        cached_body_scroll_y = body_scroll_y;
+    }
+
+    if (cached_header_cols != cols || cached_header_sort != sort ||
+        cached_header_columns_rev != columns_revision || headers.size() != col_count_win ||
+        (!headers.empty() && headers.front().height != head)) {
+        while (headers.size() > col_count_win) {
+            window.remove_node(headers.back().node);
+            headers.pop_back();
         }
-        patch(window, headers[i], style);
-        auto title = columns[column].title;
-        if (sort && sort->column == column) title += sort->ascending ? " ↑" : " ↓";
-        window.set_text(headers[i], title);
-        window.set_name(headers[i], title);
+        for (size_t i = 0; i < col_count_win; ++i) {
+            const auto column = cols.begin + i;
+            const float col_w = columns[column].width;
+            if (i == headers.size()) {
+                auto style = box(col_w, head);
+                style.paint.color = 0x172033ff;
+                const NodeId hnode = mount(window, header, PrimitiveKind::Text, Role::ColumnHeader, style);
+                headers.push_back({hnode, col_w, head, {}});
+                window.on(hnode, EventKind::Click, [this, i](SimWindow&, const SimEvent&) {
+                    sort_by(cols.begin + i);
+                });
+            }
+            auto& mh = headers[i];
+            if (mh.width != col_w || mh.height != head) {
+                auto style = box(col_w, head);
+                style.paint.color = 0x172033ff;
+                window.set_style(mh.node, style);
+                mh.width = col_w;
+                mh.height = head;
+            }
+            header_title_scratch.assign(columns[column].title);
+            if (sort && sort->column == column) {
+                header_title_scratch += sort->ascending ? " ↑" : " ↓";
+            }
+            if (mh.title != header_title_scratch) {
+                mh.title.assign(header_title_scratch);
+                window.set_text(mh.node, mh.title);
+                window.set_name(mh.node, mh.title);
+            }
+        }
+        cached_header_cols = cols;
+        cached_header_sort = sort;
+        cached_header_columns_rev = columns_revision;
     }
 
-    while (body_rows.size() > rows.size()) {
+    while (body_rows.size() > row_count_win) {
         window.remove_node(body_rows.back().node);
         body_rows.pop_back();
     }
     const float row_width = static_cast<float>(column_edges[cols.end] - column_edges[cols.begin]);
     size_t cell_index = 0;
-    for (size_t i = 0; i < rows.size(); ++i) {
+    for (size_t i = 0; i < row_count_win; ++i) {
         const auto row = rows.begin + i;
-        auto style = box(row_width, row_height, Direction::Row);
-        style.paint.bg = selected(row, row_keys[i]) ? 0xdbeafeff : 0;
+        const uint32_t next_bg = selected(row, row_keys_scratch[i]) ? 0xdbeafeffu : 0u;
         if (i == body_rows.size()) {
+            auto style = box(row_width, row_height, Direction::Row);
+            style.paint.bg = next_bg;
             const auto node = mount(window, body, PrimitiveKind::View, Role::Row, style);
-            body_rows.push_back({node, {}, row_keys[i]});
+            body_rows.push_back({node, row_width, row_height, next_bg, row_keys_scratch[i], {}});
             window.on(node, EventKind::Click, [this, i](SimWindow&, const SimEvent&) {
                 select(rows.begin + i, TableSelection::Replace);
             });
         }
         auto& mounted = body_rows[i];
-        mounted.key = row_keys[i];
-        patch(window, mounted.node, style);
-        while (mounted.cells.size() > cols.size()) {
-            window.remove_node(mounted.cells.back());
+        mounted.key = row_keys_scratch[i];
+        if (mounted.width != row_width || mounted.height != row_height || mounted.bg != next_bg) {
+            auto style = box(row_width, row_height, Direction::Row);
+            style.paint.bg = next_bg;
+            window.set_style(mounted.node, style);
+            mounted.width = row_width;
+            mounted.height = row_height;
+            mounted.bg = next_bg;
+        }
+        while (mounted.cells.size() > col_count_win) {
+            window.remove_node(mounted.cells.back().node);
             mounted.cells.pop_back();
         }
-        for (size_t j = 0; j < cols.size(); ++j) {
+        for (size_t j = 0; j < col_count_win; ++j) {
             const auto column = cols.begin + j;
-            auto cell_style = box(columns[column].width, row_height);
-            cell_style.paint.color = 0x172033ff;
+            const float col_w = columns[column].width;
+            const auto& text = cells_scratch[cell_index++];
             if (j == mounted.cells.size()) {
-                mounted.cells.push_back(mount(window, mounted.node, PrimitiveKind::Text, Role::Cell, cell_style));
-                window.on(mounted.cells.back(), EventKind::Click, [this, i](SimWindow&, const SimEvent&) {
+                auto cell_style = box(col_w, row_height);
+                cell_style.paint.color = 0x172033ff;
+                const NodeId cnode = mount(window, mounted.node, PrimitiveKind::Text, Role::Cell,
+                                           cell_style, text, text);
+                mounted.cells.push_back({cnode, col_w, row_height, text});
+                window.on(cnode, EventKind::Click, [this, i](SimWindow&, const SimEvent&) {
                     select(rows.begin + i, TableSelection::Replace);
                 });
+                continue;
             }
-            auto cell = mounted.cells[j];
-            patch(window, cell, cell_style);
-            const auto& text = cells[cell_index++];
-            window.set_text(cell, text);
-            window.set_name(cell, text);
+            auto& mc = mounted.cells[j];
+            if (mc.width != col_w || mc.height != row_height) {
+                auto cell_style = box(col_w, row_height);
+                cell_style.paint.color = 0x172033ff;
+                window.set_style(mc.node, cell_style);
+                mc.width = col_w;
+                mc.height = row_height;
+            }
+            if (mc.text != text) {
+                mc.text.assign(text);
+                window.set_text(mc.node, mc.text);
+                window.set_name(mc.node, mc.text);
+            }
         }
     }
 }
@@ -283,6 +382,7 @@ NodeId DataTable::header() const noexcept { return impl_->header; }
 NodeId DataTable::body() const noexcept { return impl_->body; }
 WorkbenchRange DataTable::visible_rows() const noexcept { return impl_->rows; }
 WorkbenchRange DataTable::visible_columns() const noexcept { return impl_->cols; }
+size_t DataTable::mounted_row_count() const noexcept { return impl_->body_rows.size(); }
 std::optional<TableSort> DataTable::sort_order() const noexcept { return impl_->sort; }
 
 } // namespace kova::ui
