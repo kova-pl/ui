@@ -733,6 +733,42 @@ void test_counter(TextBackend backend, bool formatted) {
     check(layout.trace().relayout_nodes > 0 && layout.node(label).bounds.w > rect.w);
 }
 
+
+void test_adaptive_text_cache_and_ascii_fastpath() {
+    // Trailing spaces, tabs, newlines, and wrapping thresholds must match UAX #14/#29 reference metrics.
+    check(SimFontMetrics::measure("123.45", 0, 10, 40) == ShapedText{30.0f, 12.0f, 1});
+    check(SimFontMetrics::measure("123.45 ", 0, 10, 40) == ShapedText{30.0f, 12.0f, 1});
+    check(SimFontMetrics::measure("123.45", 0, 10, 27) == ShapedText{25.0f, 24.0f, 2});
+
+    // Mounting >128 text nodes on a default-constructed LayoutPipeline scales the bridge cache automatically.
+    LayoutPipeline layout({800, 600});
+    NodeSpec root_spec;
+    root_spec.style.width = 800;
+    root_spec.style.height = 600;
+    const NodeId root = layout.create_node(kNoNode, root_spec);
+    std::vector<NodeId> cells;
+    cells.reserve(320);
+    for (int i = 0; i < 320; ++i) {
+        NodeSpec cell;
+        cell.primitive = PrimitiveKind::Text;
+        cell.style.width = 40;
+        cell.style.height = 20;
+        cell.style.font_size = 11;
+        cell.style.font_variant_numeric = FontVariantNumeric::TabularNums;
+        cell.text = std::to_string(i) + ".00";
+        cells.push_back(layout.create_node(root, std::move(cell)));
+    }
+    (void)layout.commit();
+    check(layout.text_measure_bridge().capacity() >= 1280, "default text cache must scale above active text nodes");
+    for (int step = 1; step <= 6; ++step) {
+        for (int i = 0; i < 320; ++i) {
+            layout.set_text(cells[static_cast<size_t>(i)], std::to_string(step * 1000 + i) + ".25");
+        }
+        const auto batch = layout.commit();
+        check(batch.size() == 320);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -760,6 +796,7 @@ int main(int argc, char** argv) {
         test_stack_shrinks_native_text();
         test_sim_tabular_paragraph();
         test_sim_tabular_fractional_padding();
+        test_adaptive_text_cache_and_ascii_fastpath();
         for (bool formatted : {false, true}) {
             test_counter(TextBackend::Deterministic, formatted);
             test_counter(TextBackend::Native, formatted);

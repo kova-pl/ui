@@ -74,6 +74,8 @@ private:
                                 float font_size, float max_width_px, FontVariantNumeric numeric);
     [[nodiscard]] uint64_t generation_relaxed() const noexcept;
     void add_hits(uint64_t count) noexcept;
+    void recycle_if_unique(PreparedTextHandle&& handle) noexcept;
+    void ensure_min_capacity(size_t min_capacity);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -667,8 +669,9 @@ private:
     std::shared_ptr<VirtualAccessibilityScene> committed_accessibility_;
     uint32_t frame_ = 0;
     uint64_t trace_frame_ = 0;
-    size_t string_bytes_ = 0, overflow_count_ = 0;
+    size_t string_bytes_ = 0, overflow_count_ = 0, text_node_count_ = 0;
     mutable size_t overlap_count_ = 0;
+    bool auto_scale_text_cache_ = false;
 };
 
 } // namespace kova::ui

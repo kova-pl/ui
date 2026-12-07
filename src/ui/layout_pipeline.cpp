@@ -1055,7 +1055,38 @@ ShapedText layout_sim_paragraph(std::string_view text, uint32_t font_token, floa
     const float line_height = font_size * SimFontMetrics::line_height_ratio;
     const float base_advance = font_size * (font_token == static_cast<uint32_t>(FontToken::Mono)
         ? SimFontMetrics::mono_advance_ratio : SimFontMetrics::latin_advance_ratio);
+
+    // Zero-allocation fast path for single-line printable ASCII fitting within max_width_px.
+    if (text.back() != ' ') {
+        bool printable_ascii = true;
+        float sum_x = 0.0f;
+        for (const char ch : text) {
+            const auto u = static_cast<uint8_t>(ch);
+            if (u < 0x20u || u > 0x7eu) {
+                printable_ascii = false;
+                break;
+            }
+            sum_x += base_advance;
+        }
+        if (printable_ascii && sum_x <= width) {
+            if (prepared) {
+                prepared->first_baseline = font_size * 0.9f;
+                prepared->glyphs.resize(text.size());
+                auto* dst = prepared->glyphs.data();
+                float gx = 0.0f;
+                for (size_t i = 0; i < text.size(); ++i) {
+                    dst[i] = {static_cast<uint8_t>(text[i]), i, 1, gx, 0.0f, base_advance};
+                    gx += base_advance;
+                }
+            }
+            return {sum_x, line_height, 1};
+        }
+    }
+
     const auto clusters = make_clusters(text, font_size, base_advance);
+    if (prepared && prepared->glyphs.capacity() < text.size()) {
+        prepared->glyphs.reserve(text.size());
+    }
     ShapedText result{};
     if (prepared) prepared->first_baseline = font_size * 0.9f;
     const auto add_line = [&](size_t first, size_t end, float advance) {
@@ -1129,6 +1160,9 @@ ShapedText SimFontMetrics::measure(std::string_view text, uint32_t font_token,
 }
 
 struct TextMeasureBridge::Impl {
+    static constexpr size_t kNone = std::numeric_limits<size_t>::max();
+    static constexpr size_t kMaxRecycledPrepared = 2048;
+
     struct Key {
         TextFingerprint content;
         uint32_t font_token;
@@ -1152,16 +1186,55 @@ struct TextMeasureBridge::Impl {
         Key key{};
         std::string text;
         Result result{};
+        size_t newer = kNone;
+        size_t older = kNone;
+        size_t bucket_next = kNone;
     };
 
     Impl(size_t limit, TextMeasure host, TextBackend text_backend)
-        : capacity(limit), host_measure(host), backend(text_backend) {}
+        : capacity(limit), host_measure(host), backend(text_backend) {
+        if (limit > 0) {
+            slots.resize(limit);
+            const size_t bucket_count = std::bit_ceil(std::max<size_t>(8, limit * 2));
+            buckets.assign(bucket_count, kNone);
+            bucket_mask = bucket_count - 1;
+        }
+    }
+
+    [[nodiscard]] size_t bucket_of(const Key& key) const noexcept {
+        return KeyHash{}(key) & bucket_mask;
+    }
+
+    void promote(size_t idx) noexcept {
+        if (idx == newest) return;
+        Entry& e = slots[idx];
+        if (e.newer != kNone) slots[e.newer].older = e.older;
+        if (e.older != kNone) slots[e.older].newer = e.newer;
+        if (idx == oldest) oldest = e.newer;
+        e.newer = kNone;
+        e.older = newest;
+        if (newest != kNone) slots[newest].newer = idx;
+        newest = idx;
+        if (oldest == kNone) oldest = idx;
+    }
+
+    void try_recycle_locked(PreparedTextHandle&& handle) noexcept {
+        if (!handle || handle.use_count() != 1) return;
+        if (handle->format != PreparedTextFormat::Deterministic || handle->platform_runs) return;
+        if (free_prepared.size() >= kMaxRecycledPrepared) return;
+        auto mutable_ptr = std::const_pointer_cast<PreparedText>(std::move(handle));
+        mutable_ptr->bounds = {};
+        mutable_ptr->first_baseline = 0.0f;
+        mutable_ptr->glyphs.clear();
+        free_prepared.push_back(std::move(mutable_ptr));
+    }
 
     Result invoke(std::string_view text, uint32_t font_token, float font_size,
-                  float width, FontVariantNumeric numeric) {
+                  float width, FontVariantNumeric numeric,
+                  std::shared_ptr<PreparedText> recycled) {
         ++calls;
         if (backend == TextBackend::Deterministic && numeric == FontVariantNumeric::TabularNums) {
-            auto prepared = std::make_shared<PreparedText>();
+            auto prepared = recycled ? std::move(recycled) : std::make_shared<PreparedText>();
             prepared->bounds = layout_sim_paragraph(text, font_token, font_size, width, prepared.get());
             return {prepared->bounds, std::move(prepared)};
         }
@@ -1173,13 +1246,18 @@ struct TextMeasureBridge::Impl {
         return {SimFontMetrics::measure(text, font_token, font_size, width), {}};
     }
 
-    const size_t capacity;
+    size_t capacity;
     const TextMeasure host_measure;
     const TextBackend backend;
     mutable std::mutex mutex;
     std::atomic<uint64_t> generation{0};
-    std::list<Entry> entries;
-    std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> index;
+    std::vector<Entry> slots;
+    std::vector<size_t> buckets;
+    std::vector<std::shared_ptr<PreparedText>> free_prepared;
+    size_t bucket_mask = 0;
+    size_t live = 0;
+    size_t newest = kNone;
+    size_t oldest = kNone;
     uint64_t hits = 0, misses = 0, evictions = 0;
     std::atomic<uint64_t> calls{0};
 };
@@ -1206,58 +1284,111 @@ TextMeasureBridge::Result TextMeasureBridge::lookup(std::string_view text, TextF
                         std::bit_cast<uint32_t>(font_size), std::bit_cast<uint32_t>(width), numeric};
     for (;;) {
         uint64_t observed_generation;
+        std::shared_ptr<PreparedText> recycled;
         {
             const std::lock_guard lock(impl_->mutex);
-            if (!impl_->entries.empty()) {
-                const auto& front = impl_->entries.front();
+            if (impl_->newest != Impl::kNone) {
+                const auto& front = impl_->slots[impl_->newest];
                 if (front.key == key && front.text == text) {
                     ++impl_->hits;
                     return front.result;
                 }
             }
-            const auto found = impl_->index.find(key);
-            if (found != impl_->index.end() && found->second->text == text) {
-                ++impl_->hits;
-                impl_->entries.splice(impl_->entries.begin(), impl_->entries, found->second);
-                return found->second->result;
+            if (impl_->live > 0) {
+                for (size_t i = impl_->buckets[impl_->bucket_of(key)];
+                     i != Impl::kNone;
+                     i = impl_->slots[i].bucket_next) {
+                    auto& e = impl_->slots[i];
+                    if (e.key == key && e.text == text) {
+                        ++impl_->hits;
+                        impl_->promote(i);
+                        return e.result;
+                    }
+                }
             }
             ++impl_->misses;
             observed_generation = impl_->generation.load(std::memory_order_relaxed);
+            if (impl_->backend == TextBackend::Deterministic &&
+                numeric == FontVariantNumeric::TabularNums &&
+                !impl_->free_prepared.empty()) {
+                recycled = std::move(impl_->free_prepared.back());
+                impl_->free_prepared.pop_back();
+            }
         }
 
-        auto result = impl_->invoke(text, font_token, font_size, width, numeric);
+        auto result = impl_->invoke(text, font_token, font_size, width, numeric, std::move(recycled));
         const std::lock_guard lock(impl_->mutex);
         if (impl_->generation.load(std::memory_order_relaxed) != observed_generation) continue;
         if (impl_->capacity == 0) return result;
-        const auto found = impl_->index.find(key);
-        if (found != impl_->index.end()) {
-            // Another caller may have measured the same key while the lock was released.
-            // Keep the existing entry if the fingerprint collides with different text.
-            if (found->second->text != text) return result;
-            impl_->entries.splice(impl_->entries.begin(), impl_->entries, found->second);
-            return found->second->result;
+
+        const size_t b = impl_->bucket_of(key);
+        for (size_t i = impl_->buckets[b]; i != Impl::kNone; i = impl_->slots[i].bucket_next) {
+            auto& e = impl_->slots[i];
+            if (e.key == key) {
+                if (e.text != text) return result;
+                impl_->promote(i);
+                return e.result;
+            }
         }
-        impl_->entries.push_front({key, std::string(text), result});
-        try {
-            impl_->index.emplace(key, impl_->entries.begin());
-        } catch (...) {
-            impl_->entries.pop_front();
-            throw;
-        }
-        if (impl_->index.size() > impl_->capacity) {
-            impl_->index.erase(impl_->entries.back().key);
-            impl_->entries.pop_back();
+
+        size_t idx = impl_->live;
+        if (impl_->live < impl_->capacity) {
+            ++impl_->live;
+        } else {
+            idx = impl_->oldest;
             ++impl_->evictions;
+            size_t* link = &impl_->buckets[impl_->bucket_of(impl_->slots[idx].key)];
+            while (*link != idx) link = &impl_->slots[*link].bucket_next;
+            *link = impl_->slots[idx].bucket_next;
+            impl_->try_recycle_locked(std::move(impl_->slots[idx].result.prepared));
         }
+
+        auto& slot = impl_->slots[idx];
+        slot.key = key;
+        slot.text.assign(text);
+        slot.result = result;
+        slot.bucket_next = impl_->buckets[b];
+        impl_->buckets[b] = idx;
+        impl_->promote(idx);
         return result;
     }
+}
+
+void TextMeasureBridge::recycle_if_unique(PreparedTextHandle&& handle) noexcept {
+    if (!handle || handle.use_count() != 1) return;
+    if (handle->format != PreparedTextFormat::Deterministic || handle->platform_runs) return;
+    const std::lock_guard lock(impl_->mutex);
+    impl_->try_recycle_locked(std::move(handle));
+}
+
+void TextMeasureBridge::ensure_min_capacity(size_t min_capacity) {
+    const std::lock_guard lock(impl_->mutex);
+    if (impl_->capacity == 0 || min_capacity <= impl_->capacity) return;
+    const size_t new_cap = std::bit_ceil(min_capacity);
+    const size_t new_buckets = std::bit_ceil(std::max<size_t>(8, new_cap * 2));
+    impl_->slots.resize(new_cap);
+    impl_->buckets.assign(new_buckets, Impl::kNone);
+    impl_->bucket_mask = new_buckets - 1;
+    impl_->capacity = new_cap;
+    for (size_t i = 0; i < impl_->live; ++i) {
+        const size_t b = impl_->bucket_of(impl_->slots[i].key);
+        impl_->slots[i].bucket_next = impl_->buckets[b];
+        impl_->buckets[b] = i;
+    }
+    impl_->free_prepared.reserve(std::min<size_t>(new_cap, Impl::kMaxRecycledPrepared));
 }
 
 void TextMeasureBridge::invalidate() {
     const std::lock_guard lock(impl_->mutex);
     impl_->generation.fetch_add(1, std::memory_order_acq_rel);
-    impl_->entries.clear();
-    impl_->index.clear();
+    for (size_t i = 0; i < impl_->live; ++i) {
+        impl_->try_recycle_locked(std::move(impl_->slots[i].result.prepared));
+        impl_->slots[i].result = {};
+        impl_->slots[i].newer = impl_->slots[i].older = impl_->slots[i].bucket_next = Impl::kNone;
+    }
+    std::fill(impl_->buckets.begin(), impl_->buckets.end(), Impl::kNone);
+    impl_->live = 0;
+    impl_->newest = impl_->oldest = Impl::kNone;
 }
 
 uint64_t TextMeasureBridge::generation() const noexcept {
@@ -1274,11 +1405,14 @@ void TextMeasureBridge::add_hits(uint64_t count) noexcept {
     impl_->hits += count;
 }
 
-size_t TextMeasureBridge::capacity() const noexcept { return impl_->capacity; }
+size_t TextMeasureBridge::capacity() const noexcept {
+    const std::lock_guard lock(impl_->mutex);
+    return impl_->capacity;
+}
 
 size_t TextMeasureBridge::size() const noexcept {
     const std::lock_guard lock(impl_->mutex);
-    return impl_->index.size();
+    return impl_->live;
 }
 
 uint64_t TextMeasureBridge::cache_hits() const noexcept {
@@ -1359,7 +1493,8 @@ LayoutPipeline::LayoutPipeline(Viewport viewport, size_t cache_capacity, TextMea
              std::pmr::vector<NodeId>{&frame_memory_}, std::pmr::vector<NodeId>{&frame_memory_}},
       text_cache_(cache_capacity, measure, backend),
       measure_bridge_(cache_capacity, backend == TextBackend::Native ? nullptr : measure, backend),
-      text_backend_(backend) {
+      text_backend_(backend),
+      auto_scale_text_cache_(cache_capacity == 256 && measure == nullptr) {
     validate_viewport(viewport);
     if (!std::isfinite(quantum.w) || !std::isfinite(quantum.h) || quantum.w < 0 || quantum.h < 0)
         throw std::invalid_argument("invalid UI layout quantum");
@@ -1621,6 +1756,13 @@ NodeId LayoutPipeline::create_hir_node(
     // Older HIR used the rigid flag for every flex child. Derive it from layout instead.
     if (n.base_style->flex > 0) n.declared_boundaries &= ~BOUNDARY_RELAYOUT_RIGID;
     n.fingerprint = TextFingerprint::of(n.text);
+    if (has_text(n.primitive)) {
+        ++text_node_count_;
+        if (auto_scale_text_cache_ && text_node_count_ > 128) {
+            const size_t target = std::min<size_t>(4096, text_node_count_ * 4);
+            if (target > measure_bridge_.capacity()) measure_bridge_.ensure_min_capacity(target);
+        }
+    }
     link(id, parent, before);
     n.boundary_flags = boundaries(n);
     string_bytes_ = strings;
@@ -1707,6 +1849,8 @@ void LayoutPipeline::retire_subtree(NodeId id) {
     for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
         retire_subtree(child);
     }
+    if (!n.removed && has_text(n.primitive) && text_node_count_ > 0) --text_node_count_;
+    if (n.prepared) measure_bridge_.recycle_if_unique(std::move(n.prepared));
     n.removed = true;
     n.children_prepaint_dirty = false;
     if (n.has_virtual_accessibility) {
@@ -2333,6 +2477,9 @@ void LayoutPipeline::update_prepared_text(Node& n, Rect inner) {
     auto [bounds, prepared] = measure_text(n, inner.w);
     if (n.prepared != prepared || n.text_box.x != inner.x || n.text_box.y != inner.y)
         n.text_dirty = true;
+    if (n.prepared && n.prepared != prepared) {
+        measure_bridge_.recycle_if_unique(std::move(n.prepared));
+    }
     n.prepared = std::move(prepared);
     n.text_overflow = outside({inner.x, inner.y, bounds.w, bounds.h}, inner);
     n.text_box = inner;
