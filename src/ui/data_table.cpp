@@ -140,12 +140,16 @@ void DataTable::Impl::render(Viewport next_viewport, double next_x, double next_
     const size_t total_cells = row_count_win * col_count_win;
     row_keys_scratch.clear();
     if (row_keys_scratch.capacity() < row_count_win) row_keys_scratch.reserve(row_count_win);
-    if (cells_scratch.size() < total_cells) cells_scratch.resize(total_cells);
+    if (cells_scratch.size() < total_cells) {
+        const size_t old_sz = cells_scratch.size();
+        cells_scratch.resize(total_cells);
+        for (size_t k = old_sz; k < total_cells; ++k) cells_scratch[k].reserve(64);
+    }
     size_t write_idx = 0;
     for (size_t row = next_rows.begin; row < next_rows.end; ++row) {
         row_keys_scratch.push_back(source.row_key(row));
         for (size_t column = next_cols.begin; column < next_cols.end; ++column) {
-            cells_scratch[write_idx++] = source.cell(row, column);
+            source.cell_into(row, column, cells_scratch[write_idx++]);
         }
     }
 
@@ -266,7 +270,10 @@ void DataTable::Impl::render(Viewport next_viewport, double next_x, double next_
                 cell_style.paint.color = 0x172033ff;
                 const NodeId cnode = mount(window, mounted.node, PrimitiveKind::Text, Role::Cell,
                                            cell_style, text, text);
-                mounted.cells.push_back({cnode, col_w, row_height, text});
+                std::string initial_text;
+                initial_text.reserve(std::max<size_t>(64, text.size()));
+                initial_text.assign(text);
+                mounted.cells.push_back({cnode, col_w, row_height, std::move(initial_text)});
                 window.on(cnode, EventKind::Click, [this, i](SimWindow&, const SimEvent&) {
                     select(rows.begin + i, TableSelection::Replace);
                 });
@@ -281,6 +288,7 @@ void DataTable::Impl::render(Viewport next_viewport, double next_x, double next_
                 mc.height = row_height;
             }
             if (mc.text != text) {
+                if (mc.text.capacity() < text.size()) mc.text.reserve(std::max<size_t>(64, std::bit_ceil(text.size())));
                 mc.text.assign(text);
                 window.set_text(mc.node, mc.text);
                 window.set_name(mc.node, mc.text);

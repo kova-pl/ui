@@ -228,13 +228,15 @@ private:
                                           uint32_t font_token, float font_size, float width,
                                           TextMeasure measure);
     Entry* find(const Key& key, std::string_view text);
-    void store(const Key& key, ShapedText shape, PreparedTextHandle prepared, std::string text);
-    static PreparedTextHandle prepare_fallback(std::string_view text, uint32_t font, float size, float width);
+    void store(const Key& key, ShapedText shape, PreparedTextHandle prepared, std::string_view text);
+    static PreparedTextHandle prepare_fallback(std::string_view text, uint32_t font, float size, float width,
+                                               std::shared_ptr<PreparedText> recycled = {});
     friend PreparedTextHandle prepare_native_text(std::string_view, uint32_t, float, float, FontVariantNumeric);
     void promote(size_t index) noexcept;
 
     std::vector<Entry> entries_;
     std::vector<size_t> buckets_;
+    std::vector<std::shared_ptr<PreparedText>> free_prepared_;
     TextMeasure measure_;
     TextBackend backend_;
     size_t size_ = 0, newest_ = none, oldest_ = none;

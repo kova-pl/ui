@@ -1,6 +1,7 @@
 #include "workbench_layout.hpp"
 
 #include "../view_backend/utf8.hpp"
+#include <charconv>
 #include <unordered_map>
 #include <unicode/uchar.h>
 
@@ -457,6 +458,7 @@ struct DiffView::Impl {
     std::optional<size_t> unified_anchor;
     std::vector<MountedDiffRow> mounted;
     std::string line_buf;
+    std::string gutter_buf;
     std::vector<TextSpanRun> spans_buf;
 
     Impl(SimWindow& window, Viewport viewport, DiffModel model, DiffMode mode, float height)
@@ -512,13 +514,19 @@ void DiffView::Impl::render_pane(NodeId row, DiffPane& pane, float width, bool r
     number_style.paint.color = gutter_fg;
     patch(window, pane.numbers, number_style);
     if (rebind) {
-        std::string numbers;
+        gutter_buf.clear();
         if (line) {
-            if (previous) numbers = std::to_string(*previous) + "   ";
-            numbers += mark;
-            numbers += std::to_string(line->number);
+            char digits[24];
+            if (previous) {
+                const auto r = std::to_chars(digits, digits + sizeof(digits), *previous);
+                gutter_buf.append(digits, static_cast<size_t>(r.ptr - digits));
+                gutter_buf.append("   ", 3);
+            }
+            gutter_buf.append(mark);
+            const auto r = std::to_chars(digits, digits + sizeof(digits), line->number);
+            gutter_buf.append(digits, static_cast<size_t>(r.ptr - digits));
         }
-        window.set_text(pane.numbers, numbers);
+        window.set_text(pane.numbers, gutter_buf);
     }
     auto content_style = box(width - gutter_width, height, Direction::Row);
     const auto columns = index ? text_window(x, content_style.width, mono_advance) : WorkbenchRange{};

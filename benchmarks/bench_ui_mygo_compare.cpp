@@ -688,6 +688,12 @@ public:
         if (column == 1) return c.subject;
         return c.meta;
     }
+    void cell_into(size_t row, size_t column, std::string& out) const override {
+        const auto& c = commits_[row];
+        if (column == 0) out.assign(c.sha);
+        else if (column == 1) out.assign(c.subject);
+        else out.assign(c.meta);
+    }
 
 private:
     struct Entry {
@@ -817,6 +823,21 @@ public:
         char buf[16]{};
         const auto scaled = static_cast<uint32_t>((row * 7919u) % 100'000u);
         return std::string(format_cents(buf, scaled));
+    }
+    void cell_into(size_t row, size_t column, std::string& out) const override {
+        if (column == 0) {
+            char buf[32] = "Item ";
+            auto res = std::to_chars(buf + 5, buf + sizeof(buf), row);
+            out.assign(buf, static_cast<size_t>(res.ptr - buf));
+            return;
+        }
+        if (column == 1) {
+            out.assign(subtitles_[row & 1023u]);
+            return;
+        }
+        char buf[16]{};
+        const auto scaled = static_cast<uint32_t>((row * 7919u) % 100'000u);
+        out.assign(format_cents(buf, scaled));
     }
 
 private:

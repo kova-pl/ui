@@ -176,7 +176,7 @@ PreparedTextCache::Entry* PreparedTextCache::find(const Key& key, std::string_vi
 }
 
 void PreparedTextCache::store(const Key& key, ShapedText shape, PreparedTextHandle prepared,
-                              std::string text) {
+                              std::string_view text) {
     if (entries_.empty()) return;
     const auto bucket_id = bucket(key);
     size_t index = size_;
@@ -187,12 +187,25 @@ void PreparedTextCache::store(const Key& key, ShapedText shape, PreparedTextHand
         size_t* link = &buckets_[bucket(entries_[index].key)];
         while (*link != index) link = &entries_[*link].bucket_next;
         *link = entries_[index].bucket_next;
+        auto& old_prep = entries_[index].prepared;
+        if (old_prep && old_prep.use_count() == 1 &&
+            old_prep->format == PreparedTextFormat::Deterministic && !old_prep->platform_runs &&
+            free_prepared_.size() < entries_.size()) {
+            auto recycled = std::const_pointer_cast<PreparedText>(std::move(old_prep));
+            recycled->bounds = {};
+            recycled->first_baseline = 0.0f;
+            recycled->glyphs.clear();
+            free_prepared_.push_back(std::move(recycled));
+        }
     }
     Entry& entry = entries_[index];
     entry.key = key;
     entry.shape = shape;
     entry.prepared = std::move(prepared);
-    entry.text = std::move(text);
+    if (entry.text.capacity() < text.size()) {
+        entry.text.reserve(std::max<size_t>(64, std::bit_ceil(text.size())));
+    }
+    entry.text.assign(text);
     entry.bucket_next = buckets_[bucket_id];
     buckets_[bucket_id] = index;
     promote(index);
@@ -206,8 +219,12 @@ ShapedTextRun PreparedTextCache::shape(std::string_view text, TextFingerprint co
 }
 
 PreparedTextHandle PreparedTextCache::prepare_fallback(std::string_view text, uint32_t font,
-                                                       float size, float width) {
-    auto prepared = std::make_shared<PreparedText>();
+                                                       float size, float width,
+                                                       std::shared_ptr<PreparedText> recycled) {
+    auto prepared = recycled ? std::move(recycled) : std::make_shared<PreparedText>();
+    prepared->bounds = {};
+    prepared->first_baseline = 0.0f;
+    prepared->glyphs.clear();
     if (text.empty()) return prepared;
     prepared->first_baseline = size * 0.9f;
     ShapedTextRun run(text, glyph_advance(font, size), size * 1.2f, width);
@@ -234,10 +251,15 @@ PreparedTextHandle PreparedTextCache::prepare(std::string_view text, TextFingerp
                   Key::Kind::Prepared, numeric};
     if (auto* entry = find(key, text)) return entry->prepared;
     const float constraint = native ? width : bucket_width(key.width_bucket);
-    auto prepared = backend_ == TextBackend::Native
+    std::shared_ptr<PreparedText> recycled;
+    if (!native && !free_prepared_.empty()) {
+        recycled = std::move(free_prepared_.back());
+        free_prepared_.pop_back();
+    }
+    auto prepared = native
         ? prepare_native_text(text, font, size, constraint, numeric)
-        : prepare_fallback(text, font, size, constraint);
-    store(key, prepared->bounds, prepared, std::string(text));
+        : prepare_fallback(text, font, size, constraint, std::move(recycled));
+    store(key, prepared->bounds, prepared, text);
     return prepared;
 }
 

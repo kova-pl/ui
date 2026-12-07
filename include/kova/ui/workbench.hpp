@@ -32,6 +32,10 @@ public:
     [[nodiscard]] virtual size_t row_count() const = 0;
     [[nodiscard]] virtual TableRowKey row_key(size_t row) const = 0;
     [[nodiscard]] virtual std::string cell(size_t row, size_t column) const = 0;
+    // Optional zero-allocation path writing directly into a caller-reused string buffer.
+    virtual void cell_into(size_t row, size_t column, std::string& out) const {
+        out = cell(row, column);
+    }
     [[nodiscard]] virtual std::string label(size_t row) const { return cell(row, 0); }
     // Return true after publishing a new order. Remote sources can publish
     // later and the caller can then refresh the table.
