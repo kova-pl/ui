@@ -77,6 +77,39 @@ NodeSpec box(float width, float height) {
     return node;
 }
 
+void test_plan_layers_flat_band_pruning() {
+    Win32ContractNode root{.id = 10, .parent = kNoNode, .surface = Win32Surface::View,
+                           .bounds = {0, 0, 400, 300}};
+    Win32ContractNode group{.id = 20, .parent = 10, .surface = Win32Surface::Scroll,
+                            .bounds = {10, 20, 200, 150}};
+    group.composite.opacity = 0.5f;
+    group.composite.scroll_y = 12.0f;
+    Win32ContractNode gpu_child{.id = 30, .parent = 20, .surface = Win32Surface::Canvas,
+                                .bounds = {5, 10, 100, 80}};
+    Win32ContractNode after_gpu{.id = 40, .parent = 10, .surface = Win32Surface::Text,
+                                .bounds = {0, 180, 120, 24}};
+    Win32ContractNode modal{.id = 50, .parent = 10, .surface = Win32Surface::Overlay,
+                            .bounds = {40, 40, 120, 90}};
+    const std::array tree{root, group, gpu_child, after_gpu, modal};
+    // Duplicate surface binding for node 30 verifies last-write-wins deduplication.
+    const std::array bindings{
+        Win32SurfaceBinding{30, Win32LayerKind::WebView2},
+        Win32SurfaceBinding{30, Win32LayerKind::GpuView},
+    };
+    const auto layers = plan_win32_layers(tree, bindings, 2.0f);
+    check(layers.size() == 5, "expected D2D + OpacityGroup + D2D + GpuView + trailing D2D(overlay)");
+    check(layers[0].kind == Win32LayerKind::Direct2D && layers[0].paint_nodes == std::vector<NodeId>{10});
+    check(layers[1].kind == Win32LayerKind::OpacityGroup && layers[1].node_id == 20 &&
+          approximately(layers[1].opacity, 0.5f));
+    check(layers[2].kind == Win32LayerKind::Direct2D && layers[2].parent_group == 20 &&
+          layers[2].paint_nodes == std::vector<NodeId>{20, 30});
+    check(layers[3].kind == Win32LayerKind::GpuView && layers[3].node_id == 30 &&
+          layers[3].parent_group == 20 && layers[3].scroll_clip.has_value());
+    check(layers[4].kind == Win32LayerKind::Direct2D && layers[4].parent_group == kNoNode &&
+          layers[4].paint_nodes == std::vector<NodeId>{40} &&
+          layers[4].overlay_nodes == std::vector<NodeId>{50});
+}
+
 void test_composition_paint_order() {
     Win32NativeHost host;
     SimWindow sim({120, 80});
@@ -1806,6 +1839,7 @@ void test_ole_transfer_data_object() {
 } // namespace
 
 int main() {
+    test_plan_layers_flat_band_pruning();
     test_composition_paint_order();
     constexpr auto color = kova::ui::rgba8_from_rrggbbaa(0x1258b980);
     static_assert(color.r == 0x12 && color.g == 0x58 &&

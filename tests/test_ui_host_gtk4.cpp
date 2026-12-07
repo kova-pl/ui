@@ -493,6 +493,53 @@ void test_all_primitives_and_parity() {
 #endif
 }
 
+void test_coalesced_shape_dirty_and_same_batch_replace() {
+    FrameArena arena(4096);
+    KovaMountOp root_op{};
+    root_op.opcode = KOVA_MOUNT_CREATE_NODE;
+    root_op.node_id = 1;
+    root_op.payload.create = {{kNoNode, kNoNode}, 1, static_cast<uint8_t>(View),
+                              static_cast<uint8_t>(Role::Group), 0, 0, {}};
+    arena.push(root_op);
+
+    KovaMountOp child_op{};
+    child_op.opcode = KOVA_MOUNT_CREATE_NODE;
+    child_op.node_id = 2;
+    child_op.payload.create = {{1, kNoNode}, 2, static_cast<uint8_t>(Text),
+                               static_cast<uint8_t>(Role::Text), 0, 0, {}};
+    arena.push(child_op);
+
+    // Emit multiple bounds + text updates and a remove + recreate of the same ID in one batch.
+    KovaMountOp bounds{};
+    bounds.opcode = KOVA_MOUNT_SET_BOUNDS;
+    bounds.node_id = 2;
+    bounds.payload.bounds = {{0, 0, 80, 24}, 0};
+    arena.push(bounds);
+
+    KovaMountOp text{};
+    text.opcode = KOVA_MOUNT_SET_TEXT;
+    text.node_id = 2;
+    text.payload.text = {arena.copy_string("stale"), 0, 14};
+    arena.push(text);
+
+    KovaMountOp remove{};
+    remove.opcode = KOVA_MOUNT_REMOVE_NODE;
+    remove.node_id = 2;
+    arena.push(remove);
+
+    arena.push(child_op);
+    bounds.payload.bounds = {{0, 0, 160, 28}, 0};
+    arena.push(bounds);
+    text.payload.text = {arena.copy_string("fresh text"), 0, 16};
+    arena.push(text);
+
+    Gtk4NativeHost host({400, 200});
+    host.apply_mount_batch(arena.seal());
+    check(host.node(2).text == "fresh text");
+    check(host.node(2).text_measurement.width > 0 && host.node(2).text_measurement.height > 0,
+          "recreated text node in same batch must still measure shape");
+}
+
 void test_owned_batch_memory() {
     FrameArena arena(4096);
     KovaMountOp create{};
@@ -2334,6 +2381,7 @@ int main(int argc, char** argv) {
     const std::array tests{
         test_gpu_view,
         test_all_primitives_and_parity,
+        test_coalesced_shape_dirty_and_same_batch_replace,
         test_owned_batch_memory,
         test_dirty_tiers_and_repaint_isolation,
         test_keyed_hir_reorder_and_removal,

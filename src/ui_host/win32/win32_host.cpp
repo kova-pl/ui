@@ -14,7 +14,6 @@
 #include <ranges>
 #include <sstream>
 #include <stdexcept>
-#include <unordered_set>
 #include <utility>
 
 #ifdef _WIN32
@@ -651,22 +650,61 @@ std::vector<Win32Layer> plan_layers(Nodes&& nodes,
         return layers;
     }
 
-    std::unordered_map<NodeId, Win32LayerKind> external;
-    std::unordered_set<NodeId> external_subtrees;
+    const size_t node_count = std::ranges::size(nodes);
+    std::vector<std::pair<NodeId, uint32_t>> node_slots;
+    node_slots.reserve(node_count);
+    uint32_t next_slot = 0;
+    for (const auto& node : nodes) {
+        node_slots.emplace_back(node.id, next_slot++);
+    }
+    std::sort(node_slots.begin(), node_slots.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    const auto find_slot = [&](NodeId id) -> std::optional<uint32_t> {
+        const auto it = std::lower_bound(
+            node_slots.begin(), node_slots.end(), id,
+            [](const auto& entry, NodeId target) { return entry.first < target; });
+        if (it == node_slots.end() || it->first != id) return std::nullopt;
+        return it->second;
+    };
+
+    std::vector<std::pair<NodeId, Win32LayerKind>> external;
+    external.reserve(surfaces.size());
+    std::vector<uint8_t> external_subtrees(node_count, 0);
     for (const auto& surface : surfaces) {
         if (surface.kind == Win32LayerKind::GpuView || surface.kind == Win32LayerKind::WebView2) {
-            external[surface.node_id] = surface.kind;
-            external_subtrees.insert(surface.node_id);
+            external.emplace_back(surface.node_id, surface.kind);
+            if (const auto slot = find_slot(surface.node_id)) external_subtrees[*slot] = 1;
         }
     }
-    for (const auto& node : nodes | std::views::reverse) {
-        if (node.parent != kNoNode && external_subtrees.contains(node.id)) external_subtrees.insert(node.parent);
+    std::stable_sort(external.begin(), external.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    if (!external.empty()) {
+        size_t out = 0;
+        for (size_t i = 0; i < external.size(); ++i) {
+            if (i + 1 < external.size() && external[i + 1].first == external[i].first) continue;
+            external[out++] = external[i];
+        }
+        external.resize(out);
     }
-    std::unordered_map<NodeId, Geometry> child_geometry;
-    child_geometry.reserve(nodes.size());
+
+    uint32_t rev_slot = static_cast<uint32_t>(node_count);
+    for (const auto& node : nodes | std::views::reverse) {
+        --rev_slot;
+        if (node.parent != kNoNode && external_subtrees[rev_slot]) {
+            if (const auto parent_slot = find_slot(node.parent)) external_subtrees[*parent_slot] = 1;
+        }
+    }
+    std::vector<Geometry> child_geometry(node_count);
     std::vector<Win32Layer> overlays;
+    uint32_t cur_slot = 0;
     for (const auto& node : nodes) {
-        auto geometry = node.parent == kNoNode ? Geometry{} : child_geometry.at(node.parent);
+        const uint32_t slot_idx = cur_slot++;
+        Geometry geometry{};
+        if (node.parent != kNoNode) {
+            const auto parent_slot = find_slot(node.parent);
+            if (!parent_slot) throw std::out_of_range("unknown Win32 layer parent");
+            geometry = child_geometry[*parent_slot];
+        }
         const auto& bounds = node.bounds;
         const auto& composite = node.composite;
         geometry.transform = concatenate(
@@ -679,7 +717,7 @@ std::vector<Win32Layer> plan_layers(Nodes&& nodes,
         auto& order = geometry.overlay ? overlays : layers;
         // An effect on a common parent blends the already-composited subtree.
         // Pure Direct2D subtrees can keep their existing render-target layers.
-        if (opacity < 1 && external_subtrees.contains(node.id)) {
+        if (opacity < 1 && external_subtrees[slot_idx]) {
             auto& group = order.emplace_back();
             group.kind = Win32LayerKind::OpacityGroup;
             group.node_id = node.id;
@@ -696,7 +734,10 @@ std::vector<Win32Layer> plan_layers(Nodes&& nodes,
         const float width = bounds.w * scale;
         const float height = bounds.h * scale;
 
-        if (const auto surface = external.find(node.id); surface != external.end()) {
+        const auto surface = std::lower_bound(
+            external.begin(), external.end(), node.id,
+            [](const auto& entry, NodeId target) { return entry.first < target; });
+        if (surface != external.end() && surface->first == node.id) {
             auto& layer = order.emplace_back();
             layer.kind = surface->second;
             layer.node_id = node.id;
@@ -716,7 +757,7 @@ std::vector<Win32Layer> plan_layers(Nodes&& nodes,
                 {1, 0, 0, 1, -composite.scroll_x * scale, -composite.scroll_y * scale},
                 geometry.transform);
         }
-        child_geometry.emplace(node.id, geometry);
+        child_geometry[slot_idx] = geometry;
     }
     auto first_overlay = overlays.begin();
     if (first_overlay != overlays.end() && first_overlay->kind == Win32LayerKind::Direct2D &&
@@ -1024,11 +1065,13 @@ struct LayeredGraphics {
         return true;
     }
 
-    bool prepare_groups(const std::unordered_set<NodeId>& group_ids) noexcept {
+    bool prepare_groups(std::span<const NodeId> group_ids) noexcept {
         for (const auto& entry : groups) {
             if (FAILED(entry.second.visual->RemoveAllVisuals())) return false;
         }
-        std::erase_if(groups, [&](const auto& entry) { return !group_ids.contains(entry.first); });
+        std::erase_if(groups, [&](const auto& entry) {
+            return !std::binary_search(group_ids.begin(), group_ids.end(), entry.first);
+        });
         return true;
     }
 };
@@ -1230,6 +1273,9 @@ struct Win32NativeHost::Impl {
     ID2D1HwndRenderTarget* render_target = nullptr;
     std::unique_ptr<LayeredGraphics> layered;
     std::vector<Win32Layer> layers;
+    std::vector<NodeId> band_nodes_scratch;
+    std::vector<NodeId> band_overlays_scratch;
+    std::vector<NodeId> group_ids_scratch;
     std::optional<SurfaceMap> pending_surfaces;
     enum class DeferredClose { None, WindowMessage, Host };
     DeferredClose deferred_close = DeferredClose::None;
@@ -2404,8 +2450,8 @@ struct Win32NativeHost::Impl {
     void draw_node(ID2D1RenderTarget& target, ID2D1SolidColorBrush& brush,
                    const Win32ContractNode& node,
                    const D2D1::Matrix3x2F& parent_transform,
-                   const std::unordered_set<NodeId>* paint_nodes,
-                   const std::unordered_set<NodeId>* composition_groups) noexcept {
+                   const std::vector<NodeId>* paint_nodes,
+                   const std::vector<NodeId>* composition_groups) noexcept {
         const auto& bounds = node.bounds;
         const auto& composite = node.composite;
         const float opacity = std::clamp(composite.opacity, 0.0f, 1.0f);
@@ -2420,7 +2466,8 @@ struct Win32NativeHost::Impl {
         // Composite the whole subtree together so overlapping children blend
         // before group opacity is applied.
         ID2D1Layer* layer = nullptr;
-        if (opacity < 1 && (!composition_groups || !composition_groups->contains(node.id))) {
+        if (opacity < 1 && (!composition_groups ||
+            !std::binary_search(composition_groups->begin(), composition_groups->end(), node.id))) {
             if (FAILED(target.CreateLayer(nullptr, &layer))) return;
             auto params = D2D1::LayerParameters();
             params.opacity = opacity;
@@ -2428,7 +2475,7 @@ struct Win32NativeHost::Impl {
         }
 
         const D2D1_RECT_F rect{0, 0, bounds.w, bounds.h};
-        if (!paint_nodes || paint_nodes->contains(node.id)) {
+        if (!paint_nodes || std::binary_search(paint_nodes->begin(), paint_nodes->end(), node.id)) {
             const float maximum_radius = std::min(bounds.w, bounds.h) / 2;
             const float radius = std::clamp(node.paint.radius, 0.0f, maximum_radius);
             if (ui::rgba8_from_rrggbbaa(node.paint.bg).a != 0) {
@@ -2477,30 +2524,32 @@ struct Win32NativeHost::Impl {
 
     HRESULT draw_frame(ID2D1RenderTarget& target, const Win32Layer* band = nullptr,
                        bool clear_background = true,
-                       const std::unordered_set<NodeId>* composition_groups = nullptr) {
+                       const std::vector<NodeId>* composition_groups = nullptr) {
         ComPtr<ID2D1SolidColorBrush> brush;
         const HRESULT result = target.CreateSolidColorBrush(D2D1_COLOR_F{1, 1, 1, 1}, brush.GetAddressOf());
         if (FAILED(result)) return result;
 
-        const auto draw_roots = [&](const std::unordered_set<NodeId>* paint_nodes) {
+        const auto draw_roots = [&](const std::vector<NodeId>* paint_nodes) {
             for (const auto root_id : roots) {
                 draw_node(target, *brush.Get(), require_node(root_id), D2D1::Matrix3x2F::Identity(),
                           paint_nodes, composition_groups);
             }
         };
-        std::unordered_set<NodeId> nodes_in_band;
-        std::unordered_set<NodeId> overlays_in_band;
+        band_nodes_scratch.clear();
+        band_overlays_scratch.clear();
         if (band) {
-            nodes_in_band.insert(band->paint_nodes.begin(), band->paint_nodes.end());
-            overlays_in_band.insert(band->overlay_nodes.begin(), band->overlay_nodes.end());
+            band_nodes_scratch.assign(band->paint_nodes.begin(), band->paint_nodes.end());
+            std::sort(band_nodes_scratch.begin(), band_nodes_scratch.end());
+            band_overlays_scratch.assign(band->overlay_nodes.begin(), band->overlay_nodes.end());
+            std::sort(band_overlays_scratch.begin(), band_overlays_scratch.end());
         }
         target.BeginDraw();
         const bool transparent = !clear_background ||
                                  (backdrop != WinBackdrop::None && backdrop != WinBackdrop::Automatic);
         target.Clear(transparent ? D2D1_COLOR_F{0, 0, 0, 0}
                                  : D2D1_COLOR_F{0.08f, 0.08f, 0.09f, 1});
-        if (!band || !nodes_in_band.empty()) draw_roots(band ? &nodes_in_band : nullptr);
-        if (!overlays_in_band.empty()) draw_roots(&overlays_in_band);
+        if (!band || !band_nodes_scratch.empty()) draw_roots(band ? &band_nodes_scratch : nullptr);
+        if (!band_overlays_scratch.empty()) draw_roots(&band_overlays_scratch);
         return target.EndDraw();
     }
 
@@ -2516,12 +2565,15 @@ struct Win32NativeHost::Impl {
             release_render_target();
         }
         size_t band_count = 0;
-        std::unordered_set<NodeId> group_ids;
+        group_ids_scratch.clear();
         for (const auto& layer : layers) {
             if (layer.kind == Win32LayerKind::Direct2D) ++band_count;
-            else if (layer.kind == Win32LayerKind::OpacityGroup) group_ids.insert(layer.node_id);
+            else if (layer.kind == Win32LayerKind::OpacityGroup) group_ids_scratch.push_back(layer.node_id);
         }
-        if (FAILED(layered->root->RemoveAllVisuals()) || !layered->prepare_groups(group_ids) ||
+        std::sort(group_ids_scratch.begin(), group_ids_scratch.end());
+        group_ids_scratch.erase(std::unique(group_ids_scratch.begin(), group_ids_scratch.end()),
+                                group_ids_scratch.end());
+        if (FAILED(layered->root->RemoveAllVisuals()) || !layered->prepare_groups(group_ids_scratch) ||
             !layered->prepare_bands(pixel_size, band_count)) {
             return false;
         }
@@ -2533,7 +2585,7 @@ struct Win32NativeHost::Impl {
                 auto& band = layered->bands[band_index];
                 layered->d2d->SetTarget(band.bitmap.Get());
                 layered->d2d->SetDpi(static_cast<float>(dpi), static_cast<float>(dpi));
-                const HRESULT draw = draw_frame(*layered->d2d.Get(), &layer, band_index == 0, &group_ids);
+                const HRESULT draw = draw_frame(*layered->d2d.Get(), &layer, band_index == 0, &group_ids_scratch);
                 layered->d2d->SetTarget(nullptr);
                 if (FAILED(draw)) return false;
                 const HRESULT result = band.chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);

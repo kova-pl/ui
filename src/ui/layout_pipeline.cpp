@@ -653,25 +653,73 @@ bool line_break(std::span<const LineClass> text, size_t i) {
     return b != EM || (a != EB && !(text[i - 1].flags & unassigned_pictograph_flag));
 }
 
-struct Cluster {
-    size_t byte_offset;
-    float advance = 0;
-    bool newline = false, space = false, break_before = false;
+struct AsciiPropPair {
+    uint16_t line;
+    uint16_t grapheme;
 };
 
-std::vector<Cluster> make_clusters(std::string_view utf8, float font_size, float base_advance) {
+const std::array<AsciiPropPair, 128>& ascii_props() noexcept {
+    static const std::array<AsciiPropPair, 128> kTable = [] {
+        std::array<AsciiPropPair, 128> table{};
+        for (uint32_t c = 0; c < 128; ++c) {
+            table[c] = {
+                static_cast<uint16_t>(properties(line_properties, c)),
+                static_cast<uint16_t>(properties(grapheme_properties, c)),
+            };
+        }
+        return table;
+    }();
+    return kTable;
+}
+
+enum ClusterFlags : uint8_t {
+    kClusterNewline = 1u << 0,
+    kClusterSpace = 1u << 1,
+    kClusterBreakBefore = 1u << 2,
+};
+
+struct Cluster {
+    uint32_t byte_offset = 0;
+    float advance = 0.0f;
+    uint8_t flags = 0;
+
+    [[nodiscard]] bool newline() const noexcept { return (flags & kClusterNewline) != 0; }
+    [[nodiscard]] bool space() const noexcept { return (flags & kClusterSpace) != 0; }
+    [[nodiscard]] bool break_before() const noexcept { return (flags & kClusterBreakBefore) != 0; }
+};
+
+struct SimClusterScratch {
     std::vector<Scalar> scalars;
-    scalars.reserve(utf8.size());
+    std::vector<LineClass> line;
+    std::vector<size_t> line_index;
+};
+
+bool make_clusters_into(std::string_view utf8, float font_size, float base_advance,
+                        SimClusterScratch& scratch, std::vector<Cluster>& clusters) {
+    if (utf8.size() > UINT32_MAX) throw std::length_error("paragraph exceeds 4 GiB cluster limit");
+    const auto& ascii = ascii_props();
+    auto& scalars = scratch.scalars;
+    scalars.clear();
+    if (scalars.capacity() < utf8.size()) scalars.reserve(std::bit_ceil(std::max<size_t>(64, utf8.size())));
     for (size_t offset = 0; offset < utf8.size();) {
-        const auto [scalar, bytes] = decode_scalar(utf8, offset);
-        offset += bytes;
-        scalars.push_back({scalar, properties(line_properties, scalar),
-                           properties(grapheme_properties, scalar), bytes});
+        const auto lead = static_cast<uint8_t>(utf8[offset]);
+        if (lead < 0x80u) {
+            const auto p = ascii[lead];
+            scalars.push_back({lead, p.line, p.grapheme, 1});
+            ++offset;
+        } else {
+            const auto [scalar, bytes] = decode_scalar(utf8, offset);
+            offset += bytes;
+            scalars.push_back({scalar, properties(line_properties, scalar),
+                               properties(grapheme_properties, scalar), bytes});
+        }
     }
 
-    std::vector<LineClass> line;
-    std::vector<size_t> line_index(scalars.size(), 0);
-    line.reserve(scalars.size());
+    auto& line = scratch.line;
+    auto& line_index = scratch.line_index;
+    line.clear();
+    if (line.capacity() < scalars.size()) line.reserve(scalars.capacity());
+    line_index.assign(scalars.size(), 0);
     for (size_t i = 0; i < scalars.size(); ++i) {
         using enum LB;
         const auto& scalar = scalars[i];
@@ -687,13 +735,16 @@ std::vector<Cluster> make_clusters(std::string_view utf8, float font_size, float
         line.push_back({type, scalar.value, scalar.line, nonspace, ri});
     }
 
-    std::vector<Cluster> clusters;
-    clusters.reserve(scalars.size());
+    clusters.clear();
+    if (clusters.capacity() < scalars.size()) {
+        clusters.reserve(std::bit_ceil(std::max<size_t>(32, scalars.size())));
+    }
+    bool has_newline = false;
     size_t preceding_ri = 0;
     size_t offset = 0;
     for (size_t first = 0; first < scalars.size();) {
         size_t end = first;
-        const size_t cluster_offset = offset;
+        const auto cluster_offset = static_cast<uint32_t>(offset);
         bool wide = false, emoji = false, variation = false, visible = false;
         do {
             const auto& scalar = scalars[end++];
@@ -710,16 +761,120 @@ std::vector<Cluster> make_clusters(std::string_view utf8, float font_size, float
         const auto& lead = scalars[first];
         const auto lb = lead.lb();
         const bool newline = hard_break(lb);
+        has_newline |= newline;
         const float advance = lead.value == '\t' ? 4 * base_advance
             : wide || (emoji && variation) ? font_size
             : visible && !newline ? base_advance : 0.0f;
         const bool allowed = first && scalars[first - 1].lb() != LB::ZWJ &&
                              line_index[first] && line_break(line, line_index[first]);
-        clusters.push_back({cluster_offset, advance, newline, lb == LB::SP || lb == LB::ZW, allowed});
+        const uint8_t flags = static_cast<uint8_t>(
+            (newline ? kClusterNewline : 0u) |
+            ((lb == LB::SP || lb == LB::ZW) ? kClusterSpace : 0u) |
+            (allowed ? kClusterBreakBefore : 0u));
+        clusters.push_back({cluster_offset, advance, flags});
         first = end;
     }
-    return clusters;
+    return has_newline;
 }
+
+class SimClusterCache {
+public:
+    struct View {
+        std::span<const Cluster> clusters;
+        bool has_newline = false;
+    };
+
+    SimClusterCache() : slots_(kCapacity), buckets_(kBuckets, kNone) {}
+
+    [[nodiscard]] View get_or_build(std::string_view utf8, TextFingerprint content,
+                                    float font_size, float base_advance, uint8_t is_mono) {
+        const Key key{content, std::bit_cast<uint32_t>(font_size), is_mono};
+        if (newest_ != kNone) {
+            const auto& front = slots_[newest_];
+            if (front.key == key && front.text == utf8) {
+                return {front.clusters, front.has_newline};
+            }
+        }
+        const size_t b = bucket_of(key);
+        for (size_t i = buckets_[b]; i != kNone; i = slots_[i].bucket_next) {
+            if (slots_[i].key == key && slots_[i].text == utf8) {
+                promote(i);
+                return {slots_[i].clusters, slots_[i].has_newline};
+            }
+        }
+
+        size_t idx = live_;
+        if (live_ < kCapacity) {
+            ++live_;
+        } else {
+            idx = oldest_;
+            size_t* link = &buckets_[bucket_of(slots_[idx].key)];
+            while (*link != idx) link = &slots_[*link].bucket_next;
+            *link = slots_[idx].bucket_next;
+        }
+        auto& slot = slots_[idx];
+        slot.key = key;
+        if (slot.text.capacity() < utf8.size()) {
+            slot.text.reserve(std::bit_ceil(std::max<size_t>(32, utf8.size())));
+        }
+        slot.text.assign(utf8);
+        slot.has_newline = make_clusters_into(utf8, font_size, base_advance, scratch_, slot.clusters);
+        slot.bucket_next = buckets_[b];
+        buckets_[b] = idx;
+        promote(idx);
+        return {slot.clusters, slot.has_newline};
+    }
+
+private:
+    static constexpr size_t kCapacity = 256;
+    static constexpr size_t kBuckets = 512;
+    static constexpr size_t kNone = std::numeric_limits<size_t>::max();
+
+    struct Key {
+        TextFingerprint content{};
+        uint32_t font_size_bits = 0;
+        uint8_t is_mono = 0;
+        bool operator==(const Key&) const = default;
+    };
+
+    struct Entry {
+        Key key{};
+        std::string text;
+        std::vector<Cluster> clusters;
+        bool has_newline = false;
+        size_t newer = kNone;
+        size_t older = kNone;
+        size_t bucket_next = kNone;
+    };
+
+    [[nodiscard]] static size_t bucket_of(const Key& key) noexcept {
+        uint64_t h = key.content.hash;
+        h = (h ^ uint64_t{key.content.length}) * 1099511628211ull;
+        h = (h ^ uint64_t{key.font_size_bits}) * 1099511628211ull;
+        h = (h ^ uint64_t{key.is_mono}) * 1099511628211ull;
+        return static_cast<size_t>((h ^ (h >> 32)) & (kBuckets - 1));
+    }
+
+    void promote(size_t idx) noexcept {
+        if (idx == newest_) return;
+        auto& e = slots_[idx];
+        if (e.newer != kNone) slots_[e.newer].older = e.older;
+        if (e.older != kNone) slots_[e.older].newer = e.newer;
+        if (idx == oldest_) oldest_ = e.newer;
+        e.newer = kNone;
+        e.older = newest_;
+        if (newest_ != kNone) slots_[newest_].newer = idx;
+        newest_ = idx;
+        if (oldest_ == kNone) oldest_ = idx;
+    }
+
+    std::vector<Entry> slots_;
+    std::vector<size_t> buckets_;
+    SimClusterScratch scratch_;
+    size_t live_ = 0;
+    size_t newest_ = kNone;
+    size_t oldest_ = kNone;
+};
 
 bool scrolls(PrimitiveKind kind) {
     return kind == PrimitiveKind::Scroll || kind == PrimitiveKind::VirtualList;
@@ -1046,35 +1201,117 @@ Rect transformed(Viewport v, const Composite& m) {
 
 constexpr Composite identity{1, 0, 0, 1, 0, 0, 1, 0, 0};
 
-ShapedText layout_sim_paragraph(std::string_view text, uint32_t font_token, float font_size,
+ShapedText layout_sim_paragraph(std::string_view text, std::optional<TextFingerprint> prehashed,
+                               uint32_t font_token, float font_size,
                                float max_width_px, PreparedText* prepared) {
     if (text.empty()) return {};
     if (!std::isfinite(font_size) || font_size <= 0 || std::isnan(max_width_px))
         throw std::invalid_argument("invalid simulator text measurement");
     const float width = std::max(0.0f, max_width_px);
     const float line_height = font_size * SimFontMetrics::line_height_ratio;
-    const float base_advance = font_size * (font_token == static_cast<uint32_t>(FontToken::Mono)
+    const bool is_mono = font_token == static_cast<uint32_t>(FontToken::Mono);
+    const float base_advance = font_size * (is_mono
         ? SimFontMetrics::mono_advance_ratio : SimFontMetrics::latin_advance_ratio);
-    const auto clusters = make_clusters(text, font_size, base_advance);
-    ShapedText result{};
-    if (prepared) prepared->first_baseline = font_size * 0.9f;
-    const auto add_line = [&](size_t first, size_t end, float advance) {
-        if (prepared) {
-            float x = 0;
-            const float y = static_cast<float>(result.lines) * line_height;
-            for (size_t i = first; i < end; ++i) {
-                const auto& cluster = clusters[i];
-                const size_t limit = i + 1 < clusters.size() ? clusters[i + 1].byte_offset : text.size();
-                // All scalars in a grapheme share its position and only the first carries its advance.
-                float glyph_advance = cluster.advance;
-                for (size_t offset = cluster.byte_offset; offset < limit;) {
-                    const auto [scalar, bytes] = decode_scalar(text, offset);
-                    prepared->glyphs.push_back({scalar, offset, bytes, x, y, glyph_advance});
-                    glyph_advance = 0;
-                    offset += bytes;
-                }
-                x += cluster.advance;
+
+    // Zero-allocation fast path for single-line printable ASCII fitting within max_width_px.
+    if (text.back() != ' ') {
+        bool printable_ascii = true;
+        float sum_x = 0.0f;
+        for (const char ch : text) {
+            const auto u = static_cast<uint8_t>(ch);
+            if (u < 0x20u || u > 0x7eu) {
+                printable_ascii = false;
+                break;
             }
+            sum_x += base_advance;
+        }
+        if (printable_ascii && sum_x <= width) {
+            if (prepared) {
+                prepared->first_baseline = font_size * 0.9f;
+                prepared->glyphs.resize(text.size());
+                auto* dst = prepared->glyphs.data();
+                float gx = 0.0f;
+                for (size_t i = 0; i < text.size(); ++i) {
+                    dst[i] = {static_cast<uint8_t>(text[i]), i, 1, gx, 0.0f, base_advance};
+                    gx += base_advance;
+                }
+            }
+            return {sum_x, line_height, 1};
+        }
+    }
+
+    thread_local SimClusterCache cluster_cache;
+    const TextFingerprint content = prehashed ? *prehashed : TextFingerprint::of(text);
+    const auto [clusters, has_newline] = cluster_cache.get_or_build(
+        text, content, font_size, base_advance, static_cast<uint8_t>(is_mono));
+    const Cluster* const cdata = clusters.data();
+    const size_t csize = clusters.size();
+
+    ShapedText result{};
+    if (!prepared) {
+        const auto wrap_metrics_only = [&](size_t first, size_t end) noexcept {
+            if (first == end) ++result.lines;
+            while (first < end) {
+                float advance = 0.0f, visible_advance = 0.0f, break_advance = 0.0f;
+                size_t cursor = first, last_break = first;
+                for (; cursor < end; ++cursor) {
+                    const Cluster c = cdata[cursor];
+                    if (cursor > first && (c.flags & kClusterBreakBefore) && visible_advance <= width) {
+                        last_break = cursor;
+                        break_advance = visible_advance;
+                    }
+                    const float next = advance + c.advance;
+                    const bool is_space = (c.flags & kClusterSpace) != 0;
+                    if (cursor > first && !is_space && next > width) break;
+                    advance = next;
+                    if (!is_space) visible_advance = advance;
+                }
+                if (cursor < end && last_break > first) {
+                    result.w = std::max(result.w, break_advance);
+                    ++result.lines;
+                    first = last_break;
+                } else {
+                    result.w = std::max(result.w, visible_advance);
+                    ++result.lines;
+                    first = cursor;
+                }
+            }
+        };
+
+        if (!has_newline) {
+            wrap_metrics_only(0, csize);
+        } else {
+            size_t paragraph = 0;
+            for (size_t i = 0; i < csize; ++i) {
+                if (!(cdata[i].flags & kClusterNewline)) continue;
+                wrap_metrics_only(paragraph, i);
+                paragraph = i + 1;
+            }
+            wrap_metrics_only(paragraph, csize);
+        }
+        result.h = static_cast<float>(result.lines) * line_height;
+        return result;
+    }
+
+    if (prepared->glyphs.capacity() < text.size()) {
+        prepared->glyphs.reserve(text.size());
+    }
+    prepared->first_baseline = font_size * 0.9f;
+    const auto add_line = [&](size_t first, size_t end, float advance) {
+        float x = 0;
+        const float y = static_cast<float>(result.lines) * line_height;
+        for (size_t i = first; i < end; ++i) {
+            const auto& cluster = cdata[i];
+            const size_t limit = i + 1 < csize ? size_t{cdata[i + 1].byte_offset} : text.size();
+            // All scalars in a grapheme share its position and only the first carries its advance.
+            float glyph_advance = cluster.advance;
+            for (size_t offset = cluster.byte_offset; offset < limit;) {
+                const auto [scalar, bytes] = decode_scalar(text, offset);
+                prepared->glyphs.push_back({scalar, offset, bytes, x, y, glyph_advance});
+                glyph_advance = 0;
+                offset += bytes;
+            }
+            x += cluster.advance;
         }
         result.w = std::max(result.w, advance);
         ++result.lines;
@@ -1085,15 +1322,15 @@ ShapedText layout_sim_paragraph(std::string_view text, uint32_t font_token, floa
             float advance = 0, visible_advance = 0, break_advance = 0;
             size_t cursor = first, last_break = first;
             for (; cursor < end; ++cursor) {
-                const auto& cluster = clusters[cursor];
-                if (cursor > first && cluster.break_before && visible_advance <= width) {
+                const auto& cluster = cdata[cursor];
+                if (cursor > first && cluster.break_before() && visible_advance <= width) {
                     last_break = cursor;
                     break_advance = visible_advance;
                 }
                 const float next = advance + cluster.advance;
-                if (cursor > first && !cluster.space && next > width) break;
+                if (cursor > first && !cluster.space() && next > width) break;
                 advance = next;
-                if (!cluster.space) visible_advance = advance;
+                if (!cluster.space()) visible_advance = advance;
             }
             if (cursor < end && last_break > first) {
                 add_line(first, last_break, break_advance);
@@ -1106,13 +1343,17 @@ ShapedText layout_sim_paragraph(std::string_view text, uint32_t font_token, floa
         }
     };
 
-    size_t paragraph = 0;
-    for (size_t i = 0; i < clusters.size(); ++i) {
-        if (!clusters[i].newline) continue;
-        wrap(paragraph, i);
-        paragraph = i + 1;
+    if (!has_newline) {
+        wrap(0, csize);
+    } else {
+        size_t paragraph = 0;
+        for (size_t i = 0; i < csize; ++i) {
+            if (!cdata[i].newline()) continue;
+            wrap(paragraph, i);
+            paragraph = i + 1;
+        }
+        wrap(paragraph, csize);
     }
-    wrap(paragraph, clusters.size());
     result.h = static_cast<float>(result.lines) * line_height;
     return result;
 }
@@ -1125,10 +1366,13 @@ bool SimFontMetrics::is_east_asian_wide(uint32_t scalar) noexcept {
 
 ShapedText SimFontMetrics::measure(std::string_view text, uint32_t font_token,
                                    float font_size, float max_width_px) {
-    return layout_sim_paragraph(text, font_token, font_size, max_width_px, nullptr);
+    return layout_sim_paragraph(text, std::nullopt, font_token, font_size, max_width_px, nullptr);
 }
 
 struct TextMeasureBridge::Impl {
+    static constexpr size_t kNone = std::numeric_limits<size_t>::max();
+    static constexpr size_t kMaxRecycledPrepared = 2048;
+
     struct Key {
         TextFingerprint content;
         uint32_t font_token;
@@ -1152,17 +1396,56 @@ struct TextMeasureBridge::Impl {
         Key key{};
         std::string text;
         Result result{};
+        size_t newer = kNone;
+        size_t older = kNone;
+        size_t bucket_next = kNone;
     };
 
     Impl(size_t limit, TextMeasure host, TextBackend text_backend)
-        : capacity(limit), host_measure(host), backend(text_backend) {}
+        : enabled(limit > 0), capacity(limit), host_measure(host), backend(text_backend) {
+        if (limit > 0) {
+            slots.resize(limit);
+            const size_t bucket_count = std::bit_ceil(std::max<size_t>(8, limit * 2));
+            buckets.assign(bucket_count, kNone);
+            bucket_mask = bucket_count - 1;
+        }
+    }
 
-    Result invoke(std::string_view text, uint32_t font_token, float font_size,
-                  float width, FontVariantNumeric numeric) {
+    [[nodiscard]] size_t bucket_of(const Key& key) const noexcept {
+        return KeyHash{}(key) & bucket_mask;
+    }
+
+    void promote(size_t idx) noexcept {
+        if (idx == newest) return;
+        Entry& e = slots[idx];
+        if (e.newer != kNone) slots[e.newer].older = e.older;
+        if (e.older != kNone) slots[e.older].newer = e.newer;
+        if (idx == oldest) oldest = e.newer;
+        e.newer = kNone;
+        e.older = newest;
+        if (newest != kNone) slots[newest].newer = idx;
+        newest = idx;
+        if (oldest == kNone) oldest = idx;
+    }
+
+    void try_recycle_locked(PreparedTextHandle&& handle) noexcept {
+        if (!handle || handle.use_count() != 1) return;
+        if (handle->format != PreparedTextFormat::Deterministic || handle->platform_runs) return;
+        if (free_prepared.size() >= kMaxRecycledPrepared) return;
+        auto mutable_ptr = std::const_pointer_cast<PreparedText>(std::move(handle));
+        mutable_ptr->bounds = {};
+        mutable_ptr->first_baseline = 0.0f;
+        mutable_ptr->glyphs.clear();
+        free_prepared.push_back(std::move(mutable_ptr));
+    }
+
+    Result invoke(std::string_view text, TextFingerprint content, uint32_t font_token, float font_size,
+                  float width, FontVariantNumeric numeric,
+                  std::shared_ptr<PreparedText> recycled) {
         ++calls;
         if (backend == TextBackend::Deterministic && numeric == FontVariantNumeric::TabularNums) {
-            auto prepared = std::make_shared<PreparedText>();
-            prepared->bounds = layout_sim_paragraph(text, font_token, font_size, width, prepared.get());
+            auto prepared = recycled ? std::move(recycled) : std::make_shared<PreparedText>();
+            prepared->bounds = layout_sim_paragraph(text, content, font_token, font_size, width, prepared.get());
             return {prepared->bounds, std::move(prepared)};
         }
         if (host_measure) return {host_measure(text, font_token, font_size, width), {}};
@@ -1170,16 +1453,22 @@ struct TextMeasureBridge::Impl {
             auto prepared = prepare_native_text(text, font_token, font_size, width, numeric);
             return {prepared->bounds, std::move(prepared)};
         }
-        return {SimFontMetrics::measure(text, font_token, font_size, width), {}};
+        return {layout_sim_paragraph(text, content, font_token, font_size, width, nullptr), {}};
     }
 
-    const size_t capacity;
+    const bool enabled;
+    size_t capacity;
     const TextMeasure host_measure;
     const TextBackend backend;
     mutable std::mutex mutex;
     std::atomic<uint64_t> generation{0};
-    std::list<Entry> entries;
-    std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> index;
+    std::vector<Entry> slots;
+    std::vector<size_t> buckets;
+    std::vector<std::shared_ptr<PreparedText>> free_prepared;
+    size_t bucket_mask = 0;
+    size_t live = 0;
+    size_t newest = kNone;
+    size_t oldest = kNone;
     uint64_t hits = 0, misses = 0, evictions = 0;
     std::atomic<uint64_t> calls{0};
 };
@@ -1206,58 +1495,114 @@ TextMeasureBridge::Result TextMeasureBridge::lookup(std::string_view text, TextF
                         std::bit_cast<uint32_t>(font_size), std::bit_cast<uint32_t>(width), numeric};
     for (;;) {
         uint64_t observed_generation;
+        std::shared_ptr<PreparedText> recycled;
         {
             const std::lock_guard lock(impl_->mutex);
-            if (!impl_->entries.empty()) {
-                const auto& front = impl_->entries.front();
+            if (impl_->newest != Impl::kNone) {
+                const auto& front = impl_->slots[impl_->newest];
                 if (front.key == key && front.text == text) {
                     ++impl_->hits;
                     return front.result;
                 }
             }
-            const auto found = impl_->index.find(key);
-            if (found != impl_->index.end() && found->second->text == text) {
-                ++impl_->hits;
-                impl_->entries.splice(impl_->entries.begin(), impl_->entries, found->second);
-                return found->second->result;
+            if (impl_->live > 0) {
+                for (size_t i = impl_->buckets[impl_->bucket_of(key)];
+                     i != Impl::kNone;
+                     i = impl_->slots[i].bucket_next) {
+                    auto& e = impl_->slots[i];
+                    if (e.key == key && e.text == text) {
+                        ++impl_->hits;
+                        impl_->promote(i);
+                        return e.result;
+                    }
+                }
             }
             ++impl_->misses;
             observed_generation = impl_->generation.load(std::memory_order_relaxed);
+            if (impl_->backend == TextBackend::Deterministic &&
+                numeric == FontVariantNumeric::TabularNums &&
+                !impl_->free_prepared.empty()) {
+                recycled = std::move(impl_->free_prepared.back());
+                impl_->free_prepared.pop_back();
+            }
         }
 
-        auto result = impl_->invoke(text, font_token, font_size, width, numeric);
+        auto result = impl_->invoke(text, content, font_token, font_size, width, numeric, std::move(recycled));
         const std::lock_guard lock(impl_->mutex);
         if (impl_->generation.load(std::memory_order_relaxed) != observed_generation) continue;
         if (impl_->capacity == 0) return result;
-        const auto found = impl_->index.find(key);
-        if (found != impl_->index.end()) {
-            // Another caller may have measured the same key while the lock was released.
-            // Keep the existing entry if the fingerprint collides with different text.
-            if (found->second->text != text) return result;
-            impl_->entries.splice(impl_->entries.begin(), impl_->entries, found->second);
-            return found->second->result;
+
+        const size_t b = impl_->bucket_of(key);
+        for (size_t i = impl_->buckets[b]; i != Impl::kNone; i = impl_->slots[i].bucket_next) {
+            auto& e = impl_->slots[i];
+            if (e.key == key) {
+                if (e.text != text) return result;
+                impl_->promote(i);
+                return e.result;
+            }
         }
-        impl_->entries.push_front({key, std::string(text), result});
-        try {
-            impl_->index.emplace(key, impl_->entries.begin());
-        } catch (...) {
-            impl_->entries.pop_front();
-            throw;
-        }
-        if (impl_->index.size() > impl_->capacity) {
-            impl_->index.erase(impl_->entries.back().key);
-            impl_->entries.pop_back();
+
+        size_t idx = impl_->live;
+        if (impl_->live < impl_->capacity) {
+            ++impl_->live;
+        } else {
+            idx = impl_->oldest;
             ++impl_->evictions;
+            size_t* link = &impl_->buckets[impl_->bucket_of(impl_->slots[idx].key)];
+            while (*link != idx) link = &impl_->slots[*link].bucket_next;
+            *link = impl_->slots[idx].bucket_next;
+            impl_->try_recycle_locked(std::move(impl_->slots[idx].result.prepared));
         }
+
+        auto& slot = impl_->slots[idx];
+        slot.key = key;
+        if (slot.text.capacity() < text.size()) {
+            slot.text.reserve(std::bit_ceil(text.size()));
+        }
+        slot.text.assign(text);
+        slot.result = result;
+        slot.bucket_next = impl_->buckets[b];
+        impl_->buckets[b] = idx;
+        impl_->promote(idx);
         return result;
     }
+}
+
+void TextMeasureBridge::recycle_if_unique(PreparedTextHandle&& handle) noexcept {
+    if (!handle || handle.use_count() != 1) return;
+    if (handle->format != PreparedTextFormat::Deterministic || handle->platform_runs) return;
+    const std::lock_guard lock(impl_->mutex);
+    impl_->try_recycle_locked(std::move(handle));
+}
+
+void TextMeasureBridge::ensure_min_capacity(size_t min_capacity) {
+    const std::lock_guard lock(impl_->mutex);
+    if (impl_->capacity == 0 || min_capacity <= impl_->capacity) return;
+    const size_t new_cap = std::bit_ceil(min_capacity);
+    const size_t new_buckets = std::bit_ceil(std::max<size_t>(8, new_cap * 2));
+    impl_->slots.resize(new_cap);
+    impl_->buckets.assign(new_buckets, Impl::kNone);
+    impl_->bucket_mask = new_buckets - 1;
+    impl_->capacity = new_cap;
+    for (size_t i = 0; i < impl_->live; ++i) {
+        const size_t b = impl_->bucket_of(impl_->slots[i].key);
+        impl_->slots[i].bucket_next = impl_->buckets[b];
+        impl_->buckets[b] = i;
+    }
+    impl_->free_prepared.reserve(std::min<size_t>(new_cap, Impl::kMaxRecycledPrepared));
 }
 
 void TextMeasureBridge::invalidate() {
     const std::lock_guard lock(impl_->mutex);
     impl_->generation.fetch_add(1, std::memory_order_acq_rel);
-    impl_->entries.clear();
-    impl_->index.clear();
+    for (size_t i = 0; i < impl_->live; ++i) {
+        impl_->try_recycle_locked(std::move(impl_->slots[i].result.prepared));
+        impl_->slots[i].result = {};
+        impl_->slots[i].newer = impl_->slots[i].older = impl_->slots[i].bucket_next = Impl::kNone;
+    }
+    std::fill(impl_->buckets.begin(), impl_->buckets.end(), Impl::kNone);
+    impl_->live = 0;
+    impl_->newest = impl_->oldest = Impl::kNone;
 }
 
 uint64_t TextMeasureBridge::generation() const noexcept {
@@ -1268,17 +1613,24 @@ uint64_t TextMeasureBridge::generation_relaxed() const noexcept {
     return impl_->generation.load(std::memory_order_relaxed);
 }
 
+bool TextMeasureBridge::enabled_relaxed() const noexcept {
+    return impl_->enabled;
+}
+
 void TextMeasureBridge::add_hits(uint64_t count) noexcept {
     if (!count) return;
     const std::lock_guard lock(impl_->mutex);
     impl_->hits += count;
 }
 
-size_t TextMeasureBridge::capacity() const noexcept { return impl_->capacity; }
+size_t TextMeasureBridge::capacity() const noexcept {
+    const std::lock_guard lock(impl_->mutex);
+    return impl_->capacity;
+}
 
 size_t TextMeasureBridge::size() const noexcept {
     const std::lock_guard lock(impl_->mutex);
-    return impl_->index.size();
+    return impl_->live;
 }
 
 uint64_t TextMeasureBridge::cache_hits() const noexcept {
@@ -1359,7 +1711,8 @@ LayoutPipeline::LayoutPipeline(Viewport viewport, size_t cache_capacity, TextMea
              std::pmr::vector<NodeId>{&frame_memory_}, std::pmr::vector<NodeId>{&frame_memory_}},
       text_cache_(cache_capacity, measure, backend),
       measure_bridge_(cache_capacity, backend == TextBackend::Native ? nullptr : measure, backend),
-      text_backend_(backend) {
+      text_backend_(backend),
+      auto_scale_text_cache_(cache_capacity == 256 && measure == nullptr) {
     validate_viewport(viewport);
     if (!std::isfinite(quantum.w) || !std::isfinite(quantum.h) || quantum.w < 0 || quantum.h < 0)
         throw std::invalid_argument("invalid UI layout quantum");
@@ -1445,8 +1798,23 @@ bool LayoutPipeline::is_style_shared(NodeId id) const {
     return !cold || !cold->owned_style;
 }
 
+bool LayoutPipeline::has_deferred_prepaint_ancestor(const Node& n) const noexcept {
+    if (!lazy_prepaint_pending_) return false;
+    for (NodeId anc = n.parent; anc != kNoNode; anc = get(anc).parent) {
+        if (get(anc).children_prepaint_dirty) return true;
+    }
+    return false;
+}
+
+Rect LayoutPipeline::node_hitbox_rect(NodeId id) const {
+    const auto& n = require_node(id);
+    if (has_deferred_prepaint_ancestor(n)) flush_deferred_prepaint();
+    return n.hitbox_rect;
+}
+
 const RetainedNode& LayoutPipeline::node(NodeId id) const {
     const auto& n = require_node(id);
+    if (has_deferred_prepaint_ancestor(n)) flush_deferred_prepaint();
     auto& r = nodes_.ensure_retained(id);
     if (n.retained_full_dirty) {
         r.primitive = n.primitive;
@@ -1496,7 +1864,8 @@ void LayoutPipeline::reserve_frame(size_t nodes, size_t strings, size_t tree_cha
         if (count > v.capacity()) v.reserve(std::max(count, v.capacity() * 2));
     };
     for (auto& queue : dirty_) reserve(queue, nodes);
-    for (auto* v : {&retired_, &prepaint_, &overlap_, &overlap_scratch_}) reserve(*v, nodes);
+    for (auto* v : {&retired_, &prepaint_, &subtree_dirty_marked_, &overlap_}) reserve(*v, nodes);
+    reserve(overlap_rects_, nodes);
     reserve(tree_changes_, tree_changes);
     reserve(flex_items_, nodes);
     reserve(grid_items_, nodes);
@@ -1605,6 +1974,13 @@ NodeId LayoutPipeline::create_hir_node(
     // Older HIR used the rigid flag for every flex child. Derive it from layout instead.
     if (n.base_style->flex > 0) n.declared_boundaries &= ~BOUNDARY_RELAYOUT_RIGID;
     n.fingerprint = TextFingerprint::of(n.text);
+    if (has_text(n.primitive)) {
+        ++text_node_count_;
+        if (auto_scale_text_cache_ && text_node_count_ > 128) {
+            const size_t target = std::min<size_t>(4096, text_node_count_ * 4);
+            if (target > measure_bridge_.capacity()) measure_bridge_.ensure_min_capacity(target);
+        }
+    }
     link(id, parent, before);
     n.boundary_flags = boundaries(n);
     string_bytes_ = strings;
@@ -1624,16 +2000,22 @@ LayoutPipeline::~LayoutPipeline() {
 }
 
 void LayoutPipeline::set_virtual_accessibility(NodeId id, VirtualAccessibilityProvider provider) {
+    if (lazy_prepaint_pending_) flush_deferred_prepaint();
     auto& node = require_node(id);
     if (provider && node.primitive != PrimitiveKind::Canvas && node.primitive != PrimitiveKind::View) {
         throw std::invalid_argument("virtual accessibility requires a Canvas or View");
     }
+    const bool was_attached = node.has_virtual_accessibility;
     const bool attached = bool(provider);
     accessibility_->set_provider(id, std::move(provider));
     node.has_virtual_accessibility = attached;
+    if (attached && !was_attached) ++active_geometry_observers_;
+    else if (!attached && was_attached) --active_geometry_observers_;
     if (attached) {
         const bool visible = node.composite_visible && !node.inactive_in_tree;
-        accessibility_->update_geometry(id, node.world, visible ? node.hitbox_rect : Rect{});
+        Composite clean_world = node.world;
+        clean_world.scroll_x = clean_world.scroll_y = 0;
+        accessibility_->update_geometry(id, clean_world, visible ? node.hitbox_rect : Rect{});
     }
 }
 
@@ -1685,8 +2067,19 @@ void LayoutPipeline::retire_subtree(NodeId id) {
     for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
         retire_subtree(child);
     }
+    if (!n.removed && has_text(n.primitive) && text_node_count_ > 0) --text_node_count_;
+    if (n.prepared) measure_bridge_.recycle_if_unique(std::move(n.prepared));
     n.removed = true;
-    if (n.has_virtual_accessibility) accessibility_->remove_provider(id);
+    n.children_prepaint_dirty = false;
+    if (n.has_virtual_accessibility) {
+        accessibility_->remove_provider(id);
+        --active_geometry_observers_;
+        n.has_virtual_accessibility = false;
+    }
+    if (n.has_shader) {
+        --active_geometry_observers_;
+        n.has_shader = false;
+    }
     overflow_count_ -= n.overflow;
     overlap_count_ -= n.overlap;
     retired_.push_back(id);
@@ -1920,7 +2313,13 @@ CanvasTape LayoutPipeline::canvas_tape(NodeId id) const {
 }
 
 void LayoutPipeline::set_shader(NodeId id, std::unique_ptr<ShaderView> shader) {
+    if (lazy_prepaint_pending_) flush_deferred_prepaint();
     auto& n = require_node(id);
+    const bool was_attached = n.has_shader;
+    const bool attached = bool(shader);
+    n.has_shader = attached;
+    if (attached && !was_attached) ++active_geometry_observers_;
+    else if (!attached && was_attached) --active_geometry_observers_;
     if (shader) {
         ensure_cold(id, n).shader = std::move(shader);
         update_shader_geometry(id, n);
@@ -2209,9 +2608,12 @@ bool LayoutPipeline::covered(NodeId id, uint8_t flags) const {
 
 Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced) {
     auto& n = get(id);
+    const auto& s = *n.base_style;
+    if (has_text(n.primitive) && !sized_by_parent(n.primitive, s) && !std::isnan(available.h)) {
+        available.h = infinity;
+    }
     if (n.measure_frame == frame_ && n.measure_offer == available && n.measure_forced == forced)
         return n.measured;
-    const auto& s = *n.base_style;
     Viewport result{forced.w < 0 ? s.width : forced.w, forced.h < 0 ? s.height : forced.h};
     if (sized_by_parent(n.primitive, s)) {
         if (result.w < 0 && std::isfinite(available.w)) result.w = available.w;
@@ -2263,30 +2665,81 @@ TextMeasureBridge::Result LayoutPipeline::measure_text(const Node& n, float widt
     const auto& s = *n.base_style;
     const auto numeric = text_numeric(s);
     if (commit_mru_.active && std::isfinite(s.font_size) && s.font_size > 0 && !std::isnan(width)) {
+        if (commit_mru_.slots.empty()) {
+            commit_mru_.slots.resize(CommitTextMru::kSlots);
+            commit_mru_.prepared_slots.reserve(CommitTextMru::kSlots);
+            if (commit_mru_.stamp == 0) commit_mru_.stamp = 1;
+        }
         const float clamped_w = std::max(0.0f, width);
         const uint32_t size_bits = std::bit_cast<uint32_t>(s.font_size);
         const uint32_t w_bits = std::bit_cast<uint32_t>(clamped_w);
         const uint64_t gen = measure_bridge_.generation_relaxed();
-        if (commit_mru_.valid && commit_mru_.generation == gen &&
-            commit_mru_.content == n.fingerprint &&
-            commit_mru_.font_token == s.font_token &&
-            commit_mru_.font_size_bits == size_bits &&
-            commit_mru_.width_bits == w_bits &&
-            commit_mru_.numeric == numeric &&
-            commit_mru_.text == n.text) {
-            ++commit_mru_.pending_hits;
-            return commit_mru_.result;
+        if (gen != commit_mru_.generation) {
+            for (const uint16_t idx : commit_mru_.prepared_slots) {
+                commit_mru_.slots[idx].in_prepared_list = false;
+                commit_mru_.slots[idx].result.prepared.reset();
+            }
+            commit_mru_.prepared_slots.clear();
+            commit_mru_.generation = gen;
+            commit_mru_.advance_stamp();
         }
+        const uint64_t mix = n.fingerprint.hash ^ (uint64_t{w_bits} * 0x9e3779b97f4a7c15ull) ^
+                             (uint64_t{size_bits} << 16) ^ uint64_t{s.font_token} ^
+                             (static_cast<uint64_t>(numeric) << 8);
+        const size_t base_idx = static_cast<size_t>((mix ^ (mix >> 32)) & (CommitTextMru::kSets - 1)) *
+                                CommitTextMru::kWays;
+        const uint32_t stamp = commit_mru_.stamp;
+        for (size_t way = 0; way < CommitTextMru::kWays; ++way) {
+            auto& slot = commit_mru_.slots[base_idx + way];
+            if (slot.stamp == stamp &&
+                slot.width_bits == w_bits &&
+                slot.content == n.fingerprint &&
+                slot.font_size_bits == size_bits &&
+                slot.font_token == s.font_token &&
+                slot.numeric == numeric &&
+                (slot.node_text == &n.text || *slot.node_text == n.text)) {
+                slot.age = 1;
+                commit_mru_.slots[base_idx + (1 - way)].age = 0;
+                ++commit_mru_.pending_hits;
+                return slot.result;
+            }
+        }
+
         auto res = measure_bridge_.lookup(n.text, n.fingerprint, s.font_token, s.font_size, width, numeric);
-        commit_mru_.valid = true;
-        commit_mru_.generation = measure_bridge_.generation_relaxed();
-        commit_mru_.content = n.fingerprint;
-        commit_mru_.font_token = s.font_token;
-        commit_mru_.font_size_bits = size_bits;
-        commit_mru_.width_bits = w_bits;
-        commit_mru_.numeric = numeric;
-        commit_mru_.text = n.text;
-        commit_mru_.result = res;
+        const uint64_t post_gen = measure_bridge_.generation_relaxed();
+        if (post_gen != commit_mru_.generation) {
+            for (const uint16_t idx : commit_mru_.prepared_slots) {
+                commit_mru_.slots[idx].in_prepared_list = false;
+                commit_mru_.slots[idx].result.prepared.reset();
+            }
+            commit_mru_.prepared_slots.clear();
+            commit_mru_.generation = post_gen;
+            commit_mru_.advance_stamp();
+        }
+        size_t victim_way = 0;
+        if (commit_mru_.slots[base_idx].stamp == commit_mru_.stamp) {
+            if (commit_mru_.slots[base_idx + 1].stamp != commit_mru_.stamp) {
+                victim_way = 1;
+            } else {
+                victim_way = commit_mru_.slots[base_idx].age <= commit_mru_.slots[base_idx + 1].age ? 0 : 1;
+            }
+        }
+        const size_t slot_idx = base_idx + victim_way;
+        auto& dst = commit_mru_.slots[slot_idx];
+        dst.stamp = commit_mru_.stamp;
+        dst.font_token = s.font_token;
+        dst.font_size_bits = size_bits;
+        dst.width_bits = w_bits;
+        dst.numeric = numeric;
+        dst.age = 1;
+        commit_mru_.slots[base_idx + (1 - victim_way)].age = 0;
+        dst.content = n.fingerprint;
+        dst.node_text = &n.text;
+        dst.result = res;
+        if (dst.result.prepared && !dst.in_prepared_list) {
+            dst.in_prepared_list = true;
+            commit_mru_.prepared_slots.push_back(static_cast<uint16_t>(slot_idx));
+        }
         return res;
     }
     return measure_bridge_.lookup(n.text, n.fingerprint, s.font_token, s.font_size, width, numeric);
@@ -2296,12 +2749,16 @@ void LayoutPipeline::update_prepared_text(Node& n, Rect inner) {
     auto [bounds, prepared] = measure_text(n, inner.w);
     if (n.prepared != prepared || n.text_box.x != inner.x || n.text_box.y != inner.y)
         n.text_dirty = true;
+    if (n.prepared && n.prepared != prepared) {
+        measure_bridge_.recycle_if_unique(std::move(n.prepared));
+    }
     n.prepared = std::move(prepared);
     n.text_overflow = outside({inner.x, inner.y, bounds.w, bounds.h}, inner);
     n.text_box = inner;
 }
 
 bool LayoutPipeline::layout(NodeId id, Rect rect) {
+    mark_self_and_ancestors_subtree_dirty(id);
     auto& n = get(id);
     const auto& s = *n.base_style;
     n.boundary_flags = boundaries(n);
@@ -2724,6 +3181,7 @@ Viewport LayoutPipeline::layout_grid(NodeId id, Rect inner, bool arrange,
 }
 
 void LayoutPipeline::schedule_prepaint(NodeId id) {
+    hit_grid_.valid = false;
     auto& n = get(id);
     if (n.prepaint_frame != frame_ + 1) {
         n.prepaint_frame = frame_ + 1;
@@ -2731,8 +3189,26 @@ void LayoutPipeline::schedule_prepaint(NodeId id) {
     }
 }
 
-void LayoutPipeline::schedule_overlap(NodeId id) {
-    auto& n = get(id);
+void LayoutPipeline::mark_ancestors_subtree_dirty(NodeId id) {
+    for (NodeId p = get(id).parent; p != kNoNode; p = get(p).parent) {
+        auto& pn = get(p);
+        if (pn.subtree_dirty_this_frame) break;
+        pn.subtree_dirty_this_frame = true;
+        subtree_dirty_marked_.push_back(p);
+    }
+}
+
+void LayoutPipeline::mark_self_and_ancestors_subtree_dirty(NodeId id) {
+    for (NodeId cur = id; cur != kNoNode; cur = get(cur).parent) {
+        auto& cn = get(cur);
+        if (cn.subtree_dirty_this_frame) break;
+        cn.subtree_dirty_this_frame = true;
+        subtree_dirty_marked_.push_back(cur);
+    }
+}
+
+void LayoutPipeline::schedule_overlap(NodeId id) const {
+    const auto& n = get(id);
     if (n.overlap_frame != frame_) {
         n.overlap_frame = frame_;
         overlap_.push_back(id);
@@ -2745,8 +3221,7 @@ void LayoutPipeline::prepaint(NodeId id) {
         prepaint(id, identity, {0, 0, viewport_.w, viewport_.h}, true, false);
     } else {
         const auto& p = get(n.parent);
-        const auto& s = p.composite;
-        const auto origin = multiply(p.world, {1, 0, 0, 1, -s.scroll_x, -s.scroll_y, 1, 0, 0});
+        const auto origin = multiply(p.world, {1, 0, 0, 1, -p.world.scroll_x, -p.world.scroll_y, 1, 0, 0});
         prepaint(id, origin, p.clip, p.composite_visible, p.inactive_in_tree);
     }
 }
@@ -2758,6 +3233,8 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip,
     local.tx += n.bounds.x;
     local.ty += n.bounds.y;
     n.world = multiply(parent, local);
+    n.world.scroll_x = local.scroll_x;
+    n.world.scroll_y = local.scroll_y;
     const Rect world_box = transformed({n.bounds.w, n.bounds.h}, n.world);
     const Rect visible = intersection(world_box, clip);
     const bool is_scroll = scrolls(n.primitive);
@@ -2770,7 +3247,9 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip,
     n.hitbox_rect = hitbox;
     n.retained_fast_dirty = true;
     if (n.has_virtual_accessibility) {
-        accessibility_->update_geometry(id, n.world, n.composite_visible ? hitbox : Rect{});
+        Composite clean_world = n.world;
+        clean_world.scroll_x = clean_world.scroll_y = 0;
+        accessibility_->update_geometry(id, clean_world, n.composite_visible ? hitbox : Rect{});
     }
     update_shader_geometry(id, n);
     const Rect container = p == kNoNode ? Rect{0, 0, viewport_.w, viewport_.h}
@@ -2781,38 +3260,172 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip,
     overflow_count_ += overflow;
     n.overflow = overflow;
     if (n.layout_frame == frame_ && (n.first_child != kNoNode || n.overlap)) schedule_overlap(id);
+
+    if (n.first_child == kNoNode) {
+        n.children_prepaint_dirty = false;
+        n.ever_prepainted = true;
+        return;
+    }
+    if (active_geometry_observers_ == 0 && n.ever_prepainted && !n.subtree_dirty_this_frame) {
+        n.children_prepaint_dirty = true;
+        if (!n.in_deferred_prepaint) {
+            n.in_deferred_prepaint = true;
+            deferred_prepaint_roots_.push_back(id);
+        }
+        lazy_prepaint_pending_ = true;
+        return;
+    }
+    n.children_prepaint_dirty = false;
     const auto scrolled = multiply(n.world, {1, 0, 0, 1, -local.scroll_x, -local.scroll_y, 1, 0, 0});
     for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
         prepaint(child, scrolled, n.clip, n.composite_visible, n.inactive_in_tree);
     }
+    n.ever_prepainted = true;
 }
 
-void LayoutPipeline::check_overlap(NodeId id) {
-    auto& n = get(id);
-    auto& visible = overlap_scratch_;
+void LayoutPipeline::prepaint_deferred_subtree(NodeId id, const Composite& parent, Rect clip,
+                                               bool parent_visible, bool parent_inactive) const noexcept {
+    const auto& n = get(id);
+    auto local = n.composite;
+    local.tx += n.bounds.x;
+    local.ty += n.bounds.y;
+    n.world = multiply(parent, local);
+    n.world.scroll_x = local.scroll_x;
+    n.world.scroll_y = local.scroll_y;
+    const Rect world_box = transformed({n.bounds.w, n.bounds.h}, n.world);
+    const Rect visible = intersection(world_box, clip);
+    const bool is_scroll = scrolls(n.primitive);
+    n.clip = is_scroll ? visible : clip;
+    const auto p = n.parent;
+    n.composite_visible = parent_visible && local.opacity > 0;
+    n.inactive_in_tree = parent_inactive || n.inactive;
+    const auto hitbox = n.inactive_in_tree ? Rect{} : visible;
+    if (p != kNoNode && hitbox != n.hitbox_rect) schedule_overlap(p);
+    n.hitbox_rect = hitbox;
+    n.retained_fast_dirty = true;
+    n.children_prepaint_dirty = false;
+    n.in_deferred_prepaint = false;
+    if (n.first_child == kNoNode) return;
+    const auto scrolled = multiply(n.world, {1, 0, 0, 1, -local.scroll_x, -local.scroll_y, 1, 0, 0});
+    for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
+        prepaint_deferred_subtree(child, scrolled, n.clip, n.composite_visible, n.inactive_in_tree);
+    }
+}
+
+void LayoutPipeline::flush_deferred_prepaint() const noexcept {
+    if (!lazy_prepaint_pending_) return;
+    lazy_prepaint_pending_ = false;
+    if (deferred_prepaint_roots_.empty()) return;
+
+    // Reset overlap_frame stamps on any parents touched during lazy flush without colliding with commit().
+    for (const NodeId r : deferred_prepaint_roots_) {
+        const auto* ptr = nodes_.find_ptr(r);
+        if (!ptr || ptr->removed || !ptr->children_prepaint_dirty) {
+            if (ptr) ptr->in_deferred_prepaint = false;
+            continue;
+        }
+        bool covered_by_deferred_ancestor = false;
+        for (NodeId anc = ptr->parent; anc != kNoNode; anc = get(anc).parent) {
+            if (get(anc).children_prepaint_dirty) {
+                covered_by_deferred_ancestor = true;
+                break;
+            }
+        }
+        if (covered_by_deferred_ancestor) continue;
+    }
+
+    overlap_.clear();
+    for (const NodeId r : deferred_prepaint_roots_) {
+        const auto* ptr = nodes_.find_ptr(r);
+        if (!ptr || ptr->removed || !ptr->children_prepaint_dirty) {
+            if (ptr) ptr->in_deferred_prepaint = false;
+            continue;
+        }
+        bool covered_by_deferred_ancestor = false;
+        for (NodeId anc = ptr->parent; anc != kNoNode; anc = get(anc).parent) {
+            if (get(anc).children_prepaint_dirty) {
+                covered_by_deferred_ancestor = true;
+                break;
+            }
+        }
+        if (covered_by_deferred_ancestor) continue;
+
+        ptr->children_prepaint_dirty = false;
+        ptr->in_deferred_prepaint = false;
+        const auto scrolled = multiply(ptr->world, {1, 0, 0, 1, -ptr->world.scroll_x, -ptr->world.scroll_y, 1, 0, 0});
+        for (NodeId child = ptr->first_child; child != kNoNode; child = get(child).next_sibling) {
+            prepaint_deferred_subtree(child, scrolled, ptr->clip, ptr->composite_visible, ptr->inactive_in_tree);
+        }
+    }
+    deferred_prepaint_roots_.clear();
+    for (const NodeId id : overlap_) {
+        if (const auto* ptr = nodes_.find_ptr(id); ptr && !ptr->removed) {
+            ptr->overlap_frame = 0;
+            check_overlap(id);
+        }
+    }
+    overlap_.clear();
+    hit_grid_.valid = false;
+}
+
+void LayoutPipeline::check_overlap(NodeId id) const {
+    const auto& n = get(id);
+    auto& visible = overlap_rects_;
     visible.clear();
     for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
         const auto box = get(child).hitbox_rect;
-        if (box.w > 0 && box.h > 0) visible.push_back(child);
+        if (box.w > 0 && box.h > 0) visible.push_back(box);
     }
     const bool row = n.base_style->direction == Direction::Row;
-    const auto start = [&](NodeId child) {
-        const auto rect = get(child).hitbox_rect;
-        return row ? rect.x : rect.y;
-    };
-    const auto before = [&](NodeId a, NodeId b) { return start(a) < start(b); };
-    if (!std::is_sorted(visible.begin(), visible.end(), before)) {
-        std::sort(visible.begin(), visible.end(), before);
-    }
     bool overlap = false;
-    for (size_t i = 0; i < visible.size() && !overlap; ++i) {
-        const auto a = get(visible[i]).hitbox_rect;
-        const float end = row ? a.x + a.w : a.y + a.h;
-        for (size_t j = i + 1; j < visible.size() && separated(start(visible[j]), end); ++j) {
-            const auto box = intersection(a, get(visible[j]).hitbox_rect);
-            if (separated(box.x, box.x + box.w) && separated(box.y, box.y + box.h)) {
-                overlap = true;
-                break;
+    if (visible.size() > 1) {
+        if (row) {
+            const auto before = [](const Rect& a, const Rect& b) noexcept { return a.x < b.x; };
+            if (!std::is_sorted(visible.begin(), visible.end(), before)) {
+                std::sort(visible.begin(), visible.end(), before);
+            }
+            const Rect* data = visible.data();
+            const size_t count = visible.size();
+            for (size_t i = 0; i < count && !overlap; ++i) {
+                const Rect a = data[i];
+                const float end = a.x + a.w;
+                for (size_t j = i + 1; j < count && separated(data[j].x, end); ++j) {
+                    const Rect b = data[j];
+                    const float oy0 = std::max(a.y, b.y);
+                    const float oy1 = std::min(a.y + a.h, b.y + b.h);
+                    if (separated(oy0, oy1)) {
+                        const float ox0 = std::max(a.x, b.x);
+                        const float ox1 = std::min(end, b.x + b.w);
+                        if (separated(ox0, ox1)) {
+                            overlap = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            const auto before = [](const Rect& a, const Rect& b) noexcept { return a.y < b.y; };
+            if (!std::is_sorted(visible.begin(), visible.end(), before)) {
+                std::sort(visible.begin(), visible.end(), before);
+            }
+            const Rect* data = visible.data();
+            const size_t count = visible.size();
+            for (size_t i = 0; i < count && !overlap; ++i) {
+                const Rect a = data[i];
+                const float end = a.y + a.h;
+                for (size_t j = i + 1; j < count && separated(data[j].y, end); ++j) {
+                    const Rect b = data[j];
+                    const float ox0 = std::max(a.x, b.x);
+                    const float ox1 = std::min(a.x + a.w, b.x + b.w);
+                    if (separated(ox0, ox1)) {
+                        const float oy0 = std::max(a.y, b.y);
+                        const float oy1 = std::min(end, b.y + b.h);
+                        if (separated(oy0, oy1)) {
+                            overlap = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -2824,21 +3437,38 @@ void LayoutPipeline::check_overlap(NodeId id) {
 MountBatch LayoutPipeline::commit() {
     const bool geometry_may_change = !prepaint_.empty() || !dirty_[static_cast<size_t>(DIRTY_TREE)].empty() ||
                                      !dirty_[static_cast<size_t>(DIRTY_LAYOUT)].empty();
+    if (geometry_may_change || !tree_changes_.empty() || !dirty_[static_cast<size_t>(DIRTY_COMPOSITE)].empty()) {
+        hit_grid_.valid = false;
+    }
     // Allocate before emitting ops invalidates the last batch and consumes dirty flags.
     auto accessibility = accessibility_->prepare_snapshot(geometry_may_change);
     const size_t allocations = frame_memory_.allocations;
     struct MruGuard {
         LayoutPipeline& self;
-        MruGuard(LayoutPipeline& p) noexcept : self(p) {
-            self.commit_mru_ = {};
-            self.commit_mru_.active = self.measure_bridge_.capacity() > 0;
+        explicit MruGuard(LayoutPipeline& p) noexcept : self(p) {
+            self.commit_mru_.active = self.measure_bridge_.enabled_relaxed();
+            self.commit_mru_.pending_hits = 0;
+            if (self.commit_mru_.active) {
+                self.commit_mru_.generation = self.measure_bridge_.generation_relaxed();
+                self.commit_mru_.advance_stamp();
+            }
         }
         ~MruGuard() {
-            if (self.commit_mru_.pending_hits) self.measure_bridge_.add_hits(self.commit_mru_.pending_hits);
-            self.commit_mru_ = {};
+            for (const uint16_t idx : self.commit_mru_.prepared_slots) {
+                self.commit_mru_.slots[idx].in_prepared_list = false;
+                self.commit_mru_.slots[idx].result.prepared.reset();
+                self.commit_mru_.slots[idx].stamp = 0;
+            }
+            self.commit_mru_.prepared_slots.clear();
+            if (self.commit_mru_.pending_hits) {
+                self.measure_bridge_.add_hits(self.commit_mru_.pending_hits);
+                self.commit_mru_.pending_hits = 0;
+            }
+            self.commit_mru_.active = false;
         }
     } mru_guard{*this};
     if (frame_ >= UINT32_MAX - 2) {
+        if (lazy_prepaint_pending_) flush_deferred_prepaint();
         nodes_.reset_frame_stamps();
         frame_ = 0;
         for (NodeId id : prepaint_) get(id).prepaint_frame = 1;
@@ -2846,7 +3476,13 @@ MountBatch LayoutPipeline::commit() {
     ++frame_;
     trace_frame_ = frame_;
     trace_ = {};
-    for (const auto& change : tree_changes_) emit_tree(change);
+    for (const auto& change : tree_changes_) {
+        emit_tree(change);
+        if (!get(change.id).removed) mark_self_and_ancestors_subtree_dirty(change.id);
+        if (change.placement.parent != kNoNode && contains(change.placement.parent)) {
+            mark_self_and_ancestors_subtree_dirty(change.placement.parent);
+        }
+    }
 
     for (auto tier : {DIRTY_TREE, DIRTY_LAYOUT}) {
         for (NodeId id : dirty_[static_cast<size_t>(tier)]) {
@@ -2866,6 +3502,32 @@ MountBatch LayoutPipeline::commit() {
                 prepaint_.push_back(id);
             }
         }
+    }
+    for (NodeId id : prepaint_) {
+        if (!get(id).removed) mark_ancestors_subtree_dirty(id);
+    }
+    if (!deferred_prepaint_roots_.empty()) {
+        size_t keep = 0;
+        for (size_t i = 0; i < deferred_prepaint_roots_.size(); ++i) {
+            const NodeId r = deferred_prepaint_roots_[i];
+            auto* rn = nodes_.find_ptr(r);
+            if (!rn || rn->removed || !rn->children_prepaint_dirty) {
+                if (rn) rn->in_deferred_prepaint = false;
+                continue;
+            }
+            if (rn->subtree_dirty_this_frame || active_geometry_observers_ != 0) {
+                rn->in_deferred_prepaint = false;
+                if (rn->prepaint_frame != frame_) {
+                    rn->prepaint_frame = frame_;
+                    prepaint_.push_back(r);
+                    mark_ancestors_subtree_dirty(r);
+                }
+                continue;
+            }
+            deferred_prepaint_roots_[keep++] = r;
+        }
+        deferred_prepaint_roots_.resize(keep);
+        lazy_prepaint_pending_ = !deferred_prepaint_roots_.empty();
     }
     for (NodeId id : prepaint_) {
         const auto& n = get(id);
@@ -2922,6 +3584,10 @@ MountBatch LayoutPipeline::commit() {
     retired_.clear();
     tree_changes_.clear();
     reserved_tree_changes_ = 0;
+    for (NodeId id : subtree_dirty_marked_) {
+        if (auto* ptr = nodes_.find_ptr(id)) ptr->subtree_dirty_this_frame = false;
+    }
+    subtree_dirty_marked_.clear();
     prepaint_.clear();
     overlap_.clear();
     trace_.heap_allocs = frame_memory_.allocations - allocations;
@@ -2940,6 +3606,188 @@ ShapedText LayoutPipeline::measure_text(std::string_view text, FontToken font, f
 
 bool LayoutPipeline::visited_in_last_layout(NodeId id) const {
     return trace_frame_ != 0 && contains(id) && get(id).layout_frame == trace_frame_;
+}
+
+NodeId LayoutPipeline::hit_test_tree(NodeId id, float x, float y) const noexcept {
+    if (id == kNoNode) return kNoNode;
+    const auto* ptr = nodes_.find_ptr(id);
+    if (!ptr || ptr->removed) return kNoNode;
+    const auto& node = *ptr;
+    if (node.inactive || node.composite.opacity <= 0.0f) return kNoNode;
+    const auto& box = node.hitbox_rect;
+    const bool inside = x >= box.x && y >= box.y && x < box.x + box.w && y < box.y + box.h;
+    if (!inside && scrolls(node.primitive)) return kNoNode;
+    NodeId top = kNoNode;
+    uint32_t rank = 0;
+    for (NodeId child = node.first_child; child != kNoNode; child = get(child).next_sibling) {
+        const auto child_rank = get(child).hitbox_z;
+        if (top != kNoNode && child_rank < rank) continue;
+        if (const auto target = hit_test_tree(child, x, y); target != kNoNode) {
+            top = target;
+            rank = child_rank;
+        }
+    }
+    if (top != kNoNode) return top;
+    return inside ? id : kNoNode;
+}
+
+void LayoutPipeline::rebuild_hit_grid() const {
+    hit_grid_.entries.clear();
+    hit_grid_.spans.clear();
+    hit_grid_.cell_items.clear();
+    hit_grid_.child_scratch.clear();
+    hit_grid_.cell_offsets.fill(0);
+    hit_grid_.inv_cell_w = 0;
+    hit_grid_.inv_cell_h = 0;
+    hit_grid_.max_x = -1.0f;
+    hit_grid_.max_y = -1.0f;
+    if (root_ == kNoNode || viewport_.w <= 0.0f || viewport_.h <= 0.0f) {
+        hit_grid_.valid = true;
+        return;
+    }
+    const float inv_w = static_cast<float>(SpatialHitGrid::kDim) / viewport_.w;
+    const float inv_h = static_cast<float>(SpatialHitGrid::kDim) / viewport_.h;
+    if (!std::isfinite(inv_w) || !std::isfinite(inv_h) || inv_w <= 0.0f || inv_h <= 0.0f) {
+        hit_grid_.valid = true;
+        return;
+    }
+    hit_grid_.inv_cell_w = inv_w;
+    hit_grid_.inv_cell_h = inv_h;
+    if (hit_grid_.entries.capacity() < nodes_.size()) {
+        hit_grid_.entries.reserve(nodes_.size());
+        hit_grid_.spans.reserve(nodes_.size());
+    }
+
+    const auto collect = [&](const auto& self, NodeId id,
+                             float s_min_x, float s_min_y, float s_max_x, float s_max_y) -> void {
+        if (id == kNoNode) return;
+        const auto* ptr = nodes_.find_ptr(id);
+        if (!ptr || ptr->removed) return;
+        const auto& n = *ptr;
+        if (n.inactive || n.composite.opacity <= 0.0f) return;
+        const auto& box = n.hitbox_rect;
+        const float min_x = std::max(box.x, s_min_x);
+        const float min_y = std::max(box.y, s_min_y);
+        const float max_x = std::min(box.x + box.w, s_max_x);
+        const float max_y = std::min(box.y + box.h, s_max_y);
+        const bool inside_possible = (min_x < max_x) && (min_y < max_y);
+        const bool is_scroll = scrolls(n.primitive);
+        if (!inside_possible && is_scroll) return;
+
+        const float c_min_x = is_scroll ? min_x : s_min_x;
+        const float c_min_y = is_scroll ? min_y : s_min_y;
+        const float c_max_x = is_scroll ? max_x : s_max_x;
+        const float c_max_y = is_scroll ? max_y : s_max_y;
+
+        if (n.first_child != kNoNode) {
+            bool monotonic = true;
+            uint32_t prev_z = 0;
+            bool first = true;
+            for (NodeId c = n.first_child; c != kNoNode; c = get(c).next_sibling) {
+                const uint32_t cz = get(c).hitbox_z;
+                if (!first && cz < prev_z) {
+                    monotonic = false;
+                    break;
+                }
+                prev_z = cz;
+                first = false;
+            }
+            if (monotonic) {
+                for (NodeId c = n.last_child; c != kNoNode; c = get(c).prev_sibling) {
+                    self(self, c, c_min_x, c_min_y, c_max_x, c_max_y);
+                }
+            } else {
+                const size_t saved = hit_grid_.child_scratch.size();
+                uint32_t sib_idx = 0;
+                for (NodeId c = n.first_child; c != kNoNode; c = get(c).next_sibling) {
+                    hit_grid_.child_scratch.push_back({get(c).hitbox_z, sib_idx++, c});
+                }
+                auto slice = std::span(hit_grid_.child_scratch).subspan(saved);
+                std::sort(slice.begin(), slice.end(), [](const auto& a, const auto& b) {
+                    return std::tie(a.z, a.index) > std::tie(b.z, b.index);
+                });
+                const size_t end = hit_grid_.child_scratch.size();
+                for (size_t k = saved; k < end; ++k) {
+                    const NodeId cid = hit_grid_.child_scratch[k].id;
+                    self(self, cid, c_min_x, c_min_y, c_max_x, c_max_y);
+                }
+                hit_grid_.child_scratch.resize(saved);
+            }
+        }
+
+        if (inside_possible && max_x > 0.0f && max_y > 0.0f) {
+            const float clamped_min_x = std::max(0.0f, min_x);
+            const float clamped_min_y = std::max(0.0f, min_y);
+            const int gx0 = std::min(SpatialHitGrid::kDim - 1, static_cast<int>(clamped_min_x * inv_w));
+            const int gx1 = std::min(SpatialHitGrid::kDim - 1, static_cast<int>(max_x * inv_w));
+            const int gy0 = std::min(SpatialHitGrid::kDim - 1, static_cast<int>(clamped_min_y * inv_h));
+            const int gy1 = std::min(SpatialHitGrid::kDim - 1, static_cast<int>(max_y * inv_h));
+            hit_grid_.entries.push_back({id, min_x, min_y, max_x, max_y});
+            hit_grid_.spans.push_back({static_cast<uint8_t>(gx0), static_cast<uint8_t>(gx1),
+                                       static_cast<uint8_t>(gy0), static_cast<uint8_t>(gy1)});
+            hit_grid_.max_x = std::max(hit_grid_.max_x, max_x);
+            hit_grid_.max_y = std::max(hit_grid_.max_y, max_y);
+            for (int gy = gy0; gy <= gy1; ++gy) {
+                const size_t row_off = static_cast<size_t>(gy * SpatialHitGrid::kDim);
+                for (int gx = gx0; gx <= gx1; ++gx) {
+                    ++hit_grid_.cell_offsets[row_off + static_cast<size_t>(gx) + 1];
+                }
+            }
+        }
+    };
+
+    collect(collect, root_, -infinity, -infinity, infinity, infinity);
+
+    for (size_t c = 0; c < SpatialHitGrid::kCellCount; ++c) {
+        hit_grid_.cell_offsets[c + 1] += hit_grid_.cell_offsets[c];
+        hit_grid_.cell_cursors[c] = hit_grid_.cell_offsets[c];
+    }
+    const uint32_t total_refs = hit_grid_.cell_offsets[SpatialHitGrid::kCellCount];
+    hit_grid_.cell_items.resize(total_refs);
+    for (uint32_t e_idx = 0; e_idx < static_cast<uint32_t>(hit_grid_.spans.size()); ++e_idx) {
+        const auto s = hit_grid_.spans[e_idx];
+        for (int gy = s.gy0; gy <= s.gy1; ++gy) {
+            const size_t row_off = static_cast<size_t>(gy * SpatialHitGrid::kDim);
+            for (int gx = s.gx0; gx <= s.gx1; ++gx) {
+                const size_t cell = row_off + static_cast<size_t>(gx);
+                hit_grid_.cell_items[hit_grid_.cell_cursors[cell]++] = e_idx;
+            }
+        }
+    }
+    hit_grid_.valid = true;
+}
+
+NodeId LayoutPipeline::hit_test(float x, float y) const {
+    if (root_ == kNoNode) return kNoNode;
+    if (lazy_prepaint_pending_) flush_deferred_prepaint();
+    const bool uncommitted = frame_ == 0 || !tree_changes_.empty() || !prepaint_.empty() ||
+                             !dirty_[static_cast<size_t>(DIRTY_TREE)].empty() ||
+                             !dirty_[static_cast<size_t>(DIRTY_LAYOUT)].empty() ||
+                             !dirty_[static_cast<size_t>(DIRTY_COMPOSITE)].empty();
+    if (uncommitted || nodes_.size() <= 32) {
+        return hit_test_tree(root_, x, y);
+    }
+    if (!hit_grid_.valid) rebuild_hit_grid();
+    if (hit_grid_.inv_cell_w <= 0.0f || hit_grid_.inv_cell_h <= 0.0f) {
+        return hit_test_tree(root_, x, y);
+    }
+    if (!(x >= 0.0f && y >= 0.0f) || x >= hit_grid_.max_x || y >= hit_grid_.max_y) {
+        return kNoNode;
+    }
+    const int gx = std::min(SpatialHitGrid::kDim - 1, static_cast<int>(x * hit_grid_.inv_cell_w));
+    const int gy = std::min(SpatialHitGrid::kDim - 1, static_cast<int>(y * hit_grid_.inv_cell_h));
+    const size_t cell = static_cast<size_t>(gy * SpatialHitGrid::kDim + gx);
+    const uint32_t begin = hit_grid_.cell_offsets[cell];
+    const uint32_t end = hit_grid_.cell_offsets[cell + 1];
+    const auto* items = hit_grid_.cell_items.data();
+    const auto* entries = hit_grid_.entries.data();
+    for (uint32_t i = begin; i < end; ++i) {
+        const auto& e = entries[items[i]];
+        if (x >= e.min_x && y >= e.min_y && x < e.max_x && y < e.max_y) {
+            return e.id;
+        }
+    }
+    return kNoNode;
 }
 
 } // namespace kova::ui
