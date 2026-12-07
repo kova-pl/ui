@@ -264,7 +264,10 @@ public:
     void clear_trace() noexcept;
     [[nodiscard]] bool visited_in_last_layout(NodeId id) const;
     [[nodiscard]] bool has_layout_overflow() const noexcept { return overflow_count_ != 0; }
-    [[nodiscard]] bool has_overlapping_hitboxes() const noexcept { return overlap_count_ != 0; }
+    [[nodiscard]] bool has_overlapping_hitboxes() const noexcept {
+        if (lazy_prepaint_pending_) flush_deferred_prepaint();
+        return overlap_count_ != 0;
+    }
     [[nodiscard]] NodeId root() const noexcept { return root_; }
     [[nodiscard]] NodeId hit_test(float x, float y) const;
     [[nodiscard]] const RetainedNode& node(NodeId id) const;
@@ -297,16 +300,18 @@ private:
         PreparedTextHandle prepared;
         TextFingerprint fingerprint{};
         Composite composite{1, 0, 0, 1, 0, 0, 1, 0, 0};
-        Composite world{};
+        mutable Composite world{};
         Paint paint{};
         Rect bounds{};
-        Rect hitbox_rect{};
-        Rect clip{};
+        mutable Rect hitbox_rect{};
+        mutable Rect clip{};
         Rect text_box{};
         Viewport measured{}, measure_offer{}, measure_forced{};
         NodeId parent = kNoNode, first_child = kNoNode, last_child = kNoNode;
         NodeId next_sibling = kNoNode, prev_sibling = kNoNode, repaint_layer = kNoNode;
-        uint32_t layout_frame = 0, paint_frame = 0, prepaint_frame = 0, overlap_frame = 0, measure_frame = 0;
+        uint32_t layout_frame = 0, paint_frame = 0, prepaint_frame = 0;
+        mutable uint32_t overlap_frame = 0;
+        uint32_t measure_frame = 0;
         uint32_t structural_slot_id = 0, hitbox_z = 0, paint_order = 0;
         float sent_border_width = 0;
         uint16_t depth = 1;
@@ -324,15 +329,20 @@ private:
         bool layer_dirty : 1 = true;
         bool paint_dirty : 1 = true;
         bool overflow : 1 = false;
-        bool overlap : 1 = false;
+        mutable bool overlap : 1 = false;
         bool text_overflow : 1 = false;
-        bool composite_visible : 1 = true;
+        mutable bool composite_visible : 1 = true;
         bool inactive : 1 = false;
-        bool inactive_in_tree : 1 = false;
+        mutable bool inactive_in_tree : 1 = false;
         bool name_dirty : 1 = false;
         bool has_virtual_accessibility : 1 = false;
+        bool has_shader : 1 = false;
         bool has_cold : 1 = false;
         bool hir_owned : 1 = false;
+        bool subtree_dirty_this_frame : 1 = false;
+        mutable bool ever_prepainted : 1 = false;
+        mutable bool children_prepaint_dirty : 1 = false;
+        mutable bool in_deferred_prepaint : 1 = false;
         mutable bool retained_fast_dirty : 1 = true;
         mutable bool retained_full_dirty : 1 = true;
     };
@@ -554,7 +564,6 @@ private:
     bool relayout_stops_here(const Node& node) const;
     uint8_t boundaries(const Node& node) const;
     void schedule_prepaint(NodeId id);
-    void schedule_overlap(NodeId id);
     void update_layers(NodeId id, NodeId inherited);
     void repaint(NodeId id);
     void emit(NodeId id, MountOpcode opcode);
@@ -571,7 +580,15 @@ private:
     Viewport measure(NodeId id, Viewport available, Viewport forced = {-1, -1});
     void prepaint(NodeId id);
     void prepaint(NodeId id, const Composite& parent, Rect clip, bool parent_visible, bool parent_inactive);
-    void check_overlap(NodeId id);
+    void mark_ancestors_subtree_dirty(NodeId id);
+    void mark_self_and_ancestors_subtree_dirty(NodeId id);
+    void flush_deferred_prepaint() const noexcept;
+    void prepaint_deferred_subtree(NodeId id, const Composite& parent, Rect clip,
+                                   bool parent_visible, bool parent_inactive) const noexcept;
+    [[nodiscard]] bool has_deferred_prepaint_ancestor(const Node& n) const noexcept;
+    [[nodiscard]] Rect node_hitbox_rect(NodeId id) const;
+    void schedule_overlap(NodeId id) const;
+    void check_overlap(NodeId id) const;
     bool covered(NodeId id, uint8_t flags) const;
     [[nodiscard]] NodeId hit_test_tree(NodeId id, float x, float y) const noexcept;
     void rebuild_hit_grid() const;
@@ -628,11 +645,16 @@ private:
     CommitTextMru commit_mru_;
     mutable SpatialHitGrid hit_grid_;
     size_t reserved_nodes_ = 0, reserved_strings_ = 0, reserved_tree_changes_ = 0;
-    FrameMemory frame_memory_;
+    mutable FrameMemory frame_memory_;
     std::array<std::pmr::vector<NodeId>, 4> dirty_;
     std::pmr::vector<TreeChange> tree_changes_{&frame_memory_};
     std::pmr::vector<NodeId> retired_{&frame_memory_}, prepaint_{&frame_memory_};
-    std::pmr::vector<NodeId> overlap_{&frame_memory_}, overlap_scratch_{&frame_memory_};
+    std::pmr::vector<NodeId> subtree_dirty_marked_{&frame_memory_};
+    mutable std::pmr::vector<NodeId> overlap_{&frame_memory_};
+    mutable std::pmr::vector<Rect> overlap_rects_{&frame_memory_};
+    mutable std::vector<NodeId> deferred_prepaint_roots_;
+    size_t active_geometry_observers_ = 0;
+    mutable bool lazy_prepaint_pending_ = false;
     std::pmr::vector<FlexItem> flex_items_{&frame_memory_};
     std::pmr::vector<GridItem> grid_items_{&frame_memory_};
     std::pmr::vector<FlexLine> flex_lines_{&frame_memory_};
@@ -645,7 +667,8 @@ private:
     std::shared_ptr<VirtualAccessibilityScene> committed_accessibility_;
     uint32_t frame_ = 0;
     uint64_t trace_frame_ = 0;
-    size_t string_bytes_ = 0, overflow_count_ = 0, overlap_count_ = 0;
+    size_t string_bytes_ = 0, overflow_count_ = 0;
+    mutable size_t overlap_count_ = 0;
 };
 
 } // namespace kova::ui

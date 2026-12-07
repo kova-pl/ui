@@ -1445,8 +1445,23 @@ bool LayoutPipeline::is_style_shared(NodeId id) const {
     return !cold || !cold->owned_style;
 }
 
+bool LayoutPipeline::has_deferred_prepaint_ancestor(const Node& n) const noexcept {
+    if (!lazy_prepaint_pending_) return false;
+    for (NodeId anc = n.parent; anc != kNoNode; anc = get(anc).parent) {
+        if (get(anc).children_prepaint_dirty) return true;
+    }
+    return false;
+}
+
+Rect LayoutPipeline::node_hitbox_rect(NodeId id) const {
+    const auto& n = require_node(id);
+    if (has_deferred_prepaint_ancestor(n)) flush_deferred_prepaint();
+    return n.hitbox_rect;
+}
+
 const RetainedNode& LayoutPipeline::node(NodeId id) const {
     const auto& n = require_node(id);
+    if (has_deferred_prepaint_ancestor(n)) flush_deferred_prepaint();
     auto& r = nodes_.ensure_retained(id);
     if (n.retained_full_dirty) {
         r.primitive = n.primitive;
@@ -1496,7 +1511,8 @@ void LayoutPipeline::reserve_frame(size_t nodes, size_t strings, size_t tree_cha
         if (count > v.capacity()) v.reserve(std::max(count, v.capacity() * 2));
     };
     for (auto& queue : dirty_) reserve(queue, nodes);
-    for (auto* v : {&retired_, &prepaint_, &overlap_, &overlap_scratch_}) reserve(*v, nodes);
+    for (auto* v : {&retired_, &prepaint_, &subtree_dirty_marked_, &overlap_}) reserve(*v, nodes);
+    reserve(overlap_rects_, nodes);
     reserve(tree_changes_, tree_changes);
     reserve(flex_items_, nodes);
     reserve(grid_items_, nodes);
@@ -1624,16 +1640,22 @@ LayoutPipeline::~LayoutPipeline() {
 }
 
 void LayoutPipeline::set_virtual_accessibility(NodeId id, VirtualAccessibilityProvider provider) {
+    if (lazy_prepaint_pending_) flush_deferred_prepaint();
     auto& node = require_node(id);
     if (provider && node.primitive != PrimitiveKind::Canvas && node.primitive != PrimitiveKind::View) {
         throw std::invalid_argument("virtual accessibility requires a Canvas or View");
     }
+    const bool was_attached = node.has_virtual_accessibility;
     const bool attached = bool(provider);
     accessibility_->set_provider(id, std::move(provider));
     node.has_virtual_accessibility = attached;
+    if (attached && !was_attached) ++active_geometry_observers_;
+    else if (!attached && was_attached) --active_geometry_observers_;
     if (attached) {
         const bool visible = node.composite_visible && !node.inactive_in_tree;
-        accessibility_->update_geometry(id, node.world, visible ? node.hitbox_rect : Rect{});
+        Composite clean_world = node.world;
+        clean_world.scroll_x = clean_world.scroll_y = 0;
+        accessibility_->update_geometry(id, clean_world, visible ? node.hitbox_rect : Rect{});
     }
 }
 
@@ -1686,7 +1708,16 @@ void LayoutPipeline::retire_subtree(NodeId id) {
         retire_subtree(child);
     }
     n.removed = true;
-    if (n.has_virtual_accessibility) accessibility_->remove_provider(id);
+    n.children_prepaint_dirty = false;
+    if (n.has_virtual_accessibility) {
+        accessibility_->remove_provider(id);
+        --active_geometry_observers_;
+        n.has_virtual_accessibility = false;
+    }
+    if (n.has_shader) {
+        --active_geometry_observers_;
+        n.has_shader = false;
+    }
     overflow_count_ -= n.overflow;
     overlap_count_ -= n.overlap;
     retired_.push_back(id);
@@ -1920,7 +1951,13 @@ CanvasTape LayoutPipeline::canvas_tape(NodeId id) const {
 }
 
 void LayoutPipeline::set_shader(NodeId id, std::unique_ptr<ShaderView> shader) {
+    if (lazy_prepaint_pending_) flush_deferred_prepaint();
     auto& n = require_node(id);
+    const bool was_attached = n.has_shader;
+    const bool attached = bool(shader);
+    n.has_shader = attached;
+    if (attached && !was_attached) ++active_geometry_observers_;
+    else if (!attached && was_attached) --active_geometry_observers_;
     if (shader) {
         ensure_cold(id, n).shader = std::move(shader);
         update_shader_geometry(id, n);
@@ -2302,6 +2339,7 @@ void LayoutPipeline::update_prepared_text(Node& n, Rect inner) {
 }
 
 bool LayoutPipeline::layout(NodeId id, Rect rect) {
+    mark_self_and_ancestors_subtree_dirty(id);
     auto& n = get(id);
     const auto& s = *n.base_style;
     n.boundary_flags = boundaries(n);
@@ -2732,8 +2770,26 @@ void LayoutPipeline::schedule_prepaint(NodeId id) {
     }
 }
 
-void LayoutPipeline::schedule_overlap(NodeId id) {
-    auto& n = get(id);
+void LayoutPipeline::mark_ancestors_subtree_dirty(NodeId id) {
+    for (NodeId p = get(id).parent; p != kNoNode; p = get(p).parent) {
+        auto& pn = get(p);
+        if (pn.subtree_dirty_this_frame) break;
+        pn.subtree_dirty_this_frame = true;
+        subtree_dirty_marked_.push_back(p);
+    }
+}
+
+void LayoutPipeline::mark_self_and_ancestors_subtree_dirty(NodeId id) {
+    for (NodeId cur = id; cur != kNoNode; cur = get(cur).parent) {
+        auto& cn = get(cur);
+        if (cn.subtree_dirty_this_frame) break;
+        cn.subtree_dirty_this_frame = true;
+        subtree_dirty_marked_.push_back(cur);
+    }
+}
+
+void LayoutPipeline::schedule_overlap(NodeId id) const {
+    const auto& n = get(id);
     if (n.overlap_frame != frame_) {
         n.overlap_frame = frame_;
         overlap_.push_back(id);
@@ -2746,8 +2802,7 @@ void LayoutPipeline::prepaint(NodeId id) {
         prepaint(id, identity, {0, 0, viewport_.w, viewport_.h}, true, false);
     } else {
         const auto& p = get(n.parent);
-        const auto& s = p.composite;
-        const auto origin = multiply(p.world, {1, 0, 0, 1, -s.scroll_x, -s.scroll_y, 1, 0, 0});
+        const auto origin = multiply(p.world, {1, 0, 0, 1, -p.world.scroll_x, -p.world.scroll_y, 1, 0, 0});
         prepaint(id, origin, p.clip, p.composite_visible, p.inactive_in_tree);
     }
 }
@@ -2759,6 +2814,8 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip,
     local.tx += n.bounds.x;
     local.ty += n.bounds.y;
     n.world = multiply(parent, local);
+    n.world.scroll_x = local.scroll_x;
+    n.world.scroll_y = local.scroll_y;
     const Rect world_box = transformed({n.bounds.w, n.bounds.h}, n.world);
     const Rect visible = intersection(world_box, clip);
     const bool is_scroll = scrolls(n.primitive);
@@ -2771,7 +2828,9 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip,
     n.hitbox_rect = hitbox;
     n.retained_fast_dirty = true;
     if (n.has_virtual_accessibility) {
-        accessibility_->update_geometry(id, n.world, n.composite_visible ? hitbox : Rect{});
+        Composite clean_world = n.world;
+        clean_world.scroll_x = clean_world.scroll_y = 0;
+        accessibility_->update_geometry(id, clean_world, n.composite_visible ? hitbox : Rect{});
     }
     update_shader_geometry(id, n);
     const Rect container = p == kNoNode ? Rect{0, 0, viewport_.w, viewport_.h}
@@ -2782,38 +2841,172 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip,
     overflow_count_ += overflow;
     n.overflow = overflow;
     if (n.layout_frame == frame_ && (n.first_child != kNoNode || n.overlap)) schedule_overlap(id);
+
+    if (n.first_child == kNoNode) {
+        n.children_prepaint_dirty = false;
+        n.ever_prepainted = true;
+        return;
+    }
+    if (active_geometry_observers_ == 0 && n.ever_prepainted && !n.subtree_dirty_this_frame) {
+        n.children_prepaint_dirty = true;
+        if (!n.in_deferred_prepaint) {
+            n.in_deferred_prepaint = true;
+            deferred_prepaint_roots_.push_back(id);
+        }
+        lazy_prepaint_pending_ = true;
+        return;
+    }
+    n.children_prepaint_dirty = false;
     const auto scrolled = multiply(n.world, {1, 0, 0, 1, -local.scroll_x, -local.scroll_y, 1, 0, 0});
     for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
         prepaint(child, scrolled, n.clip, n.composite_visible, n.inactive_in_tree);
     }
+    n.ever_prepainted = true;
 }
 
-void LayoutPipeline::check_overlap(NodeId id) {
-    auto& n = get(id);
-    auto& visible = overlap_scratch_;
+void LayoutPipeline::prepaint_deferred_subtree(NodeId id, const Composite& parent, Rect clip,
+                                               bool parent_visible, bool parent_inactive) const noexcept {
+    const auto& n = get(id);
+    auto local = n.composite;
+    local.tx += n.bounds.x;
+    local.ty += n.bounds.y;
+    n.world = multiply(parent, local);
+    n.world.scroll_x = local.scroll_x;
+    n.world.scroll_y = local.scroll_y;
+    const Rect world_box = transformed({n.bounds.w, n.bounds.h}, n.world);
+    const Rect visible = intersection(world_box, clip);
+    const bool is_scroll = scrolls(n.primitive);
+    n.clip = is_scroll ? visible : clip;
+    const auto p = n.parent;
+    n.composite_visible = parent_visible && local.opacity > 0;
+    n.inactive_in_tree = parent_inactive || n.inactive;
+    const auto hitbox = n.inactive_in_tree ? Rect{} : visible;
+    if (p != kNoNode && hitbox != n.hitbox_rect) schedule_overlap(p);
+    n.hitbox_rect = hitbox;
+    n.retained_fast_dirty = true;
+    n.children_prepaint_dirty = false;
+    n.in_deferred_prepaint = false;
+    if (n.first_child == kNoNode) return;
+    const auto scrolled = multiply(n.world, {1, 0, 0, 1, -local.scroll_x, -local.scroll_y, 1, 0, 0});
+    for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
+        prepaint_deferred_subtree(child, scrolled, n.clip, n.composite_visible, n.inactive_in_tree);
+    }
+}
+
+void LayoutPipeline::flush_deferred_prepaint() const noexcept {
+    if (!lazy_prepaint_pending_) return;
+    lazy_prepaint_pending_ = false;
+    if (deferred_prepaint_roots_.empty()) return;
+
+    // Reset overlap_frame stamps on any parents touched during lazy flush without colliding with commit().
+    for (const NodeId r : deferred_prepaint_roots_) {
+        const auto* ptr = nodes_.find_ptr(r);
+        if (!ptr || ptr->removed || !ptr->children_prepaint_dirty) {
+            if (ptr) ptr->in_deferred_prepaint = false;
+            continue;
+        }
+        bool covered_by_deferred_ancestor = false;
+        for (NodeId anc = ptr->parent; anc != kNoNode; anc = get(anc).parent) {
+            if (get(anc).children_prepaint_dirty) {
+                covered_by_deferred_ancestor = true;
+                break;
+            }
+        }
+        if (covered_by_deferred_ancestor) continue;
+    }
+
+    overlap_.clear();
+    for (const NodeId r : deferred_prepaint_roots_) {
+        const auto* ptr = nodes_.find_ptr(r);
+        if (!ptr || ptr->removed || !ptr->children_prepaint_dirty) {
+            if (ptr) ptr->in_deferred_prepaint = false;
+            continue;
+        }
+        bool covered_by_deferred_ancestor = false;
+        for (NodeId anc = ptr->parent; anc != kNoNode; anc = get(anc).parent) {
+            if (get(anc).children_prepaint_dirty) {
+                covered_by_deferred_ancestor = true;
+                break;
+            }
+        }
+        if (covered_by_deferred_ancestor) continue;
+
+        ptr->children_prepaint_dirty = false;
+        ptr->in_deferred_prepaint = false;
+        const auto scrolled = multiply(ptr->world, {1, 0, 0, 1, -ptr->world.scroll_x, -ptr->world.scroll_y, 1, 0, 0});
+        for (NodeId child = ptr->first_child; child != kNoNode; child = get(child).next_sibling) {
+            prepaint_deferred_subtree(child, scrolled, ptr->clip, ptr->composite_visible, ptr->inactive_in_tree);
+        }
+    }
+    deferred_prepaint_roots_.clear();
+    for (const NodeId id : overlap_) {
+        if (const auto* ptr = nodes_.find_ptr(id); ptr && !ptr->removed) {
+            ptr->overlap_frame = 0;
+            check_overlap(id);
+        }
+    }
+    overlap_.clear();
+    hit_grid_.valid = false;
+}
+
+void LayoutPipeline::check_overlap(NodeId id) const {
+    const auto& n = get(id);
+    auto& visible = overlap_rects_;
     visible.clear();
     for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
         const auto box = get(child).hitbox_rect;
-        if (box.w > 0 && box.h > 0) visible.push_back(child);
+        if (box.w > 0 && box.h > 0) visible.push_back(box);
     }
     const bool row = n.base_style->direction == Direction::Row;
-    const auto start = [&](NodeId child) {
-        const auto rect = get(child).hitbox_rect;
-        return row ? rect.x : rect.y;
-    };
-    const auto before = [&](NodeId a, NodeId b) { return start(a) < start(b); };
-    if (!std::is_sorted(visible.begin(), visible.end(), before)) {
-        std::sort(visible.begin(), visible.end(), before);
-    }
     bool overlap = false;
-    for (size_t i = 0; i < visible.size() && !overlap; ++i) {
-        const auto a = get(visible[i]).hitbox_rect;
-        const float end = row ? a.x + a.w : a.y + a.h;
-        for (size_t j = i + 1; j < visible.size() && separated(start(visible[j]), end); ++j) {
-            const auto box = intersection(a, get(visible[j]).hitbox_rect);
-            if (separated(box.x, box.x + box.w) && separated(box.y, box.y + box.h)) {
-                overlap = true;
-                break;
+    if (visible.size() > 1) {
+        if (row) {
+            const auto before = [](const Rect& a, const Rect& b) noexcept { return a.x < b.x; };
+            if (!std::is_sorted(visible.begin(), visible.end(), before)) {
+                std::sort(visible.begin(), visible.end(), before);
+            }
+            const Rect* data = visible.data();
+            const size_t count = visible.size();
+            for (size_t i = 0; i < count && !overlap; ++i) {
+                const Rect a = data[i];
+                const float end = a.x + a.w;
+                for (size_t j = i + 1; j < count && separated(data[j].x, end); ++j) {
+                    const Rect b = data[j];
+                    const float oy0 = std::max(a.y, b.y);
+                    const float oy1 = std::min(a.y + a.h, b.y + b.h);
+                    if (separated(oy0, oy1)) {
+                        const float ox0 = std::max(a.x, b.x);
+                        const float ox1 = std::min(end, b.x + b.w);
+                        if (separated(ox0, ox1)) {
+                            overlap = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            const auto before = [](const Rect& a, const Rect& b) noexcept { return a.y < b.y; };
+            if (!std::is_sorted(visible.begin(), visible.end(), before)) {
+                std::sort(visible.begin(), visible.end(), before);
+            }
+            const Rect* data = visible.data();
+            const size_t count = visible.size();
+            for (size_t i = 0; i < count && !overlap; ++i) {
+                const Rect a = data[i];
+                const float end = a.y + a.h;
+                for (size_t j = i + 1; j < count && separated(data[j].y, end); ++j) {
+                    const Rect b = data[j];
+                    const float ox0 = std::max(a.x, b.x);
+                    const float ox1 = std::min(a.x + a.w, b.x + b.w);
+                    if (separated(ox0, ox1)) {
+                        const float oy0 = std::max(a.y, b.y);
+                        const float oy1 = std::min(end, b.y + b.h);
+                        if (separated(oy0, oy1)) {
+                            overlap = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -2843,6 +3036,7 @@ MountBatch LayoutPipeline::commit() {
         }
     } mru_guard{*this};
     if (frame_ >= UINT32_MAX - 2) {
+        if (lazy_prepaint_pending_) flush_deferred_prepaint();
         nodes_.reset_frame_stamps();
         frame_ = 0;
         for (NodeId id : prepaint_) get(id).prepaint_frame = 1;
@@ -2850,7 +3044,13 @@ MountBatch LayoutPipeline::commit() {
     ++frame_;
     trace_frame_ = frame_;
     trace_ = {};
-    for (const auto& change : tree_changes_) emit_tree(change);
+    for (const auto& change : tree_changes_) {
+        emit_tree(change);
+        if (!get(change.id).removed) mark_self_and_ancestors_subtree_dirty(change.id);
+        if (change.placement.parent != kNoNode && contains(change.placement.parent)) {
+            mark_self_and_ancestors_subtree_dirty(change.placement.parent);
+        }
+    }
 
     for (auto tier : {DIRTY_TREE, DIRTY_LAYOUT}) {
         for (NodeId id : dirty_[static_cast<size_t>(tier)]) {
@@ -2870,6 +3070,32 @@ MountBatch LayoutPipeline::commit() {
                 prepaint_.push_back(id);
             }
         }
+    }
+    for (NodeId id : prepaint_) {
+        if (!get(id).removed) mark_ancestors_subtree_dirty(id);
+    }
+    if (!deferred_prepaint_roots_.empty()) {
+        size_t keep = 0;
+        for (size_t i = 0; i < deferred_prepaint_roots_.size(); ++i) {
+            const NodeId r = deferred_prepaint_roots_[i];
+            auto* rn = nodes_.find_ptr(r);
+            if (!rn || rn->removed || !rn->children_prepaint_dirty) {
+                if (rn) rn->in_deferred_prepaint = false;
+                continue;
+            }
+            if (rn->subtree_dirty_this_frame || active_geometry_observers_ != 0) {
+                rn->in_deferred_prepaint = false;
+                if (rn->prepaint_frame != frame_) {
+                    rn->prepaint_frame = frame_;
+                    prepaint_.push_back(r);
+                    mark_ancestors_subtree_dirty(r);
+                }
+                continue;
+            }
+            deferred_prepaint_roots_[keep++] = r;
+        }
+        deferred_prepaint_roots_.resize(keep);
+        lazy_prepaint_pending_ = !deferred_prepaint_roots_.empty();
     }
     for (NodeId id : prepaint_) {
         const auto& n = get(id);
@@ -2926,6 +3152,10 @@ MountBatch LayoutPipeline::commit() {
     retired_.clear();
     tree_changes_.clear();
     reserved_tree_changes_ = 0;
+    for (NodeId id : subtree_dirty_marked_) {
+        if (auto* ptr = nodes_.find_ptr(id)) ptr->subtree_dirty_this_frame = false;
+    }
+    subtree_dirty_marked_.clear();
     prepaint_.clear();
     overlap_.clear();
     trace_.heap_allocs = frame_memory_.allocations - allocations;
@@ -3097,6 +3327,7 @@ void LayoutPipeline::rebuild_hit_grid() const {
 
 NodeId LayoutPipeline::hit_test(float x, float y) const {
     if (root_ == kNoNode) return kNoNode;
+    if (lazy_prepaint_pending_) flush_deferred_prepaint();
     const bool uncommitted = frame_ == 0 || !tree_changes_.empty() || !prepaint_.empty() ||
                              !dirty_[static_cast<size_t>(DIRTY_TREE)].empty() ||
                              !dirty_[static_cast<size_t>(DIRTY_LAYOUT)].empty() ||

@@ -2040,7 +2040,7 @@ bool SimWindow::context_menu(NodeId native_focus) {
     const auto start = std::chrono::steady_clock::now();
     const auto target = state_->key_target(*this, native_focus);
     if (target == kNoNode) return false;
-    const auto& box = state_->layout.require_node(target).hitbox_rect;
+    const auto& box = state_->layout.node_hitbox_rect(target);
     const bool handled = state_->dispatch_input(*this, target, BuiltinEventId::ContextMenu,
                                               ContextMenuEvent{box.x + box.w / 2, box.y + box.h / 2});
     (void)state_->finish_frame(*this, start);
@@ -2191,7 +2191,7 @@ AgentHandle SimWindow::mount_agent(AgentMount mount) {
     if (mount.preview_node && !mount.preview_rect) {
         mount.preview_rect = [this, node = *mount.preview_node]() -> std::optional<Rect> {
             if (!layout().contains(node)) return {};
-            return state_->layout.get(node).hitbox_rect;
+            return state_->layout.node_hitbox_rect(node);
         };
     }
     if (mount.text_target != kNoNode && mount.dispatch) {
