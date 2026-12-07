@@ -370,6 +370,23 @@ def check_diagnostics():
         assert any(d["code"] == code for d in diagnostics), (name, diagnostics)
 
 
+def check_viewpoint_diagnostics():
+    cases = {
+        "v1_hardening_s0_frozen_view": ("E0902", [18]),
+        "v1_hardening_s0_outer_view": ("E0903", [12]),
+        "v1_hardening_s1_viewpoint_e0902": ("E0902", [10, 11, 12, 13, 14, 16]),
+    }
+    for name, (code, lines) in cases.items():
+        source = FIXTURES / f"{name}.kova"
+        diagnostics = json.loads(compile_source(
+            "check", source, "--format=json", expected=1
+        ))["diagnostics"]
+        assert [(d["code"], d["line"]) for d in diagnostics] == [
+            (code, line) for line in lines
+        ], (name, diagnostics)
+        assert all(Path(d["file"]).name == source.name for d in diagnostics), (name, diagnostics)
+
+
 def check_child_contract(temp):
     child = temp / "child.kova"
     child_source = """package child
@@ -624,6 +641,7 @@ with TemporaryDirectory(prefix=".kova-ui-views-", dir=FIXTURES.parent) as work:
     check_color_tokens(temp)
     check_call_spans(temp)
     check_diagnostics()
+    check_viewpoint_diagnostics()
     check_child_contract(temp)
     check_bare_view_refresh(temp)
     check_independent_preview_state(temp)
