@@ -1323,22 +1323,46 @@ std::optional<SimWindow::State::GroupSyncPlan> SimWindow::State::plan_sync_group
 
     GroupSyncPlan plan;
     plan.keys = std::move(desired);
-    plan.roots.resize(plan.keys.size());
-    plan.incoming.resize(plan.keys.size());
-    std::unordered_map<uint64_t, size_t> old;
-    for (size_t i = 0; i < group.keys.size(); ++i) old.emplace(group.keys[i], i);
-    for (size_t i = 0; i < plan.keys.size(); ++i) {
-        const auto it = old.find(plan.keys[i]);
-        if (it == old.end()) plan.incoming[i] = plan_instance(group, plan.keys[i], proposed);
-        else {
+    const size_t old_n = group.keys.size();
+    const size_t new_n = plan.keys.size();
+    plan.roots.resize(new_n);
+    plan.incoming.resize(new_n);
+
+    // Strip unchanged prefix and suffix before hashing the middle delta slice.
+    size_t prefix = 0;
+    while (prefix < old_n && prefix < new_n && group.keys[prefix] == plan.keys[prefix]) {
+        plan.roots[prefix] = group.roots[prefix];
+        ++prefix;
+    }
+    size_t suffix = 0;
+    while (suffix < (old_n - prefix) && suffix < (new_n - prefix) &&
+           group.keys[old_n - 1 - suffix] == plan.keys[new_n - 1 - suffix]) {
+        plan.roots[new_n - 1 - suffix] = group.roots[old_n - 1 - suffix];
+        ++suffix;
+    }
+
+    const size_t old_mid_end = old_n - suffix;
+    const size_t new_mid_end = new_n - suffix;
+    std::unordered_map<uint64_t, size_t> old_mid;
+    if (old_mid_end > prefix) {
+        old_mid.reserve(old_mid_end - prefix);
+        for (size_t i = prefix; i < old_mid_end; ++i) old_mid.emplace(group.keys[i], i);
+    }
+    for (size_t i = prefix; i < new_mid_end; ++i) {
+        const auto it = old_mid.find(plan.keys[i]);
+        if (it == old_mid.end()) {
+            plan.incoming[i] = plan_instance(group, plan.keys[i], proposed);
+        } else {
             plan.roots[i] = group.roots[it->second];
-            old.erase(it);
+            old_mid.erase(it);
         }
     }
-    for (size_t i = 0; i < group.keys.size(); ++i) {
+    for (size_t i = 0; i < old_n; ++i) {
         const auto& roots = group.roots[i];
         plan.previous_roots.insert(roots.begin(), roots.end());
-        if (old.contains(group.keys[i])) plan.obsolete.insert(plan.obsolete.end(), roots.begin(), roots.end());
+        if (i >= prefix && i < old_mid_end && old_mid.contains(group.keys[i])) {
+            plan.obsolete.insert(plan.obsolete.end(), roots.begin(), roots.end());
+        }
     }
     return plan;
 }
