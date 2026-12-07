@@ -217,7 +217,9 @@ add_library(kova_ui STATIC
     src/ui/offscreen_canvas.cpp
     src/ui/prepared_text.cpp
     src/ui/shader_view.cpp
+    src/ui/sim_clock_transfer.cpp
     src/ui/sim_window.cpp
+    src/ui/text_measure_bridge.cpp
     src/ui/virtual_accessibility.cpp)
 target_link_libraries(kova_ui PUBLIC kova_view_backend
     PRIVATE kova_obs ICU::uc ICU::i18n Threads::Threads PkgConfig::KOVA_CANVAS PkgConfig::KOVA_WEBP)
