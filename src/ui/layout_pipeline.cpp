@@ -2398,6 +2398,35 @@ void LayoutPipeline::set_text(NodeId id, std::string_view text) {
     set_text_prehashed(id, text, TextFingerprint::of(text));
 }
 
+void LayoutPipeline::set_text_spans(NodeId id, std::span<const TextSpanRun> spans) {
+    auto& n = require_node(id);
+    const auto* existing = find_cold(id, n);
+    if (existing) {
+        if (existing->text_spans.size() == spans.size() &&
+            std::equal(existing->text_spans.begin(), existing->text_spans.end(), spans.begin())) {
+            return;
+        }
+    } else if (spans.empty()) {
+        return;
+    }
+    if (spans.empty()) {
+        cold_nodes_[id].text_spans.clear();
+        maybe_prune_cold(id, n);
+    } else {
+        auto& dst = ensure_cold(id, n).text_spans;
+        dst.assign(spans.begin(), spans.end());
+    }
+    n.paint_dirty = true;
+    mark_dirty(id, DIRTY_PAINT);
+}
+
+std::span<const TextSpanRun> LayoutPipeline::node_text_spans(NodeId id) const {
+    const auto& n = require_node(id);
+    const auto* cold = find_cold(id, n);
+    if (!cold) return {};
+    return cold->text_spans;
+}
+
 void LayoutPipeline::set_text_prehashed(NodeId id, std::string_view text, TextFingerprint content) {
     auto& n = require_node(id);
     if (n.fingerprint == content && n.text == text) return;

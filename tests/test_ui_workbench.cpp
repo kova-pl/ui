@@ -531,11 +531,14 @@ void code_editor() {
     const auto gutter = window.layout().node(row).first_child;
     const auto body = window.layout().node(gutter).next_sibling;
     const auto caret = window.layout().node(body).first_child;
-    const auto first_span = window.layout().node(caret).next_sibling;
+    const auto content_node = window.layout().node(caret).next_sibling;
+    check(window.layout().node(content_node).next_sibling == kNoNode);
     check(window.layout().node(gutter).text == "90001");
     check(window.layout().node(gutter).style.font_token == static_cast<uint32_t>(FontToken::TabularNums));
-    check(window.layout().node(first_span).text == "let");
-    check(window.layout().node(first_span).style.paint.color == 0x8125b0ff);
+    check(window.layout().node(content_node).text == "let π = 42");
+    const auto line_spans = window.layout().node_text_spans(content_node);
+    check(line_spans.size() == 1 && line_spans[0].byte_begin == 0 && line_spans[0].byte_end == 3 &&
+          line_spans[0].color == 0x8125b0ff);
     const auto offset = editor.buffer().line_start(90'000) + 4;
     check(!editor.set_selection({offset, offset + 1}));
     check(editor.set_selection({offset, offset + 2}) && editor.begin_composition());
@@ -585,14 +588,24 @@ void code_editor_long_line() {
     }
     check(editor.set_selection({line.size() - 6, line.size()}));
     check(editor.begin_composition() && editor.update_composition("漢"));
-    const auto replacement = window.layout().node(span).next_sibling;
-    check(window.layout().node(replacement).text == "漢");
+    check(window.layout().node(span).next_sibling == kNoNode);
+    const auto preedit_spans = window.layout().node_text_spans(span);
+    const auto& span_text = window.layout().node(span).text;
+    check(!preedit_spans.empty() &&
+          std::string_view(span_text).substr(preedit_spans.back().byte_begin,
+                                             preedit_spans.back().byte_end - preedit_spans.back().byte_begin) == "漢");
     check(editor.commit_composition("漢") && editor.buffer().line(0).ends_with("漢"));
 }
 
 bool has_text(const LayoutPipeline& layout, NodeId node, std::string_view text, uint32_t background) {
     const auto& n = layout.node(node);
     if (n.text == text && n.style.paint.bg == background) return true;
+    for (const auto& run : layout.node_text_spans(node)) {
+        if (run.bg == background && run.byte_end <= n.text.size() && run.byte_begin <= run.byte_end &&
+            std::string_view(n.text).substr(run.byte_begin, run.byte_end - run.byte_begin) == text) {
+            return true;
+        }
+    }
     for (auto child = n.first_child; child; child = layout.node(child).next_sibling)
         if (has_text(layout, child, text, background)) return true;
     return false;
@@ -763,6 +776,38 @@ void diff_view() {
     std::cout << "DiffView peak frame " << peak << " ms\n";
 }
 
+void text_span_runs_single_node() {
+    SimWindow window({400, 120});
+    const auto text_id = window.create_node(kNoNode, {
+        .primitive = PrimitiveKind::Text,
+        .style = {.width = 300, .height = 20},
+        .text = "let alpha = beta + gamma;",
+    });
+    (void)window.commit();
+    check(window.layout().node_text_spans(text_id).empty());
+
+    const std::array<TextSpanRun, 2> runs{{
+        {0, 3, 0x8125b0ff, 0, 0},
+        {12, 16, 0x0b6bcbff, 0xcfe3ffff, 1},
+    }};
+    window.set_text_spans(text_id, runs);
+    (void)window.commit();
+    check(window.last_commit_relayout_nodes() == 0);
+    const auto got = window.layout().node_text_spans(text_id);
+    check(got.size() == 2 && got[0] == runs[0] && got[1] == runs[1]);
+
+    // Idempotent update emits zero relayout and zero mount ops.
+    window.set_text_spans(text_id, runs);
+    const auto noop_batch = window.commit();
+    check(window.last_commit_relayout_nodes() == 0 && noop_batch.size() == 0);
+
+    // Clearing spans prunes ColdNodePayload cleanly.
+    window.set_text_spans(text_id, {});
+    (void)window.commit();
+    check(window.layout().node_text_spans(text_id).empty());
+    check(window.last_commit_relayout_nodes() == 0);
+}
+
 } // namespace
 
 int main() {
@@ -784,6 +829,7 @@ int main() {
         diff_line_endings();
         diff_long_line();
         diff_view();
+        text_span_runs_single_node();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
