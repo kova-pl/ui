@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -863,6 +864,179 @@ void test_sandbox_limits() {
           "larger node and expression stacks remain in the frame arena");
 }
 
+void test_incremental_dirty_execution() {
+    struct DashboardOwner {
+        uint64_t sig_paint = 101;
+        uint64_t sig_text = 102;
+        uint64_t sig_branch = 103;
+    } owner;
+
+    auto hir = unit({
+        field(1, SignalHandle8, alignof(uint64_t), offsetof(DashboardOwner, sig_paint), sizeof(uint64_t)),
+        field(2, SignalHandle8, alignof(uint64_t), offsetof(DashboardOwner, sig_text), sizeof(uint64_t)),
+        field(3, SignalHandle8, alignof(uint64_t), offsetof(DashboardOwner, sig_branch), sizeof(uint64_t)),
+    });
+    hir.style_constants = {
+        {{{PropertyId::Width, DIRTY_LAYOUT, {F32, f32(48.0f), {}}},
+          {PropertyId::Height, DIRTY_LAYOUT, {F32, f32(20.0f), {}}}}},
+    };
+
+    constexpr uint32_t kTotalStatic = 1000;
+    ViewTemplate root_tpl{1, {}};
+    root_tpl.nodes.reserve(kTotalStatic + 2);
+    auto root_node = node(1, View);
+    root_node.style_idx = 0;
+    root_tpl.nodes.push_back(root_node);
+
+    for (uint32_t i = 0; i < kTotalStatic; ++i) {
+        const uint32_t idx = static_cast<uint32_t>(root_tpl.nodes.size());
+        root_tpl.nodes[0].children.push_back({ChildKind::Node, idx, kNoIndex, 0, {}});
+        auto child_n = node(2 + i, Text);
+        child_n.style_idx = 0;
+        child_n.props = {text_prop("static-cell")};
+        if (i == 500) {
+            child_n.rx_bindings = {
+                {PropertyId::Bg, DIRTY_PAINT, {expr(ReadSignal, 0)}},
+                as_text({expr(ReadSignal, 1), string(" items"), expr(Concat)}),
+            };
+        } else if (i == 750) {
+            // Shared expression reading both signal 0 and signal 1 to test multi-signal deduplication.
+            child_n.rx_bindings = {
+                {PropertyId::Color, DIRTY_PAINT, {expr(ReadSignal, 0)}},
+            };
+        }
+        root_tpl.nodes.push_back(std::move(child_n));
+    }
+    // Add a structural WHEN child driven by signal 2.
+    root_tpl.nodes[0].children.push_back({ChildKind::When, 2, kNoIndex, 5000, {expr(ReadSignal, 2)}});
+    ViewTemplate branch_tpl{2, {node(6000, Text)}};
+    hir.templates = {std::move(root_tpl), std::move(branch_tpl)};
+
+    const auto bytes = encode_kview_module(hir);
+    const auto deps = inspect_kview_signal_dependencies(KviewModuleView::read(bytes));
+    check(deps.property_bindings.size() == 3 && deps.structural_field_imports == std::vector<uint32_t>{2} &&
+          !deps.has_child_invocations, "wire signal dependency inspection");
+
+    auto verification = verifier_for(hir);
+    verification.registry.signal_value_codecs[{owner_id, 1}] = U32;
+    verification.registry.signal_value_codecs[{owner_id, 2}] = GermanString24;
+    verification.registry.signal_value_codecs[{owner_id, 3}] = Bool;
+    const auto module = native_module(bytes, verification);
+
+    size_t required = 0;
+    check(kova_kview_build_index(&module, nullptr, 0, nullptr, &required) == KOVA_KVIEW_OK && required > 0,
+          "query reactive index size");
+    std::vector<std::byte> idx_buf(required);
+    KovaKviewReactiveIndex index{};
+#if defined(KVIEW_ASAN_HEAP_HOOKS)
+    heap_calls.store(0, std::memory_order_relaxed);
+    watch_heap.store(true, std::memory_order_relaxed);
+#endif
+    check(kova_kview_build_index(&module, idx_buf.data(), idx_buf.size(), &index, nullptr) == KOVA_KVIEW_OK,
+          "build reactive index without heap allocations");
+#if defined(KVIEW_ASAN_HEAP_HOOKS)
+    watch_heap.store(false, std::memory_order_relaxed);
+    check(heap_calls.load(std::memory_order_relaxed) == 0, "index build is zero-heap-alloc");
+#endif
+    check(index.site_count == 3 && index.field_count == 3, "indexed site and field counts");
+
+    struct SignalState {
+        uint32_t bg = 0x112233ff;
+        std::string label = "42";
+        bool show = true;
+    } sig_state;
+
+    KovaKviewBinding binding{&module, &owner, sizeof(owner), owner_id};
+    KovaKviewHost host{};
+    host.context = &sig_state;
+    host.read_signal = [](void* ctx, KovaKviewLocation, uint64_t, uint32_t field_id,
+                          uint64_t, KovaKviewValue* out) {
+        const auto& st = *static_cast<const SignalState*>(ctx);
+        if (field_id == 1) *out = {KOVA_KVIEW_U32, st.bg, {}};
+        else if (field_id == 2) *out = {KOVA_KVIEW_STRING, 0, {st.label.data(), st.label.size()}};
+        else if (field_id == 3) *out = {KOVA_KVIEW_BOOL, st.show ? 1u : 0u, {}};
+        else return false;
+        return true;
+    };
+
+    std::vector<std::byte> large_arena(512 * 1024);
+    KovaKviewFrame full_frame{};
+    check(kova_kview_execute(&binding, &host, nullptr, large_arena.data(), large_arena.size(), &full_frame) ==
+              KOVA_KVIEW_OK, "initial 1k full frame");
+    const uint64_t full_steps = full_frame.stats.steps_executed;
+
+    // Single non-structural signal update (field index 1 -> text label on slot 502).
+    sig_state.label = "99";
+    const uint32_t dirty_text = 1;
+    KovaKviewFrame inc_frame{};
+    bool fell_back = true;
+#if defined(KVIEW_ASAN_HEAP_HOOKS)
+    heap_calls.store(0, std::memory_order_relaxed);
+    watch_heap.store(true, std::memory_order_relaxed);
+#endif
+    check(kova_kview_execute_dirty(&binding, &index, &host, &dirty_text, 1, nullptr,
+                                   large_arena.data(), large_arena.size(), &inc_frame, &fell_back) ==
+              KOVA_KVIEW_OK, "incremental text patch");
+#if defined(KVIEW_ASAN_HEAP_HOOKS)
+    watch_heap.store(false, std::memory_order_relaxed);
+    check(heap_calls.load(std::memory_order_relaxed) == 0, "incremental patch is zero-heap-alloc");
+#endif
+    check(!fell_back && inc_frame.op_count == 1 &&
+              inc_frame.ops[0].kind == KOVA_KVIEW_SET_TEXT &&
+              inc_frame.ops[0].location.structural_slot_id == 502 &&
+              std::string_view(inc_frame.ops[0].data.value.text.data,
+                               inc_frame.ops[0].data.value.text.length) == "99 items" &&
+              inc_frame.stats.steps_executed < 20 && full_steps > 5000,
+          "incremental patch emits exact single op with O(1) steps");
+
+    // Multi-signal dirty batch deduplicates and emits in ascending bytecode order.
+    sig_state.bg = 0xabcdef01;
+    sig_state.label = "108";
+    const uint32_t dirty_pair[2] = {1, 0};
+    check(kova_kview_execute_dirty(&binding, &index, &host, dirty_pair, 2, nullptr,
+                                   large_arena.data(), large_arena.size(), &inc_frame, &fell_back) ==
+              KOVA_KVIEW_OK, "multi-signal incremental patch");
+    check(!fell_back && inc_frame.op_count == 3 &&
+              inc_frame.ops[0].location.structural_slot_id == 502 &&
+              inc_frame.ops[0].property_id == static_cast<uint16_t>(PropertyId::Bg) &&
+              inc_frame.ops[0].data.value.bits == 0xabcdef01 &&
+              inc_frame.ops[1].location.structural_slot_id == 502 &&
+              inc_frame.ops[1].kind == KOVA_KVIEW_SET_TEXT &&
+              inc_frame.ops[2].location.structural_slot_id == 752 &&
+              inc_frame.ops[2].property_id == static_cast<uint16_t>(PropertyId::Color),
+          "multi-signal incremental patch preserves canonical program order");
+
+    // Structural WHEN signal automatically falls back to full frame execution.
+    sig_state.show = false;
+    const uint32_t dirty_branch = 2;
+    check(kova_kview_execute_dirty(&binding, &index, &host, &dirty_branch, 1, nullptr,
+                                   large_arena.data(), large_arena.size(), &inc_frame, &fell_back) ==
+              KOVA_KVIEW_OK && fell_back && inc_frame.stats.nodes_emitted == kTotalStatic + 1,
+          "structural signal falls back to full kova_kview_execute");
+
+    // Microbenchmark: 1,000 iterations of full execute vs incremental dirty execute.
+    constexpr int kIters = 1000;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIters; ++i) {
+        sig_state.bg = 0x100000ffu + static_cast<uint32_t>(i);
+        (void)kova_kview_execute(&binding, &host, nullptr, large_arena.data(), large_arena.size(), &full_frame);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const uint32_t dirty_bg = 0;
+    for (int i = 0; i < kIters; ++i) {
+        sig_state.bg = 0x200000ffu + static_cast<uint32_t>(i);
+        (void)kova_kview_execute_dirty(&binding, &index, &host, &dirty_bg, 1, nullptr,
+                                       large_arena.data(), large_arena.size(), &inc_frame, &fell_back);
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+    const double full_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
+    const double dirty_us = std::chrono::duration<double, std::micro>(t2 - t1).count() / kIters;
+    std::printf("1k-node kview VM update: full %.3f us (%llu steps) -> dirty %.3f us (%llu steps) [%.1fx]\n",
+                full_us, static_cast<unsigned long long>(full_frame.stats.steps_executed),
+                dirty_us, static_cast<unsigned long long>(inc_frame.stats.steps_executed),
+                dirty_us > 0 ? full_us / dirty_us : 0.0);
+}
+
 } // namespace
 
 int main() {
@@ -880,6 +1054,8 @@ int main() {
         test_signed_packages();
         test_sandbox_limits();
         std::puts("PASS signed package admission, sandbox budgets and egress");
+        test_incremental_dirty_execution();
+        std::puts("PASS incremental dirty signal jump index and zero-alloc patch execution");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL %s\n", error.what());
         return 1;

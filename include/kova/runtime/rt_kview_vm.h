@@ -193,6 +193,53 @@ KovaKviewStatus kova_kview_execute(const KovaKviewBinding* binding, const KovaKv
                                   KovaViewBudget* budget, void* arena, size_t arena_size,
                                   KovaKviewFrame* out);
 
+typedef struct {
+    uint32_t expr_offset;
+    uint32_t end_offset;
+    uint32_t structural_slot_id;
+    uint8_t primitive;
+    uint8_t node_dirty_tier;
+    uint8_t boundary_flags;
+    uint8_t reserved;
+} KovaKviewReactiveSite;
+
+/* Zero-heap-allocation static signal-to-binding jump index built into
+ * caller-supplied storage once after module preparation. */
+typedef struct {
+    const KovaKviewModule* module;
+    const KovaKviewReactiveSite* sites;
+    uint32_t site_count;
+    const uint32_t* signal_offsets;   /* CSR row offsets [field_count + 1] */
+    const uint32_t* site_indices;     /* CSR column indices (ascending site idx) */
+    const uint8_t* structural_fields; /* Nonzero if field drives WHEN/EACH or sub-templates */
+    const uint32_t* string_offsets;   /* Direct O(1) byte offsets into STRP [strings.count] */
+    uint32_t field_count;
+    bool has_child_views;
+} KovaKviewReactiveIndex;
+
+/* Build a static reactive jump table from a prepared module into caller-owned
+ * storage with zero heap allocations. Pass storage=NULL and storage_size=0 with
+ * out_required_bytes!=NULL to query required byte capacity. */
+KovaKviewStatus kova_kview_build_index(const KovaKviewModule* module,
+                                      void* storage, size_t storage_size,
+                                      KovaKviewReactiveIndex* out,
+                                      size_t* out_required_bytes);
+
+/* Execute incremental reactive property/text patches for dirtied FIMP indices.
+ * Emits only KOVA_KVIEW_SET_PROP / KOVA_KVIEW_SET_TEXT ops in program order
+ * (*out_full_frame = false) when all dirty fields target root-template property
+ * bindings, or falls back seamlessly to kova_kview_execute (*out_full_frame = true)
+ * when any dirty field affects structural WHEN/EACH control flow or child views. */
+KovaKviewStatus kova_kview_execute_dirty(const KovaKviewBinding* binding,
+                                        const KovaKviewReactiveIndex* index,
+                                        const KovaKviewHost* host,
+                                        const uint32_t* dirty_field_indices,
+                                        size_t dirty_count,
+                                        KovaViewBudget* budget,
+                                        void* arena, size_t arena_size,
+                                        KovaKviewFrame* out,
+                                        bool* out_full_frame);
+
 /* Deliver a live BindEvent op with its arena still valid. Package event
  * dispatch requires the same view budget and charges one step. */
 KovaKviewStatus kova_kview_dispatch_event(const KovaKviewHost* host, KovaViewBudget* budget,

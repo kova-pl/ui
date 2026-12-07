@@ -268,4 +268,22 @@ struct KviewAgentActionRecord {
 [[nodiscard]] KviewAgentRecord read_kview_agent(KviewCursor& cursor);
 [[nodiscard]] KviewAgentActionRecord read_kview_agent_action(KviewCursor& cursor);
 
+struct KviewReactiveBindingSummary {
+    uint32_t template_id = 0;
+    uint32_t structural_slot_id = 0;
+    uint16_t property_id = 0;
+    DirtyTier dirty_tier = DirtyTier::DIRTY_PAINT;
+    uint32_t expr_offset = 0;
+    uint32_t end_offset = 0;
+    std::vector<uint32_t> field_imports;
+};
+
+struct KviewSignalDependencyMap {
+    std::vector<KviewReactiveBindingSummary> property_bindings;
+    std::vector<uint32_t> structural_field_imports;
+    bool has_child_invocations = false;
+};
+
+[[nodiscard]] KviewSignalDependencyMap inspect_kview_signal_dependencies(const KviewModuleView& module);
+
 } // namespace kova::view_backend
