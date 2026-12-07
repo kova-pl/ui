@@ -95,6 +95,20 @@ struct Win32UiaRole {
 // pairs for scalars above the BMP. The result owns all of its storage.
 [[nodiscard]] std::u16string utf8_to_utf16(std::string_view utf8);
 
+struct Win32TextSpanSegment {
+    uint32_t utf16_begin = 0;
+    uint32_t utf16_end = 0;
+    uint32_t color = 0;
+    uint32_t bg = 0;
+    uint32_t flags = 0;
+    bool operator==(const Win32TextSpanSegment&) const = default;
+};
+
+// Projects UTF-8 byte-offset TextSpanRuns onto UTF-16 code-unit intervals,
+// skipping malformed or split-codepoint runs and filling gaps with default_color.
+[[nodiscard]] std::vector<Win32TextSpanSegment> resolve_win32_text_spans(
+    std::string_view utf8, std::span<const ui::TextSpanRun> spans, uint32_t default_color);
+
 struct Win32Spring {
     float value = 0;
     float velocity = 0;

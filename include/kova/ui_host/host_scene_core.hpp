@@ -2,6 +2,7 @@
 
 #include "kova/ui/canvas.hpp"
 #include "kova/ui/layout_pipeline.hpp"
+#include "kova/ui_host/host_node_table.hpp"
 
 #include <array>
 #include <cstdint>
@@ -41,107 +42,7 @@ struct HostSceneNode {
     }
 };
 
-// O(1) paged flat node storage indexed directly by NodeId for IDs below kFastIdLimit,
-// with a cold sparse map fallback for synthetic extreme IDs. Pointers to slots within
-// allocated pages remain stable across page additions.
-class HostNodeTable {
-public:
-    static constexpr uint32_t kPageShift = 10;
-    static constexpr uint32_t kPageSize = 1u << kPageShift; // 1024 slots/page
-    static constexpr uint32_t kPageMask = kPageSize - 1u;
-    static constexpr uint32_t kFastIdLimit = 1u << 20;      // 1,048,576 fast direct IDs
-
-    [[nodiscard]] size_t size() const noexcept { return count_; }
-    [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
-
-    [[nodiscard]] HostSceneNode* find_ptr(ui::NodeId id) noexcept {
-        if (id == ui::kNoNode) return nullptr;
-        if (id < kFastIdLimit) [[likely]] {
-            const uint32_t page_idx = id >> kPageShift;
-            if (page_idx >= pages_.size() || !pages_[page_idx]) return nullptr;
-            auto& page = *pages_[page_idx];
-            const uint32_t slot = id & kPageMask;
-            return page.live[slot] ? &page.slots[slot] : nullptr;
-        }
-        const auto it = sparse_.find(id);
-        return it == sparse_.end() ? nullptr : &it->second;
-    }
-
-    [[nodiscard]] const HostSceneNode* find_ptr(ui::NodeId id) const noexcept {
-        if (id == ui::kNoNode) return nullptr;
-        if (id < kFastIdLimit) [[likely]] {
-            const uint32_t page_idx = id >> kPageShift;
-            if (page_idx >= pages_.size() || !pages_[page_idx]) return nullptr;
-            const auto& page = *pages_[page_idx];
-            const uint32_t slot = id & kPageMask;
-            return page.live[slot] ? &page.slots[slot] : nullptr;
-        }
-        const auto it = sparse_.find(id);
-        return it == sparse_.end() ? nullptr : &it->second;
-    }
-
-    [[nodiscard]] bool contains(ui::NodeId id) const noexcept { return find_ptr(id) != nullptr; }
-
-    [[nodiscard]] HostSceneNode& at(ui::NodeId id) {
-        auto* ptr = find_ptr(id);
-        if (!ptr) throw std::out_of_range("HostNodeTable::at: unknown node");
-        return *ptr;
-    }
-
-    [[nodiscard]] const HostSceneNode& at(ui::NodeId id) const {
-        const auto* ptr = find_ptr(id);
-        if (!ptr) throw std::out_of_range("HostNodeTable::at: unknown node");
-        return *ptr;
-    }
-
-    HostSceneNode& emplace(ui::NodeId id, HostSceneNode&& value) {
-        if (id < kFastIdLimit) [[likely]] {
-            const uint32_t page_idx = id >> kPageShift;
-            if (page_idx >= pages_.size()) pages_.resize(page_idx + 1);
-            if (!pages_[page_idx]) pages_[page_idx] = std::make_unique<Page>();
-            auto& page = *pages_[page_idx];
-            const uint32_t slot = id & kPageMask;
-            if (!page.live[slot]) {
-                page.live[slot] = 1;
-                ++count_;
-            }
-            page.slots[slot] = std::move(value);
-            return page.slots[slot];
-        }
-        auto [it, inserted] = sparse_.insert_or_assign(id, std::move(value));
-        if (inserted) ++count_;
-        return it->second;
-    }
-
-    bool erase(ui::NodeId id) noexcept {
-        if (id == ui::kNoNode) return false;
-        if (id < kFastIdLimit) [[likely]] {
-            const uint32_t page_idx = id >> kPageShift;
-            if (page_idx >= pages_.size() || !pages_[page_idx]) return false;
-            auto& page = *pages_[page_idx];
-            const uint32_t slot = id & kPageMask;
-            if (!page.live[slot]) return false;
-            page.live[slot] = 0;
-            page.slots[slot] = HostSceneNode{};
-            --count_;
-            return true;
-        }
-        if (sparse_.erase(id)) {
-            --count_;
-            return true;
-        }
-        return false;
-    }
-
-private:
-    struct Page {
-        std::array<HostSceneNode, kPageSize> slots{};
-        std::array<uint8_t, kPageSize> live{};
-    };
-    std::vector<std::unique_ptr<Page>> pages_;
-    std::unordered_map<ui::NodeId, HostSceneNode> sparse_;
-    size_t count_ = 0;
-};
+using HostNodeTable = HostPagedNodeMap<HostSceneNode>;
 
 struct HostRegion {
     ui::NodeId node = ui::kNoNode;
@@ -190,6 +91,8 @@ public:
     [[nodiscard]] const HostSceneNode* find_ptr(ui::NodeId id) const noexcept { return nodes_.find_ptr(id); }
     [[nodiscard]] HostSceneNode& get(ui::NodeId id);
     [[nodiscard]] const HostSceneNode& get(ui::NodeId id) const;
+
+    void clear() noexcept;
 
     // Atomically validate and apply a MountBatch using an O(delta) sparse overlay.
     // Throws std::invalid_argument on malformed operations without mutating state.

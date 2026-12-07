@@ -559,6 +559,64 @@ std::u16string utf8_to_utf16(std::string_view utf8) {
     return output;
 }
 
+std::vector<Win32TextSpanSegment> resolve_win32_text_spans(
+    std::string_view utf8, std::span<const ui::TextSpanRun> spans, uint32_t default_color) {
+    if (utf8.empty()) return {};
+    std::vector<uint32_t> byte_to_u16(utf8.size() + 1, UINT32_MAX);
+    uint32_t u16_len = 0;
+    for (size_t i = 0; i < utf8.size();) {
+        byte_to_u16[i] = u16_len;
+        const auto lead = static_cast<uint8_t>(utf8[i]);
+        size_t step = 1;
+        uint32_t units = 1;
+        if (lead < 0x80) {
+            step = 1;
+        } else if ((lead & 0xe0) == 0xc0 && i + 2 <= utf8.size()) {
+            step = 2;
+        } else if ((lead & 0xf0) == 0xe0 && i + 3 <= utf8.size()) {
+            step = 3;
+        } else if ((lead & 0xf8) == 0xf0 && i + 4 <= utf8.size()) {
+            step = 4;
+            units = 2;
+        }
+        i += step;
+        u16_len += units;
+    }
+    byte_to_u16[utf8.size()] = u16_len;
+    if (spans.empty()) {
+        return {Win32TextSpanSegment{0, u16_len, default_color, 0, 0}};
+    }
+
+    std::vector<Win32TextSpanSegment> out;
+    uint32_t cursor_u16 = 0;
+    size_t last_byte = 0;
+    for (const auto& span : spans) {
+        if (span.byte_begin < last_byte || span.byte_begin >= span.byte_end ||
+            span.byte_end > utf8.size()) {
+            continue;
+        }
+        const uint32_t b16 = byte_to_u16[span.byte_begin];
+        const uint32_t e16 = byte_to_u16[span.byte_end];
+        if (b16 == UINT32_MAX || e16 == UINT32_MAX || e16 <= b16) continue;
+        if (b16 > cursor_u16) {
+            out.push_back({cursor_u16, b16, default_color, 0, 0});
+        }
+        out.push_back({
+            b16,
+            e16,
+            span.color != 0 ? span.color : default_color,
+            span.bg,
+            span.flags,
+        });
+        cursor_u16 = e16;
+        last_byte = span.byte_end;
+    }
+    if (cursor_u16 < u16_len) {
+        out.push_back({cursor_u16, u16_len, default_color, 0, 0});
+    }
+    return out;
+}
+
 bool step_win32_spring(Win32Spring& spring, float seconds) noexcept {
     if (spring.settled(0)) return true;
     if (!(seconds > 0) || !std::isfinite(seconds)) return false;
@@ -1082,7 +1140,7 @@ struct Win32NativeHost::Impl {
     uint32_t dpi;
     WinBackdrop backdrop;
     WinBackdrop configured_backdrop;
-    std::unordered_map<NodeId, Win32ContractNode> nodes;
+    HostPagedNodeMap<Win32ContractNode> nodes;
     std::unordered_map<NodeId, Win32TextEditState> edit_states;
     struct TextUpdate {
         std::string text;
@@ -2404,8 +2462,52 @@ struct Win32NativeHost::Impl {
             !prepared->platform_runs) return;
         const auto& runs = *static_cast<const ui::DirectWriteRuns*>(prepared->platform_runs.get());
         const uint32_t color = node.paint.color == 0 ? 0xf5f5f5ff : node.paint.color;
-        brush.SetColor(d2d_color(color));
         target.PushAxisAlignedClip({0, 0, node.bounds.w, node.bounds.h}, D2D1_ANTIALIAS_MODE_ALIASED);
+        if (!node.text_spans.empty() && !runs.empty()) {
+            const auto segments = resolve_win32_text_spans(node.text, node.text_spans, color);
+            const uint32_t total_u16 = segments.empty() ? 0 : segments.back().utf16_end;
+            float min_x = runs.front().x, max_x = runs.front().x;
+            float baseline_y = node.text_origin_y + runs.front().y;
+            float font_sz = runs.front().size > 0 ? runs.front().size : node.font_size;
+            for (const auto& run : runs) {
+                min_x = std::min(min_x, run.x);
+                float adv = 0;
+                for (float a : run.advances) adv += a;
+                max_x = std::max(max_x, run.x + adv);
+            }
+            const float total_w = std::max(0.0f, max_x - min_x);
+            if (total_u16 > 0 && total_w > 0) {
+                for (const auto& seg : segments) {
+                    const float x0 = node.text_origin_x + min_x +
+                        total_w * (static_cast<float>(seg.utf16_begin) / static_cast<float>(total_u16));
+                    const float x1 = node.text_origin_x + min_x +
+                        total_w * (static_cast<float>(seg.utf16_end) / static_cast<float>(total_u16));
+                    if (ui::rgba8_from_rrggbbaa(seg.bg).a != 0) {
+                        brush.SetColor(d2d_color(seg.bg));
+                        target.FillRectangle({x0, baseline_y - font_sz * 0.85f, x1, baseline_y + font_sz * 0.25f},
+                                             &brush);
+                    }
+                    target.PushAxisAlignedClip({x0, 0, x1, node.bounds.h}, D2D1_ANTIALIAS_MODE_ALIASED);
+                    brush.SetColor(d2d_color(seg.color));
+                    for (const auto& run : runs) {
+                        const DWRITE_GLYPH_RUN glyphs{
+                            run.face.get(), run.size, static_cast<UINT32>(run.indices.size()),
+                            run.indices.data(), run.advances.empty() ? nullptr : run.advances.data(),
+                            run.offsets.empty() ? nullptr : run.offsets.data(), run.sideways, run.bidi_level,
+                        };
+                        target.DrawGlyphRun({node.text_origin_x + run.x, node.text_origin_y + run.y},
+                                            &glyphs, &brush, run.measuring_mode);
+                    }
+                    if ((seg.flags & 1u) != 0) {
+                        target.FillRectangle({x0, baseline_y + 1.5f, x1, baseline_y + 2.5f}, &brush);
+                    }
+                    target.PopAxisAlignedClip();
+                }
+                target.PopAxisAlignedClip();
+                return;
+            }
+        }
+        brush.SetColor(d2d_color(color));
         for (const auto& run : runs) {
             const DWRITE_GLYPH_RUN glyphs{
                 run.face.get(), run.size, static_cast<UINT32>(run.indices.size()),

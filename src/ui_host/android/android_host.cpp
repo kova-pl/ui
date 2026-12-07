@@ -55,12 +55,6 @@ private:
     uint32_t count_ = 0;
 };
 
-void validate_floats(std::initializer_list<float> values) {
-    for (float value : values) {
-        if (!std::isfinite(value)) throw std::invalid_argument("non-finite Android mount property");
-    }
-}
-
 void encode(Frame& frame, ui::MountBatch batch, KovaMountOp op) {
     using enum AndroidMountOpcode;
     switch (static_cast<ui::MountOpcode>(op.opcode)) {
@@ -86,26 +80,30 @@ void encode(Frame& frame, ui::MountBatch batch, KovaMountOp op) {
         break;
     case ui::MountOpcode::SetComposite: {
         const auto& c = op.payload.composite;
-        validate_floats({c.a, c.b, c.c, c.d, c.tx, c.ty, c.opacity, c.scroll_x, c.scroll_y});
+        if (!HostSceneCore::valid_composite(c))
+            throw std::invalid_argument("non-finite Android mount composite");
         frame.command(Composite, op.node_id);
         frame.put(c);
         break;
     }
     case ui::MountOpcode::SetPaint:
-        validate_floats({op.payload.paint.radius});
+        if (!HostSceneCore::valid_paint(op.payload.paint))
+            throw std::invalid_argument("non-finite Android mount paint");
         frame.command(Paint, op.node_id);
         frame.put(op.payload.paint);
         break;
     case ui::MountOpcode::SetBounds: {
         const auto& b = op.payload.bounds;
-        validate_floats({b.rect.x, b.rect.y, b.rect.w, b.rect.h, b.border_width});
+        if (!HostSceneCore::valid_rect(b.rect) || !std::isfinite(b.border_width) || b.border_width < 0)
+            throw std::invalid_argument("invalid Android mount bounds");
         frame.command(Bounds, op.node_id);
         frame.put(b);
         break;
     }
     case ui::MountOpcode::SetText: {
         const auto& text = op.payload.text;
-        validate_floats({text.font_size});
+        if (!std::isfinite(text.font_size) || text.font_size <= 0)
+            throw std::invalid_argument("invalid Android mount text");
         frame.command(Text, op.node_id);
         frame.put(text.font_token);
         frame.put(text.font_size);
@@ -119,9 +117,13 @@ void encode(Frame& frame, ui::MountBatch batch, KovaMountOp op) {
     case ui::MountOpcode::SetName:
         (void)batch.string(op.payload.name);
         break;
-    case ui::MountOpcode::SetTextSpans:
-        (void)batch.text_spans(op.payload.text_spans);
+    case ui::MountOpcode::SetTextSpans: {
+        const auto spans = batch.text_spans(op.payload.text_spans);
+        frame.command(TextSpans, op.node_id);
+        frame.put(static_cast<uint32_t>(spans.size()));
+        for (const auto& span : spans) frame.put(span);
         break;
+    }
     default:
         throw std::invalid_argument("unknown Android mount opcode");
     }
@@ -131,7 +133,8 @@ void encode(Frame& frame, const AndroidMountUpdate& update) {
     std::visit([&](const auto& value) {
         using T = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<T, AndroidScroll>) {
-            validate_floats({value.x, value.y});
+            if (!std::isfinite(value.x) || !std::isfinite(value.y))
+                throw std::invalid_argument("non-finite Android scroll offset");
             frame.command(AndroidMountOpcode::Scroll, value.id);
             frame.put(value.x);
             frame.put(value.y);
@@ -188,7 +191,12 @@ void AndroidNativeHost::apply(ui::MountBatch batch, std::span<const AndroidMount
     Frame frame(state_->human_editing.load());
     for (uint32_t i = 0; i < batch.size(); ++i) encode(frame, batch, batch.op(i));
     for (const auto& update : updates) encode(frame, update);
-    state_->platform.submit(frame.seal());
+    const auto sealed = frame.seal();
+    {
+        std::scoped_lock lock(state_->scene_mutex);
+        if (batch.size() > 0) (void)state_->scene.apply(batch);
+    }
+    state_->platform.submit(sealed);
 }
 
 ui::ShapedText AndroidNativeHost::measure_text(std::string_view text, uint32_t font_token,
@@ -209,6 +217,26 @@ void AndroidNativeHost::flush_deferred_text() { apply({}); }
 ui::AgentDecision AndroidNativeHost::confirm(std::string_view prompt, ui::AgentHost::Time deadline,
                                             std::stop_token cancel) const {
     return state_->confirm(prompt, deadline, cancel);
+}
+
+size_t AndroidNativeHost::node_count() const noexcept {
+    std::scoped_lock lock(state_->scene_mutex);
+    return state_->scene.nodes().size();
+}
+
+std::vector<ui::TextSpanRun> AndroidNativeHost::text_spans_of(ui::NodeId id) const {
+    std::scoped_lock lock(state_->scene_mutex);
+    return state_->scene.get(id).text_spans;
+}
+
+std::optional<ui::NodeId> AndroidNativeHost::hit_test(ui::Viewport viewport, float x, float y) const {
+    if (!HostSceneCore::valid_viewport(viewport))
+        throw std::invalid_argument("invalid Android hit-test viewport");
+    std::scoped_lock lock(state_->scene_mutex);
+    auto& mutable_scene = const_cast<HostSceneCore&>(state_->scene);
+    mutable_scene.compute_regions({0.0f, 0.0f, viewport.w, viewport.h});
+    if (const auto* region = mutable_scene.hit_test(x, y)) return region->node;
+    return std::nullopt;
 }
 
 } // namespace kova::ui_host

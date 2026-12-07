@@ -238,7 +238,7 @@ target_link_libraries(kova_ui_host_core PUBLIC kova_ui)
 
 add_library(kova_ui_host_android STATIC
     src/ui_host/android/android_host.cpp src/ui_host/android/android_agent.cpp)
-target_link_libraries(kova_ui_host_android PUBLIC kova_ui)
+target_link_libraries(kova_ui_host_android PUBLIC kova_ui kova_ui_host_core)
 
 add_library(kova_ui_host_gtk4 STATIC
     src/ui_host/gtk4/gtk4_host.cpp

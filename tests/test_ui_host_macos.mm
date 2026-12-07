@@ -2067,6 +2067,49 @@ void test_agent_dispatch_generation_recheck() {
 
 } // namespace
 
+void test_native_rich_text_spans() {
+    SimWindow sim({240, 80});
+    NodeSpec root_spec;
+    root_spec.style.width = 240;
+    root_spec.style.height = 80;
+    root_spec.style.paint.bg = 0xffffffff;
+    const auto root = sim.create_node(kNoNode, root_spec);
+
+    NodeSpec label_spec{.primitive = PrimitiveKind::Text, .role = Role::Text, .text = "fn 你好()"};
+    label_spec.style.width = 200;
+    label_spec.style.height = 36;
+    label_spec.style.font_size = 20;
+    label_spec.style.paint.color = 0x172033ff;
+    const auto label = sim.create_node(root, label_spec);
+
+    MacOsNativeHost host({.width = 240, .height = 80});
+    host.apply(sim.commit());
+
+    const std::array<TextSpanRun, 2> spans{{
+        {0, 2, 0xe11d48ff, 0, 0},
+        {3, 9, 0x1d4ed8ff, 0xfef08aff, 1},
+    }};
+    sim.set_text_spans(label, spans);
+    host.apply(sim.commit());
+
+    auto* view = (__bridge NSView*)host.native_view_of(label);
+    check(view != nil);
+    NSBitmapImageRep* bitmap = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+    check(bitmap != nil);
+    [view cacheDisplayInRect:view.bounds toBitmapImageRep:bitmap];
+    bool saw_yellow_bg = false;
+    for (NSInteger y = 0; y < bitmap.pixelsHigh && !saw_yellow_bg; ++y) {
+        for (NSInteger x = 0; x < bitmap.pixelsWide; ++x) {
+            NSColor* c = [[bitmap colorAtX:x y:y] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+            if (c && c.redComponent > 0.85 && c.greenComponent > 0.80 && c.blueComponent < 0.65 && c.alphaComponent > 0.5) {
+                saw_yellow_bg = true;
+                break;
+            }
+        }
+    }
+    check(saw_yellow_bg, "expected CoreText span background highlight pixels on macOS");
+}
+
 void test_native_virtual_accessibility() {
     MacOsNativeHost host;
     SimWindow sim({160, 90});
@@ -2123,6 +2166,8 @@ int main() {
         test_native_mount_and_parity();
         std::cout << "PASS native mount and layout/accessibility parity\n";
         test_core_text_cache();
+        test_native_rich_text_spans();
+        std::cout << "PASS CoreText TextSpanRun rich-text rendering\n";
         std::cout << "PASS CoreText measurement and cache\n";
         test_dirty_updates_and_teardown();
         std::cout << "PASS dirty updates, keyed reorder, and teardown\n";

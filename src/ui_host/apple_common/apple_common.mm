@@ -1,5 +1,6 @@
 #include "kova/ui_host/apple_common.hpp"
 #include "kova/ui/accessibility_json.hpp"
+#include "kova/ui/paint_color.hpp"
 
 #include <locale>
 #include <sstream>
@@ -121,21 +122,146 @@ ui::ShapedText measure_text(std::string_view text, uint32_t font_token,
     }
 }
 
-CTFrameRef create_text_frame(NSString* text, uint32_t token, CGFloat size,
-                             CGColorRef color, CGSize bounds) {
+namespace {
+
+CGColorRef create_srgb_color(uint32_t rrggbbaa) CF_RETURNS_RETAINED {
+    constexpr CGFloat scale = 1.0 / 255.0;
+    const auto c = ui::rgba8_from_rrggbbaa(rrggbbaa);
+    const CGFloat components[4] = {c.r * scale, c.g * scale, c.b * scale, c.a * scale};
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGColorRef color = CGColorCreate(space, components);
+    CGColorSpaceRelease(space);
+    return color;
+}
+
+} // namespace
+
+NSRange utf16_range_for_utf8_bytes(std::string_view utf8_text, uint32_t byte_begin,
+                                   uint32_t byte_end) noexcept {
+    if (byte_begin >= byte_end || byte_end > utf8_text.size()) return NSMakeRange(NSNotFound, 0);
+    NSUInteger u16_pos = 0;
+    NSUInteger u16_begin = NSNotFound;
+    size_t i = 0;
+    while (i < byte_end) {
+        if (i == byte_begin) u16_begin = u16_pos;
+        const auto lead = static_cast<uint8_t>(utf8_text[i]);
+        size_t step = 1;
+        NSUInteger units = 1;
+        if (lead < 0x80) {
+            step = 1;
+        } else if ((lead & 0xe0) == 0xc0) {
+            step = 2;
+        } else if ((lead & 0xf0) == 0xe0) {
+            step = 3;
+        } else if ((lead & 0xf8) == 0xf0) {
+            step = 4;
+            units = 2;
+        } else {
+            return NSMakeRange(NSNotFound, 0);
+        }
+        if (i + step > utf8_text.size()) return NSMakeRange(NSNotFound, 0);
+        i += step;
+        u16_pos += units;
+    }
+    if (i != byte_end || u16_begin == NSNotFound || u16_pos <= u16_begin) {
+        return NSMakeRange(NSNotFound, 0);
+    }
+    return NSMakeRange(u16_begin, u16_pos - u16_begin);
+}
+
+CTFrameRef create_styled_text_frame(NSString* text, uint32_t token, CGFloat size,
+                                    CGColorRef color, std::span<const ui::TextSpanRun> spans,
+                                    CGSize bounds) {
     CTFontRef font = create_font(token, size);
     NSDictionary* attributes = @{
         (__bridge NSString*)kCTFontAttributeName : (__bridge id)font,
         (__bridge NSString*)kCTForegroundColorAttributeName : (__bridge id)color,
     };
     CFRelease(font);
-    auto attributed = [[NSAttributedString alloc] initWithString:text attributes:attributes];
+    NSMutableAttributedString* attributed =
+        [[NSMutableAttributedString alloc] initWithString:text attributes:attributes];
+    if (!spans.empty() && text.length > 0) {
+        const auto raw_utf8 = utf8(text);
+        for (const auto& span : spans) {
+            const NSRange range = utf16_range_for_utf8_bytes(raw_utf8, span.byte_begin, span.byte_end);
+            if (range.location == NSNotFound || range.length == 0 ||
+                range.location + range.length > text.length) {
+                continue;
+            }
+            if (span.color != 0) {
+                CGColorRef fg = create_srgb_color(span.color);
+                if (fg) {
+                    [attributed addAttribute:(__bridge NSString*)kCTForegroundColorAttributeName
+                                       value:(__bridge id)fg
+                                       range:range];
+                    CGColorRelease(fg);
+                }
+            }
+            if ((span.flags & 1u) != 0) {
+                [attributed addAttribute:(__bridge NSString*)kCTUnderlineStyleAttributeName
+                                   value:[NSNumber numberWithInt:kCTUnderlineStyleSingle]
+                                   range:range];
+            }
+        }
+    }
     auto setter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)attributed);
     auto path = CGPathCreateWithRect({CGPointZero, bounds}, nullptr);
     auto frame = CTFramesetterCreateFrame(setter, CFRangeMake(0, 0), path, nullptr);
     CGPathRelease(path);
     CFRelease(setter);
     return frame;
+}
+
+CTFrameRef create_text_frame(NSString* text, uint32_t token, CGFloat size,
+                             CGColorRef color, CGSize bounds) {
+    return create_styled_text_frame(text, token, size, color, {}, bounds);
+}
+
+void draw_styled_text_frame(CGContextRef context, CTFrameRef frame, NSString* text,
+                            std::span<const ui::TextSpanRun> spans) {
+    const bool has_bg = std::ranges::any_of(spans, [](const ui::TextSpanRun& s) {
+        return (s.bg & 0xffu) != 0;
+    });
+    if (has_bg && text.length > 0) {
+        const auto raw_utf8 = utf8(text);
+        CFArrayRef lines = CTFrameGetLines(frame);
+        const CFIndex line_count = CFArrayGetCount(lines);
+        if (line_count > 0) {
+            std::vector<CGPoint> origins(static_cast<size_t>(line_count));
+            CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), origins.data());
+            for (CFIndex idx = 0; idx < line_count; ++idx) {
+                auto line = static_cast<CTLineRef>(CFArrayGetValueAtIndex(lines, idx));
+                const CFRange lr = CTLineGetStringRange(line);
+                if (lr.length <= 0) continue;
+                CGFloat ascent = 0, descent = 0, leading = 0;
+                (void)CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+                const NSUInteger line_start = static_cast<NSUInteger>(lr.location);
+                const NSUInteger line_end = line_start + static_cast<NSUInteger>(lr.length);
+                for (const auto& span : spans) {
+                    if ((span.bg & 0xffu) == 0) continue;
+                    const NSRange r = utf16_range_for_utf8_bytes(raw_utf8, span.byte_begin, span.byte_end);
+                    if (r.location == NSNotFound || r.length == 0) continue;
+                    const NSUInteger s0 = std::max(line_start, r.location);
+                    const NSUInteger s1 = std::min(line_end, r.location + r.length);
+                    if (s1 <= s0) continue;
+                    CGFloat x0 = CTLineGetOffsetForStringIndex(line, static_cast<CFIndex>(s0), nullptr);
+                    CGFloat x1 = CTLineGetOffsetForStringIndex(line, static_cast<CFIndex>(s1), nullptr);
+                    if (x1 < x0) std::swap(x0, x1);
+                    if (x1 <= x0) continue;
+                    CGColorRef bg = create_srgb_color(span.bg);
+                    if (bg) {
+                        CGContextSetFillColorWithColor(context, bg);
+                        CGContextFillRect(context,
+                                          CGRectMake(origins[static_cast<size_t>(idx)].x + x0,
+                                                     origins[static_cast<size_t>(idx)].y - descent,
+                                                     x1 - x0, ascent + descent));
+                        CGColorRelease(bg);
+                    }
+                }
+            }
+        }
+    }
+    CTFrameDraw(frame, context);
 }
 
 CGImageRef decode_image(std::span<const std::byte> encoded) {
