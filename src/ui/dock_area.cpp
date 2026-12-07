@@ -155,7 +155,7 @@ void DockArea::Impl::layout(DockPaneId id, Rect rect) {
         const auto height = std::min(tab_height, rect.h);
         auto bar_style = box(rect.w, height, Direction::Row);
         bar_style.paint.bg = 0xe2e8f0ff;
-        const auto current = window.layout().node(g->bar).style.composite.scroll_x;
+        const auto current = window.layout().node_composite(g->bar).scroll_x;
         bar_style.composite.scroll_x = static_cast<float>(
             scroll_offset(current, double(g->tabs.size()) * tab_width, rect.w));
         patch(window, g->bar, bar_style);
@@ -243,7 +243,7 @@ void DockArea::Impl::set_active(Tab& tab, bool active) {
 
 bool DockArea::Impl::in_scope(NodeId node, NodeId panel) const {
     if (!window.layout().contains(node)) return false;
-    for (; node != kNoNode; node = window.layout().node(node).parent) {
+    for (; node != kNoNode; node = window.layout().node_parent(node)) {
         if (node == panel) return true;
     }
     return false;

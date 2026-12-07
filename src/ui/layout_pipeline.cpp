@@ -1843,6 +1843,36 @@ const RetainedNode& LayoutPipeline::node(NodeId id) const {
     return r;
 }
 
+Rect LayoutPipeline::node_bounds(NodeId id) const {
+    return require_node(id).bounds;
+}
+
+const Style& LayoutPipeline::node_base_style(NodeId id) const {
+    return *require_node(id).base_style;
+}
+
+const Paint& LayoutPipeline::node_paint(NodeId id) const {
+    return require_node(id).paint;
+}
+
+const Composite& LayoutPipeline::node_composite(NodeId id) const {
+    return require_node(id).composite;
+}
+
+std::string_view LayoutPipeline::node_text(NodeId id) const {
+    return require_node(id).text;
+}
+
+NodeId LayoutPipeline::node_parent(NodeId id) const {
+    return require_node(id).parent;
+}
+
+bool LayoutPipeline::node_style_equals(NodeId id, const Style& style) const {
+    const auto& n = require_node(id);
+    return n.paint == style.paint && n.composite == style.composite &&
+           same_layout_style(*n.base_style, style);
+}
+
 bool LayoutPipeline::contains(NodeId id) const {
     const auto* found = nodes_.find_ptr(id);
     return found && !found->removed;

@@ -417,7 +417,7 @@ void CodeEditor::Impl::render() {
         auto& row = mounted[i];
         const auto line = lines.begin + i;
         patch(window, row.node, box(viewport.w, line_height, Direction::Row));
-        if (row.index != line || window.layout().node(row.gutter).style.width != gutter_width ||
+        if (row.index != line || window.layout().node_base_style(row.gutter).width != gutter_width ||
             (row.horizontal_window && row.columns != columns))
             render_line(row, line, gutter_width, columns);
         auto body_style = box(body_width, line_height, Direction::Row);

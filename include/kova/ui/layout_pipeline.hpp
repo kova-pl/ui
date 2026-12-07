@@ -274,6 +274,13 @@ public:
     [[nodiscard]] NodeId root() const noexcept { return root_; }
     [[nodiscard]] NodeId hit_test(float x, float y) const;
     [[nodiscard]] const RetainedNode& node(NodeId id) const;
+    [[nodiscard]] Rect node_bounds(NodeId id) const;
+    [[nodiscard]] const Style& node_base_style(NodeId id) const;
+    [[nodiscard]] const Paint& node_paint(NodeId id) const;
+    [[nodiscard]] const Composite& node_composite(NodeId id) const;
+    [[nodiscard]] std::string_view node_text(NodeId id) const;
+    [[nodiscard]] NodeId node_parent(NodeId id) const;
+    [[nodiscard]] bool node_style_equals(NodeId id, const Style& style) const;
     [[nodiscard]] bool contains(NodeId id) const;
     [[nodiscard]] const ShapedTextCache& text_cache() const noexcept { return text_cache_; }
     [[nodiscard]] const TextMeasureBridge& text_measure_bridge() const noexcept { return measure_bridge_; }
