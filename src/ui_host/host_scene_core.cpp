@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ostream>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -28,18 +29,14 @@ struct PropertyUpdate {
 };
 
 PropertyUpdate prepare_property(const KovaMountOp& op, MountBatch batch) {
-    PropertyUpdate update{op, {}};
+    PropertyUpdate update{op, {}, {}};
     using enum MountOpcode;
     switch (static_cast<MountOpcode>(op.opcode)) {
-    case SetComposite: {
-        const auto& c = op.payload.composite;
-        require(finite(c.a, c.b, c.c, c.d, c.tx, c.ty, c.opacity, c.scroll_x, c.scroll_y),
-                "invalid host composite");
+    case SetComposite:
+        require(HostSceneCore::valid_composite(op.payload.composite), "invalid host composite");
         break;
-    }
     case SetPaint:
-        require(finite(op.payload.paint.radius) && op.payload.paint.radius >= 0,
-                "invalid host paint");
+        require(HostSceneCore::valid_paint(op.payload.paint), "invalid host paint");
         break;
     case SetBounds:
         require(HostSceneCore::valid_rect(op.payload.bounds.rect) &&
@@ -101,11 +98,68 @@ void apply_property(HostSceneNode& node, PropertyUpdate&& update) noexcept {
     }
 }
 
+CanvasColor rgba_to_canvas(uint32_t rgba, float opacity) noexcept {
+    return {
+        float((rgba >> 24) & 0xff) / 255.0f,
+        float((rgba >> 16) & 0xff) / 255.0f,
+        float((rgba >> 8) & 0xff) / 255.0f,
+        (float(rgba & 0xff) / 255.0f) * std::clamp(opacity, 0.0f, 1.0f),
+    };
+}
+
 } // namespace
+
+bool HostSceneCore::valid_viewport(Viewport viewport) noexcept {
+    return finite(viewport.w, viewport.h) && viewport.w >= 0 && viewport.h >= 0;
+}
 
 bool HostSceneCore::valid_rect(Rect rect) noexcept {
     return finite(rect.x, rect.y, rect.w, rect.h, rect.x + rect.w, rect.y + rect.h) &&
            rect.w >= 0 && rect.h >= 0;
+}
+
+bool HostSceneCore::valid_composite(const Composite& c) noexcept {
+    return finite(c.a, c.b, c.c, c.d, c.tx, c.ty, c.opacity, c.scroll_x, c.scroll_y);
+}
+
+bool HostSceneCore::valid_paint(const Paint& paint) noexcept {
+    return finite(paint.radius) && paint.radius >= 0;
+}
+
+view_backend::DirtyTier HostSceneCore::dirty_tier_for(uint8_t opcode) {
+    using enum MountOpcode;
+    using view_backend::DirtyTier;
+    switch (static_cast<MountOpcode>(opcode)) {
+    case CreateNode:
+    case RemoveNode:
+    case MoveNode:
+        return DirtyTier::DIRTY_TREE;
+    case SetBounds:
+    case SetText:
+        return DirtyTier::DIRTY_LAYOUT;
+    case SetPaint:
+    case SetRepaintLayer:
+    case SetName:
+    case SetTextSpans:
+        return DirtyTier::DIRTY_PAINT;
+    case SetComposite:
+        return DirtyTier::DIRTY_COMPOSITE;
+    }
+    throw std::invalid_argument("unknown MountBatch opcode");
+}
+
+void HostSceneCore::write_json_string(std::ostream& out, std::string_view value) {
+    out << '"';
+    constexpr char hex[] = "0123456789abcdef";
+    for (const unsigned char byte : value) {
+        if (byte < 32) {
+            out << "\\u00" << hex[byte >> 4] << hex[byte & 15];
+        } else {
+            if (byte == '"' || byte == '\\') out << '\\';
+            out << static_cast<char>(byte);
+        }
+    }
+    out << '"';
 }
 
 Rect HostSceneCore::intersect_rect(Rect a, Rect b) noexcept {
@@ -154,15 +208,15 @@ bool HostSceneCore::clips_children(PrimitiveKind primitive) noexcept {
 }
 
 HostSceneNode& HostSceneCore::get(NodeId id) {
-    const auto it = nodes_.find(id);
-    require(it != nodes_.end(), "unknown host scene node");
-    return it->second;
+    auto* ptr = nodes_.find_ptr(id);
+    require(ptr != nullptr, "unknown host scene node");
+    return *ptr;
 }
 
 const HostSceneNode& HostSceneCore::get(NodeId id) const {
-    const auto it = nodes_.find(id);
-    require(it != nodes_.end(), "unknown host scene node");
-    return it->second;
+    const auto* ptr = nodes_.find_ptr(id);
+    require(ptr != nullptr, "unknown host scene node");
+    return *ptr;
 }
 
 void HostSceneCore::insert_node(NodeId id, KovaMountPlacement placement) {
@@ -182,10 +236,12 @@ void HostSceneCore::remove_node(NodeId id, std::vector<NodeId>& retired) {
     if (parent) std::erase(get(parent).children, id);
     else root_ = kNoNode;
     const auto remove_subtree = [&](const auto& self, NodeId current) -> void {
-        const auto it = nodes_.find(current);
+        auto* node = nodes_.find_ptr(current);
+        if (!node) return;
         retired.push_back(current);
-        for (const auto child : it->second.children) self(self, child);
-        nodes_.erase(it);
+        const auto children = std::move(node->children);
+        for (const auto child : children) self(self, child);
+        nodes_.erase(current);
     };
     remove_subtree(remove_subtree, id);
 }
@@ -367,10 +423,80 @@ HostApplyResult HostSceneCore::apply(MountBatch batch) {
     return result;
 }
 
+void HostSceneCore::rebuild_spatial_grid(Rect viewport_bounds) {
+    indexed_viewport_ = viewport_bounds;
+    grid_offsets_.fill(0);
+    grid_ready_ = false;
+    if (viewport_bounds.w <= 0 || viewport_bounds.h <= 0 || regions_.empty()) return;
+
+    const float inv_w = float(kGridDim) / viewport_bounds.w;
+    const float inv_h = float(kGridDim) / viewport_bounds.h;
+
+    const auto cell_span = [&](Rect vis) -> std::pair<std::pair<int, int>, std::pair<int, int>> {
+        const int gx0 = std::clamp(static_cast<int>((vis.x - viewport_bounds.x) * inv_w), 0, kGridDim - 1);
+        const int gx1 = std::clamp(
+            static_cast<int>(std::nextafter(vis.x + vis.w - viewport_bounds.x, -INFINITY) * inv_w),
+            gx0, kGridDim - 1);
+        const int gy0 = std::clamp(static_cast<int>((vis.y - viewport_bounds.y) * inv_h), 0, kGridDim - 1);
+        const int gy1 = std::clamp(
+            static_cast<int>(std::nextafter(vis.y + vis.h - viewport_bounds.y, -INFINITY) * inv_h),
+            gy0, kGridDim - 1);
+        return {{gx0, gx1}, {gy0, gy1}};
+    };
+
+    for (const auto& reg : regions_) {
+        if (!reg.visible) continue;
+        const Rect vis = intersect_rect(intersect_rect(reg.clip, reg.bounds), viewport_bounds);
+        if (vis.w <= 0 || vis.h <= 0) continue;
+        const auto [xs, ys] = cell_span(vis);
+        for (int gy = ys.first; gy <= ys.second; ++gy) {
+            for (int gx = xs.first; gx <= xs.second; ++gx) {
+                ++grid_offsets_[static_cast<size_t>(gy * kGridDim + gx) + 1];
+            }
+        }
+    }
+
+    for (size_t c = 0; c < kGridCells; ++c) {
+        grid_offsets_[c + 1] += grid_offsets_[c];
+        grid_cursors_[c] = grid_offsets_[c];
+    }
+
+    grid_entries_.resize(grid_offsets_[kGridCells]);
+    for (uint32_t idx = 0; idx < static_cast<uint32_t>(regions_.size()); ++idx) {
+        const auto& reg = regions_[idx];
+        if (!reg.visible) continue;
+        const Rect vis = intersect_rect(intersect_rect(reg.clip, reg.bounds), viewport_bounds);
+        if (vis.w <= 0 || vis.h <= 0) continue;
+        const auto [xs, ys] = cell_span(vis);
+        for (int gy = ys.first; gy <= ys.second; ++gy) {
+            for (int gx = xs.first; gx <= xs.second; ++gx) {
+                const size_t cell = static_cast<size_t>(gy * kGridDim + gx);
+                grid_entries_[grid_cursors_[cell]++] = idx;
+            }
+        }
+    }
+    grid_ready_ = true;
+}
+
 void HostSceneCore::compute_regions(Rect viewport_bounds) {
-    if (!geometry_dirty_) return;
+    if (!geometry_dirty_ && viewport_bounds == indexed_viewport_) return;
     regions_.clear();
-    region_index_.clear();
+    for (const auto touched : region_dense_touched_) {
+        if (touched < region_dense_index_.size()) region_dense_index_[touched] = 0;
+    }
+    region_dense_touched_.clear();
+    region_sparse_index_.clear();
+
+    const auto record_region = [&](NodeId id, size_t index) {
+        if (id < HostNodeTable::kFastIdLimit) [[likely]] {
+            if (id >= region_dense_index_.size()) region_dense_index_.resize(id + 1, 0);
+            region_dense_index_[id] = static_cast<uint32_t>(index + 1);
+            region_dense_touched_.push_back(id);
+        } else {
+            region_sparse_index_.emplace(id, index);
+        }
+    };
+
     const auto visit = [&](const auto& self, NodeId id, Composite origin, Rect clip) -> void {
         const auto& node = nodes_.at(id);
         auto local = node.composite;
@@ -382,7 +508,7 @@ void HostSceneCore::compute_regions(Rect viewport_bounds) {
         const auto rect = transform_rect(area, world);
         if (!valid_rect(rect) || world.opacity <= 0 || clip.w <= 0 || clip.h <= 0) return;
         const auto visible = intersect_rect(clip, rect);
-        region_index_.emplace(id, regions_.size());
+        record_region(id, regions_.size());
         regions_.push_back(HostRegion{id, rect, clip, area, world, visible.w > 0 && visible.h > 0});
 
         const auto child_clip = clips_children(node.primitive) ? visible : clip;
@@ -401,16 +527,42 @@ void HostSceneCore::compute_regions(Rect viewport_bounds) {
         visit(visit, root_, {1, 0, 0, 1, viewport_bounds.x, viewport_bounds.y, 1, 0, 0},
               viewport_bounds);
     }
+    rebuild_spatial_grid(viewport_bounds);
     geometry_dirty_ = false;
 }
 
 const HostRegion* HostSceneCore::find_region(NodeId id) const noexcept {
-    const auto it = region_index_.find(id);
-    if (it == region_index_.end()) return nullptr;
+    if (id < HostNodeTable::kFastIdLimit) [[likely]] {
+        if (id >= region_dense_index_.size()) return nullptr;
+        const uint32_t slot = region_dense_index_[id];
+        return slot ? &regions_[slot - 1] : nullptr;
+    }
+    const auto it = region_sparse_index_.find(id);
+    if (it == region_sparse_index_.end()) return nullptr;
     return &regions_[it->second];
 }
 
 const HostRegion* HostSceneCore::hit_test(float x, float y) const noexcept {
+    if (!std::isfinite(x) || !std::isfinite(y)) return nullptr;
+    if (grid_ready_) {
+        if (!rect_contains(indexed_viewport_, x, y)) return nullptr;
+        const int gx = std::clamp(
+            static_cast<int>((x - indexed_viewport_.x) * (float(kGridDim) / indexed_viewport_.w)),
+            0, kGridDim - 1);
+        const int gy = std::clamp(
+            static_cast<int>((y - indexed_viewport_.y) * (float(kGridDim) / indexed_viewport_.h)),
+            0, kGridDim - 1);
+        const size_t cell = static_cast<size_t>(gy * kGridDim + gx);
+        const uint32_t begin = grid_offsets_[cell];
+        const uint32_t end = grid_offsets_[cell + 1];
+        for (uint32_t k = end; k > begin; --k) {
+            const auto& reg = regions_[grid_entries_[k - 1]];
+            if (!rect_contains(reg.clip, x, y) || !rect_contains(reg.bounds, x, y)) continue;
+            const auto point = local_point(reg.transform, x, y);
+            if (point && rect_contains(reg.local_bounds, point->first, point->second)) return &reg;
+        }
+        return nullptr;
+    }
     for (auto it = regions_.rbegin(); it != regions_.rend(); ++it) {
         if (!it->visible || !rect_contains(it->clip, x, y) || !rect_contains(it->bounds, x, y))
             continue;
@@ -418,6 +570,72 @@ const HostRegion* HostSceneCore::hit_test(float x, float y) const noexcept {
         if (point && rect_contains(it->local_bounds, point->first, point->second)) return &*it;
     }
     return nullptr;
+}
+
+void HostSceneCore::rasterize(CanvasRecorder& recorder, Rect viewport_bounds) {
+    compute_regions(viewport_bounds);
+    for (const auto& region : regions_) {
+        if (!region.visible) continue;
+        const auto* node_ptr = nodes_.find_ptr(region.node);
+        if (!node_ptr) continue;
+        const auto& node = *node_ptr;
+        const float opacity = std::clamp(region.transform.opacity, 0.0f, 1.0f);
+        if (opacity <= 0.0f) continue;
+
+        recorder.save();
+        recorder.begin_path();
+        recorder.rect(region.clip.x, region.clip.y, region.clip.w, region.clip.h);
+        recorder.clip();
+        recorder.transform(region.transform.a, region.transform.b, region.transform.c,
+                           region.transform.d, region.transform.tx, region.transform.ty);
+
+        if ((node.paint.bg & 0xffu) != 0) {
+            recorder.begin_path();
+            if (node.paint.radius > 0) {
+                recorder.rounded_rect(0, 0, region.local_bounds.w, region.local_bounds.h,
+                                      node.paint.radius);
+            } else {
+                recorder.rect(0, 0, region.local_bounds.w, region.local_bounds.h);
+            }
+            recorder.set_fill_color(rgba_to_canvas(node.paint.bg, opacity));
+            if ((node.paint.shadow & 0xffu) != 0) {
+                recorder.set_shadow(rgba_to_canvas(node.paint.shadow, opacity), 0, 2, 6);
+            }
+            recorder.fill();
+            if ((node.paint.shadow & 0xffu) != 0) {
+                recorder.set_shadow({0, 0, 0, 0}, 0, 0, 0);
+            }
+        }
+
+        if (node.border_width > 0 && (node.paint.border_color & 0xffu) != 0) {
+            const float half = node.border_width * 0.5f;
+            const float bw = std::max(0.0f, region.local_bounds.w - node.border_width);
+            const float bh = std::max(0.0f, region.local_bounds.h - node.border_width);
+            recorder.begin_path();
+            if (node.paint.radius > 0) {
+                recorder.rounded_rect(half, half, bw, bh, std::max(0.0f, node.paint.radius - half));
+            } else {
+                recorder.rect(half, half, bw, bh);
+            }
+            recorder.set_stroke_width(node.border_width);
+            recorder.set_stroke_color(rgba_to_canvas(node.paint.border_color, opacity));
+            recorder.stroke();
+        }
+
+        if (!node.text.empty()) {
+            const bool mono = node.font_token == static_cast<uint32_t>(FontToken::Mono);
+            const bool tabular = node.font_token == static_cast<uint32_t>(FontToken::TabularNums);
+            const CanvasFont font{mono ? "monospace" : "sans-serif", node.font_size, tabular};
+            const auto metrics = measure_text(node.text, font);
+            const float baseline_y =
+                std::max(metrics.ascent, (region.local_bounds.h + metrics.ascent - metrics.descent) * 0.5f);
+            const uint32_t base_fg = node.paint.color ? node.paint.color : 0x172033ff;
+            recorder.draw_text_spans(node.text, 0.0f, baseline_y, font, node.text_spans, base_fg,
+                                     opacity);
+        }
+
+        recorder.restore();
+    }
 }
 
 } // namespace kova::ui_host

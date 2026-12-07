@@ -96,15 +96,11 @@ bool finite_rect(Rect rect) noexcept {
 }
 
 bool finite_composite(const KovaMountComposite& composite) noexcept {
-    return std::isfinite(composite.a) && std::isfinite(composite.b) &&
-           std::isfinite(composite.c) && std::isfinite(composite.d) &&
-           std::isfinite(composite.tx) && std::isfinite(composite.ty) &&
-           std::isfinite(composite.opacity) && std::isfinite(composite.scroll_x) &&
-           std::isfinite(composite.scroll_y);
+    return HostSceneCore::valid_composite(composite);
 }
 
 bool finite_paint(const KovaMountPaint& paint) noexcept {
-    return std::isfinite(paint.radius) && paint.radius >= 0;
+    return HostSceneCore::valid_paint(paint);
 }
 
 WinBackdrop checked_backdrop(uint32_t value) {
@@ -141,38 +137,11 @@ Utf8Scalar decode_scalar(std::string_view input) noexcept {
 }
 
 void json_string(std::ostream& out, std::string_view value) {
-    out << '"';
-    constexpr char hex[] = "0123456789abcdef";
-    for (const unsigned char byte : value) {
-        if (byte < 32) {
-            out << "\\u00" << hex[byte >> 4] << hex[byte & 15];
-        } else {
-            if (byte == '"' || byte == '\\') out << '\\';
-            out << static_cast<char>(byte);
-        }
-    }
-    out << '"';
+    HostSceneCore::write_json_string(out, value);
 }
 
 DirtyTier dirty_tier_for(uint8_t opcode) {
-    using enum kova::ui::MountOpcode;
-    switch (static_cast<kova::ui::MountOpcode>(opcode)) {
-    case CreateNode:
-    case RemoveNode:
-    case MoveNode:
-        return DirtyTier::DIRTY_TREE;
-    case SetBounds:
-    case SetText:
-        return DirtyTier::DIRTY_LAYOUT;
-    case SetPaint:
-    case SetRepaintLayer:
-    case SetName:
-    case SetTextSpans:
-        return DirtyTier::DIRTY_PAINT;
-    case SetComposite:
-        return DirtyTier::DIRTY_COMPOSITE;
-    }
-    throw std::invalid_argument("unknown MountBatch opcode");
+    return HostSceneCore::dirty_tier_for(opcode);
 }
 
 #ifdef _WIN32
@@ -2763,8 +2732,7 @@ struct Win32NativeHost::Impl {
             require_node(op.node_id).repaint_layer = op.payload.repaint_layer != 0;
             break;
         case kova::ui::MountOpcode::SetTextSpans:
-            (void)require_node(op.node_id);
-            (void)batch.text_spans(op.payload.text_spans);
+            require_node(op.node_id).text_spans = batch.text_spans(op.payload.text_spans);
             break;
         case kova::ui::MountOpcode::SetName: {
             auto& node = require_node(op.node_id);

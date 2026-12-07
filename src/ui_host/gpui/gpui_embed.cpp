@@ -154,8 +154,8 @@ void GpuiEmbedSurface::set_texture(NodeId id, GpuView texture) {
         }
     };
     const auto owner = std::make_shared<RetainedTexture>(texture);
-    const auto current = s.scene.nodes().find(id);
-    if (current == s.scene.nodes().end() || current->second.generation != generation) return;
+    auto* current = s.scene.find_ptr(id);
+    if (!current || current->generation != generation) return;
     s.textures[id] = std::shared_ptr<const GpuView>(owner, &owner->value);
 }
 
@@ -256,9 +256,9 @@ bool GpuiEmbedSurface::pointer(const KovaGpuiPointerEvent& event) {
     auto delivered = event;
     if (!region) delivered.kind = KOVA_GPUI_POINTER_CANCEL;
     const bool handled = input.pointer(input.context, id, &delivered, local->first, local->second) != 0;
-    const auto current = s.scene.nodes().find(id);
+    const auto* current = s.scene.find_ptr(id);
     if (handled && event.kind == KOVA_GPUI_POINTER_DOWN &&
-        current != s.scene.nodes().end() && current->second.generation == generation) {
+        current && current->generation == generation) {
         s.captures[event.pointer_id] = {id, generation, transform, event.x, event.y, local->first, local->second};
         if (s.focused == old_focus) {
             for (auto node = id; node != kNoNode; node = s.scene.nodes().at(node).parent) {
@@ -269,8 +269,8 @@ bool GpuiEmbedSurface::pointer(const KovaGpuiPointerEvent& event) {
         }
     } else if (handled && event.kind == KOVA_GPUI_POINTER_MOVE && region) {
         const auto active = s.captures.find(event.pointer_id);
-        if (active != s.captures.end() && current != s.scene.nodes().end() &&
-            current->second.generation == generation) {
+        if (active != s.captures.end() && current &&
+            current->generation == generation) {
             active->second.transform = transform;
             active->second.x = event.x;
             active->second.y = event.y;

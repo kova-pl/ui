@@ -659,6 +659,60 @@ void test_text_spans_wire() {
     check(observed.empty());
 }
 
+void test_csr_spatial_grid_and_extreme_ids() {
+    SimWindow window({640, 640});
+    const auto root = window.create_node(kNoNode, {
+        .primitive = PrimitiveKind::View,
+        .style = {.width = 640, .height = 640, .direction = Direction::Column},
+    });
+    std::vector<NodeId> cells;
+    cells.reserve(1024);
+    for (int r = 0; r < 32; ++r) {
+        const auto row = window.create_node(root, {
+            .primitive = PrimitiveKind::View,
+            .style = {.width = 640, .height = 20, .direction = Direction::Row},
+        });
+        for (int c = 0; c < 32; ++c) {
+            cells.push_back(window.create_node(row, {
+                .primitive = PrimitiveKind::View,
+                .style = {.width = 20, .height = 20},
+            }));
+        }
+    }
+    const auto overlay = window.create_node(root, {
+        .primitive = PrimitiveKind::Overlay,
+        .style = {.width = 40, .height = 40, .overlay_x = 100, .overlay_y = 100},
+    });
+
+    GpuiEmbedSurface surface;
+    surface.set_bounds({0, 0, 640, 640});
+    surface.apply(window.commit());
+
+    // Overlay supersedes underlying grid cells inside [100, 140) x [100, 140).
+    check(surface.hit_test(115, 115) == overlay);
+    // Exact cell lookup across all 1024 tiles outside the overlay.
+    for (int r = 0; r < 32; ++r) {
+        for (int c = 0; c < 32; ++c) {
+            const float px = c * 20.0f + 10.0f;
+            const float py = r * 20.0f + 10.0f;
+            if (px >= 100.0f && px < 140.0f && py >= 100.0f && py < 140.0f) continue;
+            check(surface.hit_test(px, py) == cells[size_t(r * 32 + c)]);
+        }
+    }
+    check(surface.hit_test(-1.0f, 10.0f) == kNoNode);
+    check(surface.hit_test(640.5f, 10.0f) == kNoNode);
+
+    // Extreme synthetic NodeId exercises HostNodeTable sparse fallback cleanly.
+    GpuiEmbedSurface sparse_surface;
+    sparse_surface.set_bounds({0, 0, 200, 100});
+    FrameArena arena;
+    constexpr NodeId extreme_id = 0x7f001234u;
+    create(arena, extreme_id, kNoNode, PrimitiveKind::View, Role::Button);
+    bounds(arena, extreme_id, {10, 10, 80, 40});
+    sparse_surface.apply(arena.seal());
+    check(sparse_surface.hit_test(25, 25) == extreme_id);
+}
+
 } // namespace
 
 int main() {
@@ -670,4 +724,5 @@ int main() {
     test_stale_agent_bindings();
     test_agent_conformance();
     test_text_spans_wire();
+    test_csr_spatial_grid_and_extreme_ids();
 }

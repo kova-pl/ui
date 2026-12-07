@@ -178,6 +178,7 @@ struct HostNode {
     Role role = Role::None;
     std::string name;
     std::string text;
+    std::vector<ui::TextSpanRun> text_spans;
     Rect bounds{};
     float border_width = 0;
     Composite composite{1, 0, 0, 1, 0, 0, 1, 0, 0};
