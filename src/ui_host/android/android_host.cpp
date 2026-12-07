@@ -116,6 +116,12 @@ void encode(Frame& frame, ui::MountBatch batch, KovaMountOp op) {
         frame.command(RepaintLayer, op.node_id);
         frame.put(uint8_t(op.payload.repaint_layer != 0));
         break;
+    case ui::MountOpcode::SetName:
+        (void)batch.string(op.payload.name);
+        break;
+    case ui::MountOpcode::SetTextSpans:
+        (void)batch.text_spans(op.payload.text_spans);
+        break;
     default:
         throw std::invalid_argument("unknown Android mount opcode");
     }

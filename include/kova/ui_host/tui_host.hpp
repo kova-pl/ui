@@ -138,6 +138,8 @@ public:
     // The layout must remain alive during the call. The host copies the frame
     // and interaction geometry, so the layout may then change independently.
     void present(const ui::LayoutPipeline& layout);
+    // Apply an incremental MountBatch directly via the shared HostSceneCore.
+    void apply(ui::MountBatch batch);
     void resize(int columns, int rows);
     void set_behavior(ui::NodeId node, TuiNodeBehavior behavior);
     void set_dispatch(TuiDispatch dispatch);

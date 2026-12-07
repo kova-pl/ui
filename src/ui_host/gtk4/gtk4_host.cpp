@@ -1,5 +1,6 @@
 #include "kova/ui/accessibility_json.hpp"
 #include "kova/ui_host/gtk4_host.hpp"
+#include "kova/ui_host/host_scene_core.hpp"
 
 #include "kova/ui/paint_color.hpp"
 #include "kova/ui/sim_window.hpp"
@@ -1360,6 +1361,7 @@ struct Gtk4NativeHost::Impl {
 
     struct NodeState {
         HostNode node;
+        std::vector<ui::TextSpanRun> text_spans;
         std::array<Spring, 9> springs;
         std::array<float, 2> mount_scroll{};
         bool has_composite = false;
@@ -1958,6 +1960,12 @@ struct Gtk4NativeHost::Impl {
                     gtk_accessible_update_property(GTK_ACCESSIBLE(native->second.widget),
                         GTK_ACCESSIBLE_PROPERTY_LABEL, name.empty() ? nullptr : name.c_str(), -1);
 #endif
+                break;
+            }
+            case ui::MountOpcode::SetTextSpans: {
+                count_tier(DirtyTier::DIRTY_PAINT);
+                auto& state = require(op.node_id);
+                state.text_spans = batch.text_spans(op.payload.text_spans);
                 break;
             }
             default:

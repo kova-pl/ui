@@ -220,6 +220,7 @@ public:
     void reorder_children(NodeId parent, std::span<const NodeId> order);
     void set_style(NodeId id, Style style);
     void set_text(NodeId id, std::string_view text);
+    void set_text_spans(NodeId id, std::span<const TextSpanRun> spans);
     void set_name(NodeId id, std::string_view name);
     void set_property(NodeId id, PropertyId property, const Literal& value);
     [[nodiscard]] ShaderView* shader(NodeId id);

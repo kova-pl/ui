@@ -616,6 +616,49 @@ void test_agent_conformance() {
     check(surface.focused_node() == editor);
 }
 
+void test_text_spans_wire() {
+    SimWindow window({320, 80});
+    const auto text_id = window.create_node(kNoNode, {
+        .primitive = PrimitiveKind::Text,
+        .style = {.width = 300, .height = 24, .paint = {.color = 0x172033ff}},
+        .text = "let alpha = 42;",
+    });
+    const std::array<TextSpanRun, 2> runs{{
+        {0, 3, 0x8125b0ff, 0, 0},
+        {4, 9, 0x0b6bcbff, 0xcfe3ffff, 1},
+    }};
+    window.set_text_spans(text_id, runs);
+    const auto batch = window.commit();
+
+    GpuiEmbedSurface surface;
+    surface.set_bounds({0, 0, 320, 80});
+    surface.apply(batch);
+
+    std::vector<KovaMountTextSpanRun> observed;
+    std::string observed_text;
+    KovaGpuiPainter painter{};
+    struct Capture {
+        std::vector<KovaMountTextSpanRun>& runs;
+        std::string& text;
+    } cap{observed, observed_text};
+    painter.context = &cap;
+    painter.text = [](void* ctx, const KovaGpuiPaintContext*, const KovaGpuiText* t) {
+        auto* c = static_cast<Capture*>(ctx);
+        c->text.assign(t->utf8, t->len);
+        c->runs.assign(t->spans, t->spans + t->span_count);
+    };
+    surface.paint(painter);
+    check(observed_text == "let alpha = 42;");
+    check(observed.size() == 2 && observed[0] == runs[0] && observed[1] == runs[1]);
+
+    // Clearing spans emits SetTextSpans(count=0) and clears host spans.
+    window.set_text_spans(text_id, {});
+    surface.apply(window.commit());
+    observed.clear();
+    surface.paint(painter);
+    check(observed.empty());
+}
+
 } // namespace
 
 int main() {
@@ -626,4 +669,5 @@ int main() {
     test_pointer_capture_retirement();
     test_stale_agent_bindings();
     test_agent_conformance();
+    test_text_spans_wire();
 }

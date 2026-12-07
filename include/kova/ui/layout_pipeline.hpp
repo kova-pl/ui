@@ -240,6 +240,10 @@ public:
     void sync_scroll_offset(NodeId id, ScrollAxis axis, float offset);
     void set_text(NodeId id, std::string_view text);
     void set_text_prehashed(NodeId id, std::string_view text, TextFingerprint content);
+    // Attach inline styled text spans to a Text node without spawning child nodes.
+    // Spans are stored in ColdNodePayload so plain Text nodes incur zero hot-path overhead.
+    void set_text_spans(NodeId id, std::span<const TextSpanRun> spans);
+    [[nodiscard]] std::span<const TextSpanRun> node_text_spans(NodeId id) const;
     // Canvas commands are retained independently of layout and mount ABI.
     void set_canvas_tape(NodeId id, CanvasTape tape);
     // The view remains valid until the tape is replaced or the node is removed.
@@ -297,10 +301,11 @@ private:
         std::string role_description;
         std::vector<std::byte> canvas_bytes;
         std::unique_ptr<ShaderView> shader;
+        std::vector<TextSpanRun> text_spans;
 
         [[nodiscard]] bool empty() const noexcept {
             return !owned_style && name.empty() && role_description.empty() &&
-                   canvas_bytes.empty() && !shader;
+                   canvas_bytes.empty() && !shader && text_spans.empty();
         }
     };
 
@@ -345,6 +350,7 @@ private:
         bool inactive : 1 = false;
         mutable bool inactive_in_tree : 1 = false;
         bool name_dirty : 1 = false;
+        bool text_spans_dirty : 1 = false;
         bool has_virtual_accessibility : 1 = false;
         bool has_shader : 1 = false;
         bool has_cold : 1 = false;

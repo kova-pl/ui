@@ -70,6 +70,8 @@ typedef struct KovaGpuiText {
     uint32_t font_token;
     float font_size;
     uint32_t rgba;
+    const KovaMountTextSpanRun* spans;
+    size_t span_count;
 } KovaGpuiText;
 
 /* Map box to GPUI paint quads, text to WindowTextSystem, and texture to the

@@ -548,6 +548,27 @@ void test_cli(const std::filesystem::path& tool) {
 #endif
 }
 
+void test_mount_batch_and_text_spans() {
+    LayoutPipeline layout({20, 4});
+    const auto root = layout.create_node(kNoNode, {
+        .primitive = PrimitiveKind::Text,
+        .style = {.width = 20, .height = 1, .paint = {.color = 0x112233ff}},
+        .text = "let x = 1",
+    });
+    const std::array<TextSpanRun, 1> runs{{{0, 3, 0xff0000ff, 0x00ff00ff, 0}}};
+    layout.set_text_spans(root, runs);
+    const auto batch = layout.commit();
+
+    TuiNativeHost host(20, 4);
+    host.apply(batch);
+    const auto grid = host.frame();
+    check(grid.at(0, 0).grapheme == "l");
+    check(grid.at(0, 0).style.fg == CellColor::rgb(0xff0000));
+    check(grid.at(0, 0).style.bg == CellColor::rgb(0x00ff00));
+    check(grid.at(4, 0).grapheme == "x");
+    check(grid.at(4, 0).style.fg == CellColor::rgb(0x112233));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -560,6 +581,7 @@ int main(int argc, char** argv) {
     test_focus_and_scroll();
     test_terminal_intrinsic_insets();
     test_agent_policy_and_overlay();
+    test_mount_batch_and_text_spans();
 #ifdef KOVA_TUI_TEST_PTY
     test_pty_renderer();
 #endif

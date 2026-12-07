@@ -231,6 +231,9 @@ install(TARGETS kova_canvas LIBRARY DESTINATION lib RUNTIME DESTINATION bin ARCH
 add_library(kova_ui_workbench STATIC src/ui/data_table.cpp src/ui/dock_area.cpp src/ui/code_editor.cpp src/ui/diff_view.cpp)
 target_link_libraries(kova_ui_workbench PUBLIC kova_ui PRIVATE ICU::uc)
 
+add_library(kova_ui_host_core STATIC src/ui_host/host_scene_core.cpp)
+target_link_libraries(kova_ui_host_core PUBLIC kova_ui)
+
 add_library(kova_ui_host_android STATIC
     src/ui_host/android/android_host.cpp src/ui_host/android/android_agent.cpp)
 target_link_libraries(kova_ui_host_android PUBLIC kova_ui)
@@ -239,7 +242,7 @@ add_library(kova_ui_host_gtk4 STATIC
     src/ui_host/gtk4/gtk4_host.cpp
     src/ui_host/gtk4/gtk4_agent_bridge.cpp
     src/ui_host/gtk4/gtk4_portal.cpp)
-target_link_libraries(kova_ui_host_gtk4 PUBLIC kova_ui)
+target_link_libraries(kova_ui_host_gtk4 PUBLIC kova_ui kova_ui_host_core)
 if(KOVA_UI_ENABLE_GTK4)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(KOVA_GTK4 REQUIRED IMPORTED_TARGET gtk4 pangocairo>=1.50 gio-2.0)
@@ -251,7 +254,7 @@ if(KOVA_UI_ENABLE_GTK4)
 endif()
 
 add_library(kova_ui_host_win32 STATIC src/ui_host/win32/win32_host.cpp)
-target_link_libraries(kova_ui_host_win32 PUBLIC kova_ui)
+target_link_libraries(kova_ui_host_win32 PUBLIC kova_ui kova_ui_host_core)
 if(WIN32)
     target_sources(kova_ui PRIVATE src/ui/prepared_text_dwrite.cpp)
     target_link_libraries(kova_ui PRIVATE dwrite)
@@ -273,10 +276,10 @@ if(APPLE)
 endif()
 
 add_library(kova_ui_host_tui STATIC src/ui_host/tui/tui_host.cpp)
-target_link_libraries(kova_ui_host_tui PUBLIC kova_ui PRIVATE ICU::uc ICU::i18n Threads::Threads)
+target_link_libraries(kova_ui_host_tui PUBLIC kova_ui kova_ui_host_core PRIVATE ICU::uc ICU::i18n Threads::Threads)
 
 add_library(kova_ui_host_gpui STATIC src/ui_host/gpui/gpui_embed.cpp)
-target_link_libraries(kova_ui_host_gpui PUBLIC kova_ui PRIVATE Threads::Threads)
+target_link_libraries(kova_ui_host_gpui PUBLIC kova_ui kova_ui_host_core PRIVATE Threads::Threads)
 
 add_executable(kova_ui_sim src/ui/sim_main.cpp)
 target_link_libraries(kova_ui_sim PRIVATE kova_ui)

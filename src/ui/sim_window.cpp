@@ -1594,6 +1594,10 @@ void SimWindow::set_text(NodeId id, std::string_view text) {
     state_->layout.set_text(id, text);
 }
 
+void SimWindow::set_text_spans(NodeId id, std::span<const TextSpanRun> spans) {
+    state_->layout.set_text_spans(id, spans);
+}
+
 void SimWindow::set_name(NodeId id, std::string_view name) {
     state_->layout.set_name(id, name);
 }
@@ -2388,7 +2392,7 @@ std::string SimWindow::accessibility_tree_json() const {
 void write_trace(std::ostream& out, const SimWindow& sim) {
     constexpr std::string_view op_names[] = {
         "CreateNode", "RemoveNode", "MoveNode", "SetComposite", "SetPaint", "SetBounds",
-        "SetText", "SetRepaintLayer", "SetName",
+        "SetText", "SetRepaintLayer", "SetName", "SetTextSpans",
     };
     const auto batch = sim.last_batch();
     const auto precision = out.precision();

@@ -578,6 +578,8 @@ void IosNativeHost::apply(ui::MountBatch batch) {
             break;
         }
         case SetRepaintLayer: node.set_repaint_boundary(op.payload.repaint_layer != 0); break;
+        case SetName: (void)batch.string(op.payload.name); break;
+        case SetTextSpans: (void)batch.text_spans(op.payload.text_spans); break;
         default: throw std::invalid_argument("unknown MountBatch opcode");
         }
     }

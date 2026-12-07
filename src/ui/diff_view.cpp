@@ -431,8 +431,7 @@ constexpr uint32_t add_bg = 0xe7f8edff, add_word = 0xb8edc8ff;
 constexpr uint32_t remove_bg = 0xffececff, remove_word = 0xffbfc4ff;
 
 struct DiffPane {
-    NodeId node = kNoNode, numbers = kNoNode, content = kNoNode;
-    std::vector<NodeId> spans;
+    NodeId node = kNoNode, numbers = kNoNode, content = kNoNode, text_node = kNoNode;
     WorkbenchRange columns;
     size_t first_column = 0;
 };
@@ -457,6 +456,8 @@ struct DiffView::Impl {
     WorkbenchRange visible;
     std::optional<size_t> unified_anchor;
     std::vector<MountedDiffRow> mounted;
+    std::string line_buf;
+    std::vector<TextSpanRun> spans_buf;
 
     Impl(SimWindow& window, Viewport viewport, DiffModel model, DiffMode mode, float height)
         : window(window), viewport(viewport), model(std::move(model)), mode(mode), height(height),
@@ -500,6 +501,7 @@ void DiffView::Impl::render_pane(NodeId row, DiffPane& pane, float width, bool r
         pane.node = mount(window, row, PrimitiveKind::View, Role::Group, style);
         pane.numbers = mount(window, pane.node, PrimitiveKind::Text, Role::Text, {});
         pane.content = mount(window, pane.node, PrimitiveKind::Scroll, Role::Group, {});
+        pane.text_node = mount(window, pane.content, PrimitiveKind::Text, Role::Text, {});
     }
     patch(window, pane.node, style);
     const float gutter_width = heading.empty()
@@ -531,37 +533,52 @@ void DiffView::Impl::render_spans(DiffPane& pane, const DiffLine* line, std::str
     const auto text = line ? line->text : heading;
     const auto first = index ? index->position(text, columns.begin) : TextPosition{0, 0};
     const auto end = index ? index->position(text, columns.end).byte : text.size();
-    size_t used = 0;
-    const auto span = [&](std::string_view part, uint32_t bg) {
-        if (part.empty()) return;
-        const auto width = index ? double(text_columns(part)) * mono_advance
-            : window.measure_text(part, FontToken::Mono, font_size, std::numeric_limits<float>::infinity()).w + 0.001f;
-        auto span_style = box(static_cast<float>(width), height);
-        span_style.font_token = static_cast<uint32_t>(FontToken::Mono);
-        span_style.font_size = font_size;
-        span_style.paint.color = fg;
-        span_style.paint.bg = bg;
-        if (used == pane.spans.size())
-            pane.spans.push_back(mount(window, pane.content, PrimitiveKind::Text, Role::Text, span_style));
-        patch(window, pane.spans[used], span_style);
-        window.set_text(pane.spans[used++], part);
-    };
-    size_t offset = first.byte;
-    if (line) {
+    line_buf.clear();
+    spans_buf.clear();
+    line_buf.append(text.substr(first.byte, end - first.byte));
+    if (line && emphasis != 0) {
         for (const auto& change : line->changed_words) {
             const auto start = std::clamp(change.begin, first.byte, end);
             const auto stop = std::clamp(change.end, first.byte, end);
-            span(text.substr(offset, start - offset), 0);
-            span(text.substr(start, stop - start), emphasis);
-            offset = stop;
+            if (stop > start) {
+                spans_buf.push_back(TextSpanRun{
+                    static_cast<uint32_t>(start - first.byte),
+                    static_cast<uint32_t>(stop - first.byte),
+                    0,
+                    emphasis,
+                    0,
+                });
+            }
         }
     }
-    span(text.substr(offset, end - offset), 0);
-    if (line && line->show_ending && end == text.size()) span(line_ending_marker(line->ending), emphasis);
-    while (pane.spans.size() > used) {
-        window.remove_node(pane.spans.back());
-        pane.spans.pop_back();
+    if (line && line->show_ending && end == text.size()) {
+        const auto marker = line_ending_marker(line->ending);
+        if (!marker.empty()) {
+            const uint32_t begin = static_cast<uint32_t>(line_buf.size());
+            line_buf.append(marker);
+            if (emphasis != 0) {
+                spans_buf.push_back(TextSpanRun{
+                    begin,
+                    static_cast<uint32_t>(line_buf.size()),
+                    0,
+                    emphasis,
+                    0,
+                });
+            }
+        }
     }
+    const double width = line_buf.empty() ? 0.0
+        : (index ? double(text_columns(line_buf)) * mono_advance
+                 : double(window.measure_text(line_buf, FontToken::Mono, font_size,
+                                              std::numeric_limits<float>::infinity()).w) + 0.001);
+    auto span_style = box(static_cast<float>(width), height);
+    span_style.font_token = static_cast<uint32_t>(FontToken::Mono);
+    span_style.font_size = font_size;
+    span_style.paint.color = fg;
+    span_style.paint.bg = 0;
+    patch(window, pane.text_node, span_style);
+    window.set_text(pane.text_node, line_buf);
+    window.set_text_spans(pane.text_node, spans_buf);
     pane.columns = columns;
     pane.first_column = first.column;
 }
