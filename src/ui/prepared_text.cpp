@@ -541,7 +541,7 @@ void pango_run_path(cairo_t* cr, PangoLayoutRun* run, float x, float baseline, f
     }
 }
 
-void append_split_grapheme_outlines(ParagraphData& output, const ParagraphInput& input,
+void append_split_grapheme_outlines(std::vector<TextOutline>& target_outlines, const ParagraphInput& input,
                                     const Cluster& cluster, std::span<const Segment> segments, bool rtl,
                                     float x, float baseline, float advance) {
     auto* layout = grapheme_outline_layout(rtl);
@@ -585,7 +585,7 @@ void append_split_grapheme_outlines(ParagraphData& output, const ParagraphInput&
         pango_run_path(cr.get(), run, run_x, 0, logical.width / pango_scale, input.style(span).strikethrough);
         TextOutline outline{span, {}};
         append_cairo_outline(cr.get(), outline, x, baseline, advance / (width / pango_scale));
-        if (!outline.elements.empty()) output.outlines.push_back(std::move(outline));
+        if (!outline.elements.empty()) target_outlines.push_back(std::move(outline));
     } while (pango_layout_iter_next_run(iter.get()));
 }
 
@@ -698,11 +698,84 @@ namespace {
 using text_detail::ParagraphData;
 using text_detail::ParagraphInput;
 
-std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) {
+struct SimClusterMetrics {
+    float advance = 0;
+    float ascent = 0;
+    float descent = 0;
+    uint32_t seg_begin = 0;
+    uint32_t seg_end = 0;
+    std::optional<std::vector<TextOutline>> outlines_ltr;
+    std::optional<std::vector<TextOutline>> outlines_rtl;
+};
+
+std::vector<SimClusterMetrics> build_sim_cluster_metrics(const ParagraphInput& input) {
+    std::vector<SimClusterMetrics> metrics;
+    metrics.reserve(input.clusters.size());
+    size_t seg_idx = 0;
+    for (const auto& cluster : input.clusters) {
+        if (cluster.box_index != text_detail::no_index) {
+            const auto& box = input.boxes[cluster.box_index];
+            metrics.push_back({box.width, box.ascent, box.descent, 0, 0, {}, {}});
+        } else {
+            const auto& style = input.style(cluster.span_index);
+            const auto bytes = std::string_view(input.utf8).substr(
+                cluster.byte_start, cluster.byte_end - cluster.byte_start);
+            // Preserve the pinned simulator advances for each grapheme.
+            const auto advance = cluster.space && bytes == " "
+                ? glyph_advance(style.font_token, style.font_size)
+                : SimFontMetrics::measure(bytes, style.font_token, style.font_size, infinity).w;
+            while (input.segments[seg_idx].byte_end <= cluster.byte_start) ++seg_idx;
+            size_t end_idx = seg_idx;
+            float size = style.font_size;
+            for (; end_idx < input.segments.size() && input.segments[end_idx].byte_start < cluster.byte_end; ++end_idx)
+                size = std::max(size, input.style(input.segments[end_idx].span_index).font_size);
+            metrics.push_back({advance, size * 0.9f, size * 0.3f,
+                               static_cast<uint32_t>(seg_idx), static_cast<uint32_t>(end_idx), {}, {}});
+        }
+    }
+    return metrics;
+}
+
+void append_translated_outlines(std::vector<TextOutline>& dst, std::span<const TextOutline> origin_outlines,
+                                float x, float baseline) {
+    for (const auto& src : origin_outlines) {
+        TextOutline copy;
+        copy.span_index = src.span_index;
+        copy.elements.resize(src.elements.size());
+        const auto* in = src.elements.data();
+        auto* out = copy.elements.data();
+        const size_t count = src.elements.size();
+        for (size_t k = 0; k < count; ++k) {
+            TextOutlineElement el = in[k];
+            switch (el.verb) {
+            case TextOutlineVerb::Move:
+            case TextOutlineVerb::Line:
+                el.points[0] = x + el.points[0];
+                el.points[1] = baseline + el.points[1];
+                break;
+            case TextOutlineVerb::Cubic:
+                el.points[0] = x + el.points[0];
+                el.points[1] = baseline + el.points[1];
+                el.points[2] = x + el.points[2];
+                el.points[3] = baseline + el.points[3];
+                el.points[4] = x + el.points[4];
+                el.points[5] = baseline + el.points[5];
+                break;
+            case TextOutlineVerb::Close:
+                break;
+            }
+            out[k] = el;
+        }
+        dst.push_back(std::move(copy));
+    }
+}
+
+std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input,
+                                                   std::vector<SimClusterMetrics>* cached_metrics = nullptr) {
     auto output = std::make_shared<ParagraphData>(input);
     using Bidi = std::unique_ptr<UBiDi, decltype(&ubidi_close)>;
-    const Bidi paragraph_bidi(ubidi_open(), ubidi_close);
-    const Bidi line_bidi(ubidi_open(), ubidi_close);
+    thread_local Bidi paragraph_bidi(ubidi_open(), ubidi_close);
+    thread_local Bidi line_bidi(ubidi_open(), ubidi_close);
     if (!paragraph_bidi || !line_bidi) throw std::bad_alloc();
     if (!input.utf16.empty()) {
         UErrorCode error = U_ZERO_ERROR;
@@ -711,33 +784,17 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
         if (U_FAILURE(error)) throw std::runtime_error("could not resolve paragraph bidi levels");
     }
 
-    struct Metrics {
-        float advance, ascent, descent;
-        std::span<const text_detail::Segment> segments;
-    };
-    std::vector<Metrics> metrics;
-    metrics.reserve(input.clusters.size());
-    auto segment = input.segments.begin();
-    for (const auto& cluster : input.clusters) {
-        if (cluster.box_index != text_detail::no_index) {
-            const auto& box = input.boxes[cluster.box_index];
-            metrics.push_back({box.width, box.ascent, box.descent, {}});
-        } else {
-            const auto& style = input.style(cluster.span_index);
-            const auto bytes = std::string_view(input.utf8).substr(cluster.byte_start,
-                                                                 cluster.byte_end - cluster.byte_start);
-            // Preserve the pinned simulator advances for each grapheme.
-            const auto advance = cluster.space && bytes == " "
-                ? glyph_advance(style.font_token, style.font_size)
-                : SimFontMetrics::measure(bytes, style.font_token, style.font_size, infinity).w;
-            while (segment->byte_end <= cluster.byte_start) ++segment;
-            auto end = segment;
-            float size = style.font_size;
-            for (; end != input.segments.end() && end->byte_start < cluster.byte_end; ++end)
-                size = std::max(size, input.style(end->span_index).font_size);
-            metrics.push_back({advance, size * 0.9f, size * 0.3f, {segment, end}});
-        }
+    std::vector<SimClusterMetrics> local_metrics;
+    auto& metrics = cached_metrics ? *cached_metrics : local_metrics;
+    if (metrics.empty() && !input.clusters.empty()) {
+        metrics = build_sim_cluster_metrics(input);
     }
+    output->cells.reserve(input.clusters.size());
+    output->outlines.reserve(input.clusters.size());
+
+    thread_local std::vector<UBiDiLevel> levels;
+    thread_local std::vector<int32_t> visual_order;
+    thread_local std::vector<float> left_edges;
 
     const auto emit = [&](size_t first, size_t end, uint32_t end_offset, float width) {
         float ascent = 0, descent = 0;
@@ -763,14 +820,15 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
         UErrorCode error = U_ZERO_ERROR;
         ubidi_setLine(paragraph_bidi.get(), line_start, line_end, line_bidi.get(), &error);
         if (U_FAILURE(error)) throw std::runtime_error("could not resolve line bidi levels");
-        std::vector<UBiDiLevel> levels(end - first);
+        const size_t line_len = end - first;
+        levels.resize(line_len);
         for (size_t i = first; i < end; ++i)
             levels[i - first] = ubidi_getLevelAt(line_bidi.get(), input.clusters[i].utf16_start - line_start);
-        std::vector<int32_t> visual_order(levels.size());
-        ubidi_reorderVisual(levels.data(), static_cast<int32_t>(levels.size()), visual_order.data());
+        visual_order.resize(line_len);
+        ubidi_reorderVisual(levels.data(), static_cast<int32_t>(line_len), visual_order.data());
 
         // Walk whole graphemes in visual order, then emit cells in logical order for offset queries.
-        std::vector<float> left_edges(levels.size());
+        left_edges.resize(line_len);
         auto visible_end = end;
         while (visible_end > first && input.clusters[visible_end - 1].space) --visible_end;
         float x = 0;
@@ -781,23 +839,50 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
                 x -= metrics[first + logical].advance;
             }
         }
+        const auto baseline = output->lines.back().baseline;
         for (const auto logical : visual_order) {
             const auto i = first + logical;
-            const auto& m = metrics[i];
+            auto& m = metrics[i];
             const auto& cluster = input.clusters[i];
             left_edges[logical] = x;
-            const auto baseline = output->lines.back().baseline;
-            const bool rtl = levels[logical] & 1;
-            if (m.advance > 0 && m.segments.size() > 1) {
-                text_detail::append_split_grapheme_outlines(*output, input, cluster, m.segments, rtl,
-                                                           x, baseline, m.advance);
-            } else if (m.advance > 0 && !m.segments.empty()) {
-                const auto& style = input.style(cluster.span_index);
-                const auto text = std::string_view(input.utf8).substr(cluster.byte_start,
-                                                                     cluster.byte_end - cluster.byte_start);
-                TextOutline outline{cluster.span_index, {}};
-                text_detail::append_grapheme_outline(outline, text, style, rtl, x, baseline, m.advance);
-                if (!outline.elements.empty()) output->outlines.push_back(std::move(outline));
+            const bool rtl = (levels[logical] & 1) != 0;
+            const uint32_t seg_count = m.seg_end - m.seg_begin;
+            if (m.advance > 0 && seg_count > 0) {
+                if (cached_metrics) {
+                    auto& slot_opt = rtl ? m.outlines_rtl : m.outlines_ltr;
+                    if (!slot_opt) {
+                        std::vector<TextOutline> origin_outlines;
+                        if (seg_count > 1) {
+                            const std::span<const text_detail::Segment> seg_span(
+                                input.segments.data() + m.seg_begin, seg_count);
+                            text_detail::append_split_grapheme_outlines(
+                                origin_outlines, input, cluster, seg_span, rtl, 0.0f, 0.0f, m.advance);
+                        } else {
+                            const auto& style = input.style(cluster.span_index);
+                            const auto text = std::string_view(input.utf8).substr(
+                                cluster.byte_start, cluster.byte_end - cluster.byte_start);
+                            TextOutline outline{cluster.span_index, {}};
+                            text_detail::append_grapheme_outline(outline, text, style, rtl, 0.0f, 0.0f, m.advance);
+                            if (!outline.elements.empty()) origin_outlines.push_back(std::move(outline));
+                        }
+                        slot_opt = std::move(origin_outlines);
+                    }
+                    if (!slot_opt->empty()) {
+                        append_translated_outlines(output->outlines, *slot_opt, x, baseline);
+                    }
+                } else if (seg_count > 1) {
+                    const std::span<const text_detail::Segment> seg_span(
+                        input.segments.data() + m.seg_begin, seg_count);
+                    text_detail::append_split_grapheme_outlines(
+                        output->outlines, input, cluster, seg_span, rtl, x, baseline, m.advance);
+                } else {
+                    const auto& style = input.style(cluster.span_index);
+                    const auto text = std::string_view(input.utf8).substr(
+                        cluster.byte_start, cluster.byte_end - cluster.byte_start);
+                    TextOutline outline{cluster.span_index, {}};
+                    text_detail::append_grapheme_outline(outline, text, style, rtl, x, baseline, m.advance);
+                    if (!outline.elements.empty()) output->outlines.push_back(std::move(outline));
+                }
             }
             x += m.advance;
         }
@@ -805,7 +890,7 @@ std::shared_ptr<ParagraphData> shape_sim_paragraph(const ParagraphInput& input) 
             const auto& m = metrics[i];
             const auto left = left_edges[i - first];
             const auto right = left + m.advance;
-            const bool rtl = levels[i - first] & 1;
+            const bool rtl = (levels[i - first] & 1) != 0;
             output->add_cell(input, input.clusters[i], rtl ? right : left, rtl ? left : right,
                              m.ascent, m.descent);
         }
@@ -996,6 +1081,18 @@ struct ShapedParagraphCache::Impl {
         ShapedParagraphHandle handle;
     };
 
+    // Width-independent paragraph segmentation, grapheme advances, and origin-normalized
+    // outlines survive across max_width changes without re-running ICU break iterators or
+    // per-grapheme Pango/Cairo contour extraction.
+    struct SourceEntry {
+        uint64_t hash;
+        std::string text;
+        std::vector<TextSpan> spans;
+        std::vector<InlineBoxSpec> boxes;
+        std::unique_ptr<ParagraphInput> input;
+        std::vector<SimClusterMetrics> sim_metrics;
+    };
+
     Impl(size_t limit, TextBackend selected) : capacity(limit), backend(selected) {}
 
     size_t capacity;
@@ -1003,6 +1100,8 @@ struct ShapedParagraphCache::Impl {
     uint64_t hits = 0, misses = 0;
     std::list<Entry> lru;
     std::unordered_multimap<uint64_t, std::list<Entry>::iterator> index;
+    std::list<SourceEntry> source_lru;
+    std::unordered_multimap<uint64_t, std::list<SourceEntry>::iterator> source_index;
 };
 
 ShapedParagraphCache::ShapedParagraphCache(size_t capacity, TextBackend backend)
@@ -1025,17 +1124,79 @@ ShapedParagraphHandle ShapedParagraphCache::shape(std::string_view text, std::sp
         cache.lru.splice(cache.lru.begin(), cache.lru, entry);
         return entry->handle;
     }
-    const ParagraphInput input(text, spans, boxes, width);
+
+    if (cache.capacity == 0) {
+        const ParagraphInput input(text, spans, boxes, width);
+        ++cache.misses;
+        auto data = text_engine().run([&] {
+            if (cache.backend == TextBackend::Deterministic) return shape_sim_paragraph(input);
+#if defined(__APPLE__) || defined(_WIN32)
+            if (auto native = text_detail::shape_platform_paragraph(input)) return native;
+#endif
+            return text_detail::shape_pango_paragraph(input);
+        });
+        return ShapedParagraphHandle(new ShapedParagraph(std::move(data)));
+    }
+
+    if (std::isnan(width) || width < 0) {
+        throw std::invalid_argument("invalid paragraph dimensions");
+    }
+
+    Impl::SourceEntry* source = nullptr;
+    const auto [s_first, s_last] = cache.source_index.equal_range(hash);
+    for (auto match = s_first; match != s_last; ++match) {
+        const auto it = match->second;
+        if (it->text != text || !std::ranges::equal(it->spans, spans) ||
+            !std::ranges::equal(it->boxes, boxes)) continue;
+        cache.source_lru.splice(cache.source_lru.begin(), cache.source_lru, it);
+        source = &*it;
+        break;
+    }
+
+    if (!source) {
+        Impl::SourceEntry candidate{
+            hash,
+            std::string(text),
+            {spans.begin(), spans.end()},
+            {boxes.begin(), boxes.end()},
+            nullptr,
+            {},
+        };
+        candidate.input = std::make_unique<ParagraphInput>(
+            candidate.text, candidate.spans, candidate.boxes, width);
+        cache.source_lru.push_front(std::move(candidate));
+        try {
+            cache.source_index.emplace(hash, cache.source_lru.begin());
+        } catch (...) {
+            cache.source_lru.pop_front();
+            throw;
+        }
+        if (cache.source_lru.size() > cache.capacity) {
+            const auto evicted = std::prev(cache.source_lru.end());
+            const auto [begin, end] = cache.source_index.equal_range(evicted->hash);
+            for (auto it = begin; it != end; ++it) {
+                if (it->second != evicted) continue;
+                cache.source_index.erase(it);
+                break;
+            }
+            cache.source_lru.pop_back();
+        }
+        source = &cache.source_lru.front();
+    } else {
+        source->input->width = width;
+    }
+
     ++cache.misses;
     auto data = text_engine().run([&] {
-        if (cache.backend == TextBackend::Deterministic) return shape_sim_paragraph(input);
+        if (cache.backend == TextBackend::Deterministic) {
+            return shape_sim_paragraph(*source->input, &source->sim_metrics);
+        }
 #if defined(__APPLE__) || defined(_WIN32)
-        if (auto native = text_detail::shape_platform_paragraph(input)) return native;
+        if (auto native = text_detail::shape_platform_paragraph(*source->input)) return native;
 #endif
-        return text_detail::shape_pango_paragraph(input);
+        return text_detail::shape_pango_paragraph(*source->input);
     });
     auto handle = ShapedParagraphHandle(new ShapedParagraph(std::move(data)));
-    if (cache.capacity == 0) return handle;
 
     cache.lru.push_front({hash, std::string(text), {spans.begin(), spans.end()},
                           {boxes.begin(), boxes.end()}, width, handle});

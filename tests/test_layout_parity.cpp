@@ -769,6 +769,113 @@ void test_adaptive_text_cache_and_ascii_fastpath() {
     }
 }
 
+void test_decoupled_paragraph_wrap_and_shaping() {
+    // 1. Multi-paragraph column resized across 16 widths must match fresh uncached SimFontMetrics::measure
+    // and avoid redundant per-commit bridge lookups via the 2-way CommitTextMru + height-invariant text offer.
+    LayoutPipeline layout({800, 600});
+    NodeSpec scroll_spec;
+    scroll_spec.primitive = PrimitiveKind::Scroll;
+    scroll_spec.style.width = 800;
+    scroll_spec.style.height = 600;
+    scroll_spec.style.direction = Direction::Column;
+    const NodeId scroll = layout.create_node(kNoNode, scroll_spec);
+
+    NodeSpec col_spec;
+    col_spec.style.width = 600;
+    col_spec.style.gap = 8;
+    col_spec.style.padding = Edges::all(12);
+    col_spec.style.direction = Direction::Column;
+    const NodeId col = layout.create_node(scroll, col_spec);
+
+    std::vector<NodeId> paras;
+    std::vector<std::string> texts;
+    for (int i = 0; i < 24; ++i) {
+        std::string p = "Paragraph " + std::to_string(i) +
+            " mixes Latin words, 中文段落折行, emoji 👩‍💻🚀, tabs\tand numbers 123.45 across resizable widths.";
+        if ((i % 5) == 0) p += "\nSecond hard-break line with punctuation (alpha-beta)!";
+        NodeSpec ts;
+        ts.primitive = PrimitiveKind::Text;
+        ts.style.font_size = 13.0f;
+        if ((i % 4) == 0) ts.style.font_variant_numeric = FontVariantNumeric::TabularNums;
+        ts.text = p;
+        paras.push_back(layout.create_node(col, ts));
+        texts.push_back(std::move(p));
+    }
+    (void)layout.commit();
+
+    for (float col_w : {450.0f, 512.5f, 640.0f, 745.0f, 480.0f, 640.0f}) {
+        const uint64_t calls_before = layout.text_measure_bridge().measurement_calls();
+        Style next = col_spec.style;
+        next.width = col_w;
+        layout.set_style(col, next);
+        (void)layout.commit();
+        const float inner_w = col_w - 24.0f;
+        for (size_t i = 0; i < paras.size(); ++i) {
+            const auto expected = SimFontMetrics::measure(texts[i], 0, 13.0f, inner_w);
+            const auto bounds = layout.node(paras[i]).bounds;
+            check(bounds.w == inner_w && bounds.h == expected.h,
+                  "decoupled paragraph wrap height must match SimFontMetrics::measure bit-for-bit");
+        }
+        // Each new width measures at most once per unique paragraph; revisiting 640.0f hits TextMeasureBridge.
+        const uint64_t delta_calls = layout.text_measure_bridge().measurement_calls() - calls_before;
+        if (col_w == 640.0f && calls_before > 24 * 4) {
+            check(delta_calls == 0, "revisiting cached width must incur zero measurement calls");
+        } else {
+            check(delta_calls <= paras.size(), "each paragraph must be measured at most once per new width");
+        }
+    }
+
+    // 2. ShapedParagraphCache multi-width resize parity against an uncached ShapedParagraphCache(0) oracle
+    // across mixed LTR/RTL, multi-span graphemes, and inline boxes.
+    ShapedParagraphCache cached(16, TextBackend::Deterministic);
+    ShapedParagraphCache oracle(0, TextBackend::Deterministic);
+    const std::string_view rich = "Resize אב (גד) 中文🙂 word-wrap test with inline object and mixed spans.";
+    const TextSpan spans[]{
+        {{0, 7}, 0, 14, 700},
+        {{7, 19}, 0, 16, 400, true},
+        {{19, 29}, 4, 13, 400, false, true, true},
+    };
+    const InlineBoxSpec boxes[]{{19, 10.0f, 14.0f, 3.0f}};
+    for (float w : {320.0f, 180.0f, 110.0f, 72.0f, 240.0f, 110.0f}) {
+        const auto a = cached.shape(rich, spans, boxes, w);
+        const auto b = oracle.shape(rich, spans, boxes, w);
+        check(a->bounds() == b->bounds(), "ShapedParagraphCache resized bounds must match uncached oracle");
+        check(a->lines().size() == b->lines().size(), "ShapedParagraphCache line count parity");
+        for (size_t li = 0; li < a->lines().size(); ++li) {
+            const auto la = a->lines()[li], lb = b->lines()[li];
+            check(la.utf16_start == lb.utf16_start && la.utf16_end == lb.utf16_end &&
+                  la.baseline == lb.baseline && la.width == lb.width,
+                  "ShapedParagraphCache line metrics parity across width changes");
+        }
+        const auto ba = a->inline_box_rect(0), bb = b->inline_box_rect(0);
+        check(ba.x == bb.x && ba.y == bb.y && ba.w == bb.w && ba.h == bb.h,
+              "ShapedParagraphCache inline box rect parity across width changes");
+        check(a->outlines().size() == b->outlines().size(), "ShapedParagraphCache outline count parity");
+        for (size_t oi = 0; oi < a->outlines().size(); ++oi) {
+            check(a->outlines()[oi].span_index == b->outlines()[oi].span_index &&
+                  a->outlines()[oi].elements.size() == b->outlines()[oi].elements.size(),
+                  "ShapedParagraphCache outline element count parity");
+            for (size_t ei = 0; ei < a->outlines()[oi].elements.size(); ++ei) {
+                const auto& ea = a->outlines()[oi].elements[ei];
+                const auto& eb = b->outlines()[oi].elements[ei];
+                check(ea.verb == eb.verb, "outline verb parity");
+                for (size_t pi = 0; pi < 6; ++pi) {
+                    check(std::abs(ea.points[pi] - eb.points[pi]) <= 1e-4f, "outline translated point parity");
+                }
+            }
+        }
+    }
+    const uint64_t misses_before_invalid = cached.cache_misses();
+    bool rejected_neg = false;
+    try {
+        (void)cached.shape(rich, spans, boxes, -5.0f);
+    } catch (const std::invalid_argument&) {
+        rejected_neg = true;
+    }
+    check(rejected_neg && cached.cache_misses() == misses_before_invalid,
+          "negative width on warm source cache must still throw without incrementing misses");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -797,6 +904,7 @@ int main(int argc, char** argv) {
         test_sim_tabular_paragraph();
         test_sim_tabular_fractional_padding();
         test_adaptive_text_cache_and_ascii_fastpath();
+        test_decoupled_paragraph_wrap_and_shaping();
         for (bool formatted : {false, true}) {
             test_counter(TextBackend::Deterministic, formatted);
             test_counter(TextBackend::Native, formatted);
