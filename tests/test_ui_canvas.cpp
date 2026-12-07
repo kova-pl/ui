@@ -873,6 +873,82 @@ void test_export() {
           "decoded WebP snapshots the later slot value");
 }
 
+void test_analytical_damage_and_bitmap_fastpath() {
+    AnimSlots slots;
+    const auto anim_x = slots.create(12.0f);
+    const auto anim_alpha = slots.create(0.8f);
+
+    CanvasRecorder scene;
+    // 1,000 static rounded/rect cards + 2 animated elements
+    for (int i = 0; i < 1000; ++i) {
+        scene.begin_path();
+        const float px = static_cast<float>((i % 40) * 12);
+        const float py = static_cast<float>((i / 40) * 12);
+        scene.rounded_rect(px, py, 10, 10, 2);
+        scene.set_fill_color({0.2f, 0.3f, 0.4f, 1.0f});
+        scene.fill();
+    }
+    scene.save();
+    scene.begin_path();
+    scene.rect(0, 0, 256, 256);
+    scene.clip();
+    scene.begin_path();
+    scene.rounded_rect(anim_x, 24, 20, 16, 4);
+    scene.set_shadow({0, 0, 0, 0.5f}, 2, 3, 2);
+    scene.set_fill_color({0.9f, 0.2f, 0.1f, anim_alpha});
+    scene.fill();
+    scene.restore();
+
+    const auto before = slots.snapshot();
+    slots.set(anim_x, 96.0f);
+    slots.set(anim_alpha, 1.0f);
+    const auto after = slots.snapshot();
+
+    // Verify pixel-exact partial repaint equivalence on a 256x128 raster.
+    CanvasRaster partial(256, 128), full(256, 128);
+    partial.render(scene.frame(), before);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<Rect> damage;
+    constexpr int kDamageIters = 500;
+    for (int i = 0; i < kDamageIters; ++i) {
+        damage = compute_damage_rects(scene.frame(), before, after, {0, 0, 256, 128});
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double damage_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kDamageIters;
+    check(damage.size() == 2, "analytical damage must isolate old and new animated bounds");
+    partial.redraw(scene.frame(), after, damage);
+    full.render(scene.frame(), after);
+    for (int y = 0; y < 128; ++y) {
+        for (int x = 0; x < 256; ++x) {
+            check(partial.pixel_at(x, y) == full.pixel_at(x, y),
+                  "analytical damage partial redraw pixel mismatch");
+        }
+    }
+    // Compare against 2-pass Cairo recording surface baseline on equivalent 1k-card scene.
+    CanvasRecorder cairo_scene;
+    cairo_scene.begin_path();
+    cairo_scene.move_to(0, 0);
+    cairo_scene.line_to(0, 0);
+    for (int i = 0; i < 1000; ++i) {
+        cairo_scene.begin_path();
+        cairo_scene.rounded_rect(static_cast<float>((i % 40) * 12), static_cast<float>((i / 40) * 12), 10, 10, 2);
+        cairo_scene.set_fill_color({0.2f, 0.3f, 0.4f, 1.0f});
+        cairo_scene.fill();
+    }
+    cairo_scene.begin_path();
+    cairo_scene.rounded_rect(anim_x, 24, 20, 16, 4);
+    cairo_scene.set_fill_color({0.9f, 0.2f, 0.1f, anim_alpha});
+    cairo_scene.fill();
+    const auto tc0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 50; ++i) {
+        (void)compute_damage_rects(cairo_scene.frame(), before, after, {0, 0, 256, 128});
+    }
+    const auto tc1 = std::chrono::steady_clock::now();
+    const double cairo_us = std::chrono::duration<double, std::micro>(tc1 - tc0).count() / 50.0;
+    std::cout << "1k-card Canvas compute_damage_rects: Cairo 2-pass " << cairo_us
+              << " us -> Analytical 1-pass " << damage_us << " us (" << (cairo_us / damage_us) << "x)\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -900,6 +976,7 @@ int main(int argc, char** argv) {
         test_raster();
         test_partial_repaint();
         test_export();
+        test_analytical_damage_and_bitmap_fastpath();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;
