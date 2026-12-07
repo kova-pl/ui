@@ -2,6 +2,8 @@
 
 #include "../view_backend/utf8.hpp"
 
+#include <charconv>
+
 namespace kova::ui {
 namespace {
 using namespace workbench;
@@ -355,7 +357,6 @@ struct CodeEditor::Impl {
     std::optional<Preedit> preedit;
     SyntaxHighlighter highlighter;
     std::vector<EditorLine> mounted;
-    std::vector<size_t> stops_scratch;
     std::vector<TextSpanRun> spans_scratch;
 
     Impl(SimWindow& window, Viewport viewport, std::string_view text, float height)
@@ -397,7 +398,9 @@ void CodeEditor::Impl::render() {
     auto style = box(viewport.w, viewport.h);
     style.composite.scroll_y = lines.size() ? static_cast<float>(y - double(lines.begin) * line_height) : 0;
     patch(window, root, style);
-    const auto numbers = std::to_string(text.line_count());
+    char num_buf[24];
+    const auto [num_end, num_ec] = std::to_chars(num_buf, num_buf + sizeof(num_buf), text.line_count());
+    const std::string_view numbers(num_buf, static_cast<size_t>(num_end - num_buf));
     const float gutter_width = std::min(viewport.w, gutter_padding + advance(numbers, FontToken::TabularNums));
     const float body_width = viewport.w - gutter_width;
     const auto columns = text_window(x, body_width, mono_advance);
@@ -437,7 +440,9 @@ void CodeEditor::Impl::render_line(EditorLine& row, size_t line, float gutter_wi
     gutter.paint.color = gutter_text;
     gutter.padding.left = std::min(gutter_padding / 2, gutter_width);
     patch(window, row.gutter, gutter);
-    window.set_text(row.gutter, std::to_string(line + 1));
+    char line_buf[24];
+    const auto [line_end, line_ec] = std::to_chars(line_buf, line_buf + sizeof(line_buf), line + 1);
+    window.set_text(row.gutter, std::string_view(line_buf, static_cast<size_t>(line_end - line_buf)));
 
     const auto start = text.line_start(line);
     const bool terminated = line + 1 < text.line_count();
@@ -474,48 +479,52 @@ void CodeEditor::Impl::render_line(EditorLine& row, size_t line, float gutter_wi
     show_caret = show_caret && caret >= first.byte && caret <= end_byte;
     caret = std::clamp(caret, first.byte, end_byte) - first.byte;
 
-    auto& stops = stops_scratch;
-    stops.clear();
-    stops.push_back(0);
-    stops.push_back(content.size());
-    stops.push_back(selected.begin);
-    stops.push_back(selected.end);
-    size_t last = 0;
-    for (auto& token : tokens) {
-        const auto range = token.bytes;
-        if (range.begin < last || range.begin >= range.end ||
-            !utf8_boundary(content, range.begin) || !utf8_boundary(content, range.end)) {
-            token.bytes = {};
-            continue;
-        }
-        last = range.end;
-        stops.push_back(range.begin);
-        stops.push_back(range.end);
-    }
-    std::sort(stops.begin(), stops.end());
-    stops.erase(std::unique(stops.begin(), stops.end()), stops.end());
-
+    // Zero-scratch O(k) linear-sweep interval merger (mirrors x/ui/workbench/editor_state.kova).
     auto& spans = spans_scratch;
     spans.clear();
-    size_t token = 0;
-    for (size_t i = 1; i < stops.size(); ++i) {
-        const auto begin = stops[i - 1];
-        const auto seg_end = stops[i];
-        if (seg_end <= begin) continue;
-        while (token < tokens.size() && tokens[token].bytes.end <= begin) ++token;
-        const uint32_t fg_color = token < tokens.size() && tokens[token].bytes.begin <= begin
-            ? tokens[token].color : editor_text;
-        const uint32_t bg_color = begin >= selected.begin && begin < selected.end
-            ? (show_preedit ? preedit_bg : selected_bg) : 0;
+    const size_t line_bytes = content.size();
+    size_t tok = 0;
+    size_t prev_token_end = 0;
+    size_t prev = 0;
+    while (prev < line_bytes) {
+        while (tok < tokens.size()) {
+            const auto range = tokens[tok].bytes;
+            if (range.begin < prev_token_end || range.begin >= range.end || range.end > line_bytes ||
+                !utf8_boundary(content, range.begin) || !utf8_boundary(content, range.end)) {
+                ++tok;
+            } else if (range.end <= prev) {
+                prev_token_end = range.end;
+                ++tok;
+            } else {
+                break;
+            }
+        }
+        size_t next = line_bytes;
+        if (selected.begin > prev && selected.begin < next) next = selected.begin;
+        if (selected.end > prev && selected.end < next) next = selected.end;
+        if (tok < tokens.size()) {
+            const auto active = tokens[tok].bytes;
+            if (active.begin > prev && active.begin < next) next = active.begin;
+            if (active.end > prev && active.end < next) next = active.end;
+        }
+        const uint32_t fg_color =
+            (tok < tokens.size() && tokens[tok].bytes.begin <= prev && tokens[tok].bytes.end >= next)
+                ? tokens[tok].color
+                : editor_text;
+        const uint32_t bg_color =
+            (prev >= selected.begin && prev < selected.end)
+                ? (show_preedit ? preedit_bg : selected_bg)
+                : 0;
         if (fg_color != editor_text || bg_color != 0) {
             spans.push_back(TextSpanRun{
-                static_cast<uint32_t>(begin),
-                static_cast<uint32_t>(seg_end),
+                static_cast<uint32_t>(prev),
+                static_cast<uint32_t>(next),
                 fg_color != editor_text ? fg_color : 0,
                 bg_color,
                 show_preedit && bg_color == preedit_bg ? 1u : 0u,
             });
         }
+        prev = next;
     }
 
     const double line_width = content.empty() ? 0.0
