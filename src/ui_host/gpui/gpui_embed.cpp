@@ -82,6 +82,7 @@ struct Node {
     Composite composite = identity;
     Paint paint{};
     float border_width = 0;
+    std::string name;
     std::string text;
     float font_size = 14;
     uint32_t font_token = 0;
@@ -146,7 +147,8 @@ struct Scene {
             insert(id, create.placement);
             nodes.emplace(id, Node{.parent = parent, .depth = depth, .generation = next_generation++,
                                    .primitive = static_cast<PrimitiveKind>(create.primitive),
-                                   .role = static_cast<Role>(create.role)});
+                                   .role = static_cast<Role>(create.role),
+                                   .name = std::string(batch.string(create.name))});
             break;
         }
         case RemoveNode:
@@ -199,6 +201,9 @@ PropertyUpdate prepare(const KovaMountOp& op, MountBatch batch) {
     case SetRepaintLayer:
         require(op.payload.repaint_layer <= 1, "invalid GPUI repaint layer flag");
         break;
+    case SetName:
+        update.text = batch.string(op.payload.name);
+        break;
     default:
         throw std::invalid_argument("unknown GPUI mount opcode");
     }
@@ -219,6 +224,9 @@ void apply_update(Node& node, PropertyUpdate&& update) noexcept {
         node.text.swap(update.text);
         node.font_size = op.payload.text.font_size;
         node.font_token = op.payload.text.font_token;
+        break;
+    case SetName:
+        node.name.swap(update.text);
         break;
     default:
         break;
@@ -354,20 +362,112 @@ void GpuiEmbedSurface::apply(MountBatch batch) {
         geometry |= opcode == KOVA_MOUNT_SET_COMPOSITE || opcode == KOVA_MOUNT_SET_BOUNDS;
     }
     if (structural) {
-        // A staged tree keeps placement validation atomic, including when a
-        // later operation references a node created earlier in the same batch.
-        Scene next = s.scene;
-        std::vector<NodeId> retired;
+        // O(delta) two-phase validation overlay: validates every structural and property
+        // operation against a sparse delta map before mutating s.scene in place, avoiding
+        // cloning the entire Scene map on incremental tree edits.
+        struct StagedNode {
+            NodeId parent = kNoNode;
+            uint32_t depth = 1;
+            std::vector<NodeId> children;
+        };
+        NodeId staged_root = s.scene.root;
+        std::unordered_map<NodeId, StagedNode> overlay;
+        std::unordered_set<NodeId> removed_ids;
+        overlay.reserve(batch.size());
+
+        const auto exists = [&](NodeId id) -> bool {
+            if (!id || removed_ids.contains(id)) return false;
+            return overlay.contains(id) || s.scene.nodes.contains(id);
+        };
+        const auto get_staged = [&](NodeId id) -> StagedNode& {
+            require(exists(id), "unknown GPUI node");
+            auto it = overlay.find(id);
+            if (it != overlay.end()) return it->second;
+            const auto& base = s.scene.nodes.at(id);
+            return overlay.emplace(id, StagedNode{base.parent, base.depth, base.children}).first->second;
+        };
+        const auto stage_insert = [&](NodeId id, KovaMountPlacement placement) {
+            if (!placement.parent) {
+                require(!staged_root && !placement.before, "invalid GPUI root insertion");
+                staged_root = id;
+                return;
+            }
+            auto& children = get_staged(placement.parent).children;
+            const auto before = std::ranges::find(children, placement.before);
+            require(!placement.before || before != children.end(), "unknown GPUI placement sibling");
+            children.insert(before, id);
+        };
+        const auto stage_remove = [&](NodeId id) {
+            const auto parent = get_staged(id).parent;
+            if (parent) std::erase(get_staged(parent).children, id);
+            else staged_root = kNoNode;
+            const auto mark_subtree = [&](const auto& self, NodeId cur) -> void {
+                std::vector<NodeId> kids;
+                if (auto it = overlay.find(cur); it != overlay.end()) {
+                    kids = std::move(it->second.children);
+                    overlay.erase(it);
+                } else {
+                    kids = s.scene.nodes.at(cur).children;
+                }
+                removed_ids.insert(cur);
+                for (NodeId c : kids) self(self, c);
+            };
+            mark_subtree(mark_subtree, id);
+        };
+
+        std::vector<PropertyUpdate> staged_props;
+        staged_props.reserve(batch.size());
         for (uint32_t i = 0; i < batch.size(); ++i) {
             const auto op = batch.op(i);
             if (is_topology(op.opcode)) {
-                next.topology(op, batch, retired);
+                const auto id = op.node_id;
+                using enum MountOpcode;
+                switch (static_cast<MountOpcode>(op.opcode)) {
+                case CreateNode: {
+                    const auto& create = op.payload.create;
+                    require(id && !exists(id), "duplicate or zero GPUI node ID");
+                    require(create.primitive <= static_cast<uint8_t>(PrimitiveKind::Overlay) &&
+                            valid_role(static_cast<Role>(create.role)), "invalid GPUI node kind");
+                    (void)batch.string(create.name);
+                    const auto parent = create.placement.parent;
+                    const auto depth = parent ? get_staged(parent).depth + 1 : 1;
+                    require(depth <= view_backend::kMaxViewDepth, "GPUI tree exceeds maximum depth");
+                    stage_insert(id, create.placement);
+                    removed_ids.erase(id);
+                    overlay.emplace(id, StagedNode{parent, depth, {}});
+                    break;
+                }
+                case RemoveNode:
+                    stage_remove(id);
+                    break;
+                case MoveNode: {
+                    const auto& placement = op.payload.move;
+                    require(placement.parent && placement.parent == get_staged(id).parent &&
+                            id != placement.before, "invalid GPUI move");
+                    std::erase(get_staged(placement.parent).children, id);
+                    stage_insert(id, placement);
+                    break;
+                }
+                default:
+                    throw std::invalid_argument("not a GPUI topology operation");
+                }
             } else {
-                auto& node = next.get(op.node_id);
-                apply_update(node, prepare(op, batch));
+                require(exists(op.node_id), "unknown GPUI node");
+                staged_props.push_back(prepare(op, batch));
             }
         }
-        std::swap(s.scene, next);
+
+        // Phase 2: All operations validated; apply in place to s.scene.
+        std::vector<NodeId> retired;
+        size_t prop_cursor = 0;
+        for (uint32_t i = 0; i < batch.size(); ++i) {
+            const auto op = batch.op(i);
+            if (is_topology(op.opcode)) {
+                s.scene.topology(op, batch, retired);
+            } else {
+                apply_update(s.scene.get(op.node_id), std::move(staged_props[prop_cursor++]));
+            }
+        }
         s.geometry_dirty = true;
         for (auto id : retired) s.retire(id);
     } else {
