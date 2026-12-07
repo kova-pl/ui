@@ -286,8 +286,7 @@ constexpr uint32_t editor_text = 0x172033ff, gutter_text = 0x526078ff;
 constexpr uint32_t selected_bg = 0xcfe3ffff, preedit_bg = 0xe9ddffff;
 
 struct EditorLine {
-    NodeId node, gutter, body, caret;
-    std::vector<NodeId> spans;
+    NodeId node, gutter, body, caret, content;
     std::optional<size_t> index;
     bool horizontal_window = false;
     WorkbenchRange columns;
@@ -356,6 +355,8 @@ struct CodeEditor::Impl {
     std::optional<Preedit> preedit;
     SyntaxHighlighter highlighter;
     std::vector<EditorLine> mounted;
+    std::vector<size_t> stops_scratch;
+    std::vector<TextSpanRun> spans_scratch;
 
     Impl(SimWindow& window, Viewport viewport, std::string_view text, float height)
         : window(window), viewport(viewport), text(text), line_height(height),
@@ -406,6 +407,7 @@ void CodeEditor::Impl::render() {
         row.gutter = mount(window, row.node, PrimitiveKind::Text, Role::Text, {});
         row.body = mount(window, row.node, PrimitiveKind::Scroll, Role::Group, {});
         row.caret = mount(window, row.body, PrimitiveKind::Overlay, Role::None, {});
+        row.content = mount(window, row.body, PrimitiveKind::Text, Role::Text, {});
         mounted.push_back(std::move(row));
     }
     const bool reordered = align_rows(mounted, previous, lines);
@@ -472,8 +474,12 @@ void CodeEditor::Impl::render_line(EditorLine& row, size_t line, float gutter_wi
     show_caret = show_caret && caret >= first.byte && caret <= end_byte;
     caret = std::clamp(caret, first.byte, end_byte) - first.byte;
 
-    std::vector<size_t> stops{0, content.size(), selected.begin, selected.end};
-    if (show_caret) stops.push_back(caret);
+    auto& stops = stops_scratch;
+    stops.clear();
+    stops.push_back(0);
+    stops.push_back(content.size());
+    stops.push_back(selected.begin);
+    stops.push_back(selected.end);
     size_t last = 0;
     for (auto& token : tokens) {
         const auto range = token.bytes;
@@ -489,31 +495,47 @@ void CodeEditor::Impl::render_line(EditorLine& row, size_t line, float gutter_wi
     std::sort(stops.begin(), stops.end());
     stops.erase(std::unique(stops.begin(), stops.end()), stops.end());
 
-    size_t span = 0, token = 0;
-    float position = 0, caret_x = 0;
+    auto& spans = spans_scratch;
+    spans.clear();
+    size_t token = 0;
     for (size_t i = 1; i < stops.size(); ++i) {
         const auto begin = stops[i - 1];
-        const auto part = std::string_view(content).substr(begin, stops[i] - begin);
-        const auto width = horizontal_window
-            ? double(text_columns(part)) * mono_advance
-            : advance(part, FontToken::Mono) + 0.001f;
-        auto style = box(static_cast<float>(width), line_height);
-        style.font_token = static_cast<uint32_t>(FontToken::Mono);
-        style.font_size = fitted_font(line_height);
+        const auto seg_end = stops[i];
+        if (seg_end <= begin) continue;
         while (token < tokens.size() && tokens[token].bytes.end <= begin) ++token;
-        style.paint.color = token < tokens.size() && tokens[token].bytes.begin <= begin ? tokens[token].color : editor_text;
-        style.paint.bg = begin >= selected.begin && begin < selected.end
+        const uint32_t fg_color = token < tokens.size() && tokens[token].bytes.begin <= begin
+            ? tokens[token].color : editor_text;
+        const uint32_t bg_color = begin >= selected.begin && begin < selected.end
             ? (show_preedit ? preedit_bg : selected_bg) : 0;
-        if (span == row.spans.size())
-            row.spans.push_back(mount(window, row.body, PrimitiveKind::Text, Role::Text, style));
-        patch(window, row.spans[span], style);
-        window.set_text(row.spans[span++], part);
-        position += style.width;
-        if (stops[i] == caret) caret_x = position;
+        if (fg_color != editor_text || bg_color != 0) {
+            spans.push_back(TextSpanRun{
+                static_cast<uint32_t>(begin),
+                static_cast<uint32_t>(seg_end),
+                fg_color != editor_text ? fg_color : 0,
+                bg_color,
+                show_preedit && bg_color == preedit_bg ? 1u : 0u,
+            });
+        }
     }
-    while (row.spans.size() > span) {
-        window.remove_node(row.spans.back());
-        row.spans.pop_back();
+
+    const double line_width = content.empty() ? 0.0
+        : (horizontal_window ? double(text_columns(content)) * mono_advance
+                             : double(advance(content, FontToken::Mono)) + 0.001);
+    auto content_style = box(static_cast<float>(line_width), line_height);
+    content_style.font_token = static_cast<uint32_t>(FontToken::Mono);
+    content_style.font_size = fitted_font(line_height);
+    content_style.paint.color = editor_text;
+    content_style.paint.bg = 0;
+    patch(window, row.content, content_style);
+    window.set_text(row.content, content);
+    window.set_text_spans(row.content, spans);
+
+    float caret_x = 0;
+    if (show_caret && caret > 0) {
+        const auto prefix = std::string_view(content).substr(0, caret);
+        caret_x = horizontal_window
+            ? static_cast<float>(double(text_columns(prefix)) * mono_advance)
+            : advance(prefix, FontToken::Mono);
     }
     auto caret_style = positioned({caret_x, 0, show_caret ? 1.0f : 0.0f, line_height});
     caret_style.paint.bg = editor_text;

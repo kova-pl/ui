@@ -186,6 +186,16 @@ struct Hitbox {
     uint32_t z_index = 0; // Paint order within the parent. Overlays follow in-flow siblings.
 };
 
+struct TextSpanRun {
+    uint32_t byte_begin = 0;
+    uint32_t byte_end = 0;
+    uint32_t color = 0; // 0 = inherit node paint.color
+    uint32_t bg = 0;    // 0 = transparent / inherit node paint.bg
+    uint32_t flags = 0; // reserved style/preedit flags
+
+    bool operator==(const TextSpanRun&) const noexcept = default;
+};
+
 struct RetainedNode {
     PrimitiveKind primitive = PrimitiveKind::View;
     Style style;
@@ -240,6 +250,10 @@ public:
     void sync_scroll_offset(NodeId id, ScrollAxis axis, float offset);
     void set_text(NodeId id, std::string_view text);
     void set_text_prehashed(NodeId id, std::string_view text, TextFingerprint content);
+    // Attach inline styled text spans to a Text node without spawning child nodes.
+    // Spans are stored in ColdNodePayload so plain Text nodes incur zero hot-path overhead.
+    void set_text_spans(NodeId id, std::span<const TextSpanRun> spans);
+    [[nodiscard]] std::span<const TextSpanRun> node_text_spans(NodeId id) const;
     // Canvas commands are retained independently of layout and mount ABI.
     void set_canvas_tape(NodeId id, CanvasTape tape);
     // The view remains valid until the tape is replaced or the node is removed.
@@ -297,10 +311,11 @@ private:
         std::string role_description;
         std::vector<std::byte> canvas_bytes;
         std::unique_ptr<ShaderView> shader;
+        std::vector<TextSpanRun> text_spans;
 
         [[nodiscard]] bool empty() const noexcept {
             return !owned_style && name.empty() && role_description.empty() &&
-                   canvas_bytes.empty() && !shader;
+                   canvas_bytes.empty() && !shader && text_spans.empty();
         }
     };
 
