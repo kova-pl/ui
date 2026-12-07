@@ -66,6 +66,7 @@ public:
     [[nodiscard]] NodeId body() const noexcept;
     [[nodiscard]] WorkbenchRange visible_rows() const noexcept;
     [[nodiscard]] WorkbenchRange visible_columns() const noexcept;
+    [[nodiscard]] size_t mounted_row_count() const noexcept;
     [[nodiscard]] std::optional<TableSort> sort_order() const noexcept;
 
 private:

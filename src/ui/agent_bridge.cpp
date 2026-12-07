@@ -13,7 +13,9 @@
 #include <cmath>
 #include <condition_variable>
 #include <thread>
+#include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <ranges>
 #include <stdexcept>
 
@@ -85,6 +87,72 @@ std::string item_value_json(const AgentItem& item) {
     }, item.value);
 }
 
+bool is_pure_ascii(std::string_view s) noexcept {
+    size_t i = 0;
+    const size_t n = s.size();
+    const auto* ptr = reinterpret_cast<const unsigned char*>(s.data());
+    for (; i + 8 <= n; i += 8) {
+        uint64_t word = 0;
+        std::memcpy(&word, ptr + i, 8);
+        if (word & 0x8080808080808080ull) return false;
+    }
+    for (; i < n; ++i) {
+        if (ptr[i] & 0x80u) return false;
+    }
+    return true;
+}
+
+constexpr char ascii_lower(unsigned char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
+}
+
+constexpr bool is_ascii_alpha(unsigned char c) noexcept {
+    const unsigned char lower = static_cast<unsigned char>(c | 0x20u);
+    return lower >= 'a' && lower <= 'z';
+}
+
+constexpr bool is_ascii_digit(unsigned char c) noexcept {
+    return c >= '0' && c <= '9';
+}
+
+constexpr bool is_ascii_newline(unsigned char c) noexcept {
+    return c >= '\n' && c <= '\r';
+}
+
+constexpr bool is_ascii_mid_letter_q(unsigned char c) noexcept {
+    return c == ':' || c == '.' || c == '\'';
+}
+
+constexpr bool is_ascii_mid_num_q(unsigned char c) noexcept {
+    return c == ',' || c == ';' || c == '.' || c == '\'';
+}
+
+// Exact UAX #29 Root-locale word boundary predicate for pure ASCII strings (0x00..0x7F).
+bool is_ascii_word_boundary(std::string_view s, size_t pos) noexcept {
+    if (pos == 0 || pos >= s.size()) return true; // WB1, WB2
+    const auto l = static_cast<unsigned char>(s[pos - 1]);
+    const auto r = static_cast<unsigned char>(s[pos]);
+    if (l == '\r' && r == '\n') return false; // WB3
+    if (is_ascii_newline(l) || is_ascii_newline(r)) return true; // WB3a, WB3b
+    if (l == ' ' && r == ' ') return false; // WB3d
+    const bool l_alpha = is_ascii_alpha(l), r_alpha = is_ascii_alpha(r);
+    if (l_alpha && r_alpha) return false; // WB5
+    if (l_alpha && is_ascii_mid_letter_q(r) && pos + 1 < s.size() &&
+        is_ascii_alpha(static_cast<unsigned char>(s[pos + 1]))) return false; // WB6
+    if (pos >= 2 && is_ascii_alpha(static_cast<unsigned char>(s[pos - 2])) &&
+        is_ascii_mid_letter_q(l) && r_alpha) return false; // WB7
+    const bool l_digit = is_ascii_digit(l), r_digit = is_ascii_digit(r);
+    if (l_digit && r_digit) return false; // WB8
+    if ((l_alpha && r_digit) || (l_digit && r_alpha)) return false; // WB9, WB10
+    if (pos >= 2 && is_ascii_digit(static_cast<unsigned char>(s[pos - 2])) &&
+        is_ascii_mid_num_q(l) && r_digit) return false; // WB11
+    if (l_digit && is_ascii_mid_num_q(r) && pos + 1 < s.size() &&
+        is_ascii_digit(static_cast<unsigned char>(s[pos + 1]))) return false; // WB12
+    if ((l_alpha || l_digit || l == '_') && r == '_') return false; // WB13a
+    if (l == '_' && (r_alpha || r_digit)) return false; // WB13b
+    return true; // WB999
+}
+
 icu::UnicodeString fold(std::string_view text) {
     UErrorCode status = U_ZERO_ERROR;
     const auto* normalizer = icu::Normalizer2::getNFDInstance(status);
@@ -104,17 +172,67 @@ icu::UnicodeString fold(std::string_view text) {
     return result;
 }
 
+bool fold_equals(std::string_view a, std::string_view b) {
+    if (is_pure_ascii(a) && is_pure_ascii(b)) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (ascii_lower(static_cast<unsigned char>(a[i])) !=
+                ascii_lower(static_cast<unsigned char>(b[i]))) return false;
+        }
+        return true;
+    }
+    return fold_equals(a, b);
+}
+
 class WordMatch {
 public:
-    explicit WordMatch(std::string_view text) : needle_(fold(text)) {
-        if (needle_.isEmpty()) return;
-        UErrorCode status = U_ZERO_ERROR;
-        boundaries_.reset(icu::BreakIterator::createWordInstance(icu::Locale::getRoot(), status));
-        if (U_FAILURE(status)) throw std::runtime_error("Unicode word boundaries unavailable");
+    explicit WordMatch(std::string_view text) {
+        if (text.empty()) {
+            empty_ = true;
+            return;
+        }
+        if (is_pure_ascii(text)) {
+            ascii_needle_.resize(text.size());
+            for (size_t i = 0; i < text.size(); ++i) {
+                ascii_needle_[i] = ascii_lower(static_cast<unsigned char>(text[i]));
+            }
+            has_ascii_needle_ = true;
+            return;
+        }
+        needle_ = fold(text);
+        icu_ready_ = true;
+        if (needle_.isEmpty()) {
+            empty_ = true;
+            return;
+        }
+        init_boundaries();
+        bool folded_ascii = true;
+        for (int32_t i = 0; i < needle_.length(); ++i) {
+            if (needle_.charAt(i) >= 0x80) {
+                folded_ascii = false;
+                break;
+            }
+        }
+        if (folded_ascii) {
+            ascii_needle_.resize(static_cast<size_t>(needle_.length()));
+            for (int32_t i = 0; i < needle_.length(); ++i) {
+                ascii_needle_[static_cast<size_t>(i)] = static_cast<char>(needle_.charAt(i));
+            }
+            has_ascii_needle_ = true;
+        }
     }
 
     bool in(std::string_view text) const {
-        if (!boundaries_ || text.empty()) return false;
+        if (empty_ || text.empty()) return false;
+        if (is_pure_ascii(text)) {
+            if (!has_ascii_needle_) return false;
+            return match_ascii(text);
+        }
+        if (!icu_ready_) {
+            needle_ = icu::UnicodeString::fromUTF8(ascii_needle_);
+            init_boundaries();
+            icu_ready_ = true;
+        }
         const auto haystack = fold(text);
         boundaries_->setText(haystack);
         for (int32_t at = haystack.indexOf(needle_); at >= 0; at = haystack.indexOf(needle_, at + 1)) {
@@ -124,8 +242,40 @@ public:
     }
 
 private:
-    icu::UnicodeString needle_;
-    std::unique_ptr<icu::BreakIterator> boundaries_;
+    void init_boundaries() const {
+        UErrorCode status = U_ZERO_ERROR;
+        boundaries_.reset(icu::BreakIterator::createWordInstance(icu::Locale::getRoot(), status));
+        if (U_FAILURE(status)) throw std::runtime_error("Unicode word boundaries unavailable");
+    }
+
+    bool match_ascii(std::string_view haystack) const noexcept {
+        const size_t m = ascii_needle_.size();
+        if (haystack.size() < m) return false;
+        const char first = ascii_needle_[0];
+        const size_t limit = haystack.size() - m;
+        const auto* h_ptr = reinterpret_cast<const unsigned char*>(haystack.data());
+        for (size_t pos = 0; pos <= limit; ++pos) {
+            if (ascii_lower(h_ptr[pos]) != first) continue;
+            bool eq = true;
+            for (size_t k = 1; k < m; ++k) {
+                if (ascii_lower(h_ptr[pos + k]) != ascii_needle_[k]) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq && is_ascii_word_boundary(haystack, pos) && is_ascii_word_boundary(haystack, pos + m)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool empty_ = false;
+    bool has_ascii_needle_ = false;
+    mutable bool icu_ready_ = false;
+    std::string ascii_needle_;
+    mutable icu::UnicodeString needle_;
+    mutable std::unique_ptr<icu::BreakIterator> boundaries_;
 };
 
 std::string ref(AgentHandle handle) { return "c" + std::to_string(handle.generation); }
@@ -223,7 +373,7 @@ std::vector<std::string_view> address_parts(std::string_view text) {
 }
 
 bool kind_is(const Node& node, std::string_view kind) {
-    return fold(node.descriptor().component_kind) == fold(kind);
+    return fold_equals(node.descriptor().component_kind, kind);
 }
 
 bool supports(const Node& node, std::string_view action) {
@@ -266,6 +416,7 @@ bool object_shape(const Json& json, std::initializer_list<std::string_view> keys
 
 bool utf8(std::string_view text) {
     if (text.size() > INT32_MAX) return false;
+    if (is_pure_ascii(text)) return true;
     for (int32_t offset = 0, end = int32_t(text.size()); offset < end;) {
         UChar32 codepoint;
         U8_NEXT(text.data(), offset, end, codepoint);
@@ -627,9 +778,29 @@ struct AgentBridge::Impl {
         std::unique_lock<std::recursive_mutex> lock;
         uint64_t id = 0;
     };
+    struct PeerKey {
+        std::optional<AgentHandle> parent;
+        uint32_t template_id;
+        uint32_t structural_slot_id;
+        std::string key;
+        bool operator==(const PeerKey&) const = default;
+    };
+    struct PeerKeyHash {
+        size_t operator()(const PeerKey& k) const noexcept {
+            uint64_t h = 14695981039346656037ull;
+            const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+            mix(k.parent ? k.parent->generation : 0ull);
+            mix(k.parent ? k.parent->idx + 1ull : 0ull);
+            mix(k.template_id);
+            mix(k.structural_slot_id);
+            mix(std::hash<std::string_view>{}(k.key));
+            return static_cast<size_t>(h);
+        }
+    };
     std::vector<NodePtr> slots;
     std::vector<uint32_t> free_slots;
     std::map<uint64_t, NodePtr> view;
+    std::unordered_map<PeerKey, NodePtr, PeerKeyHash> peer_index;
     uint64_t next_generation;
     std::vector<Change> journal;
     std::map<Field, uint64_t> revisions;
@@ -746,14 +917,13 @@ struct AgentBridge::Impl {
     std::string row(const Node& node) const {
         const auto slot = node.descriptor().row_text_slot;
         if (!slot || node.policy.mask) return {};
-        for (const auto& [generation, peer] : view) {
-            if (peer->descriptor().template_id != node.descriptor().template_id ||
-                peer->descriptor().structural_slot_id != *slot ||
-                peer->binding.key != node.binding.key || peer->binding.parent != node.binding.parent ||
-                peer->policy.mask || peer->policy.hidden || !agent_value_is_public(peer->schema)) continue;
-            const auto value = peer->read().value;
-            if (value && value->codec_id == CodecId::GermanString24) return value->text;
-        }
+        const auto found = peer_index.find(
+            {node.binding.parent, node.descriptor().template_id, *slot, node.binding.key});
+        if (found == peer_index.end()) return {};
+        const auto& peer = *found->second;
+        if (peer.policy.mask || peer.policy.hidden || !agent_value_is_public(peer.schema)) return {};
+        const auto value = peer.read().value;
+        if (value && value->codec_id == CodecId::GermanString24) return value->text;
         return {};
     }
 
@@ -1429,7 +1599,7 @@ struct AgentBridge::Impl {
                 const auto* schema = descriptor(item.template_id, item.structural_slot_id);
                 if (!schema || !agent_value_is_public(*schema)) continue;
                 const auto& d = schema->descriptor;
-                if (!request.kind.empty() && fold(request.kind) != fold(d.component_kind)) continue;
+                if (!request.kind.empty() && !fold_equals(request.kind, d.component_kind)) continue;
                 result.entries.push_back({{}, object_json({{"component", json_quote(d.component_kind)},
                     {"label", json_quote(item.label)}, {"off_page", "true"}}), {}});
             }
@@ -1480,10 +1650,9 @@ AgentHandle AgentBridge::mount(AgentMount mount) {
     if (!schema) throw std::invalid_argument("unknown agent descriptor");
     const auto parent = mount.parent ? impl_->live(*mount.parent) : nullptr;
     if (mount.parent && !parent) throw std::invalid_argument("stale agent parent");
-    if (std::ranges::any_of(impl_->view, [&](const auto& pair) {
-            const auto& node = *pair.second;
-            return &node.schema == &*schema && node.binding.key == mount.key && node.binding.parent == mount.parent;
-        })) throw std::invalid_argument("duplicate agent mount key");
+    Impl::PeerKey peer_key{mount.parent, schema->descriptor.template_id,
+                           schema->descriptor.structural_slot_id, mount.key};
+    if (impl_->peer_index.contains(peer_key)) throw std::invalid_argument("duplicate agent mount key");
     if (impl_->next_generation == 0 ||
         (impl_->free_slots.empty() && impl_->slots.size() >= kNoIndex)) {
         throw std::overflow_error("agent handle space exhausted");
@@ -1510,6 +1679,7 @@ AgentHandle AgentBridge::mount(AgentMount mount) {
         impl_->slots[index] = node;
     }
     impl_->view.emplace(handle.generation, node);
+    impl_->peer_index.emplace(std::move(peer_key), node);
     return handle;
 }
 
@@ -1521,7 +1691,10 @@ bool AgentBridge::unmount(AgentHandle handle) {
     for (const auto& [generation, candidate] : impl_->view)
         if (impl_->within(*candidate, node)) retired.push_back(candidate->handle);
     for (const auto old : retired) {
-        for (const auto& [action, registration] : impl_->slots[old.idx]->commands)
+        const auto& dead = *impl_->slots[old.idx];
+        impl_->peer_index.erase({dead.binding.parent, dead.descriptor().template_id,
+                                 dead.descriptor().structural_slot_id, dead.binding.key});
+        for (const auto& [action, registration] : dead.commands)
             impl_->command_registry.remove(registration);
         impl_->view.erase(old.generation);
         impl_->slots[old.idx].reset();
@@ -1561,20 +1734,24 @@ CommandRegistry& AgentBridge::command_registry() noexcept { return impl_->comman
 std::string AgentBridge::commands(std::string_view text) {
     const Impl::Turn turn(*impl_);
     if (!utf8(text)) return object_json({{"code", json_quote("invalid_structure")}});
-    struct Target { const Node& node; const std::string& action; };
-    std::map<CommandRegistration, Target> targets;
+    struct Target { CommandRegistration reg; const Node* node; const std::string* action; };
+    std::vector<Target> targets;
     for (const auto& [generation, node] : impl_->view) {
         if (!node->policy.hidden && !node->policy.mask && !node->policy.denied && !node->commands.empty() &&
             node->binding.dispatch && impl_->include(*node, node->read())) {
             for (const auto& [action, registration] : node->commands)
-                targets.emplace(registration, Target{*node, action});
+                targets.push_back({registration, node.get(), &action});
         }
     }
+    std::sort(targets.begin(), targets.end(), [](const Target& a, const Target& b) { return a.reg < b.reg; });
     std::vector<std::string> entries;
     for (const auto& command : impl_->command_registry.search(text)) {
-        const auto target = targets.find(command.registration);
-        if (target == targets.end() || (command.state.policy != Allow && command.state.policy != Confirm)) continue;
-        const auto& [node, action] = target->second;
+        const auto target = std::lower_bound(targets.begin(), targets.end(), command.registration,
+            [](const Target& t, CommandRegistration r) { return t.reg < r; });
+        if (target == targets.end() || target->reg != command.registration ||
+            (command.state.policy != Allow && command.state.policy != Confirm)) continue;
+        const auto& node = *target->node;
+        const auto& action = *target->action;
         const bool confirm = command.state.policy == Confirm || !node.policy.prompt.empty() || impl_->host.require_approval;
         entries.push_back(object_json({{"id", json_quote(command.id)}, {"label", json_quote(command.label)},
             {"shortcut", json_quote(command.shortcut)}, {"ref", json_quote(ref(node.handle))},
