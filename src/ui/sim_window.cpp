@@ -1896,28 +1896,7 @@ bool SimWindow::focus_input(NodeId id) {
 }
 
 NodeId SimWindow::hit_test(float x, float y) const {
-    const auto hit = [&](const auto& self, NodeId id) -> NodeId {
-        if (id == kNoNode) return kNoNode;
-        const auto& node = state_->layout.get(id);
-        if (node.inactive || node.composite.opacity <= 0) return kNoNode;
-        const auto& box = node.hitbox_rect;
-        const bool inside = x >= box.x && y >= box.y && x < box.x + box.w && y < box.y + box.h;
-        if (!inside && (node.primitive == PrimitiveKind::Scroll || node.primitive == PrimitiveKind::VirtualList))
-            return kNoNode;
-        NodeId top = kNoNode;
-        uint32_t rank = 0;
-        for (NodeId child = node.first_child; child != kNoNode; child = state_->layout.get(child).next_sibling) {
-            const auto child_rank = state_->layout.get(child).hitbox_z;
-            if (top != kNoNode && child_rank < rank) continue;
-            if (const auto target = self(self, child); target != kNoNode) {
-                top = target;
-                rank = child_rank;
-            }
-        }
-        if (top != kNoNode) return top;
-        return inside ? id : kNoNode;
-    };
-    return hit(hit, layout().root());
+    return state_->layout.hit_test(x, y);
 }
 
 void SimWindow::set_cursor(NodeId id, CursorStyle style) {

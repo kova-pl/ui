@@ -2866,6 +2866,171 @@ void test_release_gate() {
 #endif
 }
 
+NodeId reference_hit_test(const LayoutPipeline& layout, NodeId id, float x, float y) {
+    if (id == kNoNode || !layout.contains(id)) return kNoNode;
+    const auto& node = layout.node(id);
+    if (node.inactive || node.style.composite.opacity <= 0.0f) return kNoNode;
+    const auto& box = node.hitbox.rect;
+    const bool inside = x >= box.x && y >= box.y && x < box.x + box.w && y < box.y + box.h;
+    if (!inside && (node.primitive == PrimitiveKind::Scroll || node.primitive == PrimitiveKind::VirtualList))
+        return kNoNode;
+    NodeId top = kNoNode;
+    uint32_t rank = 0;
+    for (NodeId child = node.first_child; child != kNoNode; child = layout.node(child).next_sibling) {
+        const auto child_rank = layout.node(child).hitbox.z_index;
+        if (top != kNoNode && child_rank < rank) continue;
+        if (const auto target = reference_hit_test(layout, child, x, y); target != kNoNode) {
+            top = target;
+            rank = child_rank;
+        }
+    }
+    if (top != kNoNode) return top;
+    return inside ? id : kNoNode;
+}
+
+void test_spatial_hit_grid_parity_and_throughput() {
+    SimWindow sim({1600, 1000});
+    NodeSpec root_spec = box(1600, 1000);
+    root_spec.style.direction = Direction::Column;
+    const NodeId root = sim.create_node(kNoNode, root_spec);
+
+    Style row_style;
+    row_style.width = 1600;
+    row_style.height = 36;
+    row_style.direction = Direction::Row;
+    const auto row_arch = StyleArchetype::create(row_style);
+
+    Style panel_style;
+    panel_style.width = 40;
+    panel_style.height = 36;
+    panel_style.direction = Direction::Column;
+    const auto panel_arch = StyleArchetype::create(panel_style);
+
+    Style leaf_style;
+    leaf_style.width = 38;
+    leaf_style.height = 4;
+    const auto leaf_arch = StyleArchetype::create(leaf_style);
+
+    std::vector<NodeId> panels;
+    for (int r = 0; r < 24; ++r) {
+        NodeSpec rspec;
+        rspec.style_archetype = row_arch;
+        const NodeId row = sim.create_node(root, std::move(rspec));
+        for (int c = 0; c < 40; ++c) {
+            NodeSpec pspec;
+            pspec.style_archetype = panel_arch;
+            if ((r + c) % 17 == 0) {
+                pspec.style = panel_style;
+                pspec.style.order = (c % 3) - 1;
+            }
+            const NodeId panel = sim.create_node(row, std::move(pspec));
+            panels.push_back(panel);
+            for (int k = 0; k < 9; ++k) {
+                NodeSpec lspec;
+                lspec.primitive = PrimitiveKind::Text;
+                lspec.text = "cell";
+                lspec.style_archetype = leaf_arch;
+                (void)sim.create_node(panel, std::move(lspec));
+            }
+        }
+    }
+
+    // Add a clipped Scroll container with scrolled children, an Overlay placed before flow siblings,
+    // an inactive subtree, and a zero-opacity subtree.
+    NodeSpec scroll_spec = box(320, 80);
+    scroll_spec.primitive = PrimitiveKind::Scroll;
+    const NodeId scroll = sim.create_node(root, scroll_spec);
+    NodeSpec overlay_before_flow = box(90, 40);
+    overlay_before_flow.primitive = PrimitiveKind::Overlay;
+    overlay_before_flow.style.overlay_x = 12;
+    overlay_before_flow.style.overlay_y = 8;
+    const NodeId scroll_overlay = sim.create_node(scroll, overlay_before_flow);
+    for (int i = 0; i < 8; ++i) {
+        (void)sim.create_node(scroll, box(300, 28));
+    }
+    NodeSpec root_overlay_spec = box(180, 120);
+    root_overlay_spec.primitive = PrimitiveKind::Overlay;
+    root_overlay_spec.style.overlay_x = 420;
+    root_overlay_spec.style.overlay_y = 260;
+    const NodeId modal_overlay = sim.create_node(root, root_overlay_spec);
+
+    (void)sim.commit();
+    sim.scroll_node(scroll, 0, 35);
+    sim.set_subtree_inactive(panels[5], true);
+    auto hidden_style = sim.layout().node(panels[9]).style;
+    hidden_style.composite.opacity = 0.0f;
+    sim.set_style(panels[9], hidden_style);
+    (void)sim.commit();
+
+    check(sim.hit_test(450, 300) == modal_overlay, "overlay must win over underlying flow panels");
+    check(sim.hit_test(20, 24 * 36 + 10) == scroll_overlay, "overlay inside scroll must win over scrolled flow");
+
+    // Verify 100% parity across 2,000 pseudo-random points (including negative, boundary, and out-of-bounds).
+    uint64_t rng = 0x9e3779b97f4a7c15ull;
+    const auto next_u32 = [&]() {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return static_cast<uint32_t>((rng * 0x2545f4914f6cdd1dull) >> 32);
+    };
+    std::vector<std::pair<float, float>> queries;
+    queries.reserve(2048);
+    for (int i = 0; i < 2048; ++i) {
+        const float qx = (static_cast<float>(next_u32() % 18000) / 10.0f) - 100.0f;
+        const float qy = (static_cast<float>(next_u32() % 12000) / 10.0f) - 100.0f;
+        queries.emplace_back(qx, qy);
+        const NodeId expected = reference_hit_test(sim.layout(), root, qx, qy);
+        const NodeId actual = sim.hit_test(qx, qy);
+        check(actual == expected, "spatial hit grid diverged from reference tree traversal");
+    }
+
+    // Paint-only commits must keep warm hit_test at zero heap allocations.
+    sim.set_style(panels[0], [&] {
+        auto s = sim.layout().node(panels[0]).style;
+        s.paint.bg = 0x336699ff;
+        return s;
+    }());
+    (void)sim.commit();
+    observed_allocations = 0;
+    count_allocations = true;
+    NodeId sink = 0;
+    for (int i = 0; i < 256; ++i) {
+        sink ^= sim.hit_test(queries[static_cast<size_t>(i)].first, queries[static_cast<size_t>(i)].second);
+    }
+    count_allocations = false;
+    check(observed_allocations == 0 && sink != UINT32_MAX, "warm spatial hit_test must not allocate on the heap");
+
+    // Uncommitted deactivation must immediately reflect in hit_test via tree fallback.
+    const NodeId before_deactivate = sim.hit_test(450, 300);
+    check(before_deactivate == modal_overlay);
+    sim.set_subtree_inactive(modal_overlay, true);
+    check(sim.hit_test(450, 300) != modal_overlay, "uncommitted set_subtree_inactive must take effect immediately");
+    (void)sim.commit();
+    check(sim.hit_test(450, 300) == reference_hit_test(sim.layout(), root, 450, 300));
+
+    // Measure Release throughput: spatial grid vs reference tree walk over 4,096 queries.
+    for (const auto& [qx, qy] : queries) (void)sim.layout().node(root);
+    (void)reference_hit_test(sim.layout(), root, 100, 100);
+    const auto tr0 = std::chrono::steady_clock::now();
+    uint64_t acc_ref = 0;
+    for (int rep = 0; rep < 2; ++rep) {
+        for (const auto& [qx, qy] : queries) acc_ref += reference_hit_test(sim.layout(), root, qx, qy);
+    }
+    const auto tr1 = std::chrono::steady_clock::now();
+    (void)sim.hit_test(100, 100);
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t acc_grid = 0;
+    for (int rep = 0; rep < 2; ++rep) {
+        for (const auto& [qx, qy] : queries) acc_grid += sim.hit_test(qx, qy);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    check(acc_grid == acc_ref);
+    const double ref_ns = std::chrono::duration<double, std::nano>(tr1 - tr0).count() / (queries.size() * 2.0);
+    const double grid_ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / (queries.size() * 2.0);
+    std::cout << std::fixed << std::setprecision(2)
+              << "10k-node hit_test: tree " << ref_ns << " ns/query -> spatial_grid " << grid_ns << " ns/query\n";
+}
+
 void test_hot_cold_split_and_style_archetype_cow() {
     check(LayoutPipeline::hot_node_size() <= 352, "hot node struct must remain compact");
 
@@ -3012,6 +3177,7 @@ int main(int argc, char** argv) {
     test_view_hir_and_trace();
     test_signal_retries_failed_each_plan();
     test_hot_cold_split_and_style_archetype_cow();
+    test_spatial_hit_grid_parity_and_throughput();
     test_release_gate();
     if (result_path) write_case_results(*result_path);
 }

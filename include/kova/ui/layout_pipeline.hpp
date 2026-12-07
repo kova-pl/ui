@@ -266,6 +266,7 @@ public:
     [[nodiscard]] bool has_layout_overflow() const noexcept { return overflow_count_ != 0; }
     [[nodiscard]] bool has_overlapping_hitboxes() const noexcept { return overlap_count_ != 0; }
     [[nodiscard]] NodeId root() const noexcept { return root_; }
+    [[nodiscard]] NodeId hit_test(float x, float y) const;
     [[nodiscard]] const RetainedNode& node(NodeId id) const;
     [[nodiscard]] bool contains(NodeId id) const;
     [[nodiscard]] const ShapedTextCache& text_cache() const noexcept { return text_cache_; }
@@ -572,6 +573,36 @@ private:
     void prepaint(NodeId id, const Composite& parent, Rect clip, bool parent_visible, bool parent_inactive);
     void check_overlap(NodeId id);
     bool covered(NodeId id, uint8_t flags) const;
+    [[nodiscard]] NodeId hit_test_tree(NodeId id, float x, float y) const noexcept;
+    void rebuild_hit_grid() const;
+
+    struct SpatialHitGrid {
+        static constexpr int kDim = 32;
+        static constexpr size_t kCellCount = static_cast<size_t>(kDim * kDim);
+        struct Entry {
+            NodeId id;
+            float min_x, min_y, max_x, max_y;
+        };
+        struct CellSpan {
+            uint8_t gx0, gx1, gy0, gy1;
+        };
+        struct OrderedChild {
+            uint32_t z;
+            uint32_t index;
+            NodeId id;
+        };
+        bool valid = false;
+        float inv_cell_w = 0;
+        float inv_cell_h = 0;
+        float max_x = -1;
+        float max_y = -1;
+        std::array<uint32_t, kCellCount + 1> cell_offsets{};
+        std::array<uint32_t, kCellCount> cell_cursors{};
+        std::vector<Entry> entries;
+        std::vector<CellSpan> spans;
+        std::vector<uint32_t> cell_items;
+        std::vector<OrderedChild> child_scratch;
+    };
 
     class FrameMemory final : public std::pmr::memory_resource {
     public:
@@ -595,6 +626,7 @@ private:
     std::vector<StyleArchetypePtr> archetypes_;
     std::unordered_map<const StyleArchetype*, const Style*> archetype_index_;
     CommitTextMru commit_mru_;
+    mutable SpatialHitGrid hit_grid_;
     size_t reserved_nodes_ = 0, reserved_strings_ = 0, reserved_tree_changes_ = 0;
     FrameMemory frame_memory_;
     std::array<std::pmr::vector<NodeId>, 4> dirty_;

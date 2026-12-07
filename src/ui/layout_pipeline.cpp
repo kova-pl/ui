@@ -2724,6 +2724,7 @@ Viewport LayoutPipeline::layout_grid(NodeId id, Rect inner, bool arrange,
 }
 
 void LayoutPipeline::schedule_prepaint(NodeId id) {
+    hit_grid_.valid = false;
     auto& n = get(id);
     if (n.prepaint_frame != frame_ + 1) {
         n.prepaint_frame = frame_ + 1;
@@ -2824,6 +2825,9 @@ void LayoutPipeline::check_overlap(NodeId id) {
 MountBatch LayoutPipeline::commit() {
     const bool geometry_may_change = !prepaint_.empty() || !dirty_[static_cast<size_t>(DIRTY_TREE)].empty() ||
                                      !dirty_[static_cast<size_t>(DIRTY_LAYOUT)].empty();
+    if (geometry_may_change || !tree_changes_.empty() || !dirty_[static_cast<size_t>(DIRTY_COMPOSITE)].empty()) {
+        hit_grid_.valid = false;
+    }
     // Allocate before emitting ops invalidates the last batch and consumes dirty flags.
     auto accessibility = accessibility_->prepare_snapshot(geometry_may_change);
     const size_t allocations = frame_memory_.allocations;
@@ -2940,6 +2944,187 @@ ShapedText LayoutPipeline::measure_text(std::string_view text, FontToken font, f
 
 bool LayoutPipeline::visited_in_last_layout(NodeId id) const {
     return trace_frame_ != 0 && contains(id) && get(id).layout_frame == trace_frame_;
+}
+
+NodeId LayoutPipeline::hit_test_tree(NodeId id, float x, float y) const noexcept {
+    if (id == kNoNode) return kNoNode;
+    const auto* ptr = nodes_.find_ptr(id);
+    if (!ptr || ptr->removed) return kNoNode;
+    const auto& node = *ptr;
+    if (node.inactive || node.composite.opacity <= 0.0f) return kNoNode;
+    const auto& box = node.hitbox_rect;
+    const bool inside = x >= box.x && y >= box.y && x < box.x + box.w && y < box.y + box.h;
+    if (!inside && scrolls(node.primitive)) return kNoNode;
+    NodeId top = kNoNode;
+    uint32_t rank = 0;
+    for (NodeId child = node.first_child; child != kNoNode; child = get(child).next_sibling) {
+        const auto child_rank = get(child).hitbox_z;
+        if (top != kNoNode && child_rank < rank) continue;
+        if (const auto target = hit_test_tree(child, x, y); target != kNoNode) {
+            top = target;
+            rank = child_rank;
+        }
+    }
+    if (top != kNoNode) return top;
+    return inside ? id : kNoNode;
+}
+
+void LayoutPipeline::rebuild_hit_grid() const {
+    hit_grid_.entries.clear();
+    hit_grid_.spans.clear();
+    hit_grid_.cell_items.clear();
+    hit_grid_.child_scratch.clear();
+    hit_grid_.cell_offsets.fill(0);
+    hit_grid_.inv_cell_w = 0;
+    hit_grid_.inv_cell_h = 0;
+    hit_grid_.max_x = -1.0f;
+    hit_grid_.max_y = -1.0f;
+    if (root_ == kNoNode || viewport_.w <= 0.0f || viewport_.h <= 0.0f) {
+        hit_grid_.valid = true;
+        return;
+    }
+    const float inv_w = static_cast<float>(SpatialHitGrid::kDim) / viewport_.w;
+    const float inv_h = static_cast<float>(SpatialHitGrid::kDim) / viewport_.h;
+    if (!std::isfinite(inv_w) || !std::isfinite(inv_h) || inv_w <= 0.0f || inv_h <= 0.0f) {
+        hit_grid_.valid = true;
+        return;
+    }
+    hit_grid_.inv_cell_w = inv_w;
+    hit_grid_.inv_cell_h = inv_h;
+    if (hit_grid_.entries.capacity() < nodes_.size()) {
+        hit_grid_.entries.reserve(nodes_.size());
+        hit_grid_.spans.reserve(nodes_.size());
+    }
+
+    const auto collect = [&](const auto& self, NodeId id,
+                             float s_min_x, float s_min_y, float s_max_x, float s_max_y) -> void {
+        if (id == kNoNode) return;
+        const auto* ptr = nodes_.find_ptr(id);
+        if (!ptr || ptr->removed) return;
+        const auto& n = *ptr;
+        if (n.inactive || n.composite.opacity <= 0.0f) return;
+        const auto& box = n.hitbox_rect;
+        const float min_x = std::max(box.x, s_min_x);
+        const float min_y = std::max(box.y, s_min_y);
+        const float max_x = std::min(box.x + box.w, s_max_x);
+        const float max_y = std::min(box.y + box.h, s_max_y);
+        const bool inside_possible = (min_x < max_x) && (min_y < max_y);
+        const bool is_scroll = scrolls(n.primitive);
+        if (!inside_possible && is_scroll) return;
+
+        const float c_min_x = is_scroll ? min_x : s_min_x;
+        const float c_min_y = is_scroll ? min_y : s_min_y;
+        const float c_max_x = is_scroll ? max_x : s_max_x;
+        const float c_max_y = is_scroll ? max_y : s_max_y;
+
+        if (n.first_child != kNoNode) {
+            bool monotonic = true;
+            uint32_t prev_z = 0;
+            bool first = true;
+            for (NodeId c = n.first_child; c != kNoNode; c = get(c).next_sibling) {
+                const uint32_t cz = get(c).hitbox_z;
+                if (!first && cz < prev_z) {
+                    monotonic = false;
+                    break;
+                }
+                prev_z = cz;
+                first = false;
+            }
+            if (monotonic) {
+                for (NodeId c = n.last_child; c != kNoNode; c = get(c).prev_sibling) {
+                    self(self, c, c_min_x, c_min_y, c_max_x, c_max_y);
+                }
+            } else {
+                const size_t saved = hit_grid_.child_scratch.size();
+                uint32_t sib_idx = 0;
+                for (NodeId c = n.first_child; c != kNoNode; c = get(c).next_sibling) {
+                    hit_grid_.child_scratch.push_back({get(c).hitbox_z, sib_idx++, c});
+                }
+                auto slice = std::span(hit_grid_.child_scratch).subspan(saved);
+                std::sort(slice.begin(), slice.end(), [](const auto& a, const auto& b) {
+                    return std::tie(a.z, a.index) > std::tie(b.z, b.index);
+                });
+                const size_t end = hit_grid_.child_scratch.size();
+                for (size_t k = saved; k < end; ++k) {
+                    const NodeId cid = hit_grid_.child_scratch[k].id;
+                    self(self, cid, c_min_x, c_min_y, c_max_x, c_max_y);
+                }
+                hit_grid_.child_scratch.resize(saved);
+            }
+        }
+
+        if (inside_possible && max_x > 0.0f && max_y > 0.0f) {
+            const float clamped_min_x = std::max(0.0f, min_x);
+            const float clamped_min_y = std::max(0.0f, min_y);
+            const int gx0 = std::min(SpatialHitGrid::kDim - 1, static_cast<int>(clamped_min_x * inv_w));
+            const int gx1 = std::min(SpatialHitGrid::kDim - 1, static_cast<int>(max_x * inv_w));
+            const int gy0 = std::min(SpatialHitGrid::kDim - 1, static_cast<int>(clamped_min_y * inv_h));
+            const int gy1 = std::min(SpatialHitGrid::kDim - 1, static_cast<int>(max_y * inv_h));
+            hit_grid_.entries.push_back({id, min_x, min_y, max_x, max_y});
+            hit_grid_.spans.push_back({static_cast<uint8_t>(gx0), static_cast<uint8_t>(gx1),
+                                       static_cast<uint8_t>(gy0), static_cast<uint8_t>(gy1)});
+            hit_grid_.max_x = std::max(hit_grid_.max_x, max_x);
+            hit_grid_.max_y = std::max(hit_grid_.max_y, max_y);
+            for (int gy = gy0; gy <= gy1; ++gy) {
+                const size_t row_off = static_cast<size_t>(gy * SpatialHitGrid::kDim);
+                for (int gx = gx0; gx <= gx1; ++gx) {
+                    ++hit_grid_.cell_offsets[row_off + static_cast<size_t>(gx) + 1];
+                }
+            }
+        }
+    };
+
+    collect(collect, root_, -infinity, -infinity, infinity, infinity);
+
+    for (size_t c = 0; c < SpatialHitGrid::kCellCount; ++c) {
+        hit_grid_.cell_offsets[c + 1] += hit_grid_.cell_offsets[c];
+        hit_grid_.cell_cursors[c] = hit_grid_.cell_offsets[c];
+    }
+    const uint32_t total_refs = hit_grid_.cell_offsets[SpatialHitGrid::kCellCount];
+    hit_grid_.cell_items.resize(total_refs);
+    for (uint32_t e_idx = 0; e_idx < static_cast<uint32_t>(hit_grid_.spans.size()); ++e_idx) {
+        const auto s = hit_grid_.spans[e_idx];
+        for (int gy = s.gy0; gy <= s.gy1; ++gy) {
+            const size_t row_off = static_cast<size_t>(gy * SpatialHitGrid::kDim);
+            for (int gx = s.gx0; gx <= s.gx1; ++gx) {
+                const size_t cell = row_off + static_cast<size_t>(gx);
+                hit_grid_.cell_items[hit_grid_.cell_cursors[cell]++] = e_idx;
+            }
+        }
+    }
+    hit_grid_.valid = true;
+}
+
+NodeId LayoutPipeline::hit_test(float x, float y) const {
+    if (root_ == kNoNode) return kNoNode;
+    const bool uncommitted = frame_ == 0 || !tree_changes_.empty() || !prepaint_.empty() ||
+                             !dirty_[static_cast<size_t>(DIRTY_TREE)].empty() ||
+                             !dirty_[static_cast<size_t>(DIRTY_LAYOUT)].empty() ||
+                             !dirty_[static_cast<size_t>(DIRTY_COMPOSITE)].empty();
+    if (uncommitted || nodes_.size() <= 32) {
+        return hit_test_tree(root_, x, y);
+    }
+    if (!hit_grid_.valid) rebuild_hit_grid();
+    if (hit_grid_.inv_cell_w <= 0.0f || hit_grid_.inv_cell_h <= 0.0f) {
+        return hit_test_tree(root_, x, y);
+    }
+    if (!(x >= 0.0f && y >= 0.0f) || x >= hit_grid_.max_x || y >= hit_grid_.max_y) {
+        return kNoNode;
+    }
+    const int gx = std::min(SpatialHitGrid::kDim - 1, static_cast<int>(x * hit_grid_.inv_cell_w));
+    const int gy = std::min(SpatialHitGrid::kDim - 1, static_cast<int>(y * hit_grid_.inv_cell_h));
+    const size_t cell = static_cast<size_t>(gy * SpatialHitGrid::kDim + gx);
+    const uint32_t begin = hit_grid_.cell_offsets[cell];
+    const uint32_t end = hit_grid_.cell_offsets[cell + 1];
+    const auto* items = hit_grid_.cell_items.data();
+    const auto* entries = hit_grid_.entries.data();
+    for (uint32_t i = begin; i < end; ++i) {
+        const auto& e = entries[items[i]];
+        if (x >= e.min_x && y >= e.min_y && x < e.max_x && y < e.max_y) {
+            return e.id;
+        }
+    }
+    return kNoNode;
 }
 
 } // namespace kova::ui
