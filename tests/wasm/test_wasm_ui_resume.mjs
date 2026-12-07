@@ -9,7 +9,7 @@ import {gzipSync} from "node:zlib"
 import {
   DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_TREE,
   OP_INSERT_NODE, OP_MOVE_NODE, OP_REMOVE_NODE, OP_REPLACE_SLOT,
-  OP_SET_ATTR, OP_SET_COMPOSITE, OP_SET_PAINT, OP_SET_TEXT,
+  OP_SET_ATTR, OP_SET_COMPOSITE, OP_SET_PAINT, OP_SET_TEXT, OP_SET_TEXT_SPANS,
   applyMountBatch, attachWebGpuCanvas, createAgent, createHtmlHatches, dispose, registerWebMcpTools, createKovaRoot,
   loadVirtualAccessibility,
 } from "../../std/wasm/loader/kova-ui-resume.mjs"
@@ -1461,6 +1461,95 @@ test("virtual canvas accessibility builds a clipped ARIA overlay only on demand"
   assert.deepEqual(activity, [true, false])
   dispose(state)
   assert.equal(listeners.size + frames.size, 0)
+})
+
+test("resume defers comment anchor indexing until first node/slot lookup while keeping events active", async () => {
+  const root = parseHTML(`<main>
+    <!--k:list--><!--kova-row:61--><button data-kova-node="btn" data-kova-on-click="app:tap">Tap</button><!--/kova-row--><!--/k:list-->
+  </main>`)
+  let commentReads = 0, clicks = 0
+  const visit = node => {
+    if (node.nodeType === 8) {
+      const raw = node.data
+      Object.defineProperty(node, "data", {
+        get() { commentReads++; return raw },
+      })
+    }
+    for (const child of node.childNodes) visit(child)
+  }
+  visit(root)
+
+  const state = createKovaRoot(root, {loadChunk: () => ({tap: () => { clicks++ }})})
+  assert.equal(commentReads, 0)
+  const btnEl = root.childNodes.find(n => n.nodeType === 1)
+  btnEl.click()
+  await settle()
+  assert.equal(clicks, 1)
+  assert.equal(commentReads, 0)
+
+  const frozenScope = Object.freeze(["list", ["a"]])
+  assert.equal(state.nodes.get("btn", frozenScope), btnEl)
+  assert.ok(commentReads > 0)
+  const afterIndex = commentReads
+  assert.equal(state.nodes.get("btn", frozenScope), btnEl)
+  assert.equal(commentReads, afterIndex)
+  dispose(state)
+})
+
+test("rich-text span patches slice UTF-8 byte ranges, preserve anchors, and fail closed", () => {
+  const root = parseHTML(`<main>
+    <div data-kova-node="line"><!--k:line-->fn 你好()<!--/k:line--><i data-kova-node="tail">!</i></div>
+    <input data-kova-node="inp" value="plain">
+  </main>`)
+  const state = createKovaRoot(root)
+  const line = state.nodes.get("line")
+  const tail = state.nodes.get("tail")
+
+  applyMountBatch(state, [{
+    op: OP_SET_TEXT_SPANS,
+    nodeId: "line",
+    spans: [
+      {byte_begin: 0, byte_end: 2, color: 0x3b82f6ff, bg: 0, flags: 0},
+      {byte_begin: 3, byte_end: 9, color: 0, bg: 0xe9ddffff, flags: 1},
+    ],
+  }])
+  assert.equal(state.paintOps, 1)
+  assert.equal(state.layoutOps, 0)
+  assert.equal(line.textContent, "fn 你好()!")
+  const inner = line.childNodes.filter(n => n.nodeType !== 8 && n !== tail)
+  assert.equal(inner.length, 4)
+  assert.equal(inner[0].tagName, "SPAN")
+  assert.equal(inner[0].textContent, "fn")
+  assert.equal(inner[0].style.color, "#3b82f6ff")
+  assert.equal(inner[1].nodeType, 3)
+  assert.equal(inner[1].textContent, " ")
+  assert.equal(inner[2].tagName, "SPAN")
+  assert.equal(inner[2].textContent, "你好")
+  assert.equal(inner[2].style.backgroundColor, "#e9ddffff")
+  assert.equal(inner[2].style.textDecoration, "underline")
+  assert.equal(inner[3].textContent, "()")
+
+  // Invalid UTF-8 split, non-integer color, out-of-order range, and void input fail closed.
+  const opsBefore = state.mountOps
+  applyMountBatch(state, [
+    {op: OP_SET_TEXT_SPANS, nodeId: "line", spans: [{byte_begin: 3, byte_end: 4, color: 0xff0000ff}]},
+    {op: OP_SET_TEXT_SPANS, nodeId: "line", spans: [{byte_begin: 0, byte_end: 2, color: "red;url(evil)"}]},
+    {op: OP_SET_TEXT_SPANS, nodeId: "line", spans: [{byte_begin: 5, byte_end: 3, color: 0xff0000ff}]},
+    {op: OP_SET_TEXT_SPANS, nodeId: "inp", spans: [{byte_begin: 0, byte_end: 2, color: 0xff0000ff}]},
+  ])
+  assert.equal(state.mountOps, opsBefore)
+  assert.equal(line.textContent, "fn 你好()!")
+
+  // OP_SET_TEXT with inline spans updates both text and spans in one layout op, then resets cleanly.
+  applyMountBatch(state, [
+    {op: OP_SET_TEXT, nodeId: "line", value: "let x", spans: [{byte_begin: 0, byte_end: 3, color: 0x22c55eff}]},
+  ])
+  assert.equal(state.layoutOps, 1)
+  assert.equal(line.textContent, "let x!")
+  applyMountBatch(state, [{op: OP_SET_TEXT_SPANS, nodeId: "line", spans: []}])
+  assert.equal(line.childNodes.filter(n => n.nodeType === 1 && n !== tail).length, 0)
+  assert.equal(line.textContent, "let x!")
+  dispose(state)
 })
 
 test("gzip byte budgets for the resume module and on-demand agent", () => {
