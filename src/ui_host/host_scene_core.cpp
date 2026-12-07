@@ -219,6 +219,22 @@ const HostSceneNode& HostSceneCore::get(NodeId id) const {
     return *ptr;
 }
 
+void HostSceneCore::clear() noexcept {
+    root_ = kNoNode;
+    next_generation_ = 1;
+    nodes_.clear();
+    regions_.clear();
+    for (const NodeId id : region_dense_touched_) {
+        if (id < region_dense_index_.size()) region_dense_index_[id] = 0;
+    }
+    region_dense_touched_.clear();
+    region_sparse_index_.clear();
+    indexed_viewport_ = {};
+    grid_ready_ = false;
+    grid_entries_.clear();
+    geometry_dirty_ = true;
+}
+
 void HostSceneCore::insert_node(NodeId id, KovaMountPlacement placement) {
     if (!placement.parent) {
         require(!root_ && !placement.before, "invalid host root insertion");

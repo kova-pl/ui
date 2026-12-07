@@ -22,9 +22,16 @@ inline constexpr uint32_t tabular_nums = 1u << 31;
 #ifdef __OBJC__
 NSString* copy_string(std::string_view text);
 std::string utf8(NSString* string);
+NSRange utf16_range_for_utf8_bytes(std::string_view utf8_text, uint32_t byte_begin,
+                                   uint32_t byte_end) noexcept;
 CTFontRef create_font(uint32_t token, CGFloat size) CF_RETURNS_RETAINED;
 CTFrameRef create_text_frame(NSString* text, uint32_t token, CGFloat size,
                              CGColorRef color, CGSize bounds) CF_RETURNS_RETAINED;
+CTFrameRef create_styled_text_frame(NSString* text, uint32_t token, CGFloat size,
+                                    CGColorRef color, std::span<const ui::TextSpanRun> spans,
+                                    CGSize bounds) CF_RETURNS_RETAINED;
+void draw_styled_text_frame(CGContextRef context, CTFrameRef frame, NSString* text,
+                            std::span<const ui::TextSpanRun> spans);
 // Decodes the first image. Returns null for an unsupported or invalid payload.
 CGImageRef decode_image(std::span<const std::byte> encoded) CF_RETURNS_RETAINED;
 #endif

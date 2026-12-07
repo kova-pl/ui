@@ -1838,8 +1838,50 @@ void test_ole_transfer_data_object() {
 
 } // namespace
 
+void test_text_spans_and_paged_node_table() {
+    // "fn 你好😀()" -> "fn "(3B, 3 u16), "你好"(6B, 2 u16), "😀"(4B, 2 u16), "()"(2B, 2 u16) => 15B, 9 u16
+    const std::string_view code = "fn 你好😀()";
+    const std::array<TextSpanRun, 3> runs{{
+        {0, 2, 0x3b82f6ff, 0, 0},       // "fn" -> u16 [0, 2)
+        {3, 9, 0, 0xe9ddffff, 1},       // "你好" -> u16 [3, 5), inherits default fg
+        {9, 13, 0xf97316ff, 0, 0},      // "😀" -> u16 [5, 7) surrogate pair
+    }};
+    const auto resolved = resolve_win32_text_spans(code, runs, 0x172033ff);
+    check(resolved.size() == 5, "expected 5 UTF-16 span segments");
+    check(resolved[0] == Win32TextSpanSegment{0, 2, 0x3b82f6ff, 0, 0});
+    check(resolved[1] == Win32TextSpanSegment{2, 3, 0x172033ff, 0, 0});
+    check(resolved[2] == Win32TextSpanSegment{3, 5, 0x172033ff, 0xe9ddffff, 1});
+    check(resolved[3] == Win32TextSpanSegment{5, 7, 0xf97316ff, 0, 0});
+    check(resolved[4] == Win32TextSpanSegment{7, 9, 0x172033ff, 0, 0});
+
+    // Split multi-byte UTF-8 offset [3, 4) is safely ignored without corrupting neighbors.
+    const std::array<TextSpanRun, 1> bad{{{3, 4, 0xff0000ff, 0, 0}}};
+    const auto fallback = resolve_win32_text_spans(code, bad, 0x172033ff);
+    check(fallback.size() == 1 && fallback[0] == Win32TextSpanSegment{0, 9, 0x172033ff, 0, 0});
+
+    // Verify HostPagedNodeMap fast-page and extreme sparse NodeId handling in Win32NativeHost.
+    Win32NativeHost host;
+    FrameArena arena;
+    constexpr NodeId root_id = 1;
+    constexpr NodeId extreme_id = (1u << 22) + 17u;
+    KovaMountOp c_root{.opcode = KOVA_MOUNT_CREATE_NODE, .node_id = root_id};
+    c_root.payload.create = {{kNoNode, kNoNode}, 0, uint8_t(PrimitiveKind::View), uint8_t(Role::Group), 0, 0, {}, {}};
+    arena.push(c_root);
+    KovaMountOp c_ext{.opcode = KOVA_MOUNT_CREATE_NODE, .node_id = extreme_id};
+    c_ext.payload.create = {{root_id, kNoNode}, 0, uint8_t(PrimitiveKind::Text), uint8_t(Role::Text), 0, 0, {}, {}};
+    arena.push(c_ext);
+    KovaMountOp set_sp{.opcode = KOVA_MOUNT_SET_TEXT_SPANS, .node_id = extreme_id};
+    set_sp.payload.text_spans = arena.copy_text_spans(runs);
+    arena.push(set_sp);
+    host.apply(arena.seal());
+    const auto* ext_node = host.node(extreme_id);
+    check(ext_node != nullptr && ext_node->text_spans.size() == 3);
+    check(host.last_frame().dirty_ops(DirtyTier::DIRTY_PAINT) == 1);
+}
+
 int main() {
     test_plan_layers_flat_band_pruning();
+    test_text_spans_and_paged_node_table();
     test_composition_paint_order();
     constexpr auto color = kova::ui::rgba8_from_rrggbbaa(0x1258b980);
     static_assert(color.r == 0x12 && color.g == 0x58 &&

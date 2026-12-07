@@ -324,8 +324,48 @@ void expired_host_denies_agent_requests() {
 
 } // namespace
 
+void text_spans_and_scene_core_hit_test() {
+    std::vector<std::vector<std::byte>> frames;
+    AndroidNativeHost host({
+        .submit = [&](auto bytes) { frames.emplace_back(bytes.begin(), bytes.end()); },
+        .measure = [](auto, auto, auto, auto) { return ShapedText{60, 18, 1}; },
+    });
+    LayoutPipeline layout({200, 120});
+    const auto root = layout.create_node(kNoNode, {.primitive = PrimitiveKind::View});
+    NodeSpec label{.primitive = PrimitiveKind::Text, .role = Role::Text, .text = "fn main()"};
+    label.style.width = 120;
+    label.style.height = 24;
+    const auto text_id = layout.create_node(root, label);
+    const std::array<TextSpanRun, 2> spans{{
+        {0, 2, 0x3b82f6ff, 0, 0},
+        {3, 7, 0, 0xe9ddffff, 1},
+    }};
+    layout.set_text_spans(text_id, spans);
+    const auto batch = layout.commit();
+    host.apply(batch);
+
+    check(host.node_count() == 2);
+    const auto stored = host.text_spans_of(text_id);
+    check(stored.size() == 2 && stored[0] == spans[0] && stored[1] == spans[1]);
+    check(host.hit_test({200, 120}, 10.0f, 10.0f) == text_id);
+
+    FrameArena delta;
+    KovaMountOp span_op{.opcode = KOVA_MOUNT_SET_TEXT_SPANS, .node_id = text_id};
+    const std::array<TextSpanRun, 1> single_span{{{0, 2, 0xff0000ff, 0x00ff00ff, 1}}};
+    span_op.payload.text_spans = delta.copy_text_spans(single_span);
+    delta.push(span_op);
+    host.apply(delta.seal());
+    Reader reader(std::span(frames.back()).subspan(16));
+    reader.command(AndroidMountOpcode::TextSpans, text_id);
+    check(reader.take<uint32_t>() == 1);
+    check(reader.take<TextSpanRun>() == single_span[0]);
+    check(reader.empty());
+    check(host.text_spans_of(text_id).size() == 1);
+}
+
 int main() try {
     mount_frames();
+    text_spans_and_scene_core_hit_test();
     agent_bridge();
     human_editing_blocks_secret_dispatch();
     expired_host_denies_agent_requests();

@@ -1,4 +1,5 @@
 #include "kova/ui_host/ios_host.hpp"
+#include "kova/ui_host/host_node_table.hpp"
 
 #include "../apple_common/agent_bridge.hpp"
 #include "kova/ui/paint_color.hpp"
@@ -12,7 +13,10 @@
 #include <unordered_map>
 #include <unordered_set>
 
-@interface KovaIosTextView : UIView
+@interface KovaIosTextView : UIView {
+@public
+    std::vector<kova::ui::TextSpanRun> kovaTextSpans;
+}
 @property(nonatomic, copy) NSString* kovaText;
 @property(nonatomic) uint32_t kovaFontToken;
 @property(nonatomic) CGFloat kovaFontSize;
@@ -24,14 +28,15 @@
     (void)rect;
     if (self.kovaText.length == 0) return;
     auto context = UIGraphicsGetCurrentContext();
-    auto frame = kova::ui_host::apple_common::create_text_frame(
+    auto frame = kova::ui_host::apple_common::create_styled_text_frame(
         self.kovaText, self.kovaFontToken, self.kovaFontSize,
-        [self.kovaColor resolvedColorWithTraitCollection:self.traitCollection].CGColor, self.bounds.size);
+        [self.kovaColor resolvedColorWithTraitCollection:self.traitCollection].CGColor,
+        kovaTextSpans, self.bounds.size);
     CGContextSaveGState(context);
     CGContextSetTextMatrix(context, CGAffineTransformIdentity);
     CGContextTranslateCTM(context, 0, self.bounds.size.height);
     CGContextScaleCTM(context, 1, -1);
-    CTFrameDraw(frame, context);
+    kova::ui_host::apple_common::draw_styled_text_frame(context, frame, self.kovaText, kovaTextSpans);
     CGContextRestoreGState(context);
     CFRelease(frame);
 }
@@ -222,6 +227,12 @@ struct Node {
         text = value;
     }
 
+    void set_text_spans(std::vector<ui::TextSpanRun> spans) {
+        if (!label) return;
+        label->kovaTextSpans = std::move(spans);
+        [label setNeedsDisplay];
+    }
+
     void apply_transform() const {
         const auto [a, b, c, d, tx, ty, opacity] = spring.sample();
         view.layer.affineTransform = CGAffineTransformMake(a, b, c, d, tx, ty);
@@ -248,7 +259,7 @@ struct IosNativeHost::State {
     std::function<void(bool)> confirmation_resolution;
     std::string confirmation_text;
     Node root;
-    std::unordered_map<NodeId, Node> nodes;
+    HostPagedNodeMap<Node> nodes;
     std::unordered_map<NodeId, TextUpdate> deferred_text;
     std::unordered_set<NodeId> animating;
     std::vector<id> editing_observers;
@@ -579,7 +590,7 @@ void IosNativeHost::apply(ui::MountBatch batch) {
         }
         case SetRepaintLayer: node.set_repaint_boundary(op.payload.repaint_layer != 0); break;
         case SetName: (void)batch.string(op.payload.name); break;
-        case SetTextSpans: (void)batch.text_spans(op.payload.text_spans); break;
+        case SetTextSpans: node.set_text_spans(batch.text_spans(op.payload.text_spans)); break;
         default: throw std::invalid_argument("unknown MountBatch opcode");
         }
     }

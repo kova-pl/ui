@@ -2,9 +2,11 @@
 
 #include "kova/ui/agent_bridge.hpp"
 #include "kova/ui/layout_pipeline.hpp"
+#include "kova/ui_host/host_scene_core.hpp"
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 
 namespace kova::ui_host {
 
@@ -14,7 +16,7 @@ inline constexpr uint32_t kAndroidMountMagic = 0x314d414b; // KAM1
 
 enum class AndroidMountOpcode : uint8_t {
     Create, Remove, Move, Composite, Paint, Bounds, Text, RepaintLayer,
-    Scroll, Dialog, GpuSurface,
+    Scroll, Dialog, GpuSurface, TextSpans,
 };
 
 enum class AndroidDialog : uint8_t { Close, Modal, BottomSheet };
@@ -65,6 +67,8 @@ public:
 
         AndroidHostPlatform platform;
         std::atomic<bool> human_editing{false};
+        mutable std::mutex scene_mutex;
+        HostSceneCore scene;
     };
 
     explicit AndroidNativeHost(AndroidHostPlatform platform);
@@ -81,7 +85,10 @@ public:
     [[nodiscard]] bool has_marked_text() const;
     void flush_deferred_text();
     ui::AgentDecision confirm(std::string_view prompt, ui::AgentHost::Time deadline,
-                               std::stop_token cancel) const;
+                              std::stop_token cancel) const;
+    [[nodiscard]] size_t node_count() const noexcept;
+    [[nodiscard]] std::vector<ui::TextSpanRun> text_spans_of(ui::NodeId id) const;
+    [[nodiscard]] std::optional<ui::NodeId> hit_test(ui::Viewport viewport, float x, float y) const;
     [[nodiscard]] std::weak_ptr<State> state_handle() const noexcept { return state_; }
 
 private:

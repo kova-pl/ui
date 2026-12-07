@@ -116,7 +116,24 @@ void test_mount(IosNativeHost& host) {
     auto pixels = CGDataProviderCopyData(CGImageGetDataProvider(rendered.CGImage));
     std::span bytes(CFDataGetBytePtr(pixels), static_cast<size_t>(CFDataGetLength(pixels)));
     check(std::ranges::any_of(bytes, [](uint8_t value) { return value != 0; }));
+    std::vector<uint8_t> plain_pixels(bytes.begin(), bytes.end());
     CFRelease(pixels);
+
+    const std::array<TextSpanRun, 2> spans{{
+        {0, 6, 0xe11d48ff, 0xfef08aff, 1},
+        {7, 12, 0x2563ebff, 0, 0},
+    }};
+    KovaMountOp span_op{.opcode = KOVA_MOUNT_SET_TEXT_SPANS, .node_id = 2};
+    span_op.payload.text_spans = batch.arena.copy_text_spans(spans);
+    batch.arena.push(span_op);
+    batch.apply(host);
+    UIImage* styled = [renderer imageWithActions:^(UIGraphicsImageRendererContext* context) {
+        [text.layer renderInContext:context.CGContext];
+    }];
+    auto styled_data = CGDataProviderCopyData(CGImageGetDataProvider(styled.CGImage));
+    std::span styled_bytes(CFDataGetBytePtr(styled_data), static_cast<size_t>(CFDataGetLength(styled_data)));
+    check(!std::ranges::equal(plain_pixels, styled_bytes));
+    CFRelease(styled_data);
 
     batch.arena.push({.opcode = KOVA_MOUNT_REMOVE_NODE, .node_id = 1});
     batch.apply(host);

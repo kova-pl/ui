@@ -1409,7 +1409,7 @@ struct Gtk4NativeHost::Impl {
 
     Viewport view_size;
     NodeId root_id = ui::kNoNode;
-    std::unordered_map<NodeId, NodeState> nodes;
+    HostPagedNodeMap<NodeState> nodes;
     std::shared_ptr<ui::VirtualAccessibilityScene> accessibility_scene;
     std::map<NodeId, GskLayer> layers;
     HostStats stats;

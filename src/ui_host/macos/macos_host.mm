@@ -1,6 +1,7 @@
 #include "kova/ui_host/macos_host.hpp"
 
 #include "kova/ui_host/apple_common.hpp"
+#include "kova/ui_host/host_node_table.hpp"
 
 #include "../apple_common/agent_bridge.hpp"
 #include "kova/ui/paint_color.hpp"
@@ -612,6 +613,9 @@ NSRect host_rect(NSView* root, kova::ui::Rect rect) {
 @interface KovaPreparedLabel : NSTextField {
 @public
     kova::ui::PreparedTextHandle prepared;
+    std::vector<kova::ui::TextSpanRun> textSpans;
+    uint32_t fontToken;
+    CGFloat fontSize;
     NSPoint textOrigin;
 }
 @end
@@ -619,6 +623,24 @@ NSRect host_rect(NSView* root, kova::ui::Rect rect) {
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
+    if (!textSpans.empty() && self.stringValue.length > 0) {
+        CGContextRef context = NSGraphicsContext.currentContext.CGContext;
+        CGSize frameSize = self.bounds.size;
+        frameSize.width = std::max<CGFloat>(1, frameSize.width - textOrigin.x);
+        frameSize.height = std::max<CGFloat>(1, frameSize.height - textOrigin.y);
+        CTFrameRef frame = kova::ui_host::apple_common::create_styled_text_frame(
+            self.stringValue, fontToken, fontSize > 0 ? fontSize : 14,
+            (self.textColor ?: NSColor.labelColor).CGColor, textSpans, frameSize);
+        CGContextSaveGState(context);
+        CGContextClipToRect(context, NSRectToCGRect(self.bounds));
+        CGContextSetTextMatrix(context, CGAffineTransformIdentity);
+        CGContextTranslateCTM(context, textOrigin.x, textOrigin.y + frameSize.height);
+        CGContextScaleCTM(context, 1, -1);
+        kova::ui_host::apple_common::draw_styled_text_frame(context, frame, self.stringValue, textSpans);
+        CGContextRestoreGState(context);
+        CFRelease(frame);
+        return;
+    }
     if (!prepared || prepared->format != kova::ui::PreparedTextFormat::CoreText ||
         !prepared->platform_runs) return;
     const auto& lines = *static_cast<const kova::ui::CoreTextLines*>(prepared->platform_runs.get());
@@ -925,10 +947,19 @@ struct Node {
         auto* label = (KovaPreparedLabel*)field;
         label.stringValue = string;
         label->textOrigin = NSMakePoint(spec.origin_x, spec.origin_y);
+        label->fontToken = spec.font_token | (spec.tabular_nums ? apple_common::tabular_nums : 0);
+        label->fontSize = spec.font_size;
         legacy_text = !prepared || prepared->format != ui::PreparedTextFormat::CoreText;
         legacy_width = -1;
         text_spec = spec;
         label->prepared = std::move(prepared);
+        label.needsDisplay = YES;
+    }
+
+    void set_text_spans(std::vector<ui::TextSpanRun> spans) {
+        if (kind != PrimitiveKind::Text) return;
+        auto* label = (KovaPreparedLabel*)field;
+        label->textSpans = std::move(spans);
         label.needsDisplay = YES;
     }
 
@@ -1048,7 +1079,7 @@ struct MacOsNativeHost::State {
 
     MacOsHostOptions options;
     Node root;
-    std::unordered_map<NodeId, Node> nodes;
+    HostPagedNodeMap<Node> nodes;
     std::unordered_set<NodeId> animating;
     bool human_editing = false;
     std::unordered_map<NodeId, DeferredText> deferred_text;
@@ -1768,7 +1799,7 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
                 node.view.accessibilityLabel = copy_string(batch.string(op.payload.name));
                 break;
             case SetTextSpans:
-                (void)batch.text_spans(op.payload.text_spans);
+                node.set_text_spans(batch.text_spans(op.payload.text_spans));
                 break;
             default:
                 throw std::invalid_argument("unknown MountBatch opcode");
