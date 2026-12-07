@@ -685,4 +685,88 @@ KviewAgentActionRecord read_kview_agent_action(KviewCursor& cursor) {
     return {name, callback, arg_count, cursor.take(size_t(arg_count) * sizeof(uint32_t))};
 }
 
+KviewSignalDependencyMap inspect_kview_signal_dependencies(const KviewModuleView& module) {
+    const auto prog_sec = module.section(SectionTag::PROG);
+    if (!prog_sec) throw std::runtime_error("missing KVW1 PROG section");
+    KviewSignalDependencyMap result;
+    const auto add_unique = [](std::vector<uint32_t>& vec, uint32_t val) {
+        if (std::ranges::find(vec, val) == vec.end()) vec.push_back(val);
+    };
+
+    for (uint32_t t = 0; t < prog_sec->count; ++t) {
+        const auto prog = read_kview_program(*prog_sec, t);
+        KviewCursor cur(prog.bytes);
+        std::vector<uint32_t> node_slots;
+        std::optional<uint32_t> expr_start;
+        std::vector<uint32_t> expr_fields;
+        while (cur.remaining() > 0) {
+            const uint32_t pc = static_cast<uint32_t>(prog.bytes.size() - cur.remaining());
+            const auto op = static_cast<Opcode>(cur.read<uint8_t>());
+            if (static_cast<uint8_t>(op) >= static_cast<uint8_t>(Opcode::PushLiteral)) {
+                if (!expr_start) expr_start = pc;
+                if (op == Opcode::PushLiteral) {
+                    (void)cur.take(12);
+                } else if (op == Opcode::ReadField || op == Opcode::ReadSignal) {
+                    const uint32_t fidx = cur.read<uint32_t>();
+                    add_unique(expr_fields, fidx);
+                    if (t > 0) add_unique(result.structural_field_imports, fidx);
+                } else if (op == Opcode::DispatchThunk) {
+                    (void)cur.take(4);
+                }
+                continue;
+            }
+            switch (op) {
+            case Opcode::OpenNode: {
+                (void)cur.take(3);
+                const uint32_t slot = cur.read<uint32_t>();
+                (void)cur.take(4);
+                node_slots.push_back(slot);
+                break;
+            }
+            case Opcode::CloseNode:
+                if (node_slots.empty()) throw std::runtime_error("unbalanced KVW1 CloseNode");
+                node_slots.pop_back();
+                break;
+            case Opcode::SetLiteralProperty: (void)cur.take(16); break;
+            case Opcode::SetPlatformProperty: (void)cur.take(17); break;
+            case Opcode::WriteProperty: {
+                const uint16_t prop_id = cur.read<uint16_t>();
+                const auto tier = static_cast<DirtyTier>(cur.read<uint8_t>());
+                (void)cur.take(2);
+                const uint32_t end_pc = static_cast<uint32_t>(prog.bytes.size() - cur.remaining());
+                if (expr_start && !node_slots.empty()) {
+                    result.property_bindings.push_back({
+                        prog.template_id, node_slots.back(), prop_id, tier,
+                        *expr_start, end_pc, std::move(expr_fields)
+                    });
+                }
+                expr_fields.clear();
+                expr_start.reset();
+                break;
+            }
+            case Opcode::BindEvent: (void)cur.take(8); break;
+            case Opcode::When:
+                (void)cur.take(13);
+                for (uint32_t f : expr_fields) add_unique(result.structural_field_imports, f);
+                expr_fields.clear();
+                expr_start.reset();
+                break;
+            case Opcode::Each:
+                (void)cur.take(9);
+                for (uint32_t f : expr_fields) add_unique(result.structural_field_imports, f);
+                expr_fields.clear();
+                expr_start.reset();
+                break;
+            case Opcode::InvokeChild:
+                (void)cur.take(9);
+                result.has_child_invocations = true;
+                break;
+            default:
+                throw std::runtime_error("unknown KVW1 opcode");
+            }
+        }
+    }
+    return result;
+}
+
 } // namespace kova::view_backend

@@ -131,6 +131,8 @@ typedef struct {
     Activation* active;
     Activation* free_activation;
     size_t call_depth;
+    const KovaKviewOp* current_node_override;
+    const uint32_t* string_offsets;
 } Vm;
 
 static uint64_t u64(const uint8_t* p) {
@@ -225,8 +227,13 @@ static KovaKviewStatus push(Vm* vm, KovaKviewValue value) {
     return KOVA_KVIEW_OK;
 }
 
+static const KovaKviewOp* active_node(const Vm* vm) {
+    return vm->current_node_override ? vm->current_node_override
+                                     : &vm->ops[vm->nodes[vm->node_depth - 1]];
+}
+
 static KovaKviewLocation location(const Vm* vm) {
-    return vm->ops[vm->nodes[vm->node_depth - 1]].location;
+    return active_node(vm)->location;
 }
 
 /* STRP and STYL are variable-size sequences in v1.0. */
@@ -235,6 +242,10 @@ static KovaKviewStatus pool_record(Vm* vm, KovaKviewSection pool, uint64_t index
     if (index >= pool.count) return KOVA_KVIEW_MODULE_REJECTED;
     const KovaKviewStatus status = charge(vm, index);
     if (status != KOVA_KVIEW_OK) return status;
+    if (width == 1 && vm->string_offsets && pool.bytes == vm->active->binding.module->strings.bytes) {
+        *out = pool.bytes + vm->string_offsets[index];
+        return KOVA_KVIEW_OK;
+    }
     const uint8_t* p = pool.bytes;
     for (uint64_t i = 0; i < index; ++i) p += 4 + (size_t)u32(p) * width;
     *out = p;
@@ -625,7 +636,7 @@ static KovaKviewStatus expression(Vm* vm, unsigned opcode, const uint8_t* p) {
 }
 
 static KovaKviewStatus property(Vm* vm, uint16_t id, uint8_t tier, KovaKviewValue value) {
-    const KovaKviewOp* node = &vm->ops[vm->nodes[vm->node_depth - 1]];
+    const KovaKviewOp* node = active_node(vm);
     if (value.codec == KOVA_KVIEW_STRING) {
         value.bits = 0;
         KovaKviewStatus status = copy_text(vm, &value.text);
@@ -1009,4 +1020,405 @@ KovaKviewStatus kova_kview_dispatch_event(const KovaKviewHost* host, KovaViewBud
     if (event.generation != host->generation) return KOVA_KVIEW_STALE_EVENT;
     return callback.invoke(host->context, op->location, args, arg_count, NULL)
                ? KOVA_KVIEW_OK : KOVA_KVIEW_BINDING_ERROR;
+}
+
+static size_t align_up_8(size_t n) {
+    return (n + 7u) & ~(size_t)7u;
+}
+
+static uint8_t op_operand_width(unsigned opcode, bool* valid) {
+    static const uint8_t widths[] = {
+        [OPEN_NODE] = 11, [CLOSE_NODE] = 0, [SET_LITERAL_PROPERTY] = 16,
+        [SET_PLATFORM_PROPERTY] = 17, [WRITE_PROPERTY] = 5, [BIND_EVENT] = 8,
+        [WHEN] = 13, [EACH] = 9, [INVOKE_CHILD] = 9,
+        [PUSH_LITERAL] = 12, [READ_FIELD] = 4, [READ_SIGNAL] = 4, [DISPATCH_THUNK] = 4,
+        [CONCAT] = 0,
+    };
+    if (opcode == 0 || opcode >= sizeof(widths) || (opcode > INVOKE_CHILD && opcode < PUSH_LITERAL)) {
+        *valid = false;
+        return 0;
+    }
+    *valid = true;
+    return widths[opcode];
+}
+
+typedef struct {
+    uint32_t slot;
+    uint8_t primitive;
+    uint8_t tier;
+    uint8_t boundary;
+} IndexedNodeCtx;
+
+static void add_unique_field(uint32_t* list, size_t* count, uint32_t field_idx) {
+    for (size_t i = 0; i < *count; ++i) {
+        if (list[i] == field_idx) return;
+    }
+    if (*count < STACK_LIMIT) list[(*count)++] = field_idx;
+}
+
+KovaKviewStatus kova_kview_build_index(const KovaKviewModule* module,
+                                      void* storage, size_t storage_size,
+                                      KovaKviewReactiveIndex* out,
+                                      size_t* out_required_bytes) {
+    if (out) *out = (KovaKviewReactiveIndex){0};
+    if (out_required_bytes) *out_required_bytes = 0;
+    if (!module || (module->mode != MODE_NATIVE && module->mode != MODE_PACKAGE) ||
+        !module->programs.count || (!storage && storage_size != 0) ||
+        (!out && !out_required_bytes))
+        return KOVA_KVIEW_INVALID_ARGUMENT;
+
+    const uint32_t field_count = module->fields.count;
+    const uint32_t string_count = module->strings.count;
+    uint32_t site_count = 0;
+    size_t edge_count = 0;
+    bool has_child_views = false;
+
+    IndexedNodeCtx node_stack[STACK_LIMIT];
+    uint32_t expr_fields[STACK_LIMIT];
+
+    for (uint32_t prog_idx = 0; prog_idx < module->programs.count; ++prog_idx) {
+        const uint8_t* entry = module->programs.bytes + (size_t)prog_idx * PROGRAM_ENTRY_SIZE;
+        const Program prog = program_at(module->programs, entry);
+        if (prog.start < module->programs.bytes ||
+            prog.end > module->programs.bytes + module->programs.length ||
+            prog.start > prog.end)
+            return KOVA_KVIEW_MODULE_REJECTED;
+
+        size_t depth = 0;
+        size_t ef_count = 0;
+        bool in_expr = false;
+        const uint8_t* pc = prog.start;
+        while (pc < prog.end) {
+            const unsigned opcode = *pc++;
+            bool valid = false;
+            const uint8_t w = op_operand_width(opcode, &valid);
+            if (!valid || w > (size_t)(prog.end - pc)) return KOVA_KVIEW_MODULE_REJECTED;
+            const uint8_t* p = pc;
+            pc += w;
+
+            if (opcode >= PUSH_LITERAL) {
+                in_expr = true;
+                if (opcode == READ_FIELD || opcode == READ_SIGNAL) {
+                    const uint32_t f = u32(p);
+                    if (f >= field_count) return KOVA_KVIEW_MODULE_REJECTED;
+                    add_unique_field(expr_fields, &ef_count, f);
+                }
+                continue;
+            }
+            switch (opcode) {
+                case OPEN_NODE:
+                    if (depth == STACK_LIMIT) return KOVA_KVIEW_DEPTH_LIMIT;
+                    node_stack[depth++] = (IndexedNodeCtx){u32(p + 3), p[0], p[1], p[2]};
+                    break;
+                case CLOSE_NODE:
+                    if (!depth) return KOVA_KVIEW_MODULE_REJECTED;
+                    --depth;
+                    break;
+                case WRITE_PROPERTY:
+                    if (!in_expr || !depth) return KOVA_KVIEW_MODULE_REJECTED;
+                    if (prog_idx == 0) {
+                        if (site_count == UINT32_MAX) return KOVA_KVIEW_ARENA_FULL;
+                        ++site_count;
+                        edge_count += ef_count;
+                    }
+                    ef_count = 0;
+                    in_expr = false;
+                    break;
+                case WHEN: case EACH:
+                    ef_count = 0;
+                    in_expr = false;
+                    break;
+                case INVOKE_CHILD:
+                    has_child_views = true;
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (depth != 0) return KOVA_KVIEW_MODULE_REJECTED;
+    }
+
+    const size_t sites_bytes = align_up_8((size_t)site_count * sizeof(KovaKviewReactiveSite));
+    const size_t offsets_bytes = align_up_8(((size_t)field_count + 1u) * sizeof(uint32_t));
+    const size_t indices_bytes = align_up_8(edge_count * sizeof(uint32_t));
+    const size_t struct_bytes = align_up_8((size_t)field_count * sizeof(uint8_t));
+    const size_t str_bytes = align_up_8((size_t)string_count * sizeof(uint32_t));
+    const size_t total_required = 8u + sites_bytes + offsets_bytes + indices_bytes + struct_bytes + str_bytes;
+
+    if (out_required_bytes) *out_required_bytes = total_required;
+    if (!storage) return out ? KOVA_KVIEW_INVALID_ARGUMENT : KOVA_KVIEW_OK;
+    if (storage_size < total_required) return KOVA_KVIEW_ARENA_FULL;
+    if (!out) return KOVA_KVIEW_OK;
+
+    const uintptr_t raw = (uintptr_t)storage;
+    const size_t align_pad = (8u - (raw & 7u)) & 7u;
+    uint8_t* cursor = (uint8_t*)storage + align_pad;
+
+    KovaKviewReactiveSite* sites = (KovaKviewReactiveSite*)cursor;
+    cursor += sites_bytes;
+    uint32_t* signal_offsets = (uint32_t*)cursor;
+    cursor += offsets_bytes;
+    uint32_t* site_indices = (uint32_t*)cursor;
+    cursor += indices_bytes;
+    uint8_t* structural_fields = (uint8_t*)cursor;
+    cursor += struct_bytes;
+    uint32_t* string_offsets = (uint32_t*)cursor;
+
+    memset(signal_offsets, 0, ((size_t)field_count + 1u) * sizeof(uint32_t));
+    if (field_count) memset(structural_fields, 0, field_count);
+
+    const uint8_t* str_p = module->strings.bytes;
+    const uint8_t* str_end = str_p + module->strings.length;
+    for (uint32_t i = 0; i < string_count; ++i) {
+        if ((size_t)(str_end - str_p) < 4u) return KOVA_KVIEW_MODULE_REJECTED;
+        const uint32_t len = u32(str_p);
+        if (len > (size_t)(str_end - str_p - 4u)) return KOVA_KVIEW_MODULE_REJECTED;
+        string_offsets[i] = (uint32_t)(str_p - module->strings.bytes);
+        str_p += 4u + len;
+    }
+
+    /* Pass 2a: populate sites[], structural_fields[], and per-field degree counts. */
+    for (uint32_t prog_idx = 0; prog_idx < module->programs.count; ++prog_idx) {
+        const Program prog = program_at(module->programs,
+                                        module->programs.bytes + (size_t)prog_idx * PROGRAM_ENTRY_SIZE);
+        size_t depth = 0;
+        size_t ef_count = 0;
+        uint32_t expr_start = 0;
+        bool in_expr = false;
+        uint32_t s_idx = 0;
+        const uint8_t* pc = prog.start;
+        while (pc < prog.end) {
+            const uint32_t offset = (uint32_t)(pc - prog.start);
+            const unsigned opcode = *pc++;
+            bool valid = false;
+            const uint8_t w = op_operand_width(opcode, &valid);
+            const uint8_t* p = pc;
+            pc += w;
+
+            if (opcode >= PUSH_LITERAL) {
+                if (!in_expr) {
+                    in_expr = true;
+                    expr_start = offset;
+                }
+                if (opcode == READ_FIELD || opcode == READ_SIGNAL) {
+                    const uint32_t f = u32(p);
+                    add_unique_field(expr_fields, &ef_count, f);
+                    if (prog_idx > 0) structural_fields[f] = 1;
+                }
+                continue;
+            }
+            if (opcode == OPEN_NODE) {
+                node_stack[depth++] = (IndexedNodeCtx){u32(p + 3), p[0], p[1], p[2]};
+            } else if (opcode == CLOSE_NODE) {
+                --depth;
+            } else if (opcode == WRITE_PROPERTY) {
+                if (prog_idx == 0) {
+                    const IndexedNodeCtx ctx = node_stack[depth - 1];
+                    sites[s_idx++] = (KovaKviewReactiveSite){
+                        .expr_offset = expr_start,
+                        .end_offset = (uint32_t)(pc - prog.start),
+                        .structural_slot_id = ctx.slot,
+                        .primitive = ctx.primitive,
+                        .node_dirty_tier = ctx.tier,
+                        .boundary_flags = ctx.boundary,
+                    };
+                    for (size_t i = 0; i < ef_count; ++i) ++signal_offsets[expr_fields[i] + 1u];
+                }
+                ef_count = 0;
+                in_expr = false;
+            } else if (opcode == WHEN || opcode == EACH) {
+                for (size_t i = 0; i < ef_count; ++i) structural_fields[expr_fields[i]] = 1;
+                ef_count = 0;
+                in_expr = false;
+            }
+        }
+    }
+
+    for (uint32_t f = 0; f < field_count; ++f) {
+        signal_offsets[f + 1u] += signal_offsets[f];
+    }
+
+    /* Pass 2b: fill CSR site_indices[] in ascending site order, then shift row pointers. */
+    if (edge_count > 0) {
+        const Program root_prog = program_at(module->programs, module->programs.bytes);
+        size_t ef_count = 0;
+        uint32_t s_idx = 0;
+        const uint8_t* pc = root_prog.start;
+        while (pc < root_prog.end) {
+            const unsigned opcode = *pc++;
+            bool valid = false;
+            const uint8_t w = op_operand_width(opcode, &valid);
+            const uint8_t* p = pc;
+            pc += w;
+            if (opcode >= PUSH_LITERAL) {
+                if (opcode == READ_FIELD || opcode == READ_SIGNAL) {
+                    add_unique_field(expr_fields, &ef_count, u32(p));
+                }
+            } else if (opcode == WRITE_PROPERTY) {
+                for (size_t i = 0; i < ef_count; ++i) {
+                    const uint32_t f = expr_fields[i];
+                    site_indices[signal_offsets[f]++] = s_idx;
+                }
+                ++s_idx;
+                ef_count = 0;
+            } else if (opcode == WHEN || opcode == EACH) {
+                ef_count = 0;
+            }
+        }
+        for (uint32_t f = field_count; f > 0; --f) {
+            signal_offsets[f] = signal_offsets[f - 1u];
+        }
+        signal_offsets[0] = 0;
+    }
+
+    *out = (KovaKviewReactiveIndex){
+        .module = module,
+        .sites = site_count ? sites : NULL,
+        .site_count = site_count,
+        .signal_offsets = signal_offsets,
+        .site_indices = edge_count ? site_indices : NULL,
+        .structural_fields = field_count ? structural_fields : NULL,
+        .string_offsets = string_count ? string_offsets : NULL,
+        .field_count = field_count,
+        .has_child_views = has_child_views,
+    };
+    return KOVA_KVIEW_OK;
+}
+
+static KovaKviewStatus execute_site(Vm* vm, Activation* root_act, const uint8_t* root_start,
+                                    const KovaKviewReactiveSite* site) {
+    const KovaKviewOp site_node = {
+        .location = {NULL, site->structural_slot_id},
+        .kind = KOVA_KVIEW_CREATE_NODE,
+        .primitive = site->primitive,
+        .dirty_tier = site->node_dirty_tier,
+        .boundary_flags = site->boundary_flags,
+    };
+    vm->current_node_override = &site_node;
+    vm->value_count = 0;
+    root_act->program = (Program){root_start + site->expr_offset, root_start + site->end_offset};
+    root_act->pc = root_act->program.start;
+    while (root_act->pc < root_act->program.end) {
+        KovaKviewStatus status = charge(vm, 1);
+        if (status != KOVA_KVIEW_OK) return status;
+        status = instruction(vm);
+        if (status != KOVA_KVIEW_OK) return status;
+    }
+    return KOVA_KVIEW_OK;
+}
+
+KovaKviewStatus kova_kview_execute_dirty(const KovaKviewBinding* binding,
+                                        const KovaKviewReactiveIndex* index,
+                                        const KovaKviewHost* host,
+                                        const uint32_t* dirty_field_indices,
+                                        size_t dirty_count,
+                                        KovaViewBudget* budget,
+                                        void* arena, size_t arena_size,
+                                        KovaKviewFrame* out,
+                                        bool* out_full_frame) {
+    if (out_full_frame) *out_full_frame = false;
+    if (!out) return KOVA_KVIEW_INVALID_ARGUMENT;
+    *out = (KovaKviewFrame){0};
+    if (!binding || !binding->module || !index || index->module != binding->module ||
+        !host || !arena || (dirty_count && !dirty_field_indices) ||
+        (binding->module->mode != MODE_NATIVE && binding->module->mode != MODE_PACKAGE) ||
+        (binding->module->mode == MODE_PACKAGE && !budget))
+        return KOVA_KVIEW_INVALID_ARGUMENT;
+
+    for (size_t i = 0; i < dirty_count; ++i) {
+        if (dirty_field_indices[i] >= index->field_count) return KOVA_KVIEW_INVALID_ARGUMENT;
+    }
+
+    if (dirty_count == 0) {
+        return KOVA_KVIEW_OK;
+    }
+
+    bool needs_full = index->has_child_views;
+    if (!needs_full) {
+        for (size_t i = 0; i < dirty_count; ++i) {
+            if (index->structural_fields[dirty_field_indices[i]]) {
+                needs_full = true;
+                break;
+            }
+        }
+    }
+    if (needs_full) {
+        if (out_full_frame) *out_full_frame = true;
+        return kova_kview_execute(binding, host, budget, arena, arena_size, out);
+    }
+
+    const size_t misalignment = (uintptr_t)arena % _Alignof(KovaKviewOp);
+    const size_t padding = misalignment ? _Alignof(KovaKviewOp) - misalignment : 0;
+    if (padding > arena_size) return KOVA_KVIEW_ARENA_FULL;
+
+    const Program full_root = program_at(binding->module->programs, binding->module->programs.bytes);
+    Activation root = {.binding = *binding, .program = full_root, .pc = full_root.start};
+    KovaKviewValue values[16];
+    KovaViewBudget pending;
+    if (budget) pending = *budget;
+
+    Vm vm = {
+        .host = host, .budget = budget ? &pending : NULL, .generation = host->generation,
+        .arena = arena, .capacity = arena_size, .front = padding, .back = arena_size,
+        .ops = (KovaKviewOp*)((uint8_t*)arena + padding),
+        .values = values, .value_capacity = sizeof(values) / sizeof(values[0]),
+        .active = &root,
+        .string_offsets = index->string_offsets,
+    };
+
+    KovaKviewStatus status = KOVA_KVIEW_OK;
+    if (dirty_count == 1) {
+        const uint32_t f = dirty_field_indices[0];
+        const uint32_t begin = index->signal_offsets[f];
+        const uint32_t end = index->signal_offsets[f + 1u];
+        for (uint32_t k = begin; k < end && status == KOVA_KVIEW_OK; ++k) {
+            const uint32_t s_idx = index->site_indices[k];
+            status = execute_site(&vm, &root, full_root.start, &index->sites[s_idx]);
+        }
+    } else if (index->site_count > 0) {
+        const size_t words = ((size_t)index->site_count + 63u) / 64u;
+        uint64_t* mask = arena_alloc(&vm, words * sizeof(uint64_t), _Alignof(uint64_t));
+        if (!mask) {
+            status = KOVA_KVIEW_ARENA_FULL;
+        } else {
+            memset(mask, 0, words * sizeof(uint64_t));
+            for (size_t i = 0; i < dirty_count; ++i) {
+                const uint32_t f = dirty_field_indices[i];
+                const uint32_t begin = index->signal_offsets[f];
+                const uint32_t end = index->signal_offsets[f + 1u];
+                for (uint32_t k = begin; k < end; ++k) {
+                    const uint32_t s_idx = index->site_indices[k];
+                    mask[s_idx >> 6] |= UINT64_C(1) << (s_idx & 63u);
+                }
+            }
+            for (size_t w = 0; w < words && status == KOVA_KVIEW_OK; ++w) {
+                uint64_t bits = mask[w];
+                while (bits && status == KOVA_KVIEW_OK) {
+                    unsigned bit_idx = 0;
+                    uint64_t tmp = bits;
+                    while ((tmp & 1u) == 0u) {
+                        tmp >>= 1u;
+                        ++bit_idx;
+                    }
+                    bits &= bits - 1u;
+                    const uint32_t s_idx = (uint32_t)((w << 6) | bit_idx);
+                    status = execute_site(&vm, &root, full_root.start, &index->sites[s_idx]);
+                }
+            }
+        }
+    }
+
+    if (status == KOVA_KVIEW_OK && host->generation != vm.generation)
+        status = KOVA_KVIEW_STALE_EVENT;
+    if (budget) {
+        budget->event_steps_used = pending.event_steps_used;
+        /* Preserve budget->live_view_nodes across incremental non-structural patches. */
+    }
+    vm.stats.arena_bytes_used = vm.front + (vm.capacity - vm.back);
+    out->stats = vm.stats;
+    if (status == KOVA_KVIEW_OK) {
+        out->ops = vm.op_count ? vm.ops : NULL;
+        out->op_count = vm.op_count;
+    }
+    return status;
 }
