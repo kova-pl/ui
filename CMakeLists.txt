@@ -75,6 +75,7 @@ find_package(Threads REQUIRED)
 add_library(kova_obs STATIC src/obs/agent_stream.cpp)
 target_include_directories(kova_obs PUBLIC include)
 target_link_libraries(kova_obs PRIVATE Threads::Threads)
+set_target_properties(kova_obs PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # The CLI process runner and state migration use the upstream host runtime ABI.
 add_library(kova_ui_runtime STATIC
@@ -178,6 +179,7 @@ add_library(kova_view_backend STATIC
 )
 target_include_directories(kova_view_backend PUBLIC include)
 target_compile_features(kova_view_backend PUBLIC cxx_std_20)
+set_target_properties(kova_view_backend PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(kova_dev STATIC
     src/dev/redbox_stream.cpp
