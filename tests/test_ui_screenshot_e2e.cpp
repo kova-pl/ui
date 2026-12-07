@@ -1,4 +1,6 @@
 #include "kova/ui/canvas.hpp"
+#include "kova/ui/sim_window.hpp"
+#include "kova/ui_host/host_scene_core.hpp"
 
 #include <cairo.h>
 #include <webp/decode.h>
@@ -429,6 +431,75 @@ ScreenshotRecord test_clipped_dirty_repaint_scene(const fs::path& out_dir) {
         W, H, png.bytes.size(), webp.bytes.size(), diff.rmse, "SoftwareReference", true};
 }
 
+ScreenshotRecord test_rich_text_span_scene(const fs::path& out_dir) {
+    constexpr int W = 360, H = 96;
+    SimWindow window({W, H});
+    const auto root = window.create_node(kNoNode, {
+        .primitive = PrimitiveKind::View,
+        .style = {
+            .width = float(W),
+            .height = float(H),
+            .padding = {16, 16, 16, 16},
+            .paint = {.bg = 0xf8fafcff},
+        },
+    });
+    const auto line = window.create_node(root, {
+        .primitive = PrimitiveKind::Text,
+        .style = {
+            .width = 328,
+            .height = 36,
+            .font_token = static_cast<uint32_t>(FontToken::Mono),
+            .font_size = 20,
+            .paint = {.color = 0x172033ff},
+        },
+        .text = "let kova = 42;",
+    });
+    const std::array<TextSpanRun, 2> runs{{
+        {0, 3, 0xd91b5cff, 0, 0},           // crimson keyword "let"
+        {4, 8, 0x0b6bcbff, 0xbae6fdff, 1},  // sky-blue selection bg + preedit underline on "kova"
+    }};
+    window.set_text_spans(line, runs);
+
+    kova::ui_host::HostSceneCore scene;
+    (void)scene.apply(window.commit());
+
+    OffscreenCanvas canvas(W, H);
+    scene.rasterize(canvas.context(), {0, 0, float(W), float(H)});
+
+    const auto png = canvas.export_image(CanvasImageFormat::PNG).result.get();
+    const auto webp = canvas.export_image(CanvasImageFormat::WebP).result.get();
+    const DecodedImage png_img = decode_png_bytes(png.bytes);
+    const DecodedImage webp_img = decode_webp_bytes(webp.bytes);
+    const auto diff = compare_images(png_img, webp_img);
+    check(diff.changed_pixels == 0 && diff.max_channel_delta == 0, "rich_text_spans PNG vs WebP parity");
+
+    // Verify background slate, crimson keyword ink, and sky-blue selection highlight pixels exist!
+    check(pixel_near(png_img.pixel(4, 4), {248, 250, 252, 255}, 3), "rich_text_spans backdrop probe");
+    bool found_crimson_ink = false;
+    bool found_selection_bg = false;
+    bool found_dark_base_ink = false;
+    for (int y = 12; y < 60; ++y) {
+        for (int x = 12; x < 300; ++x) {
+            const auto p = png_img.pixel(x, y);
+            if (p.r > 180 && p.g < 70 && p.b > 60 && p.b < 130) found_crimson_ink = true;
+            if (pixel_near(p, {186, 230, 253, 255}, 4)) found_selection_bg = true;
+            if (p.r < 45 && p.g < 55 && p.b < 75) found_dark_base_ink = true;
+        }
+    }
+    check(found_crimson_ink, "rich_text_spans rendered crimson span foreground ink");
+    check(found_selection_bg, "rich_text_spans rendered sky-blue span background highlight");
+    check(found_dark_base_ink, "rich_text_spans rendered unspanned base foreground ink");
+
+    const fs::path png_path = out_dir / "rich_text_spans.png";
+    const fs::path webp_path = out_dir / "rich_text_spans.webp";
+    write_bytes(png_path, png.bytes);
+    write_bytes(webp_path, webp.bytes);
+
+    return ScreenshotRecord{
+        "rich_text_spans", png_path.filename().string(), webp_path.filename().string(),
+        W, H, png.bytes.size(), webp.bytes.size(), diff.rmse, "SoftwareReference", true};
+}
+
 void write_manifest(const fs::path& out_dir, const std::vector<ScreenshotRecord>& records) {
     std::ostringstream os;
     os << "{\n"
@@ -477,6 +548,7 @@ int main(int argc, char** argv) {
         records.push_back(test_terminal_ansi_grid_scene(out_dir));
         records.push_back(test_animated_state_delta_scene(out_dir));
         records.push_back(test_clipped_dirty_repaint_scene(out_dir));
+        records.push_back(test_rich_text_span_scene(out_dir));
         write_manifest(out_dir, records);
 
         std::cout << "kova_ui_screenshot_e2e: passed " << records.size()

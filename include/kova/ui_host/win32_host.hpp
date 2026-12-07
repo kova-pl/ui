@@ -136,6 +136,7 @@ struct Win32ContractNode {
     std::string name;
     std::u16string name_utf16;
     std::string text;
+    std::vector<ui::TextSpanRun> text_spans;
     std::u16string text_utf16;
     ui::PreparedTextHandle prepared_text;
     float text_origin_x = 0, text_origin_y = 0;

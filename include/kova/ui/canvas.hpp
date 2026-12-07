@@ -403,6 +403,10 @@ public:
     void stroke();
     // Coordinates locate the start of the text baseline. Uses the fill style.
     void draw_text(std::string_view text, CanvasValue x, CanvasValue y, CanvasFont font = {});
+    // Renders single-line rich text with inline foreground, background, and underline spans.
+    void draw_text_spans(std::string_view text, float x, float y, CanvasFont font,
+                         std::span<const TextSpanRun> spans, uint32_t base_rgba = 0x172033ff,
+                         float opacity = 1.0f);
     // The origin is the paragraph's top-left corner. Supply one ink per span.
     void draw_paragraph_colors(const ShapedParagraph& paragraph, CanvasValue x, CanvasValue y,
                                std::span<const CanvasColor> colors);

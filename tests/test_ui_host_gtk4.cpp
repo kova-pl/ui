@@ -1982,6 +1982,30 @@ void test_native_portal_settings() {
 }
 #endif
 
+void test_text_spans_sync() {
+    SimWindow window({320, 80});
+    const auto text_id = window.create_node(kNoNode, {
+        .primitive = PrimitiveKind::Text,
+        .style = {.width = 280, .height = 24},
+        .text = "fn render() -> UiNode",
+    });
+    const std::array<TextSpanRun, 2> runs{{
+        {0, 2, 0x8125b0ff, 0, 0},
+        {15, 21, 0x0b6bcbff, 0xcfe3ffff, 1},
+    }};
+    window.set_text_spans(text_id, runs);
+
+    Gtk4NativeHost host({320, 80});
+    host.apply(window.commit());
+    const auto& node = host.node(text_id);
+    check(node.text_spans.size() == 2, "GTK4 host must retain SetTextSpans runs");
+    check(node.text_spans[0] == runs[0] && node.text_spans[1] == runs[1], "GTK4 span mismatch");
+
+    window.set_text_spans(text_id, {});
+    host.apply(window.commit());
+    check(host.node(text_id).text_spans.empty(), "GTK4 host must clear empty SetTextSpans");
+}
+
 void test_agent_bridge() {
     using kova::common::JsonReader;
     const auto code = [](const std::string& reply) {
@@ -2415,6 +2439,7 @@ int main(int argc, char** argv) {
         test_native_portal_settings,
 #endif
         test_agent_bridge,
+        test_text_spans_sync,
     };
     for (auto test : tests) test();
     std::cout << "100% PASS (" << tests.size() << '/' << tests.size() << " tests)\n";

@@ -263,6 +263,73 @@ void CanvasRecorder::draw_text(std::string_view text, CanvasValue x, CanvasValue
     append_string(bytes_, font.family);
 }
 
+void CanvasRecorder::draw_text_spans(std::string_view text, float x, float y, CanvasFont font,
+                                     std::span<const TextSpanRun> spans, uint32_t base_rgba,
+                                     float opacity) {
+    const auto to_color = [opacity](uint32_t rgba) -> CanvasColor {
+        const float r = float((rgba >> 24) & 0xff) / 255.0f;
+        const float g = float((rgba >> 16) & 0xff) / 255.0f;
+        const float b = float((rgba >> 8) & 0xff) / 255.0f;
+        const float a = (float(rgba & 0xff) / 255.0f) * std::clamp(opacity, 0.0f, 1.0f);
+        return {r, g, b, a};
+    };
+    if (text.empty()) return;
+    if (spans.empty()) {
+        set_fill_color(to_color(base_rgba));
+        draw_text(text, x, y, font);
+        return;
+    }
+    const auto metrics = measure_text(text, font);
+    const float box_top = y - metrics.ascent;
+    const float box_h = std::max(1.0f, metrics.ascent + metrics.descent);
+
+    // Pass 1: Background highlights & preedit underlines
+    for (const auto& run : spans) {
+        const size_t begin = std::min<size_t>(run.byte_begin, text.size());
+        const size_t end = std::min<size_t>(run.byte_end, text.size());
+        if (end <= begin) continue;
+        if (run.bg == 0 && (run.flags & 1u) == 0) continue;
+        const float x0 = begin == 0 ? x : x + measure_text(text.substr(0, begin), font).width;
+        const float x1 = x + measure_text(text.substr(0, end), font).width;
+        if (x1 <= x0) continue;
+        if (run.bg != 0) {
+            begin_path();
+            rect(x0, box_top, x1 - x0, box_h);
+            set_fill_color(to_color(run.bg));
+            fill();
+        }
+        if ((run.flags & 1u) != 0) {
+            const uint32_t ul_rgba = run.color ? run.color : base_rgba;
+            begin_path();
+            rect(x0, y + 1.0f, x1 - x0, 1.25f);
+            set_fill_color(to_color(ul_rgba));
+            fill();
+        }
+    }
+
+    // Pass 2: Segmented foreground glyph runs
+    size_t pos = 0;
+    const auto draw_seg = [&](size_t begin, size_t end, uint32_t rgba) {
+        if (end <= begin) return;
+        const float seg_x = begin == 0 ? x : x + measure_text(text.substr(0, begin), font).width;
+        set_fill_color(to_color(rgba));
+        draw_text(text.substr(begin, end - begin), seg_x, y, font);
+    };
+    for (const auto& run : spans) {
+        const size_t begin = std::min<size_t>(run.byte_begin, text.size());
+        const size_t end = std::min<size_t>(run.byte_end, text.size());
+        if (begin > pos) draw_seg(pos, begin, base_rgba);
+        if (end > begin) {
+            const size_t actual_begin = std::max(pos, begin);
+            if (end > actual_begin) {
+                draw_seg(actual_begin, end, run.color ? run.color : base_rgba);
+                pos = end;
+            }
+        }
+    }
+    if (pos < text.size()) draw_seg(pos, text.size(), base_rgba);
+}
+
 void CanvasRecorder::draw_paragraph_colors(const ShapedParagraph& paragraph, CanvasValue x, CanvasValue y,
                                            std::span<const CanvasColor> colors) {
     if (colors.size() != paragraph.span_count()) throw std::invalid_argument("wrong paragraph color count");

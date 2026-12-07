@@ -70,10 +70,7 @@ bool ascii_ident_continue(char c) {
     return ascii_ident_start(c) || ascii_digit(c) || c == '-';
 }
 
-bool valid_viewport(Viewport viewport) {
-    return std::isfinite(viewport.w) && std::isfinite(viewport.h) &&
-           viewport.w >= 0 && viewport.h >= 0;
-}
+bool valid_viewport(Viewport viewport) { return HostSceneCore::valid_viewport(viewport); }
 
 bool valid_rect(Rect rect) {
     return std::isfinite(rect.x) && std::isfinite(rect.y) &&
@@ -81,18 +78,8 @@ bool valid_rect(Rect rect) {
            rect.w >= 0 && rect.h >= 0;
 }
 
-bool valid_composite(const Composite& composite) {
-    const float values[] = {
-        composite.a, composite.b, composite.c, composite.d, composite.tx, composite.ty,
-        composite.opacity, composite.scroll_x, composite.scroll_y,
-    };
-    return std::all_of(std::begin(values), std::end(values),
-                       [](float value) { return std::isfinite(value); });
-}
-
-bool valid_paint(const Paint& paint) {
-    return std::isfinite(paint.radius) && paint.radius >= 0;
-}
+bool valid_composite(const Composite& composite) { return HostSceneCore::valid_composite(composite); }
+bool valid_paint(const Paint& paint) { return HostSceneCore::valid_paint(paint); }
 
 void validate_gpu_frame(const Gtk4GpuFrame& frame) {
     if (!frame.width || !frame.height || frame.width > INT_MAX || frame.height > INT_MAX ||
@@ -135,19 +122,7 @@ size_t tier_index(DirtyTier tier) {
     return index;
 }
 
-void json_string(std::ostream& out, std::string_view value) {
-    out << '"';
-    constexpr char hex[] = "0123456789abcdef";
-    for (const unsigned char byte : value) {
-        if (byte < 32) {
-            out << "\\u00" << hex[byte >> 4] << hex[byte & 15];
-        } else {
-            if (byte == '"' || byte == '\\') out << '\\';
-            out << static_cast<char>(byte);
-        }
-    }
-    out << '"';
-}
+void json_string(std::ostream& out, std::string_view value) { HostSceneCore::write_json_string(out, value); }
 
 #if defined(KOVA_HAVE_GTK4)
 template <class T>
@@ -219,14 +194,47 @@ bool text_font_semibold(uint32_t token) {
 }
 
 void configure_text_layout(PangoLayout* layout, std::string_view text, int wrap_width,
-                           bool tabular_nums) {
+                           bool tabular_nums, std::span<const ui::TextSpanRun> spans = {}) {
     if (text.size() > INT_MAX) throw std::length_error("GTK4 text exceeds Pango length limit");
     pango_layout_set_text(layout, text.empty() ? "" : text.data(), static_cast<int>(text.size()));
     pango_layout_set_width(layout, wrap_width);
     pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
-    if (tabular_nums) {
+    if (tabular_nums || !spans.empty()) {
         auto* attrs = pango_attr_list_new();
-        pango_attr_list_insert(attrs, pango_attr_font_features_new("tnum=1"));
+        if (tabular_nums) {
+            pango_attr_list_insert(attrs, pango_attr_font_features_new("tnum=1"));
+        }
+        const auto to_pango16 = [](uint32_t byte_val) -> guint16 {
+            const uint32_t v = byte_val & 0xffu;
+            return static_cast<guint16>((v << 8) | v);
+        };
+        for (const auto& run : spans) {
+            const guint start = static_cast<guint>(std::min<size_t>(run.byte_begin, text.size()));
+            const guint end = static_cast<guint>(std::min<size_t>(run.byte_end, text.size()));
+            if (end <= start) continue;
+            const auto add_attr = [&](PangoAttribute* attr) {
+                attr->start_index = start;
+                attr->end_index = end;
+                pango_attr_list_insert(attrs, attr);
+            };
+            if (run.color != 0) {
+                add_attr(pango_attr_foreground_new(to_pango16(run.color >> 24),
+                                                   to_pango16(run.color >> 16),
+                                                   to_pango16(run.color >> 8)));
+                if ((run.color & 0xffu) < 0xffu)
+                    add_attr(pango_attr_foreground_alpha_new(to_pango16(run.color)));
+            }
+            if (run.bg != 0) {
+                add_attr(pango_attr_background_new(to_pango16(run.bg >> 24),
+                                                   to_pango16(run.bg >> 16),
+                                                   to_pango16(run.bg >> 8)));
+                if ((run.bg & 0xffu) < 0xffu)
+                    add_attr(pango_attr_background_alpha_new(to_pango16(run.bg)));
+            }
+            if ((run.flags & 1u) != 0) {
+                add_attr(pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
+            }
+        }
         pango_layout_set_attributes(layout, attrs);
         pango_attr_list_unref(attrs);
     }
@@ -324,6 +332,7 @@ struct NativeTextLayout {
     float font_size;
     float width;
     bool tabular_nums;
+    std::vector<ui::TextSpanRun> spans;
 };
 
 struct KovaGtkText {
@@ -353,7 +362,7 @@ PangoLayout* kova_gtk_text_prepare(KovaGtkText& text) {
         text.context_serial != serial) {
         g_clear_object(&text.shaped);
         text.shaped = pango_layout_new(context);
-        configure_text_layout(text.shaped, data.source, wrap_width, data.tabular_nums);
+        configure_text_layout(text.shaped, data.source, wrap_width, data.tabular_nums, data.spans);
         text.context_serial = serial;
         g_clear_pointer(&text.glyph_node, gsk_render_node_unref);
     } else if (pango_layout_get_width(text.shaped) != wrap_width) {
@@ -1361,7 +1370,6 @@ struct Gtk4NativeHost::Impl {
 
     struct NodeState {
         HostNode node;
-        std::vector<ui::TextSpanRun> text_spans;
         std::array<Spring, 9> springs;
         std::array<float, 2> mount_scroll{};
         bool has_composite = false;
@@ -1965,7 +1973,10 @@ struct Gtk4NativeHost::Impl {
             case ui::MountOpcode::SetTextSpans: {
                 count_tier(DirtyTier::DIRTY_PAINT);
                 auto& state = require(op.node_id);
-                state.text_spans = batch.text_spans(op.payload.text_spans);
+                state.node.text_spans = batch.text_spans(op.payload.text_spans);
+#if defined(KOVA_HAVE_GTK4)
+                if (native_initialized) mark_native_dirty(state, kNativeTextDirty);
+#endif
                 break;
             }
             default:
@@ -2522,11 +2533,12 @@ struct Gtk4NativeHost::Impl {
             native_install_style_provider(native.widget, native.font_provider, css.str(),
                                           GTK_STYLE_PROVIDER_PRIORITY_THEME + 1);
         } else if (old->source == node.text && old->width == width &&
-                   old->tabular_nums == node.tabular_nums) {
+                   old->tabular_nums == node.tabular_nums &&
+                   old->spans == node.text_spans) {
             return;
         }
         auto next = std::make_unique<NativeTextLayout>(
-            NativeTextLayout{node.text, node.font_token, node.font_size, width, node.tabular_nums});
+            NativeTextLayout{node.text, node.font_token, node.font_size, width, node.tabular_nums, node.text_spans});
         delete std::exchange(text.layout, next.release());
         text.context_serial = 0;
         gtk_widget_queue_draw(native.widget);
