@@ -54,3 +54,17 @@ frame/switch.
 ```sh
 ctest --test-dir build -R 'b9|runtime_bench|reactive_10k' --output-on-failure
 ```
+
+## MyGo 1.0 head-to-head comparison (`kova_ui_mygo_bench`)
+
+```sh
+./build/benchmarks/kova_ui_mygo_bench --runs=6 --benchtime-ms=120
+./build/benchmarks/kova_ui_mygo_bench --json
+```
+
+Reproduces 17 retained-UI and application-scene workloads modeled after
+`egoist/mygo` (`ui/framecost_bench_test.go`, `ui/animated_bench_test.go`,
+`ui/list_bench_test.go`, `ui/diffscene_bench_test.go`, `ui/stress_bench_test.go`,
+and `benchmarks/mygo/main.go`), reporting median/P95 latency, process-wide heap
+bytes and allocations per operation, emitted `MountBatch` ops, and relayout
+node counts.
