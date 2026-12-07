@@ -30,6 +30,7 @@ kova_ui_test(test_ui_host_android test_ui_host_android.cpp kova_ui_host_android)
 
 kova_ui_test(kova_ui_conformance_tests test_ui_conformance.cpp kova_ui_conformance)
 kova_ui_test(kova_ui_canvas_tests test_ui_canvas.cpp kova_ui PkgConfig::KOVA_CANVAS PkgConfig::KOVA_WEBP)
+kova_ui_test(kova_ui_screenshot_e2e_tests test_ui_screenshot_e2e.cpp kova_ui PkgConfig::KOVA_CANVAS PkgConfig::KOVA_WEBP)
 target_compile_definitions(kova_ui_conformance_tests PRIVATE
     KOVA_UI_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
