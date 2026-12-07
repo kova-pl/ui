@@ -40,5 +40,6 @@ Rect clip_bounds(cairo_t* cr);
 Rect intersect(Rect a, Rect b);
 Rect unite(Rect a, Rect b);
 double shadow_radius(const Shadow& shadow);
+void add_damage_rect(std::vector<Rect>& damage, Rect rect);
 
 } // namespace kova::ui::canvas_detail

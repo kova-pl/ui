@@ -109,6 +109,11 @@ inline bool valid_bitmap_size(uint32_t width, uint32_t height) {
 }
 
 inline uint32_t canvas_word(CanvasFrame bytes) noexcept {
+    if constexpr (std::endian::native == std::endian::little) {
+        uint32_t value = 0;
+        std::memcpy(&value, bytes.data(), sizeof(value));
+        return value;
+    }
     uint32_t value = 0;
     for (unsigned i = 0; i < 4; ++i)
         value |= std::to_integer<uint32_t>(bytes[i]) << (8 * i);

@@ -57,24 +57,66 @@ cairo_fill_rule_t fill_rule(bool even_odd) {
     return even_odd ? CAIRO_FILL_RULE_EVEN_ODD : CAIRO_FILL_RULE_WINDING;
 }
 
+uint64_t hash_bitmap_bytes(CanvasFrame payload) noexcept {
+    uint64_t h = 14695981039346656037ull ^ payload.size();
+    const auto* p = reinterpret_cast<const uint8_t*>(payload.data());
+    const size_t n = payload.size();
+    const size_t step = n > 4096 ? (n / 256) & ~size_t{7} : 8;
+    for (size_t i = 0; i + 8 <= n; i += step ? step : 8) {
+        uint64_t word = 0;
+        std::memcpy(&word, p + i, sizeof(word));
+        h = (h ^ word) * 1099511628211ull;
+    }
+    return h;
+}
+
 Surface bitmap_surface(const CanvasCommand& cmd) {
+    struct CachedBitmap {
+        uint32_t width = 0, height = 0;
+        uint64_t hash = 0;
+        std::vector<std::byte> raw;
+        Surface surface{nullptr, cairo_surface_destroy};
+    };
+    thread_local CachedBitmap cache;
+    const uint64_t h = hash_bitmap_bytes(cmd.payload);
+    if (cache.surface && cache.width == cmd.bitmap_width && cache.height == cmd.bitmap_height &&
+        cache.hash == h && cache.raw.size() == cmd.payload.size() &&
+        std::memcmp(cache.raw.data(), cmd.payload.data(), cmd.payload.size()) == 0) {
+        return Surface(cairo_surface_reference(cache.surface.get()), cairo_surface_destroy);
+    }
+
     Surface surface(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cmd.bitmap_width, cmd.bitmap_height),
                     cairo_surface_destroy);
     check_status(cairo_surface_status(surface.get()));
     auto* pixels = cairo_image_surface_get_data(surface.get());
     const auto stride = cairo_image_surface_get_stride(surface.get());
+    const auto* src_bytes = reinterpret_cast<const uint8_t*>(cmd.payload.data());
     for (uint32_t y = 0; y < cmd.bitmap_height; ++y) {
+        const uint8_t* row_in = src_bytes + size_t{y} * cmd.bitmap_width * 4;
+        auto* row_out = reinterpret_cast<uint32_t*>(pixels + y * size_t(stride));
         for (uint32_t x = 0; x < cmd.bitmap_width; ++x) {
-            const auto offset = (size_t{y} * cmd.bitmap_width + x) * 4;
-            const auto alpha = std::to_integer<uint32_t>(cmd.payload[offset + 3]);
-            const auto channel = [&](size_t component) {
-                return (std::to_integer<uint32_t>(cmd.payload[offset + component]) * alpha + 127) / 255;
-            };
-            const uint32_t argb = (alpha << 24) | (channel(0) << 16) | (channel(1) << 8) | channel(2);
-            std::memcpy(pixels + y * size_t(stride) + size_t{x} * 4, &argb, sizeof(argb));
+            const uint8_t* px = row_in + size_t{x} * 4;
+            const uint32_t alpha = px[3];
+            if (alpha == 255u) {
+                row_out[x] = 0xff000000u | (uint32_t{px[0]} << 16) | (uint32_t{px[1]} << 8) | uint32_t{px[2]};
+            } else if (alpha == 0u) {
+                row_out[x] = 0u;
+            } else {
+                const uint32_t r = (uint32_t{px[0]} * alpha + 127u) / 255u;
+                const uint32_t g = (uint32_t{px[1]} * alpha + 127u) / 255u;
+                const uint32_t b = (uint32_t{px[2]} * alpha + 127u) / 255u;
+                row_out[x] = (alpha << 24) | (r << 16) | (g << 8) | b;
+            }
         }
     }
     cairo_surface_mark_dirty(surface.get());
+    if (cmd.payload.size() <= 1024 * 1024) {
+        cache.width = cmd.bitmap_width;
+        cache.height = cmd.bitmap_height;
+        cache.hash = h;
+        cache.raw.assign(cmd.payload.begin(), cmd.payload.end());
+        cache.surface.reset(cairo_surface_reference(surface.get()));
+    }
     return surface;
 }
 
@@ -496,23 +538,29 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
         case CanvasOpcode::LinearGradient:
         case CanvasOpcode::RadialGradient: {
             gradient = v[0] == 0 ? &state.fill : &state.stroke;
-            auto* pattern = op.opcode == CanvasOpcode::LinearGradient
-                ? cairo_pattern_create_linear(v[1], v[2], v[3], v[4])
-                : cairo_pattern_create_radial(v[1], v[2], std::max(0., v[3]), v[4], v[5], std::max(0., v[6]));
-            gradient->gradient = {pattern, cairo_pattern_destroy};
-            check_status(cairo_pattern_status(pattern));
-            cairo_pattern_set_extend(pattern, CAIRO_EXTEND_PAD);
-            cairo_get_matrix(cr, &gradient->gradient_transform);
+            if (!compare) {
+                auto* pattern = op.opcode == CanvasOpcode::LinearGradient
+                    ? cairo_pattern_create_linear(v[1], v[2], v[3], v[4])
+                    : cairo_pattern_create_radial(v[1], v[2], std::max(0., v[3]), v[4], v[5], std::max(0., v[6]));
+                gradient->gradient = {pattern, cairo_pattern_destroy};
+                check_status(cairo_pattern_status(pattern));
+                cairo_pattern_set_extend(pattern, CAIRO_EXTEND_PAD);
+                cairo_get_matrix(cr, &gradient->gradient_transform);
+            } else {
+                gradient->gradient.reset();
+            }
             gradient->changed = changed || state.transform_changed;
             break;
         }
         case CanvasOpcode::ColorStop: {
             if (!gradient) throw std::invalid_argument("canvas color stop without a gradient");
-            const auto c = color(v.data() + 1);
-            cairo_pattern_add_color_stop_rgba(gradient->gradient.get(), std::clamp(v[0], 0., 1.),
-                                             c[0], c[1], c[2], c[3]);
+            if (!compare) {
+                const auto c = color(v.data() + 1);
+                cairo_pattern_add_color_stop_rgba(gradient->gradient.get(), std::clamp(v[0], 0., 1.),
+                                                 c[0], c[1], c[2], c[3]);
+                check_status(cairo_pattern_status(gradient->gradient.get()));
+            }
             gradient->changed |= changed;
-            check_status(cairo_pattern_status(gradient->gradient.get()));
             break;
         }
         case CanvasOpcode::Shadow:
@@ -526,17 +574,24 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
             break;
         case CanvasOpcode::Fill:
             if (draw) {
-                cairo_set_fill_rule(cr, fill_rule(v[0] != 0));
-                draw(cr, {false, mask_changed || changed || path_changed || state.clip_changed ||
-                                  state.fill.changed || state.shadow_changed,
-                          state.shadow, set_source(cr, state.fill)});
+                const bool affected = mask_changed || changed || path_changed || state.clip_changed ||
+                                      state.fill.changed || state.shadow_changed;
+                if (!compare || affected) {
+                    cairo_set_fill_rule(cr, fill_rule(v[0] != 0));
+                    draw(cr, {false, affected, state.shadow,
+                              compare ? cairo_matrix_t{} : set_source(cr, state.fill)});
+                }
             }
             break;
         case CanvasOpcode::Stroke:
             if (draw && state.transform_valid && cairo_get_line_width(cr) > 0) {
-                draw(cr, {true, mask_changed || path_changed || state.transform_changed || state.clip_changed ||
-                                 state.width_changed || state.stroke.changed || state.shadow_changed,
-                          state.shadow, set_source(cr, state.stroke)});
+                const bool affected = mask_changed || path_changed || state.transform_changed ||
+                                      state.clip_changed || state.width_changed || state.stroke.changed ||
+                                      state.shadow_changed;
+                if (!compare || affected) {
+                    draw(cr, {true, affected, state.shadow,
+                              compare ? cairo_matrix_t{} : set_source(cr, state.stroke)});
+                }
             }
             break;
         case CanvasOpcode::DrawText: {
@@ -618,10 +673,12 @@ bool replay(cairo_t* cr, CanvasFrame frame, AnimSnapshot slots,
                 cairo_save(cr);
             }
             gradient = &mask.paint;
-            auto* pattern = cairo_pattern_create_linear(v[0], v[1], v[2], v[3]);
-            gradient->gradient = {pattern, cairo_pattern_destroy};
-            check_status(cairo_pattern_status(pattern));
-            cairo_pattern_set_extend(pattern, CAIRO_EXTEND_PAD);
+            if (!compare) {
+                auto* pattern = cairo_pattern_create_linear(v[0], v[1], v[2], v[3]);
+                gradient->gradient = {pattern, cairo_pattern_destroy};
+                check_status(cairo_pattern_status(pattern));
+                cairo_pattern_set_extend(pattern, CAIRO_EXTEND_PAD);
+            }
             gradient->changed = changed || state.transform_changed;
             break;
         }
@@ -695,6 +752,335 @@ Rect unite(Rect a, Rect b) {
 
 double shadow_radius(const Shadow& shadow) { return std::ceil(shadow.blur); }
 
+void add_damage_rect(std::vector<Rect>& damage, Rect rect) {
+    if (rect.w <= 0 || rect.h <= 0) return;
+    bool merged = true;
+    while (merged) {
+        merged = false;
+        for (size_t i = 0; i < damage.size();) {
+            const auto overlap = intersect(rect, damage[i]);
+            if (overlap.w > 0 && overlap.h > 0) {
+                rect = unite(rect, damage[i]);
+                damage[i] = damage.back();
+                damage.pop_back();
+                merged = true;
+            } else {
+                ++i;
+            }
+        }
+    }
+    damage.push_back(rect);
+}
+
+namespace {
+
+struct AnalyticalState {
+    cairo_matrix_t transform{1, 0, 0, 1, 0, 0};
+    Rect clip{};
+    Shadow shadow{};
+    double line_width = 1.0;
+    bool transform_valid = true;
+    bool transform_changed = false;
+    bool clip_changed = false;
+    bool fill_changed = false;
+    bool stroke_changed = false;
+    bool width_changed = false;
+    bool shadow_changed = false;
+};
+
+Rect transform_rect_aabb(const cairo_matrix_t& m, double x, double y, double w, double h) noexcept;
+
+struct AnalyticalPath {
+    bool empty = true;
+    bool has_bounds = false;
+    bool deferred_local = false;
+    bool axis_aligned_rect = false;
+    double lx = 0, ly = 0, lw = 0, lh = 0;
+    cairo_matrix_t deferred_m{};
+    Rect bounds_box{};
+
+    void clear() noexcept {
+        empty = true;
+        has_bounds = false;
+        deferred_local = false;
+        axis_aligned_rect = false;
+    }
+    Rect materialize() noexcept {
+        if (deferred_local) {
+            bounds_box = (deferred_m.xy == 0.0 && deferred_m.yx == 0.0)
+                ? bounds(std::min(deferred_m.xx * lx + deferred_m.x0, deferred_m.xx * (lx + lw) + deferred_m.x0),
+                         std::min(deferred_m.yy * ly + deferred_m.y0, deferred_m.yy * (ly + lh) + deferred_m.y0),
+                         std::max(deferred_m.xx * lx + deferred_m.x0, deferred_m.xx * (lx + lw) + deferred_m.x0),
+                         std::max(deferred_m.yy * ly + deferred_m.y0, deferred_m.yy * (ly + lh) + deferred_m.y0))
+                : transform_rect_aabb(deferred_m, lx, ly, lw, lh);
+            deferred_local = false;
+        }
+        return bounds_box;
+    }
+    void add_local_rect(const cairo_matrix_t& m, double x, double y, double w, double h, bool axis_rect) noexcept {
+        if (empty) {
+            empty = false;
+            has_bounds = true;
+            deferred_local = true;
+            axis_aligned_rect = axis_rect;
+            lx = x; ly = y; lw = w; lh = h;
+            deferred_m = m;
+        } else {
+            (void)materialize();
+            axis_aligned_rect = false;
+            const Rect box = transform_rect_aabb(m, x, y, w, h);
+            if (box.w > 0 && box.h > 0) {
+                bounds_box = bounds_box.w > 0 && bounds_box.h > 0 ? unite(bounds_box, box) : box;
+            }
+        }
+    }
+};
+
+void apply_matrix(AnalyticalState& st, const cairo_matrix_t& adj, bool changed) noexcept {
+    cairo_matrix_multiply(&st.transform, &adj, &st.transform);
+    cairo_matrix_t inv = st.transform;
+    st.transform_valid = cairo_matrix_invert(&inv) == CAIRO_STATUS_SUCCESS &&
+        std::isfinite(inv.xx) && std::isfinite(inv.xy) && std::isfinite(inv.yx) &&
+        std::isfinite(inv.yy) && std::isfinite(inv.x0) && std::isfinite(inv.y0);
+    st.transform_changed |= changed;
+}
+
+Rect transform_rect_aabb(const cairo_matrix_t& m, double x, double y, double w, double h) noexcept {
+    if (w == 0.0 || h == 0.0) return {};
+    std::array<double, 4> xs{x, x + w, x, x + w};
+    std::array<double, 4> ys{y, y, y + h, y + h};
+    for (size_t i = 0; i < 4; ++i) cairo_matrix_transform_point(&m, &xs[i], &ys[i]);
+    const auto [min_x, max_x] = std::minmax_element(xs.begin(), xs.end());
+    const auto [min_y, max_y] = std::minmax_element(ys.begin(), ys.end());
+    return bounds(*min_x, *min_y, *max_x, *max_y);
+}
+
+void emit_analytical_damage(std::vector<Rect>& damage, Rect viewport, const AnalyticalState& st, Rect area) {
+    if (area.w <= 0 || area.h <= 0) return;
+    const Rect clip = intersect(viewport, st.clip);
+    if (clip.w <= 0 || clip.h <= 0) return;
+    const auto push_padded = [&](double left, double top, double right, double bottom) {
+        const Rect r = intersect(clip, bounds(std::floor(left - 1), std::floor(top - 1),
+                                              std::ceil(right + 1), std::ceil(bottom + 1)));
+        add_damage_rect(damage, r);
+    };
+    const double right = double(area.x) + area.w;
+    const double bottom = double(area.y) + area.h;
+    push_padded(area.x, area.y, right, bottom);
+    if (st.shadow.color[3] > 0) {
+        const double r = shadow_radius(st.shadow);
+        push_padded(area.x + st.shadow.x - r, area.y + st.shadow.y - r,
+                    right + st.shadow.x + r, bottom + st.shadow.y + r);
+    }
+}
+
+bool try_compute_analytical_damage(CanvasFrame frame, AnimSnapshot before, AnimSnapshot after,
+                                   Rect viewport, std::vector<Rect>& out_damage) {
+    AnalyticalState s0{.clip = viewport}, s1{.clip = viewport};
+    AnalyticalPath p0, p1;
+    std::vector<std::pair<AnalyticalState, AnalyticalState>> stack;
+    struct MaskPair {
+        AnalyticalState saved0, saved1;
+        bool changed = false;
+        size_t save_depth = 0;
+    };
+    std::vector<MaskPair> masks;
+    enum class GradTarget { None, Fill, Stroke, Mask };
+    GradTarget grad_target = GradTarget::None;
+    bool path_changed = false;
+    std::vector<Rect> local_damage;
+
+    CanvasCommandReader reader(frame);
+    while (!reader.done()) {
+        const auto cmd = reader.next();
+        const auto& op = cmd.op;
+        std::array<double, 7> v0{}, v1{};
+        bool changed = false;
+        if (op.animated_operands == 0) {
+            for (unsigned i = 0; i < op.operand_count; ++i) {
+                v0[i] = v1[i] = std::bit_cast<float>(cmd.words[i]);
+            }
+        } else {
+            for (unsigned i = 0; i < op.operand_count; ++i) {
+                const auto w = cmd.words[i];
+                if (op.animated_operands & (1u << i)) {
+                    v0[i] = resolve(w, before);
+                    v1[i] = resolve(w, after);
+                    changed |= (v0[i] != v1[i]);
+                } else {
+                    v0[i] = v1[i] = std::bit_cast<float>(w);
+                }
+            }
+        }
+
+        const bool mask_changed = std::ranges::any_of(masks, [](const MaskPair& m) { return m.changed; });
+        if (op.opcode != CanvasOpcode::ColorStop) grad_target = GradTarget::None;
+        if (op.opcode >= CanvasOpcode::MoveTo && op.opcode <= CanvasOpcode::ClosePath) {
+            path_changed |= changed || s0.transform_changed;
+        }
+
+        cairo_matrix_t m0, m1;
+        switch (op.opcode) {
+        case CanvasOpcode::BeginPath:
+            p0.clear();
+            p1.clear();
+            path_changed = false;
+            break;
+        case CanvasOpcode::ClosePath:
+            break;
+        case CanvasOpcode::Rect: {
+            if (s0.transform_valid) {
+                const bool axis0 = (s0.transform.xy == 0.0 && s0.transform.yx == 0.0);
+                p0.add_local_rect(s0.transform, v0[0], v0[1], v0[2], v0[3], axis0);
+            }
+            if (s1.transform_valid) {
+                const bool axis1 = (s1.transform.xy == 0.0 && s1.transform.yx == 0.0);
+                p1.add_local_rect(s1.transform, v1[0], v1[1], v1[2], v1[3], axis1);
+            }
+            break;
+        }
+        case CanvasOpcode::RoundedRect: {
+            if ((s0.transform_valid && (s0.transform.xy != 0.0 || s0.transform.yx != 0.0)) ||
+                (s1.transform_valid && (s1.transform.xy != 0.0 || s1.transform.yx != 0.0))) {
+                return false;
+            }
+            if (s0.transform_valid) {
+                const double r0 = std::clamp(v0[4], 0., std::min(std::abs(v0[2]), std::abs(v0[3])) * .5);
+                p0.add_local_rect(s0.transform, v0[0], v0[1], v0[2], v0[3], r0 == 0.0);
+            }
+            if (s1.transform_valid) {
+                const double r1 = std::clamp(v1[4], 0., std::min(std::abs(v1[2]), std::abs(v1[3])) * .5);
+                p1.add_local_rect(s1.transform, v1[0], v1[1], v1[2], v1[3], r1 == 0.0);
+            }
+            break;
+        }
+        case CanvasOpcode::Save:
+            stack.emplace_back(s0, s1);
+            break;
+        case CanvasOpcode::Restore:
+            if (!masks.empty() && masks.back().save_depth == stack.size())
+                throw std::invalid_argument("canvas restore crosses a mask");
+            if (!stack.empty()) {
+                std::tie(s0, s1) = stack.back();
+                stack.pop_back();
+            }
+            break;
+        case CanvasOpcode::Translate:
+            cairo_matrix_init_translate(&m0, v0[0], v0[1]);
+            apply_matrix(s0, m0, changed);
+            if (changed) cairo_matrix_init_translate(&m1, v1[0], v1[1]); else m1 = m0;
+            apply_matrix(s1, m1, changed);
+            break;
+        case CanvasOpcode::Rotate:
+            cairo_matrix_init_rotate(&m0, v0[0]);
+            apply_matrix(s0, m0, changed);
+            if (changed) cairo_matrix_init_rotate(&m1, v1[0]); else m1 = m0;
+            apply_matrix(s1, m1, changed);
+            break;
+        case CanvasOpcode::Scale:
+            cairo_matrix_init_scale(&m0, v0[0], v0[1]);
+            apply_matrix(s0, m0, changed);
+            if (changed) cairo_matrix_init_scale(&m1, v1[0], v1[1]); else m1 = m0;
+            apply_matrix(s1, m1, changed);
+            break;
+        case CanvasOpcode::Transform:
+            cairo_matrix_init(&m0, v0[0], v0[1], v0[2], v0[3], v0[4], v0[5]);
+            apply_matrix(s0, m0, changed);
+            if (changed) cairo_matrix_init(&m1, v1[0], v1[1], v1[2], v1[3], v1[4], v1[5]); else m1 = m0;
+            apply_matrix(s1, m1, changed);
+            break;
+        case CanvasOpcode::FillColor:
+            s0.fill_changed = s1.fill_changed = changed;
+            break;
+        case CanvasOpcode::StrokeColor:
+            s0.stroke_changed = s1.stroke_changed = changed;
+            break;
+        case CanvasOpcode::StrokeWidth:
+            s0.line_width = std::max(0., v0[0]);
+            s1.line_width = std::max(0., v1[0]);
+            s0.width_changed = s1.width_changed = changed;
+            break;
+        case CanvasOpcode::LinearGradient:
+        case CanvasOpcode::RadialGradient: {
+            const bool is_fill = (v0[0] == 0.0);
+            if ((v1[0] == 0.0) != is_fill) return false;
+            grad_target = is_fill ? GradTarget::Fill : GradTarget::Stroke;
+            const bool gc = changed || s0.transform_changed;
+            if (is_fill) s0.fill_changed = s1.fill_changed = gc;
+            else s0.stroke_changed = s1.stroke_changed = gc;
+            break;
+        }
+        case CanvasOpcode::ColorStop:
+            if (grad_target == GradTarget::None)
+                throw std::invalid_argument("canvas color stop without a gradient");
+            if (grad_target == GradTarget::Fill) { s0.fill_changed |= changed; s1.fill_changed |= changed; }
+            else if (grad_target == GradTarget::Stroke) { s0.stroke_changed |= changed; s1.stroke_changed |= changed; }
+            else if (!masks.empty()) { masks.back().changed |= changed; }
+            break;
+        case CanvasOpcode::Shadow:
+            s0.shadow = {color(v0.data()), v0[4], v0[5], std::max(0., v0[6])};
+            s1.shadow = {color(v1.data()), v1[4], v1[5], std::max(0., v1[6])};
+            s0.shadow_changed = s1.shadow_changed = changed;
+            break;
+        case CanvasOpcode::Clip:
+            if (!p0.axis_aligned_rect || !p1.axis_aligned_rect) return false;
+            s0.clip = intersect(s0.clip, p0.materialize());
+            s1.clip = intersect(s1.clip, p1.materialize());
+            s0.clip_changed |= path_changed || changed;
+            s1.clip_changed |= path_changed || changed;
+            break;
+        case CanvasOpcode::Fill: {
+            if (!p0.empty && !p0.has_bounds) return false;
+            if (!p1.empty && !p1.has_bounds) return false;
+            const bool affected = mask_changed || changed || path_changed || s0.clip_changed ||
+                                  s0.fill_changed || s0.shadow_changed;
+            if (affected) {
+                if (p0.has_bounds) emit_analytical_damage(local_damage, viewport, s0, p0.materialize());
+                if (p1.has_bounds) emit_analytical_damage(local_damage, viewport, s1, p1.materialize());
+            }
+            break;
+        }
+        case CanvasOpcode::DrawBitmap: {
+            const bool affected = mask_changed || changed || s0.transform_changed ||
+                                  s0.clip_changed || s0.shadow_changed;
+            if (affected) {
+                if (s0.transform_valid && v0[2] > 0 && v0[3] > 0) {
+                    emit_analytical_damage(local_damage, viewport, s0,
+                                           transform_rect_aabb(s0.transform, v0[0], v0[1], v0[2], v0[3]));
+                }
+                if (s1.transform_valid && v1[2] > 0 && v1[3] > 0) {
+                    emit_analytical_damage(local_damage, viewport, s1,
+                                           transform_rect_aabb(s1.transform, v1[0], v1[1], v1[2], v1[3]));
+                }
+            }
+            break;
+        }
+        case CanvasOpcode::ParagraphGeometry:
+            break;
+        case CanvasOpcode::PushLinearGradientMask:
+            if (masks.size() == CanvasTape::max_mask_depth)
+                throw std::invalid_argument("canvas mask stack too deep");
+            masks.push_back({s0, s1, changed || s0.transform_changed, stack.size()});
+            grad_target = GradTarget::Mask;
+            break;
+        case CanvasOpcode::PopMask:
+            if (masks.empty() || masks.back().save_depth != stack.size())
+                throw std::invalid_argument("unbalanced canvas mask");
+            s0 = masks.back().saved0;
+            s1 = masks.back().saved1;
+            masks.pop_back();
+            break;
+        default:
+            return false;
+        }
+    }
+    if (!masks.empty()) throw std::invalid_argument("unclosed canvas mask");
+    out_damage = std::move(local_damage);
+    return true;
+}
+
+} // namespace
+
 } // namespace canvas_detail
 
 using namespace canvas_detail;
@@ -754,35 +1140,25 @@ std::vector<Rect> compute_damage_rects(CanvasFrame frame, AnimSnapshot before,
                                        AnimSnapshot after, Rect viewport) {
     std::vector<Rect> damage;
     if (viewport.w <= 0 || viewport.h <= 0 || std::ranges::equal(before, after)) return damage;
+    if (try_compute_analytical_damage(frame, before, after, viewport, damage)) return damage;
 
     const auto add = [&](cairo_t* cr, const Draw& draw) {
         if (!draw.changed) return;
         const auto area = path_bounds(cr, draw.stroke);
         if (area.w <= 0 || area.h <= 0) return;
         const auto clip = intersect(viewport, clip_bounds(cr));
-        const auto add_rect = [&](double left, double top, double right, double bottom) {
-            Rect rect = intersect(clip, bounds(std::floor(left - 1), std::floor(top - 1),
-                                               std::ceil(right + 1), std::ceil(bottom + 1)));
-            if (rect.w <= 0 || rect.h <= 0) return;
-            for (size_t i = 0; i < damage.size();) {
-                const auto overlap = intersect(rect, damage[i]);
-                if (overlap.w > 0 && overlap.h > 0) {
-                    rect = unite(rect, damage[i]);
-                    damage.erase(damage.begin() + static_cast<std::ptrdiff_t>(i));
-                    i = 0;
-                } else {
-                    ++i;
-                }
-            }
-            damage.push_back(rect);
+        const auto push_padded = [&](double left, double top, double right, double bottom) {
+            const Rect rect = intersect(clip, bounds(std::floor(left - 1), std::floor(top - 1),
+                                                     std::ceil(right + 1), std::ceil(bottom + 1)));
+            add_damage_rect(damage, rect);
         };
         const double right = double(area.x) + area.w;
         const double bottom = double(area.y) + area.h;
-        add_rect(area.x, area.y, right, bottom);
+        push_padded(area.x, area.y, right, bottom);
         if (draw.shadow.color[3] > 0) {
             const auto r = shadow_radius(draw.shadow);
-            add_rect(area.x + draw.shadow.x - r, area.y + draw.shadow.y - r,
-                     right + draw.shadow.x + r, bottom + draw.shadow.y + r);
+            push_padded(area.x + draw.shadow.x - r, area.y + draw.shadow.y - r,
+                        right + draw.shadow.x + r, bottom + draw.shadow.y + r);
         }
     };
     // A finite recording surface provides the initial viewport clip for extents.

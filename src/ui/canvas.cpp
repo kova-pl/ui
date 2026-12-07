@@ -121,11 +121,28 @@ void CanvasRecorder::emit(CanvasOpcode opcode, std::initializer_list<CanvasValue
         else if (!std::isfinite(operand.value)) throw std::invalid_argument("non-finite canvas operand");
         ++index;
     }
-    reserve_append(sizeof(op) + operands.size() * sizeof(uint32_t));
-    append_word(bytes_, static_cast<uint32_t>(op.opcode) | (uint32_t{op.operand_count} << 8) |
-                        (uint32_t{op.animated_operands} << 16));
-    for (const auto& operand : operands)
-        append_word(bytes_, operand.slot.id ? operand.slot.id : std::bit_cast<uint32_t>(operand.value));
+    const size_t total_bytes = sizeof(op) + operands.size() * sizeof(uint32_t);
+    reserve_append(total_bytes);
+    if constexpr (std::endian::native == std::endian::little) {
+        const size_t pos = bytes_.size();
+        bytes_.resize(pos + total_bytes);
+        auto* dst = bytes_.data() + pos;
+        const uint32_t header = static_cast<uint32_t>(op.opcode) |
+                                (uint32_t{op.operand_count} << 8) |
+                                (uint32_t{op.animated_operands} << 16);
+        std::memcpy(dst, &header, sizeof(header));
+        dst += sizeof(header);
+        for (const auto& operand : operands) {
+            const uint32_t w = operand.slot.id ? operand.slot.id : std::bit_cast<uint32_t>(operand.value);
+            std::memcpy(dst, &w, sizeof(w));
+            dst += sizeof(w);
+        }
+    } else {
+        append_word(bytes_, static_cast<uint32_t>(op.opcode) | (uint32_t{op.operand_count} << 8) |
+                            (uint32_t{op.animated_operands} << 16));
+        for (const auto& operand : operands)
+            append_word(bytes_, operand.slot.id ? operand.slot.id : std::bit_cast<uint32_t>(operand.value));
+    }
     ++revision_;
 }
 
