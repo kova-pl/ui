@@ -186,16 +186,6 @@ struct Hitbox {
     uint32_t z_index = 0; // Paint order within the parent. Overlays follow in-flow siblings.
 };
 
-struct TextSpanRun {
-    uint32_t byte_begin = 0;
-    uint32_t byte_end = 0;
-    uint32_t color = 0; // 0 = inherit node paint.color
-    uint32_t bg = 0;    // 0 = transparent / inherit node paint.bg
-    uint32_t flags = 0; // reserved style/preedit flags
-
-    bool operator==(const TextSpanRun&) const noexcept = default;
-};
-
 struct RetainedNode {
     PrimitiveKind primitive = PrimitiveKind::View;
     Style style;
@@ -360,6 +350,7 @@ private:
         bool inactive : 1 = false;
         mutable bool inactive_in_tree : 1 = false;
         bool name_dirty : 1 = false;
+        bool text_spans_dirty : 1 = false;
         bool has_virtual_accessibility : 1 = false;
         bool has_shader : 1 = false;
         bool has_cold : 1 = false;

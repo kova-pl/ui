@@ -179,7 +179,10 @@ void GpuiEmbedSurface::paint(const KovaGpuiPainter& painter) {
                 painter.texture(painter.context, &context, it->second.get());
         }
         if (painter.text && !node.text.empty()) {
-            const KovaGpuiText text{node.text.data(), node.text.size(), node.font_token, node.font_size, node.paint.color};
+            const KovaGpuiText text{
+                node.text.data(), node.text.size(), node.font_token, node.font_size, node.paint.color,
+                node.text_spans.empty() ? nullptr : node.text_spans.data(), node.text_spans.size(),
+            };
             painter.text(painter.context, &context, &text);
         }
     }

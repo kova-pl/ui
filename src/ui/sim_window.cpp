@@ -2392,7 +2392,7 @@ std::string SimWindow::accessibility_tree_json() const {
 void write_trace(std::ostream& out, const SimWindow& sim) {
     constexpr std::string_view op_names[] = {
         "CreateNode", "RemoveNode", "MoveNode", "SetComposite", "SetPaint", "SetBounds",
-        "SetText", "SetRepaintLayer", "SetName",
+        "SetText", "SetRepaintLayer", "SetName", "SetTextSpans",
     };
     const auto batch = sim.last_batch();
     const auto precision = out.precision();

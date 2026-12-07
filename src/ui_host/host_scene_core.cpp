@@ -24,6 +24,7 @@ bool is_topology(uint8_t opcode) noexcept { return opcode <= KOVA_MOUNT_MOVE_NOD
 struct PropertyUpdate {
     KovaMountOp op;
     std::string text;
+    std::vector<ui::TextSpanRun> spans;
 };
 
 PropertyUpdate prepare_property(const KovaMountOp& op, MountBatch batch) {
@@ -58,6 +59,9 @@ PropertyUpdate prepare_property(const KovaMountOp& op, MountBatch batch) {
     case SetName:
         update.text = batch.string(op.payload.name);
         break;
+    case SetTextSpans:
+        update.spans = batch.text_spans(op.payload.text_spans);
+        break;
     default:
         throw std::invalid_argument("unknown host mount opcode");
     }
@@ -88,6 +92,9 @@ void apply_property(HostSceneNode& node, PropertyUpdate&& update) noexcept {
         break;
     case SetName:
         node.name.swap(update.text);
+        break;
+    case SetTextSpans:
+        node.text_spans.swap(update.spans);
         break;
     default:
         break;

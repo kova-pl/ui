@@ -1767,6 +1767,9 @@ void MacOsNativeHost::apply(ui::MountBatch batch) {
             case SetName:
                 node.view.accessibilityLabel = copy_string(batch.string(op.payload.name));
                 break;
+            case SetTextSpans:
+                (void)batch.text_spans(op.payload.text_spans);
+                break;
             default:
                 throw std::invalid_argument("unknown MountBatch opcode");
             }

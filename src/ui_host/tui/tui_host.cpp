@@ -1,4 +1,5 @@
 #include "kova/ui_host/tui_host.hpp"
+#include "kova/ui_host/host_scene_core.hpp"
 #include "kova/ui/paint_color.hpp"
 
 #include <unicode/ubrk.h>
@@ -223,7 +224,7 @@ std::optional<TuiEvent> terminal_sequence(char end, std::string_view parameters)
 }
 
 bool is_scroll(PrimitiveKind kind) {
-    return kind == PrimitiveKind::Scroll || kind == PrimitiveKind::VirtualList;
+    return HostSceneCore::clips_children(kind);
 }
 
 bool default_focusable(const RetainedNode& node) {
@@ -552,6 +553,7 @@ struct TuiNativeHost::Impl {
         NodeId id;
         RetainedNode retained;
         size_t parent;
+        std::vector<TextSpanRun> text_spans;
         Transform world;
         CellRect bounds, clip, visible;
         CellStyle style;
@@ -571,6 +573,7 @@ struct TuiNativeHost::Impl {
     };
 
     static constexpr size_t no_parent = std::numeric_limits<size_t>::max();
+    HostSceneCore scene_core;
     CellGrid grid;
     Viewport units;
     std::vector<Node> nodes;
@@ -613,7 +616,8 @@ struct TuiNativeHost::Impl {
         const auto& retained = layout.node(id);
         const auto index = nodes.size();
         indices.emplace(id, index);
-        nodes.push_back({id, retained, parent});
+        const auto spans = layout.node_text_spans(id);
+        nodes.push_back({id, retained, parent, {spans.begin(), spans.end()}});
         std::vector<NodeId> overlays;
         for (auto child = retained.first_child; child != kNoNode; child = layout.node(child).next_sibling) {
             const auto& n = layout.node(child);
@@ -625,6 +629,36 @@ struct TuiNativeHost::Impl {
             }
         }
         for (const auto child : overlays) copy_tree(layout, child, index);
+    }
+
+    void copy_scene_core(NodeId id, size_t parent) {
+        const auto& src = scene_core.get(id);
+        RetainedNode retained{};
+        retained.primitive = src.primitive;
+        retained.role = src.role;
+        retained.name = src.name;
+        retained.text = src.text;
+        retained.parent = src.parent;
+        retained.bounds = src.bounds;
+        retained.style.composite = src.composite;
+        retained.style.paint = src.paint;
+        retained.style.border_width = src.border_width;
+        retained.style.font_size = src.font_size;
+        retained.style.font_token = src.font_token;
+        const auto index = nodes.size();
+        indices.emplace(id, index);
+        nodes.push_back({id, std::move(retained), parent, src.text_spans});
+        std::vector<NodeId> overlays;
+        for (const auto child : src.children) {
+            const auto& cn = scene_core.get(child);
+            if (cn.primitive == PrimitiveKind::Overlay) overlays.push_back(child);
+            else {
+                nodes[index].content_w = std::max(nodes[index].content_w, cn.bounds.x + cn.bounds.w);
+                nodes[index].content_h = std::max(nodes[index].content_h, cn.bounds.y + cn.bounds.h);
+                copy_scene_core(child, index);
+            }
+        }
+        for (const auto child : overlays) copy_scene_core(child, index);
     }
 
     Viewport scroll_position(const Node& n) {
@@ -694,7 +728,39 @@ struct TuiNativeHost::Impl {
                                  n.bounds.y + inset(padding.top, units.h),
                                  n.bounds.w - inset(padding.left, units.w) - inset(padding.right, units.w),
                                  n.bounds.h - inset(padding.top, units.h) - inset(padding.bottom, units.h)};
-            grid.text(inner, n.visible, text, style);
+            if (spec.text.empty() || n.text_spans.empty()) {
+                grid.text(inner, n.visible, text, style);
+            } else {
+                const auto visible = intersect(intersect(inner, n.visible), grid.bounds());
+                if (nonempty(visible)) {
+                    int cursor_x = inner.x;
+                    size_t pos = 0;
+                    const auto draw_segment = [&](std::string_view seg, CellStyle seg_style) {
+                        if (seg.empty()) return;
+                        const int remaining_w = std::max(0, inner.x + inner.w - cursor_x);
+                        if (remaining_w > 0) {
+                            grid.text(CellRect{cursor_x, inner.y, remaining_w, inner.h}, visible, seg, seg_style);
+                        }
+                        for_graphemes(seg, [&](std::string_view glyph, int cells) {
+                            if (glyph != "\n") cursor_x += cells;
+                            return true;
+                        });
+                    };
+                    for (const auto& run : n.text_spans) {
+                        const size_t rb = std::min<size_t>(run.byte_begin, text.size());
+                        const size_t re = std::min<size_t>(run.byte_end, text.size());
+                        if (rb > pos) draw_segment(std::string_view(text).substr(pos, rb - pos), style);
+                        if (re > rb) {
+                            CellStyle run_style = style;
+                            if (run.bg) run_style.bg = paint_color(run.bg, n.opacity, style.bg);
+                            if (run.color) run_style.fg = paint_color(run.color, n.opacity, run_style.bg);
+                            draw_segment(std::string_view(text).substr(rb, re - rb), run_style);
+                            pos = re;
+                        }
+                    }
+                    if (pos < text.size()) draw_segment(std::string_view(text).substr(pos), style);
+                }
+            }
         }
     }
 
@@ -843,6 +909,27 @@ void TuiNativeHost::present(const LayoutPipeline& layout) {
     s.indices.clear();
     s.nodes.clear();
     if (layout.root()) s.copy_tree(layout, layout.root(), Impl::no_parent);
+    std::erase_if(s.offsets, [&](const auto& pair) { return !s.indices.contains(pair.first); });
+    std::erase_if(s.agent_nodes, [&](const auto& pair) {
+        if (s.indices.contains(pair.first)) return false;
+        s.agent->unmount(pair.second);
+        return true;
+    });
+    if (s.agent) {
+        std::erase_if(s.agent_nodes, [&](const auto& pair) {
+            return !s.agent->is_live(pair.second);
+        });
+    }
+    if (!s.indices.contains(s.pressed)) s.pressed = kNoNode;
+    s.rebuild();
+}
+
+void TuiNativeHost::apply(MountBatch batch) {
+    auto& s = *impl_;
+    (void)s.scene_core.apply(batch);
+    s.indices.clear();
+    s.nodes.clear();
+    if (s.scene_core.root()) s.copy_scene_core(s.scene_core.root(), Impl::no_parent);
     std::erase_if(s.offsets, [&](const auto& pair) { return !s.indices.contains(pair.first); });
     std::erase_if(s.agent_nodes, [&](const auto& pair) {
         if (s.indices.contains(pair.first)) return false;

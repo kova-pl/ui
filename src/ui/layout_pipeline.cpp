@@ -1881,7 +1881,7 @@ bool LayoutPipeline::contains(NodeId id) const {
 void LayoutPipeline::reserve_frame(size_t nodes, size_t strings, size_t tree_changes) {
     if (nodes <= reserved_nodes_ && strings <= reserved_strings_ && tree_changes <= reserved_tree_changes_) return;
     // Tree ops are budgeted separately.
-    constexpr size_t property_ops = 6;
+    constexpr size_t property_ops = 7;
     constexpr size_t max_bytes = UINT32_MAX;
     constexpr size_t header = sizeof(KovaMountBatchHeader), op = sizeof(KovaMountOp);
     if (strings > max_bytes - header || nodes > (max_bytes - header - strings) / (property_ops * op) ||
@@ -2401,6 +2401,7 @@ void LayoutPipeline::set_text(NodeId id, std::string_view text) {
 void LayoutPipeline::set_text_spans(NodeId id, std::span<const TextSpanRun> spans) {
     auto& n = require_node(id);
     const auto* existing = find_cold(id, n);
+    const size_t old_bytes = existing ? existing->text_spans.size() * sizeof(TextSpanRun) : 0;
     if (existing) {
         if (existing->text_spans.size() == spans.size() &&
             std::equal(existing->text_spans.begin(), existing->text_spans.end(), spans.begin())) {
@@ -2409,6 +2410,9 @@ void LayoutPipeline::set_text_spans(NodeId id, std::span<const TextSpanRun> span
     } else if (spans.empty()) {
         return;
     }
+    const size_t new_bytes = spans.size() * sizeof(TextSpanRun);
+    const size_t next_strings = string_bytes_ - old_bytes + new_bytes;
+    reserve_frame(nodes_.size(), next_strings, tree_changes_.size());
     if (spans.empty()) {
         cold_nodes_[id].text_spans.clear();
         maybe_prune_cold(id, n);
@@ -2416,7 +2420,8 @@ void LayoutPipeline::set_text_spans(NodeId id, std::span<const TextSpanRun> span
         auto& dst = ensure_cold(id, n).text_spans;
         dst.assign(spans.begin(), spans.end());
     }
-    n.paint_dirty = true;
+    string_bytes_ = next_strings;
+    n.text_spans_dirty = true;
     mark_dirty(id, DIRTY_PAINT);
 }
 
@@ -2632,6 +2637,7 @@ void LayoutPipeline::emit(NodeId id, MountOpcode opcode) {
                            text_numeric(s) == FontVariantNumeric::TabularNums};
         break;
     case SetName: op.payload.name = arena_.copy_string(node_name(id, n)); break;
+    case SetTextSpans: op.payload.text_spans = arena_.copy_text_spans(node_text_spans(id)); break;
     case SetRepaintLayer: op.payload.repaint_layer = (n.boundary_flags & BOUNDARY_REPAINT_LAYER) != 0; break;
     default: throw std::logic_error("invalid UI property operation");
     }
@@ -3675,6 +3681,10 @@ MountBatch LayoutPipeline::commit() {
             emit(id, SetName);
             n.name_dirty = false;
         }
+        if (n.text_spans_dirty) {
+            emit(id, SetTextSpans);
+            n.text_spans_dirty = false;
+        }
         if (!n.layer_dirty && !n.paint_dirty && !emitted_text) continue;
         if (n.layer_dirty) {
             if (n.mounted || (n.boundary_flags & BOUNDARY_REPAINT_LAYER)) emit(id, SetRepaintLayer);
@@ -3700,7 +3710,9 @@ MountBatch LayoutPipeline::commit() {
     }
     for (NodeId id : retired_) {
         const auto& n = get(id);
-        string_bytes_ -= n.text.size() + node_name(id, n).size() + node_role_description(id, n).size();
+        const auto* cold_retire = find_cold(id, n);
+        const size_t retired_span_bytes = cold_retire ? cold_retire->text_spans.size() * sizeof(TextSpanRun) : 0;
+        string_bytes_ -= n.text.size() + node_name(id, n).size() + node_role_description(id, n).size() + retired_span_bytes;
         if (n.has_cold) cold_nodes_.erase(id);
         nodes_.erase(id);
     }

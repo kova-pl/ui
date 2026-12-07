@@ -24,6 +24,7 @@ struct HostSceneNode {
     float border_width = 0;
     std::string name;
     std::string text;
+    std::vector<ui::TextSpanRun> text_spans;
     float font_size = 14;
     uint32_t font_token = 0;
     bool repaint_layer = false;

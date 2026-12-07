@@ -1,5 +1,6 @@
 #include "kova/ui/accessibility_json.hpp"
 #include "kova/ui_host/win32_host.hpp"
+#include "kova/ui_host/host_scene_core.hpp"
 
 #include "kova/ui/paint_color.hpp"
 #include "kova/ui/sim_window.hpp"
@@ -166,6 +167,7 @@ DirtyTier dirty_tier_for(uint8_t opcode) {
     case SetPaint:
     case SetRepaintLayer:
     case SetName:
+    case SetTextSpans:
         return DirtyTier::DIRTY_PAINT;
     case SetComposite:
         return DirtyTier::DIRTY_COMPOSITE;
@@ -2759,6 +2761,10 @@ struct Win32NativeHost::Impl {
         case kova::ui::MountOpcode::SetRepaintLayer:
             require(op.payload.repaint_layer <= 1, "invalid Win32 repaint layer flag");
             require_node(op.node_id).repaint_layer = op.payload.repaint_layer != 0;
+            break;
+        case kova::ui::MountOpcode::SetTextSpans:
+            (void)require_node(op.node_id);
+            (void)batch.text_spans(op.payload.text_spans);
             break;
         case kova::ui::MountOpcode::SetName: {
             auto& node = require_node(op.node_id);

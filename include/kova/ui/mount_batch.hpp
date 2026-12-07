@@ -21,7 +21,8 @@ enum {
     KOVA_MOUNT_SET_BOUNDS = 5,
     KOVA_MOUNT_SET_TEXT = 6,
     KOVA_MOUNT_SET_REPAINT_LAYER = 7,
-    KOVA_MOUNT_SET_NAME = 8
+    KOVA_MOUNT_SET_NAME = 8,
+    KOVA_MOUNT_SET_TEXT_SPANS = 9
 };
 
 /* Optional SetComposite metadata in reserved[0]. For hosts handling native
@@ -101,6 +102,22 @@ typedef struct KovaMountText {
     uint32_t tabular_nums;
 } KovaMountText;
 
+typedef struct KovaMountTextSpanRun {
+    uint32_t byte_begin;
+    uint32_t byte_end;
+    uint32_t color; /* 0 = inherit node paint.color */
+    uint32_t bg;    /* 0 = transparent / inherit node paint.bg */
+    uint32_t flags; /* bit 0 = preedit, reserved */
+#ifdef __cplusplus
+    bool operator==(const KovaMountTextSpanRun&) const noexcept = default;
+#endif
+} KovaMountTextSpanRun;
+
+typedef struct KovaMountTextSpans {
+    uint32_t end_offset; /* byte_size minus the start of this span array */
+    uint32_t count;      /* number of KovaMountTextSpanRun records */
+} KovaMountTextSpans;
+
 typedef struct KovaMountOp {
     uint8_t opcode;
     uint8_t reserved[3];
@@ -113,6 +130,7 @@ typedef struct KovaMountOp {
         KovaMountBounds bounds;
         KovaMountText text;
         KovaMountString name;
+        KovaMountTextSpans text_spans;
         uint32_t repaint_layer; /* 0 = disabled, 1 = enabled */
         uint8_t bytes[36];
     } payload;
@@ -139,6 +157,7 @@ using NodeId = uint32_t;
 inline constexpr NodeId kNoNode = 0;
 using Rect = KovaUiRect;
 using Composite = KovaMountComposite;
+using TextSpanRun = KovaMountTextSpanRun;
 
 class VirtualAccessibilityScene;
 
@@ -148,6 +167,7 @@ enum class MountOpcode : uint8_t {
     SetPaint = KOVA_MOUNT_SET_PAINT, SetBounds = KOVA_MOUNT_SET_BOUNDS,
     SetText = KOVA_MOUNT_SET_TEXT, SetRepaintLayer = KOVA_MOUNT_SET_REPAINT_LAYER,
     SetName = KOVA_MOUNT_SET_NAME,
+    SetTextSpans = KOVA_MOUNT_SET_TEXT_SPANS,
 };
 
 static_assert(std::endian::native == std::endian::little);
@@ -155,6 +175,7 @@ static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
 static_assert(sizeof(KovaMountBatchHeader) == 16);
 static_assert(offsetof(KovaMountCreate, name) == 16 && sizeof(KovaMountCreate) == 32);
 static_assert(sizeof(KovaMountOp) == 44 && offsetof(KovaMountOp, payload) == 8);
+static_assert(sizeof(KovaMountTextSpanRun) == 20 && sizeof(KovaMountTextSpans) == 8);
 
 // A borrowed view of a sealed message. The bytes can be copied as a single
 // block for a host on another thread. Use an empty view before the first frame.
@@ -207,6 +228,19 @@ public:
         }
         return {reinterpret_cast<const char*>(bytes_.data() + bytes_.size() - slice.end_offset),
                 slice.length};
+    }
+
+    [[nodiscard]] std::vector<KovaMountTextSpanRun> text_spans(KovaMountTextSpans slice) const {
+        if (slice.count == 0) return {};
+        const size_t table = sizeof(KovaMountBatchHeader) + size_t{size()} * sizeof(KovaMountOp);
+        if (bytes_.size() < table || slice.end_offset > bytes_.size() - table ||
+            slice.count > slice.end_offset / sizeof(KovaMountTextSpanRun)) {
+            throw std::out_of_range("MountBatch text spans slice");
+        }
+        std::vector<KovaMountTextSpanRun> out(slice.count);
+        std::memcpy(out.data(), bytes_.data() + bytes_.size() - slice.end_offset,
+                    size_t{slice.count} * sizeof(KovaMountTextSpanRun));
+        return out;
     }
 
 private:
@@ -282,6 +316,16 @@ public:
         back_ -= text.size();
         std::memcpy(storage_.data() + back_, text.data(), text.size());
         return {static_cast<uint32_t>(storage_.size() - back_), static_cast<uint32_t>(text.size())};
+    }
+
+    [[nodiscard]] KovaMountTextSpans copy_text_spans(std::span<const KovaMountTextSpanRun> spans) {
+        if (spans.empty()) return {};
+        const size_t nbytes = spans.size() * sizeof(KovaMountTextSpanRun);
+        require_space(nbytes);
+        begin_write();
+        back_ -= nbytes;
+        std::memcpy(storage_.data() + back_, spans.data(), nbytes);
+        return {static_cast<uint32_t>(storage_.size() - back_), static_cast<uint32_t>(spans.size())};
     }
 
     [[nodiscard]] uint32_t add_prepared_text(const PreparedTextHandle& prepared) {
