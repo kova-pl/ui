@@ -1,0 +1,141 @@
+//! Type-safe WebGPU / C ABI handle generation and resource state machine (KOV-934).
+//! Reuses KOV-427/429 FFI owner lifecycle; C callbacks only enqueue events and never directly resume coroutines.
+
+package x.infra.graphics
+
+pub struct GenHandle {
+    pub raw_ptr: usize,
+    pub generation: u64,
+    pub owner_thread: u64,
+}
+
+pub enum DeviceState {
+    Alive,
+    Lost,
+    Destroyed,
+}
+
+pub enum SurfaceFrameState {
+    Idle,
+    Acquired,
+    Presented,
+    Lost,
+}
+
+pub enum BufferMapState {
+    Unmapped,
+    MapPending,
+    MappedRead,
+    MappedWrite,
+}
+
+pub enum GpuError {
+    DeviceLost,
+    DeviceDestroyed,
+    StaleHandleGeneration,
+    DoublePresent,
+    FrameNotAcquired,
+    BufferMapConflict,
+    WrongOwnerThread,
+    DirectCoroutineResumeForbidden,
+    InvalidWgslModule,
+}
+
+pub struct GpuDevice {
+    pub handle: GenHandle,
+    pub state: DeviceState = DeviceState.Alive,
+    pub active_generation: u64 = 1,
+}
+
+pub struct GpuSurface {
+    pub handle: GenHandle,
+    pub width: u32,
+    pub height: u32,
+    pub frame_state: SurfaceFrameState = SurfaceFrameState.Idle,
+}
+
+pub struct GpuBuffer {
+    pub handle: GenHandle,
+    pub size_bytes: u64,
+    pub map_state: BufferMapState = BufferMapState.Unmapped,
+}
+
+pub struct WgslModuleSpec {
+    pub label: String,
+    pub source: String,
+    pub entry_vertex: String = "vs_main",
+    pub entry_fragment: String = "fs_main",
+}
+
+pub enum CallbackEventKind {
+    BufferMapCompleted,
+    QueueWorkDone,
+    DeviceLostNotice,
+    UncapturedError,
+}
+
+// Enqueued from C ABI trampoline into a bounded lock-free/mutex ring; never resumes a Kova coroutine directly.
+pub struct EnqueuedGpuCallback {
+    pub kind: CallbackEventKind,
+    pub target_generation: u64,
+    pub status_code: i32,
+    pub resumes_coroutine_inline: bool = false,
+}
+
+@pure
+@no_suspend
+pub fn validate_device_alive(dev: GpuDevice, caller_thread: u64) -> Result[void, GpuError] {
+    if dev.handle.owner_thread != caller_thread {
+        return Err(GpuError.WrongOwnerThread)
+    }
+    if dev.handle.generation != dev.active_generation {
+        return Err(GpuError.StaleHandleGeneration)
+    }
+    match dev.state {
+        DeviceState.Alive => { return Ok(()) },
+        DeviceState.Lost => { return Err(GpuError.DeviceLost) },
+        DeviceState.Destroyed => { return Err(GpuError.DeviceDestroyed) },
+    }
+}
+
+@pure
+@no_suspend
+pub fn surface_acquire(dev: GpuDevice, surf: GpuSurface, caller_thread: u64) -> Result[SurfaceFrameState, GpuError] {
+    let _ = validate_device_alive(dev, caller_thread)?
+    match surf.frame_state {
+        SurfaceFrameState.Idle | SurfaceFrameState.Presented => { return Ok(SurfaceFrameState.Acquired) },
+        SurfaceFrameState.Acquired => { return Err(GpuError.DoublePresent) },
+        SurfaceFrameState.Lost => { return Err(GpuError.DeviceLost) },
+    }
+}
+
+@pure
+@no_suspend
+pub fn surface_present(dev: GpuDevice, surf: GpuSurface, caller_thread: u64) -> Result[SurfaceFrameState, GpuError] {
+    let _ = validate_device_alive(dev, caller_thread)?
+    match surf.frame_state {
+        SurfaceFrameState.Acquired => { return Ok(SurfaceFrameState.Presented) },
+        SurfaceFrameState.Presented => { return Err(GpuError.DoublePresent) },
+        SurfaceFrameState.Idle => { return Err(GpuError.FrameNotAcquired) },
+        SurfaceFrameState.Lost => { return Err(GpuError.DeviceLost) },
+    }
+}
+
+@pure
+@no_suspend
+pub fn buffer_begin_map(dev: GpuDevice, buf: GpuBuffer, caller_thread: u64) -> Result[BufferMapState, GpuError] {
+    let _ = validate_device_alive(dev, caller_thread)?
+    match buf.map_state {
+        BufferMapState.Unmapped => { return Ok(BufferMapState.MapPending) },
+        _ => { return Err(GpuError.BufferMapConflict) },
+    }
+}
+
+@pure
+@no_suspend
+pub fn accept_c_callback(cb: EnqueuedGpuCallback) -> Result[EnqueuedGpuCallback, GpuError] {
+    if cb.resumes_coroutine_inline {
+        return Err(GpuError.DirectCoroutineResumeForbidden)
+    }
+    return Ok(cb)
+}
