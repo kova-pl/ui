@@ -91,8 +91,12 @@ export function createAgent(state, {
     const authorize = async (reason, detail, leaseSignal = signal) => {
       if (stopped()) return "cancelled"
       const lease = new AbortController()
-      const deadline = AbortSignal.timeout(approvalTimeoutMs)
-      const lifetime = AbortSignal.any([deadline, lease.signal, leaseSignal].filter(Boolean))
+      let expired = false
+      const timer = setTimeout(() => {
+        expired = true
+        lease.abort()
+      }, approvalTimeoutMs)
+      const lifetime = leaseSignal ? AbortSignal.any([lease.signal, leaseSignal]) : lease.signal
       try {
         const answer = await Promise.race([
           gate?.({
@@ -100,7 +104,7 @@ export function createAgent(state, {
             ...structuredClone(detail),
           }),
           new Promise((_, reject) => {
-            const abort = () => reject(deadline.aborted ? "approval_expired" : "cancelled")
+            const abort = () => reject(expired ? "approval_expired" : "cancelled")
             if (lifetime.aborted) abort()
             else lifetime.addEventListener("abort", abort, {once: true})
           }),
@@ -110,9 +114,11 @@ export function createAgent(state, {
         return reason === "external" ? "policy_denied" : "approval_denied"
       } catch (code) {
         lease.abort()
-        return deadline.aborted ? "approval_expired" :
+        return expired ? "approval_expired" :
           lifetime.aborted ? "cancelled" :
             typeof code === "string" ? code : "approval_denied"
+      } finally {
+        clearTimeout(timer)
       }
     }
     const pending = tail.then(async () => {

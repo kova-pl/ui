@@ -88,7 +88,7 @@ def main():
                    "--disable-background-networking", "--disable-component-update",
                    "--disable-extensions", "--disable-sync", "--no-default-browser-check",
                    f"--user-data-dir={folder / 'profile'}", "--dump-dom", fixture.as_uri()]
-        if getattr(os, "geteuid", lambda: -1)() == 0:
+        if getattr(os, "geteuid", lambda: -1)() == 0 or os.environ.get("CI"):
             command.insert(1, "--no-sandbox")
         stdout, stderr = folder / "dom.html", folder / "browser.log"
         snapshot = re.compile(r'<pre id="kova-parity">(\[.+?\])</pre>')
