@@ -30,6 +30,12 @@ RgbaPixel read_pixel(const uint8_t* address) {
     std::memcpy(&argb, address, sizeof(argb));
     const unsigned alpha = argb >> 24;
     if (!alpha) return {};
+    if (alpha == 255u) {
+        return {static_cast<uint8_t>(argb >> 16),
+                static_cast<uint8_t>(argb >> 8),
+                static_cast<uint8_t>(argb),
+                255u};
+    }
     const auto channel = [=](unsigned shift) {
         return static_cast<uint8_t>(std::min(255u, (((argb >> shift) & 255) * 255 + alpha / 2) / alpha));
     };
@@ -41,28 +47,84 @@ void paint_path(cairo_t* cr, bool stroke) {
     else cairo_fill_preserve(cr);
 }
 
-void blur_line(uint8_t* pixels, size_t length, size_t step, int radius, std::span<uint8_t> scratch) {
-    const size_t reach = static_cast<size_t>(radius);
-    const unsigned count = 2 * static_cast<unsigned>(radius) + 1;
+void blur_row_horizontal(uint8_t* row, size_t w, size_t reach, uint64_t count, std::span<uint8_t> scratch) {
+    const uint64_t half = count / 2;
     uint64_t sum = 0;
-    for (size_t i = 0; i < std::min(length, reach); ++i) sum += pixels[i * step];
-    for (size_t i = 0; i < length; ++i) {
-        if (i + reach < length) sum += pixels[(i + reach) * step];
-        scratch[i] = static_cast<uint8_t>((sum + count / 2) / count);
-        if (i >= reach) sum -= pixels[(i - reach) * step];
+    const size_t preload = std::min(w, reach);
+    for (size_t x = 0; x < preload; ++x) sum += row[x];
+    for (size_t x = 0; x < w; ++x) {
+        if (x + reach < w) sum += row[x + reach];
+        scratch[x] = static_cast<uint8_t>((sum + half) / count);
+        if (x >= reach) sum -= row[x - reach];
     }
-    for (size_t i = 0; i < length; ++i) pixels[i * step] = scratch[i];
+    std::memcpy(row, scratch.data(), w);
 }
 
 void blur_mask(cairo_surface_t* surface, int radius) {
+    if (radius <= 0) return;
     cairo_surface_flush(surface);
     auto* pixels = cairo_image_surface_get_data(surface);
     const size_t stride = cairo_image_surface_get_stride(surface);
     const size_t w = cairo_image_surface_get_width(surface);
     const size_t h = cairo_image_surface_get_height(surface);
-    std::vector<uint8_t> line(std::max(w, h));
-    for (size_t y = 0; y < h; ++y) blur_line(pixels + y * stride, w, 1, radius, line);
-    for (size_t x = 0; x < w; ++x) blur_line(pixels + x, h, stride, radius, line);
+    if (w == 0 || h == 0) return;
+
+    const size_t reach = static_cast<size_t>(radius);
+    const uint64_t count = 2ull * reach + 1ull;
+    const uint64_t half = count / 2ull;
+
+    std::vector<uint8_t> line(w);
+    for (size_t y = 0; y < h; ++y) {
+        blur_row_horizontal(pixels + y * stride, w, reach, count, line);
+    }
+
+    // Sequential row-streaming vertical box blur (eliminates stride cache thrashing)
+    std::vector<uint64_t> col_sums(w, 0);
+    const size_t preload_rows = std::min(h, reach);
+    for (size_t y = 0; y < preload_rows; ++y) {
+        const uint8_t* src = pixels + y * stride;
+        for (size_t x = 0; x < w; ++x) col_sums[x] += src[x];
+    }
+
+    std::vector<uint8_t> ring(reach * w);
+    for (size_t y = 0; y < h; ++y) {
+        uint8_t* cur = pixels + y * stride;
+        uint8_t* ring_slot = ring.data() + (y % reach) * w;
+        if (y + reach < h) {
+            const uint8_t* add_row = pixels + (y + reach) * stride;
+            if (y >= reach) {
+                for (size_t x = 0; x < w; ++x) {
+                    const uint64_t s = col_sums[x] + add_row[x];
+                    const uint8_t orig = cur[x];
+                    cur[x] = static_cast<uint8_t>((s + half) / count);
+                    col_sums[x] = s - ring_slot[x];
+                    ring_slot[x] = orig;
+                }
+            } else {
+                for (size_t x = 0; x < w; ++x) {
+                    const uint64_t s = col_sums[x] + add_row[x];
+                    ring_slot[x] = cur[x];
+                    cur[x] = static_cast<uint8_t>((s + half) / count);
+                    col_sums[x] = s;
+                }
+            }
+        } else {
+            if (y >= reach) {
+                for (size_t x = 0; x < w; ++x) {
+                    const uint64_t s = col_sums[x];
+                    const uint8_t orig = cur[x];
+                    cur[x] = static_cast<uint8_t>((s + half) / count);
+                    col_sums[x] = s - ring_slot[x];
+                    ring_slot[x] = orig;
+                }
+            } else {
+                for (size_t x = 0; x < w; ++x) {
+                    ring_slot[x] = cur[x];
+                    cur[x] = static_cast<uint8_t>((col_sums[x] + half) / count);
+                }
+            }
+        }
+    }
     cairo_surface_mark_dirty(surface);
 }
 
