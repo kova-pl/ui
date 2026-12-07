@@ -275,8 +275,11 @@ endif()
 add_library(kova_ui_host_tui STATIC src/ui_host/tui/tui_host.cpp)
 target_link_libraries(kova_ui_host_tui PUBLIC kova_ui PRIVATE ICU::uc ICU::i18n Threads::Threads)
 
+add_library(kova_ui_host_core STATIC src/ui_host/host_scene_core.cpp)
+target_link_libraries(kova_ui_host_core PUBLIC kova_ui)
+
 add_library(kova_ui_host_gpui STATIC src/ui_host/gpui/gpui_embed.cpp)
-target_link_libraries(kova_ui_host_gpui PUBLIC kova_ui PRIVATE Threads::Threads)
+target_link_libraries(kova_ui_host_gpui PUBLIC kova_ui kova_ui_host_core PRIVATE Threads::Threads)
 
 add_executable(kova_ui_sim src/ui/sim_main.cpp)
 target_link_libraries(kova_ui_sim PRIVATE kova_ui)
