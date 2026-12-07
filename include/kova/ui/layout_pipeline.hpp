@@ -73,7 +73,10 @@ private:
     [[nodiscard]] Result lookup(std::string_view text, TextFingerprint content, uint32_t font_token,
                                 float font_size, float max_width_px, FontVariantNumeric numeric);
     [[nodiscard]] uint64_t generation_relaxed() const noexcept;
+    [[nodiscard]] bool enabled_relaxed() const noexcept;
     void add_hits(uint64_t count) noexcept;
+    void recycle_if_unique(PreparedTextHandle&& handle) noexcept;
+    void ensure_min_capacity(size_t min_capacity);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -264,8 +267,12 @@ public:
     void clear_trace() noexcept;
     [[nodiscard]] bool visited_in_last_layout(NodeId id) const;
     [[nodiscard]] bool has_layout_overflow() const noexcept { return overflow_count_ != 0; }
-    [[nodiscard]] bool has_overlapping_hitboxes() const noexcept { return overlap_count_ != 0; }
+    [[nodiscard]] bool has_overlapping_hitboxes() const noexcept {
+        if (lazy_prepaint_pending_) flush_deferred_prepaint();
+        return overlap_count_ != 0;
+    }
     [[nodiscard]] NodeId root() const noexcept { return root_; }
+    [[nodiscard]] NodeId hit_test(float x, float y) const;
     [[nodiscard]] const RetainedNode& node(NodeId id) const;
     [[nodiscard]] bool contains(NodeId id) const;
     [[nodiscard]] const ShapedTextCache& text_cache() const noexcept { return text_cache_; }
@@ -296,16 +303,18 @@ private:
         PreparedTextHandle prepared;
         TextFingerprint fingerprint{};
         Composite composite{1, 0, 0, 1, 0, 0, 1, 0, 0};
-        Composite world{};
+        mutable Composite world{};
         Paint paint{};
         Rect bounds{};
-        Rect hitbox_rect{};
-        Rect clip{};
+        mutable Rect hitbox_rect{};
+        mutable Rect clip{};
         Rect text_box{};
         Viewport measured{}, measure_offer{}, measure_forced{};
         NodeId parent = kNoNode, first_child = kNoNode, last_child = kNoNode;
         NodeId next_sibling = kNoNode, prev_sibling = kNoNode, repaint_layer = kNoNode;
-        uint32_t layout_frame = 0, paint_frame = 0, prepaint_frame = 0, overlap_frame = 0, measure_frame = 0;
+        uint32_t layout_frame = 0, paint_frame = 0, prepaint_frame = 0;
+        mutable uint32_t overlap_frame = 0;
+        uint32_t measure_frame = 0;
         uint32_t structural_slot_id = 0, hitbox_z = 0, paint_order = 0;
         float sent_border_width = 0;
         uint16_t depth = 1;
@@ -323,15 +332,20 @@ private:
         bool layer_dirty : 1 = true;
         bool paint_dirty : 1 = true;
         bool overflow : 1 = false;
-        bool overlap : 1 = false;
+        mutable bool overlap : 1 = false;
         bool text_overflow : 1 = false;
-        bool composite_visible : 1 = true;
+        mutable bool composite_visible : 1 = true;
         bool inactive : 1 = false;
-        bool inactive_in_tree : 1 = false;
+        mutable bool inactive_in_tree : 1 = false;
         bool name_dirty : 1 = false;
         bool has_virtual_accessibility : 1 = false;
+        bool has_shader : 1 = false;
         bool has_cold : 1 = false;
         bool hir_owned : 1 = false;
+        bool subtree_dirty_this_frame : 1 = false;
+        mutable bool ever_prepainted : 1 = false;
+        mutable bool children_prepaint_dirty : 1 = false;
+        mutable bool in_deferred_prepaint : 1 = false;
         mutable bool retained_fast_dirty : 1 = true;
         mutable bool retained_full_dirty : 1 = true;
     };
@@ -508,17 +522,34 @@ private:
     };
 
     struct CommitTextMru {
+        static constexpr size_t kSets = 128;
+        static constexpr size_t kWays = 2;
+        static constexpr size_t kSlots = kSets * kWays;
+        struct Slot {
+            uint32_t stamp = 0;
+            uint32_t font_token = 0;
+            uint32_t font_size_bits = 0;
+            uint32_t width_bits = 0;
+            FontVariantNumeric numeric = FontVariantNumeric::Normal;
+            uint8_t age = 0;
+            bool in_prepared_list = false;
+            TextFingerprint content{};
+            const std::string* node_text = nullptr;
+            TextMeasureBridge::Result result{};
+        };
+        std::vector<Slot> slots;
+        std::vector<uint16_t> prepared_slots;
+        uint32_t stamp = 0;
         bool active = false;
-        bool valid = false;
         uint64_t generation = 0;
-        TextFingerprint content{};
-        uint32_t font_token = 0;
-        uint32_t font_size_bits = 0;
-        uint32_t width_bits = 0;
-        FontVariantNumeric numeric = FontVariantNumeric::Normal;
-        std::string_view text;
-        TextMeasureBridge::Result result{};
         uint64_t pending_hits = 0;
+
+        void advance_stamp() noexcept {
+            if (++stamp == 0) {
+                for (auto& slot : slots) slot.stamp = 0;
+                stamp = 1;
+            }
+        }
     };
 
     NodeId create_hir_node(NodeId parent, NodeId before, PrimitiveKind primitive, Role role,
@@ -553,7 +584,6 @@ private:
     bool relayout_stops_here(const Node& node) const;
     uint8_t boundaries(const Node& node) const;
     void schedule_prepaint(NodeId id);
-    void schedule_overlap(NodeId id);
     void update_layers(NodeId id, NodeId inherited);
     void repaint(NodeId id);
     void emit(NodeId id, MountOpcode opcode);
@@ -570,8 +600,46 @@ private:
     Viewport measure(NodeId id, Viewport available, Viewport forced = {-1, -1});
     void prepaint(NodeId id);
     void prepaint(NodeId id, const Composite& parent, Rect clip, bool parent_visible, bool parent_inactive);
-    void check_overlap(NodeId id);
+    void mark_ancestors_subtree_dirty(NodeId id);
+    void mark_self_and_ancestors_subtree_dirty(NodeId id);
+    void flush_deferred_prepaint() const noexcept;
+    void prepaint_deferred_subtree(NodeId id, const Composite& parent, Rect clip,
+                                   bool parent_visible, bool parent_inactive) const noexcept;
+    [[nodiscard]] bool has_deferred_prepaint_ancestor(const Node& n) const noexcept;
+    [[nodiscard]] Rect node_hitbox_rect(NodeId id) const;
+    void schedule_overlap(NodeId id) const;
+    void check_overlap(NodeId id) const;
     bool covered(NodeId id, uint8_t flags) const;
+    [[nodiscard]] NodeId hit_test_tree(NodeId id, float x, float y) const noexcept;
+    void rebuild_hit_grid() const;
+
+    struct SpatialHitGrid {
+        static constexpr int kDim = 32;
+        static constexpr size_t kCellCount = static_cast<size_t>(kDim * kDim);
+        struct Entry {
+            NodeId id;
+            float min_x, min_y, max_x, max_y;
+        };
+        struct CellSpan {
+            uint8_t gx0, gx1, gy0, gy1;
+        };
+        struct OrderedChild {
+            uint32_t z;
+            uint32_t index;
+            NodeId id;
+        };
+        bool valid = false;
+        float inv_cell_w = 0;
+        float inv_cell_h = 0;
+        float max_x = -1;
+        float max_y = -1;
+        std::array<uint32_t, kCellCount + 1> cell_offsets{};
+        std::array<uint32_t, kCellCount> cell_cursors{};
+        std::vector<Entry> entries;
+        std::vector<CellSpan> spans;
+        std::vector<uint32_t> cell_items;
+        std::vector<OrderedChild> child_scratch;
+    };
 
     class FrameMemory final : public std::pmr::memory_resource {
     public:
@@ -595,12 +663,18 @@ private:
     std::vector<StyleArchetypePtr> archetypes_;
     std::unordered_map<const StyleArchetype*, const Style*> archetype_index_;
     CommitTextMru commit_mru_;
+    mutable SpatialHitGrid hit_grid_;
     size_t reserved_nodes_ = 0, reserved_strings_ = 0, reserved_tree_changes_ = 0;
-    FrameMemory frame_memory_;
+    mutable FrameMemory frame_memory_;
     std::array<std::pmr::vector<NodeId>, 4> dirty_;
     std::pmr::vector<TreeChange> tree_changes_{&frame_memory_};
     std::pmr::vector<NodeId> retired_{&frame_memory_}, prepaint_{&frame_memory_};
-    std::pmr::vector<NodeId> overlap_{&frame_memory_}, overlap_scratch_{&frame_memory_};
+    std::pmr::vector<NodeId> subtree_dirty_marked_{&frame_memory_};
+    mutable std::pmr::vector<NodeId> overlap_{&frame_memory_};
+    mutable std::pmr::vector<Rect> overlap_rects_{&frame_memory_};
+    mutable std::vector<NodeId> deferred_prepaint_roots_;
+    size_t active_geometry_observers_ = 0;
+    mutable bool lazy_prepaint_pending_ = false;
     std::pmr::vector<FlexItem> flex_items_{&frame_memory_};
     std::pmr::vector<GridItem> grid_items_{&frame_memory_};
     std::pmr::vector<FlexLine> flex_lines_{&frame_memory_};
@@ -613,7 +687,9 @@ private:
     std::shared_ptr<VirtualAccessibilityScene> committed_accessibility_;
     uint32_t frame_ = 0;
     uint64_t trace_frame_ = 0;
-    size_t string_bytes_ = 0, overflow_count_ = 0, overlap_count_ = 0;
+    size_t string_bytes_ = 0, overflow_count_ = 0, text_node_count_ = 0;
+    mutable size_t overlap_count_ = 0;
+    bool auto_scale_text_cache_ = false;
 };
 
 } // namespace kova::ui

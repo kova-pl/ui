@@ -1896,28 +1896,7 @@ bool SimWindow::focus_input(NodeId id) {
 }
 
 NodeId SimWindow::hit_test(float x, float y) const {
-    const auto hit = [&](const auto& self, NodeId id) -> NodeId {
-        if (id == kNoNode) return kNoNode;
-        const auto& node = state_->layout.get(id);
-        if (node.inactive || node.composite.opacity <= 0) return kNoNode;
-        const auto& box = node.hitbox_rect;
-        const bool inside = x >= box.x && y >= box.y && x < box.x + box.w && y < box.y + box.h;
-        if (!inside && (node.primitive == PrimitiveKind::Scroll || node.primitive == PrimitiveKind::VirtualList))
-            return kNoNode;
-        NodeId top = kNoNode;
-        uint32_t rank = 0;
-        for (NodeId child = node.first_child; child != kNoNode; child = state_->layout.get(child).next_sibling) {
-            const auto child_rank = state_->layout.get(child).hitbox_z;
-            if (top != kNoNode && child_rank < rank) continue;
-            if (const auto target = self(self, child); target != kNoNode) {
-                top = target;
-                rank = child_rank;
-            }
-        }
-        if (top != kNoNode) return top;
-        return inside ? id : kNoNode;
-    };
-    return hit(hit, layout().root());
+    return state_->layout.hit_test(x, y);
 }
 
 void SimWindow::set_cursor(NodeId id, CursorStyle style) {
@@ -2061,7 +2040,7 @@ bool SimWindow::context_menu(NodeId native_focus) {
     const auto start = std::chrono::steady_clock::now();
     const auto target = state_->key_target(*this, native_focus);
     if (target == kNoNode) return false;
-    const auto& box = state_->layout.require_node(target).hitbox_rect;
+    const auto& box = state_->layout.node_hitbox_rect(target);
     const bool handled = state_->dispatch_input(*this, target, BuiltinEventId::ContextMenu,
                                               ContextMenuEvent{box.x + box.w / 2, box.y + box.h / 2});
     (void)state_->finish_frame(*this, start);
@@ -2212,7 +2191,7 @@ AgentHandle SimWindow::mount_agent(AgentMount mount) {
     if (mount.preview_node && !mount.preview_rect) {
         mount.preview_rect = [this, node = *mount.preview_node]() -> std::optional<Rect> {
             if (!layout().contains(node)) return {};
-            return state_->layout.get(node).hitbox_rect;
+            return state_->layout.node_hitbox_rect(node);
         };
     }
     if (mount.text_target != kNoNode && mount.dispatch) {
