@@ -119,7 +119,7 @@ inline void unmount(SimWindow& window, NodeId node) {
 }
 
 inline void patch(SimWindow& window, NodeId node, Style style) {
-    if (window.layout().node(node).style != style) window.set_style(node, style);
+    if (!window.layout().node_style_equals(node, style)) window.set_style(node, std::move(style));
 }
 
 } // namespace kova::ui::workbench

@@ -296,7 +296,8 @@ TextEngine& text_engine() {
 #if defined(KOVA_HAVE_GTK4)
 PreparedTextHandle prepare_pango_text(std::string_view text, uint32_t font, float size, float width,
                                      FontVariantNumeric numeric) {
-    return text_engine().run([=] { return shape_pango_text(text, font, size, width, numeric); });
+    // Pango shaper uses thread-local font maps and layouts, avoiding cross-thread futex ping-pong.
+    return shape_pango_text(text, font, size, width, numeric);
 }
 #endif
 
@@ -304,8 +305,11 @@ PreparedTextHandle prepare_native_text(std::string_view text, uint32_t font, flo
                                        FontVariantNumeric numeric) {
     if (!std::isfinite(size) || size <= 0 || std::isnan(width) || width < 0)
         throw std::invalid_argument("invalid prepared text dimensions");
-#if defined(__APPLE__) || defined(_WIN32) || defined(KOVA_HAVE_GTK4)
+#if defined(__APPLE__) || defined(_WIN32)
     if (auto prepared = text_engine().run([=] { return shape_platform_text(text, font, size, width, numeric); }))
+        return prepared;
+#elif defined(KOVA_HAVE_GTK4)
+    if (auto prepared = shape_platform_text(text, font, size, width, numeric))
         return prepared;
 #endif
     return PreparedTextCache::prepare_fallback(text, font, size, width);
@@ -1128,13 +1132,19 @@ ShapedParagraphHandle ShapedParagraphCache::shape(std::string_view text, std::sp
     if (cache.capacity == 0) {
         const ParagraphInput input(text, spans, boxes, width);
         ++cache.misses;
-        auto data = text_engine().run([&] {
-            if (cache.backend == TextBackend::Deterministic) return shape_sim_paragraph(input);
+        std::shared_ptr<ParagraphData> data;
+        if (cache.backend == TextBackend::Deterministic) {
+            data = shape_sim_paragraph(input);
+        } else {
 #if defined(__APPLE__) || defined(_WIN32)
-            if (auto native = text_detail::shape_platform_paragraph(input)) return native;
+            data = text_engine().run([&] {
+                if (auto native = text_detail::shape_platform_paragraph(input)) return native;
+                return text_detail::shape_pango_paragraph(input);
+            });
+#else
+            data = text_detail::shape_pango_paragraph(input);
 #endif
-            return text_detail::shape_pango_paragraph(input);
-        });
+        }
         return ShapedParagraphHandle(new ShapedParagraph(std::move(data)));
     }
 
@@ -1187,15 +1197,19 @@ ShapedParagraphHandle ShapedParagraphCache::shape(std::string_view text, std::sp
     }
 
     ++cache.misses;
-    auto data = text_engine().run([&] {
-        if (cache.backend == TextBackend::Deterministic) {
-            return shape_sim_paragraph(*source->input, &source->sim_metrics);
-        }
+    std::shared_ptr<ParagraphData> data;
+    if (cache.backend == TextBackend::Deterministic) {
+        data = shape_sim_paragraph(*source->input, &source->sim_metrics);
+    } else {
 #if defined(__APPLE__) || defined(_WIN32)
-        if (auto native = text_detail::shape_platform_paragraph(*source->input)) return native;
+        data = text_engine().run([&] {
+            if (auto native = text_detail::shape_platform_paragraph(*source->input)) return native;
+            return text_detail::shape_pango_paragraph(*source->input);
+        });
+#else
+        data = text_detail::shape_pango_paragraph(*source->input);
 #endif
-        return text_detail::shape_pango_paragraph(*source->input);
-    });
+    }
     auto handle = ShapedParagraphHandle(new ShapedParagraph(std::move(data)));
 
     cache.lru.push_front({hash, std::string(text), {spans.begin(), spans.end()},
