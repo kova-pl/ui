@@ -3105,6 +3105,57 @@ void test_hot_cold_split_and_style_archetype_cow() {
     check(sim.layout().is_style_shared(mounted_leaf), "HIR style_constants with Paint rx must stay shared");
 }
 
+
+void test_lazy_subtree_prepaint() {
+    SimWindow sim({900, 640});
+    NodeSpec clip_spec = box(900, 640);
+    clip_spec.primitive = PrimitiveKind::Scroll;
+    const NodeId clip = sim.create_node(kNoNode, clip_spec);
+
+    Style col_style;
+    col_style.width = 900;
+    col_style.height = 28.0f * 256.0f;
+    col_style.direction = Direction::Column;
+    NodeSpec col_spec;
+    col_spec.style = col_style;
+    const NodeId col = sim.create_node(clip, col_spec);
+
+    std::vector<NodeId> rows;
+    rows.reserve(256);
+    for (int i = 0; i < 256; ++i) {
+        NodeSpec rspec = box(900, 28);
+        rows.push_back(sim.create_node(col, rspec));
+    }
+    (void)sim.commit();
+    check(sim.hit_test(100, 14) == rows[0]);
+
+    // Multiple consecutive container translations without queries must coalesce prepaint with 0 heap allocs.
+    for (int step = 1; step <= 10; ++step) {
+        Style moved = col_style;
+        moved.composite.ty = -28.0f * static_cast<float>(step);
+        sim.set_style(col, moved);
+        const auto batch = sim.commit();
+        check(batch.size() == 1 && sim.last_commit_relayout_nodes() == 0);
+        check(sim.frame_heap_allocs() == 0);
+    }
+    // Delayed hit_test and node() must materialize exact world hitboxes after 10 coalesced translations (-280 px).
+    check(sim.hit_test(100, 14) == rows[10], "lazy prepaint must flush exact hit_test after coalesced translations");
+    check(sim.layout().node(rows[10]).hitbox.rect.y == 0.0f, "lazy prepaint must flush exact RetainedNode hitbox");
+    check(!sim.has_overlapping_hitboxes() && !sim.has_layout_overflow());
+
+    // Translate outer container, then mutate a nested child before querying hit_test.
+    Style moved_again = col_style;
+    moved_again.composite.ty = -28.0f * 5.0f;
+    sim.set_style(col, moved_again);
+    (void)sim.commit();
+    auto child_style = box(900, 28).style;
+    child_style.composite.tx = 50.0f;
+    sim.set_style(rows[5], child_style);
+    (void)sim.commit();
+    check(sim.hit_test(25, 14) == col, "shifted row[5] left gap should hit parent col");
+    check(sim.hit_test(75, 14) == rows[5], "shifted row[5] should hit at translated x");
+}
+
 void write_case_results(const std::filesystem::path& path) {
     using kova::conformance::CaseResults;
     const auto suite = kova::conformance::verify_settings_suite(
@@ -3178,6 +3229,7 @@ int main(int argc, char** argv) {
     test_signal_retries_failed_each_plan();
     test_hot_cold_split_and_style_archetype_cow();
     test_spatial_hit_grid_parity_and_throughput();
+    test_lazy_subtree_prepaint();
     test_release_gate();
     if (result_path) write_case_results(*result_path);
 }
