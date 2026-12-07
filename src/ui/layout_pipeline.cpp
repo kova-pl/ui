@@ -653,25 +653,73 @@ bool line_break(std::span<const LineClass> text, size_t i) {
     return b != EM || (a != EB && !(text[i - 1].flags & unassigned_pictograph_flag));
 }
 
-struct Cluster {
-    size_t byte_offset;
-    float advance = 0;
-    bool newline = false, space = false, break_before = false;
+struct AsciiPropPair {
+    uint16_t line;
+    uint16_t grapheme;
 };
 
-std::vector<Cluster> make_clusters(std::string_view utf8, float font_size, float base_advance) {
+const std::array<AsciiPropPair, 128>& ascii_props() noexcept {
+    static const std::array<AsciiPropPair, 128> kTable = [] {
+        std::array<AsciiPropPair, 128> table{};
+        for (uint32_t c = 0; c < 128; ++c) {
+            table[c] = {
+                static_cast<uint16_t>(properties(line_properties, c)),
+                static_cast<uint16_t>(properties(grapheme_properties, c)),
+            };
+        }
+        return table;
+    }();
+    return kTable;
+}
+
+enum ClusterFlags : uint8_t {
+    kClusterNewline = 1u << 0,
+    kClusterSpace = 1u << 1,
+    kClusterBreakBefore = 1u << 2,
+};
+
+struct Cluster {
+    uint32_t byte_offset = 0;
+    float advance = 0.0f;
+    uint8_t flags = 0;
+
+    [[nodiscard]] bool newline() const noexcept { return (flags & kClusterNewline) != 0; }
+    [[nodiscard]] bool space() const noexcept { return (flags & kClusterSpace) != 0; }
+    [[nodiscard]] bool break_before() const noexcept { return (flags & kClusterBreakBefore) != 0; }
+};
+
+struct SimClusterScratch {
     std::vector<Scalar> scalars;
-    scalars.reserve(utf8.size());
+    std::vector<LineClass> line;
+    std::vector<size_t> line_index;
+};
+
+bool make_clusters_into(std::string_view utf8, float font_size, float base_advance,
+                        SimClusterScratch& scratch, std::vector<Cluster>& clusters) {
+    if (utf8.size() > UINT32_MAX) throw std::length_error("paragraph exceeds 4 GiB cluster limit");
+    const auto& ascii = ascii_props();
+    auto& scalars = scratch.scalars;
+    scalars.clear();
+    if (scalars.capacity() < utf8.size()) scalars.reserve(std::bit_ceil(std::max<size_t>(64, utf8.size())));
     for (size_t offset = 0; offset < utf8.size();) {
-        const auto [scalar, bytes] = decode_scalar(utf8, offset);
-        offset += bytes;
-        scalars.push_back({scalar, properties(line_properties, scalar),
-                           properties(grapheme_properties, scalar), bytes});
+        const auto lead = static_cast<uint8_t>(utf8[offset]);
+        if (lead < 0x80u) {
+            const auto p = ascii[lead];
+            scalars.push_back({lead, p.line, p.grapheme, 1});
+            ++offset;
+        } else {
+            const auto [scalar, bytes] = decode_scalar(utf8, offset);
+            offset += bytes;
+            scalars.push_back({scalar, properties(line_properties, scalar),
+                               properties(grapheme_properties, scalar), bytes});
+        }
     }
 
-    std::vector<LineClass> line;
-    std::vector<size_t> line_index(scalars.size(), 0);
-    line.reserve(scalars.size());
+    auto& line = scratch.line;
+    auto& line_index = scratch.line_index;
+    line.clear();
+    if (line.capacity() < scalars.size()) line.reserve(scalars.capacity());
+    line_index.assign(scalars.size(), 0);
     for (size_t i = 0; i < scalars.size(); ++i) {
         using enum LB;
         const auto& scalar = scalars[i];
@@ -687,13 +735,16 @@ std::vector<Cluster> make_clusters(std::string_view utf8, float font_size, float
         line.push_back({type, scalar.value, scalar.line, nonspace, ri});
     }
 
-    std::vector<Cluster> clusters;
-    clusters.reserve(scalars.size());
+    clusters.clear();
+    if (clusters.capacity() < scalars.size()) {
+        clusters.reserve(std::bit_ceil(std::max<size_t>(32, scalars.size())));
+    }
+    bool has_newline = false;
     size_t preceding_ri = 0;
     size_t offset = 0;
     for (size_t first = 0; first < scalars.size();) {
         size_t end = first;
-        const size_t cluster_offset = offset;
+        const auto cluster_offset = static_cast<uint32_t>(offset);
         bool wide = false, emoji = false, variation = false, visible = false;
         do {
             const auto& scalar = scalars[end++];
@@ -710,16 +761,120 @@ std::vector<Cluster> make_clusters(std::string_view utf8, float font_size, float
         const auto& lead = scalars[first];
         const auto lb = lead.lb();
         const bool newline = hard_break(lb);
+        has_newline |= newline;
         const float advance = lead.value == '\t' ? 4 * base_advance
             : wide || (emoji && variation) ? font_size
             : visible && !newline ? base_advance : 0.0f;
         const bool allowed = first && scalars[first - 1].lb() != LB::ZWJ &&
                              line_index[first] && line_break(line, line_index[first]);
-        clusters.push_back({cluster_offset, advance, newline, lb == LB::SP || lb == LB::ZW, allowed});
+        const uint8_t flags = static_cast<uint8_t>(
+            (newline ? kClusterNewline : 0u) |
+            ((lb == LB::SP || lb == LB::ZW) ? kClusterSpace : 0u) |
+            (allowed ? kClusterBreakBefore : 0u));
+        clusters.push_back({cluster_offset, advance, flags});
         first = end;
     }
-    return clusters;
+    return has_newline;
 }
+
+class SimClusterCache {
+public:
+    struct View {
+        std::span<const Cluster> clusters;
+        bool has_newline = false;
+    };
+
+    SimClusterCache() : slots_(kCapacity), buckets_(kBuckets, kNone) {}
+
+    [[nodiscard]] View get_or_build(std::string_view utf8, TextFingerprint content,
+                                    float font_size, float base_advance, uint8_t is_mono) {
+        const Key key{content, std::bit_cast<uint32_t>(font_size), is_mono};
+        if (newest_ != kNone) {
+            const auto& front = slots_[newest_];
+            if (front.key == key && front.text == utf8) {
+                return {front.clusters, front.has_newline};
+            }
+        }
+        const size_t b = bucket_of(key);
+        for (size_t i = buckets_[b]; i != kNone; i = slots_[i].bucket_next) {
+            if (slots_[i].key == key && slots_[i].text == utf8) {
+                promote(i);
+                return {slots_[i].clusters, slots_[i].has_newline};
+            }
+        }
+
+        size_t idx = live_;
+        if (live_ < kCapacity) {
+            ++live_;
+        } else {
+            idx = oldest_;
+            size_t* link = &buckets_[bucket_of(slots_[idx].key)];
+            while (*link != idx) link = &slots_[*link].bucket_next;
+            *link = slots_[idx].bucket_next;
+        }
+        auto& slot = slots_[idx];
+        slot.key = key;
+        if (slot.text.capacity() < utf8.size()) {
+            slot.text.reserve(std::bit_ceil(std::max<size_t>(32, utf8.size())));
+        }
+        slot.text.assign(utf8);
+        slot.has_newline = make_clusters_into(utf8, font_size, base_advance, scratch_, slot.clusters);
+        slot.bucket_next = buckets_[b];
+        buckets_[b] = idx;
+        promote(idx);
+        return {slot.clusters, slot.has_newline};
+    }
+
+private:
+    static constexpr size_t kCapacity = 256;
+    static constexpr size_t kBuckets = 512;
+    static constexpr size_t kNone = std::numeric_limits<size_t>::max();
+
+    struct Key {
+        TextFingerprint content{};
+        uint32_t font_size_bits = 0;
+        uint8_t is_mono = 0;
+        bool operator==(const Key&) const = default;
+    };
+
+    struct Entry {
+        Key key{};
+        std::string text;
+        std::vector<Cluster> clusters;
+        bool has_newline = false;
+        size_t newer = kNone;
+        size_t older = kNone;
+        size_t bucket_next = kNone;
+    };
+
+    [[nodiscard]] static size_t bucket_of(const Key& key) noexcept {
+        uint64_t h = key.content.hash;
+        h = (h ^ uint64_t{key.content.length}) * 1099511628211ull;
+        h = (h ^ uint64_t{key.font_size_bits}) * 1099511628211ull;
+        h = (h ^ uint64_t{key.is_mono}) * 1099511628211ull;
+        return static_cast<size_t>((h ^ (h >> 32)) & (kBuckets - 1));
+    }
+
+    void promote(size_t idx) noexcept {
+        if (idx == newest_) return;
+        auto& e = slots_[idx];
+        if (e.newer != kNone) slots_[e.newer].older = e.older;
+        if (e.older != kNone) slots_[e.older].newer = e.newer;
+        if (idx == oldest_) oldest_ = e.newer;
+        e.newer = kNone;
+        e.older = newest_;
+        if (newest_ != kNone) slots_[newest_].newer = idx;
+        newest_ = idx;
+        if (oldest_ == kNone) oldest_ = idx;
+    }
+
+    std::vector<Entry> slots_;
+    std::vector<size_t> buckets_;
+    SimClusterScratch scratch_;
+    size_t live_ = 0;
+    size_t newest_ = kNone;
+    size_t oldest_ = kNone;
+};
 
 bool scrolls(PrimitiveKind kind) {
     return kind == PrimitiveKind::Scroll || kind == PrimitiveKind::VirtualList;
@@ -1046,14 +1201,16 @@ Rect transformed(Viewport v, const Composite& m) {
 
 constexpr Composite identity{1, 0, 0, 1, 0, 0, 1, 0, 0};
 
-ShapedText layout_sim_paragraph(std::string_view text, uint32_t font_token, float font_size,
+ShapedText layout_sim_paragraph(std::string_view text, std::optional<TextFingerprint> prehashed,
+                               uint32_t font_token, float font_size,
                                float max_width_px, PreparedText* prepared) {
     if (text.empty()) return {};
     if (!std::isfinite(font_size) || font_size <= 0 || std::isnan(max_width_px))
         throw std::invalid_argument("invalid simulator text measurement");
     const float width = std::max(0.0f, max_width_px);
     const float line_height = font_size * SimFontMetrics::line_height_ratio;
-    const float base_advance = font_size * (font_token == static_cast<uint32_t>(FontToken::Mono)
+    const bool is_mono = font_token == static_cast<uint32_t>(FontToken::Mono);
+    const float base_advance = font_size * (is_mono
         ? SimFontMetrics::mono_advance_ratio : SimFontMetrics::latin_advance_ratio);
 
     // Zero-allocation fast path for single-line printable ASCII fitting within max_width_px.
@@ -1083,29 +1240,78 @@ ShapedText layout_sim_paragraph(std::string_view text, uint32_t font_token, floa
         }
     }
 
-    const auto clusters = make_clusters(text, font_size, base_advance);
-    if (prepared && prepared->glyphs.capacity() < text.size()) {
+    thread_local SimClusterCache cluster_cache;
+    const TextFingerprint content = prehashed ? *prehashed : TextFingerprint::of(text);
+    const auto [clusters, has_newline] = cluster_cache.get_or_build(
+        text, content, font_size, base_advance, static_cast<uint8_t>(is_mono));
+    const Cluster* const cdata = clusters.data();
+    const size_t csize = clusters.size();
+
+    ShapedText result{};
+    if (!prepared) {
+        const auto wrap_metrics_only = [&](size_t first, size_t end) noexcept {
+            if (first == end) ++result.lines;
+            while (first < end) {
+                float advance = 0.0f, visible_advance = 0.0f, break_advance = 0.0f;
+                size_t cursor = first, last_break = first;
+                for (; cursor < end; ++cursor) {
+                    const Cluster c = cdata[cursor];
+                    if (cursor > first && (c.flags & kClusterBreakBefore) && visible_advance <= width) {
+                        last_break = cursor;
+                        break_advance = visible_advance;
+                    }
+                    const float next = advance + c.advance;
+                    const bool is_space = (c.flags & kClusterSpace) != 0;
+                    if (cursor > first && !is_space && next > width) break;
+                    advance = next;
+                    if (!is_space) visible_advance = advance;
+                }
+                if (cursor < end && last_break > first) {
+                    result.w = std::max(result.w, break_advance);
+                    ++result.lines;
+                    first = last_break;
+                } else {
+                    result.w = std::max(result.w, visible_advance);
+                    ++result.lines;
+                    first = cursor;
+                }
+            }
+        };
+
+        if (!has_newline) {
+            wrap_metrics_only(0, csize);
+        } else {
+            size_t paragraph = 0;
+            for (size_t i = 0; i < csize; ++i) {
+                if (!(cdata[i].flags & kClusterNewline)) continue;
+                wrap_metrics_only(paragraph, i);
+                paragraph = i + 1;
+            }
+            wrap_metrics_only(paragraph, csize);
+        }
+        result.h = static_cast<float>(result.lines) * line_height;
+        return result;
+    }
+
+    if (prepared->glyphs.capacity() < text.size()) {
         prepared->glyphs.reserve(text.size());
     }
-    ShapedText result{};
-    if (prepared) prepared->first_baseline = font_size * 0.9f;
+    prepared->first_baseline = font_size * 0.9f;
     const auto add_line = [&](size_t first, size_t end, float advance) {
-        if (prepared) {
-            float x = 0;
-            const float y = static_cast<float>(result.lines) * line_height;
-            for (size_t i = first; i < end; ++i) {
-                const auto& cluster = clusters[i];
-                const size_t limit = i + 1 < clusters.size() ? clusters[i + 1].byte_offset : text.size();
-                // All scalars in a grapheme share its position and only the first carries its advance.
-                float glyph_advance = cluster.advance;
-                for (size_t offset = cluster.byte_offset; offset < limit;) {
-                    const auto [scalar, bytes] = decode_scalar(text, offset);
-                    prepared->glyphs.push_back({scalar, offset, bytes, x, y, glyph_advance});
-                    glyph_advance = 0;
-                    offset += bytes;
-                }
-                x += cluster.advance;
+        float x = 0;
+        const float y = static_cast<float>(result.lines) * line_height;
+        for (size_t i = first; i < end; ++i) {
+            const auto& cluster = cdata[i];
+            const size_t limit = i + 1 < csize ? size_t{cdata[i + 1].byte_offset} : text.size();
+            // All scalars in a grapheme share its position and only the first carries its advance.
+            float glyph_advance = cluster.advance;
+            for (size_t offset = cluster.byte_offset; offset < limit;) {
+                const auto [scalar, bytes] = decode_scalar(text, offset);
+                prepared->glyphs.push_back({scalar, offset, bytes, x, y, glyph_advance});
+                glyph_advance = 0;
+                offset += bytes;
             }
+            x += cluster.advance;
         }
         result.w = std::max(result.w, advance);
         ++result.lines;
@@ -1116,15 +1322,15 @@ ShapedText layout_sim_paragraph(std::string_view text, uint32_t font_token, floa
             float advance = 0, visible_advance = 0, break_advance = 0;
             size_t cursor = first, last_break = first;
             for (; cursor < end; ++cursor) {
-                const auto& cluster = clusters[cursor];
-                if (cursor > first && cluster.break_before && visible_advance <= width) {
+                const auto& cluster = cdata[cursor];
+                if (cursor > first && cluster.break_before() && visible_advance <= width) {
                     last_break = cursor;
                     break_advance = visible_advance;
                 }
                 const float next = advance + cluster.advance;
-                if (cursor > first && !cluster.space && next > width) break;
+                if (cursor > first && !cluster.space() && next > width) break;
                 advance = next;
-                if (!cluster.space) visible_advance = advance;
+                if (!cluster.space()) visible_advance = advance;
             }
             if (cursor < end && last_break > first) {
                 add_line(first, last_break, break_advance);
@@ -1137,13 +1343,17 @@ ShapedText layout_sim_paragraph(std::string_view text, uint32_t font_token, floa
         }
     };
 
-    size_t paragraph = 0;
-    for (size_t i = 0; i < clusters.size(); ++i) {
-        if (!clusters[i].newline) continue;
-        wrap(paragraph, i);
-        paragraph = i + 1;
+    if (!has_newline) {
+        wrap(0, csize);
+    } else {
+        size_t paragraph = 0;
+        for (size_t i = 0; i < csize; ++i) {
+            if (!cdata[i].newline()) continue;
+            wrap(paragraph, i);
+            paragraph = i + 1;
+        }
+        wrap(paragraph, csize);
     }
-    wrap(paragraph, clusters.size());
     result.h = static_cast<float>(result.lines) * line_height;
     return result;
 }
@@ -1156,7 +1366,7 @@ bool SimFontMetrics::is_east_asian_wide(uint32_t scalar) noexcept {
 
 ShapedText SimFontMetrics::measure(std::string_view text, uint32_t font_token,
                                    float font_size, float max_width_px) {
-    return layout_sim_paragraph(text, font_token, font_size, max_width_px, nullptr);
+    return layout_sim_paragraph(text, std::nullopt, font_token, font_size, max_width_px, nullptr);
 }
 
 struct TextMeasureBridge::Impl {
@@ -1192,7 +1402,7 @@ struct TextMeasureBridge::Impl {
     };
 
     Impl(size_t limit, TextMeasure host, TextBackend text_backend)
-        : capacity(limit), host_measure(host), backend(text_backend) {
+        : enabled(limit > 0), capacity(limit), host_measure(host), backend(text_backend) {
         if (limit > 0) {
             slots.resize(limit);
             const size_t bucket_count = std::bit_ceil(std::max<size_t>(8, limit * 2));
@@ -1229,13 +1439,13 @@ struct TextMeasureBridge::Impl {
         free_prepared.push_back(std::move(mutable_ptr));
     }
 
-    Result invoke(std::string_view text, uint32_t font_token, float font_size,
+    Result invoke(std::string_view text, TextFingerprint content, uint32_t font_token, float font_size,
                   float width, FontVariantNumeric numeric,
                   std::shared_ptr<PreparedText> recycled) {
         ++calls;
         if (backend == TextBackend::Deterministic && numeric == FontVariantNumeric::TabularNums) {
             auto prepared = recycled ? std::move(recycled) : std::make_shared<PreparedText>();
-            prepared->bounds = layout_sim_paragraph(text, font_token, font_size, width, prepared.get());
+            prepared->bounds = layout_sim_paragraph(text, content, font_token, font_size, width, prepared.get());
             return {prepared->bounds, std::move(prepared)};
         }
         if (host_measure) return {host_measure(text, font_token, font_size, width), {}};
@@ -1243,9 +1453,10 @@ struct TextMeasureBridge::Impl {
             auto prepared = prepare_native_text(text, font_token, font_size, width, numeric);
             return {prepared->bounds, std::move(prepared)};
         }
-        return {SimFontMetrics::measure(text, font_token, font_size, width), {}};
+        return {layout_sim_paragraph(text, content, font_token, font_size, width, nullptr), {}};
     }
 
+    const bool enabled;
     size_t capacity;
     const TextMeasure host_measure;
     const TextBackend backend;
@@ -1316,7 +1527,7 @@ TextMeasureBridge::Result TextMeasureBridge::lookup(std::string_view text, TextF
             }
         }
 
-        auto result = impl_->invoke(text, font_token, font_size, width, numeric, std::move(recycled));
+        auto result = impl_->invoke(text, content, font_token, font_size, width, numeric, std::move(recycled));
         const std::lock_guard lock(impl_->mutex);
         if (impl_->generation.load(std::memory_order_relaxed) != observed_generation) continue;
         if (impl_->capacity == 0) return result;
@@ -1345,6 +1556,9 @@ TextMeasureBridge::Result TextMeasureBridge::lookup(std::string_view text, TextF
 
         auto& slot = impl_->slots[idx];
         slot.key = key;
+        if (slot.text.capacity() < text.size()) {
+            slot.text.reserve(std::bit_ceil(text.size()));
+        }
         slot.text.assign(text);
         slot.result = result;
         slot.bucket_next = impl_->buckets[b];
@@ -1397,6 +1611,10 @@ uint64_t TextMeasureBridge::generation() const noexcept {
 
 uint64_t TextMeasureBridge::generation_relaxed() const noexcept {
     return impl_->generation.load(std::memory_order_relaxed);
+}
+
+bool TextMeasureBridge::enabled_relaxed() const noexcept {
+    return impl_->enabled;
 }
 
 void TextMeasureBridge::add_hits(uint64_t count) noexcept {
@@ -2390,9 +2608,12 @@ bool LayoutPipeline::covered(NodeId id, uint8_t flags) const {
 
 Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced) {
     auto& n = get(id);
+    const auto& s = *n.base_style;
+    if (has_text(n.primitive) && !sized_by_parent(n.primitive, s) && !std::isnan(available.h)) {
+        available.h = infinity;
+    }
     if (n.measure_frame == frame_ && n.measure_offer == available && n.measure_forced == forced)
         return n.measured;
-    const auto& s = *n.base_style;
     Viewport result{forced.w < 0 ? s.width : forced.w, forced.h < 0 ? s.height : forced.h};
     if (sized_by_parent(n.primitive, s)) {
         if (result.w < 0 && std::isfinite(available.w)) result.w = available.w;
@@ -2444,30 +2665,81 @@ TextMeasureBridge::Result LayoutPipeline::measure_text(const Node& n, float widt
     const auto& s = *n.base_style;
     const auto numeric = text_numeric(s);
     if (commit_mru_.active && std::isfinite(s.font_size) && s.font_size > 0 && !std::isnan(width)) {
+        if (commit_mru_.slots.empty()) {
+            commit_mru_.slots.resize(CommitTextMru::kSlots);
+            commit_mru_.prepared_slots.reserve(CommitTextMru::kSlots);
+            if (commit_mru_.stamp == 0) commit_mru_.stamp = 1;
+        }
         const float clamped_w = std::max(0.0f, width);
         const uint32_t size_bits = std::bit_cast<uint32_t>(s.font_size);
         const uint32_t w_bits = std::bit_cast<uint32_t>(clamped_w);
         const uint64_t gen = measure_bridge_.generation_relaxed();
-        if (commit_mru_.valid && commit_mru_.generation == gen &&
-            commit_mru_.content == n.fingerprint &&
-            commit_mru_.font_token == s.font_token &&
-            commit_mru_.font_size_bits == size_bits &&
-            commit_mru_.width_bits == w_bits &&
-            commit_mru_.numeric == numeric &&
-            commit_mru_.text == n.text) {
-            ++commit_mru_.pending_hits;
-            return commit_mru_.result;
+        if (gen != commit_mru_.generation) {
+            for (const uint16_t idx : commit_mru_.prepared_slots) {
+                commit_mru_.slots[idx].in_prepared_list = false;
+                commit_mru_.slots[idx].result.prepared.reset();
+            }
+            commit_mru_.prepared_slots.clear();
+            commit_mru_.generation = gen;
+            commit_mru_.advance_stamp();
         }
+        const uint64_t mix = n.fingerprint.hash ^ (uint64_t{w_bits} * 0x9e3779b97f4a7c15ull) ^
+                             (uint64_t{size_bits} << 16) ^ uint64_t{s.font_token} ^
+                             (static_cast<uint64_t>(numeric) << 8);
+        const size_t base_idx = static_cast<size_t>((mix ^ (mix >> 32)) & (CommitTextMru::kSets - 1)) *
+                                CommitTextMru::kWays;
+        const uint32_t stamp = commit_mru_.stamp;
+        for (size_t way = 0; way < CommitTextMru::kWays; ++way) {
+            auto& slot = commit_mru_.slots[base_idx + way];
+            if (slot.stamp == stamp &&
+                slot.width_bits == w_bits &&
+                slot.content == n.fingerprint &&
+                slot.font_size_bits == size_bits &&
+                slot.font_token == s.font_token &&
+                slot.numeric == numeric &&
+                (slot.node_text == &n.text || *slot.node_text == n.text)) {
+                slot.age = 1;
+                commit_mru_.slots[base_idx + (1 - way)].age = 0;
+                ++commit_mru_.pending_hits;
+                return slot.result;
+            }
+        }
+
         auto res = measure_bridge_.lookup(n.text, n.fingerprint, s.font_token, s.font_size, width, numeric);
-        commit_mru_.valid = true;
-        commit_mru_.generation = measure_bridge_.generation_relaxed();
-        commit_mru_.content = n.fingerprint;
-        commit_mru_.font_token = s.font_token;
-        commit_mru_.font_size_bits = size_bits;
-        commit_mru_.width_bits = w_bits;
-        commit_mru_.numeric = numeric;
-        commit_mru_.text = n.text;
-        commit_mru_.result = res;
+        const uint64_t post_gen = measure_bridge_.generation_relaxed();
+        if (post_gen != commit_mru_.generation) {
+            for (const uint16_t idx : commit_mru_.prepared_slots) {
+                commit_mru_.slots[idx].in_prepared_list = false;
+                commit_mru_.slots[idx].result.prepared.reset();
+            }
+            commit_mru_.prepared_slots.clear();
+            commit_mru_.generation = post_gen;
+            commit_mru_.advance_stamp();
+        }
+        size_t victim_way = 0;
+        if (commit_mru_.slots[base_idx].stamp == commit_mru_.stamp) {
+            if (commit_mru_.slots[base_idx + 1].stamp != commit_mru_.stamp) {
+                victim_way = 1;
+            } else {
+                victim_way = commit_mru_.slots[base_idx].age <= commit_mru_.slots[base_idx + 1].age ? 0 : 1;
+            }
+        }
+        const size_t slot_idx = base_idx + victim_way;
+        auto& dst = commit_mru_.slots[slot_idx];
+        dst.stamp = commit_mru_.stamp;
+        dst.font_token = s.font_token;
+        dst.font_size_bits = size_bits;
+        dst.width_bits = w_bits;
+        dst.numeric = numeric;
+        dst.age = 1;
+        commit_mru_.slots[base_idx + (1 - victim_way)].age = 0;
+        dst.content = n.fingerprint;
+        dst.node_text = &n.text;
+        dst.result = res;
+        if (dst.result.prepared && !dst.in_prepared_list) {
+            dst.in_prepared_list = true;
+            commit_mru_.prepared_slots.push_back(static_cast<uint16_t>(slot_idx));
+        }
         return res;
     }
     return measure_bridge_.lookup(n.text, n.fingerprint, s.font_token, s.font_size, width, numeric);
@@ -3173,13 +3445,26 @@ MountBatch LayoutPipeline::commit() {
     const size_t allocations = frame_memory_.allocations;
     struct MruGuard {
         LayoutPipeline& self;
-        MruGuard(LayoutPipeline& p) noexcept : self(p) {
-            self.commit_mru_ = {};
-            self.commit_mru_.active = self.measure_bridge_.capacity() > 0;
+        explicit MruGuard(LayoutPipeline& p) noexcept : self(p) {
+            self.commit_mru_.active = self.measure_bridge_.enabled_relaxed();
+            self.commit_mru_.pending_hits = 0;
+            if (self.commit_mru_.active) {
+                self.commit_mru_.generation = self.measure_bridge_.generation_relaxed();
+                self.commit_mru_.advance_stamp();
+            }
         }
         ~MruGuard() {
-            if (self.commit_mru_.pending_hits) self.measure_bridge_.add_hits(self.commit_mru_.pending_hits);
-            self.commit_mru_ = {};
+            for (const uint16_t idx : self.commit_mru_.prepared_slots) {
+                self.commit_mru_.slots[idx].in_prepared_list = false;
+                self.commit_mru_.slots[idx].result.prepared.reset();
+                self.commit_mru_.slots[idx].stamp = 0;
+            }
+            self.commit_mru_.prepared_slots.clear();
+            if (self.commit_mru_.pending_hits) {
+                self.measure_bridge_.add_hits(self.commit_mru_.pending_hits);
+                self.commit_mru_.pending_hits = 0;
+            }
+            self.commit_mru_.active = false;
         }
     } mru_guard{*this};
     if (frame_ >= UINT32_MAX - 2) {

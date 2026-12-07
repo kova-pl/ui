@@ -73,6 +73,7 @@ private:
     [[nodiscard]] Result lookup(std::string_view text, TextFingerprint content, uint32_t font_token,
                                 float font_size, float max_width_px, FontVariantNumeric numeric);
     [[nodiscard]] uint64_t generation_relaxed() const noexcept;
+    [[nodiscard]] bool enabled_relaxed() const noexcept;
     void add_hits(uint64_t count) noexcept;
     void recycle_if_unique(PreparedTextHandle&& handle) noexcept;
     void ensure_min_capacity(size_t min_capacity);
@@ -521,17 +522,34 @@ private:
     };
 
     struct CommitTextMru {
+        static constexpr size_t kSets = 128;
+        static constexpr size_t kWays = 2;
+        static constexpr size_t kSlots = kSets * kWays;
+        struct Slot {
+            uint32_t stamp = 0;
+            uint32_t font_token = 0;
+            uint32_t font_size_bits = 0;
+            uint32_t width_bits = 0;
+            FontVariantNumeric numeric = FontVariantNumeric::Normal;
+            uint8_t age = 0;
+            bool in_prepared_list = false;
+            TextFingerprint content{};
+            const std::string* node_text = nullptr;
+            TextMeasureBridge::Result result{};
+        };
+        std::vector<Slot> slots;
+        std::vector<uint16_t> prepared_slots;
+        uint32_t stamp = 0;
         bool active = false;
-        bool valid = false;
         uint64_t generation = 0;
-        TextFingerprint content{};
-        uint32_t font_token = 0;
-        uint32_t font_size_bits = 0;
-        uint32_t width_bits = 0;
-        FontVariantNumeric numeric = FontVariantNumeric::Normal;
-        std::string_view text;
-        TextMeasureBridge::Result result{};
         uint64_t pending_hits = 0;
+
+        void advance_stamp() noexcept {
+            if (++stamp == 0) {
+                for (auto& slot : slots) slot.stamp = 0;
+                stamp = 1;
+            }
+        }
     };
 
     NodeId create_hir_node(NodeId parent, NodeId before, PrimitiveKind primitive, Role role,
