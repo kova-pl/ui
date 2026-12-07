@@ -3,11 +3,15 @@
 
 #include <algorithm>
 #include <charconv>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <iomanip>
 #include <limits>
 #include <locale>
+#include <deque>
 #include <map>
+#include <new>
 #include <stdexcept>
 #include <ostream>
 #include <sstream>
@@ -429,18 +433,138 @@ struct SimWindow::State {
     using Unit = std::shared_ptr<const ViewHirUnit>;
     using SubscriptionId = uint64_t;
 
+    template<class Id, class T>
+    class PagedTable {
+    public:
+        static constexpr size_t kPageBits = 8;
+        static constexpr size_t kPageSize = size_t{1} << kPageBits;
+        static constexpr size_t kPageMask = kPageSize - 1;
+
+        T* find_ptr(Id id) noexcept {
+            const size_t page_idx = static_cast<size_t>(id) >> kPageBits;
+            if (page_idx >= pages_.size()) return nullptr;
+            auto* page = pages_[page_idx].get();
+            if (!page) return nullptr;
+            auto& slot = page->slots[static_cast<size_t>(id) & kPageMask];
+            return slot.occupied ? slot.ptr() : nullptr;
+        }
+        const T* find_ptr(Id id) const noexcept {
+            const size_t page_idx = static_cast<size_t>(id) >> kPageBits;
+            if (page_idx >= pages_.size()) return nullptr;
+            const auto* page = pages_[page_idx].get();
+            if (!page) return nullptr;
+            const auto& slot = page->slots[static_cast<size_t>(id) & kPageMask];
+            return slot.occupied ? slot.ptr() : nullptr;
+        }
+        T& at(Id id) {
+            if (auto* p = find_ptr(id)) return *p;
+            throw std::out_of_range("unknown SimWindow table entry");
+        }
+        const T& at(Id id) const {
+            if (const auto* p = find_ptr(id)) return *p;
+            throw std::out_of_range("unknown SimWindow table entry");
+        }
+        T& operator[](Id id) {
+            return ensure_slot(id);
+        }
+        template<class... Args>
+        T& emplace_at(Id id, Args&&... args) {
+            const size_t page_idx = static_cast<size_t>(id) >> kPageBits;
+            if (page_idx >= pages_.size()) pages_.resize(page_idx + 1);
+            auto& page = pages_[page_idx];
+            if (!page) page = free_page_ ? std::move(free_page_) : std::make_unique<Page>();
+            auto& slot = page->slots[static_cast<size_t>(id) & kPageMask];
+            if (slot.occupied) {
+                std::destroy_at(slot.ptr());
+            } else {
+                slot.occupied = true;
+                ++page->live;
+            }
+            std::construct_at(slot.ptr(), std::forward<Args>(args)...);
+            return *slot.ptr();
+        }
+        void erase(Id id) noexcept {
+            const size_t page_idx = static_cast<size_t>(id) >> kPageBits;
+            if (page_idx >= pages_.size()) return;
+            auto& page = pages_[page_idx];
+            if (!page) return;
+            auto& slot = page->slots[static_cast<size_t>(id) & kPageMask];
+            if (!slot.occupied) return;
+            std::destroy_at(slot.ptr());
+            slot.occupied = false;
+            if (--page->live == 0) free_page_ = std::move(page);
+        }
+
+    private:
+        T& ensure_slot(Id id) {
+            const size_t page_idx = static_cast<size_t>(id) >> kPageBits;
+            if (page_idx >= pages_.size()) pages_.resize(page_idx + 1);
+            auto& page = pages_[page_idx];
+            if (!page) page = free_page_ ? std::move(free_page_) : std::make_unique<Page>();
+            auto& slot = page->slots[static_cast<size_t>(id) & kPageMask];
+            if (!slot.occupied) {
+                std::construct_at(slot.ptr());
+                slot.occupied = true;
+                ++page->live;
+            }
+            return *slot.ptr();
+        }
+        struct Slot {
+            bool occupied = false;
+            alignas(T) unsigned char storage[sizeof(T)];
+            T* ptr() noexcept { return std::launder(reinterpret_cast<T*>(storage)); }
+            const T* ptr() const noexcept { return std::launder(reinterpret_cast<const T*>(storage)); }
+        };
+        struct Page {
+            uint32_t live = 0;
+            std::array<Slot, kPageSize> slots;
+            Page() noexcept {}
+            ~Page() {
+                if (live == 0) return;
+                for (auto& s : slots) {
+                    if (s.occupied) {
+                        std::destroy_at(s.ptr());
+                        s.occupied = false;
+                    }
+                }
+            }
+        };
+        std::vector<std::unique_ptr<Page>> pages_;
+        std::unique_ptr<Page> free_page_;
+    };
+
     struct Signal {
         Literal value;
-        std::set<SubscriptionId> subscriptions;
+        std::vector<SubscriptionId> subscriptions;
     };
     struct ProposedSignal {
         SignalId id;
         const Literal& value;
     };
-    struct Expression {
-        Unit unit;
+    struct InternedPureExpr {
         std::vector<ExprInstruction> code;
         std::vector<SignalId> dependencies;
+    };
+    struct PureMemo {
+        uint64_t epoch = 0;
+        Literal value;
+        TextFingerprint fingerprint{};
+        bool has_fingerprint = false;
+    };
+    struct Expression {
+        const ViewHirUnit* unit = nullptr;
+        uint32_t pure_id = 0;
+        std::span<const ExprInstruction> pure_code{};
+        std::span<const SignalId> pure_deps{};
+        std::vector<ExprInstruction> owned_code;
+        std::vector<SignalId> owned_deps;
+
+        std::span<const ExprInstruction> instructions() const noexcept {
+            return pure_id ? pure_code : std::span<const ExprInstruction>(owned_code);
+        }
+        std::span<const SignalId> dependencies() const noexcept {
+            return pure_id ? pure_deps : std::span<const SignalId>(owned_deps);
+        }
     };
     struct Property {
         PropertyId id;
@@ -490,6 +614,7 @@ struct SimWindow::State {
         std::unique_ptr<ShaderView> shader;
         std::vector<Property> properties;
         std::vector<std::pair<uint32_t, CallbackImport>> events;
+        std::vector<PlannedNode> direct_children;
         std::vector<PlannedGroup> groups;
     };
     struct PlannedGroup {
@@ -503,9 +628,28 @@ struct SimWindow::State {
         std::vector<NodeId> obsolete;
         std::set<NodeId> previous_roots;
     };
+    struct OwnedTextPayload {
+        std::string text;
+        TextFingerprint fingerprint{};
+    };
     struct SignalUpdate {
-        SubscriptionId subscription;
-        std::variant<std::string, Style, CursorStyle, GroupSyncPlan> value;
+        enum class Kind : uint8_t { PaintProp, TextMemo, TextOwned, Cursor, StyleProp, GroupSync };
+        SubscriptionId subscription = 0;
+        uint32_t payload = 0;
+        PropertyId prop_id = PropertyId::Bg;
+        Kind kind = Kind::PaintProp;
+        CursorStyle cursor = CursorStyle::Auto;
+    };
+    static_assert(std::is_trivially_destructible_v<SignalUpdate>);
+    struct SignalUpdatePayloads {
+        std::vector<OwnedTextPayload> texts;
+        std::vector<Literal> literals;
+        std::vector<GroupSyncPlan> plans;
+        void clear() noexcept {
+            texts.clear();
+            literals.clear();
+            plans.clear();
+        }
     };
 
     State(Viewport viewport, TextMeasure measure, TextBackend backend, Viewport quantum)
@@ -540,25 +684,47 @@ struct SimWindow::State {
     HirHostBindings host;
     std::shared_ptr<AgentBridge> agent;
     uint64_t next_agent_generation = 1;
-    std::unordered_map<NodeId, NodeState> runtime;
+    PagedTable<NodeId, NodeState> runtime;
     std::vector<Signal> signals;
-    std::unordered_map<SubscriptionId, Subscription> subscriptions;
+    PagedTable<SubscriptionId, Subscription> subscriptions;
     SubscriptionId next_subscription = 1;
     bool dispatching = false;
+    std::vector<Unit> retained_units;
+    std::deque<InternedPureExpr> pure_exprs;
+    std::vector<PureMemo> pure_memos;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> pure_index;
+    std::vector<ExprInstruction> compile_scratch;
+    std::vector<SignalId> dep_scratch;
+    std::vector<ui::Literal> eval_stack;
+    bool evaluating = false;
+    uint64_t eval_epoch = 1;
+    std::vector<SubscriptionId> pending_scratch;
+    std::vector<SignalUpdate> updates_scratch;
+    SignalUpdatePayloads payloads_scratch;
+    bool setting_signal = false;
+
+    const ViewHirUnit* retain_unit(const Unit& u) {
+        if (!u) return nullptr;
+        for (const auto& existing : retained_units) {
+            if (existing.get() == u.get()) return existing.get();
+        }
+        retained_units.push_back(u);
+        return u.get();
+    }
 
     Signal& signal(SignalId id) {
         require(id != 0 && id <= signals.size(), "unknown SimWindow signal");
         return signals[id - 1];
     }
 
-    Expression expression(Unit unit, const std::vector<ExprInstruction>& code);
+    Expression expression(const ViewHirUnit* unit, const std::vector<ExprInstruction>& code);
     Literal evaluate(const Expression& e, const ProposedSignal* proposed);
     std::vector<uint64_t> keys(const Group& group, const ProposedSignal* proposed);
-    std::vector<PlannedNode> plan_template(Unit unit, const ViewTemplate& view,
+    std::vector<PlannedNode> plan_template(const ViewHirUnit* unit, const ViewTemplate& view,
                                            const std::vector<uint64_t>& path, uint32_t depth,
                                            const ProposedSignal* proposed = nullptr);
     std::vector<PlannedNode> plan_instance(const Group& group, uint64_t key, const ProposedSignal* proposed);
-    PlannedNode plan_node(Unit unit, const ViewTemplate& view, uint32_t index,
+    PlannedNode plan_node(const ViewHirUnit* unit, const ViewTemplate& view, uint32_t index,
                           const std::vector<uint64_t>& path, uint32_t depth, const ProposedSignal* proposed);
     std::vector<NodeId> mount_nodes(NodeId parent, NodeId before, std::vector<PlannedNode> plans);
     void subscribe(NodeId id, std::optional<Property> property, size_t group = 0);
@@ -579,29 +745,82 @@ struct SimWindow::State {
     NodeId key_target(const SimWindow& sim, NodeId native_focus) const;
 };
 
-SimWindow::State::Expression SimWindow::State::expression(Unit unit, const std::vector<ExprInstruction>& code) {
-    Expression e{std::move(unit), code, {}};
-    for (const auto& instruction : code) {
+SimWindow::State::Expression SimWindow::State::expression(const ViewHirUnit* unit, const std::vector<ExprInstruction>& code) {
+    Expression e;
+    e.unit = unit;
+    if (code.empty()) return e;
+    compile_scratch.assign(code.begin(), code.end());
+    dep_scratch.clear();
+    bool is_pure = true;
+    for (auto& instruction : compile_scratch) {
         if (instruction.op == ExprOp::ReadSignal) {
-            const auto& field = e.unit->field_imports.at(instruction.import_idx);
+            const auto& field = unit->field_imports.at(instruction.import_idx);
             require(field.codec_id == SignalHandle8 && bool(host.resolve_signal), "unbound HIR signal import");
             const auto id = host.resolve_signal(field);
             (void)signal(id);
-            if (std::find(e.dependencies.begin(), e.dependencies.end(), id) == e.dependencies.end()) {
-                e.dependencies.push_back(id);
+            if (std::find(dep_scratch.begin(), dep_scratch.end(), id) == dep_scratch.end()) {
+                dep_scratch.push_back(id);
             }
-            // Cache the resolved signal handle in the executable expression.
-            e.code[&instruction - code.data()].import_idx = id;
+            instruction.import_idx = id;
+        } else if (instruction.op == ExprOp::ReadField || instruction.op == ExprOp::DispatchThunk) {
+            is_pure = false;
         }
     }
+    if (is_pure) {
+        uint64_t h = 14695981039346656037ull;
+        const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        mix(compile_scratch.size());
+        for (const auto& ins : compile_scratch) {
+            mix(static_cast<uint64_t>(ins.op));
+            mix(ins.import_idx);
+            mix(static_cast<uint64_t>(ins.value.codec_id));
+            mix(ins.value.bits);
+            for (unsigned char c : ins.value.text) mix(c);
+        }
+        auto& bucket = pure_index[h];
+        for (uint32_t pid : bucket) {
+            const auto& existing = pure_exprs[pid - 1];
+            if (existing.code == compile_scratch) {
+                e.pure_id = pid;
+                e.pure_code = existing.code;
+                e.pure_deps = existing.dependencies;
+                return e;
+            }
+        }
+        pure_exprs.push_back({compile_scratch, dep_scratch});
+        pure_memos.push_back({});
+        const uint32_t pid = static_cast<uint32_t>(pure_exprs.size());
+        bucket.push_back(pid);
+        const auto& stored = pure_exprs.back();
+        e.pure_id = pid;
+        e.pure_code = stored.code;
+        e.pure_deps = stored.dependencies;
+        return e;
+    }
+    e.owned_code = compile_scratch;
+    e.owned_deps = dep_scratch;
     return e;
 }
 
 Literal SimWindow::State::evaluate(const Expression& e, const ProposedSignal* proposed) {
+    if (e.pure_id != 0) {
+        auto& memo = pure_memos[e.pure_id - 1];
+        if (memo.epoch == eval_epoch) return memo.value;
+    }
     using enum ExprOp;
-    std::vector<ui::Literal> stack;
-    stack.reserve(e.code.size());
-    for (const auto& op : e.code) {
+    std::vector<ui::Literal> reentrant_stack;
+    const bool use_member = !evaluating;
+    auto& stack = use_member ? eval_stack : reentrant_stack;
+    struct EvalGuard {
+        bool& flag;
+        bool active;
+        ~EvalGuard() { if (active) flag = false; }
+    } guard{evaluating, use_member};
+    if (use_member) evaluating = true;
+    stack.clear();
+    const auto code = e.instructions();
+    if (stack.capacity() < code.size()) stack.reserve(code.size());
+    for (const auto& op : code) {
         switch (op.op) {
         case Literal: stack.push_back(op.value); break;
         case ReadField: {
@@ -632,7 +851,14 @@ Literal SimWindow::State::evaluate(const Expression& e, const ProposedSignal* pr
         }
     }
     require(stack.size() == 1, "HIR expression must produce one result");
-    return std::move(stack.back());
+    auto out = std::move(stack.back());
+    if (e.pure_id != 0) {
+        auto& memo = pure_memos[e.pure_id - 1];
+        memo.value = out;
+        memo.has_fingerprint = false;
+        memo.epoch = eval_epoch;
+    }
+    return out;
 }
 
 std::vector<uint64_t> SimWindow::State::keys(const Group& g, const ProposedSignal* proposed) {
@@ -649,30 +875,31 @@ std::vector<uint64_t> SimWindow::State::keys(const Group& g, const ProposedSigna
     require(bool(host.item_keys), "HIR Each needs stable host keys");
     auto order = host.item_keys({g.expression.unit->view_id, g.template_id, g.slot, g.path}, count);
     require(order.size() == count, "HIR Each key count mismatch");
-    const std::set<uint64_t> unique(order.begin(), order.end());
-    require(unique.size() == order.size(), "duplicate HIR Each key");
+    std::vector<uint64_t> sorted_keys = order;
+    std::sort(sorted_keys.begin(), sorted_keys.end());
+    require(std::adjacent_find(sorted_keys.begin(), sorted_keys.end()) == sorted_keys.end(), "duplicate HIR Each key");
     return order;
 }
 
 std::vector<SimWindow::State::PlannedNode> SimWindow::State::plan_template(
-    Unit unit, const ViewTemplate& view, const std::vector<uint64_t>& path, uint32_t depth,
+    const ViewHirUnit* unit, const ViewTemplate& view, const std::vector<uint64_t>& path, uint32_t depth,
     const ProposedSignal* proposed) {
     std::vector<bool> referenced(view.nodes.size());
-    std::set<uint32_t> slots;
-    const auto claim = [&](uint32_t slot) {
-        require(slots.insert(slot).second, "duplicate HIR structural slot");
-    };
+    std::vector<uint32_t> slots;
+    slots.reserve(view.nodes.size() * 2);
     for (const auto& n : view.nodes) {
-        claim(n.structural_slot_id);
+        slots.push_back(n.structural_slot_id);
         for (const auto& child : n.children) {
             if (child.kind != ChildKind::Node) {
-                claim(child.structural_slot_id);
+                slots.push_back(child.structural_slot_id);
                 continue;
             }
             require(child.index < referenced.size() && !referenced[child.index], "invalid HIR node graph");
             referenced[child.index] = true;
         }
     }
+    std::sort(slots.begin(), slots.end());
+    require(std::adjacent_find(slots.begin(), slots.end()) == slots.end(), "duplicate HIR structural slot");
     std::vector<PlannedNode> roots;
     for (uint32_t i = 0; i < view.nodes.size(); ++i) {
         if (!referenced[i]) roots.push_back(plan_node(unit, view, i, path, depth, proposed));
@@ -686,6 +913,10 @@ std::vector<SimWindow::State::PlannedNode> SimWindow::State::plan_template(
     }
     size_t visited_edges = 0;
     const auto count = [&](const auto& self, const PlannedNode& n) -> void {
+        for (const auto& child : n.direct_children) {
+            ++visited_edges;
+            self(self, child);
+        }
         for (const auto& group : n.groups) {
             if (group.group.kind != ChildKind::Node) continue;
             ++visited_edges;
@@ -699,7 +930,7 @@ std::vector<SimWindow::State::PlannedNode> SimWindow::State::plan_template(
 
 std::vector<SimWindow::State::PlannedNode> SimWindow::State::plan_instance(
     const Group& g, uint64_t key, const ProposedSignal* proposed) {
-    auto unit = g.expression.unit;
+    const ViewHirUnit* unit = g.expression.unit;
     auto path = g.path;
     uint32_t target = g.then_template;
     if (g.kind == ChildKind::When && key == 0) target = g.else_template;
@@ -710,7 +941,7 @@ std::vector<SimWindow::State::PlannedNode> SimWindow::State::plan_instance(
         const auto* child = host.resolve_child(import);
         require(child && child->view_id == import.child_view_id && child->schema == kViewHirSchema &&
                 !child->templates.empty(), "invalid HIR child view import");
-        unit = std::make_shared<ViewHirUnit>(*child);
+        unit = retain_unit(std::make_shared<ViewHirUnit>(*child));
         target = unit->templates.front().template_id;
     }
     const auto view = std::find_if(unit->templates.begin(), unit->templates.end(),
@@ -720,7 +951,7 @@ std::vector<SimWindow::State::PlannedNode> SimWindow::State::plan_instance(
 }
 
 SimWindow::State::PlannedNode SimWindow::State::plan_node(
-    Unit unit, const ViewTemplate& view, uint32_t index, const std::vector<uint64_t>& path, uint32_t depth,
+    const ViewHirUnit* unit, const ViewTemplate& view, uint32_t index, const std::vector<uint64_t>& path, uint32_t depth,
     const ProposedSignal* proposed) {
     require(depth <= kMaxViewDepth, "HIR exceeds maximum view depth");
     const auto& n = view.nodes.at(index);
@@ -778,7 +1009,7 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
         require(rx.property_id < PropertyId::AccessibilityRole, "accessibility properties are static");
         auto e = expression(unit, rx.expression);
         apply({rx.property_id, rx.dirty_tier, evaluate(e, proposed)});
-        if (!e.dependencies.empty()) plan.properties.push_back({rx.property_id, rx.dirty_tier, std::move(e)});
+        if (!e.dependencies().empty()) plan.properties.push_back({rx.property_id, rx.dirty_tier, std::move(e)});
     }
     LayoutPipeline::validate_style(plan.spec.style);
     validate_accessibility(plan.spec.role, plan.spec.accessibility.heading_level);
@@ -792,22 +1023,34 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
                 "unbound HIR event import");
         plan.events.emplace_back(event.event_id, import);
     }
-    for (const auto& child : n.children) {
-        Group group{child.kind, child.index, child.else_template, view.template_id,
-                    child.structural_slot_id, depth + 1, expression(unit, child.expression), path, {}, {}};
-        PlannedGroup children{std::move(group), {}};
-        auto& g = children.group;
-        require(g.kind <= ChildKind::View, "unknown HIR child binding kind");
-        g.keys = keys(g, proposed);
-        for (auto key : g.keys) {
-            if (g.kind == ChildKind::Node) {
-                children.instances.push_back({});
-                children.instances.back().push_back(plan_node(unit, view, child.index, path, depth + 1, proposed));
-            } else {
-                children.instances.push_back(plan_instance(g, key, proposed));
-            }
+    const bool all_static_nodes = !n.children.empty() &&
+        std::ranges::all_of(n.children, [](const ChildBinding& c) {
+            return c.kind == ChildKind::Node && c.expression.empty();
+        });
+    if (all_static_nodes) {
+        plan.direct_children.reserve(n.children.size());
+        for (const auto& child : n.children) {
+            plan.direct_children.push_back(plan_node(unit, view, child.index, path, depth + 1, proposed));
         }
-        plan.groups.push_back(std::move(children));
+    } else {
+        plan.groups.reserve(n.children.size());
+        for (const auto& child : n.children) {
+            Group group{child.kind, child.index, child.else_template, view.template_id,
+                        child.structural_slot_id, depth + 1, expression(unit, child.expression), path, {}, {}};
+            PlannedGroup children{std::move(group), {}};
+            auto& g = children.group;
+            require(g.kind <= ChildKind::View, "unknown HIR child binding kind");
+            g.keys = keys(g, proposed);
+            for (auto key : g.keys) {
+                if (g.kind == ChildKind::Node) {
+                    children.instances.push_back({});
+                    children.instances.back().push_back(plan_node(unit, view, child.index, path, depth + 1, proposed));
+                } else {
+                    children.instances.push_back(plan_instance(g, key, proposed));
+                }
+            }
+            plan.groups.push_back(std::move(children));
+        }
     }
     return plan;
 }
@@ -815,33 +1058,55 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
 void SimWindow::State::subscribe(NodeId id, std::optional<Property> property, size_t group) {
     auto& node = runtime[id];
     const auto subscription = next_subscription++;
-    const auto& s = subscriptions.emplace(subscription, Subscription{id, std::move(property), group}).first->second;
+    const auto& s = subscriptions.emplace_at(subscription, Subscription{id, std::move(property), group});
     const auto& e = s.property ? s.property->expression : node.groups[group].expression;
-    for (auto dependency : e.dependencies) signal(dependency).subscriptions.insert(subscription);
+    for (auto dependency : e.dependencies()) {
+        auto& subs = signal(dependency).subscriptions;
+        if (subs.empty() || subs.back() < subscription) {
+            subs.push_back(subscription);
+        } else {
+            auto pos = std::lower_bound(subs.begin(), subs.end(), subscription);
+            if (pos == subs.end() || *pos != subscription) subs.insert(pos, subscription);
+        }
+    }
     node.subscriptions.push_back(subscription);
 }
 
 std::vector<NodeId> SimWindow::State::mount_nodes(
     NodeId parent, NodeId before, std::vector<PlannedNode> plans) {
-    std::vector<NodeId> roots;
-    roots.reserve(plans.size());
-    for (auto& plan : plans) {
-        const NodeId id = layout.create_node(parent, std::move(plan.spec), before);
+    const auto mount_one = [&](const auto& self, NodeId p_id, NodeId bef, PlannedNode& plan) -> NodeId {
+        const NodeId id = layout.create_node(p_id, std::move(plan.spec), bef);
         if (plan.shader) layout.set_shader(id, std::move(plan.shader));
-        roots.push_back(id);
         auto& state = runtime[id];
         state.hir = true;
         state.cursor = plan.cursor;
         state.events = std::move(plan.events);
-        for (auto& property : plan.properties) subscribe(id, std::move(property));
-        for (auto& child : plan.groups) {
-            auto& group = state.groups.emplace_back(std::move(child.group));
-            for (auto& instance : child.instances) {
-                group.roots.push_back(mount_nodes(id, kNoNode, std::move(instance)));
-            }
-            if (!group.expression.dependencies.empty()) subscribe(id, {}, state.groups.size() - 1);
+        if (!plan.properties.empty()) {
+            state.subscriptions.reserve(plan.properties.size());
+            for (auto& property : plan.properties) subscribe(id, std::move(property));
         }
-    }
+        for (auto& direct : plan.direct_children) {
+            (void)self(self, id, kNoNode, direct);
+        }
+        if (!plan.groups.empty()) {
+            state.groups.reserve(plan.groups.size());
+            for (auto& child : plan.groups) {
+                auto& group = state.groups.emplace_back(std::move(child.group));
+                group.roots.reserve(child.instances.size());
+                for (auto& instance : child.instances) {
+                    std::vector<NodeId> inst_roots;
+                    inst_roots.reserve(instance.size());
+                    for (auto& item : instance) inst_roots.push_back(self(self, id, kNoNode, item));
+                    group.roots.push_back(std::move(inst_roots));
+                }
+                if (!group.expression.dependencies().empty()) subscribe(id, {}, state.groups.size() - 1);
+            }
+        }
+        return id;
+    };
+    std::vector<NodeId> roots;
+    roots.reserve(plans.size());
+    for (auto& plan : plans) roots.push_back(mount_one(mount_one, parent, before, plan));
     return roots;
 }
 
@@ -851,15 +1116,19 @@ void SimWindow::State::forget(NodeId id) {
     }
     dirty_cursors.erase(id);
     if (text_focus == id) text_focus = kNoNode;
-    const auto it = runtime.find(id);
-    if (it == runtime.end()) return;
-    for (auto subscription : it->second.subscriptions) {
+    auto* node_ptr = runtime.find_ptr(id);
+    if (!node_ptr) return;
+    for (auto subscription : node_ptr->subscriptions) {
         const auto& s = subscriptions.at(subscription);
-        const auto& e = s.property ? s.property->expression : it->second.groups[s.group].expression;
-        for (auto dependency : e.dependencies) signal(dependency).subscriptions.erase(subscription);
+        const auto& e = s.property ? s.property->expression : node_ptr->groups[s.group].expression;
+        for (auto dependency : e.dependencies()) {
+            auto& subs = signal(dependency).subscriptions;
+            auto pos = std::lower_bound(subs.begin(), subs.end(), subscription);
+            if (pos != subs.end() && *pos == subscription) subs.erase(pos);
+        }
         subscriptions.erase(subscription);
     }
-    runtime.erase(it);
+    runtime.erase(id);
 }
 
 void SimWindow::State::clear_capture_if_inactive() {
@@ -962,16 +1231,16 @@ void SimWindow::State::apply_sync_group(NodeId parent, size_t index, GroupSyncPl
 
 void SimWindow::State::dispatch(SimWindow& sim, SimEvent event) {
     require(!dispatching, "nested SimWindow event");
-    const auto it = runtime.find(event.node_id);
-    if (it == runtime.end()) return;
+    const auto* node_ptr = runtime.find_ptr(event.node_id);
+    if (!node_ptr) return;
     const auto index = event_index(event.kind);
-    const auto handler = it->second.handlers[index];
+    const auto handler = node_ptr->handlers[index];
     std::optional<CallbackImport> import;
     if (host.event_ids[index]) {
-        const auto match = std::find_if(it->second.events.begin(), it->second.events.end(), [&](const auto& e) {
+        const auto match = std::find_if(node_ptr->events.begin(), node_ptr->events.end(), [&](const auto& e) {
             return e.first == *host.event_ids[index];
         });
-        if (match != it->second.events.end()) import = match->second;
+        if (match != node_ptr->events.end()) import = match->second;
     }
 
     dispatching = true;
@@ -990,13 +1259,13 @@ std::optional<uint32_t> SimWindow::State::hir_input_event(BuiltinEventId kind) c
 SimWindow::State::InputCallbacks SimWindow::State::input_callbacks(
     NodeId id, std::optional<uint32_t> event_id) const {
     InputCallbacks callbacks{.node = id};
-    const auto node = runtime.find(id);
-    if (node == runtime.end()) return callbacks;
-    callbacks.handler = node->second.input_handler;
+    const auto* node = runtime.find_ptr(id);
+    if (!node) return callbacks;
+    callbacks.handler = node->input_handler;
     if (event_id) {
-        const auto match = std::ranges::find(node->second.events, *event_id,
+        const auto match = std::ranges::find(node->events, *event_id,
                                             &std::pair<uint32_t, CallbackImport>::first);
-        if (match != node->second.events.end() && match->second.role == CallbackRole::EventInput)
+        if (match != node->events.end() && match->second.role == CallbackRole::EventInput)
             callbacks.import = match->second;
     }
     return callbacks;
@@ -1055,11 +1324,29 @@ void SimWindow::mount_view_hir(const ViewHirUnit& unit, HirHostBindings host) {
     std::vector<State::PlannedNode> plans;
     try {
         auto owned = std::make_shared<ViewHirUnit>(unit);
-        plans = s.plan_template(owned, owned->templates.front(), {}, 1);
+        const auto* retained = s.retain_unit(owned);
+        ++s.eval_epoch;
+        plans = s.plan_template(retained, retained->templates.front(), {}, 1);
     } catch (...) {
         s.host = std::move(previous_host);
         throw;
     }
+    size_t total_nodes = plans.size() > 1 ? 1 : 0;
+    size_t total_strings = 0;
+    const auto tally = [&](const auto& self, const State::PlannedNode& n) -> void {
+        ++total_nodes;
+        total_strings += n.spec.name.size() + n.spec.text.size() +
+                         n.spec.accessibility.role_description.size();
+        for (const auto& c : n.direct_children) self(self, c);
+        for (const auto& g : n.groups) {
+            for (const auto& inst : g.instances) {
+                for (const auto& c : inst) self(self, c);
+            }
+        }
+    };
+    for (const auto& p : plans) tally(tally, p);
+    s.layout.reserve_frame(total_nodes, total_strings, total_nodes);
+
     NodeId parent = kNoNode;
     if (plans.size() > 1) {
         NodeSpec wrapper;
@@ -1072,8 +1359,8 @@ void SimWindow::mount_view_hir(const ViewHirUnit& unit, HirHostBindings host) {
 }
 
 NodeId SimWindow::create_node(NodeId parent, NodeSpec spec, NodeId before) {
-    const auto it = state_->runtime.find(parent);
-    require(it == state_->runtime.end() || !it->second.hir, "HIR owns its child order");
+    const auto* it = state_->runtime.find_ptr(parent);
+    require(!it || !it->hir, "HIR owns its child order");
     return state_->layout.create_node(parent, std::move(spec), before);
 }
 
@@ -1097,8 +1384,8 @@ void SimWindow::detach_nodes(std::span<const NodeId> roots) {
     auto& s = *state_;
     for (const auto id : roots) {
         const auto parent = s.layout.node(id).parent;
-        const auto it = s.runtime.find(parent);
-        require(it == s.runtime.end() || !it->second.hir, "HIR owns its child order");
+        const auto* it = s.runtime.find_ptr(parent);
+        require(!it || !it->hir, "HIR owns its child order");
     }
 
     // Reserve mount operations and snapshot blur before changing either subtree.
@@ -1119,8 +1406,8 @@ void SimWindow::remove_node(NodeId id) {
 }
 
 void SimWindow::reorder_children(NodeId parent, std::span<const NodeId> order) {
-    const auto it = state_->runtime.find(parent);
-    require(it == state_->runtime.end() || !it->second.hir, "HIR owns its child order");
+    const auto* it = state_->runtime.find_ptr(parent);
+    require(!it || !it->hir, "HIR owns its child order");
     state_->layout.reorder_children(parent, order);
 }
 
@@ -1168,7 +1455,9 @@ void SimWindow::bind_signal(NodeId id, PropertyId property, SignalId signal) {
     const auto& value = state_->signal(signal).value;
     set_property(id, property, value);
     const auto tier = property_schema(property)->dirty_tier;
-    state_->subscribe(id, State::Property{property, tier, {{}, {}, {signal}}});
+    State::Expression expr;
+    expr.owned_deps.push_back(signal);
+    state_->subscribe(id, State::Property{property, tier, std::move(expr)});
 }
 
 void SimWindow::set_signal(SignalId id, Literal value) {
@@ -1176,49 +1465,160 @@ void SimWindow::set_signal(SignalId id, Literal value) {
     const auto& signal = s.signal(id);
     require(signal.value.codec_id == value.codec_id, "SimWindow signal codec changed");
     if (signal.value == value) return;
-    const std::vector<State::SubscriptionId> pending(signal.subscriptions.begin(), signal.subscriptions.end());
-    std::vector<State::SignalUpdate> updates;
-    updates.reserve(pending.size());
-    std::unordered_map<NodeId, Style> styles;
+    if (signal.subscriptions.empty()) {
+        s.signal(id).value = std::move(value);
+        ++s.eval_epoch;
+        return;
+    }
+
+    const bool top_level = !s.setting_signal;
+    std::vector<State::SubscriptionId> local_pending;
+    std::vector<State::SignalUpdate> local_updates;
+    State::SignalUpdatePayloads local_payloads;
+    if (top_level) {
+        s.setting_signal = true;
+        local_pending = std::move(s.pending_scratch);
+        local_updates = std::move(s.updates_scratch);
+        local_payloads = std::move(s.payloads_scratch);
+    }
+    struct SignalScope {
+        State& st;
+        bool top;
+        std::vector<State::SubscriptionId>& pend;
+        std::vector<State::SignalUpdate>& upds;
+        State::SignalUpdatePayloads& payloads;
+        ~SignalScope() {
+            ++st.eval_epoch;
+            if (top) {
+                pend.clear();
+                upds.clear();
+                payloads.clear();
+                st.pending_scratch = std::move(pend);
+                st.updates_scratch = std::move(upds);
+                st.payloads_scratch = std::move(payloads);
+                st.setting_signal = false;
+            }
+        }
+    } scope{s, top_level, local_pending, local_updates, local_payloads};
+
+    ++s.eval_epoch;
+    local_pending.assign(signal.subscriptions.begin(), signal.subscriptions.end());
+    local_updates.clear();
+    local_payloads.clear();
+    if (local_updates.capacity() < local_pending.size()) local_updates.reserve(local_pending.size());
+
+    const auto is_paint_prop = [](PropertyId pid) noexcept {
+        using enum PropertyId;
+        return pid == Bg || pid == Color || pid == BorderColor ||
+               pid == Shadow || pid == Radius || pid == Backdrop;
+    };
+
     // Existing expressions and incoming subtrees see the same proposed value.
     const State::ProposedSignal proposed{id, value};
-    for (auto subscription : pending) {
+    for (auto subscription : local_pending) {
         const auto& binding = s.subscriptions.at(subscription);
         if (binding.property) {
             const auto& p = *binding.property;
+            if (p.expression.pure_id != 0) {
+                const uint32_t pid = p.expression.pure_id;
+                auto& memo = s.pure_memos[pid - 1];
+                if (memo.epoch != s.eval_epoch) {
+                    (void)s.evaluate(p.expression, &proposed);
+                }
+                const auto& m = s.pure_memos[pid - 1];
+                check_property(p.id, p.tier, m.value);
+                if (p.id == PropertyId::Text) {
+                    auto& mut_m = s.pure_memos[pid - 1];
+                    if (!mut_m.has_fingerprint) {
+                        mut_m.fingerprint = TextFingerprint::of(mut_m.value.text);
+                        mut_m.has_fingerprint = true;
+                    }
+                    local_updates.push_back({subscription, pid, p.id, State::SignalUpdate::Kind::TextMemo});
+                    continue;
+                }
+                if (is_paint_prop(p.id)) {
+                    const uint32_t raw = low(m.value);
+                    if (p.id == PropertyId::Radius && !std::isfinite(std::bit_cast<float>(raw)))
+                        throw std::invalid_argument("invalid UI style");
+                    local_updates.push_back({subscription, raw, p.id, State::SignalUpdate::Kind::PaintProp});
+                    continue;
+                }
+            }
+
             auto result = p.expression.unit ? s.evaluate(p.expression, &proposed) : value;
             check_property(p.id, p.tier, result);
             if (p.id == PropertyId::Text) {
-                updates.push_back({subscription, std::move(result.text)});
+                const uint32_t idx = static_cast<uint32_t>(local_payloads.texts.size());
+                const auto fp = TextFingerprint::of(result.text);
+                local_payloads.texts.push_back({std::move(result.text), fp});
+                local_updates.push_back({subscription, idx, p.id, State::SignalUpdate::Kind::TextOwned});
             } else if (p.id == PropertyId::Cursor) {
-                updates.push_back({subscription, cursor_style(result)});
+                local_updates.push_back({subscription, 0, p.id, State::SignalUpdate::Kind::Cursor, cursor_style(result)});
+            } else if (is_paint_prop(p.id)) {
+                const uint32_t raw = low(result);
+                if (p.id == PropertyId::Radius && !std::isfinite(std::bit_cast<float>(raw)))
+                    throw std::invalid_argument("invalid UI style");
+                local_updates.push_back({subscription, raw, p.id, State::SignalUpdate::Kind::PaintProp});
             } else {
-                auto& style = styles.try_emplace(binding.node, s.layout.node(binding.node).style).first->second;
-                apply_style(style, p.id, result);
-                LayoutPipeline::validate_style(style);
-                updates.push_back({subscription, style});
+                Style check_style = s.layout.node(binding.node).style;
+                apply_style(check_style, p.id, result);
+                LayoutPipeline::validate_style(check_style);
+                const uint32_t idx = static_cast<uint32_t>(local_payloads.literals.size());
+                local_payloads.literals.push_back(std::move(result));
+                local_updates.push_back({subscription, idx, p.id, State::SignalUpdate::Kind::StyleProp});
             }
         } else {
             const auto& group = s.runtime.at(binding.node).groups[binding.group];
-            if (auto plan = s.plan_sync_group(group, &proposed))
-                updates.push_back({subscription, std::move(*plan)});
+            if (auto plan = s.plan_sync_group(group, &proposed)) {
+                const uint32_t idx = static_cast<uint32_t>(local_payloads.plans.size());
+                local_payloads.plans.push_back(std::move(*plan));
+                local_updates.push_back({subscription, idx, PropertyId::Bg, State::SignalUpdate::Kind::GroupSync});
+            }
         }
     }
 
     s.signal(id).value = std::move(value);
-    for (auto& update : updates) {
+    for (auto& update : local_updates) {
         // An earlier structural update may have removed this subscription.
-        const auto it = s.subscriptions.find(update.subscription);
-        if (it == s.subscriptions.end()) continue;
-        const auto& binding = it->second;
-        if (const auto* text = std::get_if<std::string>(&update.value)) {
-            set_text(binding.node, *text);
-        } else if (const auto* style = std::get_if<Style>(&update.value)) {
-            set_style(binding.node, *style);
-        } else if (const auto* cursor = std::get_if<CursorStyle>(&update.value)) {
-            set_cursor(binding.node, *cursor);
-        } else {
-            s.apply_sync_group(binding.node, binding.group, std::move(std::get<State::GroupSyncPlan>(update.value)));
+        const auto* binding = s.subscriptions.find_ptr(update.subscription);
+        if (!binding) continue;
+        switch (update.kind) {
+        case State::SignalUpdate::Kind::PaintProp: {
+            Paint paint = s.layout.node(binding->node).style.paint;
+            switch (update.prop_id) {
+            case PropertyId::Bg: paint.bg = update.payload; break;
+            case PropertyId::Color: paint.color = update.payload; break;
+            case PropertyId::BorderColor: paint.border_color = update.payload; break;
+            case PropertyId::Shadow: paint.shadow = update.payload; break;
+            case PropertyId::Radius: paint.radius = std::bit_cast<float>(update.payload); break;
+            case PropertyId::Backdrop: paint.backdrop = update.payload; break;
+            default: break;
+            }
+            s.layout.set_paint(binding->node, paint);
+            break;
+        }
+        case State::SignalUpdate::Kind::TextMemo: {
+            const auto& m = s.pure_memos[update.payload - 1];
+            s.layout.set_text_prehashed(binding->node, m.value.text, m.fingerprint);
+            break;
+        }
+        case State::SignalUpdate::Kind::TextOwned: {
+            const auto& tp = local_payloads.texts[update.payload];
+            s.layout.set_text_prehashed(binding->node, tp.text, tp.fingerprint);
+            break;
+        }
+        case State::SignalUpdate::Kind::Cursor:
+            set_cursor(binding->node, update.cursor);
+            break;
+        case State::SignalUpdate::Kind::StyleProp: {
+            auto style = s.layout.node(binding->node).style;
+            apply_style(style, update.prop_id, local_payloads.literals[update.payload]);
+            set_style(binding->node, style);
+            break;
+        }
+        case State::SignalUpdate::Kind::GroupSync:
+            s.apply_sync_group(binding->node, binding->group, std::move(local_payloads.plans[update.payload]));
+            break;
         }
     }
     s.flush_input_events(*this);
@@ -1380,8 +1780,8 @@ CursorStyle SimWindow::cursor_at(float x, float y) const {
     auto target = state_->pointer_capture;
     if (!is_interactive(target)) target = hit_test(x, y);
     for (; target != kNoNode; target = layout().node(target).parent) {
-        if (const auto found = state_->runtime.find(target);
-            found != state_->runtime.end() && found->second.cursor) return *found->second.cursor;
+        if (const auto* found = state_->runtime.find_ptr(target);
+            found && found->cursor) return *found->cursor;
     }
     return CursorStyle::Auto;
 }
@@ -1560,8 +1960,8 @@ void SimWindow::bind_text_input(NodeId id, std::shared_ptr<const TextInputClient
 
 bool SimWindow::focus_text_input(NodeId id) {
     if (id != kNoNode) {
-        const auto it = state_->runtime.find(id);
-        if (!is_interactive(id) || it == state_->runtime.end() || !it->second.text_input) return false;
+        const auto* it = state_->runtime.find_ptr(id);
+        if (!is_interactive(id) || !it || !it->text_input) return false;
     }
     if (state_->text_focus == id) return true;
     const auto previous = focused_text_input();

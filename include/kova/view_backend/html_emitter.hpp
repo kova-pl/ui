@@ -28,6 +28,10 @@ public:
         return size_ && !callback_ ? std::string_view(storage_.data(), size_) : std::string_view{};
     }
     void reset() noexcept { size_ = 0; }
+    [[nodiscard]] bool has_callback() const noexcept { return callback_ != nullptr; }
+    [[nodiscard]] char* direct_base() noexcept { return storage_.data(); }
+    [[nodiscard]] size_t direct_capacity() const noexcept { return storage_.size(); }
+    void set_direct_size(size_t size) noexcept { size_ = size; }
 
 private:
     std::span<char> storage_;

@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <string_view>
 #include <unordered_map>
 
@@ -70,6 +71,8 @@ private:
     };
     [[nodiscard]] Result lookup(std::string_view text, TextFingerprint content, uint32_t font_token,
                                 float font_size, float max_width_px, FontVariantNumeric numeric);
+    [[nodiscard]] uint64_t generation_relaxed() const noexcept;
+    void add_hits(uint64_t count) noexcept;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -200,10 +203,12 @@ public:
     // Use create_node/remove_node for insertions/removals.
     void reorder_children(NodeId parent, std::span<const NodeId> order);
     void set_style(NodeId id, Style style);
+    void set_paint(NodeId id, Paint paint);
     // Accept an offset already applied by the host and update prepaint geometry.
     // Feedback for a retired node is ignored while the host catches up.
     void sync_scroll_offset(NodeId id, ScrollAxis axis, float offset);
     void set_text(NodeId id, std::string_view text);
+    void set_text_prehashed(NodeId id, std::string_view text, TextFingerprint content);
     // Canvas commands are retained independently of layout and mount ABI.
     void set_canvas_tape(NodeId id, CanvasTape tape);
     // The view remains valid until the tape is replaced or the node is removed.
@@ -296,6 +301,109 @@ private:
         KovaMountPlacement placement;
     };
 
+    class NodeTable {
+    public:
+        static constexpr size_t kPageBits = 8;
+        static constexpr size_t kPageSize = size_t{1} << kPageBits;
+        static constexpr size_t kPageMask = kPageSize - 1;
+
+        NodeTable() = default;
+        ~NodeTable() = default;
+        NodeTable(const NodeTable&) = delete;
+        NodeTable& operator=(const NodeTable&) = delete;
+
+        [[nodiscard]] Node* find_ptr(NodeId id) noexcept {
+            const size_t page_idx = id >> kPageBits;
+            if (page_idx >= pages_.size()) return nullptr;
+            auto* page = pages_[page_idx].get();
+            if (!page) return nullptr;
+            auto& slot = page->slots[id & kPageMask];
+            return slot.occupied ? slot.ptr() : nullptr;
+        }
+        [[nodiscard]] const Node* find_ptr(NodeId id) const noexcept {
+            const size_t page_idx = id >> kPageBits;
+            if (page_idx >= pages_.size()) return nullptr;
+            const auto* page = pages_[page_idx].get();
+            if (!page) return nullptr;
+            const auto& slot = page->slots[id & kPageMask];
+            return slot.occupied ? slot.ptr() : nullptr;
+        }
+        [[nodiscard]] Node& at(NodeId id) {
+            if (auto* p = find_ptr(id)) return *p;
+            throw std::out_of_range("unknown UI node");
+        }
+        [[nodiscard]] const Node& at(NodeId id) const {
+            if (const auto* p = find_ptr(id)) return *p;
+            throw std::out_of_range("unknown UI node");
+        }
+        Node& emplace(NodeId id) {
+            const size_t page_idx = id >> kPageBits;
+            if (page_idx >= pages_.size()) pages_.resize(page_idx + 1);
+            auto& page = pages_[page_idx];
+            if (!page) page = free_page_ ? std::move(free_page_) : std::make_unique<Page>();
+            auto& slot = page->slots[id & kPageMask];
+            if (!slot.occupied) {
+                std::construct_at(slot.ptr());
+                slot.occupied = true;
+                ++page->live;
+                ++size_;
+            }
+            return *slot.ptr();
+        }
+        void erase(NodeId id) noexcept {
+            const size_t page_idx = id >> kPageBits;
+            if (page_idx >= pages_.size()) return;
+            auto& page = pages_[page_idx];
+            if (!page) return;
+            auto& slot = page->slots[id & kPageMask];
+            if (!slot.occupied) return;
+            std::destroy_at(slot.ptr());
+            slot.occupied = false;
+            --size_;
+            if (--page->live == 0) free_page_ = std::move(page);
+        }
+        [[nodiscard]] size_t size() const noexcept { return size_; }
+
+    private:
+        struct Slot {
+            bool occupied = false;
+            alignas(Node) unsigned char storage[sizeof(Node)];
+            Node* ptr() noexcept { return std::launder(reinterpret_cast<Node*>(storage)); }
+            const Node* ptr() const noexcept { return std::launder(reinterpret_cast<const Node*>(storage)); }
+        };
+        struct Page {
+            uint32_t live = 0;
+            std::array<Slot, kPageSize> slots;
+            Page() noexcept {}
+            ~Page() {
+                if (live == 0) return;
+                for (auto& s : slots) {
+                    if (s.occupied) {
+                        std::destroy_at(s.ptr());
+                        s.occupied = false;
+                    }
+                }
+            }
+        };
+        std::vector<std::unique_ptr<Page>> pages_;
+        std::unique_ptr<Page> free_page_;
+        size_t size_ = 0;
+    };
+
+    struct CommitTextMru {
+        bool active = false;
+        bool valid = false;
+        uint64_t generation = 0;
+        TextFingerprint content{};
+        uint32_t font_token = 0;
+        uint32_t font_size_bits = 0;
+        uint32_t width_bits = 0;
+        FontVariantNumeric numeric = FontVariantNumeric::Normal;
+        std::string_view text;
+        TextMeasureBridge::Result result{};
+        uint64_t pending_hits = 0;
+    };
+
     Node& require_node(NodeId id);
     Node& get(NodeId id) { return nodes_.at(id); }
     const Node& get(NodeId id) const { return nodes_.at(id); }
@@ -314,7 +422,7 @@ private:
     void repaint(NodeId id);
     void emit(NodeId id, MountOpcode opcode);
     void emit_tree(const TreeChange& change);
-    void layout(NodeId id, Rect rect);
+    bool layout(NodeId id, Rect rect);
     Viewport layout_flex(NodeId id, Rect inner, bool arrange, bool definite_main, bool definite_cross);
     Viewport layout_grid(NodeId id, Rect inner, bool arrange, bool definite_width, bool definite_height);
     Edges effective_padding(const Style& style) const;
@@ -345,7 +453,9 @@ private:
     LayoutEnvironment environment_;
     Viewport quantum_;
     NodeId root_ = kNoNode, next_id_ = 1;
-    std::unordered_map<NodeId, Node> nodes_;
+    NodeTable nodes_;
+    CommitTextMru commit_mru_;
+    size_t reserved_nodes_ = 0, reserved_strings_ = 0, reserved_tree_changes_ = 0;
     FrameMemory frame_memory_;
     std::array<std::pmr::vector<NodeId>, 4> dirty_;
     std::pmr::vector<TreeChange> tree_changes_{&frame_memory_};

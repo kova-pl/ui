@@ -1182,6 +1182,13 @@ TextMeasureBridge::Result TextMeasureBridge::lookup(std::string_view text, TextF
         uint64_t observed_generation;
         {
             const std::lock_guard lock(impl_->mutex);
+            if (!impl_->entries.empty()) {
+                const auto& front = impl_->entries.front();
+                if (front.key == key && front.text == text) {
+                    ++impl_->hits;
+                    return front.result;
+                }
+            }
             const auto found = impl_->index.find(key);
             if (found != impl_->index.end() && found->second->text == text) {
                 ++impl_->hits;
@@ -1229,6 +1236,16 @@ void TextMeasureBridge::invalidate() {
 
 uint64_t TextMeasureBridge::generation() const noexcept {
     return impl_->generation.load(std::memory_order_acquire);
+}
+
+uint64_t TextMeasureBridge::generation_relaxed() const noexcept {
+    return impl_->generation.load(std::memory_order_relaxed);
+}
+
+void TextMeasureBridge::add_hits(uint64_t count) noexcept {
+    if (!count) return;
+    const std::lock_guard lock(impl_->mutex);
+    impl_->hits += count;
 }
 
 size_t TextMeasureBridge::capacity() const noexcept { return impl_->capacity; }
@@ -1329,11 +1346,12 @@ const RetainedNode& LayoutPipeline::node(NodeId id) const {
 }
 
 bool LayoutPipeline::contains(NodeId id) const {
-    const auto found = nodes_.find(id);
-    return found != nodes_.end() && !found->second.removed;
+    const auto* found = nodes_.find_ptr(id);
+    return found && !found->removed;
 }
 
 void LayoutPipeline::reserve_frame(size_t nodes, size_t strings, size_t tree_changes) {
+    if (nodes <= reserved_nodes_ && strings <= reserved_strings_ && tree_changes <= reserved_tree_changes_) return;
     // Tree ops are budgeted separately.
     constexpr size_t property_ops = 6;
     constexpr size_t max_bytes = UINT32_MAX;
@@ -1353,6 +1371,9 @@ void LayoutPipeline::reserve_frame(size_t nodes, size_t strings, size_t tree_cha
     reserve(flex_items_, nodes);
     reserve(grid_items_, nodes);
     reserve(flex_lines_, nodes);
+    reserved_nodes_ = std::max(reserved_nodes_, nodes);
+    reserved_strings_ = std::max(reserved_strings_, strings);
+    reserved_tree_changes_ = std::max(reserved_tree_changes_, tree_changes);
 }
 
 NodeId LayoutPipeline::create_node(NodeId parent, NodeSpec spec, NodeId before) {
@@ -1370,7 +1391,7 @@ NodeId LayoutPipeline::create_node(NodeId parent, NodeSpec spec, NodeId before) 
         spec.accessibility.role_description.size();
     reserve_frame(nodes_.size() + 1, strings, tree_changes_.size() + 1);
     const NodeId id = next_id_;
-    auto& n = nodes_.try_emplace(id).first->second;
+    auto& n = nodes_.emplace(id);
     auto provider = std::move(spec.virtual_accessibility);
     static_cast<NodeSpec&>(n) = std::move(spec);
     if (provider) {
@@ -1558,6 +1579,16 @@ void LayoutPipeline::set_style(NodeId id, Style style) {
     }
 }
 
+void LayoutPipeline::set_paint(NodeId id, Paint paint) {
+    auto& n = require_node(id);
+    if (!std::isfinite(paint.radius)) throw std::invalid_argument("invalid UI style");
+    if (n.style.paint == paint) return;
+    const bool radius_changed = n.style.paint.radius != paint.radius;
+    n.style.paint = paint;
+    if (radius_changed) n.update_shader_geometry();
+    mark_dirty(id, DIRTY_PAINT);
+}
+
 void LayoutPipeline::Node::update_shader_geometry() noexcept {
     if (shader) shader->set_geometry({0, 0, bounds.w, bounds.h},
                                     composite_visible ? hitbox.rect : Rect{}, style.paint.radius);
@@ -1595,10 +1626,10 @@ const ShaderView* LayoutPipeline::shader(NodeId id) const {
 }
 
 void LayoutPipeline::sync_scroll_offset(NodeId id, ScrollAxis axis, float offset) {
-    const auto found = nodes_.find(id);
-    if (found == nodes_.end() || found->second.removed || !scrolls(found->second.primitive) ||
+    auto* found = nodes_.find_ptr(id);
+    if (!found || found->removed || !scrolls(found->primitive) ||
         !std::isfinite(offset)) return;
-    auto& n = found->second;
+    auto& n = *found;
     auto& composite = n.style.composite;
     const bool horizontal = axis == ScrollAxis::X;
     auto& current = horizontal ? composite.scroll_x : composite.scroll_y;
@@ -1612,13 +1643,18 @@ void LayoutPipeline::sync_scroll_offset(NodeId id, ScrollAxis axis, float offset
 void LayoutPipeline::set_text(NodeId id, std::string_view text) {
     auto& n = require_node(id);
     if (n.text == text) return;
+    set_text_prehashed(id, text, TextFingerprint::of(text));
+}
+
+void LayoutPipeline::set_text_prehashed(NodeId id, std::string_view text, TextFingerprint content) {
+    auto& n = require_node(id);
+    if (n.fingerprint == content && n.text == text) return;
     const size_t strings = string_bytes_ - n.text.size() + text.size();
     reserve_frame(nodes_.size(), strings, tree_changes_.size());
     const auto digit = [](char ch) { return ch >= '0' && ch <= '9'; };
     bool same_metrics = n.mounted && has_text(n.primitive) &&
         text_numeric(n.style) == FontVariantNumeric::TabularNums &&
         std::ranges::equal(n.text, text, [&](char a, char b) { return a == b || (digit(a) && digit(b)); });
-    const auto content = TextFingerprint::of(text);
     if (same_metrics && n.prepared && text_backend_ == TextBackend::Native) {
         const auto& s = n.style;
         const auto prepare = [&](std::string_view value, TextFingerprint fingerprint, float width) {
@@ -1886,7 +1922,35 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced)
 
 TextMeasureBridge::Result LayoutPipeline::measure_text(const Node& n, float width) {
     const auto& s = n.style;
-    return measure_bridge_.lookup(n.text, n.fingerprint, s.font_token, s.font_size, width, text_numeric(s));
+    const auto numeric = text_numeric(s);
+    if (commit_mru_.active && std::isfinite(s.font_size) && s.font_size > 0 && !std::isnan(width)) {
+        const float clamped_w = std::max(0.0f, width);
+        const uint32_t size_bits = std::bit_cast<uint32_t>(s.font_size);
+        const uint32_t w_bits = std::bit_cast<uint32_t>(clamped_w);
+        const uint64_t gen = measure_bridge_.generation_relaxed();
+        if (commit_mru_.valid && commit_mru_.generation == gen &&
+            commit_mru_.content == n.fingerprint &&
+            commit_mru_.font_token == s.font_token &&
+            commit_mru_.font_size_bits == size_bits &&
+            commit_mru_.width_bits == w_bits &&
+            commit_mru_.numeric == numeric &&
+            commit_mru_.text == n.text) {
+            ++commit_mru_.pending_hits;
+            return commit_mru_.result;
+        }
+        auto res = measure_bridge_.lookup(n.text, n.fingerprint, s.font_token, s.font_size, width, numeric);
+        commit_mru_.valid = true;
+        commit_mru_.generation = measure_bridge_.generation_relaxed();
+        commit_mru_.content = n.fingerprint;
+        commit_mru_.font_token = s.font_token;
+        commit_mru_.font_size_bits = size_bits;
+        commit_mru_.width_bits = w_bits;
+        commit_mru_.numeric = numeric;
+        commit_mru_.text = n.text;
+        commit_mru_.result = res;
+        return res;
+    }
+    return measure_bridge_.lookup(n.text, n.fingerprint, s.font_token, s.font_size, width, numeric);
 }
 
 void LayoutPipeline::update_prepared_text(Node& n, Rect inner) {
@@ -1898,13 +1962,15 @@ void LayoutPipeline::update_prepared_text(Node& n, Rect inner) {
     n.text_box = inner;
 }
 
-void LayoutPipeline::layout(NodeId id, Rect rect) {
+bool LayoutPipeline::layout(NodeId id, Rect rect) {
     auto& n = get(id);
     const auto& s = n.style;
     n.boundary_flags = boundaries(n);
     n.layout_frame = frame_;
     ++trace_.relayout_nodes;
-    if (n.bounds != rect || n.sent_border_width != s.border_width) n.bounds_dirty = true;
+    const bool bounds_changed = n.bounds != rect;
+    const bool old_text_overflow = n.text_overflow;
+    if (bounds_changed || n.sent_border_width != s.border_width) n.bounds_dirty = true;
     n.bounds = rect;
     const auto insets = box_insets(effective_padding(s), s.border_width, quantum_);
     const auto inner = insets.content_rect({rect.w, rect.h});
@@ -1922,10 +1988,13 @@ void LayoutPipeline::layout(NodeId id, Rect rect) {
         }
         n.text_dirty = false;
     }
-    if (n.first_child == kNoNode) return;
+    if (n.first_child == kNoNode) {
+        return n.prepaint_frame == 0 || bounds_changed || (n.text_overflow != old_text_overflow);
+    }
 
     if (s.display == Display::Grid) (void)layout_grid(id, inner, true, true, true);
     else (void)layout_flex(id, inner, true, true, true);
+    return true;
 }
 
 float LayoutPipeline::flex_baseline(NodeId id, float width, float height) {
@@ -1946,7 +2015,7 @@ void LayoutPipeline::layout_child(NodeId id, Rect rect, uint32_t z, bool ordered
     const uint32_t order = ordered ? z + 1 : 0;
     if (child.paint_order != order) child.bounds_dirty = true;
     child.paint_order = order;
-    layout(id, rect);
+    (void)layout(id, rect);
 }
 
 void LayoutPipeline::layout_overlays(NodeId id, Rect inner, uint32_t z, bool ordered) {
@@ -2369,7 +2438,7 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip,
     overflow_count_ -= n.overflow;
     overflow_count_ += overflow;
     n.overflow = overflow;
-    if (n.layout_frame == frame_) schedule_overlap(id);
+    if (n.layout_frame == frame_ && (n.first_child != kNoNode || n.overlap)) schedule_overlap(id);
     const auto scrolled = multiply(n.world, {1, 0, 0, 1, -local.scroll_x, -local.scroll_y, 1, 0, 0});
     for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
         prepaint(child, scrolled, n.clip, n.composite_visible, n.inactive_in_tree);
@@ -2416,6 +2485,17 @@ MountBatch LayoutPipeline::commit() {
     // Allocate before emitting ops invalidates the last batch and consumes dirty flags.
     auto accessibility = accessibility_->prepare_snapshot(geometry_may_change);
     const size_t allocations = frame_memory_.allocations;
+    struct MruGuard {
+        LayoutPipeline& self;
+        MruGuard(LayoutPipeline& p) noexcept : self(p) {
+            self.commit_mru_ = {};
+            self.commit_mru_.active = self.measure_bridge_.capacity() > 0;
+        }
+        ~MruGuard() {
+            if (self.commit_mru_.pending_hits) self.measure_bridge_.add_hits(self.commit_mru_.pending_hits);
+            self.commit_mru_ = {};
+        }
+    } mru_guard{*this};
     ++frame_;
     trace_frame_ = frame_;
     trace_ = {};
@@ -2432,9 +2512,9 @@ MountBatch LayoutPipeline::commit() {
                                                  s.height < 0 ? viewport_.h - s.margin.top - s.margin.bottom : s.height});
                 rect = {s.margin.left, s.margin.top, size.w, size.h};
             }
-            layout(id, rect);
+            const bool need_prepaint = layout(id, rect) || tier == DIRTY_TREE;
             // schedule_prepaint uses next-frame stamps during mutations.
-            if (n.prepaint_frame != frame_) {
+            if (need_prepaint && n.prepaint_frame != frame_) {
                 n.prepaint_frame = frame_;
                 prepaint_.push_back(id);
             }
@@ -2493,6 +2573,7 @@ MountBatch LayoutPipeline::commit() {
     }
     retired_.clear();
     tree_changes_.clear();
+    reserved_tree_changes_ = 0;
     prepaint_.clear();
     overlap_.clear();
     trace_.heap_allocs = frame_memory_.allocations - allocations;

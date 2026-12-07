@@ -49,6 +49,7 @@ struct HtmlExpression {
     std::vector<ExpressionOp> code;
     CodecId result;
     ScalarFormatter unescaped = nullptr;
+    uint32_t direct_field = kNoIndex;
 };
 
 struct HtmlInstruction {
@@ -93,6 +94,73 @@ using namespace std::string_view_literals;
 
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+inline constexpr auto kDigits100 = [] {
+    std::array<char, 200> table{};
+    for (unsigned i = 0; i < 100; ++i) {
+        table[i * 2] = static_cast<char>('0' + i / 10);
+        table[i * 2 + 1] = static_cast<char>('0' + i % 10);
+    }
+    return table;
+}();
+
+inline size_t format_u32_fast(char* dst, uint32_t v) noexcept {
+    if (v < 10) {
+        dst[0] = static_cast<char>('0' + v);
+        return 1;
+    }
+    if (v < 100) {
+        std::memcpy(dst, &kDigits100[v * 2], 2);
+        return 2;
+    }
+    char buf[10];
+    size_t pos = sizeof(buf);
+    while (v >= 100) {
+        const uint32_t q = v / 100;
+        const uint32_t r = v - q * 100;
+        v = q;
+        pos -= 2;
+        std::memcpy(buf + pos, &kDigits100[r * 2], 2);
+    }
+    if (v < 10) {
+        buf[--pos] = static_cast<char>('0' + v);
+    } else {
+        pos -= 2;
+        std::memcpy(buf + pos, &kDigits100[v * 2], 2);
+    }
+    const size_t len = sizeof(buf) - pos;
+    std::memcpy(dst, buf + pos, len);
+    return len;
+}
+
+inline size_t format_u64_fast(char* dst, uint64_t v) noexcept {
+    if (v <= UINT32_MAX) return format_u32_fast(dst, static_cast<uint32_t>(v));
+    char buf[20];
+    size_t pos = sizeof(buf);
+    while (v >= 100) {
+        const uint64_t q = v / 100;
+        const uint64_t r = v - q * 100;
+        v = q;
+        pos -= 2;
+        std::memcpy(buf + pos, &kDigits100[static_cast<size_t>(r) * 2], 2);
+    }
+    if (v < 10) {
+        buf[--pos] = static_cast<char>('0' + v);
+    } else {
+        pos -= 2;
+        std::memcpy(buf + pos, &kDigits100[static_cast<size_t>(v) * 2], 2);
+    }
+    const size_t len = sizeof(buf) - pos;
+    std::memcpy(dst, buf + pos, len);
+    return len;
+}
+
+inline size_t format_i64_fast(char* dst, int64_t v) noexcept {
+    if (v >= 0) return format_u64_fast(dst, static_cast<uint64_t>(v));
+    dst[0] = '-';
+    const uint64_t mag = 0ull - static_cast<uint64_t>(v);
+    return 1 + format_u64_fast(dst + 1, mag);
 }
 
 template<class T>
@@ -1233,6 +1301,8 @@ private:
             expression.code.push_back({ExprOp::Literal, literal.codec_id, 0, literal.bits,
                                        std::move(literal.text)});
         }
+        if (expression.code.size() == 1 && expression.code.front().op == ExprOp::ReadField)
+            expression.direct_field = expression.code.front().index;
         require(program_->expressions.size() < kNoIndex, "too many SSR expressions");
         const auto index = static_cast<uint32_t>(program_->expressions.size());
         program_->expressions.push_back(std::move(expression));
@@ -1864,7 +1934,18 @@ class HtmlRenderer {
 public:
     HtmlRenderer(const HtmlProgram& program, const SsrDataSource& data, SsrBuffer& out,
                  std::span<char> scratch) noexcept
-        : program_(program), data_(data), out_(out), scratch_(scratch) {}
+        : program_(program),
+          data_(data),
+          out_(out),
+          scratch_(scratch),
+          direct_(!out.has_callback()),
+          base_(direct_ ? out.direct_base() : nullptr),
+          cur_(direct_ ? base_ + out.size() : nullptr),
+          end_(direct_ ? base_ + out.direct_capacity() : nullptr) {}
+
+    ~HtmlRenderer() {
+        if (direct_) out_.set_direct_size(static_cast<size_t>(cur_ - base_));
+    }
 
     SsrRenderResult render() noexcept {
         if (render_template(0, nullptr)) return SsrRenderResult::Ok;
@@ -1880,6 +1961,10 @@ private:
     const SsrDataSource& data_;
     SsrBuffer& out_;
     std::span<char> scratch_;
+    bool direct_ = false;
+    char* base_ = nullptr;
+    char* cur_ = nullptr;
+    char* end_ = nullptr;
     size_t used_ = 0;
     SsrRenderResult result_ = SsrRenderResult::InvalidData;
 
@@ -1890,9 +1975,53 @@ private:
     };
 
     bool write(std::string_view bytes) noexcept {
+        if (direct_) [[likely]] {
+            const size_t n = bytes.size();
+            if (static_cast<size_t>(end_ - cur_) < n) [[unlikely]] {
+                result_ = SsrRenderResult::OutputRejected;
+                return false;
+            }
+            if (n) std::memcpy(cur_, bytes.data(), n);
+            cur_ += n;
+            return true;
+        }
         if (out_.write(bytes)) return true;
         result_ = SsrRenderResult::OutputRejected;
         return false;
+    }
+
+    bool write_unescaped_scalar(const detail::HtmlExpression& expression, uint64_t bits) noexcept {
+        using enum CodecId;
+        if (direct_ && static_cast<size_t>(end_ - cur_) >= 24) [[likely]] {
+            switch (expression.result) {
+                case U32:
+                case EnumTag32:
+                    cur_ += format_u32_fast(cur_, static_cast<uint32_t>(bits));
+                    return true;
+                case I32:
+                    cur_ += format_i64_fast(cur_, std::bit_cast<int32_t>(static_cast<uint32_t>(bits)));
+                    return true;
+                case U64:
+                    cur_ += format_u64_fast(cur_, bits);
+                    return true;
+                case I64:
+                    cur_ += format_i64_fast(cur_, std::bit_cast<int64_t>(bits));
+                    return true;
+                case Bool:
+                    if (bits) {
+                        std::memcpy(cur_, "true", 4);
+                        cur_ += 4;
+                    } else {
+                        std::memcpy(cur_, "false", 5);
+                        cur_ += 5;
+                    }
+                    return true;
+                default:
+                    break;
+            }
+        }
+        char buffer[64];
+        return write(expression.unescaped(buffer, bits));
     }
 
     char* allocate(size_t size) noexcept {
@@ -1997,6 +2126,8 @@ private:
 
     bool evaluate(const detail::HtmlExpression& expression, const SsrRowScope* row,
                   SsrValue& result) noexcept {
+        if (expression.direct_field != kNoIndex)
+            return read_field(program_.fields[expression.direct_field], data_, row, result);
         if (expression.code.size() == 1 && expression.code.front().op != ExprOp::DispatchThunk)
             return evaluate_leaf(expression.code.front(), row, result);
         return evaluate_program(expression, row, result);
@@ -2154,7 +2285,35 @@ private:
                 return render_keyed_each<true>(child, expression, count, row);
             return render_keyed_each<false>(child, expression, count, row);
         }
-        if (program_.templates[child.target].empty()) return true;
+        const auto& tmpl = program_.templates[child.target];
+        if (tmpl.empty()) return true;
+        // Fast path for 3-instruction row templates: [STATIC, unescaped direct field VALUE, STATIC]
+        if (direct_ && tmpl.size() == 3 &&
+            tmpl[0].kind == HtmlInstruction::STATIC_HTML_CHUNK &&
+            tmpl[1].kind == HtmlInstruction::VALUE &&
+            tmpl[2].kind == HtmlInstruction::STATIC_HTML_CHUNK) {
+            const auto& expr = program_.expressions[tmpl[1].operand];
+            if (expr.direct_field != kNoIndex && expr.unescaped) {
+                const std::string_view pre = tmpl[0].html;
+                const std::string_view suf = tmpl[2].html;
+                const FieldImport& fld = program_.fields[expr.direct_field];
+                const size_t min_row_cap = pre.size() + 24 + suf.size();
+                for (; row.index < count; ++row.index) {
+                    if (static_cast<size_t>(end_ - cur_) >= min_row_cap) [[likely]] {
+                        std::memcpy(cur_, pre.data(), pre.size());
+                        cur_ += pre.size();
+                        SsrValue val;
+                        if (!read_field(fld, data_, &row, val)) return false;
+                        if (!write_unescaped_scalar(expr, val.bits)) return false;
+                        std::memcpy(cur_, suf.data(), suf.size());
+                        cur_ += suf.size();
+                    } else {
+                        if (!render_template(child.target, &row)) return false;
+                    }
+                }
+                return true;
+            }
+        }
         for (; row.index < count; ++row.index)
             if (!render_template(child.target, &row)) return false;
         return true;
@@ -2163,7 +2322,9 @@ private:
     KOVA_HTML_NOINLINE bool render_child(const detail::HtmlChild& child, const SsrRowScope* row) noexcept {
         if (child.kind == ChildKind::View) {
             if (!data_.render_child) return false;
+            if (direct_) out_.set_direct_size(static_cast<size_t>(cur_ - base_));
             const auto result = data_.render_child(data_.context, program_.child_imports[child.target], row, out_);
+            if (direct_) cur_ = base_ + out_.size();
             if (result == SsrRenderResult::Ok) return true;
             result_ = result;
             return false;
@@ -2193,8 +2354,7 @@ private:
                 const auto& expression = program_.expressions[instruction.operand];
                 if (!evaluate(expression, row, value)) return false;
                 if (expression.unescaped) {
-                    char buffer[64];
-                    if (!write(expression.unescaped(buffer, value.bits))) return false;
+                    if (!write_unescaped_scalar(expression, value.bits)) return false;
                 } else if (instruction.kind == HtmlInstruction::CSS_VALUE) {
                     if (!render_css(instruction, value)) return false;
                 } else {

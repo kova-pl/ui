@@ -11,6 +11,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -27,6 +28,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <unordered_map>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -312,8 +314,69 @@ void classify_source(WorkspaceEdit& edit, std::string_view previous,
     }
 }
 
+#ifdef _WIN32
+#define KOVA_PATH_LIT(s) L##s
+#else
+#define KOVA_PATH_LIT(s) s
+#endif
+
+using NativePathStr = fs::path::string_type;
+using NativePathView = std::basic_string_view<fs::path::value_type>;
+
+bool is_hir_native(NativePathView path) noexcept {
+    constexpr NativePathView suffix = KOVA_PATH_LIT(".view_hir.json");
+    if (!path.ends_with(suffix)) return false;
+    return path.size() > suffix.size() &&
+           path[path.size() - suffix.size() - 1] != fs::path::preferred_separator;
+}
+
+bool is_kova_native(NativePathView path) noexcept {
+    constexpr NativePathView suffix = KOVA_PATH_LIT(".kova");
+    if (!path.ends_with(suffix)) return false;
+    return path.size() > suffix.size() &&
+           path[path.size() - suffix.size() - 1] != fs::path::preferred_separator;
+}
+
+bool is_git_dir_native(NativePathView path) noexcept {
+    constexpr NativePathView git = KOVA_PATH_LIT(".git");
+    if (!path.ends_with(git)) return false;
+    return path.size() == git.size() ||
+           path[path.size() - git.size() - 1] == fs::path::preferred_separator;
+}
+
 bool is_hir(const fs::path& file) {
-    return file.filename().native().ends_with(fs::path(".view_hir.json").native());
+    return is_hir_native(file.native());
+}
+
+struct FileStat {
+    int64_t mtime_sec = 0;
+    int64_t mtime_nsec = 0;
+    uintmax_t size = 0;
+    bool operator==(const FileStat&) const = default;
+};
+
+bool stat_regular_file(const fs::path& path, FileStat& out) {
+#ifdef _WIN32
+    const auto status = fs::symlink_status(path);
+    if (!fs::is_regular_file(status)) return false;
+    const auto ticks = fs::last_write_time(path).time_since_epoch().count();
+    out = {static_cast<int64_t>(ticks), 0, fs::file_size(path)};
+    return true;
+#else
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0) return false;
+    if (!S_ISREG(st.st_mode)) return false;
+#if defined(__APPLE__)
+    out = {static_cast<int64_t>(st.st_mtimespec.tv_sec),
+           static_cast<int64_t>(st.st_mtimespec.tv_nsec),
+           static_cast<uintmax_t>(st.st_size)};
+#else
+    out = {static_cast<int64_t>(st.st_mtim.tv_sec),
+           static_cast<int64_t>(st.st_mtim.tv_nsec),
+           static_cast<uintmax_t>(st.st_size)};
+#endif
+    return true;
+#endif
 }
 
 std::string read_file(const fs::path& file, uintmax_t size) {
@@ -328,23 +391,32 @@ std::string read_file(const fs::path& file, uintmax_t size) {
     return bytes;
 }
 
+struct NativePathHash {
+    using is_transparent = void;
+    size_t operator()(NativePathView v) const noexcept {
+        return std::hash<NativePathView>{}(v);
+    }
+};
+
 } // namespace
 
 struct WorkspaceWatcher::Impl {
     struct File {
-        fs::file_time_type mtime;
-        uintmax_t size;
+        FileStat stat;
         std::array<uint8_t, 32> digest;
         std::shared_ptr<const std::string> contents;
         const DevCompileTarget* target;
+        uint64_t seen_epoch = 0;
     };
 
     fs::path workspace;
+    NativePathStr workspace_prefix;
     std::map<fs::path, DevCompileTarget> packages;
     ResolvedViews resolved_views;
-    std::map<fs::path, File> accepted;
-    std::map<fs::path, File> observed;
+    std::unordered_map<NativePathStr, File, NativePathHash, std::equal_to<>> accepted;
+    std::vector<std::pair<NativePathStr, File>> staged_upserts;
     std::vector<WorkspaceEdit> edits;
+    uint64_t scan_epoch = 0;
     bool pending = false;
 
     const DevCompileTarget& owner(const fs::path& file) const {
@@ -360,6 +432,11 @@ struct WorkspaceWatcher::Impl {
 WorkspaceWatcher::WorkspaceWatcher(fs::path workspace, std::vector<DevPackageRoot> packages)
     : impl_(std::make_unique<Impl>()) {
     impl_->workspace = fs::absolute(workspace).lexically_normal();
+    impl_->workspace_prefix = impl_->workspace.native();
+    if (!impl_->workspace_prefix.empty() &&
+        impl_->workspace_prefix.back() != fs::path::preferred_separator) {
+        impl_->workspace_prefix.push_back(fs::path::preferred_separator);
+    }
     for (auto& package : packages) {
         auto root = package.root.lexically_normal();
         if (root.is_absolute() || root.has_root_path() || (!root.empty() && *root.begin() == "..") ||
@@ -383,45 +460,64 @@ void WorkspaceWatcher::set_resolved_views(ResolvedViews views) {
 const std::vector<WorkspaceEdit>& WorkspaceWatcher::scan() {
     auto& state = *impl_;
     state.pending = false;
-    state.observed.clear();
+    state.staged_upserts.clear();
     state.edits.clear();
+    const uint64_t epoch = ++state.scan_epoch;
+
     for (auto it = fs::recursive_directory_iterator(state.workspace); it != fs::recursive_directory_iterator(); ++it) {
         const auto& entry = *it;
-        if (entry.path().filename() == ".git") {
+        const NativePathView full_native(entry.path().native());
+        if (is_git_dir_native(full_native)) {
             it.disable_recursion_pending();
             continue;
         }
-        const bool hir = is_hir(entry.path());
-        if (!hir && entry.path().extension() != ".kova") continue;
-        if (!fs::is_regular_file(entry.symlink_status())) continue;
-        const auto relative = entry.path().lexically_relative(state.workspace);
-        const auto previous = state.accepted.find(relative);
-        const auto mtime = entry.last_write_time();
-        const auto size = entry.file_size();
-        if (previous != state.accepted.end() && previous->second.mtime == mtime && previous->second.size == size) {
-            state.observed.emplace(relative, previous->second);
-            continue;
+        const bool hir = is_hir_native(full_native);
+        if (!hir && !is_kova_native(full_native)) continue;
+
+        FileStat fstat;
+        if (!stat_regular_file(entry.path(), fstat)) continue;
+
+        NativePathView rel_view;
+        NativePathStr fallback_rel;
+        if (full_native.starts_with(state.workspace_prefix)) {
+            rel_view = full_native.substr(state.workspace_prefix.size());
+        } else {
+            fallback_rel = entry.path().lexically_relative(state.workspace).native();
+            rel_view = fallback_rel;
         }
 
+        auto previous = state.accepted.find(rel_view);
+        if (previous != state.accepted.end() && previous->second.stat == fstat) {
+            previous->second.seen_epoch = epoch;
+            continue;
+        }
+        if (previous != state.accepted.end()) {
+            previous->second.seen_epoch = epoch;
+        }
+
+        fs::path relative{NativePathStr(rel_view)};
         const auto& target = state.owner(relative);
-        auto contents = std::make_shared<const std::string>(read_file(entry.path(), size));
-        if (fs::last_write_time(entry.path()) != mtime || fs::file_size(entry.path()) != size)
+        auto contents = std::make_shared<const std::string>(read_file(entry.path(), fstat.size));
+        FileStat after_stat;
+        if (!stat_regular_file(entry.path(), after_stat) || after_stat != fstat)
             throw std::runtime_error("workspace file changed while being read: " + relative.string());
         const auto digest = common::sha256_bytes(*contents);
-        state.observed.emplace(relative, Impl::File{mtime, size, digest, contents, &target});
+        state.staged_upserts.emplace_back(NativePathStr(rel_view),
+                                          Impl::File{fstat, digest, contents, &target, epoch});
         if (previous != state.accepted.end() && previous->second.digest == digest) continue;
 
-        WorkspaceEdit edit{relative, target, WorkspaceEditKind::ViewHir, *contents, {}};
+        WorkspaceEdit edit{std::move(relative), target, WorkspaceEditKind::ViewHir, *contents, {}};
         if (!hir) {
             classify_source(edit, previous != state.accepted.end() ?
                 std::string_view(*previous->second.contents) : std::string_view{}, state.resolved_views);
         }
         state.edits.push_back(std::move(edit));
     }
-    for (const auto& [path, file] : state.accepted) {
-        if (state.observed.contains(path)) continue;
-        WorkspaceEdit edit{path, *file.target, WorkspaceEditKind::ViewHir, std::nullopt, {}};
-        if (!is_hir(path)) classify_source(edit, *file.contents, state.resolved_views);
+    for (const auto& [rel_str, file] : state.accepted) {
+        if (file.seen_epoch == epoch) continue;
+        fs::path path{rel_str};
+        WorkspaceEdit edit{std::move(path), *file.target, WorkspaceEditKind::ViewHir, std::nullopt, {}};
+        if (!is_hir_native(rel_str)) classify_source(edit, *file.contents, state.resolved_views);
         state.edits.push_back(std::move(edit));
     }
     std::ranges::sort(state.edits, {}, &WorkspaceEdit::path);
@@ -437,8 +533,16 @@ std::optional<std::span<const WorkspaceEdit>> WorkspaceWatcher::pending_edits() 
 void WorkspaceWatcher::accept() noexcept {
     auto& state = *impl_;
     if (state.pending) {
-        state.accepted.swap(state.observed);
-        state.observed.clear();
+        const uint64_t epoch = state.scan_epoch;
+        for (auto it = state.accepted.begin(); it != state.accepted.end();) {
+            if (it->second.seen_epoch != epoch) it = state.accepted.erase(it);
+            else ++it;
+        }
+        for (auto& [key, file] : state.staged_upserts) {
+            file.seen_epoch = epoch;
+            state.accepted.insert_or_assign(std::move(key), std::move(file));
+        }
+        state.staged_upserts.clear();
         state.pending = false;
     }
 }
