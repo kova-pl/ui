@@ -735,8 +735,34 @@ FontVariantNumeric text_numeric(const Style& style) noexcept {
         ? FontVariantNumeric::TabularNums : FontVariantNumeric::Normal;
 }
 
-bool sized_by_parent(const NodeSpec& spec) {
-    return spec.style.sized_by_parent || scrolls(spec.primitive) || spec.primitive == PrimitiveKind::Overlay;
+bool sized_by_parent(PrimitiveKind primitive, const Style& style) noexcept {
+    return style.sized_by_parent || scrolls(primitive) || primitive == PrimitiveKind::Overlay;
+}
+
+bool same_layout_style(const Style& a, const Style& b) {
+    return std::tie(a.width, a.height, a.min_width, a.min_height, a.max_width, a.max_height,
+                    a.flex, a.gap, a.border_width, a.display, a.flex_grow, a.flex_shrink, a.flex_basis,
+                    a.row_gap, a.column_gap, a.order, a.flex_wrap, a.align_self, a.align_content,
+                    a.grid_template_columns, a.grid_template_rows, a.grid_column, a.grid_row,
+                    a.use_safe_area, a.use_keyboard_inset, a.padding, a.margin, a.overlay_x, a.overlay_y,
+                    a.direction, a.align, a.justify, a.sized_by_parent, a.repaint_boundary, a.window_drag,
+                    a.font_token, a.font_size, a.font_variant_numeric) ==
+           std::tie(b.width, b.height, b.min_width, b.min_height, b.max_width, b.max_height,
+                    b.flex, b.gap, b.border_width, b.display, b.flex_grow, b.flex_shrink, b.flex_basis,
+                    b.row_gap, b.column_gap, b.order, b.flex_wrap, b.align_self, b.align_content,
+                    b.grid_template_columns, b.grid_template_rows, b.grid_column, b.grid_row,
+                    b.use_safe_area, b.use_keyboard_inset, b.padding, b.margin, b.overlay_x, b.overlay_y,
+                    b.direction, b.align, b.justify, b.sized_by_parent, b.repaint_boundary, b.window_drag,
+                    b.font_token, b.font_size, b.font_variant_numeric);
+}
+
+void validate_paint_and_composite(const Paint& paint, const Composite& c) {
+    const float numbers[] = {
+        c.a, c.b, c.c, c.d, c.tx, c.ty, c.opacity, c.scroll_x, c.scroll_y, paint.radius,
+    };
+    if (!std::all_of(std::begin(numbers), std::end(numbers), [](float n) { return std::isfinite(n); })) {
+        throw std::invalid_argument("invalid UI style");
+    }
 }
 
 bool same_external_size(const Style& a, const Style& b) {
@@ -1274,6 +1300,16 @@ uint64_t TextMeasureBridge::measurement_calls() const noexcept {
     return impl_->calls.load(std::memory_order_relaxed);
 }
 
+StyleArchetype::StyleArchetype(Style style) : style_(std::move(style)) {
+    LayoutPipeline::validate_style(style_);
+}
+
+std::shared_ptr<const StyleArchetype> StyleArchetype::create(Style style) {
+    return std::make_shared<const StyleArchetype>(std::move(style));
+}
+
+size_t LayoutPipeline::hot_node_size() noexcept { return sizeof(Node); }
+
 void LayoutPipeline::validate_style(const Style& s) {
     const float numbers[] = {
         s.width, s.height, s.min_width, s.min_height, s.max_width, s.max_height, s.flex,
@@ -1339,10 +1375,104 @@ LayoutPipeline::Node& LayoutPipeline::require_node(NodeId id) {
     return n;
 }
 
-const RetainedNode& LayoutPipeline::node(NodeId id) const {
+const LayoutPipeline::Node& LayoutPipeline::require_node(NodeId id) const {
     const auto& n = get(id);
     if (n.removed) throw std::out_of_range("removed UI node");
     return n;
+}
+
+const Style* LayoutPipeline::retain_archetype(const StyleArchetypePtr& archetype) {
+    if (!archetype) return &default_style_;
+    auto it = archetype_index_.find(archetype.get());
+    if (it != archetype_index_.end()) return it->second;
+    archetypes_.push_back(archetype);
+    const Style* ptr = &archetype->style();
+    try {
+        archetype_index_.emplace(archetype.get(), ptr);
+    } catch (...) {
+        archetypes_.pop_back();
+        throw;
+    }
+    return ptr;
+}
+
+LayoutPipeline::ColdNodePayload& LayoutPipeline::ensure_cold(NodeId id, Node& n) {
+    auto [it, _] = cold_nodes_.try_emplace(id);
+    n.has_cold = true;
+    return it->second;
+}
+
+const LayoutPipeline::ColdNodePayload* LayoutPipeline::find_cold(NodeId id, const Node& n) const noexcept {
+    if (!n.has_cold) return nullptr;
+    const auto it = cold_nodes_.find(id);
+    return it == cold_nodes_.end() ? nullptr : &it->second;
+}
+
+void LayoutPipeline::maybe_prune_cold(NodeId id, Node& n) noexcept {
+    if (!n.has_cold) return;
+    const auto it = cold_nodes_.find(id);
+    if (it == cold_nodes_.end()) {
+        n.has_cold = false;
+        return;
+    }
+    if (it->second.empty()) {
+        cold_nodes_.erase(it);
+        n.has_cold = false;
+    }
+}
+
+std::string_view LayoutPipeline::node_name(NodeId id, const Node& n) const noexcept {
+    const auto* cold = find_cold(id, n);
+    return cold ? std::string_view(cold->name) : std::string_view{};
+}
+
+std::string_view LayoutPipeline::node_role_description(NodeId id, const Node& n) const noexcept {
+    const auto* cold = find_cold(id, n);
+    return cold ? std::string_view(cold->role_description) : std::string_view{};
+}
+
+Style LayoutPipeline::effective_style(NodeId id) const {
+    const auto& n = require_node(id);
+    Style s = *n.base_style;
+    s.paint = n.paint;
+    s.composite = n.composite;
+    return s;
+}
+
+bool LayoutPipeline::is_style_shared(NodeId id) const {
+    const auto& n = require_node(id);
+    const auto* cold = find_cold(id, n);
+    return !cold || !cold->owned_style;
+}
+
+const RetainedNode& LayoutPipeline::node(NodeId id) const {
+    const auto& n = require_node(id);
+    auto& r = nodes_.ensure_retained(id);
+    if (n.retained_full_dirty) {
+        r.primitive = n.primitive;
+        r.style = *n.base_style;
+        r.role = n.role;
+        r.name.assign(node_name(id, n));
+        r.text = n.text;
+        r.structural_slot_id = n.structural_slot_id;
+        r.accessibility.heading_level =
+            n.heading_level ? std::optional<uint8_t>(n.heading_level) : std::nullopt;
+        r.accessibility.role_description.assign(node_role_description(id, n));
+        n.retained_full_dirty = false;
+    }
+    if (n.retained_fast_dirty) {
+        r.style.paint = n.paint;
+        r.style.composite = n.composite;
+        r.boundary_flags = n.boundary_flags;
+        r.parent = n.parent;
+        r.first_child = n.first_child;
+        r.next_sibling = n.next_sibling;
+        r.bounds = n.bounds;
+        r.hitbox = {id, n.hitbox_rect, n.hitbox_z};
+        r.inactive = n.inactive;
+        n.retained_fast_dirty = false;
+    }
+    return r;
 }
 
 bool LayoutPipeline::contains(NodeId id) const {
@@ -1371,52 +1501,120 @@ void LayoutPipeline::reserve_frame(size_t nodes, size_t strings, size_t tree_cha
     reserve(flex_items_, nodes);
     reserve(grid_items_, nodes);
     reserve(flex_lines_, nodes);
+    nodes_.reserve_for_count(static_cast<size_t>(next_id_) + nodes);
     reserved_nodes_ = std::max(reserved_nodes_, nodes);
     reserved_strings_ = std::max(reserved_strings_, strings);
     reserved_tree_changes_ = std::max(reserved_tree_changes_, tree_changes);
 }
 
 NodeId LayoutPipeline::create_node(NodeId parent, NodeSpec spec, NodeId before) {
+    const uint8_t heading_level = spec.accessibility.heading_level.value_or(0);
+    validate_accessibility(spec.role, spec.accessibility.heading_level);
+    std::unique_ptr<Style> custom_style;
+    Paint paint{};
+    Composite composite{};
+    if (spec.style_archetype) {
+        if (spec.style == Style{}) {
+            paint = spec.style_archetype->style().paint;
+            composite = spec.style_archetype->style().composite;
+        } else {
+            validate_style(spec.style);
+            paint = spec.style.paint;
+            composite = spec.style.composite;
+            if (!same_layout_style(spec.style, spec.style_archetype->style())) {
+                custom_style = std::make_unique<Style>(std::move(spec.style));
+            }
+        }
+    } else {
+        validate_style(spec.style);
+        paint = spec.style.paint;
+        composite = spec.style.composite;
+        if (!same_layout_style(spec.style, default_style_)) {
+            custom_style = std::make_unique<Style>(std::move(spec.style));
+        }
+    }
+    const NodeId id = create_hir_node(
+        parent, before, spec.primitive, spec.role, heading_level, spec.structural_slot_id,
+        spec.boundary_flags, spec.style_archetype, std::move(custom_style), paint, composite,
+        std::move(spec.name), std::move(spec.text), std::move(spec.accessibility.role_description),
+        std::move(spec.virtual_accessibility));
+    get(id).hir_owned = false;
+    return id;
+}
+
+NodeId LayoutPipeline::create_hir_node(
+    NodeId parent, NodeId before, PrimitiveKind primitive, Role role, uint8_t heading_level,
+    uint32_t structural_slot_id, uint8_t boundary_flags, const StyleArchetypePtr& archetype,
+    std::unique_ptr<Style> custom_style, Paint paint, const Composite& composite,
+    std::string name, std::string text, std::string role_description,
+    VirtualAccessibilityProvider virtual_a11y) {
     if ((parent == kNoNode && (root_ != kNoNode || before != kNoNode)) ||
         (parent != kNoNode && !contains(parent)) ||
         (before != kNoNode && require_node(before).parent != parent)) {
         throw std::invalid_argument("invalid UI node placement");
     }
     if (next_id_ == kNoNode) throw std::length_error("UI node IDs exhausted");
-    const uint32_t depth = parent == kNoNode ? 1 : get(parent).depth + 1;
+    const uint32_t depth = parent == kNoNode ? 1 : static_cast<uint32_t>(get(parent).depth) + 1;
     if (depth > view_backend::kMaxViewDepth) throw std::length_error("UI tree exceeds maximum depth");
-    validate_style(spec.style);
-    validate_accessibility(spec.role, spec.accessibility.heading_level);
-    const size_t strings = string_bytes_ + spec.name.size() + spec.text.size() +
-        spec.accessibility.role_description.size();
+    validate_paint_and_composite(paint, composite);
+    const size_t strings = string_bytes_ + name.size() + text.size() + role_description.size();
     reserve_frame(nodes_.size() + 1, strings, tree_changes_.size() + 1);
+
+    const Style* shared_base = custom_style ? nullptr : retain_archetype(archetype);
+    const bool needs_cold = custom_style || !name.empty() || !role_description.empty();
     const NodeId id = next_id_;
-    auto& n = nodes_.emplace(id);
-    auto provider = std::move(spec.virtual_accessibility);
-    static_cast<NodeSpec&>(n) = std::move(spec);
-    if (provider) {
+    if (needs_cold) {
+        ColdNodePayload payload;
+        payload.owned_style = std::move(custom_style);
+        payload.name = std::move(name);
+        payload.role_description = std::move(role_description);
+        cold_nodes_.insert_or_assign(id, std::move(payload));
+    }
+    Node* n_ptr = nullptr;
+    try {
+        n_ptr = &nodes_.emplace(id);
+    } catch (...) {
+        if (needs_cold) cold_nodes_.erase(id);
+        throw;
+    }
+    auto& n = *n_ptr;
+    n.primitive = primitive;
+    n.role = role;
+    n.heading_level = heading_level;
+    n.structural_slot_id = structural_slot_id;
+    n.boundary_flags = boundary_flags;
+    n.has_cold = needs_cold;
+    n.hir_owned = true;
+    n.base_style = shared_base ? shared_base : cold_nodes_.at(id).owned_style.get();
+    n.paint = paint;
+    n.composite = composite;
+    n.text = std::move(text);
+
+    if (virtual_a11y) {
         try {
-            set_virtual_accessibility(id, std::move(provider));
+            set_virtual_accessibility(id, std::move(virtual_a11y));
         } catch (...) {
+            if (needs_cold) cold_nodes_.erase(id);
             nodes_.erase(id);
             throw;
         }
     }
     ++next_id_;
-    n.depth = depth;
+    n.depth = static_cast<uint16_t>(depth);
     n.declared_boundaries = n.boundary_flags;
     // Older HIR used the rigid flag for every flex child. Derive it from layout instead.
-    if (n.style.flex > 0) n.declared_boundaries &= ~BOUNDARY_RELAYOUT_RIGID;
+    if (n.base_style->flex > 0) n.declared_boundaries &= ~BOUNDARY_RELAYOUT_RIGID;
     n.fingerprint = TextFingerprint::of(n.text);
-    n.hitbox.node_id = id;
     link(id, parent, before);
     n.boundary_flags = boundaries(n);
     string_bytes_ = strings;
-    update_layers(id, parent == kNoNode ? id : get(parent).repaint_layer);
+    n.repaint_layer = (n.boundary_flags & BOUNDARY_REPAINT_LAYER)
+        ? id : (parent == kNoNode ? id : get(parent).repaint_layer);
     tree_changes_.push_back({CreateNode, id, {parent, before}});
     queue(id, DIRTY_PAINT);
     queue(id, DIRTY_COMPOSITE);
-    mark_dirty(parent == kNoNode ? id : parent, DIRTY_TREE);
+    const NodeId dirty_target = parent == kNoNode ? id : parent;
+    if (!(get(dirty_target).pending & bit(DIRTY_TREE))) mark_dirty(dirty_target, DIRTY_TREE);
     return id;
 }
 
@@ -1435,13 +1633,14 @@ void LayoutPipeline::set_virtual_accessibility(NodeId id, VirtualAccessibilityPr
     node.has_virtual_accessibility = attached;
     if (attached) {
         const bool visible = node.composite_visible && !node.inactive_in_tree;
-        accessibility_->update_geometry(id, node.world, visible ? node.hitbox.rect : Rect{});
+        accessibility_->update_geometry(id, node.world, visible ? node.hitbox_rect : Rect{});
     }
 }
 
 void LayoutPipeline::link(NodeId id, NodeId parent, NodeId before) {
     auto& n = get(id);
     n.parent = parent;
+    n.retained_fast_dirty = true;
     if (parent == kNoNode) {
         root_ = id;
         return;
@@ -1449,21 +1648,34 @@ void LayoutPipeline::link(NodeId id, NodeId parent, NodeId before) {
     auto& p = get(parent);
     n.prev_sibling = before == kNoNode ? p.last_child : get(before).prev_sibling;
     n.next_sibling = before;
-    if (n.prev_sibling != kNoNode) get(n.prev_sibling).next_sibling = id;
-    else p.first_child = id;
+    if (n.prev_sibling != kNoNode) {
+        auto& prev = get(n.prev_sibling);
+        prev.next_sibling = id;
+        prev.retained_fast_dirty = true;
+    } else {
+        p.first_child = id;
+        p.retained_fast_dirty = true;
+    }
     if (before != kNoNode) get(before).prev_sibling = id;
     else p.last_child = id;
 }
 
 void LayoutPipeline::unlink(NodeId id) {
     auto& n = get(id);
+    n.retained_fast_dirty = true;
     if (n.parent == kNoNode) {
         root_ = kNoNode;
         return;
     }
     auto& p = get(n.parent);
-    if (n.prev_sibling != kNoNode) get(n.prev_sibling).next_sibling = n.next_sibling;
-    else p.first_child = n.next_sibling;
+    if (n.prev_sibling != kNoNode) {
+        auto& prev = get(n.prev_sibling);
+        prev.next_sibling = n.next_sibling;
+        prev.retained_fast_dirty = true;
+    } else {
+        p.first_child = n.next_sibling;
+        p.retained_fast_dirty = true;
+    }
     if (n.next_sibling != kNoNode) get(n.next_sibling).prev_sibling = n.prev_sibling;
     else p.last_child = n.prev_sibling;
 }
@@ -1542,10 +1754,32 @@ void LayoutPipeline::reorder_children(NodeId parent, std::span<const NodeId> ord
 void LayoutPipeline::set_style(NodeId id, Style style) {
     auto& n = require_node(id);
     validate_style(style);
-    Style old = n.style;
-    if (style == old) return;
+    const bool layout_unchanged = same_layout_style(*n.base_style, style);
+    if (layout_unchanged && n.paint == style.paint && n.composite == style.composite) return;
+
+    Style old = *n.base_style;
+    old.paint = n.paint;
+    old.composite = n.composite;
     const uint8_t old_flags = n.boundary_flags;
-    n.style = style;
+
+    if (!layout_unchanged) {
+        if (same_layout_style(style, default_style_)) {
+            n.base_style = &default_style_;
+            if (n.has_cold) {
+                cold_nodes_[id].owned_style.reset();
+                maybe_prune_cold(id, n);
+            }
+        } else {
+            auto& cold = ensure_cold(id, n);
+            if (cold.owned_style) *cold.owned_style = style;
+            else cold.owned_style = std::make_unique<Style>(style);
+            n.base_style = cold.owned_style.get();
+        }
+        n.retained_full_dirty = true;
+    }
+    n.paint = style.paint;
+    n.composite = style.composite;
+    n.retained_fast_dirty = true;
     n.boundary_flags = boundaries(n);
     if ((old_flags ^ n.boundary_flags) & BOUNDARY_REPAINT_LAYER) {
         n.layer_dirty = true;
@@ -1553,7 +1787,7 @@ void LayoutPipeline::set_style(NodeId id, Style style) {
         queue(id, DIRTY_PAINT);
     }
     if (old.paint != style.paint) {
-        if (old.paint.radius != style.paint.radius) n.update_shader_geometry();
+        if (old.paint.radius != style.paint.radius) update_shader_geometry(id, n);
         mark_dirty(id, DIRTY_PAINT);
     }
     if (old.composite != style.composite) {
@@ -1579,50 +1813,134 @@ void LayoutPipeline::set_style(NodeId id, Style style) {
     }
 }
 
+void LayoutPipeline::set_style_archetype(NodeId id, const StyleArchetypePtr& archetype) {
+    if (!archetype) throw std::invalid_argument("null UI style archetype");
+    auto& n = require_node(id);
+    const Style& target = archetype->style();
+    const Style* next_base = retain_archetype(archetype);
+    const bool layout_unchanged = (n.base_style == next_base) || same_layout_style(*n.base_style, target);
+    if (layout_unchanged && n.paint == target.paint && n.composite == target.composite) {
+        n.base_style = next_base;
+        if (n.has_cold) {
+            cold_nodes_[id].owned_style.reset();
+            maybe_prune_cold(id, n);
+        }
+        return;
+    }
+    Style old = *n.base_style;
+    old.paint = n.paint;
+    old.composite = n.composite;
+    const uint8_t old_flags = n.boundary_flags;
+
+    n.base_style = next_base;
+    if (n.has_cold) {
+        cold_nodes_[id].owned_style.reset();
+        maybe_prune_cold(id, n);
+    }
+    n.paint = target.paint;
+    n.composite = target.composite;
+    n.retained_full_dirty = true;
+    n.retained_fast_dirty = true;
+    n.boundary_flags = boundaries(n);
+    if ((old_flags ^ n.boundary_flags) & BOUNDARY_REPAINT_LAYER) {
+        n.layer_dirty = true;
+        update_layers(id, n.parent == kNoNode ? id : get(n.parent).repaint_layer);
+        queue(id, DIRTY_PAINT);
+    }
+    if (old.paint != target.paint) {
+        if (old.paint.radius != target.paint.radius) update_shader_geometry(id, n);
+        mark_dirty(id, DIRTY_PAINT);
+    }
+    if (old.composite != target.composite) {
+        const auto& a = old.composite;
+        const auto& b = target.composite;
+        if (a.scroll_x != b.scroll_x) n.scroll_changes |= KOVA_MOUNT_SCROLL_X_CHANGED;
+        if (a.scroll_y != b.scroll_y) n.scroll_changes |= KOVA_MOUNT_SCROLL_Y_CHANGED;
+        if ((a.opacity > 0) != (b.opacity > 0)
+            || std::tie(a.a, a.b, a.c, a.d, a.tx, a.ty, a.scroll_x, a.scroll_y) !=
+            std::tie(b.a, b.b, b.c, b.d, b.tx, b.ty, b.scroll_x, b.scroll_y)) schedule_prepaint(id);
+        queue(id, DIRTY_COMPOSITE);
+    }
+    if (old.font_token != target.font_token || old.font_size != target.font_size ||
+        old.font_variant_numeric != target.font_variant_numeric) n.text_dirty = true;
+    const bool external = !same_external_size(old, target);
+    old.paint = target.paint;
+    old.composite = target.composite;
+    old.repaint_boundary = target.repaint_boundary;
+    if (old != target) {
+        mark_dirty(external && n.parent != kNoNode ? n.parent : id, DIRTY_LAYOUT);
+    }
+}
+
 void LayoutPipeline::set_paint(NodeId id, Paint paint) {
     auto& n = require_node(id);
     if (!std::isfinite(paint.radius)) throw std::invalid_argument("invalid UI style");
-    if (n.style.paint == paint) return;
-    const bool radius_changed = n.style.paint.radius != paint.radius;
-    n.style.paint = paint;
-    if (radius_changed) n.update_shader_geometry();
+    if (n.paint == paint) return;
+    const bool radius_changed = n.paint.radius != paint.radius;
+    n.paint = paint;
+    n.retained_fast_dirty = true;
+    if (radius_changed) update_shader_geometry(id, n);
     mark_dirty(id, DIRTY_PAINT);
 }
 
-void LayoutPipeline::Node::update_shader_geometry() noexcept {
-    if (shader) shader->set_geometry({0, 0, bounds.w, bounds.h},
-                                    composite_visible ? hitbox.rect : Rect{}, style.paint.radius);
+void LayoutPipeline::update_shader_geometry(NodeId id, const Node& n) noexcept {
+    const auto* cold = find_cold(id, n);
+    if (cold && cold->shader) {
+        cold->shader->set_geometry({0, 0, n.bounds.w, n.bounds.h},
+                                   n.composite_visible ? n.hitbox_rect : Rect{}, n.paint.radius);
+    }
 }
 
 void LayoutPipeline::set_canvas_tape(NodeId id, CanvasTape tape) {
     auto& n = require_node(id);
     if (n.primitive != PrimitiveKind::Canvas)
         throw std::invalid_argument("canvas tape requires a Canvas node");
-    if (std::ranges::equal(n.canvas_bytes, tape.bytes)) return;
+    const auto* existing = find_cold(id, n);
+    if (existing ? std::ranges::equal(existing->canvas_bytes, tape.bytes) : tape.bytes.empty()) return;
     validate_canvas_tape(tape);
     std::vector<std::byte> bytes(tape.bytes.begin(), tape.bytes.end());
-    n.canvas_bytes.swap(bytes);
+    if (bytes.empty()) {
+        if (n.has_cold) {
+            cold_nodes_[id].canvas_bytes.clear();
+            maybe_prune_cold(id, n);
+        }
+    } else {
+        ensure_cold(id, n).canvas_bytes.swap(bytes);
+    }
     mark_dirty(id, DIRTY_PAINT);
 }
 
 CanvasTape LayoutPipeline::canvas_tape(NodeId id) const {
-    if (node(id).primitive != PrimitiveKind::Canvas)
+    const auto& n = require_node(id);
+    if (n.primitive != PrimitiveKind::Canvas)
         throw std::invalid_argument("canvas tape requires a Canvas node");
-    return {get(id).canvas_bytes};
+    const auto* cold = find_cold(id, n);
+    if (!cold) return {};
+    return {cold->canvas_bytes};
 }
 
 void LayoutPipeline::set_shader(NodeId id, std::unique_ptr<ShaderView> shader) {
-    auto& node = require_node(id);
-    node.shader = std::move(shader);
-    node.update_shader_geometry();
+    auto& n = require_node(id);
+    if (shader) {
+        ensure_cold(id, n).shader = std::move(shader);
+        update_shader_geometry(id, n);
+    } else if (n.has_cold) {
+        cold_nodes_[id].shader.reset();
+        maybe_prune_cold(id, n);
+    }
     mark_dirty(id, DIRTY_PAINT);
 }
 
-ShaderView* LayoutPipeline::shader(NodeId id) { return require_node(id).shader.get(); }
+ShaderView* LayoutPipeline::shader(NodeId id) {
+    auto& n = require_node(id);
+    const auto* cold = find_cold(id, n);
+    return cold ? cold->shader.get() : nullptr;
+}
 
 const ShaderView* LayoutPipeline::shader(NodeId id) const {
-    (void)node(id);
-    return get(id).shader.get();
+    const auto& n = require_node(id);
+    const auto* cold = find_cold(id, n);
+    return cold ? cold->shader.get() : nullptr;
 }
 
 void LayoutPipeline::sync_scroll_offset(NodeId id, ScrollAxis axis, float offset) {
@@ -1630,13 +1948,14 @@ void LayoutPipeline::sync_scroll_offset(NodeId id, ScrollAxis axis, float offset
     if (!found || found->removed || !scrolls(found->primitive) ||
         !std::isfinite(offset)) return;
     auto& n = *found;
-    auto& composite = n.style.composite;
+    auto& composite = n.composite;
     const bool horizontal = axis == ScrollAxis::X;
     auto& current = horizontal ? composite.scroll_x : composite.scroll_y;
     const auto changed = horizontal ? KOVA_MOUNT_SCROLL_X_CHANGED : KOVA_MOUNT_SCROLL_Y_CHANGED;
     n.scroll_changes &= ~changed;
     if (current == offset) return;
     current = offset;
+    n.retained_fast_dirty = true;
     schedule_prepaint(id);
 }
 
@@ -1652,11 +1971,11 @@ void LayoutPipeline::set_text_prehashed(NodeId id, std::string_view text, TextFi
     const size_t strings = string_bytes_ - n.text.size() + text.size();
     reserve_frame(nodes_.size(), strings, tree_changes_.size());
     const auto digit = [](char ch) { return ch >= '0' && ch <= '9'; };
+    const auto& s = *n.base_style;
     bool same_metrics = n.mounted && has_text(n.primitive) &&
-        text_numeric(n.style) == FontVariantNumeric::TabularNums &&
+        text_numeric(s) == FontVariantNumeric::TabularNums &&
         std::ranges::equal(n.text, text, [&](char a, char b) { return a == b || (digit(a) && digit(b)); });
     if (same_metrics && n.prepared && text_backend_ == TextBackend::Native) {
-        const auto& s = n.style;
         const auto prepare = [&](std::string_view value, TextFingerprint fingerprint, float width) {
             return measure_bridge_.lookup(value, fingerprint, s.font_token, s.font_size, width,
                                           FontVariantNumeric::TabularNums).prepared;
@@ -1672,17 +1991,27 @@ void LayoutPipeline::set_text_prehashed(NodeId id, std::string_view text, TextFi
     string_bytes_ = strings;
     n.fingerprint = content;
     n.text_dirty = true;
+    n.retained_full_dirty = true;
     if (same_metrics) queue(id, DIRTY_PAINT);
     else mark_dirty(id, DIRTY_LAYOUT);
 }
 
 void LayoutPipeline::set_name(NodeId id, std::string_view name) {
     auto& n = require_node(id);
-    if (n.name == name) return;
-    const size_t strings = string_bytes_ - n.name.size() + name.size();
+    const auto current = node_name(id, n);
+    if (current == name) return;
+    const size_t strings = string_bytes_ - current.size() + name.size();
     reserve_frame(nodes_.size(), strings, tree_changes_.size());
-    n.name.assign(name);
+    if (name.empty()) {
+        if (n.has_cold) {
+            cold_nodes_[id].name.clear();
+            maybe_prune_cold(id, n);
+        }
+    } else {
+        ensure_cold(id, n).name.assign(name);
+    }
     string_bytes_ = strings;
+    n.retained_full_dirty = true;
     if (n.mounted) {
         n.name_dirty = true;
         queue(id, DIRTY_PAINT);
@@ -1718,6 +2047,7 @@ void LayoutPipeline::set_subtree_inactive(NodeId id, bool inactive) {
     auto& n = require_node(id);
     if (n.inactive == inactive) return;
     n.inactive = inactive;
+    n.retained_fast_dirty = true;
     schedule_prepaint(id);
 }
 
@@ -1732,18 +2062,20 @@ void LayoutPipeline::queue(NodeId id, DirtyTier tier) {
 bool LayoutPipeline::definite_extent(const Node& node, bool width) const {
     // Follow inherited constraints back to an explicit extent or the viewport.
     for (const Node* n = &node; n->parent != kNoNode;) {
+        const auto& ns = *n->base_style;
         const auto& parent = get(n->parent);
-        if (parent.style.display == Display::Grid)
-            return (width ? n->style.width : n->style.height) >= 0;
-        const bool main = width == is_row(parent.style.direction);
+        const auto& ps = *parent.base_style;
+        if (ps.display == Display::Grid)
+            return (width ? ns.width : ns.height) >= 0;
+        const bool main = width == is_row(ps.direction);
         const bool overlay = n->primitive == PrimitiveKind::Overlay;
         const bool unbounded = main && scrolls(parent.primitive) && !overlay;
-        const bool flexed = main && n->style.flex > 0 && !unbounded && !overlay;
+        const bool flexed = main && ns.flex > 0 && !unbounded && !overlay;
         if (!flexed) {
-            if ((width ? n->style.width : n->style.height) >= 0) return true;
-            const bool stretched = !main && parent.style.flex_wrap == FlexWrap::NoWrap &&
-                alignment(parent.style, n->style) == Align::Stretch;
-            if (!stretched && !(sized_by_parent(*n) && !unbounded)) return false;
+            if ((width ? ns.width : ns.height) >= 0) return true;
+            const bool stretched = !main && ps.flex_wrap == FlexWrap::NoWrap &&
+                alignment(ps, ns) == Align::Stretch;
+            if (!stretched && !(sized_by_parent(n->primitive, ns) && !unbounded)) return false;
         }
         n = &parent;
     }
@@ -1751,18 +2083,19 @@ bool LayoutPipeline::definite_extent(const Node& node, bool width) const {
 }
 
 bool LayoutPipeline::relayout_stops_here(const Node& node) const {
-    const auto& style = node.style;
-    if ((style.width >= 0 && style.height >= 0) || sized_by_parent(node)) return true;
+    const auto& style = *node.base_style;
+    if ((style.width >= 0 && style.height >= 0) || sized_by_parent(node.primitive, style)) return true;
     const bool declared_rigid = (node.declared_boundaries & BOUNDARY_RELAYOUT_RIGID) != 0;
     if (node.parent == kNoNode) return declared_rigid;
     const bool flex = style.flex > 0;
     if (!flex && !declared_rigid) return false;
     const auto& parent = get(node.parent);
-    if (parent.style.display == Display::Grid || parent.style.flex_wrap != FlexWrap::NoWrap) return false;
-    const bool row = is_row(parent.style.direction);
+    const auto& ps = *parent.base_style;
+    if (ps.display == Display::Grid || ps.flex_wrap != FlexWrap::NoWrap) return false;
+    const bool row = is_row(ps.direction);
     // A flag inferred at lowering may no longer hold after an alignment or size change.
     const bool cross_solved = (row ? style.height : style.width) >= 0 ||
-                              (alignment(parent.style, style) == Align::Stretch && definite_extent(parent, !row));
+                              (alignment(ps, style) == Align::Stretch && definite_extent(parent, !row));
     return cross_solved && (flex ? !scrolls(parent.primitive) && definite_extent(parent, row)
                                  : (row ? style.width : style.height) >= 0);
 }
@@ -1770,7 +2103,7 @@ bool LayoutPipeline::relayout_stops_here(const Node& node) const {
 uint8_t LayoutPipeline::boundaries(const Node& node) const {
     uint8_t flags = node.declared_boundaries & ~BOUNDARY_RELAYOUT_RIGID;
     if (relayout_stops_here(node)) flags |= BOUNDARY_RELAYOUT_RIGID;
-    if (node.style.repaint_boundary || scrolls(node.primitive) || node.primitive == PrimitiveKind::Canvas)
+    if (node.base_style->repaint_boundary || scrolls(node.primitive) || node.primitive == PrimitiveKind::Canvas)
         flags |= BOUNDARY_REPAINT_LAYER;
     return flags;
 }
@@ -1785,12 +2118,16 @@ void LayoutPipeline::mark_dirty(NodeId id, DirtyTier tier) {
         queue(id, tier);
         return;
     case DIRTY_LAYOUT:
-    case DIRTY_TREE:
-        for (const auto* n = &get(id); n->parent != kNoNode && !relayout_stops_here(*n); n = &get(id)) {
+    case DIRTY_TREE: {
+        const uint8_t mask = bit(tier);
+        for (const auto* n = &get(id); n->parent != kNoNode; n = &get(id)) {
+            if (n->pending & mask) return;
+            if (relayout_stops_here(*n)) break;
             id = n->parent;
         }
         queue(id, tier);
         return;
+    }
     }
     throw std::invalid_argument("invalid UI dirty tier");
 }
@@ -1813,25 +2150,26 @@ void LayoutPipeline::repaint(NodeId id) {
 
 void LayoutPipeline::emit(NodeId id, MountOpcode opcode) {
     auto& n = get(id);
+    const auto& s = *n.base_style;
     KovaMountOp op{};
     std::memset(&op, 0, sizeof(op));
     op.opcode = static_cast<uint8_t>(opcode);
     op.node_id = id;
     switch (opcode) {
     case SetComposite:
-        op.payload.composite = n.style.composite;
+        op.payload.composite = n.composite;
         op.reserved[0] = KOVA_MOUNT_HAS_SCROLL_FLAGS | n.scroll_changes;
         n.scroll_changes = 0;
         ++trace_.composite_ops;
         break;
-    case SetPaint: op.payload.paint = n.style.paint; break;
-    case SetBounds: op.payload.bounds = {n.bounds, n.style.border_width, n.paint_order}; break;
+    case SetPaint: op.payload.paint = n.paint; break;
+    case SetBounds: op.payload.bounds = {n.bounds, s.border_width, n.paint_order}; break;
     case SetText:
-        op.payload.text = {arena_.copy_string(n.text), n.style.font_token, n.style.font_size,
+        op.payload.text = {arena_.copy_string(n.text), s.font_token, s.font_size,
                            arena_.add_prepared_text(n.prepared), n.text_box.x, n.text_box.y,
-                           text_numeric(n.style) == FontVariantNumeric::TabularNums};
+                           text_numeric(s) == FontVariantNumeric::TabularNums};
         break;
-    case SetName: op.payload.name = arena_.copy_string(n.name); break;
+    case SetName: op.payload.name = arena_.copy_string(node_name(id, n)); break;
     case SetRepaintLayer: op.payload.repaint_layer = (n.boundary_flags & BOUNDARY_REPAINT_LAYER) != 0; break;
     default: throw std::logic_error("invalid UI property operation");
     }
@@ -1846,11 +2184,12 @@ void LayoutPipeline::emit_tree(const TreeChange& change) {
     op.node_id = change.id;
     if (change.opcode == CreateNode) {
         n.boundary_flags = boundaries(n);
+        n.retained_fast_dirty = true;
+        const auto role_desc = node_role_description(change.id, n);
         op.payload.create = {change.placement, n.structural_slot_id, static_cast<uint8_t>(n.primitive),
-                             static_cast<uint8_t>(n.role), n.boundary_flags,
-                             n.accessibility.heading_level.value_or(0), arena_.copy_string(n.name),
-                             n.accessibility.role_description.empty() ? KovaMountString{} :
-                                 arena_.copy_string(n.accessibility.role_description)};
+                             static_cast<uint8_t>(n.role), n.boundary_flags, n.heading_level,
+                             arena_.copy_string(node_name(change.id, n)),
+                             role_desc.empty() ? KovaMountString{} : arena_.copy_string(role_desc)};
     } else if (change.opcode == MoveNode) {
         op.payload.move = change.placement;
     }
@@ -1872,9 +2211,9 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced)
     auto& n = get(id);
     if (n.measure_frame == frame_ && n.measure_offer == available && n.measure_forced == forced)
         return n.measured;
-    const auto& s = n.style;
+    const auto& s = *n.base_style;
     Viewport result{forced.w < 0 ? s.width : forced.w, forced.h < 0 ? s.height : forced.h};
-    if (sized_by_parent(n)) {
+    if (sized_by_parent(n.primitive, s)) {
         if (result.w < 0 && std::isfinite(available.w)) result.w = available.w;
         if (result.h < 0 && std::isfinite(available.h)) result.h = available.h;
     }
@@ -1900,7 +2239,7 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced)
             for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
                 const auto& c = get(child);
                 if (c.primitive == PrimitiveKind::Overlay) continue;
-                const auto& margin = c.style.margin;
+                const auto& margin = c.base_style->margin;
                 const auto size = measure(child, {std::max(0.0f, inner.w - margin.left - margin.right),
                                                   std::max(0.0f, inner.h - margin.top - margin.bottom)});
                 main += axis.main(size) + axis.margin(margin);
@@ -1921,7 +2260,7 @@ Viewport LayoutPipeline::measure(NodeId id, Viewport available, Viewport forced)
 }
 
 TextMeasureBridge::Result LayoutPipeline::measure_text(const Node& n, float width) {
-    const auto& s = n.style;
+    const auto& s = *n.base_style;
     const auto numeric = text_numeric(s);
     if (commit_mru_.active && std::isfinite(s.font_size) && s.font_size > 0 && !std::isnan(width)) {
         const float clamped_w = std::max(0.0f, width);
@@ -1964,7 +2303,7 @@ void LayoutPipeline::update_prepared_text(Node& n, Rect inner) {
 
 bool LayoutPipeline::layout(NodeId id, Rect rect) {
     auto& n = get(id);
-    const auto& s = n.style;
+    const auto& s = *n.base_style;
     n.boundary_flags = boundaries(n);
     n.layout_frame = frame_;
     ++trace_.relayout_nodes;
@@ -1972,6 +2311,7 @@ bool LayoutPipeline::layout(NodeId id, Rect rect) {
     const bool old_text_overflow = n.text_overflow;
     if (bounds_changed || n.sent_border_width != s.border_width) n.bounds_dirty = true;
     n.bounds = rect;
+    n.retained_fast_dirty = true;
     const auto insets = box_insets(effective_padding(s), s.border_width, quantum_);
     const auto inner = insets.content_rect({rect.w, rect.h});
     if (has_text(n.primitive)) update_prepared_text(n, inner);
@@ -2000,7 +2340,7 @@ bool LayoutPipeline::layout(NodeId id, Rect rect) {
 float LayoutPipeline::flex_baseline(NodeId id, float width, float height) {
     const auto& node = get(id);
     if (!has_text(node.primitive) || node.text.empty()) return height;
-    const auto& s = node.style;
+    const auto& s = *node.base_style;
     const auto insets = box_insets(effective_padding(s), s.border_width, quantum_);
     const auto inner = insets.content_rect({width, height});
     if (text_backend_ == TextBackend::Native) {
@@ -2011,10 +2351,11 @@ float LayoutPipeline::flex_baseline(NodeId id, float width, float height) {
 
 void LayoutPipeline::layout_child(NodeId id, Rect rect, uint32_t z, bool ordered) {
     auto& child = get(id);
-    child.hitbox.z_index = z;
+    child.hitbox_z = z;
     const uint32_t order = ordered ? z + 1 : 0;
     if (child.paint_order != order) child.bounds_dirty = true;
     child.paint_order = order;
+    child.retained_fast_dirty = true;
     (void)layout(id, rect);
 }
 
@@ -2023,7 +2364,7 @@ void LayoutPipeline::layout_overlays(NodeId id, Rect inner, uint32_t z, bool ord
         auto& node = get(child);
         if (node.primitive != PrimitiveKind::Overlay) continue;
         const auto size = measure(child, {inner.w, inner.h});
-        const auto& s = node.style;
+        const auto& s = *node.base_style;
         layout_child(child, {inner.x + s.overlay_x + s.margin.left, inner.y + s.overlay_y + s.margin.top,
                              size.w, size.h}, z++, ordered);
     }
@@ -2032,7 +2373,7 @@ void LayoutPipeline::layout_overlays(NodeId id, Rect inner, uint32_t z, bool ord
 Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
                                      bool definite_main, bool definite_cross) {
     const auto& parent = get(id);
-    const auto& s = parent.style;
+    const auto& s = *parent.base_style;
     const Axis axis{is_row(s.direction)};
     const bool css = s.display == Display::Flex;
     const bool wrap = s.flex_wrap != FlexWrap::NoWrap;
@@ -2053,12 +2394,12 @@ Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
         const auto& c = get(child);
         if (c.primitive == PrimitiveKind::Overlay) continue;
         flex_items_.push_back({child, index++});
-        ordered |= c.style.order != 0;
+        ordered |= c.base_style->order != 0;
     }
     auto flow = std::span(flex_items_).subspan(items.saved);
     if (ordered) {
         std::sort(flow.begin(), flow.end(), [&](const auto& a, const auto& b) {
-            return std::tie(get(a.id).style.order, a.index) < std::tie(get(b.id).style.order, b.index);
+            return std::tie(get(a.id).base_style->order, a.index) < std::tie(get(b.id).base_style->order, b.index);
         });
     }
 
@@ -2070,13 +2411,13 @@ Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
     };
     const auto base = [&](const FlexItem& item) {
         const auto& c = get(item.id);
-        const auto& cs = c.style;
+        const auto& cs = *c.base_style;
         if (cs.flex_basis >= 0) return cs.flex_basis;
         // Stack reserves each flex child's minimum before dividing free space.
         if (cs.flex > 0 && !scroll) return css ? 0.0f : clamp_main(cs, 0);
         const float declared = axis.main({cs.width, cs.height});
         if (declared >= 0) return declared;
-        const float offer = css && !sized_by_parent(c) ? infinity
+        const float offer = css && !sized_by_parent(c.primitive, cs) ? infinity
             : std::max(0.0f, available_main - axis.margin(cs.margin));
         return axis.main(measure(item.id, axis.size(offer, cross_offer(cs))));
     };
@@ -2085,7 +2426,7 @@ Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
     size_t first = 0;
     for (size_t i = 0; i < flow.size(); ++i) {
         auto& item = flow[i];
-        const auto& cs = get(item.id).style;
+        const auto& cs = *get(item.id).base_style;
         item.base = base(item);
         item.main = clamp_main(cs, item.base);
         const float outer = item.main + axis.margin(cs.margin);
@@ -2105,7 +2446,7 @@ Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
         const bool grows = line.main < available_main;
         float fixed = static_cast<float>(members.size() - 1) * main_gap;
         for (auto& item : members) {
-            const auto& cs = get(item.id).style;
+            const auto& cs = *get(item.id).base_style;
             item.factor = grows ? cs.flex + cs.flex_grow : (cs.flex_shrink < 0 ? float(css) : cs.flex_shrink);
             item.frozen = !definite_main || scroll || item.factor <= 0 ||
                           (grows ? item.base > item.main : item.base < item.main);
@@ -2133,7 +2474,7 @@ Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
                     if (item.frozen) continue;
                     const float weight = grows ? item.factor : item.factor * item.base;
                     const float target = item.base + free * (weight / weights);
-                    item.main = clamp_main(get(item.id).style, target);
+                    item.main = clamp_main(*get(item.id).base_style, target);
                     item.violation = item.main - target;
                     violation += item.violation;
                 }
@@ -2146,7 +2487,7 @@ Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
         } else if (!definite_main && !scroll) {
             // An intrinsic main extent uses the content size of a legacy flex child.
             for (auto& item : members) {
-                const auto& cs = get(item.id).style;
+                const auto& cs = *get(item.id).base_style;
                 if (cs.flex > 0 && cs.flex_basis < 0)
                     item.main = axis.main(measure(item.id, axis.size(available_main, cross_offer(cs))));
             }
@@ -2156,7 +2497,7 @@ Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
         float below_baseline = 0;
         for (auto& item : members) {
             const auto& child = get(item.id);
-            const auto& cs = child.style;
+            const auto& cs = *child.base_style;
             line.main += item.main;
             const bool stretches = alignment(s, cs) == Align::Stretch && axis.cross({cs.width, cs.height}) < 0;
             if (!wrap && definite_cross && stretches) {
@@ -2203,7 +2544,7 @@ Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
         for (size_t j = line.first; j < line.end; ++j) {
             const auto item = flow[j];
             auto& child = get(item.id);
-            const auto& cs = child.style;
+            const auto& cs = *child.base_style;
             const Align align = alignment(s, cs);
             const float cross_lead = wrap_reverse ? axis.cross_trailing(cs.margin) : axis.cross_leading(cs.margin);
             const float cross_space = std::max(0.0f, cross_size - axis.cross_margin(cs.margin));
@@ -2233,7 +2574,7 @@ Viewport LayoutPipeline::layout_flex(NodeId id, Rect inner, bool arrange,
 Viewport LayoutPipeline::layout_grid(NodeId id, Rect inner, bool arrange,
                                      bool definite_width, bool definite_height) {
     const auto& parent = get(id);
-    const auto& s = parent.style;
+    const auto& s = *parent.base_style;
     const float x_gap = column_gap(s), y_gap = row_gap(s);
     ScratchScope scratch{grid_items_};
     constexpr size_t auto_line = std::numeric_limits<size_t>::max();
@@ -2245,7 +2586,7 @@ Viewport LayoutPipeline::layout_grid(NodeId id, Rect inner, bool arrange,
     for (NodeId child = parent.first_child; child != kNoNode; child = get(child).next_sibling) {
         const auto& node = get(child);
         if (node.primitive == PrimitiveKind::Overlay) continue;
-        const auto& cs = node.style;
+        const auto& cs = *node.base_style;
         const size_t column = start(cs.grid_column), row = start(cs.grid_row);
         grid_items_.push_back({child, grid_items_.size() - scratch.saved, column, row,
                                cs.grid_column.span, cs.grid_row.span,
@@ -2257,7 +2598,7 @@ Viewport LayoutPipeline::layout_grid(NodeId id, Rect inner, bool arrange,
     auto items = std::span(grid_items_).subspan(scratch.saved);
     if (ordered) {
         std::sort(items.begin(), items.end(), [&](const auto& a, const auto& b) {
-            return std::tie(get(a.id).style.order, a.index) < std::tie(get(b.id).style.order, b.index);
+            return std::tie(get(a.id).base_style->order, a.index) < std::tie(get(b.id).base_style->order, b.index);
         });
     }
 
@@ -2283,7 +2624,7 @@ Viewport LayoutPipeline::layout_grid(NodeId id, Rect inner, bool arrange,
         if (item.placed || item.row == auto_line) continue;
         size_t column = 0;
         for (const auto& previous : items.first(static_cast<size_t>(&item - items.data()))) {
-            if (previous.placed && previous.row == item.row && get(previous.id).style.grid_column.start == 0)
+            if (previous.placed && previous.row == item.row && get(previous.id).base_style->grid_column.start == 0)
                 column = std::max(column, previous.column + previous.columns);
         }
         for (const auto* overlap = first_collision(item, column, item.row); overlap;
@@ -2332,7 +2673,7 @@ Viewport LayoutPipeline::layout_grid(NodeId id, Rect inner, bool arrange,
                 auto span = tracks.subspan(horizontal ? item.column : item.row, length);
                 if (std::ranges::all_of(span, [](const auto& t) { return t.track.unit == GridUnit::Px; }))
                     continue;
-                const auto& cs = get(item.id).style;
+                const auto& cs = *get(item.id).base_style;
                 const float margin_x = cs.margin.left + cs.margin.right;
                 if (horizontal) {
                     const auto max = measure(item.id, {infinity, infinity}).w + margin_x;
@@ -2362,7 +2703,7 @@ Viewport LayoutPipeline::layout_grid(NodeId id, Rect inner, bool arrange,
         uint32_t z = 0;
         for (const auto& item : items) {
             auto& child = get(item.id);
-            const auto& cs = child.style;
+            const auto& cs = *child.base_style;
             const auto align = alignment(s, cs);
             const float available_width = std::max(0.0f, width_span(item) - cs.margin.left - cs.margin.right);
             const float available_height = std::max(0.0f, grid_span(rows, item.row, item.rows) -
@@ -2404,7 +2745,7 @@ void LayoutPipeline::prepaint(NodeId id) {
         prepaint(id, identity, {0, 0, viewport_.w, viewport_.h}, true, false);
     } else {
         const auto& p = get(n.parent);
-        const auto& s = p.style.composite;
+        const auto& s = p.composite;
         const auto origin = multiply(p.world, {1, 0, 0, 1, -s.scroll_x, -s.scroll_y, 1, 0, 0});
         prepaint(id, origin, p.clip, p.composite_visible, p.inactive_in_tree);
     }
@@ -2413,7 +2754,7 @@ void LayoutPipeline::prepaint(NodeId id) {
 void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip,
                               bool parent_visible, bool parent_inactive) {
     auto& n = get(id);
-    auto local = n.style.composite;
+    auto local = n.composite;
     local.tx += n.bounds.x;
     local.ty += n.bounds.y;
     n.world = multiply(parent, local);
@@ -2425,12 +2766,13 @@ void LayoutPipeline::prepaint(NodeId id, const Composite& parent, Rect clip,
     n.composite_visible = parent_visible && local.opacity > 0;
     n.inactive_in_tree = parent_inactive || n.inactive;
     const auto hitbox = n.inactive_in_tree ? Rect{} : visible;
-    if (p != kNoNode && hitbox != n.hitbox.rect) schedule_overlap(p);
-    n.hitbox.rect = hitbox;
+    if (p != kNoNode && hitbox != n.hitbox_rect) schedule_overlap(p);
+    n.hitbox_rect = hitbox;
+    n.retained_fast_dirty = true;
     if (n.has_virtual_accessibility) {
         accessibility_->update_geometry(id, n.world, n.composite_visible ? hitbox : Rect{});
     }
-    n.update_shader_geometry();
+    update_shader_geometry(id, n);
     const Rect container = p == kNoNode ? Rect{0, 0, viewport_.w, viewport_.h}
                                         : Rect{0, 0, get(p).bounds.w, get(p).bounds.h};
     const bool overflow = n.text_overflow ||
@@ -2450,12 +2792,12 @@ void LayoutPipeline::check_overlap(NodeId id) {
     auto& visible = overlap_scratch_;
     visible.clear();
     for (NodeId child = n.first_child; child != kNoNode; child = get(child).next_sibling) {
-        const auto box = get(child).hitbox.rect;
+        const auto box = get(child).hitbox_rect;
         if (box.w > 0 && box.h > 0) visible.push_back(child);
     }
-    const bool row = n.style.direction == Direction::Row;
+    const bool row = n.base_style->direction == Direction::Row;
     const auto start = [&](NodeId child) {
-        const auto rect = get(child).hitbox.rect;
+        const auto rect = get(child).hitbox_rect;
         return row ? rect.x : rect.y;
     };
     const auto before = [&](NodeId a, NodeId b) { return start(a) < start(b); };
@@ -2464,10 +2806,10 @@ void LayoutPipeline::check_overlap(NodeId id) {
     }
     bool overlap = false;
     for (size_t i = 0; i < visible.size() && !overlap; ++i) {
-        const auto a = get(visible[i]).hitbox.rect;
+        const auto a = get(visible[i]).hitbox_rect;
         const float end = row ? a.x + a.w : a.y + a.h;
         for (size_t j = i + 1; j < visible.size() && separated(start(visible[j]), end); ++j) {
-            const auto box = intersection(a, get(visible[j]).hitbox.rect);
+            const auto box = intersection(a, get(visible[j]).hitbox_rect);
             if (separated(box.x, box.x + box.w) && separated(box.y, box.y + box.h)) {
                 overlap = true;
                 break;
@@ -2496,6 +2838,11 @@ MountBatch LayoutPipeline::commit() {
             self.commit_mru_ = {};
         }
     } mru_guard{*this};
+    if (frame_ >= UINT32_MAX - 2) {
+        nodes_.reset_frame_stamps();
+        frame_ = 0;
+        for (NodeId id : prepaint_) get(id).prepaint_frame = 1;
+    }
     ++frame_;
     trace_frame_ = frame_;
     trace_ = {};
@@ -2507,7 +2854,7 @@ MountBatch LayoutPipeline::commit() {
             if (n.removed || n.layout_frame == frame_ || covered(id, layout_bits)) continue;
             Rect rect = n.bounds;
             if (id == root_) {
-                const auto& s = n.style;
+                const auto& s = *n.base_style;
                 const auto size = clamp_size(s, {s.width < 0 ? viewport_.w - s.margin.left - s.margin.right : s.width,
                                                  s.height < 0 ? viewport_.h - s.margin.top - s.margin.bottom : s.height});
                 rect = {s.margin.left, s.margin.top, size.w, size.h};
@@ -2568,7 +2915,8 @@ MountBatch LayoutPipeline::commit() {
     }
     for (NodeId id : retired_) {
         const auto& n = get(id);
-        string_bytes_ -= n.text.size() + n.name.size() + n.accessibility.role_description.size();
+        string_bytes_ -= n.text.size() + node_name(id, n).size() + node_role_description(id, n).size();
+        if (n.has_cold) cold_nodes_.erase(id);
         nodes_.erase(id);
     }
     retired_.clear();

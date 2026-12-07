@@ -188,6 +188,41 @@ void apply_property(NodeSpec& n, const PropertyWrite& p) {
     }
 }
 
+bool is_pure_style_or_cursor_prop(PropertyId prop) noexcept {
+    switch (prop) {
+    case PropertyId::Text:
+    case PropertyId::AccessibilityRole:
+    case PropertyId::HeadingLevel:
+    case PropertyId::RoleDescription:
+    case PropertyId::VirtualAccessibility:
+    case PropertyId::ShaderSource:
+    case PropertyId::ShaderUniforms:
+        return false;
+    default:
+        return true;
+    }
+}
+
+bool try_apply_paint_or_composite(Paint& paint, Composite& composite, PropertyId property, const Literal& v) {
+    using enum PropertyId;
+    const auto u = low(v);
+    const float f = std::bit_cast<float>(u);
+    switch (property) {
+    case Transform: composite = parse_transform(v.text, composite); return true;
+    case Opacity: composite.opacity = f; return true;
+    case ScrollX: composite.scroll_x = f; return true;
+    case ScrollY: composite.scroll_y = f; return true;
+    case Bg: paint.bg = u; return true;
+    case Color: paint.color = u; return true;
+    case BorderColor: paint.border_color = u; return true;
+    case Shadow: paint.shadow = u; return true;
+    case Radius: paint.radius = f; return true;
+    case Backdrop: paint.backdrop = u; return true;
+    case Src: case Placeholder: return true;
+    default: return false;
+    }
+}
+
 void json_string(std::ostream& out, std::string_view value) {
     out << '"';
     constexpr char hex[] = "0123456789abcdef";
@@ -464,6 +499,10 @@ struct SimWindow::State {
             if (const auto* p = find_ptr(id)) return *p;
             throw std::out_of_range("unknown SimWindow table entry");
         }
+        void reserve_for_count(size_t max_id) {
+            const size_t pages_needed = (max_id + kPageSize) >> kPageBits;
+            if (pages_needed > pages_.capacity()) pages_.reserve(pages_needed);
+        }
         T& operator[](Id id) {
             return ensure_slot(id);
         }
@@ -587,7 +626,15 @@ struct SimWindow::State {
         std::vector<SubscriptionId> subscriptions;
         std::vector<Group> groups;
         std::shared_ptr<const TextInputClient> text_input;
-        bool hir = false;
+    };
+    struct CompiledStyleConstant {
+        StyleArchetypePtr archetype;
+        std::optional<CursorStyle> cursor;
+        bool pure_style = false;
+    };
+    struct CompiledTemplateMeta {
+        std::vector<uint32_t> root_indices;
+        bool has_cycle = false;
     };
     struct InputCallbacks {
         NodeId node;
@@ -609,13 +656,25 @@ struct SimWindow::State {
     };
     struct PlannedGroup;
     struct PlannedNode {
-        NodeSpec spec;
+        StyleArchetypePtr archetype;
+        std::unique_ptr<Style> custom_style;
+        Paint paint{};
+        Composite composite{1, 0, 0, 1, 0, 0, 1, 0, 0};
+        std::string name;
+        std::string text;
+        std::string role_description;
+        VirtualAccessibilityProvider virtual_accessibility;
         std::optional<CursorStyle> cursor;
         std::unique_ptr<ShaderView> shader;
         std::vector<Property> properties;
         std::vector<std::pair<uint32_t, CallbackImport>> events;
         std::vector<PlannedNode> direct_children;
         std::vector<PlannedGroup> groups;
+        uint32_t structural_slot_id = 0;
+        PrimitiveKind primitive = PrimitiveKind::View;
+        Role role = Role::None;
+        uint8_t heading_level = 0;
+        uint8_t boundary_flags = 0;
     };
     struct PlannedGroup {
         Group group;
@@ -690,6 +749,10 @@ struct SimWindow::State {
     SubscriptionId next_subscription = 1;
     bool dispatching = false;
     std::vector<Unit> retained_units;
+    std::unordered_map<const ViewHirUnit*, std::vector<std::optional<CompiledStyleConstant>>> unit_styles;
+    std::unordered_map<const ViewTemplate*, CompiledTemplateMeta> template_metas;
+    std::vector<bool> referenced_scratch;
+    std::vector<uint32_t> slots_scratch;
     std::deque<InternedPureExpr> pure_exprs;
     std::vector<PureMemo> pure_memos;
     std::unordered_map<uint64_t, std::vector<uint32_t>> pure_index;
@@ -720,6 +783,8 @@ struct SimWindow::State {
     Expression expression(const ViewHirUnit* unit, const std::vector<ExprInstruction>& code);
     Literal evaluate(const Expression& e, const ProposedSignal* proposed);
     std::vector<uint64_t> keys(const Group& group, const ProposedSignal* proposed);
+    const CompiledStyleConstant& compile_style_constant(const ViewHirUnit* unit, uint32_t style_idx);
+    const CompiledTemplateMeta& compile_template_meta(const ViewTemplate& view);
     std::vector<PlannedNode> plan_template(const ViewHirUnit* unit, const ViewTemplate& view,
                                            const std::vector<uint64_t>& path, uint32_t depth,
                                            const ProposedSignal* proposed = nullptr);
@@ -881,50 +946,87 @@ std::vector<uint64_t> SimWindow::State::keys(const Group& g, const ProposedSigna
     return order;
 }
 
+const SimWindow::State::CompiledStyleConstant& SimWindow::State::compile_style_constant(
+    const ViewHirUnit* unit, uint32_t style_idx) {
+    const auto& sc = unit->style_constants.at(style_idx);
+    auto& vec = unit_styles[unit];
+    if (vec.size() < unit->style_constants.size()) vec.resize(unit->style_constants.size());
+    if (vec[style_idx]) return *vec[style_idx];
+
+    CompiledStyleConstant compiled;
+    bool pure = true;
+    for (const auto& p : sc.props) {
+        if (!is_pure_style_or_cursor_prop(p.property_id)) {
+            pure = false;
+            break;
+        }
+    }
+    if (pure) {
+        Style base;
+        for (const auto& p : sc.props) {
+            check_property(p.property_id, p.dirty_tier, p.value);
+            if (p.property_id == PropertyId::Cursor) compiled.cursor = cursor_style(p.value);
+            else apply_style(base, p.property_id, p.value);
+        }
+        compiled.archetype = StyleArchetype::create(std::move(base));
+        compiled.pure_style = true;
+    }
+    vec[style_idx] = std::move(compiled);
+    return *vec[style_idx];
+}
+
+const SimWindow::State::CompiledTemplateMeta& SimWindow::State::compile_template_meta(const ViewTemplate& view) {
+    auto it = template_metas.find(&view);
+    if (it != template_metas.end()) return it->second;
+
+    referenced_scratch.assign(view.nodes.size(), false);
+    slots_scratch.clear();
+    slots_scratch.reserve(view.nodes.size() * 2);
+    size_t edges = 0;
+    for (const auto& n : view.nodes) {
+        slots_scratch.push_back(n.structural_slot_id);
+        for (const auto& child : n.children) {
+            if (child.kind != ChildKind::Node) {
+                slots_scratch.push_back(child.structural_slot_id);
+                continue;
+            }
+            require(child.index < referenced_scratch.size() && !referenced_scratch[child.index],
+                    "invalid HIR node graph");
+            referenced_scratch[child.index] = true;
+            ++edges;
+        }
+    }
+    std::sort(slots_scratch.begin(), slots_scratch.end());
+    require(std::adjacent_find(slots_scratch.begin(), slots_scratch.end()) == slots_scratch.end(),
+            "duplicate HIR structural slot");
+
+    CompiledTemplateMeta meta;
+    for (uint32_t i = 0; i < view.nodes.size(); ++i) {
+        if (!referenced_scratch[i]) meta.root_indices.push_back(i);
+    }
+    size_t visited_edges = 0;
+    const auto walk = [&](const auto& self, uint32_t idx) -> void {
+        for (const auto& child : view.nodes[idx].children) {
+            if (child.kind != ChildKind::Node) continue;
+            ++visited_edges;
+            self(self, child.index);
+        }
+    };
+    for (uint32_t r : meta.root_indices) walk(walk, r);
+    meta.has_cycle = (edges != visited_edges);
+    return template_metas.emplace(&view, std::move(meta)).first->second;
+}
+
 std::vector<SimWindow::State::PlannedNode> SimWindow::State::plan_template(
     const ViewHirUnit* unit, const ViewTemplate& view, const std::vector<uint64_t>& path, uint32_t depth,
     const ProposedSignal* proposed) {
-    std::vector<bool> referenced(view.nodes.size());
-    std::vector<uint32_t> slots;
-    slots.reserve(view.nodes.size() * 2);
-    for (const auto& n : view.nodes) {
-        slots.push_back(n.structural_slot_id);
-        for (const auto& child : n.children) {
-            if (child.kind != ChildKind::Node) {
-                slots.push_back(child.structural_slot_id);
-                continue;
-            }
-            require(child.index < referenced.size() && !referenced[child.index], "invalid HIR node graph");
-            referenced[child.index] = true;
-        }
-    }
-    std::sort(slots.begin(), slots.end());
-    require(std::adjacent_find(slots.begin(), slots.end()) == slots.end(), "duplicate HIR structural slot");
+    const auto& meta = compile_template_meta(view);
     std::vector<PlannedNode> roots;
-    for (uint32_t i = 0; i < view.nodes.size(); ++i) {
-        if (!referenced[i]) roots.push_back(plan_node(unit, view, i, path, depth, proposed));
+    roots.reserve(meta.root_indices.size());
+    for (uint32_t i : meta.root_indices) {
+        roots.push_back(plan_node(unit, view, i, path, depth, proposed));
     }
-    // A cycle has no root, but may coexist with other rooted components.
-    size_t edges = 0;
-    for (const auto& n : view.nodes) {
-        edges += std::count_if(n.children.begin(), n.children.end(), [](const ChildBinding& c) {
-            return c.kind == ChildKind::Node;
-        });
-    }
-    size_t visited_edges = 0;
-    const auto count = [&](const auto& self, const PlannedNode& n) -> void {
-        for (const auto& child : n.direct_children) {
-            ++visited_edges;
-            self(self, child);
-        }
-        for (const auto& group : n.groups) {
-            if (group.group.kind != ChildKind::Node) continue;
-            ++visited_edges;
-            self(self, group.instances.front().front());
-        }
-    };
-    for (const auto& n : roots) count(count, n);
-    require(edges == visited_edges, "cycle in HIR node graph");
+    require(!meta.has_cycle, "cycle in HIR node graph");
     return roots;
 }
 
@@ -957,26 +1059,60 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
     const auto& n = view.nodes.at(index);
     require(n.primitive <= PrimitiveKind::Overlay, "unknown HIR primitive");
     PlannedNode plan;
-    plan.spec.primitive = n.primitive;
-    plan.spec.structural_slot_id = n.structural_slot_id;
-    plan.spec.boundary_flags = n.boundary_flags;
+    plan.primitive = n.primitive;
+    plan.structural_slot_id = n.structural_slot_id;
+    plan.boundary_flags = n.boundary_flags;
     if (host.accessibility) {
         auto a = host.accessibility({unit->view_id, view.template_id, n.structural_slot_id, path});
-        plan.spec.role = a.role;
-        plan.spec.accessibility = std::move(a.metadata);
-        plan.spec.virtual_accessibility = std::move(a.virtual_accessibility);
-        plan.spec.name = std::move(a.name);
+        plan.role = a.role;
+        plan.heading_level = a.metadata.heading_level.value_or(0);
+        validate_accessibility(plan.role, a.metadata.heading_level);
+        plan.role_description = std::move(a.metadata.role_description);
+        plan.virtual_accessibility = std::move(a.virtual_accessibility);
+        plan.name = std::move(a.name);
     }
+    bool paint_or_composite_mutated = false;
     const auto apply = [&](const PropertyWrite& p) {
-        if (p.property_id == PropertyId::Cursor) {
-            check_property(p.property_id, p.dirty_tier, p.value);
-            plan.cursor = cursor_style(p.value);
-        } else {
-            apply_property(plan.spec, p);
+        check_property(p.property_id, p.dirty_tier, p.value);
+        switch (p.property_id) {
+        case PropertyId::Cursor: plan.cursor = cursor_style(p.value); return;
+        case PropertyId::Text: plan.text = p.value.text; return;
+        case PropertyId::AccessibilityRole:
+            require(p.value.bits <= static_cast<uint8_t>(Role::Paragraph), "invalid HIR accessibility role");
+            plan.role = static_cast<Role>(p.value.bits);
+            return;
+        case PropertyId::HeadingLevel:
+            require(p.value.bits >= 1 && p.value.bits <= 6, "invalid HIR heading level");
+            plan.heading_level = static_cast<uint8_t>(p.value.bits);
+            return;
+        case PropertyId::RoleDescription: plan.role_description = p.value.text; return;
+        case PropertyId::VirtualAccessibility:
+            require(p.value.bits == 1 && plan.virtual_accessibility &&
+                    (plan.primitive == PrimitiveKind::Canvas || plan.primitive == PrimitiveKind::View),
+                    "unbound HIR virtual accessibility provider");
+            return;
+        default: break;
         }
+        if (try_apply_paint_or_composite(plan.paint, plan.composite, p.property_id, p.value)) {
+            paint_or_composite_mutated = true;
+            return;
+        }
+        if (!plan.custom_style) {
+            plan.custom_style = std::make_unique<Style>(plan.archetype ? plan.archetype->style() : Style{});
+            plan.archetype.reset();
+        }
+        apply_style(*plan.custom_style, p.property_id, p.value);
     };
     if (n.style_idx != kNoIndex) {
-        for (const auto& p : unit->style_constants.at(n.style_idx).props) apply(p);
+        const auto& cs = compile_style_constant(unit, n.style_idx);
+        if (cs.pure_style) {
+            plan.archetype = cs.archetype;
+            plan.paint = cs.archetype->style().paint;
+            plan.composite = cs.archetype->style().composite;
+            if (cs.cursor) plan.cursor = cs.cursor;
+        } else {
+            for (const auto& p : unit->style_constants[n.style_idx].props) apply(p);
+        }
     }
     const Literal* shader_source = nullptr;
     const Literal* shader_uniforms = nullptr;
@@ -1011,8 +1147,18 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
         apply({rx.property_id, rx.dirty_tier, evaluate(e, proposed)});
         if (!e.dependencies().empty()) plan.properties.push_back({rx.property_id, rx.dirty_tier, std::move(e)});
     }
-    LayoutPipeline::validate_style(plan.spec.style);
-    validate_accessibility(plan.spec.role, plan.spec.accessibility.heading_level);
+    if (plan.custom_style) {
+        plan.custom_style->paint = plan.paint;
+        plan.custom_style->composite = plan.composite;
+        LayoutPipeline::validate_style(*plan.custom_style);
+    } else if (paint_or_composite_mutated) {
+        const float nums[] = {plan.composite.a, plan.composite.b, plan.composite.c, plan.composite.d,
+                              plan.composite.tx, plan.composite.ty, plan.composite.opacity,
+                              plan.composite.scroll_x, plan.composite.scroll_y, plan.paint.radius};
+        if (!std::all_of(std::begin(nums), std::end(nums), [](float v) { return std::isfinite(v); }))
+            throw std::invalid_argument("invalid UI style");
+    }
+    validate_accessibility(plan.role, plan.heading_level ? std::optional<uint8_t>(plan.heading_level) : std::nullopt);
     for (const auto& event : n.event_bindings) {
         const auto& import = unit->callback_imports.at(event.callback_idx);
         const bool legacy = std::ranges::find(host.event_ids, event.event_id) != host.event_ids.end();
@@ -1075,20 +1221,28 @@ void SimWindow::State::subscribe(NodeId id, std::optional<Property> property, si
 std::vector<NodeId> SimWindow::State::mount_nodes(
     NodeId parent, NodeId before, std::vector<PlannedNode> plans) {
     const auto mount_one = [&](const auto& self, NodeId p_id, NodeId bef, PlannedNode& plan) -> NodeId {
-        const NodeId id = layout.create_node(p_id, std::move(plan.spec), bef);
+        const NodeId id = layout.create_hir_node(
+            p_id, bef, plan.primitive, plan.role, plan.heading_level, plan.structural_slot_id,
+            plan.boundary_flags, plan.archetype, std::move(plan.custom_style), plan.paint,
+            plan.composite, std::move(plan.name), std::move(plan.text),
+            std::move(plan.role_description), std::move(plan.virtual_accessibility));
         if (plan.shader) layout.set_shader(id, std::move(plan.shader));
-        auto& state = runtime[id];
-        state.hir = true;
-        state.cursor = plan.cursor;
-        state.events = std::move(plan.events);
-        if (!plan.properties.empty()) {
-            state.subscriptions.reserve(plan.properties.size());
-            for (auto& property : plan.properties) subscribe(id, std::move(property));
+        const bool needs_runtime = plan.cursor.has_value() || !plan.events.empty() ||
+                                   !plan.properties.empty() || !plan.groups.empty();
+        if (needs_runtime) {
+            auto& state = runtime[id];
+            state.cursor = plan.cursor;
+            state.events = std::move(plan.events);
+            if (!plan.properties.empty()) {
+                state.subscriptions.reserve(plan.properties.size());
+                for (auto& property : plan.properties) subscribe(id, std::move(property));
+            }
         }
         for (auto& direct : plan.direct_children) {
             (void)self(self, id, kNoNode, direct);
         }
         if (!plan.groups.empty()) {
+            auto& state = runtime[id];
             state.groups.reserve(plan.groups.size());
             for (auto& child : plan.groups) {
                 auto& group = state.groups.emplace_back(std::move(child.group));
@@ -1111,7 +1265,7 @@ std::vector<NodeId> SimWindow::State::mount_nodes(
 }
 
 void SimWindow::State::forget(NodeId id) {
-    for (NodeId child = layout.node(id).first_child; child != kNoNode; child = layout.node(child).next_sibling) {
+    for (NodeId child = layout.get(id).first_child; child != kNoNode; child = layout.get(child).next_sibling) {
         forget(child);
     }
     dirty_cursors.erase(id);
@@ -1139,8 +1293,8 @@ void SimWindow::State::clear_capture_if_inactive() {
         capture_button = PointerButton::None;
         return;
     }
-    for (; id != kNoNode; id = layout.node(id).parent) {
-        if (!layout.node(id).inactive) continue;
+    for (; id != kNoNode; id = layout.get(id).parent) {
+        if (!layout.get(id).inactive) continue;
         pointer_capture = kNoNode;
         capture_button = PointerButton::None;
         return;
@@ -1149,7 +1303,7 @@ void SimWindow::State::clear_capture_if_inactive() {
 
 void SimWindow::State::invalidate_input_focus(std::span<const NodeId> subtrees) {
     const auto contains = [&](NodeId id) {
-        for (; id != kNoNode; id = layout.node(id).parent) {
+        for (; id != kNoNode; id = layout.get(id).parent) {
             if (std::ranges::find(subtrees, id) != subtrees.end()) return true;
         }
         return false;
@@ -1213,7 +1367,7 @@ void SimWindow::State::apply_sync_group(NodeId parent, size_t index, GroupSyncPl
     const auto append_retained = [&] {
         for (const auto& instance : plan.roots) ordered.insert(ordered.end(), instance.begin(), instance.end());
     };
-    for (NodeId id = layout.node(parent).first_child; id != kNoNode; id = layout.node(id).next_sibling) {
+    for (NodeId id = layout.get(parent).first_child; id != kNoNode; id = layout.get(id).next_sibling) {
         if (id == after) append_retained();
         if (!plan.previous_roots.contains(id)) ordered.push_back(id);
     }
@@ -1274,7 +1428,7 @@ SimWindow::State::InputCallbacks SimWindow::State::input_callbacks(
 std::vector<SimWindow::State::InputCallbacks> SimWindow::State::input_route(NodeId id, BuiltinEventId kind) const {
     const auto event_id = hir_input_event(kind);
     std::vector<InputCallbacks> route;
-    for (; id != kNoNode; id = layout.node(id).parent)
+    for (; id != kNoNode; id = layout.get(id).parent)
         route.push_back(input_callbacks(id, event_id));
     return route;
 }
@@ -1297,7 +1451,7 @@ bool SimWindow::State::dispatch_input(SimWindow& sim, NodeId id, BuiltinEventId 
     EndDispatch finish{dispatching};
     const auto event_id = hir_input_event(kind);
     while (sim.is_interactive(id)) {
-        const auto parent = layout.node(id).parent;
+        const auto parent = layout.get(id).parent;
         const auto callbacks = input_callbacks(id, event_id);
         if (callbacks.import && host.dispatch_input(sim, *callbacks.import, id, event)) return true;
         if (callbacks.handler && sim.is_interactive(id) && (*callbacks.handler)(sim, id, event)) return true;
@@ -1333,10 +1487,11 @@ void SimWindow::mount_view_hir(const ViewHirUnit& unit, HirHostBindings host) {
     }
     size_t total_nodes = plans.size() > 1 ? 1 : 0;
     size_t total_strings = 0;
+    size_t total_subs = 0;
     const auto tally = [&](const auto& self, const State::PlannedNode& n) -> void {
         ++total_nodes;
-        total_strings += n.spec.name.size() + n.spec.text.size() +
-                         n.spec.accessibility.role_description.size();
+        total_strings += n.name.size() + n.text.size() + n.role_description.size();
+        total_subs += n.properties.size() + n.groups.size();
         for (const auto& c : n.direct_children) self(self, c);
         for (const auto& g : n.groups) {
             for (const auto& inst : g.instances) {
@@ -1346,21 +1501,21 @@ void SimWindow::mount_view_hir(const ViewHirUnit& unit, HirHostBindings host) {
     };
     for (const auto& p : plans) tally(tally, p);
     s.layout.reserve_frame(total_nodes, total_strings, total_nodes);
+    s.subscriptions.reserve_for_count(static_cast<size_t>(s.next_subscription) + total_subs);
 
     NodeId parent = kNoNode;
     if (plans.size() > 1) {
         NodeSpec wrapper;
         wrapper.role = Role::Group;
         parent = s.layout.create_node(kNoNode, std::move(wrapper));
-        s.runtime[parent].hir = true;
+        s.layout.get(parent).hir_owned = true;
     }
     (void)s.mount_nodes(parent, kNoNode, std::move(plans));
     (void)s.finish_frame(*this, start);
 }
 
 NodeId SimWindow::create_node(NodeId parent, NodeSpec spec, NodeId before) {
-    const auto* it = state_->runtime.find_ptr(parent);
-    require(!it || !it->hir, "HIR owns its child order");
+    require(!state_->layout.is_hir_node(parent), "HIR owns its child order");
     return state_->layout.create_node(parent, std::move(spec), before);
 }
 
@@ -1383,9 +1538,8 @@ void SimWindow::detach_nodes(std::span<const NodeId> roots) {
     if (roots.empty()) return;
     auto& s = *state_;
     for (const auto id : roots) {
-        const auto parent = s.layout.node(id).parent;
-        const auto* it = s.runtime.find_ptr(parent);
-        require(!it || !it->hir, "HIR owns its child order");
+        const auto parent = s.layout.require_node(id).parent;
+        require(!s.layout.is_hir_node(parent), "HIR owns its child order");
     }
 
     // Reserve mount operations and snapshot blur before changing either subtree.
@@ -1406,8 +1560,7 @@ void SimWindow::remove_node(NodeId id) {
 }
 
 void SimWindow::reorder_children(NodeId parent, std::span<const NodeId> order) {
-    const auto* it = state_->runtime.find_ptr(parent);
-    require(!it || !it->hir, "HIR owns its child order");
+    require(!state_->layout.is_hir_node(parent), "HIR owns its child order");
     state_->layout.reorder_children(parent, order);
 }
 
@@ -1429,7 +1582,7 @@ void SimWindow::set_property(NodeId id, PropertyId property, const Literal& valu
     } else if (property == PropertyId::Cursor) {
         set_cursor(id, cursor_style(value));
     } else {
-        auto style = layout().node(id).style;
+        auto style = state_->layout.effective_style(id);
         apply_style(style, property, value);
         set_style(id, style);
     }
@@ -1560,7 +1713,7 @@ void SimWindow::set_signal(SignalId id, Literal value) {
                     throw std::invalid_argument("invalid UI style");
                 local_updates.push_back({subscription, raw, p.id, State::SignalUpdate::Kind::PaintProp});
             } else {
-                Style check_style = s.layout.node(binding.node).style;
+                Style check_style = s.layout.effective_style(binding.node);
                 apply_style(check_style, p.id, result);
                 LayoutPipeline::validate_style(check_style);
                 const uint32_t idx = static_cast<uint32_t>(local_payloads.literals.size());
@@ -1584,7 +1737,7 @@ void SimWindow::set_signal(SignalId id, Literal value) {
         if (!binding) continue;
         switch (update.kind) {
         case State::SignalUpdate::Kind::PaintProp: {
-            Paint paint = s.layout.node(binding->node).style.paint;
+            Paint paint = s.layout.require_node(binding->node).paint;
             switch (update.prop_id) {
             case PropertyId::Bg: paint.bg = update.payload; break;
             case PropertyId::Color: paint.color = update.payload; break;
@@ -1611,7 +1764,7 @@ void SimWindow::set_signal(SignalId id, Literal value) {
             set_cursor(binding->node, update.cursor);
             break;
         case State::SignalUpdate::Kind::StyleProp: {
-            auto style = s.layout.node(binding->node).style;
+            auto style = s.layout.effective_style(binding->node);
             apply_style(style, update.prop_id, local_payloads.literals[update.payload]);
             set_style(binding->node, style);
             break;
@@ -1625,7 +1778,7 @@ void SimWindow::set_signal(SignalId id, Literal value) {
 }
 
 void SimWindow::on(NodeId id, EventKind event, EventHandler handler) {
-    (void)layout().node(id);
+    (void)state_->layout.require_node(id);
     auto& slot = state_->runtime[id].handlers[event_index(event)];
     slot = handler ? std::make_shared<EventHandler>(std::move(handler)) : nullptr;
 }
@@ -1647,8 +1800,8 @@ void SimWindow::set_subtree_inactive(NodeId id, bool inactive) {
 
 bool SimWindow::is_interactive(NodeId id) const {
     if (!layout().contains(id)) return false;
-    for (; id != kNoNode; id = layout().node(id).parent) {
-        if (layout().node(id).inactive) return false;
+    for (; id != kNoNode; id = state_->layout.get(id).parent) {
+        if (state_->layout.get(id).inactive) return false;
     }
     return true;
 }
@@ -1658,13 +1811,13 @@ bool SimWindow::click_by_role(Role role, std::string_view name) {
     require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
     NodeId match = kNoNode;
     const auto search = [&](const auto& self, NodeId id) -> bool {
-        const auto& n = layout().node(id);
+        const auto& n = state_->layout.get(id);
         if (n.inactive) return true;
-        if (n.role == role && n.name == name) {
+        if (n.role == role && state_->layout.node_name(id, n) == name) {
             if (match != kNoNode) return false;
             match = id;
         }
-        for (NodeId child = n.first_child; child != kNoNode; child = layout().node(child).next_sibling) {
+        for (NodeId child = n.first_child; child != kNoNode; child = state_->layout.get(child).next_sibling) {
             if (!self(self, child)) return false;
         }
         return true;
@@ -1688,7 +1841,7 @@ void SimWindow::input_text(NodeId id, std::string_view text) {
     const auto start = std::chrono::steady_clock::now();
     require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
     if (!is_interactive(id) && layout().contains(id)) return;
-    require(layout().node(id).primitive == PrimitiveKind::Input, "SimWindow input requires an Input node");
+    require(state_->layout.require_node(id).primitive == PrimitiveKind::Input, "SimWindow input requires an Input node");
     const std::string value(text);
     set_text(id, value);
     state_->dispatch(*this, {EventKind::Input, id, value});
@@ -1699,10 +1852,10 @@ void SimWindow::scroll_node(NodeId id, float dx, float dy) {
     const auto start = std::chrono::steady_clock::now();
     require(!state_->dispatching && !state_->updating_frame, "nested SimWindow event");
     if (!is_interactive(id) && layout().contains(id)) return;
-    const auto& node = layout().node(id);
+    const auto& node = state_->layout.require_node(id);
     require(node.primitive == PrimitiveKind::Scroll || node.primitive == PrimitiveKind::VirtualList,
             "SimWindow scroll requires a scrolling node");
-    auto style = node.style;
+    auto style = state_->layout.effective_style(id);
     style.composite.scroll_x += dx;
     style.composite.scroll_y += dy;
     set_style(id, style);
@@ -1711,7 +1864,7 @@ void SimWindow::scroll_node(NodeId id, float dx, float dy) {
 }
 
 void SimWindow::on_input_event(NodeId id, InputHandler handler) {
-    (void)layout().node(id);
+    (void)state_->layout.require_node(id);
     state_->runtime[id].input_handler = handler ? std::make_shared<InputHandler>(std::move(handler)) : nullptr;
 }
 
@@ -1745,16 +1898,16 @@ bool SimWindow::focus_input(NodeId id) {
 NodeId SimWindow::hit_test(float x, float y) const {
     const auto hit = [&](const auto& self, NodeId id) -> NodeId {
         if (id == kNoNode) return kNoNode;
-        const auto& node = layout().node(id);
-        if (node.inactive || node.style.composite.opacity <= 0) return kNoNode;
-        const auto& box = node.hitbox.rect;
+        const auto& node = state_->layout.get(id);
+        if (node.inactive || node.composite.opacity <= 0) return kNoNode;
+        const auto& box = node.hitbox_rect;
         const bool inside = x >= box.x && y >= box.y && x < box.x + box.w && y < box.y + box.h;
         if (!inside && (node.primitive == PrimitiveKind::Scroll || node.primitive == PrimitiveKind::VirtualList))
             return kNoNode;
         NodeId top = kNoNode;
         uint32_t rank = 0;
-        for (NodeId child = node.first_child; child != kNoNode; child = layout().node(child).next_sibling) {
-            const auto child_rank = layout().node(child).hitbox.z_index;
+        for (NodeId child = node.first_child; child != kNoNode; child = state_->layout.get(child).next_sibling) {
+            const auto child_rank = state_->layout.get(child).hitbox_z;
             if (top != kNoNode && child_rank < rank) continue;
             if (const auto target = self(self, child); target != kNoNode) {
                 top = target;
@@ -1768,7 +1921,7 @@ NodeId SimWindow::hit_test(float x, float y) const {
 }
 
 void SimWindow::set_cursor(NodeId id, CursorStyle style) {
-    (void)layout().node(id);
+    (void)state_->layout.require_node(id);
     require(style <= CursorStyle::NotAllowed, "invalid cursor style");
     auto& cursor = state_->runtime[id].cursor;
     if (cursor == style) return;
@@ -1779,7 +1932,7 @@ void SimWindow::set_cursor(NodeId id, CursorStyle style) {
 CursorStyle SimWindow::cursor_at(float x, float y) const {
     auto target = state_->pointer_capture;
     if (!is_interactive(target)) target = hit_test(x, y);
-    for (; target != kNoNode; target = layout().node(target).parent) {
+    for (; target != kNoNode; target = state_->layout.get(target).parent) {
         if (const auto* found = state_->runtime.find_ptr(target);
             found && found->cursor) return *found->cursor;
     }
@@ -1908,7 +2061,7 @@ bool SimWindow::context_menu(NodeId native_focus) {
     const auto start = std::chrono::steady_clock::now();
     const auto target = state_->key_target(*this, native_focus);
     if (target == kNoNode) return false;
-    const auto& box = layout().node(target).hitbox.rect;
+    const auto& box = state_->layout.require_node(target).hitbox_rect;
     const bool handled = state_->dispatch_input(*this, target, BuiltinEventId::ContextMenu,
                                               ContextMenuEvent{box.x + box.w / 2, box.y + box.h / 2});
     (void)state_->finish_frame(*this, start);
@@ -1947,7 +2100,7 @@ Transfer SimWindow::transfer() {
 }
 
 void SimWindow::bind_text_input(NodeId id, std::shared_ptr<const TextInputClient> client) {
-    const auto kind = layout().node(id).primitive;
+    const auto kind = state_->layout.require_node(id).primitive;
     require(kind == PrimitiveKind::Canvas || kind == PrimitiveKind::View,
             "text input requires a Canvas or View");
     require(!client || client->complete(), "incomplete text input client");
@@ -2059,7 +2212,7 @@ AgentHandle SimWindow::mount_agent(AgentMount mount) {
     if (mount.preview_node && !mount.preview_rect) {
         mount.preview_rect = [this, node = *mount.preview_node]() -> std::optional<Rect> {
             if (!layout().contains(node)) return {};
-            return layout().node(node).hitbox.rect;
+            return state_->layout.get(node).hitbox_rect;
         };
     }
     if (mount.text_target != kNoNode && mount.dispatch) {

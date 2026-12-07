@@ -2866,6 +2866,80 @@ void test_release_gate() {
 #endif
 }
 
+void test_hot_cold_split_and_style_archetype_cow() {
+    check(LayoutPipeline::hot_node_size() <= 352, "hot node struct must remain compact");
+
+    Style shared_base;
+    shared_base.width = 48;
+    shared_base.height = 24;
+    shared_base.padding = Edges::all(4);
+    shared_base.paint.bg = 0x112233ff;
+    const auto arch = StyleArchetype::create(shared_base);
+
+    LayoutPipeline layout({400, 300});
+    const auto root = layout.create_node(kNoNode, box(400, 300));
+    std::vector<NodeId> items;
+    for (int i = 0; i < 32; ++i) {
+        NodeSpec spec;
+        spec.primitive = PrimitiveKind::Text;
+        spec.text = "item";
+        spec.style_archetype = arch;
+        items.push_back(layout.create_node(root, std::move(spec)));
+        check(layout.is_style_shared(items.back()), "archetype-backed node should share base style");
+    }
+    (void)layout.commit();
+
+    // Paint-only and composite-only updates must NOT detach the shared StyleArchetype.
+    layout.set_paint(items[0], {.bg = 0x445566ff, .radius = 4});
+    check(layout.is_style_shared(items[0]), "set_paint must not COW-detach base style");
+    auto comp_only = layout.node(items[1]).style;
+    comp_only.composite.opacity = 0.5f;
+    layout.set_style(items[1], comp_only);
+    check(layout.is_style_shared(items[1]), "composite-only set_style must not COW-detach base style");
+
+    // Layout-affecting set_style detaches only the mutated node.
+    auto detached = layout.node(items[2]).style;
+    detached.width = 96;
+    layout.set_style(items[2], detached);
+    check(!layout.is_style_shared(items[2]), "layout mutation must COW-detach target node");
+    check(layout.is_style_shared(items[3]), "sibling archetype sharing must remain intact");
+    (void)layout.commit();
+
+    // Simultaneous RetainedNode references remain address-stable across sibling lookups.
+    const auto& root_ref = layout.node(root);
+    const auto& item0_ref = layout.node(items[0]);
+    const auto& item2_ref = layout.node(items[2]);
+    check(root_ref.first_child == items[0] && item0_ref.style.paint.bg == 0x445566ff &&
+          item2_ref.bounds.w == 96, "retained mirror must sync paint and detached layout");
+
+    // Rebinding an archetype reclaims detached owned_style storage.
+    layout.set_style_archetype(items[2], arch);
+    check(layout.is_style_shared(items[2]), "set_style_archetype must restore COW sharing");
+    (void)layout.commit();
+    check(layout.node(items[2]).bounds.w == 48, "restored archetype must relayout to shared width");
+
+    // SimWindow HIR style_constants share archetypes even with reactive Paint/Text bindings.
+    SimWindow sim({200, 100});
+    const auto bg_sig = sim.create_signal({U32, 0x223344ff, {}});
+    ViewHirUnit unit;
+    unit.field_imports = {{1, 0, SignalHandle8, 8, 0, 8}};
+    unit.style_constants = {{{{PropertyId::Width, DIRTY_LAYOUT, f32(60)},
+                              {PropertyId::Height, DIRTY_LAYOUT, f32(20)}}}};
+    auto& nodes = unit.templates.emplace_back().nodes;
+    nodes.push_back(hir_node(1));
+    auto leaf = hir_node(2, PrimitiveKind::Text);
+    leaf.style_idx = 0;
+    leaf.props = {{PropertyId::Text, DIRTY_LAYOUT, {GermanString24, 0, "ok"}}};
+    leaf.rx_bindings = {{PropertyId::Bg, DIRTY_PAINT, {{ExprOp::ReadSignal, {}, 0}}}};
+    nodes[0].children.push_back(child(1));
+    nodes.push_back(std::move(leaf));
+    HirHostBindings host;
+    host.resolve_signal = [&](const FieldImport&) { return bg_sig; };
+    sim.mount_view_hir(unit, std::move(host));
+    const NodeId mounted_leaf = sim.layout().node(sim.layout().root()).first_child;
+    check(sim.layout().is_style_shared(mounted_leaf), "HIR style_constants with Paint rx must stay shared");
+}
+
 void write_case_results(const std::filesystem::path& path) {
     using kova::conformance::CaseResults;
     const auto suite = kova::conformance::verify_settings_suite(
@@ -2937,6 +3011,7 @@ int main(int argc, char** argv) {
     test_settings_agent_trace_budget();
     test_view_hir_and_trace();
     test_signal_retries_failed_each_plan();
+    test_hot_cold_split_and_style_archetype_cow();
     test_release_gate();
     if (result_path) write_case_results(*result_path);
 }

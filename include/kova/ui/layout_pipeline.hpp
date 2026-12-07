@@ -7,6 +7,7 @@
 #include "kova/view_backend/grid_style.hpp"
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <new>
@@ -148,6 +149,21 @@ struct Style {
     bool operator==(const Style&) const = default;
 };
 
+// Immutable, pre-validated style archetype shared across nodes via copy-on-write.
+// Nodes bound to an archetype read layout metrics through a single pointer while
+// keeping hot Paint and Composite state inline so paint/scroll mutations never detach.
+class StyleArchetype {
+public:
+    explicit StyleArchetype(Style style);
+    [[nodiscard]] static std::shared_ptr<const StyleArchetype> create(Style style);
+    [[nodiscard]] const Style& style() const noexcept { return style_; }
+
+private:
+    Style style_;
+};
+
+using StyleArchetypePtr = std::shared_ptr<const StyleArchetype>;
+
 struct NodeSpec {
     PrimitiveKind primitive = PrimitiveKind::View;
     Style style;
@@ -158,6 +174,7 @@ struct NodeSpec {
     uint8_t boundary_flags = 0;
     AccessibilityMetadata accessibility;
     VirtualAccessibilityProvider virtual_accessibility;
+    StyleArchetypePtr style_archetype = nullptr;
 };
 
 struct Hitbox {
@@ -166,7 +183,15 @@ struct Hitbox {
     uint32_t z_index = 0; // Paint order within the parent. Overlays follow in-flow siblings.
 };
 
-struct RetainedNode : NodeSpec {
+struct RetainedNode {
+    PrimitiveKind primitive = PrimitiveKind::View;
+    Style style;
+    Role role = Role::None;
+    std::string name;
+    std::string text;
+    uint32_t structural_slot_id = 0;
+    uint8_t boundary_flags = 0;
+    AccessibilityMetadata accessibility;
     NodeId parent = kNoNode, first_child = kNoNode, next_sibling = kNoNode;
     Rect bounds{}; // Parent-local layout bounds.
     Hitbox hitbox;
@@ -197,12 +222,15 @@ public:
     LayoutPipeline& operator=(const LayoutPipeline&) = delete;
 
     static void validate_style(const Style& style);
+    [[nodiscard]] static size_t hot_node_size() noexcept;
     NodeId create_node(NodeId parent, NodeSpec spec, NodeId before = kNoNode);
     void remove_node(NodeId id);
     // Reconcile the complete order of existing child IDs (stable keys).
     // Use create_node/remove_node for insertions/removals.
     void reorder_children(NodeId parent, std::span<const NodeId> order);
     void set_style(NodeId id, Style style);
+    void set_style_archetype(NodeId id, const StyleArchetypePtr& archetype);
+    [[nodiscard]] bool is_style_shared(NodeId id) const;
     void set_paint(NodeId id, Paint paint);
     // Accept an offset already applied by the host and update prepaint geometry.
     // Feedback for a retired node is ignored while the host catches up.
@@ -249,31 +277,63 @@ public:
 private:
     friend class SimWindow;
 
-    struct Node : RetainedNode {
+    struct ColdNodePayload {
+        std::unique_ptr<Style> owned_style;
+        std::string name;
+        std::string role_description;
         std::vector<std::byte> canvas_bytes;
-        uint32_t depth = 1;
-        uint8_t declared_boundaries = 0;
-        uint8_t pending = 0;
-        uint8_t scroll_changes = KOVA_MOUNT_SCROLL_X_CHANGED | KOVA_MOUNT_SCROLL_Y_CHANGED;
-        bool removed = false, mounted = false, text_dirty = true, bounds_dirty = true;
-        bool layer_dirty = true, paint_dirty = true, overflow = false, overlap = false, text_overflow = false;
-        bool composite_visible = true;
-        bool inactive_in_tree = false;
-        bool name_dirty = false, has_virtual_accessibility = false;
-        NodeId last_child = kNoNode, prev_sibling = kNoNode, repaint_layer = kNoNode;
-        uint64_t layout_frame = 0, paint_frame = 0, prepaint_frame = 0, overlap_frame = 0;
-        uint64_t measure_frame = 0;
-        Viewport measured{}, measure_offer{}, measure_forced{};
-        PreparedTextHandle prepared;
-        Rect text_box{};
-        float sent_border_width = 0;
-        uint32_t paint_order = 0;
-        Rect clip{};
-        Composite world{};
-        TextFingerprint fingerprint{};
         std::unique_ptr<ShaderView> shader;
 
-        void update_shader_geometry() noexcept;
+        [[nodiscard]] bool empty() const noexcept {
+            return !owned_style && name.empty() && role_description.empty() &&
+                   canvas_bytes.empty() && !shader;
+        }
+    };
+
+    struct Node {
+        const Style* base_style = nullptr;
+        std::string text;
+        PreparedTextHandle prepared;
+        TextFingerprint fingerprint{};
+        Composite composite{1, 0, 0, 1, 0, 0, 1, 0, 0};
+        Composite world{};
+        Paint paint{};
+        Rect bounds{};
+        Rect hitbox_rect{};
+        Rect clip{};
+        Rect text_box{};
+        Viewport measured{}, measure_offer{}, measure_forced{};
+        NodeId parent = kNoNode, first_child = kNoNode, last_child = kNoNode;
+        NodeId next_sibling = kNoNode, prev_sibling = kNoNode, repaint_layer = kNoNode;
+        uint32_t layout_frame = 0, paint_frame = 0, prepaint_frame = 0, overlap_frame = 0, measure_frame = 0;
+        uint32_t structural_slot_id = 0, hitbox_z = 0, paint_order = 0;
+        float sent_border_width = 0;
+        uint16_t depth = 1;
+        PrimitiveKind primitive = PrimitiveKind::View;
+        Role role = Role::None;
+        uint8_t declared_boundaries = 0;
+        uint8_t boundary_flags = 0;
+        uint8_t pending = 0;
+        uint8_t scroll_changes = KOVA_MOUNT_SCROLL_X_CHANGED | KOVA_MOUNT_SCROLL_Y_CHANGED;
+        uint8_t heading_level = 0; // 0 = unset, 1..6 = heading level.
+        bool removed : 1 = false;
+        bool mounted : 1 = false;
+        bool text_dirty : 1 = true;
+        bool bounds_dirty : 1 = true;
+        bool layer_dirty : 1 = true;
+        bool paint_dirty : 1 = true;
+        bool overflow : 1 = false;
+        bool overlap : 1 = false;
+        bool text_overflow : 1 = false;
+        bool composite_visible : 1 = true;
+        bool inactive : 1 = false;
+        bool inactive_in_tree : 1 = false;
+        bool name_dirty : 1 = false;
+        bool has_virtual_accessibility : 1 = false;
+        bool has_cold : 1 = false;
+        bool hir_owned : 1 = false;
+        mutable bool retained_fast_dirty : 1 = true;
+        mutable bool retained_full_dirty : 1 = true;
     };
 
     struct FlexItem {
@@ -312,21 +372,28 @@ private:
         NodeTable(const NodeTable&) = delete;
         NodeTable& operator=(const NodeTable&) = delete;
 
+        void reserve_for_count(size_t total_id_limit) {
+            const size_t pages_needed = (total_id_limit + kPageSize) >> kPageBits;
+            if (pages_needed > pages_.capacity()) pages_.reserve(pages_needed);
+        }
+
         [[nodiscard]] Node* find_ptr(NodeId id) noexcept {
             const size_t page_idx = id >> kPageBits;
             if (page_idx >= pages_.size()) return nullptr;
             auto* page = pages_[page_idx].get();
             if (!page) return nullptr;
-            auto& slot = page->slots[id & kPageMask];
-            return slot.occupied ? slot.ptr() : nullptr;
+            const size_t slot = id & kPageMask;
+            if (!(page->hot_occupied[slot >> 6] & (uint64_t{1} << (slot & 63)))) return nullptr;
+            return page->hot_ptr(slot);
         }
         [[nodiscard]] const Node* find_ptr(NodeId id) const noexcept {
             const size_t page_idx = id >> kPageBits;
             if (page_idx >= pages_.size()) return nullptr;
             const auto* page = pages_[page_idx].get();
             if (!page) return nullptr;
-            const auto& slot = page->slots[id & kPageMask];
-            return slot.occupied ? slot.ptr() : nullptr;
+            const size_t slot = id & kPageMask;
+            if (!(page->hot_occupied[slot >> 6] & (uint64_t{1} << (slot & 63)))) return nullptr;
+            return page->hot_ptr(slot);
         }
         [[nodiscard]] Node& at(NodeId id) {
             if (auto* p = find_ptr(id)) return *p;
@@ -341,48 +408,98 @@ private:
             if (page_idx >= pages_.size()) pages_.resize(page_idx + 1);
             auto& page = pages_[page_idx];
             if (!page) page = free_page_ ? std::move(free_page_) : std::make_unique<Page>();
-            auto& slot = page->slots[id & kPageMask];
-            if (!slot.occupied) {
-                std::construct_at(slot.ptr());
-                slot.occupied = true;
+            const size_t slot = id & kPageMask;
+            const uint64_t mask = uint64_t{1} << (slot & 63);
+            if (!(page->hot_occupied[slot >> 6] & mask)) {
+                std::construct_at(page->hot_ptr(slot));
+                page->hot_occupied[slot >> 6] |= mask;
                 ++page->live;
                 ++size_;
             }
-            return *slot.ptr();
+            return *page->hot_ptr(slot);
+        }
+        [[nodiscard]] RetainedNode& ensure_retained(NodeId id) const {
+            auto* page = pages_[id >> kPageBits].get();
+            const size_t slot = id & kPageMask;
+            const uint64_t mask = uint64_t{1} << (slot & 63);
+            if (!(page->retained_constructed[slot >> 6] & mask)) {
+                std::construct_at(page->retained_ptr(slot));
+                page->retained_constructed[slot >> 6] |= mask;
+            }
+            return *page->retained_ptr(slot);
         }
         void erase(NodeId id) noexcept {
             const size_t page_idx = id >> kPageBits;
             if (page_idx >= pages_.size()) return;
             auto& page = pages_[page_idx];
             if (!page) return;
-            auto& slot = page->slots[id & kPageMask];
-            if (!slot.occupied) return;
-            std::destroy_at(slot.ptr());
-            slot.occupied = false;
+            const size_t slot = id & kPageMask;
+            const uint64_t mask = uint64_t{1} << (slot & 63);
+            if (!(page->hot_occupied[slot >> 6] & mask)) return;
+            std::destroy_at(page->hot_ptr(slot));
+            page->hot_occupied[slot >> 6] &= ~mask;
+            if (page->retained_constructed[slot >> 6] & mask) {
+                std::destroy_at(page->retained_ptr(slot));
+                page->retained_constructed[slot >> 6] &= ~mask;
+            }
             --size_;
             if (--page->live == 0) free_page_ = std::move(page);
+        }
+        void reset_frame_stamps() noexcept {
+            for (auto& page : pages_) {
+                if (!page || page->live == 0) continue;
+                for (size_t w = 0; w < 4; ++w) {
+                    uint64_t bits = page->hot_occupied[w];
+                    while (bits) {
+                        const unsigned b = static_cast<unsigned>(std::countr_zero(bits));
+                        bits &= bits - 1;
+                        auto* n = page->hot_ptr((w << 6) | b);
+                        n->layout_frame = n->paint_frame = n->prepaint_frame =
+                            n->overlap_frame = n->measure_frame = 0;
+                    }
+                }
+            }
         }
         [[nodiscard]] size_t size() const noexcept { return size_; }
 
     private:
-        struct Slot {
-            bool occupied = false;
-            alignas(Node) unsigned char storage[sizeof(Node)];
-            Node* ptr() noexcept { return std::launder(reinterpret_cast<Node*>(storage)); }
-            const Node* ptr() const noexcept { return std::launder(reinterpret_cast<const Node*>(storage)); }
+        struct HotStorage {
+            alignas(Node) unsigned char bytes[sizeof(Node)];
+        };
+        struct RetainedStorage {
+            alignas(RetainedNode) unsigned char bytes[sizeof(RetainedNode)];
         };
         struct Page {
             uint32_t live = 0;
-            std::array<Slot, kPageSize> slots;
+            std::array<uint64_t, 4> hot_occupied{};
+            mutable std::array<uint64_t, 4> retained_constructed{};
+            HotStorage hot[kPageSize];
+            mutable RetainedStorage retained[kPageSize];
+
             Page() noexcept {}
             ~Page() {
                 if (live == 0) return;
-                for (auto& s : slots) {
-                    if (s.occupied) {
-                        std::destroy_at(s.ptr());
-                        s.occupied = false;
+                for (size_t w = 0; w < 4; ++w) {
+                    uint64_t hbits = hot_occupied[w];
+                    while (hbits) {
+                        const unsigned b = static_cast<unsigned>(std::countr_zero(hbits));
+                        hbits &= hbits - 1;
+                        std::destroy_at(hot_ptr((w << 6) | b));
+                    }
+                    uint64_t rbits = retained_constructed[w];
+                    while (rbits) {
+                        const unsigned b = static_cast<unsigned>(std::countr_zero(rbits));
+                        rbits &= rbits - 1;
+                        std::destroy_at(retained_ptr((w << 6) | b));
                     }
                 }
+            }
+            Node* hot_ptr(size_t idx) noexcept { return std::launder(reinterpret_cast<Node*>(hot[idx].bytes)); }
+            const Node* hot_ptr(size_t idx) const noexcept {
+                return std::launder(reinterpret_cast<const Node*>(hot[idx].bytes));
+            }
+            RetainedNode* retained_ptr(size_t idx) const noexcept {
+                return std::launder(reinterpret_cast<RetainedNode*>(retained[idx].bytes));
             }
         };
         std::vector<std::unique_ptr<Page>> pages_;
@@ -404,7 +521,26 @@ private:
         uint64_t pending_hits = 0;
     };
 
+    NodeId create_hir_node(NodeId parent, NodeId before, PrimitiveKind primitive, Role role,
+                           uint8_t heading_level, uint32_t structural_slot_id, uint8_t boundary_flags,
+                           const StyleArchetypePtr& archetype, std::unique_ptr<Style> custom_style,
+                           Paint paint, const Composite& composite, std::string name, std::string text,
+                           std::string role_description, VirtualAccessibilityProvider virtual_a11y);
+    [[nodiscard]] bool is_hir_node(NodeId id) const noexcept {
+        const auto* n = nodes_.find_ptr(id);
+        return n && !n->removed && n->hir_owned;
+    }
+    [[nodiscard]] Style effective_style(NodeId id) const;
+    [[nodiscard]] const Style* retain_archetype(const StyleArchetypePtr& archetype);
+    ColdNodePayload& ensure_cold(NodeId id, Node& n);
+    [[nodiscard]] const ColdNodePayload* find_cold(NodeId id, const Node& n) const noexcept;
+    void maybe_prune_cold(NodeId id, Node& n) noexcept;
+    [[nodiscard]] std::string_view node_name(NodeId id, const Node& n) const noexcept;
+    [[nodiscard]] std::string_view node_role_description(NodeId id, const Node& n) const noexcept;
+    void update_shader_geometry(NodeId id, const Node& n) noexcept;
+
     Node& require_node(NodeId id);
+    const Node& require_node(NodeId id) const;
     Node& get(NodeId id) { return nodes_.at(id); }
     const Node& get(NodeId id) const { return nodes_.at(id); }
     void reserve_frame(size_t nodes, size_t strings, size_t tree_changes);
@@ -453,7 +589,11 @@ private:
     LayoutEnvironment environment_;
     Viewport quantum_;
     NodeId root_ = kNoNode, next_id_ = 1;
+    Style default_style_{};
     NodeTable nodes_;
+    std::unordered_map<NodeId, ColdNodePayload> cold_nodes_;
+    std::vector<StyleArchetypePtr> archetypes_;
+    std::unordered_map<const StyleArchetype*, const Style*> archetype_index_;
     CommitTextMru commit_mru_;
     size_t reserved_nodes_ = 0, reserved_strings_ = 0, reserved_tree_changes_ = 0;
     FrameMemory frame_memory_;
@@ -471,7 +611,8 @@ private:
     FrameTrace trace_;
     std::shared_ptr<VirtualAccessibilityScene> accessibility_ = std::make_shared<VirtualAccessibilityScene>();
     std::shared_ptr<VirtualAccessibilityScene> committed_accessibility_;
-    uint64_t frame_ = 0, trace_frame_ = 0;
+    uint32_t frame_ = 0;
+    uint64_t trace_frame_ = 0;
     size_t string_bytes_ = 0, overflow_count_ = 0, overlap_count_ = 0;
 };
 
