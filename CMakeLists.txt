@@ -236,6 +236,7 @@ add_library(kova_dev STATIC
     src/dev/redbox_stream.cpp
     src/dev/fast_refresh.cpp
     src/dev/dev_daemon.cpp
+    src/dev/dev_host_lifecycle.cpp
 )
 target_link_libraries(kova_dev PUBLIC kova_view_backend kova_obs
     PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
@@ -294,6 +295,16 @@ endif()
 
 add_executable(kova_ui_sim src/ui/sim_main.cpp)
 target_link_libraries(kova_ui_sim PRIVATE kova_ui)
+
+if(UNIX)
+    add_executable(kova_ui_dev_host tools/kova_ui_dev_host/main.cpp)
+    target_link_libraries(kova_ui_dev_host PRIVATE kova_dev)
+    if(APPLE)
+        target_link_libraries(kova_ui_dev_host PRIVATE kova_ui_host_macos)
+    else()
+        target_link_libraries(kova_ui_dev_host PRIVATE kova_ui_host_gtk4)
+    endif()
+endif()
 
 add_subdirectory(conformance/runner)
 add_subdirectory(tools/kova_ui)
