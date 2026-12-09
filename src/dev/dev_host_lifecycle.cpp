@@ -172,6 +172,78 @@ DevHostCapabilityManifest DevHostCapabilityManifest::conservative_macos(
     return m;
 }
 
+DevHostCapabilityManifest DevHostCapabilityManifest::conservative_gtk4(
+    const GraphicsSessionProbe& probe) {
+    DevHostCapabilityManifest m;
+    m.backend = "gtk4";
+    m.capture_scope = "multi_window";
+    m.graphics_session_dependency = GraphicsSessionDependency::DisplayServerRequired;
+    m.input_delivery_mode = probe.window_server_available ? "hybrid_explicit"
+                                                          : "semantic_invoke_only";
+    m.full_browser_compatible = false;
+    m.unknown_capability_policy = "unsupported";
+    m.graphics_probe = probe;
+
+    m.capabilities = {
+        {
+            .name = "native_window_mount",
+            .status = probe.window_server_available ? CapabilityStatus::Supported
+                                                    : CapabilityStatus::Partial,
+            .background_non_intrusive = false,
+            .fallback = "requires_wayland_or_x11_display_server",
+            .reason = probe.window_server_available
+                          ? "gtk4_display_server_available"
+                          : "no_display_server_retained_tree_only",
+        },
+        {
+            .name = "native_accessibility_tree",
+            .status = CapabilityStatus::Supported,
+            .background_non_intrusive = false,
+            .fallback = "none",
+            .reason = "gtk4_accessibility_tree_projection",
+        },
+        {
+            .name = "foreground_window_capture",
+            .status = probe.window_server_available ? CapabilityStatus::Partial
+                                                    : CapabilityStatus::Unsupported,
+            .background_non_intrusive = false,
+            .fallback = "isolated_display_server_session",
+            .reason = probe.window_server_available
+                          ? "display_server_present_foreground_only"
+                          : "no_display_server_session",
+        },
+        {
+            .name = "background_non_intrusive_capture",
+            .status = CapabilityStatus::Unsupported,
+            .background_non_intrusive = false,
+            .fallback = "isolated_display_server_or_virtual_fb",
+            .reason = "unverified_background_capture_on_gtk4",
+        },
+        {
+            .name = "background_non_intrusive_input",
+            .status = CapabilityStatus::Unsupported,
+            .background_non_intrusive = false,
+            .fallback = "foreground_or_semantic_invoke_explicit",
+            .reason = "unverified_background_input_on_gtk4",
+        },
+        {
+            .name = "no_window_server_hidden_window",
+            .status = CapabilityStatus::Unsupported,
+            .background_non_intrusive = false,
+            .fallback = "display_server_session_required",
+            .reason = "display_server_required_no_hidden_window_spoof",
+        },
+        {
+            .name = "semantic_invoke_explicit",
+            .status = CapabilityStatus::Supported,
+            .background_non_intrusive = false,
+            .fallback = "none",
+            .reason = "explicit_semantic_action_not_counted_as_hit_test",
+        },
+    };
+    return m;
+}
+
 DevHostCapabilityManifest DevHostCapabilityManifest::headless_harness(
     const GraphicsSessionProbe& probe) {
     DevHostCapabilityManifest m;

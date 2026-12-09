@@ -13,9 +13,10 @@ target_link_libraries(kova_ui_host_android PUBLIC kova_ui kova_ui_host_core)
 add_library(kova_ui_host_gtk4 STATIC
     "${PROJECT_SOURCE_DIR}/src/ui_host/gtk4/gtk4_host.cpp"
     "${PROJECT_SOURCE_DIR}/src/ui_host/gtk4/gtk4_agent_bridge.cpp"
-    "${PROJECT_SOURCE_DIR}/src/ui_host/gtk4/gtk4_portal.cpp")
+    "${PROJECT_SOURCE_DIR}/src/ui_host/gtk4/gtk4_portal.cpp"
+    "${PROJECT_SOURCE_DIR}/src/ui_host/gtk4/gtk4_dev_host.cpp")
 add_library(kova::ui_host_gtk4 ALIAS kova_ui_host_gtk4)
-target_link_libraries(kova_ui_host_gtk4 PUBLIC kova_ui kova_ui_host_core)
+target_link_libraries(kova_ui_host_gtk4 PUBLIC kova_ui kova_ui_host_core kova_dev)
 if(KOVA_UI_ENABLE_GTK4)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(KOVA_GTK4 REQUIRED IMPORTED_TARGET gtk4 pangocairo>=1.50 gio-2.0)

@@ -76,6 +76,8 @@ struct DevHostCapabilityManifest {
 
     [[nodiscard]] static DevHostCapabilityManifest conservative_macos(
         const GraphicsSessionProbe& probe);
+    [[nodiscard]] static DevHostCapabilityManifest conservative_gtk4(
+        const GraphicsSessionProbe& probe);
     [[nodiscard]] static DevHostCapabilityManifest headless_harness(
         const GraphicsSessionProbe& probe = {});
 
@@ -211,6 +213,9 @@ private:
 // Real macOS AppKit dev host adapter backed by MacOsNativeHost.
 [[nodiscard]] std::unique_ptr<NativeDevHostAdapter> create_macos_appkit_dev_host_adapter();
 #endif
+
+// Linux/GTK4 native dev host adapter backed by Gtk4NativeHost.
+[[nodiscard]] std::unique_ptr<NativeDevHostAdapter> create_gtk4_dev_host_adapter();
 
 // Single restartable host process instance with strict generation & handle lifecycle.
 class DevHostProcess {
