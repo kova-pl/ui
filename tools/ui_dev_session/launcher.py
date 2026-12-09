@@ -46,6 +46,11 @@ def compute_build_identity(artifact_bytes: bytes) -> str:
     return f"bld_{hashlib.sha256(artifact_bytes).hexdigest()[:32]}"
 
 
+_SELF_PID = os.getpid()
+_SELF_START_TIME_NS = max(1, time.time_ns())
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def get_process_start_time_ns(pid: int) -> int:
     stat_path = pathlib.Path(f"/proc/{pid}/stat")
     if stat_path.exists():
@@ -59,7 +64,21 @@ def get_process_start_time_ns(pid: int) -> int:
             return max(1, int((ticks * 1_000_000_000) // clk_tck))
         except Exception:
             pass
-    return time.time_ns()
+    if pid == os.getpid() and pid == _SELF_PID:
+        return _SELF_START_TIME_NS
+    try:
+        import datetime
+        import subprocess
+        env = dict(os.environ, LC_ALL="C")
+        out = subprocess.check_output(
+            ["ps", "-o", "lstart=", "-p", str(pid)], env=env, stderr=subprocess.DEVNULL, text=True
+        ).strip()
+        if out:
+            dt = datetime.datetime.strptime(out, "%a %b %d %H:%M:%S %Y")
+            return max(1, int(dt.timestamp()) * 1_000_000_000)
+    except Exception:
+        pass
+    return _SELF_START_TIME_NS
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -148,11 +167,15 @@ class _DiscoveryHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
+    def address_string(self) -> str:
+        return str(self.client_address[0])
+
     def _send_json(self, code: int, body: Any) -> None:
         raw = json.dumps(body).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(raw)
 
@@ -336,7 +359,7 @@ def verify_instance_ownership(manifest: dict[str, Any], timeout_s: float = 0.5) 
 
     url = manifest.get("endpoint", {}).get("http_discovery_url", "") + "/health"
     try:
-        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+        with _LOCAL_OPENER.open(url, timeout=timeout_s) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except Exception:
         return "endpoint_unreachable"

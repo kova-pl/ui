@@ -73,7 +73,7 @@ def main() -> int:
             # 3. Real bound HTTP /json/version responds with honest KovaUI product (never Chrome)
             for inst in (inst_a, inst_b):
                 url = inst.manifest["endpoint"]["http_discovery_url"] + "/json/version"
-                with urllib.request.urlopen(url, timeout=1.0) as resp:
+                with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=1.0) as resp:
                     ver = json.loads(resp.read().decode("utf-8"))
                 assert ver["Browser"].startswith("KovaUI/")
                 assert "Chrome" not in ver["Browser"]

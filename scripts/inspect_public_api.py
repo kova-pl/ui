@@ -44,7 +44,7 @@ BUILD_VERSION = re.compile(r"\bcmd LC_BUILD_VERSION\s+cmdsize \d+\s+platform (\d
 COMPILER_ABI = re.compile(
     r"(?:___cxa_[a-z_]+|___dynamic_cast|___gxx_personality_v0|__Unwind_Resume"
     r"|___CFConstantStringClassReference|__NSConcrete(?:Global|Stack)Block"
-    r"|___(?:bzero|chkstk_darwin|stack_chk_fail|stack_chk_guard|kCFBoolean(?:True|False))"
+    r"|___(?:bzero|chkstk_darwin|mem(?:cpy|move|set)_chk|stack_chk_fail|stack_chk_guard|kCFBoolean(?:True|False))"
     r"|__Block_(?:object_assign|object_dispose)"
     r"|__objc_empty_cache"
     r"|_objc_(?:alloc(?:WithZone|_init)?|autorelease(?:PoolPop|PoolPush|ReturnValue)?"
