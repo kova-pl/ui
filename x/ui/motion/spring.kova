@@ -1,0 +1,505 @@
+//! Declarative physical spring motion and UiClock-driven composite transitions.
+
+package x.ui.motion.spring
+
+import std.collections.{Vec}
+import std.math.{abs_f64, cos, exp, is_inf, is_nan, max_f64, min_f64, sin, sqrt}
+import x.ui.clock.{TimerHandle, UiClock}
+
+pub enum ReducedMotion {
+    Animate,
+    SnapImmediate,
+}
+
+pub struct SpringSample {
+    pub value: f64,
+    pub velocity: f64,
+    pub at_rest: bool,
+}
+
+pub struct SpringSpec {
+    pub mass: f64 = 1.0,
+    pub stiffness: f64 = 220.0,
+    pub damping: f64 = 26.0,
+    pub rest_displacement: f64 = 0.0005,
+    pub rest_velocity: f64 = 0.005,
+}
+
+const REGIME_EPSILON: f64 = 0.0000001
+
+@pure @no_alloc @no_suspend
+fn canonical_zero(value: f64) -> f64 {
+    return if value == 0.0 { 0.0 } else { value }
+}
+
+impl SpringSpec {
+    @pure @no_alloc @no_suspend
+    pub fn gentle() -> SpringSpec {
+        return SpringSpec { mass: 1.0, stiffness: 140.0, damping: 20.0 }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn snappy() -> SpringSpec {
+        return SpringSpec { mass: 1.0, stiffness: 320.0, damping: 30.0 }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn bouncy() -> SpringSpec {
+        return SpringSpec { mass: 1.0, stiffness: 260.0, damping: 14.0 }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn critically_damped(stiffness: f64, mass: f64) -> SpringSpec {
+        let safe_k = if is_nan(stiffness) || is_inf(stiffness) || stiffness <= 0.0 { 256.0 } else { stiffness }
+        let safe_m = if is_nan(mass) || is_inf(mass) || mass <= 0.0 { 1.0 } else { mass }
+        let critical_c = 2.0 * unsafe { sqrt(safe_k * safe_m) }
+        return SpringSpec { mass: safe_m, stiffness: safe_k, damping: critical_c }
+    }
+
+    @pure @no_alloc @no_suspend
+    fn sanitized(self) -> SpringSpec {
+        let m = if is_nan(self.mass) || is_inf(self.mass) || self.mass <= 0.0 { 1.0 } else { self.mass }
+        let k = if is_nan(self.stiffness) || is_inf(self.stiffness) || self.stiffness <= 0.0 { 220.0 } else { self.stiffness }
+        let c = if is_nan(self.damping) || is_inf(self.damping) || self.damping < 0.0 { 26.0 } else { self.damping }
+        let rd = if is_nan(self.rest_displacement) || is_inf(self.rest_displacement) || self.rest_displacement < 0.0 {
+            0.0005
+        } else {
+            self.rest_displacement
+        }
+        let rv = if is_nan(self.rest_velocity) || is_inf(self.rest_velocity) || self.rest_velocity < 0.0 {
+            0.005
+        } else {
+            self.rest_velocity
+        }
+        return SpringSpec { mass: m, stiffness: k, damping: c, rest_displacement: rd, rest_velocity: rv }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn damping_ratio(self) -> f64 {
+        let s = self.sanitized()
+        return s.damping / (2.0 * unsafe { sqrt(s.stiffness * s.mass) })
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn is_resting(self, value: f64, velocity: f64, target: f64) -> bool {
+        let s = self.sanitized()
+        return abs_f64(value - target) <= s.rest_displacement && abs_f64(velocity) <= s.rest_velocity
+    }
+
+    // Analytical solution of m*u'' + c*u' + k*u = 0 for u(t) = x(t) - target.
+    @pure @no_alloc @no_suspend
+    pub fn step_state(
+        self,
+        value: f64,
+        velocity: f64,
+        target: f64,
+        dt_seconds: f64,
+        policy: ReducedMotion,
+    ) -> SpringSample {
+        if let .SnapImmediate = policy {
+            return SpringSample { value: canonical_zero(target), velocity: 0.0, at_rest: true }
+        }
+        let s = self.sanitized()
+        if is_nan(dt_seconds) || is_inf(dt_seconds) || dt_seconds <= 0.0 {
+            let resting = s.is_resting(value, velocity, target)
+            return if resting {
+                SpringSample { value: canonical_zero(target), velocity: 0.0, at_rest: true }
+            } else {
+                SpringSample { value: value, velocity: velocity, at_rest: false }
+            }
+        }
+        if s.is_resting(value, velocity, target) {
+            return SpringSample { value: canonical_zero(target), velocity: 0.0, at_rest: true }
+        }
+
+        let u0 = value - target
+        let v0 = velocity
+        let omega0 = unsafe { sqrt(s.stiffness / s.mass) }
+        let zeta = s.damping / (2.0 * unsafe { sqrt(s.stiffness * s.mass) })
+
+        let mut u = 0.0
+        let mut v = 0.0
+        if zeta < 1.0 - REGIME_EPSILON {
+            let omega_d = omega0 * unsafe { sqrt(1.0 - zeta * zeta) }
+            let decay = unsafe { exp(-zeta * omega0 * dt_seconds) }
+            let sin_t = unsafe { sin(omega_d * dt_seconds) }
+            let cos_t = unsafe { cos(omega_d * dt_seconds) }
+            let b = (v0 + zeta * omega0 * u0) / omega_d
+            u = decay * (u0 * cos_t + b * sin_t)
+            v = decay * (v0 * cos_t - (u0 * omega_d + zeta * omega0 * b) * sin_t)
+        } else if zeta <= 1.0 + REGIME_EPSILON {
+            let decay = unsafe { exp(-omega0 * dt_seconds) }
+            let b = v0 + omega0 * u0
+            u = decay * (u0 + b * dt_seconds)
+            v = decay * (v0 - b * omega0 * dt_seconds)
+        } else {
+            let omega_h = omega0 * unsafe { sqrt(zeta * zeta - 1.0) }
+            let r1 = -omega0 * zeta + omega_h
+            let r2 = -omega0 * zeta - omega_h
+            let c1 = (v0 - r2 * u0) / (2.0 * omega_h)
+            let c2 = u0 - c1
+            let e1 = unsafe { exp(r1 * dt_seconds) }
+            let e2 = unsafe { exp(r2 * dt_seconds) }
+            u = c1 * e1 + c2 * e2
+            v = c1 * r1 * e1 + c2 * r2 * e2
+        }
+
+        if abs_f64(u) <= s.rest_displacement && abs_f64(v) <= s.rest_velocity {
+            return SpringSample { value: canonical_zero(target), velocity: 0.0, at_rest: true }
+        }
+        return SpringSample {
+            value: canonical_zero(target + u),
+            velocity: canonical_zero(v),
+            at_rest: false,
+        }
+    }
+}
+
+struct SpringValueState {
+    spec: SpringSpec,
+    value: f64,
+    velocity: f64 = 0.0,
+    target: f64,
+    at_rest: bool = true,
+    policy: ReducedMotion = ReducedMotion.Animate,
+    last_tick_ms: u64 = 0,
+    timer: Option[TimerHandle] = None,
+}
+
+pub struct SpringValue {
+    state: Vec[SpringValueState],
+}
+
+impl SpringValue {
+    pub fn create(initial: f64, spec: SpringSpec) -> SpringValue {
+        let state = Vec[SpringValueState].with_capacity(1)
+        state.push(SpringValueState {
+            spec: spec.sanitized(),
+            value: canonical_zero(initial),
+            target: canonical_zero(initial),
+        })
+        return SpringValue { state: state }
+    }
+
+    @no_suspend pub fn value(self) -> f64 { return self.state.index_get(0).value }
+
+    @no_suspend pub fn velocity(self) -> f64 { return self.state.index_get(0).velocity }
+
+    @no_suspend pub fn target(self) -> f64 { return self.state.index_get(0).target }
+
+    @no_suspend pub fn is_at_rest(self) -> bool { return self.state.index_get(0).at_rest }
+
+    pub fn set_reduced_motion(self, policy: ReducedMotion) -> void {
+        let mut st = self.state.index_get(0)
+        st.policy = policy
+        if let .SnapImmediate = policy {
+            st.value = st.target
+            st.velocity = 0.0
+            st.at_rest = true
+        }
+        let _ = self.state.set(0, st)
+    }
+
+    // Retarget while preserving instantaneous velocity for smooth C1 interruption.
+    pub fn set_target(self, next_target: f64) -> void {
+        if is_nan(next_target) || is_inf(next_target) { return }
+        let mut st = self.state.index_get(0)
+        st.target = canonical_zero(next_target)
+        if let .SnapImmediate = st.policy {
+            st.value = st.target
+            st.velocity = 0.0
+            st.at_rest = true
+        } else if st.spec.is_resting(st.value, st.velocity, st.target) {
+            st.value = st.target
+            st.velocity = 0.0
+            st.at_rest = true
+        } else {
+            st.at_rest = false
+        }
+        let _ = self.state.set(0, st)
+    }
+
+    pub fn snap_to(self, exact: f64) -> void {
+        if is_nan(exact) || is_inf(exact) { return }
+        let mut st = self.state.index_get(0)
+        let clean = canonical_zero(exact)
+        st.value = clean
+        st.target = clean
+        st.velocity = 0.0
+        st.at_rest = true
+        let _ = self.state.set(0, st)
+    }
+
+    pub fn add_impulse(self, delta_velocity: f64) -> void {
+        if is_nan(delta_velocity) || is_inf(delta_velocity) || delta_velocity == 0.0 { return }
+        let mut st = self.state.index_get(0)
+        st.velocity += delta_velocity
+        st.at_rest = st.spec.is_resting(st.value, st.velocity, st.target)
+        if st.at_rest {
+            st.value = st.target
+            st.velocity = 0.0
+        }
+        let _ = self.state.set(0, st)
+    }
+
+    @no_suspend
+    pub fn step_ms(self, delta_ms: u64) -> f64 {
+        let mut st = self.state.index_get(0)
+        let sample = st.spec.step_state(
+            st.value,
+            st.velocity,
+            st.target,
+            (delta_ms as f64) * 0.001,
+            st.policy,
+        )
+        st.value = sample.value
+        st.velocity = sample.velocity
+        st.at_rest = sample.at_rest
+        let _ = self.state.set(0, st)
+        return sample.value
+    }
+
+    @no_suspend
+    pub fn cancel_drive[C: UiClock](self, clock: C) -> void {
+        let mut st = self.state.index_get(0)
+        if let Some(handle) = st.timer {
+            clock.cancel(handle)
+            st.timer = None
+            let _ = self.state.set(0, st)
+        }
+    }
+
+    @no_suspend
+    fn tick_scheduled[C: UiClock](
+        self,
+        clock: C,
+        frame_ms: u64,
+        on_sample: @no_suspend fn(f64) -> void,
+    ) -> void {
+        let mut st = self.state.index_get(0)
+        st.timer = None
+        let now = clock.now_ms()
+        let elapsed = if now > st.last_tick_ms { now - st.last_tick_ms } else { frame_ms }
+        st.last_tick_ms = now
+        let sample = st.spec.step_state(
+            st.value,
+            st.velocity,
+            st.target,
+            (elapsed as f64) * 0.001,
+            st.policy,
+        )
+        st.value = sample.value
+        st.velocity = sample.velocity
+        st.at_rest = sample.at_rest
+        if !st.at_rest {
+            st.timer = Some(clock.schedule(frame_ms, || {
+                self.tick_scheduled(clock, frame_ms, on_sample)
+            }))
+        }
+        let _ = self.state.set(0, st)
+        on_sample(sample.value)
+    }
+
+    // Drive this spring on a UiClock (SystemFrameClock or SeekableClock) until rest.
+    @no_suspend
+    pub fn drive[C: UiClock](
+        self,
+        clock: C,
+        frame_interval_ms: u64,
+        on_sample: @no_suspend fn(f64) -> void,
+    ) -> void {
+        let step_ms = if frame_interval_ms > 0 { frame_interval_ms } else { 16 as u64 }
+        self.cancel_drive(clock)
+        let mut st = self.state.index_get(0)
+        if let .SnapImmediate = st.policy {
+            st.value = st.target
+            st.velocity = 0.0
+            st.at_rest = true
+            let _ = self.state.set(0, st)
+            on_sample(st.value)
+            return
+        }
+        if st.at_rest {
+            on_sample(st.value)
+            return
+        }
+        st.last_tick_ms = clock.now_ms()
+        st.timer = Some(clock.schedule(step_ms, || {
+            self.tick_scheduled(clock, step_ms, on_sample)
+        }))
+        let _ = self.state.set(0, st)
+    }
+
+    pub fn destroy[C: UiClock](self, clock: C) -> void {
+        self.cancel_drive(clock)
+        self.state.destroy()
+    }
+
+    pub fn destroy_unscheduled(self) -> void {
+        self.state.destroy()
+    }
+}
+
+pub struct CompositePose {
+    pub translate_x: f64 = 0.0,
+    pub translate_y: f64 = 0.0,
+    pub scale_x: f64 = 1.0,
+    pub scale_y: f64 = 1.0,
+    pub opacity: f64 = 1.0,
+}
+
+@pure @no_alloc @no_suspend
+fn clamp_unit(value: f64) -> f64 {
+    if is_nan(value) { return 1.0 }
+    return canonical_zero(min_f64(1.0, max_f64(0.0, value)))
+}
+
+struct CompositeDriveState {
+    last_tick_ms: u64 = 0,
+    timer: Option[TimerHandle] = None,
+}
+
+pub struct CompositeMotion {
+    translate_x: SpringValue,
+    translate_y: SpringValue,
+    scale_x: SpringValue,
+    scale_y: SpringValue,
+    opacity: SpringValue,
+    drive_state: Vec[CompositeDriveState],
+}
+
+impl CompositeMotion {
+    pub fn create(
+        initial: CompositePose,
+        transform_spec: SpringSpec,
+        opacity_spec: SpringSpec,
+    ) -> CompositeMotion {
+        let drive_state = Vec[CompositeDriveState].with_capacity(1)
+        drive_state.push(CompositeDriveState {})
+        return CompositeMotion {
+            translate_x: SpringValue.create(initial.translate_x, transform_spec),
+            translate_y: SpringValue.create(initial.translate_y, transform_spec),
+            scale_x: SpringValue.create(initial.scale_x, transform_spec),
+            scale_y: SpringValue.create(initial.scale_y, transform_spec),
+            opacity: SpringValue.create(clamp_unit(initial.opacity), opacity_spec),
+            drive_state: drive_state,
+        }
+    }
+
+    @no_suspend
+    pub fn pose(self) -> CompositePose {
+        return CompositePose {
+            translate_x: self.translate_x.value(),
+            translate_y: self.translate_y.value(),
+            scale_x: self.scale_x.value(),
+            scale_y: self.scale_y.value(),
+            opacity: clamp_unit(self.opacity.value()),
+        }
+    }
+
+    @no_suspend
+    pub fn is_at_rest(self) -> bool {
+        return self.translate_x.is_at_rest() &&
+               self.translate_y.is_at_rest() &&
+               self.scale_x.is_at_rest() &&
+               self.scale_y.is_at_rest() &&
+               self.opacity.is_at_rest()
+    }
+
+    pub fn set_reduced_motion(self, policy: ReducedMotion) -> void {
+        self.translate_x.set_reduced_motion(policy)
+        self.translate_y.set_reduced_motion(policy)
+        self.scale_x.set_reduced_motion(policy)
+        self.scale_y.set_reduced_motion(policy)
+        self.opacity.set_reduced_motion(policy)
+    }
+
+    pub fn retarget(self, next: CompositePose) -> void {
+        self.translate_x.set_target(next.translate_x)
+        self.translate_y.set_target(next.translate_y)
+        self.scale_x.set_target(next.scale_x)
+        self.scale_y.set_target(next.scale_y)
+        self.opacity.set_target(clamp_unit(next.opacity))
+    }
+
+    pub fn snap_to(self, exact: CompositePose) -> void {
+        self.translate_x.snap_to(exact.translate_x)
+        self.translate_y.snap_to(exact.translate_y)
+        self.scale_x.snap_to(exact.scale_x)
+        self.scale_y.snap_to(exact.scale_y)
+        self.opacity.snap_to(clamp_unit(exact.opacity))
+    }
+
+    @no_suspend
+    pub fn step_ms(self, delta_ms: u64) -> CompositePose {
+        let _ = self.translate_x.step_ms(delta_ms)
+        let _ = self.translate_y.step_ms(delta_ms)
+        let _ = self.scale_x.step_ms(delta_ms)
+        let _ = self.scale_y.step_ms(delta_ms)
+        let _ = self.opacity.step_ms(delta_ms)
+        return self.pose()
+    }
+
+    @no_suspend
+    pub fn cancel_drive[C: UiClock](self, clock: C) -> void {
+        let mut st = self.drive_state.index_get(0)
+        if let Some(handle) = st.timer {
+            clock.cancel(handle)
+            st.timer = None
+            let _ = self.drive_state.set(0, st)
+        }
+    }
+
+    @no_suspend
+    fn tick_scheduled[C: UiClock](
+        self,
+        clock: C,
+        frame_ms: u64,
+        on_pose: @no_suspend fn(CompositePose) -> void,
+    ) -> void {
+        let mut st = self.drive_state.index_get(0)
+        st.timer = None
+        let now = clock.now_ms()
+        let elapsed = if now > st.last_tick_ms { now - st.last_tick_ms } else { frame_ms }
+        st.last_tick_ms = now
+        let current = self.step_ms(elapsed)
+        if !self.is_at_rest() {
+            st.timer = Some(clock.schedule(frame_ms, || {
+                self.tick_scheduled(clock, frame_ms, on_pose)
+            }))
+        }
+        let _ = self.drive_state.set(0, st)
+        on_pose(current)
+    }
+
+    @no_suspend
+    pub fn drive[C: UiClock](
+        self,
+        clock: C,
+        frame_interval_ms: u64,
+        on_pose: @no_suspend fn(CompositePose) -> void,
+    ) -> void {
+        let step = if frame_interval_ms > 0 { frame_interval_ms } else { 16 as u64 }
+        self.cancel_drive(clock)
+        if self.is_at_rest() {
+            on_pose(self.pose())
+            return
+        }
+        let mut st = self.drive_state.index_get(0)
+        st.last_tick_ms = clock.now_ms()
+        st.timer = Some(clock.schedule(step, || {
+            self.tick_scheduled(clock, step, on_pose)
+        }))
+        let _ = self.drive_state.set(0, st)
+    }
+
+    pub fn destroy[C: UiClock](self, clock: C) -> void {
+        self.cancel_drive(clock)
+        self.translate_x.destroy_unscheduled()
+        self.translate_y.destroy_unscheduled()
+        self.scale_x.destroy_unscheduled()
+        self.scale_y.destroy_unscheduled()
+        self.opacity.destroy_unscheduled()
+        self.drive_state.destroy()
+    }
+}
