@@ -209,6 +209,12 @@ WindowKind parse_window_kind(std::string_view s) noexcept {
 
 } // namespace
 
+std::string format_cdp_session_event(std::string_view method,
+                                     std::string_view session_id,
+                                     std::string_view params_json) {
+    return format_rpc_event(method, params_json, session_id);
+}
+
 std::string compute_websocket_accept_key(std::string_view sec_websocket_key) {
     static constexpr std::string_view kGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     std::string combined;
@@ -351,7 +357,7 @@ std::string encode_websocket_frame(uint8_t opcode,
 CdpRouter::CdpRouter(DevSession& session) : session_(session) {}
 
 std::string CdpRouter::http_json_version() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     const auto* proc = session_.active_process();
     if (!proc) {
         return "{\"error\":\"STALE_TARGET_OR_SESSION\"}";
@@ -367,7 +373,7 @@ std::string CdpRouter::http_json_version() const {
 }
 
 std::string CdpRouter::http_json_list() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     const auto* proc = session_.active_process();
     if (!proc) {
         return "[]";
@@ -391,7 +397,7 @@ std::string CdpRouter::http_json_list() const {
 }
 
 std::string CdpRouter::http_json_protocol() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     const auto* proc = session_.active_process();
     if (!proc) {
         return "{\"error\":\"STALE_TARGET_OR_SESSION\"}";
@@ -401,7 +407,7 @@ std::string CdpRouter::http_json_protocol() const {
 
 uint64_t CdpRouter::connect_browser_client(std::string_view requested_run_id,
                                            std::string* error_out) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     const auto* proc = session_.active_process();
     if (!proc || proc->state() != DevHostLifecycleState::Ready) {
         if (error_out) *error_out = "STALE_TARGET_OR_SESSION: no active process";
@@ -421,7 +427,7 @@ uint64_t CdpRouter::connect_page_client(std::string_view target_id,
                                         std::string_view role,
                                         std::string* out_session_id,
                                         std::string* error_out) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     auto* proc = session_.active_process();
     if (!proc || proc->state() != DevHostLifecycleState::Ready) {
         if (error_out) *error_out = "STALE_TARGET_OR_SESSION: no active process";
@@ -468,7 +474,7 @@ uint64_t CdpRouter::connect_page_client(std::string_view target_id,
 }
 
 std::vector<CdpOutboundEvent> CdpRouter::disconnect_client(uint64_t client_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::vector<CdpOutboundEvent> events;
     auto cit = clients_.find(client_id);
     if (cit == clients_.end()) {
@@ -488,6 +494,7 @@ std::vector<CdpOutboundEvent> CdpRouter::disconnect_client(uint64_t client_id) {
             }
             retired_sessions_.insert(sid);
             sessions_.erase(sit);
+            notify_session_detached_locked(sid, tid);
 
             // Notify discovering clients that target attachment state changed.
             if (proc) {
@@ -553,15 +560,24 @@ void CdpRouter::detach_sessions_for_target_locked(std::string_view target_id,
                 .json_payload = format_rpc_event("Target.detachedFromTarget", params),
             });
         }
+        const std::string stid = srec.target_id;
         retired_sessions_.insert(sid);
         sessions_.erase(sid);
+        notify_session_detached_locked(sid, stid);
+    }
+}
+
+void CdpRouter::notify_session_detached_locked(std::string_view cdp_session_id,
+                                               std::string_view target_id) {
+    for (const auto& fn : detach_listeners_) {
+        if (fn) fn(cdp_session_id, target_id);
     }
 }
 
 std::optional<WindowTarget> CdpRouter::open_window(std::string title,
                                                    WindowKind kind,
                                                    std::vector<CdpOutboundEvent>* out_events) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     auto* proc = session_.active_process();
     if (!proc) return std::nullopt;
     auto created = proc->open_window(std::move(title), kind);
@@ -582,7 +598,7 @@ std::optional<WindowTarget> CdpRouter::open_window(std::string title,
 
 bool CdpRouter::close_window(std::string_view target_id,
                              std::vector<CdpOutboundEvent>* out_events) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     auto* proc = session_.active_process();
     if (!proc) return false;
 
@@ -614,7 +630,7 @@ bool CdpRouter::close_window(std::string_view target_id,
 bool CdpRouter::restart_process(DevHostLaunchConfig new_config,
                                 std::vector<CdpOutboundEvent>* out_events,
                                 std::string* error_out) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::vector<CdpOutboundEvent> local_events;
     auto& events = out_events ? *out_events : local_events;
 
@@ -660,7 +676,7 @@ bool CdpRouter::restart_process(DevHostLaunchConfig new_config,
 }
 
 std::vector<CdpOutboundEvent> CdpRouter::shutdown_session() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::vector<CdpOutboundEvent> events;
     if (auto* proc = session_.active_process()) {
         for (const auto& w : proc->live_windows()) {
@@ -682,28 +698,33 @@ std::vector<CdpOutboundEvent> CdpRouter::shutdown_session() {
 }
 
 void CdpRouter::register_domain_handler(std::string domain_prefix, DomainHandler handler) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    domain_handlers_[std::move(domain_prefix)] = std::move(handler);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    domain_handlers_[std::move(domain_prefix)].push_back(std::move(handler));
+}
+
+void CdpRouter::register_session_detach_listener(SessionDetachListener listener) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (listener) detach_listeners_.push_back(std::move(listener));
 }
 
 size_t CdpRouter::connected_client_count() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     return clients_.size();
 }
 
 size_t CdpRouter::attached_session_count() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     return sessions_.size();
 }
 
 std::string CdpRouter::controller_session_for_target(std::string_view target_id) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     auto it = target_controllers_.find(std::string(target_id));
     return (it != target_controllers_.end()) ? it->second : std::string{};
 }
 
 CdpWireBatch CdpRouter::handle_message(uint64_t client_id, std::string_view raw_json) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     CdpWireBatch batch;
 
     auto cit = clients_.find(client_id);
@@ -920,6 +941,7 @@ CdpWireBatch CdpRouter::handle_message(uint64_t client_id, std::string_view raw_
         cit->second.owned_sessions.erase(target_sid);
         retired_sessions_.insert(target_sid);
         sessions_.erase(sit);
+        notify_session_detached_locked(target_sid, tid);
 
         const std::string ev_params = "{\"sessionId\":" + json_quote(target_sid) +
                                       ",\"targetId\":" + json_quote(tid) + "}";
@@ -1040,7 +1062,7 @@ CdpWireBatch CdpRouter::handle_message(uint64_t client_id, std::string_view raw_
     if (dot != std::string::npos) {
         const std::string domain = method.substr(0, dot);
         auto hit = domain_handlers_.find(domain);
-        if (hit != domain_handlers_.end() && hit->second) {
+        if (hit != domain_handlers_.end() && !hit->second.empty()) {
             if (!active_session) {
                 batch.reply = format_rpc_error(
                     id_raw, session_id, kCdpErrStaleTargetOrSession,
@@ -1057,15 +1079,21 @@ CdpWireBatch CdpRouter::handle_message(uint64_t client_id, std::string_view raw_
                 .method = method,
                 .params = params,
             };
-            const auto dres = hit->second(session_, ctx);
-            if (dres.handled) {
-                if (dres.ok) {
-                    batch.reply = format_rpc_result(id_raw, session_id, dres.result_json);
-                } else {
-                    batch.reply = format_rpc_error(id_raw, session_id, dres.error_code,
-                                                   dres.error_message);
+            for (auto it = hit->second.rbegin(); it != hit->second.rend(); ++it) {
+                if (!(*it)) continue;
+                auto dres = (*it)(session_, ctx);
+                if (dres.handled) {
+                    for (auto& ev : dres.events) {
+                        batch.events.push_back(std::move(ev));
+                    }
+                    if (dres.ok) {
+                        batch.reply = format_rpc_result(id_raw, session_id, dres.result_json);
+                    } else {
+                        batch.reply = format_rpc_error(id_raw, session_id, dres.error_code,
+                                                       dres.error_message);
+                    }
+                    return batch;
                 }
-                return batch;
             }
         }
     }

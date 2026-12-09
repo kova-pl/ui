@@ -389,6 +389,27 @@ def main() -> int:
             clients.append(ws_a_gen2)
             tlist2 = ws_a_gen2.call("Target.getTargets")["result"]["targetInfos"]
             assert len(tlist2) == 1 and tlist2[0]["targetId"] != main_a_tid
+            gen2_tid = tlist2[0]["targetId"]
+            sid_gen2 = ws_a_gen2.call(
+                "Target.attachToTarget", {"targetId": gen2_tid, "role": "controller"}
+            )["result"]["sessionId"]
+            dom_doc = ws_a_gen2.call("DOM.getDocument", {}, session_id=sid_gen2)
+            assert dom_doc["result"]["root"]["nodeName"] == "#document"
+            ws_a_gen2.call(
+                "Input.dispatchMouseEvent",
+                {"type": "mousePressed", "x": 50, "y": 44, "button": "left"},
+                session_id=sid_gen2,
+            )
+            ws_a_gen2.call(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseReleased", "x": 50, "y": 44, "button": "left"},
+                session_id=sid_gen2,
+            )
+            in_rec = ws_a_gen2.call("KovaDev.getLastInputReceipt", {}, session_id=sid_gen2)["result"]
+            assert in_rec["outcomes"]["action_delivered"] == "dispatched"
+            assert in_rec["outcomes"]["business_outcome"] == "not_checked"
+            _, snap2 = http_json(f"{url_a}/snapshot?target_id={gen2_tid}")
+            assert snap2["button_clicks"] == 1
 
             for c in clients:
                 try:
