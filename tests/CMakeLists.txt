@@ -153,6 +153,7 @@ set_tests_properties(kova_ui_host_gpui_tests PROPERTIES TIMEOUT 20)
 kova_ui_test(kova_ui_host_gtk4_tests test_ui_host_gtk4.cpp kova_ui_host_gtk4)
 kova_ui_test(kova_gtk4_dev_host_tests test_gtk4_dev_host.cpp kova_ui_host_gtk4 kova_dev kova_yyjson)
 kova_ui_test(kova_cdp_target_routing_tests test_cdp_target_routing.cpp kova_ui_host_gtk4 kova_dev kova_yyjson)
+kova_ui_test(kova_cdp_dom_ax_tests test_cdp_dom_ax.cpp kova_ui_host_gtk4 kova_dev kova_yyjson)
 add_test(NAME kova_ui_host_gtk4_virtual_accessibility
     COMMAND kova_ui_host_gtk4_tests --virtual-accessibility)
 if(KOVA_UI_ENABLE_GTK4 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")

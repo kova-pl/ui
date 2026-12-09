@@ -1,3 +1,4 @@
+#include "kova/dev/cdp_dom_ax.hpp"
 #include "kova/dev/cdp_router.hpp"
 #include "kova/dev/macos_dev_host.hpp"
 
@@ -346,6 +347,7 @@ int main(int argc, char** argv) {
     }
 
     kova::dev::CdpRouter router(session);
+    kova::dev::install_cdp_dom_ax_handlers(router);
 
     const std::string manifest = session.active_process()->manifest_json();
     if (!config.manifest_path.empty()) {

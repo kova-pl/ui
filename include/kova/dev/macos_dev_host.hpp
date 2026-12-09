@@ -148,6 +148,41 @@ struct HostDispatchResult {
     uint64_t frame_id = 0;
 };
 
+struct DevSourceProvenance {
+    bool resolved = false;
+    std::string relative_file;
+    uint32_t line = 0;
+    uint32_t column = 0;
+    std::string build_source_revision;
+    std::string build_identity;
+    std::string frozen_snippet;
+};
+
+struct DevSceneNodeSnapshot {
+    uint32_t slot_id = 0;
+    uint32_t node_generation = 1;
+    int64_t backend_node_id = 0;
+    int64_t parent_backend_node_id = 0;
+    std::vector<int64_t> child_backend_node_ids;
+    std::string primitive;
+    std::string role;
+    std::string name;
+    std::string value;
+    std::string template_id;
+    std::string instance_id;
+    std::string native_peer_id;
+    bool enabled = true;
+    bool focused = false;
+    bool clips_children = false;
+    float local_x = 0.0f;
+    float local_y = 0.0f;
+    float width = 0.0f;
+    float height = 0.0f;
+    float scroll_x = 0.0f;
+    float scroll_y = 0.0f;
+    DevSourceProvenance provenance;
+};
+
 struct MinimalDevAppSnapshot {
     uint64_t button_clicks = 0;
     std::string input_text;
@@ -179,6 +214,11 @@ public:
     [[nodiscard]] virtual size_t live_native_window_count() const noexcept = 0;
     [[nodiscard]] virtual MinimalDevAppSnapshot app_snapshot(
         std::string_view target_id) const = 0;
+    [[nodiscard]] virtual std::vector<DevSceneNodeSnapshot> inspect_scene_nodes(
+        std::string_view target_id) const {
+        (void)target_id;
+        return {};
+    }
 };
 
 // Portable headless adapter used on non-macOS hosts and lifecycle tests.
@@ -266,6 +306,8 @@ public:
 
     HostDispatchResult dispatch_message(const HostMessageEnvelope& envelope);
     [[nodiscard]] MinimalDevAppSnapshot app_snapshot(std::string_view target_id) const;
+    [[nodiscard]] std::vector<DevSceneNodeSnapshot> inspect_scene_nodes(
+        std::string_view target_id) const;
     [[nodiscard]] std::string manifest_json() const;
 
 private:

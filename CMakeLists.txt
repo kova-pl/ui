@@ -238,6 +238,7 @@ add_library(kova_dev STATIC
     src/dev/dev_daemon.cpp
     src/dev/dev_host_lifecycle.cpp
     src/dev/cdp_router.cpp
+    src/dev/cdp_dom_ax.cpp
 )
 target_link_libraries(kova_dev PUBLIC kova_view_backend kova_obs
     PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
