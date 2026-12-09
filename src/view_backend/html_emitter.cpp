@@ -3,7 +3,7 @@
 #include "kova/view_backend/grid_style.hpp"
 
 #include "kova/common/sha256.hpp"
-#include "kova/runtime/rt_types.h"
+#include "kova/runtime/sdk_types.h"
 #include "kova/ui/canvas.hpp"
 #include "kova/view_backend/kview_verifier.hpp"
 #include "kova/view_backend/wgsl.hpp"

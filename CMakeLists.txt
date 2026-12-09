@@ -77,36 +77,73 @@ target_include_directories(kova_obs PUBLIC include)
 target_link_libraries(kova_obs PRIVATE Threads::Threads)
 set_target_properties(kova_obs PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-# The CLI process runner and state migration use the upstream host runtime ABI.
-add_library(kova_ui_runtime STATIC
-    src/runtime/kova_rt.c
-    src/runtime/rt_bytes.c
-    src/runtime/rt_carrier.c
-    src/runtime/rt_core.c
-    src/runtime/rt_coro.c
-    src/runtime/rt_debug.c
-    src/runtime/rt_err_cold.c
-    src/runtime/rt_io.c
-    src/runtime/rt_mem_arena.c
-    src/runtime/rt_mem_legacy.c
-    src/runtime/rt_net_public.c
-    src/runtime/rt_os_crypto.c
-    src/runtime/rt_sched.c
-    src/runtime/rt_stack.c
-    src/runtime/rt_stackless.c
-    src/runtime/rt_sync.c
-    src/runtime/rt_types_core.c
-    src/runtime/rt_wasm_debug.c
-)
-target_include_directories(kova_ui_runtime PUBLIC include)
-target_link_libraries(kova_ui_runtime PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
-if(WIN32)
-    target_compile_definitions(kova_ui_runtime PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    target_link_libraries(kova_ui_runtime PRIVATE ws2_32)
-    if(MSVC)
-        target_compile_options(kova_ui_runtime PRIVATE /utf-8 /experimental:c11atomics)
-        target_compile_definitions(kova_ui_runtime PRIVATE _CRT_SECURE_NO_WARNINGS)
+# Resolve the upstream Kova runtime SDK (provided by kova-pl/setup-kova or KOVA_SDK_DIR).
+if(NOT DEFINED KOVA_SDK_DIR OR "${KOVA_SDK_DIR}" STREQUAL "")
+    if(NOT "$ENV{KOVA_SDK_DIR}" STREQUAL "")
+        set(KOVA_SDK_DIR "$ENV{KOVA_SDK_DIR}" CACHE PATH "Path to the external Kova SDK (from setup-kova)")
+    elseif(KOVA_UI_KOVA_BIN)
+        get_filename_component(_kova_bin_dir "${KOVA_UI_KOVA_BIN}" DIRECTORY)
+        get_filename_component(_kova_sdk_guess "${_kova_bin_dir}" DIRECTORY)
+        if(EXISTS "${_kova_sdk_guess}/lib")
+            set(KOVA_SDK_DIR "${_kova_sdk_guess}" CACHE PATH "Path to the external Kova SDK (from setup-kova)")
+        endif()
+    else()
+        find_program(_kova_probe_bin NAMES kova)
+        if(_kova_probe_bin)
+            get_filename_component(_kova_bin_dir "${_kova_probe_bin}" DIRECTORY)
+            get_filename_component(_kova_sdk_guess "${_kova_bin_dir}" DIRECTORY)
+            if(EXISTS "${_kova_sdk_guess}/lib")
+                set(KOVA_SDK_DIR "${_kova_sdk_guess}" CACHE PATH "Path to the external Kova SDK (from setup-kova)")
+            endif()
+        endif()
     endif()
+endif()
+if(NOT KOVA_SDK_DIR OR NOT EXISTS "${KOVA_SDK_DIR}/include")
+    message(FATAL_ERROR
+        "External Kova SDK not found. Install it via kova-pl/setup-kova and pass -DKOVA_SDK_DIR=<sdk-dir> (or set KOVA_SDK_DIR).")
+endif()
+get_filename_component(KOVA_SDK_DIR "${KOVA_SDK_DIR}" ABSOLUTE)
+
+find_library(KOVA_SDK_RUNTIME_LIB
+    NAMES kova_rt keel_rt
+    PATHS "${KOVA_SDK_DIR}/lib"
+    NO_DEFAULT_PATH)
+if(NOT KOVA_SDK_RUNTIME_LIB)
+    message(FATAL_ERROR
+        "Could not find libkova_rt.a or libkeel_rt.a under ${KOVA_SDK_DIR}/lib.")
+endif()
+find_library(KOVA_SDK_RUNTIME_CORE_LIB
+    NAMES kova_rt_core keel_rt_core
+    PATHS "${KOVA_SDK_DIR}/lib"
+    NO_DEFAULT_PATH)
+set(KOVA_SDK_RUNTIME_LIBS "${KOVA_SDK_RUNTIME_LIB}")
+if(KOVA_SDK_RUNTIME_CORE_LIB)
+    list(APPEND KOVA_SDK_RUNTIME_LIBS "${KOVA_SDK_RUNTIME_CORE_LIB}" "${KOVA_SDK_RUNTIME_LIB}")
+endif()
+
+if(EXISTS "${KOVA_SDK_DIR}/include/kova/runtime/rt_types.h")
+    set(KOVA_SDK_USE_KEEL_ABI 0)
+elseif(EXISTS "${KOVA_SDK_DIR}/include/keel/runtime/rt_types.h")
+    set(KOVA_SDK_USE_KEEL_ABI 1)
+else()
+    message(FATAL_ERROR
+        "Could not find runtime headers (kova/runtime/rt_types.h or keel/runtime/rt_types.h) under ${KOVA_SDK_DIR}/include.")
+endif()
+
+add_library(kova_sdk_headers INTERFACE)
+target_include_directories(kova_sdk_headers INTERFACE "${KOVA_SDK_DIR}/include")
+target_compile_definitions(kova_sdk_headers INTERFACE KOVA_SDK_USE_KEEL_ABI=${KOVA_SDK_USE_KEEL_ABI})
+
+# The CLI process runner and state migration link against the external setup-kova SDK runtime.
+add_library(kova_ui_runtime INTERFACE)
+target_include_directories(kova_ui_runtime INTERFACE include)
+target_link_libraries(kova_ui_runtime INTERFACE
+    kova_sdk_headers
+    ${KOVA_SDK_RUNTIME_LIBS}
+    Threads::Threads
+    ${CMAKE_DL_LIBS})
+if(WIN32)
+    target_link_libraries(kova_ui_runtime INTERFACE ws2_32)
 endif()
 
 # kova consumes this archive directly, so bundle the signature verifier in it.
@@ -116,6 +153,7 @@ add_library(kova_kview_rt STATIC
     src/runtime/rt_ed25519.c
 )
 target_include_directories(kova_kview_rt PUBLIC include)
+target_link_libraries(kova_kview_rt PUBLIC kova_sdk_headers)
 set_target_properties(kova_kview_rt PROPERTIES
     OUTPUT_NAME kova_kview_rt PREFIX lib SUFFIX .a POSITION_INDEPENDENT_CODE ON)
 if(UNIX)
@@ -178,6 +216,7 @@ add_library(kova_view_backend STATIC
     src/view_backend/kview_verifier.cpp
 )
 target_include_directories(kova_view_backend PUBLIC include)
+target_link_libraries(kova_view_backend PUBLIC kova_sdk_headers)
 target_compile_features(kova_view_backend PUBLIC cxx_std_20)
 set_target_properties(kova_view_backend PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
