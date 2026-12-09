@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -414,6 +415,40 @@ public:
                     win.sim->focus_input(win.button);
                 }
                 out_detail = "focused=" + std::string(payload);
+                return true;
+            }
+                        if (action == "scene.apply_fixture") {
+                std::istringstream iss{std::string(payload)};
+                std::string fx_id, route, clicks_s, scroll_s, popup_s, input_s;
+                std::getline(iss, fx_id);
+                std::getline(iss, route);
+                std::getline(iss, clicks_s);
+                std::getline(iss, scroll_s);
+                std::getline(iss, popup_s);
+                std::getline(iss, input_s);
+                try { win.snapshot.button_clicks = std::stoull(clicks_s); } catch (...) { win.snapshot.button_clicks = 0; }
+                try { win.snapshot.scroll_y = std::stof(scroll_s); } catch (...) { win.snapshot.scroll_y = 0.0f; }
+                win.snapshot.popup_open = (popup_s == "1");
+                win.snapshot.input_text = input_s;
+
+                for (auto& [_, m] : win.meta) {
+                    m.generation = win.next_node_gen++;
+                    m.enabled = true;
+                    m.focused = false;
+                }
+                win.meta[win.scroll].scroll_y = win.snapshot.scroll_y;
+                win.sim->set_subtree_inactive(win.button, false);
+                win.sim->set_text(win.button_label, "Clicks: " + std::to_string(win.snapshot.button_clicks));
+                win.sim->set_text(win.input, win.snapshot.input_text);
+                win.host->apply(win.sim->commit());
+                win.sim->scroll_node(win.scroll, 0.0f, win.snapshot.scroll_y);
+                win.host->apply(win.sim->last_batch());
+                if (win.snapshot.popup_open) {
+                    win.host->present_confirmation("Fixture Popup");
+                } else {
+                    win.host->dismiss_confirmation();
+                }
+                out_detail = "fixture=" + fx_id;
                 return true;
             }
             if (action == "accessibility.tree") {
