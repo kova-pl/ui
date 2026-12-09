@@ -176,10 +176,10 @@ NSPasteboardType transfer_type(std::string_view mime) {
     if (mime == "image/png") return NSPasteboardTypePNG;
     if (mime == "image/jpeg") return @"public.jpeg";
     if (mime == "image/webp") return @"org.webmproject.webp";
-    if (mime == ui::kTransferEnvelope) return @"org.keel.transfer-envelope.v1";
-    constexpr std::string_view prefix = "application/x-keel-";
+    if (mime == ui::kTransferEnvelope) return @"org.kova.transfer-envelope.v1";
+    constexpr std::string_view prefix = "application/x-kova-";
     constexpr char hex[] = "0123456789abcdef";
-    std::string uti = "org.keel.transfer.";
+    std::string uti = "org.kova.transfer.";
     for (unsigned char byte : mime.substr(prefix.size())) {
         uti.push_back(hex[byte >> 4]);
         uti.push_back(hex[byte & 15]);
@@ -195,7 +195,7 @@ std::string transfer_mime(NSPasteboardType type) {
     if ([type isEqualToString:@"public.jpeg"]) return "image/jpeg";
     if ([type isEqualToString:@"org.webmproject.webp"] || [type isEqualToString:@"public.webp"])
         return "image/webp";
-    constexpr std::string_view prefix = "org.keel.transfer.";
+    constexpr std::string_view prefix = "org.kova.transfer.";
     const auto* name = type.UTF8String;
     std::string_view encoded = name ? name : "";
     if (!encoded.starts_with(prefix)) return {};
@@ -206,7 +206,7 @@ std::string transfer_mime(NSPasteboardType type) {
         if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
         return -1;
     };
-    std::string mime = "application/x-keel-";
+    std::string mime = "application/x-kova-";
     for (size_t index = 0; index < encoded.size(); index += 2) {
         const int first = digit(encoded[index]), second = digit(encoded[index + 1]);
         if (first < 0 || second < 0) return {};

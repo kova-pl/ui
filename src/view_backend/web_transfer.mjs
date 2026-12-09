@@ -1,5 +1,5 @@
 // Browser TransferData is an array of Map<MIME, Uint8Array>, one map per item.
-const envelope = "application/x-keel-transfer-v1";
+const envelope = "application/x-kova-transfer-v1";
 const webEnvelope = "web " + envelope;
 const maxBytes = 64 * 1024 * 1024;
 const maxItems = 256;
@@ -14,7 +14,7 @@ export const DropPhase = Object.freeze({Hover: 0, Drop: 1, Leave: 2});
 
 function supported(mime) {
     return standard.has(mime) || (mime !== envelope && mime.length <= 127 &&
-        /^application\/x-keel-[a-z0-9_.-]+$/.test(mime));
+        /^application\/x-kova-[a-z0-9_.-]+$/.test(mime));
 }
 
 export function encodeTransfer(items) {

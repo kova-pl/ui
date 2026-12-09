@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-compiler="${1:-keelc}"
+compiler="${1:-${KOVA_BIN:-kova}}"
 runtime="${2:-}"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 staging="$(mktemp -d "${TMPDIR:-/tmp}/kova-store.XXXXXX")"
 trap 'rm -rf -- "$staging"' EXIT
 
-# Stage-1 keelc ships the Keel ABI. Link the Kova runtime for Store's native
+# Stage-1 kova links against the native UI runtime archive. Link the Kova runtime for Store's native
 # graph identity calls. A prebuilt libkova_ui_runtime.a can be passed as $2.
 if [[ -z "$runtime" ]]; then
     cmake -S "$repo_root" -B "$staging/build" -DBUILD_TESTING=OFF \
@@ -16,7 +16,7 @@ if [[ -z "$runtime" ]]; then
     runtime="$staging/lib/libkova_ui_runtime.a"
 fi
 
-# Stage-1 keelc resolves imported modules by their .keel filenames. Preserve
+# Stage-1 kova resolves imported modules by their .keel filenames. Preserve
 # the source bytes under that suffix in the temporary import tree.
 while IFS= read -r -d '' source; do
     relative="${source#"$repo_root"/}"

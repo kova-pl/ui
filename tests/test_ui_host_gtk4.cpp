@@ -1143,7 +1143,7 @@ void test_native_transfer() {
     check(bind_drop_target(host, scene) && bind_drop_target(host, {}));
     const TransferData expected{
         {{{"text/plain", {'t', 'x', 't'}}, {"text/html", {'<', 'b', '>'}},
-          {"application/x-keel-grid", {0, 1, 0}}}},
+          {"application/x-kova-grid", {0, 1, 0}}}},
         {{{"image/jpeg", {0xff, 0xd8, 0}}}},
     };
     check(set_drag_data(host, expected) && set_drag_data(host, {}));
@@ -1164,7 +1164,7 @@ void test_native_transfer() {
     check(transfer.write_clipboard(expected));
     check_read(expected);
 
-    // Advertise a zero-byte representation without the Keel envelope.
+    // Advertise a zero-byte representation without the Kova envelope.
     auto* bytes = g_bytes_new_static("", 0);
     auto* provider = gdk_content_provider_new_for_bytes("text/plain", bytes);
     g_bytes_unref(bytes);
