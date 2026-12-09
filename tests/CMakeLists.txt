@@ -65,6 +65,7 @@ endif()
 foreach(suite IN ITEMS dev_redbox_stream dev_fast_refresh dev_daemon)
     kova_ui_test(kova_${suite}_tests test_${suite}.cpp kova_dev Threads::Threads)
 endforeach()
+kova_ui_test(kova_macos_dev_host_lifecycle_tests test_macos_dev_host_lifecycle.cpp kova_dev kova_yyjson)
 set_tests_properties(kova_dev_daemon_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 
 kova_ui_test(kova_view_wire_tests test_view_wire.cpp kova_view_backend)
@@ -168,9 +169,11 @@ if(APPLE)
     target_compile_options(kova_ui_gpu_view_tests PRIVATE -fobjc-arc)
     target_link_libraries(kova_ui_gpu_view_tests PRIVATE kova_ui_host_macos)
     kova_ui_test(kova_ui_host_macos_tests test_ui_host_macos.mm kova_ui_host_macos)
+    kova_ui_test(kova_macos_dev_host_appkit_tests test_macos_dev_host_appkit.mm kova_ui_host_macos kova_dev kova_yyjson)
+    target_compile_options(kova_macos_dev_host_appkit_tests PRIVATE -fobjc-arc)
     add_test(NAME inspect-public-api-hosts COMMAND "${Python3_EXECUTABLE}"
         "${PROJECT_SOURCE_DIR}/scripts/inspect-public-api"
-        "$<TARGET_FILE:kova_ui_host_macos>" "$<TARGET_FILE:kova_ui>" "$<TARGET_FILE:kova_ui_host_macos_tests>")
+        "$<TARGET_FILE:kova_ui_host_macos>" "$<TARGET_FILE:kova_ui>" "$<TARGET_FILE:kova_ui_host_macos_tests>" "$<TARGET_FILE:kova_macos_dev_host_appkit_tests>")
     target_compile_options(kova_ui_host_macos_tests PRIVATE -fobjc-arc)
     target_compile_definitions(kova_ui_host_macos_tests PRIVATE
         KOVA_UI_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
@@ -304,6 +307,12 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/contracts/cdp-dev-session/verify.py")
     add_test(NAME kova_worktree_isolation_tests
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_worktree_isolation.py")
+    if(UNIX)
+        add_test(NAME kova_dev_host_e2e_tests
+            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_dev_host_e2e.py"
+                "$<TARGET_FILE:kova_ui_dev_host>")
+        set_tests_properties(kova_dev_host_e2e_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 30)
+    endif()
     add_test(NAME kova_app_infra_v1_tests
         COMMAND "${Python3_EXECUTABLE}" -m unittest
             "${PROJECT_SOURCE_DIR}/tests/app_infra/test_r1_display_list.py"
