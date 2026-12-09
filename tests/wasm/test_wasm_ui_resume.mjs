@@ -533,6 +533,7 @@ function emittedResumeFixture() {
     const cwd = fileURLToPath(new URL("../..", import.meta.url))
     execFileSync(process.env.CXX ?? "c++", [
       "-std=c++23", "-Iinclude",
+      ...(process.env.KOVA_SDK_DIR ? [`-I${process.env.KOVA_SDK_DIR}/include`] : []),
       "src/view_backend/grid_style.cpp", "src/view_backend/html_emitter.cpp",
       "src/view_backend/view_hir.cpp", "src/view_backend/wgsl.cpp",
       "tests/test_view_ssr_html.cpp", "-o", fixture,

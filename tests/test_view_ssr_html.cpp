@@ -2,7 +2,7 @@
 #include "kova/view_backend/html_emitter.hpp"
 
 #include "kova/common/sha256.hpp"
-#include "kova/runtime/rt_types.h"
+#include "kova/runtime/sdk_types.h"
 #include "kova/view_backend/kview_verifier.hpp"
 
 #include <algorithm>

@@ -26,6 +26,7 @@ set(KOVA_UI_SIM_CASE_RESULTS "${PROJECT_BINARY_DIR}/.kova-cache/sim-case-results
 set(KOVA_UI_SIM_EVIDENCE "${PROJECT_BINARY_DIR}/.kova-cache/ui-evidence.jsonl")
 
 kova_ui_test(kova_ui_layout_parity_tests test_layout_parity.cpp kova_ui)
+kova_ui_test(kova_ui_motion_tests test_ui_motion.cpp kova_ui)
 kova_ui_test(test_ui_host_android test_ui_host_android.cpp kova_ui_host_android)
 
 kova_ui_test(kova_ui_conformance_tests test_ui_conformance.cpp kova_ui_conformance)
@@ -250,7 +251,9 @@ set_tests_properties(kova_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PROJ
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_behaviors_base.kova")
     add_test(NAME kova_stage1_ui_text_input_client COMMAND "${KOVA_UI_KOVA_BIN}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_text_input_client.kova")
-    set_tests_properties(kova_stage1_ui_behaviors_base kova_stage1_ui_text_input_client PROPERTIES
+    add_test(NAME kova_stage1_ui_motion_spring COMMAND "${KOVA_UI_KOVA_BIN}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_motion_spring.kova")
+    set_tests_properties(kova_stage1_ui_behaviors_base kova_stage1_ui_text_input_client kova_stage1_ui_motion_spring PROPERTIES
         TIMEOUT 60 ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
     add_test(NAME kova_showcase_app COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/test_showcase.py" "$<TARGET_FILE:kova-ui>"
@@ -270,7 +273,7 @@ if(KOVA_NODE_EXECUTABLE)
     add_test(NAME kova_web_transfer COMMAND "${KOVA_NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_web_transfer.mjs")
     set_tests_properties(kova_wasm_ui_resume PROPERTIES
-        ENVIRONMENT "KOVA_SSR_TEST_BINARY=$<TARGET_FILE:kova_view_ssr_html_tests>")
+        ENVIRONMENT "KOVA_SSR_TEST_BINARY=$<TARGET_FILE:kova_view_ssr_html_tests>;KOVA_SDK_DIR=${KOVA_SDK_DIR}")
 endif()
 
 find_program(KOVA_LAYOUT_BROWSER NAMES chromium chromium-browser google-chrome "Google Chrome" chrome.exe

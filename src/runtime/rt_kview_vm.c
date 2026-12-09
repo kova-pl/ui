@@ -1,6 +1,6 @@
 #include "kova/runtime/rt_kview_vm.h"
 
-#include "kova/runtime/rt_types.h"
+#include "kova/runtime/sdk_types.h"
 
 #include <float.h>
 #include <math.h>

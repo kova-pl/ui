@@ -2,7 +2,7 @@
 
 #include "types.hpp"
 #include "kova/dev/dev_daemon.hpp"
-#include "kova/runtime/rt_types.h"
+#include "kova/runtime/sdk_types.h"
 #include "kova/view_backend/kview_verifier.hpp"
 
 #include <array>

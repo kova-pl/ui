@@ -2,7 +2,7 @@
 
 #include "kova/common/sha256.hpp"
 #include "kova/obs/agent_stream.hpp"
-#include "kova/runtime/rt_os_crypto.h"
+#include "kova/runtime/sdk_process.h"
 #include "kova/sema/json.hpp"
 
 #include <algorithm>
