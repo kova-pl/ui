@@ -519,6 +519,22 @@ bool HeadlessDevHostAdapter::dispatch_window_action(std::string_view target_id,
         out_detail = "popup=closed";
         return true;
     }
+    if (action == "scene.apply_fixture") {
+        std::istringstream iss{std::string(payload)};
+        std::string fx_id, route, clicks_s, scroll_s, popup_s, input_s;
+        std::getline(iss, fx_id);
+        std::getline(iss, route);
+        std::getline(iss, clicks_s);
+        std::getline(iss, scroll_s);
+        std::getline(iss, popup_s);
+        std::getline(iss, input_s);
+        try { app.button_clicks = std::stoull(clicks_s); } catch (...) { app.button_clicks = 0; }
+        try { app.scroll_y = std::stof(scroll_s); } catch (...) { app.scroll_y = 0.0f; }
+        app.popup_open = (popup_s == "1");
+        app.input_text = input_s;
+        out_detail = "fixture=" + fx_id;
+        return true;
+    }
     out_detail = "unknown_action";
     return false;
 }
@@ -748,6 +764,17 @@ bool DevHostProcess::unregister_window_callback(uint64_t callback_id) {
 
 size_t DevHostProcess::live_callback_count() const noexcept {
     return callbacks_.size();
+}
+
+void DevHostProcess::apply_in_place_code_epoch(std::string new_source_revision,
+                                               std::string new_build_identity,
+                                               std::string new_resource_path) {
+    if (!new_source_revision.empty()) config_.source_revision = std::move(new_source_revision);
+    if (!new_build_identity.empty()) config_.build_identity = std::move(new_build_identity);
+    if (!new_resource_path.empty()) config_.resource_path = std::move(new_resource_path);
+    code_epoch_ += 1;
+    state_revision_ += 1;
+    frame_id_ += 1;
 }
 
 HostDispatchResult DevHostProcess::dispatch_message(const HostMessageEnvelope& envelope) {

@@ -304,6 +304,9 @@ public:
     bool unregister_window_callback(uint64_t callback_id);
     [[nodiscard]] size_t live_callback_count() const noexcept;
 
+    void apply_in_place_code_epoch(std::string new_source_revision,
+                                   std::string new_build_identity,
+                                   std::string new_resource_path = {});
     HostDispatchResult dispatch_message(const HostMessageEnvelope& envelope);
     [[nodiscard]] MinimalDevAppSnapshot app_snapshot(std::string_view target_id) const;
     [[nodiscard]] std::vector<DevSceneNodeSnapshot> inspect_scene_nodes(
