@@ -117,11 +117,13 @@ def check_string_default_bytes(temp):
     source.write_text(r'''package defaults
 import x.ui
 
-@x.ui.state struct Inner {
+@x.ui.state
+struct Inner {
     label: String = "雪\0\t\r\n\"\\",
 }
 
-@x.ui.state struct Outer {
+@x.ui.state
+struct Outer {
     inner: Inner = Inner {},
 }
 ''', encoding="utf-8")

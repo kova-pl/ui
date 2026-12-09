@@ -134,6 +134,7 @@ public:
         const auto package = function.at("package").text();
         auto name = function.at("name").text();
         if ((package == "x.ui.gpu_view" || package == "std.ui.gpu_view") && name == "GpuView") return "Canvas";
+        if (package == "x.infra.ui_drawn" && name == "DrawSurface") return "Canvas";
         return package == "x.ui" ? name : std::string{};
     }
 

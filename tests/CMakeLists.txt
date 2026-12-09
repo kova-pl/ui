@@ -27,6 +27,7 @@ set(KOVA_UI_SIM_EVIDENCE "${PROJECT_BINARY_DIR}/.kova-cache/ui-evidence.jsonl")
 
 kova_ui_test(kova_ui_layout_parity_tests test_layout_parity.cpp kova_ui)
 kova_ui_test(kova_ui_motion_tests test_ui_motion.cpp kova_ui)
+kova_ui_test(kova_ui_host_c_abi_tests test_ui_host_c_abi.cpp kova_ui)
 kova_ui_test(test_ui_host_android test_ui_host_android.cpp kova_ui_host_android)
 
 kova_ui_test(kova_ui_conformance_tests test_ui_conformance.cpp kova_ui_conformance)
@@ -295,4 +296,19 @@ if(KOVA_LAYOUT_BROWSER)
             "$<TARGET_FILE:kova_ui_layout_parity_tests>" "${KOVA_LAYOUT_BROWSER}")
         set_tests_properties(kova_ui_layout_browser_parity PROPERTIES TIMEOUT 45)
     endif()
+endif()
+
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME kova_cdp_dev_session_contract_tests
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/contracts/cdp-dev-session/verify.py")
+    add_test(NAME kova_worktree_isolation_tests
+        COMMAND "${Python3_EXECUTABLE}" -m unittest "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_worktree_isolation.py")
+    add_test(NAME kova_app_infra_v1_tests
+        COMMAND "${Python3_EXECUTABLE}" -m unittest
+            "${PROJECT_SOURCE_DIR}/tests/app_infra/test_r1_display_list.py"
+            "${PROJECT_SOURCE_DIR}/tests/app_infra/test_u1_drawn_surface.py"
+            "${PROJECT_SOURCE_DIR}/tests/app_infra/test_u2_hybrid_chart_slice.py")
+    set_tests_properties(kova_cdp_dev_session_contract_tests kova_worktree_isolation_tests kova_app_infra_v1_tests
+        PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 30)
 endif()

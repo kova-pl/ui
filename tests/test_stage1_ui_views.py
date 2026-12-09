@@ -203,7 +203,8 @@ pub fn Text(props: TextProps) -> UiNode {
         )
         source.write_text(f"""import {alias}.ui
 
-@x.ui.view fn screen() -> UiNode {{
+@x.ui.view
+fn screen() -> UiNode {{
     return Text(TextProps {{ text: "call-site label" }})
 }}
 
@@ -231,7 +232,8 @@ def check_flex_boundaries(temp):
     source = temp / "flex_boundaries.kova"
     source.write_text("""import x.ui
 
-@x.ui.view fn centered_row() -> UiNode {
+@x.ui.view
+fn centered_row() -> UiNode {
     return Row(RowProps { style: Style { width: 160, height: 80, align: Align.Center }, children: [
         Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
         Container(ContainerProps { style: Style { flex: 1.0 }, children: [
@@ -241,20 +243,23 @@ def check_flex_boundaries(temp):
     ] })
 }
 
-@x.ui.view fn centered_column() -> UiNode {
+@x.ui.view
+fn centered_column() -> UiNode {
     return Column(ColumnProps { style: Style { width: 160, height: 80, align: Align.Center }, children: [
         Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
         Text(TextProps { text: Rx.const("fixed"), style: Style { flex: 1.0, width: 20 } }),
     ] })
 }
 
-@x.ui.view fn stretched_row() -> UiNode {
+@x.ui.view
+fn stretched_row() -> UiNode {
     return Row(RowProps { style: Style { width: 160, height: 80 }, children: [
         Text(TextProps { text: Rx.const("stretched"), style: Style { flex: 1.0 } }),
     ] })
 }
 
-@x.ui.view fn intrinsic_row() -> UiNode {
+@x.ui.view
+fn intrinsic_row() -> UiNode {
     return Row(RowProps { style: Style { width: 160 }, children: [
         Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
     ] })
@@ -276,7 +281,8 @@ def check_color_tokens(temp):
     source = temp / "colors.kova"
     source.write_text("""import x.ui
 
-@x.ui.view fn colors() -> UiNode {
+@x.ui.view
+fn colors() -> UiNode {
     return Column(ColumnProps { children: [
         Text(TextProps { text: Rx.const("default") }),
         Text(TextProps {
@@ -304,7 +310,8 @@ def check_call_spans(temp):
     source = temp / "spans.kova"
     source.write_text("""import x.ui
 
-@x.ui.view fn spans() -> UiNode {
+@x.ui.view
+fn spans() -> UiNode {
     return Column(ColumnProps { children: [
         Text(TextProps { text: Rx.const("same") }),
         Text(TextProps { text: Rx.const("same") }),
@@ -391,7 +398,8 @@ def check_child_contract(temp):
     child = temp / "child.kova"
     child_source = """package child
 import x.ui
-pub @x.ui.view fn title() -> UiNode {
+@x.ui.view
+pub fn title() -> UiNode {
     return Text(TextProps { text: Rx.const("first") })
 }
 """
@@ -400,7 +408,8 @@ pub @x.ui.view fn title() -> UiNode {
     parent.write_text("""package parent
 import child
 import x.ui
-@x.ui.view fn page() -> UiNode {
+@x.ui.view
+fn page() -> UiNode {
     return Column(ColumnProps { children: [title()] })
 }
 """)
@@ -439,7 +448,8 @@ def check_bare_view_refresh(temp):
     source = project / "main.kova"
     before = """import x.ui.{view, Text, TextProps, UiNode, Rx}
 
-@view fn page() -> UiNode {
+@view
+fn page() -> UiNode {
     return Text(TextProps { text: Rx.const("bare view before") })
 }
 """
@@ -489,11 +499,13 @@ def check_independent_preview_state(temp):
     entry = project / "main.kova"
     entry.write_text("""import x.ui
 
-@x.ui.state struct Independent {
+@x.ui.state
+struct Independent {
     unsupported: u8,
 }
 
-@x.ui.view fn page() -> UiNode {
+@x.ui.view
+fn page() -> UiNode {
     return Text(TextProps { text: Rx.const("preview") })
 }
 """)
@@ -519,7 +531,8 @@ struct State {
     caption: String = "Field initial value & static storage",
 }
 
-@x.ui.view fn reactive(state: ref State) -> UiNode {
+@x.ui.view
+fn reactive(state: ref State) -> UiNode {
     return Column(ColumnProps { children: [
         Text(TextProps { text: Rx[String].from_signal(state.label, "Signal initial value & text") }),
         When(WhenProps {
@@ -562,7 +575,8 @@ def check_each(temp):
     source = temp / "items.kova"
     source.write_text("""package items
 import x.ui
-@x.ui.view fn rows() -> UiNode {
+@x.ui.view
+fn rows() -> UiNode {
     let items = ListItems[i64].from_array[2]([1, 2])
     return Each(EachProps[i64, i64] {
         items: Rx.const(items),
@@ -582,7 +596,8 @@ import x.ui
 def check_image(temp):
     source = temp / "image.kova"
     source.write_text("""import x.ui
-@x.ui.view fn image() -> UiNode {
+@x.ui.view
+fn image() -> UiNode {
     return Image(ImageProps { src: Rx.const("image.png"), alt: "An image" })
 }
 """)
@@ -596,7 +611,8 @@ def check_first_frame_constants(temp):
     source = temp / "first_frame.kova"
     source.write_text("""import x.ui
 
-@x.ui.view fn first_frame() -> UiNode {
+@x.ui.view
+fn first_frame() -> UiNode {
     return View(ViewProps {
         style: Style { display: Display.Grid, width: 40 * 4, grid_template_columns: "40px auto 1fr" },
         children: [Text(TextProps {

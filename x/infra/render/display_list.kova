@@ -1,0 +1,231 @@
+//! Backend-neutral bounded DisplayList, PaintCtx, and RenderSurface contract (KOV-935).
+//! UI components emit pure, non-blocking DisplayOps without calling WebGPU directly.
+
+package x.infra.render
+
+import std.collections.{Vec}
+
+pub const MAX_DISPLAY_OPS: u32 = 65536
+pub const MAX_CLIP_DEPTH: u32 = 64
+pub const MAX_TRANSFORM_DEPTH: u32 = 64
+
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+// Premultiplied RGBA invariant: r <= a && g <= a && b <= a, all in [0.0, 1.0].
+pub struct PremulColor {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+pub struct Transform2D {
+    pub m00: f32 = 1.0,
+    pub m01: f32 = 0.0,
+    pub m10: f32 = 0.0,
+    pub m11: f32 = 1.0,
+    pub tx: f32 = 0.0,
+    pub ty: f32 = 0.0,
+}
+
+pub struct BorderSpec {
+    pub width: f32,
+    pub color: PremulColor,
+    pub radius: f32 = 0.0,
+}
+
+pub enum DisplayOp {
+    FillRect { rect: RectF, color: PremulColor },
+    FillRoundedRect { rect: RectF, radius: f32, color: PremulColor },
+    StrokeBorder { rect: RectF, border: BorderSpec },
+    DrawImage { image_id: u64, src: RectF, dst: RectF },
+    DrawGlyphRun { run_id: u64, x: f32, y: f32, color: PremulColor },
+    PushClip { rect: RectF },
+    PopClip,
+    PushTransform { xf: Transform2D },
+    PopTransform,
+}
+
+pub struct DamageRegion {
+    pub bounds: RectF,
+    pub full_damage: bool = false,
+}
+
+pub struct DisplayList {
+    pub local_bounds: RectF,
+    pub z_order: i32 = 0,
+    pub damage: DamageRegion,
+    pub ops: Vec[DisplayOp],
+    pub clip_depth: u32 = 0,
+    pub transform_depth: u32 = 0,
+}
+
+impl DisplayList {
+    pub fn destroy(self) -> void {
+        self.ops.destroy()
+    }
+}
+
+pub enum DisplayListError {
+    OpCapacityExceeded,
+    InvalidPremulColor,
+    InvalidBounds,
+    ClipStackUnderflow,
+    ClipStackOverflow,
+    TransformStackUnderflow,
+    TransformStackOverflow,
+    UnbalancedStacksAtFinish,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn validate_premul_color(c: PremulColor) -> Result[void, DisplayListError] {
+    if c.a < 0.0 || c.a > 1.0 || c.r < 0.0 || c.g < 0.0 || c.b < 0.0 {
+        return Err(DisplayListError.InvalidPremulColor)
+    }
+    if c.r > c.a || c.g > c.a || c.b > c.a {
+        return Err(DisplayListError.InvalidPremulColor)
+    }
+    return Ok(void)
+}
+
+pub struct RenderSurfaceSpec {
+    pub surface_id: u64,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub scale_factor: f32 = 1.0,
+    pub premultiplied_alpha: bool = true,
+}
+
+pub struct PaintCtx {
+    local_bounds: RectF,
+    z_order: i32 = 0,
+    ops: Vec[DisplayOp],
+    clip_depth: u32 = 0,
+    transform_depth: u32 = 0,
+}
+
+impl PaintCtx {
+    pub fn create(bounds: RectF, z_order: i32) -> Result[PaintCtx, DisplayListError] {
+        if bounds.w < 0.0 || bounds.h < 0.0 {
+            return Err(DisplayListError.InvalidBounds)
+        }
+        return Ok(PaintCtx {
+            local_bounds: bounds,
+            z_order: z_order,
+            ops: Vec[DisplayOp].new(),
+            clip_depth: 0,
+            transform_depth: 0,
+        })
+    }
+
+    pub fn destroy(self) -> void {
+        self.ops.destroy()
+    }
+
+    fn push_op(mut self, op: DisplayOp) -> Result[PaintCtx, DisplayListError] {
+        if (self.ops.len() as u32) >= MAX_DISPLAY_OPS {
+            self.ops.destroy()
+            return Err(DisplayListError.OpCapacityExceeded)
+        }
+        self.ops.push(op)
+        return Ok(self)
+    }
+
+    pub fn fill_rect(mut self, rect: RectF, color: PremulColor) -> Result[PaintCtx, DisplayListError] {
+        validate_premul_color(color) catch err {
+            self.ops.destroy()
+            return Err(err)
+        }
+        if rect.w < 0.0 || rect.h < 0.0 {
+            self.ops.destroy()
+            return Err(DisplayListError.InvalidBounds)
+        }
+        return self.push_op(DisplayOp.FillRect { rect: rect, color: color })
+    }
+
+    pub fn fill_rounded_rect(mut self, rect: RectF, radius: f32, color: PremulColor) -> Result[PaintCtx, DisplayListError] {
+        validate_premul_color(color) catch err {
+            self.ops.destroy()
+            return Err(err)
+        }
+        if rect.w < 0.0 || rect.h < 0.0 || radius < 0.0 {
+            self.ops.destroy()
+            return Err(DisplayListError.InvalidBounds)
+        }
+        return self.push_op(DisplayOp.FillRoundedRect { rect: rect, radius: radius, color: color })
+    }
+
+    pub fn stroke_border(mut self, rect: RectF, border: BorderSpec) -> Result[PaintCtx, DisplayListError] {
+        validate_premul_color(border.color) catch err {
+            self.ops.destroy()
+            return Err(err)
+        }
+        if rect.w < 0.0 || rect.h < 0.0 || border.width < 0.0 {
+            self.ops.destroy()
+            return Err(DisplayListError.InvalidBounds)
+        }
+        return self.push_op(DisplayOp.StrokeBorder { rect: rect, border: border })
+    }
+
+    pub fn push_clip(mut self, clip: RectF) -> Result[PaintCtx, DisplayListError] {
+        if clip.w < 0.0 || clip.h < 0.0 {
+            self.ops.destroy()
+            return Err(DisplayListError.InvalidBounds)
+        }
+        if self.clip_depth >= MAX_CLIP_DEPTH {
+            self.ops.destroy()
+            return Err(DisplayListError.ClipStackOverflow)
+        }
+        self.clip_depth = self.clip_depth + 1
+        return self.push_op(DisplayOp.PushClip { rect: clip })
+    }
+
+    pub fn pop_clip(mut self) -> Result[PaintCtx, DisplayListError] {
+        if self.clip_depth == 0 {
+            self.ops.destroy()
+            return Err(DisplayListError.ClipStackUnderflow)
+        }
+        self.clip_depth = self.clip_depth - 1
+        return self.push_op(DisplayOp.PopClip)
+    }
+
+    pub fn push_transform(mut self, xf: Transform2D) -> Result[PaintCtx, DisplayListError] {
+        if self.transform_depth >= MAX_TRANSFORM_DEPTH {
+            self.ops.destroy()
+            return Err(DisplayListError.TransformStackOverflow)
+        }
+        self.transform_depth = self.transform_depth + 1
+        return self.push_op(DisplayOp.PushTransform { xf: xf })
+    }
+
+    pub fn pop_transform(mut self) -> Result[PaintCtx, DisplayListError] {
+        if self.transform_depth == 0 {
+            self.ops.destroy()
+            return Err(DisplayListError.TransformStackUnderflow)
+        }
+        self.transform_depth = self.transform_depth - 1
+        return self.push_op(DisplayOp.PopTransform)
+    }
+
+    pub fn finish(self) -> Result[DisplayList, DisplayListError] {
+        if self.clip_depth != 0 || self.transform_depth != 0 {
+            self.ops.destroy()
+            return Err(DisplayListError.UnbalancedStacksAtFinish)
+        }
+        return Ok(DisplayList {
+            local_bounds: self.local_bounds,
+            z_order: self.z_order,
+            damage: DamageRegion { bounds: self.local_bounds, full_damage: true },
+            ops: self.ops,
+            clip_depth: 0,
+            transform_depth: 0,
+        })
+    }
+}
