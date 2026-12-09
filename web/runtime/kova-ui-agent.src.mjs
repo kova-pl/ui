@@ -1,4 +1,4 @@
-// npx --yes terser@5.51.4 std/wasm/loader/kova-ui-agent.src.mjs --module -c passes=3 -m -o std/wasm/loader/kova-ui-agent.mjs
+// npx --yes terser@5.51.4 web/runtime/kova-ui-agent.src.mjs --module -c passes=3 -m -o web/runtime/kova-ui-agent.mjs
 
 import {
   WEB_MCP_DESCRIPTIONS as descriptions,

@@ -191,7 +191,7 @@ SsrRenderResult render_web_view(WebViews& views, WebView& view, std::set<uint64_
 }
 
 fs::path loader_path(std::string_view name) {
-    const auto relative = fs::path("std/wasm/loader") / name;
+    const auto relative = fs::path("web/runtime") / name;
     const auto installed = executable_directory("kova-ui").parent_path() / relative;
     if (fs::is_regular_file(installed)) return installed;
     return fs::path(KOVA_UI_SOURCE_ROOT) / relative;

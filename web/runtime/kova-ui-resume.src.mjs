@@ -1,5 +1,5 @@
 // Regenerate the browser module from the repository root with:
-// npx --yes terser@5.51.4 std/wasm/loader/kova-ui-resume.src.mjs --module -c passes=3 -m -o std/wasm/loader/kova-ui-resume.mjs
+// npx --yes terser@5.51.4 web/runtime/kova-ui-resume.src.mjs --module -c passes=3 -m -o web/runtime/kova-ui-resume.mjs
 
 export const DIRTY_COMPOSITE = 0, DIRTY_PAINT = 1, DIRTY_LAYOUT = 2, DIRTY_TREE = 3
 export const OP_SET_COMPOSITE = 0, OP_SET_PAINT = 1, OP_SET_TEXT = 2, OP_SET_ATTR = 3

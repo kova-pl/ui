@@ -7,7 +7,6 @@ This file documents third-party components and data included in or optionally us
 SPDX-License-Identifier: Unicode-3.0
 
 - `src/ui/layout_pipeline.cpp` contains Unicode 15.1.0 UCD data (`Copyright © 1991-2023 Unicode, Inc.`).
-- `text/editing-model/editing_model/unicode16.py` contains Unicode 16.0.0 UCD data (`Copyright © 1991-2026 Unicode, Inc.`).
 
 The complete Unicode License V3 follows:
 

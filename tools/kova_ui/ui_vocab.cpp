@@ -25,7 +25,7 @@ Input(InputProps {value, placeholder, style, role, platform bags, on_click, on_i
 Canvas(CanvasProps {style, role, platform bags, on_click}).
 ShaderView(wgsl, ShaderProps {style, uniforms, children}); WGSL shade(uv: vec2f) -> vec4f reads
 kova.size, kova.time, kova.scale.
-GpuView(CanvasProps) from std.ui.gpu_view. Bind a renderer to the mounted surface.
+GpuView(CanvasProps) from x.ui.gpu_view. Bind a renderer to the mounted surface.
 Overlay(OverlayProps {style, role, platform bags, on_click, children}).
 When(WhenProps {cond, then_view, else_view}).
 Each(EachProps {items, key, render}).

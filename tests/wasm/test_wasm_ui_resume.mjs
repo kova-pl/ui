@@ -12,7 +12,7 @@ import {
   OP_SET_ATTR, OP_SET_COMPOSITE, OP_SET_PAINT, OP_SET_TEXT, OP_SET_TEXT_SPANS,
   applyMountBatch, attachWebGpuCanvas, createAgent, createHtmlHatches, dispose, registerWebMcpTools, createKovaRoot,
   loadVirtualAccessibility,
-} from "../../std/wasm/loader/kova-ui-resume.mjs"
+} from "../../web/runtime/kova-ui-resume.mjs"
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 const settle = async () => {
@@ -1555,7 +1555,7 @@ test("rich-text span patches slice UTF-8 byte ranges, preserve anchors, and fail
 
 test("gzip byte budgets for the resume module and on-demand agent", () => {
   for (const [name, budget] of [["kova-ui-resume", 5500], ["kova-ui-agent", 1800]]) {
-    const source = readFileSync(new URL(`../../std/wasm/loader/${name}.mjs`, import.meta.url))
+    const source = readFileSync(new URL(`../../web/runtime/${name}.mjs`, import.meta.url))
     const compressed = gzipSync(source)
     console.log(`${name}: ${source.length} bytes raw, ${compressed.length} bytes gzip`)
     assert.ok(compressed.length <= budget, `${name} gzip is ${compressed.length} bytes (limit ${budget})`)

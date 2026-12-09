@@ -179,8 +179,8 @@ struct DevPreviewOptions {
     // Defaults to the lowest cached view ID. Set this for a specific entry view.
     std::optional<uint64_t> root_view_id;
     // Resolve this from the toolchain's std directory when running outside the repo.
-    std::filesystem::path resume_module = "std/wasm/loader/kova-ui-resume.mjs";
-    std::filesystem::path shader_module = "std/wasm/loader/kova-ui-shader.mjs";
+    std::filesystem::path resume_module = "web/runtime/kova-ui-resume.mjs";
+    std::filesystem::path shader_module = "web/runtime/kova-ui-shader.mjs";
 };
 
 class DevPreviewServer {

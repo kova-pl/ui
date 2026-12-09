@@ -200,15 +200,15 @@ std::optional<std::vector<int64_t>> legacy_ui_sources(const fs::path& output,
         for (const auto& source : document.at("sources").items()) {
             const auto id = source.at("id").number<int64_t>();
             const auto package = source.at("package").text();
-            if (!id || (package != "x.ui" && package != "std.ui.gpu_view") ||
+            if (!id || (package != "x.ui" && package != "x.ui.gpu_view") ||
                 source.at("from_dependency").flag() ||
                 std::holds_alternative<bool>(source.at("from_bundled").value)) continue;
             std::error_code error;
             const auto path = fs::canonical(directory / source.at("path").text(), error);
             if (error) continue;
             for (const auto& root : roots) {
-                const bool gpu_view = package == "std.ui.gpu_view";
-                const auto library = fs::canonical(root / (gpu_view ? "std/ui/gpu_view.kova" : "x/ui"), error);
+                const bool gpu_view = package == "x.ui.gpu_view";
+                const auto library = fs::canonical(root / (gpu_view ? "x/ui/gpu_view.kova" : "x/ui"), error);
                 if (error) continue;
                 const auto relative = path.lexically_relative(library);
                 if (gpu_view ? path != library : relative.empty() || *relative.begin() == "..") continue;
@@ -545,7 +545,7 @@ std::vector<int64_t> KovaClient::trusted_ui_sources(const fs::path& entry, const
         std::error_code error;
         const auto library = fs::canonical(root / "x/ui", error);
         if (!error) libraries.push_back({library, false});
-        const auto gpu_view = fs::canonical(root / "std/ui/gpu_view.kova", error);
+        const auto gpu_view = fs::canonical(root / "x/ui/gpu_view.kova", error);
         if (!error) libraries.push_back({gpu_view, true});
     }
 
@@ -555,13 +555,13 @@ std::vector<int64_t> KovaClient::trusted_ui_sources(const fs::path& entry, const
     for (const auto& source : document.at("sources").items()) {
         const auto id = source.at("id").number<int64_t>();
         const auto package = source.at("package").text();
-        if (!id || (package != "x.ui" && package != "std.ui.gpu_view") ||
+        if (!id || (package != "x.ui" && package != "x.ui.gpu_view") ||
             source.at("from_dependency").flag()) continue;
         std::error_code error;
         const auto path = fs::canonical(directory / source.at("path").text(), error);
         if (error) continue;
         for (const auto& library : libraries) {
-            if (package == "std.ui.gpu_view") {
+            if (package == "x.ui.gpu_view") {
                 if (!library.file || path != library.path) continue;
             } else {
                 if (library.file) continue;

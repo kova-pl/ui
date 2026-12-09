@@ -330,12 +330,11 @@ add_subdirectory(conformance/runner)
 add_subdirectory(tools/kova_ui)
 add_subdirectory(benchmarks)
 
-install(FILES std/wasm/loader/kova-ui-resume.mjs std/wasm/loader/kova-ui-resume.src.mjs
-    std/wasm/loader/kova-ui-agent.mjs std/wasm/loader/kova-ui-agent.src.mjs
-    std/wasm/loader/kova-ui-shader.mjs std/wasm/loader/kova-ui-a11y.mjs
-    std/wasm/loader/kova-ui-hatch.c
-    DESTINATION std/wasm/loader)
-install(FILES std/ui/gpu_view.kova DESTINATION std/ui)
+install(FILES web/runtime/kova-ui-resume.mjs web/runtime/kova-ui-resume.src.mjs
+    web/runtime/kova-ui-agent.mjs web/runtime/kova-ui-agent.src.mjs
+    web/runtime/kova-ui-shader.mjs web/runtime/kova-ui-a11y.mjs
+    web/runtime/kova-ui-hatch.c
+    DESTINATION web/runtime)
 install(DIRECTORY x/ui DESTINATION x)
 
 if(BUILD_TESTING)

@@ -133,7 +133,7 @@ public:
         if (!source || !bundled_sources_.contains(*source)) return {};
         const auto package = function.at("package").text();
         auto name = function.at("name").text();
-        if (package == "std.ui.gpu_view" && name == "GpuView") return "Canvas";
+        if ((package == "x.ui.gpu_view" || package == "std.ui.gpu_view") && name == "GpuView") return "Canvas";
         return package == "x.ui" ? name : std::string{};
     }
 
