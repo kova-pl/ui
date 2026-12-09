@@ -8,7 +8,7 @@ const fromText = text => new TextEncoder().encode(text);
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const items = [
     new Map([
-        ["application/x-keel-grid", Uint8Array.of(0, 12, 0, 255)],
+        ["application/x-kova-grid", Uint8Array.of(0, 12, 0, 255)],
         ["text/plain", fromText("Grüße")],
         ["text/html", fromText("<p>Grüße</p>")],
         ["text/tab-separated-values", fromText("a\tb")],
@@ -25,7 +25,7 @@ assert.deepEqual(decodeTransfer(wire), items);
 assert.throws(() => decodeTransfer(wire.slice(0, -1)));
 assert.throws(() => encodeTransfer([new Map([["application/unknown", new Uint8Array()]])]));
 
-const webEnvelope = "web application/x-keel-transfer-v1";
+const webEnvelope = "web application/x-kova-transfer-v1";
 class ClipboardItem {
     constructor(values) {
         this.values = values;

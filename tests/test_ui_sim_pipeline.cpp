@@ -1896,7 +1896,7 @@ void test_transfer_service() {
     (void)sim.commit();
     const TransferData data{
         {{{"text/plain", {'h', 'i'}}, {"text/html", {'<', 'b', '>'}},
-          {"text/tab-separated-values", {'a', '\t', 'b'}}, {"application/x-keel-grid", {0, 12, 0}}}},
+          {"text/tab-separated-values", {'a', '\t', 'b'}}, {"application/x-kova-grid", {0, 12, 0}}}},
         {{{"image/png", {0x89, 0x50, 0, 0xff}}, {"image/webp", {0, 0xab}}, {"image/jpeg", {0xff, 0xd8}}}},
     };
     auto wire = encode_transfer(data);

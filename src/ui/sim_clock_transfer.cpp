@@ -67,7 +67,7 @@ bool transfer_mime_supported(std::string_view mime) noexcept {
     constexpr std::string_view types[] = {"text/html", "text/plain", "text/tab-separated-values",
         "image/png", "image/webp", "image/jpeg"};
     if (std::ranges::find(types, mime) != std::end(types)) return true;
-    constexpr std::string_view prefix = "application/x-keel-";
+    constexpr std::string_view prefix = "application/x-kova-";
     if (mime == kTransferEnvelope || mime.size() <= prefix.size() || mime.size() > 127 ||
         !mime.starts_with(prefix)) return false;
     return std::ranges::all_of(mime.substr(prefix.size()), [](char ch) {

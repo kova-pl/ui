@@ -560,7 +560,7 @@ void test_native_transfer() {
     const auto transfer = host_transfer(host, (__bridge void*)board);
     const TransferData expected{
         {{{"text/plain", {'a', 'b'}}, {"text/html", {'<', 'p', '>'}},
-          {"application/x-keel-cells", {0, 2, 0}}}},
+          {"application/x-kova-cells", {0, 2, 0}}}},
         {{{"image/webp", {'R', 'I', 'F', 'F', 0}}, {"image/png", {0x89, 0x50, 0}}}},
     };
     check(transfer.write_clipboard(expected));

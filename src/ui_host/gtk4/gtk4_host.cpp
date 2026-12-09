@@ -860,7 +860,7 @@ struct GtkRichInput {
         auto* cursor = gdk_cursor_new_from_name(name, nullptr);
         if (!cursor) return;
         // GTK's text widgets can provide their own cursor. Preserve it while
-        // a Keel cursor is installed on the widget under the pointer.
+        // a Kova cursor is installed on the widget under the pointer.
         root_cursor = widget == root;
         if (!root_cursor) cursor_widget = GTK_WIDGET(g_object_ref(widget));
         old_cursor = gtk_widget_get_cursor(widget);

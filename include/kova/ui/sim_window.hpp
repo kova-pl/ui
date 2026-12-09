@@ -62,7 +62,7 @@ struct Transfer {
     std::function<void(TransferRead)> read_clipboard;
 };
 
-inline constexpr std::string_view kTransferEnvelope = "application/x-keel-transfer-v1";
+inline constexpr std::string_view kTransferEnvelope = "application/x-kova-transfer-v1";
 inline constexpr size_t kMaxTransferBytes = 64 * 1024 * 1024;
 [[nodiscard]] bool transfer_mime_supported(std::string_view mime) noexcept;
 [[nodiscard]] std::optional<TransferBytes> encode_transfer(const TransferData& data);

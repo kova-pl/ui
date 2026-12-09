@@ -318,7 +318,7 @@ inline ClipboardOffer clipboard_offer(IDataObject& object) {
             char name[128];
             const int count = GetClipboardFormatNameA(format.cfFormat, name, sizeof(name));
             const std::string_view mime(name, count > 0 ? count : 0);
-            if (mime.starts_with("application/x-keel-") && ui::transfer_mime_supported(mime) && offer.size() < 64)
+            if (mime.starts_with("application/x-kova-") && ui::transfer_mime_supported(mime) && offer.size() < 64)
                 offer[std::string(mime)].push_back(format.cfFormat);
         }
     }
