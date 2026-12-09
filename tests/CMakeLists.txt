@@ -270,11 +270,10 @@ if(KOVA_NODE_EXECUTABLE)
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_shader.mjs")
     add_test(NAME kova_wasm_ui_resume COMMAND "${KOVA_NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_wasm_ui_resume.mjs")
-    set_tests_properties(kova_wasm_ui_resume PROPERTIES ENVIRONMENT "KOVA_SDK_DIR=${KOVA_SDK_DIR}")
     add_test(NAME kova_web_transfer COMMAND "${KOVA_NODE_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_web_transfer.mjs")
     set_tests_properties(kova_wasm_ui_resume PROPERTIES
-        ENVIRONMENT "KOVA_SSR_TEST_BINARY=$<TARGET_FILE:kova_view_ssr_html_tests>")
+        ENVIRONMENT "KOVA_SSR_TEST_BINARY=$<TARGET_FILE:kova_view_ssr_html_tests>;KOVA_SDK_DIR=${KOVA_SDK_DIR}")
 endif()
 
 find_program(KOVA_LAYOUT_BROWSER NAMES chromium chromium-browser google-chrome "Google Chrome" chrome.exe

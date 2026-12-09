@@ -134,7 +134,7 @@ public:
     bool unbind(NodeId node) noexcept;
     void prune_removed(const LayoutPipeline& pipeline) noexcept;
 
-    // Steps active tracks and flushes changed KovarMountComposite records into
+    // Steps active tracks and flushes changed KovaMountComposite records into
     // pipeline. Returns the number of nodes updated in this tick.
     size_t tick(LayoutPipeline& pipeline, double dt_seconds);
 

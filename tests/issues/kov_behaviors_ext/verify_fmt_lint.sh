@@ -19,7 +19,7 @@ fi
 CLEANUP_DIR=""
 trap '[[ -n "$CLEANUP_DIR" ]] && rm -rf "$CLEANUP_DIR"' EXIT
 
-if [[ -z "${KOVAR_BIN:-}" ]]; then
+if [[ -z "${KOVA_BIN:-}" ]]; then
   CLEANUP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kov-behaviors-mock.XXXXXX")"
   MOCK_KOVA="$CLEANUP_DIR/mock-kova"
   cat >"$MOCK_KOVA" <<'EOF'
@@ -38,7 +38,7 @@ if cmd == "lint":
 sys.exit(2)
 EOF
   chmod +x "$MOCK_KOVA"
-  export KOVAR_BIN="$MOCK_KOVA"
+  export KOVA_BIN="$MOCK_KOVA"
   REAL_COMPILER=0
 else
   REAL_COMPILER=1
@@ -51,7 +51,7 @@ for file in "${TARGETS[@]}"; do
 done
 
 if [[ "$REAL_COMPILER" -eq 1 ]]; then
-  "$KOVAR_BIN" run "$REPO_ROOT/tests/stage1_conformance/ui_behaviors_extended.kova"
+  "$KOVA_BIN" run "$REPO_ROOT/tests/stage1_conformance/ui_behaviors_extended.kova"
 fi
 
 echo "ok: verified ${#TARGETS[@]} headless behavior .kova files"

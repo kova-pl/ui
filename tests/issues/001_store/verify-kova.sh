@@ -41,8 +41,16 @@ mkdir -p "$fixtures"
 for name in projections keyed_rows grid flex; do
     fixture="$fixtures/$name.kova"
     cp "$repo_root/tests/issues/001_store/$name.kova" "$fixture"
+    link_args=("--link-lib=$runtime")
+    sdk_lib_dir="$(dirname "$runtime")"
+    for core_candidate in "$sdk_lib_dir/libkova_rt_core.a" "$sdk_lib_dir/libkeel_rt_core.a"; do
+        if [[ -f "$core_candidate" ]]; then
+            link_args+=("--link-lib=$core_candidate" "--link-lib=$runtime")
+            break
+        fi
+    done
     "$compiler" check "$fixture"
-    "$compiler" run "$fixture" "--link-lib=$runtime"
-    "$compiler" run "$fixture" --sanitize=mem "--link-lib=$runtime"
+    "$compiler" run "$fixture" "${link_args[@]}"
+    "$compiler" run "$fixture" --sanitize=mem "${link_args[@]}"
     printf '%s passed check, run, and run --sanitize=mem\n' "$name"
 done
