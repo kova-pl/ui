@@ -303,7 +303,7 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME kova_cdp_dev_session_contract_tests
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/contracts/cdp-dev-session/verify.py")
     add_test(NAME kova_worktree_isolation_tests
-        COMMAND "${Python3_EXECUTABLE}" -m unittest "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_worktree_isolation.py")
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_worktree_isolation.py")
     add_test(NAME kova_app_infra_v1_tests
         COMMAND "${Python3_EXECUTABLE}" -m unittest
             "${PROJECT_SOURCE_DIR}/tests/app_infra/test_r1_display_list.py"

@@ -173,5 +173,13 @@ def main() -> int:
     return 0
 
 
+import unittest
+
+
+class TestWorktreeIsolation(unittest.TestCase):
+    def test_worktree_isolation_suite(self) -> None:
+        self.assertEqual(main(), 0)
+
+
 if __name__ == "__main__":
     sys.exit(main())
