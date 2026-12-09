@@ -410,6 +410,13 @@ def main() -> int:
             assert in_rec["outcomes"]["business_outcome"] == "not_checked"
             _, snap2 = http_json(f"{url_a}/snapshot?target_id={gen2_tid}")
             assert snap2["button_clicks"] == 1
+            shot_res = ws_a_gen2.call("Page.captureScreenshot", {}, session_id=sid_gen2)["result"]
+            assert list(shot_res.keys()) == ["data"]
+            png_raw = base64.b64decode(shot_res["data"])
+            assert png_raw[:8] == b"\x89PNG\r\n\x1a\n"
+            cap_rec = ws_a_gen2.call("KovaDev.getLastCaptureReceipt", {}, session_id=sid_gen2)["result"]
+            assert cap_rec["application_run_id"] == "run_wire_alpha_02"
+            assert len(cap_rec["content_sha256"]) == 64
 
             for c in clients:
                 try:
