@@ -5,18 +5,18 @@ plugins {
     id("org.jetbrains.kotlin.android") version "2.2.21"
 }
 
-val kovarRoot = providers.gradleProperty("kovarSourceRoot")
+val kovaRoot = providers.gradleProperty("kovaSourceRoot")
     .map { file(it) }.getOrElse(projectDir.resolve("../..").canonicalFile)
-val kovarAssets = providers.gradleProperty("kovarAssets")
-val kovarIcu = providers.gradleProperty("kovarIcuRoot")
-val kovarBuildDir = providers.gradleProperty("kovarBuildDir")
-val kovarNativeDir = providers.gradleProperty("kovarNativeDir")
-if (kovarBuildDir.isPresent) layout.buildDirectory.set(file(kovarBuildDir.get()))
+val kovaAssets = providers.gradleProperty("kovaAssets")
+val kovaIcu = providers.gradleProperty("kovaIcuRoot")
+val kovaBuildDir = providers.gradleProperty("kovaBuildDir")
+val kovaNativeDir = providers.gradleProperty("kovaNativeDir")
+if (kovaBuildDir.isPresent) layout.buildDirectory.set(file(kovaBuildDir.get()))
 
 android {
-    namespace = "org.kovar.ui"
+    namespace = "org.kova.ui"
     compileSdk = 36
-    ndkVersion = providers.gradleProperty("kovarNdkVersion").getOrElse("27.2.12479018")
+    ndkVersion = providers.gradleProperty("kovaNdkVersion").getOrElse("27.2.12479018")
 
     defaultConfig {
         minSdk = 28
@@ -26,25 +26,25 @@ android {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
         externalNativeBuild.cmake {
-            arguments += listOf("-DKOVAR_SOURCE_ROOT=${kovarRoot.absolutePath}",
+            arguments += listOf("-DKOVA_SOURCE_ROOT=${kovaRoot.absolutePath}",
                 "-DANDROID_WEAK_API_DEFS=ON", "-DANDROID_STL=c++_shared")
-            if (kovarIcu.isPresent) arguments += "-DKOVAR_ANDROID_ICU_ROOT=${file(kovarIcu.get())}"
+            if (kovaIcu.isPresent) arguments += "-DKOVA_ANDROID_ICU_ROOT=${file(kovaIcu.get())}"
         }
     }
 
     externalNativeBuild.cmake {
         path = file("CMakeLists.txt")
         version = "3.22.1"
-        if (kovarNativeDir.isPresent) buildStagingDirectory = file(kovarNativeDir.get())
+        if (kovaNativeDir.isPresent) buildStagingDirectory = file(kovaNativeDir.get())
     }
 
     sourceSets {
-        if (kovarAssets.isPresent) getByName("main").assets.srcDir(kovarAssets.get())
+        if (kovaAssets.isPresent) getByName("main").assets.srcDir(kovaAssets.get())
     }
 
     buildFeatures { prefabPublishing = true }
     prefab {
-        create("kovar_android") { headers = kovarRoot.resolve("include").absolutePath }
+        create("kova_android") { headers = kovaRoot.resolve("include").absolutePath }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

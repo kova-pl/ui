@@ -1,19 +1,21 @@
-#include "kovar/view_backend/kview_wire.hpp"
+#include "kova/view_backend/kview_wire.hpp"
 
-#include "kovar/common/sha256.hpp"
-#include "kovar/view_backend/agent_schema.hpp"
+#include "kova/common/sha256.hpp"
+#include "kova/ui/canvas.hpp"
+#include "kova/view_backend/agent_schema.hpp"
 #include "utf8.hpp"
 
 #include <algorithm>
 #include <map>
 #include <tuple>
 
-namespace kovar::view_backend {
+namespace kova::view_backend {
 namespace {
 
 constexpr std::array kTags{
     SectionTag::STRP, SectionTag::STYL, SectionTag::FIMP, SectionTag::CIMP,
     SectionTag::CHLD, SectionTag::PROG, SectionTag::HTML, SectionTag::SMAP, SectionTag::AGNT,
+    SectionTag::CTAP,
 };
 constexpr size_t kRequiredSectionCount = 6;
 using Bytes = std::vector<uint8_t>;
@@ -287,6 +289,58 @@ SectionData encode_html(StringPool& strings, const KviewHtml& html) {
     return data;
 }
 
+using CanvasSlot = std::pair<uint32_t, uint32_t>;
+constexpr size_t kCanvasRecordHeaderSize = 3 * sizeof(uint32_t);
+
+bool validate_canvas_payload(ui::CanvasTape tape) {
+    try {
+        return ui::canvas_detail::validate_tape(tape, detail::valid_utf8);
+    } catch (const std::invalid_argument& error) {
+        throw std::runtime_error(error.what());
+    }
+}
+
+SectionData encode_canvas_tapes(const ViewHirUnit& unit, std::span<const KviewCanvasTape> tapes,
+                                bool& uses_prose) {
+    struct Binding {
+        ui::CanvasTape tape;
+        bool found = false;
+    };
+    std::map<CanvasSlot, Binding> ordered;
+    for (const auto& record : tapes) {
+        const CanvasSlot slot{record.template_id, record.structural_slot_id};
+        if (!ordered.emplace(slot, Binding{{record.bytes}}).second)
+            throw std::runtime_error("duplicate KVW1 canvas tape slot");
+    }
+    for (const auto& view : unit.templates) {
+        for (const auto& node : view.nodes) {
+            const auto binding = ordered.find({view.template_id, node.structural_slot_id});
+            if (binding == ordered.end()) continue;
+            if (std::exchange(binding->second.found, true))
+                throw std::runtime_error("ambiguous KVW1 canvas tape slot");
+            if (!is_canvas_tape_target(node))
+                throw std::runtime_error("KVW1 canvas tape requires a Canvas paint layer");
+        }
+    }
+
+    SectionData result;
+    result.count = wire_size(tapes.size());
+    for (const auto& [slot, binding] : ordered) {
+        if (!binding.found) throw std::runtime_error("unknown KVW1 canvas tape slot");
+        const auto tape = binding.tape;
+        uses_prose |= validate_canvas_payload(tape);
+        (void)wire_size(uint64_t{result.bytes.size()} + kCanvasRecordHeaderSize + tape.bytes.size());
+        write(result.bytes, slot.first);
+        write(result.bytes, slot.second);
+        write(result.bytes, wire_size(tape.bytes.size()));
+        if (!tape.bytes.empty()) {
+            const auto* data = reinterpret_cast<const uint8_t*>(tape.bytes.data());
+            result.bytes.insert(result.bytes.end(), data, data + tape.bytes.size());
+        }
+    }
+    return result;
+}
+
 void write_agent_record(Bytes& bytes, const KviewAgentRecord& record) {
     write(bytes, record.template_id);
     write(bytes, record.structural_slot_id);
@@ -367,6 +421,8 @@ std::vector<uint8_t> encode_module(const ViewHirUnit& unit, const KviewEncodeOpt
         throw std::runtime_error("missing KVW1 HTML section");
     if (agents.empty() && (features & FEAT_AGENT_SCHEMA))
         throw std::runtime_error("missing KVW1 AGNT section");
+    if (options.canvas_tapes.empty() && (features & FEAT_CANVAS_TAPE))
+        throw std::runtime_error("missing KVW1 CTAP section");
 
     StringPool strings;
     std::array<SectionData, kTags.size()> sections;
@@ -404,14 +460,24 @@ std::vector<uint8_t> encode_module(const ViewHirUnit& unit, const KviewEncodeOpt
         sections[6] = encode_html(strings, *options.html);
     }
     if (!agents.empty()) sections[8] = encode_agents(strings, agents);
+    const bool has_canvas = !options.canvas_tapes.empty();
+    bool uses_prose = false;
+    if (has_canvas) {
+        features |= FEAT_CANVAS_TAPE;
+        sections[9] = encode_canvas_tapes(unit, options.canvas_tapes, uses_prose);
+    }
+    if (uses_prose) features |= FEAT_CANVAS_PROSE;
+    else if (features & FEAT_CANVAS_PROSE) throw std::runtime_error("missing KVW1 Canvas prose commands");
     sections[0] = strings.release();
 
     const auto count = static_cast<uint16_t>(
-        kRequiredSectionCount + options.html.has_value() + options.include_source_map + !agents.empty());
+        kRequiredSectionCount + options.html.has_value() + options.include_source_map +
+        !agents.empty() + has_canvas);
     Bytes out;
     write(out, kKviewMagic);
     write(out, kKviewMajor);
-    write(out, agents.empty() ? uint16_t{0} : kKviewMinor);
+    const uint16_t minor = uses_prose ? kKviewCanvasProseMinor : agents.empty() && !has_canvas ? 0 : 1;
+    write(out, minor);
     write(out, features);
     write(out, unit.target_abi_id);
     write(out, uint32_t{0}); // Patched total_byte_len.
@@ -423,7 +489,8 @@ std::vector<uint8_t> encode_module(const ViewHirUnit& unit, const KviewEncodeOpt
     for (size_t i = 0; i < sections.size(); ++i) {
         if ((kTags[i] == SectionTag::HTML && !options.html) ||
             (kTags[i] == SectionTag::SMAP && !options.include_source_map) ||
-            (kTags[i] == SectionTag::AGNT && agents.empty())) continue;
+            (kTags[i] == SectionTag::AGNT && agents.empty()) ||
+            (kTags[i] == SectionTag::CTAP && !has_canvas)) continue;
         const auto& section = sections[i];
         const auto offset = pad_section(out);
         patch_u32(out, directory_offset, static_cast<uint32_t>(kTags[i]));
@@ -512,6 +579,19 @@ KviewModuleView KviewModuleView::read(std::span<const uint8_t> bytes) {
     if ((has_agents && header.wire_minor == 0) ||
         (!has_agents && (header.required_features & FEAT_AGENT_SCHEMA)))
         throw std::runtime_error("KVW1 AGNT version or feature mismatch");
+    const auto canvas = module.section(SectionTag::CTAP);
+    if (canvas.has_value() != bool(header.required_features & FEAT_CANVAS_TAPE) ||
+        (canvas && header.wire_minor == 0))
+        throw std::runtime_error("KVW1 CTAP version or feature mismatch");
+    const bool prose_feature = (header.required_features & FEAT_CANVAS_PROSE) != 0;
+    if (prose_feature && (!canvas || header.wire_minor < kKviewCanvasProseMinor))
+        throw std::runtime_error("KVW1 Canvas prose version or feature mismatch");
+    if (canvas) {
+        KviewCanvasTapeReader reader(*canvas);
+        while (!reader.done()) (void)reader.next();
+        if (reader.uses_prose() != prose_feature)
+            throw std::runtime_error("KVW1 Canvas prose version or feature mismatch");
+    }
     return module;
 }
 
@@ -521,6 +601,26 @@ std::optional<KviewSection> KviewModuleView::section(SectionTag tag) const noexc
     const auto& value = sections_[static_cast<size_t>(it - kTags.begin())];
     if (value.offset == 0) return std::nullopt;
     return value;
+}
+
+KviewCanvasTapeReader::KviewCanvasTapeReader(const KviewSection& section)
+    : cursor_(section.bytes), remaining_(section.count) {
+    if (section.tag != SectionTag::CTAP || !remaining_ ||
+        remaining_ > cursor_.remaining() / kCanvasRecordHeaderSize)
+        throw std::runtime_error("invalid KVW1 CTAP record count");
+}
+
+KviewCanvasTape KviewCanvasTapeReader::next() {
+    if (done()) throw std::runtime_error("no remaining KVW1 canvas tapes");
+    const CanvasSlot slot{cursor_.read<uint32_t>(), cursor_.read<uint32_t>()};
+    if (previous_ && slot <= *previous_)
+        throw std::runtime_error("duplicate or unordered KVW1 canvas tape slot");
+    const ui::CanvasTape tape{std::as_bytes(cursor_.take(cursor_.read<uint32_t>()))};
+    uses_prose_ |= validate_canvas_payload(tape);
+    if (--remaining_ == 0 && cursor_.remaining() != 0)
+        throw std::runtime_error("trailing bytes in KVW1 CTAP section");
+    previous_ = slot;
+    return {slot.first, slot.second, tape.bytes};
 }
 
 KviewProgram read_kview_program(const KviewSection& section, uint32_t index) {
@@ -585,4 +685,88 @@ KviewAgentActionRecord read_kview_agent_action(KviewCursor& cursor) {
     return {name, callback, arg_count, cursor.take(size_t(arg_count) * sizeof(uint32_t))};
 }
 
-} // namespace kovar::view_backend
+KviewSignalDependencyMap inspect_kview_signal_dependencies(const KviewModuleView& module) {
+    const auto prog_sec = module.section(SectionTag::PROG);
+    if (!prog_sec) throw std::runtime_error("missing KVW1 PROG section");
+    KviewSignalDependencyMap result;
+    const auto add_unique = [](std::vector<uint32_t>& vec, uint32_t val) {
+        if (std::ranges::find(vec, val) == vec.end()) vec.push_back(val);
+    };
+
+    for (uint32_t t = 0; t < prog_sec->count; ++t) {
+        const auto prog = read_kview_program(*prog_sec, t);
+        KviewCursor cur(prog.bytes);
+        std::vector<uint32_t> node_slots;
+        std::optional<uint32_t> expr_start;
+        std::vector<uint32_t> expr_fields;
+        while (cur.remaining() > 0) {
+            const uint32_t pc = static_cast<uint32_t>(prog.bytes.size() - cur.remaining());
+            const auto op = static_cast<Opcode>(cur.read<uint8_t>());
+            if (static_cast<uint8_t>(op) >= static_cast<uint8_t>(Opcode::PushLiteral)) {
+                if (!expr_start) expr_start = pc;
+                if (op == Opcode::PushLiteral) {
+                    (void)cur.take(12);
+                } else if (op == Opcode::ReadField || op == Opcode::ReadSignal) {
+                    const uint32_t fidx = cur.read<uint32_t>();
+                    add_unique(expr_fields, fidx);
+                    if (t > 0) add_unique(result.structural_field_imports, fidx);
+                } else if (op == Opcode::DispatchThunk) {
+                    (void)cur.take(4);
+                }
+                continue;
+            }
+            switch (op) {
+            case Opcode::OpenNode: {
+                (void)cur.take(3);
+                const uint32_t slot = cur.read<uint32_t>();
+                (void)cur.take(4);
+                node_slots.push_back(slot);
+                break;
+            }
+            case Opcode::CloseNode:
+                if (node_slots.empty()) throw std::runtime_error("unbalanced KVW1 CloseNode");
+                node_slots.pop_back();
+                break;
+            case Opcode::SetLiteralProperty: (void)cur.take(16); break;
+            case Opcode::SetPlatformProperty: (void)cur.take(17); break;
+            case Opcode::WriteProperty: {
+                const uint16_t prop_id = cur.read<uint16_t>();
+                const auto tier = static_cast<DirtyTier>(cur.read<uint8_t>());
+                (void)cur.take(2);
+                const uint32_t end_pc = static_cast<uint32_t>(prog.bytes.size() - cur.remaining());
+                if (expr_start && !node_slots.empty()) {
+                    result.property_bindings.push_back({
+                        prog.template_id, node_slots.back(), prop_id, tier,
+                        *expr_start, end_pc, std::move(expr_fields)
+                    });
+                }
+                expr_fields.clear();
+                expr_start.reset();
+                break;
+            }
+            case Opcode::BindEvent: (void)cur.take(8); break;
+            case Opcode::When:
+                (void)cur.take(13);
+                for (uint32_t f : expr_fields) add_unique(result.structural_field_imports, f);
+                expr_fields.clear();
+                expr_start.reset();
+                break;
+            case Opcode::Each:
+                (void)cur.take(9);
+                for (uint32_t f : expr_fields) add_unique(result.structural_field_imports, f);
+                expr_fields.clear();
+                expr_start.reset();
+                break;
+            case Opcode::InvokeChild:
+                (void)cur.take(9);
+                result.has_child_invocations = true;
+                break;
+            default:
+                throw std::runtime_error("unknown KVW1 opcode");
+            }
+        }
+    }
+    return result;
+}
+
+} // namespace kova::view_backend

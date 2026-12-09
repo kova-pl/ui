@@ -62,7 +62,7 @@ body { margin: 0 }
 <div class="probe grid"><div></div><div></div><div></div><div></div><div></div><div></div><div></div></div>
 <div class="probe flex inset"><div></div><div></div></div>
 <div class="probe flex inset" style="--keyboard:0px"><div></div><div></div></div>
-<pre id="kovar-parity"></pre>
+<pre id="kova-parity"></pre>
 <script>
 const rects = [...document.querySelectorAll(".probe")].flatMap(parent => {
     const origin = parent.getBoundingClientRect();
@@ -71,7 +71,7 @@ const rects = [...document.querySelectorAll(".probe")].flatMap(parent => {
         return [rect.x - origin.x, rect.y - origin.y, rect.width, rect.height];
     });
 });
-document.querySelector("#kovar-parity").textContent = JSON.stringify(rects);
+document.querySelector("#kova-parity").textContent = JSON.stringify(rects);
 </script>
 """
 
@@ -80,7 +80,7 @@ def main():
     engine, browser = sys.argv[1:]
     native = subprocess.run([engine, "--browser-rects"], check=True, capture_output=True, text=True, timeout=10)
     engine_rects = [json.loads(line) for line in native.stdout.splitlines()]
-    with TemporaryDirectory(prefix="kovar-parity-", dir=Path.cwd()) as temp:
+    with TemporaryDirectory(prefix="kova-parity-", dir=Path.cwd()) as temp:
         folder = Path(temp)
         fixture = folder / "bare-divs.html"
         fixture.write_text(FIXTURE, encoding="utf-8")
@@ -88,10 +88,10 @@ def main():
                    "--disable-background-networking", "--disable-component-update",
                    "--disable-extensions", "--disable-sync", "--no-default-browser-check",
                    f"--user-data-dir={folder / 'profile'}", "--dump-dom", fixture.as_uri()]
-        if getattr(os, "geteuid", lambda: -1)() == 0:
+        if getattr(os, "geteuid", lambda: -1)() == 0 or os.environ.get("CI"):
             command.insert(1, "--no-sandbox")
         stdout, stderr = folder / "dom.html", folder / "browser.log"
-        snapshot = re.compile(r'<pre id="kovar-parity">(\[.+?\])</pre>')
+        snapshot = re.compile(r'<pre id="kova-parity">(\[.+?\])</pre>')
         # The fixture is complete as soon as Chromium returns the DOM.
         # An installed browser can continue running helpers during teardown.
         with stdout.open("wb") as dom, stderr.open("wb") as log:

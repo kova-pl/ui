@@ -1,0 +1,269 @@
+//! Route decoded terminal events against a snapshot of cell-space layout.
+
+package x.ui.tui.runner
+
+import std.collections.{Vec}
+
+import x.ui.behaviors.focus.{FocusKey, RovingFocus}
+import x.ui.tui.input.{InputEvent, InputEventKind, KeyCode}
+
+pub struct CellRect {
+    pub x: i64 = 0,
+    pub y: i64 = 0,
+    pub width: i64 = 0,
+    pub height: i64 = 0,
+}
+
+impl CellRect {
+    pub fn nonempty(self) -> bool { return self.width > 0 && self.height > 0 }
+
+    pub fn contains(self, x: i64, y: i64) -> bool {
+        if !self.nonempty() || x < self.x || y < self.y { return false }
+        // The unsigned distances are exact after checking the lower bounds.
+        return (x as u64).wrapping_sub(self.x as u64) < (self.width as u64) &&
+        (y as u64).wrapping_sub(self.y as u64) < (self.height as u64)
+    }
+}
+
+pub struct FocusTarget {
+    pub id: i64,
+    // Viewport content coordinates when attached, otherwise terminal coordinates.
+    pub rect: CellRect,
+    pub viewport: Option[i64] = None,
+    pub enabled: bool = true,
+}
+
+pub struct ViewportLayout {
+    pub id: i64,
+    // Visible rectangle in terminal cells. Content dimensions use the same units.
+    pub rect: CellRect,
+    pub content_width: i64,
+    pub content_height: i64,
+}
+
+pub struct ScrollOffset {
+    pub x: i64 = 0,
+    pub y: i64 = 0,
+}
+
+struct ViewportState {
+    layout: ViewportLayout,
+    offset: ScrollOffset = ScrollOffset {},
+}
+
+pub struct TerminalRouter {
+    ring: Vec[FocusTarget],
+    viewports: Vec[ViewportState],
+    current: i64 = -1,
+}
+
+impl TerminalRouter {
+    pub fn create() -> TerminalRouter {
+        return TerminalRouter {
+            ring: Vec[FocusTarget].create(),
+            viewports: Vec[ViewportState].create(),
+        }
+    }
+
+    // Focus targets arrive in traversal order. Viewports arrive in paint order.
+    // IDs are unique within each list and stable across layout updates.
+    pub fn update_layout(mut self, targets: []FocusTarget, viewports: []ViewportLayout) -> void {
+        let focused = self.focused()
+        let previous_index = self.current
+        let previous = self.viewports.clone()
+        defer { previous.destroy() }
+        self.viewports.clear()
+        for layout in viewports {
+            let old = find_viewport(previous, layout.id)
+            let offset = if old >= 0 { previous.index_get(old).offset } else { ScrollOffset {} }
+            if layout.rect.nonempty() {
+                self.viewports.push(ViewportState {
+                    layout: layout,
+                    offset: ScrollOffset {
+                        x: clamp_offset(
+                            offset.x,
+                            scroll_limit(layout.content_width, layout.rect.width),
+                        ),
+                        y: clamp_offset(
+                            offset.y,
+                            scroll_limit(layout.content_height, layout.rect.height),
+                        ),
+                    },
+                })
+            }
+        }
+
+        self.ring.clear()
+        self.current = -1
+        for target in targets {
+            if !target.enabled || !target.rect.nonempty() { continue }
+            if let Some(id) = target.viewport {
+                if find_viewport(self.viewports, id) < 0 { continue }
+            }
+            if focused == Some(target.id) { self.current = self.ring.len() }
+            self.ring.push(target)
+        }
+        if self.current < 0 && previous_index >= 0 && !self.ring.is_empty() {
+            self.current = clamp_offset(previous_index, self.ring.len() - 1)
+            self.reveal_focus()
+        }
+    }
+
+    pub fn focused(self) -> Option[i64] {
+        let target = self.ring.get(self.current) orelse { return None }
+        return Some(target.id)
+    }
+
+    pub fn focus(mut self, id: i64) -> bool {
+        let mut index = 0
+        while index < self.ring.len() {
+            if self.ring.index_get(index).id == id {
+                self.current = index
+                self.reveal_focus()
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+
+    pub fn scroll_offset(self, id: i64) -> Option[ScrollOffset] {
+        let state = self.viewports.get(find_viewport(self.viewports, id)) orelse { return None }
+        return Some(state.offset)
+    }
+
+    pub fn scroll_by(self, id: i64, dx: i64, dy: i64) -> bool {
+        let index = find_viewport(self.viewports, id)
+        let view = self.viewports.get(index) orelse { return false }
+        let x = shift_offset(
+            view.offset.x,
+            dx,
+            scroll_limit(view.layout.content_width, view.layout.rect.width),
+        )
+        let y = shift_offset(
+            view.offset.y,
+            dy,
+            scroll_limit(view.layout.content_height, view.layout.rect.height),
+        )
+        return self.set_offset(index, view, x, y)
+    }
+
+    // Returns whether this router handled the event. The caller may dispatch
+    // other keys, text, and pointer events to its own node handlers.
+    pub fn route(mut self, event: InputEvent) -> bool {
+        if event.kind == InputEventKind.Key {
+            return self.route_key(event)
+        }
+        if event.kind == InputEventKind.Wheel {
+            let mut index = self.viewports.len()
+            while index > 0 {
+                index -= 1
+                let view = self.viewports.index_get(index)
+                if view.layout.rect.contains(event.x as i64, event.y as i64) {
+                    return self.scroll_by(
+                        view.layout.id,
+                        event.scroll_x as i64,
+                        event.scroll_y as i64,
+                    )
+                }
+            }
+        }
+        return false
+    }
+
+    pub fn destroy(self) -> void {
+        let TerminalRouter { ring: ring, viewports: viewports,..} = self
+        ring.destroy()
+        viewports.destroy()
+    }
+
+    fn route_key(mut self, event: InputEvent) -> bool {
+        if event.alt || event.ctrl { return false }
+        if event.key == KeyCode.Tab {
+            let direction = if event.shift { FocusKey.Up } else { FocusKey.Down }
+            let next = RovingFocus {}.navigate(
+                direction,
+                self.current,
+                self.ring.len(),
+                |_| true,
+            ) orelse {
+                return false
+            }
+            self.current = next.index
+            self.reveal_focus()
+            return true
+        }
+
+        let target = self.ring.get(self.current) orelse { return false }
+        let id = target.viewport orelse { return false }
+        let index = find_viewport(self.viewports, id)
+        let view = self.viewports.get(index) orelse { return false }
+        let amount = match event.key {
+            .Up => -1,
+            .Down => 1,
+            .PageUp => -view.layout.rect.height,
+            .PageDown => view.layout.rect.height,
+            .Home => -view.offset.y,
+            .End => scroll_limit(
+                view.layout.content_height,
+                view.layout.rect.height,
+            ) - view.offset.y,
+            .Left => { return self.scroll_by(id, -1, 0) },
+            .Right => { return self.scroll_by(id, 1, 0) },
+            _ => { return false },
+        }
+        return self.scroll_by(id, 0, amount)
+    }
+
+    fn reveal_focus(self) -> void {
+        let target = self.ring.get(self.current) orelse { return }
+        let id = target.viewport orelse { return }
+        let index = find_viewport(self.viewports, id)
+        let view = self.viewports.get(index) orelse { return }
+        let rect = view.layout.rect
+        let x = reveal_axis(view.offset.x, target.rect.x, target.rect.width, rect.width)
+        let y = reveal_axis(view.offset.y, target.rect.y, target.rect.height, rect.height)
+        let _ = self.set_offset(index, view,
+            clamp_offset(x, scroll_limit(view.layout.content_width, rect.width)),
+            clamp_offset(y, scroll_limit(view.layout.content_height, rect.height)),
+        )
+    }
+
+    fn set_offset(self, index: i64, view: ViewportState, x: i64, y: i64) -> bool {
+        if x == view.offset.x && y == view.offset.y { return false }
+        return self.viewports.set(
+            index,
+            ViewportState { offset: ScrollOffset { x: x, y: y },..view },
+        )
+    }
+}
+
+fn find_viewport(views: Vec[ViewportState], id: i64) -> i64 {
+    let mut index = 0
+    while index < views.len() {
+        if views.index_get(index).layout.id == id { return index }
+        index += 1
+    }
+    return -1
+}
+
+fn scroll_limit(content: i64, visible: i64) -> i64 {
+    return if content > visible { content - visible } else { 0 }
+}
+
+fn clamp_offset(value: i64, limit: i64) -> i64 {
+    return if value < 0 { 0 } else if value > limit { limit } else { value }
+}
+
+fn shift_offset(value: i64, delta: i64, limit: i64) -> i64 {
+    if delta <= -value { return 0 }
+    if delta >= limit - value { return limit }
+    return value + delta
+}
+
+fn reveal_axis(offset: i64, start: i64, size: i64, visible: i64) -> i64 {
+    let spare = if size < visible { visible - size } else { 0 }
+    if start < offset { return start }
+    if start - offset > spare { return start - spare }
+    return offset
+}

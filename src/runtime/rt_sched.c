@@ -1,6 +1,6 @@
-#include "kovar/runtime/rt_internal.h"
-#include "kovar/runtime/rt_kovar_abi.h"
-#include "kovar/runtime/rt_stackless.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_kova_abi.h"
+#include "kova/runtime/rt_stackless.h"
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -22,12 +22,12 @@ typedef struct ready_task {
     struct ready_task* prev;
     struct ready_task* next;
     ready_sched_t* sched;
-    kovar_exec_rec_t* rec;
+    kova_exec_rec_t* rec;
     uint64_t sim_id;
-    kovar_sched_obs_worker_t* obs_owner;
+    kova_sched_obs_worker_t* obs_owner;
     obs_slot_t* obs_slot;
     uint64_t request_tag;
-    kovar_obs_entity_snap_t progress;
+    kova_obs_entity_snap_t progress;
 } ready_task_t;
 
 struct obs_slot {
@@ -42,15 +42,15 @@ struct obs_slot {
 
 typedef struct obs_slots {
     struct obs_slots* next;
-    obs_slot_t entries[KOVAR_OBS_CURSOR_SLOTS];
+    obs_slot_t entries[KOVA_OBS_CURSOR_SLOTS];
 } obs_slots_t;
 
-struct kovar_sched_obs_worker {
+struct kova_sched_obs_worker {
     ready_sched_t* sched;
     uint32_t worker_id;
     /* Protects live records, slot reuse and the registry links. A scan uses
      * trylock so a suspended publisher cannot hold up a scheduler boundary. */
-    kovar_os_mutex_t gate;
+    kova_os_mutex_t gate;
     obs_slots_t* first;
     obs_slots_t* last;
     obs_slot_t* free;
@@ -73,23 +73,23 @@ struct kovar_sched_obs_worker {
     /* A single-producer, single-consumer mailbox. A full page pauses the
      * scan; only the reader releases its storage back to the worker. */
     _Atomic bool page_ready;
-    kovar_sched_obs_page_t page;
-    kovar_obs_entity_snap_t records[KOVAR_OBS_CURSOR_SLOTS];
+    kova_sched_obs_page_t page;
+    kova_obs_entity_snap_t records[KOVA_OBS_CURSOR_SLOTS];
 };
 
-_Static_assert(offsetof(kovar_obs_entity_snap_t, async_sites) == 52, "KovarObsWire v1 entity fields");
+_Static_assert(offsetof(kova_obs_entity_snap_t, async_sites) == 52, "KovaObsWire v1 entity fields");
 
 typedef struct {
-    kovar_os_mutex_t gate;
+    kova_os_mutex_t gate;
     atomic_bool has_tasks;
     ready_task_t* head;
     ready_task_t* tail;
 } ready_queue_t;
 
 typedef struct {
-    kovar_os_mutex_t gate;
-    kovar_os_cond_t drained;
-    kovar_task_stats_t stats;
+    kova_os_mutex_t gate;
+    kova_os_cond_t drained;
+    kova_task_stats_t stats;
     _Atomic uint64_t steal_count;
     size_t max_tasks;
     bool closing;
@@ -102,9 +102,9 @@ typedef struct {
 #endif
     ready_sched_t* sched;
     size_t index;
-    kovar_os_thread_t thread;
+    kova_os_thread_t thread;
     ready_queue_t deque;
-    kovar_exec_cache_t fibers;
+    kova_exec_cache_t fibers;
     /* Tier 3: tasks bound to this worker thaw here, never on a thief. */
     ready_queue_t frozen_ready;
     /* Frozen siblings that cannot thaw until the home stack is released by a
@@ -112,21 +112,21 @@ typedef struct {
      * turn the worker into a spin loop. */
     ready_queue_t waiting;
     /* Lazily acquired fixed-VA execution stack for freeze mode. */
-    kovar_stack_t* shared_stack;
+    kova_stack_t* shared_stack;
     /* The task currently holding shared_stack across a nonterminal return.
      * While set, other tasks must not be bound or thawed onto that stack. */
-    kovar_exec_rec_t* shared_busy;
+    kova_exec_rec_t* shared_busy;
     /* Tasks frozen against shared_stack. Promotion is refused while nonzero
      * so the stack can never be lost to a sibling that still references it. */
     size_t frozen_count;
-    kovar_ws_worker_stats_t stats;
+    kova_ws_worker_stats_t stats;
     _Atomic uint64_t dispatch_count;
     /* One L1-hot handoff slot. Only the owning worker publishes into it;
      * thieves may claim it with an exchange when the deque is empty. */
     _Atomic(ready_task_t*) run_next;
     uint32_t pops;
     uint32_t run_next_streak;
-    kovar_sched_obs_worker_t obs;
+    kova_sched_obs_worker_t obs;
 #if defined(_MSC_VER) && !defined(__clang__)
 } ws_worker_t;
 #else
@@ -155,7 +155,7 @@ static void free_workers(ws_worker_t* workers) {
 
 struct ready_sched {
     admission_t admission;
-    kovar_os_cond_t work_changed;
+    kova_os_cond_t work_changed;
     _Atomic uint64_t work_epoch;
     atomic_int sleeping_workers;
     /* Wakes admit themselves here before publishing. Destroy waits for both
@@ -165,15 +165,15 @@ struct ready_sched {
     ready_queue_t injection;
     ready_queue_t local_frozen;
     ready_queue_t local_waiting;
-    kovar_deadline_queue_t deadlines;
-    kovar_stack_pool_t stacks;
-    kovar_exec_cache_t local_fibers;
-    kovar_sim_chaos_t* chaos;
-    kovar_stack_t* local_shared_stack;
-    kovar_exec_rec_t* local_shared_busy;
+    kova_deadline_queue_t deadlines;
+    kova_stack_pool_t stacks;
+    kova_exec_cache_t local_fibers;
+    kova_sim_chaos_t* chaos;
+    kova_stack_t* local_shared_stack;
+    kova_exec_rec_t* local_shared_busy;
     size_t local_frozen_count;
     ws_worker_t* workers;
-    kovar_sched_obs_worker_t* local_obs;
+    kova_sched_obs_worker_t* local_obs;
     _Atomic uint32_t obs_query_epoch;
     _Atomic uint64_t obs_request_tag;
     size_t num_workers;
@@ -183,25 +183,25 @@ struct ready_sched {
     bool freeze_enabled;
 };
 
-struct kovar_ws_sched { ready_sched_t ready; };
-struct kovar_local_sched {
+struct kova_ws_sched { ready_sched_t ready; };
+struct kova_local_sched {
     ready_sched_t ready;
-    kovar_sched_obs_worker_t obs;
-    kovar_os_thread_id_t owner;
+    kova_sched_obs_worker_t obs;
+    kova_os_thread_id_t owner;
     bool draining;
 };
-struct kovar_os_sched { admission_t admission; };
+struct kova_os_sched { admission_t admission; };
 
-static KOVAR_THREAD_LOCAL ws_worker_t* current_worker;
-static KOVAR_THREAD_LOCAL kovar_exec_rec_t* dispatching_rec;
-static KOVAR_THREAD_LOCAL kovar_os_sched_t* current_os_mgr;
-static KOVAR_THREAD_LOCAL ready_task_t* chaos_task;
-static KOVAR_THREAD_LOCAL ready_task_t* obs_task;
-static KOVAR_THREAD_LOCAL kovar_sched_obs_worker_t* obs_running;
+static KOVA_THREAD_LOCAL ws_worker_t* current_worker;
+static KOVA_THREAD_LOCAL kova_exec_rec_t* dispatching_rec;
+static KOVA_THREAD_LOCAL kova_os_sched_t* current_os_mgr;
+static KOVA_THREAD_LOCAL ready_task_t* chaos_task;
+static KOVA_THREAD_LOCAL ready_task_t* obs_task;
+static KOVA_THREAD_LOCAL kova_sched_obs_worker_t* obs_running;
 
 /* The reactor owns these tasks until the batch reaches the injection queue.
  * Each queued task holds one in-flight publication reference to its scheduler. */
-static KOVAR_THREAD_LOCAL struct {
+static KOVA_THREAD_LOCAL struct {
     ready_sched_t* sched;
     ready_task_t* head;
     ready_task_t* tail;
@@ -209,7 +209,7 @@ static KOVAR_THREAD_LOCAL struct {
     unsigned depth;
 } wake_batch;
 
-static bool obs_init(kovar_sched_obs_worker_t* worker, ready_sched_t* sched, uint32_t id) {
+static bool obs_init(kova_sched_obs_worker_t* worker, ready_sched_t* sched, uint32_t id) {
     worker->sched = sched;
     worker->worker_id = id;
     atomic_init(&worker->running_since_mono_ns, 0);
@@ -218,33 +218,33 @@ static bool obs_init(kovar_sched_obs_worker_t* worker, ready_sched_t* sched, uin
     atomic_init(&worker->ack_epoch, 0);
     atomic_init(&worker->missed_slots, 0);
     atomic_init(&worker->page_ready, false);
-    return kovar_os_mutex_init(&worker->gate);
+    return kova_os_mutex_init(&worker->gate);
 }
 
-static void obs_destroy(kovar_sched_obs_worker_t* worker) {
+static void obs_destroy(kova_sched_obs_worker_t* worker) {
     obs_slots_t* block = worker->first;
     while (block) {
         obs_slots_t* next = block->next;
         free(block);
         block = next;
     }
-    kovar_os_mutex_destroy(&worker->gate);
+    kova_os_mutex_destroy(&worker->gate);
 }
 
-static void obs_register(kovar_sched_obs_worker_t* worker, ready_task_t* task) {
+static void obs_register(kova_sched_obs_worker_t* worker, ready_task_t* task) {
     static _Atomic uint64_t next_entity_id = 1;
-    kovar_os_mutex_lock(&worker->gate);
+    kova_os_mutex_lock(&worker->gate);
     obs_slot_t* slot = worker->free;
     if (slot) {
         worker->free = slot->next_free;
     } else {
-        size_t index = worker->slots % KOVAR_OBS_CURSOR_SLOTS;
+        size_t index = worker->slots % KOVA_OBS_CURSOR_SLOTS;
         if (!index) {
             obs_slots_t* block = calloc(1, sizeof(*block));
             if (!block) {
                 /* Leave both observation pointers null and admit the task. */
                 atomic_fetch_add_explicit(&worker->missed_slots, 1, memory_order_relaxed);
-                kovar_os_mutex_unlock(&worker->gate);
+                kova_os_mutex_unlock(&worker->gate);
                 return;
             }
             if (worker->last) worker->last->next = block;
@@ -257,39 +257,39 @@ static void obs_register(kovar_sched_obs_worker_t* worker, ready_task_t* task) {
     }
     ++slot->generation;
     slot->birth = ++worker->births;
-    slot->phase = KOVAR_OBS_WAIT_READY;
+    slot->phase = KOVA_OBS_WAIT_READY;
     slot->task = task;
     task->obs_slot = slot;
     task->obs_owner = worker;
-    task->progress = (kovar_obs_entity_snap_t){
+    task->progress = (kova_obs_entity_snap_t){
         .entity_id = slot->id,
         .generation = slot->generation,
-        .since_mono_ns = kovar_monotonic_now_ns(),
-        .entity_kind = KOVAR_OBS_ENTITY_TASK,
+        .since_mono_ns = kova_monotonic_now_ns(),
+        .entity_kind = KOVA_OBS_ENTITY_TASK,
         .worker_id = worker->worker_id,
     };
-    kovar_os_mutex_unlock(&worker->gate);
+    kova_os_mutex_unlock(&worker->gate);
 }
 
-static uint32_t obs_epoch(const kovar_sched_obs_worker_t* worker) {
+static uint32_t obs_epoch(const kova_sched_obs_worker_t* worker) {
     return atomic_load_explicit(&worker->sched->obs_query_epoch, memory_order_acquire);
 }
 
-static bool obs_needs_tick(const kovar_sched_obs_worker_t* worker) {
+static bool obs_needs_tick(const kova_sched_obs_worker_t* worker) {
     uint32_t epoch = obs_epoch(worker);
     return epoch && (epoch != worker->scan_epoch || !worker->scan_complete) &&
            !atomic_load_explicit(&worker->page_ready, memory_order_acquire);
 }
 
-kovar_sched_obs_page_t kovar_sched_obs_cursor_tick(kovar_sched_obs_worker_t* worker,
-                                                size_t max_slots, kovar_obs_entity_snap_t* out,
+kova_sched_obs_page_t kova_sched_obs_cursor_tick(kova_sched_obs_worker_t* worker,
+                                                size_t max_slots, kova_obs_entity_snap_t* out,
                                                 size_t out_cap) {
-    kovar_sched_obs_page_t page = {0};
+    kova_sched_obs_page_t page = {0};
     if (!worker || !out || !out_cap || !max_slots) return page;
     uint32_t epoch = obs_epoch(worker);
     if (!epoch || (epoch == worker->scan_epoch && worker->scan_complete)) return page;
     atomic_store_explicit(&worker->ack_epoch, epoch, memory_order_release);
-    if (!kovar_os_mutex_trylock(&worker->gate)) return page;
+    if (!kova_os_mutex_trylock(&worker->gate)) return page;
     if (epoch != worker->scan_epoch) {
         worker->scan_epoch = epoch;
         worker->scan_request_tag = atomic_load_explicit(&worker->sched->obs_request_tag, memory_order_relaxed);
@@ -298,23 +298,23 @@ kovar_sched_obs_page_t kovar_sched_obs_cursor_tick(kovar_sched_obs_worker_t* wor
         worker->scan_end = worker->slots;
         worker->scan_birth = worker->births;
     }
-    if (max_slots > KOVAR_OBS_CURSOR_SLOTS) max_slots = KOVAR_OBS_CURSOR_SLOTS;
+    if (max_slots > KOVA_OBS_CURSOR_SLOTS) max_slots = KOVA_OBS_CURSOR_SLOTS;
     page.epoch = epoch;
     while (worker->scan_pos < worker->scan_end &&
            page.slots_scanned < max_slots && page.count < out_cap) {
-        size_t index = worker->scan_pos % KOVAR_OBS_CURSOR_SLOTS;
+        size_t index = worker->scan_pos % KOVA_OBS_CURSOR_SLOTS;
         obs_slot_t* slot = &worker->scan_block->entries[index];
         ++worker->scan_pos;
         ++page.slots_scanned;
-        if (index + 1 == KOVAR_OBS_CURSOR_SLOTS) worker->scan_block = worker->scan_block->next;
+        if (index + 1 == KOVA_OBS_CURSOR_SLOTS) worker->scan_block = worker->scan_block->next;
         /* Read the slot and the generation together on every page. A task
          * born after the scan started cannot replace an earlier lifetime. */
         if (!slot->task || slot->birth > worker->scan_birth ||
             slot->generation != slot->task->progress.generation) continue;
         if (worker->scan_request_tag && slot->task->request_tag != worker->scan_request_tag) continue;
-        kovar_obs_entity_snap_t snap = slot->task->progress;
+        kova_obs_entity_snap_t snap = slot->task->progress;
         snap.epoch = epoch;
-        if (slot->phase != KOVAR_OBS_WAIT_PARKED) {
+        if (slot->phase != KOVA_OBS_WAIT_PARKED) {
             snap.wait_kind = slot->phase;
             snap.wait_target_id = 0;
             snap.wait_target_gen = 0;
@@ -324,25 +324,25 @@ kovar_sched_obs_page_t kovar_sched_obs_cursor_tick(kovar_sched_obs_worker_t* wor
         out[page.count++] = snap;
     }
     page.complete = worker->scan_complete = worker->scan_pos == worker->scan_end;
-    kovar_os_mutex_unlock(&worker->gate);
+    kova_os_mutex_unlock(&worker->gate);
     return page;
 }
 
-static void obs_boundary(kovar_sched_obs_worker_t* worker) {
+static void obs_boundary(kova_sched_obs_worker_t* worker) {
     uint32_t epoch = obs_epoch(worker);
     if (epoch && atomic_load_explicit(&worker->ack_epoch, memory_order_relaxed) != epoch) {
         atomic_store_explicit(&worker->ack_epoch, epoch, memory_order_release);
     }
     if (!obs_needs_tick(worker)) return;
-    worker->page = kovar_sched_obs_cursor_tick(worker, KOVAR_OBS_CURSOR_SLOTS, worker->records,
-                                             KOVAR_OBS_CURSOR_SLOTS);
+    worker->page = kova_sched_obs_cursor_tick(worker, KOVA_OBS_CURSOR_SLOTS, worker->records,
+                                             KOVA_OBS_CURSOR_SLOTS);
     if (worker->page.epoch) atomic_store_explicit(&worker->page_ready, true, memory_order_release);
 }
 
-kovar_sched_obs_summary_t kovar_sched_obs_summary(const kovar_sched_obs_worker_t* worker,
+kova_sched_obs_summary_t kova_sched_obs_summary(const kova_sched_obs_worker_t* worker,
                                                uint32_t epoch, uint64_t deadline_ns,
                                                uint64_t now_ns) {
-    kovar_sched_obs_summary_t summary = {0};
+    kova_sched_obs_summary_t summary = {0};
     if (!worker) return summary;
     summary.ack_epoch = atomic_load_explicit(&worker->ack_epoch, memory_order_acquire);
     summary.running_since_mono_ns =
@@ -354,33 +354,33 @@ kovar_sched_obs_summary_t kovar_sched_obs_summary(const kovar_sched_obs_worker_t
     return summary;
 }
 
-void kovar_sched_obs_note_wait(uint16_t wait_kind, uint64_t wait_target_id,
+void kova_sched_obs_note_wait(uint16_t wait_kind, uint64_t wait_target_id,
                               uint32_t wait_target_gen, uint32_t last_site_id,
-                              uint64_t request_tag, const kovar_async_frame_hdr_t* frame) {
+                              uint64_t request_tag, const kova_async_frame_hdr_t* frame) {
     ready_task_t* task = obs_task;
-    if (!task || kovar_task_current_exec() != task->rec) return;
+    if (!task || kova_task_current_exec() != task->rec) return;
     atomic_store_explicit(&obs_running->last_site_id, last_site_id, memory_order_relaxed);
-    kovar_sched_obs_worker_t* owner = task->obs_owner;
+    kova_sched_obs_worker_t* owner = task->obs_owner;
     if (!owner) return;
-    uint32_t sites[KOVAR_OBS_ASYNC_SITES] = {0};
+    uint32_t sites[KOVA_OBS_ASYNC_SITES] = {0};
     uint32_t depth = 0;
-    while (frame && depth < KOVAR_OBS_ASYNC_SITES) {
+    while (frame && depth < KOVA_OBS_ASYNC_SITES) {
         sites[depth++] = frame->suspend_point;
         frame = frame->parent;
     }
-    kovar_os_mutex_lock(&owner->gate);
+    kova_os_mutex_lock(&owner->gate);
     task->request_tag = request_tag;
-    task->progress.wait_kind = wait_kind >= KOVAR_OBS_WAIT_PARKED ? wait_kind : KOVAR_OBS_WAIT_PARKED;
+    task->progress.wait_kind = wait_kind >= KOVA_OBS_WAIT_PARKED ? wait_kind : KOVA_OBS_WAIT_PARKED;
     task->progress.wait_target_id = wait_target_id;
     task->progress.wait_target_gen = wait_target_gen;
     task->progress.last_site_id = last_site_id;
     task->progress.async_depth = depth;
     memcpy(task->progress.async_sites, sites, sizeof(sites));
-    kovar_os_mutex_unlock(&owner->gate);
+    kova_os_mutex_unlock(&owner->gate);
 }
 
 typedef struct {
-    kovar_sched_obs_worker_t* worker;
+    kova_sched_obs_worker_t* worker;
     void* (*fn)(void*);
     void* arg;
 } obs_systemstack_t;
@@ -394,67 +394,67 @@ static void* obs_systemstack_enter(void* arg) {
     return result;
 }
 
-void* kovar_sched_obs_systemstack_call(void* (*fn)(void*), void* arg) {
-    if (!obs_running) return kovar_systemstack_call(fn, arg);
+void* kova_sched_obs_systemstack_call(void* (*fn)(void*), void* arg) {
+    if (!obs_running) return kova_systemstack_call(fn, arg);
     obs_systemstack_t call = {obs_running, fn, arg};
-    return kovar_systemstack_call(obs_systemstack_enter, &call);
+    return kova_systemstack_call(obs_systemstack_enter, &call);
 }
 
-void kovar_sim_chaos_checkpoint(unsigned points) {
+void kova_sim_chaos_checkpoint(unsigned points) {
     ready_task_t* task = chaos_task;
-    if (!task || task->rec != kovar_task_current_exec()) return;
-    kovar_sim_chaos_t* chaos = task->sched->chaos;
+    if (!task || task->rec != kova_task_current_exec()) return;
+    kova_sim_chaos_t* chaos = task->sched->chaos;
     uint64_t id = task->sim_id;
-    if ((points & KOVAR_SIM_CHAOS_YIELD_POINT) &&
-        kovar_sim_chaos_chance(chaos, chaos->yield_jitter_ppm)) {
-        kovar_sim_chaos_trace(chaos, KOVAR_CHAOS_YIELD, id, 0);
-        kovar_coro_yield();
+    if ((points & KOVA_SIM_CHAOS_YIELD_POINT) &&
+        kova_sim_chaos_chance(chaos, chaos->yield_jitter_ppm)) {
+        kova_sim_chaos_trace(chaos, KOVA_CHAOS_YIELD, id, 0);
+        kova_coro_yield();
     }
-    if ((points & KOVAR_SIM_CHAOS_LOCK_POINT) &&
-        kovar_sim_chaos_chance(chaos, chaos->lock_contention_ppm)) {
-        kovar_sim_chaos_trace(chaos, KOVAR_CHAOS_LOCK, id, 0);
-        kovar_coro_yield();
+    if ((points & KOVA_SIM_CHAOS_LOCK_POINT) &&
+        kova_sim_chaos_chance(chaos, chaos->lock_contention_ppm)) {
+        kova_sim_chaos_trace(chaos, KOVA_CHAOS_LOCK, id, 0);
+        kova_coro_yield();
     }
-    if ((points & KOVAR_SIM_CHAOS_CANCEL_POINT) && !kovar_task_exec_canceled(task->rec) &&
-        kovar_sim_chaos_chance(chaos, chaos->cancel_ppm)) {
-        kovar_sim_chaos_trace(chaos, KOVAR_CHAOS_CANCEL, id, 0);
-        kovar_task_cancel_current();
+    if ((points & KOVA_SIM_CHAOS_CANCEL_POINT) && !kova_task_exec_canceled(task->rec) &&
+        kova_sim_chaos_chance(chaos, chaos->cancel_ppm)) {
+        kova_sim_chaos_trace(chaos, KOVA_CHAOS_CANCEL, id, 0);
+        kova_task_cancel_current();
     }
-    if (!(points & KOVAR_SIM_CHAOS_QUOTA_POINT)) return;
-    if (kovar_sim_chaos_chance(chaos, chaos->quota_trap_ppm)) {
-        kovar_sim_chaos_trace(chaos, KOVAR_CHAOS_QUOTA, id, 0);
-        kovar_trap_with_kind(KOVAR_TRAP_KIND_QUOTA_EXCEEDED, "simulation quota exceeded");
+    if (!(points & KOVA_SIM_CHAOS_QUOTA_POINT)) return;
+    if (kova_sim_chaos_chance(chaos, chaos->quota_trap_ppm)) {
+        kova_sim_chaos_trace(chaos, KOVA_CHAOS_QUOTA, id, 0);
+        kova_trap_with_kind(KOVA_TRAP_KIND_QUOTA_EXCEEDED, "simulation quota exceeded");
     }
-    if (kovar_sim_chaos_chance(chaos, chaos->budget_trap_ppm)) {
-        kovar_sim_chaos_trace(chaos, KOVAR_CHAOS_BUDGET, id, 0);
-        kovar_trap_with_kind(KOVAR_TRAP_KIND_QUOTA_EXCEEDED, "simulation budget exhausted");
+    if (kova_sim_chaos_chance(chaos, chaos->budget_trap_ppm)) {
+        kova_sim_chaos_trace(chaos, KOVA_CHAOS_BUDGET, id, 0);
+        kova_trap_with_kind(KOVA_TRAP_KIND_QUOTA_EXCEEDED, "simulation budget exhausted");
     }
 }
 
-int64_t kovar_vthread_worker_index(void) {
+int64_t kova_vthread_worker_index(void) {
     return current_worker ? (int64_t)current_worker->index : -1;
 }
 
 static bool admission_init(admission_t* admission, size_t max_tasks) {
     admission->max_tasks = max_tasks;
     atomic_init(&admission->steal_count, 0);
-    if (!kovar_os_mutex_init(&admission->gate)) return false;
-    if (kovar_os_cond_init(&admission->drained)) return true;
-    kovar_os_mutex_destroy(&admission->gate);
+    if (!kova_os_mutex_init(&admission->gate)) return false;
+    if (kova_os_cond_init(&admission->drained)) return true;
+    kova_os_mutex_destroy(&admission->gate);
     return false;
 }
 
 static void admission_destroy(admission_t* admission) {
-    kovar_os_cond_destroy(&admission->drained);
-    kovar_os_mutex_destroy(&admission->gate);
+    kova_os_cond_destroy(&admission->drained);
+    kova_os_mutex_destroy(&admission->gate);
 }
 
-static kovar_spawn_err_t admission_status(const admission_t* admission) {
-    if (admission->closing) return KOVAR_SPAWN_SHUTTING_DOWN;
+static kova_spawn_err_t admission_status(const admission_t* admission) {
+    if (admission->closing) return KOVA_SPAWN_SHUTTING_DOWN;
     if (admission->max_tasks && admission->stats.active_tasks >= admission->max_tasks) {
-        return KOVAR_SPAWN_OVERLOADED;
+        return KOVA_SPAWN_OVERLOADED;
     }
-    return KOVAR_SPAWN_OK;
+    return KOVA_SPAWN_OK;
 }
 
 static void admission_accept(admission_t* admission) {
@@ -463,44 +463,44 @@ static void admission_accept(admission_t* admission) {
 }
 
 static void admission_complete(admission_t* admission) {
-    kovar_os_mutex_lock(&admission->gate);
+    kova_os_mutex_lock(&admission->gate);
     ++admission->stats.completed_total;
-    if (--admission->stats.active_tasks == 0) kovar_os_cond_broadcast(&admission->drained);
-    kovar_os_mutex_unlock(&admission->gate);
+    if (--admission->stats.active_tasks == 0) kova_os_cond_broadcast(&admission->drained);
+    kova_os_mutex_unlock(&admission->gate);
 }
 
 static bool admission_wait(admission_t* admission, uint64_t deadline_ns) {
-    kovar_os_mutex_lock(&admission->gate);
+    kova_os_mutex_lock(&admission->gate);
     while (admission->stats.active_tasks &&
-           kovar_os_cond_wait(&admission->drained, &admission->gate, deadline_ns)) {
+           kova_os_cond_wait(&admission->drained, &admission->gate, deadline_ns)) {
         /* Completion and timeouts both recheck the drain predicate. */
     }
     bool idle = admission->stats.active_tasks == 0;
-    kovar_os_mutex_unlock(&admission->gate);
+    kova_os_mutex_unlock(&admission->gate);
     return idle;
 }
 
 static void admission_close(admission_t* admission) {
-    kovar_os_mutex_lock(&admission->gate);
+    kova_os_mutex_lock(&admission->gate);
     admission->closing = true;
-    kovar_os_mutex_unlock(&admission->gate);
+    kova_os_mutex_unlock(&admission->gate);
 }
 
-static kovar_task_stats_t admission_stats(admission_t* admission) {
-    kovar_os_mutex_lock(&admission->gate);
-    kovar_task_stats_t result = admission->stats;
+static kova_task_stats_t admission_stats(admission_t* admission) {
+    kova_os_mutex_lock(&admission->gate);
+    kova_task_stats_t result = admission->stats;
     result.steal_count = atomic_load_explicit(&admission->steal_count, memory_order_relaxed);
-    kovar_os_mutex_unlock(&admission->gate);
+    kova_os_mutex_unlock(&admission->gate);
     return result;
 }
 
 static bool ready_queue_init(ready_queue_t* queue) {
     atomic_init(&queue->has_tasks, false);
-    return kovar_os_mutex_init(&queue->gate);
+    return kova_os_mutex_init(&queue->gate);
 }
 
 static void ready_push(ready_queue_t* queue, ready_task_t* task, bool at_head) {
-    kovar_os_mutex_lock(&queue->gate);
+    kova_os_mutex_lock(&queue->gate);
     bool was_empty = !queue->head;
     if (at_head) {
         task->prev = NULL;
@@ -516,7 +516,7 @@ static void ready_push(ready_queue_t* queue, ready_task_t* task, bool at_head) {
         queue->tail = task;
     }
     if (was_empty) atomic_store_explicit(&queue->has_tasks, true, memory_order_relaxed);
-    kovar_os_mutex_unlock(&queue->gate);
+    kova_os_mutex_unlock(&queue->gate);
 }
 
 static ready_task_t* ready_pop(ready_queue_t* queue, bool at_head) {
@@ -524,7 +524,7 @@ static ready_task_t* ready_pop(ready_queue_t* queue, bool at_head) {
      * queue. Skip locking empty queues, while keeping all link accesses
      * under the gate. A push sets the flag before publishing its work epoch. */
     if (!atomic_load_explicit(&queue->has_tasks, memory_order_relaxed)) return NULL;
-    kovar_os_mutex_lock(&queue->gate);
+    kova_os_mutex_lock(&queue->gate);
     ready_task_t* task = at_head ? queue->head : queue->tail;
     if (task) {
         if (task->prev) task->prev->next = task->next;
@@ -534,16 +534,16 @@ static ready_task_t* ready_pop(ready_queue_t* queue, bool at_head) {
         task->prev = task->next = NULL;
         if (!queue->head) atomic_store_explicit(&queue->has_tasks, false, memory_order_relaxed);
     }
-    kovar_os_mutex_unlock(&queue->gate);
+    kova_os_mutex_unlock(&queue->gate);
     return task;
 }
 
 static void ready_sched_configure_freeze(ready_sched_t* sched, bool enabled) {
-#if KOVAR_CORO_FREEZE_SUPPORTED
+#if KOVA_CORO_FREEZE_SUPPORTED
     if (enabled && sched->stacks.slab) {
         static atomic_flag warned = ATOMIC_FLAG_INIT;
         if (!atomic_flag_test_and_set_explicit(&warned, memory_order_relaxed)) {
-            fputs("kovar: slab stacks take precedence over coroutine freeze\n", stderr);
+            fputs("kova: slab stacks take precedence over coroutine freeze\n", stderr);
         }
     }
     sched->freeze_enabled = enabled && !sched->stacks.slab && !sched->chaos;
@@ -555,7 +555,7 @@ static void ready_sched_configure_freeze(ready_sched_t* sched, bool enabled) {
 
 static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     if (!admission_init(&sched->admission, max_tasks)) return false;
-    if (!kovar_os_cond_init(&sched->work_changed)) goto fail_admission;
+    if (!kova_os_cond_init(&sched->work_changed)) goto fail_admission;
     if (!ready_queue_init(&sched->injection)) goto fail_work;
     if (!ready_queue_init(&sched->local_frozen)) goto fail_injection;
     if (!ready_queue_init(&sched->local_waiting)) goto fail_local_frozen;
@@ -567,41 +567,41 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     atomic_init(&sched->obs_request_tag, 0);
     /* Default stackful fallback uses guarded stacks with no automatic
      * reclaim. A numeric watermark opts in, including 0 (every cached stack). */
-    size_t watermark = KOVAR_STACK_RECLAIM_DISABLED;
-    const char* env_watermark = getenv("KOVAR_STACK_RECLAIM_WATERMARK");
+    size_t watermark = KOVA_STACK_RECLAIM_DISABLED;
+    const char* env_watermark = getenv("KOVA_STACK_RECLAIM_WATERMARK");
     if (env_watermark && *env_watermark >= '0' && *env_watermark <= '9') {
         char* end = NULL;
         errno = 0;
         unsigned long long parsed = strtoull(env_watermark, &end, 10);
         if (!errno && !*end && parsed < SIZE_MAX) watermark = (size_t)parsed;
     }
-    if (!kovar_stack_pool_init(&sched->stacks, 64, watermark)) goto fail_local_waiting;
-    if (!kovar_exec_cache_init(&sched->local_fibers)) {
-        kovar_stack_pool_destroy(&sched->stacks);
+    if (!kova_stack_pool_init(&sched->stacks, 64, watermark)) goto fail_local_waiting;
+    if (!kova_exec_cache_init(&sched->local_fibers)) {
+        kova_stack_pool_destroy(&sched->stacks);
         goto fail_local_waiting;
     }
     /* Slab slots share a mapping and are reclaimed together when idle.
      * Freeze needs its own fixed-VA guarded stack. With regular stacks,
      * freezing and below-SP reclaim apply to shared and private stacks. */
-    if (sched->stacks.slab && watermark != KOVAR_STACK_RECLAIM_DISABLED) {
+    if (sched->stacks.slab && watermark != KOVA_STACK_RECLAIM_DISABLED) {
         static atomic_flag warned = ATOMIC_FLAG_INIT;
         if (!atomic_flag_test_and_set_explicit(&warned, memory_order_relaxed)) {
-            fputs("kovar: slab stacks take precedence over stack reclaim watermark\n", stderr);
+            fputs("kova: slab stacks take precedence over stack reclaim watermark\n", stderr);
         }
-        sched->stacks.reclaim_watermark = KOVAR_STACK_RECLAIM_DISABLED;
+        sched->stacks.reclaim_watermark = KOVA_STACK_RECLAIM_DISABLED;
     }
-    const char* env_freeze = getenv("KOVAR_CORO_FREEZE");
+    const char* env_freeze = getenv("KOVA_CORO_FREEZE");
     ready_sched_configure_freeze(sched, env_freeze && strcmp(env_freeze, "1") == 0);
     return true;
 
 fail_local_waiting:
-    kovar_os_mutex_destroy(&sched->local_waiting.gate);
+    kova_os_mutex_destroy(&sched->local_waiting.gate);
 fail_local_frozen:
-    kovar_os_mutex_destroy(&sched->local_frozen.gate);
+    kova_os_mutex_destroy(&sched->local_frozen.gate);
 fail_injection:
-    kovar_os_mutex_destroy(&sched->injection.gate);
+    kova_os_mutex_destroy(&sched->injection.gate);
 fail_work:
-    kovar_os_cond_destroy(&sched->work_changed);
+    kova_os_cond_destroy(&sched->work_changed);
 fail_admission:
     admission_destroy(&sched->admission);
     return false;
@@ -612,7 +612,7 @@ fail_admission:
  * zero, so the retry cannot observe a task that could publish more work. */
 static bool ready_sched_wait_wakes(ready_sched_t* sched, uint64_t deadline_ns) {
     while (atomic_load_explicit(&sched->in_flight_wakes, memory_order_acquire) != 0) {
-        if (deadline_ns && kovar_monotonic_now_ns() >= deadline_ns) return false;
+        if (deadline_ns && kova_monotonic_now_ns() >= deadline_ns) return false;
 #if defined(_WIN32)
         SwitchToThread();
 #else
@@ -625,16 +625,16 @@ static bool ready_sched_wait_wakes(ready_sched_t* sched, uint64_t deadline_ns) {
 static void ready_sched_destroy(ready_sched_t* sched) {
     (void)ready_sched_wait_wakes(sched, 0);
     if (sched->local_shared_stack) {
-        kovar_stack_release(&sched->stacks, sched->local_shared_stack);
+        kova_stack_release(&sched->stacks, sched->local_shared_stack);
         sched->local_shared_stack = NULL;
     }
-    kovar_exec_cache_clear(&sched->local_fibers);
-    kovar_exec_cache_destroy(&sched->local_fibers);
-    kovar_stack_pool_destroy(&sched->stacks);
-    kovar_os_mutex_destroy(&sched->local_waiting.gate);
-    kovar_os_mutex_destroy(&sched->local_frozen.gate);
-    kovar_os_mutex_destroy(&sched->injection.gate);
-    kovar_os_cond_destroy(&sched->work_changed);
+    kova_exec_cache_clear(&sched->local_fibers);
+    kova_exec_cache_destroy(&sched->local_fibers);
+    kova_stack_pool_destroy(&sched->stacks);
+    kova_os_mutex_destroy(&sched->local_waiting.gate);
+    kova_os_mutex_destroy(&sched->local_frozen.gate);
+    kova_os_mutex_destroy(&sched->injection.gate);
+    kova_os_cond_destroy(&sched->work_changed);
     admission_destroy(&sched->admission);
 }
 
@@ -643,7 +643,7 @@ static void ready_sched_destroy(ready_sched_t* sched) {
 static void publish_work_locked(ready_sched_t* sched) {
     atomic_fetch_add_explicit(&sched->work_epoch, 1, memory_order_seq_cst);
     if (atomic_load_explicit(&sched->sleeping_workers, memory_order_seq_cst) > 0) {
-        kovar_os_cond_signal(&sched->work_changed);
+        kova_os_cond_signal(&sched->work_changed);
     }
 }
 
@@ -654,14 +654,14 @@ static void publish_work_locked(ready_sched_t* sched) {
 static void publish_work_count(ready_sched_t* sched, size_t count) {
     atomic_fetch_add_explicit(&sched->work_epoch, 1, memory_order_seq_cst);
     if (atomic_load_explicit(&sched->sleeping_workers, memory_order_seq_cst) == 0) return;
-    kovar_os_mutex_lock(&sched->admission.gate);
+    kova_os_mutex_lock(&sched->admission.gate);
     size_t sleeping = (size_t)atomic_load_explicit(&sched->sleeping_workers, memory_order_seq_cst);
     if (sleeping && count >= sleeping && count > 1) {
-        kovar_os_cond_broadcast(&sched->work_changed);
+        kova_os_cond_broadcast(&sched->work_changed);
     } else {
-        for (size_t i = 0; i < count && i < sleeping; ++i) kovar_os_cond_signal(&sched->work_changed);
+        for (size_t i = 0; i < count && i < sleeping; ++i) kova_os_cond_signal(&sched->work_changed);
     }
-    kovar_os_mutex_unlock(&sched->admission.gate);
+    kova_os_mutex_unlock(&sched->admission.gate);
 }
 
 static void publish_work_fast(ready_sched_t* sched, bool broadcast) {
@@ -672,13 +672,13 @@ static void flush_wake_batch(void) {
     ready_sched_t* sched = wake_batch.sched;
     if (!sched) return;
     ready_queue_t* queue = &sched->injection;
-    kovar_os_mutex_lock(&queue->gate);
+    kova_os_mutex_lock(&queue->gate);
     wake_batch.head->prev = queue->tail;
     if (queue->tail) queue->tail->next = wake_batch.head;
     else queue->head = wake_batch.head;
     queue->tail = wake_batch.tail;
     atomic_store_explicit(&queue->has_tasks, true, memory_order_relaxed);
-    kovar_os_mutex_unlock(&queue->gate);
+    kova_os_mutex_unlock(&queue->gate);
     size_t count = wake_batch.count;
     wake_batch.sched = NULL;
     wake_batch.head = wake_batch.tail = NULL;
@@ -687,11 +687,11 @@ static void flush_wake_batch(void) {
     atomic_fetch_sub_explicit(&sched->in_flight_wakes, count, memory_order_release);
 }
 
-void kovar_sched_wake_batch_begin(void) {
+void kova_sched_wake_batch_begin(void) {
     ++wake_batch.depth;
 }
 
-void kovar_sched_wake_batch_end(void) {
+void kova_sched_wake_batch_end(void) {
     --wake_batch.depth;
     flush_wake_batch();
 }
@@ -708,36 +708,36 @@ static void append_wake_batch(ready_sched_t* sched, ready_task_t* task) {
 }
 
 static bool obs_query(ready_sched_t* sched, uint32_t epoch, uint64_t request_tag) {
-    kovar_os_mutex_lock(&sched->admission.gate);
+    kova_os_mutex_lock(&sched->admission.gate);
     bool advanced = epoch > atomic_load_explicit(&sched->obs_query_epoch, memory_order_relaxed);
     if (advanced) {
         atomic_store_explicit(&sched->obs_request_tag, request_tag, memory_order_relaxed);
         atomic_store_explicit(&sched->obs_query_epoch, epoch, memory_order_release);
         atomic_fetch_add_explicit(&sched->work_epoch, 1, memory_order_seq_cst);
-        kovar_os_cond_broadcast(&sched->work_changed);
+        kova_os_cond_broadcast(&sched->work_changed);
     }
-    kovar_os_mutex_unlock(&sched->admission.gate);
+    kova_os_mutex_unlock(&sched->admission.gate);
     return advanced;
 }
 
-bool kovar_ws_sched_obs_query(kovar_ws_sched_t* sched, uint32_t epoch) {
+bool kova_ws_sched_obs_query(kova_ws_sched_t* sched, uint32_t epoch) {
     return sched && obs_query(&sched->ready, epoch, 0);
 }
 
-bool kovar_local_sched_obs_query(kovar_local_sched_t* sched, uint32_t epoch) {
+bool kova_local_sched_obs_query(kova_local_sched_t* sched, uint32_t epoch) {
     return sched && obs_query(&sched->ready, epoch, 0);
 }
 
-kovar_sched_obs_worker_t* kovar_ws_sched_obs_worker(kovar_ws_sched_t* sched, size_t index) {
+kova_sched_obs_worker_t* kova_ws_sched_obs_worker(kova_ws_sched_t* sched, size_t index) {
     return sched && index < sched->ready.num_workers ? &sched->ready.workers[index].obs : NULL;
 }
 
-kovar_sched_obs_worker_t* kovar_local_sched_obs_worker(kovar_local_sched_t* sched) {
+kova_sched_obs_worker_t* kova_local_sched_obs_worker(kova_local_sched_t* sched) {
     return sched ? &sched->obs : NULL;
 }
 
-bool kovar_sched_obs_poll(kovar_sched_obs_worker_t* worker, kovar_sched_obs_page_t* page,
-                         kovar_obs_entity_snap_t* out, size_t out_cap) {
+bool kova_sched_obs_poll(kova_sched_obs_worker_t* worker, kova_sched_obs_page_t* page,
+                         kova_obs_entity_snap_t* out, size_t out_cap) {
     if (!worker || !page || !atomic_load_explicit(&worker->page_ready, memory_order_acquire)) {
         return false;
     }
@@ -749,73 +749,73 @@ bool kovar_sched_obs_poll(kovar_sched_obs_worker_t* worker, kovar_sched_obs_page
     return true;
 }
 
-kovar_obs_status_t kovar_ws_sched_obs_snapshot(void* ctx, uint16_t opcode, uint64_t entity_or_tag,
-    uint32_t generation, const uint8_t build_id[KOVAR_OBS_BUILD_ID_BYTES], uint8_t* out, uint32_t* length) {
-    kovar_ws_sched_t* scheduler = ctx;
+kova_obs_status_t kova_ws_sched_obs_snapshot(void* ctx, uint16_t opcode, uint64_t entity_or_tag,
+    uint32_t generation, const uint8_t build_id[KOVA_OBS_BUILD_ID_BYTES], uint8_t* out, uint32_t* length) {
+    kova_ws_sched_t* scheduler = ctx;
     *length = 0;
-    if (!scheduler) return KOVAR_OBS_UNAVAILABLE;
+    if (!scheduler) return KOVA_OBS_UNAVAILABLE;
     ready_sched_t* sched = &scheduler->ready;
-    const bool drill = opcode == KOVAR_OBS_OP_DRILL_DOWN;
-    const bool causal = opcode == KOVAR_OBS_OP_CAUSAL_SLICE;
+    const bool drill = opcode == KOVA_OBS_OP_DRILL_DOWN;
+    const bool causal = opcode == KOVA_OBS_OP_CAUSAL_SLICE;
     const uint32_t epoch = atomic_load_explicit(&sched->obs_query_epoch, memory_order_acquire) + 1;
-    const uint64_t start = kovar_monotonic_now_ns(), deadline = start + UINT64_C(10000000);
-    if (!epoch || !obs_query(sched, epoch, causal ? entity_or_tag : 0)) return KOVAR_OBS_UNAVAILABLE;
+    const uint64_t start = kova_monotonic_now_ns(), deadline = start + UINT64_C(10000000);
+    if (!epoch || !obs_query(sched, epoch, causal ? entity_or_tag : 0)) return KOVA_OBS_UNAVAILABLE;
 
-    _Static_assert(sizeof(kovar_obs_evidence_header_t) == 32, "snapshot header size");
-    _Static_assert(sizeof(kovar_obs_shard_wire_t) == 24, "snapshot shard size");
-    uint16_t workers = sched->num_workers > KOVAR_OBS_SNAPSHOT_WORKERS ?
-        KOVAR_OBS_SNAPSHOT_WORKERS : (uint16_t)sched->num_workers;
-    kovar_obs_evidence_header_t header = { .start_mono_ns = start, .shards = workers,
-        .build_id_bytes = 2 * KOVAR_OBS_BUILD_ID_BYTES };
+    _Static_assert(sizeof(kova_obs_evidence_header_t) == 32, "snapshot header size");
+    _Static_assert(sizeof(kova_obs_shard_wire_t) == 24, "snapshot shard size");
+    uint16_t workers = sched->num_workers > KOVA_OBS_SNAPSHOT_WORKERS ?
+        KOVA_OBS_SNAPSHOT_WORKERS : (uint16_t)sched->num_workers;
+    kova_obs_evidence_header_t header = { .start_mono_ns = start, .shards = workers,
+        .build_id_bytes = 2 * KOVA_OBS_BUILD_ID_BYTES };
     bool partial = causal || workers < sched->num_workers;
     const char* hex = "0123456789abcdef";
     uint8_t* text_id = out + sizeof(header);
-    for (size_t byte = 0; byte < KOVAR_OBS_BUILD_ID_BYTES; ++byte) {
+    for (size_t byte = 0; byte < KOVA_OBS_BUILD_ID_BYTES; ++byte) {
         text_id[2 * byte] = (uint8_t)hex[build_id[byte] >> 4];
         text_id[2 * byte + 1] = (uint8_t)hex[build_id[byte] & 15];
     }
     uint8_t* shards = text_id + header.build_id_bytes;
-    uint8_t* next = shards + workers * sizeof(kovar_obs_shard_wire_t);
+    uint8_t* next = shards + workers * sizeof(kova_obs_shard_wire_t);
     for (uint16_t index = 0; index < workers; ++index) {
-        kovar_sched_obs_worker_t* worker = &sched->workers[index].obs;
+        kova_sched_obs_worker_t* worker = &sched->workers[index].obs;
         bool complete = false;
-        for (unsigned pages = 0; pages < KOVAR_OBS_SNAPSHOT_PAGES && !complete;) {
-            if (kovar_monotonic_now_ns() >= deadline || (drill && header.entities)) break;
-            kovar_sched_obs_page_t page;
-            kovar_obs_entity_snap_t records[KOVAR_OBS_CURSOR_SLOTS];
-            if (!kovar_sched_obs_poll(worker, &page, records, KOVAR_OBS_CURSOR_SLOTS)) {
-                kovar_wait_spin_yield();
+        for (unsigned pages = 0; pages < KOVA_OBS_SNAPSHOT_PAGES && !complete;) {
+            if (kova_monotonic_now_ns() >= deadline || (drill && header.entities)) break;
+            kova_sched_obs_page_t page;
+            kova_obs_entity_snap_t records[KOVA_OBS_CURSOR_SLOTS];
+            if (!kova_sched_obs_poll(worker, &page, records, KOVA_OBS_CURSOR_SLOTS)) {
+                kova_wait_spin_yield();
                 continue;
             }
             ++pages;
             if (page.epoch != epoch) continue;
             complete = page.complete;
             for (size_t i = 0; i < page.count; ++i) {
-                const kovar_obs_entity_snap_t* record = &records[i];
+                const kova_obs_entity_snap_t* record = &records[i];
                 if (drill && (record->entity_id != entity_or_tag || record->generation != generation)) continue;
-                if (header.entities == KOVAR_OBS_PAGE_MAX) {
+                if (header.entities == KOVA_OBS_PAGE_MAX) {
                     partial = true;
                     break;
                 }
-                memcpy(next, record, KOVAR_OBS_ENTITY_WIRE_BYTES);
-                next += KOVAR_OBS_ENTITY_WIRE_BYTES;
+                memcpy(next, record, KOVA_OBS_ENTITY_WIRE_BYTES);
+                next += KOVA_OBS_ENTITY_WIRE_BYTES;
                 ++header.entities;
                 if (drill) break;
             }
         }
         if (!complete && !(drill && header.entities)) partial = true;
-        const kovar_sched_obs_summary_t summary = kovar_sched_obs_summary(worker, epoch, deadline, kovar_monotonic_now_ns());
+        const kova_sched_obs_summary_t summary = kova_sched_obs_summary(worker, epoch, deadline, kova_monotonic_now_ns());
         if (summary.missed_slots) partial = true;
-        const kovar_obs_shard_wire_t shard = {index, summary.ack_epoch, summary.running_since_mono_ns,
-            summary.last_site_id, (summary.in_systemstack ? KOVAR_OBS_SHARD_IN_SYSTEMSTACK : 0u) |
-                (summary.stale ? KOVAR_OBS_SHARD_STALE : 0u) |
-                (summary.missed_slots ? KOVAR_OBS_SHARD_MISSED_SLOTS : 0u)};
+        const kova_obs_shard_wire_t shard = {index, summary.ack_epoch, summary.running_since_mono_ns,
+            summary.last_site_id, (summary.in_systemstack ? KOVA_OBS_SHARD_IN_SYSTEMSTACK : 0u) |
+                (summary.stale ? KOVA_OBS_SHARD_STALE : 0u) |
+                (summary.missed_slots ? KOVA_OBS_SHARD_MISSED_SLOTS : 0u)};
         memcpy(shards + index * sizeof(shard), &shard, sizeof(shard));
     }
-    header.end_mono_ns = kovar_monotonic_now_ns();
+    header.end_mono_ns = kova_monotonic_now_ns();
     memcpy(out, &header, sizeof(header));
     *length = (uint32_t)(next - out);
-    return partial ? KOVAR_OBS_PARTIAL : KOVAR_OBS_OK;
+    return partial ? KOVA_OBS_PARTIAL : KOVA_OBS_OK;
 }
 
 static void queue_task(ready_sched_t* sched, ready_task_t* task, bool resumed) {
@@ -834,26 +834,26 @@ static void publish_task_locked(ready_sched_t* sched, ready_task_t* task, bool r
     publish_work_locked(sched);
 }
 
-static void ready_task_woken(void* owner, kovar_exec_rec_t* rec) {
+static void ready_task_woken(void* owner, kova_exec_rec_t* rec) {
     ready_task_t* task = owner;
     ready_sched_t* sched = task->sched;
     /* The task cannot run until this callback publishes it, so active_tasks
      * is still nonzero. Registering before publication lets destroy reject
      * active==0 while the callback still has a pointer to sched. */
     atomic_fetch_add_explicit(&sched->in_flight_wakes, 1, memory_order_acq_rel);
-    kovar_sched_obs_worker_t* obs = task->obs_owner;
+    kova_sched_obs_worker_t* obs = task->obs_owner;
     if (obs) {
-        kovar_os_mutex_lock(&obs->gate);
-        task->obs_slot->phase = KOVAR_OBS_WAIT_READY;
-        task->progress.since_mono_ns = kovar_monotonic_now_ns();
-        kovar_os_mutex_unlock(&obs->gate);
+        kova_os_mutex_lock(&obs->gate);
+        task->obs_slot->phase = KOVA_OBS_WAIT_READY;
+        task->progress.since_mono_ns = kova_monotonic_now_ns();
+        kova_os_mutex_unlock(&obs->gate);
     }
-    if (task->sim_id) kovar_sim_chaos_trace(sched->chaos, KOVAR_CHAOS_READY, task->sim_id, 0);
-    void* home = kovar_exec_home(rec);
+    if (task->sim_id) kova_sim_chaos_trace(sched->chaos, KOVA_CHAOS_READY, task->sim_id, 0);
+    void* home = kova_exec_home(rec);
     if (home) {
         /* A frozen or promoted task is bound to its home fixed-VA stack, so
          * only that worker (or the local owner) may dispatch it. */
-        bool worker_home = kovar_exec_home_is_worker(rec);
+        bool worker_home = kova_exec_home_is_worker(rec);
         if (worker_home) ready_push(&((ws_worker_t*)home)->frozen_ready, task, true);
         else ready_push(&sched->local_frozen, task, true);
         /* A worker-homed task is only visible to one specific sleeper, so a
@@ -879,95 +879,95 @@ static void ready_task_woken(void* owner, kovar_exec_rec_t* rec) {
     atomic_fetch_sub_explicit(&sched->in_flight_wakes, 1, memory_order_release);
 }
 
-static void ready_deadline_add(void* owner, kovar_wake_target_t* target, uint64_t deadline_ns) {
+static void ready_deadline_add(void* owner, kova_wake_target_t* target, uint64_t deadline_ns) {
     ready_sched_t* sched = ((ready_task_t*)owner)->sched;
-    kovar_os_mutex_lock(&sched->admission.gate);
-    uint64_t previous = kovar_deadline_next(&sched->deadlines);
-    kovar_deadline_insert(&sched->deadlines, target, deadline_ns);
+    kova_os_mutex_lock(&sched->admission.gate);
+    uint64_t previous = kova_deadline_next(&sched->deadlines);
+    kova_deadline_insert(&sched->deadlines, target, deadline_ns);
     atomic_fetch_add_explicit(&sched->deadline_count, 1, memory_order_relaxed);
     if (!previous || deadline_ns < previous) publish_work_locked(sched);
-    kovar_os_mutex_unlock(&sched->admission.gate);
+    kova_os_mutex_unlock(&sched->admission.gate);
 }
 
-static void ready_deadline_remove(void* owner, kovar_wake_target_t* target) {
+static void ready_deadline_remove(void* owner, kova_wake_target_t* target) {
     ready_sched_t* sched = ((ready_task_t*)owner)->sched;
-    kovar_os_mutex_lock(&sched->admission.gate);
-    if (kovar_deadline_remove(&sched->deadlines, target)) {
+    kova_os_mutex_lock(&sched->admission.gate);
+    if (kova_deadline_remove(&sched->deadlines, target)) {
         atomic_fetch_sub_explicit(&sched->deadline_count, 1, memory_order_relaxed);
     }
-    kovar_os_mutex_unlock(&sched->admission.gate);
+    kova_os_mutex_unlock(&sched->admission.gate);
 }
 
-static kovar_wake_target_t* ready_deadline_pop_locked(ready_sched_t* sched, uint64_t now_ns) {
-    kovar_wake_target_t* target = kovar_deadline_pop(&sched->deadlines, now_ns);
+static kova_wake_target_t* ready_deadline_pop_locked(ready_sched_t* sched, uint64_t now_ns) {
+    kova_wake_target_t* target = kova_deadline_pop(&sched->deadlines, now_ns);
     if (target) atomic_fetch_sub_explicit(&sched->deadline_count, 1, memory_order_relaxed);
     return target;
 }
 
-static const kovar_exec_scheduler_ops_t ready_ops = {
+static const kova_exec_scheduler_ops_t ready_ops = {
     ready_task_woken, ready_deadline_add, ready_deadline_remove,
 };
 
-static kovar_spawn_err_t ready_sched_spawn(ready_sched_t* sched, kovar_coro_fn_t fn, void* arg,
-                                         kovar_exec_cache_t* cache) {
+static kova_spawn_err_t ready_sched_spawn(ready_sched_t* sched, kova_coro_fn_t fn, void* arg,
+                                         kova_exec_cache_t* cache) {
     admission_t* admission = &sched->admission;
-    kovar_os_mutex_lock(&admission->gate);
-    kovar_spawn_err_t status = admission_status(admission);
-    if (status == KOVAR_SPAWN_OK) {
+    kova_os_mutex_lock(&admission->gate);
+    kova_spawn_err_t status = admission_status(admission);
+    if (status == KOVA_SPAWN_OK) {
         ready_task_t* task = calloc(1, sizeof(*task));
         if (task) {
             task->rec = sched->freeze_enabled
-                ? kovar_exec_create_deferred(fn, arg, &sched->stacks)
-                : kovar_exec_create(fn, arg, &sched->stacks, cache);
+                ? kova_exec_create_deferred(fn, arg, &sched->stacks)
+                : kova_exec_create(fn, arg, &sched->stacks, cache);
         }
         if (task && task->rec) {
-            kovar_sched_obs_worker_t* obs = sched->local_obs;
+            kova_sched_obs_worker_t* obs = sched->local_obs;
             if (!obs) obs = &sched->workers[admission->stats.spawned_total % sched->num_workers].obs;
             obs_register(obs, task);
             task->sched = sched;
-            kovar_exec_attach(task->rec, task, &ready_ops);
+            kova_exec_attach(task->rec, task, &ready_ops);
             admission_accept(admission);
             if (sched->chaos) {
                 task->sim_id = admission->stats.spawned_total;
                 ++sched->chaos->leaked_tasks;
-                kovar_sim_chaos_trace(sched->chaos, KOVAR_CHAOS_SPAWN, task->sim_id, 0);
+                kova_sim_chaos_trace(sched->chaos, KOVA_CHAOS_SPAWN, task->sim_id, 0);
             }
             publish_task_locked(sched, task, false);
         } else {
             free(task);
-            status = KOVAR_SPAWN_OVERLOADED;
+            status = KOVA_SPAWN_OVERLOADED;
         }
     }
-    kovar_os_mutex_unlock(&admission->gate);
+    kova_os_mutex_unlock(&admission->gate);
     return status;
 }
 
 static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_t* task,
-                          kovar_machine_ctx_t* machine) {
-    kovar_exec_rec_t* rec = task->rec;
-    kovar_stack_t** shared = worker ? &worker->shared_stack : &sched->local_shared_stack;
+                          kova_machine_ctx_t* machine) {
+    kova_exec_rec_t* rec = task->rec;
+    kova_stack_t** shared = worker ? &worker->shared_stack : &sched->local_shared_stack;
     ready_queue_t* frozen_ready = worker ? &worker->frozen_ready : &sched->local_frozen;
     ready_queue_t* waiting = worker ? &worker->waiting : &sched->local_waiting;
-    kovar_exec_rec_t** busy = worker ? &worker->shared_busy : &sched->local_shared_busy;
+    kova_exec_rec_t** busy = worker ? &worker->shared_busy : &sched->local_shared_busy;
     size_t* frozen_count = worker ? &worker->frozen_count : &sched->local_frozen_count;
     /* Eligibility is captured at spawn. Toggling the scheduler flag only
      * changes future spawns, so an in-flight deferred task never reaches the
      * dispatcher without a stack. */
-    const bool freezable = kovar_exec_freezable(rec);
+    const bool freezable = kova_exec_freezable(rec);
     if (freezable) {
-        if (!kovar_exec_home(rec)) {
+        if (!kova_exec_home(rec)) {
             if (*busy) {
                 ready_push(waiting, task, false);
                 return;
             }
-            if (!*shared) *shared = kovar_stack_acquire(&sched->stacks);
+            if (!*shared) *shared = kova_stack_acquire(&sched->stacks);
             if (!*shared) {
                 ready_push(frozen_ready, task, false);
                 return;
             }
-            kovar_exec_bind_shared(rec, *shared, worker ? (void*)worker : (void*)sched,
+            kova_exec_bind_shared(rec, *shared, worker ? (void*)worker : (void*)sched,
                                   worker != NULL);
-        } else if (kovar_exec_is_frozen(rec)) {
+        } else if (kova_exec_is_frozen(rec)) {
             if (*busy) {
                 /* The home stack is leased to a task that returned pinned or
                  * unpromotable. Keep this slice parked until that lease ends
@@ -975,98 +975,98 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
                 ready_push(waiting, task, false);
                 return;
             }
-            if (!*shared) *shared = kovar_stack_acquire(&sched->stacks);
+            if (!*shared) *shared = kova_stack_acquire(&sched->stacks);
             if (!*shared) {
                 ready_push(frozen_ready, task, false);
                 return;
             }
-            if (!kovar_exec_thaw(rec, *shared)) {
+            if (!kova_exec_thaw(rec, *shared)) {
                 /* Defensive: a stack mismatch means the home stack was lost.
                  * Park the slice rather than burning the worker on retries. */
                 ready_push(waiting, task, false);
                 return;
             }
             if (*frozen_count) --*frozen_count;
-        } else if (kovar_exec_on_shared_stack(rec)) {
+        } else if (kova_exec_on_shared_stack(rec)) {
             if (*busy && *busy != rec) {
                 ready_push(waiting, task, false);
                 return;
             }
         }
-        if (kovar_exec_on_shared_stack(rec)) *busy = rec;
+        if (kova_exec_on_shared_stack(rec)) *busy = rec;
     }
-    const bool was_on_shared = freezable && kovar_exec_on_shared_stack(rec);
-    kovar_exec_rec_t* previous_dispatch = dispatching_rec;
+    const bool was_on_shared = freezable && kova_exec_on_shared_stack(rec);
+    kova_exec_rec_t* previous_dispatch = dispatching_rec;
     ready_task_t* previous_chaos_task = chaos_task;
-    kovar_sim_chaos_t* chaos = sched->chaos;
+    kova_sim_chaos_t* chaos = sched->chaos;
     chaos_task = chaos ? task : NULL;
     dispatching_rec = rec;
     if (chaos) {
         ++chaos->dispatches;
-        kovar_sim_chaos_trace(chaos, KOVAR_CHAOS_DISPATCH, task->sim_id, kovar_task_exec_canceled(rec));
+        kova_sim_chaos_trace(chaos, KOVA_CHAOS_DISPATCH, task->sim_id, kova_task_exec_canceled(rec));
     }
-    kovar_sched_obs_worker_t* owner = task->obs_owner;
+    kova_sched_obs_worker_t* owner = task->obs_owner;
     obs_slot_t* slot = task->obs_slot;
-    kovar_sched_obs_worker_t* running = worker ? &worker->obs : sched->local_obs;
-    const uint64_t now = kovar_monotonic_now_ns();
+    kova_sched_obs_worker_t* running = worker ? &worker->obs : sched->local_obs;
+    const uint64_t now = kova_monotonic_now_ns();
     uint64_t dispatch = 0;
     uint32_t site = 0;
     if (owner) {
-        kovar_os_mutex_lock(&owner->gate);
+        kova_os_mutex_lock(&owner->gate);
         dispatch = ++slot->dispatch;
-        slot->phase = KOVAR_OBS_WAIT_RUNNING;
+        slot->phase = KOVA_OBS_WAIT_RUNNING;
         task->progress.since_mono_ns = now;
         task->progress.worker_id = running->worker_id;
-        task->progress.wait_kind = KOVAR_OBS_WAIT_PARKED;
+        task->progress.wait_kind = KOVA_OBS_WAIT_PARKED;
         task->progress.wait_target_id = 0;
         task->progress.wait_target_gen = 0;
         task->progress.async_depth = 0;
         memset(task->progress.async_sites, 0, sizeof(task->progress.async_sites));
         site = task->progress.last_site_id;
-        kovar_os_mutex_unlock(&owner->gate);
+        kova_os_mutex_unlock(&owner->gate);
     }
     ready_task_t* previous_obs_task = obs_task;
-    kovar_sched_obs_worker_t* previous_obs_running = obs_running;
+    kova_sched_obs_worker_t* previous_obs_running = obs_running;
     obs_task = task;
     obs_running = running;
     atomic_store_explicit(&running->last_site_id, site, memory_order_relaxed);
     atomic_store_explicit(&running->running_since_mono_ns, now, memory_order_release);
-    bool finished = kovar_exec_dispatch(rec, machine);
+    bool finished = kova_exec_dispatch(rec, machine);
     atomic_store_explicit(&running->running_since_mono_ns, 0, memory_order_release);
     obs_task = previous_obs_task;
     obs_running = previous_obs_running;
     if (owner) {
-        kovar_os_mutex_lock(&owner->gate);
+        kova_os_mutex_lock(&owner->gate);
         if (finished) {
             slot->task = NULL;
             if (slot->generation != UINT32_MAX) {
                 slot->next_free = owner->free;
                 owner->free = slot;
             }
-        } else if (slot->dispatch == dispatch && slot->phase == KOVAR_OBS_WAIT_RUNNING) {
+        } else if (slot->dispatch == dispatch && slot->phase == KOVA_OBS_WAIT_RUNNING) {
             /* READY publication may let another worker run or even finish the
              * task before dispatch returns. Access the task only if our dispatch
              * still owns the slot and no wake has changed the phase. */
-            slot->phase = KOVAR_OBS_WAIT_PARKED;
-            slot->task->progress.since_mono_ns = kovar_monotonic_now_ns();
+            slot->phase = KOVA_OBS_WAIT_PARKED;
+            slot->task->progress.since_mono_ns = kova_monotonic_now_ns();
         }
-        kovar_os_mutex_unlock(&owner->gate);
+        kova_os_mutex_unlock(&owner->gate);
     }
     dispatching_rec = previous_dispatch;
     chaos_task = previous_chaos_task;
     if (chaos) {
-        kovar_sim_chaos_trace(chaos, finished ? KOVAR_CHAOS_COMPLETE : KOVAR_CHAOS_SUSPEND,
+        kova_sim_chaos_trace(chaos, finished ? KOVA_CHAOS_COMPLETE : KOVA_CHAOS_SUSPEND,
                              task->sim_id, 0);
         if (finished) {
             --chaos->leaked_tasks;
-            if (*kovar_carrier_cleanup_slot(rec)) {
-                kovar_sim_chaos_observe(chaos, KOVAR_SIM_CHAOS_CLEANUP_MISMATCH, task->sim_id, 0);
+            if (*kova_carrier_cleanup_slot(rec)) {
+                kova_sim_chaos_observe(chaos, KOVA_SIM_CHAOS_CLEANUP_MISMATCH, task->sim_id, 0);
             }
         }
     }
     if (finished) {
         if (was_on_shared) *busy = NULL;
-        kovar_exec_recycle(rec, worker ? &worker->fibers : &sched->local_fibers);
+        kova_exec_recycle(rec, worker ? &worker->fibers : &sched->local_fibers);
         free(task);
         admission_complete(&sched->admission);
         if (was_on_shared) {
@@ -1076,9 +1076,9 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     }
     if (!freezable) return;
 
-    if (was_on_shared && kovar_exec_is_frozen(rec)) ++*frozen_count;
+    if (was_on_shared && kova_exec_is_frozen(rec)) ++*frozen_count;
 
-    if (!kovar_exec_on_shared_stack(rec)) {
+    if (!kova_exec_on_shared_stack(rec)) {
         /* Frozen or promoted: the home stack is no longer occupied. */
         if (was_on_shared) {
             *busy = NULL;
@@ -1091,13 +1091,13 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
         /* Pinned mid-flight, or the inline freeze copy failed. The task keeps
          * its fixed-VA stack and the home acquires a fresh one. Safe only when
          * no frozen sibling still references the old stack. */
-        kovar_exec_promote(rec);
+        kova_exec_promote(rec);
         *busy = NULL;
         if (*shared) {
-            kovar_stack_t* replacement = kovar_stack_acquire(&sched->stacks);
+            kova_stack_t* replacement = kova_stack_acquire(&sched->stacks);
             if (replacement) {
                 *shared = replacement;
-                kovar_stack_pool_note_pin_promotion(&sched->stacks);
+                kova_stack_pool_note_pin_promotion(&sched->stacks);
             } else {
                 *shared = NULL;
             }
@@ -1157,15 +1157,15 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
     return NULL;
 }
 
-static ready_task_t* worker_wait_for_work(ws_worker_t* worker, kovar_wake_target_t** expired) {
+static ready_task_t* worker_wait_for_work(ws_worker_t* worker, kova_wake_target_t** expired) {
     ready_sched_t* sched = worker->sched;
     bool stolen = false;
     *expired = NULL;
     if ((worker->pops & 15) == 0 &&
         atomic_load_explicit(&sched->deadline_count, memory_order_relaxed) > 0) {
-        kovar_os_mutex_lock(&sched->admission.gate);
-        *expired = ready_deadline_pop_locked(sched, kovar_monotonic_now_ns());
-        kovar_os_mutex_unlock(&sched->admission.gate);
+        kova_os_mutex_lock(&sched->admission.gate);
+        *expired = ready_deadline_pop_locked(sched, kova_monotonic_now_ns());
+        kova_os_mutex_unlock(&sched->admission.gate);
     }
     ready_task_t* task = worker_take(worker, &stolen);
     if (task) {
@@ -1175,16 +1175,16 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker, kovar_wake_target
         return task;
     }
     if (*expired) return NULL;
-    kovar_os_mutex_lock(&sched->admission.gate);
+    kova_os_mutex_lock(&sched->admission.gate);
     for (;;) {
         obs_boundary(&worker->obs);
-        *expired = ready_deadline_pop_locked(sched, kovar_monotonic_now_ns());
+        *expired = ready_deadline_pop_locked(sched, kova_monotonic_now_ns());
         if (*expired || task || sched->stopped) break;
         /* Close the gap between the optimistic poll and the sleep commit. */
         task = worker_take(worker, &stolen);
         if (task) break;
         uint64_t epoch = atomic_load_explicit(&sched->work_epoch, memory_order_seq_cst);
-        uint64_t deadline = kovar_deadline_next(&sched->deadlines);
+        uint64_t deadline = kova_deadline_next(&sched->deadlines);
         worker->stats.sleeping = true;
         atomic_fetch_add_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
         /* The epoch acquire observes work published before the sleeper
@@ -1200,13 +1200,13 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker, kovar_wake_target
         if (obs_needs_tick(&worker->obs)) {
             /* Retry a contended registry without spinning or committing to
              * an indefinite sleep after a page was drained. */
-            uint64_t retry = kovar_monotonic_now_ns() + 1000000;
+            uint64_t retry = kova_monotonic_now_ns() + 1000000;
             if (!deadline || retry < deadline) deadline = retry;
         }
         if (!changed && !sched->stopped) {
             do {
                 ++worker->stats.idle_wait_count;
-            } while (kovar_os_cond_wait(&sched->work_changed, &sched->admission.gate, deadline) &&
+            } while (kova_os_cond_wait(&sched->work_changed, &sched->admission.gate, deadline) &&
                      epoch == atomic_load_explicit(&sched->work_epoch, memory_order_seq_cst));
         }
         atomic_fetch_sub_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
@@ -1218,44 +1218,44 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker, kovar_wake_target
         if (stolen) atomic_fetch_add_explicit(&sched->admission.steal_count, 1,
                                               memory_order_relaxed);
     }
-    kovar_os_mutex_unlock(&sched->admission.gate);
+    kova_os_mutex_unlock(&sched->admission.gate);
     return task;
 }
 
 static void worker_main(void* arg) {
     ws_worker_t* worker = arg;
     ready_sched_t* sched = worker->sched;
-    kovar_machine_ctx_t machine = {0};
+    kova_machine_ctx_t machine = {0};
     bool converted;
-    bool prepared = kovar_stack_enter_thread(&machine, &converted);
-    kovar_os_mutex_lock(&sched->admission.gate);
+    bool prepared = kova_stack_enter_thread(&machine, &converted);
+    kova_os_mutex_lock(&sched->admission.gate);
     ++sched->started;
     if (!prepared) sched->startup_failed = true;
-    kovar_os_cond_broadcast(&sched->work_changed);
-    kovar_os_mutex_unlock(&sched->admission.gate);
+    kova_os_cond_broadcast(&sched->work_changed);
+    kova_os_mutex_unlock(&sched->admission.gate);
     if (!prepared) return;
 
     current_worker = worker;
     for (;;) {
         obs_boundary(&worker->obs);
-        kovar_wake_target_t* expired;
+        kova_wake_target_t* expired;
         ready_task_t* task = worker_wait_for_work(worker, &expired);
         if (!task && !expired) break;
-        if (expired) kovar_deadline_deliver(expired);
+        if (expired) kova_deadline_deliver(expired);
         if (task) dispatch_task(sched, worker, task, &machine);
     }
-    kovar_exec_cache_clear(&worker->fibers);
+    kova_exec_cache_clear(&worker->fibers);
     current_worker = NULL;
-    kovar_stack_leave_thread(converted);
+    kova_stack_leave_thread(converted);
 }
 
 static void workers_stop(ready_sched_t* sched, size_t started) {
-    kovar_os_mutex_lock(&sched->admission.gate);
+    kova_os_mutex_lock(&sched->admission.gate);
     sched->stopped = true;
     atomic_fetch_add_explicit(&sched->work_epoch, 1, memory_order_relaxed);
-    kovar_os_cond_broadcast(&sched->work_changed);
-    kovar_os_mutex_unlock(&sched->admission.gate);
-    for (size_t i = 0; i < started; ++i) kovar_os_thread_join(sched->workers[i].thread);
+    kova_os_cond_broadcast(&sched->work_changed);
+    kova_os_mutex_unlock(&sched->admission.gate);
+    for (size_t i = 0; i < started; ++i) kova_os_thread_join(sched->workers[i].thread);
 }
 
 static size_t default_workers(void) {
@@ -1270,8 +1270,8 @@ static size_t default_workers(void) {
     return count <= 32 ? (size_t)count : 32;
 }
 
-kovar_ws_sched_t* kovar_ws_sched_create(size_t num_workers, size_t max_tasks) {
-    kovar_ws_sched_t* manager = calloc(1, sizeof(*manager));
+kova_ws_sched_t* kova_ws_sched_create(size_t num_workers, size_t max_tasks) {
+    kova_ws_sched_t* manager = calloc(1, sizeof(*manager));
     if (!manager) return NULL;
     ready_sched_t* sched = &manager->ready;
     if (!ready_sched_init(sched, max_tasks)) {
@@ -1292,51 +1292,51 @@ kovar_ws_sched_t* kovar_ws_sched_create(size_t num_workers, size_t max_tasks) {
         worker->sched = sched;
         worker->index = initialized;
         atomic_init(&worker->run_next, NULL);
-        if (!kovar_exec_cache_init(&worker->fibers)) goto fail;
+        if (!kova_exec_cache_init(&worker->fibers)) goto fail;
         if (!ready_queue_init(&worker->deque)) {
-            kovar_exec_cache_destroy(&worker->fibers);
+            kova_exec_cache_destroy(&worker->fibers);
             goto fail;
         }
         if (!ready_queue_init(&worker->frozen_ready)) {
-            kovar_os_mutex_destroy(&worker->deque.gate);
-            kovar_exec_cache_destroy(&worker->fibers);
+            kova_os_mutex_destroy(&worker->deque.gate);
+            kova_exec_cache_destroy(&worker->fibers);
             goto fail;
         }
         if (!ready_queue_init(&worker->waiting)) {
-            kovar_os_mutex_destroy(&worker->frozen_ready.gate);
-            kovar_os_mutex_destroy(&worker->deque.gate);
-            kovar_exec_cache_destroy(&worker->fibers);
+            kova_os_mutex_destroy(&worker->frozen_ready.gate);
+            kova_os_mutex_destroy(&worker->deque.gate);
+            kova_exec_cache_destroy(&worker->fibers);
             goto fail;
         }
         if (!obs_init(&worker->obs, sched, (uint32_t)initialized)) {
-            kovar_os_mutex_destroy(&worker->waiting.gate);
-            kovar_os_mutex_destroy(&worker->frozen_ready.gate);
-            kovar_os_mutex_destroy(&worker->deque.gate);
-            kovar_exec_cache_destroy(&worker->fibers);
+            kova_os_mutex_destroy(&worker->waiting.gate);
+            kova_os_mutex_destroy(&worker->frozen_ready.gate);
+            kova_os_mutex_destroy(&worker->deque.gate);
+            kova_exec_cache_destroy(&worker->fibers);
             goto fail;
         }
     }
     for (; started < sched->num_workers; ++started) {
         ws_worker_t* worker = &sched->workers[started];
-        if (!kovar_os_worker_start(&worker->thread, worker_main, worker)) goto fail;
+        if (!kova_os_worker_start(&worker->thread, worker_main, worker)) goto fail;
     }
-    kovar_os_mutex_lock(&sched->admission.gate);
+    kova_os_mutex_lock(&sched->admission.gate);
     while (sched->started != started) {
-        kovar_os_cond_wait(&sched->work_changed, &sched->admission.gate, 0);
+        kova_os_cond_wait(&sched->work_changed, &sched->admission.gate, 0);
     }
     bool failed = sched->startup_failed;
-    kovar_os_mutex_unlock(&sched->admission.gate);
+    kova_os_mutex_unlock(&sched->admission.gate);
     if (!failed) return manager;
 
 fail:
     if (started) workers_stop(sched, started);
     for (size_t i = 0; i < initialized; ++i) {
-        kovar_exec_cache_clear(&sched->workers[i].fibers);
+        kova_exec_cache_clear(&sched->workers[i].fibers);
         obs_destroy(&sched->workers[i].obs);
-        kovar_exec_cache_destroy(&sched->workers[i].fibers);
-        kovar_os_mutex_destroy(&sched->workers[i].deque.gate);
-        kovar_os_mutex_destroy(&sched->workers[i].frozen_ready.gate);
-        kovar_os_mutex_destroy(&sched->workers[i].waiting.gate);
+        kova_exec_cache_destroy(&sched->workers[i].fibers);
+        kova_os_mutex_destroy(&sched->workers[i].deque.gate);
+        kova_os_mutex_destroy(&sched->workers[i].frozen_ready.gate);
+        kova_os_mutex_destroy(&sched->workers[i].waiting.gate);
     }
     free_workers(sched->workers);
     ready_sched_destroy(sched);
@@ -1344,85 +1344,85 @@ fail:
     return NULL;
 }
 
-kovar_spawn_err_t kovar_ws_sched_spawn(kovar_ws_sched_t* sched, kovar_coro_fn_t fn, void* arg) {
-    if (!sched) return KOVAR_SPAWN_SHUTTING_DOWN;
+kova_spawn_err_t kova_ws_sched_spawn(kova_ws_sched_t* sched, kova_coro_fn_t fn, void* arg) {
+    if (!sched) return KOVA_SPAWN_SHUTTING_DOWN;
     ws_worker_t* worker = current_worker;
-    kovar_exec_cache_t* cache = worker && worker->sched == &sched->ready ? &worker->fibers : NULL;
+    kova_exec_cache_t* cache = worker && worker->sched == &sched->ready ? &worker->fibers : NULL;
     return ready_sched_spawn(&sched->ready, fn, arg, cache);
 }
 
-bool kovar_ws_sched_wait_idle(kovar_ws_sched_t* sched, uint64_t deadline_ns) {
+bool kova_ws_sched_wait_idle(kova_ws_sched_t* sched, uint64_t deadline_ns) {
     if (!sched || (current_worker && current_worker->sched == &sched->ready)) return false;
     return admission_wait(&sched->ready.admission, deadline_ns) &&
            ready_sched_wait_wakes(&sched->ready, deadline_ns);
 }
 
-void kovar_ws_sched_destroy(kovar_ws_sched_t* sched) {
+void kova_ws_sched_destroy(kova_ws_sched_t* sched) {
     if (!sched) return;
     admission_close(&sched->ready.admission);
-    if (!kovar_ws_sched_wait_idle(sched, 0)) abort();
+    if (!kova_ws_sched_wait_idle(sched, 0)) abort();
     workers_stop(&sched->ready, sched->ready.num_workers);
     for (size_t i = 0; i < sched->ready.num_workers; ++i) {
-        kovar_exec_cache_clear(&sched->ready.workers[i].fibers);
+        kova_exec_cache_clear(&sched->ready.workers[i].fibers);
         obs_destroy(&sched->ready.workers[i].obs);
-        kovar_exec_cache_destroy(&sched->ready.workers[i].fibers);
+        kova_exec_cache_destroy(&sched->ready.workers[i].fibers);
         if (sched->ready.workers[i].shared_stack) {
-            kovar_stack_release(&sched->ready.stacks, sched->ready.workers[i].shared_stack);
+            kova_stack_release(&sched->ready.stacks, sched->ready.workers[i].shared_stack);
             sched->ready.workers[i].shared_stack = NULL;
         }
-        kovar_os_mutex_destroy(&sched->ready.workers[i].deque.gate);
-        kovar_os_mutex_destroy(&sched->ready.workers[i].frozen_ready.gate);
-        kovar_os_mutex_destroy(&sched->ready.workers[i].waiting.gate);
+        kova_os_mutex_destroy(&sched->ready.workers[i].deque.gate);
+        kova_os_mutex_destroy(&sched->ready.workers[i].frozen_ready.gate);
+        kova_os_mutex_destroy(&sched->ready.workers[i].waiting.gate);
     }
     free_workers(sched->ready.workers);
     ready_sched_destroy(&sched->ready);
     free(sched);
 }
 
-kovar_task_stats_t kovar_ws_sched_stats(kovar_ws_sched_t* sched) {
-    return sched ? admission_stats(&sched->ready.admission) : (kovar_task_stats_t){0};
+kova_task_stats_t kova_ws_sched_stats(kova_ws_sched_t* sched) {
+    return sched ? admission_stats(&sched->ready.admission) : (kova_task_stats_t){0};
 }
 
-kovar_stack_stats_t kovar_ws_sched_stack_stats(kovar_ws_sched_t* sched) {
-    return sched ? kovar_stack_pool_stats(&sched->ready.stacks) : (kovar_stack_stats_t){0};
+kova_stack_stats_t kova_ws_sched_stack_stats(kova_ws_sched_t* sched) {
+    return sched ? kova_stack_pool_stats(&sched->ready.stacks) : (kova_stack_stats_t){0};
 }
 
-kovar_coro_slab_stats_t kovar_ws_sched_slab_stats(kovar_ws_sched_t* sched) {
-    return kovar_stack_pool_slab_stats(sched ? &sched->ready.stacks : NULL);
+kova_coro_slab_stats_t kova_ws_sched_slab_stats(kova_ws_sched_t* sched) {
+    return kova_stack_pool_slab_stats(sched ? &sched->ready.stacks : NULL);
 }
 
-size_t kovar_ws_sched_num_workers(const kovar_ws_sched_t* sched) {
+size_t kova_ws_sched_num_workers(const kova_ws_sched_t* sched) {
     return sched ? sched->ready.num_workers : 0;
 }
 
-void kovar_ws_sched_set_freeze(kovar_ws_sched_t* sched, bool enabled) {
+void kova_ws_sched_set_freeze(kova_ws_sched_t* sched, bool enabled) {
     if (!sched) return;
-    kovar_os_mutex_lock(&sched->ready.admission.gate);
+    kova_os_mutex_lock(&sched->ready.admission.gate);
     ready_sched_configure_freeze(&sched->ready, enabled);
-    kovar_os_mutex_unlock(&sched->ready.admission.gate);
+    kova_os_mutex_unlock(&sched->ready.admission.gate);
 }
 
-size_t kovar_ws_sched_reclaim_idle_stacks(kovar_ws_sched_t* sched) {
+size_t kova_ws_sched_reclaim_idle_stacks(kova_ws_sched_t* sched) {
     if (!sched) return 0;
     size_t reclaimed = 0;
     for (size_t i = 0; i < sched->ready.num_workers; ++i) {
-        reclaimed += kovar_exec_cache_clear(&sched->ready.workers[i].fibers);
+        reclaimed += kova_exec_cache_clear(&sched->ready.workers[i].fibers);
     }
-    return reclaimed + kovar_stack_pool_reclaim_all(&sched->ready.stacks);
+    return reclaimed + kova_stack_pool_reclaim_all(&sched->ready.stacks);
 }
 
-bool kovar_ws_sched_worker_stats(kovar_ws_sched_t* sched, size_t index, kovar_ws_worker_stats_t* out) {
+bool kova_ws_sched_worker_stats(kova_ws_sched_t* sched, size_t index, kova_ws_worker_stats_t* out) {
     if (!sched || !out || index >= sched->ready.num_workers) return false;
-    kovar_os_mutex_lock(&sched->ready.admission.gate);
+    kova_os_mutex_lock(&sched->ready.admission.gate);
     *out = sched->ready.workers[index].stats;
     out->dispatch_count = atomic_load_explicit(&sched->ready.workers[index].dispatch_count,
                                                memory_order_relaxed);
-    kovar_os_mutex_unlock(&sched->ready.admission.gate);
+    kova_os_mutex_unlock(&sched->ready.admission.gate);
     return true;
 }
 
-kovar_local_sched_t* kovar_local_sched_create(size_t max_tasks) {
-    kovar_local_sched_t* sched = calloc(1, sizeof(*sched));
+kova_local_sched_t* kova_local_sched_create(size_t max_tasks) {
+    kova_local_sched_t* sched = calloc(1, sizeof(*sched));
     if (!sched) return NULL;
     if (!ready_sched_init(&sched->ready, max_tasks)) {
         free(sched);
@@ -1434,20 +1434,20 @@ kovar_local_sched_t* kovar_local_sched_create(size_t max_tasks) {
         return NULL;
     }
     sched->ready.local_obs = &sched->obs;
-    sched->owner = kovar_os_thread_id();
+    sched->owner = kova_os_thread_id();
     return sched;
 }
 
-kovar_spawn_err_t kovar_local_sched_spawn(kovar_local_sched_t* sched, kovar_coro_fn_t fn, void* arg) {
-    if (!sched) return KOVAR_SPAWN_SHUTTING_DOWN;
-    kovar_exec_cache_t* cache = kovar_os_thread_is_current(sched->owner) ? &sched->ready.local_fibers : NULL;
+kova_spawn_err_t kova_local_sched_spawn(kova_local_sched_t* sched, kova_coro_fn_t fn, void* arg) {
+    if (!sched) return KOVA_SPAWN_SHUTTING_DOWN;
+    kova_exec_cache_t* cache = kova_os_thread_is_current(sched->owner) ? &sched->ready.local_fibers : NULL;
     return ready_sched_spawn(&sched->ready, fn, arg, cache);
 }
 
-bool kovar_sim_chaos_attach(kovar_local_sched_t* manager, kovar_sim_chaos_t* chaos) {
-    if (!manager || !kovar_os_thread_is_current(manager->owner) || manager->draining) return false;
+bool kova_sim_chaos_attach(kova_local_sched_t* manager, kova_sim_chaos_t* chaos) {
+    if (!manager || !kova_os_thread_is_current(manager->owner) || manager->draining) return false;
     ready_sched_t* sched = &manager->ready;
-    kovar_os_mutex_lock(&sched->admission.gate);
+    kova_os_mutex_lock(&sched->admission.gate);
     bool idle = !sched->admission.stats.active_tasks &&
                 !atomic_load_explicit(&sched->in_flight_wakes, memory_order_acquire);
     if (idle && (!chaos || !chaos->leaked_tasks)) {
@@ -1456,49 +1456,49 @@ bool kovar_sim_chaos_attach(kovar_local_sched_t* manager, kovar_sim_chaos_t* cha
     } else {
         idle = false;
     }
-    kovar_os_mutex_unlock(&sched->admission.gate);
+    kova_os_mutex_unlock(&sched->admission.gate);
     return idle;
 }
 
 static ready_task_t* local_take(ready_sched_t* sched) {
     ready_task_t* task = ready_pop(&sched->local_frozen, true);
     if (task) return task;
-    kovar_sim_chaos_t* chaos = sched->chaos;
+    kova_sim_chaos_t* chaos = sched->chaos;
     /* A periodic FIFO turn bounds starvation even at 100% jitter. */
     bool jitter = chaos && (chaos->dispatches & 15) != 15 &&
-                  kovar_sim_chaos_chance(chaos, chaos->yield_jitter_ppm);
+                  kova_sim_chaos_chance(chaos, chaos->yield_jitter_ppm);
     task = ready_pop(&sched->injection, !jitter);
-    if (task && jitter) kovar_sim_chaos_trace(chaos, KOVAR_CHAOS_QUEUE_JITTER, task->sim_id, 0);
+    if (task && jitter) kova_sim_chaos_trace(chaos, KOVA_CHAOS_QUEUE_JITTER, task->sim_id, 0);
     return task;
 }
 
-bool kovar_local_sched_wait_idle(kovar_local_sched_t* manager, uint64_t deadline_ns) {
-    if (!manager || !kovar_os_thread_is_current(manager->owner) || manager->draining) return false;
+bool kova_local_sched_wait_idle(kova_local_sched_t* manager, uint64_t deadline_ns) {
+    if (!manager || !kova_os_thread_is_current(manager->owner) || manager->draining) return false;
     ready_sched_t* sched = &manager->ready;
-    kovar_machine_ctx_t machine = {0};
+    kova_machine_ctx_t machine = {0};
     bool converted;
-    if (!kovar_stack_enter_thread(&machine, &converted)) return false;
+    if (!kova_stack_enter_thread(&machine, &converted)) return false;
     manager->draining = true;
-    kovar_os_mutex_lock(&sched->admission.gate);
+    kova_os_mutex_lock(&sched->admission.gate);
     for (;;) {
         obs_boundary(&manager->obs);
         if (!sched->admission.stats.active_tasks) break;
-        uint64_t now = kovar_monotonic_now_ns();
+        uint64_t now = kova_monotonic_now_ns();
         if (deadline_ns && now >= deadline_ns) break;
-        kovar_wake_target_t* expired = ready_deadline_pop_locked(sched, now);
+        kova_wake_target_t* expired = ready_deadline_pop_locked(sched, now);
         if (expired) {
-            kovar_os_mutex_unlock(&sched->admission.gate);
-            kovar_deadline_deliver(expired);
-            kovar_os_mutex_lock(&sched->admission.gate);
+            kova_os_mutex_unlock(&sched->admission.gate);
+            kova_deadline_deliver(expired);
+            kova_os_mutex_lock(&sched->admission.gate);
             continue;
         }
         ready_task_t* task = local_take(sched);
         if (task) {
-            kovar_os_mutex_unlock(&sched->admission.gate);
+            kova_os_mutex_unlock(&sched->admission.gate);
             dispatch_task(sched, NULL, task, &machine);
-            kovar_os_mutex_lock(&sched->admission.gate);
+            kova_os_mutex_lock(&sched->admission.gate);
         } else {
-            uint64_t next = kovar_deadline_next(&sched->deadlines);
+            uint64_t next = kova_deadline_next(&sched->deadlines);
             if (deadline_ns && (!next || deadline_ns < next)) next = deadline_ns;
             uint64_t epoch = atomic_load_explicit(&sched->work_epoch, memory_order_seq_cst);
             atomic_fetch_add_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
@@ -1507,126 +1507,126 @@ bool kovar_local_sched_wait_idle(kovar_local_sched_t* manager, uint64_t deadline
             task = local_take(sched);
             if (task) {
                 atomic_fetch_sub_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
-                kovar_os_mutex_unlock(&sched->admission.gate);
+                kova_os_mutex_unlock(&sched->admission.gate);
                 dispatch_task(sched, NULL, task, &machine);
-                kovar_os_mutex_lock(&sched->admission.gate);
+                kova_os_mutex_lock(&sched->admission.gate);
                 continue;
             }
             bool changed = epoch != atomic_load_explicit(&sched->work_epoch,
                                                          memory_order_seq_cst);
             if (obs_needs_tick(&manager->obs)) {
-                uint64_t retry = kovar_monotonic_now_ns() + 1000000;
+                uint64_t retry = kova_monotonic_now_ns() + 1000000;
                 if (!next || retry < next) next = retry;
             }
             if (!changed) {
-                kovar_os_cond_wait(&sched->work_changed, &sched->admission.gate, next);
+                kova_os_cond_wait(&sched->work_changed, &sched->admission.gate, next);
             }
             atomic_fetch_sub_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
             if (changed) continue;
         }
     }
     bool idle = sched->admission.stats.active_tasks == 0;
-    kovar_os_mutex_unlock(&sched->admission.gate);
+    kova_os_mutex_unlock(&sched->admission.gate);
     if (idle) idle = ready_sched_wait_wakes(sched, deadline_ns);
     manager->draining = false;
-    kovar_stack_leave_thread(converted);
+    kova_stack_leave_thread(converted);
     return idle;
 }
 
-void kovar_local_sched_destroy(kovar_local_sched_t* sched) {
+void kova_local_sched_destroy(kova_local_sched_t* sched) {
     if (!sched) return;
     admission_close(&sched->ready.admission);
-    if (!kovar_local_sched_wait_idle(sched, 0)) abort();
+    if (!kova_local_sched_wait_idle(sched, 0)) abort();
     obs_destroy(&sched->obs);
     ready_sched_destroy(&sched->ready);
     free(sched);
 }
 
-kovar_task_stats_t kovar_local_sched_stats(kovar_local_sched_t* sched) {
-    return sched ? admission_stats(&sched->ready.admission) : (kovar_task_stats_t){0};
+kova_task_stats_t kova_local_sched_stats(kova_local_sched_t* sched) {
+    return sched ? admission_stats(&sched->ready.admission) : (kova_task_stats_t){0};
 }
 
-kovar_stack_stats_t kovar_local_sched_stack_stats(kovar_local_sched_t* sched) {
-    return sched ? kovar_stack_pool_stats(&sched->ready.stacks) : (kovar_stack_stats_t){0};
+kova_stack_stats_t kova_local_sched_stack_stats(kova_local_sched_t* sched) {
+    return sched ? kova_stack_pool_stats(&sched->ready.stacks) : (kova_stack_stats_t){0};
 }
 
-kovar_coro_slab_stats_t kovar_local_sched_slab_stats(kovar_local_sched_t* sched) {
-    return kovar_stack_pool_slab_stats(sched ? &sched->ready.stacks : NULL);
+kova_coro_slab_stats_t kova_local_sched_slab_stats(kova_local_sched_t* sched) {
+    return kova_stack_pool_slab_stats(sched ? &sched->ready.stacks : NULL);
 }
 
-size_t kovar_local_sched_reclaim_idle_stacks(kovar_local_sched_t* sched) {
+size_t kova_local_sched_reclaim_idle_stacks(kova_local_sched_t* sched) {
     if (!sched) return 0;
-    return kovar_exec_cache_clear(&sched->ready.local_fibers) +
-           kovar_stack_pool_reclaim_all(&sched->ready.stacks);
+    return kova_exec_cache_clear(&sched->ready.local_fibers) +
+           kova_stack_pool_reclaim_all(&sched->ready.stacks);
 }
 
-void kovar_local_sched_set_freeze(kovar_local_sched_t* sched, bool enabled) {
+void kova_local_sched_set_freeze(kova_local_sched_t* sched, bool enabled) {
     if (!sched) return;
-    kovar_os_mutex_lock(&sched->ready.admission.gate);
+    kova_os_mutex_lock(&sched->ready.admission.gate);
     ready_sched_configure_freeze(&sched->ready, enabled);
-    kovar_os_mutex_unlock(&sched->ready.admission.gate);
+    kova_os_mutex_unlock(&sched->ready.admission.gate);
 }
 
 typedef struct {
-    kovar_os_sched_t* sched;
-    kovar_exec_rec_t* rec;
+    kova_os_sched_t* sched;
+    kova_exec_rec_t* rec;
 } os_task_t;
 
 static void os_task_main(void* arg) {
     os_task_t task = *(os_task_t*)arg;
     free(arg);
     current_os_mgr = task.sched;
-    kovar_exec_run_thread(task.rec);
-    kovar_exec_dispose(task.rec);
+    kova_exec_run_thread(task.rec);
+    kova_exec_dispose(task.rec);
     current_os_mgr = NULL;
     admission_complete(&task.sched->admission);
 }
 
-kovar_os_sched_t* kovar_os_sched_create(size_t max_tasks) {
-    kovar_os_sched_t* sched = calloc(1, sizeof(*sched));
+kova_os_sched_t* kova_os_sched_create(size_t max_tasks) {
+    kova_os_sched_t* sched = calloc(1, sizeof(*sched));
     if (!sched) return NULL;
     if (admission_init(&sched->admission, max_tasks)) return sched;
     free(sched);
     return NULL;
 }
 
-kovar_spawn_err_t kovar_os_sched_spawn(kovar_os_sched_t* sched, kovar_coro_fn_t fn, void* arg) {
-    if (!sched) return KOVAR_SPAWN_SHUTTING_DOWN;
+kova_spawn_err_t kova_os_sched_spawn(kova_os_sched_t* sched, kova_coro_fn_t fn, void* arg) {
+    if (!sched) return KOVA_SPAWN_SHUTTING_DOWN;
     admission_t* admission = &sched->admission;
-    kovar_os_mutex_lock(&admission->gate);
-    kovar_spawn_err_t status = admission_status(admission);
-    if (status == KOVAR_SPAWN_OK) {
+    kova_os_mutex_lock(&admission->gate);
+    kova_spawn_err_t status = admission_status(admission);
+    if (status == KOVA_SPAWN_OK) {
         os_task_t* task = calloc(1, sizeof(*task));
         if (task) {
             task->sched = sched;
-            task->rec = kovar_exec_create_thread(fn, arg);
+            task->rec = kova_exec_create_thread(fn, arg);
         }
-        kovar_os_thread_t thread;
-        if (task && task->rec && kovar_os_thread_start(&thread, os_task_main, task)) {
+        kova_os_thread_t thread;
+        if (task && task->rec && kova_os_thread_start(&thread, os_task_main, task)) {
             admission_accept(admission);
-            kovar_os_thread_detach(thread);
+            kova_os_thread_detach(thread);
         } else {
-            if (task && task->rec) kovar_exec_dispose(task->rec);
+            if (task && task->rec) kova_exec_dispose(task->rec);
             free(task);
-            status = KOVAR_SPAWN_OVERLOADED;
+            status = KOVA_SPAWN_OVERLOADED;
         }
     }
-    kovar_os_mutex_unlock(&admission->gate);
+    kova_os_mutex_unlock(&admission->gate);
     return status;
 }
 
-bool kovar_os_sched_wait_idle(kovar_os_sched_t* sched, uint64_t deadline_ns) {
+bool kova_os_sched_wait_idle(kova_os_sched_t* sched, uint64_t deadline_ns) {
     return sched && current_os_mgr != sched && admission_wait(&sched->admission, deadline_ns);
 }
 
-void kovar_os_sched_destroy(kovar_os_sched_t* sched) {
+void kova_os_sched_destroy(kova_os_sched_t* sched) {
     if (!sched) return;
     admission_close(&sched->admission);
-    if (!kovar_os_sched_wait_idle(sched, 0)) abort();
+    if (!kova_os_sched_wait_idle(sched, 0)) abort();
     admission_destroy(&sched->admission);
     free(sched);
 }
 
-kovar_task_stats_t kovar_os_sched_stats(kovar_os_sched_t* sched) {
-    return sched ? admission_stats(&sched->admission) : (kovar_task_stats_t){0};
+kova_task_stats_t kova_os_sched_stats(kova_os_sched_t* sched) {
+    return sched ? admission_stats(&sched->admission) : (kova_task_stats_t){0};
 }

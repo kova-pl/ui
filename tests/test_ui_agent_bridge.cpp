@@ -1,8 +1,8 @@
-#include "kovar/ui/agent_bridge.hpp"
+#include "kova/ui/agent_bridge.hpp"
 
-#include "kovar/common/json.hpp"
-#include "kovar/ui/sim_window.hpp"
-#include "kovar_client.hpp"
+#include "kova/common/json.hpp"
+#include "kova/ui/sim_window.hpp"
+#include "kova_client.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -13,10 +13,10 @@
 #include <stdexcept>
 #include <thread>
 
-using namespace kovar::ui;
-using namespace kovar::view_backend;
-using kovar::common::Json;
-using kovar::common::JsonReader;
+using namespace kova::ui;
+using namespace kova::view_backend;
+using kova::common::Json;
+using kova::common::JsonReader;
 
 namespace {
 
@@ -914,6 +914,56 @@ void failed_undo_retries_original_baseline() {
           history.items()[2].at("value").number<int>() == 1);
 }
 
+void ascii_fastpath_and_unicode_word_boundary_parity() {
+    ViewFixture view;
+    const std::vector<std::string> labels = {
+        "don't_touch",
+        "don't retry",
+        "version 1.2.3,400;50",
+        "namespace:member.field",
+        "hyphen-ated/slash@host",
+        "double  space\r\nnext_line",
+        "Cafe\xcc\x81 decompose",
+        "Straße street",
+        "订单 详情 Alpha",
+    };
+    for (const auto& lbl : labels) {
+        auto& btn = view.add("Button", lbl);
+        view.action(btn, "press");
+    }
+    auto bridge = view.load();
+    std::vector<Controller> ctrls(labels.size());
+    for (size_t i = 0; i < labels.size(); ++i) {
+        bridge->mount(ctrls[i].bind(static_cast<uint32_t>(i + 1)));
+    }
+
+    auto count_matches = [&](std::string_view q) {
+        const Reply r(bridge->query(AgentQuery{.text = std::string(q)}));
+        return r.at("entries").items().size();
+    };
+
+    // UAX #29 WB6/WB7/WB13a/WB13b: apostrophe between letters & underscore join words.
+    check(count_matches("don't") == 1);
+    check(count_matches("don") == 0);
+    check(count_matches("don't_touch") == 1);
+    check(count_matches("touch") == 0);
+    // UAX #29 WB11/WB12: '.' ',' ';' between digits do not split numbers.
+    check(count_matches("1.2.3,400;50") == 1);
+    check(count_matches("400") == 0);
+    // UAX #29 WB6/WB7: ':' and '.' between letters join words.
+    check(count_matches("namespace:member.field") == 1);
+    check(count_matches("member") == 0);
+    // Hyphen, slash, '@' and CRLF ARE word boundaries in UAX #29.
+    check(count_matches("hyphen") == 1 && count_matches("ated") == 1 &&
+          count_matches("slash") == 1 && count_matches("host") == 1);
+    check(count_matches("next_line") == 1);
+    // Diacritic needle ("Café") matches ASCII-folded or NFD-decomposed haystack; non-ASCII needle skips ASCII cleanly.
+    check(count_matches("Café") == 1 && count_matches("CAFE") == 1);
+    check(count_matches("STRASSE") == 1);
+    check(count_matches("ALPHA") == 1);
+    check(count_matches("详情") == 1);
+}
+
 void reveal_and_snapshot_limits() {
     ViewFixture view;
     for (uint32_t i = 0; i < 25; ++i)
@@ -944,7 +994,7 @@ void reveal_and_snapshot_limits() {
     check(std::ranges::none_of(panels, &Panel::open));
 }
 
-constexpr std::string_view kovar_program = R"KOVAR(
+constexpr std::string_view kova_program = R"KOVA(
 import std.collections.{Vec}
 import x.ui.agent
 import x.ui.command_reg
@@ -998,10 +1048,10 @@ fn main() {
     commands.destroy()
     enabled.destroy()
 }
-)KOVAR";
+)KOVA";
 
-int run_kovar(const std::filesystem::path& root, const std::filesystem::path& compiler) {
-    using namespace kovar::ui_tool;
+int run_kova(const std::filesystem::path& root, const std::filesystem::path& compiler) {
+    using namespace kova::ui_tool;
     namespace fs = std::filesystem;
     const ScratchDirectory fixture;
     const auto relative = fs::path("x") / "ui";
@@ -1009,7 +1059,7 @@ int run_kovar(const std::filesystem::path& root, const std::filesystem::path& co
     fs::create_directories(modules);
     for (const auto file : {"agent.kova", "command_reg.kova", "controller.kova", "history.kova", "observe.kova"})
         fs::copy_file(root / relative / file, modules / file);
-    write_file(fixture.path() / "main.kova", kovar_program);
+    write_file(fixture.path() / "main.kova", kova_program);
     const auto result = run_process(compiler, {"run", "main.kova"}, fixture.path());
     if (result.status != 0) std::cerr << result.out << result.err;
     return result.status == 0 ? 0 : 1;
@@ -1019,7 +1069,7 @@ int run_kovar(const std::filesystem::path& root, const std::filesystem::path& co
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 4 && std::string_view(argv[1]) == "--kovar") return run_kovar(argv[2], argv[3]);
+        if (argc == 4 && std::string_view(argv[1]) == "--kova") return run_kova(argv[2], argv[3]);
         stale_handles_and_authentication();
         semantic_resolution();
         same_row_and_virtual_query();
@@ -1039,6 +1089,7 @@ int main(int argc, char** argv) {
         undo_drift_and_keyed_removal();
         failed_undo_retries_original_baseline();
         reveal_and_snapshot_limits();
+        ascii_fastpath_and_unicode_word_boundary_parity();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

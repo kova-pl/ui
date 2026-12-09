@@ -1,11 +1,12 @@
-#include "kovar/ui_host/apple_common.hpp"
-#include "kovar/ui/sim_window.hpp"
-#include "kovar/ui_host/macos_host.hpp"
-#include "kovar/common/json.hpp"
+#include "kova/ui_host/apple_common.hpp"
+#include "kova/ui/sim_window.hpp"
+#include "kova/ui_host/macos_host.hpp"
+#include "kova/common/json.hpp"
 
 #import <Cocoa/Cocoa.h>
 #import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -22,12 +23,12 @@
 
 namespace {
 
-using namespace kovar::ui;
-using kovar::ui_host::MacOsNativeHost;
-using namespace kovar::ui_host;
-using namespace kovar::view_backend;
-using kovar::common::Json;
-using kovar::common::JsonReader;
+using namespace kova::ui;
+using kova::ui_host::MacOsNativeHost;
+using namespace kova::ui_host;
+using namespace kova::view_backend;
+using kova::common::Json;
+using kova::common::JsonReader;
 using enum MountOpcode;
 using enum PrimitiveKind;
 
@@ -100,7 +101,7 @@ bool json_equal(const Json& left, const Json& right) {
 }
 
 std::string read_text(std::string_view relative) {
-    const auto path = std::filesystem::path(KOVAR_UI_SOURCE_DIR) / relative;
+    const auto path = std::filesystem::path(KOVA_UI_SOURCE_DIR) / relative;
     std::ifstream input(path);
     if (!input) throw std::runtime_error("cannot open fixture " + path.string());
     std::ostringstream contents;
@@ -210,11 +211,11 @@ NodeId add(SimWindow& sim, NodeId parent, PrimitiveKind kind, Role role,
 }
 
 struct Workspace {
-    SimWindow sim{{420, 360}, nullptr, kovar::ui::TextBackend::Native};
+    SimWindow sim{{420, 360}, nullptr, kova::ui::TextBackend::Native};
     MacOsNativeHost host;
     NodeId root = add(sim, kNoNode, View, Role::Group, "Workspace", -1, -1);
     NodeId header = add(sim, root, View, Role::Group, "Header", 370, 35);
-    NodeId title = add(sim, header, Text, Role::Heading, "Heading", 160, 26, "Kovar 日本語");
+    NodeId title = add(sim, header, Text, Role::Heading, "Heading", 160, 26, "Kova 日本語");
     NodeId button = add(sim, header, View, Role::Button, "Refresh", 80, 26);
     NodeId button_text = add(sim, button, Text, Role::Text, "Refresh label", 80, 26, "Refresh");
     NodeId image = add(sim, root, Image, Role::Image, "Preview", 76, 34);
@@ -379,6 +380,207 @@ void check_rgba(CGColorRef color, const std::array<int, 4>& expected) {
     }
 }
 
+void test_custom_text_input() {
+    MacOsNativeHost host;
+    auto sim = std::make_shared<SimWindow>(Viewport{240, 160});
+    const auto root = sim->create_node(kNoNode, {.primitive = View});
+    const auto canvas = sim->create_node(root, {.primitive = Canvas, .style = {.height = 160}});
+    const auto content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 340, 260)];
+    const auto container = [[NSView alloc] initWithFrame:NSMakeRect(29, 41, 240, 160)];
+    [content addSubview:container];
+    const auto window = make_human_window(NSMakeRect(80, 90, 340, 260), content);
+    host.attach_to_view((__bridge void*)container);
+    host.apply(sim->commit());
+
+    std::optional<kova::ui::Utf16Range> mark;
+    std::optional<kova::ui::Utf16Range> replacement;
+    kova::ui::Utf16Range selected{};
+    std::u16string text;
+    float caret_y = 30;
+    unsigned commands = 0;
+    bool detach_on_text_query = false;
+    std::weak_ptr<const TextInputClient> bound_surface;
+    auto surface = std::make_shared<TextInputClient>(TextInputClient{
+        .replace_text = [&](auto range, auto value) { replacement = range; text = value; mark.reset(); },
+        .set_marked_text = [&](auto range, auto value, kova::ui::Utf16Range local) {
+            replacement = range;
+            text = value;
+            selected = {local.start + 2, local.end + 2};
+            if (value.empty()) mark.reset();
+            else mark = kova::ui::Utf16Range{2, 2 + static_cast<uint32_t>(value.size())};
+        },
+        .unmark_text = [&] { mark.reset(); },
+        .insert_newline = [&] { commands |= 1; },
+        .delete_backward = [&] { commands |= 2; },
+        .delete_forward = [&] { commands |= 4; },
+        .selection = [&] { return TextSelection{selected.end, selected.start}; },
+        .marked_range = [&] { return mark; },
+        .text_for_range = [&](kova::ui::Utf16Range range) {
+            if (detach_on_text_query) {
+                check(host.bind_text_input(canvas, nullptr));
+                check(!bound_surface.expired(), "the lookup retains its client during the callback");
+            }
+            return text.substr(range.start - 2, range.end - range.start);
+        },
+        .bounds_for_range = [&](kova::ui::Utf16Range range) -> std::optional<kova::ui::Rect> {
+            if (range.start < 2) return {};
+            return kova::ui::Rect{15, caret_y, 4, 12};
+        },
+        .character_index_at = [&](TextPoint point) -> std::optional<uint32_t> {
+            return std::abs(point.x - 15) < 0.01 && std::abs(point.y - caret_y) < 0.01
+                ? std::optional<uint32_t>{2} : std::nullopt;
+        },
+    });
+    check(host.bind_text_input(canvas, surface) && host.focus_text_input(canvas));
+    id<NSTextInputClient> input = (id<NSTextInputClient>)native(host, canvas);
+    check(window.firstResponder == native(host, canvas) && host.focused_editing_node() == canvas);
+
+    [window orderFront:nil];
+    [window makeKeyWindow];
+    check(bind_input(host, sim));
+    unsigned key_events = 0;
+    bool consume_enter = true;
+    sim->on_input_event(canvas, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        const auto& key = std::get<KeyEvent>(event);
+        check(id == canvas && key.key == Key::Enter && key.code == PhysicalKey::Enter && key.timestamp_ms == 18000);
+        ++key_events;
+        return consume_enter;
+    });
+    const auto enter = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0
+        timestamp:18 windowNumber:window.windowNumber context:nil characters:@"\r"
+        charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
+    [NSApp sendEvent:enter];
+    check(key_events == 1 && commands == 0, "consumed key should bypass AppKit text commands");
+    consume_enter = false;
+    [NSApp sendEvent:enter];
+    check(key_events == 2 && commands == 1, "unconsumed key should reach AppKit text commands");
+    check(bind_input(host, {}));
+    commands = 0;
+
+    [input setMarkedText:@"nihao" selectedRange:NSMakeRange(2, 3) replacementRange:NSMakeRange(2, 0)];
+    check(text == u"nihao" && replacement == kova::ui::Utf16Range{2, 2} && host.is_human_editing());
+    [input setMarkedText:[[NSAttributedString alloc] initWithString:@"你𠮷"]
+           selectedRange:NSMakeRange(1, 2) replacementRange:NSMakeRange(NSNotFound, 0)];
+    check(host.has_marked_text() && NSEqualRanges(input.markedRange, NSMakeRange(2, 3)));
+    check(NSEqualRanges(input.selectedRange, NSMakeRange(3, 2)) && !replacement);
+    NSRange actual;
+    check([[input attributedSubstringForProposedRange:NSMakeRange(2, 3) actualRange:&actual].string
+        isEqualToString:@"你𠮷"]);
+    check(NSEqualRanges(actual, NSMakeRange(2, 3)));
+    for (float y : {30.0f, 45.0f}) {
+        caret_y = y;
+        const auto rect = [input firstRectForCharacterRange:NSMakeRange(2, 0) actualRange:&actual];
+        const auto expected = [window convertRectToScreen:
+            [container convertRect:NSMakeRect(15, NSHeight(container.bounds) - y - 12, 4, 12) toView:nil]];
+        check(NSEqualRects(rect, expected) && NSEqualRanges(actual, NSMakeRange(2, 0)));
+        check([input characterIndexForPoint:NSMakePoint(NSMinX(rect), NSMaxY(rect))] == 2);
+    }
+    // Capture the AppKit call without opening a system dictionary window.
+    const auto definition = class_getInstanceMethod(NSView.class,
+        @selector(showDefinitionForAttributedString:atPoint:));
+    __block NSPoint definition_point = NSZeroPoint;
+    __block NSString* definition_text = nil;
+    const auto capture = imp_implementationWithBlock(^(NSView*, NSAttributedString* value, NSPoint point) {
+        definition_text = value.string;
+        definition_point = point;
+    });
+    const auto original = method_setImplementation(definition, capture);
+    const auto shown = host.show_text_definition(canvas, {2, 5});
+    method_setImplementation(definition, original);
+    imp_removeBlock(capture);
+    check(shown && [definition_text isEqualToString:@"你𠮷"]);
+    const auto baseline = NSMakePoint(15, NSHeight(container.bounds) - caret_y - 12);
+    check(NSEqualPoints(definition_point, [native(host, canvas) convertPoint:baseline fromView:container]));
+
+    [input doCommandBySelector:@selector(cancelOperation:)];
+    check(text.empty() && !host.has_marked_text() && !host.is_human_editing());
+    [input setMarkedText:@"你好" selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    [input insertText:@"您好" replacementRange:NSMakeRange(2, 2)];
+    check(text == u"您好" && replacement == kova::ui::Utf16Range{2, 4} && !host.has_marked_text());
+    [input doCommandBySelector:@selector(insertNewline:)];
+    [input doCommandBySelector:@selector(deleteBackward:)];
+    [input doCommandBySelector:@selector(deleteForward:)];
+    check(commands == 7);
+    bound_surface = surface;
+    surface.reset();
+    detach_on_text_query = true;
+    check(!host.show_text_definition(canvas, {2, 4}));
+    check(bound_surface.expired() && window.firstResponder != native(host, canvas));
+    [window close];
+}
+
+void test_input_rebinding() {
+    MacOsNativeHost host({.width = 100, .height = 80});
+    auto scene = std::make_shared<SimWindow>(Viewport{100, 80});
+    const auto node = scene->create_node(kNoNode, {});
+    (void)scene->commit();
+    unsigned cancels = 0;
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == PointerKind::Cancel)
+            ++cancels;
+        return false;
+    });
+    const auto down = PointerEvent{PointerKind::Down, 10, 10, PointerButton::Primary};
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(scene->has_pointer_capture());
+    check(bind_input(host, scene) && scene->has_pointer_capture());
+    auto replacement = std::make_shared<SimWindow>(Viewport{100, 80});
+    check(bind_input(host, replacement));
+    check(!scene->has_pointer_capture() && cancels == 1);
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(scene->has_pointer_capture());
+    check(bind_input(host, {}));
+    check(!scene->has_pointer_capture() && cancels == 2);
+
+    bool dragging = false;
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        const auto* pointer = std::get_if<PointerEvent>(&event);
+        if (!pointer) return false;
+        if (pointer->kind == PointerKind::Down) {
+            check(bind_input(host, replacement));
+            check(!scene->has_pointer_capture() && cancels == 2);
+            dragging = true;
+        } else if (pointer->kind == PointerKind::Cancel) {
+            check(dragging);
+            dragging = false;
+            ++cancels;
+        }
+        return false;
+    });
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(!dragging && !scene->has_pointer_capture() && cancels == 3);
+}
+
+void test_native_transfer() {
+    MacOsNativeHost host;
+    auto* board = [NSPasteboard pasteboardWithUniqueName];
+    const auto transfer = host_transfer(host, (__bridge void*)board);
+    const TransferData expected{
+        {{{"text/plain", {'a', 'b'}}, {"text/html", {'<', 'p', '>'}},
+          {"application/x-kova-cells", {0, 2, 0}}}},
+        {{{"image/webp", {'R', 'I', 'F', 'F', 0}}, {"image/png", {0x89, 0x50, 0}}}},
+    };
+    check(transfer.write_clipboard(expected));
+    check(board.pasteboardItems.count == 2);
+    check([board.pasteboardItems[0].types containsObject:NSPasteboardTypeHTML]);
+    check([board.pasteboardItems[1].types containsObject:NSPasteboardTypePNG]);
+    transfer.read_clipboard([&](auto data) { check(data == expected); });
+
+    [board clearContents];
+    auto* external = [[NSPasteboardItem alloc] init];
+    check([external setString:@"Grüße" forType:NSPasteboardTypeString]);
+    check([board writeObjects:@[external]]);
+    transfer.read_clipboard([](auto data) {
+        const std::string utf8 = "Grüße";
+        check(data && data->size() == 1 &&
+              data->front().formats.at("text/plain") == TransferBytes(utf8.begin(), utf8.end()));
+    });
+    [board releaseGlobally];
+}
+
 void test_native_paint_order() {
     MacOsNativeHost host;
     SimWindow sim({120, 80});
@@ -417,8 +619,8 @@ void test_native_mount_and_parity() {
 
     auto* label = (NSTextField*)native(ws.host, ws.title);
     check([label isKindOfClass:NSTextField.class] && !label.editable);
-    check([label.stringValue isEqualToString:@"Kovar 日本語"]);
-    check(ws.host.text_of(ws.title) == "Kovar 日本語" && ws.host.text_of(ws.input) == "調べる");
+    check([label.stringValue isEqualToString:@"Kova 日本語"]);
+    check(ws.host.text_of(ws.title) == "Kova 日本語" && ws.host.text_of(ws.input) == "調べる");
     auto* input = (NSTextField*)native(ws.host, ws.input);
     check([input isKindOfClass:NSTextField.class] && input.editable && input.selectable);
     check(input.acceptsFirstResponder, "editable control can acquire the AppKit field editor");
@@ -471,7 +673,7 @@ void test_core_text_cache() {
     check(MacOsNativeHost::measure_text("🦀", 0, font_size, 0).lines == 1);
 
     // A measurement and render token can request CoreText's tabular figures.
-    constexpr auto tabular = kovar::ui_host::apple_common::tabular_nums;
+    constexpr auto tabular = kova::ui_host::apple_common::tabular_nums;
     const auto ones = MacOsNativeHost::measure_text("1111", tabular, font_size, unbounded);
     const auto eights = MacOsNativeHost::measure_text("8888", tabular, font_size, unbounded);
     check(ones.w == eights.w && ones.w > 0);
@@ -502,7 +704,16 @@ void test_core_text_cache() {
     const auto label = pipeline.create_node(root, spec);
     (void)pipeline.commit();
     check(pipeline.node(label).bounds.h == expected.h);
-    check(pipeline.text_cache().cache_hits() > 0, "native measurements reused during layout");
+    const auto& bridge = pipeline.text_measure_bridge();
+    check(bridge.cache_misses() == 1, "initial width needs one CoreText measurement");
+    const auto hits = bridge.cache_hits();
+    for (const float width : {299.75f, 300.0f, 299.75f}) {
+        pipeline.resize({width, 120});
+        (void)pipeline.commit();
+        check(pipeline.node(label).bounds.h == expected.h);
+    }
+    check(bridge.cache_hits() > hits && bridge.cache_misses() == 2,
+          "CoreText measurements are reused at each distinct width");
 }
 
 void test_dirty_updates_and_teardown() {
@@ -557,10 +768,26 @@ void test_dirty_updates_and_teardown() {
         canvas.repaint_boundary = false;
         ws.sim.set_style(ws.canvas, canvas);
         batch = ws.sim.commit();
+        check(batch.size() == 0, "Canvas keeps its implicit repaint boundary");
+        check(native(ws.host, ws.canvas).layer == painted && ws.host.layer_backed(ws.canvas));
+        check(native(ws.host, ws.canvas).layerContentsRedrawPolicy == NSViewLayerContentsRedrawOnSetNeedsDisplay);
+
+        auto image = ws.sim.layout().node(ws.image).style;
+        image.repaint_boundary = true;
+        ws.sim.set_style(ws.image, image);
+        batch = ws.sim.commit();
         check(batch.size() == 1 && count_ops(batch, SetRepaintLayer) == 1);
         ws.host.apply(batch);
-        check(native(ws.host, ws.canvas).layer == painted && ws.host.layer_backed(ws.canvas));
-        check(native(ws.host, ws.canvas).layerContentsRedrawPolicy != NSViewLayerContentsRedrawOnSetNeedsDisplay);
+        NSView* image_view = native(ws.host, ws.image);
+        check(image_view.layerContentsRedrawPolicy == NSViewLayerContentsRedrawOnSetNeedsDisplay);
+        CALayer* image_layer = image_view.layer;
+        image.repaint_boundary = false;
+        ws.sim.set_style(ws.image, image);
+        batch = ws.sim.commit();
+        check(batch.size() == 1 && count_ops(batch, SetRepaintLayer) == 1);
+        ws.host.apply(batch);
+        check(image_view.layer == image_layer && ws.host.layer_backed(ws.image));
+        check(image_view.layerContentsRedrawPolicy != NSViewLayerContentsRedrawOnSetNeedsDisplay);
 
         // Apply a copied, unaligned batch and overwrite its bytes immediately.
         const std::string updated = "検索 Montréal 🦀";
@@ -977,7 +1204,7 @@ void test_agent_actions_policies_and_generations() {
             size_t writes = 0;
             MacOsAgentHandle handle;
         };
-        Field project_field{.state = {.value = text_value("Kovar UI")}};
+        Field project_field{.state = {.value = text_value("Kova UI")}};
         Field secret_field{.state = {.value = text_value("fixture-token-initial")}};
         Field redact_field{.state = {.value = text_value("billing@example.invalid"),
                                      .is_set = true}};
@@ -1840,13 +2067,107 @@ void test_agent_dispatch_generation_recheck() {
 
 } // namespace
 
+void test_native_rich_text_spans() {
+    SimWindow sim({240, 80});
+    NodeSpec root_spec;
+    root_spec.style.width = 240;
+    root_spec.style.height = 80;
+    root_spec.style.paint.bg = 0xffffffff;
+    const auto root = sim.create_node(kNoNode, root_spec);
+
+    NodeSpec label_spec{.primitive = PrimitiveKind::Text, .role = Role::Text, .text = "fn 你好()"};
+    label_spec.style.width = 200;
+    label_spec.style.height = 36;
+    label_spec.style.font_size = 20;
+    label_spec.style.paint.color = 0x172033ff;
+    const auto label = sim.create_node(root, label_spec);
+
+    MacOsNativeHost host({.width = 240, .height = 80});
+    host.apply(sim.commit());
+
+    const std::array<TextSpanRun, 2> spans{{
+        {0, 2, 0xe11d48ff, 0, 0},
+        {3, 9, 0x1d4ed8ff, 0xfef08aff, 1},
+    }};
+    sim.set_text_spans(label, spans);
+    host.apply(sim.commit());
+
+    auto* view = (__bridge NSView*)host.native_view_of(label);
+    check(view != nil);
+    NSBitmapImageRep* bitmap = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+    check(bitmap != nil);
+    [view cacheDisplayInRect:view.bounds toBitmapImageRep:bitmap];
+    bool saw_yellow_bg = false;
+    for (NSInteger y = 0; y < bitmap.pixelsHigh && !saw_yellow_bg; ++y) {
+        for (NSInteger x = 0; x < bitmap.pixelsWide; ++x) {
+            NSColor* c = [[bitmap colorAtX:x y:y] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+            if (c && c.redComponent > 0.85 && c.greenComponent > 0.80 && c.blueComponent < 0.65 && c.alphaComponent > 0.5) {
+                saw_yellow_bg = true;
+                break;
+            }
+        }
+    }
+    check(saw_yellow_bg, "expected CoreText span background highlight pixels on macOS");
+}
+
+void test_native_virtual_accessibility() {
+    MacOsNativeHost host;
+    SimWindow sim({160, 90});
+    const auto root = sim.create_node(kNoNode, {});
+    NodeSpec scroll_spec{.primitive = Scroll};
+    scroll_spec.style.height = 40;
+    const auto scroll = sim.create_node(root, scroll_spec);
+    NodeSpec canvas_spec{.primitive = Canvas};
+    canvas_spec.style.height = 120;
+    size_t calls = 0;
+    canvas_spec.virtual_accessibility = [&] {
+        ++calls;
+        return std::vector<VirtualAccessNode>{{.stable_key = "heading", .role = Role::Heading,
+            .label = "Introduction", .value = "Version 2", .metadata = {3, "Chapter"},
+            .bounds_in_surface = {8, 15, 80, 12}}};
+    };
+    const auto canvas = sim.create_node(scroll, std::move(canvas_spec));
+    host.apply(sim.commit());
+    sim.scroll_node(scroll, 0, 20);
+    host.apply(sim.last_batch());
+    check(!sim.assistive_tech_active() && calls == 0);
+    NSView* view = (__bridge NSView*)host.native_view_of(canvas);
+    auto* element = (NSAccessibilityElement*)view.accessibilityChildren.lastObject;
+    check([element isKindOfClass:NSAccessibilityElement.class]);
+    check([element.accessibilityRole isEqualToString:@"AXHeading"]);
+    check([element.accessibilityLabel isEqualToString:@"Introduction"]);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    check([[element accessibilityAttributeValue:@"AXHeadingLevel"] isEqual:@3]);
+#pragma clang diagnostic pop
+    check([element.accessibilityValue isEqualToString:@"Version 2"]);
+    check([element.accessibilityRoleDescription isEqualToString:@"Chapter"]);
+    check(sim.assistive_tech_active() && calls == 1);
+    check(view.accessibilityChildren.lastObject == element);
+    MacOsAgentBridge agent(&host);
+    const auto tree = agent.accessibility_tree_json();
+    check(tree.find("\"heading_level\":3,\"role_description\":\"Chapter\"") != std::string::npos);
+    check(tree.find("\"bounds\":{\"x\":8,\"y\":0,\"w\":80,\"h\":7},\"children\":[]") != std::string::npos);
+    sim.set_assistive_tech_active(false);
+    sim.scroll_node(scroll, 0, 20);
+    host.apply(sim.last_batch());
+    check(calls == 3 && !sim.assistive_tech_active());
+    check(view.accessibilityChildren.count == 0 && sim.assistive_tech_active());
+}
+
 int main() {
     @autoreleasepool {
+        test_input_rebinding();
+        test_native_transfer();
+        std::cout << "PASS native multi-MIME clipboard\n";
         test_native_paint_order();
         std::cout << "PASS native CSS paint order\n";
+        test_native_virtual_accessibility();
         test_native_mount_and_parity();
         std::cout << "PASS native mount and layout/accessibility parity\n";
         test_core_text_cache();
+        test_native_rich_text_spans();
+        std::cout << "PASS CoreText TextSpanRun rich-text rendering\n";
         std::cout << "PASS CoreText measurement and cache\n";
         test_dirty_updates_and_teardown();
         std::cout << "PASS dirty updates, keyed reorder, and teardown\n";
@@ -1856,6 +2177,8 @@ int main() {
         std::cout << "PASS non-activating confirmation preserves focus\n";
         test_ime_and_selection_survive_agent_updates();
         std::cout << "PASS IME and selection survive agent updates\n";
+        test_custom_text_input();
+        std::cout << "PASS custom text input protocol\n";
         test_agent_settings_fixture_parity();
         std::cout << "PASS Settings fixture snapshot parity\n";
         test_agent_actions_policies_and_generations();
@@ -1870,6 +2193,6 @@ int main() {
         std::cout << "PASS agent exact closed integer domains\n";
         test_agent_dispatch_generation_recheck();
         std::cout << "PASS agent dispatch generation recheck\n";
-        std::cout << "13/13 macOS native host contracts passed\n";
+        std::cout << "16/16 macOS native host contracts passed\n";
     }
 }

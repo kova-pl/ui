@@ -1,0 +1,222 @@
+import std.mem.{ArenaMgr, UnsafeCell, malloc, free}
+import x.ui.{BindingSlot, BindingSource, DIRTY_PAINT, MemoHandle, ReactiveGraph, ReadCtx, TrackCtx, WriteCtx, state}
+import x.ui.store.{Lens, Store, store_batch}
+
+@state struct SettingsState {
+    enabled: bool = false,
+    ratio: f64 = 1.5,
+    title: String = "initial",
+}
+
+@state struct AppState {
+    a: i64 = 1,
+    b: i64 = 9,
+    settings: SettingsState = SettingsState {},
+}
+
+struct Settings {
+    enabled: Lens[bool],
+    ratio: Lens[f64],
+    title: Lens[String],
+}
+
+struct Fields {
+    a: Lens[i64],
+    b: Lens[i64],
+    settings: Settings,
+}
+
+struct Probe {
+    fields: Fields,
+    left: MemoHandle,
+    right: MemoHandle,
+    left_runs: i64 = 0,
+    right_runs: i64 = 0,
+    sibling_runs: i64 = 0,
+    diamond_runs: i64 = 0,
+    publishes: i64 = 0,
+    ratio: i64 = 0,
+    shown: i64 = 0,
+}
+
+fn project(write: WriteCtx, initial: AppState) -> Fields {
+    return Fields {
+        a: Lens[i64].create(write, initial.a),
+        b: Lens[i64].create(write, initial.b),
+        settings: Settings {
+            enabled: Lens[bool].create(write, initial.settings.enabled),
+            ratio: Lens[f64].create(write, initial.settings.ratio),
+            title: Lens[String].create(write, initial.settings.title),
+        },
+    }
+}
+
+@no_suspend fn left(track: TrackCtx, ctx: i64) -> i64 {
+    let mut p = unsafe { ptr_load[Probe](ctx, 0) }
+    p.left_runs += 1
+    unsafe { ptr_store[Probe](ctx, 0, p) }
+    return (p.fields.a.get(track) orelse -1) * 2
+}
+
+@no_suspend fn right(track: TrackCtx, ctx: i64) -> i64 {
+    let mut p = unsafe { ptr_load[Probe](ctx, 0) }
+    p.right_runs += 1
+    unsafe { ptr_store[Probe](ctx, 0, p) }
+    let base = p.fields.a.get(track) orelse -1
+    let ratio = p.fields.settings.ratio.get(track) orelse -1.0
+    return base * (ratio as i64)
+}
+
+@no_suspend fn sibling(track: TrackCtx, ctx: i64) -> i64 {
+    let mut p = unsafe { ptr_load[Probe](ctx, 0) }
+    p.sibling_runs += 1
+    unsafe { ptr_store[Probe](ctx, 0, p) }
+    let snapshot = p.fields.b.rx(track) orelse { return -1 }
+    return snapshot.peek_once()
+}
+
+@no_suspend fn diamond(track: TrackCtx, ctx: i64) -> i64 {
+    let p = unsafe { ptr_load[Probe](ctx, 0) }
+    let l = track.pull_memo(p.left) orelse -1
+    let r = track.pull_memo(p.right) orelse -1
+    let mut done = unsafe { ptr_load[Probe](ctx, 0) }
+    assert_eq(r * 2, l * done.ratio)
+    done.diamond_runs += 1
+    unsafe { ptr_store[Probe](ctx, 0, done) }
+    return l + r
+}
+
+fn publish(_slot: BindingSlot, value: i64, ctx: i64) {
+    let mut p = unsafe { ptr_load[Probe](ctx, 0) }
+    p.publishes += 1
+    p.shown = value
+    unsafe { ptr_store[Probe](ctx, 0, p) }
+}
+
+fn observe_sibling(_slot: BindingSlot, value: i64, _ctx: i64) {
+    assert_eq(value, 9)
+}
+
+fn verify(mut write: WriteCtx) {
+    let initial = AppState {}
+    let store = Store[Fields].create(write, |ctx: WriteCtx| project(ctx, initial))
+    let fields = store.fields
+    assert(fields.a.field_id().index != fields.b.field_id().index)
+
+    let ctx = unsafe { malloc(sizeof[Probe]()) }
+    defer { unsafe { free(ctx) } }
+    let owner = write.push_owner()
+    let l = write.create_memo(left, ctx)
+    let r = write.create_memo(right, ctx)
+    let other = write.create_memo(sibling, ctx)
+    let sum = write.create_memo(diamond, ctx)
+    unsafe { ptr_store[Probe](ctx, 0, Probe { fields: fields, left: l, right: r, ratio: 1 }) }
+    assert(write.bind_i64(BindingSource.Memo(other), 1, 0, DIRTY_PAINT, observe_sibling, ctx).is_some())
+    assert(write.bind_i64(BindingSource.Memo(sum), 2, 0, DIRTY_PAINT, publish, ctx).is_some())
+    assert(write.flush_frame())
+    assert_eq(unsafe { ptr_load[Probe](ctx, 0) }.shown, 3)
+
+    let before = unsafe { ptr_load[Probe](ctx, 0) }.sibling_runs
+    assert_eq(before, 1)
+    assert(fields.a.set(write, 5))
+    assert(write.flush_frame())
+    let single = unsafe { ptr_load[Probe](ctx, 0) }
+    assert_eq(single.sibling_runs - before, 0)
+    assert_eq(single.shown, 15)
+
+    let mut next = single
+    next.ratio = 4
+    unsafe { ptr_store[Probe](ctx, 0, next) }
+    assert(store_batch(write, |batch: WriteCtx| {
+        assert(fields.a.set(batch, 6))
+        assert(!store_batch(batch, |inner: WriteCtx| {
+            assert(fields.settings.ratio.set(inner, 4.0))
+            assert(fields.a.set(inner, 7))
+        }))
+        assert(fields.settings.enabled.set(batch, true))
+        assert(fields.settings.title.set(batch, "a long replacement title"))
+        assert_eq(unsafe { ptr_load[Probe](ctx, 0) }.publishes, single.publishes)
+    }))
+
+    let committed = unsafe { ptr_load[Probe](ctx, 0) }
+    assert_eq(committed.left_runs - single.left_runs, 1)
+    assert_eq(committed.right_runs - single.right_runs, 1)
+    assert_eq(committed.diamond_runs - single.diamond_runs, 1)
+    assert_eq(committed.publishes - single.publishes, 1)
+    assert_eq(committed.shown, 42)
+    assert_eq(committed.sibling_runs - before, 0)
+    assert(!write.flush_frame())
+    write.with_read(|read: ReadCtx| {
+        assert_eq(fields.settings.title.peek(read) orelse "", "a long replacement title")
+        assert(fields.settings.enabled.peek(read) orelse false)
+    })
+
+    assert(write.dispose_owner(owner))
+    assert(store.dispose(write))
+    let replacement = Store[Fields].create(write, |ctx: WriteCtx| project(ctx, initial))
+    assert(!fields.a.set(write, 100))
+    write.with_read(|read: ReadCtx| { assert(fields.a.peek(read).is_none()) })
+    assert(replacement.dispose(write))
+    assert_eq(write.active_nodes(), 0)
+}
+
+fn project_value(write: WriteCtx) -> Lens[i64] {
+    return Lens[i64].create(write, 42)
+}
+
+@no_suspend fn read_stale(track: TrackCtx, ctx: i64) -> i64 {
+    let lens = unsafe { ptr_load[Lens[i64]](ctx, 0) }
+    assert(lens.get(track).is_none())
+    assert(lens.rx(track).is_none())
+    return 0
+}
+
+fn verify_graph_replacement() {
+    let saved = UnsafeCell[Option[Store[Lens[i64]]]].create(None)
+    let mut original = ReactiveGraph.create()
+    original.with_write(|write: WriteCtx| {
+        saved.set(Some(Store[Lens[i64]].create(write, project_value)))
+    })
+    original.destroy()
+    let stale = saved.get() orelse {
+        assert_msg(false, "expected store from original graph")
+        return
+    }
+
+    let mut replacement = ReactiveGraph.create()
+    replacement.with_write(|ctx: WriteCtx| {
+        let mut write = ctx
+        let current = Store[Lens[i64]].create(write, project_value)
+        assert(stale.fields.field_id().index == current.fields.field_id().index)
+        assert(stale.fields.field_id().generation == current.fields.field_id().generation)
+
+        write.with_read(|read: ReadCtx| { assert(stale.fields.peek(read).is_none()) })
+        assert(!stale.fields.set(write, 99))
+        assert(!stale.dispose(write))
+
+        let owner = write.push_owner()
+        let probe = unsafe { malloc(sizeof[Lens[i64]]()) }
+        defer { unsafe { free(probe) } }
+        unsafe { ptr_store[Lens[i64]](probe, 0, stale.fields) }
+        let memo = write.create_memo(read_stale, probe)
+        assert_eq(write.refresh_memo(memo) orelse -1, 0)
+        assert(write.dispose_owner(owner))
+
+        write.with_read(|read: ReadCtx| { assert_eq(current.fields.peek(read) orelse -1, 42) })
+        assert(current.fields.set(write, 43))
+        assert(current.dispose(write))
+        assert_eq(write.active_nodes(), 0)
+    })
+    replacement.destroy()
+}
+
+fn main() {
+    let arena = ArenaMgr.create(1048576)
+    defer { arena.destroy() }
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(verify)
+        graph.destroy()
+        verify_graph_replacement()
+    }
+}

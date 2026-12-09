@@ -1,11 +1,11 @@
-#include "kovar/ui/gpu_view.hpp"
+#include "kova/ui/gpu_view.hpp"
 
 #include <atomic>
 #include <cassert>
 #include <limits>
 #include <unordered_map>
 
-namespace kovar::ui {
+namespace kova::ui {
 namespace {
 
 struct Entry {
@@ -89,16 +89,16 @@ struct HatchBridge {
     static void release(int64_t lease) noexcept { HatchRegistry::release(lease); }
 };
 
-} // namespace kovar::ui
+} // namespace kova::ui
 
-extern "C" int64_t kovar_ui_hatch_acquire(int64_t key, uint32_t kind) noexcept {
-    return kovar::ui::HatchBridge::acquire(key, kind);
+extern "C" int64_t kova_ui_hatch_acquire(int64_t key, uint32_t kind) noexcept {
+    return kova::ui::HatchBridge::acquire(key, kind);
 }
 
-extern "C" uint64_t kovar_ui_hatch_resolve(int64_t lease, uint32_t kind) noexcept {
-    return kovar::ui::HatchBridge::resolve(lease, kind);
+extern "C" uint64_t kova_ui_hatch_resolve(int64_t lease, uint32_t kind) noexcept {
+    return kova::ui::HatchBridge::resolve(lease, kind);
 }
 
-extern "C" void kovar_ui_hatch_release(int64_t lease) noexcept {
-    kovar::ui::HatchBridge::release(lease);
+extern "C" void kova_ui_hatch_release(int64_t lease) noexcept {
+    kova::ui::HatchBridge::release(lease);
 }

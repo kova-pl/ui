@@ -1,8 +1,8 @@
-#include "kovar/ui/sim_window.hpp"
-#include "kovar/sema/json.hpp"
-#include "kovar/view_backend/kview_wire.hpp"
-#include "kovar/view_backend/kview_verifier.hpp"
-#include "kovar_client.hpp"
+#include "kova/ui/sim_window.hpp"
+#include "kova/sema/json.hpp"
+#include "kova/view_backend/kview_wire.hpp"
+#include "kova/view_backend/kview_verifier.hpp"
+#include "kova_client.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -11,8 +11,8 @@
 
 namespace {
 
-using namespace kovar::ui;
-using namespace kovar::view_backend;
+using namespace kova::ui;
+using namespace kova::view_backend;
 
 constexpr auto static_shader = R"(
 struct Uniforms {
@@ -23,14 +23,14 @@ struct Uniforms {
     transform: mat4x4f,
 }
 fn shade(uv: vec2f) -> vec4f {
-    // kovar.time is only in a comment.
-    /* /* kovar.time */ kovar.time */
-    return vec4f(uv * kovar.scale, uniforms.brightness, 1.0);
+    // kova.time is only in a comment.
+    /* /* kova.time */ kova.time */
+    return vec4f(uv * kova.scale, uniforms.brightness, 1.0);
 }
 )";
 constexpr auto animated_shader = R"(
 fn shade(uv: vec2f) -> vec4f {
-    return vec4f(uv, sin(kovar /* frame */ . time), 1.0);
+    return vec4f(uv, sin(kova /* frame */ . time), 1.0);
 }
 )";
 
@@ -57,7 +57,7 @@ void validation() {
     rejects("fn shade(uv: vec2f) -> f32 { return 1.0; }");
     rejects("fn shade(uv: vec2f) -> vec4f { return uv; }");
     rejects("fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0; }");
-    rejects("fn shade(uv: vec2f) -> vec4f { return vec4f(kovar.speed); }");
+    rejects("fn shade(uv: vec2f) -> vec4f { return vec4f(kova.speed); }");
     rejects("fn shade(uv: vec2f) -> vec4f { return vec4f(true); }");
     rejects("fn shade(uv: vec2f) -> vec4f { return vec4f(clamp(uv)); }");
     rejects("fn shade(uv: vec2f) -> vec4f { return vec4f(sin(true), 0.0, 0.0, 1.0); }");
@@ -97,20 +97,20 @@ void validation() {
     max_source.push_back(' ');
     rejects(max_source, too_large);
 
-    const std::string kovar_source = "pub fn draw() {\n    ShaderView(\"// comment\\ninvalid\", props)\n}";
-    const auto body = kovar_source.find("// comment");
-    const auto escaped = kovar_source.find("\\n");
-    const auto end = kovar_source.find('"', body);
+    const std::string kova_source = "pub fn draw() {\n    ShaderView(\"// comment\\ninvalid\", props)\n}";
+    const auto body = kova_source.find("// comment");
+    const auto escaped = kova_source.find("\\n");
+    const auto end = kova_source.find('"', body);
     std::vector<size_t> offsets;
     for (auto i = body; i <= end; ++i) {
         offsets.push_back(i);
         if (i == escaped) ++i;
     }
     const auto error = validate_wgsl("// comment\ninvalid").error.value();
-    const auto span = map_wgsl_span(error, "example.kova", kovar_source, offsets);
+    const auto span = map_wgsl_span(error, "example.kova", kova_source, offsets);
     require(error.code == invalid && span.file == "example.kova" && span.line == 2 &&
-            span.col == kovar_source.find("invalid") - kovar_source.find('\n') &&
-            span.end_col - span.col == 7, "decoded WGSL maps to Kovar's original spelling");
+            span.col == kova_source.find("invalid") - kova_source.find('\n') &&
+            span.end_col - span.col == 7, "decoded WGSL maps to Kova's original spelling");
 }
 
 class Recorder final : public ShaderCompositor {
@@ -124,7 +124,7 @@ public:
     void paint_background(NodeId) override { calls += 'B'; }
     bool render_shader(NodeId, const ShaderFrame& frame) override {
         calls += 'R';
-        builtins = frame.kovar;
+        builtins = frame.kova;
         uniform_bytes.assign(frame.uniforms.begin(), frame.uniforms.end());
         return available;
     }
@@ -215,7 +215,7 @@ void compositing() {
 }
 
 void cli(const std::filesystem::path& tool) {
-    using namespace kovar::ui_tool;
+    using namespace kova::ui_tool;
     const ScratchDirectory files;
     const auto source = files.path() / "shader.kova";
     const auto hir = files.path() / "shader.jsonl";
@@ -256,7 +256,7 @@ void cli(const std::filesystem::path& tool) {
     require(recorder.uniform_bytes.size() == sizeof(color), "uniform bytes reach the compositor");
     std::memcpy(color.data(), recorder.uniform_bytes.data(), sizeof(color));
     require(color == std::array{0.25f, 0.4f, 0.75f, 1.0f} && recorder.calls == "BRSC",
-            "Kovar uniform values and layer order reach the compositor");
+            "Kova uniform values and layer order reach the compositor");
     const auto web = files.path() / "web";
     const auto built = run_process(tool, {"build", source.string(), "--target=web", "-o", web.string()});
     require(built.status == 0, built.err);
@@ -265,9 +265,9 @@ void cli(const std::filesystem::path& tool) {
     const auto layer = html.find("<canvas");
     const auto child = html.find("Native child");
     require(layer != html.npos && child != html.npos && layer < child &&
-            html.find("data-kovar-shader-static") != html.npos &&
-            html.find("kovar-ui-shader.mjs") != html.npos &&
-            std::filesystem::is_regular_file(web / "kovar-ui-shader.mjs"), "web emits the shader before its children");
+            html.find("data-kova-shader-static") != html.npos &&
+            html.find("kova-ui-shader.mjs") != html.npos &&
+            std::filesystem::is_regular_file(web / "kova-ui-shader.mjs"), "web emits the shader before its children");
     require(css.find("isolation:isolate") != css.npos && css.find("z-index:-1") != css.npos,
             "web shader stacks inside the container background");
 
@@ -277,7 +277,7 @@ void cli(const std::filesystem::path& tool) {
     const auto column = malformed.find("-> f32") + 3 - line;
     const auto result = run_process(tool, {"check", source.string(), "--format=json"});
     require(result.status == 1, result.out + result.err);
-    const auto report = kovar::sema::JsonReader(result.out).read();
+    const auto report = kova::sema::JsonReader(result.out).read();
     const auto& errors = report.at("diagnostics").items();
     require(errors.size() == 1 && errors.front().at("file").text() == "shader.kova" &&
             errors.front().at("code").text() == "E_UI_WGSL_INVALID" &&

@@ -3,13 +3,13 @@
 #include <map>
 #include <utility>
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
 #include <gtk/gtk.h>
 #endif
 
-namespace kovar::ui_host {
+namespace kova::ui_host {
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
 ui::AgentDecision detail::confirm_native_approval(Gtk4NativeHost& host, std::string_view prompt,
                                                  ui::AgentHost::Time deadline, std::stop_token cancel) {
     const auto mapped = [&] {
@@ -71,7 +71,7 @@ struct Gtk4AgentBridge::Impl {
 
     ui::AgentDecision confirm_native(std::string_view prompt, ui::AgentHost::Time deadline,
                                     std::stop_token cancel) {
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
         if (options.present_non_activating_prompt && host) {
             return detail::confirm_native_approval(*host, prompt, deadline, cancel);
         }
@@ -129,6 +129,10 @@ void Gtk4AgentBridge::set_options(Gtk4AgentOptions options) {
     impl_->options = std::move(options);
 }
 
+std::string Gtk4AgentBridge::accessibility_tree_json() const {
+    return impl_->host ? impl_->host->accessibility_tree_json() : "null";
+}
+
 std::string Gtk4AgentBridge::snapshot() { return impl_->bridge->snapshot(); }
 std::string Gtk4AgentBridge::query(std::string_view request, std::stop_token cancel) {
     return impl_->bridge->query(request, cancel);
@@ -137,4 +141,4 @@ std::string Gtk4AgentBridge::act(std::string_view request, std::stop_token cance
     return impl_->bridge->act(request, cancel);
 }
 
-} // namespace kovar::ui_host
+} // namespace kova::ui_host

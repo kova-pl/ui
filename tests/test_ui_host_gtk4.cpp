@@ -1,7 +1,7 @@
-#include "kovar/common/json.hpp"
-#include "kovar/ui/paint_color.hpp"
-#include "kovar/ui/sim_window.hpp"
-#include "kovar/ui_host/gtk4_host.hpp"
+#include "kova/common/json.hpp"
+#include "kova/ui/paint_color.hpp"
+#include "kova/ui/sim_window.hpp"
+#include "kova/ui_host/gtk4_host.hpp"
 
 #include <algorithm>
 #include <array>
@@ -12,14 +12,21 @@
 #include <iostream>
 #include <source_location>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
 #include "../src/ui_host/gtk4/gtk4_agent_bridge.hpp"
 #include <gtk/gtk.h>
+#if defined(KOVA_GTK4_TEST_X11) && defined(GDK_WINDOWING_X11)
+#include <gdk/x11/gdkx.h>
+#undef None
+#undef Status
+#undef Success
+#endif
 #if defined(__linux__) && GTK_CHECK_VERSION(4, 14, 0) && __has_include(<linux/dma-heap.h>)
 #include <fcntl.h>
 #include <linux/dma-heap.h>
@@ -30,9 +37,9 @@
 
 namespace {
 
-using namespace kovar::ui;
-using namespace kovar::ui_host;
-using namespace kovar::view_backend;
+using namespace kova::ui;
+using namespace kova::ui_host;
+using namespace kova::view_backend;
 using enum CodecId;
 using enum DirtyTier;
 using enum MountOpcode;
@@ -96,8 +103,8 @@ NodeSpec primitive_box(PrimitiveKind primitive, float width, float height,
 
 void set_host_text(Gtk4NativeHost& host, NodeId id, std::string_view text) {
     FrameArena batch(1024);
-    KovarMountOp op{};
-    op.opcode = KOVAR_MOUNT_SET_TEXT;
+    KovaMountOp op{};
+    op.opcode = KOVA_MOUNT_SET_TEXT;
     op.node_id = id;
     op.payload.text = {batch.copy_string(text), 0, 14};
     batch.push(op);
@@ -110,7 +117,7 @@ constexpr std::array<Role, 13> all_roles{
     Role::Status,
 };
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
 template <class Predicate>
 bool render_tree_contains(GskRenderNode* node, const Predicate& matches) {
     if (!node) return false;
@@ -155,14 +162,14 @@ void check_native_paint_and_repaint_layer(Gtk4NativeHost& host, NodeId view) {
     const auto set_paint = [&](uint32_t bg, bool set_bounds) {
         FrameArena batch(1024);
         if (set_bounds) {
-            KovarMountOp bounds{};
-            bounds.opcode = KOVAR_MOUNT_SET_BOUNDS;
+            KovaMountOp bounds{};
+            bounds.opcode = KOVA_MOUNT_SET_BOUNDS;
             bounds.node_id = view;
             bounds.payload.bounds = {host.node(view).bounds, 2};
             batch.push(bounds);
         }
-        KovarMountOp paint{};
-        paint.opcode = KOVAR_MOUNT_SET_PAINT;
+        KovaMountOp paint{};
+        paint.opcode = KOVA_MOUNT_SET_PAINT;
         paint.node_id = view;
         paint.payload.paint = {.bg = bg, .color = 0, .border_color = 0xe7c44bff,
                                .shadow = 2, .backdrop = 0, .radius = 9};
@@ -171,8 +178,8 @@ void check_native_paint_and_repaint_layer(Gtk4NativeHost& host, NodeId view) {
     };
     const auto set_boundary = [&](bool enabled) {
         FrameArena batch(1024);
-        KovarMountOp op{};
-        op.opcode = KOVAR_MOUNT_SET_REPAINT_LAYER;
+        KovaMountOp op{};
+        op.opcode = KOVA_MOUNT_SET_REPAINT_LAYER;
         op.node_id = view;
         op.payload.repaint_layer = enabled;
         batch.push(op);
@@ -255,7 +262,7 @@ void test_all_primitives_and_parity() {
     (void)sim.commit();
 
     Gtk4NativeHost host({800, 1200});
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
     std::string native_error;
     const bool native_started = host.initialize_native(&native_error);
 #endif
@@ -340,7 +347,7 @@ void test_all_primitives_and_parity() {
     check(sanitize_gtk_css_class(" _valid-class_9 ") == std::string("_valid-class_9"),
           "CSS sanitizer rejected a valid identifier");
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
     if (native_started) {
         check(host.native_ready(), "native GTK4 host did not become ready");
         check(host.native_window() != nullptr && host.native_root() != nullptr,
@@ -401,16 +408,16 @@ void test_all_primitives_and_parity() {
             &parent_changes);
 
         FrameArena paint_batch(1024);
-        KovarMountOp paint{};
-        paint.opcode = KOVAR_MOUNT_SET_PAINT;
+        KovaMountOp paint{};
+        paint.opcode = KOVA_MOUNT_SET_PAINT;
         paint.node_id = view;
         paint.payload.paint.bg = 0x1258b980;
         paint_batch.push(paint);
         host.apply(paint_batch.seal());
 
         FrameArena bounds_batch(1024);
-        KovarMountOp bounds{};
-        bounds.opcode = KOVAR_MOUNT_SET_BOUNDS;
+        KovaMountOp bounds{};
+        bounds.opcode = KOVA_MOUNT_SET_BOUNDS;
         bounds.node_id = input;
         bounds.payload.bounds = {{12, 26, 260, 36}, 0};
         bounds_batch.push(bounds);
@@ -432,8 +439,8 @@ void test_all_primitives_and_parity() {
               "SetText did not update the GtkEntry");
         const auto update_composite = [&](NodeId id, const Composite& composite) {
             FrameArena batch(1024);
-            KovarMountOp op{};
-            op.opcode = KOVAR_MOUNT_SET_COMPOSITE;
+            KovaMountOp op{};
+            op.opcode = KOVA_MOUNT_SET_COMPOSITE;
             op.node_id = id;
             op.payload.composite = composite;
             batch.push(op);
@@ -486,10 +493,57 @@ void test_all_primitives_and_parity() {
 #endif
 }
 
+void test_coalesced_shape_dirty_and_same_batch_replace() {
+    FrameArena arena(4096);
+    KovaMountOp root_op{};
+    root_op.opcode = KOVA_MOUNT_CREATE_NODE;
+    root_op.node_id = 1;
+    root_op.payload.create = {{kNoNode, kNoNode}, 1, static_cast<uint8_t>(View),
+                              static_cast<uint8_t>(Role::Group), 0, 0, {}};
+    arena.push(root_op);
+
+    KovaMountOp child_op{};
+    child_op.opcode = KOVA_MOUNT_CREATE_NODE;
+    child_op.node_id = 2;
+    child_op.payload.create = {{1, kNoNode}, 2, static_cast<uint8_t>(Text),
+                               static_cast<uint8_t>(Role::Text), 0, 0, {}};
+    arena.push(child_op);
+
+    // Emit multiple bounds + text updates and a remove + recreate of the same ID in one batch.
+    KovaMountOp bounds{};
+    bounds.opcode = KOVA_MOUNT_SET_BOUNDS;
+    bounds.node_id = 2;
+    bounds.payload.bounds = {{0, 0, 80, 24}, 0};
+    arena.push(bounds);
+
+    KovaMountOp text{};
+    text.opcode = KOVA_MOUNT_SET_TEXT;
+    text.node_id = 2;
+    text.payload.text = {arena.copy_string("stale"), 0, 14};
+    arena.push(text);
+
+    KovaMountOp remove{};
+    remove.opcode = KOVA_MOUNT_REMOVE_NODE;
+    remove.node_id = 2;
+    arena.push(remove);
+
+    arena.push(child_op);
+    bounds.payload.bounds = {{0, 0, 160, 28}, 0};
+    arena.push(bounds);
+    text.payload.text = {arena.copy_string("fresh text"), 0, 16};
+    arena.push(text);
+
+    Gtk4NativeHost host({400, 200});
+    host.apply_mount_batch(arena.seal());
+    check(host.node(2).text == "fresh text");
+    check(host.node(2).text_measurement.width > 0 && host.node(2).text_measurement.height > 0,
+          "recreated text node in same batch must still measure shape");
+}
+
 void test_owned_batch_memory() {
     FrameArena arena(4096);
-    KovarMountOp create{};
-    create.opcode = KOVAR_MOUNT_CREATE_NODE;
+    KovaMountOp create{};
+    create.opcode = KOVA_MOUNT_CREATE_NODE;
     create.node_id = 41;
     create.payload.create = {
         {kNoNode, kNoNode}, 7, static_cast<uint8_t>(Text), static_cast<uint8_t>(Role::Heading),
@@ -497,20 +551,20 @@ void test_owned_batch_memory() {
     };
     arena.push(create);
 
-    KovarMountOp bounds{};
-    bounds.opcode = KOVAR_MOUNT_SET_BOUNDS;
+    KovaMountOp bounds{};
+    bounds.opcode = KOVA_MOUNT_SET_BOUNDS;
     bounds.node_id = 41;
     bounds.payload.bounds = {{0, 0, 180, 40}, 0};
     arena.push(bounds);
 
-    KovarMountOp text{};
-    text.opcode = KOVAR_MOUNT_SET_TEXT;
+    KovaMountOp text{};
+    text.opcode = KOVA_MOUNT_SET_TEXT;
     text.node_id = 41;
     text.payload.text = {arena.copy_string("owned text payload"), 2, 18};
     arena.push(text);
 
-    KovarMountOp composite{};
-    composite.opcode = KOVAR_MOUNT_SET_COMPOSITE;
+    KovaMountOp composite{};
+    composite.opcode = KOVA_MOUNT_SET_COMPOSITE;
     composite.node_id = 41;
     composite.payload.composite = {1, 0, 0, 1, 0, 0, 0.75f, 0, 0};
     arena.push(composite);
@@ -571,7 +625,7 @@ void test_dirty_tiers_and_repaint_isolation() {
     style.composite.opacity = 0.4f;
     sim.set_style(first, style);
     auto batch = sim.commit();
-    check(batch.size() == 1 && batch.op(0).opcode == KOVAR_MOUNT_SET_COMPOSITE,
+    check(batch.size() == 1 && batch.op(0).opcode == KOVA_MOUNT_SET_COMPOSITE,
           "composite tier must emit SetComposite");
     host.apply_mount_batch(batch);
     check(counts(DIRTY_COMPOSITE) == base_composite + 1, "composite tier accounting");
@@ -585,7 +639,7 @@ void test_dirty_tiers_and_repaint_isolation() {
     style.paint.bg = 0xffff0000;
     sim.set_style(first, style);
     batch = sim.commit();
-    check(batch.size() == 1 && batch.op(0).opcode == KOVAR_MOUNT_SET_PAINT,
+    check(batch.size() == 1 && batch.op(0).opcode == KOVA_MOUNT_SET_PAINT,
           "paint tier must emit SetPaint");
     host.apply_mount_batch(batch);
     check(counts(DIRTY_PAINT) == base_paint + 1, "paint tier accounting");
@@ -598,7 +652,7 @@ void test_dirty_tiers_and_repaint_isolation() {
 
     sim.set_text(first, "alpha revised");
     batch = sim.commit();
-    check(batch.size() == 1 && batch.op(0).opcode == KOVAR_MOUNT_SET_TEXT,
+    check(batch.size() == 1 && batch.op(0).opcode == KOVA_MOUNT_SET_TEXT,
           "layout tier must emit SetText");
     host.apply_mount_batch(batch);
     check(counts(DIRTY_LAYOUT) == base_layout + 1, "layout tier accounting");
@@ -805,7 +859,7 @@ void test_prepared_text() {
     const auto wrapped = host.measure_text("Wrapping text across several lines", 0, 16, 48);
     check(wrapped.lines > 1 && wrapped.width <= 48);
     check(host.measure_text("", 0, 16, 48).width == 0);
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
     check(host.prepare_text(digits, 0, 16, 200, true) == prepared);
     check(host.prepare_text(digits, 0, 16, 200, false) != prepared);
     check(prepared->runs.size() == 1 && prepared->runs.front().glyphs.size() == 10);
@@ -824,7 +878,7 @@ void test_prepared_text() {
 #endif
 }
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
 void test_native_text_typography() {
     SimWindow sim({300, 180});
     auto spec = primitive_box(Text, 300, 180);
@@ -941,6 +995,340 @@ void test_native_text_wraps_at_content_width() {
 }
 #endif
 
+#if defined(KOVA_HAVE_GTK4)
+void test_input_rebinding() {
+    Gtk4NativeHost host({100, 80});
+    if (!host.initialize_native()) return;
+    auto scene = std::make_shared<SimWindow>(Viewport{100, 80});
+    const auto node = scene->create_node(kNoNode, {});
+    (void)scene->commit();
+    unsigned cancels = 0;
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == PointerKind::Cancel)
+            ++cancels;
+        return false;
+    });
+    const auto down = PointerEvent{PointerKind::Down, 10, 10, PointerButton::Primary};
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(scene->has_pointer_capture());
+    auto replacement = std::make_shared<SimWindow>(Viewport{100, 80});
+    check(bind_input(host, replacement));
+    check(!scene->has_pointer_capture() && cancels == 1);
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(scene->has_pointer_capture());
+    check(bind_input(host, {}));
+    check(!scene->has_pointer_capture() && cancels == 2);
+
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        const auto* pointer = std::get_if<PointerEvent>(&event);
+        if (!pointer) return false;
+        if (pointer->kind == PointerKind::Move) {
+            check(bind_input(host, replacement));
+            check(!scene->has_pointer_capture() && cancels == 2);
+        } else if (pointer->kind == PointerKind::Cancel) {
+            ++cancels;
+        }
+        return false;
+    });
+    check(bind_input(host, scene));
+    scene->pointer_event(down);
+    check(scene->has_pointer_capture());
+    scene->pointer_event({PointerKind::Move, 20, 20});
+    check(!scene->has_pointer_capture() && cancels == 3);
+}
+
+#if defined(KOVA_GTK4_TEST_X11) && defined(GDK_WINDOWING_X11)
+void check_input_rebinding_from_cursor_notification(bool apply_batch) {
+    Gtk4NativeHost host({100, 80});
+    if (!host.initialize_native()) return;
+    auto* root = host.native_root();
+    auto* display = gtk_widget_get_display(root);
+    if (!GDK_IS_X11_DISPLAY(display)) return;
+    auto* xdisplay = gdk_x11_display_get_xdisplay(display);
+    auto scene = std::make_shared<SimWindow>(Viewport{100, 80});
+    const auto node = scene->create_node(kNoNode, primitive_box(View, 100, 80));
+    scene->set_cursor(node, CursorStyle::Crosshair);
+    host.apply(scene->commit());
+
+    auto* controllers = gtk_widget_observe_controllers(root);
+    const auto controller_count = g_list_model_get_n_items(controllers);
+    g_object_unref(controllers);
+    host.present_native();
+    auto* window = host.native_window();
+    gtk_test_widget_wait_for_draw(window);
+    const graphene_point_t point{20, 20};
+    auto* widget = gtk_widget_pick(root, point.x, point.y, GTK_PICK_DEFAULT);
+    check(widget != nullptr);
+    auto* original_cursor = gdk_cursor_new_from_name("default", nullptr);
+    check(original_cursor != nullptr);
+    gtk_widget_set_cursor(widget, original_cursor);
+    check(bind_input(host, scene));
+
+    auto* native = GTK_NATIVE(window);
+    auto* surface = gtk_native_get_surface(native);
+    const auto xid = gdk_x11_surface_get_xid(surface);
+    Window pointer_root = 0, pointer_child = 0;
+    int old_x = 0, old_y = 0, window_x = 0, window_y = 0;
+    unsigned pointer_mask = 0;
+    const bool restore_pointer = XQueryPointer(xdisplay, xid, &pointer_root, &pointer_child,
+        &old_x, &old_y, &window_x, &window_y, &pointer_mask);
+    graphene_point_t native_point{};
+    check(gtk_widget_compute_point(root, window, &point, &native_point));
+    double offset_x = 0, offset_y = 0;
+    gtk_native_get_surface_transform(native, &offset_x, &offset_y);
+    const auto scale = gdk_surface_get_scale_factor(surface);
+    const auto x = std::lround((native_point.x - offset_x) * scale);
+    const auto y = std::lround((native_point.y - offset_y) * scale);
+    XWarpPointer(xdisplay, 0, xid, 0, 0, 0, 0, x - 1, y);
+    XWarpPointer(xdisplay, 0, xid, 0, 0, 0, 0, x, y);
+    XFlush(xdisplay);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (gtk_widget_get_cursor(widget) == original_cursor && std::chrono::steady_clock::now() < deadline) {
+        if (!g_main_context_iteration(nullptr, FALSE)) g_usleep(1000);
+    }
+    auto* installed = gtk_widget_get_cursor(widget);
+    const auto* cursor_name = installed ? gdk_cursor_get_name(installed) : nullptr;
+    check(cursor_name && std::string_view(cursor_name) == "crosshair");
+
+    struct Rebind {
+        Gtk4NativeHost& host;
+        std::shared_ptr<SimWindow> scene;
+        unsigned notifications = 0;
+    } rebind{host, std::make_shared<SimWindow>(Viewport{100, 80})};
+    rebind.scene->create_node(kNoNode, {});
+    (void)rebind.scene->commit();
+    const auto handler = g_signal_connect(widget, "notify::cursor", G_CALLBACK(+[](
+        GtkWidget*, GParamSpec*, gpointer data) {
+        auto& binding = *static_cast<Rebind*>(data);
+        ++binding.notifications;
+        check(bind_input(binding.host, binding.scene));
+    }), &rebind);
+
+    if (apply_batch) {
+        // Use another explicit cursor so refresh would install it after restoring the old cursor.
+        scene->set_cursor(node, CursorStyle::Grab);
+        scene->set_name(node, "Cursor change");
+        const auto batch = scene->commit();
+        check(batch.size() > 0);
+        host.apply_mount_batch(batch);
+    } else {
+        auto replacement = std::make_shared<SimWindow>(Viewport{100, 80});
+        check(bind_input(host, replacement));
+    }
+    g_signal_handler_disconnect(widget, handler);
+    check(rebind.notifications == 1 && gtk_widget_get_cursor(widget) == original_cursor);
+    g_object_unref(original_cursor);
+    rebind.scene->pointer_event({PointerKind::Down, 10, 10, PointerButton::Primary});
+    check(rebind.scene->has_pointer_capture());
+    check(bind_input(host, {}) && !rebind.scene->has_pointer_capture());
+    controllers = gtk_widget_observe_controllers(root);
+    check(g_list_model_get_n_items(controllers) == controller_count);
+    g_object_unref(controllers);
+    if (restore_pointer) XWarpPointer(xdisplay, 0, pointer_root, 0, 0, 0, 0, old_x, old_y);
+    XFlush(xdisplay);
+}
+
+void test_input_rebinding_from_cursor_notification() {
+    check_input_rebinding_from_cursor_notification(false);
+    check_input_rebinding_from_cursor_notification(true);
+}
+#endif
+
+void test_native_transfer() {
+    Gtk4NativeHost host({100, 80});
+    if (!host.initialize_native()) return;
+    auto scene = std::make_shared<SimWindow>(Viewport{100, 80});
+    check(bind_drop_target(host, scene) && bind_drop_target(host, {}));
+    const TransferData expected{
+        {{{"text/plain", {'t', 'x', 't'}}, {"text/html", {'<', 'b', '>'}},
+          {"application/x-kova-grid", {0, 1, 0}}}},
+        {{{"image/jpeg", {0xff, 0xd8, 0}}}},
+    };
+    check(set_drag_data(host, expected) && set_drag_data(host, {}));
+    // Use an isolated GdkClipboard to leave the display clipboard untouched.
+    auto* display = gtk_widget_get_display(host.native_root());
+    auto* clipboard = GDK_CLIPBOARD(g_object_new(GDK_TYPE_CLIPBOARD, "display", display, nullptr));
+    const auto transfer = host_transfer(host, clipboard);
+    const auto check_read = [&](const TransferData& items) {
+        bool done = false;
+        transfer.read_clipboard([&](auto data) { check(data == items); done = true; });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!done && std::chrono::steady_clock::now() < deadline) {
+            g_main_context_iteration(nullptr, FALSE);
+        }
+        check(done, "GdkClipboard did not complete the read");
+    };
+    check_read({});
+    check(transfer.write_clipboard(expected));
+    check_read(expected);
+
+    // Advertise a zero-byte representation without the Kova envelope.
+    auto* bytes = g_bytes_new_static("", 0);
+    auto* provider = gdk_content_provider_new_for_bytes("text/plain", bytes);
+    g_bytes_unref(bytes);
+    check(gdk_clipboard_set_content(clipboard, provider));
+    g_object_unref(provider);
+    check_read({{{{"text/plain", {}}}}});
+    g_object_unref(clipboard);
+}
+
+void test_custom_text_input() {
+    SimWindow sim({300, 160});
+    const auto root = sim.create_node(kNoNode, primitive_box(View, 300, 160));
+    const auto canvas = sim.create_node(root, primitive_box(Canvas, 220, 80, Role::TextBox));
+    Gtk4NativeHost host({300, 160});
+    host.apply(sim.commit());
+    std::optional<Utf16Range> mark;
+    std::u16string text;
+    Utf16Range selected;
+    Rect caret{22, 31, 2, 14};
+    unsigned cancels = 0;
+    bool detach_on_mark_query = false;
+    bool throw_on_mark_query = false;
+    bool throw_on_cancel = false;
+    unsigned teardown_exceptions = 0;
+    auto client = std::make_shared<TextInputClient>(TextInputClient{
+        .replace_text = [&](auto range, auto value) {
+            check(!range && mark == Utf16Range{2, 5});
+            text = value;
+            mark.reset();
+        },
+        .set_marked_text = [&](auto range, auto value, Utf16Range local) {
+            check(!range);
+            if (throw_on_cancel && value.empty()) {
+                ++teardown_exceptions;
+                throw std::runtime_error("text cancellation failed");
+            }
+            selected = local;
+            text = value;
+            if (text.empty()) {
+                ++cancels;
+                mark.reset();
+            } else {
+                mark = Utf16Range{2, 2 + static_cast<uint32_t>(text.size())};
+            }
+        },
+        .unmark_text = [] {},
+        .insert_newline = [] {},
+        .delete_backward = [] {},
+        .delete_forward = [] {},
+        .selection = [] { return TextSelection{2, 4}; },
+        .marked_range = [&] {
+            if (throw_on_mark_query) {
+                ++teardown_exceptions;
+                throw std::runtime_error("marked range query failed");
+            }
+            const auto result = mark;
+            if (detach_on_mark_query) check(host.bind_text_input(canvas, nullptr));
+            return result;
+        },
+        .text_for_range = [](Utf16Range) { return std::u16string{}; },
+        .bounds_for_range = [&](Utf16Range range) -> std::optional<Rect> {
+            check(range == Utf16Range{4, 4});
+            return caret;
+        },
+        .character_index_at = [](TextPoint) -> std::optional<uint32_t> { return {}; },
+    });
+    check(host.bind_text_input(canvas, client));
+    if (!host.initialize_native()) return;
+    host.present_native();
+    gtk_test_widget_wait_for_draw(host.native_window());
+    check(host.focus_text_input(canvas) && host.focused_editing_node() == canvas);
+    auto* im = host.native_input_context(canvas);
+    check(GTK_IS_IM_MULTICONTEXT(im));
+
+    // Replace the two IM vfuncs temporarily so the test can control the
+    // signal sequence and observe the rectangle delivered to the IM module.
+    struct ImeState { const char* text; int cursor; GdkRectangle anchor; };
+    ImeState ime{"nihao", 3, {}};
+    g_object_set_data(G_OBJECT(im), "kova-test-ime", &ime);
+    auto* klass = GTK_IM_CONTEXT_GET_CLASS(im);
+    const auto get_preedit = klass->get_preedit_string;
+    const auto set_cursor = klass->set_cursor_location;
+    klass->get_preedit_string = +[](GtkIMContext* context, char** value, PangoAttrList** attrs, int* cursor) {
+        const auto& state = *static_cast<ImeState*>(g_object_get_data(G_OBJECT(context), "kova-test-ime"));
+        if (value) *value = g_strdup(state.text);
+        if (attrs) *attrs = pango_attr_list_new();
+        if (cursor) *cursor = state.cursor;
+    };
+    klass->set_cursor_location = +[](GtkIMContext* context, GdkRectangle* range) {
+        static_cast<ImeState*>(g_object_get_data(G_OBJECT(context), "kova-test-ime"))->anchor = *range;
+    };
+    g_signal_emit_by_name(im, "preedit-changed");
+    check(text == u"nihao" && selected == Utf16Range{3, 3});
+    check(host.has_marked_text() && host.text_input_composing(canvas) && !host.text_input_composing(root));
+    ime.text = "𠮷好";
+    ime.cursor = 1;
+    g_signal_emit_by_name(im, "preedit-changed");
+    check(text == u"𠮷好" && selected == Utf16Range{2, 2} && mark == Utf16Range{2, 5});
+    const auto first_anchor = ime.anchor;
+    caret.y += 12;
+    host.apply(sim.commit());
+    check(ime.anchor.x == first_anchor.x && ime.anchor.y == first_anchor.y + 12);
+
+    ime.text = "";
+    ime.cursor = 0;
+    g_signal_emit_by_name(im, "preedit-changed");
+    check(host.has_marked_text());
+    g_signal_emit_by_name(im, "commit", "您好");
+    while (g_main_context_iteration(nullptr, FALSE)) {}
+    check(text == u"您好" && !mark && cancels == 0);
+
+    ime.text = "你好";
+    ime.cursor = 2;
+    g_signal_emit_by_name(im, "preedit-changed");
+    ime.text = "";
+    ime.cursor = 0;
+    g_signal_emit_by_name(im, "preedit-changed");
+    while (g_main_context_iteration(nullptr, FALSE)) {}
+    check(text.empty() && !host.has_marked_text() && cancels == 1);
+
+    ime.text = "你好";
+    ime.cursor = 2;
+    g_signal_emit_by_name(im, "preedit-changed");
+    ime.text = "";
+    ime.cursor = 0;
+    detach_on_mark_query = true;
+    g_object_ref(im);
+    g_signal_emit_by_name(im, "preedit-changed");
+    while (g_main_context_iteration(nullptr, FALSE)) {}
+    check(!host.native_input_context(canvas) && !mark && cancels == 2);
+    klass->get_preedit_string = get_preedit;
+    klass->set_cursor_location = set_cursor;
+    g_object_unref(im);
+
+    detach_on_mark_query = false;
+    check(host.bind_text_input(canvas, client) && host.focus_text_input(canvas));
+    client->set_marked_text(std::nullopt, u"你好", {2, 2});
+    check(host.has_marked_text());
+    host.shutdown_native();
+    check(!mark && cancels == 3);
+    check(host.initialize_native() && host.native_input_context(canvas));
+    host.present_native();
+    gtk_test_widget_wait_for_draw(host.native_window());
+    check(host.focus_text_input(canvas) && !host.has_marked_text());
+    host.shutdown_native();
+    check(cancels == 3);
+
+    for (bool query_throws : {true, false}) {
+        check(host.initialize_native() && host.native_input_context(canvas));
+        host.present_native();
+        gtk_test_widget_wait_for_draw(host.native_window());
+        check(host.focus_text_input(canvas));
+        client->set_marked_text(std::nullopt, u"你好", {2, 2});
+        throw_on_mark_query = query_throws;
+        throw_on_cancel = !query_throws;
+        host.shutdown_native();
+        check(!host.native_ready() && !host.native_window() && !host.native_input_context(canvas));
+        check(teardown_exceptions == (query_throws ? 1u : 2u));
+        throw_on_mark_query = false;
+        throw_on_cancel = false;
+    }
+}
+#endif
+
 void test_ime_deferral() {
     SimWindow sim({300, 160});
     auto spec = primitive_box(Input, 220, 40, Role::TextBox);
@@ -963,7 +1351,7 @@ void test_ime_deferral() {
     check(!host.has_marked_text() && host.deferred_text_updates() == 0 &&
           host.node(input).text == "latest");
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
     if (host.initialize_native()) {
         host.present_native();
         gtk_test_widget_wait_for_draw(host.native_window());
@@ -1022,8 +1410,8 @@ void test_ime_deferral() {
     host.set_human_editing(input, true, true);
     set_host_text(host, input, "pending on removal");
     FrameArena batch(1024);
-    KovarMountOp remove{};
-    remove.opcode = KOVAR_MOUNT_REMOVE_NODE;
+    KovaMountOp remove{};
+    remove.opcode = KOVA_MOUNT_REMOVE_NODE;
     remove.node_id = input;
     batch.push(remove);
     host.apply(batch.seal());
@@ -1040,8 +1428,8 @@ void test_scroll_offsets() {
     host.apply(sim.last_batch());
     const auto move = [&](float x, float y) {
         FrameArena batch(1024);
-        KovarMountOp op{};
-        op.opcode = KOVAR_MOUNT_SET_COMPOSITE;
+        KovaMountOp op{};
+        op.opcode = KOVA_MOUNT_SET_COMPOSITE;
         op.node_id = scroll;
         op.payload.composite = {1, 0, 0, 1, 0, 0, 1, x, y};
         batch.push(op);
@@ -1051,7 +1439,7 @@ void test_scroll_offsets() {
     };
     move(24, 61);
     check(!host.springs_animating());
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
     if (host.initialize_native()) {
         host.present_native();
         gtk_test_widget_wait_for_draw(host.native_window());
@@ -1124,7 +1512,7 @@ void test_scroll_offsets() {
 #endif
 }
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
 void test_native_scroll_composite_updates() {
     LayoutPipeline layout({220, 170});
     auto spec = primitive_box(Scroll, 220, 170);
@@ -1152,7 +1540,7 @@ void test_native_scroll_composite_updates() {
     style.composite.opacity = 0.5f;
     layout.set_style(scroll, style);
     const auto opacity_batch = layout.commit();
-    check(opacity_batch.size() == 1 && opacity_batch.op(0).opcode == KOVAR_MOUNT_SET_COMPOSITE);
+    check(opacity_batch.size() == 1 && opacity_batch.op(0).opcode == KOVA_MOUNT_SET_COMPOSITE);
     check(opacity_batch.op(0).payload.composite == style.composite,
           "the opacity batch carried stale scroll offsets");
     host.apply(opacity_batch);
@@ -1216,7 +1604,7 @@ void test_gpu_view() {
     }
     check(rejected && host.gpu_surface(canvas)->frame == first.frame);
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
     auto* memory = host.native_gpu_texture(canvas);
     check(GDK_IS_MEMORY_TEXTURE(memory) && gdk_texture_get_width(memory) == 2);
     std::array<uint32_t, 4> downloaded{};
@@ -1235,7 +1623,7 @@ void test_gpu_view() {
     dma_owner.reset();
     pixels.reset();
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
     if (host.initialize_native()) {
         host.present_native();
         gtk_test_widget_wait_for_draw(host.native_window());
@@ -1256,14 +1644,14 @@ void test_gpu_view() {
     check(!dma_lifetime.expired());
     host.detach_gpu_surface(canvas);
     check(!host.gpu_surface(canvas) && dma_lifetime.expired());
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
     check(!pixel_owner.expired() && !host.native_gpu_texture(canvas));
     g_object_unref(memory);
 #endif
     check(pixel_owner.expired());
 }
 
-#if defined(DMA_HEAP_IOCTL_ALLOC) && defined(KOVAR_HAVE_GTK4)
+#if defined(DMA_HEAP_IOCTL_ALLOC) && defined(KOVA_HAVE_GTK4)
 void test_linux_dmabuf_import() {
     Gtk4NativeHost host({120, 100});
     if (!host.initialize_native()) return;
@@ -1355,7 +1743,7 @@ void test_portal_backend() {
     check(host.read_portal_settings("org.freedesktop.appearance").status == Gtk4PortalStatus::Unavailable);
 }
 
-#if defined(KOVAR_HAVE_GTK4) && defined(__linux__)
+#if defined(KOVA_HAVE_GTK4) && defined(__linux__)
 void wait_for_chooser(auto ready) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!ready()) {
@@ -1405,9 +1793,9 @@ void test_native_file_chooser_teardown() {
         other.present_native();
         gtk_test_widget_wait_for_draw(other.native_window());
 
-        auto* first = open(host, "Kovar shutdown chooser 1", first_completions);
-        auto* second = open(host, "Kovar shutdown chooser 2", second_completions);
-        other_dialog = open(other, "Kovar destructor chooser", other_completions);
+        auto* first = open(host, "Kova shutdown chooser 1", first_completions);
+        auto* second = open(host, "Kova shutdown chooser 2", second_completions);
+        other_dialog = open(other, "Kova destructor chooser", other_completions);
 
         host.shutdown_native();
         check(first_completions == 1 && second_completions == 1,
@@ -1433,7 +1821,7 @@ void test_native_file_chooser() {
     host.present_native();
     gtk_test_widget_wait_for_draw(host.native_window());
 
-    auto* path = g_dir_make_tmp("kovar-gtk-chooser-XXXXXX", nullptr);
+    auto* path = g_dir_make_tmp("kova-gtk-chooser-XXXXXX", nullptr);
     check(path != nullptr);
     auto* folder = g_file_new_for_path(path);
     auto* folder_uri = g_file_get_uri(folder);
@@ -1450,7 +1838,7 @@ void test_native_file_chooser() {
         std::pair{SelectFolder, GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER},
     };
     for (const auto [mode, action] : cases) {
-        constexpr std::string_view title = "Kovar native chooser test";
+        constexpr std::string_view title = "Kova native chooser test";
         std::optional<Gtk4FileDialogResult> result;
         host.choose_file({.mode = mode, .title = std::string(title), .initial_folder_uri = folder_uri,
                           .suggested_name = suggested_name}, [&](Gtk4FileDialogResult response) {
@@ -1501,7 +1889,7 @@ void test_native_file_chooser() {
 #endif
 #endif
 
-#if defined(KOVAR_HAVE_GTK4) && !defined(_WIN32)
+#if defined(KOVA_HAVE_GTK4) && !defined(_WIN32)
 void test_native_portal_settings() {
     constexpr auto interface_xml = R"(
       <node><interface name="org.freedesktop.portal.Settings">
@@ -1594,8 +1982,32 @@ void test_native_portal_settings() {
 }
 #endif
 
+void test_text_spans_sync() {
+    SimWindow window({320, 80});
+    const auto text_id = window.create_node(kNoNode, {
+        .primitive = PrimitiveKind::Text,
+        .style = {.width = 280, .height = 24},
+        .text = "fn render() -> UiNode",
+    });
+    const std::array<TextSpanRun, 2> runs{{
+        {0, 2, 0x8125b0ff, 0, 0},
+        {15, 21, 0x0b6bcbff, 0xcfe3ffff, 1},
+    }};
+    window.set_text_spans(text_id, runs);
+
+    Gtk4NativeHost host({320, 80});
+    host.apply(window.commit());
+    const auto& node = host.node(text_id);
+    check(node.text_spans.size() == 2, "GTK4 host must retain SetTextSpans runs");
+    check(node.text_spans[0] == runs[0] && node.text_spans[1] == runs[1], "GTK4 span mismatch");
+
+    window.set_text_spans(text_id, {});
+    host.apply(window.commit());
+    check(host.node(text_id).text_spans.empty(), "GTK4 host must clear empty SetTextSpans");
+}
+
 void test_agent_bridge() {
-    using kovar::common::JsonReader;
+    using kova::common::JsonReader;
     const auto code = [](const std::string& reply) {
         return JsonReader(reply).read().at("failed_step").at("code").text();
     };
@@ -1736,7 +2148,7 @@ void test_agent_bridge() {
     host.resolve_confirmation(AgentDecision::Allow);
     check(response == AgentDecision::Allow && !host.confirmation_visible());
 
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
     if (host.initialize_native()) {
         host.present_native();
         gtk_test_widget_wait_for_draw(host.native_window());
@@ -1764,7 +2176,7 @@ void test_agent_bridge() {
         AgentBridge timed(view, sidecar, {
             .allow = [&](const AgentInvocation&, std::string_view prompt, AgentHost::Time deadline,
                          std::stop_token cancel) {
-                return kovar::ui_host::detail::confirm_native_approval(host, prompt, deadline, cancel);
+                return kova::ui_host::detail::confirm_native_approval(host, prompt, deadline, cancel);
             },
             .max_approval_age = std::chrono::milliseconds(250),
         });
@@ -1795,46 +2207,239 @@ void test_agent_bridge() {
 #endif
 }
 
+void test_virtual_accessibility() {
+    SimWindow sim({220, 100});
+    Gtk4NativeHost host({220, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    NodeSpec scroll_spec{.primitive = PrimitiveKind::Scroll};
+    scroll_spec.style.height = 45;
+    const auto scroll = sim.create_node(root, scroll_spec);
+    NodeSpec canvas_spec{.primitive = PrimitiveKind::Canvas};
+    canvas_spec.style.height = 200;
+    size_t calls = 0;
+    canvas_spec.virtual_accessibility = [&] {
+        ++calls;
+        return std::vector<VirtualAccessNode>{{.stable_key = "title", .role = Role::Heading,
+            .label = "Notes", .value = "Three entries", .metadata = {5, "Section"},
+            .bounds_in_surface = {5, 24, 100, 16}}};
+    };
+    sim.create_node(scroll, std::move(canvas_spec));
+    host.apply_mount_batch(sim.commit());
+    sim.scroll_node(scroll, 0, 30);
+    host.apply_mount_batch(sim.last_batch());
+    check(!sim.assistive_tech_active() && calls == 0, "GTK frames must leave the provider idle");
+#if defined(KOVA_HAVE_GTK4)
+#if GTK_CHECK_VERSION(4, 10, 0)
+    if (host.initialize_native()) {
+        auto* overlay = gtk_widget_get_parent(host.native_root());
+        auto* layer = gtk_widget_get_last_child(overlay);
+        check(layer != host.native_root() && gtk_widget_get_first_child(layer) == nullptr &&
+              !sim.assistive_tech_active(), "GTK overlay must remain empty before inspection");
+        auto* child = gtk_accessible_get_first_accessible_child(GTK_ACCESSIBLE(layer));
+        check(child && sim.assistive_tech_active(), "GTK inspection must activate the provider");
+        check(gtk_accessible_get_accessible_role(child) == GTK_ACCESSIBLE_ROLE_HEADING &&
+              !gtk_widget_get_can_target(GTK_WIDGET(child)) && !gtk_widget_get_focusable(GTK_WIDGET(child)),
+              "virtual heading must be accessible and input-transparent");
+        g_object_unref(child);
+    }
+#endif
+#endif
+    ViewHirUnit unit;
+    unit.view_id = 1;
+    unit.templates = {{0, {{.structural_slot_id = 1}}}};
+    const auto view_hir = serialize_view_hir_json(unit);
+    Gtk4AgentBridge agent(view_hir, generate_view_hir_agent_sidecar(view_hir), &host);
+    const auto tree = agent.accessibility_tree_json();
+    check(sim.assistive_tech_active() && calls > 0, "GTK snapshot must activate the provider");
+    check(tree == sim.accessibility_tree_json(), "GTK and simulator fragment snapshots must match");
+    check(tree.find("\"heading_level\":5,\"role_description\":\"Section\"") != std::string::npos &&
+          tree.find("\"value\":\"Three entries\"") != std::string::npos &&
+          tree.find("\"bounds\":{\"x\":5,\"y\":0,\"w\":100,\"h\":10}") != std::string::npos,
+          "GTK snapshot must preserve heading metadata and clipped viewport bounds");
+    const size_t inspected = calls;
+    sim.set_assistive_tech_active(false);
+    sim.scroll_node(scroll, 0, 40);
+    host.apply_mount_batch(sim.last_batch());
+    check(!sim.assistive_tech_active() && calls == inspected, "inactive GTK frames must stay lazy");
+    check(host.accessibility_tree_json().find("stable_key") == std::string::npos,
+          "offscreen fragments must be clipped out");
+}
+
+#if defined(KOVA_HAVE_GTK4)
+#if GTK_CHECK_VERSION(4, 10, 0)
+void test_virtual_accessibility_retries_initial_provider_failure() {
+    Gtk4NativeHost host({220, 100});
+    if (!host.initialize_native()) {
+        std::cout << "GTK4 initial virtual accessibility retry test skipped because no display is available\n";
+        return;
+    }
+
+    SimWindow sim({220, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    auto surface = primitive_box(Canvas, 220, 40);
+    surface.virtual_accessibility = [] {
+        return std::vector<VirtualAccessNode>{{.stable_key = "first", .role = Role::Heading,
+            .label = "First", .bounds_in_surface = {0, 0, 20, 10}}};
+    };
+    sim.create_node(root, surface);
+    bool fail = true;
+    size_t calls = 0;
+    surface.virtual_accessibility = [&] {
+        ++calls;
+        if (fail) throw std::runtime_error("initial provider failure");
+        return std::vector<VirtualAccessNode>{{.stable_key = "second", .role = Role::Text,
+            .label = "Second", .bounds_in_surface = {0, 0, 20, 10}}};
+    };
+    sim.create_node(root, std::move(surface));
+    sim.set_assistive_tech_active(true);
+    host.apply_mount_batch(sim.commit());
+    check(calls == 1, "the active provider must run during the first refresh");
+
+    auto* overlay = gtk_widget_get_parent(host.native_root());
+    auto* layer = gtk_widget_get_last_child(overlay);
+    check(layer && layer != host.native_root() && gtk_widget_get_visible(layer),
+          "the inspection layer must remain visible after the first refresh fails");
+    check(!gtk_widget_get_first_child(layer), "the failed refresh must leave the layer empty");
+
+    fail = false;
+    auto* first = gtk_accessible_get_first_accessible_child(GTK_ACCESSIBLE(layer));
+    check(first && calls == 2, "native inspection must retry the provider without another mount batch");
+    auto* second = gtk_accessible_get_next_accessible_sibling(first);
+    check(second, "the retry must publish both providers' fragments");
+    gtk_test_accessible_assert_property(first, GTK_ACCESSIBLE_PROPERTY_LABEL, "First");
+    gtk_test_accessible_assert_property(second, GTK_ACCESSIBLE_PROPERTY_LABEL, "Second");
+    g_object_unref(second);
+    g_object_unref(first);
+}
+#endif
+
+void test_virtual_accessibility_provider_failure() {
+    Gtk4NativeHost host({220, 100});
+    if (!host.initialize_native()) {
+        std::cout << "GTK4 virtual accessibility rollback test skipped because no display is available\n";
+        return;
+    }
+
+    SimWindow sim({220, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    bool updated = false;
+    bool fail = false;
+    size_t failures = 0;
+    NodeSpec surface{.primitive = PrimitiveKind::Canvas};
+    surface.style.height = 40;
+    surface.virtual_accessibility = [&] {
+        return std::vector<VirtualAccessNode>{
+            {.stable_key = "stable", .role = Role::Heading, .label = updated ? "Updated" : "Original",
+             .bounds_in_surface = {0, 0, updated ? 40.0f : 20.0f, 10}},
+            {.stable_key = updated ? "new" : "old", .role = Role::Text,
+             .bounds_in_surface = {0, 10, 20, 10}}};
+    };
+    sim.create_node(root, surface);
+    surface.virtual_accessibility = [&] {
+        if (fail) {
+            ++failures;
+            throw std::runtime_error("provider failure");
+        }
+        return std::vector<VirtualAccessNode>{{.stable_key = "later", .role = Role::Text,
+            .bounds_in_surface = {0, 0, 20, 10}}};
+    };
+    sim.create_node(root, std::move(surface));
+    sim.set_assistive_tech_active(true);
+    host.apply_mount_batch(sim.commit());
+
+    auto* overlay = gtk_widget_get_parent(host.native_root());
+    auto* layer = gtk_widget_get_last_child(overlay);
+    auto* stable = gtk_widget_get_first_child(layer);
+    check(stable && gtk_accessible_get_accessible_role(GTK_ACCESSIBLE(stable)) == GTK_ACCESSIBLE_ROLE_HEADING);
+    auto* stale = gtk_widget_get_next_sibling(stable);
+    check(stale != nullptr);
+    auto* later = gtk_widget_get_next_sibling(stale);
+    check(later && !gtk_widget_get_next_sibling(later));
+    g_object_ref(stale);
+
+    updated = true;
+    fail = true;
+    host.apply_mount_batch(sim.commit());
+    check(failures > 0, "the later provider must throw during refresh");
+    check(gtk_widget_get_first_child(layer) == stable && gtk_widget_get_next_sibling(stable) == stale &&
+          gtk_widget_get_next_sibling(stale) == later && !gtk_widget_get_next_sibling(later),
+          "a failed refresh must preserve all published widgets in order");
+    int width = 0;
+    gtk_widget_get_size_request(stable, &width, nullptr);
+    check(width == 20, "a failed refresh must preserve earlier widget bounds");
+    gtk_test_accessible_assert_property(stable, GTK_ACCESSIBLE_PROPERTY_LABEL, "Original");
+
+    fail = false;
+    (void)host.accessibility_tree();
+    check(gtk_widget_get_first_child(layer) == stable && gtk_widget_get_parent(stale) == nullptr,
+          "retry must reuse the stable widget and remove the stale widget");
+    auto* added = gtk_widget_get_next_sibling(stable);
+    check(added && gtk_widget_get_next_sibling(added) == later && !gtk_widget_get_next_sibling(later));
+    gtk_widget_get_size_request(stable, &width, nullptr);
+    check(width == 40, "retry must publish the new bounds");
+    gtk_test_accessible_assert_property(stable, GTK_ACCESSIBLE_PROPERTY_LABEL, "Updated");
+    g_object_unref(stale);
+}
+#endif
+
 } // namespace
 
-int main() {
-#if defined(KOVAR_HAVE_GTK4) && defined(__linux__)
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--virtual-accessibility") {
+        test_virtual_accessibility();
+#if defined(KOVA_HAVE_GTK4)
+#if GTK_CHECK_VERSION(4, 10, 0)
+        test_virtual_accessibility_retries_initial_provider_failure();
+#endif
+        test_virtual_accessibility_provider_failure();
+#endif
+        return EXIT_SUCCESS;
+    }
+#if defined(KOVA_HAVE_GTK4) && defined(__linux__)
     // Exercise the GTK dialog behind GtkFileChooserNative without an external portal.
     g_setenv("GTK_USE_PORTAL", "0", TRUE);
 #endif
-    constexpr auto color = kovar::ui::rgba8_from_rrggbbaa(0x1258b980);
+    constexpr auto color = kova::ui::rgba8_from_rrggbbaa(0x1258b980);
     static_assert(color.r == 0x12 && color.g == 0x58 &&
                   color.b == 0xb9 && color.a == 0x80);
     const std::array tests{
         test_gpu_view,
         test_all_primitives_and_parity,
+        test_coalesced_shape_dirty_and_same_batch_replace,
         test_owned_batch_memory,
         test_dirty_tiers_and_repaint_isolation,
         test_keyed_hir_reorder_and_removal,
         test_spring_clock,
         test_invalid_operations,
         test_prepared_text,
-#if defined(KOVAR_HAVE_GTK4)
+#if defined(KOVA_HAVE_GTK4)
+        test_input_rebinding,
+#if defined(KOVA_GTK4_TEST_X11) && defined(GDK_WINDOWING_X11)
+        test_input_rebinding_from_cursor_notification,
+#endif
+        test_native_transfer,
         test_native_text_typography,
         test_native_text_wraps_at_content_width,
         test_native_scroll_composite_updates,
+        test_custom_text_input,
 #endif
         test_ime_deferral,
         test_scroll_offsets,
         test_portal_backend,
-#if defined(KOVAR_HAVE_GTK4) && defined(__linux__)
+#if defined(KOVA_HAVE_GTK4) && defined(__linux__)
         test_native_file_chooser_teardown,
 #if !GTK_CHECK_VERSION(4, 10, 0)
         test_native_file_chooser,
 #endif
 #endif
-#if defined(DMA_HEAP_IOCTL_ALLOC) && defined(KOVAR_HAVE_GTK4)
+#if defined(DMA_HEAP_IOCTL_ALLOC) && defined(KOVA_HAVE_GTK4)
         test_linux_dmabuf_import,
 #endif
-#if defined(KOVAR_HAVE_GTK4) && !defined(_WIN32)
+#if defined(KOVA_HAVE_GTK4) && !defined(_WIN32)
         test_native_portal_settings,
 #endif
         test_agent_bridge,
+        test_text_spans_sync,
     };
     for (auto test : tests) test();
     std::cout << "100% PASS (" << tests.size() << '/' << tests.size() << " tests)\n";

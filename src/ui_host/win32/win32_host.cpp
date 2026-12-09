@@ -1,17 +1,20 @@
-#include "kovar/ui_host/win32_host.hpp"
+#include "kova/ui/accessibility_json.hpp"
+#include "kova/ui_host/win32_host.hpp"
+#include "kova/ui_host/host_scene_core.hpp"
 
-#include "kovar/ui/paint_color.hpp"
+#include "kova/ui/paint_color.hpp"
+#include "kova/ui/sim_window.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <locale>
 #include <mutex>
 #include <ranges>
 #include <sstream>
 #include <stdexcept>
-#include <unordered_set>
 #include <utility>
 
 #ifdef _WIN32
@@ -35,6 +38,20 @@
 #include <imm.h>
 #include <msctf.h>
 #include <wrl/client.h>
+#include "win32_transfer.hpp"
+#include "win32_accessibility.hpp"
+
+// The Windows SDK declares this interface. Some MinGW headers omit it.
+#ifndef __ITfContextOwner_INTERFACE_DEFINED__
+struct ITfContextOwner : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetACPFromPoint(const POINT*, DWORD, LONG*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetTextExt(LONG, LONG, RECT*, BOOL*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetScreenExt(RECT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetWnd(HWND*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetAttribute(REFGUID, VARIANT*) = 0;
+};
+#endif
 
 #ifndef DWMWA_SYSTEMBACKDROP_TYPE
 #define DWMWA_SYSTEMBACKDROP_TYPE 38
@@ -62,18 +79,12 @@
 #endif
 #endif
 
-namespace kovar::ui_host {
+namespace kova::ui_host {
 namespace {
 
-using kovar::ui::kNoNode;
-using kovar::view_backend::BOUNDARY_REPAINT_LAYER;
+using kova::ui::kNoNode;
+using kova::view_backend::BOUNDARY_REPAINT_LAYER;
 
-constexpr std::string_view kRoleNames[] = {
-    "None", "Group", "Heading", "Text", "Button", "Link", "Image", "List",
-    "ListItem", "Option", "TextBox", "Dialog", "Status", "Menu", "MenuItem",
-    "TabList", "Tab", "TabPanel", "Tree", "TreeItem", "Table", "Row", "Cell",
-    "ColumnHeader", "Separator",
-};
 
 void require(bool condition, const char* message) {
     if (!condition) throw std::invalid_argument(message);
@@ -84,16 +95,12 @@ bool finite_rect(Rect rect) noexcept {
            std::isfinite(rect.w) && std::isfinite(rect.h);
 }
 
-bool finite_composite(const KovarMountComposite& composite) noexcept {
-    return std::isfinite(composite.a) && std::isfinite(composite.b) &&
-           std::isfinite(composite.c) && std::isfinite(composite.d) &&
-           std::isfinite(composite.tx) && std::isfinite(composite.ty) &&
-           std::isfinite(composite.opacity) && std::isfinite(composite.scroll_x) &&
-           std::isfinite(composite.scroll_y);
+bool finite_composite(const KovaMountComposite& composite) noexcept {
+    return HostSceneCore::valid_composite(composite);
 }
 
-bool finite_paint(const KovarMountPaint& paint) noexcept {
-    return std::isfinite(paint.radius) && paint.radius >= 0;
+bool finite_paint(const KovaMountPaint& paint) noexcept {
+    return HostSceneCore::valid_paint(paint);
 }
 
 WinBackdrop checked_backdrop(uint32_t value) {
@@ -130,37 +137,11 @@ Utf8Scalar decode_scalar(std::string_view input) noexcept {
 }
 
 void json_string(std::ostream& out, std::string_view value) {
-    out << '"';
-    constexpr char hex[] = "0123456789abcdef";
-    for (const unsigned char byte : value) {
-        if (byte < 32) {
-            out << "\\u00" << hex[byte >> 4] << hex[byte & 15];
-        } else {
-            if (byte == '"' || byte == '\\') out << '\\';
-            out << static_cast<char>(byte);
-        }
-    }
-    out << '"';
+    HostSceneCore::write_json_string(out, value);
 }
 
 DirtyTier dirty_tier_for(uint8_t opcode) {
-    using enum kovar::ui::MountOpcode;
-    switch (static_cast<kovar::ui::MountOpcode>(opcode)) {
-    case CreateNode:
-    case RemoveNode:
-    case MoveNode:
-        return DirtyTier::DIRTY_TREE;
-    case SetBounds:
-    case SetText:
-        return DirtyTier::DIRTY_LAYOUT;
-    case SetPaint:
-    case SetRepaintLayer:
-    case SetName:
-        return DirtyTier::DIRTY_PAINT;
-    case SetComposite:
-        return DirtyTier::DIRTY_COMPOSITE;
-    }
-    throw std::invalid_argument("unknown MountBatch opcode");
+    return HostSceneCore::dirty_tier_for(opcode);
 }
 
 #ifdef _WIN32
@@ -202,6 +183,294 @@ void enable_per_monitor_dpi_awareness() noexcept {
 }
 #endif
 
+#ifdef _WIN32
+constexpr wchar_t kRichInputProperty[] = L"Kova.RichInput";
+
+ui::ModMask input_modifiers() {
+    using kova::view_backend::Modifier;
+    return ((GetKeyState(VK_SHIFT) < 0) ? Modifier::Shift : 0) |
+           ((GetKeyState(VK_CONTROL) < 0) ? Modifier::Control : 0) |
+           ((GetKeyState(VK_MENU) < 0) ? Modifier::Alt : 0) |
+           ((GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0) ? Modifier::Meta : 0) |
+           ((GetKeyState(VK_CAPITAL) & 1) ? Modifier::CapsLock : 0);
+}
+
+ui::PhysicalKey physical_key(LPARAM flags) {
+    // Set-1 make codes and their E0 variants, expressed as HID usages.
+    const auto scan = (flags >> 16) & 0x7f;
+    if (flags & (1L << 24)) {
+        switch (scan) {
+        case 0x1c: return ui::PhysicalKey::NumpadEnter;
+        case 0x1d: return ui::PhysicalKey::ControlRight;
+        case 0x35: return ui::PhysicalKey::NumpadDivide;
+        case 0x37: return ui::PhysicalKey::PrintScreen;
+        case 0x38: return ui::PhysicalKey::AltRight;
+        case 0x47: return ui::PhysicalKey::Home;
+        case 0x48: return ui::PhysicalKey::ArrowUp;
+        case 0x49: return ui::PhysicalKey::PageUp;
+        case 0x4b: return ui::PhysicalKey::ArrowLeft;
+        case 0x4d: return ui::PhysicalKey::ArrowRight;
+        case 0x4f: return ui::PhysicalKey::End;
+        case 0x50: return ui::PhysicalKey::ArrowDown;
+        case 0x51: return ui::PhysicalKey::PageDown;
+        case 0x52: return ui::PhysicalKey::Insert;
+        case 0x53: return ui::PhysicalKey::Delete;
+        case 0x5b: return ui::PhysicalKey::MetaLeft;
+        case 0x5c: return ui::PhysicalKey::MetaRight;
+        case 0x5d: return ui::PhysicalKey::ContextMenu;
+        default: return ui::PhysicalKey::Unknown;
+        }
+    }
+    constexpr uint8_t usages[] = {
+        0,41,30,31,32,33,34,35,36,37,38,39,45,46,42,43,
+        20,26,8,21,23,28,24,12,18,19,47,48,40,224,4,22,
+        7,9,10,11,13,14,15,51,52,53,225,49,29,27,6,25,
+        5,17,16,54,55,56,229,85,226,44,57,58,59,60,61,62,
+        63,64,65,66,67,83,71,95,96,97,86,92,93,94,87,89,
+        90,91,98,99,0,0,100,68,69,
+    };
+    return scan < std::size(usages) ? static_cast<ui::PhysicalKey>(usages[scan]) : ui::PhysicalKey::Unknown;
+}
+
+ui::Key logical_key(WPARAM key, LPARAM flags) {
+    using enum ui::Key;
+    switch (key) {
+    case VK_RETURN: return Enter;
+    case VK_TAB: return Tab;
+    case VK_ESCAPE: return Escape;
+    case VK_BACK: return Backspace;
+    case VK_DELETE: return Delete;
+    case VK_INSERT: return Insert;
+    case VK_HOME: return Home;
+    case VK_END: return End;
+    case VK_PRIOR: return PageUp;
+    case VK_NEXT: return PageDown;
+    case VK_LEFT: return ArrowLeft;
+    case VK_RIGHT: return ArrowRight;
+    case VK_UP: return ArrowUp;
+    case VK_DOWN: return ArrowDown;
+    case VK_SHIFT: return Shift;
+    case VK_CONTROL: return Control;
+    case VK_MENU: return Alt;
+    case VK_LWIN: case VK_RWIN: return Meta;
+    case VK_CAPITAL: return CapsLock;
+    default: break;
+    }
+    if (key >= VK_F1 && key <= VK_F12)
+        return static_cast<ui::Key>(static_cast<uint32_t>(F1) + key - VK_F1);
+    BYTE state[256]{};
+    if (!GetKeyboardState(state)) return Unknown;
+    if (!(state[VK_RMENU] & 0x80)) {
+        state[VK_MENU] = 0;
+        state[VK_CONTROL] = 0;
+    }
+    wchar_t text[8]{};
+    // Flag 4 keeps keyboard/dead-key state available for TranslateMessage.
+    const int count = ToUnicodeEx(static_cast<UINT>(key), (flags >> 16) & 0xff,
+        state, text, static_cast<int>(std::size(text)), 4, GetKeyboardLayout(0));
+    if (!count || text[0] < 0x20) return Unknown;
+    uint32_t scalar = text[0];
+    if (count >= 2 && scalar >= 0xd800 && scalar <= 0xdbff && text[1] >= 0xdc00 && text[1] <= 0xdfff)
+        scalar = 0x10000 + ((scalar - 0xd800) << 10) + (text[1] - 0xdc00);
+    return static_cast<ui::Key>(scalar);
+}
+
+bool set_input_cursor(ui::CursorStyle style) {
+    using enum ui::CursorStyle;
+    const wchar_t* name = nullptr;
+    switch (style) {
+    case Auto: return false;
+    case Default: name = MAKEINTRESOURCEW(32512); break; // IDC_ARROW
+    case IBeam: name = MAKEINTRESOURCEW(32513); break; // IDC_IBEAM
+    case Pointer: case Grab: name = MAKEINTRESOURCEW(32649); break; // IDC_HAND
+    case Crosshair: name = MAKEINTRESOURCEW(32515); break; // IDC_CROSS
+    case ResizeEW: name = MAKEINTRESOURCEW(32644); break; // IDC_SIZEWE
+    case ResizeNS: name = MAKEINTRESOURCEW(32645); break; // IDC_SIZENS
+    case Grabbing: name = MAKEINTRESOURCEW(32646); break; // IDC_SIZEALL
+    case NotAllowed: name = MAKEINTRESOURCEW(32648); break; // IDC_NO
+    }
+    if (!name) return false;
+    const auto cursor = LoadCursorW(nullptr, name);
+    if (!cursor) return false;
+    SetCursor(cursor);
+    return true;
+}
+
+struct WinRichInput {
+    std::weak_ptr<ui::SimWindow> scene;
+    POINT point{};
+    POINT last_click{};
+    DWORD click_time = 0;
+    ui::PointerButton click_button = ui::PointerButton::None;
+    uint8_t clicks = 0;
+    bool tracking = false;
+    uint32_t consumed_scan = 0;
+
+    bool key(ui::SimWindow& target, WPARAM value, LPARAM flags, uint64_t time, NodeId focus) {
+        return target.key_event({logical_key(value, flags), physical_key(flags), input_modifiers(),
+                                 (flags & (1L << 30)) != 0, time}, false, focus);
+    }
+
+    std::optional<LRESULT> event(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                 float scale, bool pretranslated, NodeId focus) {
+        const auto target = scene.lock();
+        if (!target) return {};
+        const auto mods = input_modifiers();
+        const auto time = static_cast<DWORD>(GetMessageTime());
+        const auto scan = static_cast<uint32_t>((lparam >> 16) & 0x1ff);
+        if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
+            consumed_scan = 0;
+            if (!pretranslated && key(*target, wparam, lparam, time, focus)) {
+                consumed_scan = scan;
+                return 0;
+            }
+            return {};
+        }
+        if (message == WM_CHAR || message == WM_SYSCHAR || message == WM_DEADCHAR || message == WM_SYSDEADCHAR)
+            return consumed_scan && consumed_scan == scan ? std::optional<LRESULT>{0} : std::nullopt;
+
+        using enum ui::PointerKind;
+        using Button = ui::PointerButton;
+        ui::PointerKind kind = Move;
+        Button button = Button::None;
+        switch (message) {
+        case WM_MOUSEMOVE: {
+            if (!tracking) {
+                TRACKMOUSEEVENT request{sizeof(TRACKMOUSEEVENT), TME_LEAVE, window, 0};
+                tracking = TrackMouseEvent(&request) != FALSE;
+            }
+            break;
+        }
+        case WM_SETCURSOR: {
+            if (LOWORD(lparam) != HTCLIENT) return {};
+            POINT cursor{};
+            if (!GetCursorPos(&cursor) || !ScreenToClient(window, &cursor)) return {};
+            return set_input_cursor(target->cursor_at(cursor.x / scale, cursor.y / scale))
+                ? std::optional<LRESULT>{TRUE} : std::nullopt;
+        }
+        case WM_MOUSELEAVE: kind = Leave; tracking = false; break;
+        case WM_CAPTURECHANGED: case WM_CANCELMODE: case WM_KILLFOCUS:
+            if (!target->has_pointer_capture()) return {};
+            kind = Cancel;
+            break;
+        case WM_LBUTTONDOWN: kind = Down; button = Button::Primary; break;
+        case WM_LBUTTONUP: kind = Up; button = Button::Primary; break;
+        case WM_RBUTTONDOWN: kind = Down; button = Button::Secondary; break;
+        case WM_RBUTTONUP: kind = Up; button = Button::Secondary; break;
+        case WM_MBUTTONDOWN: kind = Down; button = Button::Middle; break;
+        case WM_MBUTTONUP: kind = Up; button = Button::Middle; break;
+        case WM_XBUTTONDOWN:
+            kind = Down;
+            button = GET_XBUTTON_WPARAM(wparam) == XBUTTON1 ? Button::Back : Button::Forward;
+            break;
+        case WM_XBUTTONUP:
+            kind = Up;
+            button = GET_XBUTTON_WPARAM(wparam) == XBUTTON1 ? Button::Back : Button::Forward;
+            break;
+        case WM_CONTEXTMENU: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: break;
+        default: return {};
+        }
+        if (message == WM_CONTEXTMENU && lparam == -1)
+            return target->context_menu(focus) ? std::optional<LRESULT>{0} : std::nullopt;
+        if (kind != Leave && kind != Cancel) {
+            point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            if (message == WM_CONTEXTMENU || message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL)
+                ScreenToClient(window, &point);
+        }
+        const auto x = point.x / scale;
+        const auto y = point.y / scale;
+        if (message == WM_CONTEXTMENU)
+            return target->context_menu(x, y) ? std::optional<LRESULT>{0} : std::nullopt;
+        if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) {
+            const auto delta = GET_WHEEL_DELTA_WPARAM(wparam) / float(WHEEL_DELTA);
+            return target->wheel_event(x, y, {message == WM_MOUSEHWHEEL ? delta : 0,
+                message == WM_MOUSEWHEEL ? -delta : 0, false, ui::WheelPhase::None, mods})
+                ? std::optional<LRESULT>{0} : std::nullopt;
+        }
+        if (kind == Down) {
+            const bool consecutive = click_button == button && time - click_time <= GetDoubleClickTime() &&
+                std::abs(point.x - last_click.x) <= GetSystemMetrics(SM_CXDOUBLECLK) / 2 &&
+                std::abs(point.y - last_click.y) <= GetSystemMetrics(SM_CYDOUBLECLK) / 2;
+            clicks = consecutive ? static_cast<uint8_t>(std::min(255, clicks + 1)) : 1;
+            click_button = button;
+            click_time = time;
+            last_click = point;
+        }
+        const uint8_t count = (kind == Down || kind == Up) && click_button == button ? clicks : 0;
+        const bool handled = target->pointer_event({kind, x, y, button, count, mods, time});
+        if (scene.lock() == target) {
+            if (kind == Down && target->has_pointer_capture() && IsWindow(window)) SetCapture(window);
+            if (!target->has_pointer_capture() && GetCapture() == window) ReleaseCapture();
+        }
+        if (handled && message == WM_RBUTTONUP) {
+            target->context_menu(x, y);
+            return 0;
+        }
+        return handled ? std::optional<LRESULT>{message == WM_XBUTTONDOWN || message == WM_XBUTTONUP} : std::nullopt;
+    }
+};
+
+using WinInputBinding = std::shared_ptr<WinRichInput>;
+WinInputBinding win_input(HWND window) {
+    auto* binding = static_cast<WinInputBinding*>(GetPropW(window, kRichInputProperty));
+    return binding ? *binding : nullptr;
+}
+
+void refresh_input_cursor(HWND window) {
+    if (!window || !win_input(window)) return;
+    POINT cursor{};
+    if (!GetCursorPos(&cursor)) return;
+    const auto hovered = WindowFromPoint(cursor);
+    if (hovered == window || IsChild(window, hovered) || GetCapture() == window)
+        SendMessageW(window, WM_SETCURSOR, reinterpret_cast<WPARAM>(window), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+}
+
+bool handle_transfer_input(HWND window, UINT message, WPARAM buttons, LPARAM position,
+                           float scale, const WinInputBinding& input) {
+    auto* state = detail::WinTransferState::find(window);
+    if (!state) return false;
+    if (message == WM_LBUTTONDOWN) {
+        state->down = POINT{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+    } else if (message == WM_LBUTTONUP || message == WM_CANCELMODE || message == WM_CAPTURECHANGED) {
+        state->down.reset();
+    }
+    if (message != WM_MOUSEMOVE || !(buttons & MK_LBUTTON) || !state->down || !state->pending_drag)
+        return false;
+    const POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+    if (std::abs(point.x - state->down->x) < GetSystemMetrics(SM_CXDRAG) &&
+        std::abs(point.y - state->down->y) < GetSystemMetrics(SM_CYDRAG)) return false;
+    detail::OleApartment apartment;
+    if (!apartment) return false;
+    auto data = std::move(state->pending_drag);
+    state->down.reset();
+    if (const auto scene = input ? input->scene.lock() : nullptr; scene && scene->has_pointer_capture())
+        scene->pointer_event({ui::PointerKind::Cancel, point.x / scale, point.y / scale});
+    if (GetCapture() == window) ReleaseCapture();
+    if (!IsWindow(window)) return true;
+    Microsoft::WRL::ComPtr<IDropSource> source;
+    source.Attach(new detail::NativeDropSource);
+    DWORD effect = DROPEFFECT_NONE;
+    (void)DoDragDrop(data.Get(), source.Get(), DROPEFFECT_COPY, &effect);
+    return true;
+}
+
+thread_local const MSG* translated_key = nullptr;
+void dispatch_with_input(const MSG& message, const WinInputBinding& input, NodeId focus) {
+    const auto scene = input ? input->scene.lock() : nullptr;
+    const bool rich_key = scene && (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN);
+    if (rich_key) {
+        try {
+            input->consumed_scan = 0;
+            if (input->key(*scene, message.wParam, message.lParam, message.time, focus)) return;
+        } catch (...) {}
+    }
+    TranslateMessage(&message);
+    const auto* previous = std::exchange(translated_key, rich_key ? &message : nullptr);
+    DispatchMessageW(&message);
+    translated_key = previous;
+}
+#endif
+
 } // namespace
 
 #ifdef _WIN32
@@ -238,8 +507,7 @@ std::string_view win32_surface_name(Win32Surface surface) noexcept {
 }
 
 std::string_view win32_role_name(Role role) noexcept {
-    const auto index = static_cast<size_t>(role);
-    return index < std::size(kRoleNames) ? kRoleNames[index] : kRoleNames[0];
+    return ui::role_name(role);
 }
 
 Win32UiaRole win32_uia_role(Role role) noexcept {
@@ -247,6 +515,7 @@ Win32UiaRole win32_uia_role(Role role) noexcept {
     case Role::None: return {50033, "Pane", 0};
     case Role::Group: return {50026, "Group", 0};
     case Role::Heading: return {50020, "Text", 1};
+    case Role::Paragraph:
     case Role::Text: return {50020, "Text", 0};
     case Role::Button: return {50000, "Button", 0};
     case Role::Link: return {50005, "Hyperlink", 0};
@@ -288,6 +557,64 @@ std::u16string utf8_to_utf16(std::string_view utf8) {
         output.push_back(static_cast<char16_t>(0xdc00 + (offset & 0x3ff)));
     }
     return output;
+}
+
+std::vector<Win32TextSpanSegment> resolve_win32_text_spans(
+    std::string_view utf8, std::span<const ui::TextSpanRun> spans, uint32_t default_color) {
+    if (utf8.empty()) return {};
+    std::vector<uint32_t> byte_to_u16(utf8.size() + 1, UINT32_MAX);
+    uint32_t u16_len = 0;
+    for (size_t i = 0; i < utf8.size();) {
+        byte_to_u16[i] = u16_len;
+        const auto lead = static_cast<uint8_t>(utf8[i]);
+        size_t step = 1;
+        uint32_t units = 1;
+        if (lead < 0x80) {
+            step = 1;
+        } else if ((lead & 0xe0) == 0xc0 && i + 2 <= utf8.size()) {
+            step = 2;
+        } else if ((lead & 0xf0) == 0xe0 && i + 3 <= utf8.size()) {
+            step = 3;
+        } else if ((lead & 0xf8) == 0xf0 && i + 4 <= utf8.size()) {
+            step = 4;
+            units = 2;
+        }
+        i += step;
+        u16_len += units;
+    }
+    byte_to_u16[utf8.size()] = u16_len;
+    if (spans.empty()) {
+        return {Win32TextSpanSegment{0, u16_len, default_color, 0, 0}};
+    }
+
+    std::vector<Win32TextSpanSegment> out;
+    uint32_t cursor_u16 = 0;
+    size_t last_byte = 0;
+    for (const auto& span : spans) {
+        if (span.byte_begin < last_byte || span.byte_begin >= span.byte_end ||
+            span.byte_end > utf8.size()) {
+            continue;
+        }
+        const uint32_t b16 = byte_to_u16[span.byte_begin];
+        const uint32_t e16 = byte_to_u16[span.byte_end];
+        if (b16 == UINT32_MAX || e16 == UINT32_MAX || e16 <= b16) continue;
+        if (b16 > cursor_u16) {
+            out.push_back({cursor_u16, b16, default_color, 0, 0});
+        }
+        out.push_back({
+            b16,
+            e16,
+            span.color != 0 ? span.color : default_color,
+            span.bg,
+            span.flags,
+        });
+        cursor_u16 = e16;
+        last_byte = span.byte_end;
+    }
+    if (cursor_u16 < u16_len) {
+        out.push_back({cursor_u16, u16_len, default_color, 0, 0});
+    }
+    return out;
 }
 
 bool step_win32_spring(Win32Spring& spring, float seconds) noexcept {
@@ -352,22 +679,61 @@ std::vector<Win32Layer> plan_layers(Nodes&& nodes,
         return layers;
     }
 
-    std::unordered_map<NodeId, Win32LayerKind> external;
-    std::unordered_set<NodeId> external_subtrees;
+    const size_t node_count = std::ranges::size(nodes);
+    std::vector<std::pair<NodeId, uint32_t>> node_slots;
+    node_slots.reserve(node_count);
+    uint32_t next_slot = 0;
+    for (const auto& node : nodes) {
+        node_slots.emplace_back(node.id, next_slot++);
+    }
+    std::sort(node_slots.begin(), node_slots.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    const auto find_slot = [&](NodeId id) -> std::optional<uint32_t> {
+        const auto it = std::lower_bound(
+            node_slots.begin(), node_slots.end(), id,
+            [](const auto& entry, NodeId target) { return entry.first < target; });
+        if (it == node_slots.end() || it->first != id) return std::nullopt;
+        return it->second;
+    };
+
+    std::vector<std::pair<NodeId, Win32LayerKind>> external;
+    external.reserve(surfaces.size());
+    std::vector<uint8_t> external_subtrees(node_count, 0);
     for (const auto& surface : surfaces) {
         if (surface.kind == Win32LayerKind::GpuView || surface.kind == Win32LayerKind::WebView2) {
-            external[surface.node_id] = surface.kind;
-            external_subtrees.insert(surface.node_id);
+            external.emplace_back(surface.node_id, surface.kind);
+            if (const auto slot = find_slot(surface.node_id)) external_subtrees[*slot] = 1;
         }
     }
-    for (const auto& node : nodes | std::views::reverse) {
-        if (node.parent != kNoNode && external_subtrees.contains(node.id)) external_subtrees.insert(node.parent);
+    std::stable_sort(external.begin(), external.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    if (!external.empty()) {
+        size_t out = 0;
+        for (size_t i = 0; i < external.size(); ++i) {
+            if (i + 1 < external.size() && external[i + 1].first == external[i].first) continue;
+            external[out++] = external[i];
+        }
+        external.resize(out);
     }
-    std::unordered_map<NodeId, Geometry> child_geometry;
-    child_geometry.reserve(nodes.size());
+
+    uint32_t rev_slot = static_cast<uint32_t>(node_count);
+    for (const auto& node : nodes | std::views::reverse) {
+        --rev_slot;
+        if (node.parent != kNoNode && external_subtrees[rev_slot]) {
+            if (const auto parent_slot = find_slot(node.parent)) external_subtrees[*parent_slot] = 1;
+        }
+    }
+    std::vector<Geometry> child_geometry(node_count);
     std::vector<Win32Layer> overlays;
+    uint32_t cur_slot = 0;
     for (const auto& node : nodes) {
-        auto geometry = node.parent == kNoNode ? Geometry{} : child_geometry.at(node.parent);
+        const uint32_t slot_idx = cur_slot++;
+        Geometry geometry{};
+        if (node.parent != kNoNode) {
+            const auto parent_slot = find_slot(node.parent);
+            if (!parent_slot) throw std::out_of_range("unknown Win32 layer parent");
+            geometry = child_geometry[*parent_slot];
+        }
         const auto& bounds = node.bounds;
         const auto& composite = node.composite;
         geometry.transform = concatenate(
@@ -380,7 +746,7 @@ std::vector<Win32Layer> plan_layers(Nodes&& nodes,
         auto& order = geometry.overlay ? overlays : layers;
         // An effect on a common parent blends the already-composited subtree.
         // Pure Direct2D subtrees can keep their existing render-target layers.
-        if (opacity < 1 && external_subtrees.contains(node.id)) {
+        if (opacity < 1 && external_subtrees[slot_idx]) {
             auto& group = order.emplace_back();
             group.kind = Win32LayerKind::OpacityGroup;
             group.node_id = node.id;
@@ -397,7 +763,10 @@ std::vector<Win32Layer> plan_layers(Nodes&& nodes,
         const float width = bounds.w * scale;
         const float height = bounds.h * scale;
 
-        if (const auto surface = external.find(node.id); surface != external.end()) {
+        const auto surface = std::lower_bound(
+            external.begin(), external.end(), node.id,
+            [](const auto& entry, NodeId target) { return entry.first < target; });
+        if (surface != external.end() && surface->first == node.id) {
             auto& layer = order.emplace_back();
             layer.kind = surface->second;
             layer.node_id = node.id;
@@ -417,7 +786,7 @@ std::vector<Win32Layer> plan_layers(Nodes&& nodes,
                 {1, 0, 0, 1, -composite.scroll_x * scale, -composite.scroll_y * scale},
                 geometry.transform);
         }
-        child_geometry.emplace(node.id, geometry);
+        child_geometry[slot_idx] = geometry;
     }
     auto first_overlay = overlays.begin();
     if (first_overlay != overlays.end() && first_overlay->kind == Win32LayerKind::Direct2D &&
@@ -433,6 +802,168 @@ std::vector<Win32Layer> plan_layers(Nodes&& nodes,
 
 #ifdef _WIN32
 using Microsoft::WRL::ComPtr;
+
+class Win32TextContext final : public ITfContextOwner {
+public:
+    Win32TextContext(HWND window, float scale, std::shared_ptr<const ui::TextInputClient> surface)
+        : client(std::move(surface)), scale(scale), window_(window) {}
+
+    std::shared_ptr<const ui::TextInputClient> client;
+    float scale;
+
+    void detach() noexcept {
+        window_ = nullptr;
+        client.reset();
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** result) noexcept override {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        constexpr IID context_owner{0xaa80e80c, 0x2021, 0x11d2, {0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e}};
+        if (!IsEqualIID(iid, context_owner) && !IsEqualIID(iid, __uuidof(IUnknown))) return E_NOINTERFACE;
+        *result = static_cast<ITfContextOwner*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++references_; }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override {
+        const auto count = --references_;
+        if (count == 0) delete this;
+        return count;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetACPFromPoint(const POINT* screen, DWORD, LONG* position) noexcept override {
+        if (!screen || !position) return E_POINTER;
+        *position = 0;
+        if (!window_) return TF_E_NOLAYOUT;
+        auto point = *screen;
+        if (!ScreenToClient(window_, &point)) return TF_E_NOLAYOUT;
+        try {
+            const auto surface = client;
+            const auto index = surface->character_index_at({point.x / scale, point.y / scale});
+            if (!window_) return TF_E_NOLAYOUT;
+            if (!index || *index > static_cast<uint32_t>(std::numeric_limits<LONG>::max())) return TF_E_INVALIDPOS;
+            *position = static_cast<LONG>(*index);
+            return S_OK;
+        } catch (...) {
+            return E_FAIL;
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE GetTextExt(LONG start, LONG end, RECT* rect, BOOL* clipped) noexcept override {
+        if (!rect || !clipped) return E_POINTER;
+        *rect = {};
+        *clipped = FALSE;
+        if (start < 0 || end < start) return TF_E_INVALIDPOS;
+        if (!window_) return TF_E_NOLAYOUT;
+        try {
+            const auto surface = client;
+            const auto bounds = surface->bounds_for_range(
+                {static_cast<uint32_t>(start), static_cast<uint32_t>(end)});
+            const auto physical = bounds ? physical_rect(*bounds) : std::nullopt;
+            if (!physical || !window_) return TF_E_NOLAYOUT;
+            RECT viewport{};
+            if (!GetClientRect(window_, &viewport)) return TF_E_NOLAYOUT;
+            *clipped = physical->left < viewport.left || physical->top < viewport.top ||
+                       physical->right > viewport.right || physical->bottom > viewport.bottom;
+            if (physical->right < viewport.left || physical->left > viewport.right ||
+                physical->bottom < viewport.top || physical->top > viewport.bottom) return S_OK;
+            *rect = {std::max(physical->left, viewport.left), std::max(physical->top, viewport.top),
+                     std::min(physical->right, viewport.right), std::min(physical->bottom, viewport.bottom)};
+            return to_screen(*rect);
+        } catch (...) {
+            return E_FAIL;
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE GetScreenExt(RECT* rect) noexcept override {
+        if (!rect) return E_POINTER;
+        *rect = {};
+        if (!window_ || !GetClientRect(window_, rect)) return TF_E_NOLAYOUT;
+        return to_screen(*rect);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS* status) noexcept override {
+        if (!status) return E_POINTER;
+        *status = {};
+        return window_ ? S_OK : TF_E_DISCONNECTED;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetWnd(HWND* window) noexcept override {
+        if (!window) return E_POINTER;
+        *window = window_;
+        return window_ ? S_OK : TF_E_DISCONNECTED;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetAttribute(REFGUID, VARIANT* value) noexcept override {
+        if (!value) return E_POINTER;
+        *value = {};
+        return window_ ? S_OK : TF_E_DISCONNECTED;
+    }
+
+    std::optional<RECT> physical_rect(Rect bounds) const noexcept {
+        if (!std::isfinite(bounds.x) || !std::isfinite(bounds.y) ||
+            !std::isfinite(bounds.w) || !std::isfinite(bounds.h) || bounds.w < 0 || bounds.h < 0) return {};
+        const auto pixel = [this](double logical) {
+            const auto value = std::round(logical * scale);
+            return static_cast<LONG>(std::clamp(value,
+                double(std::numeric_limits<LONG>::min()), double(std::numeric_limits<LONG>::max())));
+        };
+        return RECT{pixel(bounds.x), pixel(bounds.y),
+                    pixel(double(bounds.x) + bounds.w), pixel(double(bounds.y) + bounds.h)};
+    }
+
+private:
+    HRESULT to_screen(RECT& rect) const noexcept {
+        POINT first{rect.left, rect.top};
+        POINT last{rect.right, rect.bottom};
+        if (!ClientToScreen(window_, &first) || !ClientToScreen(window_, &last)) return TF_E_NOLAYOUT;
+        rect = {first.x, first.y, last.x, last.y};
+        return S_OK;
+    }
+
+    ULONG references_ = 1;
+    HWND window_;
+};
+
+class ScopedImeContext {
+    const HWND window_;
+
+public:
+    explicit ScopedImeContext(HWND window) : window_(window), value(ImmGetContext(window)) {}
+    ~ScopedImeContext() { if (value) ImmReleaseContext(window_, value); }
+    ScopedImeContext(const ScopedImeContext&) = delete;
+    ScopedImeContext& operator=(const ScopedImeContext&) = delete;
+    const HIMC value;
+};
+
+std::optional<std::u16string> composition_string(HIMC context, DWORD kind) {
+    const LONG bytes = ImmGetCompositionStringW(context, kind, nullptr, 0);
+    if (bytes < 0 || bytes % sizeof(char16_t) != 0) return {};
+    std::u16string text(bytes / sizeof(char16_t), u'\0');
+    if (bytes && ImmGetCompositionStringW(context, kind, text.data(), bytes) != bytes) return {};
+    return text;
+}
+
+ui::Utf16Range composition_selection(HIMC context, uint32_t length) {
+    const auto cursor = ImmGetCompositionStringW(context, GCS_CURSORPOS, nullptr, 0);
+    const auto caret = cursor < 0 ? length : std::min(static_cast<uint32_t>(cursor), length);
+    const auto bytes = ImmGetCompositionStringW(context, GCS_COMPATTR, nullptr, 0);
+    if (bytes > 0 && static_cast<uint32_t>(bytes) == length) {
+        std::vector<BYTE> attrs(length);
+        if (ImmGetCompositionStringW(context, GCS_COMPATTR, attrs.data(), bytes) == bytes) {
+            const auto target = [](BYTE attr) { return attr == ATTR_TARGET_CONVERTED || attr == ATTR_TARGET_NOTCONVERTED; };
+            const auto first = std::find_if(attrs.begin(), attrs.end(), target);
+            if (first != attrs.end()) {
+                const auto last = std::find_if_not(first, attrs.end(), target);
+                return {static_cast<uint32_t>(first - attrs.begin()), static_cast<uint32_t>(last - attrs.begin())};
+            }
+        }
+    }
+    return {caret, caret};
+}
 
 struct WinGpuSurface final : ui::GpuSurface {
     explicit WinGpuSurface(IDXGISwapChain1* chain) : chain(chain) {}
@@ -563,11 +1094,13 @@ struct LayeredGraphics {
         return true;
     }
 
-    bool prepare_groups(const std::unordered_set<NodeId>& group_ids) noexcept {
+    bool prepare_groups(std::span<const NodeId> group_ids) noexcept {
         for (const auto& entry : groups) {
             if (FAILED(entry.second.visual->RemoveAllVisuals())) return false;
         }
-        std::erase_if(groups, [&](const auto& entry) { return !group_ids.contains(entry.first); });
+        std::erase_if(groups, [&](const auto& entry) {
+            return !std::binary_search(group_ids.begin(), group_ids.end(), entry.first);
+        });
         return true;
     }
 };
@@ -598,7 +1131,7 @@ struct Win32NativeHost::Impl {
 
     ~Impl() {
 #ifdef _WIN32
-        close_native_window();
+        close_native_window(false);
 #endif
         clear_surfaces();
     }
@@ -607,7 +1140,7 @@ struct Win32NativeHost::Impl {
     uint32_t dpi;
     WinBackdrop backdrop;
     WinBackdrop configured_backdrop;
-    std::unordered_map<NodeId, Win32ContractNode> nodes;
+    HostPagedNodeMap<Win32ContractNode> nodes;
     std::unordered_map<NodeId, Win32TextEditState> edit_states;
     struct TextUpdate {
         std::string text;
@@ -621,6 +1154,8 @@ struct Win32NativeHost::Impl {
     std::unique_ptr<Win32AgentBridge> agent;
     std::unordered_map<NodeId, ui::AgentHandle> agent_nodes;
     std::vector<NodeId> roots;
+    std::shared_ptr<ui::VirtualAccessibilityScene> accessibility_scene;
+    uint64_t accessibility_revision = 1;
     std::unordered_map<NodeId, uint32_t> visual_ids;
     std::vector<Win32CompositionVisual> visuals;
     std::vector<Win32Transition> transitions;
@@ -628,6 +1163,7 @@ struct Win32NativeHost::Impl {
     uint64_t frames = 0;
     uint64_t operations = 0;
     uint32_t next_visual_id = 1;
+    std::unordered_map<NodeId, std::shared_ptr<const ui::TextInputClient>> text_inputs;
 
     struct ExternalSurface {
         std::shared_ptr<ui::GpuViewHost> gpu;
@@ -702,6 +1238,28 @@ struct Win32NativeHost::Impl {
         return order;
     }
 
+    using VirtualProjections = std::unordered_map<NodeId, std::vector<ui::ProjectedAccessNode>>;
+
+    std::optional<VirtualProjections> project_virtual_accessibility() const {
+        VirtualProjections projections;
+        const auto scene = accessibility_scene;
+        if (!scene) return projections;
+
+        // Activity and provider callbacks can synchronously apply or reset the host.
+        // Run them before borrowing any nodes or child lists for traversal.
+        const auto revision = accessibility_revision;
+        scene->set_active(true);
+        if (revision != accessibility_revision) return std::nullopt;
+        for (const auto surface : scene->surfaces()) {
+            if (!nodes.contains(surface)) continue;
+            auto fragments = scene->project(surface);
+            if (revision != accessibility_revision) return std::nullopt;
+            std::erase_if(fragments, [](const auto& fragment) { return fragment.descriptor.role == Role::None; });
+            if (!fragments.empty()) projections.emplace(surface, std::move(fragments));
+        }
+        return projections;
+    }
+
     std::vector<Win32Layer> composition_layers() const {
         auto order = preorder();
         std::vector<Win32SurfaceBinding> bindings;
@@ -720,8 +1278,17 @@ struct Win32NativeHost::Impl {
         std::shared_ptr<ITfContext> context;
     };
     std::unordered_map<NodeId, NativeEditor> editors;
+    NodeId text_focus = kNoNode;
+    ComPtr<Win32TextContext> text_context;
+    char16_t pending_surrogate = 0;
+    DWORD candidate_mask = 1;
+    bool ime_session = false;
 
     HWND hwnd = nullptr;
+    std::shared_ptr<detail::UiaWindow> uia_window;
+    bool uia_reading = false;
+    uint64_t uia_revision = 0;
+    NodeId uia_focus = kNoNode;
     HWND accessory_owner = nullptr;
     struct Confirmation {
         std::optional<ui::AgentDecision> pressed;
@@ -735,6 +1302,9 @@ struct Win32NativeHost::Impl {
     ID2D1HwndRenderTarget* render_target = nullptr;
     std::unique_ptr<LayeredGraphics> layered;
     std::vector<Win32Layer> layers;
+    std::vector<NodeId> band_nodes_scratch;
+    std::vector<NodeId> band_overlays_scratch;
+    std::vector<NodeId> group_ids_scratch;
     std::optional<SurfaceMap> pending_surfaces;
     enum class DeferredClose { None, WindowMessage, Host };
     DeferredClose deferred_close = DeferredClose::None;
@@ -841,7 +1411,12 @@ struct Win32NativeHost::Impl {
         return retired;
     }
 
+    [[nodiscard]] std::string accessibility_tree_json() const;
+
     ui::AgentHost agent_callbacks(ui::AgentHost callbacks) {
+        if (!callbacks.inspect_accessibility) {
+            callbacks.inspect_accessibility = [this] { return accessibility_tree_json(); };
+        }
 #ifdef _WIN32
         if (!callbacks.allow) {
             if (!callbacks.monotonic_now) callbacks.monotonic_now = std::chrono::steady_clock::now;
@@ -896,9 +1471,11 @@ struct Win32NativeHost::Impl {
             edit_states.erase(removed_id);
             pending_text.erase(removed_id);
 #ifdef _WIN32
+            if (text_focus == removed_id) clear_text_focus(false);
             revoke_hatch(removed_id);
             editors.erase(removed_id);
 #endif
+            text_inputs.erase(removed_id);
             replace_surface(removed_id, nullptr);
             nodes.erase(removed_id);
         }
@@ -1056,10 +1633,186 @@ struct Win32NativeHost::Impl {
         apply_backdrop();
         sync_composition();
         InvalidateRect(hwnd, nullptr, FALSE);
+        refresh_text_geometry();
 #endif
     }
 
 #ifdef _WIN32
+    [[nodiscard]] bool text_input_composing(NodeId id) const {
+        const auto context = text_context;
+        const auto client = context ? context->client : nullptr;
+        return text_focus == id && GetFocus() == hwnd && client && client->composing();
+    }
+
+    std::shared_ptr<const ui::TextInputClient> clear_text_focus(bool cancel) {
+        auto old = std::move(text_context);
+        text_focus = kNoNode;
+        pending_surrogate = 0;
+        candidate_mask = 1;
+        const bool composing = std::exchange(ime_session, false);
+        if (!old) return {};
+        const auto client = old->client;
+        old->detach();
+        if (composing && hwnd && GetFocus() == hwnd) {
+            const ScopedImeContext input(hwnd);
+            if (input.value) ImmNotifyIME(input.value, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        }
+        if (cancel) client->cancel_composition();
+        return client;
+    }
+
+    void cancel_retained_composition(NodeId id, const std::shared_ptr<const ui::TextInputClient>& client) noexcept {
+        const auto still_bound = [&] {
+            const auto found = text_inputs.find(id);
+            return found != text_inputs.end() && found->second == client;
+        };
+        try {
+            if (client && still_bound() && client->composing() && still_bound()) {
+                client->set_marked_text(std::nullopt, {}, {});
+            }
+        } catch (...) {
+            // Text callbacks must not unwind through native teardown.
+        }
+    }
+
+    void refresh_text_geometry() const noexcept {
+        const auto owner = text_context;
+        if (!owner || !hwnd || GetFocus() != hwnd) return;
+        owner->scale = scale();
+        const auto client = owner->client;
+        try {
+            const auto bounds = client->caret_bounds();
+            if (!bounds || owner.Get() != text_context.Get()) return;
+            const auto rect = owner->physical_rect(*bounds);
+            if (!rect) return;
+            const ScopedImeContext input(hwnd);
+            if (!input.value) return;
+            for (DWORD i = 0; i != 4; ++i) {
+                if (!(candidate_mask & (1u << i))) continue;
+                CANDIDATEFORM candidate{};
+                candidate.dwIndex = i;
+                candidate.dwStyle = CFS_CANDIDATEPOS;
+                candidate.ptCurrentPos = {rect->left, rect->bottom};
+                ImmSetCandidateWindow(input.value, &candidate);
+            }
+        } catch (...) {
+            // Geometry providers are application callbacks. Never unwind
+            // through window procedures or synchronous IME notifications.
+        }
+    }
+
+    bool input_character(const ui::TextInputClient& client, uint32_t value, bool wide) {
+        if (value == L'\r' || value == L'\b') {
+            pending_surrogate = 0;
+            if (value == L'\r') client.insert_newline();
+            else client.delete_backward();
+            return true;
+        }
+        if (value < 0x20 || value == 0x7f || value > 0x10ffff) {
+            pending_surrogate = 0;
+            return false;
+        }
+        if (value > 0xffff) {
+            pending_surrogate = 0;
+            value -= 0x10000;
+            const char16_t pair[] = {static_cast<char16_t>(0xd800 + (value >> 10)),
+                                     static_cast<char16_t>(0xdc00 + (value & 0x3ff))};
+            client.replace_text(std::nullopt, {pair, 2});
+        } else if (value >= 0xd800 && value <= 0xdbff) {
+            pending_surrogate = wide ? 0 : static_cast<char16_t>(value);
+        } else if (value >= 0xdc00 && value <= 0xdfff) {
+            const char16_t pair[] = {std::exchange(pending_surrogate, 0), static_cast<char16_t>(value)};
+            if (!wide && pair[0]) client.replace_text(std::nullopt, {pair, 2});
+        } else {
+            pending_surrogate = 0;
+            const auto unit = static_cast<char16_t>(value);
+            client.replace_text(std::nullopt, {&unit, 1});
+        }
+        return true;
+    }
+
+    std::optional<LRESULT> text_input_message(HWND window, UINT message, WPARAM key, LPARAM flags) {
+        const auto owner = text_context;
+        if (!owner) return {};
+        const auto client = owner->client;
+        if (message == WM_KILLFOCUS) {
+            pending_surrogate = 0;
+            ime_session = false;
+            candidate_mask = 1;
+            client->cancel_composition();
+            return {};
+        }
+        if (message == WM_IME_SETCONTEXT) {
+            return DefWindowProcW(window, message, key, flags & ~ISC_SHOWUICOMPOSITIONWINDOW);
+        }
+        if (GetFocus() != window) return {};
+        switch (message) {
+        case WM_SETFOCUS:
+            refresh_text_geometry();
+            return {};
+        case WM_IME_STARTCOMPOSITION:
+            ime_session = true;
+            pending_surrogate = 0;
+            refresh_text_geometry();
+            return 0;
+        case WM_IME_COMPOSITION: {
+            const ScopedImeContext input(window);
+            if (!input.value) return {};
+            if (flags & GCS_RESULTSTR) {
+                if (const auto text = composition_string(input.value, GCS_RESULTSTR)) {
+                    client->replace_text(std::nullopt, *text);
+                }
+            }
+            if (owner.Get() != text_context.Get() || GetFocus() != window) return 0;
+            if (flags & (GCS_COMPSTR | GCS_COMPATTR | GCS_CURSORPOS | GCS_COMPCLAUSE)) {
+                if (const auto text = composition_string(input.value, GCS_COMPSTR)) {
+                    const auto selected = composition_selection(input.value, static_cast<uint32_t>(text->size()));
+                    client->set_marked_text(std::nullopt, *text, selected);
+                }
+            } else if (flags == 0) {
+                client->cancel_composition();
+            }
+            refresh_text_geometry();
+            return 0;
+        }
+        case WM_IME_ENDCOMPOSITION:
+            ime_session = false;
+            candidate_mask = 1;
+            client->cancel_composition();
+            refresh_text_geometry();
+            return 0;
+        case WM_IME_NOTIFY:
+            if (key == IMN_OPENCANDIDATE || key == IMN_CHANGECANDIDATE) {
+                candidate_mask |= static_cast<DWORD>(flags) & 0xfu;
+                refresh_text_geometry();
+            } else if (key == IMN_CLOSECANDIDATE) {
+                candidate_mask &= ~static_cast<DWORD>(flags);
+            }
+            return {};
+        case WM_IME_CHAR:
+        case WM_CHAR:
+        case WM_UNICHAR:
+            if (message == WM_UNICHAR && key == UNICODE_NOCHAR) return TRUE;
+            if (key > 0x10ffff || !input_character(*client, static_cast<uint32_t>(key), message == WM_UNICHAR)) return {};
+            break;
+        case WM_KEYDOWN:
+            if (key == VK_ESCAPE && client->composing()) {
+                ime_session = false;
+                const ScopedImeContext input(window);
+                if (input.value) ImmNotifyIME(input.value, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                if (owner.Get() == text_context.Get()) client->cancel_composition();
+            } else if (key == VK_DELETE && !ime_session) {
+                client->delete_forward();
+            } else {
+                return {};
+            }
+            break;
+        default: return {};
+        }
+        refresh_text_geometry();
+        return 0;
+    }
+
     static bool native_composing(const NativeEditor& editor) noexcept {
         // IMM associates every window on a thread with one default input
         // context. Its composition string belongs to the focused editor, so do
@@ -1088,13 +1841,39 @@ struct Win32NativeHost::Impl {
         return active;
     }
 
-    static constexpr wchar_t kWindowClassName[] = L"Kovar.Win32NativeHost";
+    static constexpr wchar_t kWindowClassName[] = L"Kova.Win32NativeHost";
     static constexpr NodeId kApproveButton = 4;
     static constexpr NodeId kDenyButton = 5;
     static_assert(win32_window_policy(Win32WindowMode::Accessory).extended_style ==
                   (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW));
     static_assert(win32_window_policy(Win32WindowMode::Accessory).mouse_activate_result == MA_NOACTIVATE);
     static_assert(win32_window_policy(Win32WindowMode::Accessory).show_command(SW_SHOW) == SW_SHOWNOACTIVATE);
+
+    NodeId native_input_focus(HWND window) const {
+        if (window == hwnd) return text_focus;
+        if (!window) return kNoNode;
+        for (const auto& [id, editor] : editors) {
+            if (window == editor.window || IsChild(editor.window, window)) return id;
+        }
+        return kNoNode;
+    }
+
+    static void dispatch_native_message(const MSG& message) {
+        if (message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN) {
+            for (HWND window = message.hwnd; window; window = GetAncestor(window, GA_PARENT)) {
+                const auto input = win_input(window);
+                if (!input) continue;
+                const auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+                if (self) {
+                    const auto focus = self->native_input_focus(message.hwnd);
+                    if (window == message.hwnd || focus != kNoNode)
+                        return dispatch_with_input(message, input, focus);
+                }
+                break;
+            }
+        }
+        dispatch_with_input(message, {}, kNoNode);
+    }
 
     static LRESULT CALLBACK window_proc(HWND window, UINT message,
                                         WPARAM wparam, LPARAM lparam) {
@@ -1110,6 +1889,10 @@ struct Win32NativeHost::Impl {
                 self->native_window_created = true;
             }
             return TRUE;
+        }
+        if (message == WM_DESTROY || message == WM_NCDESTROY) {
+            detail::WinTransferState::close(window);
+            delete static_cast<WinInputBinding*>(RemovePropW(window, kRichInputProperty));
         }
         if (self != nullptr) {
             return self->handle_window_message(window, message, wparam, lparam);
@@ -1134,8 +1917,92 @@ struct Win32NativeHost::Impl {
         return registered;
     }
 
+    bool publish_uia_tree(HWND window) {
+        if (uia_reading) return false;
+        const auto focus = native_input_focus(GetFocus());
+        const auto scene = accessibility_scene;
+        const auto revision = accessibility_revision;
+        if (uia_revision == revision && focus == uia_focus && (!scene || scene->active())) return true;
+        struct ReadGuard {
+            bool& reading;
+            ~ReadGuard() { reading = false; }
+        } guard{uia_reading};
+        uia_reading = true;
+        const auto state = uia_window;
+        if (!state || state->hwnd() != window) return false;
+        auto projections = project_virtual_accessibility();
+        if (!projections) return false;
+
+        auto tree = std::make_shared<detail::UiaTree>();
+        tree->focus = focus;
+        RECT client{};
+        GetClientRect(window, &client);
+        tree->nodes.push_back({.bounds = {0, 0, float(client.right), float(client.bottom)}});
+        const auto visit = [&](auto&& self, NodeId id, size_t parent) -> void {
+            const auto& node = require_node(id);
+            const size_t index = tree->nodes.size();
+            tree->nodes[parent].children.push_back(index);
+            tree->nodes.push_back({.surface = id, .role = node.role, .metadata = node.accessibility,
+                .name = node.name.empty() ? node.text : node.name, .value = node.text,
+                .bounds = node.physical_bounds, .parent = parent});
+            for (const auto child : node.children) self(self, child, index);
+            const auto virtual_children = projections->find(id);
+            if (virtual_children == projections->end()) return;
+            for (auto& fragment : virtual_children->second) {
+                auto& descriptor = fragment.descriptor;
+                tree->nodes[index].children.push_back(tree->nodes.size());
+                tree->nodes.push_back({.surface = id, .key = std::move(descriptor.stable_key),
+                    .role = descriptor.role, .metadata = std::move(descriptor.metadata),
+                    .name = std::move(descriptor.label), .value = std::move(descriptor.value),
+                    .bounds = physical_rect(fragment.bounds), .parent = index});
+            }
+        };
+        for (const auto root : roots) visit(visit, root, 0);
+        state->publish(std::move(tree));
+        uia_focus = focus;
+        uia_revision = revision;
+        return true;
+    }
+
+    void disconnect_uia() {
+        if (auto provider = std::exchange(uia_window, nullptr)) provider->disconnect();
+        ++accessibility_revision;
+    }
+
     LRESULT handle_window_message(HWND window, UINT message,
                                   WPARAM wparam, LPARAM lparam) {
+        if (message == detail::UiaWindow::query_message ||
+            (message == WM_GETOBJECT && detail::is_uia_root_request(lparam))) {
+            try {
+                if (message == detail::UiaWindow::query_message) {
+                    if (wparam != reinterpret_cast<WPARAM>(uia_window.get()) || !uia_window) return 0;
+                    return publish_uia_tree(window);
+                }
+                if (!uia_window) uia_window = std::make_shared<detail::UiaWindow>(window);
+                if (publish_uia_tree(window)) return detail::uia_window_provider(uia_window, wparam, lparam);
+            } catch (...) {
+                return 0;
+            }
+        }
+        try {
+            if (!confirmation) {
+                const auto input = win_input(window);
+                std::optional<LRESULT> result;
+                if (input) {
+                    const bool translated = translated_key && translated_key->hwnd == window &&
+                        translated_key->message == message && translated_key->wParam == wparam &&
+                        translated_key->lParam == lparam;
+                    result = input->event(window, message, wparam, lparam, dpi / 96.0f, translated,
+                                          native_input_focus(GetFocus()));
+                }
+                if (handle_transfer_input(window, message, wparam, lparam, dpi / 96.0f, input)) return 0;
+                if (input && message == WM_MOUSEMOVE) refresh_input_cursor(window);
+                if (result) return *result;
+            }
+            if (auto result = text_input_message(window, message, wparam, lparam)) return *result;
+        } catch (...) {
+            return DefWindowProcW(window, message, wparam, lparam);
+        }
         switch (message) {
         case WM_MOUSEACTIVATE:
             if (const int result = win32_window_policy(options.window_mode).mouse_activate_result) return result;
@@ -1188,14 +2055,17 @@ struct Win32NativeHost::Impl {
             }
             return DefWindowProcW(window, message, wparam, lparam);
         case WM_SIZE:
+            ++accessibility_revision;
             release_render_target();
             InvalidateRect(window, nullptr, FALSE);
+            refresh_text_geometry();
             return 0;
         case WM_DPICHANGED: {
             const auto next_dpi = static_cast<uint32_t>(LOWORD(wparam));
             const auto* suggested = reinterpret_cast<const RECT*>(lparam);
             if (next_dpi >= 48 && next_dpi <= 960) {
                 dpi = next_dpi;
+                ++accessibility_revision;
                 release_render_target();
                 recompute_geometry();
                 rebuild_visuals(false);
@@ -1208,6 +2078,7 @@ struct Win32NativeHost::Impl {
                 apply_backdrop();
                 sync_composition();
                 InvalidateRect(window, nullptr, FALSE);
+                refresh_text_geometry();
             }
             return 0;
         }
@@ -1226,10 +2097,13 @@ struct Win32NativeHost::Impl {
             if (options.window_mode == Win32WindowMode::Interactive) PostQuitMessage(0);
             return 0;
         case WM_NCDESTROY: {
+            disconnect_uia();
             const LRESULT result = DefWindowProcW(window, message, wparam, lparam);
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             if (hwnd == window) hwnd = nullptr;
             native_window_created = false;
+            const auto focused = text_focus;
+            const auto client = clear_text_focus(false);
             clear_hatches();
             clear_surfaces();
             gpu_timer = false;
@@ -1238,6 +2112,7 @@ struct Win32NativeHost::Impl {
                 layers.clear();
                 release_graphics();
             }
+            cancel_retained_composition(focused, client);
             return result;
         }
         default:
@@ -1325,7 +2200,7 @@ struct Win32NativeHost::Impl {
             : std::string(prompt);
         constexpr uint32_t width = 420;
         constexpr uint32_t height = 208;
-        Win32NativeHost banner({.title = "Kovar agent confirmation",
+        Win32NativeHost banner({.title = "Kova agent confirmation",
                                 .width = width, .height = height, .dpi = dpi,
                                 .window_mode = Win32WindowMode::Accessory});
         banner.impl_->accessory_owner = owner;
@@ -1334,25 +2209,25 @@ struct Win32NativeHost::Impl {
         const auto add = [&](NodeId id, NodeId parent, Role role, Rect bounds, uint32_t background,
                              std::string_view label, float font_size) {
             const auto text = frame.copy_string(label);
-            KovarMountOp op{.opcode = KOVAR_MOUNT_CREATE_NODE, .node_id = id};
+            KovaMountOp op{.opcode = KOVA_MOUNT_CREATE_NODE, .node_id = id};
             op.payload.create = {{parent, kNoNode}, id, static_cast<uint8_t>(label.empty()
                 ? PrimitiveKind::View : PrimitiveKind::Text), static_cast<uint8_t>(role),
                 static_cast<uint8_t>(label.empty() ? BOUNDARY_REPAINT_LAYER : 0), 0, text};
             frame.push(op);
-            op.opcode = KOVAR_MOUNT_SET_BOUNDS;
+            op.opcode = KOVA_MOUNT_SET_BOUNDS;
             op.payload.bounds = {bounds, 0};
             frame.push(op);
-            op.opcode = KOVAR_MOUNT_SET_PAINT;
+            op.opcode = KOVA_MOUNT_SET_PAINT;
             op.payload.paint = {background, 0xffffffff, 0, 0, 0, 4};
             frame.push(op);
             if (!label.empty()) {
-                op.opcode = KOVAR_MOUNT_SET_TEXT;
+                op.opcode = KOVA_MOUNT_SET_TEXT;
                 op.payload.text = {text, 0, font_size};
                 frame.push(op);
             }
         };
         add(1, kNoNode, Role::Dialog, {0, 0, width, height}, 0x1c222aff, "", 16);
-        add(2, 1, Role::Heading, {20, 16, 380, 34}, 0, "Kovar agent confirmation", 20);
+        add(2, 1, Role::Heading, {20, 16, 380, 34}, 0, "Kova agent confirmation", 20);
         add(3, 1, Role::Text, {20, 55, 380, 85}, 0, description, 16);
         add(kDenyButton, 1, Role::Button, {220, 164, 72, 30}, 0x455064ff, "Deny", 16);
         add(kApproveButton, 1, Role::Button, {308, 164, 92, 30}, 0x155dbeff, "Approve", 16);
@@ -1393,18 +2268,20 @@ struct Win32NativeHost::Impl {
                 PostQuitMessage(static_cast<int>(message.wParam));
                 return Cancel;
             }
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
+            dispatch_native_message(message);
         }
         return cancel.stop_requested() ? Cancel : Deny;
     }
 
-    void close_native_window() noexcept {
+    void close_native_window(bool retain_bindings = true) noexcept {
         if (painting) {
             deferred_close = DeferredClose::Host;
             return;
         }
+        const auto focused = text_focus;
+        const auto client = clear_text_focus(false);
         const HWND window = hwnd;
+        disconnect_uia();
         hwnd = nullptr;
         native_window_created = false;
         clear_hatches();
@@ -1413,6 +2290,7 @@ struct Win32NativeHost::Impl {
         gpu_timer = false;
         editors.clear();
         if (window != nullptr) {
+            detail::WinTransferState::close(window);
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             DestroyWindow(window);
         }
@@ -1421,6 +2299,7 @@ struct Win32NativeHost::Impl {
             CoUninitialize();
             com_initialized = false;
         }
+        if (retain_bindings) cancel_retained_composition(focused, client);
     }
 
     void initialize_graphics() noexcept {
@@ -1583,8 +2462,52 @@ struct Win32NativeHost::Impl {
             !prepared->platform_runs) return;
         const auto& runs = *static_cast<const ui::DirectWriteRuns*>(prepared->platform_runs.get());
         const uint32_t color = node.paint.color == 0 ? 0xf5f5f5ff : node.paint.color;
-        brush.SetColor(d2d_color(color));
         target.PushAxisAlignedClip({0, 0, node.bounds.w, node.bounds.h}, D2D1_ANTIALIAS_MODE_ALIASED);
+        if (!node.text_spans.empty() && !runs.empty()) {
+            const auto segments = resolve_win32_text_spans(node.text, node.text_spans, color);
+            const uint32_t total_u16 = segments.empty() ? 0 : segments.back().utf16_end;
+            float min_x = runs.front().x, max_x = runs.front().x;
+            float baseline_y = node.text_origin_y + runs.front().y;
+            float font_sz = runs.front().size > 0 ? runs.front().size : node.font_size;
+            for (const auto& run : runs) {
+                min_x = std::min(min_x, run.x);
+                float adv = 0;
+                for (float a : run.advances) adv += a;
+                max_x = std::max(max_x, run.x + adv);
+            }
+            const float total_w = std::max(0.0f, max_x - min_x);
+            if (total_u16 > 0 && total_w > 0) {
+                for (const auto& seg : segments) {
+                    const float x0 = node.text_origin_x + min_x +
+                        total_w * (static_cast<float>(seg.utf16_begin) / static_cast<float>(total_u16));
+                    const float x1 = node.text_origin_x + min_x +
+                        total_w * (static_cast<float>(seg.utf16_end) / static_cast<float>(total_u16));
+                    if (ui::rgba8_from_rrggbbaa(seg.bg).a != 0) {
+                        brush.SetColor(d2d_color(seg.bg));
+                        target.FillRectangle({x0, baseline_y - font_sz * 0.85f, x1, baseline_y + font_sz * 0.25f},
+                                             &brush);
+                    }
+                    target.PushAxisAlignedClip({x0, 0, x1, node.bounds.h}, D2D1_ANTIALIAS_MODE_ALIASED);
+                    brush.SetColor(d2d_color(seg.color));
+                    for (const auto& run : runs) {
+                        const DWRITE_GLYPH_RUN glyphs{
+                            run.face.get(), run.size, static_cast<UINT32>(run.indices.size()),
+                            run.indices.data(), run.advances.empty() ? nullptr : run.advances.data(),
+                            run.offsets.empty() ? nullptr : run.offsets.data(), run.sideways, run.bidi_level,
+                        };
+                        target.DrawGlyphRun({node.text_origin_x + run.x, node.text_origin_y + run.y},
+                                            &glyphs, &brush, run.measuring_mode);
+                    }
+                    if ((seg.flags & 1u) != 0) {
+                        target.FillRectangle({x0, baseline_y + 1.5f, x1, baseline_y + 2.5f}, &brush);
+                    }
+                    target.PopAxisAlignedClip();
+                }
+                target.PopAxisAlignedClip();
+                return;
+            }
+        }
+        brush.SetColor(d2d_color(color));
         for (const auto& run : runs) {
             const DWRITE_GLYPH_RUN glyphs{
                 run.face.get(), run.size, static_cast<UINT32>(run.indices.size()),
@@ -1600,8 +2523,8 @@ struct Win32NativeHost::Impl {
     void draw_node(ID2D1RenderTarget& target, ID2D1SolidColorBrush& brush,
                    const Win32ContractNode& node,
                    const D2D1::Matrix3x2F& parent_transform,
-                   const std::unordered_set<NodeId>* paint_nodes,
-                   const std::unordered_set<NodeId>* composition_groups) noexcept {
+                   const std::vector<NodeId>* paint_nodes,
+                   const std::vector<NodeId>* composition_groups) noexcept {
         const auto& bounds = node.bounds;
         const auto& composite = node.composite;
         const float opacity = std::clamp(composite.opacity, 0.0f, 1.0f);
@@ -1616,7 +2539,8 @@ struct Win32NativeHost::Impl {
         // Composite the whole subtree together so overlapping children blend
         // before group opacity is applied.
         ID2D1Layer* layer = nullptr;
-        if (opacity < 1 && (!composition_groups || !composition_groups->contains(node.id))) {
+        if (opacity < 1 && (!composition_groups ||
+            !std::binary_search(composition_groups->begin(), composition_groups->end(), node.id))) {
             if (FAILED(target.CreateLayer(nullptr, &layer))) return;
             auto params = D2D1::LayerParameters();
             params.opacity = opacity;
@@ -1624,7 +2548,7 @@ struct Win32NativeHost::Impl {
         }
 
         const D2D1_RECT_F rect{0, 0, bounds.w, bounds.h};
-        if (!paint_nodes || paint_nodes->contains(node.id)) {
+        if (!paint_nodes || std::binary_search(paint_nodes->begin(), paint_nodes->end(), node.id)) {
             const float maximum_radius = std::min(bounds.w, bounds.h) / 2;
             const float radius = std::clamp(node.paint.radius, 0.0f, maximum_radius);
             if (ui::rgba8_from_rrggbbaa(node.paint.bg).a != 0) {
@@ -1673,30 +2597,32 @@ struct Win32NativeHost::Impl {
 
     HRESULT draw_frame(ID2D1RenderTarget& target, const Win32Layer* band = nullptr,
                        bool clear_background = true,
-                       const std::unordered_set<NodeId>* composition_groups = nullptr) {
+                       const std::vector<NodeId>* composition_groups = nullptr) {
         ComPtr<ID2D1SolidColorBrush> brush;
         const HRESULT result = target.CreateSolidColorBrush(D2D1_COLOR_F{1, 1, 1, 1}, brush.GetAddressOf());
         if (FAILED(result)) return result;
 
-        const auto draw_roots = [&](const std::unordered_set<NodeId>* paint_nodes) {
+        const auto draw_roots = [&](const std::vector<NodeId>* paint_nodes) {
             for (const auto root_id : roots) {
                 draw_node(target, *brush.Get(), require_node(root_id), D2D1::Matrix3x2F::Identity(),
                           paint_nodes, composition_groups);
             }
         };
-        std::unordered_set<NodeId> nodes_in_band;
-        std::unordered_set<NodeId> overlays_in_band;
+        band_nodes_scratch.clear();
+        band_overlays_scratch.clear();
         if (band) {
-            nodes_in_band.insert(band->paint_nodes.begin(), band->paint_nodes.end());
-            overlays_in_band.insert(band->overlay_nodes.begin(), band->overlay_nodes.end());
+            band_nodes_scratch.assign(band->paint_nodes.begin(), band->paint_nodes.end());
+            std::sort(band_nodes_scratch.begin(), band_nodes_scratch.end());
+            band_overlays_scratch.assign(band->overlay_nodes.begin(), band->overlay_nodes.end());
+            std::sort(band_overlays_scratch.begin(), band_overlays_scratch.end());
         }
         target.BeginDraw();
         const bool transparent = !clear_background ||
                                  (backdrop != WinBackdrop::None && backdrop != WinBackdrop::Automatic);
         target.Clear(transparent ? D2D1_COLOR_F{0, 0, 0, 0}
                                  : D2D1_COLOR_F{0.08f, 0.08f, 0.09f, 1});
-        if (!band || !nodes_in_band.empty()) draw_roots(band ? &nodes_in_band : nullptr);
-        if (!overlays_in_band.empty()) draw_roots(&overlays_in_band);
+        if (!band || !band_nodes_scratch.empty()) draw_roots(band ? &band_nodes_scratch : nullptr);
+        if (!band_overlays_scratch.empty()) draw_roots(&band_overlays_scratch);
         return target.EndDraw();
     }
 
@@ -1712,12 +2638,15 @@ struct Win32NativeHost::Impl {
             release_render_target();
         }
         size_t band_count = 0;
-        std::unordered_set<NodeId> group_ids;
+        group_ids_scratch.clear();
         for (const auto& layer : layers) {
             if (layer.kind == Win32LayerKind::Direct2D) ++band_count;
-            else if (layer.kind == Win32LayerKind::OpacityGroup) group_ids.insert(layer.node_id);
+            else if (layer.kind == Win32LayerKind::OpacityGroup) group_ids_scratch.push_back(layer.node_id);
         }
-        if (FAILED(layered->root->RemoveAllVisuals()) || !layered->prepare_groups(group_ids) ||
+        std::sort(group_ids_scratch.begin(), group_ids_scratch.end());
+        group_ids_scratch.erase(std::unique(group_ids_scratch.begin(), group_ids_scratch.end()),
+                                group_ids_scratch.end());
+        if (FAILED(layered->root->RemoveAllVisuals()) || !layered->prepare_groups(group_ids_scratch) ||
             !layered->prepare_bands(pixel_size, band_count)) {
             return false;
         }
@@ -1729,7 +2658,7 @@ struct Win32NativeHost::Impl {
                 auto& band = layered->bands[band_index];
                 layered->d2d->SetTarget(band.bitmap.Get());
                 layered->d2d->SetDpi(static_cast<float>(dpi), static_cast<float>(dpi));
-                const HRESULT draw = draw_frame(*layered->d2d.Get(), &layer, band_index == 0, &group_ids);
+                const HRESULT draw = draw_frame(*layered->d2d.Get(), &layer, band_index == 0, &group_ids_scratch);
                 layered->d2d->SetTarget(nullptr);
                 if (FAILED(draw)) return false;
                 const HRESULT result = band.chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
@@ -1799,19 +2728,19 @@ struct Win32NativeHost::Impl {
         }
     }
 
-    void apply_op(const kovar::ui::MountBatch& batch, const KovarMountOp& op) {
-        const auto opcode = static_cast<kovar::ui::MountOpcode>(op.opcode);
+    void apply_op(const kova::ui::MountBatch& batch, const KovaMountOp& op) {
+        const auto opcode = static_cast<kova::ui::MountOpcode>(op.opcode);
         const auto tier = dirty_tier_for(op.opcode);
         ++frame.operations;
         ++frame.dirty_tier_ops[static_cast<size_t>(tier)];
         switch (opcode) {
-        case kovar::ui::MountOpcode::CreateNode: {
+        case kova::ui::MountOpcode::CreateNode: {
             const auto& create = op.payload.create;
             require(op.node_id != kNoNode && !nodes.contains(op.node_id),
                     "invalid or duplicate Win32 node ID");
             require(create.primitive <= static_cast<uint8_t>(PrimitiveKind::Overlay),
                     "unknown Win32 primitive");
-            require(create.role <= static_cast<uint8_t>(Role::Separator), "unknown Win32 role");
+            require(ui::valid_role(static_cast<Role>(create.role)), "unknown Win32 role");
             require((create.boundary_flags & ~uint8_t{0x03}) == 0,
                     "unknown Win32 boundary flags");
             require(create.placement.parent == kNoNode || nodes.contains(create.placement.parent),
@@ -1829,6 +2758,8 @@ struct Win32NativeHost::Impl {
             node.role = static_cast<Role>(create.role);
             node.surface = win32_surface(node.primitive);
             node.uia = win32_uia_role(node.role);
+            node.accessibility = ui::mount_accessibility(batch, create);
+            if (node.accessibility.heading_level) node.uia.heading_level = *node.accessibility.heading_level;
             node.name = std::move(name);
             node.name_utf16 = utf8_to_utf16(node.name);
             auto [inserted, added] = nodes.emplace(op.node_id, std::move(node));
@@ -1841,10 +2772,10 @@ struct Win32NativeHost::Impl {
             }
             break;
         }
-        case kovar::ui::MountOpcode::RemoveNode:
+        case kova::ui::MountOpcode::RemoveNode:
             (void)erase_subtree(op.node_id);
             break;
-        case kovar::ui::MountOpcode::MoveNode: {
+        case kova::ui::MountOpcode::MoveNode: {
             const auto& move = op.payload.move;
             auto& node = require_node(op.node_id);
             require(move.parent != kNoNode && node.parent == move.parent,
@@ -1852,7 +2783,7 @@ struct Win32NativeHost::Impl {
             reorder_child(move.parent, op.node_id, move.before);
             break;
         }
-        case kovar::ui::MountOpcode::SetComposite: {
+        case kova::ui::MountOpcode::SetComposite: {
             auto& node = require_node(op.node_id);
             require(finite_composite(op.payload.composite), "invalid Win32 composite");
             node.composite = op.payload.composite;
@@ -1861,14 +2792,14 @@ struct Win32NativeHost::Impl {
             });
             break;
         }
-        case kovar::ui::MountOpcode::SetPaint: {
+        case kova::ui::MountOpcode::SetPaint: {
             auto& node = require_node(op.node_id);
             require(finite_paint(op.payload.paint), "invalid Win32 paint");
             (void)checked_backdrop(op.payload.paint.backdrop);
             node.paint = op.payload.paint;
             break;
         }
-        case kovar::ui::MountOpcode::SetBounds:
+        case kova::ui::MountOpcode::SetBounds:
             require(finite_rect(op.payload.bounds.rect) &&
                         op.payload.bounds.rect.w >= 0 && op.payload.bounds.rect.h >= 0 &&
                         std::isfinite(op.payload.bounds.border_width) &&
@@ -1881,7 +2812,7 @@ struct Win32NativeHost::Impl {
                 node.paint_order = op.payload.bounds.paint_order;
             }
             break;
-        case kovar::ui::MountOpcode::SetText: {
+        case kova::ui::MountOpcode::SetText: {
             auto& node = require_node(op.node_id);
             const auto& text = op.payload.text;
             require(std::isfinite(text.font_size) && text.font_size > 0,
@@ -1898,11 +2829,14 @@ struct Win32NativeHost::Impl {
             ++frame.text_updates;
             break;
         }
-        case kovar::ui::MountOpcode::SetRepaintLayer:
+        case kova::ui::MountOpcode::SetRepaintLayer:
             require(op.payload.repaint_layer <= 1, "invalid Win32 repaint layer flag");
             require_node(op.node_id).repaint_layer = op.payload.repaint_layer != 0;
             break;
-        case kovar::ui::MountOpcode::SetName: {
+        case kova::ui::MountOpcode::SetTextSpans:
+            require_node(op.node_id).text_spans = batch.text_spans(op.payload.text_spans);
+            break;
+        case kova::ui::MountOpcode::SetName: {
             auto& node = require_node(op.node_id);
             const std::string name(batch.string(op.payload.name));
             node.name_utf16 = utf8_to_utf16(name);
@@ -1912,7 +2846,7 @@ struct Win32NativeHost::Impl {
         }
     }
 
-    void apply_owned(const kovar::ui::MountBatch& batch) {
+    void apply_owned(const kova::ui::MountBatch& batch) {
         frame = {};
 #ifdef _WIN32
         std::vector<NodeId> text_updates;
@@ -1931,7 +2865,7 @@ struct Win32NativeHost::Impl {
 #ifdef _WIN32
         for (uint32_t index = 0; index < batch.size(); ++index) {
             const auto op = batch.op(index);
-            if (op.opcode != KOVAR_MOUNT_SET_BOUNDS && op.opcode != KOVAR_MOUNT_SET_TEXT) continue;
+            if (op.opcode != KOVA_MOUNT_SET_BOUNDS && op.opcode != KOVA_MOUNT_SET_TEXT) continue;
             if (const auto found = nodes.find(op.node_id); found != nodes.end()) sync_legacy_text(found->second);
         }
 #endif
@@ -1957,28 +2891,43 @@ Win32NativeHost::~Win32NativeHost() = default;
 Win32NativeHost::Win32NativeHost(Win32NativeHost&&) noexcept = default;
 Win32NativeHost& Win32NativeHost::operator=(Win32NativeHost&&) noexcept = default;
 
-void Win32NativeHost::apply(const kovar::ui::MountBatch& batch) {
+void Win32NativeHost::apply(const kova::ui::MountBatch& batch) {
     if (batch.bytes().empty()) return;
+    ++impl_->accessibility_revision;
+    if (batch.virtual_accessibility()) impl_->accessibility_scene = batch.virtual_accessibility();
+#ifdef _WIN32
+    if (batch.size() == 0 && win_input(impl_->hwnd)) {
+        refresh_input_cursor(impl_->hwnd);
+        return;
+    }
+#endif
     impl_->apply_owned(batch);
+#ifdef _WIN32
+    refresh_input_cursor(impl_->hwnd);
+#endif
 }
 
 void Win32NativeHost::apply(std::span<const std::byte> bytes) {
     if (bytes.empty()) return;
-    apply(kovar::ui::MountBatch{bytes});
+    apply(kova::ui::MountBatch{bytes});
 }
 
 void Win32NativeHost::reset() {
+    ++impl_->accessibility_revision;
+    impl_->accessibility_scene.reset();
     while (!impl_->agent_nodes.empty()) impl_->unmount_agent_node(impl_->agent_nodes.begin()->first);
     impl_->edit_states.clear();
     impl_->pending_text.clear();
     impl_->clear_surfaces();
 #ifdef _WIN32
+    impl_->clear_text_focus(false);
     for (const auto& [id, editor] : impl_->editors) {
         (void)editor;
         impl_->revoke_hatch(id);
     }
     impl_->editors.clear();
 #endif
+    impl_->text_inputs.clear();
     impl_->nodes.clear();
     impl_->roots.clear();
     impl_->visual_ids.clear();
@@ -1996,6 +2945,7 @@ void Win32NativeHost::set_dpi(uint32_t dpi) {
     require(dpi >= 48 && dpi <= 960, "invalid Win32 DPI");
     if (impl_->dpi == dpi) return;
     impl_->dpi = dpi;
+    ++impl_->accessibility_revision;
     impl_->recompute_geometry();
     impl_->rebuild_visuals(false);
     impl_->sync_native_frame();
@@ -2102,34 +3052,48 @@ std::span<const Win32CompositionVisual> Win32NativeHost::visuals() const noexcep
     return impl_->visuals;
 }
 
-std::string Win32NativeHost::accessibility_tree_json() const {
-    if (impl_->roots.empty()) return "null";
+std::string Win32NativeHost::Impl::accessibility_tree_json() const {
+    const auto projections = project_virtual_accessibility();
+    if (!projections || roots.empty()) return "null";
     std::ostringstream out;
     out.imbue(std::locale::classic());
     std::function<void(NodeId)> visit = [&](NodeId id) {
-        const auto& node = impl_->require_node(id);
+        const auto& node = require_node(id);
         out << "{\"node_id\":" << id << ",\"role\":";
         json_string(out, win32_role_name(node.role));
         out << ",\"name\":";
         json_string(out, node.name);
+        ui::write_accessibility_metadata(out, node.accessibility);
         out << ",\"children\":[";
         for (size_t index = 0; index < node.children.size(); ++index) {
             if (index != 0) out << ',';
             visit(node.children[index]);
         }
+        if (const auto virtual_children = projections->find(id); virtual_children != projections->end()) {
+            bool comma = !node.children.empty();
+            for (const auto& fragment : virtual_children->second) {
+                if (comma) out << ',';
+                comma = true;
+                ui::write_virtual_accessibility(out, fragment);
+            }
+        }
         out << "]}";
     };
-    if (impl_->roots.size() == 1) {
-        visit(impl_->roots.front());
+    if (roots.size() == 1) {
+        visit(roots.front());
     } else {
         out << '[';
-        for (size_t index = 0; index < impl_->roots.size(); ++index) {
+        for (size_t index = 0; index < roots.size(); ++index) {
             if (index != 0) out << ',';
-            visit(impl_->roots[index]);
+            visit(roots[index]);
         }
         out << ']';
     }
     return out.str();
+}
+
+std::string Win32NativeHost::accessibility_tree_json() const {
+    return impl_->accessibility_tree_json();
 }
 
 void Win32NativeHost::set_text_edit_state(NodeId id, Win32TextEditState state) {
@@ -2179,6 +3143,185 @@ bool Win32NativeHost::bind_native_editor(NodeId id, void* editor, void* tsf_cont
 #endif
 }
 
+bool bind_input(Win32NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
+#ifdef _WIN32
+    const auto window = static_cast<HWND>(host.native_window_handle());
+    if (!window || GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) return false;
+    const auto next = scene.lock();
+    if (const auto input = win_input(window)) {
+        const auto previous = input->scene.lock();
+        if (previous && previous == next) return true;
+        const auto scale = host.dpi() / 96.0f;
+        const auto point = input->point;
+        // ReleaseCapture sends WM_CAPTURECHANGED synchronously.
+        input->scene.reset();
+        if (GetCapture() == window) ReleaseCapture();
+        input->consumed_scan = 0;
+        input->click_button = ui::PointerButton::None;
+        input->scene = std::move(scene);
+        if (previous && previous->has_pointer_capture()) {
+            try { previous->pointer_event({ui::PointerKind::Cancel, point.x / scale, point.y / scale}); }
+            catch (...) {}
+        }
+        refresh_input_cursor(window);
+        return true;
+    }
+    if (!next) {
+        if (GetCapture() == window) ReleaseCapture();
+        return true;
+    }
+    auto binding = std::make_unique<WinInputBinding>(std::make_shared<WinRichInput>());
+    (*binding)->scene = std::move(scene);
+    if (!SetPropW(window, kRichInputProperty, binding.get())) return false;
+    binding.release();
+    refresh_input_cursor(window);
+    return true;
+#else
+    (void)host;
+    (void)scene;
+    return false;
+#endif
+}
+
+ui::Transfer host_transfer(Win32NativeHost&) {
+#ifdef _WIN32
+    return {
+        .write_clipboard = [](const ui::TransferData& data) {
+            detail::OleApartment apartment;
+            if (!apartment) return false;
+            const auto object = detail::make_clipboard_object(data);
+            return object && SUCCEEDED(OleSetClipboard(object.Get())) && SUCCEEDED(OleFlushClipboard());
+        },
+        .read_clipboard = [](ui::TransferRead complete) {
+            detail::OleApartment apartment;
+            Microsoft::WRL::ComPtr<IDataObject> object;
+            if (!apartment || FAILED(OleGetClipboard(&object)) || !object) {
+                complete(std::nullopt);
+                return;
+            }
+            complete(detail::read_clipboard_object(*object.Get()));
+        },
+    };
+#else
+    return {};
+#endif
+}
+
+bool bind_drop_target(Win32NativeHost& host, std::weak_ptr<ui::SimWindow> scene) {
+#ifdef _WIN32
+    const auto window = static_cast<HWND>(host.native_window_handle());
+    if (!window || GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) return false;
+    if (scene.expired()) {
+        if (auto* state = detail::WinTransferState::find(window)) state->unbind_drop(window);
+        return true;
+    }
+    auto* state = detail::WinTransferState::get(window);
+    if (!state) return false;
+    if (state->target) {
+        state->target->set_scene(std::move(scene));
+        return true;
+    }
+    auto apartment = std::make_unique<detail::OleApartment>();
+    if (!*apartment) return false;
+    Microsoft::WRL::ComPtr<detail::NativeDropTarget> target;
+    target.Attach(new detail::NativeDropTarget(window, +[](HWND window) noexcept {
+        return window_dpi(window) / 96.0f;
+    }, std::move(scene)));
+    if (FAILED(RegisterDragDrop(window, target.Get()))) return false;
+    state->target = std::move(target);
+    state->target_apartment = std::move(apartment);
+    return true;
+#else
+    (void)host;
+    (void)scene;
+    return false;
+#endif
+}
+
+bool set_drag_data(Win32NativeHost& host, const ui::TransferData& data) {
+#ifdef _WIN32
+    const auto window = static_cast<HWND>(host.native_window_handle());
+    if (!window || GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId()) return false;
+    if (data.empty()) {
+        if (auto* state = detail::WinTransferState::find(window)) state->pending_drag.Reset();
+        return true;
+    }
+    auto object = detail::make_clipboard_object(data);
+    if (!object) return false;
+    auto* state = detail::WinTransferState::get(window);
+    if (!state) return false;
+    state->pending_drag = std::move(object);
+    return true;
+#else
+    (void)host;
+    (void)data;
+    return false;
+#endif
+}
+
+bool Win32NativeHost::bind_text_input(NodeId id, std::shared_ptr<const ui::TextInputClient> client) {
+    const auto* surface = node(id);
+    if (!surface || (surface->primitive != PrimitiveKind::Canvas && surface->primitive != PrimitiveKind::View) ||
+        (client && !client->complete())) return false;
+    const auto previous = impl_->text_inputs.find(id);
+    if (previous != impl_->text_inputs.end() && previous->second == client) return true;
+    if (client) impl_->text_inputs.insert_or_assign(id, std::move(client));
+    else impl_->text_inputs.erase(id);
+#ifdef _WIN32
+    if (impl_->text_focus == id) impl_->clear_text_focus(true);
+#endif
+    return true;
+}
+
+bool Win32NativeHost::focus_text_input(NodeId id) {
+#ifdef _WIN32
+    if (id == kNoNode) {
+        impl_->clear_text_focus(true);
+        return true;
+    }
+    const auto found = impl_->text_inputs.find(id);
+    const auto window = impl_->hwnd;
+    if (found == impl_->text_inputs.end() || !window ||
+        impl_->options.window_mode != Win32WindowMode::Interactive) return false;
+    if (impl_->text_focus != id) {
+        const auto client = found->second;
+        impl_->clear_text_focus(true);
+        const auto live = impl_->text_inputs.find(id);
+        if (impl_->hwnd != window || live == impl_->text_inputs.end() ||
+            live->second != client || impl_->text_context) return false;
+        impl_->text_context.Attach(new Win32TextContext(window, impl_->scale(), client));
+        impl_->text_focus = id;
+    }
+    if (GetFocus() != window) SetFocus(window);
+    if (GetFocus() == window && impl_->text_focus == id) {
+        impl_->refresh_text_geometry();
+        return true;
+    }
+    if (impl_->text_focus == id) impl_->clear_text_focus(false);
+#else
+    (void)id;
+#endif
+    return false;
+}
+
+bool Win32NativeHost::text_input_composing(NodeId id) const {
+#ifdef _WIN32
+    return impl_->text_input_composing(id);
+#else
+    (void)id;
+    return false;
+#endif
+}
+
+#ifdef _WIN32
+ITfContextOwner* Win32NativeHost::text_input_context_owner(NodeId id) const noexcept {
+    if (!impl_->text_context || impl_->text_focus != id || GetFocus() != impl_->hwnd) return nullptr;
+    const auto owner = impl_->text_context.Get();
+    owner->AddRef();
+    return owner;
+}
+#endif
+
 Win32AgentBridge& Win32NativeHost::install_agent_bridge(std::string_view trusted_view_hir,
                                                        std::string_view sidecar,
                                                        ui::AgentHost callbacks) {
@@ -2203,6 +3346,17 @@ ui::AgentHandle Win32NativeHost::mount_agent_node(NodeId id, ui::AgentMount moun
     require(impl_->agent != nullptr, "Win32 agent bridge is not installed");
     require(impl_->require_node(id).structural_slot_id == mount.structural_slot_id,
             "agent descriptor does not match Win32 node slot");
+#ifdef _WIN32
+    if (mount.dispatch) {
+        mount.dispatch = [host = impl_.get(), id, dispatch = std::move(mount.dispatch)](
+                             const ui::AgentInvocation& call, std::stop_token cancel) {
+            if (call.change.source == ui::ChangeSource::Agent && host->text_input_composing(id)) {
+                return ui::AgentDispatch{.error = "text input composition active; retry the action after it ends"};
+            }
+            return dispatch(call, cancel);
+        };
+    }
+#endif
     const auto [entry, inserted] = impl_->agent_nodes.try_emplace(id);
     require(inserted, "Win32 node already has an agent binding");
     try {
@@ -2322,15 +3476,13 @@ int Win32NativeHost::pump_messages(bool block) {
     if (block) {
         const BOOL result = GetMessageW(&message, nullptr, 0, 0);
         if (result <= 0) return result == 0 ? 0 : -1;
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
+        Impl::dispatch_native_message(message);
         return 1;
     }
     int count = 0;
     while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
         if (message.message == WM_QUIT) break;
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
+        Impl::dispatch_native_message(message);
         ++count;
     }
     return count;
@@ -2354,4 +3506,4 @@ void Win32NativeHost::invalidate() {
 #endif
 }
 
-} // namespace kovar::ui_host
+} // namespace kova::ui_host

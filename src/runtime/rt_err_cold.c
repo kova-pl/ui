@@ -1,14 +1,14 @@
-#if !defined(KOVAR_WASM_MINIMAL)
-#include "kovar/runtime/rt_perf_counters.h"
-#include "kovar/runtime/rt_test.h"
+#if !defined(KOVA_WASM_MINIMAL)
+#include "kova/runtime/rt_perf_counters.h"
+#include "kova/runtime/rt_test.h"
 #endif
-#include "kovar/runtime/rt_mem.h"
-#include "kovar/runtime/rt_types.h"
-#define KOVAR_RT_WASM_INTERNAL
-#include "kovar/runtime/rt_wasm.h"
+#include "kova/runtime/rt_mem.h"
+#include "kova/runtime/rt_types.h"
+#define KOVA_RT_WASM_INTERNAL
+#include "kova/runtime/rt_wasm.h"
 
 #if !defined(__wasm__)
-#include "kovar/runtime/rt_internal.h"
+#include "kova/runtime/rt_internal.h"
 #include <stdlib.h>
 #include <string.h>
 #endif
@@ -35,16 +35,16 @@ struct cold_err_slab {
 _Static_assert(COLD_CELL_SIZE % _Alignof(max_align_t) == 0, "cold slabs must align every cell");
 
 #if defined(__wasm__)
-static kovar_wasm_lock_t cold_err_gate;
-#define cold_err_lock kovar_wasm_lock
-#define cold_err_unlock kovar_wasm_unlock
+static kova_wasm_lock_t cold_err_gate;
+#define cold_err_lock kova_wasm_lock
+#define cold_err_unlock kova_wasm_unlock
 #else
-static kovar_wait_gate_t cold_err_gate;
-#define cold_err_lock kovar_wait_gate_lock
-#define cold_err_unlock kovar_wait_gate_unlock
+static kova_wait_gate_t cold_err_gate;
+#define cold_err_lock kova_wait_gate_lock
+#define cold_err_unlock kova_wait_gate_unlock
 #endif
 static cold_err_slab_t* cold_err_available;
-static KOVAR_RT_ATOMIC(int64_t) cold_err_live;
+static KOVA_RT_ATOMIC(int64_t) cold_err_live;
 
 static void cold_err_link_slab(cold_err_slab_t* slab) {
     slab->next = cold_err_available;
@@ -136,22 +136,22 @@ struct cold_err_packet {
     cold_err_block_t* blocks;
 };
 
-static cold_err_view_t* cold_err_view(kovar_cold_err_t h) {
+static cold_err_view_t* cold_err_view(kova_cold_err_t h) {
     return (cold_err_view_t*)(intptr_t)h;
 }
 
 static void* cold_err_alloc(cold_err_packet_t* packet, size_t size) {
     cold_err_block_t* block = cold_err_alloc_block(size);
     if (!block) {
-        kovar_trap("cold error allocation failed");
+        kova_trap("cold error allocation failed");
         return NULL;
     }
     cold_err_block_t* next = packet ? packet->blocks : NULL;
     if (!packet) packet = (void*)block->data;
     block->next = next;
     packet->blocks = block;
-#if !defined(KOVAR_WASM_MINIMAL)
-    kovar_alloc_track_domain_record(block->data, KOVAR_ALLOC_TRACK_COLD_ERR, size);
+#if !defined(KOVA_WASM_MINIMAL)
+    kova_alloc_track_domain_record(block->data, KOVA_ALLOC_TRACK_COLD_ERR, size);
 #endif
     return block->data;
 }
@@ -161,7 +161,7 @@ static size_t cold_err_record_size(size_t prefix, const char* first, const char*
     size_t first_size = strlen(first) + 1;
     size_t second_size = strlen(second) + 1;
     if (first_size > SIZE_MAX - prefix || second_size > SIZE_MAX - prefix - first_size) {
-        kovar_trap("cold error size overflow");
+        kova_trap("cold error size overflow");
         return 0;
     }
     return prefix + first_size + second_size;
@@ -174,7 +174,7 @@ static void cold_err_copy_pair(char* dst, const char* first, const char* second,
     *out_second = memcpy(dst + count, second, strlen(second) + 1);
 }
 
-KOVAR_WASM_ABI kovar_cold_err_t kovar_cold_err_from_report(const char* code, const char* msg, const char* context) {
+KOVA_WASM_ABI kova_cold_err_t kova_cold_err_from_report(const char* code, const char* msg, const char* context) {
     if (!code) code = "";
     if (!msg) msg = "";
     size_t size = cold_err_record_size(sizeof(cold_err_packet_t), code, msg);
@@ -182,7 +182,7 @@ KOVAR_WASM_ABI kovar_cold_err_t kovar_cold_err_from_report(const char* code, con
     size_t context_size = context && *context ? strlen(context) + 1 : 0;
     if (context_size && (size > SIZE_MAX - sizeof(cold_err_field_t) ||
                          context_size > SIZE_MAX - size - sizeof(cold_err_field_t))) {
-        kovar_trap("cold error size overflow");
+        kova_trap("cold error size overflow");
         return 0;
     }
     size_t extra = context_size ? sizeof(cold_err_field_t) + context_size : 0;
@@ -199,26 +199,26 @@ KOVAR_WASM_ABI kovar_cold_err_t kovar_cold_err_from_report(const char* code, con
         text = value + context_size;
     }
     cold_err_copy_pair(text, code, msg, &packet->root.frame.code, &packet->root.frame.message);
-    kovar_rt_atomic_add(&cold_err_live, 1, memory_order_relaxed);
-#if !defined(KOVAR_WASM_MINIMAL)
-    kovar_perf_count(KOVAR_PERF_cold_err_allocs_total, 1);
+    kova_rt_atomic_add(&cold_err_live, 1, memory_order_relaxed);
+#if !defined(KOVA_WASM_MINIMAL)
+    kova_perf_count(KOVA_PERF_cold_err_allocs_total, 1);
 #endif
-    return (kovar_cold_err_t)(uintptr_t)&packet->root;
+    return (kova_cold_err_t)(uintptr_t)&packet->root;
 }
 
-KOVAR_WASM_ABI kovar_cold_err_t kovar_cold_err_new(const char* code, const char* msg) {
-    return kovar_cold_err_from_report(code, msg, NULL);
+KOVA_WASM_ABI kova_cold_err_t kova_cold_err_new(const char* code, const char* msg) {
+    return kova_cold_err_from_report(code, msg, NULL);
 }
 
-KOVAR_WASM_ABI kovar_cold_err_t kovar_cold_err_context(kovar_cold_err_t h, const char* code, const char* msg) {
-    if (!h) return kovar_cold_err_new(code, msg);
+KOVA_WASM_ABI kova_cold_err_t kova_cold_err_context(kova_cold_err_t h, const char* code, const char* msg) {
+    if (!h) return kova_cold_err_new(code, msg);
     if (!code) code = "";
     if (!msg) msg = "";
     cold_err_view_t* prior = cold_err_view(h);
     size_t size = cold_err_record_size(sizeof(cold_err_view_t), code, msg);
     if (!size) return 0;
     if (prior->depth == INT64_MAX) {
-        kovar_trap("cold error depth overflow");
+        kova_trap("cold error depth overflow");
         return 0;
     }
     cold_err_view_t* view = cold_err_alloc(prior->packet, size);
@@ -226,10 +226,10 @@ KOVAR_WASM_ABI kovar_cold_err_t kovar_cold_err_context(kovar_cold_err_t h, const
     *view = (cold_err_view_t){.packet = prior->packet, .depth = prior->depth + 1};
     view->frame.next = &prior->frame;
     cold_err_copy_pair((char*)(view + 1), code, msg, &view->frame.code, &view->frame.message);
-    return (kovar_cold_err_t)(uintptr_t)view;
+    return (kova_cold_err_t)(uintptr_t)view;
 }
 
-KOVAR_WASM_ABI kovar_cold_err_t kovar_cold_err_with_field(kovar_cold_err_t h, const char* key, const char* val, bool opaque) {
+KOVA_WASM_ABI kova_cold_err_t kova_cold_err_with_field(kova_cold_err_t h, const char* key, const char* val, bool opaque) {
     if (!h) return h;
     if (!key) key = "";
     if (!val) val = "";
@@ -247,28 +247,28 @@ KOVAR_WASM_ABI kovar_cold_err_t kovar_cold_err_with_field(kovar_cold_err_t h, co
     record->field = (cold_err_field_t){.next = prior->frame.fields, .opaque = opaque};
     cold_err_copy_pair((char*)(record + 1), key, val, &record->field.key, &record->field.value);
     record->view.frame.fields = &record->field;
-    return (kovar_cold_err_t)(uintptr_t)&record->view;
+    return (kova_cold_err_t)(uintptr_t)&record->view;
 }
 
-KOVAR_WASM_ABI const char* kovar_cold_err_code(kovar_cold_err_t h) {
+KOVA_WASM_ABI const char* kova_cold_err_code(kova_cold_err_t h) {
     return h ? cold_err_view(h)->frame.code : "";
 }
 
-KOVAR_WASM_ABI const char* kovar_cold_err_message(kovar_cold_err_t h) {
+KOVA_WASM_ABI const char* kova_cold_err_message(kova_cold_err_t h) {
     return h ? cold_err_view(h)->frame.message : "";
 }
 
-KOVAR_WASM_ABI const char* kovar_cold_err_root_code(kovar_cold_err_t h) {
+KOVA_WASM_ABI const char* kova_cold_err_root_code(kova_cold_err_t h) {
     return h ? cold_err_view(h)->packet->root.frame.code : "";
 }
 
-KOVAR_WASM_ABI const char* kovar_cold_err_root_message(kovar_cold_err_t h) {
+KOVA_WASM_ABI const char* kova_cold_err_root_message(kova_cold_err_t h) {
     return h ? cold_err_view(h)->packet->root.frame.message : "";
 }
 
-KOVAR_WASM_ABI int64_t kovar_cold_err_depth(kovar_cold_err_t h) { return h ? cold_err_view(h)->depth : 0; }
+KOVA_WASM_ABI int64_t kova_cold_err_depth(kova_cold_err_t h) { return h ? cold_err_view(h)->depth : 0; }
 
-KOVAR_WASM_ABI bool kovar_cold_err_has_code(kovar_cold_err_t h, const char* code) {
+KOVA_WASM_ABI bool kova_cold_err_has_code(kova_cold_err_t h, const char* code) {
     if (!h || !code) return false;
     for (const cold_err_frame_t* frame = &cold_err_view(h)->frame; frame; frame = frame->next) {
         if (strcmp(frame->code, code) == 0) return true;
@@ -309,14 +309,14 @@ static void cold_err_render(const cold_err_frame_t* first, cold_err_render_t* ou
     }
 }
 
-KOVAR_WASM_ABI const char* kovar_cold_err_format_chain(kovar_cold_err_t h) {
+KOVA_WASM_ABI const char* kova_cold_err_format_chain(kova_cold_err_t h) {
     if (!h) return "";
     cold_err_view_t* view = cold_err_view(h);
     if (view->formatted) return view->formatted;
     cold_err_render_t out = {0};
     cold_err_render(&view->frame, &out);
     if (out.overflow) {
-        kovar_trap("cold error format overflow");
+        kova_trap("cold error format overflow");
         return "";
     }
     out.data = cold_err_alloc(view->packet, out.len + 1);
@@ -328,20 +328,20 @@ KOVAR_WASM_ABI const char* kovar_cold_err_format_chain(kovar_cold_err_t h) {
     return view->formatted;
 }
 
-KOVAR_WASM_ABI void kovar_cold_err_free(kovar_cold_err_t h) {
+KOVA_WASM_ABI void kova_cold_err_free(kova_cold_err_t h) {
     if (!h) return;
     cold_err_block_t* block = cold_err_view(h)->packet->blocks;
     while (block) {
         cold_err_block_t* next = block->next;
-#if !defined(KOVAR_WASM_MINIMAL)
-        kovar_alloc_track_domain_release(block->data, KOVAR_ALLOC_TRACK_COLD_ERR);
+#if !defined(KOVA_WASM_MINIMAL)
+        kova_alloc_track_domain_release(block->data, KOVA_ALLOC_TRACK_COLD_ERR);
 #endif
         cold_err_free_block(block);
         block = next;
     }
-    kovar_rt_atomic_sub(&cold_err_live, 1, memory_order_relaxed);
+    kova_rt_atomic_sub(&cold_err_live, 1, memory_order_relaxed);
 }
 
-KOVAR_WASM_ABI int64_t kovar_cold_err_live_count(void) {
-    return kovar_rt_atomic_load(&cold_err_live, memory_order_relaxed);
+KOVA_WASM_ABI int64_t kova_cold_err_live_count(void) {
+    return kova_rt_atomic_load(&cold_err_live, memory_order_relaxed);
 }

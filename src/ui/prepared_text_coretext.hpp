@@ -1,10 +1,10 @@
 #pragma once
 
-#include "kovar/ui/prepared_text.hpp"
+#include "kova/ui/prepared_text.hpp"
 
 #include <CoreText/CoreText.h>
 
-namespace kovar::ui {
+namespace kova::ui {
 
 CTFontRef create_coretext_font(uint32_t token, CGFloat size, FontVariantNumeric numeric);
 
@@ -14,4 +14,4 @@ struct CoreTextLine {
 };
 using CoreTextLines = std::vector<CoreTextLine>;
 
-} // namespace kovar::ui
+} // namespace kova::ui

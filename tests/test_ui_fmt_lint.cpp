@@ -1,6 +1,6 @@
-#include "kovar_client.hpp"
+#include "kova_client.hpp"
 
-#include "kovar/sema/json.hpp"
+#include "kova/sema/json.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -17,11 +17,11 @@
 namespace {
 
 namespace fs = std::filesystem;
-using kovar::sema::JsonReader;
-using kovar::ui_tool::run_process;
+using kova::sema::JsonReader;
+using kova::ui_tool::run_process;
 
-#ifndef KOVAR_UI_SOURCE_ROOT
-#define KOVAR_UI_SOURCE_ROOT "."
+#ifndef KOVA_UI_SOURCE_ROOT
+#define KOVA_UI_SOURCE_ROOT "."
 #endif
 
 void check(bool condition, const std::source_location location = std::source_location::current()) {
@@ -36,7 +36,7 @@ public:
         std::random_device random;
         for (int attempt = 0; attempt < 32; ++attempt) {
             path = fs::temp_directory_path() /
-                ("kovar-ui-fmt-lint-" + std::to_string(random()) + "-" + std::to_string(attempt));
+                ("kova-ui-fmt-lint-" + std::to_string(random()) + "-" + std::to_string(attempt));
             std::error_code error;
             if (fs::create_directory(path, error)) return;
         }
@@ -98,7 +98,7 @@ struct PanelProps { on_click: fn() -> bool }
 
 std::size_t position_of(const std::string& source, std::string_view needle);
 
-const kovar::sema::Json* diagnostic(const kovar::sema::Json& report, std::string_view section,
+const kova::sema::Json* diagnostic(const kova::sema::Json& report, std::string_view section,
                                    std::string_view code) {
     for (const auto& item : report.at(section).items()) {
         if (item.at("code").text() == code) return &item;
@@ -106,7 +106,7 @@ const kovar::sema::Json* diagnostic(const kovar::sema::Json& report, std::string
     return nullptr;
 }
 
-std::size_t diagnostic_count(const kovar::sema::Json& report, std::string_view section,
+std::size_t diagnostic_count(const kova::sema::Json& report, std::string_view section,
                              std::string_view code) {
     return static_cast<std::size_t>(std::ranges::count_if(
         report.at(section).items(), [&](const auto& item) { return item.at("code").text() == code; }));
@@ -240,7 +240,7 @@ fn Input(props: InputProps) -> UiNode {
 }
 )";
     const auto file = fixture.write("sensitive.kova", source);
-    const auto baseline = fixture.write("kovar.baseline.json", R"({
+    const auto baseline = fixture.write("kova.baseline.json", R"({
   "schema_version": 1,
   "entries": [
     {
@@ -639,7 +639,7 @@ void test_vocab(const fs::path& tool) {
     check(first.out.find("E_UI_SENSITIVE_EXPOSED") != std::string::npos);
     check(first.out.find("non-waivable") != std::string::npos);
 
-    const fs::path root = KOVAR_UI_SOURCE_ROOT;
+    const fs::path root = KOVA_UI_SOURCE_ROOT;
     const auto ui_source = TempDirectory::read(root / "x/ui/ui.kova") +
         TempDirectory::read(root / "x/ui/base.kova") +
         TempDirectory::read(root / "x/ui/shader.kova");
@@ -812,7 +812,7 @@ fn panel() -> UiNode {
 int main(int argc, char** argv) {
     check(argc == 3);
     std::error_code error;
-    fs::current_path(KOVAR_UI_SOURCE_ROOT, error);
+    fs::current_path(KOVA_UI_SOURCE_ROOT, error);
     check(!error);
     const fs::path compiler = fs::absolute(argv[1]);
     const fs::path tool = fs::absolute(argv[2]);

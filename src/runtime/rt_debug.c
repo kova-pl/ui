@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
-#include "kovar/runtime/rt_debug.h"
-#include "kovar/runtime/rt_internal.h"
+#include "kova/runtime/rt_debug.h"
+#include "kova/runtime/rt_internal.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
@@ -10,7 +10,7 @@
 
 #if defined(_WIN32)
 #include <intrin.h>
-#if !defined(KOVAR_WASM_MINIMAL)
+#if !defined(KOVA_WASM_MINIMAL)
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
@@ -25,7 +25,7 @@
 extern char** environ;
 #endif
 
-#if !defined(KOVAR_WASM_MINIMAL)
+#if !defined(KOVA_WASM_MINIMAL)
 #include <stdlib.h>
 #include <time.h>
 #if !defined(_WIN32)
@@ -51,13 +51,13 @@ extern char** environ;
 extern const unsigned char __ehdr_start[];
 #endif
 
-_Static_assert(sizeof(kovar_crash_packet_t) == 632, "fixed in-memory crash packet");
-_Static_assert(KOVAR_CRASH_PACKET_WIRE_SIZE == sizeof(kovar_crash_packet_t) + 4,
+_Static_assert(sizeof(kova_crash_packet_t) == 632, "fixed in-memory crash packet");
+_Static_assert(KOVA_CRASH_PACKET_WIRE_SIZE == sizeof(kova_crash_packet_t) + 4,
                "crash packet wire layout");
-_Static_assert(KOVAR_CRASH_PACKET_V2_WIRE_SIZE == sizeof(kovar_crash_packet_v2_t) + 4,
+_Static_assert(KOVA_CRASH_PACKET_V2_WIRE_SIZE == sizeof(kova_crash_packet_v2_t) + 4,
                "crash packet v2 wire layout");
 
-void kovar_sim_chaos_trace(kovar_sim_chaos_t* chaos, uint64_t event, uint64_t subject, uint64_t detail) {
+void kova_sim_chaos_trace(kova_sim_chaos_t* chaos, uint64_t event, uint64_t subject, uint64_t detail) {
     const uint64_t fields[] = {event, subject, detail};
     uint64_t hash = chaos->transcript_hash;
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
@@ -70,15 +70,15 @@ void kovar_sim_chaos_trace(kovar_sim_chaos_t* chaos, uint64_t event, uint64_t su
     if (chaos->on_event) chaos->on_event(chaos->on_event_arg, event, subject, detail);
 }
 
-void kovar_sim_chaos_init(kovar_sim_chaos_t* chaos, uint64_t seed) {
-    *chaos = (kovar_sim_chaos_t){
+void kova_sim_chaos_init(kova_sim_chaos_t* chaos, uint64_t seed) {
+    *chaos = (kova_sim_chaos_t){
         .rng_state = seed ? seed : UINT64_C(0x517cc1b727220a95),
         .transcript_hash = UINT64_C(14695981039346656037),
     };
-    kovar_sim_chaos_trace(chaos, KOVAR_CHAOS_SEED, seed, 0);
+    kova_sim_chaos_trace(chaos, KOVA_CHAOS_SEED, seed, 0);
 }
 
-bool kovar_sim_chaos_chance(kovar_sim_chaos_t* chaos, uint32_t ppm) {
+bool kova_sim_chaos_chance(kova_sim_chaos_t* chaos, uint32_t ppm) {
     if (!ppm) return false;
     uint64_t x = chaos->rng_state;
     x ^= x >> 12;
@@ -88,27 +88,27 @@ bool kovar_sim_chaos_chance(kovar_sim_chaos_t* chaos, uint32_t ppm) {
     return (x * UINT64_C(0x2545f4914f6cdd1d)) % UINT64_C(1000000) < ppm;
 }
 
-uint64_t kovar_sim_chaos_replay_hash(const kovar_sim_chaos_t* chaos) {
+uint64_t kova_sim_chaos_replay_hash(const kova_sim_chaos_t* chaos) {
     return chaos->transcript_hash;
 }
 
-void kovar_sim_chaos_observe(kovar_sim_chaos_t* chaos, kovar_sim_chaos_observation_t event,
+void kova_sim_chaos_observe(kova_sim_chaos_t* chaos, kova_sim_chaos_observation_t event,
                            uint64_t subject, uint64_t detail) {
     switch (event) {
-        case KOVAR_SIM_CHAOS_DIRTY_LOCK: ++chaos->dirty_locks; break;
-        case KOVAR_SIM_CHAOS_CLEANUP_MISMATCH: ++chaos->cleanup_mismatches; break;
-        case KOVAR_SIM_CHAOS_DMA_OR_STACK_VIOLATION: ++chaos->dma_or_stack_violations; break;
-        case KOVAR_SIM_CHAOS_TRAP_ISOLATED: ++chaos->traps_isolated; break;
-        case KOVAR_SIM_CHAOS_CANCEL_DELIVERED: ++chaos->cancels_delivered; break;
-        case KOVAR_SIM_CHAOS_TRACE: break;
+        case KOVA_SIM_CHAOS_DIRTY_LOCK: ++chaos->dirty_locks; break;
+        case KOVA_SIM_CHAOS_CLEANUP_MISMATCH: ++chaos->cleanup_mismatches; break;
+        case KOVA_SIM_CHAOS_DMA_OR_STACK_VIOLATION: ++chaos->dma_or_stack_violations; break;
+        case KOVA_SIM_CHAOS_TRAP_ISOLATED: ++chaos->traps_isolated; break;
+        case KOVA_SIM_CHAOS_CANCEL_DELIVERED: ++chaos->cancels_delivered; break;
+        case KOVA_SIM_CHAOS_TRACE: break;
     }
-    kovar_sim_chaos_trace(chaos, event, subject, detail);
+    kova_sim_chaos_trace(chaos, event, subject, detail);
 }
 
 /* The runtime's native root is initialized lazily. Only consult it after
  * explicit preparation, or when a virtual stack proves a carrier is bound. */
 static atomic_bool native_key_ready;
-#if !defined(KOVAR_WASM_MINIMAL) && !defined(_WIN32)
+#if !defined(KOVA_WASM_MINIMAL) && !defined(_WIN32)
 static atomic_int crash_fd = -1;
 static bool prepare_crash_altstack(void);
 #endif
@@ -134,15 +134,15 @@ static void init_native_key(void) {
 }
 #endif
 
-bool kovar_debug_prepare_thread(void) {
-    kovar_current_carrier_t current = kovar_current_carrier();
-    if (current.hooks->is_coro || kovar_exec_legacy_coro(current.carrier)->fn) return false;
+bool kova_debug_prepare_thread(void) {
+    kova_current_carrier_t current = kova_current_carrier();
+    if (current.hooks->is_coro || kova_exec_legacy_coro(current.carrier)->fn) return false;
 #if defined(_WIN32)
     if (!InitOnceExecuteOnce(&native_once, init_native_key, NULL, NULL)) return false;
     return atomic_load_explicit(&native_key_ready, memory_order_acquire) &&
            TlsSetValue(native_key, current.carrier);
 #else
-#if !defined(KOVAR_WASM_MINIMAL)
+#if !defined(KOVA_WASM_MINIMAL)
     if (atomic_load_explicit(&crash_fd, memory_order_acquire) >= 0 && !prepare_crash_altstack())
         return false;
 #endif
@@ -152,8 +152,8 @@ bool kovar_debug_prepare_thread(void) {
 #endif
 }
 
-#if !defined(KOVAR_WASM_MINIMAL)
-void kovar_debug_prepare_thread_stack(void) {
+#if !defined(KOVA_WASM_MINIMAL)
+void kova_debug_prepare_thread_stack(void) {
 #if !defined(_WIN32)
     if (atomic_load_explicit(&crash_fd, memory_order_acquire) >= 0)
         (void)prepare_crash_altstack();
@@ -180,17 +180,17 @@ static void copy_text(char* dst, size_t size, const char* src) {
  * loader. The per-slot sequence makes concurrent snapshots tear-free. */
 typedef struct {
     _Atomic uint32_t version; /* 0 empty, odd writing, even published. */
-    kovar_debug_image_record_t record;
+    kova_debug_image_record_t record;
 } image_slot_t;
 
-static image_slot_t image_slots[KOVAR_CRASH_MAX_IMAGES];
+static image_slot_t image_slots[KOVA_CRASH_MAX_IMAGES];
 static atomic_uint image_reserved;
 static atomic_uint image_published;
 
 /* Leave room for runtime/manual registrations after loader discovery. */
-#define KOVAR_DEBUG_DISCOVERY_IMAGES (KOVAR_CRASH_MAX_IMAGES - 8)
+#define KOVA_DEBUG_DISCOVERY_IMAGES (KOVA_CRASH_MAX_IMAGES - 8)
 
-static bool copy_image_record(kovar_debug_image_record_t* out, const image_slot_t* slot) {
+static bool copy_image_record(kova_debug_image_record_t* out, const image_slot_t* slot) {
     for (unsigned attempt = 0; attempt < 4; ++attempt) {
         const uint32_t before = atomic_load_explicit(&slot->version, memory_order_acquire);
         if (before == 0 || (before & 1u)) continue;
@@ -205,9 +205,9 @@ static bool copy_image_record(kovar_debug_image_record_t* out, const image_slot_
 static uint32_t find_image(const char* name, uint64_t base_addr) {
     if (!name) return 0;
     uint32_t count = atomic_load_explicit(&image_published, memory_order_acquire);
-    if (count > KOVAR_CRASH_MAX_IMAGES) count = KOVAR_CRASH_MAX_IMAGES;
+    if (count > KOVA_CRASH_MAX_IMAGES) count = KOVA_CRASH_MAX_IMAGES;
     for (uint32_t index = 0; index < count; ++index) {
-        kovar_debug_image_record_t record;
+        kova_debug_image_record_t record;
         if (!copy_image_record(&record, &image_slots[index])) continue;
         if (record.image_id && record.base_addr == base_addr && strcmp(record.name, name) == 0)
             return record.image_id;
@@ -218,7 +218,7 @@ static uint32_t find_image(const char* name, uint64_t base_addr) {
 static uint32_t publish_image(const char* name, uint64_t base_addr, uint64_t size, uint64_t slide,
                               const char* build_id, uint32_t flags) {
     const uint32_t slot = atomic_fetch_add_explicit(&image_reserved, 1, memory_order_relaxed);
-    if (slot >= KOVAR_CRASH_MAX_IMAGES) return 0;
+    if (slot >= KOVA_CRASH_MAX_IMAGES) return 0;
     image_slot_t* entry = &image_slots[slot];
     atomic_store_explicit(&entry->version, 1, memory_order_release);
     memset(&entry->record, 0, sizeof(entry->record));
@@ -239,18 +239,18 @@ static uint32_t publish_image(const char* name, uint64_t base_addr, uint64_t siz
     return entry->record.image_id;
 }
 
-bool kovar_debug_register_image(const char* name, uint64_t base_addr, uint64_t size,
+bool kova_debug_register_image(const char* name, uint64_t base_addr, uint64_t size,
                                const char* build_id) {
     if (!name || !*name || !base_addr) return false;
     if (find_image(name, base_addr)) return true;
     return publish_image(name, base_addr, size, 0, build_id, 0) != 0;
 }
 
-#if !defined(KOVAR_WASM_MINIMAL) && !defined(KOVAR_RT_COMPACT) && (defined(__APPLE__) || defined(__linux__))
+#if !defined(KOVA_WASM_MINIMAL) && !defined(KOVA_RT_COMPACT) && (defined(__APPLE__) || defined(__linux__))
 static const char* discovery_image_name(const char* path) {
     /* Keep a usable symbol-store name even if a long worktree path does
      * not fit in the frozen record. */
-    if (strlen(path) < KOVAR_DEBUG_IMAGE_NAME_SIZE) return path;
+    if (strlen(path) < KOVA_DEBUG_IMAGE_NAME_SIZE) return path;
     const char* basename = strrchr(path, '/');
     return basename && basename[1] ? basename + 1 : path;
 }
@@ -275,7 +275,7 @@ static void scan_macho_image(const struct mach_header* header, const char* path,
     const uint8_t* base = (const uint8_t*)header;
     uint64_t text_vmaddr = 0;
     uint64_t high = 0;
-    char build_id[KOVAR_DEBUG_IMAGE_BUILD_ID_SIZE] = {0};
+    char build_id[KOVA_DEBUG_IMAGE_BUILD_ID_SIZE] = {0};
     const uint32_t count = header->ncmds;
     const uint8_t* cursor = base + command_bytes;
     for (uint32_t index = 0; index < count; ++index) {
@@ -301,7 +301,7 @@ static void scan_macho_image(const struct mach_header* header, const char* path,
     const uint64_t slide = text_vmaddr < runtime_base ? runtime_base - text_vmaddr : 0;
     const uint64_t size = high > text_vmaddr ? high - text_vmaddr : 0;
     const char* name = path && *path ? path : "<image>";
-#if !defined(KOVAR_WASM_MINIMAL) && !defined(KOVAR_RT_COMPACT)
+#if !defined(KOVA_WASM_MINIMAL) && !defined(KOVA_RT_COMPACT)
     name = discovery_image_name(name);
 #endif
     (void)publish_image(name, runtime_base, size, slide, build_id, flags);
@@ -309,10 +309,10 @@ static void scan_macho_image(const struct mach_header* header, const char* path,
 
 static void discover_images(void) {
     uint32_t count = _dyld_image_count();
-    if (count > KOVAR_DEBUG_DISCOVERY_IMAGES) count = KOVAR_DEBUG_DISCOVERY_IMAGES;
+    if (count > KOVA_DEBUG_DISCOVERY_IMAGES) count = KOVA_DEBUG_DISCOVERY_IMAGES;
     for (uint32_t index = 0; index < count; ++index) {
         scan_macho_image(_dyld_get_image_header(index), _dyld_get_image_name(index),
-                         index == 0 ? KOVAR_DEBUG_IMAGE_MAIN : 0);
+                         index == 0 ? KOVA_DEBUG_IMAGE_MAIN : 0);
     }
 }
 #elif defined(__linux__)
@@ -332,10 +332,10 @@ static uint32_t linux_discovered;
 static int discover_phdr(struct dl_phdr_info* info, size_t info_size, void* data) {
     (void)info_size;
     (void)data;
-    if (linux_discovered >= KOVAR_DEBUG_DISCOVERY_IMAGES) return 1;
+    if (linux_discovered >= KOVA_DEBUG_DISCOVERY_IMAGES) return 1;
     uint64_t low = UINT64_MAX;
     uint64_t high = 0;
-    char build_id[KOVAR_DEBUG_IMAGE_BUILD_ID_SIZE] = {0};
+    char build_id[KOVA_DEBUG_IMAGE_BUILD_ID_SIZE] = {0};
     for (unsigned index = 0; index < info->dlpi_phnum; ++index) {
         const ElfW(Phdr)* header = &info->dlpi_phdr[index];
         if (header->p_type == PT_LOAD) {
@@ -363,10 +363,10 @@ static int discover_phdr(struct dl_phdr_info* info, size_t info_size, void* data
         }
     }
     if (low == UINT64_MAX || high <= low) return 0;
-#if !defined(KOVAR_WASM_MINIMAL) && !defined(KOVAR_RT_COMPACT)
+#if !defined(KOVA_WASM_MINIMAL) && !defined(KOVA_RT_COMPACT)
     char path[PATH_MAX] = {0};
 #else
-    char path[KOVAR_DEBUG_IMAGE_NAME_SIZE] = {0};
+    char path[KOVA_DEBUG_IMAGE_NAME_SIZE] = {0};
 #endif
     const char* name = info->dlpi_name;
     if (!name || !*name) {
@@ -375,11 +375,11 @@ static int discover_phdr(struct dl_phdr_info* info, size_t info_size, void* data
         name = path;
     }
     name = name && *name ? name : "<main>";
-#if !defined(KOVAR_WASM_MINIMAL) && !defined(KOVAR_RT_COMPACT)
+#if !defined(KOVA_WASM_MINIMAL) && !defined(KOVA_RT_COMPACT)
     name = discovery_image_name(name);
 #endif
     (void)publish_image(name, low, high - low, info->dlpi_addr, build_id,
-                        info->dlpi_name && *info->dlpi_name ? 0 : KOVAR_DEBUG_IMAGE_MAIN);
+                        info->dlpi_name && *info->dlpi_name ? 0 : KOVA_DEBUG_IMAGE_MAIN);
     ++linux_discovered;
     return 0;
 }
@@ -399,15 +399,15 @@ static void ensure_images_discovered(void) {
 #endif
 }
 
-size_t kovar_debug_snapshot_images(kovar_debug_image_record_t* out, size_t capacity) {
+size_t kova_debug_snapshot_images(kova_debug_image_record_t* out, size_t capacity) {
     ensure_images_discovered();
     const uint32_t published = atomic_load_explicit(&image_published, memory_order_acquire);
-    const uint32_t available = published > KOVAR_CRASH_MAX_IMAGES ? KOVAR_CRASH_MAX_IMAGES : published;
+    const uint32_t available = published > KOVA_CRASH_MAX_IMAGES ? KOVA_CRASH_MAX_IMAGES : published;
     if (!out) return available;
     const size_t limit = capacity < available ? capacity : available;
     size_t copied = 0;
     for (uint32_t index = 0; index < available; ++index) {
-        kovar_debug_image_record_t record;
+        kova_debug_image_record_t record;
         if (!copy_image_record(&record, &image_slots[index])) continue;
         if (copied < limit) out[copied] = record;
         ++copied;
@@ -416,7 +416,7 @@ size_t kovar_debug_snapshot_images(kovar_debug_image_record_t* out, size_t capac
 }
 
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
-__attribute__((constructor)) static void kovar_debug_discover_images_at_init(void) {
+__attribute__((constructor)) static void kova_debug_discover_images_at_init(void) {
     ensure_images_discovered();
 }
 #endif
@@ -429,7 +429,7 @@ static uint64_t thread_id(void) {
     return (uint64_t)syscall(SYS_gettid);
 #endif
 #if !defined(__linux__)
-    kovar_os_thread_id_t native = kovar_os_thread_id();
+    kova_os_thread_id_t native = kova_os_thread_id();
     uint64_t raw = 0;
     _Static_assert(sizeof(native) <= sizeof(raw), "unsupported thread ID width");
     memcpy(&raw, &native, sizeof(native));
@@ -443,10 +443,10 @@ static uint64_t executable_base(void) {
      * header symbol is unavailable. Discovery publishes the main image in
      * normal context before either crash track can run. */
     uint32_t count = atomic_load_explicit(&image_published, memory_order_acquire);
-    if (count > KOVAR_CRASH_MAX_IMAGES) count = KOVAR_CRASH_MAX_IMAGES;
+    if (count > KOVA_CRASH_MAX_IMAGES) count = KOVA_CRASH_MAX_IMAGES;
     for (uint32_t i = 0; i < count; ++i) {
-        kovar_debug_image_record_t image;
-        if (copy_image_record(&image, &image_slots[i]) && (image.flags & KOVAR_DEBUG_IMAGE_MAIN))
+        kova_debug_image_record_t image;
+        if (copy_image_record(&image, &image_slots[i]) && (image.flags & KOVA_DEBUG_IMAGE_MAIN))
             return image.base_addr;
     }
     return 0;
@@ -502,7 +502,7 @@ static size_t walk_frames(uint64_t* pcs, size_t capacity, uintptr_t frame, uintp
     debug_frame_t record;
     if (!capacity || !read_frame(&record, frame, low, high)) return 0;
     while (count < capacity) {
-        if (record.previous <= frame || record.previous - frame > KOVAR_CORO_STACK_SIZE ||
+        if (record.previous <= frame || record.previous - frame > KOVA_CORO_STACK_SIZE ||
             record.previous % _Alignof(debug_frame_t) != 0) break;
         frame = record.previous;
         if (!read_frame(&record, frame, low, high)) break;
@@ -514,7 +514,7 @@ static size_t walk_frames(uint64_t* pcs, size_t capacity, uintptr_t frame, uintp
 }
 
 static bool frame_stack_bounds(uintptr_t frame, uintptr_t* low, uintptr_t* high) {
-    kovar_machine_ctx_t stack;
+    kova_machine_ctx_t stack;
     stack.stack_bytes = 0;
 #if defined(__APPLE__)
     pthread_t self = pthread_self();
@@ -522,10 +522,10 @@ static bool frame_stack_bounds(uintptr_t frame, uintptr_t* low, uintptr_t* high)
     *low = *high - pthread_get_stacksize_np(self);
     /* The original pthread stack stays the same when a virtual stack runs.
      * Avoid even touching runtime TLS on a cold native thread. */
-    if (!in_stack(frame, *low, *high)) kovar_carrier_copy_stack_bounds(&stack);
+    if (!in_stack(frame, *low, *high)) kova_carrier_copy_stack_bounds(&stack);
 #elif defined(__linux__)
     /* The statically linked Linux runtime has loader-initialized TLS. */
-    kovar_carrier_copy_stack_bounds(&stack);
+    kova_carrier_copy_stack_bounds(&stack);
 #endif
     (void)frame;
     if (!stack.stack_bytes) return false;
@@ -535,8 +535,8 @@ static bool frame_stack_bounds(uintptr_t frame, uintptr_t* low, uintptr_t* high)
 }
 #endif
 
-#if !defined(KOVAR_WASM_MINIMAL) && !defined(_WIN32)
-size_t kovar_debug_capture_pcs(uint64_t* pcs, size_t capacity) {
+#if !defined(KOVA_WASM_MINIMAL) && !defined(_WIN32)
+size_t kova_debug_capture_pcs(uint64_t* pcs, size_t capacity) {
 #if defined(__GNUC__)
     if (!pcs || !capacity) return 0;
     uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
@@ -554,13 +554,13 @@ size_t kovar_debug_capture_pcs(uint64_t* pcs, size_t capacity) {
 }
 #endif
 
-void kovar_debug_capture_packet(kovar_crash_packet_t* out, const char* kind, const char* message) {
+void kova_debug_capture_packet(kova_crash_packet_t* out, const char* kind, const char* message) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    out->magic = KOVAR_CRASH_PACKET_MAGIC;
-    out->version = KOVAR_CRASH_PACKET_VERSION;
+    out->magic = KOVA_CRASH_PACKET_MAGIC;
+    out->version = KOVA_CRASH_PACKET_VERSION;
     out->thread_id = thread_id();
-    out->timestamp_ns = kovar_monotonic_now_ns();
+    out->timestamp_ns = kova_monotonic_now_ns();
     out->module_base = executable_base();
     copy_text(out->kind, sizeof(out->kind), kind);
     copy_text(out->message, sizeof(out->message), message);
@@ -573,13 +573,13 @@ void kovar_debug_capture_packet(kovar_crash_packet_t* out, const char* kind, con
     uint64_t caller = raw_pc((uintptr_t)__builtin_return_address(0));
     if (caller) out->frames[out->frame_count++] = caller;
     out->frame_count += (uint32_t)walk_frames(out->frames + out->frame_count,
-                                             KOVAR_CRASH_MAX_FRAMES - out->frame_count, frame, low, high);
+                                             KOVA_CRASH_MAX_FRAMES - out->frame_count, frame, low, high);
 #elif defined(_WIN32)
     /* The bound-carrier probe writes its fields for Windows Fibers as well,
      * even though the runtime leaves their OS-managed stack bounds at zero. */
-    kovar_machine_ctx_t stack;
+    kova_machine_ctx_t stack;
     stack.stack_bytes = SIZE_MAX;
-    kovar_carrier_copy_stack_bounds(&stack);
+    kova_carrier_copy_stack_bounds(&stack);
     runtime_bound |= stack.stack_bytes != SIZE_MAX;
 #if defined(_MSC_VER)
     out->frames[out->frame_count++] = (uintptr_t)_ReturnAddress();
@@ -589,19 +589,19 @@ void kovar_debug_capture_packet(kovar_crash_packet_t* out, const char* kind, con
 #endif
 
     if (runtime_bound) {
-        kovar_current_carrier_t current = kovar_current_carrier();
-        const kovar_context_frame_t* context = kovar_current_frame();
+        kova_current_carrier_t current = kova_current_carrier();
+        const kova_context_frame_t* context = kova_current_frame();
         if (context->domain) out->domain_id = context->domain->domain_id;
-        if (current.hooks->is_coro) out->carrier_kind = KOVAR_CRASH_CARRIER_VTHREAD;
-        if (kovar_exec_legacy_coro(current.carrier)->fn) out->task_id = (uintptr_t)current.carrier;
+        if (current.hooks->is_coro) out->carrier_kind = KOVA_CRASH_CARRIER_VTHREAD;
+        if (kova_exec_legacy_coro(current.carrier)->fn) out->task_id = (uintptr_t)current.carrier;
     }
 }
 
 /* The image table is copied from published slots only. */
-static void make_packet_v2(kovar_crash_packet_v2_t* out, const kovar_crash_packet_t* base) {
+static void make_packet_v2(kova_crash_packet_v2_t* out, const kova_crash_packet_t* base) {
     memset(out, 0, sizeof(*out));
-    out->magic = KOVAR_CRASH_PACKET_MAGIC;
-    out->version = KOVAR_CRASH_PACKET_V2_VERSION;
+    out->magic = KOVA_CRASH_PACKET_MAGIC;
+    out->version = KOVA_CRASH_PACKET_V2_VERSION;
     out->domain_id = base->domain_id;
     out->task_id = base->task_id;
     out->thread_id = base->thread_id;
@@ -612,10 +612,10 @@ static void make_packet_v2(kovar_crash_packet_v2_t* out, const kovar_crash_packe
     copy_text(out->message, sizeof(out->message), base->message);
 
     uint32_t published = atomic_load_explicit(&image_published, memory_order_acquire);
-    if (published > KOVAR_CRASH_MAX_IMAGES) published = KOVAR_CRASH_MAX_IMAGES;
+    if (published > KOVA_CRASH_MAX_IMAGES) published = KOVA_CRASH_MAX_IMAGES;
     uint32_t images = 0;
     for (uint32_t index = 0; index < published; ++index) {
-        kovar_debug_image_record_t record;
+        kova_debug_image_record_t record;
         if (!copy_image_record(&record, &image_slots[index])) continue;
         out->images[images++] = record;
     }
@@ -628,7 +628,7 @@ static void make_packet_v2(kovar_crash_packet_v2_t* out, const kovar_crash_packe
         out->frames[frame].image_id = 0;
         out->frames[frame].rel_addr = 0;
         for (uint32_t image = 0; image < images; ++image) {
-            const kovar_debug_image_record_t* record = &out->images[image];
+            const kova_debug_image_record_t* record = &out->images[image];
             if (!record->size || pc < record->base_addr) continue;
             if (pc - record->base_addr >= record->size) continue;
             out->frames[frame].image_id = record->image_id;
@@ -638,19 +638,19 @@ static void make_packet_v2(kovar_crash_packet_v2_t* out, const kovar_crash_packe
     }
 }
 
-void kovar_debug_capture_packet_v2(kovar_crash_packet_v2_t* out, const char* kind,
+void kova_debug_capture_packet_v2(kova_crash_packet_v2_t* out, const char* kind,
                                   const char* message) {
     if (!out) return;
-    kovar_crash_packet_t base;
-    kovar_debug_capture_packet(&base, kind, message);
+    kova_crash_packet_t base;
+    kova_debug_capture_packet(&base, kind, message);
     make_packet_v2(out, &base);
 }
 
-static bool valid_packet(const kovar_crash_packet_t* packet) {
-    return packet && packet->magic == KOVAR_CRASH_PACKET_MAGIC &&
-           packet->version == KOVAR_CRASH_PACKET_VERSION &&
-           packet->carrier_kind <= KOVAR_CRASH_CARRIER_VTHREAD &&
-           packet->frame_count <= KOVAR_CRASH_MAX_FRAMES;
+static bool valid_packet(const kova_crash_packet_t* packet) {
+    return packet && packet->magic == KOVA_CRASH_PACKET_MAGIC &&
+           packet->version == KOVA_CRASH_PACKET_VERSION &&
+           packet->carrier_kind <= KOVA_CRASH_CARRIER_VTHREAD &&
+           packet->frame_count <= KOVA_CRASH_MAX_FRAMES;
 }
 
 static void write_le(uint8_t** dest, uint64_t value, size_t bytes) {
@@ -677,9 +677,9 @@ static uint32_t checksum(const uint8_t* data, size_t size) {
     return ~crc;
 }
 
-bool kovar_debug_packet_encode(const kovar_crash_packet_t* packet, uint8_t* wire, size_t size) {
-    if (!valid_packet(packet) || !wire || size < KOVAR_CRASH_PACKET_WIRE_SIZE) return false;
-    memset(wire, 0, KOVAR_CRASH_PACKET_WIRE_SIZE);
+bool kova_debug_packet_encode(const kova_crash_packet_t* packet, uint8_t* wire, size_t size) {
+    if (!valid_packet(packet) || !wire || size < KOVA_CRASH_PACKET_WIRE_SIZE) return false;
+    memset(wire, 0, KOVA_CRASH_PACKET_WIRE_SIZE);
     uint8_t* cursor = wire;
     write_le(&cursor, packet->magic, 4);
     write_le(&cursor, packet->version, 4);
@@ -693,7 +693,7 @@ bool kovar_debug_packet_encode(const kovar_crash_packet_t* packet, uint8_t* wire
     cursor += sizeof(packet->kind);
     copy_text((char*)cursor, sizeof(packet->message), packet->message);
     cursor += sizeof(packet->message);
-    for (size_t i = 0; i < KOVAR_CRASH_MAX_FRAMES; ++i) {
+    for (size_t i = 0; i < KOVA_CRASH_MAX_FRAMES; ++i) {
         write_le(&cursor, i < packet->frame_count ? packet->frames[i] : 0, 8);
     }
     write_le(&cursor, packet->module_base, 8);
@@ -701,12 +701,12 @@ bool kovar_debug_packet_encode(const kovar_crash_packet_t* packet, uint8_t* wire
     return true;
 }
 
-bool kovar_debug_packet_decode(kovar_crash_packet_t* out, const uint8_t* wire, size_t size) {
-    if (!out || !wire || size != KOVAR_CRASH_PACKET_WIRE_SIZE) return false;
+bool kova_debug_packet_decode(kova_crash_packet_t* out, const uint8_t* wire, size_t size) {
+    if (!out || !wire || size != KOVA_CRASH_PACKET_WIRE_SIZE) return false;
     const uint8_t* check = wire + size - 4;
     if (read_le(&check, 4) != checksum(wire, size - 4)) return false;
     const uint8_t* cursor = wire;
-    kovar_crash_packet_t packet = {0};
+    kova_crash_packet_t packet = {0};
     packet.magic = (uint32_t)read_le(&cursor, 4);
     packet.version = (uint32_t)read_le(&cursor, 4);
     packet.domain_id = read_le(&cursor, 8);
@@ -720,7 +720,7 @@ bool kovar_debug_packet_decode(kovar_crash_packet_t* out, const uint8_t* wire, s
     cursor += sizeof(packet.kind);
     copy_text(packet.message, sizeof(packet.message), (const char*)cursor);
     cursor += sizeof(packet.message);
-    for (size_t i = 0; i < KOVAR_CRASH_MAX_FRAMES; ++i) {
+    for (size_t i = 0; i < KOVA_CRASH_MAX_FRAMES; ++i) {
         uint64_t pc = read_le(&cursor, 8);
         if (i < packet.frame_count) packet.frames[i] = pc;
     }
@@ -729,12 +729,12 @@ bool kovar_debug_packet_decode(kovar_crash_packet_t* out, const uint8_t* wire, s
     return true;
 }
 
-static bool valid_packet_v2(const kovar_crash_packet_v2_t* packet) {
-    return packet && packet->magic == KOVAR_CRASH_PACKET_MAGIC &&
-           packet->version == KOVAR_CRASH_PACKET_V2_VERSION &&
-           packet->carrier_kind <= KOVAR_CRASH_CARRIER_VTHREAD &&
-           packet->frame_count <= KOVAR_CRASH_MAX_FRAMES &&
-           packet->image_count <= KOVAR_CRASH_MAX_IMAGES;
+static bool valid_packet_v2(const kova_crash_packet_v2_t* packet) {
+    return packet && packet->magic == KOVA_CRASH_PACKET_MAGIC &&
+           packet->version == KOVA_CRASH_PACKET_V2_VERSION &&
+           packet->carrier_kind <= KOVA_CRASH_CARRIER_VTHREAD &&
+           packet->frame_count <= KOVA_CRASH_MAX_FRAMES &&
+           packet->image_count <= KOVA_CRASH_MAX_IMAGES;
 }
 
 static void copy_wire_text(char* dst, size_t size, const uint8_t* src) {
@@ -743,7 +743,7 @@ static void copy_wire_text(char* dst, size_t size, const uint8_t* src) {
     dst[size - 1] = '\0';
 }
 
-static uint8_t* encode_v2_payload(const kovar_crash_packet_v2_t* packet, uint8_t* wire,
+static uint8_t* encode_v2_payload(const kova_crash_packet_v2_t* packet, uint8_t* wire,
                                   uint32_t magic, uint32_t version) {
     uint8_t* cursor = wire;
     write_le(&cursor, magic, 4);
@@ -760,8 +760,8 @@ static uint8_t* encode_v2_payload(const kovar_crash_packet_v2_t* packet, uint8_t
     cursor += sizeof(packet->message);
     write_le(&cursor, packet->image_count, 4);
     write_le(&cursor, packet->reserved, 4);
-    for (size_t index = 0; index < KOVAR_CRASH_MAX_IMAGES; ++index) {
-        const kovar_debug_image_record_t* image =
+    for (size_t index = 0; index < KOVA_CRASH_MAX_IMAGES; ++index) {
+        const kova_debug_image_record_t* image =
             index < packet->image_count ? &packet->images[index] : NULL;
         write_le(&cursor, image ? image->image_id : 0, 4);
         write_le(&cursor, image ? image->flags : 0, 4);
@@ -773,8 +773,8 @@ static uint8_t* encode_v2_payload(const kovar_crash_packet_v2_t* packet, uint8_t
         if (image) copy_text((char*)cursor, sizeof(image->build_id), image->build_id);
         cursor += sizeof(packet->images[index].build_id);
     }
-    for (size_t index = 0; index < KOVAR_CRASH_MAX_FRAMES; ++index) {
-        const kovar_crash_frame_v2_t* frame =
+    for (size_t index = 0; index < KOVA_CRASH_MAX_FRAMES; ++index) {
+        const kova_crash_frame_v2_t* frame =
             index < packet->frame_count ? &packet->frames[index] : NULL;
         write_le(&cursor, frame ? frame->pc : 0, 8);
         write_le(&cursor, frame ? frame->rel_addr : 0, 8);
@@ -785,22 +785,22 @@ static uint8_t* encode_v2_payload(const kovar_crash_packet_v2_t* packet, uint8_t
     return cursor;
 }
 
-bool kovar_debug_packet_v2_encode(const kovar_crash_packet_v2_t* packet, uint8_t* wire, size_t size) {
-    if (!valid_packet_v2(packet) || !wire || size < KOVAR_CRASH_PACKET_V2_WIRE_SIZE) return false;
-    memset(wire, 0, KOVAR_CRASH_PACKET_V2_WIRE_SIZE);
+bool kova_debug_packet_v2_encode(const kova_crash_packet_v2_t* packet, uint8_t* wire, size_t size) {
+    if (!valid_packet_v2(packet) || !wire || size < KOVA_CRASH_PACKET_V2_WIRE_SIZE) return false;
+    memset(wire, 0, KOVA_CRASH_PACKET_V2_WIRE_SIZE);
     uint8_t* cursor = encode_v2_payload(packet, wire, packet->magic, packet->version);
     write_le(&cursor, checksum(wire, (size_t)(cursor - wire)), 4);
     return true;
 }
 
-static const uint8_t* decode_v2_payload(kovar_crash_packet_v2_t* out, const uint8_t* wire,
+static const uint8_t* decode_v2_payload(kova_crash_packet_v2_t* out, const uint8_t* wire,
                                         uint32_t magic, uint32_t version) {
     const uint8_t* cursor = wire;
-    kovar_crash_packet_v2_t packet;
+    kova_crash_packet_v2_t packet;
     memset(&packet, 0, sizeof(packet));
     if (read_le(&cursor, 4) != magic || read_le(&cursor, 4) != version) return NULL;
-    packet.magic = KOVAR_CRASH_PACKET_MAGIC;
-    packet.version = KOVAR_CRASH_PACKET_V2_VERSION;
+    packet.magic = KOVA_CRASH_PACKET_MAGIC;
+    packet.version = KOVA_CRASH_PACKET_V2_VERSION;
     packet.domain_id = read_le(&cursor, 8);
     packet.task_id = read_le(&cursor, 8);
     packet.thread_id = read_le(&cursor, 8);
@@ -814,8 +814,8 @@ static const uint8_t* decode_v2_payload(kovar_crash_packet_v2_t* out, const uint
     packet.image_count = (uint32_t)read_le(&cursor, 4);
     packet.reserved = (uint32_t)read_le(&cursor, 4);
     if (!valid_packet_v2(&packet)) return NULL;
-    for (size_t index = 0; index < KOVAR_CRASH_MAX_IMAGES; ++index) {
-        kovar_debug_image_record_t image;
+    for (size_t index = 0; index < KOVA_CRASH_MAX_IMAGES; ++index) {
+        kova_debug_image_record_t image;
         memset(&image, 0, sizeof(image));
         image.image_id = (uint32_t)read_le(&cursor, 4);
         image.flags = (uint32_t)read_le(&cursor, 4);
@@ -828,8 +828,8 @@ static const uint8_t* decode_v2_payload(kovar_crash_packet_v2_t* out, const uint
         cursor += sizeof(image.build_id);
         if (index < packet.image_count) packet.images[index] = image;
     }
-    for (size_t index = 0; index < KOVAR_CRASH_MAX_FRAMES; ++index) {
-        kovar_crash_frame_v2_t frame;
+    for (size_t index = 0; index < KOVA_CRASH_MAX_FRAMES; ++index) {
+        kova_crash_frame_v2_t frame;
         frame.pc = read_le(&cursor, 8);
         frame.rel_addr = read_le(&cursor, 8);
         frame.image_id = (uint32_t)read_le(&cursor, 4);
@@ -841,23 +841,23 @@ static const uint8_t* decode_v2_payload(kovar_crash_packet_v2_t* out, const uint
     return cursor;
 }
 
-bool kovar_debug_packet_v2_decode(kovar_crash_packet_v2_t* out, const uint8_t* wire, size_t size) {
-    if (!out || !wire || size != KOVAR_CRASH_PACKET_V2_WIRE_SIZE) return false;
+bool kova_debug_packet_v2_decode(kova_crash_packet_v2_t* out, const uint8_t* wire, size_t size) {
+    if (!out || !wire || size != KOVA_CRASH_PACKET_V2_WIRE_SIZE) return false;
     const uint8_t* check = wire + size - 4;
     if (read_le(&check, 4) != checksum(wire, size - 4)) return false;
-    return decode_v2_payload(out, wire, KOVAR_CRASH_PACKET_MAGIC, KOVAR_CRASH_PACKET_V2_VERSION)
+    return decode_v2_payload(out, wire, KOVA_CRASH_PACKET_MAGIC, KOVA_CRASH_PACKET_V2_VERSION)
            != NULL;
 }
 
-#if !defined(KOVAR_WASM_MINIMAL)
-bool kovar_debug_fatal_trap_packet_encode(const kovar_fatal_trap_packet_v1_t* packet,
+#if !defined(KOVA_WASM_MINIMAL)
+bool kova_debug_fatal_trap_packet_encode(const kova_fatal_trap_packet_v1_t* packet,
                                         uint8_t* wire, size_t size) {
     if (!packet || !valid_packet_v2(&packet->crash) || !wire ||
-        size < KOVAR_FATAL_TRAP_PACKET_V1_WIRE_SIZE) return false;
-    memset(wire, 0, KOVAR_FATAL_TRAP_PACKET_V1_WIRE_SIZE);
-    uint8_t* cursor = encode_v2_payload(&packet->crash, wire, KOVAR_FATAL_TRAP_MAGIC,
-                                        KOVAR_FATAL_TRAP_VERSION);
-    const kovar_fatal_trap_summary_t* summary = &packet->summary;
+        size < KOVA_FATAL_TRAP_PACKET_V1_WIRE_SIZE) return false;
+    memset(wire, 0, KOVA_FATAL_TRAP_PACKET_V1_WIRE_SIZE);
+    uint8_t* cursor = encode_v2_payload(&packet->crash, wire, KOVA_FATAL_TRAP_MAGIC,
+                                        KOVA_FATAL_TRAP_VERSION);
+    const kova_fatal_trap_summary_t* summary = &packet->summary;
     write_le(&cursor, summary->trap_kind, 4);
     write_le(&cursor, summary->holding_shared_lock, 4);
     write_le(&cursor, summary->cleanup_depth, 4);
@@ -868,16 +868,16 @@ bool kovar_debug_fatal_trap_packet_encode(const kovar_fatal_trap_packet_v1_t* pa
     return true;
 }
 
-bool kovar_debug_fatal_trap_packet_decode(kovar_fatal_trap_packet_v1_t* out,
+bool kova_debug_fatal_trap_packet_decode(kova_fatal_trap_packet_v1_t* out,
                                         const uint8_t* wire, size_t size) {
-    if (!out || !wire || size != KOVAR_FATAL_TRAP_PACKET_V1_WIRE_SIZE) return false;
+    if (!out || !wire || size != KOVA_FATAL_TRAP_PACKET_V1_WIRE_SIZE) return false;
     const uint8_t* check = wire + size - 4;
     if (read_le(&check, 4) != checksum(wire, size - 4)) return false;
-    kovar_fatal_trap_packet_v1_t packet;
-    const uint8_t* cursor = decode_v2_payload(&packet.crash, wire, KOVAR_FATAL_TRAP_MAGIC,
-                                               KOVAR_FATAL_TRAP_VERSION);
+    kova_fatal_trap_packet_v1_t packet;
+    const uint8_t* cursor = decode_v2_payload(&packet.crash, wire, KOVA_FATAL_TRAP_MAGIC,
+                                               KOVA_FATAL_TRAP_VERSION);
     if (!cursor) return false;
-    kovar_fatal_trap_summary_t* summary = &packet.summary;
+    kova_fatal_trap_summary_t* summary = &packet.summary;
     summary->trap_kind = (uint32_t)read_le(&cursor, 4);
     summary->holding_shared_lock = (uint32_t)read_le(&cursor, 4);
     summary->cleanup_depth = (uint32_t)read_le(&cursor, 4);
@@ -885,7 +885,7 @@ bool kovar_debug_fatal_trap_packet_decode(kovar_fatal_trap_packet_v1_t* out,
     summary->async_site_id = read_le(&cursor, 8);
     summary->flight_seq = read_le(&cursor, 8);
     if (summary->holding_shared_lock > 1 ||
-        summary->cleanup_depth > KOVAR_FATAL_TRAP_MAX_CLEANUP_DEPTH) return false;
+        summary->cleanup_depth > KOVA_FATAL_TRAP_MAX_CLEANUP_DEPTH) return false;
     *out = packet;
     return true;
 }
@@ -909,7 +909,7 @@ static void finish_crash_packet(void) {
     atomic_store_explicit(&crash_state, CRASH_DONE, memory_order_release);
 }
 
-void kovar_debug_wait_crash_packet(void) {
+void kova_debug_wait_crash_packet(void) {
     /* A reentrant fault or a stuck write must still terminate the process. */
     for (unsigned i = 0; i < 500; ++i) {
         if (atomic_load_explicit(&crash_state, memory_order_acquire) != CRASH_WRITING) return;
@@ -1019,7 +1019,7 @@ static void capture_signal(int sig, siginfo_t* info, void* context) {
     (void)info;
     int fd = atomic_load_explicit(&crash_fd, memory_order_acquire);
     if (fd >= 0 && claim_crash_packet()) {
-        kovar_crash_packet_t base = {0};
+        kova_crash_packet_t base = {0};
         base.module_base = executable_base();
         struct timespec time;
         if (clock_gettime(CLOCK_MONOTONIC, &time) == 0)
@@ -1031,14 +1031,14 @@ static void capture_signal(int sig, siginfo_t* info, void* context) {
         const char* kind = sig == SIGSEGV ? "SIGSEGV" : sig == SIGBUS ? "SIGBUS" :
                            sig == SIGILL ? "SIGILL" : "SIGABRT";
         copy_text(base.kind, sizeof(base.kind), kind);
-        kovar_crash_packet_v2_t packet;
-        uint8_t wire[KOVAR_CRASH_PACKET_V2_WIRE_SIZE];
+        kova_crash_packet_v2_t packet;
+        uint8_t wire[KOVA_CRASH_PACKET_V2_WIRE_SIZE];
         make_packet_v2(&packet, &base);
-        if (kovar_debug_packet_v2_encode(&packet, wire, sizeof(wire)))
+        if (kova_debug_packet_v2_encode(&packet, wire, sizeof(wire)))
             write_crash_file(fd, wire, sizeof(wire));
         finish_crash_packet();
     } else {
-        kovar_debug_wait_crash_packet();
+        kova_debug_wait_crash_packet();
     }
 
     struct sigaction action = {.sa_handler = SIG_DFL};
@@ -1069,8 +1069,8 @@ static bool install_signal_actions(void) {
 }
 #endif
 
-bool kovar_debug_install_crash_handlers(const char* out_path) {
-    if (!out_path) out_path = getenv("KOVAR_CRASH_OUT");
+bool kova_debug_install_crash_handlers(const char* out_path) {
+    if (!out_path) out_path = getenv("KOVA_CRASH_OUT");
     if ((!out_path || !*out_path) && atomic_load_explicit(&crash_fd, memory_order_acquire) < 0)
         return false;
 #if !defined(_WIN32)
@@ -1091,18 +1091,18 @@ bool kovar_debug_install_crash_handlers(const char* out_path) {
     return ready;
 }
 
-bool kovar_debug_crash_output_requested(void) {
+bool kova_debug_crash_output_requested(void) {
     if (atomic_load_explicit(&crash_fd, memory_order_acquire) >= 0) return true;
-    const char* path = getenv("KOVAR_CRASH_OUT");
+    const char* path = getenv("KOVA_CRASH_OUT");
     return path && *path;
 }
 
-void kovar_debug_dump_fatal_trap(const kovar_fatal_packet_t* fatal,
-                               const kovar_fatal_trap_summary_t* summary) {
+void kova_debug_dump_fatal_trap(const kova_fatal_packet_t* fatal,
+                               const kova_fatal_trap_summary_t* summary) {
     int fd = atomic_load_explicit(&crash_fd, memory_order_acquire);
-    const char* path = fd < 0 ? getenv("KOVAR_CRASH_OUT") : NULL;
+    const char* path = fd < 0 ? getenv("KOVA_CRASH_OUT") : NULL;
     if ((fd < 0 && (!path || !*path)) || !claim_crash_packet()) {
-        kovar_debug_wait_crash_packet();
+        kova_debug_wait_crash_packet();
         return;
     }
     const bool local = fd < 0;
@@ -1114,9 +1114,9 @@ void kovar_debug_dump_fatal_trap(const kovar_fatal_packet_t* fatal,
         }
     }
 
-    kovar_crash_packet_t base = {0};
+    kova_crash_packet_t base = {0};
     if (fatal->pc_count == 0) {
-        kovar_debug_capture_packet(&base, fatal->kind, fatal->message);
+        kova_debug_capture_packet(&base, fatal->kind, fatal->message);
     } else {
         base.module_base = executable_base();
         base.frame_count = fatal->pc_count;
@@ -1128,11 +1128,11 @@ void kovar_debug_dump_fatal_trap(const kovar_fatal_packet_t* fatal,
     base.task_id = fatal->task_id;
     base.thread_id = fatal->thread_id;
     base.timestamp_ns = fatal->timestamp_ns;
-    kovar_fatal_trap_packet_v1_t packet;
+    kova_fatal_trap_packet_v1_t packet;
     make_packet_v2(&packet.crash, &base);
     packet.summary = *summary;
-    uint8_t wire[KOVAR_FATAL_TRAP_PACKET_V1_WIRE_SIZE];
-    if (kovar_debug_fatal_trap_packet_encode(&packet, wire, sizeof(wire)))
+    uint8_t wire[KOVA_FATAL_TRAP_PACKET_V1_WIRE_SIZE];
+    if (kova_debug_fatal_trap_packet_encode(&packet, wire, sizeof(wire)))
         write_crash_file(fd, wire, sizeof(wire));
     if (local) close_crash_file(fd);
     finish_crash_packet();
@@ -1226,8 +1226,8 @@ static bool offline_symbol(const char* path, uint64_t base, uint64_t pc, char* o
 }
 #endif
 
-size_t kovar_debug_symbolize_frame(const kovar_crash_packet_t* packet, size_t frame_index,
-                                  const kovar_debug_image_t* image, char* out, size_t size) {
+size_t kova_debug_symbolize_frame(const kova_crash_packet_t* packet, size_t frame_index,
+                                  const kova_debug_image_t* image, char* out, size_t size) {
     if (size && !out) return 0;
     if (size) out[0] = '\0';
     if (!valid_packet(packet) || frame_index >= packet->frame_count) return 0;
@@ -1273,7 +1273,7 @@ static void append(char* out, size_t size, size_t* used, const char* format, ...
     if (count > 0) *used += (size_t)count;
 }
 
-size_t kovar_debug_format_packet(const kovar_crash_packet_t* packet, const kovar_debug_image_t* image,
+size_t kova_debug_format_packet(const kova_crash_packet_t* packet, const kova_debug_image_t* image,
                                 char* out, size_t size) {
     if (size && !out) return 0;
     if (size) out[0] = '\0';
@@ -1284,17 +1284,17 @@ size_t kovar_debug_format_packet(const kovar_crash_packet_t* packet, const kovar
            "%.64s: %.256s\ncarrier=%s domain=%" PRIu64 " task=%" PRIu64
            " thread=%" PRIu64 " timestamp_ns=%" PRIu64 "\n",
            packet->kind, packet->message,
-           packet->carrier_kind == KOVAR_CRASH_CARRIER_VTHREAD ? "vthread" : "os",
+           packet->carrier_kind == KOVA_CRASH_CARRIER_VTHREAD ? "vthread" : "os",
            packet->domain_id, packet->task_id, packet->thread_id, packet->timestamp_ns);
     for (size_t i = 0; i < packet->frame_count; ++i) {
         char symbol[768];
-        kovar_debug_symbolize_frame(packet, i, image, symbol, sizeof(symbol));
+        kova_debug_symbolize_frame(packet, i, image, symbol, sizeof(symbol));
         append(out, size, &used, "#%zu 0x%" PRIx64 " %s\n", i, packet->frames[i], symbol);
     }
     return used;
 }
 
-size_t kovar_debug_format_packet_v2(const kovar_crash_packet_v2_t* packet, char* out, size_t size) {
+size_t kova_debug_format_packet_v2(const kova_crash_packet_v2_t* packet, char* out, size_t size) {
     if (size && !out) return 0;
     if (size) out[0] = '\0';
     if (!valid_packet_v2(packet)) return 0;
@@ -1304,20 +1304,20 @@ size_t kovar_debug_format_packet_v2(const kovar_crash_packet_v2_t* packet, char*
            "%.64s: %.256s\ncarrier=%s domain=%" PRIu64 " task=%" PRIu64
            " thread=%" PRIu64 " timestamp_ns=%" PRIu64 " images=%u\n",
            packet->kind, packet->message,
-           packet->carrier_kind == KOVAR_CRASH_CARRIER_VTHREAD ? "vthread" : "os",
+           packet->carrier_kind == KOVA_CRASH_CARRIER_VTHREAD ? "vthread" : "os",
            packet->domain_id, packet->task_id, packet->thread_id, packet->timestamp_ns,
            packet->image_count);
     for (uint32_t index = 0; index < packet->image_count; ++index) {
-        const kovar_debug_image_record_t* image = &packet->images[index];
+        const kova_debug_image_record_t* image = &packet->images[index];
         append(out, size, &used,
                "image[%u] name=%s base=0x%" PRIx64 " size=0x%" PRIx64 " slide=0x%" PRIx64
                " build_id=%s%s\n",
                image->image_id, image->name, image->base_addr, image->size, image->slide,
-               image->build_id, (image->flags & KOVAR_DEBUG_IMAGE_MAIN) ? " main" : "");
+               image->build_id, (image->flags & KOVA_DEBUG_IMAGE_MAIN) ? " main" : "");
     }
     for (uint32_t frame = 0; frame < packet->frame_count; ++frame) {
-        const kovar_crash_frame_v2_t* record = &packet->frames[frame];
-        const kovar_debug_image_record_t* image = NULL;
+        const kova_crash_frame_v2_t* record = &packet->frames[frame];
+        const kova_debug_image_record_t* image = NULL;
         for (uint32_t index = 0; index < packet->image_count; ++index) {
             if (packet->images[index].image_id == record->image_id) {
                 image = &packet->images[index];

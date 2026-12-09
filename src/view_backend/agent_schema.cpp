@@ -1,7 +1,7 @@
-#include "kovar/view_backend/agent_schema.hpp"
+#include "kova/view_backend/agent_schema.hpp"
 
-#include "kovar/common/json.hpp"
-#include "kovar/common/sha256.hpp"
+#include "kova/common/json.hpp"
+#include "kova/common/sha256.hpp"
 #include "utf8.hpp"
 
 #include <algorithm>
@@ -9,7 +9,7 @@
 #include <ranges>
 #include <set>
 
-namespace kovar::view_backend {
+namespace kova::view_backend {
 namespace {
 
 using common::Json;
@@ -307,7 +307,7 @@ AgentValueDomain read_domain(const Json& json) {
 }
 
 bool valid_source_span(const SourceSpan& span) {
-    constexpr std::string_view prefix = "/kovar-ws/";
+    constexpr std::string_view prefix = "/kova-ws/";
     const std::string_view file = span.file;
     if (!file.starts_with(prefix) || !span.line || !span.col || !span.end_line || !span.end_col)
         return false;
@@ -673,4 +673,4 @@ AgentSidecar verify_view_hir_agent_sidecar(std::string_view trusted_view_hir_jso
     return sidecar;
 }
 
-} // namespace kovar::view_backend
+} // namespace kova::view_backend

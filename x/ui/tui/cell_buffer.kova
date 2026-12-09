@@ -1,0 +1,1043 @@
+//! Deterministic Unicode cell storage and diff-only ANSI terminal output.
+
+package x.ui.tui.cell_buffer
+
+import std.collections.{Vec}
+import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte,
+    keel_buf_push_i64, keel_buf_push_str,
+}
+import std.text.{byte_at, byte_len, byte_slice, ends_with}
+
+pub const WIDTH_ZERO: i32 = 0
+pub const WIDTH_NARROW: i32 = 1
+pub const WIDTH_WIDE: i32 = 2
+
+pub const MAX_CELLBUF_COLUMNS: i32 = 4096
+pub const MAX_CELLBUF_ROWS: i32 = 4096
+
+pub enum AnsiColor {
+    Default,
+    Indexed(u8),
+    Rgb(u32),
+}
+
+impl AnsiColor {
+    @pure @no_alloc @no_suspend
+    pub fn indexed(value: u8) -> AnsiColor {
+        return AnsiColor.Indexed(value)
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn rgb(value: u32) -> AnsiColor {
+        return AnsiColor.Rgb(value & 0x00ffffff)
+    }
+}
+
+pub struct CellAttrs {
+    pub bold: bool = false,
+    pub italic: bool = false,
+    pub underline: bool = false,
+    pub dim: bool = false,
+    pub reverse: bool = false,
+}
+
+pub struct CellStyle {
+    pub fg: AnsiColor = AnsiColor.Default,
+    pub bg: AnsiColor = AnsiColor.Default,
+    pub attrs: CellAttrs = CellAttrs {},
+}
+
+pub struct Cell {
+    pub ch: u32 = 32,
+    pub grapheme: String = " ",
+    pub fg: AnsiColor = AnsiColor.Default,
+    pub bg: AnsiColor = AnsiColor.Default,
+    pub attrs: CellAttrs = CellAttrs {},
+    pub width: u8 = 1,
+    pub wide_continuation: bool = false,
+}
+
+impl Cell {
+    @pure @no_alloc @no_suspend
+    pub fn blank() -> Cell {
+        return Cell {}
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn styled(style: CellStyle) -> Cell {
+        return Cell { fg: style.fg, bg: style.bg, attrs: style.attrs }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn display_width(self) -> i32 {
+        if self.wide_continuation {
+            return WIDTH_ZERO
+        }
+        return self.width as i32
+    }
+}
+
+pub struct Utf8Scalar {
+    pub code: u32,
+    pub bytes: i32,
+}
+
+pub struct Grapheme {
+    pub text: String,
+    pub code: u32,
+    pub bytes: i32,
+    pub cells: i32,
+}
+
+fn replacement_character() -> u32 {
+    return 0xfffd
+}
+
+// Decode one UTF-8 scalar. Invalid prefixes advance by one byte and decode to
+// U+FFFD, which keeps a streaming caller making progress through corrupt input.
+pub fn decode_utf8(text: String, offset: i64) -> Utf8Scalar {
+    let scalar = decode_utf8_prefix(text, offset)
+    if scalar.bytes == 0 && offset >= 0 && offset < byte_len(text) {
+        return Utf8Scalar { code: replacement_character(), bytes: 1 }
+    }
+    return scalar
+}
+
+// A valid but incomplete prefix consumes zero bytes.
+pub fn decode_utf8_prefix(text: String, offset: i64) -> Utf8Scalar {
+    let size = byte_len(text)
+    if offset < 0 || offset >= size {
+        return Utf8Scalar { code: replacement_character(), bytes: 0 }
+    }
+    let first = byte_at(text, offset)
+    if first >= 0 && first < 0x80 {
+        return Utf8Scalar { code: first as u32, bytes: 1 }
+    }
+    if first < 0xc2 || first > 0xf4 {
+        return Utf8Scalar { code: replacement_character(), bytes: 1 }
+    }
+    let width: i32 = if first < 0xe0 { 2 } else if first < 0xf0 { 3 } else { 4 }
+    let mut code = first & (127 >> width as i64)
+    let mut index: i32 = 1
+    while index < width {
+        if offset + index as i64 >= size {
+            return Utf8Scalar { code: replacement_character(), bytes: 0 }
+        }
+        let next = byte_at(text, offset + index as i64)
+        if next < 128 || next > 191 {
+            return Utf8Scalar { code: replacement_character(), bytes: 1 }
+        }
+        if index == 1 && ((first == 0xe0 && next < 0xa0) || (first == 0xed && next >= 0xa0) ||
+            (first == 0xf0 && next < 0x90) || (first == 0xf4 && next >= 0x90)) {
+            return Utf8Scalar { code: replacement_character(), bytes: 1 }
+        }
+        code = code * 64 + next - 128
+        index += 1
+    }
+    return Utf8Scalar { code: code as u32, bytes: width }
+}
+
+// Encode a scalar as UTF-8. Invalid scalars produce U+FFFD.
+pub fn encode_utf8(code: u32) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut value = code as i64
+    if value < 0 || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) {
+        value = 0xfffd
+    }
+    if value < 0x80 {
+        unsafe { keel_buf_push_byte(buffer, value) }
+    } else if value < 0x800 {
+        unsafe { keel_buf_push_byte(buffer, 0xc0 | (value >> 6)) }
+        unsafe { keel_buf_push_byte(buffer, 0x80 | (value & 0x3f)) }
+    } else if value < 0x10000 {
+        unsafe { keel_buf_push_byte(buffer, 0xe0 | (value >> 12)) }
+        unsafe { keel_buf_push_byte(buffer, 0x80 | ((value >> 6) & 0x3f)) }
+        unsafe { keel_buf_push_byte(buffer, 0x80 | (value & 0x3f)) }
+    } else {
+        unsafe { keel_buf_push_byte(buffer, 0xf0 | (value >> 18)) }
+        unsafe { keel_buf_push_byte(buffer, 0x80 | ((value >> 12) & 0x3f)) }
+        unsafe { keel_buf_push_byte(buffer, 0x80 | ((value >> 6) & 0x3f)) }
+        unsafe { keel_buf_push_byte(buffer, 0x80 | (value & 0x3f)) }
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+// ESC is encoded at runtime because source string escapes intentionally accept
+// only the common printable control escapes.
+pub fn ansi_escape() -> String {
+    return encode_utf8(27)
+}
+
+fn is_control(code: u32) -> bool {
+    return code < 0x20 || (code >= 0x7f && code <= 0x9f)
+}
+
+fn is_regional_indicator(code: u32) -> bool {
+    return code >= 0x1f1e6 && code <= 0x1f1ff
+}
+
+fn is_emoji_modifier(code: u32) -> bool {
+    return code >= 0x1f3fb && code <= 0x1f3ff
+}
+
+// Unicode 17.0.0, generated from ICU 78.3.
+// Each range packs its inclusive start and end into two 21-bit fields.
+// Combining marks, format controls, and medial/trailing Hangul jamo.
+const ZERO_WIDTH: [342]u64 = comptime [
+    0x0006000036f as u64, 0x00090600489 as u64, 0x000b22005bd as u64, 0x000b7e005bf as u64,
+    0x000b82005c2 as u64, 0x000b88005c5 as u64, 0x000b8e005c7 as u64, 0x000c0000605 as u64,
+    0x000c200061a as u64, 0x000c380061c as u64, 0x000c960065f as u64, 0x000ce000670 as u64,
+    0x000dac006dd as u64, 0x000dbe006e4 as u64, 0x000dce006e8 as u64, 0x000dd4006ed as u64,
+    0x000e1e0070f as u64, 0x000e2200711 as u64, 0x000e600074a as u64, 0x000f4c007b0 as u64,
+    0x000fd6007f3 as u64, 0x000ffa007fd as u64, 0x00102c00819 as u64, 0x00103600823 as u64,
+    0x00104a00827 as u64, 0x0010520082d as u64, 0x0010b20085b as u64, 0x00112000891 as u64,
+    0x00112e0089f as u64, 0x00119400903 as u64, 0x0012740093c as u64, 0x00127c0094f as u64,
+    0x0012a200957 as u64, 0x0012c400963 as u64, 0x00130200983 as u64, 0x001378009bc as u64,
+    0x00137c009c4 as u64, 0x00138e009c8 as u64, 0x001396009cd as u64, 0x0013ae009d7 as u64,
+    0x0013c4009e3 as u64, 0x0013fc009fe as u64, 0x00140200a03 as u64, 0x00147800a3c as u64,
+    0x00147c00a42 as u64, 0x00148e00a48 as u64, 0x00149600a4d as u64, 0x0014a200a51 as u64,
+    0x0014e000a71 as u64, 0x0014ea00a75 as u64, 0x00150200a83 as u64, 0x00157800abc as u64,
+    0x00157c00ac5 as u64, 0x00158e00ac9 as u64, 0x00159600acd as u64, 0x0015c400ae3 as u64,
+    0x0015f400aff as u64, 0x00160200b03 as u64, 0x00167800b3c as u64, 0x00167c00b44 as u64,
+    0x00168e00b48 as u64, 0x00169600b4d as u64, 0x0016aa00b57 as u64, 0x0016c400b63 as u64,
+    0x00170400b82 as u64, 0x00177c00bc2 as u64, 0x00178c00bc8 as u64, 0x00179400bcd as u64,
+    0x0017ae00bd7 as u64, 0x00180000c04 as u64, 0x00187800c3c as u64, 0x00187c00c44 as u64,
+    0x00188c00c48 as u64, 0x00189400c4d as u64, 0x0018aa00c56 as u64, 0x0018c400c63 as u64,
+    0x00190200c83 as u64, 0x00197800cbc as u64, 0x00197c00cc4 as u64, 0x00198c00cc8 as u64,
+    0x00199400ccd as u64, 0x0019aa00cd6 as u64, 0x0019c400ce3 as u64, 0x0019e600cf3 as u64,
+    0x001a0000d03 as u64, 0x001a7600d3c as u64, 0x001a7c00d44 as u64, 0x001a8c00d48 as u64,
+    0x001a9400d4d as u64, 0x001aae00d57 as u64, 0x001ac400d63 as u64, 0x001b0200d83 as u64,
+    0x001b9400dca as u64, 0x001b9e00dd4 as u64, 0x001bac00dd6 as u64, 0x001bb000ddf as u64,
+    0x001be400df3 as u64, 0x001c6200e31 as u64, 0x001c6800e3a as u64, 0x001c8e00e4e as u64,
+    0x001d6200eb1 as u64, 0x001d6800ebc as u64, 0x001d9000ece as u64, 0x001e3000f19 as u64,
+    0x001e6a00f35 as u64, 0x001e6e00f37 as u64, 0x001e7200f39 as u64, 0x001e7c00f3f as u64,
+    0x001ee200f84 as u64, 0x001f0c00f87 as u64, 0x001f1a00f97 as u64, 0x001f3200fbc as u64,
+    0x001f8c00fc6 as u64, 0x0020560103e as u64, 0x0020ac01059 as u64, 0x0020bc01060 as u64,
+    0x0020c401064 as u64, 0x0020ce0106d as u64, 0x0020e201074 as u64, 0x0021040108d as u64,
+    0x00211e0108f as u64, 0x0021340109d as u64, 0x0022c0011ff as u64, 0x0026ba0135f as u64,
+    0x002e2401715 as u64, 0x002e6401734 as u64, 0x002ea401753 as u64, 0x002ee401773 as u64,
+    0x002f68017d3 as u64, 0x002fba017dd as u64, 0x0030160180f as u64, 0x00310a01886 as u64,
+    0x003152018a9 as u64, 0x0032400192b as u64, 0x0032600193b as u64, 0x00342e01a1b as u64,
+    0x0034aa01a5e as u64, 0x0034c001a7c as u64, 0x0034fe01a7f as u64, 0x00356001add as u64,
+    0x0035c001aeb as u64, 0x00360001b04 as u64, 0x00366801b44 as u64, 0x0036d601b73 as u64,
+    0x00370001b82 as u64, 0x00374201bad as u64, 0x0037cc01bf3 as u64, 0x00384801c37 as u64,
+    0x0039a001cd2 as u64, 0x0039a801ce8 as u64, 0x0039da01ced as u64, 0x0039e801cf4 as u64,
+    0x0039ee01cf9 as u64, 0x003b8001dff as u64, 0x0040160200f as u64, 0x0040500202e as u64,
+    0x0040c002064 as u64, 0x0040cc0206f as u64, 0x0041a0020f0 as u64, 0x0059de02cf1 as u64,
+    0x005afe02d7f as u64, 0x005bc002dff as u64, 0x0060540302f as u64, 0x0061320309a as u64,
+    0x014cde0a672 as u64, 0x014ce80a67d as u64, 0x014d3c0a69f as u64, 0x014de00a6f1 as u64,
+    0x0150040a802 as u64, 0x01500c0a806 as u64, 0x0150160a80b as u64, 0x0150460a827 as u64,
+    0x0150580a82c as u64, 0x0151000a881 as u64, 0x0151680a8c5 as u64, 0x0151c00a8f1 as u64,
+    0x0151fe0a8ff as u64, 0x01524c0a92d as u64, 0x01528e0a953 as u64, 0x0153000a983 as u64,
+    0x0153660a9c0 as u64, 0x0153ca0a9e5 as u64, 0x0154520aa36 as u64, 0x0154860aa43 as u64,
+    0x0154980aa4d as u64, 0x0154f60aa7d as u64, 0x0155600aab0 as u64, 0x0155640aab4 as u64,
+    0x01556e0aab8 as u64, 0x01557c0aabf as u64, 0x0155820aac1 as u64, 0x0155d60aaef as u64,
+    0x0155ea0aaf6 as u64, 0x0157c60abea as u64, 0x0157d80abed as u64, 0x01af600d7c6 as u64,
+    0x01af960d7fb as u64, 0x01f63c0fb1e as u64, 0x01fc000fe0f as u64, 0x01fc400fe2f as u64,
+    0x01fdfe0feff as u64, 0x01fff20fffb as u64, 0x0203fa101fd as u64, 0x0205c0102e0 as u64,
+    0x0206ec1037a as u64, 0x02140210a03 as u64, 0x02140a10a06 as u64, 0x02141810a0f as u64,
+    0x02147010a3a as u64, 0x02147e10a3f as u64, 0x0215ca10ae6 as u64, 0x021a4810d27 as u64,
+    0x021ad210d6d as u64, 0x021d5610eac as u64, 0x021df410eff as u64, 0x021e8c10f50 as u64,
+    0x021f0410f85 as u64, 0x02200011002 as u64, 0x02207011046 as u64, 0x0220e011070 as u64,
+    0x0220e611074 as u64, 0x0220fe11082 as u64, 0x022160110ba as u64, 0x02217a110bd as u64,
+    0x022184110c2 as u64, 0x02219a110cd as u64, 0x02220011102 as u64, 0x02224e11134 as u64,
+    0x02228a11146 as u64, 0x0222e611173 as u64, 0x02230011182 as u64, 0x022366111c0 as u64,
+    0x022392111cc as u64, 0x02239c111cf as u64, 0x02245811237 as u64, 0x02247c1123e as u64,
+    0x02248211241 as u64, 0x0225be112ea as u64, 0x02260011303 as u64, 0x0226761133c as u64,
+    0x02267c11344 as u64, 0x02268e11348 as u64, 0x0226961134d as u64, 0x0226ae11357 as u64,
+    0x0226c411363 as u64, 0x0226cc1136c as u64, 0x0226e011374 as u64, 0x022770113c0 as u64,
+    0x022784113c2 as u64, 0x02278a113c5 as u64, 0x02278e113ca as u64, 0x022798113d0 as u64,
+    0x0227a4113d2 as u64, 0x0227c2113e2 as u64, 0x02286a11446 as u64, 0x0228bc1145e as u64,
+    0x022960114c3 as u64, 0x022b5e115b5 as u64, 0x022b70115c0 as u64, 0x022bb8115dd as u64,
+    0x022c6011640 as u64, 0x022d56116b7 as u64, 0x022e3a1172b as u64, 0x0230581183a as u64,
+    0x02326011935 as u64, 0x02326e11938 as u64, 0x0232761193e as u64, 0x02328011940 as u64,
+    0x02328411943 as u64, 0x0233a2119d7 as u64, 0x0233b4119e0 as u64, 0x0233c8119e4 as u64,
+    0x02340211a0a as u64, 0x02346611a39 as u64, 0x02347611a3e as u64, 0x02348e11a47 as u64,
+    0x0234a211a5b as u64, 0x02351411a99 as u64, 0x0236c011b67 as u64, 0x02385e11c36 as u64,
+    0x02387011c3f as u64, 0x02392411ca7 as u64, 0x02395211cb6 as u64, 0x023a6211d36 as u64,
+    0x023a7411d3a as u64, 0x023a7811d3d as u64, 0x023a7e11d45 as u64, 0x023a8e11d47 as u64,
+    0x023b1411d8e as u64, 0x023b2011d91 as u64, 0x023b2611d97 as u64, 0x023de611ef6 as u64,
+    0x023e0011f01 as u64, 0x023e0611f03 as u64, 0x023e6811f3a as u64, 0x023e7c11f42 as u64,
+    0x023eb411f5a as u64, 0x02686013440 as u64, 0x02688e13455 as u64, 0x02c23c1612f as u64,
+    0x02d5e016af4 as u64, 0x02d66016b36 as u64, 0x02de9e16f4f as u64, 0x02dea216f87 as u64,
+    0x02df1e16f92 as u64, 0x02dfc816fe4 as u64, 0x02dfe016ff1 as u64, 0x03793a1bc9e as u64,
+    0x0379401bca3 as u64, 0x039e001cf2d as u64, 0x039e601cf46 as u64, 0x03a2ca1d169 as u64,
+    0x03a2da1d182 as u64, 0x03a30a1d18b as u64, 0x03a3541d1ad as u64, 0x03a4841d244 as u64,
+    0x03b4001da36 as u64, 0x03b4761da6c as u64, 0x03b4ea1da75 as u64, 0x03b5081da84 as u64,
+    0x03b5361da9f as u64, 0x03b5421daaf as u64, 0x03c0001e006 as u64, 0x03c0101e018 as u64,
+    0x03c0361e021 as u64, 0x03c0461e024 as u64, 0x03c04c1e02a as u64, 0x03c11e1e08f as u64,
+    0x03c2601e136 as u64, 0x03c55c1e2ae as u64, 0x03c5d81e2ef as u64, 0x03c9d81e4ef as u64,
+    0x03cbdc1e5ef as u64, 0x03cdc61e6e3 as u64, 0x03cdcc1e6e6 as u64, 0x03cddc1e6ef as u64,
+    0x03cdea1e6f5 as u64, 0x03d1a01e8d6 as u64, 0x03d2881e94a as u64, 0x1c0002e0001 as u64,
+    0x1c0040e007f as u64, 0x1c0200e01ef as u64,
+]
+
+// East Asian Width W and F. Ambiguous characters occupy one cell.
+const WIDE: [123]u64 = comptime [
+    0x0022000115f as u64, 0x0046340231b as u64, 0x0046520232a as u64, 0x0047d2023ec as u64,
+    0x0047e0023f0 as u64, 0x0047e6023f3 as u64, 0x004bfa025fe as u64, 0x004c2802615 as u64,
+    0x004c6002637 as u64, 0x004c9002653 as u64, 0x004cfe0267f as u64, 0x004d140268f as u64,
+    0x004d2602693 as u64, 0x004d42026a1 as u64, 0x004d54026ab as u64, 0x004d7a026be as u64,
+    0x004d88026c5 as u64, 0x004d9c026ce as u64, 0x004da8026d4 as u64, 0x004dd4026ea as u64,
+    0x004de4026f3 as u64, 0x004dea026f5 as u64, 0x004df4026fa as u64, 0x004dfa026fd as u64,
+    0x004e0a02705 as u64, 0x004e140270b as u64, 0x004e5002728 as u64, 0x004e980274c as u64,
+    0x004e9c0274e as u64, 0x004ea602755 as u64, 0x004eae02757 as u64, 0x004f2a02797 as u64,
+    0x004f60027b0 as u64, 0x004f7e027bf as u64, 0x00563602b1c as u64, 0x0056a002b50 as u64,
+    0x0056aa02b55 as u64, 0x005d0002e99 as u64, 0x005d3602ef3 as u64, 0x005e0002fd5 as u64,
+    0x005fe00303e as u64, 0x00608203096 as u64, 0x006132030ff as u64, 0x00620a0312f as u64,
+    0x0062620318e as u64, 0x006320031e5 as u64, 0x0063de0321e as u64, 0x00644003247 as u64,
+    0x0064a00a48c as u64, 0x0149200a4c6 as u64, 0x0152c00a97c as u64, 0x0158000d7a3 as u64,
+    0x01f2000faff as u64, 0x01fc200fe19 as u64, 0x01fc600fe52 as u64, 0x01fca80fe66 as u64,
+    0x01fcd00fe6b as u64, 0x01fe020ff60 as u64, 0x01ffc00ffe6 as u64, 0x02dfc016fe4 as u64,
+    0x02dfe016ff6 as u64, 0x02e00018cd5 as u64, 0x0319fe18d1e as u64, 0x031b0018df2 as u64,
+    0x035fe01aff3 as u64, 0x035fea1affb as u64, 0x035ffa1affe as u64, 0x0360001b122 as u64,
+    0x0362641b132 as u64, 0x0362a01b152 as u64, 0x0362aa1b155 as u64, 0x0362c81b167 as u64,
+    0x0362e01b2fb as u64, 0x03a6001d356 as u64, 0x03a6c01d376 as u64, 0x03e0081f004 as u64,
+    0x03e19e1f0cf as u64, 0x03e31c1f18e as u64, 0x03e3221f19a as u64, 0x03e4001f202 as u64,
+    0x03e4201f23b as u64, 0x03e4801f248 as u64, 0x03e4a01f251 as u64, 0x03e4c01f265 as u64,
+    0x03e6001f320 as u64, 0x03e65a1f335 as u64, 0x03e66e1f37c as u64, 0x03e6fc1f393 as u64,
+    0x03e7401f3ca as u64, 0x03e79e1f3d3 as u64, 0x03e7c01f3f0 as u64, 0x03e7e81f3f4 as u64,
+    0x03e7f01f43e as u64, 0x03e8801f440 as u64, 0x03e8841f4fc as u64, 0x03e9fe1f53d as u64,
+    0x03ea961f54e as u64, 0x03eaa01f567 as u64, 0x03eaf41f57a as u64, 0x03eb2a1f596 as u64,
+    0x03eb481f5a4 as u64, 0x03ebf61f64f as u64, 0x03ed001f6c5 as u64, 0x03ed981f6cc as u64,
+    0x03eda01f6d2 as u64, 0x03edaa1f6d8 as u64, 0x03edb81f6df as u64, 0x03edd61f6ec as u64,
+    0x03ede81f6fc as u64, 0x03efc01f7eb as u64, 0x03efe01f7f0 as u64, 0x03f2181f93a as u64,
+    0x03f2781f945 as u64, 0x03f28e1f9ff as u64, 0x03f4e01fa7c as u64, 0x03f5001fa8a as u64,
+    0x03f51c1fac6 as u64, 0x03f5901fac8 as u64, 0x03f59a1fadc as u64, 0x03f5be1faea as u64,
+    0x03f5de1faf8 as u64, 0x0400002fffd as u64, 0x0600003fffd as u64,
+]
+
+// Extended pictographic bases that can participate in emoji ZWJ sequences.
+const PICTOGRAPHIC: [156]u64 = comptime [
+    0x000152000a9 as u64, 0x00015c000ae as u64, 0x0040780203c as u64, 0x00409202049 as u64,
+    0x00424402122 as u64, 0x00427202139 as u64, 0x00432802199 as u64, 0x004352021aa as u64,
+    0x0046340231b as u64, 0x00465002328 as u64, 0x00479e023cf as u64, 0x0047d2023f3 as u64,
+    0x0047f0023fa as u64, 0x004984024c2 as u64, 0x004b54025ab as u64, 0x004b6c025b6 as u64,
+    0x004b80025c0 as u64, 0x004bf6025fe as u64, 0x004c0002604 as u64, 0x004c1c0260e as u64,
+    0x004c2202611 as u64, 0x004c2802615 as u64, 0x004c3002618 as u64, 0x004c3a0261d as u64,
+    0x004c4002620 as u64, 0x004c4402623 as u64, 0x004c4c02626 as u64, 0x004c540262a as u64,
+    0x004c5c0262f as u64, 0x004c700263a as u64, 0x004c8002640 as u64, 0x004c8402642 as u64,
+    0x004c9002653 as u64, 0x004cbe02660 as u64, 0x004cc602663 as u64, 0x004cca02666 as u64,
+    0x004cd002668 as u64, 0x004cf60267b as u64, 0x004cfc0267f as u64, 0x004d2402697 as u64,
+    0x004d3202699 as u64, 0x004d360269c as u64, 0x004d40026a1 as u64, 0x004d4e026a7 as u64,
+    0x004d54026ab as u64, 0x004d60026b1 as u64, 0x004d7a026be as u64, 0x004d88026c5 as u64,
+    0x004d90026c8 as u64, 0x004d9c026cf as u64, 0x004da2026d1 as u64, 0x004da6026d4 as u64,
+    0x004dd2026ea as u64, 0x004de0026f5 as u64, 0x004dee026fa as u64, 0x004dfa026fd as u64,
+    0x004e0402702 as u64, 0x004e0a02705 as u64, 0x004e100270d as u64, 0x004e1e0270f as u64,
+    0x004e2402712 as u64, 0x004e2802714 as u64, 0x004e2c02716 as u64, 0x004e3a0271d as u64,
+    0x004e4202721 as u64, 0x004e5002728 as u64, 0x004e6602734 as u64, 0x004e8802744 as u64,
+    0x004e8e02747 as u64, 0x004e980274c as u64, 0x004e9c0274e as u64, 0x004ea602755 as u64,
+    0x004eae02757 as u64, 0x004ec602764 as u64, 0x004f2a02797 as u64, 0x004f42027a1 as u64,
+    0x004f60027b0 as u64, 0x004f7e027bf as u64, 0x00526802935 as u64, 0x00560a02b07 as u64,
+    0x00563602b1c as u64, 0x0056a002b50 as u64, 0x0056aa02b55 as u64, 0x00606003030 as u64,
+    0x00607a0303d as u64, 0x00652e03297 as u64, 0x00653203299 as u64, 0x03e0081f004 as u64,
+    0x03e0581f02f as u64, 0x03e1281f09f as u64, 0x03e15e1f0b0 as u64, 0x03e1801f0c0 as u64,
+    0x03e19e1f0d0 as u64, 0x03e1ec1f0ff as u64, 0x03e2e01f171 as u64, 0x03e2fc1f17f as u64,
+    0x03e31c1f18e as u64, 0x03e3221f19a as u64, 0x03e35c1f1e5 as u64, 0x03e4021f20f as u64,
+    0x03e4341f21a as u64, 0x03e45e1f22f as u64, 0x03e4641f23a as u64, 0x03e4781f23f as u64,
+    0x03e4921f25f as u64, 0x03e4cc1f321 as u64, 0x03e6481f393 as u64, 0x03e72c1f397 as u64,
+    0x03e7321f39b as u64, 0x03e73c1f3f0 as u64, 0x03e7e61f3f5 as u64, 0x03e7ee1f3fa as u64,
+    0x03e8001f4fd as u64, 0x03e9fe1f53d as u64, 0x03ea921f54e as u64, 0x03eaa01f567 as u64,
+    0x03eade1f570 as u64, 0x03eae61f57a as u64, 0x03eb0e1f587 as u64, 0x03eb141f58d as u64,
+    0x03eb201f590 as u64, 0x03eb2a1f596 as u64, 0x03eb481f5a5 as u64, 0x03eb501f5a8 as u64,
+    0x03eb621f5b2 as u64, 0x03eb781f5bc as u64, 0x03eb841f5c4 as u64, 0x03eba21f5d3 as u64,
+    0x03ebb81f5de as u64, 0x03ebc21f5e1 as u64, 0x03ebc61f5e3 as u64, 0x03ebd01f5e8 as u64,
+    0x03ebde1f5ef as u64, 0x03ebe61f5f3 as u64, 0x03ebf41f64f as u64, 0x03ed001f6c5 as u64,
+    0x03ed961f6d2 as u64, 0x03edaa1f6e5 as u64, 0x03edd21f6e9 as u64, 0x03edd61f6f0 as u64,
+    0x03ede61f6ff as u64, 0x03efb41f7ff as u64, 0x03f0181f80f as u64, 0x03f0901f84f as u64,
+    0x03f0b41f85f as u64, 0x03f1101f88f as u64, 0x03f15c1f8af as u64, 0x03f1781f8bf as u64,
+    0x03f1841f8cf as u64, 0x03f1b21f8ff as u64, 0x03f2181f93a as u64, 0x03f2781f945 as u64,
+    0x03f28e1f9ff as u64, 0x03f4b01fa5f as u64, 0x03f4dc1faff as u64, 0x03f8001fffd as u64,
+]
+
+fn in_ranges(ranges: []u64, code: u32) -> bool {
+    let mut low = 0
+    let mut high = ranges.len
+    let scalar = code as u64
+    while low < high {
+        let mid = low + (high - low) / 2
+        let range = ranges[mid]
+        if scalar < (range >> 21) {
+            high = mid
+        } else if scalar > (range & 0x1fffff) {
+            low = mid + 1
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_zero_width_scalar(code: u32) -> bool {
+    let ranges = ZERO_WIDTH
+    return in_ranges(ranges[0..342], code)
+}
+
+fn is_wide_scalar(code: u32) -> bool {
+    let ranges = WIDE
+    return in_ranges(ranges[0..123], code)
+}
+
+fn is_pictographic_scalar(code: u32) -> bool {
+    if code < 0xa9 {
+        return false
+    }
+    let ranges = PICTOGRAPHIC
+    return in_ranges(ranges[0..156], code)
+}
+
+pub fn scalar_cells(code: u32) -> i32 {
+    if is_control(code) {
+        return WIDTH_ZERO
+    }
+    if code < 0x300 {
+        return WIDTH_NARROW
+    }
+    if is_zero_width_scalar(code) {
+        return WIDTH_ZERO
+    }
+    if is_wide_scalar(code) {
+        return WIDTH_WIDE
+    }
+    return WIDTH_NARROW
+}
+
+fn grapheme_cells(text: String, start: i64, end: i64, base: u32) -> i32 {
+    let mut offset = start
+    let mut cells: i32 = 0
+    let mut regional = 0
+    let mut text_variant = false
+    let mut emoji_variant = false
+    let mut keycap = false
+    let mut pictographs = 0
+    while offset < end {
+        let scalar = decode_utf8(text, offset)
+        if scalar.bytes <= 0 {
+            break
+        }
+        if scalar.code == 0xfe0e {
+            text_variant = true
+        } else if scalar.code == 0xfe0f {
+            emoji_variant = true
+        } else if scalar.code == 0x20e3 {
+            keycap = true
+        }
+        if is_regional_indicator(scalar.code) {
+            regional += 1
+        }
+        if is_pictographic_scalar(scalar.code) {
+            pictographs += 1
+        }
+        let width = scalar_cells(scalar.code)
+        if width > cells {
+            cells = width
+        }
+        offset += scalar.bytes as i64
+    }
+    if regional >= 2 {
+        return WIDTH_WIDE
+    }
+    let keycap_base = base == 0x23 || base == 0x2a || (base >= 0x30 && base <= 0x39)
+    if !text_variant && cells > 0 &&
+        ((keycap && keycap_base) || pictographs > 1 || (emoji_variant && pictographs > 0)) {
+        return WIDTH_WIDE
+    }
+    return cells
+}
+
+// Segment one extended grapheme cluster from a byte offset. Combining marks,
+// variation selectors, emoji modifiers, regional-indicator pairs and ZWJ
+// sequences stay with their leading scalar.
+pub fn next_grapheme(text: String, offset: i64) -> Grapheme {
+    let size = byte_len(text)
+    if offset < 0 || offset >= size {
+        return Grapheme { text: "", code: 0, bytes: 0, cells: 0 }
+    }
+    let first = decode_utf8(text, offset)
+    if first.bytes <= 0 {
+        return Grapheme { text: "", code: 0, bytes: 0, cells: 0 }
+    }
+    let mut end = offset + first.bytes as i64
+    if is_control(first.code) {
+        return Grapheme { text: byte_slice(text, offset, end), code: first.code, bytes: first.bytes, cells: 0 }
+    }
+    let mut regional = if is_regional_indicator(first.code) { 1 } else { 0 }
+    let mut pictographic = is_pictographic_scalar(first.code)
+    let mut join_next = false
+    while end < size {
+        let next = decode_utf8(text, end)
+        if next.bytes <= 0 || is_control(next.code) {
+            break
+        }
+        let absorb_zero = is_zero_width_scalar(next.code) || is_emoji_modifier(next.code)
+        let absorb_regional = regional == 1 && is_regional_indicator(next.code)
+        let join_emoji = join_next && is_pictographic_scalar(next.code)
+        if !absorb_zero && !absorb_regional && !join_emoji {
+            break
+        }
+        end += next.bytes as i64
+        if is_regional_indicator(next.code) {
+            regional += 1
+        }
+        if next.code == 0x200d {
+            join_next = pictographic
+            pictographic = false
+        } else {
+            join_next = false
+            if join_emoji { pictographic = true }
+        }
+    }
+    // An invalid byte decodes as U+FFFD with one consumed byte.
+    let grapheme = if first.code == 0xfffd && first.bytes == 1 {
+        "�" ++ byte_slice(text, offset + 1, end)
+    } else {
+        byte_slice(text, offset, end)
+    }
+    return Grapheme {
+        text: grapheme,
+        code: first.code,
+        bytes: (end - offset) as i32,
+        cells: if end - offset == first.bytes as i64 {
+            scalar_cells(first.code)
+        } else {
+            grapheme_cells(text, offset, end, first.code)
+        },
+    }
+}
+
+pub struct CellBuffer {
+    pub columns: i32,
+    pub rows: i32,
+    cells: Vec[Cell],
+}
+
+impl CellBuffer {
+    pub fn create(columns: i32, rows: i32) -> CellBuffer {
+        assert_msg(columns >= 0 && columns <= MAX_CELLBUF_COLUMNS, "invalid terminal columns")
+        assert_msg(rows >= 0 && rows <= MAX_CELLBUF_ROWS, "invalid terminal rows")
+        let count = columns as i64 * rows as i64
+        let cells = Vec[Cell].with_capacity(count)
+        let mut index = 0
+        while index < count {
+            cells.push(Cell {})
+            index += 1
+        }
+        return CellBuffer { columns: columns, rows: rows, cells: cells }
+    }
+
+    pub fn destroy(self) -> void {
+        self.cells.destroy()
+    }
+
+    fn slot(self, x: i32, y: i32) -> i64 {
+        return y as i64 * self.columns as i64 + x as i64
+    }
+
+    fn in_bounds(self, x: i32, y: i32) -> bool {
+        return x >= 0 && y >= 0 && x < self.columns && y < self.rows
+    }
+
+    pub fn at(self, x: i32, y: i32) -> Cell {
+        if !self.in_bounds(x, y) {
+            return Cell {}
+        }
+        return self.cells.index_get(self.slot(x, y))
+    }
+
+    fn store(self, x: i32, y: i32, cell: Cell) -> void {
+        if self.in_bounds(x, y) {
+            let _ = self.cells.set(self.slot(x, y), cell)
+        }
+    }
+
+    fn blank_occupied(self, x: i32, y: i32) -> void {
+        if !self.in_bounds(x, y) {
+            return
+        }
+        let current = self.at(x, y)
+        if current.wide_continuation && x > 0 {
+            self.store(x - 1, y, Cell {})
+        }
+        if !current.wide_continuation && current.width == 2 && x + 1 < self.columns {
+            self.store(x + 1, y, Cell {})
+        }
+        self.store(x, y, Cell {})
+    }
+
+    pub fn clear(self) -> void {
+        let mut index = 0
+        let count = self.cells.len()
+        while index < count {
+            let _ = self.cells.set(index, Cell {})
+            index += 1
+        }
+    }
+
+    pub fn fill(self, x: i32, y: i32, width: i32, height: i32, style: CellStyle) -> void {
+        let left = if x > 0 { x as i64 } else { 0 }
+        let top = if y > 0 { y as i64 } else { 0 }
+        let end_x = x as i64 + width as i64
+        let end_y = y as i64 + height as i64
+        let right = if end_x < self.columns as i64 { end_x } else { self.columns as i64 }
+        let bottom = if end_y < self.rows as i64 { end_y } else { self.rows as i64 }
+        if left >= right || top >= bottom {
+            return
+        }
+
+        let blank = Cell.styled(style)
+        let mut row = top as i32
+        while row < bottom as i32 {
+            let mut column = left as i32
+            while column < right as i32 {
+                self.blank_occupied(column, row)
+                self.store(column, row, blank)
+                column += 1
+            }
+            row += 1
+        }
+    }
+
+    pub fn put_text(self, x: i32, y: i32, max_width: i32, text: String, style: CellStyle) -> i32 {
+        if y < 0 || y >= self.rows || x >= self.columns || max_width <= 0 {
+            return x
+        }
+        let end = x as i64 + max_width as i64
+        let right = if end > self.columns as i64 { self.columns } else { end as i32 }
+        if right <= 0 {
+            return x
+        }
+        let size = byte_len(text)
+        let mut offset = 0
+        let mut column = x
+        while offset < size && column < right {
+            let grapheme = next_grapheme(text, offset)
+            if grapheme.bytes <= 0 {
+                break
+            }
+            offset += grapheme.bytes as i64
+            if grapheme.text == "\n" || grapheme.text == "\r" {
+                break
+            }
+            if grapheme.cells == WIDTH_ZERO {
+                continue
+            }
+            if grapheme.cells == WIDTH_WIDE && column + 2 > right {
+                self.blank_occupied(column, y)
+                self.store(column, y, Cell.styled(style))
+                column += 1
+                continue
+            }
+            if column < 0 {
+                column += grapheme.cells
+                if column > 0 {
+                    self.blank_occupied(0, y)
+                    self.store(0, y, Cell.styled(style))
+                }
+                continue
+            }
+            self.blank_occupied(column, y)
+            if grapheme.cells == WIDTH_WIDE {
+                self.blank_occupied(column + 1, y)
+            }
+            self.store(column, y, Cell {
+                ch: grapheme.code,
+                grapheme: grapheme.text,
+                fg: style.fg,
+                bg: style.bg,
+                attrs: style.attrs,
+                width: grapheme.cells as u8,
+                wide_continuation: false,
+            },
+            )
+            if grapheme.cells == WIDTH_WIDE {
+                self.store(column + 1, y, Cell {
+                    ch: 0,
+                    grapheme: "",
+                    fg: style.fg,
+                    bg: style.bg,
+                    attrs: style.attrs,
+                    width: 0,
+                    wide_continuation: true,
+                },
+                )
+            }
+            column += grapheme.cells
+        }
+        return column
+    }
+
+    pub fn put_text_clipped(self, x: i32, y: i32, max_width: i32, max_height: i32,
+        text: String, style: CellStyle,
+    ) -> i32 {
+        if max_height <= 0 {
+            return x
+        }
+        return self.put_text(x, y, max_width, text, style)
+    }
+
+    pub fn plain_text(self) -> String {
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        let mut y: i32 = 0
+        while y < self.rows {
+            let mut x: i32 = 0
+            while x < self.columns {
+                let cell = self.at(x, y)
+                if !cell.wide_continuation {
+                    unsafe { keel_buf_push_str(
+                        buffer,
+                        if cell.grapheme.len == 0 { " " } else { cell.grapheme },
+                    ) }
+                }
+                x += 1
+            }
+            if y + 1 < self.rows {
+                unsafe { keel_buf_push_byte(buffer, 10) }
+            }
+            y += 1
+        }
+        return unsafe { keel_buf_as_str(buffer) } ++ ""
+    }
+
+    pub fn copy(self) -> CellBuffer {
+        let result = CellBuffer.create(self.columns, self.rows)
+        result.copy_cells(self)
+        return result
+    }
+
+    fn copy_cells(self, source: CellBuffer) -> void {
+        let mut index = 0
+        let count = self.cells.len()
+        while index < count {
+            let _ = self.cells.set(index, source.cells.index_get(index))
+            index += 1
+        }
+    }
+}
+
+fn colors_equal(left: AnsiColor, right: AnsiColor) -> bool {
+    return match left {
+        .Default => match right {
+            .Default => true,
+            _ => false,
+        },
+        .Indexed(a) => match right {
+            .Indexed(b) => a == b,
+            _ => false,
+        },
+        .Rgb(a) => match right {
+            .Rgb(b) => a == b,
+            _ => false,
+        },
+    }
+}
+
+fn attrs_equal(left: CellAttrs, right: CellAttrs) -> bool {
+    return left.bold == right.bold && left.italic == right.italic &&
+    left.underline == right.underline && left.dim == right.dim &&
+    left.reverse == right.reverse
+}
+
+fn styles_equal(left: CellStyle, right: CellStyle) -> bool {
+    return colors_equal(left.fg, right.fg) && colors_equal(left.bg, right.bg) &&
+    attrs_equal(left.attrs, right.attrs)
+}
+
+fn cells_equal(left: Cell, right: Cell) -> bool {
+    return left.ch == right.ch && left.grapheme == right.grapheme &&
+    colors_equal(left.fg, right.fg) && colors_equal(left.bg, right.bg) &&
+    attrs_equal(left.attrs, right.attrs) && left.width == right.width &&
+    left.wide_continuation == right.wide_continuation
+}
+
+fn cell_visible(cell: Cell) -> bool {
+    return !cell.wide_continuation &&
+    (cell.grapheme != " " || !colors_equal(cell.fg, AnsiColor.Default) ||
+        !colors_equal(cell.bg, AnsiColor.Default) ||
+        cell.attrs.bold || cell.attrs.italic || cell.attrs.underline ||
+        cell.attrs.dim || cell.attrs.reverse)
+}
+
+fn joins_previous(back: CellBuffer, x: i32, y: i32, right: Cell) -> bool {
+    if x == 0 || right.ch < 0xa9 {
+        return false
+    }
+    let previous = back.at(x - 1, y)
+    let left = if previous.wide_continuation { back.at(x - 2, y) } else { previous }
+    // The final literal is U+200D, the zero-width joiner.
+    return (right.ch >= 0x300 && is_zero_width_scalar(right.ch)) ||
+        is_emoji_modifier(right.ch) ||
+        (is_regional_indicator(left.ch) && is_regional_indicator(right.ch)) ||
+        (ends_with(left.grapheme, "‍") && is_pictographic_scalar(right.ch))
+}
+
+fn push_param(buffer: i64, first: bool, value: String) -> bool {
+    if !first {
+        unsafe { keel_buf_push_str(buffer, ";") }
+    }
+    unsafe { keel_buf_push_str(buffer, value) }
+    return false
+}
+
+fn push_color(buffer: i64, color: AnsiColor, foreground: bool) -> void {
+    match color {
+        .Default => {},
+        .Indexed(index) => {
+            unsafe { keel_buf_push_str(buffer, if foreground { "38;5;" } else { "48;5;" }) }
+            unsafe { keel_buf_push_i64(buffer, index as i64) }
+        },
+        .Rgb(rgb) => {
+            unsafe { keel_buf_push_str(buffer, if foreground { "38;2;" } else { "48;2;" }) }
+            unsafe { keel_buf_push_i64(buffer, ((rgb >> 16) & 0xff) as i64) }
+            unsafe { keel_buf_push_str(buffer, ";") }
+            unsafe { keel_buf_push_i64(buffer, ((rgb >> 8) & 0xff) as i64) }
+            unsafe { keel_buf_push_str(buffer, ";") }
+            unsafe { keel_buf_push_i64(buffer, (rgb & 0xff) as i64) }
+        },
+    }
+}
+
+fn sgr_sequence(current: CellStyle, desired: CellStyle) -> String {
+    if styles_equal(current, desired) {
+        return ""
+    }
+    let reset = (current.attrs.bold && !desired.attrs.bold) ||
+    (current.attrs.italic && !desired.attrs.italic) ||
+    (current.attrs.underline && !desired.attrs.underline) ||
+    (current.attrs.dim && !desired.attrs.dim) ||
+    (current.attrs.reverse && !desired.attrs.reverse) ||
+    (!colors_equal(current.fg, AnsiColor.Default) &&
+        colors_equal(desired.fg, AnsiColor.Default)) ||
+    (!colors_equal(current.bg, AnsiColor.Default) &&
+        colors_equal(desired.bg, AnsiColor.Default))
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut first = true
+    if reset {
+        first = push_param(buffer, first, "0")
+    }
+    if desired.attrs.bold && (reset || !current.attrs.bold) {
+        first = push_param(buffer, first, "1")
+    }
+    if desired.attrs.dim && (reset || !current.attrs.dim) {
+        first = push_param(buffer, first, "2")
+    }
+    if desired.attrs.italic && (reset || !current.attrs.italic) {
+        first = push_param(buffer, first, "3")
+    }
+    if desired.attrs.underline && (reset || !current.attrs.underline) {
+        first = push_param(buffer, first, "4")
+    }
+    if desired.attrs.reverse && (reset || !current.attrs.reverse) {
+        first = push_param(buffer, first, "7")
+    }
+    if reset || !colors_equal(current.fg, desired.fg) {
+        if !colors_equal(desired.fg, AnsiColor.Default) {
+            if !first {
+                unsafe { keel_buf_push_str(buffer, ";") }
+            }
+            push_color(buffer, desired.fg, true)
+            first = false
+        }
+    }
+    if reset || !colors_equal(current.bg, desired.bg) {
+        if !colors_equal(desired.bg, AnsiColor.Default) {
+            if !first {
+                unsafe { keel_buf_push_str(buffer, ";") }
+            }
+            push_color(buffer, desired.bg, false)
+            first = false
+        }
+    }
+    if first {
+        return ansi_escape() ++ "[0m"
+    }
+    return ansi_escape() ++ "[" ++ (unsafe { keel_buf_as_str(buffer) } ++ "") ++ "m"
+}
+
+fn cursor_position(row: i32, column: i32) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe { keel_buf_push_str(buffer, ansi_escape() ++ "[") }
+    unsafe { keel_buf_push_i64(buffer, row as i64 + 1) }
+    unsafe { keel_buf_push_str(buffer, ";") }
+    unsafe { keel_buf_push_i64(buffer, column as i64 + 1) }
+    unsafe { keel_buf_push_str(buffer, "H") }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+pub struct TerminalEmitter {
+    front: CellBuffer,
+    has_front: bool = false,
+    current_style: CellStyle = CellStyle {},
+    cursor_x: i32 = 0,
+    cursor_y: i32 = 0,
+    active: bool = false,
+}
+
+impl TerminalEmitter {
+    pub fn create() -> TerminalEmitter {
+        return TerminalEmitter { front: CellBuffer.create(0, 0) }
+    }
+
+    pub fn destroy(self) -> void {
+        self.front.destroy()
+    }
+
+    pub fn active(self) -> bool {
+        return self.active
+    }
+
+    // The host sets raw input mode. These sequences configure the terminal.
+    pub fn enter(mut self) -> String {
+        if self.active {
+            return ""
+        }
+        self.active = true
+        self.has_front = false
+        self.current_style = CellStyle {}
+        return ansi_escape() ++ "[?1049h" ++
+        ansi_escape() ++ "[?25l" ++
+        ansi_escape() ++ "[?7l" ++
+        ansi_escape() ++ "[?2004h" ++
+        ansi_escape() ++ "[?1004h" ++
+        ansi_escape() ++ "[?1002h" ++
+        ansi_escape() ++ "[?1006h" ++
+        ansi_escape() ++ "[0m"
+    }
+
+    pub fn leave(mut self) -> String {
+        if !self.active {
+            return ""
+        }
+        self.active = false
+        self.has_front = false
+        self.current_style = CellStyle {}
+        return ansi_escape() ++ "[0m" ++
+        ansi_escape() ++ "[?1006l" ++
+        ansi_escape() ++ "[?1002l" ++
+        ansi_escape() ++ "[?1004l" ++
+        ansi_escape() ++ "[?2004l" ++
+        ansi_escape() ++ "[?25h" ++
+        ansi_escape() ++ "[?7h" ++
+        ansi_escape() ++ "[?1049l"
+    }
+
+    pub fn raw_mode_enter_sequence() -> String {
+        return ansi_escape() ++ "[?1h"
+    }
+
+    pub fn raw_mode_leave_sequence() -> String {
+        return ansi_escape() ++ "[?1l"
+    }
+
+    pub fn invalidate(mut self) -> void {
+        self.has_front = false
+    }
+
+    pub fn resize(mut self, columns: i32, rows: i32) -> void {
+        if self.front.columns != columns || self.front.rows != rows {
+            let front = CellBuffer.create(columns, rows)
+            let previous = self.front
+            self.front = front
+            previous.destroy()
+        }
+        self.has_front = false
+        self.current_style = CellStyle {}
+        self.cursor_x = 0
+        self.cursor_y = 0
+    }
+
+    fn emit_cell(mut self, buffer: i64, back: CellBuffer, x: i32, y: i32, cell: Cell) -> void {
+        // A cursor move also breaks a terminal grapheme at the current position.
+        if self.cursor_x != x || self.cursor_y != y || joins_previous(back, x, y, cell) {
+            unsafe { keel_buf_push_str(buffer, cursor_position(y, x)) }
+        }
+        let style = current_style(cell)
+        unsafe { keel_buf_push_str(buffer, sgr_sequence(self.current_style, style)) }
+        unsafe { keel_buf_push_str(buffer, if cell.grapheme.len == 0 { " " } else { cell.grapheme }) }
+        self.current_style = style
+        self.cursor_x = x + cell.width as i32
+        self.cursor_y = y
+    }
+
+    fn emit_full(mut self, back: CellBuffer) -> String {
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        unsafe { keel_buf_push_str(buffer, ansi_escape() ++ "[0m") }
+        unsafe { keel_buf_push_str(buffer, ansi_escape() ++ "[2J") }
+        unsafe { keel_buf_push_str(buffer, cursor_position(0, 0)) }
+        self.cursor_x = 0
+        self.cursor_y = 0
+        self.current_style = CellStyle {}
+        let mut y: i32 = 0
+        while y < back.rows {
+            let mut x: i32 = 0
+            while x < back.columns {
+                let cell = back.at(x, y)
+                if cell_visible(cell) {
+                    self.emit_cell(buffer, back, x, y, cell)
+                }
+                x += 1
+            }
+            y += 1
+        }
+        return unsafe { keel_buf_as_str(buffer) } ++ ""
+    }
+
+    fn emit_diff(mut self, back: CellBuffer) -> String {
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        let mut y: i32 = 0
+        while y < back.rows {
+            let mut x: i32 = 0
+            while x < back.columns {
+                let cell = back.at(x, y)
+                if !cell.wide_continuation && !cells_equal(self.front.at(x, y), cell) {
+                    self.emit_cell(buffer, back, x, y, cell)
+                }
+                x += 1
+            }
+            y += 1
+        }
+        return unsafe { keel_buf_as_str(buffer) } ++ ""
+    }
+
+    // Returns the minimal ANSI update for back. The first frame, a resize and
+    // explicit invalidation clear the screen and redraw visible cells.
+    pub fn emit(mut self, back: CellBuffer) -> String {
+        if self.front.columns != back.columns || self.front.rows != back.rows {
+            self.resize(back.columns, back.rows)
+        }
+        let output = if self.has_front {
+            self.emit_diff(back)
+        } else {
+            self.emit_full(back)
+        }
+        self.front.copy_cells(back)
+        self.has_front = true
+        return output
+    }
+}
+
+// The host enables raw input and returns a closure that restores its saved
+// terminal settings. Write must send and flush the bytes in order.
+pub fn with_terminal[T](
+    acquire_raw: fn() -> Option[fn() -> void],
+    write: fn(String) -> void,
+    body: fn() -> T,
+) -> Option[T] {
+    let restore = acquire_raw() orelse { return None }
+    defer { restore() }
+    let mut session = TerminalEmitter.create()
+    defer { session.destroy() }
+    let enter = session.enter()
+    defer { write(session.leave()) }
+    write(enter)
+    return Some(body())
+}
+
+fn current_style(cell: Cell) -> CellStyle {
+    return CellStyle { fg: cell.fg, bg: cell.bg, attrs: cell.attrs }
+}

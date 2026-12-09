@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require public SDK declarations and imports for Kovar's Apple hosts."""
+"""Require public SDK declarations and imports for Kova's Apple hosts."""
 
 import argparse
 from pathlib import Path
@@ -64,7 +64,7 @@ def run(*command):
 
 
 def host_sources(root):
-    include = root / "include/kovar/ui_host"
+    include = root / "include/kova/ui_host"
     for name in ("apple_common", "macos", "ios"):
         header = include / f"{'apple_common' if name == 'apple_common' else name + '_host'}.hpp"
         yield header
@@ -80,9 +80,9 @@ def inspect_source(path, source):
     # SDK classes may only acquire declarations from public SDK headers. A
     # local category on an SDK class could otherwise hide an undeclared method.
     for match in OBJC_DECLARATION.finditer(source):
-        if not match[1].startswith("Kovar"):
+        if not match[1].startswith("Kova"):
             line = source.count("\n", 0, match.start()) + 1
-            yield f"{path}:{line}: host declarations must name a Kovar Objective-C class"
+            yield f"{path}:{line}: host declarations must name a Kova Objective-C class"
 
 
 def sdk_tokens(sysroot, frameworks, wanted):
@@ -194,12 +194,12 @@ def inspect_slice(sdk, sysroot, arch, archives, sources, frameworks, platform, o
                 "-Werror=unguarded-availability", "-I", source.parents[3] / "include", source)
 
     # Resolve every import, including C++, with public framework link flags only.
-    with tempfile.TemporaryDirectory(prefix="kovar-apple-api-") as temp:
+    with tempfile.TemporaryDirectory(prefix="kova-apple-api-") as temp:
         link = [*clang, "-dynamiclib", "-Wl,-fatal_warnings"]
         for archive in archives:
             link.extend(("-Xlinker", "-force_load", "-Xlinker", archive))
         # The macOS host intentionally references the separately distributed
-        # Kovar UI engine. Leave those C++ engine symbols for the app link while
+        # Kova UI engine. Leave those C++ engine symbols for the app link while
         # continuing to require every Apple API import to resolve publicly.
         for symbol in sorted(external_symbols):
             if symbol.startswith("__Z"):

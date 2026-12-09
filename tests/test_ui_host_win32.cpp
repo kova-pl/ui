@@ -1,8 +1,8 @@
-#include "kovar/common/json.hpp"
-#include "kovar/common/sha256.hpp"
-#include "kovar/ui/paint_color.hpp"
-#include "kovar/ui/sim_window.hpp"
-#include "kovar/ui_host/win32_host.hpp"
+#include "kova/common/json.hpp"
+#include "kova/common/sha256.hpp"
+#include "kova/ui/paint_color.hpp"
+#include "kova/ui/sim_window.hpp"
+#include "kova/ui_host/win32_host.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,16 +25,22 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <objbase.h>
+#include <imm.h>
+#include <msctf.h>
+#include <uiautomationcore.h>
+#include <uiautomationclient.h>
+#include <uiautomationcoreapi.h>
+#include "../src/ui_host/win32/win32_transfer.hpp"
 #endif
 
 namespace {
 
-using namespace kovar::ui;
-using namespace kovar::ui_host;
-using namespace kovar::view_backend;
+using namespace kova::ui;
+using namespace kova::ui_host;
+using namespace kova::view_backend;
 using enum CodecId;
-using kovar::common::Json;
-using kovar::common::JsonReader;
+using kova::common::Json;
+using kova::common::JsonReader;
 
 void check(bool condition, std::string_view message = "check failed",
            std::source_location at = std::source_location::current()) {
@@ -69,6 +75,39 @@ NodeSpec box(float width, float height) {
     node.style.width = width;
     node.style.height = height;
     return node;
+}
+
+void test_plan_layers_flat_band_pruning() {
+    Win32ContractNode root{.id = 10, .parent = kNoNode, .surface = Win32Surface::View,
+                           .bounds = {0, 0, 400, 300}};
+    Win32ContractNode group{.id = 20, .parent = 10, .surface = Win32Surface::Scroll,
+                            .bounds = {10, 20, 200, 150}};
+    group.composite.opacity = 0.5f;
+    group.composite.scroll_y = 12.0f;
+    Win32ContractNode gpu_child{.id = 30, .parent = 20, .surface = Win32Surface::Canvas,
+                                .bounds = {5, 10, 100, 80}};
+    Win32ContractNode after_gpu{.id = 40, .parent = 10, .surface = Win32Surface::Text,
+                                .bounds = {0, 180, 120, 24}};
+    Win32ContractNode modal{.id = 50, .parent = 10, .surface = Win32Surface::Overlay,
+                            .bounds = {40, 40, 120, 90}};
+    const std::array tree{root, group, gpu_child, after_gpu, modal};
+    // Duplicate surface binding for node 30 verifies last-write-wins deduplication.
+    const std::array bindings{
+        Win32SurfaceBinding{30, Win32LayerKind::WebView2},
+        Win32SurfaceBinding{30, Win32LayerKind::GpuView},
+    };
+    const auto layers = plan_win32_layers(tree, bindings, 2.0f);
+    check(layers.size() == 5, "expected D2D + OpacityGroup + D2D + GpuView + trailing D2D(overlay)");
+    check(layers[0].kind == Win32LayerKind::Direct2D && layers[0].paint_nodes == std::vector<NodeId>{10});
+    check(layers[1].kind == Win32LayerKind::OpacityGroup && layers[1].node_id == 20 &&
+          approximately(layers[1].opacity, 0.5f));
+    check(layers[2].kind == Win32LayerKind::Direct2D && layers[2].parent_group == 20 &&
+          layers[2].paint_nodes == std::vector<NodeId>{20, 30});
+    check(layers[3].kind == Win32LayerKind::GpuView && layers[3].node_id == 30 &&
+          layers[3].parent_group == 20 && layers[3].scroll_clip.has_value());
+    check(layers[4].kind == Win32LayerKind::Direct2D && layers[4].parent_group == kNoNode &&
+          layers[4].paint_nodes == std::vector<NodeId>{40} &&
+          layers[4].overlay_nodes == std::vector<NodeId>{50});
 }
 
 void test_composition_paint_order() {
@@ -177,11 +216,11 @@ void test_utf8_to_utf16() {
     check(encoded_surrogate == u"\ufffd");
 }
 
-KovarMountOp make_create(FrameArena& arena, NodeId id, NodeId parent, NodeId before,
+KovaMountOp make_create(FrameArena& arena, NodeId id, NodeId parent, NodeId before,
                         uint32_t slot, PrimitiveKind primitive, Role role,
                         uint8_t boundary_flags, std::string_view name) {
-    KovarMountOp op{};
-    op.opcode = KOVAR_MOUNT_CREATE_NODE;
+    KovaMountOp op{};
+    op.opcode = KOVA_MOUNT_CREATE_NODE;
     op.node_id = id;
     op.payload.create.placement = {parent, before};
     op.payload.create.structural_slot_id = slot;
@@ -192,17 +231,17 @@ KovarMountOp make_create(FrameArena& arena, NodeId id, NodeId parent, NodeId bef
     return op;
 }
 
-KovarMountOp make_bounds(NodeId id, Rect rect, float border_width = 0) {
-    KovarMountOp op{};
-    op.opcode = KOVAR_MOUNT_SET_BOUNDS;
+KovaMountOp make_bounds(NodeId id, Rect rect, float border_width = 0) {
+    KovaMountOp op{};
+    op.opcode = KOVA_MOUNT_SET_BOUNDS;
     op.node_id = id;
     op.payload.bounds = {rect, border_width};
     return op;
 }
 
-KovarMountOp make_paint(NodeId id, uint32_t bg, uint32_t backdrop = 0) {
-    KovarMountOp op{};
-    op.opcode = KOVAR_MOUNT_SET_PAINT;
+KovaMountOp make_paint(NodeId id, uint32_t bg, uint32_t backdrop = 0) {
+    KovaMountOp op{};
+    op.opcode = KOVA_MOUNT_SET_PAINT;
     op.node_id = id;
     op.payload.paint.bg = bg;
     op.payload.paint.backdrop = backdrop;
@@ -210,9 +249,9 @@ KovarMountOp make_paint(NodeId id, uint32_t bg, uint32_t backdrop = 0) {
     return op;
 }
 
-KovarMountOp make_composite(NodeId id, float opacity) {
-    KovarMountOp op{};
-    op.opcode = KOVAR_MOUNT_SET_COMPOSITE;
+KovaMountOp make_composite(NodeId id, float opacity) {
+    KovaMountOp op{};
+    op.opcode = KOVA_MOUNT_SET_COMPOSITE;
     op.node_id = id;
     op.payload.composite = {1, 0, 0, 1, 0, 0, opacity, 0, 0};
     return op;
@@ -231,26 +270,26 @@ void test_dispatch_all_ops_and_owned_text() {
                           static_cast<uint32_t>(WinBackdrop::Mica)));
     arena.push(make_composite(2, 0.8f));
 
-    KovarMountOp text{};
-    text.opcode = KOVAR_MOUNT_SET_TEXT;
+    KovaMountOp text{};
+    text.opcode = KOVA_MOUNT_SET_TEXT;
     text.node_id = 2;
     text.payload.text = {arena.copy_string("A\xF0\x90\x90\x80Z"), 7, 18};
     arena.push(text);
 
-    KovarMountOp layer{};
-    layer.opcode = KOVAR_MOUNT_SET_REPAINT_LAYER;
+    KovaMountOp layer{};
+    layer.opcode = KOVA_MOUNT_SET_REPAINT_LAYER;
     layer.node_id = 2;
     layer.payload.repaint_layer = 1;
     arena.push(layer);
 
-    KovarMountOp move{};
-    move.opcode = KOVAR_MOUNT_MOVE_NODE;
+    KovaMountOp move{};
+    move.opcode = KOVA_MOUNT_MOVE_NODE;
     move.node_id = 3;
     move.payload.move = {1, 2};
     arena.push(move);
 
-    KovarMountOp remove{};
-    remove.opcode = KOVAR_MOUNT_REMOVE_NODE;
+    KovaMountOp remove{};
+    remove.opcode = KOVA_MOUNT_REMOVE_NODE;
     remove.node_id = 3;
     arena.push(remove);
     const auto sealed = arena.seal();
@@ -604,7 +643,180 @@ void test_spring_and_host_animation() {
     check(host.transitions().empty());
 }
 
+void test_virtual_accessibility_snapshot() {
+    Win32NativeHost host;
+    SimWindow sim({240, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    NodeSpec scroll_spec{.primitive = PrimitiveKind::Scroll};
+    scroll_spec.style.height = 40;
+    const auto scroll = sim.create_node(root, scroll_spec);
+    NodeSpec view_spec{.primitive = PrimitiveKind::View};
+    view_spec.style.height = 200;
+    size_t calls = 0;
+    bool include_roleless = false;
+    view_spec.virtual_accessibility = [&] {
+        ++calls;
+        std::vector<VirtualAccessNode> fragments;
+        if (include_roleless) {
+            fragments.push_back({.stable_key = "decoration", .role = Role::None,
+                .label = "Decoration", .bounds_in_surface = {10, 30, 50, 20}});
+        }
+        fragments.push_back({.stable_key = "price", .role = Role::Cell,
+            .label = "Total", .value = "$42", .bounds_in_surface = {10, 30, 50, 20}});
+        return fragments;
+    };
+    sim.create_node(scroll, std::move(view_spec));
+    host.apply(sim.commit());
+    sim.scroll_node(scroll, 0, 15);
+    host.apply(sim.last_batch());
+    check(calls == 0 && !sim.assistive_tech_active());
+    ViewHirUnit unit;
+    unit.view_id = 1;
+    unit.templates = {{0, {{.structural_slot_id = 1}}}};
+    const auto view_hir = serialize_view_hir_json(unit);
+    auto& agent = host.install_agent_bridge(view_hir, generate_view_hir_agent_sidecar(view_hir));
+    const auto json = agent.accessibility_tree_json();
+    check(sim.assistive_tech_active() && calls == 1);
+    check(json == sim.accessibility_tree_json());
+    check(json.find("\"stable_key\":\"price\",\"role\":\"Cell\",\"name\":\"Total\",\"value\":\"$42\"") !=
+          std::string::npos);
+    check(json.find("\"bounds\":{\"x\":10,\"y\":15,\"w\":50,\"h\":20}") != std::string::npos);
+    include_roleless = true;
+    check(agent.accessibility_tree_json() == json, "Win32 agent JSON must omit roleless virtual fragments");
+    sim.set_assistive_tech_active(false);
+    sim.scroll_node(scroll, 0, 40);
+    host.apply(sim.last_batch());
+    check(calls == 3 && !sim.assistive_tech_active());
+    check(host.accessibility_tree_json().find("stable_key") == std::string::npos);
+}
+
+void test_reset_during_accessibility_projection() {
+    const auto exercise = [](auto inspect) {
+        Win32NativeHost host;
+        SimWindow sim({120, 80});
+        const auto root = sim.create_node(kNoNode, {});
+        size_t reset_calls = 0;
+        size_t sibling_calls = 0;
+        auto child = box(40, 20);
+        child.virtual_accessibility = [&] {
+            ++reset_calls;
+            host.reset();
+            return std::vector<VirtualAccessNode>{{.stable_key = "retired", .role = Role::Text,
+                .bounds_in_surface = {0, 0, 10, 10}}};
+        };
+        sim.create_node(root, child);
+        child.virtual_accessibility = [&] {
+            ++sibling_calls;
+            return std::vector<VirtualAccessNode>{};
+        };
+        sim.create_node(root, child);
+        host.apply(sim.commit());
+
+        inspect(host);
+        check(reset_calls == 1 && sibling_calls == 0, "reset must interrupt accessibility projection");
+        check(host.root_ids().empty() && host.accessibility_tree_json() == "null");
+
+        SimWindow replacement({120, 80});
+        replacement.create_node(kNoNode, {.name = "Replacement"});
+        host.apply(replacement.commit());
+        check(host.accessibility_tree_json().find("Replacement") != std::string::npos);
+    };
+    exercise([](Win32NativeHost& host) { check(host.accessibility_tree_json() == "null"); });
 #ifdef _WIN32
+    exercise([](Win32NativeHost& host) {
+        check(host.create_window());
+        const auto window = static_cast<HWND>(host.native_window_handle());
+        check(SendMessageW(window, WM_GETOBJECT, 0, UiaRootObjectId) == 0,
+              "UIA must discard the interrupted tree");
+    });
+#endif
+}
+
+#ifdef _WIN32
+void test_native_pointer_down_up() {
+    Win32NativeHost host({.width = 120, .height = 80});
+    check(host.create_window() && host.show_window());
+    const auto window = static_cast<HWND>(host.native_window_handle());
+    auto scene = std::make_shared<SimWindow>(Viewport{120, 80});
+    auto item = box(40, 40);
+    const auto node = scene->create_node(kNoNode, item);
+    (void)scene->commit();
+
+    std::vector<PointerKind> seen;
+    std::vector<PointerButton> buttons;
+    scene->on_input_event(node, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        const auto* pointer = std::get_if<PointerEvent>(&event);
+        if (!pointer || (pointer->kind != PointerKind::Down && pointer->kind != PointerKind::Up)) return false;
+        check(id == node);
+        seen.push_back(pointer->kind);
+        buttons.push_back(pointer->button);
+        return false;
+    });
+    check(bind_input(host, scene));
+
+    const auto send = [&](UINT message, WPARAM wparam) {
+        return SendMessageW(window, message, wparam, MAKELPARAM(20, 20));
+    };
+    const auto check_button = [&](UINT down, UINT up, WPARAM pressed, WPARAM released, PointerButton button) {
+        seen.clear();
+        buttons.clear();
+        send(down, pressed);
+        check(scene->has_pointer_capture() && GetCapture() == window);
+        send(up, released);
+        check(!scene->has_pointer_capture() && GetCapture() != window);
+        check(seen == std::vector{PointerKind::Down, PointerKind::Up});
+        check(buttons == std::vector{button, button});
+    };
+    check_button(WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON, 0, PointerButton::Primary);
+    check_button(WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON, 0, PointerButton::Secondary);
+    check_button(WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON, 0, PointerButton::Middle);
+    check_button(WM_XBUTTONDOWN, WM_XBUTTONUP, MAKEWPARAM(MK_XBUTTON1, XBUTTON1),
+                 MAKEWPARAM(0, XBUTTON1), PointerButton::Back);
+    check_button(WM_XBUTTONDOWN, WM_XBUTTONUP, MAKEWPARAM(MK_XBUTTON2, XBUTTON2),
+                 MAKEWPARAM(0, XBUTTON2), PointerButton::Forward);
+
+    unsigned cancels = 0;
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == PointerKind::Cancel)
+            ++cancels;
+        return false;
+    });
+    send(WM_LBUTTONDOWN, MK_LBUTTON);
+    check(scene->has_pointer_capture() && GetCapture() == window);
+    auto replacement = std::make_shared<SimWindow>(Viewport{120, 80});
+    check(bind_input(host, replacement));
+    check(!scene->has_pointer_capture() && GetCapture() != window && cancels == 1);
+    check(bind_input(host, scene));
+    send(WM_LBUTTONDOWN, MK_LBUTTON);
+    check(scene->has_pointer_capture() && GetCapture() == window);
+    check(bind_input(host, {}));
+    check(!scene->has_pointer_capture() && GetCapture() != window && cancels == 2);
+
+    scene->on_input_event(node, [&](SimWindow&, NodeId, const InputEvent& event) {
+        const auto* pointer = std::get_if<PointerEvent>(&event);
+        if (!pointer) return false;
+        if (pointer->kind == PointerKind::Move) {
+            check(bind_input(host, replacement));
+            check(!scene->has_pointer_capture() && GetCapture() != window && cancels == 2);
+        } else if (pointer->kind == PointerKind::Cancel) {
+            ++cancels;
+        }
+        return false;
+    });
+    check(bind_input(host, scene));
+    send(WM_LBUTTONDOWN, MK_LBUTTON);
+    check(scene->has_pointer_capture() && GetCapture() == window);
+    send(WM_MOUSEMOVE, MK_LBUTTON);
+    check(!scene->has_pointer_capture() && GetCapture() != window && cancels == 3);
+
+    check(bind_input(host, scene));
+    send(WM_LBUTTONDOWN, MK_LBUTTON);
+    check(scene->has_pointer_capture() && GetCapture() == window);
+    scene.reset();
+    check(bind_input(host, {}) && GetCapture() != window);
+    host.close_window();
+}
+
 void test_webview_binding_can_replace_and_remove_itself_during_paint() {
     Win32NativeHost host({.width = 100, .height = 80, .window_mode = Win32WindowMode::Accessory});
     check(host.create_window());
@@ -635,8 +847,8 @@ void test_webview_binding_can_replace_and_remove_itself_during_paint() {
             }
             ++replacement_binds;
             FrameArena removal;
-            KovarMountOp op{};
-            op.opcode = KOVAR_MOUNT_REMOVE_NODE;
+            KovaMountOp op{};
+            op.opcode = KOVA_MOUNT_REMOVE_NODE;
             op.node_id = 2;
             removal.push(op);
             host.apply(removal.seal());
@@ -823,7 +1035,7 @@ void test_human_editing_guard() {
     auto input = box(140, 30);
     input.primitive = PrimitiveKind::Input;
     input.role = Role::TextBox;
-    input.text = "Kovar UI";
+    input.text = "Kova UI";
     const auto name = sim.create_node(root, input);
     input.text = "before";
     const auto other = sim.create_node(root, input);
@@ -836,7 +1048,7 @@ void test_human_editing_guard() {
     sim.set_text(other, "agent update");
     sim.set_text(name, "competing update");
     host.apply(sim.commit());
-    check(host.node(other)->text == "agent update" && host.node(name)->text == "Kovar UI");
+    check(host.node(other)->text == "agent update" && host.node(name)->text == "Kova UI");
     check(host.text_edit_state(name) == draft && host.human_editing(name));
     check(host.last_frame().text_updates == 1);
 
@@ -845,7 +1057,7 @@ void test_human_editing_guard() {
     host.set_text_edit_state(name, selection);
     sim.set_text(name, "latest controller update");
     host.apply(sim.commit());
-    check(host.node(name)->text == "Kovar UI" && host.text_edit_state(name) == selection);
+    check(host.node(name)->text == "Kova UI" && host.text_edit_state(name) == selection);
 
     host.set_text_edit_state(name, {});
     check(!host.human_editing(name));
@@ -919,6 +1131,121 @@ void test_human_editing_guard() {
 #endif
 }
 
+void test_custom_text_input() {
+    SimWindow sim({200, 100});
+    const auto canvas = sim.create_node(kNoNode, {.primitive = PrimitiveKind::Canvas});
+    Win32NativeHost host;
+    host.apply(sim.commit());
+    std::optional<Utf16Range> mark;
+    std::u16string text;
+    Rect caret{16, 24, 2, 10};
+    unsigned commands = 0;
+    unsigned cancels = 0;
+    auto client = std::make_shared<TextInputClient>(TextInputClient{
+        .replace_text = [&](auto range, auto value) {
+            check(!range);
+            text = value;
+            mark.reset();
+        },
+        .set_marked_text = [&](auto, auto value, Utf16Range) {
+            text = value;
+            if (text.empty()) {
+                ++cancels;
+                mark.reset();
+            } else {
+                mark = Utf16Range{2, 2 + static_cast<uint32_t>(text.size())};
+            }
+        },
+        .unmark_text = [&] { mark.reset(); },
+        .insert_newline = [&] { commands |= 1; },
+        .delete_backward = [&] { commands |= 2; },
+        .delete_forward = [&] { commands |= 4; },
+        .selection = [] { return TextSelection{2, 4}; },
+        .marked_range = [&] { return mark; },
+        .text_for_range = [](Utf16Range) { return std::u16string{}; },
+        .bounds_for_range = [&](Utf16Range range) -> std::optional<Rect> {
+            check(range == Utf16Range{4, 4});
+            return caret;
+        },
+        .character_index_at = [&](TextPoint point) -> std::optional<uint32_t> {
+            return approximately(point.x, caret.x) && approximately(point.y, caret.y)
+                ? std::optional<uint32_t>{4} : std::nullopt;
+        },
+    });
+    check(host.bind_text_input(canvas, client));
+    check(!host.focus_text_input(canvas));
+#ifdef _WIN32
+    check(host.create_window() && host.show_window() && host.focus_text_input(canvas));
+    host.set_dpi(144);
+    const auto window = static_cast<HWND>(host.native_window_handle());
+    const auto start = [&] {
+        SendMessageW(window, WM_IME_STARTCOMPOSITION, 0, 0);
+        client->set_marked_text(std::nullopt, u"\u4f60\U00020bb7", {1, 3});
+        check(host.text_input_composing(canvas) && mark == Utf16Range{2, 5});
+    };
+    start();
+    auto* owner = host.text_input_context_owner(canvas);
+    check(owner != nullptr);
+#if defined(__ITfContextOwner_INTERFACE_DEFINED__)
+    for (const float y : {24.0f, 34.0f}) {
+        caret.y = y;
+        const auto physical = scaled_rect(caret, 144);
+        POINT origin{static_cast<LONG>(physical.x), static_cast<LONG>(physical.y)};
+        check(ClientToScreen(window, &origin));
+        RECT bounds{};
+        BOOL clipped = TRUE;
+        check(owner->GetTextExt(4, 4, &bounds, &clipped) == S_OK && !clipped);
+        check(bounds.left == origin.x && bounds.top == origin.y &&
+              bounds.right == origin.x + physical.w && bounds.bottom == origin.y + physical.h);
+        LONG index = 0;
+        check(owner->GetACPFromPoint(&origin, 0, &index) == S_OK && index == 4);
+    }
+#endif
+    SendMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0);
+    check(!host.text_input_composing(canvas) && cancels == 1);
+    start();
+    SendMessageW(window, WM_IME_ENDCOMPOSITION, 0, 0);
+    check(!host.text_input_composing(canvas) && cancels == 2);
+    SendMessageW(window, WM_CHAR, 0xd83d, 0);
+    check(text.empty());
+    SendMessageW(window, WM_CHAR, 0xde00, 0);
+    check(text == u"\U0001f600");
+    SendMessageW(window, WM_IME_CHAR, L'\u597d', 0);
+    check(text == u"\u597d");
+    SendMessageW(window, WM_CHAR, L'\r', 0);
+    SendMessageW(window, WM_CHAR, L'\b', 0);
+    SendMessageW(window, WM_KEYDOWN, VK_DELETE, 0);
+    check(commands == 7);
+    start();
+    host.close_window();
+    check(!host.window_created() && !mark && cancels == 3);
+    check(!host.text_input_context_owner(canvas));
+#if defined(__ITfContextOwner_INTERFACE_DEFINED__)
+    HWND detached = window;
+    check(FAILED(owner->GetWnd(&detached)) && !detached);
+    owner->Release();
+#else
+    reinterpret_cast<IUnknown*>(owner)->Release();
+#endif
+    check(host.create_window() && host.show_window() && host.focus_text_input(canvas));
+    check(!host.text_input_composing(canvas));
+    const auto recreated = static_cast<HWND>(host.native_window_handle());
+    client->set_marked_text(std::nullopt, u"\u4f60", {1, 1});
+    check(host.text_input_composing(canvas));
+    SendMessageW(recreated, WM_CLOSE, 0, 0);
+    check(!host.window_created() && !mark && cancels == 4);
+    MSG quit{};
+    PeekMessageW(&quit, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE);
+    check(host.bind_text_input(canvas, nullptr));
+#else
+    check(!host.text_input_composing(canvas));
+    check(host.bind_text_input(canvas, nullptr));
+#endif
+    sim.remove_node(canvas);
+    host.apply(sim.commit());
+    check(!host.bind_text_input(canvas, std::move(client)));
+}
+
 void test_unbound_input_text_reconciliation() {
     SimWindow sim({140, 30});
     auto input = box(140, 30);
@@ -932,8 +1259,8 @@ void test_unbound_input_text_reconciliation() {
         host.set_text_edit_state(id, {.focused = true});
         {
             FrameArena arena;
-            KovarMountOp op{};
-            op.opcode = KOVAR_MOUNT_SET_TEXT;
+            KovaMountOp op{};
+            op.opcode = KOVA_MOUNT_SET_TEXT;
             op.node_id = id;
             op.payload.text = {arena.copy_string(text), 4, 18, arena.add_prepared_text(prepared), 7, 3, 1};
             arena.push(op);
@@ -1028,7 +1355,7 @@ void test_agent_binding_lifetime() {
     check(AgentReply(bridge.act(request(ref))).error_code() == "stale_ref");
     check(approvals == 2 && dispatches == 1);
     FrameArena frame;
-    frame.push({.opcode = KOVAR_MOUNT_REMOVE_NODE, .node_id = 1});
+    frame.push({.opcode = KOVA_MOUNT_REMOVE_NODE, .node_id = 1});
     host.apply(frame.seal());
     check(AgentReply(bridge.snapshot()).root.items().empty());
 
@@ -1039,7 +1366,7 @@ void test_agent_binding_lifetime() {
 }
 
 std::string read_settings_fixture(std::string_view name) {
-    std::ifstream file(std::filesystem::path(KOVAR_UI_FIXTURES_DIR) / name, std::ios::binary);
+    std::ifstream file(std::filesystem::path(KOVA_UI_FIXTURES_DIR) / name, std::ios::binary);
     check(file.is_open(), "open Settings fixture");
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
@@ -1355,7 +1682,7 @@ void test_settings_approval(const Json& view, std::string_view hir, std::string_
     const AgentReply receipt(settings.bridge.act(events.at(1).at("request").source));
     check(receipt.root.at("ok").flag(), receipt.wire);
     check(settings.prompts == 1 && settings.deletes == 1 && settings.tab->value->text == "notifications");
-    check(settings.host.node(settings.project)->text == "Kovar UI" && settings.weekly->value->bits == 1);
+    check(settings.host.node(settings.project)->text == "Kova UI" && settings.weekly->value->bits == 1);
     check(settings.host.text_edit_state(settings.project) ==
           Win32TextEditState{.focused = true, .selection_start = 17, .selection_end = 17});
 
@@ -1384,7 +1711,7 @@ void test_settings_approval(const Json& view, std::string_view hir, std::string_
         check_fixture_json(restored.front().at(field), expected_item.at(field), refs);
     check(settings.mateo.back().generation != old_button.generation);
     check(restored.front().at("generation").number<uint64_t>() == settings.mateo.back().generation);
-    check(settings.project_state->value->text == "Kovar UI workspace" && settings.weekly->value->bits == 0);
+    check(settings.project_state->value->text == "Kova UI workspace" && settings.weekly->value->bits == 0);
     check(settings.host.human_editing(settings.project));
 
     const AgentReply history(settings.bridge.history());
@@ -1411,7 +1738,7 @@ void test_settings_fixture() {
     const auto view = read_settings_fixture("settings_page.view.json");
     const AgentReply fixture(view);
     const AgentReply manifest(read_settings_fixture("settings_page.agent.v1.json"));
-    check(kovar::common::sha256_hex(view) == manifest.root.at("view_digest").text());
+    check(kova::common::sha256_hex(view) == manifest.root.at("view_digest").text());
     auto unit = settings_hir(fixture.root, manifest.root);
     const auto hir = serialize_view_hir_json(unit);
     const auto sidecar = generate_view_hir_agent_sidecar(hir);
@@ -1465,7 +1792,7 @@ void test_settings_fixture() {
         for (const auto key : {"history_after_undo", "expected_history_entries"}) {
             if (!scenario.at(key).source.empty()) check_fixture_json(history.root, scenario.at(key));
         }
-        check(settings.host.node(settings.project)->text == "Kovar UI");
+        check(settings.host.node(settings.project)->text == "Kova UI");
         check(settings.host.text_edit_state(settings.project) == draft);
     }
 
@@ -1491,27 +1818,93 @@ void test_settings_fixture() {
     check(host.agent_bridge() == nullptr);
 }
 
+#ifdef _WIN32
+void test_ole_transfer_data_object() {
+    const TransferData expected{
+        {{{"text/plain", {'c', 'a', 'f', 0xc3, 0xa9}}, {"text/html", {'<', 'p', '>'}},
+          {"application/x-kova-table", {0, 2, 0xff}}}},
+        {{{"image/png", {0x89, 'P', 'N', 'G', 0}}, {"image/webp", {'R', 'I', 'F', 'F', 0}}}},
+    };
+    const auto object = detail::make_clipboard_object(expected);
+    check(object && detail::read_clipboard_object(*object.Get()) == expected);
+    const auto offer = detail::clipboard_offer(*object.Get());
+    check(offer.contains("application/x-kova-table") && offer.contains("image/png"));
+    const auto html = detail::read_medium(*object.Get(), detail::clipboard_format("HTML Format"), 1024);
+    check(html && detail::html_fragment(*html) == expected[0].formats.at("text/html"));
+    const auto text = detail::read_medium(*object.Get(), CF_UNICODETEXT, 1024);
+    check(text && detail::utf8_clipboard_text(*text) == expected[0].formats.at("text/plain"));
+}
+#endif
+
 } // namespace
 
+void test_text_spans_and_paged_node_table() {
+    // "fn 你好😀()" -> "fn "(3B, 3 u16), "你好"(6B, 2 u16), "😀"(4B, 2 u16), "()"(2B, 2 u16) => 15B, 9 u16
+    const std::string_view code = "fn 你好😀()";
+    const std::array<TextSpanRun, 3> runs{{
+        {0, 2, 0x3b82f6ff, 0, 0},       // "fn" -> u16 [0, 2)
+        {3, 9, 0, 0xe9ddffff, 1},       // "你好" -> u16 [3, 5), inherits default fg
+        {9, 13, 0xf97316ff, 0, 0},      // "😀" -> u16 [5, 7) surrogate pair
+    }};
+    const auto resolved = resolve_win32_text_spans(code, runs, 0x172033ff);
+    check(resolved.size() == 5, "expected 5 UTF-16 span segments");
+    check(resolved[0] == Win32TextSpanSegment{0, 2, 0x3b82f6ff, 0, 0});
+    check(resolved[1] == Win32TextSpanSegment{2, 3, 0x172033ff, 0, 0});
+    check(resolved[2] == Win32TextSpanSegment{3, 5, 0x172033ff, 0xe9ddffff, 1});
+    check(resolved[3] == Win32TextSpanSegment{5, 7, 0xf97316ff, 0, 0});
+    check(resolved[4] == Win32TextSpanSegment{7, 9, 0x172033ff, 0, 0});
+
+    // Split multi-byte UTF-8 offset [3, 4) is safely ignored without corrupting neighbors.
+    const std::array<TextSpanRun, 1> bad{{{3, 4, 0xff0000ff, 0, 0}}};
+    const auto fallback = resolve_win32_text_spans(code, bad, 0x172033ff);
+    check(fallback.size() == 1 && fallback[0] == Win32TextSpanSegment{0, 9, 0x172033ff, 0, 0});
+
+    // Verify HostPagedNodeMap fast-page and extreme sparse NodeId handling in Win32NativeHost.
+    Win32NativeHost host;
+    FrameArena arena;
+    constexpr NodeId root_id = 1;
+    constexpr NodeId extreme_id = (1u << 22) + 17u;
+    KovaMountOp c_root{.opcode = KOVA_MOUNT_CREATE_NODE, .node_id = root_id};
+    c_root.payload.create = {{kNoNode, kNoNode}, 0, uint8_t(PrimitiveKind::View), uint8_t(Role::Group), 0, 0, {}, {}};
+    arena.push(c_root);
+    KovaMountOp c_ext{.opcode = KOVA_MOUNT_CREATE_NODE, .node_id = extreme_id};
+    c_ext.payload.create = {{root_id, kNoNode}, 0, uint8_t(PrimitiveKind::Text), uint8_t(Role::Text), 0, 0, {}, {}};
+    arena.push(c_ext);
+    KovaMountOp set_sp{.opcode = KOVA_MOUNT_SET_TEXT_SPANS, .node_id = extreme_id};
+    set_sp.payload.text_spans = arena.copy_text_spans(runs);
+    arena.push(set_sp);
+    host.apply(arena.seal());
+    const auto* ext_node = host.node(extreme_id);
+    check(ext_node != nullptr && ext_node->text_spans.size() == 3);
+    check(host.last_frame().dirty_ops(DirtyTier::DIRTY_PAINT) == 1);
+}
+
 int main() {
+    test_plan_layers_flat_band_pruning();
+    test_text_spans_and_paged_node_table();
     test_composition_paint_order();
-    constexpr auto color = kovar::ui::rgba8_from_rrggbbaa(0x1258b980);
+    constexpr auto color = kova::ui::rgba8_from_rrggbbaa(0x1258b980);
     static_assert(color.r == 0x12 && color.g == 0x58 &&
                   color.b == 0xb9 && color.a == 0x80);
     test_role_and_primitive_mapping();
     test_utf8_to_utf16();
     test_dispatch_all_ops_and_owned_text();
     test_all_primitives_dpi_and_accessibility();
+    test_virtual_accessibility_snapshot();
+    test_reset_during_accessibility_projection();
     test_visual_hierarchy_and_removal();
     test_keyed_reorder_and_removal();
     test_spring_and_host_animation();
     test_empty_frames();
     test_accessory_window_policy();
     test_human_editing_guard();
+    test_custom_text_input();
     test_unbound_input_text_reconciliation();
     test_agent_binding_lifetime();
     test_settings_fixture();
 #ifdef _WIN32
+    test_native_pointer_down_up();
+    test_ole_transfer_data_object();
     test_webview_binding_can_replace_and_remove_itself_during_paint();
     test_accessory_recreation_com_lifetime();
     test_subtree_pixels();

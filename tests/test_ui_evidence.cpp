@@ -1,4 +1,4 @@
-#include "kovar/ui/evidence.hpp"
+#include "kova/ui/evidence.hpp"
 
 #include <array>
 #include <chrono>
@@ -41,7 +41,7 @@ public:
     TempDirectory() {
         const auto stamp = std::to_string(
             std::chrono::steady_clock::now().time_since_epoch().count());
-        root = fs::temp_directory_path() / ("kovar-evidence-" + stamp);
+        root = fs::temp_directory_path() / ("kova-evidence-" + stamp);
         check(fs::create_directories(root), "failed to create evidence fixture directory");
     }
     ~TempDirectory() {
@@ -52,7 +52,7 @@ public:
 };
 
 std::vector<std::byte> ppm(uint32_t width, uint32_t height,
-                           std::span<const kovar::ui::Srgb8> colors) {
+                           std::span<const kova::ui::Srgb8> colors) {
     std::string header = "P6\n" + std::to_string(width) + " " + std::to_string(height) + "\n255\n";
     std::vector<std::byte> bytes;
     for (const char value : header) bytes.push_back(static_cast<std::byte>(value));
@@ -65,8 +65,8 @@ std::vector<std::byte> ppm(uint32_t width, uint32_t height,
 }
 
 std::vector<std::byte> ppm(uint32_t width, uint32_t height,
-                           std::initializer_list<kovar::ui::Srgb8> colors) {
-    return ppm(width, height, std::span<const kovar::ui::Srgb8>(colors.begin(), colors.size()));
+                           std::initializer_list<kova::ui::Srgb8> colors) {
+    return ppm(width, height, std::span<const kova::ui::Srgb8>(colors.begin(), colors.size()));
 }
 
 std::span<const std::byte> span(const std::vector<std::byte>& bytes) {
@@ -103,28 +103,28 @@ int run_process(const fs::path& program, const std::vector<std::string>& args,
 }
 
 void test_ciede2000_reference_pairs() {
-    using kovar::ui::LabColor;
-    close_to(kovar::ui::ciede2000({50, 2.6772, -79.7751}, {50, 0, -82.7485}),
+    using kova::ui::LabColor;
+    close_to(kova::ui::ciede2000({50, 2.6772, -79.7751}, {50, 0, -82.7485}),
              2.0425, 0.0002, "Sharma pair 1");
-    close_to(kovar::ui::ciede2000({50, 3.1571, -77.2803}, {50, 0, -82.7485}),
+    close_to(kova::ui::ciede2000({50, 3.1571, -77.2803}, {50, 0, -82.7485}),
              2.8615, 0.0002, "Sharma pair 2");
-    close_to(kovar::ui::ciede2000({50, 2.8361, -74.0200}, {50, 0, -82.7485}),
+    close_to(kova::ui::ciede2000({50, 2.8361, -74.0200}, {50, 0, -82.7485}),
              3.4412, 0.0002, "Sharma pair 3");
-    close_to(kovar::ui::ciede2000({50, 0, 0}, {50, 0, 0}), 0, 1e-12, "identity");
-    const auto white = kovar::ui::srgb_to_lab({255, 255, 255});
+    close_to(kova::ui::ciede2000({50, 0, 0}, {50, 0, 0}), 0, 1e-12, "identity");
+    const auto white = kova::ui::srgb_to_lab({255, 255, 255});
     close_to(white.l, 100.0, 0.02, "white lightness");
     close_to(white.a, 0.0, 0.02, "white a");
     close_to(white.b, 0.0, 0.02, "white b");
     const LabColor neutral{50, 0, 0};
     const auto nan = std::numeric_limits<double>::quiet_NaN();
     const auto inf = std::numeric_limits<double>::infinity();
-    check(std::isnan(kovar::ui::ciede2000({nan, 0, 0}, neutral)));
-    check(std::isnan(kovar::ui::ciede2000(neutral, {50, inf, 0})));
-    check(std::isnan(kovar::ui::ciede2000({50, 0, -inf}, neutral)));
+    check(std::isnan(kova::ui::ciede2000({nan, 0, 0}, neutral)));
+    check(std::isnan(kova::ui::ciede2000(neutral, {50, inf, 0})));
+    check(std::isnan(kova::ui::ciede2000({50, 0, -inf}, neutral)));
 }
 
 void test_ppm_sample_ranges() {
-    using namespace kovar::ui;
+    using namespace kova::ui;
     const auto decode = [](std::string_view bytes) {
         return decode_ppm("pixel", "pixel.ppm", std::as_bytes(std::span(bytes)));
     };
@@ -147,7 +147,7 @@ void test_ppm_sample_ranges() {
 }
 
 void test_ppm_and_matrix() {
-    using namespace kovar::ui;
+    using namespace kova::ui;
     std::vector<Srgb8> colors(21, {32, 64, 96});
     auto shifted_colors = colors;
     shifted_colors.back() = {255, 255, 255};
@@ -169,7 +169,7 @@ void test_ppm_and_matrix() {
               matrix.cells.size() == 2 && matrix.cells[0].pass && !matrix.cells[1].pass &&
               !matrix.pass, "matrix pass state");
     const auto json = serialize_deltae00_matrix_json(matrix);
-    check(json.find("\"schema\":\"kovar.ui.evidence.deltae00.v1\"") != std::string::npos &&
+    check(json.find("\"schema\":\"kova.ui.evidence.deltae00.v1\"") != std::string::npos &&
               json.find("\"metric\":\"CIEDE2000\"") != std::string::npos &&
               json.find("\"max_delta_e00\":") != std::string::npos &&
               json.find("\"pass\":false") != std::string::npos, json);

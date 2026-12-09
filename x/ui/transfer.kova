@@ -1,0 +1,195 @@
+//! Clipboard and drag/drop data. Each item can offer several MIME representations.
+
+package x.ui
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+
+pub const MIME_HTML: String = "text/html"
+pub const MIME_TEXT: String = "text/plain"
+pub const MIME_TSV: String = "text/tab-separated-values"
+pub const MIME_PNG: String = "image/png"
+pub const MIME_WEBP: String = "image/webp"
+pub const MIME_JPEG: String = "image/jpeg"
+
+pub struct TransferFormat {
+    pub mime: String,
+    pub bytes: Bytes,
+}
+
+pub struct TransferItem {
+    pub formats: Vec[TransferFormat],
+}
+
+pub struct TransferData {
+    pub items: Vec[TransferItem],
+}
+
+pub enum DropPhase { Hover, Drop, Leave }
+
+pub struct DropEvent {
+    pub x: f32,
+    pub y: f32,
+    pub phase: DropPhase,
+    // Hover offers MIME names with empty buffers. Drop carries the full bytes.
+    pub items: TransferData,
+}
+
+pub enum TransferError { InvalidData, OutOfMemory, Host }
+
+const MAX_TRANSFER_BYTES: i64 = 67108864
+
+fn put_u32(out: Bytes, value: u32) -> Result[void, TransferError] {
+    let mut part = value
+    let mut index: i64 = 0
+    while index < 4 {
+        out.push_byte((part & 255) as u8) catch |_| { return Err(TransferError.OutOfMemory) }
+        part = part >> 8
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn take_u32(input: Bytes, start: i64) -> Option[i64] {
+    let mut value: i64 = 0
+    let mut index: i64 = 0
+    while index < 4 {
+        let byte = input.at(start + index) orelse { return None }
+        value = value | ((byte as i64) << (index * 8))
+        index += 1
+    }
+    return Some(value)
+}
+
+fn encode_into(data: TransferData, out: Bytes) -> Result[void, TransferError] {
+    let count = data.items.len()
+    if count <= 0 || count > 256 { return Err(TransferError.InvalidData) }
+    out.append_str("KVT1") catch |_| { return Err(TransferError.OutOfMemory) }
+    put_u32(out, count as u32)?
+    let mut item_index: i64 = 0
+    while item_index < count {
+        let formats = data.items.index_get(item_index).formats
+        let format_count = formats.len()
+        if format_count <= 0 || format_count > 64 { return Err(TransferError.InvalidData) }
+        put_u32(out, format_count as u32)?
+        let mut format_index: i64 = 0
+        while format_index < format_count {
+            let format = formats.index_get(format_index)
+            let mime_len = format.mime.len
+            let size = format.bytes.len()
+            if mime_len <= 0 || mime_len > 127 || size > MAX_TRANSFER_BYTES - out.len() - 8 - mime_len {
+                return Err(TransferError.InvalidData)
+            }
+            put_u32(out, mime_len as u32)?
+            put_u32(out, size as u32)?
+            out.append_str(format.mime) catch |_| { return Err(TransferError.OutOfMemory) }
+            out.append_bytes(format.bytes) catch |_| { return Err(TransferError.OutOfMemory) }
+            format_index += 1
+        }
+        item_index += 1
+    }
+    return Ok(void)
+}
+
+fn decode_transfer(input: Bytes) -> Result[TransferData, TransferError] {
+    // The native bridge validates the MIME names and provides a canonical envelope.
+    let count = take_u32(input, 4) orelse { return Err(TransferError.InvalidData) }
+    if count > 256 || input.len() > MAX_TRANSFER_BYTES { return Err(TransferError.InvalidData) }
+    let items = Vec[TransferItem].with_capacity(count)
+    let mut offset: i64 = 8
+    let mut item_index: i64 = 0
+    while item_index < count {
+        let format_count = take_u32(input, offset) orelse { return Err(TransferError.InvalidData) }
+        if format_count == 0 || format_count > 64 { return Err(TransferError.InvalidData) }
+        offset += 4
+        let formats = Vec[TransferFormat].with_capacity(format_count)
+        let mut format_index: i64 = 0
+        while format_index < format_count {
+            let mime_len = take_u32(input, offset) orelse { return Err(TransferError.InvalidData) }
+            let size = take_u32(input, offset + 4) orelse { return Err(TransferError.InvalidData) }
+            offset += 8
+            let mime_bytes = input.slice(offset, offset + mime_len) catch |_| { return Err(TransferError.InvalidData) }
+            let mime = mime_bytes.to_str() catch |_| {
+                mime_bytes.destroy()
+                return Err(TransferError.InvalidData)
+            }
+            mime_bytes.destroy()
+            offset += mime_len
+            let bytes = input.slice(offset, offset + size) catch |_| { return Err(TransferError.InvalidData) }
+            offset += size
+            formats.push(TransferFormat { mime: mime, bytes: bytes })
+            format_index += 1
+        }
+        items.push(TransferItem { formats: formats })
+        item_index += 1
+    }
+    if offset != input.len() { return Err(TransferError.InvalidData) }
+    return Ok(TransferData { items: items })
+}
+
+// Passed by the host as a borrowed C++ Transfer endpoint on the UI thread.
+@repr(c) pub struct Transfer {
+    endpoint: usize,
+}
+
+impl Transfer {
+    pub fn write_clipboard(self, data: TransferData) -> Result[ClipboardWrite, TransferError] {
+        let buffer = Bytes.create() catch |_| { return Err(TransferError.OutOfMemory) }
+        defer buffer.destroy()
+        encode_into(data, buffer)?
+        let ticket = unsafe { kova_transfer_write(self.endpoint, buffer.as_mut_ptr(), buffer.len() as usize) }
+        if ticket == 0 { return Err(TransferError.Host) }
+        return Ok(ClipboardWrite { ticket: ticket })
+    }
+
+    pub fn read_clipboard(self) -> Result[ClipboardRead, TransferError] {
+        let ticket = unsafe { kova_transfer_read(self.endpoint) }
+        if ticket == 0 { return Err(TransferError.Host) }
+        return Ok(ClipboardRead { ticket: ticket })
+    }
+}
+
+pub struct ClipboardWrite {
+    ticket: usize,
+}
+
+impl ClipboardWrite {
+    // True when complete, false while the browser is awaiting a clipboard write.
+    pub fn poll(self) -> Result[bool, TransferError] {
+        let status = unsafe { kova_transfer_poll(self.ticket) }
+        if status == -1 { return Ok(false) }
+        if status != 0 { return Err(TransferError.Host) }
+        return Ok(true)
+    }
+
+    pub fn destroy(self) -> void { unsafe { kova_transfer_destroy(self.ticket) } }
+}
+
+pub struct ClipboardRead {
+    ticket: usize,
+}
+
+impl ClipboardRead {
+    // A read may need to wait for another UI process. Poll from a later UI frame.
+    pub fn poll(self) -> Result[Option[TransferData], TransferError] {
+        let length = unsafe { kova_transfer_poll(self.ticket) }
+        if length == -1 { return Ok(None) }
+        if length < 0 || length > MAX_TRANSFER_BYTES { return Err(TransferError.Host) }
+        let buffer = Bytes.with_capacity(length) catch |_| { return Err(TransferError.OutOfMemory) }
+        defer buffer.destroy()
+        if unsafe { kova_transfer_copy(self.ticket, buffer.as_mut_ptr(), length as usize) } == 0 {
+            return Err(TransferError.Host)
+        }
+        buffer.set_len(length)
+        return Ok(Some(decode_transfer(buffer)?))
+    }
+
+    // Destroy the ticket once after all polls, even when a read is pending.
+    pub fn destroy(self) -> void { unsafe { kova_transfer_destroy(self.ticket) } }
+}
+
+extern "c" fn kova_transfer_write(endpoint: usize, data: *mut u8, size: usize) -> usize
+extern "c" fn kova_transfer_read(endpoint: usize) -> usize
+extern "c" fn kova_transfer_poll(ticket: usize) -> i64
+extern "c" fn kova_transfer_copy(ticket: usize, out: *mut u8, size: usize) -> i32
+extern "c" fn kova_transfer_destroy(ticket: usize) -> void

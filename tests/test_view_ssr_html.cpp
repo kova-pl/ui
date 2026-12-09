@@ -1,8 +1,9 @@
-#include "kovar/view_backend/html_emitter.hpp"
+#include "kova/ui/accessibility_role.hpp"
+#include "kova/view_backend/html_emitter.hpp"
 
-#include "kovar/common/sha256.hpp"
-#include "kovar/runtime/rt_types.h"
-#include "kovar/view_backend/kview_verifier.hpp"
+#include "kova/common/sha256.hpp"
+#include "kova/runtime/rt_types.h"
+#include "kova/view_backend/kview_verifier.hpp"
 
 #include <algorithm>
 #include <array>
@@ -66,7 +67,7 @@ void operator delete[](void* ptr, size_t, std::align_val_t) noexcept { free_alig
 
 namespace {
 
-using namespace kovar::view_backend;
+using namespace kova::view_backend;
 using namespace std::string_view_literals;
 using enum CodecId;
 using enum PropertyId;
@@ -130,15 +131,15 @@ void rx(ViewNode& target, PropertyId property, std::vector<ExprInstruction> expr
 template<class T>
 std::span<const std::byte> bytes(const T& value) { return std::as_bytes(std::span(&value, 1)); }
 
-kovar_str_t german_string(std::string_view value) {
-    kovar_str_t result{};
-    if (value.size() <= KOVAR_STR_INLINE_CAP) {
+kova_str_t german_string(std::string_view value) {
+    kova_str_t result{};
+    if (value.size() <= KOVA_STR_INLINE_CAP) {
         if (!value.empty()) std::memcpy(result.u.sso.buf, value.data(), value.size());
         result.u.sso.meta = static_cast<uint8_t>(value.size());
     } else {
         result.u.view.ptr = reinterpret_cast<const uint8_t*>(value.data());
         result.u.view.len = static_cast<uint32_t>(value.size());
-        result.u.view.meta = KOVAR_STR_TAG_STATIC;
+        result.u.view.meta = KOVA_STR_TAG_STATIC;
     }
     return result;
 }
@@ -157,6 +158,25 @@ std::string_view class_for(std::string_view css, std::string_view declaration) {
     check(token.starts_with(".k_") && token.ends_with('{') &&
           token.find_first_not_of("0123456789abcdef", 3) == 11, "expected eight-digit CSS class hash");
     return token.substr(1, 10);
+}
+
+void test_accessibility_metadata() {
+    using kova::ui::Role;
+    ViewHirUnit hir;
+    auto heading = node(1, PrimitiveKind::Text);
+    heading.props = {prop(AccessibilityRole, literal(EnumTag32, static_cast<uint8_t>(Role::Heading))),
+                     prop(HeadingLevel, literal(U32, 6)),
+                     prop(RoleDescription, literal("Section \"title\"")),
+                     prop(Text, literal("Introduction"))};
+    auto canvas = node(2, PrimitiveKind::Canvas);
+    canvas.props = {prop(VirtualAccessibility, literal(Bool, 1))};
+    hir.templates = {{0, {heading, canvas}}};
+    const auto html = render(compile_view_hir_to_ssr(hir));
+    check(html.find("role=\"heading\" aria-level=\"6\" aria-roledescription=\"Section &quot;title&quot;\"") !=
+          html.npos);
+    check(html.find("data-kova-node=\"2\" data-kova-virtual-accessibility") != html.npos);
+    hir.templates.front().nodes.front().props[1].value.bits = 7;
+    rejects([&] { (void)compile_view_hir_to_ssr(hir); });
 }
 
 void test_static_css_and_ssg() {
@@ -230,7 +250,7 @@ void test_static_css_and_ssg() {
     const auto ssg = render_ssg(compiled);
     check(ssg.has_value());
     const auto& [html, css, filename] = *ssg;
-    check(filename == "view-" + kovar::common::sha256_hex(css) + ".css");
+    check(filename == "view-" + kova::common::sha256_hex(css) + ".css");
     check(filename != baseline.css_filename());
     check(html.starts_with("<style>" + css + "</style>"));
     check(html == render(compiled));
@@ -414,7 +434,7 @@ void test_scalar_codecs_and_output() {
 void test_expression_contracts_and_ssg() {
     struct State {
         uint64_t handle = 71;
-        kovar_str_t prefix = german_string("<prefix> ");
+        kova_str_t prefix = german_string("<prefix> ");
     };
     const State state;
     ViewHirUnit hir;
@@ -448,7 +468,7 @@ void test_expression_contracts_and_ssg() {
             return true;
         }
     };
-    check(render(compiled, source) == "<span data-kovar-node=\"12\"><!--k:12-->&lt;prefix&gt; 20<!--/k:12--></span>");
+    check(render(compiled, source) == "<span data-kova-node=\"12\"><!--k:12-->&lt;prefix&gt; 20<!--/k:12--></span>");
     check(calls == 2, "signal and thunk should each run once");
     std::array<char, 1> tiny_scratch;
     std::array<char, 256> out_bytes;
@@ -569,10 +589,27 @@ void test_reactive_css() {
     check(html.find("opacity:0.5;") != html.npos);
 }
 
+void test_cursor_css() {
+    ViewHirUnit hir;
+    hir.field_imports = {{8, 1, EnumTag32, 4, 0, 4}};
+    hir.callback_imports = {{1, 2, CallbackRole::EventInput}};
+    auto panel = node(11);
+    panel.event_bindings = {{static_cast<uint32_t>(BuiltinEventId::Drop), 0}};
+    rx(panel, Cursor, {field(0)});
+    hir.templates = {{0, {panel}}};
+    const auto compiled = compile_view_hir_to_ssr(hir);
+    const std::array expected{"auto", "default", "text", "pointer", "crosshair", "ew-resize",
+                              "ns-resize", "grab", "grabbing", "not-allowed"};
+    for (uint32_t tag = 0; tag < expected.size(); ++tag) {
+        const auto html = render(compiled, {.state = bytes(tag)});
+        check(html.find(std::string("cursor:") + expected[tag] + ";") != html.npos);
+    }
+}
+
 void test_resumability(bool emit_fixture = false) {
     struct Item {
-        kovar_str_t key;
-        kovar_str_t label;
+        kova_str_t key;
+        kova_str_t label;
     };
     struct State {
         bool show = true;
@@ -639,14 +676,14 @@ void test_resumability(bool emit_fixture = false) {
         check(occurrences(html, "<!--k:" + std::string(id) + "-->") == expected);
         check(occurrences(html, "<!--/k:" + std::string(id) + "-->") == expected);
     }
-    const auto first_key = "<!--kovar-row:69643a34322d2d213e-->"sv;
-    const auto other_key = "<!--kovar-row:69643a3939-->"sv;
-    const auto record = "data-kovar-node=\"84321\" data-kovar-on-click=\"31:4294967296:%22%3c%3e%26%27%3a--%21%3e\""sv;
+    const auto first_key = "<!--kova-row:69643a34322d2d213e-->"sv;
+    const auto other_key = "<!--kova-row:69643a3939-->"sv;
+    const auto record = "data-kova-node=\"84321\" data-kova-on-click=\"31:4294967296:%22%3c%3e%26%27%3a--%21%3e\""sv;
     check(html.find(first_key) < html.find(other_key));
     check(html.find(record) != html.npos);
-    check(html.find("data-kovar-on-input=\"32:4294967297:static%3a%20caf%c3%a9\"") != html.npos);
-    check(html.find("data-kovar-msg") == html.npos);
-    check(occurrences(html, " data-kovar-agent") == 1 && html.starts_with("<div data-kovar-agent "));
+    check(html.find("data-kova-on-input=\"32:4294967297:static%3a%20caf%c3%a9\"") != html.npos);
+    check(html.find("data-kova-msg") == html.npos);
+    check(occurrences(html, " data-kova-agent") == 1 && html.starts_with("<div data-kova-agent "));
     check(html.find("<script") == html.npos && html.find("<link") == html.npos &&
           html.find(".wasm") == html.npos, "SSR must request zero blocking JS/WASM bytes");
     check(html.find("<!--k:74003--><em>linked child</em><!--/k:74003-->") != html.npos);
@@ -663,7 +700,7 @@ void test_resumability(bool emit_fixture = false) {
     state.count = 3;
     out.reset();
     check(render_ssr_stream(compiled, rows, out) == SsrRenderResult::InvalidData, "missing row field");
-    check(occurrences(out.written(), "<!--/kovar-row-->") == 2);
+    check(occurrences(out.written(), "<!--/kova-row-->") == 2);
     state.count = 2;
     SsrBuffer rejecting([](void*, std::string_view chunk) noexcept {
         return chunk != "-->"sv;
@@ -695,9 +732,9 @@ void test_agent_marker_ssg() {
     const auto plain = render_ssg(compile_view_hir_to_ssr(hir));
     const auto marked = render_ssg(compile_view_hir_to_ssr(hir, {.enable_agent = true}));
     check(plain && marked);
-    check(plain->html.find("data-kovar-agent") == plain->html.npos);
-    check(occurrences(marked->html, " data-kovar-agent") == 2);
-    check(marked->html.find("<input data-kovar-agent") == marked->html.npos);
+    check(plain->html.find("data-kova-agent") == plain->html.npos);
+    check(occurrences(marked->html, " data-kova-agent") == 2);
+    check(marked->html.find("<input data-kova-agent") == marked->html.npos);
     check(marked->html.find("<script") == marked->html.npos &&
           marked->html.find("<link") == marked->html.npos &&
           marked->html.find(".wasm") == marked->html.npos);
@@ -743,11 +780,11 @@ void test_streaming_budget() {
         check(do_render(compiled) == SsrRenderResult::Ok, "expected 1,000-row render to fit in the arena");
         check(allocation_count == 0, "SSR allocated on the heap");
         check(occurrences(out.written(), "<!--k:99-->") == count);
-        check(occurrences(out.written(), "<!--/kovar-row-->") == (keys ? count : 0));
+        check(occurrences(out.written(), "<!--/kova-row-->") == (keys ? count : 0));
         check(out.written().find("<!--k:99-->70999<!--/k:99-->") != out.written().npos);
         std::cout << "1,000 " << (keys ? "keyed" : "unkeyed") << " dynamic nodes, " << out.size()
                   << " bytes, " << allocation_count << " heap allocations";
-#ifdef KOVAR_SSR_BENCHMARK
+#ifdef KOVA_SSR_BENCHMARK
         using Clock = std::chrono::steady_clock;
         for (size_t i = 0; i < 128; ++i) check(do_render(compiled) == SsrRenderResult::Ok);
         std::array<double, 301> samples{};
@@ -763,7 +800,7 @@ void test_streaming_budget() {
         std::cout << ", single-thread median " << std::fixed << std::setprecision(3) << median << " µs";
 #endif
         std::cout << '\n';
-#ifdef KOVAR_SSR_BENCHMARK
+#ifdef KOVA_SSR_BENCHMARK
         check(median <= 50.0, "SSR latency budget exceeded");
 #endif
     };
@@ -774,7 +811,7 @@ void test_streaming_budget() {
     check(do_render(keyed) == SsrRenderResult::InvalidData, "duplicate integer key zero");
     list.rows[1] = 1;
     check(do_render(keyed) == SsrRenderResult::Ok);
-    check(out.written().find("<!--kovar-row:30-->") != out.written().npos);
+    check(out.written().find("<!--kova-row:30-->") != out.written().npos);
 }
 
 } // namespace
@@ -784,6 +821,7 @@ int main(int argc, char** argv) {
         test_resumability(true);
         return 0;
     }
+    test_accessibility_metadata();
     test_static_css_and_ssg();
     test_atomic_class_collision();
     test_xss();
@@ -792,6 +830,7 @@ int main(int argc, char** argv) {
     test_checked_arithmetic_parity();
     test_css_string_safety();
     test_reactive_css();
+    test_cursor_css();
     test_resumability();
     test_agent_marker_ssg();
     test_streaming_budget();

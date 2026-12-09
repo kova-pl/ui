@@ -14,7 +14,7 @@ import sys
 
 def find_build_bench(build_dir: Path) -> Path | None:
     for directory in (build_dir / "benchmarks", build_dir):
-        for name in ("kovar_ui_b9_bench", "kovar_ui_b9_bench.exe"):
+        for name in ("kova_ui_b9_bench", "kova_ui_b9_bench.exe"):
             candidate = directory / name
             if candidate.is_file():
                 return candidate
@@ -25,10 +25,10 @@ def discover_bench() -> Path | None:
     build_dir = os.environ.get("BUILD_DIR")
     if build_dir:
         return find_build_bench(Path(build_dir))
-    configured = os.environ.get("KOVAR_UI_BENCH")
+    configured = os.environ.get("KOVA_UI_BENCH")
     if configured:
         return Path(configured)
-    executable = shutil.which("kovar_ui_b9_bench")
+    executable = shutil.which("kova_ui_b9_bench")
     if executable:
         return Path(executable)
     return find_build_bench(Path(__file__).resolve().parents[1] / "build")
@@ -42,7 +42,7 @@ def format_metric(value: float, unit: str) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bin", "--bench", type=Path, help="Path to kovar_ui_b9_bench")
+    parser.add_argument("--bin", "--bench", type=Path, help="Path to kova_ui_b9_bench")
     parser.add_argument("--iterations", type=int, default=301, help="Measured SSR renders")
     parser.add_argument("--warmup", type=int, default=64, help="Warmup SSR renders")
     parser.add_argument("--refresh-iterations", type=int, default=21,
@@ -58,7 +58,7 @@ def main() -> int:
 
     bench = args.bin or discover_bench()
     if not bench or not bench.is_file():
-        parser.error("cannot find kovar_ui_b9_bench; pass --bin or set BUILD_DIR")
+        parser.error("cannot find kova_ui_b9_bench; pass --bin or set BUILD_DIR")
 
     command = [str(bench.resolve()), "--json"]
     if args.smoke:

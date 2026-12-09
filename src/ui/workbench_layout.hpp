@@ -1,13 +1,13 @@
 #pragma once
 
-#include "kovar/ui/workbench.hpp"
+#include "kova/ui/workbench.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 
-namespace kovar::ui::workbench {
+namespace kova::ui::workbench {
 
 inline void validate_viewport(Viewport viewport) {
     if (!std::isfinite(viewport.w) || !std::isfinite(viewport.h) || viewport.w < 0 || viewport.h < 0)
@@ -119,7 +119,7 @@ inline void unmount(SimWindow& window, NodeId node) {
 }
 
 inline void patch(SimWindow& window, NodeId node, Style style) {
-    if (window.layout().node(node).style != style) window.set_style(node, style);
+    if (!window.layout().node_style_equals(node, style)) window.set_style(node, std::move(style));
 }
 
-} // namespace kovar::ui::workbench
+} // namespace kova::ui::workbench

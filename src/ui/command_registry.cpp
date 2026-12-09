@@ -1,6 +1,6 @@
-#include "kovar/ui/command_registry.hpp"
+#include "kova/ui/command_registry.hpp"
 
-#include "kovar/ui/agent_bridge.hpp"
+#include "kova/ui/agent_bridge.hpp"
 
 #include <unicode/unistr.h>
 
@@ -8,7 +8,7 @@
 #include <ranges>
 #include <stdexcept>
 
-namespace kovar::ui {
+namespace kova::ui {
 namespace {
 
 icu::UnicodeString folded(std::string_view text) {
@@ -143,4 +143,4 @@ bool CommandRegistry::invoke(CommandRegistration registration, const ChangeMeta&
     return found && read(*found) && found->command->invoke(change);
 }
 
-} // namespace kovar::ui
+} // namespace kova::ui

@@ -9,17 +9,17 @@ from tempfile import TemporaryDirectory
 
 COMPILER = Path(sys.argv[1]).resolve()
 MIGRATION = (Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else
-             COMPILER.with_name("kovar_stage1_state_snap_migration" + COMPILER.suffix))
+             COMPILER.with_name("kova_stage1_state_snap_migration" + COMPILER.suffix))
 UI_TOOL = (Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else
-           COMPILER.with_name("kovar-ui" + COMPILER.suffix))
+           COMPILER.with_name("kova-ui" + COMPILER.suffix))
 FIXTURES = Path(__file__).resolve().with_name("stage1_conformance")
 LIB_SUFFIX = {"darwin": ".dylib", "win32": ".dll"}.get(sys.platform, ".so")
 
 
-def kovar(*args, expected=0):
+def kova(*args, expected=0):
     if args[0] == "ui":
         command = [UI_TOOL, *args[1:]]
-        env = {**os.environ, "KOVAR_BIN": str(COMPILER)}
+        env = {**os.environ, "KOVA_BIN": str(COMPILER)}
     else:
         command = [COMPILER, *args]
         env = None
@@ -29,7 +29,7 @@ def kovar(*args, expected=0):
 
 
 def emit(source, path):
-    kovar("ui", "check", source, f"--emit-view-hir={path}")
+    kova("ui", "check", source, f"--emit-view-hir={path}")
     document, = map(json.loads, path.read_text(encoding="utf-8").splitlines())
     assert 0 < document["state_layout_fingerprint"] < 2**64
     return document
@@ -45,11 +45,11 @@ def check_migration(temp):
     old_view, new_view, same_view = (temp / f"{name}.jsonl" for name in ("old", "new", "same"))
     old_lib, new_lib = (temp / f"{name}{LIB_SUFFIX}" for name in ("old", "new"))
     for source, library in ((old_source, old_lib), (new_source, new_lib)):
-        kovar("ui", "build", source, "--shared", "-o", library)
+        kova("ui", "build", source, "--shared", "-o", library)
     old = emit(old_source, old_view)
     new = emit(new_source, new_view)
     same = emit(old_source, same_view)
-    assert old["schema"] == new["schema"] == "kovar.view_hir.v1"
+    assert old["schema"] == new["schema"] == "kova.view_hir.v1"
     assert old == same
     assert old["state_layout_fingerprint"] != new["state_layout_fingerprint"]
 
@@ -70,10 +70,10 @@ def check_nested(temp):
     source = FIXTURES / "ui_state_snap_nested.kova"
     view_path = temp / "state-only.jsonl"
     catalog = emit(source, view_path)
-    assert catalog["schema"] == "kovar.ui_state_schemas.v1"
+    assert catalog["schema"] == "kova.ui_state_schemas.v1"
     assert catalog["target_abi_id"] in (65540, 65544)
     catalog_path = temp / "state-catalog.jsonl"
-    kovar("ui", "check", source, f"--emit-state-schemas={catalog_path}")
+    kova("ui", "check", source, f"--emit-state-schemas={catalog_path}")
     assert catalog_path.read_bytes() == view_path.read_bytes()
     root, child = catalog["ui_state_schemas"]
     left, right, mode = root["fields"]
@@ -126,7 +126,7 @@ import x.ui
 }
 ''', encoding="utf-8")
     output = temp / "string-defaults.jsonl"
-    kovar("ui", "check", source, f"--emit-state-schemas={output}")
+    kova("ui", "check", source, f"--emit-state-schemas={output}")
     inner, outer = json.loads(output.read_bytes())["ui_state_schemas"]
     expected = "雪\0\t\r\n\"\\".encode()
     assert bytes(inner["fields"][0]["default_value"]) == expected
@@ -134,15 +134,15 @@ import x.ui
 
 
 def check_annotation():
-    document = json.loads(kovar("ui", "check", FIXTURES / "ui_state_snap_target_neg.kova",
+    document = json.loads(kova("ui", "check", FIXTURES / "ui_state_snap_target_neg.kova",
                                "--format=json", expected=1))
     assert {d["code"] for d in document["diagnostics"]} == {"E0801"}
-    document = json.loads(kovar("check", FIXTURES / "core_i5_pos_view_local.kova", "--emit-sema-json"))
+    document = json.loads(kova("check", FIXTURES / "core_i5_pos_view_local.kova", "--emit-sema-json"))
     assert "ui_state_schemas" not in document and "state_layout_fingerprint" not in document
 
 
 # Generated source files resolve the standalone x.ui package from an ancestor.
-with TemporaryDirectory(prefix=".kovar-state-snap-", dir=FIXTURES.parent) as work:
+with TemporaryDirectory(prefix=".kova-state-snap-", dir=FIXTURES.parent) as work:
     temp = Path(work)
     check_migration(temp)
     check_nested(temp)

@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace kovar::conformance {
+namespace kova::conformance {
 
 struct EvidenceRecord {
     std::string input_digest;
@@ -87,4 +87,4 @@ struct EvidenceValidation {
     const std::map<std::string, std::string, std::less<>>& build_digests,
     std::span<const std::string> required_hosts);
 
-} // namespace kovar::conformance
+} // namespace kova::conformance

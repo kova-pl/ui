@@ -1,4 +1,4 @@
-#include "kovar_client.hpp"
+#include "kova_client.hpp"
 
 #include <filesystem>
 #include <initializer_list>
@@ -7,9 +7,9 @@
 
 namespace {
 
-// Measure the clock in the Kovar program so compilation and startup stay outside
+// Measure the clock in the Kova program so compilation and startup stay outside
 // the non-blocking sanity bound. Both imports resolve to this checkout's sources.
-constexpr std::string_view program = R"KOVAR(
+constexpr std::string_view program = R"KOVA(
 import std.collections.{Vec}
 import std.sync.{Completion}
 import std.task.{TaskMgr}
@@ -254,9 +254,9 @@ fn main() {
     test_system_clock()
     test_controller()
 }
-)KOVAR";
+)KOVA";
 
-constexpr std::string_view invalid_validator = R"KOVAR(
+constexpr std::string_view invalid_validator = R"KOVA(
 import x.ui.controller
 
 fn impure(value: i64, change: ChangeMeta) -> Result[void, String] {
@@ -267,7 +267,7 @@ fn impure(value: i64, change: ChangeMeta) -> Result[void, String] {
 fn main() {
     let _ = Controller[i64].create(0, Some(impure), None)
 }
-)KOVAR";
+)KOVA";
 
 bool require_fragments(std::string_view source, std::string_view name,
                        std::initializer_list<std::string_view> fragments) {
@@ -281,7 +281,7 @@ bool require_fragments(std::string_view source, std::string_view name,
 }
 
 bool validate_source_contracts(const std::filesystem::path& root) {
-    using kovar::ui_tool::read_file;
+    using kova::ui_tool::read_file;
     const auto ui = root / "x" / "ui";
     const auto clock = read_file(ui / "clock.kova");
     const auto controller = read_file(ui / "controller.kova");
@@ -324,9 +324,9 @@ bool validate_source_contracts(const std::filesystem::path& root) {
 
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
-    using kovar::ui_tool::run_process;
-    using kovar::ui_tool::ScratchDirectory;
-    using kovar::ui_tool::write_file;
+    using kova::ui_tool::run_process;
+    using kova::ui_tool::ScratchDirectory;
+    using kova::ui_tool::write_file;
 
     if (argc < 2 || argc > 3) return 1;
     const fs::path source_root = argv[1];
@@ -334,12 +334,12 @@ int main(int argc, char** argv) {
 
     const fs::path compiler = argc == 3 ? argv[2] : fs::path{};
     if (compiler.empty() || compiler.string().ends_with("-NOTFOUND")) {
-        std::cout << "Kovar source contract checks passed; set KOVAR_UI_KOVAR_BIN "
+        std::cout << "Kova source contract checks passed; set KOVA_UI_KOVA_BIN "
                      "to run the clock/controller behavior checks.\n";
         return 0;
     }
     if (!fs::is_regular_file(compiler)) {
-        std::cerr << "The configured Kovar compiler does not exist: " << compiler << '\n';
+        std::cerr << "The configured Kova compiler does not exist: " << compiler << '\n';
         return 1;
     }
 

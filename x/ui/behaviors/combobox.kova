@@ -1,0 +1,283 @@
+//! Headless combobox query filtering, roving highlight, two-step Escape and IME guard.
+
+package x.ui.behaviors.combobox
+
+import std.collections.{Vec}
+import std.text.{contains, starts_with, to_lower, trim_ascii}
+import x.ui.{ListItems}
+import x.ui.controller.{ChangeMeta, ChangeReason, Controller}
+import x.ui.behaviors.focus.{DualFocusChannel, FocusKey, FocusMove, RovingFocus}
+
+pub enum ComboboxEscapeStep {
+    ClosedPopup,
+    RestoredQuery,
+    ClearedQuery,
+    NoChange,
+}
+
+pub struct ComboboxMatch {
+    pub source_index: i64,
+    pub prefix_hit: bool = false,
+}
+
+struct ComboboxState {
+    query: String = "",
+    committed_query: String = "",
+    open: bool = false,
+    highlighted: i64 = -1,
+}
+
+fn default_fold(text: String) -> String {
+    return to_lower(trim_ascii(text))
+}
+
+fn blocked_by_composition(change: ChangeMeta, focus: DualFocusChannel) -> bool {
+    if !focus.human().composing { return false }
+    return match change.source {
+        .Agent(_) | .Programmatic => true,
+        _ => false,
+    }
+}
+
+pub struct ComboboxEngine[T, K] {
+    pub source: ListItems[T],
+    pub key: fn(T) -> K,
+    pub label: fn(T) -> String,
+    pub enabled: fn(T) -> bool,
+    pub focus: RovingFocus = RovingFocus {},
+    pub fold: Option[fn(String) -> String] = None,
+    state: Vec[ComboboxState],
+    matches: Vec[ComboboxMatch],
+}
+
+impl[T, K] ComboboxEngine[T, K] {
+    pub fn create(
+        source: ListItems[T],
+        key: fn(T) -> K,
+        label: fn(T) -> String,
+        enabled: fn(T) -> bool,
+    ) -> ComboboxEngine[T, K] {
+        let state = Vec[ComboboxState].with_capacity(1)
+        state.push(ComboboxState {})
+        let engine = ComboboxEngine[T, K] {
+            source: source,
+            key: key,
+            label: label,
+            enabled: enabled,
+            state: state,
+            matches: Vec[ComboboxMatch].create(),
+        }
+        engine.rebuild_matches("")
+        return engine
+    }
+
+    fn folded(self, text: String) -> String {
+        let fold = self.fold orelse default_fold
+        return fold(text)
+    }
+
+    fn first_enabled_match(self) -> i64 {
+        let at = self.source.at
+        let enabled = self.enabled
+        let mut idx = 0
+        while idx < self.matches.len() {
+            let source_idx = self.matches.index_get(idx).source_index
+            if enabled(at(source_idx)) { return idx }
+            idx += 1
+        }
+        return -1
+    }
+
+    fn rebuild_matches(self, raw_query: String) -> void {
+        self.matches.clear()
+        let needle = self.folded(raw_query)
+        let at = self.source.at
+        let label_fn = self.label
+        let total = self.source.len
+        if needle.len == 0 {
+            let mut i = 0
+            while i < total {
+                self.matches.push(ComboboxMatch { source_index: i, prefix_hit: true })
+                i += 1
+            }
+            return
+        }
+        // Rank prefix matches ahead of interior substring matches while
+        // keeping source order deterministic within each bucket.
+        let mut i = 0
+        while i < total {
+            let candidate = self.folded(label_fn(at(i)))
+            if starts_with(candidate, needle) {
+                self.matches.push(ComboboxMatch { source_index: i, prefix_hit: true })
+            }
+            i += 1
+        }
+        let mut j = 0
+        while j < total {
+            let candidate = self.folded(label_fn(at(j)))
+            if !starts_with(candidate, needle) && contains(candidate, needle) {
+                self.matches.push(ComboboxMatch { source_index: j, prefix_hit: false })
+            }
+            j += 1
+        }
+    }
+
+    pub fn query(self) -> String { return self.state.index_get(0).query }
+
+    pub fn committed_query(self) -> String { return self.state.index_get(0).committed_query }
+
+    pub fn is_open(self) -> bool { return self.state.index_get(0).open }
+
+    pub fn highlighted_match(self) -> i64 { return self.state.index_get(0).highlighted }
+
+    pub fn highlighted_source_index(self) -> Option[i64] {
+        let current = self.state.index_get(0).highlighted
+        if current < 0 || current >= self.matches.len() { return None }
+        return Some(self.matches.index_get(current).source_index)
+    }
+
+    pub fn match_count(self) -> i64 { return self.matches.len() }
+
+    pub fn match_at(self, match_index: i64) -> Option[ComboboxMatch] {
+        if match_index < 0 || match_index >= self.matches.len() { return None }
+        return Some(self.matches.index_get(match_index))
+    }
+
+    pub fn set_query(self, next_query: String, change: ChangeMeta, focus: DualFocusChannel) -> bool {
+        if !change.committed || blocked_by_composition(change, focus) { return false }
+        self.rebuild_matches(next_query)
+        let mut current = self.state.index_get(0)
+        current.query = next_query
+        current.open = true
+        current.highlighted = self.first_enabled_match()
+        let _ = self.state.set(0, current)
+        return true
+    }
+
+    pub fn open_popup(self, change: ChangeMeta) -> bool {
+        if !change.committed { return false }
+        let mut current = self.state.index_get(0)
+        if current.open { return false }
+        self.rebuild_matches(current.query)
+        current.open = true
+        current.highlighted = self.first_enabled_match()
+        let _ = self.state.set(0, current)
+        return true
+    }
+
+    pub fn close_popup(self, change: ChangeMeta, focus: DualFocusChannel) -> bool {
+        if !change.committed { return false }
+        if let .EscapeKey = change.reason {
+            if focus.human().composing { return false }
+        }
+        let mut current = self.state.index_get(0)
+        if !current.open { return false }
+        current.open = false
+        current.highlighted = -1
+        let _ = self.state.set(0, current)
+        return true
+    }
+
+    pub fn navigate(self, key: FocusKey) -> Option[FocusMove] {
+        let mut current = self.state.index_get(0)
+        if !current.open {
+            match key {
+                .Activate => { return None },
+                _ => {
+                    self.rebuild_matches(current.query)
+                    current.open = true
+                },
+            }
+        }
+        let at = self.source.at
+        let enabled = self.enabled
+        let move_opt = self.focus.navigate(
+            key,
+            current.highlighted,
+            self.matches.len(),
+            |idx: i64| enabled(at(self.matches.index_get(idx).source_index)),
+        )
+        let next_move = move_opt orelse {
+            let _ = self.state.set(0, current)
+            return None
+        }
+        current.highlighted = next_move.index
+        let _ = self.state.set(0, current)
+        return Some(next_move)
+    }
+
+    // First Escape closes the popup while keeping the draft text; second
+    // Escape reverts an uncommitted edit back to the last committed label (or
+    // clears the input when no prior selection was committed).
+    pub fn on_escape(self, focus: DualFocusChannel) -> ComboboxEscapeStep {
+        if focus.human().composing { return ComboboxEscapeStep.NoChange }
+        let mut current = self.state.index_get(0)
+        if current.open {
+            current.open = false
+            current.highlighted = -1
+            let _ = self.state.set(0, current)
+            return ComboboxEscapeStep.ClosedPopup
+        }
+        if current.query != current.committed_query && current.committed_query.len > 0 {
+            current.query = current.committed_query
+            self.rebuild_matches(current.query)
+            let _ = self.state.set(0, current)
+            return ComboboxEscapeStep.RestoredQuery
+        }
+        if current.query.len > 0 {
+            current.query = ""
+            current.committed_query = ""
+            self.rebuild_matches("")
+            let _ = self.state.set(0, current)
+            return ComboboxEscapeStep.ClearedQuery
+        }
+        return ComboboxEscapeStep.NoChange
+    }
+
+    pub fn commit_match(
+        self,
+        match_index: i64,
+        controller: Controller[K],
+        change: ChangeMeta,
+        focus: DualFocusChannel,
+    ) -> Result[K, String] {
+        if !change.committed { return Err("uncommitted") }
+        if blocked_by_composition(change, focus) { return Err("composing") }
+        if match_index < 0 || match_index >= self.matches.len() { return Err("invalid option") }
+        let source_index = self.matches.index_get(match_index).source_index
+        let at = self.source.at
+        let enabled = self.enabled
+        let key_fn = self.key
+        let label_fn = self.label
+        let item = at(source_index)
+        if !enabled(item) { return Err("disabled option") }
+        let chosen_key = key_fn(item)
+        controller.apply_change(chosen_key, change) catch |message| { return Err(message) }
+        let chosen_label = label_fn(item)
+        self.rebuild_matches(chosen_label)
+        let mut current = self.state.index_get(0)
+        current.query = chosen_label
+        current.committed_query = chosen_label
+        current.open = false
+        current.highlighted = -1
+        let _ = self.state.set(0, current)
+        return Ok(chosen_key)
+    }
+
+    pub fn commit_highlighted(
+        self,
+        controller: Controller[K],
+        change: ChangeMeta,
+        focus: DualFocusChannel,
+    ) -> Result[K, String] {
+        let highlighted = self.state.index_get(0).highlighted
+        return self.commit_match(highlighted, controller, change, focus)
+    }
+
+    pub fn destroy(self) -> void {
+        let matches = self.matches
+        let state = self.state
+        matches.destroy()
+        state.destroy()
+    }
+}

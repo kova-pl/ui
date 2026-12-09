@@ -14,8 +14,8 @@
 namespace {
 
 namespace fs = std::filesystem;
-using kovar::ui_tool::publish_web_artifacts;
-using kovar::ui_tool::WebPublishArtifact;
+using kova::ui_tool::publish_web_artifacts;
+using kova::ui_tool::WebPublishArtifact;
 
 void require(bool condition, std::string_view message) {
     if (!condition) throw std::runtime_error(std::string(message));
@@ -39,7 +39,7 @@ struct Fixture {
         std::random_device random;
         for (int attempt = 0; attempt < 32; ++attempt) {
             root = fs::temp_directory_path() /
-                   ("kovar-ui-web-publish-" + std::to_string(random()) + "-" + std::to_string(random()));
+                   ("kova-ui-web-publish-" + std::to_string(random()) + "-" + std::to_string(random()));
             if (fs::create_directory(root)) break;
         }
         if (root.empty() || !fs::is_directory(root))

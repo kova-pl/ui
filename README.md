@@ -1,145 +1,22 @@
-# kovar-ui
+<p><a href="https://github.com/kova-pl/kova"><img src="https://raw.githubusercontent.com/kova-pl/kova/main/assets/brand/kova-logo.svg" alt="Kova" width="44" /></a></p>
 
-Kovar UI packages, the ViewHIR and KView runtime, server-side rendering, the
-preview daemon, the headless simulator, and native host adapters. Extracted
-from compiler revision `21852bb5f1746ae09c84fc0cb3be3fb13442ac6c`.
+# kova-pl/ui
 
-## Build and test
+> **Experimental:** Kova and its ecosystem packages are under active early development. APIs, syntax, tooling, and binary formats may change without notice and are not yet recommended for production use.
 
-Use CMake 3.20 or newer and a C11/C++20 toolchain. macOS also builds the
-Objective-C++ host with the system Cocoa frameworks.
+Experimental user-interface framework and rendering runtime for the Kova programming language. This repository contains Kova UI packages, the ViewHIR and KView runtime, a deterministic headless simulator, native platform host adapters, and standalone contract test fixtures (including the Python text-editing reference model).
 
-```sh
-cmake -S . -B build
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
-./build/kovar-ui --help
-```
+## License
 
-The native build uses ICU, PangoCairo, and libwebp. Install the development
-packages for PangoCairo and libwebp so pkg-config can find them. Set
-`-DKOVAR_UI_ENABLE_GTK4=ON` to also link GTK 4. CTest includes the web
-resume suite when Node.js is available.
+Unless explicitly stated otherwise, original code in this repository is dual-licensed under either of:
 
-Native builds link a KView runtime archive for the requested target. The
-installed CLI looks for `lib/<target>/libkovar_kview_rt.a` under its installation
-prefix. To add a cross-target runtime, configure CMake with the matching
-toolchain, build the `kovar_kview_rt` target, and install the `KViewRuntime`
-component into the same prefix. Set `-DKOVAR_UI_RUNTIME_TARGET=<triple>` when the
-toolchain needs an explicit archive target label.
+- [Apache License, Version 2.0](./LICENSE-APACHE)
+- [MIT License](./LICENSE-MIT)
 
-## Test with the Kovar compiler
+at your option (`Apache-2.0 OR MIT`). See [LICENSE](./LICENSE) for details.
 
-Use the Kovar 0.3.0 Stage-1 toolchain, including its standard library and
-runtime archives. CMake takes the compiler path
-from `-DKOVAR_UI_KOVAR_BIN=/path/to/kovar`, `KOVAR_BIN`, or `PATH`, in that order.
-An empty `-DKOVAR_UI_KOVAR_BIN=` disables the compiler-driven tests. Those tests
-also require Python 3.
+Third-party components and data files retain their original licenses; see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
 
-```sh
-KOVAR_BIN=/path/to/kovar ./scripts/test.sh
-```
+### Brand & Artwork Copyright
 
-The script builds in a temporary directory, runs CTest, and checks the CLI.
-At runtime, `KOVAR_BIN` overrides the compiler used by `kovar-ui`.
-
-Kovar programs can import `x.ui.canvas` and link the native `kovar_canvas`
-library. For example, run the Canvas 2D fixture on macOS with:
-
-```sh
-kovar run tests/fixtures/ui_canvas.kova \
-  --link-lib="$PWD/build/libkovar_canvas.dylib" \
-  --link-lib="-Wl,-rpath,$PWD/build"
-```
-
-On Linux, use `libkovar_canvas.so` and `--link-lib="--rpath=$PWD/build"`.
-
-## Workbench frame budgets
-
-The workbench engines are available through the `kovar_ui_workbench` CMake
-target and `kovar/ui/workbench.hpp`. Kovar view builders live in
-`x.ui.workbench` subpackages. Their table, editor and diff lists start with
-at most 64 rows. Controllers can set `first_row` and `row_count` (or
-`first_line` and `line_count` for the editor) from the viewport and logical
-scroll position to keep the mounted row source bounded.
-
-```sh
-./build/kovar-ui sim --trace --workbench data-table
-./build/kovar-ui sim --trace --workbench diff-view
-```
-
-These simulator scenarios report peak wall-clock frame time in `frame_ms`.
-They include viewport updates and layout/mount commits for a 120,000-row
-table and both modes of a diff over 120,000 source lines. Each command exits
-with status 1 if any measured frame exceeds 8.33 ms.
-
-## Conformance verification
-
-`kovar-ui verify` cross-checks the Settings view, agent sidecar, snapshot,
-trajectory and platform-parity fixtures as one policy-bound suite. It can also
-record and validate `kovar.ui.evidence.v1` results produced by an executed test:
-
-```sh
-./build/kovar-ui verify --format=json
-./build/tests/kovar_ui_sim_pipeline_tests \
-  --case-results build/.kovar-cache/sim-case-results.json
-./build/kovar-ui verify \
-  --evidence build/.kovar-cache/ui-evidence.jsonl \
-  --case-results sim=build/.kovar-cache/sim-case-results.json \
-  --record-host sim \
-  --host-binary sim=build/tests/kovar_ui_sim_pipeline_tests \
-  --format=json
-./build/kovar-ui verify \
-  --evidence build/.kovar-cache/ui-evidence.jsonl \
-  --host-binary sim=build/tests/kovar_ui_sim_pipeline_tests \
-  --require-hosts sim --format=json
-```
-
-Recording accepts only complete, digest-current result files emitted by the
-test that executed the cases. Evidence includes the observed approval outcome
-and trace measurements, is bound to the exact host executable and Settings
-input digests, and is upserted by host and case. A recording-only call reports
-partial coverage and preserves other rows. Run the publication check with
-`--require-hosts` as a separate command; it validates all required coverage
-before considering a store publishable. A publication check with
-`--require-hosts sim,web,macos,windows` fails when a host's build credentials
-or case records are absent.
-
-Installed builds load Settings fixtures from
-`share/kovar-ui/conformance/fixtures`. The default evidence store is
-`$KOVAR_CACHE_DIR/ui-evidence.jsonl` when set, otherwise a per-user state
-directory. `KOVAR_UI_FIXTURES` and `KOVAR_UI_EVIDENCE` override both defaults.
-
-## Visual evidence
-
-`kovar-ui evidence` compares rendered P6 PPM artifacts with CIEDE2000
-perceptual statistics. Repeated inputs form a rectangular reference/candidate
-matrix, and each cell reports mean, P95, and maximum pixel ΔE00:
-
-```sh
-./build/kovar-ui evidence \
-  --reference native=render/native.ppm \
-  --candidate simulated=render/sim.ppm \
-  --candidate web=render/web.ppm \
-  --threshold=2 --format=json
-```
-
-Directories expand to their sorted `*.ppm` files. The command exits nonzero
-when any cell's maximum ΔE00 exceeds the threshold.
-
-## Benchmarks
-
-The bundled harnesses exercise the production SSR emitter, Fast Refresh
-daemon, simulator, shader compositor, and GpuView render thread:
-
-```sh
-python3 benchmarks/bench_ui_b9.py --ssr-budget-us 50 --refresh-budget-ms 10
-./build/benchmarks/kovar_ui_runtime_bench --json
-KOVAR_BIN=/path/to/kovar /path/to/kovar run benchmarks/bench_ui_reactive_10k.kova
-```
-
-`kovar_ui_runtime_bench` reports 10,000-label reactive text/paint fan-out,
-layout/diff operations, and Canvas, shader-submission, and `GpuViewHost`
-frame throughput with P50/P95/max frame times. The Kovar harness reports
-10,000-row direct signal fan-out and sparse selector switching. CTest runs
-short smoke variants of all three.
+The **Kova** name and logo are separately copyrighted (`All rights reserved`) and are **not** licensed under Apache-2.0 or MIT. See [TRADEMARK.md](https://github.com/kova-pl/kova/blob/main/TRADEMARK.md).

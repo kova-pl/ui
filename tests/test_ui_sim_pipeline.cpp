@@ -1,10 +1,11 @@
-#include "kovar/ui/sim_window.hpp"
+#include "kova/ui/sim_window.hpp"
+#include "kova/ui/workbench.hpp"
 
 #include "evidence.hpp"
 #include "settings_suite.hpp"
 
-#include "kovar/common/json.hpp"
-#include "kovar/view_backend/agent_schema.hpp"
+#include "kova/common/json.hpp"
+#include "kova/view_backend/agent_schema.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -15,8 +16,11 @@
 #include <iostream>
 #include <memory>
 #include <new>
+#include <semaphore>
 #include <source_location>
 #include <sstream>
+#include <thread>
+#include <utility>
 #if defined(_WIN32)
 #include <malloc.h>
 #endif
@@ -25,8 +29,10 @@ namespace {
 
 thread_local bool count_allocations = false;
 thread_local size_t observed_allocations = 0;
+thread_local bool fail_next_allocation = false;
 
 void observe_allocation() {
+    if (std::exchange(fail_next_allocation, false)) throw std::bad_alloc();
     if (count_allocations) ++observed_allocations;
 }
 
@@ -73,15 +79,15 @@ void operator delete[](void* p, size_t, std::align_val_t) noexcept { free_aligne
 
 namespace {
 
-using namespace kovar::ui;
-using namespace kovar::view_backend;
-using kovar::common::Json;
-using kovar::common::JsonReader;
+using namespace kova::ui;
+using namespace kova::view_backend;
+using kova::common::Json;
+using kova::common::JsonReader;
 using enum CodecId;
 using enum DirtyTier;
 using enum MountOpcode;
 
-std::vector<kovar::conformance::CaseResult> case_results;
+std::vector<kova::conformance::CaseResult> case_results;
 
 void record_case(std::string_view id, std::string approval,
                  size_t mount_ops = 0, size_t relayout_nodes = 0) {
@@ -109,7 +115,7 @@ struct Fixture {
 Fixture load_fixture(std::string_view name) {
     Fixture fixture;
     fixture.bytes = std::make_shared<std::string>();
-    std::ifstream input(std::string(KOVAR_SOURCE_DIR) + "/conformance/fixtures/" + std::string(name));
+    std::ifstream input(std::string(KOVA_SOURCE_DIR) + "/conformance/fixtures/" + std::string(name));
     fixture.bytes->assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
     check(!fixture.bytes->empty(), "fixture is missing");
     fixture.json = JsonReader(*fixture.bytes).read();
@@ -428,8 +434,8 @@ struct AgentLifecycleFixture {
         sim.attach_agent(unit, sidecar, std::move(host));
     }
 
-    AgentHandle mount() {
-        return sim.mount_agent({
+    AgentMount binding() {
+        return {
             .template_id = 0,
             .structural_slot_id = 1,
             .read = [this] {
@@ -441,8 +447,10 @@ struct AgentLifecycleFixture {
                 if (during_dispatch) during_dispatch();
                 return AgentDispatch{.committed = true};
             },
-        });
+        };
     }
+
+    AgentHandle mount() { return sim.mount_agent(binding()); }
 
     SimWindow sim{{320, 200}};
     ViewHirUnit unit;
@@ -751,7 +759,7 @@ private:
 
     void build_visual() {
         root_node = sim.create_node(kNoNode, box(880, 680));
-        project_node = sim.create_node(root_node, text_node("Project name", "Kovar UI"));
+        project_node = sim.create_node(root_node, text_node("Project name", "Kova UI"));
         token_node = sim.create_node(root_node, text_node("API token", "••••••••"));
         billing_node = sim.create_node(root_node, text_node("Billing email", "••••••••"));
 
@@ -793,7 +801,7 @@ private:
     void bind_state() {
         tabs = {.sim = &sim, .codec = GermanString24, .value = word("general"),
                 .after_write = [this] { activate(tabs.value->text); }};
-        project = {.sim = &sim, .node = project_node, .value = word("Kovar UI")};
+        project = {.sim = &sim, .node = project_node, .value = word("Kova UI")};
         token = {.sim = &sim, .node = token_node, .value = word("fixture-token-initial"),
                  .is_set = true, .masked_visual = true};
         billing = {.sim = &sim, .node = billing_node, .value = word("billing@example.invalid"),
@@ -934,12 +942,12 @@ private:
 void test_mount_abi() {
     FrameArena arena(256);
     std::string source = "GermanString24 text beyond inline capacity";
-    KovarMountOp create{}, set_text{};
-    create.opcode = KOVAR_MOUNT_CREATE_NODE;
+    KovaMountOp create{}, set_text{};
+    create.opcode = KOVA_MOUNT_CREATE_NODE;
     create.node_id = 1;
     create.payload.create = {{0, 0}, 73, 1, 3, 0, 0, arena.copy_string("Accessible name")};
     arena.push(create);
-    set_text.opcode = KOVAR_MOUNT_SET_TEXT;
+    set_text.opcode = KOVA_MOUNT_SET_TEXT;
     set_text.node_id = 1;
     set_text.payload.text = {arena.copy_string(source), 4, 12};
     arena.push(set_text);
@@ -951,7 +959,7 @@ void test_mount_abi() {
     owned.insert(owned.end(), batch.bytes().begin(), batch.bytes().end());
     check(arena.seal().size() == 0);
     const MountBatch received{std::span<const std::byte>(owned).subspan(1)};
-    check(received.header().magic == KOVAR_MOUNT_MAGIC && received.size() == 2);
+    check(received.header().magic == KOVA_MOUNT_MAGIC && received.size() == 2);
     check(received.op(0).payload.create.structural_slot_id == 73);
     check(received.string(received.op(0).payload.create.name) == "Accessible name");
     check(received.string(received.op(1).payload.text.text) == "GermanString24 text beyond inline capacity");
@@ -960,6 +968,306 @@ void test_mount_abi() {
         check(false, "out-of-range string was accepted");
     } catch (const std::out_of_range&) {
     }
+}
+
+void test_accessibility_metadata() {
+    SimWindow sim({200, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    for (uint8_t tag = 0; tag <= static_cast<uint8_t>(Role::Paragraph); ++tag) {
+        const auto role = static_cast<Role>(tag);
+        check(valid_role(role) && !role_name(role).empty());
+        sim.create_node(root, {.role = role});
+    }
+    for (uint8_t level : {0, 7}) {
+        try {
+            sim.create_node(root, {.role = Role::Heading, .accessibility = {level, {}}});
+            check(false, "invalid heading level was accepted");
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    const auto heading = sim.create_node(root, {.role = Role::Heading,
+        .accessibility = {6, "Chapter title"}});
+    const auto batch = sim.commit();
+    bool found = false;
+    for (uint32_t i = 0; i < batch.size(); ++i) {
+        const auto op = batch.op(i);
+        if (op.opcode != KOVA_MOUNT_CREATE_NODE || op.node_id != heading) continue;
+        const auto metadata = mount_accessibility(batch, op.payload.create);
+        check(metadata.heading_level == 6 && metadata.role_description == "Chapter title");
+        found = true;
+    }
+    check(found);
+    const auto tree = sim.accessibility_tree_json();
+    check(tree.find("\"heading_level\":6,\"role_description\":\"Chapter title\"") != std::string::npos);
+}
+
+void test_virtual_accessibility() {
+    SimWindow sim({180, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    auto scroll_spec = box(120, 60);
+    scroll_spec.primitive = PrimitiveKind::Scroll;
+    scroll_spec.style.margin = {.top = 10, .left = 5};
+    const auto scroll = sim.create_node(root, scroll_spec);
+    auto canvas_spec = box(100, 50000);
+    canvas_spec.primitive = PrimitiveKind::Canvas;
+    canvas_spec.style.composite.a = 2;
+    canvas_spec.style.composite.tx = 3;
+    size_t calls = 0, descriptors_built = 0;
+    std::string value = "draft";
+    canvas_spec.virtual_accessibility = [&] {
+        ++calls;
+        std::vector<VirtualAccessNode> nodes;
+        nodes.reserve(5000);
+        for (int i = 0; i < 5000; ++i) {
+            constexpr Role roles[] = {Role::Heading, Role::Paragraph, Role::Text, Role::ListItem,
+                                      Role::Table, Role::Cell, Role::Image};
+            const auto role = roles[i % std::size(roles)];
+            nodes.push_back({.stable_key = std::to_string(i), .role = role, .label = "Block",
+                .value = value,
+                .metadata = {role == Role::Heading ? std::optional<uint8_t>{4} : std::nullopt,
+                             role == Role::Heading ? "Chapter" : ""},
+                .bounds_in_surface = {2, float(i * 8), 10, 8}});
+            ++descriptors_built;
+        }
+        return nodes;
+    };
+    const auto canvas = sim.create_node(scroll, std::move(canvas_spec));
+    const auto editor = sim.create_node(root, {.primitive = PrimitiveKind::Input});
+    sim.on(editor, EventKind::Input, [&](SimWindow&, const SimEvent& event) { value = event.text; });
+    const auto batch = sim.commit();
+    auto scene = OwnedMountBatch(batch).view().virtual_accessibility();
+    std::vector<bool> demand;
+    scene->on_activity([&](bool active) { demand.push_back(active); });
+    check(!sim.assistive_tech_active() && scene->project(canvas).empty());
+    for (int i = 0; i < 8; ++i) {
+        sim.scroll_node(scroll, 0, 0.5f);
+        sim.input_text(editor, "edited");
+        sim.clock().advance(16);
+        check(sim.trace_json().find("stable_key") == std::string::npos);
+    }
+    check(calls == 0 && descriptors_built == 0 && demand == std::vector<bool>{false});
+    check(sim.hit_test(12, 11) == canvas);
+    check(!sim.click_by_role(Role::Heading, "Block"));
+
+    const auto tree = sim.accessibility_tree_json();
+    check(sim.assistive_tech_active() && calls == 1 && descriptors_built == 5000);
+    check(demand == std::vector<bool>{false, true});
+    check(tree.find("\"stable_key\":\"0\",\"role\":\"Heading\",\"name\":\"Block\",\"value\":\"edited\","
+                    "\"heading_level\":4,\"role_description\":\"Chapter\","
+                    "\"bounds\":{\"x\":12,\"y\":10,\"w\":20,\"h\":4}") != std::string::npos);
+    for (auto role : {"Paragraph", "Text", "ListItem", "Table", "Cell", "Image"}) {
+        check(tree.find(std::string("\"role\":\"") + role + '"') != std::string::npos);
+    }
+    check(tree.find("\"stable_key\":\"4999\"") == std::string::npos);
+    check(sim.hit_test(12, 11) == canvas);
+
+    sim.set_assistive_tech_active(false);
+    sim.scroll_node(scroll, 0, 4);
+    sim.input_text(editor, "final");
+    check(calls == 1 && descriptors_built == 5000 && scene->project(canvas).empty());
+    const auto next = sim.accessibility_tree_json();
+    check(next.find("\"stable_key\":\"0\"") == std::string::npos);
+    check(next.find("\"stable_key\":\"1\",\"role\":\"Paragraph\",\"name\":\"Block\",\"value\":\"final\"") !=
+          std::string::npos);
+    check(demand == std::vector<bool>{false, true, false, true});
+
+    sim.set_subtree_inactive(scroll, true);
+    (void)sim.commit();
+    check(sim.accessibility_tree_json().find("stable_key") == std::string::npos && calls == 2);
+    sim.remove_node(scroll);
+    (void)sim.commit();
+    check(!scene->contains(canvas));
+}
+
+void test_owned_virtual_accessibility_clipping() {
+    SimWindow sim({220, 100});
+    const auto root = sim.create_node(kNoNode, {});
+    NodeSpec scroll_spec{.primitive = PrimitiveKind::Scroll};
+    scroll_spec.style.height = 45;
+    const auto scroll = sim.create_node(root, scroll_spec);
+    NodeSpec canvas_spec{.primitive = PrimitiveKind::Canvas};
+    canvas_spec.style.height = 200;
+    size_t calls = 0;
+    canvas_spec.virtual_accessibility = [&] {
+        ++calls;
+        return std::vector<VirtualAccessNode>{{.stable_key = "title", .role = Role::Heading,
+            .bounds_in_surface = {5, 24, 100, 30}}};
+    };
+    const auto canvas = sim.create_node(scroll, std::move(canvas_spec));
+    const OwnedMountBatch first(sim.commit());
+    sim.scroll_node(scroll, 0, 30);
+    const OwnedMountBatch second(sim.last_batch());
+    sim.scroll_node(scroll, 0, 60);
+    const auto latest = sim.last_batch().virtual_accessibility();
+    check(calls == 0 && !latest->active());
+
+    const auto original = first.view().virtual_accessibility();
+    const auto scrolled = second.view().virtual_accessibility();
+    original->set_active(true);
+    check(sim.assistive_tech_active() && scrolled->active() && latest->active());
+    check(latest->project(canvas).empty() && calls == 1);
+    const auto first_fragments = original->project(canvas);
+    check(first_fragments.size() == 1 && first_fragments.front().bounds == Rect{5, 24, 100, 21},
+          "the original batch must retain its clipping");
+    const auto second_fragments = scrolled->project(canvas);
+    check(second_fragments.size() == 1 && second_fragments.front().bounds == Rect{5, 0, 100, 24},
+          "the scrolled batch must retain its clipping");
+}
+
+void test_layout_commit_retries_after_snapshot_allocation_failure() {
+    LayoutPipeline layout({100, 80});
+    const auto surface = layout.create_node(kNoNode, {.primitive = PrimitiveKind::Canvas,
+        .virtual_accessibility = [] {
+            return std::vector<VirtualAccessNode>{{.stable_key = "content", .role = Role::Text,
+                .bounds_in_surface = {0, 0, 100, 20}}};
+        }});
+    const OwnedMountBatch original(layout.commit());
+    const auto scene = original.view().virtual_accessibility();
+    scene->set_active(true);
+
+    layout.resize({60, 80});
+    layout.set_name(surface, "Updated");
+    layout.create_node(surface, box(10, 10));
+    // The frame has reserved storage and no text shaping. The next allocation
+    // belongs to the snapshot needed for the resized surface.
+    fail_next_allocation = true;
+    bool failed = false;
+    try {
+        (void)layout.commit();
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    check(failed, "expected accessibility snapshot allocation to fail");
+    const auto last = layout.last_batch();
+    check(std::ranges::equal(last.bytes(), original.view().bytes()) && last.virtual_accessibility() == scene,
+          "a failed commit must preserve the previous mount batch and its snapshot");
+    const auto previous = scene->project(surface);
+    check(previous.size() == 1 && previous.front().bounds == Rect{0, 0, 100, 20});
+
+    const auto retry = layout.commit();
+    check(count_ops(retry, CreateNode) == 1 && count_ops(retry, SetBounds) == 2 &&
+          count_ops(retry, SetName) == 1, "retry must emit the pending tree, bounds and name changes");
+    const auto fragments = retry.virtual_accessibility()->project(surface);
+    check(fragments.size() == 1 && fragments.front().bounds == Rect{0, 0, 60, 20},
+          "retry must publish geometry for the resized surface");
+    check(layout.commit().size() == 0, "the next commit must have no pending changes");
+}
+
+void test_layout_commit_removes_provider_during_text_measurement() {
+    static std::function<void()> on_measure;
+    LayoutPipeline layout({100, 80}, 256, [](std::string_view, uint32_t, float, float) {
+        if (on_measure) std::exchange(on_measure, {})();
+        return ShapedText{20, 10, 1};
+    });
+    const auto provider = [] {
+        return std::vector<VirtualAccessNode>{{.stable_key = "content", .role = Role::Text,
+            .bounds_in_surface = {0, 0, 100, 20}}};
+    };
+    const auto root = layout.create_node(kNoNode, {.virtual_accessibility = provider});
+    auto surface_spec = box(100, 20);
+    surface_spec.primitive = PrimitiveKind::Canvas;
+    surface_spec.virtual_accessibility = provider;
+    const auto surface = layout.create_node(root, std::move(surface_spec));
+    const auto label = layout.create_node(root, text("Before"));
+    const auto original_scene = layout.commit().virtual_accessibility();
+    original_scene->set_active(true);
+    check(original_scene->contains(surface));
+
+    layout.resize({60, 80});
+    layout.set_text(label, "After");
+    layout.set_name(root, "Updated");
+    on_measure = [&] { layout.set_virtual_accessibility(surface, {}); };
+    const auto batch = layout.commit();
+    check(!on_measure, "expected text measurement to remove the provider during commit");
+    check(count_ops(batch, SetBounds) > 0 && count_ops(batch, SetText) == 1 && count_ops(batch, SetName) == 1);
+    const auto scene = batch.virtual_accessibility();
+    check(layout.last_batch().bytes().data() == batch.bytes().data() &&
+          layout.last_batch().virtual_accessibility() == scene);
+    check(!original_scene->contains(surface) && scene->surfaces() == std::vector<NodeId>{root});
+    const auto previous = original_scene->project(root);
+    const auto current = scene->project(root);
+    check(previous.size() == 1 && previous.front().bounds == Rect{0, 0, 100, 20});
+    check(current.size() == 1 && current.front().bounds == Rect{0, 0, 60, 20});
+
+    layout.set_virtual_accessibility(surface, provider);
+    check(!scene->contains(surface), "the committed frame must exclude the detached surface");
+    const auto next = layout.commit();
+    check(next.size() == 0 && next.virtual_accessibility()->contains(surface));
+}
+
+void test_owned_virtual_accessibility_lifetime() {
+    std::shared_ptr<VirtualAccessibilityScene> scene;
+    {
+        LayoutPipeline layout({120, 80});
+        std::binary_semaphore entered{0}, proceed{0};
+        const auto surface = layout.create_node(kNoNode, {.primitive = PrimitiveKind::Canvas,
+            .virtual_accessibility = [&] {
+                check(scene->active() && !scene->empty());
+                entered.release();
+                check(proceed.try_acquire_for(std::chrono::seconds(5)), "provider did not resume");
+                return std::vector<VirtualAccessNode>{{.stable_key = "retired", .role = Role::Text,
+                    .label = "Old content", .bounds_in_surface = {0, 0, 10, 10}}};
+            }});
+        const OwnedMountBatch batch(layout.commit());
+        scene = batch.view().virtual_accessibility();
+        std::vector<ProjectedAccessNode> fragments;
+        std::jthread host([&] {
+            scene->set_active(true);
+            fragments = scene->project(surface);
+        });
+        check(entered.try_acquire_for(std::chrono::seconds(5)), "host did not inspect the surface");
+        layout.remove_node(surface);
+        (void)layout.commit();
+        proceed.release();
+        host.join();
+        check(fragments.empty() && !scene->contains(surface));
+    }
+    scene->set_active(true);
+    check(!scene->active() && scene->empty());
+}
+
+void test_agent_virtual_accessibility() {
+    AgentLifecycleFixture fixture;
+    fixture.attach();
+    auto& sim = fixture.sim;
+    const auto view = sim.create_node(kNoNode, {.role = Role::Group});
+    size_t calls = 0;
+    sim.set_virtual_accessibility(view, [&] {
+        ++calls;
+        return std::vector<VirtualAccessNode>{{.stable_key = "picture", .role = Role::Image,
+            .label = "Cover", .bounds_in_surface = {0, 0, 32, 16}}};
+    });
+    (void)sim.commit();
+    (void)sim.agent().snapshot();
+    check(calls == 0 && !sim.assistive_tech_active());
+    check(sim.agent().accessibility_tree_json().find("\"stable_key\":\"picture\"") != std::string::npos);
+    check(calls == 1 && sim.assistive_tech_active());
+}
+
+void test_hir_virtual_accessibility() {
+    ViewNode surface{.structural_slot_id = 1, .primitive = PrimitiveKind::Canvas};
+    surface.props = {
+        {PropertyId::Width, DIRTY_LAYOUT, f32(80)},
+        {PropertyId::Height, DIRTY_LAYOUT, f32(30)},
+        {PropertyId::AccessibilityRole, DIRTY_TREE, {EnumTag32, uint8_t(Role::Heading), {}}},
+        {PropertyId::HeadingLevel, DIRTY_TREE, {U32, 3, {}}},
+        {PropertyId::RoleDescription, DIRTY_TREE, word("Panel")},
+        {PropertyId::VirtualAccessibility, DIRTY_TREE, {Bool, 1, {}}},
+    };
+    ViewHirUnit hir;
+    hir.templates = {{0, {surface}}};
+    SimWindow sim({160, 80});
+    sim.mount_view_hir(hir, {.accessibility = [](HirLocation at) -> Accessibility {
+        check(at.structural_slot_id == 1);
+        return {.name = "Result", .virtual_accessibility = [] {
+            return std::vector<VirtualAccessNode>{{.stable_key = "result", .role = Role::Paragraph,
+                .label = "Pending", .bounds_in_surface = {1, 1, 40, 20}}};
+        }};
+    }});
+    const auto tree = sim.accessibility_tree_json();
+    check(tree.find("\"role\":\"Heading\",\"name\":\"Result\",\"heading_level\":3,\"role_description\":\"Panel\"") !=
+          std::string::npos);
+    check(tree.find("\"stable_key\":\"result\",\"role\":\"Paragraph\"") != std::string::npos);
 }
 
 void test_dirty_tiers() {
@@ -1196,14 +1504,15 @@ void test_text_cache() {
     const auto root = pipeline.create_node(kNoNode, {});
     (void)pipeline.create_node(root, text("A long string with UTF-8 字 and a newline.\nIt wraps."));
     (void)pipeline.commit();
-    const auto misses = pipeline.text_cache().cache_misses();
-    const auto hits = pipeline.text_cache().cache_hits();
+    const auto& bridge = pipeline.text_measure_bridge();
+    check(bridge.cache_misses() == 1, "initial width needs one paragraph measurement");
+    const auto hits = bridge.cache_hits();
     for (size_t i = 0; i < 25; ++i) {
         pipeline.resize({i % 2 ? 80.01f : 80.21f, 90});
         (void)pipeline.commit();
     }
-    check(pipeline.text_cache().cache_hits() > hits);
-    check(pipeline.text_cache().cache_misses() == misses, "stable width bucket must hit on every layout");
+    check(bridge.cache_hits() > hits);
+    check(bridge.cache_misses() == 2, "each distinct width needs one paragraph measurement");
 }
 
 void test_text_run() {
@@ -1406,7 +1715,7 @@ void test_sim_agent_generation_scope() {
     Reply stale(page.sim.act(R"({"steps":[{"ref":")" + old_ref +
                                 R"(","action":"set_value","args":["Stale write"]}]})"));
     check(stale.code() == "stale_ref" && page.project.writes == writes);
-    check(page.project.value == word("Kovar UI"));
+    check(page.project.value == word("Kova UI"));
 
     Reply fresh(page.sim.query(R"({"text":"Project name"})"));
     check(query_entries(fresh).size() == 1 && query_entries(fresh)[0].at("ref").text() != old_ref);
@@ -1466,6 +1775,555 @@ void test_sim_agent_generation_across_attachments() {
     check(fresh.at("ok").flag() && fixture.dispatches == 1);
 }
 
+void test_rich_input() {
+    using enum PointerKind;
+    SimWindow sim({120, 80});
+    const auto root = sim.create_node(kNoNode, {.style = {.direction = Direction::Row}});
+    const auto scroll = sim.create_node(root, {.primitive = PrimitiveKind::Scroll,
+                                              .style = {.width = 60, .height = 30}});
+    const auto canvas = sim.create_node(scroll, {.primitive = PrimitiveKind::Canvas,
+                                                .style = {.width = 60, .height = 80}});
+    const auto other = sim.create_node(root, {.style = {.width = 60}});
+    (void)sim.commit();
+    check(sim.hit_test(20, 20) == canvas);
+    check(sim.hit_test(20, 45) == root);
+    check(sim.hit_test(70, 20) == other);
+    sim.clock().advance(17);
+    std::vector<PointerKind> seen;
+    std::vector<PointerKind> other_pointers;
+    int key = 0, wheel = 0, menu = 0, other_keys = 0;
+    sim.on_input_event(canvas, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        check(id == canvas);
+        if (const auto* pointer = std::get_if<PointerEvent>(&event)) {
+            check(pointer->timestamp_ms == 17);
+            seen.push_back(pointer->kind);
+            if (pointer->kind == Down)
+                check(pointer->button == PointerButton::Primary && pointer->clicks == 2);
+        } else if (const auto* press = std::get_if<KeyEvent>(&event)) {
+            check(press->timestamp_ms == 17 && press->key == static_cast<Key>('z') &&
+                  press->code == PhysicalKey::Y && press->mods == kova::view_backend::Modifier::Control && press->repeat);
+            ++key;
+            return true;
+        }
+        return false;
+    });
+    sim.on_input_event(root, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* scroll = std::get_if<WheelEvent>(&event)) {
+            check(scroll->precise && scroll->phase == WheelPhase::Momentum && scroll->dy == -2);
+            ++wheel;
+            return true;
+        }
+        if (const auto* context = std::get_if<ContextMenuEvent>(&event)) {
+            check(context->x == 10 && context->y == 20);
+            ++menu;
+            return true;
+        }
+        return false;
+    });
+    sim.on_input_event(other, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* pointer = std::get_if<PointerEvent>(&event)) other_pointers.push_back(pointer->kind);
+        if (std::holds_alternative<KeyEvent>(event)) {
+            ++other_keys;
+            return true;
+        }
+        return false;
+    });
+    sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
+    check(sim.has_pointer_capture());
+    sim.pointer_event({Move, 90, 20});
+    sim.pointer_event({Up, 140, 20, PointerButton::Primary});
+    check(!sim.has_pointer_capture() && other_pointers.empty());
+    check((seen == std::vector{Enter, Down, Move, Up, Leave}));
+    check(sim.key_event({Key::Tab}, false, other) && other_keys == 1 && key == 0);
+    check(sim.key_event({static_cast<Key>('z'), PhysicalKey::Y, kova::view_backend::Modifier::Control, true}));
+    check(sim.wheel_event(10, 20, {0, -2, true, WheelPhase::Momentum}));
+    check(sim.context_menu(10, 20) && key == 1 && wheel == 1 && menu == 1);
+
+    sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
+    sim.pointer_event({Cancel, -20, -20});
+    check(!sim.has_pointer_capture() && seen.back() == Cancel);
+    sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
+    (void)sim.frame([&] {
+        check(sim.has_pointer_capture() && seen.back() == Down);
+        sim.pointer_event({Cancel, -20, -20});
+        sim.pointer_event({Cancel, -20, -20});
+        check(!sim.has_pointer_capture() && seen.back() == Down);
+    });
+    check(seen.back() == Cancel && std::count(seen.begin(), seen.end(), Cancel) == 2);
+    sim.pointer_event({Down, 10, 20, PointerButton::Primary, 2});
+    sim.remove_node(canvas);
+    sim.pointer_event({Up, 90, 20, PointerButton::Primary});
+    check(!sim.has_pointer_capture());
+
+    SimWindow invalidation({100, 60});
+    NodeSpec root_spec;
+    root_spec.style.direction = Direction::Row;
+    const auto invalidation_root = invalidation.create_node(kNoNode, root_spec);
+    const auto left = invalidation.create_node(invalidation_root, {.style = {.width = 50, .height = 60}});
+    const auto target = invalidation.create_node(left, {.style = {.width = 50, .height = 60}});
+    const auto right = invalidation.create_node(invalidation_root, {.style = {.width = 50, .height = 60}});
+    (void)invalidation.commit();
+    check(invalidation.hit_test(10, 10) == target);
+    invalidation.pointer_event({Down, 10, 10, PointerButton::Primary});
+    check(invalidation.has_pointer_capture());
+    invalidation.set_subtree_inactive(left, true);
+    check(!invalidation.has_pointer_capture());
+    invalidation.set_subtree_inactive(left, false);
+    (void)invalidation.commit();
+
+    check(invalidation.hit_test(10, 10) == target);
+    invalidation.pointer_event({Down, 10, 10, PointerButton::Secondary});
+    check(invalidation.has_pointer_capture());
+    invalidation.remove_node(left);
+    check(!invalidation.has_pointer_capture());
+    (void)invalidation.commit();
+
+    const auto remaining = invalidation.layout().node(right).hitbox.rect;
+    const auto x = remaining.x + remaining.w / 2;
+    const auto y = remaining.y + remaining.h / 2;
+    check(invalidation.hit_test(x, y) == right);
+    invalidation.pointer_event({Down, x, y, PointerButton::Primary});
+    check(invalidation.has_pointer_capture());
+    invalidation.pointer_event({Up, x, y, PointerButton::Secondary});
+    check(invalidation.has_pointer_capture());
+    invalidation.pointer_event({Up, x, y, PointerButton::Primary});
+    check(!invalidation.has_pointer_capture());
+}
+
+void test_transfer_service() {
+    SimWindow sim({80, 40});
+    const auto root = sim.create_node(kNoNode, {});
+    (void)sim.commit();
+    const TransferData data{
+        {{{"text/plain", {'h', 'i'}}, {"text/html", {'<', 'b', '>'}},
+          {"text/tab-separated-values", {'a', '\t', 'b'}}, {"application/x-kova-grid", {0, 12, 0}}}},
+        {{{"image/png", {0x89, 0x50, 0, 0xff}}, {"image/webp", {0, 0xab}}, {"image/jpeg", {0xff, 0xd8}}}},
+    };
+    auto wire = encode_transfer(data);
+    check(wire && decode_transfer(*wire) == data);
+    for (size_t length = 0; length < wire->size(); ++length)
+        check(!decode_transfer(std::span(*wire).first(length)));
+    const auto transfer = sim.transfer();
+    const auto written = kova_transfer_write(&transfer, wire->data(), wire->size());
+    check(written && kova_transfer_poll(written) == 0);
+    kova_transfer_destroy(written);
+    const auto ticket = kova_transfer_read(&transfer);
+    check(kova_transfer_poll(ticket) == static_cast<int64_t>(wire->size()));
+    TransferBytes result(wire->size());
+    check(!kova_transfer_copy(ticket, result.data(), result.size() - 1));
+    check(kova_transfer_copy(ticket, result.data(), result.size()) && result == *wire);
+    kova_transfer_destroy(ticket);
+    check(!transfer.write_clipboard({{{{"unsupported/type", {}}}}}));
+    transfer.read_clipboard([&](auto read) { check(read == data); });
+
+    TransferRead complete;
+    const Transfer async{.read_clipboard = [&](TransferRead read) { complete = std::move(read); }};
+    const auto pending = kova_transfer_read(&async);
+    check(kova_transfer_poll(pending) == -1);
+    kova_transfer_destroy(pending);
+    complete(data);
+
+    std::vector<DropPhase> seen;
+    sim.on_input_event(root, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        check(id == root);
+        const auto& drop = std::get<DropEvent>(event);
+        seen.push_back(drop.phase);
+        if (drop.phase == DropPhase::Hover)
+            check(drop.items[0].formats.contains("text/plain") && drop.items[0].formats.at("text/plain").empty());
+        if (drop.phase == DropPhase::Drop) check(drop.items == data);
+        return true;
+    });
+    check(sim.drop_event({10, 10, DropPhase::Hover, {{{{"text/plain", {}}}}}}));
+    check(sim.drop_event({10, 10, DropPhase::Drop, data}));
+    check(sim.drop_event({10, 10, DropPhase::Hover, {{{{"text/plain", {}}}}}}));
+    check(!sim.drop_event({100, 10, DropPhase::Leave, {}}));
+    check((seen == std::vector{DropPhase::Hover, DropPhase::Drop, DropPhase::Hover, DropPhase::Leave}));
+}
+
+void test_cursor_composition() {
+    SimWindow sim({80, 40});
+    const auto root = sim.create_node(kNoNode, {.style = {.direction = Direction::Row}});
+    const auto child = sim.create_node(root, {.style = {.width = 40}});
+    const auto signal = sim.create_signal({EnumTag32, static_cast<uint64_t>(CursorStyle::Grab), {}});
+    sim.bind_signal(root, PropertyId::Cursor, signal);
+    (void)sim.commit();
+    check(sim.cursor_at(10, 10) == CursorStyle::Grab);
+    check(sim.cursor_at(100, 10) == CursorStyle::Auto);
+    check(property_schema(PropertyId::Cursor)->dirty_tier == DIRTY_COMPOSITE);
+
+    sim.pointer_event({PointerKind::Down, 10, 10, PointerButton::Primary});
+    sim.set_signal(signal, {EnumTag32, static_cast<uint64_t>(CursorStyle::Grabbing), {}});
+    const auto batch = sim.commit();
+    check(batch.size() == 0 && sim.last_commit_composite_ops() == 1);
+    check(sim.last_commit_relayout_nodes() == 0 && sim.last_commit_repaint_layers() == 0);
+    check(sim.cursor_at(100, 10) == CursorStyle::Grabbing);
+
+    sim.pointer_event({PointerKind::Cancel, 100, 10});
+    sim.set_cursor(child, CursorStyle::Auto);
+    (void)sim.commit();
+    check(sim.cursor_at(10, 10) == CursorStyle::Auto && sim.cursor_at(50, 10) == CursorStyle::Grabbing);
+    sim.set_cursor(child, CursorStyle::Auto);
+    (void)sim.commit();
+    check(sim.last_commit_composite_ops() == 0);
+}
+
+void test_deferred_pointer_cancel() {
+    using enum PointerKind;
+    for (bool remove : {false, true}) {
+        SimWindow sim({100, 80});
+        const auto root = sim.create_node(kNoNode, {});
+        const auto parent = sim.create_node(root, {.style = {.width = 100, .height = 80}});
+        const auto target = sim.create_node(parent, {.style = {.width = 100, .height = 80}});
+        (void)sim.commit();
+        check(sim.hit_test(10, 10) == target);
+
+        std::vector<NodeId> canceled;
+        sim.on_input_event(parent, [&](SimWindow&, NodeId id, const InputEvent& event) {
+            if (const auto* pointer = std::get_if<PointerEvent>(&event); pointer && pointer->kind == Cancel)
+                canceled.push_back(id);
+            return false;
+        });
+        sim.on_input_event(target, [&](SimWindow& window, NodeId id, const InputEvent& event) {
+            const auto* pointer = std::get_if<PointerEvent>(&event);
+            if (!pointer) return false;
+            if (pointer->kind == Move) {
+                check(window.has_pointer_capture());
+                window.pointer_event({Cancel, pointer->x, pointer->y});
+                check(!window.has_pointer_capture());
+                if (remove) window.remove_node(parent);
+                else window.set_subtree_inactive(parent, true);
+                check(canceled.empty(), "cancel must wait for the active input handler");
+            } else if (pointer->kind == Cancel) {
+                check(!window.is_interactive(id) && pointer->x == 110 && pointer->y == 90);
+                canceled.push_back(id);
+            }
+            return false;
+        });
+
+        sim.pointer_event({Down, 10, 10, PointerButton::Primary});
+        sim.pointer_event({Move, 110, 90});
+        sim.pointer_event({Cancel, 110, 90});
+        check(canceled == std::vector{target, parent}, "cancel must bubble once through its original route");
+        check(!sim.has_pointer_capture());
+    }
+}
+
+void test_dock_prune_retries_after_blur_route_allocation_failure() {
+    SimWindow sim({400, 300});
+    DockArea dock(sim, kNoNode, {400, 300});
+    const auto group = dock.root_group();
+    const auto split = dock.split(group, Direction::Row).value();
+    const auto tab = dock.add_tab(group, "Closing");
+    const auto remaining = dock.add_tab(split.group, "Remaining");
+    const auto panel = dock.tab_panel(tab);
+    const auto pane = sim.layout().node(sim.layout().node(panel).parent).parent;
+    const auto sash = dock.sash_node(split.sash);
+    unsigned blurs = 0;
+    sim.on_input_event(pane, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* focus = std::get_if<FocusEvent>(&event); focus && !focus->focused) {
+            ++blurs;
+            check(!sim.layout().contains(pane) && !sim.layout().contains(sash));
+            check(!dock.group_of(tab) && dock.sash_node(split.sash) == kNoNode);
+        }
+        return false;
+    });
+    (void)sim.commit();
+    check(sim.focus_input(pane));
+
+    // The committed layout has room for both removals. Fail the blur route snapshot.
+    fail_next_allocation = true;
+    bool failed = false;
+    try {
+        (void)dock.close_group(group);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    check(failed, "expected allocation failure while pruning focused pane");
+    check(dock.group_of(tab) == group && dock.active_tab(group) == tab);
+    check(dock.sash_node(split.sash) == sash);
+    check(sim.layout().contains(pane) && sim.layout().contains(panel) && sim.layout().contains(sash));
+    (void)sim.commit();
+    check(blurs == 0);
+
+    check(dock.close_group(group));
+    check(blurs == 1 && dock.pane_count() == 1 && dock.root_group() == split.group);
+    check(dock.tab_count() == 1 && dock.active_tab(split.group) == remaining);
+    const auto batch = sim.commit();
+    bool removed_pane = false, removed_sash = false;
+    for (uint32_t i = 0; i < batch.size(); ++i) {
+        const auto op = batch.op(i);
+        if (op.opcode != KOVA_MOUNT_REMOVE_NODE) continue;
+        removed_pane |= op.node_id == pane;
+        removed_sash |= op.node_id == sash;
+    }
+    check(removed_pane && removed_sash);
+}
+
+void test_rich_hir_input() {
+    using namespace kova::view_backend;
+    ViewHirUnit unit;
+    unit.callback_imports.push_back({5, 7, CallbackRole::EventInput});
+    ViewNode node;
+    node.event_bindings.push_back({static_cast<uint32_t>(BuiltinEventId::Key), 0});
+    node.event_bindings.push_back({static_cast<uint32_t>(BuiltinEventId::Focus), 0});
+    unit.templates.push_back({0, {node}});
+    SimWindow sim({100, 100});
+    NodeId target = kNoNode;
+    int keys = 0;
+    std::vector<bool> focus;
+    HirHostBindings host;
+    host.dispatch_input = [&](SimWindow&, const CallbackImport& import, NodeId id, const InputEvent& event) {
+        check(import.callback_id == 5 && id == target);
+        if (const auto* change = std::get_if<FocusEvent>(&event)) {
+            check(change->target == target && sim.layout().contains(target) == change->focused);
+            focus.push_back(change->focused);
+        } else {
+            check(std::get<KeyEvent>(event).key == Key::Enter);
+            ++keys;
+        }
+        return true;
+    };
+    sim.mount_view_hir(unit, std::move(host));
+    target = sim.layout().root();
+    check(sim.key_event({Key::Enter}) && keys == 1);
+    check(sim.focus_input(target));
+    sim.remove_node(target);
+    check(focus == std::vector<bool>({true, false}));
+}
+
+void test_rich_focus_and_text_input() {
+    SimWindow sim({100, 80});
+    const auto root = sim.create_node(kNoNode, {});
+    const auto first = sim.create_node(root, {});
+    const auto second = sim.create_node(root, {.primitive = PrimitiveKind::Text});
+    (void)sim.commit();
+    std::vector<std::pair<NodeId, bool>> focus;
+    sim.on_input_event(root, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        check(id == root);
+        if (const auto* change = std::get_if<FocusEvent>(&event))
+            focus.emplace_back(change->target, change->focused);
+        return false;
+    });
+    std::vector<std::u16string> text;
+    sim.on_input_event(first, [&](SimWindow& window, NodeId id, const InputEvent& event) {
+        if (const auto* key = std::get_if<KeyEvent>(&event); key && key->key == Key::Tab)
+            return window.focus_input(second);
+        if (const auto* step = std::get_if<TextInputStep>(&event)) {
+            check(id == first && step->kind == TextInputStep::Kind::Replace && !step->replacement);
+            text.emplace_back(step->text);
+            return true;
+        }
+        return false;
+    });
+
+    check(sim.focus_input(first) && sim.focus_input(first));
+    check(focus == (std::vector<std::pair<NodeId, bool>>{{first, true}}));
+    check(sim.step_text_input({.kind = TextInputStep::Kind::Replace, .text = u"你好"}));
+    constexpr auto supplementary = static_cast<Key>(0x1f600);
+    check(!sim.key_event({supplementary}, false));
+    check(sim.key_event({supplementary}));
+    check(text == (std::vector<std::u16string>{u"你好", u"😀"}));
+    check(sim.key_event({Key::Tab}));
+    sim.on_input_event(second, [](SimWindow& window, NodeId id, const InputEvent& event) {
+        if (std::holds_alternative<TextInputStep>(event)) window.set_text(id, "observed");
+        return false;
+    });
+    check(!sim.key_event({static_cast<Key>('a')}));
+    check(sim.layout().node(second).text == "observed" && sim.last_batch().size() > 0);
+    check(sim.focus_input(kNoNode));
+    check(focus == (std::vector<std::pair<NodeId, bool>>{
+        {first, true}, {first, false}, {second, true}, {second, false}}));
+    check(!sim.step_text_input({.kind = TextInputStep::Kind::Replace, .text = u"unfocused"}));
+
+    focus.clear();
+    check(sim.focus_input(first));
+    sim.on_input_event(first, [&](SimWindow& window, NodeId, const InputEvent& event) {
+        if (!std::holds_alternative<KeyEvent>(event)) return false;
+        window.set_subtree_inactive(root, true);
+        check(focus.size() == 1 && !window.is_interactive(first));
+        return true;
+    });
+    check(sim.key_event({Key::Escape}));
+    check(focus == (std::vector<std::pair<NodeId, bool>>{{first, true}, {first, false}}));
+    sim.set_subtree_inactive(root, false);
+    check(!sim.step_text_input({.kind = TextInputStep::Kind::Replace, .text = u"still unfocused"}));
+    check(focus.size() == 2);
+    check(sim.focus_input(first) && focus.size() == 3 && focus.back() == std::pair{first, true});
+}
+
+void test_subtree_deactivation_retries_after_blur_route_allocation_failure() {
+    SimWindow sim({100, 80});
+    const auto root = sim.create_node(kNoNode, {});
+    const auto subtree = sim.create_node(root, {});
+    const auto target = sim.create_node(subtree, {});
+    (void)sim.commit();
+
+    std::vector<bool> focus;
+    sim.on_input_event(target, [&](SimWindow&, NodeId, const InputEvent& event) {
+        if (const auto* change = std::get_if<FocusEvent>(&event)) focus.push_back(change->focused);
+        return std::holds_alternative<KeyEvent>(event);
+    });
+    check(sim.focus_input(target));
+
+    // Layout storage is already reserved, so the next allocation is for the blur route.
+    fail_next_allocation = true;
+    bool failed = false;
+    try {
+        sim.set_subtree_inactive(subtree, true);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    check(failed, "expected blur route allocation to fail");
+    check(sim.is_interactive(target), "failed blur snapshot must leave the subtree active");
+    check(sim.key_event({Key::Escape}));
+    check(focus == std::vector{true});
+
+    sim.set_subtree_inactive(subtree, true);
+    check(!sim.is_interactive(target));
+    sim.set_subtree_inactive(subtree, false);
+    check(!sim.key_event({Key::Escape}), "reactivation must not restore stale keyboard focus");
+    check(sim.focus_input(target));
+    check(focus == std::vector{true, false, true});
+}
+
+void test_sim_text_input() {
+    AgentLifecycleFixture fixture;
+    auto& sim = fixture.sim;
+    const auto view = sim.create_node(kNoNode, {.primitive = PrimitiveKind::View});
+    const auto canvas = sim.create_node(view, {.primitive = PrimitiveKind::Canvas});
+    fixture.attach();
+    auto rect_binding = fixture.binding();
+    rect_binding.preview_rect = [] { return Rect{10, 20, 30, 40}; };
+    rect_binding.text_target = canvas;
+    const auto with_rect_preview = sim.mount_agent(std::move(rect_binding));
+    std::u16string text = u"😀abc";
+    const Utf16Range original_selection{2, 5};
+    Utf16Range selected = original_selection;
+    std::optional<Utf16Range> mark;
+    auto range_or_selection = [&](auto range) { return range.value_or(mark.value_or(selected)); };
+    const auto client = std::make_shared<TextInputClient>(TextInputClient{
+        .replace_text = [&](auto range, auto replacement) {
+            const auto target = range_or_selection(range);
+            text.replace(target.start, target.end - target.start, replacement);
+            const auto caret = target.start + static_cast<uint32_t>(replacement.size());
+            selected = {caret, caret};
+            mark.reset();
+        },
+        .set_marked_text = [&](auto range, auto preedit, Utf16Range local) {
+            const auto target = range_or_selection(range);
+            if (preedit.empty()) {
+                text.replace(target.start, target.end - target.start, u"abc");
+                selected = original_selection;
+                mark.reset();
+                return;
+            }
+            text.replace(target.start, target.end - target.start, preedit);
+            mark = Utf16Range{target.start, target.start + static_cast<uint32_t>(preedit.size())};
+            selected = {target.start + local.start, target.start + local.end};
+        },
+        .unmark_text = [&] { mark.reset(); },
+        .insert_newline = [&] { text.push_back(u'\n'); },
+        .delete_backward = [&] { text.pop_back(); },
+        .delete_forward = [&] { text.erase(selected.end); },
+        .selection = [&] { return TextSelection{selected.start, selected.end}; },
+        .marked_range = [&] { return mark; },
+        .text_for_range = [&](Utf16Range range) { return text.substr(range.start, range.end - range.start); },
+        .bounds_for_range = [](Utf16Range range) -> std::optional<Rect> {
+            return Rect{8.0f * range.start, 30, 8.0f * (range.end - range.start), 16};
+        },
+        .character_index_at = [](TextPoint point) -> std::optional<uint32_t> {
+            return static_cast<uint32_t>(point.x / 8);
+        },
+        .document_length = [&] { return text.size(); },
+    });
+    sim.bind_text_input(canvas, client);
+    check(sim.focus_text_input(canvas));
+    fixture.during_dispatch = [&] { client->replace_text(std::nullopt, u"!"); };
+    auto hit = [&] {
+        return Reply(sim.act(R"({"steps":[{"ref":"Lifecycle action","action":"press","args":[]}]})"));
+    };
+    using enum TextInputStep::Kind;
+    check(sim.step_text_input({.kind = SetMarked, .text = u"nihao", .selected_in_preedit = {2, 5}}));
+    check(mark == Utf16Range{2, 7} && selected == Utf16Range{4, 7});
+    check(!sim.step_text_input({.kind = Replace, .replacement = Utf16Range{5, 2}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = Replace, .replacement = Utf16Range{8, 8}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = Replace, .replacement = Utf16Range{6, 8}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = SetMarked, .replacement = Utf16Range{5, 2}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = SetMarked, .replacement = Utf16Range{6, 8}, .text = u"rejected"}));
+    check(!sim.step_text_input({.kind = SetMarked, .text = u"𠮷", .selected_in_preedit = {2, 1}}));
+    check(!sim.step_text_input({.kind = SetMarked, .text = u"𠮷", .selected_in_preedit = {1, 3}}));
+    check(!sim.step_text_input({.kind = SetMarked, .selected_in_preedit = {1, 1}}));
+    check(text == u"😀nihao" && mark == Utf16Range{2, 7} && selected == Utf16Range{4, 7});
+
+    check(sim.step_text_input({.kind = SetMarked, .text = u"你好𠮷", .selected_in_preedit = {1, 4}}));
+    check(mark == Utf16Range{2, 6} && selected == Utf16Range{3, 6});
+    check(client->text_for_range(*mark) == u"你好𠮷");
+    check(client->caret_bounds()->x == 48 && client->character_index_at({48, 30}) == 6);
+    check(!hit().at("ok").flag() && !hit().at("ok").flag() && fixture.dispatches == 0);
+    check(text == u"😀你好𠮷");
+    check(sim.unmount_agent(with_rect_preview));
+    auto view_binding = fixture.binding();
+    view_binding.preview_node = view;
+    (void)sim.mount_agent(std::move(view_binding), canvas);
+    check(!hit().at("ok").flag() && fixture.dispatches == 0);
+
+    check(sim.step_text_input({.kind = Escape}));
+    check(!sim.step_text_input({.kind = Escape}) && text == u"😀abc" && selected == original_selection);
+    check(sim.step_text_input({.kind = SetMarked, .text = u"你好", .selected_in_preedit = {2, 2}}));
+    check(sim.step_text_input({.kind = Replace, .replacement = mark, .text = u"您好"}));
+    check(text == u"😀您好" && !client->composing());
+    check(hit().at("ok").flag() && fixture.dispatches == 1 && text == u"😀您好!");
+    unsigned translated = 0;
+    bool consume_text = true;
+    sim.on_input_event(canvas, [&](SimWindow&, NodeId id, const InputEvent& event) {
+        check(id == canvas);
+        if (const auto* key = std::get_if<KeyEvent>(&event)) return key->key == Key::Backspace;
+        const auto& step = std::get<TextInputStep>(event);
+        check(step.kind == Newline);
+        ++translated;
+        return consume_text;
+    });
+    check(sim.key_event({Key::Backspace}) && text == u"😀您好!" && translated == 0);
+    check(!sim.key_event({Key::Enter}, false) && text == u"😀您好!" && translated == 0);
+    check(sim.key_event({Key::Enter}) && text == u"😀您好!" && translated == 1);
+    consume_text = false;
+    check(sim.key_event({Key::Enter}) && text == u"😀您好!\n" && translated == 2);
+    sim.on_input_event(canvas, {});
+    check(sim.step_text_input({.kind = DeleteBackward}) && text == u"😀您好!");
+    check(sim.step_text_input({.kind = DeleteForward}) && text == u"😀您好!");
+    check(sim.step_text_input({.kind = Replace, .replacement = Utf16Range{5, 5}, .text = u"?"}));
+    check(text == u"😀您好!?" && selected == Utf16Range{6, 6});
+
+    const auto original_text = text;
+    unsigned shrinks = 0;
+    sim.on_input_event(canvas, [&](SimWindow&, NodeId, const InputEvent& event) {
+        const auto& step = std::get<TextInputStep>(event);
+        check(step.replacement == Utf16Range{5, 6});
+        text.resize(2);
+        selected = {2, 2};
+        ++shrinks;
+        return false;
+    });
+    for (const auto kind : {Replace, SetMarked}) {
+        text = original_text;
+        check(!sim.step_text_input({.kind = kind, .replacement = Utf16Range{5, 6}, .text = u"rejected"}));
+        check(text == u"😀" && !mark);
+    }
+    check(shrinks == 2);
+    sim.on_input_event(canvas, {});
+    text = original_text;
+    selected = {6, 6};
+
+    auto implicit_client = std::make_shared<TextInputClient>(*client);
+    implicit_client->document_length = {};
+    sim.bind_text_input(canvas, implicit_client);
+    check(sim.focus_text_input(canvas));
+    check(!sim.step_text_input({.kind = Replace, .replacement = Utf16Range{0, 2}, .text = u"rejected"}));
+    check(sim.step_text_input({.kind = Replace, .text = u"!"}) && text == u"😀您好!?!");
+    sim.remove_node(view);
+    check(!sim.focused_text_input() && !sim.step_text_input({.kind = Unmark}));
+}
+
 void test_settings_agent_full_loop() {
     SettingsPage page(ApprovalMode::Allow);
     const auto snapshot_fixture = load_fixture("settings_snapshot.expected.json");
@@ -1481,7 +2339,7 @@ void test_settings_agent_full_loop() {
     }
     check(act_request && act_receipt && undo_expectation);
     page.during_approval = [&] {
-        page.edit_project_human("Kovar UI workspace");
+        page.edit_project_human("Kova UI workspace");
         page.sim.clock().advance(300001);
     };
 
@@ -1493,7 +2351,7 @@ void test_settings_agent_full_loop() {
     const auto* billing_entry = entry_with_label(snapshot, "Billing email");
     const auto* reset_entry = entry_with_label(snapshot, "Reset project");
     check(project_entry && project_entry->at("policy_kind").text() == "Allow");
-    check(project_entry->at("value").text() == "Kovar UI");
+    check(project_entry->at("value").text() == "Kova UI");
     check(token_entry && token_entry->at("policy_kind").text() == "Secret");
     check(token_entry->at("value").text() == "[redacted]" && token_entry->at("filled").flag());
     check(billing_entry && billing_entry->at("policy_kind").text() == "Redact");
@@ -1533,7 +2391,7 @@ void test_settings_agent_full_loop() {
             check_semantic(result.at("values").at(mapped->second), expected_value);
         }
     }
-    check(result.at("values").at(project_ref).text() == "Kovar UI workspace");
+    check(result.at("values").at(project_ref).text() == "Kova UI workspace");
     check(result.at("values").at(priya_ref).text() == "admin");
     check(result.at("values").at(weekly_ref).flag());
     check(page.approvals == 1 && page.human_confirmed);
@@ -1544,7 +2402,7 @@ void test_settings_agent_full_loop() {
     check(page.saved && !page.mateo_present && page.member_count == 23);
     check(page.active_tab == "notifications" && page.weekly_digest.value == flag(true));
 
-    check(page.project.value == word("Kovar UI workspace"));
+    check(page.project.value == word("Kova UI workspace"));
     Reply mateo(page.sim.query(R"({"text":"Mateo Cruz"})"));
     check(query_entries(mateo).empty());
     Reply after_snapshot(page.sim.snapshot());
@@ -1575,7 +2433,7 @@ void test_settings_agent_full_loop() {
     check(restored.size() == 1);
     check(restored[0].at("key").text() == "m24" && restored[0].at("action").text() == "restore");
     check(restored[0].at("generation").number<uint64_t>().value_or(0) > old_delete_generation);
-    check(page.active_tab == "notifications" && page.project.value == word("Kovar UI workspace"));
+    check(page.active_tab == "notifications" && page.project.value == word("Kova UI workspace"));
     check(page.mateo_present && page.member_count == 24 && page.priya_role.value == word("member"));
     check(page.weekly_digest.value == flag(false));
     check(page.mateo_name_handle.generation > old_delete_generation);
@@ -1660,7 +2518,7 @@ void test_settings_invalid_batch() {
     check(result.code() == "invalid_structure");
     check(result.at("failed_step").at("index").number<size_t>() == 1);
     check(result.at("steps").items().empty());
-    check(page.project.value == word("Kovar UI"));
+    check(page.project.value == word("Kova UI"));
     check(page.priya_role.value == word("member"));
     check(page.sim.history() == "[]");
     record_case("settings_page.invalid_batch", "not_required");
@@ -1972,6 +2830,12 @@ void test_release_gate() {
     check(!sim.has_layout_overflow(), "dashboard layout overflow");
     check(!sim.has_overlapping_hitboxes(), "dashboard sibling hitboxes overlap");
 
+    // Populate the paragraph cache for both texts before checking warm-frame allocations.
+    for (const uint64_t value : {1001, 1002}) {
+        sim.set_signal(text_signal, {I64, value, {}});
+        (void)sim.commit();
+    }
+
     const auto run = [&](DirtyTier tier, SignalId signal, MountOpcode opcode) {
         std::array<double, samples> latencies{};
         for (size_t i = 0; i < samples + 64; ++i) {
@@ -2002,10 +2866,300 @@ void test_release_gate() {
 #endif
 }
 
+NodeId reference_hit_test(const LayoutPipeline& layout, NodeId id, float x, float y) {
+    if (id == kNoNode || !layout.contains(id)) return kNoNode;
+    const auto& node = layout.node(id);
+    if (node.inactive || node.style.composite.opacity <= 0.0f) return kNoNode;
+    const auto& box = node.hitbox.rect;
+    const bool inside = x >= box.x && y >= box.y && x < box.x + box.w && y < box.y + box.h;
+    if (!inside && (node.primitive == PrimitiveKind::Scroll || node.primitive == PrimitiveKind::VirtualList))
+        return kNoNode;
+    NodeId top = kNoNode;
+    uint32_t rank = 0;
+    for (NodeId child = node.first_child; child != kNoNode; child = layout.node(child).next_sibling) {
+        const auto child_rank = layout.node(child).hitbox.z_index;
+        if (top != kNoNode && child_rank < rank) continue;
+        if (const auto target = reference_hit_test(layout, child, x, y); target != kNoNode) {
+            top = target;
+            rank = child_rank;
+        }
+    }
+    if (top != kNoNode) return top;
+    return inside ? id : kNoNode;
+}
+
+void test_spatial_hit_grid_parity_and_throughput() {
+    SimWindow sim({1600, 1000});
+    NodeSpec root_spec = box(1600, 1000);
+    root_spec.style.direction = Direction::Column;
+    const NodeId root = sim.create_node(kNoNode, root_spec);
+
+    Style row_style;
+    row_style.width = 1600;
+    row_style.height = 36;
+    row_style.direction = Direction::Row;
+    const auto row_arch = StyleArchetype::create(row_style);
+
+    Style panel_style;
+    panel_style.width = 40;
+    panel_style.height = 36;
+    panel_style.direction = Direction::Column;
+    const auto panel_arch = StyleArchetype::create(panel_style);
+
+    Style leaf_style;
+    leaf_style.width = 38;
+    leaf_style.height = 4;
+    const auto leaf_arch = StyleArchetype::create(leaf_style);
+
+    std::vector<NodeId> panels;
+    for (int r = 0; r < 24; ++r) {
+        NodeSpec rspec;
+        rspec.style_archetype = row_arch;
+        const NodeId row = sim.create_node(root, std::move(rspec));
+        for (int c = 0; c < 40; ++c) {
+            NodeSpec pspec;
+            pspec.style_archetype = panel_arch;
+            if ((r + c) % 17 == 0) {
+                pspec.style = panel_style;
+                pspec.style.order = (c % 3) - 1;
+            }
+            const NodeId panel = sim.create_node(row, std::move(pspec));
+            panels.push_back(panel);
+            for (int k = 0; k < 9; ++k) {
+                NodeSpec lspec;
+                lspec.primitive = PrimitiveKind::Text;
+                lspec.text = "cell";
+                lspec.style_archetype = leaf_arch;
+                (void)sim.create_node(panel, std::move(lspec));
+            }
+        }
+    }
+
+    // Add a clipped Scroll container with scrolled children, an Overlay placed before flow siblings,
+    // an inactive subtree, and a zero-opacity subtree.
+    NodeSpec scroll_spec = box(320, 80);
+    scroll_spec.primitive = PrimitiveKind::Scroll;
+    const NodeId scroll = sim.create_node(root, scroll_spec);
+    NodeSpec overlay_before_flow = box(90, 40);
+    overlay_before_flow.primitive = PrimitiveKind::Overlay;
+    overlay_before_flow.style.overlay_x = 12;
+    overlay_before_flow.style.overlay_y = 8;
+    const NodeId scroll_overlay = sim.create_node(scroll, overlay_before_flow);
+    for (int i = 0; i < 8; ++i) {
+        (void)sim.create_node(scroll, box(300, 28));
+    }
+    NodeSpec root_overlay_spec = box(180, 120);
+    root_overlay_spec.primitive = PrimitiveKind::Overlay;
+    root_overlay_spec.style.overlay_x = 420;
+    root_overlay_spec.style.overlay_y = 260;
+    const NodeId modal_overlay = sim.create_node(root, root_overlay_spec);
+
+    (void)sim.commit();
+    sim.scroll_node(scroll, 0, 35);
+    sim.set_subtree_inactive(panels[5], true);
+    auto hidden_style = sim.layout().node(panels[9]).style;
+    hidden_style.composite.opacity = 0.0f;
+    sim.set_style(panels[9], hidden_style);
+    (void)sim.commit();
+
+    check(sim.hit_test(450, 300) == modal_overlay, "overlay must win over underlying flow panels");
+    check(sim.hit_test(20, 24 * 36 + 10) == scroll_overlay, "overlay inside scroll must win over scrolled flow");
+
+    // Verify 100% parity across 2,000 pseudo-random points (including negative, boundary, and out-of-bounds).
+    uint64_t rng = 0x9e3779b97f4a7c15ull;
+    const auto next_u32 = [&]() {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return static_cast<uint32_t>((rng * 0x2545f4914f6cdd1dull) >> 32);
+    };
+    std::vector<std::pair<float, float>> queries;
+    queries.reserve(2048);
+    for (int i = 0; i < 2048; ++i) {
+        const float qx = (static_cast<float>(next_u32() % 18000) / 10.0f) - 100.0f;
+        const float qy = (static_cast<float>(next_u32() % 12000) / 10.0f) - 100.0f;
+        queries.emplace_back(qx, qy);
+        const NodeId expected = reference_hit_test(sim.layout(), root, qx, qy);
+        const NodeId actual = sim.hit_test(qx, qy);
+        check(actual == expected, "spatial hit grid diverged from reference tree traversal");
+    }
+
+    // Paint-only commits must keep warm hit_test at zero heap allocations.
+    sim.set_style(panels[0], [&] {
+        auto s = sim.layout().node(panels[0]).style;
+        s.paint.bg = 0x336699ff;
+        return s;
+    }());
+    (void)sim.commit();
+    observed_allocations = 0;
+    count_allocations = true;
+    NodeId sink = 0;
+    for (int i = 0; i < 256; ++i) {
+        sink ^= sim.hit_test(queries[static_cast<size_t>(i)].first, queries[static_cast<size_t>(i)].second);
+    }
+    count_allocations = false;
+    check(observed_allocations == 0 && sink != UINT32_MAX, "warm spatial hit_test must not allocate on the heap");
+
+    // Uncommitted deactivation must immediately reflect in hit_test via tree fallback.
+    const NodeId before_deactivate = sim.hit_test(450, 300);
+    check(before_deactivate == modal_overlay);
+    sim.set_subtree_inactive(modal_overlay, true);
+    check(sim.hit_test(450, 300) != modal_overlay, "uncommitted set_subtree_inactive must take effect immediately");
+    (void)sim.commit();
+    check(sim.hit_test(450, 300) == reference_hit_test(sim.layout(), root, 450, 300));
+
+    // Measure Release throughput: spatial grid vs reference tree walk over 4,096 queries.
+    for (const auto& [qx, qy] : queries) (void)sim.layout().node(root);
+    (void)reference_hit_test(sim.layout(), root, 100, 100);
+    const auto tr0 = std::chrono::steady_clock::now();
+    uint64_t acc_ref = 0;
+    for (int rep = 0; rep < 2; ++rep) {
+        for (const auto& [qx, qy] : queries) acc_ref += reference_hit_test(sim.layout(), root, qx, qy);
+    }
+    const auto tr1 = std::chrono::steady_clock::now();
+    (void)sim.hit_test(100, 100);
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t acc_grid = 0;
+    for (int rep = 0; rep < 2; ++rep) {
+        for (const auto& [qx, qy] : queries) acc_grid += sim.hit_test(qx, qy);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    check(acc_grid == acc_ref);
+    const double ref_ns = std::chrono::duration<double, std::nano>(tr1 - tr0).count() / (queries.size() * 2.0);
+    const double grid_ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / (queries.size() * 2.0);
+    std::cout << std::fixed << std::setprecision(2)
+              << "10k-node hit_test: tree " << ref_ns << " ns/query -> spatial_grid " << grid_ns << " ns/query\n";
+}
+
+void test_hot_cold_split_and_style_archetype_cow() {
+    check(LayoutPipeline::hot_node_size() <= 352, "hot node struct must remain compact");
+
+    Style shared_base;
+    shared_base.width = 48;
+    shared_base.height = 24;
+    shared_base.padding = Edges::all(4);
+    shared_base.paint.bg = 0x112233ff;
+    const auto arch = StyleArchetype::create(shared_base);
+
+    LayoutPipeline layout({400, 300});
+    const auto root = layout.create_node(kNoNode, box(400, 300));
+    std::vector<NodeId> items;
+    for (int i = 0; i < 32; ++i) {
+        NodeSpec spec;
+        spec.primitive = PrimitiveKind::Text;
+        spec.text = "item";
+        spec.style_archetype = arch;
+        items.push_back(layout.create_node(root, std::move(spec)));
+        check(layout.is_style_shared(items.back()), "archetype-backed node should share base style");
+    }
+    (void)layout.commit();
+
+    // Paint-only and composite-only updates must NOT detach the shared StyleArchetype.
+    layout.set_paint(items[0], {.bg = 0x445566ff, .radius = 4});
+    check(layout.is_style_shared(items[0]), "set_paint must not COW-detach base style");
+    auto comp_only = layout.node(items[1]).style;
+    comp_only.composite.opacity = 0.5f;
+    layout.set_style(items[1], comp_only);
+    check(layout.is_style_shared(items[1]), "composite-only set_style must not COW-detach base style");
+
+    // Layout-affecting set_style detaches only the mutated node.
+    auto detached = layout.node(items[2]).style;
+    detached.width = 96;
+    layout.set_style(items[2], detached);
+    check(!layout.is_style_shared(items[2]), "layout mutation must COW-detach target node");
+    check(layout.is_style_shared(items[3]), "sibling archetype sharing must remain intact");
+    (void)layout.commit();
+
+    // Simultaneous RetainedNode references remain address-stable across sibling lookups.
+    const auto& root_ref = layout.node(root);
+    const auto& item0_ref = layout.node(items[0]);
+    const auto& item2_ref = layout.node(items[2]);
+    check(root_ref.first_child == items[0] && item0_ref.style.paint.bg == 0x445566ff &&
+          item2_ref.bounds.w == 96, "retained mirror must sync paint and detached layout");
+
+    // Rebinding an archetype reclaims detached owned_style storage.
+    layout.set_style_archetype(items[2], arch);
+    check(layout.is_style_shared(items[2]), "set_style_archetype must restore COW sharing");
+    (void)layout.commit();
+    check(layout.node(items[2]).bounds.w == 48, "restored archetype must relayout to shared width");
+
+    // SimWindow HIR style_constants share archetypes even with reactive Paint/Text bindings.
+    SimWindow sim({200, 100});
+    const auto bg_sig = sim.create_signal({U32, 0x223344ff, {}});
+    ViewHirUnit unit;
+    unit.field_imports = {{1, 0, SignalHandle8, 8, 0, 8}};
+    unit.style_constants = {{{{PropertyId::Width, DIRTY_LAYOUT, f32(60)},
+                              {PropertyId::Height, DIRTY_LAYOUT, f32(20)}}}};
+    auto& nodes = unit.templates.emplace_back().nodes;
+    nodes.push_back(hir_node(1));
+    auto leaf = hir_node(2, PrimitiveKind::Text);
+    leaf.style_idx = 0;
+    leaf.props = {{PropertyId::Text, DIRTY_LAYOUT, {GermanString24, 0, "ok"}}};
+    leaf.rx_bindings = {{PropertyId::Bg, DIRTY_PAINT, {{ExprOp::ReadSignal, {}, 0}}}};
+    nodes[0].children.push_back(child(1));
+    nodes.push_back(std::move(leaf));
+    HirHostBindings host;
+    host.resolve_signal = [&](const FieldImport&) { return bg_sig; };
+    sim.mount_view_hir(unit, std::move(host));
+    const NodeId mounted_leaf = sim.layout().node(sim.layout().root()).first_child;
+    check(sim.layout().is_style_shared(mounted_leaf), "HIR style_constants with Paint rx must stay shared");
+}
+
+
+void test_lazy_subtree_prepaint() {
+    SimWindow sim({900, 640});
+    NodeSpec clip_spec = box(900, 640);
+    clip_spec.primitive = PrimitiveKind::Scroll;
+    const NodeId clip = sim.create_node(kNoNode, clip_spec);
+
+    Style col_style;
+    col_style.width = 900;
+    col_style.height = 28.0f * 256.0f;
+    col_style.direction = Direction::Column;
+    NodeSpec col_spec;
+    col_spec.style = col_style;
+    const NodeId col = sim.create_node(clip, col_spec);
+
+    std::vector<NodeId> rows;
+    rows.reserve(256);
+    for (int i = 0; i < 256; ++i) {
+        NodeSpec rspec = box(900, 28);
+        rows.push_back(sim.create_node(col, rspec));
+    }
+    (void)sim.commit();
+    check(sim.hit_test(100, 14) == rows[0]);
+
+    // Multiple consecutive container translations without queries must coalesce prepaint with 0 heap allocs.
+    for (int step = 1; step <= 10; ++step) {
+        Style moved = col_style;
+        moved.composite.ty = -28.0f * static_cast<float>(step);
+        sim.set_style(col, moved);
+        const auto batch = sim.commit();
+        check(batch.size() == 1 && sim.last_commit_relayout_nodes() == 0);
+        check(sim.frame_heap_allocs() == 0);
+    }
+    // Delayed hit_test and node() must materialize exact world hitboxes after 10 coalesced translations (-280 px).
+    check(sim.hit_test(100, 14) == rows[10], "lazy prepaint must flush exact hit_test after coalesced translations");
+    check(sim.layout().node(rows[10]).hitbox.rect.y == 0.0f, "lazy prepaint must flush exact RetainedNode hitbox");
+    check(!sim.has_overlapping_hitboxes() && !sim.has_layout_overflow());
+
+    // Translate outer container, then mutate a nested child before querying hit_test.
+    Style moved_again = col_style;
+    moved_again.composite.ty = -28.0f * 5.0f;
+    sim.set_style(col, moved_again);
+    (void)sim.commit();
+    auto child_style = box(900, 28).style;
+    child_style.composite.tx = 50.0f;
+    sim.set_style(rows[5], child_style);
+    (void)sim.commit();
+    check(sim.hit_test(25, 14) == col, "shifted row[5] left gap should hit parent col");
+    check(sim.hit_test(75, 14) == rows[5], "shifted row[5] should hit at translated x");
+}
+
 void write_case_results(const std::filesystem::path& path) {
-    using kovar::conformance::CaseResults;
-    const auto suite = kovar::conformance::verify_settings_suite(
-        std::filesystem::path(KOVAR_SOURCE_DIR) / "conformance/fixtures");
+    using kova::conformance::CaseResults;
+    const auto suite = kova::conformance::verify_settings_suite(
+        std::filesystem::path(KOVA_SOURCE_DIR) / "conformance/fixtures");
     CaseResults results{
         .host = "sim",
         .input_digest = suite.input_digest,
@@ -2013,14 +3167,14 @@ void write_case_results(const std::filesystem::path& path) {
         .policy_digest = suite.policy_digest,
         .cases = case_results,
     };
-    const auto errors = kovar::conformance::validate_case_results(results, suite);
+    const auto errors = kova::conformance::validate_case_results(results, suite);
     if (!errors.empty()) {
         for (const auto& error : errors) std::cerr << error << '\n';
         check(false, "executed Settings case results are incomplete");
     }
     if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    output << kovar::conformance::serialize_case_results(results) << '\n';
+    output << kova::conformance::serialize_case_results(results) << '\n';
     output.close();
     check(output.good(), "write executed Settings case results");
 }
@@ -2032,9 +3186,17 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--case-results")
         result_path = argv[2];
     else
-        check(argc == 1, "usage: kovar_ui_sim_pipeline_tests [--case-results <file>]");
+        check(argc == 1, "usage: kova_ui_sim_pipeline_tests [--case-results <file>]");
 
     test_mount_abi();
+    test_accessibility_metadata();
+    test_virtual_accessibility();
+    test_owned_virtual_accessibility_clipping();
+    test_layout_commit_retries_after_snapshot_allocation_failure();
+    test_layout_commit_removes_provider_during_text_measurement();
+    test_owned_virtual_accessibility_lifetime();
+    test_agent_virtual_accessibility();
+    test_hir_virtual_accessibility();
     test_dirty_tiers();
     test_flex_layout();
     test_stack_flex_minimums();
@@ -2048,6 +3210,15 @@ int main(int argc, char** argv) {
     test_sim_agent_generation_scope();
     test_sim_agent_detach_during_callbacks();
     test_sim_agent_generation_across_attachments();
+    test_rich_input();
+    test_deferred_pointer_cancel();
+    test_dock_prune_retries_after_blur_route_allocation_failure();
+    test_rich_hir_input();
+    test_cursor_composition();
+    test_transfer_service();
+    test_rich_focus_and_text_input();
+    test_subtree_deactivation_retries_after_blur_route_allocation_failure();
+    test_sim_text_input();
     test_settings_agent_full_loop();
     test_settings_agent_denied_and_expired();
     test_settings_reject_after_commit();
@@ -2056,6 +3227,9 @@ int main(int argc, char** argv) {
     test_settings_agent_trace_budget();
     test_view_hir_and_trace();
     test_signal_retries_failed_each_plan();
+    test_hot_cold_split_and_style_archetype_cow();
+    test_spatial_hit_grid_parity_and_throughput();
+    test_lazy_subtree_prepaint();
     test_release_gate();
     if (result_path) write_case_results(*result_path);
 }

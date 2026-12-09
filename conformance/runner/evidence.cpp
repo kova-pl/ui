@@ -1,7 +1,7 @@
 #include "evidence.hpp"
 
-#include "kovar/common/json.hpp"
-#include "kovar/common/sha256.hpp"
+#include "kova/common/json.hpp"
+#include "kova/common/sha256.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace kovar::conformance {
+namespace kova::conformance {
 namespace {
 
 namespace fs = std::filesystem;
@@ -126,7 +126,7 @@ EvidenceRecord parse_record(const Json& json, size_t line) {
         "schema", "input_digest", "build_digest", "policy_digest", "host",
         "case_id", "status", "approval", "trace",
     });
-    require(text(json.at("schema"), "evidence schema") == "kovar.ui.evidence.v1",
+    require(text(json.at("schema"), "evidence schema") == "kova.ui.evidence.v1",
             "line " + std::to_string(line) + ": unsupported evidence schema");
     EvidenceRecord record;
     record.input_digest = text(json.at("input_digest"), "evidence input_digest");
@@ -166,7 +166,7 @@ EvidenceRecord parse_record(const Json& json, size_t line) {
 std::string compute_evidence_build_digest(
     std::string_view host, std::span<const uint8_t> host_build,
     const SettingsConformance& suite) {
-    std::string canonical = "kovar.ui.evidence.build.v1";
+    std::string canonical = "kova.ui.evidence.build.v1";
     const auto append = [&](std::string_view value) {
         canonical += '\0';
         canonical += std::to_string(value.size());
@@ -197,7 +197,7 @@ EvidenceRecord make_evidence_record(
 }
 
 std::string serialize_evidence_record(const EvidenceRecord& record) {
-    return "{\"schema\":\"kovar.ui.evidence.v1\",\"input_digest\":" +
+    return "{\"schema\":\"kova.ui.evidence.v1\",\"input_digest\":" +
            quote(record.input_digest) + ",\"build_digest\":" +
            quote(record.build_digest) + ",\"policy_digest\":" +
            quote(record.policy_digest) + ",\"host\":" + quote(record.host) +
@@ -255,7 +255,7 @@ CaseResults read_case_results_json(std::string_view contents) {
         "schema", "host", "input_digest", "view_digest", "policy_digest", "cases",
     });
     require(text(json.at("schema"), "case result schema") ==
-                "kovar.ui.case_results.v1",
+                "kova.ui.case_results.v1",
             "unsupported case result schema");
     CaseResults result;
     result.host = text(json.at("host"), "case result host");
@@ -310,7 +310,7 @@ std::string serialize_case_results(const CaseResults& results) {
     for (const auto& item : results.cases) cases.push_back(&item);
     std::ranges::sort(cases, {}, &CaseResult::case_id);
     std::string result =
-        "{\"schema\":\"kovar.ui.case_results.v1\",\"host\":" + quote(results.host) +
+        "{\"schema\":\"kova.ui.case_results.v1\",\"host\":" + quote(results.host) +
         ",\"input_digest\":" + quote(results.input_digest) +
         ",\"view_digest\":" + quote(results.view_digest) +
         ",\"policy_digest\":" + quote(results.policy_digest) + ",\"cases\":[";
@@ -440,4 +440,4 @@ EvidenceValidation validate_evidence(
     return result;
 }
 
-} // namespace kovar::conformance
+} // namespace kova::conformance

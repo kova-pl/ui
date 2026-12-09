@@ -18,4 +18,4 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "kovar-android"
+rootProject.name = "kova-android"

@@ -1,8 +1,8 @@
 #include "settings_suite.hpp"
 
-#include "kovar/common/json.hpp"
-#include "kovar/common/sha256.hpp"
-#include "kovar/view_backend/agent_schema.hpp"
+#include "kova/common/json.hpp"
+#include "kova/common/sha256.hpp"
+#include "kova/view_backend/agent_schema.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,7 +17,7 @@
 #include <string_view>
 #include <utility>
 
-namespace kovar::conformance {
+namespace kova::conformance {
 namespace {
 
 namespace fs = std::filesystem;
@@ -298,7 +298,7 @@ std::optional<SourceSpan> read_span(const Json& value) {
     span.col = number<uint32_t>(value.at("col"), "agent source column");
     span.end_line = number<uint32_t>(value.at("end_line"), "agent source end line");
     span.end_col = number<uint32_t>(value.at("end_col"), "agent source end column");
-    require(span.file.starts_with("/kovar-ws/") && span.line && span.col &&
+    require(span.file.starts_with("/kova-ws/") && span.line && span.col &&
             span.end_line && span.end_col,
             "invalid agent source span");
     return span;
@@ -2469,4 +2469,4 @@ SettingsConformance verify_settings_suite(const fs::path& fixtures_directory) {
     return result;
 }
 
-} // namespace kovar::conformance
+} // namespace kova::conformance

@@ -1,13 +1,13 @@
-#include "kovar/view_backend/agent_schema.hpp"
+#include "kova/view_backend/agent_schema.hpp"
 
-#include "kovar/common/json.hpp"
-#include "kovar/common/sha256.hpp"
+#include "kova/common/json.hpp"
+#include "kova/common/sha256.hpp"
 
 #include <algorithm>
 #include <iostream>
 #include <source_location>
 
-using namespace kovar::view_backend;
+using namespace kova::view_backend;
 using enum AgentPolicy;
 
 namespace {
@@ -42,7 +42,7 @@ ViewHirUnit settings() {
     root.nodes[0].children = {{ChildKind::Node, 1}, {ChildKind::Node, 2}, {ChildKind::Node, 3}};
     root.nodes[3].children = {{ChildKind::Node, 4}};
     root.nodes[1].primitive = PrimitiveKind::Input;
-    root.nodes[1].source_span = {"/kovar-ws/kovar-ui/settings.kova", 4, 3, 4, 29};
+    root.nodes[1].source_span = {"/kova-ws/kova-ui/settings.kova", 4, 3, 4, 29};
 
     AgentNodeDescriptor container;
     container.template_id = 4;
@@ -99,9 +99,9 @@ void generates_settings_sidecar() {
     const auto hir = serialize_view_hir_json(unit);
     check(parse_view_hir_json(hir) == unit);
     const auto sidecar_json = generate_view_hir_agent_sidecar(hir, true);
-    const auto json = kovar::common::JsonReader(sidecar_json).read();
+    const auto json = kova::common::JsonReader(sidecar_json).read();
     check(json.at("schema").text() == kAgentSchema);
-    check(json.at("view_digest").text() == kovar::common::sha256_hex(hir));
+    check(json.at("view_digest").text() == kova::common::sha256_hex(hir));
     check(json.at("schema_digest").text().size() == 64 && json.at("policy_digest").text().size() == 64);
 
     const auto& nodes = json.at("nodes").items();
@@ -112,7 +112,7 @@ void generates_settings_sidecar() {
     check(nodes[1].at("policy_kind").text() == "Secret");
     check(nodes[1].at("confirmation_prompt").text() == "Update settings?; Replace the token?");
     check(nodes[1].at("actions").items().size() == 2);
-    check(nodes[1].at("source_span").at("file").text() == "/kovar-ws/kovar-ui/settings.kova");
+    check(nodes[1].at("source_span").at("file").text() == "/kova-ws/kova-ui/settings.kova");
     check(nodes[2].at("policy_kind").text() == "Confirm");
     check(nodes[2].at("label").text() == "Save\nchanges");
     check(sidecar_json.find("Recovery") == sidecar_json.npos);
@@ -120,7 +120,7 @@ void generates_settings_sidecar() {
     auto reordered = unit;
     std::ranges::reverse(reordered.agent_descriptors);
     const auto reordered_json = generate_view_hir_agent_sidecar(serialize_view_hir_json(reordered));
-    const auto reordered_sidecar = kovar::common::JsonReader(reordered_json).read();
+    const auto reordered_sidecar = kova::common::JsonReader(reordered_json).read();
     check(reordered_sidecar.at("schema_digest").text() == json.at("schema_digest").text());
     check(reordered_sidecar.at("policy_digest").text() == json.at("policy_digest").text());
     check(verify_view_hir_agent_sidecar(hir, sidecar_json).nodes.size() == 3);
@@ -145,7 +145,7 @@ void hides_unknown_origin() {
     check(projected[2].descriptor.actions.empty());
     const auto hir = serialize_view_hir_json(unit);
     const auto sidecar = generate_view_hir_agent_sidecar(hir);
-    const auto json = kovar::common::JsonReader(sidecar).read();
+    const auto json = kova::common::JsonReader(sidecar).read();
     check(json.at("nodes").items().size() == 2 && sidecar.find("d:4:3") == sidecar.npos);
 }
 

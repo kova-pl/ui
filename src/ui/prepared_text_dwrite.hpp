@@ -1,10 +1,10 @@
 #pragma once
 
-#include "kovar/ui/prepared_text.hpp"
+#include "kova/ui/prepared_text.hpp"
 
 #include <dwrite.h>
 
-namespace kovar::ui {
+namespace kova::ui {
 
 struct DirectWriteRun {
     std::shared_ptr<IDWriteFontFace> face;
@@ -18,4 +18,4 @@ struct DirectWriteRun {
 };
 using DirectWriteRuns = std::vector<DirectWriteRun>;
 
-} // namespace kovar::ui
+} // namespace kova::ui
