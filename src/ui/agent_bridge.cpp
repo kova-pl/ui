@@ -407,11 +407,13 @@ std::optional<CodecId> value_codec(const Node& node) {
 }
 
 bool object_shape(const Json& json, std::initializer_list<std::string_view> keys, bool exact = true) {
-    const auto* object = std::get_if<Json::Object>(&json.value);
-    return object && (!exact || object->size() == keys.size()) &&
-        std::ranges::all_of(*object, [&](const auto& member) {
-            return std::ranges::find(keys, member.first) != keys.end();
-        });
+    if (!json.is_object()) return false;
+    const auto object = json.fields();
+    if (exact && object.size() != keys.size()) return false;
+    for (const auto& [name, _] : object) {
+        if (std::ranges::find(keys, name) == keys.end()) return false;
+    }
+    return true;
 }
 
 bool utf8(std::string_view text) {
@@ -426,8 +428,9 @@ bool utf8(std::string_view text) {
 }
 
 std::optional<AgentAddress> parse_address(const Json& json) {
-    if (const auto* text = std::get_if<std::string>(&json.value)) {
-        if (!trim(*text).empty() && utf8(*text)) return AgentAddress{*text};
+    if (json.is_string()) {
+        const auto text = json.text_view();
+        if (!trim(text).empty() && utf8(text)) return AgentAddress{std::string(text)};
     } else if (object_shape(json, {"idx", "generation"})) {
         const auto idx = json.at("idx").number<uint32_t>();
         const auto generation = json.at("generation").number<uint64_t>();
@@ -438,19 +441,19 @@ std::optional<AgentAddress> parse_address(const Json& json) {
 
 template<class T>
 std::optional<T> decimal_string(const Json& json) {
-    const auto* str = std::get_if<std::string>(&json.value);
-    if (!str) return {};
+    if (!json.is_string()) return {};
+    const auto str = json.text_view();
     T value;
-    const auto result = std::from_chars(str->data(), str->data() + str->size(), value);
-    if (result.ec != std::errc{} || result.ptr != str->data() + str->size() ||
-        *str != std::to_string(value)) return {};
+    const auto result = std::from_chars(str.data(), str.data() + str.size(), value);
+    if (result.ec != std::errc{} || result.ptr != str.data() + str.size() ||
+        str != std::to_string(value)) return {};
     return value;
 }
 
 std::optional<Literal> codec_value(const Json& json, CodecId codec) {
     switch (codec) {
         case CodecId::Bool:
-            if (auto value = std::get_if<bool>(&json.value)) return Literal{codec, *value, {}};
+            if (json.is_bool()) return Literal{codec, json.flag(), {}};
             break;
         case CodecId::I32:
             if (auto value = json.number<int32_t>()) return Literal{codec, uint32_t(*value), {}};
@@ -474,8 +477,10 @@ std::optional<Literal> codec_value(const Json& json, CodecId codec) {
                 return Literal{codec, std::bit_cast<uint64_t>(*value), {}};
             break;
         case CodecId::GermanString24:
-            if (const auto* value = std::get_if<std::string>(&json.value); value && utf8(*value))
-                return Literal{codec, 0, *value};
+            if (json.is_string()) {
+                const auto value = json.text_view();
+                if (utf8(value)) return Literal{codec, 0, std::string(value)};
+            }
             break;
         case CodecId::SignalHandle8: break;
     }
@@ -1067,8 +1072,8 @@ struct AgentBridge::Impl {
             return Failure{"invalid_structure", {{"expected", json_quote("{ref, action, args}")}}};
         const auto address = parse_address(step.at("ref"));
         const auto action = step.at("action").text();
-        const auto* args = std::get_if<Json::Array>(&step.at("args").value);
-        if (!address || action.empty() || !utf8(action) || !args)
+        const auto args_json = step.at("args");
+        if (!address || action.empty() || !utf8(action) || !args_json.is_array())
             return Failure{"invalid_structure", {{"expected", json_quote("{ref, action: string, args: array}")}}};
         const auto resolved = resolve(*address, action);
         if (resolved.code == "ambiguous_target")
@@ -1098,11 +1103,12 @@ struct AgentBridge::Impl {
         const bool value_argument = codec ? !codecs.empty() && codecs.front() == codec : codecs.size() == 1;
         const bool check_domain = !assertion && action != "restore" && action != "remove" &&
             (action == "set_value" || value_argument || node->descriptor().value_domain.kind == AgentDomainKind::ClosedItems);
-        if (args->size() != codecs.size()) return invalid_args(*node, codecs, check_domain);
+        const auto args = args_json.items();
+        if (args.size() != codecs.size()) return invalid_args(*node, codecs, check_domain);
 
         PreparedStep result{node, action, {}};
         for (size_t i = 0; i < codecs.size(); ++i) {
-            auto value = codec_value((*args)[i], codecs[i]);
+            auto value = codec_value(args[i], codecs[i]);
             if (!value || (((i == 0 && check_domain) || codecs[i] == CodecId::EnumTag32) &&
                            !in_domain(*value, node->descriptor().value_domain))) {
                 return invalid_args(*node, codecs, check_domain || codecs[i] == CodecId::EnumTag32);
@@ -1833,7 +1839,7 @@ std::string AgentBridge::query(std::string_view request, std::stop_token cancel)
         const auto json = common::JsonReader(request).read();
         if (!object_shape(json, {"text", "kind", "within", "from", "closed", "probe_closed"}, false))
             throw std::invalid_argument("query shape");
-        for (const auto& [key, value] : std::get<Json::Object>(json.value)) {
+        for (const auto& [key, value] : json.fields()) {
             if (key == "within") {
                 query_request.within = parse_address(value);
                 if (!query_request.within) throw std::invalid_argument("query within");
@@ -1842,13 +1848,11 @@ std::string AgentBridge::query(std::string_view request, std::stop_token cancel)
                 if (!from) throw std::invalid_argument("query cursor");
                 query_request.from = *from;
             } else if (key == "closed" || key == "probe_closed") {
-                const auto* closed = std::get_if<bool>(&value.value);
-                if (!closed) throw std::invalid_argument("query closed");
-                (key == "closed" ? query_request.closed : query_request.probe_closed) = *closed;
+                if (!value.is_bool()) throw std::invalid_argument("query closed");
+                (key == "closed" ? query_request.closed : query_request.probe_closed) = value.flag();
             } else {
-                const auto* text = std::get_if<std::string>(&value.value);
-                if (!text || !utf8(*text)) throw std::invalid_argument("query text");
-                (key == "text" ? query_request.text : query_request.kind) = *text;
+                if (!value.is_string() || !utf8(value.text_view())) throw std::invalid_argument("query text");
+                (key == "text" ? query_request.text : query_request.kind) = value.text();
             }
         }
     } catch (const std::runtime_error&) {
@@ -1945,15 +1949,19 @@ std::string AgentBridge::act(std::string_view request, std::stop_token cancel) {
     Json json;
     try { json = common::JsonReader(request).read(); }
     catch (const std::runtime_error&) { return result.json({}, {}, Failure{"invalid_structure", {}}); }
-    const auto* steps = std::get_if<Json::Array>(&json.at("steps").value);
-    if (!object_shape(json, {"steps"}) || !steps)
+    const auto steps_json = json.at("steps");
+    if (!object_shape(json, {"steps"}) || !steps_json.is_array())
         return result.json({}, {}, Failure{"invalid_structure", {{"expected", json_quote("{steps: array}")}}});
 
+    const auto steps = steps_json.items();
     std::vector<PreparedStep> preflight;
-    for (size_t i = 0; i < steps->size(); ++i) {
-        auto step = impl_->prepare((*steps)[i]);
+    preflight.reserve(steps.size());
+    size_t i = 0;
+    for (const auto step_json : steps) {
+        auto step = impl_->prepare(step_json);
         if (const auto* failure = std::get_if<Failure>(&step)) return result.json({}, i, *failure);
         preflight.push_back(std::get<PreparedStep>(std::move(step)));
+        ++i;
     }
 
     for (size_t index = 0; index < preflight.size(); ++index) {

@@ -66,10 +66,10 @@ CliResult run(std::vector<std::string> args) {
     return result;
 }
 
-const Json* entry_with_label(const Json& snapshot, std::string_view label) {
+std::optional<Json> entry_with_label(const Json& snapshot, std::string_view label) {
     for (const auto& entry : snapshot.items())
-        if (entry.at("label").text() == label) return &entry;
-    return nullptr;
+        if (entry.at("label").text() == label) return entry;
+    return std::nullopt;
 }
 
 std::string pretty_json(std::string_view compact) {
@@ -139,7 +139,7 @@ void test_agent_session() {
     check(result.status == 0 && result.lines.size() == 6, "agent CLI session did not emit ordered results");
 
     const auto initial = JsonReader(result.lines[0]).read();
-    const auto* initial_entry = entry_with_label(initial, "Name");
+    const auto initial_entry = entry_with_label(initial, "Name");
     check(initial_entry && initial_entry->at("section_chain").items().size() == 1);
 
     const auto acted = JsonReader(result.lines[1]).read();
@@ -148,7 +148,7 @@ void test_agent_session() {
     check(acted.at("steps").items()[0].at("action").text() == "set_value");
 
     const auto updated = JsonReader(result.lines[2]).read();
-    const auto* updated_entry = entry_with_label(updated, "Name");
+    const auto updated_entry = entry_with_label(updated, "Name");
     check(updated_entry && updated_entry->at("value").text() == "Ada");
 
     const auto history = JsonReader(result.lines[3]).read();
@@ -158,7 +158,7 @@ void test_agent_session() {
     check(undone.at("reverted_entry_ids").items().size() == 1);
 
     const auto restored = JsonReader(result.lines[5]).read();
-    const auto* restored_entry = entry_with_label(restored, "Name");
+    const auto restored_entry = entry_with_label(restored, "Name");
     check(restored_entry && restored_entry->at("value").text().empty());
 }
 
@@ -173,7 +173,7 @@ void test_pretty_document_sidecar() {
     const auto result = run({"--agent", view.string(), "--sidecar", manifest.string(), "--snapshot"});
     check(result.status == 0 && result.lines.size() == 1);
     const auto snapshot = JsonReader(result.lines[0]).read();
-    check(entry_with_label(snapshot, "Name") != nullptr);
+    check(entry_with_label(snapshot, "Name").has_value());
 }
 
 void test_jsonl_record_sidecar() {
@@ -188,7 +188,7 @@ void test_jsonl_record_sidecar() {
     const auto result = run({"--agent", view.string(), "--sidecar", manifest.string(), "--snapshot"});
     check(result.status == 0 && result.lines.size() == 1);
     const auto snapshot = JsonReader(result.lines[0]).read();
-    check(entry_with_label(snapshot, "Name") != nullptr);
+    check(entry_with_label(snapshot, "Name").has_value());
 }
 
 } // namespace

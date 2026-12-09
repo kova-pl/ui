@@ -76,17 +76,17 @@ std::string tool_index() {
 
 std::string tool_result(const std::string& wire) {
     const auto json = common::JsonReader(wire).read();
-    const bool failed = !json.at("code").source.empty() ||
-                        (!json.at("ok").source.empty() && !json.at("ok").flag());
+    const bool failed = json.at("code").present() ||
+                        (json.at("ok").present() && !json.at("ok").flag());
     auto body = "{\"content\":[{\"type\":\"text\",\"text\":" + json_quote(wire) +
                 "}],\"isError\":" + json_bool(failed);
-    if (std::holds_alternative<Json::Object>(json.value)) body += ",\"structuredContent\":" + wire;
+    if (json.is_object()) body += ",\"structuredContent\":" + wire;
     return body + '}';
 }
 
 std::string invoke(ui::AgentBridge& agent, Operation operation, const Json& arguments,
                    std::stop_token cancel) {
-    const auto request = arguments.source.empty() ? "{}" : arguments.source;
+    const std::string request = arguments.present() ? arguments.raw_json() : "{}";
     switch (operation) {
         case Operation::Snapshot: return agent.snapshot();
         case Operation::Query: return agent.query(request, cancel);
@@ -106,22 +106,22 @@ std::optional<std::string> McpBridge::handle(std::string_view message, std::stop
     try { request = common::JsonReader(message).read(); }
     catch (const std::runtime_error&) { return error("null", -32700, "Parse error"); }
 
-    const auto& request_id = request.at("id");
+    const auto request_id = request.at("id");
     const auto method = request.at("method").text();
-    const bool notification = request_id.source.empty();
+    const bool notification = !request_id.present();
     if (request.at("jsonrpc").text() != "2.0" || method.empty() ||
-        (!notification && !std::holds_alternative<std::string>(request_id.value) &&
+        (!notification && !request_id.is_string() &&
          !request_id.number<int64_t>() && !request_id.number<uint64_t>())) {
         return error("null", -32600, "Invalid request");
     }
-    const auto id = request_id.source;
-    const auto& params = request.at("params");
+    const auto id = request_id.raw_json();
+    const auto params = request.at("params");
     if (notification) {
         if (method == "notifications/initialized" && session_ == Session::AwaitingInitialized)
             session_ = Session::Ready;
         return std::nullopt;
     }
-    if (!params.source.empty() && !std::holds_alternative<Json::Object>(params.value))
+    if (params.present() && !params.is_object())
         return error(id, -32602, "Invalid params");
 
     std::string tool_name = method;
@@ -136,8 +136,8 @@ std::optional<std::string> McpBridge::handle(std::string_view message, std::stop
         if (method == "initialize") {
             if (session_ != Session::New) return error(id, -32600, "Session already initialized");
             if (params.at("protocolVersion").text().empty() ||
-                !std::holds_alternative<Json::Object>(params.at("capabilities").value) ||
-                !std::holds_alternative<Json::Object>(params.at("clientInfo").value))
+                !params.at("capabilities").is_object() ||
+                !params.at("clientInfo").is_object())
                 return error(id, -32602, "Invalid initialization params");
             session_ = Session::AwaitingInitialized;
             return response(id, "result",
@@ -150,12 +150,13 @@ std::optional<std::string> McpBridge::handle(std::string_view message, std::stop
         const auto tool = std::ranges::find(tools, tool_name, &Tool::name);
         if (tool == std::end(tools))
             return call ? error(id, -32602, "Unknown tool") : error(id, -32601, "Method not found");
-        const auto& arguments = call ? params.at("arguments") : params;
-        const auto* fields = std::get_if<Json::Object>(&arguments.value);
-        if ((!arguments.source.empty() && !fields) ||
-            (fields && tool->operation == Operation::Snapshot && !fields->empty()) ||
-            (fields && tool->operation == Operation::Commands && !fields->empty() &&
-             (fields->size() != 1 || !std::holds_alternative<std::string>(arguments.at("text").value)))) {
+        const auto arguments = call ? params.at("arguments") : params;
+        const bool is_obj = arguments.is_object();
+        const auto fields = arguments.fields();
+        if ((arguments.present() && !is_obj) ||
+            (is_obj && tool->operation == Operation::Snapshot && !fields.empty()) ||
+            (is_obj && tool->operation == Operation::Commands && !fields.empty() &&
+             (fields.size() != 1 || !arguments.at("text").is_string()))) {
             return error(id, -32602, "Invalid tool arguments");
         }
         const auto result = invoke(agent_, tool->operation, arguments, cancel);

@@ -16,7 +16,7 @@ namespace fs = std::filesystem;
 struct Scope {
     std::set<std::string, std::less<>> parameters;
     std::map<std::string, std::string, std::less<>> local_types;
-    std::map<std::string, const Json*, std::less<>> values;
+    std::map<std::string, Json, std::less<>> values;
 };
 
 bool external_place(const Json& place, const Scope& scope, bool projected = false) {
@@ -40,20 +40,20 @@ class Policy {
 public:
     explicit Policy(const Json& document) {
         for (auto table : {"symbols", "functions"}) {
-            for (const auto& function : document.at(table).items()) {
-                functions_[function.at("link_name").text()] = &function;
-                identities_[function.at("qualified_name").text()] = &function;
+            for (const auto function : document.at(table).items()) {
+                functions_[function.at("link_name").text()] = function;
+                identities_[function.at("qualified_name").text()] = function;
             }
         }
     }
 
     void check(const Json& view) {
-        const auto* marker = annotation(view, "x.ui.view");
+        const auto marker = annotation(view, "x.ui.view");
         if (!marker) return;
         span_ = source_span(view.at("span"));
         if (span_.file.empty()) span_ = source_span(marker->at("span"));
         checked_closures_.clear();
-        if (const auto* effects = annotation(view, "effects_of"))
+        if (const auto effects = annotation(view, "effects_of"))
             add("E0802", "`@view` requires unconditional `@no_suspend`", source_span(effects->at("span")));
         check_function(view, {}, false);
     }
@@ -121,7 +121,7 @@ private:
         auto found = identities_.find(identity);
         if (found == identities_.end()) return false;
         const auto& term = call.at("term");
-        const auto& params = found->second->at("params").items();
+        const auto params = found->second.at("params").items();
         for (size_t i = 0; i < params.size(); ++i) {
             const auto type = params[i].at("type").text();
             if ((type.starts_with("ref mut ") || type.starts_with("mut "))
@@ -135,9 +135,9 @@ private:
         const auto op = operand(term, 0).text();
         if (op == "var") {
             const auto it = scope.values.find(operand(term, 1).text());
-            if (it != scope.values.end() && it->second != &term
-                && operand(*it->second, 0).text() != "var")
-                check_closure(*it->second, scope);
+            if (it != scope.values.end() && it->second.raw_ptr() != term.raw_ptr()
+                && operand(it->second, 0).text() != "var")
+                check_closure(it->second, scope);
             return;
         }
         if (op != "CLOSURE" && op != "FN_ADDR") return;
@@ -146,7 +146,7 @@ private:
             if (!target.starts_with("$closure.")) continue;
             const auto function = functions_.find(target);
             if (function != functions_.end() && checked_closures_.insert(target).second)
-                check_function(*function->second, scope, true);
+                check_function(function->second, scope, true);
             return;
         }
     }
@@ -177,13 +177,13 @@ private:
         if (op == "LET" || op == "let") {
             const auto name = operand(term, 1).text();
             scope.local_types[name] = operand(term, 2).text();
-            scope.values[name] = &operand(term, 3);
+            scope.values[name] = operand(term, 3);
         }
     }
 
     SourceSpan span_;
     std::set<std::string, std::less<>> checked_closures_;
-    std::map<std::string, const Json*, std::less<>> functions_, identities_;
+    std::map<std::string, Json, std::less<>> functions_, identities_;
 };
 
 struct ShaderSource {
@@ -242,9 +242,9 @@ std::vector<Diagnostic> check_ui_policy(const sema::Json& analysis_doc) {
 std::vector<Diagnostic> check_ui_shaders(std::string_view bytes, const fs::path& entry) {
     const auto document = sema::JsonReader(bytes).read();
     const auto base = fs::absolute(fs::is_directory(entry) ? entry : entry.parent_path()).lexically_normal();
-    std::map<uint32_t, const Json*> sources;
-    for (const auto& source : document.at("sources").items())
-        if (const auto id = source.at("id").number<uint32_t>()) sources.emplace(*id, &source);
+    std::map<uint32_t, Json> sources;
+    for (const auto source : document.at("sources").items())
+        if (const auto id = source.at("id").number<uint32_t>()) sources.emplace(*id, source);
     std::map<uint32_t, ShaderSource> loaded;
     std::set<std::tuple<std::string, uint32_t, uint32_t>> checked;
     std::vector<Diagnostic> diagnostics;
@@ -272,7 +272,7 @@ std::vector<Diagnostic> check_ui_shaders(std::string_view bytes, const fs::path&
                 if (inserted) {
                     const auto found = sources.find(*id);
                     const auto hash = found == sources.end() ? std::string{}
-                        : found->second->at("content_sha256").text();
+                        : found->second.at("content_sha256").text();
                     it->second = load_shader_source(base, span.file, hash);
                 }
                 const auto& source = it->second;

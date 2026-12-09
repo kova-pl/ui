@@ -49,10 +49,10 @@ class Catalog {
 public:
     explicit Catalog(const Json& document) {
         result_.target_abi_id = target_abi(document);
-        for (const auto& record : document.at("structs").items()) {
-            types_[record.at("type_ref").text()] = &record;
+        for (const auto record : document.at("structs").items()) {
+            types_[record.at("type_ref").text()] = record;
             if (annotation(record, "x.ui.state"))
-                roots_[record.at("qualified_name").text()] = &record;
+                roots_[record.at("qualified_name").text()] = record;
         }
         for (const auto& record : document.at("enums").items()) {
             const auto width = enum_width(record);
@@ -63,7 +63,7 @@ public:
     StateCatalogResult build() {
         std::string schemas, hashes;
         for (const auto& [name, record] : roots_) {
-            const auto& layout = describe(*record);
+            const auto& layout = describe(record);
             if (layout.schema.empty()) continue;
             comma_append(schemas, layout.schema);
             comma_append(hashes, std::to_string(layout.hash));
@@ -81,16 +81,16 @@ public:
 private:
     struct FieldType {
         std::optional<CodecId> codec;
-        const Json* nested = nullptr;
+        Json nested;
         uint32_t enum_width = 0;
     };
 
     FieldType field_type(const Json& field) const {
         const auto ref = field.at("type_ref").text();
         if (const auto it = enum_widths_.find(ref); it != enum_widths_.end())
-            return {CodecId::EnumTag32, nullptr, it->second};
+            return {CodecId::EnumTag32, {}, it->second};
         const auto it = types_.find(ref);
-        const auto name = it == types_.end() ? std::string{} : it->second->at("qualified_name").text();
+        const auto name = it == types_.end() ? std::string{} : it->second.at("qualified_name").text();
         if (const auto codec = field_codec(ref, name == "x.ui.SignalHandle")) return {codec};
         if (const auto nested = roots_.find(name); nested != roots_.end()) return {{}, nested->second};
         return {};
@@ -100,10 +100,10 @@ private:
         if (depth >= 96) return {};
         const auto type = field_type(field);
         const auto op = operand(term, 0).text();
-        if (type.nested) {
-            if (op != "struct" || operand(term, 1).text() != type.nested->at("link_name").text()) return {};
+        if (type.nested.present()) {
+            if (op != "struct" || operand(term, 1).text() != type.nested.at("link_name").text()) return {};
             std::string fields;
-            for (const auto& member : type.nested->at("fields").items()) {
+            for (const auto member : type.nested.at("fields").items()) {
                 const auto name = member.at("name").text();
                 std::optional<std::string> value;
                 for (size_t i = 2; i + 1 < term.items().size(); i += 2) {
@@ -139,7 +139,7 @@ private:
             const auto span = source_span(item.at("span"));
             if (!span.file.empty()) return span;
         }
-        if (auto* state = annotation(record, "x.ui.state"))
+        if (auto state = annotation(record, "x.ui.state"))
             return source_span(state->at("span"));
         return {record.at("file").text()};
     }
@@ -157,7 +157,7 @@ private:
         }
         const auto repr = record.at("repr").text("native");
         if ((repr != "native" && repr != "c") || annotation(record, "align")
-            || std::ranges::any_of(fields, [](const Json& field) { return annotation(field, "align"); })) {
+            || std::ranges::any_of(fields, [](const Json& field) { return annotation(field, "align").has_value(); })) {
             result_.diagnostics.push_back(diagnostic("E_UI_STATE_LAYOUT",
                 "`@state` requires a plain struct layout", location(record)));
             return layout;
@@ -175,8 +175,8 @@ private:
                 codec = std::to_string(static_cast<uint16_t>(*type.codec));
                 width = type.enum_width ? type.enum_width : view_backend::codec_width(*type.codec);
                 align = type.enum_width ? std::min(width, 4u) : codec_alignment(*type.codec);
-            } else if (type.nested) {
-                const auto& child = describe(*type.nested);
+            } else if (type.nested.present()) {
+                const auto& child = describe(type.nested);
                 if (child.schema.empty()) {
                     if (result_.diagnostics.empty())
                         result_.diagnostics.push_back(diagnostic("E_UI_STATE_LAYOUT",
@@ -185,7 +185,7 @@ private:
                 }
                 width = child.width;
                 align = child.align;
-                reference = ",\"nested_type\":" + quote(type.nested->at("qualified_name").text());
+                reference = ",\"nested_type\":" + quote(type.nested.at("qualified_name").text());
                 dependency = ",\"nested_fingerprint\":" + std::to_string(child.hash);
             } else {
                 result_.diagnostics.push_back(diagnostic("E_UI_STATE_LAYOUT",
@@ -225,7 +225,7 @@ private:
     }
 
     StateCatalogResult result_;
-    std::map<std::string, const Json*, std::less<>> types_, roots_;
+    std::map<std::string, Json, std::less<>> types_, roots_;
     std::map<std::string, uint32_t, std::less<>> enum_widths_;
     std::map<std::string, Layout, std::less<>> layouts_;
 };

@@ -234,17 +234,15 @@ inline std::optional<Literal> numeric_literal(const Json& json, CodecId codec) {
         if (const auto value = json.number<uint32_t>()) return Literal{codec, *value, {}};
         break;
     case CodecId::F32: {
-        const auto* number = std::get_if<Json::Number>(&json.value);
-        if (!number) break;
-        if (const auto value = parse_floating<float>(number->text)) {
+        if (!json.is_number()) break;
+        if (const auto value = parse_floating<float>(json.number_text())) {
             return Literal{codec, std::bit_cast<uint32_t>(*value), {}};
         }
         break;
     }
     case CodecId::F64: {
-        const auto* number = std::get_if<Json::Number>(&json.value);
-        if (!number) break;
-        if (const auto value = parse_floating<double>(number->text)) {
+        if (!json.is_number()) break;
+        if (const auto value = parse_floating<double>(json.number_text())) {
             return Literal{codec, std::bit_cast<uint64_t>(*value), {}};
         }
         break;
@@ -256,33 +254,33 @@ inline std::optional<Literal> numeric_literal(const Json& json, CodecId codec) {
 
 inline std::optional<Literal> codec_value(const Json& json, CodecId codec) {
     if (codec == CodecId::Bool) {
-        if (const auto* value = std::get_if<bool>(&json.value)) {
-            return Literal{codec, *value ? 1u : 0u, {}};
+        if (json.is_bool()) {
+            return Literal{codec, json.flag() ? 1u : 0u, {}};
         }
         return std::nullopt;
     }
     if (codec == CodecId::GermanString24) {
-        if (const auto* value = std::get_if<std::string>(&json.value)) {
-            return Literal{codec, 0, *value};
+        if (json.is_string()) {
+            return Literal{codec, 0, json.text()};
         }
         return std::nullopt;
     }
     if (codec == CodecId::I64 || codec == CodecId::U64) {
-        const auto* text = std::get_if<std::string>(&json.value);
-        if (!text) return std::nullopt;
+        if (!json.is_string()) return std::nullopt;
+        const auto text = json.text_view();
         if (codec == CodecId::I64) {
             int64_t value = 0;
-            const auto result = std::from_chars(text->data(), text->data() + text->size(), value);
-            if (result.ec != std::errc{} || result.ptr != text->data() + text->size() ||
-                std::to_string(value) != *text) {
+            const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+            if (result.ec != std::errc{} || result.ptr != text.data() + text.size() ||
+                std::to_string(value) != text) {
                 return std::nullopt;
             }
             return Literal{codec, uint64_t(value), {}};
         }
         uint64_t value = 0;
-        const auto result = std::from_chars(text->data(), text->data() + text->size(), value);
-        if (result.ec != std::errc{} || result.ptr != text->data() + text->size() ||
-            std::to_string(value) != *text) {
+        const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (result.ec != std::errc{} || result.ptr != text.data() + text.size() ||
+            std::to_string(value) != text) {
             return std::nullopt;
         }
         return Literal{codec, value, {}};
@@ -724,20 +722,20 @@ struct AgentBridge {
     }
 
     Resolved resolve(const Json& reference, std::string_view action) const {
-        if (const auto* address = std::get_if<std::string>(&reference.value)) {
-            if (const auto generation = ref_generation(*address)) {
+        if (reference.is_string()) {
+            const auto address = reference.text_view();
+            if (const auto generation = ref_generation(address)) {
                 const auto found = live_generations.find(*generation);
                 if (found == live_generations.end()) return {.code = "stale_ref"};
                 const auto node = live_node({found->second, *generation});
                 if (!node || node->policy.hidden) return {.code = "stale_ref"};
                 return {.node = node};
             }
-            if (address->starts_with("d:")) return {.code = "stale_ref"};
-            if (trim(*address).empty()) return {.code = "target_not_found"};
-            return semantic(*address, action);
+            if (address.starts_with("d:")) return {.code = "stale_ref"};
+            if (trim(address).empty()) return {.code = "target_not_found"};
+            return semantic(address, action);
         }
-        if (const auto* object = std::get_if<Json::Object>(&reference.value)) {
-            (void)object;
+        if (reference.is_object()) {
             const auto idx = reference.at("idx").number<uint32_t>();
             const auto generation = reference.at("generation").number<uint64_t>();
             if (!idx || !generation || *generation == 0) return {.code = "stale_ref"};
@@ -973,28 +971,26 @@ struct AgentBridge {
         } catch (...) {
             return query_failure("invalid_structure");
         }
-        if (!std::holds_alternative<Json::Object>(json.value)) {
+        if (!json.is_object()) {
             return query_failure("invalid_structure");
         }
         const auto text = json.at("text");
-        if (!std::holds_alternative<std::monostate>(text.value) &&
-            !std::holds_alternative<std::string>(text.value)) {
+        if (!text.is_null() && !text.is_string()) {
             return query_failure("invalid_structure");
         }
         size_t from = 0;
-        if (!std::holds_alternative<std::monostate>(json.at("from").value)) {
+        if (!json.at("from").is_null()) {
             const auto value = json.at("from").number<size_t>();
             if (!value) return query_failure("invalid_structure");
             from = *value;
         }
         bool include_closed = false;
-        if (!std::holds_alternative<std::monostate>(json.at("closed").value)) {
-            const auto* value = std::get_if<bool>(&json.at("closed").value);
-            if (!value) return query_failure("invalid_structure");
-            include_closed = *value;
+        if (!json.at("closed").is_null()) {
+            if (!json.at("closed").is_bool()) return query_failure("invalid_structure");
+            include_closed = json.at("closed").flag();
         }
         std::shared_ptr<AgentNode> within_node;
-        if (!std::holds_alternative<std::monostate>(json.at("within").value)) {
+        if (!json.at("within").is_null()) {
             const auto resolved = resolve(json.at("within"), "");
             if (!resolved.node) return query_failure(resolved.code.empty() ? "target_not_found" : resolved.code);
             if (resolved.node->policy.hidden) return query_failure("stale_ref");
@@ -1120,8 +1116,8 @@ struct AgentBridge {
                 .index = std::nullopt,
             });
         }
-        const auto* steps = std::get_if<Json::Array>(&json.at("steps").value);
-        if (!std::holds_alternative<Json::Object>(json.value) || !steps) {
+        const auto steps_json = json.at("steps");
+        if (!json.is_object() || !steps_json.is_array()) {
             return receipt(turn, {}, {}, AgentFailure{
                 .code = "invalid_structure",
                 .index = std::nullopt,
@@ -1135,19 +1131,19 @@ struct AgentBridge {
             std::vector<Literal> args;
         };
 
+        const auto steps = steps_json.items();
         std::vector<Prepared> prepared;
-        prepared.reserve(steps->size());
-        for (size_t index = 0; index < steps->size(); ++index) {
-            const auto& step = (*steps)[index];
-            if (!std::holds_alternative<Json::Object>(step.value)) {
+        prepared.reserve(steps.size());
+        size_t index = 0;
+        for (const auto step : steps) {
+            if (!step.is_object()) {
                 return receipt(turn, {}, {}, AgentFailure{"invalid_structure", index, {}});
             }
             const auto action = step.at("action").text();
-            const auto* raw_args = std::get_if<Json::Array>(&step.at("args").value);
+            const auto raw_args_json = step.at("args");
             const auto reference = step.at("ref");
-            if (action.empty() || !raw_args ||
-                !(std::holds_alternative<std::string>(reference.value) ||
-                  std::holds_alternative<Json::Object>(reference.value))) {
+            if (action.empty() || !raw_args_json.is_array() ||
+                !(reference.is_string() || reference.is_object())) {
                 return receipt(turn, {}, {}, AgentFailure{"invalid_structure", index, {}});
             }
             auto resolved = resolve(reference, action);
@@ -1195,18 +1191,18 @@ struct AgentBridge {
                                AgentFailure{"invalid_structure", index, std::move(details)});
             };
 
+            const auto raw_args = raw_args_json.items();
             if (current.expects) {
                 if (node->policy.mask == AgentPolicy::Redact) {
-                    if (raw_args->size() != 1 ||
-                        !std::holds_alternative<std::string>((*raw_args)[0].value)) {
+                    if (raw_args.size() != 1 || !raw_args[0].is_string()) {
                         return invalid(CodecId::GermanString24, nullptr);
                     }
                     current.args.push_back(Literal{
-                        CodecId::GermanString24, 0, (*raw_args)[0].text()});
+                        CodecId::GermanString24, 0, raw_args[0].text()});
                 } else {
                     const auto codec = value_codec(node->mount.descriptor);
-                    if (!codec || raw_args->size() != 1) return invalid(codec, nullptr);
-                    auto value = codec_value((*raw_args)[0], *codec);
+                    if (!codec || raw_args.size() != 1) return invalid(codec, nullptr);
+                    auto value = codec_value(raw_args[0], *codec);
                     if (!value) return invalid(codec, nullptr);
                     current.args.push_back(std::move(*value));
                 }
@@ -1218,7 +1214,7 @@ struct AgentBridge {
                     return receipt(turn, {}, {},
                                    AgentFailure{"invalid_structure", index, {}});
                 }
-                if (raw_args->size() != action_it->args.size()) {
+                if (raw_args.size() != action_it->args.size()) {
                     return receipt(turn, {}, {}, AgentFailure{
                         .code = "invalid_structure",
                         .index = index,
@@ -1228,8 +1224,8 @@ struct AgentBridge {
                             })}},
                     });
                 }
-                for (size_t arg = 0; arg < raw_args->size(); ++arg) {
-                    auto value = codec_value((*raw_args)[arg], action_it->args[arg]);
+                for (size_t arg = 0; arg < raw_args.size(); ++arg) {
+                    auto value = codec_value(raw_args[arg], action_it->args[arg]);
                     if (!value) {
                         JsonFields details{{"expected_args", array_json(
                             action_it->args, [](CodecId codec) {
@@ -1262,6 +1258,7 @@ struct AgentBridge {
                 }
             }
             prepared.push_back(std::move(current));
+            ++index;
         }
 
         std::vector<std::string> step_entries;

@@ -23,29 +23,58 @@ using namespace view_backend;
 namespace fs = std::filesystem;
 
 bool is_view(const Json& function) {
-    return annotation(function, "x.ui.view");
+    return annotation(function, "x.ui.view").has_value();
 }
 
 void normalize_legacy_annotations(Json& document) {
-    auto& root = std::get<Json::Object>(document.value);
+    if (!document.is_object() || !document.raw_doc()) return;
+    bool needs_rewrite = false;
     for (const auto* name : {"functions", "symbols"}) {
-        const auto table = root.find(name);
-        if (table == root.end()) continue;
-        auto* functions = std::get_if<Json::Array>(&table->second.value);
-        if (!functions) continue;
-        for (auto& function : *functions) {
-            auto* object = std::get_if<Json::Object>(&function.value);
-            if (!object) continue;
-            auto found = object->find("annotations");
-            if (found == object->end()) continue;
-            auto* annotations = std::get_if<Json::Array>(&found->second.value);
-            if (!annotations) continue;
-            for (auto& marker : *annotations) {
-                if (marker.at("name").text() == "view" && marker.at("qualified_name").text() == "view")
-                    std::get<Json::Object>(marker.value).at("qualified_name").value = std::string("x.ui.view");
+        for (const auto function : document.at(name).items()) {
+            for (const auto marker : function.at("annotations").items()) {
+                if (marker.at("name").text_view() == "view" &&
+                    marker.at("qualified_name").text_view() == "view") {
+                    needs_rewrite = true;
+                    break;
+                }
+            }
+            if (needs_rewrite) break;
+        }
+        if (needs_rewrite) break;
+    }
+    if (!needs_rewrite) return;
+    std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)> mdoc(
+        yyjson_doc_mut_copy(document.raw_doc(), nullptr), &yyjson_mut_doc_free);
+    if (!mdoc) return;
+    yyjson_mut_val* root = yyjson_mut_doc_get_root(mdoc.get());
+    for (const auto* name : {"functions", "symbols"}) {
+        yyjson_mut_val* table = yyjson_mut_obj_get(root, name);
+        if (!yyjson_mut_is_arr(table)) continue;
+        size_t i = 0, n = 0;
+        yyjson_mut_val* fn = nullptr;
+        yyjson_mut_arr_foreach(table, i, n, fn) {
+            yyjson_mut_val* anns = yyjson_mut_obj_get(fn, "annotations");
+            if (!yyjson_mut_is_arr(anns)) continue;
+            size_t j = 0, m = 0;
+            yyjson_mut_val* marker = nullptr;
+            yyjson_mut_arr_foreach(anns, j, m, marker) {
+                yyjson_mut_val* nm = yyjson_mut_obj_get(marker, "name");
+                yyjson_mut_val* qn = yyjson_mut_obj_get(marker, "qualified_name");
+                if (yyjson_mut_is_str(nm) && yyjson_mut_is_str(qn) &&
+                    std::string_view(yyjson_mut_get_str(nm), yyjson_mut_get_len(nm)) == "view" &&
+                    std::string_view(yyjson_mut_get_str(qn), yyjson_mut_get_len(qn)) == "view") {
+                    yyjson_mut_obj_replace(
+                        marker, yyjson_mut_str(mdoc.get(), "qualified_name"),
+                        yyjson_mut_str(mdoc.get(), "x.ui.view"));
+                }
             }
         }
     }
+    size_t len = 0;
+    char* serialized = yyjson_mut_write_opts(mdoc.get(), 0, nullptr, &len, nullptr);
+    if (!serialized) return;
+    std::unique_ptr<char, decltype(&std::free)> guard(serialized, &std::free);
+    document = sema::JsonReader(std::string_view(serialized, len)).read();
 }
 
 std::string qualified(std::string_view package, std::string_view name) {
@@ -58,7 +87,7 @@ std::string view_identity(const Json& function) {
 }
 
 std::string term_key(const Json& term) {
-    if (std::holds_alternative<std::string>(term.value)) return quote(term.text());
+    if (term.is_string()) return quote(term.text());
     std::string list;
     for (const auto& child : term.items()) comma_append(list, term_key(child));
     return '[' + list + ']';
@@ -101,18 +130,18 @@ public:
         if (options.legacy_bundled_sources)
             bundled_sources_.insert(options.legacy_bundled_sources->begin(), options.legacy_bundled_sources->end());
         for (auto table : {"symbols", "functions"}) {
-            for (const auto& function : json.at(table).items())
-                functions_[function.at("link_name").text()] = &function;
+            for (const auto function : json.at(table).items())
+                functions_[function.at("link_name").text()] = function;
         }
         for (auto table : {"enums", "structs"}) {
-            for (const auto& type : json.at(table).items()) {
+            for (const auto type : json.at(table).items()) {
                 const auto ref = type.at("type_ref").text();
-                if (!ref.empty()) types_[ref] = &type;
+                if (!ref.empty()) types_[ref] = type;
             }
         }
-        for (const auto& source : json.at("sources").items()) {
-            const auto& marker = source.at("from_bundled");
-            if (marker.flag() || (std::holds_alternative<std::monostate>(marker.value) &&
+        for (const auto source : json.at("sources").items()) {
+            const auto marker = source.at("from_bundled");
+            if (marker.flag() || (marker.is_null() &&
                                   options.verify_bundled_source && options.verify_bundled_source(source)))
                 bundled_sources_.insert(source.at("id").number<int64_t>().value_or(-1));
         }
@@ -165,11 +194,11 @@ public:
     const uint32_t abi;
 
 private:
-    using Index = std::map<std::string, const Json*, std::less<>>;
+    using Index = std::map<std::string, Json, std::less<>>;
     static const Json& find(const Index& index, std::string_view key) {
         const auto it = index.find(key);
         static const Json empty;
-        return it == index.end() ? empty : *it->second;
+        return it == index.end() ? empty : it->second;
     }
 
     Index functions_, types_;
@@ -178,16 +207,17 @@ private:
 };
 
 struct Term {
-    const Json* json = nullptr;
+    Json json;
     size_t env = 0;
-    const Json* owner = nullptr;
+    Json owner;
 
-    explicit operator bool() const { return json && !std::holds_alternative<std::monostate>(json->value); }
-    size_t size() const { return json ? json->items().size() : 0; }
+    explicit operator bool() const { return !json.is_null(); }
+    size_t size() const { return json.items().size(); }
     Term at(size_t index) const {
-        return index < size() ? Term{&json->items()[index], env, owner} : Term{};
+        const auto list = json.items();
+        return index < list.size() ? Term{list[index], env, owner} : Term{};
     }
-    std::string text() const { return json ? json->text() : std::string{}; }
+    std::string text() const { return json.text(); }
     std::string op() const { return at(0).text(); }
 };
 
@@ -284,7 +314,7 @@ private:
     }
 
     Term returned(const Json& function, Term args, size_t first_arg) {
-        const Term body{&function.at("kir_body"), 0, &function};
+        const Term body{function.at("kir_body"), 0, function};
         if (body.at(0).op() != "FN") return {};
         const auto header = body.at(0);
         size_t env = 0;
@@ -388,7 +418,7 @@ private:
                 const auto key = term_key(term);
                 if (const auto it = sites.find(key); it != sites.end()) {
                     const auto index = occurrences[key]++;
-                    if (index < it->second.size()) spans_.emplace(&term, it->second[index]);
+                    if (index < it->second.size()) spans_.emplace(term.raw_ptr(), it->second[index]);
                 }
             }
             for (const auto& child : term.items()) self(self, child);
@@ -397,8 +427,8 @@ private:
     }
 
     SourceSpan span(Term term) {
-        if (term.owner && indexed_.try_emplace(term.owner).second) index_spans(*term.owner);
-        if (const auto it = spans_.find(term.json); it != spans_.end() && !it->second.file.empty()) return it->second;
+        if (term.owner.present() && indexed_.try_emplace(term.owner.raw_ptr()).second) index_spans(term.owner);
+        if (const auto it = spans_.find(term.json.raw_ptr()); it != spans_.end() && !it->second.file.empty()) return it->second;
         return fallback_;
     }
 
@@ -551,10 +581,10 @@ private:
     std::optional<uint32_t> field_import(Term term, CodecId codec) {
         if (term.op() != "field") return {};
         const auto base = resolve(term.at(1));
-        if (base.op() != "var" || base.owner != &function_) return {};
+        if (base.op() != "var" || base.owner.raw_ptr() != function_.raw_ptr()) return {};
         const auto binding = base.at(1).text();
-        const auto& params = function_.at("params").items();
-        const Term header{&operand(function_.at("kir_body"), 0)};
+        const auto params = function_.at("params").items();
+        const Term header{operand(function_.at("kir_body"), 0)};
         size_t index = 0;
         for (size_t i = 3; i < header.size() && index < params.size(); ++i) {
             const auto param = header.at(i).text();
@@ -586,7 +616,7 @@ private:
                 if (inserted) {
                     unit_.field_imports.push_back({fingerprint(name), id, codec,
                         static_cast<uint16_t>(align), offset, width});
-                    initial_values_.fields.push_back(constant({&member.at("default_value")}, codec)
+                    initial_values_.fields.push_back(constant({member.at("default_value")}, codec)
                         .value_or(Literal{codec, 0, {}}));
                 }
                 return entry->second;
@@ -742,12 +772,8 @@ private:
         if (closure.op() == "CLOSURE" || closure.op() == "FN_ADDR") {
             if (target.starts_with("$closure.")) return make_template(closure_result(closure), depth);
             if (is_view(analysis_.function(target)) && !closure.at(3)) {
-                Json call;
-                Json op, link;
-                op.value = std::string("call");
-                link.value = target;
-                call.value = Json::Array{std::move(op), std::move(link)};
-                return make_template({&call}, depth);
+                const auto call = sema::JsonReader(R"(["call",)" + quote(target) + "]").read();
+                return make_template({call}, depth);
             }
         }
         return make_template({}, depth);
@@ -1023,8 +1049,8 @@ private:
     SourceSpan fallback_;
     std::vector<Binding> bindings_;
     uint32_t next_slot_ = 1;
-    std::map<const Json*, SourceSpan> spans_;
-    std::map<const Json*, bool> indexed_;
+    std::map<const yyjson_val*, SourceSpan> spans_;
+    std::map<const yyjson_val*, bool> indexed_;
     std::map<std::pair<std::string, uint32_t>, uint32_t> fields_;
     std::map<std::string, uint32_t, std::less<>> callbacks_, children_;
 };

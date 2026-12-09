@@ -1341,9 +1341,9 @@ int run_lint(const KovaClient& client, const Arguments& args) {
     Json report;
     try {
         report = sema::JsonReader(base.out).read();
-        if (!std::holds_alternative<Json::Object>(report.value) ||
-            !std::holds_alternative<Json::Array>(report.at("targets").value) ||
-            !std::holds_alternative<Json::Array>(report.at("warnings").value))
+        if (!report.is_object() ||
+            !report.at("targets").is_array() ||
+            !report.at("warnings").is_array())
             throw std::runtime_error("expected a lint report");
     } catch (const std::runtime_error& error) {
         std::cout << base.out;
@@ -1353,16 +1353,16 @@ int run_lint(const KovaClient& client, const Arguments& args) {
 
     std::set<WarningKey> seen;
     std::vector<std::string> warnings;
-    for (const auto& warning : report.at("warnings").items()) {
-        warnings.emplace_back(warning.source);
+    for (const auto warning : report.at("warnings").items()) {
+        warnings.emplace_back(warning.raw_json());
         seen.emplace(warning.at("file").text(), warning.at("code").text(),
                      warning.at("offset").number<size_t>().value_or(npos),
                      warning.at("length").number<size_t>().value_or(0));
     }
     std::set<WarningKey> seen_errors;
     std::vector<std::string> errors;
-    for (const auto& error : report.at("errors").items()) {
-        errors.emplace_back(error.source);
+    for (const auto error : report.at("errors").items()) {
+        errors.emplace_back(error.raw_json());
         seen_errors.emplace(error.at("file").text(), error.at("code").text(),
                             error.at("offset").number<size_t>().value_or(npos),
                             error.at("length").number<size_t>().value_or(0));
@@ -1397,7 +1397,7 @@ int run_lint(const KovaClient& client, const Arguments& args) {
     const bool clean = report.at("clean").flag() && local_error_count == 0 &&
         local_warning_count == 0;
     if (json) {
-        const auto& members = std::get<Json::Object>(report.value);
+        const auto members = report.fields();
         std::cout << '{';
         bool comma = false;
         for (const auto& [name, value] : members) {
@@ -1406,7 +1406,7 @@ int run_lint(const KovaClient& client, const Arguments& args) {
                 continue;
             if (comma) std::cout << ',';
             comma = true;
-            std::cout << obs::json_quote(name) << ':' << value.source;
+            std::cout << obs::json_quote(name) << ':' << value.raw_json();
         }
         if (comma) std::cout << ',';
         std::cout << "\"error_count\":" << errors.size() << ",\"warning_count\":"

@@ -29,8 +29,8 @@ struct Reply {
     Reply(const Reply&) = delete;
     Reply& operator=(const Reply&) = delete;
 
-    const Json& at(std::string_view key) const { return json.at(key); }
-    const Json::Array& items() const { return json.items(); }
+    Json at(std::string_view key) const { return json.at(key); }
+    Json::ArrayView items() const { return json.items(); }
     std::string code() const { return json.at("failed_step").at("code").text(); }
 
     std::string wire;
@@ -255,7 +255,7 @@ void same_row_and_virtual_query() {
     const Reply first(bridge->query(R"({"within":"Directory"})"));
     check(first.at("entries").items().size() == 50 && first.at("from").number<size_t>() == 50);
     const Reply second(bridge->query(R"({"within":"Directory","from":50})"));
-    check(second.at("entries").items().size() == 6 && second.at("from").source.empty());
+    check(second.at("entries").items().size() == 6 && !second.at("from").present());
     check(second.at("entries").items()[0].at("off_page").flag());
 }
 
@@ -296,7 +296,7 @@ void private_confirmation() {
     const auto different_snapshot = bridge->snapshot();
     check(identical.at("ok").flag() && different.at("ok").flag() && approvals == 2 && validations == 2 && pin.writes == 1);
     for (const auto key : {"ok", "steps", "reveals", "values"})
-        check(identical.at(key).source == different.at(key).source);
+        check(identical.at(key) == different.at(key));
     check(identical.at("values").at(ref).text() == "[redacted]" && identical_snapshot == different_snapshot);
     pin.human(*bridge, handle, word("new-human-secret"));
     const Reply observe(bridge->observe());
@@ -565,7 +565,7 @@ void closed_virtual_probe_keeps_live_refs() {
     const auto& entries = query.at("entries").items();
     check(approvals == 1 && !open);
     check(entries.size() == 1 && entries.front().at("label").text() == "Row action");
-    check(entries.front().at("off_page").source.empty());
+    check(!entries.front().at("off_page").present());
     check(entries.front().at("ref").text() == "c" + std::to_string(row_handle.generation));
     check(entries.front().at("actions").items().size() == 1 &&
           entries.front().at("actions").items().front().text() == "press");
@@ -625,7 +625,7 @@ void open_virtual_list_probes_closed_descendants() {
     check(entries[1].at("label").text() == "Off-page row" && entries[1].at("off_page").flag());
     check(entries[2].at("label").text() == "More details");
     check(entries[3].at("label").text() == "Detail entry" && entries[3].at("off_page").flag() &&
-          entries[3].at("ref").source.empty());
+          !entries[3].at("ref").present());
 }
 
 void cross_thread_commit_callback() {
@@ -751,11 +751,11 @@ void host_read_failures_are_contained() {
     bridge->mount(std::move(hidden_mount));
 
     const Reply snapshot(bridge->snapshot());
-    const Json* public_entry = nullptr;
-    const Json* masked_entry = nullptr;
+    std::optional<Json> public_entry;
+    std::optional<Json> masked_entry;
     for (const auto& entry : snapshot.items()) {
-        if (entry.at("label").text() == "Public fragile") public_entry = &entry;
-        if (entry.at("label").text() == "Masked fragile") masked_entry = &entry;
+        if (entry.at("label").text() == "Public fragile") public_entry = entry;
+        if (entry.at("label").text() == "Masked fragile") masked_entry = entry;
     }
     check(public_entry && masked_entry);
     check(public_entry->at("error").text() == "state read failed");
@@ -988,7 +988,7 @@ void reveal_and_snapshot_limits() {
     }
     const Reply snapshot(bridge->snapshot());
     check(snapshot.items().size() == 102 && snapshot.items()[100].at("more").number<size_t>() == 2);
-    check(snapshot.items()[1].at("value").source.empty() && snapshot.items()[101].at("closed").items().size() == 1);
+    check(!snapshot.items()[1].at("value").present() && snapshot.items()[101].at("closed").items().size() == 1);
     const Reply limit(bridge->act(R"({"steps":[{"ref":"Deep field","action":"set_value","args":["test"]}]})"));
     check(limit.code() == "reveal_limit" && limit.at("reveals").items().empty() && approvals == 24 && deep.writes == 0);
     check(std::ranges::none_of(panels, &Panel::open));

@@ -58,17 +58,16 @@ namespace detail {
 
 using sema::Json;
 
-inline const Json& operand(const Json& term, size_t index) {
-    const auto& items = term.items();
-    static const Json empty;
-    return index < items.size() ? items[index] : empty;
+inline Json operand(const Json& term, size_t index) {
+    const auto items = term.items();
+    return index < items.size() ? items[index] : Json{};
 }
 
-inline const Json* annotation(const Json& declaration, std::string_view identity) {
-    for (const auto& item : declaration.at("annotations").items()) {
-        if (item.at("qualified_name").text() == identity) return &item;
+inline std::optional<Json> annotation(const Json& declaration, std::string_view identity) {
+    for (const auto item : declaration.at("annotations").items()) {
+        if (item.at("qualified_name").text_view() == identity) return item;
     }
-    return nullptr;
+    return std::nullopt;
 }
 
 inline view_backend::SourceSpan source_span(const Json& span) {
