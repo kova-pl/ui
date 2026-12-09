@@ -4,12 +4,17 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
-#include <vector>
+
+#if defined(__APPLE__)
+#include <CommonCrypto/CommonDigest.h>
+#elif defined(KOVA_HAVE_OPENSSL_SHA256)
+#include <openssl/evp.h>
+#endif
 
 namespace kova::common {
 
-// Self-contained deterministic 256-bit cryptographic digest (SHA-256) for .bmeta Early Cutoff.
-inline std::array<uint8_t, 32> sha256_bytes(std::string_view data) {
+namespace detail {
+inline std::array<uint8_t, 32> sha256_portable_fallback(std::string_view data) {
     static constexpr uint32_t k[64] = {
         0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
         0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -25,26 +30,18 @@ inline std::array<uint8_t, 32> sha256_bytes(std::string_view data) {
         0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
     };
     auto rotr = [](uint32_t x, uint32_t n) noexcept { return (x >> n) | (x << (32 - n)); };
-
-    std::vector<uint8_t> msg(data.begin(), data.end());
-    uint64_t bit_len = static_cast<uint64_t>(msg.size()) * 8ULL;
-    msg.push_back(0x80);
-    while ((msg.size() % 64) != 56) msg.push_back(0x00);
-    for (int i = 7; i >= 0; --i) msg.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFF));
-
-    for (size_t off = 0; off < msg.size(); off += 64) {
+    auto compress = [&](const uint8_t block[64]) noexcept {
         uint32_t w[64];
         for (int i = 0; i < 16; ++i) {
-            w[i] = (uint32_t(msg[off + i * 4]) << 24) | (uint32_t(msg[off + i * 4 + 1]) << 16) |
-                   (uint32_t(msg[off + i * 4 + 2]) << 8) | uint32_t(msg[off + i * 4 + 3]);
+            w[i] = (uint32_t(block[i * 4]) << 24) | (uint32_t(block[i * 4 + 1]) << 16) |
+                   (uint32_t(block[i * 4 + 2]) << 8) | uint32_t(block[i * 4 + 3]);
         }
         for (int i = 16; i < 64; ++i) {
             uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
             uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16] + s0 + w[i - 7] + s1;
         }
-        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
-        uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
         for (int i = 0; i < 64; ++i) {
             uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
             uint32_t ch = (e & f) ^ ((~e) & g);
@@ -52,13 +49,28 @@ inline std::array<uint8_t, 32> sha256_bytes(std::string_view data) {
             uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
             uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
             uint32_t temp2 = S0 + maj;
-            hh = g; g = f; f = e; e = d + temp1;
-            d = c; c = b; b = a; a = temp1 + temp2;
+            hh = g; g = f; f = e; e = d + temp1; d = c; c = b; b = a; a = temp1 + temp2;
         }
         h[0] += a; h[1] += b; h[2] += c; h[3] += d;
         h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    };
+    const auto* ptr = reinterpret_cast<const uint8_t*>(data.data());
+    size_t rem = data.size();
+    while (rem >= 64) {
+        compress(ptr);
+        ptr += 64;
+        rem -= 64;
     }
-
+    uint8_t tail[128]{};
+    for (size_t i = 0; i < rem; ++i) tail[i] = ptr[i];
+    tail[rem] = 0x80;
+    const size_t pad_blocks = (rem < 56) ? 1 : 2;
+    const uint64_t bit_len = static_cast<uint64_t>(data.size()) * 8ULL;
+    for (int i = 0; i < 8; ++i) {
+        tail[pad_blocks * 64 - 1 - i] = static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFF);
+    }
+    compress(tail);
+    if (pad_blocks == 2) compress(tail + 64);
     std::array<uint8_t, 32> digest{};
     for (int i = 0; i < 8; ++i) {
         digest[i * 4 + 0] = static_cast<uint8_t>((h[i] >> 24) & 0xFF);
@@ -67,6 +79,34 @@ inline std::array<uint8_t, 32> sha256_bytes(std::string_view data) {
         digest[i * 4 + 3] = static_cast<uint8_t>(h[i] & 0xFF);
     }
     return digest;
+}
+} // namespace detail
+
+inline std::array<uint8_t, 32> sha256_bytes(std::string_view data) {
+#if defined(__APPLE__)
+    std::array<uint8_t, 32> digest{};
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    const auto* ptr = reinterpret_cast<const uint8_t*>(data.data());
+    size_t rem = data.size();
+    while (rem > 0) {
+        const auto chunk = static_cast<CC_LONG>(rem > 0x40000000u ? 0x40000000u : rem);
+        CC_SHA256_Update(&ctx, ptr, chunk);
+        ptr += chunk;
+        rem -= chunk;
+    }
+    CC_SHA256_Final(digest.data(), &ctx);
+    return digest;
+#elif defined(KOVA_HAVE_OPENSSL_SHA256)
+    std::array<uint8_t, 32> digest{};
+    unsigned int out_len = 0;
+    if (EVP_Digest(data.data(), data.size(), digest.data(), &out_len, EVP_sha256(), nullptr) == 1 && out_len == 32) {
+        return digest;
+    }
+    return detail::sha256_portable_fallback(data);
+#else
+    return detail::sha256_portable_fallback(data);
+#endif
 }
 
 inline std::string sha256_hex(std::string_view data) {

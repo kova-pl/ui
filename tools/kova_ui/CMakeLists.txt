@@ -35,10 +35,12 @@ install(DIRECTORY "${PROJECT_SOURCE_DIR}/packaging/android"
     PATTERN "build" EXCLUDE PATTERN "local.properties" EXCLUDE PATTERN ".gitignore" EXCLUDE
     PATTERN "androidTest" EXCLUDE)
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/kova" DESTINATION "${kova_package_share}/include")
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/packages/kova_obs/include/kova" DESTINATION "${kova_package_share}/include")
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/third_party/yyjson" DESTINATION "${kova_package_share}/third_party")
 install(DIRECTORY "${PROJECT_SOURCE_DIR}/src/ui_host/android/"
     DESTINATION "${kova_package_share}/src/ui_host/android")
 install(FILES "${PROJECT_SOURCE_DIR}/src/ui/agent_bridge.cpp" DESTINATION "${kova_package_share}/src/ui")
-install(FILES "${PROJECT_SOURCE_DIR}/src/obs/agent_stream.cpp" DESTINATION "${kova_package_share}/src/obs")
+install(FILES "${PROJECT_SOURCE_DIR}/packages/kova_obs/src/agent_stream.cpp" DESTINATION "${kova_package_share}/packages/kova_obs/src")
 install(FILES
     "${PROJECT_SOURCE_DIR}/src/view_backend/agent_schema.cpp"
     "${PROJECT_SOURCE_DIR}/src/view_backend/view_hir.cpp"

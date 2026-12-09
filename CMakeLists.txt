@@ -28,13 +28,18 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+add_library(kova_yyjson STATIC third_party/yyjson/yyjson.c)
+target_include_directories(kova_yyjson PUBLIC "${PROJECT_SOURCE_DIR}/third_party/yyjson")
+set_target_properties(kova_yyjson PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 if(APPLE)
     enable_language(OBJCXX)
     set(CMAKE_OBJCXX_STANDARD 20)
     set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
     set(CMAKE_OBJCXX_EXTENSIONS OFF)
     add_library(kova_apple_common STATIC src/ui_host/apple_common/apple_common.mm)
-    target_include_directories(kova_apple_common PUBLIC include)
+    target_include_directories(kova_apple_common PUBLIC include packages/kova_obs/include)
+    target_link_libraries(kova_apple_common PUBLIC kova_yyjson)
     target_compile_features(kova_apple_common PUBLIC cxx_std_20)
     target_compile_options(kova_apple_common PRIVATE -fobjc-arc)
     target_link_libraries(kova_apple_common PRIVATE
@@ -72,10 +77,8 @@ endif()
 
 find_package(Threads REQUIRED)
 
-add_library(kova_obs STATIC src/obs/agent_stream.cpp)
-target_include_directories(kova_obs PUBLIC include)
-target_link_libraries(kova_obs PRIVATE Threads::Threads)
-set_target_properties(kova_obs PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_subdirectory(packages/kova_obs)
+find_package(OpenSSL QUIET)
 
 # Resolve the upstream Kova runtime SDK (provided by kova-pl/setup-kova or KOVA_SDK_DIR).
 if(NOT DEFINED KOVA_SDK_DIR OR "${KOVA_SDK_DIR}" STREQUAL "")
@@ -133,6 +136,11 @@ endif()
 add_library(kova_sdk_headers INTERFACE)
 target_include_directories(kova_sdk_headers INTERFACE "${KOVA_SDK_DIR}/include")
 target_compile_definitions(kova_sdk_headers INTERFACE KOVA_SDK_USE_KEEL_ABI=${KOVA_SDK_USE_KEEL_ABI})
+target_link_libraries(kova_sdk_headers INTERFACE kova_yyjson)
+if(NOT APPLE AND OpenSSL_FOUND)
+    target_compile_definitions(kova_sdk_headers INTERFACE KOVA_HAVE_OPENSSL_SHA256=1)
+    target_link_libraries(kova_sdk_headers INTERFACE OpenSSL::Crypto)
+endif()
 
 # The CLI process runner and state migration link against the external setup-kova SDK runtime.
 add_library(kova_ui_runtime INTERFACE)
@@ -151,8 +159,10 @@ add_library(kova_kview_rt STATIC
     src/runtime/rt_kview_vm.c
     src/runtime/rt_view_sandbox.c
     src/runtime/rt_ed25519.c
+    third_party/monocypher/monocypher.c
+    third_party/monocypher/monocypher-ed25519.c
 )
-target_include_directories(kova_kview_rt PUBLIC include)
+target_include_directories(kova_kview_rt PUBLIC include PRIVATE third_party/monocypher)
 target_link_libraries(kova_kview_rt PUBLIC kova_sdk_headers)
 set_target_properties(kova_kview_rt PROPERTIES
     OUTPUT_NAME kova_kview_rt PREFIX lib SUFFIX .a POSITION_INDEPENDENT_CODE ON)
