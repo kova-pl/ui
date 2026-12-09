@@ -49,6 +49,7 @@ target_link_libraries(test_ui_verify_cli PRIVATE kova_ui_compiler_client kova_ui
 add_dependencies(test_ui_verify_cli kova-ui)
 add_test(NAME kova_ui_verify_cli COMMAND test_ui_verify_cli "$<TARGET_FILE:kova-ui>")
 
+if(KOVA_UI_BUILD_WORKBENCH)
 add_test(NAME kova_ui_verify_settings COMMAND "$<TARGET_FILE:kova-ui>" verify
     --fixtures "${PROJECT_SOURCE_DIR}/conformance/fixtures"
     --evidence "${KOVA_UI_SIM_EVIDENCE}"
@@ -58,6 +59,7 @@ set_tests_properties(kova_ui_verify_settings PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     FIXTURES_REQUIRED kova_ui_sim_case_results
     DEPENDS kova_ui_record_sim_evidence)
+endif()
 
 foreach(suite IN ITEMS dev_redbox_stream dev_fast_refresh dev_daemon)
     kova_ui_test(kova_${suite}_tests test_${suite}.cpp kova_dev Threads::Threads)
@@ -78,6 +80,7 @@ target_include_directories(kova_ui_web_publish_tests PRIVATE "${PROJECT_SOURCE_D
 kova_ui_test(kova_rt_kview_vm_tests test_rt_kview_vm.cpp kova_kview_rt kova_view_backend Threads::Threads)
 kova_ui_test(kova_ed25519_sandbox_tests test_ed25519_sandbox.cpp kova_kview_rt)
 kova_ui_test(test_kova_ui_lowerer test_kova_ui_lowerer.cpp kova_ui_lowerer kova_ui kova_kview_rt)
+if(KOVA_UI_BUILD_WORKBENCH)
 add_executable(kova_ui_sim_pipeline_tests test_ui_sim_pipeline.cpp)
 target_link_libraries(kova_ui_sim_pipeline_tests PRIVATE kova_ui_workbench kova_ui_conformance)
 target_compile_definitions(kova_ui_sim_pipeline_tests PRIVATE
@@ -99,11 +102,12 @@ set_tests_properties(kova_ui_record_sim_evidence PROPERTIES
 add_executable(kova_ui_sim_agent_cli_tests
     test_ui_sim_agent_cli.cpp "${PROJECT_SOURCE_DIR}/tools/kova_ui/ui_sim.cpp"
     "${PROJECT_SOURCE_DIR}/tools/kova_ui/ui_workbench_trace.cpp")
-target_compile_definitions(kova_ui_sim_agent_cli_tests PRIVATE KOVA_HAS_UI_SIM=1)
+target_compile_definitions(kova_ui_sim_agent_cli_tests PRIVATE KOVA_HAS_UI_SIM=1 KOVA_HAS_UI_WORKBENCH=1)
 target_include_directories(kova_ui_sim_agent_cli_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/tools/kova_ui")
 target_link_libraries(kova_ui_sim_agent_cli_tests PRIVATE kova_ui_compiler_client kova_ui_workbench)
 add_test(NAME kova_ui_sim_agent_cli_tests COMMAND kova_ui_sim_agent_cli_tests)
+endif()
 kova_ui_test(kova_ui_agent_bridge_tests test_ui_agent_bridge.cpp kova_ui kova_ui_compiler_client Threads::Threads)
 kova_ui_test(kova_ui_agent_cohabitation_tests test_agent_cohabitation.cpp kova_ui)
 set_tests_properties(kova_ui_agent_bridge_tests kova_ui_agent_cohabitation_tests PROPERTIES TIMEOUT 30)
@@ -114,15 +118,18 @@ add_test(NAME kova_ui_clock_controller_tests COMMAND kova_ui_clock_controller_te
 set_tests_properties(kova_ui_clock_controller_tests PROPERTIES
     TIMEOUT 60 ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 kova_ui_test(kova_ui_gpu_view_tests test_ui_gpu_view.cpp kova_ui_host_win32 Threads::Threads)
+if(KOVA_UI_BUILD_WORKBENCH)
 kova_ui_test(kova_ui_workbench_tests test_ui_workbench.cpp kova_ui_workbench)
 foreach(scenario IN ITEMS data-table diff-view)
     add_test(NAME kova_ui_trace_${scenario}
         COMMAND "$<TARGET_FILE:kova-ui>" sim --trace --workbench ${scenario})
 endforeach()
+endif()
 set_tests_properties(kova_ui_gpu_view_tests PROPERTIES TIMEOUT 20)
 if(KOVA_UI_ENABLE_GTK4)
     target_link_libraries(kova_ui_gpu_view_tests PRIVATE kova_ui_host_gtk4)
 endif()
+if(KOVA_UI_BUILD_TUI)
 add_executable(kova_ui_host_tui_tests test_ui_host_tui.cpp)
 target_link_libraries(kova_ui_host_tui_tests PRIVATE
     kova_ui_host_tui kova_ui_compiler_client Threads::Threads)
@@ -135,6 +142,7 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(NOT APPLE)
         target_link_libraries(kova_ui_host_tui_tests PRIVATE util)
     endif()
+endif()
 endif()
 
 kova_ui_test(kova_ui_host_gpui_tests test_ui_host_gpui.cpp kova_ui_host_gpui)

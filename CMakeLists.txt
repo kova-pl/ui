@@ -8,6 +8,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(KOVA_UI_ENABLE_GTK4 "Enable native GTK 4 and Pango rendering" OFF)
+option(KOVA_UI_BUILD_WORKBENCH "Build optional C++ workbench widgets (superseded by Pure-Kova x.ui.workbench)" ON)
+option(KOVA_UI_BUILD_TUI "Build optional C++ TUI host adapter" ON)
 if(NOT DEFINED KOVA_UI_KOVA_BIN)
     if(NOT "$ENV{KOVA_BIN}" STREQUAL "")
         set(KOVA_UI_KOVA_BIN "$ENV{KOVA_BIN}" CACHE FILEPATH "Path to an external kova executable")
@@ -280,58 +282,14 @@ target_link_libraries(kova_canvas PRIVATE kova_ui)
 set_target_properties(kova_canvas PROPERTIES CXX_VISIBILITY_PRESET hidden)
 install(TARGETS kova_canvas LIBRARY DESTINATION lib RUNTIME DESTINATION bin ARCHIVE DESTINATION lib)
 
-add_library(kova_ui_workbench STATIC src/ui/data_table.cpp src/ui/dock_area.cpp src/ui/code_editor.cpp src/ui/diff_view.cpp)
-target_link_libraries(kova_ui_workbench PUBLIC kova_ui PRIVATE ICU::uc)
+include("${PROJECT_SOURCE_DIR}/cmake/KovaUiHosts.cmake")
 
-add_library(kova_ui_host_core STATIC src/ui_host/host_scene_core.cpp)
-target_link_libraries(kova_ui_host_core PUBLIC kova_ui)
-
-add_library(kova_ui_host_android STATIC
-    src/ui_host/android/android_host.cpp src/ui_host/android/android_agent.cpp)
-target_link_libraries(kova_ui_host_android PUBLIC kova_ui kova_ui_host_core)
-
-add_library(kova_ui_host_gtk4 STATIC
-    src/ui_host/gtk4/gtk4_host.cpp
-    src/ui_host/gtk4/gtk4_agent_bridge.cpp
-    src/ui_host/gtk4/gtk4_portal.cpp)
-target_link_libraries(kova_ui_host_gtk4 PUBLIC kova_ui kova_ui_host_core)
-if(KOVA_UI_ENABLE_GTK4)
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(KOVA_GTK4 REQUIRED IMPORTED_TARGET gtk4 pangocairo>=1.50 gio-2.0)
-    target_sources(kova_ui PRIVATE src/ui/prepared_text_pango.cpp)
-    target_compile_definitions(kova_ui PRIVATE KOVA_HAVE_GTK4=1)
-    target_link_libraries(kova_ui PRIVATE PkgConfig::KOVA_GTK4)
-    target_link_libraries(kova_ui_host_gtk4 PUBLIC PkgConfig::KOVA_GTK4)
-    target_compile_definitions(kova_ui_host_gtk4 PUBLIC KOVA_HAVE_GTK4=1)
+if(KOVA_UI_BUILD_WORKBENCH)
+    add_subdirectory(packages/kova_ui_workbench)
 endif()
-
-add_library(kova_ui_host_win32 STATIC src/ui_host/win32/win32_host.cpp)
-target_link_libraries(kova_ui_host_win32 PUBLIC kova_ui kova_ui_host_core)
-if(WIN32)
-    target_sources(kova_ui PRIVATE src/ui/prepared_text_dwrite.cpp)
-    target_link_libraries(kova_ui PRIVATE dwrite)
-    target_sources(kova_ui_host_win32 PRIVATE src/ui_host/win32/win32_accessibility.cpp)
-    target_link_libraries(kova_ui_host_win32 PRIVATE
-        d2d1 dwrite d3d11 dxgi dcomp dwmapi ole32 oleaut32 imm32 uiautomationcore)
+if(KOVA_UI_BUILD_TUI)
+    add_subdirectory(packages/kova_ui_host_tui)
 endif()
-
-if(APPLE)
-    target_sources(kova_ui PRIVATE src/ui/prepared_text_coretext.mm)
-    set_source_files_properties(src/ui/prepared_text_coretext.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(kova_ui PRIVATE "-framework Foundation" "-framework CoreText")
-
-    add_library(kova_ui_host_macos STATIC src/ui_host/macos/macos_host.mm)
-    target_compile_options(kova_ui_host_macos PRIVATE -fobjc-arc)
-    target_link_libraries(kova_ui_host_macos PUBLIC kova_ui
-        PRIVATE kova_apple_common "-framework Cocoa" "-framework QuartzCore" "-framework CoreText" "-framework IOSurface")
-    kova_add_apple_public_api_gate(kova_ui_host_macos macosx)
-endif()
-
-add_library(kova_ui_host_tui STATIC src/ui_host/tui/tui_host.cpp)
-target_link_libraries(kova_ui_host_tui PUBLIC kova_ui kova_ui_host_core PRIVATE ICU::uc ICU::i18n Threads::Threads)
-
-add_library(kova_ui_host_gpui STATIC src/ui_host/gpui/gpui_embed.cpp)
-target_link_libraries(kova_ui_host_gpui PUBLIC kova_ui kova_ui_host_core PRIVATE Threads::Threads)
 
 add_executable(kova_ui_sim src/ui/sim_main.cpp)
 target_link_libraries(kova_ui_sim PRIVATE kova_ui)
