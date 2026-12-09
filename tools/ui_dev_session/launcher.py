@@ -222,6 +222,15 @@ class _DiscoveryHandler(http.server.BaseHTTPRequestHandler):
 class _BoundDiscoveryServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = False
 
+    def server_bind(self) -> None:
+        # Bypass HTTPServer.server_bind's socket.getfqdn() reverse-DNS lookup,
+        # which blocks ~8-10s per server on macOS CI runners without mDNS/PTR.
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
     def __init__(self, manifest: dict[str, Any]) -> None:
         self.manifest = manifest
         # Bind-first on port 0: OS assigns an unused ephemeral port atomically
