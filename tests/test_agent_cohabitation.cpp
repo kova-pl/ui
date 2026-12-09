@@ -457,10 +457,10 @@ void offscreen_virtual_query() {
     const Reply first(sim.query(R"({"within":"Directory","from":99925,"text":"99969"})"));
     const auto& entries = first.json.at("entries").items();
     check(entries.size() == 1 && entries.front().at("label").text() == "Row 99969");
-    check(entries.front().at("off_page").flag() && entries.front().at("ref").source.empty());
+    check(entries.front().at("off_page").flag() && !entries.front().at("ref").present());
     check(first.json.at("from").number<size_t>() == 99975 && rows_read == 50);
     const Reply last(sim.query(R"({"within":"Directory","from":99975})"));
-    check(last.json.at("entries").items().size() == 25 && last.json.at("from").source.empty());
+    check(last.json.at("entries").items().size() == 25 && !last.json.at("from").present());
     check(rows_read == 75 && scrolls == 1 && sim.layout().node(list).style.composite.scroll_y == scroll_before);
     check(human_focus == editor && sim.layout().node(editor).text == "Draft" &&
           sim.last_commit_mount_ops() == mount_ops);
@@ -532,7 +532,7 @@ void closed_probes() {
     const auto& entries = result.json.at("entries").items();
     check(entries.size() == 4 && entries[1].at("label").text() == "Credential");
     check(entries[1].at("value").text() == "[redacted]" && entries[1].at("error").text() == "[redacted]");
-    check(entries[1].at("filled").flag() && entries[1].at("ref").source.empty() && entries[1].at("off_page").flag());
+    check(entries[1].at("filled").flag() && !entries[1].at("ref").present() && entries[1].at("off_page").flag());
     check(hidden_reads == 0 && result.wire.find("private-") == std::string::npos &&
           result.wire.find("Beyond sample") == std::string::npos);
     const Reply filtered(sim.query(R"({"within":"Credential options","probe_closed":true,"text":"Beyond sample"})"));

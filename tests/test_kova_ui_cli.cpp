@@ -520,14 +520,15 @@ void check_lint(const Json& warning, const Finding& expected, std::string_view s
     const auto last_line = before.rfind('\n');
     const auto col = last_line == before.npos ? offset + 1 : offset - last_line;
     const auto number = [&](std::string_view field) { return warning.at(field).number<size_t>(); };
-    require(warning.at("code").text() == expected.code, warning.source);
-    require(warning.at("rule").text() == expected.rule, warning.source);
-    require(warning.at("severity").text() == "warning", warning.source);
-    require(warning.at("message").text() == expected.message, warning.source);
-    require(warning.at("file").text() == fs::canonical(file).generic_string(), warning.source);
-    require(number("offset") == offset && number("length") == expected.span.size(), warning.source);
+    const auto raw = warning.raw_json();
+    require(warning.at("code").text() == expected.code, raw);
+    require(warning.at("rule").text() == expected.rule, raw);
+    require(warning.at("severity").text() == "warning", raw);
+    require(warning.at("message").text() == expected.message, raw);
+    require(warning.at("file").text() == fs::canonical(file).generic_string(), raw);
+    require(number("offset") == offset && number("length") == expected.span.size(), raw);
     require(number("line") == line && number("col") == col &&
-            number("end_line") == line && number("end_col") == col + expected.span.size(), warning.source);
+            number("end_line") == line && number("end_col") == col + expected.span.size(), raw);
 }
 
 void test_lint(const fs::path& tool, const fs::path& fixture) {
@@ -691,11 +692,11 @@ void test_sim_and_dev(const fs::path& tool, const fs::path& simulator, const fs:
             require(record->at("frame_within_budget").flag() == (*elapsed <= *budget),
                     "incorrect simulator frame budget result");
         }
-        const auto& fields = std::get<Json::Object>(actual.value);
-        require(fields.size() == std::get<Json::Object>(expected.value).size(), "simulator trace shape differs");
+        const auto fields = actual.fields();
+        require(fields.size() == expected.fields().size(), "simulator trace shape differs");
         for (const auto& [key, value] : fields) {
             if (key == "frame_ms" || key == "frame_within_budget") continue;
-            require(value.source == expected.at(key).source, "simulator trace differs for " + key);
+            require(value == expected.at(key), "simulator trace differs for " + std::string(key));
         }
     }
 

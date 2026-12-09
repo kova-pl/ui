@@ -197,22 +197,21 @@ std::string nodes_json(std::span<const AgentSchemaNode> nodes, Projection projec
     });
 }
 
-const Json::Object& object(const Json& json, std::initializer_list<std::string_view> required,
-                           std::initializer_list<std::string_view> optional = {}) {
-    const auto* fields = std::get_if<Json::Object>(&json.value);
-    require(fields != nullptr, "expected agent schema object");
+Json::Object object(const Json& json, std::initializer_list<std::string_view> required,
+                    std::initializer_list<std::string_view> optional = {}) {
+    require(json.is_object(), "expected agent schema object");
+    const auto fields = json.fields();
     size_t count = required.size();
     for (const auto field : required)
-        require(fields->contains(field), "missing agent schema member");
-    for (const auto field : optional) count += fields->contains(field);
-    require(count == fields->size(), "unknown agent schema member");
-    return *fields;
+        require(fields.contains(field), "missing agent schema member");
+    for (const auto field : optional) count += fields.contains(field);
+    require(count == fields.size(), "unknown agent schema member");
+    return fields;
 }
 
-const Json::Array& array(const Json& json) {
-    const auto* values = std::get_if<Json::Array>(&json.value);
-    require(values != nullptr, "expected agent schema array");
-    return *values;
+Json::Array array(const Json& json) {
+    require(json.is_array(), "expected agent schema array");
+    return json.items();
 }
 
 template<class T>
@@ -258,7 +257,7 @@ Decimal normalized_decimal(std::string_view text) {
 
 double domain_number(const Json& json) {
     const auto value = number<double>(json);
-    require(normalized_decimal(std::get<Json::Number>(json.value).text) ==
+    require(normalized_decimal(json.number_text()) ==
             normalized_decimal(number_json(value)), "agent domain number loses precision");
     return value;
 }
@@ -270,7 +269,7 @@ std::string text(const Json& json) {
 }
 
 bool is_null(const Json& json) {
-    return std::holds_alternative<std::monostate>(json.value);
+    return json.is_null();
 }
 
 template<class Enum, size_t N>
@@ -295,9 +294,9 @@ AgentValueDomain read_domain(const Json& json) {
             object(item, {"value", "label"});
             auto& next = domain.items.emplace_back();
             next.label = text(item.at("label"));
-            const auto& value = item.at("value");
-            if (const auto* str = std::get_if<std::string>(&value.value)) next.value = *str;
-            else if (const auto* flag = std::get_if<bool>(&value.value)) next.value = *flag;
+            const auto value = item.at("value");
+            if (value.is_string()) next.value = value.text();
+            else if (value.is_bool()) next.value = value.flag();
             else next.value = number<int64_t>(value);
         }
     } else {

@@ -30,28 +30,26 @@ void require(bool condition, std::string_view diagnostic) {
     if (!condition) fail(std::string(diagnostic));
 }
 
-const Json::Object& object(const Json& value, std::string_view context,
-                           std::initializer_list<std::string_view> required) {
-    const auto* fields = std::get_if<Json::Object>(&value.value);
-    require(fields != nullptr, std::string(context) + " is not an object");
+Json::Object object(const Json& value, std::string_view context,
+                    std::initializer_list<std::string_view> required) {
+    require(value.is_object(), std::string(context) + " is not an object");
+    const auto fields = value.fields();
     for (const auto field : required)
-        require(fields->contains(field), std::string(context) + " is missing " +
+        require(fields.contains(field), std::string(context) + " is missing " +
                 std::string(field));
-    require(fields->size() == required.size(),
+    require(fields.size() == required.size(),
             std::string(context) + " has unknown members");
-    return *fields;
+    return fields;
 }
 
-const Json::Array& array(const Json& value, std::string_view context) {
-    const auto* values = std::get_if<Json::Array>(&value.value);
-    require(values != nullptr, std::string(context) + " is not an array");
-    return *values;
+Json::Array array(const Json& value, std::string_view context) {
+    require(value.is_array(), std::string(context) + " is not an array");
+    return value.items();
 }
 
 std::string text(const Json& value, std::string_view context) {
-    const auto* result = std::get_if<std::string>(&value.value);
-    require(result != nullptr, std::string(context) + " is not a string");
-    return *result;
+    require(value.is_string(), std::string(context) + " is not a string");
+    return value.text();
 }
 
 bool valid_digest(std::string_view value) {

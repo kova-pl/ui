@@ -53,16 +53,16 @@ struct JsonReply {
     JsonReply(const JsonReply&) = delete;
     JsonReply& operator=(const JsonReply&) = delete;
 
-    const Json::Array& items() const { return json.items(); }
-    const Json& at(std::string_view key) const { return json.at(key); }
+    Json::ArrayView items() const { return json.items(); }
+    Json at(std::string_view key) const { return json.at(key); }
     std::string code() const {
         return json.at("failed_step").at("code").text();
     }
-    const Json* entry(std::string_view label) const {
+    std::optional<Json> entry(std::string_view label) const {
         for (const auto& entry : json.items()) {
-            if (entry.at("label").text() == label) return &entry;
+            if (entry.at("label").text() == label) return entry;
         }
-        return nullptr;
+        return std::nullopt;
     }
 
     std::string wire;
@@ -70,34 +70,7 @@ struct JsonReply {
 };
 
 bool json_equal(const Json& left, const Json& right) {
-    if (left.value.index() != right.value.index()) return false;
-    if (const auto* value = std::get_if<bool>(&left.value)) {
-        return *value == std::get<bool>(right.value);
-    }
-    if (const auto* value = std::get_if<Json::Number>(&left.value)) {
-        return value->text == std::get<Json::Number>(right.value).text;
-    }
-    if (const auto* value = std::get_if<std::string>(&left.value)) {
-        return *value == std::get<std::string>(right.value);
-    }
-    if (const auto* value = std::get_if<Json::Array>(&left.value)) {
-        const auto& other = std::get<Json::Array>(right.value);
-        if (value->size() != other.size()) return false;
-        for (size_t i = 0; i < value->size(); ++i) {
-            if (!json_equal((*value)[i], other[i])) return false;
-        }
-        return true;
-    }
-    if (const auto* value = std::get_if<Json::Object>(&left.value)) {
-        const auto& other = std::get<Json::Object>(right.value);
-        if (value->size() != other.size()) return false;
-        for (const auto& [key, member] : *value) {
-            const auto found = other.find(key);
-            if (found == other.end() || !json_equal(member, found->second)) return false;
-        }
-        return true;
-    }
-    return true;
+    return left == right;
 }
 
 std::string read_text(std::string_view relative) {
@@ -131,10 +104,10 @@ AgentNodeDescriptor parse_descriptor(const Json& json,
     }
     descriptor.policy_kind = parse_policy(json.at("policy_kind").text());
     descriptor.agent_flags = *json.at("agent_flags").number<uint8_t>();
-    if (json.at("confirmation_prompt").source.size()) {
+    if (json.at("confirmation_prompt").present()) {
         descriptor.confirmation_prompt = json.at("confirmation_prompt").text();
     }
-    if (json.at("output_mask").source.size()) {
+    if (json.at("output_mask").present()) {
         output_mask = parse_policy(json.at("output_mask").text());
     }
     const auto& domain = json.at("value_domain");
@@ -148,10 +121,10 @@ AgentNodeDescriptor parse_descriptor(const Json& json,
             AgentItem parsed;
             parsed.label = item.at("label").text();
             const auto& value = item.at("value");
-            if (const auto* text = std::get_if<std::string>(&value.value)) {
-                parsed.value = *text;
-            } else if (const auto* flag = std::get_if<bool>(&value.value)) {
-                parsed.value = *flag;
+            if (value.is_string()) {
+                parsed.value = value.text();
+            } else if (value.is_bool()) {
+                parsed.value = value.flag();
             } else {
                 parsed.value = *value.number<int64_t>();
             }
@@ -614,7 +587,7 @@ void test_native_mount_and_parity() {
     const auto accessibility = ws.host.accessibility_tree_json();
     check(accessibility.find("\"label\":\"Refresh\"") != std::string::npos);
     const auto accessibility_json = JsonReader(accessibility).read();
-    check(std::holds_alternative<Json::Object>(accessibility_json.value));
+    check(accessibility_json.is_object());
     check(!accessibility_json.at("children").items().empty());
 
     auto* label = (NSTextField*)native(ws.host, ws.title);
@@ -1117,8 +1090,8 @@ void test_agent_settings_fixture_parity() {
             std::string raw;
             if (label == "API token") raw = "fixture-token-initial";
             else if (label == "Billing email") raw = "billing@example.invalid";
-            else if (const auto& value = entry.at("value");
-                     std::holds_alternative<std::string>(value.value)) {
+            else if (const auto value = entry.at("value");
+                     value.is_string()) {
                 raw = value.text();
             }
             if (!raw.empty()) {
@@ -1144,30 +1117,30 @@ void test_agent_settings_fixture_parity() {
         check(reply.items().size() == visible, "Settings snapshot entry count diverged");
         for (const auto& entry : expected.at("entries").items()) {
             if (entry.at("component").text() == "closed") continue;
-            const Json* actual = nullptr;
+            std::optional<Json> actual;
             for (const auto& candidate : reply.items()) {
                 if (entry_key(candidate) == entry_key(entry)) {
-                    actual = &candidate;
+                    actual = candidate;
                     break;
                 }
             }
-            check(actual != nullptr, "Settings snapshot omitted a visible entry");
+            check(actual.has_value(), "Settings snapshot omitted a visible entry");
             check(actual->at("component").text() == entry.at("component").text());
             check(actual->at("policy_kind").text() == entry.at("policy_kind").text());
             check(json_equal(actual->at("actions"), entry.at("actions")),
                   "Settings action projection diverged");
-            if (entry.at("value").source.size()) {
+            if (entry.at("value").present()) {
                 check(json_equal(actual->at("value"), entry.at("value")),
                       "Settings value projection diverged");
             }
-            if (entry.at("items").source.size()) {
+            if (entry.at("items").present()) {
                 check(json_equal(actual->at("items"), entry.at("items")),
                       "Settings closed-domain projection diverged");
             }
-            if (entry.at("is_set").source.size()) {
+            if (entry.at("is_set").present()) {
                 check(actual->at("is_set").flag() == entry.at("is_set").flag());
             }
-            if (entry.at("filled").source.size()) {
+            if (entry.at("filled").present()) {
                 check(actual->at("filled").flag() == entry.at("filled").flag());
             }
         }
@@ -1254,7 +1227,7 @@ void test_agent_actions_policies_and_generations() {
         const auto hidden_handle = bind(hidden_field, hidden);
 
         JsonReply before(bridge.snapshot());
-        check(before.entry("Recovery codes") == nullptr, "Hidden descriptor leaked");
+        check(!before.entry("Recovery codes").has_value(), "Hidden descriptor leaked");
         check(before.entry("Delete member")->at("confirmation_prompt").text() ==
                   "Delete this project member?");
         check(before.wire.find("fixture-token-initial") == std::string::npos);
@@ -1332,8 +1305,8 @@ void test_agent_actions_policies_and_generations() {
         Field secret_action_field{.state = {.value = text_value("hidden-action")}};
         const auto secret_action_handle = bind(secret_action_field, secret_actions);
         JsonReply secret_action_snapshot(bridge.snapshot());
-        const Json* secret_action_entry = secret_action_snapshot.entry("Secret action");
-        check(secret_action_entry != nullptr);
+        const auto secret_action_entry = secret_action_snapshot.entry("Secret action");
+        check(secret_action_entry.has_value());
         check(std::ranges::none_of(secret_action_entry->at("actions").items(),
                                    [](const Json& action) {
                                        return action.text() == "press";
@@ -1352,7 +1325,7 @@ void test_agent_actions_policies_and_generations() {
             R"({"steps":[{"ref":"General > Billing email","action":"expect","args":["is_set"]}]})"));
         check(redact_predicate.at("ok").flag());
         check(!redact_predicate.at("steps").items()[0].at("committed").flag());
-        check(redact_predicate.at("values").source.find("[redacted]") != std::string_view::npos);
+        check(redact_predicate.at("values").raw_json().find("[redacted]") != std::string::npos);
         JsonReply redact_raw(bridge.act(
             R"({"steps":[{"ref":"General > Billing email","action":"expect","args":["billing@example.invalid"]}]})"));
         check(redact_raw.code() == "policy_denied");
@@ -1895,7 +1868,7 @@ void test_agent_closed_query_authorization() {
         });
         JsonReply sampled(sampling.query(R"({"closed":true})"));
         check(sampled.at("entries").items().size() == 4);
-        check(sampled.at("entries").source.find("Row 4") == std::string_view::npos);
+        check(sampled.at("entries").raw_json().find("Row 4") == std::string::npos);
         check(sampling_approvals == 1 && !rows.open &&
               rows.openings == 1 && rows.restores == 1);
 
@@ -1916,7 +1889,7 @@ void test_agent_closed_query_authorization() {
         });
         JsonReply bounded(limited.query(R"({"closed":true})"));
         check(bounded.at("entries").items().size() == 49);
-        check(bounded.at("entries").source.find("Child 24") == std::string_view::npos);
+        check(bounded.at("entries").raw_json().find("Child 24") == std::string::npos);
         size_t openings = 0;
         size_t restores = 0;
         for (const auto& panel : panels) {

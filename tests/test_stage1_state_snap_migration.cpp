@@ -60,7 +60,7 @@ Generation read_generation(const char* path) {
         schema.required = field.at("required").flag();
         if (field.at("has_default").flag()) {
             auto& bytes = schema.default_value.emplace();
-            for (const auto& byte : std::get<Json::Array>(field.at("default_value").value))
+            for (const auto& byte : field.at("default_value").items())
                 bytes.push_back(byte.number<uint8_t>().value());
         }
         generation.fields.push_back({std::move(schema), field.at("offset").number<uint32_t>().value()});

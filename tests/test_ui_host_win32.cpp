@@ -1371,7 +1371,7 @@ std::string read_settings_fixture(std::string_view name) {
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
 
-const Json& settings_node(const Json& view, uint32_t tid, uint32_t slot) {
+Json settings_node(const Json& view, uint32_t tid, uint32_t slot) {
     for (const auto& entry : view.at("templates").items()) {
         if (entry.at("template_id").number<uint32_t>() != tid) continue;
         for (const auto& node : entry.at("nodes").items()) {
@@ -1490,16 +1490,17 @@ void check_fixture_json(const Json& actual, const Json& expected, const FixtureR
         const auto found = refs.find(key);
         return found == refs.end() ? key : std::string_view(found->second);
     };
-    if (const auto* array = std::get_if<Json::Array>(&expected.value)) {
-        check(std::holds_alternative<Json::Array>(actual.value) && actual.items().size() == array->size());
-        for (size_t i = 0; i < array->size(); ++i) check_fixture_json(actual.items()[i], (*array)[i], refs);
-    } else if (const auto* object = std::get_if<Json::Object>(&expected.value)) {
-        check(std::holds_alternative<Json::Object>(actual.value));
-        for (const auto& [key, member] : *object) check_fixture_json(actual.at(resolve(key)), member, refs);
-    } else if (const auto* value = std::get_if<std::string>(&expected.value)) {
-        check(actual.text() == resolve(*value), expected.source);
+    if (expected.is_array()) {
+        const auto array = expected.items();
+        check(actual.is_array() && actual.items().size() == array.size());
+        for (size_t i = 0; i < array.size(); ++i) check_fixture_json(actual.items()[i], array[i], refs);
+    } else if (expected.is_object()) {
+        check(actual.is_object());
+        for (const auto& [key, member] : expected.fields()) check_fixture_json(actual.at(resolve(key)), member, refs);
+    } else if (expected.is_string()) {
+        check(actual.text() == resolve(expected.text_view()), expected.raw_json());
     } else {
-        check(actual.source == expected.source, expected.source);
+        check(actual == expected, expected.raw_json());
     }
 }
 
@@ -1517,7 +1518,7 @@ struct SettingsHost {
     AgentHandle project_handle{};
     AgentHandle list{};
     std::vector<AgentHandle> mateo;
-    const Json* mateo_row = nullptr;
+    std::optional<Json> mateo_row;
     std::function<AgentDecision()> confirm;
 
     SettingsHost(const Json& view, std::string_view hir, std::string_view sidecar)
@@ -1579,7 +1580,7 @@ struct SettingsHost {
         for (const auto& row : settings_node(view, 3, 1).at("rows").items()) {
             const auto key = row.at("id").text();
             if (key != "m11" && key != "m24") continue;
-            if (key == "m24") mateo_row = &row;
+            if (key == "m24") mateo_row = row;
             mount_member(row);
         }
         const auto email = section(5, 3, notifications, {});
@@ -1679,7 +1680,7 @@ void test_settings_approval(const Json& view, std::string_view hir, std::string_
                                                             .selection_end = selection});
         return AgentDecision::Allow;
     };
-    const AgentReply receipt(settings.bridge.act(events.at(1).at("request").source));
+    const AgentReply receipt(settings.bridge.act(events.at(1).at("request").raw_json()));
     check(receipt.root.at("ok").flag(), receipt.wire);
     check(settings.prompts == 1 && settings.deletes == 1 && settings.tab->value->text == "notifications");
     check(settings.host.node(settings.project)->text == "Kova UI" && settings.weekly->value->bits == 1);
@@ -1721,13 +1722,13 @@ void test_settings_approval(const Json& view, std::string_view hir, std::string_
     for (size_t i = 0; i < 5; ++i) check_fixture_json(actual_history[i], expected_history[i], refs);
     // The shared bridge restores fields in reverse commit order. Validate
     // each Restore record by live field identity and its ordered values.
-    const auto restores = std::span(actual_history).subspan(5);
-    for (const auto& entry : std::span(expected_history).subspan(5)) {
+    auto restores = actual_history | std::views::drop(5);
+    for (const auto& entry : expected_history | std::views::drop(5)) {
         const auto actual = std::ranges::find_if(restores, [&](const Json& candidate) {
             return candidate.at("ref_id").text() == refs.at(entry.at("ref_id").text());
         });
         check(actual != restores.end());
-        for (const auto& [field, member] : std::get<Json::Object>(entry.value))
+        for (const auto& [field, member] : entry.fields())
             if (field != "id") check_fixture_json(actual->at(field), member, refs);
     }
     const auto stale_request = R"({"steps":[{"ref":")" + refs.at("c8") + R"(","action":"press","args":[]}]})";
@@ -1768,14 +1769,14 @@ void test_settings_fixture() {
             const auto& expected = event.at("expect");
             const auto op = event.at("op").text();
             if (op == "act") {
-                const AgentReply receipt(settings.bridge.act(request.source));
-                if (!expected.source.empty()) {
+                const AgentReply receipt(settings.bridge.act(request.raw_json()));
+                if (expected.present()) {
                     check_fixture_json(receipt.root, expected);
                 } else {
                     pending_receipt = receipt.wire;
                 }
             } else if (op == "query") {
-                const AgentReply query(settings.bridge.query(request.source));
+                const AgentReply query(settings.bridge.query(request.raw_json()));
                 check_fixture_json(query.root.at("entries"), expected);
             } else if (op == "undo_source") {
                 check_fixture_json(AgentReply(settings.bridge.undo_source(UndoSource::Agent)).root, expected);
@@ -1790,7 +1791,7 @@ void test_settings_fixture() {
         }
         const AgentReply history(settings.bridge.history());
         for (const auto key : {"history_after_undo", "expected_history_entries"}) {
-            if (!scenario.at(key).source.empty()) check_fixture_json(history.root, scenario.at(key));
+            if (scenario.at(key).present()) check_fixture_json(history.root, scenario.at(key));
         }
         check(settings.host.node(settings.project)->text == "Kova UI");
         check(settings.host.text_edit_state(settings.project) == draft);

@@ -98,12 +98,12 @@ struct PanelProps { on_click: fn() -> bool }
 
 std::size_t position_of(const std::string& source, std::string_view needle);
 
-const kova::sema::Json* diagnostic(const kova::sema::Json& report, std::string_view section,
-                                   std::string_view code) {
+std::optional<kova::sema::Json> diagnostic(const kova::sema::Json& report, std::string_view section,
+                                           std::string_view code) {
     for (const auto& item : report.at(section).items()) {
-        if (item.at("code").text() == code) return &item;
+        if (item.at("code").text() == code) return item;
     }
-    return nullptr;
+    return std::nullopt;
 }
 
 std::size_t diagnostic_count(const kova::sema::Json& report, std::string_view section,
@@ -167,8 +167,8 @@ fn main() {
     check(result.status == 0, std::source_location::current());
     const auto report = JsonReader(result.out).read();
 
-    const auto* unnamed = diagnostic(report, "warnings", "W1225");
-    check(unnamed != nullptr, std::source_location::current());
+    const auto unnamed = diagnostic(report, "warnings", "W1225");
+    check(unnamed.has_value(), std::source_location::current());
     const auto button = std::string_view(source).find("let _unnamed = Button(") +
         std::string_view("let _unnamed = ").size();
     check(unnamed->at("offset").number<std::size_t>() == button);
@@ -272,8 +272,8 @@ fn login(credential: Credential) -> UiNode {
         {"lint", "--format=json", "--baseline", baseline.string(), file.string()});
     check(result.status == 1, std::source_location::current());
     const auto report = JsonReader(result.out).read();
-    const auto* error = diagnostic(report, "errors", "E_UI_SENSITIVE_EXPOSED");
-    check(error != nullptr, std::source_location::current());
+    const auto error = diagnostic(report, "errors", "E_UI_SENSITIVE_EXPOSED");
+    check(error.has_value(), std::source_location::current());
     check(error->at("severity").text() == "error");
     check(error->at("ack_status").text() == "unwaivable");
     check(report.at("clean").flag() == false);
@@ -528,8 +528,8 @@ fn spec() -> SettingsAgentSpec {
     const auto report = JsonReader(result.out).read();
     check(diagnostic_count(report, "warnings", "W1227") == 1,
           std::source_location::current());
-    const auto* invalid = diagnostic(report, "warnings", "W1227");
-    check(invalid != nullptr, std::source_location::current());
+    const auto invalid = diagnostic(report, "warnings", "W1227");
+    check(invalid.has_value(), std::source_location::current());
     check(invalid->at("offset").number<std::size_t>() ==
           position_of(std::string(source), "\"missing\""),
           std::source_location::current());

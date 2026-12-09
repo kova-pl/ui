@@ -277,10 +277,15 @@ void write_json(std::string& out, const T& value) {
 }
 
 template<class T>
-void read_json(const Json& json, T& value) {
-    if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, bool>) {
-        if (const auto* parsed = std::get_if<T>(&json.value)) {
-            value = *parsed;
+void read_json(const Json& json, T& value, size_t extra_allowed_fields = 0) {
+    if constexpr (std::is_same_v<T, std::string>) {
+        if (json.is_string()) {
+            value = json.text();
+            return;
+        }
+    } else if constexpr (std::is_same_v<T, bool>) {
+        if (json.is_bool()) {
+            value = json.flag();
             return;
         }
     } else if constexpr (std::is_enum_v<T>) {
@@ -294,31 +299,33 @@ void read_json(const Json& json, T& value) {
             return;
         }
     } else if constexpr (requires { value.has_value(); }) {
-        if (std::holds_alternative<std::monostate>(json.value)) value.reset();
+        if (json.is_null()) value.reset();
         else read_json(json, value.emplace());
         return;
     } else if constexpr (std::is_same_v<T, decltype(AgentItem::value)>) {
-        if (const auto* str = std::get_if<std::string>(&json.value)) value = *str;
-        else if (const auto* flag = std::get_if<bool>(&json.value)) value = *flag;
+        if (json.is_string()) value = json.text();
+        else if (json.is_bool()) value = json.flag();
         else if (const auto number = json.number<int64_t>()) value = *number;
         else throw std::runtime_error("invalid ViewHIR agent item value");
         return;
     } else if constexpr (requires { value.emplace_back(); }) {
-        if (const auto* array = std::get_if<Json::Array>(&json.value)) {
-            value.reserve(array->size());
-            for (const auto& item : *array) read_json(item, value.emplace_back());
+        if (json.is_array()) {
+            const auto array = json.items();
+            value.reserve(array.size());
+            for (const auto item : array) read_json(item, value.emplace_back());
             return;
         }
-    } else if (const auto* object = std::get_if<Json::Object>(&json.value)) {
+    } else if (json.is_object()) {
+        const auto object = json.fields();
         size_t count = 0;
         members(value, [&](std::string_view name, auto& field) {
-            const auto it = object->find(name);
-            if (it == object->end())
+            const auto member = object.at(name);
+            if (!member.present())
                 throw std::runtime_error("missing ViewHIR field: " + std::string(name));
-            read_json(it->second, field);
+            read_json(member, field);
             ++count;
         }, std::type_identity<T>{});
-        if (count != object->size()) throw std::runtime_error("unknown ViewHIR field");
+        if (count + extra_allowed_fields != object.size()) throw std::runtime_error("unknown ViewHIR field");
         return;
     }
     throw std::runtime_error("invalid ViewHIR JSON value");
@@ -332,23 +339,23 @@ void validate_json_bytes(std::string_view json) {
     }
 }
 
-ViewHirUnit read_view_hir(Json root) {
+ViewHirUnit read_view_hir(const Json& root) {
     ViewHirUnit unit;
-    if (auto* object = std::get_if<Json::Object>(&root.value)) {
+    size_t extra_fields = 0;
+    if (root.is_object()) {
         // The compiler includes a state catalog for the migration host.
         // View compilation only needs its state_layout_fingerprint.
-        const auto catalog = object->find("ui_state_schemas");
-        if (catalog != object->end()) {
-            if (!std::holds_alternative<Json::Array>(catalog->second.value))
+        if (const auto catalog = root.at("ui_state_schemas"); catalog.present()) {
+            if (!catalog.is_array())
                 throw std::runtime_error("invalid ViewHIR state catalog");
-            object->erase(catalog);
+            ++extra_fields;
         }
-        if (const auto agents = object->find("agent_descriptors"); agents != object->end()) {
-            read_json(agents->second, unit.agent_descriptors);
-            object->erase(agents);
+        if (const auto agents = root.at("agent_descriptors"); agents.present()) {
+            read_json(agents, unit.agent_descriptors);
+            ++extra_fields;
         }
     }
-    read_json(root, unit);
+    read_json(root, unit, extra_fields);
     if (unit.schema != kViewHirSchema) throw std::runtime_error("unsupported ViewHIR schema");
     return unit;
 }

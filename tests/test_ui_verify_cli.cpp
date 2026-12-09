@@ -65,9 +65,9 @@ public:
 
 void expect_json(const ProcessOutput& output) {
     const auto reply = kova::common::JsonReader(output.out).read();
-    check(std::holds_alternative<kova::common::Json::Object>(reply.at("evidence").value),
+    check(reply.at("evidence").is_object(),
           "JSON evidence must be an object");
-    check(std::holds_alternative<kova::common::Json::Array>(reply.at("errors").value),
+    check(reply.at("errors").is_array(),
           "JSON errors must be an array");
 }
 

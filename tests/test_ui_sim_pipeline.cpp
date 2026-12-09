@@ -152,20 +152,22 @@ bool omitted(std::string_view key, std::initializer_list<std::string_view> keys)
 }
 
 std::string normalized_json(const Json& value, std::initializer_list<std::string_view> omit = {}) {
-    if (const auto* flag = std::get_if<bool>(&value.value)) return *flag ? "true" : "false";
-    if (const auto* number = std::get_if<Json::Number>(&value.value)) return std::string(number->text);
-    if (const auto* text = std::get_if<std::string>(&value.value)) return quote_json(*text);
-    if (const auto* array = std::get_if<Json::Array>(&value.value)) {
+    if (value.is_bool()) return value.flag() ? "true" : "false";
+    if (value.is_number()) return std::string(value.number_text());
+    if (value.is_string()) return quote_json(value.text_view());
+    if (value.is_array()) {
         std::string out = "[";
-        for (const auto& item : *array) {
+        for (const auto& item : value.items()) {
             if (out.size() > 1) out += ',';
             out += normalized_json(item);
         }
         return out + ']';
     }
-    if (const auto* object = std::get_if<Json::Object>(&value.value)) {
+    if (value.is_object()) {
+        std::map<std::string_view, Json> sorted;
+        for (const auto& [key, member] : value.fields()) sorted.emplace(key, member);
         std::string out = "{";
-        for (const auto& [key, member] : *object) {
+        for (const auto& [key, member] : sorted) {
             if (omitted(key, omit)) continue;
             if (out.size() > 1) out += ',';
             out += quote_json(key) + ':' + normalized_json(member);
@@ -226,8 +228,8 @@ struct Reply {
     Reply(const Reply&) = delete;
     Reply& operator=(const Reply&) = delete;
 
-    [[nodiscard]] const Json& at(std::string_view key) const { return json.at(key); }
-    [[nodiscard]] const Json::Array& items() const { return json.items(); }
+    [[nodiscard]] Json at(std::string_view key) const { return json.at(key); }
+    [[nodiscard]] Json::ArrayView items() const { return json.items(); }
     [[nodiscard]] std::string code() const {
         return json.at("failed_step").at("code").text();
     }
@@ -236,14 +238,14 @@ struct Reply {
     Json json;
 };
 
-const Json* entry_with_label(const Reply& reply, std::string_view label) {
+std::optional<Json> entry_with_label(const Reply& reply, std::string_view label) {
     for (const auto& entry : reply.items()) {
-        if (entry.at("label").text() == label) return &entry;
+        if (entry.at("label").text() == label) return entry;
     }
-    return nullptr;
+    return std::nullopt;
 }
 
-const Json::Array& query_entries(const Reply& reply) { return reply.at("entries").items(); }
+Json::ArrayView query_entries(const Reply& reply) { return reply.at("entries").items(); }
 
 void check_snapshot_fixture(const Reply& actual, const Fixture& expected) {
     const auto& expected_entries = expected.json.at("entries").items();
@@ -2329,13 +2331,13 @@ void test_settings_agent_full_loop() {
     const auto snapshot_fixture = load_fixture("settings_snapshot.expected.json");
     const auto trajectory_fixture = load_fixture("settings_trajectory.expected.json");
     const auto& approve_case = trajectory_fixture.json.at("cases").items().front();
-    const Json* act_request = nullptr;
-    const Json* act_receipt = nullptr;
-    const Json* undo_expectation = nullptr;
+    std::optional<Json> act_request;
+    std::optional<Json> act_receipt;
+    std::optional<Json> undo_expectation;
     for (const auto& event : approve_case.at("events").items()) {
-        if (!act_request && event.at("op").text() == "act") act_request = &event.at("request");
-        if (event.at("expect").text() == "act_result") act_receipt = &event.at("receipt");
-        if (event.at("op").text() == "undo_source") undo_expectation = &event.at("expect");
+        if (!act_request && event.at("op").text() == "act") act_request = event.at("request");
+        if (event.at("expect").text() == "act_result") act_receipt = event.at("receipt");
+        if (event.at("op").text() == "undo_source") undo_expectation = event.at("expect");
     }
     check(act_request && act_receipt && undo_expectation);
     page.during_approval = [&] {
@@ -2346,10 +2348,10 @@ void test_settings_agent_full_loop() {
     Reply snapshot(page.sim.snapshot());
     check_snapshot_fixture(snapshot, snapshot_fixture);
     record_case("settings_page.snapshot", "not_required");
-    const auto* project_entry = entry_with_label(snapshot, "Project name");
-    const auto* token_entry = entry_with_label(snapshot, "API token");
-    const auto* billing_entry = entry_with_label(snapshot, "Billing email");
-    const auto* reset_entry = entry_with_label(snapshot, "Reset project");
+    const auto project_entry = entry_with_label(snapshot, "Project name");
+    const auto token_entry = entry_with_label(snapshot, "API token");
+    const auto billing_entry = entry_with_label(snapshot, "Billing email");
+    const auto reset_entry = entry_with_label(snapshot, "Reset project");
     check(project_entry && project_entry->at("policy_kind").text() == "Allow");
     check(project_entry->at("value").text() == "Kova UI");
     check(token_entry && token_entry->at("policy_kind").text() == "Secret");
@@ -2357,7 +2359,7 @@ void test_settings_agent_full_loop() {
     check(billing_entry && billing_entry->at("policy_kind").text() == "Redact");
     check(billing_entry->at("value").text() == "[redacted]" && billing_entry->at("is_set").flag());
     check(reset_entry && reset_entry->at("policy_kind").text() == "Deny");
-    check(entry_with_label(snapshot, "Recovery codes") == nullptr);
+    check(!entry_with_label(snapshot, "Recovery codes").has_value());
 
     Reply project_query(page.sim.query(R"({"text":"Project name"})"));
     check(query_entries(project_query).size() == 1);
@@ -2384,9 +2386,9 @@ void test_settings_agent_full_loop() {
     check(actual_reveals.size() == expected_reveals.size());
     for (size_t i = 0; i < expected_reveals.size(); ++i)
         check_semantic(actual_reveals[i], expected_reveals[i]);
-    if (const auto* expected_values = std::get_if<Json::Object>(&act_receipt->at("values").value)) {
-        for (const auto& [expected_ref, expected_value] : *expected_values) {
-            const auto mapped = refs.find(expected_ref);
+    if (const auto expected_values = act_receipt->at("values"); expected_values.is_object()) {
+        for (const auto& [expected_ref, expected_value] : expected_values.fields()) {
+            const auto mapped = refs.find(std::string(expected_ref));
             check(mapped != refs.end());
             check_semantic(result.at("values").at(mapped->second), expected_value);
         }
@@ -2406,9 +2408,9 @@ void test_settings_agent_full_loop() {
     Reply mateo(page.sim.query(R"({"text":"Mateo Cruz"})"));
     check(query_entries(mateo).empty());
     Reply after_snapshot(page.sim.snapshot());
-    check(entry_with_label(after_snapshot, "Recovery codes") == nullptr);
-    check(entry_with_label(after_snapshot, "Mateo Cruz") == nullptr);
-    const auto* weekly_entry = entry_with_label(after_snapshot, "Weekly digest");
+    check(!entry_with_label(after_snapshot, "Recovery codes").has_value());
+    check(!entry_with_label(after_snapshot, "Mateo Cruz").has_value());
+    const auto weekly_entry = entry_with_label(after_snapshot, "Weekly digest");
     check(weekly_entry && weekly_entry->at("value").flag());
 
     Reply history(page.sim.history());
@@ -2527,7 +2529,7 @@ void test_settings_invalid_batch() {
 void test_settings_agent_secret_and_policy() {
     SettingsPage page(ApprovalMode::Allow);
     Reply snapshot(page.sim.snapshot());
-    check(entry_with_label(snapshot, "Recovery codes") == nullptr);
+    check(!entry_with_label(snapshot, "Recovery codes").has_value());
     Reply hidden(page.sim.query(R"({"text":"Recovery code"})"));
     check(query_entries(hidden).empty());
 

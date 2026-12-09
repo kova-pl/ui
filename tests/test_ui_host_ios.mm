@@ -584,7 +584,7 @@ void test_agent_closed_query_authorization(IosNativeHost& host) {
     });
     const auto sampled = JsonReader(sampling.query(R"({"closed":true})")).read();
     check(sampled.at("entries").items().size() == 4);
-    check(sampled.at("entries").source.find("Row 4") == std::string_view::npos);
+    check(sampled.at("entries").raw_json().find("Row 4") == std::string::npos);
     check(sampling_approvals == 1 && !rows.open &&
           rows.openings == 1 && rows.restores == 1);
 
@@ -605,7 +605,7 @@ void test_agent_closed_query_authorization(IosNativeHost& host) {
     });
     const auto bounded = JsonReader(limited.query(R"({"closed":true})")).read();
     check(bounded.at("entries").items().size() == 49);
-    check(bounded.at("entries").source.find("Child 24") == std::string_view::npos);
+    check(bounded.at("entries").raw_json().find("Child 24") == std::string::npos);
     size_t openings = 0;
     size_t restores = 0;
     for (const auto& panel : panels) {

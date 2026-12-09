@@ -202,7 +202,7 @@ std::optional<std::vector<int64_t>> legacy_ui_sources(const fs::path& output,
             const auto package = source.at("package").text();
             if (!id || (package != "x.ui" && package != "x.ui.gpu_view") ||
                 source.at("from_dependency").flag() ||
-                std::holds_alternative<bool>(source.at("from_bundled").value)) continue;
+                source.at("from_bundled").is_bool()) continue;
             std::error_code error;
             const auto path = fs::canonical(directory / source.at("path").text(), error);
             if (error) continue;
@@ -592,7 +592,7 @@ ProcessOutput KovaAnalysisWorker::check(const fs::path& entry, const fs::path& o
             const auto bytes = read_file(output);
             const auto document = sema::JsonReader(bytes).read();
             if (document.at("schema").text() != "kova.analysis.v1" ||
-                !std::holds_alternative<sema::Json::Array>(document.at("functions").value)) return result;
+                !document.at("functions").is_array()) return result;
             if (!document.at("functions").items().empty()) {
                 result.trusted_ui_sources = client_.trusted_ui_sources(entry, output);
                 return result;
@@ -664,8 +664,8 @@ ProcessOutput KovaAnalysisWorker::check(const fs::path& entry, const fs::path& o
         const auto line = session_->exchange(request.serialize() + '\n', timeout_);
         try {
             const auto response = sema::JsonReader(line).read();
-            const auto& ok = response.at("ok");
-            if (response.at("id").number<uint64_t>() == id && std::holds_alternative<bool>(ok.value)) {
+            const auto ok = response.at("ok");
+            if (response.at("id").number<uint64_t>() == id && ok.is_bool()) {
                 if (!ok.flag())
                     return {1, {}, line + '\n'};
                 if (response.at("output").text() == output_path && fs::is_regular_file(output)) {

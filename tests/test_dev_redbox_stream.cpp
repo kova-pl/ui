@@ -73,7 +73,7 @@ kova::sema::Json parse_line(const std::string& line) {
           "JSONL line contains an unescaped interior newline");
     kova::sema::JsonReader reader(std::string_view(line).substr(0, line.size() - 1));
     auto result = reader.read();
-    check(std::holds_alternative<kova::sema::Json::Object>(result.value),
+    check(result.is_object(),
           "JSONL line must parse as an object");
     return result;
 }
