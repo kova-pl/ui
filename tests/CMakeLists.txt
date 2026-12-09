@@ -152,6 +152,7 @@ set_tests_properties(kova_ui_host_gpui_tests PROPERTIES TIMEOUT 20)
 
 kova_ui_test(kova_ui_host_gtk4_tests test_ui_host_gtk4.cpp kova_ui_host_gtk4)
 kova_ui_test(kova_gtk4_dev_host_tests test_gtk4_dev_host.cpp kova_ui_host_gtk4 kova_dev kova_yyjson)
+kova_ui_test(kova_cdp_target_routing_tests test_cdp_target_routing.cpp kova_ui_host_gtk4 kova_dev kova_yyjson)
 add_test(NAME kova_ui_host_gtk4_virtual_accessibility
     COMMAND kova_ui_host_gtk4_tests --virtual-accessibility)
 if(KOVA_UI_ENABLE_GTK4 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -312,7 +313,10 @@ if(Python3_Interpreter_FOUND)
         add_test(NAME kova_dev_host_e2e_tests
             COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_dev_host_e2e.py"
                 "$<TARGET_FILE:kova_ui_dev_host>")
-        set_tests_properties(kova_dev_host_e2e_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 30)
+        add_test(NAME kova_cdp_wire_e2e_tests
+            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_cdp_wire_e2e.py"
+                "$<TARGET_FILE:kova_ui_dev_host>")
+        set_tests_properties(kova_dev_host_e2e_tests kova_cdp_wire_e2e_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 30)
     endif()
     add_test(NAME kova_app_infra_v1_tests
         COMMAND "${Python3_EXECUTABLE}" -m unittest
