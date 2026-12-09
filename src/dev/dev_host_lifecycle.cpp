@@ -39,6 +39,23 @@ void append_json_escaped(std::string& out, std::string_view text) {
     out.push_back('"');
 }
 
+std::string compute_run_tag_hex(std::string_view worktree_id, std::string_view run_id) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : worktree_id) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    h ^= static_cast<unsigned char>(':');
+    h *= 1099511628211ULL;
+    for (unsigned char c : run_id) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%08x", static_cast<uint32_t>((h >> 32) ^ (h & 0xFFFFFFFFULL)));
+    return std::string(buf);
+}
+
 std::string read_resource_label(const DevHostLaunchConfig& config) {
     if (config.resource_path.empty()) {
         return config.app_name + "@" + config.worktree_id;
@@ -610,7 +627,8 @@ std::optional<WindowTarget> DevHostProcess::open_window(std::string title, Windo
         return std::nullopt;
     }
     WindowTarget target;
-    target.target_id = "tgt_g" + std::to_string(process_generation_) + "_" +
+    const std::string rtag = compute_run_tag_hex(config_.worktree_id, config_.application_run_id);
+    target.target_id = "tgt_" + rtag + "_g" + std::to_string(process_generation_) + "_" +
                        std::to_string(next_window_seq_++);
     target.window_title = title.empty() ? (config_.app_name + " — Window") : std::move(title);
     target.kind = kind;
@@ -673,8 +691,9 @@ std::optional<CdpSessionHandle> DevHostProcess::attach_cdp_session(std::string_v
         return std::nullopt;
     }
     CdpSessionHandle handle;
-    handle.cdp_session_id = "cdps_g" + std::to_string(process_generation_) + "_" +
-                            std::to_string(next_session_seq_++) + "_sess";
+    const std::string rtag = compute_run_tag_hex(config_.worktree_id, config_.application_run_id);
+    handle.cdp_session_id = "cdps_" + rtag + "_g" + std::to_string(process_generation_) + "_" +
+                            std::to_string(next_session_seq_++);
     if (handle.cdp_session_id == config_.application_run_id) {
         handle.cdp_session_id += "_x";
     }

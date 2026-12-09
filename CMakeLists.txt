@@ -237,6 +237,7 @@ add_library(kova_dev STATIC
     src/dev/fast_refresh.cpp
     src/dev/dev_daemon.cpp
     src/dev/dev_host_lifecycle.cpp
+    src/dev/cdp_router.cpp
 )
 target_link_libraries(kova_dev PUBLIC kova_view_backend kova_obs
     PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
@@ -298,7 +299,7 @@ target_link_libraries(kova_ui_sim PRIVATE kova_ui)
 
 if(UNIX)
     add_executable(kova_ui_dev_host tools/kova_ui_dev_host/main.cpp)
-    target_link_libraries(kova_ui_dev_host PRIVATE kova_dev)
+    target_link_libraries(kova_ui_dev_host PRIVATE kova_dev Threads::Threads)
     if(APPLE)
         target_link_libraries(kova_ui_dev_host PRIVATE kova_ui_host_macos)
     else()
