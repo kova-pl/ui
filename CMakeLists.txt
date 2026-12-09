@@ -301,6 +301,8 @@ if(UNIX)
     target_link_libraries(kova_ui_dev_host PRIVATE kova_dev)
     if(APPLE)
         target_link_libraries(kova_ui_dev_host PRIVATE kova_ui_host_macos)
+    else()
+        target_link_libraries(kova_ui_dev_host PRIVATE kova_ui_host_gtk4)
     endif()
 endif()
 

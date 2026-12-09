@@ -1,6 +1,7 @@
 #include "kova/dev/macos_dev_host.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -14,8 +15,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -29,20 +32,71 @@ void handle_signal(int) {
     }
 }
 
+// Aligns process start_time_ns with tools/ui_dev_session/launcher.py (KOV-603)
+// so verify_instance_ownership() and discover_instances() validate PID ownership
+// without false PID-reuse rejections across Linux (/proc/<pid>/stat boot ticks)
+// and macOS (1-second wall-clock lstart resolution).
+int64_t query_self_start_time_ns(int64_t pid) {
+    const std::filesystem::path stat_path = "/proc/" + std::to_string(pid) + "/stat";
+    if (std::filesystem::exists(stat_path)) {
+        std::ifstream in(stat_path);
+        std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const size_t rparen = raw.rfind(')');
+        if (rparen != std::string::npos && rparen + 2 < raw.size()) {
+            std::istringstream iss(raw.substr(rparen + 2));
+            std::vector<std::string> fields;
+            std::string tok;
+            while (iss >> tok) {
+                fields.push_back(std::move(tok));
+            }
+            if (fields.size() > 19) {
+                try {
+                    const long long ticks = std::stoll(fields[19]);
+                    const long clk_tck = ::sysconf(_SC_CLK_TCK);
+                    if (clk_tck > 0 && ticks >= 0) {
+                        const long long ns = (ticks * 1'000'000'000LL) / clk_tck;
+                        return ns > 1 ? static_cast<int64_t>(ns) : 1;
+                    }
+                } catch (...) {
+                }
+            }
+        }
+    }
+    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+    return secs > 0 ? static_cast<int64_t>(secs) * 1'000'000'000LL : 1;
+}
+
 bool write_file_atomic(const std::filesystem::path& target, std::string_view content) {
     std::error_code ec;
     std::filesystem::create_directories(target.parent_path(), ec);
     const auto tmp = target.parent_path() /
                      ("." + target.filename().string() + "." + std::to_string(::getpid()) + ".tmp");
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-        out.write(content.data(), static_cast<std::streamsize>(content.size()));
-        out.flush();
-        if (!out) return false;
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+    size_t written = 0;
+    while (written < content.size()) {
+        const ssize_t n = ::write(fd, content.data() + written, content.size() - written);
+        if (n <= 0) {
+            ::close(fd);
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+        written += static_cast<size_t>(n);
     }
+    if (::fsync(fd) != 0) {
+        ::close(fd);
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    ::close(fd);
     std::filesystem::rename(tmp, target, ec);
-    return !ec;
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
 }
 
 std::string json_escape(std::string_view s) {
@@ -51,13 +105,52 @@ std::string json_escape(std::string_view s) {
         switch (c) {
         case '"': out += "\\\""; break;
         case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
         case '\n': out += "\\n"; break;
         case '\r': out += "\\r"; break;
         case '\t': out += "\\t"; break;
-        default: out.push_back(static_cast<char>(c)); break;
+        default:
+            if (c < 0x20) {
+                char buf[7];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
         }
     }
     out.push_back('"');
+    return out;
+}
+
+int hex_nibble(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+std::string url_decode(std::string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '+') {
+            out.push_back(' ');
+        } else if (in[i] == '%' && i + 2 < in.size()) {
+            const int hi = hex_nibble(in[i + 1]);
+            const int lo = hex_nibble(in[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+            out.push_back(in[i]);
+        } else {
+            out.push_back(in[i]);
+        }
+    }
     return out;
 }
 
@@ -69,7 +162,7 @@ std::string extract_query_param(std::string_view query, std::string_view key) {
         const std::string_view part =
             (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
         if (part.starts_with(needle)) {
-            return std::string(part.substr(needle.size()));
+            return url_decode(part.substr(needle.size()));
         }
         if (amp == std::string_view::npos) break;
         pos = amp + 1;
@@ -95,10 +188,9 @@ void send_http_json(int client_fd, int code, std::string_view status_text, std::
 int main(int argc, char** argv) {
     kova::dev::DevHostLaunchConfig config;
     config.pid = static_cast<int64_t>(::getpid());
-    config.start_time_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               std::chrono::system_clock::now().time_since_epoch())
-                               .count();
+    config.start_time_ns = query_self_start_time_ns(config.pid);
     bool crash_after_ready = false;
+    std::string backend_choice = "auto";
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -116,13 +208,14 @@ int main(int argc, char** argv) {
         else if (arg == "--profile-dir") config.profile_dir = next();
         else if (arg == "--manifest-path") config.manifest_path = next();
         else if (arg == "--run-token") config.run_token = next();
+        else if (arg == "--backend") backend_choice = next();
         else if (arg == "--crash-after-ready") crash_after_ready = true;
     }
 
     if (config.worktree_id.empty()) config.worktree_id = "wt_0000000000000000";
     if (config.worktree_root.empty()) config.worktree_root = std::filesystem::current_path().string();
     if (config.application_run_id.empty()) {
-        config.application_run_id = "run_proc_" + std::to_string(config.pid);
+        config.application_run_id = "run_proc_" + std::to_string(config.pid) + "_0001";
     }
     if (config.run_token.empty()) {
         config.run_token = "tok_devhost_" + std::to_string(config.pid) + "_000001";
@@ -130,6 +223,8 @@ int main(int argc, char** argv) {
     if (config.profile_dir.empty()) {
         config.profile_dir = (std::filesystem::temp_directory_path() / config.application_run_id).string();
     }
+
+    std::signal(SIGPIPE, SIG_IGN);
 
     // Bind-first localhost listener on ephemeral port 0 before publishing manifest.
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -168,11 +263,14 @@ int main(int argc, char** argv) {
         config.worktree_id,
         config.worktree_root,
         config.app_name,
-        []() -> std::unique_ptr<kova::dev::NativeDevHostAdapter> {
+        [backend_choice]() -> std::unique_ptr<kova::dev::NativeDevHostAdapter> {
+            if (backend_choice == "headless") {
+                return std::make_unique<kova::dev::HeadlessDevHostAdapter>(false);
+            }
 #ifdef __APPLE__
             return kova::dev::create_macos_appkit_dev_host_adapter();
 #else
-            return std::make_unique<kova::dev::HeadlessDevHostAdapter>(false);
+            return kova::dev::create_gtk4_dev_host_adapter();
 #endif
         });
 
@@ -264,6 +362,8 @@ int main(int argc, char** argv) {
             }
             body += "]";
             send_http_json(client, 200, "OK", body);
+        } else if (path == "/json/protocol") {
+            send_http_json(client, 200, "OK", proc->capabilities().to_cdp_capabilities_json());
         } else if (path == "/capabilities") {
             send_http_json(client, 200, "OK", proc->capabilities().to_json());
         } else if (path == "/snapshot") {

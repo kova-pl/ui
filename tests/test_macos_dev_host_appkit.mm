@@ -92,6 +92,8 @@ void test_macos_appkit_dev_host_minimal_app_and_lifecycle() {
     check(snap.input_text == "Hello AppKit");
     check(snap.scroll_y == 48.0f);
     check(snap.popup_open);
+    const auto ax_res = dispatch("accessibility.tree");
+    check(ax_res.ok && ax_res.message.find("DevHostRoot") != std::string::npos);
     check(dispatch("popup.close").ok);
     check(!proc->app_snapshot(main_id).popup_open);
 

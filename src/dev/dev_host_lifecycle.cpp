@@ -372,6 +372,52 @@ std::string DevHostCapabilityManifest::to_json() const {
     return out;
 }
 
+std::string DevHostCapabilityManifest::to_cdp_capabilities_json() const {
+    const std::string_view page_status =
+        (query_capability("foreground_window_capture") != CapabilityStatus::Unsupported)
+            ? "partial"
+            : "unsupported";
+    const std::string_view ax_status =
+        (query_capability("native_accessibility_tree") == CapabilityStatus::Supported)
+            ? "supported"
+            : "partial";
+    std::string out;
+    out.reserve(2048);
+    out += "{";
+    out += "\"schema\":\"kova.ui.cdp_capabilities.v1\",";
+    out += "\"product\":";
+    append_json_escaped(out, product);
+    out += ",\"full_browser_compatible\":false,";
+    out += "\"unknown_capability_policy\":\"unsupported\",";
+    out += "\"error_codes\":[";
+    out += "{\"code\":\"METHOD_NOT_SUPPORTED\",\"cdp_code\":-32601,\"meaning\":\"CDP method not implemented by this native host\"},";
+    out += "{\"code\":\"CAPABILITY_UNSUPPORTED\",\"cdp_code\":-32001,\"meaning\":\"Requested platform or protocol capability is unsupported\"},";
+    out += "{\"code\":\"STALE_TARGET_OR_SESSION\",\"cdp_code\":-32002,\"meaning\":\"Target or CDP session invalidated by window close or process restart\"},";
+    out += "{\"code\":\"COORDINATE_OUT_OF_CLIP\",\"cdp_code\":-32003,\"meaning\":\"Point falls outside current viewport clip region\"},";
+    out += "{\"code\":\"CAPTURE_BACKEND_FAILED\",\"cdp_code\":-32004,\"meaning\":\"Native capture backend failed; no CPU fallback spoof allowed\"},";
+    out += "{\"code\":\"AMBIGUOUS_INSTANCE\",\"cdp_code\":-32005,\"meaning\":\"Multiple active runs match discovery query; explicit run_id required\"},";
+    out += "{\"code\":\"ACTION_OCCLUDED_OR_DISABLED\",\"cdp_code\":-32006,\"meaning\":\"Hit-test target is occluded or disabled\"},";
+    out += "{\"code\":\"FRAME_BARRIER_TIMEOUT\",\"cdp_code\":-32007,\"meaning\":\"Target build/epoch frame barrier did not complete before deadline\"}";
+    out += "],\"domains\":{";
+    out += "\"Discovery\":{\"status\":\"supported\",\"methods\":{\"GET /json/version\":\"supported\",\"GET /json/list\":\"supported\",\"GET /json/protocol\":\"supported\"},\"limitations\":[\"Reports KovaUI product identity; never spoofs Chrome\"]},";
+    out += "\"Target\":{\"status\":\"supported\",\"methods\":{\"Target.setDiscoverTargets\":\"supported\",\"Target.getTargets\":\"supported\",\"Target.attachToTarget\":\"supported\",\"Target.detachFromTarget\":\"supported\"},\"limitations\":[\"Targets correspond to native windows, popups, or canvas surfaces\"]},";
+    out += "\"Page\":{\"status\":";
+    append_json_escaped(out, page_status);
+    out += ",\"methods\":{\"Page.captureScreenshot\":";
+    append_json_escaped(out, page_status);
+    out += ",\"Page.getLayoutMetrics\":\"partial\",\"Page.reload\":\"supported\",\"Page.navigate\":\"unsupported\"},\"limitations\":[\"Background non-intrusive capture is unsupported pending KOV-605 verification\"]},";
+    out += "\"Input\":{\"status\":\"partial\",\"methods\":{\"Input.dispatchMouseEvent\":\"partial\",\"Input.dispatchKeyEvent\":\"partial\",\"Input.insertText\":\"partial\",\"Input.imeSetComposition\":\"unsupported\"},\"limitations\":[\"Background non-intrusive input is unsupported pending KOV-605; semantic invoke is explicitly distinguished\"]},";
+    out += "\"DOM\":{\"status\":\"partial\",\"methods\":{\"DOM.getDocument\":\"supported\",\"DOM.getBoxModel\":\"supported\",\"DOM.setAttributeValue\":\"unsupported\"},\"limitations\":[\"Read-only semantic projection; native styles are not fabricated as full CSS\"]},";
+    out += "\"Accessibility\":{\"status\":";
+    append_json_escaped(out, ax_status);
+    out += ",\"methods\":{\"Accessibility.getFullAXTree\":";
+    append_json_escaped(out, ax_status);
+    out += "},\"limitations\":[\"Projected from native retained host accessibility tree\"]},";
+    out += "\"Runtime\":{\"status\":\"unsupported\",\"methods\":{\"Runtime.evaluate\":\"unsupported\"},\"limitations\":[\"Runtime.evaluate never executes arbitrary JS or Kova source code\"]}";
+    out += "}}";
+    return out;
+}
+
 // --- HeadlessDevHostAdapter ---
 
 HeadlessDevHostAdapter::HeadlessDevHostAdapter(bool simulate_window_server)
@@ -928,7 +974,9 @@ bool DevSession::launch(DevHostLaunchConfig config, std::string* error_out) {
     auto adapter = adapter_factory_ ? adapter_factory_() : std::make_unique<HeadlessDevHostAdapter>(false);
     auto proc = std::make_unique<DevHostProcess>(std::move(config), generation_, std::move(adapter));
     if (!proc->start(error_out)) {
-        retired_run_ids_.insert(proc->config().application_run_id);
+        if (!proc->config().application_run_id.empty()) {
+            retired_run_ids_.insert(proc->config().application_run_id);
+        }
         proc->shutdown();
         return false;
     }

@@ -86,6 +86,7 @@ struct DevHostCapabilityManifest {
     [[nodiscard]] std::optional<DevHostCapabilityEntry> find_capability(
         std::string_view name) const;
     [[nodiscard]] std::string to_json() const;
+    [[nodiscard]] std::string to_cdp_capabilities_json() const;
 };
 
 struct DevHostLaunchConfig {

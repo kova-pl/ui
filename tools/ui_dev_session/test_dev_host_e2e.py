@@ -117,10 +117,14 @@ def main() -> int:
                 assert not errs, f"{label} manifest schema violations: {errs}"
                 assert man["full_browser_compatible"] is False
 
-            # 2. Disjoint endpoints, profiles, worktree_ids, and loaded resources.
+            # 2. Disjoint endpoints, profiles, worktree_ids, and KOV-603 launcher ownership verification.
             assert man_a["identity"]["worktree_id"] != man_b["identity"]["worktree_id"]
             assert man_a["endpoint"]["port"] != man_b["endpoint"]["port"]
             assert man_a["process"]["profile_dir"] != man_b["process"]["profile_dir"]
+            assert launcher.verify_instance_ownership(man_a) == "live_owned"
+            assert launcher.verify_instance_ownership(man_b) == "live_owned"
+            discovered = launcher.discover_instances(state_root, require_unique=False)
+            assert len(discovered) == 2
 
             url_a = man_a["endpoint"]["http_discovery_url"]
             url_b = man_b["endpoint"]["http_discovery_url"]
@@ -130,13 +134,28 @@ def main() -> int:
             code, snap_b = http_json(f"{url_b}/snapshot")
             assert code == 200 and snap_b["loaded_resource_label"] == "BETA_WORKTREE_ASSET_V1"
 
-            # 3. Conservative capability check: background capture/input MUST be unsupported.
+            # 3. Conservative capability check + /json/protocol strict schema conformance.
             code, caps_a = http_json(f"{url_a}/capabilities")
             assert code == 200
             assert caps_a["full_browser_compatible"] is False
             assert caps_a["capabilities"]["background_non_intrusive_capture"]["status"] == "unsupported"
             assert caps_a["capabilities"]["background_non_intrusive_input"]["status"] == "unsupported"
             assert caps_a["capabilities"]["no_window_server_hidden_window"]["status"] == "unsupported"
+
+            code, proto_a = http_json(f"{url_a}/json/protocol")
+            assert code == 200
+            assert set(proto_a.keys()) == {
+                "schema",
+                "product",
+                "full_browser_compatible",
+                "unknown_capability_policy",
+                "error_codes",
+                "domains",
+            }
+            assert proto_a["schema"] == "kova.ui.cdp_capabilities.v1"
+            assert proto_a["full_browser_compatible"] is False
+            assert contract_verify.query_capability(proto_a, "Runtime", "Runtime.evaluate") == "unsupported"
+            assert contract_verify.query_capability(proto_a, "Page", "Page.unknownMethod") == "unsupported"
 
             tgt_a1 = man_a["identity"]["targets"][0]["target_id"]
             sess_a1 = man_a["identity"]["targets"][0]["cdp_sessions"][0]["cdp_session_id"]
@@ -145,6 +164,20 @@ def main() -> int:
                 method="POST",
             )
             assert code == 409 and bg_res["cdp_error_code"] == -32001
+
+            # URL-decoded payload + native retained accessibility tree dispatch check.
+            code, set_res = http_json(
+                f"{url_a}/dispatch?run_id=run_alpha_gen1_01&target_id={tgt_a1}&session_id={sess_a1}&action=input.set_text&payload=Hello%20Kova%20Host",
+                method="POST",
+            )
+            assert code == 200 and set_res["ok"] is True
+            code, snap_a_after = http_json(f"{url_a}/snapshot")
+            assert code == 200 and snap_a_after["input_text"] == "Hello Kova Host"
+            code, ax_res = http_json(
+                f"{url_a}/dispatch?run_id=run_alpha_gen1_01&target_id={tgt_a1}&session_id={sess_a1}&action=accessibility.tree",
+                method="POST",
+            )
+            assert code == 200 and "DevHostRoot" in ax_res["message"]
 
             # 4. Single-instance crash (SIGKILL) on alpha MUST NOT affect beta.
             proc_a.send_signal(signal.SIGKILL)

@@ -241,6 +241,10 @@ public:
                 out_detail = "popup=closed";
                 return true;
             }
+            if (action == "accessibility.tree") {
+                out_detail = win.host->accessibility_tree_json();
+                return true;
+            }
             out_detail = "unknown_action";
             return false;
         }
