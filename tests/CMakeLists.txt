@@ -155,6 +155,7 @@ kova_ui_test(kova_gtk4_dev_host_tests test_gtk4_dev_host.cpp kova_ui_host_gtk4 k
 kova_ui_test(kova_cdp_target_routing_tests test_cdp_target_routing.cpp kova_ui_host_gtk4 kova_dev kova_yyjson)
 kova_ui_test(kova_cdp_dom_ax_tests test_cdp_dom_ax.cpp kova_ui_host_gtk4 kova_dev kova_yyjson)
 kova_ui_test(kova_cdp_reload_baseline_tests test_cdp_reload_baseline.cpp kova_ui_host_gtk4 kova_dev kova_yyjson)
+kova_ui_test(kova_native_ui_lifecycle_adapter_tests test_native_ui_lifecycle_adapter.cpp kova_dev Threads::Threads)
 add_test(NAME kova_ui_host_gtk4_virtual_accessibility
     COMMAND kova_ui_host_gtk4_tests --virtual-accessibility)
 if(KOVA_UI_ENABLE_GTK4 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")

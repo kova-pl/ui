@@ -240,6 +240,7 @@ add_library(kova_dev STATIC
     src/dev/cdp_router.cpp
     src/dev/cdp_dom_ax.cpp
     src/dev/cdp_reload_baseline.cpp
+    src/dev/native_ui_lifecycle_adapter.cpp
 )
 target_link_libraries(kova_dev PUBLIC kova_view_backend kova_obs
     PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
