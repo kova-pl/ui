@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -18,12 +19,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <memory>
-#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -228,73 +226,25 @@ void send_http_json(int client_fd, int code, std::string_view status_text, std::
     (void)send_all_bytes(client_fd, resp);
 }
 
-struct WsClientSink {
-    int fd = -1;
-    std::mutex write_mutex;
+bool send_ws_frame(int fd, uint8_t opcode, std::string_view payload) {
+    if (fd < 0) return false;
+    const std::string frame = kova::dev::encode_websocket_frame(opcode, payload, false);
+    return send_all_bytes(fd, frame);
+}
 
-    bool send_frame(uint8_t opcode, std::string_view payload) {
-        const std::string frame = kova::dev::encode_websocket_frame(opcode, payload, false);
-        std::lock_guard<std::mutex> lock(write_mutex);
-        if (fd < 0) return false;
-        return send_all_bytes(fd, frame);
-    }
-
-    void close_socket() {
-        std::lock_guard<std::mutex> lock(write_mutex);
-        if (fd >= 0) {
-            ::shutdown(fd, SHUT_RDWR);
-            ::close(fd);
-            fd = -1;
-        }
-    }
+enum class ConnMode : uint8_t {
+    HttpHeader = 0,
+    WebSocket = 1,
 };
 
-class WsConnectionRegistry {
-public:
-    void add(uint64_t client_id, std::shared_ptr<WsClientSink> sink) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        sinks_[client_id] = std::move(sink);
-    }
-
-    void remove(uint64_t client_id) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        sinks_.erase(client_id);
-    }
-
-    void deliver_events(const std::vector<kova::dev::CdpOutboundEvent>& events) {
-        for (const auto& ev : events) {
-            std::shared_ptr<WsClientSink> sink;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                auto it = sinks_.find(ev.client_id);
-                if (it != sinks_.end()) sink = it->second;
-            }
-            if (sink) {
-                (void)sink->send_frame(0x1u, ev.json_payload);
-            }
-        }
-    }
-
-    void close_all() {
-        std::vector<std::shared_ptr<WsClientSink>> all;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (auto& [_, s] : sinks_) {
-                all.push_back(s);
-            }
-            sinks_.clear();
-        }
-        for (auto& s : all) {
-            if (s) {
-                (void)s->send_frame(0x8u, "");
-                s->close_socket();
-            }
-        }
-    }
-
-private:
-    std::mutex mutex_;
-    std::unordered_map<uint64_t, std::shared_ptr<WsClientSink>> sinks_;
+struct ClientConnection {
+    int fd = -1;
+    ConnMode mode = ConnMode::HttpHeader;
+    uint64_t ws_client_id = 0;
+    std::string rx_buf;
+    std::string frag_buf;
+    bool in_frag = false;
+    bool should_close = false;
 };
 
 } // namespace
@@ -396,8 +346,6 @@ int main(int argc, char** argv) {
     }
 
     kova::dev::CdpRouter router(session);
-    WsConnectionRegistry ws_registry;
-    std::vector<std::thread> ws_threads;
 
     const std::string manifest = session.active_process()->manifest_json();
     if (!config.manifest_path.empty()) {
@@ -413,270 +361,347 @@ int main(int argc, char** argv) {
         std::_Exit(139);
     }
 
+    // Main-thread multiplexed poll() loop: ensures ALL AppKit (NSWindow/NSPanel/NSView)
+    // and GTK4 widget mutations execute strictly on the main thread!
+    std::vector<ClientConnection> conns;
+
+    auto deliver_ws_events = [&](const std::vector<kova::dev::CdpOutboundEvent>& events) {
+        for (const auto& ev : events) {
+            for (auto& c : conns) {
+                if (!c.should_close && c.mode == ConnMode::WebSocket &&
+                    c.ws_client_id == ev.client_id) {
+                    if (!send_ws_frame(c.fd, 0x1u, ev.json_payload)) {
+                        c.should_close = true;
+                    }
+                }
+            }
+        }
+    };
+
+    auto drain_ws_frames = [&](size_t idx) {
+        while (!conns[idx].should_close && !conns[idx].rx_buf.empty()) {
+            const auto frame = kova::dev::decode_websocket_frame(conns[idx].rx_buf, true);
+            if (frame.status == kova::dev::WsFrameStatus::Incomplete) {
+                break;
+            }
+            if (frame.status == kova::dev::WsFrameStatus::ProtocolError) {
+                const char close_code[2] = {0x03, static_cast<char>(0xEA)}; // 1002
+                (void)send_ws_frame(conns[idx].fd, 0x8u, std::string_view(close_code, 2));
+                conns[idx].should_close = true;
+                break;
+            }
+            conns[idx].rx_buf.erase(0, frame.consumed_bytes);
+
+            if (frame.opcode == 0x8u) { // Close
+                (void)send_ws_frame(
+                    conns[idx].fd, 0x8u,
+                    frame.payload.substr(0, std::min<size_t>(2, frame.payload.size())));
+                conns[idx].should_close = true;
+                break;
+            } else if (frame.opcode == 0x9u) { // Ping -> Pong
+                if (!send_ws_frame(conns[idx].fd, 0xAu, frame.payload)) {
+                    conns[idx].should_close = true;
+                    break;
+                }
+            } else if (frame.opcode == 0xAu) { // Pong
+                continue;
+            } else if (frame.opcode == 0x1u) { // Text
+                if (!frame.fin) {
+                    conns[idx].in_frag = true;
+                    conns[idx].frag_buf = frame.payload;
+                    continue;
+                }
+                const uint64_t cid = conns[idx].ws_client_id;
+                const auto batch = router.handle_message(cid, frame.payload);
+                deliver_ws_events(batch.events);
+                if (!batch.reply.empty()) {
+                    if (!send_ws_frame(conns[idx].fd, 0x1u, batch.reply)) {
+                        conns[idx].should_close = true;
+                        break;
+                    }
+                }
+            } else if (frame.opcode == 0x0u && conns[idx].in_frag) { // Continuation
+                conns[idx].frag_buf.append(frame.payload);
+                if (frame.fin) {
+                    conns[idx].in_frag = false;
+                    const std::string msg = std::move(conns[idx].frag_buf);
+                    conns[idx].frag_buf.clear();
+                    const uint64_t cid = conns[idx].ws_client_id;
+                    const auto batch = router.handle_message(cid, msg);
+                    deliver_ws_events(batch.events);
+                    if (!batch.reply.empty()) {
+                        if (!send_ws_frame(conns[idx].fd, 0x1u, batch.reply)) {
+                            conns[idx].should_close = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                const char close_code[2] = {0x03, static_cast<char>(0xEB)}; // 1003
+                (void)send_ws_frame(conns[idx].fd, 0x8u, std::string_view(close_code, 2));
+                conns[idx].should_close = true;
+                break;
+            }
+        }
+    };
+
     while (!g_stop_requested.load()) {
-        sockaddr_in peer{};
-        socklen_t peer_len = sizeof(peer);
-        const int client = ::accept(fd, reinterpret_cast<sockaddr*>(&peer), &peer_len);
-        if (client < 0) {
+        std::vector<pollfd> pfds;
+        pfds.reserve(1 + conns.size());
+        pfds.push_back(pollfd{.fd = fd, .events = POLLIN, .revents = 0});
+        for (const auto& c : conns) {
+            pfds.push_back(pollfd{.fd = c.fd, .events = POLLIN, .revents = 0});
+        }
+
+        const int prc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 100);
+        if (prc < 0) {
             if (g_stop_requested.load()) break;
             continue;
         }
+        if (prc == 0) continue;
 
-        std::string req_buf;
-        char chunk[4096];
-        while (req_buf.find("\r\n\r\n") == std::string::npos && req_buf.size() < 16384u) {
-            const ssize_t n = ::recv(client, chunk, sizeof(chunk), 0);
-            if (n <= 0) break;
-            req_buf.append(chunk, static_cast<size_t>(n));
-        }
-        const size_t hdr_end = req_buf.find("\r\n\r\n");
-        if (hdr_end == std::string::npos) {
-            ::close(client);
-            continue;
-        }
+        // 1. Existing client sockets
+        const size_t existing_n = conns.size();
+        for (size_t idx = 0; idx < existing_n; ++idx) {
+            const short rev = pfds[idx + 1].revents;
+            if (rev == 0) continue;
 
-        const std::string_view req(req_buf.data(), hdr_end + 2u);
-        const std::string leftover = req_buf.substr(hdr_end + 4u);
-
-        const size_t line_end = req.find("\r\n");
-        const std::string_view first_line =
-            (line_end == std::string_view::npos) ? req : req.substr(0, line_end);
-        const size_t sp1 = first_line.find(' ');
-        const size_t sp2 = (sp1 == std::string_view::npos) ? std::string_view::npos
-                                                           : first_line.find(' ', sp1 + 1);
-        const std::string_view method =
-            (sp1 == std::string_view::npos) ? "" : first_line.substr(0, sp1);
-        const std::string_view full_target =
-            (sp1 == std::string_view::npos || sp2 == std::string_view::npos)
-                ? ""
-                : first_line.substr(sp1 + 1, sp2 - sp1 - 1);
-        const size_t qpos = full_target.find('?');
-        const std::string path(
-            (qpos == std::string_view::npos) ? full_target : full_target.substr(0, qpos));
-        const std::string query(
-            (qpos == std::string_view::npos) ? "" : full_target.substr(qpos + 1));
-
-        // --- RFC 6455 WebSocket Upgrade (/devtools/browser/<run_id> or /devtools/page/<target_id>) ---
-        const std::string upgrade_hdr = to_lower_ascii(find_http_header(req, "upgrade"));
-        if (method == "GET" && upgrade_hdr == "websocket") {
-            const std::string ws_key = find_http_header(req, "sec-websocket-key");
-            if (ws_key.empty()) {
-                send_http_json(client, 400, "Bad Request", "{\"error\":\"MISSING_WEBSOCKET_KEY\"}");
-                ::close(client);
+            if ((rev & (POLLERR | POLLNVAL)) != 0) {
+                conns[idx].should_close = true;
                 continue;
             }
 
-            uint64_t ws_client_id = 0;
-            std::string ws_err;
-            constexpr std::string_view kBrowserPrefix = "/devtools/browser/";
-            constexpr std::string_view kPagePrefix = "/devtools/page/";
-            if (std::string_view(path).starts_with(kBrowserPrefix)) {
-                const std::string_view req_run = std::string_view(path).substr(kBrowserPrefix.size());
-                ws_client_id = router.connect_browser_client(req_run, &ws_err);
-            } else if (std::string_view(path).starts_with(kPagePrefix)) {
-                const std::string_view req_tgt = std::string_view(path).substr(kPagePrefix.size());
-                std::string role = extract_query_param(query, "role");
-                if (role.empty()) role = "controller";
-                ws_client_id = router.connect_page_client(req_tgt, role, nullptr, &ws_err);
-            } else {
-                send_http_json(client, 404, "Not Found", "{\"error\":\"UNKNOWN_WS_ENDPOINT\"}");
-                ::close(client);
-                continue;
+            if ((rev & (POLLIN | POLLHUP)) != 0) {
+                char chunk[4096];
+                const ssize_t rn = ::recv(conns[idx].fd, chunk, sizeof(chunk), 0);
+                if (rn <= 0) {
+                    conns[idx].should_close = true;
+                    continue;
+                }
+                conns[idx].rx_buf.append(chunk, static_cast<size_t>(rn));
             }
 
-            if (ws_client_id == 0) {
-                send_http_json(client, 409, "Conflict",
-                               "{\"error\":" + json_escape(ws_err) + "}");
-                ::close(client);
-                continue;
-            }
+            if (conns[idx].mode == ConnMode::HttpHeader) {
+                if (conns[idx].rx_buf.size() > 32768u &&
+                    conns[idx].rx_buf.find("\r\n\r\n") == std::string::npos) {
+                    conns[idx].should_close = true;
+                    continue;
+                }
+                const size_t hdr_end = conns[idx].rx_buf.find("\r\n\r\n");
+                if (hdr_end == std::string::npos) continue;
 
-            const std::string accept_key = kova::dev::compute_websocket_accept_key(ws_key);
-            const std::string handshake =
-                "HTTP/1.1 101 Switching Protocols\r\n"
-                "Upgrade: websocket\r\n"
-                "Connection: Upgrade\r\n"
-                "Sec-WebSocket-Accept: " + accept_key + "\r\n\r\n";
-            if (!send_all_bytes(client, handshake)) {
-                (void)router.disconnect_client(ws_client_id);
-                ::close(client);
-                continue;
-            }
+                const std::string hdr_block = conns[idx].rx_buf.substr(0, hdr_end + 2u);
+                conns[idx].rx_buf.erase(0, hdr_end + 4u);
 
-            auto sink = std::make_shared<WsClientSink>();
-            sink->fd = client;
-            ws_registry.add(ws_client_id, sink);
+                const std::string_view req(hdr_block);
+                const size_t line_end = req.find("\r\n");
+                const std::string_view first_line =
+                    (line_end == std::string_view::npos) ? req : req.substr(0, line_end);
+                const size_t sp1 = first_line.find(' ');
+                const size_t sp2 = (sp1 == std::string_view::npos) ? std::string_view::npos
+                                                                   : first_line.find(' ', sp1 + 1);
+                const std::string_view method =
+                    (sp1 == std::string_view::npos) ? "" : first_line.substr(0, sp1);
+                const std::string_view full_target =
+                    (sp1 == std::string_view::npos || sp2 == std::string_view::npos)
+                        ? ""
+                        : first_line.substr(sp1 + 1, sp2 - sp1 - 1);
+                const size_t qpos = full_target.find('?');
+                const std::string path(
+                    (qpos == std::string_view::npos) ? full_target : full_target.substr(0, qpos));
+                const std::string query(
+                    (qpos == std::string_view::npos) ? "" : full_target.substr(qpos + 1));
 
-            ws_threads.emplace_back([ws_client_id, sink, initial_buf = leftover, &router, &ws_registry]() {
-                std::string recv_buf = initial_buf;
-                std::string frag_buf;
-                bool in_frag = false;
-                char rbuf[4096];
-
-                while (!g_stop_requested.load()) {
-                    while (!recv_buf.empty()) {
-                        const auto frame = kova::dev::decode_websocket_frame(recv_buf, true);
-                        if (frame.status == kova::dev::WsFrameStatus::Incomplete) {
-                            break;
-                        }
-                        if (frame.status == kova::dev::WsFrameStatus::ProtocolError) {
-                            const char close_code[2] = {0x03, static_cast<char>(0xEA)}; // 1002
-                            (void)sink->send_frame(0x8u, std::string_view(close_code, 2));
-                            goto cleanup;
-                        }
-                        recv_buf.erase(0, frame.consumed_bytes);
-
-                        if (frame.opcode == 0x8u) { // Close
-                            (void)sink->send_frame(0x8u, frame.payload.substr(0, std::min<size_t>(2, frame.payload.size())));
-                            goto cleanup;
-                        } else if (frame.opcode == 0x9u) { // Ping -> Pong
-                            (void)sink->send_frame(0xAu, frame.payload);
-                        } else if (frame.opcode == 0xAu) { // Pong
-                            continue;
-                        } else if (frame.opcode == 0x1u) { // Text
-                            if (!frame.fin) {
-                                in_frag = true;
-                                frag_buf = frame.payload;
-                                continue;
-                            }
-                            const auto batch = router.handle_message(ws_client_id, frame.payload);
-                            ws_registry.deliver_events(batch.events);
-                            if (!batch.reply.empty()) {
-                                if (!sink->send_frame(0x1u, batch.reply)) goto cleanup;
-                            }
-                        } else if (frame.opcode == 0x0u && in_frag) { // Continuation
-                            frag_buf.append(frame.payload);
-                            if (frame.fin) {
-                                in_frag = false;
-                                const auto batch = router.handle_message(ws_client_id, frag_buf);
-                                frag_buf.clear();
-                                ws_registry.deliver_events(batch.events);
-                                if (!batch.reply.empty()) {
-                                    if (!sink->send_frame(0x1u, batch.reply)) goto cleanup;
-                                }
-                            }
-                        } else {
-                            const char close_code[2] = {0x03, static_cast<char>(0xEB)}; // 1003
-                            (void)sink->send_frame(0x8u, std::string_view(close_code, 2));
-                            goto cleanup;
-                        }
+                const std::string upgrade_hdr = to_lower_ascii(find_http_header(req, "upgrade"));
+                if (method == "GET" && upgrade_hdr == "websocket") {
+                    const std::string ws_key = find_http_header(req, "sec-websocket-key");
+                    if (ws_key.empty()) {
+                        send_http_json(conns[idx].fd, 400, "Bad Request",
+                                       "{\"error\":\"MISSING_WEBSOCKET_KEY\"}");
+                        conns[idx].should_close = true;
+                        continue;
                     }
 
-                    int cur_fd = -1;
-                    {
-                        std::lock_guard<std::mutex> lock(sink->write_mutex);
-                        cur_fd = sink->fd;
+                    uint64_t ws_cid = 0;
+                    std::string ws_err;
+                    constexpr std::string_view kBrowserPrefix = "/devtools/browser/";
+                    constexpr std::string_view kPagePrefix = "/devtools/page/";
+                    if (std::string_view(path).starts_with(kBrowserPrefix)) {
+                        ws_cid = router.connect_browser_client(
+                            std::string_view(path).substr(kBrowserPrefix.size()), &ws_err);
+                    } else if (std::string_view(path).starts_with(kPagePrefix)) {
+                        std::string role = extract_query_param(query, "role");
+                        if (role.empty()) role = "controller";
+                        ws_cid = router.connect_page_client(
+                            std::string_view(path).substr(kPagePrefix.size()), role, nullptr,
+                            &ws_err);
+                    } else {
+                        send_http_json(conns[idx].fd, 404, "Not Found",
+                                       "{\"error\":\"UNKNOWN_WS_ENDPOINT\"}");
+                        conns[idx].should_close = true;
+                        continue;
                     }
-                    if (cur_fd < 0) break;
-                    const ssize_t rn = ::recv(cur_fd, rbuf, sizeof(rbuf), 0);
-                    if (rn <= 0) break;
-                    recv_buf.append(rbuf, static_cast<size_t>(rn));
+
+                    if (ws_cid == 0) {
+                        send_http_json(conns[idx].fd, 409, "Conflict",
+                                       "{\"error\":" + json_escape(ws_err) + "}");
+                        conns[idx].should_close = true;
+                        continue;
+                    }
+
+                    const std::string accept_key = kova::dev::compute_websocket_accept_key(ws_key);
+                    const std::string handshake =
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        "Sec-WebSocket-Accept: " + accept_key + "\r\n\r\n";
+                    if (!send_all_bytes(conns[idx].fd, handshake)) {
+                        (void)router.disconnect_client(ws_cid);
+                        conns[idx].should_close = true;
+                        continue;
+                    }
+
+                    conns[idx].mode = ConnMode::WebSocket;
+                    conns[idx].ws_client_id = ws_cid;
+                    drain_ws_frames(idx);
+                    continue;
                 }
 
-            cleanup:
-                ws_registry.remove(ws_client_id);
-                const auto detach_events = router.disconnect_client(ws_client_id);
-                ws_registry.deliver_events(detach_events);
-                sink->close_socket();
-            });
-            continue;
-        }
+                // Plain HTTP request
+                const int client = conns[idx].fd;
+                if (path == "/json/version") {
+                    send_http_json(client, 200, "OK", router.http_json_version());
+                } else if (path == "/json/list" || path == "/json") {
+                    send_http_json(client, 200, "OK", router.http_json_list());
+                } else if (path == "/json/protocol") {
+                    send_http_json(client, 200, "OK", router.http_json_protocol());
+                } else if (path == "/health") {
+                    auto* proc = session.active_process();
+                    if (!proc) {
+                        send_http_json(client, 503, "Service Unavailable", "{\"state\":\"exited\"}");
+                    } else {
+                        std::string body =
+                            "{\"application_run_id\":" + json_escape(proc->config().application_run_id) +
+                            ",\"worktree_id\":" + json_escape(proc->config().worktree_id) +
+                            ",\"worktree_root\":" + json_escape(proc->config().worktree_root) +
+                            ",\"pid\":" + std::to_string(proc->config().pid) +
+                            ",\"start_time_ns\":" + std::to_string(proc->config().start_time_ns) +
+                            ",\"run_token\":" + json_escape(proc->config().run_token) +
+                            ",\"state\":" + json_escape(kova::dev::to_string(proc->state())) +
+                            ",\"live_windows\":" + std::to_string(proc->live_window_count()) + "}";
+                        send_http_json(client, 200, "OK", body);
+                    }
+                } else if (path == "/capabilities") {
+                    auto* proc = session.active_process();
+                    send_http_json(client, 200, "OK", proc ? proc->capabilities().to_json() : "{}");
+                } else if (path == "/snapshot") {
+                    auto* proc = session.active_process();
+                    std::string target_id = extract_query_param(query, "target_id");
+                    if (proc && target_id.empty() && !proc->live_windows().empty()) {
+                        target_id = proc->live_windows().front().target_id;
+                    }
+                    const auto snap =
+                        proc ? proc->app_snapshot(target_id) : kova::dev::MinimalDevAppSnapshot{};
+                    std::string body =
+                        "{\"target_id\":" + json_escape(target_id) +
+                        ",\"loaded_resource_label\":" + json_escape(snap.loaded_resource_label) +
+                        ",\"button_clicks\":" + std::to_string(snap.button_clicks) +
+                        ",\"input_text\":" + json_escape(snap.input_text) +
+                        ",\"scroll_y\":" + std::to_string(snap.scroll_y) +
+                        ",\"popup_open\":" + (snap.popup_open ? "true" : "false") + "}";
+                    send_http_json(client, 200, "OK", body);
+                } else if (path == "/dispatch" && method == "POST") {
+                    kova::dev::HostMessageEnvelope env;
+                    env.application_run_id = extract_query_param(query, "run_id");
+                    env.target_id = extract_query_param(query, "target_id");
+                    env.cdp_session_id = extract_query_param(query, "session_id");
+                    env.method = extract_query_param(query, "action");
+                    env.payload = extract_query_param(query, "payload");
+                    const auto res = session.dispatch(env);
+                    std::string body =
+                        "{\"ok\":" + std::string(res.ok ? "true" : "false") +
+                        ",\"cdp_error_code\":" + std::to_string(res.cdp_error_code) +
+                        ",\"error_code\":" + json_escape(res.error_code) +
+                        ",\"message\":" + json_escape(res.message) +
+                        ",\"state_revision\":" + std::to_string(res.state_revision) +
+                        ",\"frame_id\":" + std::to_string(res.frame_id) + "}";
+                    send_http_json(client, res.ok ? 200 : 409, res.ok ? "OK" : "Conflict", body);
+                } else if (path == "/restart" && method == "POST") {
+                    kova::dev::DevHostLaunchConfig next_cfg = config;
+                    const std::string new_run_id = extract_query_param(query, "run_id");
+                    if (!new_run_id.empty()) next_cfg.application_run_id = new_run_id;
+                    else next_cfg.application_run_id = config.application_run_id + "_r" +
+                                                      std::to_string(session.restart_count() + 1);
+                    const std::string new_rev = extract_query_param(query, "source_revision");
+                    if (!new_rev.empty()) next_cfg.source_revision = new_rev;
 
-        // --- Standard HTTP Discovery & Control Endpoints ---
-        if (path == "/json/version") {
-            send_http_json(client, 200, "OK", router.http_json_version());
-        } else if (path == "/json/list" || path == "/json") {
-            send_http_json(client, 200, "OK", router.http_json_list());
-        } else if (path == "/json/protocol") {
-            send_http_json(client, 200, "OK", router.http_json_protocol());
-        } else if (path == "/health") {
-            auto* proc = session.active_process();
-            if (!proc) {
-                send_http_json(client, 503, "Service Unavailable", "{\"state\":\"exited\"}");
-            } else {
-                std::string body = "{\"application_run_id\":" + json_escape(proc->config().application_run_id) +
-                                   ",\"worktree_id\":" + json_escape(proc->config().worktree_id) +
-                                   ",\"worktree_root\":" + json_escape(proc->config().worktree_root) +
-                                   ",\"pid\":" + std::to_string(proc->config().pid) +
-                                   ",\"start_time_ns\":" + std::to_string(proc->config().start_time_ns) +
-                                   ",\"run_token\":" + json_escape(proc->config().run_token) +
-                                   ",\"state\":" + json_escape(kova::dev::to_string(proc->state())) +
-                                   ",\"live_windows\":" + std::to_string(proc->live_window_count()) + "}";
-                send_http_json(client, 200, "OK", body);
-            }
-        } else if (path == "/capabilities") {
-            auto* proc = session.active_process();
-            send_http_json(client, 200, "OK", proc ? proc->capabilities().to_json() : "{}");
-        } else if (path == "/snapshot") {
-            auto* proc = session.active_process();
-            std::string target_id = extract_query_param(query, "target_id");
-            if (proc && target_id.empty() && !proc->live_windows().empty()) {
-                target_id = proc->live_windows().front().target_id;
-            }
-            const auto snap = proc ? proc->app_snapshot(target_id) : kova::dev::MinimalDevAppSnapshot{};
-            std::string body = "{\"target_id\":" + json_escape(target_id) +
-                               ",\"loaded_resource_label\":" + json_escape(snap.loaded_resource_label) +
-                               ",\"button_clicks\":" + std::to_string(snap.button_clicks) +
-                               ",\"input_text\":" + json_escape(snap.input_text) +
-                               ",\"scroll_y\":" + std::to_string(snap.scroll_y) +
-                               ",\"popup_open\":" + (snap.popup_open ? "true" : "false") + "}";
-            send_http_json(client, 200, "OK", body);
-        } else if (path == "/dispatch" && method == "POST") {
-            kova::dev::HostMessageEnvelope env;
-            env.application_run_id = extract_query_param(query, "run_id");
-            env.target_id = extract_query_param(query, "target_id");
-            env.cdp_session_id = extract_query_param(query, "session_id");
-            env.method = extract_query_param(query, "action");
-            env.payload = extract_query_param(query, "payload");
-            const auto res = session.dispatch(env);
-            std::string body = "{\"ok\":" + std::string(res.ok ? "true" : "false") +
-                               ",\"cdp_error_code\":" + std::to_string(res.cdp_error_code) +
-                               ",\"error_code\":" + json_escape(res.error_code) +
-                               ",\"message\":" + json_escape(res.message) +
-                               ",\"state_revision\":" + std::to_string(res.state_revision) +
-                               ",\"frame_id\":" + std::to_string(res.frame_id) + "}";
-            send_http_json(client, res.ok ? 200 : 409, res.ok ? "OK" : "Conflict", body);
-        } else if (path == "/restart" && method == "POST") {
-            kova::dev::DevHostLaunchConfig next_cfg = config;
-            const std::string new_run_id = extract_query_param(query, "run_id");
-            if (!new_run_id.empty()) next_cfg.application_run_id = new_run_id;
-            else next_cfg.application_run_id = config.application_run_id + "_r" +
-                                              std::to_string(session.restart_count() + 1);
-            const std::string new_rev = extract_query_param(query, "source_revision");
-            if (!new_rev.empty()) next_cfg.source_revision = new_rev;
-
-            std::vector<kova::dev::CdpOutboundEvent> events;
-            std::string rerr;
-            const bool ok = router.restart_process(next_cfg, &events, &rerr);
-            ws_registry.deliver_events(events);
-            if (ok) {
-                config = session.active_process()->config();
-                if (!config.manifest_path.empty()) {
-                    (void)write_file_atomic(config.manifest_path,
-                                            session.active_process()->manifest_json() + "\n");
+                    std::vector<kova::dev::CdpOutboundEvent> events;
+                    std::string rerr;
+                    const bool ok = router.restart_process(next_cfg, &events, &rerr);
+                    deliver_ws_events(events);
+                    if (ok) {
+                        config = session.active_process()->config();
+                        if (!config.manifest_path.empty()) {
+                            (void)write_file_atomic(
+                                config.manifest_path,
+                                session.active_process()->manifest_json() + "\n");
+                        }
+                        send_http_json(client, 200, "OK",
+                                       "{\"ok\":true,\"application_run_id\":" +
+                                           json_escape(config.application_run_id) + "}");
+                    } else {
+                        send_http_json(client, 500, "Internal Server Error",
+                                       "{\"ok\":false,\"error\":" + json_escape(rerr) + "}");
+                    }
+                } else if (path == "/shutdown" && method == "POST") {
+                    send_http_json(client, 200, "OK", "{\"ok\":true,\"state\":\"stopping\"}");
+                    g_stop_requested.store(true);
+                } else {
+                    send_http_json(client, 404, "Not Found", "{\"error\":\"NOT_FOUND\"}");
                 }
-                send_http_json(client, 200, "OK",
-                               "{\"ok\":true,\"application_run_id\":" +
-                                   json_escape(config.application_run_id) + "}");
+                conns[idx].should_close = true;
             } else {
-                send_http_json(client, 500, "Internal Server Error",
-                               "{\"ok\":false,\"error\":" + json_escape(rerr) + "}");
+                drain_ws_frames(idx);
             }
-        } else if (path == "/shutdown" && method == "POST") {
-            send_http_json(client, 200, "OK", "{\"ok\":true,\"state\":\"stopping\"}");
-            g_stop_requested.store(true);
-        } else {
-            send_http_json(client, 404, "Not Found", "{\"error\":\"NOT_FOUND\"}");
         }
-        ::close(client);
+
+        // 2. Clean up closed client sockets and notify CdpRouter on main thread
+        for (size_t i = 0; i < conns.size();) {
+            if (!conns[i].should_close) {
+                ++i;
+                continue;
+            }
+            const int cfd = conns[i].fd;
+            const uint64_t ws_cid =
+                (conns[i].mode == ConnMode::WebSocket) ? conns[i].ws_client_id : 0;
+            conns.erase(conns.begin() + static_cast<std::ptrdiff_t>(i));
+            if (cfd >= 0) ::close(cfd);
+            if (ws_cid != 0) {
+                const auto detach_events = router.disconnect_client(ws_cid);
+                deliver_ws_events(detach_events);
+            }
+        }
+
+        // 3. Accept any new incoming connection on listen_fd
+        if ((pfds[0].revents & POLLIN) != 0 && !g_stop_requested.load()) {
+            sockaddr_in peer{};
+            socklen_t peer_len = sizeof(peer);
+            const int client = ::accept(fd, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+            if (client >= 0) {
+                conns.push_back(ClientConnection{.fd = client});
+            }
+        }
     }
 
     const auto shutdown_events = router.shutdown_session();
-    ws_registry.deliver_events(shutdown_events);
-    ws_registry.close_all();
-    for (auto& t : ws_threads) {
-        if (t.joinable()) t.join();
+    deliver_ws_events(shutdown_events);
+    for (auto& c : conns) {
+        if (c.mode == ConnMode::WebSocket) {
+            (void)send_ws_frame(c.fd, 0x8u, "");
+        }
+        if (c.fd >= 0) ::close(c.fd);
     }
+    conns.clear();
     ::close(fd);
     g_listen_fd = -1;
     if (!config.manifest_path.empty()) {
