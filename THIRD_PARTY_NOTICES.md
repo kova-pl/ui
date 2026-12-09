@@ -7,7 +7,6 @@ This file documents third-party components and data included in or optionally us
 SPDX-License-Identifier: Unicode-3.0
 
 - `src/ui/layout_pipeline.cpp` contains Unicode 15.1.0 UCD data (`Copyright © 1991-2023 Unicode, Inc.`).
-- `text/editing-model/editing_model/unicode16.py` contains Unicode 16.0.0 UCD data (`Copyright © 1991-2026 Unicode, Inc.`).
 
 The complete Unicode License V3 follows:
 
@@ -57,3 +56,13 @@ authorization of the copyright holder.
 
 - **GTK 4 / Pango**: `LGPL-2.1-or-later`. GTK 4 integration is optional and disabled with `-DKOVA_UI_ENABLE_GTK4=OFF`. When enabled, GTK 4 and Pango are dynamically linked at host runtime and are never vendored or statically bundled.
 - **Android ICU**: `Unicode-3.0` / ICU. Android builds use an external ICU supplied through `KOVA_ANDROID_ICU_ROOT`; it is not vendored.
+
+## Monocypher (v4.0.2)
+- Path: `third_party/monocypher/`
+- Copyright: Copyright (c) 2017-2023 Loup Vaillant
+- License: Dual-licensed under `BSD-2-Clause OR CC0-1.0`
+
+## yyjson (v0.10.0)
+- Path: `third_party/yyjson/`
+- Copyright: Copyright (c) 2020 YaoYuan <ibireme@gmail.com>
+- License: `MIT`

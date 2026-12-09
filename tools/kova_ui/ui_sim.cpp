@@ -81,8 +81,14 @@ int run_sim(const Arguments& args) {
         return 0;
     }
 #if KOVA_HAS_UI_SIM
-    if (args.size() == 3 && args[0] == "--trace" && args[1] == "--workbench")
+    if (args.size() == 3 && args[0] == "--trace" && args[1] == "--workbench") {
+#if KOVA_HAS_UI_WORKBENCH
         return run_workbench_trace(args[2]);
+#else
+        std::cerr << "kova-ui sim --workbench requires KOVA_UI_BUILD_WORKBENCH=ON\n";
+        return 2;
+#endif
+    }
     const auto mount_trace = [](ui::SimWindow& sim, const LoadedViews& loaded) {
         ui::HirHostBindings host;
         host.resolve_child = [&](const view_backend::ChildViewImport& child) {

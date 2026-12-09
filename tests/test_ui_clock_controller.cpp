@@ -57,7 +57,8 @@ fn test_seekable_clock() {
     assert_msg(start.elapsed_ns() < 5000000000, "virtual clock operations took at least 5 s")
 }
 
-@no_suspend fn schedule_zero_chain(clock: SeekableClock, fired: Vec[u64]) {
+@no_suspend
+fn schedule_zero_chain(clock: SeekableClock, fired: Vec[u64]) {
     let _ = clock.schedule(0, || {
         let _ = fired.set(0, fired.index_get(0) + 1)
         schedule_zero_chain(clock, fired)

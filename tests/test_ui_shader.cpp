@@ -220,7 +220,8 @@ void cli(const std::filesystem::path& tool) {
     const auto source = files.path() / "shader.kova";
     const auto hir = files.path() / "shader.jsonl";
     const std::string prefix = R"(import x.ui
-@x.ui.view fn card() -> UiNode {
+@x.ui.view
+fn card() -> UiNode {
     return ShaderView(")";
     const std::string suffix = R"(", ShaderProps {
         style: Style { width: 120, height: 80, radius: 18 },

@@ -1,8 +1,11 @@
 #pragma once
 
+#include "../../../third_party/yyjson/yyjson.h"
+
 #include <charconv>
 #include <cctype>
 #include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -86,146 +89,112 @@ struct Json {
     }
 };
 
+// RFC 8259 JSON reader backed by yyjson (SIMD-accelerated parsing, UTF-8 & surrogate
+// validation) while preserving exact zero-copy `source` and `Number.text` slices into `text`.
 class JsonReader {
 public:
     explicit JsonReader(std::string_view text) : text_(text) {}
 
     Json read() {
-        auto root = value(0);
-        if (!remaining().empty()) fail("trailing content");
-        return root;
+        if (text_.empty()) fail("missing value");
+        yyjson_read_err err{};
+        // yyjson requires non-null mutable/const buffer; yyjson_read_opts does not mutate input
+        // unless YYJSON_READ_INSITU is passed.
+        std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(
+            yyjson_read_opts(const_cast<char*>(text_.data()), text_.size(),
+                             YYJSON_READ_NUMBER_AS_RAW, nullptr, &err),
+            &yyjson_doc_free);
+        if (!doc) fail(err.msg ? err.msg : "invalid JSON");
+        yyjson_val* root = yyjson_doc_get_root(doc.get());
+        if (!root) fail("missing value");
+        auto converted = materialize(root, 0);
+        skip_ws();
+        if (pos_ != text_.size()) fail("trailing content");
+        return converted;
     }
 
 private:
     std::string_view text_;
     size_t pos_ = 0;
 
-    [[noreturn]] static void fail(std::string_view message) { throw std::runtime_error(std::string(message)); }
-
-    std::string_view remaining() {
-        while (pos_ < text_.size() && std::isspace(static_cast<unsigned char>(text_[pos_]))) ++pos_;
-        return text_.substr(pos_);
+    [[noreturn]] static void fail(std::string_view message) {
+        throw std::runtime_error(std::string(message));
     }
 
-    bool take(char ch) {
-        const auto rest = remaining();
-        if (rest.empty() || rest.front() != ch) return false;
-        ++pos_;
-        return true;
-    }
-
-    void expect(char ch) {
-        if (!take(ch)) fail(std::string("expected '") + ch + "'");
-    }
-
-    unsigned hex_codepoint() {
-        if (pos_ + 4 > text_.size()) fail("short Unicode escape");
-        const auto begin = text_.data() + pos_;
-        unsigned code = 0;
-        const auto parsed = std::from_chars(begin, begin + 4, code, 16);
-        if (parsed.ec != std::errc{} || parsed.ptr != begin + 4) fail("invalid Unicode escape");
-        pos_ += 4;
-        return code;
-    }
-
-    void unicode(std::string& out) {
-        auto code = hex_codepoint();
-        if (code >= 0xd800 && code <= 0xdbff) {
-            if (text_.substr(pos_, 2) != "\\u") fail("missing low surrogate");
-            pos_ += 2;
-            const auto low = hex_codepoint();
-            if (low < 0xdc00 || low > 0xdfff) fail("invalid low surrogate");
-            code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-        } else if (code >= 0xdc00 && code <= 0xdfff) {
-            fail("unpaired surrogate");
-        }
-        if (code < 0x80) {
-            out += static_cast<char>(code);
-            return;
-        }
-        const unsigned bytes = code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
-        const unsigned first = (0xf00 >> bytes) & 0xff;
-        out += static_cast<char>(first | (code >> (6 * (bytes - 1))));
-        for (unsigned i = bytes - 1; i > 0; --i) out += static_cast<char>(0x80 | ((code >> (6 * (i - 1))) & 63));
-    }
-
-    std::string string() {
-        expect('"');
-        std::string result;
+    void skip_ws() noexcept {
         while (pos_ < text_.size()) {
-            const unsigned char ch = text_[pos_++];
-            if (ch == '"') return result;
-            if (ch < 32) fail("control character in string");
-            if (ch != '\\') {
-                result += static_cast<char>(ch);
-                continue;
-            }
-            if (pos_ == text_.size()) fail("incomplete escape");
-            switch (const char escape = text_[pos_++]) {
-                case '"': case '\\': case '/': result += escape; break;
-                case 'b': result += '\b'; break;
-                case 'f': result += '\f'; break;
-                case 'n': result += '\n'; break;
-                case 'r': result += '\r'; break;
-                case 't': result += '\t'; break;
-                case 'u': unicode(result); break;
-                default: fail("unknown escape");
-            }
+            const char c = text_[pos_];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') ++pos_;
+            else break;
         }
-        fail("unterminated string");
     }
 
-    void digits() {
-        const auto start = pos_;
-        while (pos_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[pos_]))) ++pos_;
-        if (start == pos_) fail("expected a digit");
+    void advance_string_span() {
+        // Input is already validated by yyjson; scan past closing unescaped quote.
+        ++pos_;
+        while (pos_ < text_.size()) {
+            const char ch = text_[pos_++];
+            if (ch == '"') return;
+            if (ch == '\\' && pos_ < text_.size()) ++pos_;
+        }
     }
 
-    Json value(unsigned depth) {
-        const auto rest = remaining();
-        if (rest.empty() || depth > 128) fail("missing value or excessive nesting");
-        const auto start = pos_;
+    Json materialize(yyjson_val* val, unsigned depth) {
+        if (depth > 128) fail("missing value or excessive nesting");
+        skip_ws();
+        const size_t start = pos_;
         Json result;
-        if (rest.front() == '"') {
-            result.value = string();
-        } else if (take('{')) {
+
+        if (yyjson_is_str(val)) {
+            advance_string_span();
+            result.value = std::string(yyjson_get_str(val), yyjson_get_len(val));
+        } else if (yyjson_is_obj(val)) {
+            ++pos_; // '{'
             Json::Object object;
-            if (!take('}')) {
-                do {
-                    auto key = string();
-                    expect(':');
-                    if (!object.emplace(std::move(key), value(depth + 1)).second) fail("duplicate object key");
-                } while (take(','));
-                expect('}');
+            size_t idx = 0, max = 0;
+            yyjson_val *k = nullptr, *v = nullptr;
+            yyjson_obj_foreach(val, idx, max, k, v) {
+                skip_ws();
+                advance_string_span();
+                skip_ws();
+                if (pos_ < text_.size() && text_[pos_] == ':') ++pos_;
+                std::string key(yyjson_get_str(k), yyjson_get_len(k));
+                auto child = materialize(v, depth + 1);
+                if (!object.emplace(std::move(key), std::move(child)).second) {
+                    fail("duplicate object key");
+                }
+                skip_ws();
+                if (pos_ < text_.size() && text_[pos_] == ',') ++pos_;
             }
+            skip_ws();
+            if (pos_ < text_.size() && text_[pos_] == '}') ++pos_;
             result.value = std::move(object);
-        } else if (take('[')) {
+        } else if (yyjson_is_arr(val)) {
+            ++pos_; // '['
             Json::Array array;
-            if (!take(']')) {
-                do { array.push_back(value(depth + 1)); } while (take(','));
-                expect(']');
+            array.reserve(yyjson_arr_size(val));
+            size_t idx = 0, max = 0;
+            yyjson_val* elem = nullptr;
+            yyjson_arr_foreach(val, idx, max, elem) {
+                array.push_back(materialize(elem, depth + 1));
+                skip_ws();
+                if (pos_ < text_.size() && text_[pos_] == ',') ++pos_;
             }
+            skip_ws();
+            if (pos_ < text_.size() && text_[pos_] == ']') ++pos_;
             result.value = std::move(array);
-        } else if (rest.starts_with("true")) {
-            result.value = true;
+        } else if (yyjson_is_bool(val)) {
+            const bool b = yyjson_get_bool(val);
+            pos_ += b ? 4 : 5;
+            result.value = b;
+        } else if (yyjson_is_null(val)) {
             pos_ += 4;
-        } else if (rest.starts_with("false")) {
-            result.value = false;
-            pos_ += 5;
-        } else if (rest.starts_with("null")) {
-            pos_ += 4;
+        } else if (yyjson_is_raw(val)) {
+            const size_t len = yyjson_get_len(val);
+            pos_ += len;
+            result.value = Json::Number{text_.substr(start, len)};
         } else {
-            auto next_is = [&](char ch) { return pos_ < text_.size() && text_[pos_] == ch; };
-            if (next_is('-')) ++pos_;
-            if (next_is('0')) ++pos_;
-            else digits();
-            if (next_is('.')) { ++pos_; digits(); }
-            if (next_is('e') || next_is('E')) {
-                ++pos_;
-                if (next_is('+') || next_is('-')) ++pos_;
-                digits();
-            }
-            result.value = Json::Number{text_.substr(start, pos_ - start)};
+            fail("unsupported JSON value");
         }
         result.source = text_.substr(start, pos_ - start);
         return result;

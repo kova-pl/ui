@@ -209,7 +209,7 @@ async function renderFrames() {
 }
 
 test("in-place data-kova-wgsl updates rebuild the WebGPU pipeline", async () => {
-  await import("../../std/wasm/loader/kova-ui-shader.mjs")
+  await import("../../web/runtime/kova-ui-shader.mjs")
 
   intersectionObserver.callback([{
     target: canvas,

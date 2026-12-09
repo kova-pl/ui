@@ -12,7 +12,7 @@ import {
   OP_SET_ATTR, OP_SET_COMPOSITE, OP_SET_PAINT, OP_SET_TEXT, OP_SET_TEXT_SPANS,
   applyMountBatch, attachWebGpuCanvas, createAgent, createHtmlHatches, dispose, registerWebMcpTools, createKovaRoot,
   loadVirtualAccessibility,
-} from "../../std/wasm/loader/kova-ui-resume.mjs"
+} from "../../web/runtime/kova-ui-resume.mjs"
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 const settle = async () => {
@@ -530,13 +530,17 @@ function emittedResumeFixture() {
   const work = mkdtempSync(join(tmpdir(), "kova-resume-"))
   try {
     const fixture = join(work, "view-ssr")
+    const yyjsonObj = join(work, "yyjson.o")
     const cwd = fileURLToPath(new URL("../..", import.meta.url))
+    execFileSync(process.env.CC ?? "cc", [
+      "-O2", "-c", "third_party/yyjson/yyjson.c", "-o", yyjsonObj,
+    ], {cwd})
     execFileSync(process.env.CXX ?? "c++", [
-      "-std=c++23", "-Iinclude",
+      "-std=c++23", "-Iinclude", "-Ithird_party/yyjson",
       ...(process.env.KOVA_SDK_DIR ? [`-I${process.env.KOVA_SDK_DIR}/include`] : []),
       "src/view_backend/grid_style.cpp", "src/view_backend/html_emitter.cpp",
       "src/view_backend/view_hir.cpp", "src/view_backend/wgsl.cpp",
-      "tests/test_view_ssr_html.cpp", "-o", fixture,
+      "tests/test_view_ssr_html.cpp", yyjsonObj, "-o", fixture,
     ], {cwd})
     return execFileSync(fixture, ["--emit-resume-fixture"], {encoding: "utf8"})
   } finally {
@@ -1555,7 +1559,7 @@ test("rich-text span patches slice UTF-8 byte ranges, preserve anchors, and fail
 
 test("gzip byte budgets for the resume module and on-demand agent", () => {
   for (const [name, budget] of [["kova-ui-resume", 5500], ["kova-ui-agent", 1800]]) {
-    const source = readFileSync(new URL(`../../std/wasm/loader/${name}.mjs`, import.meta.url))
+    const source = readFileSync(new URL(`../../web/runtime/${name}.mjs`, import.meta.url))
     const compressed = gzipSync(source)
     console.log(`${name}: ${source.length} bytes raw, ${compressed.length} bytes gzip`)
     assert.ok(compressed.length <= budget, `${name} gzip is ${compressed.length} bytes (limit ${budget})`)

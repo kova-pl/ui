@@ -139,7 +139,8 @@ impl OtherController {
     pub fn missing(self) {}
 }
 
-@view struct PanelAgentSpec {
+@view
+struct PanelAgentSpec {
     actions: []String,
     closed: bool = false,
     domain: Option[i64] = None,
@@ -148,7 +149,8 @@ impl OtherController {
 
 fn missing() {}
 
-@x.ui.view fn panel() -> UiNode {
+@x.ui.view
+fn panel() -> UiNode {
     let _unnamed = Button(ButtonProps { on_click: None })
     let _first = Button(ButtonProps { label: "Delete", on_click: None })
     let _second = Button(ButtonProps { label: "delete", on_click: None })
@@ -217,7 +219,8 @@ enum AgentPolicy {
 }
 
 pub struct Credential {
-    @sensitive pub secret: String,
+    @sensitive
+    pub secret: String,
 }
 
 struct InputProps {
@@ -230,7 +233,8 @@ fn Input(props: InputProps) -> UiNode {
 }
 
 @allow(E_UI_SENSITIVE_EXPOSED, reason: "this acknowledgement must not suppress a safety error")
-@x.ui.view fn login(credential: Credential) -> UiNode {
+@x.ui.view
+fn login(credential: Credential) -> UiNode {
     let exposed = credential.secret
     let forwarded = exposed
     return Input(InputProps {
@@ -287,7 +291,8 @@ package fixture.accessibility
 
 import x.ui
 
-@x.ui.view fn panel(value: Rx[String]) -> UiNode {
+@x.ui.view
+fn panel(value: Rx[String]) -> UiNode {
     return Input(InputProps {
         value: value,
         web: Some(WebProps { aria_label: "Account name", test_id: "account-name" }),
@@ -325,7 +330,8 @@ fn Button(props: ButtonProps) -> UiNode {
     return Container(ContainerProps { children: [] })
 }
 
-@view struct GroupProps {
+@view
+struct GroupProps {
     agent: AgentPolicy = AgentPolicy.Allow,
     children: []UiNode,
 }
@@ -334,7 +340,8 @@ fn Group(props: GroupProps) -> UiNode {
     return Container(ContainerProps { children: props.children })
 }
 
-@x.ui.view fn panel() -> UiNode {
+@x.ui.view
+fn panel() -> UiNode {
     return Column(ColumnProps {
         children: [
             Button(ButtonProps { label: "Archive", on_click: None }),
@@ -387,7 +394,8 @@ fn remove_label(text: String) -> String {
     return text
 }
 
-@x.ui.view fn panel() -> UiNode {
+@x.ui.view
+fn panel() -> UiNode {
     return Column(ColumnProps {
         children: [
             Button(ButtonProps { label: delete_label("Delete"), on_click: None }),
@@ -439,7 +447,8 @@ fn activate() {}
 struct BadgeProps { bg: u32 }
 fn Badge(props: BadgeProps) -> UiNode { return Canvas(CanvasProps {}) }
 
-@x.ui.view fn panel(dynamic_width: i32) -> UiNode {
+@x.ui.view
+fn panel(dynamic_width: i32) -> UiNode {
     return Column(ColumnProps {
         children: [
             Button(ButtonProps { label: "Tiny", style: Style { width: 2_4, height: 38 } }),

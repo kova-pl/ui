@@ -1,7 +1,9 @@
 #include "ui_run.hpp"
 
 #include "kova/ui/sim_window.hpp"
+#if KOVA_HAS_UI_TUI
 #include "kova/ui_host/tui_host.hpp"
+#endif
 #include "ui_sim.hpp"
 
 #include <algorithm>
@@ -22,6 +24,7 @@
 #endif
 
 namespace kova::ui_tool {
+#if KOVA_HAS_UI_TUI
 namespace {
 
 using namespace ui;
@@ -247,12 +250,18 @@ int run_terminal(const LoadedViews& views, Size size) {
 #endif
 
 } // namespace
+#endif // KOVA_HAS_UI_TUI
 
 bool selects_tui(const Arguments& args) {
     return std::ranges::find(args, "--target=tui") != args.end();
 }
 
 int run_tui(const Arguments& args) {
+#if !KOVA_HAS_UI_TUI
+    (void)args;
+    std::cerr << "kova-ui run --target=tui requires KOVA_UI_BUILD_TUI=ON\n";
+    return 2;
+#else
     if (std::ranges::find(args, "--help") != args.end() || std::ranges::find(args, "-h") != args.end()) {
         std::cout << "usage: kova-ui run --target=tui <unit> [--headless] [--size=COLSxROWS] [--events=FILE]\n"
                      "  A unit is ViewHIR JSON or JSONL from kova-ui check --emit-view-hir.\n"
@@ -287,6 +296,7 @@ int run_tui(const Arguments& args) {
     }
     std::cout << preview.frame().plain_text();
     return std::cout ? 0 : 1;
+#endif
 }
 
 } // namespace kova::ui_tool
