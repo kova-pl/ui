@@ -876,6 +876,12 @@ MinimalDevAppSnapshot DevHostProcess::app_snapshot(std::string_view target_id) c
     return adapter_ ? adapter_->app_snapshot(target_id) : MinimalDevAppSnapshot{};
 }
 
+std::vector<DevSceneNodeSnapshot> DevHostProcess::inspect_scene_nodes(
+    std::string_view target_id) const {
+    return adapter_ ? adapter_->inspect_scene_nodes(target_id)
+                    : std::vector<DevSceneNodeSnapshot>{};
+}
+
 std::string DevHostProcess::manifest_json() const {
     std::string out;
     out.reserve(1536);
