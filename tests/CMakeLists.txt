@@ -299,6 +299,14 @@ if(KOVA_NODE_EXECUTABLE)
         ENVIRONMENT "KOVA_SSR_TEST_BINARY=$<TARGET_FILE:kova_view_ssr_html_tests>;KOVA_SDK_DIR=${KOVA_SDK_DIR}")
 endif()
 
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND AND UNIX)
+    add_test(NAME kova_evidence_bundle_tests
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_evidence_bundle.py"
+            "$<TARGET_FILE:kova_ui_dev_host>")
+    set_tests_properties(kova_evidence_bundle_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 45)
+endif()
+
 find_program(KOVA_LAYOUT_BROWSER NAMES chromium chromium-browser google-chrome "Google Chrome" chrome.exe
     PATHS "/Applications/Google Chrome.app/Contents/MacOS"
     DOC "Chromium-compatible browser for the live layout parity test")
