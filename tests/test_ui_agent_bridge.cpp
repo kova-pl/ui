@@ -1035,16 +1035,16 @@ fn main() {
         read: || CommandState { enabled: enabled.value() },
         invoke: |_| true,
     }))
-    let path: []u64 = [7]
+    let scopes: [1]u64 = [7]
     assert(!commands.dispatch_shortcut("Cmd+S", []))
-    assert(commands.dispatch_shortcut("Cmd+S", path))
-    assert(commands.dispatch_shortcut("Cmd+K", path) && commands.palette_open())
-    let found = commands.search("EDITOR", path, true)
+    assert(commands.dispatch_shortcut("Cmd+S", scopes[0..1]))
+    assert(commands.dispatch_shortcut("Cmd+K", scopes[0..1]) && commands.palette_open())
+    let found = commands.search("EDITOR", scopes[0..1], true)
     assert_eq(found.len(), 1)
     found.destroy()
-    assert(commands.invoke_palette("save", path) && !commands.palette_open())
+    assert(commands.invoke_palette("save", scopes[0..1]) && !commands.palette_open())
     assert(enabled.apply_change(false, ChangeMeta.programmatic(.Imperative, true)).is_ok())
-    assert(!commands.dispatch_shortcut("Cmd+S", path))
+    assert(!commands.dispatch_shortcut("Cmd+S", scopes[0..1]))
     commands.destroy()
     enabled.destroy()
 }
