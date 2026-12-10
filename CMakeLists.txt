@@ -287,8 +287,6 @@ add_library(kova_ui STATIC
     src/ui/sim_clock_transfer.cpp
     src/ui/sim_window.cpp
     src/ui/spring_animator.cpp
-    src/ui/terminal_vt_abi.cpp
-    src/ui/terminal_vt_v2_abi.cpp
     src/ui/text_measure_bridge.cpp
     src/ui/virtual_accessibility.cpp)
 target_link_libraries(kova_ui PUBLIC kova_view_backend
