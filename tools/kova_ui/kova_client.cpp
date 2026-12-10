@@ -585,25 +585,22 @@ KovaAnalysisWorker::~KovaAnalysisWorker() = default;
 ProcessOutput KovaAnalysisWorker::check(const fs::path& entry, const fs::path& output,
                                          std::string_view filter, const SourceOverlays& overlays,
                                          const std::vector<fs::path>& changed, bool referenced_contracts) {
-    const auto one_shot = [&] {
-        auto result = client_.check(entry, output, {}, filter);
+    const auto check_with_legacy_views = [&](const auto& analyze) {
+        auto result = analyze(output, filter);
         if (result.status != 0 || (filter != "x.ui.view" && filter != "x.ui.view,x.ui.state") ||
             !fs::is_regular_file(output)) return result;
         try {
             const auto bytes = read_file(output);
             const auto document = sema::JsonReader(bytes).read();
             if (!is_analysis_v1(document.at("schema").text()) ||
-                !document.at("functions").is_array()) return result;
-            if (!document.at("functions").items().empty()) {
-                result.trusted_ui_sources = client_.trusted_ui_sources(entry, output);
-                return result;
-            }
+                !document.at("functions").is_array() ||
+                !document.at("functions").items().empty()) return result;
 
             // Keep the qualified export (including state roots) unless the
             // retry actually recovers legacy built-in function annotations.
             const ScratchDirectory scratch;
             const auto alternate = scratch.path() / "analysis.json";
-            auto retry = client_.check(entry, alternate, {}, "view");
+            auto retry = analyze(alternate, "view");
             if (retry.status != 0 || !fs::is_regular_file(alternate)) return result;
             const auto legacy_bytes = read_file(alternate);
             const auto legacy = sema::JsonReader(legacy_bytes).read();
@@ -616,7 +613,6 @@ ProcessOutput KovaAnalysisWorker::check(const fs::path& entry, const fs::path& o
                 !std::ranges::any_of(legacy.at("functions").items(), bare_view)) return result;
 
             auto legacy_sources = client_.verified_ui_sources(entry, legacy_bytes);
-            retry.trusted_ui_sources = client_.trusted_ui_sources(entry, alternate);
             legacy_sources.insert(legacy_sources.end(), retry.trusted_ui_sources.begin(),
                                   retry.trusted_ui_sources.end());
             if (retry.legacy_bundled_sources) {
@@ -636,8 +632,11 @@ ProcessOutput KovaAnalysisWorker::check(const fs::path& entry, const fs::path& o
         return result;
     };
 
+    const auto one_shot = [&](const fs::path& report, std::string_view annotations) {
+        return client_.check(entry, report, {}, annotations);
+    };
     // The worker takes a source file as its entry.
-    if (fs::is_directory(entry)) return one_shot();
+    if (fs::is_directory(entry)) return check_with_legacy_views(one_shot);
     if (!session_ && !unavailable_) {
         session_ = std::make_unique<Session>();
         if (!session_->start(client_.executable())) {
@@ -645,8 +644,9 @@ ProcessOutput KovaAnalysisWorker::check(const fs::path& entry, const fs::path& o
             unavailable_ = true;
         }
     }
-    if (session_) {
-        fs::remove(output);
+    const auto analyze = [&](const fs::path& report, std::string_view annotations) -> ProcessOutput {
+        if (!session_) return one_shot(report, annotations);
+        fs::remove(report);
         using obs::JsonValue;
         JsonValue::Object sources;
         for (const auto& [path, text] : overlays)
@@ -654,11 +654,11 @@ ProcessOutput KovaAnalysisWorker::check(const fs::path& entry, const fs::path& o
         JsonValue::Array invalidated;
         for (const auto& path : changed)
             invalidated.push_back(JsonValue::string(fs::absolute(path).string()));
-        const auto output_path = fs::absolute(output).string();
+        const auto output_path = fs::absolute(report).string();
         const auto id = ++session_->id;
         JsonValue::Object fields{{"id", JsonValue::integer(id)},
             {"entry", JsonValue::string(fs::absolute(entry).string())},
-            {"filter", JsonValue::string(std::string(filter))}, {"output", JsonValue::string(output_path)},
+            {"filter", JsonValue::string(std::string(annotations))}, {"output", JsonValue::string(output_path)},
             {"overlays", JsonValue::object(std::move(sources))}, {"changed", JsonValue::array(std::move(invalidated))}};
         if (referenced_contracts) fields.emplace_back("referenced_contracts", JsonValue::boolean(true));
         const auto request = JsonValue::object(std::move(fields));
@@ -669,10 +669,10 @@ ProcessOutput KovaAnalysisWorker::check(const fs::path& entry, const fs::path& o
             if (response.at("id").number<uint64_t>() == id && ok.is_bool()) {
                 if (!ok.flag())
                     return {1, {}, line + '\n'};
-                if (response.at("output").text() == output_path && fs::is_regular_file(output)) {
+                if (response.at("output").text() == output_path && fs::is_regular_file(report)) {
                     ProcessOutput result{0, {}, {}};
-                    result.trusted_ui_sources = client_.trusted_ui_sources(entry, output);
-                    result.legacy_bundled_sources = legacy_ui_sources(output, entry, client_.executable());
+                    result.trusted_ui_sources = client_.trusted_ui_sources(entry, report);
+                    result.legacy_bundled_sources = legacy_ui_sources(report, entry, client_.executable());
                     return result;
                 }
             }
@@ -681,8 +681,9 @@ ProcessOutput KovaAnalysisWorker::check(const fs::path& entry, const fs::path& o
         }
         session_.reset();
         unavailable_ = true;
-    }
-    return one_shot();
+        return one_shot(report, annotations);
+    };
+    return check_with_legacy_views(analyze);
 }
 
 } // namespace kova::ui_tool
