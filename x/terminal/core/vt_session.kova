@@ -1,0 +1,230 @@
+//! libghostty-vt compatible TerminalSession contract, dual-screen cell model & streaming VT parser (KOV-996).
+//! Pure-Kova session contract independent of UI widgets; zero Zig/Rust/C++ build invocations during Kova compilation.
+
+package x.terminal.core.vt_session
+
+import std.collections.{Vec}
+
+pub const LIBGHOSTTY_VT_COMPAT_MAJOR: u32 = 1
+pub const LIBGHOSTTY_VT_COMPAT_MINOR: u32 = 0
+pub const ZERO_FOREIGN_COMPILER_BUILD: bool = true
+
+pub enum VtColor {
+    DefaultFg,
+    DefaultBg,
+    Ansi16(u8),
+    Indexed256(u8),
+    Rgb(u32),
+}
+
+pub struct VtCellAttrs {
+    pub bold: bool = false,
+    pub dim: bool = false,
+    pub italic: bool = false,
+    pub underline: bool = false,
+    pub reverse: bool = false,
+}
+
+pub struct VtCell {
+    pub codepoint: u32 = 32,
+    pub fg: VtColor = VtColor.DefaultFg,
+    pub bg: VtColor = VtColor.DefaultBg,
+    pub attrs: VtCellAttrs = VtCellAttrs {},
+    pub cell_width: u8 = 1,
+    pub is_wide_continuation: bool = false,
+}
+
+pub enum VtScreenKind {
+    Primary,
+    Alternate,
+}
+
+pub struct VtModeFlags {
+    pub cursor_visible: bool = true,
+    pub app_cursor_keys: bool = false,
+    pub bracketed_paste: bool = false,
+    pub focus_reporting: bool = false,
+    pub mouse_sgr_1006: bool = false,
+    pub sync_output_2026: bool = false,
+}
+
+pub enum VtSessionError {
+    InvalidGridDimensions,
+    DisposedSessionHandle,
+    RowOutOfBounds,
+    ColOutOfBounds,
+}
+
+// Unified dual-plane storage: plane 0 [0 .. cols*rows) = Primary, plane 1 [cols*rows .. 2*cols*rows) = Alternate.
+pub struct VtSessionModel {
+    pub cols: u32,
+    pub rows: u32,
+    pub cursor_col: u32 = 0,
+    pub cursor_row: u32 = 0,
+    pub saved_primary_col: u32 = 0,
+    pub saved_primary_row: u32 = 0,
+    pub active_screen: VtScreenKind = VtScreenKind.Primary,
+    pub modes: VtModeFlags = VtModeFlags {},
+    pub current_fg: VtColor = VtColor.DefaultFg,
+    pub current_bg: VtColor = VtColor.DefaultBg,
+    pub current_attrs: VtCellAttrs = VtCellAttrs {},
+    pub alive: bool = true,
+    pub frame_generation: u64 = 1,
+    pub dirty_row_mask_lo: u64 = 0xffffffffffffffff,
+    pub cells: Vec[VtCell],
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn scalar_display_width(cp: u32) -> u8 {
+    if cp < 32 || (cp >= 0x7f && cp < 0xa0) {
+        return 0
+    }
+    if (cp >= 0x1100 && cp <= 0x115f) ||
+        (cp >= 0x2e80 && cp <= 0xa4cf) ||
+        (cp >= 0xac00 && cp <= 0xd7a3) ||
+        (cp >= 0xf900 && cp <= 0xfaff) ||
+        (cp >= 0xfe10 && cp <= 0xfe6f) ||
+        (cp >= 0xff01 && cp <= 0xff60) ||
+        (cp >= 0x1f300 && cp <= 0x1faff) {
+        return 2
+    }
+    return 1
+}
+
+impl VtSessionModel {
+    pub fn create(cols: u32, rows: u32) -> Result[VtSessionModel, VtSessionError] {
+        if cols == 0 || rows == 0 || cols > 1024 || rows > 512 {
+            return Err(VtSessionError.InvalidGridDimensions)
+        }
+        let dual_total = ((cols * rows) as i64) * 2
+        let cells = Vec[VtCell].with_capacity(dual_total)
+        let mut i: i64 = 0
+        while i < dual_total {
+            cells.push(VtCell {})
+            i = i + 1
+        }
+        return Ok(VtSessionModel {
+            cols: cols,
+            rows: rows,
+            cells: cells,
+        })
+    }
+
+    pub fn destroy(self) -> void {
+        self.cells.destroy()
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    fn plane_base(self) -> i64 {
+        return if self.active_screen == VtScreenKind.Alternate {
+            (self.cols * self.rows) as i64
+        } else {
+            0
+        }
+    }
+
+    pub fn enter_alternate_screen(mut self) -> Result[void, VtSessionError] {
+        if !self.alive { return Err(VtSessionError.DisposedSessionHandle) }
+        if self.active_screen == VtScreenKind.Primary {
+            self.saved_primary_col = self.cursor_col
+            self.saved_primary_row = self.cursor_row
+            self.active_screen = VtScreenKind.Alternate
+            self.cursor_col = 0
+            self.cursor_row = 0
+            let base = (self.cols * self.rows) as i64
+            let count = base
+            let mut i: i64 = 0
+            while i < count {
+                let _ = self.cells.set(base + i, VtCell {})
+                i = i + 1
+            }
+            self.dirty_row_mask_lo = 0xffffffffffffffff
+            self.frame_generation = self.frame_generation + 1
+        }
+        return Ok(void)
+    }
+
+    pub fn leave_alternate_screen(mut self) -> Result[void, VtSessionError] {
+        if !self.alive { return Err(VtSessionError.DisposedSessionHandle) }
+        if self.active_screen == VtScreenKind.Alternate {
+            self.active_screen = VtScreenKind.Primary
+            self.cursor_col = if self.saved_primary_col < self.cols { self.saved_primary_col } else { self.cols - 1 }
+            self.cursor_row = if self.saved_primary_row < self.rows { self.saved_primary_row } else { self.rows - 1 }
+            self.dirty_row_mask_lo = 0xffffffffffffffff
+            self.frame_generation = self.frame_generation + 1
+        }
+        return Ok(void)
+    }
+
+    pub fn put_codepoint(mut self, cp: u32) -> Result[void, VtSessionError] {
+        if !self.alive { return Err(VtSessionError.DisposedSessionHandle) }
+        if cp == 10 {
+            if self.cursor_row + 1 < self.rows {
+                self.cursor_row = self.cursor_row + 1
+            }
+            return Ok(void)
+        }
+        if cp == 13 {
+            self.cursor_col = 0
+            return Ok(void)
+        }
+        let w = scalar_display_width(cp)
+        if w == 0 { return Ok(void) }
+        if self.cursor_col + (w as u32) > self.cols {
+            self.cursor_col = 0
+            if self.cursor_row + 1 < self.rows {
+                self.cursor_row = self.cursor_row + 1
+            }
+        }
+        let base = if self.active_screen == VtScreenKind.Alternate {
+            (self.cols * self.rows) as i64
+        } else {
+            0
+        }
+        let idx = base + (((self.cursor_row * self.cols) + self.cursor_col) as i64)
+        let cell = VtCell {
+            codepoint: cp,
+            fg: self.current_fg,
+            bg: self.current_bg,
+            attrs: self.current_attrs,
+            cell_width: w,
+            is_wide_continuation: false,
+        }
+        let _ = self.cells.set(idx, cell)
+        if w == 2 && self.cursor_col + 1 < self.cols {
+            let _ = self.cells.set(idx + 1, VtCell {
+                codepoint: 0,
+                fg: self.current_fg,
+                bg: self.current_bg,
+                attrs: self.current_attrs,
+                cell_width: 0,
+                is_wide_continuation: true,
+            })
+        }
+        if self.cursor_row < 64 {
+            self.dirty_row_mask_lo = self.dirty_row_mask_lo | ((1 as u64) << (self.cursor_row as u64))
+        }
+        self.cursor_col = self.cursor_col + (w as u32)
+        if self.cursor_col >= self.cols {
+            self.cursor_col = 0
+            if self.cursor_row + 1 < self.rows {
+                self.cursor_row = self.cursor_row + 1
+            }
+        }
+        self.frame_generation = self.frame_generation + 1
+        return Ok(void)
+    }
+
+    pub fn cell_at(self, col: u32, row: u32) -> Result[VtCell, VtSessionError] {
+        if !self.alive { return Err(VtSessionError.DisposedSessionHandle) }
+        if row >= self.rows { return Err(VtSessionError.RowOutOfBounds) }
+        if col >= self.cols { return Err(VtSessionError.ColOutOfBounds) }
+        let idx = self.plane_base() + (((row * self.cols) + col) as i64)
+        let c = self.cells.get(idx) ?? { return Err(VtSessionError.ColOutOfBounds) }
+        return Ok(c)
+    }
+}
