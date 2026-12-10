@@ -1217,7 +1217,8 @@ void load_effects(const KovaClient& client, const fs::path& file, const fs::path
     try {
         const auto bytes = read_file(analysis);
         const auto document = sema::JsonReader(bytes).read();
-        if (document.at("schema").text() != "kova.analysis.v1") return;
+        const auto schema = document.at("schema").text();
+        if (schema != "kova.analysis.v1" && schema != "keel.analysis.v1") return;
         for (const auto& fn : document.at("functions").items()) {
             if (fn.at("effects").at("may_suspend").flag()) ui.suspending.insert(fn.at("name").text());
             for (const auto& call : fn.at("calls").items()) {

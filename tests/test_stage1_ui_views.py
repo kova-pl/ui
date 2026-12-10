@@ -74,7 +74,7 @@ def check_basic(temp):
     assert [node["boundary_flags"] for node in entry["nodes"]] == [1, 3, 1, 0]
     root = entry["nodes"][0]
     assert root["dirty_tier"] == 3
-    assert root["source_span"]["line"] == 20
+    assert root["source_span"]["line"] == 22
     props = {p["property_id"]: p["value"]["bits"] for p in unit["style_constants"][root["style_idx"]]["props"]}
 
     def f32_bits(value):
@@ -193,12 +193,12 @@ pub fn Text(props: TextProps) -> UiNode {
     return UiNode { text: "dependency label" }
 }
 """)
-    (dependency / "kova.mod").write_text('{name: "custom_ui", version: "0.1.0"}\n')
+    (dependency / "keel.mod").write_text('{name: "custom_ui", version: "0.1.0"}\n')
     for alias in ("x", "vendor"):
         app = temp / f"override-{alias}"
         source = app / "src/main.kova"
         source.parent.mkdir(parents=True)
-        (app / "kova.mod").write_text(
+        (app / "keel.mod").write_text(
             f'{{name: "app", deps: {{{alias}: {{package: "custom_ui", path: "../dependency"}}}}}}\n'
         )
         source.write_text(f"""import {alias}.ui
@@ -223,7 +223,7 @@ fn main() {{
             "ui", "check", source, f"--emit-view-hir={output}", "--format=json", expected=1
         ))["diagnostics"]
         error, = diagnostics
-        assert error["code"] == "E_UI_VIEW_HIR" and error["line"] == 4
+        assert error["code"] == "E_UI_VIEW_HIR" and error["line"] == 5
         assert "overridden UI builder `Text`" in error["message"]
         assert not output.exists()
 
@@ -330,7 +330,7 @@ fn spans() -> UiNode {
         for node in template["nodes"]
         if node["primitive"] == 1
     ]
-    assert spans == [(5, 9), (6, 9), (9, 27), (10, 27)], spans
+    assert spans == [(6, 9), (7, 9), (10, 27), (11, 27)], spans
 
 
 def check_diagnostics():
@@ -616,7 +616,7 @@ fn first_frame() -> UiNode {
     return View(ViewProps {
         style: Style { display: Display.Grid, width: 40 * 4, grid_template_columns: "40px auto 1fr" },
         children: [Text(TextProps {
-            text: Rx.const("Count: " ++ "00"),
+            text: Rx.const("Count: " + "00"),
             style: Style { font_variant_numeric: FontVariantNumeric.TabularNums },
         })],
     })

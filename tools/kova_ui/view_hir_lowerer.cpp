@@ -1136,7 +1136,8 @@ LowerResult invalid_analysis(std::string message, std::string file = {}) {
 LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptions& opts) {
     try {
         auto doc = sema::JsonReader(analysis_json).read();
-        if (doc.at("schema").text() != "kova.analysis.v1")
+        const auto schema = doc.at("schema").text();
+        if (schema != "kova.analysis.v1" && schema != "keel.analysis.v1")
             return invalid_analysis("expected kova.analysis.v1");
         const auto width = doc.at("pointer_bytes").number<uint32_t>();
         if (width != 4 && width != 8) return invalid_analysis("invalid analysis pointer width");

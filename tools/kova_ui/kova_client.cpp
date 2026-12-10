@@ -179,13 +179,17 @@ ProcessOutput KovaClient::run(const Arguments& args) const {
 
 namespace {
 
+bool is_analysis_v1_schema(std::string_view schema) noexcept {
+    return schema == "kova.analysis.v1" || schema == "keel.analysis.v1";
+}
+
 std::optional<std::vector<int64_t>> legacy_ui_sources(const fs::path& output,
                                                        const fs::path& entry,
                                                        const fs::path& compiler) {
     try {
         const auto bytes = read_file(output);
         const auto document = sema::JsonReader(bytes).read();
-        if (document.at("schema").text() != "kova.analysis.v1") return std::nullopt;
+        if (!is_analysis_v1_schema(document.at("schema").text())) return std::nullopt;
         // Some compilers omit the bundled marker when resolving a library
         // from the source checkout. Match the canonical path and file digest.
         std::vector<fs::path> roots{
@@ -527,7 +531,7 @@ std::vector<int64_t> KovaClient::trusted_ui_sources(const fs::path& entry, const
     } catch (const std::runtime_error&) {
         return {}; // Let the lowerer report invalid analysis.
     }
-    if (document.at("schema").text() != "kova.analysis.v1") return {};
+    if (!is_analysis_v1_schema(document.at("schema").text())) return {};
     const auto directory = fs::is_directory(entry) ? entry : entry.parent_path();
     std::vector<fs::path> roots{
         fs::weakly_canonical(executable()).parent_path().parent_path(),
@@ -591,7 +595,7 @@ ProcessOutput KovaAnalysisWorker::check(const fs::path& entry, const fs::path& o
         try {
             const auto bytes = read_file(output);
             const auto document = sema::JsonReader(bytes).read();
-            if (document.at("schema").text() != "kova.analysis.v1" ||
+            if (!is_analysis_v1_schema(document.at("schema").text()) ||
                 !document.at("functions").is_array()) return result;
             if (!document.at("functions").items().empty()) {
                 result.trusted_ui_sources = client_.trusted_ui_sources(entry, output);
@@ -611,7 +615,7 @@ ProcessOutput KovaAnalysisWorker::check(const fs::path& entry, const fs::path& o
                     return annotation.at("name").text() == "view" && annotation.at("qualified_name").text() == "view";
                 });
             };
-            if (legacy.at("schema").text() != "kova.analysis.v1" ||
+            if (!is_analysis_v1_schema(legacy.at("schema").text()) ||
                 !std::ranges::any_of(legacy.at("functions").items(), bare_view)) return result;
 
             auto legacy_sources = client_.verified_ui_sources(entry, legacy_bytes);
