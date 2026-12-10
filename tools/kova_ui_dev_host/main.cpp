@@ -331,20 +331,22 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_signal);
     std::signal(SIGINT, handle_signal);
 
+    auto make_host_adapter = [backend_choice]() -> std::unique_ptr<kova::dev::NativeDevHostAdapter> {
+        if (backend_choice == "headless") {
+            return std::make_unique<kova::dev::HeadlessDevHostAdapter>(false);
+        }
+#ifdef __APPLE__
+        return kova::dev::create_macos_appkit_dev_host_adapter();
+#else
+        return kova::dev::create_gtk4_dev_host_adapter();
+#endif
+    };
+
     kova::dev::DevSession session(
         config.worktree_id,
         config.worktree_root,
         config.app_name,
-        [backend_choice]() -> std::unique_ptr<kova::dev::NativeDevHostAdapter> {
-            if (backend_choice == "headless") {
-                return std::make_unique<kova::dev::HeadlessDevHostAdapter>(false);
-            }
-#ifdef __APPLE__
-            return kova::dev::create_macos_appkit_dev_host_adapter();
-#else
-            return kova::dev::create_gtk4_dev_host_adapter();
-#endif
-        });
+        make_host_adapter);
 
     std::string err;
     if (!session.launch(config, &err)) {
@@ -368,7 +370,7 @@ int main(int argc, char** argv) {
     kova::dev::CdpObservationBarrierManager barrier_mgr(session, capture_mgr);
     kova::dev::install_cdp_observation_barrier_handlers(router, barrier_mgr);
     kova::dev::CdpIncrementalRefreshRouter refresh_mgr(session, capture_mgr, barrier_mgr, false);
-    kova::dev::install_cdp_incremental_refresh_handlers(router, refresh_mgr);
+    kova::dev::install_cdp_incremental_refresh_handlers(router, refresh_mgr, make_host_adapter);
 
     const std::string manifest = session.active_process()->manifest_json();
     if (!config.manifest_path.empty()) {

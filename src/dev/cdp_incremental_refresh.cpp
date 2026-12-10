@@ -578,11 +578,7 @@ CleanStartParityReport CdpIncrementalRefreshRouter::verify_clean_start_parity(
     // 2. Launch an independent clean cold-start DevSession directly at the final revision/build
     DevSession::AdapterFactory factory = clean_adapter_factory;
     if (!factory) {
-#ifdef __APPLE__
-        factory = []() { return create_macos_appkit_dev_host_adapter(); };
-#else
-        factory = []() { return create_gtk4_dev_host_adapter(); };
-#endif
+        factory = []() { return std::make_unique<HeadlessDevHostAdapter>(false); };
     }
 
     DevSession cold_session(
