@@ -60,6 +60,8 @@ enum class ParseState : uint8_t {
     CsiParam,
     OscString,
     OscEsc,
+    ApcString,
+    ApcEsc,
 };
 
 struct RleCellRun {
@@ -113,6 +115,34 @@ struct CommandBlockEntry {
     bool collapsed = false;
     std::string cwd;
     std::string command_line;
+    std::string annotation_note;
+};
+
+struct KittyImageEntry {
+    uint32_t image_id = 0;
+    uint32_t width_px = 0;
+    uint32_t height_px = 0;
+    uint32_t anchor_col = 0;
+    uint32_t anchor_row = 0;
+    uint32_t cols_span = 1;
+    uint32_t rows_span = 1;
+    int32_t z_index = 0;
+    uint64_t generation = 1;
+    bool placed = false;
+    std::vector<uint8_t> rgba;
+};
+
+struct KittyChunkAssembly {
+    bool active = false;
+    uint32_t image_id = 0;
+    uint32_t format = 32;
+    uint32_t width_px = 0;
+    uint32_t height_px = 0;
+    uint32_t cols_span = 0;
+    uint32_t rows_span = 0;
+    int32_t z_index = 0;
+    char action = 'T';
+    std::string base64_accum;
 };
 
 struct ScreenPlane {
@@ -150,6 +180,7 @@ struct ScreenPlane {
 
 void handle_v2_osc(kova_vt_session* s, std::string_view code, std::string_view payload);
 void handle_v2_csi_query(kova_vt_session* s, char final_byte, const std::vector<int>& params);
+void handle_v3_apc(kova_vt_session* s, std::string_view apc_payload);
 void push_primary_scrollback_row(kova_vt_session* s, uint32_t row_idx);
 void reflow_primary_and_selection(kova_vt_session* s, uint32_t new_cols, uint32_t new_rows);
 
@@ -180,8 +211,10 @@ struct kova_vt_session {
     kova::terminal_internal::ParseState parse_state = kova::terminal_internal::ParseState::Ground;
     bool csi_private_question = false;
     bool osc_overflowed = false;
+    bool apc_overflowed = false;
     std::string csi_buf;
     std::string osc_buf;
+    std::string apc_buf;
 
     uint32_t utf8_acc = 0;
     uint8_t utf8_expected = 0;
@@ -224,12 +257,20 @@ struct kova_vt_session {
     // KOV-1009: IME preedit buffer
     std::string ime_preedit;
 
-    // KOV-1006 & KOV-1010: Opt-in shell integration & out-of-band CommandBlock index
+    // KOV-1006, KOV-1010 & KOV-1018: Opt-in shell integration & out-of-band CommandBlock index
     bool shell_integration_opt_in = false;
     uint32_t shell_phase = KOVA_SHELL_PHASE_RAW_FALLBACK;
     std::string current_cwd = "~";
     uint64_t next_block_id = 1;
     std::vector<kova::terminal_internal::CommandBlockEntry> blocks;
+
+    // KOV-1013: Kitty graphics protocol image store, budget & streaming chunk assembly
+    kova_kitty_budget_c_t kitty_budget{2048u, 8ull * 1024ull * 1024ull, 32ull * 1024ull * 1024ull};
+    uint64_t kitty_resident_bytes = 0;
+    uint64_t kitty_reclaimed_bytes = 0;
+    uint32_t next_kitty_auto_id = 1;
+    kova::terminal_internal::KittyChunkAssembly kitty_chunk;
+    std::vector<kova::terminal_internal::KittyImageEntry> kitty_images;
 
     kova::terminal_internal::ScreenPlane& plane() { return use_alternate ? alternate : primary; }
     const kova::terminal_internal::ScreenPlane& plane() const { return use_alternate ? alternate : primary; }

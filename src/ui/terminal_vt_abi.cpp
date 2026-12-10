@@ -392,6 +392,18 @@ void session_dispatch_csi(kova_vt_session* s, char final_byte) {
     }
 }
 
+void session_finish_apc(kova_vt_session* s) {
+    if (s->apc_overflowed) {
+        s->apc_overflowed = false;
+        s->apc_buf.clear();
+        return;
+    }
+    if (!s->apc_buf.empty()) {
+        kova::terminal_internal::handle_v3_apc(s, s->apc_buf);
+    }
+    s->apc_buf.clear();
+}
+
 void session_finish_osc(kova_vt_session* s) {
     if (s->osc_overflowed) {
         s->osc_overflowed = false;
@@ -413,6 +425,34 @@ void session_finish_osc(kova_vt_session* s) {
 
 void session_feed_byte(kova_vt_session* s, uint8_t b) {
     s->total_rx_bytes += 1;
+    if (s->parse_state == ParseState::ApcString) {
+        if (b == 0x07) {
+            session_finish_apc(s);
+            s->parse_state = ParseState::Ground;
+        } else if (b == 0x1b) {
+            s->parse_state = ParseState::ApcEsc;
+        } else if (!s->apc_overflowed) {
+            if (s->apc_buf.size() < 262144u) {
+                s->apc_buf.push_back(static_cast<char>(b));
+            } else {
+                s->apc_overflowed = true;
+                s->apc_buf.clear();
+                s->blocked_effects_count += 1;
+            }
+        }
+        return;
+    }
+    if (s->parse_state == ParseState::ApcEsc) {
+        if (b == '\\') {
+            session_finish_apc(s);
+            s->parse_state = ParseState::Ground;
+        } else {
+            session_finish_apc(s);
+            s->parse_state = ParseState::Escape;
+            session_feed_byte(s, b);
+        }
+        return;
+    }
     if (s->parse_state == ParseState::OscString) {
         if (b == 0x07) {
             session_finish_osc(s);
@@ -451,6 +491,10 @@ void session_feed_byte(kova_vt_session* s, uint8_t b) {
             s->parse_state = ParseState::OscString;
             s->osc_overflowed = false;
             s->osc_buf.clear();
+        } else if (b == '_') {
+            s->parse_state = ParseState::ApcString;
+            s->apc_overflowed = false;
+            s->apc_buf.clear();
         } else if (b == '7') {
             s->plane().saved_col = s->plane().cursor_col;
             s->plane().saved_row = s->plane().cursor_row;

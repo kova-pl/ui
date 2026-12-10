@@ -27,6 +27,10 @@ set(KOVA_UI_SIM_EVIDENCE "${PROJECT_BINARY_DIR}/.kova-cache/ui-evidence.jsonl")
 
 kova_ui_test(kova_ui_layout_parity_tests test_layout_parity.cpp kova_ui)
 kova_ui_test(kova_ui_motion_tests test_ui_motion.cpp kova_ui)
+add_executable(kova_terminal_stage3_tests test_terminal_stage3.cpp)
+target_link_libraries(kova_terminal_stage3_tests PRIVATE kova_ui kova_view_backend)
+add_test(NAME kova_terminal_stage3_tests COMMAND kova_terminal_stage3_tests)
+
 add_executable(kova_terminal_stage2_tests test_terminal_stage2.cpp)
 target_link_libraries(kova_terminal_stage2_tests PRIVATE kova_ui kova_view_backend)
 add_test(NAME kova_terminal_stage2_tests COMMAND kova_terminal_stage2_tests)

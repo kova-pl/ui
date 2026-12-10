@@ -16,6 +16,10 @@ typedef struct kova_vt_session kova_vt_session_t;
 typedef struct kova_pty_actor kova_pty_actor_t;
 typedef struct kova_vt_search kova_vt_search_t;
 typedef struct kova_terminal_renderer_v2 kova_terminal_renderer_v2_t;
+typedef struct kova_pty_transport kova_pty_transport_t;
+typedef struct kova_vt_recorder kova_vt_recorder_t;
+typedef struct kova_terminal_multipane kova_terminal_multipane_t;
+typedef struct kova_terminal_workbench_v3 kova_terminal_workbench_v3_t;
 
 typedef enum {
     KOVA_VT_ATTR_BOLD = 1u << 0,
@@ -339,6 +343,264 @@ bool kova_vt_session_set_block_collapsed(kova_vt_session_t* session,
 bool kova_pty_actor_is_echo_enabled(const kova_pty_actor_t* actor);
 bool kova_vt_session_can_use_native_editor(const kova_vt_session_t* session,
                                            bool pty_termios_echo_enabled);
+
+/* ========================================================================== */
+/* Stage 3: Terminal V3 Remote SSH, Snapshots, Kitty Graphics & 4-Pane WB     */
+/* ========================================================================== */
+
+/* KOV-1012: Pluggable PtyTransport (Local / System SSH Connector / Remote Session Broker) */
+typedef enum {
+    KOVA_TRANSPORT_KIND_LOCAL_PTY = 1,
+    KOVA_TRANSPORT_KIND_SYSTEM_SSH = 2,
+    KOVA_TRANSPORT_KIND_REMOTE_BROKER = 3,
+} kova_transport_kind_c_t;
+
+typedef enum {
+    KOVA_TRANSPORT_STATE_DISCONNECTED = 0,
+    KOVA_TRANSPORT_STATE_CONNECTED = 1,
+    KOVA_TRANSPORT_STATE_BACKPRESSURED = 2,
+    KOVA_TRANSPORT_STATE_AUTH_FAILED = 3,
+    KOVA_TRANSPORT_STATE_HOST_KEY_FAILED = 4,
+    KOVA_TRANSPORT_STATE_EOF_DISCONNECTED = 5,
+    KOVA_TRANSPORT_STATE_CANCELED = 6,
+} kova_transport_state_c_t;
+
+typedef struct {
+    const char* host;
+    const char* user;
+    uint16_t port;
+    uint16_t connect_timeout_sec;
+    bool strict_host_key;
+} kova_ssh_transport_spec_c_t;
+
+size_t kova_pty_transport_format_ssh_command(const kova_ssh_transport_spec_c_t* spec,
+                                             char* out_buf,
+                                             size_t buf_cap);
+uint32_t kova_pty_transport_classify_ssh_error(const char* stderr_utf8);
+
+kova_pty_transport_t* kova_pty_transport_create(uint32_t transport_kind,
+                                                uint16_t cols,
+                                                uint16_t rows,
+                                                size_t max_tx_pending_bytes,
+                                                uint64_t broker_session_token);
+void kova_pty_transport_destroy(kova_pty_transport_t* tp);
+
+uint32_t kova_pty_transport_state(const kova_pty_transport_t* tp);
+bool kova_pty_transport_write(kova_pty_transport_t* tp, const uint8_t* bytes, size_t len);
+size_t kova_pty_transport_drain_tx(kova_pty_transport_t* tp, uint8_t* out_bytes, size_t max_bytes);
+bool kova_pty_transport_inject_rx(kova_pty_transport_t* tp, const uint8_t* bytes, size_t len);
+size_t kova_pty_transport_pump_to_vt(kova_pty_transport_t* tp,
+                                     kova_vt_session_t* vt,
+                                     size_t max_bytes);
+bool kova_pty_transport_resize(kova_pty_transport_t* tp,
+                               kova_vt_session_t* vt,
+                               uint16_t new_cols,
+                               uint16_t new_rows);
+void kova_pty_transport_simulate_eof(kova_pty_transport_t* tp, bool broker_keeps_process_alive);
+void kova_pty_transport_cancel(kova_pty_transport_t* tp);
+bool kova_pty_transport_reconnect(kova_pty_transport_t* tp,
+                                  uint64_t requested_broker_token,
+                                  bool* out_resumed_live_process);
+
+/* KOV-1016: Opt-in redacted event recorder & versioned KVTS v3 active-first + incremental snapshot */
+#define KOVA_KVTS_SNAPSHOT_MAGIC 0x4b565453u
+#define KOVA_KVTS_SNAPSHOT_VERSION 3u
+
+typedef enum {
+    KOVA_REC_EVENT_PTY_OUTPUT = 1,
+    KOVA_REC_EVENT_RESIZE = 2,
+    KOVA_REC_EVENT_USER_INPUT = 3,
+} kova_rec_event_kind_c_t;
+
+typedef enum {
+    KOVA_SNAPSHOT_OK = 0,
+    KOVA_SNAPSHOT_ERR_INVALID_ARG = 1,
+    KOVA_SNAPSHOT_ERR_PERMISSION_UID = 2,
+    KOVA_SNAPSHOT_ERR_BAD_MAGIC = 3,
+    KOVA_SNAPSHOT_ERR_INCOMPATIBLE_VERSION = 4,
+    KOVA_SNAPSHOT_ERR_TRUNCATED = 5,
+    KOVA_SNAPSHOT_ERR_CHECKSUM = 6,
+} kova_snapshot_status_c_t;
+
+typedef struct {
+    bool active_frame_restored;
+    bool has_live_broker_process;
+    uint32_t total_scrollback_rows;
+    uint32_t restored_scrollback_rows;
+} kova_snapshot_restore_info_c_t;
+
+kova_vt_recorder_t* kova_vt_recorder_create(size_t max_quota_bytes);
+void kova_vt_recorder_destroy(kova_vt_recorder_t* rec);
+void kova_vt_recorder_set_enabled(kova_vt_recorder_t* rec, bool opt_in_enabled);
+bool kova_vt_recorder_is_enabled(const kova_vt_recorder_t* rec);
+void kova_vt_recorder_set_echo_enabled(kova_vt_recorder_t* rec, bool pty_echo_enabled);
+bool kova_vt_recorder_record(kova_vt_recorder_t* rec,
+                             uint64_t timestamp_ms,
+                             uint32_t event_kind,
+                             const uint8_t* payload,
+                             size_t len);
+size_t kova_vt_recorder_event_count(const kova_vt_recorder_t* rec);
+size_t kova_vt_recorder_used_bytes(const kova_vt_recorder_t* rec);
+size_t kova_vt_recorder_export_jsonl(const kova_vt_recorder_t* rec, char* out_buf, size_t buf_cap);
+void kova_vt_recorder_purge(kova_vt_recorder_t* rec);
+
+size_t kova_vt_snapshot_serialize(const kova_vt_session_t* session,
+                                  uint32_t owner_uid,
+                                  uint8_t* out_blob,
+                                  size_t buf_cap);
+uint32_t kova_vt_snapshot_restore_active_first(const uint8_t* blob,
+                                               size_t blob_len,
+                                               uint32_t caller_uid,
+                                               bool attach_live_broker_process,
+                                               kova_vt_session_t* target_session,
+                                               kova_snapshot_restore_info_c_t* out_info);
+uint32_t kova_vt_snapshot_restore_history_chunk(const uint8_t* blob,
+                                                size_t blob_len,
+                                                uint32_t caller_uid,
+                                                uint32_t start_history_row,
+                                                uint32_t max_rows,
+                                                kova_vt_session_t* target_session,
+                                                uint32_t* out_rows_loaded);
+
+/* KOV-1013: Kitty graphics protocol (\x1b_G...;\x1b\\), image budget, partial update & 6-layer Z-order */
+typedef struct {
+    uint32_t max_dim_px;
+    uint64_t max_single_image_bytes;
+    uint64_t max_total_cache_bytes;
+} kova_kitty_budget_c_t;
+
+typedef struct {
+    uint32_t image_id;
+    uint32_t width_px;
+    uint32_t height_px;
+    uint32_t anchor_col;
+    uint32_t anchor_row;
+    uint32_t cols_span;
+    uint32_t rows_span;
+    int32_t z_index;
+    uint64_t generation;
+} kova_kitty_image_info_c_t;
+
+typedef struct {
+    uint32_t bg_draws;
+    uint32_t under_text_image_draws;
+    uint32_t glyph_draws;
+    uint32_t above_text_image_draws;
+    uint32_t selection_draws;
+    uint32_t cursor_draws;
+} kova_terminal_v3_layer_stats_c_t;
+
+void kova_vt_session_set_kitty_budget(kova_vt_session_t* session,
+                                      const kova_kitty_budget_c_t* budget);
+size_t kova_vt_session_kitty_image_count(const kova_vt_session_t* session);
+uint64_t kova_vt_session_kitty_resident_bytes(const kova_vt_session_t* session);
+uint64_t kova_vt_session_kitty_reclaimed_bytes(const kova_vt_session_t* session);
+bool kova_vt_session_kitty_get_image(const kova_vt_session_t* session,
+                                     uint32_t image_id,
+                                     kova_kitty_image_info_c_t* out_info);
+bool kova_vt_session_kitty_update_subrect(kova_vt_session_t* session,
+                                          uint32_t image_id,
+                                          uint32_t x,
+                                          uint32_t y,
+                                          uint32_t w,
+                                          uint32_t h,
+                                          const uint8_t* rgba_patch,
+                                          size_t rgba_len);
+
+bool kova_terminal_render_v3_layers_to_texture(
+    kova_gpu_device_t* dev,
+    kova_gpu_texture_handle_c_t target_tex,
+    kova_glyph_atlas_t* shared_atlas,
+    kova_vt_session_t* session,
+    const kova_terminal_render_opts_c_t* opts,
+    bool opt_in_ligatures,
+    kova_terminal_v3_layer_stats_c_t* out_stats);
+
+/* KOV-1017: Multi-pane shared GPU/Atlas scheduler (hidden frame pause) & Web/mobile embed profiles */
+typedef enum {
+    KOVA_EMBED_DESKTOP_NATIVE_GPU = 1,
+    KOVA_EMBED_BROWSER_WASM_WEBGPU = 2,
+    KOVA_EMBED_BROWSER_WASM_CANVAS2D = 3,
+    KOVA_EMBED_MOBILE_IOS_TOUCH_IME = 4,
+    KOVA_EMBED_MOBILE_ANDROID_TOUCH_IME = 5,
+} kova_terminal_embed_target_c_t;
+
+typedef struct {
+    uint32_t target_kind;
+    bool links_desktop_native_binary;
+    bool supports_local_os_pty;
+    bool supports_remote_broker;
+    bool supports_gpu_atlas;
+    bool supports_mobile_touch_ime;
+} kova_terminal_embed_profile_c_t;
+
+bool kova_terminal_query_embed_profile(uint32_t target_kind,
+                                       kova_terminal_embed_profile_c_t* out_profile);
+
+kova_terminal_multipane_t* kova_terminal_multipane_create(kova_gpu_device_t* shared_dev,
+                                                          kova_glyph_atlas_t* shared_atlas);
+void kova_terminal_multipane_destroy(kova_terminal_multipane_t* mp);
+bool kova_terminal_multipane_add_pane(kova_terminal_multipane_t* mp,
+                                      uint32_t pane_id,
+                                      kova_vt_session_t* session,
+                                      kova_gpu_texture_handle_c_t pane_tex,
+                                      bool visible);
+bool kova_terminal_multipane_set_visible(kova_terminal_multipane_t* mp,
+                                         uint32_t pane_id,
+                                         bool visible);
+bool kova_terminal_multipane_feed_pane(kova_terminal_multipane_t* mp,
+                                       uint32_t pane_id,
+                                       const uint8_t* bytes,
+                                       size_t len);
+uint32_t kova_terminal_multipane_render_visible(kova_terminal_multipane_t* mp,
+                                                const kova_terminal_render_opts_c_t* opts);
+uint64_t kova_terminal_multipane_pane_frames(const kova_terminal_multipane_t* mp,
+                                             uint32_t pane_id);
+
+/* KOV-1014 & KOV-1018: 4-pane split/tab workbench, theme config & remote block annotation/export/rerun */
+kova_terminal_workbench_v3_t* kova_terminal_workbench_v3_create(void);
+void kova_terminal_workbench_v3_destroy(kova_terminal_workbench_v3_t* wb);
+bool kova_terminal_workbench_v3_open_pane(kova_terminal_workbench_v3_t* wb,
+                                          uint32_t pane_id,
+                                          uint32_t tab_id,
+                                          kova_vt_session_t* session,
+                                          uint32_t mirror_of_pane_id);
+bool kova_terminal_workbench_v3_focus_pane(kova_terminal_workbench_v3_t* wb, uint32_t pane_id);
+bool kova_terminal_workbench_v3_switch_tab(kova_terminal_workbench_v3_t* wb, uint32_t tab_id);
+uint32_t kova_terminal_workbench_v3_input_owner_pane(const kova_terminal_workbench_v3_t* wb);
+uint32_t kova_terminal_workbench_v3_pane_count_in_tab(const kova_terminal_workbench_v3_t* wb,
+                                                      uint32_t tab_id);
+bool kova_terminal_workbench_v3_send_input_to_owner(kova_terminal_workbench_v3_t* wb,
+                                                    const uint8_t* bytes,
+                                                    size_t len);
+size_t kova_terminal_workbench_v3_save_settings(const kova_terminal_workbench_v3_t* wb,
+                                                const char* theme_name,
+                                                uint32_t font_px,
+                                                bool ligatures_opt_in,
+                                                char* out_buf,
+                                                size_t buf_cap);
+bool kova_terminal_workbench_v3_load_settings(kova_terminal_workbench_v3_t* wb,
+                                              const char* serialized,
+                                              char* out_theme_buf,
+                                              size_t theme_cap,
+                                              uint32_t* out_font_px,
+                                              bool* out_ligatures,
+                                              bool* out_local_only);
+
+bool kova_vt_session_annotate_block(kova_vt_session_t* session,
+                                    uint64_t block_id,
+                                    const char* utf8_note);
+size_t kova_vt_session_export_block_markdown(const kova_vt_session_t* session,
+                                             uint64_t block_id,
+                                             const char* host_label,
+                                             char* out_buf,
+                                             size_t buf_cap);
+size_t kova_vt_session_build_explicit_block_rerun(const kova_vt_session_t* session,
+                                                  uint64_t block_id,
+                                                  bool user_explicitly_confirmed,
+                                                  bool pty_echo_enabled,
+                                                  char* out_buf,
+                                                  size_t buf_cap);
 
 #ifdef __cplusplus
 }
