@@ -278,6 +278,7 @@ add_library(kova_ui STATIC
     src/ui/gpu_view.cpp
     src/ui/hatch.cpp
     src/ui/app_infra_c_abi.cpp
+    src/ui/app_infra_v2_c_abi.cpp
     src/ui/host_c_abi.cpp
     src/ui/layout_pipeline.cpp
     src/ui/offscreen_canvas.cpp

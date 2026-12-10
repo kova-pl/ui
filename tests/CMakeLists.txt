@@ -31,6 +31,10 @@ add_executable(kova_terminal_stage1_tests test_terminal_stage1.cpp)
 target_link_libraries(kova_terminal_stage1_tests PRIVATE kova_ui kova_view_backend)
 add_test(NAME kova_terminal_stage1_tests COMMAND kova_terminal_stage1_tests)
 
+add_executable(kova_app_infra_stage2_tests test_app_infra_stage2.cpp)
+target_link_libraries(kova_app_infra_stage2_tests PRIVATE kova_ui kova_view_backend)
+add_test(NAME kova_app_infra_stage2_tests COMMAND kova_app_infra_stage2_tests)
+
 add_executable(kova_app_infra_stage1_tests test_app_infra_stage1.cpp)
 target_link_libraries(kova_app_infra_stage1_tests PRIVATE kova_ui kova_view_backend)
 add_test(NAME kova_app_infra_stage1_tests COMMAND kova_app_infra_stage1_tests)

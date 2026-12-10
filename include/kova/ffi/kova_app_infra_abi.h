@@ -231,3 +231,83 @@ size_t kova_composite_surface_slots_png(const kova_gpu_device_t* dev, uint32_t v
 #ifdef __cplusplus
 }
 #endif
+
+/* -------------------------------------------------------------------------- */
+/* Stage 2A (KOV-952, 957, 960, 961): System Fonts, ICU UAX, IME & Hit-Test   */
+/* -------------------------------------------------------------------------- */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    uint32_t total_families;
+    uint32_t monospace_families;
+    char primary_monospace[64];
+    char primary_sans[64];
+} kova_font_discovery_report_c_t;
+
+typedef struct {
+    uint32_t grapheme_clusters_uax29;
+    uint32_t line_break_ops_uax14;
+    uint32_t bidi_visual_runs_uax9;
+    bool has_rtl_runs;
+} kova_unicode_analysis_c_t;
+
+bool kova_font_discover_system_families(kova_font_discovery_report_c_t* out_report);
+bool kova_unicode_analyze_utf8(const char* utf8_text, size_t utf8_len,
+                               kova_unicode_analysis_c_t* out_analysis);
+
+typedef struct {
+    kova_ui_rect_c_t paragraph_bounds;
+    kova_ui_rect_c_t caret_rect;
+    kova_ui_rect_c_t ime_candidate_anchor;
+    uint32_t line_count;
+    uint32_t selection_rect_count;
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+} kova_text_ime_geometry_c_t;
+
+typedef struct kova_text_layout_engine kova_text_layout_engine_t;
+
+kova_text_layout_engine_t* kova_text_layout_engine_create(void);
+void kova_text_layout_engine_destroy(kova_text_layout_engine_t* eng);
+
+bool kova_text_layout_compute_ime_geometry(
+    kova_text_layout_engine_t* eng,
+    const char* utf8_text,
+    size_t utf8_len,
+    float font_size_px,
+    float dpi_scale,
+    const char* locale_tag,
+    float max_width_px,
+    uint32_t caret_utf16_offset,
+    uint32_t sel_utf16_start,
+    uint32_t sel_utf16_end,
+    float scroll_x,
+    float scroll_y,
+    kova_ui_rect_c_t node_world_bounds,
+    kova_ui_rect_c_t viewport_bounds,
+    kova_text_ime_geometry_c_t* out_geom);
+
+typedef struct {
+    float m00;
+    float m01;
+    float m10;
+    float m11;
+    float tx;
+    float ty;
+} kova_transform2d_c_t;
+
+bool kova_hit_test_inverse_transformed(
+    kova_transform2d_c_t world_from_local,
+    kova_ui_rect_c_t local_bounds,
+    kova_ui_rect_c_t ancestor_world_clip,
+    float world_x,
+    float world_y,
+    float* out_local_x,
+    float* out_local_y);
+
+#ifdef __cplusplus
+}
+#endif
