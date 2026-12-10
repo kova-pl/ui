@@ -1,0 +1,189 @@
+//! Layout-derived mouse/selection/wheel routing, IME preedit geometry & on-demand virtual a11y (KOV-1009).
+//! Maps clipped UiNode coordinates to cells, honors Shift override over SGR 1006, and redacts diagnostic logs.
+
+package x.terminal.view.interaction_a11y
+
+import std.fmt.{fmt_i64}
+import x.infra.render.{RectF}
+import x.terminal.core.input_encoder.{MouseActionKind, encode_owner_sgr_1006_mouse}
+import x.terminal.core.vt_session.{VtModeFlags}
+import x.terminal.view.terminal_view.{MonospaceCellMetrics}
+
+pub struct CellCoordinateHit {
+    pub col: u32,
+    pub row: u32,
+    pub right_half: bool,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn map_layout_point_to_cell(
+    node_bounds: RectF,
+    ancestor_clip: RectF,
+    padding_px: f32,
+    metrics: MonospaceCellMetrics,
+    cols: u32,
+    rows: u32,
+    world_x: f32,
+    world_y: f32,
+) -> Option[CellCoordinateHit] {
+    if cols == 0 || rows == 0 {
+        return None
+    }
+    let inside_clip = world_x >= ancestor_clip.x &&
+        world_x < (ancestor_clip.x + ancestor_clip.w) &&
+        world_y >= ancestor_clip.y &&
+        world_y < (ancestor_clip.y + ancestor_clip.h)
+    let inside_node = world_x >= node_bounds.x &&
+        world_x < (node_bounds.x + node_bounds.w) &&
+        world_y >= node_bounds.y &&
+        world_y < (node_bounds.y + node_bounds.h)
+    if !inside_clip || !inside_node {
+        return None
+    }
+    let zero: f32 = 0.0
+    let pad: f32 = if padding_px > zero { padding_px } else { zero }
+    let cw: f32 = if metrics.cell_width_px > 1.0 { metrics.cell_width_px } else { 8.0 }
+    let ch: f32 = if metrics.cell_height_px > 1.0 { metrics.cell_height_px } else { 17.0 }
+    let rel_x: f32 = if world_x > (node_bounds.x + pad) { world_x - (node_bounds.x + pad) } else { zero }
+    let rel_y: f32 = if world_y > (node_bounds.y + pad) { world_y - (node_bounds.y + pad) } else { zero }
+
+    let raw_col = (rel_x / cw) as u32
+    let raw_row = (rel_y / ch) as u32
+    let clamped_col = if raw_col >= cols { cols - 1 } else { raw_col }
+    let clamped_row = if raw_row >= rows { rows - 1 } else { raw_row }
+    let cell_start_x: f32 = (clamped_col as f32) * cw
+    let right_half = (rel_x - cell_start_x) >= (cw * 0.5)
+    return Some(CellCoordinateHit {
+        col: clamped_col,
+        row: clamped_row,
+        right_half: right_half,
+    })
+}
+
+pub enum PointerInteractionRoute {
+    ForwardAppMouseSgr(String),
+    UpdateHostSelection(u32, u32),
+    ClippedIgnored,
+}
+
+pub fn route_terminal_pointer_event(
+    owner_id: u64,
+    modes: VtModeFlags,
+    hit: Option[CellCoordinateHit],
+    button: u8,
+    action: MouseActionKind,
+    shift_held: bool,
+    alt_held: bool,
+    ctrl_held: bool,
+) -> PointerInteractionRoute {
+    let cell = hit ?? { return PointerInteractionRoute.ClippedIgnored }
+    // Shift key always overrides application mouse capture so users can select/copy inside vim/tmux.
+    if modes.mouse_sgr_1006 && !shift_held {
+        let seq = encode_owner_sgr_1006_mouse(
+            owner_id, owner_id, modes, button, action, cell.col, cell.row, false, alt_held, ctrl_held,
+        ) catch {
+            return PointerInteractionRoute.ClippedIgnored
+        }
+        return PointerInteractionRoute.ForwardAppMouseSgr(seq)
+    }
+    let anchor_col = if cell.right_half && (cell.col + 1) > cell.col { cell.col + 1 } else { cell.col }
+    return PointerInteractionRoute.UpdateHostSelection(anchor_col, cell.row)
+}
+
+pub enum WheelInteractionRoute {
+    ForwardAppWheelSgr(String),
+    ForwardAltScreenArrows(String),
+    ScrollHostViewportLines(i32),
+}
+
+pub fn route_terminal_wheel_event(
+    owner_id: u64,
+    modes: VtModeFlags,
+    alternate_screen: bool,
+    col: u32,
+    row: u32,
+    delta_lines: i32,
+) -> WheelInteractionRoute {
+    if delta_lines == 0 {
+        return WheelInteractionRoute.ScrollHostViewportLines(0)
+    }
+    if modes.mouse_sgr_1006 {
+        let act = if delta_lines > 0 { MouseActionKind.WheelUp } else { MouseActionKind.WheelDown }
+        let seq = encode_owner_sgr_1006_mouse(
+            owner_id, owner_id, modes, 0, act, col, row, false, false, false,
+        ) catch {
+            return WheelInteractionRoute.ScrollHostViewportLines(0)
+        }
+        return WheelInteractionRoute.ForwardAppWheelSgr(seq)
+    }
+    if alternate_screen {
+        // Alternate screen pagers (less/man) without mouse reporting scroll cleanly via cursor arrow bursts.
+        let arrow = if delta_lines > 0 {
+            if modes.app_cursor_keys { "\x1bOA" } else { "\x1b[A" }
+        } else {
+            if modes.app_cursor_keys { "\x1bOB" } else { "\x1b[B" }
+        }
+        return WheelInteractionRoute.ForwardAltScreenArrows(arrow)
+    }
+    return WheelInteractionRoute.ScrollHostViewportLines(delta_lines)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_terminal_ime_caret_rect(
+    node_bounds: RectF,
+    padding_px: f32,
+    metrics: MonospaceCellMetrics,
+    cursor_col: u32,
+    cursor_row: u32,
+) -> RectF {
+    let cw: f32 = if metrics.cell_width_px > 1.0 { metrics.cell_width_px } else { 8.0 }
+    let ch: f32 = if metrics.cell_height_px > 1.0 { metrics.cell_height_px } else { 17.0 }
+    return RectF {
+        x: node_bounds.x + padding_px + ((cursor_col as f32) * cw),
+        y: node_bounds.y + padding_px + ((cursor_row as f32) * ch),
+        w: cw,
+        h: ch,
+    }
+}
+
+pub struct VirtualA11ySlice {
+    pub first_row: u32,
+    pub instantiated_rows: u32,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_on_demand_a11y_slice(
+    a11y_requested: bool,
+    total_buffered_rows: u32,
+    viewport_top_row: u32,
+    viewport_visible_rows: u32,
+) -> VirtualA11ySlice {
+    if !a11y_requested || total_buffered_rows == 0 || viewport_visible_rows == 0 {
+        return VirtualA11ySlice { first_row: 0, instantiated_rows: 0 }
+    }
+    let clamped_top = if viewport_top_row >= total_buffered_rows {
+        total_buffered_rows - 1
+    } else {
+        viewport_top_row
+    }
+    let remaining = total_buffered_rows - clamped_top
+    let count = if viewport_visible_rows < remaining { viewport_visible_rows } else { remaining }
+    return VirtualA11ySlice {
+        first_row: clamped_top,
+        instantiated_rows: count,
+    }
+}
+
+// Redacts all terminal screen text and keystroke payloads from diagnostic telemetry logs.
+pub fn format_redacted_terminal_event_log(session_id: u64, event_kind: String, byte_count: u64) -> String {
+    return "terminal_session=" + fmt_i64(session_id as i64) +
+        " event=" + event_kind +
+        " bytes=" + fmt_i64(byte_count as i64) +
+        " content=[REDACTED]"
+}

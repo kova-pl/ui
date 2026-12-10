@@ -1,0 +1,262 @@
+package conformance.ui_terminal_stage2
+
+import x.infra.render.{RectF}
+import x.terminal.core.input_encoder.{
+    MouseActionKind, PtyPlatformBackend, PtyTransportAdapter, encode_owner_bracketed_paste,
+    encode_owner_focus_report, encode_owner_key_sequence, encode_owner_sgr_1006_mouse,
+}
+import x.terminal.core.scrollback_search.{
+    IncrementalSearchTask, OscEffectDecision, OscSecurityPolicy, ScrollbackBudgetConfig,
+    ScrollbackRingModel, SearchTaskStatus, TrackedGridAnchor, evaluate_osc52_clipboard,
+    evaluate_osc8_hyperlink, reflow_selection_for_columns,
+}
+import x.terminal.core.vt_session.{VtModeFlags}
+import x.terminal.view.dirty_row_scheduler.{
+    DirtyRowScheduler, GpuStagingRing, SyncOutputGate,
+}
+import x.terminal.view.interaction_a11y.{
+    PointerInteractionRoute, WheelInteractionRoute, compute_on_demand_a11y_slice,
+    compute_terminal_ime_caret_rect, format_redacted_terminal_event_log, map_layout_point_to_cell,
+    route_terminal_pointer_event, route_terminal_wheel_event,
+}
+import x.terminal.view.terminal_view.{MonospaceCellMetrics}
+import x.terminal.workbench.block_index.{
+    BlockIndexEngine, ShellFlavor, ShellIntegrationPhase, generate_versioned_shell_hook,
+}
+import x.terminal.workbench.command_editor_blocks.{
+    BlockTerminalWorkbench, BlockWorkbenchProps, CommandEditorAction, NativeCommandEditorModel,
+    VirtualBlockRow, can_enable_native_command_editor,
+}
+import x.ui.{ListItems, PrimitiveKind, Rx, UiKey}
+
+fn main() {
+    // 1. KOV-1004: Cross-platform PTY/ConPTY transport & owner-bound encoders + DSR reply dedup
+    let mut conpty = PtyTransportAdapter.create_for_host_os(2, 501, 77, 120, 40)
+    assert(conpty.backend == PtyPlatformBackend.WindowsConPtyOverlapped)
+    assert_eq(conpty.term_name, "xterm-256color")
+    let dsr1 = conpty.build_dsr_cursor_reply(77, 1, 4, 9) catch { assert(false); return }
+    assert_eq(dsr1, "\x1b[5;10R")
+    // Duplicate query epoch 1 rejected -> zero duplicate DSR replies!
+    assert(conpty.build_dsr_cursor_reply(77, 1, 4, 9).is_err())
+    // Wrong owner thread rejected!
+    assert(conpty.build_dsr_cursor_reply(99, 2, 0, 0).is_err())
+
+    let modes = VtModeFlags {
+        app_cursor_keys: true,
+        bracketed_paste: true,
+        focus_reporting: true,
+        mouse_sgr_1006: true,
+    }
+    let ctrl_right = encode_owner_key_sequence(77, 77, modes, 0x11000b, false, true, false) catch {
+        assert(false); return
+    }
+    assert_eq(ctrl_right, "\x1b[1;5C")
+    let sgr_press = encode_owner_sgr_1006_mouse(
+        77, 77, modes, 0, MouseActionKind.Press, 11, 5, false, false, false,
+    ) catch { assert(false); return }
+    assert_eq(sgr_press, "\x1b[<0;12;6M")
+    let focus_in = encode_owner_focus_report(77, 77, modes, true) catch { assert(false); return }
+    assert_eq(focus_in, "\x1b[I")
+    let pasted = encode_owner_bracketed_paste(77, 77, modes, "你好\x1b[201~") catch {
+        assert(false); return
+    }
+    assert_eq(pasted, "\x1b[200~你好[201~\x1b[201~")
+
+    // 2. KOV-1008: Dual-budget scrollback + idle compression, reflow selection, cancelable search & OSC guards
+    let mut sb = ScrollbackRingModel.create(ScrollbackBudgetConfig {
+        max_lines: 4,
+        max_bytes: 500,
+        idle_compress_threshold_ms: 1000,
+    })
+    defer sb.destroy()
+    sb.push_evicted_line(1, 180)
+    sb.push_evicted_line(2, 180)
+    sb.push_evicted_line(3, 180)
+    // 3 * 180 = 540 > 500 byte budget -> oldest line evicted automatically!
+    assert_eq(sb.active_lines, 2)
+    assert_eq(sb.evicted_lines, 1)
+    assert(sb.active_bytes <= 500)
+    let saved = sb.run_idle_compression(2000)
+    assert(saved > 100)
+
+    let span = reflow_selection_for_columns(
+        TrackedGridAnchor { logical_line_id: 10, logical_col_offset: 15 },
+        TrackedGridAnchor { logical_line_id: 10, logical_col_offset: 95 },
+        40,
+    )
+    assert_eq(span.start_pos.wrapped_row_offset, 0)
+    assert_eq(span.start_pos.wrapped_col, 15)
+    assert_eq(span.end_pos.wrapped_row_offset, 2)
+    assert_eq(span.end_pos.wrapped_col, 15)
+
+    let mut search = IncrementalSearchTask.start(1, 1000000)
+    assert(search.tick(250000, 12) == SearchTaskStatus.Running)
+    search.cancel()
+    assert(search.tick(250000, 5) == SearchTaskStatus.Canceled)
+    assert_eq(search.scanned_lines, 250000)
+    assert_eq(search.match_count, 12)
+
+    let default_pol = OscSecurityPolicy {}
+    assert(evaluate_osc52_clipboard(default_pol, false, 16) == OscEffectDecision.DeniedUnauthorized)
+    assert(evaluate_osc52_clipboard(default_pol, true, 0) == OscEffectDecision.DeniedUnauthorized)
+    assert(evaluate_osc8_hyperlink(default_pol, "https://kova.dev/docs") == OscEffectDecision.Allowed)
+    assert(evaluate_osc8_hyperlink(default_pol, "javascript:alert(1)") == OscEffectDecision.DeniedUnsafeScheme)
+
+    // 3. KOV-1005: Dirty-row generation scheduler, cursor blink overlay, GPU staging ring & DEC 2026 timeout
+    let mut sync_gate = SyncOutputGate { timeout_ms: 100 }
+    sync_gate.on_mode_2026(true, 1000)
+    assert(sync_gate.should_hold_frame(1040))
+    // 120ms elapsed >= 100ms timeout -> auto-releases hold!
+    assert(!sync_gate.should_hold_frame(1120))
+    assert_eq(sync_gate.timeout_fallbacks, 1)
+
+    let mut ring = GpuStagingRing {}
+    assert_eq(ring.try_acquire_slot(0, 1) ?? 99, 0)
+    assert_eq(ring.try_acquire_slot(0, 2) ?? 99, 1)
+    assert_eq(ring.try_acquire_slot(0, 3) ?? 99, 2)
+    // All 3 slots in-flight (fences 1,2,3 > completed 0) -> nonblocking None instead of GPU lock stall!
+    assert(ring.try_acquire_slot(0, 4).is_none())
+    assert_eq(ring.try_acquire_slot(1, 4) ?? 99, 0)
+
+    let mut sched = DirtyRowScheduler.create(24)
+    defer sched.destroy()
+    let p_initial = sched.commit_frame_plan(10, 0, false)
+    assert_eq(p_initial.dirty_row_count, 24)
+    // Idle frame: 0 dirty rows, 0 overlay change -> skipped_idle = true!
+    let p_idle = sched.commit_frame_plan(10, 0, false)
+    assert(p_idle.skipped_idle)
+    // Cursor blink only -> 0 dirty rows repainted, cursor_overlay_dirty = true!
+    let p_blink = sched.commit_frame_plan(11, 0, false)
+    assert_eq(p_blink.dirty_row_count, 0)
+    assert(p_blink.cursor_overlay_dirty)
+    assert(!p_blink.skipped_idle)
+
+    // 4. KOV-1009: Clipped layout -> cell hit, Shift override over SGR 1006, wheel, IME caret & redacted logs
+    let metrics = MonospaceCellMetrics { cell_width_px: 8.0, cell_height_px: 17.0, baseline_px: 13.0 }
+    let node_box = RectF { x: 20.0, y: 40.0, w: 400.0, h: 300.0 }
+    let clip_box = RectF { x: 0.0, y: 0.0, w: 200.0, h: 300.0 }
+    let hit_ok = map_layout_point_to_cell(node_box, clip_box, 6.0, metrics, 80, 24, 43.0, 65.0)
+    let h = hit_ok ?? { assert(false); return }
+    assert_eq(h.col, 2)
+    assert_eq(h.row, 1)
+    // Clipped point (x=250 > clip_box.w=200) -> rejected cleanly
+    assert(map_layout_point_to_cell(node_box, clip_box, 6.0, metrics, 80, 24, 250.0, 65.0).is_none())
+
+    // SGR 1006 active without Shift -> application mouse sequence; WITH Shift -> host selection!
+    let r_app = route_terminal_pointer_event(77, modes, hit_ok, 0, MouseActionKind.Press, false, false, false)
+    match r_app {
+        .ForwardAppMouseSgr(seq) => { assert_eq(seq, "\x1b[<0;3;2M") },
+        _ => { assert(false) },
+    }
+    let r_sel = route_terminal_pointer_event(77, modes, hit_ok, 0, MouseActionKind.Press, true, false, false)
+    match r_sel {
+        .UpdateHostSelection(_, row) => { assert_eq(row, 1) },
+        _ => { assert(false) },
+    }
+
+    let modes_no_mouse = VtModeFlags { app_cursor_keys: true, mouse_sgr_1006: false }
+    let w_less = route_terminal_wheel_event(77, modes_no_mouse, true, 0, 0, 3)
+    match w_less {
+        .ForwardAltScreenArrows(seq) => { assert_eq(seq, "\x1bOA") },
+        _ => { assert(false) },
+    }
+
+    let ime_box = compute_terminal_ime_caret_rect(node_box, 6.0, metrics, 4, 2)
+    assert_eq(ime_box.x, 58.0)
+    assert_eq(ime_box.y, 80.0)
+
+    let a11y_off = compute_on_demand_a11y_slice(false, 50000, 1200, 24)
+    assert_eq(a11y_off.instantiated_rows, 0)
+    let a11y_on = compute_on_demand_a11y_slice(true, 50000, 1200, 24)
+    assert_eq(a11y_on.first_row, 1200)
+    assert_eq(a11y_on.instantiated_rows, 24)
+    let log_line = format_redacted_terminal_event_log(501, "ime_commit", 6)
+    assert_eq(log_line, "terminal_session=501 event=ime_commit bytes=6 content=[REDACTED]")
+
+    // 5. KOV-1006: Verified OSC 133/633 + OSC 7 block index & raw fallback on vim/tmux alternate screen
+    let zsh_hook = generate_versioned_shell_hook(ShellFlavor.Zsh)
+    assert(zsh_hook != "")
+    let mut blocks = BlockIndexEngine.create(true)
+    defer blocks.destroy()
+    blocks.on_osc_7_cwd("/workspace/kova-ui")
+    blocks.on_osc_133_prompt_start(100)
+    blocks.on_osc_133_command_idle(128)
+    assert(blocks.phase == ShellIntegrationPhase.CommandInputIdle)
+    blocks.on_osc_633_explicit_command("kova test --all\necho done")
+    blocks.on_osc_133_exec_start(164, 5000)
+    assert(blocks.phase == ShellIntegrationPhase.CommandExecuting)
+    blocks.on_osc_133_command_finished(420, 42, 5350)
+    assert(blocks.phase == ShellIntegrationPhase.CommandFinished)
+    let b0 = blocks.get_block(0) ?? { assert(false); return }
+    assert_eq(b0.cwd, "/workspace/kova-ui")
+    assert_eq(b0.exit_code, 42)
+    assert_eq(b0.duration_ms, 350)
+    assert(blocks.toggle_block_collapsed(b0.block_id))
+
+    // Entering alternate screen (vim/tmux) forces RawFallback immediately
+    blocks.on_osc_133_prompt_start(500)
+    blocks.on_osc_133_command_idle(520)
+    assert(blocks.phase == ShellIntegrationPhase.CommandInputIdle)
+    blocks.on_alternate_screen_changed(true)
+    assert(blocks.phase == ShellIntegrationPhase.RawFallback)
+
+    // 6. KOV-1010: Idle-gated native command editor, password echo-off disable & VirtualList block windowing
+    // Password prompt (termios_echo_enabled = false) MUST disable native editor even when idle!
+    assert(!can_enable_native_command_editor(true, ShellIntegrationPhase.CommandInputIdle, false, false, false))
+    assert(can_enable_native_command_editor(true, ShellIntegrationPhase.CommandInputIdle, false, true, false))
+
+    let mut editor = NativeCommandEditorModel.create()
+    defer editor.destroy()
+    assert(editor.sync_shell_state(true, ShellIntegrationPhase.CommandInputIdle, false, true, false))
+    editor.set_text("git status")
+    editor.insert_multiline_newline()
+    editor.set_text("git status -sb")
+    match editor.submit_command() {
+        .SubmitCommandToPty(payload) => { assert_eq(payload, "git status -sb\n") },
+        _ => { assert(false) },
+    }
+    // Immediately switched to raw terminal mode upon command submission!
+    assert(!editor.editor_enabled)
+
+    // Re-enable on next idle prompt and verify history prefix suggestion
+    assert(editor.sync_shell_state(true, ShellIntegrationPhase.CommandInputIdle, false, true, false))
+    editor.set_text("git st")
+    assert_eq(editor.suggest_from_history() ?? "", "git status -sb")
+
+    // VirtualList 50,000-row command block history: asserts ONLY visible window [49980..50000) is instantiated!
+    let virtual_rows = ListItems[VirtualBlockRow] {
+        len: 50000,
+        at: |idx| {
+            assert(idx >= 49980 && idx < 50000)
+            VirtualBlockRow {
+                row_index: idx,
+                block_id: (idx / 10) as u64,
+                is_header: (idx % 10) == 0,
+                cwd_or_line: "/workspace/kova-ui",
+                exit_code: 0,
+            }
+        },
+    }
+    let wb_idle = BlockTerminalWorkbench(BlockWorkbenchProps {
+        session_id: 501,
+        rows: virtual_rows,
+        first_visible_row: 49980,
+        visible_row_count: 20,
+        native_editor_active: true,
+        editor_value: Rx[String].const("kova check"),
+        history_hint: Rx[String].const("kova check --all"),
+        on_editor_input: |_: String| {},
+        on_submit: || {},
+    })
+    // 3 children when native editor active: VirtualList + raw TerminalView + native Input bar
+    assert_eq(wb_idle.children.len(), 3)
+    let vlist = wb_idle.children.get(0) ?? { assert(false); return }
+    assert(vlist.kind == PrimitiveKind.VirtualList)
+    match vlist.control {
+        .Keyed(win) => {
+            assert_eq(win.len, 20)
+            assert(win.key_at(0) == UiKey.Signed(49980))
+        },
+        _ => { assert(false) },
+    }
+}

@@ -1,0 +1,274 @@
+//! Verified OSC 133/633 + OSC 7 shell integration & out-of-band Warp-style CommandBlock index (KOV-1006).
+//! Never guesses prompt boundaries from screen text and automatically falls back to raw terminal mode.
+
+package x.terminal.workbench.block_index
+
+import std.collections.{Vec}
+
+pub const SHELL_HOOK_SCHEMA_VERSION: u32 = 1
+
+pub enum ShellFlavor {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+pub enum ShellIntegrationPhase {
+    RawFallback,
+    PromptActive,
+    CommandInputIdle,
+    CommandExecuting,
+    CommandFinished,
+}
+
+pub struct CommandBlockMeta {
+    pub block_id: u64,
+    pub prompt_start_byte_seq: u64,
+    pub input_start_byte_seq: u64 = 0,
+    pub exec_start_byte_seq: u64 = 0,
+    pub finish_byte_seq: u64 = 0,
+    pub cwd: String,
+    pub command_line: String = "",
+    pub exit_code: i32 = 0,
+    pub finished: bool = false,
+    pub duration_ms: u64 = 0,
+    pub collapsed: bool = false,
+}
+
+@pure
+@no_suspend
+pub fn generate_versioned_shell_hook(flavor: ShellFlavor) -> String {
+    match flavor {
+        .Bash => {
+            return "# kova-shell-hook v1 (bash)\n" +
+                "__kova_prompt() { local ec=$?; printf '\\e]133;D;%d\\a\\e]7;file://%s%s\\a\\e]133;A\\a' \"$ec\" \"$HOSTNAME\" \"$PWD\"; }\n" +
+                "PROMPT_COMMAND=\"__kova_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}\"\n" +
+                "PS1=\"${PS1}\\[\\e]133;B\\a\\]\"\n" +
+                "trap 'printf \"\\e]133;C\\a\"' DEBUG\n"
+        },
+        .Zsh => {
+            return "# kova-shell-hook v1 (zsh)\n" +
+                "__kova_precmd() { local ec=$?; print -Pn \"\\e]133;D;${ec}\\a\\e]7;file://%m%d\\a\\e]133;A\\a\"; }\n" +
+                "__kova_preexec() { printf '\\e]633;E;%s\\a\\e]133;C\\a' \"$1\"; }\n" +
+                "precmd_functions+=(__kova_precmd)\n" +
+                "preexec_functions+=(__kova_preexec)\n"
+        },
+        .Fish => {
+            return "# kova-shell-hook v1 (fish)\n" +
+                "function __kova_postexec --on-event fish_postexec; printf '\\e]133;D;%d\\a' $status; end\n" +
+                "function __kova_prompt --on-event fish_prompt; printf '\\e]7;file://%s%s\\a\\e]133;A\\a' (hostname) \"$PWD\"; end\n" +
+                "function __kova_preexec --on-event fish_preexec; printf '\\e]633;E;%s\\a\\e]133;C\\a' \"$argv\"; end\n"
+        },
+    }
+}
+
+pub struct BlockIndexEngine {
+    pub opt_in_enabled: bool,
+    pub phase: ShellIntegrationPhase = ShellIntegrationPhase.RawFallback,
+    pub current_cwd: String = "~",
+    pub active_exec_started_ms: u64 = 0,
+    pub next_block_id: u64 = 1,
+    pub alternate_screen_active: bool = false,
+    pub blocks: Vec[CommandBlockMeta],
+}
+
+impl BlockIndexEngine {
+    pub fn create(opt_in_enabled: bool) -> BlockIndexEngine {
+        return BlockIndexEngine {
+            opt_in_enabled: opt_in_enabled,
+            blocks: Vec[CommandBlockMeta].with_capacity(16),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.blocks.destroy()
+    }
+
+    pub fn on_osc_7_cwd(mut self, verified_cwd: String) -> void {
+        if !self.opt_in_enabled {
+            return
+        }
+        self.current_cwd = verified_cwd
+    }
+
+    // OSC 133;A (or 633;A): verified prompt start boundary anchored to byte stream offset.
+    pub fn on_osc_133_prompt_start(mut self, byte_seq: u64) -> void {
+        if !self.opt_in_enabled || self.alternate_screen_active {
+            self.phase = ShellIntegrationPhase.RawFallback
+            return
+        }
+        let id = self.next_block_id
+        self.next_block_id = self.next_block_id + 1
+        self.blocks.push(CommandBlockMeta {
+            block_id: id,
+            prompt_start_byte_seq: byte_seq,
+            cwd: self.current_cwd,
+        })
+        self.phase = ShellIntegrationPhase.PromptActive
+    }
+
+    // OSC 133;B (or 633;B): prompt finished rendering, shell is genuinely idle awaiting user input.
+    pub fn on_osc_133_command_idle(mut self, byte_seq: u64) -> void {
+        if !self.opt_in_enabled || self.alternate_screen_active {
+            self.phase = ShellIntegrationPhase.RawFallback
+            return
+        }
+        let n = self.blocks.len()
+        if n == 0 {
+            self.phase = ShellIntegrationPhase.RawFallback
+            return
+        }
+        let last = self.blocks.get(n - 1) ?? { return }
+        if last.finished {
+            self.phase = ShellIntegrationPhase.RawFallback
+            return
+        }
+        let _ = self.blocks.set(n - 1, CommandBlockMeta {
+            block_id: last.block_id,
+            prompt_start_byte_seq: last.prompt_start_byte_seq,
+            input_start_byte_seq: byte_seq,
+            exec_start_byte_seq: last.exec_start_byte_seq,
+            finish_byte_seq: last.finish_byte_seq,
+            cwd: last.cwd,
+            command_line: last.command_line,
+            exit_code: last.exit_code,
+            finished: false,
+            duration_ms: 0,
+            collapsed: last.collapsed,
+        })
+        self.phase = ShellIntegrationPhase.CommandInputIdle
+    }
+
+    // OSC 633;E;<cmdline>: explicit multiline-safe command text reported by shell hook.
+    pub fn on_osc_633_explicit_command(mut self, cmd_line: String) -> void {
+        if !self.opt_in_enabled || self.alternate_screen_active {
+            return
+        }
+        let n = self.blocks.len()
+        if n == 0 {
+            return
+        }
+        let last = self.blocks.get(n - 1) ?? { return }
+        if !last.finished {
+            let _ = self.blocks.set(n - 1, CommandBlockMeta {
+                block_id: last.block_id,
+                prompt_start_byte_seq: last.prompt_start_byte_seq,
+                input_start_byte_seq: last.input_start_byte_seq,
+                exec_start_byte_seq: last.exec_start_byte_seq,
+                finish_byte_seq: last.finish_byte_seq,
+                cwd: last.cwd,
+                command_line: cmd_line,
+                exit_code: last.exit_code,
+                finished: false,
+                duration_ms: last.duration_ms,
+                collapsed: last.collapsed,
+            })
+        }
+    }
+
+    // OSC 133;C (or 633;C): command execution begins; native editor must yield immediately to raw PTY!
+    pub fn on_osc_133_exec_start(mut self, byte_seq: u64, now_ms: u64) -> void {
+        if !self.opt_in_enabled || self.alternate_screen_active {
+            self.phase = ShellIntegrationPhase.RawFallback
+            return
+        }
+        let n = self.blocks.len()
+        if n == 0 {
+            self.phase = ShellIntegrationPhase.RawFallback
+            return
+        }
+        let last = self.blocks.get(n - 1) ?? { return }
+        let _ = self.blocks.set(n - 1, CommandBlockMeta {
+            block_id: last.block_id,
+            prompt_start_byte_seq: last.prompt_start_byte_seq,
+            input_start_byte_seq: last.input_start_byte_seq,
+            exec_start_byte_seq: byte_seq,
+            finish_byte_seq: 0,
+            cwd: last.cwd,
+            command_line: last.command_line,
+            exit_code: 0,
+            finished: false,
+            duration_ms: 0,
+            collapsed: last.collapsed,
+        })
+        self.active_exec_started_ms = now_ms
+        self.phase = ShellIntegrationPhase.CommandExecuting
+    }
+
+    // OSC 133;D;<exit_code>: command completed with verified exit code and duration.
+    pub fn on_osc_133_command_finished(mut self, byte_seq: u64, exit_code: i32, now_ms: u64) -> void {
+        if !self.opt_in_enabled || self.alternate_screen_active {
+            self.phase = ShellIntegrationPhase.RawFallback
+            return
+        }
+        let n = self.blocks.len()
+        if n == 0 {
+            return
+        }
+        let last = self.blocks.get(n - 1) ?? { return }
+        if !last.finished && last.exec_start_byte_seq > 0 {
+            let dur = if now_ms >= self.active_exec_started_ms {
+                now_ms - self.active_exec_started_ms
+            } else {
+                0
+            }
+            let _ = self.blocks.set(n - 1, CommandBlockMeta {
+                block_id: last.block_id,
+                prompt_start_byte_seq: last.prompt_start_byte_seq,
+                input_start_byte_seq: last.input_start_byte_seq,
+                exec_start_byte_seq: last.exec_start_byte_seq,
+                finish_byte_seq: byte_seq,
+                cwd: last.cwd,
+                command_line: last.command_line,
+                exit_code: exit_code,
+                finished: true,
+                duration_ms: dur,
+                collapsed: last.collapsed,
+            })
+            self.phase = ShellIntegrationPhase.CommandFinished
+        }
+    }
+
+    // Entering vim/tmux alternate screen or SSH/subshell without verified signals falls back to raw terminal.
+    pub fn on_alternate_screen_changed(mut self, alternate_active: bool) -> void {
+        self.alternate_screen_active = alternate_active
+        if alternate_active {
+            self.phase = ShellIntegrationPhase.RawFallback
+        }
+    }
+
+    pub fn fallback_to_raw_terminal(mut self) -> void {
+        self.phase = ShellIntegrationPhase.RawFallback
+    }
+
+    // Non-destructive UI block collapse/expand: mutates only out-of-band presentation metadata, zero PTY side effects.
+    pub fn toggle_block_collapsed(mut self, block_id: u64) -> bool {
+        let mut i: i64 = 0
+        while i < self.blocks.len() {
+            let b = self.blocks.get(i) ?? { break }
+            if b.block_id == block_id {
+                let next_state = !b.collapsed
+                let _ = self.blocks.set(i, CommandBlockMeta {
+                    block_id: b.block_id,
+                    prompt_start_byte_seq: b.prompt_start_byte_seq,
+                    input_start_byte_seq: b.input_start_byte_seq,
+                    exec_start_byte_seq: b.exec_start_byte_seq,
+                    finish_byte_seq: b.finish_byte_seq,
+                    cwd: b.cwd,
+                    command_line: b.command_line,
+                    exit_code: b.exit_code,
+                    finished: b.finished,
+                    duration_ms: b.duration_ms,
+                    collapsed: next_state,
+                })
+                return next_state
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    pub fn get_block(self, index: i64) -> Option[CommandBlockMeta] {
+        return self.blocks.get(index)
+    }
+}
