@@ -1,6 +1,7 @@
 #include "kova/dev/cdp_dom_ax.hpp"
 #include "kova/dev/cdp_reload_baseline.hpp"
 #include "kova/dev/cdp_router.hpp"
+#include "kova/dev/cdp_screencast.hpp"
 #include "kova/dev/cdp_native_capture.hpp"
 #include "kova/dev/cdp_targeted_input.hpp"
 #include "kova/dev/macos_dev_host.hpp"
@@ -357,6 +358,8 @@ int main(int argc, char** argv) {
     kova::dev::install_cdp_targeted_input_handlers(router, input_mgr);
     kova::dev::CdpNativeCaptureManager capture_mgr(session);
     kova::dev::install_cdp_native_capture_handlers(router, capture_mgr);
+    kova::dev::CdpScreencastManager screencast_mgr(session, router, capture_mgr);
+    kova::dev::install_cdp_screencast_handlers(router, screencast_mgr);
 
     const std::string manifest = session.active_process()->manifest_json();
     if (!config.manifest_path.empty()) {
@@ -431,6 +434,7 @@ int main(int argc, char** argv) {
                         break;
                     }
                 }
+                deliver_ws_events(screencast_mgr.pump_all_active_streams());
             } else if (frame.opcode == 0x0u && conns[idx].in_frag) { // Continuation
                 conns[idx].frag_buf.append(frame.payload);
                 if (frame.fin) {

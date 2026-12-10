@@ -417,6 +417,14 @@ def main() -> int:
             cap_rec = ws_a_gen2.call("KovaDev.getLastCaptureReceipt", {}, session_id=sid_gen2)["result"]
             assert cap_rec["application_run_id"] == "run_wire_alpha_02"
             assert len(cap_rec["content_sha256"]) == 64
+            ws_a_gen2.events.clear()
+            ws_a_gen2.call("Page.startScreencast", {"format": "png", "maxUnackedFrames": 1}, session_id=sid_gen2)
+            ws_a_gen2.drain_events(0.1)
+            sc_frames = [e for e in ws_a_gen2.events if e.get("method") == "Page.screencastFrame"]
+            assert len(sc_frames) == 1
+            fseq_init = sc_frames[0]["params"]["sessionId"]
+            ws_a_gen2.call("Page.screencastFrameAck", {"sessionId": fseq_init}, session_id=sid_gen2)
+            ws_a_gen2.call("Page.stopScreencast", {}, session_id=sid_gen2)
 
             for c in clients:
                 try:
