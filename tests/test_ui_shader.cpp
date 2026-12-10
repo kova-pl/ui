@@ -274,15 +274,17 @@ fn card() -> UiNode {
 
     const auto malformed = prefix + layout + "fn shade(uv: vec2f) -> f32 { return 0.0; }" + suffix;
     write_file(source, malformed);
-    const auto line = malformed.rfind('\n', malformed.find("-> f32"));
-    const auto column = malformed.find("-> f32") + 3 - line;
+    const auto error_offset = malformed.find("-> f32") + 3;
+    const auto line_start = malformed.rfind('\n', error_offset) + 1;
+    const auto line = std::count(malformed.begin(), malformed.begin() + line_start, '\n') + 1;
+    const auto column = error_offset - line_start + 1;
     const auto result = run_process(tool, {"check", source.string(), "--format=json"});
     require(result.status == 1, result.out + result.err);
     const auto report = kova::sema::JsonReader(result.out).read();
     const auto& errors = report.at("diagnostics").items();
     require(errors.size() == 1 && errors.front().at("file").text() == "shader.kova" &&
             errors.front().at("code").text() == "E_UI_WGSL_INVALID" &&
-            errors.front().at("line").number<uint32_t>() == 3 &&
+            errors.front().at("line").number<size_t>() == static_cast<size_t>(line) &&
             errors.front().at("col").number<size_t>() == column, result.out);
     for (const auto& target : {Arguments{}, Arguments{"--target=web"}}) {
         Arguments build{"build", source.string()};

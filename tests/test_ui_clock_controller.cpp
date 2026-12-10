@@ -144,7 +144,9 @@ fn test_system_clock() {
     assert_eq(clock.now_ms(), 1012 as u64)
 }
 
-@pure @no_alloc @no_suspend
+@pure
+@no_alloc
+@no_suspend
 fn validate_value(value: i64, change: ChangeMeta) -> Result[void, String] {
     if value < 0 {
         return Err("value must be nonnegative")
@@ -186,7 +188,7 @@ fn apply_after_suspension(
             started.complete()
             // The other task can signal resume only after this task yields
             // the sole worker in wait().
-            resume.wait() catch |_| { assert_msg(false, "resume failed") }
+            resume.wait() catch { assert_msg(false, "resume failed") }
             let scoped = ChangeMeta.from_current(change.reason, change.committed)
             expect_source(scoped.source, change.source)
             with (UI_CHANGE_SOURCE: ChangeSource.Programmatic) {
@@ -199,14 +201,14 @@ fn apply_after_suspension(
                 }
             }
         }
-    }) catch |_| { assert_msg(false, "could not spawn action") }
+    }) catch { assert_msg(false, "could not spawn action") }
     tasks.spawn(move || {
-        started.wait() catch |_| { assert_msg(false, "action did not start") }
+        started.wait() catch { assert_msg(false, "action did not start") }
         if unmount_before_resume {
             controller.unmount()
         }
         resume.complete()
-    }) catch |_| { assert_msg(false, "could not spawn resumer") }
+    }) catch { assert_msg(false, "could not spawn resumer") }
     assert(tasks.join(0))
 }
 
@@ -329,16 +331,11 @@ int main(int argc, char** argv) {
     using kova::ui_tool::ScratchDirectory;
     using kova::ui_tool::write_file;
 
-    if (argc < 2 || argc > 3) return 1;
+    if (argc != 3) return 1;
     const fs::path source_root = argv[1];
     if (!validate_source_contracts(source_root)) return 1;
 
-    const fs::path compiler = argc == 3 ? argv[2] : fs::path{};
-    if (compiler.empty() || compiler.string().ends_with("-NOTFOUND")) {
-        std::cout << "Kova source contract checks passed; set KOVA_UI_KOVA_BIN "
-                     "to run the clock/controller behavior checks.\n";
-        return 0;
-    }
+    const fs::path compiler = argv[2];
     if (!fs::is_regular_file(compiler)) {
         std::cerr << "The configured Kova compiler does not exist: " << compiler << '\n';
         return 1;

@@ -1,5 +1,6 @@
 #include "ui_lint.hpp"
 
+#include "analysis_schema.hpp"
 #include "ui_fmt.hpp"
 #include "kova/obs/agent_stream.hpp"
 #include "kova/sema/json.hpp"
@@ -1217,7 +1218,7 @@ void load_effects(const KovaClient& client, const fs::path& file, const fs::path
     try {
         const auto bytes = read_file(analysis);
         const auto document = sema::JsonReader(bytes).read();
-        if (document.at("schema").text() != "kova.analysis.v1") return;
+        if (!is_analysis_v1(document.at("schema").text())) return;
         for (const auto& fn : document.at("functions").items()) {
             if (fn.at("effects").at("may_suspend").flag()) ui.suspending.insert(fn.at("name").text());
             for (const auto& call : fn.at("calls").items()) {

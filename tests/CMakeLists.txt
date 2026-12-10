@@ -121,12 +121,6 @@ endif()
 kova_ui_test(kova_ui_agent_bridge_tests test_ui_agent_bridge.cpp kova_ui kova_ui_compiler_client Threads::Threads)
 kova_ui_test(kova_ui_agent_cohabitation_tests test_agent_cohabitation.cpp kova_ui)
 set_tests_properties(kova_ui_agent_bridge_tests kova_ui_agent_cohabitation_tests PROPERTIES TIMEOUT 30)
-add_executable(kova_ui_clock_controller_tests test_ui_clock_controller.cpp)
-target_link_libraries(kova_ui_clock_controller_tests PRIVATE kova_ui_compiler_client)
-add_test(NAME kova_ui_clock_controller_tests COMMAND kova_ui_clock_controller_tests
-    "${PROJECT_SOURCE_DIR}" "${KOVA_UI_KOVA_BIN}")
-set_tests_properties(kova_ui_clock_controller_tests PROPERTIES
-    TIMEOUT 60 ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 kova_ui_test(kova_ui_gpu_view_tests test_ui_gpu_view.cpp kova_ui_host_win32 Threads::Threads)
 if(KOVA_UI_BUILD_WORKBENCH)
 kova_ui_test(kova_ui_workbench_tests test_ui_workbench.cpp kova_ui_workbench)
@@ -217,6 +211,13 @@ add_executable(kova_stage1_state_snap_migration test_stage1_state_snap_migration
 target_link_libraries(kova_stage1_state_snap_migration PRIVATE kova_dev kova_ui_runtime)
 
 if(KOVA_UI_KOVA_BIN)
+    add_executable(kova_ui_clock_controller_tests test_ui_clock_controller.cpp)
+    target_link_libraries(kova_ui_clock_controller_tests PRIVATE kova_ui_compiler_client)
+    add_test(NAME kova_ui_clock_controller_tests COMMAND kova_ui_clock_controller_tests
+        "${PROJECT_SOURCE_DIR}" "${KOVA_UI_KOVA_BIN}")
+    set_tests_properties(kova_ui_clock_controller_tests PROPERTIES
+        TIMEOUT 60 ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
     set(canvas_link_args "--link-lib=$<TARGET_LINKER_FILE:kova_canvas>")
     if(APPLE)
         list(APPEND canvas_link_args "--link-lib=-Wl,-rpath,$<TARGET_FILE_DIR:kova_canvas>")
@@ -246,7 +247,7 @@ if(KOVA_UI_KOVA_BIN)
     set_tests_properties(test_kova_ui_cli PROPERTIES TIMEOUT 120)
     add_test(NAME kova_ui_fmt_lint_tests COMMAND kova_ui_fmt_lint_tests
         "${KOVA_UI_KOVA_BIN}" "$<TARGET_FILE:kova-ui>")
-set_tests_properties(kova_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+    set_tests_properties(kova_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     add_test(NAME kova_stage1_ui_views COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_ui_views.py"
         "${KOVA_UI_KOVA_BIN}" "$<TARGET_FILE:kova_view_wire_tests>"

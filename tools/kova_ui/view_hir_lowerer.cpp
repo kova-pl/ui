@@ -2,6 +2,7 @@
 #include "view_hir_lowerer.hpp"
 #include "kova/view_backend/grid_style.hpp"
 
+#include "analysis_schema.hpp"
 #include "state_snap.hpp"
 #include "ui_check.hpp"
 #include "kova/view_backend/wgsl.hpp"
@@ -1136,7 +1137,7 @@ LowerResult invalid_analysis(std::string message, std::string file = {}) {
 LowerResult lower_analysis_json(std::string_view analysis_json, const LowerOptions& opts) {
     try {
         auto doc = sema::JsonReader(analysis_json).read();
-        if (doc.at("schema").text() != "kova.analysis.v1")
+        if (!is_analysis_v1(doc.at("schema").text()))
             return invalid_analysis("expected kova.analysis.v1");
         const auto width = doc.at("pointer_bytes").number<uint32_t>();
         if (width != 4 && width != 8) return invalid_analysis("invalid analysis pointer width");
