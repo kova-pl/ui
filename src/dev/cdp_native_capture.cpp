@@ -9,6 +9,45 @@
 
 namespace kova::dev {
 
+std::string_view to_string(CaptureEvidenceKind kind) noexcept {
+    switch (kind) {
+    case CaptureEvidenceKind::SimSemanticOnly: return "sim_semantic_only";
+    case CaptureEvidenceKind::SoftwareReference: return "software_reference";
+    case CaptureEvidenceKind::GpuOffscreen: return "gpu_offscreen";
+    case CaptureEvidenceKind::RealNativeWindow: return "real_native_window";
+    }
+    return "software_reference";
+}
+
+CapturePixelToleranceReport evaluate_capture_pixel_tolerance(
+    const std::vector<uint8_t>& baseline_rgba,
+    const std::vector<uint8_t>& candidate_rgba,
+    uint32_t max_allowed_channel_diff,
+    double max_allowed_rmse) {
+    CapturePixelToleranceReport rep;
+    if (baseline_rgba.empty() || baseline_rgba.size() != candidate_rgba.size()) {
+        rep.ok = false;
+        rep.detail = "empty_or_mismatched_rgba_buffer_length";
+        return rep;
+    }
+    uint32_t max_diff = 0;
+    double sq_sum = 0.0;
+    for (size_t i = 0; i < baseline_rgba.size(); ++i) {
+        const uint32_t a = baseline_rgba[i];
+        const uint32_t b = candidate_rgba[i];
+        const uint32_t d = (a >= b) ? (a - b) : (b - a);
+        if (d > max_diff) max_diff = d;
+        sq_sum += static_cast<double>(d) * static_cast<double>(d);
+    }
+    rep.ok = true;
+    rep.max_channel_diff = max_diff;
+    rep.rmse = std::sqrt(sq_sum / static_cast<double>(baseline_rgba.size()));
+    rep.within_tolerance =
+        (rep.max_channel_diff <= max_allowed_channel_diff) && (rep.rmse <= max_allowed_rmse);
+    rep.detail = rep.within_tolerance ? "within_declared_tolerance" : "exceeded_declared_tolerance";
+    return rep;
+}
+
 namespace {
 
 constexpr int kCdpErrInvalidRequest = -32600;
@@ -49,6 +88,15 @@ std::string json_quote(std::string_view s) {
     out.reserve(s.size() + 2);
     append_json_escaped(out, s);
     return out;
+}
+
+std::string format_num(double v) {
+    if (std::fabs(v - std::round(v)) < 1e-6) {
+        return std::to_string(static_cast<long long>(std::llround(v)));
+    }
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%.4f", v);
+    return std::string(buf);
 }
 
 std::string base64_encode_bytes(const uint8_t* data, size_t len) {
@@ -190,7 +238,6 @@ std::vector<uint8_t> encode_rgba_png(const uint8_t* rgba, uint32_t width, uint32
         raw.insert(raw.end(), row, row + row_bytes);
     }
 
-    // Zlib stream (CMF=0x78, FLG=0x01) wrapping stored DEFLATE blocks (<= 32768 bytes each) + Adler-32.
     std::vector<uint8_t> zstream;
     zstream.reserve(raw.size() + (raw.size() / 32768u + 2u) * 5u + 6u);
     zstream.push_back(0x78u);
@@ -263,8 +310,6 @@ void fill_rect_rgba(std::vector<uint8_t>& buf,
     }
 }
 
-// Deterministic 4x6 glyph micro-stamp so text mutations (button clicks, input text, list rows)
-// produce unambiguous, verifiable pixel changes inside the control's exact bounding box!
 void stamp_text_glyphs(std::vector<uint8_t>& buf,
                        int img_w,
                        int img_h,
@@ -285,7 +330,6 @@ void stamp_text_glyphs(std::vector<uint8_t>& buf,
     for (unsigned char ch : text) {
         if (pen_x + cell_w > box_x1) break;
         if (ch != ' ') {
-            // 16-bit deterministic glyph pattern per ASCII byte
             const uint32_t bits = (static_cast<uint32_t>(ch) * 2654435761u) | 0x8001u;
             for (int gy = 0; gy < 4; ++gy) {
                 for (int gx = 0; gx < 4; ++gx) {
@@ -303,6 +347,43 @@ void stamp_text_glyphs(std::vector<uint8_t>& buf,
     }
 }
 
+void blit_drawn_surface_rgba(std::vector<uint8_t>& dst,
+                             uint32_t dst_w,
+                             uint32_t dst_h,
+                             double clip_x0,
+                             double clip_y0,
+                             double eff_scale,
+                             const HeadlessCaptureConfig& hcfg) {
+    if (!hcfg.has_drawn_surface || hcfg.drawn_width == 0 || hcfg.drawn_height == 0) return;
+    const size_t expected =
+        static_cast<size_t>(hcfg.drawn_width) * static_cast<size_t>(hcfg.drawn_height) * 4u;
+    if (hcfg.drawn_rgba.size() < expected) return;
+
+    for (uint32_t sy = 0; sy < hcfg.drawn_height; ++sy) {
+        const double ly0 = static_cast<double>(hcfg.drawn_y + sy);
+        const double ly1 = ly0 + 1.0;
+        const int py0 = std::clamp(static_cast<int>(std::floor((ly0 - clip_y0) * eff_scale)),
+                                   0, static_cast<int>(dst_h));
+        const int py1 = std::clamp(static_cast<int>(std::ceil((ly1 - clip_y0) * eff_scale)),
+                                   0, static_cast<int>(dst_h));
+        if (py1 <= py0) continue;
+        for (uint32_t sx = 0; sx < hcfg.drawn_width; ++sx) {
+            const double lx0 = static_cast<double>(hcfg.drawn_x + sx);
+            const double lx1 = lx0 + 1.0;
+            const int px0 = std::clamp(static_cast<int>(std::floor((lx0 - clip_x0) * eff_scale)),
+                                       0, static_cast<int>(dst_w));
+            const int px1 = std::clamp(static_cast<int>(std::ceil((lx1 - clip_x0) * eff_scale)),
+                                       0, static_cast<int>(dst_w));
+            if (px1 <= px0) continue;
+            const size_t sidx = (static_cast<size_t>(sy) * hcfg.drawn_width + sx) * 4u;
+            const RgbaColor c{hcfg.drawn_rgba[sidx + 0], hcfg.drawn_rgba[sidx + 1],
+                              hcfg.drawn_rgba[sidx + 2], hcfg.drawn_rgba[sidx + 3]};
+            fill_rect_rgba(dst, static_cast<int>(dst_w), static_cast<int>(dst_h),
+                           px0, py0, px1, py1, c);
+        }
+    }
+}
+
 void rasterize_scene_rgba(const std::vector<DevSceneNodeSnapshot>& nodes,
                           const MinimalDevAppSnapshot& snap,
                           double clip_x0,
@@ -310,6 +391,7 @@ void rasterize_scene_rgba(const std::vector<DevSceneNodeSnapshot>& nodes,
                           double eff_scale,
                           uint32_t out_w,
                           uint32_t out_h,
+                          const HeadlessCaptureConfig& hcfg,
                           std::vector<uint8_t>& out_rgba) {
     out_rgba.assign(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4u, 0u);
     const int iw = static_cast<int>(out_w);
@@ -371,6 +453,14 @@ void rasterize_scene_rgba(const std::vector<DevSceneNodeSnapshot>& nodes,
                     const int px1 = static_cast<int>(std::ceil((vx1 - clip_x0) * eff_scale));
                     const int py1 = static_cast<int>(std::ceil((vy1 - clip_y0) * eff_scale));
 
+                    // Hybrid offscreen honesty (KOV-970): if host does not composite native peer islands,
+                    // leave the native peer hole unrendered rather than faking a native widget picture!
+                    if (!hcfg.host_composites_native_islands && !target.native_peer_id.empty()) {
+                        fill_rect_rgba(out_rgba, iw, ih, px0, py0, px1, py1,
+                                       RgbaColor{226, 232, 240, 255});
+                        break;
+                    }
+
                     if (target.role == "button") {
                         const RgbaColor bg = target.enabled ? RgbaColor{37, 99, 235, 255}
                                                             : RgbaColor{148, 163, 184, 255};
@@ -414,6 +504,7 @@ void rasterize_scene_rgba(const std::vector<DevSceneNodeSnapshot>& nodes,
     };
 
     paint_pass(false);
+    blit_drawn_surface_rgba(out_rgba, out_w, out_h, clip_x0, clip_y0, eff_scale, hcfg);
     paint_pass(true);
 }
 
@@ -423,6 +514,13 @@ std::string format_capture_receipt_json(const NativeCaptureFrame& f) {
     out += ",\"cdp_error_code\":" + std::to_string(f.cdp_error_code);
     out += ",\"error_code\":" + json_quote(f.error_code);
     out += ",\"diagnostic\":" + json_quote(f.diagnostic);
+    out += ",\"capture_kind\":" + json_quote(to_string(f.capture_kind));
+    out += ",\"software_fallback_used\":" + std::string(f.software_fallback_used ? "true" : "false");
+    out += ",\"ui_clock_ms\":" + std::to_string(f.ui_clock_ms);
+    out += ",\"build_epoch\":" + std::to_string(f.build_epoch);
+    out += ",\"gpu_device_generation\":" + std::to_string(f.gpu_device_generation);
+    out += ",\"gpu_device_lost_recovered\":" +
+           std::string(f.gpu_device_lost_recovered ? "true" : "false");
     out += ",\"worktree_id\":" + json_quote(f.worktree_id);
     out += ",\"application_run_id\":" + json_quote(f.application_run_id);
     out += ",\"source_revision\":" + json_quote(f.source_revision);
@@ -441,6 +539,29 @@ std::string format_capture_receipt_json(const NativeCaptureFrame& f) {
     out += ",\"content_sha256\":" + json_quote(f.png_sha256);
     out += ",\"rgba_sha256\":" + json_quote(f.rgba_sha256);
     out += ",\"coherence_mode\":\"atomic\"";
+    out += ",\"unrendered_native_islands\":[";
+    for (size_t i = 0; i < f.unrendered_native_islands.size(); ++i) {
+        if (i > 0) out += ",";
+        const auto& h = f.unrendered_native_islands[i];
+        out += "{\"backend_node_id\":" + std::to_string(h.backend_node_id) +
+               ",\"native_peer_id\":" + json_quote(h.native_peer_id) +
+               ",\"x\":" + format_num(h.x) +
+               ",\"y\":" + format_num(h.y) +
+               ",\"width\":" + format_num(h.width) +
+               ",\"height\":" + format_num(h.height) + "}";
+    }
+    out += "]";
+    out += ",\"occlusion_regions\":[";
+    for (size_t i = 0; i < f.occlusion_regions.size(); ++i) {
+        if (i > 0) out += ",";
+        const auto& oc = f.occlusion_regions[i];
+        out += "{\"x\":" + format_num(oc.x) +
+               ",\"y\":" + format_num(oc.y) +
+               ",\"width\":" + format_num(oc.width) +
+               ",\"height\":" + format_num(oc.height) +
+               ",\"reason\":" + json_quote(oc.reason) + "}";
+    }
+    out += "]";
     out += ",\"missing_system_effects\":[\"system_window_shadow\",\"ime_candidate_window\",\"os_menu_bar\"]";
     out += "}";
     return out;
@@ -454,6 +575,75 @@ void CdpNativeCaptureManager::set_fault_injection(bool fail_backend, bool stale_
     std::lock_guard<std::mutex> lock(mutex_);
     inject_backend_failure_ = fail_backend;
     inject_stale_texture_reuse_ = stale_texture_reuse;
+}
+
+void CdpNativeCaptureManager::configure_headless_capture(const HeadlessCaptureConfig& cfg) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto prev_drawn = headless_cfg_.has_drawn_surface;
+    auto prev_rgba = std::move(headless_cfg_.drawn_rgba);
+    const uint32_t px = headless_cfg_.drawn_x;
+    const uint32_t py = headless_cfg_.drawn_y;
+    const uint32_t pw = headless_cfg_.drawn_width;
+    const uint32_t ph = headless_cfg_.drawn_height;
+    headless_cfg_ = cfg;
+    if (!cfg.has_drawn_surface && prev_drawn) {
+        headless_cfg_.has_drawn_surface = true;
+        headless_cfg_.drawn_x = px;
+        headless_cfg_.drawn_y = py;
+        headless_cfg_.drawn_width = pw;
+        headless_cfg_.drawn_height = ph;
+        headless_cfg_.drawn_rgba = std::move(prev_rgba);
+    }
+}
+
+HeadlessCaptureConfig CdpNativeCaptureManager::headless_capture_config() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return headless_cfg_;
+}
+
+bool CdpNativeCaptureManager::advance_ui_clock_to(uint64_t target_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (target_ms < headless_cfg_.ui_clock_ms) {
+        return false;
+    }
+    headless_cfg_.ui_clock_ms = target_ms;
+    ++headless_cfg_.ui_clock_step_seq;
+    return true;
+}
+
+void CdpNativeCaptureManager::attach_drawn_surface_readback(uint32_t x,
+                                                            uint32_t y,
+                                                            uint32_t width,
+                                                            uint32_t height,
+                                                            std::vector<uint8_t> rgba) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    headless_cfg_.has_drawn_surface = (width > 0 && height > 0 && rgba.size() >= static_cast<size_t>(width) * height * 4u);
+    headless_cfg_.drawn_x = x;
+    headless_cfg_.drawn_y = y;
+    headless_cfg_.drawn_width = width;
+    headless_cfg_.drawn_height = height;
+    headless_cfg_.drawn_rgba = std::move(rgba);
+}
+
+void CdpNativeCaptureManager::set_hybrid_host_evidence(
+    std::vector<NativeIslandHoleSpec> native_islands,
+    std::vector<OcclusionRegionSpec> occlusions,
+    bool host_composites_native_islands) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    explicit_native_islands_ = std::move(native_islands);
+    explicit_occlusions_ = std::move(occlusions);
+    headless_cfg_.host_composites_native_islands = host_composites_native_islands;
+}
+
+void CdpNativeCaptureManager::inject_gpu_device_loss(bool auto_recover) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    gpu_device_lost_ = true;
+    auto_recover_device_loss_ = auto_recover;
+}
+
+uint64_t CdpNativeCaptureManager::gpu_device_generation() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return gpu_device_generation_;
 }
 
 NativeCaptureFrame CdpNativeCaptureManager::last_receipt() const {
@@ -475,16 +665,55 @@ NativeCaptureFrame CdpNativeCaptureManager::capture_target_frame(
     out.target_id = std::string(target_id);
     out.cdp_session_id = std::string(cdp_session_id);
     out.code_epoch = proc.code_epoch();
+    out.build_epoch = proc.code_epoch();
     out.state_revision = proc.state_revision();
+    out.ui_clock_ms = headless_cfg_.ui_clock_ms;
+    out.gpu_device_generation = gpu_device_generation_;
 
-    // Hard policy: never synthesize fake placeholder screenshots on headless_cdp_harness or backend failure!
-    if (proc.capabilities().backend == "headless_cdp_harness" || inject_backend_failure_) {
+    // Hard policy (KOV-610 / KOV-946): SimSemanticOnly (headless_cdp_harness) has no pixel surface!
+    if (proc.capabilities().backend == "headless_cdp_harness") {
+        out.capture_kind = CaptureEvidenceKind::SimSemanticOnly;
         out.ok = false;
         out.cdp_error_code = kCdpErrCaptureBackendFailed;
         out.error_code = "CAPTURE_BACKEND_FAILED";
-        out.diagnostic = inject_backend_failure_
-                             ? "native capture backend readback failed (no silent placeholder)"
-                             : "headless_cdp_harness has no mounted native surface for screenshot";
+        out.diagnostic = "headless_cdp_harness is sim_semantic_only and has no mounted pixel surface";
+        last_receipt_ = out;
+        return out;
+    }
+
+    if (inject_backend_failure_) {
+        out.ok = false;
+        out.cdp_error_code = kCdpErrCaptureBackendFailed;
+        out.error_code = "CAPTURE_BACKEND_FAILED";
+        out.diagnostic = "native capture backend readback failed (no silent placeholder)";
+        last_receipt_ = out;
+        return out;
+    }
+
+    // Runtime GPU Device Loss handling & automatic barrier recovery (KOV-994):
+    if (gpu_device_lost_) {
+        if (!auto_recover_device_loss_) {
+            out.ok = false;
+            out.cdp_error_code = kCdpErrCaptureBackendFailed;
+            out.error_code = "GPU_DEVICE_LOST";
+            out.diagnostic = "GPU device lost during capture and auto_recover_device_loss is disabled";
+            last_receipt_ = out;
+            return out;
+        }
+        gpu_device_lost_ = false;
+        ++gpu_device_generation_;
+        out.gpu_device_generation = gpu_device_generation_;
+        out.gpu_device_lost_recovered = true;
+    }
+
+    // Headless GPU -> Software deterministic fallback & GPU-only shader fail-closed gate (KOV-954):
+    if (!headless_cfg_.gpu_available && headless_cfg_.has_unsupported_gpu_only_shader) {
+        out.capture_kind = CaptureEvidenceKind::SoftwareReference;
+        out.software_fallback_used = true;
+        out.ok = false;
+        out.cdp_error_code = kCdpErrCapabilityUnsupported;
+        out.error_code = "UNSUPPORTED_GPU_ONLY_SHADER_IN_SOFTWARE_FALLBACK";
+        out.diagnostic = "fail-closed: scene requires GPU-only custom shader on runner without GPU";
         last_receipt_ = out;
         return out;
     }
@@ -497,6 +726,85 @@ NativeCaptureFrame CdpNativeCaptureManager::capture_target_frame(
         out.diagnostic = "target window has no live mounted scene";
         last_receipt_ = out;
         return out;
+    }
+
+    // Collect unrendered native islands for hybrid/mobile snapshot honesty (KOV-970):
+    for (const auto& island : explicit_native_islands_) {
+        if (!island.composited_by_host || !headless_cfg_.host_composites_native_islands ||
+            headless_cfg_.force_offscreen_mode) {
+            NativeIslandHoleSpec hole = island;
+            hole.composited_by_host = false;
+            out.unrendered_native_islands.push_back(std::move(hole));
+        }
+    }
+    if (!headless_cfg_.host_composites_native_islands) {
+        std::unordered_map<int64_t, const DevSceneNodeSnapshot*> by_id;
+        for (const auto& n : nodes) by_id.emplace(n.backend_node_id, &n);
+        for (const auto& n : nodes) {
+            if (n.native_peer_id.empty()) continue;
+            bool already_listed = false;
+            for (const auto& ex : out.unrendered_native_islands) {
+                if (ex.backend_node_id == n.backend_node_id) {
+                    already_listed = true;
+                    break;
+                }
+            }
+            if (already_listed) continue;
+            double ox = 0.0;
+            double oy = 0.0;
+            const DevSceneNodeSnapshot* cur = &n;
+            std::vector<const DevSceneNodeSnapshot*> chain;
+            while (cur != nullptr) {
+                chain.push_back(cur);
+                if (cur->parent_backend_node_id == 0) break;
+                auto pit = by_id.find(cur->parent_backend_node_id);
+                cur = (pit != by_id.end()) ? pit->second : nullptr;
+            }
+            std::reverse(chain.begin(), chain.end());
+            for (size_t ci = 0; ci + 1 < chain.size(); ++ci) {
+                ox += chain[ci]->local_x - chain[ci]->scroll_x;
+                oy += chain[ci]->local_y - chain[ci]->scroll_y;
+            }
+            out.unrendered_native_islands.push_back(NativeIslandHoleSpec{
+                .backend_node_id = n.backend_node_id,
+                .native_peer_id = n.native_peer_id,
+                .x = ox + n.local_x,
+                .y = oy + n.local_y,
+                .width = n.width,
+                .height = n.height,
+                .composited_by_host = false,
+            });
+        }
+    }
+    out.occlusion_regions = explicit_occlusions_;
+
+    const bool window_server_ok =
+        proc.capabilities().graphics_probe.window_server_available &&
+        !headless_cfg_.force_offscreen_mode;
+    const bool has_unrendered_islands = !out.unrendered_native_islands.empty();
+
+    if (headless_cfg_.require_real_native_window && (!window_server_ok || has_unrendered_islands)) {
+        out.ok = false;
+        out.cdp_error_code = kCdpErrCapabilityUnsupported;
+        out.error_code = has_unrendered_islands
+                             ? "HONESTY_VIOLATION_UNRENDERED_NATIVE_ISLANDS"
+                             : "WINDOW_SERVER_UNAVAILABLE_FOR_REAL_NATIVE";
+        out.diagnostic = has_unrendered_islands
+                             ? "refused to label hybrid snapshot with unrendered native islands as RealNativeWindow"
+                             : "RealNativeWindow requested without active WindowServer compositor";
+        last_receipt_ = out;
+        return out;
+    }
+
+    if (window_server_ok && !has_unrendered_islands && headless_cfg_.gpu_available) {
+        out.capture_kind = CaptureEvidenceKind::RealNativeWindow;
+        out.software_fallback_used = false;
+    } else if (headless_cfg_.gpu_available) {
+        out.capture_kind = CaptureEvidenceKind::GpuOffscreen;
+        out.software_fallback_used = false;
+    } else {
+        out.capture_kind = CaptureEvidenceKind::SoftwareReference;
+        out.software_fallback_used = true;
     }
 
     const double vw = static_cast<double>(
@@ -542,7 +850,6 @@ NativeCaptureFrame CdpNativeCaptureManager::capture_target_frame(
     const std::string hist_key = proc.config().application_run_id + ":" + std::string(target_id);
     auto hit = history_.find(hist_key);
 
-    // Stale-texture guard: reject reusing an old un-rerendered texture buffer across a state/code mutation!
     if (inject_stale_texture_reuse_ && hit != history_.end() &&
         (out.state_revision > hit->second.state_revision ||
          out.code_epoch > hit->second.code_epoch)) {
@@ -555,12 +862,11 @@ NativeCaptureFrame CdpNativeCaptureManager::capture_target_frame(
     }
 
     const auto snap = proc.app_snapshot(target_id);
-    rasterize_scene_rgba(nodes, snap, cx0, cy0, cscale, enc_w, enc_h, out.rgba_bytes);
+    rasterize_scene_rgba(nodes, snap, cx0, cy0, cscale, enc_w, enc_h, headless_cfg_, out.rgba_bytes);
     out.encoded_width = enc_w;
     out.encoded_height = enc_h;
     out.rgba_sha256 = sha256_hex(out.rgba_bytes.data(), out.rgba_bytes.size());
 
-    // Compute exact pixel damage bounding box vs previous full-frame capture on this target!
     if (hit == history_.end() || hit->second.width != enc_w || hit->second.height != enc_h ||
         hit->second.last_rgba.size() != out.rgba_bytes.size()) {
         out.damage_x = 0;
@@ -596,13 +902,12 @@ NativeCaptureFrame CdpNativeCaptureManager::capture_target_frame(
         }
     }
 
-    // Monotonic frame_id invariant: advances ONLY when a new frame or pixel state renders,
-    // never bumping frame_id when nothing changed!
     uint64_t next_fid = std::max<uint64_t>(1u, proc.frame_id());
     if (hit != history_.end()) {
         if (hit->second.rgba_sha256 == out.rgba_sha256 &&
             hit->second.code_epoch == out.code_epoch &&
-            hit->second.state_revision == out.state_revision) {
+            hit->second.state_revision == out.state_revision &&
+            !out.gpu_device_lost_recovered) {
             next_fid = hit->second.published_frame_id;
         } else {
             next_fid = std::max(next_fid, hit->second.published_frame_id + 1u);
@@ -614,7 +919,11 @@ NativeCaptureFrame CdpNativeCaptureManager::capture_target_frame(
     out.png_sha256 = sha256_hex(out.png_bytes.data(), out.png_bytes.size());
     out.base64_png = base64_encode_bytes(out.png_bytes.data(), out.png_bytes.size());
     out.ok = true;
-    out.diagnostic = "captured_retained_host_surface";
+    out.diagnostic = (out.capture_kind == CaptureEvidenceKind::RealNativeWindow)
+                         ? "captured_retained_host_surface"
+                         : (out.capture_kind == CaptureEvidenceKind::GpuOffscreen
+                                ? "captured_headless_gpu_offscreen_surface"
+                                : "captured_headless_software_reference_surface");
 
     if (!clip.has_clip) {
         history_[hist_key] = TargetTextureHistory{
@@ -672,7 +981,6 @@ CdpDomainHandlerResult CdpNativeCaptureManager::handle_page_command(
         return {.handled = true, .ok = true, .result_json = std::move(res)};
     }
 
-    // Page.captureScreenshot
     if (ctx.params.at("cancelRequested").flag()) {
         return {.handled = true,
                 .ok = false,
@@ -731,6 +1039,109 @@ CdpDomainHandlerResult CdpNativeCaptureManager::handle_kovadev_command(
         set_fault_injection(ctx.params.at("failBackend").flag(),
                             ctx.params.at("staleTextureReuse").flag());
         return {.handled = true, .ok = true, .result_json = "{\"ok\":true}"};
+    }
+    if (ctx.method == "KovaDev.configureHeadlessCapture") {
+        if (ctx.session_role != "controller") {
+            return {.handled = true,
+                    .ok = false,
+                    .error_code = kCdpErrCapabilityUnsupported,
+                    .error_message = "CAPABILITY_UNSUPPORTED: controller role required"};
+        }
+        HeadlessCaptureConfig cfg = headless_capture_config();
+        if (ctx.params.at("forceOffscreenMode").is_bool()) {
+            cfg.force_offscreen_mode = ctx.params.at("forceOffscreenMode").flag();
+        }
+        if (ctx.params.at("gpuAvailable").is_bool()) {
+            cfg.gpu_available = ctx.params.at("gpuAvailable").flag();
+        }
+        if (ctx.params.at("hasUnsupportedGpuOnlyShader").is_bool()) {
+            cfg.has_unsupported_gpu_only_shader =
+                ctx.params.at("hasUnsupportedGpuOnlyShader").flag();
+        }
+        if (ctx.params.at("requireRealNativeWindow").is_bool()) {
+            cfg.require_real_native_window = ctx.params.at("requireRealNativeWindow").flag();
+        }
+        if (ctx.params.at("hostCompositesNativeIslands").is_bool()) {
+            cfg.host_composites_native_islands =
+                ctx.params.at("hostCompositesNativeIslands").flag();
+        }
+        configure_headless_capture(cfg);
+        return {.handled = true, .ok = true, .result_json = "{\"ok\":true}"};
+    }
+    if (ctx.method == "KovaDev.advanceUiClock") {
+        if (ctx.session_role != "controller") {
+            return {.handled = true,
+                    .ok = false,
+                    .error_code = kCdpErrCapabilityUnsupported,
+                    .error_message = "CAPABILITY_UNSUPPORTED: controller role required"};
+        }
+        const int64_t target_ms = ctx.params.at("targetMs").number<int64_t>().value_or(-1);
+        if (target_ms < 0 || !advance_ui_clock_to(static_cast<uint64_t>(target_ms))) {
+            return {.handled = true,
+                    .ok = false,
+                    .error_code = kCdpErrInvalidRequest,
+                    .error_message = "INVALID_REQUEST: monotonic non-negative targetMs required"};
+        }
+        const auto cur = headless_capture_config();
+        return {.handled = true,
+                .ok = true,
+                .result_json = "{\"ok\":true,\"ui_clock_ms\":" + std::to_string(cur.ui_clock_ms) +
+                               ",\"step_seq\":" + std::to_string(cur.ui_clock_step_seq) + "}"};
+    }
+    if (ctx.method == "KovaDev.setHybridHostEvidence") {
+        if (ctx.session_role != "controller") {
+            return {.handled = true,
+                    .ok = false,
+                    .error_code = kCdpErrCapabilityUnsupported,
+                    .error_message = "CAPABILITY_UNSUPPORTED: controller role required"};
+        }
+        const bool host_comp =
+            !ctx.params.at("hostCompositesNativeIslands").is_bool() ||
+            ctx.params.at("hostCompositesNativeIslands").flag();
+        std::vector<NativeIslandHoleSpec> islands;
+        if (ctx.params.at("nativeIslands").is_array()) {
+            for (const auto item : ctx.params.at("nativeIslands").items()) {
+                islands.push_back(NativeIslandHoleSpec{
+                    .backend_node_id = item.at("backendNodeId").number<int64_t>().value_or(0),
+                    .native_peer_id = item.at("nativePeerId").text("native_peer"),
+                    .x = item.at("x").number<double>().value_or(0.0),
+                    .y = item.at("y").number<double>().value_or(0.0),
+                    .width = item.at("width").number<double>().value_or(0.0),
+                    .height = item.at("height").number<double>().value_or(0.0),
+                    .composited_by_host =
+                        !item.at("compositedByHost").is_bool() || item.at("compositedByHost").flag(),
+                });
+            }
+        }
+        std::vector<OcclusionRegionSpec> occlusions;
+        if (ctx.params.at("occlusionRegions").is_array()) {
+            for (const auto item : ctx.params.at("occlusionRegions").items()) {
+                occlusions.push_back(OcclusionRegionSpec{
+                    .x = item.at("x").number<double>().value_or(0.0),
+                    .y = item.at("y").number<double>().value_or(0.0),
+                    .width = item.at("width").number<double>().value_or(0.0),
+                    .height = item.at("height").number<double>().value_or(0.0),
+                    .reason = item.at("reason").text("system_overlay"),
+                });
+            }
+        }
+        set_hybrid_host_evidence(std::move(islands), std::move(occlusions), host_comp);
+        return {.handled = true, .ok = true, .result_json = "{\"ok\":true}"};
+    }
+    if (ctx.method == "KovaDev.injectGpuDeviceLoss") {
+        if (ctx.session_role != "controller") {
+            return {.handled = true,
+                    .ok = false,
+                    .error_code = kCdpErrCapabilityUnsupported,
+                    .error_message = "CAPABILITY_UNSUPPORTED: controller role required"};
+        }
+        const bool auto_rec =
+            !ctx.params.at("autoRecover").is_bool() || ctx.params.at("autoRecover").flag();
+        inject_gpu_device_loss(auto_rec);
+        return {.handled = true,
+                .ok = true,
+                .result_json = "{\"ok\":true,\"gpu_device_generation\":" +
+                               std::to_string(gpu_device_generation()) + "}"};
     }
     return {.handled = false};
 }

@@ -1,0 +1,198 @@
+//! Headless surface pixel provenance, controllable UiClock, and hybrid host snapshot honesty (KOV-946, KOV-970).
+//! Enforces strict 4-tier capture evidence (`SimSemanticOnly`, `SoftwareReference`, `GpuOffscreen`,
+//! `RealNativeWindow`) and forbids labeling offscreen captures with unrendered native islands as
+//! full `RealNativeWindow` captures.
+
+package x.infra.headless.capture_provenance
+
+import std.collections.{Vec}
+import x.infra.render.{RectF}
+
+pub enum CaptureKind {
+    SimSemanticOnly,
+    SoftwareReference,
+    GpuOffscreen,
+    RealNativeWindow,
+}
+
+pub enum CaptureHonestyError {
+    BackwardClockStep,
+    SemanticOnlyHasNoPixels,
+    GpuUnavailableForGpuOffscreen,
+    WindowServerUnavailableForRealNative,
+    UnrenderedNativeIslandsForbidRealNative,
+}
+
+pub struct ControllableUiClock {
+    pub now_ms: u64 = 0,
+    pub step_seq: u64 = 0,
+}
+
+impl ControllableUiClock {
+    pub fn advance_to(mut self, target_ms: u64) -> Result[u64, CaptureHonestyError] {
+        if target_ms < self.now_ms {
+            return Err(CaptureHonestyError.BackwardClockStep)
+        }
+        self.now_ms = target_ms
+        self.step_seq = self.step_seq + 1
+        return Ok(self.now_ms)
+    }
+
+    pub fn step_by(mut self, delta_ms: u64) -> u64 {
+        self.now_ms = self.now_ms + delta_ms
+        self.step_seq = self.step_seq + 1
+        return self.now_ms
+    }
+}
+
+pub struct NativeIslandHole {
+    pub node_id: u64,
+    pub native_class_tag: u32,
+    pub bounds: RectF,
+    pub composited_by_host: bool,
+}
+
+pub struct OcclusionRegion {
+    pub bounds: RectF,
+    pub reason_tag: u32,
+}
+
+pub struct HeadlessFrameReceipt {
+    pub capture_kind: CaptureKind,
+    pub build_epoch: u64,
+    pub state_revision: u64,
+    pub frame_seq: u64,
+    pub ui_clock_ms: u64,
+    pub unrendered_island_count: u32,
+    pub occlusion_count: u32,
+}
+
+pub fn count_unrendered_native_islands(islands: Vec[NativeIslandHole]) -> u32 {
+    let mut unrendered: u32 = 0
+    let mut i: i64 = 0
+    while i < islands.len() {
+        let hole = islands.get(i) ?? { break }
+        if !hole.composited_by_host {
+            unrendered = unrendered + 1
+        }
+        i = i + 1
+    }
+    return unrendered
+}
+
+pub fn verify_capture_evidence_kind(
+    requested: CaptureKind,
+    require_pixel_export: bool,
+    gpu_available: bool,
+    window_server_composited: bool,
+    islands: Vec[NativeIslandHole],
+) -> Result[CaptureKind, CaptureHonestyError] {
+    let unrendered = count_unrendered_native_islands(islands)
+    if requested == CaptureKind.SimSemanticOnly {
+        if require_pixel_export {
+            return Err(CaptureHonestyError.SemanticOnlyHasNoPixels)
+        }
+        return Ok(CaptureKind.SimSemanticOnly)
+    }
+    if requested == CaptureKind.RealNativeWindow {
+        if !window_server_composited {
+            return Err(CaptureHonestyError.WindowServerUnavailableForRealNative)
+        }
+        if unrendered > 0 {
+            return Err(CaptureHonestyError.UnrenderedNativeIslandsForbidRealNative)
+        }
+        return Ok(CaptureKind.RealNativeWindow)
+    }
+    if requested == CaptureKind.GpuOffscreen {
+        if !gpu_available {
+            return Err(CaptureHonestyError.GpuUnavailableForGpuOffscreen)
+        }
+        return Ok(CaptureKind.GpuOffscreen)
+    }
+    return Ok(CaptureKind.SoftwareReference)
+}
+
+pub fn build_honest_hybrid_receipt(
+    gpu_available: bool,
+    window_server_composited: bool,
+    build_epoch: u64,
+    state_revision: u64,
+    frame_seq: u64,
+    clock: ControllableUiClock,
+    islands: Vec[NativeIslandHole],
+    occlusions: Vec[OcclusionRegion],
+) -> HeadlessFrameReceipt {
+    let unrendered = count_unrendered_native_islands(islands)
+    let resolved_kind: CaptureKind = if window_server_composited && unrendered == 0 {
+        CaptureKind.RealNativeWindow
+    } else if gpu_available {
+        CaptureKind.GpuOffscreen
+    } else {
+        CaptureKind.SoftwareReference
+    }
+    return HeadlessFrameReceipt {
+        capture_kind: resolved_kind,
+        build_epoch: build_epoch,
+        state_revision: state_revision,
+        frame_seq: frame_seq,
+        ui_clock_ms: clock.now_ms,
+        unrendered_island_count: unrendered,
+        occlusion_count: occlusions.len() as u32,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn verify_capture_hit_ax_alignment(
+    logical_hit_bounds: RectF,
+    logical_ax_bounds: RectF,
+    captured_pixel_bounds: RectF,
+    dpi_scale: f32,
+    epsilon_px: f32,
+) -> bool {
+    if dpi_scale <= 0.0 {
+        return false
+    }
+    let dx_ax: f32 = if logical_hit_bounds.x >= logical_ax_bounds.x {
+        logical_hit_bounds.x - logical_ax_bounds.x
+    } else {
+        logical_ax_bounds.x - logical_hit_bounds.x
+    }
+    let dy_ax: f32 = if logical_hit_bounds.y >= logical_ax_bounds.y {
+        logical_hit_bounds.y - logical_ax_bounds.y
+    } else {
+        logical_ax_bounds.y - logical_hit_bounds.y
+    }
+    if dx_ax > epsilon_px || dy_ax > epsilon_px {
+        return false
+    }
+    let exp_px_x: f32 = logical_hit_bounds.x * dpi_scale
+    let exp_px_y: f32 = logical_hit_bounds.y * dpi_scale
+    let exp_px_w: f32 = logical_hit_bounds.w * dpi_scale
+    let exp_px_h: f32 = logical_hit_bounds.h * dpi_scale
+    let err_x: f32 = if captured_pixel_bounds.x >= exp_px_x {
+        captured_pixel_bounds.x - exp_px_x
+    } else {
+        exp_px_x - captured_pixel_bounds.x
+    }
+    let err_y: f32 = if captured_pixel_bounds.y >= exp_px_y {
+        captured_pixel_bounds.y - exp_px_y
+    } else {
+        exp_px_y - captured_pixel_bounds.y
+    }
+    let err_w: f32 = if captured_pixel_bounds.w >= exp_px_w {
+        captured_pixel_bounds.w - exp_px_w
+    } else {
+        exp_px_w - captured_pixel_bounds.w
+    }
+    let err_h: f32 = if captured_pixel_bounds.h >= exp_px_h {
+        captured_pixel_bounds.h - exp_px_h
+    } else {
+        exp_px_h - captured_pixel_bounds.h
+    }
+    return err_x <= epsilon_px &&
+        err_y <= epsilon_px &&
+        err_w <= epsilon_px &&
+        err_h <= epsilon_px
+}
