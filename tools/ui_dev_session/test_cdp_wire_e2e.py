@@ -32,6 +32,7 @@ from typing import Any
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "ui_dev_session"))
 import launcher  # noqa: E402
+from pinned_agent_client import PinnedAgentCdpClient, verify_upgrade_compatibility  # noqa: E402
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -425,6 +426,17 @@ def main() -> int:
             fseq_init = sc_frames[0]["params"]["sessionId"]
             ws_a_gen2.call("Page.screencastFrameAck", {"sessionId": fseq_init}, session_id=sid_gen2)
             ws_a_gen2.call("Page.stopScreencast", {}, session_id=sid_gen2)
+            pinned = PinnedAgentCdpClient(url_a, ws_a_gen2, sid_gen2)
+            ok_compat, compat_issues = verify_upgrade_compatibility(pinned.fetch_protocol_manifest())
+            assert ok_compat, f"upgrade compatibility check failed: {compat_issues}"
+            pinned.enable_standard_domains()
+            btns = pinned.locate_widgets(role="button")
+            assert len(btns) == 1
+            bprops = pinned.inspect_widget_properties(btns[0])
+            assert bprops["instanceId"] == "inst_btn_increment"
+            pinned.click_widget(btns[0])
+            _, snap_after_pinned = http_json(f"{url_a}/snapshot?target_id={gen2_tid}")
+            assert snap_after_pinned["button_clicks"] == 2
 
             for c in clients:
                 try:
