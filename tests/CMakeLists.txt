@@ -357,3 +357,10 @@ if(Python3_Interpreter_FOUND AND UNIX)
             "$<TARGET_FILE:kova_ui_dev_host>")
     set_tests_properties(kova_agent_loop_e2e_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 45)
 endif()
+
+if(Python3_Interpreter_FOUND AND UNIX)
+    add_test(NAME kova_dual_worktree_signoff_tests
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_dual_worktree_signoff.py"
+            "$<TARGET_FILE:kova_ui_dev_host>")
+    set_tests_properties(kova_dual_worktree_signoff_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
+endif()
