@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(KOVA_UI_ENABLE_GTK4 "Enable native GTK 4 and Pango rendering" OFF)
-option(KOVA_UI_BUILD_WORKBENCH "Build optional C++ workbench widgets (superseded by Pure-Kova x.ui.workbench)" ON)
+option(KOVA_UI_BUILD_WORKBENCH "Build optional C++ workbench widgets (superseded by Pure-Kova x.ui.workbench)" OFF)
 option(KOVA_UI_BUILD_TUI "Build optional C++ TUI host adapter" ON)
 if(NOT DEFINED KOVA_UI_KOVA_BIN)
     if(NOT "$ENV{KOVA_BIN}" STREQUAL "")
