@@ -33,7 +33,7 @@ fn test_seekable_clock() {
         let _ = clock.schedule(5, || fired.push(clock.now_ms()))
     })
     let _ = clock.schedule(10, || {
-        assert_eq(clock.now_ms(), 110 as u64)
+        assert_eq(clock.now_ms(), builtin.lossy_to[u64](110))
         fired.push(2)
     })
 
@@ -42,18 +42,18 @@ fn test_seekable_clock() {
     assert_eq(fired.len(), 0)
     clock.advance(1)
     assert_eq(fired.len(), 3)
-    assert_eq(fired.index_get(0), 1 as u64)
-    assert_eq(fired.index_get(1), 2 as u64)
-    assert_eq(fired.index_get(2), 3 as u64)
-    assert_eq(clock.settle(10), 10 as u64)
-    assert_eq(clock.now_ms(), 120 as u64)
-    assert_eq(fired.index_get(3), 115 as u64)
+    assert_eq(fired.index_get(0), builtin.lossy_to[u64](1))
+    assert_eq(fired.index_get(1), builtin.lossy_to[u64](2))
+    assert_eq(fired.index_get(2), builtin.lossy_to[u64](3))
+    assert_eq(clock.settle(10), builtin.lossy_to[u64](10))
+    assert_eq(clock.now_ms(), builtin.lossy_to[u64](120))
+    assert_eq(fired.index_get(3), builtin.lossy_to[u64](115))
     assert(!clock.is_quiescent())
-    assert_eq(clock.settle(100), 5 as u64)
+    assert_eq(clock.settle(100), builtin.lossy_to[u64](5))
     assert_eq(fired.len(), 5)
-    assert_eq(fired.index_get(4), 125 as u64)
+    assert_eq(fired.index_get(4), builtin.lossy_to[u64](125))
     assert(clock.is_quiescent())
-    assert_eq(clock.settle(100), 0 as u64)
+    assert_eq(clock.settle(100), builtin.lossy_to[u64](0))
     assert_msg(start.elapsed_ns() < 5000000000, "virtual clock operations took at least 5 s")
 }
 
@@ -73,8 +73,8 @@ fn test_zero_delay_settle_is_bounded() {
     fired.push(0)
     schedule_zero_chain(clock, fired)
 
-    assert_eq(clock.settle(0), 0 as u64)
-    assert_eq(clock.now_ms(), 7 as u64)
+    assert_eq(clock.settle(0), builtin.lossy_to[u64](0))
+    assert_eq(clock.now_ms(), builtin.lossy_to[u64](7))
     assert(fired.index_get(0) > 0)
     assert(!clock.is_quiescent())
 }
@@ -89,11 +89,11 @@ fn test_settle_after_capped_advance() {
     }
 
     clock.advance(10)
-    assert_eq(clock.now_ms(), 110 as u64)
+    assert_eq(clock.now_ms(), builtin.lossy_to[u64](110))
     assert(!clock.is_quiescent())
 
-    assert_eq(clock.settle(0), 0 as u64)
-    assert_eq(clock.now_ms(), 110 as u64)
+    assert_eq(clock.settle(0), builtin.lossy_to[u64](0))
+    assert_eq(clock.now_ms(), builtin.lossy_to[u64](110))
     assert(clock.is_quiescent())
 }
 
@@ -114,16 +114,16 @@ fn test_film_and_lease() {
         samples.push(relative)
     })
     assert_eq(samples.len(), 4)
-    assert_eq(samples.index_get(0), 0 as u64)
-    assert_eq(samples.index_get(1), 4 as u64)
-    assert_eq(samples.index_get(2), 8 as u64)
-    assert_eq(samples.index_get(3), 10 as u64)
-    assert_eq(fired.index_get(0), 46 as u64)
+    assert_eq(samples.index_get(0), builtin.lossy_to[u64](0))
+    assert_eq(samples.index_get(1), builtin.lossy_to[u64](4))
+    assert_eq(samples.index_get(2), builtin.lossy_to[u64](8))
+    assert_eq(samples.index_get(3), builtin.lossy_to[u64](10))
+    assert_eq(fired.index_get(0), builtin.lossy_to[u64](46))
 
     clock.advance(300000)
     assert(!lease.is_expired())
     let _ = clock.schedule(300000, || {})
-    assert_eq(clock.settle(300000), 300000 as u64)
+    assert_eq(clock.settle(300000), builtin.lossy_to[u64](300000))
     assert(!lease.is_expired())
     clock.film(300000, 300000, |_: u64| {})
     assert(!lease.is_expired())
@@ -139,9 +139,9 @@ fn test_system_clock() {
     assert(fired.is_empty())
     clock.on_frame(1012)
     assert_eq(fired.len(), 1)
-    assert_eq(fired.index_get(0), 1012 as u64)
+    assert_eq(fired.index_get(0), builtin.lossy_to[u64](1012))
     clock.on_frame(1000)
-    assert_eq(clock.now_ms(), 1012 as u64)
+    assert_eq(clock.now_ms(), builtin.lossy_to[u64](1012))
 }
 
 @pure
