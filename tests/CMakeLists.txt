@@ -305,7 +305,10 @@ if(Python3_Interpreter_FOUND AND UNIX)
     add_test(NAME kova_evidence_bundle_tests
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_evidence_bundle.py"
             "$<TARGET_FILE:kova_ui_dev_host>")
-    set_tests_properties(kova_evidence_bundle_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 45)
+    add_test(NAME kova_fixture_replay_tests
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_fixture_replay.py"
+            "$<TARGET_FILE:kova_ui_dev_host>")
+    set_tests_properties(kova_evidence_bundle_tests kova_fixture_replay_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 45)
 endif()
 
 find_program(KOVA_LAYOUT_BROWSER NAMES chromium chromium-browser google-chrome "Google Chrome" chrome.exe
