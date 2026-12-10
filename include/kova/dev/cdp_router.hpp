@@ -48,6 +48,11 @@ struct CdpOutboundEvent {
     std::string json_payload;
 };
 
+// Formats a CDP JSON-RPC event notification scoped to an optional flat sessionId.
+[[nodiscard]] std::string format_cdp_session_event(std::string_view method,
+                                                   std::string_view session_id,
+                                                   std::string_view params_json);
+
 struct CdpWireBatch {
     std::string reply;
     std::vector<CdpOutboundEvent> events;
@@ -70,6 +75,7 @@ struct CdpDomainHandlerResult {
     int error_code = -32601;
     std::string error_message;
     std::string result_json = "{}";
+    std::vector<CdpOutboundEvent> events;
 };
 
 // Thread-safe CDP discovery, Target lifecycle, multi-observer/single-controller session router.
@@ -77,6 +83,8 @@ class CdpRouter {
 public:
     using DomainHandler =
         std::function<CdpDomainHandlerResult(DevSession&, const CdpDomainDispatchContext&)>;
+    using SessionDetachListener =
+        std::function<void(std::string_view cdp_session_id, std::string_view target_id)>;
 
     explicit CdpRouter(DevSession& session);
     ~CdpRouter() = default;
@@ -112,8 +120,9 @@ public:
                          std::string* error_out = nullptr);
     std::vector<CdpOutboundEvent> shutdown_session();
 
-    // Pluggable domain registration for downstream domains (e.g. DOM, Accessibility, Page, Input).
+    // Pluggable domain registration (chains multiple handlers per domain prefix in LIFO order).
     void register_domain_handler(std::string domain_prefix, DomainHandler handler);
+    void register_session_detach_listener(SessionDetachListener listener);
 
     [[nodiscard]] size_t connected_client_count() const;
     [[nodiscard]] size_t attached_session_count() const;
@@ -142,8 +151,10 @@ private:
     void detach_sessions_for_target_locked(std::string_view target_id,
                                            std::string_view reason,
                                            std::vector<CdpOutboundEvent>& out_events);
+    void notify_session_detached_locked(std::string_view cdp_session_id,
+                                        std::string_view target_id);
 
-    mutable std::mutex mutex_;
+    mutable std::recursive_mutex mutex_;
     DevSession& session_;
     uint64_t next_client_id_ = 1;
     uint64_t action_sequence_ = 0;
@@ -152,7 +163,8 @@ private:
     std::unordered_map<std::string, std::string> target_controllers_;
     std::unordered_set<std::string> retired_sessions_;
     std::unordered_set<std::string> retired_targets_;
-    std::unordered_map<std::string, DomainHandler> domain_handlers_;
+    std::unordered_map<std::string, std::vector<DomainHandler>> domain_handlers_;
+    std::vector<SessionDetachListener> detach_listeners_;
 };
 
 } // namespace kova::dev
