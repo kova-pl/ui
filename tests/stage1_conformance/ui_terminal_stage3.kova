@@ -1,0 +1,227 @@
+package conformance.ui_terminal_stage3
+
+import x.terminal.core.recording_snapshot.{
+    KVTS_SNAPSHOT_MAGIC, KVTS_SNAPSHOT_VERSION, KvtsSnapshotEnvelope, OptInSessionRecorder,
+    RecordedEventKind, RestoredOwnershipKind, validate_and_begin_active_first_restore,
+}
+import x.terminal.core.remote_ssh_broker.{
+    PtyTransportSession, ReconnectOutcome, SshConnectorSpec, TransportBackendKind,
+    TransportConnectionState, build_system_ssh_command_args,
+}
+import x.terminal.view.kitty_graphics_layer.{
+    KittyImageBudget, KittyImageLayerStore, TerminalLayerZOrder, resolve_image_z_layer,
+    verify_ligature_preserves_grid_advance,
+}
+import x.terminal.view.multipane_embed_profile.{
+    EmbedCapabilityLevel, EmbedHostTarget, MultiPaneSharedScheduler, query_terminal_embed_profile,
+}
+import x.terminal.workbench.remote_block_workflow.{
+    AnnotatedCommandBlock, RecordingGovernancePolicy, build_explicit_block_rerun_payload,
+    export_annotated_block_markdown,
+}
+import x.terminal.workbench.split_tabs_workbench.{
+    SplitDirection, SplitTabsTerminalWorkbench, SplitTabsWorkbenchModel, SplitWorkbenchViewProps,
+    TerminalThemePalette, serialize_workbench_settings,
+}
+
+fn main() {
+    // 1. KOV-1012: System SSH connector args, auth/host-key diagnostics, backpressure & explicit broker resume
+    let ssh_args = build_system_ssh_command_args(SshConnectorSpec {
+        host: "prod.kova.dev",
+        user: "deploy",
+        port: 2222,
+        strict_host_key_checking: true,
+        connect_timeout_sec: 8,
+    }) catch { assert(false); return }
+    assert_eq(ssh_args.len(), 11)
+    assert_eq(ssh_args.get(0) ?? "", "ssh")
+    assert_eq(ssh_args.get(10) ?? "", "deploy@prod.kova.dev")
+    ssh_args.destroy()
+
+    let mut ssh_tp = PtyTransportSession {
+        kind: TransportBackendKind.SystemSshConnector,
+        max_tx_pending_bytes: 1000,
+    }
+    ssh_tp.begin_connect()
+    let _ = ssh_tp.fail_host_key()
+    assert(ssh_tp.state == TransportConnectionState.HostKeyFailed)
+    ssh_tp.complete_connect(0, false)
+    assert(ssh_tp.requires_raw_vt_fallback())
+    let r_ep = ssh_tp.send_resize(132, 43) catch { assert(false); return }
+    assert_eq(r_ep, 1)
+    let _ = ssh_tp.queue_outbound_bytes(800) catch { assert(false); return }
+    assert(ssh_tp.state == TransportConnectionState.Backpressured)
+    assert(ssh_tp.queue_outbound_bytes(300).is_err())
+    ssh_tp.drain_outbound_bytes(600)
+    assert(ssh_tp.state == TransportConnectionState.Connected)
+    ssh_tp.on_remote_eof(false)
+    // Raw SSH disconnect MUST NOT pretend it can resume a live remote process token!
+    assert(ssh_tp.reconnect(999).is_err())
+    let fresh = ssh_tp.reconnect(0) catch { assert(false); return }
+    assert(fresh == ReconnectOutcome.FreshTransportNewProcess)
+
+    let mut broker_tp = PtyTransportSession {
+        kind: TransportBackendKind.RemoteSessionBroker,
+    }
+    broker_tp.complete_connect(0xbeef42, true)
+    broker_tp.on_remote_eof(true)
+    let resumed = broker_tp.reconnect(0xbeef42) catch { assert(false); return }
+    assert(resumed == ReconnectOutcome.ResumedLiveBrokerProcess)
+
+    // 2. KOV-1016: Default-off redacted event recorder, quota enforcement & versioned KVTS active-first restore
+    let mut rec = OptInSessionRecorder.create(256)
+    defer rec.destroy()
+    // Default off -> recording refused
+    assert(rec.append_event(10, RecordedEventKind.PtyOutputBytes, "hello").is_err())
+    rec.set_enabled(true)
+    let s1 = rec.append_event(20, RecordedEventKind.UserKeystrokeInput, "my_secret_pw") catch {
+        assert(false); return
+    }
+    assert_eq(s1, 1)
+    let ev0 = rec.events.get(0) ?? { assert(false); return }
+    assert(ev0.redacted)
+    assert_eq(ev0.payload_text, "[REDACTED]")
+    rec.purge_all_recordings()
+    assert_eq(rec.used_bytes, 0)
+
+    let valid_snap = KvtsSnapshotEnvelope {
+        magic: KVTS_SNAPSHOT_MAGIC,
+        format_version: KVTS_SNAPSHOT_VERSION,
+        owner_uid: 1000,
+        cols: 120,
+        rows: 40,
+        active_frame_bytes: 4096,
+        total_scrollback_chunks: 12,
+        loaded_scrollback_chunks: 2,
+        expected_checksum: 0x1234abcd,
+        actual_checksum: 0x1234abcd,
+        actual_payload_bytes: 8192,
+    }
+    // Wrong UID rejected (permission guard)
+    assert(validate_and_begin_active_first_restore(valid_snap, 2000, false).is_err())
+    let rest_vis = validate_and_begin_active_first_restore(valid_snap, 1000, false) catch {
+        assert(false); return
+    }
+    assert(rest_vis.active_frame_ready)
+    assert_eq(rest_vis.pending_history_chunks, 10)
+    assert(rest_vis.ownership == RestoredOwnershipKind.VisualStateOnlyNoLiveProcess)
+
+    // Old incompatible snapshot version rejected
+    let mut old_snap = valid_snap
+    old_snap.format_version = 2
+    assert(validate_and_begin_active_first_restore(old_snap, 1000, false).is_err())
+
+    // 3. KOV-1013: Kitty graphics image bomb defense, partial subrect update, GPU reclaim & Z-order/ligatures
+    let mut kitty = KittyImageLayerStore.create(KittyImageBudget {
+        max_width_px: 512,
+        max_height_px: 512,
+        max_single_image_bytes: 262144,
+        max_total_cache_bytes: 524288,
+    })
+    defer kitty.destroy()
+    // Malicious 8192x8192 image bomb blocked immediately!
+    assert(kitty.transmit_and_place(1, 8192, 8192, 0, 0, 10, 5, -1).is_err())
+    assert_eq(kitty.blocked_malicious_images, 1)
+
+    let g1 = kitty.transmit_and_place(7, 64, 64, 2, 3, 8, 4, -1) catch { assert(false); return }
+    assert_eq(g1, 1)
+    assert_eq(kitty.resident_bytes, 16384)
+    assert(resolve_image_z_layer(-1) == TerminalLayerZOrder.InlineImageUnderText)
+    assert(resolve_image_z_layer(1) == TerminalLayerZOrder.InlineImageAboveText)
+
+    let g2 = kitty.update_partial_region(7, 8, 8, 16, 16) catch { assert(false); return }
+    assert_eq(g2, 2)
+    let freed_gpu = kitty.delete_all_and_reclaim_gpu()
+    assert_eq(freed_gpu, 16384)
+    assert_eq(kitty.resident_bytes, 0)
+    assert(verify_ligature_preserves_grid_advance(2, 8.5, 17.0, 0.01))
+    assert(!verify_ligature_preserves_grid_advance(2, 8.5, 14.0, 0.01))
+
+    // 4. KOV-1017: Multi-pane shared GPU/Atlas (hidden panes drain PTY with 0 frames) & Web/mobile profiles
+    let mut mp = MultiPaneSharedScheduler.create(9001, 9002)
+    defer mp.destroy()
+    mp.add_pane(1, 101, 80, 24, true)
+    mp.add_pane(2, 102, 80, 24, false)
+    assert(mp.feed_pty_data(1, 512))
+    assert(mp.feed_pty_data(2, 4096))
+    assert_eq(mp.render_visible_frame_pass(), 1)
+    let hidden_p2 = mp.get_pane(2) ?? { assert(false); return }
+    assert_eq(hidden_p2.pty_bytes_consumed, 4096)
+    assert_eq(hidden_p2.frames_rendered, 0)
+    // Show hidden pane -> immediately renders on next frame pass!
+    assert(mp.set_pane_visibility(2, true))
+    assert_eq(mp.render_visible_frame_pass(), 1)
+    let shown_p2 = mp.get_pane(2) ?? { assert(false); return }
+    assert_eq(shown_p2.frames_rendered, 1)
+
+    let web_prof = query_terminal_embed_profile(EmbedHostTarget.BrowserWasmWebGpu)
+    assert(!web_prof.links_desktop_native_binary)
+    assert(web_prof.local_os_pty_spawn == EmbedCapabilityLevel.Unsupported)
+    assert(web_prof.remote_broker_transport == EmbedCapabilityLevel.Supported)
+
+    // 5. KOV-1014: Full 4-pane split workbench, single input owner, lossless session switching & theme restore
+    let mut wb = SplitTabsWorkbenchModel.create()
+    defer wb.destroy()
+    wb.open_pane(1, 1, 1001, 0, SplitDirection.HorizontalLeftRight, "/repo/a")
+    wb.open_pane(2, 1, 1002, 0, SplitDirection.HorizontalLeftRight, "/repo/b")
+    wb.open_pane(3, 1, 1003, 0, SplitDirection.VerticalTopBottom, "/repo/c")
+    wb.open_pane(4, 1, 1001, 1, SplitDirection.VerticalTopBottom, "/repo/a") // Mirror of session 1001
+    wb.open_pane(5, 2, 2001, 0, SplitDirection.HorizontalLeftRight, "/remote/tab2")
+    assert_eq(wb.count_panes_in_tab(1), 4)
+    assert_eq(wb.active_input_owner_pane_id, 1)
+    // Switch to tab 2, then pump output into tab 1's mirrored session 1001 -> ZERO lost output on panes 1 & 4!
+    assert(wb.switch_tab(2))
+    assert_eq(wb.active_input_owner_pane_id, 5)
+    assert_eq(wb.append_session_output(1001, 2048), 2)
+    assert_eq(wb.get_pane_rx_bytes(1), 2048)
+    assert_eq(wb.get_pane_rx_bytes(4), 2048)
+
+    let settings_str = serialize_workbench_settings(TerminalThemePalette {
+        theme_name: "SolarizedDark",
+        font_size_px: 14,
+        ligatures_opt_in: true,
+        local_only_storage: true,
+    })
+    assert_eq(settings_str, "theme=SolarizedDark;font_px=14;ligatures=1;local_only=1")
+
+    let wb_node = SplitTabsTerminalWorkbench(SplitWorkbenchViewProps {
+        active_tab_title: "kova-main",
+        active_pane_count: 4,
+        focused_pane_id: 3,
+        theme_name: "SolarizedDark",
+        history_query: "cmake --build",
+    })
+    assert_eq(wb_node.children.len(), 3)
+
+    // 6. KOV-1018: Explicit block re-run guard, annotated Markdown export & echo-off recording pause
+    let blk = AnnotatedCommandBlock {
+        block_id: 18,
+        host_label: "deploy@prod.kova.dev",
+        cwd: "/srv/kova",
+        command_line: "systemctl status kova-agent",
+        output_excerpt: "Active: active (running)",
+        annotation_note: "Verified healthy after rollout",
+        exit_code: 0,
+        duration_ms: 42,
+    }
+    // Unconfirmed re-run or echo-off TUI re-run MUST be rejected!
+    assert(build_explicit_block_rerun_payload(blk, false, false, true).is_err())
+    assert(build_explicit_block_rerun_payload(blk, true, true, true).is_err())
+    assert(build_explicit_block_rerun_payload(blk, true, false, false).is_err())
+    let rerun_cmd = build_explicit_block_rerun_payload(blk, true, false, true) catch {
+        assert(false); return
+    }
+    assert_eq(rerun_cmd, "systemctl status kova-agent\n")
+    let exported_md = export_annotated_block_markdown(blk)
+    assert(exported_md != "")
+
+    let mut gov = RecordingGovernancePolicy {}
+    assert(!gov.should_capture_frame(true))
+    gov.opt_in_enabled = true
+    assert(gov.should_capture_frame(true))
+    // Password prompt (`pty_echo_enabled == false`) automatically pauses recording!
+    assert(!gov.should_capture_frame(false))
+    gov.user_delete_session_recording()
+    assert(!gov.opt_in_enabled)
+    assert_eq(gov.deleted_by_user_count, 1)
+}

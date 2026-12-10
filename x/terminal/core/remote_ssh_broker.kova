@@ -1,0 +1,189 @@
+//! Pluggable PtyTransport abstraction across local PTY, system OpenSSH connector, and remote session broker (KOV-1012).
+//! Keeps VT state independent of transport I/O, delegates SSH cryptography to the system `ssh` binary,
+//! enforces explicit disconnect vs broker-resume semantics, and falls back to RawFallback when remote
+//! shell markers are absent.
+
+package x.terminal.core.remote_ssh_broker
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_len}
+
+pub enum TransportBackendKind {
+    LocalPosixOrConPty,
+    SystemSshConnector,
+    RemoteSessionBroker,
+}
+
+pub enum TransportConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Backpressured,
+    AuthFailed,
+    HostKeyFailed,
+    RemoteEofDisconnected,
+    Canceled,
+}
+
+pub enum ReconnectOutcome {
+    FreshTransportNewProcess,
+    ResumedLiveBrokerProcess,
+}
+
+pub enum TransportError {
+    InvalidHostOrUser,
+    NotConnected,
+    AuthenticationRejected,
+    HostKeyVerificationFailed,
+    TxBackpressureLimitExceeded,
+    BrokerResumeTokenMissingOrExpired,
+}
+
+pub struct SshConnectorSpec {
+    pub host: String,
+    pub user: String,
+    pub port: u16 = 22,
+    pub strict_host_key_checking: bool = true,
+    pub connect_timeout_sec: u16 = 10,
+}
+
+pub fn build_system_ssh_command_args(spec: SshConnectorSpec) -> Result[Vec[String], TransportError] {
+    if byte_len(spec.host) == 0 || byte_len(spec.user) == 0 {
+        return Err(TransportError.InvalidHostOrUser)
+    }
+    let args = Vec[String].with_capacity(10)
+    args.push("ssh")
+    args.push("-tt")
+    args.push("-o")
+    args.push("BatchMode=yes")
+    args.push("-o")
+    if spec.strict_host_key_checking {
+        args.push("StrictHostKeyChecking=yes")
+    } else {
+        args.push("StrictHostKeyChecking=accept-new")
+    }
+    args.push("-o")
+    args.push("ConnectTimeout=" + fmt_i64(spec.connect_timeout_sec as i64))
+    args.push("-p")
+    args.push(fmt_i64(spec.port as i64))
+    args.push(spec.user + "@" + spec.host)
+    return Ok(args)
+}
+
+pub struct PtyTransportSession {
+    pub kind: TransportBackendKind,
+    pub state: TransportConnectionState = TransportConnectionState.Disconnected,
+    pub cols: u16 = 80,
+    pub rows: u16 = 24,
+    pub max_tx_pending_bytes: u64 = 65536,
+    pub tx_pending_bytes: u64 = 0,
+    pub rx_total_bytes: u64 = 0,
+    pub resize_epoch: u64 = 0,
+    pub connection_generation: u64 = 0,
+    pub broker_live_session_token: u64 = 0,
+    pub remote_has_shell_markers: bool = false,
+}
+
+impl PtyTransportSession {
+    pub fn begin_connect(mut self) {
+        self.state = TransportConnectionState.Connecting
+    }
+
+    pub fn complete_connect(mut self, broker_token: u64, has_shell_markers: bool) {
+        self.state = TransportConnectionState.Connected
+        self.connection_generation = self.connection_generation + 1
+        self.broker_live_session_token = broker_token
+        self.remote_has_shell_markers = has_shell_markers
+        self.tx_pending_bytes = 0
+    }
+
+    pub fn fail_auth(mut self) -> TransportError {
+        self.state = TransportConnectionState.AuthFailed
+        self.broker_live_session_token = 0
+        return TransportError.AuthenticationRejected
+    }
+
+    pub fn fail_host_key(mut self) -> TransportError {
+        self.state = TransportConnectionState.HostKeyFailed
+        self.broker_live_session_token = 0
+        return TransportError.HostKeyVerificationFailed
+    }
+
+    pub fn on_remote_eof(mut self, broker_keeps_process_alive: bool) {
+        self.state = TransportConnectionState.RemoteEofDisconnected
+        if !broker_keeps_process_alive {
+            self.broker_live_session_token = 0
+        }
+    }
+
+    pub fn cancel_connection(mut self) {
+        self.state = TransportConnectionState.Canceled
+        self.tx_pending_bytes = 0
+    }
+
+    pub fn send_resize(mut self, new_cols: u16, new_rows: u16) -> Result[u64, TransportError] {
+        if self.state != TransportConnectionState.Connected &&
+            self.state != TransportConnectionState.Backpressured {
+            return Err(TransportError.NotConnected)
+        }
+        self.cols = if new_cols > 0 { new_cols } else { 1 }
+        self.rows = if new_rows > 0 { new_rows } else { 1 }
+        self.resize_epoch = self.resize_epoch + 1
+        return Ok(self.resize_epoch)
+    }
+
+    pub fn queue_outbound_bytes(mut self, byte_count: u64) -> Result[u64, TransportError] {
+        if self.state != TransportConnectionState.Connected &&
+            self.state != TransportConnectionState.Backpressured {
+            return Err(TransportError.NotConnected)
+        }
+        if self.tx_pending_bytes + byte_count > self.max_tx_pending_bytes {
+            self.state = TransportConnectionState.Backpressured
+            return Err(TransportError.TxBackpressureLimitExceeded)
+        }
+        self.tx_pending_bytes = self.tx_pending_bytes + byte_count
+        if self.tx_pending_bytes * 4 >= self.max_tx_pending_bytes * 3 {
+            self.state = TransportConnectionState.Backpressured
+        }
+        return Ok(self.tx_pending_bytes)
+    }
+
+    pub fn drain_outbound_bytes(mut self, drained: u64) {
+        if drained >= self.tx_pending_bytes {
+            self.tx_pending_bytes = 0
+        } else {
+            self.tx_pending_bytes = self.tx_pending_bytes - drained
+        }
+        if self.state == TransportConnectionState.Backpressured &&
+            self.tx_pending_bytes * 2 <= self.max_tx_pending_bytes {
+            self.state = TransportConnectionState.Connected
+        }
+    }
+
+    // Never conflates a dropped SSH socket with live process recovery:
+    // ResumedLiveBrokerProcess requires RemoteSessionBroker AND a matching non-zero live broker token!
+    pub fn reconnect(mut self, requested_broker_token: u64) -> Result[ReconnectOutcome, TransportError] {
+        if requested_broker_token != 0 {
+            if self.kind != TransportBackendKind.RemoteSessionBroker ||
+                self.broker_live_session_token == 0 ||
+                self.broker_live_session_token != requested_broker_token {
+                return Err(TransportError.BrokerResumeTokenMissingOrExpired)
+            }
+            self.state = TransportConnectionState.Connected
+            self.connection_generation = self.connection_generation + 1
+            return Ok(ReconnectOutcome.ResumedLiveBrokerProcess)
+        }
+        self.state = TransportConnectionState.Connected
+        self.connection_generation = self.connection_generation + 1
+        self.broker_live_session_token = 0
+        return Ok(ReconnectOutcome.FreshTransportNewProcess)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn requires_raw_vt_fallback(self) -> bool {
+        return !self.remote_has_shell_markers
+    }
+}

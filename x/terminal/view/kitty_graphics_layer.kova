@@ -1,0 +1,210 @@
+//! Kitty graphics protocol image budget/placement layer, opt-in ligature cell-advance guard,
+//! and 6-layer terminal Z-order compositor contract (KOV-1013).
+
+package x.terminal.view.kitty_graphics_layer
+
+import std.collections.{Vec}
+
+pub enum TerminalLayerZOrder {
+    CellBackground,
+    InlineImageUnderText,
+    TextAndEmojiGlyphs,
+    InlineImageAboveText,
+    SelectionOverlay,
+    CursorCaret,
+}
+
+pub enum KittyGraphicsError {
+    ZeroOrOversizedDimensions,
+    SingleImageExceedsByteBudget,
+    TotalCacheExceedsByteBudget,
+    ImageNotFound,
+}
+
+pub struct KittyImageBudget {
+    pub max_width_px: u32 = 4096,
+    pub max_height_px: u32 = 4096,
+    pub max_single_image_bytes: u64 = 16777216,
+    pub max_total_cache_bytes: u64 = 67108864,
+}
+
+pub struct KittyImageSlot {
+    pub image_id: u32,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub byte_size: u64,
+    pub generation: u64,
+    pub anchor_col: u32,
+    pub anchor_row: u32,
+    pub cols_span: u32,
+    pub rows_span: u32,
+    pub z_index: i32,
+}
+
+pub struct KittyImageLayerStore {
+    pub budget: KittyImageBudget,
+    pub resident_bytes: u64 = 0,
+    pub reclaimed_gpu_bytes: u64 = 0,
+    pub blocked_malicious_images: u32 = 0,
+    pub slots: Vec[KittyImageSlot],
+}
+
+impl KittyImageLayerStore {
+    pub fn create(budget: KittyImageBudget) -> KittyImageLayerStore {
+        return KittyImageLayerStore {
+            budget: budget,
+            resident_bytes: 0,
+            reclaimed_gpu_bytes: 0,
+            blocked_malicious_images: 0,
+            slots: Vec[KittyImageSlot].new(),
+        }
+    }
+
+    pub fn destroy(self) {
+        self.slots.destroy()
+    }
+
+    pub fn transmit_and_place(
+        mut self,
+        image_id: u32,
+        width_px: u32,
+        height_px: u32,
+        anchor_col: u32,
+        anchor_row: u32,
+        cols_span: u32,
+        rows_span: u32,
+        z_index: i32,
+    ) -> Result[u64, KittyGraphicsError] {
+        if width_px == 0 || height_px == 0 ||
+            width_px > self.budget.max_width_px ||
+            height_px > self.budget.max_height_px {
+            self.blocked_malicious_images = self.blocked_malicious_images + 1
+            return Err(KittyGraphicsError.ZeroOrOversizedDimensions)
+        }
+        let rgba_bytes: u64 = (width_px as u64) * (height_px as u64) * 4
+        if rgba_bytes > self.budget.max_single_image_bytes {
+            self.blocked_malicious_images = self.blocked_malicious_images + 1
+            return Err(KittyGraphicsError.SingleImageExceedsByteBudget)
+        }
+        // Replace existing image_id if already present, reclaiming its prior GPU texture bytes
+        let mut existing_bytes: u64 = 0
+        let mut existing_gen: u64 = 0
+        let mut found_idx: i64 = -1
+        let mut i: i64 = 0
+        while i < self.slots.len() {
+            let s = self.slots.get(i) ?? { break }
+            if s.image_id == image_id {
+                existing_bytes = s.byte_size
+                existing_gen = s.generation
+                found_idx = i
+                break
+            }
+            i = i + 1
+        }
+        if (self.resident_bytes - existing_bytes) + rgba_bytes > self.budget.max_total_cache_bytes {
+            self.blocked_malicious_images = self.blocked_malicious_images + 1
+            return Err(KittyGraphicsError.TotalCacheExceedsByteBudget)
+        }
+        let next_gen = existing_gen + 1
+        let new_slot = KittyImageSlot {
+            image_id: image_id,
+            width_px: width_px,
+            height_px: height_px,
+            byte_size: rgba_bytes,
+            generation: next_gen,
+            anchor_col: anchor_col,
+            anchor_row: anchor_row,
+            cols_span: if cols_span > 0 { cols_span } else { 1 },
+            rows_span: if rows_span > 0 { rows_span } else { 1 },
+            z_index: z_index,
+        }
+        if found_idx >= 0 {
+            self.resident_bytes = (self.resident_bytes - existing_bytes) + rgba_bytes
+            self.reclaimed_gpu_bytes = self.reclaimed_gpu_bytes + existing_bytes
+            self.slots.set(found_idx, new_slot)
+        } else {
+            self.resident_bytes = self.resident_bytes + rgba_bytes
+            self.slots.push(new_slot)
+        }
+        return Ok(next_gen)
+    }
+
+    pub fn update_partial_region(
+        mut self,
+        image_id: u32,
+        sub_x: u32,
+        sub_y: u32,
+        sub_w: u32,
+        sub_h: u32,
+    ) -> Result[u64, KittyGraphicsError] {
+        let mut i: i64 = 0
+        while i < self.slots.len() {
+            let s = self.slots.get(i) ?? { break }
+            if s.image_id == image_id {
+                if sub_w == 0 || sub_h == 0 ||
+                    sub_x + sub_w > s.width_px ||
+                    sub_y + sub_h > s.height_px {
+                    return Err(KittyGraphicsError.ZeroOrOversizedDimensions)
+                }
+                let updated = KittyImageSlot {
+                    image_id: s.image_id,
+                    width_px: s.width_px,
+                    height_px: s.height_px,
+                    byte_size: s.byte_size,
+                    generation: s.generation + 1,
+                    anchor_col: s.anchor_col,
+                    anchor_row: s.anchor_row,
+                    cols_span: s.cols_span,
+                    rows_span: s.rows_span,
+                    z_index: s.z_index,
+                }
+                let g = updated.generation
+                self.slots.set(i, updated)
+                return Ok(g)
+            }
+            i = i + 1
+        }
+        return Err(KittyGraphicsError.ImageNotFound)
+    }
+
+    pub fn delete_all_and_reclaim_gpu(mut self) -> u64 {
+        let freed = self.resident_bytes
+        while self.slots.len() > 0 {
+            let _ = self.slots.pop()
+        }
+        self.resident_bytes = 0
+        self.reclaimed_gpu_bytes = self.reclaimed_gpu_bytes + freed
+        return freed
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn resolve_image_z_layer(z_index: i32) -> TerminalLayerZOrder {
+    if z_index < 0 {
+        return TerminalLayerZOrder.InlineImageUnderText
+    }
+    return TerminalLayerZOrder.InlineImageAboveText
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn verify_ligature_preserves_grid_advance(
+    cluster_cell_span: u32,
+    cell_width_px: f32,
+    shaped_advance_px: f32,
+    epsilon_px: f32,
+) -> bool {
+    if cluster_cell_span == 0 || cell_width_px <= 0.0 {
+        return false
+    }
+    let expected: f32 = (cluster_cell_span as f32) * cell_width_px
+    let diff: f32 = if shaped_advance_px >= expected {
+        shaped_advance_px - expected
+    } else {
+        expected - shaped_advance_px
+    }
+    return diff <= epsilon_px
+}

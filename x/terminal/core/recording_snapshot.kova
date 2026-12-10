@@ -1,0 +1,170 @@
+//! Opt-in session event recording (default redacted/off), versioned KVTS active-first snapshots,
+//! and incremental history restore decoupled from live OS process ownership (KOV-1016).
+
+package x.terminal.core.recording_snapshot
+
+import std.collections.{Vec}
+import std.text.{byte_len}
+
+pub const KVTS_SNAPSHOT_MAGIC: u32 = 0x4b565453
+pub const KVTS_SNAPSHOT_VERSION: u32 = 3
+
+pub enum RecordedEventKind {
+    PtyOutputBytes,
+    WindowResize,
+    UserKeystrokeInput,
+}
+
+pub enum SnapshotRestoreError {
+    RecordingDisabled,
+    QuotaExceeded,
+    InvalidMagic,
+    IncompatibleFormatVersion,
+    TruncatedOrPartialPayload,
+    ChecksumMismatch,
+    PermissionDeniedWrongUid,
+}
+
+pub enum RestoredOwnershipKind {
+    VisualStateOnlyNoLiveProcess,
+    VisualStateBoundToBrokerProcess,
+}
+
+pub struct RecordedTerminalEvent {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub kind: RecordedEventKind,
+    pub payload_text: String,
+    pub redacted: bool,
+}
+
+pub struct OptInSessionRecorder {
+    pub recording_enabled: bool = false,
+    pub redact_user_input_by_default: bool = true,
+    pub paused_for_sensitive_echo_off: bool = false,
+    pub max_quota_bytes: u64 = 1048576,
+    pub used_bytes: u64 = 0,
+    pub next_seq: u64 = 1,
+    pub events: Vec[RecordedTerminalEvent],
+}
+
+impl OptInSessionRecorder {
+    pub fn create(max_quota_bytes: u64) -> OptInSessionRecorder {
+        return OptInSessionRecorder {
+            recording_enabled: false,
+            redact_user_input_by_default: true,
+            paused_for_sensitive_echo_off: false,
+            max_quota_bytes: max_quota_bytes,
+            used_bytes: 0,
+            next_seq: 1,
+            events: Vec[RecordedTerminalEvent].new(),
+        }
+    }
+
+    pub fn destroy(self) {
+        self.events.destroy()
+    }
+
+    pub fn set_enabled(mut self, enabled: bool) {
+        self.recording_enabled = enabled
+    }
+
+    pub fn set_sensitive_echo_hidden(mut self, echo_hidden: bool) {
+        self.paused_for_sensitive_echo_off = echo_hidden
+    }
+
+    pub fn purge_all_recordings(mut self) {
+        while self.events.len() > 0 {
+            let _ = self.events.pop()
+        }
+        self.used_bytes = 0
+    }
+
+    pub fn append_event(
+        mut self,
+        timestamp_ms: u64,
+        kind: RecordedEventKind,
+        raw_payload: String,
+    ) -> Result[u64, SnapshotRestoreError] {
+        if !self.recording_enabled {
+            return Err(SnapshotRestoreError.RecordingDisabled)
+        }
+        let must_redact: bool = self.paused_for_sensitive_echo_off ||
+            (kind == RecordedEventKind.UserKeystrokeInput && self.redact_user_input_by_default)
+        let stored: String = if must_redact { "[REDACTED]" } else { raw_payload }
+        let entry_bytes: u64 = (byte_len(stored) as u64) + 24
+        if self.used_bytes + entry_bytes > self.max_quota_bytes {
+            return Err(SnapshotRestoreError.QuotaExceeded)
+        }
+        let seq = self.next_seq
+        self.next_seq = self.next_seq + 1
+        self.used_bytes = self.used_bytes + entry_bytes
+        self.events.push(RecordedTerminalEvent {
+            seq: seq,
+            timestamp_ms: timestamp_ms,
+            kind: kind,
+            payload_text: stored,
+            redacted: must_redact,
+        })
+        return Ok(seq)
+    }
+}
+
+pub struct KvtsSnapshotEnvelope {
+    pub magic: u32,
+    pub format_version: u32,
+    pub owner_uid: u32,
+    pub cols: u32,
+    pub rows: u32,
+    pub active_frame_bytes: u32,
+    pub total_scrollback_chunks: u32,
+    pub loaded_scrollback_chunks: u32,
+    pub expected_checksum: u32,
+    pub actual_checksum: u32,
+    pub actual_payload_bytes: u32,
+}
+
+pub struct SnapshotRestoreReceipt {
+    pub active_frame_ready: bool,
+    pub pending_history_chunks: u32,
+    pub ownership: RestoredOwnershipKind,
+}
+
+// Validates active-first KVTS snapshot header, rejecting corrupt/old versions, truncated streams,
+// and unauthorized UIDs, while separating visual restore from broker live-process ownership.
+pub fn validate_and_begin_active_first_restore(
+    snap: KvtsSnapshotEnvelope,
+    caller_uid: u32,
+    live_broker_token_attached: bool,
+) -> Result[SnapshotRestoreReceipt, SnapshotRestoreError] {
+    if snap.owner_uid != caller_uid {
+        return Err(SnapshotRestoreError.PermissionDeniedWrongUid)
+    }
+    if snap.magic != KVTS_SNAPSHOT_MAGIC {
+        return Err(SnapshotRestoreError.InvalidMagic)
+    }
+    if snap.format_version != KVTS_SNAPSHOT_VERSION {
+        return Err(SnapshotRestoreError.IncompatibleFormatVersion)
+    }
+    if snap.actual_payload_bytes < snap.active_frame_bytes || snap.cols == 0 || snap.rows == 0 {
+        return Err(SnapshotRestoreError.TruncatedOrPartialPayload)
+    }
+    if snap.expected_checksum != snap.actual_checksum {
+        return Err(SnapshotRestoreError.ChecksumMismatch)
+    }
+    let ownership: RestoredOwnershipKind = if live_broker_token_attached {
+        RestoredOwnershipKind.VisualStateBoundToBrokerProcess
+    } else {
+        RestoredOwnershipKind.VisualStateOnlyNoLiveProcess
+    }
+    let pending: u32 = if snap.total_scrollback_chunks > snap.loaded_scrollback_chunks {
+        snap.total_scrollback_chunks - snap.loaded_scrollback_chunks
+    } else {
+        0
+    }
+    return Ok(SnapshotRestoreReceipt {
+        active_frame_ready: true,
+        pending_history_chunks: pending,
+        ownership: ownership,
+    })
+}
