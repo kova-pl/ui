@@ -62,6 +62,7 @@ private:
         uint32_t max_height = 0;
         uint32_t every_nth_frame = 1;
         uint32_t max_unacked_frames = 2;
+        uint64_t last_observed_host_frame = 0;
         uint64_t change_seq = 0;
         bool coalesced_dirty_pending = false;
         std::string last_emitted_rgba_sha256;

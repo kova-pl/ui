@@ -34,6 +34,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -477,6 +478,26 @@ int main(int argc, char** argv) {
         }
     };
 
+    auto host_frame = [&] {
+        const auto* proc = session.active_process();
+        return proc ? std::pair{proc->process_generation(), proc->frame_id()}
+                    : std::pair<uint64_t, uint64_t>{};
+    };
+    auto dispatch_ws_message = [&](size_t idx, std::string_view message) {
+        const auto before = host_frame();
+        const auto batch = router.handle_message(conns[idx].ws_client_id, message);
+        deliver_ws_events(batch.events);
+        if (!batch.reply.empty() && !send_ws_frame(conns[idx], 0x1u, batch.reply)) {
+            conns[idx].should_close = true;
+            return;
+        }
+        // Capture runs on the host thread. Read-only replies must not cause
+        // synchronous rendering and PNG encoding for every active observer.
+        if (host_frame() != before) {
+            deliver_ws_events(screencast_mgr.pump_all_active_streams());
+        }
+    };
+
     auto drain_ws_frames = [&](size_t idx) {
         while (!conns[idx].should_close && !conns[idx].close_after_tx && !conns[idx].rx_buf.empty()) {
             const auto frame = kova::dev::decode_websocket_frame(conns[idx].rx_buf, true);
@@ -514,32 +535,14 @@ int main(int argc, char** argv) {
                     conns[idx].frag_buf = frame.payload;
                     continue;
                 }
-                const uint64_t cid = conns[idx].ws_client_id;
-                const auto batch = router.handle_message(cid, frame.payload);
-                deliver_ws_events(batch.events);
-                if (!batch.reply.empty()) {
-                    if (!send_ws_frame(conns[idx], 0x1u, batch.reply)) {
-                        conns[idx].should_close = true;
-                        break;
-                    }
-                }
-                deliver_ws_events(screencast_mgr.pump_all_active_streams());
+                dispatch_ws_message(idx, frame.payload);
             } else if (frame.opcode == 0x0u && conns[idx].in_frag) { // Continuation
                 conns[idx].frag_buf.append(frame.payload);
                 if (frame.fin) {
                     conns[idx].in_frag = false;
                     const std::string msg = std::move(conns[idx].frag_buf);
                     conns[idx].frag_buf.clear();
-                    const uint64_t cid = conns[idx].ws_client_id;
-                    const auto batch = router.handle_message(cid, msg);
-                    deliver_ws_events(batch.events);
-                    if (!batch.reply.empty()) {
-                        if (!send_ws_frame(conns[idx], 0x1u, batch.reply)) {
-                            conns[idx].should_close = true;
-                            break;
-                        }
-                    }
-                    deliver_ws_events(screencast_mgr.pump_all_active_streams());
+                    dispatch_ws_message(idx, msg);
                 }
             } else {
                 const char close_code[2] = {0x03, static_cast<char>(0xEB)}; // 1003

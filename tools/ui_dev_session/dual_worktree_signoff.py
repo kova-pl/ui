@@ -432,6 +432,11 @@ def run_dual_worktree_signoff(
                 "Page.startScreencast",
                 {"format": "png", "everyNthFrame": 1, "maxUnackedFrames": 2},
             )
+            sess_a.screenshot()
+            receipt = sess_a._cdp_call("KovaDev.getLastCaptureReceipt")
+            assert receipt["cdp_session_id"] == sess_a.session_id, (
+                "A controller screenshot must remain the latest capture while an observer is idle"
+            )
             for _ in range(6):
                 sess_a.click(role="button", name="IncrementButton")
                 slow_obs._cdp_call("KovaDev.pumpScreencast", {})

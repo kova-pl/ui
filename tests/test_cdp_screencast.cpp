@@ -114,6 +114,7 @@ void test_change_driven_screencast_backpressure_coalescing_and_disconnect_cleanu
 
     // 4. Slow client backpressure: mutate #2 and #3 WITHOUT ACKing fseq1/fseq2 ->
     //    0 frames emitted while window is full; both updates coalesce into 1 pending dirty state!
+    const auto last_captured_revision = capture_mgr.last_receipt().state_revision;
     (void)call_batch("KovaDev.dispatch", "{\"action\":\"button.click\"}");
     check(sc_mgr.pump_all_active_streams().empty());
     (void)call_batch("KovaDev.dispatch", "{\"action\":\"button.click\"}");
@@ -123,6 +124,8 @@ void test_change_driven_screencast_backpressure_coalescing_and_disconnect_cleanu
     check(bp_m.coalesced_dirty_pending);
     check(bp_m.backpressure_coalesced == 2u);
     check(bp_m.frames_emitted == 2u);
+    check(capture_mgr.last_receipt().state_revision == last_captured_revision,
+          "a full ACK window must not capture on the CDP host thread");
 
     // 5. Client sends Page.screencastFrameAck for fseq1 -> immediately flushes ONE coalesced latest frame (#3)!
     const auto ack1_b = call_batch("Page.screencastFrameAck",
@@ -134,6 +137,8 @@ void test_change_driven_screencast_backpressure_coalescing_and_disconnect_cleanu
     check(after_ack_m.frames_emitted == 3u);
     check(after_ack_m.frames_acked == 1u);
     check(after_ack_m.unacked_count == 2u); // fseq2 + fseq3
+    check(capture_mgr.last_receipt().state_revision == session.active_process()->state_revision(),
+          "the freed slot must capture the latest revision");
 
     // 6. Disconnect automatically stops screencast stream and frees unacked set!
     check(sc_mgr.active_stream_count() == 1u);

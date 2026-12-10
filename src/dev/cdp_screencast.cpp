@@ -116,6 +116,18 @@ bool CdpScreencastManager::try_sample_stream_locked(
     std::string* out_err_msg) {
     if (!stream.active) return true;
 
+    const bool window_full = stream.unacked_frame_ids.size() >= stream.max_unacked_frames;
+    if (window_full && stream.every_nth_frame == 1) {
+        // Keep the newest host revision pending until an ACK frees a slot.
+        // Slower sampling cadences still count actual pixel changes.
+        if (stream.last_observed_host_frame != proc.frame_id()) {
+            stream.last_observed_host_frame = proc.frame_id();
+            stream.coalesced_dirty_pending = true;
+            stream.backpressure_coalesced += 1;
+        }
+        return true;
+    }
+
     const double vw = static_cast<double>(
         proc.config().window_width > 0 ? proc.config().window_width : 720);
     const double vh = static_cast<double>(
@@ -144,8 +156,10 @@ bool CdpScreencastManager::try_sample_stream_locked(
         return false;
     }
 
+    stream.last_observed_host_frame = proc.frame_id();
     const bool changed = (frame.rgba_sha256 != stream.last_emitted_rgba_sha256);
-    if (!force_initial && !changed && !stream.coalesced_dirty_pending) {
+    if (!force_initial && !changed) {
+        stream.coalesced_dirty_pending = false;
         stream.unchanged_skips += 1;
         return true;
     }
@@ -164,7 +178,7 @@ bool CdpScreencastManager::try_sample_stream_locked(
     }
 
     // Bounded backpressure: never allow unbounded unacked frames in flight!
-    if (stream.unacked_frame_ids.size() >= stream.max_unacked_frames) {
+    if (window_full) {
         stream.coalesced_dirty_pending = true;
         stream.backpressure_coalesced += 1;
         return true;
