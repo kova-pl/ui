@@ -15,7 +15,8 @@ namespace kova::dev {
            static_cast<int64_t>(slot_id & 0xFFFFFu);
 }
 
-// Installs DOM.*, Accessibility.*, and KovaDev.getNodeProvenance handlers onto CdpRouter.
+// Installs DOM.*, Accessibility.*, and KovaDev.{getNodeProvenance,configureRenderDiagnostics,
+// recordDirtyRenderSample,getRenderDiagnostics,queryVirtualRows} handlers onto CdpRouter (KOV-608, KOV-986).
 void install_cdp_dom_ax_handlers(CdpRouter& router);
 
 } // namespace kova::dev
