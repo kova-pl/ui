@@ -248,6 +248,7 @@ add_library(kova_dev STATIC
     src/dev/cdp_observation_barrier.cpp
     src/dev/cdp_incremental_refresh.cpp
     src/dev/cdp_resource_budget.cpp
+    src/dev/cdp_edit_batch_build.cpp
 )
 target_link_libraries(kova_dev PUBLIC kova_view_backend kova_obs
     PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
