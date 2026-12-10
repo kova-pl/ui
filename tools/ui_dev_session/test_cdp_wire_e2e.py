@@ -31,7 +31,9 @@ from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "ui_dev_session"))
+sys.path.insert(0, str(ROOT / "contracts" / "cdp-dev-session"))
 import launcher  # noqa: E402
+import verify as cdp_contract_verify  # noqa: E402
 from pinned_agent_client import PinnedAgentCdpClient, verify_upgrade_compatibility  # noqa: E402
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -437,6 +439,31 @@ def main() -> int:
             pinned.click_widget(btns[0])
             _, snap_after_pinned = http_json(f"{url_a}/snapshot?target_id={gen2_tid}")
             assert snap_after_pinned["button_clicks"] == 2
+            ws_a_gen2.call(
+                "KovaDev.publishBuildBatch",
+                {
+                    "sourceRevision": "a0b1c2d3",
+                    "buildIdentity": "bld_a0b1c2d3e4f5a0b1c2d3e4f5a0b1c2d3",
+                    "isCheckpoint": True,
+                },
+                session_id=sid_gen2,
+            )
+            barrier_res = ws_a_gen2.call(
+                "KovaDev.waitForFrameBarrier",
+                {
+                    "mode": "exact_build",
+                    "buildIdentity": "bld_a0b1c2d3e4f5a0b1c2d3e4f5a0b1c2d3",
+                },
+                session_id=sid_gen2,
+            )["result"]
+            assert barrier_res["status"] == "ready"
+            obs_schema = json.loads(
+                (ROOT / "contracts" / "cdp-dev-session" / "schemas" / "observation-envelope.v1.schema.json").read_text()
+            )
+            env = barrier_res["envelope"]
+            assert cdp_contract_verify.validate_observation(env) == []
+            assert set(env.keys()) == set(obs_schema["required"])
+            assert env["schema"] == "kova.ui.observation_envelope.v1"
 
             for c in clients:
                 try:
