@@ -243,6 +243,7 @@ add_library(kova_dev STATIC
     src/dev/native_ui_lifecycle_adapter.cpp
     src/dev/cdp_targeted_input.cpp
     src/dev/cdp_native_capture.cpp
+    src/dev/cdp_screencast.cpp
 )
 target_link_libraries(kova_dev PUBLIC kova_view_backend kova_obs
     PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
