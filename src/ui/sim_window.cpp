@@ -186,6 +186,11 @@ void apply_property(NodeSpec& n, const PropertyWrite& p) {
                 (n.primitive == PrimitiveKind::Canvas || n.primitive == PrimitiveKind::View),
                 "unbound HIR virtual accessibility provider");
         break;
+    case PropertyId::DrawSurfaceCapabilities:
+    case PropertyId::DrawSubtreeBoundary:
+        require(n.primitive == PrimitiveKind::Canvas || n.primitive == PrimitiveKind::View,
+                "invalid HIR draw surface target");
+        break;
     default: apply_style(n.style, p.property_id, p.value); break;
     }
 }
@@ -197,6 +202,8 @@ bool is_pure_style_or_cursor_prop(PropertyId prop) noexcept {
     case PropertyId::HeadingLevel:
     case PropertyId::RoleDescription:
     case PropertyId::VirtualAccessibility:
+    case PropertyId::DrawSurfaceCapabilities:
+    case PropertyId::DrawSubtreeBoundary:
     case PropertyId::ShaderSource:
     case PropertyId::ShaderUniforms:
         return false;
@@ -853,6 +860,11 @@ SimWindow::State::PlannedNode SimWindow::State::plan_node(
             require(p.value.bits == 1 && plan.virtual_accessibility &&
                     (plan.primitive == PrimitiveKind::Canvas || plan.primitive == PrimitiveKind::View),
                     "unbound HIR virtual accessibility provider");
+            return;
+        case PropertyId::DrawSurfaceCapabilities:
+        case PropertyId::DrawSubtreeBoundary:
+            require(plan.primitive == PrimitiveKind::Canvas || plan.primitive == PrimitiveKind::View,
+                    "invalid HIR draw surface target");
             return;
         default: break;
         }

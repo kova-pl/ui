@@ -106,7 +106,10 @@ void add_local_ui_sources(const Json& analysis, const LowerOptions& options, std
     }
     for (const auto& source : analysis.at("sources").items()) {
         const auto id = source.at("id").number<int64_t>();
-        if (!id || trusted.contains(*id) || source.at("package").text() != "x.ui" ||
+        const auto pkg_name = source.at("package").text();
+        if (!id || trusted.contains(*id) ||
+            (pkg_name != "x.ui" && pkg_name != "x.ui.gpu_view" &&
+             pkg_name != "x.infra.ui_drawn" && pkg_name != "x.terminal.view") ||
             source.at("from_dependency").flag()) continue;
         const auto path = fs::canonical(directory / source.at("path").text(), error);
         if (error || !fs::is_regular_file(path, error)) continue;
@@ -163,7 +166,8 @@ public:
         const auto package = function.at("package").text();
         auto name = function.at("name").text();
         if ((package == "x.ui.gpu_view" || package == "std.ui.gpu_view") && name == "GpuView") return "Canvas";
-        if (package == "x.infra.ui_drawn" && name == "DrawSurface") return "Canvas";
+        if (package == "x.infra.ui_drawn" && name == "DrawSurface") return "DrawSurface";
+        if (package == "x.terminal.view" && name == "TerminalView") return "DrawSurface";
         return package == "x.ui" ? name : std::string{};
     }
 
@@ -237,7 +241,7 @@ std::optional<PrimitiveKind> primitive(std::string_view builder) {
     if (builder == "Scroll") return Scroll;
     if (builder == "VirtualList") return VirtualList;
     if (builder == "Input") return Input;
-    if (builder == "Canvas") return Canvas;
+    if (builder == "Canvas" || builder == "DrawSurface") return Canvas;
     if (builder == "Overlay") return Overlay;
     return {};
 }
@@ -542,7 +546,7 @@ private:
         const bool height = number(field(style, "height")) >= 0 || (parent.row ? stretch : flex);
         if (scroll || node.primitive == PrimitiveKind::Overlay || (width && height)
             || number(field(style, "sized_by_parent")) == 1) node.boundary_flags |= BOUNDARY_RELAYOUT_RIGID;
-        if (scroll || number(field(style, "repaint_boundary")) == 1) node.boundary_flags |= BOUNDARY_REPAINT_LAYER;
+        if (scroll || builder == "DrawSurface" || number(field(style, "repaint_boundary")) == 1) node.boundary_flags |= BOUNDARY_REPAINT_LAYER;
         const auto direction = resolve(field(style, "direction"));
         const auto align = resolve(field(style, "align"));
         const auto axis = direction.at(2).text();
@@ -1019,6 +1023,27 @@ private:
         case PrimitiveKind::Scroll:
             property(node, props, "scroll_x", PropertyId::ScrollX);
             property(node, props, "scroll_y", PropertyId::ScrollY);
+            break;
+        case PrimitiveKind::Canvas:
+            if (builder == "DrawSurface") {
+                uint32_t cap_mask = 0x0107u;
+                if (const auto caps = resolve(field(props, "capabilities")); known_struct(caps)) {
+                    cap_mask = 0;
+                    if (number(field(caps, "requires_gpu")) != 0) cap_mask |= 0x01u;
+                    if (number(field(caps, "supports_hit_test")) != 0) cap_mask |= 0x02u;
+                    if (number(field(caps, "supports_a11y_bridge")) != 0) cap_mask |= 0x04u;
+                    const auto fb = resolve(field(caps, "fallback"));
+                    if (fb.op() == "enum") {
+                        const auto tag = integer(fb.at(3).text()).value_or(1);
+                        cap_mask |= static_cast<uint32_t>((tag & 0x03u) << 8);
+                    }
+                }
+                node.props.push_back(write(PropertyId::DrawSurfaceCapabilities, {CodecId::U32, cap_mask, {}}));
+                if (const auto sb = resolve(field(props, "subtree_boundary")); sb) {
+                    const uint64_t flag = (number(sb) == 1) ? 1u : 0u;
+                    node.props.push_back(write(PropertyId::DrawSubtreeBoundary, {CodecId::Bool, flag, {}}));
+                }
+            }
             break;
         default:
             break;
