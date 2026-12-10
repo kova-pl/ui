@@ -1,0 +1,262 @@
+//! Bounded dual-budget scrollback, reflow-tracked selection, cancelable search & OSC policy (KOV-1008).
+//! Enforces line+byte ring caps, idle RLE compression, and fail-closed OSC 52 / OSC 8 security guards.
+
+package x.terminal.core.scrollback_search
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, byte_slice}
+
+pub struct ScrollbackBudgetConfig {
+    pub max_lines: u32 = 10000,
+    pub max_bytes: u64 = 16777216,
+    pub idle_compress_threshold_ms: u64 = 1500,
+}
+
+pub struct TrackedGridAnchor {
+    pub logical_line_id: u64,
+    pub logical_col_offset: u32,
+}
+
+pub struct ReflowedGridPos {
+    pub logical_line_id: u64,
+    pub wrapped_row_offset: u32,
+    pub wrapped_col: u32,
+}
+
+pub struct ReflowedSelectionSpan {
+    pub start_pos: ReflowedGridPos,
+    pub end_pos: ReflowedGridPos,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn reflow_anchor_for_columns(anchor: TrackedGridAnchor, new_cols: u32) -> ReflowedGridPos {
+    let safe_cols: u32 = if new_cols == 0 { 1 } else { new_cols }
+    return ReflowedGridPos {
+        logical_line_id: anchor.logical_line_id,
+        wrapped_row_offset: anchor.logical_col_offset / safe_cols,
+        wrapped_col: anchor.logical_col_offset % safe_cols,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn reflow_selection_for_columns(
+    start_anchor: TrackedGridAnchor,
+    end_anchor: TrackedGridAnchor,
+    new_cols: u32,
+) -> ReflowedSelectionSpan {
+    return ReflowedSelectionSpan {
+        start_pos: reflow_anchor_for_columns(start_anchor, new_cols),
+        end_pos: reflow_anchor_for_columns(end_anchor, new_cols),
+    }
+}
+
+pub struct ScrollbackLineEntry {
+    pub line_id: u64,
+    pub raw_bytes: u32,
+    pub resident_bytes: u32,
+    pub compressed: bool = false,
+}
+
+pub struct ScrollbackRingModel {
+    pub max_lines: u32,
+    pub max_bytes: u64,
+    pub idle_compress_threshold_ms: u64,
+    pub head_idx: i64 = 0,
+    pub active_lines: u32 = 0,
+    pub active_bytes: u64 = 0,
+    pub evicted_lines: u64 = 0,
+    pub compressed_saved_bytes: u64 = 0,
+    pub entries: Vec[ScrollbackLineEntry],
+}
+
+impl ScrollbackRingModel {
+    pub fn create(cfg: ScrollbackBudgetConfig) -> ScrollbackRingModel {
+        let cap: i64 = if cfg.max_lines > 1024 { 1024 } else { (cfg.max_lines as i64) + 4 }
+        return ScrollbackRingModel {
+            max_lines: if cfg.max_lines == 0 { 1 } else { cfg.max_lines },
+            max_bytes: if cfg.max_bytes < 64 { 64 } else { cfg.max_bytes },
+            idle_compress_threshold_ms: cfg.idle_compress_threshold_ms,
+            entries: Vec[ScrollbackLineEntry].with_capacity(cap),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.entries.destroy()
+    }
+
+    pub fn push_evicted_line(mut self, line_id: u64, raw_bytes: u32) -> void {
+        let clamped_bytes: u32 = if (raw_bytes as u64) > self.max_bytes {
+            self.max_bytes as u32
+        } else {
+            raw_bytes
+        }
+        self.entries.push(ScrollbackLineEntry {
+            line_id: line_id,
+            raw_bytes: clamped_bytes,
+            resident_bytes: clamped_bytes,
+            compressed: false,
+        })
+        self.active_lines = self.active_lines + 1
+        self.active_bytes = self.active_bytes + (clamped_bytes as u64)
+
+        while self.active_lines > 0 &&
+            (self.active_lines > self.max_lines || self.active_bytes > self.max_bytes) {
+            let oldest = self.entries.get(self.head_idx) ?? { break }
+            let sub = oldest.resident_bytes as u64
+            self.active_bytes = if self.active_bytes >= sub { self.active_bytes - sub } else { 0 }
+            self.active_lines = self.active_lines - 1
+            self.head_idx = self.head_idx + 1
+            self.evicted_lines = self.evicted_lines + 1
+        }
+    }
+
+    // Idle RLE cell compression trims repeated blank/styled spans without losing logical lines.
+    pub fn run_idle_compression(mut self, idle_duration_ms: u64) -> u64 {
+        if idle_duration_ms < self.idle_compress_threshold_ms {
+            return 0
+        }
+        let mut saved: u64 = 0
+        let mut i: i64 = self.head_idx
+        while i < self.entries.len() {
+            let item = self.entries.get(i) ?? { break }
+            if !item.compressed && item.resident_bytes > 32 {
+                let comp_bytes: u32 = (item.resident_bytes / 3) + 12
+                if comp_bytes < item.resident_bytes {
+                    let delta = (item.resident_bytes - comp_bytes) as u64
+                    let _ = self.entries.set(i, ScrollbackLineEntry {
+                        line_id: item.line_id,
+                        raw_bytes: item.raw_bytes,
+                        resident_bytes: comp_bytes,
+                        compressed: true,
+                    })
+                    self.active_bytes = if self.active_bytes >= delta { self.active_bytes - delta } else { 0 }
+                    self.compressed_saved_bytes = self.compressed_saved_bytes + delta
+                    saved = saved + delta
+                }
+            }
+            i = i + 1
+        }
+        return saved
+    }
+}
+
+pub enum SearchTaskStatus {
+    Running,
+    Completed,
+    Canceled,
+}
+
+pub struct IncrementalSearchTask {
+    pub query_generation: u64,
+    pub total_lines: u64,
+    pub scanned_lines: u64 = 0,
+    pub match_count: u64 = 0,
+    pub status: SearchTaskStatus = SearchTaskStatus.Running,
+}
+
+impl IncrementalSearchTask {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn start(query_generation: u64, total_lines: u64) -> IncrementalSearchTask {
+        let init_status = if total_lines == 0 {
+            SearchTaskStatus.Completed
+        } else {
+            SearchTaskStatus.Running
+        }
+        return IncrementalSearchTask {
+            query_generation: query_generation,
+            total_lines: total_lines,
+            status: init_status,
+        }
+    }
+
+    pub fn tick(mut self, chunk_line_budget: u64, matches_found_in_chunk: u64) -> SearchTaskStatus {
+        if self.status != SearchTaskStatus.Running {
+            return self.status
+        }
+        let step: u64 = if chunk_line_budget == 0 { 1 } else { chunk_line_budget }
+        let next_scanned = self.scanned_lines + step
+        self.match_count = self.match_count + matches_found_in_chunk
+        if next_scanned >= self.total_lines {
+            self.scanned_lines = self.total_lines
+            self.status = SearchTaskStatus.Completed
+        } else {
+            self.scanned_lines = next_scanned
+        }
+        return self.status
+    }
+
+    pub fn cancel(mut self) -> void {
+        if self.status == SearchTaskStatus.Running {
+            self.status = SearchTaskStatus.Canceled
+        }
+    }
+}
+
+pub struct OscSecurityPolicy {
+    pub allow_osc52_write: bool = false,
+    pub allow_osc52_read: bool = false,
+    pub max_osc52_payload_bytes: u32 = 65536,
+    pub max_osc8_uri_bytes: u32 = 2048,
+}
+
+pub enum OscEffectDecision {
+    Allowed,
+    DeniedUnauthorized,
+    DeniedOversized,
+    DeniedUnsafeScheme,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn evaluate_osc52_clipboard(
+    policy: OscSecurityPolicy,
+    is_read_request: bool,
+    payload_bytes: u32,
+) -> OscEffectDecision {
+    if is_read_request {
+        return if policy.allow_osc52_read {
+            OscEffectDecision.Allowed
+        } else {
+            OscEffectDecision.DeniedUnauthorized
+        }
+    }
+    if !policy.allow_osc52_write {
+        return OscEffectDecision.DeniedUnauthorized
+    }
+    if payload_bytes > policy.max_osc52_payload_bytes {
+        return OscEffectDecision.DeniedOversized
+    }
+    return OscEffectDecision.Allowed
+}
+
+pub fn evaluate_osc8_hyperlink(policy: OscSecurityPolicy, uri: String) -> OscEffectDecision {
+    let n = byte_len(uri)
+    if n == 0 {
+        return OscEffectDecision.Allowed
+    }
+    if (n as u32) > policy.max_osc8_uri_bytes {
+        return OscEffectDecision.DeniedOversized
+    }
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(uri, i)
+        if b <= 0x20 || b == 0x7f {
+            return OscEffectDecision.DeniedUnsafeScheme
+        }
+        i = i + 1
+    }
+    let ok_https = n > 8 && byte_slice(uri, 0, 8) == "https://"
+    let ok_http = n > 7 && byte_slice(uri, 0, 7) == "http://"
+    let ok_mailto = n > 7 && byte_slice(uri, 0, 7) == "mailto:"
+    if ok_https || ok_http || ok_mailto {
+        return OscEffectDecision.Allowed
+    }
+    return OscEffectDecision.DeniedUnsafeScheme
+}
