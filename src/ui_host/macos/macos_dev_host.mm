@@ -98,6 +98,7 @@ struct MountedMacWindow {
     std::unique_ptr<SimWindow> sim;
     std::unique_ptr<MacOsNativeHost> host;
     NodeId root = kNoNode;
+    NodeId prepended_banner = kNoNode;
     NodeId header_text = kNoNode;
     NodeId button = kNoNode;
     NodeId button_label = kNoNode;
@@ -321,6 +322,101 @@ public:
                 out_detail = "text=" + win.host->text_of(win.input);
                 return true;
             }
+            if (action == "input.set_selection") {
+                const auto sep = payload.find(':');
+                if (sep != std::string_view::npos) {
+                    try {
+                        win.snapshot.selection_start = static_cast<uint32_t>(std::stoul(std::string(payload.substr(0, sep))));
+                        win.snapshot.selection_end = static_cast<uint32_t>(std::stoul(std::string(payload.substr(sep + 1))));
+                    } catch (...) {
+                        win.snapshot.selection_start = 0;
+                        win.snapshot.selection_end = 0;
+                    }
+                }
+                out_detail = "selection=" + std::to_string(win.snapshot.selection_start) + ":" +
+                             std::to_string(win.snapshot.selection_end);
+                return true;
+            }
+            if (action == "header.set_text") {
+                win.snapshot.header_override = std::string(payload);
+                const std::string txt = win.snapshot.header_override.empty()
+                                            ? load_resource_label(win.launch_cfg)
+                                            : win.snapshot.header_override;
+                win.snapshot.loaded_resource_label = txt;
+                win.sim->set_text(win.header_text, txt);
+                win.host->apply(win.sim->commit());
+                out_detail = "header=" + txt;
+                return true;
+            }
+            if (action == "button.set_label") {
+                win.snapshot.button_label_override = std::string(payload);
+                const std::string lbl = win.snapshot.button_label_override.empty()
+                                            ? ("Clicks: " + std::to_string(win.snapshot.button_clicks))
+                                            : win.snapshot.button_label_override;
+                win.sim->set_text(win.button_label, lbl);
+                win.host->apply(win.sim->commit());
+                out_detail = "button_label=" + lbl;
+                return true;
+            }
+            if (action == "button.set_width") {
+                float bw = 180.0f;
+                try { bw = std::max(40.0f, std::stof(std::string(payload))); } catch (...) { bw = 180.0f; }
+                win.snapshot.button_width = bw;
+                Style bs;
+                bs.width = bw;
+                bs.height = 32.0f;
+                win.sim->set_style(win.button, bs);
+                win.sim->set_style(win.button_label, bs);
+                win.host->apply(win.sim->commit());
+                out_detail = "button_width=" + std::to_string(bw);
+                return true;
+            }
+            if (action == "scene.prepend_banner") {
+                win.snapshot.prepended_banner_text = std::string(payload);
+                if (payload.empty()) {
+                    if (win.prepended_banner != kNoNode) {
+                        auto& rch = win.meta[win.root].children;
+                        rch.erase(std::remove(rch.begin(), rch.end(), win.prepended_banner), rch.end());
+                        win.meta.erase(win.prepended_banner);
+                        win.sim->remove_node(win.prepended_banner);
+                        win.prepended_banner = kNoNode;
+                        win.host->apply(win.sim->commit());
+                    }
+                } else {
+                    if (win.prepended_banner == kNoNode) {
+                        NodeSpec spec;
+                        spec.primitive = PrimitiveKind::Text;
+                        spec.role = Role::Heading;
+                        spec.name = "PrependedBanner";
+                        spec.text = std::string(payload);
+                        spec.style.width = 480.0f;
+                        spec.style.height = 28.0f;
+                        win.prepended_banner = win.sim->create_node(win.root, std::move(spec), win.header_text);
+                        MacNodeMeta m;
+                        m.parent = win.root;
+                        m.primitive = PrimitiveKind::Text;
+                        m.role = Role::Heading;
+                        m.name = "PrependedBanner";
+                        m.generation = win.next_node_gen++;
+                        m.template_id = "tpl_prepended_banner";
+                        m.instance_id = "inst_banner_0";
+                        m.provenance.resolved = true;
+                        m.provenance.relative_file = "app/dev_view.kova";
+                        m.provenance.line = 12;
+                        m.provenance.column = 9;
+                        m.provenance.build_source_revision = win.launch_cfg.source_revision;
+                        m.provenance.build_identity = win.launch_cfg.build_identity;
+                        win.meta[win.prepended_banner] = std::move(m);
+                        auto& rch = win.meta[win.root].children;
+                        rch.insert(rch.begin(), win.prepended_banner);
+                    } else {
+                        win.sim->set_text(win.prepended_banner, std::string(payload));
+                    }
+                    win.host->apply(win.sim->commit());
+                }
+                out_detail = "banner=" + win.snapshot.prepended_banner_text;
+                return true;
+            }
             if (action == "scroll.set_y") {
                 float y = 0.0f;
                 try {
@@ -328,10 +424,14 @@ public:
                 } catch (...) {
                     y = 0.0f;
                 }
+                const float cur_y = win.meta[win.scroll].scroll_y;
+                const float dy = y - cur_y;
                 win.snapshot.scroll_y = y;
                 win.meta[win.scroll].scroll_y = y;
-                win.sim->scroll_node(win.scroll, 0.0f, y);
-                win.host->apply(win.sim->last_batch());
+                if (dy != 0.0f) {
+                    win.sim->scroll_node(win.scroll, 0.0f, dy);
+                    win.host->apply(win.sim->last_batch());
+                }
                 out_detail = "scroll_y=" + std::to_string(y);
                 return true;
             }
@@ -430,25 +530,75 @@ public:
                 try { win.snapshot.scroll_y = std::stof(scroll_s); } catch (...) { win.snapshot.scroll_y = 0.0f; }
                 win.snapshot.popup_open = (popup_s == "1");
                 win.snapshot.input_text = input_s;
+                win.snapshot.selection_start = 0;
+                win.snapshot.selection_end = 0;
+                win.snapshot.header_override.clear();
+                win.snapshot.button_label_override.clear();
+                win.snapshot.prepended_banner_text.clear();
+                win.snapshot.button_width = 180.0f;
+                if (win.prepended_banner != kNoNode) {
+                    auto& rch = win.meta[win.root].children;
+                    rch.erase(std::remove(rch.begin(), rch.end(), win.prepended_banner), rch.end());
+                    win.meta.erase(win.prepended_banner);
+                    win.sim->remove_node(win.prepended_banner);
+                    win.prepended_banner = kNoNode;
+                }
+                Style default_bs;
+                default_bs.width = 180.0f;
+                default_bs.height = 32.0f;
+                win.sim->set_style(win.button, default_bs);
+                win.sim->set_style(win.button_label, default_bs);
+                win.snapshot.loaded_resource_label = load_resource_label(win.launch_cfg);
+                win.sim->set_text(win.header_text, win.snapshot.loaded_resource_label);
 
                 for (auto& [_, m] : win.meta) {
                     m.generation = win.next_node_gen++;
                     m.enabled = true;
                     m.focused = false;
                 }
+                const float prev_mac_sy = win.meta[win.scroll].scroll_y;
                 win.meta[win.scroll].scroll_y = win.snapshot.scroll_y;
                 win.sim->set_subtree_inactive(win.button, false);
                 win.sim->set_text(win.button_label, "Clicks: " + std::to_string(win.snapshot.button_clicks));
                 win.sim->set_text(win.input, win.snapshot.input_text);
                 win.host->apply(win.sim->commit());
-                win.sim->scroll_node(win.scroll, 0.0f, win.snapshot.scroll_y);
-                win.host->apply(win.sim->last_batch());
+                if (win.snapshot.scroll_y - prev_mac_sy != 0.0f) {
+                    win.sim->scroll_node(win.scroll, 0.0f, win.snapshot.scroll_y - prev_mac_sy);
+                    win.host->apply(win.sim->last_batch());
+                }
                 if (win.snapshot.popup_open) {
                     win.host->present_confirmation("Fixture Popup");
                 } else {
                     win.host->dismiss_confirmation();
                 }
                 out_detail = "fixture=" + fx_id;
+                return true;
+            }
+            if (action == "scene.sync_code_epoch") {
+                std::istringstream iss{std::string(payload)};
+                std::string srev, bid, rpath;
+                std::getline(iss, srev);
+                std::getline(iss, bid);
+                std::getline(iss, rpath);
+                if (!srev.empty()) win.launch_cfg.source_revision = srev;
+                if (!bid.empty()) win.launch_cfg.build_identity = bid;
+                if (!rpath.empty()) win.launch_cfg.resource_path = rpath;
+                if (win.row_nodes.size() > 3 && win.snapshot.scroll_items.size() > 3) {
+                    win.snapshot.scroll_items[2] = "Item 2 — " + win.launch_cfg.source_revision;
+                    win.snapshot.scroll_items[3] = "Item 3 — " + win.launch_cfg.build_identity;
+                    if (win.meta.contains(win.row_nodes[2]) && !win.meta[win.row_nodes[2]].children.empty()) {
+                        win.sim->set_text(win.meta[win.row_nodes[2]].children.front(), win.snapshot.scroll_items[2]);
+                    }
+                    if (win.meta.contains(win.row_nodes[3]) && !win.meta[win.row_nodes[3]].children.empty()) {
+                        win.sim->set_text(win.meta[win.row_nodes[3]].children.front(), win.snapshot.scroll_items[3]);
+                    }
+                    if (!rpath.empty() && win.snapshot.header_override.empty()) {
+                        win.snapshot.loaded_resource_label = load_resource_label(win.launch_cfg);
+                        win.sim->set_text(win.header_text, win.snapshot.loaded_resource_label);
+                    }
+                    win.host->apply(win.sim->commit());
+                }
+                out_detail = "synced_epoch";
                 return true;
             }
             if (action == "accessibility.tree") {

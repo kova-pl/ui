@@ -186,10 +186,16 @@ struct DevSceneNodeSnapshot {
 struct MinimalDevAppSnapshot {
     uint64_t button_clicks = 0;
     std::string input_text;
+    uint32_t selection_start = 0;
+    uint32_t selection_end = 0;
     std::vector<std::string> scroll_items;
     float scroll_y = 0.0f;
     bool popup_open = false;
     std::string loaded_resource_label;
+    std::string header_override;
+    std::string button_label_override;
+    std::string prepended_banner_text;
+    float button_width = 180.0f;
 };
 
 // Formal host adapter interface replacing temporary research adapters.

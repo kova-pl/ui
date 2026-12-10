@@ -498,6 +498,58 @@ bool HeadlessDevHostAdapter::dispatch_window_action(std::string_view target_id,
         out_detail = "text=" + app.input_text;
         return true;
     }
+    if (action == "input.set_selection") {
+        const auto sep = payload.find(':');
+        if (sep != std::string_view::npos) {
+            try {
+                app.selection_start = static_cast<uint32_t>(std::stoul(std::string(payload.substr(0, sep))));
+                app.selection_end = static_cast<uint32_t>(std::stoul(std::string(payload.substr(sep + 1))));
+            } catch (...) {
+                app.selection_start = 0;
+                app.selection_end = 0;
+            }
+        }
+        out_detail = "selection=" + std::to_string(app.selection_start) + ":" + std::to_string(app.selection_end);
+        return true;
+    }
+    if (action == "header.set_text") {
+        app.header_override = std::string(payload);
+        if (!app.header_override.empty()) {
+            app.loaded_resource_label = app.header_override;
+        }
+        out_detail = "header=" + app.loaded_resource_label;
+        return true;
+    }
+    if (action == "button.set_label") {
+        app.button_label_override = std::string(payload);
+        out_detail = "button_label=" + app.button_label_override;
+        return true;
+    }
+    if (action == "button.set_width") {
+        try {
+            app.button_width = std::max(40.0f, std::stof(std::string(payload)));
+        } catch (...) {
+            app.button_width = 180.0f;
+        }
+        out_detail = "button_width=" + std::to_string(app.button_width);
+        return true;
+    }
+    if (action == "scene.prepend_banner") {
+        app.prepended_banner_text = std::string(payload);
+        out_detail = "banner=" + app.prepended_banner_text;
+        return true;
+    }
+    if (action == "scene.sync_code_epoch") {
+        std::istringstream iss{std::string(payload)};
+        std::string srev, bid, rpath;
+        std::getline(iss, srev);
+        std::getline(iss, bid);
+        std::getline(iss, rpath);
+        if (app.scroll_items.size() > 2 && !srev.empty()) app.scroll_items[2] = "Row 2 — " + srev;
+        if (app.scroll_items.size() > 3 && !bid.empty()) app.scroll_items[3] = "Row 3 — " + bid;
+        out_detail = "synced_epoch";
+        return true;
+    }
     if (action == "scroll.set_y") {
         try {
             app.scroll_y = std::stof(std::string(payload));
@@ -530,6 +582,12 @@ bool HeadlessDevHostAdapter::dispatch_window_action(std::string_view target_id,
         try { app.scroll_y = std::stof(scroll_s); } catch (...) { app.scroll_y = 0.0f; }
         app.popup_open = (popup_s == "1");
         app.input_text = input_s;
+        app.selection_start = 0;
+        app.selection_end = 0;
+        app.header_override.clear();
+        app.button_label_override.clear();
+        app.prepended_banner_text.clear();
+        app.button_width = 180.0f;
         out_detail = "fixture=" + fx_id;
         return true;
     }
@@ -770,6 +828,15 @@ void DevHostProcess::apply_in_place_code_epoch(std::string new_source_revision,
     if (!new_source_revision.empty()) config_.source_revision = std::move(new_source_revision);
     if (!new_build_identity.empty()) config_.build_identity = std::move(new_build_identity);
     if (!new_resource_path.empty()) config_.resource_path = std::move(new_resource_path);
+    if (adapter_) {
+        const std::string payload = config_.source_revision + "\n" + config_.build_identity + "\n" + config_.resource_path;
+        for (const auto& w : windows_) {
+            if (w.open) {
+                std::string ignored;
+                (void)adapter_->dispatch_window_action(w.target_id, "scene.sync_code_epoch", payload, ignored);
+            }
+        }
+    }
     code_epoch_ += 1;
     state_revision_ += 1;
     frame_id_ += 1;
