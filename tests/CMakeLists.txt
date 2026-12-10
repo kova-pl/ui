@@ -27,6 +27,10 @@ set(KOVA_UI_SIM_EVIDENCE "${PROJECT_BINARY_DIR}/.kova-cache/ui-evidence.jsonl")
 
 kova_ui_test(kova_ui_layout_parity_tests test_layout_parity.cpp kova_ui)
 kova_ui_test(kova_ui_motion_tests test_ui_motion.cpp kova_ui)
+add_executable(kova_app_infra_stage1_tests test_app_infra_stage1.cpp)
+target_link_libraries(kova_app_infra_stage1_tests PRIVATE kova_ui kova_view_backend)
+add_test(NAME kova_app_infra_stage1_tests COMMAND kova_app_infra_stage1_tests)
+
 kova_ui_test(kova_ui_host_c_abi_tests test_ui_host_c_abi.cpp kova_ui)
 kova_ui_test(test_ui_host_android test_ui_host_android.cpp kova_ui_host_android)
 
