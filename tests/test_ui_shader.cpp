@@ -282,7 +282,7 @@ fn card() -> UiNode {
     const auto& errors = report.at("diagnostics").items();
     require(errors.size() == 1 && errors.front().at("file").text() == "shader.kova" &&
             errors.front().at("code").text() == "E_UI_WGSL_INVALID" &&
-            errors.front().at("line").number<uint32_t>() == 3 &&
+            errors.front().at("line").number<uint32_t>() == 4 &&
             errors.front().at("col").number<size_t>() == column, result.out);
     for (const auto& target : {Arguments{}, Arguments{"--target=web"}}) {
         Arguments build{"build", source.string()};
