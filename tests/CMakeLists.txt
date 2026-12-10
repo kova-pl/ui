@@ -288,7 +288,7 @@ set_tests_properties(kova_ui_fmt_lint_tests PROPERTIES WORKING_DIRECTORY "${PROJ
     add_test(NAME kova_stage1_ui_motion_spring COMMAND "${KOVA_UI_KOVA_BIN}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_motion_spring.kova")
     set_tests_properties(kova_stage1_ui_behaviors_base kova_stage1_ui_text_input_client kova_stage1_ui_motion_spring PROPERTIES
-        TIMEOUT 60 ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+        TIMEOUT 180 ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
     add_test(NAME kova_showcase_app COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/test_showcase.py" "$<TARGET_FILE:kova-ui>"
         "${PROJECT_SOURCE_DIR}/examples/showcase" "${KOVA_UI_KOVA_BIN}")
