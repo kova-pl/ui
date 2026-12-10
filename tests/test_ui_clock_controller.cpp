@@ -144,7 +144,9 @@ fn test_system_clock() {
     assert_eq(clock.now_ms(), 1012 as u64)
 }
 
-@pure @no_alloc @no_suspend
+@pure
+@no_alloc
+@no_suspend
 fn validate_value(value: i64, change: ChangeMeta) -> Result[void, String] {
     if value < 0 {
         return Err("value must be nonnegative")
@@ -186,7 +188,7 @@ fn apply_after_suspension(
             started.complete()
             // The other task can signal resume only after this task yields
             // the sole worker in wait().
-            resume.wait() catch |_| { assert_msg(false, "resume failed") }
+            resume.wait() catch { assert_msg(false, "resume failed") }
             let scoped = ChangeMeta.from_current(change.reason, change.committed)
             expect_source(scoped.source, change.source)
             with (UI_CHANGE_SOURCE: ChangeSource.Programmatic) {
@@ -199,14 +201,14 @@ fn apply_after_suspension(
                 }
             }
         }
-    }) catch |_| { assert_msg(false, "could not spawn action") }
+    }) catch { assert_msg(false, "could not spawn action") }
     tasks.spawn(move || {
-        started.wait() catch |_| { assert_msg(false, "action did not start") }
+        started.wait() catch { assert_msg(false, "action did not start") }
         if unmount_before_resume {
             controller.unmount()
         }
         resume.complete()
-    }) catch |_| { assert_msg(false, "could not spawn resumer") }
+    }) catch { assert_msg(false, "could not spawn resumer") }
     assert(tasks.join(0))
 }
 
