@@ -6,6 +6,7 @@
 #include "kova/dev/cdp_native_capture.hpp"
 #include "kova/dev/cdp_observation_barrier.hpp"
 #include "kova/dev/cdp_incremental_refresh.hpp"
+#include "kova/dev/cdp_resource_budget.hpp"
 #include "kova/dev/cdp_targeted_input.hpp"
 #include "kova/dev/macos_dev_host.hpp"
 
@@ -371,6 +372,8 @@ int main(int argc, char** argv) {
     kova::dev::install_cdp_observation_barrier_handlers(router, barrier_mgr);
     kova::dev::CdpIncrementalRefreshRouter refresh_mgr(session, capture_mgr, barrier_mgr, false);
     kova::dev::install_cdp_incremental_refresh_handlers(router, refresh_mgr, make_host_adapter);
+    kova::dev::CdpResourceBudgetManager budget_mgr(session, router);
+    kova::dev::install_cdp_resource_budget_handlers(router, budget_mgr);
 
     const std::string manifest = session.active_process()->manifest_json();
     if (!config.manifest_path.empty()) {
