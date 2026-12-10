@@ -391,9 +391,7 @@ std::string DevHostCapabilityManifest::to_json() const {
 
 std::string DevHostCapabilityManifest::to_cdp_capabilities_json() const {
     const std::string_view page_status =
-        (query_capability("foreground_window_capture") != CapabilityStatus::Unsupported)
-            ? "partial"
-            : "unsupported";
+        (backend != "headless_cdp_harness") ? "partial" : "unsupported";
     const std::string_view ax_status =
         (query_capability("native_accessibility_tree") == CapabilityStatus::Supported)
             ? "supported"

@@ -1,3 +1,4 @@
+#include "kova/dev/cdp_client_compat.hpp"
 #include "kova/dev/cdp_dom_ax.hpp"
 #include "kova/dev/cdp_reload_baseline.hpp"
 #include "kova/dev/cdp_router.hpp"
@@ -360,6 +361,8 @@ int main(int argc, char** argv) {
     kova::dev::install_cdp_native_capture_handlers(router, capture_mgr);
     kova::dev::CdpScreencastManager screencast_mgr(session, router, capture_mgr);
     kova::dev::install_cdp_screencast_handlers(router, screencast_mgr);
+    kova::dev::CdpClientCompatFacade compat_facade(session, router);
+    kova::dev::install_cdp_client_compat_handlers(router, compat_facade);
 
     const std::string manifest = session.active_process()->manifest_json();
     if (!config.manifest_path.empty()) {
