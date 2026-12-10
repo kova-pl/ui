@@ -1,0 +1,226 @@
+//! Idle-gated native UI command editor & VirtualList-virtualized command block view (KOV-1010).
+//! Disables native editor whenever shell is running, in password/no-echo mode, in TUI, or unverified.
+
+package x.terminal.workbench.command_editor_blocks
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_len, byte_slice}
+import x.terminal.view.terminal_view.{TerminalView, TerminalViewProps}
+import x.terminal.workbench.block_index.{ShellIntegrationPhase}
+import x.ui.{
+    Column, ColumnProps, Container, ContainerProps, FontToken, Input, InputProps, ListItems, Role,
+    Row, RowProps, Rx, Style, Text, TextProps, UiNode, VirtualList, VirtualListProps,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn can_enable_native_command_editor(
+    opt_in_shell_integration: bool,
+    phase: ShellIntegrationPhase,
+    alternate_screen_active: bool,
+    termios_echo_enabled: bool,
+    subshell_or_ssh_unverified: bool,
+) -> bool {
+    if !opt_in_shell_integration {
+        return false
+    }
+    if alternate_screen_active || !termios_echo_enabled || subshell_or_ssh_unverified {
+        return false
+    }
+    return phase == ShellIntegrationPhase.CommandInputIdle
+}
+
+pub enum CommandEditorAction {
+    UpdateBufferOnly,
+    SubmitCommandToPty(String),
+    SendRawCtrlCToPty,
+    BypassToRawTerminal,
+}
+
+pub struct NativeCommandEditorModel {
+    pub buffer: String = "",
+    pub caret_byte_offset: i64 = 0,
+    pub ime_preedit: String = "",
+    pub editor_enabled: bool = false,
+    pub history_cursor: i64 = -1,
+    pub history: Vec[String],
+}
+
+impl NativeCommandEditorModel {
+    pub fn create() -> NativeCommandEditorModel {
+        return NativeCommandEditorModel {
+            history: Vec[String].with_capacity(32),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.history.destroy()
+    }
+
+    pub fn sync_shell_state(
+        mut self,
+        opt_in_shell_integration: bool,
+        phase: ShellIntegrationPhase,
+        alternate_screen_active: bool,
+        termios_echo_enabled: bool,
+        subshell_or_ssh_unverified: bool,
+    ) -> bool {
+        self.editor_enabled = can_enable_native_command_editor(
+            opt_in_shell_integration,
+            phase,
+            alternate_screen_active,
+            termios_echo_enabled,
+            subshell_or_ssh_unverified,
+        )
+        return self.editor_enabled
+    }
+
+    pub fn set_text(mut self, text: String) -> void {
+        self.buffer = text
+        self.caret_byte_offset = byte_len(text)
+    }
+
+    // Multiline Shift+Enter inserts literal newline into command editor without premature execution.
+    pub fn insert_multiline_newline(mut self) -> void {
+        self.buffer = self.buffer + "\n"
+        self.caret_byte_offset = byte_len(self.buffer)
+    }
+
+    pub fn suggest_from_history(self) -> Option[String] {
+        let prefix_n = byte_len(self.buffer)
+        if prefix_n == 0 {
+            return None
+        }
+        let mut i: i64 = self.history.len() - 1
+        while i >= 0 {
+            let entry = self.history.get(i) ?? { break }
+            if byte_len(entry) > prefix_n && byte_slice(entry, 0, prefix_n) == self.buffer {
+                return Some(entry)
+            }
+            i = i - 1
+        }
+        return None
+    }
+
+    // Submitting command immediately switches out of native editor into raw PTY execution mode.
+    pub fn submit_command(mut self) -> CommandEditorAction {
+        if !self.editor_enabled {
+            return CommandEditorAction.BypassToRawTerminal
+        }
+        let cmd = self.buffer
+        if byte_len(cmd) > 0 {
+            self.history.push(cmd)
+        }
+        self.buffer = ""
+        self.caret_byte_offset = 0
+        self.ime_preedit = ""
+        self.history_cursor = -1
+        self.editor_enabled = false
+        return CommandEditorAction.SubmitCommandToPty(cmd + "\n")
+    }
+
+    pub fn handle_ctrl_c(mut self) -> CommandEditorAction {
+        self.buffer = ""
+        self.caret_byte_offset = 0
+        self.ime_preedit = ""
+        self.editor_enabled = false
+        return CommandEditorAction.SendRawCtrlCToPty
+    }
+}
+
+pub struct VirtualBlockRow {
+    pub row_index: i64,
+    pub block_id: u64,
+    pub is_header: bool,
+    pub cwd_or_line: String,
+    pub exit_code: i32 = 0,
+    pub collapsed: bool = false,
+}
+
+pub struct BlockWorkbenchProps {
+    pub session_id: u64,
+    pub rows: ListItems[VirtualBlockRow],
+    pub first_visible_row: i64 = 0,
+    pub visible_row_count: i64 = 24,
+    pub native_editor_active: bool = false,
+    pub editor_value: Rx[String],
+    pub history_hint: Rx[String],
+    pub on_editor_input: fn(String) -> void,
+    pub on_submit: fn() -> void,
+}
+
+// Virtualized Warp-style Block Workbench: instantiates only visible block header/body rows via VirtualList
+// while keeping the raw GPU TerminalView path and gating the native Input editor on verified shell idle state.
+pub fn BlockTerminalWorkbench(props: BlockWorkbenchProps) -> UiNode {
+    let block_list = VirtualList(VirtualListProps[VirtualBlockRow, i64] {
+        style: Style { flex: 1.0, height: 360 },
+        role: Role.List,
+        role_description: "Terminal Command Blocks",
+        items: Rx.const(props.rows.window(props.first_visible_row, props.visible_row_count)),
+        row_height: 22,
+        key: |r| r.row_index,
+        render_row: |r| {
+            if r.is_header {
+                let badge = if r.collapsed { "[+] " } else { "[-] " }
+                let status = " (exit " + fmt_i64(r.exit_code as i64) + ")"
+                Row(RowProps {
+                    style: Style { height: 22, gap: 8 },
+                    children: [
+                        Text(TextProps {
+                            text: Rx.const(badge + "#" + fmt_i64(r.block_id as i64) + " " + r.cwd_or_line + status),
+                            font: FontToken.Mono,
+                        }),
+                    ],
+                })
+            } else {
+                Text(TextProps {
+                    text: Rx.const(r.cwd_or_line),
+                    font: FontToken.Mono,
+                })
+            }
+        },
+    })
+
+    let raw_surface = TerminalView(TerminalViewProps {
+        session_id: props.session_id,
+        style: Style { height: 180 },
+        role_description: "Active Raw Terminal Stream",
+    })
+
+    if props.native_editor_active {
+        return Column(ColumnProps {
+            style: Style { width: 960, height: 620, gap: 6 },
+            children: [
+                block_list,
+                raw_surface,
+                Row(RowProps {
+                    style: Style { height: 40, gap: 8 },
+                    children: [
+                        Input(InputProps {
+                            style: Style { flex: 1.0, height: 34 },
+                            value: props.editor_value,
+                            placeholder: "Type shell command (Shift+Enter multiline)...",
+                            on_input: Some(props.on_editor_input),
+                        }),
+                        Text(TextProps { text: props.history_hint, font: FontToken.Mono }),
+                        Container(ContainerProps {
+                            role: Role.Button,
+                            on_click: Some(props.on_submit),
+                            children: [Text(TextProps { text: Rx[String].const("Run") })],
+                        }),
+                    ],
+                }),
+            ],
+        })
+    }
+
+    return Column(ColumnProps {
+        style: Style { width: 960, height: 620, gap: 6 },
+        children: [
+            block_list,
+            raw_surface,
+        ],
+    })
+}
