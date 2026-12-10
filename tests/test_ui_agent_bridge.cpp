@@ -1043,7 +1043,7 @@ fn main() {
     assert_eq(found.len(), 1)
     found.destroy()
     assert(commands.invoke_palette("save", path) && !commands.palette_open())
-    assert(enabled.apply_change(false, ChangeMeta.from_current(.Imperative, true)).is_ok())
+    assert(enabled.apply_change(false, ChangeMeta.programmatic(.Imperative, true)).is_ok())
     assert(!commands.dispatch_shortcut("Cmd+S", path))
     commands.destroy()
     enabled.destroy()
@@ -1057,7 +1057,7 @@ int run_kova(const std::filesystem::path& root, const std::filesystem::path& com
     const auto relative = fs::path("x") / "ui";
     const auto modules = fixture.path() / relative;
     fs::create_directories(modules);
-    for (const auto file : {"agent.kova", "command_reg.kova", "controller.kova", "history.kova", "observe.kova"})
+    for (const auto file : {"agent.kova", "command_reg.kova", "controller.kova", "effects.kova", "history.kova", "observe.kova"})
         fs::copy_file(root / relative / file, modules / file);
     write_file(fixture.path() / "main.kova", kova_program);
     const auto result = run_process(compiler, {"run", "main.kova"}, fixture.path());

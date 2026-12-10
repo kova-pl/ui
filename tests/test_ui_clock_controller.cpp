@@ -184,22 +184,15 @@ fn apply_after_suspension(
     }
 
     tasks.spawn(move || {
-        with (UI_CHANGE_SOURCE: change.source) {
-            started.complete()
-            // The other task can signal resume only after this task yields
-            // the sole worker in wait().
-            resume.wait() catch { assert_msg(false, "resume failed") }
-            let scoped = ChangeMeta.from_current(change.reason, change.committed)
-            expect_source(scoped.source, change.source)
-            with (UI_CHANGE_SOURCE: ChangeSource.Programmatic) {
-                match controller.apply_change(value, change) {
-                    Ok(_) => assert(!unmount_before_resume),
-                    Err(message) => {
-                        assert(unmount_before_resume)
-                        assert_eq(message, "unmounted")
-                    },
-                }
-            }
+        started.complete()
+        // The other task can signal resume only after this task yields.
+        resume.wait() catch { assert_msg(false, "resume failed") }
+        match controller.apply_change(value, change) {
+            Ok(_) => assert(!unmount_before_resume),
+            Err(message) => {
+                assert(unmount_before_resume)
+                assert_eq(message, "unmounted")
+            },
         }
     }) catch { assert_msg(false, "could not spawn action") }
     tasks.spawn(move || {
@@ -310,7 +303,7 @@ bool validate_source_contracts(const std::filesystem::path& root) {
         "pub fn create(",
         "pub fn apply_change(",
         "pub fn unmount(",
-        "UI_CHANGE_SOURCE",
+        "pub fn programmatic(",
     }) && valid;
     valid = require_fragments(program, "clock/controller fixture", {
         "import x.ui.clock",
@@ -345,7 +338,7 @@ int main(int argc, char** argv) {
     const ScratchDirectory fixture;
     const fs::path modules = fixture.path() / "x" / "ui";
     fs::create_directories(modules);
-    for (const auto name : {"clock.kova", "controller.kova"}) {
+    for (const auto name : {"clock.kova", "controller.kova", "effects.kova"}) {
         fs::copy_file(sources / name, modules / name);
     }
 
