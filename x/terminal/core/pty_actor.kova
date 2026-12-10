@@ -1,0 +1,130 @@
+//! Single-owner POSIX PTY session actor, bounded backpressure & lossless byte queue (KOV-1000).
+//! Serializes VT feeding on a single session owner without blocking UI threads or dropping PTY bytes.
+
+package x.terminal.core.pty_actor
+
+pub const DEFAULT_PTY_RING_CAPACITY_BYTES: u32 = 262144
+
+pub enum PtyLifecycleState {
+    SpawnedRunning,
+    BackpressuredReadPaused,
+    ChildExitedDraining,
+    ClosedReaped,
+}
+
+pub enum OscControlPolicy {
+    AllowTitleAndBellOnly,
+    AllowExplicitClipboardReadWrite,
+    DenyAllOscSideEffects,
+}
+
+pub enum PtyActorError {
+    ZeroQueueCapacity,
+    ActorAlreadyClosed,
+    BackpressurePauseRequired,
+    InvalidWinsize,
+}
+
+pub struct PtyActorState {
+    pub session_id: u64,
+    pub owner_actor_token: u64,
+    pub state: PtyLifecycleState = PtyLifecycleState.SpawnedRunning,
+    pub capacity_bytes: u32 = DEFAULT_PTY_RING_CAPACITY_BYTES,
+    pub queued_rx_bytes: u32 = 0,
+    pub pending_tx_bytes: u32 = 0,
+    pub total_fed_vt_bytes: u64 = 0,
+    pub dropped_bytes: u64 = 0,
+    pub cols: u16 = 80,
+    pub rows: u16 = 24,
+    pub exit_code: i32 = -1,
+    pub child_reaped: bool = false,
+    pub osc_policy: OscControlPolicy = OscControlPolicy.AllowTitleAndBellOnly,
+}
+
+impl PtyActorState {
+    pub fn create(
+        session_id: u64,
+        owner_token: u64,
+        cols: u16,
+        rows: u16,
+        capacity_bytes: u32,
+    ) -> Result[PtyActorState, PtyActorError] {
+        if capacity_bytes == 0 {
+            return Err(PtyActorError.ZeroQueueCapacity)
+        }
+        if cols == 0 || rows == 0 {
+            return Err(PtyActorError.InvalidWinsize)
+        }
+        return Ok(PtyActorState {
+            session_id: session_id,
+            owner_actor_token: owner_token,
+            capacity_bytes: capacity_bytes,
+            cols: cols,
+            rows: rows,
+        })
+    }
+
+    pub fn try_enqueue_pty_chunk(mut self, chunk_bytes: u32) -> Result[void, PtyActorError] {
+        if self.state == PtyLifecycleState.ClosedReaped {
+            return Err(PtyActorError.ActorAlreadyClosed)
+        }
+        if self.queued_rx_bytes + chunk_bytes > self.capacity_bytes {
+            self.state = PtyLifecycleState.BackpressuredReadPaused
+            return Err(PtyActorError.BackpressurePauseRequired)
+        }
+        self.queued_rx_bytes = self.queued_rx_bytes + chunk_bytes
+        return Ok(void)
+    }
+
+    pub fn drain_batched_to_vt(mut self, max_batch_bytes: u32) -> u32 {
+        let take: u32 = if self.queued_rx_bytes < max_batch_bytes { self.queued_rx_bytes } else { max_batch_bytes }
+        self.queued_rx_bytes = self.queued_rx_bytes - take
+        self.total_fed_vt_bytes = self.total_fed_vt_bytes + (take as u64)
+        if self.state == PtyLifecycleState.BackpressuredReadPaused &&
+            (self.queued_rx_bytes * 2) <= self.capacity_bytes {
+            self.state = PtyLifecycleState.SpawnedRunning
+        }
+        if self.state == PtyLifecycleState.ChildExitedDraining && self.queued_rx_bytes == 0 && self.child_reaped {
+            self.state = PtyLifecycleState.ClosedReaped
+        }
+        return take
+    }
+
+    pub fn record_partial_write(mut self, total_to_write: u32, written_now: u32) -> u32 {
+        let zero: u32 = 0
+        let rem: u32 = if total_to_write > written_now { total_to_write - written_now } else { zero }
+        self.pending_tx_bytes = self.pending_tx_bytes + rem
+        return self.pending_tx_bytes
+    }
+
+    pub fn flush_pending_tx(mut self, written_now: u32) -> u32 {
+        if written_now >= self.pending_tx_bytes {
+            self.pending_tx_bytes = 0
+        } else {
+            self.pending_tx_bytes = self.pending_tx_bytes - written_now
+        }
+        return self.pending_tx_bytes
+    }
+
+    pub fn apply_resize(mut self, cols: u16, rows: u16) -> Result[void, PtyActorError] {
+        if self.state == PtyLifecycleState.ClosedReaped {
+            return Err(PtyActorError.ActorAlreadyClosed)
+        }
+        if cols == 0 || rows == 0 {
+            return Err(PtyActorError.InvalidWinsize)
+        }
+        self.cols = cols
+        self.rows = rows
+        return Ok(void)
+    }
+
+    pub fn mark_child_reaped(mut self, exit_code: i32) -> void {
+        self.exit_code = exit_code
+        self.child_reaped = true
+        if self.queued_rx_bytes == 0 {
+            self.state = PtyLifecycleState.ClosedReaped
+        } else {
+            self.state = PtyLifecycleState.ChildExitedDraining
+        }
+    }
+}
