@@ -90,6 +90,23 @@ struct LiveControlStateSnapshot {
     float scroll_y = 0.0f;
     float width = 180.0f;
     std::string derived_output;
+
+    // Active CJK/JP IME composition state migrated across compatible hot refresh (KOV-978).
+    bool ime_composing = false;
+    std::string ime_preedit_text;
+    uint32_t ime_caret_start = 0;
+    uint32_t ime_caret_end = 0;
+};
+
+struct HotRefreshResourceLedgerSnapshot {
+    uint64_t shared_gpu_device_generation = 1;
+    uint64_t glyph_atlas_generation = 1;
+    uint32_t gpu_device_recreation_count = 0;
+    uint32_t compatible_refresh_count = 0;
+    uint32_t pending_retired_gpu_resources = 0;
+    uint64_t retire_required_gpu_fence = 0;
+    uint64_t completed_gpu_fence = 0;
+    uint32_t reclaimed_gpu_resources_total = 0;
 };
 
 struct IncrementalRefreshReceipt {
@@ -100,6 +117,15 @@ struct IncrementalRefreshReceipt {
     bool claims_sub_ms_compile_to_frame = false; // Honest boundary: never claims 1ms compile == 1ms frame
     bool state_reset = false;
     std::string fallback_reason = "none";
+
+    // KOV-978: Shared GPU/GlyphAtlas keepalive, fence-gated resource drain & IME preedit migration
+    uint64_t shared_gpu_device_generation = 1;
+    uint64_t glyph_atlas_generation = 1;
+    uint32_t gpu_device_recreation_count = 0;
+    uint32_t pending_retired_gpu_resources = 0;
+    uint64_t retire_required_gpu_fence = 0;
+    bool ime_preedit_preserved = false;
+    bool ime_preedit_canceled_on_incompatibility = false;
 
     std::vector<std::string> reused_keys;
     std::vector<std::string> remounted_keys;
@@ -120,8 +146,9 @@ struct CleanStartParityReport {
     std::string mismatch_detail;
 };
 
-// ADR-selected Incremental Refresh Router decoupled from code-loading mechanism and
-// wired directly to CdpObservationBarrierManager (KOV-624 / UI F5).
+// ADR-selected Incremental Refresh Router decoupled from code-loading mechanism,
+// enforcing shared GPU/GlyphAtlas keepalive, fence-gated old resource reclamation,
+// active IME preedit migration, and F2 observation barrier synchronization (KOV-624, KOV-978).
 class CdpIncrementalRefreshRouter {
 public:
     CdpIncrementalRefreshRouter(DevSession& session,
@@ -137,6 +164,18 @@ public:
                                      std::optional<uint32_t> selection_start,
                                      std::optional<uint32_t> selection_end,
                                      std::optional<float> scroll_y);
+
+    // Sets or clears active IME preedit composition state on a focused keyed control (KOV-978).
+    bool set_control_ime_preedit(std::string_view target_id,
+                                 std::string_view stable_key,
+                                 bool composing,
+                                 std::string preedit_text,
+                                 uint32_t caret_start,
+                                 uint32_t caret_end);
+
+    // Advances completed GPU submission fence and reclaims retired buffers/textures safely (KOV-978).
+    uint32_t advance_gpu_fence(uint64_t completed_fence);
+    [[nodiscard]] HotRefreshResourceLedgerSnapshot resource_ledger_snapshot() const;
 
     // Routes an incoming edit batch to KeyedIncrementalPatch or CleanResetRebuild, syncs native
     // controls, invalidates & recomputes modified derived functions, and crosses the F2 frame barrier.
@@ -188,12 +227,17 @@ private:
     std::string active_prepended_banner_;
     RefreshBatchSpec last_applied_spec_{};
 
+    // KOV-978: Shared GPU/GlyphAtlas keepalive & fence-gated reclamation ledger
+    HotRefreshResourceLedgerSnapshot gpu_ledger_{};
+    uint64_t next_submit_gpu_fence_ = 1;
+
     // Ordered stable keys for deterministic serialization; lookup strictly by StableControlTriple!
     std::vector<LiveControlStateSnapshot> live_controls_;
     std::unordered_map<std::string, DerivedCacheEntry> derived_cache_;
 };
 
-// Installs KovaDev.{getIncrementalRefreshPolicy,setControlTransientState,applyIncrementalRefresh,verifyCleanStartParity}.
+// Installs KovaDev.{getIncrementalRefreshPolicy,setControlTransientState,setControlImePreedit,
+// advanceRefreshGpuFence,getHotRefreshResourceLedger,applyIncrementalRefresh,verifyCleanStartParity}.
 void install_cdp_incremental_refresh_handlers(
     CdpRouter& router,
     CdpIncrementalRefreshRouter& refresh_router,
