@@ -7,7 +7,6 @@
 #include "kova/dev/cdp_router.hpp"
 #include "kova/dev/cdp_targeted_input.hpp"
 #include "kova/ffi/kova_app_infra_abi.h"
-#include "kova/ffi/kova_terminal_abi.h"
 
 #include <algorithm>
 #include <chrono>
@@ -62,7 +61,7 @@ uint64_t elapsed_us_min1(std::chrono::steady_clock::time_point t0,
 }
 
 // KOV-994: End-to-end segmented latency benchmark (p50/p95 across edit->compile->load->layout->paint->capture->client)
-// on hybrid UI (native controls + drawn chart) + TerminalView across RealNativeWindow / GpuOffscreen / SoftwareReference,
+// on hybrid UI (native controls + self-drawn GPU surface) across RealNativeWindow / GpuOffscreen / SoftwareReference,
 // plus runtime GPU Device Loss injection & automatic CDP frame barrier recovery.
 void test_segmented_edit_to_observe_and_gpu_device_loss_recovery() {
     const auto wt_dir = std::filesystem::temp_directory_path() / "kova_kov994_e2e_wt";
@@ -75,10 +74,8 @@ void test_segmented_edit_to_observe_and_gpu_device_loss_recovery() {
     check(gpu_dev != nullptr);
     kova_glyph_atlas_t* atlas = kova_glyph_atlas_create(256, 256);
     check(atlas != nullptr);
-    kova_gpu_texture_handle_c_t term_tex{};
-    check(kova_gpu_texture_create(gpu_dev, 160, 72, &term_tex));
-    kova_vt_session_t* vt = kova_vt_session_create(40, 6);
-    check(vt != nullptr);
+    kova_gpu_texture_handle_c_t drawn_tex{};
+    check(kova_gpu_texture_create(gpu_dev, 160, 72, &drawn_tex));
 
     struct ModeConfig {
         std::string label;
@@ -98,7 +95,7 @@ void test_segmented_edit_to_observe_and_gpu_device_loss_recovery() {
         DevSession session(
             "wt_994_" + mode.label,
             wt_dir.string(),
-            "KovaHybridTerminalApp",
+            "KovaHybridDrawnApp",
             []() { return create_gtk4_dev_host_adapter(); });
 
         DevHostLaunchConfig cfg;
@@ -145,9 +142,7 @@ void test_segmented_edit_to_observe_and_gpu_device_loss_recovery() {
             SegmentedStageLatenciesUs s;
             const auto t0 = std::chrono::steady_clock::now();
 
-            const std::string vt_line = "\x1b[32m[iter=" + std::to_string(iter) + "]\x1b[0m hybrid ok\r\n";
-            check(kova_vt_session_feed(
-                vt, reinterpret_cast<const uint8_t*>(vt_line.data()), vt_line.size()));
+            const std::string label = "[iter=" + std::to_string(iter) + "] hybrid ok";
             const auto t1 = std::chrono::steady_clock::now();
             s.edit_us = elapsed_us_min1(t0, t1);
 
@@ -171,12 +166,16 @@ void test_segmented_edit_to_observe_and_gpu_device_loss_recovery() {
             const auto t4 = std::chrono::steady_clock::now();
             s.layout_us = elapsed_us_min1(t3, t4);
 
-            kova_terminal_render_opts_c_t ropts{8.0f, 12.0f, 11.0f, 0.0f, -1, -1, -1, -1};
-            kova_terminal_render_stats_c_t rstats{};
-            check(kova_terminal_render_to_texture(gpu_dev, term_tex, atlas, vt, &ropts, &rstats));
-            std::vector<uint8_t> term_rgba(160u * 72u * 4u, 0u);
-            check(kova_gpu_texture_readback_rgba(gpu_dev, term_tex, term_rgba.data(), term_rgba.size()));
-            capture_mgr.attach_drawn_surface_readback(280, 180, 160, 72, std::move(term_rgba));
+            check(kova_gpu_clear_texture(gpu_dev, drawn_tex, kova_ui_rgba_c_t{18, 22, 30, 255}));
+            check(kova_render_2d_fill_rounded_rect(
+                gpu_dev, drawn_tex, kova_ui_rect_c_t{4.0f, 4.0f, 152.0f, 64.0f}, 6.0f,
+                kova_ui_rgba_c_t{36, 48, 68, 255}));
+            check(kova_render_2d_draw_glyph_run(
+                gpu_dev, drawn_tex, atlas, "monospace", 11.0f, 10.0f, 24.0f,
+                label.data(), label.size(), kova_ui_rgba_c_t{110, 231, 183, 255}));
+            std::vector<uint8_t> drawn_rgba(160u * 72u * 4u, 0u);
+            check(kova_gpu_texture_readback_rgba(gpu_dev, drawn_tex, drawn_rgba.data(), drawn_rgba.size()));
+            capture_mgr.attach_drawn_surface_readback(280, 180, 160, 72, std::move(drawn_rgba));
             const auto t5 = std::chrono::steady_clock::now();
             s.paint_us = elapsed_us_min1(t4, t5);
 
@@ -228,7 +227,7 @@ void test_segmented_edit_to_observe_and_gpu_device_loss_recovery() {
         check(kova_gpu_device_is_lost(gpu_dev));
         const uint32_t dev_epoch_after = kova_gpu_recover_device(gpu_dev);
         check(dev_epoch_after > dev_epoch_before && !kova_gpu_device_is_lost(gpu_dev));
-        check(kova_gpu_texture_create(gpu_dev, 160, 72, &term_tex));
+        check(kova_gpu_texture_create(gpu_dev, 160, 72, &drawn_tex));
 
         const uint64_t gen_before = capture_mgr.gpu_device_generation();
         const uint64_t fid_before = capture_mgr.last_receipt().frame_id;
@@ -250,8 +249,7 @@ void test_segmented_edit_to_observe_and_gpu_device_loss_recovery() {
         session.shutdown();
     }
 
-    kova_vt_session_destroy(vt);
-    (void)kova_gpu_texture_release(gpu_dev, term_tex);
+    (void)kova_gpu_texture_release(gpu_dev, drawn_tex);
     kova_glyph_atlas_destroy(atlas);
     kova_gpu_device_destroy(gpu_dev);
     kova_ui_host_destroy(ui_host);
