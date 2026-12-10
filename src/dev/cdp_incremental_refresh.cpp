@@ -70,6 +70,20 @@ CodeLoaderMechanism parse_loader_mechanism(std::string_view raw) {
     return CodeLoaderMechanism::ConservativeModuleReload;
 }
 
+std::string format_ledger_json(const HotRefreshResourceLedgerSnapshot& l) {
+    std::string out = "{";
+    out += "\"sharedGpuDeviceGeneration\":" + std::to_string(l.shared_gpu_device_generation);
+    out += ",\"glyphAtlasGeneration\":" + std::to_string(l.glyph_atlas_generation);
+    out += ",\"gpuDeviceRecreationCount\":" + std::to_string(l.gpu_device_recreation_count);
+    out += ",\"compatibleRefreshCount\":" + std::to_string(l.compatible_refresh_count);
+    out += ",\"pendingRetiredGpuResources\":" + std::to_string(l.pending_retired_gpu_resources);
+    out += ",\"retireRequiredGpuFence\":" + std::to_string(l.retire_required_gpu_fence);
+    out += ",\"completedGpuFence\":" + std::to_string(l.completed_gpu_fence);
+    out += ",\"reclaimedGpuResourcesTotal\":" + std::to_string(l.reclaimed_gpu_resources_total);
+    out += "}";
+    return out;
+}
+
 std::string format_receipt_json(const IncrementalRefreshReceipt& r) {
     std::string out = "{";
     out += "\"ok\":" + std::string(r.ok ? "true" : "false");
@@ -81,6 +95,14 @@ std::string format_receipt_json(const IncrementalRefreshReceipt& r) {
            std::string(r.claims_sub_ms_compile_to_frame ? "true" : "false");
     out += ",\"stateReset\":" + std::string(r.state_reset ? "true" : "false");
     out += ",\"fallbackReason\":" + json_quote(r.fallback_reason);
+    out += ",\"sharedGpuDeviceGeneration\":" + std::to_string(r.shared_gpu_device_generation);
+    out += ",\"glyphAtlasGeneration\":" + std::to_string(r.glyph_atlas_generation);
+    out += ",\"gpuDeviceRecreationCount\":" + std::to_string(r.gpu_device_recreation_count);
+    out += ",\"pendingRetiredGpuResources\":" + std::to_string(r.pending_retired_gpu_resources);
+    out += ",\"retireRequiredGpuFence\":" + std::to_string(r.retire_required_gpu_fence);
+    out += ",\"imePreeditPreserved\":" + std::string(r.ime_preedit_preserved ? "true" : "false");
+    out += ",\"imePreeditCanceledOnIncompatibility\":" +
+           std::string(r.ime_preedit_canceled_on_incompatibility ? "true" : "false");
     out += ",\"reusedKeys\":" + format_string_array_json(r.reused_keys);
     out += ",\"remountedKeys\":" + format_string_array_json(r.remounted_keys);
     out += ",\"unmountedKeys\":" + format_string_array_json(r.unmounted_keys);
@@ -101,6 +123,10 @@ std::string format_receipt_json(const IncrementalRefreshReceipt& r) {
         out += ",\"selectionEnd\":" + std::to_string(c.selection_end);
         out += ",\"scrollY\":" + std::to_string(c.scroll_y);
         out += ",\"width\":" + std::to_string(c.width);
+        out += ",\"imeComposing\":" + std::string(c.ime_composing ? "true" : "false");
+        out += ",\"imePreeditText\":" + json_quote(c.ime_preedit_text);
+        out += ",\"imeCaretStart\":" + std::to_string(c.ime_caret_start);
+        out += ",\"imeCaretEnd\":" + std::to_string(c.ime_caret_end);
         out += ",\"derivedOutput\":" + json_quote(c.derived_output) + "}";
     }
     out += "]";
@@ -336,6 +362,50 @@ bool CdpIncrementalRefreshRouter::set_control_transient_state(
     return false;
 }
 
+bool CdpIncrementalRefreshRouter::set_control_ime_preedit(
+    std::string_view target_id,
+    std::string_view stable_key,
+    bool composing,
+    std::string preedit_text,
+    uint32_t caret_start,
+    uint32_t caret_end) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto* proc = session_.active_process();
+    if (!proc || proc->state() != DevHostLifecycleState::Ready) return false;
+    ensure_default_controls_seeded_locked(*proc, target_id);
+
+    for (auto& c : live_controls_) {
+        if (c.identity.stable_key == stable_key) {
+            c.ime_composing = composing;
+            c.ime_preedit_text = composing ? std::move(preedit_text) : std::string{};
+            c.ime_caret_start = composing ? caret_start : 0u;
+            c.ime_caret_end = composing ? caret_end : 0u;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t CdpIncrementalRefreshRouter::advance_gpu_fence(uint64_t completed_fence) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (completed_fence > gpu_ledger_.completed_gpu_fence) {
+        gpu_ledger_.completed_gpu_fence = completed_fence;
+    }
+    if (gpu_ledger_.pending_retired_gpu_resources > 0 &&
+        gpu_ledger_.completed_gpu_fence >= gpu_ledger_.retire_required_gpu_fence) {
+        const uint32_t freed = gpu_ledger_.pending_retired_gpu_resources;
+        gpu_ledger_.pending_retired_gpu_resources = 0;
+        gpu_ledger_.reclaimed_gpu_resources_total += freed;
+        return freed;
+    }
+    return 0;
+}
+
+HotRefreshResourceLedgerSnapshot CdpIncrementalRefreshRouter::resource_ledger_snapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return gpu_ledger_;
+}
+
 IncrementalRefreshReceipt CdpIncrementalRefreshRouter::apply_refresh(
     const RefreshBatchSpec& batch,
     std::string_view target_id,
@@ -365,7 +435,10 @@ IncrementalRefreshReceipt CdpIncrementalRefreshRouter::apply_refresh(
     }
     receipt.claims_sub_ms_compile_to_frame = false;
 
-    // 2. Route edit category + schema/initializer compatibility to refresh strategy.
+    const std::vector<RefreshControlSpec> effective_specs =
+        batch.controls.empty() ? last_applied_spec_.controls : batch.controls;
+
+    // 2. Route edit category + schema/initializer compatibility + active IME compatibility (KOV-978).
     bool needs_clean_reset = false;
     if (batch.explicit_clean_reset) {
         needs_clean_reset = true;
@@ -381,20 +454,50 @@ IncrementalRefreshReceipt CdpIncrementalRefreshRouter::apply_refresh(
                batch.edit_category == UiEditCategory::InitializerEdit) {
         needs_clean_reset = true;
         receipt.fallback_reason = "initializer_changed";
+    } else {
+        // KOV-978: Check if any control currently composing active IME preedit suffered an incompatible
+        // signature/schema change or removal; if so, explicitly cancel/commit IME and degrade to full rebuild!
+        for (const auto& old_c : live_controls_) {
+            if (!old_c.ime_composing) continue;
+            bool compatible_found = false;
+            for (const auto& spec : effective_specs) {
+                if (spec.identity == old_c.identity) {
+                    compatible_found = true;
+                    break;
+                }
+            }
+            if (!compatible_found) {
+                needs_clean_reset = true;
+                receipt.ime_preedit_canceled_on_incompatibility = true;
+                receipt.fallback_reason = "active_ime_control_incompatible_signature";
+                break;
+            }
+        }
     }
-
-    const std::vector<RefreshControlSpec> effective_specs =
-        batch.controls.empty() ? last_applied_spec_.controls : batch.controls;
 
     if (needs_clean_reset) {
         receipt.actual_strategy = UiRefreshStrategy::CleanResetRebuild;
         receipt.state_reset = true;
+        uint32_t retired_gpu_objs = 0;
         for (const auto& old_c : live_controls_) {
+            if (old_c.ime_composing) {
+                receipt.ime_preedit_canceled_on_incompatibility = true;
+            }
             receipt.unmounted_keys.push_back(old_c.identity.stable_key);
+            ++retired_gpu_objs;
         }
         for (const auto& [dk, _] : derived_cache_) {
             receipt.invalidated_derived_keys.push_back(dk);
         }
+        // KOV-978: Shared GPU Device & GlyphAtlas survive even across module/page rebuilds (zero recreation),
+        // while old per-view vertex/texture buffers wait on pending GPU submission fence before release!
+        if (retired_gpu_objs > 0) {
+            const uint64_t submit_fence = next_submit_gpu_fence_++;
+            gpu_ledger_.pending_retired_gpu_resources += retired_gpu_objs;
+            gpu_ledger_.retire_required_gpu_fence =
+                std::max(gpu_ledger_.retire_required_gpu_fence, submit_fence);
+        }
+
         derived_cache_.clear();
         live_controls_.clear();
 
@@ -418,7 +521,6 @@ IncrementalRefreshReceipt CdpIncrementalRefreshRouter::apply_refresh(
             live_controls_.push_back(std::move(slot));
         }
 
-        // Reset native host state first, then recompute derived outputs on clean state!
         sync_controls_to_native_host_locked(*proc, target_id, cdp_session_id, true);
         const auto reset_app = proc->app_snapshot(target_id);
         for (size_t i = 0; i < effective_specs.size(); ++i) {
@@ -440,14 +542,14 @@ IncrementalRefreshReceipt CdpIncrementalRefreshRouter::apply_refresh(
         receipt.state_reset = false;
         receipt.fallback_reason = "none";
         active_prepended_banner_ = batch.prepended_banner_text;
+        ++gpu_ledger_.compatible_refresh_count;
 
         std::vector<LiveControlStateSnapshot> next_controls;
         next_controls.reserve(effective_specs.size());
         std::vector<bool> old_matched(live_controls_.size(), false);
 
         for (const auto& spec : effective_specs) {
-            // CRITICAL: Match strictly by StableControlTriple (stable_key, widget_type, schema_version),
-            // NEVER by child_index, pointer address, or source_line!
+            // CRITICAL: Match strictly by StableControlTriple (stable_key, widget_type, schema_version)!
             std::optional<size_t> match_idx;
             for (size_t j = 0; j < live_controls_.size(); ++j) {
                 if (!old_matched[j] && live_controls_[j].identity == spec.identity) {
@@ -464,12 +566,13 @@ IncrementalRefreshReceipt CdpIncrementalRefreshRouter::apply_refresh(
                 if (spec.width > 0.0f) {
                     reused.width = spec.width;
                 }
-                // Static copy controls (Header/Button/Banner) accept copy updates;
-                // stateful user controls (Input/Scroll) preserve live text, selection, and scroll_y!
                 if (reused.identity.widget_type != "Input" &&
                     reused.identity.widget_type != "Scroll" &&
                     !spec.label_or_initial_text.empty()) {
                     reused.text_value = spec.label_or_initial_text;
+                }
+                if (reused.ime_composing) {
+                    receipt.ime_preedit_preserved = true;
                 }
                 receipt.reused_keys.push_back(reused.identity.stable_key);
                 next_controls.push_back(std::move(reused));
@@ -489,14 +592,21 @@ IncrementalRefreshReceipt CdpIncrementalRefreshRouter::apply_refresh(
             }
         }
 
+        uint32_t retired_unmounted = 0;
         for (size_t j = 0; j < live_controls_.size(); ++j) {
             if (!old_matched[j]) {
                 receipt.unmounted_keys.push_back(live_controls_[j].identity.stable_key);
+                ++retired_unmounted;
             }
+        }
+        if (retired_unmounted > 0) {
+            const uint64_t submit_fence = next_submit_gpu_fence_++;
+            gpu_ledger_.pending_retired_gpu_resources += retired_unmounted;
+            gpu_ledger_.retire_required_gpu_fence =
+                std::max(gpu_ledger_.retire_required_gpu_fence, submit_fence);
         }
         live_controls_ = std::move(next_controls);
 
-        // Derived cache invalidation & mandatory UI recomputation on new callback/derived functions!
         const auto cur_app = proc->app_snapshot(target_id);
         for (size_t i = 0; i < effective_specs.size(); ++i) {
             const auto& spec = effective_specs[i];
@@ -536,6 +646,12 @@ IncrementalRefreshReceipt CdpIncrementalRefreshRouter::apply_refresh(
         last_applied_spec_.build_identity = proc->config().build_identity;
     }
 
+    receipt.shared_gpu_device_generation = gpu_ledger_.shared_gpu_device_generation;
+    receipt.glyph_atlas_generation = gpu_ledger_.glyph_atlas_generation;
+    receipt.gpu_device_recreation_count = gpu_ledger_.gpu_device_recreation_count;
+    receipt.pending_retired_gpu_resources = gpu_ledger_.pending_retired_gpu_resources;
+    receipt.retire_required_gpu_fence = gpu_ledger_.retire_required_gpu_fence;
+
     // 3. Connect directly to KOV-617 F2 Observation Barrier!
     const auto milestones = barrier_.publish_build_burst(
         {PendingBuildBatch{
@@ -567,7 +683,6 @@ CleanStartParityReport CdpIncrementalRefreshRouter::verify_clean_start_parity(
     }
     ensure_default_controls_seeded_locked(*live_proc, target_id);
 
-    // 1. Capture live incrementally refreshed native surface
     const auto inc_cap = capture_.capture_target_frame(*live_proc, target_id, cdp_session_id);
     if (!inc_cap.ok) {
         report.mismatch_detail = "incremental_capture_failed:" + inc_cap.error_code;
@@ -575,7 +690,6 @@ CleanStartParityReport CdpIncrementalRefreshRouter::verify_clean_start_parity(
     }
     report.incremental_rgba_sha256 = inc_cap.rgba_sha256;
 
-    // 2. Launch an independent clean cold-start DevSession directly at the final revision/build
     DevSession::AdapterFactory factory = clean_adapter_factory;
     if (!factory) {
         factory = []() { return std::make_unique<HeadlessDevHostAdapter>(false); };
@@ -610,7 +724,6 @@ CleanStartParityReport CdpIncrementalRefreshRouter::verify_clean_start_parity(
         (void)cold_proc->dispatch_message(env);
     };
 
-    // Replay legitimate user clicks & preserved control state onto clean cold-start window
     const auto live_app = live_proc->app_snapshot(target_id);
     for (uint64_t k = 0; k < live_app.button_clicks; ++k) {
         dispatch_cold("button.click", "");
@@ -638,6 +751,7 @@ CleanStartParityReport CdpIncrementalRefreshRouter::verify_clean_start_parity(
     }
 
     CdpNativeCaptureManager cold_capture(cold_session);
+    cold_capture.configure_headless_capture(capture_.headless_capture_config());
     const auto cold_cap = cold_capture.capture_target_frame(*cold_proc, cold_tid, cold_sid);
     if (!cold_cap.ok) {
         report.mismatch_detail = "cold_capture_failed:" + cold_cap.error_code;
@@ -646,7 +760,6 @@ CleanStartParityReport CdpIncrementalRefreshRouter::verify_clean_start_parity(
     report.cold_start_rgba_sha256 = cold_cap.rgba_sha256;
     report.rgba_match = (report.incremental_rgba_sha256 == report.cold_start_rgba_sha256);
 
-    // Semantic comparison of scene nodes & transient input selection/scroll state
     const auto inc_nodes = live_proc->inspect_scene_nodes(target_id);
     const auto cold_nodes = cold_proc->inspect_scene_nodes(cold_tid);
     const auto cold_app = cold_proc->app_snapshot(cold_tid);
@@ -703,6 +816,59 @@ CdpDomainHandlerResult CdpIncrementalRefreshRouter::handle_kovadev_command(
         out += ",\"matchingKey\":\"(stable_key,widget_type,schema_version)\"";
         out += "}";
         return {.handled = true, .ok = true, .result_json = std::move(out)};
+    }
+
+    if (ctx.method == "KovaDev.getHotRefreshResourceLedger") {
+        return {.handled = true,
+                .ok = true,
+                .result_json = format_ledger_json(resource_ledger_snapshot())};
+    }
+
+    if (ctx.method == "KovaDev.advanceRefreshGpuFence") {
+        if (ctx.session_role != "controller") {
+            return {.handled = true,
+                    .ok = false,
+                    .error_code = kCdpErrCapabilityUnsupported,
+                    .error_message = "OBSERVER_READ_ONLY: controller required"};
+        }
+        const uint64_t fence = static_cast<uint64_t>(
+            std::max<int64_t>(0, ctx.params.at("completedFence").number<int64_t>().value_or(0)));
+        const uint32_t freed = advance_gpu_fence(fence);
+        const auto snap = resource_ledger_snapshot();
+        return {.handled = true,
+                .ok = true,
+                .result_json = "{\"ok\":true,\"reclaimedNow\":" + std::to_string(freed) +
+                               ",\"ledger\":" + format_ledger_json(snap) + "}"};
+    }
+
+    if (ctx.method == "KovaDev.setControlImePreedit") {
+        if (ctx.session_role != "controller") {
+            return {.handled = true,
+                    .ok = false,
+                    .error_code = kCdpErrCapabilityUnsupported,
+                    .error_message = "OBSERVER_READ_ONLY: controller required"};
+        }
+        const std::string key = ctx.params.at("stableKey").text();
+        if (key.empty()) {
+            return {.handled = true,
+                    .ok = false,
+                    .error_code = kCdpErrInvalidRequest,
+                    .error_message = "INVALID_REQUEST: stableKey required"};
+        }
+        const bool composing =
+            !ctx.params.at("composing").is_bool() || ctx.params.at("composing").flag();
+        const std::string preedit = ctx.params.at("preeditText").text();
+        const uint32_t cs = static_cast<uint32_t>(
+            std::max<int64_t>(0, ctx.params.at("caretStart").number<int64_t>().value_or(0)));
+        const uint32_t ce = static_cast<uint32_t>(
+            std::max<int64_t>(0, ctx.params.at("caretEnd").number<int64_t>().value_or(0)));
+        if (!set_control_ime_preedit(ctx.target_id, key, composing, preedit, cs, ce)) {
+            return {.handled = true,
+                    .ok = false,
+                    .error_code = kCdpErrStaleTargetOrSession,
+                    .error_message = "CONTROL_NOT_FOUND_OR_STALE_TARGET: " + key};
+        }
+        return {.handled = true, .ok = true, .result_json = "{\"ok\":true}"};
     }
 
     if (ctx.method == "KovaDev.setControlTransientState") {

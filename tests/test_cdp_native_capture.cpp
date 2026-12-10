@@ -1,6 +1,7 @@
 #include "kova/common/json.hpp"
 #include "kova/dev/cdp_dom_ax.hpp"
 #include "kova/dev/cdp_native_capture.hpp"
+#include "kova/dev/cdp_observation_barrier.hpp"
 #include "kova/dev/cdp_reload_baseline.hpp"
 #include "kova/dev/cdp_router.hpp"
 #include "kova/dev/cdp_targeted_input.hpp"
@@ -128,7 +129,6 @@ void test_native_screenshot_png_identity_clip_and_stale_texture_guard() {
     check(metrics.at("cssLayoutViewport").at("clientHeight").number<int>().value_or(0) == 260);
 
     const auto shot1_res = call("Page.captureScreenshot").at("result");
-    // Standard CDP response MUST ONLY have "data" (zero non-standard fields)!
     check(shot1_res.at("data").is_string() && !shot1_res.at("frame_id").present());
     const auto png1 = base64_decode(shot1_res.at("data").text());
     check(png1.size() > 64);
@@ -140,6 +140,7 @@ void test_native_screenshot_png_identity_clip_and_stale_texture_guard() {
     check(rec1.at("target_id").text() == tid);
     check(rec1.at("content_sha256").text().size() == 64u);
     check(rec1.at("missing_system_effects").is_array());
+    check(rec1.at("capture_kind").is_string());
     const uint64_t fid1 = rec1.at("frame_id").number<uint64_t>().value_or(0);
     const std::string sha1 = rec1.at("content_sha256").text();
     check(fid1 >= 1u);
@@ -151,8 +152,7 @@ void test_native_screenshot_png_identity_clip_and_stale_texture_guard() {
     check(rec1_repeat.at("content_sha256").text() == sha1);
     check(rec1_repeat.at("damage_rect").at("width").number<int>().value_or(-1) == 0);
 
-    // 3. Mutate UI state via Input.dispatchMouseEvent click on IncrementButton -> pixels & SHA-256 MUST change,
-    //    frame_id MUST advance monotonically, and damage_rect MUST be strictly smaller than full 360x260 window!
+    // 3. Mutate UI state via Input.dispatchMouseEvent click on IncrementButton -> pixels & SHA-256 MUST change!
     (void)call("Input.dispatchMouseEvent",
                "{\"type\":\"mousePressed\",\"x\":50,\"y\":44,\"button\":\"left\"}");
     (void)call("Input.dispatchMouseEvent",
@@ -192,16 +192,188 @@ void test_native_screenshot_png_identity_clip_and_stale_texture_guard() {
     const auto fail_err = call("Page.captureScreenshot");
     check(fail_err.at("error").at("code").number<int>().value_or(0) == -32004);
 
-    // Verify Page.reload still chains cleanly alongside Page.captureScreenshot!
     (void)call("KovaDev.setCaptureFaultInjection",
                "{\"failBackend\":false,\"staleTextureReuse\":false}");
     check(call("Page.reload").at("result").is_object());
+}
+
+// KOV-946, KOV-954, KOV-970: Offscreen drawn surface readback on existing CDP target,
+// controllable UiClock, GPU->Software deterministic fallback, GPU-only shader fail-closed,
+// and hybrid/mobile unrendered native island honesty guard.
+void test_hline_offscreen_fallback_and_hybrid_snapshot_honesty() {
+    const auto wt_dir = std::filesystem::temp_directory_path() / "kova_kov946_hline_wt";
+    std::filesystem::remove_all(wt_dir);
+    std::filesystem::create_directories(wt_dir);
+
+    // A. SimSemanticOnly (headless_cdp_harness) MUST label capture_kind=sim_semantic_only and refuse fake PNG!
+    {
+        DevSession sim_session(
+            "wt_946_sim",
+            wt_dir.string(),
+            "KovaSimOnlyApp",
+            []() { return std::make_unique<HeadlessDevHostAdapter>(false); });
+        DevHostLaunchConfig sim_cfg;
+        sim_cfg.worktree_id = "wt_946_sim";
+        sim_cfg.worktree_root = wt_dir.string();
+        sim_cfg.application_run_id = "run_946_sim_01";
+        sim_cfg.run_token = "tok_946_sim";
+        std::string err;
+        check(sim_session.launch(sim_cfg, &err), err);
+        CdpNativeCaptureManager sim_cap(sim_session);
+        const auto tid = sim_session.active_process()->live_windows().front().target_id;
+        const auto frame = sim_cap.capture_target_frame(*sim_session.active_process(), tid, "sid_sim");
+        check(!frame.ok && frame.cdp_error_code == -32004);
+        check(frame.capture_kind == CaptureEvidenceKind::SimSemanticOnly);
+    }
+
+    // B. Mounted offscreen target sharing existing CdpRouter (zero second CDP server!)
+    DevSession session(
+        "wt_946_offscreen",
+        wt_dir.string(),
+        "KovaOffscreenHybridApp",
+        []() { return create_gtk4_dev_host_adapter(); });
+    DevHostLaunchConfig cfg;
+    cfg.worktree_id = "wt_946_offscreen";
+    cfg.worktree_root = wt_dir.string();
+    cfg.application_run_id = "run_946_offscreen_01";
+    cfg.source_revision = "rev_946_h2";
+    cfg.build_identity = "bld_946_h2_0001";
+    cfg.run_token = "tok_946_offscreen";
+    cfg.window_width = 360;
+    cfg.window_height = 260;
+
+    std::string err;
+    check(session.launch(cfg, &err), err);
+
+    CdpRouter router(session);
+    install_cdp_dom_ax_handlers(router);
+    CdpTargetedInputManager input_mgr(session, router);
+    install_cdp_targeted_input_handlers(router, input_mgr);
+    CdpNativeCaptureManager capture_mgr(session);
+    install_cdp_native_capture_handlers(router, capture_mgr);
+    CdpObservationBarrierManager barrier_mgr(session, capture_mgr, 16);
+    install_cdp_observation_barrier_handlers(router, barrier_mgr);
+
+    const std::string tid = session.active_process()->live_windows().front().target_id;
+    std::string sid;
+    const uint64_t cid = router.connect_page_client(tid, "controller", &sid, &err);
+    check(cid != 0 && !sid.empty(), err);
+
+    int next_id = 1;
+    auto call = [&](std::string method, std::string params = "{}") -> Json {
+        const int id = next_id++;
+        const auto batch = router.handle_message(
+            cid,
+            "{\"id\":" + std::to_string(id) + ",\"sessionId\":\"" + sid +
+                "\",\"method\":\"" + method + "\",\"params\":" + params + "}");
+        return JsonReader(batch.reply).read();
+    };
+
+    // 1. Controllable UiClock monotonic advancement (KOV-946)
+    check(call("KovaDev.advanceUiClock", "{\"targetMs\":32}").at("result").at("ui_clock_ms")
+              .number<uint64_t>().value_or(0) == 32u);
+    check(call("KovaDev.advanceUiClock", "{\"targetMs\":16}").at("error").at("code")
+              .number<int>().value_or(0) == -32600);
+
+    // 2. Attach real OffscreenCanvas/GpuSurface RGBA texture readback (32x16 emerald chart patch at (220,40))
+    std::vector<uint8_t> chart_rgba(32u * 16u * 4u, 0u);
+    for (size_t i = 0; i < 32u * 16u; ++i) {
+        chart_rgba[i * 4 + 0] = 16u;
+        chart_rgba[i * 4 + 1] = 185u;
+        chart_rgba[i * 4 + 2] = 129u;
+        chart_rgba[i * 4 + 3] = 255u;
+    }
+    capture_mgr.attach_drawn_surface_readback(220, 40, 32, 16, chart_rgba);
+
+    (void)call("KovaDev.configureHeadlessCapture",
+               "{\"forceOffscreenMode\":true,\"gpuAvailable\":true,\"hasUnsupportedGpuOnlyShader\":false}");
+    const auto gpu_shot = call("Page.captureScreenshot");
+    check(gpu_shot.at("result").at("data").is_string());
+    const auto gpu_rec = call("KovaDev.getLastCaptureReceipt").at("result");
+    check(gpu_rec.at("capture_kind").text() == "gpu_offscreen");
+    check(!gpu_rec.at("software_fallback_used").flag());
+    check(gpu_rec.at("ui_clock_ms").number<uint64_t>().value_or(0) == 32u);
+    const auto gpu_frame_direct =
+        capture_mgr.capture_target_frame(*session.active_process(), tid, sid);
+    check(gpu_frame_direct.ok);
+
+    // Synthetic CDP Input.* click & keyboard input on headless target mutate same live scene & cross barrier!
+    (void)call("Input.dispatchMouseEvent",
+               "{\"type\":\"mousePressed\",\"x\":50,\"y\":44,\"button\":\"left\"}");
+    (void)call("Input.dispatchMouseEvent",
+               "{\"type\":\"mouseReleased\",\"x\":50,\"y\":44,\"button\":\"left\"}");
+    const auto post_click_rec_frame =
+        capture_mgr.capture_target_frame(*session.active_process(), tid, sid);
+    check(post_click_rec_frame.frame_id > gpu_frame_direct.frame_id);
+    check(post_click_rec_frame.rgba_sha256 != gpu_frame_direct.rgba_sha256);
+
+    auto call_raw_result = [&](std::string method) -> std::string {
+        const auto batch = router.handle_message(
+            cid,
+            "{\"id\":9999,\"sessionId\":\"" + sid +
+                "\",\"method\":\"" + method + "\",\"params\":{}}");
+        return batch.reply;
+    };
+    // 3. KOV-954: No-GPU runner automatic fallback to SoftwareReference + DOM/AX 100% parity + pixel RMSE gate!
+    const std::string dom_gpu_raw = call_raw_result("DOM.getDocument");
+    const std::string ax_gpu_raw = call_raw_result("Accessibility.getFullAXTree");
+
+    (void)call("KovaDev.configureHeadlessCapture",
+               "{\"forceOffscreenMode\":true,\"gpuAvailable\":false,\"hasUnsupportedGpuOnlyShader\":false}");
+    const auto sw_frame_direct =
+        capture_mgr.capture_target_frame(*session.active_process(), tid, sid);
+    check(sw_frame_direct.ok);
+    check(sw_frame_direct.capture_kind == CaptureEvidenceKind::SoftwareReference);
+    check(sw_frame_direct.software_fallback_used);
+
+    const std::string dom_sw_raw = call_raw_result("DOM.getDocument");
+    const std::string ax_sw_raw = call_raw_result("Accessibility.getFullAXTree");
+    check(dom_gpu_raw == dom_sw_raw, "DOM tree must be 100% identical across GPU and software fallback");
+    check(ax_gpu_raw == ax_sw_raw, "AX tree must be 100% identical across GPU and software fallback");
+
+    const auto tol = evaluate_capture_pixel_tolerance(
+        post_click_rec_frame.rgba_bytes, sw_frame_direct.rgba_bytes, /*max_channel=*/2u, /*max_rmse=*/1.0);
+    check(tol.ok && tol.within_tolerance, tol.detail);
+
+    // Unsupported GPU-only shader effect on no-GPU runner MUST fail closed (-32001, never blank frame)!
+    (void)call("KovaDev.configureHeadlessCapture",
+               "{\"forceOffscreenMode\":true,\"gpuAvailable\":false,\"hasUnsupportedGpuOnlyShader\":true}");
+    const auto shader_fail = call("Page.captureScreenshot");
+    check(shader_fail.at("error").at("code").number<int>().value_or(0) == -32001);
+    check(shader_fail.at("error").at("message").text().find("UNSUPPORTED_GPU_ONLY_SHADER") !=
+          std::string::npos);
+
+    // 4. KOV-970: Hybrid/mobile host with unrendered native islands & occlusion disclosure!
+    (void)call("KovaDev.configureHeadlessCapture",
+               "{\"forceOffscreenMode\":true,\"gpuAvailable\":true,"
+               "\"hasUnsupportedGpuOnlyShader\":false,\"requireRealNativeWindow\":true}");
+    (void)call("KovaDev.setHybridHostEvidence",
+               "{\"hostCompositesNativeIslands\":false,"
+               "\"nativeIslands\":[{\"backendNodeId\":77,\"nativePeerId\":\"ios_uiview_map_0\","
+               "\"x\":16,\"y\":120,\"width\":200,\"height\":90,\"compositedByHost\":false}],"
+               "\"occlusionRegions\":[{\"x\":0,\"y\":0,\"width\":360,\"height\":24,\"reason\":\"mobile_status_bar\"}]}");
+
+    // Demanding RealNativeWindow when native islands are omitted MUST fail closed with honesty violation!
+    const auto spoof_err = call("Page.captureScreenshot");
+    check(spoof_err.at("error").at("code").number<int>().value_or(0) == -32001);
+
+    // Relaxing requireRealNativeWindow captures honestly as gpu_offscreen and discloses unrendered_native_islands!
+    (void)call("KovaDev.configureHeadlessCapture", "{\"requireRealNativeWindow\":false}");
+    check(call("Page.captureScreenshot").at("result").at("data").is_string());
+    const auto hyb_rec = call("KovaDev.getLastCaptureReceipt").at("result");
+    check(hyb_rec.at("capture_kind").text() != "real_native_window");
+    check(hyb_rec.at("capture_kind").text() == "gpu_offscreen");
+    check(hyb_rec.at("unrendered_native_islands").is_array() &&
+          !hyb_rec.at("unrendered_native_islands").items().empty());
+    check(hyb_rec.at("occlusion_regions").is_array() &&
+          hyb_rec.at("occlusion_regions").items().size() == 1u);
 }
 
 } // namespace
 
 int main() {
     test_native_screenshot_png_identity_clip_and_stale_texture_guard();
+    test_hline_offscreen_fallback_and_hybrid_snapshot_honesty();
     std::cout << "kova_cdp_native_capture_tests: all checks passed\n";
     return 0;
 }

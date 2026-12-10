@@ -1,0 +1,192 @@
+//! On-demand O(dirty) component render diagnostics, lazy virtual rows, secret redaction,
+//! and end-to-end segmented Agent edit-to-observe + GPU Device Loss recovery loop (KOV-986, KOV-994).
+
+package x.infra.headless.render_diagnostics_bridge
+
+import std.collections.{Vec}
+import x.infra.headless.capture_provenance.{CaptureKind}
+
+pub enum PaintInvalidationReason {
+    Clean,
+    ReactiveSignalMutated,
+    LayoutGeometryChanged,
+    GlyphAtlasPromoted,
+    DeviceLossSurfaceRecreated,
+}
+
+pub struct ComponentRenderSample {
+    pub node_id: u64,
+    pub dirty: bool,
+    pub reason: PaintInvalidationReason,
+    pub cpu_layout_us: u64,
+    pub cpu_raster_us: u64,
+    pub gpu_pass_us: u64,
+    pub atlas_bytes: u64,
+    pub buffer_bytes: u64,
+}
+
+pub struct DirtyDiagnosticsSummary {
+    pub diagnostics_enabled: bool,
+    pub nodes_scanned: u32,
+    pub dirty_attributed_count: u32,
+    pub slowest_node_id: u64,
+    pub slowest_total_us: u64,
+    pub total_attributed_bytes: u64,
+}
+
+pub struct VirtualRowWindow {
+    pub start_row: u32,
+    pub end_row: u32,
+    pub materialized_count: u32,
+}
+
+pub struct SegmentedEditToObserveSample {
+    pub capture_kind: CaptureKind,
+    pub edit_us: u64,
+    pub compile_us: u64,
+    pub load_us: u64,
+    pub layout_us: u64,
+    pub paint_us: u64,
+    pub capture_us: u64,
+    pub client_us: u64,
+}
+
+impl SegmentedEditToObserveSample {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn total_e2e_us(self) -> u64 {
+        return self.edit_us +
+            self.compile_us +
+            self.load_us +
+            self.layout_us +
+            self.paint_us +
+            self.capture_us +
+            self.client_us
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_honest_non_conflated(self) -> bool {
+        let total = self.total_e2e_us()
+        return self.compile_us > 0 &&
+            self.capture_us > 0 &&
+            total > self.compile_us
+    }
+}
+
+pub struct GpuDeviceLossBarrierState {
+    pub device_generation: u64 = 1,
+    pub device_lost: bool = false,
+    pub recovery_count: u32 = 0,
+    pub last_barrier_frame_seq: u64 = 1,
+}
+
+impl GpuDeviceLossBarrierState {
+    pub fn inject_device_loss(mut self) {
+        self.device_lost = true
+    }
+
+    pub fn recover_and_advance_barrier(mut self, next_frame_seq: u64) -> bool {
+        if !self.device_lost {
+            return false
+        }
+        if next_frame_seq <= self.last_barrier_frame_seq {
+            return false
+        }
+        self.device_lost = false
+        self.device_generation = self.device_generation + 1
+        self.recovery_count = self.recovery_count + 1
+        self.last_barrier_frame_seq = next_frame_seq
+        return true
+    }
+}
+
+// When `diagnostics_enabled == false`, performs ZERO tree scan (`nodes_scanned == 0`).
+// When enabled, attributes ONLY dirty entries supplied by the dirty-set (`O(dirty)`).
+pub fn summarize_dirty_render_diagnostics(
+    diagnostics_enabled: bool,
+    dirty_queue: Vec[ComponentRenderSample],
+) -> DirtyDiagnosticsSummary {
+    if !diagnostics_enabled {
+        return DirtyDiagnosticsSummary {
+            diagnostics_enabled: false,
+            nodes_scanned: 0,
+            dirty_attributed_count: 0,
+            slowest_node_id: 0,
+            slowest_total_us: 0,
+            total_attributed_bytes: 0,
+        }
+    }
+    let mut scanned: u32 = 0
+    let mut dirty_cnt: u32 = 0
+    let mut slowest_id: u64 = 0
+    let mut slowest_us: u64 = 0
+    let mut bytes_sum: u64 = 0
+    let mut i: i64 = 0
+    while i < dirty_queue.len() {
+        let s = dirty_queue.get(i) ?? { break }
+        scanned = scanned + 1
+        if s.dirty {
+            dirty_cnt = dirty_cnt + 1
+            let node_us = s.cpu_layout_us + s.cpu_raster_us + s.gpu_pass_us
+            if node_us > slowest_us {
+                slowest_us = node_us
+                slowest_id = s.node_id
+            }
+            bytes_sum = bytes_sum + s.atlas_bytes + s.buffer_bytes
+        }
+        i = i + 1
+    }
+    return DirtyDiagnosticsSummary {
+        diagnostics_enabled: true,
+        nodes_scanned: scanned,
+        dirty_attributed_count: dirty_cnt,
+        slowest_node_id: slowest_id,
+        slowest_total_us: slowest_us,
+        total_attributed_bytes: bytes_sum,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn compute_lazy_virtual_row_window(
+    scroll_y: f32,
+    viewport_height: f32,
+    row_height: f32,
+    total_rows: u32,
+    overscan_rows: u32,
+) -> VirtualRowWindow {
+    if total_rows == 0 || row_height <= 0.0 || viewport_height <= 0.0 {
+        return VirtualRowWindow { start_row: 0, end_row: 0, materialized_count: 0 }
+    }
+    let zero_f: f32 = 0.0
+    let clamped_scroll: f32 = if scroll_y > zero_f { scroll_y } else { zero_f }
+    let raw_first: u32 = (clamped_scroll / row_height) as u32
+    let zero_u: u32 = 0
+    let first: u32 = if raw_first > overscan_rows { raw_first - overscan_rows } else { zero_u }
+    let visible: u32 = ((viewport_height / row_height) as u32) + 2 + (overscan_rows * 2)
+    let mut end_row: u32 = first + visible
+    if end_row > total_rows {
+        end_row = total_rows
+    }
+    let start_row: u32 = if first <= end_row { first } else { end_row }
+    return VirtualRowWindow {
+        start_row: start_row,
+        end_row: end_row,
+        materialized_count: end_row - start_row,
+    }
+}
+
+pub fn redact_agent_bridge_value(
+    is_password_or_secret: bool,
+    is_protected_terminal_echo: bool,
+    raw_value: String,
+) -> String {
+    if is_password_or_secret || is_protected_terminal_echo {
+        return "[REDACTED]"
+    }
+    return raw_value
+}

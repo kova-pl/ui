@@ -180,6 +180,7 @@ kova_ui_test(kova_cdp_observation_barrier_tests test_cdp_observation_barrier.cpp
 kova_ui_test(kova_cdp_incremental_refresh_tests test_cdp_incremental_refresh.cpp kova_ui_host_gtk4 kova_dev kova_yyjson)
 kova_ui_test(kova_cdp_resource_budget_tests test_cdp_resource_budget.cpp kova_dev kova_yyjson)
 kova_ui_test(kova_cdp_edit_batch_build_tests test_cdp_edit_batch_build.cpp kova_ui_host_gtk4 kova_dev kova_yyjson)
+kova_ui_test(kova_hline_agent_e2e_tests test_hline_agent_e2e.cpp kova_ui_host_gtk4 kova_dev kova_ui kova_yyjson)
 add_test(NAME kova_ui_host_gtk4_virtual_accessibility
     COMMAND kova_ui_host_gtk4_tests --virtual-accessibility)
 if(KOVA_UI_ENABLE_GTK4 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -369,6 +370,10 @@ if(Python3_Interpreter_FOUND)
 endif()
 
 if(Python3_Interpreter_FOUND AND UNIX)
+    add_test(NAME kova_hline_live_cdp_e2e_tests
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_hline_edit_to_observe_e2e.py"
+            "$<TARGET_FILE:kova_ui_dev_host>")
+    set_tests_properties(kova_hline_live_cdp_e2e_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 45)
     add_test(NAME kova_agent_loop_e2e_tests
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_agent_loop_e2e.py"
             "$<TARGET_FILE:kova_ui_dev_host>")
