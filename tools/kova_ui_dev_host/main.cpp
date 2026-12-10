@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -218,30 +219,6 @@ std::string find_http_header(std::string_view raw_req, std::string_view header_n
     return {};
 }
 
-bool send_all_bytes(int fd, std::string_view data) {
-    size_t sent = 0;
-    while (sent < data.size()) {
-        const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
-        if (n <= 0) return false;
-        sent += static_cast<size_t>(n);
-    }
-    return true;
-}
-
-void send_http_json(int client_fd, int code, std::string_view status_text, std::string_view body) {
-    std::string resp = "HTTP/1.1 " + std::to_string(code) + " " + std::string(status_text) +
-                       "\r\nContent-Type: application/json\r\nContent-Length: " +
-                       std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n";
-    resp.append(body);
-    (void)send_all_bytes(client_fd, resp);
-}
-
-bool send_ws_frame(int fd, uint8_t opcode, std::string_view payload) {
-    if (fd < 0) return false;
-    const std::string frame = kova::dev::encode_websocket_frame(opcode, payload, false);
-    return send_all_bytes(fd, frame);
-}
-
 enum class ConnMode : uint8_t {
     HttpHeader = 0,
     WebSocket = 1,
@@ -252,10 +229,101 @@ struct ClientConnection {
     ConnMode mode = ConnMode::HttpHeader;
     uint64_t ws_client_id = 0;
     std::string rx_buf;
+    std::string tx_buf;
+    size_t tx_offset = 0;
     std::string frag_buf;
     bool in_frag = false;
+    bool close_after_tx = false;
     bool should_close = false;
 };
+
+void configure_accepted_socket(int client_fd) {
+    if (client_fd < 0) return;
+    const int flags = ::fcntl(client_fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)::fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
+    }
+#ifdef SO_NOSIGPIPE
+    const int one = 1;
+    (void)::setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    const int sndbuf = 4 * 1024 * 1024;
+    (void)::setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+}
+
+bool flush_client_tx(ClientConnection& c) {
+    if (c.fd < 0) return false;
+#ifdef MSG_NOSIGNAL
+    constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kSendFlags = 0;
+#endif
+    while (c.tx_offset < c.tx_buf.size()) {
+        const ssize_t n = ::send(
+            c.fd,
+            c.tx_buf.data() + c.tx_offset,
+            c.tx_buf.size() - c.tx_offset,
+            kSendFlags);
+        if (n > 0) {
+            c.tx_offset += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+        }
+        c.tx_buf.clear();
+        c.tx_offset = 0;
+        return false;
+    }
+    if (c.tx_offset >= c.tx_buf.size()) {
+        c.tx_buf.clear();
+        c.tx_offset = 0;
+        if (c.close_after_tx) {
+            c.should_close = true;
+        }
+    } else if (c.tx_offset >= 65536u && c.tx_offset * 2u >= c.tx_buf.size()) {
+        c.tx_buf.erase(0, c.tx_offset);
+        c.tx_offset = 0;
+    }
+    return true;
+}
+
+bool enqueue_client_bytes(ClientConnection& c, std::string_view data) {
+    if (c.fd < 0 || c.should_close) return false;
+    if (data.empty()) {
+        if (c.close_after_tx && c.tx_offset >= c.tx_buf.size()) {
+            c.should_close = true;
+        }
+        return true;
+    }
+    constexpr size_t kMaxPendingTxBytes = 64u * 1024u * 1024u;
+    const size_t pending = c.tx_buf.size() - c.tx_offset;
+    if (pending + data.size() > kMaxPendingTxBytes) {
+        return false;
+    }
+    c.tx_buf.append(data.data(), data.size());
+    return flush_client_tx(c);
+}
+
+void send_http_json(ClientConnection& c, int code, std::string_view status_text, std::string_view body) {
+    std::string resp = "HTTP/1.1 " + std::to_string(code) + " " + std::string(status_text) +
+                       "\r\nContent-Type: application/json\r\nContent-Length: " +
+                       std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n";
+    resp.append(body);
+    c.close_after_tx = true;
+    if (!enqueue_client_bytes(c, resp)) {
+        c.should_close = true;
+    }
+}
+
+bool send_ws_frame(ClientConnection& c, uint8_t opcode, std::string_view payload) {
+    if (c.fd < 0 || c.should_close) return false;
+    const std::string frame = kova::dev::encode_websocket_frame(opcode, payload, false);
+    return enqueue_client_bytes(c, frame);
+}
 
 } // namespace
 
@@ -401,7 +469,7 @@ int main(int argc, char** argv) {
             for (auto& c : conns) {
                 if (!c.should_close && c.mode == ConnMode::WebSocket &&
                     c.ws_client_id == ev.client_id) {
-                    if (!send_ws_frame(c.fd, 0x1u, ev.json_payload)) {
+                    if (!send_ws_frame(c, 0x1u, ev.json_payload)) {
                         c.should_close = true;
                     }
                 }
@@ -410,27 +478,31 @@ int main(int argc, char** argv) {
     };
 
     auto drain_ws_frames = [&](size_t idx) {
-        while (!conns[idx].should_close && !conns[idx].rx_buf.empty()) {
+        while (!conns[idx].should_close && !conns[idx].close_after_tx && !conns[idx].rx_buf.empty()) {
             const auto frame = kova::dev::decode_websocket_frame(conns[idx].rx_buf, true);
             if (frame.status == kova::dev::WsFrameStatus::Incomplete) {
                 break;
             }
             if (frame.status == kova::dev::WsFrameStatus::ProtocolError) {
                 const char close_code[2] = {0x03, static_cast<char>(0xEA)}; // 1002
-                (void)send_ws_frame(conns[idx].fd, 0x8u, std::string_view(close_code, 2));
-                conns[idx].should_close = true;
+                conns[idx].close_after_tx = true;
+                if (!send_ws_frame(conns[idx], 0x8u, std::string_view(close_code, 2))) {
+                    conns[idx].should_close = true;
+                }
                 break;
             }
             conns[idx].rx_buf.erase(0, frame.consumed_bytes);
 
             if (frame.opcode == 0x8u) { // Close
-                (void)send_ws_frame(
-                    conns[idx].fd, 0x8u,
-                    frame.payload.substr(0, std::min<size_t>(2, frame.payload.size())));
-                conns[idx].should_close = true;
+                conns[idx].close_after_tx = true;
+                if (!send_ws_frame(
+                        conns[idx], 0x8u,
+                        frame.payload.substr(0, std::min<size_t>(2, frame.payload.size())))) {
+                    conns[idx].should_close = true;
+                }
                 break;
             } else if (frame.opcode == 0x9u) { // Ping -> Pong
-                if (!send_ws_frame(conns[idx].fd, 0xAu, frame.payload)) {
+                if (!send_ws_frame(conns[idx], 0xAu, frame.payload)) {
                     conns[idx].should_close = true;
                     break;
                 }
@@ -446,7 +518,7 @@ int main(int argc, char** argv) {
                 const auto batch = router.handle_message(cid, frame.payload);
                 deliver_ws_events(batch.events);
                 if (!batch.reply.empty()) {
-                    if (!send_ws_frame(conns[idx].fd, 0x1u, batch.reply)) {
+                    if (!send_ws_frame(conns[idx], 0x1u, batch.reply)) {
                         conns[idx].should_close = true;
                         break;
                     }
@@ -462,16 +534,19 @@ int main(int argc, char** argv) {
                     const auto batch = router.handle_message(cid, msg);
                     deliver_ws_events(batch.events);
                     if (!batch.reply.empty()) {
-                        if (!send_ws_frame(conns[idx].fd, 0x1u, batch.reply)) {
+                        if (!send_ws_frame(conns[idx], 0x1u, batch.reply)) {
                             conns[idx].should_close = true;
                             break;
                         }
                     }
+                    deliver_ws_events(screencast_mgr.pump_all_active_streams());
                 }
             } else {
                 const char close_code[2] = {0x03, static_cast<char>(0xEB)}; // 1003
-                (void)send_ws_frame(conns[idx].fd, 0x8u, std::string_view(close_code, 2));
-                conns[idx].should_close = true;
+                conns[idx].close_after_tx = true;
+                if (!send_ws_frame(conns[idx], 0x8u, std::string_view(close_code, 2))) {
+                    conns[idx].should_close = true;
+                }
                 break;
             }
         }
@@ -482,7 +557,11 @@ int main(int argc, char** argv) {
         pfds.reserve(1 + conns.size());
         pfds.push_back(pollfd{.fd = fd, .events = POLLIN, .revents = 0});
         for (const auto& c : conns) {
-            pfds.push_back(pollfd{.fd = c.fd, .events = POLLIN, .revents = 0});
+            short ev = c.close_after_tx ? 0 : POLLIN;
+            if (c.tx_offset < c.tx_buf.size()) {
+                ev |= POLLOUT;
+            }
+            pfds.push_back(pollfd{.fd = c.fd, .events = ev, .revents = 0});
         }
 
         const int prc = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 100);
@@ -503,14 +582,32 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            if ((rev & (POLLIN | POLLHUP)) != 0) {
-                char chunk[4096];
-                const ssize_t rn = ::recv(conns[idx].fd, chunk, sizeof(chunk), 0);
-                if (rn <= 0) {
+            if ((rev & POLLOUT) != 0) {
+                if (!flush_client_tx(conns[idx])) {
                     conns[idx].should_close = true;
                     continue;
                 }
-                conns[idx].rx_buf.append(chunk, static_cast<size_t>(rn));
+                if (conns[idx].should_close) {
+                    continue;
+                }
+            }
+
+            if (!conns[idx].close_after_tx && (rev & (POLLIN | POLLHUP)) != 0) {
+                char chunk[16384];
+                const ssize_t rn = ::recv(conns[idx].fd, chunk, sizeof(chunk), 0);
+                if (rn > 0) {
+                    conns[idx].rx_buf.append(chunk, static_cast<size_t>(rn));
+                } else if (rn == 0) {
+                    conns[idx].should_close = true;
+                    continue;
+                } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    conns[idx].should_close = true;
+                    continue;
+                }
+            }
+
+            if (conns[idx].close_after_tx || conns[idx].should_close) {
+                continue;
             }
 
             if (conns[idx].mode == ConnMode::HttpHeader) {
@@ -548,9 +645,8 @@ int main(int argc, char** argv) {
                 if (method == "GET" && upgrade_hdr == "websocket") {
                     const std::string ws_key = find_http_header(req, "sec-websocket-key");
                     if (ws_key.empty()) {
-                        send_http_json(conns[idx].fd, 400, "Bad Request",
+                        send_http_json(conns[idx], 400, "Bad Request",
                                        "{\"error\":\"MISSING_WEBSOCKET_KEY\"}");
-                        conns[idx].should_close = true;
                         continue;
                     }
 
@@ -568,16 +664,14 @@ int main(int argc, char** argv) {
                             std::string_view(path).substr(kPagePrefix.size()), role, nullptr,
                             &ws_err);
                     } else {
-                        send_http_json(conns[idx].fd, 404, "Not Found",
+                        send_http_json(conns[idx], 404, "Not Found",
                                        "{\"error\":\"UNKNOWN_WS_ENDPOINT\"}");
-                        conns[idx].should_close = true;
                         continue;
                     }
 
                     if (ws_cid == 0) {
-                        send_http_json(conns[idx].fd, 409, "Conflict",
+                        send_http_json(conns[idx], 409, "Conflict",
                                        "{\"error\":" + json_escape(ws_err) + "}");
-                        conns[idx].should_close = true;
                         continue;
                     }
 
@@ -587,7 +681,7 @@ int main(int argc, char** argv) {
                         "Upgrade: websocket\r\n"
                         "Connection: Upgrade\r\n"
                         "Sec-WebSocket-Accept: " + accept_key + "\r\n\r\n";
-                    if (!send_all_bytes(conns[idx].fd, handshake)) {
+                    if (!enqueue_client_bytes(conns[idx], handshake)) {
                         (void)router.disconnect_client(ws_cid);
                         conns[idx].should_close = true;
                         continue;
@@ -600,7 +694,7 @@ int main(int argc, char** argv) {
                 }
 
                 // Plain HTTP request
-                const int client = conns[idx].fd;
+                ClientConnection& client = conns[idx];
                 if (path == "/json/version") {
                     send_http_json(client, 200, "OK", router.http_json_version());
                 } else if (path == "/json/list" || path == "/json") {
@@ -691,7 +785,6 @@ int main(int argc, char** argv) {
                 } else {
                     send_http_json(client, 404, "Not Found", "{\"error\":\"NOT_FOUND\"}");
                 }
-                conns[idx].should_close = true;
             } else {
                 drain_ws_frames(idx);
             }
@@ -720,6 +813,7 @@ int main(int argc, char** argv) {
             socklen_t peer_len = sizeof(peer);
             const int client = ::accept(fd, reinterpret_cast<sockaddr*>(&peer), &peer_len);
             if (client >= 0) {
+                configure_accepted_socket(client);
                 conns.push_back(ClientConnection{.fd = client});
             }
         }
@@ -728,8 +822,8 @@ int main(int argc, char** argv) {
     const auto shutdown_events = router.shutdown_session();
     deliver_ws_events(shutdown_events);
     for (auto& c : conns) {
-        if (c.mode == ConnMode::WebSocket) {
-            (void)send_ws_frame(c.fd, 0x8u, "");
+        if (c.mode == ConnMode::WebSocket && !c.should_close) {
+            (void)send_ws_frame(c, 0x8u, "");
         }
         if (c.fd >= 0) ::close(c.fd);
     }
