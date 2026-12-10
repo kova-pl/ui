@@ -357,6 +357,10 @@ private:
                 return resolve(member, depth + 1);
         } else if (op == "new") {
             return resolve(term.at(1), depth + 1);
+        } else if (op == "with_expr" && term.at(2).text() == "none") {
+            const auto block = term.at(3);
+            if (block.op() == "block" && block.size() == 2 && block.at(1).op() == "tail")
+                return resolve(block.at(1).at(1), depth + 1);
         } else if (op == "ifexpr") {
             const auto condition = resolve(term.at(2), depth + 1);
             if (condition.op() == "bool")
@@ -379,9 +383,13 @@ private:
                 }
                 return rx;
             }
-            if (!is_view(callee) && callee.at("effects").at("is_pure").flag()
-                && analysis_.type(callee.at("return_type_ref").text()).at("qualified_name").text() == "x.ui.Style") {
-                if (const auto value = returned(callee, term, 2)) return resolve(value, depth + 1);
+            if (!is_view(callee) && callee.at("effects").at("is_pure").flag()) {
+                const auto type = analysis_.type(callee.at("return_type_ref").text()).at("qualified_name").text();
+                const bool view_helper = type == "x.ui.UiNode" && analysis_.ui_builder(callee).empty()
+                    && !primitive(callee.at("name").text());
+                if (type == "x.ui.Style" || view_helper) {
+                    if (const auto value = returned(callee, term, 2)) return resolve(value, depth + 1);
+                }
             }
         }
         return term;
