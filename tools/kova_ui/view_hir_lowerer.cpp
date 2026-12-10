@@ -392,6 +392,15 @@ private:
             && (function.at("package").text() == "x.ui" || function.at("package").text().empty());
     }
 
+    Term owned_slice(Term term, std::string_view constructor) {
+        auto list = resolve(term);
+        if (list.op() == "call" && list.at(1).text() == constructor &&
+            analysis_.ui_builder(analysis_.function(constructor)) == "from_slice") {
+            return resolve(list.at(2));
+        }
+        return list;
+    }
+
     Term field(Term term, std::string_view name, unsigned depth = 0) {
         if (depth >= 96) return {};
         const auto base = resolve(term, depth + 1);
@@ -931,7 +940,7 @@ private:
             report(validation.error->code, validation.error->message);
             return;
         }
-        const auto list = resolve(field(props, "uniforms"));
+        const auto list = owned_slice(field(props, "uniforms"), "$method.Uniforms.from_slice");
         if (list.op() != "SLICE_LITERAL") {
             report("E_UI_WGSL_INVALID", "ShaderView requires a literal list of initial uniforms");
             return;
@@ -1055,7 +1064,7 @@ private:
             const auto member = field(props, name);
             if (member && !none(resolve(member))) fail(where, "property `" + std::string(name) + "`");
         }
-        const auto list = resolve(field(props, "children"));
+        const auto list = owned_slice(field(props, "children"), "$method.UiChildren.from_slice");
         if (list.op() == "SLICE_LITERAL") {
             for (size_t i = 2; i < list.size(); ++i)
                 node.children.push_back(child(nodes, list.at(i), depth + 1, offers));

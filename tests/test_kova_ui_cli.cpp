@@ -159,8 +159,9 @@ const FormatCase formats[] = {
     {"format.kova", R"(
 @view
 fn panel() -> UiNode {
+    let children = UiChildren.from_slice([child])
     return Column(ColumnProps {
-        children: [child],
+        children: children,
         on_click: || refresh(),
         macos: macos_opts,
         style: Style { padding: padding, flex: 1.0 },
@@ -169,12 +170,13 @@ fn panel() -> UiNode {
 }
 )", R"(@view
 fn panel() -> UiNode {
+    let children = UiChildren.from_slice([child])
     return Column(ColumnProps {
         text: "title",
         style: Style { padding: padding, flex: 1.0 },
         macos: macos_opts,
         on_click: || refresh(),
-        children: [child],
+        children: children,
     })
 }
 )"},
@@ -182,22 +184,22 @@ fn panel() -> UiNode {
 @view
 fn panel() -> UiNode {
     return Column(ColumnProps {
-        children: [Text(TextProps {
+        children: UiChildren.from_slice([Text(TextProps {
             children: [],
             text: "hi",
             style: Style { flex: 1.0 },
-        })],
+        })]),
         style: Style { flex: 1.0 },
     })
 }
 )", R"(@view
 fn panel() -> UiNode {
     return Column(ColumnProps {
-        children: [Text(TextProps {
+        children: UiChildren.from_slice([Text(TextProps {
             text: "hi",
             style: Style { flex: 1.0 },
             children: [],
-        })],
+        })]),
         style: Style { flex: 1.0 },
     })
 }
@@ -206,7 +208,7 @@ fn panel() -> UiNode {
 @view
 fn panel(base: ColumnProps) -> UiNode {
     return Column(ColumnProps {
-        children: [],
+        children: UiChildren.from_slice([]),
         ..base,
         style: Style { flex: 1.0 },
     })
@@ -214,7 +216,7 @@ fn panel(base: ColumnProps) -> UiNode {
 )", R"(@view
 fn panel(base: ColumnProps) -> UiNode {
     return Column(ColumnProps {
-        children: [],
+        children: UiChildren.from_slice([]),
         ..base,
         style: Style { flex: 1.0 },
     })
@@ -224,7 +226,7 @@ fn panel(base: ColumnProps) -> UiNode {
 @view
 fn panel() -> UiNode {
     return Column(ColumnProps {
-        children: [],
+        children: UiChildren.from_slice([]),
         // keep this annotation attached
         style: Style { flex: 1.0 },
     })
@@ -232,7 +234,7 @@ fn panel() -> UiNode {
 )", R"(@view
 fn panel() -> UiNode {
     return Column(ColumnProps {
-        children: [],
+        children: UiChildren.from_slice([]),
         // keep this annotation attached
         style: Style { flex: 1.0 },
     })
@@ -349,7 +351,7 @@ fn order_panel(state: ref OrderViewModel) -> UiNode {
         macos: macos_opts,
         desktop: Some(DesktopProps { window_drag: true }),
         on_click: || refresh(),
-        children: [
+        children: UiChildren.from_slice([
             Text(TextProps { text: header_title.rx(), font: FontToken.TitleMd }),
             VirtualList(VirtualListProps[OrderRowModel, OrderId] {
                 items: state.orders,
@@ -357,7 +359,7 @@ fn order_panel(state: ref OrderViewModel) -> UiNode {
                 key: |item| item.id,
                 render_row: |item| order_row_card(item),
             }),
-        ],
+        ]),
     })
 }
 )"},

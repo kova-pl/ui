@@ -225,10 +225,10 @@ fn card() -> UiNode {
     return ShaderView(")";
     const std::string suffix = R"(", ShaderProps {
         style: Style { width: 120, height: 80, radius: 18 },
-        uniforms: [
+        uniforms: Uniforms.from_slice([
             ShaderUniform { name: "color", value: ShaderUniformValue.Vec4f([0.25, 0.4, 0.75, 1.0]) },
-        ],
-        children: [Text(TextProps { text: Rx.const("Native child") })],
+        ]),
+        children: UiChildren.from_slice([Text(TextProps { text: Rx.const("Native child") })]),
     })
 }
 )";
