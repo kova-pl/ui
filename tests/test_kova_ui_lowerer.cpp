@@ -216,6 +216,59 @@ void check_legacy_view() {
     check_controls(lower_analysis_json(legacy, {.legacy_bare_views = true, .trusted_ui_sources = bundled}));
 }
 
+void check_empty_owned_lists() {
+    const std::string analysis = R"json({
+      "schema":"kova.analysis.v1","pointer_bytes":8,
+      "sources":[{"id":1,"package":"x.ui","from_bundled":true}],
+      "functions":[{
+        "name":"empty","package":"x.ui","link_name":"empty",
+        "annotations":[{"qualified_name":"x.ui.view"}],
+        "span":{"file":"empty.kova","line":3,"col":1},
+        "kir_body":[["FN","empty","struct:UiNode"],["RET",["call","Column",["struct","ColumnProps",
+          "children=",["SLICE_LITERAL","slice:struct:UiNode",
+            ["call","Container",["struct","ContainerProps",
+              "children=",["struct","UiChildren","count=",["scalar","i64","0"],
+                "head=",["wrap","none","opt:",["closure:",[],":",["struct:UiChild"]]]]]],
+            ["call","ShaderView",["str","\"fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }\""],
+              ["struct","ShaderProps","children=",["struct","UiChildren"],
+                "uniforms=",["struct","Uniforms",
+                  "head=",["wrap","none","opt:",["closure:",[],":",["struct:UniformEntry"]]]]]]]]]]]
+      }],
+      "symbols":[
+        {"name":"Column","link_name":"Column","package":"x.ui","span":{"source_id":1}},
+        {"name":"Container","link_name":"Container","package":"x.ui","span":{"source_id":1}},
+        {"name":"ShaderView","link_name":"ShaderView","package":"x.ui","span":{"source_id":1}}
+      ]
+    })json";
+    const auto result = lower_analysis_json(analysis);
+    check_lowered(result);
+    const auto& nodes = result.views.at(0).templates.at(0).nodes;
+    check(nodes.size() == 3 && nodes[1].children.empty() && nodes[2].children.empty(),
+          "empty UiChildren produces no child edges");
+    check(std::ranges::any_of(nodes[2].props, [](const auto& prop) {
+        return prop.property_id == PropertyId::ShaderSource;
+    }), "empty Uniforms preserves the shader source");
+    check(std::ranges::none_of(nodes[2].props, [](const auto& prop) {
+        return prop.property_id == PropertyId::ShaderUniforms;
+    }), "empty Uniforms produces no uniform bytes for a shader without uniforms");
+
+    const auto reject = [&](std::string_view literal, std::string_view dynamic,
+                            std::string_view code, std::string_view message) {
+        auto source = analysis;
+        const auto at = source.find(literal);
+        check(at != source.npos, "owned list fixture");
+        source.replace(at, literal.size(), dynamic);
+        const auto failed = lower_analysis_json(source);
+        check(std::ranges::any_of(failed.diagnostics, [&](const auto& diagnostic) {
+            return diagnostic.code == code && diagnostic.message.find(message) != std::string::npos;
+        }), "dynamic owned list diagnostic");
+    };
+    reject(R"(["scalar","i64","0"])", R"(["var","runtime_count"])",
+           "E_UI_VIEW_HIR", "dynamic children");
+    reject(R"(["wrap","none","opt:",["closure:",[],":",["struct:UniformEntry"]]])",
+           R"(["var","runtime_head"])", "E_UI_WGSL_INVALID", "literal list of initial uniforms");
+}
+
 void check_baked_first_frame() {
     std::string source = kControls;
     const auto replace = [&](std::string_view original, std::string_view replacement) {
@@ -550,6 +603,7 @@ int main(int argc, char** argv) {
         check_controls(lower_analysis_json(kControls));
         check_virtual_accessibility();
         check_legacy_view();
+        check_empty_owned_lists();
         check_baked_first_frame();
         check_declarative_layout();
         check_canvas_tape();

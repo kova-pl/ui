@@ -400,13 +400,23 @@ private:
             && (function.at("package").text() == "x.ui" || function.at("package").text().empty());
     }
 
-    Term owned_slice(Term term, std::string_view constructor) {
+    std::optional<Term> owned_slice(Term term, std::string_view type) {
         auto list = resolve(term);
+        const auto constructor = "$method." + std::string(type) + ".from_slice";
         if (list.op() == "call" && list.at(1).text() == constructor &&
             analysis_.ui_builder(analysis_.function(constructor)) == "from_slice") {
-            return resolve(list.at(2));
+            list = resolve(list.at(2));
         }
-        return list;
+        if (list.op() == "SLICE_LITERAL") return list;
+        if (list.op() != "struct" || list.at(1).text() != type) return std::nullopt;
+
+        // KIR can materialize the defaults on an empty owned list.
+        if (const auto head = field(list, "head"); head && !none(resolve(head))) return std::nullopt;
+        if (const auto count = field(list, "count")) {
+            const auto literal = scalar(resolve(count), CodecId::I64);
+            if (!literal || literal->bits != 0) return std::nullopt;
+        }
+        return Term{};
     }
 
     Term field(Term term, std::string_view name, unsigned depth = 0) {
@@ -948,15 +958,15 @@ private:
             report(validation.error->code, validation.error->message);
             return;
         }
-        const auto list = owned_slice(field(props, "uniforms"), "$method.Uniforms.from_slice");
-        if (list.op() != "SLICE_LITERAL") {
+        const auto list = owned_slice(field(props, "uniforms"), "Uniforms");
+        if (!list) {
             report("E_UI_WGSL_INVALID", "ShaderView requires a literal list of initial uniforms");
             return;
         }
         std::vector<std::byte> bytes(validation.uniform_size);
         std::set<std::pair<std::string, uint32_t>> written;
-        for (size_t i = 2; i < list.size(); ++i) {
-            const auto uniform = list.at(i);
+        for (size_t i = 2; i < list->size(); ++i) {
+            const auto uniform = list->at(i);
             const auto name = scalar(resolve(field(uniform, "name")), CodecId::GermanString24);
             const auto index = shader_scalar<uint32_t>(field(uniform, "index"), CodecId::U32);
             const auto value = shader_value(resolve(field(uniform, "value")));
@@ -1072,11 +1082,11 @@ private:
             const auto member = field(props, name);
             if (member && !none(resolve(member))) fail(where, "property `" + std::string(name) + "`");
         }
-        const auto list = owned_slice(field(props, "children"), "$method.UiChildren.from_slice");
-        if (list.op() == "SLICE_LITERAL") {
-            for (size_t i = 2; i < list.size(); ++i)
-                node.children.push_back(child(nodes, list.at(i), depth + 1, offers));
-        } else if (list) {
+        const auto children = field(props, "children");
+        if (const auto list = owned_slice(children, "UiChildren")) {
+            for (size_t i = 2; i < list->size(); ++i)
+                node.children.push_back(child(nodes, list->at(i), depth + 1, offers));
+        } else if (children) {
             fail(where, "dynamic children");
         }
         if (builder == "When") node.children.push_back(when(props, where, depth));
