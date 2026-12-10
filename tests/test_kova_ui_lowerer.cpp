@@ -443,6 +443,40 @@ void check_rich_input_diagnostics() {
           "an unresolved optional could contain an input handler");
 }
 
+void check_click_change_diagnostics() {
+    for (const std::string builder : {"Row", "Container"}) {
+        const auto lower = [&](std::string_view callback) {
+            return lower_analysis_json(R"json({
+              "schema":"kova.analysis.v1","pointer_bytes":8,
+              "sources":[{"id":1,"package":"x.ui","from_bundled":true}],
+              "functions":[{
+                "name":"clickable","package":"test","link_name":"clickable",
+                "annotations":[{"qualified_name":"x.ui.view"}],
+                "kir_body":[["FN","clickable","struct:UiNode"],["RET",["call","ui_builder",
+                  ["struct",")json" + builder + R"json(Props","on_click_change=",)json" + std::string(callback) + R"json(]]]]
+              }],
+              "symbols":[
+                {"name":")json" + builder + R"json(","link_name":"ui_builder","package":"x.ui","span":{"source_id":1}},
+                {"name":"changed","link_name":"changed","package":"test","pub":true,
+                 "params":[{"type":"ChangeMeta","type_ref":"struct:ChangeMeta"}],"return_type":"void"}
+              ]
+            })json");
+        };
+        const auto accepted = lower(R"(["wrap","none","opt:",["closure:",[["struct:ChangeMeta"]],":",["void"]]])");
+        check_lowered(accepted);
+        check(accepted.views.at(0).templates.at(0).nodes.at(0).event_bindings.empty(),
+              builder + " with no on_click_change should have no event binding");
+
+        const auto rejected = lower(R"(["wrap","some","opt:",["closure:",[["struct:ChangeMeta"]],":",["void"]],
+            ["CLOSURE",["closure:",[["struct:ChangeMeta"]],":",["void"]],"changed"]])");
+        check(!rejected.ok() && rejected.views.empty() && rejected.view_hir_jsonl.empty(),
+              builder + " must reject on_click_change without emitting ViewHIR");
+        check(rejected.diagnostics.size() == 1 && rejected.diagnostics.front().code == "E_UI_VIEW_HIR" &&
+              rejected.diagnostics.front().message.find("`on_click_change`") != std::string::npos,
+              "diagnostic must identify on_click_change");
+    }
+}
+
 void check_diagnostics() {
     check(!lower_analysis_json("[]").ok(), "invalid schema");
     check(!lower_analysis_json("{").ok(), "invalid JSON");
@@ -610,6 +644,7 @@ int main(int argc, char** argv) {
         check_align_self_boundaries();
         check_align_auto();
         check_rich_input_diagnostics();
+        check_click_change_diagnostics();
         check_diagnostics();
         const std::string_view mode = argc > 1 ? argv[1] : "";
         if (argc == 4 && mode == "--oracle") check_oracle(argv[2], argv[3]);

@@ -1078,7 +1078,8 @@ private:
         }
         event(node, props, "on_click", BuiltinEventId::Click);
         event(node, props, "on_input", BuiltinEventId::Input);
-        for (const auto* name : {"on_key", "on_pointer", "on_wheel", "on_context_menu", "on_drop", "cursor"}) {
+        for (const auto* name : {"on_click_change", "on_key", "on_pointer", "on_wheel",
+                                 "on_context_menu", "on_drop", "cursor"}) {
             const auto member = field(props, name);
             if (member && !none(resolve(member))) fail(where, "property `" + std::string(name) + "`");
         }
