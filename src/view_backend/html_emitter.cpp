@@ -1618,6 +1618,18 @@ private:
         if (options_.enable_agent && depth == 1 && &build.view == &unit_.templates.front())
             html += " data-kova-agent";
         if (properties.contains(PropertyId::ShaderSource)) html += " data-kova-shader";
+        if (const auto ds = properties.find(PropertyId::DrawSurfaceCapabilities); ds != properties.end()) {
+            require(ds->second->codec_id == CodecId::U32 &&
+                    (node.primitive == PrimitiveKind::Canvas || node.primitive == PrimitiveKind::View),
+                    "invalid SSR draw surface capabilities");
+            html += " data-kova-draw-surface=\"" + number(ds->second->bits) + '"';
+        }
+        if (const auto sb = properties.find(PropertyId::DrawSubtreeBoundary); sb != properties.end()) {
+            require(sb->second->codec_id == CodecId::Bool && sb->second->bits <= 1 &&
+                    (node.primitive == PrimitiveKind::Canvas || node.primitive == PrimitiveKind::View),
+                    "invalid SSR draw subtree boundary");
+            if (sb->second->bits == 1) html += " data-kova-draw-subtree";
+        }
         emit_classes(html, node, slot, properties,
                      properties.contains(PropertyId::Direction) || reactive_styles.contains(PropertyId::Direction),
                      properties.contains(PropertyId::BorderWidth) || reactive_styles.contains(PropertyId::BorderWidth),

@@ -1,0 +1,209 @@
+//! Per-host shared GPU device, generational multi-texture pool & device-loss recovery (KOV-942).
+//! Enforces a single shared Device/Queue per host rather than per-component GPU devices.
+
+package x.infra.graphics.shared_device
+
+import std.collections.{Vec}
+
+pub const MAX_HOST_TEXTURES: u32 = 1024
+
+pub enum GpuDeviceState {
+    Ready,
+    DeviceLost,
+    Disposed,
+}
+
+pub enum DeviceLostReason {
+    None,
+    DriverReset,
+    OutOfDeviceMemory,
+    SurfaceOutdated,
+}
+
+pub enum GpuDeviceError {
+    ForbiddenSecondHostDevice,
+    DeviceCurrentlyLost,
+    DeviceDisposed,
+    InvalidTextureDimensions,
+    TextureCapacityExceeded,
+    StaleTextureHandle,
+}
+
+pub struct GpuTextureHandle {
+    pub slot: u32,
+    pub generation: u32,
+    pub device_epoch: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct GpuTextureSlot {
+    pub generation: u32 = 1,
+    pub device_epoch: u32 = 1,
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub alive: bool = false,
+    pub submitted_frames: u64 = 0,
+}
+
+pub struct SharedHostGpuDevice {
+    pub host_id: u32,
+    pub state: GpuDeviceState = GpuDeviceState.Ready,
+    pub device_epoch: u32 = 1,
+    pub lost_reason: DeviceLostReason = DeviceLostReason.None,
+    pub active_textures: u32 = 0,
+    pub total_submissions: u64 = 0,
+    pub slots: Vec[GpuTextureSlot],
+}
+
+impl SharedHostGpuDevice {
+    pub fn create(host_id: u32, existing_device_count_for_host: u32) -> Result[SharedHostGpuDevice, GpuDeviceError] {
+        if existing_device_count_for_host > 0 {
+            return Err(GpuDeviceError.ForbiddenSecondHostDevice)
+        }
+        return Ok(SharedHostGpuDevice {
+            host_id: host_id,
+            state: GpuDeviceState.Ready,
+            device_epoch: 1,
+            lost_reason: DeviceLostReason.None,
+            active_textures: 0,
+            total_submissions: 0,
+            slots: Vec[GpuTextureSlot].with_capacity(8),
+        })
+    }
+
+    pub fn destroy(self) -> void {
+        self.slots.destroy()
+    }
+
+    pub fn allocate_texture(mut self, width: u32, height: u32) -> Result[GpuTextureHandle, GpuDeviceError] {
+        if self.state == GpuDeviceState.DeviceLost {
+            return Err(GpuDeviceError.DeviceCurrentlyLost)
+        }
+        if self.state == GpuDeviceState.Disposed {
+            return Err(GpuDeviceError.DeviceDisposed)
+        }
+        if width == 0 || height == 0 {
+            return Err(GpuDeviceError.InvalidTextureDimensions)
+        }
+        if self.active_textures >= MAX_HOST_TEXTURES {
+            return Err(GpuDeviceError.TextureCapacityExceeded)
+        }
+        let mut idx: i64 = 0
+        while idx < self.slots.len() {
+            let cur = self.slots.get(idx) ?? { break }
+            if !cur.alive {
+                let next_gen = cur.generation + 1
+                let _ = self.slots.set(idx, GpuTextureSlot {
+                    generation: next_gen,
+                    device_epoch: self.device_epoch,
+                    width: width,
+                    height: height,
+                    alive: true,
+                    submitted_frames: 0,
+                })
+                self.active_textures = self.active_textures + 1
+                return Ok(GpuTextureHandle {
+                    slot: idx as u32,
+                    generation: next_gen,
+                    device_epoch: self.device_epoch,
+                    width: width,
+                    height: height,
+                })
+            }
+            idx = idx + 1
+        }
+        let new_slot = self.slots.len() as u32
+        self.slots.push(GpuTextureSlot {
+            generation: 1,
+            device_epoch: self.device_epoch,
+            width: width,
+            height: height,
+            alive: true,
+            submitted_frames: 0,
+        })
+        self.active_textures = self.active_textures + 1
+        return Ok(GpuTextureHandle {
+            slot: new_slot,
+            generation: 1,
+            device_epoch: self.device_epoch,
+            width: width,
+            height: height,
+        })
+    }
+
+    pub fn submit_offscreen_pass(mut self, handle: GpuTextureHandle) -> Result[u64, GpuDeviceError] {
+        if self.state == GpuDeviceState.DeviceLost {
+            return Err(GpuDeviceError.DeviceCurrentlyLost)
+        }
+        if handle.device_epoch != self.device_epoch {
+            return Err(GpuDeviceError.StaleTextureHandle)
+        }
+        let slot_idx = handle.slot as i64
+        let cur = self.slots.get(slot_idx) ?? { return Err(GpuDeviceError.StaleTextureHandle) }
+        if !cur.alive || cur.generation != handle.generation {
+            return Err(GpuDeviceError.StaleTextureHandle)
+        }
+        let next_frames = cur.submitted_frames + 1
+        let _ = self.slots.set(slot_idx, GpuTextureSlot {
+            generation: cur.generation,
+            device_epoch: cur.device_epoch,
+            width: cur.width,
+            height: cur.height,
+            alive: true,
+            submitted_frames: next_frames,
+        })
+        self.total_submissions = self.total_submissions + 1
+        return Ok(self.total_submissions)
+    }
+
+    pub fn release_texture(mut self, handle: GpuTextureHandle) -> Result[void, GpuDeviceError] {
+        let slot_idx = handle.slot as i64
+        let cur = self.slots.get(slot_idx) ?? { return Err(GpuDeviceError.StaleTextureHandle) }
+        if !cur.alive || cur.generation != handle.generation || cur.device_epoch != handle.device_epoch {
+            return Err(GpuDeviceError.StaleTextureHandle)
+        }
+        let _ = self.slots.set(slot_idx, GpuTextureSlot {
+            generation: cur.generation + 1,
+            device_epoch: cur.device_epoch,
+            width: 0,
+            height: 0,
+            alive: false,
+            submitted_frames: cur.submitted_frames,
+        })
+        if self.active_textures > 0 {
+            self.active_textures = self.active_textures - 1
+        }
+        return Ok(void)
+    }
+
+    pub fn mark_device_lost(mut self, reason: DeviceLostReason) -> u32 {
+        self.state = GpuDeviceState.DeviceLost
+        self.lost_reason = reason
+        let invalidated = self.active_textures
+        let mut i: i64 = 0
+        while i < self.slots.len() {
+            let cur = self.slots.get(i) ?? { break }
+            if cur.alive {
+                let _ = self.slots.set(i, GpuTextureSlot {
+                    generation: cur.generation + 1,
+                    device_epoch: cur.device_epoch,
+                    width: 0,
+                    height: 0,
+                    alive: false,
+                    submitted_frames: cur.submitted_frames,
+                })
+            }
+            i = i + 1
+        }
+        self.active_textures = 0
+        return invalidated
+    }
+
+    pub fn recover(mut self) -> u32 {
+        self.device_epoch = self.device_epoch + 1
+        self.state = GpuDeviceState.Ready
+        self.lost_reason = DeviceLostReason.None
+        return self.device_epoch
+    }
+}

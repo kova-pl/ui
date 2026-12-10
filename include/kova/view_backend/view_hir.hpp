@@ -59,6 +59,7 @@ enum class PropertyId : uint16_t {
     UseSafeArea = 48, UseKeyboardInset = 49,
     ShaderSource = 50, ShaderUniforms = 51, Cursor = 52,
     AccessibilityRole = 53, HeadingLevel = 54, RoleDescription = 55, VirtualAccessibility = 56,
+    DrawSurfaceCapabilities = 57, DrawSubtreeBoundary = 58,
 };
 
 enum class CursorStyle : uint8_t {

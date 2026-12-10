@@ -159,6 +159,8 @@ constexpr std::array kProperties{
     PropertySchema{HeadingLevel, "heading_level", DIRTY_TREE, U32},
     PropertySchema{RoleDescription, "role_description", DIRTY_TREE, GermanString24},
     PropertySchema{VirtualAccessibility, "virtual_accessibility", DIRTY_TREE, Bool},
+    PropertySchema{DrawSurfaceCapabilities, "draw_surface_capabilities", DIRTY_PAINT, U32},
+    PropertySchema{DrawSubtreeBoundary, "draw_subtree_boundary", DIRTY_TREE, Bool},
 };
 
 static_assert([] {

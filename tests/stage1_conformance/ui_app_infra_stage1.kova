@@ -1,0 +1,179 @@
+package conformance.ui_app_infra_stage1
+
+import std.collections.{Vec}
+import x.infra.compositor.{
+    EmbeddedTextureLayer, blend_premul_src_over, intersect_rects, resolve_embedded_composite_pass,
+}
+import x.infra.graphics.shared_device.{
+    DeviceLostReason, GpuDeviceState, SharedHostGpuDevice,
+}
+import x.infra.native_pkg.matrix.{
+    AbiStructLayoutSpec, CrtAbiPolicy, DesktopTargetTriple, NativeArtifactEntry,
+    PrecompiledDepKind, verify_desktop_bundle,
+}
+import x.infra.platform.surface_slot.{
+    DesktopHostKind, SurfaceOwnershipMode, create_surface_slot, destroy_surface_slot,
+    query_host_surface_capabilities, relocate_or_resize_slot,
+}
+import x.infra.render.{PremulColor, RectF}
+import x.infra.text.glyph_atlas.{
+    GlyphCacheKey, ShapedClusterGlyph, ShelfGlyphAtlas, quantize_q6, summarize_missing_glyphs,
+}
+
+fn main() {
+    // 1. KOV-940 / KOV-948: Precompiled desktop binary matrix & fail-closed negative cases
+    let layout = AbiStructLayoutSpec {}
+    let entries = Vec[NativeArtifactEntry].with_capacity(4)
+    entries.push(NativeArtifactEntry {
+        kind: PrecompiledDepKind.Sdl3Host,
+        target: DesktopTargetTriple.MacOsArm64,
+        crt: CrtAbiPolicy.AppleLibSystem,
+        header_abi_major: 3,
+        expected_symbol_count: 16,
+        resolved_symbol_count: 16,
+        artifact_present: true,
+        license_spdx_ok: true,
+    })
+    entries.push(NativeArtifactEntry {
+        kind: PrecompiledDepKind.WgpuNative,
+        target: DesktopTargetTriple.LinuxX86_64Gnu,
+        crt: CrtAbiPolicy.LinuxGlibc235Plus,
+        header_abi_major: 22,
+        expected_symbol_count: 24,
+        resolved_symbol_count: 24,
+        artifact_present: true,
+        license_spdx_ok: true,
+    })
+    entries.push(NativeArtifactEntry {
+        kind: PrecompiledDepKind.HarfBuzz,
+        target: DesktopTargetTriple.WindowsX86_64Msvc,
+        crt: CrtAbiPolicy.WindowsMsvcDynamicReleaseMd,
+        header_abi_major: 8,
+        expected_symbol_count: 12,
+        resolved_symbol_count: 12,
+        artifact_present: true,
+        license_spdx_ok: true,
+    })
+    entries.push(NativeArtifactEntry {
+        kind: PrecompiledDepKind.FreeType,
+        target: DesktopTargetTriple.MacOsArm64,
+        crt: CrtAbiPolicy.AppleLibSystem,
+        header_abi_major: 2,
+        expected_symbol_count: 10,
+        resolved_symbol_count: 10,
+        artifact_present: true,
+        license_spdx_ok: true,
+    })
+    let count = verify_desktop_bundle(layout, entries, false) catch {
+        assert(false)
+        return
+    }
+    assert_eq(count, 4)
+    assert(verify_desktop_bundle(layout, entries, true).is_err())
+    entries.destroy()
+
+    // 2. KOV-941 / KOV-949: SurfaceSlot desktop capability matrix & HiDPI resize/destroy
+    let appkit_caps = query_host_surface_capabilities(
+        DesktopHostKind.MacOsAppKitNsView,
+        SurfaceOwnershipMode.EmbeddedNativeChildView,
+    )
+    assert(appkit_caps.supports_arbitrary_z_order && appkit_caps.supports_rounded_clip)
+    let win_sub_caps = query_host_surface_capabilities(
+        DesktopHostKind.WindowsWin32Hwnd,
+        SurfaceOwnershipMode.RestrictedChildWindowSubsurface,
+    )
+    assert(!win_sub_caps.supports_rounded_clip && !win_sub_caps.supports_native_overlay_above)
+
+    let slot0 = create_surface_slot(
+        1,
+        DesktopHostKind.LinuxGtk4Wayland,
+        SurfaceOwnershipMode.SharedTextureInNativeHost,
+        RectF { x: 12.0, y: 24.0, w: 320.0, h: 180.0 },
+        1.0,
+    ) catch { assert(false); return }
+    assert_eq(slot0.pixel_width, 320)
+    let slot1 = relocate_or_resize_slot(
+        slot0,
+        RectF { x: 16.0, y: 32.0, w: 400.0, h: 200.0 },
+        2.0,
+    ) catch { assert(false); return }
+    assert_eq(slot1.pixel_width, 800)
+    assert_eq(slot1.pixel_height, 400)
+    let slot_dead = destroy_surface_slot(slot1) catch { assert(false); return }
+    assert(relocate_or_resize_slot(slot_dead, RectF { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }, 1.0).is_err())
+
+    // 3. KOV-942: Single shared host GPU device, two textures, and device-loss recovery
+    assert(SharedHostGpuDevice.create(1, 1).is_err())
+    let mut dev = SharedHostGpuDevice.create(1, 0) catch { assert(false); return }
+    defer dev.destroy()
+    let tex_a = dev.allocate_texture(256, 256) catch { assert(false); return }
+    let tex_b = dev.allocate_texture(512, 256) catch { assert(false); return }
+    assert_eq(dev.active_textures, 2)
+    let sub1 = dev.submit_offscreen_pass(tex_a) catch { assert(false); return }
+    assert_eq(sub1, 1)
+    dev.release_texture(tex_b) catch { assert(false); return }
+    assert_eq(dev.active_textures, 1)
+    assert(dev.submit_offscreen_pass(tex_b).is_err())
+    let lost_n = dev.mark_device_lost(DeviceLostReason.DriverReset)
+    assert_eq(lost_n, 1)
+    assert(dev.state == GpuDeviceState.DeviceLost)
+    assert(dev.submit_offscreen_pass(tex_a).is_err())
+    let new_epoch = dev.recover()
+    assert_eq(new_epoch, 2)
+    assert(dev.submit_offscreen_pass(tex_a).is_err())
+
+    // 4. KOV-943: Multi-layer embedded texture compositing with distinct scissor clips & opacities
+    let layers = Vec[EmbeddedTextureLayer].with_capacity(2)
+    layers.push(EmbeddedTextureLayer {
+        node_id: 10,
+        texture_slot: 0,
+        dst_bounds: RectF { x: 20.0, y: 20.0, w: 200.0, h: 100.0 },
+        scissor_clip: RectF { x: 0.0, y: 0.0, w: 150.0, h: 100.0 },
+        opacity: 1.0,
+        z_order: 0,
+    })
+    layers.push(EmbeddedTextureLayer {
+        node_id: 11,
+        texture_slot: 1,
+        dst_bounds: RectF { x: 100.0, y: 50.0, w: 180.0, h: 120.0 },
+        scissor_clip: RectF { x: 100.0, y: 50.0, w: 160.0, h: 100.0 },
+        opacity: 0.5,
+        z_order: 1,
+    })
+    let pass = resolve_embedded_composite_pass(RectF { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }, layers) catch {
+        assert(false); return
+    }
+    assert_eq(pass.visible_layers, 2)
+    assert_eq(intersect_rects(RectF { x: 20.0, y: 20.0, w: 200.0, h: 100.0 }, RectF { x: 0.0, y: 0.0, w: 150.0, h: 100.0 }).w, 130.0)
+    let blended = blend_premul_src_over(
+        PremulColor { r: 1.0, g: 0.0, b: 0.0, a: 1.0 },
+        PremulColor { r: 0.0, g: 0.0, b: 1.0, a: 1.0 },
+        0.5,
+    )
+    assert(blended.r > 0.49 && blended.b > 0.49 && blended.a > 0.99)
+    layers.destroy()
+
+    // 5. KOV-944: Shelf-packed Glyph Atlas cache & missing-glyph diagnostic summary
+    let mut atlas = ShelfGlyphAtlas.create(256, 256, 1) catch { assert(false); return }
+    defer atlas.destroy()
+    let k1 = GlyphCacheKey {
+        font_id: 1,
+        glyph_id: 42,
+        font_size_q6: quantize_q6(14.0),
+        dpi_scale_q6: quantize_q6(2.0),
+    }
+    let uv1 = atlas.lookup_or_pack(k1, 16, 22, 1, 18) catch { assert(false); return }
+    let uv2 = atlas.lookup_or_pack(k1, 16, 22, 1, 18) catch { assert(false); return }
+    assert_eq(uv1.x, uv2.x)
+    assert_eq(atlas.cache_misses, 1)
+    assert_eq(atlas.cache_hits, 1)
+
+    let shaped = Vec[ShapedClusterGlyph].with_capacity(2)
+    shaped.push(ShapedClusterGlyph { glyph_id: 42, cluster_byte_offset: 0, x_advance: 8.0, is_missing_notdef: false })
+    shaped.push(ShapedClusterGlyph { glyph_id: 0, cluster_byte_offset: 3, x_advance: 8.0, is_missing_notdef: true })
+    let summary = summarize_missing_glyphs(shaped)
+    assert_eq(summary.total_shaped, 2)
+    assert_eq(summary.missing_count, 1)
+    assert_eq(summary.first_missing_cluster, 3)
+    shaped.destroy()
+}
