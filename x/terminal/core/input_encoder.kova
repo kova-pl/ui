@@ -1,0 +1,240 @@
+//! Cross-platform PTY/ConPTY transport contract & owner-bound VT input encoders (KOV-1004).
+//! Enforces single-owner mode-snapshot alignment for key, SGR 1006 mouse, focus, paste & DSR/DA replies.
+
+package x.terminal.core.input_encoder
+
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice}
+import x.terminal.core.vt_session.{VtModeFlags}
+
+pub const DEFAULT_TERM_ENV: String = "xterm-256color"
+
+pub enum PtyPlatformBackend {
+    LinuxOpenPtyEpoll,
+    MacOsOpenPtyKqueue,
+    WindowsConPtyOverlapped,
+}
+
+pub enum InputEncodeError {
+    CrossThreadOwnerViolation,
+    SessionClosed,
+    DuplicateDeviceReply,
+    InvalidCoordinates,
+}
+
+pub enum MouseActionKind {
+    Press,
+    Drag,
+    Release,
+    WheelUp,
+    WheelDown,
+}
+
+pub struct PtyTransportAdapter {
+    pub session_id: u64,
+    pub owner_thread_id: u64,
+    pub backend: PtyPlatformBackend,
+    pub term_name: String = "xterm-256color",
+    pub cols: u16,
+    pub rows: u16,
+    pub last_replied_query_epoch: u64 = 0,
+    pub closed: bool = false,
+}
+
+impl PtyTransportAdapter {
+    @pure
+    @no_suspend
+    pub fn create_for_host_os(
+        os_tag: u8,
+        session_id: u64,
+        owner_thread_id: u64,
+        cols: u16,
+        rows: u16,
+    ) -> PtyTransportAdapter {
+        let backend = if os_tag == 1 {
+            PtyPlatformBackend.MacOsOpenPtyKqueue
+        } else if os_tag == 2 {
+            PtyPlatformBackend.WindowsConPtyOverlapped
+        } else {
+            PtyPlatformBackend.LinuxOpenPtyEpoll
+        }
+        return PtyTransportAdapter {
+            session_id: session_id,
+            owner_thread_id: owner_thread_id,
+            backend: backend,
+            cols: if cols == 0 { 80 } else { cols },
+            rows: if rows == 0 { 24 } else { rows },
+        }
+    }
+
+    // Deduplicates DSR (\x1b[6n) cursor position replies so chunk retries or resize never emit duplicate replies.
+    pub fn build_dsr_cursor_reply(
+        mut self,
+        caller_owner_id: u64,
+        query_epoch: u64,
+        cursor_row_zero_based: u32,
+        cursor_col_zero_based: u32,
+    ) -> Result[String, InputEncodeError] {
+        if caller_owner_id != self.owner_thread_id {
+            return Err(InputEncodeError.CrossThreadOwnerViolation)
+        }
+        if self.closed {
+            return Err(InputEncodeError.SessionClosed)
+        }
+        if query_epoch == 0 || query_epoch <= self.last_replied_query_epoch {
+            return Err(InputEncodeError.DuplicateDeviceReply)
+        }
+        self.last_replied_query_epoch = query_epoch
+        let r1 = fmt_i64((cursor_row_zero_based as i64) + 1)
+        let c1 = fmt_i64((cursor_col_zero_based as i64) + 1)
+        return Ok("\x1b[" + r1 + ";" + c1 + "R")
+    }
+}
+
+pub fn encode_owner_key_sequence(
+    caller_owner_id: u64,
+    session_owner_id: u64,
+    modes: VtModeFlags,
+    key_code: u32,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+) -> Result[String, InputEncodeError] {
+    if caller_owner_id != session_owner_id {
+        return Err(InputEncodeError.CrossThreadOwnerViolation)
+    }
+
+    // Arrow keys: 0x11000a = Left, 0x11000b = Right, 0x11000c = Up, 0x11000d = Down
+    if key_code >= 0x11000a && key_code <= 0x11000d {
+        let suffix = if key_code == 0x11000a {
+            "D"
+        } else if key_code == 0x11000b {
+            "C"
+        } else if key_code == 0x11000c {
+            "A"
+        } else {
+            "B"
+        }
+        let mod_param: i64 = 1 + (if shift { 1 } else { 0 }) + (if alt { 2 } else { 0 }) + (if ctrl { 4 } else { 0 })
+        if mod_param > 1 {
+            return Ok("\x1b[1;" + fmt_i64(mod_param) + suffix)
+        }
+        return if modes.app_cursor_keys {
+            Ok("\x1bO" + suffix)
+        } else {
+            Ok("\x1b[" + suffix)
+        }
+    }
+
+    if key_code == 0x110000 {
+        return Ok(if alt { "\x1b\r" } else { "\r" })
+    }
+    if key_code == 0x110001 {
+        return Ok(if shift { "\x1b[Z" } else { "\t" })
+    }
+    if key_code == 0x110002 {
+        return Ok("\x1b")
+    }
+    if key_code == 0x110003 {
+        return Ok(if alt { "\x1b\x7f" } else { "\x7f" })
+    }
+
+    // Ctrl + ASCII letter -> C0 control byte (1..26)
+    if ctrl && ((key_code >= 97 && key_code <= 122) || (key_code >= 65 && key_code <= 90)) {
+        let lower = if key_code >= 97 { key_code - 96 } else { key_code - 64 }
+        let c0 = if lower == 3 {
+            "\x03"
+        } else if lower == 4 {
+            "\x04"
+        } else if lower == 12 {
+            "\x0c"
+        } else if lower == 26 {
+            "\x1a"
+        } else {
+            "\x01"
+        }
+        return Ok(if alt { "\x1b" + c0 } else { c0 })
+    }
+
+    return Ok("")
+}
+
+pub fn encode_owner_sgr_1006_mouse(
+    caller_owner_id: u64,
+    session_owner_id: u64,
+    modes: VtModeFlags,
+    button: u8,
+    action: MouseActionKind,
+    col_zero_based: u32,
+    row_zero_based: u32,
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+) -> Result[String, InputEncodeError] {
+    if caller_owner_id != session_owner_id {
+        return Err(InputEncodeError.CrossThreadOwnerViolation)
+    }
+    if !modes.mouse_sgr_1006 {
+        return Ok("")
+    }
+    if col_zero_based > 2048 || row_zero_based > 2048 {
+        return Err(InputEncodeError.InvalidCoordinates)
+    }
+    let mut code: i64 = (button & 3) as i64
+    let mut final_ch = "M"
+    match action {
+        .Press => {},
+        .Drag => { code = code + 32 },
+        .Release => { final_ch = "m" },
+        .WheelUp => { code = 64 },
+        .WheelDown => { code = 65 },
+    }
+    if shift { code = code + 4 }
+    if alt { code = code + 8 }
+    if ctrl { code = code + 16 }
+    let c1 = fmt_i64((col_zero_based as i64) + 1)
+    let r1 = fmt_i64((row_zero_based as i64) + 1)
+    return Ok("\x1b[<" + fmt_i64(code) + ";" + c1 + ";" + r1 + final_ch)
+}
+
+@pure
+@no_suspend
+pub fn encode_owner_focus_report(
+    caller_owner_id: u64,
+    session_owner_id: u64,
+    modes: VtModeFlags,
+    focused: bool,
+) -> Result[String, InputEncodeError] {
+    if caller_owner_id != session_owner_id {
+        return Err(InputEncodeError.CrossThreadOwnerViolation)
+    }
+    if !modes.focus_reporting {
+        return Ok("")
+    }
+    return Ok(if focused { "\x1b[I" } else { "\x1b[O" })
+}
+
+pub fn encode_owner_bracketed_paste(
+    caller_owner_id: u64,
+    session_owner_id: u64,
+    modes: VtModeFlags,
+    utf8_payload: String,
+) -> Result[String, InputEncodeError] {
+    if caller_owner_id != session_owner_id {
+        return Err(InputEncodeError.CrossThreadOwnerViolation)
+    }
+    let n = byte_len(utf8_payload)
+    let mut sanitized = ""
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(utf8_payload, i)
+        if b != 0x00 && b != 0x1b {
+            sanitized = sanitized + byte_slice(utf8_payload, i, i + 1)
+        }
+        i = i + 1
+    }
+    if !modes.bracketed_paste {
+        return Ok(sanitized)
+    }
+    return Ok("\x1b[200~" + sanitized + "\x1b[201~")
+}
