@@ -163,6 +163,7 @@ kova_ui_test(kova_cdp_client_compat_tests test_cdp_client_compat.cpp kova_ui_hos
 kova_ui_test(kova_cdp_observation_barrier_tests test_cdp_observation_barrier.cpp kova_ui_host_gtk4 kova_dev kova_yyjson)
 kova_ui_test(kova_cdp_incremental_refresh_tests test_cdp_incremental_refresh.cpp kova_ui_host_gtk4 kova_dev kova_yyjson)
 kova_ui_test(kova_cdp_resource_budget_tests test_cdp_resource_budget.cpp kova_dev kova_yyjson)
+kova_ui_test(kova_cdp_edit_batch_build_tests test_cdp_edit_batch_build.cpp kova_ui_host_gtk4 kova_dev kova_yyjson)
 add_test(NAME kova_ui_host_gtk4_virtual_accessibility
     COMMAND kova_ui_host_gtk4_tests --virtual-accessibility)
 if(KOVA_UI_ENABLE_GTK4 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -363,4 +364,15 @@ if(Python3_Interpreter_FOUND AND UNIX)
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_dual_worktree_signoff.py"
             "$<TARGET_FILE:kova_ui_dev_host>")
     set_tests_properties(kova_dual_worktree_signoff_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
+endif()
+
+if(Python3_Interpreter_FOUND AND UNIX)
+    add_test(NAME kova_edit_batch_builder_tests
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_edit_batch_builder.py"
+            "$<TARGET_FILE:kova_ui_dev_host>")
+    set_tests_properties(kova_edit_batch_builder_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 45)
+    if(KOVA_UI_KOVA_BIN)
+        set_property(TEST kova_edit_batch_builder_tests APPEND PROPERTY
+            ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN}")
+    endif()
 endif()
