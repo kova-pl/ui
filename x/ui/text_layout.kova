@@ -754,6 +754,7 @@ struct RetainedCacheEntry {
     handle: usize,
     prev_lru: i64,
     next_lru: i64,
+    hash_next: i64,
 }
 
 @repr(c)
@@ -773,11 +774,48 @@ struct ParagraphLayoutCacheRaw {
     backend_det: u32,
     entries_ptr: usize,
     ring_ptr: usize,
+    buckets_ptr: usize,
     retained_hits: u64,
     retained_misses: u64,
     retained_evictions: u64,
     transient_hits: u64,
     transient_shapes: u64,
+}
+
+const RETAINED_HASH_BUCKETS: usize = 4096
+
+fn tl_bucket_index(thash: u64) -> usize {
+    return builtin.lossy_to[usize]((thash ^ (thash >> 17)) & 4095)
+}
+
+fn tl_bucket_get(buckets_ptr: usize, bidx: usize) -> i64 {
+    return unsafe { ptr_load[i64](builtin.lossy_to[i64](buckets_ptr.wrapping_add(bidx * 8)), 0) }
+}
+
+fn tl_bucket_set(buckets_ptr: usize, bidx: usize, val: i64) -> void {
+    unsafe { ptr_store[i64](builtin.lossy_to[i64](buckets_ptr.wrapping_add(bidx * 8)), 0, val) }
+}
+
+fn tl_bucket_unlink(buckets_ptr: usize, entries_ptr: usize, target_idx: i64, thash: u64) -> void {
+    if buckets_ptr == 0 { return }
+    let bidx = tl_bucket_index(thash)
+    let mut cur = tl_bucket_get(buckets_ptr, bidx)
+    let mut prev: i64 = -1
+    while cur >= 0 {
+        let ce = tl_cache_entry_at(entries_ptr, cur)
+        if cur == target_idx {
+            if prev < 0 {
+                tl_bucket_set(buckets_ptr, bidx, ce.hash_next)
+            } else {
+                let mut pe = tl_cache_entry_at(entries_ptr, prev)
+                pe.hash_next = ce.hash_next
+                tl_cache_entry_set(entries_ptr, prev, pe)
+            }
+            return
+        }
+        prev = cur
+        cur = ce.hash_next
+    }
 }
 
 fn tl_cache_entry_at(entries_ptr: usize, idx: i64) -> RetainedCacheEntry {
@@ -882,8 +920,11 @@ fn tl_insert_cache_retained(
     } else {
         target_idx = raw.lru_tail
         let old = tl_cache_entry_at(raw.entries_ptr, target_idx)
-        if old.occupied != 0 && old.handle != 0 {
-            tl_free_paragraph_handle(old.handle, true)
+        if old.occupied != 0 {
+            tl_bucket_unlink(raw.buckets_ptr, raw.entries_ptr, target_idx, old.key_hash)
+            if old.handle != 0 {
+                tl_free_paragraph_handle(old.handle, true)
+            }
         }
         raw.retained_evictions = raw.retained_evictions + 1
         if old.prev_lru >= 0 {
@@ -905,6 +946,10 @@ fn tl_insert_cache_retained(
         handle: handle,
         prev_lru: -1,
         next_lru: raw.lru_head,
+        hash_next: if raw.buckets_ptr != 0 { tl_bucket_get(raw.buckets_ptr, tl_bucket_index(thash)) } else { -1 },
+    }
+    if raw.buckets_ptr != 0 {
+        tl_bucket_set(raw.buckets_ptr, tl_bucket_index(thash), target_idx)
     }
     if raw.lru_head >= 0 {
         let mut hd = tl_cache_entry_at(raw.entries_ptr, raw.lru_head)
@@ -932,6 +977,12 @@ impl ParagraphLayoutCache {
         let ring_ptr = unsafe {
             kova_pal_calloc(builtin.lossy_to[usize](TRANSIENT_PARAGRAPH_RING_CAP), builtin.lossy_to[usize](sizeof[TransientSlot]()))
         }
+        let buckets_ptr = unsafe { kova_pal_calloc(RETAINED_HASH_BUCKETS, 8) }
+        let mut bi: usize = 0
+        while bi < RETAINED_HASH_BUCKETS {
+            tl_bucket_set(buckets_ptr, bi, -1)
+            bi = bi.wrapping_add(1)
+        }
         let raw = ParagraphLayoutCacheRaw {
             capacity: cap,
             count: 0,
@@ -940,6 +991,7 @@ impl ParagraphLayoutCache {
             backend_det: match backend { .Native => 0, .Deterministic => 1 },
             entries_ptr: entries_ptr,
             ring_ptr: ring_ptr,
+            buckets_ptr: buckets_ptr,
             retained_hits: 0,
             retained_misses: 0,
             retained_evictions: 0,
@@ -984,6 +1036,7 @@ impl ParagraphLayoutCache {
         }
         if raw.entries_ptr != 0 { unsafe { kova_pal_free(raw.entries_ptr) } }
         if raw.ring_ptr != 0 { unsafe { kova_pal_free(raw.ring_ptr) } }
+        if raw.buckets_ptr != 0 { unsafe { kova_pal_free(raw.buckets_ptr) } }
         unsafe { kova_pal_free(self.handle) }
     }
 
@@ -1027,10 +1080,10 @@ impl ParagraphLayoutCache {
             },
             .RetainedImmutable(pre_hash) => {
                 let thash = if pre_hash != 0 { pre_hash } else { fnv1a_text_hash(text) }
-                let thash2 = tl_djb2_text_hash(text)
+                let thash2 = if pre_hash != 0 { pre_hash ^ 0x9e3779b97f4a7c15 } else { tl_djb2_text_hash(text) }
                 let tlen = byte_len(text)
                 let (ssig, bsig) = tl_compute_spans_boxes_sig(spans, boxes, strut)
-                let mut cur_idx = raw.lru_head
+                let mut cur_idx = if raw.buckets_ptr != 0 { tl_bucket_get(raw.buckets_ptr, tl_bucket_index(thash)) } else { raw.lru_head }
                 while cur_idx >= 0 {
                     let e = tl_cache_entry_at(raw.entries_ptr, cur_idx)
                     if e.occupied != 0 && e.key_hash == thash && e.key_hash2 == thash2 && e.text_len == tlen &&
@@ -1040,7 +1093,7 @@ impl ParagraphLayoutCache {
                         unsafe { ptr_store[ParagraphLayoutCacheRaw](builtin.lossy_to[i64](self.handle), 0, raw) }
                         return Ok(ShapedParagraph { handle: e.handle })
                     }
-                    cur_idx = e.next_lru
+                    cur_idx = if raw.buckets_ptr != 0 { e.hash_next } else { e.next_lru }
                 }
                 raw.retained_misses = raw.retained_misses + 1
                 let para = ShapedParagraph.shape_with_strut(text, spans, boxes, max_width, strut, if raw.backend_det != 0 { TextBackend.Deterministic } else { TextBackend.Native }) catch err {

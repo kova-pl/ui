@@ -1,0 +1,197 @@
+//! High-performance self-drawn `StreamingMarkdownView` pairing `KovaStreamMarkdown` with
+//! single-canvas `RichDocumentSurface` & `SceneCore` `VirtualAxSubtree` projection — M3-1 (KOV-1499).
+
+package x.ui.agent_views.markdown_view
+
+import std.collections.{Vec}
+import std.text.{byte_len}
+import x.pal.sys.{alloc_cstr, kova_pal_calloc, kova_pal_free}
+import x.ui.agent_views.md_stream.{KovaStreamMarkdown}
+import x.ui.effects.{io}
+import x.ui.surfaces.rich_doc_surface.{RichDocFrameOutput, RichDocumentSurface}
+import x.ui.surfaces.types.{SurfaceSelectionRange, SurfaceThemeTokens, ViewportWindowY, VirtualAxBadge}
+import x.ui.text_layout.{Rect, TextBackend}
+
+@repr(c)
+struct VirtualAxItemWireC {
+    virtual_id: u32,
+    role: u8,
+    heading_level: u8,
+    flags: u16,
+    local_bounds: Rect,
+    stable_key_utf8: usize,
+    stable_key_len: u32,
+    pad0: u32,
+    label_utf8: usize,
+    label_len: u32,
+    pad1: u32,
+    value_utf8: usize,
+    value_len: u32,
+    pad2: u32,
+}
+
+extern "c" fn kova_scene_set_virtual_ax_subtree(
+    scene: usize,
+    host_node_id: u32,
+    items: usize,
+    count: u32,
+) -> bool
+
+struct StreamingMarkdownViewRaw {
+    parser: KovaStreamMarkdown,
+    surface: RichDocumentSurface,
+    owns_surface: bool,
+    cached_height_px: f32,
+}
+
+fn smv_load(handle: usize) -> StreamingMarkdownViewRaw {
+    assert_msg(handle != 0, "null StreamingMarkdownView handle")
+    return unsafe { ptr_load[StreamingMarkdownViewRaw](builtin.lossy_to[i64](handle), 0) }
+}
+
+pub struct StreamingMarkdownView {
+    handle: usize,
+}
+
+impl StreamingMarkdownView {
+    @io
+    pub fn create(width_px: f32, viewport_height_px: i32, theme: SurfaceThemeTokens, backend: TextBackend) -> StreamingMarkdownView {
+        let parser = KovaStreamMarkdown.create(theme.body_font_px, theme.mono_font_px)
+        let surface = RichDocumentSurface.create(width_px, viewport_height_px, backend)
+        let ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[StreamingMarkdownViewRaw]())) }
+        unsafe {
+            ptr_store[StreamingMarkdownViewRaw](builtin.lossy_to[i64](ptr), 0, StreamingMarkdownViewRaw {
+                parser: parser,
+                surface: surface,
+                owns_surface: true,
+                cached_height_px: 0.0,
+            })
+        }
+        return StreamingMarkdownView { handle: ptr }
+    }
+
+    /// Creates a lightweight turn view sharing an `AgentTimeline`-owned `RichDocumentSurface` &
+    /// `RetainedImmutable(2048)` cache so 1,000+ turns take O(1) framebuffer memory!
+    @io
+    pub fn create_with_shared_surface(surface: RichDocumentSurface, theme: SurfaceThemeTokens) -> StreamingMarkdownView {
+        let parser = KovaStreamMarkdown.create(theme.body_font_px, theme.mono_font_px)
+        let ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[StreamingMarkdownViewRaw]())) }
+        unsafe {
+            ptr_store[StreamingMarkdownViewRaw](builtin.lossy_to[i64](ptr), 0, StreamingMarkdownViewRaw {
+                parser: parser,
+                surface: surface,
+                owns_surface: false,
+                cached_height_px: 0.0,
+            })
+        }
+        return StreamingMarkdownView { handle: ptr }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if self.handle == 0 { return }
+        let raw = smv_load(self.handle)
+        let p = raw.parser
+        let s = raw.surface
+        p.destroy()
+        if raw.owns_surface {
+            s.destroy()
+        }
+        unsafe { kova_pal_free(self.handle) }
+    }
+
+    pub fn parser(self) -> KovaStreamMarkdown { return smv_load(self.handle).parser }
+    pub fn surface(self) -> RichDocumentSurface { return smv_load(self.handle).surface }
+    pub fn total_height_px(self) -> f32 { return smv_load(self.handle).cached_height_px }
+
+    @io
+    pub fn append_chunk_bytes(self, ptr: usize, len: i64) -> void {
+        smv_load(self.handle).parser.feed_bytes(ptr, len)
+    }
+
+    @io
+    pub fn append_chunk_str(self, chunk: String) -> void {
+        smv_load(self.handle).parser.feed_str(chunk)
+    }
+
+    @io
+    pub fn seal(self) -> void {
+        smv_load(self.handle).parser.finalize()
+    }
+
+    @io
+    pub fn set_selection(self, range: SurfaceSelectionRange) -> void {
+        smv_load(self.handle).surface.set_selection(range)
+    }
+
+    pub fn copy_selected_text(self) -> String {
+        let raw = smv_load(self.handle)
+        return raw.surface.copy_selected_text(raw.parser.blocks())
+    }
+
+    /// Renders strictly the visible parent `ViewportWindowY` slice onto the `RichDocumentSurface`.
+    @io
+    pub fn render_window(self, window: ViewportWindowY, theme: SurfaceThemeTokens) -> RichDocFrameOutput {
+        let mut raw = smv_load(self.handle)
+        let out = raw.surface.render_window(raw.parser.blocks(), window, theme)
+        raw.cached_height_px = out.total_height_px
+        unsafe { ptr_store[StreamingMarkdownViewRaw](builtin.lossy_to[i64](self.handle), 0, raw) }
+        return out
+    }
+
+    /// Commits `ax_badges` (`<= 256` virtual semantic items) directly to `SceneCore` without mutating host tree!
+    @io
+    pub fn sync_virtual_ax_to_scene(self, scene_ptr: usize, host_node_id: u32, badges: Vec[VirtualAxBadge]) -> bool {
+        if scene_ptr == 0 || host_node_id == 0 { return false }
+        let n = if badges.len() <= 256 { badges.len() } else { 256 }
+        if n == 0 {
+            return unsafe { kova_scene_set_virtual_ax_subtree(scene_ptr, host_node_id, 0, 0) }
+        }
+        let stride = builtin.lossy_to[usize](sizeof[VirtualAxItemWireC]())
+        let arr_ptr = unsafe { kova_pal_calloc(builtin.lossy_to[usize](n), stride) }
+        let cstrs = Vec[usize].with_capacity(n * 3)
+        let mut i: i64 = 0
+        let one_u16: u16 = 1
+        let zero_u16: u16 = 0
+        while i < n {
+            let b = badges.index_get(i)
+            let kp = alloc_cstr(b.stable_key)
+            let lp = alloc_cstr(b.label)
+            let vp = alloc_cstr(b.value)
+            cstrs.push(kp)
+            cstrs.push(lp)
+            cstrs.push(vp)
+            let item = VirtualAxItemWireC {
+                virtual_id: b.virtual_id,
+                role: b.role_code,
+                heading_level: b.heading_level,
+                flags: if b.clickable { one_u16 } else { zero_u16 },
+                local_bounds: b.local_bounds,
+                stable_key_utf8: kp,
+                stable_key_len: builtin.lossy_to[u32](byte_len(b.stable_key)),
+                pad0: 0,
+                label_utf8: lp,
+                label_len: builtin.lossy_to[u32](byte_len(b.label)),
+                pad1: 0,
+                value_utf8: vp,
+                value_len: builtin.lossy_to[u32](byte_len(b.value)),
+                pad2: 0,
+            }
+            let dst = arr_ptr.wrapping_add(builtin.lossy_to[usize](i) * stride)
+            unsafe { ptr_store[VirtualAxItemWireC](builtin.lossy_to[i64](dst), 0, item) }
+            i = i + 1
+        }
+        let ok = unsafe {
+            kova_scene_set_virtual_ax_subtree(scene_ptr, host_node_id, arr_ptr, builtin.lossy_to[u32](n))
+        }
+        let mut ci: i64 = 0
+        while ci < cstrs.len() {
+            let p = cstrs.index_get(ci)
+            if p != 0 { unsafe { kova_pal_free(p) } }
+            ci = ci + 1
+        }
+        cstrs.destroy()
+        unsafe { kova_pal_free(arr_ptr) }
+        return ok
+    }
+}

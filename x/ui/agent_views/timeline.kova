@@ -1,0 +1,228 @@
+//! Single-axis virtualized `AgentTimeline` over `VariableVirtualList`: projects `ViewportWindowY`
+//! into oversized `StreamingMarkdownView` turns (zero nested `VirtualList`), shares a single
+//! viewport `RichDocumentSurface` & `RetainedImmutable(2048)` cache (`O(1)` framebuffer memory),
+//! sticks to bottom during streaming, detaches on `>= 8.0px` single-frame upward wheel, and holds
+//! `0.0px` visual jump when upstream `<thinking>` / tool cards expand — P-KOV-166 M3-2 (KOV-1500).
+
+package x.ui.agent_views.timeline
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.pal.sys.{kova_pal_calloc, kova_pal_free}
+import x.ui.agent_views.markdown_view.{StreamingMarkdownView}
+import x.ui.effects.{io}
+import x.ui.surfaces.rich_doc_surface.{RichDocumentSurface}
+import x.ui.surfaces.types.{ScrollAnchorMode, SurfaceThemeTokens, ViewportWindowY}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+import x.ui.text_layout.{TextBackend}
+
+pub const AGENT_WHEEL_DETACH_THRESHOLD_PX: f32 = 8.0
+
+pub enum AgentTurnKind {
+    UserPrompt,
+    AssistantMarkdown,
+    CollapsibleThinking { collapsed: bool },
+    ToolPatchCard,
+}
+
+struct TimelineTurnEntry {
+    turn_key: u64,
+    kind: AgentTurnKind,
+    md_view: Option[StreamingMarkdownView],
+    fixed_height_px: f32,
+}
+
+struct AgentTimelineRaw {
+    vlist: VariableVirtualList,
+    shared_surface: RichDocumentSurface,
+    turns: Vec[TimelineTurnEntry],
+    viewport_width: f32,
+    viewport_height: f32,
+    backend: TextBackend,
+    last_drawn_turns: u32,
+}
+
+fn atl_load(handle: usize) -> AgentTimelineRaw {
+    assert_msg(handle != 0, "null AgentTimeline handle")
+    return unsafe { ptr_load[AgentTimelineRaw](builtin.lossy_to[i64](handle), 0) }
+}
+
+fn atl_store(handle: usize, raw: AgentTimelineRaw) -> void {
+    unsafe { ptr_store[AgentTimelineRaw](builtin.lossy_to[i64](handle), 0, raw) }
+}
+
+pub struct AgentTimeline {
+    handle: usize,
+}
+
+impl AgentTimeline {
+    @io
+    pub fn create(viewport_width: f32, viewport_height: f32, slot_cap: u32, backend: TextBackend) -> AgentTimeline {
+        let vw = if viewport_width > 64.0 { viewport_width } else { 800.0 }
+        let vh = if viewport_height > 64.0 { viewport_height } else { 600.0 }
+        let vlist = VariableVirtualList.create(
+            0,
+            48.0,
+            vw,
+            vh,
+            128.0,
+            slot_cap,
+            ScrollAnchorMode.FollowBottom { detach_threshold_px: AGENT_WHEEL_DETACH_THRESHOLD_PX },
+        )
+        let shared_surface = RichDocumentSurface.create(vw, builtin.lossy_to[i32](vh), backend)
+        let ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[AgentTimelineRaw]())) }
+        atl_store(ptr, AgentTimelineRaw {
+            vlist: vlist,
+            shared_surface: shared_surface,
+            turns: Vec[TimelineTurnEntry].new(),
+            viewport_width: vw,
+            viewport_height: vh,
+            backend: backend,
+            last_drawn_turns: 0,
+        })
+        return AgentTimeline { handle: ptr }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if self.handle == 0 { return }
+        let raw = atl_load(self.handle)
+        let turns = raw.turns
+        let vl = raw.vlist
+        let surf = raw.shared_surface
+        let mut i: i64 = 0
+        while i < turns.len() {
+            let e = turns.index_get(i)
+            if let Some(mv) = e.md_view {
+                mv.destroy()
+            }
+            i = i + 1
+        }
+        turns.destroy()
+        surf.destroy()
+        vl.destroy()
+        unsafe { kova_pal_free(self.handle) }
+    }
+
+    pub fn vlist(self) -> VariableVirtualList { return atl_load(self.handle).vlist }
+    pub fn shared_surface(self) -> RichDocumentSurface { return atl_load(self.handle).shared_surface }
+    pub fn turn_count(self) -> i64 { return atl_load(self.handle).turns.len() }
+    pub fn scroll_y(self) -> f32 { return atl_load(self.handle).vlist.scroll_y() }
+    pub fn total_height(self) -> f32 { return atl_load(self.handle).vlist.total_height() }
+    pub fn is_following_bottom(self) -> bool { return atl_load(self.handle).vlist.is_following_bottom() }
+    pub fn last_drawn_turns(self) -> u32 { return atl_load(self.handle).last_drawn_turns }
+
+    /// Appends a user or fixed-height card turn (`Thinking` / `PatchCard`) and returns its turn index.
+    @io
+    pub fn push_card_turn(self, turn_key: u64, kind: AgentTurnKind, initial_height_px: f32) -> i64 {
+        let raw = atl_load(self.handle)
+        let h = if initial_height_px > 16.0 { initial_height_px } else { 48.0 }
+        let idx = raw.vlist.append_item(turn_key, h)
+        raw.turns.push(TimelineTurnEntry {
+            turn_key: turn_key,
+            kind: kind,
+            md_view: None,
+            fixed_height_px: h,
+        })
+        return idx
+    }
+
+    /// Appends a new streaming assistant Markdown turn sharing the timeline's `RichDocumentSurface`
+    /// and `RetainedImmutable(2048)` cache!
+    @io
+    pub fn push_assistant_markdown_turn(
+        self,
+        turn_key: u64,
+        theme: SurfaceThemeTokens,
+    ) -> (i64, StreamingMarkdownView) {
+        let raw = atl_load(self.handle)
+        let mv = StreamingMarkdownView.create_with_shared_surface(raw.shared_surface, theme)
+        let idx = raw.vlist.append_item(turn_key, 36.0)
+        raw.turns.push(TimelineTurnEntry {
+            turn_key: turn_key,
+            kind: AgentTurnKind.AssistantMarkdown,
+            md_view: Some(mv),
+            fixed_height_px: 36.0,
+        })
+        return (idx, mv)
+    }
+
+    /// Appends streaming tokens to `turn_index`, re-measures via projected `ViewportWindowY`, and updates `SumTree`.
+    @io
+    pub fn stream_tokens_to_turn(self, turn_index: i64, chunk: String, theme: SurfaceThemeTokens) -> f32 {
+        let raw = atl_load(self.handle)
+        if turn_index < 0 || turn_index >= raw.turns.len() { return 0.0 }
+        let entry = raw.turns.index_get(turn_index)
+        if let Some(mv) = entry.md_view {
+            mv.append_chunk_str(chunk)
+            let cwin = raw.vlist.child_viewport_window(turn_index)
+            let out = mv.render_window(cwin, theme)
+            let nh = if out.total_height_px > 24.0 { out.total_height_px } else { 24.0 }
+            out.destroy()
+            let _ = raw.vlist.update_item_height(turn_index, nh)
+            return nh
+        }
+        return entry.fixed_height_px
+    }
+
+    /// Toggles a collapsible `<thinking>` or tool card height while preserving `PinItemOffset` (`0.0px` jump!).
+    @io
+    pub fn set_turn_height(self, turn_index: i64, new_height_px: f32) -> f32 {
+        let raw = atl_load(self.handle)
+        if turn_index < 0 || turn_index >= raw.turns.len() { return 0.0 }
+        let mut e = raw.turns.index_get(turn_index)
+        e.fixed_height_px = new_height_px
+        let _ = raw.turns.set(turn_index, e)
+        return raw.vlist.update_item_height(turn_index, new_height_px)
+    }
+
+    /// Single-frame wheel handler (`delta_y <= -8.0px` detaches `FollowBottom` into `PinItemOffset`).
+    @io
+    pub fn on_wheel(self, delta_y: f32) -> f32 {
+        return atl_load(self.handle).vlist.scroll_by_wheel(delta_y)
+    }
+
+    /// Re-attaches `FollowBottom` ("Return to latest output" floating button).
+    @io
+    pub fn jump_to_bottom(self) -> void {
+        atl_load(self.handle).vlist.set_anchor_mode(
+            ScrollAnchorMode.FollowBottom { detach_threshold_px: AGENT_WHEEL_DETACH_THRESHOLD_PX }
+        )
+    }
+
+    /// Renders only visible turns inside the active `VariableVirtualList` window, projecting
+    /// `child_viewport_window(idx)` down into each `StreamingMarkdownView`!
+    @io
+    pub fn render_visible_turns(self, theme: SurfaceThemeTokens) -> u32 {
+        let mut raw = atl_load(self.handle)
+        let rng = raw.vlist.visible_range()
+        let mut drawn: u32 = 0
+        let mut idx = rng.first_index
+        while idx < rng.end_index {
+            if idx >= 0 && idx < raw.turns.len() {
+                let entry = raw.turns.index_get(idx)
+                if let Some(mv) = entry.md_view {
+                    let cwin: ViewportWindowY = raw.vlist.child_viewport_window(idx)
+                    let fr = mv.render_window(cwin, theme)
+                    let _ = raw.vlist.update_item_height(idx, fr.total_height_px)
+                    fr.destroy()
+                }
+                drawn = drawn + 1
+            }
+            idx = idx + 1
+        }
+        raw.last_drawn_turns = drawn
+        atl_store(self.handle, raw)
+        return drawn
+    }
+
+    @io
+    pub fn build_initial_mount_batch(self, root_id: u32, slot_base_id: u32) -> Option[Bytes] {
+        return atl_load(self.handle).vlist.build_initial_pool_mount_batch(root_id, slot_base_id)
+    }
+
+    @io
+    pub fn build_frame_update_mount_batch(self) -> Option[Bytes] {
+        return atl_load(self.handle).vlist.build_scroll_update_mount_batch()
+    }
+}

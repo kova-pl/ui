@@ -282,7 +282,13 @@ const bool pooled = SUCCEEDED(target->QueryInterface(IID_PPV_ARGS(d2d1_1.GetAddr
 } bool publish_uia_tree(HWND win) { if (uia_reading || !uia_window || uia_window->hwnd() != win) return false; struct Guard { bool& f; ~Guard() { f = false; } } g{uia_reading}; uia_reading = true; auto tree = std::make_shared<detail::UiaTree>();
 RECT cl{}; GetClientRect(win, &cl); tree->nodes.push_back({.bounds = {0, 0, float(cl.right), float(cl.bottom)}});
 const auto visit = [&](auto&& self, NodeId id, size_t parent) -> void { const auto& n = require_node(id); const size_t idx = tree->nodes.size(); tree->nodes[parent].children.push_back(idx);
-tree->nodes.push_back({id, {}, n.role, n.accessibility, n.name.empty() ? n.text : n.name, n.text, n.physical_bounds, parent, {}}); for (NodeId ch : n.children) self(self, ch, idx);
+tree->nodes.push_back({id, {}, n.role, n.accessibility, n.name.empty() ? n.text : n.name, n.text, n.physical_bounds, parent, {}});
+const uint32_t vc = kova_scene_virtual_ax_children(scene, id, nullptr, 0); if (vc > 0) { std::vector<uint32_t> vids(vc); (void)kova_scene_virtual_ax_children(scene, id, vids.data(), vc); const float sc = scale();
+for (uint32_t vid : vids) { KovaVirtualAxItemC vi{}; if (!kova_scene_get_virtual_ax_item(scene, id, vid, &vi)) continue; const size_t vidx = tree->nodes.size(); tree->nodes[idx].children.push_back(vidx);
+ui::AccessibilityMetadata md{vi.heading_level ? std::optional<uint8_t>(vi.heading_level) : std::nullopt, {}};
+Rect pb{n.physical_bounds.x + vi.local_bounds.x * sc, n.physical_bounds.y + vi.local_bounds.y * sc, vi.local_bounds.w * sc, vi.local_bounds.h * sc};
+tree->nodes.push_back({id, {vi.stable_key_utf8, vi.stable_key_len}, static_cast<Role>(vi.role), std::move(md), {vi.label_utf8, vi.label_len}, {vi.value_utf8, vi.value_len}, pb, idx, {}}); } }
+for (NodeId ch : n.children) self(self, ch, idx);
 }; for (NodeId r : roots) visit(visit, r, 0); uia_window->publish(std::move(tree)); return true; } static LRESULT CALLBACK window_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
 auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(win, GWLP_USERDATA)); if (msg == WM_NCCREATE) { self = static_cast<Impl*>(reinterpret_cast<const CREATESTRUCTW*>(lp)->lpCreateParams);
 SetWindowLongPtrW(win, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self)); if (self) { self->hwnd = win; self->native_window_created = true; }
@@ -334,7 +340,8 @@ NodeId Win32NativeHost::root() const noexcept { return kova_scene_root(impl_->sc
 const auto it = impl_->nodes.find(id); return it == impl_->nodes.end() ? nullptr : &it->second; }
 std::vector<Win32ContractNode> Win32NativeHost::nodes() const { auto ord = impl_->preorder(); std::vector<Win32ContractNode> out; out.reserve(ord.size()); for (const auto* n : ord) out.push_back(*n);
 return out; } std::span<const Win32CompositionVisual> Win32NativeHost::visuals() const noexcept { return impl_->visuals; } NodeId Win32NativeHost::hit_test(float x, float y) const {
-return kova_scene_hit_test(impl_->scene, 0.0f, 0.0f, float(impl_->options.width), float(impl_->options.height), x, y, nullptr, nullptr, nullptr); } std::string Win32NativeHost::accessibility_tree_json() const {
+return kova_scene_hit_test(impl_->scene, 0.0f, 0.0f, float(impl_->options.width), float(impl_->options.height), x, y, nullptr, nullptr, nullptr); } bool Win32NativeHost::set_virtual_ax_subtree(NodeId host_node, std::span<const KovaVirtualAxItemC> items) { return kova_scene_set_virtual_ax_subtree(impl_->scene, host_node, items.data(), uint32_t(items.size())); }
+std::string Win32NativeHost::accessibility_tree_json() const {
 return scene_read_json([&](char* b, size_t c) { return kova_scene_accessibility_json(impl_->scene, false, b, c); }); } std::string Win32NativeHost::agent_snapshot() const {
 return scene_read_json([&](char* b, size_t c) { return kova_scene_agent_snapshot_json(impl_->scene, b, c); }); } std::string Win32NativeHost::agent_query(std::string_view r) const {
 return scene_read_json([&](char* b, size_t c) { return kova_scene_agent_query_json(impl_->scene, r.data(), r.size(), b, c); }); } std::string Win32NativeHost::agent_act(std::string_view r) {

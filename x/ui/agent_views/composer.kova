@@ -1,0 +1,221 @@
+//! `AgentPromptComposer` over `RichInputSurface`: `@file` / `/slash` / `#symbol` atomic chips,
+//! multi-line paste folding (`[Pasted N lines]` `AtomicChip` expanding cleanly on submit),
+//! `GhostText` inline completion & box-aware IME — P-KOV-166 M3-2 (KOV-1500).
+//! Strictly decoupled from optional Wave-2 `WaveformStripSurface` (`KOV-1497`).
+
+package x.ui.agent_views.composer
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{kova_pal_calloc, kova_pal_free, sb_finish, sb_new, sb_str}
+import x.ui.effects.{io}
+import x.ui.surfaces.rich_input_surface.{RichInputSnapshot, RichInputSurface}
+import x.ui.surfaces.types.{SurfaceThemeTokens}
+import x.ui.text_layout.{Rect, TextBackend}
+
+pub struct ComposerSubmission {
+    pub display_text: String,
+    pub expanded_prompt: String,
+    pub mention_targets: Vec[String],
+    pub slash_command: String,
+    pub folded_paste_count: u32,
+}
+
+impl ComposerSubmission {
+    pub fn destroy(self) -> void {
+        self.mention_targets.destroy()
+    }
+}
+
+struct FoldedPasteRecord {
+    chip_id: u32,
+    line_count: i64,
+    raw_content: String,
+}
+
+struct MentionRecord {
+    chip_id: u32,
+    trigger: u8,
+    target: String,
+}
+
+struct AgentPromptComposerRaw {
+    input: RichInputSurface,
+    pastes: Vec[FoldedPasteRecord],
+    mentions: Vec[MentionRecord],
+    slash_command: String,
+    paste_fold_min_lines: i64,
+    paste_fold_min_bytes: i64,
+}
+
+fn apc_load(handle: usize) -> AgentPromptComposerRaw {
+    assert_msg(handle != 0, "null AgentPromptComposer handle")
+    return unsafe { ptr_load[AgentPromptComposerRaw](builtin.lossy_to[i64](handle), 0) }
+}
+
+fn apc_store(handle: usize, raw: AgentPromptComposerRaw) -> void {
+    unsafe { ptr_store[AgentPromptComposerRaw](builtin.lossy_to[i64](handle), 0, raw) }
+}
+
+fn apc_count_lines(s: String) -> i64 {
+    let n = byte_len(s)
+    if n == 0 { return 0 }
+    let mut lines: i64 = 1
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(s, i) == 10 { lines = lines + 1 }
+        i = i + 1
+    }
+    return lines
+}
+
+pub struct AgentPromptComposer {
+    handle: usize,
+}
+
+impl AgentPromptComposer {
+    @io
+    pub fn create(width_px: f32, min_h_px: f32, max_h_px: f32, backend: TextBackend) -> AgentPromptComposer {
+        let input = RichInputSurface.create(width_px, min_h_px, max_h_px, 14.0, backend)
+        let ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[AgentPromptComposerRaw]())) }
+        apc_store(ptr, AgentPromptComposerRaw {
+            input: input,
+            pastes: Vec[FoldedPasteRecord].new(),
+            mentions: Vec[MentionRecord].new(),
+            slash_command: "",
+            paste_fold_min_lines: 5,
+            paste_fold_min_bytes: 200,
+        })
+        return AgentPromptComposer { handle: ptr }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if self.handle == 0 { return }
+        let raw = apc_load(self.handle)
+        let inp = raw.input
+        let pst = raw.pastes
+        let mnt = raw.mentions
+        pst.destroy()
+        mnt.destroy()
+        inp.destroy()
+        unsafe { kova_pal_free(self.handle) }
+    }
+
+    pub fn input(self) -> RichInputSurface { return apc_load(self.handle).input }
+    pub fn chip_count(self) -> i64 { return apc_load(self.handle).input.chip_count() }
+
+    @io
+    pub fn type_text(self, s: String) -> void {
+        apc_load(self.handle).input.insert_text(s)
+    }
+
+    /// Inserts an `@file` context mention `AtomicChip`.
+    @io
+    pub fn insert_file_mention(self, display_name: String, repo_path: String) -> u32 {
+        let raw = apc_load(self.handle)
+        let cid = raw.input.insert_atomic_chip(64, "@" + display_name, repo_path, 0.0)
+        raw.mentions.push(MentionRecord { chip_id: cid, trigger: 64, target: repo_path })
+        return cid
+    }
+
+    /// Inserts a `/slash` workflow command `AtomicChip`.
+    @io
+    pub fn insert_slash_command(self, cmd_name: String) -> u32 {
+        let mut raw = apc_load(self.handle)
+        let cid = raw.input.insert_atomic_chip(47, "/" + cmd_name, cmd_name, 0.0)
+        raw.slash_command = cmd_name
+        raw.mentions.push(MentionRecord { chip_id: cid, trigger: 47, target: cmd_name })
+        apc_store(self.handle, raw)
+        return cid
+    }
+
+    /// Inserts a `#symbol` code/issue reference `AtomicChip`.
+    @io
+    pub fn insert_symbol_ref(self, sym_label: String, sym_uri: String) -> u32 {
+        let raw = apc_load(self.handle)
+        let cid = raw.input.insert_atomic_chip(35, "#" + sym_label, sym_uri, 0.0)
+        raw.mentions.push(MentionRecord { chip_id: cid, trigger: 35, target: sym_uri })
+        return cid
+    }
+
+    /// Smart clipboard paste: automatically folds multi-line / large pastes into an atomic
+    /// `[Pasted N lines]` chip so the prompt composer stays clean and responsive!
+    @io
+    pub fn paste_clipboard(self, clip_text: String) -> bool {
+        let raw = apc_load(self.handle)
+        let n_bytes = byte_len(clip_text)
+        if n_bytes == 0 { return false }
+        let n_lines = apc_count_lines(clip_text)
+        if n_lines >= raw.paste_fold_min_lines || n_bytes >= raw.paste_fold_min_bytes {
+            let lbl = "[Pasted " + fmt_i64(n_lines) + " lines]"
+            let cid = raw.input.insert_atomic_chip(91, lbl, clip_text, 0.0)
+            raw.pastes.push(FoldedPasteRecord {
+                chip_id: cid,
+                line_count: n_lines,
+                raw_content: clip_text,
+            })
+            return true
+        }
+        raw.input.insert_text(clip_text)
+        return false
+    }
+
+    @io
+    pub fn backspace(self) -> bool {
+        return apc_load(self.handle).input.backspace_atomic()
+    }
+
+    @io
+    pub fn set_ghost_completion(self, ghost: String) -> void {
+        apc_load(self.handle).input.set_ghost_text(ghost)
+    }
+
+    @io
+    pub fn accept_ghost_completion(self) -> bool {
+        return apc_load(self.handle).input.accept_ghost_text()
+    }
+
+    @io
+    pub fn layout_and_paint(self, world_bounds: Rect, viewport_bounds: Rect, theme: SurfaceThemeTokens) -> RichInputSnapshot {
+        return apc_load(self.handle).input.layout_and_paint(world_bounds, viewport_bounds, theme)
+    }
+
+    /// Compiles the user prompt + attached `@`/`#` context references + expanded folded pastes!
+    pub fn compile_submission(self) -> ComposerSubmission {
+        let raw = apc_load(self.handle)
+        let base_txt = raw.input.text()
+        let sb = sb_new()
+        if byte_len(raw.slash_command) > 0 {
+            sb_str(sb, "/")
+            sb_str(sb, raw.slash_command)
+            sb_str(sb, " ")
+        }
+        sb_str(sb, base_txt)
+        let mut pi: i64 = 0
+        while pi < raw.pastes.len() {
+            let p = raw.pastes.index_get(pi)
+            sb_str(sb, "\n```\n")
+            sb_str(sb, p.raw_content)
+            sb_str(sb, "\n```")
+            pi = pi + 1
+        }
+        let targets = Vec[String].new()
+        let mut mi: i64 = 0
+        while mi < raw.mentions.len() {
+            let m = raw.mentions.index_get(mi)
+            if m.trigger == 64 || m.trigger == 35 {
+                targets.push(m.target)
+            }
+            mi = mi + 1
+        }
+        return ComposerSubmission {
+            display_text: base_txt,
+            expanded_prompt: sb_finish(sb),
+            mention_targets: targets,
+            slash_command: raw.slash_command,
+            folded_paste_count: builtin.lossy_to[u32](raw.pastes.len()),
+        }
+    }
+}

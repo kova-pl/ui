@@ -10,15 +10,11 @@
 #include <unordered_map>
 #include <unordered_set>
 namespace { using kova::ui::Utf16Range; std::optional<Utf16Range> text_range(NSRange r) { constexpr auto lim = std::numeric_limits<uint32_t>::max();
-    if (r.location == NSNotFound || r.location > lim || r.length > lim - r.location) { return {}; }
-    return Utf16Range{static_cast<uint32_t>(r.location), static_cast<uint32_t>(NSMaxRange(r))}; }
-NSRange ns_range(Utf16Range r) { return NSMakeRange(r.start, r.end - r.start); } std::u16string input_string(id v) {
-    NSString* s = [v isKindOfClass:NSAttributedString.class] ? [v string] : v; std::u16string out(s.length, u'\0');
-    [s getCharacters:reinterpret_cast<unichar*>(out.data()) range:NSMakeRange(0, s.length)]; return out; } NSAttributedString* attributed_text(std::u16string_view t) {
-    NSString* s = [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar*>(t.data()) length:t.size()]; return [[NSAttributedString alloc] initWithString:s];
-} NSRect host_rect(NSView* root, kova::ui::Rect r) { const auto b = root.bounds;
-    return NSMakeRect(NSMinX(b) + r.x, root.flipped ? NSMinY(b) + r.y : NSMaxY(b) - r.y - r.h, r.w, r.h); }
-} // namespace
+if (r.location == NSNotFound || r.location > lim || r.length > lim - r.location) { return {}; } return Utf16Range{static_cast<uint32_t>(r.location), static_cast<uint32_t>(NSMaxRange(r))}; }
+NSRange ns_range(Utf16Range r) { return NSMakeRange(r.start, r.end - r.start); } std::u16string input_string(id v) { NSString* s = [v isKindOfClass:NSAttributedString.class] ? [v string] : v; std::u16string out(s.length, u'\0');
+[s getCharacters:reinterpret_cast<unichar*>(out.data()) range:NSMakeRange(0, s.length)]; return out; } NSAttributedString* attributed_text(std::u16string_view t) {
+NSString* s = [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar*>(t.data()) length:t.size()]; return [[NSAttributedString alloc] initWithString:s];
+} NSRect host_rect(NSView* root, kova::ui::Rect r) { const auto b = root.bounds; return NSMakeRect(NSMinX(b) + r.x, root.flipped ? NSMinY(b) + r.y : NSMaxY(b) - r.y - r.h, r.w, r.h); } }
 @interface KovaFlippedView : NSView
 @end
 @implementation KovaFlippedView
@@ -26,74 +22,47 @@ NSRange ns_range(Utf16Range r) { return NSMakeRange(r.start, r.end - r.start); }
 @end
 @interface KovaTextInputView : KovaFlippedView<NSTextInputClient> {
 @public
-    std::shared_ptr<const kova::ui::TextInputClient> client; __weak NSView* hostRoot; }
-- (BOOL)showTextDefinition:(kova::ui::Utf16Range)range;
+std::shared_ptr<const kova::ui::TextInputClient> client; __weak NSView* hostRoot; } - (BOOL)showTextDefinition:(kova::ui::Utf16Range)range;
 @end
 @implementation KovaTextInputView
-- (BOOL)acceptsFirstResponder { return bool(client); }
-- (void)mouseDown:(NSEvent*)e { if (client) { [self.window makeFirstResponder:self]; } [super mouseDown:e]; }
-- (BOOL)resignFirstResponder {
-    if (const auto a = client; a && a->cancel_composition()) { [self.inputContext discardMarkedText]; } return [super resignFirstResponder];
-}
-- (void)keyDown:(NSEvent*)e { if (client) { [self interpretKeyEvents:@[e]]; } else { [super keyDown:e]; } }
-- (void)insertText:(id)v replacementRange:(NSRange)r {
-    if (const auto a = client; a && (r.location == NSNotFound || text_range(r))) {
-        a->replace_text(text_range(r), input_string(v)); [self.inputContext invalidateCharacterCoordinates]; } }
-- (void)setMarkedText:(id)v selectedRange:(NSRange)sel replacementRange:(NSRange)r {
-    const auto a = client; if (!a || (r.location != NSNotFound && !text_range(r))) { return; } const auto t = input_string(v);
-    if (t.size() > std::numeric_limits<uint32_t>::max()) { return; } const auto end = static_cast<uint32_t>(t.size());
-    const auto loc = text_range(sel).value_or(kova::ui::Utf16Range{end, end}); a->set_marked_text(text_range(r), t, {std::min(loc.start, end), std::min(loc.end, end)});
-    [self.inputContext invalidateCharacterCoordinates]; }
-- (void)unmarkText {
-    if (const auto a = client; a && a->composing()) { a->unmark_text(); } [self.inputContext invalidateCharacterCoordinates];
-}
-- (void)doCommandBySelector:(SEL)sel {
-    const auto a = client; if (!a) { return; } if (sel == @selector(insertNewline:)) { a->insert_newline(); }
-    else if (sel == @selector(deleteBackward:)) { a->delete_backward(); } else if (sel == @selector(deleteForward:)) { a->delete_forward(); }
-    else if (sel == @selector(cancelOperation:) && a->cancel_composition()) { [self.inputContext discardMarkedText]; }
-    else { [self.nextResponder tryToPerform:sel with:self]; return; } [self.inputContext invalidateCharacterCoordinates];
-}
-- (NSRange)selectedRange { return client ? ns_range(client->selection().range()) : NSMakeRange(NSNotFound, 0); }
-- (NSRange)markedRange {
-    const auto m = client ? client->marked_range() : std::nullopt; return m && m->start < m->end ? ns_range(*m) : NSMakeRange(NSNotFound, 0); }
-- (BOOL)hasMarkedText { return self.markedRange.location != NSNotFound; }
-- (NSArray<NSAttributedStringKey>*)validAttributesForMarkedText { return [NSArray array]; }
-- (NSAttributedString*)attributedSubstringForProposedRange:(NSRange)r actualRange:(NSRangePointer)act {
-    const auto req = text_range(r); if (act) { *act = NSMakeRange(NSNotFound, 0); } if (!client || !req) { return nil; }
-    const auto t = client->text_for_range(*req); if (t.empty() && r.length != 0) { return nil; } if (act) { *act = NSMakeRange(r.location, t.size()); }
-    return attributed_text(t); }
+- (BOOL)acceptsFirstResponder { return bool(client); } - (void)mouseDown:(NSEvent*)e { if (client) { [self.window makeFirstResponder:self]; } [super mouseDown:e]; } - (BOOL)resignFirstResponder {
+if (const auto a = client; a && a->cancel_composition()) { [self.inputContext discardMarkedText]; } return [super resignFirstResponder]; }
+- (void)keyDown:(NSEvent*)e { if (client) { [self interpretKeyEvents:@[e]]; } else { [super keyDown:e]; } } - (void)insertText:(id)v replacementRange:(NSRange)r {
+if (const auto a = client; a && (r.location == NSNotFound || text_range(r))) { a->replace_text(text_range(r), input_string(v)); [self.inputContext invalidateCharacterCoordinates]; } }
+- (void)setMarkedText:(id)v selectedRange:(NSRange)sel replacementRange:(NSRange)r { const auto a = client; if (!a || (r.location != NSNotFound && !text_range(r))) { return; } const auto t = input_string(v);
+if (t.size() > std::numeric_limits<uint32_t>::max()) { return; } const auto end = static_cast<uint32_t>(t.size());
+const auto loc = text_range(sel).value_or(kova::ui::Utf16Range{end, end}); a->set_marked_text(text_range(r), t, {std::min(loc.start, end), std::min(loc.end, end)}); [self.inputContext invalidateCharacterCoordinates]; }
+- (void)unmarkText { if (const auto a = client; a && a->composing()) { a->unmark_text(); } [self.inputContext invalidateCharacterCoordinates]; } - (void)doCommandBySelector:(SEL)sel {
+const auto a = client; if (!a) { return; } if (sel == @selector(insertNewline:)) { a->insert_newline(); }
+else if (sel == @selector(deleteBackward:)) { a->delete_backward(); } else if (sel == @selector(deleteForward:)) { a->delete_forward(); }
+else if (sel == @selector(cancelOperation:) && a->cancel_composition()) { [self.inputContext discardMarkedText]; } else { [self.nextResponder tryToPerform:sel with:self]; return; } [self.inputContext invalidateCharacterCoordinates]; }
+- (NSRange)selectedRange { return client ? ns_range(client->selection().range()) : NSMakeRange(NSNotFound, 0); } - (NSRange)markedRange {
+const auto m = client ? client->marked_range() : std::nullopt; return m && m->start < m->end ? ns_range(*m) : NSMakeRange(NSNotFound, 0); } - (BOOL)hasMarkedText { return self.markedRange.location != NSNotFound; }
+- (NSArray<NSAttributedStringKey>*)validAttributesForMarkedText { return [NSArray array]; } - (NSAttributedString*)attributedSubstringForProposedRange:(NSRange)r actualRange:(NSRangePointer)act {
+const auto req = text_range(r); if (act) { *act = NSMakeRange(NSNotFound, 0); } if (!client || !req) { return nil; }
+const auto t = client->text_for_range(*req); if (t.empty() && r.length != 0) { return nil; } if (act) { *act = NSMakeRange(r.location, t.size()); } return attributed_text(t); }
 - (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)act {
-    const auto req = text_range(r); if (act) { *act = NSMakeRange(NSNotFound, 0); } const auto a = client; NSWindow* w = self.window; NSView* root = hostRoot;
-    if (!a || !req || !w || root.window != w) { return NSZeroRect; } const auto b = a->bounds_for_range(*req);
-    if (!b || client != a || self.window != w) { return NSZeroRect; } if (act) { *act = r; }
-    return [w convertRectToScreen:[root convertRect:host_rect(root, *b) toView:nil]]; }
-- (NSUInteger)characterIndexForPoint:(NSPoint)pt {
-    const auto a = client; NSWindow* w = self.window; NSView* root = hostRoot; if (!a || !w || root.window != w) { return NSNotFound; }
-    const auto loc = [root convertPoint:[w convertPointFromScreen:pt] fromView:nil]; const auto b = root.bounds;
-    const auto idx = a->character_index_at({static_cast<float>(loc.x - NSMinX(b)),
-        static_cast<float>(root.flipped ? loc.y - NSMinY(b) : NSMaxY(b) - loc.y)});
-    return idx && client == a && self.window == w ? static_cast<NSUInteger>(*idx) : NSNotFound; }
-- (BOOL)showTextDefinition:(kova::ui::Utf16Range)r {
-    const auto a = client; NSWindow* w = self.window; NSView* root = hostRoot; if (!a || !w || root.window != w || r.start >= r.end) { return NO; }
-    const auto t = a->text_for_range(r); if (t.empty() || client != a || self.window != w) { return NO; }
-    const auto rect = a->bounds_for_range(r); if (!rect || client != a || self.window != w) { return NO; } const auto anc = host_rect(root, *rect);
-    const auto base = NSMakePoint(NSMinX(anc), root.flipped ? NSMaxY(anc) : NSMinY(anc));
-    [self showDefinitionForAttributedString:attributed_text(t) atPoint:[self convertPoint:base fromView:root]]; return YES; }
+const auto req = text_range(r); if (act) { *act = NSMakeRange(NSNotFound, 0); } const auto a = client; NSWindow* w = self.window; NSView* root = hostRoot;
+if (!a || !req || !w || root.window != w) { return NSZeroRect; } const auto b = a->bounds_for_range(*req); if (!b || client != a || self.window != w) { return NSZeroRect; } if (act) { *act = r; }
+return [w convertRectToScreen:[root convertRect:host_rect(root, *b) toView:nil]]; } - (NSUInteger)characterIndexForPoint:(NSPoint)pt {
+const auto a = client; NSWindow* w = self.window; NSView* root = hostRoot; if (!a || !w || root.window != w) { return NSNotFound; }
+const auto loc = [root convertPoint:[w convertPointFromScreen:pt] fromView:nil]; const auto b = root.bounds; const auto idx = a->character_index_at({static_cast<float>(loc.x - NSMinX(b)),
+static_cast<float>(root.flipped ? loc.y - NSMinY(b) : NSMaxY(b) - loc.y)}); return idx && client == a && self.window == w ? static_cast<NSUInteger>(*idx) : NSNotFound; } - (BOOL)showTextDefinition:(kova::ui::Utf16Range)r {
+const auto a = client; NSWindow* w = self.window; NSView* root = hostRoot; if (!a || !w || root.window != w || r.start >= r.end) { return NO; }
+const auto t = a->text_for_range(r); if (t.empty() || client != a || self.window != w) { return NO; }
+const auto rect = a->bounds_for_range(r); if (!rect || client != a || self.window != w) { return NO; } const auto anc = host_rect(root, *rect); const auto base = NSMakePoint(NSMinX(anc), root.flipped ? NSMaxY(anc) : NSMinY(anc));
+[self showDefinitionForAttributedString:attributed_text(t) atPoint:[self convertPoint:base fromView:root]]; return YES; }
 @end
 @interface KovaPreparedLabel : NSTextField {
 @public
-    std::vector<kova::ui::TextSpanRun> textSpans; uint32_t fontToken; CGFloat fontSize; NSPoint textOrigin; }
+std::vector<kova::ui::TextSpanRun> textSpans; uint32_t fontToken; CGFloat fontSize; NSPoint textOrigin; }
 @end
 @implementation KovaPreparedLabel
-- (BOOL)isFlipped { return YES; }
-- (void)drawRect:(NSRect)dirtyRect {
-    (void)dirtyRect; if (self.stringValue.length == 0) { return; } CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
-    CGSize sz = {std::max<CGFloat>(1, self.bounds.size.width - textOrigin.x),
-                 std::max<CGFloat>(1, self.bounds.size.height - textOrigin.y)}; CTFrameRef f = kova::ui_host::apple_common::create_styled_text_frame(
-        self.stringValue, fontToken, fontSize > 0 ? fontSize : 14,
-        (self.textColor ?: NSColor.labelColor).CGColor, textSpans, sz); CGContextSaveGState(ctx); CGContextClipToRect(ctx, NSRectToCGRect(self.bounds));
-    CGContextSetTextMatrix(ctx, CGAffineTransformIdentity); CGContextTranslateCTM(ctx, textOrigin.x, textOrigin.y + sz.height); CGContextScaleCTM(ctx, 1, -1);
-    kova::ui_host::apple_common::draw_styled_text_frame(ctx, f, self.stringValue, textSpans); CGContextRestoreGState(ctx); CFRelease(f); }
+- (BOOL)isFlipped { return YES; } - (void)drawRect:(NSRect)dirtyRect { (void)dirtyRect; if (self.stringValue.length == 0) { return; } CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
+CGSize sz = {std::max<CGFloat>(1, self.bounds.size.width - textOrigin.x), std::max<CGFloat>(1, self.bounds.size.height - textOrigin.y)}; CTFrameRef f = kova::ui_host::apple_common::create_styled_text_frame(
+self.stringValue, fontToken, fontSize > 0 ? fontSize : 14, (self.textColor ?: NSColor.labelColor).CGColor, textSpans, sz); CGContextSaveGState(ctx); CGContextClipToRect(ctx, NSRectToCGRect(self.bounds));
+CGContextSetTextMatrix(ctx, CGAffineTransformIdentity); CGContextTranslateCTM(ctx, textOrigin.x, textOrigin.y + sz.height); CGContextScaleCTM(ctx, 1, -1);
+kova::ui_host::apple_common::draw_styled_text_frame(ctx, f, self.stringValue, textSpans); CGContextRestoreGState(ctx); CFRelease(f); }
 @end
 @interface KovaGpuSurfaceView : KovaFlippedView
 @end
@@ -126,290 +95,222 @@ NSRange ns_range(Utf16Range r) { return NSMakeRange(r.start, r.end - r.start); }
 @property (nonatomic, assign) BOOL kovaNonActivating;
 @end
 @implementation KovaPanel
-- (BOOL)canBecomeKeyWindow { return !self.kovaNonActivating && [super canBecomeKeyWindow]; }
-- (BOOL)canBecomeMainWindow { return NO; }
+- (BOOL)canBecomeKeyWindow { return !self.kovaNonActivating && [super canBecomeKeyWindow]; } - (BOOL)canBecomeMainWindow { return NO; }
 @end
 @interface KovaConfirmationTarget : NSObject
 @property (nonatomic, copy, nullable) void (^resolution)(BOOL approved);
-- (void)approve:(id)sender;
-- (void)deny:(id)sender;
+- (void)approve:(id)sender; - (void)deny:(id)sender;
 @end
 @implementation KovaConfirmationTarget
-- (void)approve:(id)s { (void)s; auto cb = self.resolution; self.resolution = nil; if (cb) { cb(YES); } }
-- (void)deny:(id)s { (void)s; auto cb = self.resolution; self.resolution = nil; if (cb) { cb(NO); } }
+- (void)approve:(id)s { (void)s; auto cb = self.resolution; self.resolution = nil; if (cb) { cb(YES); } } - (void)deny:(id)s { (void)s; auto cb = self.resolution; self.resolution = nil; if (cb) { cb(NO); } }
 @end
-namespace kova::ui_host { namespace { using apple_common::copy_string; using apple_common::utf8;
-using ui::NodeId; using ui::PrimitiveKind; using ui::Role; using ui::kNoNode; void require_main_thread() {
-    if (![NSThread isMainThread]) { throw std::logic_error("AppKit host requires the main thread"); } } struct LayerTx {
-    LayerTx() { [CATransaction begin]; [CATransaction setDisableActions:YES]; } ~LayerTx() { [CATransaction commit]; } }; NSColor* rgba(uint32_t col) {
-    constexpr CGFloat b = 1.0 / 255.0; const auto c = host_rgba8(col); return [NSColor colorWithSRGBRed:c.r * b green:c.g * b blue:c.b * b alpha:c.a * b]; }
+namespace kova::ui_host { namespace { using apple_common::copy_string; using apple_common::utf8; using ui::NodeId; using ui::PrimitiveKind; using ui::Role; using ui::kNoNode; void require_main_thread() {
+if (![NSThread isMainThread]) { throw std::logic_error("AppKit host requires the main thread"); } } struct LayerTx {
+LayerTx() { [CATransaction begin]; [CATransaction setDisableActions:YES]; } ~LayerTx() { [CATransaction commit]; } }; NSColor* rgba(uint32_t col) {
+constexpr CGFloat b = 1.0 / 255.0; const auto c = host_rgba8(col); return [NSColor colorWithSRGBRed:c.r * b green:c.g * b blue:c.b * b alpha:c.a * b]; }
 NSView* make_view(PrimitiveKind kind) { switch (kind) { case PrimitiveKind::View: case PrimitiveKind::Canvas: return [[KovaTextInputView alloc] initWithFrame:NSZeroRect];
-    case PrimitiveKind::Overlay: return [[KovaFlippedView alloc] initWithFrame:NSZeroRect];
-    case PrimitiveKind::Text: { auto* l = [[KovaPreparedLabel alloc] initWithFrame:NSZeroRect];
-        l.bordered = NO; l.bezeled = NO; l.drawsBackground = NO; l.editable = NO; l.selectable = NO; return l; }
-    case PrimitiveKind::Image: return [[KovaImageView alloc] initWithFrame:NSZeroRect];
-    case PrimitiveKind::Scroll: case PrimitiveKind::VirtualList: { auto* s = [[KovaScrollView alloc] initWithFrame:NSZeroRect];
-        s.drawsBackground = NO; s.scrollerStyle = NSScrollerStyleOverlay; s.hasVerticalScroller = YES; s.hasHorizontalScroller = YES;
-        s.documentView = [[KovaFlippedView alloc] initWithFrame:NSZeroRect]; return s; } case PrimitiveKind::Input: {
-        auto* f = [[NSTextField alloc] initWithFrame:NSZeroRect]; f.bordered = NO; f.bezeled = NO; f.drawsBackground = NO;
-        f.editable = YES; f.selectable = YES; f.usesSingleLineMode = YES; return f; } } throw std::invalid_argument("unknown UI primitive"); }
+case PrimitiveKind::Overlay: return [[KovaFlippedView alloc] initWithFrame:NSZeroRect]; case PrimitiveKind::Text: { auto* l = [[KovaPreparedLabel alloc] initWithFrame:NSZeroRect];
+l.bordered = NO; l.bezeled = NO; l.drawsBackground = NO; l.editable = NO; l.selectable = NO; return l; } case PrimitiveKind::Image: return [[KovaImageView alloc] initWithFrame:NSZeroRect];
+case PrimitiveKind::Scroll: case PrimitiveKind::VirtualList: { auto* s = [[KovaScrollView alloc] initWithFrame:NSZeroRect];
+s.drawsBackground = NO; s.scrollerStyle = NSScrollerStyleOverlay; s.hasVerticalScroller = YES; s.hasHorizontalScroller = YES; s.documentView = [[KovaFlippedView alloc] initWithFrame:NSZeroRect]; return s; } case PrimitiveKind::Input: {
+auto* f = [[NSTextField alloc] initWithFrame:NSZeroRect]; f.bordered = NO; f.bezeled = NO; f.drawsBackground = NO;
+f.editable = YES; f.selectable = YES; f.usesSingleLineMode = YES; return f; } } throw std::invalid_argument("unknown UI primitive"); }
 NSVisualEffectMaterial backdrop_material(uint32_t b) { if (b == 1) { return NSVisualEffectMaterialHeaderView; } if (b == 2) { return NSVisualEffectMaterialSidebar; }
-    if (b == 3) { return NSVisualEffectMaterialHUDWindow; } throw std::invalid_argument("unknown macOS backdrop");
+if (b == 3) { return NSVisualEffectMaterialHUDWindow; } throw std::invalid_argument("unknown macOS backdrop");
 } struct MacGpuSurface final : ui::GpuSurface { explicit MacGpuSurface(IOSurfaceRef s) : surface(s) { CFRetain(surface); IOSurfaceIncrementUseCount(surface); }
-    ~MacGpuSurface() override { IOSurfaceDecrementUseCount(surface); CFRelease(surface); } IOSurfaceRef const surface; }; struct GpuMount {
-    std::shared_ptr<ui::GpuViewHost> host; NSView* view = nil; std::shared_ptr<const ui::GpuSurface> presented;
-    ~GpuMount() { [view removeFromSuperview]; view.layer.contents = nil; host->shutdown(); } bool present() { const NSSize sz = view.bounds.size;
-        const auto vp = ui::GpuViewport::from_logical(sz.width, sz.height, view.window ? view.window.backingScaleFactor : 1);
-        host->resize(vp); auto frame = host->take_frame(); if (!frame) { return false; } const auto* surf = dynamic_cast<const MacGpuSurface*>(frame->surface.get());
-        if (!surf || IOSurfaceGetWidth(surf->surface) != vp.pixel_width || IOSurfaceGetHeight(surf->surface) != vp.pixel_height) { return false; }
-        view.layer.contentsScale = vp.scale; view.layer.contents = (__bridge id)surf->surface; presented = std::move(frame->surface); return true; } }; struct NodeSlot {
-    NSView* view = nil; NSScrollView* scroll = nil; NSTextField* field = nil; NSVisualEffectView* backdrop = nil;
-    NSString* text = @""; PrimitiveKind kind = PrimitiveKind::View; Role role = Role::None; uint32_t text_color = 0;
-    NSView* child_container() const { return scroll ? scroll.documentView : view; }
-    void apply_composite(const KovaMountComposite& c, const KovaMountComposite& tgt) const { CALayer* l = view.layer;
-        l.transform = CATransform3DMakeAffineTransform(CGAffineTransformMake(c.a, c.b, c.c, c.d, c.tx, c.ty)); l.opacity = std::clamp(c.opacity, 0.0f, 1.0f);
-        if (role == Role::TabPanel) { view.hidden = l.opacity == 0; } if (NSClipView* clip = scroll.contentView) {
-            const NSPoint o = NSMakePoint(tgt.scroll_x, tgt.scroll_y); if (!NSEqualPoints(clip.bounds.origin, o)) { clip.boundsOrigin = o; } } } };
+~MacGpuSurface() override { IOSurfaceDecrementUseCount(surface); CFRelease(surface); } IOSurfaceRef const surface; }; struct GpuMount {
+std::shared_ptr<ui::GpuViewHost> host; NSView* view = nil; std::shared_ptr<const ui::GpuSurface> presented;
+~GpuMount() { [view removeFromSuperview]; view.layer.contents = nil; host->shutdown(); } bool present() { const NSSize sz = view.bounds.size;
+const auto vp = ui::GpuViewport::from_logical(sz.width, sz.height, view.window ? view.window.backingScaleFactor : 1);
+host->resize(vp); auto frame = host->take_frame(); if (!frame) { return false; } const auto* surf = dynamic_cast<const MacGpuSurface*>(frame->surface.get());
+if (!surf || IOSurfaceGetWidth(surf->surface) != vp.pixel_width || IOSurfaceGetHeight(surf->surface) != vp.pixel_height) { return false; }
+view.layer.contentsScale = vp.scale; view.layer.contents = (__bridge id)surf->surface; presented = std::move(frame->surface); return true; } }; struct NodeSlot {
+NSView* view = nil; NSScrollView* scroll = nil; NSTextField* field = nil; NSVisualEffectView* backdrop = nil; NSString* text = @""; PrimitiveKind kind = PrimitiveKind::View; Role role = Role::None; uint32_t text_color = 0;
+NSView* child_container() const { return scroll ? scroll.documentView : view; } void apply_composite(const KovaMountComposite& c, const KovaMountComposite& tgt) const { CALayer* l = view.layer;
+l.transform = CATransform3DMakeAffineTransform(CGAffineTransformMake(c.a, c.b, c.c, c.d, c.tx, c.ty)); l.opacity = std::clamp(c.opacity, 0.0f, 1.0f);
+if (role == Role::TabPanel) { view.hidden = l.opacity == 0; } if (NSClipView* clip = scroll.contentView) {
+const NSPoint o = NSMakePoint(tgt.scroll_x, tgt.scroll_y); if (!NSEqualPoints(clip.bounds.origin, o)) { clip.boundsOrigin = o; } } } };
 NSTextView* active_text_editor(NSWindow* w) { if (!w) { return nil; } NSResponder* r = w.firstResponder;
-    if ([r isKindOfClass:NSTextView.class]) { return (NSTextView*)r; } return [r isKindOfClass:NSTextField.class] ? (NSTextView*)((NSTextField*)r).currentEditor : nil;
+if ([r isKindOfClass:NSTextView.class]) { return (NSTextView*)r; } return [r isKindOfClass:NSTextField.class] ? (NSTextView*)((NSTextField*)r).currentEditor : nil;
 } KovaTextInputView* text_input_view(NSResponder* r) { return [r isKindOfClass:KovaTextInputView.class] ? (KovaTextInputView*)r : nil; }
-bool slot_is_editing(const NodeSlot& n) { return n.field && (n.field.currentEditor != nil || (n.view.window != nil && n.view.window.firstResponder == n.field)); }
-} // namespace
+bool slot_is_editing(const NodeSlot& n) { return n.field && (n.field.currentEditor != nil || (n.view.window != nil && n.view.window.firstResponder == n.field)); } }
 struct MacOsNativeHost::State { MacOsHostOptions options; KovaScene* scene = nullptr; NodeSlot root;
-    std::unordered_map<NodeId, NodeSlot> views; ui::HatchRegistry hatches; std::unordered_map<NodeId, ui::Hatch<ui::AppKitView>> hatch_keys;
-    std::unordered_map<NodeId, std::unique_ptr<GpuMount>> gpu_mounts; CADisplayLink* display_link = nil; NSTimer* display_timer = nil; bool human_editing = false;
-    KovaPanel* panel = nil; bool panel_non_activating = true; KovaPanel* confirmation_panel = nil; KovaConfirmationTarget* confirmation_target = nil;
-    std::function<void(bool)> confirmation_resolution; std::string confirmation_text;
-    explicit State(MacOsHostOptions opts) : options(std::move(opts)), scene(kova_scene_create(KOVA_SCENE_FLAG_NONE)) {}
-    ~State() { if (scene) { kova_scene_destroy(scene); } } NodeSlot& get(NodeId id) { if (id == kNoNode) { return root; }
-        auto it = views.find(id); if (it == views.end()) { throw std::out_of_range("unknown macOS host node"); } return it->second; }
-    void update_display_link(MacOsNativeHost* host) { if (gpu_mounts.empty()) {
-            [display_link invalidate]; [display_timer invalidate]; display_link = nil; display_timer = nil; } else if (!display_link && !display_timer) {
-            KovaDisplayTarget* t = [KovaDisplayTarget new]; t.tick = ^{ host->present_gpu_frames(); }; if (@available(macOS 14.0, *)) {
-                display_link = [root.view displayLinkWithTarget:t selector:@selector(displayTick:)];
-                [display_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes]; } else {
-                display_timer = [NSTimer timerWithTimeInterval:1.0 / 60 target:t selector:@selector(displayTick:) userInfo:nil repeats:YES];
-                [NSRunLoop.mainRunLoop addTimer:display_timer forMode:NSRunLoopCommonModes]; } } } NSWindow* human_window() const {
-        if (NSWindow* w = [NSApp keyWindow]; w && w != confirmation_panel) { return w; }
-        if (NSWindow* w = root.view.window; w && w != panel && w != confirmation_panel) { return w; }
-        if (NSWindow* w = [NSApp mainWindow]; w && w != confirmation_panel) { return w; } for (NSWindow* c in [NSApp windows]) {
-            if (c == panel || c == confirmation_panel) { continue; } NSResponder* r = c.firstResponder;
-            if ([r isKindOfClass:NSTextView.class]) { return c; } if (auto* v = text_input_view(r); v && v->client) { return c; }
-            if ([r isKindOfClass:NSTextField.class] && (((NSTextField*)r).editable || ((NSTextField*)r).currentEditor != nil)) { return c; } }
-        return root.view.window == confirmation_panel ? nil : root.view.window; } void refresh_text_input_geometry() const {
-        if (auto* v = text_input_view(human_window().firstResponder); v && v->client) { [v.inputContext invalidateCharacterCoordinates]; } } void sync_editing_flags() {
-        kova_scene_set_global_editing(scene, false); for (const auto& [id, s] : views) {
-            if (s.kind == PrimitiveKind::Input) { (void)kova_scene_set_node_editing(scene, id, slot_is_editing(s), false); } } }
-    void sync_node_text(NodeId id, NodeSlot& slot, const KovaSceneNodeSnapshotC& snap) { uint32_t len = 0; const char* raw = kova_scene_node_text(scene, id, &len);
-        NSString* str = copy_string(raw ? std::string_view{raw, len} : std::string_view{});
-        const uint32_t tok = snap.font_token | (snap.tabular_nums ? apple_common::tabular_nums : 0); const float fsz = snap.font_size > 0 ? snap.font_size : 14.0f;
-        if (slot.kind == PrimitiveKind::Text) { auto* l = (KovaPreparedLabel*)slot.field; l.stringValue = str;
-            l->textOrigin = NSMakePoint(snap.text_origin_x, snap.text_origin_y); l->fontToken = tok; l->fontSize = fsz; l.needsDisplay = YES; } else if (slot.field) {
-            NSFont* f = CFBridgingRelease(apple_common::create_font(tok, fsz)); if (![slot.field.font isEqual:f]) { slot.field.font = f; }
-            if (![slot.field.stringValue isEqualToString:str]) { slot.field.stringValue = str; } } else { slot.text = str; } } void sync_parent(NodeId pid) {
-        if (pid != kNoNode && !views.contains(pid)) { return; } auto& p = get(pid); const uint32_t n = kova_scene_paint_children(scene, pid, nullptr, 0);
-        std::vector<uint32_t> ord(n); if (n > 0) { (void)kova_scene_paint_children(scene, pid, ord.data(), n); } NSView* cont = p.child_container();
-        for (uint32_t cid : ord) { if (auto it = views.find(cid); it != views.end()) { [cont addSubview:it->second.view positioned:NSWindowAbove relativeTo:nil];
-                KovaSceneNodeSnapshotC sn{}; if (kova_scene_get_node(scene, cid, &sn)) { it->second.apply_composite(sn.presented_composite, sn.target_composite); } } }
-        if (p.scroll) { NSSize sz = p.scroll.contentSize;
-            for (uint32_t cid : ord) { if (auto it = views.find(cid); it != views.end()) { const NSRect f = it->second.view.frame;
-                    sz.width = std::max(sz.width, NSMaxX(f)); sz.height = std::max(sz.height, NSMaxY(f)); } }
-            if (!NSEqualSizes(cont.frame.size, sz)) { [cont setFrameSize:sz]; } KovaSceneNodeSnapshotC ps{};
-            if (kova_scene_get_node(scene, pid, &ps)) { p.apply_composite(ps.presented_composite, ps.target_composite); } } } void flush_deferred_text() {
-        sync_editing_flags(); if (kova_scene_deferred_text_count(scene) == 0 || kova_scene_flush_deferred_text(scene) == 0) { return; }
-        @autoreleasepool {
-            const LayerTx tx; for (auto& [id, s] : views) { if (s.kind == PrimitiveKind::Input && !kova_scene_is_node_editing(scene, id)) {
-                    KovaSceneNodeSnapshotC sn{}; if (kova_scene_get_node(scene, id, &sn)) { sync_node_text(id, s, sn); } } } } } };
-MacOsNativeHost::MacOsNativeHost(MacOsHostOptions options) { require_main_thread(); [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:options.activation_policy == MacOsActivationPolicy::Accessory ? NSApplicationActivationPolicyAccessory
-        : (options.activation_policy == MacOsActivationPolicy::Prohibited ? NSApplicationActivationPolicyProhibited : NSApplicationActivationPolicyRegular)];
-    state_ = std::make_unique<State>(std::move(options)); state_->root.view = [[KovaFlippedView alloc] initWithFrame:NSZeroRect]; state_->root.view.wantsLayer = YES; }
+std::unordered_map<NodeId, NodeSlot> views; ui::HatchRegistry hatches; std::unordered_map<NodeId, ui::Hatch<ui::AppKitView>> hatch_keys;
+std::unordered_map<NodeId, std::unique_ptr<GpuMount>> gpu_mounts; CADisplayLink* display_link = nil; NSTimer* display_timer = nil; bool human_editing = false;
+KovaPanel* panel = nil; bool panel_non_activating = true; KovaPanel* confirmation_panel = nil; KovaConfirmationTarget* confirmation_target = nil; std::function<void(bool)> confirmation_resolution; std::string confirmation_text;
+explicit State(MacOsHostOptions opts) : options(std::move(opts)), scene(kova_scene_create(KOVA_SCENE_FLAG_NONE)) {} ~State() { if (scene) { kova_scene_destroy(scene); } } NodeSlot& get(NodeId id) { if (id == kNoNode) { return root; }
+auto it = views.find(id); if (it == views.end()) { throw std::out_of_range("unknown macOS host node"); } return it->second; } void update_display_link(MacOsNativeHost* host) { if (gpu_mounts.empty()) {
+[display_link invalidate]; [display_timer invalidate]; display_link = nil; display_timer = nil; } else if (!display_link && !display_timer) {
+KovaDisplayTarget* t = [KovaDisplayTarget new]; t.tick = ^{ host->present_gpu_frames(); }; if (@available(macOS 14.0, *)) { display_link = [root.view displayLinkWithTarget:t selector:@selector(displayTick:)];
+[display_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes]; } else { display_timer = [NSTimer timerWithTimeInterval:1.0 / 60 target:t selector:@selector(displayTick:) userInfo:nil repeats:YES];
+[NSRunLoop.mainRunLoop addTimer:display_timer forMode:NSRunLoopCommonModes]; } } } NSWindow* human_window() const { if (NSWindow* w = [NSApp keyWindow]; w && w != confirmation_panel) { return w; }
+if (NSWindow* w = root.view.window; w && w != panel && w != confirmation_panel) { return w; } if (NSWindow* w = [NSApp mainWindow]; w && w != confirmation_panel) { return w; } for (NSWindow* c in [NSApp windows]) {
+if (c == panel || c == confirmation_panel) { continue; } NSResponder* r = c.firstResponder; if ([r isKindOfClass:NSTextView.class]) { return c; } if (auto* v = text_input_view(r); v && v->client) { return c; }
+if ([r isKindOfClass:NSTextField.class] && (((NSTextField*)r).editable || ((NSTextField*)r).currentEditor != nil)) { return c; } }
+return root.view.window == confirmation_panel ? nil : root.view.window; } void refresh_text_input_geometry() const {
+if (auto* v = text_input_view(human_window().firstResponder); v && v->client) { [v.inputContext invalidateCharacterCoordinates]; } } void sync_editing_flags() {
+kova_scene_set_global_editing(scene, false); for (const auto& [id, s] : views) { if (s.kind == PrimitiveKind::Input) { (void)kova_scene_set_node_editing(scene, id, slot_is_editing(s), false); } } }
+void sync_node_text(NodeId id, NodeSlot& slot, const KovaSceneNodeSnapshotC& snap) { uint32_t len = 0; const char* raw = kova_scene_node_text(scene, id, &len);
+NSString* str = copy_string(raw ? std::string_view{raw, len} : std::string_view{});
+const uint32_t tok = snap.font_token | (snap.tabular_nums ? apple_common::tabular_nums : 0); const float fsz = snap.font_size > 0 ? snap.font_size : 14.0f;
+if (slot.kind == PrimitiveKind::Text) { auto* l = (KovaPreparedLabel*)slot.field; l.stringValue = str;
+l->textOrigin = NSMakePoint(snap.text_origin_x, snap.text_origin_y); l->fontToken = tok; l->fontSize = fsz; l.needsDisplay = YES; } else if (slot.field) {
+NSFont* f = CFBridgingRelease(apple_common::create_font(tok, fsz)); if (![slot.field.font isEqual:f]) { slot.field.font = f; }
+if (![slot.field.stringValue isEqualToString:str]) { slot.field.stringValue = str; } } else { slot.text = str; } } void sync_virtual_ax(NodeId id, NodeSlot& s) const {
+const uint32_t vc = kova_scene_virtual_ax_children(scene, id, nullptr, 0); if (!vc) { s.view.accessibilityChildren = nil; return; }
+std::vector<uint32_t> vids(vc); (void)kova_scene_virtual_ax_children(scene, id, vids.data(), vc); NSMutableArray* els = [NSMutableArray arrayWithCapacity:vc];
+for (uint32_t vid : vids) { KovaVirtualAxItemC vi{}; if (!kova_scene_get_virtual_ax_item(scene, id, vid, &vi)) continue;
+NSAccessibilityElement* el = [NSAccessibilityElement new]; const auto rn = apple_common::accessibility_role(static_cast<Role>(vi.role));
+el.accessibilityRole = rn.empty() ? NSAccessibilityGroupRole : copy_string(rn); el.accessibilityParent = s.view;
+el.accessibilityIdentifier = copy_string({vi.stable_key_utf8, vi.stable_key_len}); el.accessibilityLabel = copy_string({vi.label_utf8, vi.label_len});
+if (vi.value_len) el.accessibilityValue = copy_string({vi.value_utf8, vi.value_len}); el.accessibilityFrameInParentSpace = NSMakeRect(vi.local_bounds.x, vi.local_bounds.y, vi.local_bounds.w, vi.local_bounds.h); [els addObject:el]; }
+s.view.accessibilityChildren = els; } void sync_parent(NodeId pid) { if (pid != kNoNode && !views.contains(pid)) { return; } auto& p = get(pid); const uint32_t n = kova_scene_paint_children(scene, pid, nullptr, 0);
+std::vector<uint32_t> ord(n); if (n > 0) { (void)kova_scene_paint_children(scene, pid, ord.data(), n); } NSView* cont = p.child_container();
+for (uint32_t cid : ord) { if (auto it = views.find(cid); it != views.end()) { [cont addSubview:it->second.view positioned:NSWindowAbove relativeTo:nil];
+KovaSceneNodeSnapshotC sn{}; if (kova_scene_get_node(scene, cid, &sn)) { it->second.apply_composite(sn.presented_composite, sn.target_composite); } } } if (p.scroll) { NSSize sz = p.scroll.contentSize;
+for (uint32_t cid : ord) { if (auto it = views.find(cid); it != views.end()) { const NSRect f = it->second.view.frame; sz.width = std::max(sz.width, NSMaxX(f)); sz.height = std::max(sz.height, NSMaxY(f)); } }
+if (!NSEqualSizes(cont.frame.size, sz)) { [cont setFrameSize:sz]; } KovaSceneNodeSnapshotC ps{};
+if (kova_scene_get_node(scene, pid, &ps)) { p.apply_composite(ps.presented_composite, ps.target_composite); } } } void flush_deferred_text() {
+sync_editing_flags(); if (kova_scene_deferred_text_count(scene) == 0 || kova_scene_flush_deferred_text(scene) == 0) { return; } @autoreleasepool {
+const LayerTx tx; for (auto& [id, s] : views) { if (s.kind == PrimitiveKind::Input && !kova_scene_is_node_editing(scene, id)) {
+KovaSceneNodeSnapshotC sn{}; if (kova_scene_get_node(scene, id, &sn)) { sync_node_text(id, s, sn); } } } } } }; MacOsNativeHost::MacOsNativeHost(MacOsHostOptions options) { require_main_thread(); [NSApplication sharedApplication];
+[NSApp setActivationPolicy:options.activation_policy == MacOsActivationPolicy::Accessory ? NSApplicationActivationPolicyAccessory
+: (options.activation_policy == MacOsActivationPolicy::Prohibited ? NSApplicationActivationPolicyProhibited : NSApplicationActivationPolicyRegular)];
+state_ = std::make_unique<State>(std::move(options)); state_->root.view = [[KovaFlippedView alloc] initWithFrame:NSZeroRect]; state_->root.view.wantsLayer = YES; }
 MacOsNativeHost::~MacOsNativeHost() { assert([NSThread isMainThread]); state_->hatches.clear(); state_->gpu_mounts.clear(); state_->update_display_link(this);
-    if (state_->confirmation_panel) { state_->confirmation_target.resolution = nil; [state_->confirmation_panel orderOut:nil]; state_->confirmation_panel = nil;
-    } if (state_->panel) { [state_->panel orderOut:nil]; if (state_->root.view.superview == state_->panel.contentView) { [state_->root.view removeFromSuperview]; }
-        state_->panel = nil; } for (auto& [id, s] : state_->views) { if (auto* v = text_input_view(s.view)) { v->client.reset(); } [s.view removeFromSuperview]; }
-    [state_->root.view removeFromSuperview]; } const MacOsHostOptions& MacOsNativeHost::options() const noexcept { return state_->options; }
+if (state_->confirmation_panel) { state_->confirmation_target.resolution = nil; [state_->confirmation_panel orderOut:nil]; state_->confirmation_panel = nil;
+} if (state_->panel) { [state_->panel orderOut:nil]; if (state_->root.view.superview == state_->panel.contentView) { [state_->root.view removeFromSuperview]; }
+state_->panel = nil; } for (auto& [id, s] : state_->views) { if (auto* v = text_input_view(s.view)) { v->client.reset(); } [s.view removeFromSuperview]; }
+[state_->root.view removeFromSuperview]; } const MacOsHostOptions& MacOsNativeHost::options() const noexcept { return state_->options; }
 void MacOsNativeHost::attach_to_view(void* parent_view) { require_main_thread(); NSView* p = (__bridge NSView*)parent_view; NSView* v = state_->root.view;
-    if (p == v || (p && [p isDescendantOf:v])) { throw std::invalid_argument("cannot embed an AppKit host in its own view tree"); } if (p != v.superview) {
-        { const LayerTx tx; [v removeFromSuperview];
-          if (p) { v.frame = p.bounds; v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable; [p addSubview:v]; [p layoutSubtreeIfNeeded]; } }
-        [CATransaction flush]; } const LayerTx tx; for (const auto& [id, s] : state_->views) {
-        KovaSceneNodeSnapshotC sn{}; if (kova_scene_get_node(state_->scene, id, &sn)) { s.apply_composite(sn.presented_composite, sn.target_composite); } }
-    state_->refresh_text_input_geometry(); } void MacOsNativeHost::apply(ui::MountBatch batch) {
-    require_main_thread(); state_->flush_deferred_text(); state_->sync_editing_flags(); for (uint32_t i = 0; i < batch.size(); ++i) { const auto op = batch.op(i);
-        if (op.opcode == KOVA_MOUNT_CREATE_NODE) { (void)ui::mount_accessibility(batch, op.payload.create); }
-        else if (op.opcode == KOVA_MOUNT_SET_PAINT && op.payload.paint.backdrop != 0) { (void)backdrop_material(op.payload.paint.backdrop); } }
-    KovaSceneApplyStatsC stats{};
-    if (kova_scene_apply_mount_batch(state_->scene, reinterpret_cast<const uint8_t*>(batch.bytes().data()), batch.bytes().size(), &stats) != KOVA_SCENE_OK) {
-        throw std::invalid_argument("invalid MountBatch"); }
-    @autoreleasepool {
-        const LayerTx tx; const uint32_t rn = kova_scene_retired_nodes(state_->scene, nullptr, 0); if (rn > 0) {
-            std::vector<uint32_t> ret(rn); (void)kova_scene_retired_nodes(state_->scene, ret.data(), rn); for (uint32_t rid : ret) {
-                if (auto it = state_->views.find(rid); it != state_->views.end()) { if (auto* v = text_input_view(it->second.view)) { v->client.reset(); }
-                    [it->second.view removeFromSuperview]; state_->views.erase(it); } state_->gpu_mounts.erase(rid);
-                if (auto h = state_->hatch_keys.find(rid); h != state_->hatch_keys.end()) { state_->hatches.revoke(h->second); state_->hatch_keys.erase(h); } }
-            state_->update_display_link(this); } std::unordered_set<NodeId> tparents, tnodes; for (uint32_t i = 0; i < batch.size(); ++i) {
-            const auto op = batch.op(i); if (!kova_scene_contains(state_->scene, op.node_id)) { continue; }
-            tnodes.insert(op.node_id); KovaSceneNodeSnapshotC sn{}; if (!kova_scene_get_node(state_->scene, op.node_id, &sn)) { continue; }
-            if (op.opcode == KOVA_MOUNT_CREATE_NODE || op.opcode == KOVA_MOUNT_MOVE_NODE || op.opcode == KOVA_MOUNT_SET_BOUNDS) { tparents.insert(sn.parent);
-                if (sn.primitive == uint8_t(PrimitiveKind::Scroll) || sn.primitive == uint8_t(PrimitiveKind::VirtualList)) { tparents.insert(op.node_id); } }
-            if (!state_->views.contains(op.node_id)) { NodeSlot s; s.kind = static_cast<PrimitiveKind>(sn.primitive); s.role = static_cast<Role>(sn.role);
-                s.view = make_view(s.kind); if (auto* tv = text_input_view(s.view)) { tv->hostRoot = state_->root.view; }
-                s.view.autoresizingMask = NSViewNotSizable; s.view.wantsLayer = YES;
-                if (s.kind == PrimitiveKind::Scroll || s.kind == PrimitiveKind::VirtualList) { s.scroll = (NSScrollView*)s.view; }
-                if (s.kind == PrimitiveKind::Text || s.kind == PrimitiveKind::Input) { s.field = (NSTextField*)s.view; }
-                const auto rn_str = apple_common::accessibility_role(s.role);
-                s.view.accessibilityElement = !rn_str.empty(); s.view.accessibilityRole = rn_str.empty() ? nil : copy_string(rn_str);
-                if (s.role == Role::Dialog) { s.view.accessibilitySubrole = NSAccessibilityDialogSubrole; } if (sn.heading_level) {
+if (p == v || (p && [p isDescendantOf:v])) { throw std::invalid_argument("cannot embed an AppKit host in its own view tree"); } if (p != v.superview) { { const LayerTx tx; [v removeFromSuperview];
+if (p) { v.frame = p.bounds; v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable; [p addSubview:v]; [p layoutSubtreeIfNeeded]; } } [CATransaction flush]; } const LayerTx tx; for (const auto& [id, s] : state_->views) {
+KovaSceneNodeSnapshotC sn{}; if (kova_scene_get_node(state_->scene, id, &sn)) { s.apply_composite(sn.presented_composite, sn.target_composite); state_->sync_virtual_ax(id, s); } }
+state_->refresh_text_input_geometry(); } void MacOsNativeHost::apply(ui::MountBatch batch) {
+require_main_thread(); state_->flush_deferred_text(); state_->sync_editing_flags(); for (uint32_t i = 0; i < batch.size(); ++i) { const auto op = batch.op(i);
+if (op.opcode == KOVA_MOUNT_CREATE_NODE) { (void)ui::mount_accessibility(batch, op.payload.create); }
+else if (op.opcode == KOVA_MOUNT_SET_PAINT && op.payload.paint.backdrop != 0) { (void)backdrop_material(op.payload.paint.backdrop); } } KovaSceneApplyStatsC stats{};
+if (kova_scene_apply_mount_batch(state_->scene, reinterpret_cast<const uint8_t*>(batch.bytes().data()), batch.bytes().size(), &stats) != KOVA_SCENE_OK) { throw std::invalid_argument("invalid MountBatch"); } @autoreleasepool {
+const LayerTx tx; const uint32_t rn = kova_scene_retired_nodes(state_->scene, nullptr, 0); if (rn > 0) { std::vector<uint32_t> ret(rn); (void)kova_scene_retired_nodes(state_->scene, ret.data(), rn); for (uint32_t rid : ret) {
+if (auto it = state_->views.find(rid); it != state_->views.end()) { if (auto* v = text_input_view(it->second.view)) { v->client.reset(); } [it->second.view removeFromSuperview]; state_->views.erase(it); } state_->gpu_mounts.erase(rid);
+if (auto h = state_->hatch_keys.find(rid); h != state_->hatch_keys.end()) { state_->hatches.revoke(h->second); state_->hatch_keys.erase(h); } }
+state_->update_display_link(this); } std::unordered_set<NodeId> tparents, tnodes; for (uint32_t i = 0; i < batch.size(); ++i) { const auto op = batch.op(i); if (!kova_scene_contains(state_->scene, op.node_id)) { continue; }
+tnodes.insert(op.node_id); KovaSceneNodeSnapshotC sn{}; if (!kova_scene_get_node(state_->scene, op.node_id, &sn)) { continue; }
+if (op.opcode == KOVA_MOUNT_CREATE_NODE || op.opcode == KOVA_MOUNT_MOVE_NODE || op.opcode == KOVA_MOUNT_SET_BOUNDS) { tparents.insert(sn.parent);
+if (sn.primitive == uint8_t(PrimitiveKind::Scroll) || sn.primitive == uint8_t(PrimitiveKind::VirtualList)) { tparents.insert(op.node_id); } }
+if (!state_->views.contains(op.node_id)) { NodeSlot s; s.kind = static_cast<PrimitiveKind>(sn.primitive); s.role = static_cast<Role>(sn.role);
+s.view = make_view(s.kind); if (auto* tv = text_input_view(s.view)) { tv->hostRoot = state_->root.view; } s.view.autoresizingMask = NSViewNotSizable; s.view.wantsLayer = YES;
+if (s.kind == PrimitiveKind::Scroll || s.kind == PrimitiveKind::VirtualList) { s.scroll = (NSScrollView*)s.view; } if (s.kind == PrimitiveKind::Text || s.kind == PrimitiveKind::Input) { s.field = (NSTextField*)s.view; }
+const auto rn_str = apple_common::accessibility_role(s.role); s.view.accessibilityElement = !rn_str.empty(); s.view.accessibilityRole = rn_str.empty() ? nil : copy_string(rn_str);
+if (s.role == Role::Dialog) { s.view.accessibilitySubrole = NSAccessibilityDialogSubrole; } if (sn.heading_level) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                    [s.view accessibilitySetOverrideValue:@(sn.heading_level) forAttribute:@"AXHeadingLevel"];
+[s.view accessibilitySetOverrideValue:@(sn.heading_level) forAttribute:@"AXHeadingLevel"];
 #pragma clang diagnostic pop
-                } uint32_t rlen = 0; const char* rd = kova_scene_node_role_desc(state_->scene, op.node_id, &rlen);
-                if (rd && rlen > 0) { s.view.accessibilityRoleDescription = copy_string({rd, rlen}); } state_->views.emplace(op.node_id, std::move(s));
-            } } if (rn > 0) { tparents.insert(kNoNode); for (const auto& [id, s] : state_->views) { if (s.scroll) { tparents.insert(id); } } } for (NodeId id : tnodes) {
-            auto& s = state_->views.at(id); KovaSceneNodeSnapshotC sn{}; if (!kova_scene_get_node(state_->scene, id, &sn)) { continue; }
-            uint32_t nl = 0; const char* nm = kova_scene_node_name(state_->scene, id, &nl);
-            s.view.accessibilityLabel = copy_string(nm ? std::string_view{nm, nl} : std::string_view{});
-            const auto pol = sn.repaint_layer ? NSViewLayerContentsRedrawOnSetNeedsDisplay : NSViewLayerContentsRedrawDuringViewResize;
-            if (s.view.layerContentsRedrawPolicy != pol) { s.view.layerContentsRedrawPolicy = pol; s.view.needsDisplay = YES; }
-            const NSRect fr = NSMakeRect(sn.bounds.x, sn.bounds.y, sn.bounds.w, sn.bounds.h); if (!NSEqualRects(s.view.frame, fr)) {
-                const bool rsz = !NSEqualSizes(s.view.frame.size, fr.size); s.view.frame = fr;
-                if (rsz && pol == NSViewLayerContentsRedrawOnSetNeedsDisplay) { s.view.needsDisplay = YES; } } s.view.layer.borderWidth = sn.border_width;
-            if (sn.paint.backdrop != 0) { const auto mat = backdrop_material(sn.paint.backdrop);
-                if (!s.backdrop) { s.backdrop = [[KovaBackdropView alloc] initWithFrame:s.view.bounds];
-                    s.backdrop.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-                    s.backdrop.blendingMode = NSVisualEffectBlendingModeWithinWindow; s.backdrop.accessibilityElement = NO;
-                    [s.view addSubview:s.backdrop positioned:NSWindowBelow relativeTo:nil]; } s.backdrop.material = mat;
-            } else if (s.backdrop) { [s.backdrop removeFromSuperview]; s.backdrop = nil; } CALayer* l = s.view.layer; l.backgroundColor = rgba(sn.paint.bg).CGColor;
-            l.borderColor = rgba(sn.paint.border_color).CGColor; l.cornerRadius = std::max(0.0f, sn.paint.radius);
-            static constexpr float sop[] = {0, 0.16f, 0.22f, 0.28f}; static constexpr CGFloat sr[] = {0, 2, 5, 10}, so[] = {0, 1, 3, 6};
-            const auto sh = sn.paint.shadow < 4 ? sn.paint.shadow : 0; l.shadowOpacity = sop[sh]; l.shadowRadius = sr[sh]; l.shadowOffset = CGSizeMake(0, so[sh]);
-            if (s.field && s.text_color != sn.paint.color) {
-                s.field.textColor = sn.paint.color ? rgba(sn.paint.color) : NSColor.labelColor; s.text_color = sn.paint.color; }
-            if (!(s.kind == PrimitiveKind::Input && kova_scene_is_node_editing(state_->scene, id))) { state_->sync_node_text(id, s, sn); }
-            if (s.kind == PrimitiveKind::Text) { uint32_t sc = 0; const auto* sp = kova_scene_node_text_spans(state_->scene, id, &sc);
-                auto* lbl = (KovaPreparedLabel*)s.field; lbl->textSpans.assign(sp, sp + sc); lbl.needsDisplay = YES; }
-            s.apply_composite(sn.presented_composite, sn.target_composite); } for (NodeId pid : tparents) { state_->sync_parent(pid); } }
-    state_->refresh_text_input_geometry(); } bool MacOsNativeHost::bind_text_input(NodeId id, std::shared_ptr<const ui::TextInputClient> client) {
-    require_main_thread(); const auto it = state_->views.find(id); if (it == state_->views.end() || (client && !client->complete())) { return false; }
-    auto* v = text_input_view(it->second.view); if (!v) { return false; } if (v->client == client) { return true; }
-    if (v->client && v->client->cancel_composition()) { [v.inputContext discardMarkedText]; } v->client = std::move(client);
-    if (!v->client && v.window.firstResponder == v) { [v.window makeFirstResponder:nil]; } state_->refresh_text_input_geometry(); return true;
+} uint32_t rlen = 0; const char* rd = kova_scene_node_role_desc(state_->scene, op.node_id, &rlen); if (rd && rlen > 0) { s.view.accessibilityRoleDescription = copy_string({rd, rlen}); } state_->views.emplace(op.node_id, std::move(s));
+} } if (rn > 0) { tparents.insert(kNoNode); for (const auto& [id, s] : state_->views) { if (s.scroll) { tparents.insert(id); } } } for (NodeId id : tnodes) {
+auto& s = state_->views.at(id); KovaSceneNodeSnapshotC sn{}; if (!kova_scene_get_node(state_->scene, id, &sn)) { continue; } uint32_t nl = 0; const char* nm = kova_scene_node_name(state_->scene, id, &nl);
+s.view.accessibilityLabel = copy_string(nm ? std::string_view{nm, nl} : std::string_view{}); const auto pol = sn.repaint_layer ? NSViewLayerContentsRedrawOnSetNeedsDisplay : NSViewLayerContentsRedrawDuringViewResize;
+if (s.view.layerContentsRedrawPolicy != pol) { s.view.layerContentsRedrawPolicy = pol; s.view.needsDisplay = YES; }
+const NSRect fr = NSMakeRect(sn.bounds.x, sn.bounds.y, sn.bounds.w, sn.bounds.h); if (!NSEqualRects(s.view.frame, fr)) { const bool rsz = !NSEqualSizes(s.view.frame.size, fr.size); s.view.frame = fr;
+if (rsz && pol == NSViewLayerContentsRedrawOnSetNeedsDisplay) { s.view.needsDisplay = YES; } } s.view.layer.borderWidth = sn.border_width; if (sn.paint.backdrop != 0) { const auto mat = backdrop_material(sn.paint.backdrop);
+if (!s.backdrop) { s.backdrop = [[KovaBackdropView alloc] initWithFrame:s.view.bounds]; s.backdrop.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+s.backdrop.blendingMode = NSVisualEffectBlendingModeWithinWindow; s.backdrop.accessibilityElement = NO; [s.view addSubview:s.backdrop positioned:NSWindowBelow relativeTo:nil]; } s.backdrop.material = mat;
+} else if (s.backdrop) { [s.backdrop removeFromSuperview]; s.backdrop = nil; } CALayer* l = s.view.layer; l.backgroundColor = rgba(sn.paint.bg).CGColor;
+l.borderColor = rgba(sn.paint.border_color).CGColor; l.cornerRadius = std::max(0.0f, sn.paint.radius); static constexpr float sop[] = {0, 0.16f, 0.22f, 0.28f}; static constexpr CGFloat sr[] = {0, 2, 5, 10}, so[] = {0, 1, 3, 6};
+const auto sh = sn.paint.shadow < 4 ? sn.paint.shadow : 0; l.shadowOpacity = sop[sh]; l.shadowRadius = sr[sh]; l.shadowOffset = CGSizeMake(0, so[sh]); if (s.field && s.text_color != sn.paint.color) {
+s.field.textColor = sn.paint.color ? rgba(sn.paint.color) : NSColor.labelColor; s.text_color = sn.paint.color; }
+if (!(s.kind == PrimitiveKind::Input && kova_scene_is_node_editing(state_->scene, id))) { state_->sync_node_text(id, s, sn); }
+if (s.kind == PrimitiveKind::Text) { uint32_t sc = 0; const auto* sp = kova_scene_node_text_spans(state_->scene, id, &sc); auto* lbl = (KovaPreparedLabel*)s.field; lbl->textSpans.assign(sp, sp + sc); lbl.needsDisplay = YES; }
+s.apply_composite(sn.presented_composite, sn.target_composite); } for (NodeId pid : tparents) { state_->sync_parent(pid); } }
+state_->refresh_text_input_geometry(); } bool MacOsNativeHost::bind_text_input(NodeId id, std::shared_ptr<const ui::TextInputClient> client) {
+require_main_thread(); const auto it = state_->views.find(id); if (it == state_->views.end() || (client && !client->complete())) { return false; }
+auto* v = text_input_view(it->second.view); if (!v) { return false; } if (v->client == client) { return true; } if (v->client && v->client->cancel_composition()) { [v.inputContext discardMarkedText]; } v->client = std::move(client);
+if (!v->client && v.window.firstResponder == v) { [v.window makeFirstResponder:nil]; } state_->refresh_text_input_geometry(); return true;
 } bool MacOsNativeHost::focus_text_input(NodeId id) { require_main_thread(); auto* v = text_input_view((__bridge NSView*)native_view_of(id));
-    return v && v->client && [v.window makeFirstResponder:v]; } bool MacOsNativeHost::show_text_definition(NodeId id, ui::Utf16Range range) { require_main_thread();
-    KovaTextInputView* v __attribute__((objc_precise_lifetime)) = text_input_view((__bridge NSView*)native_view_of(id)); return [v showTextDefinition:range]; }
-void MacOsNativeHost::set_human_editing(bool editing) noexcept { state_->human_editing = editing; }
-bool MacOsNativeHost::human_editing() const noexcept { return state_->human_editing; } bool MacOsNativeHost::is_human_editing() const {
-    require_main_thread(); if (state_->human_editing) { return true; } NSWindow* w = state_->human_window(); if (!w) { return false; } NSResponder* r = w.firstResponder;
-    if (auto* v = text_input_view(r)) { return v.hasMarkedText; } if ([r isKindOfClass:NSTextView.class]) { return YES; }
-    if ([r isKindOfClass:NSTextField.class]) { return ((NSTextField*)r).editable; } return active_text_editor(w) != nil;
+return v && v->client && [v.window makeFirstResponder:v]; } bool MacOsNativeHost::show_text_definition(NodeId id, ui::Utf16Range range) { require_main_thread();
+KovaTextInputView* v __attribute__((objc_precise_lifetime)) = text_input_view((__bridge NSView*)native_view_of(id)); return [v showTextDefinition:range]; }
+void MacOsNativeHost::set_human_editing(bool editing) noexcept { state_->human_editing = editing; } bool MacOsNativeHost::human_editing() const noexcept { return state_->human_editing; } bool MacOsNativeHost::is_human_editing() const {
+require_main_thread(); if (state_->human_editing) { return true; } NSWindow* w = state_->human_window(); if (!w) { return false; } NSResponder* r = w.firstResponder;
+if (auto* v = text_input_view(r)) { return v.hasMarkedText; } if ([r isKindOfClass:NSTextView.class]) { return YES; } if ([r isKindOfClass:NSTextField.class]) { return ((NSTextField*)r).editable; } return active_text_editor(w) != nil;
 } bool MacOsNativeHost::has_marked_text() const { require_main_thread(); auto* w = state_->human_window();
-    if (auto* v = text_input_view(w.firstResponder)) { return v.hasMarkedText; } NSTextView* ed = active_text_editor(w); return ed != nil && ed.hasMarkedText;
+if (auto* v = text_input_view(w.firstResponder)) { return v.hasMarkedText; } NSTextView* ed = active_text_editor(w); return ed != nil && ed.hasMarkedText;
 } std::optional<ui::NodeId> MacOsNativeHost::focused_editing_node() const { require_main_thread(); NSWindow* w = state_->human_window(); if (!w) { return std::nullopt; }
-    NSResponder* r = w.firstResponder; if (auto* v = text_input_view(r); v && v->client) { for (const auto& [id, s] : state_->views) { if (s.view == v) { return id; } } }
-    NSText* ed = [r isKindOfClass:NSTextView.class] ? (NSTextView*)r : nil; if ([r isKindOfClass:NSTextField.class]) { ed = ((NSTextField*)r).currentEditor;
-        if (!ed && ((NSTextField*)r).editable) { for (const auto& [id, s] : state_->views) { if (s.field == r) { return id; } } } }
-    if (ed) { for (const auto& [id, s] : state_->views) { if (s.field && s.field.currentEditor == ed) { return id; } } } return std::nullopt;
-} void MacOsNativeHost::end_human_editing() { state_->human_editing = false; flush_deferred_text(); }
-void MacOsNativeHost::flush_deferred_text() { require_main_thread(); state_->flush_deferred_text(); }
+NSResponder* r = w.firstResponder; if (auto* v = text_input_view(r); v && v->client) { for (const auto& [id, s] : state_->views) { if (s.view == v) { return id; } } }
+NSText* ed = [r isKindOfClass:NSTextView.class] ? (NSTextView*)r : nil; if ([r isKindOfClass:NSTextField.class]) { ed = ((NSTextField*)r).currentEditor;
+if (!ed && ((NSTextField*)r).editable) { for (const auto& [id, s] : state_->views) { if (s.field == r) { return id; } } } }
+if (ed) { for (const auto& [id, s] : state_->views) { if (s.field && s.field.currentEditor == ed) { return id; } } } return std::nullopt;
+} void MacOsNativeHost::end_human_editing() { state_->human_editing = false; flush_deferred_text(); } void MacOsNativeHost::flush_deferred_text() { require_main_thread(); state_->flush_deferred_text(); }
 size_t MacOsNativeHost::deferred_text_updates() const noexcept { return kova_scene_deferred_text_count(state_->scene); } void* MacOsNativeHost::create_panel() {
-    require_main_thread(); if (state_->panel) { return (__bridge void*)state_->panel; } NSView* hp = state_->root.view.superview;
-    NSWindowStyleMask st = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable;
-    if (state_->options.non_activating_panel) { st |= NSWindowStyleMaskNonactivatingPanel; }
-    KovaPanel* p = [[KovaPanel alloc] initWithContentRect:NSMakeRect(0, 0, state_->options.width, state_->options.height)
-                                                styleMask:st backing:NSBackingStoreBuffered defer:NO];
-    p.kovaNonActivating = state_->options.non_activating_panel; p.title = copy_string(state_->options.title);
-    p.level = NSFloatingWindowLevel; p.hidesOnDeactivate = NO; p.releasedWhenClosed = NO; p.becomesKeyOnlyIfNeeded = YES;
-    p.collectionBehavior |= NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorTransient;
-    p.contentView = [[KovaFlippedView alloc] initWithFrame:NSMakeRect(0, 0, state_->options.width, state_->options.height)];
-    p.initialFirstResponder = nil; state_->panel = p; state_->panel_non_activating = state_->options.non_activating_panel;
-    if (!hp) { attach_to_view((__bridge void*)p.contentView); } return (__bridge void*)p;
+require_main_thread(); if (state_->panel) { return (__bridge void*)state_->panel; } NSView* hp = state_->root.view.superview;
+NSWindowStyleMask st = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable; if (state_->options.non_activating_panel) { st |= NSWindowStyleMaskNonactivatingPanel; }
+KovaPanel* p = [[KovaPanel alloc] initWithContentRect:NSMakeRect(0, 0, state_->options.width, state_->options.height) styleMask:st backing:NSBackingStoreBuffered defer:NO];
+p.kovaNonActivating = state_->options.non_activating_panel; p.title = copy_string(state_->options.title); p.level = NSFloatingWindowLevel; p.hidesOnDeactivate = NO; p.releasedWhenClosed = NO; p.becomesKeyOnlyIfNeeded = YES;
+p.collectionBehavior |= NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorTransient;
+p.contentView = [[KovaFlippedView alloc] initWithFrame:NSMakeRect(0, 0, state_->options.width, state_->options.height)];
+p.initialFirstResponder = nil; state_->panel = p; state_->panel_non_activating = state_->options.non_activating_panel; if (!hp) { attach_to_view((__bridge void*)p.contentView); } return (__bridge void*)p;
 } void MacOsNativeHost::destroy_panel() { require_main_thread(); if (!state_->panel) { return; } [state_->panel orderOut:nil];
-    if (state_->root.view.superview == state_->panel.contentView) { [state_->root.view removeFromSuperview]; } state_->panel = nil;
-} void* MacOsNativeHost::native_panel() const { require_main_thread(); return (__bridge void*)state_->panel; }
-bool MacOsNativeHost::panel_created() const noexcept { return state_->panel != nil; }
+if (state_->root.view.superview == state_->panel.contentView) { [state_->root.view removeFromSuperview]; } state_->panel = nil;
+} void* MacOsNativeHost::native_panel() const { require_main_thread(); return (__bridge void*)state_->panel; } bool MacOsNativeHost::panel_created() const noexcept { return state_->panel != nil; }
 bool MacOsNativeHost::panel_non_activating() const { require_main_thread(); return state_->panel ? state_->panel.kovaNonActivating : state_->panel_non_activating; }
-bool MacOsNativeHost::panel_can_become_key_window() const { require_main_thread(); return state_->panel && [state_->panel canBecomeKeyWindow]; }
-void MacOsNativeHost::show_panel() { require_main_thread(); create_panel();
-    if (!state_->root.view.superview) { attach_to_view((__bridge void*)state_->panel.contentView); } [state_->panel orderFrontRegardless];
-} void MacOsNativeHost::hide_panel() { require_main_thread(); if (state_->panel) { [state_->panel orderOut:nil]; } }
-bool MacOsNativeHost::panel_visible() const { require_main_thread(); return state_->panel && state_->panel.visible; }
-void MacOsNativeHost::present_confirmation(std::string prompt, std::function<void(bool)> resolution) { require_main_thread();
-    @autoreleasepool {
-        if (!state_->confirmation_panel) { constexpr CGFloat w = 440, h = 168;
-            KovaPanel* p = [[KovaPanel alloc] initWithContentRect:NSMakeRect(0, 0, w, h)
-                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskNonactivatingPanel
-                backing:NSBackingStoreBuffered defer:NO]; p.kovaNonActivating = YES; p.title = @"Kova agent confirmation"; p.level = NSFloatingWindowLevel;
-            p.hidesOnDeactivate = NO; p.releasedWhenClosed = NO; p.becomesKeyOnlyIfNeeded = YES;
-            p.collectionBehavior |= NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorTransient;
-            NSView* c = [[KovaFlippedView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
-            NSTextField* lbl = [NSTextField labelWithString:@""]; lbl.frame = NSMakeRect(20, 86, w - 40, 54);
-            lbl.lineBreakMode = NSLineBreakByWordWrapping; lbl.maximumNumberOfLines = 3;
-            lbl.accessibilityElement = YES; lbl.accessibilityRole = NSAccessibilityStaticTextRole; lbl.accessibilityLabel = @"Agent confirmation prompt";
-            [c addSubview:lbl]; KovaConfirmationTarget* t = [KovaConfirmationTarget new];
-            NSButton* deny = [NSButton buttonWithTitle:@"Deny" target:t action:@selector(deny:)];
-            deny.frame = NSMakeRect(w - 200, 30, 80, 32); deny.refusesFirstResponder = YES; deny.keyEquivalent = @""; [c addSubview:deny];
-            NSButton* allow = [NSButton buttonWithTitle:@"Allow" target:t action:@selector(approve:)];
-            allow.frame = NSMakeRect(w - 108, 30, 88, 32); allow.refusesFirstResponder = YES; allow.keyEquivalent = @""; [c addSubview:allow];
-            p.contentView = c; p.initialFirstResponder = nil; state_->confirmation_panel = p; state_->confirmation_target = t; } std::function<void(bool)> sup;
-        if (state_->confirmation_target.resolution) {
-            sup = std::move(state_->confirmation_resolution); state_->confirmation_resolution = {}; state_->confirmation_target.resolution = nil; }
-        state_->confirmation_text = std::move(prompt);
-        ((NSTextField*)state_->confirmation_panel.contentView.subviews.firstObject).stringValue = copy_string(state_->confirmation_text);
-        state_->confirmation_resolution = std::move(resolution); __weak KovaPanel* p = state_->confirmation_panel; state_->confirmation_target.resolution = ^(BOOL ok) {
-            auto cb = std::move(state_->confirmation_resolution); state_->confirmation_resolution = {};
-            state_->confirmation_text.clear(); [p orderOut:nil]; if (cb) { cb(ok == YES); } }; [state_->confirmation_panel orderFrontRegardless]; if (sup) { sup(false); }
-    } } void MacOsNativeHost::resolve_confirmation(bool approved) { require_main_thread(); if (!state_->confirmation_target) { return; }
-    if (approved) { [state_->confirmation_target approve:nil]; } else { [state_->confirmation_target deny:nil]; } }
-void MacOsNativeHost::dismiss_confirmation() { resolve_confirmation(false); }
+bool MacOsNativeHost::panel_can_become_key_window() const { require_main_thread(); return state_->panel && [state_->panel canBecomeKeyWindow]; } void MacOsNativeHost::show_panel() { require_main_thread(); create_panel();
+if (!state_->root.view.superview) { attach_to_view((__bridge void*)state_->panel.contentView); } [state_->panel orderFrontRegardless];
+} void MacOsNativeHost::hide_panel() { require_main_thread(); if (state_->panel) { [state_->panel orderOut:nil]; } } bool MacOsNativeHost::panel_visible() const { require_main_thread(); return state_->panel && state_->panel.visible; }
+void MacOsNativeHost::present_confirmation(std::string prompt, std::function<void(bool)> resolution) { require_main_thread(); @autoreleasepool { if (!state_->confirmation_panel) { constexpr CGFloat w = 440, h = 168;
+KovaPanel* p = [[KovaPanel alloc] initWithContentRect:NSMakeRect(0, 0, w, h) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskNonactivatingPanel
+backing:NSBackingStoreBuffered defer:NO]; p.kovaNonActivating = YES; p.title = @"Kova agent confirmation"; p.level = NSFloatingWindowLevel; p.hidesOnDeactivate = NO; p.releasedWhenClosed = NO; p.becomesKeyOnlyIfNeeded = YES;
+p.collectionBehavior |= NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorTransient; NSView* c = [[KovaFlippedView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+NSTextField* lbl = [NSTextField labelWithString:@""]; lbl.frame = NSMakeRect(20, 86, w - 40, 54); lbl.lineBreakMode = NSLineBreakByWordWrapping; lbl.maximumNumberOfLines = 3;
+lbl.accessibilityElement = YES; lbl.accessibilityRole = NSAccessibilityStaticTextRole; lbl.accessibilityLabel = @"Agent confirmation prompt"; [c addSubview:lbl]; KovaConfirmationTarget* t = [KovaConfirmationTarget new];
+NSButton* deny = [NSButton buttonWithTitle:@"Deny" target:t action:@selector(deny:)]; deny.frame = NSMakeRect(w - 200, 30, 80, 32); deny.refusesFirstResponder = YES; deny.keyEquivalent = @""; [c addSubview:deny];
+NSButton* allow = [NSButton buttonWithTitle:@"Allow" target:t action:@selector(approve:)]; allow.frame = NSMakeRect(w - 108, 30, 88, 32); allow.refusesFirstResponder = YES; allow.keyEquivalent = @""; [c addSubview:allow];
+p.contentView = c; p.initialFirstResponder = nil; state_->confirmation_panel = p; state_->confirmation_target = t; } std::function<void(bool)> sup; if (state_->confirmation_target.resolution) {
+sup = std::move(state_->confirmation_resolution); state_->confirmation_resolution = {}; state_->confirmation_target.resolution = nil; } state_->confirmation_text = std::move(prompt);
+((NSTextField*)state_->confirmation_panel.contentView.subviews.firstObject).stringValue = copy_string(state_->confirmation_text);
+state_->confirmation_resolution = std::move(resolution); __weak KovaPanel* p = state_->confirmation_panel; state_->confirmation_target.resolution = ^(BOOL ok) {
+auto cb = std::move(state_->confirmation_resolution); state_->confirmation_resolution = {};
+state_->confirmation_text.clear(); [p orderOut:nil]; if (cb) { cb(ok == YES); } }; [state_->confirmation_panel orderFrontRegardless]; if (sup) { sup(false); }
+} } void MacOsNativeHost::resolve_confirmation(bool approved) { require_main_thread(); if (!state_->confirmation_target) { return; }
+if (approved) { [state_->confirmation_target approve:nil]; } else { [state_->confirmation_target deny:nil]; } } void MacOsNativeHost::dismiss_confirmation() { resolve_confirmation(false); }
 bool MacOsNativeHost::confirmation_visible() const { require_main_thread(); return state_->confirmation_panel && state_->confirmation_panel.visible; }
 std::string MacOsNativeHost::confirmation_prompt() const { require_main_thread(); return state_->confirmation_text; }
 void* MacOsNativeHost::native_confirmation_panel() const { require_main_thread(); return (__bridge void*)state_->confirmation_panel; }
 bool MacOsNativeHost::confirmation_can_become_key_window() const { require_main_thread(); return state_->confirmation_panel && [state_->confirmation_panel canBecomeKeyWindow]; }
 void MacOsNativeHost::set_spring(NodeId id, std::optional<Spring> spring) { require_main_thread(); auto& s = state_->get(id);
-    if (spring && (!std::isfinite(spring->angular_frequency) || spring->angular_frequency <= 0)) { throw std::invalid_argument("invalid UI spring frequency"); }
-    (void)kova_scene_configure_node_spring(state_->scene, id, 0, 0, spring ? spring->angular_frequency : 0); if (!spring) { const LayerTx tx; KovaSceneNodeSnapshotC sn{};
-        if (kova_scene_get_node(state_->scene, id, &sn)) { s.apply_composite(sn.presented_composite, sn.target_composite); } } }
+if (spring && (!std::isfinite(spring->angular_frequency) || spring->angular_frequency <= 0)) { throw std::invalid_argument("invalid UI spring frequency"); }
+(void)kova_scene_configure_node_spring(state_->scene, id, 0, 0, spring ? spring->angular_frequency : 0); if (!spring) { const LayerTx tx; KovaSceneNodeSnapshotC sn{};
+if (kova_scene_get_node(state_->scene, id, &sn)) { s.apply_composite(sn.presented_composite, sn.target_composite); } } }
 bool MacOsNativeHost::step_animations(double dt_sec) { require_main_thread(); apple_common::CompositeSpring::validate_timestep(dt_sec);
-    if (dt_sec == 0 || !kova_scene_springs_active(state_->scene)) { return kova_scene_springs_active(state_->scene); }
-    const uint32_t rem = kova_scene_step_springs(state_->scene, static_cast<float>(dt_sec)); const LayerTx tx; for (const auto& [id, s] : state_->views) {
-        KovaSceneNodeSnapshotC sn{}; if (kova_scene_get_node(state_->scene, id, &sn)) { s.apply_composite(sn.presented_composite, sn.target_composite); } }
-    state_->refresh_text_input_geometry(); return rem > 0; }
+if (dt_sec == 0 || !kova_scene_springs_active(state_->scene)) { return kova_scene_springs_active(state_->scene); }
+const uint32_t rem = kova_scene_step_springs(state_->scene, static_cast<float>(dt_sec)); const LayerTx tx; for (const auto& [id, s] : state_->views) {
+KovaSceneNodeSnapshotC sn{}; if (kova_scene_get_node(state_->scene, id, &sn)) { s.apply_composite(sn.presented_composite, sn.target_composite); } } state_->refresh_text_input_geometry(); return rem > 0; }
 std::shared_ptr<const ui::GpuSurface> macos_gpu_surface(IOSurfaceRef surface) { return surface ? std::make_shared<MacGpuSurface>(surface) : nullptr; }
 NSView* appkit_view(ui::HatchView<ui::AppKitView> view) noexcept { return (__bridge NSView*)reinterpret_cast<void*>(view.raw()); }
 ui::Hatch<ui::AppKitView> MacOsNativeHost::hatch(NodeId id) { require_main_thread(); const auto& s = state_->get(id); auto& k = state_->hatch_keys[id];
-    if (!k.key()) { k = state_->hatches.publish<ui::AppKitView>(reinterpret_cast<uintptr_t>((__bridge void*)s.view)); } return k;
+if (!k.key()) { k = state_->hatches.publish<ui::AppKitView>(reinterpret_cast<uintptr_t>((__bridge void*)s.view)); } return k;
 } void MacOsNativeHost::set_gpu_view(NodeId id, std::shared_ptr<ui::GpuViewHost> host) { require_main_thread(); auto& s = state_->get(id);
-    if (const auto ex = state_->gpu_mounts.find(id); ex != state_->gpu_mounts.end() && ex->second->host == host) { return; }
-    if (host && std::ranges::any_of(state_->gpu_mounts, [&](const auto& e) { return e.second->host == host; })) {
-        throw std::invalid_argument("GpuViewHost is already mounted"); } state_->gpu_mounts.erase(id); if (host) {
-        const LayerTx tx; auto m = std::make_unique<GpuMount>(); m->host = std::move(host);
-        m->view = [[KovaGpuSurfaceView alloc] initWithFrame:s.view.bounds]; m->view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        CALayer* l = [CALayer layer]; l.masksToBounds = YES; l.cornerRadius = s.view.layer.cornerRadius; m->view.layer = l; m->view.wantsLayer = YES;
-        [s.view addSubview:m->view positioned:s.backdrop ? NSWindowAbove : NSWindowBelow relativeTo:s.backdrop];
-        m->present(); state_->gpu_mounts.emplace(id, std::move(m)); } state_->update_display_link(this); } size_t MacOsNativeHost::present_gpu_frames() {
-    require_main_thread(); if (state_->gpu_mounts.empty()) { return 0; } const LayerTx tx; size_t n = 0;
-    for (auto& [id, m] : state_->gpu_mounts) { m->view.layer.cornerRadius = state_->get(id).view.layer.cornerRadius; n += m->present(); } return n;
+if (const auto ex = state_->gpu_mounts.find(id); ex != state_->gpu_mounts.end() && ex->second->host == host) { return; } if (host && std::ranges::any_of(state_->gpu_mounts, [&](const auto& e) { return e.second->host == host; })) {
+throw std::invalid_argument("GpuViewHost is already mounted"); } state_->gpu_mounts.erase(id); if (host) { const LayerTx tx; auto m = std::make_unique<GpuMount>(); m->host = std::move(host);
+m->view = [[KovaGpuSurfaceView alloc] initWithFrame:s.view.bounds]; m->view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+CALayer* l = [CALayer layer]; l.masksToBounds = YES; l.cornerRadius = s.view.layer.cornerRadius; m->view.layer = l; m->view.wantsLayer = YES;
+[s.view addSubview:m->view positioned:s.backdrop ? NSWindowAbove : NSWindowBelow relativeTo:s.backdrop];
+m->present(); state_->gpu_mounts.emplace(id, std::move(m)); } state_->update_display_link(this); } size_t MacOsNativeHost::present_gpu_frames() {
+require_main_thread(); if (state_->gpu_mounts.empty()) { return 0; } const LayerTx tx; size_t n = 0;
+for (auto& [id, m] : state_->gpu_mounts) { m->view.layer.cornerRadius = state_->get(id).view.layer.cornerRadius; n += m->present(); } return n;
 } void* MacOsNativeHost::native_view() const { require_main_thread(); return (__bridge void*)state_->root.view; }
 void* MacOsNativeHost::native_view_of(NodeId id) const { require_main_thread(); return (__bridge void*)state_->get(id).view; }
 size_t MacOsNativeHost::node_count() const { require_main_thread(); return kova_scene_node_count(state_->scene); } ui::Rect MacOsNativeHost::bounds_of(NodeId id) const {
-    const auto r = ((__bridge NSView*)native_view_of(id)).frame; return {float(r.origin.x), float(r.origin.y), float(r.size.width), float(r.size.height)}; }
+const auto r = ((__bridge NSView*)native_view_of(id)).frame; return {float(r.origin.x), float(r.origin.y), float(r.size.width), float(r.size.height)}; }
 std::string MacOsNativeHost::text_of(NodeId id) const { require_main_thread(); const auto& s = state_->get(id); return utf8(s.field ? s.field.stringValue : s.text); }
-bool MacOsNativeHost::layer_backed(NodeId id) const { return ((__bridge NSView*)native_view_of(id)).layer != nil; }
-std::string MacOsNativeHost::accessibility_role_of(NodeId id) const {
-    NSView* v = (__bridge NSView*)native_view_of(id); return v.isAccessibilityElement ? utf8(v.accessibilityRole) : std::string{}; }
-bool MacOsNativeHost::has_visual_effect_backdrop(NodeId id) const {
-    require_main_thread(); const auto& s = state_->get(id); return s.backdrop && s.backdrop.superview == s.view; }
-ui::NodeId MacOsNativeHost::hit_test(ui::Viewport vp, float x, float y) const {
-    require_main_thread(); return kova_scene_hit_test(state_->scene, 0, 0, vp.w, vp.h, x, y, nullptr, nullptr, nullptr); }
-std::string MacOsNativeHost::accessibility_tree_json() const {
-    require_main_thread(); return scene_read_json([this](char* b, size_t c) { return kova_scene_accessibility_json(state_->scene, true, b, c); }); }
-std::string MacOsNativeHost::agent_snapshot() const {
-    require_main_thread(); return scene_read_json([this](char* b, size_t c) { return kova_scene_agent_snapshot_json(state_->scene, b, c); }); }
+bool MacOsNativeHost::layer_backed(NodeId id) const { return ((__bridge NSView*)native_view_of(id)).layer != nil; } std::string MacOsNativeHost::accessibility_role_of(NodeId id) const {
+NSView* v = (__bridge NSView*)native_view_of(id); return v.isAccessibilityElement ? utf8(v.accessibilityRole) : std::string{}; } bool MacOsNativeHost::has_visual_effect_backdrop(NodeId id) const {
+require_main_thread(); const auto& s = state_->get(id); return s.backdrop && s.backdrop.superview == s.view; } ui::NodeId MacOsNativeHost::hit_test(ui::Viewport vp, float x, float y) const {
+require_main_thread(); return kova_scene_hit_test(state_->scene, 0, 0, vp.w, vp.h, x, y, nullptr, nullptr, nullptr); }
+bool MacOsNativeHost::set_virtual_ax_subtree(NodeId id, std::span<const KovaVirtualAxItemC> items) { require_main_thread(); const bool ok = kova_scene_set_virtual_ax_subtree(state_->scene, id, items.data(), uint32_t(items.size())); if (ok && state_->views.contains(id)) state_->sync_virtual_ax(id, state_->views.at(id)); return ok; }
+std::string MacOsNativeHost::accessibility_tree_json() const { require_main_thread(); return scene_read_json([this](char* b, size_t c) { return kova_scene_accessibility_json(state_->scene, true, b, c); }); }
+std::string MacOsNativeHost::agent_snapshot() const { require_main_thread(); return scene_read_json([this](char* b, size_t c) { return kova_scene_agent_snapshot_json(state_->scene, b, c); }); }
 std::string MacOsNativeHost::agent_query(std::string_view req) const {
-    require_main_thread(); return scene_read_json([this, req](char* b, size_t c) { return kova_scene_agent_query_json(state_->scene, req.data(), req.size(), b, c); }); }
+require_main_thread(); return scene_read_json([this, req](char* b, size_t c) { return kova_scene_agent_query_json(state_->scene, req.data(), req.size(), b, c); }); }
 std::string MacOsNativeHost::agent_act(std::string_view req) { require_main_thread(); kova_scene_set_global_editing(state_->scene, is_human_editing());
-    return scene_read_json([this, req](char* b, size_t c) { return kova_scene_agent_act_json(state_->scene, req.data(), req.size(), b, c); }); }
-ui::ShapedText MacOsNativeHost::measure_text(std::string_view t, uint32_t tok, float sz, float w) { return apple_common::measure_text(t, tok, sz, w); }
-} // namespace kova::ui_host
+return scene_read_json([this, req](char* b, size_t c) { return kova_scene_agent_act_json(state_->scene, req.data(), req.size(), b, c); }); }
+ui::ShapedText MacOsNativeHost::measure_text(std::string_view t, uint32_t tok, float sz, float w) { return apple_common::measure_text(t, tok, sz, w); } }
