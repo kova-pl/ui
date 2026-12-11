@@ -1,6 +1,8 @@
 #include "canvas_replay.hpp"
+#if KOVA_UI_HAS_WEBP
 #include <webp/decode.h>
 #include <webp/encode.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -93,13 +95,21 @@ for (uint32_t y = 0; y < height; ++y) { for (uint32_t x = 0; x < width; ++x) { c
 RgbaPixel pixel; if (format == CAIRO_FORMAT_RGB24) { uint32_t rgb; std::memcpy(&rgb, at, sizeof(rgb));
 pixel = {static_cast<uint8_t>(rgb >> 16), static_cast<uint8_t>(rgb >> 8), static_cast<uint8_t>(rgb), 255}; } else { pixel = read_pixel(at);
 } const auto offset = (size_t{y} * width + x) * 4; result.rgba[offset] = pixel.r; result.rgba[offset + 1] = pixel.g;
-result.rgba[offset + 2] = pixel.b; result.rgba[offset + 3] = pixel.a; } } return result; } int width, height;
+result.rgba[offset + 2] = pixel.b; result.rgba[offset + 3] = pixel.a; } } return result; }
+#if KOVA_UI_HAS_WEBP
+int width, height;
 if (!WebPGetInfo(bytes.data(), bytes.size(), &width, &height) ||
 !valid_bitmap_size(static_cast<uint32_t>(width), static_cast<uint32_t>(height)))
 throw std::invalid_argument("invalid canvas WebP image"); CanvasBitmap result{static_cast<uint32_t>(width), static_cast<uint32_t>(height),
 std::vector<uint8_t>(size_t(width) * height * 4)};
 if (!WebPDecodeRGBAInto(bytes.data(), bytes.size(), result.rgba.data(), result.rgba.size(), width * 4))
-throw std::invalid_argument("could not decode canvas WebP image"); return result; } uint64_t new_request_id() {
+throw std::invalid_argument("could not decode canvas WebP image"); return result;
+#else
+if (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 && std::memcmp(bytes.data() + 8, "WEBP", 4) == 0)
+throw std::runtime_error("WebP support is disabled (KOVA_UI_ENABLE_WEBP=OFF)");
+throw std::invalid_argument("invalid canvas bitmap image (WebP disabled)");
+#endif
+} uint64_t new_request_id() {
 static std::atomic<uint64_t> next{1}; auto id = next.load(std::memory_order_relaxed); do { if (id == std::numeric_limits<uint64_t>::max())
 throw std::length_error("canvas export request IDs exhausted");
 } while (!next.compare_exchange_weak(id, id + 1, std::memory_order_relaxed)); return id; } }
@@ -122,6 +132,7 @@ std::vector<uint8_t> CanvasRaster::encode(CanvasImageFormat format) const { auto
 cairo_surface_flush(surface); if (format == CanvasImageFormat::PNG) { std::vector<uint8_t> bytes;
 check_status(cairo_surface_write_to_png_stream(surface, write_png, &bytes)); return bytes; }
 if (format != CanvasImageFormat::WebP) throw std::invalid_argument("unknown canvas export format");
+#if KOVA_UI_HAS_WEBP
 const auto width = image_->width, height = image_->height; if (width > WEBP_MAX_DIMENSION || height > WEBP_MAX_DIMENSION)
 throw std::length_error("canvas size exceeds WebP limits"); const auto stride = cairo_image_surface_get_stride(surface);
 const auto* data = cairo_image_surface_get_data(surface); std::vector<uint8_t> rgba(size_t(width) * height * 4);
@@ -129,7 +140,11 @@ for (int y = 0; y < height; ++y) { for (int x = 0; x < width; ++x) { const auto 
 const size_t at = (size_t(y) * width + x) * 4; rgba[at] = p.r; rgba[at + 1] = p.g; rgba[at + 2] = p.b; rgba[at + 3] = p.a; } }
 uint8_t* bytes = nullptr; const size_t length = WebPEncodeLosslessRGBA(rgba.data(), width, height, width * 4, &bytes);
 const std::unique_ptr<uint8_t, decltype(&WebPFree)> encoded(bytes, WebPFree); if (!length) throw std::runtime_error("WebP encoding failed");
-return {encoded.get(), encoded.get() + length}; } Canvas::Canvas(int width, int height) : width_(width), height_(height) {
+return {encoded.get(), encoded.get() + length};
+#else
+throw std::runtime_error("WebP support is disabled (KOVA_UI_ENABLE_WEBP=OFF)");
+#endif
+} Canvas::Canvas(int width, int height) : width_(width), height_(height) {
 validate_size(width, height); } void Canvas::resize(int width, int height) { validate_size(width, height);
 if (width == width_ && height == height_) return; width_ = width; height_ = height; raster_.reset(); } std::vector<Rect> Canvas::repaint() {
 auto slots = animations_.snapshot(); const auto revision = recorder_.revision();

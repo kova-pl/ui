@@ -19,8 +19,10 @@
 #ifdef DrawText
 #undef DrawText
 #endif
+#if KOVA_UI_HAS_WEBP
 #include <webp/decode.h>
 #include <webp/encode.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1954,6 +1956,7 @@ CanvasBitmap decode_bitmap(std::span<const uint8_t> bytes) {
     if (bytes.size() >= 24 && std::ranges::equal(bytes.first(8), png_magic)) {
         return wic_detail::decode_png(bytes);
     }
+#if KOVA_UI_HAS_WEBP
     int width = 0, height = 0;
     if (!WebPGetInfo(bytes.data(), bytes.size(), &width, &height) ||
         !valid_bitmap_size(static_cast<uint32_t>(width), static_cast<uint32_t>(height)))
@@ -1963,6 +1966,13 @@ CanvasBitmap decode_bitmap(std::span<const uint8_t> bytes) {
     if (!WebPDecodeRGBAInto(bytes.data(), bytes.size(), result.rgba.data(), result.rgba.size(), width * 4))
         throw std::invalid_argument("could not decode canvas WebP image");
     return result;
+#else
+    if (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
+        std::memcmp(bytes.data() + 8, "WEBP", 4) == 0) {
+        throw std::runtime_error("WebP support is disabled (KOVA_UI_ENABLE_WEBP=OFF)");
+    }
+    throw std::invalid_argument("invalid canvas bitmap image (WebP disabled)");
+#endif
 }
 
 } // namespace
@@ -2603,9 +2613,14 @@ std::vector<uint8_t> CanvasRaster::encode(CanvasImageFormat format) const {
         throw std::invalid_argument("unknown canvas export format");
     const uint32_t width = static_cast<uint32_t>(image_->width);
     const uint32_t height = static_cast<uint32_t>(image_->height);
+#if !KOVA_UI_HAS_WEBP
+    if (format == CanvasImageFormat::WebP)
+        throw std::runtime_error("WebP support is disabled (KOVA_UI_ENABLE_WEBP=OFF)");
+#else
     if (format == CanvasImageFormat::WebP &&
         (image_->width > WEBP_MAX_DIMENSION || image_->height > WEBP_MAX_DIMENSION))
         throw std::length_error("canvas size exceeds WebP limits");
+#endif
 
     std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
     {
@@ -2632,12 +2647,16 @@ std::vector<uint8_t> CanvasRaster::encode(CanvasImageFormat format) const {
     if (format == CanvasImageFormat::PNG) {
         return wic_detail::encode_rgba_png(rgba.data(), width, height);
     }
+#if KOVA_UI_HAS_WEBP
     uint8_t* bytes = nullptr;
     const size_t length = WebPEncodeLosslessRGBA(rgba.data(), image_->width, image_->height,
                                                  image_->width * 4, &bytes);
     const std::unique_ptr<uint8_t, decltype(&WebPFree)> encoded(bytes, WebPFree);
     if (!length) throw std::runtime_error("WebP encoding failed");
     return {encoded.get(), encoded.get() + length};
+#else
+    throw std::runtime_error("WebP support is disabled (KOVA_UI_ENABLE_WEBP=OFF)");
+#endif
 }
 
 Canvas::Canvas(int width, int height) : width_(width), height_(height) {

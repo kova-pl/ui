@@ -3,7 +3,9 @@
 
 #include "../src/ui/canvas_replay_probe.hpp"
 
+#if KOVA_UI_HAS_WEBP
 #include <webp/decode.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -196,10 +198,22 @@ void test_gradient_masks_and_bitmaps() {
     image.render(image_commands.frame());
 
     const auto png = decode_canvas_bitmap(image.encode(CanvasImageFormat::PNG));
-    const auto webp = decode_canvas_bitmap(image.encode(CanvasImageFormat::WebP));
     check(png.get().width == 2 && png.get().height == 4 && png.get().rgba[0] == 255,
           "asynchronous PNG decode lost dimensions or color");
+#if KOVA_UI_HAS_WEBP
+    const auto webp = decode_canvas_bitmap(image.encode(CanvasImageFormat::WebP));
     check(webp.get().rgba == png.get().rgba, "WebP decode differs from PNG");
+#else
+    try {
+        (void)image.encode(CanvasImageFormat::WebP);
+        check(false, "WebP encode must throw when KOVA_UI_ENABLE_WEBP=OFF");
+    } catch (const std::runtime_error&) {}
+    const uint8_t fake_webp[]{'R', 'I', 'F', 'F', 4, 0, 0, 0, 'W', 'E', 'B', 'P'};
+    try {
+        (void)decode_canvas_bitmap(fake_webp).get();
+        check(false, "WebP decode must throw when KOVA_UI_ENABLE_WEBP=OFF");
+    } catch (const std::runtime_error&) {}
+#endif
     const uint8_t invalid[]{1, 2, 3};
     try {
         (void)decode_canvas_bitmap(invalid).get();
@@ -565,13 +579,10 @@ void test_export() {
     check(png.id != 0 && png.id < webp.id && webp.id < fresh.id, "export IDs survive canvas replacement");
     check(fresh.result.get().id == fresh.id, "replacement request ID");
     const auto p = png.result.get();
-    const auto w = webp.result.get();
-    check(p.id == png.id && w.id == webp.id, "each export result must carry its own ID");
+    check(p.id == png.id, "PNG export result must carry its own ID");
     constexpr uint8_t signature[]{137, 80, 78, 71, 13, 10, 26, 10};
     check(p.bytes.size() > sizeof(signature) &&
           std::ranges::equal(signature, std::span(p.bytes).first(sizeof(signature))), "PNG signature");
-    check(w.bytes.size() >= 16 && std::memcmp(w.bytes.data(), "RIFF", 4) == 0 &&
-          std::memcmp(w.bytes.data() + 8, "WEBPVP8L", 8) == 0, "lossless WebP RIFF signature");
 
     const auto decoded_png = decode_canvas_bitmap(p.bytes).get();
     check(decoded_png.width == 12 && decoded_png.height == 8, "decode exported PNG with alpha");
@@ -583,6 +594,11 @@ void test_export() {
     check(decoded_rgba(0, 0) == RgbaPixel{} && decoded_rgba(11, 7) == RgbaPixel{0, 255, 255, 128},
           "decoded PNG RGBA pixels");
 
+#if KOVA_UI_HAS_WEBP
+    const auto w = webp.result.get();
+    check(w.id == webp.id, "WebP export result must carry its own ID");
+    check(w.bytes.size() >= 16 && std::memcmp(w.bytes.data(), "RIFF", 4) == 0 &&
+          std::memcmp(w.bytes.data() + 8, "WEBPVP8L", 8) == 0, "lossless WebP RIFF signature");
     int width = 0, height = 0;
     const std::unique_ptr<uint8_t, decltype(&WebPFree)> decoded_webp(
         WebPDecodeRGBA(w.bytes.data(), w.bytes.size(), &width, &height), WebPFree);
@@ -591,6 +607,12 @@ void test_export() {
     check(std::ranges::equal(std::array<uint8_t, 4>{0, 0, 255, 128}, std::span(corner, 4)) &&
           std::ranges::equal(std::array<uint8_t, 4>{}, std::span(decoded_webp.get(), 4)),
           "decoded WebP snapshots the later slot value");
+#else
+    try {
+        (void)webp.result.get();
+        check(false, "async WebP export must fail when KOVA_UI_ENABLE_WEBP=OFF");
+    } catch (const std::runtime_error&) {}
+#endif
 }
 
 void test_analytical_damage_and_bitmap_fastpath() {

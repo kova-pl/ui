@@ -28,7 +28,9 @@
 #include <cairo.h>
 #include <hb.h>
 #include <pango/pangocairo.h>
+#if KOVA_UI_HAS_WEBP
 #include <webp/encode.h>
+#endif
 #endif
 #include <algorithm>
 #include <cmath>
@@ -1338,19 +1340,27 @@ out_probe->rect_bytes = static_cast<uint32_t>(sizeof(kova_ui_rect_c_t));
 out_probe->rgba_bytes = static_cast<uint32_t>(sizeof(kova_ui_rgba_c_t));
 if (out_probe->ptr_bytes != 8 || out_probe->rect_bytes != 16 || out_probe->rgba_bytes != 4) { return KOVA_PKG_ERR_LAYOUT_MISMATCH; }
 #if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
-out_probe->harfbuzz_linked = 1u; out_probe->pangocairo_linked = 1u; out_probe->webp_linked = 1u; out_probe->platform_text_linked = 1u;
+out_probe->harfbuzz_linked = 1u; out_probe->pangocairo_linked = 1u; out_probe->webp_linked = KOVA_UI_HAS_WEBP ? 1u : 0u; out_probe->platform_text_linked = 1u;
 copy_cstr(out_probe->harfbuzz_version, sizeof(out_probe->harfbuzz_version), "DirectWrite");
 copy_cstr(out_probe->pango_version, sizeof(out_probe->pango_version), "DirectWrite");
 copy_cstr(out_probe->cairo_version, sizeof(out_probe->cairo_version), "Direct2D-1.1"); return KOVA_PKG_OK;
 #else
 const char* hb_ver = hb_version_string(); const char* pango_ver = pango_version_string(); const char* cairo_ver = cairo_version_string();
-const int webp_ver = WebPGetEncoderVersion(); out_probe->harfbuzz_linked = (hb_ver && hb_ver[0] != '\0') ? 1u : 0u;
-out_probe->pangocairo_linked = (pango_ver && cairo_ver) ? 1u : 0u; out_probe->webp_linked = (webp_ver > 0) ? 1u : 0u;
+out_probe->harfbuzz_linked = (hb_ver && hb_ver[0] != '\0') ? 1u : 0u;
+out_probe->pangocairo_linked = (pango_ver && cairo_ver) ? 1u : 0u;
+#if KOVA_UI_HAS_WEBP
+const int webp_ver = WebPGetEncoderVersion();
+out_probe->webp_linked = (webp_ver > 0) ? 1u : 0u;
+const bool webp_ok = (out_probe->webp_linked != 0u);
+#else
+out_probe->webp_linked = 0u;
+const bool webp_ok = true;
+#endif
 out_probe->platform_text_linked = out_probe->pangocairo_linked;
 copy_cstr(out_probe->harfbuzz_version, sizeof(out_probe->harfbuzz_version), hb_ver);
 copy_cstr(out_probe->pango_version, sizeof(out_probe->pango_version), pango_ver);
 copy_cstr(out_probe->cairo_version, sizeof(out_probe->cairo_version), cairo_ver);
-return (out_probe->harfbuzz_linked && out_probe->pangocairo_linked && out_probe->webp_linked)
+return (out_probe->harfbuzz_linked && out_probe->pangocairo_linked && webp_ok)
 ? KOVA_PKG_OK
 : KOVA_PKG_ERR_MISSING_ARTIFACT;
 #endif

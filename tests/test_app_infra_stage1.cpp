@@ -24,8 +24,13 @@ void test_native_pkg_matrix_and_runtime_probe() {
     check(kova_native_pkg_probe_runtime(&probe) == KOVA_PKG_OK, "runtime C ABI symbol probe must pass");
     check(probe.abi_version == KOVA_APP_INFRA_ABI_VERSION, "ABI version matches");
     check(probe.ptr_bytes == 8 && probe.rect_bytes == 16 && probe.rgba_bytes == 4, "ABI struct layout sizes");
+#if KOVA_UI_HAS_WEBP
     check(probe.harfbuzz_linked == 1 && probe.pangocairo_linked == 1 && probe.webp_linked == 1,
           "HarfBuzz, PangoCairo, and WebP precompiled C ABIs linked");
+#else
+    check(probe.harfbuzz_linked == 1 && probe.pangocairo_linked == 1 && probe.webp_linked == 0,
+          "HarfBuzz and PangoCairo linked; WebP disabled (KOVA_UI_ENABLE_WEBP=OFF)");
+#endif
     check(std::strlen(probe.harfbuzz_version) > 0 && std::strlen(probe.pango_version) > 0,
           "non-empty HarfBuzz & Pango version strings");
 
