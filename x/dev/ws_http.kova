@@ -1,0 +1,1546 @@
+//! Pure-Kova HTTP/1.1, RFC 6455 WebSocket wire framing, raw binary socket buffers,
+//! SHA-1 / SHA-256 / Base64 helpers, and arena-backed JSON parser/formatter for `kova_dev` (KOV-1454).
+
+package x.dev.ws_http
+
+import std.collections.{HashMap, Vec}
+import std.crypto.{sha256_hex}
+import std.internal.rt.{byte_slice_raw}
+import std.math.{abs_f64, ceil, floor, round}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{
+    kova_pal_calloc, kova_pal_free, kova_pal_net_close, kova_pal_net_recv_nb,
+    kova_pal_net_send_nb, ptr_to_string_len, sb_byte, sb_finish, sb_i64, sb_new, sb_str,
+}
+
+pub const POLL_IN: u16 = 0x0001
+pub const POLL_OUT: u16 = 0x0004
+pub const POLL_ERR: u16 = 0x0008
+pub const POLL_HUP: u16 = 0x0010
+pub const POLL_NVAL: u16 = 0x0020
+
+// ============================================================================
+// Basic String, Path & Numeric Formatting / Parsing Utilities
+// ============================================================================
+
+pub fn i64_to_str(v: i64) -> String {
+    let b = sb_new()
+    sb_i64(b, v)
+    return sb_finish(b)
+}
+
+pub fn u64_to_str(v: u64) -> String {
+    if v <= 9223372036854775807 {
+        return i64_to_str(v as i64)
+    }
+    let hi = v / 10
+    let lo = v % 10
+    return u64_to_str(hi) + i64_to_str(lo as i64)
+}
+
+pub fn u32_to_str(v: u32) -> String {
+    return i64_to_str(v as i64)
+}
+
+pub fn hex_nibble_char(nib: u32) -> u8 {
+    let v = nib & 0xF
+    if v < 10 {
+        return (48 + v) as u8
+    }
+    return (87 + v) as u8
+}
+
+pub fn u32_to_hex8(v: u32) -> String {
+    let b = sb_new()
+    let mut shift: i32 = 28
+    while shift >= 0 {
+        let nib = (v >> (shift as u32)) & 0xF
+        sb_byte(b, hex_nibble_char(nib))
+        shift = shift - 4
+    }
+    return sb_finish(b)
+}
+
+pub fn hex_nibble_val(c: i64) -> i32 {
+    if c >= 48 && c <= 57 { return (c - 48) as i32 }
+    if c >= 97 && c <= 102 { return (10 + c - 97) as i32 }
+    if c >= 65 && c <= 70 { return (10 + c - 65) as i32 }
+    return -1
+}
+
+pub fn to_lower_ascii(s: String) -> String {
+    let n = byte_len(s)
+    let b = sb_new()
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(s, i)
+        if ch >= 65 && ch <= 90 {
+            sb_byte(b, (ch + 32) as u8)
+        } else {
+            sb_byte(b, ch as u8)
+        }
+        i = i + 1
+    }
+    return sb_finish(b)
+}
+
+pub fn trim_ascii_str(s: String) -> String {
+    let n = byte_len(s)
+    let mut b: i64 = 0
+    while b < n {
+        let c = byte_at(s, b)
+        if c == 32 || c == 9 || c == 13 || c == 10 {
+            b = b + 1
+        } else {
+            break
+        }
+    }
+    let mut e: i64 = n
+    while e > b {
+        let c = byte_at(s, e - 1)
+        if c == 32 || c == 9 || c == 13 || c == 10 {
+            e = e - 1
+        } else {
+            break
+        }
+    }
+    if e <= b { return "" }
+    return byte_slice_raw(s, b, e)
+}
+
+pub fn str_starts_with(s: String, prefix: String) -> bool {
+    let sl = byte_len(s)
+    let pl = byte_len(prefix)
+    if pl > sl { return false }
+    if pl == 0 { return true }
+    let mut i: i64 = 0
+    while i < pl {
+        if byte_at(s, i) != byte_at(prefix, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn str_ends_with(s: String, suffix: String) -> bool {
+    let sl = byte_len(s)
+    let fl = byte_len(suffix)
+    if fl > sl { return false }
+    if fl == 0 { return true }
+    let off = sl - fl
+    let mut i: i64 = 0
+    while i < fl {
+        if byte_at(s, off + i) != byte_at(suffix, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn str_find(hay: String, needle: String, start: i64) -> i64 {
+    let hl = byte_len(hay)
+    let nl = byte_len(needle)
+    let mut pos = if start < 0 { 0 } else { start }
+    if nl == 0 {
+        return if pos <= hl { pos } else { -1 }
+    }
+    if nl > hl { return -1 }
+    let limit = hl - nl
+    let first = byte_at(needle, 0)
+    while pos <= limit {
+        if byte_at(hay, pos) == first {
+            let mut ok = true
+            let mut j: i64 = 1
+            while j < nl {
+                if byte_at(hay, pos + j) != byte_at(needle, j) {
+                    ok = false
+                    break
+                }
+                j = j + 1
+            }
+            if ok { return pos }
+        }
+        pos = pos + 1
+    }
+    return -1
+}
+
+pub fn str_contains(hay: String, needle: String) -> bool {
+    return str_find(hay, needle, 0) >= 0
+}
+
+pub fn str_rfind_byte(hay: String, target: u8) -> i64 {
+    let mut i = byte_len(hay) - 1
+    let tb = target as i64
+    while i >= 0 {
+        if byte_at(hay, i) == tb { return i }
+        i = i - 1
+    }
+    return -1
+}
+
+pub fn split_lines_keep_empty(s: String) -> Vec[String] {
+    let out = Vec[String].new()
+    let n = byte_len(s)
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(s, i) == 10 {
+            let mut end = i
+            if end > start && byte_at(s, end - 1) == 13 {
+                end = end - 1
+            }
+            out.push(if end > start { byte_slice_raw(s, start, end) } else { "" })
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let mut tail_end = n
+    if tail_end > start && byte_at(s, tail_end - 1) == 13 {
+        tail_end = tail_end - 1
+    }
+    out.push(if tail_end > start { byte_slice_raw(s, start, tail_end) } else { "" })
+    return out
+}
+
+pub fn normalize_lex_path(p: String) -> String {
+    let n = byte_len(p)
+    if n == 0 { return "" }
+    let is_abs = byte_at(p, 0) == 47
+    let segs = Vec[String].new()
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i <= n {
+        let at_sep = if i == n { true } else { byte_at(p, i) == 47 }
+        if at_sep {
+            if i > start {
+                let seg = byte_slice_raw(p, start, i)
+                if seg == "." {
+                    // skip
+                } else if seg == ".." {
+                    if segs.len() > 0 && (segs.last() ?? "") != ".." {
+                        let _ = segs.pop()
+                    } else if !is_abs {
+                        segs.push("..")
+                    }
+                } else {
+                    segs.push(seg)
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if segs.len() == 0 {
+        return if is_abs { "/" } else { "." }
+    }
+    let b = sb_new()
+    if is_abs { sb_byte(b, 47) }
+    let mut k: i64 = 0
+    while k < segs.len() {
+        if k > 0 { sb_byte(b, 47) }
+        sb_str(b, segs.index_get(k))
+        k = k + 1
+    }
+    return sb_finish(b)
+}
+
+pub fn norm_join_path(base: String, rel: String) -> String {
+    if byte_len(rel) == 0 { return normalize_lex_path(base) }
+    if byte_at(rel, 0) == 47 { return normalize_lex_path(rel) }
+    if byte_len(base) == 0 { return normalize_lex_path(rel) }
+    if str_ends_with(base, "/") {
+        return normalize_lex_path(base + rel)
+    }
+    return normalize_lex_path(base + "/" + rel)
+}
+
+pub fn parent_dir_of(path: String) -> String {
+    let norm = normalize_lex_path(path)
+    let slash = str_rfind_byte(norm, 47)
+    if slash < 0 { return "" }
+    if slash == 0 { return "/" }
+    return byte_slice_raw(norm, 0, slash)
+}
+
+pub fn is_path_within_dir(candidate: String, root: String) -> bool {
+    if byte_len(candidate) == 0 || byte_len(root) == 0 { return false }
+    let nc = normalize_lex_path(candidate)
+    let mut nr = normalize_lex_path(root)
+    if byte_len(nr) > 1 && str_ends_with(nr, "/") {
+        nr = byte_slice_raw(nr, 0, byte_len(nr) - 1)
+    }
+    if nc == nr { return true }
+    if nr == "/" { return str_starts_with(nc, "/") }
+    return str_starts_with(nc, nr + "/")
+}
+
+pub fn parse_i64_str(s: String) -> Option[i64] {
+    let t = trim_ascii_str(s)
+    let n = byte_len(t)
+    if n == 0 { return None }
+    let mut i: i64 = 0
+    let mut neg = false
+    let c0 = byte_at(t, 0)
+    if c0 == 45 {
+        neg = true
+        i = 1
+    } else if c0 == 43 {
+        i = 1
+    }
+    if i >= n { return None }
+    let mut acc: u64 = 0
+    while i < n {
+        let c = byte_at(t, i)
+        if c < 48 || c > 57 { return None }
+        acc = acc.wrapping_mul(10).wrapping_add((c - 48) as u64)
+        i = i + 1
+    }
+    if neg {
+        if acc == 9223372036854775808 {
+            return Some(-9223372036854775807 - 1)
+        }
+        return Some(-(acc as i64))
+    }
+    return Some(acc as i64)
+}
+
+pub fn parse_f64_str(s: String) -> Option[f64] {
+    let t = trim_ascii_str(s)
+    let n = byte_len(t)
+    if n == 0 { return None }
+    let mut i: i64 = 0
+    let mut sign = 1.0
+    let c0 = byte_at(t, 0)
+    if c0 == 45 {
+        sign = -1.0
+        i = 1
+    } else if c0 == 43 {
+        i = 1
+    }
+    if i >= n { return None }
+    let mut val = 0.0
+    let mut saw_digit = false
+    while i < n {
+        let c = byte_at(t, i)
+        if c >= 48 && c <= 57 {
+            val = val * 10.0 + ((c - 48) as f64)
+            saw_digit = true
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if i < n && byte_at(t, i) == 46 {
+        i = i + 1
+        let mut place = 0.1
+        while i < n {
+            let c = byte_at(t, i)
+            if c >= 48 && c <= 57 {
+                val = val + ((c - 48) as f64) * place
+                place = place * 0.1
+                saw_digit = true
+                i = i + 1
+            } else {
+                break
+            }
+        }
+    }
+    if !saw_digit { return None }
+    if i < n && (byte_at(t, i) == 101 || byte_at(t, i) == 69) {
+        i = i + 1
+        let mut exp_neg = false
+        if i < n && (byte_at(t, i) == 45 || byte_at(t, i) == 43) {
+            exp_neg = byte_at(t, i) == 45
+            i = i + 1
+        }
+        if i >= n { return None }
+        let mut exp_val: i64 = 0
+        let mut saw_exp = false
+        while i < n {
+            let c = byte_at(t, i)
+            if c < 48 || c > 57 { return None }
+            exp_val = exp_val * 10 + (c - 48)
+            saw_exp = true
+            i = i + 1
+        }
+        if !saw_exp { return None }
+        let mut e: i64 = 0
+        while e < exp_val && e < 308 {
+            val = if exp_neg { val * 0.1 } else { val * 10.0 }
+            e = e + 1
+        }
+    }
+    if i != n { return None }
+    return Some(val * sign)
+}
+
+pub fn fmt_f64_fixed(v: f64, decimals: i32) -> String {
+    if v != v { return "0" }
+    let mut scale: i64 = 1
+    let mut d: i32 = 0
+    while d < decimals {
+        scale = scale * 10
+        d = d + 1
+    }
+    let neg = v < 0.0
+    let av = abs_f64(v)
+    let scaled = (unsafe { round(av * (scale as f64)) }) as i64
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let b = sb_new()
+    if neg && scaled > 0 { sb_byte(b, 45) }
+    sb_i64(b, whole)
+    if decimals > 0 {
+        sb_byte(b, 46)
+        let frac_s = i64_to_str(frac)
+        let pad = (decimals as i64) - byte_len(frac_s)
+        let mut p: i64 = 0
+        while p < pad {
+            sb_byte(b, 48)
+            p = p + 1
+        }
+        sb_str(b, frac_s)
+    }
+    return sb_finish(b)
+}
+
+pub fn fmt_num(v: f64) -> String {
+    if v != v { return "0" }
+    let r = unsafe { round(v) }
+    if abs_f64(v - r) < 0.000001 {
+        return i64_to_str(r as i64)
+    }
+    return fmt_f64_fixed(v, 4)
+}
+
+// ============================================================================
+// JSON Escaping & Self-Contained Arena JSON Parser (`JDoc`)
+// ============================================================================
+
+pub fn append_json_escaped(b: i64, text: String) -> void {
+    sb_byte(b, 34)
+    let n = byte_len(text)
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(text, i) as u32
+        if ch == 34 {
+            sb_str(b, "\\\"")
+        } else if ch == 92 {
+            sb_str(b, "\\\\")
+        } else if ch == 8 {
+            sb_str(b, "\\b")
+        } else if ch == 12 {
+            sb_str(b, "\\f")
+        } else if ch == 10 {
+            sb_str(b, "\\n")
+        } else if ch == 13 {
+            sb_str(b, "\\r")
+        } else if ch == 9 {
+            sb_str(b, "\\t")
+        } else if ch < 32 {
+            sb_str(b, "\\u00")
+            sb_byte(b, hex_nibble_char((ch >> 4) & 0xF))
+            sb_byte(b, hex_nibble_char(ch & 0xF))
+        } else {
+            sb_byte(b, ch as u8)
+        }
+        i = i + 1
+    }
+    sb_byte(b, 34)
+}
+
+pub fn json_quote(text: String) -> String {
+    let b = sb_new()
+    append_json_escaped(b, text)
+    return sb_finish(b)
+}
+
+pub const J_NULL: i32 = 0
+pub const J_BOOL: i32 = 1
+pub const J_NUM: i32 = 2
+pub const J_STR: i32 = 3
+pub const J_ARR: i32 = 4
+pub const J_OBJ: i32 = 5
+
+pub struct JNode {
+    pub kind: i32,
+    pub bool_val: bool,
+    pub text_val: String,
+    pub keys: Vec[String],
+    pub children: Vec[i64],
+}
+
+pub struct JDoc {
+    pub nodes: Vec[JNode],
+    pub root: i64,
+}
+
+struct JParseCursor {
+    pos: i64,
+    err: String,
+    node_idx: i64,
+}
+
+fn make_jnode(kind: i32, bval: bool, tval: String) -> JNode {
+    return JNode {
+        kind: kind,
+        bool_val: bval,
+        text_val: tval,
+        keys: Vec[String].new(),
+        children: Vec[i64].new(),
+    }
+}
+
+fn jskip_ws(src: String, pos_in: i64) -> i64 {
+    let n = byte_len(src)
+    let mut p = pos_in
+    while p < n {
+        let c = byte_at(src, p)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            p = p + 1
+        } else {
+            break
+        }
+    }
+    return p
+}
+
+struct JStrRes {
+    ok: bool,
+    next_pos: i64,
+    val: String,
+    err: String,
+}
+
+fn jparse_string_lit(src: String, start: i64) -> JStrRes {
+    let n = byte_len(src)
+    if start >= n || byte_at(src, start) != 34 {
+        return JStrRes { ok: false, next_pos: start, val: "", err: "expected '\"'" }
+    }
+    let b = sb_new()
+    let mut p = start + 1
+    while p < n {
+        let c = byte_at(src, p)
+        if c == 34 {
+            return JStrRes { ok: true, next_pos: p + 1, val: sb_finish(b), err: "" }
+        }
+        if c < 32 {
+            let _ = sb_finish(b)
+            return JStrRes { ok: false, next_pos: p, val: "", err: "control char in JSON string" }
+        }
+        if c == 92 {
+            p = p + 1
+            if p >= n {
+                let _ = sb_finish(b)
+                return JStrRes { ok: false, next_pos: p, val: "", err: "unterminated JSON escape" }
+            }
+            let esc = byte_at(src, p)
+            if esc == 34 { sb_byte(b, 34) }
+            else if esc == 92 { sb_byte(b, 92) }
+            else if esc == 47 { sb_byte(b, 47) }
+            else if esc == 98 { sb_byte(b, 8) }
+            else if esc == 102 { sb_byte(b, 12) }
+            else if esc == 110 { sb_byte(b, 10) }
+            else if esc == 114 { sb_byte(b, 13) }
+            else if esc == 116 { sb_byte(b, 9) }
+            else if esc == 117 {
+                if p + 4 >= n {
+                    let _ = sb_finish(b)
+                    return JStrRes { ok: false, next_pos: p, val: "", err: "short \\u escape" }
+                }
+                let h0 = hex_nibble_val(byte_at(src, p + 1))
+                let h1 = hex_nibble_val(byte_at(src, p + 2))
+                let h2 = hex_nibble_val(byte_at(src, p + 3))
+                let h3 = hex_nibble_val(byte_at(src, p + 4))
+                if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
+                    let _ = sb_finish(b)
+                    return JStrRes { ok: false, next_pos: p, val: "", err: "invalid \\u hex" }
+                }
+                let cp = ((h0 << 12) | (h1 << 8) | (h2 << 4) | h3) as u32
+                if cp < 0x80 {
+                    sb_byte(b, cp as u8)
+                } else if cp < 0x800 {
+                    sb_byte(b, (0xC0 | (cp >> 6)) as u8)
+                    sb_byte(b, (0x80 | (cp & 0x3F)) as u8)
+                } else {
+                    sb_byte(b, (0xE0 | (cp >> 12)) as u8)
+                    sb_byte(b, (0x80 | ((cp >> 6) & 0x3F)) as u8)
+                    sb_byte(b, (0x80 | (cp & 0x3F)) as u8)
+                }
+                p = p + 4
+            } else {
+                let _ = sb_finish(b)
+                return JStrRes { ok: false, next_pos: p, val: "", err: "invalid JSON escape" }
+            }
+            p = p + 1
+        } else {
+            sb_byte(b, c as u8)
+            p = p + 1
+        }
+    }
+    let _ = sb_finish(b)
+    return JStrRes { ok: false, next_pos: p, val: "", err: "unterminated JSON string" }
+}
+
+fn jparse_any(src: String, pos_in: i64, nodes: Vec[JNode], depth: i32) -> JParseCursor {
+    if depth > 64 {
+        return JParseCursor { pos: pos_in, err: "max JSON depth exceeded", node_idx: -1 }
+    }
+    let n = byte_len(src)
+    let p = jskip_ws(src, pos_in)
+    if p >= n {
+        return JParseCursor { pos: p, err: "unexpected EOF", node_idx: -1 }
+    }
+    let c = byte_at(src, p)
+    if c == 34 {
+        let sr = jparse_string_lit(src, p)
+        if !sr.ok {
+            return JParseCursor { pos: sr.next_pos, err: sr.err, node_idx: -1 }
+        }
+        let idx = nodes.len()
+        nodes.push(make_jnode(J_STR, false, sr.val))
+        return JParseCursor { pos: sr.next_pos, err: "", node_idx: idx }
+    }
+    if c == 116 {
+        if p + 4 <= n && byte_slice_raw(src, p, p + 4) == "true" {
+            let idx = nodes.len()
+            nodes.push(make_jnode(J_BOOL, true, "true"))
+            return JParseCursor { pos: p + 4, err: "", node_idx: idx }
+        }
+        return JParseCursor { pos: p, err: "invalid literal", node_idx: -1 }
+    }
+    if c == 102 {
+        if p + 5 <= n && byte_slice_raw(src, p, p + 5) == "false" {
+            let idx = nodes.len()
+            nodes.push(make_jnode(J_BOOL, false, "false"))
+            return JParseCursor { pos: p + 5, err: "", node_idx: idx }
+        }
+        return JParseCursor { pos: p, err: "invalid literal", node_idx: -1 }
+    }
+    if c == 110 {
+        if p + 4 <= n && byte_slice_raw(src, p, p + 4) == "null" {
+            let idx = nodes.len()
+            nodes.push(make_jnode(J_NULL, false, "null"))
+            return JParseCursor { pos: p + 4, err: "", node_idx: idx }
+        }
+        return JParseCursor { pos: p, err: "invalid literal", node_idx: -1 }
+    }
+    if c == 45 || (c >= 48 && c <= 57) {
+        let mut q = p
+        if byte_at(src, q) == 45 { q = q + 1 }
+        if q >= n || byte_at(src, q) < 48 || byte_at(src, q) > 57 {
+            return JParseCursor { pos: q, err: "invalid number", node_idx: -1 }
+        }
+        while q < n && byte_at(src, q) >= 48 && byte_at(src, q) <= 57 { q = q + 1 }
+        if q < n && byte_at(src, q) == 46 {
+            q = q + 1
+            if q >= n || byte_at(src, q) < 48 || byte_at(src, q) > 57 {
+                return JParseCursor { pos: q, err: "invalid fraction", node_idx: -1 }
+            }
+            while q < n && byte_at(src, q) >= 48 && byte_at(src, q) <= 57 { q = q + 1 }
+        }
+        if q < n && (byte_at(src, q) == 101 || byte_at(src, q) == 69) {
+            q = q + 1
+            if q < n && (byte_at(src, q) == 43 || byte_at(src, q) == 45) { q = q + 1 }
+            if q >= n || byte_at(src, q) < 48 || byte_at(src, q) > 57 {
+                return JParseCursor { pos: q, err: "invalid exponent", node_idx: -1 }
+            }
+            while q < n && byte_at(src, q) >= 48 && byte_at(src, q) <= 57 { q = q + 1 }
+        }
+        let raw_num = byte_slice_raw(src, p, q)
+        let idx = nodes.len()
+        nodes.push(make_jnode(J_NUM, false, raw_num))
+        return JParseCursor { pos: q, err: "", node_idx: idx }
+    }
+    if c == 91 {
+        let arr_idx = nodes.len()
+        let arr_node = make_jnode(J_ARR, false, "")
+        nodes.push(arr_node)
+        let mut q = jskip_ws(src, p + 1)
+        if q < n && byte_at(src, q) == 93 {
+            return JParseCursor { pos: q + 1, err: "", node_idx: arr_idx }
+        }
+        while true {
+            let elem = jparse_any(src, q, nodes, depth + 1)
+            if elem.node_idx < 0 { return elem }
+            let cur_arr = nodes.index_get(arr_idx)
+            cur_arr.children.push(elem.node_idx)
+            q = jskip_ws(src, elem.pos)
+            if q >= n {
+                return JParseCursor { pos: q, err: "unterminated array", node_idx: -1 }
+            }
+            let sep = byte_at(src, q)
+            if sep == 93 {
+                return JParseCursor { pos: q + 1, err: "", node_idx: arr_idx }
+            }
+            if sep != 44 {
+                return JParseCursor { pos: q, err: "expected ',' or ']'", node_idx: -1 }
+            }
+            q = q + 1
+        }
+    }
+    if c == 123 {
+        let obj_idx = nodes.len()
+        let obj_node = make_jnode(J_OBJ, false, "")
+        nodes.push(obj_node)
+        let mut q = jskip_ws(src, p + 1)
+        if q < n && byte_at(src, q) == 125 {
+            return JParseCursor { pos: q + 1, err: "", node_idx: obj_idx }
+        }
+        while true {
+            q = jskip_ws(src, q)
+            let kr = jparse_string_lit(src, q)
+            if !kr.ok {
+                return JParseCursor { pos: kr.next_pos, err: kr.err, node_idx: -1 }
+            }
+            q = jskip_ws(src, kr.next_pos)
+            if q >= n || byte_at(src, q) != 58 {
+                return JParseCursor { pos: q, err: "expected ':'", node_idx: -1 }
+            }
+            let vr = jparse_any(src, q + 1, nodes, depth + 1)
+            if vr.node_idx < 0 { return vr }
+            let cur_obj = nodes.index_get(obj_idx)
+            let mut replaced = false
+            let mut ki: i64 = 0
+            while ki < cur_obj.keys.len() {
+                if cur_obj.keys.index_get(ki) == kr.val {
+                    let _ = cur_obj.children.set(ki, vr.node_idx)
+                    replaced = true
+                    break
+                }
+                ki = ki + 1
+            }
+            if !replaced {
+                cur_obj.keys.push(kr.val)
+                cur_obj.children.push(vr.node_idx)
+            }
+            q = jskip_ws(src, vr.pos)
+            if q >= n {
+                return JParseCursor { pos: q, err: "unterminated object", node_idx: -1 }
+            }
+            let sep = byte_at(src, q)
+            if sep == 125 {
+                return JParseCursor { pos: q + 1, err: "", node_idx: obj_idx }
+            }
+            if sep != 44 {
+                return JParseCursor { pos: q, err: "expected ',' or '}'", node_idx: -1 }
+            }
+            q = q + 1
+        }
+    }
+    return JParseCursor { pos: p, err: "unexpected character in JSON", node_idx: -1 }
+}
+
+pub fn jdoc_empty() -> JDoc {
+    return JDoc { nodes: Vec[JNode].new(), root: -1 }
+}
+
+pub fn jdoc_parse(raw: String) -> Result[JDoc, String] {
+    let nodes = Vec[JNode].new()
+    let res = jparse_any(raw, 0, nodes, 0)
+    if res.node_idx < 0 {
+        return Err(res.err)
+    }
+    let tail = jskip_ws(raw, res.pos)
+    if tail != byte_len(raw) {
+        return Err("trailing characters after JSON root")
+    }
+    return Ok(JDoc { nodes: nodes, root: res.node_idx })
+}
+
+impl JDoc {
+    pub fn valid(self, idx: i64) -> bool {
+        return idx >= 0 && idx < self.nodes.len()
+    }
+
+    pub fn kind(self, idx: i64) -> i32 {
+        if !self.valid(idx) { return -1 }
+        return self.nodes.index_get(idx).kind
+    }
+
+    pub fn is_obj(self, idx: i64) -> bool { return self.kind(idx) == J_OBJ }
+    pub fn is_arr(self, idx: i64) -> bool { return self.kind(idx) == J_ARR }
+    pub fn is_str(self, idx: i64) -> bool { return self.kind(idx) == J_STR }
+    pub fn is_num(self, idx: i64) -> bool { return self.kind(idx) == J_NUM }
+    pub fn is_bool(self, idx: i64) -> bool { return self.kind(idx) == J_BOOL }
+
+    pub fn at(self, obj_idx: i64, key: String) -> i64 {
+        if !self.is_obj(obj_idx) { return -1 }
+        let n = self.nodes.index_get(obj_idx)
+        let mut i: i64 = 0
+        while i < n.keys.len() {
+            if n.keys.index_get(i) == key {
+                return n.children.index_get(i)
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    pub fn str_or(self, idx: i64, fallback: String) -> String {
+        if !self.is_str(idx) { return fallback }
+        return self.nodes.index_get(idx).text_val
+    }
+
+    pub fn str_val(self, idx: i64) -> String {
+        return self.str_or(idx, "")
+    }
+
+    pub fn raw_num(self, idx: i64) -> String {
+        if !self.is_num(idx) { return "" }
+        return self.nodes.index_get(idx).text_val
+    }
+
+    pub fn bool_or(self, idx: i64, fallback: bool) -> bool {
+        if !self.is_bool(idx) { return fallback }
+        return self.nodes.index_get(idx).bool_val
+    }
+
+    pub fn flag(self, idx: i64) -> bool {
+        return self.bool_or(idx, false)
+    }
+
+    pub fn i64_opt(self, idx: i64) -> Option[i64] {
+        if !self.is_num(idx) { return None }
+        return parse_i64_str(self.nodes.index_get(idx).text_val)
+    }
+
+    pub fn i64_or(self, idx: i64, fallback: i64) -> i64 {
+        return self.i64_opt(idx) ?? fallback
+    }
+
+    pub fn f64_opt(self, idx: i64) -> Option[f64] {
+        if !self.is_num(idx) { return None }
+        return parse_f64_str(self.nodes.index_get(idx).text_val)
+    }
+
+    pub fn f64_or(self, idx: i64, fallback: f64) -> f64 {
+        return self.f64_opt(idx) ?? fallback
+    }
+
+    pub fn items(self, idx: i64) -> Vec[i64] {
+        if !self.is_arr(idx) { return Vec[i64].new() }
+        return self.nodes.index_get(idx).children
+    }
+}
+
+// ============================================================================
+// Raw Binary Buffer (`RawBuf`), SHA-256 over Pointers, SHA-1, & Base64
+// ============================================================================
+
+pub struct RawBuf {
+    pub ptr: usize,
+    pub len: usize,
+    pub cap: usize,
+}
+
+pub fn rawbuf_new(initial_cap: usize) -> RawBuf {
+    let cap = if initial_cap > 0 { initial_cap } else { 256 }
+    let p = unsafe { kova_pal_calloc(cap, 1) }
+    return RawBuf { ptr: p, len: 0, cap: if p == 0 { 0 } else { cap } }
+}
+
+pub fn rawbuf_free(buf: RawBuf) -> void {
+    if buf.ptr != 0 {
+        unsafe { kova_pal_free(buf.ptr) }
+    }
+}
+
+pub fn rawbuf_u8_at(buf: RawBuf, idx: usize) -> u8 {
+    if buf.ptr == 0 || idx >= buf.len { return 0 }
+    return unsafe { ptr_load[u8]((buf.ptr.wrapping_add(idx)) as i64, 0) }
+}
+
+pub fn rawbuf_reserve(buf: RawBuf, add_len: usize) -> RawBuf {
+    let need = buf.len.wrapping_add(add_len)
+    if need <= buf.cap && buf.ptr != 0 {
+        return buf
+    }
+    let mut ncap = if buf.cap > 0 { buf.cap } else { 256 }
+    while ncap < need {
+        ncap = ncap.wrapping_mul(2)
+    }
+    let np = unsafe { kova_pal_calloc(ncap, 1) }
+    if np == 0 { return buf }
+    let mut i: usize = 0
+    while i < buf.len {
+        let b = unsafe { ptr_load[u8]((buf.ptr.wrapping_add(i)) as i64, 0) }
+        unsafe { ptr_store[u8]((np.wrapping_add(i)) as i64, 0, b) }
+        i = i.wrapping_add(1)
+    }
+    if buf.ptr != 0 {
+        unsafe { kova_pal_free(buf.ptr) }
+    }
+    return RawBuf { ptr: np, len: buf.len, cap: ncap }
+}
+
+pub fn rawbuf_push_u8(buf: RawBuf, b: u8) -> RawBuf {
+    let g = rawbuf_reserve(buf, 1)
+    if g.ptr == 0 { return g }
+    unsafe { ptr_store[u8]((g.ptr.wrapping_add(g.len)) as i64, 0, b) }
+    return RawBuf { ptr: g.ptr, len: g.len.wrapping_add(1), cap: g.cap }
+}
+
+pub fn rawbuf_append_ptr(buf: RawBuf, src_ptr: usize, src_len: usize) -> RawBuf {
+    if src_ptr == 0 || src_len == 0 { return buf }
+    let g = rawbuf_reserve(buf, src_len)
+    if g.ptr == 0 { return g }
+    let mut i: usize = 0
+    while i < src_len {
+        let b = unsafe { ptr_load[u8]((src_ptr.wrapping_add(i)) as i64, 0) }
+        unsafe { ptr_store[u8]((g.ptr.wrapping_add(g.len.wrapping_add(i))) as i64, 0, b) }
+        i = i.wrapping_add(1)
+    }
+    return RawBuf { ptr: g.ptr, len: g.len.wrapping_add(src_len), cap: g.cap }
+}
+
+pub fn rawbuf_append_str(buf: RawBuf, s: String) -> RawBuf {
+    let n = byte_len(s)
+    if n <= 0 { return buf }
+    let g = rawbuf_reserve(buf, n as usize)
+    if g.ptr == 0 { return g }
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i) as u8
+        unsafe { ptr_store[u8]((g.ptr.wrapping_add(g.len.wrapping_add(i as usize))) as i64, 0, b) }
+        i = i + 1
+    }
+    return RawBuf { ptr: g.ptr, len: g.len.wrapping_add(n as usize), cap: g.cap }
+}
+
+pub fn rawbuf_consume_front(buf: RawBuf, count: usize) -> RawBuf {
+    if count == 0 { return buf }
+    if count >= buf.len {
+        return RawBuf { ptr: buf.ptr, len: 0, cap: buf.cap }
+    }
+    let rem = buf.len.wrapping_sub(count)
+    let mut i: usize = 0
+    while i < rem {
+        let b = unsafe { ptr_load[u8]((buf.ptr.wrapping_add(count.wrapping_add(i))) as i64, 0) }
+        unsafe { ptr_store[u8]((buf.ptr.wrapping_add(i)) as i64, 0, b) }
+        i = i.wrapping_add(1)
+    }
+    return RawBuf { ptr: buf.ptr, len: rem, cap: buf.cap }
+}
+
+fn b64_char(idx: u32) -> u8 {
+    let v = idx & 0x3F
+    if v < 26 { return (65 + v) as u8 }
+    if v < 52 { return (97 + (v - 26)) as u8 }
+    if v < 62 { return (48 + (v - 52)) as u8 }
+    if v == 62 { return 43 }
+    return 47
+}
+
+pub fn base64_encode_ptr(data_ptr: usize, len: usize) -> String {
+    if data_ptr == 0 || len == 0 { return "" }
+    let sb = sb_new()
+    let mut i: usize = 0
+    while i < len {
+        let b0 = (unsafe { ptr_load[u8]((data_ptr.wrapping_add(i)) as i64, 0) }) as u32
+        let has1 = i.wrapping_add(1) < len
+        let has2 = i.wrapping_add(2) < len
+        let b1: u32 = if has1 { (unsafe { ptr_load[u8]((data_ptr.wrapping_add(i.wrapping_add(1))) as i64, 0) }) as u32 } else { 0 as u32 }
+        let b2: u32 = if has2 { (unsafe { ptr_load[u8]((data_ptr.wrapping_add(i.wrapping_add(2))) as i64, 0) }) as u32 } else { 0 as u32 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        sb_byte(sb, b64_char((triple >> 18) & 0x3F))
+        sb_byte(sb, b64_char((triple >> 12) & 0x3F))
+        sb_byte(sb, if has1 { b64_char((triple >> 6) & 0x3F) } else { 61 })
+        sb_byte(sb, if has2 { b64_char(triple & 0x3F) } else { 61 })
+        i = i.wrapping_add(3)
+    }
+    return sb_finish(sb)
+}
+
+fn rotr32(x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (32 - n))
+}
+
+fn rotl32(x: u32, n: u32) -> u32 {
+    return (x << n) | (x >> (32 - n))
+}
+
+fn sha256_k(i: usize) -> u32 {
+    return match i {
+        0 => 0x428a2f98, 1 => 0x71374491, 2 => 0xb5c0fbcf, 3 => 0xe9b5dba5,
+        4 => 0x3956c25b, 5 => 0x59f111f1, 6 => 0x923f82a4, 7 => 0xab1c5ed5,
+        8 => 0xd807aa98, 9 => 0x12835b01, 10 => 0x243185be, 11 => 0x550c7dc3,
+        12 => 0x72be5d74, 13 => 0x80deb1fe, 14 => 0x9bdc06a7, 15 => 0xc19bf174,
+        16 => 0xe49b69c1, 17 => 0xefbe4786, 18 => 0x0fc19dc6, 19 => 0x240ca1cc,
+        20 => 0x2de92c6f, 21 => 0x4a7484aa, 22 => 0x5cb0a9dc, 23 => 0x76f988da,
+        24 => 0x983e5152, 25 => 0xa831c66d, 26 => 0xb00327c8, 27 => 0xbf597fc7,
+        28 => 0xc6e00bf3, 29 => 0xd5a79147, 30 => 0x06ca6351, 31 => 0x14292967,
+        32 => 0x27b70a85, 33 => 0x2e1b2138, 34 => 0x4d2c6dfc, 35 => 0x53380d13,
+        36 => 0x650a7354, 37 => 0x766a0abb, 38 => 0x81c2c92e, 39 => 0x92722c85,
+        40 => 0xa2bfe8a1, 41 => 0xa81a664b, 42 => 0xc24b8b70, 43 => 0xc76c51a3,
+        44 => 0xd192e819, 45 => 0xd6990624, 46 => 0xf40e3585, 47 => 0x106aa070,
+        48 => 0x19a4c116, 49 => 0x1e376c08, 50 => 0x2748774c, 51 => 0x34b0bcb5,
+        52 => 0x391c0cb3, 53 => 0x4ed8aa4a, 54 => 0x5b9cca4f, 55 => 0x682e6ff3,
+        56 => 0x748f82ee, 57 => 0x78a5636f, 58 => 0x84c87814, 59 => 0x8cc70208,
+        60 => 0x90befffa, 61 => 0xa4506ceb, 62 => 0xbef9a3f7, _ => 0xc67178f2,
+    }
+}
+
+pub fn sha256_hex_ptr(data_ptr: usize, len: usize) -> String {
+    let padded_len = ((len.wrapping_add(9).wrapping_add(63)) / 64).wrapping_mul(64)
+    let msg = unsafe { kova_pal_calloc(padded_len, 1) }
+    if msg == 0 { return "" }
+    let mut i: usize = 0
+    while i < len && data_ptr != 0 {
+        let b = unsafe { ptr_load[u8]((data_ptr.wrapping_add(i)) as i64, 0) }
+        unsafe { ptr_store[u8]((msg.wrapping_add(i)) as i64, 0, b) }
+        i = i.wrapping_add(1)
+    }
+    unsafe { ptr_store[u8]((msg.wrapping_add(len)) as i64, 0, 0x80) }
+    let bit_len = (len as u64).wrapping_mul(8)
+    let mut bi: usize = 0
+    while bi < 8 {
+        let shift = ((7 - bi) * 8) as u64
+        let bb = ((bit_len >> shift) & 0xFF) as u8
+        unsafe { ptr_store[u8]((msg.wrapping_add(padded_len.wrapping_sub(8).wrapping_add(bi))) as i64, 0, bb) }
+        bi = bi.wrapping_add(1)
+    }
+
+    let w_buf = unsafe { kova_pal_calloc(64, 4) }
+    let mut h0: u32 = 0x6a09e667
+    let mut h1: u32 = 0xbb67ae85
+    let mut h2: u32 = 0x3c6ef372
+    let mut h3: u32 = 0xa54ff53a
+    let mut h4: u32 = 0x510e527f
+    let mut h5: u32 = 0x9b05688c
+    let mut h6: u32 = 0x1f83d9ab
+    let mut h7: u32 = 0x5be0cd19
+
+    let mut off: usize = 0
+    while off < padded_len {
+        let mut t: usize = 0
+        while t < 16 {
+            let p = msg.wrapping_add(off).wrapping_add(t.wrapping_mul(4))
+            let b0 = (unsafe { ptr_load[u8](p as i64, 0) }) as u32
+            let b1 = (unsafe { ptr_load[u8]((p.wrapping_add(1)) as i64, 0) }) as u32
+            let b2 = (unsafe { ptr_load[u8]((p.wrapping_add(2)) as i64, 0) }) as u32
+            let b3 = (unsafe { ptr_load[u8]((p.wrapping_add(3)) as i64, 0) }) as u32
+            let word = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+            unsafe { ptr_store[u32]((w_buf.wrapping_add(t.wrapping_mul(4))) as i64, 0, word) }
+            t = t.wrapping_add(1)
+        }
+        while t < 64 {
+            let w15 = unsafe { ptr_load[u32]((w_buf.wrapping_add((t.wrapping_sub(15)).wrapping_mul(4))) as i64, 0) }
+            let w2 = unsafe { ptr_load[u32]((w_buf.wrapping_add((t.wrapping_sub(2)).wrapping_mul(4))) as i64, 0) }
+            let w16 = unsafe { ptr_load[u32]((w_buf.wrapping_add((t.wrapping_sub(16)).wrapping_mul(4))) as i64, 0) }
+            let w7 = unsafe { ptr_load[u32]((w_buf.wrapping_add((t.wrapping_sub(7)).wrapping_mul(4))) as i64, 0) }
+            let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)
+            let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)
+            let wt = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1)
+            unsafe { ptr_store[u32]((w_buf.wrapping_add(t.wrapping_mul(4))) as i64, 0, wt) }
+            t = t.wrapping_add(1)
+        }
+
+        let mut a = h0
+        let mut b = h1
+        let mut c = h2
+        let mut d = h3
+        let mut e = h4
+        let mut f = h5
+        let mut g = h6
+        let mut hh = h7
+
+        let mut r: usize = 0
+        while r < 64 {
+            let wr = unsafe { ptr_load[u32]((w_buf.wrapping_add(r.wrapping_mul(4))) as i64, 0) }
+            let big_s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+            let ch = (e & f) ^ ((e ^ 0xFFFFFFFF) & g)
+            let temp1 = hh.wrapping_add(big_s1).wrapping_add(ch).wrapping_add(sha256_k(r)).wrapping_add(wr)
+            let big_s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = big_s0.wrapping_add(maj)
+            hh = g
+            g = f
+            f = e
+            e = d.wrapping_add(temp1)
+            d = c
+            c = b
+            b = a
+            a = temp1.wrapping_add(temp2)
+            r = r.wrapping_add(1)
+        }
+
+        h0 = h0.wrapping_add(a)
+        h1 = h1.wrapping_add(b)
+        h2 = h2.wrapping_add(c)
+        h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e)
+        h5 = h5.wrapping_add(f)
+        h6 = h6.wrapping_add(g)
+        h7 = h7.wrapping_add(hh)
+        off = off.wrapping_add(64)
+    }
+
+    unsafe { kova_pal_free(w_buf) }
+    unsafe { kova_pal_free(msg) }
+    return u32_to_hex8(h0) + u32_to_hex8(h1) + u32_to_hex8(h2) + u32_to_hex8(h3) +
+           u32_to_hex8(h4) + u32_to_hex8(h5) + u32_to_hex8(h6) + u32_to_hex8(h7)
+}
+
+pub fn sha256_hex_str(s: String) -> String {
+    return sha256_hex(s)
+}
+
+pub fn compute_websocket_accept_key(sec_websocket_key: String) -> String {
+    let combined = sec_websocket_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let len = byte_len(combined) as usize
+    let padded_len = ((len.wrapping_add(9).wrapping_add(63)) / 64).wrapping_mul(64)
+    let msg = unsafe { kova_pal_calloc(padded_len, 1) }
+    if msg == 0 { return "" }
+    let mut i: usize = 0
+    while i < len {
+        let b = byte_at(combined, i as i64) as u8
+        unsafe { ptr_store[u8]((msg.wrapping_add(i)) as i64, 0, b) }
+        i = i.wrapping_add(1)
+    }
+    unsafe { ptr_store[u8]((msg.wrapping_add(len)) as i64, 0, 0x80) }
+    let bit_len = (len as u64).wrapping_mul(8)
+    let mut bi: usize = 0
+    while bi < 8 {
+        let shift = ((7 - bi) * 8) as u64
+        let bb = ((bit_len >> shift) & 0xFF) as u8
+        unsafe { ptr_store[u8]((msg.wrapping_add(padded_len.wrapping_sub(8).wrapping_add(bi))) as i64, 0, bb) }
+        bi = bi.wrapping_add(1)
+    }
+
+    let w_buf = unsafe { kova_pal_calloc(80, 4) }
+    let mut h0: u32 = 0x67452301
+    let mut h1: u32 = 0xEFCDAB89
+    let mut h2: u32 = 0x98BADCFE
+    let mut h3: u32 = 0x10325476
+    let mut h4: u32 = 0xC3D2E1F0
+
+    let mut off: usize = 0
+    while off < padded_len {
+        let mut t: usize = 0
+        while t < 16 {
+            let p = msg.wrapping_add(off).wrapping_add(t.wrapping_mul(4))
+            let b0 = (unsafe { ptr_load[u8](p as i64, 0) }) as u32
+            let b1 = (unsafe { ptr_load[u8]((p.wrapping_add(1)) as i64, 0) }) as u32
+            let b2 = (unsafe { ptr_load[u8]((p.wrapping_add(2)) as i64, 0) }) as u32
+            let b3 = (unsafe { ptr_load[u8]((p.wrapping_add(3)) as i64, 0) }) as u32
+            let word = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+            unsafe { ptr_store[u32]((w_buf.wrapping_add(t.wrapping_mul(4))) as i64, 0, word) }
+            t = t.wrapping_add(1)
+        }
+        while t < 80 {
+            let w3 = unsafe { ptr_load[u32]((w_buf.wrapping_add((t.wrapping_sub(3)).wrapping_mul(4))) as i64, 0) }
+            let w8 = unsafe { ptr_load[u32]((w_buf.wrapping_add((t.wrapping_sub(8)).wrapping_mul(4))) as i64, 0) }
+            let w14 = unsafe { ptr_load[u32]((w_buf.wrapping_add((t.wrapping_sub(14)).wrapping_mul(4))) as i64, 0) }
+            let w16 = unsafe { ptr_load[u32]((w_buf.wrapping_add((t.wrapping_sub(16)).wrapping_mul(4))) as i64, 0) }
+            let wt = rotl32(w3 ^ w8 ^ w14 ^ w16, 1)
+            unsafe { ptr_store[u32]((w_buf.wrapping_add(t.wrapping_mul(4))) as i64, 0, wt) }
+            t = t.wrapping_add(1)
+        }
+
+        let mut a = h0
+        let mut b = h1
+        let mut c = h2
+        let mut d = h3
+        let mut e = h4
+        let mut r: usize = 0
+        while r < 80 {
+            let mut f: u32 = 0
+            let mut k: u32 = 0
+            if r < 20 {
+                f = (b & c) | ((b ^ 0xFFFFFFFF) & d)
+                k = 0x5A827999
+            } else if r < 40 {
+                f = b ^ c ^ d
+                k = 0x6ED9EBA1
+            } else if r < 60 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8F1BBCDC
+            } else {
+                f = b ^ c ^ d
+                k = 0xCA62C1D6
+            }
+            let wr = unsafe { ptr_load[u32]((w_buf.wrapping_add(r.wrapping_mul(4))) as i64, 0) }
+            let temp = rotl32(a, 5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wr)
+            e = d
+            d = c
+            c = rotl32(b, 30)
+            b = a
+            a = temp
+            r = r.wrapping_add(1)
+        }
+        h0 = h0.wrapping_add(a)
+        h1 = h1.wrapping_add(b)
+        h2 = h2.wrapping_add(c)
+        h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e)
+        off = off.wrapping_add(64)
+    }
+
+    unsafe { kova_pal_free(w_buf) }
+    unsafe { kova_pal_free(msg) }
+
+    let dig = unsafe { kova_pal_calloc(20, 1) }
+    let words = Vec[u32].new()
+    words.push(h0)
+    words.push(h1)
+    words.push(h2)
+    words.push(h3)
+    words.push(h4)
+    let mut wi: usize = 0
+    while wi < 5 {
+        let wv = words.index_get(wi as i64)
+        unsafe {
+            ptr_store[u8]((dig.wrapping_add(wi.wrapping_mul(4))) as i64, 0, ((wv >> 24) & 0xFF) as u8)
+            ptr_store[u8]((dig.wrapping_add(wi.wrapping_mul(4).wrapping_add(1))) as i64, 0, ((wv >> 16) & 0xFF) as u8)
+            ptr_store[u8]((dig.wrapping_add(wi.wrapping_mul(4).wrapping_add(2))) as i64, 0, ((wv >> 8) & 0xFF) as u8)
+            ptr_store[u8]((dig.wrapping_add(wi.wrapping_mul(4).wrapping_add(3))) as i64, 0, (wv & 0xFF) as u8)
+        }
+        wi = wi.wrapping_add(1)
+    }
+    let out = base64_encode_ptr(dig, 20)
+    unsafe { kova_pal_free(dig) }
+    return out
+}
+
+// ============================================================================
+// HTTP/1.1 Request Parsing, URL Query Decoding, & RFC 6455 WebSocket Framing
+// ============================================================================
+
+pub fn url_decode(s: String) -> String {
+    let n = byte_len(s)
+    let b = sb_new()
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(s, i)
+        if ch == 43 {
+            sb_byte(b, 32)
+            i = i + 1
+        } else if ch == 37 && i + 2 < n {
+            let hi = hex_nibble_val(byte_at(s, i + 1))
+            let lo = hex_nibble_val(byte_at(s, i + 2))
+            if hi >= 0 && lo >= 0 {
+                sb_byte(b, ((hi << 4) | lo) as u8)
+                i = i + 3
+            } else {
+                sb_byte(b, ch as u8)
+                i = i + 1
+            }
+        } else {
+            sb_byte(b, ch as u8)
+            i = i + 1
+        }
+    }
+    return sb_finish(b)
+}
+
+pub fn extract_query_param(query: String, key: String) -> String {
+    let needle = key + "="
+    let nlen = byte_len(needle)
+    let qlen = byte_len(query)
+    let mut pos: i64 = 0
+    while pos < qlen {
+        let amp = str_find(query, "&", pos)
+        let end = if amp < 0 { qlen } else { amp }
+        let part = byte_slice_raw(query, pos, end)
+        if str_starts_with(part, needle) {
+            let raw_val = byte_slice_raw(part, nlen, byte_len(part))
+            return url_decode(raw_val)
+        }
+        if amp < 0 { break }
+        pos = amp + 1
+    }
+    return ""
+}
+
+pub fn find_http_header(raw_req: String, header_name_lower: String) -> String {
+    let first_eol = str_find(raw_req, "\r\n", 0)
+    if first_eol < 0 { return "" }
+    let n = byte_len(raw_req)
+    let mut pos = first_eol + 2
+    while pos < n {
+        let eol = str_find(raw_req, "\r\n", pos)
+        let end = if eol < 0 { n } else { eol }
+        if end == pos { break }
+        let line = byte_slice_raw(raw_req, pos, end)
+        let colon = str_find(line, ":", 0)
+        if colon >= 0 {
+            let hname = to_lower_ascii(trim_ascii_str(byte_slice_raw(line, 0, colon)))
+            if hname == header_name_lower {
+                return trim_ascii_str(byte_slice_raw(line, colon + 1, byte_len(line)))
+            }
+        }
+        if eol < 0 { break }
+        pos = eol + 2
+    }
+    return ""
+}
+
+pub struct ParsedHttpHeader {
+    pub found: bool,
+    pub header_too_large: bool,
+    pub consumed_bytes: usize,
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub upgrade_lower: String,
+    pub ws_key: String,
+}
+
+pub fn try_parse_http_from_rawbuf(rx: RawBuf) -> ParsedHttpHeader {
+    let mut hdr_end: usize = 0
+    let mut found = false
+    if rx.len >= 4 {
+        let mut i: usize = 0
+        let limit = rx.len.wrapping_sub(4)
+        while i <= limit {
+            if rawbuf_u8_at(rx, i) == 13 &&
+               rawbuf_u8_at(rx, i.wrapping_add(1)) == 10 &&
+               rawbuf_u8_at(rx, i.wrapping_add(2)) == 13 &&
+               rawbuf_u8_at(rx, i.wrapping_add(3)) == 10 {
+                hdr_end = i
+                found = true
+                break
+            }
+            i = i.wrapping_add(1)
+        }
+    }
+    if !found {
+        return ParsedHttpHeader {
+            found: false,
+            header_too_large: rx.len > 32768,
+            consumed_bytes: 0,
+            method: "",
+            path: "",
+            query: "",
+            upgrade_lower: "",
+            ws_key: "",
+        }
+    }
+    let req = ptr_to_string_len(rx.ptr, hdr_end.wrapping_add(2))
+    let line_end = str_find(req, "\r\n", 0)
+    let first_line = if line_end < 0 { req } else { byte_slice_raw(req, 0, line_end) }
+    let sp1 = str_find(first_line, " ", 0)
+    let sp2 = if sp1 < 0 { -1 } else { str_find(first_line, " ", sp1 + 1) }
+    let method = if sp1 < 0 { "" } else { byte_slice_raw(first_line, 0, sp1) }
+    let full_target = if sp1 < 0 || sp2 < 0 { "" } else { byte_slice_raw(first_line, sp1 + 1, sp2) }
+    let qpos = str_find(full_target, "?", 0)
+    let path = if qpos < 0 { full_target } else { byte_slice_raw(full_target, 0, qpos) }
+    let query = if qpos < 0 { "" } else { byte_slice_raw(full_target, qpos + 1, byte_len(full_target)) }
+    let upgrade_lower = to_lower_ascii(find_http_header(req, "upgrade"))
+    let ws_key = find_http_header(req, "sec-websocket-key")
+    return ParsedHttpHeader {
+        found: true,
+        header_too_large: false,
+        consumed_bytes: hdr_end.wrapping_add(4),
+        method: method,
+        path: path,
+        query: query,
+        upgrade_lower: upgrade_lower,
+        ws_key: ws_key,
+    }
+}
+
+pub enum WsFrameStatus {
+    Ok,
+    Incomplete,
+    ProtocolError,
+}
+
+pub struct DecodedWsFrame {
+    pub status: WsFrameStatus,
+    pub fin: bool,
+    pub opcode: u8,
+    pub payload_text: String,
+    pub close_reply_b0: u8,
+    pub close_reply_b1: u8,
+    pub close_reply_len: usize,
+    pub consumed_bytes: usize,
+    pub error_reason: String,
+}
+
+fn empty_ws_frame(st: WsFrameStatus, err: String) -> DecodedWsFrame {
+    return DecodedWsFrame {
+        status: st,
+        fin: true,
+        opcode: 0,
+        payload_text: "",
+        close_reply_b0: 0,
+        close_reply_b1: 0,
+        close_reply_len: 0,
+        consumed_bytes: 0,
+        error_reason: err,
+    }
+}
+
+pub fn decode_websocket_frame_raw(rx: RawBuf, require_client_mask: bool) -> DecodedWsFrame {
+    if rx.len < 2 {
+        return empty_ws_frame(WsFrameStatus.Incomplete, "")
+    }
+    let b0 = rawbuf_u8_at(rx, 0)
+    let b1 = rawbuf_u8_at(rx, 1)
+    if (b0 & 0x70) != 0 {
+        return empty_ws_frame(WsFrameStatus.ProtocolError, "rsv_bits_must_be_zero")
+    }
+    let fin = (b0 & 0x80) != 0
+    let opcode = b0 & 0x0F
+    let masked = (b1 & 0x80) != 0
+    if require_client_mask && !masked {
+        return empty_ws_frame(WsFrameStatus.ProtocolError, "client_frame_must_be_masked")
+    }
+    let mut payload_len = (b1 & 0x7F) as u64
+    let mut pos: usize = 2
+    if (opcode & 0x08) != 0 && (!fin || payload_len > 125) {
+        return empty_ws_frame(WsFrameStatus.ProtocolError, "invalid_control_frame")
+    }
+    if payload_len == 126 {
+        if rx.len < pos.wrapping_add(2) {
+            return empty_ws_frame(WsFrameStatus.Incomplete, "")
+        }
+        payload_len = ((rawbuf_u8_at(rx, pos) as u64) << 8) |
+                      (rawbuf_u8_at(rx, pos.wrapping_add(1)) as u64)
+        pos = pos.wrapping_add(2)
+    } else if payload_len == 127 {
+        if rx.len < pos.wrapping_add(8) {
+            return empty_ws_frame(WsFrameStatus.Incomplete, "")
+        }
+        payload_len = 0
+        let mut k: usize = 0
+        while k < 8 {
+            payload_len = (payload_len << 8) | (rawbuf_u8_at(rx, pos.wrapping_add(k)) as u64)
+            k = k.wrapping_add(1)
+        }
+        if (payload_len >> 63) != 0 || payload_len > 16777216 {
+            return empty_ws_frame(WsFrameStatus.ProtocolError, "frame_payload_too_large")
+        }
+        pos = pos.wrapping_add(8)
+    }
+    let mut m0: u8 = 0
+    let mut m1: u8 = 0
+    let mut m2: u8 = 0
+    let mut m3: u8 = 0
+    if masked {
+        if rx.len < pos.wrapping_add(4) {
+            return empty_ws_frame(WsFrameStatus.Incomplete, "")
+        }
+        m0 = rawbuf_u8_at(rx, pos)
+        m1 = rawbuf_u8_at(rx, pos.wrapping_add(1))
+        m2 = rawbuf_u8_at(rx, pos.wrapping_add(2))
+        m3 = rawbuf_u8_at(rx, pos.wrapping_add(3))
+        pos = pos.wrapping_add(4)
+    }
+    let plen = payload_len as usize
+    if rx.len < pos.wrapping_add(plen) {
+        return empty_ws_frame(WsFrameStatus.Incomplete, "")
+    }
+
+    let mut cb0: u8 = 0
+    let mut cb1: u8 = 0
+    let mut clen: usize = 0
+    let sb = sb_new()
+    let mut i: usize = 0
+    while i < plen {
+        let raw_b = rawbuf_u8_at(rx, pos.wrapping_add(i))
+        let mask_b = match i & 3 {
+            0 => m0,
+            1 => m1,
+            2 => m2,
+            _ => m3,
+        }
+        let unmasked = if masked { raw_b ^ mask_b } else { raw_b }
+        if i == 0 { cb0 = unmasked }
+        if i == 1 { cb1 = unmasked }
+        if opcode != 0x8 {
+            sb_byte(sb, unmasked)
+        }
+        i = i.wrapping_add(1)
+    }
+    if opcode == 0x8 {
+        clen = if plen >= 2 { 2 } else { plen }
+    }
+    return DecodedWsFrame {
+        status: WsFrameStatus.Ok,
+        fin: fin,
+        opcode: opcode,
+        payload_text: sb_finish(sb),
+        close_reply_b0: cb0,
+        close_reply_b1: cb1,
+        close_reply_len: clen,
+        consumed_bytes: pos.wrapping_add(plen),
+        error_reason: "",
+    }
+}
+
+pub fn append_ws_frame_header(tx: RawBuf, opcode: u8, payload_len: usize, mask_frame: bool, mask_key: u32) -> RawBuf {
+    let mut out = rawbuf_push_u8(tx, 0x80 | (opcode & 0x0F))
+    let mask_bit: u8 = if mask_frame { 0x80 } else { 0x00 }
+    if payload_len <= 125 {
+        out = rawbuf_push_u8(out, mask_bit | (payload_len as u8))
+    } else if payload_len <= 65535 {
+        out = rawbuf_push_u8(out, mask_bit | 126)
+        out = rawbuf_push_u8(out, ((payload_len >> 8) & 0xFF) as u8)
+        out = rawbuf_push_u8(out, (payload_len & 0xFF) as u8)
+    } else {
+        out = rawbuf_push_u8(out, mask_bit | 127)
+        let len64 = payload_len as u64
+        let mut s: i32 = 56
+        while s >= 0 {
+            out = rawbuf_push_u8(out, ((len64 >> (s as u64)) & 0xFF) as u8)
+            s = s - 8
+        }
+    }
+    if mask_frame {
+        out = rawbuf_push_u8(out, ((mask_key >> 24) & 0xFF) as u8)
+        out = rawbuf_push_u8(out, ((mask_key >> 16) & 0xFF) as u8)
+        out = rawbuf_push_u8(out, ((mask_key >> 8) & 0xFF) as u8)
+        out = rawbuf_push_u8(out, (mask_key & 0xFF) as u8)
+    }
+    return out
+}
+
+pub fn append_ws_text_frame(tx: RawBuf, opcode: u8, payload: String) -> RawBuf {
+    let plen = byte_len(payload) as usize
+    let out = append_ws_frame_header(tx, opcode, plen, false, 0)
+    return rawbuf_append_str(out, payload)
+}
+
+pub fn append_ws_masked_frame(tx: RawBuf, opcode: u8, payload: String, mask_key: u32) -> RawBuf {
+    let plen = byte_len(payload) as usize
+    let mut out = append_ws_frame_header(tx, opcode, plen, true, mask_key)
+    let m0 = ((mask_key >> 24) & 0xFF) as u8
+    let m1 = ((mask_key >> 16) & 0xFF) as u8
+    let m2 = ((mask_key >> 8) & 0xFF) as u8
+    let m3 = (mask_key & 0xFF) as u8
+    let mut i: usize = 0
+    while i < plen {
+        let mb = match i & 3 {
+            0 => m0,
+            1 => m1,
+            2 => m2,
+            _ => m3,
+        }
+        let b = (byte_at(payload, i as i64) as u8) ^ mb
+        out = rawbuf_push_u8(out, b)
+        i = i.wrapping_add(1)
+    }
+    return out
+}
+
+pub fn append_ws_close_code_frame(tx: RawBuf, code_be_hi: u8, code_be_lo: u8, code_len: usize) -> RawBuf {
+    let mut out = append_ws_frame_header(tx, 0x8, code_len, false, 0)
+    if code_len >= 1 { out = rawbuf_push_u8(out, code_be_hi) }
+    if code_len >= 2 { out = rawbuf_push_u8(out, code_be_lo) }
+    return out
+}
+
+pub fn build_http_json_response(code: i32, status_text: String, body: String) -> String {
+    let b = sb_new()
+    sb_str(b, "HTTP/1.1 ")
+    sb_i64(b, code as i64)
+    sb_str(b, " ")
+    sb_str(b, status_text)
+    sb_str(b, "\r\nContent-Type: application/json\r\nContent-Length: ")
+    sb_i64(b, byte_len(body))
+    sb_str(b, "\r\nConnection: close\r\n\r\n")
+    sb_str(b, body)
+    return sb_finish(b)
+}

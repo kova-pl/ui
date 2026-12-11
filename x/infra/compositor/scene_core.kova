@@ -1,0 +1,3183 @@
+//! Pure-Kova shared cross-platform host scene tree, O(1) paged node table,
+//! two-phase atomic MountBatch validator/committer, 2D affine/clip render-pass
+//! builder, 16x16 CSR spatial hit-test grid, spring physics, focus ring, and
+//! accessibility / semantic agent JSON engine (KOV-1454).
+//!
+//! Exports C11 symbols matching `include/kova/pal/kova_scene_pal.h`.
+
+package x.infra.compositor.scene_core
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.internal.rt.{byte_slice_raw}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{
+    alloc_cstr, cstr_to_string, kova_pal_calloc, kova_pal_free, ptr_to_string_len,
+    sb_byte, sb_finish, sb_i64, sb_new, sb_str,
+}
+
+// MountBatch wire constants
+const MOUNT_MAGIC: u32 = 0x31424d4b
+const MOUNT_VERSION: u16 = 1
+const MOUNT_HEADER_BYTES: usize = 16
+const MOUNT_OP_BYTES: usize = 44
+const MOUNT_SPAN_BYTES: usize = 20
+
+const OP_CREATE_NODE: u8 = 0
+const OP_REMOVE_NODE: u8 = 1
+const OP_MOVE_NODE: u8 = 2
+const OP_SET_COMPOSITE: u8 = 3
+const OP_SET_PAINT: u8 = 4
+const OP_SET_BOUNDS: u8 = 5
+const OP_SET_TEXT: u8 = 6
+const OP_SET_REPAINT_LAYER: u8 = 7
+const OP_SET_NAME: u8 = 8
+const OP_SET_TEXT_SPANS: u8 = 9
+
+const SCROLL_X_CHANGED: u8 = 1
+const SCROLL_Y_CHANGED: u8 = 2
+const HAS_SCROLL_FLAGS: u8 = 4
+
+const PRIM_VIEW: u8 = 0
+const PRIM_TEXT: u8 = 1
+const PRIM_IMAGE: u8 = 2
+const PRIM_SCROLL: u8 = 3
+const PRIM_VIRTUAL_LIST: u8 = 4
+const PRIM_INPUT: u8 = 5
+const PRIM_CANVAS: u8 = 6
+const PRIM_OVERLAY: u8 = 7
+
+const ROLE_NONE: u8 = 0
+const ROLE_GROUP: u8 = 1
+const ROLE_HEADING: u8 = 2
+const ROLE_TEXT: u8 = 3
+const ROLE_BUTTON: u8 = 4
+const ROLE_LINK: u8 = 5
+const ROLE_IMAGE: u8 = 6
+const ROLE_LIST: u8 = 7
+const ROLE_LIST_ITEM: u8 = 8
+const ROLE_OPTION: u8 = 9
+const ROLE_TEXT_BOX: u8 = 10
+const ROLE_DIALOG: u8 = 11
+const ROLE_STATUS: u8 = 12
+const MAX_ROLE: u8 = 25
+
+const BOUNDARY_REPAINT_LAYER: u8 = 2
+const MAX_VIEW_DEPTH: u32 = 256
+
+// Scene flags & status codes
+pub const SCENE_FLAG_NONE: u32 = 0
+pub const SCENE_FLAG_SINGLE_ROOT: u32 = 1
+pub const SCENE_FLAG_SPRING_COMPOSITE: u32 = 2
+
+pub const SCENE_OK: i32 = 0
+pub const SCENE_ERR_INVALID: i32 = -1
+pub const SCENE_ERR_NOT_FOUND: i32 = -2
+pub const SCENE_ERR_CYCLE: i32 = -3
+pub const SCENE_ERR_DEPTH: i32 = -4
+
+// Paged node table parameters (1024 pages x 1024 slots = 1,048,576 O(1) direct IDs)
+const PAGE_SHIFT: u32 = 10
+const PAGE_COUNT: usize = 1024
+const PAGE_SLOTS: usize = 1024
+const PAGE_MASK: u32 = 1023
+const FAST_ID_LIMIT: u32 = 1048576
+
+// 16x16 CSR spatial grid
+const GRID_DIM: i32 = 16
+const GRID_CELLS: usize = 256
+
+const SPRING_LN2: f64 = 0.69314718055994530942
+
+@repr(c)
+pub struct SceneRectC {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+@repr(c)
+pub struct SceneCompositeC {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+    pub tx: f32,
+    pub ty: f32,
+    pub opacity: f32,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+}
+
+@repr(c)
+pub struct ScenePaintC {
+    pub bg: u32,
+    pub color: u32,
+    pub border_color: u32,
+    pub shadow: u32,
+    pub backdrop: u32,
+    pub radius: f32,
+}
+
+@repr(c)
+pub struct SceneTextSpanRunC {
+    pub byte_begin: u32,
+    pub byte_end: u32,
+    pub color: u32,
+    pub bg: u32,
+    pub flags: u32,
+}
+
+@repr(c)
+pub struct SceneApplyStatsC {
+    pub op_count: u32,
+    pub dirty_composite: u32,
+    pub dirty_paint: u32,
+    pub dirty_layout: u32,
+    pub dirty_tree: u32,
+    pub creates: u32,
+    pub removes: u32,
+    pub moves: u32,
+    pub bounds_ops: u32,
+    pub text_ops: u32,
+    pub paint_ops: u32,
+    pub repaint_layer_ops: u32,
+    pub composite_ops: u32,
+    pub retired_count: u32,
+    pub structural: u32,
+    pub geometry_changed: u32,
+}
+
+@repr(c)
+pub struct SceneNodeSnapshotC {
+    pub generation: u64,
+    pub id: u32,
+    pub parent: u32,
+    pub depth: u32,
+    pub structural_slot_id: u32,
+    pub primitive: u8,
+    pub role: u8,
+    pub boundary_flags: u8,
+    pub heading_level: u8,
+    pub repaint_layer: u8,
+    pub tabular_nums: u8,
+    pub focusable: u8,
+    pub pad0: u8,
+    pub bounds: SceneRectC,
+    pub border_width: f32,
+    pub paint_order: u32,
+    pub target_composite: SceneCompositeC,
+    pub presented_composite: SceneCompositeC,
+    pub paint: ScenePaintC,
+    pub font_token: u32,
+    pub font_size: f32,
+    pub text_origin_x: f32,
+    pub text_origin_y: f32,
+    pub prepared_text_index: u32,
+    pub child_count: u32,
+    pub name_len: u32,
+    pub role_desc_len: u32,
+    pub text_len: u32,
+    pub span_count: u32,
+}
+
+@repr(c)
+pub struct RenderPassOpC {
+    pub node_id: u32,
+    pub parent_id: u32,
+    pub primitive: u8,
+    pub role: u8,
+    pub repaint_layer: u8,
+    pub visible: u8,
+    pub border_width: f32,
+    pub world_bounds: SceneRectC,
+    pub clip_rect: SceneRectC,
+    pub local_bounds: SceneRectC,
+    pub world_transform: SceneCompositeC,
+    pub paint: ScenePaintC,
+    pub font_token: u32,
+    pub font_size: f32,
+    pub text_len: u32,
+    pub text_utf8: usize,
+    pub spans: usize,
+    pub span_count: u32,
+    pub pad0: u32,
+}
+
+@repr(c)
+pub struct RenderPassBatchC {
+    pub ops: usize,
+    pub count: u32,
+    pub pad0: u32,
+    pub viewport: SceneRectC,
+}
+
+struct DeferredText {
+    pending: bool,
+    text_ptr: usize,
+    text_len: u32,
+    font_token: u32,
+    font_size: f32,
+    origin_x: f32,
+    origin_y: f32,
+    prepared_idx: u32,
+    tabular_nums: u8,
+}
+
+struct NodeSpringState {
+    mode: u8, // 0 = disabled, 1 = Euler stiffness/damping, 2 = critically-damped omega
+    active: bool,
+    stiffness: f32,
+    damping: f32,
+    omega: f32,
+    vel_a: f32,
+    vel_b: f32,
+    vel_c: f32,
+    vel_d: f32,
+    vel_tx: f32,
+    vel_ty: f32,
+    vel_op: f32,
+    disp_a: f64,
+    disp_b: f64,
+    disp_c: f64,
+    disp_d: f64,
+    disp_tx: f64,
+    disp_ty: f64,
+    disp_op: f64,
+    cvel_a: f64,
+    cvel_b: f64,
+    cvel_c: f64,
+    cvel_d: f64,
+    cvel_tx: f64,
+    cvel_ty: f64,
+    cvel_op: f64,
+}
+
+struct SceneNode {
+    alive: bool,
+    id: u32,
+    parent: u32,
+    depth: u32,
+    structural_slot_id: u32,
+    generation: u64,
+    created_epoch: u64,
+    primitive: u8,
+    role: u8,
+    boundary_flags: u8,
+    heading_level: u8,
+    repaint_layer: bool,
+    tabular_nums: u8,
+    bounds: SceneRectC,
+    border_width: f32,
+    paint_order: u32,
+    target_comp: SceneCompositeC,
+    presented_comp: SceneCompositeC,
+    paint: ScenePaintC,
+    font_token: u32,
+    font_size: f32,
+    text_origin_x: f32,
+    text_origin_y: f32,
+    prepared_text_index: u32,
+    children: Vec[u32],
+    name_ptr: usize,
+    name_len: u32,
+    role_desc_ptr: usize,
+    role_desc_len: u32,
+    text_ptr: usize,
+    text_len: u32,
+    spans_ptr: usize,
+    span_count: u32,
+    edit_focused: bool,
+    edit_composing: bool,
+    deferred: DeferredText,
+    spring: NodeSpringState,
+}
+
+struct StagedNode {
+    id: u32,
+    parent: u32,
+    depth: u32,
+    removed: bool,
+    children: Vec[u32],
+}
+
+struct SceneCoreRaw {
+    flags: u32,
+    live_count: u32,
+    next_generation: u64,
+    batch_epoch: u64,
+    focused_id: u32,
+    global_editing: bool,
+    roots: Vec[u32],
+    nodes: Vec[SceneNode],
+    free_slots: Vec[u32],
+    pages_dir_ptr: usize, // 1024 * usize page pointers; each page is 1024 * u32 (slot_idx + 1)
+    sparse_ids: Vec[u32],
+    sparse_slots: Vec[u32],
+    retired_last: Vec[u32],
+    geometry_dirty: bool,
+    indexed_vp: SceneRectC,
+    pass_ops_ptr: usize,
+    pass_ops_cap: u32,
+    pass_ops_len: u32,
+    pass_dense_ptr: usize, // FAST_ID_LIMIT u32s allocated lazily or paged? Let's use paged or Vec!
+    pass_node_ids: Vec[u32],
+    grid_ready: bool,
+    grid_offsets_ptr: usize, // (GRID_CELLS + 1) * u32
+    grid_cursors_ptr: usize, // GRID_CELLS * u32
+    grid_entries: Vec[u32],
+    scratch_ptr: usize,      // 16 bytes for bitcasts
+}
+
+// ---------------------------------------------------------------------------
+// Math & IEEE-754 helpers
+// ---------------------------------------------------------------------------
+
+fn is_finite_f32(v: f32) -> bool {
+    let d: f32 = v - v
+    return d == 0.0
+}
+
+fn is_finite_f64(v: f64) -> bool {
+    let d: f64 = v - v
+    return d == 0.0
+}
+
+fn abs_f32(v: f32) -> f32 {
+    return if v < 0.0 { -v } else { v }
+}
+
+fn abs_f64(v: f64) -> f64 {
+    return if v < 0.0 { -v } else { v }
+}
+
+fn min_f32(a: f32, b: f32) -> f32 {
+    return if a < b { a } else { b }
+}
+
+fn max_f32(a: f32, b: f32) -> f32 {
+    return if a > b { a } else { b }
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+fn exp_f64(x: f64) -> f64 {
+    if !is_finite_f64(x) { return 0.0 }
+    if x > 709.0 { return 1.0e308 }
+    if x < -745.0 { return 0.0 }
+    let kf = if x >= 0.0 { ((x / SPRING_LN2 + 0.5) as i64) } else { -(((-x / SPRING_LN2 + 0.5) as i64)) }
+    let r = x - (kf as f64) * SPRING_LN2
+    let mut term = 1.0
+    let mut sum = 1.0
+    let mut n = 1
+    while n <= 18 {
+        term = term * r / (n as f64)
+        sum = sum + term
+        n = n + 1
+    }
+    let mut pow2 = 1.0
+    if kf >= 0 {
+        let mut left = kf
+        while left >= 30 {
+            pow2 = pow2 * 1073741824.0
+            left = left - 30
+        }
+        while left > 0 {
+            pow2 = pow2 * 2.0
+            left = left - 1
+        }
+    } else {
+        let mut left = -kf
+        while left >= 30 {
+            pow2 = pow2 / 1073741824.0
+            left = left - 30
+        }
+        while left > 0 {
+            pow2 = pow2 * 0.5
+            left = left - 1
+        }
+    }
+    return sum * pow2
+}
+
+fn next_down_pos_f32(v: f32, scratch_ptr: usize) -> f32 {
+    if v <= 0.0 { return -0.000001 }
+    unsafe { ptr_store[f32](scratch_ptr as i64, 0, v) }
+    let bits = unsafe { ptr_load[u32](scratch_ptr as i64, 0) }
+    if bits == 0 { return -0.000001 }
+    unsafe { ptr_store[u32](scratch_ptr as i64, 0, bits - 1) }
+    return unsafe { ptr_load[f32](scratch_ptr as i64, 0) }
+}
+
+fn identity_composite() -> SceneCompositeC {
+    return SceneCompositeC {
+        a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0,
+        opacity: 1.0, scroll_x: 0.0, scroll_y: 0.0,
+    }
+}
+
+fn empty_paint() -> ScenePaintC {
+    return ScenePaintC {
+        bg: 0, color: 0, border_color: 0, shadow: 0, backdrop: 0, radius: 0.0,
+    }
+}
+
+fn zero_rect() -> SceneRectC {
+    return SceneRectC { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+fn rect_eq(a: SceneRectC, b: SceneRectC) -> bool {
+    return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+}
+
+fn valid_rect_impl(r: SceneRectC) -> bool {
+    return is_finite_f32(r.x) && is_finite_f32(r.y) &&
+           is_finite_f32(r.w) && is_finite_f32(r.h) &&
+           is_finite_f32(r.x + r.w) && is_finite_f32(r.y + r.h) &&
+           r.w >= 0.0 && r.h >= 0.0
+}
+
+fn valid_composite_impl(c: SceneCompositeC) -> bool {
+    return is_finite_f32(c.a) && is_finite_f32(c.b) &&
+           is_finite_f32(c.c) && is_finite_f32(c.d) &&
+           is_finite_f32(c.tx) && is_finite_f32(c.ty) &&
+           is_finite_f32(c.opacity) && is_finite_f32(c.scroll_x) &&
+           is_finite_f32(c.scroll_y)
+}
+
+fn valid_paint_impl(p: ScenePaintC) -> bool {
+    return is_finite_f32(p.radius) && p.radius >= 0.0
+}
+
+fn intersect_rect(a: SceneRectC, b: SceneRectC) -> SceneRectC {
+    let x = max_f32(a.x, b.x)
+    let y = max_f32(a.y, b.y)
+    let r = min_f32(a.x + a.w, b.x + b.w)
+    let bot = min_f32(a.y + a.h, b.y + b.h)
+    return SceneRectC {
+        x: x,
+        y: y,
+        w: max_f32(0.0, r - x),
+        h: max_f32(0.0, bot - y),
+    }
+}
+
+fn rect_contains(r: SceneRectC, x: f32, y: f32) -> bool {
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+fn combine_composite(p: SceneCompositeC, c: SceneCompositeC) -> SceneCompositeC {
+    return SceneCompositeC {
+        a: p.a * c.a + p.c * c.b,
+        b: p.b * c.a + p.d * c.b,
+        c: p.a * c.c + p.c * c.d,
+        d: p.b * c.c + p.d * c.d,
+        tx: p.a * c.tx + p.c * c.ty + p.tx,
+        ty: p.b * c.tx + p.d * c.ty + p.ty,
+        opacity: p.opacity * c.opacity,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+    }
+}
+
+fn transform_rect(bounds: SceneRectC, world: SceneCompositeC) -> SceneRectC {
+    let ax = world.a * bounds.w
+    let cx = world.c * bounds.h
+    let low_x = min_f32(0.0, ax) + min_f32(0.0, cx)
+    let high_x = max_f32(0.0, ax) + max_f32(0.0, cx)
+
+    let by = world.b * bounds.w
+    let dy = world.d * bounds.h
+    let low_y = min_f32(0.0, by) + min_f32(0.0, dy)
+    let high_y = max_f32(0.0, by) + max_f32(0.0, dy)
+
+    return SceneRectC {
+        x: world.tx + low_x,
+        y: world.ty + low_y,
+        w: high_x - low_x,
+        h: high_y - low_y,
+    }
+}
+
+fn clips_children(prim: u8) -> bool {
+    return prim == PRIM_SCROLL || prim == PRIM_VIRTUAL_LIST
+}
+
+fn is_focusable(prim: u8, role: u8) -> bool {
+    return prim == PRIM_INPUT || role == ROLE_TEXT_BOX || role == ROLE_BUTTON ||
+           role == ROLE_OPTION || role == ROLE_LINK || role == ROLE_LIST_ITEM
+}
+
+// ---------------------------------------------------------------------------
+// Raw memory & unaligned wire decoding helpers
+// ---------------------------------------------------------------------------
+
+fn read_u8(base: usize, off: usize) -> u8 {
+    return unsafe { ptr_load[u8]((base.wrapping_add(off)) as i64, 0) }
+}
+
+fn read_le16(base: usize, off: usize) -> u16 {
+    let b0 = read_u8(base, off) as u16
+    let b1 = read_u8(base, off.wrapping_add(1)) as u16
+    return b0 | (b1 << 8)
+}
+
+fn read_le32(base: usize, off: usize) -> u32 {
+    let b0 = read_u8(base, off) as u32
+    let b1 = read_u8(base, off.wrapping_add(1)) as u32
+    let b2 = read_u8(base, off.wrapping_add(2)) as u32
+    let b3 = read_u8(base, off.wrapping_add(3)) as u32
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn read_f32(base: usize, off: usize, scratch_ptr: usize) -> f32 {
+    let bits = read_le32(base, off)
+    unsafe { ptr_store[u32](scratch_ptr as i64, 0, bits) }
+    return unsafe { ptr_load[f32](scratch_ptr as i64, 0) }
+}
+
+fn alloc_copy_bytes_nul(src: usize, len: u32) -> usize {
+    let n = len as usize
+    let p = unsafe { kova_pal_calloc(n.wrapping_add(1), 1) }
+    if p == 0 { return 0 }
+    let mut i: usize = 0
+    while i < n {
+        let b = read_u8(src, i)
+        unsafe { ptr_store[u8]((p.wrapping_add(i)) as i64, 0, b) }
+        i = i.wrapping_add(1)
+    }
+    unsafe { ptr_store[u8]((p.wrapping_add(n)) as i64, 0, 0) }
+    return p
+}
+
+fn alloc_empty_cstr() -> usize {
+    return alloc_copy_bytes_nul(0, 0)
+}
+
+fn alloc_copy_spans(src: usize, count: u32) -> usize {
+    if count == 0 { return 0 }
+    let total = (count as usize).wrapping_mul(MOUNT_SPAN_BYTES)
+    let p = unsafe { kova_pal_calloc(total, 1) }
+    if p == 0 { return 0 }
+    let mut i: usize = 0
+    while i < total {
+        let b = read_u8(src, i)
+        unsafe { ptr_store[u8]((p.wrapping_add(i)) as i64, 0, b) }
+        i = i.wrapping_add(1)
+    }
+    return p
+}
+
+fn dummy_scene_node() -> SceneNode {
+    return SceneNode {
+        alive: false, id: 0, parent: 0, depth: 0, structural_slot_id: 0,
+        generation: 0, created_epoch: 0, primitive: 0, role: 0, boundary_flags: 0,
+        heading_level: 0, repaint_layer: false, tabular_nums: 0,
+        bounds: zero_rect(), border_width: 0.0, paint_order: 0,
+        target_comp: identity_composite(), presented_comp: identity_composite(),
+        paint: empty_paint(), font_token: 0, font_size: 14.0,
+        text_origin_x: 0.0, text_origin_y: 0.0, prepared_text_index: 0,
+        children: Vec[u32].new(), name_ptr: 0, name_len: 0, role_desc_ptr: 0, role_desc_len: 0,
+        text_ptr: 0, text_len: 0, spans_ptr: 0, span_count: 0,
+        edit_focused: false, edit_composing: false,
+        deferred: DeferredText {
+            pending: false, text_ptr: 0, text_len: 0, font_token: 0, font_size: 14.0,
+            origin_x: 0.0, origin_y: 0.0, prepared_idx: 0, tabular_nums: 0,
+        },
+        spring: default_spring_state(),
+    }
+}
+
+fn dummy_staged_node() -> StagedNode {
+    return StagedNode { id: 0, parent: 0, depth: 0, removed: true, children: Vec[u32].new() }
+}
+
+fn node_at(nodes: Vec[SceneNode], idx: i64) -> SceneNode {
+    return nodes.get(idx) ?? dummy_scene_node()
+}
+
+fn staged_at(overlay: Vec[StagedNode], idx: i64) -> StagedNode {
+    return overlay.get(idx) ?? dummy_staged_node()
+}
+
+fn free_node_buffers(n: SceneNode) -> void {
+    if n.name_ptr != 0 { unsafe { kova_pal_free(n.name_ptr) } }
+    if n.role_desc_ptr != 0 { unsafe { kova_pal_free(n.role_desc_ptr) } }
+    if n.text_ptr != 0 { unsafe { kova_pal_free(n.text_ptr) } }
+    if n.spans_ptr != 0 { unsafe { kova_pal_free(n.spans_ptr) } }
+    if n.deferred.text_ptr != 0 { unsafe { kova_pal_free(n.deferred.text_ptr) } }
+}
+
+// ---------------------------------------------------------------------------
+// HostPagedNodeMap O(1) lookup + sparse extreme-ID fallback
+// ---------------------------------------------------------------------------
+
+fn map_lookup_slot(st: SceneCoreRaw, id: u32) -> u32 {
+    if id == 0 { return 0 }
+    if id < FAST_ID_LIMIT {
+        if st.pages_dir_ptr == 0 { return 0 }
+        let page_idx = (id >> PAGE_SHIFT) as usize
+        let page_ptr = unsafe { ptr_load[usize]((st.pages_dir_ptr.wrapping_add(page_idx.wrapping_mul(8))) as i64, 0) }
+        if page_ptr == 0 { return 0 }
+        let slot_in_page = (id & PAGE_MASK) as usize
+        return unsafe { ptr_load[u32]((page_ptr.wrapping_add(slot_in_page.wrapping_mul(4))) as i64, 0) }
+    }
+    let mut i: i64 = 0
+    while i < st.sparse_ids.len() {
+        let k = st.sparse_ids.get(i) ?? 0
+        if k == id {
+            return st.sparse_slots.get(i) ?? 0
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn map_set_slot(mut st: SceneCoreRaw, id: u32, slot_plus_1: u32) -> SceneCoreRaw {
+    if id == 0 { return st }
+    if id < FAST_ID_LIMIT {
+        let page_idx = (id >> PAGE_SHIFT) as usize
+        let dir_off = page_idx.wrapping_mul(8)
+        let mut page_ptr = unsafe { ptr_load[usize]((st.pages_dir_ptr.wrapping_add(dir_off)) as i64, 0) }
+        if page_ptr == 0 {
+            if slot_plus_1 == 0 { return st }
+            page_ptr = unsafe { kova_pal_calloc(PAGE_SLOTS, 4) }
+            unsafe { ptr_store[usize]((st.pages_dir_ptr.wrapping_add(dir_off)) as i64, 0, page_ptr) }
+        }
+        let slot_off = ((id & PAGE_MASK) as usize).wrapping_mul(4)
+        unsafe { ptr_store[u32]((page_ptr.wrapping_add(slot_off)) as i64, 0, slot_plus_1) }
+        return st
+    }
+    let mut i: i64 = 0
+    while i < st.sparse_ids.len() {
+        let k = st.sparse_ids.get(i) ?? 0
+        if k == id {
+            let _ = st.sparse_slots.set(i, slot_plus_1)
+            return st
+        }
+        i = i + 1
+    }
+    if slot_plus_1 != 0 {
+        st.sparse_ids.push(id)
+        st.sparse_slots.push(slot_plus_1)
+    }
+    return st
+}
+
+fn vec_contains_u32(v: Vec[u32], target: u32) -> bool {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if (v.get(i) ?? 0) == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn vec_insert_before_u32(v: Vec[u32], item: u32, before: u32) -> Vec[u32] {
+    if before == 0 {
+        v.push(item)
+        return v
+    }
+    let out = Vec[u32].new()
+    let mut i: i64 = 0
+    let mut inserted = false
+    while i < v.len() {
+        let cur = v.get(i) ?? 0
+        if !inserted && cur == before {
+            out.push(item)
+            inserted = true
+        }
+        out.push(cur)
+        i = i + 1
+    }
+    if !inserted {
+        out.push(item)
+    }
+    return out
+}
+
+fn vec_remove_u32(v: Vec[u32], item: u32) -> Vec[u32] {
+    let out = Vec[u32].new()
+    let mut i: i64 = 0
+    while i < v.len() {
+        let cur = v.get(i) ?? 0
+        if cur != item {
+            out.push(cur)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn clone_vec_u32(v: Vec[u32]) -> Vec[u32] {
+    let out = Vec[u32].new()
+    let mut i: i64 = 0
+    while i < v.len() {
+        out.push(v.get(i) ?? 0)
+        i = i + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Spring physics (Euler stiffness/damping & Critically-Damped closed-form)
+// ---------------------------------------------------------------------------
+
+fn step_euler_1d(val: f32, vel: f32, target: f32, stiffness: f32, damping: f32, dt: f32, eps: f32) -> (f32, f32, bool) {
+    if abs_f32(val - target) <= 0.0 && abs_f32(vel) <= 0.0 {
+        return (target, 0.0, true)
+    }
+    let force: f32 = -stiffness * (val - target) - damping * vel
+    let next_vel: f32 = vel + force * dt
+    let next_val: f32 = val + next_vel * dt
+    if abs_f32(next_val - target) <= eps && abs_f32(next_vel) <= eps {
+        return (target, 0.0, true)
+    }
+    return (next_val, next_vel, false)
+}
+
+fn default_spring_state() -> NodeSpringState {
+    return NodeSpringState {
+        mode: 0, active: false, stiffness: 190.0, damping: 28.0, omega: 0.0,
+        vel_a: 0.0, vel_b: 0.0, vel_c: 0.0, vel_d: 0.0, vel_tx: 0.0, vel_ty: 0.0, vel_op: 0.0,
+        disp_a: 0.0, disp_b: 0.0, disp_c: 0.0, disp_d: 0.0, disp_tx: 0.0, disp_ty: 0.0, disp_op: 0.0,
+        cvel_a: 0.0, cvel_b: 0.0, cvel_c: 0.0, cvel_d: 0.0, cvel_tx: 0.0, cvel_ty: 0.0, cvel_op: 0.0,
+    }
+}
+
+fn retarget_node_composite(mut n: SceneNode, next: SceneCompositeC, auto_spring: bool) -> SceneNode {
+    let prev_target = n.target_comp
+    n.target_comp = next
+    n.presented_comp.scroll_x = next.scroll_x
+    n.presented_comp.scroll_y = next.scroll_y
+
+    let use_mode: u8 = if n.spring.mode != 0 {
+        n.spring.mode
+    } else if auto_spring {
+        1
+    } else {
+        0
+    }
+
+    if use_mode == 0 {
+        n.presented_comp = next
+        n.spring.active = false
+        return n
+    }
+
+    if use_mode == 1 {
+        let mut sp = n.spring
+        sp.mode = 1
+        let diff = abs_f32(n.presented_comp.a - next.a) +
+                   abs_f32(n.presented_comp.b - next.b) +
+                   abs_f32(n.presented_comp.c - next.c) +
+                   abs_f32(n.presented_comp.d - next.d) +
+                   abs_f32(n.presented_comp.tx - next.tx) +
+                   abs_f32(n.presented_comp.ty - next.ty) +
+                   abs_f32(n.presented_comp.opacity - next.opacity)
+        let vel_mag = abs_f32(sp.vel_a) + abs_f32(sp.vel_b) + abs_f32(sp.vel_c) +
+                      abs_f32(sp.vel_d) + abs_f32(sp.vel_tx) + abs_f32(sp.vel_ty) + abs_f32(sp.vel_op)
+        if diff <= 0.0001 && vel_mag <= 0.0001 {
+            n.presented_comp = next
+            sp.active = false
+        } else {
+            sp.active = true
+        }
+        n.spring = sp
+        return n
+    }
+
+    // Mode 2: Critically damped closed-form spring (Apple CompositeSpring parity)
+    let mut sp = n.spring
+    sp.disp_a = sp.disp_a + (prev_target.a as f64) - (next.a as f64)
+    sp.disp_b = sp.disp_b + (prev_target.b as f64) - (next.b as f64)
+    sp.disp_c = sp.disp_c + (prev_target.c as f64) - (next.c as f64)
+    sp.disp_d = sp.disp_d + (prev_target.d as f64) - (next.d as f64)
+    sp.disp_tx = sp.disp_tx + (prev_target.tx as f64) - (next.tx as f64)
+    sp.disp_ty = sp.disp_ty + (prev_target.ty as f64) - (next.ty as f64)
+    sp.disp_op = sp.disp_op + (prev_target.opacity as f64) - (next.opacity as f64)
+    let any_active = sp.disp_a != 0.0 || sp.disp_b != 0.0 || sp.disp_c != 0.0 || sp.disp_d != 0.0 ||
+                     sp.disp_tx != 0.0 || sp.disp_ty != 0.0 || sp.disp_op != 0.0 ||
+                     sp.cvel_a != 0.0 || sp.cvel_b != 0.0 || sp.cvel_c != 0.0 || sp.cvel_d != 0.0 ||
+                     sp.cvel_tx != 0.0 || sp.cvel_ty != 0.0 || sp.cvel_op != 0.0
+    sp.active = any_active
+    n.spring = sp
+    if !any_active {
+        n.presented_comp = next
+    } else {
+        n.presented_comp.a = ((next.a as f64) + sp.disp_a) as f32
+        n.presented_comp.b = ((next.b as f64) + sp.disp_b) as f32
+        n.presented_comp.c = ((next.c as f64) + sp.disp_c) as f32
+        n.presented_comp.d = ((next.d as f64) + sp.disp_d) as f32
+        n.presented_comp.tx = ((next.tx as f64) + sp.disp_tx) as f32
+        n.presented_comp.ty = ((next.ty as f64) + sp.disp_ty) as f32
+        n.presented_comp.opacity = clamp_f32(((next.opacity as f64) + sp.disp_op) as f32, 0.0, 1.0)
+    }
+    return n
+}
+
+fn step_crit_channel(dist: f64, vel: f64, omega: f64, decay: f64, dt: f64) -> (f64, f64, bool) {
+    let slope = vel + omega * dist
+    let nd = decay * dist + (decay * dt) * slope
+    let nv = decay * vel - (decay * dt) * omega * slope
+    let rest = abs_f64(nd) < 0.0001 && abs_f64(nv) < 0.001
+    return (nd, nv, rest)
+}
+
+fn step_node_spring(mut n: SceneNode, dt: f32) -> SceneNode {
+    if !n.spring.active { return n }
+    let mut sp = n.spring
+    let t = n.target_comp
+    if sp.mode == 1 {
+        let mut p = n.presented_comp
+        let (a, va, sa) = step_euler_1d(p.a, sp.vel_a, t.a, sp.stiffness, sp.damping, dt, 0.0001)
+        let (b, vb, sb) = step_euler_1d(p.b, sp.vel_b, t.b, sp.stiffness, sp.damping, dt, 0.0001)
+        let (c, vc, sc) = step_euler_1d(p.c, sp.vel_c, t.c, sp.stiffness, sp.damping, dt, 0.0001)
+        let (d, vd, sd) = step_euler_1d(p.d, sp.vel_d, t.d, sp.stiffness, sp.damping, dt, 0.0001)
+        let (tx, vtx, stx) = step_euler_1d(p.tx, sp.vel_tx, t.tx, sp.stiffness, sp.damping, dt, 0.0001)
+        let (ty, vty, sty) = step_euler_1d(p.ty, sp.vel_ty, t.ty, sp.stiffness, sp.damping, dt, 0.0001)
+        let (op, vop, sop) = step_euler_1d(p.opacity, sp.vel_op, t.opacity, sp.stiffness, sp.damping, dt, 0.0001)
+        p.a = a
+        p.b = b
+        p.c = c
+        p.d = d
+        p.tx = tx
+        p.ty = ty
+        p.opacity = op
+        sp.vel_a = va
+        sp.vel_b = vb
+        sp.vel_c = vc
+        sp.vel_d = vd
+        sp.vel_tx = vtx
+        sp.vel_ty = vty
+        sp.vel_op = vop
+        sp.active = !(sa && sb && sc && sd && stx && sty && sop)
+        n.presented_comp = p
+        n.spring = sp
+        return n
+    }
+    if sp.mode == 2 {
+        let dt64 = dt as f64
+        let omega = sp.omega as f64
+        let decay = exp_f64(-omega * dt64)
+        let (da, va, ra) = step_crit_channel(sp.disp_a, sp.cvel_a, omega, decay, dt64)
+        let (db, vb, rb) = step_crit_channel(sp.disp_b, sp.cvel_b, omega, decay, dt64)
+        let (dc, vc, rc) = step_crit_channel(sp.disp_c, sp.cvel_c, omega, decay, dt64)
+        let (dd, vd, rd) = step_crit_channel(sp.disp_d, sp.cvel_d, omega, decay, dt64)
+        let (dtx, vtx, rtx) = step_crit_channel(sp.disp_tx, sp.cvel_tx, omega, decay, dt64)
+        let (dty, vty, rty) = step_crit_channel(sp.disp_ty, sp.cvel_ty, omega, decay, dt64)
+        let (dop, vop, rop) = step_crit_channel(sp.disp_op, sp.cvel_op, omega, decay, dt64)
+        if ra && rb && rc && rd && rtx && rty && rop {
+            sp.disp_a = 0.0
+            sp.disp_b = 0.0
+            sp.disp_c = 0.0
+            sp.disp_d = 0.0
+            sp.disp_tx = 0.0
+            sp.disp_ty = 0.0
+            sp.disp_op = 0.0
+            sp.cvel_a = 0.0
+            sp.cvel_b = 0.0
+            sp.cvel_c = 0.0
+            sp.cvel_d = 0.0
+            sp.cvel_tx = 0.0
+            sp.cvel_ty = 0.0
+            sp.cvel_op = 0.0
+            sp.active = false
+            n.presented_comp = t
+        } else {
+            sp.disp_a = da
+            sp.disp_b = db
+            sp.disp_c = dc
+            sp.disp_d = dd
+            sp.disp_tx = dtx
+            sp.disp_ty = dty
+            sp.disp_op = dop
+            sp.cvel_a = va
+            sp.cvel_b = vb
+            sp.cvel_c = vc
+            sp.cvel_d = vd
+            sp.cvel_tx = vtx
+            sp.cvel_ty = vty
+            sp.cvel_op = vop
+            let mut p = n.presented_comp
+            p.a = ((t.a as f64) + da) as f32
+            p.b = ((t.b as f64) + db) as f32
+            p.c = ((t.c as f64) + dc) as f32
+            p.d = ((t.d as f64) + dd) as f32
+            p.tx = ((t.tx as f64) + dtx) as f32
+            p.ty = ((t.ty as f64) + dty) as f32
+            p.opacity = clamp_f32(((t.opacity as f64) + dop) as f32, 0.0, 1.0)
+            n.presented_comp = p
+        }
+        n.spring = sp
+        return n
+    }
+    return n
+}
+
+// ---------------------------------------------------------------------------
+// Staged sparse overlay helpers for Phase 1 atomic validation
+// ---------------------------------------------------------------------------
+
+fn find_staged_idx(overlay: Vec[StagedNode], id: u32) -> i64 {
+    let mut i: i64 = 0
+    while i < overlay.len() {
+        match overlay.get(i) {
+            Some(sn) => { if sn.id == id { return i } }
+            None => {}
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn staged_exists(st: SceneCoreRaw, overlay: Vec[StagedNode], id: u32) -> bool {
+    if id == 0 { return false }
+    let idx = find_staged_idx(overlay, id)
+    if idx >= 0 {
+        match overlay.get(idx) {
+            Some(sn) => { return !sn.removed }
+            None => { return false }
+        }
+    }
+    return map_lookup_slot(st, id) != 0
+}
+
+fn ensure_staged_node(st: SceneCoreRaw, overlay: Vec[StagedNode], id: u32) -> (Vec[StagedNode], i64) {
+    let idx = find_staged_idx(overlay, id)
+    if idx >= 0 {
+        return (overlay, idx)
+    }
+    let slot = map_lookup_slot(st, id)
+    let base = node_at(st.nodes, (slot - 1) as i64)
+    let sn = StagedNode {
+        id: id,
+        parent: base.parent,
+        depth: base.depth,
+        removed: false,
+        children: clone_vec_u32(base.children),
+    }
+    let next_idx = overlay.len()
+    overlay.push(sn)
+    return (overlay, next_idx)
+}
+
+fn staged_mark_removed_subtree(st: SceneCoreRaw, mut overlay: Vec[StagedNode], root_id: u32) -> Vec[StagedNode] {
+    let stack = Vec[u32].new()
+    stack.push(root_id)
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? 0
+        if cur == 0 { continue }
+        let (ov2, idx) = ensure_staged_node(st, overlay, cur)
+        overlay = ov2
+        let mut sn = staged_at(overlay, idx)
+        let kids = sn.children
+        sn.removed = true
+        sn.children = Vec[u32].new()
+        let _ = overlay.set(idx, sn)
+        let mut i: i64 = 0
+        while i < kids.len() {
+            stack.push(kids.get(i) ?? 0)
+            i = i + 1
+        }
+    }
+    return overlay
+}
+
+fn staged_is_ancestor(st: SceneCoreRaw, mut overlay: Vec[StagedNode], ancestor: u32, mut cur: u32) -> (Vec[StagedNode], bool) {
+    let mut steps: u32 = 0
+    while cur != 0 && steps <= MAX_VIEW_DEPTH + 2 {
+        if cur == ancestor { return (overlay, true) }
+        let (ov2, idx) = ensure_staged_node(st, overlay, cur)
+        overlay = ov2
+        let sn = staged_at(overlay, idx)
+        cur = sn.parent
+        steps = steps + 1
+    }
+    return (overlay, false)
+}
+
+fn validate_string_slice(end_offset: u32, length: u32, byte_size: usize, table_off: usize) -> bool {
+    if length == 0 && end_offset == 0 { return true }
+    let e = end_offset as usize
+    let l = length as usize
+    if byte_size < table_off || e > byte_size.wrapping_sub(table_off) || l > e {
+        return false
+    }
+    return true
+}
+
+fn validate_spans_slice(end_offset: u32, count: u32, byte_size: usize, table_off: usize) -> bool {
+    if count == 0 { return true }
+    let e = end_offset as usize
+    if byte_size < table_off || e > byte_size.wrapping_sub(table_off) {
+        return false
+    }
+    if (count as usize) > e / MOUNT_SPAN_BYTES {
+        return false
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 Commit mutations
+// ---------------------------------------------------------------------------
+
+fn commit_remove_subtree(mut st: SceneCoreRaw, root_id: u32) -> SceneCoreRaw {
+    let slot = map_lookup_slot(st, root_id)
+    if slot == 0 { return st }
+    let root_node = node_at(st.nodes, (slot - 1) as i64)
+    if root_node.parent != 0 {
+        let pslot = map_lookup_slot(st, root_node.parent)
+        if pslot != 0 {
+            let mut pnode = node_at(st.nodes, (pslot - 1) as i64)
+            pnode.children = vec_remove_u32(pnode.children, root_id)
+            let _ = st.nodes.set((pslot - 1) as i64, pnode)
+        }
+    } else {
+        st.roots = vec_remove_u32(st.roots, root_id)
+    }
+
+    // Pre-order DFS retirement so retired_last matches HostSceneCore order
+    let stack = Vec[u32].new()
+    stack.push(root_id)
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? 0
+        let cslot = map_lookup_slot(st, cur)
+        if cslot == 0 { continue }
+        let mut cnode = node_at(st.nodes, (cslot - 1) as i64)
+        st.retired_last.push(cur)
+        if st.focused_id == cur {
+            st.focused_id = 0
+        }
+        // Push children in reverse so pop visits in child order
+        let mut k: i64 = cnode.children.len() - 1
+        while k >= 0 {
+            stack.push(cnode.children.get(k) ?? 0)
+            k = k - 1
+        }
+        free_node_buffers(cnode)
+        cnode.alive = false
+        cnode.name_ptr = 0
+        cnode.role_desc_ptr = 0
+        cnode.text_ptr = 0
+        cnode.spans_ptr = 0
+        cnode.deferred.text_ptr = 0
+        cnode.deferred.pending = false
+        cnode.children = Vec[u32].new()
+        let _ = st.nodes.set((cslot - 1) as i64, cnode)
+        st = map_set_slot(st, cur, 0)
+        st.free_slots.push(cslot - 1)
+        st.live_count = st.live_count - 1
+    }
+    return st
+}
+
+fn node_is_editing(st: SceneCoreRaw, n: SceneNode) -> bool {
+    if n.primitive != PRIM_INPUT { return false }
+    return st.global_editing || n.edit_focused || n.edit_composing
+}
+
+// ---------------------------------------------------------------------------
+// Ordered children & RenderPass + 16x16 CSR spatial grid builder
+// ---------------------------------------------------------------------------
+
+fn ordered_children_ids(st: SceneCoreRaw, kids: Vec[u32]) -> Vec[u32] {
+    let n = kids.len()
+    if n <= 1 { return clone_vec_u32(kids) }
+    let mut has_order = false
+    let mut i: i64 = 0
+    while i < n {
+        let cid = kids.get(i) ?? 0
+        let cslot = map_lookup_slot(st, cid)
+        if cslot != 0 {
+            let cn = node_at(st.nodes, (cslot - 1) as i64)
+            if cn.paint_order != 0 {
+                has_order = true
+                break
+            }
+        }
+        i = i + 1
+    }
+    let out = clone_vec_u32(kids)
+    if !has_order { return out }
+    // Stable insertion sort by paint_order
+    let mut a: i64 = 1
+    while a < n {
+        let key_id = out.get(a) ?? 0
+        let key_slot = map_lookup_slot(st, key_id)
+        let key_ord = if key_slot != 0 { node_at(st.nodes, (key_slot - 1) as i64).paint_order } else { 0 as u32 }
+        let mut b: i64 = a - 1
+        while b >= 0 {
+            let prev_id = out.get(b) ?? 0
+            let prev_slot = map_lookup_slot(st, prev_id)
+            let prev_ord = if prev_slot != 0 { node_at(st.nodes, (prev_slot - 1) as i64).paint_order } else { 0 as u32 }
+            if prev_ord <= key_ord { break }
+            let _ = out.set(b + 1, prev_id)
+            b = b - 1
+        }
+        let _ = out.set(b + 1, key_id)
+        a = a + 1
+    }
+    return out
+}
+
+fn ensure_pass_capacity(mut st: SceneCoreRaw, needed: u32) -> SceneCoreRaw {
+    if needed <= st.pass_ops_cap { return st }
+    let mut next_cap: u32 = if st.pass_ops_cap == 0 { 64 } else { st.pass_ops_cap * 2 }
+    while next_cap < needed {
+        next_cap = next_cap * 2
+    }
+    let stride = sizeof[RenderPassOpC]() as usize
+    let new_ptr = unsafe { kova_pal_calloc(next_cap as usize, stride) }
+    if st.pass_ops_ptr != 0 {
+        let copy_bytes = (st.pass_ops_len as usize).wrapping_mul(stride)
+        let mut i: usize = 0
+        while i < copy_bytes {
+            let b = read_u8(st.pass_ops_ptr, i)
+            unsafe { ptr_store[u8]((new_ptr.wrapping_add(i)) as i64, 0, b) }
+            i = i.wrapping_add(1)
+        }
+        unsafe { kova_pal_free(st.pass_ops_ptr) }
+    }
+    st.pass_ops_ptr = new_ptr
+    st.pass_ops_cap = next_cap
+    return st
+}
+
+struct TraverseFrame {
+    node_id: u32,
+    origin: SceneCompositeC,
+    clip: SceneRectC,
+}
+
+fn rebuild_render_pass_and_grid(mut st: SceneCoreRaw, vp: SceneRectC) -> SceneCoreRaw {
+    if !st.geometry_dirty && rect_eq(vp, st.indexed_vp) {
+        return st
+    }
+    st.pass_ops_len = 0
+    st.pass_node_ids = Vec[u32].new()
+    st.indexed_vp = vp
+    st.grid_ready = false
+
+    let init_origin = SceneCompositeC {
+        a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: vp.x, ty: vp.y,
+        opacity: 1.0, scroll_x: 0.0, scroll_y: 0.0,
+    }
+
+    // Explicit DFS stack pushing roots in reverse so pop visits in pre-order
+    let stack = Vec[TraverseFrame].new()
+    let mut ri: i64 = st.roots.len() - 1
+    while ri >= 0 {
+        let rid = st.roots.get(ri) ?? 0
+        if rid != 0 {
+            stack.push(TraverseFrame { node_id: rid, origin: init_origin, clip: vp })
+        }
+        ri = ri - 1
+    }
+
+    let stride = sizeof[RenderPassOpC]() as usize
+    while stack.len() > 0 {
+        let fr = (stack.pop() ?? TraverseFrame { node_id: 0, origin: init_origin, clip: vp })
+        let slot = map_lookup_slot(st, fr.node_id)
+        if slot == 0 { continue }
+        let node = node_at(st.nodes, (slot - 1) as i64)
+        let mut local = node.presented_comp
+        local.tx = local.tx + node.bounds.x
+        local.ty = local.ty + node.bounds.y
+        local.opacity = clamp_f32(local.opacity, 0.0, 1.0)
+        let world = combine_composite(fr.origin, local)
+        let area = SceneRectC { x: 0.0, y: 0.0, w: node.bounds.w, h: node.bounds.h }
+        let rect = transform_rect(area, world)
+        if !valid_rect_impl(rect) || world.opacity <= 0.0 || fr.clip.w <= 0.0 || fr.clip.h <= 0.0 {
+            continue
+        }
+        let vis = intersect_rect(fr.clip, rect)
+        let is_vis: u8 = if vis.w > 0.0 && vis.h > 0.0 { 1 } else { 0 }
+
+        st = ensure_pass_capacity(st, st.pass_ops_len + 1)
+        let op = RenderPassOpC {
+            node_id: node.id,
+            parent_id: node.parent,
+            primitive: node.primitive,
+            role: node.role,
+            repaint_layer: if node.repaint_layer { 1 } else { 0 },
+            visible: is_vis,
+            border_width: node.border_width,
+            world_bounds: rect,
+            clip_rect: fr.clip,
+            local_bounds: area,
+            world_transform: world,
+            paint: node.paint,
+            font_token: node.font_token,
+            font_size: node.font_size,
+            text_len: node.text_len,
+            text_utf8: node.text_ptr,
+            spans: node.spans_ptr,
+            span_count: node.span_count,
+            pad0: 0,
+        }
+        let dst = st.pass_ops_ptr.wrapping_add((st.pass_ops_len as usize).wrapping_mul(stride))
+        unsafe { ptr_store[RenderPassOpC](dst as i64, 0, op) }
+        st.pass_node_ids.push(node.id)
+        st.pass_ops_len = st.pass_ops_len + 1
+
+        if node.children.len() > 0 {
+            let child_clip = if clips_children(node.primitive) { vis } else { fr.clip }
+            let scroll_comp = SceneCompositeC {
+                a: 1.0, b: 0.0, c: 0.0, d: 1.0,
+                tx: -local.scroll_x, ty: -local.scroll_y,
+                opacity: 1.0, scroll_x: 0.0, scroll_y: 0.0,
+            }
+            let scrolled = combine_composite(world, scroll_comp)
+            let ord = ordered_children_ids(st, node.children)
+
+            // Push overlays first onto LIFO stack so they run AFTER non-overlay siblings!
+            let mut ci: i64 = ord.len() - 1
+            while ci >= 0 {
+                let cid = ord.get(ci) ?? 0
+                let cslot = map_lookup_slot(st, cid)
+                if cslot != 0 {
+                    let cn = node_at(st.nodes, (cslot - 1) as i64)
+                    if cn.primitive == PRIM_OVERLAY {
+                        stack.push(TraverseFrame { node_id: cid, origin: scrolled, clip: child_clip })
+                    }
+                }
+                ci = ci - 1
+            }
+            ci = ord.len() - 1
+            while ci >= 0 {
+                let cid = ord.get(ci) ?? 0
+                let cslot = map_lookup_slot(st, cid)
+                if cslot != 0 {
+                    let cn = node_at(st.nodes, (cslot - 1) as i64)
+                    if cn.primitive != PRIM_OVERLAY {
+                        stack.push(TraverseFrame { node_id: cid, origin: scrolled, clip: child_clip })
+                    }
+                }
+                ci = ci - 1
+            }
+        }
+    }
+
+    // Build 16x16 CSR spatial grid
+    let mut gi: usize = 0
+    while gi <= GRID_CELLS {
+        unsafe { ptr_store[u32]((st.grid_offsets_ptr.wrapping_add(gi.wrapping_mul(4))) as i64, 0, 0) }
+        gi = gi.wrapping_add(1)
+    }
+    st.grid_entries = Vec[u32].new()
+
+    if vp.w > 0.0 && vp.h > 0.0 && st.pass_ops_len > 0 {
+        let inv_w: f32 = (GRID_DIM as f32) / vp.w
+        let inv_h: f32 = (GRID_DIM as f32) / vp.h
+
+        // Pass 1: count cell occupancies
+        let mut idx: u32 = 0
+        while idx < st.pass_ops_len {
+            let op_addr = st.pass_ops_ptr.wrapping_add((idx as usize).wrapping_mul(stride))
+            let op = unsafe { ptr_load[RenderPassOpC](op_addr as i64, 0) }
+            if op.visible != 0 {
+                let vis = intersect_rect(intersect_rect(op.clip_rect, op.world_bounds), vp)
+                if vis.w > 0.0 && vis.h > 0.0 {
+                    let gx0 = clamp_i32(((vis.x - vp.x) * inv_w) as i32, 0, GRID_DIM - 1)
+                    let rx = next_down_pos_f32(vis.x + vis.w - vp.x, st.scratch_ptr)
+                    let gx1 = clamp_i32((rx * inv_w) as i32, gx0, GRID_DIM - 1)
+                    let gy0 = clamp_i32(((vis.y - vp.y) * inv_h) as i32, 0, GRID_DIM - 1)
+                    let ry = next_down_pos_f32(vis.y + vis.h - vp.y, st.scratch_ptr)
+                    let gy1 = clamp_i32((ry * inv_h) as i32, gy0, GRID_DIM - 1)
+                    let mut gy = gy0
+                    while gy <= gy1 {
+                        let mut gx = gx0
+                        while gx <= gx1 {
+                            let cell_p1 = ((gy * GRID_DIM + gx) as usize).wrapping_add(1)
+                            let off_addr = st.grid_offsets_ptr.wrapping_add(cell_p1.wrapping_mul(4))
+                            let cur_cnt = unsafe { ptr_load[u32](off_addr as i64, 0) }
+                            unsafe { ptr_store[u32](off_addr as i64, 0, cur_cnt + 1) }
+                            gx = gx + 1
+                        }
+                        gy = gy + 1
+                    }
+                }
+            }
+            idx = idx + 1
+        }
+
+        // Prefix sum
+        let mut c: usize = 0
+        while c < GRID_CELLS {
+            let a0 = st.grid_offsets_ptr.wrapping_add(c.wrapping_mul(4))
+            let a1 = st.grid_offsets_ptr.wrapping_add((c.wrapping_add(1)).wrapping_mul(4))
+            let v0 = unsafe { ptr_load[u32](a0 as i64, 0) }
+            let v1 = unsafe { ptr_load[u32](a1 as i64, 0) }
+            unsafe {
+                ptr_store[u32](a1 as i64, 0, v0 + v1)
+                ptr_store[u32]((st.grid_cursors_ptr.wrapping_add(c.wrapping_mul(4))) as i64, 0, v0)
+            }
+            c = c.wrapping_add(1)
+        }
+
+        let total_entries = unsafe { ptr_load[u32]((st.grid_offsets_ptr.wrapping_add(GRID_CELLS.wrapping_mul(4))) as i64, 0) }
+        let entries = Vec[u32].new()
+        let mut ei: u32 = 0
+        while ei < total_entries {
+            entries.push(0)
+            ei = ei + 1
+        }
+
+        // Pass 2: scatter region indices
+        idx = 0
+        while idx < st.pass_ops_len {
+            let op_addr = st.pass_ops_ptr.wrapping_add((idx as usize).wrapping_mul(stride))
+            let op = unsafe { ptr_load[RenderPassOpC](op_addr as i64, 0) }
+            if op.visible != 0 {
+                let vis = intersect_rect(intersect_rect(op.clip_rect, op.world_bounds), vp)
+                if vis.w > 0.0 && vis.h > 0.0 {
+                    let gx0 = clamp_i32(((vis.x - vp.x) * inv_w) as i32, 0, GRID_DIM - 1)
+                    let rx = next_down_pos_f32(vis.x + vis.w - vp.x, st.scratch_ptr)
+                    let gx1 = clamp_i32((rx * inv_w) as i32, gx0, GRID_DIM - 1)
+                    let gy0 = clamp_i32(((vis.y - vp.y) * inv_h) as i32, 0, GRID_DIM - 1)
+                    let ry = next_down_pos_f32(vis.y + vis.h - vp.y, st.scratch_ptr)
+                    let gy1 = clamp_i32((ry * inv_h) as i32, gy0, GRID_DIM - 1)
+                    let mut gy = gy0
+                    while gy <= gy1 {
+                        let mut gx = gx0
+                        while gx <= gx1 {
+                            let cell = (gy * GRID_DIM + gx) as usize
+                            let cur_addr = st.grid_cursors_ptr.wrapping_add(cell.wrapping_mul(4))
+                            let write_pos = unsafe { ptr_load[u32](cur_addr as i64, 0) }
+                            let _ = entries.set(write_pos as i64, idx)
+                            unsafe { ptr_store[u32](cur_addr as i64, 0, write_pos + 1) }
+                            gx = gx + 1
+                        }
+                        gy = gy + 1
+                    }
+                }
+            }
+            idx = idx + 1
+        }
+        st.grid_entries = entries
+        st.grid_ready = true
+    }
+
+    st.geometry_dirty = false
+    return st
+}
+
+fn inverse_map_point_impl(world: SceneCompositeC, x: f32, y: f32) -> (bool, f32, f32) {
+    let a = world.a as f64
+    let b = world.b as f64
+    let c = world.c as f64
+    let d = world.d as f64
+    let det = a * d - b * c
+    if det == 0.0 || !is_finite_f64(det) {
+        return (false, 0.0, 0.0)
+    }
+    let dx = (x as f64) - (world.tx as f64)
+    let dy = (y as f64) - (world.ty as f64)
+    let lx = ((d * dx - c * dy) / det) as f32
+    let ly = ((a * dy - b * dx) / det) as f32
+    if !is_finite_f32(lx) || !is_finite_f32(ly) {
+        return (false, 0.0, 0.0)
+    }
+    return (true, lx, ly)
+}
+
+// ---------------------------------------------------------------------------
+// JSON serialization & semantic agent helpers
+// ---------------------------------------------------------------------------
+
+fn role_name_str(role: u8) -> String {
+    if role == 0 { return "None" }
+    if role == 1 { return "Group" }
+    if role == 2 { return "Heading" }
+    if role == 3 { return "Text" }
+    if role == 4 { return "Button" }
+    if role == 5 { return "Link" }
+    if role == 6 { return "Image" }
+    if role == 7 { return "List" }
+    if role == 8 { return "ListItem" }
+    if role == 9 { return "Option" }
+    if role == 10 { return "TextBox" }
+    if role == 11 { return "Dialog" }
+    if role == 12 { return "Status" }
+    if role == 13 { return "Menu" }
+    if role == 14 { return "MenuItem" }
+    if role == 15 { return "TabList" }
+    if role == 16 { return "Tab" }
+    if role == 17 { return "TabPanel" }
+    if role == 18 { return "Tree" }
+    if role == 19 { return "TreeItem" }
+    if role == 20 { return "Table" }
+    if role == 21 { return "Row" }
+    if role == 22 { return "Cell" }
+    if role == 23 { return "ColumnHeader" }
+    if role == 24 { return "Separator" }
+    if role == 25 { return "Paragraph" }
+    return "None"
+}
+
+fn apple_ax_role_str(role: u8) -> String {
+    if role == 0 { return "" }
+    if role == 1 || role == 11 || role == 17 { return "AXGroup" }
+    if role == 2 { return "AXHeading" }
+    if role == 3 || role == 12 || role == 25 { return "AXStaticText" }
+    if role == 4 { return "AXButton" }
+    if role == 5 { return "AXLink" }
+    if role == 6 { return "AXImage" }
+    if role == 7 { return "AXList" }
+    if role == 8 || role == 9 || role == 19 || role == 21 { return "AXRow" }
+    if role == 10 { return "AXTextField" }
+    if role == 13 { return "AXMenu" }
+    if role == 14 { return "AXMenuItem" }
+    if role == 15 { return "AXTabGroup" }
+    if role == 16 { return "AXRadioButton" }
+    if role == 18 { return "AXOutline" }
+    if role == 20 { return "AXTable" }
+    if role == 22 { return "AXCell" }
+    if role == 23 { return "AXColumn" }
+    if role == 24 { return "AXSplitter" }
+    return ""
+}
+
+fn hex_nibble(n: u8) -> u8 {
+    return if n < 10 { 48 + n } else { 87 + n }
+}
+
+fn sb_json_ptr_len(b: i64, ptr: usize, len: u32) -> void {
+    sb_byte(b, 34) // '"'
+    let n = len as usize
+    let mut i: usize = 0
+    while i < n {
+        let ch = read_u8(ptr, i)
+        if ch < 32 {
+            sb_str(b, "\\u00")
+            sb_byte(b, hex_nibble(ch >> 4))
+            sb_byte(b, hex_nibble(ch & 15))
+        } else {
+            if ch == 34 || ch == 92 {
+                sb_byte(b, 92)
+            }
+            sb_byte(b, ch)
+        }
+        i = i.wrapping_add(1)
+    }
+    sb_byte(b, 34)
+}
+
+fn sb_json_str(b: i64, s: String) -> void {
+    sb_byte(b, 34)
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(s, i) as u8
+        if ch < 32 {
+            sb_str(b, "\\u00")
+            sb_byte(b, hex_nibble(ch >> 4))
+            sb_byte(b, hex_nibble(ch & 15))
+        } else {
+            if ch == 34 || ch == 92 {
+                sb_byte(b, 92)
+            }
+            sb_byte(b, ch)
+        }
+        i = i + 1
+    }
+    sb_byte(b, 34)
+}
+
+fn sb_f32_clean(b: i64, v: f32) -> void {
+    let iv = v as i64
+    if (iv as f32) == v {
+        sb_i64(b, iv)
+        return
+    }
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = ((av * 100.0 + 0.5) as i64)
+    let whole = scaled / 100
+    let frac = scaled % 100
+    if neg { sb_byte(b, 45) }
+    sb_i64(b, whole)
+    if frac != 0 {
+        sb_byte(b, 46)
+        if frac < 10 {
+            sb_byte(b, 48)
+            sb_i64(b, frac)
+        } else if (frac % 10) == 0 {
+            sb_i64(b, frac / 10)
+        } else {
+            sb_i64(b, frac)
+        }
+    }
+}
+
+fn emit_a11y_subtree(b: i64, st: SceneCoreRaw, id: u32, apple_ax: bool) -> void {
+    let slot = map_lookup_slot(st, id)
+    if slot == 0 {
+        sb_str(b, "null")
+        return
+    }
+    let n = node_at(st.nodes, (slot - 1) as i64)
+    sb_str(b, "{\"node_id\":")
+    sb_i64(b, n.id as i64)
+    sb_str(b, ",\"role\":")
+    if apple_ax {
+        sb_json_str(b, apple_ax_role_str(n.role))
+        sb_str(b, ",\"label\":")
+    } else {
+        sb_json_str(b, role_name_str(n.role))
+        sb_str(b, ",\"name\":")
+    }
+    sb_json_ptr_len(b, n.name_ptr, n.name_len)
+    if n.heading_level != 0 {
+        sb_str(b, ",\"heading_level\":")
+        sb_i64(b, n.heading_level as i64)
+    }
+    if n.role_desc_len != 0 {
+        sb_str(b, ",\"role_description\":")
+        sb_json_ptr_len(b, n.role_desc_ptr, n.role_desc_len)
+    }
+    if apple_ax {
+        sb_str(b, ",\"bounds\":{\"x\":")
+        sb_f32_clean(b, n.bounds.x)
+        sb_str(b, ",\"y\":")
+        sb_f32_clean(b, n.bounds.y)
+        sb_str(b, ",\"w\":")
+        sb_f32_clean(b, n.bounds.w)
+        sb_str(b, ",\"h\":")
+        sb_f32_clean(b, n.bounds.h)
+        sb_byte(b, 125)
+    }
+    sb_str(b, ",\"children\":[")
+    let mut i: i64 = 0
+    while i < n.children.len() {
+        if i > 0 { sb_byte(b, 44) }
+        emit_a11y_subtree(b, st, n.children.get(i) ?? 0, apple_ax)
+        i = i + 1
+    }
+    sb_str(b, "]}")
+}
+
+fn write_out_cstr(s: String, out_buf: usize, buf_cap: usize) -> usize {
+    let n = byte_len(s) as usize
+    if out_buf != 0 && buf_cap > 0 {
+        let copy_n = if n < buf_cap - 1 { n } else { buf_cap - 1 }
+        let mut i: usize = 0
+        while i < copy_n {
+            let ch = byte_at(s, i as i64) as u8
+            unsafe { ptr_store[u8]((out_buf.wrapping_add(i)) as i64, 0, ch) }
+            i = i.wrapping_add(1)
+        }
+        unsafe { ptr_store[u8]((out_buf.wrapping_add(copy_n)) as i64, 0, 0) }
+    }
+    return n
+}
+
+fn collect_preorder_ids(st: SceneCoreRaw) -> Vec[u32] {
+    let out = Vec[u32].new()
+    let stack = Vec[u32].new()
+    let mut ri: i64 = st.roots.len() - 1
+    while ri >= 0 {
+        stack.push(st.roots.get(ri) ?? 0)
+        ri = ri - 1
+    }
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? 0
+        let slot = map_lookup_slot(st, cur)
+        if slot == 0 { continue }
+        out.push(cur)
+        let n = node_at(st.nodes, (slot - 1) as i64)
+        let mut k: i64 = n.children.len() - 1
+        while k >= 0 {
+            stack.push(n.children.get(k) ?? 0)
+            k = k - 1
+        }
+    }
+    return out
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    return if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn str_contains_icase(hay: String, needle: String) -> bool {
+    let hn = byte_len(hay)
+    let nn = byte_len(needle)
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    let mut i: i64 = 0
+    while i <= hn - nn {
+        let mut ok = true
+        let mut j: i64 = 0
+        while j < nn {
+            if ascii_lower(byte_at(hay, i + j) as u8) != ascii_lower(byte_at(needle, j) as u8) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn extract_json_field(src: String, key: String) -> String {
+    let pat = "\"" + key + "\""
+    let sn = byte_len(src)
+    let pn = byte_len(pat)
+    if pn >= sn { return "" }
+    let mut i: i64 = 0
+    while i <= sn - pn {
+        let mut m = true
+        let mut j: i64 = 0
+        while j < pn {
+            if byte_at(src, i + j) != byte_at(pat, j) {
+                m = false
+                break
+            }
+            j = j + 1
+        }
+        if m {
+            let mut k = i + pn
+            while k < sn && byte_at(src, k) != 58 { k = k + 1 } // ':'
+            k = k + 1
+            while k < sn && (byte_at(src, k) == 32 || byte_at(src, k) == 9) { k = k + 1 }
+            if k < sn && byte_at(src, k) == 34 {
+                let start = k + 1
+                let mut end = start
+                while end < sn && byte_at(src, end) != 34 {
+                    if byte_at(src, end) == 92 { end = end + 1 }
+                    end = end + 1
+                }
+                if end <= sn {
+                    return byte_slice_raw(src, start, end)
+                }
+            } else if k < sn && byte_at(src, k) == 91 { // array first string arg: ["val"]
+                let mut q = k + 1
+                while q < sn && byte_at(src, q) != 93 && byte_at(src, q) != 34 { q = q + 1 }
+                if q < sn && byte_at(src, q) == 34 {
+                    let start = q + 1
+                    let mut end = start
+                    while end < sn && byte_at(src, end) != 34 {
+                        if byte_at(src, end) == 92 { end = end + 1 }
+                        end = end + 1
+                    }
+                    if end <= sn {
+                        return byte_slice_raw(src, start, end)
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn emit_agent_entry(b: i64, n: SceneNode) -> void {
+    sb_str(b, "{\"ref\":\"n")
+    sb_i64(b, n.id as i64)
+    sb_str(b, "\",\"node_id\":")
+    sb_i64(b, n.id as i64)
+    sb_str(b, ",\"role\":")
+    sb_json_str(b, role_name_str(n.role))
+    sb_str(b, ",\"label\":")
+    sb_json_ptr_len(b, n.name_ptr, n.name_len)
+    sb_str(b, ",\"text\":")
+    sb_json_ptr_len(b, n.text_ptr, n.text_len)
+    sb_str(b, ",\"focusable\":")
+    if is_focusable(n.primitive, n.role) { sb_str(b, "true") } else { sb_str(b, "false") }
+    sb_str(b, ",\"bounds\":{\"x\":")
+    sb_f32_clean(b, n.bounds.x)
+    sb_str(b, ",\"y\":")
+    sb_f32_clean(b, n.bounds.y)
+    sb_str(b, ",\"w\":")
+    sb_f32_clean(b, n.bounds.w)
+    sb_str(b, ",\"h\":")
+    sb_f32_clean(b, n.bounds.h)
+    sb_str(b, "}}")
+}
+
+// ---------------------------------------------------------------------------
+// Exported C11 PAL functions (`include/kova/pal/kova_scene_pal.h`)
+// ---------------------------------------------------------------------------
+
+@export
+pub fn kova_scene_create(flags: u32) -> usize {
+    let raw_ptr = unsafe { kova_pal_calloc(1, sizeof[SceneCoreRaw]() as usize) }
+    if raw_ptr == 0 { return 0 }
+    let pages_dir = unsafe { kova_pal_calloc(PAGE_COUNT, 8) }
+    let grid_offs = unsafe { kova_pal_calloc(GRID_CELLS + 1, 4) }
+    let grid_curs = unsafe { kova_pal_calloc(GRID_CELLS, 4) }
+    let scratch = unsafe { kova_pal_calloc(2, 8) }
+    let st = SceneCoreRaw {
+        flags: flags,
+        live_count: 0,
+        next_generation: 1,
+        batch_epoch: 0,
+        focused_id: 0,
+        global_editing: false,
+        roots: Vec[u32].new(),
+        nodes: Vec[SceneNode].new(),
+        free_slots: Vec[u32].new(),
+        pages_dir_ptr: pages_dir,
+        sparse_ids: Vec[u32].new(),
+        sparse_slots: Vec[u32].new(),
+        retired_last: Vec[u32].new(),
+        geometry_dirty: true,
+        indexed_vp: zero_rect(),
+        pass_ops_ptr: 0,
+        pass_ops_cap: 0,
+        pass_ops_len: 0,
+        pass_dense_ptr: 0,
+        pass_node_ids: Vec[u32].new(),
+        grid_ready: false,
+        grid_offsets_ptr: grid_offs,
+        grid_cursors_ptr: grid_curs,
+        grid_entries: Vec[u32].new(),
+        scratch_ptr: scratch,
+    }
+    unsafe { ptr_store[SceneCoreRaw](raw_ptr as i64, 0, st) }
+    return raw_ptr
+}
+
+fn clear_scene_state(mut st: SceneCoreRaw) -> SceneCoreRaw {
+    let mut i: i64 = 0
+    while i < st.nodes.len() {
+        match st.nodes.get(i) {
+            Some(n) => {
+                if n.alive { free_node_buffers(n) }
+            }
+            None => {}
+        }
+        i = i + 1
+    }
+    if st.pages_dir_ptr != 0 {
+        let mut p: usize = 0
+        while p < PAGE_COUNT {
+            let off = p.wrapping_mul(8)
+            let page_ptr = unsafe { ptr_load[usize]((st.pages_dir_ptr.wrapping_add(off)) as i64, 0) }
+            if page_ptr != 0 {
+                unsafe {
+                    kova_pal_free(page_ptr)
+                    ptr_store[usize]((st.pages_dir_ptr.wrapping_add(off)) as i64, 0, 0)
+                }
+            }
+            p = p.wrapping_add(1)
+        }
+    }
+    st.live_count = 0
+    st.next_generation = 1
+    st.batch_epoch = 0
+    st.focused_id = 0
+    st.roots = Vec[u32].new()
+    st.nodes = Vec[SceneNode].new()
+    st.free_slots = Vec[u32].new()
+    st.sparse_ids = Vec[u32].new()
+    st.sparse_slots = Vec[u32].new()
+    st.retired_last = Vec[u32].new()
+    st.geometry_dirty = true
+    st.indexed_vp = zero_rect()
+    st.pass_ops_len = 0
+    st.pass_node_ids = Vec[u32].new()
+    st.grid_ready = false
+    st.grid_entries = Vec[u32].new()
+    return st
+}
+
+@export
+pub fn kova_scene_clear(scene: usize) -> void {
+    if scene == 0 { return }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let next = clear_scene_state(st)
+    unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, next) }
+}
+
+@export
+pub fn kova_scene_destroy(scene: usize) -> void {
+    if scene == 0 { return }
+    let st = clear_scene_state(unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) })
+    if st.pages_dir_ptr != 0 { unsafe { kova_pal_free(st.pages_dir_ptr) } }
+    if st.pass_ops_ptr != 0 { unsafe { kova_pal_free(st.pass_ops_ptr) } }
+    if st.grid_offsets_ptr != 0 { unsafe { kova_pal_free(st.grid_offsets_ptr) } }
+    if st.grid_cursors_ptr != 0 { unsafe { kova_pal_free(st.grid_cursors_ptr) } }
+    if st.scratch_ptr != 0 { unsafe { kova_pal_free(st.scratch_ptr) } }
+    unsafe { kova_pal_free(scene) }
+}
+
+@export
+pub fn kova_scene_valid_rect_xywh(x: f32, y: f32, w: f32, h: f32) -> bool {
+    return valid_rect_impl(SceneRectC { x: x, y: y, w: w, h: h })
+}
+
+@export
+pub fn kova_scene_valid_viewport(w: f32, h: f32) -> bool {
+    return is_finite_f32(w) && is_finite_f32(h) && w >= 0.0 && h >= 0.0
+}
+
+@export
+pub fn kova_scene_valid_composite(comp_ptr: usize) -> bool {
+    if comp_ptr == 0 { return false }
+    let c = unsafe { ptr_load[SceneCompositeC](comp_ptr as i64, 0) }
+    return valid_composite_impl(c)
+}
+
+@export
+pub fn kova_scene_valid_paint(paint_ptr: usize) -> bool {
+    if paint_ptr == 0 { return false }
+    let p = unsafe { ptr_load[ScenePaintC](paint_ptr as i64, 0) }
+    return valid_paint_impl(p)
+}
+
+@export
+pub fn kova_scene_dirty_tier_for_opcode(opcode: u8) -> i32 {
+    if opcode == OP_CREATE_NODE || opcode == OP_REMOVE_NODE || opcode == OP_MOVE_NODE { return 3 }
+    if opcode == OP_SET_BOUNDS || opcode == OP_SET_TEXT { return 2 }
+    if opcode == OP_SET_PAINT || opcode == OP_SET_REPAINT_LAYER ||
+       opcode == OP_SET_NAME || opcode == OP_SET_TEXT_SPANS { return 1 }
+    if opcode == OP_SET_COMPOSITE { return 0 }
+    return -1
+}
+
+@export
+pub fn kova_scene_inverse_map_point(world_ptr: usize, x: f32, y: f32, out_lx: usize, out_ly: usize) -> bool {
+    if world_ptr == 0 { return false }
+    let world = unsafe { ptr_load[SceneCompositeC](world_ptr as i64, 0) }
+    let (ok, lx, ly) = inverse_map_point_impl(world, x, y)
+    if !ok { return false }
+    if out_lx != 0 { unsafe { ptr_store[f32](out_lx as i64, 0, lx) } }
+    if out_ly != 0 { unsafe { ptr_store[f32](out_ly as i64, 0, ly) } }
+    return true
+}
+
+@export
+pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_stats: usize) -> i32 {
+    if scene == 0 { return SCENE_ERR_INVALID }
+    if len == 0 {
+        if out_stats != 0 {
+            let zero_st = SceneApplyStatsC {
+                op_count: 0, dirty_composite: 0, dirty_paint: 0, dirty_layout: 0, dirty_tree: 0,
+                creates: 0, removes: 0, moves: 0, bounds_ops: 0, text_ops: 0, paint_ops: 0,
+                repaint_layer_ops: 0, composite_ops: 0, retired_count: 0, structural: 0, geometry_changed: 0,
+            }
+            unsafe { ptr_store[SceneApplyStatsC](out_stats as i64, 0, zero_st) }
+        }
+        return SCENE_OK
+    }
+    if bytes == 0 || len < MOUNT_HEADER_BYTES { return SCENE_ERR_INVALID }
+
+    let magic = read_le32(bytes, 0)
+    let version = read_le16(bytes, 4)
+    let reserved = read_le16(bytes, 6)
+    let byte_size = read_le32(bytes, 8) as usize
+    let op_count = read_le32(bytes, 12)
+    if magic != MOUNT_MAGIC || version != MOUNT_VERSION || reserved != 0 || byte_size != len {
+        return SCENE_ERR_INVALID
+    }
+    if (op_count as usize) > (len.wrapping_sub(MOUNT_HEADER_BYTES)) / MOUNT_OP_BYTES {
+        return SCENE_ERR_INVALID
+    }
+    let table_off = MOUNT_HEADER_BYTES.wrapping_add((op_count as usize).wrapping_mul(MOUNT_OP_BYTES))
+
+    let mut st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    if op_count == 0 {
+        st.retired_last = Vec[u32].new()
+        unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+        if out_stats != 0 {
+            let zero_st = SceneApplyStatsC {
+                op_count: 0, dirty_composite: 0, dirty_paint: 0, dirty_layout: 0, dirty_tree: 0,
+                creates: 0, removes: 0, moves: 0, bounds_ops: 0, text_ops: 0, paint_ops: 0,
+                repaint_layer_ops: 0, composite_ops: 0, retired_count: 0, structural: 0, geometry_changed: 0,
+            }
+            unsafe { ptr_store[SceneApplyStatsC](out_stats as i64, 0, zero_st) }
+        }
+        return SCENE_OK
+    }
+
+    // -----------------------------------------------------------------------
+    // PHASE 1: Atomic full-batch validation over sparse staged overlay
+    // -----------------------------------------------------------------------
+    let mut overlay = Vec[StagedNode].new()
+    let mut staged_roots = clone_vec_u32(st.roots)
+    let single_root = (st.flags & SCENE_FLAG_SINGLE_ROOT) != 0
+
+    let mut i: u32 = 0
+    while i < op_count {
+        let op_off = MOUNT_HEADER_BYTES.wrapping_add((i as usize).wrapping_mul(MOUNT_OP_BYTES))
+        let opcode = read_u8(bytes, op_off)
+        let id = read_le32(bytes, op_off.wrapping_add(4))
+        if id == 0 { return SCENE_ERR_INVALID }
+
+        if opcode == OP_CREATE_NODE {
+            if staged_exists(st, overlay, id) { return SCENE_ERR_INVALID }
+            let parent = read_le32(bytes, op_off.wrapping_add(8))
+            let before = read_le32(bytes, op_off.wrapping_add(12))
+            if id == parent { return SCENE_ERR_CYCLE }
+            let prim = read_u8(bytes, op_off.wrapping_add(20))
+            let role = read_u8(bytes, op_off.wrapping_add(21))
+            let bflags = read_u8(bytes, op_off.wrapping_add(22))
+            let hlevel = read_u8(bytes, op_off.wrapping_add(23))
+            if prim > PRIM_OVERLAY || role > MAX_ROLE || (bflags & 252) != 0 {
+                return SCENE_ERR_INVALID
+            }
+            if hlevel != 0 && (role != ROLE_HEADING || hlevel < 1 || hlevel > 6) {
+                return SCENE_ERR_INVALID
+            }
+            let name_end = read_le32(bytes, op_off.wrapping_add(24))
+            let name_len = read_le32(bytes, op_off.wrapping_add(28))
+            let rdesc_end = read_le32(bytes, op_off.wrapping_add(32))
+            let rdesc_len = read_le32(bytes, op_off.wrapping_add(36))
+            if !validate_string_slice(name_end, name_len, len, table_off) ||
+               !validate_string_slice(rdesc_end, rdesc_len, len, table_off) {
+                return SCENE_ERR_INVALID
+            }
+
+            let mut depth: u32 = 1
+            if parent == 0 {
+                if single_root {
+                    if staged_roots.len() > 0 || before != 0 { return SCENE_ERR_INVALID }
+                } else {
+                    if before != 0 && !vec_contains_u32(staged_roots, before) { return SCENE_ERR_INVALID }
+                }
+                staged_roots = vec_insert_before_u32(staged_roots, id, before)
+            } else {
+                if !staged_exists(st, overlay, parent) { return SCENE_ERR_NOT_FOUND }
+                let (ov2, pidx) = ensure_staged_node(st, overlay, parent)
+                overlay = ov2
+                let mut psn = staged_at(overlay, pidx)
+                depth = psn.depth + 1
+                if depth > MAX_VIEW_DEPTH { return SCENE_ERR_DEPTH }
+                if before != 0 && !vec_contains_u32(psn.children, before) {
+                    return SCENE_ERR_INVALID
+                }
+                psn.children = vec_insert_before_u32(psn.children, id, before)
+                let _ = overlay.set(pidx, psn)
+            }
+
+            let existing_idx = find_staged_idx(overlay, id)
+            let created_sn = StagedNode {
+                id: id, parent: parent, depth: depth, removed: false, children: Vec[u32].new(),
+            }
+            if existing_idx >= 0 {
+                let _ = overlay.set(existing_idx, created_sn)
+            } else {
+                overlay.push(created_sn)
+            }
+        } else if opcode == OP_REMOVE_NODE {
+            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            let (ov2, idx) = ensure_staged_node(st, overlay, id)
+            overlay = ov2
+            let sn = staged_at(overlay, idx)
+            if sn.parent == 0 {
+                staged_roots = vec_remove_u32(staged_roots, id)
+            } else {
+                let (ov3, pidx) = ensure_staged_node(st, overlay, sn.parent)
+                overlay = ov3
+                let mut psn = staged_at(overlay, pidx)
+                psn.children = vec_remove_u32(psn.children, id)
+                let _ = overlay.set(pidx, psn)
+            }
+            overlay = staged_mark_removed_subtree(st, overlay, id)
+        } else if opcode == OP_MOVE_NODE {
+            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            let parent = read_le32(bytes, op_off.wrapping_add(8))
+            let before = read_le32(bytes, op_off.wrapping_add(12))
+            if parent == 0 || id == before || id == parent { return SCENE_ERR_INVALID }
+            let (ov2, idx) = ensure_staged_node(st, overlay, id)
+            overlay = ov2
+            let sn = staged_at(overlay, idx)
+            if sn.parent != parent { return SCENE_ERR_INVALID }
+            let (ov_cyc, is_cyc) = staged_is_ancestor(st, overlay, id, parent)
+            overlay = ov_cyc
+            if is_cyc { return SCENE_ERR_CYCLE }
+            let (ov3, pidx) = ensure_staged_node(st, overlay, parent)
+            overlay = ov3
+            let mut psn = staged_at(overlay, pidx)
+            if before != 0 && !vec_contains_u32(psn.children, before) {
+                return SCENE_ERR_INVALID
+            }
+            psn.children = vec_remove_u32(psn.children, id)
+            psn.children = vec_insert_before_u32(psn.children, id, before)
+            let _ = overlay.set(pidx, psn)
+        } else if opcode == OP_SET_COMPOSITE {
+            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            let c = SceneCompositeC {
+                a: read_f32(bytes, op_off.wrapping_add(8), st.scratch_ptr),
+                b: read_f32(bytes, op_off.wrapping_add(12), st.scratch_ptr),
+                c: read_f32(bytes, op_off.wrapping_add(16), st.scratch_ptr),
+                d: read_f32(bytes, op_off.wrapping_add(20), st.scratch_ptr),
+                tx: read_f32(bytes, op_off.wrapping_add(24), st.scratch_ptr),
+                ty: read_f32(bytes, op_off.wrapping_add(28), st.scratch_ptr),
+                opacity: read_f32(bytes, op_off.wrapping_add(32), st.scratch_ptr),
+                scroll_x: read_f32(bytes, op_off.wrapping_add(36), st.scratch_ptr),
+                scroll_y: read_f32(bytes, op_off.wrapping_add(40), st.scratch_ptr),
+            }
+            if !valid_composite_impl(c) { return SCENE_ERR_INVALID }
+        } else if opcode == OP_SET_PAINT {
+            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            let radius = read_f32(bytes, op_off.wrapping_add(28), st.scratch_ptr)
+            if !is_finite_f32(radius) || radius < 0.0 { return SCENE_ERR_INVALID }
+        } else if opcode == OP_SET_BOUNDS {
+            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            let r = SceneRectC {
+                x: read_f32(bytes, op_off.wrapping_add(8), st.scratch_ptr),
+                y: read_f32(bytes, op_off.wrapping_add(12), st.scratch_ptr),
+                w: read_f32(bytes, op_off.wrapping_add(16), st.scratch_ptr),
+                h: read_f32(bytes, op_off.wrapping_add(20), st.scratch_ptr),
+            }
+            let bw = read_f32(bytes, op_off.wrapping_add(24), st.scratch_ptr)
+            if !valid_rect_impl(r) || !is_finite_f32(bw) || bw < 0.0 { return SCENE_ERR_INVALID }
+        } else if opcode == OP_SET_TEXT {
+            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            let t_end = read_le32(bytes, op_off.wrapping_add(8))
+            let t_len = read_le32(bytes, op_off.wrapping_add(12))
+            let fsize = read_f32(bytes, op_off.wrapping_add(20), st.scratch_ptr)
+            if !is_finite_f32(fsize) || fsize <= 0.0 || !validate_string_slice(t_end, t_len, len, table_off) {
+                return SCENE_ERR_INVALID
+            }
+        } else if opcode == OP_SET_REPAINT_LAYER {
+            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            let flag = read_le32(bytes, op_off.wrapping_add(8))
+            if flag > 1 { return SCENE_ERR_INVALID }
+        } else if opcode == OP_SET_NAME {
+            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            let n_end = read_le32(bytes, op_off.wrapping_add(8))
+            let n_len = read_le32(bytes, op_off.wrapping_add(12))
+            if !validate_string_slice(n_end, n_len, len, table_off) { return SCENE_ERR_INVALID }
+        } else if opcode == OP_SET_TEXT_SPANS {
+            if !staged_exists(st, overlay, id) { return SCENE_ERR_NOT_FOUND }
+            let s_end = read_le32(bytes, op_off.wrapping_add(8))
+            let s_cnt = read_le32(bytes, op_off.wrapping_add(12))
+            if !validate_spans_slice(s_end, s_cnt, len, table_off) { return SCENE_ERR_INVALID }
+        } else {
+            return SCENE_ERR_INVALID
+        }
+        i = i + 1
+    }
+
+    // -----------------------------------------------------------------------
+    // PHASE 2: Atomic commit (guaranteed error-free)
+    // -----------------------------------------------------------------------
+    st.batch_epoch = st.batch_epoch + 1
+    let cur_epoch = st.batch_epoch
+    st.retired_last = Vec[u32].new()
+    let auto_spring = (st.flags & SCENE_FLAG_SPRING_COMPOSITE) != 0
+
+    let mut stats = SceneApplyStatsC {
+        op_count: op_count,
+        dirty_composite: 0, dirty_paint: 0, dirty_layout: 0, dirty_tree: 0,
+        creates: 0, removes: 0, moves: 0, bounds_ops: 0, text_ops: 0, paint_ops: 0,
+        repaint_layer_ops: 0, composite_ops: 0, retired_count: 0, structural: 0, geometry_changed: 0,
+    }
+
+    i = 0
+    while i < op_count {
+        let op_off = MOUNT_HEADER_BYTES.wrapping_add((i as usize).wrapping_mul(MOUNT_OP_BYTES))
+        let opcode = read_u8(bytes, op_off)
+        let res0 = read_u8(bytes, op_off.wrapping_add(1))
+        let id = read_le32(bytes, op_off.wrapping_add(4))
+
+        if opcode == OP_CREATE_NODE {
+            stats.dirty_tree = stats.dirty_tree + 1
+            stats.creates = stats.creates + 1
+            stats.structural = 1
+            stats.geometry_changed = 1
+
+            let parent = read_le32(bytes, op_off.wrapping_add(8))
+            let before = read_le32(bytes, op_off.wrapping_add(12))
+            let slot_id = read_le32(bytes, op_off.wrapping_add(16))
+            let prim = read_u8(bytes, op_off.wrapping_add(20))
+            let role = read_u8(bytes, op_off.wrapping_add(21))
+            let bflags = read_u8(bytes, op_off.wrapping_add(22))
+            let hlevel = read_u8(bytes, op_off.wrapping_add(23))
+            let name_end = read_le32(bytes, op_off.wrapping_add(24))
+            let name_len = read_le32(bytes, op_off.wrapping_add(28))
+            let rdesc_end = read_le32(bytes, op_off.wrapping_add(32))
+            let rdesc_len = read_le32(bytes, op_off.wrapping_add(36))
+
+            let name_src = if name_len > 0 { bytes.wrapping_add(len.wrapping_sub(name_end as usize)) } else { 0 }
+            let rdesc_src = if rdesc_len > 0 { bytes.wrapping_add(len.wrapping_sub(rdesc_end as usize)) } else { 0 }
+
+            let mut depth: u32 = 1
+            if parent == 0 {
+                st.roots = vec_insert_before_u32(st.roots, id, before)
+            } else {
+                let pslot = map_lookup_slot(st, parent)
+                let mut pnode = node_at(st.nodes, (pslot - 1) as i64)
+                depth = pnode.depth + 1
+                pnode.children = vec_insert_before_u32(pnode.children, id, before)
+                let _ = st.nodes.set((pslot - 1) as i64, pnode)
+            }
+
+            let node_gen = st.next_generation
+            st.next_generation = st.next_generation + 1
+            let new_node = SceneNode {
+                alive: true,
+                id: id,
+                parent: parent,
+                depth: depth,
+                structural_slot_id: slot_id,
+                generation: node_gen,
+                created_epoch: cur_epoch,
+                primitive: prim,
+                role: role,
+                boundary_flags: bflags,
+                heading_level: hlevel,
+                repaint_layer: (bflags & BOUNDARY_REPAINT_LAYER) != 0,
+                tabular_nums: 0,
+                bounds: zero_rect(),
+                border_width: 0.0,
+                paint_order: 0,
+                target_comp: identity_composite(),
+                presented_comp: identity_composite(),
+                paint: empty_paint(),
+                font_token: 0,
+                font_size: 14.0,
+                text_origin_x: 0.0,
+                text_origin_y: 0.0,
+                prepared_text_index: 0,
+                children: Vec[u32].new(),
+                name_ptr: alloc_copy_bytes_nul(name_src, name_len),
+                name_len: name_len,
+                role_desc_ptr: alloc_copy_bytes_nul(rdesc_src, rdesc_len),
+                role_desc_len: rdesc_len,
+                text_ptr: alloc_empty_cstr(),
+                text_len: 0,
+                spans_ptr: 0,
+                span_count: 0,
+                edit_focused: false,
+                edit_composing: false,
+                deferred: DeferredText {
+                    pending: false, text_ptr: 0, text_len: 0, font_token: 0, font_size: 14.0,
+                    origin_x: 0.0, origin_y: 0.0, prepared_idx: 0, tabular_nums: 0,
+                },
+                spring: default_spring_state(),
+            }
+
+            let slot_idx: u32 = if st.free_slots.len() > 0 {
+                let idx = (st.free_slots.pop() ?? 0)
+                let _ = st.nodes.set(idx as i64, new_node)
+                idx
+            } else {
+                let idx = st.nodes.len() as u32
+                st.nodes.push(new_node)
+                idx
+            }
+            st = map_set_slot(st, id, slot_idx + 1)
+            st.live_count = st.live_count + 1
+        } else if opcode == OP_REMOVE_NODE {
+            stats.dirty_tree = stats.dirty_tree + 1
+            stats.removes = stats.removes + 1
+            stats.structural = 1
+            stats.geometry_changed = 1
+            st = commit_remove_subtree(st, id)
+        } else if opcode == OP_MOVE_NODE {
+            stats.dirty_tree = stats.dirty_tree + 1
+            stats.moves = stats.moves + 1
+            stats.structural = 1
+            stats.geometry_changed = 1
+            let parent = read_le32(bytes, op_off.wrapping_add(8))
+            let before = read_le32(bytes, op_off.wrapping_add(12))
+            let pslot = map_lookup_slot(st, parent)
+            let mut pnode = node_at(st.nodes, (pslot - 1) as i64)
+            pnode.children = vec_remove_u32(pnode.children, id)
+            pnode.children = vec_insert_before_u32(pnode.children, id, before)
+            let _ = st.nodes.set((pslot - 1) as i64, pnode)
+        } else if opcode == OP_SET_COMPOSITE {
+            stats.dirty_composite = stats.dirty_composite + 1
+            stats.composite_ops = stats.composite_ops + 1
+            stats.geometry_changed = 1
+            let slot = map_lookup_slot(st, id)
+            let mut node = node_at(st.nodes, (slot - 1) as i64)
+            let mut c = SceneCompositeC {
+                a: read_f32(bytes, op_off.wrapping_add(8), st.scratch_ptr),
+                b: read_f32(bytes, op_off.wrapping_add(12), st.scratch_ptr),
+                c: read_f32(bytes, op_off.wrapping_add(16), st.scratch_ptr),
+                d: read_f32(bytes, op_off.wrapping_add(20), st.scratch_ptr),
+                tx: read_f32(bytes, op_off.wrapping_add(24), st.scratch_ptr),
+                ty: read_f32(bytes, op_off.wrapping_add(28), st.scratch_ptr),
+                opacity: read_f32(bytes, op_off.wrapping_add(32), st.scratch_ptr),
+                scroll_x: read_f32(bytes, op_off.wrapping_add(36), st.scratch_ptr),
+                scroll_y: read_f32(bytes, op_off.wrapping_add(40), st.scratch_ptr),
+            }
+            if (res0 & HAS_SCROLL_FLAGS) != 0 {
+                if (res0 & SCROLL_X_CHANGED) == 0 { c.scroll_x = node.presented_comp.scroll_x }
+                if (res0 & SCROLL_Y_CHANGED) == 0 { c.scroll_y = node.presented_comp.scroll_y }
+            }
+            let allow_auto = auto_spring && (node.created_epoch < cur_epoch)
+            node = retarget_node_composite(node, c, allow_auto)
+            let _ = st.nodes.set((slot - 1) as i64, node)
+        } else if opcode == OP_SET_PAINT {
+            stats.dirty_paint = stats.dirty_paint + 1
+            stats.paint_ops = stats.paint_ops + 1
+            let slot = map_lookup_slot(st, id)
+            let mut node = node_at(st.nodes, (slot - 1) as i64)
+            node.paint = ScenePaintC {
+                bg: read_le32(bytes, op_off.wrapping_add(8)),
+                color: read_le32(bytes, op_off.wrapping_add(12)),
+                border_color: read_le32(bytes, op_off.wrapping_add(16)),
+                shadow: read_le32(bytes, op_off.wrapping_add(20)),
+                backdrop: read_le32(bytes, op_off.wrapping_add(24)),
+                radius: read_f32(bytes, op_off.wrapping_add(28), st.scratch_ptr),
+            }
+            let _ = st.nodes.set((slot - 1) as i64, node)
+        } else if opcode == OP_SET_BOUNDS {
+            stats.dirty_layout = stats.dirty_layout + 1
+            stats.bounds_ops = stats.bounds_ops + 1
+            stats.geometry_changed = 1
+            let slot = map_lookup_slot(st, id)
+            let mut node = node_at(st.nodes, (slot - 1) as i64)
+            node.bounds = SceneRectC {
+                x: read_f32(bytes, op_off.wrapping_add(8), st.scratch_ptr),
+                y: read_f32(bytes, op_off.wrapping_add(12), st.scratch_ptr),
+                w: read_f32(bytes, op_off.wrapping_add(16), st.scratch_ptr),
+                h: read_f32(bytes, op_off.wrapping_add(20), st.scratch_ptr),
+            }
+            node.border_width = read_f32(bytes, op_off.wrapping_add(24), st.scratch_ptr)
+            node.paint_order = read_le32(bytes, op_off.wrapping_add(28))
+            let _ = st.nodes.set((slot - 1) as i64, node)
+        } else if opcode == OP_SET_TEXT {
+            stats.dirty_layout = stats.dirty_layout + 1
+            stats.text_ops = stats.text_ops + 1
+            let slot = map_lookup_slot(st, id)
+            let mut node = node_at(st.nodes, (slot - 1) as i64)
+            let t_end = read_le32(bytes, op_off.wrapping_add(8))
+            let t_len = read_le32(bytes, op_off.wrapping_add(12))
+            let ftok = read_le32(bytes, op_off.wrapping_add(16))
+            let fsize = read_f32(bytes, op_off.wrapping_add(20), st.scratch_ptr)
+            let prep_idx = read_le32(bytes, op_off.wrapping_add(24))
+            let ox = read_f32(bytes, op_off.wrapping_add(28), st.scratch_ptr)
+            let oy = read_f32(bytes, op_off.wrapping_add(32), st.scratch_ptr)
+            let tab: u8 = if read_le32(bytes, op_off.wrapping_add(36)) != 0 { 1 } else { 0 }
+            let t_src = if t_len > 0 { bytes.wrapping_add(len.wrapping_sub(t_end as usize)) } else { 0 }
+            let copied_ptr = alloc_copy_bytes_nul(t_src, t_len)
+
+            if node_is_editing(st, node) {
+                if node.deferred.text_ptr != 0 { unsafe { kova_pal_free(node.deferred.text_ptr) } }
+                node.deferred = DeferredText {
+                    pending: true,
+                    text_ptr: copied_ptr,
+                    text_len: t_len,
+                    font_token: ftok,
+                    font_size: fsize,
+                    origin_x: ox,
+                    origin_y: oy,
+                    prepared_idx: prep_idx,
+                    tabular_nums: tab,
+                }
+            } else {
+                if node.deferred.text_ptr != 0 {
+                    unsafe { kova_pal_free(node.deferred.text_ptr) }
+                    node.deferred.text_ptr = 0
+                }
+                node.deferred.pending = false
+                if node.text_ptr != 0 { unsafe { kova_pal_free(node.text_ptr) } }
+                node.text_ptr = copied_ptr
+                node.text_len = t_len
+                node.font_token = ftok
+                node.font_size = fsize
+                node.prepared_text_index = prep_idx
+                node.text_origin_x = ox
+                node.text_origin_y = oy
+                node.tabular_nums = tab
+            }
+            let _ = st.nodes.set((slot - 1) as i64, node)
+        } else if opcode == OP_SET_REPAINT_LAYER {
+            stats.dirty_paint = stats.dirty_paint + 1
+            stats.repaint_layer_ops = stats.repaint_layer_ops + 1
+            let slot = map_lookup_slot(st, id)
+            let mut node = node_at(st.nodes, (slot - 1) as i64)
+            node.repaint_layer = read_le32(bytes, op_off.wrapping_add(8)) != 0
+            if node.repaint_layer {
+                node.boundary_flags = node.boundary_flags | BOUNDARY_REPAINT_LAYER
+            } else {
+                node.boundary_flags = node.boundary_flags & (255 - BOUNDARY_REPAINT_LAYER)
+            }
+            let _ = st.nodes.set((slot - 1) as i64, node)
+        } else if opcode == OP_SET_NAME {
+            stats.dirty_paint = stats.dirty_paint + 1
+            let slot = map_lookup_slot(st, id)
+            let mut node = node_at(st.nodes, (slot - 1) as i64)
+            let n_end = read_le32(bytes, op_off.wrapping_add(8))
+            let n_len = read_le32(bytes, op_off.wrapping_add(12))
+            let n_src = if n_len > 0 { bytes.wrapping_add(len.wrapping_sub(n_end as usize)) } else { 0 }
+            if node.name_ptr != 0 { unsafe { kova_pal_free(node.name_ptr) } }
+            node.name_ptr = alloc_copy_bytes_nul(n_src, n_len)
+            node.name_len = n_len
+            let _ = st.nodes.set((slot - 1) as i64, node)
+        } else if opcode == OP_SET_TEXT_SPANS {
+            stats.dirty_paint = stats.dirty_paint + 1
+            let slot = map_lookup_slot(st, id)
+            let mut node = node_at(st.nodes, (slot - 1) as i64)
+            let s_end = read_le32(bytes, op_off.wrapping_add(8))
+            let s_cnt = read_le32(bytes, op_off.wrapping_add(12))
+            let s_src = if s_cnt > 0 { bytes.wrapping_add(len.wrapping_sub(s_end as usize)) } else { 0 }
+            if node.spans_ptr != 0 { unsafe { kova_pal_free(node.spans_ptr) } }
+            node.spans_ptr = alloc_copy_spans(s_src, s_cnt)
+            node.span_count = s_cnt
+            let _ = st.nodes.set((slot - 1) as i64, node)
+        }
+        i = i + 1
+    }
+
+    stats.retired_count = st.retired_last.len() as u32
+    if stats.geometry_changed != 0 {
+        st.geometry_dirty = true
+    }
+    unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+    if out_stats != 0 {
+        unsafe { ptr_store[SceneApplyStatsC](out_stats as i64, 0, stats) }
+    }
+    return SCENE_OK
+}
+
+// ---------------------------------------------------------------------------
+// Human-editing deferred text guard exports
+// ---------------------------------------------------------------------------
+
+@export
+pub fn kova_scene_set_global_editing(scene: usize, editing: bool) -> void {
+    if scene == 0 { return }
+    let mut st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    st.global_editing = editing
+    unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+}
+
+@export
+pub fn kova_scene_set_node_editing(scene: usize, node_id: u32, focused: bool, composing: bool) -> bool {
+    if scene == 0 { return false }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let slot = map_lookup_slot(st, node_id)
+    if slot == 0 { return false }
+    let mut node = node_at(st.nodes, (slot - 1) as i64)
+    if node.primitive != PRIM_INPUT { return false }
+    node.edit_focused = focused
+    node.edit_composing = composing
+    let _ = st.nodes.set((slot - 1) as i64, node)
+    unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+    return true
+}
+
+@export
+pub fn kova_scene_is_node_editing(scene: usize, node_id: u32) -> bool {
+    if scene == 0 { return false }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let slot = map_lookup_slot(st, node_id)
+    if slot == 0 { return false }
+    let node = node_at(st.nodes, (slot - 1) as i64)
+    return node_is_editing(st, node)
+}
+
+@export
+pub fn kova_scene_deferred_text_count(scene: usize) -> u32 {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let mut cnt: u32 = 0
+    let mut i: i64 = 0
+    while i < st.nodes.len() {
+        match st.nodes.get(i) {
+            Some(n) => { if n.alive && n.deferred.pending { cnt = cnt + 1 } }
+            None => {}
+        }
+        i = i + 1
+    }
+    return cnt
+}
+
+@export
+pub fn kova_scene_flush_deferred_text(scene: usize) -> u32 {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let mut flushed: u32 = 0
+    let mut i: i64 = 0
+    while i < st.nodes.len() {
+        match st.nodes.get(i) {
+            Some(mut n) => {
+                if n.alive && n.deferred.pending && !node_is_editing(st, n) {
+                    if n.text_ptr != 0 { unsafe { kova_pal_free(n.text_ptr) } }
+                    n.text_ptr = n.deferred.text_ptr
+                    n.text_len = n.deferred.text_len
+                    n.font_token = n.deferred.font_token
+                    n.font_size = n.deferred.font_size
+                    n.text_origin_x = n.deferred.origin_x
+                    n.text_origin_y = n.deferred.origin_y
+                    n.prepared_text_index = n.deferred.prepared_idx
+                    n.tabular_nums = n.deferred.tabular_nums
+                    n.deferred.text_ptr = 0
+                    n.deferred.pending = false
+                    let _ = st.nodes.set(i, n)
+                    flushed = flushed + 1
+                }
+            }
+            None => {}
+        }
+        i = i + 1
+    }
+    unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+    return flushed
+}
+
+// ---------------------------------------------------------------------------
+// Node table queries
+// ---------------------------------------------------------------------------
+
+@export
+pub fn kova_scene_node_count(scene: usize) -> u32 {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    return st.live_count
+}
+
+@export
+pub fn kova_scene_root(scene: usize) -> u32 {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    if st.roots.len() == 0 { return 0 }
+    return st.roots.get(0) ?? 0
+}
+
+@export
+pub fn kova_scene_roots(scene: usize, out_ids: usize, cap: u32) -> u32 {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let total = st.roots.len() as u32
+    if out_ids != 0 && cap > 0 {
+        let n = if total < cap { total } else { cap }
+        let mut i: u32 = 0
+        while i < n {
+            let v = st.roots.get(i as i64) ?? 0
+            unsafe { ptr_store[u32]((out_ids.wrapping_add((i as usize).wrapping_mul(4))) as i64, 0, v) }
+            i = i + 1
+        }
+    }
+    return total
+}
+
+@export
+pub fn kova_scene_contains(scene: usize, node_id: u32) -> bool {
+    if scene == 0 { return false }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    return map_lookup_slot(st, node_id) != 0
+}
+
+@export
+pub fn kova_scene_get_node(scene: usize, node_id: u32, out_node: usize) -> bool {
+    if scene == 0 { return false }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let slot = map_lookup_slot(st, node_id)
+    if slot == 0 { return false }
+    if out_node != 0 {
+        let n = node_at(st.nodes, (slot - 1) as i64)
+        let snap = SceneNodeSnapshotC {
+            generation: n.generation,
+            id: n.id,
+            parent: n.parent,
+            depth: n.depth,
+            structural_slot_id: n.structural_slot_id,
+            primitive: n.primitive,
+            role: n.role,
+            boundary_flags: n.boundary_flags,
+            heading_level: n.heading_level,
+            repaint_layer: if n.repaint_layer { 1 } else { 0 },
+            tabular_nums: n.tabular_nums,
+            focusable: if is_focusable(n.primitive, n.role) { 1 } else { 0 },
+            pad0: 0,
+            bounds: n.bounds,
+            border_width: n.border_width,
+            paint_order: n.paint_order,
+            target_composite: n.target_comp,
+            presented_composite: n.presented_comp,
+            paint: n.paint,
+            font_token: n.font_token,
+            font_size: n.font_size,
+            text_origin_x: n.text_origin_x,
+            text_origin_y: n.text_origin_y,
+            prepared_text_index: n.prepared_text_index,
+            child_count: n.children.len() as u32,
+            name_len: n.name_len,
+            role_desc_len: n.role_desc_len,
+            text_len: n.text_len,
+            span_count: n.span_count,
+        }
+        unsafe { ptr_store[SceneNodeSnapshotC](out_node as i64, 0, snap) }
+    }
+    return true
+}
+
+@export
+pub fn kova_scene_children(scene: usize, node_id: u32, out_ids: usize, cap: u32) -> u32 {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let slot = map_lookup_slot(st, node_id)
+    if slot == 0 { return 0 }
+    let n = node_at(st.nodes, (slot - 1) as i64)
+    let total = n.children.len() as u32
+    if out_ids != 0 && cap > 0 {
+        let cnt = if total < cap { total } else { cap }
+        let mut i: u32 = 0
+        while i < cnt {
+            let cid = n.children.get(i as i64) ?? 0
+            unsafe { ptr_store[u32]((out_ids.wrapping_add((i as usize).wrapping_mul(4))) as i64, 0, cid) }
+            i = i + 1
+        }
+    }
+    return total
+}
+
+@export
+pub fn kova_scene_paint_children(scene: usize, node_id: u32, out_ids: usize, cap: u32) -> u32 {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let slot = map_lookup_slot(st, node_id)
+    if slot == 0 { return 0 }
+    let n = node_at(st.nodes, (slot - 1) as i64)
+    let ord = ordered_children_ids(st, n.children)
+    let total = ord.len() as u32
+    if out_ids != 0 && cap > 0 {
+        let cnt = if total < cap { total } else { cap }
+        let mut i: u32 = 0
+        while i < cnt {
+            let cid = ord.get(i as i64) ?? 0
+            unsafe { ptr_store[u32]((out_ids.wrapping_add((i as usize).wrapping_mul(4))) as i64, 0, cid) }
+            i = i + 1
+        }
+    }
+    return total
+}
+
+@export
+pub fn kova_scene_preorder(scene: usize, out_ids: usize, cap: u32) -> u32 {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let order = collect_preorder_ids(st)
+    let total = order.len() as u32
+    if out_ids != 0 && cap > 0 {
+        let cnt = if total < cap { total } else { cap }
+        let mut i: u32 = 0
+        while i < cnt {
+            let id = order.get(i as i64) ?? 0
+            unsafe { ptr_store[u32]((out_ids.wrapping_add((i as usize).wrapping_mul(4))) as i64, 0, id) }
+            i = i + 1
+        }
+    }
+    return total
+}
+
+@export
+pub fn kova_scene_retired_nodes(scene: usize, out_ids: usize, cap: u32) -> u32 {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let total = st.retired_last.len() as u32
+    if out_ids != 0 && cap > 0 {
+        let cnt = if total < cap { total } else { cap }
+        let mut i: u32 = 0
+        while i < cnt {
+            let id = st.retired_last.get(i as i64) ?? 0
+            unsafe { ptr_store[u32]((out_ids.wrapping_add((i as usize).wrapping_mul(4))) as i64, 0, id) }
+            i = i + 1
+        }
+    }
+    return total
+}
+
+@export
+pub fn kova_scene_node_name(scene: usize, node_id: u32, out_len: usize) -> usize {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let slot = map_lookup_slot(st, node_id)
+    if slot == 0 { return 0 }
+    let n = node_at(st.nodes, (slot - 1) as i64)
+    if out_len != 0 { unsafe { ptr_store[u32](out_len as i64, 0, n.name_len) } }
+    return n.name_ptr
+}
+
+@export
+pub fn kova_scene_node_role_desc(scene: usize, node_id: u32, out_len: usize) -> usize {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let slot = map_lookup_slot(st, node_id)
+    if slot == 0 { return 0 }
+    let n = node_at(st.nodes, (slot - 1) as i64)
+    if out_len != 0 { unsafe { ptr_store[u32](out_len as i64, 0, n.role_desc_len) } }
+    return n.role_desc_ptr
+}
+
+@export
+pub fn kova_scene_node_text(scene: usize, node_id: u32, out_len: usize) -> usize {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let slot = map_lookup_slot(st, node_id)
+    if slot == 0 { return 0 }
+    let n = node_at(st.nodes, (slot - 1) as i64)
+    if out_len != 0 { unsafe { ptr_store[u32](out_len as i64, 0, n.text_len) } }
+    return n.text_ptr
+}
+
+@export
+pub fn kova_scene_node_text_spans(scene: usize, node_id: u32, out_count: usize) -> usize {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let slot = map_lookup_slot(st, node_id)
+    if slot == 0 { return 0 }
+    let n = node_at(st.nodes, (slot - 1) as i64)
+    if out_count != 0 { unsafe { ptr_store[u32](out_count as i64, 0, n.span_count) } }
+    return n.spans_ptr
+}
+
+@export
+pub fn kova_scene_set_scroll_offset(scene: usize, node_id: u32, scroll_x: f32, scroll_y: f32) -> bool {
+    if scene == 0 || !is_finite_f32(scroll_x) || !is_finite_f32(scroll_y) { return false }
+    let mut st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let slot = map_lookup_slot(st, node_id)
+    if slot == 0 { return false }
+    let mut n = node_at(st.nodes, (slot - 1) as i64)
+    n.target_comp.scroll_x = scroll_x
+    n.target_comp.scroll_y = scroll_y
+    n.presented_comp.scroll_x = scroll_x
+    n.presented_comp.scroll_y = scroll_y
+    let _ = st.nodes.set((slot - 1) as i64, n)
+    st.geometry_dirty = true
+    unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+    return true
+}
+
+@export
+pub fn kova_scene_set_node_composite_prop(scene: usize, node_id: u32, prop_kind: u32, value: f32) -> bool {
+    if scene == 0 || !is_finite_f32(value) || prop_kind > 2 { return false }
+    let mut st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let slot = map_lookup_slot(st, node_id)
+    if slot == 0 { return false }
+    let mut n = node_at(st.nodes, (slot - 1) as i64)
+    if prop_kind == 0 {
+        n.target_comp.opacity = value
+        n.presented_comp.opacity = value
+    } else if prop_kind == 1 {
+        n.target_comp.scroll_x = value
+        n.presented_comp.scroll_x = value
+    } else {
+        n.target_comp.scroll_y = value
+        n.presented_comp.scroll_y = value
+    }
+    let _ = st.nodes.set((slot - 1) as i64, n)
+    st.geometry_dirty = true
+    unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// RenderPass & 16x16 CSR Spatial Hit-Testing exports
+// ---------------------------------------------------------------------------
+
+@export
+pub fn kova_scene_mark_geometry_dirty(scene: usize) -> void {
+    if scene == 0 { return }
+    let mut st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    st.geometry_dirty = true
+    unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+}
+
+@export
+pub fn kova_scene_build_render_pass(scene: usize, vx: f32, vy: f32, vw: f32, vh: f32, out_batch: usize) -> bool {
+    if scene == 0 { return false }
+    let vp = SceneRectC { x: vx, y: vy, w: vw, h: vh }
+    if !valid_rect_impl(vp) { return false }
+    let mut st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    st = rebuild_render_pass_and_grid(st, vp)
+    unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+    if out_batch != 0 {
+        let batch = RenderPassBatchC {
+            ops: st.pass_ops_ptr,
+            count: st.pass_ops_len,
+            pad0: 0,
+            viewport: vp,
+        }
+        unsafe { ptr_store[RenderPassBatchC](out_batch as i64, 0, batch) }
+    }
+    return true
+}
+
+@export
+pub fn kova_scene_find_pass_op(scene: usize, node_id: u32, out_op: usize) -> bool {
+    if scene == 0 || node_id == 0 { return false }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let stride = sizeof[RenderPassOpC]() as usize
+    let mut i: u32 = 0
+    while i < st.pass_ops_len {
+        if (st.pass_node_ids.get(i as i64) ?? 0) == node_id {
+            if out_op != 0 {
+                let op = unsafe { ptr_load[RenderPassOpC]((st.pass_ops_ptr.wrapping_add((i as usize).wrapping_mul(stride))) as i64, 0) }
+                unsafe { ptr_store[RenderPassOpC](out_op as i64, 0, op) }
+            }
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@export
+pub fn kova_scene_hit_test(
+    scene: usize,
+    vx: f32, vy: f32, vw: f32, vh: f32,
+    x: f32, y: f32,
+    out_op: usize, out_local_x: usize, out_local_y: usize,
+) -> u32 {
+    if scene == 0 || !is_finite_f32(x) || !is_finite_f32(y) { return 0 }
+    let vp = SceneRectC { x: vx, y: vy, w: vw, h: vh }
+    if !valid_rect_impl(vp) { return 0 }
+    let mut st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    st = rebuild_render_pass_and_grid(st, vp)
+    unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+
+    let stride = sizeof[RenderPassOpC]() as usize
+    if st.grid_ready {
+        if !rect_contains(st.indexed_vp, x, y) { return 0 }
+        let gx = clamp_i32(((x - st.indexed_vp.x) * ((GRID_DIM as f32) / st.indexed_vp.w)) as i32, 0, GRID_DIM - 1)
+        let gy = clamp_i32(((y - st.indexed_vp.y) * ((GRID_DIM as f32) / st.indexed_vp.h)) as i32, 0, GRID_DIM - 1)
+        let cell = (gy * GRID_DIM + gx) as usize
+        let begin = unsafe { ptr_load[u32]((st.grid_offsets_ptr.wrapping_add(cell.wrapping_mul(4))) as i64, 0) }
+        let end = unsafe { ptr_load[u32]((st.grid_offsets_ptr.wrapping_add((cell.wrapping_add(1)).wrapping_mul(4))) as i64, 0) }
+        let mut k = end
+        while k > begin {
+            k = k - 1
+            let idx = st.grid_entries.get(k as i64) ?? 0
+            let op = unsafe { ptr_load[RenderPassOpC]((st.pass_ops_ptr.wrapping_add((idx as usize).wrapping_mul(stride))) as i64, 0) }
+            if !rect_contains(op.clip_rect, x, y) || !rect_contains(op.world_bounds, x, y) {
+                continue
+            }
+            let (ok, lx, ly) = inverse_map_point_impl(op.world_transform, x, y)
+            if ok && rect_contains(op.local_bounds, lx, ly) {
+                if out_op != 0 { unsafe { ptr_store[RenderPassOpC](out_op as i64, 0, op) } }
+                if out_local_x != 0 { unsafe { ptr_store[f32](out_local_x as i64, 0, lx) } }
+                if out_local_y != 0 { unsafe { ptr_store[f32](out_local_y as i64, 0, ly) } }
+                return op.node_id
+            }
+        }
+        return 0
+    }
+
+    let mut k = st.pass_ops_len
+    while k > 0 {
+        k = k - 1
+        let op = unsafe { ptr_load[RenderPassOpC]((st.pass_ops_ptr.wrapping_add((k as usize).wrapping_mul(stride))) as i64, 0) }
+        if op.visible == 0 || !rect_contains(op.clip_rect, x, y) || !rect_contains(op.world_bounds, x, y) {
+            continue
+        }
+        let (ok, lx, ly) = inverse_map_point_impl(op.world_transform, x, y)
+        if ok && rect_contains(op.local_bounds, lx, ly) {
+            if out_op != 0 { unsafe { ptr_store[RenderPassOpC](out_op as i64, 0, op) } }
+            if out_local_x != 0 { unsafe { ptr_store[f32](out_local_x as i64, 0, lx) } }
+            if out_local_y != 0 { unsafe { ptr_store[f32](out_local_y as i64, 0, ly) } }
+            return op.node_id
+        }
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Spring physics exports
+// ---------------------------------------------------------------------------
+
+@export
+pub fn kova_scene_step_spring_1d(
+    inout_value: usize,
+    inout_velocity: usize,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    dt_sec: f32,
+    epsilon: f32,
+) -> bool {
+    if inout_value == 0 || inout_velocity == 0 { return true }
+    let val = unsafe { ptr_load[f32](inout_value as i64, 0) }
+    let vel = unsafe { ptr_load[f32](inout_velocity as i64, 0) }
+    if val == target && vel == 0.0 { return true }
+    if !(dt_sec > 0.0) || !is_finite_f32(dt_sec) { return false }
+    let (nval, nvel, settled) = step_euler_1d(val, vel, target, stiffness, damping, dt_sec, epsilon)
+    unsafe {
+        ptr_store[f32](inout_value as i64, 0, nval)
+        ptr_store[f32](inout_velocity as i64, 0, nvel)
+    }
+    return settled
+}
+
+@export
+pub fn kova_scene_configure_node_spring(
+    scene: usize,
+    node_id: u32,
+    stiffness: f32,
+    damping: f32,
+    omega_rad_s: f32,
+) -> bool {
+    if scene == 0 || !is_finite_f32(stiffness) || !is_finite_f32(damping) || !is_finite_f32(omega_rad_s) {
+        return false
+    }
+    if stiffness < 0.0 || damping < 0.0 || omega_rad_s < 0.0 { return false }
+    let mut st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let slot = map_lookup_slot(st, node_id)
+    if slot == 0 { return false }
+    let mut n = node_at(st.nodes, (slot - 1) as i64)
+    let mut sp = default_spring_state()
+    if omega_rad_s > 0.0 {
+        sp.mode = 2
+        sp.omega = omega_rad_s
+    } else if stiffness > 0.0 {
+        sp.mode = 1
+        sp.stiffness = stiffness
+        sp.damping = damping
+    } else {
+        sp.mode = 0
+        n.presented_comp = n.target_comp
+    }
+    n.spring = sp
+    let _ = st.nodes.set((slot - 1) as i64, n)
+    st.geometry_dirty = true
+    unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+    return true
+}
+
+@export
+pub fn kova_scene_step_springs(scene: usize, dt_sec: f32) -> u32 {
+    if scene == 0 || !is_finite_f32(dt_sec) || dt_sec < 0.0 { return 0 }
+    let mut st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let mut active_cnt: u32 = 0
+    let mut any_stepped = false
+    let mut i: i64 = 0
+    while i < st.nodes.len() {
+        match st.nodes.get(i) {
+            Some(mut n) => {
+                if n.alive && n.spring.active {
+                    if dt_sec > 0.0 {
+                        n = step_node_spring(n, dt_sec)
+                        let _ = st.nodes.set(i, n)
+                        any_stepped = true
+                    }
+                    if n.spring.active {
+                        active_cnt = active_cnt + 1
+                    }
+                }
+            }
+            None => {}
+        }
+        i = i + 1
+    }
+    if any_stepped {
+        st.geometry_dirty = true
+        unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+    }
+    return active_cnt
+}
+
+@export
+pub fn kova_scene_springs_active(scene: usize) -> bool {
+    if scene == 0 { return false }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let mut i: i64 = 0
+    while i < st.nodes.len() {
+        match st.nodes.get(i) {
+            Some(n) => { if n.alive && n.spring.active { return true } }
+            None => {}
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Focus Ring, Accessibility JSON & Semantic Agent Query/Act exports
+// ---------------------------------------------------------------------------
+
+@export
+pub fn kova_scene_focus(scene: usize, node_id: u32) -> bool {
+    if scene == 0 { return false }
+    let mut st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    if node_id != 0 && map_lookup_slot(st, node_id) == 0 { return false }
+    st.focused_id = node_id
+    unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+    return true
+}
+
+@export
+pub fn kova_scene_focused_node(scene: usize) -> u32 {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    return st.focused_id
+}
+
+@export
+pub fn kova_scene_focus_ancestor(scene: usize, hit_node_id: u32) -> u32 {
+    if scene == 0 { return 0 }
+    let mut st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let mut cur = hit_node_id
+    while cur != 0 {
+        let slot = map_lookup_slot(st, cur)
+        if slot == 0 { break }
+        let n = node_at(st.nodes, (slot - 1) as i64)
+        if is_focusable(n.primitive, n.role) {
+            st.focused_id = cur
+            unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+            return cur
+        }
+        cur = n.parent
+    }
+    return st.focused_id
+}
+
+@export
+pub fn kova_scene_tab_step(scene: usize, backward: bool) -> u32 {
+    if scene == 0 { return 0 }
+    let mut st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let order = collect_preorder_ids(st)
+    let ring = Vec[u32].new()
+    let mut i: i64 = 0
+    while i < order.len() {
+        let id = order.get(i) ?? 0
+        let slot = map_lookup_slot(st, id)
+        if slot != 0 {
+            let n = node_at(st.nodes, (slot - 1) as i64)
+            if is_focusable(n.primitive, n.role) {
+                ring.push(id)
+            }
+        }
+        i = i + 1
+    }
+    let m = ring.len()
+    if m == 0 {
+        st.focused_id = 0
+        unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+        return 0
+    }
+    let mut cur_idx: i64 = -1
+    i = 0
+    while i < m {
+        if (ring.get(i) ?? 0) == st.focused_id {
+            cur_idx = i
+            break
+        }
+        i = i + 1
+    }
+    let next_idx: i64 = if cur_idx < 0 {
+        if backward { m - 1 } else { 0 }
+    } else if backward {
+        (cur_idx + m - 1) % m
+    } else {
+        (cur_idx + 1) % m
+    }
+    let next_id = ring.get(next_idx) ?? 0
+    st.focused_id = next_id
+    unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+    return next_id
+}
+
+@export
+pub fn kova_scene_accessibility_json(scene: usize, apple_ax_format: bool, out_buf: usize, buf_cap: usize) -> usize {
+    if scene == 0 { return write_out_cstr("null", out_buf, buf_cap) }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    if apple_ax_format {
+        let b = sb_new()
+        sb_str(b, "{\"role\":\"AXGroup\",\"label\":\"\",\"children\":[")
+        let mut i: i64 = 0
+        while i < st.roots.len() {
+            if i > 0 { sb_byte(b, 44) }
+            emit_a11y_subtree(b, st, st.roots.get(i) ?? 0, true)
+            i = i + 1
+        }
+        sb_str(b, "]}")
+        return write_out_cstr(sb_finish(b), out_buf, buf_cap)
+    }
+    if st.roots.len() == 0 {
+        return write_out_cstr("null", out_buf, buf_cap)
+    }
+    let b = sb_new()
+    if st.roots.len() == 1 {
+        emit_a11y_subtree(b, st, st.roots.get(0) ?? 0, false)
+    } else {
+        sb_byte(b, 91)
+        let mut i: i64 = 0
+        while i < st.roots.len() {
+            if i > 0 { sb_byte(b, 44) }
+            emit_a11y_subtree(b, st, st.roots.get(i) ?? 0, false)
+            i = i + 1
+        }
+        sb_byte(b, 93)
+    }
+    return write_out_cstr(sb_finish(b), out_buf, buf_cap)
+}
+
+@export
+pub fn kova_scene_agent_snapshot_json(scene: usize, out_buf: usize, buf_cap: usize) -> usize {
+    if scene == 0 { return write_out_cstr("[]", out_buf, buf_cap) }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let order = collect_preorder_ids(st)
+    let b = sb_new()
+    sb_byte(b, 91)
+    let mut emitted: i64 = 0
+    let mut i: i64 = 0
+    while i < order.len() {
+        let id = order.get(i) ?? 0
+        let slot = map_lookup_slot(st, id)
+        if slot != 0 {
+            let n = node_at(st.nodes, (slot - 1) as i64)
+            if emitted > 0 { sb_byte(b, 44) }
+            emit_agent_entry(b, n)
+            emitted = emitted + 1
+        }
+        i = i + 1
+    }
+    sb_byte(b, 93)
+    return write_out_cstr(sb_finish(b), out_buf, buf_cap)
+}
+
+@export
+pub fn kova_scene_agent_query_json(
+    scene: usize,
+    query_utf8: usize,
+    query_len: usize,
+    out_buf: usize,
+    buf_cap: usize,
+) -> usize {
+    if scene == 0 { return write_out_cstr("{\"ok\":true,\"entries\":[]}", out_buf, buf_cap) }
+    let st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    let qraw = ptr_to_string_len(query_utf8, query_len)
+    let needle_text = extract_json_field(qraw, "text")
+    let needle_kind = extract_json_field(qraw, "kind")
+    let order = collect_preorder_ids(st)
+    let b = sb_new()
+    sb_str(b, "{\"ok\":true,\"entries\":[")
+    let mut emitted: i64 = 0
+    let mut i: i64 = 0
+    while i < order.len() {
+        let id = order.get(i) ?? 0
+        let slot = map_lookup_slot(st, id)
+        if slot != 0 {
+            let n = node_at(st.nodes, (slot - 1) as i64)
+            let label_s = ptr_to_string_len(n.name_ptr, n.name_len as usize)
+            let text_s = ptr_to_string_len(n.text_ptr, n.text_len as usize)
+            let role_s = role_name_str(n.role)
+            let text_ok = byte_len(needle_text) == 0 ||
+                          str_contains_icase(label_s, needle_text) ||
+                          str_contains_icase(text_s, needle_text)
+            let kind_ok = byte_len(needle_kind) == 0 ||
+                          str_contains_icase(role_s, needle_kind)
+            if text_ok && kind_ok {
+                if emitted > 0 { sb_byte(b, 44) }
+                emit_agent_entry(b, n)
+                emitted = emitted + 1
+            }
+        }
+        i = i + 1
+    }
+    sb_str(b, "]}")
+    return write_out_cstr(sb_finish(b), out_buf, buf_cap)
+}
+
+fn parse_ref_node_id(st: SceneCoreRaw, ref_s: String) -> u32 {
+    let rn = byte_len(ref_s)
+    if rn == 0 { return 0 }
+    // Handle "n<digits>" or "<digits>"
+    let mut pos: i64 = if byte_at(ref_s, 0) == 110 { 1 } else { 0 }
+    if pos < rn {
+        let mut all_digits = true
+        let mut acc: i64 = 0
+        let mut k = pos
+        while k < rn {
+            let ch = byte_at(ref_s, k)
+            if ch < 48 || ch > 57 {
+                all_digits = false
+                break
+            }
+            acc = acc * 10 + ((ch - 48) as i64)
+            if acc > 4294967295 {
+                all_digits = false
+                break
+            }
+            k = k + 1
+        }
+        if all_digits && acc != 0 && map_lookup_slot(st, acc as u32) != 0 {
+            return acc as u32
+        }
+    }
+    // Fallback: match by exact node name
+    let order = collect_preorder_ids(st)
+    let mut i: i64 = 0
+    while i < order.len() {
+        let id = order.get(i) ?? 0
+        let slot = map_lookup_slot(st, id)
+        if slot != 0 {
+            let n = node_at(st.nodes, (slot - 1) as i64)
+            let label_s = ptr_to_string_len(n.name_ptr, n.name_len as usize)
+            if label_s == ref_s { return id }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+@export
+pub fn kova_scene_agent_act_json(
+    scene: usize,
+    req_utf8: usize,
+    req_len: usize,
+    out_buf: usize,
+    buf_cap: usize,
+) -> usize {
+    if scene == 0 {
+        return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"invalid_scene\"}}", out_buf, buf_cap)
+    }
+    let mut st = unsafe { ptr_load[SceneCoreRaw](scene as i64, 0) }
+    if st.global_editing {
+        return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"human_editing\"}}", out_buf, buf_cap)
+    }
+    let raw = ptr_to_string_len(req_utf8, req_len)
+    let ref_s = extract_json_field(raw, "ref")
+    let action_s = extract_json_field(raw, "action")
+    if byte_len(ref_s) == 0 || byte_len(action_s) == 0 {
+        return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"invalid_structure\"}}", out_buf, buf_cap)
+    }
+    let target_id = parse_ref_node_id(st, ref_s)
+    if target_id == 0 {
+        return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"stale_ref\"}}", out_buf, buf_cap)
+    }
+    let slot = map_lookup_slot(st, target_id)
+    let mut node = node_at(st.nodes, (slot - 1) as i64)
+    if node_is_editing(st, node) {
+        return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"human_editing\"}}", out_buf, buf_cap)
+    }
+
+    if action_s == "focus" || action_s == "press" || action_s == "click" {
+        if is_focusable(node.primitive, node.role) {
+            st.focused_id = target_id
+        }
+        unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+    } else if action_s == "set_value" || action_s == "set_text" {
+        let arg_val = extract_json_field(raw, "args")
+        let new_ptr = alloc_cstr(arg_val)
+        if node.text_ptr != 0 { unsafe { kova_pal_free(node.text_ptr) } }
+        node.text_ptr = new_ptr
+        node.text_len = byte_len(arg_val) as u32
+        let _ = st.nodes.set((slot - 1) as i64, node)
+        unsafe { ptr_store[SceneCoreRaw](scene as i64, 0, st) }
+    } else {
+        return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"unknown_action\"}}", out_buf, buf_cap)
+    }
+
+    let b = sb_new()
+    sb_str(b, "{\"ok\":true,\"steps\":[{\"ref\":\"n")
+    sb_i64(b, target_id as i64)
+    sb_str(b, "\",\"action\":")
+    sb_json_str(b, action_s)
+    sb_str(b, "}]}")
+    return write_out_cstr(sb_finish(b), out_buf, buf_cap)
+}

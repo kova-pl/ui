@@ -1,0 +1,1299 @@
+//! Pure-Kova migration of `cdp_router.hpp` and `cdp_router.cpp` (KOV-1454).
+//! Implements HTTP discovery endpoints (`/json/version`, `/json/list`, `/json/protocol`),
+//! browser & page WebSocket client session lifecycle, single-controller / multi-observer
+//! role negotiation, Target.* / Browser.* / KovaDev.dispatch commands, and LIFO domain routing.
+
+package x.dev.cdp_router
+
+import std.collections.{HashMap, Vec}
+import std.internal.rt.{byte_slice_raw}
+import std.text.{byte_at, byte_len}
+import x.dev.dev_session.{
+    CDP_ERR_CAPABILITY_UNSUPPORTED, CDP_ERR_INVALID_REQUEST, CDP_ERR_METHOD_NOT_SUPPORTED,
+    CDP_ERR_PARSE_ERROR, CDP_ERR_STALE_TARGET_OR_SESSION, DevHostLaunchConfig, DevSession,
+    HostMessageEnvelope, WindowKind, WindowTarget, parse_window_kind, window_kind_name,
+}
+import x.dev.ws_http.{
+    JDoc, append_json_escaped, i64_to_str, jdoc_parse, json_quote, str_find, str_starts_with,
+    u64_to_str,
+}
+import x.pal.sys.{sb_byte, sb_finish, sb_i64, sb_new, sb_str}
+
+pub struct CdpOutboundEvent {
+    pub client_id: u64,
+    pub json_payload: String,
+}
+
+pub struct CdpWireBatch {
+    pub reply: String,
+    pub events: Vec[CdpOutboundEvent],
+}
+
+pub struct CdpDomainDispatchContext {
+    pub client_id: u64,
+    pub application_run_id: String,
+    pub process_generation: u64,
+    pub target_id: String,
+    pub cdp_session_id: String,
+    pub session_role: String,
+    pub method: String,
+    pub doc: JDoc,
+    pub params_idx: i64,
+}
+
+pub struct CdpDomainHandlerResult {
+    pub handled: bool,
+    pub ok: bool,
+    pub error_code: i32,
+    pub error_message: String,
+    pub result_json: String,
+    pub events: Vec[CdpOutboundEvent],
+}
+
+pub fn cdp_unhandled() -> CdpDomainHandlerResult {
+    return CdpDomainHandlerResult {
+        handled: false,
+        ok: false,
+        error_code: CDP_ERR_METHOD_NOT_SUPPORTED,
+        error_message: "",
+        result_json: "{}",
+        events: Vec[CdpOutboundEvent].new(),
+    }
+}
+
+pub fn cdp_ok(result_json: String) -> CdpDomainHandlerResult {
+    return CdpDomainHandlerResult {
+        handled: true,
+        ok: true,
+        error_code: 0,
+        error_message: "",
+        result_json: result_json,
+        events: Vec[CdpOutboundEvent].new(),
+    }
+}
+
+pub fn cdp_ok_with_events(result_json: String, events: Vec[CdpOutboundEvent]) -> CdpDomainHandlerResult {
+    return CdpDomainHandlerResult {
+        handled: true,
+        ok: true,
+        error_code: 0,
+        error_message: "",
+        result_json: result_json,
+        events: events,
+    }
+}
+
+pub fn cdp_err(code: i32, msg: String) -> CdpDomainHandlerResult {
+    return CdpDomainHandlerResult {
+        handled: true,
+        ok: false,
+        error_code: code,
+        error_message: msg,
+        result_json: "{}",
+        events: Vec[CdpOutboundEvent].new(),
+    }
+}
+
+pub fn cdp_err_with_events(code: i32, msg: String, events: Vec[CdpOutboundEvent]) -> CdpDomainHandlerResult {
+    return CdpDomainHandlerResult {
+        handled: true,
+        ok: false,
+        error_code: code,
+        error_message: msg,
+        result_json: "{}",
+        events: events,
+    }
+}
+
+pub fn format_rpc_result(id_raw: String, session_id: String, result_obj_json: String) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"id\":")
+    sb_str(b, id_raw)
+    if byte_len(session_id) > 0 {
+        sb_str(b, ",\"sessionId\":")
+        append_json_escaped(b, session_id)
+    }
+    sb_str(b, ",\"result\":")
+    sb_str(b, result_obj_json)
+    sb_byte(b, 125)
+    return sb_finish(b)
+}
+
+pub fn format_rpc_error(id_raw: String, session_id: String, code: i32, message: String) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"id\":")
+    sb_str(b, if byte_len(id_raw) == 0 { "null" } else { id_raw })
+    if byte_len(session_id) > 0 {
+        sb_str(b, ",\"sessionId\":")
+        append_json_escaped(b, session_id)
+    }
+    sb_str(b, ",\"error\":{\"code\":")
+    sb_i64(b, code as i64)
+    sb_str(b, ",\"message\":")
+    append_json_escaped(b, message)
+    sb_str(b, "}}")
+    return sb_finish(b)
+}
+
+pub fn format_cdp_session_event(method: String, session_id: String, params_json: String) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"method\":")
+    append_json_escaped(b, method)
+    sb_str(b, ",\"params\":")
+    sb_str(b, params_json)
+    if byte_len(session_id) > 0 {
+        sb_str(b, ",\"sessionId\":")
+        append_json_escaped(b, session_id)
+    }
+    sb_byte(b, 125)
+    return sb_finish(b)
+}
+
+struct ClientRecord {
+    client_id: u64,
+    discover_targets: bool,
+    default_session_id: String,
+    owned_sessions: Vec[String],
+}
+
+struct SessionRecord {
+    cdp_session_id: String,
+    owner_client_id: u64,
+    application_run_id: String,
+    target_id: String,
+    role: String,
+    process_generation: u64,
+    flatten: bool,
+}
+
+struct DomainHandlerEntry {
+    domain_prefix: String,
+    invoke: fn(DevSession, CdpRouter, CdpDomainDispatchContext) -> CdpDomainHandlerResult,
+}
+
+struct DetachListenerEntry {
+    on_detach: fn(String, String) -> void,
+}
+
+struct CdpRouterCell {
+    next_client_id: u64,
+    action_sequence: u64,
+    clients: Vec[ClientRecord],
+    sessions: Vec[SessionRecord],
+    target_controllers: HashMap[String, String],
+    retired_sessions: HashMap[String, bool],
+    retired_targets: HashMap[String, bool],
+    domain_handlers: Vec[DomainHandlerEntry],
+    detach_listeners: Vec[DetachListenerEntry],
+}
+
+pub struct CdpRouter {
+    session: DevSession,
+    cell: Vec[CdpRouterCell],
+}
+
+pub fn cdp_router_new(session: DevSession) -> CdpRouter {
+    let cell = Vec[CdpRouterCell].new()
+    cell.push(CdpRouterCell {
+        next_client_id: 1,
+        action_sequence: 0,
+        clients: Vec[ClientRecord].new(),
+        sessions: Vec[SessionRecord].new(),
+        target_controllers: HashMap[String, String].new(),
+        retired_sessions: HashMap[String, bool].new(),
+        retired_targets: HashMap[String, bool].new(),
+        domain_handlers: Vec[DomainHandlerEntry].new(),
+        detach_listeners: Vec[DetachListenerEntry].new(),
+    })
+    return CdpRouter { session: session, cell: cell }
+}
+
+fn find_client_idx(clients: Vec[ClientRecord], client_id: u64) -> i64 {
+    let mut i: i64 = 0
+    while i < clients.len() {
+        if clients.index_get(i).client_id == client_id {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn find_session_idx(sessions: Vec[SessionRecord], sid: String) -> i64 {
+    let mut i: i64 = 0
+    while i < sessions.len() {
+        if sessions.index_get(i).cdp_session_id == sid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn remove_owned_session(owned: Vec[String], sid: String) -> Vec[String] {
+    let out = Vec[String].new()
+    let mut i: i64 = 0
+    while i < owned.len() {
+        let cur = owned.index_get(i)
+        if cur != sid {
+            out.push(cur)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn str_gt_lex(a: String, b: String) -> bool {
+    let al = byte_len(a)
+    let bl = byte_len(b)
+    let m = if al < bl { al } else { bl }
+    let mut i: i64 = 0
+    while i < m {
+        let ca = byte_at(a, i)
+        let cb = byte_at(b, i)
+        if ca != cb { return ca > cb }
+        i = i + 1
+    }
+    return al > bl
+}
+
+fn sort_strings_asc(arr: Vec[String]) -> void {
+    let n = arr.len()
+    let mut i: i64 = 1
+    while i < n {
+        let key = arr.index_get(i)
+        let mut j = i - 1
+        while j >= 0 && str_gt_lex(arr.index_get(j), key) {
+            let prev = arr.index_get(j)
+            let _ = arr.set(j + 1, prev)
+            j = j - 1
+        }
+        let _ = arr.set(j + 1, key)
+        i = i + 1
+    }
+}
+
+fn format_target_info_for_window(
+    sessions: Vec[SessionRecord],
+    worktree_id: String,
+    win: WindowTarget,
+) -> String {
+    let mut is_attached = false
+    let mut i: i64 = 0
+    while i < sessions.len() {
+        if sessions.index_get(i).target_id == win.target_id {
+            is_attached = true
+            break
+        }
+        i = i + 1
+    }
+    let b = sb_new()
+    sb_str(b, "{\"targetId\":")
+    append_json_escaped(b, win.target_id)
+    sb_str(b, ",\"type\":")
+    append_json_escaped(b, window_kind_name(win.kind))
+    sb_str(b, ",\"title\":")
+    append_json_escaped(b, win.window_title)
+    sb_str(b, ",\"url\":")
+    append_json_escaped(b, "kova://window/" + win.target_id)
+    sb_str(b, ",\"attached\":")
+    sb_str(b, if is_attached { "true" } else { "false" })
+    sb_str(b, ",\"canAccessOpener\":false,\"browserContextId\":")
+    append_json_escaped(b, worktree_id)
+    sb_byte(b, 125)
+    return sb_finish(b)
+}
+
+fn notify_listeners(listeners: Vec[DetachListenerEntry], sid: String, tid: String) -> void {
+    let mut i: i64 = 0
+    while i < listeners.len() {
+        let l = listeners.index_get(i)
+        l.on_detach(sid, tid)
+        i = i + 1
+    }
+}
+
+fn detach_sessions_for_target_in_cell(
+    st_in: CdpRouterCell,
+    target_id: String,
+    reason: String,
+    out_events: Vec[CdpOutboundEvent],
+) -> (CdpRouterCell, Vec[String]) {
+    let mut st = st_in
+    let _ = st.target_controllers.remove(target_id)
+    let to_remove = Vec[String].new()
+    let mut i: i64 = 0
+    while i < st.sessions.len() {
+        let srec = st.sessions.index_get(i)
+        if srec.target_id == target_id {
+            to_remove.push(srec.cdp_session_id)
+        }
+        i = i + 1
+    }
+    sort_strings_asc(to_remove)
+
+    let detached_pairs = Vec[String].new()
+    let mut k: i64 = 0
+    while k < to_remove.len() {
+        let sid = to_remove.index_get(k)
+        let sidx = find_session_idx(st.sessions, sid)
+        if sidx >= 0 {
+            let srec = st.sessions.index_get(sidx)
+            let params = "{\"sessionId\":" + json_quote(sid) +
+                         ",\"targetId\":" + json_quote(srec.target_id) +
+                         ",\"reason\":" + json_quote(reason) + "}"
+            let cidx = find_client_idx(st.clients, srec.owner_client_id)
+            if cidx >= 0 {
+                let mut crec = st.clients.index_get(cidx)
+                crec.owned_sessions = remove_owned_session(crec.owned_sessions, sid)
+                let _ = st.clients.set(cidx, crec)
+                out_events.push(CdpOutboundEvent {
+                    client_id: srec.owner_client_id,
+                    json_payload: format_cdp_session_event("Target.detachedFromTarget", "", params),
+                })
+            }
+            let _ = st.retired_sessions.insert(sid, true)
+            let _ = st.sessions.remove(sidx)
+            detached_pairs.push(sid)
+            detached_pairs.push(srec.target_id)
+        }
+        k = k + 1
+    }
+    return (st, detached_pairs)
+}
+
+impl CdpRouter {
+    pub fn dev_session(self) -> DevSession {
+        return self.session
+    }
+
+    pub fn register_domain_handler(
+        self,
+        domain_prefix: String,
+        handler: fn(DevSession, CdpRouter, CdpDomainDispatchContext) -> CdpDomainHandlerResult,
+    ) -> void {
+        let st = self.cell.index_get(0)
+        st.domain_handlers.push(DomainHandlerEntry {
+            domain_prefix: domain_prefix,
+            invoke: handler,
+        })
+    }
+
+    pub fn register_session_detach_listener(self, listener: fn(String, String) -> void) -> void {
+        let st = self.cell.index_get(0)
+        st.detach_listeners.push(DetachListenerEntry { on_detach: listener })
+    }
+
+    pub fn connected_client_count(self) -> usize {
+        return self.cell.index_get(0).clients.len() as usize
+    }
+
+    pub fn attached_session_count(self) -> usize {
+        return self.cell.index_get(0).sessions.len() as usize
+    }
+
+    pub fn controller_session_for_target(self, target_id: String) -> String {
+        return self.cell.index_get(0).target_controllers.get(target_id) ?? ""
+    }
+
+    pub fn owner_client_for_session(self, cdp_session_id: String) -> u64 {
+        let st = self.cell.index_get(0)
+        let idx = find_session_idx(st.sessions, cdp_session_id)
+        if idx < 0 { return 0 }
+        return st.sessions.index_get(idx).owner_client_id
+    }
+
+    pub fn is_session_attached(self, cdp_session_id: String) -> bool {
+        let st = self.cell.index_get(0)
+        return find_session_idx(st.sessions, cdp_session_id) >= 0
+    }
+
+    pub fn http_json_version(self) -> String {
+        if !self.session.has_active_process() {
+            return "{\"error\":\"STALE_TARGET_OR_SESSION\"}"
+        }
+        let cfg = self.session.active_config()
+        let caps = self.session.capabilities()
+        let ws = "ws://" + cfg.endpoint_host + ":" + i64_to_str(cfg.endpoint_port as i64) +
+                 "/devtools/browser/" + cfg.application_run_id
+        return "{\"Browser\":" + json_quote(caps.product) +
+               ",\"Protocol-Version\":" + json_quote(caps.protocol_version) +
+               ",\"User-Agent\":" + json_quote(caps.product) +
+               ",\"webSocketDebuggerUrl\":" + json_quote(ws) + "}"
+    }
+
+    pub fn http_json_list(self) -> String {
+        if !self.session.has_active_process() {
+            return "[]"
+        }
+        let cfg = self.session.active_config()
+        let wins = self.session.live_windows()
+        let port_s = i64_to_str(cfg.endpoint_port as i64)
+        let b = sb_new()
+        sb_byte(b, 91)
+        let mut i: i64 = 0
+        while i < wins.len() {
+            if i > 0 { sb_byte(b, 44) }
+            let w = wins.index_get(i)
+            let ws = "ws://" + cfg.endpoint_host + ":" + port_s + "/devtools/page/" + w.target_id
+            sb_str(b, "{\"id\":")
+            append_json_escaped(b, w.target_id)
+            sb_str(b, ",\"title\":")
+            append_json_escaped(b, w.window_title)
+            sb_str(b, ",\"type\":")
+            append_json_escaped(b, window_kind_name(w.kind))
+            sb_str(b, ",\"description\":")
+            append_json_escaped(b, cfg.worktree_id)
+            sb_str(b, ",\"url\":")
+            append_json_escaped(b, "kova://window/" + w.target_id)
+            sb_str(b, ",\"webSocketDebuggerUrl\":")
+            append_json_escaped(b, ws)
+            sb_byte(b, 125)
+            i = i + 1
+        }
+        sb_byte(b, 93)
+        return sb_finish(b)
+    }
+
+    pub fn http_json_protocol(self) -> String {
+        if !self.session.has_active_process() {
+            return "{\"error\":\"STALE_TARGET_OR_SESSION\"}"
+        }
+        return self.session.capabilities().to_cdp_capabilities_json()
+    }
+
+    pub fn connect_browser_client(self, requested_run_id: String) -> (u64, String) {
+        if !self.session.is_ready() {
+            return (0 as u64, "STALE_TARGET_OR_SESSION: no active process")
+        }
+        let cfg = self.session.active_config()
+        if byte_len(requested_run_id) > 0 && requested_run_id != cfg.application_run_id {
+            return (0 as u64, "STALE_TARGET_OR_SESSION: run_id mismatch")
+        }
+        let mut st = self.cell.index_get(0)
+        let cid = st.next_client_id
+        st.next_client_id = st.next_client_id + 1
+        st.clients.push(ClientRecord {
+            client_id: cid,
+            discover_targets: false,
+            default_session_id: "",
+            owned_sessions: Vec[String].new(),
+        })
+        let _ = self.cell.set(0, st)
+        return (cid, "")
+    }
+
+    pub fn connect_page_client(self, target_id: String, role: String) -> (u64, String, String) {
+        if !self.session.is_ready() {
+            return (0 as u64, "", "STALE_TARGET_OR_SESSION: no active process")
+        }
+        let mut st = self.cell.index_get(0)
+        if st.retired_targets.contains(target_id) {
+            return (0 as u64, "", "STALE_TARGET_OR_SESSION: target retired")
+        }
+        let normalized_role = if role == "controller" { "controller" } else { "observer" }
+        if normalized_role == "controller" && st.target_controllers.contains(target_id) {
+            return (0 as u64, "", "CONTROLLER_ALREADY_ATTACHED")
+        }
+        let handle = match self.session.attach_cdp_session(target_id, normalized_role) {
+            Some(h) => h,
+            None => {
+                return (0 as u64, "", "STALE_TARGET_OR_SESSION: target not open")
+            },
+        }
+        let cfg = self.session.active_config()
+        let pgen = self.session.process_generation()
+        let cid = st.next_client_id
+        st.next_client_id = st.next_client_id + 1
+        let owned = Vec[String].new()
+        owned.push(handle.cdp_session_id)
+        st.clients.push(ClientRecord {
+            client_id: cid,
+            discover_targets: false,
+            default_session_id: handle.cdp_session_id,
+            owned_sessions: owned,
+        })
+        st.sessions.push(SessionRecord {
+            cdp_session_id: handle.cdp_session_id,
+            owner_client_id: cid,
+            application_run_id: cfg.application_run_id,
+            target_id: target_id,
+            role: normalized_role,
+            process_generation: pgen,
+            flatten: true,
+        })
+        if normalized_role == "controller" {
+            let _ = st.target_controllers.insert(target_id, handle.cdp_session_id)
+        }
+        let _ = self.cell.set(0, st)
+        return (cid, handle.cdp_session_id, "")
+    }
+
+    pub fn disconnect_client(self, client_id: u64) -> Vec[CdpOutboundEvent] {
+        let events = Vec[CdpOutboundEvent].new()
+        let mut st = self.cell.index_get(0)
+        let cidx = find_client_idx(st.clients, client_id)
+        if cidx < 0 {
+            return events
+        }
+        let crec = st.clients.index_get(cidx)
+        let owned = crec.owned_sessions.clone()
+        let listeners = st.detach_listeners.clone()
+        let has_proc = self.session.has_active_process()
+        let wt_id = if has_proc { self.session.active_config().worktree_id } else { "" }
+
+        let detached_pairs = Vec[String].new()
+        let mut i: i64 = 0
+        while i < owned.len() {
+            let sid = owned.index_get(i)
+            let sidx = find_session_idx(st.sessions, sid)
+            if sidx >= 0 {
+                let srec = st.sessions.index_get(sidx)
+                let tid = srec.target_id
+                let cur_ctrl = st.target_controllers.get(tid) ?? ""
+                if cur_ctrl == sid {
+                    let _ = st.target_controllers.remove(tid)
+                }
+                if has_proc {
+                    let _ = self.session.detach_cdp_session(sid)
+                }
+                let _ = st.retired_sessions.insert(sid, true)
+                let _ = st.sessions.remove(sidx)
+                detached_pairs.push(sid)
+                detached_pairs.push(tid)
+
+                if has_proc {
+                    let wins = self.session.live_windows()
+                    let mut wi: i64 = 0
+                    while wi < wins.len() {
+                        let w = wins.index_get(wi)
+                        if w.target_id == tid {
+                            let info = format_target_info_for_window(st.sessions, wt_id, w)
+                            let ev = format_cdp_session_event(
+                                "Target.targetInfoChanged", "", "{\"targetInfo\":" + info + "}",
+                            )
+                            let mut oi: i64 = 0
+                            while oi < st.clients.len() {
+                                let oc = st.clients.index_get(oi)
+                                if oc.client_id != client_id && oc.discover_targets {
+                                    events.push(CdpOutboundEvent { client_id: oc.client_id, json_payload: ev })
+                                }
+                                oi = oi + 1
+                            }
+                            break
+                        }
+                        wi = wi + 1
+                    }
+                }
+            }
+            i = i + 1
+        }
+        let ridx = find_client_idx(st.clients, client_id)
+        if ridx >= 0 {
+            let _ = st.clients.remove(ridx)
+        }
+        let _ = self.cell.set(0, st)
+
+        let mut p: i64 = 0
+        while p + 1 < detached_pairs.len() {
+            notify_listeners(listeners, detached_pairs.index_get(p), detached_pairs.index_get(p + 1))
+            p = p + 2
+        }
+        return events
+    }
+
+    pub fn open_window(self, title: String, kind: WindowKind) -> (Option[WindowTarget], Vec[CdpOutboundEvent]) {
+        let events = Vec[CdpOutboundEvent].new()
+        if !self.session.has_active_process() {
+            return (None, events)
+        }
+        let created = match self.session.open_window(title, kind) {
+            Some(w) => w,
+            None => { return (None, events) },
+        }
+        let st = self.cell.index_get(0)
+        let wt_id = self.session.active_config().worktree_id
+        let info = format_target_info_for_window(st.sessions, wt_id, created)
+        let payload = format_cdp_session_event("Target.targetCreated", "", "{\"targetInfo\":" + info + "}")
+        let mut i: i64 = 0
+        while i < st.clients.len() {
+            let c = st.clients.index_get(i)
+            if c.discover_targets {
+                events.push(CdpOutboundEvent { client_id: c.client_id, json_payload: payload })
+            }
+            i = i + 1
+        }
+        return (Some(created), events)
+    }
+
+    pub fn close_window(self, target_id: String) -> (bool, Vec[CdpOutboundEvent]) {
+        let events = Vec[CdpOutboundEvent].new()
+        if !self.session.has_active_process() {
+            return (false, events)
+        }
+        let wins = self.session.live_windows()
+        let mut exists = false
+        let mut wi: i64 = 0
+        while wi < wins.len() {
+            let w = wins.index_get(wi)
+            if w.target_id == target_id && w.open {
+                exists = true
+                break
+            }
+            wi = wi + 1
+        }
+        if !exists {
+            return (false, events)
+        }
+
+        let mut st = self.cell.index_get(0)
+        let listeners = st.detach_listeners.clone()
+        let (st2, detached_pairs) = detach_sessions_for_target_in_cell(st, target_id, "target_closed", events)
+        st = st2
+        let closed = self.session.close_window(target_id)
+        if closed {
+            let _ = st.retired_targets.insert(target_id, true)
+            let payload = format_cdp_session_event(
+                "Target.targetDestroyed", "", "{\"targetId\":" + json_quote(target_id) + "}",
+            )
+            let mut ci: i64 = 0
+            while ci < st.clients.len() {
+                let c = st.clients.index_get(ci)
+                if c.discover_targets {
+                    events.push(CdpOutboundEvent { client_id: c.client_id, json_payload: payload })
+                }
+                ci = ci + 1
+            }
+        }
+        let _ = self.cell.set(0, st)
+
+        let mut p: i64 = 0
+        while p + 1 < detached_pairs.len() {
+            notify_listeners(listeners, detached_pairs.index_get(p), detached_pairs.index_get(p + 1))
+            p = p + 2
+        }
+        return (closed, events)
+    }
+
+    pub fn restart_process(self, new_config: DevHostLaunchConfig) -> (bool, Vec[CdpOutboundEvent], String) {
+        let events = Vec[CdpOutboundEvent].new()
+        let mut st = self.cell.index_get(0)
+        let listeners = st.detach_listeners.clone()
+        let all_detached = Vec[String].new()
+
+        if self.session.has_active_process() {
+            let old_wins = self.session.live_windows()
+            let mut wi: i64 = 0
+            while wi < old_wins.len() {
+                let w = old_wins.index_get(wi)
+                let (st2, dp) = detach_sessions_for_target_in_cell(st, w.target_id, "process_restarted", events)
+                st = st2
+                let mut di: i64 = 0
+                while di < dp.len() {
+                    all_detached.push(dp.index_get(di))
+                    di = di + 1
+                }
+                let _ = st.retired_targets.insert(w.target_id, true)
+                let payload = format_cdp_session_event(
+                    "Target.targetDestroyed", "", "{\"targetId\":" + json_quote(w.target_id) + "}",
+                )
+                let mut ci: i64 = 0
+                while ci < st.clients.len() {
+                    let c = st.clients.index_get(ci)
+                    if c.discover_targets {
+                        events.push(CdpOutboundEvent { client_id: c.client_id, json_payload: payload })
+                    }
+                    ci = ci + 1
+                }
+                wi = wi + 1
+            }
+        }
+
+        st.target_controllers.clear()
+        let mut si: i64 = 0
+        while si < st.sessions.len() {
+            let _ = st.retired_sessions.insert(st.sessions.index_get(si).cdp_session_id, true)
+            si = si + 1
+        }
+        st.sessions = Vec[SessionRecord].new()
+        let mut ci2: i64 = 0
+        while ci2 < st.clients.len() {
+            let mut c = st.clients.index_get(ci2)
+            c.owned_sessions = Vec[String].new()
+            c.default_session_id = ""
+            let _ = st.clients.set(ci2, c)
+            ci2 = ci2 + 1
+        }
+        let _ = self.cell.set(0, st)
+
+        let mut p: i64 = 0
+        while p + 1 < all_detached.len() {
+            notify_listeners(listeners, all_detached.index_get(p), all_detached.index_get(p + 1))
+            p = p + 2
+        }
+
+        match self.session.restart(new_config) {
+            Ok(_) => {
+                let st_after = self.cell.index_get(0)
+                if self.session.has_active_process() {
+                    let wt_id = self.session.active_config().worktree_id
+                    let new_wins = self.session.live_windows()
+                    let mut nwi: i64 = 0
+                    while nwi < new_wins.len() {
+                        let w = new_wins.index_get(nwi)
+                        let info = format_target_info_for_window(st_after.sessions, wt_id, w)
+                        let payload = format_cdp_session_event(
+                            "Target.targetCreated", "", "{\"targetInfo\":" + info + "}",
+                        )
+                        let mut k: i64 = 0
+                        while k < st_after.clients.len() {
+                            let c = st_after.clients.index_get(k)
+                            if c.discover_targets {
+                                events.push(CdpOutboundEvent { client_id: c.client_id, json_payload: payload })
+                            }
+                            k = k + 1
+                        }
+                        nwi = nwi + 1
+                    }
+                }
+                return (true, events, "")
+            },
+            Err(e) => {
+                return (false, events, e)
+            },
+        }
+    }
+
+    pub fn shutdown_session(self) -> Vec[CdpOutboundEvent] {
+        let events = Vec[CdpOutboundEvent].new()
+        let mut st = self.cell.index_get(0)
+        let listeners = st.detach_listeners.clone()
+        let all_detached = Vec[String].new()
+
+        if self.session.has_active_process() {
+            let wins = self.session.live_windows()
+            let mut wi: i64 = 0
+            while wi < wins.len() {
+                let w = wins.index_get(wi)
+                let (st2, dp) = detach_sessions_for_target_in_cell(st, w.target_id, "host_shutdown", events)
+                st = st2
+                let mut di: i64 = 0
+                while di < dp.len() {
+                    all_detached.push(dp.index_get(di))
+                    di = di + 1
+                }
+                let _ = st.retired_targets.insert(w.target_id, true)
+                let payload = format_cdp_session_event(
+                    "Target.targetDestroyed", "", "{\"targetId\":" + json_quote(w.target_id) + "}",
+                )
+                let mut ci: i64 = 0
+                while ci < st.clients.len() {
+                    let c = st.clients.index_get(ci)
+                    if c.discover_targets {
+                        events.push(CdpOutboundEvent { client_id: c.client_id, json_payload: payload })
+                    }
+                    ci = ci + 1
+                }
+                wi = wi + 1
+            }
+        }
+        st.target_controllers.clear()
+        st.sessions = Vec[SessionRecord].new()
+        let _ = self.cell.set(0, st)
+
+        let mut p: i64 = 0
+        while p + 1 < all_detached.len() {
+            notify_listeners(listeners, all_detached.index_get(p), all_detached.index_get(p + 1))
+            p = p + 2
+        }
+        self.session.shutdown()
+        return events
+    }
+
+    pub fn handle_message(self, client_id: u64, raw_json: String) -> CdpWireBatch {
+        let events = Vec[CdpOutboundEvent].new()
+        let mut st = self.cell.index_get(0)
+        let cidx = find_client_idx(st.clients, client_id)
+        if cidx < 0 {
+            return CdpWireBatch {
+                reply: format_rpc_error("null", "", CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: disconnected client"),
+                events: events,
+            }
+        }
+
+        let doc = match jdoc_parse(raw_json) {
+            Ok(d) => d,
+            Err(ex) => {
+                return CdpWireBatch {
+                    reply: format_rpc_error("null", "", CDP_ERR_PARSE_ERROR, "PARSE_ERROR: " + ex),
+                    events: events,
+                }
+            },
+        }
+        if !doc.is_obj(doc.root) {
+            return CdpWireBatch {
+                reply: format_rpc_error("null", "", CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: root must be a JSON object"),
+                events: events,
+            }
+        }
+
+        let id_idx = doc.at(doc.root, "id")
+        if !doc.is_num(id_idx) || doc.i64_opt(id_idx).is_none() {
+            return CdpWireBatch {
+                reply: format_rpc_error("null", "", CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: integer 'id' is required"),
+                events: events,
+            }
+        }
+        let id_raw = doc.raw_num(id_idx)
+        let method = doc.str_val(doc.at(doc.root, "method"))
+        if byte_len(method) == 0 {
+            return CdpWireBatch {
+                reply: format_rpc_error(id_raw, "", CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: string 'method' is required"),
+                events: events,
+            }
+        }
+        let params_idx = doc.at(doc.root, "params")
+        let mut session_id = doc.str_val(doc.at(doc.root, "sessionId"))
+        let client_rec = st.clients.index_get(cidx)
+        if byte_len(session_id) == 0 && byte_len(client_rec.default_session_id) > 0 &&
+           !str_starts_with(method, "Target.") && !str_starts_with(method, "Browser.") {
+            session_id = client_rec.default_session_id
+        }
+
+        if !self.session.is_ready() {
+            return CdpWireBatch {
+                reply: format_rpc_error(id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: dev host process is not active"),
+                events: events,
+            }
+        }
+        let cfg = self.session.active_config()
+        let pgen = self.session.process_generation()
+
+        let mut has_active_session = false
+        let mut active_srec = SessionRecord {
+            cdp_session_id: "",
+            owner_client_id: 0,
+            application_run_id: "",
+            target_id: "",
+            role: "",
+            process_generation: 0,
+            flatten: true,
+        }
+        if byte_len(session_id) > 0 {
+            let sidx = find_session_idx(st.sessions, session_id)
+            if sidx < 0 {
+                return CdpWireBatch {
+                    reply: format_rpc_error(
+                        id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION,
+                        "STALE_TARGET_OR_SESSION: sessionId is detached, retired, or unowned",
+                    ),
+                    events: events,
+                }
+            }
+            let sr = st.sessions.index_get(sidx)
+            if sr.application_run_id != cfg.application_run_id ||
+               sr.process_generation != pgen ||
+               sr.owner_client_id != client_id {
+                return CdpWireBatch {
+                    reply: format_rpc_error(
+                        id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION,
+                        "STALE_TARGET_OR_SESSION: sessionId is detached, retired, or unowned",
+                    ),
+                    events: events,
+                }
+            }
+            has_active_session = true
+            active_srec = sr
+        }
+
+        // --- Browser.getVersion ---
+        if method == "Browser.getVersion" {
+            let caps = self.session.capabilities()
+            let res = "{\"protocolVersion\":" + json_quote(caps.protocol_version) +
+                      ",\"product\":" + json_quote(caps.product) +
+                      ",\"revision\":" + json_quote(cfg.source_revision) +
+                      ",\"userAgent\":" + json_quote(caps.product) +
+                      ",\"jsVersion\":\"\"}"
+            return CdpWireBatch {
+                reply: format_rpc_result(id_raw, session_id, res),
+                events: events,
+            }
+        }
+
+        // --- Target.getTargets ---
+        if method == "Target.getTargets" {
+            let wins = self.session.live_windows()
+            let b = sb_new()
+            sb_str(b, "{\"targetInfos\":[")
+            let mut i: i64 = 0
+            while i < wins.len() {
+                if i > 0 { sb_byte(b, 44) }
+                sb_str(b, format_target_info_for_window(st.sessions, cfg.worktree_id, wins.index_get(i)))
+                i = i + 1
+            }
+            sb_str(b, "]}")
+            return CdpWireBatch {
+                reply: format_rpc_result(id_raw, session_id, sb_finish(b)),
+                events: events,
+            }
+        }
+
+        // --- Target.setDiscoverTargets ---
+        if method == "Target.setDiscoverTargets" {
+            let disc_idx = doc.at(params_idx, "discover")
+            if !doc.is_obj(params_idx) || !doc.is_bool(disc_idx) {
+                return CdpWireBatch {
+                    reply: format_rpc_error(id_raw, session_id, CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: boolean params.discover required"),
+                    events: events,
+                }
+            }
+            let discover = doc.flag(disc_idx)
+            let mut crec = st.clients.index_get(cidx)
+            let was_discovering = crec.discover_targets
+            crec.discover_targets = discover
+            let _ = st.clients.set(cidx, crec)
+            let _ = self.cell.set(0, st)
+            if discover && !was_discovering {
+                let wins = self.session.live_windows()
+                let mut wi: i64 = 0
+                while wi < wins.len() {
+                    let info = format_target_info_for_window(st.sessions, cfg.worktree_id, wins.index_get(wi))
+                    events.push(CdpOutboundEvent {
+                        client_id: client_id,
+                        json_payload: format_cdp_session_event("Target.targetCreated", "", "{\"targetInfo\":" + info + "}"),
+                    })
+                    wi = wi + 1
+                }
+            }
+            return CdpWireBatch {
+                reply: format_rpc_result(id_raw, session_id, "{}"),
+                events: events,
+            }
+        }
+
+        // --- Target.attachToTarget ---
+        if method == "Target.attachToTarget" {
+            let target_id = doc.str_val(doc.at(params_idx, "targetId"))
+            if byte_len(target_id) == 0 {
+                return CdpWireBatch {
+                    reply: format_rpc_error(id_raw, session_id, CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: string params.targetId required"),
+                    events: events,
+                }
+            }
+            if st.retired_targets.contains(target_id) {
+                return CdpWireBatch {
+                    reply: format_rpc_error(
+                        id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION,
+                        "STALE_TARGET_OR_SESSION: targetId belongs to closed or restarted window",
+                    ),
+                    events: events,
+                }
+            }
+            let wins = self.session.live_windows()
+            let mut found_win = false
+            let mut matched_win = WindowTarget {
+                target_id: "",
+                window_title: "",
+                kind: WindowKind.NativeWindow,
+                process_generation: 0,
+                open: false,
+            }
+            let mut wi: i64 = 0
+            while wi < wins.len() {
+                let w = wins.index_get(wi)
+                if w.target_id == target_id && w.open {
+                    found_win = true
+                    matched_win = w
+                    break
+                }
+                wi = wi + 1
+            }
+            if !found_win {
+                return CdpWireBatch {
+                    reply: format_rpc_error(id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: unknown or closed targetId"),
+                    events: events,
+                }
+            }
+
+            let mut requested_role = doc.str_val(doc.at(params_idx, "role"))
+            let explicit_controller = requested_role == "controller"
+            if byte_len(requested_role) == 0 {
+                requested_role = if st.target_controllers.contains(target_id) { "observer" } else { "controller" }
+            } else if requested_role != "controller" && requested_role != "observer" {
+                return CdpWireBatch {
+                    reply: format_rpc_error(id_raw, session_id, CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: role must be 'controller' or 'observer'"),
+                    events: events,
+                }
+            }
+
+            if explicit_controller && st.target_controllers.contains(target_id) {
+                return CdpWireBatch {
+                    reply: format_rpc_error(
+                        id_raw, session_id, CDP_ERR_CAPABILITY_UNSUPPORTED,
+                        "CONTROLLER_ALREADY_ATTACHED: another session owns controller for target",
+                    ),
+                    events: events,
+                }
+            }
+
+            let handle = match self.session.attach_cdp_session(target_id, requested_role) {
+                Some(h) => h,
+                None => {
+                    return CdpWireBatch {
+                        reply: format_rpc_error(id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: failed to attach session"),
+                        events: events,
+                    }
+                },
+            }
+
+            let flat_idx = doc.at(params_idx, "flatten")
+            let flatten = !doc.is_bool(flat_idx) || doc.flag(flat_idx)
+            st.sessions.push(SessionRecord {
+                cdp_session_id: handle.cdp_session_id,
+                owner_client_id: client_id,
+                application_run_id: cfg.application_run_id,
+                target_id: target_id,
+                role: requested_role,
+                process_generation: pgen,
+                flatten: flatten,
+            })
+            let mut crec = st.clients.index_get(cidx)
+            crec.owned_sessions.push(handle.cdp_session_id)
+            let _ = st.clients.set(cidx, crec)
+            if requested_role == "controller" {
+                let _ = st.target_controllers.insert(target_id, handle.cdp_session_id)
+            }
+            let _ = self.cell.set(0, st)
+
+            let info = format_target_info_for_window(st.sessions, cfg.worktree_id, matched_win)
+            let ev_params = "{\"sessionId\":" + json_quote(handle.cdp_session_id) +
+                            ",\"targetInfo\":" + info +
+                            ",\"waitingForDebugger\":false}"
+            events.push(CdpOutboundEvent {
+                client_id: client_id,
+                json_payload: format_cdp_session_event("Target.attachedToTarget", "", ev_params),
+            })
+            return CdpWireBatch {
+                reply: format_rpc_result(id_raw, session_id, "{\"sessionId\":" + json_quote(handle.cdp_session_id) + "}"),
+                events: events,
+            }
+        }
+
+        // --- Target.detachFromTarget ---
+        if method == "Target.detachFromTarget" {
+            let target_sid = doc.str_val(doc.at(params_idx, "sessionId"))
+            if byte_len(target_sid) == 0 {
+                return CdpWireBatch {
+                    reply: format_rpc_error(id_raw, session_id, CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: string params.sessionId required"),
+                    events: events,
+                }
+            }
+            let sidx = find_session_idx(st.sessions, target_sid)
+            if sidx < 0 || st.sessions.index_get(sidx).owner_client_id != client_id {
+                return CdpWireBatch {
+                    reply: format_rpc_error(
+                        id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION,
+                        "STALE_TARGET_OR_SESSION: sessionId already detached or unknown",
+                    ),
+                    events: events,
+                }
+            }
+            let srec = st.sessions.index_get(sidx)
+            let tid = srec.target_id
+            let cur_ctrl = st.target_controllers.get(tid) ?? ""
+            if cur_ctrl == target_sid {
+                let _ = st.target_controllers.remove(tid)
+            }
+            let _ = self.session.detach_cdp_session(target_sid)
+            let mut crec = st.clients.index_get(cidx)
+            crec.owned_sessions = remove_owned_session(crec.owned_sessions, target_sid)
+            let _ = st.clients.set(cidx, crec)
+            let _ = st.retired_sessions.insert(target_sid, true)
+            let _ = st.sessions.remove(sidx)
+            let listeners = st.detach_listeners.clone()
+            let _ = self.cell.set(0, st)
+
+            notify_listeners(listeners, target_sid, tid)
+
+            let ev_params = "{\"sessionId\":" + json_quote(target_sid) +
+                            ",\"targetId\":" + json_quote(tid) + "}"
+            events.push(CdpOutboundEvent {
+                client_id: client_id,
+                json_payload: format_cdp_session_event("Target.detachedFromTarget", "", ev_params),
+            })
+            return CdpWireBatch {
+                reply: format_rpc_result(id_raw, session_id, "{}"),
+                events: events,
+            }
+        }
+
+        // --- Target.createTarget ---
+        if method == "Target.createTarget" {
+            let title = doc.str_or(doc.at(params_idx, "title"), "Kova Window")
+            let kind = parse_window_kind(doc.str_or(doc.at(params_idx, "type"), "native_window"))
+            let (created_opt, create_evs) = self.open_window(title, kind)
+            match created_opt {
+                Some(created) => {
+                    return CdpWireBatch {
+                        reply: format_rpc_result(id_raw, session_id, "{\"targetId\":" + json_quote(created.target_id) + "}"),
+                        events: create_evs,
+                    }
+                },
+                None => {
+                    return CdpWireBatch {
+                        reply: format_rpc_error(id_raw, session_id, CDP_ERR_CAPABILITY_UNSUPPORTED, "CAPABILITY_UNSUPPORTED: failed to create native target"),
+                        events: events,
+                    }
+                },
+            }
+        }
+
+        // --- Target.closeTarget ---
+        if method == "Target.closeTarget" {
+            let target_id = doc.str_val(doc.at(params_idx, "targetId"))
+            if byte_len(target_id) == 0 {
+                return CdpWireBatch {
+                    reply: format_rpc_error(id_raw, session_id, CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: string params.targetId required"),
+                    events: events,
+                }
+            }
+            let (closed, close_evs) = self.close_window(target_id)
+            if !closed {
+                return CdpWireBatch {
+                    reply: format_rpc_error(
+                        id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION,
+                        "STALE_TARGET_OR_SESSION: targetId already closed or unknown",
+                    ),
+                    events: events,
+                }
+            }
+            return CdpWireBatch {
+                reply: format_rpc_result(id_raw, session_id, "{\"success\":true}"),
+                events: close_evs,
+            }
+        }
+
+        // --- KovaDev.dispatch ---
+        if method == "KovaDev.dispatch" {
+            if !has_active_session {
+                return CdpWireBatch {
+                    reply: format_rpc_error(
+                        id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION,
+                        "STALE_TARGET_OR_SESSION: attached sessionId required for KovaDev.dispatch",
+                    ),
+                    events: events,
+                }
+            }
+            let action = doc.str_val(doc.at(params_idx, "action"))
+            let payload = doc.str_val(doc.at(params_idx, "payload"))
+            if byte_len(action) == 0 {
+                return CdpWireBatch {
+                    reply: format_rpc_error(id_raw, session_id, CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: params.action required"),
+                    events: events,
+                }
+            }
+            let is_read_only = action == "accessibility.tree"
+            if !is_read_only && active_srec.role != "controller" {
+                return CdpWireBatch {
+                    reply: format_rpc_error(
+                        id_raw, session_id, CDP_ERR_CAPABILITY_UNSUPPORTED,
+                        "OBSERVER_READ_ONLY: observer session cannot execute mutating control action",
+                    ),
+                    events: events,
+                }
+            }
+            st.action_sequence = st.action_sequence + 1
+            let seq = st.action_sequence
+            let _ = self.cell.set(0, st)
+
+            let env = HostMessageEnvelope {
+                application_run_id: active_srec.application_run_id,
+                target_id: active_srec.target_id,
+                cdp_session_id: active_srec.cdp_session_id,
+                process_generation: active_srec.process_generation,
+                method: action,
+                payload: payload,
+            }
+            let res = self.session.dispatch(env)
+            if !res.ok {
+                return CdpWireBatch {
+                    reply: format_rpc_error(id_raw, session_id, res.cdp_error_code, res.error_code + ": " + res.message),
+                    events: events,
+                }
+            }
+            let out = "{\"actionSequence\":" + u64_to_str(seq) +
+                      ",\"stateRevision\":" + u64_to_str(res.state_revision) +
+                      ",\"frameId\":" + u64_to_str(res.frame_id) +
+                      ",\"detail\":" + json_quote(res.message) + "}"
+            return CdpWireBatch {
+                reply: format_rpc_result(id_raw, session_id, out),
+                events: events,
+            }
+        }
+
+        // --- Registered downstream domain handlers (LIFO per domain) ---
+        let dot = str_find(method, ".", 0)
+        if dot > 0 {
+            let domain = byte_slice_raw(method, 0, dot)
+            let mut any_for_domain = false
+            let mut hi: i64 = 0
+            while hi < st.domain_handlers.len() {
+                if st.domain_handlers.index_get(hi).domain_prefix == domain {
+                    any_for_domain = true
+                    break
+                }
+                hi = hi + 1
+            }
+            if any_for_domain {
+                if !has_active_session {
+                    return CdpWireBatch {
+                        reply: format_rpc_error(
+                            id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION,
+                            "STALE_TARGET_OR_SESSION: attached sessionId required for " + method,
+                        ),
+                        events: events,
+                    }
+                }
+                let ctx = CdpDomainDispatchContext {
+                    client_id: client_id,
+                    application_run_id: active_srec.application_run_id,
+                    process_generation: active_srec.process_generation,
+                    target_id: active_srec.target_id,
+                    cdp_session_id: active_srec.cdp_session_id,
+                    session_role: active_srec.role,
+                    method: method,
+                    doc: doc,
+                    params_idx: params_idx,
+                }
+                let handlers_copy = st.domain_handlers.clone()
+                let mut r = handlers_copy.len() - 1
+                while r >= 0 {
+                    let entry = handlers_copy.index_get(r)
+                    if entry.domain_prefix == domain {
+                        let dres = entry.invoke(self.session, self, ctx)
+                        if dres.handled {
+                            let reply_s = if dres.ok {
+                                format_rpc_result(id_raw, session_id, dres.result_json)
+                            } else {
+                                format_rpc_error(id_raw, session_id, dres.error_code, dres.error_message)
+                            }
+                            return CdpWireBatch {
+                                reply: reply_s,
+                                events: dres.events,
+                            }
+                        }
+                    }
+                    r = r - 1
+                }
+            }
+        }
+
+        return CdpWireBatch {
+            reply: format_rpc_error(
+                id_raw, session_id, CDP_ERR_METHOD_NOT_SUPPORTED,
+                "METHOD_NOT_SUPPORTED: " + method + " is not supported by KovaUI native host",
+            ),
+            events: events,
+        }
+    }
+}

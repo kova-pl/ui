@@ -1,0 +1,677 @@
+//! Pure-Kova @x.ui.view policy checker, WGSL shader literal span checker, and diagnostic formatters (KOV-1454).
+
+package x.tooling.ui_check
+
+import std.collections.{HashMap, Vec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_u64}
+import std.internal.rt.{byte_slice_raw}
+import x.pal.sys.{fs_is_dir, fs_is_file, fs_read_text, fs_realpath, sb_byte, sb_finish, sb_new, sb_str}
+import x.tooling.state_snap.{
+    UiDiagnostic, decode_kir_string_text, doc_find_annotation, doc_operand,
+    doc_source_span, make_ui_diagnostic, quote_ui_json
+}
+import x.view_backend.view_hir.{HirJsonDoc, SourceSpan, StrCursor, open_str, parse_json_doc, str_byte}
+import x.view_backend.wgsl.{map_wgsl_span, validate_wgsl}
+
+// ============================================================================
+// String Prefix/Suffix & Path Helpers
+// ============================================================================
+
+pub fn str_starts_with(s: String, prefix: String) -> bool {
+    let cs = open_str(s)
+    let cp = open_str(prefix)
+    if cs.len < cp.len { return false }
+    if cp.len == 0 { return true }
+    return byte_slice_raw(s, 0, cp.len) == prefix
+}
+
+pub fn str_ends_with(s: String, suffix: String) -> bool {
+    let cs = open_str(s)
+    let cp = open_str(suffix)
+    if cs.len < cp.len { return false }
+    if cp.len == 0 { return true }
+    return byte_slice_raw(s, cs.len - cp.len, cs.len) == suffix
+}
+
+pub fn str_find_byte(s: String, target: i64) -> i64 {
+    let cs = open_str(s)
+    let mut i: i64 = 0
+    while i < cs.len {
+        if str_byte(cs, i) == target { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+pub fn path_is_abs(p: String) -> bool {
+    let cp = open_str(p)
+    return cp.len > 0 && str_byte(cp, 0) == 47
+}
+
+pub fn path_parent(p: String) -> String {
+    let cp = open_str(p)
+    if cp.len == 0 { return "." }
+    let mut end = cp.len
+    while end > 1 && str_byte(cp, end - 1) == 47 {
+        end = end - 1
+    }
+    if end == 1 && str_byte(cp, 0) == 47 { return "/" }
+    let mut slash: i64 = -1
+    let mut i = end - 1
+    while i >= 0 {
+        if str_byte(cp, i) == 47 {
+            slash = i
+            break
+        }
+        i = i - 1
+    }
+    if slash < 0 { return "." }
+    if slash == 0 { return "/" }
+    return byte_slice_raw(p, 0, slash)
+}
+
+pub fn path_join(base: String, rel: String) -> String {
+    if rel == "" { return base }
+    if path_is_abs(rel) || base == "" || base == "." { return rel }
+    if str_ends_with(base, "/") { return base + rel }
+    return base + "/" + rel
+}
+
+// ============================================================================
+// UI View Policy Checker (E0802, E_UI_SUSPENDING_VIEW, E_UI_VIEW_SUBSET)
+// ============================================================================
+
+struct PolicyScope {
+    parameters: HashMap[String, bool],
+    local_types: HashMap[String, String],
+    values: HashMap[String, i64],
+}
+
+fn empty_policy_scope() -> PolicyScope {
+    return PolicyScope {
+        parameters: HashMap[String, bool].new(),
+        local_types: HashMap[String, String].new(),
+        values: HashMap[String, i64].new(),
+    }
+}
+
+fn clone_policy_scope(sc: PolicyScope) -> PolicyScope {
+    let params = HashMap[String, bool].new()
+    let pkeys = sc.parameters.keys()
+    let mut i: i64 = 0
+    while i < pkeys.len() {
+        let k = pkeys.get(i) ?? ""
+        let _ = params.insert(k, true)
+        i = i + 1
+    }
+    let ltypes = HashMap[String, String].new()
+    let lkeys = sc.local_types.keys()
+    i = 0
+    while i < lkeys.len() {
+        let k = lkeys.get(i) ?? ""
+        let _ = ltypes.insert(k, sc.local_types.get(k) ?? "")
+        i = i + 1
+    }
+    let vals = HashMap[String, i64].new()
+    let vkeys = sc.values.keys()
+    i = 0
+    while i < vkeys.len() {
+        let k = vkeys.get(i) ?? ""
+        let _ = vals.insert(k, sc.values.get(k) ?? -1)
+        i = i + 1
+    }
+    return PolicyScope {
+        parameters: params,
+        local_types: ltypes,
+        values: vals,
+    }
+}
+
+fn is_external_place(doc: HirJsonDoc, place_id: i64, scope: PolicyScope, projected: bool) -> bool {
+    let op = doc.text(doc_operand(doc, place_id, 0))
+    if op == "var" {
+        let name = doc.text(doc_operand(doc, place_id, 1))
+        if scope.parameters.contains(name) { return true }
+        let Some(ltype) = scope.local_types.get(name) else { return true }
+        return projected && (str_starts_with(ltype, "ref:") ||
+                             str_starts_with(ltype, "ptr_mut:") ||
+                             str_starts_with(ltype, "slice_mut:"))
+    }
+    if op == "field" || op == "deref" || op == "SLICE_BYTE" || op == "SLICE_INDEX" ||
+       op == "ARRAY_INDEX" || op == "index" || op == "REF_ADDR" || op == "PTR_PLACE" {
+        return is_external_place(doc, doc_operand(doc, place_id, 1), scope, true)
+    }
+    return op == "global" || op == "GLOBAL"
+}
+
+struct PolicyChecker {
+    doc: HirJsonDoc,
+    allow_legacy_bare: bool,
+    fallback_span: SourceSpan,
+    checked_closures: HashMap[String, bool],
+    functions_by_link: HashMap[String, i64],
+    functions_by_qname: HashMap[String, i64],
+    diagnostics: Vec[UiDiagnostic],
+}
+
+fn pc_add(pc: PolicyChecker, code: String, message: String, span: SourceSpan) -> void {
+    let use_span = if span.file == "" { pc.fallback_span } else { span }
+    pc.diagnostics.push(make_ui_diagnostic(code, message, use_span))
+}
+
+fn pc_subset(pc: PolicyChecker, operation: String, span: SourceSpan) -> void {
+    let empty_sp = span
+    pc_add(pc, "E_UI_VIEW_SUBSET", "`@view` function cannot contain " + operation, empty_sp)
+}
+
+fn ui_empty_span() -> SourceSpan {
+    return SourceSpan { file: "", line: 0, col: 0, end_line: 0, end_col: 0 }
+}
+
+pub fn find_view_marker(doc: HirJsonDoc, fn_id: i64, allow_legacy_bare: bool) -> i64 {
+    let m = doc_find_annotation(doc, fn_id, "x.ui.view")
+    if m >= 0 { return m }
+    if !allow_legacy_bare { return -1 }
+    let anns = doc.at(fn_id, "annotations")
+    if !doc.is_array(anns) { return -1 }
+    let mut i: i64 = 0
+    while i < doc.arr_len(anns) {
+        let item = doc.arr_at(anns, i)
+        if doc.text(doc.at(item, "name")) == "view" && doc.text(doc.at(item, "qualified_name")) == "view" {
+            return item
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn pc_writes_external(pc: PolicyChecker, call_id: i64, scope: PolicyScope) -> bool {
+    let identity = pc.doc.text(pc.doc.at(call_id, "callee"))
+    let link = pc.doc.text(pc.doc.at(call_id, "link_name"))
+    if str_starts_with(identity, "x.ui.WriteCtx.") && str_ends_with(link, ".$place") {
+        return true
+    }
+    let Some(target_fn) = pc.functions_by_qname.get(identity) else {
+        return false
+    }
+    let term_id = pc.doc.at(call_id, "term")
+    let params_id = pc.doc.at(target_fn, "params")
+    let mut i: i64 = 0
+    while i < pc.doc.arr_len(params_id) {
+        let param_obj = pc.doc.arr_at(params_id, i)
+        let ptype = pc.doc.text(pc.doc.at(param_obj, "type"))
+        if (str_starts_with(ptype, "ref mut ") || str_starts_with(ptype, "mut ")) &&
+           (str_ends_with(ptype, "WriteCtx") || is_external_place(pc.doc, doc_operand(pc.doc, term_id, i + 2), scope, true)) {
+            return true
+        }
+        i = i + 1
+    }
+    return str_ends_with(link, ".$place") && is_external_place(pc.doc, doc_operand(pc.doc, term_id, 2), scope, true)
+}
+
+fn pc_check_closure(pc: PolicyChecker, term_id: i64, scope: PolicyScope) -> void {
+    if term_id < 0 { return }
+    let op = pc.doc.text(doc_operand(pc.doc, term_id, 0))
+    if op == "var" {
+        let vname = pc.doc.text(doc_operand(pc.doc, term_id, 1))
+        match scope.values.get(vname) {
+            Some(val_id) => {
+                if val_id >= 0 && val_id != term_id && pc.doc.text(doc_operand(pc.doc, val_id, 0)) != "var" {
+                    pc_check_closure(pc, val_id, scope)
+                }
+            },
+            None => {},
+        }
+        return
+    }
+    if op != "CLOSURE" && op != "FN_ADDR" { return }
+    let mut i: i64 = 2
+    while i < pc.doc.arr_len(term_id) {
+        let target = pc.doc.text(doc_operand(pc.doc, term_id, i))
+        if str_starts_with(target, "$closure.") {
+            match pc.functions_by_link.get(target) {
+                Some(fn_id) => {
+                    if !pc.checked_closures.contains(target) {
+                        let _ = pc.checked_closures.insert(target, true)
+                        pc_check_function(pc, fn_id, clone_policy_scope(scope), true)
+                    }
+                },
+                None => {},
+            }
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn pc_visit_term(pc: PolicyChecker, term_id: i64, scope: PolicyScope) -> void {
+    if !pc.doc.is_array(term_id) { return }
+    let op = pc.doc.text(doc_operand(pc.doc, term_id, 0))
+    if op == "CLOSURE" || op == "FN_ADDR" { return }
+    if (op == "set" || op == "SET") && is_external_place(pc.doc, doc_operand(pc.doc, term_id, 1), scope, false) {
+        pc_subset(pc, "a write to external mutable state", ui_empty_span())
+    }
+    if (op == "update" || op == "UPDATE") && is_external_place(pc.doc, doc_operand(pc.doc, term_id, 2), scope, false) {
+        pc_subset(pc, "a write to external mutable state", ui_empty_span())
+    }
+    if op == "call" {
+        let link = pc.doc.text(doc_operand(pc.doc, term_id, 1))
+        if str_starts_with(link, "$impl.Rx.bind$") {
+            pc_check_closure(pc, doc_operand(pc.doc, term_id, 4), scope)
+        }
+        if link == "memo" || str_ends_with(link, ".memo") {
+            pc_check_closure(pc, doc_operand(pc.doc, term_id, 2), scope)
+        }
+    }
+    if op == "struct" || op == "struct_spread" {
+        let stype = pc.doc.text(doc_operand(pc.doc, term_id, 1))
+        let mut i: i64 = if op == "struct" { 2 } else { 3 }
+        while i + 1 < pc.doc.arr_len(term_id) {
+            let field = pc.doc.text(doc_operand(pc.doc, term_id, i))
+            if (stype == "WhenProps" && (field == "then_view=" || field == "else_view=")) ||
+               (str_starts_with(stype, "EachProps") && field == "render=") ||
+               (str_starts_with(stype, "VirtualListProps") && field == "render_row=") {
+                pc_check_closure(pc, doc_operand(pc.doc, term_id, i + 1), scope)
+            }
+            i = i + 2
+        }
+    }
+
+    let mut ci: i64 = 0
+    while ci < pc.doc.arr_len(term_id) {
+        pc_visit_term(pc, pc.doc.arr_at(term_id, ci), scope)
+        ci = ci + 1
+    }
+
+    if op == "LET" || op == "let" {
+        let name = pc.doc.text(doc_operand(pc.doc, term_id, 1))
+        let ltype = pc.doc.text(doc_operand(pc.doc, term_id, 2))
+        let val_id = doc_operand(pc.doc, term_id, 3)
+        let _ = scope.local_types.insert(name, ltype)
+        let _ = scope.values.insert(name, val_id)
+    }
+}
+
+fn pc_check_effect_flag(pc: PolicyChecker, effects_id: i64, flag_key: String, spans_key: String, operation: String) -> void {
+    if !pc.doc.flag(pc.doc.at(effects_id, flag_key)) { return }
+    let spans_id = pc.doc.at(effects_id, spans_key)
+    let n = pc.doc.arr_len(spans_id)
+    if n == 0 {
+        pc_subset(pc, operation, ui_empty_span())
+        return
+    }
+    let mut i: i64 = 0
+    while i < n {
+        pc_subset(pc, operation, doc_source_span(pc.doc, pc.doc.arr_at(spans_id, i)))
+        i = i + 1
+    }
+}
+
+fn pc_check_function(pc: PolicyChecker, fn_id: i64, scope: PolicyScope, is_closure: bool) -> void {
+    let effects_id = pc.doc.at(fn_id, "effects")
+    let calls_id = pc.doc.at(fn_id, "calls")
+    if pc.doc.flag(pc.doc.at(effects_id, "may_suspend")) {
+        let mut found = false
+        let mut ci: i64 = 0
+        while ci < pc.doc.arr_len(calls_id) {
+            let call_obj = pc.doc.arr_at(calls_id, ci)
+            if pc.doc.flag(pc.doc.at(call_obj, "may_suspend")) {
+                let callee_str = pc.doc.text_or(pc.doc.at(call_obj, "callee"), "<indirect>")
+                pc_add(
+                    pc,
+                    "E_UI_SUSPENDING_VIEW",
+                    "`@view` function cannot call suspendable function `" + callee_str + "`",
+                    doc_source_span(pc.doc, pc.doc.at(call_obj, "span")),
+                )
+                found = true
+            }
+            ci = ci + 1
+        }
+        if !found {
+            pc_add(pc, "E_UI_SUSPENDING_VIEW", "`@view` function may suspend", ui_empty_span())
+        }
+    }
+
+    pc_check_effect_flag(pc, effects_id, "has_while", "while_spans", "a while loop")
+    pc_check_effect_flag(pc, effects_id, "has_unsafe", "unsafe_spans", "an unsafe block")
+    pc_check_effect_flag(pc, effects_id, "has_extern_c", "extern_spans", "a call to an extern C function")
+
+    let body_id = pc.doc.at(fn_id, "kir_body")
+    let header_id = doc_operand(pc.doc, body_id, 0)
+    let params_id = pc.doc.at(fn_id, "params")
+    let mut pi: i64 = 0
+    while pi < pc.doc.arr_len(params_id) {
+        let pobj = pc.doc.arr_at(params_id, pi)
+        let _ = scope.parameters.insert(pc.doc.text(pc.doc.at(pobj, "name")), true)
+        pi = pi + 1
+    }
+    let mut hi: i64 = 3
+    while hi < pc.doc.arr_len(header_id) {
+        let ptext = pc.doc.text(pc.doc.arr_at(header_id, hi))
+        let colon = str_find_byte(ptext, 58)
+        if colon >= 0 {
+            let pname = byte_slice_raw(ptext, 0, colon)
+            let ptype = byte_slice_raw(ptext, colon + 1, open_str(ptext).len)
+            if is_closure {
+                let _ = scope.local_types.insert(pname, ptype)
+            } else {
+                let _ = scope.parameters.insert(pname, true)
+            }
+        }
+        hi = hi + 1
+    }
+
+    let mut bi: i64 = 1
+    while bi < pc.doc.arr_len(body_id) {
+        pc_visit_term(pc, pc.doc.arr_at(body_id, bi), scope)
+        bi = bi + 1
+    }
+
+    let mut ci: i64 = 0
+    while ci < pc.doc.arr_len(calls_id) {
+        let call_obj = pc.doc.arr_at(calls_id, ci)
+        if pc_writes_external(pc, call_obj, scope) {
+            pc_subset(pc, "a write to external mutable state", doc_source_span(pc.doc, pc.doc.at(call_obj, "span")))
+        }
+        ci = ci + 1
+    }
+}
+
+pub fn check_ui_policy_with_mode(doc: HirJsonDoc, allow_legacy_bare: bool) -> Vec[UiDiagnostic] {
+    let by_link = HashMap[String, i64].new()
+    let by_qname = HashMap[String, i64].new()
+
+    let syms_id = doc.at(doc.root, "symbols")
+    let mut i: i64 = 0
+    while i < doc.arr_len(syms_id) {
+        let fn_id = doc.arr_at(syms_id, i)
+        let _ = by_link.insert(doc.text(doc.at(fn_id, "link_name")), fn_id)
+        let _ = by_qname.insert(doc.text(doc.at(fn_id, "qualified_name")), fn_id)
+        i = i + 1
+    }
+    let fns_id = doc.at(doc.root, "functions")
+    i = 0
+    while i < doc.arr_len(fns_id) {
+        let fn_id = doc.arr_at(fns_id, i)
+        let _ = by_link.insert(doc.text(doc.at(fn_id, "link_name")), fn_id)
+        let _ = by_qname.insert(doc.text(doc.at(fn_id, "qualified_name")), fn_id)
+        i = i + 1
+    }
+
+    let mut pc = PolicyChecker {
+        doc: doc,
+        allow_legacy_bare: allow_legacy_bare,
+        fallback_span: ui_empty_span(),
+        checked_closures: HashMap[String, bool].new(),
+        functions_by_link: by_link,
+        functions_by_qname: by_qname,
+        diagnostics: Vec[UiDiagnostic].new(),
+    }
+
+    i = 0
+    while i < doc.arr_len(fns_id) {
+        let view_id = doc.arr_at(fns_id, i)
+        let marker = find_view_marker(doc, view_id, allow_legacy_bare)
+        if marker >= 0 {
+            let mut sp = doc_source_span(doc, doc.at(view_id, "span"))
+            if sp.file == "" {
+                sp = doc_source_span(doc, doc.at(marker, "span"))
+            }
+            pc.fallback_span = sp
+            pc.checked_closures.clear()
+            let eff_ann = doc_find_annotation(doc, view_id, "effects_of")
+            if eff_ann >= 0 {
+                pc_add(
+                    pc,
+                    "E0802",
+                    "`@view` requires unconditional `@no_suspend`",
+                    doc_source_span(doc, doc.at(eff_ann, "span")),
+                )
+            }
+            pc_check_function(pc, view_id, empty_policy_scope(), false)
+        }
+        i = i + 1
+    }
+    return pc.diagnostics
+}
+
+pub fn check_ui_policy(doc: HirJsonDoc) -> Vec[UiDiagnostic] {
+    return check_ui_policy_with_mode(doc, false)
+}
+
+// ============================================================================
+// WGSL Shader Literal Checker & Source Offset Mapper
+// ============================================================================
+
+struct LoadedShaderSource {
+    found: bool,
+    path: String,
+    text: String,
+}
+
+fn load_shader_source_file(base_dir: String, file_rel: String, digest: String) -> LoadedShaderSource {
+    let mut cur_base = base_dir
+    while true {
+        let cand = path_join(cur_base, file_rel)
+        if fs_is_file(cand) {
+            match fs_read_text(cand) {
+                Some(txt) => {
+                    if digest == "" || sha256_hex(txt) == digest {
+                        return LoadedShaderSource { found: true, path: cand, text: txt }
+                    }
+                },
+                None => {},
+            }
+        }
+        if path_is_abs(file_rel) { break }
+        let parent = path_parent(cur_base)
+        if parent == cur_base || parent == "." { break }
+        cur_base = parent
+    }
+    return LoadedShaderSource { found: false, path: "", text: "" }
+}
+
+fn skip_shader_call_trivia(cur: StrCursor, mut pos: i64) -> i64 {
+    while pos < cur.len {
+        while pos < cur.len {
+            let ch = str_byte(cur, pos)
+            if ch != 32 && ch != 9 && ch != 13 && ch != 10 { break }
+            pos = pos + 1
+        }
+        if pos >= cur.len { return cur.len }
+        if pos + 1 < cur.len && str_byte(cur, pos) == 47 && str_byte(cur, pos + 1) == 47 {
+            while pos < cur.len && str_byte(cur, pos) != 10 {
+                pos = pos + 1
+            }
+        } else {
+            return pos
+        }
+    }
+    return cur.len
+}
+
+fn compute_shader_offsets(call_spelling: String, start_offset: i64, wgsl_text: String) -> Vec[i64] {
+    let cur = open_str(call_spelling)
+    let wcur = open_str(wgsl_text)
+    let mut lparen: i64 = -1
+    let mut i: i64 = 0
+    while i < cur.len {
+        if str_byte(cur, i) == 40 {
+            lparen = i
+            break
+        }
+        i = i + 1
+    }
+    if lparen < 0 { return Vec[i64].new() }
+    let mut p = skip_shader_call_trivia(cur, lparen + 1)
+    while p < cur.len && str_byte(cur, p) == 40 {
+        p = skip_shader_call_trivia(cur, p + 1)
+    }
+    if p >= cur.len || str_byte(cur, p) != 34 {
+        return Vec[i64].new()
+    }
+    p = p + 1
+    let offsets = Vec[i64].with_capacity(wcur.len + 1)
+    while p < cur.len && str_byte(cur, p) != 34 {
+        offsets.push(start_offset + p)
+        if str_byte(cur, p) == 92 {
+            p = p + 1
+            if p >= cur.len { return Vec[i64].new() }
+        }
+        p = p + 1
+    }
+    if p >= cur.len || offsets.len() != wcur.len {
+        return Vec[i64].new()
+    }
+    offsets.push(start_offset + p)
+    return offsets
+}
+
+pub fn check_ui_shaders_doc(doc: HirJsonDoc, entry_path: String) -> Vec[UiDiagnostic] {
+    let real_entry = fs_realpath(entry_path)
+    let base_dir = if fs_is_dir(real_entry) { real_entry } else { path_parent(real_entry) }
+
+    let sources_by_id = HashMap[u32, i64].new()
+    let sources_arr = doc.at(doc.root, "sources")
+    let mut i: i64 = 0
+    while i < doc.arr_len(sources_arr) {
+        let src_obj = doc.arr_at(sources_arr, i)
+        match doc.u32_opt(doc.at(src_obj, "id")) {
+            Some(sid) => { let _ = sources_by_id.insert(sid, src_obj) },
+            None => {},
+        }
+        i = i + 1
+    }
+
+    let loaded_by_id = HashMap[u32, LoadedShaderSource].new()
+    let checked = HashMap[String, bool].new()
+    let diagnostics = Vec[UiDiagnostic].new()
+
+    let fns_arr = doc.at(doc.root, "functions")
+    i = 0
+    while i < doc.arr_len(fns_arr) {
+        let fn_obj = doc.arr_at(fns_arr, i)
+        let calls_arr = doc.at(fn_obj, "calls")
+        let mut ci: i64 = 0
+        while ci < doc.arr_len(calls_arr) {
+            let call_obj = doc.arr_at(calls_arr, ci)
+            if doc.text(doc.at(call_obj, "callee")) == "x.ui.ShaderView" {
+                let loc_obj = doc.at(call_obj, "span")
+                let mut span = doc_source_span(doc, loc_obj)
+                let key = span.file + ":" + fmt_u64(span.line as u64) + ":" + fmt_u64(span.col as u64)
+                if !checked.contains(key) {
+                    let _ = checked.insert(key, true)
+                    let arg = doc_operand(doc, doc.at(call_obj, "term"), 2)
+                    let wgsl_opt: Option[String] = if doc.text(doc_operand(doc, arg, 0)) == "str" {
+                        decode_kir_string_text(doc.text(doc_operand(doc, arg, 1)))
+                    } else {
+                        None
+                    }
+                    match wgsl_opt {
+                        Some(wgsl) => {
+                            let res = validate_wgsl(wgsl)
+                            match res.error {
+                                Some(werr) => {
+                                    let sid_opt = doc.u32_opt(doc.at(loc_obj, "source_id"))
+                                    let off_opt = doc.i64_opt(doc.at(loc_obj, "offset"))
+                                    let end_opt = doc.i64_opt(doc.at(loc_obj, "end_offset"))
+                                    match sid_opt {
+                                        Some(sid) => {
+                                            let s_off = off_opt ?? -1
+                                            let s_end = end_opt ?? -1
+                                            if s_off >= 0 && s_end > s_off {
+                                                let loaded = match loaded_by_id.get(sid) {
+                                                    Some(existing) => existing,
+                                                    None => {
+                                                        let hash = match sources_by_id.get(sid) {
+                                                            Some(sobj) => doc.text(doc.at(sobj, "content_sha256")),
+                                                            None => "",
+                                                        }
+                                                        let fresh = load_shader_source_file(base_dir, span.file, hash)
+                                                        let _ = loaded_by_id.insert(sid, fresh)
+                                                        fresh
+                                                    },
+                                                }
+                                                if loaded.found && s_end <= open_str(loaded.text).len {
+                                                    let spelling = byte_slice_raw(loaded.text, s_off, s_end)
+                                                    let offsets = compute_shader_offsets(spelling, s_off, wgsl)
+                                                    if !offsets.is_empty() {
+                                                        span = map_wgsl_span(werr, span.file, loaded.text, offsets)
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        None => {},
+                                    }
+                                    diagnostics.push(make_ui_diagnostic(werr.code, werr.message, span))
+                                },
+                                None => {},
+                            }
+                        },
+                        None => {
+                            diagnostics.push(make_ui_diagnostic(
+                                "E_UI_WGSL_INVALID",
+                                "ShaderView requires a WGSL string literal as its first argument",
+                                span,
+                            ))
+                        },
+                    }
+                }
+            }
+            ci = ci + 1
+        }
+        i = i + 1
+    }
+    return diagnostics
+}
+
+pub fn check_ui_shaders(analysis_json: String, entry_path: String) -> Vec[UiDiagnostic] {
+    match parse_json_doc(analysis_json) {
+        Ok(doc) => { return check_ui_shaders_doc(doc, entry_path) },
+        Err(_) => { return Vec[UiDiagnostic].new() },
+    }
+}
+
+// ============================================================================
+// Diagnostic Formatters (JSON stdout & Human stderr matching ui_build.cpp)
+// ============================================================================
+
+pub fn format_ui_diagnostics_json(diagnostics: Vec[UiDiagnostic]) -> String {
+    let buf = sb_new()
+    sb_str(buf, "{\"diagnostics\":[")
+    let mut i: i64 = 0
+    while i < diagnostics.len() {
+        if i > 0 { sb_byte(buf, 44) }
+        let d = diagnostics.get(i) ?? UiDiagnostic {
+            code: "", message: "", file: "", line: 0, col: 0, end_line: 0, end_col: 0, severity: "error"
+        }
+        sb_str(buf, "{\"code\":" + quote_ui_json(d.code) +
+                    ",\"message\":" + quote_ui_json(d.message) +
+                    ",\"file\":" + quote_ui_json(d.file) +
+                    ",\"severity\":" + quote_ui_json(d.severity) +
+                    ",\"line\":" + fmt_u64(d.line as u64) +
+                    ",\"col\":" + fmt_u64(d.col as u64) +
+                    ",\"end_line\":" + fmt_u64(d.end_line as u64) +
+                    ",\"end_col\":" + fmt_u64(d.end_col as u64) + "}")
+        i = i + 1
+    }
+    sb_str(buf, "]}\n")
+    return sb_finish(buf)
+}
+
+pub fn format_ui_diagnostics_human(diagnostics: Vec[UiDiagnostic]) -> String {
+    let buf = sb_new()
+    let mut i: i64 = 0
+    while i < diagnostics.len() {
+        let d = diagnostics.get(i) ?? UiDiagnostic {
+            code: "", message: "", file: "", line: 0, col: 0, end_line: 0, end_col: 0, severity: "error"
+        }
+        if d.file != "" {
+            sb_str(buf, d.file + ":" + fmt_u64(d.line as u64) + ":" + fmt_u64(d.col as u64) + ": ")
+        }
+        sb_str(buf, d.severity + "[" + d.code + "]: " + d.message + "\n")
+        i = i + 1
+    }
+    return sb_finish(buf)
+}

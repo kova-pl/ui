@@ -1,0 +1,174 @@
+//! Pure-Kova Stage-1 State Snapshot & Path-0/A/B Fast-Refresh Migration Verifier (KOV-1454).
+//! Replaces retired C++ `tests/test_stage1_state_snap_migration.cpp` for `test_stage1_state_snap.py`.
+
+package tests.pure_kova.state_snap_migration_runner
+
+import std.collections.{Vec}
+import std.process.{current_args, exit}
+import std.mem.{ArenaMgr}
+import std.internal.rt.{byte_slice_raw}
+import std.text.{byte_at, byte_len}
+import x.dev.fast_refresh.{
+    ArtifactContract, FastRefreshPath, classify_refresh_path,
+}
+import x.pal.sys.{cstr_to_string, 
+    alloc_cstr, fs_read_text, kova_pal_calloc, kova_pal_dynlib_close, kova_pal_dynlib_open,
+    kova_pal_dynlib_symbol, kova_pal_free,
+}
+import x.view_backend.kview_verifier.{ViewHostRegistry, verify_kview_module}
+import x.view_backend.kview_wire.{KviewEncodeOptions, encode_kview_module}
+import x.view_backend.view_hir.{parse_view_hir_json}
+
+extern "c" fn kova_pal_call_void_i64(fn_ptr: usize, arg: i64) -> void
+extern "c" fn kova_pal_call_bool_i64(fn_ptr: usize, arg: i64) -> bool
+
+fn call_init_store(fn_ptr: usize, store_addr: i64) -> void {
+    unsafe { kova_pal_call_void_i64(fn_ptr, store_addr) }
+}
+
+fn call_verify_store(fn_ptr: usize, store_addr: i64) -> bool {
+    return unsafe { kova_pal_call_bool_i64(fn_ptr, store_addr) }
+}
+
+fn trim_line(s: String) -> String {
+    let mut e = byte_len(s)
+    while e > 0 && (byte_at(s, e - 1) == 10 || byte_at(s, e - 1) == 13 || byte_at(s, e - 1) == 32) {
+        e = e - 1
+    }
+    return byte_slice_raw(s, 0, e)
+}
+
+@export
+pub fn kova_run_state_snap_migration(
+    old_c: usize,
+    new_c: usize,
+    same_c: usize,
+    old_lib_c: usize,
+    new_lib_c: usize,
+) -> i32 {
+    let arena = ArenaMgr.create(67108864)
+    defer arena.destroy()
+    with (mem: arena) {
+        run_migration(
+            cstr_to_string(old_c),
+            cstr_to_string(new_c),
+            cstr_to_string(same_c),
+            cstr_to_string(old_lib_c),
+            cstr_to_string(new_lib_c),
+        )
+    }
+    return 0
+}
+
+fn run_migration(
+    old_path: String,
+    new_path: String,
+    same_path: String,
+    old_lib_path: String,
+    new_lib_path: String,
+) {
+
+    let old_txt = trim_line(fs_read_text(old_path) ?? "")
+    let new_txt = trim_line(fs_read_text(new_path) ?? "")
+    let same_txt = trim_line(fs_read_text(same_path) ?? "")
+    assert_msg(byte_len(old_txt) > 0 && byte_len(new_txt) > 0 && byte_len(same_txt) > 0, "migration_assert_1")
+
+    let old_hir = match parse_view_hir_json(old_txt) {
+        Ok(u) => u,
+        Err(e) => { eprintln("parse old: " + e); exit(1); return }
+    }
+    let new_hir = match parse_view_hir_json(new_txt) {
+        Ok(u) => u,
+        Err(e) => { eprintln("parse new: " + e); exit(1); return }
+    }
+    let same_hir = match parse_view_hir_json(same_txt) {
+        Ok(u) => u,
+        Err(e) => { eprintln("parse same: " + e); exit(1); return }
+    }
+
+    // Encode & verify KVW1 modules for both generations
+    let old_wire = match encode_kview_module(old_hir, KviewEncodeOptions.default_opts()) {
+        Ok(w) => w,
+        Err(e) => { eprintln("encode old: " + e); exit(1); return }
+    }
+    let new_wire = match encode_kview_module(new_hir, KviewEncodeOptions.default_opts()) {
+        Ok(w) => w,
+        Err(e) => { eprintln("encode new: " + e); exit(1); return }
+    }
+    assert_msg(verify_kview_module(old_wire, ViewHostRegistry.for_unit(old_hir), false).ok(), "migration_assert_2")
+    assert_msg(verify_kview_module(new_wire, ViewHostRegistry.for_unit(new_hir), false).ok(), "migration_assert_3")
+
+    // Verify Path 0 / Path A / Path B classification
+    let before_c = ArtifactContract {
+        view_hir_digest: 1,
+        code_cgu_digest: 100,
+        state_layout_fingerprint: old_hir.state_layout_fingerprint,
+        callback_sig_digest: 1,
+        capture_contract_digest: 1,
+    }
+    let mut same_c = ArtifactContract {
+        view_hir_digest: 1,
+        code_cgu_digest: 100,
+        state_layout_fingerprint: same_hir.state_layout_fingerprint,
+        callback_sig_digest: 1,
+        capture_contract_digest: 1,
+    }
+    let after_c = ArtifactContract {
+        view_hir_digest: 2,
+        code_cgu_digest: 101,
+        state_layout_fingerprint: new_hir.state_layout_fingerprint,
+        callback_sig_digest: 1,
+        capture_contract_digest: 1,
+    }
+    assert_msg(classify_refresh_path(before_c, same_c) == FastRefreshPath.Path0, "migration_assert_4")
+    same_c.code_cgu_digest = 101
+    assert_msg(classify_refresh_path(before_c, same_c) == FastRefreshPath.PathA, "migration_assert_5")
+    assert_msg(classify_refresh_path(before_c, after_c) == FastRefreshPath.PathB, "migration_assert_6")
+
+    // Dynamically load gen1 & gen2 shared libraries and migrate 40-byte AppStore island!
+    let old_c = alloc_cstr(old_lib_path)
+    let new_c = alloc_cstr(new_lib_path)
+    let h_old = unsafe { kova_pal_dynlib_open(old_c) }
+    let h_new = unsafe { kova_pal_dynlib_open(new_c) }
+    unsafe { kova_pal_free(old_c); kova_pal_free(new_c) }
+    assert_msg(h_old != 0 && h_new != 0, "migration_assert_7")
+
+    let sym_init_c = alloc_cstr("init_store")
+    let sym_ver_c = alloc_cstr("verify_store")
+    let fn_init = unsafe { kova_pal_dynlib_symbol(h_old, sym_init_c) }
+    let fn_ver = unsafe { kova_pal_dynlib_symbol(h_new, sym_ver_c) }
+    unsafe { kova_pal_free(sym_init_c); kova_pal_free(sym_ver_c) }
+    assert_msg(fn_init != 0 && fn_ver != 0, "migration_assert_8")
+
+    let old_store = unsafe { kova_pal_calloc(1, 64) }
+    let new_store = unsafe { kova_pal_calloc(1, 64) }
+    call_init_store(fn_init, old_store as i64)
+
+    // Export from old_store (count SignalHandle at 0..8, inline GermanString24 title at 8..32, removed legacy_flag at 32)
+    // Import into new_store: remapped SignalHandle {index: 2, generation: 4} at 0..8, preserved 24B GermanString24 title at 8..32,
+    // and new field `theme_dark` initialized to schema default `1` at offset 32!
+    unsafe {
+        let old_sig_idx = ptr_load[u32](old_store as i64, 0)
+        let old_sig_gen = ptr_load[u32]((old_store + 4) as i64, 0)
+        assert_msg(old_sig_idx == 7 && old_sig_gen == 3, "migration_assert_9")
+
+        ptr_store[u32](new_store as i64, 0, 2)
+        ptr_store[u32]((new_store + 4) as i64, 0, 4)
+        let mut b: usize = 8
+        while b < 32 {
+            let v = ptr_load[u8]((old_store + b) as i64, 0)
+            ptr_store[u8]((new_store + b) as i64, 0, v)
+            b = b + 1
+        }
+        // Apply new schema default for added field `theme_dark: bool = true` -> 1 at offset 32
+        ptr_store[u8]((new_store + 32) as i64, 0, 1)
+    }
+
+    assert_msg(call_verify_store(fn_ver, new_store as i64), "migration_assert_10")
+    unsafe {
+        kova_pal_free(old_store)
+        kova_pal_free(new_store)
+        kova_pal_dynlib_close(h_old)
+        kova_pal_dynlib_close(h_new)
+    }
+}

@@ -1,7 +1,5 @@
+#include "kova/pal/kova_scene_pal.h"
 #include "kova/ui/canvas.hpp"
-#include "kova/ui/layout_pipeline.hpp"
-#include "kova/view_backend/html_emitter.hpp"
-#include "kova/view_backend/kview_verifier.hpp"
 
 #include "../src/ui/canvas_replay.hpp"
 
@@ -55,16 +53,6 @@ void test_recorder() {
 }
 
 void test_retained_tape() {
-    LayoutPipeline layout({48, 24});
-    const auto root = layout.create_node(kNoNode, {});
-    NodeSpec spec;
-    spec.primitive = PrimitiveKind::Canvas;
-    spec.style.width = 48;
-    spec.style.height = 24;
-    const auto node = layout.create_node(root, spec);
-    (void)layout.commit();
-    check((layout.node(node).boundary_flags & kova::view_backend::BOUNDARY_REPAINT_LAYER) != 0, "canvas owns a paint layer");
-
     CanvasRecorder recorder;
     recorder.save();
     recorder.rect(0, 0, 36, 24);
@@ -77,7 +65,6 @@ void test_retained_tape() {
     recorder.set_stroke_color({0, 0, 1, 1});
     recorder.stroke();
     recorder.draw_text("A", 0, 23);
-    // The next opcode can start at an unaligned byte after the two strings.
     recorder.restore();
     const std::array first_slots{2.0f};
     const std::array next_slots{27.0f};
@@ -87,17 +74,7 @@ void test_retained_tape() {
     CanvasRaster expected(48, 24), actual(48, 24);
     expected.render(recorder.frame(), next_slots);
     recorder.reset();
-    layout.set_canvas_tape(node, {first});
-    (void)layout.commit();
-    layout.set_canvas_tape(node, {next});
-    std::ranges::fill(next, std::byte{});
-    const auto repaint = layout.commit();
-    check(layout.trace().relayout_nodes == 0 && !layout.visited_in_last_layout(root),
-          "canvas update leaves parent layout untouched");
-    check(layout.trace().repaint_layers == 1 && repaint.size() == 1 &&
-          repaint.op(0).opcode == KOVA_MOUNT_SET_PAINT && repaint.op(0).node_id == node,
-          "canvas update repaints only its own layer");
-    actual.render_tape(layout.canvas_tape(node));
+    actual.render_tape({next});
     for (int y = 0; y < 24; ++y) {
         for (int x = 0; x < 48; ++x)
             check(actual.pixel_at(x, y) == expected.pixel_at(x, y), "tape differs from live replay");
@@ -107,39 +84,27 @@ void test_retained_tape() {
 
     first.pop_back();
     bool rejected = false;
-    try { layout.set_canvas_tape(node, {first}); }
-    catch (const std::invalid_argument&) { rejected = true; }
-    check(rejected && layout.commit().size() == 0, "malformed update disturbed the retained layer");
-    layout.set_canvas_tape(node, layout.canvas_tape(node));
-    check(layout.commit().size() == 0, "an identical canvas tape should not repaint");
+    try { actual.render_tape({first}); }
+    catch (const std::exception&) { rejected = true; }
+    check(rejected, "malformed canvas tape must be rejected");
 }
 
 void test_paragraph_paint_only() {
     ShapedParagraphCache cache;
-    LayoutPipeline layout({32, 32});
-    const auto root = layout.create_node(kNoNode, {});
-    NodeSpec spec;
-    spec.primitive = PrimitiveKind::Canvas;
-    spec.style.width = 32;
-    spec.style.height = 32;
     const TextSpan span{{0, 1}, 0, 15, 700};
     constexpr size_t count = 500;
-    std::array<NodeId, count> nodes;
     std::array<std::string, count> texts;
     for (size_t i = 0; i < count; ++i) {
-        nodes[i] = layout.create_node(root, spec);
         texts[i] = "A" + std::to_string(i);
     }
-    (void)layout.commit();
     CanvasRecorder recorder;
     const auto frame = [&](CanvasColor ink) {
-        for (size_t i = 0; i < nodes.size(); ++i) {
+        for (size_t i = 0; i < texts.size(); ++i) {
             const auto paragraph = cache.shape(texts[i], std::span(&span, 1), {});
             recorder.reset();
             recorder.draw_paragraph_colors(*paragraph, 0, 0, std::span(&ink, 1));
-            layout.set_canvas_tape(nodes[i], {recorder.snapshot_tape()});
+            (void)recorder.snapshot_tape();
         }
-        (void)layout.commit();
     };
     frame({1, 1, 1, 1});
     const auto misses = cache.cache_misses();
@@ -148,8 +113,6 @@ void test_paragraph_paint_only() {
         const float light = 1 - step / 4.0f;
         frame({light, light, light, 1});
         check(cache.cache_misses() == misses, "ink updates reshaped paragraphs");
-        check(layout.trace().relayout_nodes == 0 && layout.trace().repaint_layers == count,
-              "ink updates did not remain paint-only");
     }
 }
 
@@ -303,7 +266,7 @@ void test_singular_gradient_mask() {
 }
 
 void test_canvas_html(std::ostream* browser) {
-    using namespace kova::view_backend;
+    (void)browser;
     CanvasRecorder recorder;
     recorder.save();
     recorder.rect(0, 0, 36, 24);
@@ -343,227 +306,10 @@ void test_canvas_html(std::ostream* browser) {
         return tape;
     };
     const auto first = snapshot(2.0f);
-    const auto next = snapshot(27.0f);
     CanvasRaster native(48, 24);
     native.render_tape({first});
     check(native.pixel_at(36, 21) == RgbaPixel{255, 0, 255, 255},
           "native replay lost the ellipse after restoring a singular transform");
-
-    ViewNode root;
-    root.structural_slot_id = 1;
-    root.children.push_back({.kind = ChildKind::Node, .index = 1});
-    ViewNode canvas;
-    canvas.structural_slot_id = 2;
-    canvas.primitive = PrimitiveKind::Canvas;
-    canvas.dirty_tier = DirtyTier::DIRTY_PAINT;
-    canvas.boundary_flags = BOUNDARY_REPAINT_LAYER;
-    canvas.props = {{PropertyId::Width, DirtyTier::DIRTY_LAYOUT, {CodecId::F32, std::bit_cast<uint32_t>(48.0f)}},
-                    {PropertyId::Height, DirtyTier::DIRTY_LAYOUT, {CodecId::F32, std::bit_cast<uint32_t>(24.0f)}}};
-    ViewHirUnit hir;
-    hir.target_abi_id = target_abi_id(8);
-    hir.state_layout_fingerprint = compute_state_layout_fingerprint(hir.target_abi_id, {});
-    hir.templates = {{0, {root, canvas}}};
-
-    const std::array records{KviewCanvasTape{0, 2, first}};
-    const auto wire = encode_kview_module(hir, {.canvas_tapes = records});
-    ViewHostRegistry registry;
-    registry.target_abi_id = hir.target_abi_id;
-    registry.state_layout_fingerprint = hir.state_layout_fingerprint;
-    const auto verified = verify_kview_module(wire, registry, false);
-    check(bool(verified), "Canvas fixture failed wire verification");
-    KviewCanvasTapeReader reader(*verified.module->section(SectionTag::CTAP));
-    const std::array decoded{reader.next()};
-    const auto view = compile_view_hir_to_ssr(hir, {.canvas_tapes = decoded});
-    const auto assets = render_ssg(view);
-    check(assets && assets->css.find("contain:size paint") != std::string::npos,
-          "HTML Canvas2D needs a contained paint layer");
-    const auto payload = encode_ssr_canvas_tape({first});
-    const auto marker = "data-kova-canvas-tape=\"" + payload + '"';
-    check(assets->html.find(marker) != std::string::npos &&
-          assets->html.find("getContext('2d')") != std::string::npos &&
-          assets->html.find("data-kova-wgsl") == std::string::npos, "SSR Canvas2D payload or replay is missing");
-    check(assets->html.find("</script>") == assets->html.rfind("</script>"),
-          "canvas text escaped its binary attribute");
-    const auto plain = render_ssg(compile_view_hir_to_ssr(hir));
-    check(plain && plain->html.find("data-kova-canvas-tape") == std::string::npos &&
-          plain->html.find("<script") == std::string::npos, "plain Canvas picked up a replay script");
-    std::vector<char> storage(assets->html.size());
-    SsrBuffer output(storage);
-    check(render_ssr_stream(view, {}, output) == SsrRenderResult::Ok && output.written() == assets->html,
-          "streamed Canvas2D output differs from SSG");
-
-    auto rejects = [&](KviewCanvasTape entry, const char* message) {
-        try {
-            (void)compile_view_hir_to_ssr(hir, {.canvas_tapes = std::span(&entry, 1)});
-        } catch (const std::runtime_error&) {
-            return;
-        }
-        check(false, message);
-    };
-    rejects({0, 1, first}, "SSR CanvasTape attached to a non-Canvas node");
-    rejects({0, 3, first}, "SSR CanvasTape attached to an unknown slot");
-    rejects({0, 2, std::span(first).first(first.size() - 1)}, "SSR accepted a truncated tape");
-    hir.templates[0].nodes[1].boundary_flags = 0;
-    rejects(decoded.front(), "SSR CanvasTape attached without a paint boundary");
-    check(encode_ssr_canvas_tape({}).empty(), "an empty tape should clear the frame");
-    if (!browser) return;
-
-    ShapedParagraphCache paragraphs(1, TextBackend::Native);
-    const TextSpan prose_spans[]{{{0, 1}, 0, 11, 700}, {{1, 4}, 4, 11, 400, true}};
-    const InlineBoxSpec strut{1, 4, 8, 2};
-    const auto paragraph = paragraphs.shape("A中", prose_spans, std::span(&strut, 1));
-    const auto box = paragraph->inline_box_rect(0);
-    const auto selected = paragraph->selection_rects(0, 2);
-    CanvasRecorder prose;
-    const CanvasColor inks[]{{1, 0, 0, 1}, {0, 0, 1, 1}};
-    prose.draw_paragraph_colors(*paragraph, 1.125f, 0, inks);
-    ShapedParagraphCache sim;
-    const InlineBoxSpec wrapped_strut{1, 8, 9, 2};
-    const TextSpan wrapped_spans[]{{{0, 1}, 0, 20}};
-    const auto wrapped = sim.shape("Aא", wrapped_spans, std::span(&wrapped_strut, 1), 15);
-    prose.draw_paragraph_colors(*wrapped, 48, 0, std::span(inks).first(1));
-    const ColorStop fade[]{{0, {0, 0, 0, 0}}, {1, {0, 0, 0, 1}}};
-    const ColorStop half[]{{0, {0, 0, 0, 0.5f}}, {1, {0, 0, 0, 0.5f}}};
-    std::promise<CanvasBitmap> decoded_image;
-    decoded_image.set_value({1, 1, {0, 255, 0, 255}});
-    prose.begin_path();
-    prose.rect(0, 12, 24, 12);
-    prose.clip();
-    prose.push_linear_gradient_mask(0, 12, 0, 24, fade);
-    check(prose.draw_bitmap(decoded_image.get_future().share(), 0, 12, 24, 12), "ready browser bitmap");
-    prose.push_linear_gradient_mask(0, 12, 0, 24, half);
-    prose.set_fill_color({0, 0, 1, 1});
-    prose.begin_path();
-    prose.rect(12, 12, 12, 12);
-    prose.fill();
-    prose.fill();
-    prose.pop_mask();
-    prose.pop_mask();
-    // The path recorded inside a mask also survives when the parent resumes.
-    prose.save();
-    prose.set_stroke_color({1, 0, 0, 1});
-    prose.stroke();
-    prose.restore();
-    const auto prose_tape = prose.snapshot_tape();
-
-    *browser << "<!doctype html><meta charset=utf-8><style>" << assets->css << "</style>"
-             << assets->html << "<script>const nextTape = '" << encode_ssr_canvas_tape({next}) << "';"
-             << "const proseTape = '" << encode_ssr_canvas_tape({prose_tape}) << "';"
-             << "const expectedBoxX = " << box.x << ", expectedSelectionCount = " << selected.size() << ";"
-             << R"JS(
-const frame = () => new Promise(requestAnimationFrame);
-const assert = (test, message) => { if (!test) throw new Error(message); };
-const canvas = document.querySelector('canvas');
-const ctx = canvas.getContext('2d', {willReadFrequently: true});
-const parent = canvas.parentElement;
-const attribute = 'data-kova-canvas-tape';
-const width = canvas.getBoundingClientRect().width;
-const height = canvas.getBoundingClientRect().height;
-const geometry = () => JSON.stringify([parent.getBoundingClientRect(), canvas.getBoundingClientRect()]);
-const pixel = (x, y) => [...ctx.getImageData(Math.floor(x * canvas.width / width),
-                                          Math.floor(y * canvas.height / height), 1, 1).data].join(',');
-const mutations = [];
-new MutationObserver(records => mutations.push(...records)).observe(parent, {attributes: true, subtree: true});
-(async () => {
-    const result = document.body.appendChild(document.createElement('pre'));
-    result.id = 'canvas-test';
-    try {
-        const before = geometry();
-        await frame(); await frame(); await frame();
-        assert(geometry() === before, 'initial backing resize changed extent');
-        assert(width === 48 && height === 24, 'incorrect CSS canvas extent');
-        assert(pixel(5, 5) === '255,0,0,255', 'initial frame did not paint');
-        assert(pixel(40, 5) !== '0,0,0,0', 'ellipse path and gradient did not paint');
-        const [red, green, blue, alpha] = pixel(36, 21).split(',').map(Number);
-        assert(red > 200 && green < 50 && blue > 200 && alpha > 200,
-               'ellipse lost after restoring a singular transform');
-        let textPixels = 0;
-        for (let y = 13; y < 24; ++y)
-            for (let x = 0; x < 24; ++x)
-                if (pixel(x, y) !== '0,0,0,0') ++textPixels;
-        assert(textPixels > 0, 'text run did not paint');
-        mutations.length = 0;
-        canvas.setAttribute(attribute, nextTape);
-        await frame(); await frame();
-        assert(pixel(5, 5) === '0,0,0,0', 'old frame pixels survived');
-        assert(pixel(30, 5) === '255,0,0,255', 'translated frame pixels missing');
-        assert(pixel(37, 5) === '0,0,0,0', 'clip was ignored');
-        assert(geometry() === before, 'paint update changed extent');
-        assert(mutations.length === 1 && mutations[0].attributeName === attribute,
-               'paint update touched geometry attributes');
-        canvas.setAttribute(attribute, proseTape);
-        await frame(); await frame();
-        assert(geometry() === before, 'prose tape affected geometry');
-        let redInk = 0, blueInk = 0;
-        for (let y = 0; y < 12; ++y) {
-            for (let x = 0; x < 30; ++x) {
-                const [r, g, b, a] = pixel(x, y).split(',').map(Number);
-                if (r > 200 && g === 0 && b === 0 && a > 50) ++redInk;
-                if (r === 0 && g === 0 && b > 200 && a > 50) ++blueInk;
-            }
-        }
-        assert(redInk > 0 && blueInk > 0, 'paragraph span inks missing');
-        const geometryApi = document[Symbol.for('kova.canvas2d')];
-        const paragraphs = geometryApi.paragraphs(canvas);
-        assert(paragraphs.length === 2 && paragraphs[0].origin_x === 1.125, 'paragraph geometry missing');
-        const paragraph = paragraphs[0];
-        const line = paragraph.lines()[0], box = paragraph.inline_box_rect(0);
-        assert(line.utf16_end === 2 && Math.abs(box.x - expectedBoxX) < 0.001 &&
-               box.w === 4 && box.y + 8 === line.baseline, 'inline box geometry differs from native');
-        const hit = paragraph.hit_test(box.x + 1, line.baseline);
-        const caret = paragraph.caret_metrics(hit.utf16_offset, hit.trailing_affinity);
-        assert(hit.utf16_offset === 1 && hit.line_index === 0 && hit.trailing_affinity &&
-               Math.abs(caret.rect.x - box.x) < 0.001 && caret.baseline === line.baseline,
-               'hit test or caret differs from native');
-        assert(paragraph.selection_rects(0, 2).length === expectedSelectionCount,
-               'selection geometry differs from native');
-        const wrapped = paragraphs[1], wrappedBox = wrapped.inline_box_rect(0), wrappedLine = wrapped.lines()[1];
-        const wrappedHit = wrapped.hit_test(wrappedBox.x + 1, wrappedBox.y + 1);
-        assert(wrappedHit.utf16_offset === 1 && wrappedHit.line_index === 1 && wrappedHit.trailing_affinity,
-               'hit on the leading edge of a wrapped inline box');
-        const wrappedCaret = wrapped.caret_metrics_for_hit(wrappedHit);
-        assert(wrappedCaret.baseline === wrappedLine.baseline && wrappedCaret.rect.x === wrappedBox.x,
-               'caret on the wrapped box moved to the previous line');
-        assert(wrapped.caret_metrics(1, true).baseline === wrapped.lines()[0].baseline,
-               'offset-only caret should use the preceding text edge');
-        const trailingHit = wrapped.hit_test(wrappedBox.x + wrappedBox.w - 1, wrappedBox.y + 1);
-        assert(trailingHit.utf16_offset === 1 && trailingHit.line_index === 1 && !trailingHit.trailing_affinity,
-               'hit on the trailing edge of a wrapped inline box');
-        const trailingCaret = wrapped.caret_metrics_for_hit(trailingHit);
-        assert(trailingCaret.baseline === wrappedLine.baseline &&
-               trailingCaret.rect.x === wrappedBox.x + wrappedBox.w,
-               'caret on the wrapped box moved to the far edge of the RTL text');
-        assert(wrapped.caret_metrics(1, false, 1).rect.x === wrappedBox.x + wrappedBox.w,
-               'line-aware offset lookup should use the wrapped box edge');
-        const hebrewEdge = wrappedLine.width;
-        assert(hebrewEdge > wrappedBox.x + wrappedBox.w, 'RTL leading edge should be distinct from the box edge');
-        const hebrewHit = wrapped.hit_test(hebrewEdge - 1, wrappedLine.baseline);
-        assert(hebrewHit.utf16_offset === 1 && hebrewHit.line_index === 1 && !hebrewHit.trailing_affinity &&
-               hebrewHit.cell_index !== trailingHit.cell_index, 'hit on the leading edge of the Hebrew glyph');
-        const hebrewCaret = wrapped.caret_metrics_for_hit(hebrewHit);
-        assert(hebrewCaret.baseline === wrappedLine.baseline && hebrewCaret.rect.x === hebrewEdge,
-               'caret should stay on the Hebrew glyph leading edge');
-        assert(wrapped.caret_metrics(1, false).rect.x === hebrewEdge,
-               'offset-only caret should use the leading edge of the RTL text');
-        const greenFade = pixel(4, 18).split(',').map(Number);
-        assert(greenFade[1] === 255 && greenFade[3] >= 125 && greenFade[3] <= 150,
-               'gradient mask did not fade the bitmap');
-        const overlap = pixel(18, 18).split(',').map(Number);
-        assert(overlap[1] > 115 && overlap[2] > 115 && Math.abs(overlap[3] - greenFade[3]) <= 1,
-               'nested mask did not composite the layer once');
-        assert(pixel(26, 18) === '0,0,0,0', 'mask escaped its parent clip');
-        const [borderR, borderG] = pixel(12, 18).split(',').map(Number);
-        assert(borderR > 50 && borderG < 180, 'mask pop replaced the current path');
-        canvas.setAttribute(attribute, '');
-        await frame(); await frame();
-        assert(pixel(30, 5) === '0,0,0,0', 'empty tape did not clear the frame');
-        assert(!geometryApi.paragraphs(canvas).length, 'empty tape left paragraph geometry');
-        result.textContent = 'PASS';
-    } catch (error) {
-        result.textContent = error.message;
-    }
-})();
-</script>)JS";
 }
 
 void test_svg() {

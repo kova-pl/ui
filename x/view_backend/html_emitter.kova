@@ -1,0 +1,3129 @@
+//! Pure-Kova SSR/SSG HTML & Atomic CSS compiler, Canvas2D tape encoder, and streaming renderer (KOV-1454).
+
+package x.view_backend.html_emitter
+
+import std.collections.{HashMap, Vec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.internal.rt.{byte_slice_raw}
+import std.math.{is_inf, is_nan}
+import std.text.{is_valid_utf8}
+import x.pal.sys.{sb_byte, sb_finish, sb_new, sb_str}
+import x.ui.store.grid_style.{parse_grid_placement, parse_grid_tracks}
+import x.view_backend.kview_verifier.{CallbackContract, ViewHostRegistry}
+import x.view_backend.kview_wire.{
+    CANVAS_BOX_RECORD_WORDS, CANVAS_CELL_RECORD_WORDS, CANVAS_LINE_RECORD_WORDS,
+    CANVAS_TAPE_MAX_BITMAP_DIMENSION, CANVAS_TAPE_MAX_BITMAP_PIXELS,
+    CANVAS_TAPE_MAX_BYTES, CANVAS_TAPE_MAX_MASK_DEPTH, CANVAS_TAPE_MAX_SAVE_DEPTH,
+    KviewCanvasTape, canvas_operand_count, is_canvas_tape_target_node,
+    validate_canvas_tape_bytes
+}
+import x.view_backend.view_hir.{
+    BOUNDARY_RELAYOUT_RIGID, BOUNDARY_REPAINT_LAYER, CHILD_EACH, CHILD_NODE, CHILD_VIEW,
+    CHILD_WHEN, CODEC_BOOL, CODEC_ENUM_TAG32, CODEC_F32, CODEC_F64, CODEC_GERMAN_STRING24,
+    CODEC_I32, CODEC_I64, CODEC_SIGNAL_HANDLE8, CODEC_U32, CODEC_U64, CallbackImport,
+    ChildBinding, ChildViewImport, EVENT_CLICK, EVENT_INPUT, EVENT_KEY, EVENT_TEXT_INPUT,
+    EXPR_ADD, EXPR_AND, EXPR_CONCAT, EXPR_DISPATCH_THUNK, EXPR_DIVIDE, EXPR_EQUAL,
+    EXPR_LESS, EXPR_LITERAL, EXPR_MULTIPLY, EXPR_NOT, EXPR_OR, EXPR_READ_FIELD,
+    EXPR_READ_SIGNAL, EXPR_SUBTRACT, EXPR_TO_STRING, ExprInstruction, FieldImport,
+    Literal, MAX_VIEW_DEPTH, NO_INDEX, PLATFORM_WEB, PRIM_CANVAS, PRIM_IMAGE, PRIM_INPUT,
+    PRIM_OVERLAY, PRIM_SCROLL, PRIM_TEXT, PRIM_VIEW, PRIM_VIRTUAL_LIST,
+    PROP_ACCESSIBILITY_ROLE, PROP_ALIGN, PROP_ALIGN_CONTENT, PROP_ALIGN_SELF, PROP_BG,
+    PROP_BORDER_COLOR, PROP_BORDER_WIDTH, PROP_COLOR, PROP_COLUMN_GAP, PROP_CURSOR,
+    PROP_DIRECTION, PROP_DISPLAY, PROP_DRAW_SUBTREE_BOUNDARY,
+    PROP_DRAW_SURFACE_CAPABILITIES, PROP_FLEX, PROP_FLEX_BASIS, PROP_FLEX_GROW,
+    PROP_FLEX_SHRINK, PROP_FLEX_WRAP, PROP_FONT, PROP_FONT_SIZE,
+    PROP_FONT_VARIANT_NUMERIC, PROP_GAP, PROP_GRID_COLUMN, PROP_GRID_ROW,
+    PROP_GRID_TEMPLATE_COLUMNS, PROP_GRID_TEMPLATE_ROWS, PROP_HEADING_LEVEL, PROP_HEIGHT,
+    PROP_JUSTIFY, PROP_MARGIN, PROP_MAX_HEIGHT, PROP_MAX_WIDTH, PROP_MIN_HEIGHT,
+    PROP_MIN_WIDTH, PROP_OPACITY, PROP_ORDER, PROP_PADDING, PROP_PLACEHOLDER,
+    PROP_RADIUS, PROP_ROLE_DESCRIPTION, PROP_ROW_GAP, PROP_SHADER_SOURCE,
+    PROP_SHADER_UNIFORMS, PROP_SHADOW, PROP_SRC, PROP_TEXT, PROP_TRANSFORM,
+    PROP_USE_KEYBOARD_INSET, PROP_USE_SAFE_AREA, PROP_VIRTUAL_ACCESSIBILITY, PROP_WIDTH,
+    PropertyWrite, ROLE_EVENT_INPUT, ROLE_EVENT_VOID, StyleConstant, VIEW_HIR_SCHEMA,
+    ViewHirUnit, ViewNode, ViewTemplate, bits_to_f32, bits_to_f64, codec_width,
+    f32_to_bits, f64_to_bits, format_f32, format_f64, i64_to_u64, open_str,
+    property_schema, str_byte, u64_to_i64
+}
+import x.view_backend.wgsl.{decode_shader_uniforms, validate_wgsl}
+
+// SsrWebAttribute
+pub const SSR_ATTR_HREF: u8 = 0
+pub const SSR_ATTR_SRC: u8 = 1
+pub const SSR_ATTR_REL: u8 = 2
+pub const SSR_ATTR_ARIA_LABEL: u8 = 3
+pub const SSR_ATTR_DATA_TEST_ID: u8 = 4
+
+// SsrStyleVariant
+pub const SSR_VARIANT_HOVER: u8 = 0
+pub const SSR_VARIANT_ACTIVE: u8 = 1
+pub const SSR_VARIANT_FOCUS_VISIBLE: u8 = 2
+pub const SSR_VARIANT_DARK: u8 = 3
+
+// SsrRenderResult
+pub const SSR_RENDER_OK: u8 = 0
+pub const SSR_RENDER_OUTPUT_REJECTED: u8 = 1
+pub const SSR_RENDER_INVALID_DATA: u8 = 2
+pub const SSR_RENDER_SCRATCH_EXHAUSTED: u8 = 3
+pub const SSR_RENDER_ARITHMETIC_ERROR: u8 = 4
+
+// HoleContext
+const HOLE_TEXT: u8 = 0
+const HOLE_ATTRIBUTE: u8 = 1
+const HOLE_URL: u8 = 2
+const HOLE_CAPTURE: u8 = 3
+
+// HtmlInstruction.kind
+const HTML_INST_STATIC: u8 = 0
+const HTML_INST_VALUE: u8 = 1
+const HTML_INST_CSS_VALUE: u8 = 2
+const HTML_INST_CHILD: u8 = 3
+
+pub struct SsrSlot {
+    pub template_id: u32,
+    pub structural_slot_id: u32,
+}
+
+pub struct SsrAttributeBinding {
+    pub node: SsrSlot,
+    pub attribute: u8,
+    pub expression: Vec[ExprInstruction],
+}
+
+pub struct SsrStyleVariantBinding {
+    pub node: SsrSlot,
+    pub variant: u8,
+    pub style_idx: u32,
+}
+
+pub struct SsrEachKeyBinding {
+    pub list: SsrSlot,
+    pub expression: Vec[ExprInstruction],
+}
+
+pub struct SsrEventBinding {
+    pub node: SsrSlot,
+    pub event_id: u32,
+    pub chunk: u32,
+    pub event_name: String,
+    pub capture: Vec[ExprInstruction],
+}
+
+pub struct SsrCompileOptions {
+    pub web_attributes: Vec[SsrAttributeBinding],
+    pub style_variants: Vec[SsrStyleVariantBinding],
+    pub each_keys: Vec[SsrEachKeyBinding],
+    pub events: Vec[SsrEventBinding],
+    pub host_registry: Option[ViewHostRegistry],
+    pub inline_critical_css: bool,
+    pub enable_agent: bool,
+    pub canvas_tapes: Vec[KviewCanvasTape],
+}
+
+impl SsrCompileOptions {
+    pub fn default_opts() -> SsrCompileOptions {
+        return SsrCompileOptions {
+            web_attributes: Vec[SsrAttributeBinding].new(),
+            style_variants: Vec[SsrStyleVariantBinding].new(),
+            each_keys: Vec[SsrEachKeyBinding].new(),
+            events: Vec[SsrEventBinding].new(),
+            host_registry: None,
+            inline_critical_css: false,
+            enable_agent: false,
+            canvas_tapes: Vec[KviewCanvasTape].new(),
+        }
+    }
+}
+
+pub struct SsrValue {
+    pub codec: u16,
+    pub bits: u64,
+    pub text: String,
+}
+
+pub struct SsrRowScope {
+    pub has_parent: bool,
+    pub parent_idx: i64,
+    pub list: SsrSlot,
+    pub index: u32,
+    pub has_key: bool,
+    pub key: String,
+}
+
+pub struct SsrDataSource {
+    pub state_bytes: Vec[u8],
+    pub field_values: HashMap[String, SsrValue],
+    pub signal_values: HashMap[u64, SsrValue],
+    pub child_html: HashMap[u64, String],
+    pub has_read_field_fn: bool,
+    pub read_field_fn: fn(FieldImport, Vec[SsrRowScope], i64) -> Option[SsrValue],
+    pub has_read_signal_fn: bool,
+    pub read_signal_fn: fn(u64, Vec[SsrRowScope], i64) -> Option[SsrValue],
+    pub has_dispatch_thunk_fn: bool,
+    pub dispatch_thunk_fn: fn(CallbackImport, Vec[SsrRowScope], i64, Vec[SsrValue]) -> Option[SsrValue],
+    pub has_render_child_fn: bool,
+    pub render_child_fn: fn(ChildViewImport, Vec[SsrRowScope], i64) -> Result[String, u8],
+    pub output_cap: i64,
+}
+
+fn dummy_read_field(_f: FieldImport, _rows: Vec[SsrRowScope], _top: i64) -> Option[SsrValue] {
+    return None
+}
+
+fn dummy_read_signal(_h: u64, _rows: Vec[SsrRowScope], _top: i64) -> Option[SsrValue] {
+    return None
+}
+
+fn dummy_dispatch_thunk(_cb: CallbackImport, _rows: Vec[SsrRowScope], _top: i64, _args: Vec[SsrValue]) -> Option[SsrValue] {
+    return None
+}
+
+fn dummy_render_child(_ch: ChildViewImport, _rows: Vec[SsrRowScope], _top: i64) -> Result[String, u8] {
+    return Err(SSR_RENDER_INVALID_DATA)
+}
+
+impl SsrDataSource {
+    pub fn empty() -> SsrDataSource {
+        return SsrDataSource {
+            state_bytes: Vec[u8].new(),
+            field_values: HashMap[String, SsrValue].new(),
+            signal_values: HashMap[u64, SsrValue].new(),
+            child_html: HashMap[u64, String].new(),
+            has_read_field_fn: false,
+            read_field_fn: dummy_read_field,
+            has_read_signal_fn: false,
+            read_signal_fn: dummy_read_signal,
+            has_dispatch_thunk_fn: false,
+            dispatch_thunk_fn: dummy_dispatch_thunk,
+            has_render_child_fn: false,
+            render_child_fn: dummy_render_child,
+            output_cap: 0,
+        }
+    }
+}
+
+pub fn ssr_field_key(owner_type_id: u64, field_id: u32) -> String {
+    return fmt_u64(owner_type_id) + ":" + fmt_u64(field_id as u64)
+}
+
+pub struct SsgAssets {
+    pub html: String,
+    pub css: String,
+    pub css_filename: String,
+}
+
+struct HtmlExprOp {
+    op: u8,
+    codec: u16,
+    index: u32,
+    bits: u64,
+    text: String,
+    arity: u32,
+}
+
+struct HtmlExpression {
+    code: Vec[HtmlExprOp],
+    result: u16,
+    is_unescaped_scalar: bool,
+    direct_field: u32,
+}
+
+struct HtmlInstruction {
+    kind: u8,
+    html: String,
+    operand: u32,
+    hole_ctx: u8,
+    property: u16,
+}
+
+struct HtmlChild {
+    kind: u8,
+    slot: SsrSlot,
+    target: u32,
+    alternate: u32,
+    expression: u32,
+    key: u32,
+}
+
+pub struct SsrCompiledView {
+    templates: Vec[Vec[HtmlInstruction]],
+    expressions: Vec[HtmlExpression],
+    fields: Vec[FieldImport],
+    callbacks: Vec[CallbackImport],
+    child_imports: Vec[ChildViewImport],
+    children: Vec[HtmlChild],
+    pub css_text: String,
+    pub css_file: String,
+    pub is_ssg: bool,
+}
+
+impl SsrCompiledView {
+    pub fn css(self) -> String { return self.css_text }
+    pub fn css_filename(self) -> String { return self.css_file }
+
+    pub fn static_html_chunk_count(self) -> i64 {
+        let mut count: i64 = 0
+        let mut ti: i64 = 0
+        while ti < self.templates.len() {
+            let code = self.templates.get(ti) ?? Vec[HtmlInstruction].new()
+            let mut ii: i64 = 0
+            while ii < code.len() {
+                let inst = code.get(ii) ?? HtmlInstruction { kind: 255, html: "", operand: 0, hole_ctx: 0, property: 0 }
+                if inst.kind == HTML_INST_STATIC { count = count + 1 }
+                ii = ii + 1
+            }
+            ti = ti + 1
+        }
+        return count
+    }
+}
+
+pub struct SsrRenderOutput {
+    pub status: u8,
+    pub html: String,
+}
+
+// ============================================================================
+// Escaping, URL Sanitization, Scalar Formatting & CSS Formatting
+// ============================================================================
+
+fn ssr_slot_key(slot: SsrSlot) -> u64 {
+    return ((slot.template_id as u64) << 32) | (slot.structural_slot_id as u64)
+}
+
+fn html_hex_lower(n: u8) -> u8 {
+    return if n < 10 { 48 + n } else { 87 + n }
+}
+
+pub fn escape_html_str(value: String, is_attr: bool) -> String {
+    let cur = open_str(value)
+    let buf = sb_new()
+    let mut i: i64 = 0
+    while i < cur.len {
+        let ch = str_byte(cur, i) as u8
+        if ch == 38 {
+            sb_str(buf, "&amp;")
+        } else if ch == 60 {
+            sb_str(buf, "&lt;")
+        } else if ch == 62 {
+            sb_str(buf, "&gt;")
+        } else if is_attr && ch == 34 {
+            sb_str(buf, "&quot;")
+        } else if is_attr && ch == 39 {
+            sb_str(buf, "&#39;")
+        } else {
+            sb_byte(buf, ch)
+        }
+        i = i + 1
+    }
+    return sb_finish(buf)
+}
+
+fn ascii_lower_ch(ch: i64) -> i64 {
+    return if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+fn ascii_ci_prefix(text: String, prefix_lower: String) -> bool {
+    let tc = open_str(text)
+    let pc = open_str(prefix_lower)
+    if tc.len < pc.len { return false }
+    let mut i: i64 = 0
+    while i < pc.len {
+        if ascii_lower_ch(str_byte(tc, i)) != str_byte(pc, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn allowed_ssr_url(url: String) -> bool {
+    let cur = open_str(url)
+    if cur.len == 0 { return true }
+    let mut i: i64 = 0
+    while i < cur.len {
+        let ch = str_byte(cur, i)
+        if ch <= 32 || ch == 127 || ch == 92 { return false }
+        i = i + 1
+    }
+    if ascii_ci_prefix(url, "https://") || ascii_ci_prefix(url, "http://") {
+        return true
+    }
+    let c0 = str_byte(cur, 0)
+    let c1 = if cur.len > 1 { str_byte(cur, 1) } else { 0 }
+    if c0 == 47 && c1 != 47 { return true } // "/" but not "//"
+    if c0 == 46 && c1 == 47 { return true } // "./"
+    if c0 == 35 { return true }             // "#"
+    return false
+}
+
+pub fn percent_encode_capture(value: String) -> String {
+    let cur = open_str(value)
+    let buf = sb_new()
+    let mut i: i64 = 0
+    while i < cur.len {
+        let ch = str_byte(cur, i) as u8
+        let unreserved = (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) ||
+                         (ch >= 48 && ch <= 57) || ch == 45 || ch == 95 || ch == 46 || ch == 126
+        if unreserved {
+            sb_byte(buf, ch)
+        } else {
+            sb_byte(buf, 37)
+            sb_byte(buf, html_hex_lower(ch >> 4))
+            sb_byte(buf, html_hex_lower(ch & 15))
+        }
+        i = i + 1
+    }
+    return sb_finish(buf)
+}
+
+pub fn hex_encode_str_bytes(value: String) -> String {
+    let cur = open_str(value)
+    let buf = sb_new()
+    let mut i: i64 = 0
+    while i < cur.len {
+        let ch = str_byte(cur, i) as u8
+        sb_byte(buf, html_hex_lower(ch >> 4))
+        sb_byte(buf, html_hex_lower(ch & 15))
+        i = i + 1
+    }
+    return sb_finish(buf)
+}
+
+fn format_html_string(hole_ctx: u8, value: String) -> String {
+    if hole_ctx == HOLE_TEXT {
+        return escape_html_str(value, false)
+    }
+    if hole_ctx == HOLE_ATTRIBUTE {
+        return escape_html_str(value, true)
+    }
+    if hole_ctx == HOLE_URL {
+        if !allowed_ssr_url(value) { return "" }
+        return escape_html_str(value, true)
+    }
+    if hole_ctx == HOLE_CAPTURE {
+        return percent_encode_capture(value)
+    }
+    return ""
+}
+
+fn is_scalar_codec(codec: u16) -> bool {
+    return (codec >= CODEC_BOOL && codec <= CODEC_F64) || codec == CODEC_ENUM_TAG32
+}
+
+fn is_ssr_numeric_codec(codec: u16) -> bool {
+    return codec >= CODEC_I32 && codec <= CODEC_F64
+}
+
+fn is_ssr_value_codec(codec: u16) -> bool {
+    return is_scalar_codec(codec) || codec == CODEC_GERMAN_STRING24
+}
+
+pub fn format_scalar_value(codec: u16, bits: u64) -> String {
+    if codec == CODEC_BOOL {
+        return if bits != 0 { "true" } else { "false" }
+    }
+    if codec == CODEC_I32 {
+        let v32 = builtin.bitcast[i32]((bits & 4294967295) as u32)
+        return fmt_i64(v32 as i64)
+    }
+    if codec == CODEC_I64 {
+        return fmt_i64(u64_to_i64(bits))
+    }
+    if codec == CODEC_U32 || codec == CODEC_ENUM_TAG32 {
+        return fmt_u64(bits & 4294967295)
+    }
+    if codec == CODEC_U64 {
+        return fmt_u64(bits)
+    }
+    if codec == CODEC_F32 {
+        return format_f32(bits_to_f32((bits & 4294967295) as u32))
+    }
+    if codec == CODEC_F64 {
+        return format_f64(bits_to_f64(bits))
+    }
+    return ""
+}
+
+fn format_html_value(hole_ctx: u8, val: SsrValue) -> String {
+    if val.codec == CODEC_GERMAN_STRING24 {
+        return format_html_string(hole_ctx, val.text)
+    }
+    let text = format_scalar_value(val.codec, val.bits)
+    return if hole_ctx == HOLE_CAPTURE { percent_encode_capture(text) } else { text }
+}
+
+fn web_attribute_name(attr: u8) -> Result[String, String] {
+    return match attr {
+        0 => Ok("href"),
+        1 => Ok("src"),
+        2 => Ok("rel"),
+        3 => Ok("aria-label"),
+        4 => Ok("data-testid"),
+        _ => Err("unknown SSR web attribute"),
+    }
+}
+
+fn web_attribute_context(attr: u8) -> u8 {
+    return if attr == SSR_ATTR_HREF || attr == SSR_ATTR_SRC { HOLE_URL } else { HOLE_ATTRIBUTE }
+}
+
+fn aria_role_name(role: u64) -> String {
+    return match role {
+        0 => "",
+        1 => "group",
+        2 => "heading",
+        3 => "",
+        4 => "button",
+        5 => "link",
+        6 => "img",
+        7 => "list",
+        8 => "listitem",
+        9 => "option",
+        10 => "textbox",
+        11 => "dialog",
+        12 => "status",
+        13 => "menu",
+        14 => "menuitem",
+        15 => "tablist",
+        16 => "tab",
+        17 => "tabpanel",
+        18 => "tree",
+        19 => "treeitem",
+        20 => "table",
+        21 => "row",
+        22 => "cell",
+        23 => "columnheader",
+        24 => "separator",
+        25 => "paragraph",
+        _ => "",
+    }
+}
+
+// CSS Property Format constants
+const CSS_FMT_UNUSED: u8 = 0
+const CSS_FMT_PIXELS: u8 = 1
+const CSS_FMT_SCALAR: u8 = 2
+const CSS_FMT_FLEX_FACTOR: u8 = 3
+const CSS_FMT_RGBA: u8 = 4
+const CSS_FMT_KEYWORD: u8 = 5
+const CSS_FMT_TRANSFORM: u8 = 6
+const CSS_FMT_PIXELS_OR_AUTO: u8 = 7
+const CSS_FMT_GAP_OR_NORMAL: u8 = 8
+const CSS_FMT_SHRINK_OR_DEFAULT: u8 = 9
+const CSS_FMT_INTEGER: u8 = 10
+const CSS_FMT_GRID_TRACKS: u8 = 11
+const CSS_FMT_GRID_POS: u8 = 12
+
+// Keyword table IDs
+const KW_NONE: u8 = 0
+const KW_DIRECTIONS: u8 = 1
+const KW_ALIGNMENTS: u8 = 2
+const KW_DISPLAYS: u8 = 3
+const KW_WRAPPING: u8 = 4
+const KW_CONTENT_ALIGN: u8 = 5
+const KW_CURSORS: u8 = 6
+const KW_FONT_NUMS: u8 = 7
+const KW_JUSTIFY: u8 = 8
+const KW_SHADOWS: u8 = 9
+const KW_FONTS: u8 = 10
+
+struct CssPropDesc {
+    name: String,
+    format: u8,
+    kw_table: u8,
+}
+
+fn lookup_css_property(id: u16) -> CssPropDesc {
+    if id == PROP_TRANSFORM { return CssPropDesc { name: "transform", format: CSS_FMT_TRANSFORM, kw_table: KW_NONE } }
+    if id == PROP_CURSOR { return CssPropDesc { name: "cursor", format: CSS_FMT_KEYWORD, kw_table: KW_CURSORS } }
+    if id == PROP_OPACITY { return CssPropDesc { name: "opacity", format: CSS_FMT_SCALAR, kw_table: KW_NONE } }
+    if id == PROP_BG { return CssPropDesc { name: "background-color", format: CSS_FMT_RGBA, kw_table: KW_NONE } }
+    if id == PROP_COLOR { return CssPropDesc { name: "color", format: CSS_FMT_RGBA, kw_table: KW_NONE } }
+    if id == PROP_BORDER_COLOR { return CssPropDesc { name: "border-color", format: CSS_FMT_RGBA, kw_table: KW_NONE } }
+    if id == PROP_SHADOW { return CssPropDesc { name: "box-shadow", format: CSS_FMT_KEYWORD, kw_table: KW_SHADOWS } }
+    if id == PROP_RADIUS { return CssPropDesc { name: "border-radius", format: CSS_FMT_PIXELS, kw_table: KW_NONE } }
+    if id == PROP_WIDTH { return CssPropDesc { name: "width", format: CSS_FMT_PIXELS, kw_table: KW_NONE } }
+    if id == PROP_HEIGHT { return CssPropDesc { name: "height", format: CSS_FMT_PIXELS, kw_table: KW_NONE } }
+    if id == PROP_MIN_WIDTH { return CssPropDesc { name: "min-width", format: CSS_FMT_PIXELS, kw_table: KW_NONE } }
+    if id == PROP_MIN_HEIGHT { return CssPropDesc { name: "min-height", format: CSS_FMT_PIXELS, kw_table: KW_NONE } }
+    if id == PROP_MAX_WIDTH { return CssPropDesc { name: "max-width", format: CSS_FMT_PIXELS, kw_table: KW_NONE } }
+    if id == PROP_MAX_HEIGHT { return CssPropDesc { name: "max-height", format: CSS_FMT_PIXELS, kw_table: KW_NONE } }
+    if id == PROP_PADDING { return CssPropDesc { name: "padding", format: CSS_FMT_PIXELS, kw_table: KW_NONE } }
+    if id == PROP_MARGIN { return CssPropDesc { name: "margin", format: CSS_FMT_PIXELS, kw_table: KW_NONE } }
+    if id == PROP_GAP { return CssPropDesc { name: "gap", format: CSS_FMT_PIXELS, kw_table: KW_NONE } }
+    if id == PROP_FLEX { return CssPropDesc { name: "flex", format: CSS_FMT_FLEX_FACTOR, kw_table: KW_NONE } }
+    if id == PROP_DIRECTION { return CssPropDesc { name: "flex-direction", format: CSS_FMT_KEYWORD, kw_table: KW_DIRECTIONS } }
+    if id == PROP_ALIGN { return CssPropDesc { name: "align-items", format: CSS_FMT_KEYWORD, kw_table: KW_ALIGNMENTS } }
+    if id == PROP_JUSTIFY { return CssPropDesc { name: "justify-content", format: CSS_FMT_KEYWORD, kw_table: KW_JUSTIFY } }
+    if id == PROP_FONT { return CssPropDesc { name: "font-family", format: CSS_FMT_KEYWORD, kw_table: KW_FONTS } }
+    if id == PROP_FONT_SIZE { return CssPropDesc { name: "font-size", format: CSS_FMT_PIXELS, kw_table: KW_NONE } }
+    if id == PROP_BORDER_WIDTH { return CssPropDesc { name: "border-width", format: CSS_FMT_PIXELS, kw_table: KW_NONE } }
+    if id == PROP_DISPLAY { return CssPropDesc { name: "display", format: CSS_FMT_KEYWORD, kw_table: KW_DISPLAYS } }
+    if id == PROP_FLEX_WRAP { return CssPropDesc { name: "flex-wrap", format: CSS_FMT_KEYWORD, kw_table: KW_WRAPPING } }
+    if id == PROP_FLEX_GROW { return CssPropDesc { name: "flex-grow", format: CSS_FMT_SCALAR, kw_table: KW_NONE } }
+    if id == PROP_FLEX_SHRINK { return CssPropDesc { name: "flex-shrink", format: CSS_FMT_SHRINK_OR_DEFAULT, kw_table: KW_NONE } }
+    if id == PROP_FLEX_BASIS { return CssPropDesc { name: "flex-basis", format: CSS_FMT_PIXELS_OR_AUTO, kw_table: KW_NONE } }
+    if id == PROP_ALIGN_SELF { return CssPropDesc { name: "align-self", format: CSS_FMT_KEYWORD, kw_table: KW_ALIGNMENTS } }
+    if id == PROP_ALIGN_CONTENT { return CssPropDesc { name: "align-content", format: CSS_FMT_KEYWORD, kw_table: KW_CONTENT_ALIGN } }
+    if id == PROP_ROW_GAP { return CssPropDesc { name: "row-gap", format: CSS_FMT_GAP_OR_NORMAL, kw_table: KW_NONE } }
+    if id == PROP_COLUMN_GAP { return CssPropDesc { name: "column-gap", format: CSS_FMT_GAP_OR_NORMAL, kw_table: KW_NONE } }
+    if id == PROP_ORDER { return CssPropDesc { name: "order", format: CSS_FMT_INTEGER, kw_table: KW_NONE } }
+    if id == PROP_FONT_VARIANT_NUMERIC { return CssPropDesc { name: "font-variant-numeric", format: CSS_FMT_KEYWORD, kw_table: KW_FONT_NUMS } }
+    if id == PROP_GRID_TEMPLATE_COLUMNS { return CssPropDesc { name: "grid-template-columns", format: CSS_FMT_GRID_TRACKS, kw_table: KW_NONE } }
+    if id == PROP_GRID_TEMPLATE_ROWS { return CssPropDesc { name: "grid-template-rows", format: CSS_FMT_GRID_TRACKS, kw_table: KW_NONE } }
+    if id == PROP_GRID_COLUMN { return CssPropDesc { name: "grid-column", format: CSS_FMT_GRID_POS, kw_table: KW_NONE } }
+    if id == PROP_GRID_ROW { return CssPropDesc { name: "grid-row", format: CSS_FMT_GRID_POS, kw_table: KW_NONE } }
+    return CssPropDesc { name: "", format: CSS_FMT_UNUSED, kw_table: KW_NONE }
+}
+
+fn lookup_css_keyword(table: u8, bits: u64) -> Option[String] {
+    if table == KW_DIRECTIONS {
+        return match bits {
+            0 => Some("row"),
+            1 => Some("column"),
+            2 => Some("row-reverse"),
+            3 => Some("column-reverse"),
+            _ => None,
+        }
+    }
+    if table == KW_ALIGNMENTS {
+        return match bits {
+            0 => Some("stretch"),
+            1 => Some("flex-start"),
+            2 => Some("center"),
+            3 => Some("flex-end"),
+            4 => Some("baseline"),
+            5 => Some("auto"),
+            _ => None,
+        }
+    }
+    if table == KW_DISPLAYS {
+        return match bits {
+            0 => Some("flex"),
+            1 => Some("flex"),
+            2 => Some("grid"),
+            _ => None,
+        }
+    }
+    if table == KW_WRAPPING {
+        return match bits {
+            0 => Some("nowrap"),
+            1 => Some("wrap"),
+            2 => Some("wrap-reverse"),
+            _ => None,
+        }
+    }
+    if table == KW_CONTENT_ALIGN {
+        return match bits {
+            0 => Some("stretch"),
+            1 => Some("flex-start"),
+            2 => Some("center"),
+            3 => Some("flex-end"),
+            4 => Some("space-between"),
+            5 => Some("space-around"),
+            6 => Some("space-evenly"),
+            _ => None,
+        }
+    }
+    if table == KW_CURSORS {
+        return match bits {
+            0 => Some("auto"),
+            1 => Some("default"),
+            2 => Some("text"),
+            3 => Some("pointer"),
+            4 => Some("crosshair"),
+            5 => Some("ew-resize"),
+            6 => Some("ns-resize"),
+            7 => Some("grab"),
+            8 => Some("grabbing"),
+            9 => Some("not-allowed"),
+            _ => None,
+        }
+    }
+    if table == KW_FONT_NUMS {
+        return match bits {
+            0 => Some("normal"),
+            1 => Some("tabular-nums"),
+            _ => None,
+        }
+    }
+    if table == KW_JUSTIFY {
+        return match bits {
+            0 => Some("flex-start"),
+            1 => Some("center"),
+            2 => Some("flex-end"),
+            3 => Some("space-between"),
+            4 => Some("space-around"),
+            5 => Some("space-evenly"),
+            _ => None,
+        }
+    }
+    if table == KW_SHADOWS {
+        return match bits {
+            0 => Some("none"),
+            1 => Some("0 1px 2px #0003"),
+            2 => Some("0 2px 8px #0003"),
+            3 => Some("0 4px 16px #0003"),
+            _ => None,
+        }
+    }
+    if table == KW_FONTS {
+        return match bits {
+            0 => Some("system-ui"),
+            1 => Some("system-ui"),
+            2 => Some("system-ui"),
+            3 => Some("system-ui"),
+            4 => Some("monospace"),
+            5 => Some("system-ui"),
+            _ => None,
+        }
+    }
+    return None
+}
+
+fn font_token_size_px(bits: u64) -> String {
+    return match bits {
+        0 => "14px",
+        1 => "12px",
+        2 => "20px",
+        3 => "28px",
+        4 => "14px",
+        _ => "14px",
+    }
+}
+
+fn is_known_transform_fn(name_lower: String) -> bool {
+    return name_lower == "matrix" || name_lower == "matrix3d" || name_lower == "perspective" ||
+           name_lower == "rotate" || name_lower == "rotate3d" || name_lower == "rotatex" ||
+           name_lower == "rotatey" || name_lower == "rotatez" || name_lower == "scale" ||
+           name_lower == "scale3d" || name_lower == "scalex" || name_lower == "scaley" ||
+           name_lower == "scalez" || name_lower == "skew" || name_lower == "skewx" ||
+           name_lower == "skewy" || name_lower == "translate" || name_lower == "translate3d" ||
+           name_lower == "translatex" || name_lower == "translatey" || name_lower == "translatez"
+}
+
+fn to_ascii_lower(s: String) -> String {
+    let cur = open_str(s)
+    let buf = sb_new()
+    let mut i: i64 = 0
+    while i < cur.len {
+        sb_byte(buf, ascii_lower_ch(str_byte(cur, i)) as u8)
+        i = i + 1
+    }
+    return sb_finish(buf)
+}
+
+pub fn safe_css_transform(value: String) -> bool {
+    let cur = open_str(value)
+    let mut first: i64 = 0
+    while first < cur.len && str_byte(cur, first) == 32 { first = first + 1 }
+    if first == cur.len { return false }
+    let mut last = cur.len - 1
+    while last > first && str_byte(cur, last) == 32 { last = last - 1 }
+    let end = last + 1
+    if end - first == 4 && to_ascii_lower(byte_slice_raw(value, first, end)) == "none" {
+        return true
+    }
+    let mut pos = first
+    while pos < end {
+        let mut lparen: i64 = -1
+        let mut i = pos
+        while i < end {
+            if str_byte(cur, i) == 40 {
+                lparen = i
+                break
+            }
+            i = i + 1
+        }
+        if lparen <= pos { return false }
+        let fname = to_ascii_lower(byte_slice_raw(value, pos, lparen))
+        if !is_known_transform_fn(fname) { return false }
+        let mut rparen: i64 = -1
+        i = lparen + 1
+        while i < end {
+            if str_byte(cur, i) == 41 {
+                rparen = i
+                break
+            }
+            i = i + 1
+        }
+        if rparen < 0 || rparen == lparen + 1 { return false }
+        i = lparen + 1
+        while i < rparen {
+            let ch = str_byte(cur, i)
+            let ok = (ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) ||
+                     (ch >= 48 && ch <= 57) || ch == 32 || ch == 43 || ch == 45 ||
+                     ch == 44 || ch == 46 || ch == 37
+            if !ok { return false }
+            i = i + 1
+        }
+        pos = rparen + 1
+        while pos < end && str_byte(cur, pos) == 32 { pos = pos + 1 }
+    }
+    return true
+}
+
+fn is_all_css_ws(text: String) -> bool {
+    let cur = open_str(text)
+    let mut i: i64 = 0
+    while i < cur.len {
+        let ch = str_byte(cur, i)
+        if ch != 32 && ch != 9 && ch != 13 && ch != 10 && ch != 12 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn format_css_value_opt(prop: CssPropDesc, bits: u64, text: String) -> Option[String] {
+    if prop.format == CSS_FMT_PIXELS || prop.format == CSS_FMT_SCALAR ||
+       prop.format == CSS_FMT_FLEX_FACTOR || prop.format == CSS_FMT_PIXELS_OR_AUTO ||
+       prop.format == CSS_FMT_GAP_OR_NORMAL || prop.format == CSS_FMT_SHRINK_OR_DEFAULT {
+        let mut v = bits_to_f32((bits & 4294967295) as u32)
+        let vd = v as f64
+        if is_nan(vd) || is_inf(vd) { return None }
+        if prop.format == CSS_FMT_FLEX_FACTOR && v == 0.0 { return Some("0 0 auto") }
+        if v < 0.0 && prop.format == CSS_FMT_PIXELS_OR_AUTO { return Some("auto") }
+        if v < 0.0 && prop.format == CSS_FMT_GAP_OR_NORMAL { return Some("normal") }
+        if v < 0.0 && prop.format == CSS_FMT_SHRINK_OR_DEFAULT { return Some("1") }
+        if v == 0.0 { v = 0.0 }
+        let pixels = prop.format == CSS_FMT_PIXELS ||
+                     prop.format == CSS_FMT_PIXELS_OR_AUTO ||
+                     prop.format == CSS_FMT_GAP_OR_NORMAL
+        let num = format_f32(v)
+        return Some(if pixels && v != 0.0 { num + "px" } else { num })
+    }
+    if prop.format == CSS_FMT_INTEGER {
+        let iv = builtin.bitcast[i32]((bits & 4294967295) as u32)
+        return Some(fmt_i64(iv as i64))
+    }
+    if prop.format == CSS_FMT_GRID_TRACKS {
+        if !parse_grid_tracks(text).ok { return None }
+        return Some(if is_all_css_ws(text) { "none" } else { text })
+    }
+    if prop.format == CSS_FMT_GRID_POS {
+        if !parse_grid_placement(text).ok { return None }
+        return Some(if is_all_css_ws(text) { "auto" } else { text })
+    }
+    if prop.format == CSS_FMT_RGBA {
+        let buf = sb_new()
+        sb_byte(buf, 35)
+        let mut i: u32 = 0
+        while i < 8 {
+            let nib = ((bits >> ((28 - i * 4) as u64)) & 15) as u8
+            sb_byte(buf, html_hex_lower(nib))
+            i = i + 1
+        }
+        return Some(sb_finish(buf))
+    }
+    if prop.format == CSS_FMT_KEYWORD {
+        return lookup_css_keyword(prop.kw_table, bits)
+    }
+    if prop.format == CSS_FMT_TRANSFORM {
+        if !safe_css_transform(text) { return None }
+        return Some(text)
+    }
+    return None
+}
+
+// ============================================================================
+// Canvas2D Tape Base64 Encoder & Bootstrap Script
+// ============================================================================
+
+fn b64_char(idx: u8) -> u8 {
+    let v = idx as i64
+    if v < 26 { return (65 + v) as u8 }
+    if v < 52 { return (97 + (v - 26)) as u8 }
+    if v < 62 { return (48 + (v - 52)) as u8 }
+    if v == 62 { return 43 }
+    return 47
+}
+
+pub fn encode_ssr_canvas_tape(bytes: Vec[u8]) -> Result[String, String] {
+    let _ = try validate_canvas_tape_bytes(bytes)
+    let buf = sb_new()
+    let n = bytes.len()
+    let mut i: i64 = 0
+    while i < n {
+        let rem = n - i
+        let a = bytes.get(i) ?? 0
+        let b: u8 = if rem > 1 { bytes.get(i + 1) ?? 0 } else { 0 }
+        let c: u8 = if rem > 2 { bytes.get(i + 2) ?? 0 } else { 0 }
+        sb_byte(buf, b64_char(a >> 2))
+        sb_byte(buf, b64_char(((a & 3) << 4) | (b >> 4)))
+        if rem > 1 {
+            sb_byte(buf, b64_char(((b & 15) << 2) | (c >> 6)))
+        } else {
+            sb_byte(buf, 61)
+        }
+        if rem > 2 {
+            sb_byte(buf, b64_char(c & 63))
+        } else {
+            sb_byte(buf, 61)
+        }
+        i = i + 3
+    }
+    return Ok(sb_finish(buf))
+}
+
+fn canvas_2d_bootstrap_script() -> String {
+    let buf = sb_new()
+    sb_str(buf, "<script>(() => {\nconst operands = [")
+    let mut op: u8 = 0
+    while op <= 31 {
+        sb_str(buf, fmt_i64(canvas_operand_count(op) as i64) + ",")
+        op = op + 1
+    }
+    sb_str(buf, "];\nconst outlineOperands = [2,2,6,0,];\n")
+    sb_str(buf, "const maxBytes = " + fmt_i64(CANVAS_TAPE_MAX_BYTES) +
+                ", maxDepth = " + fmt_i64(CANVAS_TAPE_MAX_SAVE_DEPTH) +
+                ", maxMasks = " + fmt_i64(CANVAS_TAPE_MAX_MASK_DEPTH) +
+                ", maxPixels = " + fmt_u64(CANVAS_TAPE_MAX_BITMAP_PIXELS as u64) +
+                ", maxDimension = " + fmt_u64(CANVAS_TAPE_MAX_BITMAP_DIMENSION as u64) +
+                ", lineWords = " + fmt_u64(CANVAS_LINE_RECORD_WORDS as u64) +
+                ", cellWords = " + fmt_u64(CANVAS_CELL_RECORD_WORDS as u64) +
+                ", boxWords = " + fmt_u64(CANVAS_BOX_RECORD_WORDS as u64) + ";\n")
+    sb_str(buf, "\nconst installed = Symbol.for('kova.canvas2d');\nif (document[installed]) return;\n")
+    sb_str(buf, "const geometries = new WeakMap();\nconst empty = Object.freeze([]);\n")
+    sb_str(buf, "document[installed] = Object.freeze({paragraphs: canvas => geometries.get(canvas) || empty});\n")
+    sb_str(buf, "const attribute = 'data-kova-canvas-tape';\nconst selector = 'canvas[data-kova-canvas-2d]';\n")
+    sb_str(buf, "})();</script>")
+    return sb_finish(buf)
+}
+
+// ============================================================================
+// Builtin Events & Checked Expression Compiler / Constant Folder
+// ============================================================================
+
+pub fn ssr_builtin_events(unit: ViewHirUnit, overrides: Vec[SsrEventBinding]) -> Vec[SsrEventBinding] {
+    let out = overrides.clone()
+    let seen = HashMap[String, bool].new()
+    let mut i: i64 = 0
+    while i < overrides.len() {
+        let Some(ev) = overrides.get(i) else { break }
+        let k = fmt_u64(ev.node.template_id as u64) + ":" +
+                fmt_u64(ev.node.structural_slot_id as u64) + ":" +
+                fmt_u64(ev.event_id as u64)
+        let _ = seen.insert(k, true)
+        i = i + 1
+    }
+
+    let mut ti: i64 = 0
+    while ti < unit.templates.len() {
+        let Some(vt) = unit.templates.get(ti) else { break }
+        let mut ni: i64 = 0
+        while ni < vt.nodes.len() {
+            let Some(nd) = vt.nodes.get(ni) else { break }
+            let slot = SsrSlot { template_id: vt.template_id, structural_slot_id: nd.structural_slot_id }
+            let mut ei: i64 = 0
+            while ei < nd.event_bindings.len() {
+                let Some(eb) = nd.event_bindings.get(ei) else { break }
+                let k = fmt_u64(slot.template_id as u64) + ":" +
+                        fmt_u64(slot.structural_slot_id as u64) + ":" +
+                        fmt_u64(eb.event_id as u64)
+                if !seen.contains(k) {
+                    if eb.event_id == EVENT_CLICK {
+                        out.push(SsrEventBinding {
+                            node: slot,
+                            event_id: eb.event_id,
+                            chunk: 0,
+                            event_name: "click",
+                            capture: Vec[ExprInstruction].new(),
+                        })
+                    } else if eb.event_id == EVENT_INPUT {
+                        out.push(SsrEventBinding {
+                            node: slot,
+                            event_id: eb.event_id,
+                            chunk: 0,
+                            event_name: "input",
+                            capture: Vec[ExprInstruction].new(),
+                        })
+                    }
+                }
+                ei = ei + 1
+            }
+            ni = ni + 1
+        }
+        ti = ti + 1
+    }
+    return out
+}
+
+fn expr_op_reads_data(op: u8) -> bool {
+    return op == EXPR_READ_FIELD || op == EXPR_READ_SIGNAL || op == EXPR_DISPATCH_THUNK
+}
+
+fn is_constant_expr(expr: Vec[ExprInstruction]) -> bool {
+    let mut i: i64 = 0
+    while i < expr.len() {
+        let inst = expr.get(i) ?? ExprInstruction { op: 0, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: 0 }
+        if expr_op_reads_data(inst.op) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn is_constant_html_expr(expr: HtmlExpression) -> bool {
+    let mut i: i64 = 0
+    while i < expr.code.len() {
+        let op = expr.code.get(i) ?? HtmlExprOp { op: 0, codec: 0, index: 0, bits: 0, text: "", arity: 0 }
+        if expr_op_reads_data(op.op) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn find_signal_codec(reg: ViewHostRegistry, owner: u64, fid: u32) -> Option[u16] {
+    let mut i: i64 = 0
+    while i < reg.signal_value_codecs.len() {
+        let Some(e) = reg.signal_value_codecs.get(i) else { break }
+        if e.owner_type_id == owner && e.field_id == fid { return Some(e.codec_id) }
+        i = i + 1
+    }
+    return None
+}
+
+fn find_callback_contract(reg: ViewHostRegistry, imp: CallbackImport) -> Option[CallbackContract] {
+    let mut i: i64 = 0
+    while i < reg.callback_imports.len() {
+        let Some(c) = reg.callback_imports.get(i) else { break }
+        if c.cb_import.callback_id == imp.callback_id &&
+           c.cb_import.signature_id == imp.signature_id &&
+           c.cb_import.role == imp.role {
+            return Some(c)
+        }
+        i = i + 1
+    }
+    return None
+}
+
+fn compile_ssr_expression(
+    unit: ViewHirUnit,
+    reg_opt: Option[ViewHostRegistry],
+    expression: Vec[ExprInstruction],
+) -> Result[HtmlExpression, String] {
+    let stack = Vec[u16].new()
+    let code = Vec[HtmlExprOp].with_capacity(expression.len())
+
+    let mut i: i64 = 0
+    while i < expression.len() {
+        let inst = expression.get(i) ?? ExprInstruction { op: 255, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: 0 }
+        let idx = inst.import_idx
+        let mut hop = HtmlExprOp {
+            op: inst.op,
+            codec: CODEC_BOOL,
+            index: idx,
+            bits: 0,
+            text: "",
+            arity: 0,
+        }
+        let mut res: u16 = CODEC_BOOL
+
+        if inst.op == EXPR_LITERAL {
+            let lit = inst.value
+            res = lit.codec_id
+            if !is_ssr_value_codec(res) { return Err("invalid SSR literal type") }
+            if res == CODEC_GERMAN_STRING24 {
+                if lit.bits != 0 || !is_valid_utf8(lit.text) {
+                    return Err("invalid SSR string literal")
+                }
+                hop.text = lit.text
+            } else {
+                if lit.text != "" { return Err("invalid SSR scalar literal") }
+                hop.bits = lit.bits
+            }
+        } else if inst.op == EXPR_READ_FIELD || inst.op == EXPR_READ_SIGNAL {
+            if (idx as i64) >= unit.field_imports.len() {
+                return Err("invalid SSR field import")
+            }
+            let Some(field) = unit.field_imports.get(idx as i64) else {
+                return Err("invalid SSR field import")
+            }
+            if field.width != codec_width(field.codec_id) || field.align == 0 ||
+               (field.align & (field.align - 1)) != 0 || (field.offset % (field.align as u32)) != 0 {
+                return Err("invalid SSR field layout")
+            }
+            res = field.codec_id
+            if inst.op == EXPR_READ_SIGNAL {
+                if res != CODEC_SIGNAL_HANDLE8 { return Err("missing SSR signal type contract") }
+                let Some(reg) = reg_opt else { return Err("missing SSR signal type contract") }
+                let Some(sc) = find_signal_codec(reg, field.owner_type_id, field.field_id) else {
+                    return Err("missing SSR signal value type")
+                }
+                res = sc
+            }
+            if !is_ssr_value_codec(res) { return Err("invalid SSR field value type") }
+        } else if inst.op == EXPR_DISPATCH_THUNK {
+            if (idx as i64) >= unit.callback_imports.len() { return Err("missing SSR thunk contract") }
+            let Some(reg) = reg_opt else { return Err("missing SSR thunk contract") }
+            let Some(imported) = unit.callback_imports.get(idx as i64) else { return Err("missing SSR thunk contract") }
+            let Some(contract) = find_callback_contract(reg, imported) else {
+                return Err("invalid SSR thunk contract")
+            }
+            if imported.role == ROLE_EVENT_VOID || !contract.has_result || !is_ssr_value_codec(contract.result_codec) {
+                return Err("invalid SSR thunk contract")
+            }
+            let mut pi = contract.parameters.len() - 1
+            while pi >= 0 {
+                if stack.is_empty() { return Err("SSR expression stack underflow") }
+                let popped = stack.pop() ?? 0
+                if popped != (contract.parameters.get(pi) ?? 0) {
+                    return Err("SSR thunk argument type mismatch")
+                }
+                pi = pi - 1
+            }
+            res = contract.result_codec
+            hop.arity = contract.parameters.len() as u32
+        } else if inst.op == EXPR_ADD || inst.op == EXPR_SUBTRACT || inst.op == EXPR_MULTIPLY ||
+                  inst.op == EXPR_DIVIDE || inst.op == EXPR_LESS || inst.op == EXPR_EQUAL {
+            if stack.len() < 2 { return Err("SSR expression stack underflow") }
+            let rhs = stack.pop() ?? 0
+            let lhs = stack.pop() ?? 0
+            if lhs != rhs || (inst.op != EXPR_EQUAL && !is_ssr_numeric_codec(rhs)) {
+                return Err("SSR binary expression type mismatch")
+            }
+            hop.codec = rhs
+            res = if inst.op == EXPR_EQUAL || inst.op == EXPR_LESS { CODEC_BOOL } else { rhs }
+        } else if inst.op == EXPR_NOT {
+            if stack.is_empty() { return Err("SSR expression stack underflow") }
+            if (stack.pop() ?? 0) != CODEC_BOOL { return Err("SSR logical expression type mismatch") }
+            res = CODEC_BOOL
+        } else if inst.op == EXPR_AND || inst.op == EXPR_OR {
+            if stack.len() < 2 { return Err("SSR expression stack underflow") }
+            let b1 = stack.pop() ?? 0
+            let b2 = stack.pop() ?? 0
+            if b1 != CODEC_BOOL || b2 != CODEC_BOOL { return Err("SSR logical expression type mismatch") }
+            res = CODEC_BOOL
+        } else if inst.op == EXPR_TO_STRING {
+            if stack.is_empty() { return Err("SSR expression stack underflow") }
+            let _ = stack.pop()
+            res = CODEC_GERMAN_STRING24
+        } else if inst.op == EXPR_CONCAT {
+            if stack.len() < 2 { return Err("SSR expression stack underflow") }
+            let s1 = stack.pop() ?? 0
+            let s2 = stack.pop() ?? 0
+            if s1 != CODEC_GERMAN_STRING24 || s2 != CODEC_GERMAN_STRING24 {
+                return Err("SSR concat requires strings")
+            }
+            res = CODEC_GERMAN_STRING24
+        } else {
+            return Err("unknown SSR expression opcode")
+        }
+
+        if inst.op != EXPR_EQUAL && inst.op != EXPR_LESS {
+            hop.codec = res
+        }
+        code.push(hop)
+        if stack.len() >= (MAX_VIEW_DEPTH as i64) {
+            return Err("SSR expression depth exceeded")
+        }
+        stack.push(res)
+        i = i + 1
+    }
+
+    if stack.len() != 1 {
+        return Err("unbalanced SSR expression")
+    }
+    return Ok(HtmlExpression {
+        code: code,
+        result: stack.pop() ?? CODEC_BOOL,
+        is_unescaped_scalar: false,
+        direct_field: NO_INDEX,
+    })
+}
+
+fn checked_binary_i64(op: u8, lhs: i64, rhs: i64, min_v: i64, max_v: i64) -> Option[i64] {
+    if op == EXPR_ADD {
+        if rhs > 0 && lhs > max_v - rhs { return None }
+        if rhs < 0 && lhs < min_v - rhs { return None }
+        let res = lhs + rhs
+        if res < min_v || res > max_v { return None }
+        return Some(res)
+    }
+    if op == EXPR_SUBTRACT {
+        if rhs > 0 && lhs < min_v + rhs { return None }
+        if rhs < 0 && lhs > max_v + rhs { return None }
+        let res = lhs - rhs
+        if res < min_v || res > max_v { return None }
+        return Some(res)
+    }
+    if op == EXPR_MULTIPLY {
+        if lhs > 0 {
+            if rhs > max_v / lhs || rhs < min_v / lhs { return None }
+        } else if lhs < 0 {
+            if rhs > 0 {
+                if lhs < min_v / rhs { return None }
+            } else if rhs < 0 {
+                if lhs == min_v || rhs < max_v / lhs { return None }
+            }
+        }
+        return Some(lhs * rhs)
+    }
+    if op == EXPR_DIVIDE {
+        if rhs == 0 || (lhs == min_v && rhs == -1) { return None }
+        return Some(lhs / rhs)
+    }
+    return None
+}
+
+fn checked_binary_u64(op: u8, lhs: u64, rhs: u64, max_v: u64) -> Option[u64] {
+    if op == EXPR_ADD {
+        if lhs > max_v - rhs { return None }
+        return Some(lhs + rhs)
+    }
+    if op == EXPR_SUBTRACT {
+        if lhs < rhs { return None }
+        return Some(lhs - rhs)
+    }
+    if op == EXPR_MULTIPLY {
+        if rhs != 0 && lhs > max_v / rhs { return None }
+        return Some(lhs * rhs)
+    }
+    if op == EXPR_DIVIDE {
+        if rhs == 0 { return None }
+        return Some(lhs / rhs)
+    }
+    return None
+}
+
+fn eval_binary_ssr_value(op: u8, codec: u16, lhs: SsrValue, rhs: SsrValue) -> Option[SsrValue] {
+    if codec == CODEC_I32 {
+        let l = builtin.bitcast[i32]((lhs.bits & 4294967295) as u32) as i64
+        let r = builtin.bitcast[i32]((rhs.bits & 4294967295) as u32) as i64
+        if op == EXPR_EQUAL { return Some(SsrValue { codec: CODEC_BOOL, bits: if l == r { 1 } else { 0 }, text: "" }) }
+        if op == EXPR_LESS { return Some(SsrValue { codec: CODEC_BOOL, bits: if l < r { 1 } else { 0 }, text: "" }) }
+        let Some(v) = checked_binary_i64(op, l, r, -2147483648, 2147483647) else { return None }
+        let b = builtin.bitcast[u32](v as i32) as u64
+        return Some(SsrValue { codec: CODEC_I32, bits: b, text: "" })
+    }
+    if codec == CODEC_I64 {
+        let l = u64_to_i64(lhs.bits)
+        let r = u64_to_i64(rhs.bits)
+        if op == EXPR_EQUAL { return Some(SsrValue { codec: CODEC_BOOL, bits: if l == r { 1 } else { 0 }, text: "" }) }
+        if op == EXPR_LESS { return Some(SsrValue { codec: CODEC_BOOL, bits: if l < r { 1 } else { 0 }, text: "" }) }
+        let min_i64: i64 = -9223372036854775807 - 1
+        let Some(v) = checked_binary_i64(op, l, r, min_i64, 9223372036854775807) else { return None }
+        return Some(SsrValue { codec: CODEC_I64, bits: i64_to_u64(v), text: "" })
+    }
+    if codec == CODEC_U32 || codec == CODEC_ENUM_TAG32 {
+        let l = lhs.bits & 4294967295
+        let r = rhs.bits & 4294967295
+        if op == EXPR_EQUAL { return Some(SsrValue { codec: CODEC_BOOL, bits: if l == r { 1 } else { 0 }, text: "" }) }
+        if op == EXPR_LESS { return Some(SsrValue { codec: CODEC_BOOL, bits: if l < r { 1 } else { 0 }, text: "" }) }
+        let Some(v) = checked_binary_u64(op, l, r, 4294967295) else { return None }
+        return Some(SsrValue { codec: codec, bits: v, text: "" })
+    }
+    if codec == CODEC_U64 {
+        let l = lhs.bits
+        let r = rhs.bits
+        if op == EXPR_EQUAL { return Some(SsrValue { codec: CODEC_BOOL, bits: if l == r { 1 } else { 0 }, text: "" }) }
+        if op == EXPR_LESS { return Some(SsrValue { codec: CODEC_BOOL, bits: if l < r { 1 } else { 0 }, text: "" }) }
+        let Some(v) = checked_binary_u64(op, l, r, 18446744073709551615) else { return None }
+        return Some(SsrValue { codec: CODEC_U64, bits: v, text: "" })
+    }
+    if codec == CODEC_F32 {
+        let l = bits_to_f32((lhs.bits & 4294967295) as u32)
+        let r = bits_to_f32((rhs.bits & 4294967295) as u32)
+        if op == EXPR_EQUAL { return Some(SsrValue { codec: CODEC_BOOL, bits: if l == r { 1 } else { 0 }, text: "" }) }
+        if op == EXPR_LESS { return Some(SsrValue { codec: CODEC_BOOL, bits: if l < r { 1 } else { 0 }, text: "" }) }
+        let v = if op == EXPR_ADD { l + r } else if op == EXPR_SUBTRACT { l - r } else if op == EXPR_MULTIPLY { l * r } else { l / r }
+        return Some(SsrValue { codec: CODEC_F32, bits: f32_to_bits(v) as u64, text: "" })
+    }
+    if codec == CODEC_F64 {
+        let l = bits_to_f64(lhs.bits)
+        let r = bits_to_f64(rhs.bits)
+        if op == EXPR_EQUAL { return Some(SsrValue { codec: CODEC_BOOL, bits: if l == r { 1 } else { 0 }, text: "" }) }
+        if op == EXPR_LESS { return Some(SsrValue { codec: CODEC_BOOL, bits: if l < r { 1 } else { 0 }, text: "" }) }
+        let v = if op == EXPR_ADD { l + r } else if op == EXPR_SUBTRACT { l - r } else if op == EXPR_MULTIPLY { l * r } else { l / r }
+        return Some(SsrValue { codec: CODEC_F64, bits: f64_to_bits(v), text: "" })
+    }
+    if codec == CODEC_BOOL {
+        let eq = (lhs.bits != 0) == (rhs.bits != 0)
+        return Some(SsrValue { codec: CODEC_BOOL, bits: if eq { 1 } else { 0 }, text: "" })
+    }
+    if codec == CODEC_GERMAN_STRING24 {
+        let eq = lhs.text == rhs.text
+        return Some(SsrValue { codec: CODEC_BOOL, bits: if eq { 1 } else { 0 }, text: "" })
+    }
+    return None
+}
+
+fn read_ssr_field_value(
+    field: FieldImport,
+    data: SsrDataSource,
+    rows: Vec[SsrRowScope],
+    row_top: i64,
+) -> Option[SsrValue] {
+    if data.has_read_field_fn {
+        let f = data.read_field_fn
+        return f(field, rows, row_top)
+    }
+    let k = ssr_field_key(field.owner_type_id, field.field_id)
+    match data.field_values.get(k) {
+        Some(v) => { return Some(v) },
+        None => {},
+    }
+    let off = field.offset as i64
+    let w = field.width as i64
+    if off < 0 || w <= 0 || off > data.state_bytes.len() || w > data.state_bytes.len() - off {
+        return None
+    }
+    if w == 1 {
+        let b = data.state_bytes.get(off) ?? 0
+        return Some(SsrValue { codec: field.codec_id, bits: if b != 0 { 1 } else { 0 }, text: "" })
+    }
+    if w == 4 {
+        let b0 = (data.state_bytes.get(off) ?? 0) as u64
+        let b1 = (data.state_bytes.get(off + 1) ?? 0) as u64
+        let b2 = (data.state_bytes.get(off + 2) ?? 0) as u64
+        let b3 = (data.state_bytes.get(off + 3) ?? 0) as u64
+        return Some(SsrValue { codec: field.codec_id, bits: b0 | (b1 << 8) | (b2 << 16) | (b3 << 24), text: "" })
+    }
+    if w == 8 {
+        let mut v: u64 = 0
+        let mut i: i64 = 0
+        while i < 8 {
+            v = v | (((data.state_bytes.get(off + i) ?? 0) as u64) << ((i * 8) as u64))
+            i = i + 1
+        }
+        return Some(SsrValue { codec: field.codec_id, bits: v, text: "" })
+    }
+    return None
+}
+
+fn eval_html_expression(
+    expr: HtmlExpression,
+    fields: Vec[FieldImport],
+    callbacks: Vec[CallbackImport],
+    data: SsrDataSource,
+    rows: Vec[SsrRowScope],
+    row_top: i64,
+) -> Result[SsrValue, u8] {
+    if expr.direct_field != NO_INDEX {
+        let Some(f) = fields.get(expr.direct_field as i64) else {
+            return Err(SSR_RENDER_INVALID_DATA)
+        }
+        let Some(v) = read_ssr_field_value(f, data, rows, row_top) else {
+            return Err(SSR_RENDER_INVALID_DATA)
+        }
+        return Ok(v)
+    }
+
+    let stack = Vec[SsrValue].new()
+    let mut i: i64 = 0
+    while i < expr.code.len() {
+        let op = expr.code.get(i) ?? HtmlExprOp { op: 255, codec: 0, index: 0, bits: 0, text: "", arity: 0 }
+        if op.op == EXPR_LITERAL {
+            stack.push(SsrValue { codec: op.codec, bits: op.bits, text: op.text })
+        } else if op.op == EXPR_READ_FIELD {
+            let Some(f) = fields.get(op.index as i64) else { return Err(SSR_RENDER_INVALID_DATA) }
+            let Some(v) = read_ssr_field_value(f, data, rows, row_top) else { return Err(SSR_RENDER_INVALID_DATA) }
+            stack.push(v)
+        } else if op.op == EXPR_READ_SIGNAL {
+            let Some(f) = fields.get(op.index as i64) else { return Err(SSR_RENDER_INVALID_DATA) }
+            let Some(handle_val) = read_ssr_field_value(f, data, rows, row_top) else { return Err(SSR_RENDER_INVALID_DATA) }
+            let sig_opt = if data.has_read_signal_fn {
+                let sf = data.read_signal_fn
+                sf(handle_val.bits, rows, row_top)
+            } else {
+                data.signal_values.get(handle_val.bits)
+            }
+            let Some(sv) = sig_opt else { return Err(SSR_RENDER_INVALID_DATA) }
+            if sv.codec != op.codec { return Err(SSR_RENDER_INVALID_DATA) }
+            stack.push(sv)
+        } else if op.op == EXPR_DISPATCH_THUNK {
+            if !data.has_dispatch_thunk_fn { return Err(SSR_RENDER_INVALID_DATA) }
+            let Some(cb) = callbacks.get(op.index as i64) else { return Err(SSR_RENDER_INVALID_DATA) }
+            let ar = op.arity as i64
+            if stack.len() < ar { return Err(SSR_RENDER_INVALID_DATA) }
+            let args = Vec[SsrValue].with_capacity(ar)
+            let base = stack.len() - ar
+            let mut ai: i64 = 0
+            while ai < ar {
+                args.push(stack.get(base + ai) ?? SsrValue { codec: 0, bits: 0, text: "" })
+                ai = ai + 1
+            }
+            ai = 0
+            while ai < ar {
+                let _ = stack.pop()
+                ai = ai + 1
+            }
+            let tf = data.dispatch_thunk_fn
+            let Some(tv) = tf(cb, rows, row_top, args) else { return Err(SSR_RENDER_INVALID_DATA) }
+            if tv.codec != op.codec { return Err(SSR_RENDER_INVALID_DATA) }
+            stack.push(tv)
+        } else if op.op == EXPR_ADD || op.op == EXPR_SUBTRACT || op.op == EXPR_MULTIPLY ||
+                  op.op == EXPR_DIVIDE || op.op == EXPR_EQUAL || op.op == EXPR_LESS {
+            let rhs = stack.pop() ?? SsrValue { codec: 0, bits: 0, text: "" }
+            let lhs = stack.pop() ?? SsrValue { codec: 0, bits: 0, text: "" }
+            let Some(res) = eval_binary_ssr_value(op.op, op.codec, lhs, rhs) else {
+                return Err(SSR_RENDER_ARITHMETIC_ERROR)
+            }
+            stack.push(res)
+        } else if op.op == EXPR_NOT {
+            let v = stack.pop() ?? SsrValue { codec: CODEC_BOOL, bits: 0, text: "" }
+            stack.push(SsrValue { codec: CODEC_BOOL, bits: if v.bits == 0 { 1 } else { 0 }, text: "" })
+        } else if op.op == EXPR_AND || op.op == EXPR_OR {
+            let rhs = (stack.pop() ?? SsrValue { codec: 0, bits: 0, text: "" }).bits != 0
+            let lhs = (stack.pop() ?? SsrValue { codec: 0, bits: 0, text: "" }).bits != 0
+            let res = if op.op == EXPR_AND { lhs && rhs } else { lhs || rhs }
+            stack.push(SsrValue { codec: CODEC_BOOL, bits: if res { 1 } else { 0 }, text: "" })
+        } else if op.op == EXPR_TO_STRING {
+            let v = stack.pop() ?? SsrValue { codec: 0, bits: 0, text: "" }
+            if v.codec == CODEC_GERMAN_STRING24 {
+                stack.push(v)
+            } else {
+                stack.push(SsrValue { codec: CODEC_GERMAN_STRING24, bits: 0, text: format_scalar_value(v.codec, v.bits) })
+            }
+        } else if op.op == EXPR_CONCAT {
+            let r = stack.pop() ?? SsrValue { codec: 0, bits: 0, text: "" }
+            let l = stack.pop() ?? SsrValue { codec: 0, bits: 0, text: "" }
+            stack.push(SsrValue { codec: CODEC_GERMAN_STRING24, bits: 0, text: l.text + r.text })
+        } else {
+            return Err(SSR_RENDER_INVALID_DATA)
+        }
+        i = i + 1
+    }
+
+    let Some(top_v) = stack.pop() else { return Err(SSR_RENDER_INVALID_DATA) }
+    return Ok(top_v)
+}
+
+fn fold_constant_html_expr(expr: HtmlExpression) -> Result[Literal, String] {
+    if expr.code.len() == 1 {
+        let op = expr.code.get(0) ?? HtmlExprOp { op: 0, codec: 0, index: 0, bits: 0, text: "", arity: 0 }
+        return Ok(Literal { codec_id: op.codec, bits: op.bits, text: op.text })
+    }
+    let empty_ds = SsrDataSource.empty()
+    match eval_html_expression(expr, Vec[FieldImport].new(), Vec[CallbackImport].new(), empty_ds, Vec[SsrRowScope].new(), -1) {
+        Ok(val) => {
+            return Ok(Literal { codec_id: val.codec, bits: val.bits, text: val.text })
+        },
+        Err(code) => {
+            if code == SSR_RENDER_ARITHMETIC_ERROR {
+                return Err("constant SSR arithmetic error")
+            }
+            return Err("invalid constant SSR expression")
+        },
+    }
+}
+
+// ============================================================================
+// HTML & Atomic CSS Compiler
+// ============================================================================
+
+struct CssRuleEntry {
+    variant: u32,
+    declaration: String,
+    css_class: String,
+}
+
+fn ascii_less_css(a: String, b: String) -> bool {
+    let ca = open_str(a)
+    let cb = open_str(b)
+    let n = if ca.len < cb.len { ca.len } else { cb.len }
+    let mut i: i64 = 0
+    while i < n {
+        let ba = str_byte(ca, i)
+        let bb = str_byte(cb, i)
+        if ba != bb { return ba < bb }
+        i = i + 1
+    }
+    return ca.len < cb.len
+}
+
+struct CanvasTapeSlotEntry {
+    bytes: Vec[u8],
+    consumed: bool,
+}
+
+struct HtmlCompilerState {
+    unit: ViewHirUnit,
+    options: SsrCompileOptions,
+    templates: Vec[Vec[HtmlInstruction]],
+    expressions: Vec[HtmlExpression],
+    children: Vec[HtmlChild],
+    attributes_by_slot: HashMap[u64, Vec[SsrAttributeBinding]],
+    variants_by_slot: HashMap[u64, Vec[SsrStyleVariantBinding]],
+    keys_by_slot: HashMap[u64, SsrEachKeyBinding],
+    events_by_slot: HashMap[u64, Vec[SsrEventBinding]],
+    canvas_tapes_by_slot: HashMap[u64, CanvasTapeSlotEntry],
+    has_any_canvas_tape: bool,
+    template_indices: HashMap[u32, u32],
+    depths: Vec[u32],
+    active: Vec[bool],
+    css_class_by_key: HashMap[String, String],
+    css_hashes: HashMap[String, bool],
+    css_rules: Vec[CssRuleEntry],
+}
+
+fn hc_add_class(mut st: HtmlCompilerState, mut classes: String, declaration: String, variant: u32) -> (HtmlCompilerState, String) {
+    let key = fmt_u64(variant as u64) + ":" + declaration
+    let mut cls = ""
+    match st.css_class_by_key.get(key) {
+        Some(existing) => { cls = existing },
+        None => {
+            cls = "k_" + byte_slice_raw(sha256_hex(key), 0, 8)
+            let mut salt: u64 = 1
+            while st.css_hashes.contains(cls) {
+                cls = "k_" + byte_slice_raw(sha256_hex(key + ":" + fmt_u64(salt)), 0, 8)
+                salt = salt + 1
+            }
+            let _ = st.css_hashes.insert(cls, true)
+            let _ = st.css_class_by_key.insert(key, cls)
+            st.css_rules.push(CssRuleEntry { variant: variant, declaration: declaration, css_class: cls })
+        },
+    }
+    if classes != "" {
+        classes = classes + " " + cls
+    } else {
+        classes = cls
+    }
+    return (st, classes)
+}
+
+struct PropEntry {
+    id: u16,
+    lit: Literal,
+}
+
+fn merge_prop_list(map: HashMap[u32, Literal], writes: Vec[PropertyWrite]) -> Result[bool, String] {
+    let mut i: i64 = 0
+    while i < writes.len() {
+        let Some(w) = writes.get(i) else { break }
+        let Some(_) = property_schema(w.property_id) else {
+            return Err("unknown SSR property")
+        }
+        let _ = map.insert(w.property_id as u32, w.value)
+        i = i + 1
+    }
+    return Ok(true)
+}
+
+fn sorted_props_from_map(map: HashMap[u32, Literal]) -> Vec[PropEntry] {
+    let keys = map.keys()
+    let out = Vec[PropEntry].with_capacity(keys.len())
+    let mut i: i64 = 0
+    while i < keys.len() {
+        let k = keys.get(i) ?? 0
+        let v = map.get(k) ?? Literal { codec_id: 0, bits: 0, text: "" }
+        out.push(PropEntry { id: k as u16, lit: v })
+        i = i + 1
+    }
+    out.sort_by(|a: PropEntry, b: PropEntry| -> bool {
+        return a.id < b.id
+    })
+    return out
+}
+
+fn hc_add_style(
+    mut st: HtmlCompilerState,
+    mut classes: String,
+    props_map: HashMap[u32, Literal],
+    variant: u32,
+    env_padding: bool,
+) -> Result[(HtmlCompilerState, String), String] {
+    let ordered = sorted_props_from_map(props_map)
+    let mut i: i64 = 0
+    while i < ordered.len() {
+        let entry = ordered.get(i) ?? PropEntry { id: 0, lit: Literal { codec_id: 0, bits: 0, text: "" } }
+        if !(env_padding && entry.id == PROP_PADDING) {
+            let css = lookup_css_property(entry.id)
+            if css.name != "" {
+                let Some(schema) = property_schema(entry.id) else {
+                    return Err("unknown SSR property")
+                }
+                if entry.lit.codec_id != schema.codec_id {
+                    return Err("invalid SSR CSS property type")
+                }
+                let Some(val_str) = format_css_value_opt(css, entry.lit.bits, entry.lit.text) else {
+                    return Err("invalid SSR CSS value")
+                }
+                let (st1, c1) = hc_add_class(st, classes, css.name + ":" + val_str, variant)
+                st = st1
+                classes = c1
+                if entry.id == PROP_FONT {
+                    if !props_map.contains(PROP_FONT_SIZE as u32) {
+                        let (st2, c2) = hc_add_class(st, classes, "font-size:" + font_token_size_px(entry.lit.bits), variant)
+                        st = st2
+                        classes = c2
+                    }
+                    let fw = if entry.lit.bits == 2 || entry.lit.bits == 3 { "font-weight:600" } else { "font-weight:400" }
+                    let (st3, c3) = hc_add_class(st, classes, fw, variant)
+                    st = st3
+                    classes = c3
+                    if entry.lit.bits == 5 {
+                        let (st4, c4) = hc_add_class(st, classes, "font-variant-numeric:tabular-nums", variant)
+                        st = st4
+                        classes = c4
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return Ok((st, classes))
+}
+
+fn hc_get_style(st: HtmlCompilerState, idx: u32) -> Result[StyleConstant, String] {
+    if (idx as i64) >= st.unit.style_constants.len() {
+        return Err("invalid SSR style index")
+    }
+    let Some(sc) = st.unit.style_constants.get(idx as i64) else {
+        return Err("invalid SSR style index")
+    }
+    return Ok(sc)
+}
+
+fn hc_emit_classes(
+    mut st: HtmlCompilerState,
+    node: ViewNode,
+    slot_key: u64,
+    props_map: HashMap[u32, Literal],
+    has_direction: bool,
+    has_border_width: bool,
+    canvas_tape: bool,
+) -> Result[(HtmlCompilerState, String), String] {
+    let mut classes = ""
+    let prim = node.primitive
+    let has_display = props_map.contains(PROP_DISPLAY as u32)
+    let flex = if has_display {
+        (props_map.get(PROP_DISPLAY as u32) ?? Literal { codec_id: 0, bits: 0, text: "" }).bits != 2
+    } else {
+        prim == PRIM_VIEW || has_direction
+    }
+    if !has_display && flex {
+        let (s1, c1) = hc_add_class(st, classes, "display:flex", 0)
+        st = s1
+        classes = c1
+    }
+    if flex && !has_direction {
+        let (s1, c1) = hc_add_class(st, classes, "flex-direction:column", 0)
+        st = s1
+        classes = c1
+    }
+    if has_display {
+        let (s1, c1) = hc_add_class(st, classes, "box-sizing:border-box", 0)
+        st = s1
+        classes = c1
+    }
+    if prim == PRIM_SCROLL || prim == PRIM_VIRTUAL_LIST {
+        let (s1, c1) = hc_add_class(st, classes, "overflow:auto", 0)
+        st = s1
+        classes = c1
+    }
+    if prim == PRIM_OVERLAY {
+        let (s1, c1) = hc_add_class(st, classes, "position:absolute", 0)
+        st = s1
+        classes = c1
+    }
+    if props_map.contains(PROP_SHADER_SOURCE as u32) {
+        let (s1, c1) = hc_add_class(st, classes, "position:relative", 0)
+        let (s2, c2) = hc_add_class(s1, c1, "isolation:isolate", 0)
+        st = s2
+        classes = c2
+    }
+    if canvas_tape {
+        let contain_decl = if (node.boundary_flags & BOUNDARY_RELAYOUT_RIGID) != 0 {
+            "contain:size layout paint"
+        } else {
+            "contain:size paint"
+        }
+        let (s1, c1) = hc_add_class(st, classes, contain_decl, 0)
+        let (s2, c2) = hc_add_class(s1, c1, "contain-intrinsic-size:300px 150px", 0)
+        let (s3, c3) = hc_add_class(s2, c2, "aspect-ratio:2 / 1", 0)
+        st = s3
+        classes = c3
+    } else if (node.boundary_flags & BOUNDARY_RELAYOUT_RIGID) != 0 {
+        let contain_decl = if (node.boundary_flags & BOUNDARY_REPAINT_LAYER) != 0 {
+            "contain:size layout paint"
+        } else {
+            "contain:size layout"
+        }
+        let (s1, c1) = hc_add_class(st, classes, contain_decl, 0)
+        st = s1
+        classes = c1
+    } else if (node.boundary_flags & BOUNDARY_REPAINT_LAYER) != 0 {
+        let (s1, c1) = hc_add_class(st, classes, "contain:paint", 0)
+        st = s1
+        classes = c1
+    }
+    if has_border_width {
+        let (s1, c1) = hc_add_class(st, classes, "border-style:solid", 0)
+        st = s1
+        classes = c1
+    }
+
+    let safe_area = match props_map.get(PROP_USE_SAFE_AREA as u32) {
+        Some(l) => l.bits != 0,
+        None => false,
+    }
+    let keyboard = match props_map.get(PROP_USE_KEYBOARD_INSET as u32) {
+        Some(l) => l.bits != 0,
+        None => false,
+    }
+    if safe_area || keyboard {
+        let pad_f32: f32 = match props_map.get(PROP_PADDING as u32) {
+            Some(pl) => bits_to_f32((pl.bits & 4294967295) as u32),
+            None => 0.0,
+        }
+        let pad_d = pad_f32 as f64
+        if is_nan(pad_d) || is_inf(pad_d) || pad_f32 < 0.0 {
+            return Err("invalid SSR environment padding")
+        }
+        let zero_f32: f32 = 0.0
+        let clean_pad: f32 = if pad_f32 == zero_f32 { zero_f32 } else { pad_f32 }
+        let authored = format_f32(clean_pad) + "px"
+        let decl_buf = sb_new()
+        sb_str(decl_buf, "padding:")
+        let edges = Vec[String].with_capacity(4)
+        edges.push("top")
+        edges.push("right")
+        edges.push("bottom")
+        edges.push("left")
+        let mut ei: i64 = 0
+        while ei < 4 {
+            let edge = edges.get(ei) ?? ""
+            if ei > 0 { sb_byte(decl_buf, 32) }
+            let safe_str = "env(safe-area-inset-" + edge + ",0px)"
+            let kb_edge = keyboard && edge == "bottom"
+            if kb_edge && safe_area {
+                sb_str(decl_buf, "calc(" + authored + " + max(" + safe_str + ",env(keyboard-inset-height,0px)))")
+            } else if kb_edge {
+                sb_str(decl_buf, "calc(" + authored + " + env(keyboard-inset-height,0px))")
+            } else if safe_area {
+                sb_str(decl_buf, "calc(" + authored + " + " + safe_str + ")")
+            } else {
+                sb_str(decl_buf, authored)
+            }
+            ei = ei + 1
+        }
+        let (s1, c1) = hc_add_class(st, classes, sb_finish(decl_buf), 0)
+        st = s1
+        classes = c1
+    }
+
+    let (st_base, cls_base) = try hc_add_style(st, classes, props_map, 0, safe_area || keyboard)
+    st = st_base
+    classes = cls_base
+
+    match st.variants_by_slot.remove(slot_key) {
+        Some(vlist) => {
+            let has_v = Vec[bool].with_capacity(4)
+            let style_idxs = Vec[u32].with_capacity(4)
+            let mut vi: i64 = 0
+            while vi < 4 {
+                has_v.push(false)
+                style_idxs.push(0)
+                vi = vi + 1
+            }
+            vi = 0
+            while vi < vlist.len() {
+                let Some(vb) = vlist.get(vi) else { break }
+                let v = vb.variant as i64
+                if v < 0 || v >= 4 || (has_v.get(v) ?? false) {
+                    return Err("invalid SSR style variant")
+                }
+                let _ = has_v.set(v, true)
+                let _ = style_idxs.set(v, vb.style_idx)
+                vi = vi + 1
+            }
+            vi = 0
+            while vi < 4 {
+                if has_v.get(vi) ?? false {
+                    let sc = try hc_get_style(st, style_idxs.get(vi) ?? 0)
+                    let ov = HashMap[u32, Literal].new()
+                    let _ = try merge_prop_list(ov, sc.props)
+                    if ov.contains(PROP_BORDER_WIDTH as u32) {
+                        let (sv1, cv1) = hc_add_class(st, classes, "border-style:solid", (vi + 1) as u32)
+                        st = sv1
+                        classes = cv1
+                    }
+                    let (sv2, cv2) = try hc_add_style(st, classes, ov, (vi + 1) as u32, false)
+                    st = sv2
+                    classes = cv2
+                }
+                vi = vi + 1
+            }
+        },
+        None => {},
+    }
+
+    if classes == "" {
+        return Ok((st, ""))
+    }
+    return Ok((st, " class=\"" + classes + "\""))
+}
+
+fn hc_emit_shader_html(
+    mut st: HtmlCompilerState,
+    props_map: HashMap[u32, Literal],
+    primitive: u8,
+) -> Result[(HtmlCompilerState, String), String] {
+    let src_opt = props_map.get(PROP_SHADER_SOURCE as u32)
+    let uni_opt = props_map.get(PROP_SHADER_UNIFORMS as u32)
+    let Some(wgsl_lit) = src_opt else {
+        match uni_opt {
+            Some(_) => { return Err("SSR shader uniforms require a source") },
+            None => { return Ok((st, "")) },
+        }
+    }
+    if primitive != PRIM_VIEW || wgsl_lit.codec_id != CODEC_GERMAN_STRING24 || !is_valid_utf8(wgsl_lit.text) {
+        return Err("invalid SSR shader source")
+    }
+    let checked = validate_wgsl(wgsl_lit.text)
+    if !checked.ok() {
+        return Err("invalid SSR WGSL")
+    }
+    let mut packed = ""
+    match uni_opt {
+        Some(ulit) => {
+            if ulit.codec_id != CODEC_GERMAN_STRING24 {
+                return Err("invalid SSR shader uniform buffer")
+            }
+            let decoded = match decode_shader_uniforms(ulit.text) {
+                Ok(bs) => bs,
+                Err(_) => { return Err("invalid SSR shader uniform buffer") },
+            }
+            if decoded.len() != (checked.uniform_size as i64) {
+                return Err("invalid SSR shader uniform buffer")
+            }
+            packed = ulit.text
+        },
+        None => {
+            let zbuf = sb_new()
+            let mut zi: u32 = 0
+            while zi < checked.uniform_size * 2 {
+                sb_byte(zbuf, 48)
+                zi = zi + 1
+            }
+            packed = sb_finish(zbuf)
+        },
+    }
+    let (s1, cls) = hc_add_class(st, "", "position:absolute;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none", 0)
+    st = s1
+    let mut html = "<canvas aria-hidden=\"true\" class=\"" + cls + "\" data-kova-wgsl=\"" +
+                   format_html_string(HOLE_ATTRIBUTE, wgsl_lit.text) +
+                   "\" data-kova-uniforms=\"" + packed + "\""
+    if checked.is_static {
+        html = html + " data-kova-shader-static"
+    }
+    html = html + "></canvas>"
+    return Ok((st, html))
+}
+
+fn hc_add_expression(mut st: HtmlCompilerState, mut expr: HtmlExpression) -> Result[(HtmlCompilerState, u32), String] {
+    if expr.code.len() > 1 && is_constant_html_expr(expr) {
+        let lit = try fold_constant_html_expr(expr)
+        let single = Vec[HtmlExprOp].with_capacity(1)
+        single.push(HtmlExprOp {
+            op: EXPR_LITERAL,
+            codec: lit.codec_id,
+            index: 0,
+            bits: lit.bits,
+            text: lit.text,
+            arity: 0,
+        })
+        expr.code = single
+    }
+    if expr.code.len() == 1 {
+        let op0 = expr.code.get(0) ?? HtmlExprOp { op: 0, codec: 0, index: 0, bits: 0, text: "", arity: 0 }
+        if op0.op == EXPR_READ_FIELD {
+            expr.direct_field = op0.index
+        }
+    }
+    if st.expressions.len() >= (NO_INDEX as i64) {
+        return Err("too many SSR expressions")
+    }
+    let idx = st.expressions.len() as u32
+    st.expressions.push(expr)
+    return Ok((st, idx))
+}
+
+struct TemplateBuilder {
+    code: Vec[HtmlInstruction],
+    pending_html: String,
+    base_depth: u32,
+    longest: u32,
+    visited: i64,
+}
+
+fn tb_flush(mut tb: TemplateBuilder) -> TemplateBuilder {
+    if tb.pending_html != "" {
+        tb.code.push(HtmlInstruction {
+            kind: HTML_INST_STATIC,
+            html: tb.pending_html,
+            operand: NO_INDEX,
+            hole_ctx: HOLE_TEXT,
+            property: PROP_TEXT,
+        })
+        tb.pending_html = ""
+    }
+    return tb
+}
+
+fn tb_emit(mut tb: TemplateBuilder, inst: HtmlInstruction) -> TemplateBuilder {
+    tb = tb_flush(tb)
+    tb.code.push(inst)
+    return tb
+}
+
+fn ssr_anchor(slot: u32, closing: bool) -> String {
+    let pre = if closing { "<!--/k:" } else { "<!--k:" }
+    return pre + fmt_u64(slot as u64) + "-->"
+}
+
+fn hc_emit_value(
+    mut st: HtmlCompilerState,
+    mut tb: TemplateBuilder,
+    hole_ctx: u8,
+    expression: Vec[ExprInstruction],
+) -> Result[(HtmlCompilerState, TemplateBuilder), String] {
+    let mut compiled = try compile_ssr_expression(st.unit, st.options.host_registry, expression)
+    if hole_ctx == HOLE_URL && compiled.result != CODEC_GERMAN_STRING24 {
+        return Err("SSR URL attributes require strings")
+    }
+    if is_constant_expr(expression) {
+        let lit = try fold_constant_html_expr(compiled)
+        tb.pending_html = tb.pending_html + format_html_value(hole_ctx, SsrValue {
+            codec: lit.codec_id,
+            bits: lit.bits,
+            text: lit.text,
+        })
+        return Ok((st, tb))
+    }
+    if (hole_ctx == HOLE_TEXT || hole_ctx == HOLE_ATTRIBUTE) && is_scalar_codec(compiled.result) {
+        compiled.is_unescaped_scalar = true
+    }
+    let (st1, eidx) = try hc_add_expression(st, compiled)
+    st = st1
+    tb = tb_emit(tb, HtmlInstruction {
+        kind: HTML_INST_VALUE,
+        html: "",
+        operand: eidx,
+        hole_ctx: hole_ctx,
+        property: PROP_TEXT,
+    })
+    return Ok((st, tb))
+}
+
+fn is_valid_dom_event_name(name: String) -> bool {
+    let cur = open_str(name)
+    if cur.len == 0 { return false }
+    let c0 = str_byte(cur, 0)
+    if c0 < 97 || c0 > 122 { return false }
+    let mut i: i64 = 1
+    while i < cur.len {
+        let ch = str_byte(cur, i)
+        let ok = (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 45
+        if !ok { return false }
+        i = i + 1
+    }
+    return true
+}
+
+struct BoundEventItem {
+    event_id: u32,
+    callback: CallbackImport,
+}
+
+fn hc_emit_events(
+    mut st: HtmlCompilerState,
+    mut tb: TemplateBuilder,
+    node: ViewNode,
+    slot_key: u64,
+) -> Result[(HtmlCompilerState, TemplateBuilder), String] {
+    let descriptors = HashMap[u32, SsrEventBinding].new()
+    match st.events_by_slot.remove(slot_key) {
+        Some(list) => {
+            let mut i: i64 = 0
+            while i < list.len() {
+                let Some(ev) = list.get(i) else { break }
+                if descriptors.contains(ev.event_id) {
+                    return Err("duplicate SSR event metadata")
+                }
+                let _ = descriptors.insert(ev.event_id, ev)
+                i = i + 1
+            }
+        },
+        None => {},
+    }
+
+    let seen_eids = HashMap[u32, bool].new()
+    let bound = Vec[BoundEventItem].new()
+    let mut i: i64 = 0
+    while i < node.event_bindings.len() {
+        let Some(eb) = node.event_bindings.get(i) else { break }
+        if (eb.callback_idx as i64) >= st.unit.callback_imports.len() {
+            return Err("invalid SSR event callback index")
+        }
+        let Some(cb) = st.unit.callback_imports.get(eb.callback_idx as i64) else {
+            return Err("invalid SSR event callback index")
+        }
+        if cb.role == ROLE_EVENT_INPUT && eb.event_id >= EVENT_KEY && eb.event_id <= EVENT_TEXT_INPUT {
+            i = i + 1
+            continue
+        }
+        if cb.role != ROLE_EVENT_VOID {
+            return Err("invalid SSR event callback role")
+        }
+        if seen_eids.contains(eb.event_id) {
+            return Err("duplicate SSR event ID")
+        }
+        let _ = seen_eids.insert(eb.event_id, true)
+        bound.push(BoundEventItem { event_id: eb.event_id, callback: cb })
+        i = i + 1
+    }
+    bound.sort_by(|a: BoundEventItem, b: BoundEventItem| -> bool {
+        return a.event_id < b.event_id
+    })
+
+    let names = HashMap[String, bool].new()
+    i = 0
+    while i < bound.len() {
+        let Some(item) = bound.get(i) else { break }
+        let Some(desc) = descriptors.remove(item.event_id) else {
+            return Err("missing SSR DOM event name for event " + fmt_u64(item.event_id as u64))
+        }
+        if !is_valid_dom_event_name(desc.event_name) {
+            return Err("invalid SSR DOM event name for event " + fmt_u64(item.event_id as u64))
+        }
+        if names.contains(desc.event_name) {
+            return Err("duplicate SSR DOM event name")
+        }
+        let _ = names.insert(desc.event_name, true)
+        tb.pending_html = tb.pending_html + " data-kova-on-" + desc.event_name + "=\"" +
+                          fmt_u64(desc.chunk as u64) + ":" + fmt_u64(item.callback.callback_id) + ":"
+        if !desc.capture.is_empty() {
+            let (st1, tb1) = try hc_emit_value(st, tb, HOLE_CAPTURE, desc.capture)
+            st = st1
+            tb = tb1
+        }
+        tb.pending_html = tb.pending_html + "\""
+        i = i + 1
+    }
+    if !descriptors.is_empty() {
+        return Err("SSR event metadata refers to an unknown event")
+    }
+    return Ok((st, tb))
+}
+
+struct RxPropBinding {
+    prop_id: u16,
+    expression: Vec[ExprInstruction],
+}
+
+fn hc_compile_child(
+    mut st: HtmlCompilerState,
+    mut tb: TemplateBuilder,
+    template_id: u32,
+    child: ChildBinding,
+    depth: u32,
+) -> Result[(HtmlCompilerState, TemplateBuilder), String] {
+    let slot = SsrSlot { template_id: template_id, structural_slot_id: child.structural_slot_id }
+    let mut compiled = HtmlChild {
+        kind: child.kind,
+        slot: slot,
+        target: child.index,
+        alternate: NO_INDEX,
+        expression: NO_INDEX,
+        key: NO_INDEX,
+    }
+    if child.kind == CHILD_VIEW {
+        if (child.index as i64) >= st.unit.child_imports.len() || !child.expression.is_empty() {
+            return Err("invalid SSR child view import")
+        }
+        if tb.base_depth + depth >= MAX_VIEW_DEPTH {
+            return Err("SSR child view depth exceeded")
+        }
+        if depth + 1 > tb.longest { tb.longest = depth + 1 }
+    } else if child.kind == CHILD_WHEN || child.kind == CHILD_EACH {
+        let is_each = child.kind == CHILD_EACH
+        let expr = try compile_ssr_expression(st.unit, st.options.host_registry, child.expression)
+        let expected_res = if is_each { CODEC_U32 } else { CODEC_BOOL }
+        if expr.result != expected_res {
+            return Err("invalid SSR structural expression type")
+        }
+        let (st1, eidx) = try hc_add_expression(st, expr)
+        st = st1
+        compiled.expression = eidx
+
+        let Some(target_idx) = st.template_indices.get(child.index) else {
+            return Err("unknown SSR child template")
+        }
+        st = try hc_compile_template(st, target_idx, tb.base_depth + depth)
+        let tdepth = st.depths.get(target_idx as i64) ?? 0
+        if depth + tdepth > tb.longest { tb.longest = depth + tdepth }
+        compiled.target = target_idx
+
+        if is_each {
+            match st.keys_by_slot.remove(ssr_slot_key(slot)) {
+                Some(kb) => {
+                    let kexpr = try compile_ssr_expression(st.unit, st.options.host_registry, kb.expression)
+                    let kc = kexpr.result
+                    if kc != CODEC_GERMAN_STRING24 && !(kc >= CODEC_I32 && kc <= CODEC_U64) {
+                        return Err("SSR each keys require strings or integers")
+                    }
+                    let (st2, kidx) = try hc_add_expression(st, kexpr)
+                    st = st2
+                    compiled.key = kidx
+                },
+                None => {},
+            }
+        } else if child.else_template != NO_INDEX {
+            let Some(alt_idx) = st.template_indices.get(child.else_template) else {
+                return Err("unknown SSR child template")
+            }
+            st = try hc_compile_template(st, alt_idx, tb.base_depth + depth)
+            let adepth = st.depths.get(alt_idx as i64) ?? 0
+            if depth + adepth > tb.longest { tb.longest = depth + adepth }
+            compiled.alternate = alt_idx
+        }
+    } else {
+        return Err("unknown SSR child kind")
+    }
+
+    if st.children.len() >= (NO_INDEX as i64) {
+        return Err("too many SSR child operations")
+    }
+    let cidx = st.children.len() as u32
+    st.children.push(compiled)
+    tb.pending_html = tb.pending_html + ssr_anchor(child.structural_slot_id, false)
+    tb = tb_emit(tb, HtmlInstruction {
+        kind: HTML_INST_CHILD,
+        html: "",
+        operand: cidx,
+        hole_ctx: HOLE_TEXT,
+        property: PROP_TEXT,
+    })
+    tb.pending_html = tb.pending_html + ssr_anchor(child.structural_slot_id, true)
+    return Ok((st, tb))
+}
+
+fn primitive_html_tag(prim: u8) -> Result[String, String] {
+    return match prim {
+        0 => Ok("div"),
+        1 => Ok("span"),
+        2 => Ok("img"),
+        3 => Ok("div"),
+        4 => Ok("div"),
+        5 => Ok("input"),
+        6 => Ok("canvas"),
+        7 => Ok("div"),
+        _ => Err("unknown SSR primitive"),
+    }
+}
+
+fn hc_compile_node(
+    mut st: HtmlCompilerState,
+    mut tb: TemplateBuilder,
+    template_idx: u32,
+    view: ViewTemplate,
+    node_idx: u32,
+    depth: u32,
+) -> Result[(HtmlCompilerState, TemplateBuilder), String] {
+    if tb.base_depth + depth > MAX_VIEW_DEPTH {
+        return Err("SSR node depth exceeded")
+    }
+    if depth > tb.longest { tb.longest = depth }
+    tb.visited = tb.visited + 1
+
+    let Some(node) = view.nodes.get(node_idx as i64) else {
+        return Err("invalid SSR child node")
+    }
+    let slot = ssr_slot_key(SsrSlot { template_id: view.template_id, structural_slot_id: node.structural_slot_id })
+    let props_map = HashMap[u32, Literal].new()
+    if node.style_idx != NO_INDEX {
+        let sc = try hc_get_style(st, node.style_idx)
+        let _ = try merge_prop_list(props_map, sc.props)
+    }
+    let _ = try merge_prop_list(props_map, node.props)
+    let mut pbi: i64 = 0
+    while pbi < node.platform_bags.len() {
+        let Some(bag) = node.platform_bags.get(pbi) else { break }
+        if (bag.platform_mask & PLATFORM_WEB) != 0 {
+            let _ = try merge_prop_list(props_map, bag.props)
+        }
+        pbi = pbi + 1
+    }
+
+    let mut has_canvas_tape = false
+    let mut canvas_tape_bytes = Vec[u8].new()
+    match st.canvas_tapes_by_slot.get(slot) {
+        Some(ct_entry) => {
+            if ct_entry.consumed {
+                return Err("ambiguous SSR canvas tape slot")
+            }
+            if !is_canvas_tape_target_node(node) {
+                return Err("SSR canvas tape requires a Canvas paint layer")
+            }
+            if props_map.contains(PROP_SHADER_SOURCE as u32) {
+                return Err("SSR canvas tape conflicts with a shader")
+            }
+            has_canvas_tape = true
+            canvas_tape_bytes = ct_entry.bytes
+            let _ = st.canvas_tapes_by_slot.insert(slot, CanvasTapeSlotEntry { bytes: ct_entry.bytes, consumed: true })
+        },
+        None => {},
+    }
+
+    let mut has_text_rx = false
+    let mut text_rx_expr = Vec[ExprInstruction].new()
+    let rx_attrs = HashMap[u32, Vec[ExprInstruction]].new()
+    let rx_styles_map = HashMap[u32, Vec[ExprInstruction]].new()
+
+    let mut rxi: i64 = 0
+    while rxi < node.rx_bindings.len() {
+        let Some(rb) = node.rx_bindings.get(rxi) else { break }
+        let pid = rb.property_id
+        let Some(_) = property_schema(pid) else {
+            return Err("unknown SSR reactive property")
+        }
+        if pid >= PROP_ACCESSIBILITY_ROLE {
+            return Err("accessibility properties are static")
+        }
+        if pid == PROP_TEXT {
+            if has_text_rx { return Err("duplicate SSR reactive text binding") }
+            has_text_rx = true
+            text_rx_expr = rb.expression
+        } else if pid == PROP_SRC || pid == PROP_PLACEHOLDER {
+            if rx_attrs.contains(pid as u32) { return Err("duplicate SSR reactive attribute binding") }
+            let _ = rx_attrs.insert(pid as u32, rb.expression)
+        } else if lookup_css_property(pid).name != "" {
+            if rx_styles_map.contains(pid as u32) { return Err("duplicate SSR reactive CSS binding") }
+            if is_constant_expr(rb.expression) {
+                let compiled_c = try compile_ssr_expression(st.unit, st.options.host_registry, rb.expression)
+                let folded = try fold_constant_html_expr(compiled_c)
+                let _ = props_map.insert(pid as u32, folded)
+                // Keep folded in seen check: insert empty sentinel or check via separate set
+                let _ = rx_styles_map.insert(pid as u32, Vec[ExprInstruction].new())
+            } else {
+                let _ = rx_styles_map.insert(pid as u32, rb.expression)
+            }
+        }
+        rxi = rxi + 1
+    }
+
+    // Collect non-constant reactive styles sorted by PropertyId
+    let rx_style_keys = rx_styles_map.keys()
+    let rx_styles = Vec[RxPropBinding].new()
+    let mut rki: i64 = 0
+    while rki < rx_style_keys.len() {
+        let k = rx_style_keys.get(rki) ?? 0
+        let ex = rx_styles_map.get(k) ?? Vec[ExprInstruction].new()
+        if !ex.is_empty() {
+            rx_styles.push(RxPropBinding { prop_id: k as u16, expression: ex })
+        }
+        rki = rki + 1
+    }
+    rx_styles.sort_by(|a: RxPropBinding, b: RxPropBinding| -> bool {
+        return a.prop_id < b.prop_id
+    })
+
+    let attrs_map = HashMap[u32, Vec[ExprInstruction]].new()
+    match st.attributes_by_slot.remove(slot) {
+        Some(alist) => {
+            let mut ai: i64 = 0
+            while ai < alist.len() {
+                let Some(ab) = alist.get(ai) else { break }
+                if attrs_map.contains(ab.attribute as u32) {
+                    return Err("duplicate SSR web attribute")
+                }
+                let _ = attrs_map.insert(ab.attribute as u32, ab.expression)
+                ai = ai + 1
+            }
+        },
+        None => {},
+    }
+
+    let base_tag = try primitive_html_tag(node.primitive)
+    let is_link = attrs_map.contains(SSR_ATTR_HREF as u32)
+    if is_link && node.primitive != PRIM_VIEW && node.primitive != PRIM_TEXT {
+        return Err("SSR href requires a view or text node")
+    }
+    if attrs_map.contains(SSR_ATTR_REL as u32) && !is_link {
+        return Err("SSR rel requires href")
+    }
+    if attrs_map.contains(SSR_ATTR_SRC as u32) && node.primitive != PRIM_IMAGE {
+        return Err("SSR src requires an image node")
+    }
+    let tag = if is_link { "a" } else { base_tag }
+    let void_elem = tag == "img" || tag == "input"
+    if void_elem && !node.children.is_empty() {
+        return Err("SSR void element has children")
+    }
+
+    let dynamic_text = has_text_rx && !is_constant_expr(text_rx_expr)
+    let mut dynamic_capture = false
+    match st.events_by_slot.get(slot) {
+        Some(elist) => {
+            let mut ei: i64 = 0
+            while ei < elist.len() {
+                let Some(ev) = elist.get(ei) else { break }
+                if !is_constant_expr(ev.capture) {
+                    dynamic_capture = true
+                    break
+                }
+                ei = ei + 1
+            }
+        },
+        None => {},
+    }
+    let mut dynamic_rx_attr = false
+    let rxa_keys = rx_attrs.keys()
+    let mut rai: i64 = 0
+    while rai < rxa_keys.len() {
+        let k = rxa_keys.get(rai) ?? 0
+        if !is_constant_expr(rx_attrs.get(k) ?? Vec[ExprInstruction].new()) {
+            dynamic_rx_attr = true
+            break
+        }
+        rai = rai + 1
+    }
+    let mut dynamic_web_attr = false
+    let mut wai: u8 = 0
+    while wai <= 4 {
+        match attrs_map.get(wai as u32) {
+            Some(wex) => {
+                if !is_constant_expr(wex) { dynamic_web_attr = true }
+            },
+            None => {},
+        }
+        wai = wai + 1
+    }
+
+    let anchor_node = (void_elem && dynamic_text) || dynamic_capture || !rx_styles.is_empty() ||
+                      dynamic_rx_attr || dynamic_web_attr
+    if anchor_node {
+        tb.pending_html = tb.pending_html + ssr_anchor(node.structural_slot_id, false)
+    }
+    tb.pending_html = tb.pending_html + "<" + tag
+    if st.options.enable_agent && depth == 1 && template_idx == 0 {
+        tb.pending_html = tb.pending_html + " data-kova-agent"
+    }
+    if props_map.contains(PROP_SHADER_SOURCE as u32) {
+        tb.pending_html = tb.pending_html + " data-kova-shader"
+    }
+    match props_map.get(PROP_DRAW_SURFACE_CAPABILITIES as u32) {
+        Some(ds) => {
+            if ds.codec_id != CODEC_U32 || (node.primitive != PRIM_CANVAS && node.primitive != PRIM_VIEW) {
+                return Err("invalid SSR draw surface capabilities")
+            }
+            tb.pending_html = tb.pending_html + " data-kova-draw-surface=\"" + fmt_u64(ds.bits) + "\""
+        },
+        None => {},
+    }
+    match props_map.get(PROP_DRAW_SUBTREE_BOUNDARY as u32) {
+        Some(sb_lit) => {
+            if sb_lit.codec_id != CODEC_BOOL || sb_lit.bits > 1 ||
+               (node.primitive != PRIM_CANVAS && node.primitive != PRIM_VIEW) {
+                return Err("invalid SSR draw subtree boundary")
+            }
+            if sb_lit.bits == 1 {
+                tb.pending_html = tb.pending_html + " data-kova-draw-subtree"
+            }
+        },
+        None => {},
+    }
+
+    let mut has_rx_dir = false
+    let mut has_rx_bw = false
+    let mut rsi: i64 = 0
+    while rsi < rx_styles.len() {
+        let rsb = rx_styles.get(rsi) ?? RxPropBinding { prop_id: 0, expression: Vec.new() }
+        if rsb.prop_id == PROP_DIRECTION { has_rx_dir = true }
+        if rsb.prop_id == PROP_BORDER_WIDTH { has_rx_bw = true }
+        rsi = rsi + 1
+    }
+    let (st_cls, cls_attr) = try hc_emit_classes(
+        st,
+        node,
+        slot,
+        props_map,
+        props_map.contains(PROP_DIRECTION as u32) || has_rx_dir,
+        props_map.contains(PROP_BORDER_WIDTH as u32) || has_rx_bw,
+        has_canvas_tape,
+    )
+    st = st_cls
+    tb.pending_html = tb.pending_html + cls_attr
+
+    if has_canvas_tape {
+        let encoded_tape = try encode_ssr_canvas_tape(canvas_tape_bytes)
+        tb.pending_html = tb.pending_html + " data-kova-canvas-2d data-kova-canvas-tape=\"" + encoded_tape + "\""
+    }
+
+    let virtual_a11y = props_map.contains(PROP_VIRTUAL_ACCESSIBILITY as u32)
+    if anchor_node || dynamic_text || !node.event_bindings.is_empty() || virtual_a11y {
+        tb.pending_html = tb.pending_html + " data-kova-node=\"" + fmt_u64(node.structural_slot_id as u64) + "\""
+    }
+    if virtual_a11y {
+        let provider = props_map.get(PROP_VIRTUAL_ACCESSIBILITY as u32) ?? Literal { codec_id: 0, bits: 0, text: "" }
+        if provider.codec_id != CODEC_BOOL || provider.bits != 1 ||
+           (node.primitive != PRIM_CANVAS && node.primitive != PRIM_VIEW) {
+            return Err("invalid SSR virtual accessibility surface")
+        }
+        tb.pending_html = tb.pending_html + " data-kova-virtual-accessibility"
+    }
+
+    let mut role_tag: u64 = 0
+    match props_map.get(PROP_ACCESSIBILITY_ROLE as u32) {
+        Some(rlit) => {
+            if rlit.codec_id != CODEC_ENUM_TAG32 || rlit.bits > 25 {
+                return Err("invalid SSR role")
+            }
+            role_tag = rlit.bits
+        },
+        None => {},
+    }
+    let aria = aria_role_name(role_tag)
+    if aria != "" {
+        tb.pending_html = tb.pending_html + " role=\"" + aria + "\""
+    }
+    match props_map.get(PROP_HEADING_LEVEL as u32) {
+        Some(hlit) => {
+            if hlit.codec_id != CODEC_U32 || role_tag != 2 || hlit.bits < 1 || hlit.bits > 6 {
+                return Err("invalid SSR heading level")
+            }
+            tb.pending_html = tb.pending_html + " aria-level=\"" + fmt_u64(hlit.bits) + "\""
+        },
+        None => {
+            if role_tag == 2 {
+                tb.pending_html = tb.pending_html + " aria-level=\"2\""
+            }
+        },
+    }
+
+    let (st_ev, tb_ev) = try hc_emit_events(st, tb, node, slot)
+    st = st_ev
+    tb = tb_ev
+
+    // Explicit web attributes in enum order 0..4
+    let mut attr_k: u8 = 0
+    while attr_k <= 4 {
+        match attrs_map.get(attr_k as u32) {
+            Some(aexpr) => {
+                let aname = try web_attribute_name(attr_k)
+                tb.pending_html = tb.pending_html + " " + aname + "=\""
+                let (st_a, tb_a) = try hc_emit_value(st, tb, web_attribute_context(attr_k), aexpr)
+                st = st_a
+                tb = tb_a
+                tb.pending_html = tb.pending_html + "\""
+            },
+            None => {},
+        }
+        attr_k = attr_k + 1
+    }
+
+    // Property attributes: RoleDescription, Src (for Image without web Src), Placeholder (for Input)
+    let prop_attr_ids = Vec[u16].new()
+    let prop_attr_names = Vec[String].new()
+    let prop_attr_ctxs = Vec[u8].new()
+    prop_attr_ids.push(PROP_ROLE_DESCRIPTION)
+    prop_attr_names.push("aria-roledescription")
+    prop_attr_ctxs.push(HOLE_ATTRIBUTE)
+    if node.primitive == PRIM_IMAGE && !attrs_map.contains(SSR_ATTR_SRC as u32) {
+        prop_attr_ids.push(PROP_SRC)
+        prop_attr_names.push("src")
+        prop_attr_ctxs.push(HOLE_URL)
+    }
+    if node.primitive == PRIM_INPUT {
+        prop_attr_ids.push(PROP_PLACEHOLDER)
+        prop_attr_names.push("placeholder")
+        prop_attr_ctxs.push(HOLE_ATTRIBUTE)
+    }
+
+    let mut pai: i64 = 0
+    while pai < prop_attr_ids.len() {
+        let pid = prop_attr_ids.get(pai) ?? 0
+        let pname = prop_attr_names.get(pai) ?? ""
+        let pctx = prop_attr_ctxs.get(pai) ?? HOLE_ATTRIBUTE
+        if rx_attrs.contains(pid as u32) {
+            tb.pending_html = tb.pending_html + " " + pname + "=\""
+            let (st_p, tb_p) = try hc_emit_value(st, tb, pctx, rx_attrs.get(pid as u32) ?? Vec[ExprInstruction].new())
+            st = st_p
+            tb = tb_p
+            tb.pending_html = tb.pending_html + "\""
+        } else if props_map.contains(pid as u32) {
+            let plit = props_map.get(pid as u32) ?? Literal { codec_id: 0, bits: 0, text: "" }
+            if plit.codec_id != CODEC_GERMAN_STRING24 || !is_valid_utf8(plit.text) {
+                return Err("invalid SSR attribute literal")
+            }
+            tb.pending_html = tb.pending_html + " " + pname + "=\"" + format_html_string(pctx, plit.text) + "\""
+        }
+        pai = pai + 1
+    }
+
+    if !rx_styles.is_empty() {
+        tb.pending_html = tb.pending_html + " style=\""
+        rsi = 0
+        while rsi < rx_styles.len() {
+            let rsb = rx_styles.get(rsi) ?? RxPropBinding { prop_id: 0, expression: Vec.new() }
+            let compiled_s = try compile_ssr_expression(st.unit, st.options.host_registry, rsb.expression)
+            let Some(pschema) = property_schema(rsb.prop_id) else {
+                return Err("unknown SSR reactive property")
+            }
+            if compiled_s.result != pschema.codec_id {
+                return Err("invalid SSR reactive CSS type")
+            }
+            let (st_s, eidx_s) = try hc_add_expression(st, compiled_s)
+            st = st_s
+            tb = tb_emit(tb, HtmlInstruction {
+                kind: HTML_INST_CSS_VALUE,
+                html: "",
+                operand: eidx_s,
+                hole_ctx: HOLE_ATTRIBUTE,
+                property: rsb.prop_id,
+            })
+            rsi = rsi + 1
+        }
+        tb.pending_html = tb.pending_html + "\""
+    }
+
+    if !void_elem {
+        tb.pending_html = tb.pending_html + ">"
+    }
+    let (st_sh, sh_html) = try hc_emit_shader_html(st, props_map, node.primitive)
+    st = st_sh
+    tb.pending_html = tb.pending_html + sh_html
+
+    if has_text_rx || props_map.contains(PROP_TEXT as u32) {
+        let anchor_text = dynamic_text && !void_elem
+        let tctx = if void_elem { HOLE_ATTRIBUTE } else { HOLE_TEXT }
+        if void_elem {
+            tb.pending_html = tb.pending_html + (if tag == "img" { " alt=\"" } else { " value=\"" })
+        }
+        if anchor_text {
+            tb.pending_html = tb.pending_html + ssr_anchor(node.structural_slot_id, false)
+        }
+        if has_text_rx {
+            let (st_t, tb_t) = try hc_emit_value(st, tb, tctx, text_rx_expr)
+            st = st_t
+            tb = tb_t
+        } else {
+            let tlit = props_map.get(PROP_TEXT as u32) ?? Literal { codec_id: 0, bits: 0, text: "" }
+            if tlit.codec_id != CODEC_GERMAN_STRING24 || !is_valid_utf8(tlit.text) {
+                return Err("invalid SSR text literal")
+            }
+            tb.pending_html = tb.pending_html + format_html_string(tctx, tlit.text)
+        }
+        if anchor_text {
+            tb.pending_html = tb.pending_html + ssr_anchor(node.structural_slot_id, true)
+        }
+        if void_elem {
+            tb.pending_html = tb.pending_html + "\""
+        }
+    }
+    if void_elem {
+        tb.pending_html = tb.pending_html + ">"
+    }
+
+    let mut ci: i64 = 0
+    while ci < node.children.len() {
+        let Some(child) = node.children.get(ci) else { break }
+        if child.kind == CHILD_NODE {
+            let (st_c, tb_c) = try hc_compile_node(st, tb, template_idx, view, child.index, depth + 1)
+            st = st_c
+            tb = tb_c
+        } else {
+            let (st_c, tb_c) = try hc_compile_child(st, tb, view.template_id, child, depth)
+            st = st_c
+            tb = tb_c
+        }
+        ci = ci + 1
+    }
+
+    if !void_elem {
+        tb.pending_html = tb.pending_html + "</" + tag + ">"
+    }
+    if anchor_node {
+        tb.pending_html = tb.pending_html + ssr_anchor(node.structural_slot_id, true)
+    }
+    return Ok((st, tb))
+}
+
+fn hc_compile_template(mut st: HtmlCompilerState, index: u32, base_depth: u32) -> Result[HtmlCompilerState, String] {
+    let idx = index as i64
+    if st.active.get(idx) ?? false {
+        return Err("cyclic SSR template graph")
+    }
+    if base_depth >= MAX_VIEW_DEPTH {
+        return Err("SSR template depth exceeded")
+    }
+    let cached_depth = st.depths.get(idx) ?? 0
+    if cached_depth != 0 {
+        if base_depth + cached_depth > MAX_VIEW_DEPTH {
+            return Err("SSR template depth exceeded")
+        }
+        return Ok(st)
+    }
+    let _ = st.active.set(idx, true)
+    let Some(view) = st.unit.templates.get(idx) else {
+        return Err("unknown SSR child template")
+    }
+    let n = view.nodes.len()
+    let has_parent = Vec[bool].with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        has_parent.push(false)
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let Some(nd) = view.nodes.get(i) else { break }
+        let mut ci: i64 = 0
+        while ci < nd.children.len() {
+            let Some(ch) = nd.children.get(ci) else { break }
+            if ch.kind == CHILD_NODE {
+                let cidx = ch.index as i64
+                if cidx < 0 || cidx >= n || (has_parent.get(cidx) ?? false) {
+                    return Err("invalid SSR child node")
+                }
+                let _ = has_parent.set(cidx, true)
+            }
+            ci = ci + 1
+        }
+        i = i + 1
+    }
+
+    let mut tb = TemplateBuilder {
+        code: Vec[HtmlInstruction].new(),
+        pending_html: "",
+        base_depth: base_depth,
+        longest: 1,
+        visited: 0,
+    }
+    i = 0
+    while i < n {
+        if !(has_parent.get(i) ?? false) {
+            let (st1, tb1) = try hc_compile_node(st, tb, index, view, i as u32, 1)
+            st = st1
+            tb = tb1
+        }
+        i = i + 1
+    }
+    if tb.visited != n {
+        return Err("cyclic SSR node tree")
+    }
+    tb = tb_flush(tb)
+    let _ = st.templates.set(idx, tb.code)
+    let _ = st.active.set(idx, false)
+    let _ = st.depths.set(idx, tb.longest)
+    return Ok(st)
+}
+
+pub fn compile_view_hir_to_ssr_with_options(
+    unit: ViewHirUnit,
+    options: SsrCompileOptions,
+) -> Result[SsrCompiledView, String] {
+    if unit.schema != VIEW_HIR_SCHEMA {
+        return Err("unsupported SSR ViewHIR schema")
+    }
+    if unit.templates.is_empty() {
+        return Err("missing SSR entry template")
+    }
+    if unit.templates.len() >= (NO_INDEX as i64) {
+        return Err("too many SSR templates")
+    }
+
+    let attrs_by_slot = HashMap[u64, Vec[SsrAttributeBinding]].new()
+    let mut i: i64 = 0
+    while i < options.web_attributes.len() {
+        let Some(ab) = options.web_attributes.get(i) else { break }
+        let k = ssr_slot_key(ab.node)
+        let list = attrs_by_slot.get_or_insert(k, Vec[SsrAttributeBinding].new())
+        list.push(ab)
+        i = i + 1
+    }
+
+    let variants_by_slot = HashMap[u64, Vec[SsrStyleVariantBinding]].new()
+    i = 0
+    while i < options.style_variants.len() {
+        let Some(vb) = options.style_variants.get(i) else { break }
+        let k = ssr_slot_key(vb.node)
+        let list = variants_by_slot.get_or_insert(k, Vec[SsrStyleVariantBinding].new())
+        list.push(vb)
+        i = i + 1
+    }
+
+    let keys_by_slot = HashMap[u64, SsrEachKeyBinding].new()
+    i = 0
+    while i < options.each_keys.len() {
+        let Some(kb) = options.each_keys.get(i) else { break }
+        let k = ssr_slot_key(kb.list)
+        if keys_by_slot.contains(k) {
+            return Err("duplicate SSR each key binding")
+        }
+        let _ = keys_by_slot.insert(k, kb)
+        i = i + 1
+    }
+
+    let events_by_slot = HashMap[u64, Vec[SsrEventBinding]].new()
+    i = 0
+    while i < options.events.len() {
+        let Some(eb) = options.events.get(i) else { break }
+        let k = ssr_slot_key(eb.node)
+        let list = events_by_slot.get_or_insert(k, Vec[SsrEventBinding].new())
+        list.push(eb)
+        i = i + 1
+    }
+
+    let canvas_by_slot = HashMap[u64, CanvasTapeSlotEntry].new()
+    i = 0
+    while i < options.canvas_tapes.len() {
+        let Some(ct) = options.canvas_tapes.get(i) else { break }
+        let k = ssr_slot_key(SsrSlot { template_id: ct.template_id, structural_slot_id: ct.structural_slot_id })
+        if canvas_by_slot.contains(k) {
+            return Err("duplicate SSR canvas tape slot")
+        }
+        let _ = canvas_by_slot.insert(k, CanvasTapeSlotEntry { bytes: ct.bytes, consumed: false })
+        i = i + 1
+    }
+
+    let tcount = unit.templates.len()
+    let tindices = HashMap[u32, u32].new()
+    let tmpl_codes = Vec[Vec[HtmlInstruction]].with_capacity(tcount)
+    let depths = Vec[u32].with_capacity(tcount)
+    let active = Vec[bool].with_capacity(tcount)
+    i = 0
+    while i < tcount {
+        let Some(vt) = unit.templates.get(i) else { break }
+        if tindices.contains(vt.template_id) {
+            return Err("duplicate SSR template ID")
+        }
+        let _ = tindices.insert(vt.template_id, i as u32)
+        tmpl_codes.push(Vec[HtmlInstruction].new())
+        depths.push(0)
+        active.push(false)
+        i = i + 1
+    }
+
+    let mut st = HtmlCompilerState {
+        unit: unit,
+        options: options,
+        templates: tmpl_codes,
+        expressions: Vec[HtmlExpression].new(),
+        children: Vec[HtmlChild].new(),
+        attributes_by_slot: attrs_by_slot,
+        variants_by_slot: variants_by_slot,
+        keys_by_slot: keys_by_slot,
+        events_by_slot: events_by_slot,
+        canvas_tapes_by_slot: canvas_by_slot,
+        has_any_canvas_tape: !options.canvas_tapes.is_empty(),
+        template_indices: tindices,
+        depths: depths,
+        active: active,
+        css_class_by_key: HashMap[String, String].new(),
+        css_hashes: HashMap[String, bool].new(),
+        css_rules: Vec[CssRuleEntry].new(),
+    }
+
+    st = try hc_compile_template(st, 0, 0)
+    if !st.attributes_by_slot.is_empty() || !st.variants_by_slot.is_empty() ||
+       !st.keys_by_slot.is_empty() || !st.events_by_slot.is_empty() {
+        return Err("SSR metadata refers to an unknown or unreachable slot")
+    }
+    let ct_keys = st.canvas_tapes_by_slot.keys()
+    i = 0
+    while i < ct_keys.len() {
+        let ck = ct_keys.get(i) ?? 0
+        let ce = st.canvas_tapes_by_slot.get(ck) ?? CanvasTapeSlotEntry { bytes: Vec.new(), consumed: true }
+        if !ce.consumed {
+            return Err("SSR canvas tape refers to an unknown or unreachable slot")
+        }
+        i = i + 1
+    }
+
+    if st.has_any_canvas_tape {
+        let entry = st.templates.get(0) ?? Vec[HtmlInstruction].new()
+        let script = canvas_2d_bootstrap_script()
+        if !entry.is_empty() {
+            let last_idx = entry.len() - 1
+            let mut last_inst = entry.get(last_idx) ?? HtmlInstruction { kind: 255, html: "", operand: 0, hole_ctx: 0, property: 0 }
+            if last_inst.kind == HTML_INST_STATIC {
+                last_inst.html = last_inst.html + script
+                let _ = entry.set(last_idx, last_inst)
+            } else {
+                entry.push(HtmlInstruction { kind: HTML_INST_STATIC, html: script, operand: NO_INDEX, hole_ctx: HOLE_TEXT, property: PROP_TEXT })
+            }
+        } else {
+            entry.push(HtmlInstruction { kind: HTML_INST_STATIC, html: script, operand: NO_INDEX, hole_ctx: HOLE_TEXT, property: PROP_TEXT })
+        }
+    }
+
+    // Sort CSS rules by (variant, declaration) matching std::map<CssRule, std::string>
+    st.css_rules.sort_by(|a: CssRuleEntry, b: CssRuleEntry| -> bool {
+        if a.variant != b.variant { return a.variant < b.variant }
+        return ascii_less_css(a.declaration, b.declaration)
+    })
+    let css_buf = sb_new()
+    i = 0
+    while i < st.css_rules.len() {
+        let rule = st.css_rules.get(i) ?? CssRuleEntry { variant: 0, declaration: "", css_class: "" }
+        if rule.variant == 4 {
+            sb_str(css_buf, "@media(prefers-color-scheme:dark){")
+        }
+        sb_byte(css_buf, 46)
+        sb_str(css_buf, rule.css_class)
+        if rule.variant == 1 {
+            sb_str(css_buf, ":hover")
+        } else if rule.variant == 2 {
+            sb_str(css_buf, ":active")
+        } else if rule.variant == 3 {
+            sb_str(css_buf, ":focus-visible")
+        }
+        sb_byte(css_buf, 123)
+        sb_str(css_buf, rule.declaration)
+        sb_byte(css_buf, 125)
+        if rule.variant == 4 {
+            sb_byte(css_buf, 125)
+        }
+        sb_byte(css_buf, 10)
+        i = i + 1
+    }
+    let css_text = sb_finish(css_buf)
+    let css_file = "view-" + sha256_hex(css_text) + ".css"
+
+    let mut has_child_views = false
+    i = 0
+    while i < st.children.len() {
+        let ch = st.children.get(i) ?? HtmlChild { kind: 0, slot: SsrSlot { template_id: 0, structural_slot_id: 0 }, target: 0, alternate: 0, expression: 0, key: 0 }
+        if ch.kind == CHILD_VIEW {
+            has_child_views = true
+            break
+        }
+        i = i + 1
+    }
+    let is_ssg = st.unit.field_imports.is_empty() && st.unit.callback_imports.is_empty() && !has_child_views
+
+    if st.options.inline_critical_css && css_text != "" {
+        let entry = st.templates.get(0) ?? Vec[HtmlInstruction].new()
+        let critical = "<style>" + css_text + "</style>"
+        if !entry.is_empty() {
+            let mut first_inst = entry.get(0) ?? HtmlInstruction { kind: 255, html: "", operand: 0, hole_ctx: 0, property: 0 }
+            if first_inst.kind == HTML_INST_STATIC {
+                first_inst.html = critical + first_inst.html
+                let _ = entry.set(0, first_inst)
+            } else {
+                let rebuilt = Vec[HtmlInstruction].with_capacity(entry.len() + 1)
+                rebuilt.push(HtmlInstruction { kind: HTML_INST_STATIC, html: critical, operand: NO_INDEX, hole_ctx: HOLE_TEXT, property: PROP_TEXT })
+                let mut ri: i64 = 0
+                while ri < entry.len() {
+                    rebuilt.push(entry.get(ri) ?? HtmlInstruction { kind: 0, html: "", operand: 0, hole_ctx: 0, property: 0 })
+                    ri = ri + 1
+                }
+                let _ = st.templates.set(0, rebuilt)
+            }
+        } else {
+            entry.push(HtmlInstruction { kind: HTML_INST_STATIC, html: critical, operand: NO_INDEX, hole_ctx: HOLE_TEXT, property: PROP_TEXT })
+        }
+    }
+
+    return Ok(SsrCompiledView {
+        templates: st.templates,
+        expressions: st.expressions,
+        fields: st.unit.field_imports,
+        callbacks: st.unit.callback_imports,
+        child_imports: st.unit.child_imports,
+        children: st.children,
+        css_text: css_text,
+        css_file: css_file,
+        is_ssg: is_ssg,
+    })
+}
+
+pub fn compile_view_hir_to_ssr(unit: ViewHirUnit) -> Result[SsrCompiledView, String] {
+    return compile_view_hir_to_ssr_with_options(unit, SsrCompileOptions.default_opts())
+}
+
+// ============================================================================
+// Streaming / In-Memory SSR & SSG Renderer
+// ============================================================================
+
+struct SsrOutSink {
+    buf: i64,
+    written: i64,
+    cap: i64,
+}
+
+fn sink_write(mut sink: SsrOutSink, chunk: String) -> (SsrOutSink, bool) {
+    let n = open_str(chunk).len
+    if n == 0 { return (sink, true) }
+    if sink.cap > 0 && sink.written + n > sink.cap {
+        return (sink, false)
+    }
+    sb_str(sink.buf, chunk)
+    sink.written = sink.written + n
+    return (sink, true)
+}
+
+fn render_reactive_css_inst(inst: HtmlInstruction, val: SsrValue) -> String {
+    let css = lookup_css_property(inst.property)
+    let Some(val_str) = format_css_value_opt(css, val.bits, val.text) else {
+        // Unrepresentable CSS values leave the base atomic declaration active.
+        return ""
+    }
+    let mut out = css.name + ":" + val_str + ";"
+    if inst.property == PROP_FONT {
+        out = out + (if val.bits == 5 { "font-variant-numeric:tabular-nums;" } else { "font-variant-numeric:normal;" })
+    }
+    return out
+}
+
+fn render_ssr_each(
+    view: SsrCompiledView,
+    data: SsrDataSource,
+    child: HtmlChild,
+    count: u32,
+    mut rows: Vec[SsrRowScope],
+    parent_top: i64,
+    mut sink: SsrOutSink,
+) -> (SsrOutSink, u8) {
+    if count == 0 {
+        return (sink, SSR_RENDER_OK)
+    }
+    let row_idx = rows.len()
+    rows.push(SsrRowScope {
+        has_parent: parent_top >= 0,
+        parent_idx: parent_top,
+        list: child.slot,
+        index: 0,
+        has_key: false,
+        key: "",
+    })
+
+    if child.key != NO_INDEX {
+        let Some(kexpr) = view.expressions.get(child.key as i64) else {
+            let _ = rows.pop()
+            return (sink, SSR_RENDER_INVALID_DATA)
+        }
+        let is_str_key = kexpr.result == CODEC_GERMAN_STRING24
+        let seen_str_keys = HashMap[String, bool].new()
+        let seen_int_keys = HashMap[u64, bool].new()
+
+        let mut idx: u32 = 0
+        while idx < count {
+            let _ = rows.set(row_idx, SsrRowScope {
+                has_parent: parent_top >= 0,
+                parent_idx: parent_top,
+                list: child.slot,
+                index: idx,
+                has_key: false,
+                key: "",
+            })
+            let kval = match eval_html_expression(kexpr, view.fields, view.callbacks, data, rows, row_idx) {
+                Ok(v) => v,
+                Err(code) => {
+                    let _ = rows.pop()
+                    return (sink, code)
+                },
+            }
+            let mut key_str = ""
+            if is_str_key {
+                if seen_str_keys.contains(kval.text) {
+                    let _ = rows.pop()
+                    return (sink, SSR_RENDER_INVALID_DATA)
+                }
+                let _ = seen_str_keys.insert(kval.text, true)
+                key_str = kval.text
+            } else {
+                let mut ibits = kval.bits
+                if kval.codec == CODEC_I32 || kval.codec == CODEC_U32 {
+                    ibits = ibits & 4294967295
+                }
+                if seen_int_keys.contains(ibits) {
+                    let _ = rows.pop()
+                    return (sink, SSR_RENDER_INVALID_DATA)
+                }
+                let _ = seen_int_keys.insert(ibits, true)
+                key_str = format_scalar_value(kexpr.result, ibits)
+            }
+            let _ = rows.set(row_idx, SsrRowScope {
+                has_parent: parent_top >= 0,
+                parent_idx: parent_top,
+                list: child.slot,
+                index: idx,
+                has_key: true,
+                key: key_str,
+            })
+            let row_open = "<!--kova-row:" + hex_encode_str_bytes(key_str) + "-->"
+            let (s1, ok1) = sink_write(sink, row_open)
+            sink = s1
+            if !ok1 {
+                let _ = rows.pop()
+                return (sink, SSR_RENDER_OUTPUT_REJECTED)
+            }
+            let (s2, st_code) = render_ssr_template(view, data, child.target, rows, row_idx, sink)
+            sink = s2
+            if st_code != SSR_RENDER_OK {
+                let _ = rows.pop()
+                return (sink, st_code)
+            }
+            let (s3, ok3) = sink_write(sink, "<!--/kova-row-->")
+            sink = s3
+            if !ok3 {
+                let _ = rows.pop()
+                return (sink, SSR_RENDER_OUTPUT_REJECTED)
+            }
+            idx = idx + 1
+        }
+        let _ = rows.pop()
+        return (sink, SSR_RENDER_OK)
+    }
+
+    let mut idx: u32 = 0
+    while idx < count {
+        let _ = rows.set(row_idx, SsrRowScope {
+            has_parent: parent_top >= 0,
+            parent_idx: parent_top,
+            list: child.slot,
+            index: idx,
+            has_key: false,
+            key: "",
+        })
+        let (s1, st_code) = render_ssr_template(view, data, child.target, rows, row_idx, sink)
+        sink = s1
+        if st_code != SSR_RENDER_OK {
+            let _ = rows.pop()
+            return (sink, st_code)
+        }
+        idx = idx + 1
+    }
+    let _ = rows.pop()
+    return (sink, SSR_RENDER_OK)
+}
+
+fn render_ssr_child(
+    view: SsrCompiledView,
+    data: SsrDataSource,
+    child: HtmlChild,
+    rows: Vec[SsrRowScope],
+    row_top: i64,
+    mut sink: SsrOutSink,
+) -> (SsrOutSink, u8) {
+    if child.kind == CHILD_VIEW {
+        let Some(cimp) = view.child_imports.get(child.target as i64) else {
+            return (sink, SSR_RENDER_INVALID_DATA)
+        }
+        if data.has_render_child_fn {
+            let cf = data.render_child_fn
+            match cf(cimp, rows, row_top) {
+                Ok(ch_html) => {
+                    let (s1, ok1) = sink_write(sink, ch_html)
+                    return (s1, if ok1 { SSR_RENDER_OK } else { SSR_RENDER_OUTPUT_REJECTED })
+                },
+                Err(code) => { return (sink, code) },
+            }
+        }
+        match data.child_html.get(cimp.child_view_id) {
+            Some(ch_html) => {
+                let (s1, ok1) = sink_write(sink, ch_html)
+                return (s1, if ok1 { SSR_RENDER_OK } else { SSR_RENDER_OUTPUT_REJECTED })
+            },
+            None => { return (sink, SSR_RENDER_INVALID_DATA) },
+        }
+    }
+
+    let Some(expr) = view.expressions.get(child.expression as i64) else {
+        return (sink, SSR_RENDER_INVALID_DATA)
+    }
+    let val = match eval_html_expression(expr, view.fields, view.callbacks, data, rows, row_top) {
+        Ok(v) => v,
+        Err(code) => { return (sink, code) },
+    }
+    if child.kind == CHILD_EACH {
+        return render_ssr_each(view, data, child, (val.bits & 4294967295) as u32, rows, row_top, sink)
+    }
+    let selected = if val.bits != 0 { child.target } else { child.alternate }
+    if selected == NO_INDEX {
+        return (sink, SSR_RENDER_OK)
+    }
+    return render_ssr_template(view, data, selected, rows, row_top, sink)
+}
+
+fn render_ssr_template(
+    view: SsrCompiledView,
+    data: SsrDataSource,
+    template_idx: u32,
+    rows: Vec[SsrRowScope],
+    row_top: i64,
+    mut sink: SsrOutSink,
+) -> (SsrOutSink, u8) {
+    let Some(code) = view.templates.get(template_idx as i64) else {
+        return (sink, SSR_RENDER_INVALID_DATA)
+    }
+    let mut i: i64 = 0
+    while i < code.len() {
+        let inst = code.get(i) ?? HtmlInstruction { kind: 255, html: "", operand: 0, hole_ctx: 0, property: 0 }
+        if inst.kind == HTML_INST_STATIC {
+            let (s1, ok1) = sink_write(sink, inst.html)
+            sink = s1
+            if !ok1 { return (sink, SSR_RENDER_OUTPUT_REJECTED) }
+        } else if inst.kind == HTML_INST_CHILD {
+            let Some(child) = view.children.get(inst.operand as i64) else {
+                return (sink, SSR_RENDER_INVALID_DATA)
+            }
+            let (s1, st_code) = render_ssr_child(view, data, child, rows, row_top, sink)
+            sink = s1
+            if st_code != SSR_RENDER_OK { return (sink, st_code) }
+        } else {
+            let Some(expr) = view.expressions.get(inst.operand as i64) else {
+                return (sink, SSR_RENDER_INVALID_DATA)
+            }
+            let val = match eval_html_expression(expr, view.fields, view.callbacks, data, rows, row_top) {
+                Ok(v) => v,
+                Err(st_code) => { return (sink, st_code) },
+            }
+            let chunk = if expr.is_unescaped_scalar {
+                format_scalar_value(expr.result, val.bits)
+            } else if inst.kind == HTML_INST_CSS_VALUE {
+                render_reactive_css_inst(inst, val)
+            } else {
+                format_html_value(inst.hole_ctx, val)
+            }
+            let (s1, ok1) = sink_write(sink, chunk)
+            sink = s1
+            if !ok1 { return (sink, SSR_RENDER_OUTPUT_REJECTED) }
+        }
+        i = i + 1
+    }
+    return (sink, SSR_RENDER_OK)
+}
+
+pub fn render_ssr(view: SsrCompiledView, data: SsrDataSource) -> SsrRenderOutput {
+    let sink = SsrOutSink {
+        buf: sb_new(),
+        written: 0,
+        cap: data.output_cap,
+    }
+    let rows = Vec[SsrRowScope].new()
+    let (sink_done, status) = render_ssr_template(view, data, 0, rows, -1, sink)
+    return SsrRenderOutput {
+        status: status,
+        html: sb_finish(sink_done.buf),
+    }
+}
+
+pub fn render_ssg(view: SsrCompiledView) -> Result[Option[SsgAssets], String] {
+    if !view.is_ssg {
+        return Ok(None)
+    }
+    let entry = view.templates.get(0) ?? Vec[HtmlInstruction].new()
+    if entry.is_empty() {
+        return Ok(Some(SsgAssets { html: "", css: view.css_text, css_filename: view.css_file }))
+    }
+    if entry.len() == 1 {
+        let first = entry.get(0) ?? HtmlInstruction { kind: 255, html: "", operand: 0, hole_ctx: 0, property: 0 }
+        if first.kind == HTML_INST_STATIC {
+            return Ok(Some(SsgAssets { html: first.html, css: view.css_text, css_filename: view.css_file }))
+        }
+    }
+    let rendered = render_ssr(view, SsrDataSource.empty())
+    if rendered.status == SSR_RENDER_OK {
+        return Ok(Some(SsgAssets { html: rendered.html, css: view.css_text, css_filename: view.css_file }))
+    }
+    if rendered.status == SSR_RENDER_ARITHMETIC_ERROR {
+        return Err("SSG arithmetic error")
+    }
+    if rendered.status == SSR_RENDER_OUTPUT_REJECTED {
+        return Err("SSG output allocation failed")
+    }
+    return Err("invalid SSG expression")
+}

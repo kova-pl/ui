@@ -1,0 +1,1044 @@
+//! Comprehensive Pure-Kova test suite for KOV-1454 CLI & simulator migration:
+//! `x.tooling.{fmt,lint,evidence,package,verify,sim,dev_server}` and `cmd/kova_ui_sim/main.kova`.
+
+package tests.pure_kova.test_tooling_cli
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64}
+import std.mem.{ArenaMgr}
+import std.process.{env_get}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{
+    alloc_cstr, fs_is_file, fs_mkdir_p, fs_read_text, fs_realpath, fs_remove_all, fs_write_bytes_ptr,
+    fs_write_text, kova_pal_calloc, kova_pal_free, kova_pal_fs_write_file, kova_pal_net_close,
+    sb_byte, sb_finish, sb_i64, sb_new, sb_str,
+}
+import x.tooling.dev_server.{DevCompileResult, run_dev_with_compiler}
+import x.tooling.evidence.{
+    LabColor, Srgb8, ciede2000, decode_ppm_bytes, run_evidence, srgb_to_lab,
+}
+import x.tooling.fmt.{
+    tl_path_join, read_raw_file_bytes, reorder_props_fields, run_cmd, run_fmt, tl_str_contains,
+    tl_str_find_byte, write_stderr, write_stdout,
+}
+import x.tooling.lint.{lint_source_text, run_lint}
+import x.tooling.package.{run_package}
+import x.tooling.sim.{run_kova_ui_sim_cli, run_sim, run_tui}
+import x.tooling.verify.{read_evidence_jsonl, run_verify, verify_settings_suite}
+
+extern "c" fn creat(path: usize, mode: u32) -> i32
+extern "c" fn dup(oldfd: i32) -> i32
+extern "c" fn dup2(oldfd: i32, newfd: i32) -> i32
+extern "c" fn setenv(name: usize, value: usize, overwrite: i32) -> i32
+extern "c" fn unsetenv(name: usize) -> i32
+
+struct CapturedRun {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn t_fail(msg: String) -> void {
+    write_stderr("TEST FAILURE: " + msg + "\n")
+    assert(false)
+}
+
+fn t_assert(cond: bool, msg: String) -> void {
+    if !cond {
+        t_fail(msg)
+    }
+}
+
+fn t_assert_eq_str(actual: String, expected: String, label: String) -> void {
+    if actual != expected {
+        t_fail(label + "\n  actual:   [" + actual + "]\n  expected: [" + expected + "]")
+    }
+}
+
+fn t_assert_eq_i32(actual: i32, expected: i32, label: String) -> void {
+    if actual != expected {
+        t_fail(label + " actual=" + fmt_i64(actual as i64) + " expected=" + fmt_i64(expected as i64))
+    }
+}
+
+fn t_assert_near(actual: f64, expected: f64, eps: f64, label: String) -> void {
+    let diff = if actual >= expected { actual - expected } else { expected - actual }
+    if diff > eps {
+        t_fail(label + " diff exceeded eps")
+    }
+}
+
+fn t_write_file(path: String, content: String) -> bool {
+    return fs_write_text(path, content, false)
+}
+
+fn t_vec1(a: String) -> Vec[String] {
+    let v = Vec[String].new()
+    v.push(a)
+    return v
+}
+
+fn t_vec2(a: String, b: String) -> Vec[String] {
+    let v = Vec[String].new()
+    v.push(a)
+    v.push(b)
+    return v
+}
+
+fn t_vec3(a: String, b: String, c: String) -> Vec[String] {
+    let v = Vec[String].new()
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    return v
+}
+
+fn t_vec4(a: String, b: String, c: String, d: String) -> Vec[String] {
+    let v = Vec[String].new()
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v.push(d)
+    return v
+}
+
+fn t_make_executable(path: String, script: String) -> void {
+    let cpath = alloc_cstr(path)
+    let cbody = alloc_cstr(script)
+    let ok = unsafe { kova_pal_fs_write_file(cpath, cbody, byte_len(script) as usize, true) }
+    unsafe {
+        kova_pal_free(cbody)
+        kova_pal_free(cpath)
+    }
+    t_assert(ok, "write executable script " + path)
+}
+
+fn t_setenv(name: String, val: String) -> void {
+    let cn = alloc_cstr(name)
+    let cv = alloc_cstr(val)
+    let _ = unsafe { setenv(cn, cv, 1) }
+    unsafe {
+        kova_pal_free(cv)
+        kova_pal_free(cn)
+    }
+}
+
+fn t_unsetenv(name: String) -> void {
+    let cn = alloc_cstr(name)
+    let _ = unsafe { unsetenv(cn) }
+    unsafe { kova_pal_free(cn) }
+}
+
+fn t_capture_io(tmp_dir: String, tag: String, action: fn() -> i32) -> CapturedRun {
+    let out_path = tl_path_join(tmp_dir, tag + ".stdout")
+    let err_path = tl_path_join(tmp_dir, tag + ".stderr")
+    let _ = t_write_file(out_path, "")
+    let _ = t_write_file(err_path, "")
+
+    let cout = alloc_cstr(out_path)
+    let cerr = alloc_cstr(err_path)
+    let out_fd = unsafe { creat(cout, 420) }
+    let err_fd = unsafe { creat(cerr, 420) }
+    unsafe {
+        kova_pal_free(cerr)
+        kova_pal_free(cout)
+    }
+    t_assert(out_fd >= 0 && err_fd >= 0, "open capture files")
+
+    let saved_out = unsafe { dup(1) }
+    let saved_err = unsafe { dup(2) }
+    t_assert(saved_out >= 0 && saved_err >= 0, "dup stdio")
+
+    let _ = unsafe { dup2(out_fd, 1) }
+    let _ = unsafe { dup2(err_fd, 2) }
+    unsafe { kova_pal_net_close(out_fd) }
+    unsafe { kova_pal_net_close(err_fd) }
+
+    let code = action()
+
+    let _ = unsafe { dup2(saved_out, 1) }
+    let _ = unsafe { dup2(saved_err, 2) }
+    unsafe { kova_pal_net_close(saved_out) }
+    unsafe { kova_pal_net_close(saved_err) }
+
+    let out_txt = fs_read_text(out_path) ?? ""
+    let err_txt = fs_read_text(err_path) ?? ""
+    return CapturedRun {
+        code: code,
+        stdout: out_txt,
+        stderr: err_txt,
+    }
+}
+
+fn t_write_bytes_vec(path: String, data: Vec[u8]) -> void {
+    let n = data.len()
+    let buf = unsafe { kova_pal_calloc(if n == 0 { 1 } else { n as usize }, 1) }
+    t_assert(buf != 0, "alloc ppm buffer")
+    let mut i: i64 = 0
+    while i < n {
+        unsafe { ptr_store[u8]((buf as i64) + i, 0, data.index_get(i)) }
+        i = i + 1
+    }
+    let ok = fs_write_bytes_ptr(path, buf, n as usize, false)
+    unsafe { kova_pal_free(buf) }
+    t_assert(ok, "write raw bytes " + path)
+}
+
+fn t_push_ascii(dst: Vec[u8], s: String) -> void {
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        dst.push(byte_at(s, i) as u8)
+        i = i + 1
+    }
+}
+
+// ============================================================================
+// 1. `x.tooling.fmt` Tests
+// ============================================================================
+
+fn test_fmt_suite(tmp_dir: String) -> void {
+    let dir = tl_path_join(tmp_dir, "fmt")
+    t_assert(fs_mkdir_p(dir), "mkdir fmt")
+
+    let mock_kova = tl_path_join(dir, "mock-kova")
+    t_make_executable(mock_kova, "#!/usr/bin/env bash\nexit 0\n")
+
+    // Bucket order: 0 regular < 1 style < 2 platform < 3 on_* < 4 children
+    let unformatted =
+        "@x.ui.view\n" +
+        "fn panel(child: UiNode) -> UiNode {\n" +
+        "    return Panel(PanelProps {\n" +
+        "        children: [child],\n" +
+        "        on_calculate: |left: Pair[i64, i64], right: i64| right,\n" +
+        "        macos: macos_opts,\n" +
+        "        web: web_opts,\n" +
+        "        style: Style { padding: 8.0, flex: 1.0 },\n" +
+        "        title: \"Settings\",\n" +
+        "        id: \"main-panel\",\n" +
+        "    })\n" +
+        "}\n" +
+        "\n" +
+        "fn preserved_cases() -> UiNode {\n" +
+        "    let p1 = BoxProps {\n" +
+        "        // comment inside literal keeps literal order untouched\n" +
+        "        children: [],\n" +
+        "        label: \"x\",\n" +
+        "    }\n" +
+        "    let p2 = BoxProps {\n" +
+        "        children: [],\n" +
+        "        label: \"y\",\n" +
+        "        ..base_props\n" +
+        "    }\n" +
+        "    let plain = PlainRecord { children: 1, alpha: 2 }\n" +
+        "    return View(ViewProps { children: [], on_click: || Text(TextProps { on_click: || ping(), style: inner_style, text: \"hello\" }) })\n" +
+        "}\n"
+
+    let reordered = reorder_props_fields(unformatted)
+    t_assert(tl_str_contains(reordered, "PlainRecord { children: 1, alpha: 2 }"), "fmt leaves non-Props struct untouched")
+    t_assert(tl_str_contains(reordered, "// comment inside literal keeps literal order untouched\n        children: [],\n        label: \"x\","), "fmt preserves commented Props literal untouched")
+    t_assert(tl_str_contains(reordered, "..base_props"), "fmt preserves spread Props literal untouched")
+
+    // Verify exact monotonic order in PanelProps: title -> id -> style -> macos -> web -> on_calculate -> children
+    let idx_title = find_substr(reordered, "title: \"Settings\"")
+    let idx_id = find_substr(reordered, "id: \"main-panel\"")
+    let idx_style = find_substr(reordered, "style: Style")
+    let idx_macos = find_substr(reordered, "macos: macos_opts")
+    let idx_web = find_substr(reordered, "web: web_opts")
+    let idx_on_calc = find_substr(reordered, "on_calculate: |left: Pair[i64, i64], right: i64| right")
+    let idx_children = find_substr(reordered, "children: [child]")
+    t_assert(idx_title > 0 && idx_title < idx_id, "regular props preserve relative order")
+    t_assert(idx_id < idx_style, "regular before style")
+    t_assert(idx_style < idx_macos && idx_macos < idx_web, "style before platform bags")
+    t_assert(idx_web < idx_on_calc, "platform bags before on_* handlers")
+    t_assert(idx_on_calc < idx_children, "on_* handlers before children")
+
+    // Nested TextProps inside closure body was also reordered: text -> style -> on_click
+    let idx_inner_text = find_substr(reordered, "text: \"hello\"")
+    let idx_inner_style = find_substr(reordered, "style: inner_style")
+    let idx_inner_click = find_substr(reordered, "on_click: || ping()")
+    t_assert(idx_inner_text < idx_inner_style && idx_inner_style < idx_inner_click, "nested TextProps ordered")
+
+    // Idempotence
+    t_assert_eq_str(reorder_props_fields(reordered), reordered, "reorder_props_fields idempotent")
+
+    // CLI flags: --check (fails on unformatted), --stdout (does not mutate file), in-place + --check (passes)
+    let fpath = tl_path_join(dir, "sample.kova")
+    t_assert(t_write_file(fpath, unformatted), "write sample.kova")
+
+    let chk_fail = t_capture_io(dir, "fmt_check_fail", || -> i32 {
+        return run_fmt(mock_kova, t_vec2("--check", fpath))
+    })
+    t_assert_eq_i32(chk_fail.code, 1, "fmt --check exits 1 on unformatted file")
+    t_assert(tl_str_contains(chk_fail.stdout, "sample.kova"), "fmt --check lists unformatted file on stdout")
+
+    let stdout_run = t_capture_io(dir, "fmt_stdout", || -> i32 {
+        return run_fmt(mock_kova, t_vec2("--stdout", fpath))
+    })
+    t_assert_eq_i32(stdout_run.code, 0, "fmt --stdout exits 0")
+    t_assert_eq_str(stdout_run.stdout, reordered, "fmt --stdout output matches")
+    t_assert_eq_str(fs_read_text(fpath) ?? "", unformatted, "fmt --stdout leaves disk file unchanged")
+
+    let inplace_run = t_capture_io(dir, "fmt_inplace", || -> i32 {
+        return run_fmt(mock_kova, t_vec1(fpath))
+    })
+    t_assert_eq_i32(inplace_run.code, 0, "fmt in-place exits 0")
+    t_assert_eq_str(fs_read_text(fpath) ?? "", reordered, "fmt updated disk file")
+
+    let chk_pass = t_capture_io(dir, "fmt_check_pass", || -> i32 {
+        return run_fmt(mock_kova, t_vec2("--check", fpath))
+    })
+    t_assert_eq_i32(chk_pass.code, 0, "fmt --check exits 0 after formatting")
+}
+
+fn find_substr(haystack: String, needle: String) -> i64 {
+    let hn = byte_len(haystack)
+    let nn = byte_len(needle)
+    if nn == 0 {
+        return 0
+    }
+    let mut i: i64 = 0
+    while i + nn <= hn {
+        let mut ok = true
+        let mut j: i64 = 0
+        while j < nn {
+            if byte_at(haystack, i + j) != byte_at(needle, j) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// ============================================================================
+// 2. `x.tooling.lint` Tests (`W1220`..`W1229` + `E_UI_SENSITIVE_EXPOSED`)
+// ============================================================================
+
+fn has_lint_code(src: String, no_tells: bool, code: String) -> bool {
+    let findings = lint_source_text("", "fixture.kova", "", src, no_tells)
+    let mut i: i64 = 0
+    while i < findings.len() {
+        if findings.index_get(i).code == code {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn test_lint_suite(tmp_dir: String) -> void {
+    let dir = tl_path_join(tmp_dir, "lint")
+    t_assert(fs_mkdir_p(dir), "mkdir lint")
+
+    // W1220: nesting depth > 6
+    let src_w1220 =
+        "@view\nfn deep() -> UiNode {\n" +
+        "    return View(ViewProps { children: [Column(ColumnProps { children: [Row(RowProps { children: [\n" +
+        "        Container(ContainerProps { children: [Scroll(ScrollProps { children: [Overlay(OverlayProps { children: [\n" +
+        "            Text(TextProps { text: \"too deep\" })\n" +
+        "        ]})]})]})\n" +
+        "    ]})]})]})\n}\n"
+    t_assert(has_lint_code(src_w1220, false, "W1220"), "detects W1220 nesting depth")
+
+    // W1221: inline complex compute (.sort / loop in view)
+    let src_w1221 =
+        "@view\nfn computed(items: Vec[i64]) -> UiNode {\n" +
+        "    return Text(TextProps { text: match items.len() { 0 => \"empty\", _ => \"many\" } })\n}\n"
+    t_assert(has_lint_code(src_w1221, false, "W1221"), "detects W1221 inline compute")
+
+    // W1222: non-void event handler
+    let src_w1222 =
+        "@view\nfn bad_handler() -> UiNode {\n" +
+        "    return Button(ButtonProps { label: \"Save\", on_click: || -> i64 { return 42 } })\n}\n"
+    t_assert(has_lint_code(src_w1222, false, "W1222"), "detects W1222 non-void event handler")
+
+    // W1223: missing list key vs keyed list
+    let src_w1223 =
+        "@view\nfn unkeyed(rows: Vec[Row]) -> UiNode {\n" +
+        "    return Each(EachProps[Row] { items: rows, render: |r| Text(TextProps { text: r.name }) })\n}\n"
+    t_assert(has_lint_code(src_w1223, false, "W1223"), "detects W1223 missing list key")
+    let src_keyed =
+        "@view\nfn keyed(rows: Vec[Row]) -> UiNode {\n" +
+        "    return Each(EachProps[Row] { items: rows, key: |r| r.id, render: |r| Text(TextProps { text: r.name }) })\n}\n"
+    t_assert(!has_lint_code(src_keyed, false, "W1223"), "keyed Each produces no W1223")
+
+    // W1224: suspending view
+    let src_w1224 =
+        "@view\nfn slow() -> UiNode {\n" +
+        "    sleep(10)\n" +
+        "    return Text(TextProps { text: \"done\" })\n}\n"
+    t_assert(has_lint_code(src_w1224, false, "W1224"), "detects W1224 suspending call")
+
+    // W1225: unnamed agent control
+    let src_w1225 =
+        "@view\nfn unnamed() -> UiNode {\n" +
+        "    return Button(ButtonProps { on_click: || submit() })\n}\n"
+    t_assert(has_lint_code(src_w1225, false, "W1225"), "detects W1225 unnamed agent control")
+
+    // W1226: ambiguous duplicate static agent label in same section
+    let src_w1226 =
+        "@view\nfn dup_buttons() -> UiNode {\n" +
+        "    return Row(RowProps { children: [\n" +
+        "        Button(ButtonProps { label: \"Delete\", on_click: || del_a() }),\n" +
+        "        Button(ButtonProps { label: \"Delete\", on_click: || del_b() }),\n" +
+        "    ]})\n}\n"
+    t_assert(has_lint_code(src_w1226, false, "W1226"), "detects W1226 ambiguous agent label")
+
+    // W1227: invalid AgentSpec
+    let src_w1227 =
+        "@view\nfn bad_spec() -> UiNode {\n" +
+        "    return Button(ButtonProps { label: \"Run\", agent: AgentSpec { label: \"\", actions: [\"teleport\"] }, on_click: || go() })\n}\n"
+    t_assert(has_lint_code(src_w1227, false, "W1227"), "detects W1227 invalid AgentSpec")
+
+    // W1228: touch target < 44x44pt
+    let src_w1228 =
+        "@view\nfn tiny_btn() -> UiNode {\n" +
+        "    return Button(ButtonProps {\n" +
+        "        label: \"Close\",\n" +
+        "        style: Style { width: 28.0, height: 28.0 },\n" +
+        "        on_click: || close_it(),\n" +
+        "    })\n}\n"
+    t_assert(has_lint_code(src_w1228, false, "W1228"), "detects W1228 undersized touch target")
+
+    // W1229: hardcoded chrome gated behind --no-tells
+    let src_w1229 =
+        "@view\nfn raw_chrome() -> UiNode {\n" +
+        "    return View(ViewProps { on_click: || act() })\n}\n"
+    t_assert(!has_lint_code(src_w1229, false, "W1229"), "W1229 off by default")
+    t_assert(has_lint_code(src_w1229, true, "W1229"), "W1229 active with --no-tells")
+
+    // E_UI_SENSITIVE_EXPOSED: PasswordInput with explicit AgentPolicy.Allow -> non-waivable error (exit 1)
+    let sensitive_file = tl_path_join(dir, "sensitive.kova")
+    let src_sensitive =
+        "@view\nfn login() -> UiNode {\n" +
+        "    return PasswordInput(PasswordInputProps {\n" +
+        "        label: \"Master password\",\n" +
+        "        agent: AgentPolicy.Allow,\n" +
+        "    })\n}\n"
+    t_assert(t_write_file(sensitive_file, src_sensitive), "write sensitive.kova")
+
+    // Mock compiler that serves clean JSON for `lint` and semantic `may_suspend` for `sema.kova`
+    let sema_file = tl_path_join(dir, "sema.kova")
+    t_assert(
+        t_write_file(
+            sema_file,
+            "@view\nfn panel() -> UiNode {\n    let u = fetch_user(7)\n    return Text(TextProps { text: u })\n}\n",
+        ),
+        "write sema.kova",
+    )
+    let sema_canon = fs_realpath(sema_file)
+    let sens_canon = fs_realpath(sensitive_file)
+
+    let mock_kova = tl_path_join(dir, "mock-kova-lint")
+    let mock_script =
+        "#!/usr/bin/env bash\n" +
+        "cmd=\"$1\"\n" +
+        "shift\n" +
+        "if [ \"$cmd\" = \"lint\" ]; then\n" +
+        "  last=\"${@: -1}\"\n" +
+        "  if [ \"$last\" = \"" + sema_file + "\" ] || [ \"$last\" = \"" + sema_canon + "\" ]; then\n" +
+        "    printf '{\"targets\":[{\"path\":\"%s\"}],\"errors\":[],\"clean\":false,\"warnings\":[{\"code\":\"W1000\",\"rule\":\"core-rule\",\"severity\":\"warning\",\"message\":\"core warning\",\"file\":\"%s\",\"line\":1,\"col\":1,\"end_line\":1,\"end_col\":5,\"offset\":0,\"length\":4}]}\\n' \"" + sema_canon + "\" \"" + sema_canon + "\"\n" +
+        "  else\n" +
+        "    printf '{\"targets\":[{\"path\":\"%s\"}],\"errors\":[],\"clean\":true,\"warnings\":[]}\\n' \"" + sens_canon + "\"\n" +
+        "  fi\n" +
+        "  exit 0\n" +
+        "fi\n" +
+        "if [ \"$cmd\" = \"check\" ]; then\n" +
+        "  for a in \"$@\"; do\n" +
+        "    case \"$a\" in\n" +
+        "      --emit-analysis=*)\n" +
+        "        out=\"${a#--emit-analysis=}\"\n" +
+        "        printf '{\"schema\":\"kova.analysis.v1\",\"functions\":[{\"name\":\"fetch_user\",\"qualified_name\":\"app.fetch_user\",\"effects\":{\"may_suspend\":true}}]}\\n' > \"$out\"\n" +
+        "        exit 0\n" +
+        "        ;;\n" +
+        "    esac\n" +
+        "  done\n" +
+        "fi\n" +
+        "exit 0\n"
+    t_make_executable(mock_kova, mock_script)
+
+    // Non-waivable E_UI_SENSITIVE_EXPOSED exits 1 even without --deny-warnings!
+    let sens_res = t_capture_io(dir, "lint_sensitive", || -> i32 {
+        return run_lint(mock_kova, t_vec2("--format=json", sensitive_file))
+    })
+    t_assert_eq_i32(sens_res.code, 1, "E_UI_SENSITIVE_EXPOSED forces exit 1")
+    t_assert(tl_str_contains(sens_res.stdout, "E_UI_SENSITIVE_EXPOSED"), "JSON contains E_UI_SENSITIVE_EXPOSED")
+
+    // Semantic may_suspend + core W1000 merged & --deny-warnings exits 1
+    let sema_res = t_capture_io(dir, "lint_sema", || -> i32 {
+        return run_lint(mock_kova, t_vec3("--format=json", "--deny-warnings", sema_file))
+    })
+    t_assert_eq_i32(sema_res.code, 1, "lint --deny-warnings exits 1 when warnings exist")
+    t_assert(tl_str_contains(sema_res.stdout, "\"W1000\"") && tl_str_contains(sema_res.stdout, "\"W1224\""), "lint merges core W1000 and semantic W1224")
+    t_assert(tl_str_contains(sema_res.stdout, "\"warning_count\":2"), "lint warning_count == 2")
+}
+
+// ============================================================================
+// 3. `x.tooling.evidence` Tests (PPM P6 + sRGB->Lab + CIEDE2000 ΔE00)
+// ============================================================================
+
+fn test_evidence_suite(tmp_dir: String) -> void {
+    let dir = tl_path_join(tmp_dir, "evidence")
+    t_assert(fs_mkdir_p(dir), "mkdir evidence")
+
+    // Sharma, Wu & Dalal (2005) reference CIEDE2000 test pairs
+    t_assert_near(
+        ciede2000(
+            LabColor { l: 50.0, a: 2.6772, b: -79.7751 },
+            LabColor { l: 50.0, a: 0.0, b: -82.7485 },
+        ),
+        2.0425,
+        0.00015,
+        "Sharma CIEDE2000 pair 1",
+    )
+    t_assert_near(
+        ciede2000(
+            LabColor { l: 50.0, a: 3.1571, b: -77.2803 },
+            LabColor { l: 50.0, a: 0.0, b: -82.7485 },
+        ),
+        2.8615,
+        0.00015,
+        "Sharma CIEDE2000 pair 2",
+    )
+    t_assert_near(
+        ciede2000(
+            LabColor { l: 50.0, a: 2.8361, b: -74.0200 },
+            LabColor { l: 50.0, a: 0.0, b: -82.7485 },
+        ),
+        3.4412,
+        0.00015,
+        "Sharma CIEDE2000 pair 3",
+    )
+    t_assert_near(
+        ciede2000(
+            LabColor { l: 60.2574, a: -34.0099, b: 36.2677 },
+            LabColor { l: 60.4626, a: -34.1751, b: 39.4387 },
+        ),
+        1.2644,
+        0.00015,
+        "Sharma CIEDE2000 pair 25",
+    )
+
+    let white_lab = srgb_to_lab(Srgb8 { r: 255, g: 255, b: 255 })
+    t_assert_near(white_lab.l, 100.0, 0.01, "D65 white L* == 100")
+    t_assert_near(white_lab.a, 0.0, 0.02, "D65 white a* == 0")
+    t_assert_near(white_lab.b, 0.0, 0.02, "D65 white b* == 0")
+
+    let black_lab = srgb_to_lab(Srgb8 { r: 0, g: 0, b: 0 })
+    t_assert_near(black_lab.l, 0.0, 0.001, "black L* == 0")
+
+    // Write 8-bit 2x2 P6 PPM images with comment lines
+    let ppm_a = tl_path_join(dir, "web.ppm")
+    let bytes_a = Vec[u8].new()
+    t_push_ascii(bytes_a, "P6\n# web reference\n2 2\n255\n")
+    let mut p: i64 = 0
+    while p < 4 {
+        bytes_a.push(120)
+        bytes_a.push(140)
+        bytes_a.push(200)
+        p = p + 1
+    }
+    t_write_bytes_vec(ppm_a, bytes_a)
+
+    let ppm_b = tl_path_join(dir, "macos.ppm")
+    let bytes_b = Vec[u8].new()
+    t_push_ascii(bytes_b, "P6\n2 2 255\n")
+    p = 0
+    while p < 4 {
+        bytes_b.push(121)
+        bytes_b.push(140)
+        bytes_b.push(200)
+        p = p + 1
+    }
+    t_write_bytes_vec(ppm_b, bytes_b)
+
+    let ppm_far = tl_path_join(dir, "high_diff.ppm")
+    let bytes_far = Vec[u8].new()
+    t_push_ascii(bytes_far, "P6\n2 2 255\n")
+    p = 0
+    while p < 4 {
+        bytes_far.push(250)
+        bytes_far.push(10)
+        bytes_far.push(10)
+        p = p + 1
+    }
+    t_write_bytes_vec(ppm_far, bytes_far)
+
+    // 16-bit P6 with out-of-range sample (> maxval 1000) must reject cleanly
+    let ppm_bad16 = tl_path_join(dir, "bad16.ppm")
+    let bytes_bad16 = Vec[u8].new()
+    t_push_ascii(bytes_bad16, "P6\n1 1 1000\n")
+    bytes_bad16.push(3)
+    bytes_bad16.push(233) // 3*256 + 233 = 1001 > 1000
+    bytes_bad16.push(0)
+    bytes_bad16.push(0)
+    bytes_bad16.push(0)
+    bytes_bad16.push(0)
+    t_write_bytes_vec(ppm_bad16, bytes_bad16)
+    let Some(raw_bad16) = read_raw_file_bytes(ppm_bad16) else {
+        t_fail("read bad16.ppm")
+        return
+    }
+    t_assert(decode_ppm_bytes("bad16", ppm_bad16, raw_bad16).is_err(), "16-bit sample > maxval rejected")
+
+    // CLI pass within budget
+    let ev_pass = t_capture_io(dir, "ev_pass", || -> i32 {
+        let a = Vec[String].new()
+        a.push("--reference=web=" + ppm_a)
+        a.push("--candidate=macos=" + ppm_b)
+        a.push("--threshold=2.0")
+        a.push("--format=json")
+        return run_evidence(a)
+    })
+    t_assert_eq_i32(ev_pass.code, 0, "run_evidence within budget exits 0")
+    t_assert(tl_str_contains(ev_pass.stdout, "\"matrix\":[["), "evidence matrix field")
+    t_assert(tl_str_contains(ev_pass.stdout, "\"pass\":true"), "evidence pass true")
+
+    // CLI fail over budget
+    let ev_fail = t_capture_io(dir, "ev_fail", || -> i32 {
+        let a = Vec[String].new()
+        a.push("--reference=web=" + ppm_a)
+        a.push("--candidate=far=" + ppm_far)
+        a.push("--threshold=2.0")
+        a.push("--format=json")
+        return run_evidence(a)
+    })
+    t_assert_eq_i32(ev_fail.code, 1, "run_evidence over budget exits 1")
+    t_assert(tl_str_contains(ev_fail.stdout, "\"pass\":false"), "evidence pass false")
+
+    // CLI usage error (single artifact) -> exit 2
+    let ev_bad = t_capture_io(dir, "ev_bad", || -> i32 {
+        return run_evidence(t_vec1("web=" + ppm_a))
+    })
+    t_assert_eq_i32(ev_bad.code, 2, "run_evidence <2 artifacts exits 2")
+}
+
+// ============================================================================
+// 4. `x.tooling.package` Tests
+// ============================================================================
+
+fn test_package_suite(tmp_dir: String) -> void {
+    let dir = tl_path_join(tmp_dir, "pkg")
+    let app_dir = tl_path_join(dir, "app")
+    t_assert(fs_mkdir_p(app_dir), "mkdir pkg/app")
+    let src = tl_path_join(app_dir, "main.kova")
+    t_assert(t_write_file(src, "@x.ui.view\nfn main_view() -> UiNode { return Text(TextProps { text: \"hi\" }) }\n"), "write app/main.kova")
+    let self_exe = if fs_is_file(env_get("KOVA_UI_BIN") ?? "") { env_get("KOVA_UI_BIN") ?? "" } else if fs_is_file("build/kova-ui") { "build/kova-ui" } else { "build/main_smoke/kova-ui" }
+
+    let out_all = tl_path_join(dir, "dist-all")
+    let dry_all = t_capture_io(dir, "pkg_dry_all", || -> i32 {
+        let a = Vec[String].new()
+        a.push("--input")
+        a.push(src)
+        a.push("--target")
+        a.push("all")
+        a.push("--out")
+        a.push(out_all)
+        a.push("--dry-run")
+        a.push("--json")
+        return run_package(a, self_exe)
+    })
+    t_assert_eq_i32(dry_all.code, 0, "package --target all --dry-run exits 0")
+    t_assert(tl_str_contains(dry_all.stdout, "\"target\":\"android\"") && tl_str_contains(dry_all.stdout, "\"target\":\"ios\""), "android & ios planned")
+    t_assert(tl_str_contains(dry_all.stdout, "\"target\":\"macos\"") && tl_str_contains(dry_all.stdout, "\"target\":\"linux\""), "macos & linux planned")
+    t_assert(tl_str_contains(dry_all.stdout, "\"target\":\"windows\"") && tl_str_contains(dry_all.stdout, "\"target\":\"web\""), "windows & web planned")
+
+    let overlap_out = tl_path_join(app_dir, "nested-dist")
+    let overlap_res = t_capture_io(dir, "pkg_overlap", || -> i32 {
+        let a = Vec[String].new()
+        a.push("--input")
+        a.push(app_dir)
+        a.push("--target")
+        a.push("web")
+        a.push("--out")
+        a.push(overlap_out)
+        return run_package(a, self_exe)
+    })
+    t_assert_eq_i32(overlap_res.code, 1, "overlapping --out inside input directory exits 1")
+}
+
+// ============================================================================
+// 5. `x.tooling.verify` Tests (Settings Conformance + Host Evidence JSONL)
+// ============================================================================
+
+fn build_all_passing_case_results_json(fixtures_dir: String, peak_mount_ops: i64) -> String {
+    let suite = verify_settings_suite(fixtures_dir) catch err {
+        t_fail("verify_settings_suite failed: " + err)
+        return ""
+    }
+    t_assert(suite.cases.len() == 7 && byte_len(suite.input_digest) == 64, "settings suite 7 cases pass")
+    let b = sb_new()
+    sb_str(b, "{\"schema\":\"kova.ui.case_results.v1\",\"host\":\"sim\",\"input_digest\":\"")
+    sb_str(b, suite.input_digest)
+    sb_str(b, "\",\"view_digest\":\"")
+    sb_str(b, suite.view_digest)
+    sb_str(b, "\",\"policy_digest\":\"")
+    sb_str(b, suite.policy_digest)
+    sb_str(b, "\",\"cases\":[")
+    let mut i: i64 = 0
+    while i < suite.cases.len() {
+        if i > 0 {
+            sb_byte(b, 44)
+        }
+        let c = suite.cases.index_get(i)
+        sb_str(b, "{\"case_id\":\"")
+        sb_str(b, c.id)
+        sb_str(b, "\",\"status\":\"pass\",\"approval\":\"")
+        sb_str(b, c.expected_approval)
+        sb_str(b, "\",\"trace\":{\"mount_ops\":")
+        sb_i64(b, peak_mount_ops)
+        sb_str(b, ",\"relayout_nodes\":0}}")
+        i = i + 1
+    }
+    sb_str(b, "]}\n")
+    return sb_finish(b)
+}
+
+fn test_verify_suite(tmp_dir: String) -> void {
+    let dir = tl_path_join(tmp_dir, "verify")
+    t_assert(fs_mkdir_p(dir), "mkdir verify")
+    let fixtures = env_get("KOVA_UI_FIXTURES") ?? "conformance/fixtures"
+
+    // 1. Direct Settings suite verification
+    let base_res = t_capture_io(dir, "verify_base", || -> i32 {
+        return run_verify(t_vec3("--fixtures", fixtures, "--format=json"), "")
+    })
+    t_assert_eq_i32(base_res.code, 0, "verify settings suite exits 0")
+    t_assert(tl_str_contains(base_res.stdout, "\"ok\":true"), "verify JSON ok:true")
+
+    // 2. Record `sim` host evidence from case-results JSON + host binary
+    let host_bin = tl_path_join(dir, "mock-sim-host")
+    t_make_executable(host_bin, "#!/usr/bin/env bash\nexit 0\n")
+    let case_results_path = tl_path_join(dir, "sim_results.json")
+    t_assert(t_write_file(case_results_path, build_all_passing_case_results_json(fixtures, 1)), "write sim_results.json")
+    let evidence_path = tl_path_join(dir, "evidence.jsonl")
+
+    let rec_res = t_capture_io(dir, "verify_record", || -> i32 {
+        let a = Vec[String].new()
+        a.push("--fixtures")
+        a.push(fixtures)
+        a.push("--record-host")
+        a.push("sim")
+        a.push("--host-binary")
+        a.push("sim=" + host_bin)
+        a.push("--case-results")
+        a.push("sim=" + case_results_path)
+        a.push("--evidence")
+        a.push(evidence_path)
+        a.push("--format=json")
+        return run_verify(a, host_bin)
+    })
+    if rec_res.code != 0 { write_stderr("VERIFY_REC_OUT=" + rec_res.stdout + "\nERR=" + rec_res.stderr + "\n") }
+    t_assert_eq_i32(rec_res.code, 0, "verify --record-host sim exits 0")
+    let ev_txt = fs_read_text(evidence_path) ?? ""
+    let records = read_evidence_jsonl(ev_txt) catch err {
+        t_fail("read_evidence_jsonl: " + err)
+        return
+    }
+    t_assert(records.len() == 7, "10 evidence records persisted")
+
+    // 3. `--require-hosts sim` passes; `--require-hosts sim,web` fails (missing web)
+    let req_sim = t_capture_io(dir, "verify_req_sim", || -> i32 {
+        let a = Vec[String].new()
+        a.push("--fixtures")
+        a.push(fixtures)
+        a.push("--evidence")
+        a.push(evidence_path)
+        a.push("--host-binary")
+        a.push("sim=" + host_bin)
+        a.push("--require-hosts")
+        a.push("sim")
+        return run_verify(a, host_bin)
+    })
+    t_assert_eq_i32(req_sim.code, 0, "verify --require-hosts sim exits 0")
+
+    let req_web = t_capture_io(dir, "verify_req_web", || -> i32 {
+        let a = Vec[String].new()
+        a.push("--fixtures")
+        a.push(fixtures)
+        a.push("--evidence")
+        a.push(evidence_path)
+        a.push("--require-hosts")
+        a.push("sim,web")
+        return run_verify(a, host_bin)
+    })
+    t_assert_eq_i32(req_web.code, 1, "verify --require-hosts sim,web fails when web missing")
+
+    // 4. Mount budget overflow (2000 > 1200) rejected with exit 1
+    let over_cases_path = tl_path_join(dir, "over_budget.json")
+    t_assert(t_write_file(over_cases_path, build_all_passing_case_results_json(fixtures, 2000)), "write over_budget.json")
+    let over_res = t_capture_io(dir, "verify_over_budget", || -> i32 {
+        let a = Vec[String].new()
+        a.push("--fixtures")
+        a.push(fixtures)
+        a.push("--record-host")
+        a.push("sim")
+        a.push("--host-binary")
+        a.push("sim=" + host_bin)
+        a.push("--evidence")
+        a.push(tl_path_join(dir, "over_ev.jsonl"))
+        a.push("--case-results")
+        a.push("sim=" + over_cases_path)
+        return run_verify(a, host_bin)
+    })
+    t_assert_eq_i32(over_res.code, 1, "verify rejects peak_mount_ops > 1200")
+
+    // 5. Invalid host name -> exit 2
+    let bad_host = t_capture_io(dir, "verify_bad_host", || -> i32 {
+        return run_verify(t_vec4("--fixtures", fixtures, "--record-host", "atari"), host_bin)
+    })
+    t_assert_eq_i32(bad_host.code, 2, "invalid --record-host exits 2")
+}
+
+// ============================================================================
+// 6. `x.tooling.sim`, `cmd/kova_ui_sim`, & `x.tooling.dev_server` Tests
+// ============================================================================
+
+fn test_sim_and_dev_suite(tmp_dir: String) -> void {
+    let dir = tl_path_join(tmp_dir, "sim_dev")
+    t_assert(fs_mkdir_p(dir), "mkdir sim_dev")
+
+    // 1. Multi-unit ViewHIR JSONL with ChildViewImport + standalone `build/sa2/kova_ui_sim`
+    let child_json =
+        "{\"schema\":\"kova.view_hir.v1\",\"view_id\":101,\"module\":\"sample\",\"fn_name\":\"child\",\"target_abi_id\":65544," +
+        "\"templates\":[{\"template_id\":0,\"nodes\":[{\"structural_slot_id\":1,\"primitive\":3,\"style_idx\":-1," +
+        "\"props\":[{\"property_id\":9,\"dirty_tier\":1,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Hello👨‍👩‍👧‍👦\"}}]," +
+        "\"event_bindings\":[],\"children\":[]}]}]," +
+        "\"style_constants\":[],\"field_imports\":[],\"callback_imports\":[],\"child_imports\":[]," +
+        "\"agent_descriptors\":[{\"template_id\":0,\"structural_slot_id\":1,\"component_kind\":\"input\",\"label\":\"Greeting\"," +
+        "\"section_chain\":[\"General\"],\"row_text_slot\":null,\"value_domain\":{\"kind\":\"Text\",\"items\":[]}," +
+        "\"policy_kind\":\"Allow\",\"confirmation_prompt\":\"\",\"agent_flags\":0," +
+        "\"actions\":[{\"name\":\"set_value\",\"args\":[8],\"target_id\":0}]}]}"
+
+    let root_json =
+        "{\"schema\":\"kova.view_hir.v1\",\"view_id\":200,\"module\":\"sample\",\"fn_name\":\"root\",\"target_abi_id\":65544," +
+        "\"templates\":[{\"template_id\":0,\"nodes\":[" +
+        "{\"structural_slot_id\":1,\"primitive\":0,\"style_idx\":-1,\"props\":[],\"event_bindings\":[]," +
+        "\"children\":[{\"kind\":0,\"index\":1},{\"kind\":3,\"index\":0}]}," +
+        "{\"structural_slot_id\":2,\"primitive\":1,\"style_idx\":-1," +
+        "\"props\":[{\"property_id\":9,\"dirty_tier\":1,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Header\"}}]," +
+        "\"event_bindings\":[],\"children\":[]}" +
+        "]}]," +
+        "\"style_constants\":[],\"field_imports\":[],\"callback_imports\":[]," +
+        "\"child_imports\":[{\"child_view_id\":101,\"module\":\"sample\",\"fn_name\":\"child\"}]," +
+        "\"agent_descriptors\":[]}"
+
+    let hir_jsonl_path = tl_path_join(dir, "views.jsonl")
+    t_assert(t_write_file(hir_jsonl_path, child_json + "\n" + root_json + "\n"), "write views.jsonl")
+    let single_hir_path = tl_path_join(dir, "child.view_hir.json")
+    t_assert(t_write_file(single_hir_path, child_json), "write child.view_hir.json")
+
+    let trace_res = t_capture_io(dir, "sim_trace_jsonl", || -> i32 {
+        return run_sim(t_vec2("--trace", hir_jsonl_path))
+    })
+    t_assert_eq_i32(trace_res.code, 0, "run_sim --trace JSONL exits 0")
+    t_assert(tl_str_contains(trace_res.stdout, "\"Header\"") && tl_str_contains(trace_res.stdout, "\"Hello👨‍👩‍👧‍👦\""), "trace mounted root + child view")
+    t_assert(tl_str_contains(trace_res.stdout, "\"relayout_nodes\":3"), "SimTraceState recursive node counter == 3")
+
+    // Standalone `run_kova_ui_sim_cli` AND compiled `build/sa2/kova_ui_sim` binary
+    let sim_cli_res = t_capture_io(dir, "kova_ui_sim_inproc", || -> i32 {
+        return run_kova_ui_sim_cli(t_vec2("--trace", single_hir_path))
+    })
+    t_assert_eq_i32(sim_cli_res.code, 0, "run_kova_ui_sim_cli exits 0")
+    t_assert(tl_str_contains(sim_cli_res.stdout, "\"frame_budget_ms\":8.33"), "kova_ui_sim frame_budget_ms 8.33")
+
+    let compiled_sim = env_get("KOVA_UI_SIM_BIN") ?? "build/kova_ui_sim"
+    if fs_is_file(compiled_sim) {
+        let proc_res = run_cmd(compiled_sim, t_vec2("--trace", single_hir_path), "")
+        t_assert_eq_i32(proc_res.code, 0, "compiled kova_ui_sim binary exits 0")
+        t_assert(tl_str_contains(proc_res.stdout, "\"SetName\"") && tl_str_contains(proc_res.stdout, "\"Greeting\""), "compiled kova_ui_sim emits SetName")
+    }
+
+    // 2. Workbench 120k-row frame-budget traces (`data-table` and `diff-view`)
+    let wb_table = t_capture_io(dir, "wb_table", || -> i32 {
+        return run_sim(t_vec3("--trace", "--workbench", "data-table"))
+    })
+    t_assert_eq_i32(wb_table.code, 0, "workbench data-table trace exits 0")
+    t_assert(tl_str_contains(wb_table.stdout, "\"workbench\":\"data-table\"") && tl_str_contains(wb_table.stdout, "\"source_rows\":120000"), "workbench data-table 120k rows")
+
+    let wb_diff = t_capture_io(dir, "wb_diff", || -> i32 {
+        return run_sim(t_vec3("--trace", "--workbench", "diff-view"))
+    })
+    t_assert_eq_i32(wb_diff.code, 0, "workbench diff-view trace exits 0")
+    t_assert(tl_str_contains(wb_diff.stdout, "\"workbench\":\"diff-view\"") && tl_str_contains(wb_diff.stdout, "\"source_rows\":120000"), "workbench diff-view 120k rows")
+
+    // 3. Headless TUI (`--target=tui --headless --size=32x6 --events=...`) with ZWJ grapheme backspace!
+    let events_path = tl_path_join(dir, "tui_events.bin")
+    // Backspace ('\x7f') deletes the entire 25-byte `👨‍👩‍👧‍👦` ZWJ grapheme cluster, then types `!` -> `Hello!`
+    let ev_bs = Vec[u8].new()
+    ev_bs.push(9)
+    ev_bs.push(127)
+    ev_bs.push(33)
+    t_write_bytes_vec(events_path, ev_bs)
+    let tui_res = t_capture_io(dir, "tui_headless", || -> i32 {
+        let a = Vec[String].new()
+        a.push("--target=tui")
+        a.push(single_hir_path)
+        a.push("--headless")
+        a.push("--size=32x6")
+        a.push("--events=" + events_path)
+        return run_tui(a)
+    })
+    t_assert_eq_i32(tui_res.code, 0, "run_tui headless exits 0")
+    t_assert(tl_str_contains(tui_res.stdout, "Hello!"), "TUI backspace deleted entire ZWJ emoji grapheme cluster leaving Hello!")
+
+    // 4. Full `--agent` + `--sidecar` session (Allow, Secret, Confirm, Deny, Hidden, History, UndoAgent, Clock)
+    let agent_view =
+        "{\"schema\":\"kova.view_hir.v1\",\"view_id\":77,\"module\":\"settings\",\"fn_name\":\"page\",\"target_abi_id\":65544," +
+        "\"templates\":[{\"template_id\":0,\"nodes\":[" +
+        "{\"structural_slot_id\":1,\"primitive\":3,\"style_idx\":-1,\"props\":[],\"event_bindings\":[],\"children\":[]}," +
+        "{\"structural_slot_id\":2,\"primitive\":3,\"style_idx\":-1,\"props\":[],\"event_bindings\":[],\"children\":[]}," +
+        "{\"structural_slot_id\":3,\"primitive\":2,\"style_idx\":-1,\"props\":[],\"event_bindings\":[],\"children\":[]}," +
+        "{\"structural_slot_id\":4,\"primitive\":2,\"style_idx\":-1,\"props\":[],\"event_bindings\":[],\"children\":[]}," +
+        "{\"structural_slot_id\":5,\"primitive\":1,\"style_idx\":-1,\"props\":[],\"event_bindings\":[],\"children\":[]}" +
+        "]}],\"style_constants\":[],\"field_imports\":[],\"callback_imports\":[],\"child_imports\":[],\"agent_descriptors\":[]}"
+    let agent_view_path = tl_path_join(dir, "agent.view_hir.json")
+    t_assert(t_write_file(agent_view_path, agent_view), "write agent.view_hir.json")
+
+    let vdigest = sha256_hex(agent_view)
+    let sidecar =
+        "{\"schema\":\"kova.ui.agent.v1\",\"view_digest\":\"" + vdigest + "\",\"nodes\":[" +
+        "{\"template_id\":0,\"structural_slot_id\":1,\"component_kind\":\"input\",\"label\":\"Project name\"," +
+        "\"section_chain\":[\"General\"],\"row_text_slot\":null,\"value_domain\":{\"kind\":\"Text\",\"items\":[]}," +
+        "\"policy_kind\":\"Allow\",\"confirmation_prompt\":\"\",\"agent_flags\":0," +
+        "\"actions\":[{\"name\":\"set_value\",\"args\":[8],\"target_id\":1}]}," +
+        "{\"template_id\":0,\"structural_slot_id\":2,\"component_kind\":\"input\",\"label\":\"API token\"," +
+        "\"section_chain\":[\"General\"],\"row_text_slot\":null,\"value_domain\":{\"kind\":\"Text\",\"items\":[]}," +
+        "\"policy_kind\":\"Secret\",\"confirmation_prompt\":\"\",\"agent_flags\":1," +
+        "\"actions\":[{\"name\":\"set_value\",\"args\":[8],\"target_id\":2}]}," +
+        "{\"template_id\":0,\"structural_slot_id\":3,\"component_kind\":\"button\",\"label\":\"Delete member\"," +
+        "\"section_chain\":[\"Members\"],\"row_text_slot\":null,\"value_domain\":{\"kind\":\"None\",\"items\":[]}," +
+        "\"policy_kind\":\"Confirm\",\"confirmation_prompt\":\"Delete this member?\",\"agent_flags\":0," +
+        "\"actions\":[{\"name\":\"press\",\"args\":[],\"target_id\":3}]}," +
+        "{\"template_id\":0,\"structural_slot_id\":4,\"component_kind\":\"button\",\"label\":\"Reset project\"," +
+        "\"section_chain\":[\"Danger\"],\"row_text_slot\":null,\"value_domain\":{\"kind\":\"None\",\"items\":[]}," +
+        "\"policy_kind\":\"Deny\",\"confirmation_prompt\":\"\",\"agent_flags\":0," +
+        "\"actions\":[{\"name\":\"press\",\"args\":[],\"target_id\":4}]}," +
+        "{\"template_id\":0,\"structural_slot_id\":5,\"component_kind\":\"text\",\"label\":\"Internal recovery\"," +
+        "\"section_chain\":[\"Danger\"],\"row_text_slot\":null,\"value_domain\":{\"kind\":\"Text\",\"items\":[]}," +
+        "\"policy_kind\":\"Hidden\",\"confirmation_prompt\":\"\",\"agent_flags\":0,\"actions\":[]}" +
+        "]}"
+    let sidecar_path = tl_path_join(dir, "agent.sidecar.json")
+    t_assert(t_write_file(sidecar_path, sidecar), "write agent.sidecar.json")
+
+    let ag_res = t_capture_io(dir, "sim_agent_full", || -> i32 {
+        let a = Vec[String].new()
+        a.push("--agent")
+        a.push(agent_view_path)
+        a.push("--sidecar")
+        a.push(sidecar_path)
+        a.push("--advance")
+        a.push("100")
+        a.push("--settle")
+        a.push("25")
+        a.push("--snapshot")
+        a.push("--query")
+        a.push("{\"text\":\"Project name\"}")
+        a.push("--act")
+        a.push("{\"steps\":[{\"ref\":\"c1\",\"action\":\"set_value\",\"args\":[\"Kova Pure\"]}]}")
+        a.push("--act")
+        a.push("{\"steps\":[{\"ref\":\"c2\",\"action\":\"set_value\",\"args\":[\"super-secret-token\"]}]}")
+        a.push("--act")
+        a.push("{\"steps\":[{\"ref\":\"c3\",\"action\":\"press\",\"args\":[]}]}")
+        a.push("--act")
+        a.push("{\"steps\":[{\"ref\":\"c3\",\"action\":\"press\",\"args\":[],\"confirmed\":true}]}")
+        a.push("--act")
+        a.push("{\"steps\":[{\"ref\":\"c4\",\"action\":\"press\",\"args\":[]}]}")
+        a.push("--history")
+        a.push("--undo-agent")
+        a.push("--snapshot")
+        a.push("--clock")
+        return run_sim(a)
+    })
+    t_assert_eq_i32(ag_res.code, 0, "sim --agent full session exits 0")
+    t_assert(!tl_str_contains(ag_res.stdout, "Internal recovery"), "Hidden node omitted from snapshot")
+    t_assert(!tl_str_contains(ag_res.stdout, "super-secret-token"), "Secret value never leaked in snapshot or history")
+    t_assert(tl_str_contains(ag_res.stdout, "approval_denied"), "Confirm policy requires confirmation first")
+    t_assert(tl_str_contains(ag_res.stdout, "policy_denied"), "Deny policy rejects press")
+    t_assert(tl_str_contains(ag_res.stdout, "\"Kova Pure\""), "set_value mutated Project name")
+    t_assert(tl_str_contains(ag_res.stdout, "\"reverted_entry_ids\":[1]"), "undo-agent reverted last agent turn")
+    t_assert(tl_str_contains(ag_res.stdout, "\"now_ms\":125,\"quiescent\":true"), "virtual clock advanced + settled to 125ms")
+
+    // 5. `dev_server` (`--once --agent-stream`): error suppresses `dev_ready`; success emits `dev_ready` with bound port
+    let dev_ws = tl_path_join(dir, "preview-ws")
+    t_assert(fs_mkdir_p(dev_ws), "mkdir preview-ws")
+    t_assert(t_write_file(tl_path_join(dev_ws, "main.kova"), "@view fn p() -> UiNode {}\n"), "write preview main.kova")
+
+    let dev_err = t_capture_io(dir, "dev_err", || -> i32 {
+        return run_dev_with_compiler(
+            t_vec3(dev_ws, "--once", "--agent-stream"),
+            ".",
+            |_e: String, _o: String| -> DevCompileResult {
+                return DevCompileResult {
+                    ok: false,
+                    html: "",
+                    css: "",
+                    error_text: "error[E_UI_STATE_LAYOUT]: unsupported field u8",
+                }
+            },
+        )
+    })
+    t_assert_eq_i32(dev_err.code, 1, "dev --once exits 1 on compile failure")
+    t_assert(!tl_str_contains(dev_err.stdout, "dev_ready"), "dev --once suppresses dev_ready on failure")
+    t_assert(tl_str_contains(dev_err.stderr, "E_UI_STATE_LAYOUT"), "dev --once prints diagnostic to stderr")
+
+    let dev_ok = t_capture_io(dir, "dev_ok", || -> i32 {
+        return run_dev_with_compiler(
+            t_vec3(dev_ws, "--once", "--agent-stream"),
+            ".",
+            |_e: String, _o: String| -> DevCompileResult {
+                return DevCompileResult {
+                    ok: true,
+                    html: "<!doctype html><html><body><div>Ready</div></body></html>",
+                    css: "div{display:flex;}",
+                    error_text: "",
+                }
+            },
+        )
+    })
+    t_assert_eq_i32(dev_ok.code, 0, "dev --once exits 0 on compile success")
+    t_assert(tl_str_contains(dev_ok.stdout, "\"event\":\"dev_ready\"") && tl_str_contains(dev_ok.stdout, "\"port\":"), "dev --once emits dev_ready JSON")
+}
+
+fn run_all_tooling_tests() -> void {
+    let arena = ArenaMgr.create(268435456)
+    defer arena.destroy()
+    with (mem: arena) {
+    let base_tmp = env_get("KOVA_TEST_TMP") ?? tl_path_join(env_get("TMPDIR") ?? "/tmp", "kova_ui_tooling_test_tmp")
+    let _ = fs_remove_all(base_tmp)
+    t_assert(fs_mkdir_p(base_tmp), "create test scratch dir")
+
+    write_stderr("[suite 1/6] fmt...\n")
+    test_fmt_suite(base_tmp)
+    write_stderr("[suite 2/6] lint...\n")
+    test_lint_suite(base_tmp)
+    write_stderr("[suite 3/6] evidence...\n")
+    test_evidence_suite(base_tmp)
+    write_stderr("[suite 4/6] package...\n")
+    test_package_suite(base_tmp)
+    write_stderr("[suite 5/6] verify...\n")
+    test_verify_suite(base_tmp)
+    write_stderr("[suite 6/6] sim_and_dev...\n")
+    test_sim_and_dev_suite(base_tmp)
+
+    let _ = fs_remove_all(base_tmp)
+    write_stdout("ALL PURE-KOVA TOOLING & SIM CLI TESTS PASSED (6/6 SUITES)\n")
+    }
+}
+
+fn main() -> void {
+    run_all_tooling_tests()
+}
+
+@test("pure kova kova-ui CLI tooling (fmt, lint, evidence, package, verify, sim, tui, dev_server)")
+fn test_tooling_cli_all() {
+    run_all_tooling_tests()
+}

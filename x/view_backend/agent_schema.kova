@@ -1,0 +1,1505 @@
+//! Pure-Kova Agent Schema projection, policy attenuation, canonical digesting, and sidecar verifier (KOV-1454).
+
+package x.view_backend.agent_schema
+
+import std.collections.{HashMap, Vec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.internal.rt.{byte_slice_raw}
+import std.math.{is_inf, is_nan}
+import std.text.{is_valid_utf8}
+import x.pal.sys.{sb_byte, sb_finish, sb_new, sb_str}
+import x.view_backend.view_hir.{
+    AGENT_FLAG_CLOSED_DOMAIN, AGENT_FLAG_REVEALS_CHILDREN, AGENT_FLAG_SHOWN_PREDICATE,
+    AGENT_FLAG_VIRTUAL_SOURCE, AGENT_ITEM_BOOL, AGENT_ITEM_I64, AGENT_ITEM_STR,
+    AgentAction, AgentItem, AgentNodeDescriptor, AgentValueDomain,
+    CHILD_EACH, CHILD_NODE, CHILD_WHEN, CODEC_SIGNAL_HANDLE8, ChildBinding,
+    DOMAIN_BOOL, DOMAIN_CLOSED_ITEMS, DOMAIN_NONE, DOMAIN_NUMBER, DOMAIN_TEXT,
+    HirJsonDoc, MAX_VIEW_DEPTH, NO_INDEX, ORIGIN_PROVEN_DERIVED, ORIGIN_PUBLIC,
+    ORIGIN_SENSITIVE, ORIGIN_UNKNOWN, POLICY_ALLOW, POLICY_CONFIRM, POLICY_DENY,
+    POLICY_HIDDEN, POLICY_REDACT, POLICY_SECRET, PRIM_TEXT, ROLE_AGENT_ACTION_ENTRY,
+    SourceSpan, ViewHirUnit, ViewTemplate, codec_width, format_f64, hex_nibble,
+    open_str, parse_i64_decimal, parse_json_doc, parse_view_hir_json, str_byte,
+    sha256_bytes_str, sha256_bytes_vec, sha256_hex_vec, validate_json_bytes
+}
+
+pub const AGENT_SCHEMA_VERSION: String = "kova.ui.agent.v1"
+
+const ALL_AGENT_FLAGS: u8 =
+    AGENT_FLAG_CLOSED_DOMAIN | AGENT_FLAG_REVEALS_CHILDREN |
+    AGENT_FLAG_SHOWN_PREDICATE | AGENT_FLAG_VIRTUAL_SOURCE
+
+const PROJ_FULL: u8 = 0
+const PROJ_SCHEMA: u8 = 1
+const PROJ_POLICY: u8 = 2
+
+pub struct AgentSchemaNode {
+    pub descriptor: AgentNodeDescriptor,
+    pub has_output_mask: bool,
+    pub output_mask: u8,
+    pub source_span: Option[SourceSpan],
+}
+
+pub struct AgentSchemaDigests {
+    pub schema: Vec[u8],
+    pub policy: Vec[u8],
+}
+
+pub struct AgentSidecar {
+    pub nodes: Vec[AgentSchemaNode],
+    pub digests: AgentSchemaDigests,
+}
+
+pub fn bytes_equal(a: Vec[u8], b: Vec[u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i: i64 = 0
+    while i < a.len() {
+        if (a.get(i) ?? 0) != (b.get(i) ?? 0) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn digests_equal(a: AgentSchemaDigests, b: AgentSchemaDigests) -> bool {
+    return bytes_equal(a.schema, b.schema) && bytes_equal(a.policy, b.policy)
+}
+
+fn hex_to_raw32(hex_text: String) -> Option[Vec[u8]] {
+    let c = open_str(hex_text)
+    if c.len != 64 { return None }
+    let out = Vec[u8].with_capacity(32)
+    let mut i: i64 = 0
+    while i < 32 {
+        let hi_ch = str_byte(c, 2 * i)
+        let lo_ch = str_byte(c, 2 * i + 1)
+        // Lowercase hex required in policy_digest matching agent_schema.cpp
+        if (hi_ch >= 65 && hi_ch <= 70) || (lo_ch >= 65 && lo_ch <= 70) {
+            return None
+        }
+        let hi = hex_nibble(hi_ch)
+        let lo = hex_nibble(lo_ch)
+        if hi < 0 || lo < 0 { return None }
+        out.push(((hi << 4) | lo) as u8)
+        i = i + 1
+    }
+    return Some(out)
+}
+
+pub fn sha256_raw_str(s: String) -> Vec[u8] {
+    return sha256_bytes_str(s)
+}
+
+pub fn agent_sha256_hex_vec(data: Vec[u8]) -> String {
+    return sha256_hex_vec(data)
+}
+
+pub fn sha256_raw_vec(data: Vec[u8]) -> Vec[u8] {
+    return sha256_bytes_vec(data)
+}
+
+fn nibble_hex_char(n: u8) -> u8 {
+    return if n < 10 { 48 + n } else { 87 + n }
+}
+
+pub fn digest_to_hex(digest: Vec[u8]) -> String {
+    let buf = sb_new()
+    let mut i: i64 = 0
+    while i < digest.len() {
+        let b = digest.get(i) ?? 0
+        sb_byte(buf, nibble_hex_char(b >> 4))
+        sb_byte(buf, nibble_hex_char(b & 15))
+        i = i + 1
+    }
+    return sb_finish(buf)
+}
+
+pub fn slot_key_u64(template_id: u32, structural_slot_id: u32) -> u64 {
+    return ((template_id as u64) << 32) | (structural_slot_id as u64)
+}
+
+pub fn agent_ref_id(d: AgentNodeDescriptor) -> String {
+    return "d:" + fmt_u64(d.template_id as u64) + ":" + fmt_u64(d.structural_slot_id as u64)
+}
+
+pub fn policy_name(p: u8) -> Option[String] {
+    return match p {
+        0 => Some("Allow"),
+        1 => Some("Confirm"),
+        2 => Some("Secret"),
+        3 => Some("Hidden"),
+        4 => Some("Redact"),
+        5 => Some("Deny"),
+        _ => None,
+    }
+}
+
+pub fn parse_policy_name(s: String) -> Option[u8] {
+    if s == "Allow" { return Some(POLICY_ALLOW) }
+    if s == "Confirm" { return Some(POLICY_CONFIRM) }
+    if s == "Secret" { return Some(POLICY_SECRET) }
+    if s == "Hidden" { return Some(POLICY_HIDDEN) }
+    if s == "Redact" { return Some(POLICY_REDACT) }
+    if s == "Deny" { return Some(POLICY_DENY) }
+    return None
+}
+
+pub fn domain_kind_name(k: u8) -> Option[String] {
+    return match k {
+        0 => Some("None"),
+        1 => Some("Bool"),
+        2 => Some("Text"),
+        3 => Some("Number"),
+        4 => Some("ClosedItems"),
+        _ => None,
+    }
+}
+
+pub fn parse_domain_kind_name(s: String) -> Option[u8] {
+    if s == "None" { return Some(DOMAIN_NONE) }
+    if s == "Bool" { return Some(DOMAIN_BOOL) }
+    if s == "Text" { return Some(DOMAIN_TEXT) }
+    if s == "Number" { return Some(DOMAIN_NUMBER) }
+    if s == "ClosedItems" { return Some(DOMAIN_CLOSED_ITEMS) }
+    return None
+}
+
+pub fn agent_value_is_public(node: AgentSchemaNode) -> bool {
+    if !node.descriptor.has_policy_kind { return false }
+    let p = node.descriptor.policy_kind
+    return p == POLICY_ALLOW || p == POLICY_CONFIRM || (p == POLICY_DENY && !node.has_output_mask)
+}
+
+fn quote_agent_json(value: String) -> Result[String, String] {
+    if !is_valid_utf8(value) {
+        return Err("invalid agent schema UTF-8")
+    }
+    let cur = open_str(value)
+    let buf = sb_new()
+    sb_byte(buf, 34)
+    let mut i: i64 = 0
+    while i < cur.len {
+        let ch = str_byte(cur, i) as u8
+        if ch == 34 {
+            sb_str(buf, "\\\"")
+        } else if ch == 92 {
+            sb_str(buf, "\\\\")
+        } else if ch == 8 {
+            sb_str(buf, "\\b")
+        } else if ch == 9 {
+            sb_str(buf, "\\t")
+        } else if ch == 10 {
+            sb_str(buf, "\\n")
+        } else if ch == 12 {
+            sb_str(buf, "\\f")
+        } else if ch == 13 {
+            sb_str(buf, "\\r")
+        } else if ch < 32 {
+            sb_str(buf, "\\u00")
+            sb_byte(buf, nibble_hex_char(ch >> 4))
+            sb_byte(buf, nibble_hex_char(ch & 15))
+        } else {
+            sb_byte(buf, ch)
+        }
+        i = i + 1
+    }
+    sb_byte(buf, 34)
+    return Ok(sb_finish(buf))
+}
+
+struct JsonKv {
+    key: String,
+    val: String,
+}
+
+fn ascii_str_less(a: String, b: String) -> bool {
+    let ca = open_str(a)
+    let cb = open_str(b)
+    let n = if ca.len < cb.len { ca.len } else { cb.len }
+    let mut i: i64 = 0
+    while i < n {
+        let ba = str_byte(ca, i)
+        let bb = str_byte(cb, i)
+        if ba != bb { return ba < bb }
+        i = i + 1
+    }
+    return ca.len < cb.len
+}
+
+fn object_json_sorted(fields: Vec[JsonKv]) -> Result[String, String] {
+    fields.sort_by(|a: JsonKv, b: JsonKv| -> bool {
+        return ascii_str_less(a.key, b.key)
+    })
+    let buf = sb_new()
+    sb_byte(buf, 123)
+    let mut i: i64 = 0
+    while i < fields.len() {
+        if i > 0 { sb_byte(buf, 44) }
+        let kv = fields.get(i) ?? JsonKv { key: "", val: "" }
+        sb_str(buf, try quote_agent_json(kv.key))
+        sb_byte(buf, 58)
+        sb_str(buf, kv.val)
+        i = i + 1
+    }
+    sb_byte(buf, 125)
+    return Ok(sb_finish(buf))
+}
+
+fn number_json_agent(v: f64) -> Result[String, String] {
+    if is_nan(v) || is_inf(v) {
+        return Err("non-finite agent domain number")
+    }
+    if v == 0.0 { return Ok("0") }
+    return Ok(format_f64(v))
+}
+
+fn item_json_agent(item: AgentItem) -> Result[String, String] {
+    let val_str = if item.kind == AGENT_ITEM_STR {
+        try quote_agent_json(item.str_val)
+    } else if item.kind == AGENT_ITEM_BOOL {
+        if item.bool_val { "true" } else { "false" }
+    } else {
+        fmt_i64(item.int_val)
+    }
+    let fields = Vec[JsonKv].with_capacity(2)
+    fields.push(JsonKv { key: "label", val: try quote_agent_json(item.label) })
+    fields.push(JsonKv { key: "value", val: val_str })
+    return object_json_sorted(fields)
+}
+
+fn domain_json_agent(domain: AgentValueDomain) -> Result[String, String] {
+    let Some(kname) = domain_kind_name(domain.kind) else {
+        return Err("invalid agent value domain")
+    }
+    let fields = Vec[JsonKv].new()
+    fields.push(JsonKv { key: "kind", val: try quote_agent_json(kname) })
+    if domain.kind == DOMAIN_NUMBER {
+        fields.push(JsonKv { key: "min", val: try number_json_agent(domain.min) })
+        fields.push(JsonKv { key: "max", val: try number_json_agent(domain.max) })
+        fields.push(JsonKv { key: "step", val: try number_json_agent(domain.step) })
+    } else if domain.kind == DOMAIN_CLOSED_ITEMS {
+        let arr = sb_new()
+        sb_byte(arr, 91)
+        let mut i: i64 = 0
+        while i < domain.items.len() {
+            if i > 0 { sb_byte(arr, 44) }
+            let it = domain.items.get(i) ?? AgentItem { kind: 0, str_val: "", int_val: 0, bool_val: false, label: "" }
+            sb_str(arr, try item_json_agent(it))
+            i = i + 1
+        }
+        sb_byte(arr, 93)
+        fields.push(JsonKv { key: "items", val: sb_finish(arr) })
+    }
+    return object_json_sorted(fields)
+}
+
+fn action_json_agent(action: AgentAction) -> Result[String, String] {
+    let args_buf = sb_new()
+    sb_byte(args_buf, 91)
+    let mut i: i64 = 0
+    while i < action.args.len() {
+        if i > 0 { sb_byte(args_buf, 44) }
+        sb_str(args_buf, fmt_u64((action.args.get(i) ?? 0) as u64))
+        i = i + 1
+    }
+    sb_byte(args_buf, 93)
+    let fields = Vec[JsonKv].with_capacity(3)
+    fields.push(JsonKv { key: "args", val: sb_finish(args_buf) })
+    fields.push(JsonKv { key: "callback_import", val: fmt_u64(action.callback_import as u64) })
+    fields.push(JsonKv { key: "name", val: try quote_agent_json(action.name) })
+    return object_json_sorted(fields)
+}
+
+fn span_json_agent(span_opt: Option[SourceSpan]) -> Result[String, String] {
+    let Some(sp) = span_opt else { return Ok("null") }
+    let fields = Vec[JsonKv].with_capacity(5)
+    fields.push(JsonKv { key: "file", val: try quote_agent_json(sp.file) })
+    fields.push(JsonKv { key: "line", val: fmt_u64(sp.line as u64) })
+    fields.push(JsonKv { key: "col", val: fmt_u64(sp.col as u64) })
+    fields.push(JsonKv { key: "end_line", val: fmt_u64(sp.end_line as u64) })
+    fields.push(JsonKv { key: "end_col", val: fmt_u64(sp.end_col as u64) })
+    return object_json_sorted(fields)
+}
+
+fn is_visible_agent_node(node: AgentSchemaNode) -> bool {
+    return !(node.descriptor.has_policy_kind && node.descriptor.policy_kind == POLICY_HIDDEN)
+}
+
+fn nodes_json_agent(nodes: Vec[AgentSchemaNode], projection: u8) -> Result[String, String] {
+    let out = sb_new()
+    sb_byte(out, 91)
+    let mut first = true
+    let mut i: i64 = 0
+    while i < nodes.len() {
+        let node = nodes.get(i) ?? empty_agent_schema_node()
+        if projection == PROJ_POLICY || is_visible_agent_node(node) {
+            if !first { sb_byte(out, 44) }
+            first = false
+            let d = node.descriptor
+            let Some(pname) = policy_name(d.policy_kind) else {
+                return Err("invalid agent policy")
+            }
+            let actions_buf = sb_new()
+            sb_byte(actions_buf, 91)
+            let mut ai: i64 = 0
+            while ai < d.actions.len() {
+                if ai > 0 { sb_byte(actions_buf, 44) }
+                let act = d.actions.get(ai) ?? AgentAction { name: "", callback_import: 0, args: Vec[u16].new() }
+                sb_str(actions_buf, try action_json_agent(act))
+                ai = ai + 1
+            }
+            sb_byte(actions_buf, 93)
+
+            let fields = Vec[JsonKv].new()
+            fields.push(JsonKv { key: "template_id", val: fmt_u64(d.template_id as u64) })
+            fields.push(JsonKv { key: "structural_slot_id", val: fmt_u64(d.structural_slot_id as u64) })
+            fields.push(JsonKv { key: "policy_kind", val: try quote_agent_json(pname) })
+            fields.push(JsonKv { key: "agent_flags", val: fmt_u64(d.agent_flags as u64) })
+            fields.push(JsonKv { key: "actions", val: sb_finish(actions_buf) })
+
+            if d.confirmation_prompt != "" {
+                fields.push(JsonKv { key: "confirmation_prompt", val: try quote_agent_json(d.confirmation_prompt) })
+            }
+            if node.has_output_mask {
+                let Some(mname) = policy_name(node.output_mask) else {
+                    return Err("invalid agent output mask")
+                }
+                fields.push(JsonKv { key: "output_mask", val: try quote_agent_json(mname) })
+            }
+            if projection != PROJ_POLICY {
+                fields.push(JsonKv { key: "ref_id", val: try quote_agent_json(agent_ref_id(d)) })
+                fields.push(JsonKv { key: "component_kind", val: try quote_agent_json(d.component_kind) })
+                fields.push(JsonKv { key: "label", val: try quote_agent_json(d.label) })
+                let sec_buf = sb_new()
+                sb_byte(sec_buf, 91)
+                let mut si: i64 = 0
+                while si < d.section_chain.len() {
+                    if si > 0 { sb_byte(sec_buf, 44) }
+                    sb_str(sec_buf, try quote_agent_json(d.section_chain.get(si) ?? ""))
+                    si = si + 1
+                }
+                sb_byte(sec_buf, 93)
+                fields.push(JsonKv { key: "section_chain", val: sb_finish(sec_buf) })
+                let row_val = if d.has_row_text_slot { fmt_u64(d.row_text_slot as u64) } else { "null" }
+                fields.push(JsonKv { key: "row_text_slot", val: row_val })
+                fields.push(JsonKv { key: "value_domain", val: try domain_json_agent(d.value_domain) })
+            }
+            if projection == PROJ_FULL {
+                fields.push(JsonKv { key: "source_span", val: try span_json_agent(node.source_span) })
+            }
+            sb_str(out, try object_json_sorted(fields))
+        }
+        i = i + 1
+    }
+    sb_byte(out, 93)
+    return Ok(sb_finish(out))
+}
+
+pub fn empty_agent_schema_node() -> AgentSchemaNode {
+    return AgentSchemaNode {
+        descriptor: AgentNodeDescriptor {
+            template_id: 0,
+            structural_slot_id: 0,
+            component_kind: "",
+            label: "",
+            section_chain: Vec[String].new(),
+            has_row_text_slot: false,
+            row_text_slot: 0,
+            value_domain: AgentValueDomain { kind: DOMAIN_NONE, min: 0.0, max: 0.0, step: 0.0, items: Vec[AgentItem].new() },
+            has_policy_kind: true,
+            policy_kind: POLICY_HIDDEN,
+            confirmation_prompt: "",
+            origin: ORIGIN_UNKNOWN,
+            agent_flags: 0,
+            actions: Vec[AgentAction].new(),
+        },
+        has_output_mask: false,
+        output_mask: 0,
+        source_span: None,
+    }
+}
+
+pub fn valid_agent_source_span(span: SourceSpan) -> bool {
+    let c = open_str(span.file)
+    let prefix = "/kova-ws/"
+    let pc = open_str(prefix)
+    if c.len <= pc.len || span.line == 0 || span.col == 0 || span.end_line == 0 || span.end_col == 0 {
+        return false
+    }
+    if byte_slice_raw(span.file, 0, pc.len) != prefix {
+        return false
+    }
+    let mut first_slash: i64 = -1
+    let mut i = pc.len
+    while i < c.len {
+        let ch = str_byte(c, i)
+        if ch == 13 || ch == 10 { return false }
+        if ch == 47 && first_slash < 0 { first_slash = i - pc.len }
+        i = i + 1
+    }
+    let path_len = c.len - pc.len
+    if first_slash <= 0 || first_slash == path_len - 1 { return false }
+    return true
+}
+
+fn is_secret_action(action: AgentAction) -> bool {
+    return action.name == "set_value" || action.name == "clear"
+}
+
+fn agent_item_key(item: AgentItem) -> String {
+    if item.kind == AGENT_ITEM_STR { return "s:" + item.str_val }
+    if item.kind == AGENT_ITEM_BOOL { return if item.bool_val { "b:1" } else { "b:0" } }
+    return "i:" + fmt_i64(item.int_val)
+}
+
+pub fn validate_agent_schema_node(node: AgentSchemaNode) -> Result[bool, String] {
+    let d = node.descriptor
+    if !d.has_policy_kind { return Err("missing resolved agent policy") }
+    let policy = d.policy_kind
+    if d.component_kind == "" || d.label == "" {
+        return Err("empty agent descriptor text")
+    }
+    let mut si: i64 = 0
+    while si < d.section_chain.len() {
+        if (d.section_chain.get(si) ?? "") == "" {
+            return Err("empty agent descriptor text")
+        }
+        si = si + 1
+    }
+    if (d.agent_flags & (255 ^ ALL_AGENT_FLAGS)) != 0 {
+        return Err("invalid agent descriptor flags")
+    }
+    if d.has_row_text_slot && d.row_text_slot == NO_INDEX {
+        return Err("invalid agent row text slot")
+    }
+    let domain = d.value_domain
+    if domain.kind > DOMAIN_CLOSED_ITEMS {
+        return Err("invalid agent value domain")
+    }
+    let closed = domain.kind == DOMAIN_CLOSED_ITEMS
+    if ((d.agent_flags & AGENT_FLAG_CLOSED_DOMAIN) != 0) != closed {
+        return Err("agent domain flag mismatch")
+    }
+    if closed {
+        if domain.items.is_empty() {
+            return Err("empty agent closed domain")
+        }
+        let seen = HashMap[String, bool].new()
+        let mut ii: i64 = 0
+        while ii < domain.items.len() {
+            let item = domain.items.get(ii) ?? AgentItem { kind: 0, str_val: "", int_val: 0, bool_val: false, label: "" }
+            let ikey = agent_item_key(item)
+            if item.label == "" || seen.contains(ikey) {
+                return Err("invalid agent closed item")
+            }
+            let _ = seen.insert(ikey, true)
+            ii = ii + 1
+        }
+    } else if !domain.items.is_empty() {
+        return Err("items on a non-closed agent domain")
+    }
+    if domain.kind == DOMAIN_NUMBER {
+        if is_nan(domain.min) || is_inf(domain.min) ||
+           is_nan(domain.max) || is_inf(domain.max) ||
+           is_nan(domain.step) || is_inf(domain.step) ||
+           domain.min > domain.max || !(domain.step > 0.0) {
+            return Err("invalid agent numeric range")
+        }
+    }
+    if node.has_output_mask {
+        if !(policy == POLICY_DENY && (node.output_mask == POLICY_REDACT || node.output_mask == POLICY_SECRET)) {
+            return Err("invalid agent output mask")
+        }
+    }
+    if policy == POLICY_CONFIRM && d.confirmation_prompt == "" {
+        return Err("missing agent confirmation prompt")
+    }
+    if (policy == POLICY_ALLOW || policy == POLICY_HIDDEN || policy == POLICY_DENY) && d.confirmation_prompt != "" {
+        return Err("unexpected agent confirmation prompt")
+    }
+    if (policy == POLICY_HIDDEN || policy == POLICY_DENY) && !d.actions.is_empty() {
+        return Err("actions on a blocked agent node")
+    }
+    let names = HashMap[String, bool].new()
+    let mut ai: i64 = 0
+    while ai < d.actions.len() {
+        let act = d.actions.get(ai) ?? AgentAction { name: "", callback_import: 0, args: Vec[u16].new() }
+        if act.name == "" || names.contains(act.name) {
+            return Err("invalid or duplicate agent action name")
+        }
+        let _ = names.insert(act.name, true)
+        if act.callback_import == NO_INDEX || act.args.len() > (MAX_VIEW_DEPTH as i64) {
+            return Err("invalid agent action signature")
+        }
+        let mut ci: i64 = 0
+        while ci < act.args.len() {
+            let codec = act.args.get(ci) ?? 0
+            if codec == CODEC_SIGNAL_HANDLE8 || codec_width(codec) == 0 {
+                return Err("invalid agent action signature")
+            }
+            ci = ci + 1
+        }
+        if policy == POLICY_SECRET && !is_secret_action(act) {
+            return Err("invalid Secret agent action")
+        }
+        ai = ai + 1
+    }
+    return Ok(true)
+}
+
+fn sort_and_check_unique_nodes(nodes: Vec[AgentSchemaNode]) -> Result[bool, String] {
+    nodes.sort_by(|a: AgentSchemaNode, b: AgentSchemaNode| -> bool {
+        return slot_key_u64(a.descriptor.template_id, a.descriptor.structural_slot_id) <
+               slot_key_u64(b.descriptor.template_id, b.descriptor.structural_slot_id)
+    })
+    let mut i: i64 = 1
+    while i < nodes.len() {
+        let prev = nodes.get(i - 1) ?? empty_agent_schema_node()
+        let cur = nodes.get(i) ?? empty_agent_schema_node()
+        if slot_key_u64(prev.descriptor.template_id, prev.descriptor.structural_slot_id) ==
+           slot_key_u64(cur.descriptor.template_id, cur.descriptor.structural_slot_id) {
+            return Err("duplicate agent descriptor slot")
+        }
+        i = i + 1
+    }
+    return Ok(true)
+}
+
+struct InheritedPolicy {
+    hidden: bool,
+    denied: bool,
+    has_mask: bool,
+    mask: u8,
+    prompt: String,
+}
+
+fn default_policy() -> InheritedPolicy {
+    return InheritedPolicy { hidden: false, denied: false, has_mask: false, mask: 0, prompt: "" }
+}
+
+fn hidden_policy() -> InheritedPolicy {
+    return InheritedPolicy { hidden: true, denied: false, has_mask: false, mask: 0, prompt: "" }
+}
+
+fn policy_equal(a: InheritedPolicy, b: InheritedPolicy) -> bool {
+    return a.hidden == b.hidden && a.denied == b.denied &&
+           a.has_mask == b.has_mask && (!a.has_mask || a.mask == b.mask) &&
+           a.prompt == b.prompt
+}
+
+fn attenuate_policy(mut parent: InheritedPolicy, node: AgentNodeDescriptor) -> Result[InheritedPolicy, String] {
+    let policy = if node.has_policy_kind { node.policy_kind } else { POLICY_ALLOW }
+    if policy > POLICY_DENY || node.origin > ORIGIN_PROVEN_DERIVED {
+        return Err("invalid ViewHIR agent policy or origin")
+    }
+    let sensitive = node.origin == ORIGIN_SENSITIVE ||
+                    node.component_kind == "PasswordInput" || node.component_kind == "OtpInput" ||
+                    node.component_kind == "password_input" || node.component_kind == "otp_input"
+    if sensitive && node.has_policy_kind && node.policy_kind == POLICY_ALLOW {
+        return Err("E_UI_SENSITIVE_EXPOSED")
+    }
+    if (policy == POLICY_CONFIRM) != (node.confirmation_prompt != "") {
+        return Err("invalid ViewHIR agent confirmation prompt")
+    }
+    if parent.hidden || policy == POLICY_HIDDEN || node.origin == ORIGIN_UNKNOWN {
+        return Ok(hidden_policy())
+    }
+    if policy == POLICY_DENY { parent.denied = true }
+    if sensitive || policy == POLICY_SECRET {
+        parent.has_mask = true
+        parent.mask = POLICY_SECRET
+    } else if policy == POLICY_REDACT && !parent.has_mask {
+        parent.has_mask = true
+        parent.mask = POLICY_REDACT
+    }
+    if policy == POLICY_CONFIRM {
+        if parent.prompt != "" {
+            parent.prompt = parent.prompt + "; " + node.confirmation_prompt
+        } else {
+            parent.prompt = node.confirmation_prompt
+        }
+    }
+    return Ok(parent)
+}
+
+fn clone_descriptor(d: AgentNodeDescriptor) -> AgentNodeDescriptor {
+    let secs = d.section_chain.clone()
+    let items = d.value_domain.items.clone()
+    let acts = Vec[AgentAction].with_capacity(d.actions.len())
+    let mut i: i64 = 0
+    while i < d.actions.len() {
+        let a = d.actions.get(i) ?? AgentAction { name: "", callback_import: 0, args: Vec[u16].new() }
+        acts.push(AgentAction { name: a.name, callback_import: a.callback_import, args: a.args.clone() })
+        i = i + 1
+    }
+    return AgentNodeDescriptor {
+        template_id: d.template_id,
+        structural_slot_id: d.structural_slot_id,
+        component_kind: d.component_kind,
+        label: d.label,
+        section_chain: secs,
+        has_row_text_slot: d.has_row_text_slot,
+        row_text_slot: d.row_text_slot,
+        value_domain: AgentValueDomain {
+            kind: d.value_domain.kind,
+            min: d.value_domain.min,
+            max: d.value_domain.max,
+            step: d.value_domain.step,
+            items: items,
+        },
+        has_policy_kind: d.has_policy_kind,
+        policy_kind: d.policy_kind,
+        confirmation_prompt: d.confirmation_prompt,
+        origin: d.origin,
+        agent_flags: d.agent_flags,
+        actions: acts,
+    }
+}
+
+fn resolve_agent_node(d: AgentNodeDescriptor, pol: InheritedPolicy) -> AgentSchemaNode {
+    let mut out = clone_descriptor(d)
+    let mut has_mask = false
+    let mut out_mask: u8 = 0
+    out.has_policy_kind = true
+    if pol.hidden {
+        out.policy_kind = POLICY_HIDDEN
+        out.has_row_text_slot = false
+        out.row_text_slot = 0
+    } else if pol.denied {
+        out.policy_kind = POLICY_DENY
+        has_mask = pol.has_mask
+        out_mask = pol.mask
+    } else if pol.has_mask {
+        out.policy_kind = pol.mask
+    } else if pol.prompt == "" {
+        out.policy_kind = POLICY_ALLOW
+    } else {
+        out.policy_kind = POLICY_CONFIRM
+    }
+    out.confirmation_prompt = if pol.hidden || pol.denied { "" } else { pol.prompt }
+    if pol.hidden || pol.denied {
+        out.actions = Vec[AgentAction].new()
+    } else if pol.has_mask && pol.mask == POLICY_SECRET {
+        let filtered = Vec[AgentAction].new()
+        let mut i: i64 = 0
+        while i < out.actions.len() {
+            let act = out.actions.get(i) ?? AgentAction { name: "", callback_import: 0, args: Vec[u16].new() }
+            if is_secret_action(act) { filtered.push(act) }
+            i = i + 1
+        }
+        out.actions = filtered
+    }
+    return AgentSchemaNode {
+        descriptor: out,
+        has_output_mask: has_mask,
+        output_mask: out_mask,
+        source_span: None,
+    }
+}
+
+struct TemplateProjState {
+    has_inherited: bool,
+    inherited: InheritedPolicy,
+    incoming: i64,
+    each_target: bool,
+    when_target: bool,
+}
+
+fn merge_inherited_state(mut st: TemplateProjState, caller: InheritedPolicy) -> TemplateProjState {
+    if !st.has_inherited {
+        st.has_inherited = true
+        st.inherited = caller
+    } else if !policy_equal(st.inherited, caller) {
+        st.inherited = hidden_policy()
+    }
+    return st
+}
+
+struct ChildPolicyEdge {
+    target_template_id: u32,
+    policy: InheritedPolicy,
+}
+
+fn collect_child_targets(cb: ChildBinding, pol: InheritedPolicy, edges: Vec[ChildPolicyEdge]) -> void {
+    if cb.kind == CHILD_EACH {
+        edges.push(ChildPolicyEdge { target_template_id: cb.index, policy: pol })
+    } else if cb.kind == CHILD_WHEN {
+        edges.push(ChildPolicyEdge { target_template_id: cb.index, policy: pol })
+        if cb.else_template != NO_INDEX {
+            edges.push(ChildPolicyEdge { target_template_id: cb.else_template, policy: pol })
+        }
+    }
+}
+
+fn project_single_template(
+    view: ViewTemplate,
+    inherited: InheritedPolicy,
+    row_template: bool,
+    unit_descriptors: Vec[AgentNodeDescriptor],
+    desc_map: HashMap[u64, i64],
+    include_source_spans: bool,
+    out: Vec[AgentSchemaNode],
+    child_edges: Vec[ChildPolicyEdge],
+) -> Result[bool, String] {
+    let n = view.nodes.len()
+    let has_parent = Vec[bool].with_capacity(n)
+    let policies = Vec[InheritedPolicy].with_capacity(n)
+    let public_text = Vec[bool].with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        has_parent.push(false)
+        policies.push(default_policy())
+        public_text.push(false)
+        i = i + 1
+    }
+    let slots = HashMap[u32, i64].new()
+    i = 0
+    while i < n {
+        let node_opt = view.nodes.get(i)
+        let Some(node) = node_opt else { return Err("missing ViewHIR node") }
+        if slots.contains(node.structural_slot_id) {
+            return Err("duplicate ViewHIR node slot")
+        }
+        let _ = slots.insert(node.structural_slot_id, i)
+        let mut ci: i64 = 0
+        while ci < node.children.len() {
+            let child = node.children.get(ci) ?? ChildBinding { kind: 0, index: 0, else_template: NO_INDEX, structural_slot_id: 0, expression: Vec.new() }
+            if child.kind == CHILD_NODE {
+                let cidx = child.index as i64
+                if cidx < 0 || cidx >= n || (has_parent.get(cidx) ?? false) {
+                    return Err("invalid ViewHIR node reference")
+                }
+                let _ = has_parent.set(cidx, true)
+            }
+            ci = ci + 1
+        }
+        i = i + 1
+    }
+
+    let pending = Vec[i64].with_capacity(n)
+    i = 0
+    while i < n {
+        if !(has_parent.get(i) ?? false) {
+            let _ = policies.set(i, inherited)
+            pending.push(i)
+        }
+        i = i + 1
+    }
+
+    let first_out = out.len()
+    let mut cursor: i64 = 0
+    while cursor < pending.len() {
+        let idx = pending.get(cursor) ?? 0
+        let Some(node) = view.nodes.get(idx) else { return Err("missing ViewHIR node") }
+        let mut pol = policies.get(idx) ?? default_policy()
+        let key = slot_key_u64(view.template_id, node.structural_slot_id)
+        match desc_map.get(key) {
+            Some(d_idx) => {
+                let Some(desc) = unit_descriptors.get(d_idx) else {
+                    return Err("unknown ViewHIR agent descriptor slot")
+                }
+                pol = try attenuate_policy(pol, desc)
+                let _ = policies.set(idx, pol)
+                let mut resolved = resolve_agent_node(desc, pol)
+                if include_source_spans && valid_agent_source_span(node.source_span) {
+                    resolved.source_span = Some(node.source_span)
+                }
+                let _ = try validate_agent_schema_node(resolved)
+                let orig = resolved.descriptor.origin
+                let is_pub = node.primitive == PRIM_TEXT && agent_value_is_public(resolved) &&
+                             (orig == ORIGIN_PUBLIC || orig == ORIGIN_PROVEN_DERIVED)
+                let _ = public_text.set(idx, is_pub)
+                out.push(resolved)
+                let _ = desc_map.remove(key)
+            },
+            None => {},
+        }
+        let mut ci: i64 = 0
+        while ci < node.children.len() {
+            let child = node.children.get(ci) ?? ChildBinding { kind: 0, index: 0, else_template: NO_INDEX, structural_slot_id: 0, expression: Vec.new() }
+            if child.kind == CHILD_NODE {
+                let cidx = child.index as i64
+                let _ = policies.set(cidx, pol)
+                pending.push(cidx)
+            } else {
+                collect_child_targets(child, pol, child_edges)
+            }
+            ci = ci + 1
+        }
+        cursor = cursor + 1
+    }
+
+    if pending.len() != n {
+        return Err("cycle in ViewHIR nodes")
+    }
+
+    let mut oi = first_out
+    while oi < out.len() {
+        let resolved = out.get(oi) ?? empty_agent_schema_node()
+        if resolved.descriptor.has_row_text_slot {
+            if !row_template {
+                return Err("agent row text slot outside an Each row template")
+            }
+            match slots.get(resolved.descriptor.row_text_slot) {
+                Some(t_idx) => {
+                    if !(public_text.get(t_idx) ?? false) {
+                        return Err("invalid or non-public agent row text slot")
+                    }
+                },
+                None => {
+                    return Err("invalid or non-public agent row text slot")
+                },
+            }
+        }
+        oi = oi + 1
+    }
+    return Ok(true)
+}
+
+pub fn project_agent_schema(unit: ViewHirUnit, include_source_spans: bool) -> Result[Vec[AgentSchemaNode], String] {
+    if unit.agent_descriptors.is_empty() {
+        return Ok(Vec[AgentSchemaNode].new())
+    }
+    if unit.templates.is_empty() {
+        return Err("missing ViewHIR agent entry template")
+    }
+    let desc_map = HashMap[u64, i64].new()
+    let mut di: i64 = 0
+    while di < unit.agent_descriptors.len() {
+        let Some(d) = unit.agent_descriptors.get(di) else { return Err("missing agent descriptor") }
+        let key = slot_key_u64(d.template_id, d.structural_slot_id)
+        if desc_map.contains(key) {
+            return Err("duplicate ViewHIR agent descriptor slot")
+        }
+        let _ = desc_map.insert(key, di)
+        di = di + 1
+    }
+
+    let tcount = unit.templates.len()
+    let template_indices = HashMap[u32, i64].new()
+    let states = Vec[TemplateProjState].with_capacity(tcount)
+    let mut ti: i64 = 0
+    while ti < tcount {
+        let Some(vt) = unit.templates.get(ti) else { return Err("missing ViewHIR template") }
+        if vt.template_id == NO_INDEX || template_indices.contains(vt.template_id) {
+            return Err("invalid or duplicate ViewHIR template")
+        }
+        let _ = template_indices.insert(vt.template_id, ti)
+        states.push(TemplateProjState {
+            has_inherited: ti == 0,
+            inherited: default_policy(),
+            incoming: 0,
+            each_target: false,
+            when_target: false,
+        })
+        ti = ti + 1
+    }
+
+    ti = 0
+    while ti < tcount {
+        let Some(vt) = unit.templates.get(ti) else { return Err("missing ViewHIR template") }
+        let mut ni: i64 = 0
+        while ni < vt.nodes.len() {
+            let Some(nd) = vt.nodes.get(ni) else { return Err("missing ViewHIR node") }
+            let mut ci: i64 = 0
+            while ci < nd.children.len() {
+                let cb = nd.children.get(ci) ?? ChildBinding { kind: 0, index: 0, else_template: NO_INDEX, structural_slot_id: 0, expression: Vec.new() }
+                if cb.kind == CHILD_EACH {
+                    let Some(target_i) = template_indices.get(cb.index) else {
+                        return Err("unknown ViewHIR child template")
+                    }
+                    let mut st = states.get(target_i) ?? TemplateProjState { has_inherited: false, inherited: default_policy(), incoming: 0, each_target: false, when_target: false }
+                    st.incoming = st.incoming + 1
+                    st.each_target = true
+                    let _ = states.set(target_i, st)
+                } else if cb.kind == CHILD_WHEN {
+                    let Some(target_i) = template_indices.get(cb.index) else {
+                        return Err("unknown ViewHIR child template")
+                    }
+                    let mut st = states.get(target_i) ?? TemplateProjState { has_inherited: false, inherited: default_policy(), incoming: 0, each_target: false, when_target: false }
+                    st.incoming = st.incoming + 1
+                    st.when_target = true
+                    let _ = states.set(target_i, st)
+                    if cb.else_template != NO_INDEX {
+                        let Some(else_i) = template_indices.get(cb.else_template) else {
+                            return Err("unknown ViewHIR child template")
+                        }
+                        let mut est = states.get(else_i) ?? TemplateProjState { has_inherited: false, inherited: default_policy(), incoming: 0, each_target: false, when_target: false }
+                        est.incoming = est.incoming + 1
+                        est.when_target = true
+                        let _ = states.set(else_i, est)
+                    }
+                }
+                ci = ci + 1
+            }
+            ni = ni + 1
+        }
+        ti = ti + 1
+    }
+
+    let pending = Vec[i64].new()
+    ti = 0
+    while ti < tcount {
+        let st = states.get(ti) ?? TemplateProjState { has_inherited: false, inherited: default_policy(), incoming: 0, each_target: false, when_target: false }
+        if st.incoming == 0 { pending.push(ti) }
+        ti = ti + 1
+    }
+
+    let out = Vec[AgentSchemaNode].new()
+    let mut cursor: i64 = 0
+    while cursor < pending.len() {
+        let idx = pending.get(cursor) ?? 0
+        let st = states.get(idx) ?? TemplateProjState { has_inherited: false, inherited: default_policy(), incoming: 0, each_target: false, when_target: false }
+        let row_template = idx != 0 && st.each_target && !st.when_target
+        let inh = if st.has_inherited { st.inherited } else { hidden_policy() }
+        let Some(vt) = unit.templates.get(idx) else { return Err("missing ViewHIR template") }
+        let child_edges = Vec[ChildPolicyEdge].new()
+        let _ = try project_single_template(vt, inh, row_template, unit.agent_descriptors, desc_map, include_source_spans, out, child_edges)
+        let mut ei: i64 = 0
+        while ei < child_edges.len() {
+            let edge = child_edges.get(ei) ?? ChildPolicyEdge { target_template_id: 0, policy: default_policy() }
+            let Some(callee_idx) = template_indices.get(edge.target_template_id) else {
+                return Err("unknown ViewHIR child template")
+            }
+            let mut callee = states.get(callee_idx) ?? TemplateProjState { has_inherited: false, inherited: default_policy(), incoming: 0, each_target: false, when_target: false }
+            if st.has_inherited {
+                callee = merge_inherited_state(callee, edge.policy)
+            }
+            callee.incoming = callee.incoming - 1
+            let _ = states.set(callee_idx, callee)
+            if callee.incoming == 0 {
+                pending.push(callee_idx)
+            }
+            ei = ei + 1
+        }
+        cursor = cursor + 1
+    }
+
+    if pending.len() != tcount {
+        return Err("cycle in ViewHIR child templates")
+    }
+    if !desc_map.is_empty() {
+        return Err("unknown ViewHIR agent descriptor slot")
+    }
+
+    let mut oi: i64 = 0
+    while oi < out.len() {
+        let node = out.get(oi) ?? empty_agent_schema_node()
+        let mut ai: i64 = 0
+        while ai < node.descriptor.actions.len() {
+            let act = node.descriptor.actions.get(ai) ?? AgentAction { name: "", callback_import: 0, args: Vec[u16].new() }
+            let cidx = act.callback_import as i64
+            if cidx < 0 || cidx >= unit.callback_imports.len() {
+                return Err("invalid ViewHIR agent callback import")
+            }
+            let Some(cb_imp) = unit.callback_imports.get(cidx) else {
+                return Err("invalid ViewHIR agent callback import")
+            }
+            if cb_imp.role != ROLE_AGENT_ACTION_ENTRY {
+                return Err("invalid ViewHIR agent callback import")
+            }
+            ai = ai + 1
+        }
+        oi = oi + 1
+    }
+
+    let _ = try sort_and_check_unique_nodes(out)
+    return Ok(out)
+}
+
+pub fn compute_agent_policy_digest(nodes: Vec[AgentSchemaNode]) -> Result[Vec[u8], String] {
+    let j = try nodes_json_agent(nodes, PROJ_POLICY)
+    return Ok(sha256_raw_str(j))
+}
+
+pub fn compute_agent_schema_digests(nodes: Vec[AgentSchemaNode]) -> Result[AgentSchemaDigests, String] {
+    let sj = try nodes_json_agent(nodes, PROJ_SCHEMA)
+    let pj = try nodes_json_agent(nodes, PROJ_POLICY)
+    return Ok(AgentSchemaDigests {
+        schema: sha256_raw_str(sj),
+        policy: sha256_raw_str(pj),
+    })
+}
+
+fn serialize_sidecar_with_view_digest(nodes: Vec[AgentSchemaNode], view_digest_hex: String) -> Result[String, String] {
+    let digests = try compute_agent_schema_digests(nodes)
+    let fields = Vec[JsonKv].with_capacity(5)
+    fields.push(JsonKv { key: "schema", val: try quote_agent_json(AGENT_SCHEMA_VERSION) })
+    fields.push(JsonKv { key: "view_digest", val: try quote_agent_json(view_digest_hex) })
+    fields.push(JsonKv { key: "schema_digest", val: try quote_agent_json(digest_to_hex(digests.schema)) })
+    fields.push(JsonKv { key: "policy_digest", val: try quote_agent_json(digest_to_hex(digests.policy)) })
+    fields.push(JsonKv { key: "nodes", val: try nodes_json_agent(nodes, PROJ_FULL) })
+    return object_json_sorted(fields)
+}
+
+pub fn serialize_agent_sidecar(nodes: Vec[AgentSchemaNode], view_artifact: String) -> Result[String, String] {
+    return serialize_sidecar_with_view_digest(nodes, sha256_hex(view_artifact))
+}
+
+pub fn serialize_agent_sidecar_bytes(nodes: Vec[AgentSchemaNode], view_artifact: Vec[u8]) -> Result[String, String] {
+    return serialize_sidecar_with_view_digest(nodes, agent_sha256_hex_vec(view_artifact))
+}
+
+pub fn generate_view_hir_agent_sidecar(view_hir_json: String, include_source_spans: bool) -> Result[String, String] {
+    let unit = try parse_view_hir_json(view_hir_json)
+    let nodes = try project_agent_schema(unit, include_source_spans)
+    return serialize_agent_sidecar(nodes, view_hir_json)
+}
+
+// ============================================================================
+// Sidecar JSON Reader & Verifier
+// ============================================================================
+
+struct NormDecimal {
+    digits: String,
+    exponent: i64,
+    negative: bool,
+}
+
+fn norm_decimal_eq(a: NormDecimal, b: NormDecimal) -> bool {
+    return a.digits == b.digits && a.exponent == b.exponent && a.negative == b.negative
+}
+
+fn normalize_decimal_text(text: String) -> Result[NormDecimal, String] {
+    let cur = open_str(text)
+    let mut start: i64 = 0
+    let mut negative = false
+    if start < cur.len && str_byte(cur, start) == 45 {
+        negative = true
+        start = start + 1
+    }
+    let mut exp_pos = cur.len
+    let mut i = start
+    while i < cur.len {
+        let ch = str_byte(cur, i)
+        if ch == 101 || ch == 69 {
+            exp_pos = i
+            break
+        }
+        i = i + 1
+    }
+    let digits_buf = sb_new()
+    let mut point_pos: i64 = -1
+    i = start
+    while i < exp_pos {
+        let ch = str_byte(cur, i)
+        if ch == 46 {
+            point_pos = i - start
+        } else {
+            sb_byte(digits_buf, ch as u8)
+        }
+        i = i + 1
+    }
+    let raw_digits = sb_finish(digits_buf)
+    let dc = open_str(raw_digits)
+    let fraction: i64 = if point_pos < 0 { 0 } else { (exp_pos - start) - point_pos - 1 }
+    let mut first: i64 = 0
+    while first < dc.len && str_byte(dc, first) == 48 { first = first + 1 }
+    if first == dc.len {
+        return Ok(NormDecimal { digits: "", exponent: 0, negative: false })
+    }
+    let mut last = dc.len - 1
+    while last > first && str_byte(dc, last) == 48 { last = last - 1 }
+    let trailing = dc.len - last - 1
+    let mut exp_val: i64 = 0
+    if exp_pos < cur.len {
+        let mut p_start = exp_pos + 1
+        if p_start < cur.len && str_byte(cur, p_start) == 43 { p_start = p_start + 1 }
+        let p_str = byte_slice_raw(text, p_start, cur.len)
+        let Some(ev) = parse_i64_decimal(p_str) else {
+            return Err("invalid agent domain exponent")
+        }
+        exp_val = ev
+    }
+    return Ok(NormDecimal {
+        digits: byte_slice_raw(raw_digits, first, last + 1),
+        exponent: exp_val - fraction + trailing,
+        negative: negative,
+    })
+}
+
+fn check_obj_members(doc: HirJsonDoc, obj_id: i64, required: Vec[String], optional: Vec[String]) -> Result[bool, String] {
+    if !doc.is_object(obj_id) {
+        return Err("expected agent schema object")
+    }
+    let mut expected_count: i64 = required.len()
+    let mut i: i64 = 0
+    while i < required.len() {
+        let k = required.get(i) ?? ""
+        if doc.at(obj_id, k) < 0 {
+            return Err("missing agent schema member")
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < optional.len() {
+        let k = optional.get(i) ?? ""
+        if doc.at(obj_id, k) >= 0 {
+            expected_count = expected_count + 1
+        }
+        i = i + 1
+    }
+    // Check no duplicate or unknown keys
+    let seen = HashMap[String, bool].new()
+    i = 0
+    while i < doc.obj_len(obj_id) {
+        let k = doc.obj_key_at(obj_id, i)
+        if !seen.contains(k) { let _ = seen.insert(k, true) }
+        i = i + 1
+    }
+    if seen.len() != expected_count {
+        return Err("unknown agent schema member")
+    }
+    return Ok(true)
+}
+
+fn req_nonempty_str(doc: HirJsonDoc, id: i64) -> Result[String, String] {
+    if !doc.is_string(id) { return Err("invalid agent schema text") }
+    let s = doc.text(id)
+    if s == "" { return Err("invalid agent schema text") }
+    return Ok(s)
+}
+
+fn req_agent_u32(doc: HirJsonDoc, id: i64) -> Result[u32, String] {
+    let Some(v) = doc.u32_opt(id) else { return Err("invalid agent schema number") }
+    return Ok(v)
+}
+
+fn req_agent_u16(doc: HirJsonDoc, id: i64) -> Result[u16, String] {
+    let Some(v) = doc.u16_opt(id) else { return Err("invalid agent schema number") }
+    return Ok(v)
+}
+
+fn req_agent_u8(doc: HirJsonDoc, id: i64) -> Result[u8, String] {
+    let Some(v) = doc.u8_opt(id) else { return Err("invalid agent schema number") }
+    return Ok(v)
+}
+
+fn req_agent_i64(doc: HirJsonDoc, id: i64) -> Result[i64, String] {
+    let Some(v) = doc.i64_opt(id) else { return Err("invalid agent schema number") }
+    return Ok(v)
+}
+
+fn req_domain_f64(doc: HirJsonDoc, id: i64) -> Result[f64, String] {
+    let Some(v) = doc.f64_opt(id) else { return Err("invalid agent schema number") }
+    let n1 = try normalize_decimal_text(doc.number_text(id))
+    let n2 = try normalize_decimal_text(try number_json_agent(v))
+    if !norm_decimal_eq(n1, n2) {
+        return Err("agent domain number loses precision")
+    }
+    return Ok(v)
+}
+
+fn read_sidecar_domain(doc: HirJsonDoc, dom_id: i64) -> Result[AgentValueDomain, String] {
+    if !doc.is_object(dom_id) { return Err("expected agent schema object") }
+    let kstr = try req_nonempty_str(doc, doc.at(dom_id, "kind"))
+    let Some(kind) = parse_domain_kind_name(kstr) else {
+        return Err("invalid agent schema enum")
+    }
+    let mut min_v: f64 = 0.0
+    let mut max_v: f64 = 0.0
+    let mut step_v: f64 = 0.0
+    let items = Vec[AgentItem].new()
+    if kind == DOMAIN_NUMBER {
+        let req = Vec[String].with_capacity(4)
+        req.push("kind")
+        req.push("min")
+        req.push("max")
+        req.push("step")
+        let _ = try check_obj_members(doc, dom_id, req, Vec[String].new())
+        min_v = try req_domain_f64(doc, doc.at(dom_id, "min"))
+        max_v = try req_domain_f64(doc, doc.at(dom_id, "max"))
+        step_v = try req_domain_f64(doc, doc.at(dom_id, "step"))
+    } else if kind == DOMAIN_CLOSED_ITEMS {
+        let req = Vec[String].with_capacity(2)
+        req.push("kind")
+        req.push("items")
+        let _ = try check_obj_members(doc, dom_id, req, Vec[String].new())
+        let arr_id = doc.at(dom_id, "items")
+        if !doc.is_array(arr_id) { return Err("expected agent schema array") }
+        let ireq = Vec[String].with_capacity(2)
+        ireq.push("value")
+        ireq.push("label")
+        let mut i: i64 = 0
+        while i < doc.arr_len(arr_id) {
+            let it_id = doc.arr_at(arr_id, i)
+            let _ = try check_obj_members(doc, it_id, ireq, Vec[String].new())
+            let label = try req_nonempty_str(doc, doc.at(it_id, "label"))
+            let val_id = doc.at(it_id, "value")
+            if doc.is_string(val_id) {
+                items.push(AgentItem { kind: AGENT_ITEM_STR, str_val: doc.text(val_id), int_val: 0, bool_val: false, label: label })
+            } else if doc.is_bool(val_id) {
+                items.push(AgentItem { kind: AGENT_ITEM_BOOL, str_val: "", int_val: 0, bool_val: doc.flag(val_id), label: label })
+            } else {
+                let iv = try req_agent_i64(doc, val_id)
+                items.push(AgentItem { kind: AGENT_ITEM_I64, str_val: "", int_val: iv, bool_val: false, label: label })
+            }
+            i = i + 1
+        }
+    } else {
+        let req = Vec[String].with_capacity(1)
+        req.push("kind")
+        let _ = try check_obj_members(doc, dom_id, req, Vec[String].new())
+    }
+    return Ok(AgentValueDomain {
+        kind: kind,
+        min: min_v,
+        max: max_v,
+        step: step_v,
+        items: items,
+    })
+}
+
+fn read_sidecar_node(doc: HirJsonDoc, nid: i64) -> Result[AgentSchemaNode, String] {
+    let req = Vec[String].with_capacity(12)
+    req.push("template_id")
+    req.push("structural_slot_id")
+    req.push("ref_id")
+    req.push("component_kind")
+    req.push("label")
+    req.push("section_chain")
+    req.push("row_text_slot")
+    req.push("value_domain")
+    req.push("policy_kind")
+    req.push("agent_flags")
+    req.push("actions")
+    req.push("source_span")
+    let opt = Vec[String].with_capacity(2)
+    opt.push("confirmation_prompt")
+    opt.push("output_mask")
+    let _ = try check_obj_members(doc, nid, req, opt)
+
+    let tid = try req_agent_u32(doc, doc.at(nid, "template_id"))
+    let sid = try req_agent_u32(doc, doc.at(nid, "structural_slot_id"))
+    let expected_ref = "d:" + fmt_u64(tid as u64) + ":" + fmt_u64(sid as u64)
+    if (try req_nonempty_str(doc, doc.at(nid, "ref_id"))) != expected_ref {
+        return Err("invalid agent schema ref_id")
+    }
+    let comp_kind = try req_nonempty_str(doc, doc.at(nid, "component_kind"))
+    let label = try req_nonempty_str(doc, doc.at(nid, "label"))
+
+    let sec_arr = doc.at(nid, "section_chain")
+    if !doc.is_array(sec_arr) { return Err("expected agent schema array") }
+    let secs = Vec[String].with_capacity(doc.arr_len(sec_arr))
+    let mut i: i64 = 0
+    while i < doc.arr_len(sec_arr) {
+        secs.push(try req_nonempty_str(doc, doc.arr_at(sec_arr, i)))
+        i = i + 1
+    }
+
+    let row_id = doc.at(nid, "row_text_slot")
+    let mut has_row = false
+    let mut row_slot: u32 = 0
+    if !doc.is_null(row_id) {
+        has_row = true
+        row_slot = try req_agent_u32(doc, row_id)
+    }
+
+    let vdom = try read_sidecar_domain(doc, doc.at(nid, "value_domain"))
+    let pstr = try req_nonempty_str(doc, doc.at(nid, "policy_kind"))
+    let Some(pol) = parse_policy_name(pstr) else {
+        return Err("invalid agent schema enum")
+    }
+    let aflags = try req_agent_u8(doc, doc.at(nid, "agent_flags"))
+
+    let cp_id = doc.at(nid, "confirmation_prompt")
+    let conf_prompt = if cp_id >= 0 { try req_nonempty_str(doc, cp_id) } else { "" }
+
+    let om_id = doc.at(nid, "output_mask")
+    let mut has_om = false
+    let mut om_val: u8 = 0
+    if om_id >= 0 {
+        let mstr = try req_nonempty_str(doc, om_id)
+        let Some(mv) = parse_policy_name(mstr) else {
+            return Err("invalid agent schema enum")
+        }
+        has_om = true
+        om_val = mv
+    }
+
+    let act_arr = doc.at(nid, "actions")
+    if !doc.is_array(act_arr) { return Err("expected agent schema array") }
+    let actions = Vec[AgentAction].with_capacity(doc.arr_len(act_arr))
+    let areq = Vec[String].with_capacity(3)
+    areq.push("name")
+    areq.push("args")
+    areq.push("callback_import")
+    i = 0
+    while i < doc.arr_len(act_arr) {
+        let aid = doc.arr_at(act_arr, i)
+        let _ = try check_obj_members(doc, aid, areq, Vec[String].new())
+        let aname = try req_nonempty_str(doc, doc.at(aid, "name"))
+        let cb_imp = try req_agent_u32(doc, doc.at(aid, "callback_import"))
+        let args_arr = doc.at(aid, "args")
+        if !doc.is_array(args_arr) { return Err("expected agent schema array") }
+        let args = Vec[u16].with_capacity(doc.arr_len(args_arr))
+        let mut j: i64 = 0
+        while j < doc.arr_len(args_arr) {
+            args.push(try req_agent_u16(doc, doc.arr_at(args_arr, j)))
+            j = j + 1
+        }
+        actions.push(AgentAction { name: aname, callback_import: cb_imp, args: args })
+        i = i + 1
+    }
+
+    let sp_id = doc.at(nid, "source_span")
+    let mut span_opt: Option[SourceSpan] = None
+    if !doc.is_null(sp_id) {
+        let sreq = Vec[String].with_capacity(5)
+        sreq.push("file")
+        sreq.push("line")
+        sreq.push("col")
+        sreq.push("end_line")
+        sreq.push("end_col")
+        let _ = try check_obj_members(doc, sp_id, sreq, Vec[String].new())
+        let sp = SourceSpan {
+            file: try req_nonempty_str(doc, doc.at(sp_id, "file")),
+            line: try req_agent_u32(doc, doc.at(sp_id, "line")),
+            col: try req_agent_u32(doc, doc.at(sp_id, "col")),
+            end_line: try req_agent_u32(doc, doc.at(sp_id, "end_line")),
+            end_col: try req_agent_u32(doc, doc.at(sp_id, "end_col")),
+        }
+        if !valid_agent_source_span(sp) {
+            return Err("invalid agent schema source span")
+        }
+        span_opt = Some(sp)
+    }
+
+    return Ok(AgentSchemaNode {
+        descriptor: AgentNodeDescriptor {
+            template_id: tid,
+            structural_slot_id: sid,
+            component_kind: comp_kind,
+            label: label,
+            section_chain: secs,
+            has_row_text_slot: has_row,
+            row_text_slot: row_slot,
+            value_domain: vdom,
+            has_policy_kind: true,
+            policy_kind: pol,
+            confirmation_prompt: conf_prompt,
+            origin: ORIGIN_UNKNOWN,
+            agent_flags: aflags,
+            actions: actions,
+        },
+        has_output_mask: has_om,
+        output_mask: om_val,
+        source_span: span_opt,
+    })
+}
+
+fn read_sidecar_with_expected_view_digest(expected_view_digest: String, sidecar_json: String) -> Result[AgentSidecar, String] {
+    match validate_json_bytes(sidecar_json) {
+        Ok(_) => {},
+        Err(_) => { return Err("invalid agent sidecar JSON bytes") },
+    }
+    let doc = try parse_json_doc(sidecar_json)
+    let req = Vec[String].with_capacity(5)
+    req.push("schema")
+    req.push("view_digest")
+    req.push("schema_digest")
+    req.push("policy_digest")
+    req.push("nodes")
+    let _ = try check_obj_members(doc, doc.root, req, Vec[String].new())
+
+    if doc.text(doc.at(doc.root, "schema")) != AGENT_SCHEMA_VERSION {
+        return Err("unsupported agent sidecar schema")
+    }
+    if doc.text(doc.at(doc.root, "view_digest")) != expected_view_digest {
+        return Err("agent view_digest mismatch")
+    }
+
+    let nodes_arr = doc.at(doc.root, "nodes")
+    if !doc.is_array(nodes_arr) { return Err("expected agent schema array") }
+    let nodes = Vec[AgentSchemaNode].with_capacity(doc.arr_len(nodes_arr))
+    let mut i: i64 = 0
+    while i < doc.arr_len(nodes_arr) {
+        let node = try read_sidecar_node(doc, doc.arr_at(nodes_arr, i))
+        if !is_visible_agent_node(node) {
+            return Err("Hidden agent node in sidecar")
+        }
+        let _ = try validate_agent_schema_node(node)
+        nodes.push(node)
+        i = i + 1
+    }
+    let _ = try sort_and_check_unique_nodes(nodes)
+    let schema_raw = sha256_raw_str(try nodes_json_agent(nodes, PROJ_SCHEMA))
+    if doc.text(doc.at(doc.root, "schema_digest")) != digest_to_hex(schema_raw) {
+        return Err("agent schema_digest mismatch")
+    }
+    let p_hex = doc.text(doc.at(doc.root, "policy_digest"))
+    let Some(policy_raw) = hex_to_raw32(p_hex) else {
+        return Err("invalid agent policy_digest")
+    }
+    return Ok(AgentSidecar {
+        nodes: nodes,
+        digests: AgentSchemaDigests {
+            schema: schema_raw,
+            policy: policy_raw,
+        },
+    })
+}
+
+pub fn read_agent_sidecar(view_artifact: String, sidecar_json: String) -> Result[AgentSidecar, String] {
+    return read_sidecar_with_expected_view_digest(sha256_hex(view_artifact), sidecar_json)
+}
+
+pub fn read_agent_sidecar_bytes(view_artifact: Vec[u8], sidecar_json: String) -> Result[AgentSidecar, String] {
+    return read_sidecar_with_expected_view_digest(agent_sha256_hex_vec(view_artifact), sidecar_json)
+}
+
+fn spans_equal(a: Option[SourceSpan], b: Option[SourceSpan]) -> bool {
+    match a {
+        Some(sa) => {
+            match b {
+                Some(sb) => {
+                    return sa.file == sb.file && sa.line == sb.line && sa.col == sb.col &&
+                           sa.end_line == sb.end_line && sa.end_col == sb.end_col
+                },
+                None => { return false },
+            }
+        },
+        None => {
+            return match b { Some(_) => false, None => true }
+        },
+    }
+}
+
+pub fn verify_view_hir_agent_sidecar(trusted_view_hir_json: String, sidecar_json: String) -> Result[AgentSidecar, String] {
+    let sidecar = try read_agent_sidecar(trusted_view_hir_json, sidecar_json)
+    let unit = try parse_view_hir_json(trusted_view_hir_json)
+    let trusted = try project_agent_schema(unit, true)
+    let expected = try compute_agent_schema_digests(trusted)
+    let mut visible_count: i64 = 0
+    let mut i: i64 = 0
+    while i < trusted.len() {
+        if is_visible_agent_node(trusted.get(i) ?? empty_agent_schema_node()) {
+            visible_count = visible_count + 1
+        }
+        i = i + 1
+    }
+    if sidecar.nodes.len() != visible_count || !bytes_equal(sidecar.digests.schema, expected.schema) {
+        return Err("agent schema_digest differs from trusted ViewHIR")
+    }
+    if !bytes_equal(sidecar.digests.policy, expected.policy) {
+        return Err("agent policy_digest differs from trusted ViewHIR")
+    }
+    let mut si: i64 = 0
+    i = 0
+    while i < trusted.len() {
+        let tnode = trusted.get(i) ?? empty_agent_schema_node()
+        if is_visible_agent_node(tnode) {
+            let snode = sidecar.nodes.get(si) ?? empty_agent_schema_node()
+            si = si + 1
+            match snode.source_span {
+                Some(_) => {
+                    if !spans_equal(snode.source_span, tnode.source_span) {
+                        return Err("agent source span differs from trusted ViewHIR")
+                    }
+                },
+                None => {},
+            }
+        }
+        i = i + 1
+    }
+    return Ok(sidecar)
+}

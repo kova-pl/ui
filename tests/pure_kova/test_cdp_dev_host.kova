@@ -1,0 +1,448 @@
+//! Comprehensive Pure-Kova unit & integration test suite for `x.dev.*` (KOV-1454):
+//! `x.dev.ws_http`, `x.dev.fast_refresh`, `x.dev.dev_session`, `x.dev.cdp_router`, and `x.dev.cdp_handlers`.
+
+package tests.pure_kova.test_cdp_dev_host
+
+import std.collections.{Vec}
+import std.process.{exit}
+import std.text.{byte_len}
+import x.dev.cdp_handlers.{
+    ProcessOwnershipCandidate, evaluate_capture_pixel_tolerance_ptr, install_all_cdp_handlers,
+}
+import x.dev.cdp_router.{CdpRouter, cdp_router_new}
+import x.dev.dev_session.{
+    HostBackendKind, default_launch_config, dev_session_new,
+}
+import x.dev.fast_refresh.{
+    ArtifactContract, AsyncDeliveryStatus, DevHostState, FastRefreshPath, InstanceKey,
+    KviewSourceMap, KviewSourceMapEntry, LifecycleBudgetStatus, MigrationError, RefreshStatus,
+    SnapshotField, SourceLocation, SourceOrigin, StateSchema, StateSchemaField, StateSnapshot,
+    TrapKind, TrapRecord, TriggerEvent, UiCompatibilityAction, UiLifecycleBudget, UiOwnerSpec,
+    UiUpdateDescriptor, classify_refresh_path, dev_isolation_controller_new,
+    fast_refresh_coordinator_new, generation_library_pool_new, migrate_state_snapshot,
+    native_ui_lifecycle_adapter_new,
+}
+import x.dev.ws_http.{
+    WsFrameStatus, append_ws_masked_frame, compute_websocket_accept_key,
+    decode_websocket_frame_raw, extract_query_param, i64_to_str, jdoc_parse, rawbuf_append_str,
+    rawbuf_free, rawbuf_new, sha256_hex_ptr, str_contains, try_parse_http_from_rawbuf,
+}
+import x.pal.sys.{
+    alloc_cstr, kova_pal_calloc, kova_pal_free,
+}
+
+fn tcdh_assert(cond: bool, label: String) -> void {
+    if !cond {
+        println("[FAIL] test_cdp_dev_host: " + label)
+        exit(1)
+    }
+}
+
+fn tcdh_test_ws_http_and_json() -> void {
+    // RFC 6455 Section 4.2.2 test vector
+    let accept = compute_websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    tcdh_assert(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455 Sec-WebSocket-Accept vector")
+
+    // Masked WebSocket frame with 0x00 NUL bytes in mask key (0x00FF00AA)
+    let mut tx = rawbuf_new(256)
+    let payload = "{\"id\":42,\"method\":\"Browser.getVersion\"}"
+    tx = append_ws_masked_frame(tx, 0x1, payload, 0x00FF00AA)
+    let decoded = decode_websocket_frame_raw(tx, true)
+    tcdh_assert(decoded.status == WsFrameStatus.Ok, "masked WS frame decode status")
+    tcdh_assert(decoded.fin && decoded.opcode == 0x1, "masked WS frame fin + text opcode")
+    tcdh_assert(decoded.payload_text == payload, "masked WS frame payload roundtrip with NUL mask")
+    rawbuf_free(tx)
+
+    // HTTP/1.1 upgrade request parsing + query decoding
+    let mut hrx = rawbuf_new(256)
+    hrx = rawbuf_append_str(
+        hrx,
+        "GET /devtools/page/tgt_123?role=observer&label=hello%20world HTTP/1.1\r\n" +
+        "Host: 127.0.0.1:9222\r\n" +
+        "Upgrade: WebSocket\r\n" +
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )
+    let hparsed = try_parse_http_from_rawbuf(hrx)
+    tcdh_assert(hparsed.found && hparsed.method == "GET", "HTTP request parsed")
+    tcdh_assert(hparsed.path == "/devtools/page/tgt_123", "HTTP request path")
+    tcdh_assert(hparsed.upgrade_lower == "websocket", "HTTP upgrade header lowercased")
+    tcdh_assert(extract_query_param(hparsed.query, "role") == "observer", "query param role")
+    tcdh_assert(extract_query_param(hparsed.query, "label") == "hello world", "query param url_decode")
+    rawbuf_free(hrx)
+
+    // SHA-256 over raw pointer ("abc")
+    let abc_p = alloc_cstr("abc")
+    let abc_sha = sha256_hex_ptr(abc_p, 3)
+    unsafe { kova_pal_free(abc_p) }
+    tcdh_assert(
+        abc_sha == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "FIPS 180-4 SHA-256('abc') vector",
+    )
+
+    // Arena JSON parser
+    let doc = match jdoc_parse("{\"id\":7,\"ok\":true,\"nested\":{\"msg\":\"hi\\nworld\"},\"arr\":[10,20]}") {
+        Ok(d) => d,
+        Err(e) => {
+            tcdh_assert(false, "jdoc_parse failed: " + e)
+            return
+        },
+    }
+    tcdh_assert(doc.i64_or(doc.at(doc.root, "id"), 0) == 7, "jdoc int field")
+    tcdh_assert(doc.flag(doc.at(doc.root, "ok")), "jdoc bool field")
+    let nested = doc.at(doc.root, "nested")
+    tcdh_assert(doc.str_val(doc.at(nested, "msg")) == "hi\nworld", "jdoc escaped string")
+    tcdh_assert(doc.items(doc.at(doc.root, "arr")).len() == 2, "jdoc array len")
+}
+
+fn tcdh_test_fast_refresh_and_lifecycle_adapter() -> void {
+    let c0 = ArtifactContract {
+        view_hir_digest: 100,
+        code_cgu_digest: 200,
+        state_layout_fingerprint: 300,
+        callback_sig_digest: 400,
+        capture_contract_digest: 500,
+    }
+    let c_same_code = ArtifactContract {
+        view_hir_digest: 101,
+        code_cgu_digest: 200,
+        state_layout_fingerprint: 300,
+        callback_sig_digest: 400,
+        capture_contract_digest: 500,
+    }
+    let c_code_changed = ArtifactContract {
+        view_hir_digest: 102,
+        code_cgu_digest: 201,
+        state_layout_fingerprint: 300,
+        callback_sig_digest: 400,
+        capture_contract_digest: 500,
+    }
+    let c_layout_changed = ArtifactContract {
+        view_hir_digest: 103,
+        code_cgu_digest: 202,
+        state_layout_fingerprint: 301,
+        callback_sig_digest: 400,
+        capture_contract_digest: 500,
+    }
+    tcdh_assert(classify_refresh_path(c0, c_same_code) == FastRefreshPath.Path0, "Path0 classification")
+    tcdh_assert(classify_refresh_path(c0, c_code_changed) == FastRefreshPath.PathA, "PathA classification")
+    tcdh_assert(classify_refresh_path(c0, c_layout_changed) == FastRefreshPath.PathB, "PathB classification")
+
+    // Path B state snapshot migration
+    let ik = InstanceKey { component_id: 1, has_row_key: false, row_key: "" }
+    let src_fields = Vec[SnapshotField].new()
+    src_fields.push(SnapshotField {
+        instance_key: ik,
+        declaring_type: "CounterView",
+        field_name: "count",
+        codec_id: 1,
+        is_signal: true,
+        has_shared_signal_id: true,
+        shared_signal_id: 99,
+        value_bytes: "42",
+    })
+    let schema_fields = Vec[StateSchemaField].new()
+    schema_fields.push(StateSchemaField {
+        instance_key: ik,
+        declaring_type: "CounterView",
+        field_name: "count",
+        codec_id: 1,
+        is_signal: true,
+        required: true,
+        has_default_value: false,
+        default_value: "",
+    })
+    schema_fields.push(StateSchemaField {
+        instance_key: ik,
+        declaring_type: "CounterView",
+        field_name: "subtitle",
+        codec_id: 2,
+        is_signal: false,
+        required: true,
+        has_default_value: true,
+        default_value: "default_sub",
+    })
+    let mig = migrate_state_snapshot(
+        StateSnapshot { fields: src_fields },
+        StateSchema { fields: schema_fields },
+    )
+    tcdh_assert(mig.error == MigrationError.NoneErr, "Path B migration succeeds with default")
+    tcdh_assert(mig.snapshot.fields.len() == 2, "Path B migrated field count")
+    tcdh_assert(mig.snapshot.fields.index_get(0).value_bytes == "42", "Path B preserved count")
+    tcdh_assert(mig.snapshot.fields.index_get(1).value_bytes == "default_sub", "Path B populated default")
+
+    // Coordinator & Redbox trap rollback
+    let iso = dev_isolation_controller_new(1)
+    let coord = fast_refresh_coordinator_new(iso, 1, c0)
+    let pub_res = coord.publish_refresh(2, c_code_changed, None, None)
+    tcdh_assert(pub_res.status == RefreshStatus.Published, "Coordinator publish gen 2")
+    tcdh_assert(coord.active_generation() == 2, "Coordinator active gen == 2")
+
+    let smap_entries = Vec[KviewSourceMapEntry].new()
+    smap_entries.push(KviewSourceMapEntry {
+        pc: 12,
+        location: SourceLocation { file: "app/counter.kova", line: 44, col: 9 },
+    })
+    let trap = TrapRecord {
+        trap_kind: TrapKind.BoundsCheck,
+        has_kview_pc: true,
+        kview_pc: 12,
+        native_location: SourceLocation { file: "", line: 0, col: 0 },
+        message: "index out of bounds",
+        component_stack: Vec[String].new(),
+        trigger_events: Vec[TriggerEvent].new(),
+    }
+    tcdh_assert(
+        coord.rollback_active_trap(2, trap, Some(KviewSourceMap { entries: smap_entries })),
+        "rollback_active_trap to gen 1",
+    )
+    tcdh_assert(coord.active_generation() == 1, "rolled back to LKG gen 1")
+    tcdh_assert(iso.state() == DevHostState.RedboxIsolated, "RedboxIsolated state")
+    match iso.active_redbox() {
+        Some(rb) => {
+            tcdh_assert(rb.source_origin == SourceOrigin.KviewSmap && rb.source.line == 44, "KviewSmap trap resolution")
+        },
+        None => { tcdh_assert(false, "expected active RedboxDiagnostic") },
+    }
+
+    // NativeUiLifecycleAdapter
+    let pool = generation_library_pool_new()
+    tcdh_assert(!pool.is_leased(1), "empty dynlib pool")
+    let adapter = native_ui_lifecycle_adapter_new(coord, UiLifecycleBudget {
+        max_live_owners: 8,
+        max_in_flight_tasks: 1,
+        max_retained_retired_generations: 1,
+        queue_when_async_full: true,
+    })
+    let owner_id = adapter.mount_control(UiOwnerSpec {
+        stable_key: "input_email",
+        control_kind: "Input",
+        schema_fingerprint: 10,
+        initializer_fingerprint: 20,
+        input_fingerprint: 30,
+        initial_value: "a@kova.dev",
+    })
+    tcdh_assert(owner_id > 0, "mount_control succeeded")
+    let (st1, task1) = adapter.start_async_task(owner_id)
+    let (st2, task2) = adapter.start_async_task(owner_id)
+    tcdh_assert(st1 == LifecycleBudgetStatus.Admitted && task1 > 0, "task1 admitted")
+    tcdh_assert(st2 == LifecycleBudgetStatus.Queued && task2 > 0, "task2 queued under cap")
+
+    let pub3 = coord.publish_refresh(3, c_code_changed, None, None)
+    tcdh_assert(pub3.status == RefreshStatus.Published, "Coordinator publish gen 3")
+    let rec_upd = adapter.reconcile_owner_update(owner_id, UiUpdateDescriptor {
+        abi_compatible: true,
+        closure_capture_compatible: true,
+        metadata_known: true,
+        new_schema_fingerprint: 10,
+        new_initializer_fingerprint: 20,
+        new_initial_value: "init",
+        explicit_reset: false,
+    })
+    tcdh_assert(rec_upd.action == UiCompatibilityAction.PreserveState, "PreserveState on compatible update")
+    tcdh_assert(
+        adapter.complete_async_task(task1, "stale") == AsyncDeliveryStatus.RejectedStaleGeneration,
+        "stale generation async completion rejected",
+    )
+}
+
+fn tcdh_send_rpc(
+    router: CdpRouter,
+    cid: u64,
+    id: i64,
+    session_id: String,
+    method: String,
+    params_json: String,
+) -> String {
+    let sid_part = if byte_len(session_id) > 0 {
+        ",\"sessionId\":\"" + session_id + "\""
+    } else {
+        ""
+    }
+    let msg = "{\"id\":" + i64_to_str(id) + sid_part +
+              ",\"method\":\"" + method + "\",\"params\":" + params_json + "}"
+    return router.handle_message(cid, msg).reply
+}
+
+fn tcdh_test_router_and_all_cdp_handlers() -> void {
+    let session = dev_session_new("wt_purekova_01", "/tmp/wt_purekova_01", "PureKovaApp", HostBackendKind.Gtk4)
+    let mut cfg = default_launch_config()
+    cfg.worktree_id = "wt_purekova_01"
+    cfg.worktree_root = "/tmp/wt_purekova_01"
+    cfg.application_run_id = "run_purekova_0001"
+    cfg.source_revision = "rev_init_001"
+    cfg.build_identity = "bld_init_001"
+    cfg.endpoint_host = "127.0.0.1"
+    cfg.endpoint_port = 19222
+    cfg.endpoint_bind_verified = true
+    cfg.pid = 4242
+    cfg.start_time_ns = 1000000000
+    cfg.run_token = "tok_purekova_01"
+    cfg.profile_dir = "/tmp/wt_purekova_01/.profile/run_purekova_0001"
+
+    match session.launch(cfg) {
+        Ok(_) => {},
+        Err(e) => { tcdh_assert(false, "session.launch failed: " + e) },
+    }
+    let router = cdp_router_new(session)
+    let suite = install_all_cdp_handlers(session, router)
+
+    // Discovery JSON checks
+    tcdh_assert(str_contains(router.http_json_version(), "KovaUI/0.4.5-dev"), "/json/version product")
+    tcdh_assert(str_contains(router.http_json_list(), "/devtools/page/"), "/json/list page endpoint")
+    tcdh_assert(str_contains(router.http_json_protocol(), "kova.ui.cdp_capabilities.v1"), "/json/protocol schema")
+
+    let main_tid = session.live_windows().index_get(0).target_id
+    let (ctrl_cid, _) = router.connect_browser_client("run_purekova_0001")
+    let (obs_cid, _) = router.connect_browser_client("run_purekova_0001")
+    tcdh_assert(ctrl_cid > 0 && obs_cid > 0, "browser clients connected")
+
+    // Attach controller & observer
+    let attach_ctrl = tcdh_send_rpc(
+        router, ctrl_cid, 1, "", "Target.attachToTarget",
+        "{\"targetId\":\"" + main_tid + "\",\"role\":\"controller\"}",
+    )
+    let ctrl_doc = match jdoc_parse(attach_ctrl) {
+        Ok(d) => d,
+        Err(_) => { tcdh_assert(false, "parse ctrl attach"); return },
+    }
+    let ctrl_sid = ctrl_doc.str_val(ctrl_doc.at(ctrl_doc.at(ctrl_doc.root, "result"), "sessionId"))
+    tcdh_assert(byte_len(ctrl_sid) > 0, "controller session attached")
+
+    let attach_obs = tcdh_send_rpc(
+        router, obs_cid, 2, "", "Target.attachToTarget",
+        "{\"targetId\":\"" + main_tid + "\"}",
+    )
+    let obs_doc = match jdoc_parse(attach_obs) {
+        Ok(d) => d,
+        Err(_) => { tcdh_assert(false, "parse obs attach"); return },
+    }
+    let obs_sid = obs_doc.str_val(obs_doc.at(obs_doc.at(obs_doc.root, "result"), "sessionId"))
+    tcdh_assert(byte_len(obs_sid) > 0 && obs_sid != ctrl_sid, "observer session attached automatically")
+
+    // Observer blocked on mutation, allowed on DOM/AX/Screenshot
+    let obs_mut = tcdh_send_rpc(
+        router, obs_cid, 3, obs_sid, "KovaDev.dispatch",
+        "{\"action\":\"button.click\",\"payload\":\"\"}",
+    )
+    tcdh_assert(str_contains(obs_mut, "OBSERVER_READ_ONLY"), "observer blocked from KovaDev.dispatch mutation")
+
+    // DOM + Redaction + Provenance + ResolveNode
+    let _ = tcdh_send_rpc(
+        router, ctrl_cid, 4, ctrl_sid, "KovaDev.configureRenderDiagnostics",
+        "{\"enabled\":true,\"protectedInstanceIds\":[\"inst_input_primary\"]}",
+    )
+    let dom_res = tcdh_send_rpc(router, obs_cid, 5, obs_sid, "DOM.getDocument", "{\"depth\":-1}")
+    tcdh_assert(str_contains(dom_res, "[REDACTED]"), "protected input redacted in DOM.getDocument")
+    let _ = tcdh_send_rpc(
+        router, ctrl_cid, 6, ctrl_sid, "KovaDev.configureRenderDiagnostics",
+        "{\"enabled\":false,\"protectedInstanceIds\":[]}",
+    )
+
+    // Mouse press + release over IncrementButton (y in [28, 60), x in [0, 180))
+    let mp = tcdh_send_rpc(
+        router, ctrl_cid, 7, ctrl_sid, "Input.dispatchMouseEvent",
+        "{\"type\":\"mousePressed\",\"x\":40,\"y\":40,\"button\":\"left\"}",
+    )
+    let mr = tcdh_send_rpc(
+        router, ctrl_cid, 8, ctrl_sid, "Input.dispatchMouseEvent",
+        "{\"type\":\"mouseReleased\",\"x\":40,\"y\":40,\"button\":\"left\"}",
+    )
+    tcdh_assert(!str_contains(mp, "\"error\"") && !str_contains(mr, "\"error\""), "mouse click succeeded")
+    tcdh_assert(session.app_snapshot(main_tid).button_clicks == 1, "button_clicks incremented to 1")
+
+    // Screenshot + Capture receipt + GPU device loss auto-recovery
+    let _ = tcdh_send_rpc(router, ctrl_cid, 9, ctrl_sid, "KovaDev.injectGpuDeviceLoss", "{\"autoRecover\":true}")
+    let cap_reply = tcdh_send_rpc(router, obs_cid, 10, obs_sid, "Page.captureScreenshot", "{\"format\":\"png\"}")
+    tcdh_assert(str_contains(cap_reply, "\"data\":\"iVBORw0KGgo"), "PNG base64 header in Page.captureScreenshot")
+    let rec_reply = tcdh_send_rpc(router, ctrl_cid, 11, ctrl_sid, "KovaDev.getLastCaptureReceipt", "{}")
+    tcdh_assert(str_contains(rec_reply, "\"gpu_device_lost_recovered\":true"), "GPU device loss auto-recovered")
+
+    // Pixel tolerance helper check
+    let p_a = unsafe { kova_pal_calloc(16, 1) }
+    let p_b = unsafe { kova_pal_calloc(16, 1) }
+    unsafe { ptr_store[u8](p_b as i64, 0, 2) }
+    let tol = evaluate_capture_pixel_tolerance_ptr(p_a, 16, p_b, 16, 4, 2.0)
+    unsafe {
+        kova_pal_free(p_a)
+        kova_pal_free(p_b)
+    }
+    tcdh_assert(tol.ok && tol.within_tolerance && tol.max_channel_diff == 2, "pixel tolerance report")
+
+    // Incremental refresh + cold-start parity check
+    let inc_reply = tcdh_send_rpc(
+        router, ctrl_cid, 12, ctrl_sid, "KovaDev.applyIncrementalRefresh",
+        "{\"sourceRevision\":\"rev_002\",\"buildIdentity\":\"bld_002\",\"editCategory\":\"copy\",\"prependedBannerText\":\"Hot Banner\"}",
+    )
+    tcdh_assert(str_contains(inc_reply, "\"actualStrategy\":\"keyed_incremental_patch\""), "incremental refresh keyed patch")
+    let parity_reply = tcdh_send_rpc(router, ctrl_cid, 13, ctrl_sid, "KovaDev.verifyCleanStartParity", "{}")
+    tcdh_assert(
+        str_contains(parity_reply, "\"ok\":true") &&
+        str_contains(parity_reply, "\"rgbaMatch\":true") &&
+        str_contains(parity_reply, "\"semanticMatch\":true"),
+        "100% clean cold-start RGBA & semantic parity",
+    )
+
+    // Resource budget & ownership reaper safety
+    tcdh_assert(suite.reserve_evidence_bytes(4096), "reserve_evidence_bytes")
+    let verdict_ok = suite.verify_process_ownership(ProcessOwnershipCandidate {
+        worktree_id: "wt_purekova_01",
+        application_run_id: "run_purekova_0001",
+        pid: 4242,
+        start_time_ns: 1000000500,
+        run_token: "tok_purekova_01",
+    }, 1000000000)
+    let verdict_cross = suite.verify_process_ownership(ProcessOwnershipCandidate {
+        worktree_id: "wt_other_99",
+        application_run_id: "run_purekova_0001",
+        pid: 4242,
+        start_time_ns: 1000000000,
+        run_token: "tok_purekova_01",
+    }, 1000000000)
+    tcdh_assert(verdict_ok == "owned_and_verified", "verify_process_ownership positive")
+    tcdh_assert(verdict_cross == "rejected_cross_worktree_or_run", "verify_process_ownership cross-worktree blocked")
+
+    // Multi-file edit-batch atomic snapshot freeze + artifact completion + frame composition
+    let sub_reply = tcdh_send_rpc(
+        router, ctrl_cid, 14, ctrl_sid, "KovaDev.submitEditBatch",
+        "{\"batchId\":\"b1\",\"declaredFiles\":[\"app/a.kova\",\"app/b.kova\"],\"inlineFiles\":[{\"relativePath\":\"app/a.kova\",\"content\":\"fn a() {}\"},{\"relativePath\":\"app/b.kova\",\"content\":\"fn b() {}\"}],\"isCheckpoint\":true}",
+    )
+    tcdh_assert(str_contains(sub_reply, "\"stage\":\"submitted\""), "edit-batch submitted")
+    let comp_reply = tcdh_send_rpc(
+        router, ctrl_cid, 15, ctrl_sid, "KovaDev.completeEditBatchArtifact",
+        "{\"batchSeq\":1,\"compileOk\":true,\"compileMs\":4.5}",
+    )
+    tcdh_assert(
+        str_contains(comp_reply, "\"stage\":\"artifact_ready\"") &&
+        str_contains(comp_reply, "\"frameRefreshed\":false"),
+        "compile completion does not falsely claim frameRefreshed",
+    )
+    let load_reply = tcdh_send_rpc(
+        router, ctrl_cid, 16, ctrl_sid, "KovaDev.loadReadyEditBatches",
+        "{\"composeFrame\":true}",
+    )
+    tcdh_assert(
+        str_contains(load_reply, "\"loadedCount\":1") &&
+        str_contains(load_reply, "\"frameRefreshed\":true"),
+        "loadReadyEditBatches composed frame at observation barrier",
+    )
+
+    let _ = router.disconnect_client(obs_cid)
+    let _ = router.disconnect_client(ctrl_cid)
+    let _ = router.shutdown_session()
+}
+
+fn tcdh_run_all() -> void {
+    tcdh_test_ws_http_and_json()
+    tcdh_test_fast_refresh_and_lifecycle_adapter()
+    tcdh_test_router_and_all_cdp_handlers()
+    println("[PASS] test_cdp_dev_host.kova: all Pure-Kova CDP & Dev-Host checks passed")
+}
+
+fn main() -> void {
+    tcdh_run_all()
+}
+
+@test("pure kova ws_http, fast_refresh, dev_session, cdp_router, and cdp_handlers suite")
+fn test_cdp_dev_host_suite() {
+    tcdh_run_all()
+}

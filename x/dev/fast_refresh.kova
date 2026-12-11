@@ -1,0 +1,1218 @@
+//! Pure-Kova migration of `fast_refresh.hpp/.cpp`, `redbox_stream.hpp/.cpp`, and
+//! `native_ui_lifecycle_adapter.hpp/.cpp` (KOV-1454).
+
+package x.dev.fast_refresh
+
+import std.collections.{HashMap, Vec}
+import std.text.{byte_at, byte_len}
+import x.dev.ws_http.{i64_to_str, u64_to_str}
+import x.pal.sys.{
+    alloc_cstr, kova_pal_dynlib_close, kova_pal_dynlib_open, kova_pal_dynlib_symbol, kova_pal_free,
+}
+
+// ============================================================================
+// Fast Refresh Path Classification & Artifact Contracts
+// ============================================================================
+
+pub enum FastRefreshPath {
+    Path0,
+    PathA,
+    PathB,
+}
+
+pub fn fast_refresh_path_name(p: FastRefreshPath) -> String {
+    return match p {
+        FastRefreshPath.Path0 => "path0",
+        FastRefreshPath.PathA => "path_a",
+        FastRefreshPath.PathB => "path_b",
+    }
+}
+
+pub struct ArtifactContract {
+    pub view_hir_digest: u64,
+    pub code_cgu_digest: u64,
+    pub state_layout_fingerprint: u64,
+    pub callback_sig_digest: u64,
+    pub capture_contract_digest: u64,
+}
+
+pub fn classify_refresh_path(old_c: ArtifactContract, new_c: ArtifactContract) -> FastRefreshPath {
+    if old_c.state_layout_fingerprint != new_c.state_layout_fingerprint ||
+       old_c.callback_sig_digest != new_c.callback_sig_digest ||
+       old_c.capture_contract_digest != new_c.capture_contract_digest {
+        return FastRefreshPath.PathB
+    }
+    if old_c.code_cgu_digest == new_c.code_cgu_digest {
+        return FastRefreshPath.Path0
+    }
+    return FastRefreshPath.PathA
+}
+
+// ============================================================================
+// Generation Dynamic Library Pool (`kova_pal_dynlib_*`)
+// ============================================================================
+
+pub struct LibraryLease {
+    pub generation: u64,
+    pub handle: usize,
+    pub valid: bool,
+}
+
+impl LibraryLease {
+    pub fn symbol(self, name: String) -> Option[usize] {
+        if !self.valid || self.handle == 0 || byte_len(name) == 0 {
+            return None
+        }
+        let mut i: i64 = 0
+        while i < byte_len(name) {
+            if byte_at(name, i) == 0 { return None }
+            i = i + 1
+        }
+        let cname = alloc_cstr(name)
+        if cname == 0 { return None }
+        let sym = unsafe { kova_pal_dynlib_symbol(self.handle, cname) }
+        unsafe { kova_pal_free(cname) }
+        if sym == 0 { return None }
+        return Some(sym)
+    }
+
+    pub fn evacuate_static_string(self, text: String) -> Option[String] {
+        if !self.valid || self.handle == 0 {
+            return None
+        }
+        return Some(text + "")
+    }
+}
+
+struct FrDynlibPoolState {
+    handles: HashMap[u64, usize],
+    refcounts: HashMap[u64, u32],
+}
+
+pub struct GenerationLibraryPool {
+    cell: Vec[FrDynlibPoolState],
+}
+
+pub fn generation_library_pool_new() -> GenerationLibraryPool {
+    let cell = Vec[FrDynlibPoolState].new()
+    cell.push(FrDynlibPoolState {
+        handles: HashMap[u64, usize].new(),
+        refcounts: HashMap[u64, u32].new(),
+    })
+    return GenerationLibraryPool { cell: cell }
+}
+
+impl GenerationLibraryPool {
+    pub fn is_leased(self, generation: u64) -> bool {
+        let st = self.cell.index_get(0)
+        let rc = st.refcounts.get(generation) ?? (0 as u32)
+        return rc > 0
+    }
+
+    pub fn load(self, generation: u64, path: String) -> Result[LibraryLease, String] {
+        if byte_len(path) == 0 {
+            return Err("invalid generation library path")
+        }
+        let mut i: i64 = 0
+        while i < byte_len(path) {
+            if byte_at(path, i) == 0 {
+                return Err("invalid generation library path")
+            }
+            i = i + 1
+        }
+        if self.is_leased(generation) {
+            return Err("generation library already leased: " + u64_to_str(generation))
+        }
+        let cpath = alloc_cstr(path)
+        if cpath == 0 {
+            return Err("alloc_cstr failed")
+        }
+        let h = unsafe { kova_pal_dynlib_open(cpath) }
+        unsafe { kova_pal_free(cpath) }
+        if h == 0 {
+            return Err("dynlib_open failed: " + path)
+        }
+        let st = self.cell.index_get(0)
+        let _ = st.handles.insert(generation, h)
+        let _ = st.refcounts.insert(generation, 1 as u32)
+        return Ok(LibraryLease { generation: generation, handle: h, valid: true })
+    }
+
+    pub fn retain(self, generation: u64) -> bool {
+        let st = self.cell.index_get(0)
+        let rc = st.refcounts.get(generation) ?? (0 as u32)
+        if rc == 0 { return false }
+        let _ = st.refcounts.insert(generation, rc + 1)
+        return true
+    }
+
+    pub fn release(self, generation: u64) -> bool {
+        let st = self.cell.index_get(0)
+        let rc = st.refcounts.get(generation) ?? (0 as u32)
+        if rc == 0 { return false }
+        if rc == 1 {
+            let h = st.handles.remove(generation) ?? (0 as usize)
+            let _ = st.refcounts.remove(generation)
+            if h != 0 {
+                unsafe { kova_pal_dynlib_close(h) }
+            }
+            return true
+        }
+        let _ = st.refcounts.insert(generation, rc - 1)
+        return true
+    }
+}
+
+// ============================================================================
+// State Snapshot & Schema Migration (Path B)
+// ============================================================================
+
+pub struct InstanceKey {
+    pub component_id: u64,
+    pub has_row_key: bool,
+    pub row_key: String,
+}
+
+pub struct SnapshotField {
+    pub instance_key: InstanceKey,
+    pub declaring_type: String,
+    pub field_name: String,
+    pub codec_id: u32,
+    pub is_signal: bool,
+    pub has_shared_signal_id: bool,
+    pub shared_signal_id: u64,
+    pub value_bytes: String,
+}
+
+pub struct StateSnapshot {
+    pub fields: Vec[SnapshotField],
+}
+
+pub struct StateSchemaField {
+    pub instance_key: InstanceKey,
+    pub declaring_type: String,
+    pub field_name: String,
+    pub codec_id: u32,
+    pub is_signal: bool,
+    pub required: bool,
+    pub has_default_value: bool,
+    pub default_value: String,
+}
+
+pub struct StateSchema {
+    pub fields: Vec[StateSchemaField],
+}
+
+pub enum MigrationError {
+    NoneErr,
+    MissingRequiredDefault,
+    InvalidSnapshot,
+    InvalidSchema,
+}
+
+pub struct StateMigrationResult {
+    pub snapshot: StateSnapshot,
+    pub error: MigrationError,
+    pub diagnostic: String,
+}
+
+fn make_field_lookup_key(ik: InstanceKey, decl: String, fname: String, codec_id: u32) -> String {
+    let rk = if ik.has_row_key { "1:" + ik.row_key } else { "0:" }
+    return u64_to_str(ik.component_id) + "|" + rk + "|" + decl + "|" + fname + "|" + i64_to_str(codec_id as i64)
+}
+
+pub fn migrate_state_snapshot(source: StateSnapshot, target: StateSchema) -> StateMigrationResult {
+    let empty_snap = StateSnapshot { fields: Vec[SnapshotField].new() }
+    let exported = HashMap[String, i64].new()
+    let shared_codec = HashMap[u64, u32].new()
+    let shared_val = HashMap[u64, String].new()
+
+    let mut i: i64 = 0
+    while i < source.fields.len() {
+        let f = source.fields.index_get(i)
+        let k = make_field_lookup_key(f.instance_key, f.declaring_type, f.field_name, f.codec_id)
+        if exported.contains(k) {
+            return StateMigrationResult {
+                snapshot: empty_snap,
+                error: MigrationError.InvalidSnapshot,
+                diagnostic: "duplicate snapshot field: " + f.field_name,
+            }
+        }
+        let _ = exported.insert(k, i)
+        if f.has_shared_signal_id {
+            if !f.is_signal {
+                return StateMigrationResult {
+                    snapshot: empty_snap,
+                    error: MigrationError.InvalidSnapshot,
+                    diagnostic: "shared signal ID on a non-signal field",
+                }
+            }
+            if shared_codec.contains(f.shared_signal_id) {
+                let prev_c = shared_codec.get(f.shared_signal_id) ?? (0 as u32)
+                let prev_v = shared_val.get(f.shared_signal_id) ?? ""
+                if prev_c != f.codec_id || prev_v != f.value_bytes {
+                    return StateMigrationResult {
+                        snapshot: empty_snap,
+                        error: MigrationError.InvalidSnapshot,
+                        diagnostic: "inconsistent values for a shared signal ID",
+                    }
+                }
+            } else {
+                let _ = shared_codec.insert(f.shared_signal_id, f.codec_id)
+                let _ = shared_val.insert(f.shared_signal_id, f.value_bytes)
+            }
+        }
+        i = i + 1
+    }
+
+    let seen_schema = HashMap[String, bool].new()
+    let out_fields = Vec[SnapshotField].new()
+    let mut j: i64 = 0
+    while j < target.fields.len() {
+        let tf = target.fields.index_get(j)
+        let k = make_field_lookup_key(tf.instance_key, tf.declaring_type, tf.field_name, tf.codec_id)
+        if seen_schema.contains(k) {
+            return StateMigrationResult {
+                snapshot: empty_snap,
+                error: MigrationError.InvalidSchema,
+                diagnostic: "duplicate schema field: " + tf.field_name,
+            }
+        }
+        let _ = seen_schema.insert(k, true)
+        if exported.contains(k) {
+            let old_idx = exported.get(k) ?? 0
+            let old_f = source.fields.index_get(old_idx)
+            out_fields.push(SnapshotField {
+                instance_key: tf.instance_key,
+                declaring_type: tf.declaring_type,
+                field_name: tf.field_name,
+                codec_id: tf.codec_id,
+                is_signal: tf.is_signal,
+                has_shared_signal_id: tf.is_signal && old_f.has_shared_signal_id,
+                shared_signal_id: if tf.is_signal && old_f.has_shared_signal_id { old_f.shared_signal_id } else { 0 as u64 },
+                value_bytes: old_f.value_bytes,
+            })
+        } else if tf.has_default_value {
+            out_fields.push(SnapshotField {
+                instance_key: tf.instance_key,
+                declaring_type: tf.declaring_type,
+                field_name: tf.field_name,
+                codec_id: tf.codec_id,
+                is_signal: tf.is_signal,
+                has_shared_signal_id: false,
+                shared_signal_id: 0,
+                value_bytes: tf.default_value,
+            })
+        } else if tf.required {
+            return StateMigrationResult {
+                snapshot: empty_snap,
+                error: MigrationError.MissingRequiredDefault,
+                diagnostic: "missing required default for " + tf.declaring_type + "." + tf.field_name,
+            }
+        }
+        j = j + 1
+    }
+
+    return StateMigrationResult {
+        snapshot: StateSnapshot { fields: out_fields },
+        error: MigrationError.NoneErr,
+        diagnostic: "",
+    }
+}
+
+// ============================================================================
+// Redbox Diagnostics & `DevIsolationController`
+// ============================================================================
+
+pub enum TrapKind {
+    BoundsCheck,
+    DivZero,
+    IntOverflow,
+    Panic,
+    ViewBudget,
+    Runtime,
+}
+
+pub fn trap_kind_name(k: TrapKind) -> String {
+    return match k {
+        TrapKind.BoundsCheck => "BoundsCheck",
+        TrapKind.DivZero => "DivZero",
+        TrapKind.IntOverflow => "IntOverflow",
+        TrapKind.Panic => "Panic",
+        TrapKind.ViewBudget => "ViewBudget",
+        TrapKind.Runtime => "Runtime",
+    }
+}
+
+pub fn trap_kind_code(k: TrapKind) -> String {
+    return match k {
+        TrapKind.BoundsCheck => "kova.trap.bounds_check",
+        TrapKind.DivZero => "kova.trap.div_zero",
+        TrapKind.IntOverflow => "kova.trap.int_overflow",
+        TrapKind.Panic => "kova.trap.panic",
+        TrapKind.ViewBudget => "kova.trap.view_budget",
+        TrapKind.Runtime => "kova.trap.runtime",
+    }
+}
+
+pub enum SourceOrigin {
+    KviewSmap,
+    NativeDwarf,
+    Unresolved,
+}
+
+pub fn source_origin_name(o: SourceOrigin) -> String {
+    return match o {
+        SourceOrigin.KviewSmap => "kview_smap",
+        SourceOrigin.NativeDwarf => "native_dwarf",
+        SourceOrigin.Unresolved => "unresolved",
+    }
+}
+
+pub struct SourceLocation {
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+}
+
+pub struct TriggerEvent {
+    pub name: String,
+    pub event_id: u64,
+    pub sequence: u64,
+}
+
+pub struct TrapRecord {
+    pub trap_kind: TrapKind,
+    pub has_kview_pc: bool,
+    pub kview_pc: u32,
+    pub native_location: SourceLocation,
+    pub message: String,
+    pub component_stack: Vec[String],
+    pub trigger_events: Vec[TriggerEvent],
+}
+
+pub struct KviewSourceMapEntry {
+    pub pc: u32,
+    pub location: SourceLocation,
+}
+
+pub struct KviewSourceMap {
+    pub entries: Vec[KviewSourceMapEntry],
+}
+
+impl KviewSourceMap {
+    pub fn find(self, pc: u32) -> Option[SourceLocation] {
+        let mut lo: i64 = 0
+        let mut hi: i64 = self.entries.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let e = self.entries.index_get(mid)
+            if e.pc == pc {
+                return Some(e.location)
+            }
+            if e.pc < pc {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return None
+    }
+}
+
+pub struct ResolvedTrapSource {
+    pub location: SourceLocation,
+    pub origin: SourceOrigin,
+    pub has_kview_pc: bool,
+    pub kview_pc: u32,
+}
+
+pub fn resolve_view_trap(trap: TrapRecord, smap: Option[KviewSourceMap]) -> ResolvedTrapSource {
+    if trap.has_kview_pc {
+        match smap {
+            Some(m) => {
+                match m.find(trap.kview_pc) {
+                    Some(loc) => {
+                        return ResolvedTrapSource {
+                            location: loc,
+                            origin: SourceOrigin.KviewSmap,
+                            has_kview_pc: true,
+                            kview_pc: trap.kview_pc,
+                        }
+                    },
+                    None => {},
+                }
+            },
+            None => {},
+        }
+    }
+    if byte_len(trap.native_location.file) > 0 {
+        return ResolvedTrapSource {
+            location: trap.native_location,
+            origin: SourceOrigin.NativeDwarf,
+            has_kview_pc: trap.has_kview_pc,
+            kview_pc: trap.kview_pc,
+        }
+    }
+    return ResolvedTrapSource {
+        location: SourceLocation { file: "", line: 0, col: 0 },
+        origin: SourceOrigin.Unresolved,
+        has_kview_pc: trap.has_kview_pc,
+        kview_pc: trap.kview_pc,
+    }
+}
+
+pub struct RedboxDiagnostic {
+    pub title: String,
+    pub trap_kind: TrapKind,
+    pub code: String,
+    pub message: String,
+    pub source: SourceLocation,
+    pub source_origin: SourceOrigin,
+    pub has_kview_pc: bool,
+    pub kview_pc: u32,
+    pub rollback_generation: u64,
+}
+
+pub enum DevHostState {
+    Active,
+    RedboxIsolated,
+}
+
+struct IsolationState {
+    active_generation: u64,
+    last_good_generation: u64,
+    state: DevHostState,
+    has_redbox: bool,
+    redbox: RedboxDiagnostic,
+    warning: String,
+}
+
+pub struct DevIsolationController {
+    cell: Vec[IsolationState],
+}
+
+fn empty_redbox() -> RedboxDiagnostic {
+    return RedboxDiagnostic {
+        title: "",
+        trap_kind: TrapKind.Runtime,
+        code: "",
+        message: "",
+        source: SourceLocation { file: "", line: 0, col: 0 },
+        source_origin: SourceOrigin.Unresolved,
+        has_kview_pc: false,
+        kview_pc: 0,
+        rollback_generation: 0,
+    }
+}
+
+pub fn dev_isolation_controller_new(generation: u64) -> DevIsolationController {
+    let cell = Vec[IsolationState].new()
+    cell.push(IsolationState {
+        active_generation: generation,
+        last_good_generation: generation,
+        state: DevHostState.Active,
+        has_redbox: false,
+        redbox: empty_redbox(),
+        warning: "",
+    })
+    return DevIsolationController { cell: cell }
+}
+
+impl DevIsolationController {
+    pub fn active_generation(self) -> u64 { return self.cell.index_get(0).active_generation }
+    pub fn last_good_generation(self) -> u64 { return self.cell.index_get(0).last_good_generation }
+    pub fn state(self) -> DevHostState { return self.cell.index_get(0).state }
+    pub fn warning(self) -> String { return self.cell.index_get(0).warning }
+
+    pub fn active_redbox(self) -> Option[RedboxDiagnostic] {
+        let st = self.cell.index_get(0)
+        if !st.has_redbox { return None }
+        return Some(st.redbox)
+    }
+
+    pub fn on_isolated_trap(
+        self,
+        failing_gen: u64,
+        rollback_gen: u64,
+        trap: TrapRecord,
+        smap: Option[KviewSourceMap],
+    ) -> void {
+        let _ = failing_gen
+        let resolved = resolve_view_trap(trap, smap)
+        let diag = RedboxDiagnostic {
+            title: "Kova Redbox: " + trap_kind_name(trap.trap_kind),
+            trap_kind: trap.trap_kind,
+            code: trap_kind_code(trap.trap_kind),
+            message: trap.message,
+            source: resolved.location,
+            source_origin: resolved.origin,
+            has_kview_pc: resolved.has_kview_pc,
+            kview_pc: resolved.kview_pc,
+            rollback_generation: rollback_gen,
+        }
+        let mut st = self.cell.index_get(0)
+        st.active_generation = rollback_gen
+        st.last_good_generation = rollback_gen
+        st.state = DevHostState.RedboxIsolated
+        st.has_redbox = true
+        st.redbox = diag
+        st.warning = ""
+        let _ = self.cell.set(0, st)
+    }
+
+    pub fn on_generation_published(self, generation: u64, path: FastRefreshPath, latency_ms: u32) -> void {
+        let _ = path
+        let _ = latency_ms
+        let mut st = self.cell.index_get(0)
+        st.active_generation = generation
+        st.last_good_generation = generation
+        st.state = DevHostState.Active
+        st.has_redbox = false
+        st.redbox = empty_redbox()
+        st.warning = ""
+        let _ = self.cell.set(0, st)
+    }
+
+    pub fn on_refresh_rejected(self, attempted_gen: u64, path: FastRefreshPath, reason: String) -> void {
+        let mut st = self.cell.index_get(0)
+        st.active_generation = st.last_good_generation
+        let prefix = match path {
+            FastRefreshPath.Path0 => "Path 0 refresh rejected",
+            FastRefreshPath.PathA => "Path A refresh rejected",
+            FastRefreshPath.PathB => "Path B migration failed",
+        }
+        st.warning = prefix + " for generation " + u64_to_str(attempted_gen) + ": " + reason
+        let _ = self.cell.set(0, st)
+    }
+}
+
+// ============================================================================
+// `FastRefreshCoordinator` & `NativeUiLifecycleAdapter` (KOV-619 / UI F4)
+// ============================================================================
+
+pub enum RefreshStatus {
+    Published,
+    Busy,
+    StaleGeneration,
+    Rejected,
+}
+
+pub struct RefreshResult {
+    pub status: RefreshStatus,
+    pub path: FastRefreshPath,
+    pub migration_error: MigrationError,
+    pub diagnostic: String,
+}
+
+struct CoordinatorState {
+    active_gen: u64,
+    active_contract: ArtifactContract,
+    has_rollback: bool,
+    rollback_gen: u64,
+    rollback_contract: ArtifactContract,
+    last_published_gen: u64,
+    in_flight_frames: u32,
+}
+
+pub struct FastRefreshCoordinator {
+    isolation: DevIsolationController,
+    cell: Vec[CoordinatorState],
+}
+
+pub fn fast_refresh_coordinator_new(
+    isolation: DevIsolationController,
+    initial_gen: u64,
+    initial_contract: ArtifactContract,
+) -> FastRefreshCoordinator {
+    let cell = Vec[CoordinatorState].new()
+    cell.push(CoordinatorState {
+        active_gen: initial_gen,
+        active_contract: initial_contract,
+        has_rollback: false,
+        rollback_gen: 0,
+        rollback_contract: initial_contract,
+        last_published_gen: initial_gen,
+        in_flight_frames: 0,
+    })
+    return FastRefreshCoordinator { isolation: isolation, cell: cell }
+}
+
+impl FastRefreshCoordinator {
+    pub fn active_generation(self) -> u64 {
+        return self.cell.index_get(0).active_gen
+    }
+
+    pub fn begin_frame(self) -> bool {
+        let mut st = self.cell.index_get(0)
+        st.in_flight_frames = st.in_flight_frames + 1
+        let _ = self.cell.set(0, st)
+        return true
+    }
+
+    pub fn end_frame(self) -> void {
+        let mut st = self.cell.index_get(0)
+        if st.in_flight_frames > 0 {
+            st.in_flight_frames = st.in_flight_frames - 1
+            let _ = self.cell.set(0, st)
+        }
+    }
+
+    pub fn accept_async_completion(self, generation: u64, owner_id: u64) -> bool {
+        let _ = owner_id
+        return generation == self.active_generation()
+    }
+
+    pub fn publish_refresh(
+        self,
+        next_gen: u64,
+        next_contract: ArtifactContract,
+        source_snap: Option[StateSnapshot],
+        target_schema: Option[StateSchema],
+    ) -> RefreshResult {
+        let mut st = self.cell.index_get(0)
+        let path = classify_refresh_path(st.active_contract, next_contract)
+        if next_gen <= st.last_published_gen {
+            return RefreshResult {
+                status: RefreshStatus.StaleGeneration,
+                path: path,
+                migration_error: MigrationError.NoneErr,
+                diagnostic: "refresh generation must advance",
+            }
+        }
+        if st.in_flight_frames != 0 {
+            return RefreshResult {
+                status: RefreshStatus.Busy,
+                path: path,
+                migration_error: MigrationError.NoneErr,
+                diagnostic: "refresh host is not quiescent",
+            }
+        }
+        if path == FastRefreshPath.PathB {
+            match source_snap {
+                Some(src) => {
+                    match target_schema {
+                        Some(tgt) => {
+                            let mig = migrate_state_snapshot(src, tgt)
+                            if mig.error != MigrationError.NoneErr {
+                                self.isolation.on_refresh_rejected(next_gen, path, mig.diagnostic)
+                                return RefreshResult {
+                                    status: RefreshStatus.Rejected,
+                                    path: path,
+                                    migration_error: mig.error,
+                                    diagnostic: mig.diagnostic,
+                                }
+                            }
+                        },
+                        None => {
+                            self.isolation.on_refresh_rejected(next_gen, path, "Path B requires target schema")
+                            return RefreshResult {
+                                status: RefreshStatus.Rejected,
+                                path: path,
+                                migration_error: MigrationError.InvalidSchema,
+                                diagnostic: "Path B requires target schema",
+                            }
+                        },
+                    }
+                },
+                None => {},
+            }
+        }
+
+        st.has_rollback = true
+        st.rollback_gen = st.active_gen
+        st.rollback_contract = st.active_contract
+        st.active_gen = next_gen
+        st.active_contract = next_contract
+        st.last_published_gen = next_gen
+        let _ = self.cell.set(0, st)
+        self.isolation.on_generation_published(next_gen, path, 1)
+        return RefreshResult {
+            status: RefreshStatus.Published,
+            path: path,
+            migration_error: MigrationError.NoneErr,
+            diagnostic: "",
+        }
+    }
+
+    pub fn rollback_active_trap(
+        self,
+        failing_gen: u64,
+        trap: TrapRecord,
+        smap: Option[KviewSourceMap],
+    ) -> bool {
+        let mut st = self.cell.index_get(0)
+        if st.in_flight_frames != 0 || !st.has_rollback || st.active_gen != failing_gen {
+            return false
+        }
+        let rb_gen = st.rollback_gen
+        st.active_gen = st.rollback_gen
+        st.active_contract = st.rollback_contract
+        st.has_rollback = false
+        let _ = self.cell.set(0, st)
+        self.isolation.on_isolated_trap(failing_gen, rb_gen, trap, smap)
+        return true
+    }
+}
+
+pub enum UiCompatibilityAction {
+    PreserveState,
+    InitializerReset,
+    LocalOwnerReset,
+    RestartRequired,
+}
+
+pub enum AsyncDeliveryStatus {
+    Committed,
+    RejectedStaleGeneration,
+    RejectedOwnerReplacedOrUnmounted,
+    RejectedInputMismatch,
+    RejectedSchemaMismatch,
+}
+
+pub enum LifecycleBudgetStatus {
+    Admitted,
+    Queued,
+    RejectedOverBudget,
+    RestartRecommended,
+}
+
+pub struct UiLifecycleBudget {
+    pub max_live_owners: u32,
+    pub max_in_flight_tasks: u32,
+    pub max_retained_retired_generations: u32,
+    pub queue_when_async_full: bool,
+}
+
+pub struct UiOwnerSpec {
+    pub stable_key: String,
+    pub control_kind: String,
+    pub schema_fingerprint: u64,
+    pub initializer_fingerprint: u64,
+    pub input_fingerprint: u64,
+    pub initial_value: String,
+}
+
+pub struct UiUpdateDescriptor {
+    pub abi_compatible: bool,
+    pub closure_capture_compatible: bool,
+    pub metadata_known: bool,
+    pub new_schema_fingerprint: u64,
+    pub new_initializer_fingerprint: u64,
+    pub new_initial_value: String,
+    pub explicit_reset: bool,
+}
+
+pub struct LifecycleResetReceipt {
+    pub owner_id: u64,
+    pub stable_key: String,
+    pub action: UiCompatibilityAction,
+    pub previous_generation: u64,
+    pub new_generation: u64,
+    pub previous_mount_epoch: u64,
+    pub new_mount_epoch: u64,
+    pub state_reset: bool,
+    pub initializer_reapplied: bool,
+    pub reason: String,
+}
+
+pub struct UiResourceMetrics {
+    pub live_owners: u32,
+    pub in_flight_async_tasks: u32,
+    pub queued_async_tasks: u32,
+    pub total_cleanups_executed: u64,
+    pub stale_async_rejections: u64,
+}
+
+struct OwnerRecord {
+    owner_id: u64,
+    mount_epoch: u64,
+    generation: u64,
+    stable_key: String,
+    control_kind: String,
+    schema_fingerprint: u64,
+    initializer_fingerprint: u64,
+    input_fingerprint: u64,
+    current_value: String,
+    alive: bool,
+}
+
+struct AsyncTaskRecord {
+    task_id: u64,
+    owner_id: u64,
+    target_mount_epoch: u64,
+    issued_generation: u64,
+    expected_schema_fp: u64,
+    expected_input_fp: u64,
+    queued: bool,
+    completed: bool,
+}
+
+struct LifecycleAdapterState {
+    budget: UiLifecycleBudget,
+    next_owner_id: u64,
+    next_mount_epoch: u64,
+    next_task_id: u64,
+    total_cleanups: u64,
+    stale_rejections: u64,
+    owners: Vec[OwnerRecord],
+    tasks: Vec[AsyncTaskRecord],
+    receipts: Vec[LifecycleResetReceipt],
+}
+
+pub struct NativeUiLifecycleAdapter {
+    coordinator: FastRefreshCoordinator,
+    cell: Vec[LifecycleAdapterState],
+}
+
+pub fn native_ui_lifecycle_adapter_new(
+    coordinator: FastRefreshCoordinator,
+    budget: UiLifecycleBudget,
+) -> NativeUiLifecycleAdapter {
+    let cell = Vec[LifecycleAdapterState].new()
+    cell.push(LifecycleAdapterState {
+        budget: budget,
+        next_owner_id: 1,
+        next_mount_epoch: 1,
+        next_task_id: 1,
+        total_cleanups: 0,
+        stale_rejections: 0,
+        owners: Vec[OwnerRecord].new(),
+        tasks: Vec[AsyncTaskRecord].new(),
+        receipts: Vec[LifecycleResetReceipt].new(),
+    })
+    return NativeUiLifecycleAdapter { coordinator: coordinator, cell: cell }
+}
+
+impl NativeUiLifecycleAdapter {
+    pub fn mount_control(self, spec: UiOwnerSpec) -> u64 {
+        let mut st = self.cell.index_get(0)
+        let mut live_count: u32 = 0
+        let mut i: i64 = 0
+        while i < st.owners.len() {
+            let o = st.owners.index_get(i)
+            if o.alive {
+                if o.stable_key == spec.stable_key {
+                    return o.owner_id
+                }
+                live_count = live_count + 1
+            }
+            i = i + 1
+        }
+        if live_count >= st.budget.max_live_owners {
+            return 0
+        }
+        let oid = st.next_owner_id
+        let mep = st.next_mount_epoch
+        st.next_owner_id = st.next_owner_id + 1
+        st.next_mount_epoch = st.next_mount_epoch + 1
+        st.owners.push(OwnerRecord {
+            owner_id: oid,
+            mount_epoch: mep,
+            generation: self.coordinator.active_generation(),
+            stable_key: spec.stable_key,
+            control_kind: spec.control_kind,
+            schema_fingerprint: spec.schema_fingerprint,
+            initializer_fingerprint: spec.initializer_fingerprint,
+            input_fingerprint: spec.input_fingerprint,
+            current_value: spec.initial_value,
+            alive: true,
+        })
+        let _ = self.cell.set(0, st)
+        return oid
+    }
+
+    pub fn unmount_control(self, owner_id: u64) -> bool {
+        let mut st = self.cell.index_get(0)
+        let mut i: i64 = 0
+        while i < st.owners.len() {
+            let mut o = st.owners.index_get(i)
+            if o.alive && o.owner_id == owner_id {
+                o.alive = false
+                let _ = st.owners.set(i, o)
+                st.total_cleanups = st.total_cleanups + 1
+                let _ = self.cell.set(0, st)
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    pub fn update_owner_input(self, owner_id: u64, new_input_fp: u64) -> bool {
+        let st = self.cell.index_get(0)
+        let mut i: i64 = 0
+        while i < st.owners.len() {
+            let mut o = st.owners.index_get(i)
+            if o.alive && o.owner_id == owner_id {
+                o.input_fingerprint = new_input_fp
+                let _ = st.owners.set(i, o)
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    pub fn control_value(self, owner_id: u64) -> Option[String] {
+        let st = self.cell.index_get(0)
+        let mut i: i64 = 0
+        while i < st.owners.len() {
+            let o = st.owners.index_get(i)
+            if o.alive && o.owner_id == owner_id {
+                return Some(o.current_value)
+            }
+            i = i + 1
+        }
+        return None
+    }
+
+    pub fn reconcile_owner_update(self, owner_id: u64, upd: UiUpdateDescriptor) -> LifecycleResetReceipt {
+        let mut st = self.cell.index_get(0)
+        let active_gen = self.coordinator.active_generation()
+        let mut i: i64 = 0
+        while i < st.owners.len() {
+            let mut o = st.owners.index_get(i)
+            if o.alive && o.owner_id == owner_id {
+                let prev_gen = o.generation
+                let prev_ep = o.mount_epoch
+                if !upd.metadata_known || !upd.abi_compatible {
+                    let rec = LifecycleResetReceipt {
+                        owner_id: owner_id,
+                        stable_key: o.stable_key,
+                        action: UiCompatibilityAction.RestartRequired,
+                        previous_generation: prev_gen,
+                        new_generation: prev_gen,
+                        previous_mount_epoch: prev_ep,
+                        new_mount_epoch: prev_ep,
+                        state_reset: false,
+                        initializer_reapplied: false,
+                        reason: "abi_or_metadata_incompatible",
+                    }
+                    st.receipts.push(rec)
+                    let _ = self.cell.set(0, st)
+                    return rec
+                }
+                if upd.explicit_reset || !upd.closure_capture_compatible ||
+                   o.schema_fingerprint != upd.new_schema_fingerprint {
+                    let new_ep = st.next_mount_epoch
+                    st.next_mount_epoch = st.next_mount_epoch + 1
+                    st.total_cleanups = st.total_cleanups + 1
+                    o.mount_epoch = new_ep
+                    o.generation = active_gen
+                    o.schema_fingerprint = upd.new_schema_fingerprint
+                    o.initializer_fingerprint = upd.new_initializer_fingerprint
+                    o.current_value = upd.new_initial_value
+                    let _ = st.owners.set(i, o)
+                    let rec = LifecycleResetReceipt {
+                        owner_id: owner_id,
+                        stable_key: o.stable_key,
+                        action: UiCompatibilityAction.LocalOwnerReset,
+                        previous_generation: prev_gen,
+                        new_generation: active_gen,
+                        previous_mount_epoch: prev_ep,
+                        new_mount_epoch: new_ep,
+                        state_reset: true,
+                        initializer_reapplied: true,
+                        reason: "local_owner_reset",
+                    }
+                    st.receipts.push(rec)
+                    let _ = self.cell.set(0, st)
+                    return rec
+                }
+                if o.initializer_fingerprint != upd.new_initializer_fingerprint {
+                    let new_ep = st.next_mount_epoch
+                    st.next_mount_epoch = st.next_mount_epoch + 1
+                    o.mount_epoch = new_ep
+                    o.generation = active_gen
+                    o.initializer_fingerprint = upd.new_initializer_fingerprint
+                    o.current_value = upd.new_initial_value
+                    let _ = st.owners.set(i, o)
+                    let rec = LifecycleResetReceipt {
+                        owner_id: owner_id,
+                        stable_key: o.stable_key,
+                        action: UiCompatibilityAction.InitializerReset,
+                        previous_generation: prev_gen,
+                        new_generation: active_gen,
+                        previous_mount_epoch: prev_ep,
+                        new_mount_epoch: new_ep,
+                        state_reset: true,
+                        initializer_reapplied: true,
+                        reason: "initializer_changed",
+                    }
+                    st.receipts.push(rec)
+                    let _ = self.cell.set(0, st)
+                    return rec
+                }
+                o.generation = active_gen
+                let _ = st.owners.set(i, o)
+                let rec = LifecycleResetReceipt {
+                    owner_id: owner_id,
+                    stable_key: o.stable_key,
+                    action: UiCompatibilityAction.PreserveState,
+                    previous_generation: prev_gen,
+                    new_generation: active_gen,
+                    previous_mount_epoch: prev_ep,
+                    new_mount_epoch: prev_ep,
+                    state_reset: false,
+                    initializer_reapplied: false,
+                    reason: "preserved_in_place",
+                }
+                st.receipts.push(rec)
+                let _ = self.cell.set(0, st)
+                return rec
+            }
+            i = i + 1
+        }
+        return LifecycleResetReceipt {
+            owner_id: owner_id,
+            stable_key: "",
+            action: UiCompatibilityAction.RestartRequired,
+            previous_generation: 0,
+            new_generation: 0,
+            previous_mount_epoch: 0,
+            new_mount_epoch: 0,
+            state_reset: false,
+            initializer_reapplied: false,
+            reason: "owner_not_found",
+        }
+    }
+
+    pub fn start_async_task(self, owner_id: u64) -> (LifecycleBudgetStatus, u64) {
+        let mut st = self.cell.index_get(0)
+        let mut found_idx: i64 = -1
+        let mut i: i64 = 0
+        while i < st.owners.len() {
+            let o = st.owners.index_get(i)
+            if o.alive && o.owner_id == owner_id {
+                found_idx = i
+                break
+            }
+            i = i + 1
+        }
+        if found_idx < 0 {
+            return (LifecycleBudgetStatus.RejectedOverBudget, 0 as u64)
+        }
+        let mut in_flight: u32 = 0
+        let mut k: i64 = 0
+        while k < st.tasks.len() {
+            let t = st.tasks.index_get(k)
+            if !t.completed && !t.queued {
+                in_flight = in_flight + 1
+            }
+            k = k + 1
+        }
+        let queued = in_flight >= st.budget.max_in_flight_tasks
+        if queued && !st.budget.queue_when_async_full {
+            return (LifecycleBudgetStatus.RejectedOverBudget, 0 as u64)
+        }
+        let o = st.owners.index_get(found_idx)
+        let tid = st.next_task_id
+        st.next_task_id = st.next_task_id + 1
+        st.tasks.push(AsyncTaskRecord {
+            task_id: tid,
+            owner_id: owner_id,
+            target_mount_epoch: o.mount_epoch,
+            issued_generation: o.generation,
+            expected_schema_fp: o.schema_fingerprint,
+            expected_input_fp: o.input_fingerprint,
+            queued: queued,
+            completed: false,
+        })
+        let _ = self.cell.set(0, st)
+        let bstat = if queued { LifecycleBudgetStatus.Queued } else { LifecycleBudgetStatus.Admitted }
+        return (bstat, tid)
+    }
+
+    pub fn complete_async_task(self, task_id: u64, new_value: String) -> AsyncDeliveryStatus {
+        let mut st = self.cell.index_get(0)
+        let mut ti: i64 = -1
+        let mut k: i64 = 0
+        while k < st.tasks.len() {
+            let t = st.tasks.index_get(k)
+            if !t.completed && t.task_id == task_id {
+                ti = k
+                break
+            }
+            k = k + 1
+        }
+        if ti < 0 {
+            st.stale_rejections = st.stale_rejections + 1
+            let _ = self.cell.set(0, st)
+            return AsyncDeliveryStatus.RejectedOwnerReplacedOrUnmounted
+        }
+        let mut t = st.tasks.index_get(ti)
+        t.completed = true
+        let _ = st.tasks.set(ti, t)
+        st.total_cleanups = st.total_cleanups + 1
+
+        let active_gen = self.coordinator.active_generation()
+        let mut oi: i64 = -1
+        let mut i: i64 = 0
+        while i < st.owners.len() {
+            let o = st.owners.index_get(i)
+            if o.alive && o.owner_id == t.owner_id {
+                oi = i
+                break
+            }
+            i = i + 1
+        }
+        if oi < 0 {
+            st.stale_rejections = st.stale_rejections + 1
+            let _ = self.cell.set(0, st)
+            return AsyncDeliveryStatus.RejectedOwnerReplacedOrUnmounted
+        }
+        let mut o = st.owners.index_get(oi)
+        if o.mount_epoch != t.target_mount_epoch {
+            st.stale_rejections = st.stale_rejections + 1
+            let _ = self.cell.set(0, st)
+            return AsyncDeliveryStatus.RejectedOwnerReplacedOrUnmounted
+        }
+        if t.issued_generation != active_gen || o.generation != active_gen {
+            st.stale_rejections = st.stale_rejections + 1
+            let _ = self.cell.set(0, st)
+            return AsyncDeliveryStatus.RejectedStaleGeneration
+        }
+        if o.schema_fingerprint != t.expected_schema_fp {
+            st.stale_rejections = st.stale_rejections + 1
+            let _ = self.cell.set(0, st)
+            return AsyncDeliveryStatus.RejectedSchemaMismatch
+        }
+        if o.input_fingerprint != t.expected_input_fp {
+            st.stale_rejections = st.stale_rejections + 1
+            let _ = self.cell.set(0, st)
+            return AsyncDeliveryStatus.RejectedInputMismatch
+        }
+        o.current_value = new_value
+        let _ = st.owners.set(oi, o)
+        let _ = self.cell.set(0, st)
+        return AsyncDeliveryStatus.Committed
+    }
+
+    pub fn metrics(self) -> UiResourceMetrics {
+        let st = self.cell.index_get(0)
+        let mut live_owners: u32 = 0
+        let mut i: i64 = 0
+        while i < st.owners.len() {
+            if st.owners.index_get(i).alive { live_owners = live_owners + 1 }
+            i = i + 1
+        }
+        let mut in_flight: u32 = 0
+        let mut queued: u32 = 0
+        let mut k: i64 = 0
+        while k < st.tasks.len() {
+            let t = st.tasks.index_get(k)
+            if !t.completed {
+                if t.queued { queued = queued + 1 } else { in_flight = in_flight + 1 }
+            }
+            k = k + 1
+        }
+        return UiResourceMetrics {
+            live_owners: live_owners,
+            in_flight_async_tasks: in_flight,
+            queued_async_tasks: queued,
+            total_cleanups_executed: st.total_cleanups,
+            stale_async_rejections: st.stale_rejections,
+        }
+    }
+}

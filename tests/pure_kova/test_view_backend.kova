@@ -1,0 +1,1013 @@
+//! Comprehensive Pure-Kova test suite for `kova_view_backend` (`x.view_backend.*`)
+//! and `kova_ui_lowerer` (`x.tooling.{state_snap,ui_check,lowerer}`) (KOV-1454).
+
+package tests.pure_kova.test_view_backend
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import std.process.{env_get}
+import x.pal.sys.{
+    fs_is_file, fs_mkdir_p, fs_read_text, fs_remove_all, fs_write_text,
+}
+import x.tooling.lowerer.{
+    UiCheckOptions, build_web_bundle, emit_resume_fixture_html,
+    round_trip_view_hir_jsonl_file, run_ui_check,
+}
+import x.tooling.state_snap.{decode_kir_string_bytes, ui_fnv1a_64}
+import x.view_backend.agent_schema.{
+    agent_value_is_public, bytes_equal, compute_agent_policy_digest,
+    compute_agent_schema_digests, digest_to_hex, generate_view_hir_agent_sidecar,
+    project_agent_schema, verify_view_hir_agent_sidecar,
+}
+import x.view_backend.html_emitter.{
+    SSR_ATTR_HREF, SSR_RENDER_OK, SsrAttributeBinding, SsrCompileOptions,
+    SsrDataSource, SsrSlot, allowed_ssr_url, compile_view_hir_to_ssr,
+    compile_view_hir_to_ssr_with_options, render_ssg, render_ssr,
+}
+import x.view_backend.kview_verifier.{
+    ViewHostRegistry, verify_kview_module, verify_kview_module_with_sidecar,
+}
+import x.view_backend.kview_wire.{
+    KVIEW_HEADER_SIZE, KVIEW_MAGIC, KviewEncodeOptions, KviewSection, OP_READ_FIELD, OP_WRITE_PROPERTY,
+    TAG_PROG, compute_state_layout_fingerprint, encode_kview_agent_artifact,
+    encode_kview_module_default, make_target_abi_id, read_kview_module_view,
+    read_kview_program, validate_canvas_tape_bytes,
+}
+import x.view_backend.view_hir.{
+    AgentAction, AgentItem,
+    AgentNodeDescriptor, AgentValueDomain, BOUNDARY_RELAYOUT_RIGID,
+    BOUNDARY_REPAINT_LAYER, CHILD_NODE, CODEC_BOOL, CODEC_ENUM_TAG32, CODEC_F32,
+    CODEC_GERMAN_STRING24, CODEC_I64, CODEC_U32, CallbackImport, ChildBinding,
+    DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_TREE, DOMAIN_TEXT,
+    EVENT_CLICK, EXPR_ADD, EXPR_CONCAT, EXPR_LITERAL, EXPR_READ_FIELD,
+    EventBinding, ExprInstruction, FieldImport, Literal, NO_INDEX, ORIGIN_PUBLIC,
+    ORIGIN_SENSITIVE, PLATFORM_MACOS, PLATFORM_WEB, POLICY_ALLOW, POLICY_CONFIRM,
+    POLICY_DENY, POLICY_REDACT, POLICY_SECRET, PRIM_CANVAS, PRIM_IMAGE,
+    PRIM_INPUT, PRIM_TEXT, PRIM_VIEW, PROPERTY_COUNT, PROP_BG, PROP_COLOR,
+    PROP_DIRECTION, PROP_DRAW_SUBTREE_BOUNDARY, PROP_DRAW_SURFACE_CAPABILITIES,
+    PROP_GAP, PROP_OPACITY, PROP_PADDING, PROP_PLACEHOLDER, PROP_SRC, PROP_TEXT,
+    PROP_WINDOW_DRAG, PlatformBag, PropertyWrite, ROLE_AGENT_ACTION_ENTRY,
+    ROLE_EVENT_VOID, ReactiveBinding, SourceSpan, StyleConstant, ViewHirUnit,
+    ViewNode, ViewTemplate, empty_literal, empty_span, f32_to_bits,
+    fold_literal_expression, new_view_hir_unit, new_view_node,
+    parse_view_hir_json, property_schema, serialize_view_hir_json,
+    view_hir_units_equal,
+}
+import x.view_backend.wgsl.{
+    ERR_WGSL_INVALID, SHADER_TYPE_F32, SHADER_TYPE_VEC4F, ShaderUniformValue,
+    decode_shader_uniforms, encode_shader_uniforms, map_wgsl_span, validate_wgsl,
+    write_shader_uniform,
+}
+
+fn get_repo_root() -> String { return env_get("KOVA_UI_SOURCE_DIR") ?? "." }
+fn get_kova_bin() -> String { return env_get("KOVA_BIN") ?? "kova" }
+fn get_scratch_dir() -> String { return (env_get("TMPDIR") ?? "/tmp") + "/kova_view_backend_test_run" }
+
+fn str_has(haystack: String, needle: String) -> bool {
+    let hlen = byte_len(haystack)
+    let nlen = byte_len(needle)
+    if nlen == 0 { return true }
+    if nlen > hlen { return false }
+    let limit = hlen - nlen
+    let mut i: i64 = 0
+    while i <= limit {
+        let mut ok = true
+        let mut j: i64 = 0
+        while j < nlen {
+            if byte_at(haystack, i + j) != byte_at(needle, j) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// ============================================================================
+// 1. ViewHIR Schema, Constant Folding & JSON Round-Trip
+// ============================================================================
+
+fn build_sample_hir_unit() -> ViewHirUnit {
+    let mut unit = new_view_hir_unit()
+    unit.view_id = 0x123456789abcdef0
+    unit.module = "app.dashboard"
+    unit.fn_name = "MainCard"
+    unit.target_abi_id = make_target_abi_id(8)
+
+    unit.field_imports.push(FieldImport {
+        owner_type_id: 9001,
+        field_id: 1,
+        codec_id: CODEC_GERMAN_STRING24,
+        align: 8,
+        offset: 0,
+        width: 24,
+    })
+    unit.field_imports.push(FieldImport {
+        owner_type_id: 9001,
+        field_id: 2,
+        codec_id: CODEC_I64,
+        align: 8,
+        offset: 24,
+        width: 8,
+    })
+    unit.state_layout_fingerprint = compute_state_layout_fingerprint(unit.target_abi_id, unit.field_imports)
+
+    unit.callback_imports.push(CallbackImport {
+        callback_id: 7701,
+        signature_id: 8801,
+        role: ROLE_EVENT_VOID,
+        package_callable: false,
+        name: "app.dashboard::on_tap",
+    })
+
+    let sc_props = Vec[PropertyWrite].new()
+    sc_props.push(PropertyWrite {
+        property_id: PROP_DIRECTION,
+        dirty_tier: DIRTY_LAYOUT,
+        value: Literal { codec_id: CODEC_ENUM_TAG32, bits: 1, text: "" },
+    })
+    sc_props.push(PropertyWrite {
+        property_id: PROP_GAP,
+        dirty_tier: DIRTY_LAYOUT,
+        value: Literal { codec_id: CODEC_F32, bits: f32_to_bits(12.5) as u64, text: "" },
+    })
+    sc_props.push(PropertyWrite {
+        property_id: PROP_PADDING,
+        dirty_tier: DIRTY_LAYOUT,
+        value: Literal { codec_id: CODEC_F32, bits: f32_to_bits(16.0) as u64, text: "" },
+    })
+    unit.style_constants.push(StyleConstant { props: sc_props })
+
+    let mut root = new_view_node(100, PRIM_VIEW)
+    root.dirty_tier = DIRTY_LAYOUT
+    root.boundary_flags = BOUNDARY_RELAYOUT_RIGID | BOUNDARY_REPAINT_LAYER
+    root.style_idx = 0
+    root.props.push(PropertyWrite {
+        property_id: PROP_BG,
+        dirty_tier: DIRTY_PAINT,
+        value: Literal { codec_id: CODEC_U32, bits: 0x112233ff, text: "" },
+    })
+    root.props.push(PropertyWrite {
+        property_id: PROP_DRAW_SUBTREE_BOUNDARY,
+        dirty_tier: DIRTY_TREE,
+        value: Literal {
+            codec_id: CODEC_BOOL,
+            bits: 1,
+            text: "",
+        },
+    })
+    let mac_props = Vec[PropertyWrite].new()
+    mac_props.push(PropertyWrite {
+        property_id: PROP_WINDOW_DRAG,
+        dirty_tier: DIRTY_LAYOUT,
+        value: Literal { codec_id: CODEC_BOOL, bits: 1, text: "" },
+    })
+    root.platform_bags.push(PlatformBag {
+        platform_mask: PLATFORM_MACOS | PLATFORM_WEB,
+        props: mac_props,
+    })
+    root.children.push(ChildBinding {
+        kind: CHILD_NODE,
+        index: 1,
+        else_template: NO_INDEX,
+        structural_slot_id: 0,
+        expression: Vec[ExprInstruction].new(),
+    })
+    root.children.push(ChildBinding {
+        kind: CHILD_NODE,
+        index: 2,
+        else_template: NO_INDEX,
+        structural_slot_id: 0,
+        expression: Vec[ExprInstruction].new(),
+    })
+
+    let mut label = new_view_node(101, PRIM_TEXT)
+    label.dirty_tier = DIRTY_LAYOUT
+    label.props.push(PropertyWrite {
+        property_id: PROP_COLOR,
+        dirty_tier: DIRTY_PAINT,
+        value: Literal { codec_id: CODEC_U32, bits: 0xfefefe80, text: "" },
+    })
+    let rx_expr = Vec[ExprInstruction].new()
+    rx_expr.push(ExprInstruction {
+        op: EXPR_READ_FIELD,
+        value: empty_literal(),
+        import_idx: 0,
+    })
+    label.rx_bindings.push(ReactiveBinding {
+        property_id: PROP_TEXT,
+        dirty_tier: DIRTY_LAYOUT,
+        expression: rx_expr,
+    })
+    label.event_bindings.push(EventBinding {
+        event_id: EVENT_CLICK,
+        callback_idx: 0,
+    })
+
+    let mut canvas = new_view_node(102, PRIM_CANVAS)
+    canvas.dirty_tier = DIRTY_PAINT
+    canvas.boundary_flags = BOUNDARY_REPAINT_LAYER
+    canvas.props.push(PropertyWrite {
+        property_id: PROP_OPACITY,
+        dirty_tier: DIRTY_COMPOSITE,
+        value: Literal { codec_id: CODEC_F32, bits: f32_to_bits(0.875) as u64, text: "" },
+    })
+    canvas.props.push(PropertyWrite {
+        property_id: PROP_DRAW_SURFACE_CAPABILITIES,
+        dirty_tier: DIRTY_PAINT,
+        value: Literal { codec_id: CODEC_U32, bits: 3, text: "" },
+    })
+
+    let nodes = Vec[ViewNode].new()
+    nodes.push(root)
+    nodes.push(label)
+    nodes.push(canvas)
+    unit.templates.push(ViewTemplate { template_id: 0, nodes: nodes })
+    return unit
+}
+
+fn test_view_hir_roundtrip_and_folding() -> void {
+    assert_eq(PROPERTY_COUNT as i64, 59)
+    let Some(s57) = property_schema(PROP_DRAW_SURFACE_CAPABILITIES) else {
+        assert_msg(false, "missing property schema 57")
+        return
+    }
+    assert_eq(s57.name, "draw_surface_capabilities")
+    assert_eq(s57.codec_id as i64, CODEC_U32 as i64)
+
+    let Some(s58) = property_schema(PROP_DRAW_SUBTREE_BOUNDARY) else {
+        assert_msg(false, "missing property schema 58")
+        return
+    }
+    assert_eq(s58.name, "draw_subtree_boundary")
+    assert_eq(s58.codec_id as i64, CODEC_BOOL as i64)
+
+    // Constant folding: (40 + 2) == 42 and "Kova" ++ "-0.4.5"
+    let arith = Vec[ExprInstruction].new()
+    arith.push(ExprInstruction { op: EXPR_LITERAL, value: Literal { codec_id: CODEC_I64, bits: 40, text: "" }, import_idx: 0 })
+    arith.push(ExprInstruction { op: EXPR_LITERAL, value: Literal { codec_id: CODEC_I64, bits: 2, text: "" }, import_idx: 0 })
+    arith.push(ExprInstruction { op: EXPR_ADD, value: empty_literal(), import_idx: 0 })
+    let Some(folded_num) = fold_literal_expression(arith) else {
+        assert_msg(false, "expected integer constant fold")
+        return
+    }
+    assert_eq(folded_num.bits as i64, 42)
+
+    let cat = Vec[ExprInstruction].new()
+    cat.push(ExprInstruction { op: EXPR_LITERAL, value: Literal { codec_id: CODEC_GERMAN_STRING24, bits: 0, text: "Kova" }, import_idx: 0 })
+    cat.push(ExprInstruction { op: EXPR_LITERAL, value: Literal { codec_id: CODEC_GERMAN_STRING24, bits: 0, text: "-0.4.5" }, import_idx: 0 })
+    cat.push(ExprInstruction { op: EXPR_CONCAT, value: empty_literal(), import_idx: 0 })
+    let Some(folded_cat) = fold_literal_expression(cat) else {
+        assert_msg(false, "expected string concat constant fold")
+        return
+    }
+    assert_eq(folded_cat.text, "Kova-0.4.5")
+
+    let unit = build_sample_hir_unit()
+    let json_text = match serialize_view_hir_json(unit) {
+        Ok(s) => s,
+        Err(e) => {
+            assert_msg(false, "serialize_view_hir_json failed: " + e)
+            return
+        },
+    }
+    assert_msg(str_has(json_text, "\"kova.view_hir.v1\""), "schema present in JSON")
+    assert_msg(str_has(json_text, "\"property_id\":57"), "DrawSurfaceCapabilities serialized")
+    assert_msg(str_has(json_text, "\"property_id\":58"), "DrawSubtreeBoundary serialized")
+
+    let reparsed = match parse_view_hir_json(json_text) {
+        Ok(u) => u,
+        Err(e) => {
+            assert_msg(false, "parse_view_hir_json failed: " + e)
+            return
+        },
+    }
+    assert_msg(view_hir_units_equal(unit, reparsed), "ViewHIR JSON round-trip exact equality")
+
+    // Reject unknown schema and out-of-range property id
+    match parse_view_hir_json("{\"schema\":\"kova.view_hir.v999\"}") {
+        Ok(_) => assert_msg(false, "expected invalid schema to fail"),
+        Err(_) => {},
+    }
+}
+
+// ============================================================================
+// 2. KVW1 Binary Wire & Verifier (Positive + Negative Tampering)
+// ============================================================================
+
+fn clone_bytes(src: Vec[u8]) -> Vec[u8] {
+    let out = Vec[u8].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        let Some(b) = src.get(i) else { break }
+        out.push(b)
+        i = i + 1
+    }
+    return out
+}
+
+fn test_kview_wire_and_verifier() -> void {
+    let unit = build_sample_hir_unit()
+    let reg = ViewHostRegistry.for_unit(unit)
+
+    let wire = match encode_kview_module_default(unit) {
+        Ok(bs) => bs,
+        Err(e) => {
+            assert_msg(false, "encode_kview_module_default failed: " + e)
+            return
+        },
+    }
+    assert_msg(wire.len() > KVIEW_HEADER_SIZE as i64, "wire length exceeds 32-byte header")
+
+    let mv = match read_kview_module_view(wire) {
+        Ok(m) => m,
+        Err(e) => {
+            assert_msg(false, "read_kview_module_view failed: " + e)
+            return
+        },
+    }
+    assert_eq(mv.header.magic as i64, KVIEW_MAGIC as i64)
+    assert_eq(mv.header.target_abi_id as i64, unit.target_abi_id as i64)
+    assert_eq(mv.header.state_layout_fingerprint, unit.state_layout_fingerprint)
+
+    let ver_ok = verify_kview_module(wire, reg, false)
+    assert_msg(ver_ok.ok(), "verify_kview_module positive check failed: " + ver_ok.diagnostic)
+
+    // Negative 1: Bad magic bytes
+    let bad_magic = clone_bytes(wire)
+    let _ = bad_magic.set(3, 48) // '0' instead of '1' ("KVW0")
+    let ver_magic = verify_kview_module(bad_magic, reg, false)
+    assert_msg(!ver_magic.ok(), "bad magic must fail verification")
+
+    // Negative 2: Truncated buffer
+    let truncated = Vec[u8].new()
+    let mut ti: i64 = 0
+    while ti < 20 {
+        let Some(b) = wire.get(ti) else { break }
+        truncated.push(b)
+        ti = ti + 1
+    }
+    let ver_trunc = verify_kview_module(truncated, reg, false)
+    assert_msg(!ver_trunc.ok(), "truncated KVW1 must fail verification")
+
+    // Negative 3: State layout fingerprint mismatch
+    let mut wrong_fp_reg = ViewHostRegistry.for_unit(unit)
+    wrong_fp_reg.state_layout_fingerprint = wrong_fp_reg.state_layout_fingerprint ^ 1
+    let ver_fp = verify_kview_module(wire, wrong_fp_reg, false)
+    assert_msg(!ver_fp.ok(), "mismatched state_layout_fingerprint must fail verification")
+
+    // Negative 4: Out-of-bounds field index & invalid opcode inside PROG bytecode
+    let mut prog_sec_opt: Option[KviewSection] = None
+    let mut si: i64 = 0
+    while si < mv.sections.len() {
+        let Some(sec) = mv.sections.get(si) else { break }
+        if sec.tag == TAG_PROG {
+            prog_sec_opt = Some(sec)
+            break
+        }
+        si = si + 1
+    }
+    let Some(prog_sec) = prog_sec_opt else {
+        assert_msg(false, "missing PROG section")
+        return
+    }
+    let prog0 = match read_kview_program(prog_sec, 0) {
+        Ok(p) => p,
+        Err(e) => {
+            assert_msg(false, "read_kview_program failed: " + e)
+            return
+        },
+    }
+    // Mutate OP_READ_FIELD operand (u32 = 0 -> u32 = 999) inside bytecode
+    let mut found_read_field = false
+    let mut bi: i64 = prog0.slice_start
+    let bend = prog0.slice_start + prog0.slice_len
+    while bi + 5 < bend {
+        let b0 = wire.get(bi) ?? 0
+        let b1 = wire.get(bi + 1) ?? 1
+        let b2 = wire.get(bi + 2) ?? 1
+        let b3 = wire.get(bi + 3) ?? 1
+        let b4 = wire.get(bi + 4) ?? 1
+        let b5 = wire.get(bi + 5) ?? 0
+        if b0 == OP_READ_FIELD && b1 == 0 && b2 == 0 && b3 == 0 && b4 == 0 && b5 == OP_WRITE_PROPERTY {
+            let oob_wire = clone_bytes(wire)
+            let _ = oob_wire.set(bi + 1, 231) // field index 231 (out of bounds)
+            let ver_oob = verify_kview_module(oob_wire, reg, false)
+            assert_msg(!ver_oob.ok(), "out-of-bounds field import in PROG must fail verification")
+
+            let bad_op_wire = clone_bytes(wire)
+            let _ = bad_op_wire.set(bi, 0xfe) // unknown opcode 0xfe
+            let ver_bad_op = verify_kview_module(bad_op_wire, reg, false)
+            assert_msg(!ver_bad_op.ok(), "unknown opcode 0xfe in PROG must fail verification")
+            found_read_field = true
+            break
+        }
+        bi = bi + 1
+    }
+    assert_msg(found_read_field, "located OP_READ_FIELD in encoded PROG section")
+
+    // CanvasTape validation: balanced Save(10)/Restore(11) passes; unbalanced Restore(11) fails
+    let valid_tape = Vec[u8].new()
+    valid_tape.push(10); valid_tape.push(0); valid_tape.push(0); valid_tape.push(0)
+    valid_tape.push(11); valid_tape.push(0); valid_tape.push(0); valid_tape.push(0)
+    match validate_canvas_tape_bytes(valid_tape) {
+        Ok(uses_prose) => assert_msg(!uses_prose, "balanced Save/Restore canvas tape valid (non-prose)"),
+        Err(e) => assert_msg(false, "valid canvas tape rejected: " + e),
+    }
+
+    let bad_tape = Vec[u8].new()
+    bad_tape.push(29); bad_tape.push(0); bad_tape.push(0); bad_tape.push(0)
+    match validate_canvas_tape_bytes(bad_tape) {
+        Ok(_) => assert_msg(false, "unbalanced PopMask canvas tape must fail"),
+        Err(_) => {},
+    }
+}
+
+// ============================================================================
+// 3. SSR HTML/CSS Emission, URL Sanitization & Web Bundle Generation
+// ============================================================================
+
+fn test_ssr_html_url_sanitization_and_bundles() -> void {
+    // URL scheme allowlist & sanitization
+    assert_msg(allowed_ssr_url("https://kova.dev/logo.png"), "https URL allowed")
+    assert_msg(allowed_ssr_url("/assets/icon.svg"), "relative path allowed")
+    assert_msg(!allowed_ssr_url("javascript:alert(1)"), "javascript: URL rejected")
+    assert_msg(!allowed_ssr_url("  JaVaScRiPt:alert(1)"), "whitespace/mixed-case javascript: rejected")
+    assert_msg(!allowed_ssr_url("data:text/html,<script>alert(1)</script>"), "data: URL rejected")
+
+    // Build an Image + Link unit with javascript: URLs and verify fail-closed sanitization in rendered HTML
+    let mut xss_unit = new_view_hir_unit()
+    xss_unit.view_id = 555
+    xss_unit.module = "sec"
+    xss_unit.fn_name = "XssCheck"
+    xss_unit.target_abi_id = make_target_abi_id(8)
+    xss_unit.state_layout_fingerprint = compute_state_layout_fingerprint(xss_unit.target_abi_id, xss_unit.field_imports)
+
+    let mut link_node = new_view_node(41, PRIM_VIEW)
+    link_node.children.push(ChildBinding {
+        kind: CHILD_NODE,
+        index: 1,
+        else_template: NO_INDEX,
+        structural_slot_id: 0,
+        expression: Vec[ExprInstruction].new(),
+    })
+    let mut img_node = new_view_node(42, PRIM_IMAGE)
+    img_node.props.push(PropertyWrite {
+        property_id: PROP_SRC,
+        dirty_tier: DIRTY_PAINT,
+        value: Literal { codec_id: CODEC_GERMAN_STRING24, bits: 0, text: "javascript:alert('xss')" },
+    })
+    let tnodes = Vec[ViewNode].new()
+    tnodes.push(link_node)
+    tnodes.push(img_node)
+    xss_unit.templates.push(ViewTemplate { template_id: 0, nodes: tnodes })
+
+    let mut ssr_opts = SsrCompileOptions.default_opts()
+    let href_expr = Vec[ExprInstruction].new()
+    href_expr.push(ExprInstruction {
+        op: EXPR_LITERAL,
+        value: Literal { codec_id: CODEC_GERMAN_STRING24, bits: 0, text: "javascript:evil()" },
+        import_idx: 0,
+    })
+    ssr_opts.web_attributes.push(SsrAttributeBinding {
+        node: SsrSlot { template_id: 0, structural_slot_id: 41 },
+        attribute: SSR_ATTR_HREF,
+        expression: href_expr,
+    })
+    let compiled_xss = match compile_view_hir_to_ssr_with_options(xss_unit, ssr_opts) {
+        Ok(c) => c,
+        Err(e) => {
+            assert_msg(false, "compile_view_hir_to_ssr_with_options failed: " + e)
+            return
+        },
+    }
+    let rendered_xss = render_ssr(compiled_xss, SsrDataSource.empty())
+    assert_eq(rendered_xss.status as i64, SSR_RENDER_OK as i64)
+    assert_msg(!str_has(rendered_xss.html, "javascript:"), "javascript: must never appear in rendered SSR HTML")
+
+    // Static SSG check on purely static view
+    let mut static_unit = new_view_hir_unit()
+    static_unit.view_id = 777
+    static_unit.module = "ssg"
+    static_unit.fn_name = "Banner"
+    static_unit.target_abi_id = make_target_abi_id(8)
+    static_unit.state_layout_fingerprint = compute_state_layout_fingerprint(static_unit.target_abi_id, static_unit.field_imports)
+    let mut txt = new_view_node(1, PRIM_TEXT)
+    txt.props.push(PropertyWrite {
+        property_id: PROP_TEXT,
+        dirty_tier: DIRTY_LAYOUT,
+        value: Literal { codec_id: CODEC_GERMAN_STRING24, bits: 0, text: "Hello <Pure Kova> & SSR" },
+    })
+    let snodes = Vec[ViewNode].new()
+    snodes.push(txt)
+    static_unit.templates.push(ViewTemplate { template_id: 0, nodes: snodes })
+    let compiled_static = match compile_view_hir_to_ssr(static_unit) {
+        Ok(v) => v,
+        Err(e) => {
+            assert_msg(false, "compile_view_hir_to_ssr failed: " + e)
+            return
+        },
+    }
+    match render_ssg(compiled_static) {
+        Ok(Some(assets)) => {
+            assert_msg(str_has(assets.html, "Hello &lt;Pure Kova&gt; &amp; SSR"), "HTML escaping in SSG output")
+        },
+        _ => assert_msg(false, "expected render_ssg to return Some(SsgAssets) for static view"),
+    }
+
+    // Resume fixture HTML invariants
+    let resume_html = emit_resume_fixture_html()
+    assert_msg(str_has(resume_html, "data-kova-agent"), "resume fixture root agent attr")
+    assert_msg(str_has(resume_html, "<!--kova-row:69643a34322d2d213e-->"), "resume fixture hex row key anchor")
+    assert_msg(str_has(resume_html, "data-kova-on-click=\"31:4294967296:"), "resume fixture click chunk/callback")
+
+    // Full pipeline: run_ui_check + round_trip_view_hir_jsonl_file + build_web_bundle
+    let _ = fs_remove_all(get_scratch_dir())
+    assert_msg(fs_mkdir_p(get_scratch_dir()), "mkdir scratch dir")
+
+    let basic_jsonl = get_scratch_dir() + "/ui_view_basic.jsonl"
+    let basic_chk = run_ui_check(UiCheckOptions {
+        source_path: get_repo_root() + "/tests/stage1_conformance/ui_view_basic.kova",
+        emit_view_hir: basic_jsonl,
+        emit_state_schemas: "",
+        format_json: false,
+        kova_bin: get_kova_bin(),
+    })
+    assert_eq(basic_chk.exit_code, 0)
+    assert_msg(fs_is_file(basic_jsonl), "ui_view_basic.jsonl written")
+    assert_msg(round_trip_view_hir_jsonl_file(basic_jsonl), "round_trip_view_hir_jsonl_file on ui_view_basic.jsonl")
+
+    // Web bundle for examples/showcase/main.kova
+    let showcase_out = get_scratch_dir() + "/showcase_dist"
+    let bundle_res = build_web_bundle(
+        get_repo_root() + "/examples/showcase/main.kova",
+        showcase_out,
+        get_kova_bin(),
+        get_repo_root(),
+    )
+    assert_eq(bundle_res.exit_code, 0)
+    assert_msg(fs_is_file(showcase_out + "/index.html"), "showcase index.html emitted")
+    assert_msg(fs_is_file(showcase_out + "/app.css"), "showcase app.css emitted")
+    assert_msg(fs_is_file(showcase_out + "/kova-ui-resume.mjs"), "showcase kova-ui-resume.mjs copied")
+    assert_msg(fs_is_file(showcase_out + "/kova-ui-shader.mjs"), "showcase kova-ui-shader.mjs copied")
+    assert_msg(fs_is_file(showcase_out + "/kova-ui-agent.mjs"), "showcase kova-ui-agent.mjs copied")
+    assert_msg(fs_is_file(showcase_out + "/kova-ui-a11y.mjs"), "showcase kova-ui-a11y.mjs copied")
+    let index_html = fs_read_text(showcase_out + "/index.html") ?? ""
+    assert_msg(str_has(index_html, "<!doctype html>") || str_has(index_html, "<!DOCTYPE html>"), "showcase doctype")
+    assert_msg(str_has(index_html, "app.css"), "showcase links app.css")
+
+    // GPU view bundle (`ui_gpu_view.kova`)
+    let gpu_out = get_scratch_dir() + "/gpu_dist"
+    let gpu_res = build_web_bundle(
+        get_repo_root() + "/tests/stage1_conformance/ui_gpu_view.kova",
+        gpu_out,
+        get_kova_bin(),
+        get_repo_root(),
+    )
+    assert_eq(gpu_res.exit_code, 0)
+    let gpu_html = fs_read_text(gpu_out + "/index.html") ?? ""
+    assert_msg(str_has(gpu_html, "shader") || str_has(gpu_html, "canvas"), "GPU view emits shader canvas markup")
+}
+
+// ============================================================================
+// 4. WGSL Validator, Uniform Layout Packer & Source Span Mapper
+// ============================================================================
+
+fn test_wgsl_validator_and_uniforms() -> void {
+    let valid_shader =
+        "struct Uniforms { tint: vec4f, intensity: f32 }\n" +
+        "fn shade(uv: vec2f) -> vec4f {\n" +
+        "    return vec4f(uv.x, uv.y, kova.time * 0.1, 1.0) * uniforms.tint * uniforms.intensity;\n" +
+        "}\n"
+    let v = validate_wgsl(valid_shader)
+    assert_msg(v.ok(), "valid fragment WGSL must pass")
+    assert_eq(v.uniforms.len(), 2)
+    assert_eq(v.uniform_size as i64, 32) // vec4<f32> (16) + f32 (4) padded to 16-byte struct alignment = 32
+    let Some(u0) = v.uniforms.get(0) else { return }
+    let Some(u1) = v.uniforms.get(1) else { return }
+    assert_eq(u0.name, "tint")
+    assert_eq(u0.shader_type as i64, SHADER_TYPE_VEC4F as i64)
+    assert_eq(u0.offset as i64, 0)
+    assert_eq(u1.name, "intensity")
+    assert_eq(u1.shader_type as i64, SHADER_TYPE_F32 as i64)
+    assert_eq(u1.offset as i64, 16)
+
+    let buf = Vec[u8].new()
+    let mut bi: u32 = 0
+    while bi < v.uniform_size {
+        buf.push(0)
+        bi = bi + 1
+    }
+    match write_shader_uniform(v.uniforms, buf, "tint", 0, ShaderUniformValue.from_vec4f(1.0, 0.5, 0.25, 1.0)) {
+        Ok(changed) => assert_msg(changed, "write vec4f uniform"),
+        Err(e) => assert_msg(false, "write vec4f failed: " + e),
+    }
+    match write_shader_uniform(v.uniforms, buf, "intensity", 0, ShaderUniformValue.from_f32(2.0)) {
+        Ok(changed) => assert_msg(changed, "write f32 uniform"),
+        Err(e) => assert_msg(false, "write f32 failed: " + e),
+    }
+    let hex = encode_shader_uniforms(buf)
+    assert_eq(byte_len(hex), 64)
+    let decoded = match decode_shader_uniforms(hex) {
+        Ok(bs) => bs,
+        Err(e) => {
+            assert_msg(false, "decode_shader_uniforms failed: " + e)
+            return
+        },
+    }
+    assert_msg(bytes_equal(buf, decoded), "shader uniform hex round-trip")
+
+    // Forbidden WGSL constructs: storage buffer & compute stage
+    let bad_storage =
+        "@group(0) @binding(0) var<storage, read_write> data: array<u32>;\n" +
+        "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }\n"
+    let vs = validate_wgsl(bad_storage)
+    assert_msg(!vs.ok(), "var<storage> must be rejected in UI WGSL subset")
+    let Some(werr) = vs.error else { return }
+    assert_eq(werr.code, ERR_WGSL_INVALID)
+
+    let kova_src = "fn demo() {\n  let s = \"" + bad_storage + "\"\n}\n"
+    let offsets = Vec[i64].new()
+    let mut oi: i64 = 0
+    while oi <= byte_len(bad_storage) {
+        offsets.push(23 + oi)
+        oi = oi + 1
+    }
+    let mapped = map_wgsl_span(werr, "shader_demo.kova", kova_src, offsets)
+    assert_eq(mapped.file, "shader_demo.kova")
+    assert_msg(mapped.line >= 2, "mapped WGSL diagnostic line anchored to Kova source offset")
+
+    let bad_compute = "@compute @workgroup_size(1) fn cs_main() {}\n"
+    assert_msg(!validate_wgsl(bad_compute).ok(), "@compute shader must be rejected")
+}
+
+// ============================================================================
+// 5. AgentSchema Projection, Policy Attenuation & Sidecar Verification
+// ============================================================================
+
+fn make_agent_test_unit(expose_sensitive: bool) -> ViewHirUnit {
+    let mut unit = new_view_hir_unit()
+    unit.view_id = 0xa9e17001
+    unit.module = "app.auth"
+    unit.fn_name = "LoginPanel"
+    unit.target_abi_id = make_target_abi_id(8)
+    unit.state_layout_fingerprint = compute_state_layout_fingerprint(unit.target_abi_id, unit.field_imports)
+
+    unit.callback_imports.push(CallbackImport {
+        callback_id: 3001,
+        signature_id: 4001,
+        role: ROLE_AGENT_ACTION_ENTRY,
+        package_callable: true,
+        name: "app.auth::submit",
+    })
+
+    let mut root = new_view_node(10, PRIM_VIEW)
+    root.children.push(ChildBinding {
+        kind: CHILD_NODE,
+        index: 1,
+        else_template: NO_INDEX,
+        structural_slot_id: 0,
+        expression: Vec[ExprInstruction].new(),
+    })
+    root.children.push(ChildBinding {
+        kind: CHILD_NODE,
+        index: 2,
+        else_template: NO_INDEX,
+        structural_slot_id: 0,
+        expression: Vec[ExprInstruction].new(),
+    })
+
+    let mut email_in = new_view_node(11, PRIM_INPUT)
+    email_in.props.push(PropertyWrite {
+        property_id: PROP_PLACEHOLDER,
+        dirty_tier: DIRTY_LAYOUT,
+        value: Literal { codec_id: CODEC_GERMAN_STRING24, bits: 0, text: "Email" },
+    })
+    let mut pwd_in = new_view_node(12, PRIM_INPUT)
+    pwd_in.source_span = SourceSpan { file: "auth.kova", line: 22, col: 9, end_line: 22, end_col: 30 }
+
+    let nodes = Vec[ViewNode].new()
+    nodes.push(root)
+    nodes.push(email_in)
+    nodes.push(pwd_in)
+    unit.templates.push(ViewTemplate { template_id: 0, nodes: nodes })
+
+    let sec = Vec[String].new()
+    sec.push("Account")
+
+    let act_args = Vec[u16].new()
+    act_args.push(CODEC_GERMAN_STRING24)
+    let email_actions = Vec[AgentAction].new()
+    email_actions.push(AgentAction { name: "set_value", callback_import: 0, args: act_args })
+
+    unit.agent_descriptors.push(AgentNodeDescriptor {
+        template_id: 0,
+        structural_slot_id: 11,
+        component_kind: "TextInput",
+        label: "Account Email",
+        section_chain: sec.clone(),
+        has_row_text_slot: false,
+        row_text_slot: 0,
+        value_domain: AgentValueDomain { kind: DOMAIN_TEXT, min: 0.0, max: 0.0, step: 0.0, items: Vec[AgentItem].new() },
+        has_policy_kind: true,
+        policy_kind: POLICY_CONFIRM,
+        confirmation_prompt: "Submit as entered email?",
+        origin: ORIGIN_PUBLIC,
+        agent_flags: 0,
+        actions: email_actions,
+    })
+
+    unit.agent_descriptors.push(AgentNodeDescriptor {
+        template_id: 0,
+        structural_slot_id: 12,
+        component_kind: "PasswordInput",
+        label: "Password",
+        section_chain: sec,
+        has_row_text_slot: false,
+        row_text_slot: 0,
+        value_domain: AgentValueDomain { kind: DOMAIN_TEXT, min: 0.0, max: 0.0, step: 0.0, items: Vec[AgentItem].new() },
+        has_policy_kind: expose_sensitive,
+        policy_kind: if expose_sensitive { POLICY_ALLOW } else { POLICY_SECRET },
+        confirmation_prompt: "",
+        origin: ORIGIN_SENSITIVE,
+        agent_flags: 0,
+        actions: Vec[AgentAction].new(),
+    })
+
+    return unit
+}
+
+fn ORIGIN_UNKNOWN_OR_SENSITIVE() -> u8 {
+    return ORIGIN_SENSITIVE
+}
+
+fn test_agent_schema_and_sidecar() -> void {
+    // 1. Sensitive exposure fail-closed (`E_UI_SENSITIVE_EXPOSED`)
+    let bad_unit = make_agent_test_unit(true)
+    match project_agent_schema(bad_unit, true) {
+        Ok(_) => assert_msg(false, "PasswordInput with Allow policy must fail with E_UI_SENSITIVE_EXPOSED"),
+        Err(e) => assert_msg(str_has(e, "E_UI_SENSITIVE_EXPOSED"), "expected E_UI_SENSITIVE_EXPOSED, got: " + e),
+    }
+
+    // 2. Valid projection, digests, JSON sidecar & KVW1 binary sidecar verification
+    let good_unit = make_agent_test_unit(false)
+    let projected = match project_agent_schema(good_unit, true) {
+        Ok(ns) => ns,
+        Err(e) => {
+            assert_msg(false, "project_agent_schema failed: " + e)
+            return
+        },
+    }
+    assert_eq(projected.len(), 2)
+    let Some(n0) = projected.get(0) else { return }
+    let Some(n1) = projected.get(1) else { return }
+    assert_msg(agent_value_is_public(n0), "Confirm policy on public Select keeps value public")
+    assert_msg(!agent_value_is_public(n1), "Secret/Redact policy on PasswordInput hides value")
+    assert_msg(n1.descriptor.policy_kind == POLICY_SECRET || n1.descriptor.policy_kind == POLICY_REDACT || n1.descriptor.policy_kind == POLICY_DENY, "PasswordInput attenuated")
+
+    let digests = match compute_agent_schema_digests(projected) {
+        Ok(d) => d,
+        Err(e) => {
+            assert_msg(false, "compute_agent_schema_digests failed: " + e)
+            return
+        },
+    }
+    let pol_digest = match compute_agent_policy_digest(projected) {
+        Ok(p) => p,
+        Err(e) => {
+            assert_msg(false, "compute_agent_policy_digest failed: " + e)
+            return
+        },
+    }
+    assert_msg(bytes_equal(digests.policy, pol_digest), "policy digest deterministic match")
+    assert_eq(byte_len(digest_to_hex(digests.schema)), 64)
+
+    let hir_json = match serialize_view_hir_json(good_unit) {
+        Ok(s) => s,
+        Err(_) => { return },
+    }
+    let hir_sidecar = match generate_view_hir_agent_sidecar(hir_json, false) {
+        Ok(sc) => sc,
+        Err(e) => {
+            assert_msg(false, "generate_view_hir_agent_sidecar failed: " + e)
+            return
+        },
+    }
+    match verify_view_hir_agent_sidecar(hir_json, hir_sidecar) {
+        Ok(sc) => assert_eq(sc.nodes.len(), 2),
+        Err(e) => assert_msg(false, "verify_view_hir_agent_sidecar failed: " + e),
+    }
+
+    let art = match encode_kview_agent_artifact(good_unit, KviewEncodeOptions.default_opts()) {
+        Ok(a) => a,
+        Err(e) => {
+            assert_msg(false, "encode_kview_agent_artifact failed: " + e)
+            return
+        },
+    }
+    let reg = ViewHostRegistry.for_unit(good_unit)
+    match reg.callback_imports.get(0) {
+        Some(cb) => { cb.parameters.push(CODEC_GERMAN_STRING24) }
+        None => {}
+    }
+    let ver_ok = verify_kview_module_with_sidecar(art.view, reg, false, art.sidecar)
+    assert_msg(ver_ok.ok(), "verify_kview_module_with_sidecar positive failed: " + ver_ok.diagnostic)
+
+    // Tampered sidecar must fail verification
+    let tampered_sidecar = art.sidecar + " "
+    // Whitespace alone doesn't alter JSON parse, so tamper a label inside sidecar JSON:
+    let broken_sidecar = "{\"schema\":\"kova.ui.agent.v1\",\"nodes\":[]}"
+    let ver_bad = verify_kview_module_with_sidecar(art.view, reg, false, broken_sidecar)
+    assert_msg(!ver_bad.ok(), "tampered agent sidecar must fail AGNT digest verification")
+    let _ = tampered_sidecar
+}
+
+// ============================================================================
+// 6. StateSnap Layout, FNV-1a Fingerprint & Embedded-NUL String Defaults
+// ============================================================================
+
+fn extract_fingerprint_after(haystack: String, marker: String) -> String {
+    let hlen = byte_len(haystack)
+    let mlen = byte_len(marker)
+    let mut i: i64 = 0
+    while i + mlen <= hlen {
+        let mut ok = true
+        let mut j: i64 = 0
+        while j < mlen {
+            if byte_at(haystack, i + j) != byte_at(marker, j) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok {
+            let start = i + mlen
+            let mut end = start
+            while end < hlen {
+                let c = byte_at(haystack, end)
+                if c < 48 || c > 57 { break }
+                end = end + 1
+            }
+            let out = Vec[u8].new()
+            let mut k = start
+            while k < end {
+                out.push(byte_at(haystack, k) as u8)
+                k = k + 1
+            }
+            let mut s = ""
+            let mut idx: i64 = 0
+            while idx < out.len() {
+                let b = out.get(idx) ?? 48
+                let d = (b - 48) as i64
+                s = s + (if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" } else if d == 3 { "3" } else if d == 4 { "4" } else if d == 5 { "5" } else if d == 6 { "6" } else if d == 7 { "7" } else if d == 8 { "8" } else { "9" })
+                idx = idx + 1
+            }
+            return s
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn test_state_snap_layouts_and_nul_defaults() -> void {
+    // Verify FNV-1a 64-bit known basis & vector
+    assert_eq(ui_fnv1a_64(""), 14695981039346656037)
+    assert_eq(ui_fnv1a_64("hello"), 11831194018420276491)
+
+    // Verify NUL-preserving KIR string atom decoder
+    let Some(nul_bytes) = decode_kir_string_bytes("\"A\\0B\\t\\n\"") else {
+        assert_msg(false, "decode_kir_string_bytes failed on embedded NUL")
+        return
+    }
+    assert_eq(nul_bytes.len(), 5)
+    assert_eq((nul_bytes.get(0) ?? 255) as i64, 65)
+    assert_eq((nul_bytes.get(1) ?? 255) as i64, 0)
+    assert_eq((nul_bytes.get(2) ?? 255) as i64, 66)
+    assert_eq((nul_bytes.get(3) ?? 255) as i64, 9)
+    assert_eq((nul_bytes.get(4) ?? 255) as i64, 10)
+
+    let _ = fs_mkdir_p(get_scratch_dir())
+    let g1_schemas = get_scratch_dir() + "/gen1.schemas.jsonl"
+    let g2_schemas = get_scratch_dir() + "/gen2.schemas.jsonl"
+    let nested_hir = get_scratch_dir() + "/nested.hir.jsonl"
+    let nested_schemas = get_scratch_dir() + "/nested.schemas.jsonl"
+
+    let r1 = run_ui_check(UiCheckOptions {
+        source_path: get_repo_root() + "/tests/stage1_conformance/ui_state_snap_gen1.kova",
+        emit_view_hir: "",
+        emit_state_schemas: g1_schemas,
+        format_json: false,
+        kova_bin: get_kova_bin(),
+    })
+    assert_eq(r1.exit_code, 0)
+    assert_msg(str_has(r1.state_schemas_jsonl, "\"kova.ui_state_schemas.v1\""), "gen1 state schemas header")
+
+    let r2 = run_ui_check(UiCheckOptions {
+        source_path: get_repo_root() + "/tests/stage1_conformance/ui_state_snap_gen2.kova",
+        emit_view_hir: "",
+        emit_state_schemas: g2_schemas,
+        format_json: false,
+        kova_bin: get_kova_bin(),
+    })
+    assert_eq(r2.exit_code, 0)
+    let fp1 = extract_fingerprint_after(r1.state_schemas_jsonl, "\"state_layout_fingerprint\":")
+    let fp2 = extract_fingerprint_after(r2.state_schemas_jsonl, "\"state_layout_fingerprint\":")
+    assert_msg(fp1 != "" && fp2 != "" && fp1 != fp2, "evolved gen1 vs gen2 state schemas have distinct layout fingerprints")
+
+    // State-only file (`ui_state_snap_nested.kova` has @x.ui.state and no @x.ui.view)
+    let rn = run_ui_check(UiCheckOptions {
+        source_path: get_repo_root() + "/tests/stage1_conformance/ui_state_snap_nested.kova",
+        emit_view_hir: nested_hir,
+        emit_state_schemas: nested_schemas,
+        format_json: false,
+        kova_bin: get_kova_bin(),
+    })
+    assert_eq(rn.exit_code, 0)
+    assert_msg(fs_is_file(nested_schemas), "nested state schemas file written")
+    assert_msg(str_has(rn.state_schemas_jsonl, "\"kova.ui_state_schemas.v1\""), "nested state schemas JSONL")
+    assert_msg(str_has(rn.state_schemas_jsonl, "[233,155,170,10]") || str_has(rn.state_schemas_jsonl, "[0]"), "byte array default snapshot preserved")
+}
+
+// ============================================================================
+// 7. Negative UI Subset, State Layout & Untrusted Builder Diagnostics
+// ============================================================================
+
+fn expect_ui_check_error(source_path: String, expected_code: String, json_mode: bool) -> void {
+    let never_out = get_scratch_dir() + "/must_not_exist.jsonl"
+    let _ = fs_remove_all(never_out)
+    let res = run_ui_check(UiCheckOptions {
+        source_path: source_path,
+        emit_view_hir: never_out,
+        emit_state_schemas: never_out,
+        format_json: json_mode,
+        kova_bin: get_kova_bin(),
+    })
+    assert_msg(res.exit_code != 0, "expected non-zero exit code for " + source_path)
+    assert_msg(!fs_is_file(never_out), "failed run_ui_check must never write output JSONL for " + source_path)
+    let combined = if json_mode { res.stdout } else { res.stderr }
+    if json_mode {
+        assert_msg(str_has(combined, "\"diagnostics\""), "JSON diagnostic envelope expected for " + source_path)
+    }
+    assert_msg(
+        str_has(combined, expected_code),
+        "expected diagnostic `" + expected_code + "` for " + source_path + ", got: " + combined,
+    )
+}
+
+fn test_negative_diagnostics() -> void {
+    let _ = fs_mkdir_p(get_scratch_dir())
+
+    expect_ui_check_error(get_repo_root() + "/tests/stage1_conformance/ui_view_effect_polymorphism_neg.kova", "E0802", false)
+    expect_ui_check_error(get_repo_root() + "/tests/stage1_conformance/ui_view_extern_neg.kova", "E_UI_VIEW_SUBSET", false)
+    expect_ui_check_error(get_repo_root() + "/tests/stage1_conformance/ui_view_external_write_neg.kova", "E_UI_VIEW_SUBSET", true)
+
+    expect_ui_check_error(get_repo_root() + "/tests/stage1_conformance/ui_view_suspend_neg.kova", "E_UI_SUSPENDING_VIEW", true)
+    expect_ui_check_error(get_repo_root() + "/tests/stage1_conformance/ui_view_kind_neg.kova", "E0801", false)
+    expect_ui_check_error(get_repo_root() + "/tests/stage1_conformance/ui_view_builtin_fn_neg.kova", "E0801", false)
+    expect_ui_check_error(get_repo_root() + "/tests/stage1_conformance/ui_state_snap_target_neg.kova", "E0801", false)
+    expect_ui_check_error(get_repo_root() + "/tests/stage1_conformance/v1_hardening_s0_frozen_view.kova", "E0902", false)
+    expect_ui_check_error(get_repo_root() + "/tests/stage1_conformance/v1_hardening_s0_outer_view.kova", "E0903", false)
+
+    // Custom negative 1: Unsupported `u8` field in `@x.ui.state` -> `E_UI_STATE_LAYOUT`
+    let bad_state_src =
+        "import x.ui\n" +
+        "@x.ui.state\n" +
+        "pub struct BadState {\n" +
+        "    pub raw_byte: u8 = 1,\n" +
+        "}\n"
+    let bad_state_path = get_repo_root() + "/tests/.tmp_bad_u8_state.kova"
+    assert_msg(fs_write_text(bad_state_path, bad_state_src, false), "write bad_u8_state.kova")
+    expect_ui_check_error(bad_state_path, "E_UI_STATE_LAYOUT", true)
+    let _ = fs_remove_all(bad_state_path)
+}
+
+fn run_all() -> void {
+    println("[1/7] ViewHIR roundtrip & constant folding...")
+    test_view_hir_roundtrip_and_folding()
+    println("[2/7] KVW1 wire & verifier...")
+    test_kview_wire_and_verifier()
+    println("[3/7] SSR HTML/CSS, URL sanitization & web bundles...")
+    test_ssr_html_url_sanitization_and_bundles()
+    println("[4/7] WGSL validator & uniform layout...")
+    test_wgsl_validator_and_uniforms()
+    println("[5/7] AgentSchema projection, attenuation & sidecars...")
+    test_agent_schema_and_sidecar()
+    println("[6/7] StateSnap layouts, FNV-1a & embedded-NUL defaults...")
+    test_state_snap_layouts_and_nul_defaults()
+    println("[7/7] Negative UI subset & lowering diagnostics...")
+    test_negative_diagnostics()
+    let _ = fs_remove_all(get_scratch_dir())
+}
+
+fn main() -> void {
+    run_all()
+    println("PASS: tests.pure_kova.test_view_backend (7/7 suites passed)")
+}
+
+@test("pure kova view_backend + tooling lowerer end-to-end suite")
+fn test_view_backend_suite() {
+    run_all()
+}
