@@ -32,7 +32,7 @@ class Provider final : public IRawElementProviderSimple, public IRawElementProvi
 public:
     explicit Provider(std::shared_ptr<UiaWindow> win, NodeId surf = ui::kNoNode, std::string key = {})
         : window_(std::move(win)), surface_(surf), key_(std::move(key)) {}
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override {
         *out = nullptr;
         if (iid == IID_IUnknown || iid == __uuidof(IRawElementProviderSimple)) *out = static_cast<IRawElementProviderSimple*>(this);
         else if (iid == __uuidof(IRawElementProviderFragment)) *out = static_cast<IRawElementProviderFragment*>(this);
@@ -41,10 +41,10 @@ public:
         else return E_NOINTERFACE;
         AddRef(); return S_OK;
     }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
-    ULONG STDMETHODCALLTYPE Release() override { const ULONG r = --refs_; if (!r) delete this; return r; }
-    HRESULT STDMETHODCALLTYPE get_ProviderOptions(ProviderOptions* r) override { *r = ProviderOptions_ServerSideProvider; return S_OK; }
-    HRESULT STDMETHODCALLTYPE GetPatternProvider(PATTERNID pat, IUnknown** out) override {
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() noexcept override { const ULONG r = --refs_; if (!r) delete this; return r; }
+    HRESULT STDMETHODCALLTYPE get_ProviderOptions(ProviderOptions* r) noexcept override { *r = ProviderOptions_ServerSideProvider; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetPatternProvider(PATTERNID pat, IUnknown** out) noexcept override {
         *out = nullptr;
         if (!surface_ || pat != UIA_ValuePatternId) return S_OK;
         return read([&](const UiaTree& t, size_t i) {
@@ -52,7 +52,7 @@ public:
             return S_OK;
         });
     }
-    HRESULT STDMETHODCALLTYPE GetPropertyValue(PROPERTYID id, VARIANT* out) override {
+    HRESULT STDMETHODCALLTYPE GetPropertyValue(PROPERTYID id, VARIANT* out) noexcept override {
         VariantInit(out);
         if (!surface_) return S_OK;
         return read([&](const UiaTree& t, size_t i) {
@@ -83,13 +83,13 @@ public:
             return S_OK;
         });
     }
-    HRESULT STDMETHODCALLTYPE get_HostRawElementProvider(IRawElementProviderSimple** out) override {
+    HRESULT STDMETHODCALLTYPE get_HostRawElementProvider(IRawElementProviderSimple** out) noexcept override {
         *out = nullptr;
         if (surface_) return S_OK;
         const auto w = window_->hwnd();
         return w ? UiaHostProviderFromHwnd(w, out) : UIA_E_ELEMENTNOTAVAILABLE;
     }
-    HRESULT STDMETHODCALLTYPE Navigate(NavigateDirection dir, IRawElementProviderFragment** out) override {
+    HRESULT STDMETHODCALLTYPE Navigate(NavigateDirection dir, IRawElementProviderFragment** out) noexcept override {
         *out = nullptr;
         return read([&](const UiaTree& t, size_t i) {
             const auto& n = t.nodes[i];
@@ -112,7 +112,7 @@ public:
             return S_OK;
         });
     }
-    HRESULT STDMETHODCALLTYPE GetRuntimeId(SAFEARRAY** out) override {
+    HRESULT STDMETHODCALLTYPE GetRuntimeId(SAFEARRAY** out) noexcept override {
         *out = nullptr;
         if (!surface_) return S_OK;
         if (key_.size() > LONG_MAX - 3) return E_INVALIDARG;
@@ -125,7 +125,7 @@ public:
         std::ranges::copy(key_, d + 3);
         SafeArrayUnaccessData(ids); *out = ids; return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE get_BoundingRectangle(UiaRect* out) override {
+    HRESULT STDMETHODCALLTYPE get_BoundingRectangle(UiaRect* out) noexcept override {
         *out = {};
         return read([&](const UiaTree& t, size_t i) -> HRESULT {
             POINT o{}; if (!ClientToScreen(window_->hwnd(), &o)) return UIA_E_ELEMENTNOTAVAILABLE;
@@ -133,16 +133,16 @@ public:
             *out = {double(o.x) + x, double(o.y) + y, w, h}; return S_OK;
         });
     }
-    HRESULT STDMETHODCALLTYPE GetEmbeddedFragmentRoots(SAFEARRAY** out) override { *out = nullptr; return S_OK; }
-    HRESULT STDMETHODCALLTYPE SetFocus() override { return UIA_E_NOTSUPPORTED; }
-    HRESULT STDMETHODCALLTYPE get_FragmentRoot(IRawElementProviderFragmentRoot** out) override {
+    HRESULT STDMETHODCALLTYPE GetEmbeddedFragmentRoots(SAFEARRAY** out) noexcept override { *out = nullptr; return S_OK; }
+    HRESULT STDMETHODCALLTYPE SetFocus() noexcept override { return UIA_E_NOTSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE get_FragmentRoot(IRawElementProviderFragmentRoot** out) noexcept override {
         *out = nullptr;
         if (!window_->hwnd()) return UIA_E_ELEMENTNOTAVAILABLE;
         if (!surface_) { *out = this; AddRef(); }
         else { *out = new (std::nothrow) Provider(window_); if (!*out) return E_OUTOFMEMORY; }
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE ElementProviderFromPoint(double x, double y, IRawElementProviderFragment** out) override {
+    HRESULT STDMETHODCALLTYPE ElementProviderFromPoint(double x, double y, IRawElementProviderFragment** out) noexcept override {
         *out = nullptr;
         return read([&](const UiaTree& t, size_t) -> HRESULT {
             POINT o{}; if (!ClientToScreen(window_->hwnd(), &o)) return UIA_E_ELEMENTNOTAVAILABLE;
@@ -155,7 +155,7 @@ public:
             return S_OK;
         });
     }
-    HRESULT STDMETHODCALLTYPE GetFocus(IRawElementProviderFragment** out) override {
+    HRESULT STDMETHODCALLTYPE GetFocus(IRawElementProviderFragment** out) noexcept override {
         *out = nullptr;
         return read([&](const UiaTree& t, size_t) {
             if (t.focus) {
@@ -164,9 +164,9 @@ public:
             return S_OK;
         });
     }
-    HRESULT STDMETHODCALLTYPE SetValue(LPCWSTR) override { return UIA_E_NOTSUPPORTED; }
-    HRESULT STDMETHODCALLTYPE get_IsReadOnly(BOOL* out) override { *out = TRUE; return S_OK; }
-    HRESULT STDMETHODCALLTYPE get_Value(BSTR* out) override {
+    HRESULT STDMETHODCALLTYPE SetValue(LPCWSTR) noexcept override { return UIA_E_NOTSUPPORTED; }
+    HRESULT STDMETHODCALLTYPE get_IsReadOnly(BOOL* out) noexcept override { *out = TRUE; return S_OK; }
+    HRESULT STDMETHODCALLTYPE get_Value(BSTR* out) noexcept override {
         *out = nullptr; return read([&](const UiaTree& t, size_t i) { return bstr(t.nodes[i].value, out); });
     }
 private:

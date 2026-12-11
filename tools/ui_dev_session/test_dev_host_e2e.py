@@ -179,8 +179,8 @@ def main() -> int:
             )
             assert code == 200 and "DevHostRoot" in ax_res["message"]
 
-            # 4. Single-instance crash (SIGKILL) on alpha MUST NOT affect beta.
-            proc_a.send_signal(signal.SIGKILL)
+            # 4. Single-instance crash (SIGKILL / TerminateProcess) on alpha MUST NOT affect beta.
+            proc_a.kill()
             proc_a.wait(timeout=3.0)
             assert proc_b.poll() is None, "beta must remain alive after alpha crash"
             code, health_b = http_json(f"{url_b}/health")

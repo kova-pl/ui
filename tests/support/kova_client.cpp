@@ -87,8 +87,184 @@ ScratchDirectory::~ScratchDirectory() {
     fs::remove_all(path_, ignored);
 }
 
+#if defined(_WIN32)
+namespace {
+
+bool is_batch_extension(const std::wstring& name) {
+    const auto dot = name.rfind(L'.');
+    if (dot == std::wstring::npos) return false;
+    const auto extension = name.substr(dot);
+    return _wcsicmp(extension.c_str(), L".bat") == 0 || _wcsicmp(extension.c_str(), L".cmd") == 0;
+}
+
+std::optional<std::wstring> resolve_batch_script(const fs::path& executable) {
+    const auto name = executable.wstring();
+    if (name.empty() || name.find(L'"') != std::wstring::npos) return std::nullopt;
+    std::wstring buffer(32768, L'\0');
+    wchar_t* filename = nullptr;
+    const auto search = [&](const wchar_t* extension) -> std::optional<std::wstring> {
+        const auto length = SearchPathW(nullptr, name.c_str(), extension, static_cast<DWORD>(buffer.size()),
+                                        buffer.data(), &filename);
+        if (length == 0 || length >= buffer.size()) return std::nullopt;
+        return std::wstring(buffer.data(), length);
+    };
+    if (const auto explicit_name = search(nullptr); explicit_name && is_batch_extension(*explicit_name))
+        return explicit_name;
+    if (search(L".exe")) return std::nullopt;
+    for (const auto* extension : {L".bat", L".cmd"}) {
+        if (const auto found = search(extension); found && is_batch_extension(*found)) return found;
+    }
+    return std::nullopt;
+}
+
+std::wstring widen_utf8(const std::string& text) {
+    if (text.empty()) return {};
+    const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+                                            static_cast<int>(text.size()), nullptr, 0);
+    if (length <= 0) throw std::runtime_error("invalid UTF-8 argument");
+    std::wstring wide(static_cast<size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), wide.data(), length);
+    return wide;
+}
+
+bool append_batch_argument(std::wstring& line, const std::wstring& argument, bool leading_space = true) {
+    if (argument.find_first_of(L"\"%!\r\n") != std::wstring::npos) return false;
+    if (leading_space) line += L' ';
+    line += L"\"" + argument + L"\"";
+    return true;
+}
+
+void append_windows_argument(std::wstring& line, const std::wstring& argument) {
+    if (!line.empty()) line += L' ';
+    line += L'"';
+    for (auto it = argument.begin();; ++it) {
+        size_t slashes = 0;
+        while (it != argument.end() && *it == L'\\') {
+            ++slashes;
+            ++it;
+        }
+        if (it == argument.end()) {
+            line.append(slashes * 2, L'\\');
+            break;
+        }
+        if (*it == L'"') line.append(slashes * 2 + 1, L'\\');
+        else line.append(slashes, L'\\');
+        line += *it;
+    }
+    line += L'"';
+}
+
+ProcessOutput spawn_and_capture(const std::wstring& application, std::wstring line, const fs::path& cwd,
+                                const ProcessOutput& failure) {
+    if (line.size() >= 32767) return failure;
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    HANDLE child_io[3] = {INVALID_HANDLE_VALUE, nullptr, nullptr};
+    HANDLE readers[2] = {nullptr, nullptr};
+    const auto close = [](HANDLE& handle) {
+        if (handle && handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        handle = nullptr;
+    };
+    const auto cleanup = [&] {
+        for (auto& handle : child_io) close(handle);
+        for (auto& handle : readers) close(handle);
+    };
+    child_io[0] = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (child_io[0] == INVALID_HANDLE_VALUE) return failure;
+    for (int i = 0; i < 2; ++i) {
+        if (!CreatePipe(&readers[i], &child_io[i + 1], &inherit, 0) ||
+            !SetHandleInformation(readers[i], HANDLE_FLAG_INHERIT, 0)) {
+            cleanup();
+            return failure;
+        }
+    }
+    SIZE_T attribute_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_size);
+    std::vector<char> attribute_storage(attribute_size);
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = child_io[0];
+    startup.StartupInfo.hStdOutput = child_io[1];
+    startup.StartupInfo.hStdError = child_io[2];
+    startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attribute_storage.data());
+    if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &attribute_size)) {
+        cleanup();
+        return failure;
+    }
+    PROCESS_INFORMATION info{};
+    BOOL started = FALSE;
+    if (UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, child_io,
+                                  sizeof(child_io), nullptr, nullptr)) {
+        const auto directory = cwd.wstring();
+        started = CreateProcessW(application.c_str(), line.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
+                                 nullptr, directory.empty() ? nullptr : directory.c_str(), &startup.StartupInfo,
+                                 &info);
+    }
+    DeleteProcThreadAttributeList(startup.lpAttributeList);
+    for (int i = 0; i < 3; ++i) close(child_io[i]);
+    if (!started) {
+        cleanup();
+        return failure;
+    }
+    CloseHandle(info.hThread);
+
+    std::string captured[2];
+    std::thread drain([&] {
+        char buffer[4096];
+        DWORD count = 0;
+        while (ReadFile(readers[1], buffer, sizeof(buffer), &count, nullptr) && count) captured[1].append(buffer, count);
+    });
+    {
+        char buffer[4096];
+        DWORD count = 0;
+        while (ReadFile(readers[0], buffer, sizeof(buffer), &count, nullptr) && count) captured[0].append(buffer, count);
+    }
+    drain.join();
+    WaitForSingleObject(info.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(info.hProcess, &code);
+    CloseHandle(info.hProcess);
+    cleanup();
+    return {static_cast<int>(code), std::move(captured[0]), std::move(captured[1])};
+}
+
+ProcessOutput run_batch_script(const std::wstring& script, const std::string& display, const Arguments& args,
+                               const fs::path& cwd) {
+    const ProcessOutput failure{126, {}, "kova-ui: cannot run " + display + "\n"};
+    std::wstring system(MAX_PATH, L'\0');
+    auto length = GetSystemDirectoryW(system.data(), static_cast<UINT>(system.size()));
+    if (length >= system.size()) {
+        system.resize(length + 1);
+        length = GetSystemDirectoryW(system.data(), static_cast<UINT>(system.size()));
+    }
+    if (length == 0 || length >= system.size()) return failure;
+    system.resize(length);
+    const auto cmd = system + L"\\cmd.exe";
+
+    std::wstring line;
+    append_windows_argument(line, cmd);
+    line += L" /d /v:off /s /c \"";
+    try {
+        if (!append_batch_argument(line, script, false)) return failure;
+        for (const auto& arg : args) {
+            if (!append_batch_argument(line, widen_utf8(arg))) return failure;
+        }
+    } catch (const std::exception&) {
+        return failure;
+    }
+    line += L"\"";
+    return spawn_and_capture(cmd, std::move(line), cwd, failure);
+}
+
+} // namespace
+#endif
+
 ProcessOutput run_process(const fs::path& executable, const Arguments& args, const fs::path& cwd) {
     const auto program = executable.string();
+#if defined(_WIN32)
+    if (const auto script = resolve_batch_script(executable)) return run_batch_script(*script, program, args, cwd);
+#endif
     const auto directory = cwd.string();
     std::vector<const char*> argv{program.c_str()};
     for (const auto& arg : args) argv.push_back(arg.c_str());

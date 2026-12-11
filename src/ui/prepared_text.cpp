@@ -1,10 +1,9 @@
-#include <unicode/uchar.h>
 #include "kova/ui/prepared_text.hpp"
 #include "prepared_text_platform.hpp"
-#include <unicode/ubidi.h>
-#include <unicode/ubrk.h>
-#include <unicode/uchar.h>
+#include "icu_compat.hpp"
+#if !defined(KOVA_UI_CANVAS_D2D)
 #include <pango/pangocairo.h>
+#endif
 #if defined(KOVA_HAVE_GTK4)
 #include "prepared_text_pango.hpp"
 #endif
@@ -171,7 +170,21 @@ float trailing, float ascent, float descent) { const auto line = static_cast<uin
 const auto start = input.original_offsets[cluster.utf16_start]; const auto end = input.original_offsets[cluster.utf16_end];
 if (cluster.box_index != no_index) { const auto& box = input.boxes[cluster.box_index]; ascent = box.ascent; descent = box.descent;
 boxes[cluster.box_index] = {std::min(leading, trailing), lines.back().baseline - box.ascent, box.width, box.ascent + box.descent}; }
-cells.push_back({start, end, line, leading, trailing, ascent, descent}); } namespace { constexpr float pango_scale = PANGO_SCALE;
+cells.push_back({start, end, line, leading, trailing, ascent, descent}); }
+#if defined(KOVA_UI_CANVAS_D2D)
+void append_dwrite_split_grapheme_outlines(std::vector<TextOutline>& target_outlines,
+                                           const ParagraphInput& input, const Cluster& cluster,
+                                           std::span<const Segment> segments, bool rtl,
+                                           float x, float baseline, float advance);
+
+void append_split_grapheme_outlines(std::vector<TextOutline>& target_outlines, const ParagraphInput& input,
+                                    const Cluster& cluster, std::span<const Segment> segments, bool rtl,
+                                    float x, float baseline, float advance) {
+    append_dwrite_split_grapheme_outlines(target_outlines, input, cluster, segments, rtl,
+                                          x, baseline, advance);
+}
+#else
+namespace { constexpr float pango_scale = PANGO_SCALE;
 int pango_units(float value) { return static_cast<int>(std::clamp(double{value} * pango_scale, -double{G_MAXINT}, double{G_MAXINT})); }
 auto new_pango_layout(PangoDirection direction = PANGO_DIRECTION_NEUTRAL) {
 thread_local const std::shared_ptr<PangoFontMap> fonts(pango_cairo_font_map_new(), g_object_unref);
@@ -276,7 +289,9 @@ pango_layout_iter_get_run_extents(iter.get(), nullptr, &logical);
 pango_run_path(cr.get(), run, logical.x / pango_scale, baseline, logical.width / pango_scale,
 input.style(segment->span_index).strikethrough); TextOutline outline{segment->span_index, {}}; append_cairo_outline(cr.get(), outline);
 if (!outline.elements.empty()) output->outlines.push_back(std::move(outline)); } while (pango_layout_iter_next_run(iter.get()));
-output->bounds.lines = output->lines.size(); return output; } } namespace { using text_detail::ParagraphData;
+output->bounds.lines = output->lines.size(); return output; }
+#endif
+} namespace { using text_detail::ParagraphData;
 
 static float sim_cluster_advance(std::string_view bytes, uint32_t font_token, float font_size) noexcept {
     if (bytes.empty()) return 0.0f;
@@ -451,7 +466,11 @@ return entry->handle; } if (cache.capacity == 0) { const ParagraphInput input(te
 std::shared_ptr<ParagraphData> data; if (cache.backend == TextBackend::Deterministic) { data = shape_sim_paragraph(input); } else {
 #if defined(__APPLE__) || defined(_WIN32)
 data = text_engine().run([&] { if (auto native = text_detail::shape_platform_paragraph(input)) return native;
+#if defined(KOVA_UI_CANVAS_D2D)
+return shape_sim_paragraph(input); });
+#else
 return text_detail::shape_pango_paragraph(input); });
+#endif
 #else
 data = text_detail::shape_pango_paragraph(input);
 #endif
@@ -471,7 +490,11 @@ std::shared_ptr<ParagraphData> data; if (cache.backend == TextBackend::Determini
 data = shape_sim_paragraph(*source->input, &source->sim_metrics); } else {
 #if defined(__APPLE__) || defined(_WIN32)
 data = text_engine().run([&] { if (auto native = text_detail::shape_platform_paragraph(*source->input)) return native;
+#if defined(KOVA_UI_CANVAS_D2D)
+return shape_sim_paragraph(*source->input, &source->sim_metrics); });
+#else
 return text_detail::shape_pango_paragraph(*source->input); });
+#endif
 #else
 data = text_detail::shape_pango_paragraph(*source->input);
 #endif

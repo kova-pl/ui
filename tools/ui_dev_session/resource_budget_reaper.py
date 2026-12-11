@@ -155,7 +155,7 @@ def reap_run_instance(
                 # Re-verify start_time_ns right before SIGKILL escalation
                 if abs(launcher.get_process_start_time_ns(pid) - int(manifest["process"]["start_time_ns"])) <= start_time_tolerance_ns:
                     try:
-                        os.kill(pid, signal.SIGKILL)
+                        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
                     except ProcessLookupError:
                         pass
             decision = "terminated_verified_process"

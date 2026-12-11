@@ -1,5 +1,6 @@
 #include "kova/ui_host/win32_host.hpp"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <functional>
 #include <iterator>
@@ -81,31 +82,40 @@ float scale; std::shared_ptr<const ui::TextInputClient> client;
     void detach() noexcept { window = nullptr; } std::optional<RECT> physical_rect(Rect r) const noexcept { if (!window) return std::nullopt;
         POINT tl{LONG(std::floor(r.x * scale)), LONG(std::floor(r.y * scale))};
         POINT br{LONG(std::ceil((r.x + std::max(1.0f, r.w)) * scale)), LONG(std::ceil((r.y + std::max(1.0f, r.h)) * scale))};
-        return RECT{tl.x, tl.y, br.x, br.y}; } HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override { if (!out) return E_POINTER;
+        return RECT{tl.x, tl.y, br.x, br.y}; } HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override { if (!out) return E_POINTER;
         if (iid == IID_IUnknown || iid == __uuidof(ITfContextOwner)) { *out = static_cast<ITfContextOwner*>(this); AddRef(); return S_OK; }
         *out = nullptr; return E_NOINTERFACE;
-    } ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
-    ULONG STDMETHODCALLTYPE Release() override { const ULONG r = --refs_; if (!r) delete this; return r; }
-    HRESULT STDMETHODCALLTYPE GetACPFromPoint(const POINT* pt, DWORD, LONG* acp) override { if (!pt || !acp) return E_INVALIDARG;
+    } ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() noexcept override { const ULONG r = --refs_; if (!r) delete this; return r; }
+    HRESULT STDMETHODCALLTYPE GetACPFromPoint(const POINT* pt, DWORD, LONG* acp) noexcept override { if (!pt || !acp) return E_INVALIDARG;
         if (!window || !client) return TF_E_DISCONNECTED;
-        POINT cl = *pt; if (!ScreenToClient(window, &cl)) return E_FAIL; const auto idx = client->character_index_at({cl.x / scale, cl.y / scale});
-        *acp = idx ? LONG(*idx) : 0;
-        return S_OK; } HRESULT STDMETHODCALLTYPE GetTextExt(LONG s, LONG e, RECT* out, BOOL* clipped) override {
+        POINT cl = *pt; if (!ScreenToClient(window, &cl)) return E_FAIL;
+        try {
+            const auto idx = client->character_index_at({cl.x / scale, cl.y / scale});
+            *acp = idx ? LONG(*idx) : 0;
+            return S_OK;
+        } catch (...) { return E_FAIL; } }
+    HRESULT STDMETHODCALLTYPE GetTextExt(LONG s, LONG e, RECT* out, BOOL* clipped) noexcept override {
         if (!out || !clipped || s < 0 || e < s) return E_INVALIDARG;
         if (!window || !client) return TF_E_DISCONNECTED;
         *clipped = FALSE;
-        const auto b = client->bounds_for_range({uint32_t(s), uint32_t(e)}); if (!b) return E_FAIL; auto pr = physical_rect(*b);
-        if (!pr) return TF_E_DISCONNECTED;
-        ClientToScreen(window, reinterpret_cast<POINT*>(&pr->left)); ClientToScreen(window, reinterpret_cast<POINT*>(&pr->right));
-        *out = *pr;
-        return S_OK; } HRESULT STDMETHODCALLTYPE GetScreenExt(RECT* out) override { if (!out) return E_INVALIDARG; if (!window) return TF_E_DISCONNECTED;
+        try {
+            const auto b = client->bounds_for_range({uint32_t(s), uint32_t(e)}); if (!b) return E_FAIL; auto pr = physical_rect(*b);
+            if (!pr) return TF_E_DISCONNECTED;
+            ClientToScreen(window, reinterpret_cast<POINT*>(&pr->left)); ClientToScreen(window, reinterpret_cast<POINT*>(&pr->right));
+            *out = *pr;
+            return S_OK;
+        } catch (...) { return E_FAIL; } }
+    HRESULT STDMETHODCALLTYPE GetScreenExt(RECT* out) noexcept override { if (!out) return E_INVALIDARG; if (!window) return TF_E_DISCONNECTED;
         RECT cl{}; if (!GetClientRect(window, &cl)) return E_FAIL; ClientToScreen(window, reinterpret_cast<POINT*>(&cl.left));
         ClientToScreen(window, reinterpret_cast<POINT*>(&cl.right));
         *out = cl;
-        return S_OK; } HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS* st) override { if (!st) return E_INVALIDARG;
+        return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetStatus(TF_STATUS* st) noexcept override { if (!st) return E_INVALIDARG;
         *st = {};
-        return S_OK; } HRESULT STDMETHODCALLTYPE GetWnd(HWND* out) override { if (!out) return E_INVALIDARG; *out = window; return S_OK; }
-    HRESULT STDMETHODCALLTYPE GetAttribute(REFGUID, VARIANT* out) override { if (!out) return E_INVALIDARG; VariantInit(out); return S_OK; } private:
+        return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetWnd(HWND* out) noexcept override { if (!out) return E_INVALIDARG; *out = window; return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetAttribute(REFGUID, VARIANT* out) noexcept override { if (!out) return E_INVALIDARG; VariantInit(out); return S_OK; } private:
     std::atomic<ULONG> refs_{1};
     }; struct WinGpuSurface final : ui::GpuSurface { ComPtr<IDXGISwapChain1> chain;
     explicit WinGpuSurface(IDXGISwapChain1* c) : chain(c) {} };
@@ -211,6 +221,8 @@ struct Win32NativeHost::Impl { Win32HostOptions options; uint32_t dpi; WinBackdr
     bool ime_session = false, native_window_created = false, com_initialized = false, backdrop_applied = false; bool painting = false, uia_reading = false;
     HWND hwnd = nullptr; std::shared_ptr<detail::UiaWindow> uia_window; uint64_t uia_revision = 0, accessibility_revision = 1; NodeId uia_focus = kNoNode;
     ID2D1Factory* d2d_factory = nullptr; IDWriteFactory* dwrite_factory = nullptr; ID2D1HwndRenderTarget* render_target = nullptr;
+    ID2D1SolidColorBrush* render_brush = nullptr; bool render_target_pooled_layers = false;
+    std::unordered_map<uint64_t, ComPtr<IDWriteTextFormat>> text_format_cache;
     std::optional<SurfaceMap> pending_surfaces; ui::HatchRegistry hatches; std::unordered_map<NodeId, ui::Hatch<ui::Win32View>> hatch_keys;
     void revoke_hatch(NodeId id) noexcept {
         if (auto it = hatch_keys.find(id); it != hatch_keys.end()) { hatches.revoke(it->second); hatch_keys.erase(it); } }
@@ -389,19 +401,69 @@ struct Win32NativeHost::Impl { Win32HostOptions options; uint32_t dpi; WinBackdr
             ? MARGINS{-1, -1, -1, -1} : MARGINS{};
         (void)DwmExtendFrameIntoClientArea(hwnd, &m); backdrop_applied = SUCCEEDED(hr); }
     static D2D1_COLOR_F d2d_color(uint32_t bits) noexcept { const auto c = host_rgba8(bits);
-        return {c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f}; } bool ensure_render_target() noexcept { if (!hwnd || !d2d_factory) return false;
+        return {c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f}; }
+    void release_render_target() noexcept {
+        release_com(render_brush);
+        release_com(render_target);
+        render_target_pooled_layers = false;
+    }
+    void release_graphics() noexcept {
+        release_render_target();
+        text_format_cache.clear();
+        release_com(d2d_factory);
+        release_com(dwrite_factory);
+        backdrop_applied = false;
+    }
+    IDWriteTextFormat* cached_text_format(uint32_t font_token, float font_size) noexcept {
+        if (!dwrite_factory) return nullptr;
+        const uint64_t fam_bit = font_token == 4 ? 1ull : 0ull;
+        const uint64_t wt_bit = (font_token == 2 || font_token == 3) ? 1ull : 0ull;
+        const uint64_t key = (static_cast<uint64_t>(std::bit_cast<uint32_t>(font_size)) << 2) |
+                             (fam_bit << 1) | wt_bit;
+        if (const auto it = text_format_cache.find(key); it != text_format_cache.end()) return it->second.Get();
+        ComPtr<IDWriteTextFormat> fmt;
+        const wchar_t* fam = fam_bit ? L"Consolas" : L"Segoe UI";
+        const DWRITE_FONT_WEIGHT wt = wt_bit ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
+        if (FAILED(dwrite_factory->CreateTextFormat(fam, nullptr, wt, DWRITE_FONT_STYLE_NORMAL,
+                                                    DWRITE_FONT_STRETCH_NORMAL, font_size, L"",
+                                                    fmt.GetAddressOf()))) {
+            return nullptr;
+        }
+        try {
+            if (text_format_cache.size() >= 128) text_format_cache.clear();
+            return text_format_cache.emplace(key, std::move(fmt)).first->second.Get();
+        } catch (...) {
+            return nullptr;
+        }
+    }
+    bool ensure_render_target() noexcept { if (!hwnd || !d2d_factory) return false;
         RECT cl{}; if (!GetClientRect(hwnd, &cl)) return false;
         const D2D1_SIZE_U sz{UINT32(std::max<LONG>(1, cl.right - cl.left)), UINT32(std::max<LONG>(1, cl.bottom - cl.top))}; if (render_target) {
             const auto cur = render_target->GetPixelSize(); if ((cur.width != sz.width || cur.height != sz.height) && FAILED(render_target->Resize(sz))) {
-                release_com(render_target); return false; } return true; } D2D1_RENDER_TARGET_PROPERTIES rp{}; rp.dpiX = rp.dpiY = float(dpi);
+                release_render_target(); return false; } return true; } D2D1_RENDER_TARGET_PROPERTIES rp{}; rp.dpiX = rp.dpiY = float(dpi);
         D2D1_HWND_RENDER_TARGET_PROPERTIES wp{}; wp.hwnd = hwnd; wp.pixelSize = sz;
         if (FAILED(d2d_factory->CreateHwndRenderTarget(rp, wp, &render_target))) { render_target = nullptr; return false; }
+        if (FAILED(render_target->CreateSolidColorBrush(D2D1_COLOR_F{1, 1, 1, 1}, &render_brush))) {
+            release_render_target(); return false;
+        }
+        ComPtr<ID2D1DeviceContext> d2d1_1;
+        render_target_pooled_layers = SUCCEEDED(render_target->QueryInterface(IID_PPV_ARGS(d2d1_1.GetAddressOf())));
         (void)render_target->SetDpi(float(dpi), float(dpi)); return true; }
-    void draw_node(ID2D1RenderTarget& rt, ID2D1SolidColorBrush& br, const Win32ContractNode& n, const D2D1::Matrix3x2F& ptf) noexcept {
+    void draw_node(ID2D1RenderTarget& rt, ID2D1SolidColorBrush& br, const Win32ContractNode& n,
+                   const D2D1::Matrix3x2F& ptf, bool pooled_layers) noexcept {
         const float op = std::clamp(n.composite.opacity, 0.0f, 1.0f); if (n.bounds.w <= 0 || n.bounds.h <= 0 || op == 0) return;
         const auto tf = D2D1::Matrix3x2F(n.composite.a, n.composite.b, n.composite.c, n.composite.d,
                                          n.bounds.x + n.composite.tx, n.bounds.y + n.composite.ty) * ptf;
         rt.SetTransform(tf);
+        bool pushed_layer = false;
+        ID2D1Layer* layer = nullptr;
+        if (op < 1.0f) {
+            if (!pooled_layers && FAILED(rt.CreateLayer(nullptr, &layer))) return;
+            auto params = D2D1::LayerParameters();
+            params.opacity = op;
+            rt.PushLayer(params, layer);
+            pushed_layer = true;
+        }
         const D2D1_RECT_F rect{0, 0, n.bounds.w, n.bounds.h}; const float rad = std::clamp(n.paint.radius, 0.0f, std::min(n.bounds.w, n.bounds.h) / 2);
         if (host_rgba8(n.paint.bg).a) { br.SetColor(d2d_color(n.paint.bg));
             if (rad > 0) rt.FillRoundedRectangle({rect, rad, rad}, &br); else rt.FillRectangle(rect, &br);
@@ -409,21 +471,53 @@ struct Win32NativeHost::Impl { Win32HostOptions options; uint32_t dpi; WinBackdr
             if (rad > 0) rt.DrawRoundedRectangle({rect, rad, rad}, &br, n.border_width); else rt.DrawRectangle(rect, &br, n.border_width);
         }
         if (!n.text_utf16.empty() && dwrite_factory && (n.surface == Win32Surface::Text || (n.surface == Win32Surface::Input && !editors.contains(n.id)))) {
-            IDWriteTextFormat* fmt = nullptr; const wchar_t* fam = n.font_token == 4 ? L"Consolas" : L"Segoe UI";
-            const DWRITE_FONT_WEIGHT wt = (n.font_token == 2 || n.font_token == 3) ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
-            if (SUCCEEDED(dwrite_factory->CreateTextFormat(fam, nullptr, wt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, n.font_size, L"", &fmt))) {
+            if (IDWriteTextFormat* fmt = cached_text_format(n.font_token, n.font_size)) {
                 br.SetColor(d2d_color(n.paint.color ? n.paint.color : 0xf5f5f5ff));
-                rt.DrawText(reinterpret_cast<const wchar_t*>(n.text_utf16.data()), UINT32(n.text_utf16.size()), fmt, rect, &br); fmt->Release(); } }
+                rt.DrawText(reinterpret_cast<const wchar_t*>(n.text_utf16.data()), UINT32(n.text_utf16.size()), fmt, rect, &br);
+            }
+        }
         auto ctf = tf; const bool sc = is_scroll_surf(n.surface);
         if (sc) { rt.PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_ALIASED); ctf = D2D1::Matrix3x2F::Translation(-n.composite.scroll_x, -n.composite.scroll_y) * tf; }
-        for (NodeId ch : ordered_children(n)) if (auto it = nodes.find(ch); it != nodes.end()) draw_node(rt, br, it->second, ctf);
+        for (NodeId ch : ordered_children(n)) if (auto it = nodes.find(ch); it != nodes.end()) draw_node(rt, br, it->second, ctf, pooled_layers);
         if (sc) rt.PopAxisAlignedClip();
-    } void paint_frame() { if (!ensure_render_target()) return; ComPtr<ID2D1SolidColorBrush> br;
-        if (FAILED(render_target->CreateSolidColorBrush(D2D1_COLOR_F{1, 1, 1, 1}, br.GetAddressOf()))) return;
-        render_target->BeginDraw(); const bool trans = backdrop != WinBackdrop::None && backdrop != WinBackdrop::Automatic;
-        render_target->Clear(trans ? D2D1_COLOR_F{0, 0, 0, 0} : D2D1_COLOR_F{0.08f, 0.08f, 0.09f, 1});
-        for (NodeId r : roots) draw_node(*render_target, *br.Get(), require_node(r), D2D1::Matrix3x2F::Identity());
-        if (render_target->EndDraw() == HRESULT(D2DERR_RECREATE_TARGET)) release_com(render_target);
+        if (pushed_layer) {
+            rt.SetTransform(tf);
+            rt.PopLayer();
+            if (layer != nullptr) layer->Release();
+        }
+    }
+    HRESULT draw_frame(ID2D1RenderTarget& rt, ID2D1SolidColorBrush* cached_brush, bool pooled_layers) {
+        ComPtr<ID2D1SolidColorBrush> owned_brush;
+        ID2D1SolidColorBrush* active_brush = cached_brush;
+        if (!active_brush) {
+            const HRESULT hr = rt.CreateSolidColorBrush(D2D1_COLOR_F{1, 1, 1, 1}, owned_brush.GetAddressOf());
+            if (FAILED(hr)) return hr;
+            active_brush = owned_brush.Get();
+        }
+        rt.BeginDraw();
+        const bool trans = backdrop != WinBackdrop::None && backdrop != WinBackdrop::Automatic;
+        rt.Clear(trans ? D2D1_COLOR_F{0, 0, 0, 0} : D2D1_COLOR_F{0.08f, 0.08f, 0.09f, 1});
+        for (NodeId r : roots) draw_node(rt, *active_brush, require_node(r), D2D1::Matrix3x2F::Identity(), pooled_layers);
+        return rt.EndDraw();
+    }
+    void paint_frame() {
+        if (ensure_render_target() &&
+            draw_frame(*render_target, render_brush, render_target_pooled_layers) == HRESULT(D2DERR_RECREATE_TARGET)) {
+            release_render_target();
+        }
+    }
+    void paint_client(HDC dc) {
+        RECT bounds{};
+        if (!dc || !d2d_factory || !hwnd || !GetClientRect(hwnd, &bounds)) return;
+        const auto props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+            float(dpi), float(dpi));
+        ComPtr<ID2D1DCRenderTarget> target;
+        if (FAILED(d2d_factory->CreateDCRenderTarget(&props, target.GetAddressOf()))) return;
+        ComPtr<ID2D1DeviceContext> d2d1_1;
+        const bool pooled = SUCCEEDED(target->QueryInterface(IID_PPV_ARGS(d2d1_1.GetAddressOf())));
+        if (SUCCEEDED(target->BindDC(dc, &bounds))) (void)draw_frame(*target.Get(), nullptr, pooled);
     } bool publish_uia_tree(HWND win) { if (uia_reading || !uia_window || uia_window->hwnd() != win) return false;
         struct Guard { bool& f; ~Guard() { f = false; } } g{uia_reading}; uia_reading = true; auto tree = std::make_shared<detail::UiaTree>();
         RECT cl{}; GetClientRect(win, &cl); tree->nodes.push_back({.bounds = {0, 0, float(cl.right), float(cl.bottom)}});
@@ -436,7 +530,7 @@ struct Win32NativeHost::Impl { Win32HostOptions options; uint32_t dpi; WinBackdr
         auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(win, GWLP_USERDATA)); if (msg == WM_NCCREATE) {
             self = static_cast<Impl*>(reinterpret_cast<const CREATESTRUCTW*>(lp)->lpCreateParams);
             SetWindowLongPtrW(win, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self)); if (self) { self->hwnd = win; self->native_window_created = true; }
-            return TRUE; } return self ? self->handle_msg(win, msg, wp, lp) : DefWindowProcW(win, msg, wp, lp); }
+            return DefWindowProcW(win, msg, wp, lp); } return self ? self->handle_msg(win, msg, wp, lp) : DefWindowProcW(win, msg, wp, lp); }
     LRESULT handle_msg(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == detail::UiaWindow::query_message) return (wp == reinterpret_cast<WPARAM>(uia_window.get()) && uia_window) ? publish_uia_tree(win) : 0;
         if (msg == WM_GETOBJECT && detail::is_uia_root_request(lp)) { if (!uia_window) uia_window = std::make_shared<detail::UiaWindow>(win);
@@ -445,10 +539,11 @@ struct Win32NativeHost::Impl { Win32HostOptions options; uint32_t dpi; WinBackdr
             if (const int r = win32_window_policy(options.window_mode).mouse_activate_result) return r;
             break; case WM_PAINT: { if (painting) return 0; painting = true; PAINTSTRUCT ps{}; BeginPaint(win, &ps); paint_frame(); EndPaint(win, &ps);
             while (pending_surfaces) { SurfaceMap nxt = std::move(*pending_surfaces); pending_surfaces.reset(); surfaces.swap(nxt); } painting = false;
-            return 0; } case WM_SIZE: release_com(render_target); InvalidateRect(win, nullptr, FALSE); refresh_text_geometry(); return 0;
+            return 0; } case WM_PRINTCLIENT: paint_client(reinterpret_cast<HDC>(wp)); return 0;
+        case WM_SIZE: release_render_target(); InvalidateRect(win, nullptr, FALSE); refresh_text_geometry(); return 0;
         case WM_DPICHANGED: { const uint32_t nd = LOWORD(wp);
             const auto* sug = reinterpret_cast<const RECT*>(lp); if (nd >= 48 && nd <= 960) {
-                dpi = nd; release_com(render_target); recompute_geometry(); rebuild_visuals(false);
+                dpi = nd; release_render_target(); recompute_geometry(); rebuild_visuals(false);
                 if (sug) SetWindowPos(win, nullptr, sug->left, sug->top, sug->right - sug->left, sug->bottom - sug->top, SWP_NOZORDER | SWP_NOACTIVATE);
                 apply_backdrop(); InvalidateRect(win, nullptr, FALSE); refresh_text_geometry(); } return 0; } case WM_ERASEBKGND: return 1;
         case WM_CLOSE: clear_hatches(); clear_surfaces(); DestroyWindow(win); return 0;
@@ -456,7 +551,7 @@ struct Win32NativeHost::Impl { Win32HostOptions options; uint32_t dpi; WinBackdr
         case WM_NCDESTROY: { if (auto p = std::exchange(uia_window, nullptr)) p->disconnect();
             const LRESULT r = DefWindowProcW(win, msg, wp, lp); SetWindowLongPtrW(win, GWLP_USERDATA, 0); if (hwnd == win) hwnd = nullptr;
             native_window_created = false; (void)clear_text_focus(false); clear_hatches(); clear_surfaces(); editors.clear();
-            release_com(render_target); release_com(d2d_factory); release_com(dwrite_factory); return r; } } return DefWindowProcW(win, msg, wp, lp); }
+            release_graphics(); return r; } } return DefWindowProcW(win, msg, wp, lp); }
     bool create_native_window() { if (hwnd) return true; enable_per_monitor_dpi(); static std::once_flag once; static bool reg = false;
         std::call_once(once, [] { WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.style = CS_HREDRAW | CS_VREDRAW; wc.lpfnWndProc = &Impl::window_proc;
             wc.hInstance = GetModuleHandleW(nullptr); wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.lpszClassName = L"Kova.Win32NativeHost";
@@ -472,13 +567,24 @@ struct Win32NativeHost::Impl { Win32HostOptions options; uint32_t dpi; WinBackdr
                                        nullptr, nullptr, GetModuleHandleW(nullptr), this);
                                        if (!w) return false;
         hwnd = w; native_window_created = true; dpi = window_dpi(hwnd);
+        if (dpi != kWin32BaseDpi) {
+            RECT scaled{0, 0, LONG(std::lround(std::max(1u, options.width) * scale())),
+                        LONG(std::lround(std::max(1u, options.height) * scale()))};
+            using AdjustForDpiFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+            const HMODULE u32 = GetModuleHandleW(L"user32.dll");
+            const auto adj = u32 ? reinterpret_cast<AdjustForDpiFn>(GetProcAddress(u32, "AdjustWindowRectExForDpi")) : nullptr;
+            if (adj) (void)adj(&scaled, st, FALSE, ex, dpi);
+            else (void)AdjustWindowRectEx(&scaled, st, FALSE, ex);
+            (void)SetWindowPos(hwnd, nullptr, 0, 0, scaled.right - scaled.left, scaled.bottom - scaled.top,
+                               SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         if (!d2d_factory) (void)D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d_factory);
         if (!dwrite_factory) (void)DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwrite_factory));
         recompute_geometry(); rebuild_visuals(false); apply_backdrop(); return true; } void close_native_window(bool = true) noexcept {
         (void)clear_text_focus(false); if (auto p = std::exchange(uia_window, nullptr)) p->disconnect(); const HWND w = std::exchange(hwnd, nullptr);
         native_window_created = false; clear_hatches(); clear_surfaces(); editors.clear();
         if (w) { SetWindowLongPtrW(w, GWLP_USERDATA, 0); DestroyWindow(w); }
-        release_com(render_target); release_com(d2d_factory); release_com(dwrite_factory); backdrop_applied = false;
+        release_graphics();
         if (com_initialized) { CoUninitialize(); com_initialized = false; } }
 #endif
 }; Win32NativeHost::Win32NativeHost(Win32HostOptions opt) : impl_(std::make_unique<Impl>(std::move(opt))) {} Win32NativeHost::~Win32NativeHost() = default;

@@ -111,7 +111,7 @@ def _sha256_bytes(data: bytes) -> str:
 
 def _fsync_write_bytes(path: pathlib.Path, payload: bytes) -> dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     try:
         os.write(fd, payload)
         os.fsync(fd)

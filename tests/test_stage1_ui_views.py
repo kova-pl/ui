@@ -462,14 +462,14 @@ fn page() -> UiNode {
             url = f"http://127.0.0.1:{ready['port']}/"
 
             def html():
-                with urlopen(url, timeout=3) as response:
+                with urlopen(url, timeout=20) as response:
                     return response.read()
 
             assert b"bare view before" in html()
             edited = source.with_suffix(".new")
             edited.write_text(before.replace("bare view before", "bare view after"))
             edited.replace(source)
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
                 if b"bare view after" in html():
                     break

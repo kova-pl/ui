@@ -6,6 +6,9 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
 
 option(KOVA_UI_ENABLE_GTK4 "Enable native GTK 4 and Pango rendering" OFF)
 if(NOT DEFINED KOVA_UI_KOVA_BIN)
@@ -160,6 +163,12 @@ add_library(kova_pal_sys STATIC src/pal/sys_pal.c)
 target_include_directories(kova_pal_sys PUBLIC include)
 set_target_properties(kova_pal_sys PROPERTIES
     OUTPUT_NAME kova_pal_sys PREFIX lib SUFFIX .a POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+    set_property(TARGET kova_pal_sys PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+if(WIN32)
+    target_link_libraries(kova_pal_sys INTERFACE ws2_32)
+endif()
 
 # Pure-Kova KView VM + Ed25519 signature verifier archive.
 set(KOVA_KVIEW_RT_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_kview_rt_pure${CMAKE_C_OUTPUT_EXTENSION}")
@@ -187,8 +196,13 @@ target_include_directories(kova_kview_rt PUBLIC include PRIVATE third_party/mono
 target_link_libraries(kova_kview_rt PUBLIC kova_sdk_headers)
 set_target_properties(kova_kview_rt PROPERTIES
     OUTPUT_NAME kova_kview_rt PREFIX lib SUFFIX .a POSITION_INDEPENDENT_CODE ON)
+if(MSVC)
+    set_property(TARGET kova_kview_rt PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
 if(UNIX)
     target_link_libraries(kova_kview_rt PRIVATE m)
+elseif(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+    target_compile_options(kova_kview_rt PRIVATE /experimental:c11atomics)
 endif()
 
 set(KOVA_UI_RUNTIME_TARGET "" CACHE STRING "Override the target triple of the KView runtime archive")
@@ -237,16 +251,59 @@ foreach(triple IN LISTS kova_runtime_targets)
     install(TARGETS kova_kview_rt ARCHIVE DESTINATION "lib/${triple}" COMPONENT KViewRuntime)
 endforeach()
 
-if(APPLE AND NOT ICU_ROOT)
-    find_path(KOVA_UI_ICU_ROOT NAMES include/unicode/utypes.h
-        PATHS /opt/homebrew/opt/icu4c /usr/local/opt/icu4c NO_DEFAULT_PATH)
-    if(KOVA_UI_ICU_ROOT)
-        set(ICU_ROOT "${KOVA_UI_ICU_ROOT}")
+option(KOVA_UI_WIN32_INBOX_ICU "Use Windows 10/11 inbox icu.dll instead of external ICU on Windows" ON)
+set(KOVA_UI_CANVAS_BACKEND "auto" CACHE STRING "Offscreen canvas raster backend: auto|d2d|cairo")
+set_property(CACHE KOVA_UI_CANVAS_BACKEND PROPERTY STRINGS auto d2d cairo)
+
+set(_kova_canvas_backend "${KOVA_UI_CANVAS_BACKEND}")
+if(_kova_canvas_backend STREQUAL "direct2d")
+    set(_kova_canvas_backend "d2d")
+endif()
+if(_kova_canvas_backend STREQUAL "auto")
+    if(WIN32)
+        set(_kova_canvas_backend "d2d")
+    else()
+        set(_kova_canvas_backend "cairo")
     endif()
 endif()
-find_package(ICU REQUIRED COMPONENTS uc i18n)
+if(_kova_canvas_backend STREQUAL "d2d")
+    if(NOT WIN32)
+        message(FATAL_ERROR "KOVA_UI_CANVAS_BACKEND=d2d requires Windows")
+    endif()
+elseif(NOT _kova_canvas_backend STREQUAL "cairo")
+    message(FATAL_ERROR "Unsupported KOVA_UI_CANVAS_BACKEND='${KOVA_UI_CANVAS_BACKEND}' (expected auto, d2d, or cairo)")
+endif()
+
+if(WIN32 AND KOVA_UI_WIN32_INBOX_ICU)
+    set(_kova_inbox_icu_dir "${CMAKE_CURRENT_BINARY_DIR}/win32_inbox_icu")
+    foreach(_icu_hdr ubidi.h ubrk.h uchar.h unorm2.h ustring.h utext.h utf8.h utf16.h)
+        file(WRITE "${_kova_inbox_icu_dir}/unicode/${_icu_hdr}" "#pragma once\n#include <icu.h>\n")
+    endforeach()
+    if(NOT TARGET ICU::uc)
+        add_library(kova_win32_inbox_icu INTERFACE)
+        target_include_directories(kova_win32_inbox_icu INTERFACE "${_kova_inbox_icu_dir}")
+        target_compile_definitions(kova_win32_inbox_icu INTERFACE
+            KOVA_UI_WIN32_INBOX_ICU=1
+            KOVA_UI_USE_WIN32_INBOX_ICU=1)
+        target_link_libraries(kova_win32_inbox_icu INTERFACE icu)
+        add_library(ICU::uc ALIAS kova_win32_inbox_icu)
+        add_library(ICU::i18n ALIAS kova_win32_inbox_icu)
+    endif()
+else()
+    if(APPLE AND NOT ICU_ROOT)
+        find_path(KOVA_UI_ICU_ROOT NAMES include/unicode/utypes.h
+            PATHS /opt/homebrew/opt/icu4c /usr/local/opt/icu4c NO_DEFAULT_PATH)
+        if(KOVA_UI_ICU_ROOT)
+            set(ICU_ROOT "${KOVA_UI_ICU_ROOT}")
+        endif()
+    endif()
+    find_package(ICU REQUIRED COMPONENTS uc i18n)
+endif()
+
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(KOVA_CANVAS REQUIRED IMPORTED_TARGET pangocairo>=1.44)
+if(_kova_canvas_backend STREQUAL "cairo")
+    pkg_check_modules(KOVA_CANVAS REQUIRED IMPORTED_TARGET pangocairo>=1.44)
+endif()
 pkg_check_modules(KOVA_WEBP REQUIRED IMPORTED_TARGET libwebp)
 
 # Pure-Kova C11 ABI objects linked into kova_ui (host ABI exports + shared scene compositor core).
@@ -287,13 +344,19 @@ add_library(kova_ui STATIC
     src/pal/render_pal.cpp
     src/pal/sys_pal.c
     src/ui/canvas.cpp
-    src/ui/canvas_replay.cpp
-    src/ui/offscreen_canvas.cpp
     src/ui/prepared_text.cpp)
 target_include_directories(kova_ui PUBLIC include)
 target_compile_features(kova_ui PUBLIC cxx_std_20)
-target_link_libraries(kova_ui PUBLIC kova_ui_runtime
-    PRIVATE ICU::uc ICU::i18n Threads::Threads PkgConfig::KOVA_CANVAS PkgConfig::KOVA_WEBP ${CMAKE_DL_LIBS})
+if(_kova_canvas_backend STREQUAL "d2d")
+    target_sources(kova_ui PRIVATE src/ui/canvas_d2d.cpp)
+    target_compile_definitions(kova_ui PUBLIC KOVA_UI_CANVAS_D2D=1)
+    target_link_libraries(kova_ui PUBLIC kova_ui_runtime
+        PRIVATE ICU::uc ICU::i18n Threads::Threads d2d1 dwrite windowscodecs ole32 PkgConfig::KOVA_WEBP ${CMAKE_DL_LIBS})
+else()
+    target_sources(kova_ui PRIVATE src/ui/canvas_replay.cpp src/ui/offscreen_canvas.cpp)
+    target_link_libraries(kova_ui PUBLIC kova_ui_runtime
+        PRIVATE ICU::uc ICU::i18n Threads::Threads PkgConfig::KOVA_CANVAS PkgConfig::KOVA_WEBP ${CMAKE_DL_LIBS})
+endif()
 set_target_properties(kova_ui PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(kova_canvas SHARED src/ui/canvas_ffi.cpp)
@@ -346,7 +409,7 @@ add_custom_target(kova_ui_sim_bin ALL DEPENDS "${KOVA_UI_SIM_EXE}")
 
 install(PROGRAMS "${KOVA_UI_EXE}" "${KOVA_UI_SIM_EXE}" DESTINATION bin)
 
-if(UNIX)
+if(UNIX OR WIN32)
     set(KOVA_UI_DEV_HOST_EXE "${PROJECT_BINARY_DIR}/kova_ui_dev_host${CMAKE_EXECUTABLE_SUFFIX}")
     add_custom_command(
         OUTPUT "${KOVA_UI_DEV_HOST_EXE}"
