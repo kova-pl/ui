@@ -18,6 +18,23 @@ uint32_t                        bg_span_count; const kova_mono_glyph_inst_c_t* g
 const kova_mono_image_quad_c_t* images; uint32_t                        image_count; const char* ext_utf8_pool;
 uint32_t    ext_utf8_pool_len; } kova_mono_grid_batch_c_t;
 kova_pal_mono_font_t* kova_pal_mono_font_create(const char* family_utf8, float font_px, float dpi_scale);
+/* TERMINA-12: Ordered multi-font fallback stack (Primary -> Nerd Font -> CJK -> Color Emoji) */
+kova_pal_mono_font_t* kova_pal_mono_font_create_fallback(
+    const char* primary_family_utf8,
+    const char* const* fallback_families_utf8,
+    uint32_t fallback_count,
+    float font_px,
+    float dpi_scale);
+bool kova_pal_mono_font_set_fallback_chain(
+    kova_pal_mono_font_t* font,
+    const char* const* fallback_families_utf8,
+    uint32_t fallback_count);
+uint32_t kova_pal_mono_font_fallback_count(const kova_pal_mono_font_t* font);
+bool kova_pal_mono_font_fallback_name(
+    const kova_pal_mono_font_t* font,
+    uint32_t index,
+    char* out_utf8,
+    size_t out_cap);
 void kova_pal_mono_font_destroy(kova_pal_mono_font_t* font); void kova_pal_mono_font_metrics(const kova_pal_mono_font_t* font,
 float* out_cell_w_px, float* out_cell_h_px, float* out_baseline_px); kova_pal_surface_t* kova_pal_surface_wrap_rgba(uint8_t* rgba_pixels,
 uint32_t width_px, uint32_t height_px, uint32_t stride_bytes); void kova_pal_surface_destroy(kova_pal_surface_t* surface);
