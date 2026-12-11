@@ -203,22 +203,373 @@ if (cp < 0x10000u) { out[0] = static_cast<char>(0xe0u | (cp >> 12)); out[1] = st
 out[2] = static_cast<char>(0x80u | (cp & 0x3fu)); out[3] = 0; return 3; } out[0] = static_cast<char>(0xf0u | (cp >> 18));
 out[1] = static_cast<char>(0x80u | ((cp >> 12) & 0x3fu)); out[2] = static_cast<char>(0x80u | ((cp >> 6) & 0x3fu));
 out[3] = static_cast<char>(0x80u | (cp & 0x3fu)); out[4] = 0; return 4; } } struct kova_pal_surface { uint8_t* rgba = nullptr;
-uint32_t width = 0; uint32_t height = 0; uint32_t stride = 0; }; struct MonoCachedGlyph { uint32_t slab_offset = 0; uint16_t w = 0;
-uint16_t h = 0; int16_t bearing_x = 0; int16_t bearing_y = 0; uint16_t glyph_id = 0; bool valid = false; bool empty = false; };
-struct kova_pal_mono_font { std::string family; float font_px = 14.0f; float dpi_scale = 1.0f; float cell_w_px = 8.0f;
-float cell_h_px = 18.0f; float baseline_px = 14.0f; MonoCachedGlyph ascii_glyph[4][128]{};
-std::unordered_map<uint64_t, MonoCachedGlyph> cp_cache; std::unordered_map<uint64_t, MonoCachedGlyph> cluster_cache;
-std::vector<uint8_t> alpha_slab;
+uint32_t width = 0; uint32_t height = 0; uint32_t stride = 0; }; struct MonoCachedGlyph {
+    uint32_t slab_offset = 0;
+    uint16_t w = 0;
+    uint16_t h = 0;
+    int16_t bearing_x = 0;
+    int16_t bearing_y = 0;
+    uint16_t glyph_id = 0;
+    bool valid = false;
+    bool empty = false;
+    bool is_color = false;
+};
 #if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
-Microsoft::WRL::ComPtr<IDWriteFactory> dw_factory; Microsoft::WRL::ComPtr<IDWriteFontFace> faces[4];
-Microsoft::WRL::ComPtr<IDWriteTextFormat> dw_formats[4]; std::wstring dw_family;
-std::vector<uint8_t> scratch_ct;
-#else
-PangoFontMap* font_map = nullptr; PangoContext* pango_ctx = nullptr; PangoFontDescription* descs[4]{nullptr, nullptr, nullptr, nullptr};
-PangoAttrList* style_attrs[4]{nullptr, nullptr, nullptr, nullptr}; PangoGlyphString* scratch_gs = nullptr;
-cairo_surface_t* scratch_a8 = nullptr; cairo_t* scratch_cr = nullptr; int scratch_w = 0; int scratch_h = 0;
+struct MonoFallbackFontEntry {
+    std::wstring family;
+    Microsoft::WRL::ComPtr<IDWriteFontFace> faces[4];
+    bool is_color_emoji = false;
+};
 #endif
-}; namespace { MonoCachedGlyph rasterize_mono_utf8(kova_pal_mono_font_t* font, uint8_t style_idx, const char* utf8, size_t len) {
+struct kova_pal_mono_font {
+    std::string family;
+    std::vector<std::string> fallback_chain;
+    float font_px = 14.0f;
+    float dpi_scale = 1.0f;
+    float cell_w_px = 8.0f;
+    float cell_h_px = 18.0f;
+    float baseline_px = 14.0f;
+    MonoCachedGlyph ascii_glyph[4][128]{};
+    std::unordered_map<uint64_t, MonoCachedGlyph> cp_cache;
+    std::unordered_map<uint64_t, MonoCachedGlyph> cluster_cache;
+    std::vector<uint8_t> alpha_slab;
+    std::vector<uint8_t> color_slab;
+#if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
+    Microsoft::WRL::ComPtr<IDWriteFactory> dw_factory;
+    Microsoft::WRL::ComPtr<IDWriteFontFace> faces[4];
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> dw_formats[4];
+    std::wstring dw_family;
+    std::vector<MonoFallbackFontEntry> fallback_entries;
+    std::vector<uint8_t> scratch_ct;
+    bool com_initialized = false;
+    Microsoft::WRL::ComPtr<ID2D1Factory> d2d_factory;
+    Microsoft::WRL::ComPtr<IWICImagingFactory> wic_factory;
+    Microsoft::WRL::ComPtr<IWICBitmap> emoji_wic_bmp;
+    Microsoft::WRL::ComPtr<ID2D1RenderTarget> emoji_rt;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> emoji_brush;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> emoji_format;
+    std::wstring emoji_format_family;
+    uint32_t emoji_bmp_w = 0;
+    uint32_t emoji_bmp_h = 0;
+#else
+    PangoFontMap* font_map = nullptr;
+    PangoContext* pango_ctx = nullptr;
+    PangoFontDescription* descs[4]{nullptr, nullptr, nullptr, nullptr};
+    PangoAttrList* style_attrs[4]{nullptr, nullptr, nullptr, nullptr};
+    PangoGlyphString* scratch_gs = nullptr;
+    cairo_surface_t* scratch_a8 = nullptr;
+    cairo_t* scratch_cr = nullptr;
+    int scratch_w = 0;
+    int scratch_h = 0;
+    cairo_surface_t* scratch_argb32 = nullptr;
+    cairo_t* scratch_argb32_cr = nullptr;
+    int scratch_argb_w = 0;
+    int scratch_argb_h = 0;
+#endif
+};
+namespace {
+inline bool ascii_icontains(std::string_view hay, std::string_view needle) noexcept {
+    if (needle.empty() || hay.size() < needle.size()) return false;
+    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            unsigned char a = static_cast<unsigned char>(hay[i + j]);
+            unsigned char b = static_cast<unsigned char>(needle[j]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a + 32u);
+            if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b + 32u);
+            if (a != b) { match = false; break; }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+inline bool is_likely_color_emoji_cp(uint32_t cp) noexcept {
+    if (cp >= 0x1F000u && cp <= 0x1FAFFu) return true;
+    if (cp >= 0x2600u && cp <= 0x27BFu) return true;
+    if (cp >= 0x231Au && cp <= 0x23FAu) return true;
+    if (cp == 0x2B50u || cp == 0x2B55u || cp == 0x2934u || cp == 0x2935u) return true;
+    return false;
+}
+inline bool decode_utf8_at(const char* s, size_t len, size_t& pos, uint32_t& out_cp) noexcept {
+    if (pos >= len) return false;
+    const uint8_t b0 = static_cast<uint8_t>(s[pos]);
+    if (b0 < 0x80u) { out_cp = b0; pos += 1; return true; }
+    if ((b0 & 0xe0u) == 0xc0u && pos + 1 < len) {
+        out_cp = ((b0 & 0x1fu) << 6) | (static_cast<uint8_t>(s[pos + 1]) & 0x3fu);
+        pos += 2; return true;
+    }
+    if ((b0 & 0xf0u) == 0xe0u && pos + 2 < len) {
+        out_cp = ((b0 & 0x0fu) << 12) | ((static_cast<uint8_t>(s[pos + 1]) & 0x3fu) << 6) |
+                 (static_cast<uint8_t>(s[pos + 2]) & 0x3fu);
+        pos += 3; return true;
+    }
+    if ((b0 & 0xf8u) == 0xf0u && pos + 3 < len) {
+        out_cp = ((b0 & 0x07u) << 18) | ((static_cast<uint8_t>(s[pos + 1]) & 0x3fu) << 12) |
+                 ((static_cast<uint8_t>(s[pos + 2]) & 0x3fu) << 6) |
+                 (static_cast<uint8_t>(s[pos + 3]) & 0x3fu);
+        pos += 4; return true;
+    }
+    out_cp = b0; pos += 1; return true;
+}
+inline bool utf8_has_emoji_indicator(const char* utf8, size_t len) noexcept {
+    size_t pos = 0;
+    uint32_t cp = 0;
+    while (decode_utf8_at(utf8, len, pos, cp)) {
+        if (is_likely_color_emoji_cp(cp) || cp == 0xFE0Fu || cp == 0x200Du ||
+            (cp >= 0x1F3FBu && cp <= 0x1F3FFu) || (cp >= 0x1F1E6u && cp <= 0x1F1FFu)) {
+            return true;
+        }
+    }
+    return false;
+}
+void build_normalized_fallback_chain(const std::string& primary,
+                                     const char* const* user_fallbacks,
+                                     uint32_t user_count,
+                                     std::vector<std::string>& out_chain) {
+    out_chain.clear();
+    auto push_unique = [&](std::string_view name) {
+        while (!name.empty() && (name.front() == ' ' || name.front() == '\t')) name.remove_prefix(1);
+        while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.remove_suffix(1);
+        if (name.empty()) return;
+        if (name == primary) return;
+        for (const auto& ex : out_chain) {
+            if (ex == name) return;
+        }
+        out_chain.emplace_back(name);
+    };
+    if (user_fallbacks) {
+        for (uint32_t i = 0; i < user_count; ++i) {
+            if (user_fallbacks[i]) push_unique(user_fallbacks[i]);
+        }
+    }
+#if defined(_WIN32)
+    static constexpr const char* kOsDefaults[] = {
+        "Symbols Nerd Font Mono",
+        "CaskaydiaMono Nerd Font",
+        "JetBrainsMono Nerd Font",
+        "Microsoft YaHei",
+        "Yu Gothic UI",
+        "Segoe UI Symbol",
+        "Segoe UI Emoji",
+    };
+#elif defined(__APPLE__)
+    static constexpr const char* kOsDefaults[] = {
+        "Symbols Nerd Font Mono",
+        "PingFang SC",
+        "Hiragino Sans",
+        "Apple Symbols",
+        "Apple Color Emoji",
+    };
+#else
+    static constexpr const char* kOsDefaults[] = {
+        "Symbols Nerd Font Mono",
+        "Noto Sans Mono CJK SC",
+        "Noto Sans CJK SC",
+        "WenQuanYi Micro Hei",
+        "Noto Color Emoji",
+    };
+#endif
+    for (const char* def_fam : kOsDefaults) {
+        push_unique(def_fam);
+    }
+}
+void apply_mono_fallback_chain_platform(kova_pal_mono_font_t* font) {
+    if (!font) return;
+#if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
+    font->fallback_entries.clear();
+    if (!font->dw_factory) return;
+    Microsoft::WRL::ComPtr<IDWriteFontCollection> sys_fonts;
+    if (FAILED(font->dw_factory->GetSystemFontCollection(&sys_fonts, FALSE)) || !sys_fonts) return;
+    const DWRITE_FONT_WEIGHT weights[4] = {
+        DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_BOLD};
+    const DWRITE_FONT_STYLE styles[4] = {
+        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_ITALIC};
+    for (const auto& fam_utf8 : font->fallback_chain) {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, fam_utf8.c_str(), -1, nullptr, 0);
+        if (wlen <= 1) continue;
+        std::wstring wfam(static_cast<size_t>(wlen - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, fam_utf8.c_str(), -1, wfam.data(), wlen);
+        UINT32 fam_idx = 0;
+        BOOL exists = FALSE;
+        if (FAILED(sys_fonts->FindFamilyName(wfam.c_str(), &fam_idx, &exists)) || !exists) continue;
+        Microsoft::WRL::ComPtr<IDWriteFontFamily> fam;
+        if (FAILED(sys_fonts->GetFontFamily(fam_idx, &fam)) || !fam) continue;
+        MonoFallbackFontEntry entry{};
+        entry.family = wfam;
+        entry.is_color_emoji = ascii_icontains(fam_utf8, "emoji");
+        for (int s = 0; s < 4; ++s) {
+            Microsoft::WRL::ComPtr<IDWriteFont> dwf;
+            if (SUCCEEDED(fam->GetFirstMatchingFont(weights[s], DWRITE_FONT_STRETCH_NORMAL, styles[s], &dwf)) && dwf) {
+                dwf->CreateFontFace(&entry.faces[s]);
+            }
+        }
+        if (entry.faces[0]) {
+            font->fallback_entries.push_back(std::move(entry));
+        }
+    }
+#else
+    std::string combined = font->family;
+    for (const auto& fb : font->fallback_chain) {
+        if (!combined.empty()) combined += ", ";
+        combined += fb;
+    }
+    const float eff_px = font->font_px * font->dpi_scale;
+    for (int s = 0; s < 4; ++s) {
+        if (font->style_attrs[s]) { pango_attr_list_unref(font->style_attrs[s]); font->style_attrs[s] = nullptr; }
+        if (font->descs[s]) { pango_font_description_free(font->descs[s]); font->descs[s] = nullptr; }
+        PangoFontDescription* d = pango_font_description_new();
+        pango_font_description_set_family(d, combined.c_str());
+        pango_font_description_set_absolute_size(d, eff_px * PANGO_SCALE);
+        pango_font_description_set_weight(d, (s & 1) ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
+        pango_font_description_set_style(d, (s & 2) ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
+        font->descs[s] = d;
+        PangoAttrList* al = pango_attr_list_new();
+        pango_attr_list_insert(al, pango_attr_font_desc_new(d));
+        font->style_attrs[s] = al;
+    }
+#endif
+}
+#if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
+bool rasterize_color_emoji_d2d(kova_pal_mono_font_t* font, const char* utf8, size_t len,
+                               const wchar_t* emoji_family, MonoCachedGlyph& out) {
+    if (!font || !font->dw_factory || !utf8 || len == 0) return false;
+    if (!font->d2d_factory) {
+        const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (hr_com == S_OK || hr_com == S_FALSE) font->com_initialized = true;
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, font->d2d_factory.GetAddressOf())) || !font->d2d_factory) {
+            return false;
+        }
+    }
+    if (!font->wic_factory) {
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(font->wic_factory.GetAddressOf()))) || !font->wic_factory) {
+            return false;
+        }
+    }
+    const uint32_t target_w = std::max<uint32_t>(64u, static_cast<uint32_t>(std::ceil(font->cell_w_px * 3.0f)) + 16u);
+    const uint32_t target_h = std::max<uint32_t>(64u, static_cast<uint32_t>(std::ceil(font->cell_h_px * 2.0f)) + 16u);
+    if (!font->emoji_rt || font->emoji_bmp_w < target_w || font->emoji_bmp_h < target_h) {
+        font->emoji_brush.Reset();
+        font->emoji_rt.Reset();
+        font->emoji_wic_bmp.Reset();
+        font->emoji_bmp_w = std::max(target_w, font->emoji_bmp_w);
+        font->emoji_bmp_h = std::max(target_h, font->emoji_bmp_h);
+        if (FAILED(font->wic_factory->CreateBitmap(font->emoji_bmp_w, font->emoji_bmp_h,
+                                                   GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand,
+                                                   font->emoji_wic_bmp.GetAddressOf())) || !font->emoji_wic_bmp) {
+            return false;
+        }
+        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        if (FAILED(font->d2d_factory->CreateWicBitmapRenderTarget(
+                font->emoji_wic_bmp.Get(), props, font->emoji_rt.GetAddressOf())) || !font->emoji_rt) {
+            return false;
+        }
+        if (FAILED(font->emoji_rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f),
+                                                         font->emoji_brush.GetAddressOf())) || !font->emoji_brush) {
+            return false;
+        }
+    }
+    const wchar_t* fam = (emoji_family && emoji_family[0] != L'\0') ? emoji_family : L"Segoe UI Emoji";
+    if (!font->emoji_format || font->emoji_format_family != fam) {
+        font->emoji_format.Reset();
+        const float eff_px = font->font_px * font->dpi_scale;
+        const float emoji_em = std::max(8.0f, std::min(eff_px, font->cell_h_px * 0.88f));
+        if (FAILED(font->dw_factory->CreateTextFormat(fam, nullptr, DWRITE_FONT_WEIGHT_REGULAR,
+                                                      DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                      emoji_em, L"", font->emoji_format.GetAddressOf())) || !font->emoji_format) {
+            return false;
+        }
+        font->emoji_format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        font->emoji_format_family = fam;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, static_cast<int>(len), nullptr, 0);
+    if (wlen <= 0) return false;
+    std::wstring wbuf(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8, static_cast<int>(len), wbuf.data(), wlen);
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(font->dw_factory->CreateTextLayout(wbuf.data(), static_cast<UINT32>(wlen), font->emoji_format.Get(),
+                                                  static_cast<float>(font->emoji_bmp_w),
+                                                  static_cast<float>(font->emoji_bmp_h), &layout)) || !layout) {
+        return false;
+    }
+    font->emoji_rt->BeginDraw();
+    font->emoji_rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    font->emoji_rt->DrawTextLayout(D2D1::Point2F(4.0f, 4.0f), layout.Get(), font->emoji_brush.Get(),
+                                   D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    if (FAILED(font->emoji_rt->EndDraw())) return false;
+    WICRect lock_rect{0, 0, static_cast<INT>(font->emoji_bmp_w), static_cast<INT>(font->emoji_bmp_h)};
+    Microsoft::WRL::ComPtr<IWICBitmapLock> lock;
+    if (FAILED(font->emoji_wic_bmp->Lock(&lock_rect, WICBitmapLockRead, &lock)) || !lock) return false;
+    UINT cb_buf = 0, stride = 0;
+    BYTE* data = nullptr;
+    if (FAILED(lock->GetStride(&stride)) || FAILED(lock->GetDataPointer(&cb_buf, &data)) || !data) return false;
+    uint32_t min_x = font->emoji_bmp_w, min_y = font->emoji_bmp_h, max_x = 0, max_y = 0;
+    bool has_color = false;
+    for (uint32_t y = 0; y < font->emoji_bmp_h; ++y) {
+        const uint8_t* row = data + static_cast<size_t>(y) * stride;
+        for (uint32_t x = 0; x < font->emoji_bmp_w; ++x) {
+            const uint8_t* p = row + static_cast<size_t>(x) * 4u;
+            const uint8_t a = p[3];
+            if (a == 0u) continue;
+            if (x < min_x) min_x = x;
+            if (x > max_x) max_x = x;
+            if (y < min_y) min_y = y;
+            if (y > max_y) max_y = y;
+            if (!has_color && a >= 16u) {
+                const int b = p[0], g = p[1], r = p[2];
+                if (std::abs(r - g) > 3 || std::abs(g - b) > 3 || std::abs(r - b) > 3) {
+                    has_color = true;
+                }
+            }
+        }
+    }
+    if (min_x > max_x || min_y > max_y || !has_color) return false;
+    const uint32_t src_w = max_x - min_x + 1u;
+    const uint32_t src_h = max_y - min_y + 1u;
+    const uint32_t max_w = std::max<uint32_t>(1u, static_cast<uint32_t>(std::round(font->cell_w_px * 2.0f)));
+    const uint32_t max_h = std::max<uint32_t>(1u, static_cast<uint32_t>(std::round(font->cell_h_px)));
+    float scale = 1.0f;
+    if (src_w > max_w) scale = std::min(scale, static_cast<float>(max_w) / static_cast<float>(src_w));
+    if (src_h > max_h) scale = std::min(scale, static_cast<float>(max_h) / static_cast<float>(src_h));
+    const uint16_t dst_w = static_cast<uint16_t>(std::max<uint32_t>(1u, static_cast<uint32_t>(std::round(src_w * scale))));
+    const uint16_t dst_h = static_cast<uint16_t>(std::max<uint32_t>(1u, static_cast<uint32_t>(std::round(src_h * scale))));
+    out = {};
+    out.valid = true;
+    out.empty = false;
+    out.is_color = true;
+    out.w = dst_w;
+    out.h = dst_h;
+    out.slab_offset = static_cast<uint32_t>(font->color_slab.size());
+    font->color_slab.resize(out.slab_offset + static_cast<size_t>(dst_w) * dst_h * 4u);
+    uint8_t* dst = font->color_slab.data() + out.slab_offset;
+    for (uint32_t dy = 0; dy < dst_h; ++dy) {
+        const uint32_t sy = min_y + std::min(src_h - 1u, static_cast<uint32_t>((static_cast<float>(dy) + 0.5f) / scale));
+        const uint8_t* srow = data + static_cast<size_t>(sy) * stride;
+        uint8_t* drow = dst + static_cast<size_t>(dy) * dst_w * 4u;
+        for (uint32_t dx = 0; dx < dst_w; ++dx) {
+            const uint32_t sx = min_x + std::min(src_w - 1u, static_cast<uint32_t>((static_cast<float>(dx) + 0.5f) / scale));
+            const uint8_t* sp = srow + static_cast<size_t>(sx) * 4u;
+            const uint32_t a = sp[3];
+            uint8_t* dp = drow + static_cast<size_t>(dx) * 4u;
+            if (a == 0u) {
+                dp[0] = dp[1] = dp[2] = dp[3] = 0u;
+            } else if (a == 255u) {
+                dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = 255u;
+            } else {
+                dp[0] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(sp[2]) * 255u + a / 2u) / a));
+                dp[1] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(sp[1]) * 255u + a / 2u) / a));
+                dp[2] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(sp[0]) * 255u + a / 2u) / a));
+                dp[3] = static_cast<uint8_t>(a);
+            }
+        }
+    }
+    return true;
+}
+#endif
+MonoCachedGlyph rasterize_mono_utf8(kova_pal_mono_font_t* font, uint8_t style_idx, const char* utf8, size_t len) {
 MonoCachedGlyph entry{}; entry.valid = true; if (len == 0 || (len == 1 && (utf8[0] == ' ' || utf8[0] == '\0'))) { entry.empty = true;
 return entry; } const float eff_px = font->font_px * font->dpi_scale;
 #if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
@@ -257,19 +608,55 @@ const uint8_t s = style_idx & 3u;
 IDWriteFontFace* face = font->faces[s].Get();
 const uint8_t b0 = static_cast<uint8_t>(utf8[0]);
 const size_t expected_len = (b0 < 0x80u) ? 1u : ((b0 & 0xe0u) == 0xc0u ? 2u : ((b0 & 0xf0u) == 0xe0u ? 3u : 4u));
-if (face && len == expected_len) {
+const wchar_t* preferred_emoji_family = L"Segoe UI Emoji";
+for (const auto& fb : font->fallback_entries) {
+    if (fb.is_color_emoji && !fb.family.empty()) { preferred_emoji_family = fb.family.c_str(); break; }
+}
+if (len == expected_len) {
     uint32_t cp = b0;
     if (len == 2) cp = ((b0 & 0x1fu) << 6) | (static_cast<uint8_t>(utf8[1]) & 0x3fu);
     else if (len == 3) cp = ((b0 & 0x0fu) << 12) | ((static_cast<uint8_t>(utf8[1]) & 0x3fu) << 6) | (static_cast<uint8_t>(utf8[2]) & 0x3fu);
     else if (len == 4) cp = ((b0 & 0x07u) << 18) | ((static_cast<uint8_t>(utf8[1]) & 0x3fu) << 12) | ((static_cast<uint8_t>(utf8[2]) & 0x3fu) << 6) | (static_cast<uint8_t>(utf8[3]) & 0x3fu);
-    UINT16 gid = 0;
-    if (SUCCEEDED(face->GetGlyphIndices(&cp, 1, &gid)) && gid != 0) {
-        FLOAT advance = font->cell_w_px;
-        DWRITE_GLYPH_OFFSET goff{0.0f, 0.0f};
-        DWRITE_GLYPH_RUN run{};
-        run.fontFace = face; run.fontEmSize = eff_px; run.glyphCount = 1;
-        run.glyphIndices = &gid; run.glyphAdvances = &advance; run.glyphOffsets = &goff;
-        return rasterize_run_to_slab(run, gid);
+    if (cp >= 0x80u && is_likely_color_emoji_cp(cp)) {
+        MonoCachedGlyph color_out{};
+        if (rasterize_color_emoji_d2d(font, utf8, len, preferred_emoji_family, color_out)) {
+            return color_out;
+        }
+    }
+    if (face) {
+        UINT16 gid = 0;
+        if (SUCCEEDED(face->GetGlyphIndices(&cp, 1, &gid)) && gid != 0) {
+            FLOAT advance = font->cell_w_px;
+            DWRITE_GLYPH_OFFSET goff{0.0f, 0.0f};
+            DWRITE_GLYPH_RUN run{};
+            run.fontFace = face; run.fontEmSize = eff_px; run.glyphCount = 1;
+            run.glyphIndices = &gid; run.glyphAdvances = &advance; run.glyphOffsets = &goff;
+            return rasterize_run_to_slab(run, gid);
+        }
+    }
+    for (const auto& fb : font->fallback_entries) {
+        IDWriteFontFace* fb_face = fb.faces[s] ? fb.faces[s].Get() : fb.faces[0].Get();
+        if (!fb_face) continue;
+        UINT16 gid = 0;
+        if (SUCCEEDED(fb_face->GetGlyphIndices(&cp, 1, &gid)) && gid != 0) {
+            if (fb.is_color_emoji) {
+                MonoCachedGlyph color_out{};
+                if (rasterize_color_emoji_d2d(font, utf8, len, fb.family.c_str(), color_out)) {
+                    return color_out;
+                }
+            }
+            FLOAT advance = font->cell_w_px;
+            DWRITE_GLYPH_OFFSET goff{0.0f, 0.0f};
+            DWRITE_GLYPH_RUN run{};
+            run.fontFace = fb_face; run.fontEmSize = eff_px; run.glyphCount = 1;
+            run.glyphIndices = &gid; run.glyphAdvances = &advance; run.glyphOffsets = &goff;
+            return rasterize_run_to_slab(run, gid);
+        }
+    }
+} else if (utf8_has_emoji_indicator(utf8, len)) {
+    MonoCachedGlyph color_out{};
+    if (rasterize_color_emoji_d2d(font, utf8, len, preferred_emoji_family, color_out)) {
+        return color_out;
     }
 }
 if (font->dw_factory) {
@@ -343,35 +730,113 @@ if (gs->num_glyphs <= 0 || gw <= 0 || gh <= 0) {
     entry.empty = true;
 } else {
     entry.glyph_id = static_cast<uint16_t>(gs->glyphs[0].glyph & 0xffffu);
-    if (!font->scratch_a8 || gw > font->scratch_w || gh > font->scratch_h) {
-        if (font->scratch_cr) cairo_destroy(font->scratch_cr);
-        if (font->scratch_a8) cairo_surface_destroy(font->scratch_a8);
-        font->scratch_w = std::max(std::max(64, font->scratch_w * 2), gw);
-        font->scratch_h = std::max(std::max(64, font->scratch_h * 2), gh);
-        font->scratch_a8 = cairo_image_surface_create(CAIRO_FORMAT_A8, font->scratch_w, font->scratch_h);
-        font->scratch_cr = cairo_create(font->scratch_a8);
+    const bool try_color = (static_cast<uint8_t>(utf8[0]) >= 0x80u) && utf8_has_emoji_indicator(utf8, len);
+    bool stored_color = false;
+    if (try_color) {
+        if (!font->scratch_argb32 || gw > font->scratch_argb_w || gh > font->scratch_argb_h) {
+            if (font->scratch_argb32_cr) cairo_destroy(font->scratch_argb32_cr);
+            if (font->scratch_argb32) cairo_surface_destroy(font->scratch_argb32);
+            font->scratch_argb_w = std::max(std::max(64, font->scratch_argb_w * 2), gw);
+            font->scratch_argb_h = std::max(std::max(64, font->scratch_argb_h * 2), gh);
+            font->scratch_argb32 = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, font->scratch_argb_w, font->scratch_argb_h);
+            font->scratch_argb32_cr = cairo_create(font->scratch_argb32);
+        }
+        cairo_t* cr = font->scratch_argb32_cr;
+        cairo_save(cr);
+        cairo_rectangle(cr, 0.0, 0.0, static_cast<double>(gw), static_cast<double>(gh));
+        cairo_clip(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+        cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
+        cairo_move_to(cr, -static_cast<double>(ink_x), -static_cast<double>(ink_y));
+        pango_cairo_show_glyph_string(cr, first_item->analysis.font, gs);
+        cairo_restore(cr);
+        cairo_surface_flush(font->scratch_argb32);
+        const uint8_t* src_argb = cairo_image_surface_get_data(font->scratch_argb32);
+        const int src_stride = cairo_image_surface_get_stride(font->scratch_argb32);
+        bool has_color = false;
+        for (int ry = 0; ry < gh && !has_color; ++ry) {
+            const auto* row = reinterpret_cast<const uint32_t*>(src_argb + ry * src_stride);
+            for (int rx = 0; rx < gw; ++rx) {
+                const uint32_t px = row[rx];
+                const int a = static_cast<int>((px >> 24) & 0xffu);
+                if (a < 16) continue;
+                const int r = static_cast<int>((px >> 16) & 0xffu);
+                const int g = static_cast<int>((px >> 8) & 0xffu);
+                const int b = static_cast<int>(px & 0xffu);
+                if (std::abs(r - g) > 3 || std::abs(g - b) > 3 || std::abs(r - b) > 3) {
+                    has_color = true;
+                    break;
+                }
+            }
+        }
+        if (has_color) {
+            entry.is_color = true;
+            entry.slab_offset = static_cast<uint32_t>(font->color_slab.size());
+            entry.w = static_cast<uint16_t>(gw);
+            entry.h = static_cast<uint16_t>(gh);
+            entry.bearing_x = static_cast<int16_t>(ink_x);
+            entry.bearing_y = static_cast<int16_t>(ink_y);
+            font->color_slab.resize(entry.slab_offset + static_cast<size_t>(gw) * gh * 4u);
+            uint8_t* dst = font->color_slab.data() + entry.slab_offset;
+            for (int ry = 0; ry < gh; ++ry) {
+                const auto* srow = reinterpret_cast<const uint32_t*>(src_argb + ry * src_stride);
+                uint8_t* drow = dst + static_cast<size_t>(ry) * gw * 4u;
+                for (int rx = 0; rx < gw; ++rx) {
+                    const uint32_t px = srow[rx];
+                    const uint32_t a = (px >> 24) & 0xffu;
+                    const uint32_t r = (px >> 16) & 0xffu;
+                    const uint32_t g = (px >> 8) & 0xffu;
+                    const uint32_t b = px & 0xffu;
+                    uint8_t* dp = drow + static_cast<size_t>(rx) * 4u;
+                    if (a == 0u) {
+                        dp[0] = dp[1] = dp[2] = dp[3] = 0u;
+                    } else if (a == 255u) {
+                        dp[0] = static_cast<uint8_t>(r); dp[1] = static_cast<uint8_t>(g);
+                        dp[2] = static_cast<uint8_t>(b); dp[3] = 255u;
+                    } else {
+                        dp[0] = static_cast<uint8_t>(std::min<uint32_t>(255u, (r * 255u + a / 2u) / a));
+                        dp[1] = static_cast<uint8_t>(std::min<uint32_t>(255u, (g * 255u + a / 2u) / a));
+                        dp[2] = static_cast<uint8_t>(std::min<uint32_t>(255u, (b * 255u + a / 2u) / a));
+                        dp[3] = static_cast<uint8_t>(a);
+                    }
+                }
+            }
+            stored_color = true;
+        }
     }
-    cairo_t* cr = font->scratch_cr;
-    cairo_save(cr);
-    cairo_rectangle(cr, 0.0, 0.0, static_cast<double>(gw), static_cast<double>(gh));
-    cairo_clip(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-    cairo_paint(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
-    cairo_move_to(cr, -static_cast<double>(ink_x), -static_cast<double>(ink_y));
-    pango_cairo_show_glyph_string(cr, first_item->analysis.font, gs);
-    cairo_restore(cr);
-    cairo_surface_flush(font->scratch_a8);
-    const uint8_t* src_a8 = cairo_image_surface_get_data(font->scratch_a8);
-    const int src_stride = cairo_image_surface_get_stride(font->scratch_a8);
-    entry.slab_offset = static_cast<uint32_t>(font->alpha_slab.size());
-    entry.w = static_cast<uint16_t>(gw); entry.h = static_cast<uint16_t>(gh);
-    entry.bearing_x = static_cast<int16_t>(ink_x); entry.bearing_y = static_cast<int16_t>(ink_y);
-    font->alpha_slab.resize(entry.slab_offset + static_cast<size_t>(gw) * gh);
-    uint8_t* dst = font->alpha_slab.data() + entry.slab_offset;
-    for (int ry = 0; ry < gh; ++ry) {
-        std::memcpy(dst + static_cast<size_t>(ry) * gw, src_a8 + ry * src_stride, static_cast<size_t>(gw));
+    if (!stored_color) {
+        if (!font->scratch_a8 || gw > font->scratch_w || gh > font->scratch_h) {
+            if (font->scratch_cr) cairo_destroy(font->scratch_cr);
+            if (font->scratch_a8) cairo_surface_destroy(font->scratch_a8);
+            font->scratch_w = std::max(std::max(64, font->scratch_w * 2), gw);
+            font->scratch_h = std::max(std::max(64, font->scratch_h * 2), gh);
+            font->scratch_a8 = cairo_image_surface_create(CAIRO_FORMAT_A8, font->scratch_w, font->scratch_h);
+            font->scratch_cr = cairo_create(font->scratch_a8);
+        }
+        cairo_t* cr = font->scratch_cr;
+        cairo_save(cr);
+        cairo_rectangle(cr, 0.0, 0.0, static_cast<double>(gw), static_cast<double>(gh));
+        cairo_clip(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+        cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
+        cairo_move_to(cr, -static_cast<double>(ink_x), -static_cast<double>(ink_y));
+        pango_cairo_show_glyph_string(cr, first_item->analysis.font, gs);
+        cairo_restore(cr);
+        cairo_surface_flush(font->scratch_a8);
+        const uint8_t* src_a8 = cairo_image_surface_get_data(font->scratch_a8);
+        const int src_stride = cairo_image_surface_get_stride(font->scratch_a8);
+        entry.slab_offset = static_cast<uint32_t>(font->alpha_slab.size());
+        entry.w = static_cast<uint16_t>(gw); entry.h = static_cast<uint16_t>(gh);
+        entry.bearing_x = static_cast<int16_t>(ink_x); entry.bearing_y = static_cast<int16_t>(ink_y);
+        font->alpha_slab.resize(entry.slab_offset + static_cast<size_t>(gw) * gh);
+        uint8_t* dst = font->alpha_slab.data() + entry.slab_offset;
+        for (int ry = 0; ry < gh; ++ry) {
+            std::memcpy(dst + static_cast<size_t>(ry) * gw, src_a8 + ry * src_stride, static_cast<size_t>(gw));
+        }
     }
 }
 for (GList* it = items; it != nullptr; it = it->next) { pango_item_free(static_cast<PangoItem*>(it->data)); }
@@ -417,10 +882,16 @@ PangoFontMap* font_map = nullptr; PangoContext* pango_ctx = nullptr;
 }; struct kova_text_layout_engine { kova::ui::ShapedParagraphCache paragraph_cache{256, kova::ui::TextBackend::Native};
 std::unordered_map<LayoutEnvKey, kova::ui::ShapedParagraphHandle, LayoutEnvKeyHash> env_cache; uint64_t env_hits = 0;
 uint64_t env_misses = 0; }; extern "C" {
-kova_pal_mono_font_t* kova_pal_mono_font_create(const char* family_utf8, float font_px, float dpi_scale) {
+kova_pal_mono_font_t* kova_pal_mono_font_create_fallback(
+    const char* primary_family_utf8,
+    const char* const* fallback_families_utf8,
+    uint32_t fallback_count,
+    float font_px,
+    float dpi_scale) {
 if (font_px <= 0.0f || dpi_scale <= 0.0f) return nullptr; auto* font = new kova_pal_mono_font();
-font->family = (family_utf8 && family_utf8[0] != '\0') ? family_utf8 : "monospace"; font->font_px = font_px; font->dpi_scale = dpi_scale;
-font->alpha_slab.reserve(65536); const float eff_px = font_px * dpi_scale;
+font->family = (primary_family_utf8 && primary_family_utf8[0] != '\0') ? primary_family_utf8 : "monospace"; font->font_px = font_px; font->dpi_scale = dpi_scale;
+font->alpha_slab.reserve(65536); font->color_slab.reserve(16384); const float eff_px = font_px * dpi_scale;
+build_normalized_fallback_chain(font->family, fallback_families_utf8, fallback_count, font->fallback_chain);
 #if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
 if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
 reinterpret_cast<IUnknown**>(font->dw_factory.GetAddressOf())))) { Microsoft::WRL::ComPtr<IDWriteFontCollection> sys_fonts;
@@ -442,16 +913,11 @@ font->faces[0]->GetGlyphIndices(&m_cp, 1, &m_gid); DWRITE_GLYPH_METRICS gm{};
 if (m_gid && SUCCEEDED(font->faces[0]->GetDesignGlyphMetrics(&m_gid, 1, &gm, FALSE))) {
 font->cell_w_px = std::max(4.0f, std::round(gm.advanceWidth * scale)); } else { font->cell_w_px = std::max(4.0f, std::round(eff_px * 0.6f));
 } font->baseline_px = std::ceil(fm.ascent * scale);
-font->cell_h_px = std::max(8.0f, font->baseline_px + std::ceil((fm.descent + fm.lineGap) * scale)); } }
+font->cell_h_px = std::max(8.0f, font->baseline_px + std::ceil((fm.descent + fm.lineGap) * scale)); }
+apply_mono_fallback_chain_platform(font); }
 #else
 font->font_map = pango_cairo_font_map_get_default(); font->pango_ctx = pango_font_map_create_context(font->font_map);
-for (int s = 0; s < 4; ++s) { PangoFontDescription* d = pango_font_description_new();
-pango_font_description_set_family(d, font->family.c_str()); pango_font_description_set_absolute_size(d, eff_px * PANGO_SCALE);
-pango_font_description_set_weight(d, (s & 1) ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
-pango_font_description_set_style(d, (s & 2) ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL); font->descs[s] = d;
-PangoAttrList* al = pango_attr_list_new();
-pango_attr_list_insert(al, pango_attr_font_desc_new(d));
-font->style_attrs[s] = al; }
+apply_mono_fallback_chain_platform(font);
 font->scratch_gs = pango_glyph_string_new();
 font->scratch_w = 64; font->scratch_h = 64;
 font->scratch_a8 = cairo_image_surface_create(CAIRO_FORMAT_A8, font->scratch_w, font->scratch_h);
@@ -467,8 +933,49 @@ font->cell_h_px = std::max(8.0f, font->baseline_px + std::ceil(dsc)); pango_font
 for (uint32_t cp = 0x20u; cp <= 0x7eu; ++cp) { const char ch[2] = {static_cast<char>(cp), '\0'};
 font->ascii_glyph[0][cp] = rasterize_mono_utf8(font, 0, ch, 1);
 font->ascii_glyph[1][cp] = rasterize_mono_utf8(font, 1, ch, 1); } return font; }
+kova_pal_mono_font_t* kova_pal_mono_font_create(const char* family_utf8, float font_px, float dpi_scale) {
+    return kova_pal_mono_font_create_fallback(family_utf8, nullptr, 0, font_px, dpi_scale);
+}
+bool kova_pal_mono_font_set_fallback_chain(
+    kova_pal_mono_font_t* font,
+    const char* const* fallback_families_utf8,
+    uint32_t fallback_count) {
+    if (!font) return false;
+    build_normalized_fallback_chain(font->family, fallback_families_utf8, fallback_count, font->fallback_chain);
+    apply_mono_fallback_chain_platform(font);
+    font->cp_cache.clear();
+    font->cluster_cache.clear();
+    font->color_slab.clear();
+    return true;
+}
+uint32_t kova_pal_mono_font_fallback_count(const kova_pal_mono_font_t* font) {
+    if (!font) return 0u;
+    return static_cast<uint32_t>(font->fallback_chain.size());
+}
+bool kova_pal_mono_font_fallback_name(
+    const kova_pal_mono_font_t* font,
+    uint32_t index,
+    char* out_utf8,
+    size_t out_cap) {
+    if (!font || !out_utf8 || out_cap == 0 || index >= font->fallback_chain.size()) return false;
+    copy_cstr(out_utf8, out_cap, font->fallback_chain[index].c_str());
+    return true;
+}
 void kova_pal_mono_font_destroy(kova_pal_mono_font_t* font) { if (!font) return;
-#if !(defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D))
+#if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
+font->emoji_brush.Reset();
+font->emoji_rt.Reset();
+font->emoji_wic_bmp.Reset();
+font->emoji_format.Reset();
+font->wic_factory.Reset();
+font->d2d_factory.Reset();
+font->fallback_entries.clear();
+const bool uninit_com = font->com_initialized;
+delete font;
+if (uninit_com) CoUninitialize();
+#else
+if (font->scratch_argb32_cr) cairo_destroy(font->scratch_argb32_cr);
+if (font->scratch_argb32) cairo_surface_destroy(font->scratch_argb32);
 if (font->scratch_cr) cairo_destroy(font->scratch_cr);
 if (font->scratch_a8) cairo_surface_destroy(font->scratch_a8);
 if (font->scratch_gs) pango_glyph_string_free(font->scratch_gs);
@@ -477,8 +984,9 @@ for (int s = 0; s < 4; ++s) {
     if (font->descs[s]) pango_font_description_free(font->descs[s]);
 }
 if (font->pango_ctx) g_object_unref(font->pango_ctx);
+delete font;
 #endif
-delete font; } void kova_pal_mono_font_metrics(const kova_pal_mono_font_t* font, float* out_cell_w_px, float* out_cell_h_px,
+} void kova_pal_mono_font_metrics(const kova_pal_mono_font_t* font, float* out_cell_w_px, float* out_cell_h_px,
 float* out_baseline_px) { if (!font) return; if (out_cell_w_px) *out_cell_w_px = font->cell_w_px;
 if (out_cell_h_px) *out_cell_h_px = font->cell_h_px; if (out_baseline_px) *out_baseline_px = font->baseline_px; }
 kova_pal_surface_t* kova_pal_surface_wrap_rgba(uint8_t* rgba_pixels, uint32_t width_px, uint32_t height_px, uint32_t stride_bytes) {
@@ -610,6 +1118,38 @@ static bool draw_mono_grid_impl(uint8_t* rgba_pixels, uint32_t width_px, uint32_
             const int row_y1 = std::min(static_cast<int>(height_px), static_cast<int>(std::ceil(cell_y + cell_h)));
             const int dy = ring.active ? (ring.phys_y(row_y0) - row_y0) : 0;
             if (!cached.empty && cached.w > 0 && cached.h > 0) {
+                if (cached.is_color) {
+                    const float span_w = static_cast<float>(std::max<uint8_t>(1, gl.cell_span)) * cell_w;
+                    const float scale = std::min(1.0f, std::min(span_w / static_cast<float>(cached.w),
+                                                                cell_h / static_cast<float>(cached.h)));
+                    const float dw = std::max(1.0f, static_cast<float>(cached.w) * scale);
+                    const float dh = std::max(1.0f, static_cast<float>(cached.h) * scale);
+                    const float cx0 = cell_x + std::max(0.0f, (span_w - dw) * 0.5f);
+                    const float cy0 = cell_y + std::max(0.0f, (cell_h - dh) * 0.5f);
+                    const int clip_x0 = std::max(0, static_cast<int>(std::floor(cell_x)));
+                    const int clip_x1 = std::min(static_cast<int>(width_px), static_cast<int>(std::ceil(cell_x + span_w)));
+                    const int dx0 = std::max(clip_x0, static_cast<int>(std::floor(cx0)));
+                    const int dy0 = std::max(row_y0, static_cast<int>(std::floor(cy0)));
+                    const int dx1 = std::min(clip_x1, static_cast<int>(std::ceil(cx0 + dw)));
+                    const int dy1 = std::min(row_y1, static_cast<int>(std::ceil(cy0 + dh)));
+                    const uint8_t* cslab = font->color_slab.data() + cached.slab_offset;
+                    for (int y = dy0; y < dy1; ++y) {
+                        const float v = ((static_cast<float>(y) + 0.5f) - cy0) / dh;
+                        if (v < 0.0f || v >= 1.0f) continue;
+                        const uint32_t sy = std::min<uint32_t>(cached.h - 1u, static_cast<uint32_t>(v * static_cast<float>(cached.h)));
+                        const uint8_t* srow = cslab + static_cast<size_t>(sy) * cached.w * 4u;
+                        uint8_t* drow = rgba_pixels + static_cast<size_t>(y + dy) * stride_bytes;
+                        for (int x = dx0; x < dx1; ++x) {
+                            const float u = ((static_cast<float>(x) + 0.5f) - cx0) / dw;
+                            if (u < 0.0f || u >= 1.0f) continue;
+                            const uint32_t sx = std::min<uint32_t>(cached.w - 1u, static_cast<uint32_t>(u * static_cast<float>(cached.w)));
+                            const uint8_t* sp = srow + static_cast<size_t>(sx) * 4u;
+                            if (sp[3] != 0u) {
+                                blend_pixel_fast(drow + static_cast<size_t>(x) * 4u, {sp[0], sp[1], sp[2], sp[3]}, 255u);
+                            }
+                        }
+                    }
+                } else {
                 const int gx0 = static_cast<int>(std::round(cell_x)) + cached.bearing_x;
                 const int gy0 = static_cast<int>(std::round(cell_y + baseline)) + cached.bearing_y;
                 const int ry_begin = std::max(0, row_y0 - gy0);
@@ -645,6 +1185,7 @@ static bool draw_mono_grid_impl(uint8_t* rgba_pixels, uint32_t width_px, uint32_
                             if (a != 0) blend_pixel_fast(drow + static_cast<size_t>(rx) * 4u, fg, a);
                         }
                     }
+                }
                 }
             }
             if ((gl.style_flags & 4u) != 0) {
@@ -787,7 +1328,7 @@ void kova_pal_mono_grid_query_pipeline_caps(kova_mono_grid_pipeline_caps_c_t* ou
     out_caps->abi_version = KOVA_MONO_GRID_PIPELINE_ABI_VERSION;
     out_caps->supports_ring_scroll_blit = true;
     out_caps->supports_gpu_instanced = false;
-    out_caps->supports_rgba8_color_emoji_atlas = false;
+    out_caps->supports_rgba8_color_emoji_atlas = true;
     out_caps->max_atlas_dim_px = 4096u;
 }
 kova_native_pkg_status_c_t kova_native_pkg_probe_runtime(kova_native_runtime_probe_c_t* out_probe) {
