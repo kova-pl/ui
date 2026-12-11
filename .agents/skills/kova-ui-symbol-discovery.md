@@ -13,15 +13,15 @@ Adding a UI helper, resolving an undefined symbol, or bridging Kova code to a ho
 From the repo root, set `b` to a configured single-config build directory.
 
 ```sh
-rg -n '\b(kova_gpui_view_create|kova_canvas_create|kova_kview_execute|LayoutPipeline)\b' include src std x tests
-rg -n 'add_library\((kova_ui_host_gpui|kova_kview_rt|kova_canvas) ' CMakeLists.txt
+rg -n '\b(kova_gpui_view_create|kova_pal_render_tape_replay_rgba|kova_kview_execute|LayoutPipeline)\b' include src std x tests
+rg -n 'add_library\((kova_ui_host_gpui|kova_kview_rt|kova_ui) ' CMakeLists.txt
 cmake --build "$b" --target kova_ui_host_gpui kova_kview_rt
 nm -g "$b/libkova_ui_host_gpui.a" "$b/libkova_kview_rt.a" \
   | rg ' [TW] _?(kova_gpui_view_create|kova_kview_execute)$'
 git diff --numstat HEAD
 ```
 
-The archive query is for macOS/Linux. For Canvas, inspect the exports from the platform's `kova_canvas` shared library.
+The archive query is for macOS/Linux. For Canvas, inspect the exports from the platform's `libkova_ui.a` static archive.
 
 ## EXIT_CHECKLIST
 

@@ -1,726 +1,150 @@
-#include "kova/pal/kova_scene_pal.h"
-#include "kova/ui/canvas.hpp"
+#include "kova/ffi/kova_app_infra_abi.h"
+#include "kova/pal/kova_render_pal.h"
+#include "kova/pal/kova_sys_pal.h"
 
-#include "../src/ui/canvas_replay_probe.hpp"
-
-#if KOVA_UI_HAS_WEBP
-#include <webp/decode.h>
-#endif
-
-#include <algorithm>
-#include <array>
+#include <bit>
 #include <cmath>
-#include <iostream>
-#include <numbers>
-
-using namespace kova::ui;
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
 
 namespace {
 
-void check(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
+void check(bool cond, const char* msg) {
+    if (!cond) throw std::runtime_error(msg);
 }
 
-template<class T>
-T read(CanvasFrame& bytes) {
-    check(bytes.size() >= sizeof(T), "truncated test frame");
-    T result;
-    std::memcpy(&result, bytes.data(), sizeof(result));
-    bytes = bytes.subspan(sizeof(result));
-    return result;
+void push_u32(std::vector<uint8_t>& b, uint32_t v) {
+    const auto* p = reinterpret_cast<const uint8_t*>(&v);
+    b.insert(b.end(), p, p + 4);
 }
 
-void test_recorder() {
-    std::array<std::byte, 128> storage;
-    std::pmr::monotonic_buffer_resource memory(storage.data(), storage.size(),
-                                                std::pmr::null_memory_resource());
-    CanvasRecorder recorder(storage.size(), &memory);
-    recorder.begin_path();
-    recorder.move_to(1.5f, AnimSlot{7});
-    recorder.line_to(3, 4);
-    recorder.close_path();
-    auto frame = recorder.frame();
-    check(frame.data() == storage.data(), "recording bypassed the arena");
-    check(frame.size() == 32, "path words should only occupy 32 bytes");
-    check(read<CanvasOp>(frame).opcode == CanvasOpcode::BeginPath, "begin path opcode");
-    const auto move = read<CanvasOp>(frame);
-    check(move.opcode == CanvasOpcode::MoveTo && move.operand_count == 2 &&
-          move.animated_operands == 2, "move header");
-    check(read<float>(frame) == 1.5f && read<uint32_t>(frame) == 7, "literal and slot payload");
-    recorder.reset();
-    recorder.draw_text("123", 0, 0, {"test", 12, true});
-    check(recorder.frame().data() == storage.data(), "reset should reuse frame storage");
-    check(recorder.frame().size() == 35, "text bytes should be inline");
+void push_f32(std::vector<uint8_t>& b, float v) {
+    push_u32(b, std::bit_cast<uint32_t>(v));
 }
 
-void test_retained_tape() {
-    CanvasRecorder recorder;
-    recorder.save();
-    recorder.rect(0, 0, 36, 24);
-    recorder.clip();
-    recorder.translate(AnimSlot{1}, 0);
-    recorder.begin_path();
-    recorder.rect(0, 0, 12, 12);
-    recorder.set_fill_color({1, 0, 0, 1});
-    recorder.fill();
-    recorder.set_stroke_color({0, 0, 1, 1});
-    recorder.stroke();
-    recorder.draw_text("A", 0, 23);
-    recorder.restore();
-    const std::array first_slots{2.0f};
-    const std::array next_slots{27.0f};
-    auto first = recorder.snapshot_tape(first_slots);
-    auto next = recorder.snapshot_tape(next_slots);
-
-    CanvasRaster expected(48, 24), actual(48, 24);
-    expected.render(recorder.frame(), next_slots);
-    recorder.reset();
-    actual.render_tape({next});
-    for (int y = 0; y < 24; ++y) {
-        for (int x = 0; x < 48; ++x)
-            check(actual.pixel_at(x, y) == expected.pixel_at(x, y), "tape differs from live replay");
-    }
-    check(actual.pixel_at(30, 5) == RgbaPixel{255, 0, 0, 255}, "translated tape fill is missing");
-    check(actual.pixel_at(36, 5).a == 0, "canvas tape escaped its clip");
-
-    first.pop_back();
-    bool rejected = false;
-    try { actual.render_tape({first}); }
-    catch (const std::exception&) { rejected = true; }
-    check(rejected, "malformed canvas tape must be rejected");
+void emit_op(std::vector<uint8_t>& b, uint8_t op, uint8_t argc, uint8_t amask, uint8_t flags = 0) {
+    push_u32(b, uint32_t(op) | (uint32_t(argc) << 8) | (uint32_t(amask) << 16) | (uint32_t(flags) << 24));
 }
 
-void test_paragraph_paint_only() {
-    ShapedParagraphCache cache;
-    const TextSpan span{{0, 1}, 0, 15, 700};
-    constexpr size_t count = 500;
-    std::array<std::string, count> texts;
-    for (size_t i = 0; i < count; ++i) {
-        texts[i] = "A" + std::to_string(i);
-    }
-    CanvasRecorder recorder;
-    const auto frame = [&](CanvasColor ink) {
-        for (size_t i = 0; i < texts.size(); ++i) {
-            const auto paragraph = cache.shape(texts[i], std::span(&span, 1), {});
-            recorder.reset();
-            recorder.draw_paragraph_colors(*paragraph, 0, 0, std::span(&ink, 1));
-            (void)recorder.snapshot_tape();
-        }
+// Oracle-M (KOV-1505): 3-Band Ring-Seam Clipping on O(1) Ring-Scrolled MonoGrid Texture
+// Verifies that overlaying a RenderTape vector badge across the wrapped ring seam
+// produces pixel-exact output WITHOUT calling materialize_texture_ring (std::rotate).
+void test_oracle_m_three_band_ring_seam_tape_overlay() {
+    kova_ui_host_t* host = kova_ui_host_create(240.0f, 160.0f);
+    check(host != nullptr, "create host");
+    kova_gpu_device_t* dev = kova_gpu_device_create_for_host(host);
+    check(dev != nullptr, "create gpu device");
+
+    kova_gpu_texture_handle_c_t tex{};
+    check(kova_gpu_texture_create(dev, 120, 80, &tex), "create 120x80 texture");
+    kova_pal_mono_font_t* font = kova_pal_mono_font_create("monospace", 13.0f, 1.0f);
+    check(font != nullptr, "create mono font");
+    float cw = 0, ch = 0, base = 0;
+    kova_pal_mono_font_metrics(font, &cw, &ch, &base);
+
+    kova_mono_grid_batch_c_t batch{};
+    batch.cols = 12;
+    batch.rows = 4;
+    batch.cell_w_px = 10.0f;
+    batch.cell_h_px = 20.0f;
+    batch.baseline_px = 15.0f;
+    batch.default_bg_rgba8 = 0x102030ffu;
+    batch.full_clear = true;
+    check(kova_pal_draw_mono_grid_to_texture(dev, tex, font, &batch), "initial mono grid draw");
+
+    // Scroll by +1 row -> activates ring_origin_y = 20px (seam at logical y = 60px!)
+    batch.full_clear = false;
+    uint64_t dirty_last = 1ull << 3;
+    batch.dirty_row_bitset = &dirty_last;
+    batch.dirty_bitset_words = 1;
+    kova_mono_grid_scroll_c_t sc{1, 0, 4, 0};
+    check(kova_pal_draw_mono_grid_to_texture_scroll(dev, tex, font, &batch, &sc), "ring scroll +1 row");
+    check(kova_pal_texture_is_ring_active(dev, tex), "ring buffer must be active after scroll");
+
+    // Record a RenderTape green rect spanning y=[48, 72] right across the ring seam y=60!
+    std::vector<uint8_t> tape;
+    emit_op(tape, 0, 0, 0); // OP_BEGIN_PATH
+    emit_op(tape, 7, 4, 0); // OP_RECT(20, 48, 40, 24)
+    push_f32(tape, 20.0f); push_f32(tape, 48.0f); push_f32(tape, 40.0f); push_f32(tape, 24.0f);
+    emit_op(tape, 16, 4, 0); // OP_FILL_COLOR(0, 1, 0, 1)
+    push_f32(tape, 0.0f); push_f32(tape, 1.0f); push_f32(tape, 0.0f); push_f32(tape, 1.0f);
+    emit_op(tape, 24, 1, 0); // OP_FILL
+    push_f32(tape, 0.0f);
+
+    kova_ui_rect_c_t clip{18.0f, 46.0f, 44.0f, 28.0f};
+    check(kova_pal_render_tape_submit_to_texture(dev, tex, tape.data(), tape.size(), nullptr, 0, &clip, 1, false),
+          "submit tape across ring seam");
+    check(kova_pal_texture_is_ring_active(dev, tex),
+          "3-band ring-seam clipping MUST NOT materialize/rotate the ring buffer");
+
+    std::vector<uint8_t> linear(120u * 80u * 4u, 0);
+    check(kova_gpu_texture_readback_rgba(dev, tex, linear.data(), linear.size()), "readback linear rgba");
+    auto px_at = [&](int x, int y) -> uint32_t {
+        const uint8_t* p = linear.data() + (size_t(y) * 120u + size_t(x)) * 4u;
+        return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
     };
-    frame({1, 1, 1, 1});
-    const auto misses = cache.cache_misses();
-    check(misses == count, "paragraphs should shape once");
-    for (unsigned step = 1; step <= 4; ++step) {
-        const float light = 1 - step / 4.0f;
-        frame({light, light, light, 1});
-        check(cache.cache_misses() == misses, "ink updates reshaped paragraphs");
-    }
+    // Both above seam (y=52) and below seam (y=68) must be crisp green, while untouched background stays 0x102030ff!
+    check(px_at(30, 52) == 0x00ff00ffu, "pixel above ring seam must be green");
+    check(px_at(30, 68) == 0x00ff00ffu, "pixel below ring seam must be green");
+    check(px_at(10, 10) == 0x102030ffu, "untouched mono grid background preserved");
+
+    kova_pal_mono_font_destroy(font);
+    kova_gpu_texture_release(dev, tex);
+    kova_gpu_device_destroy(dev);
+    kova_ui_host_destroy(host);
 }
 
-void test_paragraph_subpixel_translation() {
-    ShapedParagraphCache cache(1, TextBackend::Native);
-    const TextSpan spans[]{{{0, 5}, 0, 15, 700}, {{5, 8}, 4, 16, 400, true}};
-    const auto paragraph = cache.shape("A中 123", spans, {});
-    const CanvasColor inks[]{{1, 0, 0, 1}, {0, 0, 1, 1}};
-    for (int dpi : {1, 2}) {
-        CanvasRaster animated(160, 64), resting(160, 64);
-        CanvasRecorder live, still;
-        live.scale(static_cast<float>(dpi), static_cast<float>(dpi));
-        live.rect(0, 0, 100, 32);
-        live.draw_paragraph_colors(*paragraph, AnimSlot{1}, 2, inks);
-        check(is_point_in_path(live.frame(), 1, 1, FillRule::NonZero, std::array{0.0f}),
-              "paragraph draw replaced the current path");
-        for (int step = 0; step < 8; ++step) {
-            const float x = 3 + step / 8.0f;
-            const std::array slots{x};
-            animated.render(live.frame(), slots);
-            still.reset();
-            still.scale(static_cast<float>(dpi), static_cast<float>(dpi));
-            still.translate(x + 2, 2);
-            still.draw_paragraph_colors(*paragraph, 0, 0, inks);
-            resting.render_tape({still.snapshot_tape()});
-            bool red = false, blue = false;
-            for (int y = 0; y < 64; ++y) {
-                for (int px = 0; px < 160 - 2 * dpi; ++px) {
-                    const auto sample = animated.pixel_at(px, y);
-                    const auto expected = resting.pixel_at(px + 2 * dpi, y);
-                    const auto near = [](uint8_t a, uint8_t b) { return std::abs(int(a) - b) <= 2; };
-                    check(near(sample.r, expected.r) && near(sample.g, expected.g) &&
-                          near(sample.b, expected.b) && near(sample.a, expected.a),
-                          "moving paragraph altered glyph spacing or raster phase");
-                    red |= sample.r > 220 && sample.a > 0;
-                    blue |= sample.b > 220 && sample.a > 0;
-                }
-            }
-            check(red && blue, "paragraph did not use both span inks");
-        }
-    }
-    check(cache.cache_misses() == 1, "draw commands reshaped the paragraph");
-}
+void test_render_tape_pal_and_image_codecs() {
+    std::vector<uint8_t> rgba(16u * 16u * 4u, 0);
+    std::vector<uint8_t> tape;
+    emit_op(tape, 12, 2, 1); // OP_TRANSLATE(slot 1, 2.0)
+    push_u32(tape, 1u); push_f32(tape, 2.0f);
+    emit_op(tape, 7, 4, 0);  // OP_RECT(0, 0, 6, 6)
+    push_f32(tape, 0.0f); push_f32(tape, 0.0f); push_f32(tape, 6.0f); push_f32(tape, 6.0f);
+    emit_op(tape, 16, 4, 0); // OP_FILL_COLOR(1, 0, 0, 1)
+    push_f32(tape, 1.0f); push_f32(tape, 0.0f); push_f32(tape, 0.0f); push_f32(tape, 1.0f);
+    emit_op(tape, 24, 1, 0);
+    push_f32(tape, 0.0f);
 
-void test_paragraph_colors_inside_grapheme() {
-    ShapedParagraphCache cache;
-    const TextSpan spans[]{
-        {{0, 1}, 0, 32},
-        {{1, 3}, 0, 32},
-    };
-    const auto paragraph = cache.shape("e\u0301", spans, {});
-    const auto line = paragraph->lines().front();
-    check(paragraph->hit_test(1, line.baseline).utf16_offset == 0 &&
-          paragraph->hit_test(line.width - 1, line.baseline).utf16_offset == 2,
-          "span boundary must not split the grapheme's caret cell");
-    check(paragraph->caret_metrics(1, false).rect.x == 0 &&
-          paragraph->caret_metrics(1, true).rect.x == line.width,
-          "interior UTF-16 offset should snap to a grapheme edge");
+    float slot = 4.0f;
+    check(kova_pal_render_tape_replay_rgba(rgba.data(), 16, 16, 64, tape.data(), tape.size(), &slot, 1, nullptr, 0, true),
+          "stateless RenderTape replay");
+    const uint8_t* hit = rgba.data() + (4u * 16u + 6u) * 4u;
+    check(hit[0] == 255 && hit[1] == 0 && hit[2] == 0 && hit[3] == 255, "animated translated red rect");
 
-    CanvasRecorder recorder;
-    const CanvasColor inks[]{{1, 0, 0, 1}, {0, 0, 1, 1}};
-    recorder.draw_paragraph_colors(*paragraph, 4, 0, inks);
-    CanvasRaster raster(28, 40);
-    raster.render(recorder.frame());
-    int top_red = 40, top_blue = 40;
-    for (int y = 0; y < 40; ++y) {
-        for (int x = 0; x < 28; ++x) {
-            const auto pixel = raster.pixel_at(x, y);
-            if (pixel.a > 128 && pixel.r == 255) top_red = std::min(top_red, y);
-            if (pixel.a > 128 && pixel.b == 255) top_blue = std::min(top_blue, y);
-        }
-    }
-    check(top_blue < top_red && top_red < 40, "combining accent and base must use their own span ink");
-}
+    // Malformed truncated tape must fail closed
+    check(!kova_pal_render_tape_replay_rgba(rgba.data(), 16, 16, 64, tape.data(), tape.size() - 1, &slot, 1, nullptr, 0, false),
+          "truncated tape rejected");
 
-void test_gradient_masks_and_bitmaps() {
-    CanvasRecorder image_commands;
-    image_commands.rect(0, 0, 2, 4);
-    image_commands.set_fill_color({1, 0, 0, 1});
-    image_commands.fill();
-    CanvasRaster image(2, 4);
-    image.render(image_commands.frame());
-
-    const auto png = decode_canvas_bitmap(image.encode(CanvasImageFormat::PNG));
-    check(png.get().width == 2 && png.get().height == 4 && png.get().rgba[0] == 255,
-          "asynchronous PNG decode lost dimensions or color");
-#if KOVA_UI_HAS_WEBP
-    const auto webp = decode_canvas_bitmap(image.encode(CanvasImageFormat::WebP));
-    check(webp.get().rgba == png.get().rgba, "WebP decode differs from PNG");
-#else
-    try {
-        (void)image.encode(CanvasImageFormat::WebP);
-        check(false, "WebP encode must throw when KOVA_UI_ENABLE_WEBP=OFF");
-    } catch (const std::runtime_error&) {}
-    const uint8_t fake_webp[]{'R', 'I', 'F', 'F', 4, 0, 0, 0, 'W', 'E', 'B', 'P'};
-    try {
-        (void)decode_canvas_bitmap(fake_webp).get();
-        check(false, "WebP decode must throw when KOVA_UI_ENABLE_WEBP=OFF");
-    } catch (const std::runtime_error&) {}
-#endif
-    const uint8_t invalid[]{1, 2, 3};
-    try {
-        (void)decode_canvas_bitmap(invalid).get();
-        check(false, "invalid bitmap decoded successfully");
-    } catch (const std::invalid_argument&) {}
-
-    CanvasRecorder recorder;
-    std::promise<CanvasBitmap> pending;
-    check(!recorder.draw_bitmap(pending.get_future().share(), 0, 0, 16, 16) && recorder.frame().empty(),
-          "pending bitmap must not block or record");
-    const ColorStop fade[]{{0, {0, 0, 0, AnimSlot{1}}}, {1, {0, 0, 0, 1}}};
-    const ColorStop half[]{{0, {0, 0, 0, 0.5f}}, {1, {0, 0, 0, 0.5f}}};
-    recorder.rect(0, 0, 16, 16);
-    recorder.clip();
-    recorder.push_linear_gradient_mask(0, 0, 0, 16, fade);
-    check(recorder.draw_bitmap(png, 0, 0, 16, 16), "ready bitmap was not recorded");
-    recorder.push_linear_gradient_mask(0, 0, 16, 0, half);
-    recorder.set_fill_color({0, 0, 1, 1});
-    recorder.begin_path();
-    recorder.rect(8, 0, 8, 16);
-    recorder.fill();
-    recorder.fill();
-    recorder.pop_mask();
-    recorder.pop_mask();
-    const std::array first{0.0f}, second{1.0f};
-    CanvasRaster actual(20, 16), expected(20, 16);
-    actual.render_tape({recorder.snapshot_tape(first)});
-    const auto left = actual.pixel_at(3, 7), right = actual.pixel_at(12, 7);
-    check(left.r == 255 && left.a > 110 && left.a < 130, "bitmap gradient alpha");
-    check(right.r > 115 && right.b > 115 && std::abs(int(left.a) - right.a) <= 1,
-          "nested mask must attenuate the composited group once");
-    check(actual.pixel_at(17, 7).a == 0, "mask escaped inherited clip");
-
-    const auto damage = compute_damage_rects(recorder.frame(), first, second, {0, 0, 20, 16});
-    check(!damage.empty(), "animated mask stop must dirty the group");
-    actual.redraw(recorder.frame(), second, damage);
-    expected.render_tape({recorder.snapshot_tape(second)});
-    for (int y = 0; y < 16; ++y) {
-        for (int x = 0; x < 20; ++x)
-            check(actual.pixel_at(x, y) == expected.pixel_at(x, y), "mask damage missed changed pixels");
-    }
-}
-
-void test_singular_gradient_mask() {
-    CanvasRecorder recorder;
-    const ColorStop transparent[]{{0, {0, 0, 0, 0}}, {1, {0, 0, 0, 0}}};
-    recorder.rect(1, 1, 6, 6);
-    recorder.scale(0, 1);
-    recorder.push_linear_gradient_mask(0, 0, 0, 8, transparent);
-    recorder.set_fill_color({1, 0, 0, 1});
-    recorder.fill();
-    recorder.pop_mask();
-
-    CanvasRaster raster(8, 8);
-    raster.render(recorder.frame());
-    check(raster.pixel_at(4, 4).a == 0, "singular mask leaked a retained path fill");
-
-    recorder.set_fill_color({0, 0, 1, 1});
-    recorder.fill();
-    raster.render(recorder.frame());
-    const auto pixel = raster.pixel_at(4, 4);
-    check(pixel.b == 255 && pixel.a == 255, "singular mask pop lost the current path");
-}
-
-void test_canvas_html(std::ostream* browser) {
-    (void)browser;
-    CanvasRecorder recorder;
-    recorder.save();
-    recorder.rect(0, 0, 36, 24);
-    recorder.clip();
-    recorder.translate(AnimSlot{1}, 0);
-    recorder.begin_path();
-    recorder.rect(0, 0, 12, 12);
-    recorder.set_fill_color({1, 0, 0, 1});
-    recorder.fill();
-    recorder.restore();
-    recorder.begin_path();
-    recorder.append_path(Path2D::from_svg("M38 4 A4 4 0 0 1 46 4 L46 10 L38 10 Z"));
-    const std::array stops{ColorStop{0, {0, 1, 0, 1}}, ColorStop{1, {0, 0, 1, 1}}};
-    recorder.set_linear_gradient(CanvasPaint::Fill, 38, 0, 46, 0, stops);
-    recorder.fill();
-    recorder.set_fill_color({0, 0, 0, 1});
-    recorder.draw_text("界1👩‍💻</script>", 0, 23, {"sans-serif", 9, true});
-    recorder.save();
-    recorder.translate(26, 16);
-    recorder.begin_path();
-    recorder.move_to(20, 0);
-    recorder.save();
-    recorder.scale(0, 0);
-    recorder.move_to(0, 0);
-    recorder.restore();
-    const auto ellipse_offset = recorder.frame().size();
-    recorder.append_path(Path2D::from_svg("M20 0 A10 5 0 0 1 0 0"));
-    recorder.set_stroke_color({1, 0, 1, 1});
-    recorder.set_stroke_width(2);
-    recorder.stroke();
-    recorder.restore();
-    const auto snapshot = [&](float translate) {
-        auto tape = recorder.snapshot_tape(std::array{translate});
-        // Drop the SVG MoveTo so the ellipse uses the cursor that survived Restore.
-        const auto move = tape.begin() + ellipse_offset;
-        tape.erase(move, move + sizeof(CanvasOp) + 2 * sizeof(float));
-        return tape;
-    };
-    const auto first = snapshot(2.0f);
-    CanvasRaster native(48, 24);
-    native.render_tape({first});
-    const auto px_36_21 = native.pixel_at(36, 21);
-#if defined(KOVA_UI_CANVAS_D2D)
-    // Direct2D analytical coverage yields a slightly softer outer edge (~243) on the 2px ellipse
-    // stroke than Cairo's supersampled rasterizer; verify the stroke pixel is solid interior.
-    check(px_36_21.r == 255 && px_36_21.g == 0 && px_36_21.b == 255 && px_36_21.a >= 240 &&
-              native.pixel_at(36, 20) == RgbaPixel{255, 0, 255, 255},
-          "native replay lost the ellipse after restoring a singular transform");
-#else
-    check(px_36_21 == RgbaPixel{255, 0, 255, 255},
-          "native replay lost the ellipse after restoring a singular transform");
-#endif
-}
-
-void test_svg() {
-    const auto path = Path2D::from_svg("M+1 .5l2-3 4,5 h2v1 q2 4 4 2t4 0 c1 2 3 4 5 6s3 4 5 6 a5 6 30 0120 10z");
-    CanvasRecorder recorder;
-    recorder.append_path(path);
-    auto frame = recorder.frame();
-    for (auto expected : {CanvasOpcode::MoveTo, CanvasOpcode::LineTo, CanvasOpcode::LineTo,
-                          CanvasOpcode::LineTo, CanvasOpcode::LineTo, CanvasOpcode::QuadTo,
-                          CanvasOpcode::QuadTo, CanvasOpcode::CubicTo, CanvasOpcode::CubicTo,
-                          CanvasOpcode::EllipseTo, CanvasOpcode::ClosePath}) {
-        const auto op = read<CanvasOp>(frame);
-        check(op.opcode == expected, "unexpected normalized SVG command");
-        frame = frame.subspan(op.operand_count * sizeof(float));
-    }
-    check(frame.empty(), "unexpected trailing path commands");
-    for (auto invalid : {"L0 0", "M,0 0", "M0 0,", "M1e 2", "M0 0 A1 1 0 2 1 1 2", "M0 0z 1 2", "M+-1 0"}) {
-        bool rejected = false;
-        try { (void)Path2D::from_svg(invalid); }
-        catch (const std::invalid_argument&) { rejected = true; }
-        check(rejected, "malformed SVG accepted");
-    }
-}
-
-void test_svg_arc_preserves_unrounded_start() {
-    CanvasRecorder canvas;
-    canvas.append_path(Path2D::from_svg("M0.101 10a10 10 0 0 1 0.0025 0"));
-    const size_t segments = canvas_detail::count_replay_path_segments(canvas.frame(), {});
-    check(segments > 0, "SVG arc rounded its start into the endpoint and disappeared");
-}
-
-void test_svg_arc_coincident_endpoints_under_transform() {
-    CanvasRecorder canvas;
-    canvas.rotate(std::numbers::pi_v<float> / 6);
-    canvas.translate(3.7f, 1.3f);
-    canvas.append_path(Path2D::from_svg("M10 10 A5 5 0 1 0 10 10"));
-    const size_t segments = canvas_detail::count_replay_path_segments(canvas.frame(), {});
-    check(segments == 0, "coincident SVG arc became a full ellipse under a transform");
-}
-
-void test_hit_testing() {
-    CanvasRecorder canvas;
-    canvas.append_path(Path2D::from_svg("M0 0 H20 V20 H0z M5 5 H15 V15 H5z"));
-    canvas.fill(FillRule::EvenOdd);
-    check(is_point_in_path(canvas.frame(), 10, 10), "nonzero winding should fill nested paths");
-    check(!is_point_in_path(canvas.frame(), 10, 10, FillRule::EvenOdd), "even-odd hole");
-    check(is_point_in_path(canvas.frame(), 2, 10, FillRule::EvenOdd), "even-odd exterior ring");
-    check(!is_point_in_path(canvas.frame(), 21, 10), "outside fill");
-
-    canvas.begin_path();
-    canvas.append_path(Path2D::from_svg("M0 0 H20 V20 H0z M5 5 V15 H15 V5z"));
-    check(!is_point_in_path(canvas.frame(), 10, 10), "opposite windings cancel");
-    canvas.begin_path();
-    canvas.move_to(0, 0);
-    canvas.line_to(10, 0);
-    canvas.line_to(0, 10);
-    check(is_point_in_path(canvas.frame(), 4, 4), "fill implicitly closes open triangle");
-    check(!is_point_in_path(canvas.frame(), 6, 6), "hit test must reject the triangle bounding box");
-    canvas.set_stroke_width(2);
-    canvas.stroke();
-    check(is_point_in_stroke(canvas.frame(), 5, .9f), "inside stroke");
-    check(!is_point_in_stroke(canvas.frame(), 5, 1.1f), "outside stroke");
-    check(!is_point_in_stroke(canvas.frame(), 0, 5), "stroke leaves the subpath open");
-
-    canvas.reset();
-    canvas.save();
-    canvas.translate(30, 10);
-    canvas.scale(2, 1);
-    canvas.append_path(Path2D::from_svg("M0 0\fa-10 10 360 0 1 20 0 a10 -10 -360 0 1 -20 0z"));
-    canvas.restore();
-    check(is_point_in_path(canvas.frame(), 50, 19), "scaled SVG arcs");
-    check(!is_point_in_path(canvas.frame(), 32, 19), "outside ellipse inside its bounds");
-    check(!is_point_in_path(canvas.frame(), 9, 9), "restore leaves transformed geometry in place");
-
-    canvas.reset();
-    canvas.move_to(0, 0);
-    canvas.arc_to(10, 0, 10, 10, 5);
-    canvas.line_to(10, 10);
-    canvas.set_stroke_width(1);
-    check(is_point_in_stroke(canvas.frame(), 8.5355f, 1.4645f), "tangent arc midpoint");
-    check(!is_point_in_stroke(canvas.frame(), 10, 0), "arc removes the sharp corner");
-    canvas.reset();
-    canvas.rounded_rect(0, 0, 10, 10, 4);
-    check(is_point_in_path(canvas.frame(), 5, 1), "rounded rectangle top");
-    check(!is_point_in_path(canvas.frame(), .1f, .1f), "rounded rectangle corner");
-}
-
-void test_close_path_under_singular_transform() {
-    CanvasRecorder canvas;
-    canvas.move_to(0, 0);
-    canvas.line_to(10, 0);
-    canvas.line_to(10, 10);
-    canvas.save();
-    canvas.scale(0, 1);
-    canvas.close_path();
-    canvas.restore();
-    canvas.set_stroke_width(1);
-    check(is_point_in_stroke(canvas.frame(), 5, 5),
-          "close_path was skipped under a singular transform");
-}
-
-void test_animation_and_damage() {
-    AnimSlots slots;
-    const auto x = slots.create(2);
-    const auto red = slots.create(1);
-    CanvasRecorder canvas;
-    canvas.save();
-    canvas.translate(x, 0);
-    canvas.rect(0, 2, 4, 4);
-    canvas.fill();
-    canvas.restore();
-    canvas.begin_path();
-    canvas.rect(0, 20, 4, 4);
-    canvas.fill();
-    canvas.begin_path();
-    canvas.rect(0, 30, 4, 4);
-    canvas.set_fill_color({red, 0, 0});
-    canvas.fill();
-
-    const auto before = slots.snapshot();
-    const std::vector bytes(canvas.frame().begin(), canvas.frame().end());
-    slots.set(x, 30);
-    slots.set(red, 0);
-    const auto after = slots.snapshot();
-    check(std::ranges::equal(bytes, canvas.frame()), "slot changes must leave the op stream unchanged");
-    const auto damage = compute_damage_rects(canvas.frame(), before, after, {0, 0, 32, 40});
-    check(damage.size() == 3, "only the moved and recolored draws should be invalidated");
-    for (auto rect : {Rect{1, 1, 6, 6}, Rect{29, 1, 3, 6}, Rect{0, 29, 5, 6}})
-        check(std::ranges::find(damage, rect) != damage.end(), "missing old/new damage or viewport clip");
-    check(compute_damage_rects(canvas.frame(), after, after, {0, 0, 32, 40}).empty(), "unchanged slots");
-
-    const auto width = slots.create(2);
-    canvas.reset();
-    canvas.move_to(0, 10);
-    canvas.line_to(20, 10);
-    canvas.set_stroke_width(width);
-    canvas.stroke();
-    const auto thin = slots.snapshot();
-    slots.set(width, 6);
-    const auto thick = slots.snapshot();
-    check(!is_point_in_stroke(canvas.frame(), 10, 12, thin), "thin stroke miss");
-    check(is_point_in_stroke(canvas.frame(), 10, 12, thick), "animated stroke hit");
-}
-
-void test_measure_text() {
-    const CanvasFont font{"sans-serif", 24, true};
-    const auto narrow = measure_text("1111", font);
-    const auto wide = measure_text("8888", font);
-    const auto empty = measure_text("", font);
-    check(narrow.width > 0 && narrow.ascent > 0 && narrow.descent >= 0, "text metrics");
-    check(std::abs(narrow.width - wide.width) < .02f, "tabular digits have equal widths");
-    check(empty.width == 0, "empty text width");
-    check(measure_text("office", {"sans-serif", 36}).width >
-          measure_text("office", {"sans-serif", 12}).width, "font size affects measured width");
-    check(measure_text("中文", font).width > 0, "UTF-8 glyphs measure");
-}
-
-void test_raster() {
-    CanvasRecorder canvas;
-    const std::array stops{ColorStop{0, {1, 0, 0}}, ColorStop{1, {0, 0, 1}}};
-    canvas.save();
-    canvas.rect(0, 0, 10, 6);
-    canvas.clip();
-    canvas.begin_path();
-    canvas.rect(0, 0, 20, 6);
-    canvas.set_linear_gradient(CanvasPaint::Fill, 0, 0, 10, 0, stops);
-    canvas.fill();
-    canvas.restore();
-    canvas.begin_path();
-    canvas.rounded_rect(0, 9, 12, 10, 1);
-    canvas.set_radial_gradient(CanvasPaint::Fill, 6, 14, 0, 6, 14, 5, stops);
-    canvas.fill();
-    canvas.begin_path();
-    canvas.rect(22, 4, 3, 3);
-    canvas.set_shadow({0, 0, 1}, 5, 0, 1);
-    canvas.set_fill_color({0, 1, 0});
-    canvas.fill();
-    canvas.set_shadow({0, 0, 0, 0}, 0, 0, 0);
-    canvas.set_fill_color({1, 1, 1});
-    canvas.draw_text("111", 15, 25, {"sans-serif", 12, true});
-    CanvasRaster raster(40, 28);
-    raster.render(canvas.frame());
-    const auto first = raster.pixel_at(0, 3);
-    const auto last = raster.pixel_at(9, 3);
-    check(first.r > first.b && last.b > last.r, "linear gradient endpoints");
-    check(raster.pixel_at(10, 3).a == 0, "clip constrains gradient");
-    check(raster.pixel_at(6, 14).r > raster.pixel_at(6, 14).b &&
-          raster.pixel_at(1, 14).b > raster.pixel_at(1, 14).r, "radial gradient");
-    check(raster.pixel_at(22, 5) == RgbaPixel{0, 255, 0, 255}, "shadow does not obscure its source");
-    check(raster.pixel_at(28, 5) == RgbaPixel{0, 0, 255, 255}, "shadow is offset from its source");
-    const auto blur = raster.pixel_at(26, 5);
-    check(blur.b == 255 && blur.a > 0 && blur.a < 255, "shadow blur feather");
-    bool saw_text = false;
-    for (int y = 16; y < 26; ++y)
-        for (int x = 16; x < 39; ++x)
-            saw_text |= raster.pixel_at(x, y).a > 0;
-    check(saw_text, "recorded text painted glyphs");
-}
-
-void test_partial_repaint() {
-    AnimSlots slots;
-    const auto x = slots.create(4);
-    CanvasRecorder canvas;
-    canvas.rect(0, 0, 38, 3);
-    canvas.set_fill_color({1, 0, 0});
-    canvas.fill();
-    canvas.begin_path();
-    canvas.rect(x, 5, 3, 3);
-    canvas.set_fill_color({0, 1, 0, .6f});
-    canvas.set_shadow({0, 0, 1}, 0, 3, 2);
-    canvas.fill();
-    const auto before = slots.snapshot();
-    CanvasRaster partial(40, 15);
-    partial.render(canvas.frame(), before);
-    slots.set(x, 18);
-    const auto after = slots.snapshot();
-    const auto damage = compute_damage_rects(canvas.frame(), before, after, {0, 0, 40, 15});
-    partial.redraw(canvas.frame(), after, damage);
-    CanvasRaster full(40, 15);
-    full.render(canvas.frame(), after);
-    for (int y = 0; y < 15; ++y)
-        for (int col = 0; col < 40; ++col)
-            check(partial.pixel_at(col, y) == full.pixel_at(col, y), "partial repaint differs from full output");
-}
-
-void test_export() {
-    CanvasExportRequest png, webp;
-    {
-        OffscreenCanvas canvas(12, 8);
-        auto& ctx = canvas.context();
-        auto& slots = canvas.animations();
-        const auto green = slots.create(1);
-        ctx.rect(11, 7, 1, 1);
-        ctx.set_fill_color({0, green, 1, .5f});
-        ctx.fill();
-        check(canvas.probe_far_corner({0, 255, 255, 128}), "probe rendered far corner");
-        check(!canvas.probe_far_corner({0, 0, 0, 0}), "probe detects mismatched corner");
-        png = canvas.export_image(CanvasImageFormat::PNG);
-        slots.set(green, 0);
-        webp = canvas.export_image(CanvasImageFormat::WebP);
-        ctx.reset();
-    }
-    OffscreenCanvas replacement(1, 1);
-    auto fresh = replacement.export_image(CanvasImageFormat::PNG);
-    check(png.id != 0 && png.id < webp.id && webp.id < fresh.id, "export IDs survive canvas replacement");
-    check(fresh.result.get().id == fresh.id, "replacement request ID");
-    const auto p = png.result.get();
-    check(p.id == png.id, "PNG export result must carry its own ID");
-    constexpr uint8_t signature[]{137, 80, 78, 71, 13, 10, 26, 10};
-    check(p.bytes.size() > sizeof(signature) &&
-          std::ranges::equal(signature, std::span(p.bytes).first(sizeof(signature))), "PNG signature");
-
-    const auto decoded_png = decode_canvas_bitmap(p.bytes).get();
-    check(decoded_png.width == 12 && decoded_png.height == 8, "decode exported PNG with alpha");
-    const auto decoded_rgba = [&](uint32_t x, uint32_t y) {
-        const size_t offset = (size_t{y} * decoded_png.width + x) * 4;
-        return RgbaPixel{decoded_png.rgba[offset], decoded_png.rgba[offset + 1],
-                         decoded_png.rgba[offset + 2], decoded_png.rgba[offset + 3]};
-    };
-    check(decoded_rgba(0, 0) == RgbaPixel{} && decoded_rgba(11, 7) == RgbaPixel{0, 255, 255, 128},
-          "decoded PNG RGBA pixels");
+    // PNG encode + decode roundtrip
+    size_t png_len = 0;
+    uint8_t* png = kova_pal_encode_png_rgba(rgba.data(), 16, 16, &png_len);
+    check(png != nullptr && png_len > 8, "encode PNG");
+    uint32_t dw = 0, dh = 0;
+    uint8_t* dec_png = kova_pal_decode_image_rgba(png, png_len, &dw, &dh);
+    kova_pal_free(png);
+    check(dec_png != nullptr && dw == 16 && dh == 16, "decode PNG");
+    check(std::memcmp(dec_png, rgba.data(), rgba.size()) == 0, "PNG lossless roundtrip");
+    std::free(dec_png);
 
 #if KOVA_UI_HAS_WEBP
-    const auto w = webp.result.get();
-    check(w.id == webp.id, "WebP export result must carry its own ID");
-    check(w.bytes.size() >= 16 && std::memcmp(w.bytes.data(), "RIFF", 4) == 0 &&
-          std::memcmp(w.bytes.data() + 8, "WEBPVP8L", 8) == 0, "lossless WebP RIFF signature");
-    int width = 0, height = 0;
-    const std::unique_ptr<uint8_t, decltype(&WebPFree)> decoded_webp(
-        WebPDecodeRGBA(w.bytes.data(), w.bytes.size(), &width, &height), WebPFree);
-    check(decoded_webp && width == 12 && height == 8, "decode exported WebP");
-    const auto* corner = decoded_webp.get() + (width * height - 1) * 4;
-    check(std::ranges::equal(std::array<uint8_t, 4>{0, 0, 255, 128}, std::span(corner, 4)) &&
-          std::ranges::equal(std::array<uint8_t, 4>{}, std::span(decoded_webp.get(), 4)),
-          "decoded WebP snapshots the later slot value");
-#else
-    try {
-        (void)webp.result.get();
-        check(false, "async WebP export must fail when KOVA_UI_ENABLE_WEBP=OFF");
-    } catch (const std::runtime_error&) {}
+    size_t webp_len = 0;
+    uint8_t* webp = kova_pal_encode_webp_rgba(rgba.data(), 16, 16, &webp_len);
+    check(webp != nullptr && webp_len > 12, "encode lossless WebP");
+    uint8_t* dec_webp = kova_pal_decode_image_rgba(webp, webp_len, &dw, &dh);
+    std::free(webp);
+    check(dec_webp != nullptr && dw == 16 && dh == 16, "decode WebP");
+    check(std::memcmp(dec_webp, rgba.data(), rgba.size()) == 0, "WebP lossless roundtrip");
+    std::free(dec_webp);
 #endif
-}
-
-void test_analytical_damage_and_bitmap_fastpath() {
-    AnimSlots slots;
-    const auto anim_x = slots.create(12.0f);
-    const auto anim_alpha = slots.create(0.8f);
-
-    CanvasRecorder scene;
-    // 1,000 static rounded/rect cards + 2 animated elements
-    for (int i = 0; i < 1000; ++i) {
-        scene.begin_path();
-        const float px = static_cast<float>((i % 40) * 12);
-        const float py = static_cast<float>((i / 40) * 12);
-        scene.rounded_rect(px, py, 10, 10, 2);
-        scene.set_fill_color({0.2f, 0.3f, 0.4f, 1.0f});
-        scene.fill();
-    }
-    scene.save();
-    scene.begin_path();
-    scene.rect(0, 0, 256, 256);
-    scene.clip();
-    scene.begin_path();
-    scene.rounded_rect(anim_x, 24, 20, 16, 4);
-    scene.set_shadow({0, 0, 0, 0.5f}, 2, 3, 2);
-    scene.set_fill_color({0.9f, 0.2f, 0.1f, anim_alpha});
-    scene.fill();
-    scene.restore();
-
-    const auto before = slots.snapshot();
-    slots.set(anim_x, 96.0f);
-    slots.set(anim_alpha, 1.0f);
-    const auto after = slots.snapshot();
-
-    // Verify pixel-exact partial repaint equivalence on a 256x128 raster.
-    CanvasRaster partial(256, 128), full(256, 128);
-    partial.render(scene.frame(), before);
-    const auto t0 = std::chrono::steady_clock::now();
-    std::vector<Rect> damage;
-    constexpr int kDamageIters = 500;
-    for (int i = 0; i < kDamageIters; ++i) {
-        damage = compute_damage_rects(scene.frame(), before, after, {0, 0, 256, 128});
-    }
-    const auto t1 = std::chrono::steady_clock::now();
-    const double damage_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kDamageIters;
-    check(damage.size() == 2, "analytical damage must isolate old and new animated bounds");
-    partial.redraw(scene.frame(), after, damage);
-    full.render(scene.frame(), after);
-    for (int y = 0; y < 128; ++y) {
-        for (int x = 0; x < 256; ++x) {
-            check(partial.pixel_at(x, y) == full.pixel_at(x, y),
-                  "analytical damage partial redraw pixel mismatch");
-        }
-    }
-    // Compare against 2-pass Cairo recording surface baseline on equivalent 1k-card scene.
-    CanvasRecorder cairo_scene;
-    cairo_scene.begin_path();
-    cairo_scene.move_to(0, 0);
-    cairo_scene.line_to(0, 0);
-    for (int i = 0; i < 1000; ++i) {
-        cairo_scene.begin_path();
-        cairo_scene.rounded_rect(static_cast<float>((i % 40) * 12), static_cast<float>((i / 40) * 12), 10, 10, 2);
-        cairo_scene.set_fill_color({0.2f, 0.3f, 0.4f, 1.0f});
-        cairo_scene.fill();
-    }
-    cairo_scene.begin_path();
-    cairo_scene.rounded_rect(anim_x, 24, 20, 16, 4);
-    cairo_scene.set_fill_color({0.9f, 0.2f, 0.1f, anim_alpha});
-    cairo_scene.fill();
-    const auto tc0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < 50; ++i) {
-        (void)compute_damage_rects(cairo_scene.frame(), before, after, {0, 0, 256, 128});
-    }
-    const auto tc1 = std::chrono::steady_clock::now();
-    const double cairo_us = std::chrono::duration<double, std::micro>(tc1 - tc0).count() / 50.0;
-    std::cout << "1k-card Canvas compute_damage_rects: Cairo 2-pass " << cairo_us
-              << " us -> Analytical 1-pass " << damage_us << " us (" << (cairo_us / damage_us) << "x)\n";
 }
 
 } // namespace
 
-int main(int argc, char** argv) {
-    try {
-        if (argc == 2 && std::string_view(argv[1]) == "--browser-canvas") {
-            test_canvas_html(&std::cout);
-            return 0;
-        }
-        check(argc == 1, "expected --browser-canvas or no arguments");
-        test_recorder();
-        test_retained_tape();
-        test_paragraph_paint_only();
-        test_paragraph_subpixel_translation();
-        test_paragraph_colors_inside_grapheme();
-        test_gradient_masks_and_bitmaps();
-        test_singular_gradient_mask();
-        test_canvas_html(nullptr);
-        test_svg();
-        test_svg_arc_preserves_unrounded_start();
-        test_svg_arc_coincident_endpoints_under_transform();
-        test_hit_testing();
-        test_close_path_under_singular_transform();
-        test_animation_and_damage();
-        test_measure_text();
-        test_raster();
-        test_partial_repaint();
-        test_export();
-        test_analytical_damage_and_bitmap_fastpath();
-    } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n';
-        return 1;
-    }
+int main() {
+    test_oracle_m_three_band_ring_seam_tape_overlay();
+    test_render_tape_pal_and_image_codecs();
+    return 0;
 }

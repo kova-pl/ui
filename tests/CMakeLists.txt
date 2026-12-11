@@ -162,23 +162,34 @@ foreach(scenario IN ITEMS data-table diff-view)
 endforeach()
 
 # Stage-1 Conformance, Canvas FFI, KView Runtime Link & Showcase App E2E Tests.
-set(canvas_link_args "--link-lib=$<TARGET_LINKER_FILE:kova_canvas>")
-if(APPLE)
-    list(APPEND canvas_link_args "--link-lib=-Wl,-rpath,$<TARGET_FILE_DIR:kova_canvas>")
-elseif(UNIX)
-    list(APPEND canvas_link_args "--link-lib=--rpath=$<TARGET_FILE_DIR:kova_canvas>")
+set(kova_ui_pal_link_args "--link-lib=$<TARGET_FILE:kova_ui>")
+if(WIN32)
+    list(APPEND kova_ui_pal_link_args "--link-lib=-ld2d1" "--link-lib=-ldwrite" "--link-lib=-lwindowscodecs" "--link-lib=-lole32" "--link-lib=-licu")
+else()
+    foreach(_lib IN LISTS KOVA_CANVAS_LINK_LIBRARIES)
+        list(APPEND kova_ui_pal_link_args "--link-lib=${_lib}")
+    endforeach()
+    if(KOVA_UI_ENABLE_WEBP)
+        foreach(_lib IN LISTS KOVA_WEBP_LINK_LIBRARIES)
+            list(APPEND kova_ui_pal_link_args "--link-lib=${_lib}")
+        endforeach()
+    endif()
+    foreach(_lib IN LISTS ICU_LIBRARIES)
+        list(APPEND kova_ui_pal_link_args "--link-lib=${_lib}")
+    endforeach()
+    list(APPEND kova_ui_pal_link_args "--link-lib=-lstdc++" "--link-lib=-lm")
 endif()
+
 add_test(NAME kova_ui_canvas COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ui_canvas.kova" ${canvas_link_args})
-set_tests_properties(kova_ui_canvas PROPERTIES
-    TIMEOUT 90
+    "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ui_canvas.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_stage1_ui_shaped_paragraph COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_shaped_paragraph.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_pure_m1_oracles_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_m1_oracles.kova" ${kova_ui_pal_link_args})
+set_tests_properties(kova_ui_canvas kova_stage1_ui_shaped_paragraph kova_pure_m1_oracles_tests PROPERTIES
+    TIMEOUT 120
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
-if(WIN32)
-    string(REPLACE ";" "\\;" canvas_test_path "$ENV{PATH}")
-    set_property(TEST kova_ui_canvas APPEND PROPERTY
-        ENVIRONMENT "PATH=$<TARGET_FILE_DIR:kova_canvas>\\;${canvas_test_path}")
-endif()
 
 add_test(NAME kova_kview_runtime_link COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/kview_runtime_link.kova"

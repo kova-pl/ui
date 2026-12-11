@@ -1,13 +1,59 @@
-//! Retained Canvas 2D recording, synchronous queries and offscreen export.
+//! 100% Pure-Kova Retained Canvas 2D Recorder, Analytical Damage Repainter,
+//! Geometric Hit-Tester & Offscreen PNG/WebP Exporter (KOV-1505).
+//! Zero `kova_canvas_*` FFI / zero `libkova_canvas` shared library dependency.
 
 package x.ui.canvas
 
 import std.bytes.{Bytes}
-import x.ui.text_layout.{ShapedParagraph}
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import x.infra.render.damage.{compute_initial_tape_damage, compute_tape_damage_rects}
+import x.infra.render.hit_test.{tape_is_point_in_path, tape_is_point_in_stroke}
+import x.infra.render.tape.{
+    OP_ARC_TO,
+    OP_BEGIN_PATH,
+    OP_CLIP,
+    OP_CLOSE_PATH,
+    OP_COLOR_STOP,
+    OP_CUBIC_TO,
+    OP_DRAW_BITMAP,
+    OP_DRAW_PARAGRAPH_SPAN,
+    OP_DRAW_TEXT,
+    OP_FILL,
+    OP_FILL_COLOR,
+    OP_LINEAR_GRADIENT,
+    OP_LINE_TO,
+    OP_MOVE_TO,
+    OP_POP_MASK,
+    OP_PUSH_LINEAR_MASK,
+    OP_QUAD_TO,
+    OP_RADIAL_GRADIENT,
+    OP_RECT,
+    OP_RESTORE,
+    OP_ROTATE,
+    OP_ROUNDED_RECT,
+    OP_SAVE,
+    OP_SCALE,
+    OP_SHADOW,
+    OP_STROKE,
+    OP_STROKE_COLOR,
+    OP_STROKE_WIDTH,
+    OP_TRANSFORM,
+    OP_TRANSLATE,
+    TapeRect,
+    encode_literal_word,
+    encode_slot_word,
+    parse_svg_path_to_tape,
+    tape_emit_op_flags,
+    tape_push_u32,
+    tape_resolve_word,
+}
+import x.infra.render.tape_pal.{pal_decode_image_rgba, pal_encode_webp_rgba, pal_replay_tape_rgba}
+import x.infra.text.text_pal.{pal_measure_canvas_text}
+import x.pal.sys.{alloc_cstr, kova_pal_calloc, kova_pal_encode_png_rgba, kova_pal_free}
 import x.ui.effects.{io}
+import x.ui.text_layout.{ShapedParagraph}
 
-// Handles alias their native object. Use the context and slots on its engine
-// thread. Destroy each Canvas, Path2D, BitmapHandle and ExportRequest once after all uses.
 pub enum CanvasError {
     InvalidSize,
     InvalidPath,
@@ -28,7 +74,7 @@ pub struct CanvasValue {
 impl CanvasValue {
     @io
     pub fn literal(value: f32) -> CanvasValue {
-        return CanvasValue { word: unsafe { kova_canvas_literal(value) } }
+        return CanvasValue { word: encode_literal_word(value), owner: 0 }
     }
 }
 
@@ -39,7 +85,6 @@ pub struct Anim[T] {
 }
 
 impl[T] Anim[T] {
-    // Supply the sampled value from the frame clock without recording again.
     @io
     pub fn set(self, value: T) -> void {
         let update = self.update
@@ -47,8 +92,7 @@ impl[T] Anim[T] {
     }
 
     pub fn bind(self) -> CanvasValue {
-        let tag: u64 = 1
-        return CanvasValue { word: tag << 32 | builtin.to[u64](self.slot), owner: self.owner }
+        return CanvasValue { word: encode_slot_word(self.slot), owner: self.owner }
     }
 }
 
@@ -62,8 +106,12 @@ pub struct CanvasColor {
 impl CanvasColor {
     @io
     pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> CanvasColor {
-        return CanvasColor { r: CanvasValue.literal(r), g: CanvasValue.literal(g),
-                             b: CanvasValue.literal(b), a: CanvasValue.literal(a) }
+        return CanvasColor {
+            r: CanvasValue.literal(r),
+            g: CanvasValue.literal(g),
+            b: CanvasValue.literal(b),
+            a: CanvasValue.literal(a),
+        }
     }
 }
 
@@ -85,6 +133,101 @@ pub struct CanvasTextMetrics {
     pub descent: f32,
 }
 
+struct CanvasStateRaw {
+    width: i32,
+    height: i32,
+    rgba_ptr: usize,
+    tape: Bytes,
+    cur_slots: Vec[f32],
+    prev_slots: Vec[f32],
+    tape_dirty: bool,
+    has_painted: bool,
+}
+
+struct Path2DRaw {
+    tape: Bytes,
+}
+
+struct BitmapRaw {
+    width: u32,
+    height: u32,
+    rgba_ptr: usize,
+}
+
+struct ExportTicketRaw {
+    id: u64,
+    data_ptr: usize,
+    data_len: usize,
+    ok: bool,
+}
+
+fn cv_is_finite(v: f32) -> bool {
+    if v != v { return false }
+    let bits = builtin.bitcast[u32](v)
+    return (bits & 0x7f800000) != 0x7f800000
+}
+
+fn cv_load_state(handle: usize) -> CanvasStateRaw {
+    assert_msg(handle != 0, "null Canvas handle")
+    return unsafe { ptr_load[CanvasStateRaw](builtin.lossy_to[i64](handle), 0) }
+}
+
+fn cv_store_state(handle: usize, st: CanvasStateRaw) -> void {
+    unsafe { ptr_store[CanvasStateRaw](builtin.lossy_to[i64](handle), 0, st) }
+}
+
+fn cv_zero_slots64() -> [64]f32 {
+    return [
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+}
+
+fn cv_fill_slots64(v: Vec[f32]) -> ([64]f32, i64) {
+    let mut arr = cv_zero_slots64()
+    let lim = if v.len() < 64 { v.len() } else { 64 }
+    let mut i: i64 = 0
+    while i < lim {
+        arr[i] = v.index_get(i)
+        i = i + 1
+    }
+    return (arr, lim)
+}
+
+fn cv_slots_slice_vec(v: Vec[f32]) -> (usize, i64) {
+    let n = v.len()
+    if n == 0 { return (0, 0) }
+    let ptr = unsafe { kova_pal_calloc(builtin.lossy_to[usize](n), 4) }
+    let mut i: i64 = 0
+    while i < n {
+        unsafe { ptr_store[f32](builtin.lossy_to[i64](ptr.wrapping_add(builtin.lossy_to[usize](i * 4))), 0, v.index_get(i)) }
+        i = i + 1
+    }
+    return (ptr, n)
+}
+
+fn cv_set_sample(owner: usize, slot: u32, value: f32) -> i32 {
+    if owner == 0 || !cv_is_finite(value) { return 0 }
+    let st = cv_load_state(owner)
+    let idx = builtin.to[i64](slot) - 1
+    if idx < 0 || idx >= st.cur_slots.len() { return 0 }
+    let _ = st.cur_slots.set(idx, value)
+    cv_store_state(owner, st)
+    return 1
+}
+
+fn cv_rule_flag(rule: FillRule) -> u32 {
+    let z: u32 = 0
+    let o: u32 = 1
+    return match rule { FillRule.NonZero => z, FillRule.EvenOdd => o }
+}
+
+fn cv_paint_flag(paint: CanvasPaint) -> f32 {
+    return match paint { CanvasPaint.Fill => 0.0, CanvasPaint.Stroke => 1.0 }
+}
+
 pub struct Canvas {
     handle: usize,
 }
@@ -93,37 +236,163 @@ impl Canvas {
     @io
     pub fn create(width: i32, height: i32) -> Result[Canvas, CanvasError] {
         if width <= 0 || height <= 0 { return Err(CanvasError.InvalidSize) }
-        let handle = unsafe { kova_canvas_create(width, height) }
-        if handle == 0 { return Err(CanvasError.OutOfMemory) }
-        return Ok(Canvas { handle: handle })
+        let px_bytes = builtin.lossy_to[usize](width) * builtin.lossy_to[usize](height) * 4
+        let rgba_ptr = unsafe { kova_pal_calloc(1, px_bytes) }
+        if rgba_ptr == 0 { return Err(CanvasError.OutOfMemory) }
+        let tape = Bytes.owned_with_capacity(256) catch {
+            unsafe { kova_pal_free(rgba_ptr) }
+            return Err(CanvasError.OutOfMemory)
+        }
+        let raw_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[CanvasStateRaw]())) }
+        if raw_ptr == 0 {
+            tape.destroy()
+            unsafe { kova_pal_free(rgba_ptr) }
+            return Err(CanvasError.OutOfMemory)
+        }
+        let st = CanvasStateRaw {
+            width: width,
+            height: height,
+            rgba_ptr: rgba_ptr,
+            tape: tape,
+            cur_slots: Vec[f32].new(),
+            prev_slots: Vec[f32].new(),
+            tape_dirty: true,
+            has_painted: false,
+        }
+        cv_store_state(raw_ptr, st)
+        return Ok(Canvas { handle: raw_ptr })
     }
 
     pub fn context(self) -> CanvasContext2D { return CanvasContext2D { handle: self.handle } }
 
     @io
     pub fn resize(self, width: i32, height: i32) -> Result[void, CanvasError] {
-        if unsafe { kova_canvas_resize(self.handle, width, height) } == 0 { return Err(CanvasError.InvalidSize) }
-        return Ok(void)
+        if width <= 0 || height <= 0 { return Err(CanvasError.InvalidSize) }
+        let mut st = cv_load_state(self.handle)
+        let px_bytes = builtin.lossy_to[usize](width) * builtin.lossy_to[usize](height) * 4
+        let new_rgba = unsafe { kova_pal_calloc(1, px_bytes) }
+        if new_rgba == 0 { return Err(CanvasError.OutOfMemory) }
+        if st.rgba_ptr != 0 { unsafe { kova_pal_free(st.rgba_ptr) } }
+        st.width = width
+        st.height = height
+        st.rgba_ptr = new_rgba
+        st.has_painted = false
+        cv_store_state(self.handle, st)
+        return Ok({})
     }
 
-    // Returns the number of dirty rectangles painted into the backing store.
     @io
     pub fn repaint(self) -> Result[i64, CanvasError] {
-        let count = unsafe { kova_canvas_repaint(self.handle) }
-        if count < 0 { return Err(CanvasError.Backend) }
-        return Ok(count)
+        let mut st = cv_load_state(self.handle)
+        let n_cur = st.cur_slots.len()
+        let cur_arr = Vec[f32].with_capacity(n_cur)
+        defer cur_arr.destroy()
+        let prev_arr = Vec[f32].with_capacity(n_cur)
+        defer prev_arr.destroy()
+        let mut i: i64 = 0
+        while i < n_cur {
+            let cv = st.cur_slots.index_get(i)
+            cur_arr.push(cv)
+            if i < st.prev_slots.len() { prev_arr.push(st.prev_slots.index_get(i)) }
+            else { prev_arr.push(cv) }
+            i = i + 1
+        }
+
+        let vp = TapeRect {
+            x: 0.0,
+            y: 0.0,
+            w: builtin.lossy_to[f32](st.width),
+            h: builtin.lossy_to[f32](st.height),
+        }
+
+        let (cur_ptr, _) = cv_slots_slice_vec(cur_arr)
+        defer { if cur_ptr != 0 { unsafe { kova_pal_free(cur_ptr) } } }
+
+        let (cur_sbuf, cur_sn) = cv_fill_slots64(cur_arr)
+        let (prev_sbuf, prev_sn) = cv_fill_slots64(prev_arr)
+        let cur_slice_vec = cur_sbuf[0..cur_sn]
+        let prev_slice_vec = prev_sbuf[0..prev_sn]
+
+        let dmg = if !st.has_painted || st.tape_dirty {
+            // Clear entire backing buffer on full structural repaint
+            let total_b = builtin.lossy_to[usize](st.width) * builtin.lossy_to[usize](st.height) * 4
+            let mut z: usize = 0
+            while z < total_b {
+                unsafe { ptr_store[u8](builtin.lossy_to[i64](st.rgba_ptr.wrapping_add(z)), 0, 0) }
+                z = z.wrapping_add(1)
+            }
+            compute_initial_tape_damage(st.tape, cur_slice_vec, vp) catch { return Err(CanvasError.Backend) }
+        } else {
+            compute_tape_damage_rects(st.tape, prev_slice_vec, cur_slice_vec, vp) catch { return Err(CanvasError.Backend) }
+        }
+        defer dmg.destroy()
+
+        let dcnt = dmg.len()
+        if dcnt > 0 {
+            let clips_ptr = unsafe { kova_pal_calloc(builtin.lossy_to[usize](dcnt), builtin.lossy_to[usize](sizeof[TapeRect]())) }
+            if clips_ptr == 0 { return Err(CanvasError.OutOfMemory) }
+            defer unsafe { kova_pal_free(clips_ptr) }
+            let mut di: i64 = 0
+            while di < dcnt {
+                let off = builtin.lossy_to[usize](di) * builtin.lossy_to[usize](sizeof[TapeRect]())
+                unsafe { ptr_store[TapeRect](builtin.lossy_to[i64](clips_ptr.wrapping_add(off)), 0, dmg.index_get(di)) }
+                di = di + 1
+            }
+            let ok = pal_replay_tape_rgba(
+                st.rgba_ptr,
+                builtin.lossy_to[u32](st.width),
+                builtin.lossy_to[u32](st.height),
+                builtin.lossy_to[u32](st.width * 4),
+                builtin.addr(st.tape.as_mut_ptr()),
+                builtin.lossy_to[usize](st.tape.len()),
+                cur_ptr,
+                builtin.lossy_to[usize](n_cur),
+                clips_ptr,
+                builtin.lossy_to[usize](dcnt),
+                true,
+            )
+            if !ok { return Err(CanvasError.Backend) }
+        }
+
+        st.prev_slots.clear()
+        i = 0
+        while i < n_cur {
+            st.prev_slots.push(st.cur_slots.index_get(i))
+            i = i + 1
+        }
+        st.tape_dirty = false
+        st.has_painted = true
+        cv_store_state(self.handle, st)
+        return Ok(dcnt)
     }
 
-    // Read a painted pixel as 0xRRGGBBAA.
     @io
     pub fn pixel_at(self, x: i32, y: i32) -> Option[u32] {
-        let rgba = unsafe { kova_canvas_pixel(self.handle, x, y) }
-        if rgba < 0 { return None }
-        return rgba.try_to[u32]()
+        let st = cv_load_state(self.handle)
+        if x < 0 || y < 0 || x >= st.width || y >= st.height { return None }
+        let off = (builtin.lossy_to[usize](y) * builtin.lossy_to[usize](st.width) + builtin.lossy_to[usize](x)) * 4
+        let base = builtin.lossy_to[i64](st.rgba_ptr.wrapping_add(off))
+        let r = builtin.to[u32](unsafe { ptr_load[u8](base, 0) })
+        let g = builtin.to[u32](unsafe { ptr_load[u8](base + 1, 0) })
+        let b = builtin.to[u32](unsafe { ptr_load[u8](base + 2, 0) })
+        let a = builtin.to[u32](unsafe { ptr_load[u8](base + 3, 0) })
+        return Some((r << 24) | (g << 16) | (b << 8) | a)
     }
 
     @io
-    pub fn destroy(self) -> void { unsafe { kova_canvas_destroy(self.handle) } }
+    pub fn destroy(self) -> void {
+        if self.handle == 0 { return }
+        let st = cv_load_state(self.handle)
+        let rgba_ptr = st.rgba_ptr
+        let tape = st.tape
+        let cs = st.cur_slots
+        let ps = st.prev_slots
+        if rgba_ptr != 0 { unsafe { kova_pal_free(rgba_ptr) } }
+        tape.destroy()
+        cs.destroy()
+        ps.destroy()
+        unsafe { kova_pal_free(self.handle) }
+    }
 }
 
 pub struct Path2D {
@@ -133,15 +402,23 @@ pub struct Path2D {
 impl Path2D {
     @io
     pub fn from_svg(svg: String) -> Result[Path2D, CanvasError] {
-        let bytes = Bytes.from_str(svg) catch { return Err(CanvasError.OutOfMemory) }
-        defer bytes.destroy()
-        let path = unsafe { kova_canvas_path_parse(bytes.as_mut_ptr(), builtin.lossy_to[usize](bytes.len())) }
-        if path == 0 { return Err(CanvasError.InvalidPath) }
-        return Ok(Path2D { handle: path })
+        let tape = parse_svg_path_to_tape(svg) catch { return Err(CanvasError.InvalidPath) }
+        let ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[Path2DRaw]())) }
+        if ptr == 0 {
+            tape.destroy()
+            return Err(CanvasError.OutOfMemory)
+        }
+        unsafe { ptr_store[Path2DRaw](builtin.lossy_to[i64](ptr), 0, Path2DRaw { tape: tape }) }
+        return Ok(Path2D { handle: ptr })
     }
 
     @io
-    pub fn destroy(self) -> void { unsafe { kova_canvas_path_destroy(self.handle) } }
+    pub fn destroy(self) -> void {
+        if self.handle == 0 { return }
+        let raw = unsafe { ptr_load[Path2DRaw](builtin.lossy_to[i64](self.handle), 0) }
+        raw.tape.destroy()
+        unsafe { kova_pal_free(self.handle) }
+    }
 }
 
 pub struct BitmapHandle {
@@ -149,45 +426,59 @@ pub struct BitmapHandle {
 }
 
 impl BitmapHandle {
-    // PNG and WebP decoding runs in the background. The input bytes are copied for the job.
     @io
     pub fn decode(encoded: Bytes) -> Result[BitmapHandle, CanvasError] {
-        let handle = unsafe { kova_canvas_decode_bitmap(encoded.as_mut_ptr(), builtin.lossy_to[usize](encoded.len())) }
-        if handle == 0 { return Err(CanvasError.Backend) }
-        return Ok(BitmapHandle { handle: handle })
+        let dims_ptr = unsafe { kova_pal_calloc(2, 4) }
+        if dims_ptr == 0 { return Err(CanvasError.OutOfMemory) }
+        defer unsafe { kova_pal_free(dims_ptr) }
+        let rgba = pal_decode_image_rgba(
+            builtin.addr(encoded.as_mut_ptr()),
+            builtin.lossy_to[usize](encoded.len()),
+            dims_ptr,
+            dims_ptr.wrapping_add(4),
+        )
+        if rgba == 0 { return Err(CanvasError.Backend) }
+        let w = unsafe { ptr_load[u32](builtin.lossy_to[i64](dims_ptr), 0) }
+        let h = unsafe { ptr_load[u32](builtin.lossy_to[i64](dims_ptr.wrapping_add(4)), 0) }
+        let ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[BitmapRaw]())) }
+        if ptr == 0 {
+            unsafe { kova_pal_free(rgba) }
+            return Err(CanvasError.OutOfMemory)
+        }
+        unsafe { ptr_store[BitmapRaw](builtin.lossy_to[i64](ptr), 0, BitmapRaw { width: w, height: h, rgba_ptr: rgba }) }
+        return Ok(BitmapHandle { handle: ptr })
     }
 
     @io
-    pub fn destroy(self) -> void { unsafe { kova_canvas_bitmap_destroy(self.handle) } }
+    pub fn destroy(self) -> void {
+        if self.handle == 0 { return }
+        let raw = unsafe { ptr_load[BitmapRaw](builtin.lossy_to[i64](self.handle), 0) }
+        if raw.rgba_ptr != 0 { unsafe { kova_pal_free(raw.rgba_ptr) } }
+        unsafe { kova_pal_free(self.handle) }
+    }
 }
 
 pub struct CanvasContext2D {
     handle: usize,
 }
 
-fn set_sample(owner: usize, slot: u32, value: f32) -> i32 {
-    return unsafe { kova_canvas_slot_set(owner, slot, value) }
-}
-
-fn rule_flag(rule: FillRule) -> u32 {
-    return match rule { FillRule.NonZero => 0, FillRule.EvenOdd => 1 }
-}
-
-fn paint_flag(paint: CanvasPaint) -> u32 {
-    return match paint { CanvasPaint.Fill => 0, CanvasPaint.Stroke => 1 }
-}
-
-fn native_bool(value: bool) -> u32 { return if value { 1 } else { 0 } }
-
 impl CanvasContext2D {
     @io
-    pub fn reset(self) -> void { unsafe { kova_canvas_reset(self.handle) } }
+    pub fn reset(self) -> void {
+        let mut st = cv_load_state(self.handle)
+        st.tape.set_len(0)
+        st.tape_dirty = true
+        cv_store_state(self.handle, st)
+    }
 
     @io
     pub fn animation(self, initial: f32) -> Anim[f32] {
-        let slot = unsafe { kova_canvas_slot_create(self.handle, initial) }
-        assert_msg(slot != 0, "could not create canvas animation slot")
-        return Anim[f32] { owner: self.handle, slot: slot, update: set_sample }
+        assert_msg(cv_is_finite(initial), "could not create canvas animation slot")
+        let mut st = cv_load_state(self.handle)
+        st.cur_slots.push(initial)
+        let slot_id = builtin.lossy_to[u32](st.cur_slots.len())
+        cv_store_state(self.handle, st)
+        return Anim[f32] { owner: self.handle, slot: slot_id, update: cv_set_sample }
     }
 
     fn word(self, value: CanvasValue) -> u64 {
@@ -195,231 +486,299 @@ impl CanvasContext2D {
         return value.word
     }
 
-    fn word_at(self, values: []CanvasValue, index: i64) -> u64 {
-        return if index < values.len { self.word(values[index]) } else { 0 }
-    }
-
-    fn command(self, opcode: u32, flags: u32, values: []CanvasValue) -> void {
-        let ok = unsafe {
-            kova_canvas_command(self.handle, opcode, flags, self.word_at(values, 0),
-                                self.word_at(values, 1), self.word_at(values, 2), self.word_at(values, 3),
-                                self.word_at(values, 4), self.word_at(values, 5), self.word_at(values, 6))
+    fn emit(self, opcode: u32, flags: u32, values: []CanvasValue) -> void {
+        let mut st = cv_load_state(self.handle)
+        let mut words: [7]u64 = [0, 0, 0, 0, 0, 0, 0]
+        let mut i: i64 = 0
+        while i < values.len {
+            words[i] = self.word(values[i])
+            i = i + 1
         }
-        assert_msg(ok == 1, "could not record canvas operation")
+        tape_emit_op_flags(st.tape, opcode, flags, words[0..values.len])
+            catch { assert_msg(false, "could not record canvas operation"); return }
+        st.tape_dirty = true
+        cv_store_state(self.handle, st)
     }
 
-    // Opcode numbers match the native CanvasOpcode declaration.
     @io
-    pub fn begin_path(self) -> void { self.command(0, 0, []) }
+    pub fn begin_path(self) -> void { self.emit(OP_BEGIN_PATH, 0, []) }
     @io
-    pub fn move_to(self, x: CanvasValue, y: CanvasValue) -> void { self.command(1, 0, [x, y]) }
+    pub fn move_to(self, x: CanvasValue, y: CanvasValue) -> void { self.emit(OP_MOVE_TO, 0, [x, y]) }
     @io
-    pub fn line_to(self, x: CanvasValue, y: CanvasValue) -> void { self.command(2, 0, [x, y]) }
+    pub fn line_to(self, x: CanvasValue, y: CanvasValue) -> void { self.emit(OP_LINE_TO, 0, [x, y]) }
     @io
     pub fn quad_to(self, cx: CanvasValue, cy: CanvasValue, x: CanvasValue, y: CanvasValue) -> void {
-        self.command(3, 0, [cx, cy, x, y])
+        self.emit(OP_QUAD_TO, 0, [cx, cy, x, y])
     }
     @io
     pub fn cubic_to(self, c1x: CanvasValue, c1y: CanvasValue, c2x: CanvasValue,
                     c2y: CanvasValue, x: CanvasValue, y: CanvasValue) -> void {
-        self.command(4, 0, [c1x, c1y, c2x, c2y, x, y])
+        self.emit(OP_CUBIC_TO, 0, [c1x, c1y, c2x, c2y, x, y])
     }
     @io
     pub fn arc_to(self, x1: CanvasValue, y1: CanvasValue, x2: CanvasValue, y2: CanvasValue,
                   radius: CanvasValue) -> void {
-        self.command(5, 0, [x1, y1, x2, y2, radius])
+        self.emit(OP_ARC_TO, 0, [x1, y1, x2, y2, radius])
     }
     @io
     pub fn rect(self, x: CanvasValue, y: CanvasValue, w: CanvasValue, h: CanvasValue) -> void {
-        self.command(7, 0, [x, y, w, h])
+        self.emit(OP_RECT, 0, [x, y, w, h])
     }
     @io
     pub fn rounded_rect(self, x: CanvasValue, y: CanvasValue, w: CanvasValue, h: CanvasValue,
                         radius: CanvasValue) -> void {
-        self.command(8, 0, [x, y, w, h, radius])
+        self.emit(OP_ROUNDED_RECT, 0, [x, y, w, h, radius])
     }
     @io
-    pub fn close_path(self) -> void { self.command(9, 0, []) }
+    pub fn close_path(self) -> void { self.emit(OP_CLOSE_PATH, 0, []) }
+
     @io
     pub fn append_path(self, path: Path2D) -> void {
-        assert_msg(unsafe { kova_canvas_append_path(self.handle, path.handle) } == 1, "could not append SVG path")
+        assert_msg(path.handle != 0, "null Path2D")
+        let p_raw = unsafe { ptr_load[Path2DRaw](builtin.lossy_to[i64](path.handle), 0) }
+        let mut st = cv_load_state(self.handle)
+        let n = p_raw.tape.len()
+        let mut i: i64 = 0
+        while i < n {
+            st.tape.push_byte(p_raw.tape.at(i) ?? 0) catch { assert_msg(false, "append_path oom"); return }
+            i = i + 1
+        }
+        st.tape_dirty = true
+        cv_store_state(self.handle, st)
     }
 
     @io
-    pub fn save(self) -> void { self.command(10, 0, []) }
+    pub fn save(self) -> void { self.emit(OP_SAVE, 0, []) }
     @io
-    pub fn restore(self) -> void { self.command(11, 0, []) }
+    pub fn restore(self) -> void { self.emit(OP_RESTORE, 0, []) }
     @io
-    pub fn translate(self, x: CanvasValue, y: CanvasValue) -> void { self.command(12, 0, [x, y]) }
+    pub fn translate(self, x: CanvasValue, y: CanvasValue) -> void { self.emit(OP_TRANSLATE, 0, [x, y]) }
     @io
-    pub fn rotate(self, radians: CanvasValue) -> void { self.command(13, 0, [radians]) }
+    pub fn rotate(self, radians: CanvasValue) -> void { self.emit(OP_ROTATE, 0, [radians]) }
     @io
-    pub fn scale(self, x: CanvasValue, y: CanvasValue) -> void { self.command(14, 0, [x, y]) }
+    pub fn scale(self, x: CanvasValue, y: CanvasValue) -> void { self.emit(OP_SCALE, 0, [x, y]) }
     @io
     pub fn transform(self, a: CanvasValue, b: CanvasValue, c: CanvasValue, d: CanvasValue,
                      tx: CanvasValue, ty: CanvasValue) -> void {
-        self.command(15, 0, [a, b, c, d, tx, ty])
+        self.emit(OP_TRANSFORM, 0, [a, b, c, d, tx, ty])
     }
 
     @io
-    pub fn set_fill_color(self, c: CanvasColor) -> void { self.command(16, 0, [c.r, c.g, c.b, c.a]) }
+    pub fn set_fill_color(self, c: CanvasColor) -> void { self.emit(OP_FILL_COLOR, 0, [c.r, c.g, c.b, c.a]) }
     @io
-    pub fn set_stroke_color(self, c: CanvasColor) -> void { self.command(17, 0, [c.r, c.g, c.b, c.a]) }
+    pub fn set_stroke_color(self, c: CanvasColor) -> void { self.emit(OP_STROKE_COLOR, 0, [c.r, c.g, c.b, c.a]) }
     @io
-    pub fn set_stroke_width(self, width: CanvasValue) -> void { self.command(18, 0, [width]) }
+    pub fn set_stroke_width(self, width: CanvasValue) -> void { self.emit(OP_STROKE_WIDTH, 0, [width]) }
 
-    fn gradient(self, kind: GradientKind, paint: CanvasPaint, values: []CanvasValue,
-                stops: []ColorStop) -> Result[void, CanvasError] {
-        let length = stops.len.checked_mul(40) ?? { return Err(CanvasError.OutOfMemory) }
-        let buffer = Bytes.with_capacity(length) catch { return Err(CanvasError.OutOfMemory) }
-        defer buffer.destroy()
-        let data = buffer.as_mut_ptr()
+    fn emit_stops(self, stops: []ColorStop) -> Result[void, CanvasError] {
         let mut i: i64 = 0
         while i < stops.len {
-            let stop = stops[i]
-            let c = stop.color
-            unsafe {
-                kova_canvas_write_stop(data, builtin.lossy_to[usize](i), self.word(stop.offset), self.word(c.r), self.word(c.g),
-                                       self.word(c.b), self.word(c.a))
-            }
-            i += 1
+            let s = stops[i]
+            let c = s.color
+            self.emit(OP_COLOR_STOP, 0, [s.offset, c.r, c.g, c.b, c.a])
+            i = i + 1
         }
-        let a = self.word_at(values, 0)
-        let b = self.word_at(values, 1)
-        let c = self.word_at(values, 2)
-        let d = self.word_at(values, 3)
-        let count = builtin.lossy_to[usize](stops.len)
-        let ok = match kind {
-            GradientKind.Linear => unsafe {
-                kova_canvas_gradient(self.handle, 0, paint_flag(paint), a, b, c, d, 0, 0, data, count)
-            },
-            GradientKind.Radial => unsafe {
-                kova_canvas_gradient(self.handle, 1, paint_flag(paint), a, b, c, d,
-                                      self.word_at(values, 4), self.word_at(values, 5), data, count)
-            },
-            GradientKind.Mask => unsafe {
-                kova_canvas_push_linear_gradient_mask(self.handle, a, b, c, d, data, count)
-            },
-        }
-        if ok == 0 { return Err(CanvasError.Backend) }
-        return Ok(void)
+        return Ok({})
     }
 
     @io
     pub fn set_linear_gradient(self, paint: CanvasPaint, x0: CanvasValue, y0: CanvasValue,
                                 x1: CanvasValue, y1: CanvasValue, stops: []ColorStop) -> Result[void, CanvasError] {
-        return self.gradient(GradientKind.Linear, paint, [x0, y0, x1, y1], stops)
+        let pf = CanvasValue.literal(cv_paint_flag(paint))
+        self.emit(OP_LINEAR_GRADIENT, 0, [pf, x0, y0, x1, y1])
+        return self.emit_stops(stops)
     }
 
     @io
     pub fn set_radial_gradient(self, paint: CanvasPaint, x0: CanvasValue, y0: CanvasValue, r0: CanvasValue,
                                 x1: CanvasValue, y1: CanvasValue, r1: CanvasValue,
                                 stops: []ColorStop) -> Result[void, CanvasError] {
-        return self.gradient(GradientKind.Radial, paint, [x0, y0, r0, x1, y1, r1], stops)
+        let pf = CanvasValue.literal(cv_paint_flag(paint))
+        self.emit(OP_RADIAL_GRADIENT, 0, [pf, x0, y0, r0, x1, y1, r1])
+        return self.emit_stops(stops)
     }
 
-    // Stops contribute alpha to one composited group. Pair each push with pop_mask().
     @io
     pub fn push_linear_gradient_mask(self, x0: CanvasValue, y0: CanvasValue, x1: CanvasValue, y1: CanvasValue,
                                      stops: []ColorStop) -> Result[void, CanvasError] {
-        return self.gradient(GradientKind.Mask, CanvasPaint.Fill, [x0, y0, x1, y1], stops)
+        self.emit(OP_PUSH_LINEAR_MASK, 0, [x0, y0, x1, y1])
+        return self.emit_stops(stops)
     }
 
     @io
-    pub fn pop_mask(self) -> void { self.command(29, 0, []) }
+    pub fn pop_mask(self) -> void { self.emit(OP_POP_MASK, 0, []) }
 
     @io
     pub fn set_shadow(self, c: CanvasColor, x: CanvasValue, y: CanvasValue, blur: CanvasValue) -> void {
-        self.command(22, 0, [c.r, c.g, c.b, c.a, x, y, blur])
+        self.emit(OP_SHADOW, 0, [c.r, c.g, c.b, c.a, x, y, blur])
     }
+
     @io
-    pub fn clip(self, rule: FillRule) -> void { self.command(23, rule_flag(rule), []) }
+    pub fn clip(self, rule: FillRule) -> void {
+        let rf = cv_rule_flag(rule)
+        self.emit(OP_CLIP, rf, [CanvasValue.literal(builtin.lossy_to[f32](rf))])
+    }
+
     @io
-    pub fn fill(self, rule: FillRule) -> void { self.command(24, rule_flag(rule), []) }
+    pub fn fill(self, rule: FillRule) -> void {
+        let rf = cv_rule_flag(rule)
+        self.emit(OP_FILL, rf, [CanvasValue.literal(builtin.lossy_to[f32](rf))])
+    }
+
     @io
-    pub fn stroke(self) -> void { self.command(25, 0, []) }
+    pub fn stroke(self) -> void { self.emit(OP_STROKE, 0, []) }
 
     @io
     pub fn draw_text(self, text: String, x: CanvasValue, y: CanvasValue,
                      font: CanvasFont) -> Result[void, CanvasError] {
-        let bytes = Bytes.from_str(text) catch { return Err(CanvasError.OutOfMemory) }
-        defer bytes.destroy()
-        let family = Bytes.from_str(font.family) catch { return Err(CanvasError.OutOfMemory) }
-        defer family.destroy()
-        let ok = unsafe {
-            kova_canvas_draw_text(self.handle, bytes.as_mut_ptr(), builtin.lossy_to[usize](bytes.len()), self.word(x), self.word(y),
-                                  family.as_mut_ptr(), builtin.lossy_to[usize](family.len()), self.word(font.size),
-                                  native_bool(font.tabular_nums))
+        let mut st = cv_load_state(self.handle)
+        let args: [3]u64 = [self.word(x), self.word(y), self.word(font.size)]
+        let one_u32: u32 = 1
+        let zero_u32: u32 = 0
+        let fl: u32 = if font.tabular_nums { one_u32 } else { zero_u32 }
+        tape_emit_op_flags(st.tape, OP_DRAW_TEXT, fl, args[0..3]) catch { return Err(CanvasError.OutOfMemory) }
+        let tlen = byte_len(text)
+        let flen = byte_len(font.family)
+        tape_push_u32(st.tape, builtin.lossy_to[u32](tlen)) catch { return Err(CanvasError.OutOfMemory) }
+        tape_push_u32(st.tape, builtin.lossy_to[u32](flen)) catch { return Err(CanvasError.OutOfMemory) }
+        let mut i: i64 = 0
+        while i < tlen {
+            st.tape.push_byte(builtin.lossy_to[u8](byte_at(text, i))) catch { return Err(CanvasError.OutOfMemory) }
+            i = i + 1
         }
-        if ok == 0 { return Err(CanvasError.Backend) }
-        return Ok(void)
+        i = 0
+        while i < flen {
+            st.tape.push_byte(builtin.lossy_to[u8](byte_at(font.family, i))) catch { return Err(CanvasError.OutOfMemory) }
+            i = i + 1
+        }
+        st.tape_dirty = true
+        cv_store_state(self.handle, st)
+        return Ok({})
     }
 
-    // The origin is the paragraph's top-left corner. Supply one color per span.
     @io
     pub fn draw_paragraph_colors(self, paragraph: ShapedParagraph, x: CanvasValue, y: CanvasValue,
                                  colors: []CanvasColor) -> Result[void, CanvasError] {
-        let length = colors.len.checked_mul(32) ?? { return Err(CanvasError.OutOfMemory) }
-        let buffer = Bytes.with_capacity(length) catch { return Err(CanvasError.OutOfMemory) }
-        defer buffer.destroy()
-        let data = buffer.as_mut_ptr()
-        let mut i: i64 = 0
-        while i < colors.len {
-            let c = colors[i]
-            unsafe {
-                kova_canvas_write_color(data, builtin.lossy_to[usize](i), self.word(c.r), self.word(c.g), self.word(c.b), self.word(c.a))
+        let span_cnt = builtin.to[i64](paragraph.span_count())
+        if colors.len < span_cnt { return Err(CanvasError.Backend) }
+        let ob_ptr = paragraph.outline_bytes_ptr()
+        let ob_len = builtin.to[usize](paragraph.outline_bytes_len())
+        if ob_ptr == 0 || ob_len == 0 { return Ok({}) }
+
+        let mut st = cv_load_state(self.handle)
+        let wx = self.word(x)
+        let wy = self.word(y)
+        let mut cur: usize = 0
+        while cur.wrapping_add(8) <= ob_len {
+            let sp_idx = builtin.to[i64](unsafe { ptr_load[u32](builtin.lossy_to[i64](ob_ptr.wrapping_add(cur)), 0) })
+            let elem_cnt = unsafe { ptr_load[u32](builtin.lossy_to[i64](ob_ptr.wrapping_add(cur.wrapping_add(4))), 0) }
+            cur = cur.wrapping_add(8)
+            let block_start = cur
+            let mut ei: u32 = 0
+            while ei < elem_cnt && cur < ob_len {
+                let vb = unsafe { ptr_load[u8](builtin.lossy_to[i64](ob_ptr.wrapping_add(cur)), 0) }
+                cur = cur.wrapping_add(1)
+                let nf: usize = if vb == 0 || vb == 1 { 8 } else if vb == 2 { 24 } else { 0 }
+                cur = cur.wrapping_add(nf)
+                ei = ei + 1
             }
-            i += 1
+            let blen = cur.wrapping_sub(block_start)
+            let c = if sp_idx >= 0 && sp_idx < colors.len { colors[sp_idx] }
+                    else { CanvasColor.rgba(0.0, 0.0, 0.0, 1.0) }
+            let args: [6]u64 = [wx, wy, self.word(c.r), self.word(c.g), self.word(c.b), self.word(c.a)]
+            tape_emit_op_flags(st.tape, OP_DRAW_PARAGRAPH_SPAN, 0, args[0..6]) catch { return Err(CanvasError.OutOfMemory) }
+            tape_push_u32(st.tape, builtin.lossy_to[u32](blen)) catch { return Err(CanvasError.OutOfMemory) }
+            let mut bi: usize = 0
+            while bi < blen {
+                let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](ob_ptr.wrapping_add(block_start.wrapping_add(bi))), 0) }
+                st.tape.push_byte(b) catch { return Err(CanvasError.OutOfMemory) }
+                bi = bi.wrapping_add(1)
+            }
         }
-        let ok = unsafe {
-            kova_canvas_draw_paragraph_colors(self.handle, paragraph.native_handle(), self.word(x), self.word(y),
-                                              data, builtin.lossy_to[usize](colors.len))
-        }
-        if ok == 0 { return Err(CanvasError.Backend) }
-        return Ok(void)
+        st.tape_dirty = true
+        cv_store_state(self.handle, st)
+        return Ok({})
     }
 
-    // Returns false while decoding. Once recorded, the frame owns the bitmap pixels.
     @io
     pub fn draw_bitmap(self, bitmap: BitmapHandle, x: CanvasValue, y: CanvasValue,
                        w: CanvasValue, h: CanvasValue) -> Result[bool, CanvasError] {
-        let result = unsafe {
-            kova_canvas_draw_bitmap(self.handle, bitmap.handle, self.word(x), self.word(y), self.word(w), self.word(h))
+        if bitmap.handle == 0 { return Err(CanvasError.Backend) }
+        let bmp = unsafe { ptr_load[BitmapRaw](builtin.lossy_to[i64](bitmap.handle), 0) }
+        if bmp.rgba_ptr == 0 || bmp.width == 0 || bmp.height == 0 { return Err(CanvasError.Backend) }
+        let mut st = cv_load_state(self.handle)
+        let args: [4]u64 = [self.word(x), self.word(y), self.word(w), self.word(h)]
+        tape_emit_op_flags(st.tape, OP_DRAW_BITMAP, 0, args[0..4]) catch { return Err(CanvasError.OutOfMemory) }
+        tape_push_u32(st.tape, bmp.width) catch { return Err(CanvasError.OutOfMemory) }
+        tape_push_u32(st.tape, bmp.height) catch { return Err(CanvasError.OutOfMemory) }
+        let nb = builtin.to[usize](bmp.width) * builtin.to[usize](bmp.height) * 4
+        let mut i: usize = 0
+        while i < nb {
+            let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](bmp.rgba_ptr.wrapping_add(i)), 0) }
+            st.tape.push_byte(b) catch { return Err(CanvasError.OutOfMemory) }
+            i = i.wrapping_add(1)
         }
-        if result < 0 { return Err(CanvasError.Backend) }
-        return Ok(result == 1)
+        st.tape_dirty = true
+        cv_store_state(self.handle, st)
+        return Ok(true)
     }
 
     @io
     pub fn measure_text(self, text: String, font: CanvasFont) -> Result[CanvasTextMetrics, CanvasError] {
-        let bytes = Bytes.from_str(text) catch { return Err(CanvasError.OutOfMemory) }
-        defer bytes.destroy()
-        let family = Bytes.from_str(font.family) catch { return Err(CanvasError.OutOfMemory) }
-        defer family.destroy()
-        let result = Bytes.with_capacity(sizeof[CanvasTextMetrics]() as i64)
-            catch { return Err(CanvasError.OutOfMemory) }
-        defer result.destroy()
-        let out = result.as_mut_ptr()
-        let ok = unsafe {
-            kova_canvas_measure_text(self.handle, bytes.as_mut_ptr(), builtin.lossy_to[usize](bytes.len()), family.as_mut_ptr(),
-                                     builtin.lossy_to[usize](family.len()), self.word(font.size), native_bool(font.tabular_nums), out)
+        let st = cv_load_state(self.handle)
+        let sz_word = self.word(font.size)
+        let is_anim = (sz_word >> 32) != 0
+        let (ms_buf, ms_n) = cv_fill_slots64(st.cur_slots)
+        let fsize = tape_resolve_word(builtin.lossy_to[u32](sz_word & 0xffffffff), is_anim, ms_buf[0..ms_n])
+            catch { return Err(CanvasError.Backend) }
+        let tp = alloc_cstr(text)
+        let fp = alloc_cstr(font.family)
+        let out_p = unsafe { kova_pal_calloc(3, 4) }
+        defer {
+            unsafe {
+                if tp != 0 { kova_pal_free(tp) }
+                if fp != 0 { kova_pal_free(fp) }
+                if out_p != 0 { kova_pal_free(out_p) }
+            }
         }
-        if ok == 0 { return Err(CanvasError.Backend) }
-        return Ok(unsafe { *(out as *CanvasTextMetrics) })
+        if tp == 0 || fp == 0 || out_p == 0 { return Err(CanvasError.OutOfMemory) }
+        let one_u32: u32 = 1
+        let zero_u32: u32 = 0
+        let tab: u32 = if font.tabular_nums { one_u32 } else { zero_u32 }
+        let ok = pal_measure_canvas_text(
+            tp,
+            builtin.lossy_to[usize](byte_len(text)),
+            fp,
+            builtin.lossy_to[usize](byte_len(font.family)),
+            fsize,
+            tab,
+            out_p,
+            out_p.wrapping_add(4),
+            out_p.wrapping_add(8),
+        )
+        if !ok { return Err(CanvasError.Backend) }
+        return Ok(CanvasTextMetrics {
+            width: unsafe { ptr_load[f32](builtin.lossy_to[i64](out_p), 0) },
+            ascent: unsafe { ptr_load[f32](builtin.lossy_to[i64](out_p.wrapping_add(4)), 0) },
+            descent: unsafe { ptr_load[f32](builtin.lossy_to[i64](out_p.wrapping_add(8)), 0) },
+        })
     }
 
     @io
     pub fn is_point_in_path(self, x: f32, y: f32, rule: FillRule) -> bool {
-        let value = unsafe { kova_canvas_hit_test(self.handle, x, y, 0, rule_flag(rule)) }
-        assert_msg(value >= 0, "canvas path query failed")
-        return value == 1
+        assert_msg(cv_is_finite(x) && cv_is_finite(y), "canvas path query failed")
+        let st = cv_load_state(self.handle)
+        let even_odd = match rule { FillRule.NonZero => false, FillRule.EvenOdd => true }
+        let (hp_buf, hp_n) = cv_fill_slots64(st.cur_slots)
+        return tape_is_point_in_path(st.tape, x, y, even_odd, hp_buf[0..hp_n])
     }
 
     @io
     pub fn is_point_in_stroke(self, x: f32, y: f32) -> bool {
-        let value = unsafe { kova_canvas_hit_test(self.handle, x, y, 1, 0) }
-        assert_msg(value >= 0, "canvas stroke query failed")
-        return value == 1
+        assert_msg(cv_is_finite(x) && cv_is_finite(y), "canvas stroke query failed")
+        let st = cv_load_state(self.handle)
+        let (hs_buf, hs_n) = cv_fill_slots64(st.cur_slots)
+        return tape_is_point_in_stroke(st.tape, x, y, hs_buf[0..hs_n])
     }
 }
 
@@ -441,17 +800,56 @@ impl OffscreenCanvas {
 
     @io
     pub fn export_image(self, format: CanvasImageFormat) -> Result[ExportRequest, CanvasError] {
-        let webp: u32 = match format { CanvasImageFormat.PNG => 0, CanvasImageFormat.WebP => 1 }
-        let ticket = unsafe { kova_canvas_export(self.canvas.handle, webp) }
-        if ticket == 0 { return Err(CanvasError.Backend) }
-        return Ok(ExportRequest { ticket: ticket, id: unsafe { kova_canvas_request_id(ticket) } })
+        let _ = self.canvas.repaint() catch err { return Err(err) }
+        let st = cv_load_state(self.canvas.handle)
+        let len_box = unsafe { kova_pal_calloc(1, 8) }
+        if len_box == 0 { return Err(CanvasError.OutOfMemory) }
+        defer unsafe { kova_pal_free(len_box) }
+
+        let data_ptr = match format {
+            CanvasImageFormat.PNG => unsafe {
+                kova_pal_encode_png_rgba(
+                    st.rgba_ptr,
+                    builtin.lossy_to[u32](st.width),
+                    builtin.lossy_to[u32](st.height),
+                    len_box,
+                )
+            },
+            CanvasImageFormat.WebP => pal_encode_webp_rgba(
+                st.rgba_ptr,
+                builtin.lossy_to[u32](st.width),
+                builtin.lossy_to[u32](st.height),
+                len_box,
+            ),
+        }
+        let data_len = unsafe { ptr_load[usize](builtin.lossy_to[i64](len_box), 0) }
+        if data_ptr == 0 || data_len == 0 {
+            if data_ptr != 0 { unsafe { kova_pal_free(data_ptr) } }
+            return Err(CanvasError.Backend)
+        }
+        let ticket = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[ExportTicketRaw]())) }
+        if ticket == 0 {
+            unsafe { kova_pal_free(data_ptr) }
+            return Err(CanvasError.OutOfMemory)
+        }
+        let id: u64 = builtin.lossy_to[u64](ticket) | 1
+        unsafe {
+            ptr_store[ExportTicketRaw](builtin.lossy_to[i64](ticket), 0, ExportTicketRaw {
+                id: id,
+                data_ptr: data_ptr,
+                data_len: data_len,
+                ok: true,
+            })
+        }
+        return Ok(ExportRequest { ticket: ticket, id: id })
     }
 
     @io
     pub fn probe_far_corner(self, expected_rgba: u32) -> Result[bool, CanvasError] {
-        let result = unsafe { kova_canvas_probe(self.canvas.handle, expected_rgba) }
-        if result < 0 { return Err(CanvasError.Backend) }
-        return Ok(result == 1)
+        let _ = self.canvas.repaint() catch err { return Err(err) }
+        let st = cv_load_state(self.canvas.handle)
+        let px = self.canvas.pixel_at(st.width - 1, st.height - 1) ?? { return Err(CanvasError.Backend) }
+        return Ok(px == expected_rgba)
     }
 }
 
@@ -463,61 +861,29 @@ pub struct ExportRequest {
 impl ExportRequest {
     pub fn request_id(self) -> u64 { return self.id }
 
-    // Returns None until the background job finishes. The caller owns the
-    // returned Bytes, and may dispose of the request independently.
     @io
     pub fn poll(self) -> Result[Option[Bytes], CanvasError] {
-        let length = unsafe { kova_canvas_poll(self.ticket, self.id) }
-        if length == -1 { return Ok(None) }
-        if length < 0 { return Err(CanvasError.Backend) }
-        let buffer = Bytes.owned_with_capacity(length) catch { return Err(CanvasError.OutOfMemory) }
-        let ok = unsafe { kova_canvas_copy(self.ticket, self.id, buffer.as_mut_ptr(), builtin.lossy_to[usize](length)) }
-        if ok == 0 {
-            buffer.destroy()
-            return Err(CanvasError.Backend)
+        if self.ticket == 0 { return Err(CanvasError.Backend) }
+        let raw = unsafe { ptr_load[ExportTicketRaw](builtin.lossy_to[i64](self.ticket), 0) }
+        if !raw.ok || raw.id != self.id || raw.data_ptr == 0 { return Err(CanvasError.Backend) }
+        let n = builtin.lossy_to[i64](raw.data_len)
+        let buffer = Bytes.owned_with_capacity(n) catch { return Err(CanvasError.OutOfMemory) }
+        let dst = builtin.lossy_to[i64](builtin.addr(buffer.as_mut_ptr()))
+        let mut i: i64 = 0
+        while i < n {
+            let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](raw.data_ptr.wrapping_add(builtin.lossy_to[usize](i))), 0) }
+            unsafe { ptr_store[u8](dst, i, b) }
+            i = i + 1
         }
-        buffer.set_len(length)
+        buffer.set_len(n)
         return Ok(Some(buffer))
     }
 
     @io
-    pub fn destroy(self) -> void { unsafe { kova_canvas_request_destroy(self.ticket) } }
+    pub fn destroy(self) -> void {
+        if self.ticket == 0 { return }
+        let raw = unsafe { ptr_load[ExportTicketRaw](builtin.lossy_to[i64](self.ticket), 0) }
+        if raw.data_ptr != 0 { unsafe { kova_pal_free(raw.data_ptr) } }
+        unsafe { kova_pal_free(self.ticket) }
+    }
 }
-
-extern "c" fn kova_canvas_create(width: i32, height: i32) -> usize
-extern "c" fn kova_canvas_destroy(handle: usize) -> void
-extern "c" fn kova_canvas_reset(handle: usize) -> void
-extern "c" fn kova_canvas_resize(handle: usize, width: i32, height: i32) -> i32
-extern "c" fn kova_canvas_repaint(handle: usize) -> i64
-extern "c" fn kova_canvas_pixel(handle: usize, x: i32, y: i32) -> i64
-extern "c" fn kova_canvas_slot_create(handle: usize, value: f32) -> u32
-extern "c" fn kova_canvas_slot_set(handle: usize, slot: u32, value: f32) -> i32
-extern "c" fn kova_canvas_literal(value: f32) -> u64
-extern "c" fn kova_canvas_command(handle: usize, op: u32, flags: u32, a: u64, b: u64, c: u64,
-                                 d: u64, e: u64, f: u64, g: u64) -> i32
-extern "c" fn kova_canvas_write_stop(buffer: *mut u8, index: usize, offset: u64,
-                                    r: u64, g: u64, b: u64, a: u64) -> void
-extern "c" fn kova_canvas_gradient(handle: usize, radial: u32, stroke: u32, a: u64, b: u64, c: u64,
-                                  d: u64, e: u64, f: u64, buffer: *u8, count: usize) -> i32
-extern "c" fn kova_canvas_push_linear_gradient_mask(handle: usize, x0: u64, y0: u64, x1: u64, y1: u64,
-                                                   buffer: *u8, count: usize) -> i32
-extern "c" fn kova_canvas_path_parse(svg: *u8, length: usize) -> usize
-extern "c" fn kova_canvas_path_destroy(path: usize) -> void
-extern "c" fn kova_canvas_append_path(handle: usize, path: usize) -> i32
-extern "c" fn kova_canvas_draw_text(handle: usize, text: *u8, length: usize, x: u64, y: u64,
-                                   font: *u8, font_length: usize, size: u64, tabular: u32) -> i32
-extern "c" fn kova_canvas_write_color(buffer: *mut u8, index: usize, r: u64, g: u64, b: u64, a: u64) -> void
-extern "c" fn kova_canvas_draw_paragraph_colors(handle: usize, paragraph: usize, x: u64, y: u64,
-                                               buffer: *u8, count: usize) -> i32
-extern "c" fn kova_canvas_decode_bitmap(buffer: *u8, length: usize) -> usize
-extern "c" fn kova_canvas_bitmap_destroy(bitmap: usize) -> void
-extern "c" fn kova_canvas_draw_bitmap(handle: usize, bitmap: usize, x: u64, y: u64, w: u64, h: u64) -> i32
-extern "c" fn kova_canvas_measure_text(handle: usize, text: *u8, length: usize, font: *u8, font_length: usize,
-                                      size: u64, tabular: u32, out: *mut u8) -> i32
-extern "c" fn kova_canvas_hit_test(handle: usize, x: f32, y: f32, stroke: u32, even_odd: u32) -> i32
-extern "c" fn kova_canvas_export(handle: usize, webp: u32) -> usize
-extern "c" fn kova_canvas_request_id(ticket: usize) -> u64
-extern "c" fn kova_canvas_request_destroy(ticket: usize) -> void
-extern "c" fn kova_canvas_poll(ticket: usize, id: u64) -> i64
-extern "c" fn kova_canvas_copy(ticket: usize, id: u64, out: *mut u8, length: usize) -> i32
-extern "c" fn kova_canvas_probe(handle: usize, expected_rgba: u32) -> i32

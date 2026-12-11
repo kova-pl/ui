@@ -17,7 +17,6 @@ target_link_libraries(kova_ui_host_gtk4 PUBLIC kova_ui kova_ui_host_core)
 if(KOVA_UI_ENABLE_GTK4)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(KOVA_GTK4 REQUIRED IMPORTED_TARGET gtk4 pangocairo>=1.50 gio-2.0)
-    target_sources(kova_ui PRIVATE "${PROJECT_SOURCE_DIR}/src/ui/prepared_text_pango.cpp")
     target_compile_definitions(kova_ui PRIVATE KOVA_HAVE_GTK4=1)
     target_link_libraries(kova_ui PRIVATE PkgConfig::KOVA_GTK4)
     target_link_libraries(kova_ui_host_gtk4 PUBLIC PkgConfig::KOVA_GTK4)
@@ -28,7 +27,6 @@ add_library(kova_ui_host_win32 STATIC "${PROJECT_SOURCE_DIR}/src/ui_host/win32/w
 add_library(kova::ui_host_win32 ALIAS kova_ui_host_win32)
 target_link_libraries(kova_ui_host_win32 PUBLIC kova_ui kova_ui_host_core)
 if(WIN32)
-    target_sources(kova_ui PRIVATE "${PROJECT_SOURCE_DIR}/src/ui/prepared_text_dwrite.cpp")
     target_link_libraries(kova_ui PRIVATE dwrite)
     target_sources(kova_ui_host_win32 PRIVATE "${PROJECT_SOURCE_DIR}/src/ui_host/win32/win32_accessibility.cpp")
     target_link_libraries(kova_ui_host_win32 PRIVATE
@@ -36,8 +34,6 @@ if(WIN32)
 endif()
 
 if(APPLE)
-    target_sources(kova_ui PRIVATE "${PROJECT_SOURCE_DIR}/src/ui/prepared_text_coretext.mm")
-    set_source_files_properties("${PROJECT_SOURCE_DIR}/src/ui/prepared_text_coretext.mm" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(kova_ui PRIVATE "-framework Foundation" "-framework CoreText")
 
     add_library(kova_ui_host_macos STATIC
