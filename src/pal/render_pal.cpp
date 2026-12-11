@@ -13,11 +13,17 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <d2d1_1.h>
-#include <dwrite.h>
+#include <dwrite_1.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#ifdef DrawText
+#undef DrawText
+#endif
 #else
 #include <cairo.h>
 #include <hb.h>
@@ -79,14 +85,44 @@ void fill_rounded_rect_on_buffer(uint8_t* base, uint32_t width, uint32_t height,
 kova_ui_rect_c_t rect, float radius, kova_ui_rgba_c_t color) { if (rect.w <= 0.0f || rect.h <= 0.0f || color.a == 0) return;
 if (radius <= 0.05f) { fill_rect_span_fast(base, width, height, stride, static_cast<int>(std::floor(rect.x + 0.001f)),
 static_cast<int>(std::floor(rect.y + 0.001f)), static_cast<int>(std::ceil(rect.x + rect.w - 0.001f)),
-static_cast<int>(std::ceil(rect.y + rect.h - 0.001f)), color); return; } const int x0 = std::max(0, static_cast<int>(std::floor(rect.x)));
+static_cast<int>(std::ceil(rect.y + rect.h - 0.001f)), color); return; }
+const float rad = std::clamp(radius, 0.0f, std::min(rect.w, rect.h) * 0.5f);
+const int x0 = std::max(0, static_cast<int>(std::floor(rect.x)));
 const int y0 = std::max(0, static_cast<int>(std::floor(rect.y)));
 const int x1 = std::min(static_cast<int>(width), static_cast<int>(std::ceil(rect.x + rect.w)));
-const int y1 = std::min(static_cast<int>(height), static_cast<int>(std::ceil(rect.y + rect.h))); for (int y = y0; y < y1; ++y) {
-uint8_t* row = base + static_cast<size_t>(y) * stride; for (int x = x0; x < x1; ++x) {
-const float sdf = rounded_rect_sdf(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, rect, radius);
-const float cov = std::clamp(0.5f - sdf, 0.0f, 1.0f); if (cov > 0.0f) { blend_pixel_fast(row + static_cast<size_t>(x) * 4u, color,
-static_cast<uint32_t>(cov * 255.0f + 0.5f)); } } } }
+const int y1 = std::min(static_cast<int>(height), static_cast<int>(std::ceil(rect.y + rect.h)));
+const int inner_y0 = std::clamp(static_cast<int>(std::ceil(rect.y + rad + 0.5f)), y0, y1);
+const int inner_y1 = std::clamp(static_cast<int>(std::floor(rect.y + rect.h - rad - 0.5f)), inner_y0, y1);
+const int inner_x0 = std::clamp(static_cast<int>(std::ceil(rect.x + 0.5f)), x0, x1);
+const int inner_x1 = std::clamp(static_cast<int>(std::floor(rect.x + rect.w - 0.5f)), inner_x0, x1);
+auto draw_sdf_rows = [&](int ry0, int ry1) {
+    for (int y = ry0; y < ry1; ++y) {
+        uint8_t* row = base + static_cast<size_t>(y) * stride;
+        for (int x = x0; x < x1; ++x) {
+            const float sdf = rounded_rect_sdf(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, rect, rad);
+            const float cov = std::clamp(0.5f - sdf, 0.0f, 1.0f);
+            if (cov > 0.0f) {
+                blend_pixel_fast(row + static_cast<size_t>(x) * 4u, color, static_cast<uint32_t>(cov * 255.0f + 0.5f));
+            }
+        }
+    }
+};
+draw_sdf_rows(y0, inner_y0);
+if (inner_y1 > inner_y0) {
+    if (inner_x1 > inner_x0) fill_rect_span_fast(base, width, height, stride, inner_x0, inner_y0, inner_x1, inner_y1, color);
+    for (int y = inner_y0; y < inner_y1; ++y) {
+        uint8_t* row = base + static_cast<size_t>(y) * stride;
+        for (int x = x0; x < inner_x0; ++x) {
+            const float cov = std::clamp(0.5f - rounded_rect_sdf(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, rect, rad), 0.0f, 1.0f);
+            if (cov > 0.0f) blend_pixel_fast(row + static_cast<size_t>(x) * 4u, color, static_cast<uint32_t>(cov * 255.0f + 0.5f));
+        }
+        for (int x = inner_x1; x < x1; ++x) {
+            const float cov = std::clamp(0.5f - rounded_rect_sdf(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, rect, rad), 0.0f, 1.0f);
+            if (cov > 0.0f) blend_pixel_fast(row + static_cast<size_t>(x) * 4u, color, static_cast<uint32_t>(cov * 255.0f + 0.5f));
+        }
+    }
+}
+draw_sdf_rows(inner_y1, y1); }
 void blit_rgba_on_buffer(uint8_t* base, uint32_t width, uint32_t height, uint32_t stride,
 kova_ui_rect_c_t dst_rect, const uint8_t* rgba_pixels, uint32_t img_w, uint32_t img_h) {
 if (!rgba_pixels || img_w == 0 || img_h == 0 || dst_rect.w <= 0.0f || dst_rect.h <= 0.0f) return;
@@ -116,6 +152,7 @@ std::unordered_map<uint64_t, MonoCachedGlyph> cp_cache; std::unordered_map<uint6
 std::vector<uint8_t> alpha_slab;
 #if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
 Microsoft::WRL::ComPtr<IDWriteFactory> dw_factory; Microsoft::WRL::ComPtr<IDWriteFontFace> faces[4];
+Microsoft::WRL::ComPtr<IDWriteTextFormat> dw_formats[4]; std::wstring dw_family;
 #else
 PangoFontMap* font_map = nullptr; PangoContext* pango_ctx = nullptr; PangoFontDescription* descs[4]{nullptr, nullptr, nullptr, nullptr};
 #endif
@@ -123,25 +160,108 @@ PangoFontMap* font_map = nullptr; PangoContext* pango_ctx = nullptr; PangoFontDe
 MonoCachedGlyph entry{}; entry.valid = true; if (len == 0 || (len == 1 && (utf8[0] == ' ' || utf8[0] == '\0'))) { entry.empty = true;
 return entry; } const float eff_px = font->font_px * font->dpi_scale;
 #if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
-IDWriteFontFace* face = font->faces[style_idx & 3u].Get(); if (!face) { entry.empty = true; return entry; }
-uint32_t cp = static_cast<unsigned char>(utf8[0]); if (len == 2) cp = ((utf8[0] & 0x1fu) << 6) | (utf8[1] & 0x3fu);
-else if (len == 3) cp = ((utf8[0] & 0x0fu) << 12) | ((utf8[1] & 0x3fu) << 6) | (utf8[2] & 0x3fu);
-else if (len >= 4) cp = ((utf8[0] & 0x07u) << 18) | ((utf8[1] & 0x3fu) << 12) | ((utf8[2] & 0x3fu) << 6) | (utf8[3] & 0x3fu);
-UINT16 gid = 0; if (FAILED(face->GetGlyphIndices(&cp, 1, &gid)) || gid == 0) { entry.empty = true; return entry; } entry.glyph_id = gid;
-FLOAT advance = font->cell_w_px; DWRITE_GLYPH_OFFSET goff{0.0f, 0.0f}; DWRITE_GLYPH_RUN run{}; run.fontFace = face; run.fontEmSize = eff_px;
-run.glyphCount = 1; run.glyphIndices = &gid; run.glyphAdvances = &advance; run.glyphOffsets = &goff;
-Microsoft::WRL::ComPtr<IDWriteGlyphRunAnalysis> analysis; if (FAILED(font->dw_factory->CreateGlyphRunAnalysis(
-&run, 1.0f, nullptr, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0.0f, 0.0f, &analysis))) { entry.empty = true;
-return entry; } RECT bounds{}; if (FAILED(analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds)) ||
-bounds.right <= bounds.left || bounds.bottom <= bounds.top) { entry.empty = true; return entry; }
-const uint16_t gw = static_cast<uint16_t>(bounds.right - bounds.left);
-const uint16_t gh = static_cast<uint16_t>(bounds.bottom - bounds.top); std::vector<uint8_t> ct(static_cast<size_t>(gw) * gh * 3u, 0);
-if (FAILED(analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, ct.data(), static_cast<UINT32>(ct.size())))) {
-entry.empty = true; return entry; } entry.slab_offset = static_cast<uint32_t>(font->alpha_slab.size()); entry.w = gw; entry.h = gh;
-entry.bearing_x = static_cast<int16_t>(bounds.left); entry.bearing_y = static_cast<int16_t>(bounds.top);
-font->alpha_slab.resize(entry.slab_offset + static_cast<size_t>(gw) * gh); uint8_t* dst = font->alpha_slab.data() + entry.slab_offset;
-for (size_t i = 0, n = static_cast<size_t>(gw) * gh; i < n; ++i) {
-dst[i] = static_cast<uint8_t>((static_cast<uint32_t>(ct[i * 3]) + ct[i * 3 + 1] + ct[i * 3 + 2]) / 3u); } return entry;
+auto rasterize_run_to_slab = [&](const DWRITE_GLYPH_RUN& run, uint16_t primary_gid) -> MonoCachedGlyph {
+    MonoCachedGlyph out{}; out.valid = true; out.glyph_id = primary_gid;
+    Microsoft::WRL::ComPtr<IDWriteGlyphRunAnalysis> analysis;
+    if (FAILED(font->dw_factory->CreateGlyphRunAnalysis(
+            &run, 1.0f, nullptr, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0.0f, 0.0f, &analysis)) || !analysis) {
+        out.empty = true; return out;
+    }
+    RECT bounds{};
+    if (FAILED(analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds)) ||
+        bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
+        out.empty = true; return out;
+    }
+    const uint16_t gw = static_cast<uint16_t>(bounds.right - bounds.left);
+    const uint16_t gh = static_cast<uint16_t>(bounds.bottom - bounds.top);
+    std::vector<uint8_t> ct(static_cast<size_t>(gw) * gh * 3u, 0);
+    if (FAILED(analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, ct.data(), static_cast<UINT32>(ct.size())))) {
+        out.empty = true; return out;
+    }
+    out.slab_offset = static_cast<uint32_t>(font->alpha_slab.size());
+    out.w = gw; out.h = gh;
+    out.bearing_x = static_cast<int16_t>(bounds.left);
+    out.bearing_y = static_cast<int16_t>(bounds.top);
+    font->alpha_slab.resize(out.slab_offset + static_cast<size_t>(gw) * gh);
+    uint8_t* dst = font->alpha_slab.data() + out.slab_offset;
+    for (size_t i = 0, n = static_cast<size_t>(gw) * gh; i < n; ++i) {
+        dst[i] = static_cast<uint8_t>((static_cast<uint32_t>(ct[i * 3]) + ct[i * 3 + 1] + ct[i * 3 + 2]) / 3u);
+    }
+    return out;
+};
+const uint8_t s = style_idx & 3u;
+IDWriteFontFace* face = font->faces[s].Get();
+const uint8_t b0 = static_cast<uint8_t>(utf8[0]);
+const size_t expected_len = (b0 < 0x80u) ? 1u : ((b0 & 0xe0u) == 0xc0u ? 2u : ((b0 & 0xf0u) == 0xe0u ? 3u : 4u));
+if (face && len == expected_len) {
+    uint32_t cp = b0;
+    if (len == 2) cp = ((b0 & 0x1fu) << 6) | (static_cast<uint8_t>(utf8[1]) & 0x3fu);
+    else if (len == 3) cp = ((b0 & 0x0fu) << 12) | ((static_cast<uint8_t>(utf8[1]) & 0x3fu) << 6) | (static_cast<uint8_t>(utf8[2]) & 0x3fu);
+    else if (len == 4) cp = ((b0 & 0x07u) << 18) | ((static_cast<uint8_t>(utf8[1]) & 0x3fu) << 12) | ((static_cast<uint8_t>(utf8[2]) & 0x3fu) << 6) | (static_cast<uint8_t>(utf8[3]) & 0x3fu);
+    UINT16 gid = 0;
+    if (SUCCEEDED(face->GetGlyphIndices(&cp, 1, &gid)) && gid != 0) {
+        FLOAT advance = font->cell_w_px;
+        DWRITE_GLYPH_OFFSET goff{0.0f, 0.0f};
+        DWRITE_GLYPH_RUN run{};
+        run.fontFace = face; run.fontEmSize = eff_px; run.glyphCount = 1;
+        run.glyphIndices = &gid; run.glyphAdvances = &advance; run.glyphOffsets = &goff;
+        return rasterize_run_to_slab(run, gid);
+    }
+}
+if (font->dw_factory) {
+    if (!font->dw_formats[s]) {
+        const wchar_t* fam = font->dw_family.empty() ? L"Consolas" : font->dw_family.c_str();
+        const DWRITE_FONT_WEIGHT w = (s & 1u) ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_REGULAR;
+        const DWRITE_FONT_STYLE st = (s & 2u) ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
+        if (SUCCEEDED(font->dw_factory->CreateTextFormat(fam, nullptr, w, st, DWRITE_FONT_STRETCH_NORMAL, eff_px, L"", &font->dw_formats[s])) && font->dw_formats[s]) {
+            font->dw_formats[s]->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+    }
+    if (font->dw_formats[s]) {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, static_cast<int>(len), nullptr, 0);
+        if (wlen > 0) {
+            std::wstring wbuf(static_cast<size_t>(wlen), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, utf8, static_cast<int>(len), wbuf.data(), wlen);
+            Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+            if (SUCCEEDED(font->dw_factory->CreateTextLayout(wbuf.data(), static_cast<UINT32>(wlen), font->dw_formats[s].Get(),
+                    (std::numeric_limits<float>::max)(), (std::numeric_limits<float>::max)(), &layout)) && layout) {
+                struct FallbackMonoRenderer final : IDWriteTextRenderer {
+                    decltype(rasterize_run_to_slab)* fn = nullptr;
+                    MonoCachedGlyph result{};
+                    bool captured = false;
+                    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+                        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWritePixelSnapping) || riid == __uuidof(IDWriteTextRenderer)) {
+                            *ppv = this; return S_OK;
+                        }
+                        *ppv = nullptr; return E_NOINTERFACE;
+                    }
+                    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+                    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+                    HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void*, BOOL* d) noexcept override { *d = TRUE; return S_OK; }
+                    HRESULT STDMETHODCALLTYPE GetCurrentTransform(void*, DWRITE_MATRIX* m) noexcept override { *m = {1,0,0,1,0,0}; return S_OK; }
+                    HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void*, FLOAT* p) noexcept override { *p = 1.0f; return S_OK; }
+                    HRESULT STDMETHODCALLTYPE DrawUnderline(void*, FLOAT, FLOAT, const DWRITE_UNDERLINE*, IUnknown*) noexcept override { return S_OK; }
+                    HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT, FLOAT, const DWRITE_STRIKETHROUGH*, IUnknown*) noexcept override { return S_OK; }
+                    HRESULT STDMETHODCALLTYPE DrawInlineObject(void*, FLOAT, FLOAT, IDWriteInlineObject*, BOOL, BOOL, IUnknown*) noexcept override { return S_OK; }
+                    HRESULT STDMETHODCALLTYPE DrawGlyphRun(void*, FLOAT, FLOAT, DWRITE_MEASURING_MODE, const DWRITE_GLYPH_RUN* run,
+                                                           const DWRITE_GLYPH_RUN_DESCRIPTION*, IUnknown*) noexcept override {
+                        if (!captured && run && run->fontFace && run->glyphCount > 0) {
+                            captured = true;
+                            result = (*fn)(*run, run->glyphIndices[0]);
+                        }
+                        return S_OK;
+                    }
+                };
+                FallbackMonoRenderer renderer{};
+                renderer.fn = &rasterize_run_to_slab;
+                (void)layout->Draw(nullptr, &renderer, 0.0f, 0.0f);
+                if (renderer.captured) return renderer.result;
+            }
+        }
+    }
+}
+entry.empty = true;
+return entry;
 #else
 (void)eff_px; PangoAttrList* attrs = pango_attr_list_new();
 pango_attr_list_insert(attrs, pango_attr_font_desc_new(font->descs[style_idx & 3u]));
@@ -196,7 +316,11 @@ struct kova_glyph_atlas { uint32_t width = 0, height = 0; uint32_t cursor_x = 1,
 uint64_t cache_hits = 0, cache_misses = 0, missing_glyph_count = 0, upload_epoch = 0; std::vector<uint8_t> alpha;
 std::unordered_map<AtlasGlyphKey, PackedGlyphVal, AtlasGlyphKeyHash> map;
 std::unordered_map<RunCacheKey, std::vector<kova_shaped_glyph_c_t>, RunCacheKeyHash> run_cache;
-#if !(defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D))
+#if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
+Microsoft::WRL::ComPtr<IDWriteFactory> dw_factory;
+std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<IDWriteTextFormat>> dw_format_cache;
+std::wstring dw_default_mono;
+#else
 PangoFontMap* font_map = nullptr; PangoContext* pango_ctx = nullptr;
 #endif
 }; struct kova_text_layout_engine { kova::ui::ShapedParagraphCache paragraph_cache{256, kova::ui::TextBackend::Native};
@@ -212,8 +336,10 @@ reinterpret_cast<IUnknown**>(font->dw_factory.GetAddressOf())))) { Microsoft::WR
 font->dw_factory->GetSystemFontCollection(&sys_fonts, FALSE); UINT32 fam_idx = 0; BOOL exists = FALSE; if (sys_fonts) {
 int wlen = MultiByteToWideChar(CP_UTF8, 0, font->family.c_str(), -1, nullptr, 0); std::wstring wfam(wlen > 0 ? wlen - 1 : 0, L'\0');
 if (wlen > 1) MultiByteToWideChar(CP_UTF8, 0, font->family.c_str(), -1, wfam.data(), wlen);
-sys_fonts->FindFamilyName(wfam.c_str(), &fam_idx, &exists); if (!exists) sys_fonts->FindFamilyName(L"Cascadia Mono", &fam_idx, &exists);
-if (!exists) sys_fonts->FindFamilyName(L"Consolas", &fam_idx, &exists); if (exists) { Microsoft::WRL::ComPtr<IDWriteFontFamily> fam;
+sys_fonts->FindFamilyName(wfam.c_str(), &fam_idx, &exists);
+if (exists) { font->dw_family = wfam; }
+else { sys_fonts->FindFamilyName(L"Cascadia Mono", &fam_idx, &exists); if (exists) font->dw_family = L"Cascadia Mono"; }
+if (!exists) { sys_fonts->FindFamilyName(L"Consolas", &fam_idx, &exists); if (exists) font->dw_family = L"Consolas"; } if (exists) { Microsoft::WRL::ComPtr<IDWriteFontFamily> fam;
 sys_fonts->GetFontFamily(fam_idx, &fam); if (fam) { const DWRITE_FONT_WEIGHT weights[4] = {
 DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_BOLD};
 const DWRITE_FONT_STYLE styles[4] = { DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -400,7 +526,22 @@ uint32_t kova_gpu_recover_device(kova_gpu_device_t* dev) { if (!dev) return 0; d
 dev->lost_reason.clear(); return dev->device_epoch; } kova_glyph_atlas_t* kova_glyph_atlas_create(uint32_t width, uint32_t height) {
 if (width < 64 || height < 64 || width > 4096 || height > 4096) return nullptr; auto* atlas = new kova_glyph_atlas(); atlas->width = width;
 atlas->height = height; atlas->alpha.assign(static_cast<size_t>(width) * height, 0);
-#if !(defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D))
+#if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
+if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+    reinterpret_cast<IUnknown**>(atlas->dw_factory.GetAddressOf()))) && atlas->dw_factory) {
+    Microsoft::WRL::ComPtr<IDWriteFontCollection> sys_fonts;
+    if (SUCCEEDED(atlas->dw_factory->GetSystemFontCollection(&sys_fonts, FALSE)) && sys_fonts) {
+        UINT32 idx = 0; BOOL exists = FALSE;
+        if (SUCCEEDED(sys_fonts->FindFamilyName(L"Cascadia Mono", &idx, &exists)) && exists) {
+            atlas->dw_default_mono = L"Cascadia Mono";
+        } else {
+            atlas->dw_default_mono = L"Consolas";
+        }
+    } else {
+        atlas->dw_default_mono = L"Consolas";
+    }
+}
+#else
 atlas->font_map = pango_cairo_font_map_new(); atlas->pango_ctx = pango_font_map_create_context(atlas->font_map);
 #endif
 return atlas; } void kova_glyph_atlas_destroy(kova_glyph_atlas_t* atlas) { if (!atlas) return;
@@ -419,20 +560,228 @@ if (cg.atlas_w > 0 || cg.atlas_h > 0) atlas->cache_hits += 1; } if (out_glyphs) 
 std::memcpy(out_glyphs, cached.data(), ncopy * sizeof(kova_shaped_glyph_c_t)); } return cached.size(); }
 std::vector<kova_shaped_glyph_c_t> built;
 #if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
-kova_pal_mono_font_t* tmp_font = kova_pal_mono_font_create(std::string(fam_sv).c_str(), font_size_px, dpi_scale); if (tmp_font) {
-size_t pos = 0; while (pos < utf8_len) { uint8_t c = static_cast<uint8_t>(utf8_text[pos]);
-size_t clen = (c < 0x80) ? 1 : (c < 0xe0 ? 2 : (c < 0xf0 ? 3 : 4)); clen = std::min(clen, utf8_len - pos);
-MonoCachedGlyph mg = rasterize_mono_utf8(tmp_font, 0, utf8_text + pos, clen); kova_shaped_glyph_c_t g{}; g.glyph_id = mg.glyph_id;
-g.cluster_byte = static_cast<uint32_t>(pos); g.x_advance = tmp_font->cell_w_px / dpi_scale;
-g.is_missing_glyph = (mg.glyph_id == 0 && utf8_text[pos] != ' '); if (g.is_missing_glyph) atlas->missing_glyph_count += 1;
-if (!mg.empty && mg.w > 0 && mg.h > 0 && atlas->cursor_y + mg.h + 1 <= atlas->height) { if (atlas->cursor_x + mg.w + 1 > atlas->width) {
-atlas->cursor_y += atlas->shelf_h; atlas->cursor_x = 1; atlas->shelf_h = 0; } for (uint16_t ry = 0; ry < mg.h; ++ry) {
-std::memcpy(atlas->alpha.data() + static_cast<size_t>(atlas->cursor_y + ry) * atlas->width + atlas->cursor_x,
-tmp_font->alpha_slab.data() + mg.slab_offset + static_cast<size_t>(ry) * mg.w, mg.w); }
-g.atlas_x = atlas->cursor_x; g.atlas_y = atlas->cursor_y; g.atlas_w = mg.w; g.atlas_h = mg.h;
-g.bearing_x = mg.bearing_x; g.bearing_y = mg.bearing_y; atlas->cursor_x += mg.w + 1;
-atlas->shelf_h = std::max<uint32_t>(atlas->shelf_h, mg.h + 1u); atlas->cache_misses += 1; atlas->upload_epoch += 1; } built.push_back(g);
-pos += clen; } kova_pal_mono_font_destroy(tmp_font); }
+if (atlas->dw_factory) {
+    const float effective_px = font_size_px * dpi_scale;
+    const uint64_t fmt_key = (static_cast<uint64_t>(font_hash) << 32u) | quantize_q6(effective_px);
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> fmt;
+    if (auto fit = atlas->dw_format_cache.find(fmt_key); fit != atlas->dw_format_cache.end()) {
+        fmt = fit->second;
+    } else {
+        std::wstring wfam;
+        if (fam_sv == "sans-serif" || fam_sv == "system-ui" || fam_sv == "ui-sans-serif") {
+            wfam = L"Segoe UI";
+        } else if (fam_sv == "serif" || fam_sv == "ui-serif") {
+            wfam = L"Georgia";
+        } else if (fam_sv == "monospace" || fam_sv == "ui-monospace") {
+            wfam = atlas->dw_default_mono.empty() ? L"Consolas" : atlas->dw_default_mono;
+        } else {
+            int wflen = MultiByteToWideChar(CP_UTF8, 0, fam_sv.data(), static_cast<int>(fam_sv.size()), nullptr, 0);
+            if (wflen > 0) {
+                wfam.resize(static_cast<size_t>(wflen));
+                MultiByteToWideChar(CP_UTF8, 0, fam_sv.data(), static_cast<int>(fam_sv.size()), wfam.data(), wflen);
+            } else {
+                wfam = L"Segoe UI";
+            }
+        }
+        if (SUCCEEDED(atlas->dw_factory->CreateTextFormat(
+                wfam.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, effective_px, L"", &fmt)) && fmt) {
+            fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            atlas->dw_format_cache.emplace(fmt_key, fmt);
+        }
+    }
+    if (fmt) {
+        std::wstring wtext;
+        std::vector<uint32_t> u16_to_u8;
+        wtext.reserve(utf8_len);
+        u16_to_u8.reserve(utf8_len + 1);
+        for (size_t pos = 0; pos < utf8_len; ) {
+            const uint8_t c0 = static_cast<uint8_t>(utf8_text[pos]);
+            uint32_t cp = 0xfffdu;
+            size_t adv = 1;
+            if (c0 < 0x80u) {
+                cp = c0;
+            } else if ((c0 & 0xe0u) == 0xc0u && pos + 1 < utf8_len) {
+                cp = ((c0 & 0x1fu) << 6) | (static_cast<uint8_t>(utf8_text[pos + 1]) & 0x3fu);
+                adv = 2;
+            } else if ((c0 & 0xf0u) == 0xe0u && pos + 2 < utf8_len) {
+                cp = ((c0 & 0x0fu) << 12) | ((static_cast<uint8_t>(utf8_text[pos + 1]) & 0x3fu) << 6) |
+                     (static_cast<uint8_t>(utf8_text[pos + 2]) & 0x3fu);
+                adv = 3;
+            } else if ((c0 & 0xf8u) == 0xf0u && pos + 3 < utf8_len) {
+                cp = ((c0 & 0x07u) << 18) | ((static_cast<uint8_t>(utf8_text[pos + 1]) & 0x3fu) << 12) |
+                     ((static_cast<uint8_t>(utf8_text[pos + 2]) & 0x3fu) << 6) |
+                     (static_cast<uint8_t>(utf8_text[pos + 3]) & 0x3fu);
+                adv = 4;
+            }
+            if (cp <= 0xffffu) {
+                wtext.push_back(static_cast<wchar_t>(cp));
+                u16_to_u8.push_back(static_cast<uint32_t>(pos));
+            } else if (cp <= 0x10ffffu) {
+                const uint32_t v = cp - 0x10000u;
+                wtext.push_back(static_cast<wchar_t>(0xd800u | (v >> 10)));
+                u16_to_u8.push_back(static_cast<uint32_t>(pos));
+                wtext.push_back(static_cast<wchar_t>(0xdc00u | (v & 0x3ffu)));
+                u16_to_u8.push_back(static_cast<uint32_t>(pos));
+            }
+            pos += adv;
+        }
+        u16_to_u8.push_back(static_cast<uint32_t>(utf8_len));
+
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        if (!wtext.empty() && SUCCEEDED(atlas->dw_factory->CreateTextLayout(
+                wtext.data(), static_cast<UINT32>(wtext.size()), fmt.Get(),
+                (std::numeric_limits<float>::max)(), (std::numeric_limits<float>::max)(), &layout)) && layout) {
+            struct AtlasGlyphRunCollector final : IDWriteTextRenderer {
+                kova_glyph_atlas_t* atlas = nullptr;
+                uint32_t font_hash = 0;
+                uint32_t size_q6 = 0;
+                uint32_t scale_q6 = 0;
+                float dpi_scale = 1.0f;
+                const std::vector<uint32_t>* u16_to_u8 = nullptr;
+                const std::wstring* wtext = nullptr;
+                std::vector<kova_shaped_glyph_c_t>* out = nullptr;
+
+                HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+                    if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWritePixelSnapping) ||
+                        riid == __uuidof(IDWriteTextRenderer)) {
+                        *ppv = this;
+                        return S_OK;
+                    }
+                    *ppv = nullptr;
+                    return E_NOINTERFACE;
+                }
+                ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+                ULONG STDMETHODCALLTYPE Release() override { return 1; }
+                HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void*, BOOL* isDisabled) noexcept override {
+                    *isDisabled = TRUE;
+                    return S_OK;
+                }
+                HRESULT STDMETHODCALLTYPE GetCurrentTransform(void*, DWRITE_MATRIX* m) noexcept override {
+                    *m = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+                    return S_OK;
+                }
+                HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void*, FLOAT* ppd) noexcept override {
+                    *ppd = 1.0f;
+                    return S_OK;
+                }
+                HRESULT STDMETHODCALLTYPE DrawUnderline(void*, FLOAT, FLOAT, const DWRITE_UNDERLINE*, IUnknown*) noexcept override { return S_OK; }
+                HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT, FLOAT, const DWRITE_STRIKETHROUGH*, IUnknown*) noexcept override { return S_OK; }
+                HRESULT STDMETHODCALLTYPE DrawInlineObject(void*, FLOAT, FLOAT, IDWriteInlineObject*, BOOL, BOOL, IUnknown*) noexcept override { return S_OK; }
+                HRESULT STDMETHODCALLTYPE DrawGlyphRun(
+                    void*, FLOAT, FLOAT, DWRITE_MEASURING_MODE, const DWRITE_GLYPH_RUN* run,
+                    const DWRITE_GLYPH_RUN_DESCRIPTION* desc, IUnknown*) noexcept override {
+                    if (!run || !run->fontFace || run->glyphCount == 0) return S_OK;
+                    const uint32_t face_salt = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(run->fontFace) >> 4u);
+                    const uint32_t run_pos = desc ? desc->textPosition : 0u;
+                    const uint32_t run_len = desc ? desc->stringLength : 0u;
+                    const UINT16* cmap = desc ? desc->clusterMap : nullptr;
+                    for (UINT32 gi = 0; gi < run->glyphCount; ++gi) {
+                        uint32_t u16_idx = run_pos;
+                        if (cmap && run_len > 0) {
+                            for (uint32_t ci = 0; ci < run_len; ++ci) {
+                                if (cmap[ci] == gi) { u16_idx = run_pos + ci; break; }
+                            }
+                        }
+                        const uint32_t cluster_byte = (u16_idx < u16_to_u8->size()) ? (*u16_to_u8)[u16_idx] : 0u;
+                        const wchar_t src_ch = (u16_idx < wtext->size()) ? (*wtext)[u16_idx] : L' ';
+                        const bool is_space = (src_ch == L' ' || src_ch == L'\t' || src_ch == L'\n' || src_ch == L'\r');
+                        const uint16_t gid = run->glyphIndices[gi];
+                        const bool is_missing = (gid == 0 && !is_space);
+                        if (is_missing) atlas->missing_glyph_count += 1;
+
+                        PackedGlyphVal packed{};
+                        if (!is_space) {
+                            const AtlasGlyphKey key{font_hash ^ face_salt, gid, size_q6, scale_q6};
+                            if (const auto found = atlas->map.find(key); found != atlas->map.end()) {
+                                atlas->cache_hits += 1;
+                                packed = found->second;
+                            } else {
+                                FLOAT adv = run->glyphAdvances ? run->glyphAdvances[gi] : 0.0f;
+                                DWRITE_GLYPH_OFFSET goff{0.0f, 0.0f};
+                                DWRITE_GLYPH_RUN single{};
+                                single.fontFace = run->fontFace;
+                                single.fontEmSize = run->fontEmSize;
+                                single.glyphCount = 1;
+                                single.glyphIndices = &gid;
+                                single.glyphAdvances = &adv;
+                                single.glyphOffsets = &goff;
+                                single.isSideways = run->isSideways;
+                                single.bidiLevel = run->bidiLevel;
+                                Microsoft::WRL::ComPtr<IDWriteGlyphRunAnalysis> analysis;
+                                RECT bounds{};
+                                if (SUCCEEDED(atlas->dw_factory->CreateGlyphRunAnalysis(
+                                        &single, 1.0f, nullptr, DWRITE_RENDERING_MODE_NATURAL,
+                                        DWRITE_MEASURING_MODE_NATURAL, 0.0f, 0.0f, &analysis)) && analysis &&
+                                    SUCCEEDED(analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds)) &&
+                                    bounds.right > bounds.left && bounds.bottom > bounds.top) {
+                                    const uint32_t gw = static_cast<uint32_t>(bounds.right - bounds.left);
+                                    const uint32_t gh = static_cast<uint32_t>(bounds.bottom - bounds.top);
+                                    if (gw + 2 <= atlas->width && gh + 2 <= atlas->height) {
+                                        if (atlas->cursor_x + gw + 1 > atlas->width) {
+                                            atlas->cursor_y += atlas->shelf_h;
+                                            atlas->cursor_x = 1;
+                                            atlas->shelf_h = 0;
+                                        }
+                                        if (atlas->cursor_y + gh + 1 <= atlas->height) {
+                                            std::vector<uint8_t> ct(static_cast<size_t>(gw) * gh * 3u, 0);
+                                            if (SUCCEEDED(analysis->CreateAlphaTexture(
+                                                    DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, ct.data(),
+                                                    static_cast<UINT32>(ct.size())))) {
+                                                for (uint32_t ry = 0; ry < gh; ++ry) {
+                                                    uint8_t* dst = atlas->alpha.data() +
+                                                        static_cast<size_t>(atlas->cursor_y + ry) * atlas->width + atlas->cursor_x;
+                                                    const uint8_t* src = ct.data() + static_cast<size_t>(ry) * gw * 3u;
+                                                    for (uint32_t rx = 0; rx < gw; ++rx) {
+                                                        dst[rx] = static_cast<uint8_t>(
+                                                            (static_cast<uint32_t>(src[rx * 3]) + src[rx * 3 + 1] + src[rx * 3 + 2]) / 3u);
+                                                    }
+                                                }
+                                                packed = PackedGlyphVal{atlas->cursor_x, atlas->cursor_y, gw, gh,
+                                                                        static_cast<int32_t>(bounds.left),
+                                                                        static_cast<int32_t>(bounds.top)};
+                                                atlas->cursor_x += gw + 1;
+                                                atlas->shelf_h = std::max(atlas->shelf_h, gh + 1);
+                                                atlas->cache_misses += 1;
+                                                atlas->upload_epoch += 1;
+                                                atlas->map.emplace(key, packed);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        kova_shaped_glyph_c_t g{};
+                        g.glyph_id = gid;
+                        g.cluster_byte = cluster_byte;
+                        g.x_advance = (run->glyphAdvances ? run->glyphAdvances[gi] : 0.0f) / dpi_scale;
+                        g.x_offset = (run->glyphOffsets ? run->glyphOffsets[gi].advanceOffset : 0.0f) / dpi_scale;
+                        g.y_offset = (run->glyphOffsets ? -run->glyphOffsets[gi].ascenderOffset : 0.0f) / dpi_scale;
+                        g.atlas_x = packed.x;
+                        g.atlas_y = packed.y;
+                        g.atlas_w = packed.w;
+                        g.atlas_h = packed.h;
+                        g.bearing_x = packed.bearing_x;
+                        g.bearing_y = packed.bearing_y;
+                        g.is_missing_glyph = is_missing;
+                        out->push_back(g);
+                    }
+                    return S_OK;
+                }
+            };
+            AtlasGlyphRunCollector collector{};
+            collector.atlas = atlas;
+            collector.font_hash = font_hash;
+            collector.size_q6 = size_q6;
+            collector.scale_q6 = scale_q6;
+            collector.dpi_scale = dpi_scale;
+            collector.u16_to_u8 = &u16_to_u8;
+            collector.wtext = &wtext;
+            collector.out = &built;
+            (void)layout->Draw(nullptr, &collector, 0.0f, 0.0f);
+        }
+    }
+}
 #else
 const float effective_px = font_size_px * dpi_scale; PangoFontDescription* desc = pango_font_description_new();
 pango_font_description_set_family(desc, std::string(fam_sv).c_str());
@@ -514,7 +863,25 @@ if (!rec || rect.w <= 0.0f || rect.h <= 0.0f) return false;
 fill_rounded_rect_on_buffer(rec->rgba.data(), rec->width, rec->height, rec->width * 4u, rect, radius, color); return true; }
 bool kova_render_2d_stroke_border(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
 kova_ui_rect_c_t rect, float radius, float border_width, kova_ui_rgba_c_t color) { auto* rec = lookup_texture(dev, tex);
-if (!rec || rect.w <= 0.0f || rect.h <= 0.0f || border_width <= 0.0f) return false; const float half_bw = border_width * 0.5f;
+if (!rec || rect.w <= 0.0f || rect.h <= 0.0f || border_width <= 0.0f) return false;
+if (radius <= 0.05f) {
+    const int x0 = std::max(0, static_cast<int>(std::floor(rect.x + 0.001f)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(rect.y + 0.001f)));
+    const int x1 = std::min(static_cast<int>(rec->width), static_cast<int>(std::ceil(rect.x + rect.w - 0.001f)));
+    const int y1 = std::min(static_cast<int>(rec->height), static_cast<int>(std::ceil(rect.y + rect.h - 0.001f)));
+    const int bw = std::max(1, static_cast<int>(std::round(border_width)));
+    const int top_y1 = std::min(y1, y0 + bw);
+    const int bot_y0 = std::max(top_y1, y1 - bw);
+    const int left_x1 = std::min(x1, x0 + bw);
+    const int right_x0 = std::max(left_x1, x1 - bw);
+    const uint32_t stride = rec->width * 4u;
+    fill_rect_span_fast(rec->rgba.data(), rec->width, rec->height, stride, x0, y0, x1, top_y1, color);
+    fill_rect_span_fast(rec->rgba.data(), rec->width, rec->height, stride, x0, bot_y0, x1, y1, color);
+    fill_rect_span_fast(rec->rgba.data(), rec->width, rec->height, stride, x0, top_y1, left_x1, bot_y0, color);
+    fill_rect_span_fast(rec->rgba.data(), rec->width, rec->height, stride, right_x0, top_y1, x1, bot_y0, color);
+    return true;
+}
+const float half_bw = border_width * 0.5f;
 const int x0 = std::max(0, static_cast<int>(std::floor(rect.x - half_bw - 1.0f)));
 const int y0 = std::max(0, static_cast<int>(std::floor(rect.y - half_bw - 1.0f)));
 const int x1 = std::min(static_cast<int>(rec->width), static_cast<int>(std::ceil(rect.x + rect.w + half_bw + 1.0f)));
@@ -574,10 +941,52 @@ std::memset(out_report, 0, sizeof(*out_report));
 #if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
 Microsoft::WRL::ComPtr<IDWriteFactory> dw; if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
 reinterpret_cast<IUnknown**>(dw.GetAddressOf())))) return false; Microsoft::WRL::ComPtr<IDWriteFontCollection> coll;
-if (FAILED(dw->GetSystemFontCollection(&coll, FALSE)) || !coll) return false; out_report->total_families = coll->GetFontFamilyCount();
-out_report->monospace_families = std::max(1u, out_report->total_families / 16u);
-copy_cstr(out_report->primary_monospace, sizeof(out_report->primary_monospace), "Cascadia Mono");
-copy_cstr(out_report->primary_sans, sizeof(out_report->primary_sans), "Segoe UI"); return out_report->total_families > 0;
+if (FAILED(dw->GetSystemFontCollection(&coll, FALSE)) || !coll) return false;
+const UINT32 count = coll->GetFontFamilyCount();
+out_report->total_families = count;
+std::string first_mono, first_sans;
+bool has_cascadia = false, has_consolas = false, has_segoe = false;
+for (UINT32 i = 0; i < count; ++i) {
+    Microsoft::WRL::ComPtr<IDWriteFontFamily> fam;
+    if (FAILED(coll->GetFontFamily(i, &fam)) || !fam) continue;
+    Microsoft::WRL::ComPtr<IDWriteLocalizedStrings> names;
+    std::string fam_utf8;
+    if (SUCCEEDED(fam->GetFamilyNames(&names)) && names) {
+        UINT32 idx = 0; BOOL exists = FALSE;
+        if (FAILED(names->FindLocaleName(L"en-us", &idx, &exists)) || !exists) idx = 0;
+        UINT32 nlen = 0;
+        if (SUCCEEDED(names->GetStringLength(idx, &nlen)) && nlen > 0) {
+            std::wstring wname(nlen + 1, L'\0');
+            if (SUCCEEDED(names->GetString(idx, wname.data(), nlen + 1))) {
+                int u8len = WideCharToMultiByte(CP_UTF8, 0, wname.c_str(), static_cast<int>(nlen), nullptr, 0, nullptr, nullptr);
+                if (u8len > 0) {
+                    fam_utf8.resize(static_cast<size_t>(u8len));
+                    WideCharToMultiByte(CP_UTF8, 0, wname.c_str(), static_cast<int>(nlen), fam_utf8.data(), u8len, nullptr, nullptr);
+                }
+            }
+        }
+    }
+    bool is_mono = false;
+    Microsoft::WRL::ComPtr<IDWriteFont> font;
+    if (SUCCEEDED(fam->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &font)) && font) {
+        Microsoft::WRL::ComPtr<IDWriteFont1> font1;
+        if (SUCCEEDED(font.As(&font1)) && font1) is_mono = (font1->IsMonospacedFont() != FALSE);
+    }
+    if (is_mono) {
+        out_report->monospace_families += 1;
+        if (first_mono.empty() && !fam_utf8.empty()) first_mono = fam_utf8;
+        if (fam_utf8 == "Cascadia Mono") has_cascadia = true;
+        else if (fam_utf8 == "Consolas") has_consolas = true;
+    } else {
+        if (first_sans.empty() && !fam_utf8.empty()) first_sans = fam_utf8;
+        if (fam_utf8 == "Segoe UI") has_segoe = true;
+    }
+}
+copy_cstr(out_report->primary_monospace, sizeof(out_report->primary_monospace),
+          has_cascadia ? "Cascadia Mono" : (has_consolas ? "Consolas" : (!first_mono.empty() ? first_mono.c_str() : "monospace")));
+copy_cstr(out_report->primary_sans, sizeof(out_report->primary_sans),
+          has_segoe ? "Segoe UI" : (!first_sans.empty() ? first_sans.c_str() : "sans-serif"));
+return out_report->total_families > 0;
 #else
 PangoFontMap* fm = pango_cairo_font_map_get_default(); if (!fm) return false; PangoFontFamily** families = nullptr; int n_families = 0;
 pango_font_map_list_families(fm, &families, &n_families); if (n_families <= 0 || !families) { g_free(families); return false; }

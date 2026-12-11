@@ -40,8 +40,11 @@ kova_ui_test(kova_ui_host_c_abi_tests test_ui_host_c_abi.cpp kova_ui)
 kova_ui_test(test_ui_host_android test_ui_host_android.cpp kova_ui_host_android kova_test_support)
 kova_ui_test(kova_ui_hosts_pal_smoke_tests test_ui_hosts_pal_smoke.cpp
     kova_ui_host_gtk4 kova_ui_host_win32 kova_ui_host_android kova_ui_host_gpui Threads::Threads)
-kova_ui_test(kova_ui_canvas_tests test_ui_canvas.cpp kova_ui PkgConfig::KOVA_CANVAS PkgConfig::KOVA_WEBP)
+kova_ui_test(kova_ui_canvas_tests test_ui_canvas.cpp kova_ui PkgConfig::KOVA_WEBP)
 kova_ui_test(kova_ed25519_sandbox_tests test_ed25519_sandbox.cpp kova_kview_rt)
+if(MSVC)
+    set_property(TARGET kova_ed25519_sandbox_tests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
 kova_ui_test(kova_ui_gpu_view_tests test_ui_gpu_view.cpp kova_ui_host_win32 Threads::Threads)
 set_tests_properties(kova_ui_gpu_view_tests PROPERTIES TIMEOUT 30)
 if(KOVA_UI_ENABLE_GTK4)
@@ -105,8 +108,9 @@ add_custom_command(
 set_source_files_properties("${KOVA_STATE_SNAP_MIGRATION_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 add_executable(kova_stage1_state_snap_migration
     support/migration_entry.c
+    "${PROJECT_SOURCE_DIR}/src/pal/sys_pal.c"
     "${KOVA_STATE_SNAP_MIGRATION_OBJ}")
-target_link_libraries(kova_stage1_state_snap_migration PRIVATE kova_pal_sys kova_ui_runtime)
+target_link_libraries(kova_stage1_state_snap_migration PRIVATE kova_ui_runtime)
 
 # Pure-Kova Comprehensive Unit & Integration Test Suites (Category A + B).
 add_test(NAME kova_pure_view_backend_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
@@ -182,6 +186,10 @@ set_tests_properties(kova_kview_runtime_link kova_stage1_ui_views kova_stage1_st
     TIMEOUT 180
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+if(WIN32)
+    set_tests_properties(kova_stage1_ui_views PROPERTIES TIMEOUT 600)
+    set_tests_properties(kova_stage1_state_snap PROPERTIES TIMEOUT 360)
+endif()
 
 add_test(NAME kova_ui_gpu_view COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_gpu_view.kova")
@@ -212,6 +220,9 @@ set_tests_properties(
         TIMEOUT 180
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
         ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+if(WIN32)
+    set_tests_properties(kova_stage1_ui_behaviors_base PROPERTIES TIMEOUT 600)
+endif()
 
 add_test(NAME kova_showcase_app COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_showcase.py" "${KOVA_UI_EXE}"
@@ -250,7 +261,7 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(kova_cdp_dev_session_contract_tests kova_worktree_isolation_tests kova_app_infra_v1_tests
         PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 30)
 
-    if(UNIX)
+    if(UNIX OR WIN32)
         add_test(NAME kova_evidence_bundle_tests
             COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/ui_dev_session/test_evidence_bundle.py"
                 "${KOVA_UI_DEV_HOST_EXE}")

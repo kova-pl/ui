@@ -72,6 +72,9 @@ int run_process(const fs::path& program, const std::vector<std::string>& args,
     for (const auto& arg : args) command += " \"" + arg + "\"";
     command += " 2>&1";
 #ifdef _WIN32
+    // cmd.exe /c strips the first and last quote of a line that starts with one;
+    // wrap the whole command so the quoted program path survives.
+    command = "\"" + command + "\"";
     FILE* pipe = _popen(command.c_str(), "r");
 #else
     FILE* pipe = popen(command.c_str(), "r");

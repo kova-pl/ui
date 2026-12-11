@@ -316,7 +316,20 @@ throw std::invalid_argument("canvas mask stack too deep"); masks.push_back({s0, 
 grad_target = GradTarget::Mask; break; case CanvasOpcode::PopMask: if (masks.empty() || masks.back().save_depth != stack.size())
 throw std::invalid_argument("unbalanced canvas mask"); s0 = masks.back().saved0; s1 = masks.back().saved1; masks.pop_back(); break; default:
 return false; } } if (!masks.empty()) throw std::invalid_argument("unclosed canvas mask"); out_damage = std::move(local_damage);
-return true; } } } using namespace canvas_detail; AnimSlot AnimSlots::create(float value) {
+return true; } }
+size_t count_replay_path_segments(CanvasFrame frame, AnimSnapshot slots) {
+    const auto context = make_context(nullptr);
+    replay(context.get(), frame, slots);
+    const Path path(cairo_copy_path(context.get()), cairo_path_destroy);
+    check_status(path->status);
+    size_t segments = 0;
+    for (int i = 0; i < path->num_data; i += path->data[i].header.length) {
+        const auto type = path->data[i].header.type;
+        if (type != CAIRO_PATH_MOVE_TO && type != CAIRO_PATH_CLOSE_PATH) ++segments;
+    }
+    return segments;
+}
+} using namespace canvas_detail; AnimSlot AnimSlots::create(float value) {
 if (!std::isfinite(value)) throw std::invalid_argument("non-finite animation value"); const std::lock_guard lock(mutex_);
 if (values_.size() == std::numeric_limits<uint32_t>::max()) throw std::length_error("canvas animation slots exhausted");
 values_.push_back(value); return {static_cast<uint32_t>(values_.size())}; } void AnimSlots::set(AnimSlot slot, float value) {

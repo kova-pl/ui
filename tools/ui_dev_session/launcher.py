@@ -21,6 +21,7 @@ import pathlib
 import secrets
 import signal
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -52,6 +53,35 @@ _LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def get_process_start_time_ns(pid: int) -> int:
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if handle:
+                try:
+                    creation = wintypes.FILETIME()
+                    exit_t = wintypes.FILETIME()
+                    kernel_t = wintypes.FILETIME()
+                    user_t = wintypes.FILETIME()
+                    if kernel32.GetProcessTimes(
+                        handle,
+                        ctypes.byref(creation),
+                        ctypes.byref(exit_t),
+                        ctypes.byref(kernel_t),
+                        ctypes.byref(user_t),
+                    ):
+                        ticks = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
+                        unix_ns = (ticks - 116444736000000000) * 100
+                        return max(1, int(unix_ns))
+                finally:
+                    kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+        return _SELF_START_TIME_NS
     stat_path = pathlib.Path(f"/proc/{pid}/stat")
     if stat_path.exists():
         try:
@@ -84,6 +114,24 @@ def get_process_start_time_ns(pid: int) -> int:
 def is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            code = wintypes.DWORD(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -97,7 +145,7 @@ def atomic_write_json(path: pathlib.Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     try:
         os.write(fd, payload)
         os.fsync(fd)

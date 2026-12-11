@@ -9,8 +9,18 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 using namespace kova::ui;
@@ -113,6 +123,60 @@ void test_win32_host() {
     assert(std::abs(host.node(3)->composite.opacity - 0.25f) < 1e-3f);
     assert(host.accessibility_tree_json().find("Modal") != std::string::npos);
     assert(host.agent_snapshot().find("Submit") != std::string::npos);
+#ifdef _WIN32
+    // Verify real native Win32 HWND creation, WM_NCCREATE caption, D2D1+DirectWrite
+    // WM_PRINTCLIENT rendering (cached brush/format + pooled opacity layer), and teardown.
+    const auto require_win32 = [](bool ok, const char* msg) {
+        if (!ok) {
+            std::fprintf(stderr, "test_ui_hosts_pal_smoke win32 failed: %s\n", msg);
+            std::fflush(stderr);
+            std::exit(1);
+        }
+    };
+    Win32NativeHost native({.title = "Kova Win32 PAL Smoke", .width = 320, .height = 200});
+    native.apply(build_sample_batch(arena));
+    require_win32(native.create_window(), "create_window");
+    require_win32(native.window_created(), "window_created");
+    HWND hwnd = static_cast<HWND>(native.native_window_handle());
+    require_win32(hwnd != nullptr && IsWindow(hwnd), "valid HWND");
+    wchar_t caption[128]{};
+    const int caption_len = GetWindowTextW(hwnd, caption, 128);
+    require_win32(caption_len > 0 &&
+                      std::wstring_view(caption, static_cast<size_t>(caption_len)) == L"Kova Win32 PAL Smoke",
+                  "WM_NCCREATE window caption");
+
+    RECT client{};
+    require_win32(GetClientRect(hwnd, &client) && client.right > 0 && client.bottom > 0, "GetClientRect");
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
+    bmi.bmiHeader.biWidth = client.right;
+    bmi.bmiHeader.biHeight = -client.bottom;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HDC dc = CreateCompatibleDC(nullptr);
+    require_win32(dib != nullptr && bits != nullptr && dc != nullptr, "create DIB");
+    HGDIOBJ prev = SelectObject(dc, dib);
+    SendMessageW(hwnd, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(dc), PRF_CLIENT);
+    GdiFlush();
+    const auto* px = static_cast<const uint32_t*>(bits);
+    const uint32_t bg = px[0] & 0x00ffffffu;
+    size_t non_bg = 0;
+    for (int i = 0; i < client.right * client.bottom; ++i) {
+        if ((px[i] & 0x00ffffffu) != bg) ++non_bg;
+    }
+    require_win32(bg != 0x00ffffffu && non_bg > 50, "D2D1+DirectWrite rendered pixels");
+    SelectObject(dc, prev);
+    DeleteDC(dc);
+    DeleteObject(dib);
+
+    require_win32(native.show_window(4), "show_window(SW_SHOWNOACTIVATE)");
+    (void)native.pump_messages(false);
+    native.close_window();
+    require_win32(!native.window_created() && native.native_window_handle() == nullptr, "close_window");
+#endif
 }
 
 void test_android_host() {
