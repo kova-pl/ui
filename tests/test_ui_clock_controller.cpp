@@ -33,7 +33,7 @@ fn test_seekable_clock() {
         let _ = clock.schedule(5, || fired.push(clock.now_ms()))
     })
     let _ = clock.schedule(10, || {
-        assert_eq(clock.now_ms(), 110 as u64)
+        assert_eq(clock.now_ms(), builtin.lossy_to[u64](110))
         fired.push(2)
     })
 
@@ -42,18 +42,18 @@ fn test_seekable_clock() {
     assert_eq(fired.len(), 0)
     clock.advance(1)
     assert_eq(fired.len(), 3)
-    assert_eq(fired.index_get(0), 1 as u64)
-    assert_eq(fired.index_get(1), 2 as u64)
-    assert_eq(fired.index_get(2), 3 as u64)
-    assert_eq(clock.settle(10), 10 as u64)
-    assert_eq(clock.now_ms(), 120 as u64)
-    assert_eq(fired.index_get(3), 115 as u64)
+    assert_eq(fired.index_get(0), builtin.lossy_to[u64](1))
+    assert_eq(fired.index_get(1), builtin.lossy_to[u64](2))
+    assert_eq(fired.index_get(2), builtin.lossy_to[u64](3))
+    assert_eq(clock.settle(10), builtin.lossy_to[u64](10))
+    assert_eq(clock.now_ms(), builtin.lossy_to[u64](120))
+    assert_eq(fired.index_get(3), builtin.lossy_to[u64](115))
     assert(!clock.is_quiescent())
-    assert_eq(clock.settle(100), 5 as u64)
+    assert_eq(clock.settle(100), builtin.lossy_to[u64](5))
     assert_eq(fired.len(), 5)
-    assert_eq(fired.index_get(4), 125 as u64)
+    assert_eq(fired.index_get(4), builtin.lossy_to[u64](125))
     assert(clock.is_quiescent())
-    assert_eq(clock.settle(100), 0 as u64)
+    assert_eq(clock.settle(100), builtin.lossy_to[u64](0))
     assert_msg(start.elapsed_ns() < 5000000000, "virtual clock operations took at least 5 s")
 }
 
@@ -73,8 +73,8 @@ fn test_zero_delay_settle_is_bounded() {
     fired.push(0)
     schedule_zero_chain(clock, fired)
 
-    assert_eq(clock.settle(0), 0 as u64)
-    assert_eq(clock.now_ms(), 7 as u64)
+    assert_eq(clock.settle(0), builtin.lossy_to[u64](0))
+    assert_eq(clock.now_ms(), builtin.lossy_to[u64](7))
     assert(fired.index_get(0) > 0)
     assert(!clock.is_quiescent())
 }
@@ -89,11 +89,11 @@ fn test_settle_after_capped_advance() {
     }
 
     clock.advance(10)
-    assert_eq(clock.now_ms(), 110 as u64)
+    assert_eq(clock.now_ms(), builtin.lossy_to[u64](110))
     assert(!clock.is_quiescent())
 
-    assert_eq(clock.settle(0), 0 as u64)
-    assert_eq(clock.now_ms(), 110 as u64)
+    assert_eq(clock.settle(0), builtin.lossy_to[u64](0))
+    assert_eq(clock.now_ms(), builtin.lossy_to[u64](110))
     assert(clock.is_quiescent())
 }
 
@@ -114,16 +114,16 @@ fn test_film_and_lease() {
         samples.push(relative)
     })
     assert_eq(samples.len(), 4)
-    assert_eq(samples.index_get(0), 0 as u64)
-    assert_eq(samples.index_get(1), 4 as u64)
-    assert_eq(samples.index_get(2), 8 as u64)
-    assert_eq(samples.index_get(3), 10 as u64)
-    assert_eq(fired.index_get(0), 46 as u64)
+    assert_eq(samples.index_get(0), builtin.lossy_to[u64](0))
+    assert_eq(samples.index_get(1), builtin.lossy_to[u64](4))
+    assert_eq(samples.index_get(2), builtin.lossy_to[u64](8))
+    assert_eq(samples.index_get(3), builtin.lossy_to[u64](10))
+    assert_eq(fired.index_get(0), builtin.lossy_to[u64](46))
 
     clock.advance(300000)
     assert(!lease.is_expired())
     let _ = clock.schedule(300000, || {})
-    assert_eq(clock.settle(300000), 300000 as u64)
+    assert_eq(clock.settle(300000), builtin.lossy_to[u64](300000))
     assert(!lease.is_expired())
     clock.film(300000, 300000, |_: u64| {})
     assert(!lease.is_expired())
@@ -139,9 +139,9 @@ fn test_system_clock() {
     assert(fired.is_empty())
     clock.on_frame(1012)
     assert_eq(fired.len(), 1)
-    assert_eq(fired.index_get(0), 1012 as u64)
+    assert_eq(fired.index_get(0), builtin.lossy_to[u64](1012))
     clock.on_frame(1000)
-    assert_eq(clock.now_ms(), 1012 as u64)
+    assert_eq(clock.now_ms(), builtin.lossy_to[u64](1012))
 }
 
 @pure
@@ -184,22 +184,15 @@ fn apply_after_suspension(
     }
 
     tasks.spawn(move || {
-        with (UI_CHANGE_SOURCE: change.source) {
-            started.complete()
-            // The other task can signal resume only after this task yields
-            // the sole worker in wait().
-            resume.wait() catch { assert_msg(false, "resume failed") }
-            let scoped = ChangeMeta.from_current(change.reason, change.committed)
-            expect_source(scoped.source, change.source)
-            with (UI_CHANGE_SOURCE: ChangeSource.Programmatic) {
-                match controller.apply_change(value, change) {
-                    Ok(_) => assert(!unmount_before_resume),
-                    Err(message) => {
-                        assert(unmount_before_resume)
-                        assert_eq(message, "unmounted")
-                    },
-                }
-            }
+        started.complete()
+        // The other task can signal resume only after this task yields.
+        resume.wait() catch { assert_msg(false, "resume failed") }
+        match controller.apply_change(value, change) {
+            Ok(_) => assert(!unmount_before_resume),
+            Err(message) => {
+                assert(unmount_before_resume)
+                assert_eq(message, "unmounted")
+            },
         }
     }) catch { assert_msg(false, "could not spawn action") }
     tasks.spawn(move || {
@@ -310,7 +303,7 @@ bool validate_source_contracts(const std::filesystem::path& root) {
         "pub fn create(",
         "pub fn apply_change(",
         "pub fn unmount(",
-        "UI_CHANGE_SOURCE",
+        "pub fn programmatic(",
     }) && valid;
     valid = require_fragments(program, "clock/controller fixture", {
         "import x.ui.clock",
@@ -331,16 +324,11 @@ int main(int argc, char** argv) {
     using kova::ui_tool::ScratchDirectory;
     using kova::ui_tool::write_file;
 
-    if (argc < 2 || argc > 3) return 1;
+    if (argc != 3) return 1;
     const fs::path source_root = argv[1];
     if (!validate_source_contracts(source_root)) return 1;
 
-    const fs::path compiler = argc == 3 ? argv[2] : fs::path{};
-    if (compiler.empty() || compiler.string().ends_with("-NOTFOUND")) {
-        std::cout << "Kova source contract checks passed; set KOVA_UI_KOVA_BIN "
-                     "to run the clock/controller behavior checks.\n";
-        return 0;
-    }
+    const fs::path compiler = argv[2];
     if (!fs::is_regular_file(compiler)) {
         std::cerr << "The configured Kova compiler does not exist: " << compiler << '\n';
         return 1;
@@ -350,7 +338,7 @@ int main(int argc, char** argv) {
     const ScratchDirectory fixture;
     const fs::path modules = fixture.path() / "x" / "ui";
     fs::create_directories(modules);
-    for (const auto name : {"clock.kova", "controller.kova"}) {
+    for (const auto name : {"clock.kova", "controller.kova", "effects.kova"}) {
         fs::copy_file(sources / name, modules / name);
     }
 

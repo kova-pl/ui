@@ -25,13 +25,13 @@ def ui_env(env=None):
     return {**(os.environ if env is None else env), "KOVA_BIN": str(COMPILER)}
 
 
-def compile_source(*args, expected=0, env=None):
+def compile_source(*args, expected=0, env=None, cwd=None):
     if args[0] == "ui":
         command = [UI_TOOL, *args[1:]]
         env = ui_env(env)
     else:
         command = [COMPILER, *args]
-    result = subprocess.run(command, capture_output=True, text=True, env=env)
+    result = subprocess.run(command, capture_output=True, text=True, env=env, cwd=cwd)
     assert result.returncode == expected, (args, result.stdout, result.stderr)
     return result.stdout
 
@@ -152,16 +152,6 @@ fn probe(mut write: WriteCtx, signal: SignalHandle) {
 }
 """, "E0201", "unknown method `set_i64` on TrackCtx")
 
-    rejects("alias_write", """
-fn probe(mut write: WriteCtx, signal: SignalHandle) {
-    let _ = write.create_effect(|_: TrackCtx, _: i64| {
-        let mut alias = write
-        let _ = alias.set_i64(signal, 2)
-        return 0
-    }, |_: WriteCtx, _: i64, _: i64| {}, 0)
-}
-""", "E0712", "a closure capturing an `@view` cannot escape its local scope")
-
     rejects("copy_owner", """
 fn probe() {
     let graph = ReactiveGraph.create()
@@ -193,13 +183,16 @@ pub fn Text(props: TextProps) -> UiNode {
     return UiNode { text: "dependency label" }
 }
 """)
-    (dependency / "keel.mod").write_text('{name: "custom_ui", version: "0.1.0"}\n')
+    (dependency / "mod.kova").write_text(
+        'pub const mod_info = Mod { name: "custom_ui", version: "0.1.0" }\n'
+    )
     for alias in ("x", "vendor"):
         app = temp / f"override-{alias}"
         source = app / "src/main.kova"
         source.parent.mkdir(parents=True)
-        (app / "keel.mod").write_text(
-            f'{{name: "app", deps: {{{alias}: {{package: "custom_ui", path: "../dependency"}}}}}}\n'
+        (app / "mod.kova").write_text(
+            f'pub const mod_info = Mod {{ name: "app", deps: '
+            f'.{{ {alias}: .{{ package: "custom_ui", path: "../dependency" }} }} }}\n'
         )
         source.write_text(f"""import {alias}.ui
 
@@ -212,7 +205,7 @@ fn main() {{
     println(screen().text)
 }}
 """)
-        compile_source("fetch", app)
+        compile_source("fetch", app, cwd=app)
         assert compile_source("run", source) == "dependency label\n"
         analysis = app / "analysis.json"
         compile_source("check", source, f"--emit-analysis={analysis}", "--analysis-filter=x.ui.view")
@@ -223,7 +216,7 @@ fn main() {{
             "ui", "check", source, f"--emit-view-hir={output}", "--format=json", expected=1
         ))["diagnostics"]
         error, = diagnostics
-        assert error["code"] == "E_UI_VIEW_HIR" and error["line"] == 5
+        assert error["code"] == "E_UI_VIEW_HIR" and error["line"] == 5, error
         assert "overridden UI builder `Text`" in error["message"]
         assert not output.exists()
 
@@ -234,35 +227,35 @@ def check_flex_boundaries(temp):
 
 @x.ui.view
 fn centered_row() -> UiNode {
-    return Row(RowProps { style: Style { width: 160, height: 80, align: Align.Center }, children: [
+    return Row(RowProps { style: Style { width: 160, height: 80, align: Align.Center }, children: UiChildren.from_slice([
         Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
-        Container(ContainerProps { style: Style { flex: 1.0 }, children: [
+        Container(ContainerProps { style: Style { flex: 1.0 }, children: UiChildren.from_slice([
             Text(TextProps { text: Rx.const("nested") }),
-        ] }),
+        ]) }),
         Text(TextProps { text: Rx.const("fixed"), style: Style { flex: 1.0, height: 20 } }),
-    ] })
+    ]) })
 }
 
 @x.ui.view
 fn centered_column() -> UiNode {
-    return Column(ColumnProps { style: Style { width: 160, height: 80, align: Align.Center }, children: [
+    return Column(ColumnProps { style: Style { width: 160, height: 80, align: Align.Center }, children: UiChildren.from_slice([
         Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
         Text(TextProps { text: Rx.const("fixed"), style: Style { flex: 1.0, width: 20 } }),
-    ] })
+    ]) })
 }
 
 @x.ui.view
 fn stretched_row() -> UiNode {
-    return Row(RowProps { style: Style { width: 160, height: 80 }, children: [
+    return Row(RowProps { style: Style { width: 160, height: 80 }, children: UiChildren.from_slice([
         Text(TextProps { text: Rx.const("stretched"), style: Style { flex: 1.0 } }),
-    ] })
+    ]) })
 }
 
 @x.ui.view
 fn intrinsic_row() -> UiNode {
-    return Row(RowProps { style: Style { width: 160 }, children: [
+    return Row(RowProps { style: Style { width: 160 }, children: UiChildren.from_slice([
         Text(TextProps { text: Rx.const("auto"), style: Style { flex: 1.0 } }),
-    ] })
+    ]) })
 }
 """)
     units = emit_view(source, temp / "flex_boundaries.jsonl")
@@ -283,14 +276,14 @@ def check_color_tokens(temp):
 
 @x.ui.view
 fn colors() -> UiNode {
-    return Column(ColumnProps { children: [
+    return Column(ColumnProps { children: UiChildren.from_slice([
         Text(TextProps { text: Rx.const("default") }),
         Text(TextProps {
             text: Rx.const("accent"),
             color: ColorToken.Accent,
             style: Style { bg: ColorToken.Accent, border_color: ColorToken.BorderSubtle },
         }),
-    ] })
+    ]) })
 }
 """)
     unit, = emit_view(source, temp / "colors.jsonl")
@@ -312,7 +305,7 @@ def check_call_spans(temp):
 
 @x.ui.view
 fn spans() -> UiNode {
-    return Column(ColumnProps { children: [
+    return Column(ColumnProps { children: UiChildren.from_slice([
         Text(TextProps { text: Rx.const("same") }),
         Text(TextProps { text: Rx.const("same") }),
         When(WhenProps {
@@ -320,7 +313,7 @@ fn spans() -> UiNode {
             then_view: || Text(TextProps { text: Rx.const("same") }),
             else_view: || Text(TextProps { text: Rx.const("same") }),
         }),
-    ] })
+    ]) })
 }
 """)
     unit, = emit_view(source, temp / "spans.jsonl")
@@ -343,7 +336,6 @@ def check_diagnostics():
         "unsafe": ("E_UI_VIEW_SUBSET", "an unsafe block"),
         "while": ("E_UI_VIEW_SUBSET", "a while loop"),
         "write_ctx_alias": ("E_UI_VIEW_SUBSET", "a write to external mutable state"),
-        "builtin_fn": ("E0801", "`@view` cannot target fn"),
     }
     for name, (code, message) in cases.items():
         source = FIXTURES / f"ui_view_{name}_neg.kova"
@@ -356,6 +348,8 @@ def check_diagnostics():
             for d in diagnostics
         ), (name, diagnostics)
 
+    compile_source("check", FIXTURES / "ui_view_builtin_fn.kova")
+
     for name in ("signal_get", "named_effect", "named_effect_alias", "pure_setter"):
         compile_source("check", FIXTURES / f"ui_view_{name}.kova")
 
@@ -365,11 +359,11 @@ def check_diagnostics():
     assert compile_source("run", FIXTURES / "lang3_closures_sugar.kova") == ""
 
     for name, code in [
-        ("core_i5_neg_view_new", "E0712"),
-        ("core_i5_neg_view_escape", "E0712"),
-        ("core_i37_neg_view_storage", "E0712"),
-        ("enum_dyn_trait_neg", "E0712"),
-        ("wb56_neg_comptime_view", "E0811"),
+        ("core_i5_neg_view_new", "E0936"),
+        ("core_i5_neg_view_escape", "E0707"),
+        ("core_i37_neg_view_storage", "E0936"),
+        ("enum_dyn_trait_neg", "E0936"),
+        ("wb56_neg_comptime_view", "E0936"),
     ]:
         diagnostics = json.loads(compile_source(
             "check", FIXTURES / f"{name}.kova", "--format=json", expected=1
@@ -410,7 +404,7 @@ import child
 import x.ui
 @x.ui.view
 fn page() -> UiNode {
-    return Column(ColumnProps { children: [title()] })
+    return Column(ColumnProps { children: UiChildren.from_slice([title()]) })
 }
 """)
     output = temp / "package.jsonl"
@@ -533,7 +527,7 @@ struct State {
 
 @x.ui.view
 fn reactive(state: ref State) -> UiNode {
-    return Column(ColumnProps { children: [
+    return Column(ColumnProps { children: UiChildren.from_slice([
         Text(TextProps { text: Rx[String].from_signal(state.label, "Signal initial value & text") }),
         When(WhenProps {
             cond: Rx[bool].from_signal(state.branch, true),
@@ -542,7 +536,7 @@ fn reactive(state: ref State) -> UiNode {
         }),
         Text(TextProps { text: Rx.const(Rx[String].from_signal(state.label, "initial").peek_once()) }),
         Text(TextProps { text: Rx.const(state.caption) }),
-    ] })
+    ]) })
 }
 """)
     unit, = emit_view(source, temp / "reactive.jsonl")
@@ -615,10 +609,10 @@ def check_first_frame_constants(temp):
 fn first_frame() -> UiNode {
     return View(ViewProps {
         style: Style { display: Display.Grid, width: 40 * 4, grid_template_columns: "40px auto 1fr" },
-        children: [Text(TextProps {
+        children: UiChildren.from_slice([Text(TextProps {
             text: Rx.const("Count: " + "00"),
             style: Style { font_variant_numeric: FontVariantNumeric.TabularNums },
-        })],
+        })]),
     })
 }
 """)

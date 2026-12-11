@@ -124,7 +124,7 @@ struct ButtonProps {
 }
 
 fn Button(props: ButtonProps) -> UiNode {
-    return Container(ContainerProps { children: [] })
+    return Container(ContainerProps { children: UiChildren.from_slice([]) })
 }
 
 struct PanelController {}
@@ -139,9 +139,8 @@ impl OtherController {
     pub fn missing(self) {}
 }
 
-@view
 struct PanelAgentSpec {
-    actions: []String,
+    actions: [2]String,
     closed: bool = false,
     domain: Option[i64] = None,
     items: Option[fn() -> i64] = None,
@@ -155,7 +154,7 @@ fn panel() -> UiNode {
     let _first = Button(ButtonProps { label: "Delete", on_click: None })
     let _second = Button(ButtonProps { label: "delete", on_click: None })
     let _spec = PanelAgentSpec { actions: ["save", "missing"], closed: true }
-    return Column(ColumnProps { children: [] })
+    return Column(ColumnProps { children: UiChildren.from_slice([]) })
 }
 
 fn main() {
@@ -229,7 +228,7 @@ struct InputProps {
 }
 
 fn Input(props: InputProps) -> UiNode {
-    return Container(ContainerProps { children: [] })
+    return Container(ContainerProps { children: UiChildren.from_slice([]) })
 }
 
 @allow(E_UI_SENSITIVE_EXPOSED, reason: "this acknowledgement must not suppress a safety error")
@@ -327,13 +326,12 @@ struct ButtonProps {
 }
 
 fn Button(props: ButtonProps) -> UiNode {
-    return Container(ContainerProps { children: [] })
+    return Container(ContainerProps { children: UiChildren.from_slice([]) })
 }
 
-@view
 struct GroupProps {
     agent: AgentPolicy = AgentPolicy.Allow,
-    children: []UiNode,
+    children: UiChildren,
 }
 
 fn Group(props: GroupProps) -> UiNode {
@@ -343,7 +341,7 @@ fn Group(props: GroupProps) -> UiNode {
 @x.ui.view
 fn panel() -> UiNode {
     return Column(ColumnProps {
-        children: [
+        children: UiChildren.from_slice([
             Button(ButtonProps { label: "Archive", on_click: None }),
             Button(ButtonProps {
                 label: "Archive",
@@ -352,11 +350,11 @@ fn panel() -> UiNode {
             }),
             Group(GroupProps {
                 agent: AgentPolicy.Hidden,
-                children: [
+                children: UiChildren.from_slice([
                     Button(ButtonProps { label: "Archive", on_click: None }),
-                ],
+                ]),
             }),
-        ],
+        ]),
     })
 }
 )";
@@ -383,7 +381,7 @@ struct ButtonProps {
 }
 
 fn Button(props: ButtonProps) -> UiNode {
-    return Container(ContainerProps { children: [] })
+    return Container(ContainerProps { children: UiChildren.from_slice([]) })
 }
 
 fn delete_label(text: String) -> String {
@@ -397,12 +395,12 @@ fn remove_label(text: String) -> String {
 @x.ui.view
 fn panel() -> UiNode {
     return Column(ColumnProps {
-        children: [
+        children: UiChildren.from_slice([
             Button(ButtonProps { label: delete_label("Delete"), on_click: None }),
             Button(ButtonProps { label: remove_label("Delete"), on_click: None }),
             Button(ButtonProps { label: ARCHIVE_LABEL, on_click: None }),
             Button(ButtonProps { label: ARCHIVE_LABEL, on_click: None }),
-        ],
+        ]),
     })
 }
 )";
@@ -450,7 +448,7 @@ fn Badge(props: BadgeProps) -> UiNode { return Canvas(CanvasProps {}) }
 @x.ui.view
 fn panel(dynamic_width: i32) -> UiNode {
     return Column(ColumnProps {
-        children: [
+        children: UiChildren.from_slice([
             Button(ButtonProps { label: "Tiny", style: Style { width: 2_4, height: 38 } }),
             Button(ButtonProps { label: "Large", style: Style { width: 44, height: 52 } }),
             Button(ButtonProps { label: "Constrained", style: Style { max_width: 30 } }),
@@ -460,7 +458,7 @@ fn panel(dynamic_width: i32) -> UiNode {
             Canvas(CanvasProps { on_click: Some(activate) }),
             Text(TextProps { text: Rx.const("Activate"), role: Role.Button, on_click: Some(activate) }),
             Badge(BadgeProps { bg: 0x123456ff }),
-        ],
+        ]),
     })
 }
 )";
@@ -698,8 +696,9 @@ void test_formatter_canonical_order(const fs::path& tool, const TempDirectory& f
     const auto file = fixture.write("format.kova", R"(
 @x.ui.view
 fn panel() -> UiNode {
+    let children = UiChildren.from_slice([child])
     return Column(ColumnProps {
-        children: [child],
+        children: children,
         on_click: || refresh(),
         macos: macos_opts,
         style: Style { padding: padding, flex: 1.0 },
@@ -730,11 +729,11 @@ void test_formatter_nested_order(const fs::path& tool, const TempDirectory& fixt
 @x.ui.view
 fn panel() -> UiNode {
     return Column(ColumnProps {
-        children: [Text(TextProps {
+        children: UiChildren.from_slice([Text(TextProps {
             children: [],
             text: "hi",
             style: Style { flex: 1.0 },
-        })],
+        })]),
         style: Style { flex: 1.0 },
     })
 }
@@ -753,11 +752,11 @@ void test_formatter_preserves_effectful_children(const fs::path& tool, const Tem
 fn panel(child: UiNode) -> UiNode {
     let mut gap = 0
     let first = Row(RowProps {
-        children: [if true { gap += 1; child } else { child }],
+        children: UiChildren.from_slice([if true { gap += 1; child } else { child }]),
         gap: gap,
     })
     return Row(RowProps {
-        children: [update_gap(child)],
+        children: UiChildren.from_slice([update_gap(child)]),
         gap: gap,
     })
 }
@@ -777,7 +776,7 @@ void test_formatter_spread_is_anchored(const fs::path& tool,
 @x.ui.view
 fn panel(base: ColumnProps) -> UiNode {
     return Column(ColumnProps {
-        children: [],
+        children: UiChildren.from_slice([]),
         ..base,
         style: Style { flex: 1.0 },
     })
@@ -804,7 +803,7 @@ void test_formatter_comments_disable_reorder(const fs::path& tool,
 @x.ui.view
 fn panel() -> UiNode {
     return Column(ColumnProps {
-        children: [],
+        children: UiChildren.from_slice([]),
         // keep this annotation attached
         style: Style { flex: 1.0 },
     })

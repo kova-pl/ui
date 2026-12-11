@@ -13,12 +13,12 @@ KOVA_BIN = Path(sys.argv[3]).resolve()
 SOURCE = SHOWCASE / "main.kova"
 
 
-def run(*args, expected=0, env=None):
+def run(*args, expected=0):
     result = subprocess.run(
         [str(UI_TOOL), *map(str, args)],
         capture_output=True,
         text=True,
-        env={**os.environ, "KOVA_BIN": str(KOVA_BIN), **(env or {})},
+        env={**os.environ, "KOVA_BIN": str(KOVA_BIN)},
         timeout=60,
     )
     assert result.returncode == expected, (args, result.stdout, result.stderr)
@@ -87,17 +87,13 @@ def main():
         assert {"background-color:#f5f7fbff", "border-color:#526078ff", "border-width:1px"} <= note_styles
         assert any(web.glob("*.kview")), "web build did not emit a KView module"
 
-        dev = run(
-            "dev", SHOWCASE, "--once", "--agent-stream",
-            env={"KOVA_CACHE_DIR": str(temp / ".kova-cache")},
-        )
+        dev = run("dev", SHOWCASE, "--once", "--agent-stream")
         assert json.loads(dev.stdout)["event"] == "dev_ready", dev.stdout
 
         native = subprocess.run(
             [str(KOVA_BIN), "run", str(SOURCE)],
             capture_output=True,
             text=True,
-            env={**os.environ, "KOVA_CACHE_DIR": str(temp / ".kova-cache")},
             timeout=60,
         )
         assert native.returncode == 0, (native.stdout, native.stderr)
