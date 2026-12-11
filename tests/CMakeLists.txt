@@ -36,6 +36,7 @@ target_compile_definitions(kova_test_support PUBLIC KOVA_UI_SOURCE_ROOT="${PROJE
 # Native PAL, C11 ABI, Canvas/Cairo/WebP, Ed25519 Sandbox & Multi-Host PAL Tests.
 kova_ui_test(kova_app_infra_stage1_tests test_app_infra_stage1.cpp kova_ui)
 kova_ui_test(kova_app_infra_stage2_tests test_app_infra_stage2.cpp kova_ui)
+kova_ui_test(kova_mono_grid_scroll_blit_tests test_mono_grid_scroll_blit.cpp kova_ui)
 kova_ui_test(kova_ui_host_c_abi_tests test_ui_host_c_abi.cpp kova_ui)
 kova_ui_test(test_ui_host_android test_ui_host_android.cpp kova_ui_host_android kova_test_support)
 kova_ui_test(kova_ui_hosts_pal_smoke_tests test_ui_hosts_pal_smoke.cpp
