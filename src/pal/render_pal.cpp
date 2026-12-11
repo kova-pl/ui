@@ -44,7 +44,61 @@
 #include <vector>
 namespace { std::mutex g_host_device_mutex; std::unordered_set<const kova_ui_host_t*> g_registered_hosts; struct TextureRecord {
 uint32_t generation = 1; uint32_t device_epoch = 1; uint32_t width = 0; uint32_t height = 0; bool alive = false; std::vector<uint8_t> rgba;
-}; struct SurfaceSlotRecord { uint32_t slot_id = 0; uint32_t host_kind = KOVA_HOST_MACOS_APPKIT;
+uint32_t ring_origin_y = 0; uint32_t ring_band_y0 = 0; uint32_t ring_band_y1 = 0; bool ring_active = false;
+}; struct RingRowMap {
+uint32_t origin_y = 0; uint32_t band_y0 = 0; uint32_t band_y1 = 0; uint32_t band_h = 0; bool active = false;
+inline int phys_y(int y) const noexcept {
+    if (!active || y < static_cast<int>(band_y0) || y >= static_cast<int>(band_y1)) return y;
+    uint32_t rel = static_cast<uint32_t>(y) - band_y0 + origin_y;
+    if (rel >= band_h) rel -= band_h;
+    return static_cast<int>(band_y0 + rel);
+}
+};
+inline void reset_texture_ring(TextureRecord* rec) noexcept {
+    if (!rec) return;
+    rec->ring_origin_y = 0; rec->ring_band_y0 = 0; rec->ring_band_y1 = 0; rec->ring_active = false;
+}
+inline void materialize_texture_ring(TextureRecord* rec) {
+    if (!rec || !rec->ring_active || rec->ring_origin_y == 0) { reset_texture_ring(rec); return; }
+    const size_t row_bytes = static_cast<size_t>(rec->width) * 4u;
+    if (rec->ring_band_y0 < rec->ring_band_y1 && rec->ring_band_y1 <= rec->height &&
+        rec->ring_origin_y < (rec->ring_band_y1 - rec->ring_band_y0)) {
+        uint8_t* band_begin = rec->rgba.data() + static_cast<size_t>(rec->ring_band_y0) * row_bytes;
+        uint8_t* band_mid = band_begin + static_cast<size_t>(rec->ring_origin_y) * row_bytes;
+        uint8_t* band_end = rec->rgba.data() + static_cast<size_t>(rec->ring_band_y1) * row_bytes;
+        std::rotate(band_begin, band_mid, band_end);
+    }
+    reset_texture_ring(rec);
+}
+inline void readback_texture_linear(const TextureRecord* rec, uint8_t* out_rgba) {
+    if (!rec->ring_active || rec->ring_origin_y == 0 ||
+        rec->ring_band_y0 >= rec->ring_band_y1 || rec->ring_band_y1 > rec->height) {
+        std::memcpy(out_rgba, rec->rgba.data(), rec->rgba.size());
+        return;
+    }
+    const size_t row_bytes = static_cast<size_t>(rec->width) * 4u;
+    const uint32_t y0 = rec->ring_band_y0;
+    const uint32_t y1 = rec->ring_band_y1;
+    const uint32_t band_h = y1 - y0;
+    const uint32_t orig = rec->ring_origin_y % band_h;
+    if (y0 > 0) {
+        std::memcpy(out_rgba, rec->rgba.data(), static_cast<size_t>(y0) * row_bytes);
+    }
+    const uint32_t upper_rows = band_h - orig;
+    std::memcpy(out_rgba + static_cast<size_t>(y0) * row_bytes,
+                rec->rgba.data() + static_cast<size_t>(y0 + orig) * row_bytes,
+                static_cast<size_t>(upper_rows) * row_bytes);
+    if (orig > 0) {
+        std::memcpy(out_rgba + static_cast<size_t>(y0 + upper_rows) * row_bytes,
+                    rec->rgba.data() + static_cast<size_t>(y0) * row_bytes,
+                    static_cast<size_t>(orig) * row_bytes);
+    }
+    if (y1 < rec->height) {
+        std::memcpy(out_rgba + static_cast<size_t>(y1) * row_bytes,
+                    rec->rgba.data() + static_cast<size_t>(y1) * row_bytes,
+                    static_cast<size_t>(rec->height - y1) * row_bytes);
+    }
+} struct SurfaceSlotRecord { uint32_t slot_id = 0; uint32_t host_kind = KOVA_HOST_MACOS_APPKIT;
 uint32_t ownership_mode = KOVA_SURFACE_SHARED_TEXTURE; kova_ui_rect_c_t logical_bounds{}; kova_ui_rect_c_t scissor_clip{};
 float dpi_scale = 1.0f; float opacity = 1.0f; uint32_t pixel_width = 0; uint32_t pixel_height = 0; kova_gpu_texture_handle_c_t texture{};
 bool alive = false; }; inline void copy_cstr(char* dst, size_t cap, const char* src) { if (!dst || cap == 0) return;
@@ -123,19 +177,24 @@ if (inner_y1 > inner_y0) {
     }
 }
 draw_sdf_rows(inner_y1, y1); }
-void blit_rgba_on_buffer(uint8_t* base, uint32_t width, uint32_t height, uint32_t stride,
-kova_ui_rect_c_t dst_rect, const uint8_t* rgba_pixels, uint32_t img_w, uint32_t img_h) {
+void blit_rgba_on_buffer_ring(uint8_t* base, uint32_t width, uint32_t height, uint32_t stride,
+kova_ui_rect_c_t dst_rect, const uint8_t* rgba_pixels, uint32_t img_w, uint32_t img_h, const RingRowMap& ring) {
 if (!rgba_pixels || img_w == 0 || img_h == 0 || dst_rect.w <= 0.0f || dst_rect.h <= 0.0f) return;
 const int x0 = std::max(0, static_cast<int>(std::floor(dst_rect.x))); const int y0 = std::max(0, static_cast<int>(std::floor(dst_rect.y)));
 const int x1 = std::min(static_cast<int>(width), static_cast<int>(std::ceil(dst_rect.x + dst_rect.w)));
 const int y1 = std::min(static_cast<int>(height), static_cast<int>(std::ceil(dst_rect.y + dst_rect.h))); for (int y = y0; y < y1; ++y) {
 const float v = ((static_cast<float>(y) + 0.5f) - dst_rect.y) / dst_rect.h; if (v < 0.0f || v >= 1.0f) continue;
 const uint32_t sy = std::min(img_h - 1, static_cast<uint32_t>(v * static_cast<float>(img_h)));
-uint8_t* drow = base + static_cast<size_t>(y) * stride; const uint8_t* srow = rgba_pixels + static_cast<size_t>(sy) * img_w * 4u;
+const int py = ring.phys_y(y);
+uint8_t* drow = base + static_cast<size_t>(py) * stride; const uint8_t* srow = rgba_pixels + static_cast<size_t>(sy) * img_w * 4u;
 for (int x = x0; x < x1; ++x) { const float u = ((static_cast<float>(x) + 0.5f) - dst_rect.x) / dst_rect.w;
 if (u < 0.0f || u >= 1.0f) continue; const uint32_t sx = std::min(img_w - 1, static_cast<uint32_t>(u * static_cast<float>(img_w)));
 const uint8_t* sp = srow + static_cast<size_t>(sx) * 4u;
 blend_pixel_fast(drow + static_cast<size_t>(x) * 4u, {sp[0], sp[1], sp[2], sp[3]}, 255u); } } }
+void blit_rgba_on_buffer(uint8_t* base, uint32_t width, uint32_t height, uint32_t stride,
+kova_ui_rect_c_t dst_rect, const uint8_t* rgba_pixels, uint32_t img_w, uint32_t img_h) {
+RingRowMap identity{};
+blit_rgba_on_buffer_ring(base, width, height, stride, dst_rect, rgba_pixels, img_w, img_h, identity); }
 std::vector<uint8_t> encode_rgba_to_png(const uint8_t* rgba, uint32_t width, uint32_t height) { size_t len = 0;
 uint8_t* p = kova_pal_encode_png_rgba(rgba, width, height, &len); if (!p) return {}; std::vector<uint8_t> out(p, p + len); kova_pal_free(p);
 return out; } size_t encode_utf8_cp(uint32_t cp, char out[5]) { if (cp < 0x80u) { out[0] = static_cast<char>(cp); out[1] = 0; return 1; }
@@ -153,8 +212,11 @@ std::vector<uint8_t> alpha_slab;
 #if defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D)
 Microsoft::WRL::ComPtr<IDWriteFactory> dw_factory; Microsoft::WRL::ComPtr<IDWriteFontFace> faces[4];
 Microsoft::WRL::ComPtr<IDWriteTextFormat> dw_formats[4]; std::wstring dw_family;
+std::vector<uint8_t> scratch_ct;
 #else
 PangoFontMap* font_map = nullptr; PangoContext* pango_ctx = nullptr; PangoFontDescription* descs[4]{nullptr, nullptr, nullptr, nullptr};
+PangoAttrList* style_attrs[4]{nullptr, nullptr, nullptr, nullptr}; PangoGlyphString* scratch_gs = nullptr;
+cairo_surface_t* scratch_a8 = nullptr; cairo_t* scratch_cr = nullptr; int scratch_w = 0; int scratch_h = 0;
 #endif
 }; namespace { MonoCachedGlyph rasterize_mono_utf8(kova_pal_mono_font_t* font, uint8_t style_idx, const char* utf8, size_t len) {
 MonoCachedGlyph entry{}; entry.valid = true; if (len == 0 || (len == 1 && (utf8[0] == ' ' || utf8[0] == '\0'))) { entry.empty = true;
@@ -174,8 +236,9 @@ auto rasterize_run_to_slab = [&](const DWRITE_GLYPH_RUN& run, uint16_t primary_g
     }
     const uint16_t gw = static_cast<uint16_t>(bounds.right - bounds.left);
     const uint16_t gh = static_cast<uint16_t>(bounds.bottom - bounds.top);
-    std::vector<uint8_t> ct(static_cast<size_t>(gw) * gh * 3u, 0);
-    if (FAILED(analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, ct.data(), static_cast<UINT32>(ct.size())))) {
+    const size_t ct_bytes = static_cast<size_t>(gw) * gh * 3u;
+    if (font->scratch_ct.size() < ct_bytes) font->scratch_ct.resize(ct_bytes);
+    if (FAILED(analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, font->scratch_ct.data(), static_cast<UINT32>(ct_bytes)))) {
         out.empty = true; return out;
     }
     out.slab_offset = static_cast<uint32_t>(font->alpha_slab.size());
@@ -184,6 +247,7 @@ auto rasterize_run_to_slab = [&](const DWRITE_GLYPH_RUN& run, uint16_t primary_g
     out.bearing_y = static_cast<int16_t>(bounds.top);
     font->alpha_slab.resize(out.slab_offset + static_cast<size_t>(gw) * gh);
     uint8_t* dst = font->alpha_slab.data() + out.slab_offset;
+    const uint8_t* ct = font->scratch_ct.data();
     for (size_t i = 0, n = static_cast<size_t>(gw) * gh; i < n; ++i) {
         dst[i] = static_cast<uint8_t>((static_cast<uint32_t>(ct[i * 3]) + ct[i * 3 + 1] + ct[i * 3 + 2]) / 3u);
     }
@@ -263,29 +327,56 @@ if (font->dw_factory) {
 entry.empty = true;
 return entry;
 #else
-(void)eff_px; PangoAttrList* attrs = pango_attr_list_new();
-pango_attr_list_insert(attrs, pango_attr_font_desc_new(font->descs[style_idx & 3u]));
-GList* items = pango_itemize(font->pango_ctx, utf8, 0, static_cast<int>(len), attrs, nullptr); if (!items) { pango_attr_list_unref(attrs);
-entry.empty = true; return entry; } auto* first_item = static_cast<PangoItem*>(items->data);
-PangoGlyphString* gs = pango_glyph_string_new();
+(void)eff_px;
+PangoAttrList* attrs = font->style_attrs[style_idx & 3u];
+GList* items = pango_itemize(font->pango_ctx, utf8, 0, static_cast<int>(len), attrs, nullptr);
+if (!items) { entry.empty = true; return entry; }
+auto* first_item = static_cast<PangoItem*>(items->data);
+if (!font->scratch_gs) font->scratch_gs = pango_glyph_string_new();
+PangoGlyphString* gs = font->scratch_gs;
 pango_shape_full(utf8 + first_item->offset, first_item->length, utf8, static_cast<int>(len), &first_item->analysis, gs);
 PangoRectangle ink_rect{}, logical_rect{}; pango_glyph_string_extents(gs, first_item->analysis.font, &ink_rect, &logical_rect);
 const int ink_x = PANGO_PIXELS_FLOOR(ink_rect.x); const int ink_y = PANGO_PIXELS_FLOOR(ink_rect.y);
 const int ink_x2 = PANGO_PIXELS_CEIL(ink_rect.x + ink_rect.width); const int ink_y2 = PANGO_PIXELS_CEIL(ink_rect.y + ink_rect.height);
-const int gw = ink_x2 - ink_x; const int gh = ink_y2 - ink_y; if (gs->num_glyphs <= 0 || gw <= 0 || gh <= 0) { entry.empty = true; } else {
-entry.glyph_id = static_cast<uint16_t>(gs->glyphs[0].glyph & 0xffffu);
-cairo_surface_t* tmp = cairo_image_surface_create(CAIRO_FORMAT_A8, gw, gh); cairo_t* cr = cairo_create(tmp);
-cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE); cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.0); cairo_paint(cr);
-cairo_set_operator(cr, CAIRO_OPERATOR_OVER); cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
-cairo_move_to(cr, -static_cast<double>(ink_x), -static_cast<double>(ink_y));
-pango_cairo_show_glyph_string(cr, first_item->analysis.font, gs); cairo_surface_flush(tmp);
-const uint8_t* src_a8 = cairo_image_surface_get_data(tmp); const int src_stride = cairo_image_surface_get_stride(tmp);
-entry.slab_offset = static_cast<uint32_t>(font->alpha_slab.size()); entry.w = static_cast<uint16_t>(gw);
-entry.h = static_cast<uint16_t>(gh); entry.bearing_x = static_cast<int16_t>(ink_x); entry.bearing_y = static_cast<int16_t>(ink_y);
-font->alpha_slab.resize(entry.slab_offset + static_cast<size_t>(gw) * gh); uint8_t* dst = font->alpha_slab.data() + entry.slab_offset;
-for (int ry = 0; ry < gh; ++ry) { std::memcpy(dst + static_cast<size_t>(ry) * gw, src_a8 + ry * src_stride, static_cast<size_t>(gw)); }
-cairo_destroy(cr); cairo_surface_destroy(tmp); } pango_glyph_string_free(gs); for (GList* it = items; it != nullptr; it = it->next) {
-pango_item_free(static_cast<PangoItem*>(it->data)); } g_list_free(items); pango_attr_list_unref(attrs); return entry;
+const int gw = ink_x2 - ink_x; const int gh = ink_y2 - ink_y;
+if (gs->num_glyphs <= 0 || gw <= 0 || gh <= 0) {
+    entry.empty = true;
+} else {
+    entry.glyph_id = static_cast<uint16_t>(gs->glyphs[0].glyph & 0xffffu);
+    if (!font->scratch_a8 || gw > font->scratch_w || gh > font->scratch_h) {
+        if (font->scratch_cr) cairo_destroy(font->scratch_cr);
+        if (font->scratch_a8) cairo_surface_destroy(font->scratch_a8);
+        font->scratch_w = std::max(std::max(64, font->scratch_w * 2), gw);
+        font->scratch_h = std::max(std::max(64, font->scratch_h * 2), gh);
+        font->scratch_a8 = cairo_image_surface_create(CAIRO_FORMAT_A8, font->scratch_w, font->scratch_h);
+        font->scratch_cr = cairo_create(font->scratch_a8);
+    }
+    cairo_t* cr = font->scratch_cr;
+    cairo_save(cr);
+    cairo_rectangle(cr, 0.0, 0.0, static_cast<double>(gw), static_cast<double>(gh));
+    cairo_clip(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
+    cairo_move_to(cr, -static_cast<double>(ink_x), -static_cast<double>(ink_y));
+    pango_cairo_show_glyph_string(cr, first_item->analysis.font, gs);
+    cairo_restore(cr);
+    cairo_surface_flush(font->scratch_a8);
+    const uint8_t* src_a8 = cairo_image_surface_get_data(font->scratch_a8);
+    const int src_stride = cairo_image_surface_get_stride(font->scratch_a8);
+    entry.slab_offset = static_cast<uint32_t>(font->alpha_slab.size());
+    entry.w = static_cast<uint16_t>(gw); entry.h = static_cast<uint16_t>(gh);
+    entry.bearing_x = static_cast<int16_t>(ink_x); entry.bearing_y = static_cast<int16_t>(ink_y);
+    font->alpha_slab.resize(entry.slab_offset + static_cast<size_t>(gw) * gh);
+    uint8_t* dst = font->alpha_slab.data() + entry.slab_offset;
+    for (int ry = 0; ry < gh; ++ry) {
+        std::memcpy(dst + static_cast<size_t>(ry) * gw, src_a8 + ry * src_stride, static_cast<size_t>(gw));
+    }
+}
+for (GList* it = items; it != nullptr; it = it->next) { pango_item_free(static_cast<PangoItem*>(it->data)); }
+g_list_free(items);
+return entry;
 #endif
 } inline bool row_is_dirty(const kova_mono_grid_batch_c_t* batch, uint32_t row) {
 if (batch->full_clear || !batch->dirty_row_bitset || batch->dirty_bitset_words == 0) return true; const uint32_t word_idx = row >> 6u;
@@ -357,7 +448,14 @@ font->font_map = pango_cairo_font_map_get_default(); font->pango_ctx = pango_fon
 for (int s = 0; s < 4; ++s) { PangoFontDescription* d = pango_font_description_new();
 pango_font_description_set_family(d, font->family.c_str()); pango_font_description_set_absolute_size(d, eff_px * PANGO_SCALE);
 pango_font_description_set_weight(d, (s & 1) ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
-pango_font_description_set_style(d, (s & 2) ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL); font->descs[s] = d; }
+pango_font_description_set_style(d, (s & 2) ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL); font->descs[s] = d;
+PangoAttrList* al = pango_attr_list_new();
+pango_attr_list_insert(al, pango_attr_font_desc_new(d));
+font->style_attrs[s] = al; }
+font->scratch_gs = pango_glyph_string_new();
+font->scratch_w = 64; font->scratch_h = 64;
+font->scratch_a8 = cairo_image_surface_create(CAIRO_FORMAT_A8, font->scratch_w, font->scratch_h);
+font->scratch_cr = cairo_create(font->scratch_a8);
 PangoFont* pf = pango_font_map_load_font(font->font_map, font->pango_ctx, font->descs[0]); if (pf) {
 PangoFontMetrics* pm = pango_font_get_metrics(pf, nullptr); if (pm) {
 const float cw = static_cast<float>(pango_font_metrics_get_approximate_digit_width(pm)) / PANGO_SCALE;
@@ -367,10 +465,17 @@ font->cell_w_px = std::max(4.0f, std::round(cw > 0.0f ? cw : eff_px * 0.6f)); fo
 font->cell_h_px = std::max(8.0f, font->baseline_px + std::ceil(dsc)); pango_font_metrics_unref(pm); } g_object_unref(pf); }
 #endif
 for (uint32_t cp = 0x20u; cp <= 0x7eu; ++cp) { const char ch[2] = {static_cast<char>(cp), '\0'};
-font->ascii_glyph[0][cp] = rasterize_mono_utf8(font, 0, ch, 1); } return font; }
+font->ascii_glyph[0][cp] = rasterize_mono_utf8(font, 0, ch, 1);
+font->ascii_glyph[1][cp] = rasterize_mono_utf8(font, 1, ch, 1); } return font; }
 void kova_pal_mono_font_destroy(kova_pal_mono_font_t* font) { if (!font) return;
 #if !(defined(_WIN32) && defined(KOVA_UI_CANVAS_D2D))
-for (int s = 0; s < 4; ++s) { if (font->descs[s]) pango_font_description_free(font->descs[s]); }
+if (font->scratch_cr) cairo_destroy(font->scratch_cr);
+if (font->scratch_a8) cairo_surface_destroy(font->scratch_a8);
+if (font->scratch_gs) pango_glyph_string_free(font->scratch_gs);
+for (int s = 0; s < 4; ++s) {
+    if (font->style_attrs[s]) pango_attr_list_unref(font->style_attrs[s]);
+    if (font->descs[s]) pango_font_description_free(font->descs[s]);
+}
 if (font->pango_ctx) g_object_unref(font->pango_ctx);
 #endif
 delete font; } void kova_pal_mono_font_metrics(const kova_pal_mono_font_t* font, float* out_cell_w_px, float* out_cell_h_px,
@@ -379,68 +484,312 @@ if (out_cell_h_px) *out_cell_h_px = font->cell_h_px; if (out_baseline_px) *out_b
 kova_pal_surface_t* kova_pal_surface_wrap_rgba(uint8_t* rgba_pixels, uint32_t width_px, uint32_t height_px, uint32_t stride_bytes) {
 if (!rgba_pixels || width_px == 0 || height_px == 0 || stride_bytes < width_px * 4u) return nullptr; auto* s = new kova_pal_surface();
 s->rgba = rgba_pixels; s->width = width_px; s->height = height_px; s->stride = stride_bytes; return s; }
-void kova_pal_surface_destroy(kova_pal_surface_t* surface) { delete surface; } bool kova_pal_draw_mono_grid_rgba( uint8_t* rgba_pixels,
-uint32_t width_px, uint32_t height_px, uint32_t stride_bytes, kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch) {
-if (!rgba_pixels || !font || !batch || width_px == 0 || height_px == 0 || stride_bytes < width_px * 4u) { return false; }
-const float cell_w = (batch->cell_w_px > 0.0f) ? batch->cell_w_px : font->cell_w_px;
-const float cell_h = (batch->cell_h_px > 0.0f) ? batch->cell_h_px : font->cell_h_px;
-const float baseline = (batch->baseline_px > 0.0f) ? batch->baseline_px : font->baseline_px; const float pad = batch->padding_px;
-const kova_ui_rgba_c_t def_bg = unpack_rgba8_be(batch->default_bg_rgba8);
-if (batch->full_clear || !batch->dirty_row_bitset || batch->dirty_bitset_words == 0) {
-fill_rect_span_fast(rgba_pixels, width_px, height_px, stride_bytes, 0, 0, static_cast<int>(width_px), static_cast<int>(height_px), def_bg);
-} else { for (uint32_t r = 0; r < batch->rows; ++r) { if (!row_is_dirty(batch, r)) continue;
-const int y0 = static_cast<int>(std::floor(pad + r * cell_h)); const int y1 = static_cast<int>(std::ceil(pad + (r + 1u) * cell_h));
-fill_rect_span_fast(rgba_pixels, width_px, height_px, stride_bytes, 0, y0, static_cast<int>(width_px), y1, def_bg); } }
-auto draw_bg_layer = [&](uint16_t target_layer) { if (!batch->bg_spans) return; for (uint32_t i = 0; i < batch->bg_span_count; ++i) {
-const auto& sp = batch->bg_spans[i]; if (sp.layer != target_layer || sp.span_cols == 0 || !row_is_dirty(batch, sp.row)) continue;
-const kova_ui_rect_c_t r{ pad + static_cast<float>(sp.start_col) * cell_w, pad + static_cast<float>(sp.row) * cell_h,
-static_cast<float>(sp.span_cols) * cell_w, cell_h, }; fill_rounded_rect_on_buffer(rgba_pixels, width_px, height_px, stride_bytes,
-r, sp.radius_px, unpack_rgba8_be(sp.rgba8)); } }; draw_bg_layer(0); if (batch->images) { for (uint32_t i = 0; i < batch->image_count; ++i) {
-const auto& im = batch->images[i]; if (im.z_index < 0 && im.rgba_ptr) { blit_rgba_on_buffer(rgba_pixels, width_px, height_px, stride_bytes,
-im.dst_px, im.rgba_ptr, im.width_px, im.height_px); } } } if (batch->glyphs) { for (uint32_t i = 0; i < batch->glyph_count; ++i) {
-const auto& gl = batch->glyphs[i]; if (!row_is_dirty(batch, gl.row)) continue; const uint8_t style = gl.style_flags & 3u;
-MonoCachedGlyph cached{}; if (gl.ext_cluster_id == 0 && gl.codepoint < 128u) { cached = font->ascii_glyph[style][gl.codepoint];
-if (!cached.valid) { const char ch[2] = {static_cast<char>(gl.codepoint), '\0'}; cached = rasterize_mono_utf8(font, style, ch, 1);
-font->ascii_glyph[style][gl.codepoint] = cached; } } else if (gl.ext_cluster_id == 0) {
-const uint64_t key = (static_cast<uint64_t>(style) << 32u) | gl.codepoint; const auto it = font->cp_cache.find(key);
-if (it != font->cp_cache.end()) { cached = it->second; } else { char u8[5]; const size_t n = encode_utf8_cp(gl.codepoint, u8);
-cached = rasterize_mono_utf8(font, style, u8, n); font->cp_cache.emplace(key, cached); }
-} else if (batch->ext_utf8_pool && (gl.ext_cluster_id - 1u) < batch->ext_utf8_pool_len) {
-const char* cluster = batch->ext_utf8_pool + (gl.ext_cluster_id - 1u);
-const size_t max_rem = batch->ext_utf8_pool_len - (gl.ext_cluster_id - 1u); const size_t clen = strnlen(cluster, max_rem);
-const uint64_t key = (fnv1a_64({cluster, clen}) << 2u) | style; const auto it = font->cluster_cache.find(key);
-if (it != font->cluster_cache.end()) { cached = it->second; } else { cached = rasterize_mono_utf8(font, style, cluster, clen);
-font->cluster_cache.emplace(key, cached); } } kova_ui_rgba_c_t fg = unpack_rgba8_be(gl.fg_rgba8); if ((gl.style_flags & 8u) != 0) {
-fg.a = static_cast<uint8_t>((static_cast<uint32_t>(fg.a) * 165u) / 255u); } const float cell_x = pad + static_cast<float>(gl.col) * cell_w;
-const float cell_y = pad + static_cast<float>(gl.row) * cell_h; if (!cached.empty && cached.w > 0 && cached.h > 0) {
-const int row_y0 = std::max(0, static_cast<int>(std::floor(cell_y)));
-const int row_y1 = std::min(static_cast<int>(height_px), static_cast<int>(std::ceil(cell_y + cell_h)));
-const int gx0 = static_cast<int>(std::round(cell_x)) + cached.bearing_x;
-const int gy0 = static_cast<int>(std::round(cell_y + baseline)) + cached.bearing_y; const int ry_begin = std::max(0, row_y0 - gy0);
-const int ry_end = std::min(static_cast<int>(cached.h), row_y1 - gy0); const int rx_begin = std::max(0, -gx0);
-const int rx_end = std::min(static_cast<int>(cached.w), static_cast<int>(width_px) - gx0);
-const uint8_t* slab = font->alpha_slab.data() + cached.slab_offset; const uint32_t fg_a = fg.a;
-const uint32_t fg_r = fg.r, fg_g = fg.g, fg_b = fg.b; for (int ry = ry_begin; ry < ry_end; ++ry) {
-const uint8_t* srow = slab + static_cast<size_t>(ry) * cached.w;
-uint8_t* drow = rgba_pixels + static_cast<size_t>(gy0 + ry) * stride_bytes + static_cast<size_t>(gx0) * 4u; if (fg_a == 255u) {
-for (int rx = rx_begin; rx < rx_end; ++rx) { const uint32_t a = srow[rx]; if (a == 0u) continue;
-uint8_t* p = drow + static_cast<size_t>(rx) * 4u; if (a == 255u) { p[0] = static_cast<uint8_t>(fg_r); p[1] = static_cast<uint8_t>(fg_g);
-p[2] = static_cast<uint8_t>(fg_b); p[3] = 255u; } else if (p[3] == 255u) { const uint32_t inv = 255u - a;
-p[0] = static_cast<uint8_t>((fg_r * a + p[0] * inv + 128u) >> 8u); p[1] = static_cast<uint8_t>((fg_g * a + p[1] * inv + 128u) >> 8u);
-p[2] = static_cast<uint8_t>((fg_b * a + p[2] * inv + 128u) >> 8u); } else { blend_pixel_fast(p, fg, a); } } } else {
-for (int rx = rx_begin; rx < rx_end; ++rx) { const uint8_t a = srow[rx];
-if (a != 0) blend_pixel_fast(drow + static_cast<size_t>(rx) * 4u, fg, a); } } } } if ((gl.style_flags & 4u) != 0) {
-const float span_w = static_cast<float>(std::max<uint8_t>(1, gl.cell_span)) * cell_w;
-const int uy = static_cast<int>(std::round(cell_y + baseline + 2.0f)); fill_rect_span_fast(rgba_pixels, width_px, height_px, stride_bytes,
-static_cast<int>(std::floor(cell_x)), uy, static_cast<int>(std::ceil(cell_x + span_w)), uy + 1, fg); } } } if (batch->images) {
-for (uint32_t i = 0; i < batch->image_count; ++i) { const auto& im = batch->images[i]; if (im.z_index >= 0 && im.rgba_ptr) {
-blit_rgba_on_buffer(rgba_pixels, width_px, height_px, stride_bytes, im.dst_px, im.rgba_ptr, im.width_px, im.height_px); } } }
-draw_bg_layer(1); draw_bg_layer(2); return true; } bool kova_pal_draw_mono_grid( kova_pal_surface_t* surface, kova_pal_mono_font_t* font,
-const kova_mono_grid_batch_c_t* batch) { if (!surface) return false;
-return kova_pal_draw_mono_grid_rgba(surface->rgba, surface->width, surface->height, surface->stride, font, batch); }
-bool kova_pal_draw_mono_grid_to_texture( kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex, kova_pal_mono_font_t* font,
-const kova_mono_grid_batch_c_t* batch) { auto* rec = lookup_texture(dev, tex); if (!rec) return false;
-return kova_pal_draw_mono_grid_rgba(rec->rgba.data(), rec->width, rec->height, rec->width * 4u, font, batch); }
+void kova_pal_surface_destroy(kova_pal_surface_t* surface) { delete surface; } static void apply_linear_scroll_memmove(uint8_t* rgba_pixels, uint32_t height_px, uint32_t stride_bytes,
+                                        uint32_t band_y0, uint32_t band_y1, int32_t delta_rows, uint32_t cell_h_px) {
+    if (!rgba_pixels || band_y0 >= band_y1 || band_y1 > height_px || delta_rows == 0 || cell_h_px == 0) return;
+    const uint32_t band_h = band_y1 - band_y0;
+    const uint32_t abs_rows = static_cast<uint32_t>(delta_rows > 0 ? delta_rows : -delta_rows);
+    const uint32_t shift_px = abs_rows * cell_h_px;
+    if (shift_px == 0 || shift_px >= band_h) return;
+    const size_t move_bytes = static_cast<size_t>(band_h - shift_px) * stride_bytes;
+    if (delta_rows > 0) {
+        std::memmove(rgba_pixels + static_cast<size_t>(band_y0) * stride_bytes,
+                     rgba_pixels + static_cast<size_t>(band_y0 + shift_px) * stride_bytes,
+                     move_bytes);
+    } else {
+        std::memmove(rgba_pixels + static_cast<size_t>(band_y0 + shift_px) * stride_bytes,
+                     rgba_pixels + static_cast<size_t>(band_y0) * stride_bytes,
+                     move_bytes);
+    }
+}
+
+static bool draw_mono_grid_impl(uint8_t* rgba_pixels, uint32_t width_px, uint32_t height_px, uint32_t stride_bytes,
+                                kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch,
+                                const RingRowMap& ring) {
+    if (!rgba_pixels || !font || !batch || width_px == 0 || height_px == 0 || stride_bytes < width_px * 4u) return false;
+    const float cell_w = (batch->cell_w_px > 0.0f) ? batch->cell_w_px : font->cell_w_px;
+    const float cell_h = (batch->cell_h_px > 0.0f) ? batch->cell_h_px : font->cell_h_px;
+    const float baseline = (batch->baseline_px > 0.0f) ? batch->baseline_px : font->baseline_px;
+    const float pad = batch->padding_px;
+    const kova_ui_rgba_c_t def_bg = unpack_rgba8_be(batch->default_bg_rgba8);
+    if (batch->full_clear || !batch->dirty_row_bitset || batch->dirty_bitset_words == 0) {
+        fill_rect_span_fast(rgba_pixels, width_px, height_px, stride_bytes, 0, 0,
+                            static_cast<int>(width_px), static_cast<int>(height_px), def_bg);
+    } else {
+        for (uint32_t r = 0; r < batch->rows; ++r) {
+            if (!row_is_dirty(batch, r)) continue;
+            const int y0 = static_cast<int>(std::floor(pad + r * cell_h));
+            const int y1 = static_cast<int>(std::ceil(pad + (r + 1u) * cell_h));
+            const int dy = ring.active ? (ring.phys_y(y0) - y0) : 0;
+            fill_rect_span_fast(rgba_pixels, width_px, height_px, stride_bytes, 0, y0 + dy,
+                                static_cast<int>(width_px), y1 + dy, def_bg);
+        }
+    }
+
+    /* Single-pass bg_spans: draw layer 0 immediately, collect tiny index lists for layers 1 and 2. */
+    uint32_t l1_stack[64], l2_stack[64];
+    uint32_t l1_count = 0, l2_count = 0;
+    std::vector<uint32_t> l1_heap, l2_heap;
+    auto draw_one_span = [&](const kova_mono_bg_span_c_t& sp) {
+        const float raw_y = pad + static_cast<float>(sp.row) * cell_h;
+        const int dy = ring.active ? (ring.phys_y(static_cast<int>(std::floor(raw_y))) - static_cast<int>(std::floor(raw_y))) : 0;
+        const kova_ui_rect_c_t r{pad + static_cast<float>(sp.start_col) * cell_w, raw_y + static_cast<float>(dy),
+                                 static_cast<float>(sp.span_cols) * cell_w, cell_h};
+        fill_rounded_rect_on_buffer(rgba_pixels, width_px, height_px, stride_bytes, r, sp.radius_px, unpack_rgba8_be(sp.rgba8));
+    };
+    if (batch->bg_spans && batch->bg_span_count > 0) {
+        for (uint32_t i = 0; i < batch->bg_span_count; ++i) {
+            const auto& sp = batch->bg_spans[i];
+            if (sp.span_cols == 0 || !row_is_dirty(batch, sp.row)) continue;
+            if (sp.layer == 0u) {
+                draw_one_span(sp);
+            } else if (sp.layer == 1u) {
+                if (l1_count < 64u) l1_stack[l1_count++] = i;
+                else l1_heap.push_back(i);
+            } else if (sp.layer == 2u) {
+                if (l2_count < 64u) l2_stack[l2_count++] = i;
+                else l2_heap.push_back(i);
+            }
+        }
+    }
+
+    if (batch->images) {
+        for (uint32_t i = 0; i < batch->image_count; ++i) {
+            const auto& im = batch->images[i];
+            if (im.z_index < 0 && im.rgba_ptr) {
+                blit_rgba_on_buffer_ring(rgba_pixels, width_px, height_px, stride_bytes,
+                                         im.dst_px, im.rgba_ptr, im.width_px, im.height_px, ring);
+            }
+        }
+    }
+
+    if (batch->glyphs) {
+        for (uint32_t i = 0; i < batch->glyph_count; ++i) {
+            const auto& gl = batch->glyphs[i];
+            if (!row_is_dirty(batch, gl.row)) continue;
+            const uint8_t style = gl.style_flags & 3u;
+            MonoCachedGlyph cached{};
+            if (gl.ext_cluster_id == 0 && gl.codepoint < 128u) {
+                cached = font->ascii_glyph[style][gl.codepoint];
+                if (!cached.valid) {
+                    const char ch[2] = {static_cast<char>(gl.codepoint), '\0'};
+                    cached = rasterize_mono_utf8(font, style, ch, 1);
+                    font->ascii_glyph[style][gl.codepoint] = cached;
+                }
+            } else if (gl.ext_cluster_id == 0) {
+                const uint64_t key = (static_cast<uint64_t>(style) << 32u) | gl.codepoint;
+                const auto it = font->cp_cache.find(key);
+                if (it != font->cp_cache.end()) {
+                    cached = it->second;
+                } else {
+                    char u8[5];
+                    const size_t n = encode_utf8_cp(gl.codepoint, u8);
+                    cached = rasterize_mono_utf8(font, style, u8, n);
+                    font->cp_cache.emplace(key, cached);
+                }
+            } else if (batch->ext_utf8_pool && (gl.ext_cluster_id - 1u) < batch->ext_utf8_pool_len) {
+                const char* cluster = batch->ext_utf8_pool + (gl.ext_cluster_id - 1u);
+                const size_t max_rem = batch->ext_utf8_pool_len - (gl.ext_cluster_id - 1u);
+                const size_t clen = strnlen(cluster, max_rem);
+                const uint64_t key = (fnv1a_64({cluster, clen}) << 2u) | style;
+                const auto it = font->cluster_cache.find(key);
+                if (it != font->cluster_cache.end()) {
+                    cached = it->second;
+                } else {
+                    cached = rasterize_mono_utf8(font, style, cluster, clen);
+                    font->cluster_cache.emplace(key, cached);
+                }
+            }
+            kova_ui_rgba_c_t fg = unpack_rgba8_be(gl.fg_rgba8);
+            if ((gl.style_flags & 8u) != 0) {
+                fg.a = static_cast<uint8_t>((static_cast<uint32_t>(fg.a) * 165u) / 255u);
+            }
+            const float cell_x = pad + static_cast<float>(gl.col) * cell_w;
+            const float cell_y = pad + static_cast<float>(gl.row) * cell_h;
+            const int row_y0 = std::max(0, static_cast<int>(std::floor(cell_y)));
+            const int row_y1 = std::min(static_cast<int>(height_px), static_cast<int>(std::ceil(cell_y + cell_h)));
+            const int dy = ring.active ? (ring.phys_y(row_y0) - row_y0) : 0;
+            if (!cached.empty && cached.w > 0 && cached.h > 0) {
+                const int gx0 = static_cast<int>(std::round(cell_x)) + cached.bearing_x;
+                const int gy0 = static_cast<int>(std::round(cell_y + baseline)) + cached.bearing_y;
+                const int ry_begin = std::max(0, row_y0 - gy0);
+                const int ry_end = std::min(static_cast<int>(cached.h), row_y1 - gy0);
+                const int rx_begin = std::max(0, -gx0);
+                const int rx_end = std::min(static_cast<int>(cached.w), static_cast<int>(width_px) - gx0);
+                const uint8_t* slab = font->alpha_slab.data() + cached.slab_offset;
+                const uint32_t fg_a = fg.a;
+                const uint32_t fg_r = fg.r, fg_g = fg.g, fg_b = fg.b;
+                for (int ry = ry_begin; ry < ry_end; ++ry) {
+                    const uint8_t* srow = slab + static_cast<size_t>(ry) * cached.w;
+                    uint8_t* drow = rgba_pixels + static_cast<size_t>(gy0 + ry + dy) * stride_bytes + static_cast<size_t>(gx0) * 4u;
+                    if (fg_a == 255u) {
+                        for (int rx = rx_begin; rx < rx_end; ++rx) {
+                            const uint32_t a = srow[rx];
+                            if (a == 0u) continue;
+                            uint8_t* p = drow + static_cast<size_t>(rx) * 4u;
+                            if (a == 255u) {
+                                p[0] = static_cast<uint8_t>(fg_r); p[1] = static_cast<uint8_t>(fg_g);
+                                p[2] = static_cast<uint8_t>(fg_b); p[3] = 255u;
+                            } else if (p[3] == 255u) {
+                                const uint32_t inv = 255u - a;
+                                p[0] = static_cast<uint8_t>((fg_r * a + p[0] * inv + 128u) >> 8u);
+                                p[1] = static_cast<uint8_t>((fg_g * a + p[1] * inv + 128u) >> 8u);
+                                p[2] = static_cast<uint8_t>((fg_b * a + p[2] * inv + 128u) >> 8u);
+                            } else {
+                                blend_pixel_fast(p, fg, a);
+                            }
+                        }
+                    } else {
+                        for (int rx = rx_begin; rx < rx_end; ++rx) {
+                            const uint8_t a = srow[rx];
+                            if (a != 0) blend_pixel_fast(drow + static_cast<size_t>(rx) * 4u, fg, a);
+                        }
+                    }
+                }
+            }
+            if ((gl.style_flags & 4u) != 0) {
+                const float span_w = static_cast<float>(std::max<uint8_t>(1, gl.cell_span)) * cell_w;
+                const int uy = static_cast<int>(std::round(cell_y + baseline + 2.0f));
+                const int puy = ring.active ? ring.phys_y(uy) : uy;
+                fill_rect_span_fast(rgba_pixels, width_px, height_px, stride_bytes,
+                                    static_cast<int>(std::floor(cell_x)), puy,
+                                    static_cast<int>(std::ceil(cell_x + span_w)), puy + 1, fg);
+            }
+        }
+    }
+
+    if (batch->images) {
+        for (uint32_t i = 0; i < batch->image_count; ++i) {
+            const auto& im = batch->images[i];
+            if (im.z_index >= 0 && im.rgba_ptr) {
+                blit_rgba_on_buffer_ring(rgba_pixels, width_px, height_px, stride_bytes,
+                                         im.dst_px, im.rgba_ptr, im.width_px, im.height_px, ring);
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < l1_count; ++i) draw_one_span(batch->bg_spans[l1_stack[i]]);
+    for (uint32_t idx : l1_heap) draw_one_span(batch->bg_spans[idx]);
+    for (uint32_t i = 0; i < l2_count; ++i) draw_one_span(batch->bg_spans[l2_stack[i]]);
+    for (uint32_t idx : l2_heap) draw_one_span(batch->bg_spans[idx]);
+    return true;
+}
+
+bool kova_pal_draw_mono_grid_rgba_scroll(uint8_t* rgba_pixels, uint32_t width_px, uint32_t height_px, uint32_t stride_bytes,
+                                         kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch,
+                                         const kova_mono_grid_scroll_c_t* scroll) {
+    if (!rgba_pixels || !font || !batch || width_px == 0 || height_px == 0 || stride_bytes < width_px * 4u) return false;
+    const bool is_full = batch->full_clear || !batch->dirty_row_bitset || batch->dirty_bitset_words == 0;
+    if (!is_full && scroll && scroll->scroll_delta_rows != 0 && batch->rows > 0) {
+        const float cell_h = (batch->cell_h_px > 0.0f) ? batch->cell_h_px : font->cell_h_px;
+        const uint32_t vp_start = std::min(scroll->viewport_row_start, batch->rows);
+        const uint32_t vp_max = batch->rows - vp_start;
+        const uint32_t vp_rows = (scroll->viewport_rows > 0) ? std::min(scroll->viewport_rows, vp_max) : vp_max;
+        if (vp_rows > 0 && std::abs(scroll->scroll_delta_rows) < static_cast<int32_t>(vp_rows) && cell_h >= 1.0f) {
+            const uint32_t cell_h_u = static_cast<uint32_t>(std::round(cell_h));
+            const uint32_t y0 = static_cast<uint32_t>(std::max(0, static_cast<int>(std::floor(batch->padding_px + vp_start * cell_h))));
+            const uint32_t y1 = std::min(height_px, static_cast<uint32_t>(std::ceil(batch->padding_px + (vp_start + vp_rows) * cell_h)));
+            apply_linear_scroll_memmove(rgba_pixels, height_px, stride_bytes, y0, y1, scroll->scroll_delta_rows, cell_h_u);
+        }
+    }
+    RingRowMap identity{};
+    return draw_mono_grid_impl(rgba_pixels, width_px, height_px, stride_bytes, font, batch, identity);
+}
+
+bool kova_pal_draw_mono_grid_rgba(uint8_t* rgba_pixels, uint32_t width_px, uint32_t height_px, uint32_t stride_bytes,
+                                  kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch) {
+    return kova_pal_draw_mono_grid_rgba_scroll(rgba_pixels, width_px, height_px, stride_bytes, font, batch, nullptr);
+}
+
+bool kova_pal_draw_mono_grid_scroll(kova_pal_surface_t* surface, kova_pal_mono_font_t* font,
+                                    const kova_mono_grid_batch_c_t* batch, const kova_mono_grid_scroll_c_t* scroll) {
+    if (!surface) return false;
+    return kova_pal_draw_mono_grid_rgba_scroll(surface->rgba, surface->width, surface->height, surface->stride, font, batch, scroll);
+}
+
+bool kova_pal_draw_mono_grid(kova_pal_surface_t* surface, kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch) {
+    return kova_pal_draw_mono_grid_scroll(surface, font, batch, nullptr);
+}
+
+bool kova_pal_draw_mono_grid_to_texture_scroll(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
+                                               kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch,
+                                               const kova_mono_grid_scroll_c_t* scroll) {
+    auto* rec = lookup_texture(dev, tex);
+    if (!rec || !font || !batch) return false;
+    const bool is_full = batch->full_clear || !batch->dirty_row_bitset || batch->dirty_bitset_words == 0;
+    const float cell_h = (batch->cell_h_px > 0.0f) ? batch->cell_h_px : font->cell_h_px;
+    const float pad = batch->padding_px;
+    const bool exact_int_rows = (std::fabs(pad - std::round(pad)) < 1e-4f) &&
+                                (std::fabs(cell_h - std::round(cell_h)) < 1e-4f) &&
+                                (pad >= 0.0f) && (cell_h >= 1.0f);
+    if (is_full) {
+        reset_texture_ring(rec);
+    } else if (scroll && scroll->scroll_delta_rows != 0 && batch->rows > 0) {
+        const uint32_t vp_start = std::min(scroll->viewport_row_start, batch->rows);
+        const uint32_t vp_max = batch->rows - vp_start;
+        const uint32_t vp_rows = (scroll->viewport_rows > 0) ? std::min(scroll->viewport_rows, vp_max) : vp_max;
+        const int32_t delta = scroll->scroll_delta_rows;
+        if (vp_rows > 0 && std::abs(delta) < static_cast<int32_t>(vp_rows)) {
+            const uint32_t pad_u = static_cast<uint32_t>(std::max(0, static_cast<int>(std::round(pad))));
+            const uint32_t cell_h_u = static_cast<uint32_t>(std::max(1, static_cast<int>(std::round(cell_h))));
+            const uint32_t band_y0 = pad_u + vp_start * cell_h_u;
+            const uint32_t band_y1 = band_y0 + vp_rows * cell_h_u;
+            if (exact_int_rows && band_y1 <= rec->height) {
+                if (rec->ring_active && (rec->ring_band_y0 != band_y0 || rec->ring_band_y1 != band_y1)) {
+                    materialize_texture_ring(rec);
+                }
+                const uint32_t band_h = band_y1 - band_y0;
+                if (delta > 0) {
+                    const uint32_t shift_px = static_cast<uint32_t>(delta) * cell_h_u;
+                    rec->ring_origin_y = (rec->ring_origin_y + shift_px) % band_h;
+                } else {
+                    const uint32_t shift_px = (static_cast<uint32_t>(-delta) * cell_h_u) % band_h;
+                    rec->ring_origin_y = (rec->ring_origin_y + band_h - shift_px) % band_h;
+                }
+                rec->ring_band_y0 = band_y0;
+                rec->ring_band_y1 = band_y1;
+                rec->ring_active = (rec->ring_origin_y != 0u);
+            } else {
+                materialize_texture_ring(rec);
+                const uint32_t y0 = static_cast<uint32_t>(std::max(0, static_cast<int>(std::floor(pad + vp_start * cell_h))));
+                const uint32_t y1 = std::min(rec->height, static_cast<uint32_t>(std::ceil(pad + (vp_start + vp_rows) * cell_h)));
+                apply_linear_scroll_memmove(rec->rgba.data(), rec->height, rec->width * 4u, y0, y1, delta, cell_h_u);
+            }
+        }
+    } else if (rec->ring_active && !exact_int_rows) {
+        materialize_texture_ring(rec);
+    }
+    RingRowMap ring{};
+    if (rec->ring_active && rec->ring_origin_y != 0 && rec->ring_band_y0 < rec->ring_band_y1 && rec->ring_band_y1 <= rec->height) {
+        ring.origin_y = rec->ring_origin_y;
+        ring.band_y0 = rec->ring_band_y0;
+        ring.band_y1 = rec->ring_band_y1;
+        ring.band_h = rec->ring_band_y1 - rec->ring_band_y0;
+        ring.active = true;
+    }
+    return draw_mono_grid_impl(rec->rgba.data(), rec->width, rec->height, rec->width * 4u, font, batch, ring);
+}
+
+bool kova_pal_scroll_blit_mono_grid_to_texture(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
+                                               kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch,
+                                               int32_t scroll_delta_rows) {
+    kova_mono_grid_scroll_c_t scroll{scroll_delta_rows, 0u, 0u, 0u};
+    return kova_pal_draw_mono_grid_to_texture_scroll(dev, tex, font, batch, scroll_delta_rows != 0 ? &scroll : nullptr);
+}
+
+bool kova_pal_draw_mono_grid_to_texture(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
+                                        kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch) {
+    return kova_pal_draw_mono_grid_to_texture_scroll(dev, tex, font, batch, nullptr);
+}
+
+void kova_pal_mono_grid_query_pipeline_caps(kova_mono_grid_pipeline_caps_c_t* out_caps) {
+    if (!out_caps) return;
+    out_caps->abi_version = KOVA_MONO_GRID_PIPELINE_ABI_VERSION;
+    out_caps->supports_ring_scroll_blit = true;
+    out_caps->supports_gpu_instanced = false;
+    out_caps->supports_rgba8_color_emoji_atlas = false;
+    out_caps->max_atlas_dim_px = 4096u;
+}
 kova_native_pkg_status_c_t kova_native_pkg_probe_runtime(kova_native_runtime_probe_c_t* out_probe) {
 if (!out_probe) return KOVA_PKG_ERR_INVALID_ARG; std::memset(out_probe, 0, sizeof(*out_probe));
 out_probe->abi_version = KOVA_APP_INFRA_ABI_VERSION; out_probe->ptr_bytes = static_cast<uint32_t>(sizeof(void*));
@@ -476,7 +825,7 @@ bool kova_gpu_texture_create(kova_gpu_device_t* dev, uint32_t width, uint32_t he
 if (!dev || dev->lost || !out_tex || width == 0 || height == 0 || width > 8192 || height > 8192) return false;
 const size_t byte_len = static_cast<size_t>(width) * height * 4u; for (uint32_t i = 0; i < dev->textures.size(); ++i) {
 auto& rec = dev->textures[i]; if (!rec.alive) { rec.generation += 1; rec.device_epoch = dev->device_epoch; rec.width = width;
-rec.height = height; rec.alive = true; rec.rgba.assign(byte_len, 0); dev->active_textures += 1;
+rec.height = height; rec.alive = true; rec.rgba.assign(byte_len, 0); reset_texture_ring(&rec); dev->active_textures += 1;
 *out_tex = {i, rec.generation, rec.device_epoch, width, height}; return true; } }
 const uint32_t slot = static_cast<uint32_t>(dev->textures.size()); TextureRecord rec; rec.generation = 1;
 rec.device_epoch = dev->device_epoch; rec.width = width; rec.height = height; rec.alive = true; rec.rgba.assign(byte_len, 0);
@@ -484,15 +833,15 @@ dev->textures.push_back(std::move(rec)); dev->active_textures += 1; *out_tex = {
 bool kova_gpu_texture_resize(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t* inout_tex, uint32_t new_width, uint32_t new_height) {
 if (!inout_tex || new_width == 0 || new_height == 0 || new_width > 8192 || new_height > 8192) return false;
 auto* rec = lookup_texture(dev, *inout_tex); if (!rec) return false; rec->width = new_width; rec->height = new_height;
-rec->rgba.assign(static_cast<size_t>(new_width) * new_height * 4u, 0); inout_tex->width = new_width; inout_tex->height = new_height;
+rec->rgba.assign(static_cast<size_t>(new_width) * new_height * 4u, 0); reset_texture_ring(rec); inout_tex->width = new_width; inout_tex->height = new_height;
 return true; } bool kova_gpu_texture_release(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex) {
 auto* rec = lookup_texture(dev, tex); if (!rec) return false; rec->alive = false; rec->generation += 1; rec->rgba.clear();
-rec->rgba.shrink_to_fit(); if (dev->active_textures > 0) dev->active_textures -= 1; return true; }
+rec->rgba.shrink_to_fit(); reset_texture_ring(rec); if (dev->active_textures > 0) dev->active_textures -= 1; return true; }
 bool kova_gpu_clear_texture(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex, kova_ui_rgba_c_t clear_color) {
-auto* rec = lookup_texture(dev, tex); if (!rec) return false; const uint32_t word = pack_rgba_native(clear_color);
+auto* rec = lookup_texture(dev, tex); if (!rec) return false; reset_texture_ring(rec); const uint32_t word = pack_rgba_native(clear_color);
 std::fill_n(reinterpret_cast<uint32_t*>(rec->rgba.data()), static_cast<size_t>(rec->width) * rec->height, word); return true; }
 bool kova_gpu_render_triangle(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex, kova_gpu_vertex2d_c_t v0, kova_gpu_vertex2d_c_t v1,
-kova_gpu_vertex2d_c_t v2) { auto* rec = lookup_texture(dev, tex); if (!rec) return false;
+kova_gpu_vertex2d_c_t v2) { auto* rec = lookup_texture(dev, tex); if (!rec) return false; if (rec->ring_active) materialize_texture_ring(rec);
 const auto edge = [](float ax, float ay, float bx, float by, float px, float py) -> float {
 return (px - ax) * (by - ay) - (py - ay) * (bx - ax); }; const float area = edge(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y);
 if (std::fabs(area) < 1e-4f) return false; const int min_x = std::max(0, static_cast<int>(std::floor(std::min({v0.x, v1.x, v2.x}))));
@@ -513,14 +862,21 @@ static_cast<uint8_t>(std::clamp((aa * inv) * (hits / 4.0f) + 0.5f, 0.0f, 255.0f)
 blend_pixel_fast(rec->rgba.data() + (static_cast<size_t>(y) * rec->width + x) * 4u, s); } } } return true; }
 bool kova_gpu_texture_readback_rgba(const kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex, uint8_t* out_rgba, size_t buf_len) {
 const auto* rec = lookup_texture_const(dev, tex); if (!rec || !out_rgba || buf_len < rec->rgba.size()) return false;
-std::memcpy(out_rgba, rec->rgba.data(), rec->rgba.size()); return true; }
+readback_texture_linear(rec, out_rgba); return true; }
 size_t kova_gpu_texture_encode_png(const kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex, uint8_t* out_png, size_t buf_cap) {
 const auto* rec = lookup_texture_const(dev, tex); if (!rec) return 0;
-const auto bytes = encode_rgba_to_png(rec->rgba.data(), rec->width, rec->height);
+std::vector<uint8_t> linear_tmp;
+const uint8_t* src = rec->rgba.data();
+if (rec->ring_active && rec->ring_origin_y != 0) {
+    linear_tmp.resize(rec->rgba.size());
+    readback_texture_linear(rec, linear_tmp.data());
+    src = linear_tmp.data();
+}
+const auto bytes = encode_rgba_to_png(src, rec->width, rec->height);
 if (out_png && buf_cap >= bytes.size() && !bytes.empty()) { std::memcpy(out_png, bytes.data(), bytes.size()); } return bytes.size(); }
 uint32_t kova_gpu_simulate_device_lost(kova_gpu_device_t* dev, const char* reason) { if (!dev) return 0; dev->lost = true;
 dev->lost_reason = reason ? reason : "driver_reset"; const uint32_t invalidated = dev->active_textures; for (auto& rec : dev->textures) {
-if (rec.alive) { rec.alive = false; rec.generation += 1; rec.rgba.clear(); } } dev->active_textures = 0;
+if (rec.alive) { rec.alive = false; rec.generation += 1; rec.rgba.clear(); reset_texture_ring(&rec); } } dev->active_textures = 0;
 for (auto& [_, slot] : dev->surface_slots) slot.alive = false; return invalidated; }
 uint32_t kova_gpu_recover_device(kova_gpu_device_t* dev) { if (!dev) return 0; dev->device_epoch += 1; dev->lost = false;
 dev->lost_reason.clear(); return dev->device_epoch; } kova_glyph_atlas_t* kova_glyph_atlas_create(uint32_t width, uint32_t height) {
@@ -860,10 +1216,12 @@ auto it = dev->surface_slots.find(slot_id); if (it == dev->surface_slots.end() |
 bool kova_render_2d_fill_rounded_rect(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
 kova_ui_rect_c_t rect, float radius, kova_ui_rgba_c_t color) { auto* rec = lookup_texture(dev, tex);
 if (!rec || rect.w <= 0.0f || rect.h <= 0.0f) return false;
+if (rec->ring_active) materialize_texture_ring(rec);
 fill_rounded_rect_on_buffer(rec->rgba.data(), rec->width, rec->height, rec->width * 4u, rect, radius, color); return true; }
 bool kova_render_2d_stroke_border(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
 kova_ui_rect_c_t rect, float radius, float border_width, kova_ui_rgba_c_t color) { auto* rec = lookup_texture(dev, tex);
 if (!rec || rect.w <= 0.0f || rect.h <= 0.0f || border_width <= 0.0f) return false;
+if (rec->ring_active) materialize_texture_ring(rec);
 if (radius <= 0.05f) {
     const int x0 = std::max(0, static_cast<int>(std::floor(rect.x + 0.001f)));
     const int y0 = std::max(0, static_cast<int>(std::floor(rect.y + 0.001f)));
@@ -893,10 +1251,12 @@ blend_pixel_fast(rec->rgba.data() + (static_cast<size_t>(y) * rec->width + x) * 
 } return true; } bool kova_render_2d_blit_rgba_image(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
 kova_ui_rect_c_t dst_rect, const uint8_t* rgba_pixels, uint32_t img_w, uint32_t img_h) { auto* rec = lookup_texture(dev, tex);
 if (!rec || !rgba_pixels || img_w == 0 || img_h == 0 || dst_rect.w <= 0.0f || dst_rect.h <= 0.0f) return false;
+if (rec->ring_active) materialize_texture_ring(rec);
 blit_rgba_on_buffer(rec->rgba.data(), rec->width, rec->height, rec->width * 4u, dst_rect, rgba_pixels, img_w, img_h); return true; }
 bool kova_render_2d_draw_glyph_run(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
 kova_glyph_atlas_t* atlas, const char* font_family, float font_size_px, float x, float y, const char* utf8_text, size_t utf8_len,
 kova_ui_rgba_c_t color) { auto* rec = lookup_texture(dev, tex); if (!rec || !atlas || !utf8_text || utf8_len == 0) return false;
+if (rec->ring_active) materialize_texture_ring(rec);
 kova_shaped_glyph_c_t stack_buf[64]; std::vector<kova_shaped_glyph_c_t> heap_buf; kova_shaped_glyph_c_t* glyphs = stack_buf;
 size_t n = kova_glyph_atlas_shape_run(atlas, font_family, font_size_px, 1.0f, utf8_text, utf8_len, stack_buf, 64); if (n > 64) {
 heap_buf.resize(n); glyphs = heap_buf.data();
@@ -923,12 +1283,20 @@ slot.scissor_clip.y + slot.scissor_clip.h}); if (cx1 <= cx0 || cy1 <= cy0) conti
 const int ix0 = static_cast<int>(std::floor(cx0)), iy0 = static_cast<int>(std::floor(cy0));
 const int ix1 = std::min(static_cast<int>(viewport_w), static_cast<int>(std::ceil(cx1)));
 const int iy1 = std::min(static_cast<int>(viewport_h), static_cast<int>(std::ceil(cy1)));
-const uint32_t op255 = static_cast<uint32_t>(std::clamp(slot.opacity, 0.0f, 1.0f) * 255.0f + 0.5f); for (int py = iy0; py < iy1; ++py) {
+const uint32_t op255 = static_cast<uint32_t>(std::clamp(slot.opacity, 0.0f, 1.0f) * 255.0f + 0.5f);
+RingRowMap tex_ring{};
+if (tex->ring_active && tex->ring_origin_y != 0 && tex->ring_band_y0 < tex->ring_band_y1 && tex->ring_band_y1 <= tex->height) {
+    tex_ring.origin_y = tex->ring_origin_y; tex_ring.band_y0 = tex->ring_band_y0;
+    tex_ring.band_y1 = tex->ring_band_y1; tex_ring.band_h = tex->ring_band_y1 - tex->ring_band_y0;
+    tex_ring.active = true;
+}
+for (int py = iy0; py < iy1; ++py) {
 const float u_y = ((static_cast<float>(py) + 0.5f) - slot.logical_bounds.y) / slot.logical_bounds.h;
 if (u_y < 0.0f || u_y >= 1.0f) continue; const uint32_t sy = std::min(tex->height - 1, static_cast<uint32_t>(u_y * tex->height));
+const uint32_t phys_sy = static_cast<uint32_t>(tex_ring.phys_y(static_cast<int>(sy)));
 for (int px = ix0; px < ix1; ++px) { const float u_x = ((static_cast<float>(px) + 0.5f) - slot.logical_bounds.x) / slot.logical_bounds.w;
 if (u_x < 0.0f || u_x >= 1.0f) continue; const uint32_t sx = std::min(tex->width - 1, static_cast<uint32_t>(u_x * tex->width));
-const uint8_t* sp = tex->rgba.data() + (static_cast<size_t>(sy) * tex->width + sx) * 4u;
+const uint8_t* sp = tex->rgba.data() + (static_cast<size_t>(phys_sy) * tex->width + sx) * 4u;
 blend_pixel_fast(out_rgba + (static_cast<size_t>(py) * viewport_w + px) * 4u, {sp[0], sp[1], sp[2], sp[3]}, op255); } } } return true; }
 size_t kova_composite_surface_slots_png(const kova_gpu_device_t* dev, uint32_t viewport_w, uint32_t viewport_h, kova_ui_rgba_c_t backdrop,
 uint8_t* out_png, size_t buf_cap) { if (!dev || viewport_w == 0 || viewport_h == 0) return 0;

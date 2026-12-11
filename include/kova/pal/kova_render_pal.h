@@ -24,6 +24,64 @@ uint32_t width_px, uint32_t height_px, uint32_t stride_bytes); void kova_pal_sur
 bool kova_pal_draw_mono_grid( kova_pal_surface_t* surface, kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch);
 bool kova_pal_draw_mono_grid_rgba( uint8_t* rgba_pixels, uint32_t width_px, uint32_t height_px, uint32_t stride_bytes,
 kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch);
+typedef struct {
+    int32_t  scroll_delta_rows;  /* >0: shift content UP (expose bottom); <0: shift DOWN (expose top); 0: none */
+    uint32_t viewport_row_start; /* first logical row of scroll band (default 0) */
+    uint32_t viewport_rows;      /* number of logical rows in scroll band (0 => batch->rows) */
+    uint32_t flags;              /* reserved (0) */
+} kova_mono_grid_scroll_c_t;
+bool kova_pal_draw_mono_grid_scroll(kova_pal_surface_t* surface, kova_pal_mono_font_t* font,
+    const kova_mono_grid_batch_c_t* batch, const kova_mono_grid_scroll_c_t* scroll);
+bool kova_pal_draw_mono_grid_rgba_scroll(uint8_t* rgba_pixels, uint32_t width_px, uint32_t height_px, uint32_t stride_bytes,
+    kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch, const kova_mono_grid_scroll_c_t* scroll);
+
+/* Reserved GPU Instanced MonoGridPipeline Contract (ABI v1): MonoBgSpanC[] + MonoGlyphInstC[] + shared R8/RGBA8 Glyph Atlas. */
+#define KOVA_MONO_GRID_PIPELINE_ABI_VERSION 1u
+typedef enum {
+    KOVA_MONO_ATLAS_R8    = 1,
+    KOVA_MONO_ATLAS_RGBA8 = 2,
+} kova_mono_atlas_format_c_t;
+typedef struct {
+    uint16_t atlas_x;
+    uint16_t atlas_y;
+    uint16_t width_px;
+    uint16_t height_px;
+    int16_t  bearing_x;
+    int16_t  bearing_y;
+    uint8_t  atlas_format; /* kova_mono_atlas_format_c_t */
+    uint8_t  reserved;
+} kova_mono_atlas_region_c_t;
+typedef struct {
+    uint32_t abi_version;
+    uint32_t viewport_width_px;
+    uint32_t viewport_height_px;
+    uint32_t cols;
+    uint32_t rows;
+    float    padding_px;
+    float    cell_w_px;
+    float    cell_h_px;
+    float    baseline_px;
+    uint32_t default_bg_rgba8;
+    uint32_t ring_origin_y_px;
+    uint32_t ring_band_y0_px;
+    uint32_t ring_band_y1_px;
+    const kova_mono_bg_span_c_t*    bg_spans;
+    uint32_t                        bg_span_count;
+    const kova_mono_glyph_inst_c_t* glyphs;
+    uint32_t                        glyph_count;
+    uint32_t atlas_width_px;
+    uint32_t atlas_height_px;
+    uint32_t atlas_format; /* kova_mono_atlas_format_c_t */
+    uint64_t atlas_upload_epoch;
+} kova_mono_grid_pipeline_desc_c_t;
+typedef struct {
+    uint32_t abi_version;
+    bool     supports_ring_scroll_blit;
+    bool     supports_gpu_instanced;
+    bool     supports_rgba8_color_emoji_atlas;
+    uint32_t max_atlas_dim_px;
+} kova_mono_grid_pipeline_caps_c_t;
+void kova_pal_mono_grid_query_pipeline_caps(kova_mono_grid_pipeline_caps_c_t* out_caps);
 #ifdef __cplusplus
 }
 #endif

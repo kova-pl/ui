@@ -87,6 +87,10 @@ float m01; float m10; float m11; float tx; float ty; } kova_transform2d_c_t; boo
 kova_transform2d_c_t world_from_local, kova_ui_rect_c_t local_bounds, kova_ui_rect_c_t ancestor_world_clip, float world_x, float world_y,
 float* out_local_x, float* out_local_y); bool kova_pal_draw_mono_grid_to_texture( kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
 kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch);
+bool kova_pal_draw_mono_grid_to_texture_scroll(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
+kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch, const kova_mono_grid_scroll_c_t* scroll);
+bool kova_pal_scroll_blit_mono_grid_to_texture(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
+kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch, int32_t scroll_delta_rows);
 #ifdef __cplusplus
 }
 #endif
