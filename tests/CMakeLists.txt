@@ -25,10 +25,12 @@ endfunction()
 # Black-box CLI & dynamic-dlopen test support harness (test-only, excluded from production LOC).
 add_library(kova_test_support STATIC
     support/kova_client.cpp
-    support/agent_stream.cpp)
+    support/agent_stream.cpp
+    "${PROJECT_SOURCE_DIR}/third_party/yyjson/yyjson.c")
 target_include_directories(kova_test_support PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/support"
-    "${PROJECT_SOURCE_DIR}/include")
+    "${PROJECT_SOURCE_DIR}/include"
+    "${PROJECT_SOURCE_DIR}/third_party/yyjson")
 target_link_libraries(kova_test_support PUBLIC kova_ui_runtime)
 target_compile_features(kova_test_support PUBLIC cxx_std_20)
 target_compile_definitions(kova_test_support PUBLIC KOVA_UI_SOURCE_ROOT="${PROJECT_SOURCE_DIR}")
@@ -311,3 +313,15 @@ if(Python3_Interpreter_FOUND)
             ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN}")
     endif()
 endif()
+
+# De-C++ Wave 2 quantitative budget & frozen-ABI gate + frozen surfaces contracts (KOV-1503).
+add_test(NAME kova_decpp_budget_gate
+    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/check_decpp_budget.py" --strict)
+set_tests_properties(kova_decpp_budget_gate PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 30)
+
+add_test(NAME kova_surfaces_contracts_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_surface_contracts.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+set_tests_properties(kova_surfaces_contracts_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 90
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")

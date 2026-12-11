@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""De-C++ Wave 2 quantitative ratchet, frozen-ABI SHA-256, and dependency gate (P-KOV-166)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+NATIVE_EXTS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm"}
+
+
+def count_lines(root: Path) -> int:
+    if not root.exists():
+        return 0
+    if root.is_file():
+        return len(root.read_bytes().splitlines()) if root.suffix in NATIVE_EXTS else 0
+    total = 0
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and p.suffix in NATIVE_EXTS:
+            total += len(p.read_bytes().splitlines())
+    return total
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify kova-pl/ui De-C++ Wave 2 budgets and frozen ABIs.")
+    parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[1]))
+    parser.add_argument("--config", default=None)
+    parser.add_argument("--strict", action="store_true", help="Fail on any budget or invariant violation.")
+    args = parser.parse_args()
+
+    repo = Path(args.repo_root).resolve()
+    cfg_path = Path(args.config) if args.config else repo / "scripts" / "decpp_budget.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    errors: list[str] = []
+
+    for rel, expected_sha in cfg.get("frozen_sha256", {}).items():
+        fp = repo / rel
+        if not fp.is_file():
+            errors.append(f"missing frozen file: {rel}")
+            continue
+        actual_sha = sha256_file(fp)
+        if actual_sha != expected_sha:
+            errors.append(f"frozen SHA-256 mismatch for {rel}: expected {expected_sha}, got {actual_sha}")
+
+    budgets = cfg["budgets"]
+    measured = {
+        "src_native_total": (count_lines(repo / "src"), budgets["src_native_total_max"]),
+        "src_pal": (count_lines(repo / "src" / "pal"), budgets["src_pal_max"]),
+        "src_ui": (count_lines(repo / "src" / "ui"), budgets["src_ui_max"]),
+        "src_ui_host": (count_lines(repo / "src" / "ui_host"), budgets["src_ui_host_max"]),
+        "src_runtime": (count_lines(repo / "src" / "runtime"), budgets["src_runtime_max"]),
+        "include_kova": (count_lines(repo / "include" / "kova"), budgets["include_kova_max"]),
+        "include_kova_ui": (count_lines(repo / "include" / "kova" / "ui"), budgets["include_kova_ui_max"]),
+        "include_kova_ui_host": (count_lines(repo / "include" / "kova" / "ui_host"), budgets["include_kova_ui_host_max"]),
+        "tests_native": (count_lines(repo / "tests"), budgets["tests_native_max"]),
+        "third_party_yyjson": (count_lines(repo / "third_party" / "yyjson"), budgets["third_party_yyjson_max"]),
+    }
+
+    print(f"[decpp-gate] milestone={cfg.get('milestone', '?')}")
+    for key, (val, cap) in measured.items():
+        status = "OK" if val <= cap else "OVER"
+        print(f"  {key:22s}: {val:6d} / {cap:6d} [{status}]")
+        if val > cap:
+            errors.append(f"budget exceeded for {key}: {val} > {cap}")
+
+    if budgets["src_ui_max"] == 0 and (repo / "src" / "ui").exists():
+        if any((repo / "src" / "ui").rglob("*")):
+            errors.append("src/ui directory still contains files despite 0 LOC budget")
+    if budgets["include_kova_ui_max"] == 0 and (repo / "include" / "kova" / "ui").exists():
+        if any((repo / "include" / "kova" / "ui").rglob("*")):
+            errors.append("include/kova/ui directory still contains files despite 0 LOC budget")
+    if budgets["third_party_yyjson_max"] == 0 and (repo / "third_party" / "yyjson").exists():
+        errors.append("third_party/yyjson directory still exists despite 0 LOC budget")
+
+    root_cmake = (repo / "CMakeLists.txt").read_text(encoding="utf-8")
+    if cfg.get("forbid_production_yyjson", False):
+        if "kova_yyjson" in root_cmake:
+            errors.append("root CMakeLists.txt must not define or link kova_yyjson in production targets")
+        for prod_dir in (repo / "src", repo / "include"):
+            for fp in prod_dir.rglob("*"):
+                if fp.is_file() and fp.suffix in NATIVE_EXTS and "yyjson" in fp.read_text(encoding="utf-8"):
+                    errors.append(f"production source references yyjson: {fp.relative_to(repo)}")
+
+    if cfg.get("forbid_production_icu", False):
+        if "ICU::" in root_cmake or "find_package(ICU" in root_cmake:
+            errors.append("root CMakeLists.txt must not reference ICU::* or find_package(ICU)")
+        for prod_dir in (repo / "src", repo / "include"):
+            for fp in prod_dir.rglob("*"):
+                if fp.is_file() and fp.suffix in NATIVE_EXTS:
+                    txt = fp.read_text(encoding="utf-8")
+                    if "unicode/u" in txt or "icu.h" in txt:
+                        errors.append(f"production source references ICU headers: {fp.relative_to(repo)}")
+
+    scene_pal = (repo / "include" / "kova" / "pal" / "kova_scene_pal.h").read_text(encoding="utf-8")
+    if "kova/ui/" in scene_pal:
+        errors.append("include/kova/pal/kova_scene_pal.h must not depend on include/kova/ui/*")
+
+    if errors:
+        for err in errors:
+            print(f"[decpp-gate] ERROR: {err}", file=sys.stderr)
+        if args.strict or True:
+            return 1
+    print("[decpp-gate] PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
