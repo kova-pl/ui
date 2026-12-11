@@ -1,0 +1,626 @@
+//! Pure-Kova zero-allocation implementation of include/kova/runtime/rt_view_sandbox.h.
+//! Provides KVPK v1 Ed25519 package envelope verification, modal view node/depth/step
+//! budget accounting, and DNS/IPv4/IPv6 URL egress sandboxing.
+
+package x.runtime.view_sandbox
+
+pub const KOVA_VPKG_VERSION: u8 = 1
+pub const KOVA_VPKG_KEY_ID_SIZE: usize = 8
+pub const KOVA_ED25519_PUBLIC_KEY_SIZE: usize = 32
+pub const KOVA_ED25519_SIGNATURE_SIZE: usize = 64
+pub const KOVA_VPKG_HEADER_SIZE: usize = 85
+pub const TRUSTED_ROOT_STRIDE: usize = 40
+
+pub const KOVA_VPKG_OK: i32 = 0
+pub const KOVA_VPKG_ERR_FORMAT: i32 = 1
+pub const KOVA_VPKG_ERR_UNTRUSTED_KEY: i32 = 2
+pub const KOVA_VPKG_ERR_BAD_SIG: i32 = 3
+
+pub const KOVA_VIEW_DEFAULT_MAX_NODES: u32 = 200000
+pub const KOVA_VIEW_DEFAULT_MAX_DEPTH: u32 = 1024
+pub const KOVA_VIEW_DEFAULT_MAX_EVENT_STEPS: u32 = 100000
+
+pub const KOVA_VBUDGET_OK: i32 = 0
+pub const KOVA_VBUDGET_NODE_LIMIT: i32 = 1
+pub const KOVA_VBUDGET_DEPTH_LIMIT: i32 = 2
+pub const KOVA_VBUDGET_STEP_LIMIT: i32 = 3
+pub const KOVA_VBUDGET_EGRESS_DENIED: i32 = 4
+
+@repr(c)
+pub struct KovaViewPackageC {
+    pub manifest: usize,
+    pub manifest_len: usize,
+    pub payload: usize,
+    pub payload_len: usize,
+}
+
+@repr(c)
+pub struct KovaViewBudgetC {
+    pub max_view_nodes: u32,
+    pub live_view_nodes: u32,
+    pub max_view_depth: u32,
+    pub current_depth: u32,
+    pub max_event_steps: u32,
+    pub event_steps_used: u32,
+    pub allowed_egress_hosts: usize,
+    pub allowed_egress_host_count: usize,
+}
+
+extern "c" fn kova_ed25519_verify_parts(
+    signature: usize,
+    public_key: usize,
+    first: usize,
+    first_len: usize,
+    second: usize,
+    second_len: usize,
+) -> bool
+
+@no_alloc
+@no_suspend
+pub fn load_u8(base: usize, idx: usize) -> u8 {
+    return unsafe { ptr_load[u8](base as i64, idx as i64) }
+}
+
+@no_alloc
+@no_suspend
+pub fn read_le32_at(base: usize, off: usize) -> u32 {
+    let b0 = load_u8(base, off) as u32
+    let b1 = load_u8(base, off + 1) as u32
+    let b2 = load_u8(base, off + 2) as u32
+    let b3 = load_u8(base, off + 3) as u32
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+@no_alloc
+@no_suspend
+fn key_id_equal(a: usize, b: usize) -> bool {
+    let mut i: usize = 0
+    while i < KOVA_VPKG_KEY_ID_SIZE {
+        if load_u8(a, i) != load_u8(b, i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+@no_alloc
+@no_suspend
+pub fn valid_utf8_span(text: usize, len: usize) -> bool {
+    let mut i: usize = 0
+    while i < len {
+        let lead = load_u8(text, i)
+        i = i + 1
+        if lead < 0x80 {
+            continue
+        }
+        if lead < 0xc2 || lead > 0xf4 {
+            return false
+        }
+        let mut extra: usize = 1
+        if lead >= 0xf0 {
+            extra = 3
+        } else if lead >= 0xe0 {
+            extra = 2
+        }
+        if extra > len - i {
+            return false
+        }
+        let second = load_u8(text, i)
+        if (lead == 0xe0 && second < 0xa0) ||
+           (lead == 0xed && second > 0x9f) ||
+           (lead == 0xf0 && second < 0x90) ||
+           (lead == 0xf4 && second > 0x8f) {
+            return false
+        }
+        let mut j: usize = 0
+        while j < extra {
+            if (load_u8(text, i) & 0xc0) != 0x80 {
+                return false
+            }
+            i = i + 1
+            j = j + 1
+        }
+    }
+    return true
+}
+
+pub fn verify_kviewpkg_impl(
+    pkg_bytes: usize,
+    pkg_len: usize,
+    trusted_root_pubkeys: usize,
+    root_count: usize,
+    out_view: usize,
+) -> i32 {
+    if out_view == 0 {
+        return KOVA_VPKG_ERR_FORMAT
+    }
+    unsafe {
+        ptr_store[KovaViewPackageC](out_view as i64, 0, KovaViewPackageC {
+            manifest: 0,
+            manifest_len: 0,
+            payload: 0,
+            payload_len: 0,
+        })
+    }
+
+    if pkg_bytes == 0 || pkg_len < KOVA_VPKG_HEADER_SIZE ||
+       load_u8(pkg_bytes, 0) != 0x4b ||
+       load_u8(pkg_bytes, 1) != 0x56 ||
+       load_u8(pkg_bytes, 2) != 0x50 ||
+       load_u8(pkg_bytes, 3) != 0x4b ||
+       load_u8(pkg_bytes, 4) != KOVA_VPKG_VERSION {
+        return KOVA_VPKG_ERR_FORMAT
+    }
+
+    let key_id_offset: usize = 5
+    let signature_offset: usize = 13
+    let lengths_offset: usize = 77
+
+    let payload_len = read_le32_at(pkg_bytes, lengths_offset) as usize
+    let manifest_len = read_le32_at(pkg_bytes, lengths_offset + 4) as usize
+    let body_len = pkg_len - KOVA_VPKG_HEADER_SIZE
+    if manifest_len > body_len || payload_len != body_len - manifest_len {
+        return KOVA_VPKG_ERR_FORMAT
+    }
+
+    if trusted_root_pubkeys == 0 {
+        return KOVA_VPKG_ERR_UNTRUSTED_KEY
+    }
+    let mut matched_root: usize = 0
+    let mut i: usize = 0
+    while i < root_count {
+        let candidate = trusted_root_pubkeys + i * TRUSTED_ROOT_STRIDE
+        if key_id_equal(pkg_bytes + key_id_offset, candidate) {
+            if matched_root != 0 {
+                return KOVA_VPKG_ERR_UNTRUSTED_KEY
+            }
+            matched_root = candidate
+        }
+        i = i + 1
+    }
+    if matched_root == 0 {
+        return KOVA_VPKG_ERR_UNTRUSTED_KEY
+    }
+
+    let sig_ok = unsafe {
+        kova_ed25519_verify_parts(
+            pkg_bytes + signature_offset,
+            matched_root + KOVA_VPKG_KEY_ID_SIZE,
+            pkg_bytes,
+            signature_offset,
+            pkg_bytes + lengths_offset,
+            pkg_len - lengths_offset,
+        )
+    }
+    if !sig_ok {
+        return KOVA_VPKG_ERR_BAD_SIG
+    }
+
+    let manifest = pkg_bytes + KOVA_VPKG_HEADER_SIZE
+    if !valid_utf8_span(manifest, manifest_len) {
+        return KOVA_VPKG_ERR_FORMAT
+    }
+    unsafe {
+        ptr_store[KovaViewPackageC](out_view as i64, 0, KovaViewPackageC {
+            manifest: manifest,
+            manifest_len: manifest_len,
+            payload: manifest + manifest_len,
+            payload_len: payload_len,
+        })
+    }
+    return KOVA_VPKG_OK
+}
+
+@no_alloc
+@no_suspend
+pub fn budget_init_impl(budget: usize, allowed_egress_hosts: usize, host_count: usize) -> void {
+    if budget == 0 {
+        return
+    }
+    unsafe {
+        ptr_store[KovaViewBudgetC](budget as i64, 0, KovaViewBudgetC {
+            max_view_nodes: KOVA_VIEW_DEFAULT_MAX_NODES,
+            live_view_nodes: 0,
+            max_view_depth: KOVA_VIEW_DEFAULT_MAX_DEPTH,
+            current_depth: 0,
+            max_event_steps: KOVA_VIEW_DEFAULT_MAX_EVENT_STEPS,
+            event_steps_used: 0,
+            allowed_egress_hosts: allowed_egress_hosts,
+            allowed_egress_host_count: host_count,
+        })
+    }
+}
+
+@no_alloc
+@no_suspend
+pub fn budget_begin_event_impl(budget: usize) -> void {
+    if budget == 0 {
+        return
+    }
+    let mut b = unsafe { ptr_load[KovaViewBudgetC](budget as i64, 0) }
+    b.event_steps_used = 0
+    unsafe { ptr_store[KovaViewBudgetC](budget as i64, 0, b) }
+}
+
+@no_alloc
+@no_suspend
+pub fn budget_alloc_node_impl(budget: usize) -> i32 {
+    if budget == 0 {
+        return KOVA_VBUDGET_NODE_LIMIT
+    }
+    let mut b = unsafe { ptr_load[KovaViewBudgetC](budget as i64, 0) }
+    if b.live_view_nodes >= b.max_view_nodes {
+        return KOVA_VBUDGET_NODE_LIMIT
+    }
+    b.live_view_nodes = b.live_view_nodes + 1
+    unsafe { ptr_store[KovaViewBudgetC](budget as i64, 0, b) }
+    return KOVA_VBUDGET_OK
+}
+
+@no_alloc
+@no_suspend
+pub fn budget_free_node_impl(budget: usize) -> i32 {
+    if budget == 0 {
+        return KOVA_VBUDGET_NODE_LIMIT
+    }
+    let mut b = unsafe { ptr_load[KovaViewBudgetC](budget as i64, 0) }
+    if b.live_view_nodes == 0 {
+        return KOVA_VBUDGET_NODE_LIMIT
+    }
+    b.live_view_nodes = b.live_view_nodes - 1
+    unsafe { ptr_store[KovaViewBudgetC](budget as i64, 0, b) }
+    return KOVA_VBUDGET_OK
+}
+
+@no_alloc
+@no_suspend
+pub fn budget_enter_depth_impl(budget: usize) -> i32 {
+    if budget == 0 {
+        return KOVA_VBUDGET_DEPTH_LIMIT
+    }
+    let mut b = unsafe { ptr_load[KovaViewBudgetC](budget as i64, 0) }
+    if b.current_depth >= b.max_view_depth {
+        return KOVA_VBUDGET_DEPTH_LIMIT
+    }
+    b.current_depth = b.current_depth + 1
+    unsafe { ptr_store[KovaViewBudgetC](budget as i64, 0, b) }
+    return KOVA_VBUDGET_OK
+}
+
+@no_alloc
+@no_suspend
+pub fn budget_leave_depth_impl(budget: usize) -> i32 {
+    if budget == 0 {
+        return KOVA_VBUDGET_DEPTH_LIMIT
+    }
+    let mut b = unsafe { ptr_load[KovaViewBudgetC](budget as i64, 0) }
+    if b.current_depth == 0 {
+        return KOVA_VBUDGET_DEPTH_LIMIT
+    }
+    b.current_depth = b.current_depth - 1
+    unsafe { ptr_store[KovaViewBudgetC](budget as i64, 0, b) }
+    return KOVA_VBUDGET_OK
+}
+
+@no_alloc
+@no_suspend
+pub fn budget_charge_steps_impl(budget: usize, steps: u64) -> i32 {
+    if budget == 0 {
+        return KOVA_VBUDGET_STEP_LIMIT
+    }
+    let mut b = unsafe { ptr_load[KovaViewBudgetC](budget as i64, 0) }
+    if b.event_steps_used > b.max_event_steps {
+        return KOVA_VBUDGET_STEP_LIMIT
+    }
+    let avail = (b.max_event_steps - b.event_steps_used) as u64
+    if steps > avail {
+        return KOVA_VBUDGET_STEP_LIMIT
+    }
+    b.event_steps_used = b.event_steps_used + (steps as u32)
+    unsafe { ptr_store[KovaViewBudgetC](budget as i64, 0, b) }
+    return KOVA_VBUDGET_OK
+}
+
+@no_alloc
+@no_suspend
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 0x41 && c <= 0x5a {
+        return c + 32
+    }
+    return c
+}
+
+@no_alloc
+@no_suspend
+fn ascii_digit(c: u8) -> bool {
+    return c >= 0x30 && c <= 0x39
+}
+
+@no_alloc
+@no_suspend
+fn ascii_hex(c: u8) -> bool {
+    let lc = ascii_lower(c)
+    return ascii_digit(lc) || (lc >= 0x61 && lc <= 0x66)
+}
+
+@no_alloc
+@no_suspend
+fn has_http_scheme(url: usize) -> usize {
+    // Returns host start offset (8 for "https://", 7 for "http://", 0 otherwise)
+    let c0 = ascii_lower(load_u8(url, 0))
+    if c0 != 0x68 { return 0 } // 'h'
+    if ascii_lower(load_u8(url, 1)) != 0x74 { return 0 } // 't'
+    if ascii_lower(load_u8(url, 2)) != 0x74 { return 0 } // 't'
+    if ascii_lower(load_u8(url, 3)) != 0x70 { return 0 } // 'p'
+    let c4 = ascii_lower(load_u8(url, 4))
+    if c4 == 0x73 { // 's'
+        if load_u8(url, 5) == 0x3a && load_u8(url, 6) == 0x2f && load_u8(url, 7) == 0x2f {
+            return 8
+        }
+        return 0
+    }
+    if c4 == 0x3a && load_u8(url, 5) == 0x2f && load_u8(url, 6) == 0x2f {
+        return 7
+    }
+    return 0
+}
+
+@no_alloc
+@no_suspend
+fn matches_host(host: usize, len: usize, pattern: usize) -> bool {
+    let mut i: usize = 0
+    while i < len {
+        let pc = load_u8(pattern, i)
+        if pc == 0 || ascii_lower(load_u8(host, i)) != ascii_lower(pc) {
+            return false
+        }
+        i = i + 1
+    }
+    return load_u8(pattern, len) == 0
+}
+
+@no_alloc
+@no_suspend
+fn valid_ipv4(start_in: usize, end: usize) -> bool {
+    let mut start = start_in
+    let mut part: usize = 0
+    while part < 4 {
+        let first = start
+        let mut value: u32 = 0
+        while start != end && ascii_digit(load_u8(start, 0)) {
+            value = value * 10 + ((load_u8(start, 0) - 0x30) as u32)
+            start = start + 1
+            if value > 255 || (start - first > 1 && load_u8(first, 0) == 0x30) {
+                return false
+            }
+        }
+        if start == first {
+            return false
+        }
+        if part == 3 {
+            return start == end
+        }
+        if start == end || load_u8(start, 0) != 0x2e {
+            return false
+        }
+        start = start + 1
+        part = part + 1
+    }
+    return false
+}
+
+@no_alloc
+@no_suspend
+fn valid_ipv6(start_in: usize, end: usize) -> bool {
+    let mut start = start_in
+    let mut groups: usize = 0
+    let mut compressed = false
+    if start == end {
+        return false
+    }
+    if load_u8(start, 0) == 0x3a {
+        start = start + 1
+        if start == end || load_u8(start, 0) != 0x3a {
+            return false
+        }
+        start = start + 1
+        compressed = true
+    }
+    while start != end {
+        let group = start
+        while start != end && ascii_hex(load_u8(start, 0)) {
+            start = start + 1
+        }
+        if start == group {
+            return false
+        }
+        if start != end && load_u8(start, 0) == 0x2e {
+            if !valid_ipv4(group, end) {
+                return false
+            }
+            groups = groups + 2
+            break
+        }
+        groups = groups + 1
+        if start - group > 4 || groups > 8 {
+            return false
+        }
+        if start == end {
+            break
+        }
+        if load_u8(start, 0) != 0x3a {
+            return false
+        }
+        start = start + 1
+        if start == end {
+            return false
+        }
+        if load_u8(start, 0) == 0x3a {
+            if compressed {
+                return false
+            }
+            compressed = true
+            start = start + 1
+        }
+    }
+    return if compressed { groups < 8 } else { groups == 8 }
+}
+
+@no_alloc
+@no_suspend
+fn numeric_label(start_in: usize, end: usize) -> bool {
+    let mut start = start_in
+    let hex = (end - start >= 2) && load_u8(start, 0) == 0x30 && ascii_lower(load_u8(start, 1)) == 0x78
+    if hex {
+        start = start + 2
+    }
+    while start != end {
+        let c = load_u8(start, 0)
+        start = start + 1
+        let ok = if hex { ascii_hex(c) } else { ascii_digit(c) }
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+@no_alloc
+@no_suspend
+fn valid_port(start: usize, end: usize) -> bool {
+    if start == end || end - start > 5 {
+        return false
+    }
+    let mut port: u32 = 0
+    let mut p = start
+    while p != end {
+        let c = load_u8(p, 0)
+        if !ascii_digit(c) {
+            return false
+        }
+        port = port * 10 + ((c - 0x30) as u32)
+        if port > 65535 {
+            return false
+        }
+        p = p + 1
+    }
+    return true
+}
+
+@no_alloc
+@no_suspend
+pub fn sandbox_check_egress_impl(budget_ptr: usize, url: usize) -> i32 {
+    if budget_ptr == 0 || url == 0 {
+        return KOVA_VBUDGET_EGRESS_DENIED
+    }
+    let budget = unsafe { ptr_load[KovaViewBudgetC](budget_ptr as i64, 0) }
+    if budget.allowed_egress_hosts == 0 {
+        return KOVA_VBUDGET_EGRESS_DENIED
+    }
+    let scheme_len = has_http_scheme(url)
+    if scheme_len == 0 {
+        return KOVA_VBUDGET_EGRESS_DENIED
+    }
+    let host = url + scheme_len
+
+    let mut authority_end = host
+    while true {
+        let c = load_u8(authority_end, 0)
+        if c == 0 || c == 0x2f || c == 0x3f || c == 0x23 {
+            break
+        }
+        if authority_end - host == 259 {
+            return KOVA_VBUDGET_EGRESS_DENIED
+        }
+        authority_end = authority_end + 1
+    }
+    if authority_end == host {
+        return KOVA_VBUDGET_EGRESS_DENIED
+    }
+
+    let mut host_end = host
+    let mut dns = false
+    if load_u8(host, 0) == 0x5b { // '['
+        while host_end != authority_end && load_u8(host_end, 0) != 0x5d {
+            host_end = host_end + 1
+        }
+        if host_end == authority_end || !valid_ipv6(host + 1, host_end) {
+            return KOVA_VBUDGET_EGRESS_DENIED
+        }
+        host_end = host_end + 1
+    } else {
+        while host_end != authority_end && load_u8(host_end, 0) != 0x3a {
+            host_end = host_end + 1
+        }
+        if host_end == host || host_end - host > 253 {
+            return KOVA_VBUDGET_EGRESS_DENIED
+        }
+        let mut label = host
+        let mut p = host
+        while p != host_end {
+            let c = ascii_lower(load_u8(p, 0))
+            if c == 0x2e {
+                if p == label || load_u8(p - 1, 0) == 0x2d {
+                    return KOVA_VBUDGET_EGRESS_DENIED
+                }
+                label = p + 1
+            } else {
+                if p - label >= 63 {
+                    return KOVA_VBUDGET_EGRESS_DENIED
+                }
+                if !(c == 0x2d && p != label) {
+                    if !ascii_digit(c) && (c < 0x61 || c > 0x7a) {
+                        return KOVA_VBUDGET_EGRESS_DENIED
+                    }
+                }
+            }
+            p = p + 1
+        }
+        if host_end == label || load_u8(host_end - 1, 0) == 0x2d {
+            return KOVA_VBUDGET_EGRESS_DENIED
+        }
+        dns = !numeric_label(label, host_end)
+        if !dns && !valid_ipv4(host, host_end) {
+            return KOVA_VBUDGET_EGRESS_DENIED
+        }
+    }
+
+    if host_end != authority_end {
+        if load_u8(host_end, 0) != 0x3a || !valid_port(host_end + 1, authority_end) {
+            return KOVA_VBUDGET_EGRESS_DENIED
+        }
+    }
+
+    let mut tail = authority_end
+    while true {
+        let c = load_u8(tail, 0)
+        if c == 0 {
+            break
+        }
+        if c <= 0x20 || c == 0x7f || c == 0x5c {
+            return KOVA_VBUDGET_EGRESS_DENIED
+        }
+        tail = tail + 1
+    }
+
+    let mut i: usize = 0
+    while i < budget.allowed_egress_host_count {
+        let pattern = unsafe { ptr_load[usize](budget.allowed_egress_hosts as i64, i as i64) }
+        if pattern != 0 {
+            if dns && load_u8(pattern, 0) == 0x2a && load_u8(pattern, 1) == 0x2e {
+                let mut dot = host
+                while dot != host_end {
+                    if load_u8(dot, 0) == 0x2e && matches_host(dot + 1, host_end - dot - 1, pattern + 2) {
+                        return KOVA_VBUDGET_OK
+                    }
+                    dot = dot + 1
+                }
+            } else if matches_host(host, host_end - host, pattern) {
+                return KOVA_VBUDGET_OK
+            }
+        }
+        i = i + 1
+    }
+    return KOVA_VBUDGET_EGRESS_DENIED
+}

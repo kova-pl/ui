@@ -1,0 +1,2317 @@
+//! Pure-Kova migration of `macos_dev_host.hpp`, `dev_host_lifecycle.cpp`, and
+//! `gtk4_dev_host.cpp` deterministic retained host scene adapter (KOV-1454).
+
+package x.dev.dev_session
+
+import std.collections.{HashMap, Vec}
+import std.internal.rt.{byte_slice_raw}
+import std.process.{env_get}
+import std.text.{byte_at, byte_len}
+import x.dev.ws_http.{
+    append_json_escaped, fmt_f64_fixed, i64_to_str, json_quote, norm_join_path, parse_f64_str,
+    parse_i64_str, split_lines_keep_empty, str_find, str_starts_with, u32_to_hex8, u32_to_str,
+    u64_to_str,
+}
+import x.pal.sys.{fs_read_text, sb_byte, sb_finish, sb_i64, sb_new, sb_str}
+
+pub const CDP_ERR_PARSE_ERROR: i32 = -32700
+pub const CDP_ERR_INVALID_REQUEST: i32 = -32600
+pub const CDP_ERR_METHOD_NOT_SUPPORTED: i32 = -32601
+pub const CDP_ERR_CAPABILITY_UNSUPPORTED: i32 = -32001
+pub const CDP_ERR_STALE_TARGET_OR_SESSION: i32 = -32002
+pub const CDP_ERR_COORDINATE_OUT_OF_CLIP: i32 = -32003
+pub const CDP_ERR_CAPTURE_BACKEND_FAILED: i32 = -32004
+pub const CDP_ERR_AMBIGUOUS_INSTANCE: i32 = -32005
+pub const CDP_ERR_ACTION_OCCLUDED_OR_DISABLED: i32 = -32006
+pub const CDP_ERR_FRAME_BARRIER_TIMEOUT: i32 = -32007
+pub const CDP_ERR_RESOURCE_OVER_BUDGET: i32 = -32008
+
+pub fn make_backend_node_id(slot_id: u32, node_generation: u32) -> i64 {
+    return ((node_generation as i64) << 20) | ((slot_id & (0xFFFFF as u32)) as i64)
+}
+
+// ============================================================================
+// Lifecycle, Capabilities & Configuration Types
+// ============================================================================
+
+pub enum DevHostLifecycleState {
+    Created,
+    Starting,
+    Ready,
+    Failed,
+    Stopping,
+    Exited,
+}
+
+pub fn lifecycle_state_name(s: DevHostLifecycleState) -> String {
+    return match s {
+        DevHostLifecycleState.Created => "created",
+        DevHostLifecycleState.Starting => "starting",
+        DevHostLifecycleState.Ready => "ready",
+        DevHostLifecycleState.Failed => "failed",
+        DevHostLifecycleState.Stopping => "stopping",
+        DevHostLifecycleState.Exited => "exited",
+    }
+}
+
+pub enum CapabilityStatus {
+    Supported,
+    Partial,
+    Unsupported,
+    Unimplemented,
+}
+
+pub fn capability_status_name(s: CapabilityStatus) -> String {
+    return match s {
+        CapabilityStatus.Supported => "supported",
+        CapabilityStatus.Partial => "partial",
+        CapabilityStatus.Unsupported => "unsupported",
+        CapabilityStatus.Unimplemented => "unimplemented",
+    }
+}
+
+pub enum WindowKind {
+    NativeWindow,
+    NativePopup,
+    CanvasSurface,
+}
+
+pub fn window_kind_name(k: WindowKind) -> String {
+    return match k {
+        WindowKind.NativeWindow => "native_window",
+        WindowKind.NativePopup => "native_popup",
+        WindowKind.CanvasSurface => "canvas_surface",
+    }
+}
+
+pub fn parse_window_kind(s: String) -> WindowKind {
+    if s == "native_popup" { return WindowKind.NativePopup }
+    if s == "canvas_surface" { return WindowKind.CanvasSurface }
+    return WindowKind.NativeWindow
+}
+
+pub enum GraphicsSessionDependency {
+    WindowServerRequired,
+    DisplayServerRequired,
+    HeadlessVirtualFb,
+    NoneDep,
+}
+
+pub fn graphics_dep_name(d: GraphicsSessionDependency) -> String {
+    return match d {
+        GraphicsSessionDependency.WindowServerRequired => "window_server_required",
+        GraphicsSessionDependency.DisplayServerRequired => "display_server_required",
+        GraphicsSessionDependency.HeadlessVirtualFb => "headless_virtual_fb",
+        GraphicsSessionDependency.NoneDep => "none",
+    }
+}
+
+pub enum HostBackendKind {
+    Gtk4,
+    MacOsAppKit,
+    Headless,
+}
+
+pub struct GraphicsSessionProbe {
+    pub is_macos_platform: bool,
+    pub window_server_available: bool,
+    pub detail: String,
+}
+
+pub fn probe_linux_display_server() -> GraphicsSessionProbe {
+    match env_get("WAYLAND_DISPLAY") {
+        Some(w) => {
+            if byte_len(w) > 0 {
+                return GraphicsSessionProbe {
+                    is_macos_platform: false,
+                    window_server_available: true,
+                    detail: "linux_wayland_display_session",
+                }
+            }
+        },
+        None => {},
+    }
+    match env_get("DISPLAY") {
+        Some(x) => {
+            if byte_len(x) > 0 {
+                return GraphicsSessionProbe {
+                    is_macos_platform: false,
+                    window_server_available: true,
+                    detail: "linux_x11_display_session",
+                }
+            }
+        },
+        None => {},
+    }
+    return GraphicsSessionProbe {
+        is_macos_platform: false,
+        window_server_available: false,
+        detail: "linux_no_display_server_session",
+    }
+}
+
+pub struct DevHostCapabilityEntry {
+    pub name: String,
+    pub status: CapabilityStatus,
+    pub background_non_intrusive: bool,
+    pub fallback: String,
+    pub reason: String,
+}
+
+pub struct DevHostCapabilityManifest {
+    pub schema: String,
+    pub product: String,
+    pub protocol_version: String,
+    pub backend: String,
+    pub capture_scope: String,
+    pub graphics_session_dependency: GraphicsSessionDependency,
+    pub input_delivery_mode: String,
+    pub full_browser_compatible: bool,
+    pub unknown_capability_policy: String,
+    pub graphics_probe: GraphicsSessionProbe,
+    pub capabilities: Vec[DevHostCapabilityEntry],
+}
+
+fn cap_entry(
+    name: String,
+    status: CapabilityStatus,
+    bg: bool,
+    fallback: String,
+    reason: String,
+) -> DevHostCapabilityEntry {
+    return DevHostCapabilityEntry {
+        name: name,
+        status: status,
+        background_non_intrusive: bg,
+        fallback: fallback,
+        reason: reason,
+    }
+}
+
+pub fn capabilities_conservative_gtk4(probe: GraphicsSessionProbe) -> DevHostCapabilityManifest {
+    let caps = Vec[DevHostCapabilityEntry].new()
+    caps.push(cap_entry(
+        "native_window_mount",
+        if probe.window_server_available { CapabilityStatus.Supported } else { CapabilityStatus.Partial },
+        false,
+        "requires_wayland_or_x11_display_server",
+        if probe.window_server_available { "gtk4_display_server_available" } else { "no_display_server_retained_tree_only" },
+    ))
+    caps.push(cap_entry(
+        "native_accessibility_tree",
+        CapabilityStatus.Supported,
+        false,
+        "none",
+        "gtk4_accessibility_tree_projection",
+    ))
+    caps.push(cap_entry(
+        "foreground_window_capture",
+        if probe.window_server_available { CapabilityStatus.Partial } else { CapabilityStatus.Unsupported },
+        false,
+        "isolated_display_server_session",
+        if probe.window_server_available { "display_server_present_foreground_only" } else { "no_display_server_session" },
+    ))
+    caps.push(cap_entry(
+        "background_non_intrusive_capture",
+        CapabilityStatus.Unsupported,
+        false,
+        "isolated_display_server_or_virtual_fb",
+        "unverified_background_capture_on_gtk4",
+    ))
+    caps.push(cap_entry(
+        "background_non_intrusive_input",
+        CapabilityStatus.Unsupported,
+        false,
+        "foreground_or_semantic_invoke_explicit",
+        "unverified_background_input_on_gtk4",
+    ))
+    caps.push(cap_entry(
+        "no_window_server_hidden_window",
+        CapabilityStatus.Unsupported,
+        false,
+        "display_server_session_required",
+        "display_server_required_no_hidden_window_spoof",
+    ))
+    caps.push(cap_entry(
+        "semantic_invoke_explicit",
+        CapabilityStatus.Supported,
+        false,
+        "none",
+        "explicit_semantic_action_not_counted_as_hit_test",
+    ))
+    return DevHostCapabilityManifest {
+        schema: "kova.ui.cdp_capabilities.v1",
+        product: "KovaUI/0.4.5-dev",
+        protocol_version: "1.3",
+        backend: "gtk4",
+        capture_scope: "multi_window",
+        graphics_session_dependency: GraphicsSessionDependency.DisplayServerRequired,
+        input_delivery_mode: if probe.window_server_available { "hybrid_explicit" } else { "semantic_invoke_only" },
+        full_browser_compatible: false,
+        unknown_capability_policy: "unsupported",
+        graphics_probe: probe,
+        capabilities: caps,
+    }
+}
+
+pub fn capabilities_conservative_macos(probe: GraphicsSessionProbe) -> DevHostCapabilityManifest {
+    let caps = Vec[DevHostCapabilityEntry].new()
+    caps.push(cap_entry(
+        "native_window_mount",
+        if probe.window_server_available { CapabilityStatus.Supported } else { CapabilityStatus.Partial },
+        false,
+        "requires_active_window_server_for_presentation",
+        if probe.window_server_available { "appkit_views_and_panels_available" } else { "no_window_server_session_view_tree_only" },
+    ))
+    caps.push(cap_entry(
+        "native_accessibility_tree",
+        CapabilityStatus.Supported,
+        false,
+        "none",
+        "appkit_accessibility_tree_projection",
+    ))
+    caps.push(cap_entry(
+        "foreground_window_capture",
+        if probe.window_server_available { CapabilityStatus.Partial } else { CapabilityStatus.Unsupported },
+        false,
+        "isolated_window_server_session",
+        if probe.window_server_available { "window_server_present_foreground_only" } else { "no_window_server_session" },
+    ))
+    caps.push(cap_entry(
+        "background_non_intrusive_capture",
+        CapabilityStatus.Unsupported,
+        false,
+        "foreground_or_isolated_window_server_session",
+        "pending_kov_605_uir02_verification",
+    ))
+    caps.push(cap_entry(
+        "background_non_intrusive_input",
+        CapabilityStatus.Unsupported,
+        false,
+        "foreground_or_semantic_invoke_explicit",
+        "pending_kov_605_uir02_verification",
+    ))
+    caps.push(cap_entry(
+        "no_window_server_hidden_window",
+        CapabilityStatus.Unsupported,
+        false,
+        "window_server_session_required",
+        "window_server_required_no_hidden_window_spoof",
+    ))
+    caps.push(cap_entry(
+        "semantic_invoke_explicit",
+        CapabilityStatus.Supported,
+        false,
+        "none",
+        "explicit_semantic_action_not_counted_as_hit_test",
+    ))
+    return DevHostCapabilityManifest {
+        schema: "kova.ui.cdp_capabilities.v1",
+        product: "KovaUI/0.4.5-dev",
+        protocol_version: "1.3",
+        backend: "macos_appkit",
+        capture_scope: "multi_window",
+        graphics_session_dependency: GraphicsSessionDependency.WindowServerRequired,
+        input_delivery_mode: if probe.window_server_available { "hybrid_explicit" } else { "semantic_invoke_only" },
+        full_browser_compatible: false,
+        unknown_capability_policy: "unsupported",
+        graphics_probe: probe,
+        capabilities: caps,
+    }
+}
+
+pub fn capabilities_headless_harness(probe: GraphicsSessionProbe) -> DevHostCapabilityManifest {
+    let caps = Vec[DevHostCapabilityEntry].new()
+    caps.push(cap_entry(
+        "native_window_mount",
+        CapabilityStatus.Unsupported,
+        false,
+        "macos_appkit_host",
+        "headless_harness_has_no_appkit_window_server",
+    ))
+    caps.push(cap_entry(
+        "background_non_intrusive_capture",
+        CapabilityStatus.Unsupported,
+        false,
+        "macos_appkit_with_kov_605_verification",
+        "headless_harness_cannot_claim_native_capture",
+    ))
+    caps.push(cap_entry(
+        "background_non_intrusive_input",
+        CapabilityStatus.Unsupported,
+        false,
+        "semantic_invoke_explicit",
+        "headless_harness_cannot_claim_native_background_input",
+    ))
+    caps.push(cap_entry(
+        "no_window_server_hidden_window",
+        CapabilityStatus.Unsupported,
+        false,
+        "window_server_session_required",
+        "window_server_required_no_hidden_window_spoof",
+    ))
+    caps.push(cap_entry(
+        "semantic_invoke_explicit",
+        CapabilityStatus.Supported,
+        false,
+        "none",
+        "explicit_semantic_action_only",
+    ))
+    return DevHostCapabilityManifest {
+        schema: "kova.ui.cdp_capabilities.v1",
+        product: "KovaUI/0.4.5-dev",
+        protocol_version: "1.3",
+        backend: "headless_cdp_harness",
+        capture_scope: "window",
+        graphics_session_dependency: GraphicsSessionDependency.NoneDep,
+        input_delivery_mode: "semantic_invoke_only",
+        full_browser_compatible: false,
+        unknown_capability_policy: "unsupported",
+        graphics_probe: probe,
+        capabilities: caps,
+    }
+}
+
+impl DevHostCapabilityManifest {
+    pub fn query_capability(self, name: String) -> CapabilityStatus {
+        let mut i: i64 = 0
+        while i < self.capabilities.len() {
+            let c = self.capabilities.index_get(i)
+            if c.name == name {
+                return c.status
+            }
+            i = i + 1
+        }
+        return CapabilityStatus.Unsupported
+    }
+
+    pub fn is_background_non_intrusive(self, name: String) -> bool {
+        let mut i: i64 = 0
+        while i < self.capabilities.len() {
+            let c = self.capabilities.index_get(i)
+            if c.name == name {
+                return c.status == CapabilityStatus.Supported && c.background_non_intrusive
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    pub fn to_json(self) -> String {
+        let b = sb_new()
+        sb_str(b, "{\"schema\":")
+        append_json_escaped(b, self.schema)
+        sb_str(b, ",\"product\":")
+        append_json_escaped(b, self.product)
+        sb_str(b, ",\"protocol_version\":")
+        append_json_escaped(b, self.protocol_version)
+        sb_str(b, ",\"backend\":")
+        append_json_escaped(b, self.backend)
+        sb_str(b, ",\"capture_scope\":")
+        append_json_escaped(b, self.capture_scope)
+        sb_str(b, ",\"graphics_session_dependency\":")
+        append_json_escaped(b, graphics_dep_name(self.graphics_session_dependency))
+        sb_str(b, ",\"input_delivery_mode\":")
+        append_json_escaped(b, self.input_delivery_mode)
+        sb_str(b, ",\"full_browser_compatible\":")
+        sb_str(b, if self.full_browser_compatible { "true" } else { "false" })
+        sb_str(b, ",\"unknown_capability_policy\":")
+        append_json_escaped(b, self.unknown_capability_policy)
+        sb_str(b, ",\"graphics_probe\":{\"is_macos_platform\":")
+        sb_str(b, if self.graphics_probe.is_macos_platform { "true" } else { "false" })
+        sb_str(b, ",\"window_server_available\":")
+        sb_str(b, if self.graphics_probe.window_server_available { "true" } else { "false" })
+        sb_str(b, ",\"detail\":")
+        append_json_escaped(b, self.graphics_probe.detail)
+        sb_str(b, "},\"capabilities\":{")
+        let mut i: i64 = 0
+        while i < self.capabilities.len() {
+            if i > 0 { sb_byte(b, 44) }
+            let c = self.capabilities.index_get(i)
+            append_json_escaped(b, c.name)
+            sb_str(b, ":{\"status\":")
+            append_json_escaped(b, capability_status_name(c.status))
+            sb_str(b, ",\"background_non_intrusive\":")
+            sb_str(b, if c.background_non_intrusive { "true" } else { "false" })
+            sb_str(b, ",\"fallback\":")
+            append_json_escaped(b, c.fallback)
+            sb_str(b, ",\"reason\":")
+            append_json_escaped(b, c.reason)
+            sb_byte(b, 125)
+            i = i + 1
+        }
+        sb_str(b, "}}")
+        return sb_finish(b)
+    }
+
+    pub fn to_cdp_capabilities_json(self) -> String {
+        let page_status = if self.backend != "headless_cdp_harness" { "partial" } else { "unsupported" }
+        let ax_status = if self.query_capability("native_accessibility_tree") == CapabilityStatus.Supported {
+            "supported"
+        } else {
+            "partial"
+        }
+        let b = sb_new()
+        sb_str(b, "{\"schema\":\"kova.ui.cdp_capabilities.v1\",\"product\":")
+        append_json_escaped(b, self.product)
+        sb_str(b, ",\"full_browser_compatible\":false,\"unknown_capability_policy\":\"unsupported\",\"error_codes\":[")
+        sb_str(b, "{\"code\":\"METHOD_NOT_SUPPORTED\",\"cdp_code\":-32601,\"meaning\":\"CDP method not implemented by this native host\"},")
+        sb_str(b, "{\"code\":\"CAPABILITY_UNSUPPORTED\",\"cdp_code\":-32001,\"meaning\":\"Requested platform or protocol capability is unsupported\"},")
+        sb_str(b, "{\"code\":\"STALE_TARGET_OR_SESSION\",\"cdp_code\":-32002,\"meaning\":\"Target or CDP session invalidated by window close or process restart\"},")
+        sb_str(b, "{\"code\":\"COORDINATE_OUT_OF_CLIP\",\"cdp_code\":-32003,\"meaning\":\"Point falls outside current viewport clip region\"},")
+        sb_str(b, "{\"code\":\"CAPTURE_BACKEND_FAILED\",\"cdp_code\":-32004,\"meaning\":\"Native capture backend failed; no CPU fallback spoof allowed\"},")
+        sb_str(b, "{\"code\":\"AMBIGUOUS_INSTANCE\",\"cdp_code\":-32005,\"meaning\":\"Multiple active runs match discovery query; explicit run_id required\"},")
+        sb_str(b, "{\"code\":\"ACTION_OCCLUDED_OR_DISABLED\",\"cdp_code\":-32006,\"meaning\":\"Hit-test target is occluded or disabled\"},")
+        sb_str(b, "{\"code\":\"FRAME_BARRIER_TIMEOUT\",\"cdp_code\":-32007,\"meaning\":\"Target build/epoch frame barrier did not complete before deadline\"}")
+        sb_str(b, "],\"domains\":{")
+        sb_str(b, "\"Discovery\":{\"status\":\"supported\",\"methods\":{\"GET /json/version\":\"supported\",\"GET /json/list\":\"supported\",\"GET /json/protocol\":\"supported\"},\"limitations\":[\"Reports KovaUI product identity; never spoofs Chrome\"]},")
+        sb_str(b, "\"Target\":{\"status\":\"supported\",\"methods\":{\"Target.setDiscoverTargets\":\"supported\",\"Target.getTargets\":\"supported\",\"Target.attachToTarget\":\"supported\",\"Target.detachFromTarget\":\"supported\"},\"limitations\":[\"Targets correspond to native windows, popups, or canvas surfaces\"]},")
+        sb_str(b, "\"Page\":{\"status\":")
+        append_json_escaped(b, page_status)
+        sb_str(b, ",\"methods\":{\"Page.captureScreenshot\":")
+        append_json_escaped(b, page_status)
+        sb_str(b, ",\"Page.getLayoutMetrics\":\"partial\",\"Page.reload\":\"supported\",\"Page.navigate\":\"unsupported\"},\"limitations\":[\"Background non-intrusive capture is unsupported pending KOV-605 verification\"]},")
+        sb_str(b, "\"Input\":{\"status\":\"partial\",\"methods\":{\"Input.dispatchMouseEvent\":\"partial\",\"Input.dispatchKeyEvent\":\"partial\",\"Input.insertText\":\"partial\",\"Input.imeSetComposition\":\"unsupported\"},\"limitations\":[\"Background non-intrusive input is unsupported pending KOV-605; semantic invoke is explicitly distinguished\"]},")
+        sb_str(b, "\"DOM\":{\"status\":\"partial\",\"methods\":{\"DOM.getDocument\":\"supported\",\"DOM.getBoxModel\":\"supported\",\"DOM.setAttributeValue\":\"unsupported\"},\"limitations\":[\"Read-only semantic projection; native styles are not fabricated as full CSS\"]},")
+        sb_str(b, "\"Accessibility\":{\"status\":")
+        append_json_escaped(b, ax_status)
+        sb_str(b, ",\"methods\":{\"Accessibility.getFullAXTree\":")
+        append_json_escaped(b, ax_status)
+        sb_str(b, "},\"limitations\":[\"Projected from native retained host accessibility tree\"]},")
+        sb_str(b, "\"Runtime\":{\"status\":\"unsupported\",\"methods\":{\"Runtime.evaluate\":\"unsupported\"},\"limitations\":[\"Runtime.evaluate never executes arbitrary JS or Kova source code\"]}")
+        sb_str(b, "}}")
+        return sb_finish(b)
+    }
+}
+
+pub struct DevHostLaunchConfig {
+    pub worktree_id: String,
+    pub worktree_root: String,
+    pub app_name: String,
+    pub application_run_id: String,
+    pub source_revision: String,
+    pub build_identity: String,
+    pub resource_path: String,
+    pub profile_dir: String,
+    pub prefs_dir: String,
+    pub logs_dir: String,
+    pub screenshots_dir: String,
+    pub ipc_dir: String,
+    pub manifest_path: String,
+    pub endpoint_host: String,
+    pub endpoint_port: u16,
+    pub endpoint_bind_verified: bool,
+    pub run_token: String,
+    pub pid: i64,
+    pub start_time_ns: i64,
+    pub non_activating_panel: bool,
+    pub window_width: u32,
+    pub window_height: u32,
+}
+
+pub fn default_launch_config() -> DevHostLaunchConfig {
+    return DevHostLaunchConfig {
+        worktree_id: "",
+        worktree_root: "",
+        app_name: "KovaDevApp",
+        application_run_id: "",
+        source_revision: "0000000",
+        build_identity: "bld_0000000000000000",
+        resource_path: "",
+        profile_dir: "",
+        prefs_dir: "",
+        logs_dir: "",
+        screenshots_dir: "",
+        ipc_dir: "",
+        manifest_path: "",
+        endpoint_host: "127.0.0.1",
+        endpoint_port: 0,
+        endpoint_bind_verified: false,
+        run_token: "",
+        pid: 0,
+        start_time_ns: 1,
+        non_activating_panel: true,
+        window_width: 720,
+        window_height: 520,
+    }
+}
+
+pub struct WindowTarget {
+    pub target_id: String,
+    pub window_title: String,
+    pub kind: WindowKind,
+    pub process_generation: u64,
+    pub open: bool,
+}
+
+pub struct CdpSessionHandle {
+    pub cdp_session_id: String,
+    pub target_id: String,
+    pub role: String,
+    pub process_generation: u64,
+    pub attached: bool,
+}
+
+pub struct HostMessageEnvelope {
+    pub application_run_id: String,
+    pub target_id: String,
+    pub cdp_session_id: String,
+    pub process_generation: u64,
+    pub method: String,
+    pub payload: String,
+}
+
+pub struct HostDispatchResult {
+    pub ok: bool,
+    pub cdp_error_code: i32,
+    pub error_code: String,
+    pub message: String,
+    pub state_revision: u64,
+    pub frame_id: u64,
+}
+
+pub struct DevSourceProvenance {
+    pub resolved: bool,
+    pub relative_file: String,
+    pub line: u32,
+    pub column: u32,
+    pub build_source_revision: String,
+    pub build_identity: String,
+    pub frozen_snippet: String,
+}
+
+pub struct DevSceneNodeSnapshot {
+    pub slot_id: u32,
+    pub node_generation: u32,
+    pub backend_node_id: i64,
+    pub parent_backend_node_id: i64,
+    pub child_backend_node_ids: Vec[i64],
+    pub primitive: String,
+    pub role: String,
+    pub name: String,
+    pub value: String,
+    pub template_id: String,
+    pub instance_id: String,
+    pub native_peer_id: String,
+    pub enabled: bool,
+    pub focused: bool,
+    pub clips_children: bool,
+    pub local_x: f64,
+    pub local_y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    pub provenance: DevSourceProvenance,
+}
+
+pub struct MinimalDevAppSnapshot {
+    pub button_clicks: u64,
+    pub input_text: String,
+    pub selection_start: u32,
+    pub selection_end: u32,
+    pub scroll_items: Vec[String],
+    pub scroll_y: f64,
+    pub popup_open: bool,
+    pub loaded_resource_label: String,
+    pub header_override: String,
+    pub button_label_override: String,
+    pub prepended_banner_text: String,
+    pub button_width: f64,
+}
+
+pub fn empty_app_snapshot() -> MinimalDevAppSnapshot {
+    return MinimalDevAppSnapshot {
+        button_clicks: 0,
+        input_text: "",
+        selection_start: 0,
+        selection_end: 0,
+        scroll_items: Vec[String].new(),
+        scroll_y: 0.0,
+        popup_open: false,
+        loaded_resource_label: "",
+        header_override: "",
+        button_label_override: "",
+        prepended_banner_text: "",
+        button_width: 180.0,
+    }
+}
+
+// ============================================================================
+// Retained Scene Tree & Mounted Window State (GTK4 / macOS / Headless)
+// ============================================================================
+
+fn load_resource_label(config: DevHostLaunchConfig) -> String {
+    if byte_len(config.resource_path) > 0 {
+        match fs_read_text(config.resource_path) {
+            Some(raw) => {
+                let lines = split_lines_keep_empty(raw)
+                if lines.len() > 0 {
+                    let first = lines.index_get(0)
+                    if byte_len(first) > 0 {
+                        return first
+                    }
+                }
+            },
+            None => {},
+        }
+    }
+    return config.app_name + "@" + config.worktree_id
+}
+
+fn read_frozen_source_line(config: DevHostLaunchConfig, rel_file: String, line_no: u32) -> String {
+    if byte_len(config.worktree_root) == 0 || byte_len(rel_file) == 0 || line_no == 0 {
+        return ""
+    }
+    let full = norm_join_path(config.worktree_root, rel_file)
+    match fs_read_text(full) {
+        Some(raw) => {
+            let lines = split_lines_keep_empty(raw)
+            let idx = (line_no as i64) - 1
+            if idx >= 0 && idx < lines.len() {
+                return lines.index_get(idx)
+            }
+            return ""
+        },
+        None => { return "" },
+    }
+}
+
+fn compute_run_tag_hex(worktree_id: String, run_id: String) -> String {
+    let mut h: u64 = 0xcbf29ce484222325
+    let prime: u64 = 0x100000001b3
+    let wl = byte_len(worktree_id)
+    let mut i: i64 = 0
+    while i < wl {
+        h = (h ^ (byte_at(worktree_id, i) as u64)).wrapping_mul(prime)
+        i = i + 1
+    }
+    h = (h ^ 58).wrapping_mul(prime)
+    let rl = byte_len(run_id)
+    let mut j: i64 = 0
+    while j < rl {
+        h = (h ^ (byte_at(run_id, j) as u64)).wrapping_mul(prime)
+        j = j + 1
+    }
+    let folded = ((h >> 32) ^ (h & 0xFFFFFFFF)) as u32
+    return u32_to_hex8(folded)
+}
+
+struct SceneNodeEntry {
+    slot_id: u32,
+    alive: bool,
+    generation: u32,
+    parent_slot: u32,
+    children: Vec[u32],
+    primitive: String,
+    role: String,
+    name: String,
+    text: String,
+    template_id: String,
+    instance_id: String,
+    enabled: bool,
+    focused: bool,
+    style_w: f64,
+    style_h: f64,
+    local_x: f64,
+    local_y: f64,
+    width: f64,
+    height: f64,
+    scroll_x: f64,
+    scroll_y: f64,
+    provenance: DevSourceProvenance,
+}
+
+struct MountedWindow {
+    target_id: String,
+    is_headless: bool,
+    peer_prefix: String,
+    launch_cfg: DevHostLaunchConfig,
+    viewport_w: f64,
+    viewport_h: f64,
+    nodes: Vec[SceneNodeEntry], // index 0 is dummy sentinel; slot_id == index
+    next_node_gen: u32,
+    next_row_instance_seq: u64,
+    root_slot: u32,
+    prepended_banner_slot: u32,
+    header_text_slot: u32,
+    button_slot: u32,
+    button_label_slot: u32,
+    input_slot: u32,
+    scroll_slot: u32,
+    row_slots: Vec[u32],
+    popup_overlay_slot: u32,
+    popup_label_slot: u32,
+    snapshot: MinimalDevAppSnapshot,
+}
+
+fn empty_provenance() -> DevSourceProvenance {
+    return DevSourceProvenance {
+        resolved: false,
+        relative_file: "",
+        line: 0,
+        column: 0,
+        build_source_revision: "",
+        build_identity: "",
+        frozen_snippet: "",
+    }
+}
+
+fn dummy_scene_node() -> SceneNodeEntry {
+    return SceneNodeEntry {
+        slot_id: 0,
+        alive: false,
+        generation: 0,
+        parent_slot: 0,
+        children: Vec[u32].new(),
+        primitive: "",
+        role: "",
+        name: "",
+        text: "",
+        template_id: "",
+        instance_id: "",
+        enabled: false,
+        focused: false,
+        style_w: 0.0,
+        style_h: 0.0,
+        local_x: 0.0,
+        local_y: 0.0,
+        width: 0.0,
+        height: 0.0,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        provenance: empty_provenance(),
+    }
+}
+
+fn add_scene_node(
+    win: MountedWindow,
+    parent_slot: u32,
+    insert_before_slot: u32,
+    primitive: String,
+    role: String,
+    name: String,
+    w: f64,
+    h: f64,
+    text: String,
+    template_id: String,
+    instance_id: String,
+    has_prov: bool,
+    rel_file: String,
+    line: u32,
+    col: u32,
+) -> (MountedWindow, u32) {
+    let mut mw = win
+    let slot = mw.nodes.len() as u32
+    let node_gen = mw.next_node_gen
+    mw.next_node_gen = mw.next_node_gen + 1
+
+    let prov = if has_prov {
+        DevSourceProvenance {
+            resolved: true,
+            relative_file: rel_file,
+            line: line,
+            column: col,
+            build_source_revision: mw.launch_cfg.source_revision,
+            build_identity: mw.launch_cfg.build_identity,
+            frozen_snippet: read_frozen_source_line(mw.launch_cfg, rel_file, line),
+        }
+    } else {
+        empty_provenance()
+    }
+
+    let entry = SceneNodeEntry {
+        slot_id: slot,
+        alive: true,
+        generation: node_gen,
+        parent_slot: parent_slot,
+        children: Vec[u32].new(),
+        primitive: primitive,
+        role: role,
+        name: name,
+        text: text,
+        template_id: template_id,
+        instance_id: instance_id,
+        enabled: true,
+        focused: false,
+        style_w: w,
+        style_h: h,
+        local_x: 0.0,
+        local_y: 0.0,
+        width: w,
+        height: h,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        provenance: prov,
+    }
+    mw.nodes.push(entry)
+
+    if parent_slot > 0 && (parent_slot as i64) < mw.nodes.len() {
+        let mut pnode = mw.nodes.index_get(parent_slot as i64)
+        if insert_before_slot > 0 {
+            let next_ch = Vec[u32].new()
+            let mut inserted = false
+            let mut k: i64 = 0
+            while k < pnode.children.len() {
+                let cid = pnode.children.index_get(k)
+                if !inserted && cid == insert_before_slot {
+                    next_ch.push(slot)
+                    inserted = true
+                }
+                next_ch.push(cid)
+                k = k + 1
+            }
+            if !inserted {
+                next_ch.push(slot)
+            }
+            pnode.children = next_ch
+        } else {
+            pnode.children.push(slot)
+        }
+        let _ = mw.nodes.set(parent_slot as i64, pnode)
+    }
+    return (mw, slot)
+}
+
+fn remove_scene_subtree(win: MountedWindow, slot: u32) -> MountedWindow {
+    if slot == 0 || (slot as i64) >= win.nodes.len() { return win }
+    let mut mw = win
+    let target = mw.nodes.index_get(slot as i64)
+    if !target.alive { return mw }
+    let ch_copy = Vec[u32].new()
+    let mut i: i64 = 0
+    while i < target.children.len() {
+        ch_copy.push(target.children.index_get(i))
+        i = i + 1
+    }
+    let mut j: i64 = 0
+    while j < ch_copy.len() {
+        mw = remove_scene_subtree(mw, ch_copy.index_get(j))
+        j = j + 1
+    }
+    let mut n = mw.nodes.index_get(slot as i64)
+    n.alive = false
+    n.children = Vec[u32].new()
+    let pslot = n.parent_slot
+    let _ = mw.nodes.set(slot as i64, n)
+    if pslot > 0 && (pslot as i64) < mw.nodes.len() {
+        let mut pn = mw.nodes.index_get(pslot as i64)
+        let kept = Vec[u32].new()
+        let mut k: i64 = 0
+        while k < pn.children.len() {
+            let cid = pn.children.index_get(k)
+            if cid != slot {
+                kept.push(cid)
+            }
+            k = k + 1
+        }
+        pn.children = kept
+        let _ = mw.nodes.set(pslot as i64, pn)
+    }
+    return mw
+}
+
+fn recompute_window_layout(win: MountedWindow) -> MountedWindow {
+    if win.is_headless || win.root_slot == 0 { return win }
+    let mut mw = win
+    let mut root = mw.nodes.index_get(mw.root_slot as i64)
+    root.local_x = 0.0
+    root.local_y = 0.0
+    root.width = mw.viewport_w
+    root.height = mw.viewport_h
+    let _ = mw.nodes.set(mw.root_slot as i64, root)
+
+    let mut cur_y = 0.0
+    let mut i: i64 = 0
+    while i < root.children.len() {
+        let cid = root.children.index_get(i)
+        let mut ch = mw.nodes.index_get(cid as i64)
+        if ch.alive {
+            ch.width = ch.style_w
+            ch.height = ch.style_h
+            if ch.primitive == "OVERLAY" {
+                ch.local_x = 0.0
+                ch.local_y = 0.0
+            } else {
+                ch.local_x = 0.0
+                ch.local_y = cur_y
+                cur_y = cur_y + ch.height
+            }
+            if cid == mw.scroll_slot {
+                ch.scroll_x = 0.0
+                ch.scroll_y = mw.snapshot.scroll_y
+            }
+            let _ = mw.nodes.set(cid as i64, ch)
+        }
+        i = i + 1
+    }
+
+    if mw.button_slot > 0 && mw.button_label_slot > 0 {
+        let btn = mw.nodes.index_get(mw.button_slot as i64)
+        let mut lbl = mw.nodes.index_get(mw.button_label_slot as i64)
+        lbl.local_x = 0.0
+        lbl.local_y = 0.0
+        lbl.width = btn.width
+        lbl.height = btn.height
+        let _ = mw.nodes.set(mw.button_label_slot as i64, lbl)
+    }
+
+    if mw.scroll_slot > 0 {
+        let sc = mw.nodes.index_get(mw.scroll_slot as i64)
+        let mut ri: i64 = 0
+        while ri < sc.children.len() {
+            let rslot = sc.children.index_get(ri)
+            let mut rnode = mw.nodes.index_get(rslot as i64)
+            rnode.local_x = 0.0
+            rnode.local_y = (ri as f64) * 28.0
+            rnode.width = rnode.style_w
+            rnode.height = rnode.style_h
+            let _ = mw.nodes.set(rslot as i64, rnode)
+            let mut ti: i64 = 0
+            while ti < rnode.children.len() {
+                let tslot = rnode.children.index_get(ti)
+                let mut tnode = mw.nodes.index_get(tslot as i64)
+                tnode.local_x = 0.0
+                tnode.local_y = 0.0
+                tnode.width = tnode.style_w
+                tnode.height = tnode.style_h
+                let _ = mw.nodes.set(tslot as i64, tnode)
+                ti = ti + 1
+            }
+            ri = ri + 1
+        }
+    }
+
+    if mw.popup_overlay_slot > 0 && mw.popup_label_slot > 0 {
+        let mut pl = mw.nodes.index_get(mw.popup_label_slot as i64)
+        pl.local_x = 0.0
+        pl.local_y = 0.0
+        pl.width = pl.style_w
+        pl.height = pl.style_h
+        let _ = mw.nodes.set(mw.popup_label_slot as i64, pl)
+    }
+
+    return mw
+}
+
+fn mount_new_window(target: WindowTarget, config: DevHostLaunchConfig, backend: HostBackendKind) -> MountedWindow {
+    let w = if config.window_width > 0 { config.window_width as f64 } else { 720.0 }
+    let h = if config.window_height > 0 { config.window_height as f64 } else { 520.0 }
+    let resource_label = load_resource_label(config)
+
+    if backend == HostBackendKind.Headless {
+        let items = Vec[String].new()
+        items.push("Row 0 — " + config.worktree_id)
+        items.push("Row 1 — " + config.app_name)
+        items.push("Row 2 — " + config.source_revision)
+        items.push("Row 3 — " + config.build_identity)
+        let mut snap = empty_app_snapshot()
+        snap.input_text = "initial"
+        snap.scroll_items = items
+        snap.loaded_resource_label = resource_label
+        let nodes = Vec[SceneNodeEntry].new()
+        nodes.push(dummy_scene_node())
+        return MountedWindow {
+            target_id: target.target_id,
+            is_headless: true,
+            peer_prefix: "headless_peer",
+            launch_cfg: config,
+            viewport_w: w,
+            viewport_h: h,
+            nodes: nodes,
+            next_node_gen: 1,
+            next_row_instance_seq: 0,
+            root_slot: 0,
+            prepended_banner_slot: 0,
+            header_text_slot: 0,
+            button_slot: 0,
+            button_label_slot: 0,
+            input_slot: 0,
+            scroll_slot: 0,
+            row_slots: Vec[u32].new(),
+            popup_overlay_slot: 0,
+            popup_label_slot: 0,
+            snapshot: snap,
+        }
+    }
+
+    let peer_pfx = if backend == HostBackendKind.MacOsAppKit { "appkit_peer" } else { "gtk4_peer" }
+    let row_tail = if backend == HostBackendKind.MacOsAppKit { "Item 5 — Native Scroll Row" } else { "Item 5 — GTK4 Scroll Row" }
+    let items = Vec[String].new()
+    items.push("Item 0 — " + config.worktree_id)
+    items.push("Item 1 — " + config.app_name)
+    items.push("Item 2 — " + config.source_revision)
+    items.push("Item 3 — " + config.build_identity)
+    items.push("Item 4 — " + resource_label)
+    items.push(row_tail)
+
+    let mut snap = empty_app_snapshot()
+    snap.loaded_resource_label = resource_label
+    snap.input_text = "initial"
+    snap.scroll_items = items
+
+    let nodes = Vec[SceneNodeEntry].new()
+    nodes.push(dummy_scene_node())
+    let mut win = MountedWindow {
+        target_id: target.target_id,
+        is_headless: false,
+        peer_prefix: peer_pfx,
+        launch_cfg: config,
+        viewport_w: w,
+        viewport_h: h,
+        nodes: nodes,
+        next_node_gen: 1,
+        next_row_instance_seq: 0,
+        root_slot: 0,
+        prepended_banner_slot: 0,
+        header_text_slot: 0,
+        button_slot: 0,
+        button_label_slot: 0,
+        input_slot: 0,
+        scroll_slot: 0,
+        row_slots: Vec[u32].new(),
+        popup_overlay_slot: 0,
+        popup_label_slot: 0,
+        snapshot: snap,
+    }
+
+    let (w1, root_id) = add_scene_node(
+        win, 0, 0, "VIEW", "group", "DevHostRoot", w, h, "",
+        "tpl_dev_root", "inst_root_0", true, "app/dev_view.kova", 10, 5,
+    )
+    win = w1
+    win.root_slot = root_id
+
+    let (w2, hdr_id) = add_scene_node(
+        win, root_id, 0, "TEXT", "heading", "ResourceHeader", w - 32.0, 28.0, resource_label,
+        "tpl_header_text", "inst_header_0", true, "app/dev_view.kova", 14, 9,
+    )
+    win = w2
+    win.header_text_slot = hdr_id
+
+    let (w3, btn_id) = add_scene_node(
+        win, root_id, 0, "VIEW", "button", "IncrementButton", 180.0, 32.0, "",
+        "tpl_action_button", "inst_btn_increment", true, "app/dev_view.kova", 18, 9,
+    )
+    win = w3
+    win.button_slot = btn_id
+
+    let (w4, blbl_id) = add_scene_node(
+        win, btn_id, 0, "TEXT", "StaticText", "IncrementLabel", 180.0, 32.0, "Clicks: 0",
+        "tpl_button_label", "inst_btn_label_0", true, "app/dev_view.kova", 19, 13,
+    )
+    win = w4
+    win.button_label_slot = blbl_id
+
+    let (w5, inp_id) = add_scene_node(
+        win, root_id, 0, "INPUT", "textbox", "DevTextInput", 280.0, 32.0, "initial",
+        "tpl_text_input", "inst_input_primary", true, "app/dev_view.kova", 23, 9,
+    )
+    win = w5
+    win.input_slot = inp_id
+
+    let (w6, scr_id) = add_scene_node(
+        win, root_id, 0, "SCROLL", "list", "DevScrollList", 320.0, 120.0, "",
+        "tpl_virtual_list", "inst_scroll_0", true, "app/dev_view.kova", 27, 9,
+    )
+    win = w6
+    win.scroll_slot = scr_id
+
+    let mut ri: i64 = 0
+    while ri < win.snapshot.scroll_items.len() {
+        let rseq = win.next_row_instance_seq
+        win.next_row_instance_seq = win.next_row_instance_seq + 1
+        let row_inst = "inst_row_key_" + u64_to_str(rseq)
+        let rtxt = win.snapshot.scroll_items.index_get(ri)
+        let (wr1, row_id) = add_scene_node(
+            win, scr_id, 0, "VIEW", "listitem", "Row" + u64_to_str(rseq), 300.0, 28.0, "",
+            "tpl_list_row", row_inst, true, "app/dev_view.kova", 30, 13,
+        )
+        win = wr1
+        let (wr2, _) = add_scene_node(
+            win, row_id, 0, "TEXT", "StaticText", "RowText" + u64_to_str(rseq), 300.0, 28.0, rtxt,
+            "tpl_list_row_text", row_inst + "_text", true, "app/dev_view.kova", 31, 17,
+        )
+        win = wr2
+        win.row_slots.push(row_id)
+        ri = ri + 1
+    }
+
+    let (w7, pop_id) = add_scene_node(
+        win, root_id, 0, "OVERLAY", "dialog", "DevPopupOverlay", 240.0, 80.0, "",
+        "tpl_popup_overlay", "inst_popup_0", true, "app/dev_view.kova", 36, 9,
+    )
+    win = w7
+    win.popup_overlay_slot = pop_id
+
+    let (w8, plbl_id) = add_scene_node(
+        win, pop_id, 0, "TEXT", "StaticText", "PopupLabel", 220.0, 28.0, "Popup Ready",
+        "tpl_popup_label", "inst_popup_label_0", true, "app/dev_view.kova", 37, 13,
+    )
+    win = w8
+    win.popup_label_slot = plbl_id
+
+    return recompute_window_layout(win)
+}
+
+fn write_ax_tree_recursive(b: i64, win: MountedWindow, slot: u32) -> void {
+    let n = win.nodes.index_get(slot as i64)
+    sb_str(b, "{\"node_id\":")
+    sb_i64(b, slot as i64)
+    sb_str(b, ",\"role\":")
+    append_json_escaped(b, n.role)
+    sb_str(b, ",\"name\":")
+    append_json_escaped(b, n.name)
+    if byte_len(n.text) > 0 {
+        sb_str(b, ",\"value\":")
+        append_json_escaped(b, n.text)
+    }
+    sb_str(b, ",\"children\":[")
+    let mut first = true
+    let mut i: i64 = 0
+    while i < n.children.len() {
+        let cid = n.children.index_get(i)
+        if (cid as i64) < win.nodes.len() && win.nodes.index_get(cid as i64).alive {
+            if !first { sb_byte(b, 44) }
+            first = false
+            write_ax_tree_recursive(b, win, cid)
+        }
+        i = i + 1
+    }
+    sb_str(b, "]}")
+}
+
+fn dispatch_mounted_window_action(
+    win_in: MountedWindow,
+    action: String,
+    payload: String,
+) -> (MountedWindow, bool, String) {
+    let mut win = win_in
+
+    if action == "button.click" {
+        win.snapshot.button_clicks = win.snapshot.button_clicks + 1
+        let lbl = "Clicks: " + u64_to_str(win.snapshot.button_clicks)
+        if !win.is_headless && win.button_label_slot > 0 {
+            let mut n = win.nodes.index_get(win.button_label_slot as i64)
+            n.text = lbl
+            let _ = win.nodes.set(win.button_label_slot as i64, n)
+        }
+        return (win, true, "clicks=" + u64_to_str(win.snapshot.button_clicks))
+    }
+
+    if action == "input.set_text" {
+        win.snapshot.input_text = payload
+        if !win.is_headless && win.input_slot > 0 {
+            let mut n = win.nodes.index_get(win.input_slot as i64)
+            n.text = payload
+            let _ = win.nodes.set(win.input_slot as i64, n)
+        }
+        return (win, true, "text=" + win.snapshot.input_text)
+    }
+
+    if action == "input.set_selection" {
+        let sep = str_find(payload, ":", 0)
+        if sep >= 0 {
+            let s_raw = byte_slice_raw(payload, 0, sep)
+            let e_raw = byte_slice_raw(payload, sep + 1, byte_len(payload))
+            let sv = parse_i64_str(s_raw) ?? 0
+            let ev = parse_i64_str(e_raw) ?? 0
+            let sc: i64 = if sv >= 0 { sv } else { 0 }
+            let ec: i64 = if ev >= 0 { ev } else { 0 }
+            win.snapshot.selection_start = sc as u32
+            win.snapshot.selection_end = ec as u32
+        }
+        let d = "selection=" + u32_to_str(win.snapshot.selection_start) + ":" + u32_to_str(win.snapshot.selection_end)
+        return (win, true, d)
+    }
+
+    if action == "header.set_text" {
+        win.snapshot.header_override = payload
+        let txt = if byte_len(payload) == 0 {
+            load_resource_label(win.launch_cfg)
+        } else {
+            payload
+        }
+        win.snapshot.loaded_resource_label = txt
+        if !win.is_headless && win.header_text_slot > 0 {
+            let mut n = win.nodes.index_get(win.header_text_slot as i64)
+            n.text = txt
+            let _ = win.nodes.set(win.header_text_slot as i64, n)
+        }
+        return (win, true, "header=" + txt)
+    }
+
+    if action == "button.set_label" {
+        win.snapshot.button_label_override = payload
+        let lbl = if byte_len(payload) == 0 {
+            "Clicks: " + u64_to_str(win.snapshot.button_clicks)
+        } else {
+            payload
+        }
+        if !win.is_headless && win.button_label_slot > 0 {
+            let mut n = win.nodes.index_get(win.button_label_slot as i64)
+            n.text = lbl
+            let _ = win.nodes.set(win.button_label_slot as i64, n)
+        }
+        return (win, true, "button_label=" + lbl)
+    }
+
+    if action == "button.set_width" {
+        let parsed = parse_f64_str(payload) ?? 180.0
+        let bw = if parsed < 40.0 { 40.0 } else { parsed }
+        win.snapshot.button_width = bw
+        if !win.is_headless && win.button_slot > 0 && win.button_label_slot > 0 {
+            let mut bnode = win.nodes.index_get(win.button_slot as i64)
+            bnode.style_w = bw
+            bnode.style_h = 32.0
+            let _ = win.nodes.set(win.button_slot as i64, bnode)
+            let mut lnode = win.nodes.index_get(win.button_label_slot as i64)
+            lnode.style_w = bw
+            lnode.style_h = 32.0
+            let _ = win.nodes.set(win.button_label_slot as i64, lnode)
+            win = recompute_window_layout(win)
+        }
+        return (win, true, "button_width=" + fmt_f64_fixed(bw, 6))
+    }
+
+    if action == "scene.prepend_banner" {
+        win.snapshot.prepended_banner_text = payload
+        if !win.is_headless {
+            if byte_len(payload) == 0 {
+                if win.prepended_banner_slot > 0 {
+                    win = remove_scene_subtree(win, win.prepended_banner_slot)
+                    win.prepended_banner_slot = 0
+                    win = recompute_window_layout(win)
+                }
+            } else {
+                if win.prepended_banner_slot == 0 {
+                    let (w2, bslot) = add_scene_node(
+                        win, win.root_slot, win.header_text_slot,
+                        "TEXT", "heading", "PrependedBanner", 480.0, 28.0, payload,
+                        "tpl_prepended_banner", "inst_banner_0",
+                        true, "app/dev_view.kova", 12, 9,
+                    )
+                    win = w2
+                    win.prepended_banner_slot = bslot
+                } else {
+                    let mut bn = win.nodes.index_get(win.prepended_banner_slot as i64)
+                    bn.text = payload
+                    let _ = win.nodes.set(win.prepended_banner_slot as i64, bn)
+                }
+                win = recompute_window_layout(win)
+            }
+        }
+        return (win, true, "banner=" + win.snapshot.prepended_banner_text)
+    }
+
+    if action == "scroll.set_y" {
+        let y = parse_f64_str(payload) ?? 0.0
+        win.snapshot.scroll_y = y
+        if !win.is_headless {
+            win = recompute_window_layout(win)
+        }
+        return (win, true, "scroll_y=" + fmt_f64_fixed(y, 6))
+    }
+
+    if action == "popup.open" {
+        win.snapshot.popup_open = true
+        return (win, true, "popup=open")
+    }
+
+    if action == "popup.close" {
+        win.snapshot.popup_open = false
+        return (win, true, "popup=closed")
+    }
+
+    if action == "list.reorder_reverse" && !win.is_headless {
+        win.row_slots.reverse()
+        win.snapshot.scroll_items.reverse()
+        let mut sc = win.nodes.index_get(win.scroll_slot as i64)
+        sc.children = win.row_slots.clone()
+        let _ = win.nodes.set(win.scroll_slot as i64, sc)
+        win = recompute_window_layout(win)
+        return (win, true, "reordered=" + i64_to_str(win.row_slots.len()))
+    }
+
+    if action == "list.delete_first_and_append" && !win.is_headless {
+        if win.row_slots.len() > 0 {
+            let victim = win.row_slots.index_get(0)
+            let _ = win.row_slots.remove(0)
+            if win.snapshot.scroll_items.len() > 0 {
+                let _ = win.snapshot.scroll_items.remove(0)
+            }
+            win = remove_scene_subtree(win, victim)
+        }
+        let missing_prov = str_starts_with(payload, "untracked:")
+        let text_val = if missing_prov {
+            byte_slice_raw(payload, 10, byte_len(payload))
+        } else {
+            payload
+        }
+        let rseq = win.next_row_instance_seq
+        win.next_row_instance_seq = win.next_row_instance_seq + 1
+        let row_inst = "inst_row_key_" + u64_to_str(rseq)
+        let rfile = if missing_prov { "" } else { "app/dev_view.kova" }
+        let rline: u32 = if missing_prov { 0 as u32 } else { 30 as u32 }
+        let rcol: u32 = if missing_prov { 0 as u32 } else { 13 as u32 }
+        let tline: u32 = if missing_prov { 0 as u32 } else { 31 as u32 }
+        let tcol: u32 = if missing_prov { 0 as u32 } else { 17 as u32 }
+
+        let (wr1, new_row) = add_scene_node(
+            win, win.scroll_slot, 0, "VIEW", "listitem", "Row" + u64_to_str(rseq), 300.0, 28.0, "",
+            "tpl_list_row", row_inst, !missing_prov, rfile, rline, rcol,
+        )
+        win = wr1
+        let (wr2, _) = add_scene_node(
+            win, new_row, 0, "TEXT", "StaticText", "RowText" + u64_to_str(rseq), 300.0, 28.0, text_val,
+            "tpl_list_row_text", row_inst + "_text", !missing_prov, rfile, tline, tcol,
+        )
+        win = wr2
+        win.row_slots.push(new_row)
+        win.snapshot.scroll_items.push(text_val)
+        win = recompute_window_layout(win)
+        return (win, true, "appended=" + row_inst)
+    }
+
+    if action == "control.set_enabled" && !win.is_headless {
+        let en = payload != "button:false"
+        if win.button_slot > 0 {
+            let mut bn = win.nodes.index_get(win.button_slot as i64)
+            bn.enabled = en
+            let _ = win.nodes.set(win.button_slot as i64, bn)
+        }
+        return (win, true, if en { "enabled=true" } else { "enabled=false" })
+    }
+
+    if action == "control.focus" && !win.is_headless {
+        let mut k: i64 = 1
+        while k < win.nodes.len() {
+            let mut n = win.nodes.index_get(k)
+            if n.alive && n.focused {
+                n.focused = false
+                let _ = win.nodes.set(k, n)
+            }
+            k = k + 1
+        }
+        if payload == "input" && win.input_slot > 0 {
+            let mut n = win.nodes.index_get(win.input_slot as i64)
+            n.focused = true
+            let _ = win.nodes.set(win.input_slot as i64, n)
+        } else if payload == "button" && win.button_slot > 0 {
+            let mut n = win.nodes.index_get(win.button_slot as i64)
+            n.focused = true
+            let _ = win.nodes.set(win.button_slot as i64, n)
+        }
+        return (win, true, "focused=" + payload)
+    }
+
+    if action == "scene.apply_fixture" {
+        let lines = split_lines_keep_empty(payload)
+        let fx_id = if lines.len() > 0 { lines.index_get(0) } else { "" }
+        let clicks_s = if lines.len() > 2 { lines.index_get(2) } else { "0" }
+        let scroll_s = if lines.len() > 3 { lines.index_get(3) } else { "0.0" }
+        let popup_s = if lines.len() > 4 { lines.index_get(4) } else { "0" }
+        let input_s = if lines.len() > 5 { lines.index_get(5) } else { "" }
+
+        let parsed_clicks = parse_i64_str(clicks_s) ?? 0
+        let pc: i64 = if parsed_clicks >= 0 { parsed_clicks } else { 0 }
+        win.snapshot.button_clicks = pc as u64
+        win.snapshot.scroll_y = parse_f64_str(scroll_s) ?? 0.0
+        win.snapshot.popup_open = popup_s == "1"
+        win.snapshot.input_text = input_s
+        win.snapshot.selection_start = 0
+        win.snapshot.selection_end = 0
+        win.snapshot.header_override = ""
+        win.snapshot.button_label_override = ""
+        win.snapshot.prepended_banner_text = ""
+        win.snapshot.button_width = 180.0
+
+        if !win.is_headless {
+            if win.prepended_banner_slot > 0 {
+                win = remove_scene_subtree(win, win.prepended_banner_slot)
+                win.prepended_banner_slot = 0
+            }
+            if win.button_slot > 0 {
+                let mut bn = win.nodes.index_get(win.button_slot as i64)
+                bn.style_w = 180.0
+                bn.style_h = 32.0
+                let _ = win.nodes.set(win.button_slot as i64, bn)
+            }
+            if win.button_label_slot > 0 {
+                let mut bl = win.nodes.index_get(win.button_label_slot as i64)
+                bl.style_w = 180.0
+                bl.style_h = 32.0
+                bl.text = "Clicks: " + u64_to_str(win.snapshot.button_clicks)
+                let _ = win.nodes.set(win.button_label_slot as i64, bl)
+            }
+            win.snapshot.loaded_resource_label = load_resource_label(win.launch_cfg)
+            if win.header_text_slot > 0 {
+                let mut hn = win.nodes.index_get(win.header_text_slot as i64)
+                hn.text = win.snapshot.loaded_resource_label
+                let _ = win.nodes.set(win.header_text_slot as i64, hn)
+            }
+            if win.input_slot > 0 {
+                let mut in_node = win.nodes.index_get(win.input_slot as i64)
+                in_node.text = win.snapshot.input_text
+                let _ = win.nodes.set(win.input_slot as i64, in_node)
+            }
+            let mut k: i64 = 1
+            while k < win.nodes.len() {
+                let mut n = win.nodes.index_get(k)
+                if n.alive {
+                    n.generation = win.next_node_gen
+                    win.next_node_gen = win.next_node_gen + 1
+                    n.enabled = true
+                    n.focused = false
+                    let _ = win.nodes.set(k, n)
+                }
+                k = k + 1
+            }
+            win = recompute_window_layout(win)
+        }
+        return (win, true, "fixture=" + fx_id)
+    }
+
+    if action == "scene.sync_code_epoch" {
+        let lines = split_lines_keep_empty(payload)
+        let srev = if lines.len() > 0 { lines.index_get(0) } else { "" }
+        let bid = if lines.len() > 1 { lines.index_get(1) } else { "" }
+        let rpath = if lines.len() > 2 { lines.index_get(2) } else { "" }
+        if byte_len(srev) > 0 { win.launch_cfg.source_revision = srev }
+        if byte_len(bid) > 0 { win.launch_cfg.build_identity = bid }
+        if byte_len(rpath) > 0 { win.launch_cfg.resource_path = rpath }
+
+        if win.is_headless {
+            if win.snapshot.scroll_items.len() > 2 && byte_len(srev) > 0 {
+                let _ = win.snapshot.scroll_items.set(2, "Row 2 — " + srev)
+            }
+            if win.snapshot.scroll_items.len() > 3 && byte_len(bid) > 0 {
+                let _ = win.snapshot.scroll_items.set(3, "Row 3 — " + bid)
+            }
+        } else if win.row_slots.len() > 3 && win.snapshot.scroll_items.len() > 3 {
+            let item2 = "Item 2 — " + win.launch_cfg.source_revision
+            let item3 = "Item 3 — " + win.launch_cfg.build_identity
+            let _ = win.snapshot.scroll_items.set(2, item2)
+            let _ = win.snapshot.scroll_items.set(3, item3)
+
+            let r2_slot = win.row_slots.index_get(2)
+            let r2 = win.nodes.index_get(r2_slot as i64)
+            if r2.alive && r2.children.len() > 0 {
+                let c2 = r2.children.index_get(0)
+                let mut cn2 = win.nodes.index_get(c2 as i64)
+                cn2.text = item2
+                let _ = win.nodes.set(c2 as i64, cn2)
+            }
+
+            let r3_slot = win.row_slots.index_get(3)
+            let r3 = win.nodes.index_get(r3_slot as i64)
+            if r3.alive && r3.children.len() > 0 {
+                let c3 = r3.children.index_get(0)
+                let mut cn3 = win.nodes.index_get(c3 as i64)
+                cn3.text = item3
+                let _ = win.nodes.set(c3 as i64, cn3)
+            }
+
+            if byte_len(rpath) > 0 && byte_len(win.snapshot.header_override) == 0 {
+                win.snapshot.loaded_resource_label = load_resource_label(win.launch_cfg)
+                if win.header_text_slot > 0 {
+                    let mut hn = win.nodes.index_get(win.header_text_slot as i64)
+                    hn.text = win.snapshot.loaded_resource_label
+                    let _ = win.nodes.set(win.header_text_slot as i64, hn)
+                }
+            }
+        }
+        return (win, true, "synced_epoch")
+    }
+
+    if action == "accessibility.tree" && !win.is_headless {
+        if win.root_slot == 0 {
+            return (win, true, "null")
+        }
+        let b = sb_new()
+        write_ax_tree_recursive(b, win, win.root_slot)
+        return (win, true, sb_finish(b))
+    }
+
+    return (win, false, "unknown_action")
+}
+
+fn collect_scene_snapshots_recursive(
+    win: MountedWindow,
+    slot: u32,
+    parent_bid: i64,
+    out: Vec[DevSceneNodeSnapshot],
+) -> void {
+    if slot == 0 || (slot as i64) >= win.nodes.len() { return }
+    let n = win.nodes.index_get(slot as i64)
+    if !n.alive { return }
+    let bid = make_backend_node_id(n.slot_id, n.generation)
+    let child_bids = Vec[i64].new()
+    let mut i: i64 = 0
+    while i < n.children.len() {
+        let cid = n.children.index_get(i)
+        if (cid as i64) < win.nodes.len() {
+            let cn = win.nodes.index_get(cid as i64)
+            if cn.alive {
+                child_bids.push(make_backend_node_id(cn.slot_id, cn.generation))
+            }
+        }
+        i = i + 1
+    }
+    let peer_id = win.peer_prefix + "_" + u32_to_str(n.slot_id) + "_g" + u32_to_str(n.generation)
+    out.push(DevSceneNodeSnapshot {
+        slot_id: n.slot_id,
+        node_generation: n.generation,
+        backend_node_id: bid,
+        parent_backend_node_id: parent_bid,
+        child_backend_node_ids: child_bids,
+        primitive: n.primitive,
+        role: n.role,
+        name: n.name,
+        value: n.text,
+        template_id: n.template_id,
+        instance_id: n.instance_id,
+        native_peer_id: peer_id,
+        enabled: n.enabled,
+        focused: n.focused,
+        clips_children: n.primitive == "SCROLL",
+        local_x: n.local_x,
+        local_y: n.local_y,
+        width: n.width,
+        height: n.height,
+        scroll_x: n.scroll_x,
+        scroll_y: n.scroll_y,
+        provenance: n.provenance,
+    })
+
+    let mut j: i64 = 0
+    while j < n.children.len() {
+        let cid = n.children.index_get(j)
+        collect_scene_snapshots_recursive(win, cid, bid, out)
+        j = j + 1
+    }
+}
+
+// ============================================================================
+// `DevSession` & Active `DevHostProcess` State Machine
+// ============================================================================
+
+struct ActiveProcessState {
+    present: bool,
+    config: DevHostLaunchConfig,
+    process_generation: u64,
+    code_epoch: u64,
+    state_revision: u64,
+    frame_id: u64,
+    state: DevHostLifecycleState,
+    failure_reason: String,
+    capabilities: DevHostCapabilityManifest,
+    next_window_seq: u64,
+    next_session_seq: u64,
+    windows: Vec[WindowTarget],
+    mounted_windows: Vec[MountedWindow],
+    sessions: Vec[CdpSessionHandle],
+}
+
+struct DevSessionCell {
+    worktree_id: String,
+    worktree_root: String,
+    app_name: String,
+    backend_kind: HostBackendKind,
+    generation: u64,
+    restart_count: u64,
+    retired_run_ids: HashMap[String, bool],
+    proc: ActiveProcessState,
+}
+
+pub struct DevSession {
+    cell: Vec[DevSessionCell],
+}
+
+fn build_capabilities_for_backend(backend: HostBackendKind) -> DevHostCapabilityManifest {
+    return match backend {
+        HostBackendKind.Headless => capabilities_headless_harness(GraphicsSessionProbe {
+            is_macos_platform: false,
+            window_server_available: false,
+            detail: "headless_no_window_server",
+        }),
+        HostBackendKind.MacOsAppKit => capabilities_conservative_macos(GraphicsSessionProbe {
+            is_macos_platform: true,
+            window_server_available: false,
+            detail: "macos_no_window_server_session",
+        }),
+        HostBackendKind.Gtk4 => capabilities_conservative_gtk4(probe_linux_display_server()),
+    }
+}
+
+fn empty_active_process(backend: HostBackendKind) -> ActiveProcessState {
+    return ActiveProcessState {
+        present: false,
+        config: default_launch_config(),
+        process_generation: 0,
+        code_epoch: 1,
+        state_revision: 0,
+        frame_id: 0,
+        state: DevHostLifecycleState.Exited,
+        failure_reason: "",
+        capabilities: build_capabilities_for_backend(backend),
+        next_window_seq: 1,
+        next_session_seq: 1,
+        windows: Vec[WindowTarget].new(),
+        mounted_windows: Vec[MountedWindow].new(),
+        sessions: Vec[CdpSessionHandle].new(),
+    }
+}
+
+pub fn dev_session_new(
+    worktree_id: String,
+    worktree_root: String,
+    app_name: String,
+    backend_kind: HostBackendKind,
+) -> DevSession {
+    let cell = Vec[DevSessionCell].new()
+    cell.push(DevSessionCell {
+        worktree_id: worktree_id,
+        worktree_root: worktree_root,
+        app_name: app_name,
+        backend_kind: backend_kind,
+        generation: 0,
+        restart_count: 0,
+        retired_run_ids: HashMap[String, bool].new(),
+        proc: empty_active_process(backend_kind),
+    })
+    return DevSession { cell: cell }
+}
+
+fn proc_open_window(
+    proc_in: ActiveProcessState,
+    backend: HostBackendKind,
+    title: String,
+    kind: WindowKind,
+) -> (ActiveProcessState, Option[WindowTarget]) {
+    let mut p = proc_in
+    if p.state != DevHostLifecycleState.Starting && p.state != DevHostLifecycleState.Ready {
+        return (p, None)
+    }
+    let rtag = compute_run_tag_hex(p.config.worktree_id, p.config.application_run_id)
+    let seq = p.next_window_seq
+    p.next_window_seq = p.next_window_seq + 1
+    let tid = "tgt_" + rtag + "_g" + u64_to_str(p.process_generation) + "_" + u64_to_str(seq)
+    let wtitle = if byte_len(title) == 0 { p.config.app_name + " — Window" } else { title }
+    let target = WindowTarget {
+        target_id: tid,
+        window_title: wtitle,
+        kind: kind,
+        process_generation: p.process_generation,
+        open: true,
+    }
+    let mw = mount_new_window(target, p.config, backend)
+    p.windows.push(target)
+    p.mounted_windows.push(mw)
+    return (p, Some(target))
+}
+
+fn proc_attach_session(
+    proc_in: ActiveProcessState,
+    target_id: String,
+    role: String,
+) -> (ActiveProcessState, Option[CdpSessionHandle]) {
+    let mut p = proc_in
+    if p.state != DevHostLifecycleState.Starting && p.state != DevHostLifecycleState.Ready {
+        return (p, None)
+    }
+    let mut exists = false
+    let mut i: i64 = 0
+    while i < p.windows.len() {
+        let w = p.windows.index_get(i)
+        if w.target_id == target_id && w.open {
+            exists = true
+            break
+        }
+        i = i + 1
+    }
+    if !exists {
+        return (p, None)
+    }
+    let rtag = compute_run_tag_hex(p.config.worktree_id, p.config.application_run_id)
+    let seq = p.next_session_seq
+    p.next_session_seq = p.next_session_seq + 1
+    let mut sid = "cdps_" + rtag + "_g" + u64_to_str(p.process_generation) + "_" + u64_to_str(seq)
+    if sid == p.config.application_run_id {
+        sid = sid + "_x"
+    }
+    let norm_role = if role == "observer" { "observer" } else { "controller" }
+    let handle = CdpSessionHandle {
+        cdp_session_id: sid,
+        target_id: target_id,
+        role: norm_role,
+        process_generation: p.process_generation,
+        attached: true,
+    }
+    p.sessions.push(handle)
+    return (p, Some(handle))
+}
+
+impl DevSession {
+    pub fn worktree_id(self) -> String { return self.cell.index_get(0).worktree_id }
+    pub fn worktree_root(self) -> String { return self.cell.index_get(0).worktree_root }
+    pub fn app_name(self) -> String { return self.cell.index_get(0).app_name }
+    pub fn backend_kind(self) -> HostBackendKind { return self.cell.index_get(0).backend_kind }
+    pub fn current_generation(self) -> u64 { return self.cell.index_get(0).generation }
+    pub fn restart_count(self) -> u64 { return self.cell.index_get(0).restart_count }
+
+    pub fn is_retired_run_id(self, run_id: String) -> bool {
+        return self.cell.index_get(0).retired_run_ids.contains(run_id)
+    }
+
+    pub fn has_active_process(self) -> bool {
+        return self.cell.index_get(0).proc.present
+    }
+
+    pub fn is_ready(self) -> bool {
+        let p = self.cell.index_get(0).proc
+        return p.present && p.state == DevHostLifecycleState.Ready
+    }
+
+    pub fn process_state(self) -> DevHostLifecycleState {
+        let p = self.cell.index_get(0).proc
+        return if p.present { p.state } else { DevHostLifecycleState.Exited }
+    }
+
+    pub fn active_config(self) -> DevHostLaunchConfig {
+        return self.cell.index_get(0).proc.config
+    }
+
+    pub fn capabilities(self) -> DevHostCapabilityManifest {
+        return self.cell.index_get(0).proc.capabilities
+    }
+
+    pub fn process_generation(self) -> u64 { return self.cell.index_get(0).proc.process_generation }
+    pub fn code_epoch(self) -> u64 { return self.cell.index_get(0).proc.code_epoch }
+    pub fn state_revision(self) -> u64 { return self.cell.index_get(0).proc.state_revision }
+    pub fn frame_id(self) -> u64 { return self.cell.index_get(0).proc.frame_id }
+
+    pub fn live_windows(self) -> Vec[WindowTarget] {
+        let p = self.cell.index_get(0).proc
+        if !p.present { return Vec[WindowTarget].new() }
+        return p.windows.clone()
+    }
+
+    pub fn live_window_count(self) -> usize {
+        let p = self.cell.index_get(0).proc
+        if !p.present { return 0 }
+        return p.windows.len() as usize
+    }
+
+    pub fn launch(self, config_in: DevHostLaunchConfig) -> Result[void, String] {
+        let mut st = self.cell.index_get(0)
+        if st.proc.present {
+            return Err("process_already_active_use_restart")
+        }
+        let mut cfg = config_in
+        cfg.worktree_id = st.worktree_id
+        cfg.worktree_root = st.worktree_root
+        if byte_len(cfg.app_name) == 0 {
+            cfg.app_name = st.app_name
+        }
+        st.generation = st.generation + 1
+        if byte_len(cfg.application_run_id) == 0 {
+            let wt_short = if byte_len(st.worktree_id) >= 8 {
+                byte_slice_raw(st.worktree_id, 0, 8)
+            } else {
+                st.worktree_id
+            }
+            cfg.application_run_id = "run_gen" + u64_to_str(st.generation) + "_" + wt_short
+        }
+        if byte_len(cfg.worktree_id) == 0 || byte_len(cfg.worktree_root) == 0 || byte_len(cfg.application_run_id) == 0 {
+            if byte_len(cfg.application_run_id) > 0 {
+                let _ = st.retired_run_ids.insert(cfg.application_run_id, true)
+            }
+            let _ = self.cell.set(0, st)
+            return Err("missing_required_worktree_or_run_identity")
+        }
+
+        let mut p = ActiveProcessState {
+            present: true,
+            config: cfg,
+            process_generation: st.generation,
+            code_epoch: 1,
+            state_revision: 0,
+            frame_id: 0,
+            state: DevHostLifecycleState.Starting,
+            failure_reason: "",
+            capabilities: build_capabilities_for_backend(st.backend_kind),
+            next_window_seq: 1,
+            next_session_seq: 1,
+            windows: Vec[WindowTarget].new(),
+            mounted_windows: Vec[MountedWindow].new(),
+            sessions: Vec[CdpSessionHandle].new(),
+        }
+
+        let (p1, win_opt) = proc_open_window(p, st.backend_kind, cfg.app_name + " — Main", WindowKind.NativeWindow)
+        p = p1
+        let main_win = match win_opt {
+            Some(w) => w,
+            None => {
+                let _ = st.retired_run_ids.insert(cfg.application_run_id, true)
+                st.proc = empty_active_process(st.backend_kind)
+                let _ = self.cell.set(0, st)
+                return Err("failed_to_open_main_window")
+            },
+        }
+        let (p2, sess_opt) = proc_attach_session(p, main_win.target_id, "controller")
+        p = p2
+        match sess_opt {
+            Some(sh) => {
+                if sh.cdp_session_id == cfg.application_run_id {
+                    let _ = st.retired_run_ids.insert(cfg.application_run_id, true)
+                    st.proc = empty_active_process(st.backend_kind)
+                    let _ = self.cell.set(0, st)
+                    return Err("failed_to_attach_initial_cdp_session")
+                }
+            },
+            None => {
+                let _ = st.retired_run_ids.insert(cfg.application_run_id, true)
+                st.proc = empty_active_process(st.backend_kind)
+                let _ = self.cell.set(0, st)
+                return Err("failed_to_attach_initial_cdp_session")
+            },
+        }
+        p.frame_id = 1
+        p.state = DevHostLifecycleState.Ready
+        st.proc = p
+        let _ = self.cell.set(0, st)
+        return Ok(void)
+    }
+
+    pub fn shutdown(self) -> void {
+        let mut st = self.cell.index_get(0)
+        if st.proc.present {
+            if byte_len(st.proc.config.application_run_id) > 0 {
+                let _ = st.retired_run_ids.insert(st.proc.config.application_run_id, true)
+            }
+            st.proc = empty_active_process(st.backend_kind)
+            let _ = self.cell.set(0, st)
+        }
+    }
+
+    pub fn restart(self, new_config: DevHostLaunchConfig) -> Result[void, String] {
+        self.shutdown()
+        let mut st = self.cell.index_get(0)
+        st.restart_count = st.restart_count + 1
+        let _ = self.cell.set(0, st)
+        return self.launch(new_config)
+    }
+
+    pub fn open_window(self, title: String, kind: WindowKind) -> Option[WindowTarget] {
+        let mut st = self.cell.index_get(0)
+        if !st.proc.present { return None }
+        let (p2, created) = proc_open_window(st.proc, st.backend_kind, title, kind)
+        st.proc = p2
+        let _ = self.cell.set(0, st)
+        return created
+    }
+
+    pub fn close_window(self, target_id: String) -> bool {
+        let mut st = self.cell.index_get(0)
+        if !st.proc.present { return false }
+        let mut found = false
+        let kept_w = Vec[WindowTarget].new()
+        let mut i: i64 = 0
+        while i < st.proc.windows.len() {
+            let w = st.proc.windows.index_get(i)
+            if !found && w.target_id == target_id && w.open {
+                found = true
+            } else {
+                kept_w.push(w)
+            }
+            i = i + 1
+        }
+        if !found { return false }
+        st.proc.windows = kept_w
+
+        let kept_mw = Vec[MountedWindow].new()
+        let mut j: i64 = 0
+        while j < st.proc.mounted_windows.len() {
+            let mw = st.proc.mounted_windows.index_get(j)
+            if mw.target_id != target_id {
+                kept_mw.push(mw)
+            }
+            j = j + 1
+        }
+        st.proc.mounted_windows = kept_mw
+
+        let kept_s = Vec[CdpSessionHandle].new()
+        let mut k: i64 = 0
+        while k < st.proc.sessions.len() {
+            let s = st.proc.sessions.index_get(k)
+            if s.target_id != target_id {
+                kept_s.push(s)
+            }
+            k = k + 1
+        }
+        st.proc.sessions = kept_s
+        let _ = self.cell.set(0, st)
+        return true
+    }
+
+    pub fn attach_cdp_session(self, target_id: String, role: String) -> Option[CdpSessionHandle] {
+        let mut st = self.cell.index_get(0)
+        if !st.proc.present { return None }
+        let (p2, h) = proc_attach_session(st.proc, target_id, role)
+        st.proc = p2
+        let _ = self.cell.set(0, st)
+        return h
+    }
+
+    pub fn detach_cdp_session(self, cdp_session_id: String) -> bool {
+        let mut st = self.cell.index_get(0)
+        if !st.proc.present { return false }
+        let mut removed = false
+        let kept = Vec[CdpSessionHandle].new()
+        let mut i: i64 = 0
+        while i < st.proc.sessions.len() {
+            let s = st.proc.sessions.index_get(i)
+            if !removed && s.cdp_session_id == cdp_session_id {
+                removed = true
+            } else {
+                kept.push(s)
+            }
+            i = i + 1
+        }
+        if !removed { return false }
+        st.proc.sessions = kept
+        let _ = self.cell.set(0, st)
+        return true
+    }
+
+    pub fn apply_in_place_code_epoch(
+        self,
+        new_source_revision: String,
+        new_build_identity: String,
+        new_resource_path: String,
+    ) -> void {
+        let mut st = self.cell.index_get(0)
+        if !st.proc.present { return }
+        if byte_len(new_source_revision) > 0 {
+            st.proc.config.source_revision = new_source_revision
+        }
+        if byte_len(new_build_identity) > 0 {
+            st.proc.config.build_identity = new_build_identity
+        }
+        if byte_len(new_resource_path) > 0 {
+            st.proc.config.resource_path = new_resource_path
+        }
+        let payload = st.proc.config.source_revision + "\n" +
+                      st.proc.config.build_identity + "\n" +
+                      st.proc.config.resource_path
+        let mut i: i64 = 0
+        while i < st.proc.mounted_windows.len() {
+            let mw = st.proc.mounted_windows.index_get(i)
+            let (mw2, _, _) = dispatch_mounted_window_action(mw, "scene.sync_code_epoch", payload)
+            let _ = st.proc.mounted_windows.set(i, mw2)
+            i = i + 1
+        }
+        st.proc.code_epoch = st.proc.code_epoch + 1
+        st.proc.state_revision = st.proc.state_revision + 1
+        st.proc.frame_id = st.proc.frame_id + 1
+        let _ = self.cell.set(0, st)
+    }
+
+    pub fn dispatch(self, envelope: HostMessageEnvelope) -> HostDispatchResult {
+        let mut st = self.cell.index_get(0)
+        if !st.proc.present {
+            return HostDispatchResult {
+                ok: false,
+                cdp_error_code: CDP_ERR_STALE_TARGET_OR_SESSION,
+                error_code: "STALE_TARGET_OR_SESSION",
+                message: "no active dev host process",
+                state_revision: 0,
+                frame_id: 0,
+            }
+        }
+        let srev = st.proc.state_revision
+        let fid = st.proc.frame_id
+        if byte_len(envelope.application_run_id) > 0 &&
+           st.retired_run_ids.contains(envelope.application_run_id) {
+            return HostDispatchResult {
+                ok: false,
+                cdp_error_code: CDP_ERR_STALE_TARGET_OR_SESSION,
+                error_code: "STALE_TARGET_OR_SESSION",
+                message: "message targets a retired application_run_id",
+                state_revision: srev,
+                frame_id: fid,
+            }
+        }
+        if st.proc.state != DevHostLifecycleState.Ready {
+            return HostDispatchResult {
+                ok: false,
+                cdp_error_code: CDP_ERR_STALE_TARGET_OR_SESSION,
+                error_code: "STALE_TARGET_OR_SESSION",
+                message: "host process is not ready",
+                state_revision: srev,
+                frame_id: fid,
+            }
+        }
+        if byte_len(envelope.application_run_id) > 0 &&
+           envelope.application_run_id != st.proc.config.application_run_id {
+            return HostDispatchResult {
+                ok: false,
+                cdp_error_code: CDP_ERR_STALE_TARGET_OR_SESSION,
+                error_code: "STALE_TARGET_OR_SESSION",
+                message: "application_run_id belongs to a retired process",
+                state_revision: srev,
+                frame_id: fid,
+            }
+        }
+        if envelope.process_generation != 0 &&
+           envelope.process_generation != st.proc.process_generation {
+            return HostDispatchResult {
+                ok: false,
+                cdp_error_code: CDP_ERR_STALE_TARGET_OR_SESSION,
+                error_code: "STALE_TARGET_OR_SESSION",
+                message: "process_generation mismatch",
+                state_revision: srev,
+                frame_id: fid,
+            }
+        }
+
+        let mut target_live = false
+        let mut wi: i64 = 0
+        while wi < st.proc.windows.len() {
+            let w = st.proc.windows.index_get(wi)
+            if w.target_id == envelope.target_id && w.open {
+                target_live = true
+                break
+            }
+            wi = wi + 1
+        }
+        if !target_live {
+            return HostDispatchResult {
+                ok: false,
+                cdp_error_code: CDP_ERR_STALE_TARGET_OR_SESSION,
+                error_code: "STALE_TARGET_OR_SESSION",
+                message: "target_id is closed or from a previous generation",
+                state_revision: srev,
+                frame_id: fid,
+            }
+        }
+
+        if byte_len(envelope.cdp_session_id) > 0 {
+            let mut sess_live = false
+            let mut si: i64 = 0
+            while si < st.proc.sessions.len() {
+                let s = st.proc.sessions.index_get(si)
+                if s.cdp_session_id == envelope.cdp_session_id &&
+                   s.target_id == envelope.target_id &&
+                   s.attached {
+                    sess_live = true
+                    break
+                }
+                si = si + 1
+            }
+            if !sess_live {
+                return HostDispatchResult {
+                    ok: false,
+                    cdp_error_code: CDP_ERR_STALE_TARGET_OR_SESSION,
+                    error_code: "STALE_TARGET_OR_SESSION",
+                    message: "cdp_session_id is detached or stale",
+                    state_revision: srev,
+                    frame_id: fid,
+                }
+            }
+        }
+
+        if envelope.method == "background.capture" || envelope.method == "background.input" {
+            let cap_name = if envelope.method == "background.capture" {
+                "background_non_intrusive_capture"
+            } else {
+                "background_non_intrusive_input"
+            }
+            if !st.proc.capabilities.is_background_non_intrusive(cap_name) {
+                return HostDispatchResult {
+                    ok: false,
+                    cdp_error_code: CDP_ERR_CAPABILITY_UNSUPPORTED,
+                    error_code: "CAPABILITY_UNSUPPORTED",
+                    message: "background capability not verified (pending KOV-605)",
+                    state_revision: srev,
+                    frame_id: fid,
+                }
+            }
+        }
+
+        let mut mwi: i64 = -1
+        let mut mi: i64 = 0
+        while mi < st.proc.mounted_windows.len() {
+            if st.proc.mounted_windows.index_get(mi).target_id == envelope.target_id {
+                mwi = mi
+                break
+            }
+            mi = mi + 1
+        }
+        if mwi < 0 {
+            return HostDispatchResult {
+                ok: false,
+                cdp_error_code: CDP_ERR_METHOD_NOT_SUPPORTED,
+                error_code: "METHOD_NOT_SUPPORTED",
+                message: "window_not_found",
+                state_revision: srev,
+                frame_id: fid,
+            }
+        }
+
+        let mw = st.proc.mounted_windows.index_get(mwi)
+        let (mw2, ok, detail) = dispatch_mounted_window_action(mw, envelope.method, envelope.payload)
+        let _ = st.proc.mounted_windows.set(mwi, mw2)
+        if !ok {
+            let _ = self.cell.set(0, st)
+            return HostDispatchResult {
+                ok: false,
+                cdp_error_code: CDP_ERR_METHOD_NOT_SUPPORTED,
+                error_code: "METHOD_NOT_SUPPORTED",
+                message: if byte_len(detail) == 0 { "unsupported method" } else { detail },
+                state_revision: srev,
+                frame_id: fid,
+            }
+        }
+
+        st.proc.state_revision = st.proc.state_revision + 1
+        st.proc.frame_id = st.proc.frame_id + 1
+        let next_srev = st.proc.state_revision
+        let next_fid = st.proc.frame_id
+        let _ = self.cell.set(0, st)
+        return HostDispatchResult {
+            ok: true,
+            cdp_error_code: 0,
+            error_code: "",
+            message: detail,
+            state_revision: next_srev,
+            frame_id: next_fid,
+        }
+    }
+
+    pub fn app_snapshot(self, target_id: String) -> MinimalDevAppSnapshot {
+        let p = self.cell.index_get(0).proc
+        if !p.present { return empty_app_snapshot() }
+        let mut i: i64 = 0
+        while i < p.mounted_windows.len() {
+            let mw = p.mounted_windows.index_get(i)
+            if mw.target_id == target_id {
+                return mw.snapshot
+            }
+            i = i + 1
+        }
+        return empty_app_snapshot()
+    }
+
+    pub fn inspect_scene_nodes(self, target_id: String) -> Vec[DevSceneNodeSnapshot] {
+        let out = Vec[DevSceneNodeSnapshot].new()
+        let p = self.cell.index_get(0).proc
+        if !p.present { return out }
+        let mut i: i64 = 0
+        while i < p.mounted_windows.len() {
+            let mw = p.mounted_windows.index_get(i)
+            if mw.target_id == target_id {
+                if !mw.is_headless && mw.root_slot > 0 {
+                    collect_scene_snapshots_recursive(mw, mw.root_slot, 0, out)
+                }
+                return out
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    pub fn manifest_json(self) -> String {
+        let p = self.cell.index_get(0).proc
+        if !p.present { return "{}" }
+        let cfg = p.config
+        let caps = p.capabilities
+        let b = sb_new()
+        sb_str(b, "{\"schema\":\"kova.ui.dev_session_manifest.v1\",\"identity\":{")
+        sb_str(b, "\"worktree_id\":")
+        append_json_escaped(b, cfg.worktree_id)
+        sb_str(b, ",\"worktree_root\":")
+        append_json_escaped(b, cfg.worktree_root)
+        sb_str(b, ",\"application_run_id\":")
+        append_json_escaped(b, cfg.application_run_id)
+        sb_str(b, ",\"source_revision\":")
+        append_json_escaped(b, cfg.source_revision)
+        sb_str(b, ",\"build_identity\":")
+        append_json_escaped(b, cfg.build_identity)
+        sb_str(b, ",\"code_epoch\":")
+        sb_str(b, u64_to_str(p.code_epoch))
+        sb_str(b, ",\"state_revision\":")
+        sb_str(b, u64_to_str(p.state_revision))
+        sb_str(b, ",\"frame_id\":")
+        sb_str(b, u64_to_str(p.frame_id))
+        sb_str(b, ",\"targets\":[")
+        let mut i: i64 = 0
+        while i < p.windows.len() {
+            if i > 0 { sb_byte(b, 44) }
+            let w = p.windows.index_get(i)
+            sb_str(b, "{\"target_id\":")
+            append_json_escaped(b, w.target_id)
+            sb_str(b, ",\"window_title\":")
+            append_json_escaped(b, w.window_title)
+            sb_str(b, ",\"target_type\":")
+            append_json_escaped(b, window_kind_name(w.kind))
+            sb_str(b, ",\"cdp_sessions\":[")
+            let mut first_s = true
+            let mut si: i64 = 0
+            while si < p.sessions.len() {
+                let s = p.sessions.index_get(si)
+                if s.target_id == w.target_id && s.attached {
+                    if !first_s { sb_byte(b, 44) }
+                    first_s = false
+                    sb_str(b, "{\"cdp_session_id\":")
+                    append_json_escaped(b, s.cdp_session_id)
+                    sb_str(b, ",\"role\":")
+                    append_json_escaped(b, s.role)
+                    sb_byte(b, 125)
+                }
+                si = si + 1
+            }
+            sb_str(b, "]}")
+            i = i + 1
+        }
+        sb_str(b, "]},\"host\":{")
+        sb_str(b, "\"product\":")
+        append_json_escaped(b, caps.product)
+        sb_str(b, ",\"protocol_version\":")
+        append_json_escaped(b, caps.protocol_version)
+        sb_str(b, ",\"backend\":")
+        append_json_escaped(b, caps.backend)
+        sb_str(b, ",\"capture_scope\":")
+        append_json_escaped(b, caps.capture_scope)
+        sb_str(b, ",\"graphics_session_dependency\":")
+        append_json_escaped(b, graphics_dep_name(caps.graphics_session_dependency))
+        sb_str(b, ",\"input_delivery_mode\":")
+        append_json_escaped(b, caps.input_delivery_mode)
+        sb_str(b, "},\"endpoint\":{")
+        sb_str(b, "\"bind_verified\":")
+        sb_str(b, if cfg.endpoint_bind_verified { "true" } else { "false" })
+        sb_str(b, ",\"host\":")
+        append_json_escaped(b, cfg.endpoint_host)
+        sb_str(b, ",\"port\":")
+        sb_i64(b, cfg.endpoint_port as i64)
+        let port_s = i64_to_str(cfg.endpoint_port as i64)
+        let base_http = "http://" + cfg.endpoint_host + ":" + port_s
+        let base_ws = "ws://" + cfg.endpoint_host + ":" + port_s + "/devtools/browser/" + cfg.application_run_id
+        sb_str(b, ",\"http_discovery_url\":")
+        append_json_escaped(b, base_http)
+        sb_str(b, ",\"ws_browser_url\":")
+        append_json_escaped(b, base_ws)
+        sb_str(b, "},\"process\":{")
+        sb_str(b, "\"pid\":")
+        sb_i64(b, if cfg.pid > 0 { cfg.pid } else { 1 })
+        sb_str(b, ",\"start_time_ns\":")
+        sb_i64(b, if cfg.start_time_ns > 0 { cfg.start_time_ns } else { 1 })
+        sb_str(b, ",\"run_token\":")
+        append_json_escaped(b, cfg.run_token)
+        sb_str(b, ",\"profile_dir\":")
+        append_json_escaped(b, cfg.profile_dir)
+        sb_str(b, "},\"capabilities_ref\":\"kova.ui.cdp_capabilities.v1\",\"full_browser_compatible\":false}")
+        return sb_finish(b)
+    }
+}

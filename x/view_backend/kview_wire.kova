@@ -1,0 +1,2049 @@
+//! Pure-Kova KVW1 binary wire encoder, decoder, CanvasTape validator, and signal dependency inspector (KOV-1454).
+
+package x.view_backend.kview_wire
+
+import std.collections.{HashMap, Vec}
+import std.math.{is_inf, is_nan}
+import std.text.{is_valid_utf8}
+import x.pal.sys.{sb_byte, sb_finish, sb_new}
+import x.view_backend.agent_schema.{
+    AgentSchemaNode, compute_agent_schema_digests, project_agent_schema,
+    serialize_agent_sidecar_bytes, slot_key_u64
+}
+import x.view_backend.view_hir.{
+    BOUNDARY_REPAINT_LAYER, CHILD_EACH, CHILD_NODE, CHILD_VIEW, CHILD_WHEN,
+    CODEC_GERMAN_STRING24, ChildBinding, DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_TREE,
+    EXPR_LITERAL, EXPR_READ_FIELD, EXPR_READ_SIGNAL, EXPR_DISPATCH_THUNK,
+    ExprInstruction, FieldImport, Literal, NO_INDEX, PRIM_CANVAS, PropertyWrite,
+    SourceSpan, StyleConstant, VIEW_HIR_SCHEMA, ViewHirUnit, ViewNode, ViewTemplate,
+    bits_to_f32, open_str, property_schema, sha256_bytes_vec, str_byte
+}
+
+pub const KVIEW_MAGIC: u32 = 0x3157564b
+pub const KVIEW_MAJOR: u16 = 1
+pub const KVIEW_MINOR: u16 = 2
+pub const KVIEW_CANVAS_PROSE_MINOR: u16 = 2
+pub const KVIEW_HEADER_SIZE: u32 = 32
+pub const KVIEW_DIRECTORY_ENTRY_SIZE: u32 = 16
+pub const KVIEW_SECTION_ALIGNMENT: u32 = 4
+pub const KVIEW_IMPORT_SIZE: u32 = 24
+pub const KVIEW_PROGRAM_ENTRY_SIZE: u32 = 12
+pub const KVIEW_SOURCE_MAP_ENTRY_SIZE: u32 = 16
+pub const KVIEW_AGENT_RECORD_SIZE: u32 = 32
+pub const KVIEW_AGENT_DIGEST_SIZE: u32 = 32
+
+// RequiredFeature bitflags
+pub const FEAT_SSR_SECTION: u32 = 1
+pub const FEAT_SANDBOX_PKG: u32 = 2
+pub const FEAT_ED25519_SIGNED: u32 = 4
+pub const FEAT_EXPR_BYTECODE: u32 = 8
+pub const FEAT_AGENT_SCHEMA: u32 = 16
+pub const FEAT_CANVAS_TAPE: u32 = 32
+pub const FEAT_CANVAS_PROSE: u32 = 64
+
+pub const SUPPORTED_KVIEW_FEATURES: u32 =
+    FEAT_SSR_SECTION | FEAT_SANDBOX_PKG | FEAT_EXPR_BYTECODE |
+    FEAT_AGENT_SCHEMA | FEAT_CANVAS_TAPE | FEAT_CANVAS_PROSE
+
+// SectionTag constants (little-endian fourcc)
+pub const TAG_STRP: u32 = 0x50525453
+pub const TAG_STYL: u32 = 0x4c595453
+pub const TAG_FIMP: u32 = 0x504d4946
+pub const TAG_CIMP: u32 = 0x504d4943
+pub const TAG_CHLD: u32 = 0x444c4843
+pub const TAG_PROG: u32 = 0x474f5250
+pub const TAG_HTML: u32 = 0x4c4d5448
+pub const TAG_SMAP: u32 = 0x50414d53
+pub const TAG_AGNT: u32 = 0x544e4741
+pub const TAG_CTAP: u32 = 0x50415443
+
+// Opcode constants
+pub const OP_OPEN_NODE: u8 = 0x01
+pub const OP_CLOSE_NODE: u8 = 0x02
+pub const OP_SET_LITERAL_PROPERTY: u8 = 0x03
+pub const OP_SET_PLATFORM_PROPERTY: u8 = 0x04
+pub const OP_WRITE_PROPERTY: u8 = 0x05
+pub const OP_BIND_EVENT: u8 = 0x06
+pub const OP_WHEN: u8 = 0x07
+pub const OP_EACH: u8 = 0x08
+pub const OP_INVOKE_CHILD: u8 = 0x09
+pub const OP_PUSH_LITERAL: u8 = 0x10
+pub const OP_READ_FIELD: u8 = 0x11
+pub const OP_READ_SIGNAL: u8 = 0x12
+pub const OP_DISPATCH_THUNK: u8 = 0x13
+pub const OP_ADD: u8 = 0x14
+pub const OP_SUBTRACT: u8 = 0x15
+pub const OP_MULTIPLY: u8 = 0x16
+pub const OP_DIVIDE: u8 = 0x17
+pub const OP_EQUAL: u8 = 0x18
+pub const OP_LESS: u8 = 0x19
+pub const OP_NOT: u8 = 0x1a
+pub const OP_AND: u8 = 0x1b
+pub const OP_OR: u8 = 0x1c
+pub const OP_TO_STRING: u8 = 0x1d
+pub const OP_CONCAT: u8 = 0x1e
+
+// CanvasTape limits (matching include/kova/ui/canvas.hpp)
+pub const CANVAS_TAPE_MAX_BYTES: i64 = 4194304
+pub const CANVAS_TAPE_MAX_SAVE_DEPTH: i64 = 256
+pub const CANVAS_TAPE_MAX_MASK_DEPTH: i64 = 8
+pub const CANVAS_TAPE_MAX_BITMAP_PIXELS: u32 = 1048569
+pub const CANVAS_TAPE_MAX_BITMAP_DIMENSION: u32 = 16384
+pub const CANVAS_LINE_RECORD_WORDS: u32 = 6
+pub const CANVAS_CELL_RECORD_WORDS: u32 = 7
+pub const CANVAS_BOX_RECORD_WORDS: u32 = 4
+
+pub struct KviewHeader {
+    pub magic: u32,
+    pub wire_major: u16,
+    pub wire_minor: u16,
+    pub required_features: u32,
+    pub target_abi_id: u32,
+    pub total_byte_len: u32,
+    pub state_layout_fingerprint: u64,
+    pub section_count: u16,
+    pub reserved: u16,
+}
+
+pub struct KviewSection {
+    pub tag: u32,
+    pub offset: u32,
+    pub length: u32,
+    pub count: u32,
+    pub bytes: Vec[u8],
+    pub slice_start: i64,
+    pub slice_len: i64,
+}
+
+pub struct KviewHtml {
+    pub fragments: Vec[String],
+    pub atomic_css: Vec[String],
+}
+
+pub struct KviewCanvasTape {
+    pub template_id: u32,
+    pub structural_slot_id: u32,
+    pub bytes: Vec[u8],
+}
+
+pub struct KviewEncodeOptions {
+    pub required_features: u32,
+    pub html: Option[KviewHtml],
+    pub include_source_map: bool,
+    pub include_agent_schema: bool,
+    pub canvas_tapes: Vec[KviewCanvasTape],
+}
+
+impl KviewEncodeOptions {
+    pub fn default_opts() -> KviewEncodeOptions {
+        return KviewEncodeOptions {
+            required_features: 0,
+            html: None,
+            include_source_map: false,
+            include_agent_schema: true,
+            canvas_tapes: Vec[KviewCanvasTape].new(),
+        }
+    }
+}
+
+pub struct KviewAgentArtifact {
+    pub view: Vec[u8],
+    pub sidecar: String,
+}
+
+pub fn make_target_abi_id(ptr_bytes: u8) -> u32 {
+    return (1 << 16) | (ptr_bytes as u32)
+}
+
+pub fn valid_target_abi_id(abi: u32) -> bool {
+    return abi == make_target_abi_id(4) || abi == make_target_abi_id(8)
+}
+
+pub fn is_canvas_tape_target_attrs(primitive: u8, tier: u8, boundary_flags: u8) -> bool {
+    return primitive == PRIM_CANVAS &&
+           (tier == DIRTY_PAINT || tier == DIRTY_LAYOUT) &&
+           (boundary_flags & BOUNDARY_REPAINT_LAYER) != 0
+}
+
+pub fn is_canvas_tape_target_node(node: ViewNode) -> bool {
+    return is_canvas_tape_target_attrs(node.primitive, node.dirty_tier, node.boundary_flags)
+}
+
+// ============================================================================
+// UTF-8 Slice Validator & CanvasTape Validator
+// ============================================================================
+
+pub fn valid_utf8_slice(bytes: Vec[u8], start: i64, len: i64) -> bool {
+    let end = start + len
+    if start < 0 || len < 0 || end > bytes.len() { return false }
+    let mut i = start
+    while i < end {
+        let b0 = (bytes.get(i) ?? 0) as u32
+        if b0 < 0x80 {
+            i = i + 1
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 1 >= end { return false }
+            let b1 = (bytes.get(i + 1) ?? 0) as u32
+            if (b1 & 0xC0) != 0x80 { return false }
+            i = i + 2
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            if i + 2 >= end { return false }
+            let b1 = (bytes.get(i + 1) ?? 0) as u32
+            let b2 = (bytes.get(i + 2) ?? 0) as u32
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return false }
+            if b0 == 0xE0 && b1 < 0xA0 { return false }
+            if b0 == 0xED && b1 >= 0xA0 { return false }
+            i = i + 3
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            if i + 3 >= end { return false }
+            let b1 = (bytes.get(i + 1) ?? 0) as u32
+            let b2 = (bytes.get(i + 2) ?? 0) as u32
+            let b3 = (bytes.get(i + 3) ?? 0) as u32
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return false }
+            if b0 == 0xF0 && b1 < 0x90 { return false }
+            if b0 == 0xF4 && b1 >= 0x90 { return false }
+            i = i + 4
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn slice_to_string_lossless(bytes: Vec[u8], start: i64, len: i64) -> String {
+    let buf = sb_new()
+    let mut i: i64 = 0
+    while i < len {
+        sb_byte(buf, bytes.get(start + i) ?? 0)
+        i = i + 1
+    }
+    return sb_finish(buf)
+}
+
+pub fn copy_subvec(bytes: Vec[u8], start: i64, len: i64) -> Vec[u8] {
+    let out = Vec[u8].with_capacity(if len > 0 { len } else { 0 })
+    let mut i: i64 = 0
+    while i < len {
+        out.push(bytes.get(start + i) ?? 0)
+        i = i + 1
+    }
+    return out
+}
+
+pub fn canvas_operand_count(opcode: u8) -> i32 {
+    // 0..31: [0, 2, 2, 4, 6, 5, 7, 4, 5, 0, 0, 0, 2, 1, 2, 6, 4, 4, 1, 5, 7, 5, 7, 1, 1, 0, 4, 7, 4, 0, 4, 2]
+    return match opcode {
+        0 => 0,
+        1 => 2,
+        2 => 2,
+        3 => 4,
+        4 => 6,
+        5 => 5,
+        6 => 7,
+        7 => 4,
+        8 => 5,
+        9 => 0,
+        10 => 0,
+        11 => 0,
+        12 => 2,
+        13 => 1,
+        14 => 2,
+        15 => 6,
+        16 => 4,
+        17 => 4,
+        18 => 1,
+        19 => 5,
+        20 => 7,
+        21 => 5,
+        22 => 7,
+        23 => 1,
+        24 => 1,
+        25 => 0,
+        26 => 4,
+        27 => 7,
+        28 => 4,
+        29 => 0,
+        30 => 4,
+        31 => 2,
+        _ => -1,
+    }
+}
+
+fn read_u32_le_at(bytes: Vec[u8], pos: i64) -> u32 {
+    let b0 = (bytes.get(pos) ?? 0) as u32
+    let b1 = (bytes.get(pos + 1) ?? 0) as u32
+    let b2 = (bytes.get(pos + 2) ?? 0) as u32
+    let b3 = (bytes.get(pos + 3) ?? 0) as u32
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn is_finite_f32_bits(bits: u32) -> bool {
+    let f = bits_to_f32(bits) as f64
+    return !is_nan(f) && !is_inf(f)
+}
+
+fn validate_glyph_outline(bytes: Vec[u8], start: i64, len: i64) -> Result[bool, String] {
+    let end = start + len
+    let mut pos = start
+    let mut contour = false
+    while pos < end {
+        let verb = bytes.get(pos) ?? 255
+        pos = pos + 1
+        if verb >= 4 || (!contour && verb != 0) {
+            return Err("invalid canvas glyph contour")
+        }
+        let count: i64 = match verb {
+            0 => 2,
+            1 => 2,
+            2 => 6,
+            _ => 0,
+        }
+        if end - pos < count * 4 {
+            return Err("truncated canvas glyph contour")
+        }
+        let mut i: i64 = 0
+        while i < count {
+            let w = read_u32_le_at(bytes, pos + i * 4)
+            if !is_finite_f32_bits(w) {
+                return Err("non-finite canvas glyph point")
+            }
+            i = i + 1
+        }
+        pos = pos + count * 4
+        contour = verb != 3
+    }
+    return Ok(true)
+}
+
+fn validate_paragraph_geom(bytes: Vec[u8], start: i64, len: i64) -> Result[bool, String] {
+    if len < 16 || len % 4 != 0 {
+        return Err("invalid canvas paragraph geometry")
+    }
+    let total_words = (len / 4) as u64
+    let lines = read_u32_le_at(bytes, start)
+    let cells = read_u32_le_at(bytes, start + 4)
+    let boxes = read_u32_le_at(bytes, start + 8)
+    let text_len = read_u32_le_at(bytes, start + 12)
+    let cell_start: u64 = 4 + (lines as u64) * (CANVAS_LINE_RECORD_WORDS as u64)
+    let box_start: u64 = cell_start + (cells as u64) * (CANVAS_CELL_RECORD_WORDS as u64)
+    if lines == 0 || box_start + (boxes as u64) * (CANVAS_BOX_RECORD_WORDS as u64) != total_words {
+        return Err("invalid canvas paragraph geometry counts")
+    }
+
+    let mut prev_end: u32 = 0
+    let mut prev_bottom: f32 = 0.0
+    let mut wi: u64 = 4
+    while wi < cell_start {
+        let p = start + (wi as i64) * 4
+        let l_start = read_u32_le_at(bytes, p)
+        let l_end = read_u32_le_at(bytes, p + 4)
+        let b_bits = read_u32_le_at(bytes, p + 8)
+        let a_bits = read_u32_le_at(bytes, p + 12)
+        let d_bits = read_u32_le_at(bytes, p + 16)
+        let w_bits = read_u32_le_at(bytes, p + 20)
+        if !is_finite_f32_bits(b_bits) || !is_finite_f32_bits(a_bits) ||
+           !is_finite_f32_bits(d_bits) || !is_finite_f32_bits(w_bits) {
+            return Err("non-finite canvas paragraph geometry")
+        }
+        let baseline = bits_to_f32(b_bits)
+        let ascent = bits_to_f32(a_bits)
+        let descent = bits_to_f32(d_bits)
+        let width = bits_to_f32(w_bits)
+        let bottom = baseline + descent
+        let bottom_d = bottom as f64
+        if l_start < prev_end || l_start > l_end || l_end > text_len ||
+           bottom < prev_bottom || is_nan(bottom_d) || is_inf(bottom_d) ||
+           ascent < 0.0 || descent < 0.0 || width < 0.0 {
+            return Err("invalid canvas paragraph line metrics")
+        }
+        prev_end = l_end
+        prev_bottom = bottom
+        wi = wi + (CANVAS_LINE_RECORD_WORDS as u64)
+    }
+
+    prev_end = 0
+    let mut prev_line: u32 = 0
+    wi = cell_start
+    while wi < box_start {
+        let p = start + (wi as i64) * 4
+        let c_start = read_u32_le_at(bytes, p)
+        let c_end = read_u32_le_at(bytes, p + 4)
+        let c_line = read_u32_le_at(bytes, p + 8)
+        if c_start < prev_end || c_start > c_end || c_end > text_len || c_line >= lines || c_line < prev_line {
+            return Err("invalid canvas paragraph cell metrics")
+        }
+        let lead_b = read_u32_le_at(bytes, p + 12)
+        let trail_b = read_u32_le_at(bytes, p + 16)
+        let asc_b = read_u32_le_at(bytes, p + 20)
+        let desc_b = read_u32_le_at(bytes, p + 24)
+        if !is_finite_f32_bits(lead_b) || !is_finite_f32_bits(trail_b) ||
+           !is_finite_f32_bits(asc_b) || !is_finite_f32_bits(desc_b) {
+            return Err("non-finite canvas paragraph geometry")
+        }
+        if bits_to_f32(asc_b) < 0.0 || bits_to_f32(desc_b) < 0.0 {
+            return Err("invalid canvas paragraph cell size")
+        }
+        prev_end = c_end
+        prev_line = c_line
+        wi = wi + (CANVAS_CELL_RECORD_WORDS as u64)
+    }
+
+    wi = box_start
+    while wi < total_words {
+        let p = start + (wi as i64) * 4
+        let xb = read_u32_le_at(bytes, p)
+        let yb = read_u32_le_at(bytes, p + 4)
+        let wb = read_u32_le_at(bytes, p + 8)
+        let hb = read_u32_le_at(bytes, p + 12)
+        if !is_finite_f32_bits(xb) || !is_finite_f32_bits(yb) ||
+           !is_finite_f32_bits(wb) || !is_finite_f32_bits(hb) {
+            return Err("non-finite canvas paragraph geometry")
+        }
+        if bits_to_f32(wb) < 0.0 || bits_to_f32(hb) < 0.0 {
+            return Err("invalid canvas inline box size")
+        }
+        wi = wi + (CANVAS_BOX_RECORD_WORDS as u64)
+    }
+    return Ok(true)
+}
+
+pub fn validate_canvas_tape_slice(bytes: Vec[u8], start: i64, len: i64) -> Result[bool, String] {
+    if len < 0 || start < 0 || start + len > bytes.len() {
+        return Err("truncated canvas command")
+    }
+    if len > CANVAS_TAPE_MAX_BYTES {
+        return Err("canvas tape too large")
+    }
+    let end = start + len
+    let mut pos = start
+    let mut saved: i64 = 0
+    let mask_saves = Vec[i64].with_capacity(CANVAS_TAPE_MAX_MASK_DEPTH)
+    let mut gradient = false
+    let mut prose = false
+
+    while pos < end {
+        if end - pos < 4 { return Err("truncated canvas command") }
+        let hdr = read_u32_le_at(bytes, pos)
+        pos = pos + 4
+        let opcode = (hdr & 255) as u8
+        let op_count = ((hdr >> 8) & 255) as u8
+        let anim_mask = ((hdr >> 16) & 65535) as u16
+        let expected_ops = canvas_operand_count(opcode)
+        if expected_ops < 0 || (op_count as i32) != expected_ops || ((anim_mask as u32) >> (op_count as u32)) != 0 {
+            return Err("invalid canvas operation")
+        }
+        if end - pos < (op_count as i64) * 4 {
+            return Err("truncated canvas command")
+        }
+        let words = Vec[u32].with_capacity(op_count as i64)
+        let mut oi: u32 = 0
+        while oi < (op_count as u32) {
+            let w = read_u32_le_at(bytes, pos)
+            pos = pos + 4
+            if ((anim_mask as u32) & (1 << oi)) == 0 && !is_finite_f32_bits(w) {
+                return Err("non-finite canvas operand")
+            }
+            words.push(w)
+            oi = oi + 1
+        }
+        if anim_mask != 0 {
+            return Err("canvas tape contains animation slots")
+        }
+
+        if opcode == 26 { // DrawText
+            if end - pos < 4 { return Err("truncated canvas command") }
+            let tlen = read_u32_le_at(bytes, pos) as i64
+            pos = pos + 4
+            if tlen > end - pos { return Err("truncated canvas command") }
+            let t_start = pos
+            pos = pos + tlen
+            if end - pos < 4 { return Err("truncated canvas command") }
+            let flen = read_u32_le_at(bytes, pos) as i64
+            pos = pos + 4
+            if flen > end - pos { return Err("truncated canvas command") }
+            let f_start = pos
+            pos = pos + flen
+            if !valid_utf8_slice(bytes, t_start, tlen) || !valid_utf8_slice(bytes, f_start, flen) {
+                return Err("invalid canvas text UTF-8")
+            }
+        } else if opcode == 27 { // DrawParagraphColors
+            if end - pos < 4 { return Err("truncated canvas command") }
+            let plen = read_u32_le_at(bytes, pos) as i64
+            pos = pos + 4
+            if plen > end - pos { return Err("truncated canvas command") }
+            let p_start = pos
+            pos = pos + plen
+            let mode = words.get(2) ?? 1
+            if mode != 0 && mode != 0x3f800000 {
+                return Err("invalid canvas paragraph color mode")
+            }
+            let _ = try validate_glyph_outline(bytes, p_start, plen)
+        } else if opcode == 30 { // DrawBitmap
+            if end - pos < 8 { return Err("truncated canvas command") }
+            let bw = read_u32_le_at(bytes, pos)
+            let bh = read_u32_le_at(bytes, pos + 4)
+            pos = pos + 8
+            if bw == 0 || bh == 0 || bw > CANVAS_TAPE_MAX_BITMAP_DIMENSION ||
+               bh > CANVAS_TAPE_MAX_BITMAP_DIMENSION || bw > CANVAS_TAPE_MAX_BITMAP_PIXELS / bh {
+                return Err("invalid canvas bitmap dimensions")
+            }
+            let blen = (bw as i64) * (bh as i64) * 4
+            if blen > end - pos { return Err("truncated canvas command") }
+            pos = pos + blen
+        } else if opcode == 31 { // ParagraphGeometry
+            if end - pos < 4 { return Err("truncated canvas command") }
+            let glen = read_u32_le_at(bytes, pos) as i64
+            pos = pos + 4
+            if glen > end - pos { return Err("truncated canvas command") }
+            let g_start = pos
+            pos = pos + glen
+            let _ = try validate_paragraph_geom(bytes, g_start, glen)
+        }
+
+        if opcode >= 27 { prose = true }
+
+        if opcode == 10 { // Save
+            saved = saved + 1
+            if saved > CANVAS_TAPE_MAX_SAVE_DEPTH {
+                return Err("canvas tape save stack too deep")
+            }
+        } else if opcode == 11 { // Restore
+            if !mask_saves.is_empty() && saved == (mask_saves.get(mask_saves.len() - 1) ?? -1) {
+                return Err("canvas restore crosses a mask")
+            }
+            if saved > 0 { saved = saved - 1 }
+        } else if opcode == 28 { // PushLinearGradientMask
+            if mask_saves.len() >= CANVAS_TAPE_MAX_MASK_DEPTH {
+                return Err("canvas mask stack too deep")
+            }
+            mask_saves.push(saved)
+        } else if opcode == 29 { // PopMask
+            if mask_saves.is_empty() {
+                return Err("unbalanced canvas mask")
+            }
+            let top = mask_saves.pop() ?? -1
+            if top != saved {
+                return Err("unbalanced canvas mask")
+            }
+        } else if opcode == 21 { // ColorStop
+            if !gradient {
+                return Err("canvas color stop without a gradient")
+            }
+            continue
+        }
+        gradient = opcode == 19 || opcode == 20 || opcode == 28
+    }
+    if !mask_saves.is_empty() {
+        return Err("unclosed canvas mask")
+    }
+    return Ok(prose)
+}
+
+pub fn validate_canvas_tape_bytes(bytes: Vec[u8]) -> Result[bool, String] {
+    return validate_canvas_tape_slice(bytes, 0, bytes.len())
+}
+
+// ============================================================================
+// Binary Writers & Encoders
+// ============================================================================
+
+fn wire_size_u32(sz: u64) -> Result[u32, String] {
+    if sz >= (NO_INDEX as u64) {
+        return Err("KVW1 wire size limit exceeded")
+    }
+    return Ok(sz as u32)
+}
+
+fn write_u8(out: Vec[u8], v: u8) -> void {
+    out.push(v)
+}
+
+fn write_u16(out: Vec[u8], v: u16) -> void {
+    out.push((v & 255) as u8)
+    out.push(((v >> 8) & 255) as u8)
+}
+
+fn write_u32(out: Vec[u8], v: u32) -> void {
+    out.push((v & 255) as u8)
+    out.push(((v >> 8) & 255) as u8)
+    out.push(((v >> 16) & 255) as u8)
+    out.push(((v >> 24) & 255) as u8)
+}
+
+fn write_u64(out: Vec[u8], v: u64) -> void {
+    write_u32(out, (v & 4294967295) as u32)
+    write_u32(out, ((v >> 32) & 4294967295) as u32)
+}
+
+fn patch_u32(out: Vec[u8], offset: i64, v: u32) -> void {
+    let _ = out.set(offset, (v & 255) as u8)
+    let _ = out.set(offset + 1, ((v >> 8) & 255) as u8)
+    let _ = out.set(offset + 2, ((v >> 16) & 255) as u8)
+    let _ = out.set(offset + 3, ((v >> 24) & 255) as u8)
+}
+
+fn append_bytes(out: Vec[u8], src: Vec[u8]) -> void {
+    let mut i: i64 = 0
+    while i < src.len() {
+        out.push(src.get(i) ?? 0)
+        i = i + 1
+    }
+}
+
+fn append_str_bytes(out: Vec[u8], s: String) -> void {
+    let c = open_str(s)
+    let mut i: i64 = 0
+    while i < c.len {
+        out.push(str_byte(c, i) as u8)
+        i = i + 1
+    }
+}
+
+fn pad_section_bytes(out: Vec[u8]) -> Result[u32, String] {
+    while (out.len() % (KVIEW_SECTION_ALIGNMENT as i64)) != 0 {
+        out.push(0)
+    }
+    return wire_size_u32(out.len() as u64)
+}
+
+fn write_field_import(out: Vec[u8], field: FieldImport) -> void {
+    write_u64(out, field.owner_type_id)
+    write_u32(out, field.field_id)
+    write_u16(out, field.codec_id)
+    write_u16(out, field.align)
+    write_u32(out, field.offset)
+    write_u32(out, field.width)
+}
+
+fn field_import_less(a: FieldImport, b: FieldImport) -> bool {
+    if a.owner_type_id != b.owner_type_id { return a.owner_type_id < b.owner_type_id }
+    if a.field_id != b.field_id { return a.field_id < b.field_id }
+    if a.codec_id != b.codec_id { return a.codec_id < b.codec_id }
+    if a.align != b.align { return a.align < b.align }
+    if a.offset != b.offset { return a.offset < b.offset }
+    return a.width < b.width
+}
+
+pub fn compute_state_layout_fingerprint(abi: u32, fields: Vec[FieldImport]) -> u64 {
+    let sorted = fields.clone()
+    sorted.sort_by(field_import_less)
+    let material = Vec[u8].with_capacity(28 + sorted.len() * 24)
+    append_str_bytes(material, "keel.state_layout.v1")
+    write_u32(material, abi)
+    write_u32(material, sorted.len() as u32)
+    let mut i: i64 = 0
+    while i < sorted.len() {
+        let f = sorted.get(i) ?? FieldImport { owner_type_id: 0, field_id: 0, codec_id: 0, align: 0, offset: 0, width: 0 }
+        write_field_import(material, f)
+        i = i + 1
+    }
+    let hash = sha256_bytes_vec(material)
+    let lo = read_u32_le_at(hash, 0) as u64
+    let hi = read_u32_le_at(hash, 4) as u64
+    return lo | (hi << 32)
+}
+
+struct SectionData {
+    bytes: Vec[u8],
+    count: u32,
+}
+
+fn empty_section_data() -> SectionData {
+    return SectionData { bytes: Vec[u8].new(), count: 0 }
+}
+
+struct WireStringPool {
+    indexes: HashMap[String, u32],
+    bytes: Vec[u8],
+    count: u32,
+}
+
+fn new_string_pool() -> WireStringPool {
+    return WireStringPool {
+        indexes: HashMap[String, u32].new(),
+        bytes: Vec[u8].new(),
+        count: 0,
+    }
+}
+
+fn pool_intern(mut pool: WireStringPool, val: String) -> Result[(WireStringPool, u32), String] {
+    match pool.indexes.get(val) {
+        Some(idx) => { return Ok((pool, idx)) },
+        None => {},
+    }
+    if !is_valid_utf8(val) {
+        return Err("invalid KVW1 string UTF-8")
+    }
+    let idx = try wire_size_u32(pool.count as u64)
+    let c = open_str(val)
+    let blen = try wire_size_u32(c.len as u64)
+    let _ = pool.indexes.insert(val, idx)
+    write_u32(pool.bytes, blen)
+    append_str_bytes(pool.bytes, val)
+    pool.count = pool.count + 1
+    return Ok((pool, idx))
+}
+
+fn write_wire_literal(out: Vec[u8], mut pool: WireStringPool, lit: Literal) -> Result[WireStringPool, String] {
+    write_u16(out, lit.codec_id)
+    write_u16(out, 0)
+    let mut bits = lit.bits
+    if lit.codec_id == CODEC_GERMAN_STRING24 {
+        if bits != 0 { return Err("string literal has scalar bits") }
+        let (p1, sidx) = try pool_intern(pool, lit.text)
+        pool = p1
+        bits = sidx as u64
+    } else if lit.text != "" {
+        return Err("scalar literal has string text")
+    }
+    write_u64(out, bits)
+    return Ok(pool)
+}
+
+fn write_wire_property(out: Vec[u8], pool: WireStringPool, prop: PropertyWrite) -> Result[WireStringPool, String] {
+    write_u16(out, prop.property_id)
+    write_u8(out, prop.dirty_tier)
+    write_u8(out, 0)
+    return write_wire_literal(out, pool, prop.value)
+}
+
+fn encode_styles_section(mut pool: WireStringPool, styles: Vec[StyleConstant]) -> Result[(WireStringPool, SectionData), String] {
+    let bytes = Vec[u8].new()
+    let count = try wire_size_u32(styles.len() as u64)
+    let mut si: i64 = 0
+    while si < styles.len() {
+        let st = styles.get(si) ?? StyleConstant { props: Vec[PropertyWrite].new() }
+        let props = st.props.clone()
+        props.sort_by(|a: PropertyWrite, b: PropertyWrite| -> bool {
+            return a.property_id < b.property_id
+        })
+        write_u32(bytes, try wire_size_u32(props.len() as u64))
+        let mut has_prev = false
+        let mut prev_id: u16 = 0
+        let mut pi: i64 = 0
+        while pi < props.len() {
+            let p = props.get(pi) ?? PropertyWrite { property_id: 0, dirty_tier: 0, value: Literal { codec_id: 0, bits: 0, text: "" } }
+            if has_prev && prev_id == p.property_id {
+                return Err("duplicate style property")
+            }
+            has_prev = true
+            prev_id = p.property_id
+            pool = try write_wire_property(bytes, pool, p)
+            pi = pi + 1
+        }
+        si = si + 1
+    }
+    return Ok((pool, SectionData { bytes: bytes, count: count }))
+}
+
+struct ProgEncState {
+    pool: WireStringPool,
+    prog_bytes: Vec[u8],
+    include_smap: bool,
+    smap_bytes: Vec[u8],
+    smap_count: u32,
+    uses_expressions: bool,
+}
+
+fn expr_op_to_wire(op: u8) -> Option[u8] {
+    return match op {
+        0 => Some(OP_PUSH_LITERAL),
+        1 => Some(OP_READ_FIELD),
+        2 => Some(OP_READ_SIGNAL),
+        3 => Some(OP_DISPATCH_THUNK),
+        4 => Some(OP_ADD),
+        5 => Some(OP_SUBTRACT),
+        6 => Some(OP_MULTIPLY),
+        7 => Some(OP_DIVIDE),
+        8 => Some(OP_EQUAL),
+        9 => Some(OP_LESS),
+        10 => Some(OP_NOT),
+        11 => Some(OP_AND),
+        12 => Some(OP_OR),
+        13 => Some(OP_TO_STRING),
+        14 => Some(OP_CONCAT),
+        _ => None,
+    }
+}
+
+fn encode_prog_expression(mut st: ProgEncState, code: Vec[ExprInstruction]) -> Result[ProgEncState, String] {
+    if code.is_empty() {
+        return Err("missing view expression")
+    }
+    st.uses_expressions = true
+    let mut i: i64 = 0
+    while i < code.len() {
+        let inst = code.get(i) ?? ExprInstruction { op: 255, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: 0 }
+        let Some(wop) = expr_op_to_wire(inst.op) else {
+            return Err("unknown ViewHIR expression opcode")
+        }
+        write_u8(st.prog_bytes, wop)
+        if inst.op == EXPR_LITERAL {
+            st.pool = try write_wire_literal(st.prog_bytes, st.pool, inst.value)
+        } else if inst.op == EXPR_READ_FIELD || inst.op == EXPR_READ_SIGNAL || inst.op == EXPR_DISPATCH_THUNK {
+            write_u32(st.prog_bytes, inst.import_idx)
+        }
+        i = i + 1
+    }
+    return Ok(st)
+}
+
+fn encode_prog_open_node(mut st: ProgEncState, node: ViewNode) -> Result[ProgEncState, String] {
+    if st.include_smap && node.source_span.file != "" {
+        let pc = try wire_size_u32(st.prog_bytes.len() as u64)
+        let (p1, fidx) = try pool_intern(st.pool, node.source_span.file)
+        st.pool = p1
+        write_u32(st.smap_bytes, pc)
+        write_u32(st.smap_bytes, fidx)
+        write_u32(st.smap_bytes, node.source_span.line)
+        write_u32(st.smap_bytes, node.source_span.col)
+        st.smap_count = st.smap_count + 1
+    }
+    write_u8(st.prog_bytes, OP_OPEN_NODE)
+    write_u8(st.prog_bytes, node.primitive)
+    write_u8(st.prog_bytes, node.dirty_tier)
+    write_u8(st.prog_bytes, node.boundary_flags)
+    write_u32(st.prog_bytes, node.structural_slot_id)
+    write_u32(st.prog_bytes, node.style_idx)
+
+    let mut i: i64 = 0
+    while i < node.props.len() {
+        let prop = node.props.get(i) ?? PropertyWrite { property_id: 0, dirty_tier: 0, value: Literal { codec_id: 0, bits: 0, text: "" } }
+        write_u8(st.prog_bytes, OP_SET_LITERAL_PROPERTY)
+        st.pool = try write_wire_property(st.prog_bytes, st.pool, prop)
+        i = i + 1
+    }
+    i = 0
+    while i < node.platform_bags.len() {
+        let Some(bag) = node.platform_bags.get(i) else { break }
+        let mut j: i64 = 0
+        while j < bag.props.len() {
+            let prop = bag.props.get(j) ?? PropertyWrite { property_id: 0, dirty_tier: 0, value: Literal { codec_id: 0, bits: 0, text: "" } }
+            write_u8(st.prog_bytes, OP_SET_PLATFORM_PROPERTY)
+            write_u8(st.prog_bytes, bag.platform_mask)
+            st.pool = try write_wire_property(st.prog_bytes, st.pool, prop)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < node.rx_bindings.len() {
+        let Some(rx) = node.rx_bindings.get(i) else { break }
+        st = try encode_prog_expression(st, rx.expression)
+        write_u8(st.prog_bytes, OP_WRITE_PROPERTY)
+        write_u16(st.prog_bytes, rx.property_id)
+        write_u8(st.prog_bytes, rx.dirty_tier)
+        let Some(schema) = property_schema(rx.property_id) else {
+            return Err("unknown reactive property")
+        }
+        write_u16(st.prog_bytes, schema.codec_id)
+        i = i + 1
+    }
+    i = 0
+    while i < node.event_bindings.len() {
+        let Some(ev) = node.event_bindings.get(i) else { break }
+        write_u8(st.prog_bytes, OP_BIND_EVENT)
+        write_u32(st.prog_bytes, ev.event_id)
+        write_u32(st.prog_bytes, ev.callback_idx)
+        i = i + 1
+    }
+    return Ok(st)
+}
+
+fn encode_prog_invoke(mut st: ProgEncState, child: ChildBinding) -> Result[ProgEncState, String] {
+    if child.kind == CHILD_WHEN {
+        st = try encode_prog_expression(st, child.expression)
+        write_u8(st.prog_bytes, OP_WHEN)
+    } else if child.kind == CHILD_EACH {
+        st = try encode_prog_expression(st, child.expression)
+        write_u8(st.prog_bytes, OP_EACH)
+    } else if child.kind == CHILD_VIEW {
+        write_u8(st.prog_bytes, OP_INVOKE_CHILD)
+    } else {
+        return Err("unknown ViewHIR child kind")
+    }
+    write_u8(st.prog_bytes, DIRTY_TREE)
+    write_u32(st.prog_bytes, child.structural_slot_id)
+    write_u32(st.prog_bytes, child.index)
+    if child.kind == CHILD_WHEN {
+        write_u32(st.prog_bytes, child.else_template)
+    }
+    return Ok(st)
+}
+
+struct NodeStackFrame {
+    node_idx: i64,
+    next_child: i64,
+}
+
+fn encode_prog_template(mut st: ProgEncState, view: ViewTemplate) -> Result[ProgEncState, String] {
+    let n = view.nodes.len()
+    let has_parent = Vec[bool].with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        has_parent.push(false)
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let Some(node) = view.nodes.get(i) else { return Err("missing ViewHIR node") }
+        let mut ci: i64 = 0
+        while ci < node.children.len() {
+            let child = node.children.get(ci) ?? ChildBinding { kind: 0, index: 0, else_template: NO_INDEX, structural_slot_id: 0, expression: Vec.new() }
+            if child.kind == CHILD_NODE {
+                let cidx = child.index as i64
+                if cidx < 0 || cidx >= n || (has_parent.get(cidx) ?? false) {
+                    return Err("invalid ViewHIR node reference")
+                }
+                let _ = has_parent.set(cidx, true)
+            }
+            ci = ci + 1
+        }
+        i = i + 1
+    }
+
+    let stack = Vec[NodeStackFrame].new()
+    let mut opened: i64 = 0
+    let mut root: i64 = 0
+    while root < n {
+        if !(has_parent.get(root) ?? false) {
+            let Some(rnode) = view.nodes.get(root) else { return Err("missing ViewHIR node") }
+            st = try encode_prog_open_node(st, rnode)
+            stack.push(NodeStackFrame { node_idx: root, next_child: 0 })
+            opened = opened + 1
+
+            while !stack.is_empty() {
+                let top_i = stack.len() - 1
+                let frame = stack.get(top_i) ?? NodeStackFrame { node_idx: 0, next_child: 0 }
+                let Some(cur_node) = view.nodes.get(frame.node_idx) else { return Err("missing ViewHIR node") }
+                if frame.next_child == cur_node.children.len() {
+                    write_u8(st.prog_bytes, OP_CLOSE_NODE)
+                    let _ = stack.pop()
+                    continue
+                }
+                let child = cur_node.children.get(frame.next_child) ?? ChildBinding { kind: 0, index: 0, else_template: NO_INDEX, structural_slot_id: 0, expression: Vec.new() }
+                let _ = stack.set(top_i, NodeStackFrame { node_idx: frame.node_idx, next_child: frame.next_child + 1 })
+                if child.kind == CHILD_NODE {
+                    let cidx = child.index as i64
+                    let Some(cnode) = view.nodes.get(cidx) else { return Err("invalid ViewHIR node reference") }
+                    st = try encode_prog_open_node(st, cnode)
+                    stack.push(NodeStackFrame { node_idx: cidx, next_child: 0 })
+                    opened = opened + 1
+                } else {
+                    st = try encode_prog_invoke(st, child)
+                }
+            }
+        }
+        root = root + 1
+    }
+
+    if opened != n {
+        return Err("cycle in ViewHIR nodes")
+    }
+    return Ok(st)
+}
+
+fn encode_programs_section(
+    pool: WireStringPool,
+    templates: Vec[ViewTemplate],
+    include_smap: bool,
+) -> Result[(WireStringPool, SectionData, SectionData, bool), String] {
+    if templates.is_empty() {
+        return Err("missing root view template")
+    }
+    let count = try wire_size_u32(templates.len() as u64)
+    let table_bytes = try wire_size_u32((count as u64) * (KVIEW_PROGRAM_ENTRY_SIZE as u64))
+    let prog_bytes = Vec[u8].with_capacity(table_bytes as i64)
+    let mut zi: u32 = 0
+    while zi < table_bytes {
+        prog_bytes.push(0)
+        zi = zi + 1
+    }
+
+    let mut st = ProgEncState {
+        pool: pool,
+        prog_bytes: prog_bytes,
+        include_smap: include_smap,
+        smap_bytes: Vec[u8].new(),
+        smap_count: 0,
+        uses_expressions: false,
+    }
+
+    let mut ti: i64 = 0
+    while ti < templates.len() {
+        let Some(vt) = templates.get(ti) else { return Err("missing ViewHIR template") }
+        let offset = try wire_size_u32(st.prog_bytes.len() as u64)
+        let entry = ti * (KVIEW_PROGRAM_ENTRY_SIZE as i64)
+        patch_u32(st.prog_bytes, entry, vt.template_id)
+        patch_u32(st.prog_bytes, entry + 4, offset)
+        st = try encode_prog_template(st, vt)
+        let end_sz = try wire_size_u32(st.prog_bytes.len() as u64)
+        patch_u32(st.prog_bytes, entry + 8, end_sz - offset)
+        ti = ti + 1
+    }
+
+    return Ok((
+        st.pool,
+        SectionData { bytes: st.prog_bytes, count: count },
+        SectionData { bytes: st.smap_bytes, count: st.smap_count },
+        st.uses_expressions,
+    ))
+}
+
+fn encode_html_section(mut pool: WireStringPool, html: KviewHtml) -> Result[(WireStringPool, SectionData), String] {
+    let frag_count = try wire_size_u32(html.fragments.len() as u64)
+    let css_count = try wire_size_u32(html.atomic_css.len() as u64)
+    let total_count = try wire_size_u32((frag_count as u64) + (css_count as u64))
+    let bytes = Vec[u8].with_capacity(8 + (total_count as i64) * 4)
+    write_u32(bytes, frag_count)
+    write_u32(bytes, css_count)
+    let mut i: i64 = 0
+    while i < html.fragments.len() {
+        let (p1, idx) = try pool_intern(pool, html.fragments.get(i) ?? "")
+        pool = p1
+        write_u32(bytes, idx)
+        i = i + 1
+    }
+    i = 0
+    while i < html.atomic_css.len() {
+        let (p1, idx) = try pool_intern(pool, html.atomic_css.get(i) ?? "")
+        pool = p1
+        write_u32(bytes, idx)
+        i = i + 1
+    }
+    return Ok((pool, SectionData { bytes: bytes, count: total_count }))
+}
+
+struct OrderedCanvasBinding {
+    key: u64,
+    template_id: u32,
+    structural_slot_id: u32,
+    bytes: Vec[u8],
+    found: bool,
+}
+
+fn encode_canvas_tapes_section(
+    unit: ViewHirUnit,
+    tapes: Vec[KviewCanvasTape],
+) -> Result[(SectionData, bool), String] {
+    let seen = HashMap[u64, i64].new()
+    let bindings = Vec[OrderedCanvasBinding].with_capacity(tapes.len())
+    let mut i: i64 = 0
+    while i < tapes.len() {
+        let Some(rec) = tapes.get(i) else { break }
+        let key = slot_key_u64(rec.template_id, rec.structural_slot_id)
+        if seen.contains(key) {
+            return Err("duplicate KVW1 canvas tape slot")
+        }
+        let _ = seen.insert(key, 0)
+        bindings.push(OrderedCanvasBinding {
+            key: key,
+            template_id: rec.template_id,
+            structural_slot_id: rec.structural_slot_id,
+            bytes: rec.bytes,
+            found: false,
+        })
+        i = i + 1
+    }
+    bindings.sort_by(|a: OrderedCanvasBinding, b: OrderedCanvasBinding| -> bool {
+        return a.key < b.key
+    })
+    let index_by_key = HashMap[u64, i64].new()
+    i = 0
+    while i < bindings.len() {
+        let b = bindings.get(i) ?? OrderedCanvasBinding { key: 0, template_id: 0, structural_slot_id: 0, bytes: Vec.new(), found: false }
+        let _ = index_by_key.insert(b.key, i)
+        i = i + 1
+    }
+
+    let mut ti: i64 = 0
+    while ti < unit.templates.len() {
+        let Some(vt) = unit.templates.get(ti) else { break }
+        let mut ni: i64 = 0
+        while ni < vt.nodes.len() {
+            let Some(nd) = vt.nodes.get(ni) else { break }
+            let key = slot_key_u64(vt.template_id, nd.structural_slot_id)
+            match index_by_key.get(key) {
+                Some(bidx) => {
+                    let mut b = bindings.get(bidx) ?? OrderedCanvasBinding { key: 0, template_id: 0, structural_slot_id: 0, bytes: Vec.new(), found: false }
+                    if b.found {
+                        return Err("ambiguous KVW1 canvas tape slot")
+                    }
+                    if !is_canvas_tape_target_node(nd) {
+                        return Err("KVW1 canvas tape requires a Canvas paint layer")
+                    }
+                    b.found = true
+                    let _ = bindings.set(bidx, b)
+                },
+                None => {},
+            }
+            ni = ni + 1
+        }
+        ti = ti + 1
+    }
+
+    let count = try wire_size_u32(tapes.len() as u64)
+    let out = Vec[u8].new()
+    let mut uses_prose = false
+    i = 0
+    while i < bindings.len() {
+        let b = bindings.get(i) ?? OrderedCanvasBinding { key: 0, template_id: 0, structural_slot_id: 0, bytes: Vec.new(), found: false }
+        if !b.found {
+            return Err("unknown KVW1 canvas tape slot")
+        }
+        if try validate_canvas_tape_bytes(b.bytes) {
+            uses_prose = true
+        }
+        let tlen = try wire_size_u32(b.bytes.len() as u64)
+        let _ = try wire_size_u32((out.len() as u64) + 12 + (tlen as u64))
+        write_u32(out, b.template_id)
+        write_u32(out, b.structural_slot_id)
+        write_u32(out, tlen)
+        append_bytes(out, b.bytes)
+        i = i + 1
+    }
+    return Ok((SectionData { bytes: out, count: count }, uses_prose))
+}
+
+fn encode_agents_section(
+    mut pool: WireStringPool,
+    nodes: Vec[AgentSchemaNode],
+) -> Result[(WireStringPool, SectionData), String] {
+    let count = try wire_size_u32(nodes.len() as u64)
+    let payload_start = try wire_size_u32(
+        (count as u64) * (KVIEW_AGENT_RECORD_SIZE as u64) + 2 * (KVIEW_AGENT_DIGEST_SIZE as u64)
+    )
+    let out = Vec[u8].with_capacity(payload_start as i64)
+    let payload = Vec[u8].new()
+
+    let mut i: i64 = 0
+    while i < nodes.len() {
+        let Some(node) = nodes.get(i) else { break }
+        let d = node.descriptor
+        let hidden = d.has_policy_kind && d.policy_kind == 3
+        if d.actions.len() > 65535 {
+            return Err("too many KVW1 agent actions")
+        }
+        let section_list_off = try wire_size_u32((payload_start as u64) + (payload.len() as u64))
+        if hidden {
+            write_u32(payload, 0)
+        } else {
+            write_u32(payload, try wire_size_u32(d.section_chain.len() as u64))
+            let mut si: i64 = 0
+            while si < d.section_chain.len() {
+                let (p1, sidx) = try pool_intern(pool, d.section_chain.get(si) ?? "")
+                pool = p1
+                write_u32(payload, sidx)
+                si = si + 1
+            }
+        }
+        let actions_off = try wire_size_u32((payload_start as u64) + (payload.len() as u64))
+        let mut ai: i64 = 0
+        while ai < d.actions.len() {
+            let Some(act) = d.actions.get(ai) else { break }
+            let (p1, nidx) = try pool_intern(pool, act.name)
+            pool = p1
+            write_u32(payload, nidx)
+            write_u32(payload, act.callback_import)
+            write_u32(payload, try wire_size_u32(act.args.len() as u64))
+            let mut ci: i64 = 0
+            while ci < act.args.len() {
+                write_u32(payload, (act.args.get(ci) ?? 0) as u32)
+                ci = ci + 1
+            }
+            ai = ai + 1
+        }
+
+        let mut kind_idx = NO_INDEX
+        let mut label_idx = NO_INDEX
+        if !hidden {
+            let (p1, kidx) = try pool_intern(pool, d.component_kind)
+            pool = p1
+            kind_idx = kidx
+            let (p2, lidx) = try pool_intern(pool, d.label)
+            pool = p2
+            label_idx = lidx
+        }
+        let row_slot = if d.has_row_text_slot { d.row_text_slot } else { NO_INDEX }
+        let pol_flags: u16 = (d.policy_kind as u16) | ((d.agent_flags as u16) << 8)
+        let act_count: u16 = d.actions.len() as u16
+
+        write_u32(out, d.template_id)
+        write_u32(out, d.structural_slot_id)
+        write_u32(out, kind_idx)
+        write_u32(out, label_idx)
+        write_u32(out, section_list_off)
+        write_u32(out, row_slot)
+        write_u16(out, pol_flags)
+        write_u16(out, act_count)
+        write_u32(out, actions_off)
+        i = i + 1
+    }
+
+    let digests = try compute_agent_schema_digests(nodes)
+    append_bytes(out, digests.schema)
+    append_bytes(out, digests.policy)
+    append_bytes(out, payload)
+    return Ok((pool, SectionData { bytes: out, count: count }))
+}
+
+fn section_tag_by_index(idx: i64) -> u32 {
+    return match idx {
+        0 => TAG_STRP,
+        1 => TAG_STYL,
+        2 => TAG_FIMP,
+        3 => TAG_CIMP,
+        4 => TAG_CHLD,
+        5 => TAG_PROG,
+        6 => TAG_HTML,
+        7 => TAG_SMAP,
+        8 => TAG_AGNT,
+        9 => TAG_CTAP,
+        _ => 0,
+    }
+}
+
+pub fn section_tag_index(tag: u32) -> i64 {
+    if tag == TAG_STRP { return 0 }
+    if tag == TAG_STYL { return 1 }
+    if tag == TAG_FIMP { return 2 }
+    if tag == TAG_CIMP { return 3 }
+    if tag == TAG_CHLD { return 4 }
+    if tag == TAG_PROG { return 5 }
+    if tag == TAG_HTML { return 6 }
+    if tag == TAG_SMAP { return 7 }
+    if tag == TAG_AGNT { return 8 }
+    if tag == TAG_CTAP { return 9 }
+    return -1
+}
+
+fn encode_kview_with_agents(
+    unit: ViewHirUnit,
+    options: KviewEncodeOptions,
+    agents: Vec[AgentSchemaNode],
+) -> Result[Vec[u8], String] {
+    if unit.schema != VIEW_HIR_SCHEMA {
+        return Err("unsupported ViewHIR schema")
+    }
+    if !valid_target_abi_id(unit.target_abi_id) {
+        return Err("invalid KVW1 target ABI")
+    }
+    let mut features = options.required_features
+    if (features & (4294967295 ^ SUPPORTED_KVIEW_FEATURES)) != 0 {
+        return Err("unsupported KVW1 required features")
+    }
+    let has_html = match options.html { Some(_) => true, None => false }
+    if !has_html && (features & FEAT_SSR_SECTION) != 0 {
+        return Err("missing KVW1 HTML section")
+    }
+    if agents.is_empty() && (features & FEAT_AGENT_SCHEMA) != 0 {
+        return Err("missing KVW1 AGNT section")
+    }
+    if options.canvas_tapes.is_empty() && (features & FEAT_CANVAS_TAPE) != 0 {
+        return Err("missing KVW1 CTAP section")
+    }
+
+    let mut pool = new_string_pool()
+    let sections = Vec[SectionData].with_capacity(10)
+    let mut si: i64 = 0
+    while si < 10 {
+        sections.push(empty_section_data())
+        si = si + 1
+    }
+
+    // 1: STYL
+    let (p_styl, styl_sec) = try encode_styles_section(pool, unit.style_constants)
+    pool = p_styl
+    let _ = sections.set(1, styl_sec)
+
+    // 2: FIMP
+    let fimp_bytes = Vec[u8].with_capacity(unit.field_imports.len() * 24)
+    let fimp_count = try wire_size_u32(unit.field_imports.len() as u64)
+    let mut i: i64 = 0
+    while i < unit.field_imports.len() {
+        let Some(f) = unit.field_imports.get(i) else { break }
+        write_field_import(fimp_bytes, f)
+        i = i + 1
+    }
+    let _ = sections.set(2, SectionData { bytes: fimp_bytes, count: fimp_count })
+
+    // 3: CIMP
+    let cimp_bytes = Vec[u8].with_capacity(unit.callback_imports.len() * 24)
+    let cimp_count = try wire_size_u32(unit.callback_imports.len() as u64)
+    i = 0
+    while i < unit.callback_imports.len() {
+        let Some(cb) = unit.callback_imports.get(i) else { break }
+        write_u64(cimp_bytes, cb.callback_id)
+        write_u64(cimp_bytes, cb.signature_id)
+        write_u8(cimp_bytes, cb.role)
+        write_u8(cimp_bytes, if cb.package_callable { 1 } else { 0 })
+        write_u16(cimp_bytes, 0)
+        let (p_cb, nidx) = try pool_intern(pool, cb.name)
+        pool = p_cb
+        write_u32(cimp_bytes, nidx)
+        i = i + 1
+    }
+    let _ = sections.set(3, SectionData { bytes: cimp_bytes, count: cimp_count })
+
+    // 4: CHLD
+    let chld_bytes = Vec[u8].with_capacity(unit.child_imports.len() * 24)
+    let chld_count = try wire_size_u32(unit.child_imports.len() as u64)
+    i = 0
+    while i < unit.child_imports.len() {
+        let Some(ch) = unit.child_imports.get(i) else { break }
+        write_u64(chld_bytes, ch.child_view_id)
+        write_u64(chld_bytes, ch.bmeta_contract_hash)
+        let (p_ch, nidx) = try pool_intern(pool, ch.name)
+        pool = p_ch
+        write_u32(chld_bytes, nidx)
+        write_u32(chld_bytes, 0)
+        i = i + 1
+    }
+    let _ = sections.set(4, SectionData { bytes: chld_bytes, count: chld_count })
+
+    // 5: PROG (+ 7: SMAP)
+    let (p_prog, prog_sec, smap_sec, uses_expr) = try encode_programs_section(pool, unit.templates, options.include_source_map)
+    pool = p_prog
+    let _ = sections.set(5, prog_sec)
+    if options.include_source_map {
+        let _ = sections.set(7, smap_sec)
+    }
+    if uses_expr {
+        features = features | FEAT_EXPR_BYTECODE
+    }
+
+    // 6: HTML
+    match options.html {
+        Some(h) => {
+            features = features | FEAT_SSR_SECTION
+            let (p_html, html_sec) = try encode_html_section(pool, h)
+            pool = p_html
+            let _ = sections.set(6, html_sec)
+        },
+        None => {},
+    }
+
+    // 8: AGNT
+    if !agents.is_empty() {
+        let (p_agnt, agnt_sec) = try encode_agents_section(pool, agents)
+        pool = p_agnt
+        let _ = sections.set(8, agnt_sec)
+    }
+
+    // 9: CTAP
+    let has_canvas = !options.canvas_tapes.is_empty()
+    let mut uses_prose = false
+    if has_canvas {
+        features = features | FEAT_CANVAS_TAPE
+        let (ctap_sec, prose) = try encode_canvas_tapes_section(unit, options.canvas_tapes)
+        uses_prose = prose
+        let _ = sections.set(9, ctap_sec)
+    }
+    if uses_prose {
+        features = features | FEAT_CANVAS_PROSE
+    } else if (features & FEAT_CANVAS_PROSE) != 0 {
+        return Err("missing KVW1 Canvas prose commands")
+    }
+
+    // 0: STRP finalized last
+    let _ = sections.set(0, SectionData { bytes: pool.bytes, count: pool.count })
+
+    let mut sec_count: u16 = 6
+    if has_html { sec_count = sec_count + 1 }
+    if options.include_source_map { sec_count = sec_count + 1 }
+    if !agents.is_empty() { sec_count = sec_count + 1 }
+    if has_canvas { sec_count = sec_count + 1 }
+
+    let minor: u16 = if uses_prose {
+        KVIEW_CANVAS_PROSE_MINOR
+    } else if agents.is_empty() && !has_canvas {
+        0
+    } else {
+        1
+    }
+
+    let dir_total = (KVIEW_HEADER_SIZE as i64) + (sec_count as i64) * (KVIEW_DIRECTORY_ENTRY_SIZE as i64)
+    let out = Vec[u8].with_capacity(dir_total + 256)
+    write_u32(out, KVIEW_MAGIC)
+    write_u16(out, KVIEW_MAJOR)
+    write_u16(out, minor)
+    write_u32(out, features)
+    write_u32(out, unit.target_abi_id)
+    write_u32(out, 0) // total_byte_len patched below
+    write_u64(out, unit.state_layout_fingerprint)
+    write_u16(out, sec_count)
+    write_u16(out, 0)
+    while out.len() < dir_total {
+        out.push(0)
+    }
+
+    let mut dir_off = KVIEW_HEADER_SIZE as i64
+    si = 0
+    while si < 10 {
+        let tag = section_tag_by_index(si)
+        let skip = (tag == TAG_HTML && !has_html) ||
+                   (tag == TAG_SMAP && !options.include_source_map) ||
+                   (tag == TAG_AGNT && agents.is_empty()) ||
+                   (tag == TAG_CTAP && !has_canvas)
+        if !skip {
+            let sec = sections.get(si) ?? empty_section_data()
+            let off = try pad_section_bytes(out)
+            let slen = try wire_size_u32(sec.bytes.len() as u64)
+            patch_u32(out, dir_off, tag)
+            patch_u32(out, dir_off + 4, off)
+            patch_u32(out, dir_off + 8, slen)
+            patch_u32(out, dir_off + 12, sec.count)
+            dir_off = dir_off + (KVIEW_DIRECTORY_ENTRY_SIZE as i64)
+            append_bytes(out, sec.bytes)
+        }
+        si = si + 1
+    }
+    let total_len = try wire_size_u32(out.len() as u64)
+    patch_u32(out, 16, total_len)
+    return Ok(out)
+}
+
+pub fn encode_kview_module(unit: ViewHirUnit, options: KviewEncodeOptions) -> Result[Vec[u8], String] {
+    let agents = if options.include_agent_schema {
+        try project_agent_schema(unit, false)
+    } else {
+        Vec[AgentSchemaNode].new()
+    }
+    return encode_kview_with_agents(unit, options, agents)
+}
+
+pub fn encode_kview_module_default(unit: ViewHirUnit) -> Result[Vec[u8], String] {
+    return encode_kview_module(unit, KviewEncodeOptions.default_opts())
+}
+
+pub fn encode_kview_agent_artifact(unit: ViewHirUnit, options: KviewEncodeOptions) -> Result[KviewAgentArtifact, String] {
+    let agents = if options.include_agent_schema {
+        try project_agent_schema(unit, options.include_source_map)
+    } else {
+        Vec[AgentSchemaNode].new()
+    }
+    let view = try encode_kview_with_agents(unit, options, agents)
+    let sidecar = try serialize_agent_sidecar_bytes(agents, view)
+    return Ok(KviewAgentArtifact { view: view, sidecar: sidecar })
+}
+
+// ============================================================================
+// Binary Readers: KviewCursor, KviewModuleView, Record Decoders, Signal Inspector
+// ============================================================================
+
+pub struct KviewCursor {
+    pub bytes: Vec[u8],
+    pub pos: i64,
+    pub end: i64,
+}
+
+impl KviewCursor {
+    pub fn from_vec(bytes: Vec[u8]) -> KviewCursor {
+        return KviewCursor { bytes: bytes, pos: 0, end: bytes.len() }
+    }
+
+    pub fn from_slice(bytes: Vec[u8], start: i64, len: i64) -> KviewCursor {
+        return KviewCursor { bytes: bytes, pos: start, end: start + len }
+    }
+
+    pub fn remaining(self) -> i64 {
+        return if self.end > self.pos { self.end - self.pos } else { 0 }
+    }
+}
+
+pub fn cursor_take(mut cur: KviewCursor, len: i64) -> Result[(KviewCursor, i64), String] {
+    if len < 0 || len > cur.remaining() {
+        return Err("truncated KVW1 record")
+    }
+    let start = cur.pos
+    cur.pos = cur.pos + len
+    return Ok((cur, start))
+}
+
+pub fn cursor_read_u8(mut cur: KviewCursor) -> Result[(KviewCursor, u8), String] {
+    let (c1, p) = try cursor_take(cur, 1)
+    cur = c1
+    return Ok((cur, cur.bytes.get(p) ?? 0))
+}
+
+pub fn cursor_read_u16(mut cur: KviewCursor) -> Result[(KviewCursor, u16), String] {
+    let (c1, p) = try cursor_take(cur, 2)
+    cur = c1
+    let b0 = (cur.bytes.get(p) ?? 0) as u16
+    let b1 = (cur.bytes.get(p + 1) ?? 0) as u16
+    return Ok((cur, b0 | (b1 << 8)))
+}
+
+pub fn cursor_read_u32(mut cur: KviewCursor) -> Result[(KviewCursor, u32), String] {
+    let (c1, p) = try cursor_take(cur, 4)
+    cur = c1
+    return Ok((cur, read_u32_le_at(cur.bytes, p)))
+}
+
+pub fn cursor_read_u64(mut cur: KviewCursor) -> Result[(KviewCursor, u64), String] {
+    let (c1, p) = try cursor_take(cur, 8)
+    cur = c1
+    let lo = read_u32_le_at(cur.bytes, p) as u64
+    let hi = read_u32_le_at(cur.bytes, p + 4) as u64
+    return Ok((cur, lo | (hi << 32)))
+}
+
+pub fn cursor_read_string_slice(mut cur: KviewCursor) -> Result[(KviewCursor, i64, i64), String] {
+    let (c1, slen) = try cursor_read_u32(cur)
+    cur = c1
+    let (c2, start) = try cursor_take(cur, slen as i64)
+    cur = c2
+    return Ok((cur, start, slen as i64))
+}
+
+pub struct KviewModuleView {
+    pub header: KviewHeader,
+    pub sections: Vec[KviewSection],
+}
+
+fn empty_kview_section() -> KviewSection {
+    return KviewSection {
+        tag: 0,
+        offset: 0,
+        length: 0,
+        count: 0,
+        bytes: Vec[u8].new(),
+        slice_start: 0,
+        slice_len: 0,
+    }
+}
+
+impl KviewModuleView {
+    pub fn section(self, tag: u32) -> Option[KviewSection] {
+        let idx = section_tag_index(tag)
+        if idx < 0 || idx >= self.sections.len() { return None }
+        let sec = self.sections.get(idx) ?? empty_kview_section()
+        if sec.offset == 0 { return None }
+        return Some(sec)
+    }
+}
+
+pub struct KviewCanvasTapeReader {
+    pub cursor: KviewCursor,
+    pub remaining_records: u32,
+    pub has_previous: bool,
+    pub previous_key: u64,
+    pub uses_prose: bool,
+}
+
+pub fn new_canvas_tape_reader(section: KviewSection) -> Result[KviewCanvasTapeReader, String] {
+    let cur = KviewCursor.from_slice(section.bytes, section.slice_start, section.slice_len)
+    if section.tag != TAG_CTAP || section.count == 0 ||
+       (section.count as i64) > cur.remaining() / 12 {
+        return Err("invalid KVW1 CTAP record count")
+    }
+    return Ok(KviewCanvasTapeReader {
+        cursor: cur,
+        remaining_records: section.count,
+        has_previous: false,
+        previous_key: 0,
+        uses_prose: false,
+    })
+}
+
+pub fn canvas_tape_reader_next(mut r: KviewCanvasTapeReader) -> Result[(KviewCanvasTapeReader, KviewCanvasTape), String] {
+    if r.remaining_records == 0 {
+        return Err("no remaining KVW1 canvas tapes")
+    }
+    let (c1, tid) = try cursor_read_u32(r.cursor)
+    let (c2, sid) = try cursor_read_u32(c1)
+    let key = slot_key_u64(tid, sid)
+    if r.has_previous && key <= r.previous_key {
+        return Err("duplicate or unordered KVW1 canvas tape slot")
+    }
+    let (c3, blen) = try cursor_read_u32(c2)
+    let (c4, bstart) = try cursor_take(c3, blen as i64)
+    r.cursor = c4
+    if try validate_canvas_tape_slice(r.cursor.bytes, bstart, blen as i64) {
+        r.uses_prose = true
+    }
+    r.remaining_records = r.remaining_records - 1
+    if r.remaining_records == 0 && r.cursor.remaining() != 0 {
+        return Err("trailing bytes in KVW1 CTAP section")
+    }
+    r.has_previous = true
+    r.previous_key = key
+    let tape_bytes = copy_subvec(r.cursor.bytes, bstart, blen as i64)
+    return Ok((r, KviewCanvasTape {
+        template_id: tid,
+        structural_slot_id: sid,
+        bytes: tape_bytes,
+    }))
+}
+
+pub fn read_kview_module_view(bytes: Vec[u8]) -> Result[KviewModuleView, String] {
+    let mut cur = KviewCursor.from_vec(bytes)
+    let (c1, magic) = try cursor_read_u32(cur)
+    let (c2, major) = try cursor_read_u16(c1)
+    let (c3, minor) = try cursor_read_u16(c2)
+    let (c4, req_feat) = try cursor_read_u32(c3)
+    let (c5, abi) = try cursor_read_u32(c4)
+    let (c6, total_len) = try cursor_read_u32(c5)
+    let (c7, fp) = try cursor_read_u64(c6)
+    let (c8, sec_count) = try cursor_read_u16(c7)
+    let (c9, reserved) = try cursor_read_u16(c8)
+    cur = c9
+
+    let hdr = KviewHeader {
+        magic: magic,
+        wire_major: major,
+        wire_minor: minor,
+        required_features: req_feat,
+        target_abi_id: abi,
+        total_byte_len: total_len,
+        state_layout_fingerprint: fp,
+        section_count: sec_count,
+        reserved: reserved,
+    }
+    if hdr.magic != KVIEW_MAGIC || hdr.wire_major != KVIEW_MAJOR ||
+       hdr.wire_minor > KVIEW_MINOR || hdr.reserved != 0 {
+        return Err("invalid KVW1 magic, version or reserved bits")
+    }
+    if (hdr.required_features & (4294967295 ^ SUPPORTED_KVIEW_FEATURES)) != 0 {
+        return Err("unsupported KVW1 required features")
+    }
+    if !valid_target_abi_id(hdr.target_abi_id) {
+        return Err("invalid KVW1 target ABI")
+    }
+    if (hdr.total_byte_len as i64) != bytes.len() {
+        return Err("invalid KVW1 total length")
+    }
+    if hdr.section_count < 6 || hdr.section_count > 10 {
+        return Err("invalid KVW1 section count")
+    }
+    let dir_end = (KVIEW_HEADER_SIZE as i64) + (hdr.section_count as i64) * (KVIEW_DIRECTORY_ENTRY_SIZE as i64)
+    if dir_end > bytes.len() {
+        return Err("truncated KVW1 directory")
+    }
+
+    let sections = Vec[KviewSection].with_capacity(10)
+    let mut i: i64 = 0
+    while i < 10 {
+        sections.push(empty_kview_section())
+        i = i + 1
+    }
+
+    i = 0
+    while i < (hdr.section_count as i64) {
+        let (ca, tag) = try cursor_read_u32(cur)
+        let (cb, offset) = try cursor_read_u32(ca)
+        let (cc, length) = try cursor_read_u32(cb)
+        let (cd, count) = try cursor_read_u32(cc)
+        cur = cd
+        let sidx = section_tag_index(tag)
+        if sidx < 0 {
+            return Err("unknown KVW1 section tag")
+        }
+        let existing = sections.get(sidx) ?? empty_kview_section()
+        if existing.offset != 0 {
+            return Err("duplicate KVW1 section")
+        }
+        let off64 = offset as i64
+        let len64 = length as i64
+        if (offset % KVIEW_SECTION_ALIGNMENT) != 0 || off64 < dir_end ||
+           off64 > bytes.len() || len64 > bytes.len() - off64 {
+            return Err("misaligned or out-of-bounds KVW1 section")
+        }
+        let mut oi: i64 = 0
+        while oi < 10 {
+            let other = sections.get(oi) ?? empty_kview_section()
+            if length != 0 && other.length != 0 &&
+               off64 < (other.offset as i64) + (other.length as i64) &&
+               (other.offset as i64) < off64 + len64 {
+                return Err("overlapping KVW1 sections")
+            }
+            oi = oi + 1
+        }
+        let _ = sections.set(sidx, KviewSection {
+            tag: tag,
+            offset: offset,
+            length: length,
+            count: count,
+            bytes: bytes,
+            slice_start: off64,
+            slice_len: len64,
+        })
+        i = i + 1
+    }
+
+    i = 0
+    while i < 6 {
+        let req_sec = sections.get(i) ?? empty_kview_section()
+        if req_sec.offset == 0 {
+            return Err("missing KVW1 section")
+        }
+        i = i + 1
+    }
+
+    let view = KviewModuleView { header: hdr, sections: sections }
+    let has_html = match view.section(TAG_HTML) { Some(_) => true, None => false }
+    if has_html != ((hdr.required_features & FEAT_SSR_SECTION) != 0) {
+        return Err("KVW1 HTML feature and section disagree")
+    }
+    let has_agents = match view.section(TAG_AGNT) { Some(_) => true, None => false }
+    if (has_agents && hdr.wire_minor == 0) ||
+       (!has_agents && (hdr.required_features & FEAT_AGENT_SCHEMA) != 0) {
+        return Err("KVW1 AGNT version or feature mismatch")
+    }
+    let canvas_opt = view.section(TAG_CTAP)
+    let has_canvas = match canvas_opt { Some(_) => true, None => false }
+    if has_canvas != ((hdr.required_features & FEAT_CANVAS_TAPE) != 0) ||
+       (has_canvas && hdr.wire_minor == 0) {
+        return Err("KVW1 CTAP version or feature mismatch")
+    }
+    let prose_feat = (hdr.required_features & FEAT_CANVAS_PROSE) != 0
+    if prose_feat && (!has_canvas || hdr.wire_minor < KVIEW_CANVAS_PROSE_MINOR) {
+        return Err("KVW1 Canvas prose version or feature mismatch")
+    }
+    match canvas_opt {
+        Some(csec) => {
+            let mut reader = try new_canvas_tape_reader(csec)
+            while reader.remaining_records > 0 {
+                let (r1, _) = try canvas_tape_reader_next(reader)
+                reader = r1
+            }
+            if reader.uses_prose != prose_feat {
+                return Err("KVW1 Canvas prose version or feature mismatch")
+            }
+        },
+        None => {},
+    }
+    return Ok(view)
+}
+
+pub struct KviewProgram {
+    pub template_id: u32,
+    pub offset: u32,
+    pub bytes: Vec[u8],
+    pub slice_start: i64,
+    pub slice_len: i64,
+}
+
+pub fn read_kview_program(section: KviewSection, index: u32) -> Result[KviewProgram, String] {
+    if section.tag != TAG_PROG || index >= section.count ||
+       (section.count as i64) > section.slice_len / (KVIEW_PROGRAM_ENTRY_SIZE as i64) {
+        return Err("invalid KVW1 program table")
+    }
+    let table_size = (section.count as i64) * (KVIEW_PROGRAM_ENTRY_SIZE as i64)
+    let entry_off = section.slice_start + (index as i64) * (KVIEW_PROGRAM_ENTRY_SIZE as i64)
+    let mut ecur = KviewCursor.from_slice(section.bytes, entry_off, KVIEW_PROGRAM_ENTRY_SIZE as i64)
+    let (c1, tid) = try cursor_read_u32(ecur)
+    let (c2, offset) = try cursor_read_u32(c1)
+    let (_, length) = try cursor_read_u32(c2)
+    ecur = c2
+    let _ = ecur
+    let off64 = offset as i64
+    let len64 = length as i64
+    if off64 < table_size || off64 > section.slice_len || len64 > section.slice_len - off64 {
+        return Err("out-of-bounds KVW1 program")
+    }
+    return Ok(KviewProgram {
+        template_id: tid,
+        offset: offset,
+        bytes: section.bytes,
+        slice_start: section.slice_start + off64,
+        slice_len: len64,
+    })
+}
+
+pub struct KviewCallbackRecord {
+    pub callback_id: u64,
+    pub signature_id: u64,
+    pub role: u8,
+    pub package_callable: bool,
+    pub name_str_idx: u32,
+}
+
+pub struct KviewChildRecord {
+    pub child_view_id: u64,
+    pub bmeta_contract_hash: u64,
+    pub name_str_idx: u32,
+}
+
+pub struct KviewAgentRecord {
+    pub template_id: u32,
+    pub structural_slot_id: u32,
+    pub kind_str_idx: u32,
+    pub label_prog_or_str: u32,
+    pub section_list_idx: u32,
+    pub row_slot_id: u32,
+    pub policy_and_flags: u16,
+    pub action_count: u16,
+    pub action_table_offset: u32,
+}
+
+pub struct KviewAgentTable {
+    pub records_cursor: KviewCursor,
+    pub schema_digest: Vec[u8],
+    pub policy_digest: Vec[u8],
+    pub payload_cursor: KviewCursor,
+}
+
+pub struct KviewAgentActionRecord {
+    pub name_str_idx: u32,
+    pub callback_import: u32,
+    pub arg_count: u32,
+    pub arg_codecs_cursor: KviewCursor,
+}
+
+pub fn read_kview_field(cur: KviewCursor) -> Result[(KviewCursor, FieldImport), String] {
+    let (c1, owner) = try cursor_read_u64(cur)
+    let (c2, fid) = try cursor_read_u32(c1)
+    let (c3, cid) = try cursor_read_u16(c2)
+    let (c4, align) = try cursor_read_u16(c3)
+    let (c5, offset) = try cursor_read_u32(c4)
+    let (c6, width) = try cursor_read_u32(c5)
+    return Ok((c6, FieldImport {
+        owner_type_id: owner,
+        field_id: fid,
+        codec_id: cid,
+        align: align,
+        offset: offset,
+        width: width,
+    }))
+}
+
+pub fn read_kview_callback(cur: KviewCursor) -> Result[(KviewCursor, KviewCallbackRecord), String] {
+    let (c1, cid) = try cursor_read_u64(cur)
+    let (c2, sig) = try cursor_read_u64(c1)
+    let (c3, role) = try cursor_read_u8(c2)
+    let (c4, callable) = try cursor_read_u8(c3)
+    let (c5, res) = try cursor_read_u16(c4)
+    if callable > 1 || res != 0 {
+        return Err("invalid KVW1 callback flags or reserved bits")
+    }
+    let (c6, name_idx) = try cursor_read_u32(c5)
+    return Ok((c6, KviewCallbackRecord {
+        callback_id: cid,
+        signature_id: sig,
+        role: role,
+        package_callable: callable != 0,
+        name_str_idx: name_idx,
+    }))
+}
+
+pub fn read_kview_child(cur: KviewCursor) -> Result[(KviewCursor, KviewChildRecord), String] {
+    let (c1, vid) = try cursor_read_u64(cur)
+    let (c2, hash) = try cursor_read_u64(c1)
+    let (c3, name_idx) = try cursor_read_u32(c2)
+    let (c4, res) = try cursor_read_u32(c3)
+    if res != 0 {
+        return Err("nonzero KVW1 child reserved bits")
+    }
+    return Ok((c4, KviewChildRecord {
+        child_view_id: vid,
+        bmeta_contract_hash: hash,
+        name_str_idx: name_idx,
+    }))
+}
+
+pub fn read_kview_agents(section: KviewSection) -> Result[KviewAgentTable, String] {
+    if section.tag != TAG_AGNT || section.count == 0 ||
+       (section.count as i64) > section.slice_len / (KVIEW_AGENT_RECORD_SIZE as i64) {
+        return Err("invalid KVW1 AGNT record count")
+    }
+    let cur = KviewCursor.from_slice(section.bytes, section.slice_start, section.slice_len)
+    let rec_bytes = (section.count as i64) * (KVIEW_AGENT_RECORD_SIZE as i64)
+    let (c1, rec_start) = try cursor_take(cur, rec_bytes)
+    let (c2, sch_start) = try cursor_take(c1, KVIEW_AGENT_DIGEST_SIZE as i64)
+    let (c3, pol_start) = try cursor_take(c2, KVIEW_AGENT_DIGEST_SIZE as i64)
+    let pay_len = c3.remaining()
+    let (_, pay_start) = try cursor_take(c3, pay_len)
+    return Ok(KviewAgentTable {
+        records_cursor: KviewCursor.from_slice(section.bytes, rec_start, rec_bytes),
+        schema_digest: copy_subvec(section.bytes, sch_start, KVIEW_AGENT_DIGEST_SIZE as i64),
+        policy_digest: copy_subvec(section.bytes, pol_start, KVIEW_AGENT_DIGEST_SIZE as i64),
+        payload_cursor: KviewCursor.from_slice(section.bytes, pay_start, pay_len),
+    })
+}
+
+pub fn read_kview_agent(cur: KviewCursor) -> Result[(KviewCursor, KviewAgentRecord), String] {
+    let (c1, tid) = try cursor_read_u32(cur)
+    let (c2, sid) = try cursor_read_u32(c1)
+    let (c3, kind_idx) = try cursor_read_u32(c2)
+    let (c4, lbl_idx) = try cursor_read_u32(c3)
+    let (c5, sec_idx) = try cursor_read_u32(c4)
+    let (c6, row_id) = try cursor_read_u32(c5)
+    let (c7, pf) = try cursor_read_u16(c6)
+    let (c8, acnt) = try cursor_read_u16(c7)
+    let (c9, aoff) = try cursor_read_u32(c8)
+    return Ok((c9, KviewAgentRecord {
+        template_id: tid,
+        structural_slot_id: sid,
+        kind_str_idx: kind_idx,
+        label_prog_or_str: lbl_idx,
+        section_list_idx: sec_idx,
+        row_slot_id: row_id,
+        policy_and_flags: pf,
+        action_count: acnt,
+        action_table_offset: aoff,
+    }))
+}
+
+pub fn read_kview_agent_action(cur: KviewCursor) -> Result[(KviewCursor, KviewAgentActionRecord), String] {
+    let (c1, name_idx) = try cursor_read_u32(cur)
+    let (c2, cb_imp) = try cursor_read_u32(c1)
+    let (c3, arg_cnt) = try cursor_read_u32(c2)
+    if (arg_cnt as i64) > c3.remaining() / 4 {
+        return Err("KVW1 AGNT argument table out of bounds")
+    }
+    let abytes = (arg_cnt as i64) * 4
+    let (c4, astart) = try cursor_take(c3, abytes)
+    return Ok((c4, KviewAgentActionRecord {
+        name_str_idx: name_idx,
+        callback_import: cb_imp,
+        arg_count: arg_cnt,
+        arg_codecs_cursor: KviewCursor.from_slice(c4.bytes, astart, abytes),
+    }))
+}
+
+pub struct KviewReactiveBindingSummary {
+    pub template_id: u32,
+    pub structural_slot_id: u32,
+    pub property_id: u16,
+    pub dirty_tier: u8,
+    pub expr_offset: u32,
+    pub end_offset: u32,
+    pub field_imports: Vec[u32],
+}
+
+pub struct KviewSignalDependencyMap {
+    pub property_bindings: Vec[KviewReactiveBindingSummary],
+    pub structural_field_imports: Vec[u32],
+    pub has_child_invocations: bool,
+}
+
+fn push_unique_u32(vec: Vec[u32], val: u32) -> void {
+    let mut i: i64 = 0
+    while i < vec.len() {
+        if (vec.get(i) ?? 0) == val { return }
+        i = i + 1
+    }
+    vec.push(val)
+}
+
+pub fn inspect_kview_signal_dependencies(module: KviewModuleView) -> Result[KviewSignalDependencyMap, String] {
+    let Some(prog_sec) = module.section(TAG_PROG) else {
+        return Err("missing KVW1 PROG section")
+    }
+    let prop_bindings = Vec[KviewReactiveBindingSummary].new()
+    let struct_fields = Vec[u32].new()
+    let mut has_children = false
+
+    let mut t: u32 = 0
+    while t < prog_sec.count {
+        let prog = try read_kview_program(prog_sec, t)
+        let mut cur = KviewCursor.from_slice(prog.bytes, prog.slice_start, prog.slice_len)
+        let node_slots = Vec[u32].new()
+        let mut has_expr_start = false
+        let mut expr_start: u32 = 0
+        let mut expr_fields = Vec[u32].new()
+
+        while cur.remaining() > 0 {
+            let pc = (prog.slice_len - cur.remaining()) as u32
+            let (c1, op) = try cursor_read_u8(cur)
+            cur = c1
+            if op >= OP_PUSH_LITERAL {
+                if !has_expr_start {
+                    has_expr_start = true
+                    expr_start = pc
+                }
+                if op == OP_PUSH_LITERAL {
+                    let (c2, _) = try cursor_take(cur, 12)
+                    cur = c2
+                } else if op == OP_READ_FIELD || op == OP_READ_SIGNAL {
+                    let (c2, fidx) = try cursor_read_u32(cur)
+                    cur = c2
+                    push_unique_u32(expr_fields, fidx)
+                    if t > 0 {
+                        push_unique_u32(struct_fields, fidx)
+                    }
+                } else if op == OP_DISPATCH_THUNK {
+                    let (c2, _) = try cursor_take(cur, 4)
+                    cur = c2
+                }
+                continue
+            }
+
+            if op == OP_OPEN_NODE {
+                let (c2, _) = try cursor_take(cur, 3)
+                let (c3, slot) = try cursor_read_u32(c2)
+                let (c4, _) = try cursor_take(c3, 4)
+                cur = c4
+                node_slots.push(slot)
+            } else if op == OP_CLOSE_NODE {
+                if node_slots.is_empty() {
+                    return Err("unbalanced KVW1 CloseNode")
+                }
+                let _ = node_slots.pop()
+            } else if op == OP_SET_LITERAL_PROPERTY {
+                let (c2, _) = try cursor_take(cur, 16)
+                cur = c2
+            } else if op == OP_SET_PLATFORM_PROPERTY {
+                let (c2, _) = try cursor_take(cur, 17)
+                cur = c2
+            } else if op == OP_WRITE_PROPERTY {
+                let (c2, prop_id) = try cursor_read_u16(cur)
+                let (c3, tier) = try cursor_read_u8(c2)
+                let (c4, _) = try cursor_take(c3, 2)
+                cur = c4
+                let end_pc = (prog.slice_len - cur.remaining()) as u32
+                if has_expr_start && !node_slots.is_empty() {
+                    let cur_slot = node_slots.get(node_slots.len() - 1) ?? 0
+                    prop_bindings.push(KviewReactiveBindingSummary {
+                        template_id: prog.template_id,
+                        structural_slot_id: cur_slot,
+                        property_id: prop_id,
+                        dirty_tier: tier,
+                        expr_offset: expr_start,
+                        end_offset: end_pc,
+                        field_imports: expr_fields,
+                    })
+                }
+                expr_fields = Vec[u32].new()
+                has_expr_start = false
+            } else if op == OP_BIND_EVENT {
+                let (c2, _) = try cursor_take(cur, 8)
+                cur = c2
+            } else if op == OP_WHEN {
+                let (c2, _) = try cursor_take(cur, 13)
+                cur = c2
+                let mut fi: i64 = 0
+                while fi < expr_fields.len() {
+                    push_unique_u32(struct_fields, expr_fields.get(fi) ?? 0)
+                    fi = fi + 1
+                }
+                expr_fields = Vec[u32].new()
+                has_expr_start = false
+            } else if op == OP_EACH {
+                let (c2, _) = try cursor_take(cur, 9)
+                cur = c2
+                let mut fi: i64 = 0
+                while fi < expr_fields.len() {
+                    push_unique_u32(struct_fields, expr_fields.get(fi) ?? 0)
+                    fi = fi + 1
+                }
+                expr_fields = Vec[u32].new()
+                has_expr_start = false
+            } else if op == OP_INVOKE_CHILD {
+                let (c2, _) = try cursor_take(cur, 9)
+                cur = c2
+                has_children = true
+            } else {
+                return Err("unknown KVW1 opcode")
+            }
+        }
+        t = t + 1
+    }
+
+    return Ok(KviewSignalDependencyMap {
+        property_bindings: prop_bindings,
+        structural_field_imports: struct_fields,
+        has_child_invocations: has_children,
+    })
+}

@@ -8,8 +8,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(KOVA_UI_ENABLE_GTK4 "Enable native GTK 4 and Pango rendering" OFF)
-option(KOVA_UI_BUILD_WORKBENCH "Build optional C++ workbench widgets (superseded by Pure-Kova x.ui.workbench)" OFF)
-option(KOVA_UI_BUILD_TUI "Build optional C++ TUI host adapter" ON)
 if(NOT DEFINED KOVA_UI_KOVA_BIN)
     if(NOT "$ENV{KOVA_BIN}" STREQUAL "")
         set(KOVA_UI_KOVA_BIN "$ENV{KOVA_BIN}" CACHE FILEPATH "Path to an external kova executable")
@@ -40,7 +38,7 @@ if(APPLE)
     set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
     set(CMAKE_OBJCXX_EXTENSIONS OFF)
     add_library(kova_apple_common STATIC src/ui_host/apple_common/apple_common.mm)
-    target_include_directories(kova_apple_common PUBLIC include packages/kova_obs/include)
+    target_include_directories(kova_apple_common PUBLIC include)
     target_link_libraries(kova_apple_common PUBLIC kova_yyjson)
     target_compile_features(kova_apple_common PUBLIC cxx_std_20)
     target_compile_options(kova_apple_common PRIVATE -fobjc-arc)
@@ -59,8 +57,6 @@ if(APPLE)
     endfunction()
 endif()
 
-# The UIKit host consumes the MountBatch and agent schema headers. Desktop
-# tools and their host ICU dependency are outside the iOS build.
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     add_library(kova_ui_host_ios STATIC src/ui_host/ios/ios_host.mm)
     target_compile_options(kova_ui_host_ios PRIVATE -fobjc-arc)
@@ -78,8 +74,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 endif()
 
 find_package(Threads REQUIRED)
-
-add_subdirectory(packages/kova_obs)
 find_package(OpenSSL QUIET)
 
 # Resolve the upstream Kova runtime SDK (provided by kova-pl/setup-kova or KOVA_SDK_DIR).
@@ -144,7 +138,6 @@ if(NOT APPLE AND OpenSSL_FOUND)
     target_link_libraries(kova_sdk_headers INTERFACE OpenSSL::Crypto)
 endif()
 
-# The CLI process runner and state migration link against the external setup-kova SDK runtime.
 add_library(kova_ui_runtime INTERFACE)
 target_include_directories(kova_ui_runtime INTERFACE include)
 target_link_libraries(kova_ui_runtime INTERFACE
@@ -154,12 +147,38 @@ target_link_libraries(kova_ui_runtime INTERFACE
     ${CMAKE_DL_LIBS})
 if(WIN32)
     target_link_libraries(kova_ui_runtime INTERFACE ws2_32)
+elseif(UNIX)
+    target_link_libraries(kova_ui_runtime INTERFACE m)
 endif()
 
-# kova consumes this archive directly, so bundle the signature verifier in it.
+if(NOT KOVA_UI_KOVA_BIN)
+    message(FATAL_ERROR "KOVA_UI_KOVA_BIN is required to compile Pure-Kova runtime, core, and CLI modules.")
+endif()
+
+# Thin C11 OS/socket/process/PNG PAL consumed by Pure-Kova CLI, dev host, and runtime libraries.
+add_library(kova_pal_sys STATIC src/pal/sys_pal.c)
+target_include_directories(kova_pal_sys PUBLIC include)
+set_target_properties(kova_pal_sys PROPERTIES
+    OUTPUT_NAME kova_pal_sys PREFIX lib SUFFIX .a POSITION_INDEPENDENT_CODE ON)
+
+# Pure-Kova KView VM + Ed25519 signature verifier archive.
+set(KOVA_KVIEW_RT_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_kview_rt_pure${CMAKE_C_OUTPUT_EXTENSION}")
+add_custom_command(
+    OUTPUT "${KOVA_KVIEW_RT_OBJ}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-b1"
+        "${KOVA_UI_KOVA_BIN}" build
+        "${PROJECT_SOURCE_DIR}/x/runtime/kview_vm.kova"
+        --emit-obj --export-only --release
+        -o "${KOVA_KVIEW_RT_OBJ}"
+    DEPENDS
+        "${PROJECT_SOURCE_DIR}/x/runtime/kview_vm.kova"
+        "${PROJECT_SOURCE_DIR}/x/runtime/view_sandbox.kova"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    VERBATIM
+)
+set_source_files_properties("${KOVA_KVIEW_RT_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 add_library(kova_kview_rt STATIC
-    src/runtime/rt_kview_vm.c
-    src/runtime/rt_view_sandbox.c
+    "${KOVA_KVIEW_RT_OBJ}"
     src/runtime/rt_ed25519.c
     third_party/monocypher/monocypher.c
     third_party/monocypher/monocypher-ed25519.c
@@ -218,45 +237,6 @@ foreach(triple IN LISTS kova_runtime_targets)
     install(TARGETS kova_kview_rt ARCHIVE DESTINATION "lib/${triple}" COMPONENT KViewRuntime)
 endforeach()
 
-add_library(kova_view_backend STATIC
-    src/view_backend/agent_schema.cpp
-    src/view_backend/view_hir.cpp
-    src/view_backend/grid_style.cpp
-    src/view_backend/wgsl.cpp
-    src/view_backend/html_emitter.cpp
-    src/view_backend/kview_wire.cpp
-    src/view_backend/kview_verifier.cpp
-)
-target_include_directories(kova_view_backend PUBLIC include)
-target_link_libraries(kova_view_backend PUBLIC kova_sdk_headers)
-target_compile_features(kova_view_backend PUBLIC cxx_std_20)
-set_target_properties(kova_view_backend PROPERTIES POSITION_INDEPENDENT_CODE ON)
-
-add_library(kova_dev STATIC
-    src/dev/redbox_stream.cpp
-    src/dev/fast_refresh.cpp
-    src/dev/dev_daemon.cpp
-    src/dev/dev_host_lifecycle.cpp
-    src/dev/cdp_router.cpp
-    src/dev/cdp_dom_ax.cpp
-    src/dev/cdp_reload_baseline.cpp
-    src/dev/native_ui_lifecycle_adapter.cpp
-    src/dev/cdp_targeted_input.cpp
-    src/dev/cdp_native_capture.cpp
-    src/dev/cdp_screencast.cpp
-    src/dev/cdp_client_compat.cpp
-    src/dev/cdp_observation_barrier.cpp
-    src/dev/cdp_incremental_refresh.cpp
-    src/dev/cdp_resource_budget.cpp
-    src/dev/cdp_edit_batch_build.cpp
-)
-target_link_libraries(kova_dev PUBLIC kova_view_backend kova_obs
-    PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
-if(WIN32)
-    target_link_libraries(kova_dev PRIVATE ws2_32)
-endif()
-
-# ICU supplies locale-independent Unicode normalization and word boundaries for agent search.
 if(APPLE AND NOT ICU_ROOT)
     find_path(KOVA_UI_ICU_ROOT NAMES include/unicode/utypes.h
         PATHS /opt/homebrew/opt/icu4c /usr/local/opt/icu4c NO_DEFAULT_PATH)
@@ -268,29 +248,52 @@ find_package(ICU REQUIRED COMPONENTS uc i18n)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(KOVA_CANVAS REQUIRED IMPORTED_TARGET pangocairo>=1.44)
 pkg_check_modules(KOVA_WEBP REQUIRED IMPORTED_TARGET libwebp)
+
+# Pure-Kova C11 ABI objects linked into kova_ui (host ABI exports + shared scene compositor core).
+set(KOVA_HOST_ABI_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_host_abi_exports${CMAKE_C_OUTPUT_EXTENSION}")
+add_custom_command(
+    OUTPUT "${KOVA_HOST_ABI_OBJ}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-b2"
+        "${KOVA_UI_KOVA_BIN}" build
+        "${PROJECT_SOURCE_DIR}/x/ui/ffi/host_abi_exports.kova"
+        --emit-obj --export-only --release
+        -o "${KOVA_HOST_ABI_OBJ}"
+    DEPENDS
+        "${PROJECT_SOURCE_DIR}/x/ui/ffi/host_abi_exports.kova"
+        "${PROJECT_SOURCE_DIR}/x/pal/sys.kova"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    VERBATIM
+)
+set_source_files_properties("${KOVA_HOST_ABI_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+
+set(KOVA_SCENE_CORE_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_scene_core${CMAKE_C_OUTPUT_EXTENSION}")
+add_custom_command(
+    OUTPUT "${KOVA_SCENE_CORE_OBJ}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-b3"
+        "${KOVA_UI_KOVA_BIN}" build
+        "${PROJECT_SOURCE_DIR}/x/infra/compositor/scene_core.kova"
+        --emit-obj --export-only --release
+        -o "${KOVA_SCENE_CORE_OBJ}"
+    DEPENDS
+        "${PROJECT_SOURCE_DIR}/x/infra/compositor/scene_core.kova"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    VERBATIM
+)
+set_source_files_properties("${KOVA_SCENE_CORE_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+
 add_library(kova_ui STATIC
-    src/obs/mcp_bridge.cpp
-    src/ui/agent_bridge.cpp
+    "${KOVA_HOST_ABI_OBJ}"
+    "${KOVA_SCENE_CORE_OBJ}"
+    src/pal/render_pal.cpp
+    src/pal/sys_pal.c
     src/ui/canvas.cpp
     src/ui/canvas_replay.cpp
-    src/ui/command_registry.cpp
-    src/ui/evidence.cpp
-    src/ui/gpu_view.cpp
-    src/ui/hatch.cpp
-    src/ui/app_infra_c_abi.cpp
-    src/ui/app_infra_v2_c_abi.cpp
-    src/ui/host_c_abi.cpp
-    src/ui/layout_pipeline.cpp
     src/ui/offscreen_canvas.cpp
-    src/ui/prepared_text.cpp
-    src/ui/shader_view.cpp
-    src/ui/sim_clock_transfer.cpp
-    src/ui/sim_window.cpp
-    src/ui/spring_animator.cpp
-    src/ui/text_measure_bridge.cpp
-    src/ui/virtual_accessibility.cpp)
-target_link_libraries(kova_ui PUBLIC kova_view_backend
-    PRIVATE kova_obs ICU::uc ICU::i18n Threads::Threads PkgConfig::KOVA_CANVAS PkgConfig::KOVA_WEBP)
+    src/ui/prepared_text.cpp)
+target_include_directories(kova_ui PUBLIC include)
+target_compile_features(kova_ui PUBLIC cxx_std_20)
+target_link_libraries(kova_ui PUBLIC kova_ui_runtime
+    PRIVATE ICU::uc ICU::i18n Threads::Threads PkgConfig::KOVA_CANVAS PkgConfig::KOVA_WEBP ${CMAKE_DL_LIBS})
 set_target_properties(kova_ui PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(kova_canvas SHARED src/ui/canvas_ffi.cpp)
@@ -300,36 +303,79 @@ install(TARGETS kova_canvas LIBRARY DESTINATION lib RUNTIME DESTINATION bin ARCH
 
 include("${PROJECT_SOURCE_DIR}/cmake/KovaUiHosts.cmake")
 
-if(KOVA_UI_BUILD_WORKBENCH)
-    add_subdirectory(packages/kova_ui_workbench)
-endif()
-if(KOVA_UI_BUILD_TUI)
-    add_subdirectory(packages/kova_ui_host_tui)
-endif()
+# Pure-Kova CLI executables: kova-ui, kova_ui_sim, and kova_ui_dev_host.
+file(GLOB_RECURSE KOVA_PURE_X_SOURCES CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/x/*.kova")
+file(COPY "${PROJECT_SOURCE_DIR}/conformance/fixtures"
+    DESTINATION "${PROJECT_BINARY_DIR}/share/kova-ui/conformance")
 
-add_executable(kova_ui_sim src/ui/sim_main.cpp)
-target_link_libraries(kova_ui_sim PRIVATE kova_ui)
+set(KOVA_UI_EXE "${PROJECT_BINARY_DIR}/kova-ui${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(
+    OUTPUT "${KOVA_UI_EXE}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-b4"
+        "${KOVA_UI_KOVA_BIN}" build
+        "${PROJECT_SOURCE_DIR}/cmd/kova_ui/main.kova"
+        --release
+        "--link-lib=$<TARGET_FILE:kova_pal_sys>"
+        -o "${KOVA_UI_EXE}"
+    DEPENDS
+        kova_pal_sys
+        "${PROJECT_SOURCE_DIR}/cmd/kova_ui/main.kova"
+        ${KOVA_PURE_X_SOURCES}
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    VERBATIM
+)
+add_custom_target(kova_ui_bin ALL DEPENDS "${KOVA_UI_EXE}")
+
+set(KOVA_UI_SIM_EXE "${PROJECT_BINARY_DIR}/kova_ui_sim${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(
+    OUTPUT "${KOVA_UI_SIM_EXE}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-b5"
+        "${KOVA_UI_KOVA_BIN}" build
+        "${PROJECT_SOURCE_DIR}/cmd/kova_ui_sim/main.kova"
+        --release
+        "--link-lib=$<TARGET_FILE:kova_pal_sys>"
+        -o "${KOVA_UI_SIM_EXE}"
+    DEPENDS
+        kova_pal_sys
+        "${PROJECT_SOURCE_DIR}/cmd/kova_ui_sim/main.kova"
+        ${KOVA_PURE_X_SOURCES}
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    VERBATIM
+)
+add_custom_target(kova_ui_sim_bin ALL DEPENDS "${KOVA_UI_SIM_EXE}")
+
+install(PROGRAMS "${KOVA_UI_EXE}" "${KOVA_UI_SIM_EXE}" DESTINATION bin)
 
 if(UNIX)
-    add_executable(kova_ui_dev_host tools/kova_ui_dev_host/main.cpp)
-    target_link_libraries(kova_ui_dev_host PRIVATE kova_dev Threads::Threads)
-    if(APPLE)
-        target_link_libraries(kova_ui_dev_host PRIVATE kova_ui_host_macos)
-    else()
-        target_link_libraries(kova_ui_dev_host PRIVATE kova_ui_host_gtk4)
-    endif()
+    set(KOVA_UI_DEV_HOST_EXE "${PROJECT_BINARY_DIR}/kova_ui_dev_host${CMAKE_EXECUTABLE_SUFFIX}")
+    add_custom_command(
+        OUTPUT "${KOVA_UI_DEV_HOST_EXE}"
+        COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-b6"
+            "${KOVA_UI_KOVA_BIN}" build
+            "${PROJECT_SOURCE_DIR}/cmd/kova_ui_dev_host/main.kova"
+            --release
+            "--link-lib=$<TARGET_FILE:kova_pal_sys>"
+            -o "${KOVA_UI_DEV_HOST_EXE}"
+        DEPENDS
+            kova_pal_sys
+            "${PROJECT_SOURCE_DIR}/cmd/kova_ui_dev_host/main.kova"
+            ${KOVA_PURE_X_SOURCES}
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        VERBATIM
+    )
+    add_custom_target(kova_ui_dev_host_bin ALL DEPENDS "${KOVA_UI_DEV_HOST_EXE}")
+    install(PROGRAMS "${KOVA_UI_DEV_HOST_EXE}" DESTINATION bin)
 endif()
 
-add_subdirectory(conformance/runner)
-add_subdirectory(tools/kova_ui)
 add_subdirectory(benchmarks)
 
+install(DIRECTORY conformance/fixtures DESTINATION share/kova-ui/conformance)
 install(FILES web/runtime/kova-ui-resume.mjs web/runtime/kova-ui-resume.src.mjs
     web/runtime/kova-ui-agent.mjs web/runtime/kova-ui-agent.src.mjs
     web/runtime/kova-ui-shader.mjs web/runtime/kova-ui-a11y.mjs
     web/runtime/kova-ui-hatch.c
     DESTINATION web/runtime)
-install(DIRECTORY x/ui DESTINATION x)
+install(DIRECTORY x/ui x/pal x/runtime x/infra x/view_backend x/tooling x/dev DESTINATION x)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)

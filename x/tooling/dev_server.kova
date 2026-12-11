@@ -1,0 +1,564 @@
+//! Pure-Kova Fast-Refresh HTTP Dev Preview Server (KOV-1454).
+//! Migrated from `tools/kova_ui/ui_dev.cpp` and `src/dev/dev_daemon.cpp`.
+
+package x.tooling.dev_server
+
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{
+    alloc_cstr, fs_is_dir, fs_is_file, fs_mtime_ns, fs_read_text, fs_realpath, fs_remove_all,
+    kova_pal_calloc, kova_pal_free, kova_pal_install_shutdown_signals, kova_pal_net_accept_nb,
+    kova_pal_net_close, kova_pal_net_listen_loopback, kova_pal_net_poll, kova_pal_net_recv_nb,
+    kova_pal_net_send_nb, kova_pal_shutdown_requested, ptr_to_string_len, sb_byte, sb_finish,
+    sb_i64, sb_new, sb_str,
+}
+import x.tooling.fmt.{
+    collect_source_files, json_quote_str, make_scratch_dir, path_dirname, tl_path_join,
+    tl_str_find_byte, str_slice, tl_str_starts_with, weakly_canonical_path, write_stderr, write_stdout,
+}
+
+pub struct DevCompileResult {
+    pub ok: bool,
+    pub html: String,
+    pub css: String,
+    pub error_text: String,
+}
+
+struct DevCliOptions {
+    directory: String,
+    port: u16,
+    agent_stream: bool,
+    once: bool,
+}
+
+fn parse_u16_port(s: String) -> Result[u16, String] {
+    let n = byte_len(s)
+    if n == 0 {
+        return Err("invalid --port (expected 0 to 65535)")
+    }
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 {
+            return Err("invalid --port (expected 0 to 65535)")
+        }
+        acc = acc * 10 + (c - 48)
+        if acc > 65535 {
+            return Err("invalid --port (expected 0 to 65535)")
+        }
+        i = i + 1
+    }
+    return Ok(acc as u16)
+}
+
+fn parse_dev_cli_options(args: Vec[String]) -> Result[Option[DevCliOptions], i32] {
+    let usage = "usage: kova-ui dev <dir> [--port <p>] [--agent-stream] [--once]\n"
+    let mut dir = ""
+    let mut has_port = false
+    let mut port: u16 = 0
+    let mut agent_stream = false
+    let mut once = false
+
+    let mut i: i64 = 0
+    while i < args.len() {
+        let arg = args.index_get(i)
+        if arg == "--help" || arg == "-h" {
+            write_stdout(usage)
+            return Ok(None)
+        }
+        if arg == "--agent-stream" {
+            agent_stream = true
+        } else if arg == "--once" {
+            once = true
+        } else if !has_port && (tl_str_starts_with(arg, "--port=") || (arg == "--port" && i + 1 < args.len())) {
+            let val = if arg == "--port" {
+                i = i + 1
+                args.index_get(i)
+            } else {
+                str_slice(arg, 7, byte_len(arg))
+            }
+            port = parse_u16_port(val) catch err {
+                write_stderr("kova-ui: " + err + "\n")
+                return Err(2)
+            }
+            has_port = true
+        } else if dir == "" && arg != "" && !tl_str_starts_with(arg, "-") {
+            dir = arg
+        } else {
+            write_stderr(usage)
+            return Err(2)
+        }
+        i = i + 1
+    }
+    if dir == "" {
+        write_stderr(usage)
+        return Err(2)
+    }
+    return Ok(Some(DevCliOptions {
+        directory: dir,
+        port: port,
+        agent_stream: agent_stream,
+        once: once,
+    }))
+}
+
+fn compute_workspace_fingerprint(workspace: String) -> String {
+    let files = collect_source_files(workspace)
+    let b = sb_new()
+    let mut i: i64 = 0
+    while i < files.len() {
+        let f = files.index_get(i)
+        let mt = fs_mtime_ns(f)
+        sb_str(b, f)
+        sb_byte(b, 58)
+        sb_i64(b, mt)
+        sb_byte(b, 58)
+        if let Some(txt) = fs_read_text(f) {
+            sb_str(b, sha256_hex(txt))
+        }
+        sb_byte(b, 10)
+        i = i + 1
+    }
+    return sha256_hex(sb_finish(b))
+}
+
+fn resolve_workspace_compile_target(workspace: String) -> String {
+    if fs_is_file(workspace) {
+        return fs_realpath(workspace)
+    }
+    let root_main = tl_path_join(workspace, "main.kova")
+    if fs_is_file(root_main) {
+        return fs_realpath(root_main)
+    }
+    let src_main = tl_path_join(workspace, "src/main.kova")
+    if fs_is_file(src_main) {
+        return fs_realpath(src_main)
+    }
+    let src_lib = tl_path_join(workspace, "src/lib.kova")
+    if fs_is_file(src_lib) {
+        return fs_realpath(src_lib)
+    }
+    let files = collect_source_files(workspace)
+    if files.len() >= 1 {
+        return files.index_get(0)
+    }
+    return workspace
+}
+
+fn extract_body_inner(html: String) -> String {
+    let n = byte_len(html)
+    let mut start: i64 = -1
+    let mut i: i64 = 0
+    while i + 6 <= n {
+        if str_slice(html, i, i + 6) == "<body>" {
+            start = i + 6
+            break
+        }
+        i = i + 1
+    }
+    if start < 0 {
+        return html
+    }
+    let mut end = n
+    let mut j = start
+    while j + 7 <= n {
+        if str_slice(html, j, j + 7) == "</body>" {
+            end = j
+            break
+        }
+        j = j + 1
+    }
+    return str_slice(html, start, end)
+}
+
+fn render_preview_page(body_html: String, css: String, generation: i64) -> String {
+    let inner = extract_body_inner(body_html)
+    let b = sb_new()
+    sb_str(b, "<!doctype html><html><head><meta charset=\"utf-8\"><title>Kova Preview</title>")
+    sb_str(b, "<style id=\"kova-dev-css\">")
+    sb_str(b, css)
+    sb_str(b, "</style></head><body><div id=\"kova-dev-root\" data-generation=\"")
+    sb_i64(b, generation)
+    sb_str(b, "\">")
+    sb_str(b, inner)
+    sb_str(b, "</div></body></html>")
+    return sb_finish(b)
+}
+
+fn send_http_all(fd: i32, payload: String) -> void {
+    let n = byte_len(payload)
+    if n == 0 {
+        return
+    }
+    let ptr = alloc_cstr(payload)
+    if ptr == 0 {
+        return
+    }
+    let wb_box = unsafe { kova_pal_calloc(1, 4) }
+    let fds_box = unsafe { kova_pal_calloc(1, 4) }
+    let ev_box = unsafe { kova_pal_calloc(1, 2) }
+    let rev_box = unsafe { kova_pal_calloc(1, 2) }
+    unsafe {
+        ptr_store[i32](fds_box as i64, 0, fd)
+        ptr_store[u16](ev_box as i64, 0, 4) // POLLOUT
+    }
+    let mut sent_total: usize = 0
+    let total = n as usize
+    let mut tries: i64 = 0
+    while sent_total < total && tries < 200 {
+        unsafe { ptr_store[i32](wb_box as i64, 0, 0) }
+        let wrote = unsafe {
+            kova_pal_net_send_nb(
+                fd,
+                ptr.wrapping_add(sent_total),
+                total.wrapping_sub(sent_total),
+                wb_box,
+            )
+        }
+        if wrote > 0 {
+            sent_total = sent_total.wrapping_add(wrote as usize)
+        } else {
+            let wb = unsafe { ptr_load[i32](wb_box as i64, 0) }
+            if wb != 0 {
+                let _ = unsafe { kova_pal_net_poll(fds_box, ev_box, rev_box, 1, 10) }
+                tries = tries + 1
+            } else {
+                break
+            }
+        }
+    }
+    unsafe {
+        kova_pal_free(rev_box)
+        kova_pal_free(ev_box)
+        kova_pal_free(fds_box)
+        kova_pal_free(wb_box)
+        kova_pal_free(ptr)
+    }
+}
+
+fn send_http_response(
+    fd: i32,
+    status: String,
+    content_type: String,
+    body: String,
+    generation: i64,
+) -> void {
+    let h = sb_new()
+    sb_str(h, "HTTP/1.1 ")
+    sb_str(h, status)
+    sb_str(h, "\r\nContent-Type: ")
+    sb_str(h, content_type)
+    sb_str(h, "\r\nContent-Length: ")
+    sb_i64(h, byte_len(body))
+    sb_str(h, "\r\nCache-Control: no-store")
+    if generation > 0 {
+        sb_str(h, "\r\nX-Kova-Generation: ")
+        sb_i64(h, generation)
+    }
+    sb_str(h, "\r\nConnection: close\r\n\r\n")
+    sb_str(h, body)
+    send_http_all(fd, sb_finish(h))
+}
+
+fn read_http_request(fd: i32) -> String {
+    let dst = unsafe { kova_pal_calloc(4096, 1) }
+    if dst == 0 {
+        return ""
+    }
+    let wb_box = unsafe { kova_pal_calloc(1, 4) }
+    let fds_box = unsafe { kova_pal_calloc(1, 4) }
+    let ev_box = unsafe { kova_pal_calloc(1, 2) }
+    let rev_box = unsafe { kova_pal_calloc(1, 2) }
+    unsafe {
+        ptr_store[i32](fds_box as i64, 0, fd)
+        ptr_store[u16](ev_box as i64, 0, 1) // POLLIN
+    }
+    let acc = sb_new()
+    let mut total: i64 = 0
+    let mut tries: i64 = 0
+    while tries < 40 && total < 16384 {
+        let _ = unsafe { kova_pal_net_poll(fds_box, ev_box, rev_box, 1, 20) }
+        unsafe { ptr_store[i32](wb_box as i64, 0, 0) }
+        let got = unsafe { kova_pal_net_recv_nb(fd, dst, 4096, wb_box) }
+        if got > 0 {
+            let chunk = ptr_to_string_len(dst, got as usize)
+            sb_str(acc, chunk)
+            total = total + got
+            if tl_str_find_byte(chunk, 10, 0) >= 0 {
+                break
+            }
+        } else {
+            let wb = unsafe { ptr_load[i32](wb_box as i64, 0) }
+            if wb != 0 {
+                tries = tries + 1
+            } else {
+                break
+            }
+        }
+    }
+    unsafe {
+        kova_pal_free(rev_box)
+        kova_pal_free(ev_box)
+        kova_pal_free(fds_box)
+        kova_pal_free(wb_box)
+        kova_pal_free(dst)
+    }
+    return sb_finish(acc)
+}
+
+struct ParsedHttpReq {
+    ok: bool,
+    path: String,
+    query: String,
+}
+
+fn parse_http_request_line(raw: String) -> ParsedHttpReq {
+    let nl = tl_str_find_byte(raw, 10, 0)
+    let first_line = if nl < 0 { raw } else { str_slice(raw, 0, nl) }
+    let sp1 = tl_str_find_byte(first_line, 32, 0)
+    if sp1 <= 0 {
+        return ParsedHttpReq { ok: false, path: "", query: "" }
+    }
+    let method = str_slice(first_line, 0, sp1)
+    if method != "GET" && method != "HEAD" {
+        return ParsedHttpReq { ok: false, path: "", query: "" }
+    }
+    let sp2 = tl_str_find_byte(first_line, 32, sp1 + 1)
+    if sp2 <= sp1 + 1 {
+        return ParsedHttpReq { ok: false, path: "", query: "" }
+    }
+    let target = str_slice(first_line, sp1 + 1, sp2)
+    let qpos = tl_str_find_byte(target, 63, 0)
+    if qpos >= 0 {
+        return ParsedHttpReq {
+            ok: true,
+            path: str_slice(target, 0, qpos),
+            query: str_slice(target, qpos + 1, byte_len(target)),
+        }
+    }
+    return ParsedHttpReq { ok: true, path: target, query: "" }
+}
+
+fn load_web_runtime_asset(repo_root: String, filename: String) -> String {
+    if repo_root != "" {
+        let p1 = tl_path_join(repo_root, "web/runtime/" + filename)
+        if fs_is_file(p1) {
+            return fs_read_text(p1) ?? ""
+        }
+    }
+    let p2 = weakly_canonical_path("web/runtime/" + filename)
+    if fs_is_file(p2) {
+        return fs_read_text(p2) ?? ""
+    }
+    return ""
+}
+
+fn handle_client_socket(
+    client_fd: i32,
+    page_html: String,
+    css: String,
+    generation: i64,
+    resume_js: String,
+    a11y_js: String,
+    shader_js: String,
+) -> void {
+    let req_raw = read_http_request(client_fd)
+    if req_raw == "" {
+        unsafe { kova_pal_net_close(client_fd) }
+        return
+    }
+    let req = parse_http_request_line(req_raw)
+    if !req.ok {
+        send_http_response(client_fd, "400 Bad Request", "text/plain; charset=utf-8", "Invalid preview request\n", 0)
+        unsafe { kova_pal_net_close(client_fd) }
+        return
+    }
+    if (req.path == "/" || req.path == "/index.html") && req.query == "" {
+        send_http_response(client_fd, "200 OK", "text/html; charset=utf-8", page_html, generation)
+    } else if req.path == "/app.css" && req.query == "" {
+        send_http_response(client_fd, "200 OK", "text/css; charset=utf-8", css, generation)
+    } else if req.path == "/events" {
+        let sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n: connected\n\n"
+        send_http_all(client_fd, sse)
+    } else if req.path == "/kova-ui-resume.mjs" && req.query == "" {
+        send_http_response(client_fd, "200 OK", "text/javascript; charset=utf-8", resume_js, generation)
+    } else if req.path == "/kova-ui-a11y.mjs" && req.query == "" {
+        send_http_response(client_fd, "200 OK", "text/javascript; charset=utf-8", a11y_js, generation)
+    } else if req.path == "/kova-ui-shader.mjs" && req.query == "" {
+        send_http_response(client_fd, "200 OK", "text/javascript; charset=utf-8", shader_js, generation)
+    } else {
+        send_http_response(client_fd, "404 Not Found", "text/plain; charset=utf-8", "Preview route not found\n", 0)
+    }
+    unsafe { kova_pal_net_close(client_fd) }
+}
+
+fn emit_agent_stream_event(event: String, payload_fields_json: String) -> void {
+    let b = sb_new()
+    sb_str(b, "{\"event\":")
+    sb_str(b, json_quote_str(event))
+    if payload_fields_json != "" {
+        sb_byte(b, 44)
+        sb_str(b, payload_fields_json)
+    }
+    sb_str(b, "}\n")
+    write_stdout(sb_finish(b))
+}
+
+pub fn run_dev_with_compiler(
+    args: Vec[String],
+    repo_root: String,
+    compile_fn: fn(String, String) -> DevCompileResult,
+) -> i32 {
+    let parsed = match parse_dev_cli_options(args) {
+        Ok(opt) => opt,
+        Err(code) => { return code },
+    }
+    let Some(opts) = parsed else {
+        return 0
+    }
+    if !fs_is_dir(opts.directory) {
+        write_stderr("kova-ui: dev workspace must be a directory\n")
+        return 2
+    }
+
+    let workspace = fs_realpath(opts.directory)
+    let scratch = make_scratch_dir("")
+    let out_dir = tl_path_join(scratch, "web")
+
+    // Initial compile MUST succeed before binding/emitting `dev_ready`!
+    let mut fp_before = compute_workspace_fingerprint(workspace)
+    let mut initial = DevCompileResult { ok: false, html: "", css: "", error_text: "" }
+    let mut guard: i64 = 0
+    while guard < 8 {
+        let entry = resolve_workspace_compile_target(workspace)
+        let _ = fs_remove_all(out_dir)
+        initial = compile_fn(entry, out_dir)
+        let fp_after = compute_workspace_fingerprint(workspace)
+        if fp_after == fp_before {
+            break
+        }
+        fp_before = fp_after
+        guard = guard + 1
+    }
+    if !initial.ok {
+        let _ = fs_remove_all(scratch)
+        let msg = if initial.error_text != "" {
+            initial.error_text
+        } else {
+            "kova-ui: could not analyze " + workspace + "\n"
+        }
+        write_stderr(msg)
+        if !tl_str_starts_with(msg, "\n") && byte_len(msg) > 0 && byte_at(msg, byte_len(msg) - 1) != 10 {
+            write_stderr("\n")
+        }
+        return 1
+    }
+
+    let port_box = unsafe { kova_pal_calloc(1, 2) }
+    let listen_fd = unsafe { kova_pal_net_listen_loopback(opts.port, port_box) }
+    if listen_fd < 0 {
+        unsafe { kova_pal_free(port_box) }
+        let _ = fs_remove_all(scratch)
+        write_stderr("kova-ui: cannot bind loopback preview port\n")
+        return 1
+    }
+    let bound_port = unsafe { ptr_load[u16](port_box as i64, 0) } as i64
+    unsafe { kova_pal_free(port_box) }
+
+    let mut generation: i64 = 1
+    let mut cur_css = initial.css
+    let mut cur_page = render_preview_page(initial.html, cur_css, generation)
+    let mut cur_fp = fp_before
+
+    if opts.agent_stream {
+        emit_agent_stream_event(
+            "dev_ready",
+            "\"port\":" + fmt_i64(bound_port) + ",\"generation\":" + fmt_i64(generation),
+        )
+    } else {
+        write_stdout("Kova preview at http://127.0.0.1:" + fmt_i64(bound_port) + "\n")
+    }
+
+    if opts.once {
+        unsafe { kova_pal_net_close(listen_fd) }
+        let _ = fs_remove_all(scratch)
+        return 0
+    }
+
+    unsafe { kova_pal_install_shutdown_signals(listen_fd) }
+    let resume_js = load_web_runtime_asset(repo_root, "kova-ui-resume.mjs")
+    let a11y_js = load_web_runtime_asset(repo_root, "kova-ui-a11y.mjs")
+    let shader_js = load_web_runtime_asset(repo_root, "kova-ui-shader.mjs")
+
+    let fds_box = unsafe { kova_pal_calloc(1, 4) }
+    let ev_box = unsafe { kova_pal_calloc(1, 2) }
+    let rev_box = unsafe { kova_pal_calloc(1, 2) }
+    unsafe {
+        ptr_store[i32](fds_box as i64, 0, listen_fd)
+        ptr_store[u16](ev_box as i64, 0, 1) // POLLIN
+    }
+
+    let mut last_notice = ""
+    while !unsafe { kova_pal_shutdown_requested() } {
+        let next_fp = compute_workspace_fingerprint(workspace)
+        if next_fp != cur_fp {
+            cur_fp = next_fp
+            let entry = resolve_workspace_compile_target(workspace)
+            let _ = fs_remove_all(out_dir)
+            let updated = compile_fn(entry, out_dir)
+            if updated.ok {
+                generation = generation + 1
+                cur_css = updated.css
+                cur_page = render_preview_page(updated.html, cur_css, generation)
+                last_notice = ""
+            } else if updated.error_text != last_notice {
+                last_notice = updated.error_text
+                if opts.agent_stream {
+                    emit_agent_stream_event("dev_refresh_error", "\"message\":" + json_quote_str(last_notice))
+                } else {
+                    write_stderr(last_notice + "\n")
+                }
+            }
+        }
+
+        unsafe { ptr_store[u16](rev_box as i64, 0, 0) }
+        let ready = unsafe { kova_pal_net_poll(fds_box, ev_box, rev_box, 1, 25) }
+        if ready > 0 {
+            let mut accepts: i64 = 0
+            while accepts < 16 && !unsafe { kova_pal_shutdown_requested() } {
+                let cfd = unsafe { kova_pal_net_accept_nb(listen_fd) }
+                if cfd < 0 {
+                    break
+                }
+                // Before serving GET /, check once more if workspace changed right before request!
+                let live_fp = compute_workspace_fingerprint(workspace)
+                if live_fp != cur_fp {
+                    cur_fp = live_fp
+                    let entry = resolve_workspace_compile_target(workspace)
+                    let _ = fs_remove_all(out_dir)
+                    let updated = compile_fn(entry, out_dir)
+                    if updated.ok {
+                        generation = generation + 1
+                        cur_css = updated.css
+                        cur_page = render_preview_page(updated.html, cur_css, generation)
+                        last_notice = ""
+                    }
+                }
+                handle_client_socket(cfd, cur_page, cur_css, generation, resume_js, a11y_js, shader_js)
+                accepts = accepts + 1
+            }
+        }
+    }
+
+    unsafe {
+        kova_pal_free(rev_box)
+        kova_pal_free(ev_box)
+        kova_pal_free(fds_box)
+        kova_pal_net_close(listen_fd)
+    }
+    let _ = fs_remove_all(scratch)
+    return 0
+}

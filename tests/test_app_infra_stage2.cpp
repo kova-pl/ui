@@ -1,5 +1,4 @@
 #include "kova/ffi/kova_app_infra_abi.h"
-#include "kova/ui/sim_window.hpp"
 
 #include <cmath>
 #include <cstdio>

@@ -2,13 +2,16 @@
 #include "kova/common/json.hpp"
 
 #include <array>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <source_location>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 using namespace kova::ui;
 using namespace kova::ui_host;
-using namespace kova::view_backend;
 using kova::common::JsonReader;
 
 namespace {
@@ -61,17 +64,66 @@ void mount_frames() {
         .has_marked_text = [&] { return marked; },
     });
     check(host.measure_text("10.5", kAndroidTabularNums | 2, 14, 80) == ShapedText{37, 14, 1});
-    LayoutPipeline layout({180, 150});
-    const auto root = layout.create_node(kNoNode, {.primitive = PrimitiveKind::Scroll});
-    NodeSpec input{.primitive = PrimitiveKind::Input, .role = Role::TextBox, .name = "Édit",
-                   .text = std::string("a\0😀", 6)};
-    input.style.font_token = kAndroidTabularNums;
-    input.style.paint.bg = 0x102030ff;
-    input.style.composite.tx = 10;
-    input.style.repaint_boundary = true;
-    const auto id = layout.create_node(root, input);
-    const auto sibling = layout.create_node(root, {.primitive = PrimitiveKind::Overlay});
-    const auto batch = layout.commit();
+
+    const NodeId root = 1;
+    const NodeId id = 2;
+    const NodeId sibling = 3;
+    const std::string input_text("a\0😀", 6);
+
+    FrameArena arena;
+    auto push_create = [&](NodeId nid, NodeId parent, PrimitiveKind prim, Role role, std::string_view name, uint8_t flags = 0) {
+        KovaMountOp op{};
+        op.opcode = KOVA_MOUNT_CREATE_NODE;
+        op.node_id = nid;
+        op.payload.create = {{parent, 0}, nid, static_cast<uint8_t>(prim), static_cast<uint8_t>(role),
+                             flags, 0, arena.copy_string(name), {}};
+        arena.push(op);
+    };
+    auto push_bounds = [&](NodeId nid, Rect r) {
+        KovaMountOp op{};
+        op.opcode = KOVA_MOUNT_SET_BOUNDS;
+        op.node_id = nid;
+        op.payload.bounds = {r, 0.0f, 0u};
+        arena.push(op);
+    };
+
+    push_create(root, kNoNode, PrimitiveKind::Scroll, Role::Group, "Root");
+    push_bounds(root, {0, 0, 180, 150});
+
+    push_create(id, root, PrimitiveKind::Input, Role::TextBox, "Édit", BOUNDARY_REPAINT_LAYER);
+    push_bounds(id, {0, 0, 160, 32});
+    {
+        KovaMountOp top{};
+        top.opcode = KOVA_MOUNT_SET_TEXT;
+        top.node_id = id;
+        top.payload.text = {arena.copy_string(input_text), kAndroidTabularNums, 14.0f, 0, 0, 0, 0};
+        arena.push(top);
+
+        KovaMountOp pop{};
+        pop.opcode = KOVA_MOUNT_SET_PAINT;
+        pop.node_id = id;
+        pop.payload.paint.bg = 0x102030ff;
+        arena.push(pop);
+
+        KovaMountOp cop{};
+        cop.opcode = KOVA_MOUNT_SET_COMPOSITE;
+        cop.node_id = id;
+        Composite comp{};
+        comp.tx = 10.0f;
+        cop.payload.composite = comp;
+        arena.push(cop);
+
+        KovaMountOp lop{};
+        lop.opcode = KOVA_MOUNT_SET_REPAINT_LAYER;
+        lop.node_id = id;
+        lop.payload.repaint_layer = 1;
+        arena.push(lop);
+    }
+
+    push_create(sibling, root, PrimitiveKind::Overlay, Role::Dialog, "Sheet");
+    push_bounds(sibling, {10, 10, 80, 40});
+
+    const auto batch = arena.seal();
     const std::array<AndroidMountUpdate, 3> extensions{
         AndroidScroll{root, 1.4f, 29.7f, true},
         AndroidDialogUpdate{sibling, AndroidDialog::BottomSheet, "Sheet"},
@@ -102,7 +154,7 @@ void mount_frames() {
             break;
         case MountOpcode::SetText:
             check(reader.take<uint32_t>() == kAndroidTabularNums);
-            check(reader.take<float>() == 14 && reader.string() == input.text);
+            check(reader.take<float>() == 14 && reader.string() == input_text);
             break;
         case MountOpcode::SetPaint:
             check(reader.take<Paint>() == op.payload.paint);
@@ -125,10 +177,15 @@ void mount_frames() {
     check(reader.take<uint8_t>() == 1 && reader.empty());
 
     FrameArena changes;
-    KovaMountOp move{.opcode = KOVA_MOUNT_MOVE_NODE, .node_id = id};
-    move.payload.move = {root, sibling};
+    KovaMountOp move{};
+    move.opcode = KOVA_MOUNT_MOVE_NODE;
+    move.node_id = id;
+    move.payload.move = KovaMountPlacement{root, sibling};
     changes.push(move);
-    changes.push({.opcode = KOVA_MOUNT_REMOVE_NODE, .node_id = sibling});
+    KovaMountOp rem{};
+    rem.opcode = KOVA_MOUNT_REMOVE_NODE;
+    rem.node_id = sibling;
+    changes.push(rem);
     host.apply(changes.seal());
     reader = Reader(std::span(frames.back()).subspan(16));
     reader.command(AndroidMountOpcode::Move, id);
@@ -144,233 +201,79 @@ void mount_frames() {
     reader = Reader(std::span(frames.back()).subspan(8));
     check(reader.take<uint32_t>() == 0 && reader.take<uint32_t>() == 0 && reader.empty());
 
-    changes.push({.opcode = 255, .node_id = id});
+    FrameArena bad_arena;
+    KovaMountOp bad_op{};
+    bad_op.opcode = 255;
+    bad_op.node_id = id;
+    bad_arena.push(bad_op);
     try {
-        host.apply(changes.seal());
+        host.apply(bad_arena.seal());
         check(false);
     } catch (const std::invalid_argument&) {
         check(frames.size() == 3);
     }
 }
 
-void agent_bridge() {
-    std::vector<std::string> prompts;
-    bool approved = true;
-    bool expect_authorized = false;
+void scene_agent_and_hit_test() {
     AndroidNativeHost host({
         .submit = [](auto) {},
-        .measure = [](auto, auto, auto, auto) { return ShapedText{}; },
-        .confirm = [&](auto prompt, auto deadline, auto cancel) {
-            check(deadline > std::chrono::steady_clock::now() && !cancel.stop_requested());
-            prompts.emplace_back(prompt);
-            return approved ? AgentDecision::Allow : AgentDecision::Deny;
-        },
+        .measure = [](auto, auto, auto, auto) { return ShapedText{60, 14, 1}; },
     });
-    ViewHirUnit hir;
-    auto& nodes = hir.templates.emplace_back(ViewTemplate{1, {}}).nodes;
-    nodes.resize(4);
-    for (uint32_t i = 0; i < nodes.size(); ++i) {
-        nodes[i].structural_slot_id = i + 1;
-        if (i) nodes[0].children.push_back({ChildKind::Node, i});
-    }
-    hir.callback_imports.push_back({1, 101, CallbackRole::AgentActionEntry, true, "set_value"});
-    hir.agent_descriptors = {
-        {.template_id = 1, .structural_slot_id = 1, .component_kind = "Tabs", .label = "Settings",
-         .origin = AgentValueOrigin::Public, .agent_flags = FLAG_REVEALS_CHILDREN},
-        {.template_id = 1, .structural_slot_id = 2, .component_kind = "Input", .label = "Project name",
-         .section_chain = {"Settings"}, .value_domain = {.kind = AgentDomainKind::Text},
-         .origin = AgentValueOrigin::Public, .actions = {{"set_value", 0, {CodecId::GermanString24}}}},
-        {.template_id = 1, .structural_slot_id = 3, .component_kind = "Input", .label = "API token",
-         .section_chain = {"Settings"}, .origin = AgentValueOrigin::Sensitive},
-        {.template_id = 1, .structural_slot_id = 4, .component_kind = "Input", .label = "Recovery codes",
-         .section_chain = {"Settings"}, .policy_kind = AgentPolicy::Hidden,
-         .origin = AgentValueOrigin::Public},
-    };
-    const auto view = serialize_view_hir_json(hir);
-    AndroidAgentBridge bridge(view, generate_view_hir_agent_sidecar(view), &host,
-        {.require_approval = true, .authorize_expect = [&](auto&) { return expect_authorized; }});
-    bool open = false;
-    const auto root = bridge.mount({.template_id = 1, .structural_slot_id = 1,
-        .read = [&] { return AgentState{.is_open = open}; },
-        .disclose = [&](const AgentInvocation& call) {
-            check(call.reveal);
-            open = true;
-            return [&] { open = false; };
-        }});
-    const auto literal = [](std::string value) { return Literal{CodecId::GermanString24, 0, std::move(value)}; };
-    AgentState project{.value = literal("Original")};
-    size_t writes = 0;
-    bridge.mount({.template_id = 1, .structural_slot_id = 2, .parent = root,
-        .read = [&] { return project; },
-        .dispatch = [&](const AgentInvocation& call, auto) {
-            ++writes;
-            check(call.change.source == ChangeSource::Agent && call.expected_version == project.version);
-            project.value = call.args.front();
-            ++project.version;
-            return AgentDispatch{.committed = true};
-        }});
-    bridge.mount({.template_id = 1, .structural_slot_id = 3, .parent = root,
-        .read = [&] { return AgentState{.value = literal("private-token"), .is_set = true}; }});
-    bridge.mount({.template_id = 1, .structural_slot_id = 4, .parent = root});
-    check(bridge.snapshot().find("private-token") == std::string::npos);
-    check(bridge.query(R"({"text":"Recovery"})").find("Recovery codes") == std::string::npos);
+    FrameArena arena;
+    KovaMountOp c_root{};
+    c_root.opcode = KOVA_MOUNT_CREATE_NODE;
+    c_root.node_id = 1;
+    c_root.payload.create = {{kNoNode, 0}, 1, static_cast<uint8_t>(PrimitiveKind::View), static_cast<uint8_t>(Role::Group),
+                             0, 0, arena.copy_string("Settings"), {}};
+    arena.push(c_root);
+    KovaMountOp b_root{};
+    b_root.opcode = KOVA_MOUNT_SET_BOUNDS;
+    b_root.node_id = 1;
+    b_root.payload.bounds = {{0, 0, 200, 120}, 0, 0};
+    arena.push(b_root);
 
-    const auto set = [&] {
-        auto reply = bridge.act(R"({"steps":[{"ref":"Settings > Project name","action":"set_value","args":["New"]}]})");
-        return JsonReader(reply).read().at("ok").flag();
-    };
-    approved = false;
-    check(!set() && !open && writes == 0 && prompts.size() == 1);
-    approved = true;
-    host.set_human_editing(true);
-    check(!set() && !open && writes == 0 && prompts.size() == 1);
-    host.set_human_editing(false);
-    check(set() && open && writes == 1 && prompts.size() == 3);
-    check(bridge.query(R"({"text":"project"})").find("Project name") != std::string::npos);
-    check(bridge.snapshot().find("[redacted]") != std::string::npos);
-    const auto expect = [&] {
-        auto reply = bridge.act(R"({"steps":[{"ref":"Settings > Project name","action":"expect","args":["New"]}]})");
-        return JsonReader(reply).read().at("ok").flag();
-    };
-    check(!expect());
-    expect_authorized = true;
-    check(expect() && prompts.size() == 3 && writes == 1);
-    check(bridge.unmount(root));
-    check(!set());
-}
+    KovaMountOp c_in{};
+    c_in.opcode = KOVA_MOUNT_CREATE_NODE;
+    c_in.node_id = 2;
+    c_in.payload.create = {{1, 0}, 2, static_cast<uint8_t>(PrimitiveKind::Input), static_cast<uint8_t>(Role::TextBox),
+                           0, 0, arena.copy_string("Project name"), {}};
+    arena.push(c_in);
+    KovaMountOp b_in{};
+    b_in.opcode = KOVA_MOUNT_SET_BOUNDS;
+    b_in.node_id = 2;
+    b_in.payload.bounds = {{12, 16, 120, 28}, 0, 0};
+    arena.push(b_in);
+    KovaMountOp t_in{};
+    t_in.opcode = KOVA_MOUNT_SET_TEXT;
+    t_in.node_id = 2;
+    t_in.payload.text = {arena.copy_string("fn main()"), 0, 14.0f, 0, 0, 0, 0};
+    arena.push(t_in);
+    const TextSpanRun spans[2] = {{0, 2, 0xc084fcff, 0, 1}, {3, 4, 0x60a5faff, 0, 0}};
+    KovaMountOp s_in{};
+    s_in.opcode = KOVA_MOUNT_SET_TEXT_SPANS;
+    s_in.node_id = 2;
+    s_in.payload.text_spans = arena.copy_text_spans(spans);
+    arena.push(s_in);
 
-void human_editing_blocks_secret_dispatch() {
-    AndroidNativeHost host({
-        .submit = [](auto) {},
-        .measure = [](auto, auto, auto, auto) { return ShapedText{}; },
-    });
-    ViewHirUnit hir;
-    auto& nodes = hir.templates.emplace_back(ViewTemplate{1, {}}).nodes;
-    nodes.resize(1);
-    nodes[0].structural_slot_id = 1;
-    hir.callback_imports.push_back({1, 101, CallbackRole::AgentActionEntry, true, "set_value"});
-    hir.agent_descriptors = {{
-        .template_id = 1, .structural_slot_id = 1, .component_kind = "PasswordInput",
-        .label = "Access token", .policy_kind = AgentPolicy::Secret,
-        .origin = AgentValueOrigin::Sensitive,
-        .actions = {{"set_value", 0, {CodecId::GermanString24}}},
-    }};
-    const auto view = serialize_view_hir_json(hir);
-    AndroidAgentBridge bridge(view, generate_view_hir_agent_sidecar(view), &host);
-    const auto literal = [](std::string value) {
-        return Literal{CodecId::GermanString24, 0, std::move(value)};
-    };
-    AgentState secret{.value = literal("old-secret"), .is_set = true};
-    size_t writes = 0;
-    bridge.mount({.template_id = 1, .structural_slot_id = 1,
-        .read = [&] { return secret; },
-        .dispatch = [&](const AgentInvocation& call, auto) {
-            ++writes;
-            secret.value = call.args.front();
-            ++secret.version;
-            return AgentDispatch{.committed = true};
-        }});
+    host.apply(arena.seal());
+    check(host.text_spans_of(2).size() == 2);
+    check(host.hit_test({200, 120}, 40, 24) == 2u);
+
+    const auto snap = JsonReader(host.agent_snapshot()).read();
+    check(!snap.items().empty());
 
     host.set_human_editing(true);
-    const auto blocked = JsonReader(bridge.act(
-        R"({"steps":[{"ref":"Access token","action":"set_value","args":["new-secret"]}]})")).read();
-    check(!blocked.at("ok").flag() && blocked.at("failed_step").at("code").text() == "human_editing");
-    check(blocked.at("steps").items().empty() && writes == 0);
-    check(bridge.snapshot().find("old-secret") == std::string::npos);
-
+    check(host.agent_act(R"({"ref":"n2","action":"set_value","args":"blocked"})").find("human_editing") != std::string::npos);
     host.set_human_editing(false);
-    const auto allowed = JsonReader(bridge.act(
-        R"({"steps":[{"ref":"Access token","action":"set_value","args":["new-secret"]}]})")).read();
-    check(allowed.at("ok").flag() && writes == 1);
-    check(bridge.snapshot().find("new-secret") == std::string::npos &&
-          bridge.snapshot().find("[redacted]") != std::string::npos);
-}
-
-void expired_host_denies_agent_requests() {
-    ViewHirUnit hir;
-    auto& nodes = hir.templates.emplace_back(ViewTemplate{1, {}}).nodes;
-    nodes.resize(1);
-    nodes[0].structural_slot_id = 1;
-    hir.callback_imports.push_back({1, 101, CallbackRole::AgentActionEntry, true, "set_value"});
-    hir.agent_descriptors = {{
-        .template_id = 1, .structural_slot_id = 1, .component_kind = "Input",
-        .label = "Project name", .origin = AgentValueOrigin::Public,
-        .actions = {{"set_value", 0, {CodecId::GermanString24}}},
-    }};
-    const auto view = serialize_view_hir_json(hir);
-    auto host = std::make_unique<AndroidNativeHost>(AndroidHostPlatform{
-        .submit = [](auto) {},
-        .measure = [](auto, auto, auto, auto) { return ShapedText{}; },
-    });
-    AndroidAgentBridge bridge(view, generate_view_hir_agent_sidecar(view), host.get());
-    const auto literal = [](std::string value) {
-        return Literal{CodecId::GermanString24, 0, std::move(value)};
-    };
-    AgentState project{.value = literal("Original")};
-    size_t writes = 0;
-    bridge.mount({.template_id = 1, .structural_slot_id = 1,
-        .read = [&] { return project; },
-        .dispatch = [&](const AgentInvocation&, auto) {
-            ++writes;
-            return AgentDispatch{.committed = true};
-        }});
-    host.reset();
-
-    const auto denied = JsonReader(bridge.act(
-        R"({"steps":[{"ref":"Project name","action":"set_value","args":["New"]}]})")).read();
-    check(!denied.at("ok").flag() && denied.at("failed_step").at("code").text() == "human_editing");
-    check(denied.at("steps").items().empty() && writes == 0);
+    check(host.agent_act(R"({"ref":"n2","action":"set_value","args":"Updated"})").find("\"ok\":true") != std::string::npos);
+    check(host.agent_query(R"({"text":"Project"})").find("Updated") != std::string::npos);
 }
 
 } // namespace
 
-void text_spans_and_scene_core_hit_test() {
-    std::vector<std::vector<std::byte>> frames;
-    AndroidNativeHost host({
-        .submit = [&](auto bytes) { frames.emplace_back(bytes.begin(), bytes.end()); },
-        .measure = [](auto, auto, auto, auto) { return ShapedText{60, 18, 1}; },
-    });
-    LayoutPipeline layout({200, 120});
-    const auto root = layout.create_node(kNoNode, {.primitive = PrimitiveKind::View});
-    NodeSpec label{.primitive = PrimitiveKind::Text, .role = Role::Text, .text = "fn main()"};
-    label.style.width = 120;
-    label.style.height = 24;
-    const auto text_id = layout.create_node(root, label);
-    const std::array<TextSpanRun, 2> spans{{
-        {0, 2, 0x3b82f6ff, 0, 0},
-        {3, 7, 0, 0xe9ddffff, 1},
-    }};
-    layout.set_text_spans(text_id, spans);
-    const auto batch = layout.commit();
-    host.apply(batch);
-
-    check(host.node_count() == 2);
-    const auto stored = host.text_spans_of(text_id);
-    check(stored.size() == 2 && stored[0] == spans[0] && stored[1] == spans[1]);
-    check(host.hit_test({200, 120}, 10.0f, 10.0f) == text_id);
-
-    FrameArena delta;
-    KovaMountOp span_op{.opcode = KOVA_MOUNT_SET_TEXT_SPANS, .node_id = text_id};
-    const std::array<TextSpanRun, 1> single_span{{{0, 2, 0xff0000ff, 0x00ff00ff, 1}}};
-    span_op.payload.text_spans = delta.copy_text_spans(single_span);
-    delta.push(span_op);
-    host.apply(delta.seal());
-    Reader reader(std::span(frames.back()).subspan(16));
-    reader.command(AndroidMountOpcode::TextSpans, text_id);
-    check(reader.take<uint32_t>() == 1);
-    check(reader.take<TextSpanRun>() == single_span[0]);
-    check(reader.empty());
-    check(host.text_spans_of(text_id).size() == 1);
-}
-
-int main() try {
+int main() {
     mount_frames();
-    text_spans_and_scene_core_hit_test();
-    agent_bridge();
-    human_editing_blocks_secret_dispatch();
-    expired_host_denies_agent_requests();
+    scene_agent_and_hit_test();
+    std::cout << "PASS test_ui_host_android\n";
     return 0;
-} catch (const std::exception& error) {
-    std::cerr << error.what() << '\n';
-    return 1;
 }

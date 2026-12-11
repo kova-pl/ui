@@ -1,0 +1,3199 @@
+//! Pure-Kova KIR -> ViewHIR lowerer, UI checker driver, KVW1 wire round-tripper, and Web SSR bundler (KOV-1454).
+
+package x.tooling.lowerer
+
+import std.collections.{HashMap, Vec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.internal.rt.{byte_slice_raw}
+import x.pal.sys.{
+    fs_copy, fs_is_dir, fs_is_file, fs_mkdir_p, fs_read_text, fs_realpath,
+    fs_remove_all, fs_write_bytes_ptr, fs_write_text, kova_pal_calloc,
+    kova_pal_free, kova_pal_monotonic_ns, kova_pal_proc_pid, proc_exec,
+    sb_byte, sb_finish, sb_new, sb_str
+}
+import x.tooling.state_snap.{
+    StateCatalogResult, UiDiagnostic, align_up_offset, build_state_catalog,
+    codec_native_alignment, decode_kir_string_text, doc_find_annotation,
+    doc_operand, doc_source_span, doc_target_abi, field_type_codec,
+    make_ui_diagnostic, quote_ui_json, ui_fnv1a_64
+}
+import x.tooling.ui_check.{
+    check_ui_policy_with_mode, check_ui_shaders_doc, find_view_marker,
+    format_ui_diagnostics_human, format_ui_diagnostics_json, path_is_abs,
+    path_join, path_parent, str_ends_with, str_find_byte, str_starts_with
+}
+import x.ui.store.grid_style.{parse_grid_placement, parse_grid_tracks}
+import x.view_backend.html_emitter.{
+    SSR_RENDER_INVALID_DATA, SSR_RENDER_OK, SsrCompileOptions, SsrCompiledView,
+    SsrDataSource, SsrEachKeyBinding, SsrEventBinding, SsrRowScope, SsrSlot,
+    SsrValue, compile_view_hir_to_ssr_with_options, render_ssr, ssr_builtin_events,
+    ssr_field_key
+}
+import x.view_backend.kview_verifier.{
+    SignalCodecEntry, ViewHostRegistry, verify_kview_module,
+    verify_kview_module_with_sidecar
+}
+import x.view_backend.kview_wire.{
+    KviewAgentArtifact, KviewEncodeOptions, KviewHtml, encode_kview_agent_artifact,
+    encode_kview_module, encode_kview_module_default, read_kview_module_view
+}
+import x.view_backend.view_hir.{
+    BOUNDARY_RELAYOUT_RIGID, BOUNDARY_REPAINT_LAYER, CHILD_EACH, CHILD_NODE,
+    CHILD_VIEW, CHILD_WHEN, CODEC_BOOL, CODEC_ENUM_TAG32, CODEC_F32, CODEC_F64,
+    CODEC_GERMAN_STRING24, CODEC_I32, CODEC_I64, CODEC_SIGNAL_HANDLE8, CODEC_U32,
+    CODEC_U64, CallbackImport, ChildBinding, ChildViewImport, DIRTY_LAYOUT,
+    DIRTY_TREE, EVENT_CLICK, EVENT_INPUT, EXPR_ADD, EventBinding, EXPR_AND, EXPR_CONCAT,
+    EXPR_DIVIDE, EXPR_LITERAL, EXPR_MULTIPLY, EXPR_NOT, EXPR_OR, EXPR_READ_FIELD,
+    EXPR_READ_SIGNAL, EXPR_SUBTRACT, ExprInstruction, FieldImport, HirJsonDoc,
+    Literal, MAX_VIEW_DEPTH, NO_INDEX, PLATFORM_LINUX_GTK4, PLATFORM_MACOS,
+    PLATFORM_SIM, PLATFORM_WEB, PLATFORM_WINDOWS, PRIM_CANVAS, PRIM_IMAGE,
+    PRIM_INPUT, PRIM_OVERLAY, PRIM_SCROLL, PRIM_TEXT, PRIM_VIEW, PRIM_VIRTUAL_LIST,
+    PROP_ACCESSIBILITY_ROLE, PROP_ALIGN, PROP_BACKDROP, PROP_COLOR, PROP_DIRECTION,
+    PROP_DRAW_SUBTREE_BOUNDARY, PROP_DRAW_SURFACE_CAPABILITIES, PROP_FONT,
+    PROP_GAP, PROP_GRID_COLUMN, PROP_GRID_ROW, PROP_GRID_TEMPLATE_COLUMNS,
+    PROP_GRID_TEMPLATE_ROWS, PROP_HEADING_LEVEL, PROP_MARGIN, PROP_PADDING,
+    PROP_PLACEHOLDER, PROP_ROLE_DESCRIPTION, PROP_SCROLL_X, PROP_SCROLL_Y,
+    PROP_SHADER_SOURCE, PROP_SHADER_UNIFORMS, PROP_SRC, PROP_TEXT,
+    PROP_VIRTUAL_ACCESSIBILITY, PROP_WINDOW_DRAG, PlatformBag, PropertyWrite,
+    ROLE_EVENT_VOID, ReactiveBinding, SourceSpan, StyleConstant,
+    UI_STATE_SCHEMAS_SCHEMA, ViewHirUnit, ViewNode, ViewTemplate, bits_to_f32,
+    codec_width, new_view_hir_unit, new_view_node, fold_literal_expression,
+    open_str, parse_f32_bits_any, parse_f64_bits_any, parse_json_doc,
+    parse_u64_hex, parse_u64_wrapping_int_str, parse_view_hir_json,
+    property_schema, property_schemas, serialize_view_hir_json, str_byte,
+    style_constants_equal, validate_json_bytes, view_hir_units_equal
+}
+import x.view_backend.wgsl.{
+    ShaderUniformValue, encode_shader_uniforms, validate_wgsl, write_shader_uniform
+}
+
+// ============================================================================
+// Public CLI Contract Types
+// ============================================================================
+
+pub struct UiCheckOptions {
+    pub source_path: String,
+    pub emit_view_hir: String,
+    pub emit_state_schemas: String,
+    pub format_json: bool,
+    pub kova_bin: String,
+}
+
+pub struct UiCheckOutcome {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub view_hir_jsonl: String,
+    pub state_schemas_jsonl: String,
+}
+
+pub struct SignalInitEntry {
+    pub field_index: u32,
+    pub value: Literal,
+}
+
+pub struct InitialViewValues {
+    pub fields: Vec[Literal],
+    pub signals: Vec[SignalInitEntry],
+}
+
+pub struct LowerResult {
+    pub views: Vec[ViewHirUnit],
+    pub initial_values: HashMap[u64, InitialViewValues],
+    pub view_hir_jsonl: String,
+    pub state_catalog: StateCatalogResult,
+    pub diagnostics: Vec[UiDiagnostic],
+}
+
+impl LowerResult {
+    pub fn ok(self) -> bool {
+        return self.diagnostics.is_empty()
+    }
+}
+
+// ============================================================================
+// Trusted UI Source & Analysis Table Indexer
+// ============================================================================
+
+struct AnalysisIndex {
+    doc: HirJsonDoc,
+    abi: u32,
+    allow_legacy_bare: bool,
+    functions_by_link: HashMap[String, i64],
+    types_by_ref: HashMap[String, i64],
+    bundled_sources: HashMap[i64, bool],
+    contracts_by_pkg: HashMap[String, u64],
+}
+
+fn is_path_under_dir(file_real: String, dir_real: String) -> bool {
+    if file_real == "" || dir_real == "" { return false }
+    if file_real == dir_real { return false }
+    let prefix = if str_ends_with(dir_real, "/") { dir_real } else { dir_real + "/" }
+    return str_starts_with(file_real, prefix)
+}
+
+fn collect_candidate_ui_roots(entry_path: String, kova_bin: String, repo_root: String) -> Vec[String] {
+    let roots = Vec[String].new()
+    let seen = HashMap[String, bool].new()
+    let candidates = Vec[String].new()
+    if repo_root != "" {
+        candidates.push(repo_root)
+    }
+    candidates.push(".")
+    if kova_bin != "" && str_find_byte(kova_bin, 47) >= 0 {
+        let kreal = fs_realpath(kova_bin)
+        candidates.push(path_parent(path_parent(kreal)))
+    }
+    if entry_path != "" {
+        let mut cur = fs_realpath(entry_path)
+        if !fs_is_dir(cur) { cur = path_parent(cur) }
+        let mut steps: i64 = 0
+        while steps < 12 && cur != "" && cur != "." {
+            if fs_is_dir(path_join(cur, "x/ui")) {
+                candidates.push(cur)
+            }
+            let par = path_parent(cur)
+            if par == cur { break }
+            cur = par
+            steps = steps + 1
+        }
+    }
+
+    let mut i: i64 = 0
+    while i < candidates.len() {
+        let c = fs_realpath(candidates.get(i) ?? "")
+        if c != "" && !seen.contains(c) {
+            let _ = seen.insert(c, true)
+            roots.push(c)
+        }
+        i = i + 1
+    }
+    return roots
+}
+
+fn resolve_source_real_path(entry_dir: String, rel_path: String) -> String {
+    if rel_path == "" { return "" }
+    if path_is_abs(rel_path) {
+        if fs_is_file(rel_path) { return fs_realpath(rel_path) }
+        return ""
+    }
+    let mut base = entry_dir
+    let mut steps: i64 = 0
+    while steps < 12 && base != "" {
+        let cand = path_join(base, rel_path)
+        if fs_is_file(cand) {
+            return fs_realpath(cand)
+        }
+        let par = path_parent(base)
+        if par == base || par == "." { break }
+        base = par
+        steps = steps + 1
+    }
+    return ""
+}
+
+fn is_trusted_ui_package(pkg: String) -> bool {
+    return pkg == "x.ui" || pkg == "x.ui.gpu_view" ||
+           pkg == "x.infra.ui_drawn" || pkg == "x.terminal.view"
+}
+
+fn build_analysis_index(
+    doc: HirJsonDoc,
+    entry_path: String,
+    kova_bin: String,
+    repo_root: String,
+    allow_legacy_bare: bool,
+) -> AnalysisIndex {
+    let abi = doc_target_abi(doc)
+    let fns_by_link = HashMap[String, i64].new()
+    let syms = doc.at(doc.root, "symbols")
+    let mut i: i64 = 0
+    while i < doc.arr_len(syms) {
+        let fn_id = doc.arr_at(syms, i)
+        let _ = fns_by_link.insert(doc.text(doc.at(fn_id, "link_name")), fn_id)
+        i = i + 1
+    }
+    let fns = doc.at(doc.root, "functions")
+    i = 0
+    while i < doc.arr_len(fns) {
+        let fn_id = doc.arr_at(fns, i)
+        let _ = fns_by_link.insert(doc.text(doc.at(fn_id, "link_name")), fn_id)
+        i = i + 1
+    }
+
+    let types_by_ref = HashMap[String, i64].new()
+    let enums_arr = doc.at(doc.root, "enums")
+    i = 0
+    while i < doc.arr_len(enums_arr) {
+        let tid = doc.arr_at(enums_arr, i)
+        let tref = doc.text(doc.at(tid, "type_ref"))
+        if tref != "" { let _ = types_by_ref.insert(tref, tid) }
+        i = i + 1
+    }
+    let structs_arr = doc.at(doc.root, "structs")
+    i = 0
+    while i < doc.arr_len(structs_arr) {
+        let tid = doc.arr_at(structs_arr, i)
+        let tref = doc.text(doc.at(tid, "type_ref"))
+        if tref != "" { let _ = types_by_ref.insert(tref, tid) }
+        i = i + 1
+    }
+
+    let bundled = HashMap[i64, bool].new()
+    let roots = collect_candidate_ui_roots(entry_path, kova_bin, repo_root)
+    let real_entry = if entry_path != "" { fs_realpath(entry_path) } else { fs_realpath(".") }
+    let entry_dir = if fs_is_dir(real_entry) { real_entry } else { path_parent(real_entry) }
+
+    let sources = doc.at(doc.root, "sources")
+    i = 0
+    while i < doc.arr_len(sources) {
+        let src_obj = doc.arr_at(sources, i)
+        let sid_opt = doc.i64_opt(doc.at(src_obj, "id"))
+        match sid_opt {
+            Some(sid) => {
+                if doc.flag(doc.at(src_obj, "from_bundled")) {
+                    let _ = bundled.insert(sid, true)
+                } else if !doc.flag(doc.at(src_obj, "from_dependency")) {
+                    let pkg = doc.text(doc.at(src_obj, "package"))
+                    if is_trusted_ui_package(pkg) {
+                        let rel = doc.text(doc.at(src_obj, "path"))
+                        let expected_sha = doc.text(doc.at(src_obj, "content_sha256"))
+                        let fpath = resolve_source_real_path(entry_dir, rel)
+                        if fpath != "" {
+                            let mut in_trusted_root = false
+                            let mut ri: i64 = 0
+                            while ri < roots.len() {
+                                let r = roots.get(ri) ?? ""
+                                let ui_dir = fs_realpath(path_join(r, "x/ui"))
+                                let drawn_dir = fs_realpath(path_join(r, "x/infra/ui_drawn"))
+                                let term_dir = fs_realpath(path_join(r, "x/terminal/view"))
+                                if (fs_is_dir(ui_dir) && is_path_under_dir(fpath, ui_dir)) ||
+                                   (fs_is_dir(drawn_dir) && is_path_under_dir(fpath, drawn_dir)) ||
+                                   (fs_is_dir(term_dir) && is_path_under_dir(fpath, term_dir)) {
+                                    in_trusted_root = true
+                                    break
+                                }
+                                ri = ri + 1
+                            }
+                            if in_trusted_root {
+                                match fs_read_text(fpath) {
+                                    Some(contents) => {
+                                        if expected_sha == "" || sha256_hex(contents) == expected_sha {
+                                            let _ = bundled.insert(sid, true)
+                                        }
+                                    },
+                                    None => {},
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            None => {},
+        }
+        i = i + 1
+    }
+
+    let contracts = HashMap[String, u64].new()
+    let pkgs = doc.at(doc.root, "packages")
+    i = 0
+    while i < doc.arr_len(pkgs) {
+        let pkg_obj = doc.arr_at(pkgs, i)
+        let pname = doc.text(doc.at(pkg_obj, "name"))
+        let hstr = doc.text(doc.at(pkg_obj, "bmeta_contract_hash"))
+        match parse_u64_hex(hstr) {
+            Some(hv) => { let _ = contracts.insert(pname, hv) },
+            None => {},
+        }
+        i = i + 1
+    }
+
+    return AnalysisIndex {
+        doc: doc,
+        abi: abi,
+        allow_legacy_bare: allow_legacy_bare,
+        functions_by_link: fns_by_link,
+        types_by_ref: types_by_ref,
+        bundled_sources: bundled,
+        contracts_by_pkg: contracts,
+    }
+}
+
+fn ai_is_view(ai: AnalysisIndex, fn_id: i64) -> bool {
+    return fn_id >= 0 && find_view_marker(ai.doc, fn_id, ai.allow_legacy_bare) >= 0
+}
+
+fn ai_function(ai: AnalysisIndex, link: String) -> i64 {
+    return ai.functions_by_link.get(link) ?? -1
+}
+
+fn ai_type(ai: AnalysisIndex, tref: String) -> i64 {
+    return ai.types_by_ref.get(tref) ?? -1
+}
+
+fn ai_ui_builder(ai: AnalysisIndex, fn_id: i64) -> String {
+    if fn_id < 0 { return "" }
+    let span_id = ai.doc.at(fn_id, "span")
+    let Some(sid) = ai.doc.i64_opt(ai.doc.at(span_id, "source_id")) else { return "" }
+    if !ai.bundled_sources.contains(sid) { return "" }
+    let pkg = ai.doc.text(ai.doc.at(fn_id, "package"))
+    let name = ai.doc.text(ai.doc.at(fn_id, "name"))
+    if (pkg == "x.ui.gpu_view" || pkg == "std.ui.gpu_view") && name == "GpuView" {
+        return "Canvas"
+    }
+    if pkg == "x.infra.ui_drawn" && name == "DrawSurface" {
+        return "DrawSurface"
+    }
+    if pkg == "x.terminal.view" && name == "TerminalView" {
+        return "DrawSurface"
+    }
+    return if pkg == "x.ui" { name } else { "" }
+}
+
+fn ai_codec(ai: AnalysisIndex, tref: String) -> Option[u16] {
+    let tid = ai_type(ai, tref)
+    let qname = if tid >= 0 { ai.doc.text(ai.doc.at(tid, "qualified_name")) } else { "" }
+    return field_type_codec(tref, qname == "x.ui.SignalHandle")
+}
+
+fn ai_bmeta_type(ai: AnalysisIndex, tref: String, display: String) -> String {
+    if tref == "str" { return "String" }
+    if tref == "void" { return "void" }
+    if str_starts_with(tref, "struct:") || str_starts_with(tref, "enum:") {
+        let rec = ai_type(ai, tref)
+        if rec >= 0 {
+            let identity = ai.doc.text(ai.doc.at(rec, "qualified_name"))
+            let pkg = ai.doc.text(ai.doc.at(rec, "package"))
+            if identity != "" {
+                if pkg == "" { return identity }
+                let plen = open_str(pkg).len
+                let ilen = open_str(identity).len
+                if ilen > plen + 1 {
+                    return byte_slice_raw(identity, plen + 1, ilen)
+                }
+                return identity
+            }
+        }
+    }
+    match ai_codec(ai, tref) {
+        Some(_) => { return tref },
+        None => { return display },
+    }
+}
+
+fn qualified_identity(pkg: String, name: String) -> String {
+    if pkg == "" { return name }
+    return pkg + "." + name
+}
+
+fn fn_view_identity(doc: HirJsonDoc, fn_id: i64) -> String {
+    return qualified_identity(doc.text(doc.at(fn_id, "package")), doc.text(doc.at(fn_id, "link_name")))
+}
+
+// ============================================================================
+// KIR Term Environment & ViewHIR Lowerer
+// ============================================================================
+
+struct KirTerm {
+    node_id: i64,
+    env: i64,
+    owner_fn: i64,
+    synth_call: String,
+    synth_atom: String,
+}
+
+fn empty_term() -> KirTerm {
+    return KirTerm { node_id: -1, env: 0, owner_fn: -1, synth_call: "", synth_atom: "" }
+}
+
+fn make_synth_call_term(target_link: String) -> KirTerm {
+    return KirTerm { node_id: -1, env: 0, owner_fn: -1, synth_call: target_link, synth_atom: "" }
+}
+
+fn term_present(doc: HirJsonDoc, t: KirTerm) -> bool {
+    if t.synth_call != "" || t.synth_atom != "" { return true }
+    return t.node_id >= 0 && !doc.is_null(t.node_id)
+}
+
+fn term_size(doc: HirJsonDoc, t: KirTerm) -> i64 {
+    if t.synth_call != "" { return 2 }
+    if t.synth_atom != "" { return 0 }
+    return doc.arr_len(t.node_id)
+}
+
+fn term_at(doc: HirJsonDoc, t: KirTerm, idx: i64) -> KirTerm {
+    if t.synth_call != "" {
+        if idx == 0 {
+            return KirTerm { node_id: -1, env: t.env, owner_fn: t.owner_fn, synth_call: "", synth_atom: "call" }
+        }
+        if idx == 1 {
+            return KirTerm { node_id: -1, env: t.env, owner_fn: t.owner_fn, synth_call: "", synth_atom: t.synth_call }
+        }
+        return empty_term()
+    }
+    if t.synth_atom != "" || !doc.is_array(t.node_id) { return empty_term() }
+    if idx < 0 || idx >= doc.arr_len(t.node_id) { return empty_term() }
+    return KirTerm {
+        node_id: doc.arr_at(t.node_id, idx),
+        env: t.env,
+        owner_fn: t.owner_fn,
+        synth_call: "",
+        synth_atom: "",
+    }
+}
+
+fn term_text(doc: HirJsonDoc, t: KirTerm) -> String {
+    if t.synth_atom != "" { return t.synth_atom }
+    if t.synth_call != "" || t.node_id < 0 { return "" }
+    return doc.text(t.node_id)
+}
+
+fn term_op(doc: HirJsonDoc, t: KirTerm) -> String {
+    if t.synth_call != "" { return "call" }
+    return term_text(doc, term_at(doc, t, 0))
+}
+
+fn kir_term_key(doc: HirJsonDoc, id: i64) -> String {
+    if doc.is_string(id) {
+        return quote_ui_json(doc.text(id))
+    }
+    let buf = sb_new()
+    sb_byte(buf, 91)
+    let n = doc.arr_len(id)
+    let mut i: i64 = 0
+    while i < n {
+        if i > 0 { sb_byte(buf, 44) }
+        sb_str(buf, kir_term_key(doc, doc.arr_at(id, i)))
+        i = i + 1
+    }
+    sb_byte(buf, 93)
+    return sb_finish(buf)
+}
+
+struct EnvBinding {
+    name: String,
+    value: KirTerm,
+    parent: i64,
+}
+
+struct ChildLayoutOffer {
+    row: bool,
+    flex_main: bool,
+    definite_cross: bool,
+    stretch_cross: bool,
+}
+
+fn default_child_layout() -> ChildLayoutOffer {
+    return ChildLayoutOffer { row: false, flex_main: false, definite_cross: false, stretch_cross: false }
+}
+
+fn builder_primitive(builder: String) -> Option[u8] {
+    if builder == "Column" || builder == "Row" || builder == "Container" ||
+       builder == "View" || builder == "ShaderView" || builder == "When" || builder == "Each" {
+        return Some(PRIM_VIEW)
+    }
+    if builder == "Text" { return Some(PRIM_TEXT) }
+    if builder == "Image" { return Some(PRIM_IMAGE) }
+    if builder == "Scroll" { return Some(PRIM_SCROLL) }
+    if builder == "VirtualList" { return Some(PRIM_VIRTUAL_LIST) }
+    if builder == "Input" { return Some(PRIM_INPUT) }
+    if builder == "Canvas" || builder == "DrawSurface" { return Some(PRIM_CANVAS) }
+    if builder == "Overlay" { return Some(PRIM_OVERLAY) }
+    return None
+}
+
+fn lookup_color_token(variant: String) -> Option[u32] {
+    if variant == "Transparent" { return Some(0x00000000) }
+    if variant == "FgPrimary" { return Some(0x172033ff) }
+    if variant == "FgSecondary" { return Some(0x526078ff) }
+    if variant == "Surface" { return Some(0xf5f7fbff) }
+    if variant == "SurfaceCard" { return Some(0xffffffff) }
+    if variant == "BorderSubtle" { return Some(0xdce2ecff) }
+    if variant == "Accent" { return Some(0x2563ebff) }
+    return None
+}
+
+fn make_prop_write(id: u16, val: Literal) -> PropertyWrite {
+    let tier = match property_schema(id) {
+        Some(s) => s.dirty_tier,
+        None => DIRTY_LAYOUT,
+    }
+    return PropertyWrite { property_id: id, dirty_tier: tier, value: val }
+}
+
+fn is_none_wrap(doc: HirJsonDoc, t: KirTerm) -> bool {
+    return term_op(doc, t) == "wrap" && term_text(doc, term_at(doc, t, 1)) == "none"
+}
+
+fn unwrap_payload(doc: HirJsonDoc, wrap_t: KirTerm) -> KirTerm {
+    let sz = term_size(doc, wrap_t)
+    return if sz >= 4 { term_at(doc, wrap_t, sz - 1) } else { empty_term() }
+}
+
+fn is_rx_method_call(doc: HirJsonDoc, fn_id: i64, link: String, method_name: String) -> bool {
+    if !str_starts_with(link, "$impl.Rx." + method_name + "$") { return false }
+    if fn_id < 0 { return true }
+    let pkg = doc.text(doc.at(fn_id, "package"))
+    return pkg == "x.ui" || pkg == ""
+}
+
+struct ViewUnitLowerer {
+    ai: AnalysisIndex,
+    function_id: i64,
+    unit: ViewHirUnit,
+    fallback: SourceSpan,
+    bindings: Vec[EnvBinding],
+    next_slot: u32,
+    spans_by_node: HashMap[i64, SourceSpan],
+    indexed_owners: HashMap[i64, bool],
+    fields_map: HashMap[String, u32],
+    callbacks_map: HashMap[String, u32],
+    children_map: HashMap[String, u32],
+    init_fields: Vec[Literal],
+    init_signals: HashMap[u32, Literal],
+    init_signal_order: Vec[u32],
+    diagnostics: Vec[UiDiagnostic],
+}
+
+fn vl_fail(lw: ViewUnitLowerer, where_span: SourceSpan, detail: String) -> void {
+    lw.diagnostics.push(make_ui_diagnostic(
+        "E_UI_VIEW_HIR",
+        detail + " cannot be represented in ViewHIR v1",
+        where_span,
+    ))
+}
+
+fn vl_lookup_env(lw: ViewUnitLowerer, term: KirTerm, name: String) -> KirTerm {
+    let mut env = term.env
+    while env > 0 {
+        let Some(b) = lw.bindings.get(env - 1) else { break }
+        if b.name == name { return b.value }
+        env = b.parent
+    }
+    return empty_term()
+}
+
+fn vl_bind_env(lw: ViewUnitLowerer, env: i64, name: String, value: KirTerm) -> i64 {
+    lw.bindings.push(EnvBinding { name: name, value: value, parent: env })
+    return lw.bindings.len()
+}
+
+fn vl_index_spans_dfs(
+    doc: HirJsonDoc,
+    node_id: i64,
+    sites: HashMap[String, Vec[SourceSpan]],
+    occurrences: HashMap[String, i64],
+    spans_by_node: HashMap[i64, SourceSpan],
+) -> void {
+    if !doc.is_array(node_id) { return }
+    if doc.text(doc_operand(doc, node_id, 0)) == "call" {
+        let key = kir_term_key(doc, node_id)
+        match sites.get(key) {
+            Some(list) => {
+                let occ = occurrences.get(key) ?? 0
+                let _ = occurrences.insert(key, occ + 1)
+                if occ < list.len() {
+                    let sp = list.get(occ) ?? SourceSpan { file: "", line: 0, col: 0, end_line: 0, end_col: 0 }
+                    let _ = spans_by_node.insert(node_id, sp)
+                }
+            },
+            None => {},
+        }
+    }
+    let mut i: i64 = 0
+    while i < doc.arr_len(node_id) {
+        vl_index_spans_dfs(doc, doc.arr_at(node_id, i), sites, occurrences, spans_by_node)
+        i = i + 1
+    }
+}
+
+fn vl_span(lw: ViewUnitLowerer, term: KirTerm) -> SourceSpan {
+    if term.owner_fn >= 0 && !lw.indexed_owners.contains(term.owner_fn) {
+        let _ = lw.indexed_owners.insert(term.owner_fn, true)
+        let sites = HashMap[String, Vec[SourceSpan]].new()
+        let calls_arr = lw.ai.doc.at(term.owner_fn, "calls")
+        let mut i: i64 = 0
+        while i < lw.ai.doc.arr_len(calls_arr) {
+            let call_obj = lw.ai.doc.arr_at(calls_arr, i)
+            let k = kir_term_key(lw.ai.doc, lw.ai.doc.at(call_obj, "term"))
+            let list = sites.get_or_insert(k, Vec[SourceSpan].new())
+            list.push(doc_source_span(lw.ai.doc, lw.ai.doc.at(call_obj, "span")))
+            i = i + 1
+        }
+        let occ = HashMap[String, i64].new()
+        vl_index_spans_dfs(lw.ai.doc, lw.ai.doc.at(term.owner_fn, "kir_body"), sites, occ, lw.spans_by_node)
+    }
+    if term.node_id >= 0 {
+        match lw.spans_by_node.get(term.node_id) {
+            Some(sp) => {
+                if sp.file != "" { return sp }
+            },
+            None => {},
+        }
+    }
+    return lw.fallback
+}
+
+fn vl_returned(lw: ViewUnitLowerer, fn_id: i64, args: KirTerm, mut first_arg: i64) -> KirTerm {
+    if fn_id < 0 { return empty_term() }
+    let doc = lw.ai.doc
+    let body = KirTerm { node_id: doc.at(fn_id, "kir_body"), env: 0, owner_fn: fn_id, synth_call: "", synth_atom: "" }
+    if term_op(doc, term_at(doc, body, 0)) != "FN" {
+        return empty_term()
+    }
+    let header = term_at(doc, body, 0)
+    let mut env: i64 = 0
+    let mut i: i64 = 3
+    while i < term_size(doc, header) {
+        let param = term_text(doc, term_at(doc, header, i))
+        let colon = str_find_byte(param, 58)
+        if colon < 0 { break }
+        let arg = term_at(doc, args, first_arg)
+        first_arg = first_arg + 1
+        if term_present(doc, arg) {
+            env = vl_bind_env(lw, env, byte_slice_raw(param, 0, colon), arg)
+        }
+        if colon + 1 == open_str(param).len && term_size(doc, term_at(doc, header, i + 1)) > 0 {
+            i = i + 1
+        }
+        i = i + 1
+    }
+
+    let mut statements = body
+    let stmt1 = term_at(doc, body, 1)
+    if term_op(doc, stmt1) == "EXPR" && term_op(doc, term_at(doc, stmt1, 1)) == "with_expr" {
+        statements = term_at(doc, term_at(doc, stmt1, 1), 3)
+        if term_op(doc, statements) != "block" {
+            return empty_term()
+        }
+    }
+
+    i = 1
+    while i < term_size(doc, statements) {
+        let mut st = term_at(doc, statements, i)
+        st.env = env
+        let op = term_op(doc, st)
+        if op == "RET" || op == "ret" || op == "tail" {
+            return term_at(doc, st, 1)
+        }
+        if op != "LET" && op != "let" {
+            return empty_term()
+        }
+        env = vl_bind_env(lw, env, term_text(doc, term_at(doc, st, 1)), term_at(doc, st, 3))
+        i = i + 1
+    }
+    return empty_term()
+}
+
+fn vl_closure_result(lw: ViewUnitLowerer, closure: KirTerm) -> KirTerm {
+    let doc = lw.ai.doc
+    if term_op(doc, closure) != "CLOSURE" { return empty_term() }
+    let target = term_text(doc, term_at(doc, closure, 2))
+    if !str_starts_with(target, "$closure.") { return empty_term() }
+    return vl_returned(lw, ai_function(lw.ai, target), closure, 3)
+}
+
+fn vl_resolve(lw: ViewUnitLowerer, term: KirTerm, depth: u32) -> KirTerm {
+    if depth >= 96 || !term_present(lw.ai.doc, term) { return empty_term() }
+    let doc = lw.ai.doc
+    let op = term_op(doc, term)
+    if op == "var" {
+        let bound = vl_lookup_env(lw, term, term_text(doc, term_at(doc, term, 1)))
+        if term_present(doc, bound) {
+            return vl_resolve(lw, bound, depth + 1)
+        }
+    } else if op == "field" {
+        let member = vl_field(lw, term_at(doc, term, 1), term_text(doc, term_at(doc, term, 2)), depth + 1)
+        if term_present(doc, member) {
+            return vl_resolve(lw, member, depth + 1)
+        }
+    } else if op == "new" {
+        return vl_resolve(lw, term_at(doc, term, 1), depth + 1)
+    } else if op == "with_expr" && term_text(doc, term_at(doc, term, 2)) == "none" {
+        let blk = term_at(doc, term, 3)
+        if term_op(doc, blk) == "block" && term_size(doc, blk) == 2 && term_op(doc, term_at(doc, blk, 1)) == "tail" {
+            return vl_resolve(lw, term_at(doc, term_at(doc, blk, 1), 1), depth + 1)
+        }
+    } else if op == "ifexpr" {
+        let cond = vl_resolve(lw, term_at(doc, term, 2), depth + 1)
+        if term_op(doc, cond) == "bool" {
+            let branch_idx: i64 = if term_text(doc, term_at(doc, cond, 1)) == "1" { 3 } else { 4 }
+            return vl_resolve(lw, term_at(doc, term, branch_idx), depth + 1)
+        }
+    } else if op == "call" {
+        let link = term_text(doc, term_at(doc, term, 1))
+        let callee = ai_function(lw.ai, link)
+        if is_rx_method_call(doc, callee, link, "const") {
+            return vl_resolve(lw, term_at(doc, term, 2), depth + 1)
+        }
+        if is_rx_method_call(doc, callee, link, "peek_once") {
+            let rx = vl_resolve(lw, term_at(doc, term, 2), depth + 1)
+            let ctor = term_text(doc, term_at(doc, rx, 1))
+            let target = ai_function(lw.ai, ctor)
+            if term_op(doc, rx) == "call" {
+                if is_rx_method_call(doc, target, ctor, "from_signal") ||
+                   is_rx_method_call(doc, target, ctor, "bind_slot") {
+                    return vl_resolve(lw, term_at(doc, rx, 3), depth + 1)
+                }
+                if is_rx_method_call(doc, target, ctor, "bind") {
+                    let init_t = vl_closure_result(lw, vl_resolve(lw, term_at(doc, rx, 4), depth + 1))
+                    if term_present(doc, init_t) {
+                        return vl_resolve(lw, init_t, depth + 1)
+                    }
+                }
+            }
+            return rx
+        }
+        if callee >= 0 && !ai_is_view(lw.ai, callee) &&
+           doc.flag(doc.at(doc.at(callee, "effects"), "is_pure")) {
+            let rtype_id = ai_type(lw.ai, doc.text(doc.at(callee, "return_type_ref")))
+            if rtype_id >= 0 {
+                let qname = doc.text(doc.at(rtype_id, "qualified_name"))
+                let is_helper = qname == "x.ui.UiNode" && ai_ui_builder(lw.ai, callee) == "" &&
+                    builder_primitive(doc.text(doc.at(callee, "name"))).is_none()
+                if qname == "x.ui.Style" || is_helper {
+                    let ret_val = vl_returned(lw, callee, term, 2)
+                    if term_present(doc, ret_val) {
+                        return vl_resolve(lw, ret_val, depth + 1)
+                    }
+                }
+            }
+        }
+    }
+    return term
+}
+
+fn vl_owned_slice(lw: ViewUnitLowerer, raw_term: KirTerm, type_name: String) -> Option[KirTerm] {
+    let doc = lw.ai.doc
+    let mut list = vl_resolve(lw, raw_term, 0)
+    let ctor = "$method." + type_name + ".from_slice"
+    if term_op(doc, list) == "call" && term_text(doc, term_at(doc, list, 1)) == ctor &&
+       ai_ui_builder(lw.ai, ai_function(lw.ai, ctor)) == "from_slice" {
+        list = vl_resolve(lw, term_at(doc, list, 2), 0)
+    }
+    if term_op(doc, list) == "SLICE_LITERAL" {
+        return Some(list)
+    }
+    if term_op(doc, list) != "struct" || term_text(doc, term_at(doc, list, 1)) != type_name {
+        return None
+    }
+    let head = vl_field(lw, list, "head", 0)
+    if term_present(doc, head) && !is_none_wrap(doc, vl_resolve(lw, head, 0)) {
+        return None
+    }
+    let cnt = vl_field(lw, list, "count", 0)
+    if term_present(doc, cnt) {
+        let Some(clit) = vl_scalar(lw, vl_resolve(lw, cnt, 0), CODEC_I64) else { return None }
+        if clit.bits != 0 { return None }
+    }
+    return Some(empty_term())
+}
+
+fn vl_field(lw: ViewUnitLowerer, term: KirTerm, name: String, depth: u32) -> KirTerm {
+    if depth >= 96 { return empty_term() }
+    let doc = lw.ai.doc
+    let base = vl_resolve(lw, term, depth + 1)
+    let op = term_op(doc, base)
+    if op != "struct" && op != "struct_spread" { return empty_term() }
+    let spread = op == "struct_spread"
+    let key = name + "="
+    let mut i: i64 = if spread { 3 } else { 2 }
+    while i + 1 < term_size(doc, base) {
+        if term_text(doc, term_at(doc, base, i)) == key {
+            return term_at(doc, base, i + 1)
+        }
+        i = i + 2
+    }
+    return if spread { vl_field(lw, term_at(doc, base, 2), name, depth + 1) } else { empty_term() }
+}
+
+fn vl_known_struct(lw: ViewUnitLowerer, mut term: KirTerm) -> bool {
+    let doc = lw.ai.doc
+    let mut depth: u32 = 0
+    while depth < 96 {
+        term = vl_resolve(lw, term, 0)
+        let op = term_op(doc, term)
+        if op != "struct_spread" {
+            return op == "struct"
+        }
+        term = term_at(doc, term, 2)
+        depth = depth + 1
+    }
+    return false
+}
+
+fn vl_scalar(lw: ViewUnitLowerer, term: KirTerm, codec: u16) -> Option[Literal] {
+    let doc = lw.ai.doc
+    let op = term_op(doc, term)
+    if codec == CODEC_GERMAN_STRING24 && op == "str" {
+        let Some(val) = decode_kir_string_text(term_text(doc, term_at(doc, term, 1))) else {
+            return None
+        }
+        return Some(Literal { codec_id: codec, bits: 0, text: val })
+    }
+    let mut bits_opt: Option[u64] = None
+    if codec == CODEC_BOOL && op == "bool" {
+        bits_opt = parse_u64_wrapping_int_str(term_text(doc, term_at(doc, term, 1)))
+    }
+    if (codec == CODEC_U32 || codec == CODEC_ENUM_TAG32) && op == "enum" {
+        let etid = ai_type(lw.ai, "enum:" + term_text(doc, term_at(doc, term, 1)))
+        let eqname = if etid >= 0 { doc.text(doc.at(etid, "qualified_name")) } else { "" }
+        if codec == CODEC_U32 && eqname == "x.ui.ColorToken" {
+            match lookup_color_token(term_text(doc, term_at(doc, term, 2))) {
+                Some(rgba) => { bits_opt = Some(rgba as u64) },
+                None => {},
+            }
+        } else {
+            bits_opt = parse_u64_wrapping_int_str(term_text(doc, term_at(doc, term, 3)))
+        }
+    }
+    if op == "int" || op == "scalar" {
+        let vstr = term_text(doc, term_at(doc, term, if op == "int" { 1 } else { 2 }))
+        if codec == CODEC_F32 {
+            match parse_f32_bits_any(vstr) {
+                Some(b32) => { bits_opt = Some(b32 as u64) },
+                None => {},
+            }
+        } else if codec == CODEC_F64 {
+            bits_opt = parse_f64_bits_any(vstr)
+        } else if codec == CODEC_I32 || codec == CODEC_I64 || codec == CODEC_U32 || codec == CODEC_U64 {
+            bits_opt = parse_u64_wrapping_int_str(vstr)
+        }
+        match bits_opt {
+            Some(b) => {
+                if codec == CODEC_I32 {
+                    bits_opt = Some(b & 4294967295)
+                }
+            },
+            None => {},
+        }
+    }
+    let Some(bits) = bits_opt else { return None }
+    return Some(Literal { codec_id: codec, bits: bits, text: "" })
+}
+
+fn vl_field_import(lw: ViewUnitLowerer, term: KirTerm, codec: u16) -> Option[u32] {
+    let doc = lw.ai.doc
+    if term_op(doc, term) != "field" { return None }
+    let base = vl_resolve(lw, term_at(doc, term, 1), 0)
+    if term_op(doc, base) != "var" || base.owner_fn != lw.function_id {
+        return None
+    }
+    let binding = term_text(doc, term_at(doc, base, 1))
+    let params_arr = doc.at(lw.function_id, "params")
+    let pcount = doc.arr_len(params_arr)
+    let header_id = doc_operand(doc, doc.at(lw.function_id, "kir_body"), 0)
+    let header = KirTerm { node_id: header_id, env: 0, owner_fn: lw.function_id, synth_call: "", synth_atom: "" }
+
+    let mut p_idx: i64 = 0
+    let mut hi: i64 = 3
+    while hi < term_size(doc, header) && p_idx < pcount {
+        let param = term_text(doc, term_at(doc, header, hi))
+        let colon = str_find_byte(param, 58)
+        if colon < 0 { break }
+        if byte_slice_raw(param, 0, colon) == binding { break }
+        p_idx = p_idx + 1
+        if colon + 1 == open_str(param).len && term_size(doc, term_at(doc, header, hi + 1)) > 0 {
+            hi = hi + 1
+        }
+        hi = hi + 1
+    }
+    if p_idx >= pcount { return None }
+    let param_obj = doc.arr_at(params_arr, p_idx)
+    let tref = doc.text(doc.at(param_obj, "type_ref"))
+    if !str_starts_with(tref, "ref:struct:") { return None }
+    let owner_ref = byte_slice_raw(tref, 4, open_str(tref).len)
+    let owner_id = ai_type(lw.ai, owner_ref)
+    if owner_id < 0 { return None }
+    if doc_find_annotation(doc, owner_id, "repr") >= 0 || doc_find_annotation(doc, owner_id, "align") >= 0 {
+        return None
+    }
+    let owner_name = doc.text(doc.at(owner_id, "qualified_name"))
+    let field_name = term_text(doc, term_at(doc, term, 2))
+
+    let members = doc.at(owner_id, "fields")
+    let mut offset: u32 = 0
+    let mut id: u32 = 0
+    let mut mi: i64 = 0
+    while mi < doc.arr_len(members) {
+        let member = doc.arr_at(members, mi)
+        let Some(mcodec) = ai_codec(lw.ai, doc.text(doc.at(member, "type_ref"))) else {
+            return None
+        }
+        if doc_find_annotation(doc, member, "align") >= 0 {
+            return None
+        }
+        let width = codec_width(mcodec)
+        let align = codec_native_alignment(mcodec)
+        offset = align_up_offset(offset, align)
+        if doc.text(doc.at(member, "name")) == field_name {
+            if codec != mcodec { return None }
+            let fkey = owner_name + "#" + fmt_u64(id as u64)
+            match lw.fields_map.get(fkey) {
+                Some(existing_idx) => { return Some(existing_idx) },
+                None => {
+                    let new_idx = lw.unit.field_imports.len() as u32
+                    let _ = lw.fields_map.insert(fkey, new_idx)
+                    lw.unit.field_imports.push(FieldImport {
+                        owner_type_id: ui_fnv1a_64(owner_name),
+                        field_id: id,
+                        codec_id: codec,
+                        align: align as u16,
+                        offset: offset,
+                        width: width,
+                    })
+                    let def_term = KirTerm {
+                        node_id: doc.at(member, "default_value"),
+                        env: 0,
+                        owner_fn: -1,
+                        synth_call: "",
+                        synth_atom: "",
+                    }
+                    let def_lit = vl_constant(lw, def_term, codec) ?? Literal { codec_id: codec, bits: 0, text: "" }
+                    lw.init_fields.push(def_lit)
+                    return Some(new_idx)
+                },
+            }
+        }
+        offset = offset + width
+        id = id + 1
+        mi = mi + 1
+    }
+    return None
+}
+
+fn vl_expression(
+    lw: ViewUnitLowerer,
+    term: KirTerm,
+    codec: u16,
+    out: Vec[ExprInstruction],
+    depth: u32,
+    allow_imports: bool,
+) -> bool {
+    if depth >= 96 { return false }
+    let doc = lw.ai.doc
+    let val = vl_resolve(lw, term, 0)
+    match vl_scalar(lw, val, codec) {
+        Some(lit) => {
+            out.push(ExprInstruction { op: EXPR_LITERAL, value: lit, import_idx: 0 })
+            return true
+        },
+        None => {},
+    }
+    if allow_imports && term_op(doc, val) == "field" {
+        match vl_field_import(lw, val, codec) {
+            Some(idx) => {
+                out.push(ExprInstruction { op: EXPR_READ_FIELD, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: idx })
+                return true
+            },
+            None => {},
+        }
+    }
+    if term_op(doc, val) == "call" {
+        let link = term_text(doc, term_at(doc, val, 1))
+        let callee = ai_function(lw.ai, link)
+        if allow_imports && (codec == CODEC_BOOL || codec == CODEC_GERMAN_STRING24) &&
+           is_rx_method_call(doc, callee, link, "from_signal") {
+            match vl_field_import(lw, vl_resolve(lw, term_at(doc, val, 2), 0), CODEC_SIGNAL_HANDLE8) {
+                Some(idx) => {
+                    let initial = vl_resolve(lw, term_at(doc, val, 3), 0)
+                    let mut lit_opt = vl_scalar(lw, initial, codec)
+                    match lit_opt {
+                        Some(_) => {},
+                        None => {
+                            if term_op(doc, initial) == "field" {
+                                match vl_field_import(lw, initial, codec) {
+                                    Some(f_idx) => {
+                                        lit_opt = lw.init_fields.get(f_idx as i64)
+                                    },
+                                    None => {},
+                                }
+                            }
+                        },
+                    }
+                    let sig_lit = lit_opt ?? Literal { codec_id: codec, bits: 0, text: "" }
+                    match lw.init_signals.get(idx) {
+                        Some(existing_sig) => {
+                            if existing_sig.codec_id != codec { return false }
+                        },
+                        None => {
+                            let _ = lw.init_signals.insert(idx, sig_lit)
+                            lw.init_signal_order.push(idx)
+                        },
+                    }
+                    out.push(ExprInstruction { op: EXPR_READ_SIGNAL, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: idx })
+                    return true
+                },
+                None => {},
+            }
+        }
+        if is_rx_method_call(doc, callee, link, "bind") {
+            return vl_expression(lw, vl_closure_result(lw, vl_resolve(lw, term_at(doc, val, 4), 0)), codec, out, depth + 1, allow_imports)
+        }
+        if allow_imports && is_rx_method_call(doc, callee, link, "bind_slot") {
+            return vl_expression(lw, term_at(doc, val, 3), codec, out, depth + 1, allow_imports)
+        }
+    }
+    if term_op(doc, val) == "un" && term_text(doc, term_at(doc, val, 1)) == "!" && codec == CODEC_BOOL {
+        if !vl_expression(lw, term_at(doc, val, 2), codec, out, depth + 1, allow_imports) {
+            return false
+        }
+        out.push(ExprInstruction { op: EXPR_NOT, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: 0 })
+        return true
+    }
+    if term_op(doc, val) != "bin" { return false }
+    let sym = term_text(doc, term_at(doc, val, 1))
+    let mut op_opt: Option[u8] = None
+    if codec == CODEC_GERMAN_STRING24 && (sym == "++" || sym == "+") {
+        op_opt = Some(EXPR_CONCAT)
+    }
+    if codec == CODEC_BOOL && sym == "&&" { op_opt = Some(EXPR_AND) }
+    if codec == CODEC_BOOL && sym == "||" { op_opt = Some(EXPR_OR) }
+    if codec >= CODEC_I32 && codec <= CODEC_F64 {
+        if sym == "+" { op_opt = Some(EXPR_ADD) }
+        if sym == "-" { op_opt = Some(EXPR_SUBTRACT) }
+        if sym == "*" { op_opt = Some(EXPR_MULTIPLY) }
+        if sym == "/" { op_opt = Some(EXPR_DIVIDE) }
+    }
+    let Some(bop) = op_opt else { return false }
+    if !vl_expression(lw, term_at(doc, val, 2), codec, out, depth + 1, allow_imports) ||
+       !vl_expression(lw, term_at(doc, val, 3), codec, out, depth + 1, allow_imports) {
+        return false
+    }
+    out.push(ExprInstruction { op: bop, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: 0 })
+    return true
+}
+
+fn vl_constant(lw: ViewUnitLowerer, term: KirTerm, codec: u16) -> Option[Literal] {
+    match vl_scalar(lw, vl_resolve(lw, term, 0), codec) {
+        Some(lit) => { return Some(lit) },
+        None => {},
+    }
+    let code = Vec[ExprInstruction].new()
+    if !vl_expression(lw, term, codec, code, 0, false) { return None }
+    return fold_literal_expression(code)
+}
+
+fn vl_number(lw: ViewUnitLowerer, term: KirTerm) -> f32 {
+    let doc = lw.ai.doc
+    let val = vl_resolve(lw, term, 0)
+    if term_op(doc, val) == "bool" {
+        let one: f32 = 1.0
+        let zero: f32 = 0.0
+        return if term_text(doc, term_at(doc, val, 1)) == "1" { one } else { zero }
+    }
+    match vl_constant(lw, val, CODEC_F32) {
+        Some(lit) => { return bits_to_f32((lit.bits & 4294967295) as u32) },
+        None => {
+            let neg_one: f32 = -1.0
+            return neg_one
+        },
+    }
+}
+
+fn vl_edges(lw: ViewUnitLowerer, term: KirTerm) -> Option[Literal] {
+    let doc = lw.ai.doc
+    let val = vl_resolve(lw, term, 0)
+    if term_op(doc, val) == "call" {
+        let link = term_text(doc, term_at(doc, val, 1))
+        if link == "$method.Edges.zero" {
+            return Some(Literal { codec_id: CODEC_F32, bits: 0, text: "" })
+        }
+        if link == "$method.Edges.all" ||
+           (link == "$method.Edges.symmetric" && vl_number(lw, term_at(doc, val, 2)) == vl_number(lw, term_at(doc, val, 3))) {
+            return vl_constant(lw, term_at(doc, val, 2), CODEC_F32)
+        }
+    }
+    if !vl_known_struct(lw, val) { return None }
+    let top = vl_field(lw, val, "top", 0)
+    let sz = vl_number(lw, top)
+    if sz != vl_number(lw, vl_field(lw, val, "left", 0)) ||
+       sz != vl_number(lw, vl_field(lw, val, "right", 0)) ||
+       sz != vl_number(lw, vl_field(lw, val, "bottom", 0)) {
+        return None
+    }
+    return vl_constant(lw, top, CODEC_F32)
+}
+
+fn vl_style(lw: ViewUnitLowerer, props: KirTerm, builder: String, where_span: SourceSpan) -> u32 {
+    let doc = lw.ai.doc
+    let val = vl_resolve(lw, vl_field(lw, props, "style", 0), 0)
+    if !term_present(doc, val) { return NO_INDEX }
+    if !vl_known_struct(lw, val) {
+        vl_fail(lw, where_span, "dynamic style")
+        return NO_INDEX
+    }
+
+    let sprops = Vec[PropertyWrite].new()
+    let is_stack = builder == "Column" || builder == "Row"
+    let schemas = property_schemas()
+    let mut si: i64 = 0
+    while si < schemas.len() {
+        let Some(schema) = schemas.get(si) else { break }
+        let id = schema.property_id
+        let mut member = vl_field(lw, val, schema.name, 0)
+        if id == PROP_GAP && is_stack {
+            let gap = vl_field(lw, props, "gap", 0)
+            if vl_number(lw, gap) >= 0.0 {
+                member = gap
+            }
+        }
+        if id == PROP_DIRECTION && is_stack {
+            let dir_bits: u64 = if builder == "Column" { 1 } else { 0 }
+            sprops.push(make_prop_write(id, Literal { codec_id: CODEC_ENUM_TAG32, bits: dir_bits, text: "" }))
+        } else if term_present(doc, member) {
+            if id == PROP_ALIGN && term_text(doc, term_at(doc, vl_resolve(lw, member, 0), 2)) == "Auto" {
+                lw.diagnostics.push(make_ui_diagnostic(
+                    "E_UI_VIEW_HIR",
+                    "`Align.Auto` is only valid for `Style.align_self`",
+                    vl_span(lw, member),
+                ))
+                si = si + 1
+                continue
+            }
+            let lit_opt = if id == PROP_PADDING || id == PROP_MARGIN {
+                vl_edges(lw, member)
+            } else {
+                vl_constant(lw, member, schema.codec_id)
+            }
+            let mut valid = false
+            let mut resolved_lit = Literal { codec_id: 0, bits: 0, text: "" }
+            match lit_opt {
+                Some(l) => {
+                    resolved_lit = l
+                    if id == PROP_GRID_TEMPLATE_COLUMNS || id == PROP_GRID_TEMPLATE_ROWS {
+                        valid = parse_grid_tracks(l.text).ok
+                    } else if id == PROP_GRID_COLUMN || id == PROP_GRID_ROW {
+                        valid = parse_grid_placement(l.text).ok
+                    } else {
+                        valid = true
+                    }
+                },
+                None => {},
+            }
+            if valid {
+                sprops.push(make_prop_write(id, resolved_lit))
+            } else {
+                vl_fail(lw, where_span, "style field `" + schema.name + "`")
+            }
+        }
+        si = si + 1
+    }
+
+    let overflow = vl_resolve(lw, vl_field(lw, val, "overflow", 0), 0)
+    if term_present(doc, overflow) && !(term_op(doc, overflow) == "enum" && term_text(doc, term_at(doc, overflow, 3)) == "0") {
+        vl_fail(lw, where_span, "style field `overflow`")
+    }
+
+    let cand = StyleConstant { props: sprops }
+    let mut i: i64 = 0
+    while i < lw.unit.style_constants.len() {
+        let Some(existing) = lw.unit.style_constants.get(i) else { break }
+        if style_constants_equal(existing, cand) {
+            return i as u32
+        }
+        i = i + 1
+    }
+    let idx = lw.unit.style_constants.len() as u32
+    lw.unit.style_constants.push(cand)
+    return idx
+}
+
+fn vl_layout(
+    lw: ViewUnitLowerer,
+    mut node: ViewNode,
+    style_t: KirTerm,
+    builder: String,
+    parent: ChildLayoutOffer,
+) -> (ViewNode, ChildLayoutOffer) {
+    let doc = lw.ai.doc
+    let scroll = node.primitive == PRIM_SCROLL || node.primitive == PRIM_VIRTUAL_LIST
+    let flex = parent.flex_main && vl_number(lw, vl_field(lw, style_t, "flex", 0)) > 0.0
+    let align_self = term_text(doc, term_at(doc, vl_resolve(lw, vl_field(lw, style_t, "align_self", 0), 0), 2))
+    let inherits_align = align_self == "" || align_self == "Auto"
+    let stretch = parent.definite_cross && (if inherits_align { parent.stretch_cross } else { align_self == "Stretch" })
+    let has_w = vl_number(lw, vl_field(lw, style_t, "width", 0)) >= 0.0 || (if parent.row { flex } else { stretch })
+    let has_h = vl_number(lw, vl_field(lw, style_t, "height", 0)) >= 0.0 || (if parent.row { stretch } else { flex })
+    if scroll || node.primitive == PRIM_OVERLAY || (has_w && has_h) ||
+       vl_number(lw, vl_field(lw, style_t, "sized_by_parent", 0)) == 1.0 {
+        node.boundary_flags = node.boundary_flags | BOUNDARY_RELAYOUT_RIGID
+    }
+    if scroll || builder == "DrawSurface" || vl_number(lw, vl_field(lw, style_t, "repaint_boundary", 0)) == 1.0 {
+        node.boundary_flags = node.boundary_flags | BOUNDARY_REPAINT_LAYER
+    }
+    let dir_t = vl_resolve(lw, vl_field(lw, style_t, "direction", 0), 0)
+    let align_t = vl_resolve(lw, vl_field(lw, style_t, "align", 0), 0)
+    let axis = term_text(doc, term_at(doc, dir_t, 2))
+    let is_row = builder == "Row" || (builder != "Column" && (axis == "Row" || axis == "RowReverse"))
+    let disp = term_text(doc, term_at(doc, vl_resolve(lw, vl_field(lw, style_t, "display", 0), 0), 2))
+    let wrap = term_text(doc, term_at(doc, vl_resolve(lw, vl_field(lw, style_t, "flex_wrap", 0), 0), 2))
+    let single_line = wrap == "" || wrap == "NoWrap"
+    let offer = ChildLayoutOffer {
+        row: is_row,
+        flex_main: !scroll && disp != "Grid" && single_line && (if is_row { has_w } else { has_h }),
+        definite_cross: disp != "Grid" && single_line && (if is_row { has_h } else { has_w }),
+        stretch_cross: term_text(doc, term_at(doc, align_t, 2)) == "Stretch",
+    }
+    return (node, offer)
+}
+
+fn vl_platform_bags(lw: ViewUnitLowerer, node: ViewNode, props: KirTerm) -> void {
+    let doc = lw.ai.doc
+    let names = Vec[String].with_capacity(5)
+    let masks = Vec[u8].with_capacity(5)
+    let unsup = Vec[String].with_capacity(5)
+    let expected = Vec[f32].with_capacity(5)
+
+    names.push("macos")
+    masks.push(PLATFORM_MACOS)
+    unsup.push("vibrancy")
+    expected.push(0.0)
+
+    names.push("windows")
+    masks.push(PLATFORM_WINDOWS)
+    unsup.push("mica_alt")
+    expected.push(0.0)
+
+    names.push("linux")
+    masks.push(PLATFORM_LINUX_GTK4)
+    unsup.push("")
+    expected.push(0.0)
+
+    names.push("web")
+    masks.push(PLATFORM_WEB)
+    unsup.push("")
+    expected.push(0.0)
+
+    names.push("desktop")
+    masks.push(PLATFORM_MACOS | PLATFORM_WINDOWS | PLATFORM_LINUX_GTK4 | PLATFORM_SIM)
+    unsup.push("focusable")
+    expected.push(1.0)
+
+    let mut i: i64 = 0
+    while i < 5 {
+        let bname = names.get(i) ?? ""
+        let bmask = masks.get(i) ?? 0
+        let bunsup = unsup.get(i) ?? ""
+        let bexp = expected.get(i) ?? 0.0
+        let opt = vl_resolve(lw, vl_field(lw, props, bname, 0), 0)
+        if term_present(doc, opt) && !is_none_wrap(doc, opt) {
+            let pid = if bname == "desktop" { PROP_WINDOW_DRAG } else { PROP_BACKDROP }
+            let Some(schema) = property_schema(pid) else {
+                i = i + 1
+                continue
+            }
+            let val = unwrap_payload(doc, opt)
+            let lit_opt = vl_scalar(lw, vl_resolve(lw, vl_field(lw, val, schema.name, 0), 0), schema.codec_id)
+            match lit_opt {
+                Some(lit) => {
+                    if bunsup != "" && vl_number(lw, vl_field(lw, val, bunsup, 0)) != bexp {
+                        vl_fail(lw, node.source_span, "platform bag `" + bname + "`")
+                    } else {
+                        let bag_props = Vec[PropertyWrite].with_capacity(1)
+                        bag_props.push(make_prop_write(pid, lit))
+                        node.platform_bags.push(PlatformBag { platform_mask: bmask, props: bag_props })
+                    }
+                },
+                None => {
+                    vl_fail(lw, node.source_span, "platform bag `" + bname + "`")
+                },
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn vl_property(lw: ViewUnitLowerer, node: ViewNode, props: KirTerm, name: String, id: u16, optional: bool) -> void {
+    let doc = lw.ai.doc
+    let mut val = vl_resolve(lw, vl_field(lw, props, name, 0), 0)
+    if (optional && !term_present(doc, val)) || is_none_wrap(doc, val) {
+        return
+    }
+    if term_op(doc, val) == "wrap" {
+        val = vl_resolve(lw, unwrap_payload(doc, val), 0)
+    }
+    let Some(schema) = property_schema(id) else { return }
+    match vl_scalar(lw, val, schema.codec_id) {
+        Some(lit) => {
+            node.props.push(make_prop_write(id, lit))
+            return
+        },
+        None => {},
+    }
+    let expr = Vec[ExprInstruction].new()
+    if !vl_expression(lw, val, schema.codec_id, expr, 0, true) {
+        vl_fail(lw, node.source_span, "property `" + name + "`")
+        return
+    }
+    let mut platform_override = false
+    let mut bi: i64 = 0
+    while bi < node.platform_bags.len() {
+        let Some(bag) = node.platform_bags.get(bi) else { break }
+        let mut pi: i64 = 0
+        while pi < bag.props.len() {
+            let Some(bp) = bag.props.get(pi) else { break }
+            if bp.property_id == id {
+                platform_override = true
+                break
+            }
+            pi = pi + 1
+        }
+        if platform_override { break }
+        bi = bi + 1
+    }
+    if !platform_override {
+        match fold_literal_expression(expr) {
+            Some(folded) => {
+                node.props.push(make_prop_write(id, folded))
+                return
+            },
+            None => {},
+        }
+    }
+    node.rx_bindings.push(ReactiveBinding {
+        property_id: id,
+        dirty_tier: schema.dirty_tier,
+        expression: expr,
+    })
+}
+
+fn vl_event(lw: ViewUnitLowerer, node: ViewNode, props: KirTerm, name: String, event_id: u32) -> void {
+    let doc = lw.ai.doc
+    let opt = vl_resolve(lw, vl_field(lw, props, name, 0), 0)
+    if !term_present(doc, opt) || is_none_wrap(doc, opt) { return }
+    let callback = vl_resolve(lw, unwrap_payload(doc, opt), 0)
+    let cb_op = term_op(doc, callback)
+    let target = term_text(doc, term_at(doc, callback, 2))
+    let fn_id = ai_function(lw.ai, target)
+    if (cb_op != "CLOSURE" && cb_op != "FN_ADDR") ||
+       term_present(doc, term_at(doc, callback, 3)) ||
+       fn_id < 0 || !doc.flag(doc.at(fn_id, "pub")) {
+        vl_fail(lw, node.source_span, "event callback `" + name + "` with no exported function symbol")
+        return
+    }
+    let identity = fn_view_identity(doc, fn_id)
+    let cb_idx = match lw.callbacks_map.get(identity) {
+        Some(existing) => existing,
+        None => {
+            let nidx = lw.unit.callback_imports.len() as u32
+            let _ = lw.callbacks_map.insert(identity, nidx)
+            let pbuf = sb_new()
+            let params_arr = doc.at(fn_id, "params")
+            let mut pi: i64 = 0
+            while pi < doc.arr_len(params_arr) {
+                if pi > 0 { sb_byte(pbuf, 44) }
+                let pobj = doc.arr_at(params_arr, pi)
+                sb_str(pbuf, ai_bmeta_type(lw.ai, doc.text(doc.at(pobj, "type_ref")), doc.text(doc.at(pobj, "type"))))
+                pi = pi + 1
+            }
+            let sig = "(" + sb_finish(pbuf) + ")->" +
+                      ai_bmeta_type(lw.ai, doc.text(doc.at(fn_id, "return_type_ref")), doc.text(doc.at(fn_id, "return_type")))
+            lw.unit.callback_imports.push(CallbackImport {
+                callback_id: ui_fnv1a_64(identity),
+                signature_id: ui_fnv1a_64(sig),
+                role: ROLE_EVENT_VOID,
+                package_callable: false,
+                name: identity,
+            })
+            nidx
+        },
+    }
+    node.event_bindings.push(EventBinding {
+        event_id: event_id,
+        callback_idx: cb_idx,
+    })
+}
+
+fn vl_shader_scalar_bits(lw: ViewUnitLowerer, arg: KirTerm, codec: u16) -> Option[u32] {
+    let doc = lw.ai.doc
+    let mut val = vl_resolve(lw, arg, 0)
+    let neg = term_op(doc, val) == "un" && term_text(doc, term_at(doc, val, 1)) == "-"
+    if neg {
+        val = vl_resolve(lw, term_at(doc, val, 2), 0)
+    }
+    let Some(lit) = vl_scalar(lw, val, codec) else { return None }
+    if neg && codec == CODEC_U32 { return None }
+    let mut bits = (lit.bits & 4294967295) as u32
+    if neg {
+        if codec == CODEC_F32 {
+            bits = bits ^ 0x80000000
+        } else {
+            let zero: u32 = 0
+            bits = zero.wrapping_sub(bits)
+        }
+    }
+    return Some(bits)
+}
+
+fn vl_shader_float_array(lw: ViewUnitLowerer, arg: KirTerm, count: i64, kind: u8) -> Option[ShaderUniformValue] {
+    let doc = lw.ai.doc
+    let arr = vl_resolve(lw, arg, 0)
+    if term_op(doc, arr) != "ARRAY_LIT" || term_size(doc, arr) != count + 2 {
+        return None
+    }
+    let fs = Vec[f32].with_capacity(count)
+    let mut i: i64 = 0
+    while i < count {
+        let Some(b32) = vl_shader_scalar_bits(lw, term_at(doc, arr, i + 2), CODEC_F32) else {
+            return None
+        }
+        fs.push(bits_to_f32(b32))
+        i = i + 1
+    }
+    return Some(ShaderUniformValue { kind: kind, u32_val: 0, i32_val: 0, floats: fs })
+}
+
+fn vl_shader_value(lw: ViewUnitLowerer, val: KirTerm) -> Option[ShaderUniformValue] {
+    let doc = lw.ai.doc
+    if term_op(doc, val) != "enum" || term_text(doc, term_at(doc, val, 1)) != "ShaderUniformValue" {
+        return None
+    }
+    let variant = term_text(doc, term_at(doc, val, 2))
+    let arg = term_at(doc, val, 4)
+    if variant == "Vec2f" { return vl_shader_float_array(lw, arg, 2, 3) }
+    if variant == "Vec3f" { return vl_shader_float_array(lw, arg, 3, 4) }
+    if variant == "Vec4f" { return vl_shader_float_array(lw, arg, 4, 5) }
+    if variant == "Mat4x4f" { return vl_shader_float_array(lw, arg, 16, 6) }
+    if variant == "F32" {
+        let Some(b) = vl_shader_scalar_bits(lw, arg, CODEC_F32) else { return None }
+        return Some(ShaderUniformValue.from_f32(bits_to_f32(b)))
+    }
+    if variant == "U32" {
+        let Some(b) = vl_shader_scalar_bits(lw, arg, CODEC_U32) else { return None }
+        return Some(ShaderUniformValue.from_u32(b))
+    }
+    if variant == "I32" {
+        let Some(b) = vl_shader_scalar_bits(lw, arg, CODEC_I32) else { return None }
+        return Some(ShaderUniformValue.from_i32(builtin.bitcast[i32](b)))
+    }
+    return None
+}
+
+fn vl_lower_shader(lw: ViewUnitLowerer, node: ViewNode, src_term: KirTerm, props: KirTerm) -> void {
+    let doc = lw.ai.doc
+    let Some(lit) = vl_scalar(lw, src_term, CODEC_GERMAN_STRING24) else {
+        lw.diagnostics.push(make_ui_diagnostic(
+            "E_UI_WGSL_INVALID",
+            "ShaderView requires a WGSL string literal as its first argument",
+            node.source_span,
+        ))
+        return
+    }
+    let validation = validate_wgsl(lit.text)
+    match validation.error {
+        Some(werr) => {
+            lw.diagnostics.push(make_ui_diagnostic(werr.code, werr.message, node.source_span))
+            return
+        },
+        None => {},
+    }
+    let Some(list) = vl_owned_slice(lw, vl_field(lw, props, "uniforms", 0), "Uniforms") else {
+        lw.diagnostics.push(make_ui_diagnostic(
+            "E_UI_WGSL_INVALID",
+            "ShaderView requires a literal list of initial uniforms",
+            node.source_span,
+        ))
+        return
+    }
+    let bytes = Vec[u8].with_capacity(validation.uniform_size as i64)
+    let mut bi: u32 = 0
+    while bi < validation.uniform_size {
+        bytes.push(0)
+        bi = bi + 1
+    }
+    let written = HashMap[String, bool].new()
+    let mut i: i64 = 2
+    while term_present(doc, list) && i < term_size(doc, list) {
+        let uniform = term_at(doc, list, i)
+        let name_opt = vl_scalar(lw, vl_resolve(lw, vl_field(lw, uniform, "name", 0), 0), CODEC_GERMAN_STRING24)
+        let idx_opt = vl_shader_scalar_bits(lw, vl_field(lw, uniform, "index", 0), CODEC_U32)
+        let val_opt = vl_shader_value(lw, vl_resolve(lw, vl_field(lw, uniform, "value", 0), 0))
+        let Some(name_lit) = name_opt else {
+            lw.diagnostics.push(make_ui_diagnostic("E_UI_WGSL_INVALID", "ShaderView initial uniform name, index, and value must be constant", node.source_span))
+            return
+        }
+        let Some(uidx) = idx_opt else {
+            lw.diagnostics.push(make_ui_diagnostic("E_UI_WGSL_INVALID", "ShaderView initial uniform name, index, and value must be constant", node.source_span))
+            return
+        }
+        let Some(uval) = val_opt else {
+            lw.diagnostics.push(make_ui_diagnostic("E_UI_WGSL_INVALID", "ShaderView initial uniform name, index, and value must be constant", node.source_span))
+            return
+        }
+        let wkey = name_lit.text + ":" + fmt_u64(uidx as u64)
+        if written.contains(wkey) {
+            lw.diagnostics.push(make_ui_diagnostic("E_UI_WGSL_INVALID", "duplicate shader uniform `" + name_lit.text + "`", node.source_span))
+            return
+        }
+        let _ = written.insert(wkey, true)
+        match write_shader_uniform(validation.uniforms, bytes, name_lit.text, uidx, uval) {
+            Ok(_) => {},
+            Err(err_msg) => {
+                lw.diagnostics.push(make_ui_diagnostic("E_UI_WGSL_INVALID", "shader uniform `" + name_lit.text + "`: " + err_msg, node.source_span))
+                return
+            },
+        }
+        i = i + 1
+    }
+    node.props.push(make_prop_write(PROP_SHADER_SOURCE, lit))
+    if !bytes.is_empty() {
+        node.props.push(make_prop_write(PROP_SHADER_UNIFORMS, Literal {
+            codec_id: CODEC_GERMAN_STRING24,
+            bits: 0,
+            text: encode_shader_uniforms(bytes),
+        }))
+    }
+}
+
+fn vl_lower_accessibility(lw: ViewUnitLowerer, node: ViewNode, props: KirTerm) -> void {
+    let doc = lw.ai.doc
+    let role_t = vl_resolve(lw, vl_field(lw, props, "role", 0), 0)
+    let role_lit_opt = vl_scalar(lw, role_t, CODEC_ENUM_TAG32)
+    let mut role_bits: u64 = 0
+    let mut has_valid_role = false
+    if term_present(doc, role_t) {
+        match role_lit_opt {
+            Some(rl) => {
+                if rl.bits > 25 {
+                    vl_fail(lw, node.source_span, "property `role`")
+                } else {
+                    role_bits = rl.bits
+                    has_valid_role = true
+                    if rl.bits != 0 {
+                        node.props.push(make_prop_write(PROP_ACCESSIBILITY_ROLE, rl))
+                    }
+                }
+            },
+            None => {
+                vl_fail(lw, node.source_span, "property `role`")
+            },
+        }
+    }
+
+    let heading_t = vl_resolve(lw, vl_field(lw, props, "heading_level", 0), 0)
+    if term_present(doc, heading_t) && !is_none_wrap(doc, heading_t) {
+        let lvl_opt = vl_scalar(lw, vl_resolve(lw, unwrap_payload(doc, heading_t), 0), CODEC_U32)
+        match lvl_opt {
+            Some(lvl) => {
+                if lvl.bits < 1 || lvl.bits > 6 || !has_valid_role || role_bits != 2 {
+                    vl_fail(lw, node.source_span, "heading_level requires role Heading and a constant level from 1 to 6")
+                } else {
+                    node.props.push(make_prop_write(PROP_HEADING_LEVEL, lvl))
+                }
+            },
+            None => {
+                vl_fail(lw, node.source_span, "heading_level requires role Heading and a constant level from 1 to 6")
+            },
+        }
+    }
+
+    let desc_t = vl_resolve(lw, vl_field(lw, props, "role_description", 0), 0)
+    if term_present(doc, desc_t) {
+        match vl_scalar(lw, desc_t, CODEC_GERMAN_STRING24) {
+            Some(txt) => {
+                if txt.text != "" {
+                    node.props.push(make_prop_write(PROP_ROLE_DESCRIPTION, txt))
+                }
+            },
+            None => {
+                vl_fail(lw, node.source_span, "property `role_description`")
+            },
+        }
+    }
+
+    let prov_t = vl_resolve(lw, vl_field(lw, props, "virtual_accessibility", 0), 0)
+    if term_present(doc, prov_t) && !is_none_wrap(doc, prov_t) {
+        node.props.push(make_prop_write(PROP_VIRTUAL_ACCESSIBILITY, Literal { codec_id: CODEC_BOOL, bits: 1, text: "" }))
+    }
+}
+
+fn vl_invocation(mut lw: ViewUnitLowerer, call: KirTerm, callee: i64, where_span: SourceSpan) -> (ViewUnitLowerer, ChildBinding) {
+    let doc = lw.ai.doc
+    if term_present(doc, term_at(doc, call, 2)) {
+        vl_fail(lw, where_span, "child view argument mapping")
+    }
+    let name = fn_view_identity(doc, callee)
+    let cidx = match lw.children_map.get(name) {
+        Some(existing) => existing,
+        None => {
+            let nidx = lw.unit.child_imports.len() as u32
+            let _ = lw.children_map.insert(name, nidx)
+            let pkg = doc.text(doc.at(callee, "package"))
+            let contract_hash = lw.ai.contracts_by_pkg.get(pkg) ?? 0
+            lw.unit.child_imports.push(ChildViewImport {
+                child_view_id: ui_fnv1a_64(name),
+                bmeta_contract_hash: contract_hash,
+                name: name,
+            })
+            nidx
+        },
+    }
+    let slot = lw.next_slot
+    lw.next_slot = lw.next_slot + 1
+    return (lw, ChildBinding {
+        kind: CHILD_VIEW,
+        index: cidx,
+        else_template: NO_INDEX,
+        structural_slot_id: slot,
+        expression: Vec[ExprInstruction].new(),
+    })
+}
+
+fn vl_branch(lw: ViewUnitLowerer, term: KirTerm, depth: u32) -> (ViewUnitLowerer, u32) {
+    let doc = lw.ai.doc
+    let closure = vl_resolve(lw, term, 0)
+    let op = term_op(doc, closure)
+    let target = term_text(doc, term_at(doc, closure, 2))
+    if op == "CLOSURE" || op == "FN_ADDR" {
+        if str_starts_with(target, "$closure.") {
+            return vl_make_template(lw, vl_closure_result(lw, closure), depth)
+        }
+        let fn_id = ai_function(lw.ai, target)
+        if ai_is_view(lw.ai, fn_id) && !term_present(doc, term_at(doc, closure, 3)) {
+            return vl_make_template(lw, make_synth_call_term(target), depth)
+        }
+    }
+    return vl_make_template(lw, empty_term(), depth)
+}
+
+fn vl_when(mut lw: ViewUnitLowerer, props: KirTerm, where_span: SourceSpan, depth: u32) -> (ViewUnitLowerer, ChildBinding) {
+    let cond = Vec[ExprInstruction].new()
+    if !vl_expression(lw, vl_field(lw, props, "cond", 0), CODEC_BOOL, cond, 0, true) {
+        vl_fail(lw, where_span, "When condition")
+    }
+    let (lw1, yes) = vl_branch(lw, vl_field(lw, props, "then_view", 0), depth + 1)
+    let (lw2, no) = vl_branch(lw1, vl_field(lw1, props, "else_view", 0), depth + 1)
+    lw = lw2
+    let slot = lw.next_slot
+    lw.next_slot = lw.next_slot + 1
+    return (lw, ChildBinding {
+        kind: CHILD_WHEN,
+        index: yes,
+        else_template: no,
+        structural_slot_id: slot,
+        expression: cond,
+    })
+}
+
+fn vl_each(
+    mut lw: ViewUnitLowerer,
+    props: KirTerm,
+    where_span: SourceSpan,
+    virtual_list: bool,
+    depth: u32,
+) -> (ViewUnitLowerer, ChildBinding) {
+    let doc = lw.ai.doc
+    let mut items = vl_resolve(lw, vl_field(lw, props, "items", 0), 0)
+    if term_op(doc, items) == "call" {
+        let callee = ai_function(lw.ai, term_text(doc, term_at(doc, items, 1)))
+        if ai_ui_builder(lw.ai, callee) == "from_array" {
+            items = vl_returned(lw, callee, items, 2)
+        }
+    }
+    let mut len_t = vl_resolve(lw, vl_field(lw, items, "len", 0), 0)
+    if term_op(doc, len_t) == "cast" && term_text(doc, term_at(doc, len_t, 1)) == "i64" {
+        len_t = vl_resolve(lw, term_at(doc, len_t, 2), 0)
+    }
+    let count_opt = vl_scalar(lw, len_t, CODEC_U32)
+    let len_num = vl_number(lw, len_t) as f64
+    let has_valid_count = match count_opt {
+        Some(_) => len_num >= 0.0 && len_num < 4294967296.0,
+        None => false,
+    }
+    if !has_valid_count {
+        vl_fail(lw, where_span, "dynamic list items")
+    }
+    if virtual_list && (vl_number(lw, vl_field(lw, props, "row_height", 0)) != 0.0 ||
+                        vl_number(lw, vl_field(lw, props, "overscan", 0)) != 0.0) {
+        vl_fail(lw, where_span, "virtual list row height or overscan")
+    }
+    let render_field = if virtual_list { "render_row" } else { "render" }
+    let (lw1, row_tmpl) = vl_branch(lw, vl_field(lw, props, render_field, 0), depth + 1)
+    lw = lw1
+    let slot = lw.next_slot
+    lw.next_slot = lw.next_slot + 1
+    let expr = Vec[ExprInstruction].new()
+    match count_opt {
+        Some(clit) => {
+            expr.push(ExprInstruction { op: EXPR_LITERAL, value: clit, import_idx: 0 })
+        },
+        None => {},
+    }
+    return (lw, ChildBinding {
+        kind: CHILD_EACH,
+        index: row_tmpl,
+        else_template: NO_INDEX,
+        structural_slot_id: slot,
+        expression: expr,
+    })
+}
+
+fn vl_child(
+    lw: ViewUnitLowerer,
+    nodes: Vec[ViewNode],
+    term: KirTerm,
+    depth: u32,
+    parent: ChildLayoutOffer,
+) -> (ViewUnitLowerer, ChildBinding) {
+    let doc = lw.ai.doc
+    let call = vl_resolve(lw, term, 0)
+    if term_op(doc, call) == "call" {
+        let callee = ai_function(lw.ai, term_text(doc, term_at(doc, call, 1)))
+        let builder = ai_ui_builder(lw.ai, callee)
+        let where_span = vl_span(lw, call)
+        if ai_is_view(lw.ai, callee) {
+            return vl_invocation(lw, call, callee, where_span)
+        }
+        if builder == "When" {
+            return vl_when(lw, term_at(doc, call, 2), where_span, depth)
+        }
+        if builder == "Each" {
+            return vl_each(lw, term_at(doc, call, 2), where_span, false, depth)
+        }
+    }
+    let (lw1, nidx) = vl_make_node(lw, nodes, term, depth, parent)
+    return (lw1, ChildBinding {
+        kind: CHILD_NODE,
+        index: nidx,
+        else_template: NO_INDEX,
+        structural_slot_id: 0,
+        expression: Vec[ExprInstruction].new(),
+    })
+}
+
+fn vl_lower_primitive(
+    mut lw: ViewUnitLowerer,
+    mut node: ViewNode,
+    nodes: Vec[ViewNode],
+    props: KirTerm,
+    builder: String,
+    depth: u32,
+    parent: ChildLayoutOffer,
+) -> (ViewUnitLowerer, ViewNode) {
+    let doc = lw.ai.doc
+    let where_span = node.source_span
+    if !vl_known_struct(lw, props) {
+        vl_fail(lw, where_span, "dynamic primitive props")
+    }
+    node.style_idx = vl_style(lw, props, builder, where_span)
+    let (n1, offers) = vl_layout(lw, node, vl_field(lw, props, "style", 0), builder, parent)
+    node = n1
+    vl_platform_bags(lw, node, props)
+    vl_lower_accessibility(lw, node, props)
+
+    if node.primitive == PRIM_TEXT {
+        vl_property(lw, node, props, "color", PROP_COLOR, false)
+        vl_property(lw, node, props, "text", PROP_TEXT, false)
+        vl_property(lw, node, props, "font", PROP_FONT, false)
+    } else if node.primitive == PRIM_IMAGE {
+        vl_property(lw, node, props, "src", PROP_SRC, false)
+        vl_property(lw, node, props, "alt", PROP_TEXT, true)
+    } else if node.primitive == PRIM_INPUT {
+        vl_property(lw, node, props, "value", PROP_TEXT, false)
+        vl_property(lw, node, props, "placeholder", PROP_PLACEHOLDER, true)
+    } else if node.primitive == PRIM_SCROLL {
+        vl_property(lw, node, props, "scroll_x", PROP_SCROLL_X, false)
+        vl_property(lw, node, props, "scroll_y", PROP_SCROLL_Y, false)
+    } else if node.primitive == PRIM_CANVAS {
+        if builder == "DrawSurface" {
+            let mut cap_mask: u32 = 0x0107
+            let caps = vl_resolve(lw, vl_field(lw, props, "capabilities", 0), 0)
+            if vl_known_struct(lw, caps) {
+                cap_mask = 0
+                if vl_number(lw, vl_field(lw, caps, "requires_gpu", 0)) != 0.0 {
+                    cap_mask = cap_mask | 0x01
+                }
+                if vl_number(lw, vl_field(lw, caps, "supports_hit_test", 0)) != 0.0 {
+                    cap_mask = cap_mask | 0x02
+                }
+                if vl_number(lw, vl_field(lw, caps, "supports_a11y_bridge", 0)) != 0.0 {
+                    cap_mask = cap_mask | 0x04
+                }
+                let fb = vl_resolve(lw, vl_field(lw, caps, "fallback", 0), 0)
+                if term_op(doc, fb) == "enum" {
+                    let tag = parse_u64_wrapping_int_str(term_text(doc, term_at(doc, fb, 3))) ?? 1
+                    cap_mask = cap_mask | (((tag & 3) as u32) << 8)
+                }
+            }
+            node.props.push(make_prop_write(PROP_DRAW_SURFACE_CAPABILITIES, Literal {
+                codec_id: CODEC_U32,
+                bits: cap_mask as u64,
+                text: "",
+            }))
+            let sb_t = vl_resolve(lw, vl_field(lw, props, "subtree_boundary", 0), 0)
+            if term_present(doc, sb_t) {
+                let flag: u64 = if vl_number(lw, sb_t) == 1.0 { 1 } else { 0 }
+                node.props.push(make_prop_write(PROP_DRAW_SUBTREE_BOUNDARY, Literal {
+                    codec_id: CODEC_BOOL,
+                    bits: flag,
+                    text: "",
+                }))
+            }
+        }
+    }
+
+    vl_event(lw, node, props, "on_click", EVENT_CLICK)
+    vl_event(lw, node, props, "on_input", EVENT_INPUT)
+
+    let unsupported_props = Vec[String].with_capacity(7)
+    unsupported_props.push("on_click_change")
+    unsupported_props.push("on_key")
+    unsupported_props.push("on_pointer")
+    unsupported_props.push("on_wheel")
+    unsupported_props.push("on_context_menu")
+    unsupported_props.push("on_drop")
+    unsupported_props.push("cursor")
+    let mut ui: i64 = 0
+    while ui < unsupported_props.len() {
+        let uname = unsupported_props.get(ui) ?? ""
+        let member = vl_field(lw, props, uname, 0)
+        if term_present(doc, member) && !is_none_wrap(doc, vl_resolve(lw, member, 0)) {
+            vl_fail(lw, where_span, "property `" + uname + "`")
+        }
+        ui = ui + 1
+    }
+
+    let raw_children = vl_field(lw, props, "children", 0)
+    match vl_owned_slice(lw, raw_children, "UiChildren") {
+        Some(list) => {
+            if term_present(doc, list) {
+                let mut ci: i64 = 2
+                while ci < term_size(doc, list) {
+                    let (lw1, cb) = vl_child(lw, nodes, term_at(doc, list, ci), depth + 1, offers)
+                    lw = lw1
+                    node.children.push(cb)
+                    ci = ci + 1
+                }
+            }
+        },
+        None => {
+            if term_present(doc, raw_children) {
+                vl_fail(lw, where_span, "dynamic children")
+            }
+        },
+    }
+
+    if builder == "When" {
+        let (lw1, wcb) = vl_when(lw, props, where_span, depth)
+        lw = lw1
+        node.children.push(wcb)
+    }
+    if builder == "Each" || node.primitive == PRIM_VIRTUAL_LIST {
+        let (lw1, ecb) = vl_each(lw, props, where_span, node.primitive == PRIM_VIRTUAL_LIST, depth)
+        lw = lw1
+        node.children.push(ecb)
+    }
+    return (lw, node)
+}
+
+fn vl_make_node(
+    mut lw: ViewUnitLowerer,
+    nodes: Vec[ViewNode],
+    root: KirTerm,
+    depth: u32,
+    parent: ChildLayoutOffer,
+) -> (ViewUnitLowerer, u32) {
+    if depth >= MAX_VIEW_DEPTH {
+        vl_fail(lw, lw.fallback, "view nesting deeper than 1024")
+        return (lw, NO_INDEX)
+    }
+    let doc = lw.ai.doc
+    let call = vl_resolve(lw, root, 0)
+    let where_span = vl_span(lw, call)
+    if term_op(doc, call) != "call" {
+        vl_fail(lw, where_span, "view return value")
+        return (lw, NO_INDEX)
+    }
+
+    let link = term_text(doc, term_at(doc, call, 1))
+    let callee = ai_function(lw.ai, link)
+    let builder = ai_ui_builder(lw.ai, callee)
+    let kind_opt = builder_primitive(builder)
+    let child_view = ai_is_view(lw.ai, callee)
+    let is_known_prim = match kind_opt { Some(_) => true, None => false }
+    if !is_known_prim && !child_view {
+        let cname = if callee >= 0 { doc.text_or(doc.at(callee, "name"), link) } else { link }
+        let detail = match builder_primitive(cname) {
+            Some(_) => "overridden UI builder",
+            None => "view call",
+        }
+        vl_fail(lw, where_span, detail + " `" + link + "`")
+        return (lw, NO_INDEX)
+    }
+
+    let nidx = nodes.len() as u32
+    nodes.push(new_view_node(0, PRIM_VIEW))
+    let mut node = new_view_node(0, PRIM_VIEW)
+    node.structural_slot_id = lw.next_slot
+    lw.next_slot = lw.next_slot + 1
+    node.source_span = where_span
+
+    if child_view {
+        let (lw1, icb) = vl_invocation(lw, call, callee, where_span)
+        lw = lw1
+        node.children.push(icb)
+    } else {
+        node.primitive = kind_opt ?? PRIM_VIEW
+        let props = term_at(doc, call, if builder == "ShaderView" { 3 } else { 2 })
+        if builder == "ShaderView" {
+            vl_lower_shader(lw, node, term_at(doc, call, 2), props)
+        }
+        let (lw1, n_done) = vl_lower_primitive(lw, node, nodes, props, builder, depth, parent)
+        lw = lw1
+        node = n_done
+    }
+
+    let mut has_struct_child = false
+    let mut ci: i64 = 0
+    while ci < node.children.len() {
+        let Some(edge) = node.children.get(ci) else { break }
+        if edge.kind != CHILD_NODE {
+            has_struct_child = true
+            break
+        }
+        ci = ci + 1
+    }
+    if has_struct_child {
+        node.dirty_tier = DIRTY_TREE
+    }
+    let _ = nodes.set(nidx as i64, node)
+    return (lw, nidx)
+}
+
+fn vl_make_template(mut lw: ViewUnitLowerer, root: KirTerm, depth: u32) -> (ViewUnitLowerer, u32) {
+    let tid = lw.unit.templates.len() as u32
+    lw.unit.templates.push(ViewTemplate { template_id: tid, nodes: Vec[ViewNode].new() })
+    let nodes = Vec[ViewNode].new()
+    let (lw1, _) = vl_make_node(lw, nodes, root, depth, default_child_layout())
+    lw = lw1
+    let _ = lw.unit.templates.set(tid as i64, ViewTemplate { template_id: tid, nodes: nodes })
+    return (lw, tid)
+}
+
+fn lower_single_view_fn(
+    ai: AnalysisIndex,
+    fn_id: i64,
+    diagnostics: Vec[UiDiagnostic],
+) -> (ViewHirUnit, InitialViewValues) {
+    let doc = ai.doc
+    let mut unit = new_view_hir_unit()
+    unit.view_id = ui_fnv1a_64(fn_view_identity(doc, fn_id))
+    unit.module = doc.text(doc.at(fn_id, "package"))
+    unit.fn_name = doc.text(doc.at(fn_id, "name"))
+    unit.target_abi_id = ai.abi
+
+    let mut fb = doc_source_span(doc, doc.at(fn_id, "span"))
+    if fb.col != 0 { fb.col = fb.col + 3 }
+    fb.end_line = fb.line
+    fb.end_col = fb.col + (open_str(unit.fn_name).len as u32)
+    if fb.file == "" {
+        fb.file = doc.text(doc.at(fn_id, "file"))
+    }
+
+    let mut lw = ViewUnitLowerer {
+        ai: ai,
+        function_id: fn_id,
+        unit: unit,
+        fallback: fb,
+        bindings: Vec[EnvBinding].new(),
+        next_slot: 1,
+        spans_by_node: HashMap[i64, SourceSpan].new(),
+        indexed_owners: HashMap[i64, bool].new(),
+        fields_map: HashMap[String, u32].new(),
+        callbacks_map: HashMap[String, u32].new(),
+        children_map: HashMap[String, u32].new(),
+        init_fields: Vec[Literal].new(),
+        init_signals: HashMap[u32, Literal].new(),
+        init_signal_order: Vec[u32].new(),
+        diagnostics: diagnostics,
+    }
+
+    let ret_root = vl_returned(lw, fn_id, empty_term(), 0)
+    let (lw_done, _) = vl_make_template(lw, ret_root, 0)
+    lw = lw_done
+
+    lw.init_signal_order.sort_by(|a: u32, b: u32| -> bool { return a < b })
+    let sig_entries = Vec[SignalInitEntry].with_capacity(lw.init_signal_order.len())
+    let mut si: i64 = 0
+    while si < lw.init_signal_order.len() {
+        let fidx = lw.init_signal_order.get(si) ?? 0
+        let slit = lw.init_signals.get(fidx) ?? Literal { codec_id: 0, bits: 0, text: "" }
+        sig_entries.push(SignalInitEntry { field_index: fidx, value: slit })
+        si = si + 1
+    }
+
+    return (lw.unit, InitialViewValues {
+        fields: lw.init_fields,
+        signals: sig_entries,
+    })
+}
+
+// ============================================================================
+// Legacy JSONL Formatting (view_hir_lowerer.cpp:legacy_json)
+// ============================================================================
+
+fn format_unit_field_json(unit: ViewHirUnit) -> String {
+    let buf = sb_new()
+    let mut i: i64 = 0
+    while i < unit.field_imports.len() {
+        if i > 0 { sb_byte(buf, 44) }
+        let Some(f) = unit.field_imports.get(i) else { break }
+        sb_str(buf, "{\"owner_type_id\":" + fmt_u64(f.owner_type_id) +
+                    ",\"field_id\":" + fmt_u64(f.field_id as u64) +
+                    ",\"codec_id\":" + fmt_u64(f.codec_id as u64) +
+                    ",\"align\":" + fmt_u64(f.align as u64) +
+                    ",\"offset\":" + fmt_u64(f.offset as u64) +
+                    ",\"width\":" + fmt_u64(f.width as u64) + "}")
+        i = i + 1
+    }
+    return sb_finish(buf)
+}
+
+fn find_substr_from(hay: String, needle: String, start: i64) -> i64 {
+    let ch = open_str(hay)
+    let cn = open_str(needle)
+    if cn.len == 0 { return start }
+    if start < 0 || start + cn.len > ch.len { return -1 }
+    let b0 = str_byte(cn, 0)
+    let limit = ch.len - cn.len
+    let mut i = start
+    while i <= limit {
+        if str_byte(ch, i) == b0 {
+            let mut ok = true
+            let mut j: i64 = 1
+            while j < cn.len {
+                if str_byte(ch, i + j) != str_byte(cn, j) {
+                    ok = false
+                    break
+                }
+                j = j + 1
+            }
+            if ok { return i }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn format_legacy_view_hir_line(unit: ViewHirUnit, catalog: StateCatalogResult) -> String {
+    let base_json = match serialize_view_hir_json(unit) {
+        Ok(s) => s,
+        Err(_) => { return "" },
+    }
+    let marker_a = ",\"child_imports\":["
+    let marker_b = "],\"style_constants\":"
+    let pos_a = find_substr_from(base_json, marker_a, 0)
+    if pos_a < 0 { return base_json }
+    let begin = pos_a + open_str(marker_a).len
+    let end = find_substr_from(base_json, marker_b, begin)
+    if end < 0 { return base_json }
+
+    let ch_buf = sb_new()
+    let mut i: i64 = 0
+    while i < unit.child_imports.len() {
+        if i > 0 { sb_byte(ch_buf, 44) }
+        let Some(ch) = unit.child_imports.get(i) else { break }
+        sb_str(ch_buf, "{\"name\":" + quote_ui_json(ch.name) +
+                       ",\"child_view_id\":" + fmt_u64(ch.child_view_id) +
+                       ",\"bmeta_contract_hash\":" + fmt_u64(ch.bmeta_contract_hash) + "}")
+        i = i + 1
+    }
+    let ch_str = sb_finish(ch_buf)
+    let replaced = byte_slice_raw(base_json, 0, begin) + ch_str + byte_slice_raw(base_json, end, open_str(base_json).len)
+
+    // Replace \u0009 / \u000a / \u000d inside "text":"..." starting from `begin`
+    let rcur = open_str(replaced)
+    let out = sb_new()
+    sb_str(out, byte_slice_raw(replaced, 0, begin))
+    let text_key = "\"text\":\""
+    let tk_len = open_str(text_key).len
+    let mut pos = begin
+    while pos < rcur.len {
+        let next_tk = find_substr_from(replaced, text_key, pos)
+        if next_tk < 0 {
+            sb_str(out, byte_slice_raw(replaced, pos, rcur.len))
+            break
+        }
+        let val_start = next_tk + tk_len
+        sb_str(out, byte_slice_raw(replaced, pos, val_start))
+        pos = val_start
+        while pos < rcur.len && str_byte(rcur, pos) != 34 {
+            if str_byte(rcur, pos) != 92 {
+                sb_byte(out, str_byte(rcur, pos) as u8)
+                pos = pos + 1
+                continue
+            }
+            if pos + 6 <= rcur.len {
+                let esc6 = byte_slice_raw(replaced, pos, pos + 6)
+                if esc6 == "\\u0009" {
+                    sb_str(out, "\\t")
+                    pos = pos + 6
+                    continue
+                }
+                if esc6 == "\\u000a" {
+                    sb_str(out, "\\n")
+                    pos = pos + 6
+                    continue
+                }
+                if esc6 == "\\u000d" {
+                    sb_str(out, "\\r")
+                    pos = pos + 6
+                    continue
+                }
+            }
+            sb_byte(out, str_byte(rcur, pos) as u8)
+            if pos + 1 < rcur.len {
+                sb_byte(out, str_byte(rcur, pos + 1) as u8)
+                pos = pos + 2
+            } else {
+                pos = pos + 1
+            }
+        }
+        if pos < rcur.len {
+            sb_byte(out, 34)
+            pos = pos + 1
+        }
+    }
+    let finalized = sb_finish(out)
+    if catalog.schemas_json != "" {
+        let flen = open_str(finalized).len
+        return byte_slice_raw(finalized, 0, flen - 1) + ",\"ui_state_schemas\":" + catalog.schemas_json + "}"
+    }
+    return finalized
+}
+
+fn make_invalid_lower_result(message: String) -> LowerResult {
+    let diags = Vec[UiDiagnostic].with_capacity(1)
+    diags.push(UiDiagnostic {
+        code: "E_UI_VIEW_HIR",
+        message: message,
+        file: "",
+        line: 0,
+        col: 0,
+        end_line: 0,
+        end_col: 0,
+        severity: "error",
+    })
+    return LowerResult {
+        views: Vec[ViewHirUnit].new(),
+        initial_values: HashMap[u64, InitialViewValues].new(),
+        view_hir_jsonl: "",
+        state_catalog: StateCatalogResult.empty(),
+        diagnostics: diags,
+    }
+}
+
+pub fn lower_analysis_json_str(
+    analysis_json: String,
+    entry_path: String,
+    kova_bin: String,
+    repo_root: String,
+    allow_legacy_bare: bool,
+) -> LowerResult {
+    let doc = match parse_json_doc(analysis_json) {
+        Ok(d) => d,
+        Err(e) => { return make_invalid_lower_result("invalid analysis JSON: " + e) },
+    }
+    let schema = doc.text(doc.at(doc.root, "schema"))
+    if schema != "kova.analysis.v1" && schema != "keel.analysis.v1" {
+        return make_invalid_lower_result("expected kova.analysis.v1")
+    }
+    let ptr_w = doc.u32_opt(doc.at(doc.root, "pointer_bytes")) ?? 0
+    if ptr_w != 4 && ptr_w != 8 {
+        return make_invalid_lower_result("invalid analysis pointer width")
+    }
+
+    let state_cat = build_state_catalog(doc)
+    let diagnostics = check_ui_policy_with_mode(doc, allow_legacy_bare)
+    diagnostics.extend(state_cat.diagnostics)
+    if !diagnostics.is_empty() {
+        return LowerResult {
+            views: Vec[ViewHirUnit].new(),
+            initial_values: HashMap[u64, InitialViewValues].new(),
+            view_hir_jsonl: "",
+            state_catalog: state_cat,
+            diagnostics: diagnostics,
+        }
+    }
+
+    let ai = build_analysis_index(doc, entry_path, kova_bin, repo_root, allow_legacy_bare)
+    let views = Vec[ViewHirUnit].new()
+    let init_map = HashMap[u64, InitialViewValues].new()
+
+    let fns = doc.at(doc.root, "functions")
+    let mut i: i64 = 0
+    while i < doc.arr_len(fns) {
+        let fn_id = doc.arr_at(fns, i)
+        if ai_is_view(ai, fn_id) && !doc.flag(doc.at(fn_id, "is_generic")) &&
+           doc.arr_len(doc.at(fn_id, "kir_body")) > 0 {
+            let (mut unit, init_vals) = lower_single_view_fn(ai, fn_id, diagnostics)
+            if !init_vals.fields.is_empty() {
+                let _ = init_map.insert(unit.view_id, init_vals)
+            }
+            unit.state_layout_fingerprint = if state_cat.schemas_json == "" {
+                ui_fnv1a_64(fmt_u64(ai.abi as u64) + ":" + format_unit_field_json(unit))
+            } else {
+                state_cat.state_layout_fingerprint
+            }
+            views.push(unit)
+        }
+        i = i + 1
+    }
+
+    if !diagnostics.is_empty() {
+        return LowerResult {
+            views: Vec[ViewHirUnit].new(),
+            initial_values: HashMap[u64, InitialViewValues].new(),
+            view_hir_jsonl: "",
+            state_catalog: state_cat,
+            diagnostics: diagnostics,
+        }
+    }
+
+    let mut jsonl = ""
+    if views.is_empty() {
+        jsonl = state_cat.catalog_jsonl
+    } else {
+        let jbuf = sb_new()
+        i = 0
+        while i < views.len() {
+            let Some(u) = views.get(i) else { break }
+            sb_str(jbuf, format_legacy_view_hir_line(u, state_cat) + "\n")
+            i = i + 1
+        }
+        jsonl = sb_finish(jbuf)
+    }
+
+    return LowerResult {
+        views: views,
+        initial_values: init_map,
+        view_hir_jsonl: jsonl,
+        state_catalog: state_cat,
+        diagnostics: diagnostics,
+    }
+}
+
+// ============================================================================
+// Public Contract 1: run_ui_check
+// ============================================================================
+
+fn resolve_kova_bin(kova_bin: String) -> String {
+    if kova_bin != "" { return kova_bin }
+    return "kova"
+}
+
+fn make_temp_analysis_path() -> String {
+    let pid = unsafe { kova_pal_proc_pid() }
+    let ns = unsafe { kova_pal_monotonic_ns() }
+    let base = "/tmp"
+    return base + "/kova_ui_analysis_" + fmt_i64(pid) + "_" + fmt_i64(ns) + ".json"
+}
+
+pub fn run_ui_check(opts: UiCheckOptions) -> UiCheckOutcome {
+    return run_ui_check_with_target(opts, "")
+}
+
+pub fn run_ui_check_with_target(opts: UiCheckOptions, target_triple: String) -> UiCheckOutcome {
+    let bin = resolve_kova_bin(opts.kova_bin)
+    let tmp_analysis = make_temp_analysis_path()
+    let argv = Vec[String].new()
+    argv.push(bin)
+    argv.push("check")
+    argv.push(opts.source_path)
+    argv.push("--emit-analysis=" + tmp_analysis)
+    if target_triple != "" {
+        argv.push("--target=" + target_triple)
+    }
+    if opts.format_json {
+        argv.push("--format=json")
+    }
+    let exec_res = proc_exec(argv, "", "")
+    if exec_res.code != 0 {
+        let _ = fs_remove_all(tmp_analysis)
+        let out_s = if opts.format_json { exec_res.stdout } else { "" }
+        let err_s = if opts.format_json { exec_res.stderr } else { exec_res.stdout + exec_res.stderr }
+        return UiCheckOutcome {
+            exit_code: exec_res.code,
+            stdout: out_s,
+            stderr: err_s,
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+
+    let analysis_opt = fs_read_text(tmp_analysis)
+    let _ = fs_remove_all(tmp_analysis)
+    let Some(analysis_json) = analysis_opt else {
+        let diags = Vec[UiDiagnostic].with_capacity(1)
+        diags.push(UiDiagnostic {
+            code: "E_UI_VIEW_HIR",
+            message: "could not read emitted analysis JSON",
+            file: opts.source_path,
+            line: 0,
+            col: 0,
+            end_line: 0,
+            end_col: 0,
+            severity: "error",
+        })
+        return UiCheckOutcome {
+            exit_code: 1,
+            stdout: if opts.format_json { format_ui_diagnostics_json(diags) } else { "" },
+            stderr: if opts.format_json { "" } else { format_ui_diagnostics_human(diags) },
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+
+    match parse_json_doc(analysis_json) {
+        Ok(doc) => {
+            let shader_diags = check_ui_shaders_doc(doc, opts.source_path)
+            if !shader_diags.is_empty() {
+                return UiCheckOutcome {
+                    exit_code: 1,
+                    stdout: if opts.format_json { format_ui_diagnostics_json(shader_diags) } else { "" },
+                    stderr: if opts.format_json { "" } else { format_ui_diagnostics_human(shader_diags) },
+                    view_hir_jsonl: "",
+                    state_schemas_jsonl: "",
+                }
+            }
+        },
+        Err(_) => {},
+    }
+
+    let lowered = lower_analysis_json_str(analysis_json, opts.source_path, bin, "", false)
+    if !lowered.ok() {
+        return UiCheckOutcome {
+            exit_code: 1,
+            stdout: if opts.format_json { format_ui_diagnostics_json(lowered.diagnostics) } else { "" },
+            stderr: if opts.format_json { "" } else { format_ui_diagnostics_human(lowered.diagnostics) },
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+
+    if opts.emit_view_hir != "" {
+        if !fs_write_text(opts.emit_view_hir, lowered.view_hir_jsonl, false) {
+            return UiCheckOutcome {
+                exit_code: 1,
+                stdout: "",
+                stderr: "kova-ui: cannot write " + opts.emit_view_hir + "\n",
+                view_hir_jsonl: "",
+                state_schemas_jsonl: "",
+            }
+        }
+    }
+    if opts.emit_state_schemas != "" {
+        if !fs_write_text(opts.emit_state_schemas, lowered.state_catalog.catalog_jsonl, false) {
+            return UiCheckOutcome {
+                exit_code: 1,
+                stdout: "",
+                stderr: "kova-ui: cannot write " + opts.emit_state_schemas + "\n",
+                view_hir_jsonl: "",
+                state_schemas_jsonl: "",
+            }
+        }
+    }
+
+    return UiCheckOutcome {
+        exit_code: 0,
+        stdout: "",
+        stderr: "",
+        view_hir_jsonl: lowered.view_hir_jsonl,
+        state_schemas_jsonl: lowered.state_catalog.catalog_jsonl,
+    }
+}
+
+// ============================================================================
+// Public Contract 2: round_trip_view_hir_jsonl_file
+// ============================================================================
+
+fn infer_unit_host_registry(unit: ViewHirUnit) -> (ViewHostRegistry, bool) {
+    let mut reg = ViewHostRegistry.for_unit(unit)
+    let sig_codecs = HashMap[u32, u16].new()
+
+    let mut ti: i64 = 0
+    while ti < unit.templates.len() {
+        let Some(vt) = unit.templates.get(ti) else { break }
+        let mut ni: i64 = 0
+        while ni < vt.nodes.len() {
+            let Some(nd) = vt.nodes.get(ni) else { break }
+            let mut ri: i64 = 0
+            while ri < nd.rx_bindings.len() {
+                let Some(rx) = nd.rx_bindings.get(ri) else { break }
+                if rx.expression.len() == 1 {
+                    let inst = rx.expression.get(0) ?? ExprInstruction { op: 0, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: 0 }
+                    if inst.op == EXPR_READ_SIGNAL {
+                        match property_schema(rx.property_id) {
+                            Some(ps) => { let _ = sig_codecs.insert(inst.import_idx, ps.codec_id) },
+                            None => {},
+                        }
+                    }
+                }
+                ri = ri + 1
+            }
+            let mut ci: i64 = 0
+            while ci < nd.children.len() {
+                let Some(cb) = nd.children.get(ci) else { break }
+                if (cb.kind == CHILD_WHEN || cb.kind == CHILD_EACH) && cb.expression.len() == 1 {
+                    let inst = cb.expression.get(0) ?? ExprInstruction { op: 0, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: 0 }
+                    if inst.op == EXPR_READ_SIGNAL {
+                        let c = if cb.kind == CHILD_WHEN { CODEC_BOOL } else { CODEC_U32 }
+                        let _ = sig_codecs.insert(inst.import_idx, c)
+                    }
+                }
+                ci = ci + 1
+            }
+            ni = ni + 1
+        }
+        ti = ti + 1
+    }
+
+    let mut all_known = true
+    let mut fi: i64 = 0
+    while fi < unit.field_imports.len() {
+        let Some(f) = unit.field_imports.get(fi) else { break }
+        if f.codec_id == CODEC_SIGNAL_HANDLE8 {
+            match sig_codecs.get(fi as u32) {
+                Some(sc) => {
+                    reg.signal_value_codecs.push(SignalCodecEntry {
+                        owner_type_id: f.owner_type_id,
+                        field_id: f.field_id,
+                        codec_id: sc,
+                    })
+                },
+                None => { all_known = false },
+            }
+        }
+        fi = fi + 1
+    }
+    let mut cbi: i64 = 0
+    while cbi < unit.callback_imports.len() {
+        let Some(cb) = unit.callback_imports.get(cbi) else { break }
+        if cb.role != ROLE_EVENT_VOID && cb.role != 3 {
+            all_known = false
+        }
+        cbi = cbi + 1
+    }
+    return (reg, all_known)
+}
+
+fn line_is_blank(s: String, start: i64, end: i64) -> bool {
+    let c = open_str(s)
+    let mut i = start
+    while i < end {
+        let ch = str_byte(c, i)
+        if ch != 32 && ch != 9 && ch != 13 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn round_trip_view_hir_jsonl_file(jsonl_path: String) -> bool {
+    let Some(contents) = fs_read_text(jsonl_path) else { return false }
+    match validate_json_bytes(contents) {
+        Ok(_) => {},
+        Err(_) => { return false },
+    }
+    let c = open_str(contents)
+    let mut pos: i64 = 0
+    let mut record_count: i64 = 0
+    while pos < c.len {
+        let start = pos
+        let mut nl = pos
+        while nl < c.len && str_byte(c, nl) != 10 { nl = nl + 1 }
+        pos = if nl < c.len { nl + 1 } else { c.len }
+        if line_is_blank(contents, start, nl) { continue }
+        let line = byte_slice_raw(contents, start, nl)
+        let doc = match parse_json_doc(line) {
+            Ok(d) => d,
+            Err(_) => { return false },
+        }
+        if doc.text(doc.at(doc.root, "schema")) == UI_STATE_SCHEMAS_SCHEMA {
+            record_count = record_count + 1
+            continue
+        }
+        let unit = match parse_view_hir_json(line) {
+            Ok(u) => u,
+            Err(_) => { return false },
+        }
+        let re_serialized = match serialize_view_hir_json(unit) {
+            Ok(s) => s,
+            Err(_) => { return false },
+        }
+        let reparsed = match parse_view_hir_json(re_serialized) {
+            Ok(u2) => u2,
+            Err(_) => { return false },
+        }
+        if !view_hir_units_equal(reparsed, unit) {
+            return false
+        }
+        let (reg, can_full_verify) = infer_unit_host_registry(unit)
+        if unit.agent_descriptors.is_empty() {
+            let wire = match encode_kview_module_default(unit) {
+                Ok(bs) => bs,
+                Err(_) => { return false },
+            }
+            match read_kview_module_view(wire) {
+                Ok(_) => {},
+                Err(_) => { return false },
+            }
+            if can_full_verify {
+                let ver = verify_kview_module(wire, reg, false)
+                if !ver.ok() { return false }
+            }
+        } else {
+            let art = match encode_kview_agent_artifact(unit, KviewEncodeOptions.default_opts()) {
+                Ok(a) => a,
+                Err(_) => { return false },
+            }
+            match read_kview_module_view(art.view) {
+                Ok(_) => {},
+                Err(_) => { return false },
+            }
+            if can_full_verify {
+                let ver = verify_kview_module_with_sidecar(art.view, reg, false, art.sidecar)
+                if !ver.ok() { return false }
+            }
+        }
+        record_count = record_count + 1
+    }
+    return record_count > 0
+}
+
+// ============================================================================
+// Public Contract 3: build_web_bundle
+// ============================================================================
+
+fn write_vec_bytes_to_file(path: String, data: Vec[u8]) -> bool {
+    let n = data.len()
+    let alloc_sz = if n > 0 { n as usize } else { 1 }
+    let buf = unsafe { kova_pal_calloc(alloc_sz, 1) }
+    if buf == 0 { return false }
+    let mut i: i64 = 0
+    while i < n {
+        let b = data.get(i) ?? 0
+        unsafe { ptr_store[u8]((buf.wrapping_add(i as usize)) as i64, 0, b) }
+        i = i + 1
+    }
+    let ok = fs_write_bytes_ptr(path, buf, n as usize, false)
+    unsafe { kova_pal_free(buf) }
+    return ok
+}
+
+fn find_web_runtime_file(repo_root: String, source_path: String, filename: String) -> String {
+    let rel = "web/runtime/" + filename
+    if repo_root != "" {
+        let p = path_join(repo_root, rel)
+        if fs_is_file(p) { return p }
+    }
+    if fs_is_file(rel) { return rel }
+    let roots = collect_candidate_ui_roots(source_path, "", repo_root)
+    let mut i: i64 = 0
+    while i < roots.len() {
+        let r = roots.get(i) ?? ""
+        let p = path_join(r, rel)
+        if fs_is_file(p) { return p }
+        i = i + 1
+    }
+    return ""
+}
+
+fn build_initial_ssr_setup(
+    unit: ViewHirUnit,
+    init_opt: Option[InitialViewValues],
+) -> (SsrCompileOptions, SsrDataSource) {
+    let mut opts = SsrCompileOptions.default_opts()
+    opts.events = ssr_builtin_events(unit, Vec[SsrEventBinding].new())
+    let mut ds = SsrDataSource.empty()
+
+    match init_opt {
+        Some(init_vals) => {
+            let mut reg = ViewHostRegistry.for_unit(unit)
+            let mut i: i64 = 0
+            while i < unit.field_imports.len() && i < init_vals.fields.len() {
+                let Some(f) = unit.field_imports.get(i) else { break }
+                let Some(val) = init_vals.fields.get(i) else { break }
+                let k = ssr_field_key(f.owner_type_id, f.field_id)
+                if f.codec_id == CODEC_SIGNAL_HANDLE8 {
+                    let handle = (i + 1) as u64
+                    let _ = ds.field_values.insert(k, SsrValue { codec: CODEC_SIGNAL_HANDLE8, bits: handle, text: "" })
+                } else {
+                    let _ = ds.field_values.insert(k, SsrValue { codec: f.codec_id, bits: val.bits, text: val.text })
+                }
+                i = i + 1
+            }
+            let mut si: i64 = 0
+            while si < init_vals.signals.len() {
+                let Some(se) = init_vals.signals.get(si) else { break }
+                let fidx = se.field_index as i64
+                if fidx >= 0 && fidx < unit.field_imports.len() {
+                    let Some(f) = unit.field_imports.get(fidx) else { break }
+                    reg.signal_value_codecs.push(SignalCodecEntry {
+                        owner_type_id: f.owner_type_id,
+                        field_id: f.field_id,
+                        codec_id: se.value.codec_id,
+                    })
+                    let handle = (fidx + 1) as u64
+                    let _ = ds.signal_values.insert(handle, SsrValue {
+                        codec: se.value.codec_id,
+                        bits: se.value.bits,
+                        text: se.value.text,
+                    })
+                }
+                si = si + 1
+            }
+            opts.host_registry = Some(reg)
+        },
+        None => {},
+    }
+    return (opts, ds)
+}
+
+struct WebViewBundleEntry {
+    unit: ViewHirUnit,
+    ssr: SsrCompiledView,
+    data: SsrDataSource,
+    html: String,
+    rendered: bool,
+}
+
+fn render_web_view_dfs(
+    entries: Vec[WebViewBundleEntry],
+    idx_by_id: HashMap[u64, i64],
+    view_id: u64,
+    active: HashMap[u64, bool],
+) -> Result[bool, String] {
+    let Some(eidx) = idx_by_id.get(view_id) else {
+        return Err("missing child view in web bundle")
+    }
+    let Some(mut entry) = entries.get(eidx) else {
+        return Err("missing view entry")
+    }
+    if entry.rendered { return Ok(true) }
+    if active.contains(view_id) {
+        return Err("cyclic child views in web bundle")
+    }
+    let _ = active.insert(view_id, true)
+    let mut ci: i64 = 0
+    while ci < entry.unit.child_imports.len() {
+        let Some(ch) = entry.unit.child_imports.get(ci) else { break }
+        let _ = try render_web_view_dfs(entries, idx_by_id, ch.child_view_id, active)
+        let Some(cidx) = idx_by_id.get(ch.child_view_id) else {
+            return Err("missing child view in web bundle")
+        }
+        let Some(centry) = entries.get(cidx) else {
+            return Err("missing child view entry")
+        }
+        let _ = entry.data.child_html.insert(ch.child_view_id, centry.html)
+        ci = ci + 1
+    }
+    let _ = active.remove(view_id)
+
+    let out = render_ssr(entry.ssr, entry.data)
+    if out.status != SSR_RENDER_OK {
+        return Err("cannot render SSR for " + entry.unit.fn_name)
+    }
+    entry.html = out.html
+    entry.rendered = true
+    let _ = entries.set(eidx, entry)
+    return Ok(true)
+}
+
+pub fn build_web_bundle(
+    source_path: String,
+    out_dir: String,
+    kova_bin: String,
+    repo_root: String,
+) -> UiCheckOutcome {
+    let bin = resolve_kova_bin(kova_bin)
+    let target_dir = if out_dir != "" { out_dir } else { "kova-out/web" }
+    let tmp_analysis = make_temp_analysis_path()
+
+    let argv = Vec[String].new()
+    argv.push(bin)
+    argv.push("check")
+    argv.push(source_path)
+    argv.push("--emit-analysis=" + tmp_analysis)
+    argv.push("--target=wasm32-unknown-unknown")
+    let exec_res = proc_exec(argv, "", "")
+    if exec_res.code != 0 {
+        let _ = fs_remove_all(tmp_analysis)
+        return UiCheckOutcome {
+            exit_code: exec_res.code,
+            stdout: "",
+            stderr: exec_res.stdout + exec_res.stderr,
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+
+    let analysis_opt = fs_read_text(tmp_analysis)
+    let _ = fs_remove_all(tmp_analysis)
+    let Some(analysis_json) = analysis_opt else {
+        return UiCheckOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "error[E_UI_VIEW_HIR]: could not read emitted analysis JSON\n",
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+
+    match parse_json_doc(analysis_json) {
+        Ok(doc) => {
+            let shader_diags = check_ui_shaders_doc(doc, source_path)
+            if !shader_diags.is_empty() {
+                return UiCheckOutcome {
+                    exit_code: 1,
+                    stdout: "",
+                    stderr: format_ui_diagnostics_human(shader_diags),
+                    view_hir_jsonl: "",
+                    state_schemas_jsonl: "",
+                }
+            }
+        },
+        Err(_) => {},
+    }
+
+    let lowered = lower_analysis_json_str(analysis_json, source_path, bin, repo_root, false)
+    if !lowered.ok() {
+        return UiCheckOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: format_ui_diagnostics_human(lowered.diagnostics),
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+    if lowered.views.is_empty() {
+        return UiCheckOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "kova-ui: no views to build\n",
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+
+    // Sort views by view_id ascending matching std::map<uint64_t, WebView> in ui_build.cpp
+    let ordered_views = lowered.views.clone()
+    ordered_views.sort_by(|a: ViewHirUnit, b: ViewHirUnit| -> bool {
+        return a.view_id < b.view_id
+    })
+
+    let entries = Vec[WebViewBundleEntry].with_capacity(ordered_views.len())
+    let idx_by_id = HashMap[u64, i64].new()
+    let child_ids = HashMap[u64, bool].new()
+    let mut has_shader = false
+
+    let mut i: i64 = 0
+    while i < ordered_views.len() {
+        let Some(unit) = ordered_views.get(i) else { break }
+        let (ssr_opts, ds) = build_initial_ssr_setup(unit, lowered.initial_values.get(unit.view_id))
+        let compiled_ssr = match compile_view_hir_to_ssr_with_options(unit, ssr_opts) {
+            Ok(c) => c,
+            Err(e) => {
+                return UiCheckOutcome {
+                    exit_code: 1,
+                    stdout: "",
+                    stderr: "kova-ui: " + e + "\n",
+                    view_hir_jsonl: "",
+                    state_schemas_jsonl: "",
+                }
+            },
+        }
+        let _ = idx_by_id.insert(unit.view_id, entries.len())
+        entries.push(WebViewBundleEntry {
+            unit: unit,
+            ssr: compiled_ssr,
+            data: ds,
+            html: "",
+            rendered: false,
+        })
+        let mut ci: i64 = 0
+        while ci < unit.child_imports.len() {
+            let Some(ch) = unit.child_imports.get(ci) else { break }
+            let _ = child_ids.insert(ch.child_view_id, true)
+            ci = ci + 1
+        }
+        let mut ti: i64 = 0
+        while ti < unit.templates.len() {
+            let Some(vt) = unit.templates.get(ti) else { break }
+            let mut ni: i64 = 0
+            while ni < vt.nodes.len() {
+                let Some(nd) = vt.nodes.get(ni) else { break }
+                let mut pi: i64 = 0
+                while pi < nd.props.len() {
+                    let Some(pr) = nd.props.get(pi) else { break }
+                    if pr.property_id == PROP_SHADER_SOURCE {
+                        has_shader = true
+                    }
+                    pi = pi + 1
+                }
+                ni = ni + 1
+            }
+            ti = ti + 1
+        }
+        i = i + 1
+    }
+
+    let html_buf = sb_new()
+    let css_buf = sb_new()
+    let active = HashMap[u64, bool].new()
+    let artifacts = Vec[KviewAgentArtifact].with_capacity(entries.len())
+    let artifact_ids = Vec[String].with_capacity(entries.len())
+
+    i = 0
+    while i < entries.len() {
+        let Some(e0) = entries.get(i) else { break }
+        match render_web_view_dfs(entries, idx_by_id, e0.unit.view_id, active) {
+            Ok(_) => {},
+            Err(err_msg) => {
+                return UiCheckOutcome {
+                    exit_code: 1,
+                    stdout: "",
+                    stderr: "kova-ui: " + err_msg + "\n",
+                    view_hir_jsonl: "",
+                    state_schemas_jsonl: "",
+                }
+            },
+        }
+        let Some(entry) = entries.get(i) else { break }
+        if !child_ids.contains(entry.unit.view_id) {
+            sb_str(html_buf, entry.html)
+        }
+        sb_str(css_buf, entry.ssr.css())
+
+        let frags = Vec[String].with_capacity(1)
+        frags.push(entry.html)
+        let css_list = Vec[String].with_capacity(1)
+        css_list.push(entry.ssr.css())
+        let mut enc_opts = KviewEncodeOptions.default_opts()
+        enc_opts.html = Some(KviewHtml { fragments: frags, atomic_css: css_list })
+
+        if entry.unit.agent_descriptors.is_empty() {
+            match encode_kview_module(entry.unit, enc_opts) {
+                Ok(kbytes) => {
+                    artifacts.push(KviewAgentArtifact { view: kbytes, sidecar: "" })
+                    artifact_ids.push(fmt_u64(entry.unit.view_id))
+                },
+                Err(e) => {
+                    return UiCheckOutcome {
+                        exit_code: 1,
+                        stdout: "",
+                        stderr: "kova-ui: " + e + "\n",
+                        view_hir_jsonl: "",
+                        state_schemas_jsonl: "",
+                    }
+                },
+            }
+        } else {
+            match encode_kview_agent_artifact(entry.unit, enc_opts) {
+                Ok(art) => {
+                    artifacts.push(art)
+                    artifact_ids.push(fmt_u64(entry.unit.view_id))
+                },
+                Err(e) => {
+                    return UiCheckOutcome {
+                        exit_code: 1,
+                        stdout: "",
+                        stderr: "kova-ui: " + e + "\n",
+                        view_hir_jsonl: "",
+                        state_schemas_jsonl: "",
+                    }
+                },
+            }
+        }
+        i = i + 1
+    }
+
+    if !fs_mkdir_p(target_dir) {
+        return UiCheckOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "kova-ui: cannot create output directory " + target_dir + "\n",
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+
+    i = 0
+    while i < artifacts.len() {
+        let id_str = artifact_ids.get(i) ?? ""
+        let Some(art) = artifacts.get(i) else { break }
+        if !write_vec_bytes_to_file(path_join(target_dir, id_str + ".kview"), art.view) {
+            return UiCheckOutcome {
+                exit_code: 1,
+                stdout: "",
+                stderr: "kova-ui: cannot write " + id_str + ".kview\n",
+                view_hir_jsonl: "",
+                state_schemas_jsonl: "",
+            }
+        }
+        if art.sidecar != "" {
+            if !fs_write_text(path_join(target_dir, id_str + ".agent.v1.json"), art.sidecar, false) {
+                return UiCheckOutcome {
+                    exit_code: 1,
+                    stdout: "",
+                    stderr: "kova-ui: cannot write " + id_str + ".agent.v1.json\n",
+                    view_hir_jsonl: "",
+                    state_schemas_jsonl: "",
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    let final_html = sb_finish(html_buf)
+    let final_css = sb_finish(css_buf)
+    if !fs_write_text(path_join(target_dir, "app.css"), final_css, false) {
+        return UiCheckOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "kova-ui: cannot write app.css\n",
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+
+    let mut shader_script = ""
+    if has_shader {
+        let sh_src = find_web_runtime_file(repo_root, source_path, "kova-ui-shader.mjs")
+        if sh_src == "" || !fs_copy(sh_src, path_join(target_dir, "kova-ui-shader.mjs")) {
+            return UiCheckOutcome {
+                exit_code: 1,
+                stdout: "",
+                stderr: "kova-ui: cannot copy kova-ui-shader.mjs\n",
+                view_hir_jsonl: "",
+                state_schemas_jsonl: "",
+            }
+        }
+        shader_script = "<script type=\"module\" src=\"./kova-ui-shader.mjs\"></script>"
+    }
+
+    let page_html = "<!doctype html><html><head><meta charset=\"utf-8\">" +
+                    "<link rel=\"stylesheet\" href=\"app.css\">" + shader_script +
+                    "</head><body>" + final_html + "</body></html>\n"
+    if !fs_write_text(path_join(target_dir, "index.html"), page_html, false) {
+        return UiCheckOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "kova-ui: cannot write index.html\n",
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+
+    let res_src = find_web_runtime_file(repo_root, source_path, "kova-ui-resume.mjs")
+    if res_src == "" || !fs_copy(res_src, path_join(target_dir, "kova-ui-resume.mjs")) {
+        return UiCheckOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "kova-ui: cannot copy kova-ui-resume.mjs\n",
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+    let a11y_src = find_web_runtime_file(repo_root, source_path, "kova-ui-a11y.mjs")
+    if a11y_src == "" || !fs_copy(a11y_src, path_join(target_dir, "kova-ui-a11y.mjs")) {
+        return UiCheckOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "kova-ui: cannot copy kova-ui-a11y.mjs\n",
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+    let agent_src = find_web_runtime_file(repo_root, source_path, "kova-ui-agent.mjs")
+    if agent_src != "" {
+        let _ = fs_copy(agent_src, path_join(target_dir, "kova-ui-agent.mjs"))
+    }
+
+    return UiCheckOutcome {
+        exit_code: 0,
+        stdout: "",
+        stderr: "",
+        view_hir_jsonl: lowered.view_hir_jsonl,
+        state_schemas_jsonl: lowered.state_catalog.catalog_jsonl,
+    }
+}
+
+// ============================================================================
+// Public Contract 4: emit_resume_fixture_html (matches test_view_ssr_html.cpp)
+// ============================================================================
+
+fn resume_fixture_read_field(field: FieldImport, rows: Vec[SsrRowScope], row_top: i64) -> Option[SsrValue] {
+    if field.owner_type_id == 12 {
+        if field.field_id == 1 {
+            return Some(SsrValue { codec: CODEC_BOOL, bits: 1, text: "" })
+        }
+        if field.field_id == 2 {
+            return Some(SsrValue { codec: CODEC_U32, bits: 2, text: "" })
+        }
+        return None
+    }
+    if row_top < 0 { return None }
+    let Some(row) = rows.get(row_top) else { return None }
+    if row.has_parent || row.list.template_id != 501 || row.list.structural_slot_id != 74002 || row.index >= 2 {
+        return None
+    }
+    if row.has_key && field.field_id == 3 {
+        return None
+    }
+    if field.field_id == 3 {
+        let key_s = if row.index == 0 { "id:42--!>" } else { "id:99" }
+        return Some(SsrValue { codec: CODEC_GERMAN_STRING24, bits: 0, text: key_s })
+    }
+    if field.field_id == 4 {
+        let lbl_s = if row.index == 0 { "\"<>&':--!>" } else { "other" }
+        return Some(SsrValue { codec: CODEC_GERMAN_STRING24, bits: 0, text: lbl_s })
+    }
+    return None
+}
+
+fn resume_fixture_render_child(child: ChildViewImport, _rows: Vec[SsrRowScope], row_top: i64) -> Result[String, u8] {
+    if child.child_view_id != 700 || child.bmeta_contract_hash != 99 || row_top >= 0 {
+        return Err(SSR_RENDER_INVALID_DATA)
+    }
+    return Ok("<em>linked child</em>")
+}
+
+pub fn emit_resume_fixture_html() -> String {
+    let mut hir = new_view_hir_unit()
+    hir.field_imports.push(FieldImport { owner_type_id: 12, field_id: 1, codec_id: CODEC_BOOL, align: 1, offset: 0, width: 1 })
+    hir.field_imports.push(FieldImport { owner_type_id: 12, field_id: 2, codec_id: CODEC_U32, align: 4, offset: 4, width: 4 })
+    hir.field_imports.push(FieldImport { owner_type_id: 55, field_id: 3, codec_id: CODEC_GERMAN_STRING24, align: 8, offset: 0, width: 24 })
+    hir.field_imports.push(FieldImport { owner_type_id: 55, field_id: 4, codec_id: CODEC_GERMAN_STRING24, align: 8, offset: 24, width: 24 })
+
+    hir.callback_imports.push(CallbackImport {
+        callback_id: 4294967296,
+        signature_id: 450,
+        role: ROLE_EVENT_VOID,
+        package_callable: false,
+        name: "open",
+    })
+    hir.callback_imports.push(CallbackImport {
+        callback_id: 4294967297,
+        signature_id: 451,
+        role: ROLE_EVENT_VOID,
+        package_callable: false,
+        name: "change",
+    })
+    hir.child_imports.push(ChildViewImport {
+        child_view_id: 700,
+        bmeta_contract_hash: 99,
+        name: "package::child",
+    })
+
+    let read_f0 = Vec[ExprInstruction].with_capacity(1)
+    read_f0.push(ExprInstruction { op: EXPR_READ_FIELD, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: 0 })
+    let mut root = new_view_node(0, PRIM_VIEW)
+    root.structural_slot_id = 10
+    root.primitive = PRIM_VIEW
+    root.children.push(ChildBinding {
+        kind: CHILD_WHEN,
+        index: 501,
+        else_template: 502,
+        structural_slot_id: 74001,
+        expression: read_f0,
+    })
+    root.children.push(ChildBinding {
+        kind: CHILD_VIEW,
+        index: 0,
+        else_template: NO_INDEX,
+        structural_slot_id: 74003,
+        expression: Vec[ExprInstruction].new(),
+    })
+
+    let read_f1 = Vec[ExprInstruction].with_capacity(1)
+    read_f1.push(ExprInstruction { op: EXPR_READ_FIELD, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: 1 })
+    let mut shown = new_view_node(0, PRIM_VIEW)
+    shown.structural_slot_id = 11
+    shown.primitive = PRIM_SCROLL
+    shown.children.push(ChildBinding {
+        kind: CHILD_EACH,
+        index: 503,
+        else_template: NO_INDEX,
+        structural_slot_id: 74002,
+        expression: read_f1,
+    })
+
+    let mut hidden = new_view_node(0, PRIM_VIEW)
+    hidden.structural_slot_id = 12
+    hidden.primitive = PRIM_TEXT
+    hidden.props.push(make_prop_write(PROP_TEXT, Literal { codec_id: CODEC_GERMAN_STRING24, bits: 0, text: "hidden" }))
+
+    let read_f3_text = Vec[ExprInstruction].with_capacity(1)
+    read_f3_text.push(ExprInstruction { op: EXPR_READ_FIELD, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: 3 })
+    let mut row = new_view_node(0, PRIM_VIEW)
+    row.structural_slot_id = 84321
+    row.primitive = PRIM_TEXT
+    row.rx_bindings.push(ReactiveBinding {
+        property_id: PROP_TEXT,
+        dirty_tier: DIRTY_LAYOUT,
+        expression: read_f3_text,
+    })
+    row.event_bindings.push(EventBinding { event_id: 19, callback_idx: 0 })
+    row.event_bindings.push(EventBinding { event_id: 20, callback_idx: 1 })
+
+    let t500_nodes = Vec[ViewNode].with_capacity(1)
+    t500_nodes.push(root)
+    let t501_nodes = Vec[ViewNode].with_capacity(1)
+    t501_nodes.push(shown)
+    let t502_nodes = Vec[ViewNode].with_capacity(1)
+    t502_nodes.push(hidden)
+    let t503_nodes = Vec[ViewNode].with_capacity(1)
+    t503_nodes.push(row)
+
+    hir.templates.push(ViewTemplate { template_id: 500, nodes: t500_nodes })
+    hir.templates.push(ViewTemplate { template_id: 501, nodes: t501_nodes })
+    hir.templates.push(ViewTemplate { template_id: 502, nodes: t502_nodes })
+    hir.templates.push(ViewTemplate { template_id: 503, nodes: t503_nodes })
+
+    let mut opts = SsrCompileOptions.default_opts()
+    let read_f2 = Vec[ExprInstruction].with_capacity(1)
+    read_f2.push(ExprInstruction { op: EXPR_READ_FIELD, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: 2 })
+    opts.each_keys.push(SsrEachKeyBinding {
+        list: SsrSlot { template_id: 501, structural_slot_id: 74002 },
+        expression: read_f2,
+    })
+
+    let read_f3_cap = Vec[ExprInstruction].with_capacity(1)
+    read_f3_cap.push(ExprInstruction { op: EXPR_READ_FIELD, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: 3 })
+    opts.events.push(SsrEventBinding {
+        node: SsrSlot { template_id: 503, structural_slot_id: 84321 },
+        event_id: 19,
+        chunk: 31,
+        event_name: "click",
+        capture: read_f3_cap,
+    })
+
+    let static_cap = Vec[ExprInstruction].with_capacity(1)
+    static_cap.push(ExprInstruction {
+        op: EXPR_LITERAL,
+        value: Literal { codec_id: CODEC_GERMAN_STRING24, bits: 0, text: "static: café" },
+        import_idx: 0,
+    })
+    opts.events.push(SsrEventBinding {
+        node: SsrSlot { template_id: 503, structural_slot_id: 84321 },
+        event_id: 20,
+        chunk: 32,
+        event_name: "input",
+        capture: static_cap,
+    })
+    opts.enable_agent = true
+
+    let compiled = match compile_view_hir_to_ssr_with_options(hir, opts) {
+        Ok(c) => c,
+        Err(_) => { return "" },
+    }
+    let mut ds = SsrDataSource.empty()
+    ds.has_read_field_fn = true
+    ds.read_field_fn = resume_fixture_read_field
+    ds.has_render_child_fn = true
+    ds.render_child_fn = resume_fixture_render_child
+
+    let rendered = render_ssr(compiled, ds)
+    return if rendered.status == SSR_RENDER_OK { rendered.html } else { "" }
+}

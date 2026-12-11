@@ -1,0 +1,1249 @@
+//! Pure-Kova KVW1 binary module & agent sidecar verifier (KOV-1454).
+
+package x.view_backend.kview_verifier
+
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_u64}
+import x.view_backend.agent_schema.{
+    AgentSchemaNode, AgentSidecar, agent_value_is_public, bytes_equal,
+    compute_agent_policy_digest, compute_agent_schema_digests, empty_agent_schema_node,
+    read_agent_sidecar_bytes, slot_key_u64
+}
+import x.view_backend.kview_wire.{
+    FEAT_EXPR_BYTECODE, FEAT_SANDBOX_PKG, KVIEW_IMPORT_SIZE, KVIEW_PROGRAM_ENTRY_SIZE,
+    KVIEW_SOURCE_MAP_ENTRY_SIZE, KviewCursor, KviewModuleView, KviewProgram, KviewSection,
+    OP_ADD, OP_AND, OP_BIND_EVENT, OP_CLOSE_NODE, OP_CONCAT, OP_DISPATCH_THUNK, OP_DIVIDE,
+    OP_EACH, OP_EQUAL, OP_INVOKE_CHILD, OP_LESS, OP_MULTIPLY, OP_NOT, OP_OPEN_NODE, OP_OR,
+    OP_PUSH_LITERAL, OP_READ_FIELD, OP_READ_SIGNAL, OP_SET_LITERAL_PROPERTY,
+    OP_SET_PLATFORM_PROPERTY, OP_SUBTRACT, OP_TO_STRING, OP_WHEN, OP_WRITE_PROPERTY,
+    TAG_AGNT, TAG_CHLD, TAG_CIMP, TAG_CTAP, TAG_FIMP, TAG_HTML, TAG_PROG, TAG_SMAP,
+    TAG_STRP, TAG_STYL, canvas_tape_reader_next, cursor_read_string_slice, cursor_read_u16,
+    cursor_read_u32, cursor_read_u64, cursor_read_u8, is_canvas_tape_target_attrs,
+    new_canvas_tape_reader, read_kview_agent, read_kview_agent_action, read_kview_agents,
+    read_kview_callback, read_kview_child, read_kview_field, read_kview_module_view,
+    read_kview_program, slice_to_string_lossless, valid_utf8_slice
+}
+import x.view_backend.view_hir.{
+    BOUNDARY_RELAYOUT_RIGID, BOUNDARY_REPAINT_LAYER, CODEC_BOOL, CODEC_F32, CODEC_F64,
+    CODEC_GERMAN_STRING24, CODEC_I32, CODEC_I64, CODEC_SIGNAL_HANDLE8, CODEC_U32, CODEC_U64,
+    CallbackImport, ChildViewImport, DIRTY_TREE, FieldImport, MAX_VIEW_DEPTH, NO_INDEX,
+    PLATFORM_LINUX_GTK4, PLATFORM_MACOS, PLATFORM_SIM, PLATFORM_WEB, PLATFORM_WINDOWS,
+    POLICY_HIDDEN, PRIM_OVERLAY, PRIM_TEXT, PROPERTY_COUNT, ROLE_AGENT_ACTION_ENTRY,
+    ROLE_EVENT_VOID, ROLE_PACKAGE_HOST_FN, ViewHirUnit, codec_width, field_imports_equal,
+    property_schema
+}
+
+const BOUNDARY_MASK: u8 = BOUNDARY_RELAYOUT_RIGID | BOUNDARY_REPAINT_LAYER
+const PLATFORM_MASK_ALL: u8 =
+    PLATFORM_MACOS | PLATFORM_WINDOWS | PLATFORM_LINUX_GTK4 | PLATFORM_WEB | PLATFORM_SIM
+
+pub struct CallbackContract {
+    pub cb_import: CallbackImport,
+    pub parameters: Vec[u16],
+    pub has_result: bool,
+    pub result_codec: u16,
+}
+
+pub struct SignalCodecEntry {
+    pub owner_type_id: u64,
+    pub field_id: u32,
+    pub codec_id: u16,
+}
+
+pub struct ViewHostRegistry {
+    pub target_abi_id: u32,
+    pub state_layout_fingerprint: u64,
+    pub field_imports: Vec[FieldImport],
+    pub callback_imports: Vec[CallbackContract],
+    pub child_imports: Vec[ChildViewImport],
+    pub signal_value_codecs: Vec[SignalCodecEntry],
+}
+
+impl ViewHostRegistry {
+    pub fn for_unit(unit: ViewHirUnit) -> ViewHostRegistry {
+        let cbs = Vec[CallbackContract].with_capacity(unit.callback_imports.len())
+        let mut i: i64 = 0
+        while i < unit.callback_imports.len() {
+            let Some(imp) = unit.callback_imports.get(i) else { break }
+            cbs.push(CallbackContract {
+                cb_import: imp,
+                parameters: Vec[u16].new(),
+                has_result: false,
+                result_codec: 0,
+            })
+            i = i + 1
+        }
+        return ViewHostRegistry {
+            target_abi_id: unit.target_abi_id,
+            state_layout_fingerprint: unit.state_layout_fingerprint,
+            field_imports: unit.field_imports.clone(),
+            callback_imports: cbs,
+            child_imports: unit.child_imports.clone(),
+            signal_value_codecs: Vec[SignalCodecEntry].new(),
+        }
+    }
+}
+
+pub struct KviewVerificationResult {
+    pub module: Option[KviewModuleView],
+    pub diagnostic: String,
+    pub verified_agents: Option[AgentSidecar],
+}
+
+impl KviewVerificationResult {
+    pub fn ok(self) -> bool {
+        return match self.module {
+            Some(_) => true,
+            None => false,
+        }
+    }
+}
+
+fn check_record_size(section: KviewSection, width: u32) -> Result[bool, String] {
+    if (section.count as u64) * (width as u64) != (section.length as u64) {
+        return Err("invalid KVW1 record count or length")
+    }
+    return Ok(true)
+}
+
+fn require_cursor_end(cur: KviewCursor) -> Result[bool, String] {
+    if cur.remaining() != 0 {
+        return Err("trailing bytes in KVW1 section")
+    }
+    return Ok(true)
+}
+
+fn kv_value_codec(codec: u16) -> bool {
+    return codec_width(codec) != 0 && codec != CODEC_SIGNAL_HANDLE8
+}
+
+fn kv_numeric_codec(codec: u16) -> bool {
+    return codec == CODEC_I32 || codec == CODEC_I64 || codec == CODEC_U32 ||
+           codec == CODEC_U64 || codec == CODEC_F32 || codec == CODEC_F64
+}
+
+fn has_single_bit_u16(v: u16) -> bool {
+    return v != 0 && (v & (v - 1)) == 0
+}
+
+fn verify_strings_sec(section: KviewSection, collect_pool: bool) -> Result[Vec[String], String] {
+    if (section.count as u64) > (section.length as u64) / 4 {
+        return Err("invalid KVW1 STRP count")
+    }
+    let pool = Vec[String].with_capacity(if collect_pool { section.count as i64 } else { 0 })
+    let mut cur = KviewCursor.from_slice(section.bytes, section.slice_start, section.slice_len)
+    let mut i: u32 = 0
+    while i < section.count {
+        let (c1, s_start, s_len) = try cursor_read_string_slice(cur)
+        cur = c1
+        if !valid_utf8_slice(section.bytes, s_start, s_len) {
+            return Err("invalid UTF-8 in KVW1 STRP")
+        }
+        if collect_pool {
+            pool.push(slice_to_string_lossless(section.bytes, s_start, s_len))
+        }
+        i = i + 1
+    }
+    let _ = try require_cursor_end(cur)
+    return Ok(pool)
+}
+
+fn read_and_verify_literal(cur: KviewCursor, string_count: u32) -> Result[(KviewCursor, u16), String] {
+    let (c1, codec) = try cursor_read_u16(cur)
+    let (c2, res) = try cursor_read_u16(c1)
+    if res != 0 {
+        return Err("nonzero KVW1 literal reserved bits")
+    }
+    let (c3, bits) = try cursor_read_u64(c2)
+    if !kv_value_codec(codec) {
+        return Err("invalid KVW1 literal codec")
+    }
+    if codec == CODEC_GERMAN_STRING24 {
+        if bits >= (string_count as u64) {
+            return Err("KVW1 string literal index out of bounds")
+        }
+    } else if codec == CODEC_BOOL {
+        if bits > 1 {
+            return Err("invalid KVW1 Bool literal")
+        }
+    } else if codec_width(codec) == 4 {
+        if bits > 4294967295 {
+            return Err("noncanonical KVW1 32-bit literal")
+        }
+    }
+    return Ok((c3, codec))
+}
+
+fn check_prop_schema(prop_id: u16, tier: u8, codec: u16) -> Result[bool, String] {
+    let Some(schema) = property_schema(prop_id) else {
+        return Err("KVW1 property dirty tier or codec violates schema")
+    }
+    if schema.dirty_tier != tier || schema.codec_id != codec {
+        return Err("KVW1 property dirty tier or codec violates schema")
+    }
+    return Ok(true)
+}
+
+fn verify_literal_prop(cur: KviewCursor, string_count: u32) -> Result[(KviewCursor, u16), String] {
+    let (c1, id) = try cursor_read_u16(cur)
+    let (c2, tier) = try cursor_read_u8(c1)
+    let (c3, res) = try cursor_read_u8(c2)
+    if res != 0 {
+        return Err("nonzero KVW1 property reserved bits")
+    }
+    let (c4, codec) = try read_and_verify_literal(c3, string_count)
+    let _ = try check_prop_schema(id, tier, codec)
+    return Ok((c4, id))
+}
+
+fn verify_styles_sec(section: KviewSection, string_count: u32) -> Result[bool, String] {
+    let mut cur = KviewCursor.from_slice(section.bytes, section.slice_start, section.slice_len)
+    let mut i: u32 = 0
+    while i < section.count {
+        let (c1, count) = try cursor_read_u32(cur)
+        cur = c1
+        if count > (PROPERTY_COUNT as u32) {
+            return Err("too many KVW1 style properties")
+        }
+        let mut has_prev = false
+        let mut prev_id: u16 = 0
+        let mut j: u32 = 0
+        while j < count {
+            let (c2, id) = try verify_literal_prop(cur, string_count)
+            cur = c2
+            if has_prev && !(prev_id < id) {
+                return Err("KVW1 style properties are not normalized")
+            }
+            has_prev = true
+            prev_id = id
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return require_cursor_end(cur)
+}
+
+struct ResolvedField {
+    codec: u16,
+    has_signal_codec: bool,
+    signal_codec: u16,
+}
+
+fn field_key_str(owner: u64, fid: u32) -> String {
+    return fmt_u64(owner) + ":" + fmt_u64(fid as u64)
+}
+
+fn callback_key_str(cid: u64, sig: u64, role: u8) -> String {
+    return fmt_u64(cid) + ":" + fmt_u64(sig) + ":" + fmt_u64(role as u64)
+}
+
+fn verify_fields_sec(section: KviewSection, registry: ViewHostRegistry) -> Result[Vec[ResolvedField], String] {
+    let _ = try check_record_size(section, KVIEW_IMPORT_SIZE)
+    let allowed = HashMap[String, i64].new()
+    let mut i: i64 = 0
+    while i < registry.field_imports.len() {
+        let Some(f) = registry.field_imports.get(i) else { break }
+        let k = field_key_str(f.owner_type_id, f.field_id)
+        if allowed.contains(k) {
+            return Err("ambiguous KVW1 host field contract")
+        }
+        let _ = allowed.insert(k, i)
+        i = i + 1
+    }
+    let sig_map = HashMap[String, u16].new()
+    i = 0
+    while i < registry.signal_value_codecs.len() {
+        let Some(sc) = registry.signal_value_codecs.get(i) else { break }
+        let _ = sig_map.insert(field_key_str(sc.owner_type_id, sc.field_id), sc.codec_id)
+        i = i + 1
+    }
+
+    let fields = Vec[ResolvedField].with_capacity(section.count as i64)
+    let mut cur = KviewCursor.from_slice(section.bytes, section.slice_start, section.slice_len)
+    let mut ri: u32 = 0
+    while ri < section.count {
+        let (c1, field) = try read_kview_field(cur)
+        cur = c1
+        if field.width == 0 || field.width != codec_width(field.codec_id) ||
+           !has_single_bit_u16(field.align) || (field.offset % (field.align as u32)) != 0 ||
+           (field.offset as u64) + (field.width as u64) > 4294967295 {
+            return Err("invalid KVW1 field layout")
+        }
+        let k = field_key_str(field.owner_type_id, field.field_id)
+        let Some(hidx) = allowed.get(k) else {
+            return Err("unauthorized KVW1 field import")
+        }
+        let Some(hfield) = registry.field_imports.get(hidx) else {
+            return Err("unauthorized KVW1 field import")
+        }
+        if !field_imports_equal(hfield, field) {
+            return Err("unauthorized KVW1 field import")
+        }
+        match sig_map.get(k) {
+            Some(sc) => {
+                fields.push(ResolvedField { codec: field.codec_id, has_signal_codec: true, signal_codec: sc })
+            },
+            None => {
+                fields.push(ResolvedField { codec: field.codec_id, has_signal_codec: false, signal_codec: 0 })
+            },
+        }
+        ri = ri + 1
+    }
+    return Ok(fields)
+}
+
+fn verify_callbacks_sec(
+    section: KviewSection,
+    registry: ViewHostRegistry,
+    string_count: u32,
+    sandbox: bool,
+) -> Result[Vec[CallbackContract], String] {
+    let _ = try check_record_size(section, KVIEW_IMPORT_SIZE)
+    let allowed = HashMap[String, i64].new()
+    let mut i: i64 = 0
+    while i < registry.callback_imports.len() {
+        let Some(cb) = registry.callback_imports.get(i) else { break }
+        let k = callback_key_str(cb.cb_import.callback_id, cb.cb_import.signature_id, cb.cb_import.role)
+        if allowed.contains(k) {
+            return Err("ambiguous KVW1 host callback contract")
+        }
+        let _ = allowed.insert(k, i)
+        i = i + 1
+    }
+
+    let callbacks = Vec[CallbackContract].with_capacity(section.count as i64)
+    let mut cur = KviewCursor.from_slice(section.bytes, section.slice_start, section.slice_len)
+    let mut ri: u32 = 0
+    while ri < section.count {
+        let (c1, cb) = try read_kview_callback(cur)
+        cur = c1
+        if cb.name_str_idx >= string_count {
+            return Err("KVW1 callback name index out of bounds")
+        }
+        if cb.role > ROLE_AGENT_ACTION_ENTRY {
+            return Err("invalid KVW1 callback role")
+        }
+        let k = callback_key_str(cb.callback_id, cb.signature_id, cb.role)
+        let Some(hidx) = allowed.get(k) else {
+            return Err("unauthorized KVW1 callback import")
+        }
+        let Some(contract) = registry.callback_imports.get(hidx) else {
+            return Err("unauthorized KVW1 callback import")
+        }
+        if sandbox && !(cb.package_callable && contract.cb_import.package_callable) {
+            return Err("KVW1 callback is private to the host")
+        }
+        if cb.role == ROLE_AGENT_ACTION_ENTRY && cb.package_callable != contract.cb_import.package_callable {
+            return Err("KVW1 agent callback authorization mismatch")
+        }
+        if contract.parameters.len() > (MAX_VIEW_DEPTH as i64) {
+            return Err("invalid KVW1 host callback type contract")
+        }
+        let mut pi: i64 = 0
+        while pi < contract.parameters.len() {
+            if !kv_value_codec(contract.parameters.get(pi) ?? 0) {
+                return Err("invalid KVW1 host callback type contract")
+            }
+            pi = pi + 1
+        }
+        if contract.has_result && (cb.role == ROLE_EVENT_VOID || !kv_value_codec(contract.result_codec)) {
+            return Err("invalid KVW1 host callback type contract")
+        }
+        callbacks.push(contract)
+        ri = ri + 1
+    }
+    return Ok(callbacks)
+}
+
+fn verify_children_sec(section: KviewSection, registry: ViewHostRegistry, string_count: u32) -> Result[bool, String] {
+    let _ = try check_record_size(section, KVIEW_IMPORT_SIZE)
+    let allowed = HashMap[u64, u64].new()
+    let mut i: i64 = 0
+    while i < registry.child_imports.len() {
+        let Some(ch) = registry.child_imports.get(i) else { break }
+        if allowed.contains(ch.child_view_id) {
+            return Err("ambiguous KVW1 host child view contract")
+        }
+        let _ = allowed.insert(ch.child_view_id, ch.bmeta_contract_hash)
+        i = i + 1
+    }
+
+    let mut cur = KviewCursor.from_slice(section.bytes, section.slice_start, section.slice_len)
+    let mut ri: u32 = 0
+    while ri < section.count {
+        let (c1, ch) = try read_kview_child(cur)
+        cur = c1
+        if ch.name_str_idx >= string_count {
+            return Err("KVW1 child name index out of bounds")
+        }
+        let Some(expected_hash) = allowed.get(ch.child_view_id) else {
+            return Err("unauthorized KVW1 child view import")
+        }
+        if expected_hash != ch.bmeta_contract_hash {
+            return Err("unauthorized KVW1 child view import")
+        }
+        ri = ri + 1
+    }
+    return Ok(true)
+}
+
+fn verify_html_sec(section: KviewSection, string_count: u32) -> Result[bool, String] {
+    let mut cur = KviewCursor.from_slice(section.bytes, section.slice_start, section.slice_len)
+    let (c1, fragments) = try cursor_read_u32(cur)
+    let (c2, css) = try cursor_read_u32(c1)
+    cur = c2
+    if (fragments as u64) + (css as u64) != (section.count as u64) ||
+       (section.count as i64) * 4 != cur.remaining() {
+        return Err("invalid KVW1 HTML table size")
+    }
+    let mut i: u32 = 0
+    while i < section.count {
+        let (c3, idx) = try cursor_read_u32(cur)
+        cur = c3
+        if idx >= string_count {
+            return Err("KVW1 HTML string index out of bounds")
+        }
+        i = i + 1
+    }
+    return Ok(true)
+}
+
+struct SourceMapState {
+    cursor: KviewCursor,
+    string_count: u32,
+    has_next: bool,
+    next_pc: u32,
+}
+
+fn smap_read_next(mut st: SourceMapState) -> Result[SourceMapState, String] {
+    st.has_next = false
+    if st.cursor.remaining() == 0 {
+        return Ok(st)
+    }
+    let (c1, pc) = try cursor_read_u32(st.cursor)
+    let (c2, fidx) = try cursor_read_u32(c1)
+    if fidx >= st.string_count {
+        return Err("KVW1 source map file index out of bounds")
+    }
+    let (c3, _) = try cursor_read_u32(c2)
+    let (c4, _) = try cursor_read_u32(c3)
+    st.cursor = c4
+    st.has_next = true
+    st.next_pc = pc
+    return Ok(st)
+}
+
+fn init_smap_verifier(section_opt: Option[KviewSection], string_count: u32) -> Result[SourceMapState, String] {
+    match section_opt {
+        Some(sec) => {
+            let _ = try check_record_size(sec, KVIEW_SOURCE_MAP_ENTRY_SIZE)
+            let st = SourceMapState {
+                cursor: KviewCursor.from_slice(sec.bytes, sec.slice_start, sec.slice_len),
+                string_count: string_count,
+                has_next: false,
+                next_pc: 0,
+            }
+            return smap_read_next(st)
+        },
+        None => {
+            return Ok(SourceMapState {
+                cursor: KviewCursor.from_vec(Vec[u8].new()),
+                string_count: string_count,
+                has_next: false,
+                next_pc: 0,
+            })
+        },
+    }
+}
+
+fn smap_at_instruction(mut st: SourceMapState, pc: u32) -> Result[SourceMapState, String] {
+    if !st.has_next { return Ok(st) }
+    if st.next_pc < pc {
+        return Err("KVW1 source map pc is outside an instruction boundary or out of order")
+    }
+    if st.next_pc != pc { return Ok(st) }
+    st = try smap_read_next(st)
+    if st.has_next && !(st.next_pc > pc) {
+        return Err("unordered KVW1 source map")
+    }
+    return Ok(st)
+}
+
+fn smap_finish(st: SourceMapState) -> Result[bool, String] {
+    if st.has_next {
+        return Err("KVW1 source map pc is outside the program")
+    }
+    return Ok(true)
+}
+
+struct TemplateEdge {
+    callee: i64,
+    caller_depth: u32,
+    is_each: bool,
+}
+
+struct TemplateInfo {
+    program: KviewProgram,
+    depth: u32,
+    calls: Vec[TemplateEdge],
+}
+
+struct AgentProgramInfo {
+    collect: bool,
+    slots: HashMap[u64, u8],
+    row_templates: HashMap[u32, bool],
+}
+
+struct ProgVerifyCtx {
+    strings: u32,
+    styles: u32,
+    children: u32,
+    fields: Vec[ResolvedField],
+    callbacks: Vec[CallbackContract],
+    expressions_enabled: bool,
+}
+
+fn pv_push(stack: Vec[u16], codec: u16) -> Result[bool, String] {
+    if stack.len() >= (MAX_VIEW_DEPTH as i64) {
+        return Err("KVW1 expression stack limit exceeded")
+    }
+    stack.push(codec)
+    return Ok(true)
+}
+
+fn pv_pop(stack: Vec[u16]) -> Result[u16, String] {
+    if stack.is_empty() {
+        return Err("KVW1 expression stack underflow")
+    }
+    return Ok(stack.pop() ?? 0)
+}
+
+fn pv_pop_expect(stack: Vec[u16], expected: u16) -> Result[bool, String] {
+    let actual = try pv_pop(stack)
+    if actual != expected {
+        return Err("KVW1 expression type mismatch")
+    }
+    return Ok(true)
+}
+
+fn pv_require_empty(stack: Vec[u16]) -> Result[bool, String] {
+    if !stack.is_empty() {
+        return Err("unbalanced KVW1 expression stack")
+    }
+    return Ok(true)
+}
+
+fn verify_single_program(
+    mut view: TemplateInfo,
+    ctx: ProgVerifyCtx,
+    ids: HashMap[u32, i64],
+    mut smap: SourceMapState,
+    canvas_slots: HashMap[u64, bool],
+    agent_info: AgentProgramInfo,
+) -> Result[(TemplateInfo, SourceMapState), String] {
+    let mut cur = KviewCursor.from_slice(view.program.bytes, view.program.slice_start, view.program.slice_len)
+    let mut depth: u32 = 0
+    let stack = Vec[u16].new()
+    let slots = HashMap[u32, bool].new()
+
+    while cur.remaining() != 0 {
+        let pc = view.program.offset + ((view.program.slice_len - cur.remaining()) as u32)
+        smap = try smap_at_instruction(smap, pc)
+        let (c1, opcode) = try cursor_read_u8(cur)
+        cur = c1
+        if opcode != OP_OPEN_NODE && depth == 0 {
+            return Err("KVW1 instruction outside a node")
+        }
+
+        if opcode == OP_OPEN_NODE {
+            let _ = try pv_require_empty(stack)
+            depth = depth + 1
+            if depth > MAX_VIEW_DEPTH {
+                return Err("KVW1 nesting depth exceeds 1024")
+            }
+            if depth > view.depth { view.depth = depth }
+            let (c2, prim) = try cursor_read_u8(cur)
+            if prim > PRIM_OVERLAY {
+                return Err("unknown KVW1 primitive")
+            }
+            let (c3, tier) = try cursor_read_u8(c2)
+            if tier > DIRTY_TREE {
+                return Err("unknown KVW1 node dirty tier")
+            }
+            let (c4, bflags) = try cursor_read_u8(c3)
+            if (bflags & (255 ^ BOUNDARY_MASK)) != 0 {
+                return Err("invalid KVW1 boundary flags")
+            }
+            let (c5, slot_id) = try cursor_read_u32(c4)
+            if slots.contains(slot_id) {
+                return Err("duplicate KVW1 structural slot")
+            }
+            let _ = slots.insert(slot_id, true)
+            let skey = slot_key_u64(view.program.template_id, slot_id)
+            if canvas_slots.contains(skey) {
+                let _ = canvas_slots.remove(skey)
+                if !is_canvas_tape_target_attrs(prim, tier, bflags) {
+                    return Err("KVW1 canvas tape requires a Canvas paint layer")
+                }
+            }
+            if agent_info.collect {
+                let _ = agent_info.slots.insert(skey, prim)
+            }
+            let (c6, style_idx) = try cursor_read_u32(c5)
+            cur = c6
+            if style_idx != NO_INDEX && style_idx >= ctx.styles {
+                return Err("KVW1 style index out of bounds")
+            }
+        } else if opcode == OP_CLOSE_NODE {
+            let _ = try pv_require_empty(stack)
+            depth = depth - 1
+        } else if opcode == OP_SET_LITERAL_PROPERTY || opcode == OP_SET_PLATFORM_PROPERTY {
+            let _ = try pv_require_empty(stack)
+            if opcode == OP_SET_PLATFORM_PROPERTY {
+                let (c2, mask) = try cursor_read_u8(cur)
+                cur = c2
+                if mask == 0 || (mask & (255 ^ PLATFORM_MASK_ALL)) != 0 {
+                    return Err("invalid KVW1 platform mask")
+                }
+            }
+            let (c3, _) = try verify_literal_prop(cur, ctx.strings)
+            cur = c3
+        } else if opcode == OP_WRITE_PROPERTY {
+            let (c2, pid) = try cursor_read_u16(cur)
+            let (c3, tier) = try cursor_read_u8(c2)
+            let (c4, codec) = try cursor_read_u16(c3)
+            cur = c4
+            let _ = try check_prop_schema(pid, tier, codec)
+            let _ = try pv_pop_expect(stack, codec)
+            let _ = try pv_require_empty(stack)
+        } else if opcode == OP_BIND_EVENT {
+            let _ = try pv_require_empty(stack)
+            let (c2, _) = try cursor_read_u32(cur)
+            let (c3, cb_idx) = try cursor_read_u32(c2)
+            cur = c3
+            if (cb_idx as i64) >= ctx.callbacks.len() {
+                return Err("KVW1 callback index out of bounds")
+            }
+            let Some(contract) = ctx.callbacks.get(cb_idx as i64) else {
+                return Err("KVW1 callback index out of bounds")
+            }
+            if contract.cb_import.role != ROLE_EVENT_VOID {
+                return Err("non-event KVW1 callback bound as event")
+            }
+        } else if opcode == OP_WHEN || opcode == OP_EACH || opcode == OP_INVOKE_CHILD {
+            if opcode == OP_WHEN {
+                let _ = try pv_pop_expect(stack, CODEC_BOOL)
+            } else if opcode == OP_EACH {
+                let _ = try pv_pop_expect(stack, CODEC_U32)
+            }
+            let _ = try pv_require_empty(stack)
+            let (c2, stier) = try cursor_read_u8(cur)
+            if stier != DIRTY_TREE {
+                return Err("incorrect KVW1 structural dirty tier")
+            }
+            let (c3, slot_id) = try cursor_read_u32(c2)
+            if slots.contains(slot_id) {
+                return Err("duplicate KVW1 structural slot")
+            }
+            let _ = slots.insert(slot_id, true)
+            let (c4, target) = try cursor_read_u32(c3)
+            cur = c4
+            if opcode == OP_INVOKE_CHILD {
+                if target >= ctx.children {
+                    return Err("KVW1 child view index out of bounds")
+                }
+                if depth + 1 > view.depth { view.depth = depth + 1 }
+            } else {
+                let Some(t_idx) = ids.get(target) else {
+                    return Err("unknown KVW1 child template id")
+                }
+                view.calls.push(TemplateEdge { callee: t_idx, caller_depth: depth, is_each: opcode == OP_EACH })
+                if opcode == OP_WHEN {
+                    let (c5, else_tmpl) = try cursor_read_u32(cur)
+                    cur = c5
+                    if else_tmpl != NO_INDEX {
+                        let Some(e_idx) = ids.get(else_tmpl) else {
+                            return Err("unknown KVW1 child template id")
+                        }
+                        view.calls.push(TemplateEdge { callee: e_idx, caller_depth: depth, is_each: false })
+                    }
+                }
+            }
+        } else {
+            if !ctx.expressions_enabled {
+                return Err("KVW1 expression feature is required")
+            }
+            if opcode == OP_PUSH_LITERAL {
+                let (c2, lcodec) = try read_and_verify_literal(cur, ctx.strings)
+                cur = c2
+                let _ = try pv_push(stack, lcodec)
+            } else if opcode == OP_READ_FIELD || opcode == OP_READ_SIGNAL {
+                let (c2, fidx) = try cursor_read_u32(cur)
+                cur = c2
+                if (fidx as i64) >= ctx.fields.len() {
+                    return Err("KVW1 field index out of bounds")
+                }
+                let rf = ctx.fields.get(fidx as i64) ?? ResolvedField { codec: 0, has_signal_codec: false, signal_codec: 0 }
+                if opcode == OP_READ_SIGNAL {
+                    if rf.codec != CODEC_SIGNAL_HANDLE8 || !rf.has_signal_codec || !kv_value_codec(rf.signal_codec) {
+                        return Err("KVW1 signal read lacks a host value codec")
+                    }
+                    let _ = try pv_push(stack, rf.signal_codec)
+                } else {
+                    if !kv_value_codec(rf.codec) {
+                        return Err("KVW1 field read requires a value codec")
+                    }
+                    let _ = try pv_push(stack, rf.codec)
+                }
+            } else if opcode == OP_DISPATCH_THUNK {
+                let (c2, cb_idx) = try cursor_read_u32(cur)
+                cur = c2
+                if (cb_idx as i64) >= ctx.callbacks.len() {
+                    return Err("KVW1 callback index out of bounds")
+                }
+                let Some(contract) = ctx.callbacks.get(cb_idx as i64) else {
+                    return Err("KVW1 callback index out of bounds")
+                }
+                if contract.cb_import.role == ROLE_EVENT_VOID {
+                    return Err("KVW1 event callback dispatched as a thunk")
+                }
+                if contract.cb_import.role > ROLE_PACKAGE_HOST_FN {
+                    return Err("KVW1 agent callback dispatched as a thunk")
+                }
+                let mut pi = contract.parameters.len() - 1
+                while pi >= 0 {
+                    let _ = try pv_pop_expect(stack, contract.parameters.get(pi) ?? 0)
+                    pi = pi - 1
+                }
+                if contract.has_result {
+                    let _ = try pv_push(stack, contract.result_codec)
+                }
+            } else if opcode == OP_ADD || opcode == OP_SUBTRACT || opcode == OP_MULTIPLY ||
+                      opcode == OP_DIVIDE || opcode == OP_LESS {
+                let rhs = try pv_pop(stack)
+                if !kv_numeric_codec(rhs) {
+                    return Err("KVW1 arithmetic requires a numeric codec")
+                }
+                let _ = try pv_pop_expect(stack, rhs)
+                let _ = try pv_push(stack, if opcode == OP_LESS { CODEC_BOOL } else { rhs })
+            } else if opcode == OP_EQUAL {
+                let rhs = try pv_pop(stack)
+                let _ = try pv_pop_expect(stack, rhs)
+                let _ = try pv_push(stack, CODEC_BOOL)
+            } else if opcode == OP_NOT || opcode == OP_AND || opcode == OP_OR {
+                let _ = try pv_pop_expect(stack, CODEC_BOOL)
+                if opcode != OP_NOT {
+                    let _ = try pv_pop_expect(stack, CODEC_BOOL)
+                }
+                let _ = try pv_push(stack, CODEC_BOOL)
+            } else if opcode == OP_TO_STRING {
+                let _ = try pv_pop(stack)
+                let _ = try pv_push(stack, CODEC_GERMAN_STRING24)
+            } else if opcode == OP_CONCAT {
+                let _ = try pv_pop_expect(stack, CODEC_GERMAN_STRING24)
+                let _ = try pv_pop_expect(stack, CODEC_GERMAN_STRING24)
+                let _ = try pv_push(stack, CODEC_GERMAN_STRING24)
+            } else {
+                return Err("unknown KVW1 opcode")
+            }
+        }
+    }
+
+    let _ = try pv_require_empty(stack)
+    if depth != 0 {
+        return Err("unclosed KVW1 node")
+    }
+    return Ok((view, smap))
+}
+
+struct CallerDep {
+    caller: i64,
+    caller_depth: u32,
+}
+
+fn verify_template_dag(templates: Vec[TemplateInfo]) -> Result[bool, String] {
+    let n = templates.len()
+    let callers = Vec[Vec[CallerDep]].with_capacity(n)
+    let outstanding = Vec[i64].with_capacity(n)
+    let ready = Vec[i64].new()
+    let mut i: i64 = 0
+    while i < n {
+        callers.push(Vec[CallerDep].new())
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let Some(vt) = templates.get(i) else { break }
+        outstanding.push(vt.calls.len())
+        if vt.calls.is_empty() {
+            ready.push(i)
+        }
+        let mut ci: i64 = 0
+        while ci < vt.calls.len() {
+            let edge = vt.calls.get(ci) ?? TemplateEdge { callee: 0, caller_depth: 0, is_each: false }
+            let list = callers.get(edge.callee) ?? Vec[CallerDep].new()
+            list.push(CallerDep { caller: i, caller_depth: edge.caller_depth })
+            ci = ci + 1
+        }
+        i = i + 1
+    }
+
+    let mut completed: i64 = 0
+    while !ready.is_empty() {
+        let idx = ready.pop() ?? 0
+        completed = completed + 1
+        let Some(cur_t) = templates.get(idx) else { break }
+        let depth = cur_t.depth
+        if depth > MAX_VIEW_DEPTH {
+            return Err("KVW1 nesting depth exceeds 1024")
+        }
+        let deps = callers.get(idx) ?? Vec[CallerDep].new()
+        let mut di: i64 = 0
+        while di < deps.len() {
+            let dep = deps.get(di) ?? CallerDep { caller: 0, caller_depth: 0 }
+            let Some(mut caller_t) = templates.get(dep.caller) else { break }
+            let add_d: u32 = if depth > 1 { depth } else { 1 }
+            let cand = dep.caller_depth + add_d
+            if cand > caller_t.depth {
+                caller_t.depth = cand
+                let _ = templates.set(dep.caller, caller_t)
+            }
+            let rem = (outstanding.get(dep.caller) ?? 0) - 1
+            let _ = outstanding.set(dep.caller, rem)
+            if rem == 0 {
+                ready.push(dep.caller)
+            }
+            di = di + 1
+        }
+    }
+
+    if completed != n {
+        return Err("cycle in KVW1 child templates")
+    }
+    return Ok(true)
+}
+
+fn verify_programs_sec(
+    section: KviewSection,
+    ctx: ProgVerifyCtx,
+    mut smap: SourceMapState,
+    canvas_slots: HashMap[u64, bool],
+    agent_info: AgentProgramInfo,
+) -> Result[bool, String] {
+    if section.count == 0 || (section.count as u64) > (section.length as u64) / (KVIEW_PROGRAM_ENTRY_SIZE as u64) {
+        return Err("invalid KVW1 program table size")
+    }
+    let templates = Vec[TemplateInfo].with_capacity(section.count as i64)
+    let ids = HashMap[u32, i64].new()
+    let mut next_offset: u64 = (section.count as u64) * (KVIEW_PROGRAM_ENTRY_SIZE as u64)
+    let mut i: u32 = 0
+    while i < section.count {
+        let prog = try read_kview_program(section, i)
+        if (prog.offset as u64) != next_offset {
+            return Err("noncontiguous KVW1 program bytecode")
+        }
+        if prog.template_id == NO_INDEX || ids.contains(prog.template_id) {
+            return Err("invalid or duplicate KVW1 template id")
+        }
+        let _ = ids.insert(prog.template_id, i as i64)
+        templates.push(TemplateInfo {
+            program: prog,
+            depth: 0,
+            calls: Vec[TemplateEdge].new(),
+        })
+        next_offset = next_offset + (prog.slice_len as u64)
+        i = i + 1
+    }
+    if next_offset != (section.length as u64) {
+        return Err("unclaimed KVW1 program bytes")
+    }
+
+    let mut ti: i64 = 0
+    while ti < templates.len() {
+        let Some(vt) = templates.get(ti) else { break }
+        let (vt_checked, smap_next) = try verify_single_program(vt, ctx, ids, smap, canvas_slots, agent_info)
+        smap = smap_next
+        let _ = templates.set(ti, vt_checked)
+        ti = ti + 1
+    }
+
+    if !canvas_slots.is_empty() {
+        return Err("unknown KVW1 canvas tape slot")
+    }
+    let _ = try smap_finish(smap)
+    let _ = try verify_template_dag(templates)
+
+    if agent_info.collect {
+        let incoming_each = Vec[bool].with_capacity(templates.len())
+        let incoming_when = Vec[bool].with_capacity(templates.len())
+        ti = 0
+        while ti < templates.len() {
+            incoming_each.push(false)
+            incoming_when.push(false)
+            ti = ti + 1
+        }
+        ti = 0
+        while ti < templates.len() {
+            let Some(vt) = templates.get(ti) else { break }
+            let mut ci: i64 = 0
+            while ci < vt.calls.len() {
+                let edge = vt.calls.get(ci) ?? TemplateEdge { callee: 0, caller_depth: 0, is_each: false }
+                if edge.is_each {
+                    let _ = incoming_each.set(edge.callee, true)
+                } else {
+                    let _ = incoming_when.set(edge.callee, true)
+                }
+                ci = ci + 1
+            }
+            ti = ti + 1
+        }
+        ti = 1
+        while ti < templates.len() {
+            if (incoming_each.get(ti) ?? false) && !(incoming_when.get(ti) ?? false) {
+                let Some(vt) = templates.get(ti) else { break }
+                let _ = agent_info.row_templates.insert(vt.program.template_id, true)
+            }
+            ti = ti + 1
+        }
+    }
+    return Ok(true)
+}
+
+fn check_agnt_str(strings: Vec[String], idx: u32, expected: String) -> Result[bool, String] {
+    if (idx as i64) >= strings.len() {
+        return Err("KVW1 AGNT STRP index out of bounds")
+    }
+    if (strings.get(idx as i64) ?? "") != expected {
+        return Err("KVW1 AGNT text differs from agent sidecar")
+    }
+    return Ok(true)
+}
+
+fn codecs_vec_equal(a: Vec[u16], b: Vec[u16]) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i: i64 = 0
+    while i < a.len() {
+        if (a.get(i) ?? 0) != (b.get(i) ?? 0) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn verify_agents_sec(
+    section: KviewSection,
+    mut sidecar: AgentSidecar,
+    strings: Vec[String],
+    programs: AgentProgramInfo,
+    callbacks: Vec[CallbackContract],
+) -> Result[AgentSidecar, String] {
+    let table = try read_kview_agents(section)
+    if (section.count as i64) < sidecar.nodes.len() {
+        return Err("invalid KVW1 AGNT record count")
+    }
+    if !bytes_equal(table.schema_digest, sidecar.digests.schema) {
+        return Err("agent schema_digest differs from trusted KVW1")
+    }
+    if !bytes_equal(table.policy_digest, sidecar.digests.policy) {
+        return Err("agent policy_digest differs from trusted KVW1")
+    }
+
+    let mut rec_cur = table.records_cursor
+    let mut pay_cur = table.payload_cursor
+    let policy_nodes = Vec[AgentSchemaNode].with_capacity(section.count as i64)
+    let mut has_prev = false
+    let mut prev_key: u64 = 0
+    let mut visible: i64 = 0
+
+    let mut i: u32 = 0
+    while i < section.count {
+        let (rc1, record) = try read_kview_agent(rec_cur)
+        rec_cur = rc1
+        let key = slot_key_u64(record.template_id, record.structural_slot_id)
+        if !programs.slots.contains(key) {
+            return Err("KVW1 AGNT template or node slot out of bounds")
+        }
+        if has_prev && !(key > prev_key) {
+            return Err("duplicate or unsorted KVW1 AGNT slot")
+        }
+        has_prev = true
+        prev_key = key
+
+        let policy = (record.policy_and_flags & 255) as u8
+        let flags = (record.policy_and_flags >> 8) as u8
+        let mut node = empty_agent_schema_node()
+        if policy == POLICY_HIDDEN {
+            if record.kind_str_idx != NO_INDEX || record.label_prog_or_str != NO_INDEX ||
+               record.row_slot_id != NO_INDEX || flags > 15 {
+                return Err("invalid Hidden KVW1 AGNT record")
+            }
+            let mut d = node.descriptor
+            d.template_id = record.template_id
+            d.structural_slot_id = record.structural_slot_id
+            d.has_policy_kind = true
+            d.policy_kind = policy
+            d.agent_flags = flags
+            node.descriptor = d
+        } else {
+            if visible >= sidecar.nodes.len() {
+                return Err("KVW1 AGNT record missing from sidecar")
+            }
+            node = sidecar.nodes.get(visible) ?? empty_agent_schema_node()
+            visible = visible + 1
+            let _ = try check_agnt_str(strings, record.kind_str_idx, node.descriptor.component_kind)
+            let _ = try check_agnt_str(strings, record.label_prog_or_str, node.descriptor.label)
+        }
+
+        let d = node.descriptor
+        if record.template_id != d.template_id || record.structural_slot_id != d.structural_slot_id {
+            return Err("KVW1 AGNT slot identity mismatch")
+        }
+        if record.row_slot_id != NO_INDEX {
+            let rkey = slot_key_u64(record.template_id, record.row_slot_id)
+            match programs.slots.get(rkey) {
+                Some(rprim) => {
+                    if rprim != PRIM_TEXT {
+                        return Err("KVW1 AGNT row text slot out of bounds or not Text")
+                    }
+                },
+                None => {
+                    return Err("KVW1 AGNT row text slot out of bounds or not Text")
+                },
+            }
+            if !programs.row_templates.contains(record.template_id) {
+                return Err("KVW1 AGNT row text slot outside an Each row template")
+            }
+        }
+        let expected_row = if d.has_row_text_slot { d.row_text_slot } else { NO_INDEX }
+        if record.row_slot_id != expected_row {
+            return Err("KVW1 AGNT row slot mismatch")
+        }
+        if !d.has_policy_kind || policy != d.policy_kind || flags != d.agent_flags {
+            return Err("KVW1 AGNT policy or flags mismatch")
+        }
+        let cur_sec_off = section.length - (pay_cur.remaining() as u32)
+        if record.section_list_idx != cur_sec_off {
+            return Err("invalid KVW1 AGNT section list offset")
+        }
+        let (pc1, sec_cnt) = try cursor_read_u32(pay_cur)
+        pay_cur = pc1
+        if (sec_cnt as i64) != d.section_chain.len() {
+            return Err("KVW1 AGNT section list count mismatch")
+        }
+        let mut si: i64 = 0
+        while si < d.section_chain.len() {
+            let (pc2, s_idx) = try cursor_read_u32(pay_cur)
+            pay_cur = pc2
+            let _ = try check_agnt_str(strings, s_idx, d.section_chain.get(si) ?? "")
+            si = si + 1
+        }
+
+        let cur_act_off = section.length - (pay_cur.remaining() as u32)
+        if record.action_table_offset != cur_act_off {
+            return Err("invalid KVW1 AGNT action table offset")
+        }
+        if (record.action_count as i64) != d.actions.len() {
+            return Err("KVW1 AGNT action count mismatch")
+        }
+        let mut ai: i64 = 0
+        while ai < d.actions.len() {
+            let Some(action) = d.actions.get(ai) else { break }
+            let (pc3, wact) = try read_kview_agent_action(pay_cur)
+            pay_cur = pc3
+            let _ = try check_agnt_str(strings, wact.name_str_idx, action.name)
+            if (wact.callback_import as i64) >= callbacks.len() {
+                return Err("KVW1 AGNT CIMP index out of bounds")
+            }
+            if wact.callback_import != action.callback_import {
+                return Err("KVW1 AGNT callback index mismatch")
+            }
+            let Some(cb_contract) = callbacks.get(wact.callback_import as i64) else {
+                return Err("KVW1 AGNT CIMP index out of bounds")
+            }
+            if cb_contract.cb_import.role != ROLE_AGENT_ACTION_ENTRY ||
+               !codecs_vec_equal(cb_contract.parameters, action.args) {
+                return Err("KVW1 AGNT callback signature mismatch")
+            }
+            if (wact.arg_count as i64) != action.args.len() {
+                return Err("KVW1 AGNT argument count mismatch")
+            }
+            let mut acur = wact.arg_codecs_cursor
+            let mut ci: i64 = 0
+            while ci < action.args.len() {
+                let (ac1, cval) = try cursor_read_u32(acur)
+                acur = ac1
+                if cval != ((action.args.get(ci) ?? 0) as u32) {
+                    return Err("KVW1 AGNT argument codec mismatch")
+                }
+                ci = ci + 1
+            }
+            ai = ai + 1
+        }
+
+        policy_nodes.push(node)
+        i = i + 1
+    }
+
+    let _ = try require_cursor_end(pay_cur)
+    if visible != sidecar.nodes.len() {
+        return Err("agent sidecar descriptor missing from KVW1 AGNT")
+    }
+    let computed_pol = try compute_agent_policy_digest(policy_nodes)
+    if !bytes_equal(computed_pol, sidecar.digests.policy) {
+        return Err("agent policy_digest differs from KVW1 AGNT records")
+    }
+
+    let pub_by_key = HashMap[u64, bool].new()
+    let mut ni: i64 = 0
+    while ni < policy_nodes.len() {
+        let pnode = policy_nodes.get(ni) ?? empty_agent_schema_node()
+        let pkey = slot_key_u64(pnode.descriptor.template_id, pnode.descriptor.structural_slot_id)
+        let _ = pub_by_key.insert(pkey, agent_value_is_public(pnode))
+        ni = ni + 1
+    }
+    ni = 0
+    while ni < policy_nodes.len() {
+        let pnode = policy_nodes.get(ni) ?? empty_agent_schema_node()
+        if pnode.descriptor.has_row_text_slot {
+            let rkey = slot_key_u64(pnode.descriptor.template_id, pnode.descriptor.row_text_slot)
+            if !(pub_by_key.get(rkey) ?? false) {
+                return Err("KVW1 AGNT row text slot lacks a public descriptor")
+            }
+        }
+        ni = ni + 1
+    }
+
+    sidecar.nodes = policy_nodes
+    return Ok(sidecar)
+}
+
+struct VerifiedBundle {
+    module: KviewModuleView,
+    agents: AgentSidecar,
+}
+
+fn verify_module_impl(
+    bytes: Vec[u8],
+    registry: ViewHostRegistry,
+    sandbox_mode: bool,
+    sidecar_json: String,
+) -> Result[VerifiedBundle, String] {
+    let module = try read_kview_module_view(bytes)
+    let hdr = module.header
+    if hdr.target_abi_id != registry.target_abi_id {
+        return Err("KVW1 target ABI mismatch")
+    }
+    if hdr.state_layout_fingerprint != registry.state_layout_fingerprint {
+        return Err("KVW1 state layout fingerprint mismatch")
+    }
+    let sandbox = sandbox_mode || (hdr.required_features & FEAT_SANDBOX_PKG) != 0
+    let Some(strings_sec) = module.section(TAG_STRP) else { return Err("missing KVW1 section") }
+    let Some(styles_sec) = module.section(TAG_STYL) else { return Err("missing KVW1 section") }
+    let Some(fields_sec) = module.section(TAG_FIMP) else { return Err("missing KVW1 section") }
+    let Some(cbs_sec) = module.section(TAG_CIMP) else { return Err("missing KVW1 section") }
+    let Some(children_sec) = module.section(TAG_CHLD) else { return Err("missing KVW1 section") }
+    let Some(prog_sec) = module.section(TAG_PROG) else { return Err("missing KVW1 section") }
+    let agents_opt = module.section(TAG_AGNT)
+    let has_agents = match agents_opt { Some(_) => true, None => false }
+    if has_agents && sidecar_json == "" {
+        return Err("KVW1 AGNT requires an agent sidecar")
+    }
+
+    let string_pool = try verify_strings_sec(strings_sec, has_agents)
+    let _ = try verify_styles_sec(styles_sec, strings_sec.count)
+    let fields = try verify_fields_sec(fields_sec, registry)
+    let callbacks = try verify_callbacks_sec(cbs_sec, registry, strings_sec.count, sandbox)
+    let _ = try verify_children_sec(children_sec, registry, strings_sec.count)
+    match module.section(TAG_HTML) {
+        Some(hsec) => { let _ = try verify_html_sec(hsec, strings_sec.count) },
+        None => {},
+    }
+    let smap = try init_smap_verifier(module.section(TAG_SMAP), strings_sec.count)
+
+    let canvas_slots = HashMap[u64, bool].new()
+    match module.section(TAG_CTAP) {
+        Some(csec) => {
+            let mut reader = try new_canvas_tape_reader(csec)
+            while reader.remaining_records > 0 {
+                let (r1, rec) = try canvas_tape_reader_next(reader)
+                reader = r1
+                let _ = canvas_slots.insert(slot_key_u64(rec.template_id, rec.structural_slot_id), true)
+            }
+        },
+        None => {},
+    }
+
+    let agent_info = AgentProgramInfo {
+        collect: has_agents,
+        slots: HashMap[u64, u8].new(),
+        row_templates: HashMap[u32, bool].new(),
+    }
+    let pctx = ProgVerifyCtx {
+        strings: strings_sec.count,
+        styles: styles_sec.count,
+        children: children_sec.count,
+        fields: fields,
+        callbacks: callbacks,
+        expressions_enabled: (hdr.required_features & FEAT_EXPR_BYTECODE) != 0,
+    }
+    let _ = try verify_programs_sec(prog_sec, pctx, smap, canvas_slots, agent_info)
+
+    if sidecar_json != "" {
+        let mut sidecar = try read_agent_sidecar_bytes(bytes, sidecar_json)
+        match agents_opt {
+            Some(asec) => {
+                sidecar = try verify_agents_sec(asec, sidecar, string_pool, agent_info, callbacks)
+            },
+            None => {
+                if !sidecar.nodes.is_empty() {
+                    return Err("KVW1 agent sidecar requires an AGNT section")
+                }
+                let empty_pol = try compute_agent_policy_digest(Vec[AgentSchemaNode].new())
+                if !bytes_equal(sidecar.digests.policy, empty_pol) {
+                    return Err("agent policy_digest mismatch for KVW1 without AGNT")
+                }
+            },
+        }
+        return Ok(VerifiedBundle { module: module, agents: sidecar })
+    }
+
+    let empty_digests = try compute_agent_schema_digests(Vec[AgentSchemaNode].new())
+    return Ok(VerifiedBundle {
+        module: module,
+        agents: AgentSidecar {
+            nodes: Vec[AgentSchemaNode].new(),
+            digests: empty_digests,
+        },
+    })
+}
+
+pub fn verify_kview_module_with_sidecar(
+    bytes: Vec[u8],
+    registry: ViewHostRegistry,
+    sandbox_mode: bool,
+    sidecar_json: String,
+) -> KviewVerificationResult {
+    match verify_module_impl(bytes, registry, sandbox_mode, sidecar_json) {
+        Ok(b) => {
+            return KviewVerificationResult {
+                module: Some(b.module),
+                diagnostic: "",
+                verified_agents: Some(b.agents),
+            }
+        },
+        Err(msg) => {
+            return KviewVerificationResult {
+                module: None,
+                diagnostic: msg,
+                verified_agents: None,
+            }
+        },
+    }
+}
+
+pub fn verify_kview_module(
+    bytes: Vec[u8],
+    registry: ViewHostRegistry,
+    sandbox_mode: bool,
+) -> KviewVerificationResult {
+    return verify_kview_module_with_sidecar(bytes, registry, sandbox_mode, "")
+}

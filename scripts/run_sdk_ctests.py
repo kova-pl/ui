@@ -10,6 +10,11 @@ from pathlib import Path
 # Keep this list independent of CMake registration so missing tests fail CI.
 SDK_TESTS = {
     "kova_kview_runtime_link",
+    "kova_pure_cdp_dev_host_tests",
+    "kova_pure_scene_core_tests",
+    "kova_pure_tooling_cli_tests",
+    "kova_pure_tui_workbench_tests",
+    "kova_pure_view_backend_tests",
     "kova_showcase_app",
     "kova_stage1_state_snap",
     "kova_stage1_ui_behaviors_base",
@@ -17,17 +22,14 @@ SDK_TESTS = {
     "kova_stage1_ui_rx_selector",
     "kova_stage1_ui_text_input_client",
     "kova_stage1_ui_views",
-    "kova_ui_agent_kova_tests",
     "kova_ui_canvas",
     "kova_ui_clock_controller_tests",
     "kova_ui_fmt_lint_tests",
     "kova_ui_gpu_view",
     "kova_ui_hatch_check",
     "kova_ui_reactive_10k_bench",
-    "kova_ui_shader_cli",
     "kova_ui_workbench",
     "kova_ui_workbench_table",
-    "test_kova_ui_cli",
 }
 
 

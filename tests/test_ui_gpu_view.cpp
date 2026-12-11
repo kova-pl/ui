@@ -1,4 +1,4 @@
-#include "kova/ui/gpu_view.hpp"
+#include "kova/pal/kova_scene_pal.h"
 #include "kova/ui_host/win32_host.hpp"
 
 #ifdef __APPLE__
@@ -19,9 +19,6 @@
 #include <semaphore>
 #include <thread>
 
-extern "C" int64_t kova_ui_hatch_acquire(int64_t key, uint32_t kind) noexcept;
-extern "C" uint64_t kova_ui_hatch_resolve(int64_t lease, uint32_t kind) noexcept;
-extern "C" void kova_ui_hatch_release(int64_t lease) noexcept;
 
 using namespace kova::ui;
 using namespace std::chrono_literals;

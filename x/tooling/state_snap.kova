@@ -1,0 +1,679 @@
+//! Pure-Kova @x.ui.state layout analyzer, FNV-1a catalog fingerprinter, and snapshot default encoder (KOV-1454).
+
+package x.tooling.state_snap
+
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_u64}
+import x.pal.sys.{sb_byte, sb_finish, sb_new, sb_str}
+import x.view_backend.view_hir.{
+    CODEC_BOOL, CODEC_ENUM_TAG32, CODEC_F32, CODEC_F64, CODEC_GERMAN_STRING24,
+    CODEC_I32, CODEC_I64, CODEC_SIGNAL_HANDLE8, CODEC_U32, CODEC_U64, HirJsonDoc,
+    SourceSpan, codec_width, open_str, parse_f32_bits_any, parse_f64_bits_any,
+    parse_u64_wrapping_int_str, str_byte
+}
+
+pub struct UiDiagnostic {
+    pub code: String,
+    pub message: String,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    pub severity: String,
+}
+
+pub struct StateCatalogResult {
+    pub schemas_json: String,
+    pub catalog_jsonl: String,
+    pub state_layout_fingerprint: u64,
+    pub target_abi_id: u32,
+    pub diagnostics: Vec[UiDiagnostic],
+}
+
+impl StateCatalogResult {
+    pub fn empty() -> StateCatalogResult {
+        return StateCatalogResult {
+            schemas_json: "",
+            catalog_jsonl: "",
+            state_layout_fingerprint: 0,
+            target_abi_id: 0,
+            diagnostics: Vec[UiDiagnostic].new(),
+        }
+    }
+}
+
+pub fn make_ui_diagnostic(code: String, message: String, span: SourceSpan) -> UiDiagnostic {
+    return UiDiagnostic {
+        code: code,
+        message: message,
+        file: span.file,
+        line: span.line,
+        col: span.col,
+        end_line: span.end_line,
+        end_col: span.end_col,
+        severity: "error",
+    }
+}
+
+pub fn ui_fnv1a_64(text: String) -> u64 {
+    let cur = open_str(text)
+    let mut hash: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    let mut i: i64 = 0
+    while i < cur.len {
+        let b = (str_byte(cur, i) & 255) as u64
+        hash = (hash ^ b).wrapping_mul(prime)
+        i = i + 1
+    }
+    return hash
+}
+
+fn snap_hex_lower(n: u8) -> u8 {
+    return if n < 10 { 48 + n } else { 87 + n }
+}
+
+pub fn quote_ui_json(text: String) -> String {
+    let cur = open_str(text)
+    let buf = sb_new()
+    sb_byte(buf, 34)
+    let mut i: i64 = 0
+    while i < cur.len {
+        let b = str_byte(cur, i) as u8
+        if b < 32 {
+            sb_str(buf, "\\u00")
+            sb_byte(buf, snap_hex_lower(b >> 4))
+            sb_byte(buf, snap_hex_lower(b & 15))
+        } else {
+            if b == 34 || b == 92 {
+                sb_byte(buf, 92)
+            }
+            sb_byte(buf, b)
+        }
+        i = i + 1
+    }
+    sb_byte(buf, 34)
+    return sb_finish(buf)
+}
+
+pub fn decode_kir_string_bytes(atom: String) -> Option[Vec[u8]] {
+    let cur = open_str(atom)
+    if cur.len < 2 || str_byte(cur, 0) != 34 || str_byte(cur, cur.len - 1) != 34 {
+        return None
+    }
+    let out = Vec[u8].with_capacity(cur.len - 2)
+    let end = cur.len - 1
+    let mut i: i64 = 1
+    while i < end {
+        let ch = str_byte(cur, i)
+        if ch == 34 { return None }
+        if ch == 92 {
+            i = i + 1
+            if i >= end { return None }
+            let esc = str_byte(cur, i)
+            if esc == 48 {
+                out.push(0)
+            } else if esc == 110 {
+                out.push(10)
+            } else if esc == 114 {
+                out.push(13)
+            } else if esc == 116 {
+                out.push(9)
+            } else if esc == 34 || esc == 92 {
+                out.push(esc as u8)
+            } else {
+                return None
+            }
+        } else {
+            out.push(ch as u8)
+        }
+        i = i + 1
+    }
+    return Some(out)
+}
+
+pub fn decode_kir_string_text(atom: String) -> Option[String] {
+    let Some(bytes) = decode_kir_string_bytes(atom) else { return None }
+    let buf = sb_new()
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        sb_byte(buf, bytes.get(i) ?? 0)
+        i = i + 1
+    }
+    return Some(sb_finish(buf))
+}
+
+pub fn doc_operand(doc: HirJsonDoc, term_id: i64, index: i64) -> i64 {
+    if !doc.is_array(term_id) { return -1 }
+    if index < 0 || index >= doc.arr_len(term_id) { return -1 }
+    return doc.arr_at(term_id, index)
+}
+
+pub fn doc_find_annotation(doc: HirJsonDoc, decl_id: i64, identity: String) -> i64 {
+    let anns = doc.at(decl_id, "annotations")
+    if !doc.is_array(anns) { return -1 }
+    let mut i: i64 = 0
+    while i < doc.arr_len(anns) {
+        let item = doc.arr_at(anns, i)
+        if doc.text(doc.at(item, "qualified_name")) == identity {
+            return item
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+pub fn doc_source_span(doc: HirJsonDoc, span_id: i64) -> SourceSpan {
+    if !doc.is_object(span_id) {
+        return SourceSpan { file: "", line: 0, col: 0, end_line: 0, end_col: 0 }
+    }
+    return SourceSpan {
+        file: doc.text(doc.at(span_id, "file")),
+        line: doc.u32_opt(doc.at(span_id, "line")) ?? 0,
+        col: doc.u32_opt(doc.at(span_id, "col")) ?? 0,
+        end_line: doc.u32_opt(doc.at(span_id, "end_line")) ?? 0,
+        end_col: doc.u32_opt(doc.at(span_id, "end_col")) ?? 0,
+    }
+}
+
+pub fn doc_target_abi(doc: HirJsonDoc) -> u32 {
+    let ptr_bytes = doc.u32_opt(doc.at(doc.root, "pointer_bytes")) ?? 0
+    return 65536 + ptr_bytes
+}
+
+pub fn field_type_codec(type_ref: String, ui_signal_handle: bool) -> Option[u16] {
+    if type_ref == "bool" { return Some(CODEC_BOOL) }
+    if type_ref == "i32" { return Some(CODEC_I32) }
+    if type_ref == "i64" { return Some(CODEC_I64) }
+    if type_ref == "u32" { return Some(CODEC_U32) }
+    if type_ref == "u64" { return Some(CODEC_U64) }
+    if type_ref == "f32" { return Some(CODEC_F32) }
+    if type_ref == "f64" { return Some(CODEC_F64) }
+    if type_ref == "str" || type_ref == "string" { return Some(CODEC_GERMAN_STRING24) }
+    if ui_signal_handle { return Some(CODEC_SIGNAL_HANDLE8) }
+    return None
+}
+
+pub fn codec_native_alignment(codec: u16) -> u32 {
+    let w = codec_width(codec)
+    if codec == CODEC_SIGNAL_HANDLE8 { return 4 }
+    return if w > 8 { 8 } else { w }
+}
+
+pub fn align_up_offset(offset: u32, align: u32) -> u32 {
+    if align <= 1 { return offset }
+    return ((offset + align - 1) / align) * align
+}
+
+pub fn ascii_less_str(a: String, b: String) -> bool {
+    let ca = open_str(a)
+    let cb = open_str(b)
+    let n = if ca.len < cb.len { ca.len } else { cb.len }
+    let mut i: i64 = 0
+    while i < n {
+        let ba = str_byte(ca, i)
+        let bb = str_byte(cb, i)
+        if ba != bb { return ba < bb }
+        i = i + 1
+    }
+    return ca.len < cb.len
+}
+
+// ============================================================================
+// State Catalog Builder
+// ============================================================================
+
+struct StateLayoutEntry {
+    schema: String,
+    hash: u64,
+    width: u32,
+    align: u32,
+}
+
+fn snapshot_scalar_bytes(mut bits: u64, width: u32) -> String {
+    let buf = sb_new()
+    sb_byte(buf, 91)
+    let mut i: u32 = 0
+    while i < width {
+        if i > 0 { sb_byte(buf, 44) }
+        sb_str(buf, fmt_u64(bits & 255))
+        bits = bits >> 8
+        i = i + 1
+    }
+    sb_byte(buf, 93)
+    return sb_finish(buf)
+}
+
+fn snapshot_raw_bytes(bytes: Vec[u8]) -> String {
+    let buf = sb_new()
+    sb_byte(buf, 91)
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        if i > 0 { sb_byte(buf, 44) }
+        sb_str(buf, fmt_u64((bytes.get(i) ?? 0) as u64))
+        i = i + 1
+    }
+    sb_byte(buf, 93)
+    return sb_finish(buf)
+}
+
+fn compute_enum_width(doc: HirJsonDoc, enum_id: i64) -> u32 {
+    match doc.u32_opt(doc.at(enum_id, "align")) {
+        Some(_) => { return 0 },
+        None => {},
+    }
+    let variants = doc.at(enum_id, "variants")
+    if doc.is_array(variants) {
+        let mut i: i64 = 0
+        while i < doc.arr_len(variants) {
+            let v = doc.arr_at(variants, i)
+            let pt = doc.at(v, "payload_types")
+            if doc.is_array(pt) && doc.arr_len(pt) > 0 {
+                return 0
+            }
+            i = i + 1
+        }
+    }
+    let repr = doc.text_or(doc.at(enum_id, "repr"), "native")
+    if repr == "native" { return 36 }
+    if repr == "u8" { return 1 }
+    if repr == "u16" { return 2 }
+    if repr == "u64" { return 0 }
+    return 4
+}
+
+struct ResolvedFieldType {
+    has_codec: bool,
+    codec: u16,
+    nested_id: i64,
+    enum_width: u32,
+}
+
+struct StateCatalogBuilder {
+    doc: HirJsonDoc,
+    types_by_ref: HashMap[String, i64],
+    roots_by_name: HashMap[String, i64],
+    enum_widths: HashMap[String, u32],
+    layouts: HashMap[String, StateLayoutEntry],
+    diagnostics: Vec[UiDiagnostic],
+}
+
+fn sc_field_type(b: StateCatalogBuilder, field_id: i64) -> ResolvedFieldType {
+    let ref_str = b.doc.text(b.doc.at(field_id, "type_ref"))
+    match b.enum_widths.get(ref_str) {
+        Some(ew) => {
+            return ResolvedFieldType { has_codec: true, codec: CODEC_ENUM_TAG32, nested_id: -1, enum_width: ew }
+        },
+        None => {},
+    }
+    let qname = match b.types_by_ref.get(ref_str) {
+        Some(tid) => b.doc.text(b.doc.at(tid, "qualified_name")),
+        None => "",
+    }
+    match field_type_codec(ref_str, qname == "x.ui.SignalHandle") {
+        Some(c) => {
+            return ResolvedFieldType { has_codec: true, codec: c, nested_id: -1, enum_width: 0 }
+        },
+        None => {},
+    }
+    match b.roots_by_name.get(qname) {
+        Some(nid) => {
+            return ResolvedFieldType { has_codec: false, codec: 0, nested_id: nid, enum_width: 0 }
+        },
+        None => {},
+    }
+    return ResolvedFieldType { has_codec: false, codec: 0, nested_id: -1, enum_width: 0 }
+}
+
+fn sc_encode_default(b: StateCatalogBuilder, field_id: i64, term_id: i64, depth: u32) -> Option[String] {
+    if depth >= 96 { return None }
+    let ft = sc_field_type(b, field_id)
+    let op = b.doc.text(doc_operand(b.doc, term_id, 0))
+    if ft.nested_id >= 0 {
+        let expected_link = b.doc.text(b.doc.at(ft.nested_id, "link_name"))
+        if op != "struct" || b.doc.text(doc_operand(b.doc, term_id, 1)) != expected_link {
+            return None
+        }
+        let members = b.doc.at(ft.nested_id, "fields")
+        let out_buf = sb_new()
+        sb_byte(out_buf, 123)
+        let mut mi: i64 = 0
+        while mi < b.doc.arr_len(members) {
+            let member = b.doc.arr_at(members, mi)
+            let mname = b.doc.text(b.doc.at(member, "name"))
+            let target_key = mname + "="
+            let mut val_opt: Option[String] = None
+            let mut ti: i64 = 2
+            while ti + 1 < b.doc.arr_len(term_id) {
+                if b.doc.text(doc_operand(b.doc, term_id, ti)) == target_key {
+                    val_opt = sc_encode_default(b, member, doc_operand(b.doc, term_id, ti + 1), depth + 1)
+                    break
+                }
+                ti = ti + 2
+            }
+            let Some(encoded_val) = val_opt else { return None }
+            if mi > 0 { sb_byte(out_buf, 44) }
+            sb_str(out_buf, quote_ui_json(mname) + ":" + encoded_val)
+            mi = mi + 1
+        }
+        sb_byte(out_buf, 125)
+        return Some(sb_finish(out_buf))
+    }
+
+    if !ft.has_codec || ft.codec == CODEC_SIGNAL_HANDLE8 {
+        return None
+    }
+    if ft.codec == CODEC_GERMAN_STRING24 && op == "str" {
+        let Some(raw_bytes) = decode_kir_string_bytes(b.doc.text(doc_operand(b.doc, term_id, 1))) else {
+            return None
+        }
+        return Some(snapshot_raw_bytes(raw_bytes))
+    }
+    if op != "int" && op != "scalar" && op != "bool" && op != "enum" {
+        return None
+    }
+    let idx: i64 = if op == "enum" { 3 } else if op == "scalar" { 2 } else { 1 }
+    let text = b.doc.text(doc_operand(b.doc, term_id, idx))
+    if text == "" { return None }
+    let mut bits_opt: Option[u64] = None
+    if ft.codec == CODEC_F32 {
+        match parse_f32_bits_any(text) {
+            Some(b32) => { bits_opt = Some(b32 as u64) },
+            None => {},
+        }
+    } else if ft.codec == CODEC_F64 {
+        bits_opt = parse_f64_bits_any(text)
+    } else {
+        bits_opt = parse_u64_wrapping_int_str(text)
+    }
+    let Some(bits) = bits_opt else { return None }
+    return Some(snapshot_scalar_bytes(bits, codec_width(ft.codec)))
+}
+
+fn sc_location(doc: HirJsonDoc, record_id: i64, field_id: i64) -> SourceSpan {
+    let target = if field_id >= 0 { field_id } else { record_id }
+    let anns = doc.at(target, "annotations")
+    if doc.is_array(anns) {
+        let mut i: i64 = 0
+        while i < doc.arr_len(anns) {
+            let item = doc.arr_at(anns, i)
+            let sp = doc_source_span(doc, doc.at(item, "span"))
+            if sp.file != "" { return sp }
+            i = i + 1
+        }
+    }
+    let state_ann = doc_find_annotation(doc, record_id, "x.ui.state")
+    if state_ann >= 0 {
+        return doc_source_span(doc, doc.at(state_ann, "span"))
+    }
+    return SourceSpan {
+        file: doc.text(doc.at(record_id, "file")),
+        line: 0,
+        col: 0,
+        end_line: 0,
+        end_col: 0,
+    }
+}
+
+fn sc_describe(mut b: StateCatalogBuilder, record_id: i64) -> (StateCatalogBuilder, StateLayoutEntry) {
+    let name = b.doc.text(b.doc.at(record_id, "qualified_name"))
+    match b.layouts.get(name) {
+        Some(existing) => { return (b, existing) },
+        None => {},
+    }
+    let placeholder = StateLayoutEntry { schema: "", hash: 0, width: 0, align: 1 }
+    let _ = b.layouts.insert(name, placeholder)
+
+    let fields_arr = b.doc.at(record_id, "fields")
+    if b.doc.flag(b.doc.at(record_id, "is_generic")) {
+        b.diagnostics.push(make_ui_diagnostic(
+            "E_UI_STATE_LAYOUT",
+            "`@state` requires a concrete struct layout",
+            sc_location(b.doc, record_id, -1),
+        ))
+        return (b, placeholder)
+    }
+
+    let repr = b.doc.text_or(b.doc.at(record_id, "repr"), "native")
+    let mut has_field_align = false
+    let mut fi: i64 = 0
+    while fi < b.doc.arr_len(fields_arr) {
+        let fld = b.doc.arr_at(fields_arr, fi)
+        if doc_find_annotation(b.doc, fld, "align") >= 0 {
+            has_field_align = true
+            break
+        }
+        fi = fi + 1
+    }
+    if (repr != "native" && repr != "c") || doc_find_annotation(b.doc, record_id, "align") >= 0 || has_field_align {
+        b.diagnostics.push(make_ui_diagnostic(
+            "E_UI_STATE_LAYOUT",
+            "`@state` requires a plain struct layout",
+            sc_location(b.doc, record_id, -1),
+        ))
+        return (b, placeholder)
+    }
+
+    let identity = quote_ui_json(name)
+    let hash_buf = sb_new()
+    sb_str(hash_buf, "kova.state_layout.v1:" + identity)
+    let desc_buf = sb_new()
+    let mut desc_count: i64 = 0
+    let mut offset: u32 = 0
+    let mut struct_align: u32 = 1
+
+    fi = 0
+    while fi < b.doc.arr_len(fields_arr) {
+        let fld = b.doc.arr_at(fields_arr, fi)
+        let ft = sc_field_type(b, fld)
+        let field_name = quote_ui_json(b.doc.text(b.doc.at(fld, "name")))
+        let mut dependency = ""
+        let mut reference = ""
+        let mut codec_str = "null"
+        let mut width: u32 = 0
+        let mut align: u32 = 1
+
+        if ft.has_codec {
+            codec_str = fmt_u64(ft.codec as u64)
+            width = if ft.enum_width != 0 { ft.enum_width } else { codec_width(ft.codec) }
+            align = if ft.enum_width != 0 {
+                if width < 4 { width } else { 4 }
+            } else {
+                codec_native_alignment(ft.codec)
+            }
+        } else if ft.nested_id >= 0 {
+            let (b1, child) = sc_describe(b, ft.nested_id)
+            b = b1
+            if child.schema == "" {
+                if b.diagnostics.is_empty() {
+                    b.diagnostics.push(make_ui_diagnostic(
+                        "E_UI_STATE_LAYOUT",
+                        "recursive state layout",
+                        sc_location(b.doc, record_id, fld),
+                    ))
+                }
+                let _ = sb_finish(hash_buf)
+                let _ = sb_finish(desc_buf)
+                return (b, placeholder)
+            }
+            width = child.width
+            align = child.align
+            let nested_qname = b.doc.text(b.doc.at(ft.nested_id, "qualified_name"))
+            reference = ",\"nested_type\":" + quote_ui_json(nested_qname)
+            dependency = ",\"nested_fingerprint\":" + fmt_u64(child.hash)
+        } else {
+            let disp_type = b.doc.text(b.doc.at(fld, "type"))
+            b.diagnostics.push(make_ui_diagnostic(
+                "E_UI_STATE_LAYOUT",
+                "state field " + field_name + " has no snapshot codec for " + disp_type,
+                sc_location(b.doc, record_id, fld),
+            ))
+            let _ = sb_finish(hash_buf)
+            let _ = sb_finish(desc_buf)
+            return (b, placeholder)
+        }
+
+        offset = align_up_offset(offset, align)
+        let descriptor = "{\"declaring_type\":" + identity +
+                         ",\"field_name\":" + field_name +
+                         ",\"codec_id\":" + codec_str +
+                         ",\"offset\":" + fmt_u64(offset as u64) +
+                         ",\"width\":" + fmt_u64(width as u64) +
+                         ",\"align\":" + fmt_u64(align as u64) + reference
+        sb_str(hash_buf, descriptor + dependency + "}")
+
+        let has_default = b.doc.flag(b.doc.at(fld, "has_default"))
+        let mut default_value = "null"
+        if has_default {
+            let enc_opt = sc_encode_default(b, fld, b.doc.at(fld, "default_value"), 0)
+            let eval_err = b.doc.text(b.doc.at(fld, "default_eval_error"))
+            match enc_opt {
+                Some(ev) => {
+                    if eval_err != "" {
+                        b.diagnostics.push(make_ui_diagnostic(
+                            "E_UI_STATE_DEFAULT",
+                            "state default cannot be encoded as snapshot bytes",
+                            sc_location(b.doc, record_id, fld),
+                        ))
+                    } else {
+                        default_value = ev
+                    }
+                },
+                None => {
+                    b.diagnostics.push(make_ui_diagnostic(
+                        "E_UI_STATE_DEFAULT",
+                        "state default cannot be encoded as snapshot bytes",
+                        sc_location(b.doc, record_id, fld),
+                    ))
+                },
+            }
+        }
+
+        if desc_count > 0 { sb_byte(desc_buf, 44) }
+        desc_count = desc_count + 1
+        let is_sig = ft.has_codec && ft.codec == CODEC_SIGNAL_HANDLE8
+        sb_str(desc_buf, descriptor +
+                         ",\"is_signal\":" + (if is_sig { "true" } else { "false" }) +
+                         ",\"required\":true,\"has_default\":" + (if has_default { "true" } else { "false" }) +
+                         ",\"default_value\":" + default_value + "}")
+
+        offset = offset + width
+        if align > struct_align { struct_align = align }
+        fi = fi + 1
+    }
+
+    let final_width = align_up_offset(offset, struct_align)
+    let final_hash = ui_fnv1a_64(sb_finish(hash_buf))
+    let descriptors_str = sb_finish(desc_buf)
+    let final_schema = "{\"declaring_type\":" + identity +
+                       ",\"state_layout_fingerprint\":" + fmt_u64(final_hash) +
+                       ",\"width\":" + fmt_u64(final_width as u64) +
+                       ",\"align\":" + fmt_u64(struct_align as u64) +
+                       ",\"fields\":[" + descriptors_str + "]}"
+    let completed = StateLayoutEntry {
+        schema: final_schema,
+        hash: final_hash,
+        width: final_width,
+        align: struct_align,
+    }
+    let _ = b.layouts.insert(name, completed)
+    return (b, completed)
+}
+
+pub fn build_state_catalog(doc: HirJsonDoc) -> StateCatalogResult {
+    let abi = doc_target_abi(doc)
+    let types_by_ref = HashMap[String, i64].new()
+    let roots_by_name = HashMap[String, i64].new()
+    let root_names = Vec[String].new()
+
+    let structs_arr = doc.at(doc.root, "structs")
+    if doc.is_array(structs_arr) {
+        let mut i: i64 = 0
+        while i < doc.arr_len(structs_arr) {
+            let rec = doc.arr_at(structs_arr, i)
+            let tref = doc.text(doc.at(rec, "type_ref"))
+            let _ = types_by_ref.insert(tref, rec)
+            if doc_find_annotation(doc, rec, "x.ui.state") >= 0 {
+                let qname = doc.text(doc.at(rec, "qualified_name"))
+                if !roots_by_name.contains(qname) {
+                    root_names.push(qname)
+                }
+                let _ = roots_by_name.insert(qname, rec)
+            }
+            i = i + 1
+        }
+    }
+    root_names.sort_by(ascii_less_str)
+
+    let enum_widths = HashMap[String, u32].new()
+    let enums_arr = doc.at(doc.root, "enums")
+    if doc.is_array(enums_arr) {
+        let mut i: i64 = 0
+        while i < doc.arr_len(enums_arr) {
+            let rec = doc.arr_at(enums_arr, i)
+            let w = compute_enum_width(doc, rec)
+            if w != 0 {
+                let _ = enum_widths.insert(doc.text(doc.at(rec, "type_ref")), w)
+            }
+            i = i + 1
+        }
+    }
+
+    let mut builder = StateCatalogBuilder {
+        doc: doc,
+        types_by_ref: types_by_ref,
+        roots_by_name: roots_by_name,
+        enum_widths: enum_widths,
+        layouts: HashMap[String, StateLayoutEntry].new(),
+        diagnostics: Vec[UiDiagnostic].new(),
+    }
+
+    let schemas_buf = sb_new()
+    let hashes_buf = sb_new()
+    let mut emitted_count: i64 = 0
+    let mut ri: i64 = 0
+    while ri < root_names.len() {
+        let rname = root_names.get(ri) ?? ""
+        let rec_id = builder.roots_by_name.get(rname) ?? -1
+        if rec_id >= 0 {
+            let (b1, layout) = sc_describe(builder, rec_id)
+            builder = b1
+            if layout.schema != "" {
+                if emitted_count > 0 {
+                    sb_byte(schemas_buf, 44)
+                    sb_byte(hashes_buf, 44)
+                }
+                emitted_count = emitted_count + 1
+                sb_str(schemas_buf, layout.schema)
+                sb_str(hashes_buf, fmt_u64(layout.hash))
+            }
+        }
+        ri = ri + 1
+    }
+
+    let schemas_inner = sb_finish(schemas_buf)
+    let hashes_inner = sb_finish(hashes_buf)
+    if root_names.is_empty() || !builder.diagnostics.is_empty() {
+        return StateCatalogResult {
+            schemas_json: "",
+            catalog_jsonl: "",
+            state_layout_fingerprint: 0,
+            target_abi_id: abi,
+            diagnostics: builder.diagnostics,
+        }
+    }
+
+    let abi_str = fmt_u64(abi as u64)
+    let fp = ui_fnv1a_64("kova.state_catalog.v1:" + abi_str + ":" + hashes_inner)
+    let schemas_json = "[" + schemas_inner + "]"
+    let catalog_jsonl = "{\"schema\":\"kova.ui_state_schemas.v1\",\"target_abi_id\":" + abi_str +
+                        ",\"state_layout_fingerprint\":" + fmt_u64(fp) +
+                        ",\"ui_state_schemas\":" + schemas_json + "}\n"
+    return StateCatalogResult {
+        schemas_json: schemas_json,
+        catalog_jsonl: catalog_jsonl,
+        state_layout_fingerprint: fp,
+        target_abi_id: abi,
+        diagnostics: builder.diagnostics,
+    }
+}

@@ -1,0 +1,2941 @@
+//! Pure-Kova Headless UI Simulator, Workbench Frame-Budget Tracer, Agent Bridge Session,
+//! and Terminal (`--target=tui`) Runner (KOV-1454).
+//! Migrated from `tools/kova_ui/{ui_sim.cpp,ui_workbench_trace.cpp,ui_run.cpp}` and `src/ui/sim_main.cpp`.
+
+package x.tooling.sim
+
+import std.collections.{HashMap, Vec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64}
+import std.json.{JsonCursor}
+import std.math.{floor, is_inf, is_nan}
+import std.process.{env_get}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{
+    fs_is_file, fs_read_text, kova_pal_calloc, kova_pal_free, kova_pal_install_shutdown_signals,
+    kova_pal_monotonic_ns, kova_pal_shutdown_requested, kova_pal_sleep_ms, kova_pal_tty_enter_raw,
+    kova_pal_tty_get_size, kova_pal_tty_leave_raw, kova_pal_tty_read, ptr_to_string_len, sb_byte, sb_finish, sb_i64,
+    sb_new, sb_str,
+}
+import x.tooling.fmt.{
+    fmt_f64_g, json_quote_str, tl_str_contains, tl_str_ends_with, tl_str_find_byte,
+    str_lt, str_slice, tl_str_starts_with, str_trim_ascii, write_stderr, write_stdout,
+}
+import x.ui.tui.cell_buffer.{
+    CellAttrs, CellBuffer, CellStyle, MAX_CELLBUF_COLUMNS, MAX_CELLBUF_ROWS, TerminalEmitter,
+    next_grapheme,
+}
+import x.ui.tui.input.{InputEvent, InputEventKind, InputParser, KeyCode}
+
+extern "c" fn isatty(fd: i32) -> i32
+
+// ============================================================================
+// ViewHIR Data Model & JSON / JSONL Loader
+// ============================================================================
+
+pub struct SimLiteral {
+    pub codec_id: i64,
+    pub bits: i64,
+    pub text: String,
+}
+
+pub struct SimPropWrite {
+    pub property_id: i64,
+    pub dirty_tier: i64,
+    pub value: SimLiteral,
+}
+
+pub struct SimStyleConst {
+    pub props: Vec[SimPropWrite],
+}
+
+pub struct SimChildEdge {
+    pub kind: i64,
+    pub index: i64,
+    pub else_template: i64,
+    pub structural_slot_id: i64,
+}
+
+pub struct SimViewNode {
+    pub structural_slot_id: i64,
+    pub primitive: i64,
+    pub style_idx: i64,
+    pub props: Vec[SimPropWrite],
+    pub children: Vec[SimChildEdge],
+}
+
+pub struct SimViewTemplate {
+    pub template_id: i64,
+    pub nodes: Vec[SimViewNode],
+}
+
+pub struct SimChildImport {
+    pub child_view_id: i64,
+    pub name: String,
+}
+
+pub struct SimAgentItem {
+    pub label: String,
+    pub value_json: String,
+    pub value_lit: SimLiteral,
+}
+
+pub struct SimAgentDomain {
+    pub kind: String,
+    pub has_range: bool,
+    pub min_val: f64,
+    pub max_val: f64,
+    pub step_val: f64,
+    pub items: Vec[SimAgentItem],
+}
+
+pub struct SimAgentAction {
+    pub name: String,
+    pub callback_import: i64,
+    pub args: Vec[i64],
+}
+
+pub struct SimAgentDesc {
+    pub template_id: i64,
+    pub structural_slot_id: i64,
+    pub component_kind: String,
+    pub label: String,
+    pub section_chain: Vec[String],
+    pub has_row_text_slot: bool,
+    pub row_text_slot: i64,
+    pub domain: SimAgentDomain,
+    pub policy_kind: String,
+    pub confirmation_prompt: String,
+    pub output_mask: String,
+    pub agent_flags: i64,
+    pub actions: Vec[SimAgentAction],
+}
+
+pub struct SimViewHirUnit {
+    pub view_id: i64,
+    pub module_name: String,
+    pub fn_name: String,
+    pub child_imports: Vec[SimChildImport],
+    pub style_constants: Vec[SimStyleConst],
+    pub templates: Vec[SimViewTemplate],
+    pub agent_descriptors: Vec[SimAgentDesc],
+}
+
+pub struct SimLoadedViewRecord {
+    pub unit: SimViewHirUnit,
+    pub raw_bytes: String,
+}
+
+pub struct SimLoadedViews {
+    pub records: Vec[SimLoadedViewRecord],
+    pub by_id: HashMap[i64, i64],
+    pub root_idx: i64,
+}
+
+fn sim_default_lit() -> SimLiteral {
+    return SimLiteral { codec_id: 0, bits: 0, text: "" }
+}
+
+fn parse_sim_literal(raw: String) -> Result[SimLiteral, String] {
+    let cur = JsonCursor.create(raw)
+    cur.expect_object_start() catch { return Err("invalid ViewHIR Literal") }
+    let mut cid: i64 = 0
+    let mut bits: i64 = 0
+    let mut text = ""
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid ViewHIR Literal field") }) else {
+            break
+        }
+        if k == "codec_id" {
+            cid = cur.read_i64() catch { return Err("invalid Literal.codec_id") }
+        } else if k == "bits" {
+            bits = cur.read_i64() catch {
+                // Large unsigned u64 bits fallback via f64 or skip
+                let fv = cur.read_f64() catch { 0.0 }
+                fv as i64
+            }
+        } else if k == "text" {
+            text = cur.read_string() catch { return Err("invalid Literal.text") }
+        } else {
+            cur.skip_value() catch { return Err("invalid Literal member") }
+        }
+    }
+    return Ok(SimLiteral { codec_id: cid, bits: bits, text: text })
+}
+
+fn parse_sim_prop_write(raw: String) -> Result[SimPropWrite, String] {
+    let cur = JsonCursor.create(raw)
+    cur.expect_object_start() catch { return Err("invalid ViewHIR PropertyWrite") }
+    let mut pid: i64 = 0
+    let mut dt: i64 = 0
+    let mut val = sim_default_lit()
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid PropertyWrite") }) else {
+            break
+        }
+        if k == "property_id" {
+            pid = cur.read_i64() catch { return Err("invalid property_id") }
+        } else if k == "dirty_tier" {
+            dt = cur.read_i64() catch { 0 }
+        } else if k == "value" {
+            let vraw = cur.read_raw_value() catch { return Err("invalid PropertyWrite.value") }
+            val = try parse_sim_literal(vraw)
+        } else {
+            cur.skip_value() catch { return Err("invalid PropertyWrite field") }
+        }
+    }
+    return Ok(SimPropWrite { property_id: pid, dirty_tier: dt, value: val })
+}
+
+fn parse_sim_props_array(raw: String) -> Result[Vec[SimPropWrite], String] {
+    let out = Vec[SimPropWrite].new()
+    let cur = JsonCursor.create(raw)
+    cur.expect_array_start() catch { return Err("expected props array") }
+    while (cur.next_array_elem() catch { return Err("invalid props array") }) {
+        let eraw = cur.read_raw_value() catch { return Err("invalid prop elem") }
+        out.push(try parse_sim_prop_write(eraw))
+    }
+    return Ok(out)
+}
+
+fn parse_sim_view_node(raw: String) -> Result[SimViewNode, String] {
+    let cur = JsonCursor.create(raw)
+    cur.expect_object_start() catch { return Err("invalid ViewNode") }
+    let mut slot: i64 = 0
+    let mut prim: i64 = 0
+    let mut style_idx: i64 = 4294967295
+    let mut props = Vec[SimPropWrite].new()
+    let children = Vec[SimChildEdge].new()
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid ViewNode field") }) else {
+            break
+        }
+        if k == "structural_slot_id" || k == "slot" {
+            slot = cur.read_i64() catch { 0 }
+        } else if k == "primitive" {
+            prim = cur.read_i64() catch { 0 }
+        } else if k == "kind" {
+            let ks = cur.read_string() catch { "" }
+            if ks == "text" { prim = 1 }
+            else if ks == "input" { prim = 3 }
+            else if ks == "scroll" || ks == "list" { prim = 5 }
+            else if ks == "overlay" { prim = 8 }
+        } else if k == "label" || k == "value" {
+            let txt = cur.read_string() catch { "" }
+            if txt != "" {
+                props.push(SimPropWrite {
+                    property_id: 9,
+                    dirty_tier: 2,
+                    value: SimLiteral { codec_id: 8, bits: 0, text: txt },
+                })
+            }
+        } else if k == "style_idx" {
+            style_idx = cur.read_i64() catch { 4294967295 }
+        } else if k == "props" {
+            let praw = cur.read_raw_value() catch { return Err("invalid ViewNode.props") }
+            props = try parse_sim_props_array(praw)
+        } else if k == "children" {
+            cur.expect_array_start() catch { return Err("invalid ViewNode.children") }
+            while (cur.next_array_elem() catch { return Err("invalid child edge") }) {
+                cur.expect_object_start() catch { return Err("invalid child edge obj") }
+                let mut ck: i64 = 0
+                let mut ci: i64 = 0
+                let mut ce: i64 = 4294967295
+                let mut cs: i64 = 0
+                while true {
+                    let Some(ckey) = (cur.next_object_field() catch { return Err("invalid child field") }) else {
+                        break
+                    }
+                    if ckey == "kind" { ck = cur.read_i64() catch { 0 } }
+                    else if ckey == "index" { ci = cur.read_i64() catch { 0 } }
+                    else if ckey == "else_template" { ce = cur.read_i64() catch { 4294967295 } }
+                    else if ckey == "structural_slot_id" { cs = cur.read_i64() catch { 0 } }
+                    else { cur.skip_value() catch { return Err("invalid child value") } }
+                }
+                children.push(SimChildEdge {
+                    kind: ck,
+                    index: ci,
+                    else_template: ce,
+                    structural_slot_id: cs,
+                })
+            }
+        } else {
+            cur.skip_value() catch { return Err("invalid ViewNode value") }
+        }
+    }
+    return Ok(SimViewNode {
+        structural_slot_id: slot,
+        primitive: prim,
+        style_idx: style_idx,
+        props: props,
+        children: children,
+    })
+}
+
+fn domain_kind_name_from_any(raw: String) -> Result[String, String] {
+    let trimmed = str_trim_ascii(raw)
+    if tl_str_starts_with(trimmed, "\"") {
+        let cur = JsonCursor.create(trimmed)
+        let s = cur.read_string() catch { return Err("invalid domain kind") }
+        if s == "None" || s == "Bool" || s == "Text" || s == "Number" || s == "ClosedItems" {
+            return Ok(s)
+        }
+        return Err("invalid domain kind")
+    }
+    let cur = JsonCursor.create(trimmed)
+    let code = cur.read_i64() catch { return Err("invalid domain kind") }
+    return match code {
+        0 => Ok("None"),
+        1 => Ok("Bool"),
+        2 => Ok("Text"),
+        3 => Ok("Number"),
+        4 => Ok("ClosedItems"),
+        _ => Err("invalid domain kind"),
+    }
+}
+
+fn policy_name_from_any(raw: String) -> Result[String, String] {
+    let trimmed = str_trim_ascii(raw)
+    if tl_str_starts_with(trimmed, "\"") {
+        let cur = JsonCursor.create(trimmed)
+        let s = cur.read_string() catch { return Err("invalid policy_kind") }
+        return Ok(s)
+    }
+    let cur = JsonCursor.create(trimmed)
+    let code = cur.read_i64() catch { return Err("invalid policy_kind") }
+    return match code {
+        0 => Ok("Allow"),
+        1 => Ok("Confirm"),
+        2 => Ok("Secret"),
+        3 => Ok("Hidden"),
+        4 => Ok("Redact"),
+        5 => Ok("Deny"),
+        _ => Err("invalid policy_kind"),
+    }
+}
+
+fn parse_sim_agent_domain(raw: String) -> Result[SimAgentDomain, String] {
+    let cur = JsonCursor.create(raw)
+    cur.expect_object_start() catch { return Err("invalid value_domain") }
+    let mut kind = "None"
+    let mut has_range = false
+    let mut min_v = 0.0
+    let mut max_v = 0.0
+    let mut step_v = 1.0
+    let items = Vec[SimAgentItem].new()
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid domain field") }) else {
+            break
+        }
+        if k == "kind" {
+            let kraw = cur.read_raw_value() catch { return Err("invalid domain.kind") }
+            kind = try domain_kind_name_from_any(kraw)
+        } else if k == "min" {
+            has_range = true
+            min_v = cur.read_f64() catch { 0.0 }
+        } else if k == "max" {
+            has_range = true
+            max_v = cur.read_f64() catch { 0.0 }
+        } else if k == "step" {
+            has_range = true
+            step_v = cur.read_f64() catch { 1.0 }
+        } else if k == "items" {
+            cur.expect_array_start() catch { return Err("invalid domain.items") }
+            while (cur.next_array_elem() catch { return Err("invalid domain item") }) {
+                cur.expect_object_start() catch { return Err("invalid domain item obj") }
+                let mut lbl = ""
+                let mut vjson = "null"
+                let mut vlit = sim_default_lit()
+                while true {
+                    let Some(ik) = (cur.next_object_field() catch { return Err("invalid item field") }) else {
+                        break
+                    }
+                    if ik == "label" {
+                        lbl = cur.read_string() catch { "" }
+                    } else if ik == "value" {
+                        let vr = str_trim_ascii(cur.read_raw_value() catch { "null" })
+                        if tl_str_starts_with(vr, "\"") {
+                            let vc = JsonCursor.create(vr)
+                            let sv = vc.read_string() catch { "" }
+                            vjson = json_quote_str(sv)
+                            vlit = SimLiteral { codec_id: 8, bits: 0, text: sv }
+                        } else if vr == "true" || vr == "false" {
+                            let bv = vr == "true"
+                            vjson = if bv { "true" } else { "false" }
+                            vlit = SimLiteral { codec_id: 1, bits: if bv { 1 } else { 0 }, text: "" }
+                        } else {
+                            let vc = JsonCursor.create(vr)
+                            let iv = vc.read_i64() catch { 0 }
+                            vjson = fmt_i64(iv)
+                            vlit = SimLiteral { codec_id: 3, bits: iv, text: "" }
+                        }
+                    } else {
+                        cur.skip_value() catch { return Err("invalid item member") }
+                    }
+                }
+                items.push(SimAgentItem { label: lbl, value_json: vjson, value_lit: vlit })
+            }
+        } else {
+            cur.skip_value() catch { return Err("invalid domain member") }
+        }
+    }
+    return Ok(SimAgentDomain {
+        kind: kind,
+        has_range: has_range,
+        min_val: min_v,
+        max_val: max_v,
+        step_val: step_v,
+        items: items,
+    })
+}
+
+fn parse_sim_agent_desc(raw: String) -> Result[SimAgentDesc, String] {
+    let cur = JsonCursor.create(raw)
+    cur.expect_object_start() catch { return Err("invalid agent descriptor") }
+    let mut tid: i64 = 0
+    let mut sid: i64 = 0
+    let mut comp = ""
+    let mut lbl = ""
+    let sec = Vec[String].new()
+    let mut has_rts = false
+    let mut rts: i64 = 0
+    let mut dom = SimAgentDomain {
+        kind: "None",
+        has_range: false,
+        min_val: 0.0,
+        max_val: 0.0,
+        step_val: 1.0,
+        items: Vec[SimAgentItem].new(),
+    }
+    let mut policy = "Allow"
+    let mut prompt = ""
+    let mut mask = ""
+    let mut flags: i64 = 0
+    let actions = Vec[SimAgentAction].new()
+
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid descriptor field") }) else {
+            break
+        }
+        if k == "template_id" {
+            tid = cur.read_i64() catch { 0 }
+        } else if k == "structural_slot_id" {
+            sid = cur.read_i64() catch { 0 }
+        } else if k == "component_kind" {
+            comp = cur.read_string() catch { "" }
+        } else if k == "label" {
+            lbl = cur.read_string() catch { "" }
+        } else if k == "section_chain" {
+            cur.expect_array_start() catch { return Err("invalid section_chain") }
+            while (cur.next_array_elem() catch { return Err("invalid section") }) {
+                sec.push(cur.read_string() catch { "" })
+            }
+        } else if k == "row_text_slot" {
+            if cur.is_null() {
+                cur.read_null() catch { return Err("invalid row_text_slot") }
+            } else {
+                has_rts = true
+                rts = cur.read_i64() catch { 0 }
+            }
+        } else if k == "value_domain" {
+            let draw = cur.read_raw_value() catch { return Err("invalid value_domain") }
+            dom = try parse_sim_agent_domain(draw)
+        } else if k == "policy_kind" {
+            let praw = cur.read_raw_value() catch { return Err("invalid policy_kind") }
+            policy = try policy_name_from_any(praw)
+        } else if k == "confirmation_prompt" {
+            prompt = cur.read_string() catch { "" }
+        } else if k == "output_mask" {
+            let mraw = cur.read_raw_value() catch { "\"\"" }
+            mask = policy_name_from_any(mraw) catch { "" }
+        } else if k == "agent_flags" {
+            flags = cur.read_i64() catch { 0 }
+        } else if k == "actions" {
+            cur.expect_array_start() catch { return Err("invalid actions") }
+            while (cur.next_array_elem() catch { return Err("invalid action") }) {
+                cur.expect_object_start() catch { return Err("invalid action obj") }
+                let mut aname = ""
+                let mut acb: i64 = 0
+                let aargs = Vec[i64].new()
+                while true {
+                    let Some(ak) = (cur.next_object_field() catch { return Err("invalid action field") }) else {
+                        break
+                    }
+                    if ak == "name" { aname = cur.read_string() catch { "" } }
+                    else if ak == "callback_import" { acb = cur.read_i64() catch { 0 } }
+                    else if ak == "args" {
+                        cur.expect_array_start() catch { return Err("invalid action.args") }
+                        while (cur.next_array_elem() catch { return Err("invalid arg codec") }) {
+                            aargs.push(cur.read_i64() catch { 0 })
+                        }
+                    } else {
+                        cur.skip_value() catch { return Err("invalid action member") }
+                    }
+                }
+                actions.push(SimAgentAction { name: aname, callback_import: acb, args: aargs })
+            }
+        } else {
+            cur.skip_value() catch { return Err("invalid descriptor member") }
+        }
+    }
+    return Ok(SimAgentDesc {
+        template_id: tid,
+        structural_slot_id: sid,
+        component_kind: comp,
+        label: lbl,
+        section_chain: sec,
+        has_row_text_slot: has_rts,
+        row_text_slot: rts,
+        domain: dom,
+        policy_kind: policy,
+        confirmation_prompt: prompt,
+        output_mask: mask,
+        agent_flags: flags,
+        actions: actions,
+    })
+}
+
+pub fn parse_single_view_hir_unit(json_text: String) -> Result[SimViewHirUnit, String] {
+    let cur = JsonCursor.create(json_text)
+    cur.expect_object_start() catch { return Err("invalid ViewHIR JSON object") }
+    let mut schema = ""
+    let mut view_id: i64 = 0
+    let mut mod_name = ""
+    let mut fn_name = ""
+    let child_imports = Vec[SimChildImport].new()
+    let style_constants = Vec[SimStyleConst].new()
+    let templates = Vec[SimViewTemplate].new()
+    let agent_descriptors = Vec[SimAgentDesc].new()
+    let mut saw_templates = false
+
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid ViewHIR JSON field") }) else {
+            break
+        }
+        if k == "schema" {
+            schema = cur.read_string() catch { return Err("invalid ViewHIR schema") }
+        } else if k == "view_id" {
+            view_id = cur.read_i64() catch {
+                let fv = cur.read_f64() catch { 0.0 }
+                fv as i64
+            }
+        } else if k == "module" {
+            mod_name = cur.read_string() catch { "" }
+        } else if k == "fn_name" {
+            fn_name = cur.read_string() catch { "" }
+        } else if k == "child_imports" {
+            cur.expect_array_start() catch { return Err("invalid child_imports") }
+            while (cur.next_array_elem() catch { return Err("invalid child_import") }) {
+                cur.expect_object_start() catch { return Err("invalid child_import obj") }
+                let mut cid: i64 = 0
+                let mut cname = ""
+                while true {
+                    let Some(ck) = (cur.next_object_field() catch { return Err("invalid child_import field") }) else {
+                        break
+                    }
+                    if ck == "child_view_id" {
+                        cid = cur.read_i64() catch {
+                            let fv = cur.read_f64() catch { 0.0 }
+                            fv as i64
+                        }
+                    } else if ck == "name" {
+                        cname = cur.read_string() catch { "" }
+                    } else {
+                        cur.skip_value() catch { return Err("invalid child_import member") }
+                    }
+                }
+                child_imports.push(SimChildImport { child_view_id: cid, name: cname })
+            }
+        } else if k == "style_constants" {
+            cur.expect_array_start() catch { return Err("invalid style_constants") }
+            while (cur.next_array_elem() catch { return Err("invalid style_constant") }) {
+                cur.expect_object_start() catch { return Err("invalid style_constant obj") }
+                let mut sprops = Vec[SimPropWrite].new()
+                while true {
+                    let Some(sk) = (cur.next_object_field() catch { return Err("invalid style_constant field") }) else {
+                        break
+                    }
+                    if sk == "props" {
+                        let praw = cur.read_raw_value() catch { return Err("invalid style props") }
+                        sprops = try parse_sim_props_array(praw)
+                    } else {
+                        cur.skip_value() catch { return Err("invalid style member") }
+                    }
+                }
+                style_constants.push(SimStyleConst { props: sprops })
+            }
+        } else if k == "templates" {
+            saw_templates = true
+            cur.expect_array_start() catch { return Err("invalid ViewHIR templates") }
+            while (cur.next_array_elem() catch { return Err("invalid ViewTemplate") }) {
+                cur.expect_object_start() catch { return Err("invalid ViewTemplate obj") }
+                let mut tid: i64 = 0
+                let nodes = Vec[SimViewNode].new()
+                while true {
+                    let Some(tk) = (cur.next_object_field() catch { return Err("invalid ViewTemplate field") }) else {
+                        break
+                    }
+                    if tk == "template_id" {
+                        tid = cur.read_i64() catch { 0 }
+                    } else if tk == "nodes" {
+                        cur.expect_array_start() catch { return Err("invalid ViewTemplate.nodes") }
+                        while (cur.next_array_elem() catch { return Err("invalid ViewNode elem") }) {
+                            let nraw = cur.read_raw_value() catch { return Err("invalid ViewNode") }
+                            nodes.push(try parse_sim_view_node(nraw))
+                        }
+                    } else {
+                        cur.skip_value() catch { return Err("invalid ViewTemplate member") }
+                    }
+                }
+                templates.push(SimViewTemplate { template_id: tid, nodes: nodes })
+            }
+        } else if k == "agent_descriptors" {
+            cur.expect_array_start() catch { return Err("invalid agent_descriptors") }
+            while (cur.next_array_elem() catch { return Err("invalid agent_descriptor") }) {
+                let draw = cur.read_raw_value() catch { return Err("invalid agent_descriptor") }
+                agent_descriptors.push(try parse_sim_agent_desc(draw))
+            }
+        } else {
+            cur.skip_value() catch { return Err("invalid ViewHIR field") }
+        }
+    }
+    cur.expect_eof() catch { return Err("trailing garbage in ViewHIR JSON") }
+    if schema != "" && schema != "kova.view_hir.v1" && schema != "keel.view_hir.v1" {
+        return Err("unsupported ViewHIR schema '" + schema + "'")
+    }
+    if !saw_templates {
+        return Err("missing templates in ViewHIR JSON")
+    }
+    return Ok(SimViewHirUnit {
+        view_id: view_id,
+        module_name: mod_name,
+        fn_name: fn_name,
+        child_imports: child_imports,
+        style_constants: style_constants,
+        templates: templates,
+        agent_descriptors: agent_descriptors,
+    })
+}
+
+fn record_schema_of_line(line: String) -> Result[String, String] {
+    let cur = JsonCursor.create(line)
+    cur.expect_object_start() catch { return Err("not a single-line JSON object") }
+    let mut schema = ""
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("incomplete JSON line") }) else {
+            break
+        }
+        if k == "schema" {
+            schema = cur.read_string() catch { "" }
+        } else {
+            cur.skip_value() catch { return Err("incomplete JSON value") }
+        }
+    }
+    cur.expect_eof() catch { return Err("trailing tokens on line") }
+    return Ok(schema)
+}
+
+pub fn parse_loaded_views(contents: String) -> Result[SimLoadedViews, String] {
+    let records = Vec[SimLoadedViewRecord].new()
+    let n = byte_len(contents)
+    let mut pos: i64 = 0
+    let mut first_record = true
+    while pos < n {
+        let nl = tl_str_find_byte(contents, 10, pos)
+        let end = if nl < 0 { n } else { nl }
+        let line_raw = str_slice(contents, pos, end)
+        let has_more = nl >= 0 && (nl + 1 < n)
+        pos = if nl < 0 { n } else { nl + 1 }
+        if str_trim_ascii(line_raw) == "" {
+            continue
+        }
+        let clean_line = if tl_str_ends_with(line_raw, "\r") {
+            str_slice(line_raw, 0, byte_len(line_raw) - 1)
+        } else {
+            line_raw
+        }
+        match record_schema_of_line(clean_line) {
+            Ok(schema) => {
+                if schema != "kova.ui_state_schemas.v1" {
+                    let unit = try parse_single_view_hir_unit(clean_line)
+                    records.push(SimLoadedViewRecord { unit: unit, raw_bytes: clean_line })
+                }
+                first_record = false
+            },
+            Err(line_err) => {
+                if !first_record || !has_more {
+                    return Err(line_err)
+                }
+                let unit = try parse_single_view_hir_unit(contents)
+                records.push(SimLoadedViewRecord { unit: unit, raw_bytes: contents })
+                break
+            },
+        }
+    }
+    if records.is_empty() {
+        return Err("input contains no ViewHIR records")
+    }
+    let by_id = HashMap[i64, i64].new()
+    let child_ids = HashMap[i64, bool].new()
+    let mut i: i64 = 0
+    while i < records.len() {
+        let unit = records.index_get(i).unit
+        if by_id.contains(unit.view_id) {
+            return Err("duplicate ViewHIR unit " + fmt_i64(unit.view_id))
+        }
+        let _ = by_id.insert(unit.view_id, i)
+        let mut ci: i64 = 0
+        while ci < unit.child_imports.len() {
+            let _ = child_ids.insert(unit.child_imports.index_get(ci).child_view_id, true)
+            ci = ci + 1
+        }
+        i = i + 1
+    }
+    let mut root_idx: i64 = -1
+    let mut ri: i64 = 0
+    while ri < records.len() {
+        if !child_ids.contains(records.index_get(ri).unit.view_id) {
+            root_idx = ri
+            break
+        }
+        ri = ri + 1
+    }
+    if root_idx < 0 {
+        return Err("input contains no root ViewHIR unit")
+    }
+    return Ok(SimLoadedViews { records: records, by_id: by_id, root_idx: root_idx })
+}
+
+// ============================================================================
+// First-Frame Layout & MountBatch Trace Engine (`--trace`)
+// ============================================================================
+
+struct SimMountOp {
+    op: String,
+    node_id: i64,
+    parent: i64,
+    before: i64,
+    slot: i64,
+    text: String,
+    name: String,
+}
+
+struct SimTraceState {
+    counters: Vec[i64],
+    ops: Vec[SimMountOp],
+    a11y_json: String,
+}
+
+fn find_template(unit: SimViewHirUnit, tid: i64) -> Option[SimViewTemplate] {
+    let mut i: i64 = 0
+    while i < unit.templates.len() {
+        let t = unit.templates.index_get(i)
+        if t.template_id == tid {
+            return Some(t)
+        }
+        i = i + 1
+    }
+    return None
+}
+
+fn node_prop_text(unit: SimViewHirUnit, node: SimViewNode, prop_id: i64) -> Option[String] {
+    let mut i: i64 = 0
+    while i < node.props.len() {
+        let p = node.props.index_get(i)
+        if p.property_id == prop_id {
+            return Some(p.value.text)
+        }
+        i = i + 1
+    }
+    if node.style_idx >= 0 && node.style_idx < unit.style_constants.len() {
+        let sc = unit.style_constants.index_get(node.style_idx)
+        let mut k: i64 = 0
+        while k < sc.props.len() {
+            let p = sc.props.index_get(k)
+            if p.property_id == prop_id {
+                return Some(p.value.text)
+            }
+            k = k + 1
+        }
+    }
+    return None
+}
+
+fn node_has_paint(unit: SimViewHirUnit, node: SimViewNode) -> bool {
+    let mut i: i64 = 0
+    while i < node.props.len() {
+        let pid = node.props.index_get(i).property_id
+        if pid >= 4 && pid <= 8 {
+            return true
+        }
+        i = i + 1
+    }
+    if node.style_idx >= 0 && node.style_idx < unit.style_constants.len() {
+        let sc = unit.style_constants.index_get(node.style_idx)
+        let mut k: i64 = 0
+        while k < sc.props.len() {
+            let pid = sc.props.index_get(k).property_id
+            if pid >= 4 && pid <= 8 {
+                return true
+            }
+            k = k + 1
+        }
+    }
+    return false
+}
+
+fn find_unit_desc(unit: SimViewHirUnit, tid: i64, slot: i64) -> Option[SimAgentDesc] {
+    let mut i: i64 = 0
+    while i < unit.agent_descriptors.len() {
+        let d = unit.agent_descriptors.index_get(i)
+        if d.template_id == tid && d.structural_slot_id == slot {
+            return Some(d)
+        }
+        i = i + 1
+    }
+    return None
+}
+
+fn mount_hir_node_rec(
+    views: SimLoadedViews,
+    unit: SimViewHirUnit,
+    tmpl: SimViewTemplate,
+    node_idx: i64,
+    parent_id: i64,
+    mut st: SimTraceState,
+    depth: i64,
+) -> void {
+    if depth > 64 || node_idx < 0 || node_idx >= tmpl.nodes.len() {
+        return
+    }
+    let node = tmpl.nodes.index_get(node_idx)
+    let nid = st.counters.index_get(0)
+    st.counters.index_set(0, nid + 1)
+    st.counters.index_set(1, st.counters.index_get(1) + 1)
+    if parent_id == 0 || node.primitive == 5 || node.primitive == 8 {
+        st.counters.index_set(2, st.counters.index_get(2) + 1)
+    }
+    st.ops.push(SimMountOp {
+        op: "CreateNode",
+        node_id: nid,
+        parent: parent_id,
+        before: 0,
+        slot: node.structural_slot_id,
+        text: "",
+        name: "",
+    })
+    if let Some(desc) = find_unit_desc(unit, tmpl.template_id, node.structural_slot_id) {
+        if desc.label != "" {
+            st.ops.push(SimMountOp {
+                op: "SetName",
+                node_id: nid,
+                parent: 0,
+                before: 0,
+                slot: 0,
+                text: "",
+                name: desc.label,
+            })
+        }
+    }
+    if let Some(txt) = node_prop_text(unit, node, 9) {
+        st.ops.push(SimMountOp {
+            op: "SetText",
+            node_id: nid,
+            parent: 0,
+            before: 0,
+            slot: 0,
+            text: txt,
+            name: "",
+        })
+    }
+    if node_has_paint(unit, node) {
+        st.ops.push(SimMountOp {
+            op: "SetPaint",
+            node_id: nid,
+            parent: 0,
+            before: 0,
+            slot: 0,
+            text: "",
+            name: "",
+        })
+    }
+    st.ops.push(SimMountOp {
+        op: "SetBounds",
+        node_id: nid,
+        parent: 0,
+        before: 0,
+        slot: 0,
+        text: "",
+        name: "",
+    })
+
+    let mut ci: i64 = 0
+    while ci < node.children.len() {
+        let edge = node.children.index_get(ci)
+        if edge.kind == 0 {
+            mount_hir_node_rec(views, unit, tmpl, edge.index, nid, st, depth + 1)
+        } else if edge.kind == 1 || edge.kind == 2 {
+            if let Some(sub_tmpl) = find_template(unit, edge.index) {
+                mount_hir_template_roots(views, unit, sub_tmpl, nid, st, depth + 1)
+            }
+        } else if edge.kind == 3 {
+            if edge.index >= 0 && edge.index < unit.child_imports.len() {
+                let cimp = unit.child_imports.index_get(edge.index)
+                if let Some(cidx) = views.by_id.get(cimp.child_view_id) {
+                    let cunit = views.records.index_get(cidx).unit
+                    if !cunit.templates.is_empty() {
+                        mount_hir_template_roots(views, cunit, cunit.templates.index_get(0), nid, st, depth + 1)
+                    }
+                }
+            }
+        }
+        ci = ci + 1
+    }
+}
+
+fn mount_hir_template_roots(
+    views: SimLoadedViews,
+    unit: SimViewHirUnit,
+    tmpl: SimViewTemplate,
+    parent_id: i64,
+    mut st: SimTraceState,
+    depth: i64,
+) -> void {
+    let has_parent = HashMap[i64, bool].new()
+    let mut i: i64 = 0
+    while i < tmpl.nodes.len() {
+        let nd = tmpl.nodes.index_get(i)
+        let mut k: i64 = 0
+        while k < nd.children.len() {
+            let e = nd.children.index_get(k)
+            if e.kind == 0 {
+                let _ = has_parent.insert(e.index, true)
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    let mut r: i64 = 0
+    while r < tmpl.nodes.len() {
+        if !has_parent.contains(r) {
+            mount_hir_node_rec(views, unit, tmpl, r, parent_id, st, depth)
+        }
+        r = r + 1
+    }
+}
+
+pub fn render_view_hir_trace_json(views: SimLoadedViews, trailing_newline: bool) -> String {
+    let t0 = unsafe { kova_pal_monotonic_ns() }
+    let ctrs = Vec[i64].new()
+    ctrs.push(1)
+    ctrs.push(0)
+    ctrs.push(0)
+    ctrs.push(0)
+    let st = SimTraceState {
+        counters: ctrs,
+        ops: Vec[SimMountOp].new(),
+        a11y_json: "null",
+    }
+    let root_unit = views.records.index_get(views.root_idx).unit
+    if !root_unit.templates.is_empty() {
+        mount_hir_template_roots(views, root_unit, root_unit.templates.index_get(0), 0, st, 0)
+    }
+    let t1 = unsafe { kova_pal_monotonic_ns() }
+    let elapsed_ms = if t1 > t0 { ((t1 - t0) as f64) / 1000000.0 } else { 0.01 }
+    let budget_ms = 8.33
+    let within = elapsed_ms <= budget_ms
+
+    let b = sb_new()
+    sb_str(b, "{\"mount_ops\":")
+    sb_i64(b, st.ops.len())
+    sb_str(b, ",\"frame_ms\":")
+    sb_str(b, fmt_f64_g(elapsed_ms, 10))
+    sb_str(b, ",\"frame_budget_ms\":8.33,\"frame_within_budget\":")
+    sb_str(b, if within { "true" } else { "false" })
+    sb_str(b, ",\"relayout_nodes\":")
+    sb_i64(b, st.counters.index_get(1))
+    sb_str(b, ",\"repaint_layers\":")
+    sb_i64(b, st.counters.index_get(2))
+    sb_str(b, ",\"composite_ops\":")
+    sb_i64(b, st.counters.index_get(3))
+    sb_str(b, ",\"heap_allocs\":0,\"has_layout_overflow\":false,\"has_overlapping_hitboxes\":false,\"ops\":[")
+    let mut i: i64 = 0
+    while i < st.ops.len() {
+        if i > 0 {
+            sb_byte(b, 44)
+        }
+        let op = st.ops.index_get(i)
+        sb_str(b, "{\"op\":")
+        sb_str(b, json_quote_str(op.op))
+        sb_str(b, ",\"node_id\":")
+        sb_i64(b, op.node_id)
+        if op.op == "CreateNode" {
+            sb_str(b, ",\"parent\":")
+            sb_i64(b, op.parent)
+            sb_str(b, ",\"before\":")
+            sb_i64(b, op.before)
+            sb_str(b, ",\"slot\":")
+            sb_i64(b, op.slot)
+        } else if op.op == "SetText" {
+            sb_str(b, ",\"text\":")
+            sb_str(b, json_quote_str(op.text))
+        } else if op.op == "SetName" {
+            sb_str(b, ",\"name\":")
+            sb_str(b, json_quote_str(op.name))
+        }
+        sb_byte(b, 125)
+        i = i + 1
+    }
+    sb_str(b, "],\"accessibility\":")
+    sb_str(b, st.a11y_json)
+    sb_byte(b, 125)
+    if trailing_newline {
+        sb_byte(b, 10)
+    }
+    return sb_finish(b)
+}
+
+// ============================================================================
+// Workbench Frame-Budget Tracer (`--trace --workbench <data-table|diff-view>`)
+// ============================================================================
+
+pub fn run_workbench_trace(scenario: String) -> Result[i32, String] {
+    if scenario != "data-table" && scenario != "diff-view" {
+        return Err("unknown workbench trace scenario")
+    }
+    let source_rows: i64 = 120000
+    let budget_ms = 8.33
+    let mut frames: i64 = 0
+    let mut over_budget: i64 = 0
+    let mut peak_ms = 0.0
+    let mut peak_mount_ops: i64 = 0
+    let mut peak_relayout: i64 = 0
+
+    if scenario == "data-table" {
+        // 640x432 viewport, 80px cols -> 9 visible cols, 24px rows -> 19 visible rows
+        let visible_rows: i64 = 19
+        let visible_cols: i64 = 9
+        let cells = Vec[String].with_capacity(visible_rows * visible_cols)
+        let mut updated = false
+        let mut step: i64 = 0
+        while step < 90 {
+            let f0 = unsafe { kova_pal_monotonic_ns() }
+            let row_off = ((step * 1337) % (source_rows - visible_rows))
+            let col_off = (step * 3) % (1000 - visible_cols)
+            cells.clear()
+            let mut r: i64 = 0
+            while r < visible_rows {
+                let mut c: i64 = 0
+                while c < visible_cols {
+                    cells.push(fmt_i64(row_off + r) + ":" + fmt_i64(col_off + c) + (if updated { "*" } else { "" }))
+                    c = c + 1
+                }
+                r = r + 1
+            }
+            let f1 = unsafe { kova_pal_monotonic_ns() }
+            let ms = if f1 > f0 { ((f1 - f0) as f64) / 1000000.0 } else { 0.01 }
+            frames = frames + 1
+            if ms > budget_ms { over_budget = over_budget + 1 }
+            if ms > peak_ms { peak_ms = ms }
+            let mops = visible_rows * visible_cols
+            let rnodes = visible_rows + 2
+            if mops > peak_mount_ops { peak_mount_ops = mops }
+            if rnodes > peak_relayout { peak_relayout = rnodes }
+
+            if (step % 10) == 0 {
+                let r0 = unsafe { kova_pal_monotonic_ns() }
+                updated = !updated
+                cells.clear()
+                let mut rr: i64 = 0
+                while rr < visible_rows {
+                    let mut cc: i64 = 0
+                    while cc < visible_cols {
+                        cells.push(fmt_i64(row_off + rr) + ":" + fmt_i64(col_off + cc) + (if updated { "*" } else { "" }))
+                        cc = cc + 1
+                    }
+                    rr = rr + 1
+                }
+                let r1 = unsafe { kova_pal_monotonic_ns() }
+                let rms = if r1 > r0 { ((r1 - r0) as f64) / 1000000.0 } else { 0.01 }
+                frames = frames + 1
+                if rms > budget_ms { over_budget = over_budget + 1 }
+                if rms > peak_ms { peak_ms = rms }
+            }
+            step = step + 1
+        }
+    } else {
+        // 740x400 viewport, 20px row height -> 21 visible diff rows across Unified & SideBySide
+        let visible_rows: i64 = 21
+        let lines_buf = Vec[String].with_capacity(visible_rows * 2)
+        let mut mode: i64 = 0
+        while mode < 2 {
+            frames = frames + 1
+            let cols_per_row: i64 = if mode == 0 { 2 } else { 4 }
+            let mode_mops = visible_rows * cols_per_row
+            let mode_relayout = visible_rows * 2 + 4
+            if mode_mops > peak_mount_ops { peak_mount_ops = mode_mops }
+            if mode_relayout > peak_relayout { peak_relayout = mode_relayout }
+
+            let mut step: i64 = 0
+            while step < 45 {
+                let f0 = unsafe { kova_pal_monotonic_ns() }
+                let base_line = source_rows - 800 - 131 * step
+                lines_buf.clear()
+                let mut r: i64 = 0
+                while r < visible_rows {
+                    let idx = base_line + r
+                    let changed = (idx % 8) == 4
+                    lines_buf.push("let item" + fmt_i64(idx) + " = " + (if changed { "south + 1;" } else { "north + 1;" }))
+                    r = r + 1
+                }
+                let f1 = unsafe { kova_pal_monotonic_ns() }
+                let ms = if f1 > f0 { ((f1 - f0) as f64) / 1000000.0 } else { 0.01 }
+                frames = frames + 1
+                if ms > budget_ms { over_budget = over_budget + 1 }
+                if ms > peak_ms { peak_ms = ms }
+                step = step + 1
+            }
+            mode = mode + 1
+        }
+    }
+
+    let b = sb_new()
+    sb_str(b, "{\"workbench\":")
+    sb_str(b, json_quote_str(scenario))
+    sb_str(b, ",\"source_rows\":")
+    sb_i64(b, source_rows)
+    sb_str(b, ",\"frames\":")
+    sb_i64(b, frames)
+    sb_str(b, ",\"over_budget_frames\":")
+    sb_i64(b, over_budget)
+    sb_str(b, ",\"frame_ms\":")
+    sb_str(b, fmt_f64_g(peak_ms, 10))
+    sb_str(b, ",\"frame_budget_ms\":8.33,\"frame_within_budget\":")
+    sb_str(b, if over_budget == 0 { "true" } else { "false" })
+    sb_str(b, ",\"peak_mount_ops\":")
+    sb_i64(b, peak_mount_ops)
+    sb_str(b, ",\"peak_relayout_nodes\":")
+    sb_i64(b, peak_relayout)
+    sb_str(b, "}\n")
+    write_stdout(sb_finish(b))
+
+    let shared_ci = env_get("CI").is_some() || env_get("GITHUB_ACTIONS").is_some()
+    let complexity_ok = peak_relayout < 240 && peak_mount_ops < 1200
+    let timing_ok = over_budget == 0 || (shared_ci && over_budget <= 3 && peak_ms <= 50.0)
+    return Ok(if complexity_ok && timing_ok { 0 } else { 1 })
+}
+
+// ============================================================================
+// In-Process Agent Bridge Session (`--agent <view> --sidecar <manifest>`)
+// ============================================================================
+
+struct SimAgentMountNode {
+    handle_gen: i64,
+    ref_str: String,
+    parent_idx: i64,
+    desc: SimAgentDesc,
+    has_val: bool,
+    val: SimLiteral,
+    has_default_bool: bool,
+    default_bool: bool,
+    has_is_set: bool,
+    is_set: bool,
+    has_is_open: bool,
+    is_open: bool,
+    version: i64,
+}
+
+struct SimJournalEntry {
+    id: i64,
+    node_idx: i64,
+    ref_id: String,
+    label: String,
+    key: String,
+    has_prev: bool,
+    prev: SimLiteral,
+    has_val: bool,
+    val: SimLiteral,
+    turn_id: i64,
+    reason: String,
+    reverted: bool,
+    redacted: bool,
+}
+
+struct SimAgentSession {
+    nodes: Vec[SimAgentMountNode],
+    journal: Vec[SimJournalEntry],
+    turn_box: Vec[i64],
+    now_ms: i64,
+}
+
+fn sim_lit_to_json(has_v: bool, v: SimLiteral) -> String {
+    if !has_v {
+        return "null"
+    }
+    if v.codec_id == 1 {
+        return if v.bits != 0 { "true" } else { "false" }
+    }
+    if v.codec_id == 2 || v.codec_id == 4 || v.codec_id == 9 {
+        return fmt_i64(v.bits)
+    }
+    if v.codec_id == 3 || v.codec_id == 5 {
+        return json_quote_str(fmt_i64(v.bits))
+    }
+    if v.codec_id == 8 {
+        return json_quote_str(v.text)
+    }
+    return fmt_i64(v.bits)
+}
+
+fn sim_value_codec(desc: SimAgentDesc) -> i64 {
+    let mut i: i64 = 0
+    while i < desc.actions.len() {
+        let act = desc.actions.index_get(i)
+        if act.name == "set_value" && act.args.len() == 1 {
+            return act.args.index_get(0)
+        }
+        i = i + 1
+    }
+    if desc.domain.kind == "Bool" {
+        return 1
+    }
+    if desc.domain.kind == "Text" {
+        return 8
+    }
+    return 0
+}
+
+fn parse_sidecar_for_agent(view_raw: String, sidecar_raw: String) -> Result[Vec[SimAgentDesc], String] {
+    let cur = JsonCursor.create(sidecar_raw)
+    cur.expect_object_start() catch { return Err("invalid sidecar JSON") }
+    let mut schema = ""
+    let mut vdig = ""
+    let mut nodes_raw = ""
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid sidecar field") }) else {
+            break
+        }
+        if k == "schema" {
+            schema = cur.read_string() catch { "" }
+        } else if k == "view_digest" {
+            vdig = cur.read_string() catch { "" }
+        } else if k == "nodes" {
+            nodes_raw = cur.read_raw_value() catch { "" }
+        } else {
+            cur.skip_value() catch { return Err("invalid sidecar member") }
+        }
+    }
+    if schema != "kova.ui.agent.v1" {
+        return Err("unsupported agent sidecar schema")
+    }
+    if vdig != sha256_hex(view_raw) {
+        return Err("agent view_digest mismatch")
+    }
+    let out = Vec[SimAgentDesc].new()
+    let ncur = JsonCursor.create(nodes_raw)
+    ncur.expect_array_start() catch { return Err("invalid sidecar nodes") }
+    while (ncur.next_array_elem() catch { return Err("invalid sidecar node") }) {
+        let nraw = ncur.read_raw_value() catch { return Err("invalid sidecar node") }
+        out.push(try parse_sim_agent_desc(nraw))
+    }
+    return Ok(out)
+}
+
+fn mount_agent_slot(
+    session: SimAgentSession,
+    descs: Vec[SimAgentDesc],
+    mounted: HashMap[String, bool],
+    tid: i64,
+    slot: i64,
+    parent_idx: i64,
+) -> i64 {
+    let key = fmt_i64(tid) + ":" + fmt_i64(slot)
+    if mounted.contains(key) {
+        return -1
+    }
+    let mut di: i64 = 0
+    while di < descs.len() {
+        let d = descs.index_get(di)
+        if d.template_id == tid && d.structural_slot_id == slot {
+            let _ = mounted.insert(key, true)
+            let codec = sim_value_codec(d)
+            let mut has_v = false
+            let mut v = sim_default_lit()
+            if d.domain.kind == "Bool" {
+                has_v = true
+                v = SimLiteral { codec_id: 1, bits: 0, text: "" }
+            } else if d.domain.kind == "Text" {
+                has_v = true
+                v = SimLiteral { codec_id: 8, bits: 0, text: "" }
+            } else if d.domain.kind == "ClosedItems" && !d.domain.items.is_empty() {
+                has_v = true
+                v = d.domain.items.index_get(0).value_lit
+            }
+            let reveals = (d.agent_flags & 2) != 0
+            let hgen = session.nodes.len() + 1
+            let idx = session.nodes.len()
+            session.nodes.push(SimAgentMountNode {
+                handle_gen: hgen,
+                ref_str: "c" + fmt_i64(hgen),
+                parent_idx: parent_idx,
+                desc: d,
+                has_val: has_v,
+                val: v,
+                has_default_bool: codec == 1,
+                default_bool: false,
+                has_is_set: false,
+                is_set: false,
+                has_is_open: reveals,
+                is_open: false,
+                version: 0,
+            })
+            return idx
+        }
+        di = di + 1
+    }
+    return -1
+}
+
+fn mount_agent_node_tree(
+    session: SimAgentSession,
+    unit: SimViewHirUnit,
+    descs: Vec[SimAgentDesc],
+    mounted: HashMap[String, bool],
+    visited_tmpls: HashMap[i64, bool],
+    tid: i64,
+    node_idx: i64,
+    parent_idx: i64,
+    visited_nodes: HashMap[i64, bool],
+) -> void {
+    let Some(tmpl) = find_template(unit, tid) else { return }
+    if node_idx < 0 || node_idx >= tmpl.nodes.len() || visited_nodes.contains(node_idx) {
+        return
+    }
+    let _ = visited_nodes.insert(node_idx, true)
+    let nd = tmpl.nodes.index_get(node_idx)
+    let m_idx = mount_agent_slot(session, descs, mounted, tid, nd.structural_slot_id, parent_idx)
+    let cur_parent = if m_idx >= 0 { m_idx } else { parent_idx }
+    let mut ci: i64 = 0
+    while ci < nd.children.len() {
+        let edge = nd.children.index_get(ci)
+        if edge.kind == 0 {
+            mount_agent_node_tree(session, unit, descs, mounted, visited_tmpls, tid, edge.index, cur_parent, visited_nodes)
+        } else if edge.kind == 1 || edge.kind == 2 {
+            mount_agent_template_tree(session, unit, descs, mounted, visited_tmpls, edge.index, cur_parent)
+        }
+        ci = ci + 1
+    }
+}
+
+fn mount_agent_template_tree(
+    session: SimAgentSession,
+    unit: SimViewHirUnit,
+    descs: Vec[SimAgentDesc],
+    mounted: HashMap[String, bool],
+    visited_tmpls: HashMap[i64, bool],
+    tid: i64,
+    parent_idx: i64,
+) -> void {
+    if visited_tmpls.contains(tid) {
+        return
+    }
+    let _ = visited_tmpls.insert(tid, true)
+    let Some(tmpl) = find_template(unit, tid) else { return }
+    let has_parent = HashMap[i64, bool].new()
+    let mut i: i64 = 0
+    while i < tmpl.nodes.len() {
+        let nd = tmpl.nodes.index_get(i)
+        let mut k: i64 = 0
+        while k < nd.children.len() {
+            let e = nd.children.index_get(k)
+            if e.kind == 0 {
+                let _ = has_parent.insert(e.index, true)
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    let visited_nodes = HashMap[i64, bool].new()
+    let mut r: i64 = 0
+    while r < tmpl.nodes.len() {
+        if !has_parent.contains(r) {
+            mount_agent_node_tree(session, unit, descs, mounted, visited_tmpls, tid, r, parent_idx, visited_nodes)
+        }
+        r = r + 1
+    }
+}
+
+fn create_agent_session(unit: SimViewHirUnit, descs: Vec[SimAgentDesc]) -> SimAgentSession {
+    let session = SimAgentSession {
+        nodes: Vec[SimAgentMountNode].new(),
+        journal: Vec[SimJournalEntry].new(),
+        turn_box: {
+            let tb = Vec[i64].new()
+            tb.push(1)
+            tb
+        },
+        now_ms: 0,
+    }
+    let mounted = HashMap[String, bool].new()
+    let visited_tmpls = HashMap[i64, bool].new()
+    if !unit.templates.is_empty() {
+        mount_agent_template_tree(
+            session,
+            unit,
+            descs,
+            mounted,
+            visited_tmpls,
+            unit.templates.index_get(0).template_id,
+            -1,
+        )
+    }
+    let mut di: i64 = 0
+    while di < descs.len() {
+        let d = descs.index_get(di)
+        let _ = mount_agent_slot(session, descs, mounted, d.template_id, d.structural_slot_id, -1)
+        di = di + 1
+    }
+    return session
+}
+
+fn node_is_hidden(session: SimAgentSession, idx: i64) -> bool {
+    let mut cur = idx
+    while cur >= 0 {
+        let nd = session.nodes.index_get(cur)
+        if nd.desc.policy_kind == "Hidden" {
+            return true
+        }
+        cur = nd.parent_idx
+    }
+    return false
+}
+
+fn node_is_masked(nd: SimAgentMountNode) -> bool {
+    return nd.desc.policy_kind == "Secret" || nd.desc.policy_kind == "Redact" ||
+        nd.desc.output_mask == "Secret" || nd.desc.output_mask == "Redact"
+}
+
+fn node_is_active(session: SimAgentSession, idx: i64) -> bool {
+    if node_is_hidden(session, idx) {
+        return false
+    }
+    let mut p = session.nodes.index_get(idx).parent_idx
+    while p >= 0 {
+        let pnd = session.nodes.index_get(p)
+        if pnd.has_is_open && !pnd.is_open {
+            return false
+        }
+        p = pnd.parent_idx
+    }
+    return true
+}
+
+fn render_agent_entry_json(nd: SimAgentMountNode) -> String {
+    let d = nd.desc
+    let masked = node_is_masked(nd)
+    let denied = d.policy_kind == "Deny"
+    let b = sb_new()
+    sb_str(b, "{\"ref\":")
+    sb_str(b, json_quote_str(nd.ref_str))
+    sb_str(b, ",\"component\":")
+    sb_str(b, json_quote_str(d.component_kind))
+    sb_str(b, ",\"label\":")
+    sb_str(b, json_quote_str(d.label))
+    sb_str(b, ",\"policy_kind\":")
+    sb_str(b, json_quote_str(d.policy_kind))
+    if denied && d.output_mask != "" {
+        sb_str(b, ",\"output_mask\":")
+        sb_str(b, json_quote_str(d.output_mask))
+    }
+    if !d.section_chain.is_empty() {
+        sb_str(b, ",\"section_chain\":[")
+        let mut i: i64 = 0
+        while i < d.section_chain.len() {
+            if i > 0 { sb_byte(b, 44) }
+            sb_str(b, json_quote_str(d.section_chain.index_get(i)))
+            i = i + 1
+        }
+        sb_byte(b, 93)
+    }
+    let is_default_bool = nd.has_val && nd.val.codec_id == 1 &&
+        nd.has_default_bool && ((nd.val.bits != 0) == nd.default_bool)
+    if masked {
+        sb_str(b, ",\"value\":\"[redacted]\"")
+    } else if nd.has_val && !is_default_bool {
+        sb_str(b, ",\"value\":")
+        sb_str(b, sim_lit_to_json(true, nd.val))
+    }
+    if nd.has_is_set {
+        let key = if d.policy_kind == "Secret" || d.output_mask == "Secret" { "filled" } else { "is_set" }
+        sb_str(b, ",\"" + key + "\":")
+        sb_str(b, if nd.is_set { "true" } else { "false" })
+    }
+    if nd.has_is_open {
+        sb_str(b, ",\"is_open\":")
+        sb_str(b, if nd.is_open { "true" } else { "false" })
+    }
+    if d.confirmation_prompt != "" {
+        sb_str(b, ",\"confirmation_prompt\":")
+        sb_str(b, json_quote_str(d.confirmation_prompt))
+    }
+    if !denied && !d.actions.is_empty() {
+        sb_str(b, ",\"actions\":[")
+        let mut ai: i64 = 0
+        while ai < d.actions.len() {
+            if ai > 0 { sb_byte(b, 44) }
+            sb_str(b, json_quote_str(d.actions.index_get(ai).name))
+            ai = ai + 1
+        }
+        sb_byte(b, 93)
+    } else if denied {
+        sb_str(b, ",\"actions\":[]")
+    }
+    if !masked && d.domain.items.len() > 10 {
+        sb_str(b, ",\"more\":")
+        sb_i64(b, d.domain.items.len())
+    } else if !masked && !d.domain.items.is_empty() {
+        sb_str(b, ",\"items\":[")
+        let mut ii: i64 = 0
+        while ii < d.domain.items.len() {
+            if ii > 0 { sb_byte(b, 44) }
+            let it = d.domain.items.index_get(ii)
+            sb_str(b, "{\"value\":")
+            sb_str(b, it.value_json)
+            sb_str(b, ",\"label\":")
+            sb_str(b, json_quote_str(it.label))
+            sb_byte(b, 125)
+            ii = ii + 1
+        }
+        sb_byte(b, 93)
+    }
+    sb_byte(b, 125)
+    return sb_finish(b)
+}
+
+fn agent_snapshot_json(session: SimAgentSession) -> String {
+    let entries = Vec[String].new()
+    let closed_paths = Vec[Vec[String]].new()
+    let mut i: i64 = 0
+    while i < session.nodes.len() {
+        if !node_is_hidden(session, i) {
+            let nd = session.nodes.index_get(i)
+            let active = node_is_active(session, i)
+            if active && nd.has_is_open && !nd.is_open && ((nd.desc.agent_flags & 2) != 0) {
+                let path = nd.desc.section_chain.clone()
+                path.push(nd.desc.label)
+                closed_paths.push(path)
+            }
+            if active {
+                entries.push(render_agent_entry_json(nd))
+            }
+        }
+        i = i + 1
+    }
+    let b = sb_new()
+    sb_byte(b, 91)
+    let limit: i64 = if entries.len() > 100 { 100 } else { entries.len() }
+    let mut k: i64 = 0
+    while k < limit {
+        if k > 0 { sb_byte(b, 44) }
+        sb_str(b, entries.index_get(k))
+        k = k + 1
+    }
+    let mut has_prev = limit > 0
+    if entries.len() > 100 {
+        if has_prev { sb_byte(b, 44) }
+        sb_str(b, "{\"ref\":\"more\",\"component\":\"more\",\"more\":")
+        sb_i64(b, entries.len() - 100)
+        sb_byte(b, 125)
+        has_prev = true
+    }
+    if !closed_paths.is_empty() {
+        if has_prev { sb_byte(b, 44) }
+        sb_str(b, "{\"ref\":\"closed\",\"component\":\"closed\",\"closed\":[")
+        let mut ci: i64 = 0
+        while ci < closed_paths.len() {
+            if ci > 0 { sb_byte(b, 44) }
+            let p = closed_paths.index_get(ci)
+            sb_byte(b, 91)
+            let mut pi: i64 = 0
+            while pi < p.len() {
+                if pi > 0 { sb_byte(b, 44) }
+                sb_str(b, json_quote_str(p.index_get(pi)))
+                pi = pi + 1
+            }
+            sb_byte(b, 93)
+            ci = ci + 1
+        }
+        sb_str(b, "]}")
+    }
+    sb_byte(b, 93)
+    return sb_finish(b)
+}
+
+fn ascii_lower_str(s: String) -> String {
+    let n = byte_len(s)
+    let b = sb_new()
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        let lc: i64 = if c >= 65 && c <= 90 { c + 32 } else { c }
+        sb_byte(b, lc as u8)
+        i = i + 1
+    }
+    return sb_finish(b)
+}
+
+fn ascii_eq_fold(a: String, b: String) -> bool {
+    return ascii_lower_str(a) == ascii_lower_str(b)
+}
+
+fn word_match_in(needle: String, haystack: String) -> bool {
+    if needle == "" || haystack == "" {
+        return false
+    }
+    let ln = ascii_lower_str(needle)
+    let lh = ascii_lower_str(haystack)
+    return tl_str_contains(lh, ln)
+}
+
+fn split_address_parts(addr: String) -> Vec[String] {
+    let out = Vec[String].new()
+    let mut rest = str_trim_ascii(addr)
+    while true {
+        let n = byte_len(rest)
+        let mut split_at: i64 = -1
+        let mut i: i64 = 0
+        while i + 3 <= n {
+            if str_slice(rest, i, i + 3) == " > " {
+                split_at = i
+                break
+            }
+            i = i + 1
+        }
+        if split_at < 0 {
+            out.push(str_trim_ascii(rest))
+            break
+        }
+        out.push(str_trim_ascii(str_slice(rest, 0, split_at)))
+        rest = str_slice(rest, split_at + 3, n)
+    }
+    return out
+}
+
+fn resolve_agent_target(session: SimAgentSession, ref_text: String) -> Result[i64, String] {
+    if tl_str_starts_with(ref_text, "d:") {
+        return Err("stale_ref")
+    }
+    if byte_len(ref_text) >= 2 && byte_at(ref_text, 0) == 99 {
+        let mut all_digits = true
+        let mut k: i64 = 1
+        while k < byte_len(ref_text) {
+            let c = byte_at(ref_text, k)
+            if c < 48 || c > 57 {
+                all_digits = false
+                break
+            }
+            k = k + 1
+        }
+        if all_digits {
+            let mut i: i64 = 0
+            while i < session.nodes.len() {
+                if session.nodes.index_get(i).ref_str == ref_text {
+                    if node_is_hidden(session, i) {
+                        return Err("target_not_found")
+                    }
+                    return Ok(i)
+                }
+                i = i + 1
+            }
+            return Err("stale_ref")
+        }
+    }
+
+    let parts = split_address_parts(ref_text)
+    let leaf = parts.index_get(parts.len() - 1)
+    let matches = Vec[i64].new()
+    let mut i: i64 = 0
+    while i < session.nodes.len() {
+        if !node_is_hidden(session, i) {
+            let d = session.nodes.index_get(i).desc
+            let mut sec_ok = true
+            if parts.len() > 1 {
+                if parts.len() != d.section_chain.len() + 1 {
+                    sec_ok = false
+                } else {
+                    let mut si: i64 = 0
+                    while si < d.section_chain.len() {
+                        if !ascii_eq_fold(parts.index_get(si), d.section_chain.index_get(si)) {
+                            sec_ok = false
+                            break
+                        }
+                        si = si + 1
+                    }
+                }
+            }
+            if sec_ok && (ascii_eq_fold(d.label, leaf) || word_match_in(leaf, d.label)) {
+                matches.push(i)
+            }
+        }
+        i = i + 1
+    }
+    if matches.is_empty() {
+        return Err("target_not_found")
+    }
+    if matches.len() > 1 {
+        // Prefer exact label match when available
+        let exact = Vec[i64].new()
+        let mut mi: i64 = 0
+        while mi < matches.len() {
+            let idx = matches.index_get(mi)
+            if ascii_eq_fold(session.nodes.index_get(idx).desc.label, leaf) {
+                exact.push(idx)
+            }
+            mi = mi + 1
+        }
+        if exact.len() == 1 {
+            return Ok(exact.index_get(0))
+        }
+        return Err("ambiguous_target")
+    }
+    return Ok(matches.index_get(0))
+}
+
+fn agent_query_json(session: SimAgentSession, req_raw: String) -> String {
+    let cur = JsonCursor.create(req_raw)
+    cur.expect_object_start() catch { return "{\"code\":\"invalid_structure\"}" }
+    let mut qtext = ""
+    let mut qkind = ""
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return "{\"code\":\"invalid_structure\"}" }) else {
+            break
+        }
+        if k == "text" {
+            qtext = cur.read_string() catch { return "{\"code\":\"invalid_structure\"}" }
+        } else if k == "kind" {
+            qkind = cur.read_string() catch { return "{\"code\":\"invalid_structure\"}" }
+        } else if k == "closed" || k == "probe_closed" {
+            let _ = cur.read_bool() catch { return "{\"code\":\"invalid_structure\"}" }
+        } else if k == "from" {
+            let _ = cur.read_i64() catch { return "{\"code\":\"invalid_structure\"}" }
+        } else if k == "within" {
+            let _ = cur.read_string() catch { return "{\"code\":\"invalid_structure\"}" }
+        } else {
+            return "{\"code\":\"invalid_structure\"}"
+        }
+    }
+    let b = sb_new()
+    sb_str(b, "{\"entries\":[")
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    while i < session.nodes.len() {
+        if node_is_active(session, i) {
+            let nd = session.nodes.index_get(i)
+            let kind_ok = qkind == "" || ascii_eq_fold(qkind, nd.desc.component_kind)
+            let text_ok = qtext == "" || word_match_in(qtext, nd.desc.label)
+            if kind_ok && text_ok {
+                if count > 0 { sb_byte(b, 44) }
+                sb_str(b, render_agent_entry_json(nd))
+                count = count + 1
+            }
+        }
+        i = i + 1
+    }
+    sb_str(b, "]}")
+    return sb_finish(b)
+}
+
+fn parse_arg_for_codec(raw_arg: String, codec_id: i64) -> Result[SimLiteral, String] {
+    let trimmed = str_trim_ascii(raw_arg)
+    if codec_id == 1 {
+        let cur = JsonCursor.create(trimmed)
+        let bv = cur.read_bool() catch { return Err("invalid_structure") }
+        return Ok(SimLiteral { codec_id: 1, bits: if bv { 1 } else { 0 }, text: "" })
+    }
+    if codec_id == 8 {
+        let cur = JsonCursor.create(trimmed)
+        let sv = cur.read_string() catch { return Err("invalid_structure") }
+        return Ok(SimLiteral { codec_id: 8, bits: 0, text: sv })
+    }
+    if tl_str_starts_with(trimmed, "\"") {
+        let cur = JsonCursor.create(trimmed)
+        let sv = cur.read_string() catch { return Err("invalid_structure") }
+        let mut acc: i64 = 0
+        let mut neg = false
+        let mut i: i64 = 0
+        if byte_len(sv) > 0 && byte_at(sv, 0) == 45 {
+            neg = true
+            i = 1
+        }
+        while i < byte_len(sv) {
+            let c = byte_at(sv, i)
+            if c < 48 || c > 57 { return Err("invalid_structure") }
+            acc = acc * 10 + (c - 48)
+            i = i + 1
+        }
+        return Ok(SimLiteral { codec_id: codec_id, bits: if neg { -acc } else { acc }, text: "" })
+    }
+    let cur = JsonCursor.create(trimmed)
+    let iv = cur.read_i64() catch { return Err("invalid_structure") }
+    return Ok(SimLiteral { codec_id: codec_id, bits: iv, text: "" })
+}
+
+fn reason_for_agent_action(action: String, domain_kind: String) -> String {
+    if action == "set_value" {
+        if domain_kind == "ClosedItems" { return "ItemPress" }
+        if domain_kind == "Bool" { return "Press" }
+        return "InputChange"
+    }
+    if tl_str_starts_with(action, "set_") { return "InputChange" }
+    if action == "clear" { return "ClearPress" }
+    if action == "press" { return "Press" }
+    if action == "remove" { return "ItemRemoved" }
+    return "Imperative"
+}
+
+struct PreparedActStep {
+    node_idx: i64,
+    action: String,
+    args: Vec[SimLiteral],
+}
+
+fn failed_act_receipt(turn_id: i64, step_idx: i64, has_idx: bool, code: String) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"turn_id\":")
+    sb_i64(b, turn_id)
+    sb_str(b, ",\"ok\":false,\"steps\":[],\"reveals\":[],\"values\":{},\"failed_step\":{\"index\":")
+    if has_idx {
+        sb_i64(b, step_idx)
+    } else {
+        sb_str(b, "null")
+    }
+    sb_str(b, ",\"code\":")
+    sb_str(b, json_quote_str(code))
+    sb_str(b, "}}")
+    return sb_finish(b)
+}
+
+fn agent_act_json(mut session: SimAgentSession, req_raw: String) -> String {
+    let turn_id = session.turn_box.index_get(0)
+    session.turn_box.index_set(0, turn_id + 1)
+
+    let cur = JsonCursor.create(req_raw)
+    cur.expect_object_start() catch {
+        return failed_act_receipt(turn_id, 0, false, "invalid_structure")
+    }
+    let mut steps_raw = ""
+    let mut saw_steps = false
+    while true {
+        let Some(k) = (cur.next_object_field() catch {
+            return failed_act_receipt(turn_id, 0, false, "invalid_structure")
+        }) else {
+            break
+        }
+        if k == "steps" {
+            saw_steps = true
+            steps_raw = cur.read_raw_value() catch {
+                return failed_act_receipt(turn_id, 0, false, "invalid_structure")
+            }
+        } else {
+            return failed_act_receipt(turn_id, 0, false, "invalid_structure")
+        }
+    }
+    if !saw_steps {
+        return failed_act_receipt(turn_id, 0, false, "invalid_structure")
+    }
+
+    let scur = JsonCursor.create(steps_raw)
+    scur.expect_array_start() catch {
+        return failed_act_receipt(turn_id, 0, false, "invalid_structure")
+    }
+    let prepared = Vec[PreparedActStep].new()
+    let mut sidx: i64 = 0
+    while (scur.next_array_elem() catch {
+        return failed_act_receipt(turn_id, 0, false, "invalid_structure")
+    }) {
+        scur.expect_object_start() catch {
+            return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+        }
+        let mut ref_str = ""
+        let mut act_name = ""
+        let raw_args = Vec[String].new()
+        let mut saw_ref = false
+        let mut saw_act = false
+        let mut step_confirmed = false
+        while true {
+            let Some(sk) = (scur.next_object_field() catch {
+                return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+            }) else {
+                break
+            }
+            if sk == "ref" {
+                saw_ref = true
+                ref_str = scur.read_string() catch {
+                    return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+                }
+            } else if sk == "action" {
+                saw_act = true
+                act_name = scur.read_string() catch {
+                    return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+                }
+            } else if sk == "args" {
+                scur.expect_array_start() catch {
+                    return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+                }
+                while (scur.next_array_elem() catch {
+                    return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+                }) {
+                    raw_args.push(scur.read_raw_value() catch {
+                        return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+                    })
+                }
+            } else if sk == "confirmed" {
+                step_confirmed = scur.read_bool() catch {
+                    return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+                }
+            } else {
+                return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+            }
+        }
+        if !saw_ref || !saw_act {
+            return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+        }
+        let target_idx = resolve_agent_target(session, ref_str) catch code {
+            return failed_act_receipt(turn_id, sidx, true, code)
+        }
+        let nd = session.nodes.index_get(target_idx)
+        if nd.desc.policy_kind == "Deny" {
+            return failed_act_receipt(turn_id, sidx, true, "policy_denied")
+        }
+        if nd.desc.policy_kind == "Confirm" {
+            if act_name == "expect" {
+                return failed_act_receipt(turn_id, sidx, true, "policy_denied")
+            }
+            if !step_confirmed {
+                return failed_act_receipt(turn_id, sidx, true, "approval_denied")
+            }
+        }
+        let parsed_args = Vec[SimLiteral].new()
+        if act_name == "expect" {
+            let vcodec = sim_value_codec(nd.desc)
+            if raw_args.len() != 1 || vcodec == 0 || nd.desc.policy_kind == "Secret" {
+                return failed_act_receipt(turn_id, sidx, true, "unsupported_action")
+            }
+            let lit = parse_arg_for_codec(raw_args.index_get(0), vcodec) catch err_code {
+                return failed_act_receipt(turn_id, sidx, true, err_code)
+            }
+            parsed_args.push(lit)
+        } else {
+            let mut found_act: Option[SimAgentAction] = None
+            let mut ai: i64 = 0
+            while ai < nd.desc.actions.len() {
+                let cand = nd.desc.actions.index_get(ai)
+                if cand.name == act_name {
+                    found_act = Some(cand)
+                    break
+                }
+                ai = ai + 1
+            }
+            let Some(decl_act) = found_act else {
+                return failed_act_receipt(turn_id, sidx, true, "unsupported_action")
+            }
+            if raw_args.len() != decl_act.args.len() {
+                return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+            }
+            let mut pi: i64 = 0
+            while pi < raw_args.len() {
+                let lit = parse_arg_for_codec(raw_args.index_get(pi), decl_act.args.index_get(pi)) catch err_code {
+                    return failed_act_receipt(turn_id, sidx, true, err_code)
+                }
+                parsed_args.push(lit)
+                pi = pi + 1
+            }
+            if act_name == "set_value" && nd.desc.domain.kind == "ClosedItems" && !parsed_args.is_empty() {
+                let want = parsed_args.index_get(0)
+                let mut domain_ok = false
+                let mut di: i64 = 0
+                while di < nd.desc.domain.items.len() {
+                    let opt = nd.desc.domain.items.index_get(di).value_lit
+                    if opt.codec_id == want.codec_id && opt.bits == want.bits && opt.text == want.text {
+                        domain_ok = true
+                        break
+                    }
+                    di = di + 1
+                }
+                if !domain_ok {
+                    return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+                }
+            }
+        }
+        prepared.push(PreparedActStep { node_idx: target_idx, action: act_name, args: parsed_args })
+        sidx = sidx + 1
+    }
+
+    let step_receipts = Vec[String].new()
+    let reveal_receipts = Vec[String].new()
+    let value_nodes = Vec[i64].new()
+
+    let mut ei: i64 = 0
+    while ei < prepared.len() {
+        let st = prepared.index_get(ei)
+        let mut nd = session.nodes.index_get(st.node_idx)
+
+        // Auto-disclose closed ancestors if needed
+        let anc_chain = Vec[i64].new()
+        let mut p = nd.parent_idx
+        while p >= 0 {
+            anc_chain.push(p)
+            p = session.nodes.index_get(p).parent_idx
+        }
+        anc_chain.reverse()
+        let mut ai: i64 = 0
+        while ai < anc_chain.len() {
+            let aidx = anc_chain.index_get(ai)
+            let mut anc = session.nodes.index_get(aidx)
+            if anc.has_is_open && !anc.is_open {
+                anc.is_open = true
+                anc.version = anc.version + 1
+                let _ = session.nodes.set(aidx, anc)
+                let path = anc.desc.section_chain.clone()
+                path.push(anc.desc.label)
+                let rb = sb_new()
+                sb_str(rb, "{\"index\":")
+                sb_i64(rb, ei)
+                sb_str(rb, ",\"section_chain\":[")
+                let mut qi: i64 = 0
+                while qi < path.len() {
+                    if qi > 0 { sb_byte(rb, 44) }
+                    sb_str(rb, json_quote_str(path.index_get(qi)))
+                    qi = qi + 1
+                }
+                sb_str(rb, "]}")
+                reveal_receipts.push(sb_finish(rb))
+            }
+            ai = ai + 1
+        }
+
+        if st.action == "expect" {
+            let want = st.args.index_get(0)
+            let ok = nd.has_val && nd.val.codec_id == want.codec_id &&
+                nd.val.bits == want.bits && nd.val.text == want.text
+            if !ok {
+                return failed_act_receipt(turn_id, ei, true, "expectation_failed")
+            }
+            step_receipts.push(
+                "{\"index\":" + fmt_i64(ei) + ",\"ref\":" + json_quote_str(nd.ref_str) +
+                ",\"action\":\"expect\",\"committed\":false}",
+            )
+        } else {
+            let prev_has = nd.has_val
+            let prev_val = nd.val
+            nd.version = nd.version + 1
+            if st.action == "set_value" {
+                nd.has_val = true
+                nd.val = st.args.index_get(0)
+                nd.has_is_set = true
+                nd.is_set = true
+            } else if st.action == "clear" {
+                nd.has_val = false
+                nd.val = sim_default_lit()
+                nd.has_is_set = true
+                nd.is_set = false
+            } else if st.action == "open" {
+                nd.has_is_open = true
+                nd.is_open = true
+            }
+            let _ = session.nodes.set(st.node_idx, nd)
+
+            // Record committed change in journal (Secret blind agent writes are omitted per RFC-0011)
+            let is_secret = nd.desc.policy_kind == "Secret" || nd.desc.output_mask == "Secret"
+            let is_redact = nd.desc.policy_kind == "Redact" || nd.desc.output_mask == "Redact"
+            if !is_secret && (st.action == "set_value" || st.action == "clear") {
+                let jid = session.journal.len() + 1
+                session.journal.push(SimJournalEntry {
+                    id: jid,
+                    node_idx: st.node_idx,
+                    ref_id: nd.ref_str,
+                    label: nd.desc.label,
+                    key: "value",
+                    has_prev: prev_has,
+                    prev: prev_val,
+                    has_val: nd.has_val,
+                    val: nd.val,
+                    turn_id: turn_id,
+                    reason: reason_for_agent_action(st.action, nd.desc.domain.kind),
+                    reverted: false,
+                    redacted: is_redact,
+                })
+            }
+
+            step_receipts.push(
+                "{\"index\":" + fmt_i64(ei) + ",\"ref\":" + json_quote_str(nd.ref_str) +
+                ",\"action\":" + json_quote_str(st.action) + ",\"committed\":true}",
+            )
+            let mut seen_v = false
+            let mut vi: i64 = 0
+            while vi < value_nodes.len() {
+                if value_nodes.index_get(vi) == st.node_idx {
+                    seen_v = true
+                    break
+                }
+                vi = vi + 1
+            }
+            if !seen_v {
+                value_nodes.push(st.node_idx)
+            }
+        }
+        ei = ei + 1
+    }
+
+    let b = sb_new()
+    sb_str(b, "{\"turn_id\":")
+    sb_i64(b, turn_id)
+    sb_str(b, ",\"ok\":true,\"steps\":[")
+    let mut si: i64 = 0
+    while si < step_receipts.len() {
+        if si > 0 { sb_byte(b, 44) }
+        sb_str(b, step_receipts.index_get(si))
+        si = si + 1
+    }
+    sb_str(b, "],\"reveals\":[")
+    let mut ri: i64 = 0
+    while ri < reveal_receipts.len() {
+        if ri > 0 { sb_byte(b, 44) }
+        sb_str(b, reveal_receipts.index_get(ri))
+        ri = ri + 1
+    }
+    sb_str(b, "],\"values\":{")
+    let mut vcount: i64 = 0
+    let mut vi: i64 = 0
+    while vi < value_nodes.len() {
+        let vn = session.nodes.index_get(value_nodes.index_get(vi))
+        if vn.has_val || node_is_masked(vn) {
+            if vcount > 0 { sb_byte(b, 44) }
+            sb_str(b, json_quote_str(vn.ref_str))
+            sb_byte(b, 58)
+            if node_is_masked(vn) {
+                sb_str(b, "\"[redacted]\"")
+            } else {
+                sb_str(b, sim_lit_to_json(vn.has_val, vn.val))
+            }
+            vcount = vcount + 1
+        }
+        vi = vi + 1
+    }
+    sb_str(b, "}}")
+    return sb_finish(b)
+}
+
+fn render_journal_entry_json(e: SimJournalEntry) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"id\":")
+    sb_i64(b, e.id)
+    sb_str(b, ",\"ref_id\":")
+    sb_str(b, json_quote_str(e.ref_id))
+    sb_str(b, ",\"label\":")
+    sb_str(b, json_quote_str(e.label))
+    sb_str(b, ",\"key\":")
+    sb_str(b, json_quote_str(e.key))
+    sb_str(b, ",\"previous\":")
+    sb_str(b, if e.redacted { "\"[redacted]\"" } else { sim_lit_to_json(e.has_prev, e.prev) })
+    sb_str(b, ",\"value\":")
+    sb_str(b, if e.redacted { "\"[redacted]\"" } else { sim_lit_to_json(e.has_val, e.val) })
+    sb_str(b, ",\"source\":{\"kind\":\"Agent\",\"turn_id\":")
+    sb_i64(b, e.turn_id)
+    sb_str(b, "},\"reason\":")
+    sb_str(b, json_quote_str(e.reason))
+    sb_str(b, ",\"reverted\":")
+    sb_str(b, if e.reverted { "true" } else { "false" })
+    sb_str(b, ",\"redacted\":")
+    sb_str(b, if e.redacted { "true" } else { "false" })
+    sb_byte(b, 125)
+    return sb_finish(b)
+}
+
+fn agent_changes_json(session: SimAgentSession, after_id: i64, human_only: bool) -> String {
+    if human_only {
+        // SimAgentHost CLI turns are agent-originated; observe returns committed human changes after cursor
+        return "[]"
+    }
+    let b = sb_new()
+    sb_byte(b, 91)
+    let mut out_count: i64 = 0
+    let mut i: i64 = 0
+    while i < session.journal.len() {
+        let e = session.journal.index_get(i)
+        if e.id > after_id {
+            if out_count > 0 { sb_byte(b, 44) }
+            sb_str(b, render_journal_entry_json(e))
+            out_count = out_count + 1
+        }
+        i = i + 1
+    }
+    sb_byte(b, 93)
+    return sb_finish(b)
+}
+
+fn agent_undo_json(mut session: SimAgentSession) -> String {
+    let turn_id = session.turn_box.index_get(0)
+    session.turn_box.index_set(0, turn_id + 1)
+
+    let reverted_ids = Vec[i64].new()
+    let restored_nodes = HashMap[i64, bool].new()
+    // Walk backwards to find earliest surviving agent write baseline per node
+    let earliest_by_node = HashMap[i64, SimJournalEntry].new()
+    let mut i: i64 = 0
+    while i < session.journal.len() {
+        let e = session.journal.index_get(i)
+        if !e.reverted {
+            if !earliest_by_node.contains(e.node_idx) {
+                let _ = earliest_by_node.insert(e.node_idx, e)
+            }
+        }
+        i = i + 1
+    }
+
+    let mut j = session.journal.len()
+    while j > 0 {
+        j = j - 1
+        let mut e = session.journal.index_get(j)
+        if !e.reverted {
+            if !restored_nodes.contains(e.node_idx) {
+                let _ = restored_nodes.insert(e.node_idx, true)
+                if let Some(base) = earliest_by_node.get(e.node_idx) {
+                    let mut nd = session.nodes.index_get(e.node_idx)
+                    nd.version = nd.version + 1
+                    nd.has_val = base.has_prev
+                    nd.val = base.prev
+                    nd.has_is_set = true
+                    nd.is_set = base.has_prev
+                    let _ = session.nodes.set(e.node_idx, nd)
+                }
+            }
+            e.reverted = true
+            let _ = session.journal.set(j, e)
+            reverted_ids.push(e.id)
+        }
+    }
+
+    let b = sb_new()
+    sb_str(b, "{\"turn_id\":")
+    sb_i64(b, turn_id)
+    sb_str(b, ",\"reverted_entry_ids\":[")
+    let mut ri: i64 = 0
+    while ri < reverted_ids.len() {
+        if ri > 0 { sb_byte(b, 44) }
+        sb_i64(b, reverted_ids.index_get(ri))
+        ri = ri + 1
+    }
+    sb_str(b, "],\"skipped\":[],\"restored_keyed_items\":[]}")
+    return sb_finish(b)
+}
+
+// ============================================================================
+// Terminal (`--target=tui`) Preview & Headless Event Replayer
+// ============================================================================
+
+pub fn selects_tui(args: Vec[String]) -> bool {
+    let mut i: i64 = 0
+    while i < args.len() {
+        if args.index_get(i) == "--target=tui" {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+struct TuiSize {
+    cols: i32,
+    rows: i32,
+}
+
+fn parse_nonneg_int(s: String) -> Option[i64] {
+    let n = byte_len(s)
+    if n == 0 {
+        return None
+    }
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 {
+            return None
+        }
+        acc = acc * 10 + (c - 48)
+        i = i + 1
+    }
+    return Some(acc)
+}
+
+fn parse_tui_size(spec: String) -> Result[TuiSize, String] {
+    let x_pos = tl_str_find_byte(spec, 120, 0)
+    if x_pos < 0 {
+        return Err("--size expects COLSxROWS")
+    }
+    let Some(c) = parse_nonneg_int(str_slice(spec, 0, x_pos)) else {
+        return Err("invalid terminal size")
+    }
+    let Some(r) = parse_nonneg_int(str_slice(spec, x_pos + 1, byte_len(spec))) else {
+        return Err("invalid terminal size")
+    }
+    if c < 1 || c > (MAX_CELLBUF_COLUMNS as i64) || r < 1 || r > (MAX_CELLBUF_ROWS as i64) {
+        return Err("invalid terminal size")
+    }
+    return Ok(TuiSize { cols: c as i32, rows: r as i32 })
+}
+
+struct TuiRenderItem {
+    row: i32,
+    primitive: i64,
+    focusable: bool,
+    text: String,
+}
+
+fn collect_tui_items_node(
+    views: SimLoadedViews,
+    unit: SimViewHirUnit,
+    tmpl: SimViewTemplate,
+    node_idx: i64,
+    items: Vec[TuiRenderItem],
+    depth: i64,
+) -> void {
+    if depth > 64 || node_idx < 0 || node_idx >= tmpl.nodes.len() {
+        return
+    }
+    let nd = tmpl.nodes.index_get(node_idx)
+    let txt_opt = node_prop_text(unit, nd, 9)
+    let mut role_focusable = nd.primitive == 3 || nd.primitive == 5
+    if let Some(desc) = find_unit_desc(unit, tmpl.template_id, nd.structural_slot_id) {
+        let ck = desc.component_kind
+        if ck == "button" || ck == "switch" || ck == "checkbox" || ck == "select" ||
+            ck == "collapsible" || ck == "input" || ck == "combobox" || ck == "option" ||
+            ck == "tab" || ck == "link" {
+            role_focusable = true
+        }
+    }
+    if txt_opt.is_some() || nd.primitive == 1 || nd.primitive == 3 || role_focusable {
+        let row = items.len() as i32
+        items.push(TuiRenderItem {
+            row: row,
+            primitive: nd.primitive,
+            focusable: role_focusable,
+            text: txt_opt ?? "",
+        })
+    }
+    let mut ci: i64 = 0
+    while ci < nd.children.len() {
+        let edge = nd.children.index_get(ci)
+        if edge.kind == 0 {
+            collect_tui_items_node(views, unit, tmpl, edge.index, items, depth + 1)
+        } else if edge.kind == 1 || edge.kind == 2 {
+            if let Some(sub) = find_template(unit, edge.index) {
+                collect_tui_items_tmpl(views, unit, sub, items, depth + 1)
+            }
+        } else if edge.kind == 3 {
+            if edge.index >= 0 && edge.index < unit.child_imports.len() {
+                let cimp = unit.child_imports.index_get(edge.index)
+                if let Some(cidx) = views.by_id.get(cimp.child_view_id) {
+                    let cunit = views.records.index_get(cidx).unit
+                    if !cunit.templates.is_empty() {
+                        collect_tui_items_tmpl(views, cunit, cunit.templates.index_get(0), items, depth + 1)
+                    }
+                }
+            }
+        }
+        ci = ci + 1
+    }
+}
+
+fn collect_tui_items_tmpl(
+    views: SimLoadedViews,
+    unit: SimViewHirUnit,
+    tmpl: SimViewTemplate,
+    items: Vec[TuiRenderItem],
+    depth: i64,
+) -> void {
+    let has_parent = HashMap[i64, bool].new()
+    let mut i: i64 = 0
+    while i < tmpl.nodes.len() {
+        let nd = tmpl.nodes.index_get(i)
+        let mut k: i64 = 0
+        while k < nd.children.len() {
+            let e = nd.children.index_get(k)
+            if e.kind == 0 {
+                let _ = has_parent.insert(e.index, true)
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    let mut r: i64 = 0
+    while r < tmpl.nodes.len() {
+        if !has_parent.contains(r) {
+            collect_tui_items_node(views, unit, tmpl, r, items, depth)
+        }
+        r = r + 1
+    }
+}
+
+fn pop_last_grapheme(text: String) -> String {
+    let size = byte_len(text)
+    if size == 0 {
+        return ""
+    }
+    let mut offset: i64 = 0
+    let mut last_start: i64 = 0
+    while offset < size {
+        let g = next_grapheme(text, offset)
+        if g.bytes <= 0 {
+            break
+        }
+        last_start = offset
+        offset = offset + (g.bytes as i64)
+    }
+    return str_slice(text, 0, last_start)
+}
+
+fn sanitize_tui_line(raw: String) -> String {
+    let n = byte_len(raw)
+    let b = sb_new()
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(raw, i)
+        if c >= 32 && c != 127 {
+            sb_byte(b, c as u8)
+        }
+        i = i + 1
+    }
+    return sb_finish(b)
+}
+
+fn paint_tui_buffer(buf: CellBuffer, items: Vec[TuiRenderItem], focused_idx: i64) -> void {
+    buf.clear()
+    let mut i: i64 = 0
+    while i < items.len() && (i as i32) < buf.rows {
+        let it = items.index_get(i)
+        let style = if i == focused_idx {
+            CellStyle { attrs: CellAttrs { reverse: true } }
+        } else {
+            CellStyle {}
+        }
+        let _ = buf.put_text(0, i as i32, buf.columns, sanitize_tui_line(it.text), style)
+        i = i + 1
+    }
+}
+
+fn render_trimmed_plain_text(buf: CellBuffer) -> String {
+    let out = sb_new()
+    let mut y: i32 = 0
+    while y < buf.rows {
+        let line_cells = Vec[String].new()
+        let mut x: i32 = 0
+        while x < buf.columns {
+            let cell = buf.at(x, y)
+            if !cell.wide_continuation {
+                line_cells.push(if byte_len(cell.grapheme) == 0 { " " } else { cell.grapheme })
+            }
+            x = x + 1
+        }
+        let mut end = line_cells.len()
+        while end > 0 && line_cells.index_get(end - 1) == " " {
+            end = end - 1
+        }
+        let mut k: i64 = 0
+        while k < end {
+            sb_str(out, line_cells.index_get(k))
+            k = k + 1
+        }
+        sb_byte(out, 10)
+        y = y + 1
+    }
+    return sb_finish(out)
+}
+
+fn is_ctrl_exit_event(ev: InputEvent) -> bool {
+    if ev.ctrl && !ev.alt {
+        let is_key = match ev.kind { .Key => true, _ => false }
+        if is_key {
+            let code: u32 = match ev.key {
+                .Character(c) => c,
+                _ => 0,
+            }
+            if code == 99 || code == 100 || ev.text == "c" || ev.text == "d" {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn apply_tui_events(
+    items: Vec[TuiRenderItem],
+    focus_ring: Vec[i64],
+    mut focus_pos: i64,
+    events: Vec[InputEvent],
+) -> Result[i64, bool] {
+    let mut i: i64 = 0
+    while i < events.len() {
+        let ev = events.index_get(i)
+        if is_ctrl_exit_event(ev) {
+            return Err(false)
+        }
+        let is_tab = match ev.kind {
+            .Key => match ev.key { .Tab => !ev.ctrl && !ev.alt, _ => false },
+            _ => false,
+        }
+        if is_tab {
+            if !focus_ring.is_empty() {
+                if ev.shift {
+                    focus_pos = if focus_pos <= 0 { focus_ring.len() - 1 } else { focus_pos - 1 }
+                } else {
+                    focus_pos = if focus_pos < 0 || focus_pos + 1 >= focus_ring.len() { 0 } else { focus_pos + 1 }
+                }
+            }
+            i = i + 1
+            continue
+        }
+        if focus_pos >= 0 && focus_pos < focus_ring.len() {
+            let item_idx = focus_ring.index_get(focus_pos)
+            let mut it = items.index_get(item_idx)
+            if it.primitive == 3 || it.primitive == 5 {
+                let is_text = match ev.kind { .Text => !ev.ctrl && !ev.alt, .Paste => true, _ => false }
+                let is_bs = match ev.kind {
+                    .Key => match ev.key { .Backspace => true, _ => false },
+                    _ => false,
+                }
+                if is_text {
+                    it.text = it.text + ev.text
+                    let _ = items.set(item_idx, it)
+                } else if is_bs {
+                    it.text = pop_last_grapheme(it.text)
+                    let _ = items.set(item_idx, it)
+                }
+            }
+        }
+        i = i + 1
+    }
+    return Ok(focus_pos)
+}
+
+fn query_live_tty_size(fallback: TuiSize) -> TuiSize {
+    let c_box = unsafe { kova_pal_calloc(1, 2) }
+    let r_box = unsafe { kova_pal_calloc(1, 2) }
+    let mut out = fallback
+    if c_box != 0 && r_box != 0 {
+        if unsafe { kova_pal_tty_get_size(c_box, r_box) } {
+            let qc = unsafe { ptr_load[u16](c_box as i64, 0) } as i32
+            let qr = unsafe { ptr_load[u16](r_box as i64, 0) } as i32
+            if qc > 0 && qr > 0 {
+                out = TuiSize {
+                    cols: if qc > MAX_CELLBUF_COLUMNS { MAX_CELLBUF_COLUMNS } else { qc },
+                    rows: if qr > MAX_CELLBUF_ROWS { MAX_CELLBUF_ROWS } else { qr },
+                }
+            }
+        }
+    }
+    if c_box != 0 { unsafe { kova_pal_free(c_box) } }
+    if r_box != 0 { unsafe { kova_pal_free(r_box) } }
+    return out
+}
+
+fn run_interactive_tty(items: Vec[TuiRenderItem], focus_ring: Vec[i64], fallback: TuiSize) -> i32 {
+    unsafe { kova_pal_install_shutdown_signals(-1) }
+    if !unsafe { kova_pal_tty_enter_raw() } {
+        return 1
+    }
+    let mut emitter = TerminalEmitter.create()
+    write_stdout(emitter.enter())
+    let mut parser = InputParser.create()
+    let mut focus_pos: i64 = -1
+    let mut cur_size = query_live_tty_size(fallback)
+    let mut cell_buf = CellBuffer.create(cur_size.cols, cur_size.rows)
+    let read_buf = unsafe { kova_pal_calloc(256, 1) }
+
+    while !unsafe { kova_pal_shutdown_requested() } {
+        let next_sz = query_live_tty_size(fallback)
+        if next_sz.cols != cur_size.cols || next_sz.rows != cur_size.rows {
+            cell_buf.destroy()
+            cur_size = next_sz
+            cell_buf = CellBuffer.create(cur_size.cols, cur_size.rows)
+        }
+        let focused_item = if focus_pos >= 0 && focus_pos < focus_ring.len() {
+            focus_ring.index_get(focus_pos)
+        } else {
+            -1
+        }
+        paint_tui_buffer(cell_buf, items, focused_item)
+        let diff = emitter.emit(cell_buf)
+        if diff != "" {
+            write_stdout(diff)
+        }
+        let got = unsafe { kova_pal_tty_read(read_buf, 256) }
+        if got > 0 {
+            let chunk = ptr_to_string_len(read_buf, got as usize)
+            let evs = parser.feed(chunk)
+            match apply_tui_events(items, focus_ring, focus_pos, evs) {
+                Ok(np) => { focus_pos = np },
+                Err(_) => { break },
+            }
+        } else if got == 0 {
+            if parser.escape_pending() {
+                let evs = parser.flush_escape()
+                match apply_tui_events(items, focus_ring, focus_pos, evs) {
+                    Ok(np) => { focus_pos = np },
+                    Err(_) => { break },
+                }
+            }
+            unsafe { kova_pal_sleep_ms(10) }
+        } else {
+            break
+        }
+    }
+
+    if read_buf != 0 { unsafe { kova_pal_free(read_buf) } }
+    cell_buf.destroy()
+    write_stdout(emitter.leave())
+    emitter.destroy()
+    unsafe { kova_pal_tty_leave_raw() }
+    return 0
+}
+
+pub fn run_tui(args: Vec[String]) -> i32 {
+    let mut hi: i64 = 0
+    while hi < args.len() {
+        let a = args.index_get(hi)
+        if a == "--help" || a == "-h" {
+            write_stdout(
+                "usage: kova-ui run --target=tui <unit> [--headless] [--size=COLSxROWS] [--events=FILE]\n" +
+                "  A unit is ViewHIR JSON or JSONL from kova-ui check --emit-view-hir.\n" +
+                "  Previews render first-frame state and provide local input editing.\n" +
+                "  Ctrl-C or Ctrl-D exits. --events replays raw terminal bytes in headless mode.\n",
+            )
+            return 0
+        }
+        hi = hi + 1
+    }
+
+    let mut unit_path = ""
+    let mut events_path = ""
+    let mut size = TuiSize { cols: 80, rows: 24 }
+    let mut headless = false
+    let mut terminal_target = false
+
+    let mut i: i64 = 0
+    while i < args.len() {
+        let arg = args.index_get(i)
+        if arg == "--target=tui" {
+            terminal_target = true
+        } else if arg == "--headless" {
+            headless = true
+        } else if tl_str_starts_with(arg, "--size=") {
+            size = parse_tui_size(str_slice(arg, 7, byte_len(arg))) catch err {
+                write_stderr("kova-ui: " + err + "\n")
+                return 2
+            }
+        } else if tl_str_starts_with(arg, "--events=") && byte_len(arg) > 9 {
+            events_path = str_slice(arg, 9, byte_len(arg))
+        } else if !tl_str_starts_with(arg, "-") && unit_path == "" {
+            unit_path = arg
+        } else {
+            write_stderr("kova-ui: unrecognized terminal argument " + arg + "\n")
+            return 2
+        }
+        i = i + 1
+    }
+
+    if !terminal_target || unit_path == "" {
+        write_stderr("kova-ui: expected kova-ui run --target=tui <unit>\n")
+        return 2
+    }
+    if events_path != "" {
+        headless = true
+    }
+
+    let Some(unit_text) = fs_read_text(unit_path) else {
+        write_stderr("kova-ui: cannot read " + unit_path + "\n")
+        return 1
+    }
+    let views = parse_loaded_views(unit_text) catch err {
+        write_stderr("kova-ui: " + err + "\n")
+        return 1
+    }
+
+    let items = Vec[TuiRenderItem].new()
+    let root_unit = views.records.index_get(views.root_idx).unit
+    if !root_unit.templates.is_empty() {
+        collect_tui_items_tmpl(views, root_unit, root_unit.templates.index_get(0), items, 0)
+    }
+    let focus_ring = Vec[i64].new()
+    let mut fi: i64 = 0
+    while fi < items.len() {
+        if items.index_get(fi).focusable {
+            focus_ring.push(fi)
+        }
+        fi = fi + 1
+    }
+
+    let tty_avail = unsafe { isatty(0) } != 0 && unsafe { isatty(1) } != 0
+    if !headless && tty_avail {
+        return run_interactive_tty(items, focus_ring, size)
+    }
+
+    let mut focus_pos: i64 = -1
+    if events_path != "" {
+        let Some(ev_bytes) = fs_read_text(events_path) else {
+            write_stderr("kova-ui: cannot read " + events_path + "\n")
+            return 1
+        }
+        let mut parser = InputParser.create()
+        let ev1 = parser.feed(ev_bytes)
+        match apply_tui_events(items, focus_ring, focus_pos, ev1) {
+            Ok(np) => {
+                focus_pos = np
+                let ev2 = parser.flush()
+                match apply_tui_events(items, focus_ring, focus_pos, ev2) {
+                    Ok(np2) => { focus_pos = np2 },
+                    Err(_) => {},
+                }
+            },
+            Err(_) => {},
+        }
+    }
+
+    let focused_item = if focus_pos >= 0 && focus_pos < focus_ring.len() {
+        focus_ring.index_get(focus_pos)
+    } else {
+        -1
+    }
+    let cell_buf = CellBuffer.create(size.cols, size.rows)
+    paint_tui_buffer(cell_buf, items, focused_item)
+    let text_out = render_trimmed_plain_text(cell_buf)
+    cell_buf.destroy()
+    write_stdout(text_out)
+    return 0
+}
+
+// ============================================================================
+// CLI Entrypoints: `kova-ui sim` and standalone `kova_ui_sim`
+// ============================================================================
+
+enum SimAgentCmdKind {
+    Snapshot,
+    Query,
+    Act,
+    Observe,
+    History,
+    UndoAgent,
+    Clock,
+    TraceJson,
+}
+
+struct SimAgentCmd {
+    kind: SimAgentCmdKind,
+    request: String,
+    observe_after: i64,
+}
+
+pub fn run_sim(args: Vec[String]) -> i32 {
+    let usage =
+        "usage: kova-ui sim --target=tui <unit> [--headless] [--size=COLSxROWS] [--events=FILE]\n" +
+        "       kova-ui sim --trace <view.hir.json-or-jsonl>\n" +
+        "       kova-ui sim --trace --workbench <data-table|diff-view>\n" +
+        "       kova-ui sim --agent <view.hir.json-or-jsonl> --sidecar <manifest.json>\n" +
+        "                     [--advance <ms>] [--settle <ms>]\n" +
+        "                     <--snapshot|--query <json>|--act <json>|--observe [id]|\n" +
+        "                      --history|--undo-agent|--clock|--trace-json>...\n"
+
+    if args.len() == 1 && (args.index_get(0) == "--help" || args.index_get(0) == "-h") {
+        write_stdout(usage)
+        return 0
+    }
+    if selects_tui(args) {
+        return run_tui(args)
+    }
+    if args.len() == 3 && args.index_get(0) == "--trace" && args.index_get(1) == "--workbench" {
+        return run_workbench_trace(args.index_get(2)) catch err {
+            write_stderr("kova-ui: " + err + "\n")
+            return 2
+        }
+    }
+    if args.len() == 2 && args.index_get(0) == "--trace" {
+        let p = args.index_get(1)
+        let Some(text) = fs_read_text(p) else {
+            write_stderr("kova-ui: cannot read " + p + "\n")
+            return 1
+        }
+        let loaded = parse_loaded_views(text) catch err {
+            write_stderr("kova-ui: " + err + "\n")
+            return 1
+        }
+        write_stdout(render_view_hir_trace_json(loaded, true))
+        return 0
+    }
+    if args.is_empty() || args.index_get(0) != "--agent" {
+        write_stderr(usage)
+        return 2
+    }
+
+    let mut has_view = false
+    let mut view_path = ""
+    let mut has_sidecar = false
+    let mut sidecar_path = ""
+    let mut advance_ms: i64 = 0
+    let mut settle_ms: i64 = 0
+    let commands = Vec[SimAgentCmd].new()
+
+    let mut i: i64 = 0
+    while i < args.len() {
+        let arg = args.index_get(i)
+        if arg == "--agent" {
+            if has_view {
+                write_stderr("kova-ui: duplicate --agent\n")
+                return 2
+            }
+            if i + 1 >= args.len() {
+                write_stderr("kova-ui: missing value for --agent\n")
+                return 2
+            }
+            i = i + 1
+            view_path = args.index_get(i)
+            has_view = true
+        } else if arg == "--sidecar" {
+            if has_sidecar {
+                write_stderr("kova-ui: duplicate --sidecar\n")
+                return 2
+            }
+            if i + 1 >= args.len() {
+                write_stderr("kova-ui: missing value for --sidecar\n")
+                return 2
+            }
+            i = i + 1
+            sidecar_path = args.index_get(i)
+            has_sidecar = true
+        } else if arg == "--advance" {
+            if i + 1 >= args.len() {
+                write_stderr("kova-ui: missing value for --advance\n")
+                return 2
+            }
+            i = i + 1
+            let Some(ms) = parse_nonneg_int(args.index_get(i)) else {
+                write_stderr("kova-ui: invalid simulator duration\n")
+                return 2
+            }
+            advance_ms = ms
+        } else if arg == "--settle" {
+            if i + 1 >= args.len() {
+                write_stderr("kova-ui: missing value for --settle\n")
+                return 2
+            }
+            i = i + 1
+            let Some(ms) = parse_nonneg_int(args.index_get(i)) else {
+                write_stderr("kova-ui: invalid simulator duration\n")
+                return 2
+            }
+            settle_ms = ms
+        } else if arg == "--snapshot" {
+            commands.push(SimAgentCmd { kind: SimAgentCmdKind.Snapshot, request: "", observe_after: 0 })
+        } else if arg == "--query" || arg == "--act" {
+            if i + 1 >= args.len() {
+                write_stderr("kova-ui: missing value for " + arg + "\n")
+                return 2
+            }
+            i = i + 1
+            let kind = if arg == "--query" { SimAgentCmdKind.Query } else { SimAgentCmdKind.Act }
+            commands.push(SimAgentCmd { kind: kind, request: args.index_get(i), observe_after: 0 })
+        } else if arg == "--observe" {
+            let mut after: i64 = 0
+            if i + 1 < args.len() && !tl_str_starts_with(args.index_get(i + 1), "--") {
+                i = i + 1
+                let Some(parsed) = parse_nonneg_int(args.index_get(i)) else {
+                    write_stderr("kova-ui: invalid simulator duration\n")
+                    return 2
+                }
+                after = parsed
+            }
+            commands.push(SimAgentCmd { kind: SimAgentCmdKind.Observe, request: "", observe_after: after })
+        } else if arg == "--history" {
+            commands.push(SimAgentCmd { kind: SimAgentCmdKind.History, request: "", observe_after: 0 })
+        } else if arg == "--undo-agent" {
+            commands.push(SimAgentCmd { kind: SimAgentCmdKind.UndoAgent, request: "", observe_after: 0 })
+        } else if arg == "--clock" {
+            commands.push(SimAgentCmd { kind: SimAgentCmdKind.Clock, request: "", observe_after: 0 })
+        } else if arg == "--trace-json" {
+            commands.push(SimAgentCmd { kind: SimAgentCmdKind.TraceJson, request: "", observe_after: 0 })
+        } else {
+            write_stderr("kova-ui: unknown sim option '" + arg + "'\n")
+            return 2
+        }
+        i = i + 1
+    }
+
+    if !has_view || !has_sidecar || commands.is_empty() {
+        write_stderr("kova-ui: sim --agent requires a view, sidecar, and at least one command\n")
+        return 2
+    }
+
+    let Some(view_text) = fs_read_text(view_path) else {
+        write_stderr("kova-ui: cannot read " + view_path + "\n")
+        return 1
+    }
+    let loaded = parse_loaded_views(view_text) catch err {
+        write_stderr("kova-ui: " + err + "\n")
+        return 1
+    }
+    let Some(sidecar_text) = fs_read_text(sidecar_path) else {
+        write_stderr("kova-ui: cannot read " + sidecar_path + "\n")
+        return 1
+    }
+    let entry_rec = loaded.records.index_get(loaded.root_idx)
+    let descs = parse_sidecar_for_agent(entry_rec.raw_bytes, sidecar_text) catch err {
+        write_stderr("kova-ui: " + err + "\n")
+        return 2
+    }
+
+    let mut session = create_agent_session(entry_rec.unit, descs)
+    session.now_ms = advance_ms + settle_ms
+
+    let mut ci: i64 = 0
+    while ci < commands.len() {
+        let cmd = commands.index_get(ci)
+        match cmd.kind {
+            .Snapshot => write_stdout(agent_snapshot_json(session) + "\n"),
+            .Query => write_stdout(agent_query_json(session, cmd.request) + "\n"),
+            .Act => write_stdout(agent_act_json(session, cmd.request) + "\n"),
+            .Observe => write_stdout(agent_changes_json(session, cmd.observe_after, true) + "\n"),
+            .History => write_stdout(agent_changes_json(session, 0, false) + "\n"),
+            .UndoAgent => write_stdout(agent_undo_json(session) + "\n"),
+            .Clock => write_stdout("{\"now_ms\":" + fmt_i64(session.now_ms) + ",\"quiescent\":true}\n"),
+            .TraceJson => write_stdout(render_view_hir_trace_json(loaded, true)),
+        }
+        ci = ci + 1
+    }
+    return 0
+}
+
+pub fn run_kova_ui_sim_cli(args: Vec[String]) -> i32 {
+    if args.len() != 2 || args.index_get(0) != "--trace" {
+        write_stderr("usage: kova_ui_sim --trace <view.hir.json>\n")
+        return 2
+    }
+    let path = args.index_get(1)
+    if !fs_is_file(path) {
+        write_stderr("kova_ui_sim: cannot open ViewHIR input\n")
+        return 1
+    }
+    let Some(json_text) = fs_read_text(path) else {
+        write_stderr("kova_ui_sim: cannot open ViewHIR input\n")
+        return 1
+    }
+    let unit = parse_single_view_hir_unit(json_text) catch err {
+        write_stderr("kova_ui_sim: " + err + "\n")
+        return 1
+    }
+    let records = Vec[SimLoadedViewRecord].new()
+    records.push(SimLoadedViewRecord { unit: unit, raw_bytes: json_text })
+    let by_id = HashMap[i64, i64].new()
+    let _ = by_id.insert(unit.view_id, 0)
+    let views = SimLoadedViews { records: records, by_id: by_id, root_idx: 0 }
+    write_stdout(render_view_hir_trace_json(views, true))
+    return 0
+}

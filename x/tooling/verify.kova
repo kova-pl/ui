@@ -1,0 +1,2188 @@
+//! Pure-Kova RFC-0010/0011 Settings Conformance & Host Evidence Verifier (KOV-1454).
+//! Migrated from `tools/kova_ui/ui_verify.cpp`, `conformance/runner/evidence.cpp`,
+//! and `conformance/runner/settings_suite.cpp`.
+
+package x.tooling.verify
+
+import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
+import std.crypto.{sha256_hex, sha256_hex_bytes_buf}
+import std.fmt.{fmt_i64}
+import std.json.{JsonCursor}
+import std.math.{floor, is_inf, is_nan}
+import std.process.{current_dir, env_get}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{
+    fs_exists_kind, fs_is_dir, fs_mkdir_p, fs_read_text, fs_write_text, sb_byte, sb_finish, sb_i64,
+    sb_new, sb_str,
+}
+import x.tooling.fmt.{
+    fmt_f64_g, json_quote_str, path_dirname, tl_path_join, read_raw_file_bytes, tl_str_contains,
+    tl_str_find_byte, str_lt, tl_str_rfind_byte, str_slice, tl_str_starts_with, str_trim_ascii,
+    weakly_canonical_path, write_stderr, write_stdout,
+}
+
+pub struct SettingsCase {
+    pub id: String,
+    pub requires_human_approval: bool,
+    pub expected_approval: String,
+    pub has_max_mounts: bool,
+    pub max_mounts: i64,
+    pub has_max_relayouts: bool,
+    pub max_relayouts: i64,
+}
+
+pub struct SettingsConformance {
+    pub view_digest: String,
+    pub policy_digest: String,
+    pub input_digest: String,
+    pub required_hosts: Vec[String],
+    pub cases: Vec[SettingsCase],
+}
+
+pub struct EvidenceRecord {
+    pub input_digest: String,
+    pub build_digest: String,
+    pub policy_digest: String,
+    pub host: String,
+    pub case_id: String,
+    pub status: String,
+    pub approval: String,
+    pub mount_ops: i64,
+    pub relayout_nodes: i64,
+}
+
+pub struct CaseResult {
+    pub case_id: String,
+    pub status: String,
+    pub approval: String,
+    pub mount_ops: i64,
+    pub relayout_nodes: i64,
+}
+
+pub struct CaseResults {
+    pub host: String,
+    pub input_digest: String,
+    pub view_digest: String,
+    pub policy_digest: String,
+    pub cases: Vec[CaseResult],
+}
+
+// ============================================================================
+// Sidecar & Settings Fixture Verification
+// ============================================================================
+
+struct VerifyAgentItem {
+    label: String,
+    value_json: String,
+}
+
+struct VerifyAgentDomain {
+    kind: String,
+    min_val: f64,
+    max_val: f64,
+    step_val: f64,
+    items: Vec[VerifyAgentItem],
+}
+
+struct VerifyAgentAction {
+    name: String,
+    callback_import: i64,
+    args: Vec[i64],
+}
+
+struct VerifyAgentNode {
+    template_id: i64,
+    structural_slot_id: i64,
+    ref_id: String,
+    component_kind: String,
+    label: String,
+    section_chain: Vec[String],
+    has_row_text_slot: bool,
+    row_text_slot: i64,
+    domain: VerifyAgentDomain,
+    policy_kind: String,
+    agent_flags: i64,
+    confirmation_prompt: String,
+    output_mask: String,
+    actions: Vec[VerifyAgentAction],
+}
+
+struct VerifyKvField {
+    key: String,
+    val: String,
+}
+
+pub fn valid_sha256_digest(s: String) -> bool {
+    if byte_len(s) != 64 {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < 64 {
+        let c = byte_at(s, i)
+        let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+        if !ok {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn valid_evidence_host(h: String) -> bool {
+    return h == "sim" || h == "web" || h == "macos" || h == "windows" ||
+        h == "linux" || h == "ios" || h == "android"
+}
+
+fn valid_evidence_status(s: String) -> bool {
+    return s == "pass" || s == "fail" || s == "stale"
+}
+
+fn valid_approval_outcome(a: String) -> bool {
+    return a == "not_required" || a == "approved" || a == "denied" || a == "not_observed"
+}
+
+fn valid_policy_name(p: String) -> bool {
+    return p == "Allow" || p == "Confirm" || p == "Secret" ||
+        p == "Hidden" || p == "Redact" || p == "Deny"
+}
+
+fn valid_codec_id(c: i64) -> bool {
+    return c >= 1 && c <= 9
+}
+
+fn sorted_object_json(fields: Vec[VerifyKvField]) -> String {
+    fields.sort_by(|a, b| str_lt(a.key, b.key))
+    let b = sb_new()
+    sb_byte(b, 123)
+    let mut i: i64 = 0
+    while i < fields.len() {
+        if i > 0 {
+            sb_byte(b, 44)
+        }
+        let kv = fields.index_get(i)
+        sb_str(b, json_quote_str(kv.key))
+        sb_byte(b, 58)
+        sb_str(b, kv.val)
+        i = i + 1
+    }
+    sb_byte(b, 125)
+    return sb_finish(b)
+}
+
+fn domain_number_json(num: f64) -> Result[String, String] {
+    if is_nan(num) || is_inf(num) {
+        return Err("non-finite agent domain number")
+    }
+    if num == 0.0 {
+        return Ok("0")
+    }
+    let fl = unsafe { floor(num) }
+    if fl == num && num >= -9007199254740991.0 && num <= 9007199254740991.0 {
+        return Ok(fmt_i64(num as i64))
+    }
+    return Ok(fmt_f64_g(num, 17))
+}
+
+fn encode_domain_json(d: VerifyAgentDomain) -> Result[String, String] {
+    let fields = Vec[VerifyKvField].new()
+    fields.push(VerifyKvField { key: "kind", val: json_quote_str(d.kind) })
+    if d.kind == "Number" {
+        fields.push(VerifyKvField { key: "min", val: try domain_number_json(d.min_val) })
+        fields.push(VerifyKvField { key: "max", val: try domain_number_json(d.max_val) })
+        fields.push(VerifyKvField { key: "step", val: try domain_number_json(d.step_val) })
+    } else if d.kind == "ClosedItems" {
+        let ib = sb_new()
+        sb_byte(ib, 91)
+        let mut i: i64 = 0
+        while i < d.items.len() {
+            if i > 0 {
+                sb_byte(ib, 44)
+            }
+            let item = d.items.index_get(i)
+            let item_fields = Vec[VerifyKvField].new()
+            item_fields.push(VerifyKvField { key: "label", val: json_quote_str(item.label) })
+            item_fields.push(VerifyKvField { key: "value", val: item.value_json })
+            sb_str(ib, sorted_object_json(item_fields))
+            i = i + 1
+        }
+        sb_byte(ib, 93)
+        fields.push(VerifyKvField { key: "items", val: sb_finish(ib) })
+    }
+    return Ok(sorted_object_json(fields))
+}
+
+fn encode_actions_json(actions: Vec[VerifyAgentAction]) -> String {
+    let b = sb_new()
+    sb_byte(b, 91)
+    let mut i: i64 = 0
+    while i < actions.len() {
+        if i > 0 {
+            sb_byte(b, 44)
+        }
+        let act = actions.index_get(i)
+        let ab = sb_new()
+        sb_byte(ab, 91)
+        let mut k: i64 = 0
+        while k < act.args.len() {
+            if k > 0 {
+                sb_byte(ab, 44)
+            }
+            sb_i64(ab, act.args.index_get(k))
+            k = k + 1
+        }
+        sb_byte(ab, 93)
+        let fields = Vec[VerifyKvField].new()
+        fields.push(VerifyKvField { key: "args", val: sb_finish(ab) })
+        fields.push(VerifyKvField { key: "callback_import", val: fmt_i64(act.callback_import) })
+        fields.push(VerifyKvField { key: "name", val: json_quote_str(act.name) })
+        sb_str(b, sorted_object_json(fields))
+        i = i + 1
+    }
+    sb_byte(b, 93)
+    return sb_finish(b)
+}
+
+fn encode_string_array_json(items: Vec[String]) -> String {
+    let b = sb_new()
+    sb_byte(b, 91)
+    let mut i: i64 = 0
+    while i < items.len() {
+        if i > 0 {
+            sb_byte(b, 44)
+        }
+        sb_str(b, json_quote_str(items.index_get(i)))
+        i = i + 1
+    }
+    sb_byte(b, 93)
+    return sb_finish(b)
+}
+
+fn encode_projection_nodes_json(nodes: Vec[VerifyAgentNode], full_schema: bool) -> Result[String, String] {
+    let b = sb_new()
+    sb_byte(b, 91)
+    let mut i: i64 = 0
+    while i < nodes.len() {
+        if i > 0 {
+            sb_byte(b, 44)
+        }
+        let n = nodes.index_get(i)
+        let fields = Vec[VerifyKvField].new()
+        fields.push(VerifyKvField { key: "actions", val: encode_actions_json(n.actions) })
+        fields.push(VerifyKvField { key: "agent_flags", val: fmt_i64(n.agent_flags) })
+        fields.push(VerifyKvField { key: "policy_kind", val: json_quote_str(n.policy_kind) })
+        fields.push(VerifyKvField { key: "structural_slot_id", val: fmt_i64(n.structural_slot_id) })
+        fields.push(VerifyKvField { key: "template_id", val: fmt_i64(n.template_id) })
+        if n.confirmation_prompt != "" {
+            fields.push(VerifyKvField {
+                key: "confirmation_prompt",
+                val: json_quote_str(n.confirmation_prompt),
+            })
+        }
+        if n.output_mask != "" {
+            fields.push(VerifyKvField {
+                key: "output_mask",
+                val: json_quote_str(n.output_mask),
+            })
+        }
+        if full_schema {
+            fields.push(VerifyKvField { key: "component_kind", val: json_quote_str(n.component_kind) })
+            fields.push(VerifyKvField { key: "label", val: json_quote_str(n.label) })
+            fields.push(VerifyKvField {
+                key: "ref_id",
+                val: json_quote_str("d:" + fmt_i64(n.template_id) + ":" + fmt_i64(n.structural_slot_id)),
+            })
+            fields.push(VerifyKvField {
+                key: "row_text_slot",
+                val: if n.has_row_text_slot { fmt_i64(n.row_text_slot) } else { "null" },
+            })
+            fields.push(VerifyKvField {
+                key: "section_chain",
+                val: encode_string_array_json(n.section_chain),
+            })
+            fields.push(VerifyKvField {
+                key: "value_domain",
+                val: try encode_domain_json(n.domain),
+            })
+        }
+        sb_str(b, sorted_object_json(fields))
+        i = i + 1
+    }
+    sb_byte(b, 93)
+    return Ok(sb_finish(b))
+}
+
+fn read_json_obj_map(raw: String, ctx: String) -> Result[HashMap[String, String], String] {
+    let cur = JsonCursor.create(raw)
+    cur.expect_object_start() catch { return Err(ctx + " is not an object") }
+    let out = HashMap[String, String].new()
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid JSON in " + ctx) }) else {
+            break
+        }
+        if out.contains(k) {
+            return Err("duplicate member " + k + " in " + ctx)
+        }
+        let v = cur.read_raw_value() catch { return Err("invalid JSON value in " + ctx) }
+        let _ = out.insert(k, v)
+    }
+    cur.expect_eof() catch { return Err("trailing garbage in " + ctx) }
+    return Ok(out)
+}
+
+fn require_exact_keys(
+    obj: HashMap[String, String],
+    ctx: String,
+    req: Vec[String],
+    opt: Vec[String],
+) -> Result[void, String] {
+    let mut expected = req.len()
+    let mut i: i64 = 0
+    while i < req.len() {
+        let k = req.index_get(i)
+        if !obj.contains(k) {
+            return Err(ctx + " is missing " + k)
+        }
+        i = i + 1
+    }
+    let mut j: i64 = 0
+    while j < opt.len() {
+        if obj.contains(opt.index_get(j)) {
+            expected = expected + 1
+        }
+        j = j + 1
+    }
+    if obj.len() != expected {
+        return Err(ctx + " has unknown members")
+    }
+    return Ok(void)
+}
+
+fn read_raw_str(raw: String, ctx: String, non_empty: bool) -> Result[String, String] {
+    let cur = JsonCursor.create(raw)
+    let s = cur.read_string() catch { return Err(ctx + " is not a string") }
+    cur.expect_eof() catch { return Err(ctx + " is not a string") }
+    if non_empty && s == "" {
+        return Err(ctx + " must be a non-empty string")
+    }
+    return Ok(s)
+}
+
+fn read_raw_i64(raw: String, ctx: String, non_neg: bool) -> Result[i64, String] {
+    let cur = JsonCursor.create(raw)
+    let v = cur.read_i64() catch {
+        return Err(ctx + (if non_neg { " is not a non-negative integer" } else { " is not an integer" }))
+    }
+    cur.expect_eof() catch { return Err(ctx + " is not an integer") }
+    if non_neg && v < 0 {
+        return Err(ctx + " is not a non-negative integer")
+    }
+    return Ok(v)
+}
+
+fn read_raw_f64(raw: String, ctx: String) -> Result[f64, String] {
+    let cur = JsonCursor.create(raw)
+    let v = cur.read_f64() catch { return Err(ctx) }
+    cur.expect_eof() catch { return Err(ctx) }
+    return Ok(v)
+}
+
+fn read_raw_bool(raw: String, ctx: String) -> Result[bool, String] {
+    let cur = JsonCursor.create(raw)
+    let v = cur.read_bool() catch { return Err(ctx + " is not a boolean") }
+    cur.expect_eof() catch { return Err(ctx + " is not a boolean") }
+    return Ok(v)
+}
+
+fn read_raw_array(raw: String, ctx: String) -> Result[Vec[String], String] {
+    let cur = JsonCursor.create(raw)
+    cur.expect_array_start() catch { return Err(ctx + " is not an array") }
+    let out = Vec[String].new()
+    while (cur.next_array_elem() catch { return Err("invalid array in " + ctx) }) {
+        let elem = cur.read_raw_value() catch { return Err("invalid element in " + ctx) }
+        out.push(elem)
+    }
+    cur.expect_eof() catch { return Err("trailing garbage in " + ctx) }
+    return Ok(out)
+}
+
+fn vec_str_of_2(a: String, b: String) -> Vec[String] {
+    let v = Vec[String].new()
+    v.push(a)
+    v.push(b)
+    return v
+}
+
+fn parse_sidecar_domain(raw: String) -> Result[VerifyAgentDomain, String] {
+    let obj = try read_json_obj_map(raw, "agent value domain")
+    let Some(kind_raw) = obj.get("kind") else {
+        return Err("agent value domain is missing kind")
+    }
+    let kind = try read_raw_str(kind_raw, "agent domain kind", true)
+    if kind != "None" && kind != "Bool" && kind != "Text" && kind != "Number" && kind != "ClosedItems" {
+        return Err("invalid agent domain kind")
+    }
+    let items = Vec[VerifyAgentItem].new()
+    if kind == "Number" {
+        let req = Vec[String].new()
+        req.push("kind")
+        req.push("min")
+        req.push("max")
+        req.push("step")
+        try require_exact_keys(obj, "agent Number domain", req, Vec[String].new())
+        let min_v = try read_raw_f64(obj.get("min") ?? "", "invalid agent numeric domain")
+        let max_v = try read_raw_f64(obj.get("max") ?? "", "invalid agent numeric domain")
+        let step_v = try read_raw_f64(obj.get("step") ?? "", "invalid agent numeric domain")
+        if is_nan(min_v) || is_inf(min_v) || is_nan(max_v) || is_inf(max_v) ||
+            is_nan(step_v) || is_inf(step_v) || min_v > max_v || step_v <= 0.0 {
+            return Err("invalid agent numeric range")
+        }
+        return Ok(VerifyAgentDomain {
+            kind: kind,
+            min_val: min_v,
+            max_val: max_v,
+            step_val: step_v,
+            items: items,
+        })
+    }
+    if kind == "ClosedItems" {
+        let req = vec_str_of_2("kind", "items")
+        try require_exact_keys(obj, "agent ClosedItems domain", req, Vec[String].new())
+        let arr = try read_raw_array(obj.get("items") ?? "", "agent closed items")
+        let seen = HashMap[String, bool].new()
+        let mut i: i64 = 0
+        while i < arr.len() {
+            let iobj = try read_json_obj_map(arr.index_get(i), "agent closed item")
+            try require_exact_keys(iobj, "agent closed item", vec_str_of_2("value", "label"), Vec[String].new())
+            let lbl = try read_raw_str(iobj.get("label") ?? "", "agent item label", true)
+            let vraw = str_trim_ascii(iobj.get("value") ?? "")
+            let canon_val = if tl_str_starts_with(vraw, "\"") {
+                let s = try read_raw_str(vraw, "agent item value", false)
+                "s:" + json_quote_str(s)
+            } else if vraw == "true" || vraw == "false" {
+                let bv = try read_raw_bool(vraw, "agent item value")
+                "b:" + (if bv { "true" } else { "false" })
+            } else {
+                let iv = try read_raw_i64(vraw, "agent item value", false)
+                "i:" + fmt_i64(iv)
+            }
+            if seen.contains(canon_val) {
+                return Err("duplicate agent closed item")
+            }
+            let _ = seen.insert(canon_val, true)
+            let encoded_v = str_slice(canon_val, 2, byte_len(canon_val))
+            items.push(VerifyAgentItem { label: lbl, value_json: encoded_v })
+            i = i + 1
+        }
+        if items.is_empty() {
+            return Err("empty agent closed domain")
+        }
+        return Ok(VerifyAgentDomain {
+            kind: kind,
+            min_val: 0.0,
+            max_val: 0.0,
+            step_val: 0.0,
+            items: items,
+        })
+    }
+    let req = Vec[String].new()
+    req.push("kind")
+    try require_exact_keys(obj, "agent scalar domain", req, Vec[String].new())
+    return Ok(VerifyAgentDomain {
+        kind: kind,
+        min_val: 0.0,
+        max_val: 0.0,
+        step_val: 0.0,
+        items: items,
+    })
+}
+
+fn validate_sidecar_span(raw: String) -> Result[void, String] {
+    let trimmed = str_trim_ascii(raw)
+    if trimmed == "null" {
+        return Ok(void)
+    }
+    let obj = try read_json_obj_map(trimmed, "agent source span")
+    let req = Vec[String].new()
+    req.push("file")
+    req.push("line")
+    req.push("col")
+    req.push("end_line")
+    req.push("end_col")
+    try require_exact_keys(obj, "agent source span", req, Vec[String].new())
+    let file = try read_raw_str(obj.get("file") ?? "", "agent source file", true)
+    let line = try read_raw_i64(obj.get("line") ?? "", "agent source line", true)
+    let col = try read_raw_i64(obj.get("col") ?? "", "agent source column", true)
+    let end_line = try read_raw_i64(obj.get("end_line") ?? "", "agent source end line", true)
+    let end_col = try read_raw_i64(obj.get("end_col") ?? "", "agent source end column", true)
+    if !tl_str_starts_with(file, "/kova-ws/") || line <= 0 || col <= 0 || end_line <= 0 || end_col <= 0 {
+        return Err("invalid agent source span")
+    }
+    return Ok(void)
+}
+
+struct VerifiedSidecar {
+    nodes: Vec[VerifyAgentNode],
+    policy_digest: String,
+}
+
+fn verify_sidecar_manifest(view_text: String, sidecar_json: String) -> Result[VerifiedSidecar, String] {
+    if sidecar_json == "" {
+        return Err("agent sidecar is empty")
+    }
+    let obj = try read_json_obj_map(sidecar_json, "agent sidecar")
+    let req = Vec[String].new()
+    req.push("schema")
+    req.push("view_digest")
+    req.push("schema_digest")
+    req.push("policy_digest")
+    req.push("nodes")
+    try require_exact_keys(obj, "agent sidecar", req, Vec[String].new())
+
+    let schema = try read_raw_str(obj.get("schema") ?? "", "agent sidecar schema", true)
+    if schema != "kova.ui.agent.v1" {
+        return Err("unsupported agent sidecar schema")
+    }
+    let vdig = try read_raw_str(obj.get("view_digest") ?? "", "agent view_digest", true)
+    if vdig != sha256_hex(view_text) {
+        return Err("agent view_digest mismatch")
+    }
+    let declared_schema = try read_raw_str(obj.get("schema_digest") ?? "", "agent schema_digest", true)
+    let declared_policy = try read_raw_str(obj.get("policy_digest") ?? "", "agent policy_digest", true)
+    if !valid_sha256_digest(declared_schema) || !valid_sha256_digest(declared_policy) {
+        return Err("agent sidecar digest is not lowercase SHA-256")
+    }
+
+    let raw_nodes = try read_raw_array(obj.get("nodes") ?? "", "agent sidecar nodes")
+    let nodes = Vec[VerifyAgentNode].new()
+    let seen_pairs = HashMap[String, bool].new()
+    let nreq = Vec[String].new()
+    nreq.push("template_id")
+    nreq.push("structural_slot_id")
+    nreq.push("ref_id")
+    nreq.push("component_kind")
+    nreq.push("label")
+    nreq.push("section_chain")
+    nreq.push("row_text_slot")
+    nreq.push("value_domain")
+    nreq.push("policy_kind")
+    nreq.push("agent_flags")
+    nreq.push("actions")
+    nreq.push("source_span")
+    let nopt = vec_str_of_2("confirmation_prompt", "output_mask")
+
+    let mut i: i64 = 0
+    while i < raw_nodes.len() {
+        let nobj = try read_json_obj_map(raw_nodes.index_get(i), "agent descriptor")
+        try require_exact_keys(nobj, "agent descriptor", nreq, nopt)
+        let tid = try read_raw_i64(nobj.get("template_id") ?? "", "agent template_id", true)
+        let sid = try read_raw_i64(nobj.get("structural_slot_id") ?? "", "agent structural_slot_id", true)
+        let pkey = fmt_i64(tid) + ":" + fmt_i64(sid)
+        if seen_pairs.contains(pkey) {
+            return Err("duplicate agent descriptor")
+        }
+        let _ = seen_pairs.insert(pkey, true)
+        let ref_id = try read_raw_str(nobj.get("ref_id") ?? "", "agent ref_id", true)
+        if ref_id != "d:" + pkey {
+            return Err("invalid agent ref_id")
+        }
+        let comp = try read_raw_str(nobj.get("component_kind") ?? "", "agent component_kind", true)
+        let lbl = try read_raw_str(nobj.get("label") ?? "", "agent label", true)
+        let sec_raw = try read_raw_array(nobj.get("section_chain") ?? "", "agent section_chain")
+        let sec = Vec[String].new()
+        let mut si: i64 = 0
+        while si < sec_raw.len() {
+            sec.push(try read_raw_str(sec_raw.index_get(si), "agent section", true))
+            si = si + 1
+        }
+        let rts_raw = str_trim_ascii(nobj.get("row_text_slot") ?? "null")
+        let mut has_rts = false
+        let mut rts: i64 = 0
+        if rts_raw != "null" {
+            has_rts = true
+            rts = try read_raw_i64(rts_raw, "agent row_text_slot", true)
+        }
+        let domain = try parse_sidecar_domain(nobj.get("value_domain") ?? "")
+        let policy = try read_raw_str(nobj.get("policy_kind") ?? "", "agent policy_kind", true)
+        if !valid_policy_name(policy) {
+            return Err("invalid agent policy_kind")
+        }
+        let flags = try read_raw_i64(nobj.get("agent_flags") ?? "", "agent_flags", true)
+        if flags < 0 || flags > 15 {
+            return Err("invalid agent_flags")
+        }
+        if ((flags & 1) != 0) != (domain.kind == "ClosedItems") {
+            return Err("agent closed-domain flag mismatch")
+        }
+        let prompt = match nobj.get("confirmation_prompt") {
+            Some(praw) => try read_raw_str(praw, "agent confirmation_prompt", true),
+            None => "",
+        }
+        let mask = match nobj.get("output_mask") {
+            Some(mraw) => {
+                let mv = try read_raw_str(mraw, "agent output_mask", true)
+                if !valid_policy_name(mv) {
+                    return Err("invalid agent output_mask")
+                }
+                mv
+            },
+            None => "",
+        }
+        let act_raw = try read_raw_array(nobj.get("actions") ?? "", "agent actions")
+        let actions = Vec[VerifyAgentAction].new()
+        let seen_act = HashMap[String, bool].new()
+        let areq = Vec[String].new()
+        areq.push("name")
+        areq.push("callback_import")
+        areq.push("args")
+        let mut ai: i64 = 0
+        while ai < act_raw.len() {
+            let aobj = try read_json_obj_map(act_raw.index_get(ai), "agent action")
+            try require_exact_keys(aobj, "agent action", areq, Vec[String].new())
+            let aname = try read_raw_str(aobj.get("name") ?? "", "agent action name", true)
+            if seen_act.contains(aname) {
+                return Err("duplicate agent action")
+            }
+            let _ = seen_act.insert(aname, true)
+            let cb = try read_raw_i64(aobj.get("callback_import") ?? "", "agent callback_import", true)
+            let cargs_raw = try read_raw_array(aobj.get("args") ?? "", "agent action args")
+            let cargs = Vec[i64].new()
+            let mut ci: i64 = 0
+            while ci < cargs_raw.len() {
+                let cid = try read_raw_i64(cargs_raw.index_get(ci), "agent action codec", true)
+                if !valid_codec_id(cid) {
+                    return Err("invalid agent action codec")
+                }
+                cargs.push(cid)
+                ci = ci + 1
+            }
+            actions.push(VerifyAgentAction { name: aname, callback_import: cb, args: cargs })
+            ai = ai + 1
+        }
+        try validate_sidecar_span(nobj.get("source_span") ?? "null")
+
+        if policy == "Confirm" && prompt == "" {
+            return Err("Confirm descriptor has no prompt")
+        }
+        if (policy == "Allow" || policy == "Hidden" || policy == "Deny") && prompt != "" {
+            return Err("unexpected confirmation prompt")
+        }
+        if (policy == "Hidden" || policy == "Deny") && !actions.is_empty() {
+            return Err("blocked node has actions")
+        }
+        if mask != "" && !(policy == "Deny" && (mask == "Redact" || mask == "Secret")) {
+            return Err("invalid output mask")
+        }
+        if policy == "Secret" {
+            let mut k: i64 = 0
+            while k < actions.len() {
+                let an = actions.index_get(k).name
+                if an != "set_value" && an != "clear" {
+                    return Err("Secret node has a non-blind action")
+                }
+                k = k + 1
+            }
+        }
+        nodes.push(VerifyAgentNode {
+            template_id: tid,
+            structural_slot_id: sid,
+            ref_id: ref_id,
+            component_kind: comp,
+            label: lbl,
+            section_chain: sec,
+            has_row_text_slot: has_rts,
+            row_text_slot: rts,
+            domain: domain,
+            policy_kind: policy,
+            agent_flags: flags,
+            confirmation_prompt: prompt,
+            output_mask: mask,
+            actions: actions,
+        })
+        i = i + 1
+    }
+
+    nodes.sort_by(|a, b| {
+        if a.template_id != b.template_id {
+            return a.template_id < b.template_id
+        }
+        return a.structural_slot_id < b.structural_slot_id
+    })
+
+    let schema_json = try encode_projection_nodes_json(nodes, true)
+    let policy_json = try encode_projection_nodes_json(nodes, false)
+    if declared_schema != sha256_hex(schema_json) {
+        return Err("agent schema_digest mismatch")
+    }
+    let computed_policy = sha256_hex(policy_json)
+    if declared_policy != computed_policy {
+        return Err("agent policy_digest mismatch")
+    }
+    return Ok(VerifiedSidecar { nodes: nodes, policy_digest: computed_policy })
+}
+
+fn vec_str_eq(a: Vec[String], b: Vec[String]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < a.len() {
+        if a.index_get(i) != b.index_get(i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn vec_str_contains(v: Vec[String], needle: String) -> bool {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if v.index_get(i) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn split_section_path(s: String) -> Vec[String] {
+    let out = Vec[String].new()
+    let mut rest = s
+    while true {
+        let mut found: i64 = -1
+        let n = byte_len(rest)
+        let mut i: i64 = 0
+        while i + 3 <= n {
+            if str_slice(rest, i, i + 3) == " > " {
+                found = i
+                break
+            }
+            i = i + 1
+        }
+        if found < 0 {
+            out.push(rest)
+            break
+        }
+        out.push(str_slice(rest, 0, found))
+        rest = str_slice(rest, found + 3, n)
+    }
+    return out
+}
+
+pub fn verify_settings_suite(fixtures_dir: String) -> Result[SettingsConformance, String] {
+    let view_path = tl_path_join(fixtures_dir, "settings_page.view.json")
+    let manifest_path = tl_path_join(fixtures_dir, "settings_page.agent.v1.json")
+    let snapshot_path = tl_path_join(fixtures_dir, "settings_snapshot.expected.json")
+    let trajectory_path = tl_path_join(fixtures_dir, "settings_trajectory.expected.json")
+    let parity_path = tl_path_join(fixtures_dir, "settings_platform_parity.expected.json")
+
+    let Some(view_text) = fs_read_text(view_path) else { return Err("cannot read " + view_path) }
+    let Some(manifest_text) = fs_read_text(manifest_path) else { return Err("cannot read " + manifest_path) }
+    let Some(snapshot_text) = fs_read_text(snapshot_path) else { return Err("cannot read " + snapshot_path) }
+    let Some(trajectory_text) = fs_read_text(trajectory_path) else { return Err("cannot read " + trajectory_path) }
+    let Some(parity_text) = fs_read_text(parity_path) else { return Err("cannot read " + parity_path) }
+
+    let sidecar = try verify_sidecar_manifest(view_text, manifest_text)
+    let _ = try read_json_obj_map(view_text, "settings view")
+
+    // Verify snapshot fixture
+    let snap_obj = try read_json_obj_map(snapshot_text, "settings snapshot")
+    let snap_req = Vec[String].new()
+    snap_req.push("case_id")
+    snap_req.push("view")
+    snap_req.push("manifest")
+    snap_req.push("entries")
+    try require_exact_keys(snap_obj, "settings snapshot", snap_req, Vec[String].new())
+    let snapshot_case = try read_raw_str(snap_obj.get("case_id") ?? "", "snapshot case_id", true)
+    if (try read_raw_str(snap_obj.get("view") ?? "", "snapshot view", true)) != "settings_page.view.json" ||
+        (try read_raw_str(snap_obj.get("manifest") ?? "", "snapshot manifest", true)) != "settings_page.agent.v1.json" {
+        return Err("snapshot fixture bindings differ")
+    }
+    let snap_entries = try read_raw_array(snap_obj.get("entries") ?? "", "snapshot entries")
+    if snap_entries.is_empty() {
+        return Err("snapshot entries must not be empty")
+    }
+
+    // Verify trajectory fixture
+    let traj_obj = try read_json_obj_map(trajectory_text, "settings trajectory")
+    let traj_req = Vec[String].new()
+    traj_req.push("view")
+    traj_req.push("manifest")
+    traj_req.push("reset_before_each_case")
+    traj_req.push("cases")
+    try require_exact_keys(traj_obj, "settings trajectory", traj_req, Vec[String].new())
+    if !(try read_raw_bool(traj_obj.get("reset_before_each_case") ?? "", "trajectory reset")) {
+        return Err("trajectory must reset before each case")
+    }
+    let traj_arr = try read_raw_array(traj_obj.get("cases") ?? "", "trajectory cases")
+    let trajectory_cases = Vec[String].new()
+    let mut ti: i64 = 0
+    while ti < traj_arr.len() {
+        let cobj = try read_json_obj_map(traj_arr.index_get(ti), "trajectory case")
+        let Some(cid_raw) = cobj.get("case_id") else {
+            return Err("trajectory case is missing case_id")
+        }
+        let cid = try read_raw_str(cid_raw, "trajectory case_id", true)
+        if vec_str_contains(trajectory_cases, cid) {
+            return Err("duplicate trajectory case " + cid)
+        }
+        trajectory_cases.push(cid)
+        ti = ti + 1
+    }
+
+    // Verify platform parity fixture
+    let par_obj = try read_json_obj_map(parity_text, "settings parity")
+    let par_req = Vec[String].new()
+    par_req.push("fixture")
+    par_req.push("view")
+    par_req.push("manifest")
+    par_req.push("reference_host")
+    par_req.push("shared")
+    par_req.push("trace_case")
+    par_req.push("hosts")
+    try require_exact_keys(par_obj, "settings parity", par_req, Vec[String].new())
+    if (try read_raw_str(par_obj.get("fixture") ?? "", "parity fixture", true)) != "settings_page" ||
+        (try read_raw_str(par_obj.get("reference_host") ?? "", "parity reference_host", true)) != "sim" {
+        return Err("parity fixture metadata differs")
+    }
+
+    let shared_obj = try read_json_obj_map(par_obj.get("shared") ?? "", "parity shared")
+    let exp_arr = try read_raw_array(shared_obj.get("expectations") ?? "", "parity expectations")
+    let declared_cases = Vec[String].new()
+    let mut ei: i64 = 0
+    while ei < exp_arr.len() {
+        let eobj = try read_json_obj_map(exp_arr.index_get(ei), "parity expectation")
+        let cids = try read_raw_array(eobj.get("case_ids") ?? "", "parity case_ids")
+        let mut ci: i64 = 0
+        while ci < cids.len() {
+            declared_cases.push(try read_raw_str(cids.index_get(ci), "parity case_id", true))
+            ci = ci + 1
+        }
+        ei = ei + 1
+    }
+    let expected_cases = Vec[String].new()
+    expected_cases.push(snapshot_case)
+    let mut tci: i64 = 0
+    while tci < trajectory_cases.len() {
+        expected_cases.push(trajectory_cases.index_get(tci))
+        tci = tci + 1
+    }
+    if !vec_str_eq(declared_cases, expected_cases) {
+        return Err("parity case inventory is incomplete")
+    }
+
+    let hosts_obj = try read_json_obj_map(par_obj.get("hosts") ?? "", "parity hosts")
+    let req_hosts = Vec[String].new()
+    req_hosts.push("sim")
+    req_hosts.push("web")
+    req_hosts.push("macos")
+    req_hosts.push("windows")
+    if hosts_obj.len() != 4 || !hosts_obj.contains("sim") || !hosts_obj.contains("web") ||
+        !hosts_obj.contains("macos") || !hosts_obj.contains("windows") {
+        return Err("parity host inventory differs")
+    }
+
+    let trace_obj = try read_json_obj_map(par_obj.get("trace_case") ?? "", "parity trace case")
+    let trace_req = Vec[String].new()
+    trace_req.push("case_id")
+    trace_req.push("setup")
+    trace_req.push("request")
+    trace_req.push("expected")
+    trace_req.push("measure")
+    try require_exact_keys(trace_obj, "parity trace case", trace_req, Vec[String].new())
+    let trace_id = try read_raw_str(trace_obj.get("case_id") ?? "", "parity trace case_id", true)
+    if trace_id == snapshot_case || vec_str_contains(trajectory_cases, trace_id) {
+        return Err("trace case duplicates a shared case")
+    }
+    let exp_trace = try read_json_obj_map(trace_obj.get("expected") ?? "", "parity trace expected")
+    let m_obj = try read_json_obj_map(exp_trace.get("mount_ops") ?? "", "parity trace mount ops")
+    let r_obj = try read_json_obj_map(exp_trace.get("relayout_nodes") ?? "", "parity trace relayout nodes")
+    let max_mounts = try read_raw_i64(m_obj.get("maximum") ?? "", "parity trace mount ops", true)
+    let max_relayouts = try read_raw_i64(r_obj.get("exact") ?? "", "parity trace relayout nodes", true)
+    if max_mounts > 2 {
+        return Err("trace mount budget exceeds two operations")
+    }
+    if max_relayouts != 0 {
+        return Err("trace relayout budget is not zero")
+    }
+
+    let req_trace = try read_json_obj_map(trace_obj.get("request") ?? "", "parity trace request")
+    let steps_arr = try read_raw_array(req_trace.get("steps") ?? "", "parity trace steps")
+    if steps_arr.len() != 1 {
+        return Err("trace case must have one step")
+    }
+    let step0 = try read_json_obj_map(steps_arr.index_get(0), "parity trace step")
+    let target_ref = try read_raw_str(step0.get("ref") ?? "", "parity trace ref", true)
+    let parts = split_section_path(target_ref)
+    if parts.len() < 2 {
+        return Err("trace ref is not a section path")
+    }
+    let target_label = parts.index_get(parts.len() - 1)
+    let target_chain = Vec[String].new()
+    let mut pi: i64 = 0
+    while pi + 1 < parts.len() {
+        target_chain.push(parts.index_get(pi))
+        pi = pi + 1
+    }
+    let mut found_desc = false
+    let mut ni: i64 = 0
+    while ni < sidecar.nodes.len() {
+        let nd = sidecar.nodes.index_get(ni)
+        if nd.label == target_label && vec_str_eq(nd.section_chain, target_chain) {
+            found_desc = true
+            break
+        }
+        ni = ni + 1
+    }
+    if !found_desc {
+        return Err("trace target is absent from the manifest")
+    }
+
+    let cases = Vec[SettingsCase].new()
+    cases.push(SettingsCase {
+        id: snapshot_case,
+        requires_human_approval: false,
+        expected_approval: "not_required",
+        has_max_mounts: false,
+        max_mounts: 0,
+        has_max_relayouts: false,
+        max_relayouts: 0,
+    })
+    let mut k: i64 = 0
+    while k < trajectory_cases.len() {
+        let cid = trajectory_cases.index_get(k)
+        let req_app = cid == "settings_page.approve_and_undo" || cid == "settings_page.reject_after_commit"
+        let exp_app = if cid == "settings_page.approve_and_undo" {
+            "approved"
+        } else if cid == "settings_page.reject_after_commit" {
+            "denied"
+        } else {
+            "not_required"
+        }
+        cases.push(SettingsCase {
+            id: cid,
+            requires_human_approval: req_app,
+            expected_approval: exp_app,
+            has_max_mounts: false,
+            max_mounts: 0,
+            has_max_relayouts: false,
+            max_relayouts: 0,
+        })
+        k = k + 1
+    }
+    cases.push(SettingsCase {
+        id: trace_id,
+        requires_human_approval: false,
+        expected_approval: "not_required",
+        has_max_mounts: true,
+        max_mounts: max_mounts,
+        has_max_relayouts: true,
+        max_relayouts: max_relayouts,
+    })
+
+    // Compute NUL-delimited input_digest across the 5 fixture files
+    let ibuf = Bytes.owned_with_capacity(
+        byte_len(view_text) + byte_len(manifest_text) + byte_len(snapshot_text) +
+        byte_len(trajectory_text) + byte_len(parity_text) + 256,
+    ) catch {
+        return Err("out of memory computing input_digest")
+    }
+    append_input_entry(ibuf, "settings_page.view.json", view_text)
+    append_input_entry(ibuf, "settings_page.agent.v1.json", manifest_text)
+    append_input_entry(ibuf, "settings_snapshot.expected.json", snapshot_text)
+    append_input_entry(ibuf, "settings_trajectory.expected.json", trajectory_text)
+    append_input_entry(ibuf, "settings_platform_parity.expected.json", parity_text)
+    let input_digest = sha256_hex_bytes_buf(ibuf)
+    ibuf.destroy()
+
+    return Ok(SettingsConformance {
+        view_digest: sha256_hex(view_text),
+        policy_digest: sidecar.policy_digest,
+        input_digest: input_digest,
+        required_hosts: req_hosts,
+        cases: cases,
+    })
+}
+
+fn append_str_to_bytes(buf: Bytes, s: String) -> void {
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let _ok = buf.push_byte(byte_at(s, i) as u8).is_ok()
+        i = i + 1
+    }
+}
+
+fn append_input_entry(buf: Bytes, name: String, content: String) -> void {
+    append_str_to_bytes(buf, name)
+    let _ok = buf.push_byte(0).is_ok()
+    append_str_to_bytes(buf, fmt_i64(byte_len(content)))
+    let _ok = buf.push_byte(0).is_ok()
+    append_str_to_bytes(buf, content)
+    let _ok = buf.push_byte(0).is_ok()
+}
+
+pub fn compute_evidence_build_digest(
+    host: String,
+    host_build: Bytes,
+    suite: SettingsConformance,
+) -> Result[String, String] {
+    let buf = Bytes.owned_with_capacity(host_build.len() + 256) catch {
+        return Err("out of memory computing build_digest")
+    }
+    append_str_to_bytes(buf, "kova.ui.evidence.build.v1")
+    let _ok = buf.push_byte(0).is_ok()
+    append_str_to_bytes(buf, fmt_i64(byte_len(host)))
+    let _ok = buf.push_byte(0).is_ok()
+    append_str_to_bytes(buf, host)
+    let _ok = buf.push_byte(0).is_ok()
+    append_str_to_bytes(buf, fmt_i64(byte_len(suite.input_digest)))
+    let _ok = buf.push_byte(0).is_ok()
+    append_str_to_bytes(buf, suite.input_digest)
+    let _ok = buf.push_byte(0).is_ok()
+    append_str_to_bytes(buf, fmt_i64(host_build.len()))
+    let _ok = buf.push_byte(0).is_ok()
+    let n = host_build.len()
+    let mut i: i64 = 0
+    while i < n {
+        let _ok = buf.push_byte(host_build.at(i) ?? 0).is_ok()
+        i = i + 1
+    }
+    let dig = sha256_hex_bytes_buf(buf)
+    buf.destroy()
+    return Ok(dig)
+}
+
+// ============================================================================
+// Evidence JSONL & Case Results Reader/Writer/Validator
+// ============================================================================
+
+pub fn serialize_evidence_record(r: EvidenceRecord) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"schema\":\"kova.ui.evidence.v1\",\"input_digest\":")
+    sb_str(b, json_quote_str(r.input_digest))
+    sb_str(b, ",\"build_digest\":")
+    sb_str(b, json_quote_str(r.build_digest))
+    sb_str(b, ",\"policy_digest\":")
+    sb_str(b, json_quote_str(r.policy_digest))
+    sb_str(b, ",\"host\":")
+    sb_str(b, json_quote_str(r.host))
+    sb_str(b, ",\"case_id\":")
+    sb_str(b, json_quote_str(r.case_id))
+    sb_str(b, ",\"status\":")
+    sb_str(b, json_quote_str(r.status))
+    sb_str(b, ",\"approval\":")
+    sb_str(b, json_quote_str(r.approval))
+    sb_str(b, ",\"trace\":{\"mount_ops\":")
+    sb_i64(b, r.mount_ops)
+    sb_str(b, ",\"relayout_nodes\":")
+    sb_i64(b, r.relayout_nodes)
+    sb_str(b, "}}")
+    return sb_finish(b)
+}
+
+pub fn serialize_evidence_jsonl(records: Vec[EvidenceRecord]) -> String {
+    let b = sb_new()
+    let mut i: i64 = 0
+    while i < records.len() {
+        sb_str(b, serialize_evidence_record(records.index_get(i)))
+        sb_byte(b, 10)
+        i = i + 1
+    }
+    return sb_finish(b)
+}
+
+fn parse_one_evidence_record(line_text: String, line_num: i64) -> Result[EvidenceRecord, String] {
+    let prefix = "line " + fmt_i64(line_num) + ": "
+    let obj = read_json_obj_map(line_text, "evidence record") catch err {
+        return Err(prefix + err)
+    }
+    let req = Vec[String].new()
+    req.push("schema")
+    req.push("input_digest")
+    req.push("build_digest")
+    req.push("policy_digest")
+    req.push("host")
+    req.push("case_id")
+    req.push("status")
+    req.push("approval")
+    req.push("trace")
+    require_exact_keys(obj, "evidence record", req, Vec[String].new()) catch err {
+        return Err(prefix + err)
+    }
+    let schema = read_raw_str(obj.get("schema") ?? "", "evidence schema", false) catch err {
+        return Err(prefix + err)
+    }
+    if schema != "kova.ui.evidence.v1" {
+        return Err(prefix + "unsupported evidence schema")
+    }
+    let input_dig = read_raw_str(obj.get("input_digest") ?? "", "evidence input_digest", false) catch err {
+        return Err(prefix + err)
+    }
+    let build_dig = read_raw_str(obj.get("build_digest") ?? "", "evidence build_digest", false) catch err {
+        return Err(prefix + err)
+    }
+    let policy_dig = read_raw_str(obj.get("policy_digest") ?? "", "evidence policy_digest", false) catch err {
+        return Err(prefix + err)
+    }
+    if !valid_sha256_digest(input_dig) {
+        return Err(prefix + "invalid input_digest")
+    }
+    if !valid_sha256_digest(build_dig) {
+        return Err(prefix + "invalid build_digest")
+    }
+    if !valid_sha256_digest(policy_dig) {
+        return Err(prefix + "invalid policy_digest")
+    }
+    let host = read_raw_str(obj.get("host") ?? "", "evidence host", false) catch err {
+        return Err(prefix + err)
+    }
+    if !valid_evidence_host(host) {
+        return Err(prefix + "unknown host")
+    }
+    let case_id = read_raw_str(obj.get("case_id") ?? "", "evidence case_id", false) catch err {
+        return Err(prefix + err)
+    }
+    if case_id == "" {
+        return Err(prefix + "empty case_id")
+    }
+    let status = read_raw_str(obj.get("status") ?? "", "evidence status", false) catch err {
+        return Err(prefix + err)
+    }
+    if !valid_evidence_status(status) {
+        return Err(prefix + "invalid evidence status")
+    }
+    let approval = read_raw_str(obj.get("approval") ?? "", "evidence approval", false) catch err {
+        return Err(prefix + err)
+    }
+    if !valid_approval_outcome(approval) {
+        return Err(prefix + "invalid approval outcome")
+    }
+    let tobj = read_json_obj_map(obj.get("trace") ?? "", "evidence trace") catch err {
+        return Err(prefix + err)
+    }
+    require_exact_keys(tobj, "evidence trace", vec_str_of_2("mount_ops", "relayout_nodes"), Vec[String].new()) catch err {
+        return Err(prefix + err)
+    }
+    let mops = read_raw_i64(tobj.get("mount_ops") ?? "", "evidence trace.mount_ops", true) catch err {
+        return Err(prefix + err)
+    }
+    let rnodes = read_raw_i64(tobj.get("relayout_nodes") ?? "", "evidence trace.relayout_nodes", true) catch err {
+        return Err(prefix + err)
+    }
+    return Ok(EvidenceRecord {
+        input_digest: input_dig,
+        build_digest: build_dig,
+        policy_digest: policy_dig,
+        host: host,
+        case_id: case_id,
+        status: status,
+        approval: approval,
+        mount_ops: mops,
+        relayout_nodes: rnodes,
+    })
+}
+
+pub fn read_evidence_jsonl(contents: String) -> Result[Vec[EvidenceRecord], String] {
+    let records = Vec[EvidenceRecord].new()
+    let n = byte_len(contents)
+    let mut pos: i64 = 0
+    let mut line_num: i64 = 0
+    while pos < n {
+        let nl = tl_str_find_byte(contents, 10, pos)
+        let end = if nl < 0 { n } else { nl }
+        let line = str_trim_ascii(str_slice(contents, pos, end))
+        line_num = line_num + 1
+        if line != "" {
+            records.push(try parse_one_evidence_record(line, line_num))
+        }
+        pos = if nl < 0 { n } else { nl + 1 }
+    }
+    return Ok(records)
+}
+
+pub fn read_case_results_json(contents: String) -> Result[CaseResults, String] {
+    let obj = try read_json_obj_map(contents, "case result file")
+    let req = Vec[String].new()
+    req.push("schema")
+    req.push("host")
+    req.push("input_digest")
+    req.push("view_digest")
+    req.push("policy_digest")
+    req.push("cases")
+    try require_exact_keys(obj, "case result file", req, Vec[String].new())
+    if (try read_raw_str(obj.get("schema") ?? "", "case result schema", false)) != "kova.ui.case_results.v1" {
+        return Err("unsupported case result schema")
+    }
+    let host = try read_raw_str(obj.get("host") ?? "", "case result host", false)
+    if !valid_evidence_host(host) {
+        return Err("case result file has an unknown host")
+    }
+    let input_dig = try read_raw_str(obj.get("input_digest") ?? "", "case result input_digest", false)
+    let view_dig = try read_raw_str(obj.get("view_digest") ?? "", "case result view_digest", false)
+    let policy_dig = try read_raw_str(obj.get("policy_digest") ?? "", "case result policy_digest", false)
+    if !valid_sha256_digest(input_dig) || !valid_sha256_digest(view_dig) || !valid_sha256_digest(policy_dig) {
+        return Err("case result file has an invalid digest")
+    }
+    let arr = try read_raw_array(obj.get("cases") ?? "", "case results")
+    let seen = HashMap[String, bool].new()
+    let cases = Vec[CaseResult].new()
+    let creq = Vec[String].new()
+    creq.push("case_id")
+    creq.push("status")
+    creq.push("approval")
+    creq.push("trace")
+    let mut i: i64 = 0
+    while i < arr.len() {
+        let cobj = try read_json_obj_map(arr.index_get(i), "case result")
+        try require_exact_keys(cobj, "case result", creq, Vec[String].new())
+        let cid = try read_raw_str(cobj.get("case_id") ?? "", "case result case_id", false)
+        if cid == "" {
+            return Err("case result has an empty case_id")
+        }
+        if seen.contains(cid) {
+            return Err("case result file has duplicate case " + cid)
+        }
+        let _ = seen.insert(cid, true)
+        let status = try read_raw_str(cobj.get("status") ?? "", "case result status", false)
+        if status != "pass" && status != "fail" {
+            return Err("case result status must be pass or fail")
+        }
+        let approval = try read_raw_str(cobj.get("approval") ?? "", "case result approval", false)
+        if !valid_approval_outcome(approval) {
+            return Err("case result has an invalid approval outcome")
+        }
+        let tobj = try read_json_obj_map(cobj.get("trace") ?? "", "case result trace")
+        try require_exact_keys(tobj, "case result trace", vec_str_of_2("mount_ops", "relayout_nodes"), Vec[String].new())
+        let mops = try read_raw_i64(tobj.get("mount_ops") ?? "", "case result trace.mount_ops", true)
+        let rnodes = try read_raw_i64(tobj.get("relayout_nodes") ?? "", "case result trace.relayout_nodes", true)
+        cases.push(CaseResult {
+            case_id: cid,
+            status: status,
+            approval: approval,
+            mount_ops: mops,
+            relayout_nodes: rnodes,
+        })
+        i = i + 1
+    }
+    if cases.is_empty() {
+        return Err("case result file contains no cases")
+    }
+    return Ok(CaseResults {
+        host: host,
+        input_digest: input_dig,
+        view_digest: view_dig,
+        policy_digest: policy_dig,
+        cases: cases,
+    })
+}
+
+fn find_suite_case(suite: SettingsConformance, case_id: String) -> Option[SettingsCase] {
+    let mut i: i64 = 0
+    while i < suite.cases.len() {
+        let sc = suite.cases.index_get(i)
+        if sc.id == case_id {
+            return Some(sc)
+        }
+        i = i + 1
+    }
+    return None
+}
+
+pub fn validate_case_results(results: CaseResults, suite: SettingsConformance) -> Vec[String] {
+    let errors = Vec[String].new()
+    if results.host == "" || !valid_evidence_host(results.host) {
+        errors.push("case results have an unknown host")
+    }
+    if results.input_digest != suite.input_digest {
+        errors.push("case results are for stale Settings inputs")
+    }
+    if results.view_digest != suite.view_digest {
+        errors.push("case results are for a stale Settings view")
+    }
+    if results.policy_digest != suite.policy_digest {
+        errors.push("case results are for a stale Settings policy")
+    }
+    let actual = HashMap[String, bool].new()
+    let mut i: i64 = 0
+    while i < results.cases.len() {
+        let item = results.cases.index_get(i)
+        if actual.contains(item.case_id) {
+            errors.push("duplicate case result: " + item.case_id)
+        }
+        let _ = actual.insert(item.case_id, true)
+        match find_suite_case(suite, item.case_id) {
+            Some(expected) => {
+                if item.status == "pass" && item.approval != expected.expected_approval {
+                    errors.push("case result approval outcome differs: " + item.case_id)
+                }
+                if expected.has_max_mounts && item.mount_ops > expected.max_mounts {
+                    errors.push("case result exceeds the mount budget: " + item.case_id)
+                }
+                if expected.has_max_relayouts && item.relayout_nodes > expected.max_relayouts {
+                    errors.push("case result exceeds the relayout budget: " + item.case_id)
+                }
+            },
+            None => {
+                errors.push("unknown case result: " + item.case_id)
+            },
+        }
+        i = i + 1
+    }
+    let mut k: i64 = 0
+    while k < suite.cases.len() {
+        let expected = suite.cases.index_get(k)
+        if !actual.contains(expected.id) {
+            errors.push("case results are missing: " + expected.id)
+        }
+        k = k + 1
+    }
+    return errors
+}
+
+pub fn validate_evidence(
+    records: Vec[EvidenceRecord],
+    suite: SettingsConformance,
+    build_digests: HashMap[String, String],
+    required_hosts: Vec[String],
+) -> Result[Vec[String], String] {
+    let errors = Vec[String].new()
+    let seen = HashMap[String, bool].new()
+    let mut i: i64 = 0
+    while i < records.len() {
+        let r = records.index_get(i)
+        let name = r.host + "/" + r.case_id
+        if seen.contains(name) {
+            errors.push("duplicate evidence: " + name)
+        }
+        let _ = seen.insert(name, true)
+        let sc_opt = find_suite_case(suite, r.case_id)
+        if sc_opt.is_none() {
+            errors.push("evidence has unknown Settings case: " + name)
+        }
+        if r.input_digest != suite.input_digest {
+            errors.push("stale Settings input evidence: " + name)
+        }
+        let is_app_case = match sc_opt {
+            Some(sc) => sc.requires_human_approval,
+            None => false,
+        }
+        if r.policy_digest != suite.policy_digest {
+            if is_app_case {
+                errors.push("stale approval evidence for policy change: " + name)
+            } else {
+                errors.push("stale policy evidence: " + name)
+            }
+        }
+        if let Some(expected) = sc_opt {
+            if r.status == "pass" && r.approval != expected.expected_approval {
+                errors.push("approval outcome differs from the verified case: " + name)
+            }
+            if expected.has_max_mounts && r.mount_ops > expected.max_mounts {
+                errors.push("mount trace exceeds the verified case limit: " + name)
+            }
+            if expected.has_max_relayouts && r.relayout_nodes > expected.max_relayouts {
+                errors.push("relayout trace exceeds the verified case limit: " + name)
+            }
+        }
+        if let Some(exp_build) = build_digests.get(r.host) {
+            if r.build_digest != exp_build {
+                errors.push("stale build evidence: " + name)
+            }
+        }
+        if r.status == "stale" {
+            errors.push("stale evidence record: " + name)
+        }
+        i = i + 1
+    }
+
+    let mut hi: i64 = 0
+    while hi < required_hosts.len() {
+        let host = required_hosts.index_get(hi)
+        if !valid_evidence_host(host) {
+            return Err("unknown required evidence host " + host)
+        }
+        let Some(exp_build) = build_digests.get(host) else {
+            errors.push("missing host build credentials for publication: " + host)
+            hi = hi + 1
+            continue
+        }
+        let mut ci: i64 = 0
+        while ci < suite.cases.len() {
+            let expected = suite.cases.index_get(ci)
+            let name = host + "/" + expected.id
+            let mut found_opt: Option[EvidenceRecord] = None
+            let mut ri: i64 = 0
+            while ri < records.len() {
+                let cand = records.index_get(ri)
+                if cand.host == host && cand.case_id == expected.id {
+                    found_opt = Some(cand)
+                    break
+                }
+                ri = ri + 1
+            }
+            match found_opt {
+                None => {
+                    errors.push(
+                        (if expected.requires_human_approval {
+                            "missing approval evidence: "
+                        } else {
+                            "missing evidence: "
+                        }) + name,
+                    )
+                },
+                Some(found) => {
+                    if found.status != "pass" {
+                        errors.push(
+                            (if expected.requires_human_approval {
+                                "approval evidence is not current: "
+                            } else {
+                                "case did not pass: "
+                            }) + name,
+                        )
+                    }
+                    if found.build_digest != exp_build {
+                        errors.push("build digest is not current: " + name)
+                    }
+                    if found.policy_digest != suite.policy_digest {
+                        errors.push(
+                            (if expected.requires_human_approval {
+                                "approval policy is not current: "
+                            } else {
+                                "policy digest is not current: "
+                            }) + name,
+                        )
+                    }
+                },
+            }
+            ci = ci + 1
+        }
+        hi = hi + 1
+    }
+    return Ok(errors)
+}
+
+// ============================================================================
+// CLI Entrypoint: `kova-ui verify`
+// ============================================================================
+
+struct VerifyCliOptions {
+    fixtures: String,
+    evidence: String,
+    record_hosts: Vec[String],
+    record_cases: Vec[String],
+    required_hosts: Vec[String],
+    binaries: HashMap[String, String],
+    build_digests: HashMap[String, String],
+    result_files: HashMap[String, String],
+    format: String,
+}
+
+struct VerifyReport {
+    has_suite: bool,
+    suite: SettingsConformance,
+    evidence: String,
+    present: bool,
+    records: i64,
+    recorded_hosts: Vec[String],
+    required_hosts: Vec[String],
+    coverage: String,
+    errors: Vec[String],
+}
+
+fn empty_suite() -> SettingsConformance {
+    return SettingsConformance {
+        view_digest: "",
+        policy_digest: "",
+        input_digest: "",
+        required_hosts: Vec[String].new(),
+        cases: Vec[SettingsCase].new(),
+    }
+}
+
+fn default_evidence_path() -> String {
+    if let Some(cfg) = env_get("KOVA_UI_EVIDENCE") {
+        if cfg != "" { return cfg }
+    }
+    if let Some(cache) = env_get("KOVA_CACHE_DIR") {
+        if cache != "" { return tl_path_join(cache, "ui-evidence.jsonl") }
+    }
+    if let Some(state) = env_get("XDG_STATE_HOME") {
+        if state != "" { return tl_path_join(state, "kova-ui/ui-evidence.jsonl") }
+    }
+    if let Some(home) = env_get("HOME") {
+        if home != "" { return tl_path_join(home, ".local/state/kova-ui/ui-evidence.jsonl") }
+    }
+    let cwd = current_dir() catch { "." }
+    return tl_path_join(cwd, ".kova-cache/ui-evidence.jsonl")
+}
+
+fn installed_fixture_root(self_exe: String) -> String {
+    if let Some(cfg) = env_get("KOVA_UI_FIXTURES") {
+        if cfg != "" { return cfg }
+    }
+    if self_exe != "" {
+        let dir = path_dirname(weakly_canonical_path(self_exe))
+        let c1 = tl_path_join(dir, "share/kova-ui/conformance/fixtures")
+        if fs_is_dir(c1) { return c1 }
+        let c2 = tl_path_join(path_dirname(dir), "share/kova-ui/conformance/fixtures")
+        if fs_is_dir(c2) { return c2 }
+        let c3 = tl_path_join(path_dirname(dir), "conformance/fixtures")
+        if fs_is_dir(c3) { return c3 }
+    }
+    if fs_is_dir("conformance/fixtures") {
+        return weakly_canonical_path("conformance/fixtures")
+    }
+    return ""
+}
+
+fn requested_json_mode(args: Vec[String]) -> bool {
+    let mut i: i64 = 0
+    while i < args.len() {
+        let a = args.index_get(i)
+        if a == "--format=json" {
+            return true
+        }
+        if a == "--format" && i + 1 < args.len() && args.index_get(i + 1) == "json" {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn requested_evidence_arg(args: Vec[String]) -> String {
+    let mut i: i64 = 0
+    while i < args.len() {
+        let a = args.index_get(i)
+        if tl_str_starts_with(a, "--evidence=") {
+            return str_slice(a, 11, byte_len(a))
+        }
+        if a == "--evidence" && i + 1 < args.len() {
+            return args.index_get(i + 1)
+        }
+        i = i + 1
+    }
+    return default_evidence_path()
+}
+
+fn split_hosts_list(val: String) -> Vec[String] {
+    let out = Vec[String].new()
+    let n = byte_len(val)
+    let mut pos: i64 = 0
+    while pos <= n {
+        let comma = tl_str_find_byte(val, 44, pos)
+        let end = if comma < 0 { n } else { comma }
+        let h = str_trim_ascii(str_slice(val, pos, end))
+        if h != "" && !vec_str_contains(out, h) {
+            out.push(h)
+        }
+        if comma < 0 {
+            break
+        }
+        pos = comma + 1
+    }
+    return out
+}
+
+struct VerifyKeyVal {
+    key: String,
+    val: String,
+}
+
+fn parse_verify_assignment(val: String, opt_name: String) -> Result[VerifyKeyVal, String] {
+    let eq = tl_str_find_byte(val, 61, 0)
+    if eq <= 0 || eq + 1 >= byte_len(val) {
+        return Err("invalid " + opt_name)
+    }
+    return Ok(VerifyKeyVal {
+        key: str_slice(val, 0, eq),
+        val: str_slice(val, eq + 1, byte_len(val)),
+    })
+}
+
+enum VerifyParseErrKind {
+    InvalidArg(String),
+    Runtime(String),
+}
+
+fn parse_verify_options(args: Vec[String], self_exe: String) -> Result[VerifyCliOptions, VerifyParseErrKind] {
+    let mut fixtures = installed_fixture_root(self_exe)
+    let mut evidence = default_evidence_path()
+    let record_hosts = Vec[String].new()
+    let record_cases = Vec[String].new()
+    let required_hosts = Vec[String].new()
+    let binaries = HashMap[String, String].new()
+    let build_digests = HashMap[String, String].new()
+    let result_files = HashMap[String, String].new()
+    let mut format = "text"
+    let mut seen_format = false
+
+    let mut i: i64 = 0
+    while i < args.len() {
+        let raw_arg = args.index_get(i)
+        let mut opt = raw_arg
+        let mut has_inline = false
+        let mut inline_val = ""
+        if tl_str_starts_with(raw_arg, "--") {
+            let eq = tl_str_find_byte(raw_arg, 61, 0)
+            if eq >= 0 {
+                opt = str_slice(raw_arg, 0, eq)
+                inline_val = str_slice(raw_arg, eq + 1, byte_len(raw_arg))
+                has_inline = true
+            }
+        }
+        let next_val = if has_inline {
+            inline_val
+        } else if i + 1 < args.len() {
+            args.index_get(i + 1)
+        } else {
+            ""
+        }
+        let missing_next = !has_inline && (i + 1 >= args.len())
+
+        if opt == "--fixtures" {
+            if missing_next { return Err(VerifyParseErrKind.InvalidArg("missing value for --fixtures")) }
+            if !has_inline { i = i + 1 }
+            fixtures = next_val
+        } else if opt == "--evidence" {
+            if missing_next { return Err(VerifyParseErrKind.InvalidArg("missing value for --evidence")) }
+            if !has_inline { i = i + 1 }
+            evidence = next_val
+        } else if opt == "--record-host" {
+            if missing_next { return Err(VerifyParseErrKind.InvalidArg("missing value for --record-host")) }
+            if !has_inline { i = i + 1 }
+            if !valid_evidence_host(next_val) {
+                return Err(VerifyParseErrKind.InvalidArg("unknown evidence host '" + next_val + "'"))
+            }
+            if vec_str_contains(record_hosts, next_val) {
+                return Err(VerifyParseErrKind.InvalidArg("duplicate --record-host " + next_val))
+            }
+            record_hosts.push(next_val)
+        } else if opt == "--record-case" {
+            if missing_next { return Err(VerifyParseErrKind.InvalidArg("missing value for --record-case")) }
+            if !has_inline { i = i + 1 }
+            if !vec_str_contains(record_cases, next_val) {
+                record_cases.push(next_val)
+            }
+        } else if opt == "--case-results" {
+            if missing_next { return Err(VerifyParseErrKind.InvalidArg("missing value for --case-results")) }
+            if !has_inline { i = i + 1 }
+            let kv = parse_verify_assignment(next_val, opt) catch e {
+                return Err(VerifyParseErrKind.InvalidArg(e))
+            }
+            if !valid_evidence_host(kv.key) {
+                return Err(VerifyParseErrKind.InvalidArg("unknown evidence host '" + kv.key + "'"))
+            }
+            if result_files.contains(kv.key) {
+                return Err(VerifyParseErrKind.InvalidArg("duplicate --case-results host"))
+            }
+            let _ = result_files.insert(kv.key, kv.val)
+        } else if opt == "--host-binary" {
+            if missing_next { return Err(VerifyParseErrKind.InvalidArg("missing value for --host-binary")) }
+            if !has_inline { i = i + 1 }
+            let kv = parse_verify_assignment(next_val, opt) catch e {
+                return Err(VerifyParseErrKind.InvalidArg(e))
+            }
+            if !valid_evidence_host(kv.key) {
+                return Err(VerifyParseErrKind.InvalidArg("unknown evidence host '" + kv.key + "'"))
+            }
+            if binaries.contains(kv.key) {
+                return Err(VerifyParseErrKind.InvalidArg("duplicate --host-binary host"))
+            }
+            let _ = binaries.insert(kv.key, kv.val)
+        } else if opt == "--host-build-digest" {
+            if missing_next { return Err(VerifyParseErrKind.InvalidArg("missing value for --host-build-digest")) }
+            if !has_inline { i = i + 1 }
+            let kv = parse_verify_assignment(next_val, opt) catch e {
+                return Err(VerifyParseErrKind.InvalidArg(e))
+            }
+            if !valid_evidence_host(kv.key) {
+                return Err(VerifyParseErrKind.InvalidArg("unknown evidence host '" + kv.key + "'"))
+            }
+            if !valid_sha256_digest(kv.val) {
+                return Err(VerifyParseErrKind.InvalidArg("--host-build-digest must be lowercase SHA-256"))
+            }
+            if build_digests.contains(kv.key) {
+                return Err(VerifyParseErrKind.InvalidArg("duplicate --host-build-digest host"))
+            }
+            let _ = build_digests.insert(kv.key, kv.val)
+        } else if opt == "--require-hosts" {
+            if missing_next { return Err(VerifyParseErrKind.InvalidArg("missing value for --require-hosts")) }
+            if !has_inline { i = i + 1 }
+            let hs = split_hosts_list(next_val)
+            if hs.is_empty() {
+                return Err(VerifyParseErrKind.InvalidArg("--require-hosts requires at least one valid host"))
+            }
+            let mut hi: i64 = 0
+            while hi < hs.len() {
+                let h = hs.index_get(hi)
+                if !valid_evidence_host(h) {
+                    return Err(VerifyParseErrKind.InvalidArg("unknown evidence host '" + h + "'"))
+                }
+                if !vec_str_contains(required_hosts, h) {
+                    required_hosts.push(h)
+                }
+                hi = hi + 1
+            }
+        } else if opt == "--format" {
+            if seen_format {
+                return Err(VerifyParseErrKind.InvalidArg("duplicate --format"))
+            }
+            if missing_next { return Err(VerifyParseErrKind.InvalidArg("missing value for --format")) }
+            if !has_inline { i = i + 1 }
+            seen_format = true
+            format = next_val
+        } else {
+            return Err(VerifyParseErrKind.InvalidArg("unknown verify option '" + opt + "'"))
+        }
+        i = i + 1
+    }
+
+    if format != "text" && format != "json" {
+        return Err(VerifyParseErrKind.InvalidArg("--format must be text or json"))
+    }
+    if fixtures == "" {
+        return Err(VerifyParseErrKind.Runtime(
+            "cannot locate installed Settings fixtures; use --fixtures or KOVA_UI_FIXTURES",
+        ))
+    }
+    if !record_cases.is_empty() && record_hosts.is_empty() {
+        return Err(VerifyParseErrKind.InvalidArg("--record-case requires --record-host"))
+    }
+    let bkeys = build_digests.keys()
+    let mut bi: i64 = 0
+    while bi < bkeys.len() {
+        let h = bkeys.index_get(bi)
+        if binaries.contains(h) {
+            return Err(VerifyParseErrKind.InvalidArg(
+                "--host-build-digest conflicts with --host-binary for " + h,
+            ))
+        }
+        bi = bi + 1
+    }
+    let rkeys = result_files.keys()
+    rkeys.sort_by(|a, b| str_lt(a, b))
+    let mut rfi: i64 = 0
+    while rfi < rkeys.len() {
+        let h = rkeys.index_get(rfi)
+        if !vec_str_contains(record_hosts, h) {
+            return Err(VerifyParseErrKind.InvalidArg(
+                "--case-results host is not selected by --record-host: " + h,
+            ))
+        }
+        rfi = rfi + 1
+    }
+    let mut rhi: i64 = 0
+    while rhi < record_hosts.len() {
+        let h = record_hosts.index_get(rhi)
+        if !result_files.contains(h) {
+            return Err(VerifyParseErrKind.InvalidArg(
+                "--record-host requires --case-results for " + h,
+            ))
+        }
+        rhi = rhi + 1
+    }
+
+    return Ok(VerifyCliOptions {
+        fixtures: fixtures,
+        evidence: evidence,
+        record_hosts: record_hosts,
+        record_cases: record_cases,
+        required_hosts: required_hosts,
+        binaries: binaries,
+        build_digests: build_digests,
+        result_files: result_files,
+        format: format,
+    })
+}
+
+fn format_verify_report_json(ok: bool, report: VerifyReport) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"ok\":")
+    sb_str(b, if ok { "true" } else { "false" })
+    sb_str(b, ",\"suite\":")
+    sb_str(b, if report.has_suite { "\"settings_page\"" } else { "\"\"" })
+    sb_str(b, ",\"view_digest\":")
+    sb_str(b, json_quote_str(if report.has_suite { report.suite.view_digest } else { "" }))
+    sb_str(b, ",\"policy_digest\":")
+    sb_str(b, json_quote_str(if report.has_suite { report.suite.policy_digest } else { "" }))
+    sb_str(b, ",\"input_digest\":")
+    sb_str(b, json_quote_str(if report.has_suite { report.suite.input_digest } else { "" }))
+    sb_str(b, ",\"cases\":")
+    if report.has_suite {
+        let cids = Vec[String].new()
+        let mut i: i64 = 0
+        while i < report.suite.cases.len() {
+            cids.push(report.suite.cases.index_get(i).id)
+            i = i + 1
+        }
+        sb_str(b, encode_string_array_json(cids))
+    } else {
+        sb_str(b, "[]")
+    }
+    sb_str(b, ",\"evidence\":{\"path\":")
+    sb_str(b, json_quote_str(report.evidence))
+    sb_str(b, ",\"present\":")
+    sb_str(b, if report.present { "true" } else { "false" })
+    sb_str(b, ",\"records\":")
+    sb_i64(b, report.records)
+    sb_str(b, ",\"recorded_hosts\":")
+    sb_str(b, encode_string_array_json(report.recorded_hosts))
+    sb_str(b, ",\"required_hosts\":")
+    sb_str(b, encode_string_array_json(report.required_hosts))
+    sb_str(b, ",\"coverage\":")
+    sb_str(b, json_quote_str(report.coverage))
+    sb_str(b, "},\"errors\":")
+    sb_str(b, encode_string_array_json(report.errors))
+    sb_byte(b, 125)
+    return sb_finish(b)
+}
+
+fn print_verify_failure(report: VerifyReport, json: bool) -> void {
+    if json {
+        write_stdout(format_verify_report_json(false, report) + "\n")
+        return
+    }
+    write_stderr("Settings conformance: FAIL\n")
+    let mut i: i64 = 0
+    while i < report.errors.len() {
+        write_stderr("  " + report.errors.index_get(i) + "\n")
+        i = i + 1
+    }
+}
+
+fn print_verify_success(report: VerifyReport, json: bool, recorded: bool) -> void {
+    if json {
+        write_stdout(format_verify_report_json(true, report) + "\n")
+        return
+    }
+    let b = sb_new()
+    sb_str(b, "Settings conformance: PASS\n")
+    if report.has_suite {
+        sb_str(b, "view_digest: " + report.suite.view_digest + "\n")
+        sb_str(b, "policy_digest: " + report.suite.policy_digest + "\n")
+        sb_str(b, "cases: " + fmt_i64(report.suite.cases.len()) + "\n")
+    }
+    if recorded {
+        sb_str(b, "recorded: " + encode_string_array_json(report.recorded_hosts) + "\n")
+        sb_str(b, "coverage: " + report.coverage + "\n")
+    }
+    if report.present {
+        sb_str(b, "evidence: " + fmt_i64(report.records) + " record(s) at " + report.evidence + "\n")
+    } else {
+        sb_str(b, "evidence: not present\n")
+    }
+    if !report.required_hosts.is_empty() {
+        sb_str(b, "required_hosts: " + encode_string_array_json(report.required_hosts) + "\n")
+    }
+    write_stdout(sb_finish(b))
+}
+
+fn resolve_host_build_digest(
+    host: String,
+    binaries: HashMap[String, String],
+    digests: HashMap[String, String],
+    suite: SettingsConformance,
+) -> Result[String, String] {
+    if let Some(d) = digests.get(host) {
+        return Ok(d)
+    }
+    if let Some(bin_path) = binaries.get(host) {
+        let Some(raw) = read_raw_file_bytes(bin_path) else {
+            return Err("cannot read host binary " + bin_path)
+        }
+        let dig = compute_evidence_build_digest(host, raw, suite) catch err {
+            raw.destroy()
+            return Err(err)
+        }
+        raw.destroy()
+        return Ok(dig)
+    }
+    return Ok("")
+}
+
+pub fn run_verify(args: Vec[String], self_exe: String) -> i32 {
+    let usage =
+        "usage: kova-ui verify [options]\n\n" +
+        "  --fixtures <dir>             Settings fixture directory\n" +
+        "  --evidence <file>            Evidence JSONL store (default: user state directory)\n" +
+        "  --case-results <host=file>   Executed case results for --record-host\n" +
+        "  --record-host <host>         Upsert evidence from executed case results\n" +
+        "  --record-case <case_id>      Limit recording to one executed case (repeatable)\n" +
+        "  --host-binary <host=path>    Bind evidence to the exact host executable bytes\n" +
+        "  --host-build-digest <h=hex>  Supply an externally computed build digest\n" +
+        "  --require-hosts <list>       Publication gate: comma-separated host coverage\n" +
+        "  --format <text|json>         Output format (default: text)\n"
+
+    if args.len() == 1 && (args.index_get(0) == "--help" || args.index_get(0) == "-h") {
+        write_stdout(usage)
+        return 0
+    }
+
+    let json = requested_json_mode(args)
+    let mut report = VerifyReport {
+        has_suite: false,
+        suite: empty_suite(),
+        evidence: requested_evidence_arg(args),
+        present: false,
+        records: 0,
+        recorded_hosts: Vec[String].new(),
+        required_hosts: Vec[String].new(),
+        coverage: "none",
+        errors: Vec[String].new(),
+    }
+
+    let opts = match parse_verify_options(args, self_exe) {
+        Ok(o) => o,
+        Err(kind) => {
+            return match kind {
+                .InvalidArg(msg) => {
+                    report.errors.push(msg)
+                    print_verify_failure(report, json)
+                    2
+                },
+                .Runtime(msg) => {
+                    report.errors.push(msg)
+                    print_verify_failure(report, json)
+                    1
+                },
+            }
+        },
+    }
+
+    report.evidence = opts.evidence
+    report.required_hosts = opts.required_hosts
+    report.coverage = if !opts.required_hosts.is_empty() {
+        "publication"
+    } else if opts.record_hosts.is_empty() {
+        "none"
+    } else {
+        "partial"
+    }
+
+    let suite = verify_settings_suite(opts.fixtures) catch err {
+        report.errors.push(err)
+        print_verify_failure(report, json)
+        return 1
+    }
+    report.has_suite = true
+    report.suite = suite
+
+    let mut rci: i64 = 0
+    while rci < opts.record_cases.len() {
+        let cid = opts.record_cases.index_get(rci)
+        if find_suite_case(suite, cid).is_none() {
+            report.errors.push("unknown Settings case '" + cid + "'")
+            print_verify_failure(report, json)
+            return 1
+        }
+        rci = rci + 1
+    }
+
+    let mut records = Vec[EvidenceRecord].new()
+    if fs_exists_kind(opts.evidence) != 0 {
+        let Some(ev_text) = fs_read_text(opts.evidence) else {
+            report.errors.push("cannot read " + opts.evidence)
+            print_verify_failure(report, json)
+            return 1
+        }
+        records = read_evidence_jsonl(ev_text) catch err {
+            report.errors.push(err)
+            print_verify_failure(report, json)
+            return 1
+        }
+    }
+    report.present = !records.is_empty()
+    report.records = records.len()
+
+    let expected_builds = HashMap[String, String].new()
+    let mut rqi: i64 = 0
+    while rqi < opts.required_hosts.len() {
+        let h = opts.required_hosts.index_get(rqi)
+        let dig = resolve_host_build_digest(h, opts.binaries, opts.build_digests, suite) catch err {
+            report.errors.push(err)
+            print_verify_failure(report, json)
+            return 1
+        }
+        if dig == "" {
+            report.errors.push("missing host build credentials for publication: " + h)
+        } else {
+            let _ = expected_builds.insert(h, dig)
+        }
+        rqi = rqi + 1
+    }
+    let mut rhi: i64 = 0
+    while rhi < opts.record_hosts.len() {
+        let h = opts.record_hosts.index_get(rhi)
+        let dig = resolve_host_build_digest(h, opts.binaries, opts.build_digests, suite) catch err {
+            report.errors.push(err)
+            print_verify_failure(report, json)
+            return 1
+        }
+        if dig == "" {
+            report.errors.push("missing host build credentials for --record-host " + h)
+            print_verify_failure(report, json)
+            return 1
+        }
+        let _ = expected_builds.insert(h, dig)
+        rhi = rhi + 1
+    }
+
+    let results_by_host = HashMap[String, CaseResults].new()
+    let rf_hosts = opts.result_files.keys()
+    rf_hosts.sort_by(|a, b| str_lt(a, b))
+    let mut rfi: i64 = 0
+    while rfi < rf_hosts.len() {
+        let h = rf_hosts.index_get(rfi)
+        let rpath = opts.result_files.get(h) ?? ""
+        let Some(rtext) = fs_read_text(rpath) else {
+            report.errors.push("cannot read " + rpath)
+            print_verify_failure(report, json)
+            return 1
+        }
+        let parsed_res = read_case_results_json(rtext) catch err {
+            report.errors.push(err)
+            print_verify_failure(report, json)
+            return 1
+        }
+        if parsed_res.host != h {
+            report.errors.push("case result host mismatch for " + rpath)
+            print_verify_failure(report, json)
+            return 1
+        }
+        let res_errs = validate_case_results(parsed_res, suite)
+        let mut ei: i64 = 0
+        while ei < res_errs.len() {
+            report.errors.push(res_errs.index_get(ei))
+            ei = ei + 1
+        }
+        let _ = results_by_host.insert(h, parsed_res)
+        rfi = rfi + 1
+    }
+
+    let changed = Vec[EvidenceRecord].new()
+    let mut uhi: i64 = 0
+    while uhi < opts.record_hosts.len() {
+        let h = opts.record_hosts.index_get(uhi)
+        let Some(hres) = results_by_host.get(h) else {
+            report.errors.push("missing executed case results for " + h)
+            print_verify_failure(report, json)
+            return 1
+        }
+        let Some(bdig) = expected_builds.get(h) else {
+            report.errors.push("missing resolved build digest for " + h)
+            print_verify_failure(report, json)
+            return 1
+        }
+        let mut ci: i64 = 0
+        while ci < hres.cases.len() {
+            let cres = hres.cases.index_get(ci)
+            if opts.record_cases.is_empty() || vec_str_contains(opts.record_cases, cres.case_id) {
+                let filtered = Vec[EvidenceRecord].new()
+                let mut ri: i64 = 0
+                while ri < records.len() {
+                    let existing = records.index_get(ri)
+                    if !(existing.host == h && existing.case_id == cres.case_id) {
+                        filtered.push(existing)
+                    }
+                    ri = ri + 1
+                }
+                let rec = EvidenceRecord {
+                    input_digest: suite.input_digest,
+                    build_digest: bdig,
+                    policy_digest: suite.policy_digest,
+                    host: h,
+                    case_id: cres.case_id,
+                    status: cres.status,
+                    approval: cres.approval,
+                    mount_ops: cres.mount_ops,
+                    relayout_nodes: cres.relayout_nodes,
+                }
+                filtered.push(rec)
+                changed.push(rec)
+                records = filtered
+            }
+            ci = ci + 1
+        }
+        report.recorded_hosts.push(h)
+        uhi = uhi + 1
+    }
+
+    let mut eci: i64 = 0
+    while eci < opts.record_cases.len() {
+        let cid = opts.record_cases.index_get(eci)
+        let mut executed = false
+        let mut chi: i64 = 0
+        while chi < changed.len() {
+            if changed.index_get(chi).case_id == cid {
+                executed = true
+                break
+            }
+            chi = chi + 1
+        }
+        if !executed {
+            report.errors.push("Settings case was not executed: " + cid)
+        }
+        eci = eci + 1
+    }
+
+    records.sort_by(|a, b| {
+        if a.host != b.host {
+            return str_lt(a.host, b.host)
+        }
+        return str_lt(a.case_id, b.case_id)
+    })
+
+    let val_target = if !opts.required_hosts.is_empty() {
+        records
+    } else if !changed.is_empty() {
+        changed
+    } else {
+        records
+    }
+    let val_req_hosts = if !opts.required_hosts.is_empty() {
+        opts.required_hosts
+    } else {
+        Vec[String].new()
+    }
+    if !opts.required_hosts.is_empty() || !val_target.is_empty() {
+        let val_errs = validate_evidence(val_target, suite, expected_builds, val_req_hosts) catch err {
+            report.errors.push(err)
+            print_verify_failure(report, json)
+            return 1
+        }
+        let mut vei: i64 = 0
+        while vei < val_errs.len() {
+            let msg = val_errs.index_get(vei)
+            // Avoid duplicating missing-credentials errors already pushed during resolve_builds
+            if !vec_str_contains(report.errors, msg) {
+                report.errors.push(msg)
+            }
+            vei = vei + 1
+        }
+    }
+
+    if !report.errors.is_empty() {
+        print_verify_failure(report, json)
+        return 1
+    }
+    if !opts.record_hosts.is_empty() {
+        let parent = path_dirname(opts.evidence)
+        if parent != "" && !fs_mkdir_p(parent) {
+            report.errors.push("cannot write evidence " + opts.evidence)
+            print_verify_failure(report, json)
+            return 1
+        }
+        if !fs_write_text(opts.evidence, serialize_evidence_jsonl(records), false) {
+            report.errors.push("cannot write evidence " + opts.evidence)
+            print_verify_failure(report, json)
+            return 1
+        }
+    }
+    report.present = !records.is_empty()
+    report.records = records.len()
+    print_verify_success(report, json, !opts.record_hosts.is_empty())
+    return 0
+}

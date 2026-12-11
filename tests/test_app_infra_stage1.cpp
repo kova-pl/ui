@@ -1,9 +1,4 @@
 #include "kova/ffi/kova_app_infra_abi.h"
-#include "kova/view_backend/agent_schema.hpp"
-#include "kova/view_backend/html_emitter.hpp"
-#include "kova/view_backend/kview_wire.hpp"
-#include "kova/view_backend/view_hir.hpp"
-#include "kova/ui/sim_window.hpp"
 
 #include <array>
 #include <cmath>
@@ -258,76 +253,6 @@ void test_surface_slots_and_2d_compositor() {
     kova_ui_host_destroy(host);
 }
 
-/* KOV-937: Append-Only ViewHIR / KVW1 Wire Lowering & ShaderView Paint-Order Preservation */
-void test_draw_surface_view_hir_and_kview_wire() {
-    using namespace kova::view_backend;
-
-    // Verify existing property IDs 0..56 are untouched and 57..58 are append-only
-    check(static_cast<uint16_t>(PropertyId::VirtualAccessibility) == 56, "PropertyId 0..56 preserved");
-    check(static_cast<uint16_t>(PropertyId::DrawSurfaceCapabilities) == 57, "DrawSurfaceCapabilities == 57");
-    check(static_cast<uint16_t>(PropertyId::DrawSubtreeBoundary) == 58, "DrawSubtreeBoundary == 58");
-
-    ViewHirUnit unit;
-    unit.view_id = 937;
-    unit.module = "x.infra.ui_drawn";
-    unit.fn_name = "DrawSurfaceFixture";
-    unit.target_abi_id = target_abi_id(sizeof(void*));
-    unit.state_layout_fingerprint = compute_state_layout_fingerprint(unit.target_abi_id, {});
-
-    StyleConstant root_style;
-    root_style.props = {
-        {PropertyId::Width, DirtyTier::DIRTY_LAYOUT, {CodecId::F32, std::bit_cast<uint32_t>(320.0f), {}}},
-        {PropertyId::Height, DirtyTier::DIRTY_LAYOUT, {CodecId::F32, std::bit_cast<uint32_t>(200.0f), {}}},
-    };
-    unit.style_constants.push_back(root_style);
-
-    ViewNode root;
-    root.structural_slot_id = 1;
-    root.primitive = PrimitiveKind::View;
-    root.boundary_flags = BOUNDARY_RELAYOUT_RIGID;
-    root.style_idx = 0;
-    root.children = {{ChildKind::Node, 1, kNoIndex, 2, {}}};
-
-    ViewNode drawn;
-    drawn.structural_slot_id = 2;
-    drawn.primitive = PrimitiveKind::Canvas;
-    drawn.dirty_tier = DirtyTier::DIRTY_PAINT;
-    drawn.boundary_flags = BOUNDARY_REPAINT_LAYER;
-    drawn.style_idx = 0;
-    drawn.props = {
-        {PropertyId::DrawSurfaceCapabilities, DirtyTier::DIRTY_PAINT, {CodecId::U32, 0x0107u, {}}},
-        {PropertyId::DrawSubtreeBoundary, DirtyTier::DIRTY_TREE, {CodecId::Bool, 1u, {}}},
-    };
-
-    unit.templates.push_back(ViewTemplate{0, {root, drawn}});
-
-    // Round-trip JSON
-    const std::string json = serialize_view_hir_json(unit);
-    check(parse_view_hir_json(json) == unit, "DrawSurface ViewHIR JSON round-trip");
-
-    // Encode & verify KVW1 wire module
-    const auto wire = encode_kview_module(unit);
-    ViewHostRegistry reg;
-    reg.target_abi_id = unit.target_abi_id;
-    reg.state_layout_fingerprint = unit.state_layout_fingerprint;
-    const auto verified = verify_kview_module(wire, reg, false);
-    check(static_cast<bool>(verified) && verified.module->header().magic == kKviewMagic,
-          "DrawSurface KVW1 wire verification passed");
-
-    // Emit SSR HTML and verify data-kova-draw-surface & data-kova-draw-subtree attributes
-    const auto ssg = render_ssg(compile_view_hir_to_ssr(unit));
-    check(ssg.has_value(), "SSR static SSG compilation succeeded");
-    check(ssg->html.find("data-kova-draw-surface=\"263\"") != std::string::npos,
-          "SSR HTML emits data-kova-draw-surface capability mask");
-    check(ssg->html.find("data-kova-draw-subtree") != std::string::npos,
-          "SSR HTML emits data-kova-draw-subtree marker");
-
-    // Mount into SimWindow and confirm layout + non-interference
-    kova::ui::SimWindow sim({320, 200});
-    sim.mount_view_hir(unit);
-    check(sim.last_commit_mount_ops() >= 2, "SimWindow mounts DrawSurface ViewHIR unit cleanly");
-}
-
 } // namespace
 
 int main() {
@@ -335,7 +260,6 @@ int main() {
     test_shared_gpu_device_triangle_and_loss();
     test_harfbuzz_glyph_atlas_shaping();
     test_surface_slots_and_2d_compositor();
-    test_draw_surface_view_hir_and_kview_wire();
-    std::puts("PASS: App Infra Stage 1 (KOV-937, 940..944, 948, 949) all native & wire tests passed");
+    std::puts("PASS: App Infra Stage 1 native & PAL C11 ABI tests passed");
     return 0;
 }

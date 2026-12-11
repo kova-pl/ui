@@ -529,19 +529,19 @@ function emittedResumeFixture() {
   if (binary) return execFileSync(binary, ["--emit-resume-fixture"], {encoding: "utf8"})
   const work = mkdtempSync(join(tmpdir(), "kova-resume-"))
   try {
-    const fixture = join(work, "view-ssr")
-    const yyjsonObj = join(work, "yyjson.o")
+    const fixture = join(work, "kova-ui-ssr")
+    const palObj = join(work, "sys_pal.o")
+    const palLib = join(work, "libsys_pal.a")
     const cwd = fileURLToPath(new URL("../..", import.meta.url))
     execFileSync(process.env.CC ?? "cc", [
-      "-O2", "-c", "third_party/yyjson/yyjson.c", "-o", yyjsonObj,
+      "-O2", "-Iinclude", "-c", "src/pal/sys_pal.c", "-o", palObj,
     ], {cwd})
-    execFileSync(process.env.CXX ?? "c++", [
-      "-std=c++23", "-Iinclude", "-Ithird_party/yyjson",
-      ...(process.env.KOVA_SDK_DIR ? [`-I${process.env.KOVA_SDK_DIR}/include`] : []),
-      "src/view_backend/grid_style.cpp", "src/view_backend/html_emitter.cpp",
-      "src/view_backend/view_hir.cpp", "src/view_backend/wgsl.cpp",
-      "tests/test_view_ssr_html.cpp", yyjsonObj, "-o", fixture,
-    ], {cwd})
+    execFileSync(process.env.AR ?? "ar", ["rcs", palLib, palObj], {cwd})
+    const kovaBin = process.env.KOVA_BIN ??
+      (process.env.KOVA_SDK_DIR ? join(process.env.KOVA_SDK_DIR, "bin", "kova") : "kova")
+    execFileSync(kovaBin, [
+      "build", "cmd/kova_ui/main.kova", `--link-lib=${palLib}`, "-o", fixture,
+    ], {cwd, env: {...process.env, KOVA_CACHE_DIR: join(work, "cache")}})
     return execFileSync(fixture, ["--emit-resume-fixture"], {encoding: "utf8"})
   } finally {
     rmSync(work, {recursive: true, force: true})

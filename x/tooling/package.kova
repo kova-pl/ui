@@ -1,0 +1,1182 @@
+//! Pure-Kova Multi-Platform Application Packager (KOV-1454).
+//! Migrated from `tools/kova_ui/ui_package.cpp`.
+
+package x.tooling.package
+
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64}
+import std.process.{env_get}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{
+    alloc_cstr, fs_copy, fs_exists_kind, fs_is_dir, fs_is_file, fs_list_dir, fs_mkdir_p,
+    fs_realpath, fs_remove_all, fs_write_text, kova_pal_calloc, kova_pal_free, sb_byte, sb_finish,
+    sb_new, sb_str,
+}
+import x.tooling.fmt.{
+    json_quote_str, make_scratch_dir, tl_normalize_lex_path, path_basename, path_dirname, path_ext,
+    tl_path_join, path_stem, read_raw_file_bytes, resolve_in_path, run_cmd, tl_str_ends_with, tl_str_find_byte, str_lt,
+    str_slice, tl_str_starts_with, weakly_canonical_path, write_stderr, write_stdout,
+}
+
+extern "c" fn rename(oldpath: usize, newpath: usize) -> i32
+extern "c" fn chmod(path: usize, mode: u32) -> i32
+extern "c" fn readlink(path: usize, buf: usize, bufsiz: usize) -> i64
+extern "c" fn mkdir(path: usize, mode: u32) -> i32
+
+pub struct PackageOptions {
+    pub target: String,
+    pub input: String,
+    pub out: String,
+    pub format: String,
+    pub dry_run: bool,
+    pub json: bool,
+}
+
+pub enum StepOp {
+    Run,
+    Write,
+    Copy,
+    Directory,
+    Executable,
+    Views,
+    AppleResources,
+}
+
+pub struct StepArg {
+    pub value: String,
+    pub staged: bool,
+}
+
+pub struct PackageStep {
+    pub op: StepOp,
+    pub subject: StepArg,
+    pub args: Vec[StepArg],
+}
+
+pub struct PackageBuild {
+    pub target: String,
+    pub format: String,
+    pub artifact: String,
+    pub staged: String,
+    pub directory_artifact: bool,
+    pub steps: Vec[PackageStep],
+}
+
+struct TargetDef {
+    name: String,
+    default_format: String,
+    alt_format: String,
+}
+
+fn literal_arg(v: String) -> StepArg {
+    return StepArg { value: v, staged: false }
+}
+
+fn staged_arg(v: String) -> StepArg {
+    return StepArg { value: v, staged: true }
+}
+
+fn step_op_name(op: StepOp) -> String {
+    return match op {
+        .Run => "run",
+        .Write => "write",
+        .Copy => "copy",
+        .Directory => "mkdir",
+        .Executable => "chmod-executable",
+        .Views => "collect-views",
+        .AppleResources => "embed-apple-resources",
+    }
+}
+
+fn is_write_op(op: StepOp) -> bool {
+    return match op {
+        .Write => true,
+        _ => false,
+    }
+}
+
+fn push_run_step(steps: Vec[PackageStep], tool: String, args: Vec[StepArg]) -> void {
+    steps.push(PackageStep { op: StepOp.Run, subject: literal_arg(tool), args: args })
+}
+
+fn push_write_step(steps: Vec[PackageStep], path: String, content: String) -> void {
+    let a = Vec[StepArg].new()
+    a.push(literal_arg(content))
+    steps.push(PackageStep { op: StepOp.Write, subject: staged_arg(path), args: a })
+}
+
+fn push_copy_step(steps: Vec[PackageStep], from_p: String, to_p: String) -> void {
+    let a = Vec[StepArg].new()
+    a.push(staged_arg(to_p))
+    steps.push(PackageStep { op: StepOp.Copy, subject: staged_arg(from_p), args: a })
+}
+
+fn push_dir_step(steps: Vec[PackageStep], path: String) -> void {
+    steps.push(PackageStep { op: StepOp.Directory, subject: staged_arg(path), args: Vec[StepArg].new() })
+}
+
+fn push_exec_step(steps: Vec[PackageStep], path: String) -> void {
+    steps.push(PackageStep { op: StepOp.Executable, subject: staged_arg(path), args: Vec[StepArg].new() })
+}
+
+fn push_views_step(steps: Vec[PackageStep], from_p: String, to_p: String) -> void {
+    let a = Vec[StepArg].new()
+    a.push(staged_arg(to_p))
+    steps.push(PackageStep { op: StepOp.Views, subject: staged_arg(from_p), args: a })
+}
+
+fn push_apple_res_step(steps: Vec[PackageStep], from_p: String, work: String, app: String) -> void {
+    let a = Vec[StepArg].new()
+    a.push(staged_arg(work))
+    a.push(literal_arg(app))
+    steps.push(PackageStep { op: StepOp.AppleResources, subject: staged_arg(from_p), args: a })
+}
+
+pub fn parse_package_options(args: Vec[String]) -> Result[PackageOptions, String] {
+    let mut target = ""
+    let mut input = ""
+    let mut out = ""
+    let mut format = "auto"
+    let mut dry_run = false
+    let mut json = false
+    let seen = HashMap[String, bool].new()
+
+    let mut i: i64 = 0
+    while i < args.len() {
+        let arg = args.index_get(i)
+        let eq = tl_str_find_byte(arg, 61, 0)
+        let name = if eq >= 0 { str_slice(arg, 0, eq) } else { arg }
+        if seen.contains(name) {
+            return Err("duplicate package option " + name)
+        }
+        let _ = seen.insert(name, true)
+        if (name == "--dry-run" || name == "--json") && eq < 0 {
+            if name == "--dry-run" {
+                dry_run = true
+            } else {
+                json = true
+            }
+            i = i + 1
+            continue
+        }
+        if name != "--target" && name != "--input" && name != "--out" && name != "--format" {
+            return Err("unknown package option " + arg)
+        }
+        let val = if eq >= 0 {
+            str_slice(arg, eq + 1, byte_len(arg))
+        } else if i + 1 < args.len() && !tl_str_starts_with(args.index_get(i + 1), "--") {
+            i = i + 1
+            args.index_get(i)
+        } else {
+            ""
+        }
+        if val == "" {
+            return Err("missing value for " + name)
+        }
+        if name == "--target" {
+            target = val
+        } else if name == "--input" {
+            input = val
+        } else if name == "--out" {
+            out = val
+        } else {
+            format = val
+        }
+        i = i + 1
+    }
+    if target == "" || input == "" || out == "" {
+        return Err("package requires --target, --input and --out")
+    }
+    if !fs_is_dir(input) && !(path_ext(input) == ".kova" && fs_is_file(input)) {
+        return Err("package input must be an existing .kova file or directory")
+    }
+    let canon_input = fs_realpath(input)
+    let canon_out = weakly_canonical_path(out)
+    let out_kind = fs_exists_kind(canon_out)
+    if out_kind != 0 && out_kind != 2 {
+        return Err("package output must be a directory")
+    }
+    return Ok(PackageOptions {
+        target: target,
+        input: canon_input,
+        out: canon_out,
+        format: format,
+        dry_run: dry_run,
+        json: json,
+    })
+}
+
+fn sanitize_app_name(input: String) -> String {
+    let raw = if fs_is_dir(input) { path_basename(input) } else { path_stem(input) }
+    let n = byte_len(raw)
+    let buf = sb_new()
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(raw, i)
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45
+        let out_b: i64 = if ok { c } else { 45 }
+        sb_byte(buf, out_b as u8)
+        i = i + 1
+    }
+    let out = sb_finish(buf)
+    return if out == "" { "app" } else { out }
+}
+
+fn app_identifier(name: String) -> String {
+    let n = byte_len(name)
+    let buf = sb_new()
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(name, i)
+        if c >= 65 && c <= 90 {
+            sb_byte(buf, (c + 32) as u8)
+        } else if c == 45 {
+            sb_byte(buf, 95)
+        } else {
+            sb_byte(buf, c as u8)
+        }
+        i = i + 1
+    }
+    return sb_finish(buf)
+}
+
+fn replace_byte_str(s: String, from_b: i64, to_b: i64) -> String {
+    let n = byte_len(s)
+    let buf = sb_new()
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        let rep_b: i64 = if c == from_b { to_b } else { c }
+        sb_byte(buf, rep_b as u8)
+        i = i + 1
+    }
+    return sb_finish(buf)
+}
+
+fn android_project_dir(tool_dir: String) -> String {
+    if tool_dir != "" {
+        let parent = path_dirname(tool_dir)
+        let installed = tl_path_join(parent, "share/kova-ui/packaging/android")
+        if fs_is_file(tl_path_join(installed, "settings.gradle.kts")) {
+            return installed
+        }
+        let repo_cand = tl_path_join(parent, "packaging/android")
+        if fs_is_file(tl_path_join(repo_cand, "settings.gradle.kts")) {
+            return repo_cand
+        }
+    }
+    return weakly_canonical_path("packaging/android")
+}
+
+fn gradle_tool_name() -> String {
+    if let Some(ov) = env_get("KOVA_GRADLE") {
+        if ov != "" {
+            return ov
+        }
+    }
+    return "gradle"
+}
+
+fn push_ui_build_step(steps: Vec[PackageStep], input: String, target: String, out: String) -> void {
+    let a = Vec[StepArg].new()
+    a.push(literal_arg("build"))
+    a.push(literal_arg(input))
+    a.push(literal_arg("--target=" + target))
+    a.push(literal_arg("-o"))
+    a.push(staged_arg(out))
+    push_run_step(steps, "kova-ui", a)
+}
+
+fn add_apple_variant(
+    steps: Vec[PackageStep],
+    framework_args: Vec[StepArg],
+    work: String,
+    library: String,
+    sdk: String,
+    min_version: String,
+    archs: Vec[String],
+) -> void {
+    let slices = Vec[StepArg].new()
+    let mut i: i64 = 0
+    while i < archs.len() {
+        let arch = archs.index_get(i)
+        let slice = work + "/" + sdk + "-" + arch
+        let object = slice + "/app.o"
+        push_dir_step(steps, slice)
+
+        let clang_args = Vec[StepArg].new()
+        clang_args.push(literal_arg("--sdk"))
+        clang_args.push(literal_arg(sdk))
+        clang_args.push(literal_arg("clang"))
+        clang_args.push(literal_arg("-arch"))
+        clang_args.push(literal_arg(arch))
+        clang_args.push(literal_arg(min_version))
+        clang_args.push(literal_arg("-O2"))
+        clang_args.push(literal_arg("-c"))
+        clang_args.push(staged_arg(work + "/app.c"))
+        clang_args.push(literal_arg("-o"))
+        clang_args.push(staged_arg(object))
+        push_run_step(steps, "xcrun", clang_args)
+
+        let libtool_args = Vec[StepArg].new()
+        libtool_args.push(literal_arg("--sdk"))
+        libtool_args.push(literal_arg(sdk))
+        libtool_args.push(literal_arg("libtool"))
+        libtool_args.push(literal_arg("-static"))
+        libtool_args.push(literal_arg("-o"))
+        libtool_args.push(staged_arg(slice + library))
+        libtool_args.push(staged_arg(object))
+        push_run_step(steps, "xcrun", libtool_args)
+
+        slices.push(staged_arg(slice + library))
+        i = i + 1
+    }
+    let mut combined = slices.index_get(0)
+    if slices.len() > 1 {
+        let variant = work + "/" + sdk
+        push_dir_step(steps, variant)
+        combined = staged_arg(variant + library)
+        let lipo = Vec[StepArg].new()
+        lipo.push(literal_arg("lipo"))
+        lipo.push(literal_arg("-create"))
+        let mut si: i64 = 0
+        while si < slices.len() {
+            lipo.push(slices.index_get(si))
+            si = si + 1
+        }
+        lipo.push(literal_arg("-output"))
+        lipo.push(combined)
+        push_run_step(steps, "xcrun", lipo)
+    }
+    framework_args.push(literal_arg("-library"))
+    framework_args.push(combined)
+    framework_args.push(literal_arg("-headers"))
+    framework_args.push(staged_arg(work + "/headers"))
+}
+
+fn build_apple_library(
+    steps: Vec[PackageStep],
+    target_name: String,
+    staged: String,
+    opts: PackageOptions,
+    work: String,
+    name: String,
+) -> void {
+    let portable = work + "/portable"
+    let ident = app_identifier(name)
+    let library = "/libkova_" + ident + ".a"
+    push_ui_build_step(steps, opts.input, "web", portable)
+    push_apple_res_step(steps, portable, work, ident)
+
+    let framework_args = Vec[StepArg].new()
+    framework_args.push(literal_arg("-create-xcframework"))
+    if target_name == "ios" {
+        let ios_archs = Vec[String].new()
+        ios_archs.push("arm64")
+        add_apple_variant(steps, framework_args, work, library, "iphoneos", "-miphoneos-version-min=15.0", ios_archs)
+        let sim_archs = Vec[String].new()
+        sim_archs.push("arm64")
+        sim_archs.push("x86_64")
+        add_apple_variant(
+            steps,
+            framework_args,
+            work,
+            library,
+            "iphonesimulator",
+            "-mios-simulator-version-min=15.0",
+            sim_archs,
+        )
+    } else {
+        let mac_archs = Vec[String].new()
+        mac_archs.push("arm64")
+        mac_archs.push("x86_64")
+        add_apple_variant(steps, framework_args, work, library, "macosx", "-mmacosx-version-min=12.0", mac_archs)
+    }
+    framework_args.push(literal_arg("-output"))
+    framework_args.push(staged_arg(staged))
+    push_run_step(steps, "xcodebuild", framework_args)
+}
+
+fn desktop_file_text(name: String, icon: String) -> String {
+    return "[Desktop Entry]\nType=Application\nName=" + name + "\nExec=" + name +
+        "\nIcon=" + icon + "\nCategories=Utility;\nTerminal=false\n"
+}
+
+fn make_target_build(tdef: TargetDef, opts: PackageOptions, tool_dir: String) -> Result[PackageBuild, String] {
+    let fmt = if opts.format == "auto" { tdef.default_format } else { opts.format }
+    if fmt != tdef.default_format && (tdef.alt_format == "" || fmt != tdef.alt_format) {
+        return Err("format '" + fmt + "' is incompatible with target '" + tdef.name + "'")
+    }
+    let name = sanitize_app_name(opts.input)
+    let ident = app_identifier(name)
+    let id = "org.kova.app_" + ident
+    let ext = if fmt == "web" { "" } else if fmt == "appimage" { ".AppImage" } else { "." + fmt }
+    let artifact_name = name + ext
+    let work = "@work/" + tdef.name
+    let artifact = tl_path_join(tl_path_join(opts.out, tdef.name), artifact_name)
+    let staged = work + "/" + artifact_name
+    let dir_art = fmt == "web" || fmt == "app" || fmt == "xcframework"
+    let steps = Vec[PackageStep].new()
+
+    push_dir_step(steps, work)
+    if fmt == "web" {
+        push_ui_build_step(steps, opts.input, "web", staged)
+    } else if fmt == "aar" {
+        push_ui_build_step(steps, opts.input, "web", work + "/portable")
+        push_views_step(steps, work + "/portable", work + "/assets/kova")
+        let gargs = Vec[StepArg].new()
+        gargs.push(literal_arg("-p"))
+        gargs.push(literal_arg(android_project_dir(tool_dir)))
+        gargs.push(literal_arg(":assembleRelease"))
+        gargs.push(literal_arg("--console=plain"))
+        gargs.push(literal_arg("--project-cache-dir"))
+        gargs.push(staged_arg(work + "/gradle-cache"))
+        gargs.push(staged_arg("-PkovaAssets=" + work + "/assets"))
+        gargs.push(staged_arg("-PkovaBuildDir=" + work + "/gradle"))
+        gargs.push(staged_arg("-PkovaNativeDir=" + work + "/native"))
+        push_run_step(steps, gradle_tool_name(), gargs)
+        push_copy_step(steps, work + "/gradle/outputs/aar/kova-android-release.aar", staged)
+    } else if fmt == "xcframework" {
+        build_apple_library(steps, tdef.name, staged, opts, work, name)
+    } else if fmt == "app" {
+        let contents = staged + "/Contents"
+        push_dir_step(steps, contents + "/MacOS")
+        push_ui_build_step(steps, opts.input, "macos", contents + "/MacOS/" + name)
+        let bundle_name = replace_byte_str(ident, 95, 45)
+        let plist =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" +
+            "<plist version=\"1.0\"><dict>\n" +
+            "<key>CFBundleIdentifier</key><string>org.kova.app-" + bundle_name + "</string>\n" +
+            "<key>CFBundleExecutable</key><string>" + name + "</string>\n" +
+            "<key>CFBundleName</key><string>" + name + "</string>\n" +
+            "<key>CFBundlePackageType</key><string>APPL</string>\n" +
+            "<key>CFBundleVersion</key><string>1</string>\n" +
+            "<key>CFBundleShortVersionString</key><string>1.0</string>\n" +
+            "</dict></plist>\n"
+        push_write_step(steps, contents + "/Info.plist", plist)
+    } else if fmt == "appimage" {
+        let app = work + "/AppDir"
+        push_dir_step(steps, app + "/usr/bin")
+        push_ui_build_step(steps, opts.input, "linux", app + "/usr/bin/" + name)
+        push_write_step(steps, app + "/" + id + ".desktop", desktop_file_text(name, id))
+        push_write_step(
+            steps,
+            app + "/" + id + ".svg",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"64\" viewBox=\"0 0 64 64\">" +
+                "<rect x=\"6\" y=\"10\" width=\"52\" height=\"44\" rx=\"6\" fill=\"#183650\"/>" +
+                "<path d=\"M16 23h32M16 32h18M16 41h26\" stroke=\"white\" stroke-width=\"3\"/></svg>\n",
+        )
+        push_write_step(
+            steps,
+            app + "/AppRun",
+            "#!/bin/sh\nappdir=\"$(dirname -- \"$0\")\"\nexec \"$appdir/usr/bin/" + name + "\" \"$@\"\n",
+        )
+        push_exec_step(steps, app + "/AppRun")
+        let ai_args = Vec[StepArg].new()
+        ai_args.push(staged_arg(app))
+        ai_args.push(staged_arg(staged))
+        push_run_step(steps, "appimagetool", ai_args)
+    } else if fmt == "flatpak" {
+        let app = work + "/flatpak"
+        let repo = work + "/repo"
+        let init_args = Vec[StepArg].new()
+        init_args.push(literal_arg("build-init"))
+        init_args.push(staged_arg(app))
+        init_args.push(literal_arg(id))
+        init_args.push(literal_arg("org.freedesktop.Sdk"))
+        init_args.push(literal_arg("org.freedesktop.Platform"))
+        init_args.push(literal_arg("25.08"))
+        push_run_step(steps, "flatpak", init_args)
+
+        push_dir_step(steps, app + "/files/bin")
+        push_ui_build_step(steps, opts.input, "linux", app + "/files/bin/" + name)
+        push_write_step(
+            steps,
+            app + "/files/share/applications/" + id + ".desktop",
+            desktop_file_text(name, "application-x-executable"),
+        )
+        let fin_args = Vec[StepArg].new()
+        fin_args.push(literal_arg("build-finish"))
+        fin_args.push(literal_arg("--command=" + name))
+        fin_args.push(literal_arg("--share=ipc"))
+        fin_args.push(literal_arg("--socket=x11"))
+        fin_args.push(literal_arg("--socket=wayland"))
+        fin_args.push(staged_arg(app))
+        push_run_step(steps, "flatpak", fin_args)
+
+        let exp_args = Vec[StepArg].new()
+        exp_args.push(literal_arg("build-export"))
+        exp_args.push(staged_arg(repo))
+        exp_args.push(staged_arg(app))
+        push_run_step(steps, "flatpak", exp_args)
+
+        let bun_args = Vec[StepArg].new()
+        bun_args.push(literal_arg("build-bundle"))
+        bun_args.push(staged_arg(repo))
+        bun_args.push(staged_arg(staged))
+        bun_args.push(literal_arg(id))
+        push_run_step(steps, "flatpak", bun_args)
+    } else {
+        push_ui_build_step(steps, opts.input, "windows", staged)
+    }
+
+    return Ok(PackageBuild {
+        target: tdef.name,
+        format: fmt,
+        artifact: artifact,
+        staged: staged,
+        directory_artifact: dir_art,
+        steps: steps,
+    })
+}
+
+fn all_targets() -> Vec[TargetDef] {
+    let t = Vec[TargetDef].new()
+    t.push(TargetDef { name: "android", default_format: "aar", alt_format: "" })
+    t.push(TargetDef { name: "ios", default_format: "xcframework", alt_format: "" })
+    t.push(TargetDef { name: "macos", default_format: "app", alt_format: "xcframework" })
+    t.push(TargetDef { name: "linux", default_format: "appimage", alt_format: "flatpak" })
+    t.push(TargetDef { name: "windows", default_format: "exe", alt_format: "" })
+    t.push(TargetDef { name: "web", default_format: "web", alt_format: "" })
+    return t
+}
+
+fn path_is_equal_or_inside(child: String, base: String) -> bool {
+    let c = tl_normalize_lex_path(child)
+    let b = tl_normalize_lex_path(base)
+    if c == b {
+        return true
+    }
+    let prefix = if b == "/" { "/" } else { b + "/" }
+    return tl_str_starts_with(c, prefix)
+}
+
+pub fn plan_package_builds(opts: PackageOptions, tool_dir: String) -> Result[Vec[PackageBuild], String] {
+    let targets = all_targets()
+    let builds = Vec[PackageBuild].new()
+    if opts.target == "all" {
+        if opts.format != "auto" {
+            return Err("target 'all' requires format 'auto'")
+        }
+        let mut i: i64 = 0
+        while i < targets.len() {
+            builds.push(try make_target_build(targets.index_get(i), opts, tool_dir))
+            i = i + 1
+        }
+    } else {
+        let mut matched = false
+        let mut i: i64 = 0
+        while i < targets.len() {
+            let td = targets.index_get(i)
+            if td.name == opts.target {
+                builds.push(try make_target_build(td, opts, tool_dir))
+                matched = true
+                break
+            }
+            i = i + 1
+        }
+        if !matched {
+            return Err("unknown package target '" + opts.target + "'")
+        }
+    }
+
+    let mut bi: i64 = 0
+    while bi < builds.len() {
+        let b = builds.index_get(bi)
+        if path_is_equal_or_inside(opts.input, b.artifact) {
+            return Err("package artifact " + b.artifact + " would replace input " + opts.input)
+        }
+        bi = bi + 1
+    }
+    return Ok(builds)
+}
+
+pub fn render_package_manifest(opts: PackageOptions, builds: Vec[PackageBuild]) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"schema\":\"kova.ui.package.v1\",\"input\":")
+    sb_str(b, json_quote_str(opts.input))
+    sb_str(b, ",\"out\":")
+    sb_str(b, json_quote_str(opts.out))
+    sb_str(b, ",\"artifacts\":[")
+    let mut i: i64 = 0
+    while i < builds.len() {
+        if i > 0 {
+            sb_byte(b, 44)
+        }
+        let build = builds.index_get(i)
+        sb_str(b, "{\"target\":")
+        sb_str(b, json_quote_str(build.target))
+        sb_str(b, ",\"format\":")
+        sb_str(b, json_quote_str(build.format))
+        sb_str(b, ",\"artifact\":")
+        sb_str(b, json_quote_str(build.artifact))
+        sb_str(b, ",\"steps\":[")
+        let mut si: i64 = 0
+        while si < build.steps.len() {
+            if si > 0 {
+                sb_byte(b, 44)
+            }
+            let st = build.steps.index_get(si)
+            sb_str(b, "{\"operation\":")
+            sb_str(b, json_quote_str(step_op_name(st.op)))
+            sb_str(b, ",\"subject\":")
+            sb_str(b, json_quote_str(st.subject.value))
+            sb_str(b, ",\"args\":[")
+            let mut ai: i64 = 0
+            while ai < st.args.len() {
+                if ai > 0 {
+                    sb_byte(b, 44)
+                }
+                sb_str(b, json_quote_str(st.args.index_get(ai).value))
+                ai = ai + 1
+            }
+            sb_str(b, "]}")
+            si = si + 1
+        }
+        sb_str(b, "]}")
+        i = i + 1
+    }
+    sb_str(b, "]}\n")
+    return sb_finish(b)
+}
+
+fn resolve_step_arg(arg: StepArg, work: String) -> Result[String, String] {
+    if !arg.staged {
+        return Ok(arg.value)
+    }
+    if tl_str_starts_with(arg.value, "@work/") {
+        return Ok(work + str_slice(arg.value, 5, byte_len(arg.value)))
+    }
+    let eq = tl_str_find_byte(arg.value, 61, 0)
+    if eq >= 0 && tl_str_starts_with(str_slice(arg.value, eq + 1, byte_len(arg.value)), "@work/") {
+        return Ok(
+            str_slice(arg.value, 0, eq + 1) + work +
+            str_slice(arg.value, eq + 6, byte_len(arg.value)),
+        )
+    }
+    return Err("staged package argument lacks @work marker: " + arg.value)
+}
+
+fn collect_view_resources(portable: String) -> Result[Vec[String], String] {
+    let entries = fs_list_dir(portable)
+    let out = Vec[String].new()
+    let mut has_view = false
+    let mut i: i64 = 0
+    while i < entries.len() {
+        let name = entries.index_get(i)
+        let full = tl_path_join(portable, name)
+        if fs_is_file(full) {
+            let is_view = path_ext(name) == ".kview"
+            if is_view || tl_str_ends_with(name, ".agent.v1.json") {
+                out.push(full)
+            }
+            if is_view {
+                has_view = true
+            }
+        }
+        i = i + 1
+    }
+    if !has_view {
+        return Err("compiler emitted no KView modules in " + portable)
+    }
+    out.sort_by(|a, b| str_lt(a, b))
+    return Ok(out)
+}
+
+fn embed_apple_resources(portable: String, work: String, app: String) -> Result[void, String] {
+    let resources = try collect_view_resources(portable)
+    let symbol = "kova_" + app + "_resources"
+    let header = symbol + ".h"
+    let headers_dir = tl_path_join(work, "headers")
+    if !fs_mkdir_p(headers_dir) {
+        return Err("cannot create " + headers_dir)
+    }
+    let header_body =
+        "#pragma once\n#include <stddef.h>\n#include <stdint.h>\n" +
+        "#ifdef __cplusplus\nextern \"C\" {\n#endif\n" +
+        "#ifndef KOVA_PACKAGE_RESOURCE_DEFINED\n#define KOVA_PACKAGE_RESOURCE_DEFINED\n" +
+        "typedef struct { const char *name; const uint8_t *data; size_t size; } KovaPackageResource;\n#endif\n" +
+        "const KovaPackageResource *" + symbol + "(size_t *count);\n" +
+        "#ifdef __cplusplus\n}\n#endif\n"
+    if !fs_write_text(tl_path_join(headers_dir, header), header_body, false) {
+        return Err("cannot write " + tl_path_join(headers_dir, header))
+    }
+
+    let hex = "0123456789abcdef"
+    let src = sb_new()
+    let table = sb_new()
+    sb_str(src, "#include \"headers/" + header + "\"\n")
+    let mut i: i64 = 0
+    while i < resources.len() {
+        let rpath = resources.index_get(i)
+        let var_name = "resource_" + fmt_i64(i)
+        sb_str(src, "static const uint8_t " + var_name + "[] = {\n")
+        let Some(raw) = read_raw_file_bytes(rpath) else {
+            return Err("cannot read " + rpath)
+        }
+        let n = raw.len()
+        let mut bi: i64 = 0
+        while bi < n {
+            let b = (raw.at(bi) ?? 0) as i64
+            sb_str(src, "0x")
+            sb_byte(src, byte_at(hex, b >> 4) as u8)
+            sb_byte(src, byte_at(hex, b & 15) as u8)
+            sb_byte(src, 44)
+            if ((bi + 1) % 16) == 0 {
+                sb_byte(src, 10)
+            }
+            bi = bi + 1
+        }
+        raw.destroy()
+        sb_str(src, "\n};\n")
+        sb_str(
+            table,
+            "    {" + json_quote_str(path_basename(rpath)) + ", " + var_name +
+                ", sizeof(" + var_name + ")},\n",
+        )
+        i = i + 1
+    }
+    sb_str(src, "static const KovaPackageResource resources[] = {\n")
+    sb_str(src, sb_finish(table))
+    sb_str(
+        src,
+        "};\nconst KovaPackageResource *" + symbol + "(size_t *count) {\n" +
+            "    if (count) *count = sizeof(resources) / sizeof(resources[0]);\n" +
+            "    return resources;\n}\n",
+    )
+    if !fs_write_text(tl_path_join(work, "app.c"), sb_finish(src), false) {
+        return Err("cannot write " + tl_path_join(work, "app.c"))
+    }
+    return Ok(void)
+}
+
+fn chmod_exec(path: String) -> bool {
+    let cp = alloc_cstr(path)
+    if cp == 0 {
+        return false
+    }
+    let rc = unsafe { chmod(cp, 493) } // 0755
+    unsafe { kova_pal_free(cp) }
+    return rc == 0
+}
+
+fn is_symlink_path(path: String) -> bool {
+    let cp = alloc_cstr(path)
+    if cp == 0 {
+        return false
+    }
+    let tmp = unsafe { kova_pal_calloc(8, 1) }
+    let rc = unsafe { readlink(cp, tmp, 4) }
+    unsafe { kova_pal_free(tmp) }
+    unsafe { kova_pal_free(cp) }
+    return rc >= 0
+}
+
+fn atomic_mkdir_single(path: String) -> bool {
+    let cp = alloc_cstr(path)
+    if cp == 0 {
+        return false
+    }
+    let rc = unsafe { mkdir(cp, 493) }
+    unsafe { kova_pal_free(cp) }
+    return rc == 0
+}
+
+fn fs_rename_path(src: String, dst: String) -> bool {
+    let cs = alloc_cstr(src)
+    let cd = alloc_cstr(dst)
+    let rc = unsafe { rename(cs, cd) }
+    unsafe { kova_pal_free(cs) }
+    unsafe { kova_pal_free(cd) }
+    return rc == 0
+}
+
+fn has_nonempty_regular_file(path: String) -> bool {
+    if is_symlink_path(path) || !fs_is_file(path) {
+        return false
+    }
+    let Some(raw) = read_raw_file_bytes(path) else {
+        return false
+    }
+    let n = raw.len()
+    raw.destroy()
+    return n > 0
+}
+
+fn execute_package_step(step: PackageStep, work: String, self_exe: String) -> Result[i32, String] {
+    let subject = try resolve_step_arg(step.subject, work)
+    match step.op {
+        .Run => {
+            let args = Vec[String].new()
+            let mut i: i64 = 0
+            while i < step.args.len() {
+                args.push(try resolve_step_arg(step.args.index_get(i), work))
+                i = i + 1
+            }
+            let prog = if subject == "kova-ui" { self_exe } else { resolve_in_path(subject) }
+            let res = run_cmd(prog, args, "")
+            if byte_len(res.stdout) > 0 {
+                write_stderr(res.stdout)
+            }
+            if byte_len(res.stderr) > 0 {
+                write_stderr(res.stderr)
+            }
+            if res.code != 0 {
+                write_stderr(
+                    "kova-ui: package step '" + step.subject.value +
+                    "' exited with status " + fmt_i64(res.code as i64) + "\n",
+                )
+            }
+            return Ok(res.code)
+        },
+        .Directory => {
+            if !fs_mkdir_p(subject) {
+                return Err("cannot create directory " + subject)
+            }
+        },
+        .Copy => {
+            let dst = try resolve_step_arg(step.args.index_get(0), work)
+            if !fs_copy(subject, dst) {
+                return Err("cannot copy " + subject + " to " + dst)
+            }
+        },
+        .Write => {
+            let dir = path_dirname(subject)
+            if dir != "" && !fs_mkdir_p(dir) {
+                return Err("cannot create directory " + dir)
+            }
+            if !fs_write_text(subject, step.args.index_get(0).value, false) {
+                return Err("cannot write " + subject)
+            }
+        },
+        .Executable => {
+            if !chmod_exec(subject) {
+                return Err("cannot mark executable " + subject)
+            }
+        },
+        .Views => {
+            let dst_dir = try resolve_step_arg(step.args.index_get(0), work)
+            if !fs_mkdir_p(dst_dir) {
+                return Err("cannot create directory " + dst_dir)
+            }
+            let resources = try collect_view_resources(subject)
+            let mut i: i64 = 0
+            while i < resources.len() {
+                let r = resources.index_get(i)
+                if !fs_copy(r, tl_path_join(dst_dir, path_basename(r))) {
+                    return Err("cannot copy " + r)
+                }
+                i = i + 1
+            }
+        },
+        .AppleResources => {
+            let dst_work = try resolve_step_arg(step.args.index_get(0), work)
+            let app = step.args.index_get(1).value
+            try embed_apple_resources(subject, dst_work, app)
+        },
+    }
+    return Ok(0)
+}
+
+fn verify_staged_bundle(build: PackageBuild, staged: String) -> Result[void, String] {
+    let required = if build.format == "web" {
+        tl_path_join(staged, "index.html")
+    } else if build.format == "xcframework" {
+        tl_path_join(staged, "Info.plist")
+    } else if build.format == "app" {
+        tl_path_join(tl_path_join(staged, "Contents/MacOS"), path_stem(staged))
+    } else {
+        ""
+    }
+    if required != "" && !has_nonempty_regular_file(required) {
+        return Err("incomplete " + build.format + " bundle, missing " + path_basename(required))
+    }
+    return Ok(void)
+}
+
+fn require_unlinked_destination(root: String, destination: String) -> Result[void, String] {
+    let norm_root = tl_normalize_lex_path(root)
+    let norm_dest = tl_normalize_lex_path(destination)
+    let prefix = if norm_root == "/" { "/" } else { norm_root + "/" }
+    if norm_dest == norm_root || !tl_str_starts_with(norm_dest, prefix) {
+        return Err("package destination escapes output root: " + destination)
+    }
+    let mut parent = path_dirname(norm_dest)
+    while parent != norm_root {
+        if parent == "" || parent == "/" {
+            return Err("package destination escapes output root: " + destination)
+        }
+        if is_symlink_path(parent) {
+            return Err("package destination has a linked parent: " + parent)
+        }
+        parent = path_dirname(parent)
+    }
+    if is_symlink_path(norm_dest) {
+        return Err("package destination is a link: " + destination)
+    }
+    return Ok(void)
+}
+
+struct PublicationEntry {
+    staged: String,
+    destination: String,
+    is_dir: bool,
+    backup: String,
+    published: bool,
+}
+
+fn publish_entries(
+    entries: Vec[PublicationEntry],
+    output: String,
+    work: String,
+) -> Result[void, String] {
+    let lock_path = tl_path_join(path_dirname(work), ".kova-package-publishing")
+    if !atomic_mkdir_single(lock_path) {
+        return Err("another package publication is in progress in " + output)
+    }
+    let root = weakly_canonical_path(output)
+    let mut i: i64 = 0
+    while i < entries.len() {
+        let entry = entries.index_get(i)
+        let staged_ok = if entry.is_dir {
+            !is_symlink_path(entry.staged) && fs_is_dir(entry.staged)
+        } else {
+            has_nonempty_regular_file(entry.staged)
+        }
+        if !staged_ok {
+            let _ = fs_remove_all(lock_path)
+            return Err("packager did not produce " + entry.destination)
+        }
+        require_unlinked_destination(root, entry.destination) catch err {
+            let _ = fs_remove_all(lock_path)
+            return Err(err)
+        }
+        let parent = path_dirname(entry.destination)
+        if parent != "" && !fs_mkdir_p(parent) {
+            let _ = fs_remove_all(lock_path)
+            return Err("cannot create directory " + parent)
+        }
+        require_unlinked_destination(root, entry.destination) catch err {
+            let _ = fs_remove_all(lock_path)
+            return Err(err)
+        }
+        let existing_kind = fs_exists_kind(entry.destination)
+        if existing_kind != 0 {
+            let kind_matches = if entry.is_dir { existing_kind == 2 } else { existing_kind == 1 }
+            if !kind_matches {
+                let _ = fs_remove_all(lock_path)
+                return Err("cannot replace " + entry.destination)
+            }
+        }
+        i = i + 1
+    }
+
+    let mut pi: i64 = 0
+    let mut publish_err = ""
+    while pi < entries.len() {
+        let mut entry = entries.index_get(pi)
+        let chk1 = require_unlinked_destination(root, entry.destination)
+        if let Err(e1) = chk1 {
+            publish_err = e1
+            break
+        }
+        if fs_exists_kind(entry.destination) != 0 {
+            let bkp = tl_path_join(work, "previous-" + fmt_i64(pi))
+            if !fs_rename_path(entry.destination, bkp) {
+                publish_err = "cannot back up " + entry.destination
+                break
+            }
+            entry = PublicationEntry {
+                staged: entry.staged,
+                destination: entry.destination,
+                is_dir: entry.is_dir,
+                backup: bkp,
+                published: false,
+            }
+            let _ = entries.set(pi, entry)
+        }
+        let chk2 = require_unlinked_destination(root, entry.destination)
+        if let Err(e2) = chk2 {
+            publish_err = e2
+            break
+        }
+        if !fs_rename_path(entry.staged, entry.destination) {
+            publish_err = "cannot publish " + entry.destination
+            break
+        }
+        let _ = entries.set(
+            pi,
+            PublicationEntry {
+                staged: entry.staged,
+                destination: entry.destination,
+                is_dir: entry.is_dir,
+                backup: entry.backup,
+                published: true,
+            },
+        )
+        pi = pi + 1
+    }
+
+    if publish_err != "" {
+        let mut ri = entries.len()
+        while ri > 0 {
+            ri = ri - 1
+            let entry = entries.index_get(ri)
+            if entry.published {
+                if require_unlinked_destination(root, entry.destination).is_ok() {
+                    let _ = fs_rename_path(entry.destination, entry.staged)
+                }
+            }
+            if entry.backup != "" {
+                let _ = fs_rename_path(entry.backup, entry.destination)
+            }
+        }
+        let _ = fs_remove_all(lock_path)
+        return Err(publish_err)
+    }
+
+    let _ = fs_remove_all(lock_path)
+    return Ok(void)
+}
+
+fn print_package_plan(builds: Vec[PackageBuild], dry_run: bool) -> void {
+    let b = sb_new()
+    let mut i: i64 = 0
+    while i < builds.len() {
+        let build = builds.index_get(i)
+        sb_str(b, build.target)
+        sb_str(b, " (")
+        sb_str(b, build.format)
+        sb_str(b, ") -> ")
+        sb_str(b, build.artifact)
+        sb_byte(b, 10)
+        if dry_run {
+            let mut si: i64 = 0
+            while si < build.steps.len() {
+                let st = build.steps.index_get(si)
+                sb_str(b, "  ")
+                sb_str(b, step_op_name(st.op))
+                sb_byte(b, 32)
+                sb_str(b, json_quote_str(st.subject.value))
+                if !is_write_op(st.op) {
+                    let mut ai: i64 = 0
+                    while ai < st.args.len() {
+                        sb_byte(b, 32)
+                        sb_str(b, json_quote_str(st.args.index_get(ai).value))
+                        ai = ai + 1
+                    }
+                }
+                sb_byte(b, 10)
+                si = si + 1
+            }
+        }
+        i = i + 1
+    }
+    write_stdout(sb_finish(b))
+}
+
+pub fn run_package(args: Vec[String], self_exe: String) -> i32 {
+    let usage =
+        "usage: kova ui package --target <android|ios|macos|linux|windows|web|all>\n" +
+        "                        --input <app.kova|dir> --out <dir>\n" +
+        "                        [--format <aar|xcframework|app|appimage|flatpak|exe|web|auto>]\n" +
+        "                        [--dry-run] [--json]\n\n" +
+        "Writes <out>/<target>/<app>.<format> and <out>/package-manifest.json.\n" +
+        "Web bundles are directories named <out>/web/<app>.\n" +
+        "Defaults are aar, xcframework, app, appimage, exe and web in target order.\n" +
+        "'all' uses each target's default format. Dry-run prints the plan without running tools.\n" +
+        "Android and Apple libraries embed KView modules for use by a native host.\n" +
+        "Execution requires the platform packagers and Kova toolchain shown in the plan.\n"
+
+    let mut hi: i64 = 0
+    while hi < args.len() {
+        let a = args.index_get(hi)
+        if a == "--help" || a == "-h" {
+            write_stdout(usage)
+            return 0
+        }
+        hi = hi + 1
+    }
+
+    let opts = parse_package_options(args) catch err {
+        write_stderr("kova-ui: " + err + "\n")
+        return 2
+    }
+    let tool_dir = path_dirname(self_exe)
+    let builds = plan_package_builds(opts, tool_dir) catch err {
+        write_stderr("kova-ui: " + err + "\n")
+        return 2
+    }
+    let manifest_json = render_package_manifest(opts, builds)
+
+    if !opts.dry_run {
+        if !fs_mkdir_p(opts.out) {
+            write_stderr("kova-ui: cannot create " + opts.out + "\n")
+            return 1
+        }
+        let staging = make_scratch_dir(opts.out)
+        let publications = Vec[PublicationEntry].new()
+        let mut bi: i64 = 0
+        while bi < builds.len() {
+            let build = builds.index_get(bi)
+            let mut si: i64 = 0
+            while si < build.steps.len() {
+                let status = execute_package_step(build.steps.index_get(si), staging, self_exe) catch err {
+                    let _ = fs_remove_all(staging)
+                    write_stderr("kova-ui: " + err + "\n")
+                    return 1
+                }
+                if status != 0 {
+                    let _ = fs_remove_all(staging)
+                    return status
+                }
+                si = si + 1
+            }
+            let staged_path = resolve_step_arg(staged_arg(build.staged), staging) catch err {
+                let _ = fs_remove_all(staging)
+                write_stderr("kova-ui: " + err + "\n")
+                return 1
+            }
+            verify_staged_bundle(build, staged_path) catch err {
+                let _ = fs_remove_all(staging)
+                write_stderr("kova-ui: " + err + "\n")
+                return 1
+            }
+            publications.push(PublicationEntry {
+                staged: staged_path,
+                destination: build.artifact,
+                is_dir: build.directory_artifact,
+                backup: "",
+                published: false,
+            })
+            bi = bi + 1
+        }
+        let staged_manifest = tl_path_join(staging, "package-manifest.json")
+        if !fs_write_text(staged_manifest, manifest_json, false) {
+            let _ = fs_remove_all(staging)
+            write_stderr("kova-ui: cannot write " + staged_manifest + "\n")
+            return 1
+        }
+        publications.push(PublicationEntry {
+            staged: staged_manifest,
+            destination: tl_path_join(opts.out, "package-manifest.json"),
+            is_dir: false,
+            backup: "",
+            published: false,
+        })
+        publish_entries(publications, opts.out, staging) catch err {
+            let _ = fs_remove_all(staging)
+            write_stderr("kova-ui: " + err + "\n")
+            return 1
+        }
+        let _ = fs_remove_all(staging)
+    }
+
+    if opts.json {
+        write_stdout(manifest_json)
+    } else {
+        print_package_plan(builds, opts.dry_run)
+    }
+    return 0
+}

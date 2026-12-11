@@ -1,0 +1,1934 @@
+//! Pure-Kova ShaderView WGSL subset validator, uniform layout packer, and span mapper (KOV-1454).
+
+package x.view_backend.wgsl
+
+import std.collections.{HashMap, Vec}
+import std.internal.rt.{byte_slice_raw}
+import x.pal.sys.{sb_byte, sb_finish, sb_new}
+import x.view_backend.view_hir.{
+    SourceSpan, StrCursor, f32_to_bits, hex_nibble, open_str, parse_u64_decimal, str_byte
+}
+
+pub const MAX_SHADER_SOURCE_BYTES: i64 = 65536
+pub const MAX_SHADER_UNIFORM_BYTES: u32 = 4096
+
+pub const ERR_WGSL_INVALID: String = "E_UI_WGSL_INVALID"
+pub const ERR_WGSL_TOO_LARGE: String = "E_UI_WGSL_TOO_LARGE"
+
+// ShaderType (u8)
+pub const SHADER_TYPE_F32: u8 = 0
+pub const SHADER_TYPE_U32: u8 = 1
+pub const SHADER_TYPE_I32: u8 = 2
+pub const SHADER_TYPE_VEC2F: u8 = 3
+pub const SHADER_TYPE_VEC3F: u8 = 4
+pub const SHADER_TYPE_VEC4F: u8 = 5
+pub const SHADER_TYPE_MAT4X4F: u8 = 6
+
+pub struct ShaderUniform {
+    pub name: String,
+    pub shader_type: u8,
+    pub offset: u32,
+    pub count: u32,
+    pub stride: u32,
+    pub is_array: bool,
+}
+
+pub struct ShaderUniformValue {
+    pub kind: u8,
+    pub u32_val: u32,
+    pub i32_val: i32,
+    pub floats: Vec[f32],
+}
+
+impl ShaderUniformValue {
+    pub fn from_f32(v: f32) -> ShaderUniformValue {
+        let fs = Vec[f32].with_capacity(1)
+        fs.push(v)
+        return ShaderUniformValue { kind: SHADER_TYPE_F32, u32_val: 0, i32_val: 0, floats: fs }
+    }
+
+    pub fn from_u32(v: u32) -> ShaderUniformValue {
+        return ShaderUniformValue { kind: SHADER_TYPE_U32, u32_val: v, i32_val: 0, floats: Vec[f32].new() }
+    }
+
+    pub fn from_i32(v: i32) -> ShaderUniformValue {
+        return ShaderUniformValue { kind: SHADER_TYPE_I32, u32_val: 0, i32_val: v, floats: Vec[f32].new() }
+    }
+
+    pub fn from_vec2f(x: f32, y: f32) -> ShaderUniformValue {
+        let fs = Vec[f32].with_capacity(2)
+        fs.push(x)
+        fs.push(y)
+        return ShaderUniformValue { kind: SHADER_TYPE_VEC2F, u32_val: 0, i32_val: 0, floats: fs }
+    }
+
+    pub fn from_vec3f(x: f32, y: f32, z: f32) -> ShaderUniformValue {
+        let fs = Vec[f32].with_capacity(3)
+        fs.push(x)
+        fs.push(y)
+        fs.push(z)
+        return ShaderUniformValue { kind: SHADER_TYPE_VEC3F, u32_val: 0, i32_val: 0, floats: fs }
+    }
+
+    pub fn from_vec4f(x: f32, y: f32, z: f32, w: f32) -> ShaderUniformValue {
+        let fs = Vec[f32].with_capacity(4)
+        fs.push(x)
+        fs.push(y)
+        fs.push(z)
+        fs.push(w)
+        return ShaderUniformValue { kind: SHADER_TYPE_VEC4F, u32_val: 0, i32_val: 0, floats: fs }
+    }
+
+    pub fn from_mat4x4f(vals: Vec[f32]) -> ShaderUniformValue {
+        return ShaderUniformValue { kind: SHADER_TYPE_MAT4X4F, u32_val: 0, i32_val: 0, floats: vals }
+    }
+}
+
+pub struct WgslError {
+    pub code: String,
+    pub message: String,
+    pub offset: i64,
+    pub length: i64,
+}
+
+pub struct WgslValidation {
+    pub is_static: bool,
+    pub uniform_size: u32,
+    pub uniforms: Vec[ShaderUniform],
+    pub error: Option[WgslError],
+}
+
+impl WgslValidation {
+    pub fn ok(self) -> bool {
+        return match self.error {
+            Some(_) => false,
+            None => true,
+        }
+    }
+}
+
+pub fn shader_type_size(shader_type: u8) -> u32 {
+    return match shader_type {
+        0 => 4,
+        1 => 4,
+        2 => 4,
+        3 => 8,
+        4 => 12,
+        5 => 16,
+        6 => 64,
+        _ => 0,
+    }
+}
+
+pub fn shader_type_alignment(shader_type: u8) -> u32 {
+    return match shader_type {
+        0 => 4,
+        1 => 4,
+        2 => 4,
+        3 => 8,
+        4 => 16,
+        5 => 16,
+        6 => 16,
+        _ => 0,
+    }
+}
+
+pub fn parse_shader_type_name(name: String) -> Option[u8] {
+    if name == "f32" { return Some(SHADER_TYPE_F32) }
+    if name == "u32" { return Some(SHADER_TYPE_U32) }
+    if name == "i32" { return Some(SHADER_TYPE_I32) }
+    if name == "vec2f" { return Some(SHADER_TYPE_VEC2F) }
+    if name == "vec3f" { return Some(SHADER_TYPE_VEC3F) }
+    if name == "vec4f" { return Some(SHADER_TYPE_VEC4F) }
+    if name == "mat4x4f" { return Some(SHADER_TYPE_MAT4X4F) }
+    return None
+}
+
+struct WgslToken {
+    text: String,
+    offset: i64,
+}
+
+fn is_digit_ch(c: i64) -> bool {
+    return c >= 48 && c <= 57
+}
+
+fn is_alpha_ch(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+}
+
+fn is_hex_ch(c: i64) -> bool {
+    return is_digit_ch(c) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+}
+
+fn is_ws_ch(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 13 || c == 10 || c == 11 || c == 12
+}
+
+fn is_punct_ch(c: i64) -> bool {
+    // "{}()[]<>,:;.@=+-*/%&|^!~"
+    return c == 123 || c == 125 || c == 40 || c == 41 || c == 91 || c == 93 ||
+           c == 60 || c == 62 || c == 44 || c == 58 || c == 59 || c == 46 ||
+           c == 64 || c == 61 || c == 43 || c == 45 || c == 42 || c == 47 ||
+           c == 37 || c == 38 || c == 124 || c == 94 || c == 33 || c == 126
+}
+
+fn is_two_char_op(c0: i64, c1: i64) -> bool {
+    // "->", "==", "!=", "<=", ">=", "&&", "||", "++", "--",
+    // "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="
+    if c0 == 45 && c1 == 62 { return true } // ->
+    if c0 == 38 && c1 == 38 { return true } // &&
+    if c0 == 124 && c1 == 124 { return true } // ||
+    if c0 == 43 && c1 == 43 { return true } // ++
+    if c0 == 45 && c1 == 45 { return true } // --
+    if c1 == 61 {
+        return c0 == 61 || c0 == 33 || c0 == 60 || c0 == 62 ||
+               c0 == 43 || c0 == 45 || c0 == 42 || c0 == 47 ||
+               c0 == 37 || c0 == 38 || c0 == 124 || c0 == 94
+    }
+    return false
+}
+
+fn is_identifier_tok(text: String) -> bool {
+    let c = open_str(text)
+    return c.len > 0 && is_alpha_ch(str_byte(c, 0))
+}
+
+fn is_number_tok(text: String) -> bool {
+    let c = open_str(text)
+    if c.len == 0 { return false }
+    let ch0 = str_byte(c, 0)
+    return is_digit_ch(ch0) || (c.len > 1 && ch0 == 46)
+}
+
+fn make_err(tok: WgslToken, msg: String, code: String) -> WgslError {
+    let c = open_str(tok.text)
+    return WgslError { code: code, message: msg, offset: tok.offset, length: c.len }
+}
+
+fn lex_wgsl(src: String) -> Result[Vec[WgslToken], WgslError] {
+    let cur = open_str(src)
+    let tokens = Vec[WgslToken].new()
+    let opens = Vec[WgslToken].new()
+    let mut i: i64 = 0
+    while i < cur.len {
+        let start = i
+        i = i + 1
+        let c = str_byte(cur, start)
+        if is_ws_ch(c) { continue }
+        if c == 47 && i < cur.len && str_byte(cur, i) == 47 {
+            while i < cur.len && str_byte(cur, i) != 13 && str_byte(cur, i) != 10 {
+                i = i + 1
+            }
+            if i >= cur.len { break }
+            continue
+        }
+        if c == 47 && i < cur.len && str_byte(cur, i) == 42 {
+            let mut depth: i64 = 1
+            i = i + 1
+            while i < cur.len && depth > 0 {
+                let b0 = str_byte(cur, i)
+                let b1 = if i + 1 < cur.len { str_byte(cur, i + 1) } else { 0 }
+                if b0 == 47 && b1 == 42 {
+                    depth = depth + 1
+                    i = i + 2
+                } else if b0 == 42 && b1 == 47 {
+                    depth = depth - 1
+                    i = i + 2
+                } else {
+                    i = i + 1
+                }
+            }
+            if depth > 0 {
+                return Err(WgslError {
+                    code: ERR_WGSL_INVALID,
+                    message: "unterminated WGSL comment",
+                    offset: start,
+                    length: 2,
+                })
+            }
+            continue
+        }
+        let next_ch = if i < cur.len { str_byte(cur, i) } else { 0 }
+        if is_alpha_ch(c) {
+            while i < cur.len && (is_alpha_ch(str_byte(cur, i)) || is_digit_ch(str_byte(cur, i))) {
+                i = i + 1
+            }
+        } else if is_digit_ch(c) || (c == 46 && is_digit_ch(next_ch)) {
+            let hex = c == 48 && (next_ch == 120 || next_ch == 88)
+            if hex { i = i + 1 }
+            let d_begin = i
+            while i < cur.len && (is_digit_ch(str_byte(cur, i)) || (hex && is_hex_ch(str_byte(cur, i)))) {
+                i = i + 1
+            }
+            let mut has_digits = (i != d_begin) || (!hex && c != 46)
+            let mut real = c == 46
+            if !real && i < cur.len && str_byte(cur, i) == 46 {
+                i = i + 1
+                real = true
+                let f_begin = i
+                while i < cur.len && (is_digit_ch(str_byte(cur, i)) || (hex && is_hex_ch(str_byte(cur, i)))) {
+                    i = i + 1
+                }
+                has_digits = (i != f_begin) || has_digits
+            }
+            if !has_digits {
+                return Err(WgslError {
+                    code: ERR_WGSL_INVALID,
+                    message: "invalid numeric literal",
+                    offset: start,
+                    length: i - start,
+                })
+            }
+            let exp_ch = if i < cur.len { str_byte(cur, i) } else { 0 }
+            let has_exp = if hex { exp_ch == 112 || exp_ch == 80 } else { exp_ch == 101 || exp_ch == 69 }
+            if has_exp {
+                real = true
+                i = i + 1
+                if i < cur.len && (str_byte(cur, i) == 43 || str_byte(cur, i) == 45) {
+                    i = i + 1
+                }
+                let exp_begin = i
+                while i < cur.len && is_digit_ch(str_byte(cur, i)) {
+                    i = i + 1
+                }
+                if i == exp_begin {
+                    return Err(WgslError {
+                        code: ERR_WGSL_INVALID,
+                        message: "invalid numeric exponent",
+                        offset: start,
+                        length: i - start,
+                    })
+                }
+            }
+            let suf_ch = if i < cur.len { str_byte(cur, i) } else { 0 }
+            if suf_ch == 102 || (!real && (suf_ch == 105 || suf_ch == 117)) {
+                i = i + 1
+            }
+            if i < cur.len && is_alpha_ch(str_byte(cur, i)) {
+                return Err(WgslError {
+                    code: ERR_WGSL_INVALID,
+                    message: "invalid numeric suffix",
+                    offset: start,
+                    length: i - start + 1,
+                })
+            }
+        } else if is_punct_ch(c) {
+            if i < cur.len && is_two_char_op(c, str_byte(cur, i)) {
+                i = i + 1
+            }
+        } else {
+            return Err(WgslError {
+                code: ERR_WGSL_INVALID,
+                message: "invalid character in WGSL",
+                offset: start,
+                length: 1,
+            })
+        }
+        let tok_text = byte_slice_raw(src, start, i)
+        let tok = WgslToken { text: tok_text, offset: start }
+        tokens.push(tok)
+        if i - start == 1 {
+            if c == 123 || c == 40 || c == 91 {
+                opens.push(tok)
+            } else if c == 125 || c == 41 || c == 93 {
+                let expected = if c == 125 { 123 } else if c == 41 { 40 } else { 91 }
+                if opens.is_empty() {
+                    return Err(make_err(tok, "unmatched WGSL delimiter", ERR_WGSL_INVALID))
+                }
+                let last_open = opens.pop() ?? WgslToken { text: "", offset: 0 }
+                let oc = open_str(last_open.text)
+                if oc.len == 0 || str_byte(oc, 0) != expected {
+                    return Err(make_err(tok, "unmatched WGSL delimiter", ERR_WGSL_INVALID))
+                }
+            }
+        }
+    }
+    if !opens.is_empty() {
+        let last_open = opens.pop() ?? WgslToken { text: "", offset: 0 }
+        return Err(make_err(last_open, "unclosed WGSL delimiter", ERR_WGSL_INVALID))
+    }
+    tokens.push(WgslToken { text: "", offset: cur.len })
+    return Ok(tokens)
+}
+
+fn round_up_u32(n: u32, alignment: u32) -> u32 {
+    return (n + alignment - 1) & (4294967295 ^ (alignment - 1))
+}
+
+fn parse_wgsl_u32_literal(tok: WgslToken) -> Result[u32, WgslError] {
+    let mut s = tok.text
+    let c = open_str(s)
+    if c.len == 0 {
+        return Err(make_err(tok, "expected a WGSL integer literal", ERR_WGSL_INVALID))
+    }
+    let last = str_byte(c, c.len - 1)
+    let mut end = c.len
+    if last == 117 || last == 105 {
+        end = end - 1
+    }
+    if end <= 0 {
+        return Err(make_err(tok, "expected a WGSL integer literal", ERR_WGSL_INVALID))
+    }
+    if end >= 2 && str_byte(c, 0) == 48 && (str_byte(c, 1) == 120 || str_byte(c, 1) == 88) {
+        if end == 2 {
+            return Err(make_err(tok, "expected a WGSL integer literal", ERR_WGSL_INVALID))
+        }
+        let mut val: u64 = 0
+        let mut idx: i64 = 2
+        while idx < end {
+            let d = hex_nibble(str_byte(c, idx))
+            if d < 0 {
+                return Err(make_err(tok, "expected a WGSL integer literal", ERR_WGSL_INVALID))
+            }
+            val = val * 16 + (d as u64)
+            if val > 4294967295 {
+                return Err(make_err(tok, "expected a WGSL integer literal", ERR_WGSL_INVALID))
+            }
+            idx = idx + 1
+        }
+        return Ok(val as u32)
+    }
+    s = byte_slice_raw(s, 0, end)
+    let Some(val) = parse_u64_decimal(s) else {
+        return Err(make_err(tok, "expected a WGSL integer literal", ERR_WGSL_INVALID))
+    }
+    if val > 4294967295 {
+        return Err(make_err(tok, "expected a WGSL integer literal", ERR_WGSL_INVALID))
+    }
+    return Ok(val as u32)
+}
+
+// BuiltinRule constants
+const BR_FLOAT_UNARY: u8 = 0
+const BR_FLOAT_VECTOR_UNARY: u8 = 1
+const BR_NUMERIC_UNARY: u8 = 2
+const BR_SIGNED_UNARY: u8 = 3
+const BR_INTEGER_UNARY: u8 = 4
+const BR_BOOL_REDUCTION: u8 = 5
+const BR_FLOAT_BINARY: u8 = 6
+const BR_NUMERIC_BINARY: u8 = 7
+const BR_CROSS: u8 = 8
+const BR_DOT: u8 = 9
+const BR_DISTANCE: u8 = 10
+const BR_FLOAT_TO_SCALAR: u8 = 11
+const BR_MATRIX_TO_SCALAR: u8 = 12
+const BR_MATRIX_UNARY: u8 = 13
+const BR_FLOAT_TERNARY: u8 = 14
+const BR_VECTOR_BINARY: u8 = 15
+const BR_VECTOR_TERNARY: u8 = 16
+const BR_CLAMP: u8 = 17
+const BR_MIX: u8 = 18
+const BR_REFRACT: u8 = 19
+const BR_SELECT: u8 = 20
+const BR_EXTRACT_BITS: u8 = 21
+const BR_INSERT_BITS: u8 = 22
+const BR_LDEXP: u8 = 23
+
+struct WgslBuiltin {
+    arity: u32,
+    rule: u8,
+}
+
+fn lookup_wgsl_builtin(name: String) -> Option[WgslBuiltin] {
+    if name == "abs" { return Some(WgslBuiltin { arity: 1, rule: BR_NUMERIC_UNARY }) }
+    if name == "acos" || name == "acosh" || name == "asin" || name == "asinh" ||
+       name == "atan" || name == "atanh" || name == "ceil" || name == "cos" ||
+       name == "cosh" || name == "degrees" || name == "dpdx" || name == "dpdxCoarse" ||
+       name == "dpdxFine" || name == "dpdy" || name == "dpdyCoarse" || name == "dpdyFine" ||
+       name == "exp" || name == "exp2" || name == "floor" || name == "fract" ||
+       name == "fwidth" || name == "fwidthCoarse" || name == "fwidthFine" ||
+       name == "inverseSqrt" || name == "log" || name == "log2" || name == "quantizeToF16" ||
+       name == "radians" || name == "round" || name == "saturate" || name == "sin" ||
+       name == "sinh" || name == "sqrt" || name == "tan" || name == "tanh" || name == "trunc" {
+        return Some(WgslBuiltin { arity: 1, rule: BR_FLOAT_UNARY })
+    }
+    if name == "all" || name == "any" { return Some(WgslBuiltin { arity: 1, rule: BR_BOOL_REDUCTION }) }
+    if name == "atan2" || name == "pow" || name == "step" { return Some(WgslBuiltin { arity: 2, rule: BR_FLOAT_BINARY }) }
+    if name == "clamp" { return Some(WgslBuiltin { arity: 3, rule: BR_CLAMP }) }
+    if name == "countLeadingZeros" || name == "countOneBits" || name == "countTrailingZeros" ||
+       name == "firstLeadingBit" || name == "firstTrailingBit" || name == "reverseBits" {
+        return Some(WgslBuiltin { arity: 1, rule: BR_INTEGER_UNARY })
+    }
+    if name == "cross" { return Some(WgslBuiltin { arity: 2, rule: BR_CROSS }) }
+    if name == "determinant" { return Some(WgslBuiltin { arity: 1, rule: BR_MATRIX_TO_SCALAR }) }
+    if name == "distance" { return Some(WgslBuiltin { arity: 2, rule: BR_DISTANCE }) }
+    if name == "dot" { return Some(WgslBuiltin { arity: 2, rule: BR_DOT }) }
+    if name == "extractBits" { return Some(WgslBuiltin { arity: 3, rule: BR_EXTRACT_BITS }) }
+    if name == "faceForward" { return Some(WgslBuiltin { arity: 3, rule: BR_VECTOR_TERNARY }) }
+    if name == "fma" || name == "smoothstep" { return Some(WgslBuiltin { arity: 3, rule: BR_FLOAT_TERNARY }) }
+    if name == "insertBits" { return Some(WgslBuiltin { arity: 4, rule: BR_INSERT_BITS }) }
+    if name == "ldexp" { return Some(WgslBuiltin { arity: 2, rule: BR_LDEXP }) }
+    if name == "length" { return Some(WgslBuiltin { arity: 1, rule: BR_FLOAT_TO_SCALAR }) }
+    if name == "max" || name == "min" { return Some(WgslBuiltin { arity: 2, rule: BR_NUMERIC_BINARY }) }
+    if name == "mix" { return Some(WgslBuiltin { arity: 3, rule: BR_MIX }) }
+    if name == "normalize" { return Some(WgslBuiltin { arity: 1, rule: BR_FLOAT_VECTOR_UNARY }) }
+    if name == "reflect" { return Some(WgslBuiltin { arity: 2, rule: BR_VECTOR_BINARY }) }
+    if name == "refract" { return Some(WgslBuiltin { arity: 3, rule: BR_REFRACT }) }
+    if name == "select" { return Some(WgslBuiltin { arity: 3, rule: BR_SELECT }) }
+    if name == "sign" { return Some(WgslBuiltin { arity: 1, rule: BR_SIGNED_UNARY }) }
+    if name == "transpose" { return Some(WgslBuiltin { arity: 1, rule: BR_MATRIX_UNARY }) }
+    return None
+}
+
+fn op_precedence(op: String) -> i32 {
+    if op == "||" { return 1 }
+    if op == "&&" { return 2 }
+    if op == "|" { return 3 }
+    if op == "^" { return 4 }
+    if op == "&" { return 5 }
+    if op == "==" || op == "!=" { return 6 }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" { return 7 }
+    if op == "+" || op == "-" { return 8 }
+    if op == "*" || op == "/" || op == "%" { return 9 }
+    return 0
+}
+
+fn vector_width(t: String) -> u32 {
+    if t == "vec2f" { return 2 }
+    if t == "vec3f" { return 3 }
+    if t == "vec4f" { return 4 }
+    return 0
+}
+
+fn wgsl_converts(from: String, to: String) -> bool {
+    if from == "" || to == "" || from == to { return true }
+    if from == "abstract-int" {
+        return to == "f32" || to == "u32" || to == "i32" || to == "abstract-float"
+    }
+    return from == "abstract-float" && to == "f32"
+}
+
+fn is_float_type(t: String) -> bool {
+    return t == "f32" || t == "abstract-float" || t == "abstract-int" || vector_width(t) != 0
+}
+
+fn is_numeric_type(t: String) -> bool {
+    return is_float_type(t) || t == "u32" || t == "i32"
+}
+
+fn is_integer_type(t: String) -> bool {
+    return t == "u32" || t == "i32" || t == "abstract-int"
+}
+
+fn is_signed_type(t: String) -> bool {
+    return is_float_type(t) || t == "i32"
+}
+
+fn is_u32_type(t: String) -> bool {
+    return t == "u32" || t == "abstract-int"
+}
+
+fn is_i32_type(t: String) -> bool {
+    return t == "i32" || t == "abstract-int"
+}
+
+fn float_result_type(t: String) -> String {
+    return if t == "abstract-int" { "abstract-float" } else { t }
+}
+
+fn unify_types(first: String, second: String) -> Option[String] {
+    if first == "" { return Some(second) }
+    if second == "" || first == second { return Some(first) }
+    if wgsl_converts(first, second) { return Some(second) }
+    if wgsl_converts(second, first) { return Some(first) }
+    return None
+}
+
+fn unify_pair(args: Vec[String], i0: i64, i1: i64, callee: WgslToken) -> Result[String, WgslError] {
+    let a0 = args.get(i0) ?? ""
+    let a1 = args.get(i1) ?? ""
+    if a0 == "" { return Ok(a1) }
+    if a1 == "" { return Ok(a0) }
+    let Some(u) = unify_types(a0, a1) else {
+        return Err(make_err(callee, "no matching WGSL builtin overload for `" + callee.text + "`", ERR_WGSL_INVALID))
+    }
+    return Ok(u)
+}
+
+fn unify_triple(args: Vec[String], callee: WgslToken) -> Result[String, WgslError] {
+    let u01 = try unify_pair(args, 0, 1, callee)
+    let a2 = args.get(2) ?? ""
+    if u01 == "" { return Ok(a2) }
+    if a2 == "" { return Ok(u01) }
+    let Some(u) = unify_types(u01, a2) else {
+        return Err(make_err(callee, "no matching WGSL builtin overload for `" + callee.text + "`", ERR_WGSL_INVALID))
+    }
+    return Ok(u)
+}
+
+fn fail_overload(callee: WgslToken) -> WgslError {
+    return make_err(callee, "no matching WGSL builtin overload for `" + callee.text + "`", ERR_WGSL_INVALID)
+}
+
+fn eval_builtin_result(b: WgslBuiltin, args: Vec[String], callee: WgslToken) -> Result[String, WgslError] {
+    let a0 = args.get(0) ?? ""
+    let a1 = args.get(1) ?? ""
+    let a2 = args.get(2) ?? ""
+    let a3 = args.get(3) ?? ""
+
+    if b.rule == BR_FLOAT_UNARY {
+        if a0 != "" && !is_float_type(a0) { return Err(fail_overload(callee)) }
+        return Ok(float_result_type(a0))
+    }
+    if b.rule == BR_FLOAT_VECTOR_UNARY {
+        if a0 != "" && (!is_float_type(a0) || vector_width(a0) == 0) { return Err(fail_overload(callee)) }
+        return Ok(float_result_type(a0))
+    }
+    if b.rule == BR_NUMERIC_UNARY {
+        if a0 != "" && !is_numeric_type(a0) { return Err(fail_overload(callee)) }
+        return Ok(a0)
+    }
+    if b.rule == BR_SIGNED_UNARY {
+        if a0 != "" && !is_signed_type(a0) { return Err(fail_overload(callee)) }
+        return Ok(a0)
+    }
+    if b.rule == BR_INTEGER_UNARY {
+        if a0 != "" && !is_integer_type(a0) { return Err(fail_overload(callee)) }
+        return Ok(a0)
+    }
+    if b.rule == BR_BOOL_REDUCTION {
+        if a0 != "" && a0 != "bool" { return Err(fail_overload(callee)) }
+        return Ok("bool")
+    }
+    if b.rule == BR_FLOAT_BINARY {
+        if (a0 != "" && !is_float_type(a0)) || (a1 != "" && !is_float_type(a1)) {
+            return Err(fail_overload(callee))
+        }
+        return Ok(float_result_type(try unify_pair(args, 0, 1, callee)))
+    }
+    if b.rule == BR_NUMERIC_BINARY {
+        if (a0 != "" && !is_numeric_type(a0)) || (a1 != "" && !is_numeric_type(a1)) {
+            return Err(fail_overload(callee))
+        }
+        return unify_pair(args, 0, 1, callee)
+    }
+    if b.rule == BR_CROSS {
+        if (a0 != "" && a0 != "vec3f") || (a1 != "" && a1 != "vec3f") { return Err(fail_overload(callee)) }
+        return Ok("vec3f")
+    }
+    if b.rule == BR_DOT {
+        if (a0 != "" && (!is_float_type(a0) || vector_width(a0) == 0)) ||
+           (a1 != "" && (!is_float_type(a1) || vector_width(a1) == 0)) {
+            return Err(fail_overload(callee))
+        }
+        let _ = try unify_pair(args, 0, 1, callee)
+        return Ok("f32")
+    }
+    if b.rule == BR_DISTANCE {
+        if (a0 != "" && !is_float_type(a0)) || (a1 != "" && !is_float_type(a1)) {
+            return Err(fail_overload(callee))
+        }
+        let _ = try unify_pair(args, 0, 1, callee)
+        return Ok("f32")
+    }
+    if b.rule == BR_FLOAT_TO_SCALAR {
+        if a0 != "" && !is_float_type(a0) { return Err(fail_overload(callee)) }
+        return Ok("f32")
+    }
+    if b.rule == BR_MATRIX_TO_SCALAR {
+        if a0 != "" && a0 != "mat4x4f" { return Err(fail_overload(callee)) }
+        return Ok("f32")
+    }
+    if b.rule == BR_MATRIX_UNARY {
+        if a0 != "" && a0 != "mat4x4f" { return Err(fail_overload(callee)) }
+        return Ok("mat4x4f")
+    }
+    if b.rule == BR_FLOAT_TERNARY {
+        if (a0 != "" && !is_float_type(a0)) || (a1 != "" && !is_float_type(a1)) || (a2 != "" && !is_float_type(a2)) {
+            return Err(fail_overload(callee))
+        }
+        return Ok(float_result_type(try unify_triple(args, callee)))
+    }
+    if b.rule == BR_VECTOR_BINARY {
+        if (a0 != "" && (!is_float_type(a0) || vector_width(a0) == 0)) ||
+           (a1 != "" && (!is_float_type(a1) || vector_width(a1) == 0)) {
+            return Err(fail_overload(callee))
+        }
+        return Ok(float_result_type(try unify_pair(args, 0, 1, callee)))
+    }
+    if b.rule == BR_VECTOR_TERNARY {
+        if (a0 != "" && (!is_float_type(a0) || vector_width(a0) == 0)) ||
+           (a1 != "" && (!is_float_type(a1) || vector_width(a1) == 0)) ||
+           (a2 != "" && (!is_float_type(a2) || vector_width(a2) == 0)) {
+            return Err(fail_overload(callee))
+        }
+        return Ok(float_result_type(try unify_triple(args, callee)))
+    }
+    if b.rule == BR_CLAMP {
+        if (a0 != "" && !is_numeric_type(a0)) || (a1 != "" && !is_numeric_type(a1)) || (a2 != "" && !is_numeric_type(a2)) {
+            return Err(fail_overload(callee))
+        }
+        return unify_triple(args, callee)
+    }
+    if b.rule == BR_MIX {
+        if (a0 != "" && !is_float_type(a0)) || (a1 != "" && !is_float_type(a1)) || (a2 != "" && !is_float_type(a2)) {
+            return Err(fail_overload(callee))
+        }
+        let val = try unify_pair(args, 0, 1, callee)
+        if a2 != "" && vector_width(a2) != 0 {
+            let _ = try unify_pair(args, 0, 2, callee)
+        }
+        return Ok(float_result_type(val))
+    }
+    if b.rule == BR_REFRACT {
+        if (a0 != "" && (!is_float_type(a0) || vector_width(a0) == 0)) ||
+           (a1 != "" && (!is_float_type(a1) || vector_width(a1) == 0)) ||
+           (a2 != "" && (!is_float_type(a2) || vector_width(a2) != 0)) {
+            return Err(fail_overload(callee))
+        }
+        return Ok(float_result_type(try unify_pair(args, 0, 1, callee)))
+    }
+    if b.rule == BR_SELECT {
+        let val = try unify_pair(args, 0, 1, callee)
+        if a2 != "" && a2 != "bool" { return Err(fail_overload(callee)) }
+        return Ok(val)
+    }
+    if b.rule == BR_EXTRACT_BITS {
+        if (a0 != "" && !is_integer_type(a0)) || (a1 != "" && !is_u32_type(a1)) || (a2 != "" && !is_u32_type(a2)) {
+            return Err(fail_overload(callee))
+        }
+        return Ok(a0)
+    }
+    if b.rule == BR_INSERT_BITS {
+        if (a0 != "" && !is_integer_type(a0)) || (a1 != "" && !is_integer_type(a1)) ||
+           (a2 != "" && !is_u32_type(a2)) || (a3 != "" && !is_u32_type(a3)) {
+            return Err(fail_overload(callee))
+        }
+        return unify_pair(args, 0, 1, callee)
+    }
+    if b.rule == BR_LDEXP {
+        if (a0 != "" && !is_float_type(a0)) || (a1 != "" && !is_i32_type(a1)) {
+            return Err(fail_overload(callee))
+        }
+        return Ok(float_result_type(a0))
+    }
+    return Ok("")
+}
+
+struct UniformTypeInfo {
+    element: String,
+    is_array: bool,
+}
+
+struct WgslFunctionSig {
+    result: String,
+    params: Vec[String],
+}
+
+struct WgslVariable {
+    var_type: String,
+    writable: bool,
+}
+
+struct WgslParser {
+    tokens: Vec[WgslToken],
+    pos: i64,
+    depth: u32,
+    return_type: String,
+    fields: HashMap[String, UniformTypeInfo],
+    functions: HashMap[String, WgslFunctionSig],
+    scopes: Vec[HashMap[String, WgslVariable]],
+    counters: Vec[String],
+    is_static: bool,
+    uniform_size: u32,
+    uniforms: Vec[ShaderUniform],
+    err: Option[WgslError],
+}
+
+fn wp_failed(p: WgslParser) -> bool {
+    return match p.err {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn wp_set_err(mut p: WgslParser, tok: WgslToken, msg: String, code: String) -> WgslParser {
+    if !wp_failed(p) {
+        p.err = Some(make_err(tok, msg, code))
+    }
+    return p
+}
+
+fn wp_peek(p: WgslParser, ahead: i64) -> WgslToken {
+    let n = p.tokens.len()
+    let idx = if p.pos + ahead < n { p.pos + ahead } else { n - 1 }
+    return p.tokens.get(idx) ?? WgslToken { text: "", offset: 0 }
+}
+
+fn wp_take_match(p: WgslParser, text: String) -> bool {
+    return wp_peek(p, 0).text == text
+}
+
+fn is_reserved_wgsl_name(name: String) -> bool {
+    let c = open_str(name)
+    if c.len >= 5 && str_byte(c, 0) == 95 && str_byte(c, 1) == 107 &&
+       str_byte(c, 2) == 111 && str_byte(c, 3) == 118 && str_byte(c, 4) == 97 {
+        return true // _kova*
+    }
+    if c.len >= 2 && str_byte(c, 0) == 95 && str_byte(c, 1) == 95 {
+        return true // __*
+    }
+    if name == "_" { return true }
+    match parse_shader_type_name(name) {
+        Some(_) => { return true },
+        None => {},
+    }
+    match lookup_wgsl_builtin(name) {
+        Some(_) => { return true },
+        None => {},
+    }
+    return name == "kova" || name == "uniforms" || name == "Uniforms" || name == "shade" ||
+           name == "fn" || name == "struct" || name == "if" || name == "else" ||
+           name == "for" || name == "loop" || name == "while" || name == "var" ||
+           name == "let" || name == "const" || name == "return" || name == "break" ||
+           name == "continue" || name == "discard" || name == "true" || name == "false" ||
+           name == "bool" || name == "ptr" || name == "array"
+}
+
+fn wp_declare(mut p: WgslParser, id: WgslToken, var_type: String, writable: bool) -> WgslParser {
+    if is_reserved_wgsl_name(id.text) {
+        return wp_set_err(p, id, "reserved WGSL identifier", ERR_WGSL_INVALID)
+    }
+    let top_idx = p.scopes.len() - 1
+    let top = p.scopes.get(top_idx) ?? HashMap[String, WgslVariable].new()
+    if top.contains(id.text) {
+        return wp_set_err(p, id, "duplicate WGSL declaration", ERR_WGSL_INVALID)
+    }
+    if p.functions.contains(id.text) {
+        return wp_set_err(p, id, "WGSL declaration shadows a function", ERR_WGSL_INVALID)
+    }
+    let _ = top.insert(id.text, WgslVariable { var_type: var_type, writable: writable })
+    return p
+}
+
+fn wp_local(p: WgslParser, name: String) -> Option[WgslVariable] {
+    let mut i = p.scopes.len() - 1
+    while i >= 0 {
+        let sc = p.scopes.get(i) ?? HashMap[String, WgslVariable].new()
+        match sc.get(name) {
+            Some(v) => { return Some(v) },
+            None => {},
+        }
+        i = i - 1
+    }
+    return None
+}
+
+fn wp_is_counter(p: WgslParser, name: String) -> bool {
+    let mut i: i64 = 0
+    while i < p.counters.len() {
+        if (p.counters.get(i) ?? "") == name { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn wp_expect(mut p: WgslParser, text: String) -> (WgslParser, WgslToken) {
+    let at = wp_peek(p, 0)
+    if at.text != text {
+        p = wp_set_err(p, at, "expected `" + text + "` in WGSL", ERR_WGSL_INVALID)
+        return (p, at)
+    }
+    p.pos = p.pos + 1
+    return (p, at)
+}
+
+fn wp_name(mut p: WgslParser) -> (WgslParser, WgslToken) {
+    let at = wp_peek(p, 0)
+    if !is_identifier_tok(at.text) {
+        p = wp_set_err(p, at, "expected a WGSL identifier", ERR_WGSL_INVALID)
+        return (p, at)
+    }
+    p.pos = p.pos + 1
+    return (p, at)
+}
+
+fn wp_literal_integer(mut p: WgslParser) -> (WgslParser, u32) {
+    let at = wp_peek(p, 0)
+    if !is_number_tok(at.text) {
+        p = wp_set_err(p, at, "expected a WGSL integer literal", ERR_WGSL_INVALID)
+        return (p, 0)
+    }
+    p.pos = p.pos + 1
+    match parse_wgsl_u32_literal(at) {
+        Ok(v) => { return (p, v) },
+        Err(e) => {
+            if !wp_failed(p) { p.err = Some(e) }
+            return (p, 0)
+        },
+    }
+}
+
+fn wp_type(mut p: WgslParser, allow_bool: bool) -> (WgslParser, WgslToken) {
+    let (p1, at) = wp_name(p)
+    p = p1
+    if wp_failed(p) { return (p, at) }
+    let ok = match parse_shader_type_name(at.text) {
+        Some(_) => true,
+        None => allow_bool && at.text == "bool",
+    }
+    if !ok {
+        p = wp_set_err(p, at, "unsupported WGSL type", ERR_WGSL_INVALID)
+    }
+    return (p, at)
+}
+
+fn wp_uniforms(mut p: WgslParser) -> WgslParser {
+    let (p1, decl) = wp_expect(p, "Uniforms")
+    p = p1
+    if wp_failed(p) { return p }
+    let (p2, _) = wp_expect(p, "{")
+    p = p2
+    if wp_failed(p) { return p }
+    let mut offset: u32 = 0
+    let mut struct_align: u32 = 16
+    while !wp_failed(p) {
+        if wp_take_match(p, "}") {
+            p.pos = p.pos + 1
+            break
+        }
+        let mut align: u32 = 0
+        let mut size: u32 = 0
+        while !wp_failed(p) && wp_take_match(p, "@") {
+            p.pos = p.pos + 1
+            let (pa, attr) = wp_name(p)
+            p = pa
+            if wp_failed(p) { return p }
+            let (pb, _) = wp_expect(p, "(")
+            p = pb
+            if wp_failed(p) { return p }
+            let (pc, val) = wp_literal_integer(p)
+            p = pc
+            if wp_failed(p) { return p }
+            let (pd, _) = wp_expect(p, ")")
+            p = pd
+            if wp_failed(p) { return p }
+            if val > MAX_SHADER_UNIFORM_BYTES {
+                return wp_set_err(p, attr, "WGSL uniforms exceed 4096 bytes", ERR_WGSL_TOO_LARGE)
+            }
+            if attr.text == "align" && align == 0 && val != 0 && (val & (val - 1)) == 0 {
+                align = val
+            } else if attr.text == "size" && size == 0 && val != 0 {
+                size = val
+            } else {
+                return wp_set_err(p, attr, "invalid or duplicate WGSL uniform attribute", ERR_WGSL_INVALID)
+            }
+        }
+        let (pf, field) = wp_name(p)
+        p = pf
+        if wp_failed(p) { return p }
+        let (pc2, _) = wp_expect(p, ":")
+        p = pc2
+        if wp_failed(p) { return p }
+        let mut is_arr = false
+        if wp_take_match(p, "array") {
+            p.pos = p.pos + 1
+            is_arr = true
+            let (pl, _) = wp_expect(p, "<")
+            p = pl
+            if wp_failed(p) { return p }
+        }
+        let (pe, elem) = wp_type(p, false)
+        p = pe
+        if wp_failed(p) { return p }
+        if p.fields.contains(field.text) {
+            return wp_set_err(p, field, "duplicate WGSL uniform field", ERR_WGSL_INVALID)
+        }
+        let _ = p.fields.insert(field.text, UniformTypeInfo { element: elem.text, is_array: is_arr })
+        let kind = parse_shader_type_name(elem.text) ?? SHADER_TYPE_F32
+        let req_align = shader_type_alignment(kind)
+        let mut count: u32 = 1
+        let mut stride: u32 = shader_type_size(kind)
+        if is_arr {
+            let (pm1, _) = wp_expect(p, ",")
+            p = pm1
+            if wp_failed(p) { return p }
+            let (pm2, cnt) = wp_literal_integer(p)
+            p = pm2
+            if wp_failed(p) { return p }
+            count = cnt
+            let (pm3, _) = wp_expect(p, ">")
+            p = pm3
+            if wp_failed(p) { return p }
+            stride = round_up_u32(stride, req_align)
+            if count == 0 {
+                return wp_set_err(p, elem, "WGSL uniform arrays must have a fixed positive length", ERR_WGSL_INVALID)
+            }
+            if count > MAX_SHADER_UNIFORM_BYTES / stride {
+                return wp_set_err(p, field, "WGSL uniforms exceed 4096 bytes", ERR_WGSL_TOO_LARGE)
+            }
+            if stride % 16 != 0 {
+                return wp_set_err(p, elem, "WGSL uniform array elements must have a stride divisible by 16", ERR_WGSL_INVALID)
+            }
+        }
+        let req_size = stride * count
+        if (align != 0 && align < req_align) || (size != 0 && size < req_size) {
+            return wp_set_err(p, field, "WGSL uniform attribute is smaller than the type's alignment or size", ERR_WGSL_INVALID)
+        }
+        if req_align > align { align = req_align }
+        if align > struct_align { struct_align = align }
+        offset = round_up_u32(offset, align)
+        p.uniforms.push(ShaderUniform {
+            name: field.text,
+            shader_type: kind,
+            offset: offset,
+            count: count,
+            stride: stride,
+            is_array: is_arr,
+        })
+        let field_bytes = if size > req_size { size } else { req_size }
+        offset = offset + field_bytes
+        if round_up_u32(offset, struct_align) > MAX_SHADER_UNIFORM_BYTES {
+            return wp_set_err(p, field, "WGSL uniforms exceed 4096 bytes", ERR_WGSL_TOO_LARGE)
+        }
+        if wp_take_match(p, ",") {
+            p.pos = p.pos + 1
+        } else if !wp_take_match(p, "}") {
+            let (pe2, _) = wp_expect(p, ",")
+            p = pe2
+            if wp_failed(p) { return p }
+        }
+    }
+    if wp_failed(p) { return p }
+    if offset == 0 {
+        return wp_set_err(p, decl, "struct Uniforms must have at least one field", ERR_WGSL_INVALID)
+    }
+    p.uniform_size = round_up_u32(offset, struct_align)
+    return p
+}
+
+fn check_swizzle(field_text: String, width: u32) -> Option[String] {
+    let c = open_str(field_text)
+    if c.len <= 0 || c.len > 4 { return None }
+    let mut all_xyzw = true
+    let mut all_rgba = true
+    let mut i: i64 = 0
+    while i < c.len {
+        let ch = str_byte(c, i)
+        let ok_xyzw = (ch == 120 && width >= 1) || (ch == 121 && width >= 2) ||
+                      (ch == 122 && width >= 3) || (ch == 119 && width >= 4)
+        let ok_rgba = (ch == 114 && width >= 1) || (ch == 103 && width >= 2) ||
+                      (ch == 98 && width >= 3) || (ch == 97 && width >= 4)
+        if !ok_xyzw { all_xyzw = false }
+        if !ok_rgba { all_rgba = false }
+        i = i + 1
+    }
+    if !all_xyzw && !all_rgba { return None }
+    return match c.len {
+        1 => Some("f32"),
+        2 => Some("vec2f"),
+        3 => Some("vec3f"),
+        _ => Some("vec4f"),
+    }
+}
+
+fn classify_number_literal(text: String) -> String {
+    let c = open_str(text)
+    if c.len == 0 { return "abstract-int" }
+    let hex = c.len >= 2 && str_byte(c, 0) == 48 && (str_byte(c, 1) == 120 || str_byte(c, 1) == 88)
+    let mut real = false
+    let mut i: i64 = 0
+    while i < c.len {
+        let ch = str_byte(c, i)
+        if ch == 46 { real = true }
+        if hex && (ch == 112 || ch == 80) { real = true }
+        if !hex && (ch == 101 || ch == 69) { real = true }
+        i = i + 1
+    }
+    let last = str_byte(c, c.len - 1)
+    if last == 117 { return "u32" }
+    if last == 105 { return "i32" }
+    if last == 102 && (!hex || real) { return "f32" }
+    if real { return "abstract-float" }
+    return "abstract-int"
+}
+
+fn wp_call(mut p: WgslParser, callee: WgslToken) -> (WgslParser, String) {
+    let ctor = parse_shader_type_name(callee.text)
+    let is_ctor = match ctor { Some(_) => true, None => callee.text == "bool" }
+    let b_opt = lookup_wgsl_builtin(callee.text)
+    let fn_opt = p.functions.get(callee.text)
+    let has_b = match b_opt { Some(_) => true, None => false }
+    let has_fn = match fn_opt { Some(_) => true, None => false }
+    if !is_ctor && !has_b && !has_fn {
+        p = wp_set_err(p, callee, "unknown or recursive WGSL function or constructor", ERR_WGSL_INVALID)
+        return (p, "")
+    }
+    let (p1, _) = wp_expect(p, "(")
+    p = p1
+    if wp_failed(p) { return (p, "") }
+
+    let mut args_count: u32 = 0
+    let mut components: u32 = 0
+    let mut first = ""
+    let arg_types = Vec[String].new()
+    let mut types_known = true
+    let width = vector_width(callee.text)
+    if !wp_take_match(p, ")") {
+        while !wp_failed(p) {
+            let tok = wp_peek(p, 0)
+            let (pe, arg) = wp_expression(p, 1)
+            p = pe
+            if wp_failed(p) { return (p, "") }
+            if args_count == 0 { first = arg }
+            arg_types.push(arg)
+            match fn_opt {
+                Some(sig) => {
+                    let idx = args_count as i64
+                    if idx >= sig.params.len() || !wgsl_converts(arg, sig.params.get(idx) ?? "") {
+                        p = wp_set_err(p, tok, "argument does not match the WGSL function parameter", ERR_WGSL_INVALID)
+                        return (p, "")
+                    }
+                },
+                None => {},
+            }
+            if width != 0 && vector_width(arg) == 0 && !wgsl_converts(arg, "f32") {
+                p = wp_set_err(p, tok, "WGSL float vector constructor requires float components", ERR_WGSL_INVALID)
+                return (p, "")
+            }
+            if arg == "" { types_known = false }
+            let vw = vector_width(arg)
+            components = components + (if vw > 1 { vw } else { 1 })
+            args_count = args_count + 1
+            if wp_take_match(p, ",") {
+                p.pos = p.pos + 1
+                if wp_take_match(p, ")") { break }
+            } else {
+                break
+            }
+        }
+    }
+    let (p2, _) = wp_expect(p, ")")
+    p = p2
+    if wp_failed(p) { return (p, "") }
+
+    if width != 0 && types_known && args_count != 0 && components != width && (args_count != 1 || vector_width(first) != 0) {
+        p = wp_set_err(p, callee, "wrong number of components in WGSL vector constructor", ERR_WGSL_INVALID)
+        return (p, "")
+    }
+    if is_ctor {
+        if width == 0 && callee.text != "mat4x4f" && args_count > 1 {
+            p = wp_set_err(p, callee, "WGSL scalar constructor takes at most one argument", ERR_WGSL_INVALID)
+            return (p, "")
+        }
+        return (p, callee.text)
+    }
+    match fn_opt {
+        Some(sig) => {
+            if (args_count as i64) != sig.params.len() {
+                p = wp_set_err(p, callee, "wrong number of WGSL function arguments", ERR_WGSL_INVALID)
+                return (p, "")
+            }
+            return (p, sig.result)
+        },
+        None => {},
+    }
+    let Some(bfn) = b_opt else { return (p, "") }
+    if args_count != bfn.arity {
+        p = wp_set_err(p, callee, "wrong number of WGSL builtin arguments", ERR_WGSL_INVALID)
+        return (p, "")
+    }
+    match eval_builtin_result(bfn, arg_types, callee) {
+        Ok(res) => { return (p, res) },
+        Err(e) => {
+            if !wp_failed(p) { p.err = Some(e) }
+            return (p, "")
+        },
+    }
+}
+
+fn wp_postfix(mut p: WgslParser, mut val_type: String) -> (WgslParser, String) {
+    while !wp_failed(p) {
+        if wp_take_match(p, ".") {
+            p.pos = p.pos + 1
+            let (pf, field) = wp_name(p)
+            p = pf
+            if wp_failed(p) { return (p, "") }
+            let w = vector_width(val_type)
+            if w != 0 {
+                match check_swizzle(field.text, w) {
+                    Some(sw) => { val_type = sw },
+                    None => {
+                        p = wp_set_err(p, field, "invalid WGSL swizzle", ERR_WGSL_INVALID)
+                        return (p, "")
+                    },
+                }
+            } else if val_type != "" {
+                p = wp_set_err(p, field, "WGSL value has no fields", ERR_WGSL_INVALID)
+                return (p, "")
+            }
+        } else if wp_take_match(p, "[") {
+            p.pos = p.pos + 1
+            let (pe, _) = wp_expression(p, 1)
+            p = pe
+            if wp_failed(p) { return (p, "") }
+            let (pr, _) = wp_expect(p, "]")
+            p = pr
+            if wp_failed(p) { return (p, "") }
+            if vector_width(val_type) != 0 {
+                val_type = "f32"
+            } else if val_type == "mat4x4f" {
+                val_type = "vec4f"
+            } else {
+                val_type = ""
+            }
+        } else {
+            break
+        }
+    }
+    return (p, val_type)
+}
+
+fn wp_expression(mut p: WgslParser, minimum: i32) -> (WgslParser, String) {
+    let tok = wp_peek(p, 0)
+    p.depth = p.depth + 1
+    if p.depth > 128 {
+        p.depth = p.depth - 1
+        p = wp_set_err(p, tok, "WGSL nesting limit exceeded", ERR_WGSL_INVALID)
+        return (p, "")
+    }
+    let mut val = ""
+    if wp_take_match(p, "!") || wp_take_match(p, "-") || wp_take_match(p, "~") {
+        p.pos = p.pos + 1
+        let (pe, v) = wp_expression(p, 10)
+        p = pe
+        val = v
+    } else {
+        if wp_take_match(p, "(") {
+            p.pos = p.pos + 1
+            let (pe, v) = wp_expression(p, 1)
+            p = pe
+            if !wp_failed(p) {
+                let (pr, _) = wp_expect(p, ")")
+                p = pr
+            }
+            val = v
+        } else if wp_take_match(p, "true") || wp_take_match(p, "false") {
+            p.pos = p.pos + 1
+            val = "bool"
+        } else if is_number_tok(tok.text) {
+            p.pos = p.pos + 1
+            val = classify_number_literal(tok.text)
+        } else {
+            if tok.text == "&" || tok.text == "*" || tok.text == "ptr" {
+                p.depth = p.depth - 1
+                p = wp_set_err(p, tok, "pointers are forbidden in ShaderView WGSL", ERR_WGSL_INVALID)
+                return (p, "")
+            }
+            let (pn, id) = wp_name(p)
+            p = pn
+            if !wp_failed(p) {
+                if wp_take_match(p, "(") {
+                    let (pc, cv) = wp_call(p, id)
+                    p = pc
+                    val = cv
+                } else if id.text == "kova" || id.text == "uniforms" {
+                    let (pd, _) = wp_expect(p, ".")
+                    p = pd
+                    if !wp_failed(p) {
+                        let (pm, member) = wp_name(p)
+                        p = pm
+                        if !wp_failed(p) {
+                            if id.text == "uniforms" {
+                                match p.fields.get(member.text) {
+                                    Some(finfo) => {
+                                        if finfo.is_array {
+                                            let (pb1, _) = wp_expect(p, "[")
+                                            p = pb1
+                                            if !wp_failed(p) {
+                                                let (pb2, _) = wp_expression(p, 1)
+                                                p = pb2
+                                            }
+                                            if !wp_failed(p) {
+                                                let (pb3, _) = wp_expect(p, "]")
+                                                p = pb3
+                                            }
+                                        }
+                                        val = finfo.element
+                                    },
+                                    None => {
+                                        p = wp_set_err(p, member, "unknown member of uniforms", ERR_WGSL_INVALID)
+                                    },
+                                }
+                            } else if member.text == "size" {
+                                val = "vec2f"
+                            } else if member.text == "time" || member.text == "scale" {
+                                val = "f32"
+                                if member.text == "time" { p.is_static = false }
+                            } else {
+                                p = wp_set_err(p, member, "unknown kova shader builtin", ERR_WGSL_INVALID)
+                            }
+                        }
+                    }
+                } else {
+                    match wp_local(p, id.text) {
+                        Some(vinfo) => { val = vinfo.var_type },
+                        None => {
+                            p = wp_set_err(p, id, "unknown WGSL identifier", ERR_WGSL_INVALID)
+                        },
+                    }
+                }
+            }
+        }
+        if !wp_failed(p) {
+            let (pp, pv) = wp_postfix(p, val)
+            p = pp
+            val = pv
+        }
+    }
+    while !wp_failed(p) {
+        let rank = op_precedence(wp_peek(p, 0).text)
+        if rank == 0 || rank < minimum { break }
+        p.pos = p.pos + 1
+        let (pr, right) = wp_expression(p, rank + 1)
+        p = pr
+        if wp_failed(p) { break }
+        if val == "" || right == "" {
+            val = ""
+        } else if rank <= 2 || rank == 6 || rank == 7 {
+            val = "bool"
+        } else if wgsl_converts(val, right) || vector_width(right) != 0 {
+            val = right
+        } else if !wgsl_converts(right, val) && vector_width(val) == 0 {
+            val = ""
+        }
+    }
+    p.depth = p.depth - 1
+    return (p, val)
+}
+
+fn is_assign_op(op: String) -> bool {
+    return op == "=" || op == "+=" || op == "-=" || op == "*=" ||
+           op == "/=" || op == "%=" || op == "&=" || op == "|=" || op == "^="
+}
+
+fn wp_conditional(mut p: WgslParser) -> (WgslParser, bool) {
+    let at = wp_peek(p, 0)
+    p.depth = p.depth + 1
+    if p.depth > 128 {
+        p.depth = p.depth - 1
+        p = wp_set_err(p, at, "WGSL nesting limit exceeded", ERR_WGSL_INVALID)
+        return (p, false)
+    }
+    let (pe, cond_t) = wp_expression(p, 1)
+    p = pe
+    if wp_failed(p) {
+        p.depth = p.depth - 1
+        return (p, false)
+    }
+    if !wgsl_converts(cond_t, "bool") {
+        p.depth = p.depth - 1
+        p = wp_set_err(p, at, "WGSL if condition must be bool", ERR_WGSL_INVALID)
+        return (p, false)
+    }
+    let (pb1, first) = wp_block(p)
+    p = pb1
+    if wp_failed(p) || !wp_take_match(p, "else") {
+        p.depth = p.depth - 1
+        return (p, false)
+    }
+    p.pos = p.pos + 1
+    let mut second = false
+    if wp_take_match(p, "if") {
+        p.pos = p.pos + 1
+        let (pc2, s2) = wp_conditional(p)
+        p = pc2
+        second = s2
+    } else {
+        let (pb2, s2) = wp_block(p)
+        p = pb2
+        second = s2
+    }
+    p.depth = p.depth - 1
+    return (p, first && second)
+}
+
+fn wp_counted_loop(mut p: WgslParser) -> WgslParser {
+    let (p1, _) = wp_expect(p, "(")
+    p = p1
+    if wp_failed(p) { return p }
+    let (p2, _) = wp_expect(p, "var")
+    p = p2
+    if wp_failed(p) { return p }
+    let (p3, counter) = wp_name(p)
+    p = p3
+    if wp_failed(p) { return p }
+    let mut counter_type = ""
+    if wp_take_match(p, ":") {
+        p.pos = p.pos + 1
+        let (pt, at) = wp_type(p, true)
+        p = pt
+        if wp_failed(p) { return p }
+        if at.text != "u32" && at.text != "i32" {
+            return wp_set_err(p, at, "WGSL loop counter must be i32 or u32", ERR_WGSL_INVALID)
+        }
+        counter_type = at.text
+    }
+    let (p4, _) = wp_expect(p, "=")
+    p = p4
+    if wp_failed(p) { return p }
+    let start_tok = wp_peek(p, 0)
+    let (p5, start_val) = wp_literal_integer(p)
+    p = p5
+    if wp_failed(p) { return p }
+    if start_val != 0 {
+        return wp_set_err(p, start_tok, "WGSL loop must start at zero", ERR_WGSL_INVALID)
+    }
+    let sc = open_str(start_tok.text)
+    let unsigned_counter = (sc.len > 0 && str_byte(sc, sc.len - 1) == 117) || counter_type == "u32"
+    let (p6, _) = wp_expect(p, ";")
+    p = p6
+    if wp_failed(p) { return p }
+    let (p7, _) = wp_expect(p, counter.text)
+    p = p7
+    if wp_failed(p) { return p }
+    let (p8, _) = wp_expect(p, "<")
+    p = p8
+    if wp_failed(p) { return p }
+    let limit_tok = wp_peek(p, 0)
+    let (p9, limit) = wp_literal_integer(p)
+    p = p9
+    if wp_failed(p) { return p }
+    if (!unsigned_counter && limit > 2147483647) || limit == 4294967295 {
+        return wp_set_err(p, limit_tok, "WGSL loop bound exceeds the counter's safe range", ERR_WGSL_INVALID)
+    }
+    let (p10, _) = wp_expect(p, ";")
+    p = p10
+    if wp_failed(p) { return p }
+    let (p11, _) = wp_expect(p, counter.text)
+    p = p11
+    if wp_failed(p) { return p }
+    let (p12, _) = wp_expect(p, "++")
+    p = p12
+    if wp_failed(p) { return p }
+    let (p13, _) = wp_expect(p, ")")
+    p = p13
+    if wp_failed(p) { return p }
+
+    p.scopes.push(HashMap[String, WgslVariable].new())
+    p = wp_declare(p, counter, if unsigned_counter { "u32" } else { "i32" }, false)
+    if wp_failed(p) {
+        let _ = p.scopes.pop()
+        return p
+    }
+    p.counters.push(counter.text)
+    let (pb, _) = wp_block(p)
+    p = pb
+    let _ = p.counters.pop()
+    let _ = p.scopes.pop()
+    return p
+}
+
+fn wp_statement(mut p: WgslParser) -> (WgslParser, bool) {
+    let at = wp_peek(p, 0)
+    if wp_take_match(p, "return") {
+        p.pos = p.pos + 1
+        let val_tok = wp_peek(p, 0)
+        let (pe, expr_t) = wp_expression(p, 1)
+        p = pe
+        if wp_failed(p) { return (p, false) }
+        if !wgsl_converts(expr_t, p.return_type) {
+            p = wp_set_err(p, val_tok, "WGSL return value does not match the function return type", ERR_WGSL_INVALID)
+            return (p, false)
+        }
+        let (ps, _) = wp_expect(p, ";")
+        p = ps
+        return (p, !wp_failed(p))
+    }
+    if wp_take_match(p, "if") {
+        p.pos = p.pos + 1
+        return wp_conditional(p)
+    }
+    if wp_take_match(p, "for") {
+        p.pos = p.pos + 1
+        p = wp_counted_loop(p)
+        return (p, false)
+    }
+    if at.text == "{" {
+        return wp_block(p)
+    }
+    if at.text == "loop" || at.text == "while" {
+        p = wp_set_err(p, at, "ShaderView requires statically bounded WGSL loops", ERR_WGSL_INVALID)
+        return (p, false)
+    }
+    if wp_take_match(p, "break") || wp_take_match(p, "continue") {
+        p.pos = p.pos + 1
+        if p.counters.is_empty() {
+            p = wp_set_err(p, at, "WGSL loop control outside a loop", ERR_WGSL_INVALID)
+            return (p, false)
+        }
+    } else if wp_take_match(p, "discard") {
+        p.pos = p.pos + 1
+    } else if wp_take_match(p, "let") || wp_take_match(p, "const") || wp_take_match(p, "var") {
+        p.pos = p.pos + 1
+        let (pn, id) = wp_name(p)
+        p = pn
+        if wp_failed(p) { return (p, false) }
+        let mut declared = ""
+        if wp_take_match(p, ":") {
+            p.pos = p.pos + 1
+            let (pt, tt) = wp_type(p, true)
+            p = pt
+            if wp_failed(p) { return (p, false) }
+            declared = tt.text
+        }
+        if wp_take_match(p, "=") {
+            p.pos = p.pos + 1
+            let val_tok = wp_peek(p, 0)
+            let (pe, mut inferred) = wp_expression(p, 1)
+            p = pe
+            if wp_failed(p) { return (p, false) }
+            if !wgsl_converts(inferred, declared) {
+                p = wp_set_err(p, val_tok, "WGSL initializer does not match the declared type", ERR_WGSL_INVALID)
+                return (p, false)
+            }
+            if at.text != "const" && inferred == "abstract-int" { inferred = "i32" }
+            if at.text != "const" && inferred == "abstract-float" { inferred = "f32" }
+            if declared == "" { declared = inferred }
+        } else if declared == "" || at.text != "var" {
+            let (peq, _) = wp_expect(p, "=")
+            p = peq
+            if wp_failed(p) { return (p, false) }
+        }
+        p = wp_declare(p, id, declared, at.text == "var")
+        if wp_failed(p) { return (p, false) }
+    } else if at.text != ";" {
+        let (pn, target) = wp_name(p)
+        p = pn
+        if wp_failed(p) { return (p, false) }
+        if wp_take_match(p, "(") {
+            let (pc, _) = wp_call(p, target)
+            p = pc
+            if wp_failed(p) { return (p, false) }
+        } else {
+            let mut destination = ""
+            if target.text != "_" {
+                if wp_is_counter(p, target.text) {
+                    p = wp_set_err(p, target, "WGSL loop counter is read-only inside the loop", ERR_WGSL_INVALID)
+                    return (p, false)
+                }
+                let Some(vinfo) = wp_local(p, target.text) else {
+                    p = wp_set_err(p, target, "invalid WGSL assignment target", ERR_WGSL_INVALID)
+                    return (p, false)
+                }
+                if !vinfo.writable {
+                    p = wp_set_err(p, target, "invalid WGSL assignment target", ERR_WGSL_INVALID)
+                    return (p, false)
+                }
+                let (pp, dst) = wp_postfix(p, vinfo.var_type)
+                p = pp
+                if wp_failed(p) { return (p, false) }
+                destination = dst
+            }
+            if wp_take_match(p, "++") || wp_take_match(p, "--") {
+                p.pos = p.pos + 1
+            } else {
+                let op = wp_peek(p, 0)
+                if !is_assign_op(op.text) {
+                    p = wp_set_err(p, op, "expected WGSL assignment", ERR_WGSL_INVALID)
+                    return (p, false)
+                }
+                p.pos = p.pos + 1
+                let val_tok = wp_peek(p, 0)
+                let (pe, rhs_t) = wp_expression(p, 1)
+                p = pe
+                if wp_failed(p) { return (p, false) }
+                if !wgsl_converts(rhs_t, destination) {
+                    p = wp_set_err(p, val_tok, "WGSL assignment does not match the destination type", ERR_WGSL_INVALID)
+                    return (p, false)
+                }
+            }
+        }
+    }
+    let (ps, _) = wp_expect(p, ";")
+    p = ps
+    return (p, false)
+}
+
+fn wp_block(mut p: WgslParser) -> (WgslParser, bool) {
+    let at = wp_peek(p, 0)
+    p.depth = p.depth + 1
+    if p.depth > 128 {
+        p.depth = p.depth - 1
+        p = wp_set_err(p, at, "WGSL nesting limit exceeded", ERR_WGSL_INVALID)
+        return (p, false)
+    }
+    let (p1, _) = wp_expect(p, "{")
+    p = p1
+    if wp_failed(p) {
+        p.depth = p.depth - 1
+        return (p, false)
+    }
+    p.scopes.push(HashMap[String, WgslVariable].new())
+    let mut returns = false
+    while !wp_failed(p) {
+        if wp_take_match(p, "}") {
+            p.pos = p.pos + 1
+            break
+        }
+        let (ps, stmt_ret) = wp_statement(p)
+        p = ps
+        if stmt_ret { returns = true }
+    }
+    let _ = p.scopes.pop()
+    p.depth = p.depth - 1
+    return (p, returns)
+}
+
+fn wp_function(mut p: WgslParser) -> WgslParser {
+    let (p1, fn_tok) = wp_name(p)
+    p = p1
+    if wp_failed(p) { return p }
+    let is_shade = fn_tok.text == "shade"
+    if p.functions.contains(fn_tok.text) {
+        return wp_set_err(p, fn_tok, "duplicate WGSL function", ERR_WGSL_INVALID)
+    }
+    p.scopes.push(HashMap[String, WgslVariable].new())
+    if !is_shade {
+        p = wp_declare(p, fn_tok, "", false)
+        if wp_failed(p) {
+            let _ = p.scopes.pop()
+            return p
+        }
+        let top = p.scopes.get(p.scopes.len() - 1) ?? HashMap[String, WgslVariable].new()
+        top.clear()
+    }
+    let (p2, _) = wp_expect(p, "(")
+    p = p2
+    if wp_failed(p) {
+        let _ = p.scopes.pop()
+        return p
+    }
+    let params = Vec[String].new()
+    if is_shade {
+        let (pu1, uv) = wp_expect(p, "uv")
+        p = pu1
+        if !wp_failed(p) {
+            let (pu2, _) = wp_expect(p, ":")
+            p = pu2
+        }
+        if !wp_failed(p) {
+            let (pu3, _) = wp_expect(p, "vec2f")
+            p = pu3
+        }
+        if !wp_failed(p) {
+            p = wp_declare(p, uv, "vec2f", false)
+            params.push("vec2f")
+            if wp_take_match(p, ",") { p.pos = p.pos + 1 }
+        }
+    } else if !wp_take_match(p, ")") {
+        while !wp_failed(p) {
+            let (pp1, param) = wp_name(p)
+            p = pp1
+            if wp_failed(p) { break }
+            let (pp2, _) = wp_expect(p, ":")
+            p = pp2
+            if wp_failed(p) { break }
+            let (pp3, ptype) = wp_type(p, true)
+            p = pp3
+            if wp_failed(p) { break }
+            p = wp_declare(p, param, ptype.text, false)
+            if wp_failed(p) { break }
+            params.push(ptype.text)
+            if wp_take_match(p, ",") {
+                p.pos = p.pos + 1
+                if wp_take_match(p, ")") { break }
+            } else {
+                break
+            }
+        }
+    }
+    if wp_failed(p) {
+        let _ = p.scopes.pop()
+        return p
+    }
+    let (p3, _) = wp_expect(p, ")")
+    p = p3
+    if !wp_failed(p) {
+        let (p4, _) = wp_expect(p, "->")
+        p = p4
+    }
+    if wp_failed(p) {
+        let _ = p.scopes.pop()
+        return p
+    }
+    if is_shade {
+        let (pr, rt) = wp_expect(p, "vec4f")
+        p = pr
+        p.return_type = rt.text
+    } else {
+        let (pr, rt) = wp_type(p, true)
+        p = pr
+        p.return_type = rt.text
+    }
+    if wp_failed(p) {
+        let _ = p.scopes.pop()
+        return p
+    }
+    let (pb, returns) = wp_block(p)
+    p = pb
+    let _ = p.scopes.pop()
+    if wp_failed(p) { return p }
+    if !returns {
+        return wp_set_err(p, fn_tok, "WGSL function must return a value on every path", ERR_WGSL_INVALID)
+    }
+    let _ = p.functions.insert(fn_tok.text, WgslFunctionSig { result: p.return_type, params: params })
+    return p
+}
+
+pub fn validate_wgsl(source: String) -> WgslValidation {
+    let cur = open_str(source)
+    if cur.len > MAX_SHADER_SOURCE_BYTES {
+        return WgslValidation {
+            is_static: true,
+            uniform_size: 0,
+            uniforms: Vec[ShaderUniform].new(),
+            error: Some(WgslError {
+                code: ERR_WGSL_TOO_LARGE,
+                message: "WGSL source exceeds 64 KiB",
+                offset: MAX_SHADER_SOURCE_BYTES,
+                length: 1,
+            }),
+        }
+    }
+    let tokens = match lex_wgsl(source) {
+        Ok(ts) => ts,
+        Err(e) => {
+            return WgslValidation {
+                is_static: true,
+                uniform_size: 0,
+                uniforms: Vec[ShaderUniform].new(),
+                error: Some(e),
+            }
+        },
+    }
+    let mut p = WgslParser {
+        tokens: tokens,
+        pos: 0,
+        depth: 0,
+        return_type: "",
+        fields: HashMap[String, UniformTypeInfo].new(),
+        functions: HashMap[String, WgslFunctionSig].new(),
+        scopes: Vec[HashMap[String, WgslVariable]].new(),
+        counters: Vec[String].new(),
+        is_static: true,
+        uniform_size: 0,
+        uniforms: Vec[ShaderUniform].new(),
+        err: None,
+    }
+
+    let n = p.tokens.len()
+    let mut uniform_start = n
+    let mut uniform_end: i64 = 0
+    let mut braces: i64 = 0
+    let mut i: i64 = 0
+    while i < n && !wp_failed(p) {
+        let tok = p.tokens.get(i) ?? WgslToken { text: "", offset: 0 }
+        if tok.text == "{" {
+            braces = braces + 1
+        } else if tok.text == "}" {
+            braces = braces - 1
+        } else if braces == 0 && tok.text == "struct" {
+            if uniform_end != 0 {
+                p = wp_set_err(p, tok, "duplicate struct Uniforms", ERR_WGSL_INVALID)
+                break
+            }
+            uniform_start = i
+            p.pos = i + 1
+            p = wp_uniforms(p)
+            if wp_failed(p) { break }
+            uniform_end = p.pos
+            i = p.pos - 1
+        }
+        i = i + 1
+    }
+
+    if !wp_failed(p) {
+        p.pos = 0
+        while !wp_failed(p) && wp_peek(p, 0).text != "" {
+            if p.pos == uniform_start {
+                p.pos = uniform_end
+            } else if wp_take_match(p, "fn") {
+                p.pos = p.pos + 1
+                p = wp_function(p)
+            } else {
+                p = wp_set_err(p, wp_peek(p, 0), "expected a WGSL function or struct Uniforms", ERR_WGSL_INVALID)
+            }
+        }
+    }
+
+    if !wp_failed(p) && !p.functions.contains("shade") {
+        p = wp_set_err(p, wp_peek(p, 0), "expected fn shade(uv: vec2f) -> vec4f", ERR_WGSL_INVALID)
+    }
+
+    if wp_failed(p) {
+        return WgslValidation {
+            is_static: true,
+            uniform_size: 0,
+            uniforms: Vec[ShaderUniform].new(),
+            error: p.err,
+        }
+    }
+    return WgslValidation {
+        is_static: p.is_static,
+        uniform_size: p.uniform_size,
+        uniforms: p.uniforms,
+        error: None,
+    }
+}
+
+fn write_u32_le_into(bytes: Vec[u8], pos: i64, v: u32) -> bool {
+    let b0 = (v & 255) as u8
+    let b1 = ((v >> 8) & 255) as u8
+    let b2 = ((v >> 16) & 255) as u8
+    let b3 = ((v >> 24) & 255) as u8
+    let changed = (bytes.get(pos) ?? 0) != b0 ||
+                  (bytes.get(pos + 1) ?? 0) != b1 ||
+                  (bytes.get(pos + 2) ?? 0) != b2 ||
+                  (bytes.get(pos + 3) ?? 0) != b3
+    if changed {
+        let _ = bytes.set(pos, b0)
+        let _ = bytes.set(pos + 1, b1)
+        let _ = bytes.set(pos + 2, b2)
+        let _ = bytes.set(pos + 3, b3)
+    }
+    return changed
+}
+
+pub fn write_shader_uniform(
+    layout: Vec[ShaderUniform],
+    bytes: Vec[u8],
+    name: String,
+    index: u32,
+    value: ShaderUniformValue,
+) -> Result[bool, String] {
+    let mut found_opt: Option[ShaderUniform] = None
+    let mut i: i64 = 0
+    while i < layout.len() {
+        let u = layout.get(i) ?? ShaderUniform { name: "", shader_type: 0, offset: 0, count: 0, stride: 0, is_array: false }
+        if u.name == name {
+            found_opt = Some(u)
+            break
+        }
+        i = i + 1
+    }
+    let Some(field) = found_opt else {
+        return Err("unknown shader uniform, mismatched type, or out-of-range index")
+    }
+    if field.shader_type != value.kind || index >= field.count {
+        return Err("unknown shader uniform, mismatched type, or out-of-range index")
+    }
+    let offset = (field.offset as i64) + (index as i64) * (field.stride as i64)
+    let elem_size = shader_type_size(field.shader_type) as i64
+    if offset < 0 || offset > bytes.len() || elem_size > bytes.len() - offset {
+        return Err("shader uniform exceeds the buffer")
+    }
+    if value.kind == SHADER_TYPE_U32 {
+        return Ok(write_u32_le_into(bytes, offset, value.u32_val))
+    }
+    if value.kind == SHADER_TYPE_I32 {
+        let bits = builtin.bitcast[u32](value.i32_val)
+        return Ok(write_u32_le_into(bytes, offset, bits))
+    }
+    let expected_floats: i64 = match value.kind {
+        0 => 1,
+        3 => 2,
+        4 => 3,
+        5 => 4,
+        6 => 16,
+        _ => 0,
+    }
+    if value.floats.len() != expected_floats {
+        return Err("unknown shader uniform, mismatched type, or out-of-range index")
+    }
+    let mut changed = false
+    let mut k: i64 = 0
+    while k < expected_floats {
+        let fv = value.floats.get(k) ?? 0.0
+        let bits = f32_to_bits(fv)
+        if write_u32_le_into(bytes, offset + k * 4, bits) {
+            changed = true
+        }
+        k = k + 1
+    }
+    return Ok(changed)
+}
+
+fn wgsl_hex_char(n: u8) -> u8 {
+    return if n < 10 { 48 + n } else { 87 + n }
+}
+
+pub fn encode_shader_uniforms(bytes: Vec[u8]) -> String {
+    let buf = sb_new()
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        let b = bytes.get(i) ?? 0
+        sb_byte(buf, wgsl_hex_char(b >> 4))
+        sb_byte(buf, wgsl_hex_char(b & 15))
+        i = i + 1
+    }
+    return sb_finish(buf)
+}
+
+pub fn decode_shader_uniforms(text: String) -> Result[Vec[u8], String] {
+    let c = open_str(text)
+    if c.len % 2 != 0 || c.len > (MAX_SHADER_UNIFORM_BYTES as i64) * 2 {
+        return Err("invalid encoded shader uniform size")
+    }
+    let out = Vec[u8].with_capacity(c.len / 2)
+    let mut i: i64 = 0
+    while i < c.len / 2 {
+        let hi = hex_nibble(str_byte(c, i * 2))
+        let lo = hex_nibble(str_byte(c, i * 2 + 1))
+        if hi < 0 || lo < 0 {
+            return Err("invalid encoded shader uniform byte")
+        }
+        out.push(((hi << 4) | lo) as u8)
+        i = i + 1
+    }
+    return Ok(out)
+}
+
+fn locate_line_col(cur: StrCursor, target_byte: i64) -> (u32, u32) {
+    let limit = if target_byte < cur.len { target_byte } else { cur.len }
+    let mut line: u32 = 1
+    let mut col: u32 = 1
+    let mut i: i64 = 0
+    while i < limit {
+        if str_byte(cur, i) == 10 {
+            line = line + 1
+            col = 1
+        } else {
+            col = col + 1
+        }
+        i = i + 1
+    }
+    return (line, col)
+}
+
+pub fn map_wgsl_span(
+    error: WgslError,
+    file: String,
+    kova_source: String,
+    source_offsets: Vec[i64],
+) -> SourceSpan {
+    if source_offsets.is_empty() {
+        return SourceSpan { file: file, line: 0, col: 0, end_line: 0, end_col: 0 }
+    }
+    let last = source_offsets.len() - 1
+    let start = if error.offset < 0 { 0 } else if error.offset < last { error.offset } else { last }
+    let max_len = last - start
+    let span_len = if error.length < 0 { 0 } else if error.length < max_len { error.length } else { max_len }
+    let finish = start + span_len
+    let cur = open_str(kova_source)
+    let (line, col) = locate_line_col(cur, source_offsets.get(start) ?? 0)
+    let (end_line, end_col) = locate_line_col(cur, source_offsets.get(finish) ?? 0)
+    return SourceSpan {
+        file: file,
+        line: line,
+        col: col,
+        end_line: end_line,
+        end_col: end_col,
+    }
+}

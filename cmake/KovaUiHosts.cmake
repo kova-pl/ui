@@ -1,22 +1,19 @@
-# Native platform host targets for kova-pl/ui (thin platform shells over kova_ui + kova_ui_host_core)
+# Native platform host targets for kova-pl/ui (thin platform shells over kova_ui Pure-Kova scene_core)
 
-add_library(kova_ui_host_core STATIC "${PROJECT_SOURCE_DIR}/src/ui_host/host_scene_core.cpp")
+add_library(kova_ui_host_core INTERFACE)
+target_link_libraries(kova_ui_host_core INTERFACE kova_ui)
 add_library(kova::ui_host_core ALIAS kova_ui_host_core)
-target_link_libraries(kova_ui_host_core PUBLIC kova_ui)
 
 add_library(kova_ui_host_android STATIC
-    "${PROJECT_SOURCE_DIR}/src/ui_host/android/android_host.cpp"
-    "${PROJECT_SOURCE_DIR}/src/ui_host/android/android_agent.cpp")
+    "${PROJECT_SOURCE_DIR}/src/ui_host/android/android_host.cpp")
 add_library(kova::ui_host_android ALIAS kova_ui_host_android)
 target_link_libraries(kova_ui_host_android PUBLIC kova_ui kova_ui_host_core)
 
 add_library(kova_ui_host_gtk4 STATIC
     "${PROJECT_SOURCE_DIR}/src/ui_host/gtk4/gtk4_host.cpp"
-    "${PROJECT_SOURCE_DIR}/src/ui_host/gtk4/gtk4_agent_bridge.cpp"
-    "${PROJECT_SOURCE_DIR}/src/ui_host/gtk4/gtk4_portal.cpp"
-    "${PROJECT_SOURCE_DIR}/src/ui_host/gtk4/gtk4_dev_host.cpp")
+    "${PROJECT_SOURCE_DIR}/src/ui_host/gtk4/gtk4_portal.cpp")
 add_library(kova::ui_host_gtk4 ALIAS kova_ui_host_gtk4)
-target_link_libraries(kova_ui_host_gtk4 PUBLIC kova_ui kova_ui_host_core kova_dev)
+target_link_libraries(kova_ui_host_gtk4 PUBLIC kova_ui kova_ui_host_core)
 if(KOVA_UI_ENABLE_GTK4)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(KOVA_GTK4 REQUIRED IMPORTED_TARGET gtk4 pangocairo>=1.50 gio-2.0)
@@ -44,11 +41,10 @@ if(APPLE)
     target_link_libraries(kova_ui PRIVATE "-framework Foundation" "-framework CoreText")
 
     add_library(kova_ui_host_macos STATIC
-        "${PROJECT_SOURCE_DIR}/src/ui_host/macos/macos_host.mm"
-        "${PROJECT_SOURCE_DIR}/src/ui_host/macos/macos_dev_host.mm")
+        "${PROJECT_SOURCE_DIR}/src/ui_host/macos/macos_host.mm")
     add_library(kova::ui_host_macos ALIAS kova_ui_host_macos)
     target_compile_options(kova_ui_host_macos PRIVATE -fobjc-arc)
-    target_link_libraries(kova_ui_host_macos PUBLIC kova_ui kova_dev
+    target_link_libraries(kova_ui_host_macos PUBLIC kova_ui
         PRIVATE kova_apple_common "-framework Cocoa" "-framework QuartzCore" "-framework CoreText" "-framework CoreGraphics" "-framework IOSurface")
     kova_add_apple_public_api_gate(kova_ui_host_macos macosx)
 endif()
