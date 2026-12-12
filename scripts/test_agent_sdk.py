@@ -8,12 +8,22 @@ import subprocess
 import struct
 import zlib
 import sys
+import time
 import tempfile
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 EXE = Path(sys.argv[1] if len(sys.argv) > 1 else "kova-out/bin/kova-ui").resolve()
+
+
+def timings(workload, samples):
+    # Nearest rank on 20 warm observations. No extrapolation to desktop workloads.
+    ordered = sorted(samples)
+    assert len(ordered) == 20
+    print(json.dumps(dict(workload=workload, samples=len(ordered),
+                          p50_ms=round(ordered[9] / 1e6, 3), p95_ms=round(ordered[18] / 1e6, 3))),
+          flush=True)
 
 
 def component(label):
@@ -76,6 +86,15 @@ async def exercise(path):
             events = await call("observe")
             assert len(events) == 1 and events[0]["value"] == "new title"
             assert await call("observe", after=events[0]["id"]) == []
+            elapsed = []
+            for n in range(20):
+                start = time.perf_counter_ns()
+                result = await call("ui.act", request=json.dumps(
+                    {"steps": [{"ref": "c1", "action": "set_value", "args": [str(n)]}]}))
+                snapshot = await call("ui.snapshot")
+                elapsed.append(time.perf_counter_ns() - start)
+                assert result["ok"] and snapshot[0]["value"] == str(n)
+            timings("two controls, MCP act through snapshot", elapsed)
             path.write_text(component("Apply"))
 
 
@@ -151,6 +170,17 @@ fn main() -> i64 { return 0 }
             assert artifacts() != old
             receipt = json.loads(result.content[0].text)
             assert receipt["artifact_sha256"] == artifacts() and receipt["mount_us"] > 0, receipt
+            elapsed = []
+            for n in range(20):
+                start = time.perf_counter_ns()
+                source.write_text(initial.replace("Welcome", "Edited " + str(n)))
+                result = await client.call_tool("dev.refresh", {})
+                elapsed.append(time.perf_counter_ns() - start)
+                assert not result.isError, result
+                current = json.loads(result.content[0].text)["artifact_sha256"]
+                assert current == artifacts() and current != receipt["artifact_sha256"]
+                receipt["artifact_sha256"] = current
+            timings("one Text, source edit through MCP refresh", elapsed)
     cold = root / "cold"
     subprocess.run([EXE, "build", source, "--target=web", "-o", cold], check=True, timeout=60)
     assert {p.name: p.read_bytes() for p in cold.glob("*.kview")} == {
