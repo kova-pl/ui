@@ -8,15 +8,18 @@
 #include <string>
 #include <string_view>
 #include <vector>
-namespace kova::ui { enum class FontVariantNumeric : uint8_t { Normal, TabularNums };
-enum class TextBackend : uint8_t { Deterministic, Native };
-enum class PreparedTextFormat : uint8_t { Deterministic, CoreText, DirectWrite, Pango }; struct ShapedText { float w = 0, h = 0;
-size_t lines = 0; bool operator==(const ShapedText&) const = default; };
-using TextMeasure = ShapedText (*)(std::string_view text, uint32_t font_token, float font_size, float width); struct ShapedGlyph {
-uint32_t scalar; size_t byte_offset; uint8_t byte_length; float x, y, advance; bool operator==(const ShapedGlyph&) const = default; };
-struct PreparedText { ShapedText bounds; float first_baseline = 0; PreparedTextFormat format = PreparedTextFormat::Deterministic;
-std::shared_ptr<const void> platform_runs; std::vector<ShapedGlyph> glyphs; };
-using PreparedTextHandle = std::shared_ptr<const PreparedText>; [[nodiscard]] PreparedTextHandle prepare_native_text(
+namespace kova::ui {
+#ifndef KOVA_UI_PREPARED_TEXT_POD_DEFINED
+#define KOVA_UI_PREPARED_TEXT_POD_DEFINED 1
+enum class FontVariantNumeric : uint8_t { Normal, TabularNums }; enum class TextBackend : uint8_t { Deterministic, Native };
+enum class PreparedTextFormat : uint8_t { Deterministic, CoreText, DirectWrite, Pango };
+struct ShapedText { float w = 0, h = 0; size_t lines = 0; bool operator==(const ShapedText&) const = default; };
+using TextMeasure = ShapedText (*)(std::string_view text, uint32_t font_token, float font_size, float width);
+struct ShapedGlyph { uint32_t scalar; size_t byte_offset; uint8_t byte_length; float x, y, advance; bool operator==(const ShapedGlyph&) const = default; };
+struct PreparedText { ShapedText bounds; float first_baseline = 0; PreparedTextFormat format = PreparedTextFormat::Deterministic; std::shared_ptr<const void> platform_runs; std::vector<ShapedGlyph> glyphs; };
+using PreparedTextHandle = std::shared_ptr<const PreparedText>;
+#endif
+[[nodiscard]] PreparedTextHandle prepare_native_text(
 std::string_view text, uint32_t font_token, float font_size, float width, FontVariantNumeric numeric = FontVariantNumeric::Normal);
 struct TextByteRange { uint32_t start, end; bool operator==(const TextByteRange&) const = default; }; struct TextSpan {
 TextByteRange byte_range; uint32_t font_token = 0; float font_size = 14; uint32_t weight = 400;

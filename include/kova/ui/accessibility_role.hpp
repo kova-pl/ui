@@ -1,4 +1,6 @@
 #pragma once
+#ifndef KOVA_UI_ROLE_DEFINED
+#define KOVA_UI_ROLE_DEFINED 1
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -20,3 +22,4 @@ std::string role_description; }; inline void validate_accessibility(Role role, s
 if (!valid_role(role)) throw std::invalid_argument("invalid accessibility role");
 if (heading_level && (role != Role::Heading || *heading_level < 1 || *heading_level > 6)) {
 throw std::invalid_argument("heading level requires role Heading and a level from 1 to 6"); } } }
+#endif

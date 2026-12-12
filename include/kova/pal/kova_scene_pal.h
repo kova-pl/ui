@@ -1,5 +1,5 @@
 #pragma once
-#include "kova/ui/mount_batch.hpp"
+#include "kova/pal/kova_mount_wire.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -68,6 +68,11 @@ void kova_ui_hatch_release(int64_t lease);
 #ifdef __cplusplus
 }
 #include <algorithm>
+#include <bit>
+#include <cstring>
+#include <memory_resource>
+#include <span>
+#include <stdexcept>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -89,6 +94,60 @@ inline constexpr uint32_t kMaxViewDepth = 256;
 enum class DirtyTier : uint8_t { DIRTY_COMPOSITE = 0, DIRTY_PAINT = 1, DIRTY_LAYOUT = 2, DIRTY_TREE = 3 };
 enum class PrimitiveKind : uint8_t { View = 0, Text = 1, Image = 2, Scroll = 3, VirtualList = 4, Input = 5, Canvas = 6, Overlay = 7 };
 enum class PropertyId : uint16_t { Opacity = 0, ScrollX = 1, ScrollY = 2, Text = 9 }; } namespace kova::ui {
+using NodeId = uint32_t; inline constexpr NodeId kNoNode = 0; using Rect = KovaUiRect; using Composite = KovaMountComposite; using TextSpanRun = KovaMountTextSpanRun;
+#ifndef KOVA_UI_ROLE_DEFINED
+#define KOVA_UI_ROLE_DEFINED 1
+enum class Role : uint8_t { None, Group, Heading, Text, Button, Link, Image, List, ListItem, Option, TextBox, Dialog, Status, Menu, MenuItem, TabList, Tab, TabPanel, Tree, TreeItem, Table, Row, Cell, ColumnHeader, Separator, Paragraph };
+[[nodiscard]] inline constexpr bool valid_role(Role r) noexcept { return r <= Role::Paragraph; }
+[[nodiscard]] inline constexpr std::string_view role_name(Role r) noexcept { constexpr std::string_view n[] = {"None","Group","Heading","Text","Button","Link","Image","List","ListItem","Option","TextBox","Dialog","Status","Menu","MenuItem","TabList","Tab","TabPanel","Tree","TreeItem","Table","Row","Cell","ColumnHeader","Separator","Paragraph"}; return n[valid_role(r) ? uint8_t(r) : 0]; }
+[[nodiscard]] inline constexpr std::string_view aria_role(Role r) noexcept { constexpr std::string_view n[] = {"","group","heading","","button","link","img","list","listitem","option","textbox","dialog","status","menu","menuitem","tablist","tab","tabpanel","tree","treeitem","table","row","cell","columnheader","separator","paragraph"}; return n[valid_role(r) ? uint8_t(r) : 0]; }
+struct AccessibilityMetadata { std::optional<uint8_t> heading_level; std::string role_description; };
+inline void validate_accessibility(Role r, std::optional<uint8_t> lvl) { if (!valid_role(r)) throw std::invalid_argument("invalid accessibility role"); if (lvl && (r != Role::Heading || *lvl < 1 || *lvl > 6)) throw std::invalid_argument("heading level requires role Heading and a level from 1 to 6"); }
+#endif
+#ifndef KOVA_UI_RGBA8_DEFINED
+#define KOVA_UI_RGBA8_DEFINED 1
+struct Rgba8 { uint8_t r, g, b, a; };
+constexpr Rgba8 rgba8_from_rrggbbaa(uint32_t b) noexcept { return {uint8_t((b>>24)&0xff), uint8_t((b>>16)&0xff), uint8_t((b>>8)&0xff), uint8_t(b&0xff)}; }
+#endif
+#ifndef KOVA_UI_PREPARED_TEXT_POD_DEFINED
+#define KOVA_UI_PREPARED_TEXT_POD_DEFINED 1
+enum class FontVariantNumeric : uint8_t { Normal, TabularNums }; enum class TextBackend : uint8_t { Deterministic, Native };
+enum class PreparedTextFormat : uint8_t { Deterministic, CoreText, DirectWrite, Pango };
+struct ShapedText { float w = 0, h = 0; size_t lines = 0; bool operator==(const ShapedText&) const = default; };
+using TextMeasure = ShapedText (*)(std::string_view text, uint32_t font_token, float font_size, float width);
+struct ShapedGlyph { uint32_t scalar; size_t byte_offset; uint8_t byte_length; float x, y, advance; bool operator==(const ShapedGlyph&) const = default; };
+struct PreparedText { ShapedText bounds; float first_baseline = 0; PreparedTextFormat format = PreparedTextFormat::Deterministic; std::shared_ptr<const void> platform_runs; std::vector<ShapedGlyph> glyphs; };
+using PreparedTextHandle = std::shared_ptr<const PreparedText>;
+#endif
+class VirtualAccessibilityScene;
+enum class MountOpcode : uint8_t { CreateNode = KOVA_MOUNT_CREATE_NODE, RemoveNode = KOVA_MOUNT_REMOVE_NODE, MoveNode = KOVA_MOUNT_MOVE_NODE, SetComposite = KOVA_MOUNT_SET_COMPOSITE, SetPaint = KOVA_MOUNT_SET_PAINT, SetBounds = KOVA_MOUNT_SET_BOUNDS, SetText = KOVA_MOUNT_SET_TEXT, SetRepaintLayer = KOVA_MOUNT_SET_REPAINT_LAYER, SetName = KOVA_MOUNT_SET_NAME, SetTextSpans = KOVA_MOUNT_SET_TEXT_SPANS };
+class MountBatch { public: MountBatch() = default;
+explicit MountBatch(std::span<const std::byte> b, std::span<const PreparedTextHandle> p = {}, std::shared_ptr<VirtualAccessibilityScene> a = {}) : bytes_(b), prepared_(p), accessibility_(std::move(a)) {
+const auto h = header(); if (h.magic != KOVA_MOUNT_MAGIC || h.version != KOVA_MOUNT_VERSION || h.reserved != 0 || h.byte_size != bytes_.size() || h.op_count > (bytes_.size() - sizeof(h)) / sizeof(KovaMountOp)) throw std::invalid_argument("invalid MountBatch header"); op_count_ = h.op_count; }
+[[nodiscard]] KovaMountBatchHeader header() const { KovaMountBatchHeader v{}; if (bytes_.size() >= sizeof(v)) std::memcpy(&v, bytes_.data(), sizeof(v)); return v; }
+[[nodiscard]] std::span<const std::byte> bytes() const noexcept { return bytes_; } [[nodiscard]] uint32_t size() const noexcept { return op_count_; }
+[[nodiscard]] std::span<const PreparedTextHandle> prepared_texts() const noexcept { return prepared_; }
+[[nodiscard]] const std::shared_ptr<VirtualAccessibilityScene>& virtual_accessibility() const noexcept { return accessibility_; }
+[[nodiscard]] PreparedTextHandle prepared_text(const KovaMountText& t) const noexcept { return t.prepared_index > 0 && t.prepared_index <= prepared_.size() ? prepared_[t.prepared_index - 1] : PreparedTextHandle{}; }
+[[nodiscard]] KovaMountOp op(uint32_t i) const { if (i >= size()) throw std::out_of_range("MountBatch op"); KovaMountOp v{}; std::memcpy(&v, bytes_.data() + sizeof(KovaMountBatchHeader) + size_t{i} * sizeof(v), sizeof(v)); return v; }
+[[nodiscard]] std::string_view string(KovaMountString s) const { const size_t tbl = sizeof(KovaMountBatchHeader) + size_t{size()} * sizeof(KovaMountOp); if (bytes_.size() < tbl || s.end_offset > bytes_.size() - tbl || s.length > s.end_offset) throw std::out_of_range("MountBatch string"); return {reinterpret_cast<const char*>(bytes_.data() + bytes_.size() - s.end_offset), s.length}; }
+[[nodiscard]] std::vector<KovaMountTextSpanRun> text_spans(KovaMountTextSpans s) const { if (!s.count) return {}; const size_t tbl = sizeof(KovaMountBatchHeader) + size_t{size()} * sizeof(KovaMountOp); if (bytes_.size() < tbl || s.end_offset > bytes_.size() - tbl || s.count > s.end_offset / sizeof(KovaMountTextSpanRun)) throw std::out_of_range("MountBatch spans"); std::vector<KovaMountTextSpanRun> o(s.count); std::memcpy(o.data(), bytes_.data() + bytes_.size() - s.end_offset, size_t{s.count} * sizeof(KovaMountTextSpanRun)); return o; }
+private: std::span<const std::byte> bytes_; std::span<const PreparedTextHandle> prepared_; std::shared_ptr<VirtualAccessibilityScene> accessibility_; uint32_t op_count_ = 0; };
+[[nodiscard]] inline AccessibilityMetadata mount_accessibility(const MountBatch& b, const KovaMountCreate& c) { const auto l = c.heading_level ? std::optional<uint8_t>{c.heading_level} : std::nullopt; validate_accessibility(static_cast<Role>(c.role), l); return {l, std::string(b.string(c.role_description))}; }
+class OwnedMountBatch { public: explicit OwnedMountBatch(const MountBatch& b) : bytes_(b.bytes().begin(), b.bytes().end()), prepared_(b.prepared_texts().begin(), b.prepared_texts().end()), accessibility_(b.virtual_accessibility()) {}
+[[nodiscard]] MountBatch view() const { return bytes_.empty() ? MountBatch{} : MountBatch{bytes_, prepared_, accessibility_}; }
+private: std::vector<std::byte> bytes_; std::vector<PreparedTextHandle> prepared_; std::shared_ptr<VirtualAccessibilityScene> accessibility_; };
+class FrameArena { public: explicit FrameArena(size_t cap = 4096, std::pmr::memory_resource* mem = std::pmr::get_default_resource()) : storage_(mem), prepared_(mem) { reserve(cap < front_ ? front_ : cap); reset(); }
+void reserve(size_t cap) { if (cap <= storage_.size()) return; if (cap > UINT32_MAX) throw std::length_error("FrameArena cap"); if (front_ != sizeof(KovaMountBatchHeader) || back_ != storage_.size()) throw std::logic_error("active FrameArena"); storage_.resize(cap); back_ = storage_.size(); }
+[[nodiscard]] size_t capacity() const noexcept { return storage_.size(); } void reset() noexcept { if (!sealed_size_) prepared_.clear(); front_ = sizeof(KovaMountBatchHeader); back_ = storage_.size(); }
+[[nodiscard]] KovaMountString copy_string(std::string_view t) { if (t.empty()) return {}; req(t.size()); bw(); back_ -= t.size(); std::memcpy(storage_.data() + back_, t.data(), t.size()); return {uint32_t(storage_.size() - back_), uint32_t(t.size())}; }
+[[nodiscard]] KovaMountTextSpans copy_text_spans(std::span<const KovaMountTextSpanRun> sp) { if (sp.empty()) return {}; const size_t nb = sp.size() * sizeof(KovaMountTextSpanRun); req(nb); bw(); back_ -= nb; std::memcpy(storage_.data() + back_, sp.data(), nb); return {uint32_t(storage_.size() - back_), uint32_t(sp.size())}; }
+[[nodiscard]] uint32_t add_prepared_text(const PreparedTextHandle& p) { if (!p) return 0; bw(); prepared_.push_back(p); return uint32_t(prepared_.size()); }
+void push(const KovaMountOp& op) { req(sizeof(op)); bw(); std::memcpy(storage_.data() + front_, &op, sizeof(op)); front_ += sizeof(op); }
+[[nodiscard]] MountBatch seal() { bw(); const size_t st = storage_.size() - back_; std::memmove(storage_.data() + front_, storage_.data() + back_, st); const KovaMountBatchHeader h{KOVA_MOUNT_MAGIC, KOVA_MOUNT_VERSION, 0, uint32_t(front_ + st), uint32_t((front_ - sizeof(KovaMountBatchHeader)) / sizeof(KovaMountOp))}; std::memcpy(storage_.data(), &h, sizeof(h)); sealed_size_ = h.byte_size; reset(); return last_batch(); }
+[[nodiscard]] MountBatch last_batch() const { return (sealed_size_ == 0 || front_ != sizeof(KovaMountBatchHeader) || back_ != storage_.size()) ? MountBatch{} : MountBatch{{storage_.data(), sealed_size_}, prepared_}; }
+private: void bw() { if (sealed_size_) { prepared_.clear(); sealed_size_ = 0; } } void req(size_t n) const { if (n > back_ - front_) throw std::length_error("FrameArena exhausted"); }
+std::pmr::vector<std::byte> storage_; std::pmr::vector<PreparedTextHandle> prepared_; size_t front_ = sizeof(KovaMountBatchHeader), back_ = 0; uint32_t sealed_size_ = 0; };
 using view_backend::BOUNDARY_RELAYOUT_RIGID; using view_backend::BOUNDARY_REPAINT_LAYER;
 using view_backend::DirtyTier; using view_backend::PrimitiveKind; using view_backend::PropertyId; using Paint = KovaMountPaint;
 enum class ScrollAxis : uint8_t { X = 0, Y = 1 };
