@@ -18,9 +18,10 @@ EXE = Path(sys.argv[1] if len(sys.argv) > 1 else "kova-out/bin/kova-ui").resolve
 
 def component(label):
     return json.dumps({
-        "schema": "kova.view_hir.v1", "view_id": 1,
+        "schema": "kova.view_hir.v1", "view_id": 18446744073709551615,
         "templates": [{"template_id": 1, "nodes": [
-            {"slot": 1, "kind": "text", "label": label},
+            {"structural_slot_id": 1, "kind": "text", "label": label,
+             "source_span": {"file": "save.kova", "line": 7, "col": 4}},
             {"slot": 2, "kind": "text", "label": "Cancel"}]}],
         "agent_descriptors": [
             {"template_id": 1, "structural_slot_id": slot, "component_kind": "button", "label": name}
@@ -57,6 +58,8 @@ async def exercise(path):
             assert len(diff["changed"]) == 1 and not diff["removed"], diff
             assert diff["changed"][0]["node"]["label"] == "Apply"
             assert (await call("dev.diagnose"))["digest"] == diff["digest"]
+            hit = await client.call_tool("dev.diagnose", {"entity_id": diff["changed"][0]["id"]})
+            assert json.loads(hit.content[0].text)["span"]["line"] == 7
             assert not (await call("dev.refresh"))["changed"]
 
 
@@ -128,6 +131,8 @@ fn main() -> i64 { return 0 }
             result = await client.call_tool("dev.refresh", {})
             assert not result.isError, result
             assert artifacts() != old
+            receipt = json.loads(result.content[0].text)
+            assert receipt["artifact_sha256"] == artifacts() and receipt["mount_us"] > 0, receipt
     print("Source compilation, rollback and changed KVW1 passed")
 
 

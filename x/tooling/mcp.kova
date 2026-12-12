@@ -3,11 +3,12 @@
 package x.tooling.mcp
 
 import std.collections.{Vec}
+import x.view_backend.kview_wire.{read_kview_module_view}
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64, fmt_u64}
-import x.view_backend.view_hir.{parse_json_doc}
-import x.pal.sys.{fs_read_text, sb_byte, sb_finish, sb_new, sb_str}
-import x.tooling.fmt.{json_quote_str, write_stdout, write_stderr}
+import x.view_backend.view_hir.{parse_json_doc, i64_to_u64, sha256_hex_vec}
+import x.pal.sys.{kova_pal_monotonic_ns, fs_read_text, sb_byte, sb_finish, sb_new, sb_str}
+import x.tooling.fmt.{read_raw_file_bytes, json_quote_str, write_stdout, write_stderr}
 import x.tooling.lowerer.{build_web_bundle}
 import x.tooling.sim.{
     SimAgentSession, agent_snapshot_json, agent_query_json, agent_act_json,
@@ -30,10 +31,14 @@ struct Live {
     session: SimAgentSession,
     digest: String,
     revision: i64,
+    artifact: String,
+    root: String,
+    elapsed_us: i64,
 }
 
 @io
 fn mount(opts: Options, rev: i64) -> Result[Live, String] {
+    let started = unsafe { kova_pal_monotonic_ns() }
     let mut raw = ""
     if opts.source {
         let result = build_web_bundle(opts.path, opts.output, opts.compiler, opts.repo)
@@ -45,13 +50,31 @@ fn mount(opts: Options, rev: i64) -> Result[Live, String] {
     }
     let loaded = try parse_loaded_views(raw)
     let rec = loaded.records.index_get(loaded.root_idx)
+    let mut artifact = ""
+    if opts.source {
+        let path = opts.output + "/" + fmt_u64(i64_to_u64(rec.unit.view_id)) + ".kview"
+        let Some(file) = read_raw_file_bytes(path) else { return Err("missing root KVW1") }
+        let wire = Vec[u8].with_capacity(file.len())
+        let mut j: i64 = 0
+        while j < file.len() {
+            wire.push(file.at(j) ?? 0)
+            j += 1
+        }
+        file.destroy()
+        let module = try read_kview_module_view(wire)
+        if (module.header.total_byte_len as i64) != wire.len() { return Err("incomplete root KVW1") }
+        artifact = sha256_hex_vec(wire)
+    }
     let mut descs = rec.unit.agent_descriptors
     if opts.sidecar != "" {
         let Some(sidecar) = fs_read_text(opts.sidecar) else { return Err("cannot read sidecar") }
         descs = try parse_sidecar_for_agent(rec.raw_bytes, sidecar)
     }
+    let session = create_agent_session(rec.unit, descs)
+    let finished = unsafe { kova_pal_monotonic_ns() }
+    let elapsed = finished - started
     return Ok(Live {
-        session: create_agent_session(rec.unit, descs), digest: sha256_hex(raw), revision: rev,
+        session: session, root: rec.raw_bytes, artifact: artifact, elapsed_us: elapsed / 1000, digest: sha256_hex(raw), revision: rev,
     })
 }
 
@@ -60,6 +83,7 @@ fn delta(old: Live, next: Live) -> String {
     let b = semantic_entries(next.session)
     let buf = sb_new()
     sb_str(buf, "{\"state_revision\":" + fmt_i64(next.revision) +
+        ",\"artifact_sha256\":" + json_quote_str(next.artifact) + ",\"mount_us\":" + fmt_i64(next.elapsed_us) +
         ",\"digest\":" + json_quote_str(next.digest) + ",\"changed\":[")
     let keys = b.keys()
     let mut i: i64 = 0
@@ -91,6 +115,38 @@ fn delta(old: Live, next: Live) -> String {
     return sb_finish(buf)
 }
 
+// An unqualified request cannot identify a specific node. Only return a
+// source span when the entire structural address is present and matches.
+fn provenance(raw: String, target: String) -> String {
+    let fallback = "\"precision\":\"file\""
+    if target == "" { return fallback }
+    let d = parse_json_doc(raw) catch { return fallback }
+    let templates = d.at(d.root, "templates")
+    let mut i: i64 = 0
+    while i < d.arr_len(templates) {
+        let tmpl = d.arr_at(templates, i)
+        let Some(tid) = d.u64_opt(d.at(tmpl, "template_id")) else { return fallback }
+        let nodes = d.at(tmpl, "nodes")
+        let mut j: i64 = 0
+        while j < d.arr_len(nodes) {
+            let node = d.arr_at(nodes, j)
+            let Some(slot) = d.u64_opt(d.at(node, "structural_slot_id")) else { return fallback }
+            if tid <= 4294967295 && slot <= 4294967295 && fmt_u64((tid << 32) | slot) == target {
+                let span = d.at(node, "source_span")
+                let file = d.text(d.at(span, "file"))
+                let line = d.i64_opt(d.at(span, "line")) ?? 0
+                let col = d.i64_opt(d.at(span, "col")) ?? 0
+                if file == "" || line <= 0 { return fallback }
+                return "\"precision\":\"node\",\"span\":{\"file\":" + json_quote_str(file) +
+                    ",\"line\":" + fmt_i64(line) + ",\"col\":" + fmt_i64(col) + "}"
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return fallback
+}
+
 fn catalog() -> String {
     let names = ["ui.snapshot", "ui.query", "ui.act", "ui.commands", "observe",
                  "dev.refresh", "dev.replay", "dev.diagnose"]
@@ -104,7 +160,7 @@ fn catalog() -> String {
     while i < 8 {
         if i > 0 { sb_byte(b, 44) }
         sb_str(b, "{\"name\":" + json_quote_str(names[i]) + ",\"description\":" + json_quote_str(help[i]) +
-            ",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\"},\"after\":{\"type\":\"integer\"}},\"additionalProperties\":false}}")
+            ",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\"},\"after\":{\"type\":\"integer\"},\"entity_id\":{\"type\":\"string\"}},\"additionalProperties\":false}}")
         i += 1
     }
     sb_str(b, "]}")
@@ -192,7 +248,9 @@ fn serve(opts: Options, mut live: Live) -> i32 {
                 live = next
                 content(id, diff, false)
             } else if name == "dev.diagnose" {
-                content(id, "{\"source\":" + json_quote_str(opts.path) + ",\"precision\":\"file\"," +
+                content(id, "{\"source\":" + json_quote_str(opts.path) + "," +
+                    provenance(live.root, doc.text(doc.at(args, "entity_id"))) +
+                    ",\"artifact_sha256\":" + json_quote_str(live.artifact) + "," +
                     "\"state_revision\":" + fmt_i64(live.revision) + ",\"digest\":" + json_quote_str(live.digest) +
                     ",\"changes\":" + agent_changes_json(live.session, after, false) + "}", false)
             } else {
