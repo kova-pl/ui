@@ -108,7 +108,7 @@ import x.ui
 
 @x.ui.view
 pub fn hello() -> UiNode {
-    return Text(TextProps { text: Rx[String].const("Welcome") })
+    return Text(TextProps { text: Rx[String].const("Welcome"), color: ColorToken.Accent })
 }
 
 fn main() -> i64 { return 0 }
@@ -124,6 +124,8 @@ fn main() -> i64 { return 0 }
                 return hashlib.sha256(files[0]).hexdigest()
 
             old = artifacts()
+            html = (out / "index.html").read_text()
+            assert "light-dark(#2563ebff,#93c5fdff)" in html, html[:1000]
             source.write_text("invalid syntax")
             assert (await client.call_tool("dev.refresh", {})).isError
             assert artifacts() == old
