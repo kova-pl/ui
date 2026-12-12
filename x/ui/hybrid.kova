@@ -1,0 +1,209 @@
+//! Component author API. One ordinary UiNode tree, one reactive owner and a
+//! separate lifetime for work that may outlive the visible component.
+package x.ui.hybrid
+
+import std.bytes.{Bytes}
+import x.app.scope.{AppScopes, ScopeId, ScopeKind, ScopePhase, ScopeError, WorkTicket}
+import x.infra.render.tape.{TapeError}
+import x.ui.{
+    Canvas, CanvasProps, KeyEvent, Overlay, OverlayProps, OwnerHandle, PointerEvent, Style, WheelEvent,
+    UiChildren, UiNode, WriteCtx,
+}
+
+pub enum SurfacePath { Accelerated, Software, Alternative }
+pub enum HybridError { InvalidSize, UnsupportedComposition, Inactive, Pending, Busy, PaintFailed }
+
+pub struct HostCapabilities {
+    pub accelerated: bool = false,
+    pub software: bool = false,
+    // True only if z-order, clipping, transforms and hit testing are correct
+    // for THIS placement. The host must re-evaluate after a layout change.
+    pub can_overlay_native: bool = false,
+}
+
+pub struct Extent {
+    pub width: i32,
+    pub height: i32,
+}
+
+pub struct Revisions {
+    pub layout: u64,
+    pub paint: u64,
+    pub semantics: u64,
+}
+
+pub struct Invalidation {
+    pub layout: bool,
+    pub paint: bool,
+    pub semantics: bool,
+}
+
+// A placement or path change invalidates both visual and semantic geometry.
+pub fn changes(before: Revisions, after: Revisions, placement_changed: bool) -> Invalidation {
+    let layout = placement_changed || before.layout != after.layout
+    return Invalidation {
+        layout: layout,
+        paint: layout || before.paint != after.paint,
+        semantics: layout || before.semantics != after.semantics,
+    }
+}
+
+pub struct HybridMount {
+    app: AppScopes,
+    scope: ScopeId,
+    graph: WriteCtx,
+    owner: OwnerHandle,
+}
+
+impl HybridMount {
+    // UI loop only. Graph and application must outlive all mounts and callbacks.
+    @io
+    pub fn attach(app: AppScopes, parent: ScopeId, mut graph: WriteCtx) -> Result[HybridMount, ScopeError] {
+        if graph.is_in_compute_phase() { return Err(ScopeError.InvalidParent) }
+        let id = app.open(parent, ScopeKind.Component) catch err { return Err(err) }
+        let owner = graph.push_owner()
+        graph.pop_owner()
+        return Ok(HybridMount { app: app, scope: id, graph: graph, owner: owner })
+    }
+
+    pub fn scope_id(self) -> ScopeId { return self.scope }
+
+    pub fn active(self) -> bool {
+        return self.app.is_open(self.scope) && self.graph.owner_is_live(self.owner)
+    }
+
+    @io
+    pub fn refresh(self) -> Result[WorkTicket, ScopeError] {
+        if !self.active() { return Err(ScopeError.Closing) }
+        return self.app.admit_latest(self.scope)
+    }
+
+    pub fn claim(self, ticket: WorkTicket) -> bool {
+        if !self.active() { return false }
+        return self.app.claim(self.scope, ticket).is_ok()
+    }
+
+    // The host detaches input/capture/IME on close. Final receipts still go
+    // to AppScopes.finish. Never destroy a reactive owner with live children.
+    pub fn close(self) -> bool { return self.app.close(self.scope) }
+
+    @io
+    pub fn detach(self) -> Result[void, HybridError] {
+        let state = self.app.snapshot(self.scope) ?? { return Err(HybridError.Inactive) }
+        if state.phase != ScopePhase.Quiet { return Err(HybridError.Pending) }
+        let mut graph = self.graph
+        if graph.is_in_compute_phase() { return Err(HybridError.Busy) }
+        if graph.owner_is_live(self.owner) && !graph.dispose_owner(self.owner) {
+            return Err(HybridError.Busy)
+        }
+        self.app.retire(self.scope) catch { return Err(HybridError.Pending) }
+        return Ok(void)
+    }
+}
+
+// Guard callbacks that a host may already have queued for the surface or
+// input root. Descendant routing still belongs to the host's owner check.
+fn guard_root(mount: HybridMount, node: UiNode) -> UiNode {
+    let mut result = node
+    if let Some(key) = node.on_key {
+        result.on_key = Some(|e: KeyEvent| mount.active() && key(e))
+    }
+    if let Some(pointer) = node.on_pointer {
+        result.on_pointer = Some(|e: PointerEvent| mount.active() && pointer(e))
+    }
+    if let Some(wheel) = node.on_wheel {
+        result.on_wheel = Some(|e: WheelEvent| mount.active() && wheel(e))
+    }
+    if let Some(click) = node.on_click {
+        result.on_click = Some(|| { if mount.active() { click() } })
+    }
+    if let Some(input) = node.on_input {
+        result.on_input = Some(|value: String| { if mount.active() { input(value) } })
+    }
+    return result
+}
+
+pub struct HybridComponent[T] {
+    pub measure: fn(T) -> Extent,
+    pub surface: fn(T) -> CanvasProps,
+    // The painter receives final logical bounds. Return an owned RenderTape.
+    pub paint: fn(T, Extent) -> Result[Bytes, TapeError],
+    pub island: Option[fn(T) -> UiNode] = None,
+    // A complete replacement including all required actions and semantics.
+    pub alternative: Option[fn(T) -> UiNode] = None,
+}
+
+pub struct Placement {
+    pub node: UiNode,
+    pub path: SurfacePath,
+    pub size: Extent,
+    mount: HybridMount,
+    painter: Option[fn() -> Result[Bytes, TapeError]] = None,
+}
+
+impl Placement {
+    // Only the mounted surface owns a painter. An alternative cannot emit a
+    // hidden canvas. The host must destroy the returned buffer after replay.
+    @io
+    pub fn record(self) -> Result[Bytes, HybridError] {
+        if !self.mount.active() { return Err(HybridError.Inactive) }
+        let paint = self.painter ?? { return Err(HybridError.UnsupportedComposition) }
+        let tape = paint() catch { return Err(HybridError.PaintFailed) }
+        if !self.mount.active() {
+            tape.destroy()
+            return Err(HybridError.Inactive)
+        }
+        return Ok(tape)
+    }
+}
+
+impl[T] HybridComponent[T] {
+    @io
+    pub fn preferred(self, props: T, limit: Extent) -> Result[Extent, HybridError] {
+        let size = self.measure(props)
+        if size.width <= 0 || size.height <= 0 || limit.width <= 0 || limit.height <= 0 {
+            return Err(HybridError.InvalidSize)
+        }
+        return Ok(Extent {
+            width: if size.width > limit.width { limit.width } else { size.width },
+            height: if size.height > limit.height { limit.height } else { size.height },
+        })
+    }
+
+    @io
+    pub fn place(self, mount: HybridMount, props: T, bounds: Extent, host: HostCapabilities) -> Result[Placement, HybridError] {
+        if !mount.active() { return Err(HybridError.Inactive) }
+        if bounds.width <= 0 || bounds.height <= 0 { return Err(HybridError.InvalidSize) }
+        if (!host.accelerated && !host.software) || (self.island.is_some() && !host.can_overlay_native) {
+            let build = self.alternative ?? { return Err(HybridError.UnsupportedComposition) }
+            let alt = guard_root(mount, build(props))
+            if !mount.active() { return Err(HybridError.Inactive) }
+            let style = Style { width: bounds.width, height: bounds.height, ..alt.style }
+            return Ok(Placement {
+                node: UiNode { style: style, owner: Some(mount.owner), ..alt },
+                mount: mount,
+                path: SurfacePath.Alternative,
+                size: bounds,
+            })
+        }
+        let layer = self.surface(props)
+        let style = Style { width: bounds.width, height: bounds.height, ..layer.style }
+        let surface = guard_root(mount, Canvas(CanvasProps { style: style, ..layer }))
+        let mut node = surface
+        if let Some(build) = self.island {
+            node = Overlay(OverlayProps {
+                style: Style { width: bounds.width, height: bounds.height },
+                children: UiChildren.from_slice([surface, guard_root(mount, build(props))]),
+            })
+        }
+        if !mount.active() { return Err(HybridError.Inactive) }
+        let path = if host.accelerated { SurfacePath.Accelerated } else { SurfacePath.Software }
+        return Ok(Placement {
+            node: UiNode { owner: Some(mount.owner), ..node },
+            path: path,
+            mount: mount,
+            painter: Some(|| self.paint(props, bounds)),
+            size: bounds,
+        })
+    }
+}
