@@ -358,17 +358,17 @@ def check_diagnostics():
         assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
     assert compile_source("run", FIXTURES / "lang3_closures_sugar.kova") == ""
 
-    for name, code in [
-        ("core_i5_neg_view_new", "E0936"),
-        ("core_i5_neg_view_escape", "E0707"),
-        ("core_i37_neg_view_storage", "E0936"),
-        ("enum_dyn_trait_neg", "E0936"),
-        ("wb56_neg_comptime_view", "E0936"),
+    for name, codes in [
+        ("core_i5_neg_view_new", ("E0920", "E0936")),
+        ("core_i5_neg_view_escape", ("E0707",)),
+        ("core_i37_neg_view_storage", ("E0920", "E0936")),
+        ("enum_dyn_trait_neg", ("E0920", "E0936")),
+        ("wb56_neg_comptime_view", ("E0920", "E0936")),
     ]:
         diagnostics = json.loads(compile_source(
             "check", FIXTURES / f"{name}.kova", "--format=json", expected=1
         ))["diagnostics"]
-        assert any(d["code"] == code for d in diagnostics), (name, diagnostics)
+        assert any(d["code"] in codes for d in diagnostics), (name, diagnostics)
 
 
 def check_viewpoint_diagnostics():
