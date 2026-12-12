@@ -47,22 +47,7 @@ if(APPLE)
 endif()
 
 # Dynamic glibc dlopen() + Pure-Kova state_snap_migration_runner harness for test_stage1_state_snap.py.
-set(KOVA_STATE_SNAP_MIGRATION_OBJ "${CMAKE_CURRENT_BINARY_DIR}/state_snap_migration_runner${CMAKE_C_OUTPUT_EXTENSION}")
-add_custom_command(
-    OUTPUT "${KOVA_STATE_SNAP_MIGRATION_OBJ}"
-    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache"
-        "${KOVA_UI_KOVA_BIN}" build
-        "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/state_snap_migration_runner.kova"
-        --emit-obj --export-only --release
-        -o "${KOVA_STATE_SNAP_MIGRATION_OBJ}"
-    DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/state_snap_migration_runner.kova"
-        "${PROJECT_SOURCE_DIR}/x/dev/fast_refresh.kova"
-        "${PROJECT_SOURCE_DIR}/x/pal/sys.kova"
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    VERBATIM
-)
-set_source_files_properties("${KOVA_STATE_SNAP_MIGRATION_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+kova_import_object(KOVA_STATE_SNAP_MIGRATION_OBJ "state_snap_migration_runner.o")
 add_executable(kova_stage1_state_snap_migration
     support/migration_entry.c
     "${PROJECT_SOURCE_DIR}/src/pal/sys_pal.c"

@@ -8,4 +8,5 @@
 
 ## Toolchain Version
 - **Kova compiler / SDK**: This repository targets `kova` branch **`dev/0.4.6`** (`kova 0.5.0-breaking`, RC2 dialect with explicit `builtin.truncate` / `builtin.bitcast` / `builtin.lossy_to` casts and `@io` annotations).
-- **Windows builds**: Configure with `-DKOVA_SDK_DIR=<path-to-kova-0.4.6-sdk>` and `-DKOVA_UI_KOVA_BIN=<path-to-kova-0.4.6-sdk>/bin/kova.exe`. Windows uses the native Direct2D 1.1 + DirectWrite + WIC offscreen backend (`KOVA_UI_CANVAS_BACKEND=auto|d2d`) and Windows 10/11 inbox `icu.dll` (`KOVA_UI_WIN32_INBOX_ICU=ON`) by default.
+- **Desktop build**: Run `kova build --release` at the repository root with the SDK bin directory first on PATH and KOVA_SDK_DIR set. Edit `mod.kova` for project targets. The native CMake stage consumes the installed tools and object files.
+- **Windows builds**: Use the Direct2D, DirectWrite and WIC backend with a compatible C/C++ toolchain.
