@@ -143,16 +143,9 @@ class UiEditBatchBuildAdapter:
                 diagnostics=diagnostics,
             )
 
-        # Fallback structural check when KOVA_BIN is unavailable in lightweight environments
-        for rel in kova_files:
-            txt = (snap_dir / rel).read_text(encoding="utf-8")
-            if "@@SYNTAX_ERROR@@" in txt or txt.count("{") != txt.count("}"):
-                diagnostics.append(f"{rel}: structural syntax error in frozen Kova snapshot")
-        elapsed = (time.perf_counter() - t0) * 1000.0
+        reason = "KOVA_BIN unavailable" if kova_files else "no Kova sources in snapshot"
         return CompilerInvocationResult(
-            ok=(len(diagnostics) == 0),
-            compile_ms=max(0.05, round(elapsed, 3)),
-            diagnostics=diagnostics,
+            ok=False, compile_ms=(time.perf_counter() - t0) * 1000, diagnostics=[reason],
         )
 
     def submit_batch(

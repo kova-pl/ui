@@ -184,7 +184,7 @@ def main() -> int:
 
             # 3. Verify ALL 6 distinct failure classes!
             # (a) unsupported_capability: Runtime.evaluate MUST NOT be interpreted as Kova code!
-            _expect_failure(lambda: sess.evaluate_js("1 + 1"), al.FAILURE_UNSUPPORTED)
+            _expect_failure(lambda: sess._cdp_call("Runtime.evaluate", {"expression": "1 + 1"}), al.FAILURE_UNSUPPORTED)
 
             # (b) compile_failed: rejected without corrupting running build bld_w4_v2_0002
             _expect_failure(

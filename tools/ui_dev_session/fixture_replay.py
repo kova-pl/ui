@@ -634,6 +634,9 @@ def verify_dual_hot_and_clean(
         unexplained_regressions.append(
             f"scroll_mismatch: hot={hot_res['scroll']} vs cold={cold_res['scroll']}"
         )
+    for arm, result in (("hot", hot_res), ("cold", cold_res)):
+        if result.get("verified") is not True:
+            unexplained_regressions.append(f"{arm}_verification_failed")
     if hot_res["verified"] != cold_res["verified"]:
         unexplained_regressions.append(
             f"verdict_mismatch: hot={hot_res['verified']} vs cold={cold_res['verified']}"

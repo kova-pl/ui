@@ -89,6 +89,23 @@ TESTED_CLIENT_CAPABILITY_MATRIX: dict[str, Any] = {
 }
 
 
+@dataclasses.dataclass(frozen=True)
+class FrameCoherenceTuple:
+    application_run_id: str
+    build_identity: str
+    code_epoch: int
+    state_revision: int
+    frame_id: int
+
+    @classmethod
+    def read(cls, record):
+        run = record.get("envelope", record)["application_run_id"]
+        fields = [record[k] for k in ("code_epoch", "state_revision", "frame_id")]
+        if not run or not record["build_identity"] or any(type(n) is not int or n < 0 for n in fields):
+            raise ValueError("invalid frame identity")
+        return cls(run, record["build_identity"], *fields)
+
+
 class AgentLoopError(RuntimeError):
     """Structured Agent dev-loop error carrying one of the 6 required W4 failure classes."""
 
@@ -388,12 +405,6 @@ class AgentUiDevLoopSession:
             "tested_capability_subset": TESTED_CLIENT_CAPABILITY_MATRIX,
         }
 
-    def evaluate_js(self, expression: str) -> dict[str, Any]:
-        """Explicitly forwards Runtime.evaluate over CDP — MUST fail with `unsupported_capability`
-        and NEVER interpret JavaScript strings as Kova code!
-        """
-        return self._cdp_call("Runtime.evaluate", {"expression": expression})
-
     def wait_for_build(
         self,
         *,
@@ -406,21 +417,26 @@ class AgentUiDevLoopSession:
         params: dict[str, Any] = {"mode": mode}
         if build_identity:
             params["buildIdentity"] = build_identity
-        bar = self._cdp_call("KovaDev.waitForFrameBarrier", params)
-
-        png_b64: str | None = None
-        png_sha256: str = str(bar.get("content_sha256", ""))
-        if include_image:
-            shot = self._cdp_call("Page.captureScreenshot")
-            png_b64 = str(shot["data"])
-            png_sha256 = hashlib.sha256(base64.b64decode(png_b64)).hexdigest()
-
-        delta: dict[str, Any] | None = None
-        if include_semantic_delta:
-            doc = self._cdp_call("DOM.getDocument")
-            curr = _index_dom_widgets(doc["root"])
-            delta = _compute_semantic_delta(self._last_dom_widgets, curr)
-            self._last_dom_widgets = curr
+        params.update(snapshot=True, includeImage=include_image, includeTree=include_semantic_delta)
+        result = self._cdp_call("KovaDev.waitForFrameBarrier", params)
+        try:
+            bar = result["barrier"]
+            expected = FrameCoherenceTuple.read(bar)
+            if bar["status"] != "ready" or (mode == "exact_build" and expected.build_identity != build_identity):
+                raise ValueError("unexpected build")
+            if FrameCoherenceTuple.read(result["frame"]) != expected:
+                raise ValueError("frame changed")
+            png_sha256 = bar["content_sha256"]
+            png_b64 = result["image"] if include_image else None
+            if include_image and hashlib.sha256(base64.b64decode(png_b64, validate=True)).hexdigest() != png_sha256:
+                raise ValueError("image digest mismatch")
+            delta = None
+            if include_semantic_delta:
+                curr = _index_dom_widgets(result["root"])
+                delta = _compute_semantic_delta(self._last_dom_widgets, curr)
+                self._last_dom_widgets = curr
+        except (KeyError, ValueError, TypeError) as exc:
+            raise AgentLoopError(FAILURE_CAPTURE, f"incoherent frame: {exc}") from exc
 
         return {
             "ok": True,
@@ -608,7 +624,9 @@ class AgentUiDevLoopSession:
                     box_map[inst] = self._cdp_call(
                         "DOM.getBoxModel", {"backendNodeId": w["backend_node_id"]}
                     )["model"]
-                except AgentLoopError:
+                except AgentLoopError as exc:
+                    if "COORDINATE_OUT_OF_CLIP:" not in str(exc):
+                        raise
                     box_map[inst] = {"clipped_out_of_viewport": True}
             result["layout_boxes"] = box_map
         return result
@@ -637,6 +655,11 @@ class AgentUiDevLoopSession:
         if not matches:
             raise AgentLoopError(
                 FAILURE_STALE_TARGET, f"widget not found: role={role!r}, name={name!r}"
+            )
+        if len(matches) != 1:
+            raise AgentLoopError(
+                FAILURE_STALE_TARGET, "E_UI_AMBIGUOUS_TARGET: select a backend_node_id",
+                cdp_code=-32002, detail={"candidates": [m.backend_node_id for m in matches]},
             )
         return matches[0]
 
