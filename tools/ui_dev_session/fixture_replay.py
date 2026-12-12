@@ -585,6 +585,7 @@ def verify_dual_hot_and_clean(
     *,
     updated_source_revision: str,
     updated_build_identity: str,
+    candidate_sha256: str = "",
     bundle: ScenarioReplayBundle,
     canned_get_responses: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
@@ -592,31 +593,28 @@ def verify_dual_hot_and_clean(
     process generation, returning both verified receipts and an explainable structured diff.
     """
     # Run 1: Hot update to updated_build_identity -> enter fixture baseline -> replay bundle
-    session._cdp_call(
-        "KovaDev.refreshPreserveState",
-        {
-            "worktreeId": session.namespace.worktree_id,
-            "sourceRevision": updated_source_revision,
-            "buildIdentity": updated_build_identity,
-            "allowResetFallback": True,
-        },
-    )
+    if candidate_sha256:
+        session.wait_for_build(mode="exact_build", build_identity=updated_build_identity,
+                               include_image=False, include_semantic_delta=False)
+    else:
+        session._cdp_call(
+            "KovaDev.refreshPreserveState",
+            {
+                "worktreeId": session.namespace.worktree_id,
+                "sourceRevision": updated_source_revision,
+                "buildIdentity": updated_build_identity,
+                "allowResetFallback": True,
+            },
+        )
     register_and_enter_fixture(session, fixture)
     rpc_hot = DeterministicMockRpc(canned_get_responses=dict(canned_get_responses or {}))
     hot_res = BoundedReplayRunner(session, rpc_hot).execute_bundle(bundle)
 
-    # Run 2: Clean process generation restart -> sync build identity -> enter fixture baseline -> replay bundle
-    session.reload_or_restart(
-        mode="clean_restart", source_revision=updated_source_revision
-    )
-    session._cdp_call(
-        "KovaDev.refreshPreserveState",
-        {
-            "worktreeId": session.namespace.worktree_id,
-            "sourceRevision": updated_source_revision,
-            "buildIdentity": updated_build_identity,
-            "allowResetFallback": True,
-        },
+    # A restart must open the same artifact from disk. Never patch the cold
+    # process with a second hot refresh to force build identity parity.
+    restart = session.reload_or_restart(
+        mode="clean_restart", source_revision=updated_source_revision,
+        candidate=updated_build_identity if candidate_sha256 else "",
     )
     register_and_enter_fixture(session, fixture)
     rpc_cold = DeterministicMockRpc(canned_get_responses=dict(canned_get_responses or {}))
@@ -624,6 +622,10 @@ def verify_dual_hot_and_clean(
 
     explained_diffs: list[str] = []
     unexplained_regressions: list[str] = []
+    if not candidate_sha256 or restart.get("artifact_sha256") != candidate_sha256:
+        unexplained_regressions.append("cold_candidate_unverified")
+    if hot_res["application_run_id"] == cold_res["application_run_id"]:
+        unexplained_regressions.append("cold_process_not_rotated")
     if hot_res["application_run_id"] != cold_res["application_run_id"]:
         explained_diffs.append("application_run_id_rotated_on_clean_restart")
     if hot_res["business_state"] != cold_res["business_state"]:
@@ -634,6 +636,9 @@ def verify_dual_hot_and_clean(
         unexplained_regressions.append(
             f"scroll_mismatch: hot={hot_res['scroll']} vs cold={cold_res['scroll']}"
         )
+    for arm, result in (("hot", hot_res), ("cold", cold_res)):
+        if result.get("verified") is not True:
+            unexplained_regressions.append(f"{arm}_verification_failed")
     if hot_res["verified"] != cold_res["verified"]:
         unexplained_regressions.append(
             f"verdict_mismatch: hot={hot_res['verified']} vs cold={cold_res['verified']}"

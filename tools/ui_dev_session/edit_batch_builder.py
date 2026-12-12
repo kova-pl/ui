@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import tempfile
 import os
 import pathlib
 import shutil
@@ -143,16 +144,9 @@ class UiEditBatchBuildAdapter:
                 diagnostics=diagnostics,
             )
 
-        # Fallback structural check when KOVA_BIN is unavailable in lightweight environments
-        for rel in kova_files:
-            txt = (snap_dir / rel).read_text(encoding="utf-8")
-            if "@@SYNTAX_ERROR@@" in txt or txt.count("{") != txt.count("}"):
-                diagnostics.append(f"{rel}: structural syntax error in frozen Kova snapshot")
-        elapsed = (time.perf_counter() - t0) * 1000.0
+        reason = "KOVA_BIN unavailable" if kova_files else "no Kova sources in snapshot"
         return CompilerInvocationResult(
-            ok=(len(diagnostics) == 0),
-            compile_ms=max(0.05, round(elapsed, 3)),
-            diagnostics=diagnostics,
+            ok=False, compile_ms=(time.perf_counter() - t0) * 1000, diagnostics=[reason],
         )
 
     def submit_batch(
@@ -214,6 +208,36 @@ class UiEditBatchBuildAdapter:
         )
         return (submitted, snap_dir)
 
+    def _lower_snapshot(self, snap_dir: pathlib.Path, build_id: str) -> pathlib.Path:
+        tool = os.environ.get("KOVA_UI_BIN") or shutil.which("kova-ui")
+        if not tool:
+            raise ValueError("KOVA_UI_BIN unavailable, no .kview emitted")
+        # A fresh directory prevents stale artifacts from satisfying a failed invocation.
+        with tempfile.TemporaryDirectory(dir=self.writable_artifacts_dir) as tmp:
+            output = pathlib.Path(tmp)
+            hir = output / "unit.jsonl"
+            proc = subprocess.run(
+                [tool, "build", str(snap_dir), "--target=web", "-o", tmp, f"--emit-view-hir={hir}"],
+                env={**os.environ, "KOVA_BIN": str(self.kova_bin or "kova")},
+                text=True, capture_output=True, timeout=180,
+            )
+            if proc.returncode:
+                raise ValueError(proc.stderr or proc.stdout or "kova-ui build failed")
+            records = [json.loads(line) for line in hir.read_text().splitlines() if line.strip()]
+            units = {int(u["view_id"]): u for u in records if "view_id" in u}
+            children = {int(c["child_view_id"]) for unit in units.values()
+                        for c in unit.get("child_imports", [])}
+            roots = units.keys() - children
+            if len(roots) != 1:
+                raise ValueError("expected one root ViewHIR unit")
+            artifact = output / f"{next(iter(roots))}.kview"
+            data = artifact.read_bytes()
+            if len(data) < 32 or data[:4] != b"KVW1" or int.from_bytes(data[16:20], "little") != len(data):
+                raise ValueError("incomplete KVW1 module")
+            target = self.writable_artifacts_dir / f"{build_id}-{hashlib.sha256(data).hexdigest()}.kview"
+            artifact.replace(target)
+            return target
+
     def compile_and_register_artifact(
         self,
         submitted: dict[str, Any],
@@ -232,26 +256,17 @@ class UiEditBatchBuildAdapter:
         inp_digest = str(submitted["inputSnapshotDigest"])
         bld_id = f"bld_{hashlib.sha256(inp_digest.encode('utf-8')).hexdigest()[:24]}"
 
-        out_path = (
-            override_writable_output_path
-            if override_writable_output_path is not None
-            else (self.writable_artifacts_dir / f"{bld_id}.artifact.json")
-        )
-        if comp.ok and override_writable_output_path is None:
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(
-                json.dumps(
-                    {
-                        "build_identity": bld_id,
-                        "worktree_id": self.session.namespace.worktree_id,
-                        "application_run_id": self.session.namespace.application_run_id,
-                        "input_snapshot_digest": inp_digest,
-                    },
-                    sort_keys=True,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
+        out_path = override_writable_output_path
+        digest = ""
+        if comp.ok and out_path is None:
+            started = time.perf_counter()
+            try:
+                out_path = self._lower_snapshot(snap_dir, bld_id)
+                digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                comp.ok = False
+                comp.diagnostics.append(str(exc))
+            comp.compile_ms += (time.perf_counter() - started) * 1000
 
         return self.session._cdp_call(
             "KovaDev.completeEditBatchArtifact",
@@ -263,7 +278,8 @@ class UiEditBatchBuildAdapter:
                 "applicationRunId": self.session.namespace.application_run_id,
                 "targetTriple": override_target_triple or self.target_triple,
                 "abiTag": override_abi_tag or self.abi_tag,
-                "writableOutputPath": str(out_path),
+                "writableOutputPath": str(out_path) if out_path else "",
+                "artifactSha256": digest,
                 "foreignWritableRoot": str(foreign_writable_root) if foreign_writable_root else "",
                 "compileOk": comp.ok,
                 "compileMs": comp.compile_ms,
