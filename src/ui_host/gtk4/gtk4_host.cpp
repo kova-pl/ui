@@ -484,7 +484,7 @@ native_install_style_provider(nat.widget, nat.font_provider, css.str(), GTK_STYL
 } else if (old->source == n.text && old->width == w && old->tabular_nums == n.tabular_nums && old->spans == n.text_spans) return;
 delete std::exchange(txt.layout, new NativeTextLayout{n.text, n.font_token, n.font_size, w, n.tabular_nums, n.text_spans});
 txt.context_serial = 0; gtk_widget_queue_draw(nat.widget); } void native_apply_gpu(NodeId id) { const auto it = native_nodes.find(id); if (it == native_nodes.end()) return;
-const auto& g = require(id).gpu; g_set_object(&it->second.mount->gpu_texture, g ? g->texture.get() : nullptr);
+const auto& g = require(id).gpu; g_set_object(&it->second.mount->gpu_texture, (g ? g->texture.get() : nullptr));
 gtk_widget_queue_draw(GTK_WIDGET(it->second.mount)); } static void native_set_repaint_layer(KovaGtkMount& m, bool en) {
 if (m.repaint_boundary == en) { return; } m.repaint_boundary = en; if (!en) { g_clear_pointer(&m.render_node, gsk_render_node_unref); } gtk_widget_queue_draw(GTK_WIDGET(&m)); }
 void native_apply_paint(NativeNode& nat, const HostNode& n) { const auto& p = n.paint; if (!p.bg && !p.color && n.border_width == 0 && p.radius == 0 && !p.shadow) {
