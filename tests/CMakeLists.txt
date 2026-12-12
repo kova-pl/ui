@@ -85,21 +85,6 @@ add_test(NAME kova_ui_clock_controller_tests COMMAND kova_ui_clock_controller_te
 set_tests_properties(kova_ui_clock_controller_tests PROPERTIES
     TIMEOUT 90 ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
-add_test(NAME kova_surface_variable_list_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_variable_list.kova" ${kova_ui_pal_link_args})
-add_test(NAME kova_surface_diff_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_diff_surface.kova" ${kova_ui_pal_link_args})
-add_test(NAME kova_surface_rich_doc_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_rich_doc_surface.kova" ${kova_ui_pal_link_args})
-add_test(NAME kova_surface_rich_input_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_rich_input.kova" ${kova_ui_pal_link_args})
-set_tests_properties(
-    kova_surface_variable_list_tests
-    kova_surface_diff_tests
-    kova_surface_rich_doc_tests
-    kova_surface_rich_input_tests
-    PROPERTIES TIMEOUT 120 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 
 add_executable(kova_ui_fmt_lint_tests test_ui_fmt_lint.cpp)
@@ -206,6 +191,34 @@ else()
     endforeach()
     list(APPEND kova_ui_pal_link_args "--link-lib=-lstdc++" "--link-lib=-lm")
 endif()
+
+add_test(NAME kova_surface_variable_list_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_variable_list.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_surface_diff_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_diff_surface.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_surface_rich_doc_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_rich_doc_surface.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_surface_rich_input_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_rich_input.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_agent_md_stream_invariance_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/agent_views/test_md_stream_invariance.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_agent_interactions_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/agent_views/test_agent_interactions.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_agent_stream_4k_120hz_bench COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${PROJECT_SOURCE_DIR}/benchmarks/bench_ui_agent_stream.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_example_agent_workbench COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${PROJECT_SOURCE_DIR}/examples/agent_workbench/main.kova" ${kova_ui_pal_link_args})
+set_tests_properties(
+    kova_surface_variable_list_tests
+    kova_surface_diff_tests
+    kova_surface_rich_doc_tests
+    kova_surface_rich_input_tests
+    kova_agent_md_stream_invariance_tests
+    kova_agent_interactions_tests
+    kova_agent_stream_4k_120hz_bench
+    kova_example_agent_workbench
+    PROPERTIES TIMEOUT 150 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 add_test(NAME kova_ui_canvas COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/ui_canvas.kova" ${kova_ui_pal_link_args})

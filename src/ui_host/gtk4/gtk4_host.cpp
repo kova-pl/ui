@@ -365,6 +365,11 @@ native_sync_composites();
 #endif
 } AccessibilityNode accessibility(NodeId id) const { const auto& st = require(id);
 AccessibilityNode out{id, accessible_role_for(st.node.role), st.node.name, st.node.bounds, {}, st.node.accessibility, {}};
+const uint32_t vc = kova_scene_virtual_ax_children(scene, id, nullptr, 0); if (vc > 0) { std::vector<uint32_t> vids(vc); (void)kova_scene_virtual_ax_children(scene, id, vids.data(), vc);
+for (uint32_t vid : vids) { KovaVirtualAxItemC vi{}; if (!kova_scene_get_virtual_ax_item(scene, id, vid, &vi)) continue;
+ui::AccessibilityMetadata md{vi.heading_level ? std::optional<uint8_t>(vi.heading_level) : std::nullopt, {}};
+Rect wb{st.node.bounds.x + vi.local_bounds.x, st.node.bounds.y + vi.local_bounds.y, vi.local_bounds.w, vi.local_bounds.h};
+out.fragments.push_back({{{vi.stable_key_utf8, vi.stable_key_len}, static_cast<Role>(vi.role), {vi.label_utf8, vi.label_len}, {vi.value_utf8, vi.value_len}, std::move(md), vi.local_bounds}, wb}); } }
 out.children.reserve(st.node.children.size()); for (NodeId ch : st.node.children) out.children.push_back(accessibility(ch)); return out; }
 #if defined(KOVA_HAVE_GTK4)
 std::function<void(NodeId, ui::ScrollAxis, float)> native_scroll_handler; struct NativeNode { struct ScrollAxis {
@@ -567,7 +572,8 @@ std::vector<NodeId> Gtk4NativeHost::children(NodeId id) const { return impl_->re
 const uint32_t n = kova_scene_preorder(impl_->scene, nullptr, 0); std::vector<NodeId> out(n);
 if (n) { (void)kova_scene_preorder(impl_->scene, out.data(), n); } return out; } NodeId Gtk4NativeHost::hit_test(float x, float y) const {
 return kova_scene_hit_test(impl_->scene, 0.0f, 0.0f, impl_->view_size.w, impl_->view_size.h, x, y, nullptr, nullptr, nullptr); }
-const HostStats& Gtk4NativeHost::stats() const noexcept { return impl_->stats; } AccessibilityNode Gtk4NativeHost::accessibility_tree() const {
+const HostStats& Gtk4NativeHost::stats() const noexcept { return impl_->stats; } bool Gtk4NativeHost::set_virtual_ax_subtree(NodeId host_node, std::span<const KovaVirtualAxItemC> items) { return kova_scene_set_virtual_ax_subtree(impl_->scene, host_node, items.data(), uint32_t(items.size())); }
+AccessibilityNode Gtk4NativeHost::accessibility_tree() const {
 const NodeId r = root(); return r ? impl_->accessibility(r) : AccessibilityNode{}; } std::string Gtk4NativeHost::accessibility_tree_json() const {
 return scene_read_json([&](char* b, size_t c) { return kova_scene_accessibility_json(impl_->scene, false, b, c); }); } std::string Gtk4NativeHost::agent_snapshot() const {
 return scene_read_json([&](char* b, size_t c) { return kova_scene_agent_snapshot_json(impl_->scene, b, c); }); } std::string Gtk4NativeHost::agent_query(std::string_view req) const {

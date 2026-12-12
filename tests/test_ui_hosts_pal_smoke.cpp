@@ -81,6 +81,23 @@ void test_gtk4_host() {
     assert(host.root() == 1);
     assert(host.hit_test(250, 25) == 4);
     assert(host.hit_test(300, 25) == 3);
+    KovaVirtualAxItemC vitems[2]{};
+    vitems[0] = {11, static_cast<uint8_t>(Role::Heading), 2, 0, {4, 6, 120, 22}, "h-arch", 6, 0, "Architecture", 12, 0, "", 0, 0};
+    vitems[1] = {12, static_cast<uint8_t>(Role::Link), 0, 1, {130, 8, 36, 18}, "cite-1-2", 8, 0, "[1.2]", 5, 0, "cite://1.2", 10, 0};
+    assert(host.set_virtual_ax_subtree(3, vitems));
+    const auto ax = host.accessibility_tree();
+    bool found_vax = false;
+    for (const auto& ch : ax.children) {
+        if (ch.id == 3 && ch.fragments.size() == 2) {
+            assert(ch.fragments[0].descriptor.label == "Architecture");
+            assert(ch.fragments[0].descriptor.metadata.heading_level == uint8_t(2));
+            assert(ch.fragments[1].descriptor.label == "[1.2]");
+            assert(ch.fragments[1].bounds.x == 240.0f + 130.0f);
+            found_vax = true;
+        }
+    }
+    assert(found_vax);
+
 
     host.set_human_editing(2, true, true);
     assert(host.has_marked_text());

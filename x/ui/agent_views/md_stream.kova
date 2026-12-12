@@ -1,0 +1,733 @@
+//! Incremental streaming Markdown parser (`KovaStreamMarkdown`) with 4-byte UTF-8 carryover
+//! buffer, 1-line lookahead block sealing, $O(1)$ linear cap on long unclosed code fences,
+//! pluggable `<thinking>` / custom slots, `[1.2]` `CitationPill` & `deps: .{}` TeX fallback
+//! — P-KOV-166 M3-1 (KOV-1499).
+
+package x.ui.agent_views.md_stream
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{kova_pal_calloc, kova_pal_free, sb_byte, sb_finish, sb_new, sb_str, slice_bytes_exact}
+import x.ui.effects.{io}
+import x.ui.surfaces.rich_doc_model.{RichBlockKind, RichDocBlock}
+import x.ui.text_layout.{ByteRange, TextSpan, fnv1a_text_hash}
+
+pub const MAX_ACTIVE_FENCE_LINES: u32 = 48
+
+struct MdStreamRaw {
+    carry0: u8,
+    carry1: u8,
+    carry2: u8,
+    carry_len: u8,
+    line_buf: String,
+    blocks: Vec[RichDocBlock],
+    next_block_id: u64,
+    next_embed_id: u32,
+    body_font_px: f32,
+    mono_font_px: f32,
+    mode: u8,
+    fence_char: u8,
+    fence_lang: String,
+    fence_acc: String,
+    fence_lines: u32,
+    math_acc: String,
+    thinking_slot_key: u64,
+    thinking_lines: u32,
+    para_acc: String,
+    revision: u32,
+}
+
+fn mds_load(handle: usize) -> MdStreamRaw {
+    assert_msg(handle != 0, "null KovaStreamMarkdown handle")
+    return unsafe { ptr_load[MdStreamRaw](builtin.lossy_to[i64](handle), 0) }
+}
+
+fn mds_store(handle: usize, raw: MdStreamRaw) -> void {
+    unsafe { ptr_store[MdStreamRaw](builtin.lossy_to[i64](handle), 0, raw) }
+}
+
+fn mds_utf8_seq_len(b0: u8) -> u8 {
+    let one: u8 = 1
+    let two: u8 = 2
+    let three: u8 = 3
+    let four: u8 = 4
+    if b0 < 0x80 { return one }
+    if (b0 & 0xe0) == 0xc0 { return two }
+    if (b0 & 0xf0) == 0xe0 { return three }
+    if (b0 & 0xf8) == 0xf0 { return four }
+    return one
+}
+
+/// Checks how many trailing bytes (`0..3`) in `buf[0..n]` form an incomplete multi-byte UTF-8 sequence.
+fn mds_trailing_incomplete_utf8(buf_ptr: usize, n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    let max_back = if n < 3 { n } else { 3 }
+    let mut back: i64 = 1
+    while back <= max_back {
+        let idx = n - back
+        let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](buf_ptr.wrapping_add(builtin.lossy_to[usize](idx))), 0) }
+        if (b & 0xc0) != 0x80 {
+            let need = builtin.to[i64](mds_utf8_seq_len(b))
+            return if need > back { back } else { 0 }
+        }
+        back = back + 1
+    }
+    return 0
+}
+
+fn mds_trim_cr(line: String) -> String {
+    let n = byte_len(line)
+    if n > 0 && byte_at(line, n - 1) == 13 {
+        return slice_bytes_exact(line, 0, n - 1)
+    }
+    return line
+}
+
+fn mds_starts_with(s: String, prefix: String) -> bool {
+    let sn = byte_len(s)
+    let pn = byte_len(prefix)
+    if sn < pn { return false }
+    let mut i: i64 = 0
+    while i < pn {
+        if byte_at(s, i) != byte_at(prefix, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn mds_is_thematic_break(line: String) -> bool {
+    let n = byte_len(line)
+    if n < 3 { return false }
+    let c0 = byte_at(line, 0)
+    if c0 != 45 && c0 != 42 && c0 != 95 { return false }
+    let mut cnt: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(line, i)
+        if b == c0 { cnt = cnt + 1 }
+        else if b != 32 { return false }
+        i = i + 1
+    }
+    return cnt >= 3
+}
+
+/// Parses inline `[1.2]` / `[1.1.11]` citation pills and `$...$` inline TeX embeds from `raw_text`,
+/// returning `(clean_text, RichDocBlock with spans & embeds)`.
+fn mds_build_inline_rich_block(
+    block_id: u64,
+    kind: RichBlockKind,
+    raw_text: String,
+    font_px: f32,
+    weight: u32,
+    immutable: bool,
+    revision: u32,
+    mut next_embed_id: u32,
+) -> (RichDocBlock, u32) {
+    let n = byte_len(raw_text)
+    let sb = sb_new()
+    let mut out_bytes: u32 = 0
+    let embeds_tmp = Vec[(u32, u8, String)].try_owned_with_capacity(8) ?? Vec.new()
+    defer embeds_tmp.destroy()
+
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(raw_text, i)
+        // Detect `[digit(.digit)*]` CitationPill
+        if b == 91 && i + 2 < n && byte_at(raw_text, i + 1) >= 48 && byte_at(raw_text, i + 1) <= 57 {
+            let mut j = i + 1
+            let mut valid_cite = true
+            let mut close_pos: i64 = -1
+            while j < n {
+                let cj = byte_at(raw_text, j)
+                if cj == 93 {
+                    close_pos = j
+                    break
+                }
+                if !((cj >= 48 && cj <= 57) || cj == 46) {
+                    valid_cite = false
+                    break
+                }
+                j = j + 1
+            }
+            if valid_cite && close_pos > i + 1 {
+                let pill_lbl = slice_bytes_exact(raw_text, i, close_pos + 1)
+                embeds_tmp.push((out_bytes, 1, pill_lbl))
+                i = close_pos + 1
+                continue
+            }
+        }
+        // Detect `$expr$` inline math fallback (single `$`, non-empty, no space right after opening `$`)
+        if b == 36 && i + 2 < n && byte_at(raw_text, i + 1) != 36 && byte_at(raw_text, i + 1) != 32 {
+            let mut j = i + 1
+            let mut close_math: i64 = -1
+            while j < n {
+                if byte_at(raw_text, j) == 36 {
+                    close_math = j
+                    break
+                }
+                j = j + 1
+            }
+            if close_math > i + 1 {
+                let tex = slice_bytes_exact(raw_text, i + 1, close_math)
+                embeds_tmp.push((out_bytes, 2, tex))
+                i = close_math + 1
+                continue
+            }
+        }
+        // Strip simple `**` / `*` / `` ` `` emphasis markers into clean display text
+        if b == 96 {
+            i = i + 1
+            continue
+        }
+        if b == 42 && i + 1 < n && byte_at(raw_text, i + 1) == 42 {
+            i = i + 2
+            continue
+        }
+        sb_byte(sb, builtin.lossy_to[u8](b))
+        out_bytes = out_bytes + 1
+        i = i + 1
+    }
+
+    let clean = sb_finish(sb)
+    let spans = Vec[TextSpan].try_owned_with_capacity(2) ?? Vec.new()
+    if out_bytes > 0 {
+        spans.push(TextSpan {
+            byte_range: ByteRange { start: 0, end: out_bytes },
+            font_token: if weight >= 600 { 2 } else { 0 },
+            font_size: font_px,
+            weight: weight,
+        })
+    }
+    let mut blk = RichDocBlock {
+        block_id: block_id,
+        kind: kind,
+        text: clean,
+        spans: spans,
+        embeds: Vec.try_owned_with_capacity(4) ?? Vec.new(),
+        immutable: immutable,
+        revision: revision,
+        content_hash: 0,
+    }
+    let mut ei: i64 = 0
+    while ei < embeds_tmp.len() {
+        let (boff, ekind, lbl) = embeds_tmp.index_get(ei)
+        if ekind == 1 {
+            blk = blk.add_citation_pill(next_embed_id, boff, lbl, "cite://" + lbl)
+        } else {
+            blk = blk.add_inline_math_fallback(next_embed_id, boff, lbl)
+        }
+        next_embed_id = next_embed_id + 1
+        ei = ei + 1
+    }
+    if immutable {
+        blk.content_hash = fnv1a_text_hash(clean) ^ (builtin.to[u64](builtin.lossy_to[u32](embeds_tmp.len())) << 40)
+    }
+    return (blk, next_embed_id)
+}
+
+fn mds_replace_or_push_tail(raw: MdStreamRaw, blk: RichDocBlock, replace_mutable_tail: bool) -> void {
+    let n = raw.blocks.len()
+    if replace_mutable_tail && n > 0 {
+        let last = raw.blocks.index_get(n - 1)
+        if !last.immutable && last.block_id == blk.block_id {
+            last.destroy()
+            let _ = raw.blocks.set(n - 1, blk)
+            return
+        }
+    }
+    raw.blocks.push(blk)
+}
+
+fn mds_drop_unsealed_tail(raw: MdStreamRaw) -> void {
+    let n = raw.blocks.len()
+    if n > 0 && !raw.blocks.index_get(n - 1).immutable {
+        if let Some(old_blk) = raw.blocks.pop() {
+            old_blk.destroy()
+        }
+    }
+}
+
+fn mds_flush_paragraph(mut raw: MdStreamRaw, seal: bool) -> MdStreamRaw {
+    if byte_len(raw.para_acc) == 0 {
+        if seal { mds_drop_unsealed_tail(raw) }
+        return raw
+    }
+    raw.revision = raw.revision + 1
+    let n = raw.blocks.len()
+    let reuse_tail = n > 0 && !raw.blocks.index_get(n - 1).immutable &&
+                     match raw.blocks.index_get(n - 1).kind { .Paragraph => true, _ => false }
+    let bid = if reuse_tail {
+        raw.blocks.index_get(n - 1).block_id
+    } else {
+        let id = raw.next_block_id
+        raw.next_block_id = id + 1
+        id
+    }
+    let (blk, next_eid) = mds_build_inline_rich_block(
+        bid, RichBlockKind.Paragraph, raw.para_acc, raw.body_font_px, 400, seal, raw.revision, raw.next_embed_id
+    )
+    raw.next_embed_id = next_eid
+    mds_replace_or_push_tail(raw, blk, reuse_tail)
+    if seal {
+        raw.para_acc = ""
+    }
+    return raw
+}
+
+fn mds_sync_active_fence(mut raw: MdStreamRaw, seal: bool) -> MdStreamRaw {
+    if seal && byte_len(raw.fence_acc) == 0 && raw.fence_lines == 0 && raw.blocks.len() > 0 {
+        let last = raw.blocks.index_get(raw.blocks.len() - 1)
+        if last.immutable { return raw }
+        mds_drop_unsealed_tail(raw)
+        return raw
+    }
+    raw.revision = raw.revision + 1
+    let n = raw.blocks.len()
+    let reuse_tail = n > 0 && !raw.blocks.index_get(n - 1).immutable &&
+                     match raw.blocks.index_get(n - 1).kind { .CodeFence(_l, _c) => true, _ => false }
+    let bid = if reuse_tail {
+        raw.blocks.index_get(n - 1).block_id
+    } else {
+        let id = raw.next_block_id
+        raw.next_block_id = id + 1
+        id
+    }
+    let blk = RichDocBlock.code_fence(bid, raw.fence_lang, raw.fence_acc, seal, raw.mono_font_px, raw.revision)
+    mds_replace_or_push_tail(raw, blk, reuse_tail)
+    if seal {
+        raw.fence_acc = ""
+        raw.fence_lines = 0
+    }
+    return raw
+}
+
+fn mds_process_complete_line(mut raw: MdStreamRaw, raw_line: String) -> MdStreamRaw {
+    let line = mds_trim_cr(raw_line)
+    let llen = byte_len(line)
+
+    // Mode 1: Inside code fence (``` or ~~~) with O(1) linear chunk splitting at MAX_ACTIVE_FENCE_LINES
+    if raw.mode == 1 {
+        let fc = builtin.to[i64](raw.fence_char)
+        if llen >= 3 && byte_at(line, 0) == fc && byte_at(line, 1) == fc && byte_at(line, 2) == fc {
+            raw = mds_sync_active_fence(raw, true)
+            raw.mode = 0
+            raw.fence_lang = ""
+            return raw
+        }
+        if byte_len(raw.fence_acc) > 0 {
+            raw.fence_acc = raw.fence_acc + "\n" + line
+        } else {
+            raw.fence_acc = line
+        }
+        raw.fence_lines = raw.fence_lines + 1
+        if raw.fence_lines >= MAX_ACTIVE_FENCE_LINES {
+            // Seal upper 48-line chunk as immutable so Retained cache holds it and active tail stays O(1)!
+            raw = mds_sync_active_fence(raw, true)
+        } else {
+            raw = mds_sync_active_fence(raw, false)
+        }
+        return raw
+    }
+
+    // Mode 2: Inside `$$ ... $$` MathBlockFallback
+    if raw.mode == 2 {
+        if mds_starts_with(line, "$$") {
+            raw.revision = raw.revision + 1
+            let bid = raw.next_block_id
+            raw.next_block_id = bid + 1
+            raw.blocks.push(RichDocBlock.math_fallback(bid, raw.math_acc, raw.mono_font_px, true, raw.revision))
+            raw.math_acc = ""
+            raw.mode = 0
+            return raw
+        }
+        raw.math_acc = if byte_len(raw.math_acc) > 0 { raw.math_acc + "\n" + line } else { line }
+        return raw
+    }
+
+    // Mode 3: Inside `<thinking> ... </thinking>` CustomSlotBlock
+    if raw.mode == 3 {
+        if mds_starts_with(line, "</thinking>") {
+            raw.mode = 0
+            return raw
+        }
+        raw.thinking_lines = raw.thinking_lines + 1
+        return raw
+    }
+
+    // Mode 0: Normal block-level Markdown grammar
+    if llen == 0 {
+        raw = mds_flush_paragraph(raw, true)
+        return raw
+    }
+
+    // Opening `<thinking>` tag -> sibling Overlay CustomSlotBlock!
+    if mds_starts_with(line, "<thinking>") {
+        raw = mds_flush_paragraph(raw, true)
+        let bid = raw.next_block_id
+        raw.next_block_id = bid + 1
+        let skey: u64 = 0x74686b00 + bid
+        raw.thinking_slot_key = skey
+        raw.thinking_lines = 0
+        raw.blocks.push(RichDocBlock.custom_slot(bid, skey, "thinking", 44.0))
+        if !mds_starts_with(line, "<thinking></thinking>") {
+            raw.mode = 3
+        }
+        return raw
+    }
+
+    // Opening ``` or ~~~ code fence
+    if llen >= 3 && ((byte_at(line, 0) == 96 && byte_at(line, 1) == 96 && byte_at(line, 2) == 96) ||
+                     (byte_at(line, 0) == 126 && byte_at(line, 1) == 126 && byte_at(line, 2) == 126)) {
+        raw = mds_flush_paragraph(raw, true)
+        raw.mode = 1
+        raw.fence_char = builtin.lossy_to[u8](byte_at(line, 0))
+        raw.fence_lang = slice_bytes_exact(line, 3, llen)
+        raw.fence_acc = ""
+        raw.fence_lines = 0
+        return raw
+    }
+
+    // Opening `$$` math block
+    if mds_starts_with(line, "$$") {
+        raw = mds_flush_paragraph(raw, true)
+        if llen > 4 && byte_at(line, llen - 1) == 36 && byte_at(line, llen - 2) == 36 {
+            let expr = slice_bytes_exact(line, 2, llen - 2)
+            let bid = raw.next_block_id
+            raw.next_block_id = bid + 1
+            raw.blocks.push(RichDocBlock.math_fallback(bid, expr, raw.mono_font_px, true, 1))
+        } else {
+            raw.mode = 2
+            raw.math_acc = ""
+        }
+        return raw
+    }
+
+    // Thematic break (`---`, `***`)
+    if mds_is_thematic_break(line) {
+        raw = mds_flush_paragraph(raw, true)
+        let bid = raw.next_block_id
+        raw.next_block_id = bid + 1
+        raw.blocks.push(RichDocBlock {
+            block_id: bid,
+            kind: RichBlockKind.ThematicBreak,
+            text: "",
+            spans: Vec.try_owned_with_capacity(1) ?? Vec.new(),
+            embeds: Vec.try_owned_with_capacity(4) ?? Vec.new(),
+            immutable: true,
+            revision: 1,
+            content_hash: bid,
+        })
+        return raw
+    }
+
+    // ATX Heading `# ` .. `###### `
+    if byte_at(line, 0) == 35 {
+        let mut hashes: i64 = 0
+        while hashes < llen && hashes < 6 && byte_at(line, hashes) == 35 {
+            hashes = hashes + 1
+        }
+        if hashes < llen && byte_at(line, hashes) == 32 {
+            raw = mds_flush_paragraph(raw, true)
+            let htext = slice_bytes_exact(line, hashes + 1, llen)
+            let lvl = builtin.lossy_to[u8](hashes)
+            let scale: f32 = if lvl == 1 { 1.65 } else if lvl == 2 { 1.4 } else if lvl == 3 { 1.2 } else { 1.08 }
+            let bid = raw.next_block_id
+            raw.next_block_id = bid + 1
+            let (blk, next_eid) = mds_build_inline_rich_block(
+                bid, RichBlockKind.Heading { level: lvl }, htext, raw.body_font_px * scale, 700, true, 1, raw.next_embed_id
+            )
+            raw.next_embed_id = next_eid
+            raw.blocks.push(blk)
+            return raw
+        }
+    }
+
+    // BlockQuote `> `
+    if byte_at(line, 0) == 62 {
+        raw = mds_flush_paragraph(raw, true)
+        let start_off: i64 = if llen > 1 && byte_at(line, 1) == 32 { 2 } else { 1 }
+        let qtext = slice_bytes_exact(line, start_off, llen)
+        let bid = raw.next_block_id
+        raw.next_block_id = bid + 1
+        let (blk, next_eid) = mds_build_inline_rich_block(
+            bid, RichBlockKind.BlockQuote { depth: 1 }, qtext, raw.body_font_px, 400, true, 1, raw.next_embed_id
+        )
+        raw.next_embed_id = next_eid
+        raw.blocks.push(blk)
+        return raw
+    }
+
+    // Unordered list `- ` or `* `
+    if llen >= 2 && (byte_at(line, 0) == 45 || byte_at(line, 0) == 42) && byte_at(line, 1) == 32 {
+        raw = mds_flush_paragraph(raw, true)
+        let mut content_off: i64 = 2
+        let mut checked: Option[bool] = None
+        if llen >= 6 && byte_at(line, 2) == 91 && byte_at(line, 4) == 93 && byte_at(line, 5) == 32 {
+            let mark = byte_at(line, 3)
+            if mark == 120 || mark == 88 { checked = Some(true); content_off = 6 }
+            else if mark == 32 { checked = Some(false); content_off = 6 }
+        }
+        let ltext = "• " + slice_bytes_exact(line, content_off, llen)
+        let bid = raw.next_block_id
+        raw.next_block_id = bid + 1
+        let (blk, next_eid) = mds_build_inline_rich_block(
+            bid,
+            RichBlockKind.ListItem { ordered: false, ordinal: 0, depth: 0, checked: checked },
+            ltext,
+            raw.body_font_px,
+            400,
+            true,
+            1,
+            raw.next_embed_id,
+        )
+        raw.next_embed_id = next_eid
+        raw.blocks.push(blk)
+        return raw
+    }
+
+    // Table row `| ... |`
+    if llen >= 2 && byte_at(line, 0) == 124 {
+        raw = mds_flush_paragraph(raw, true)
+        let mut cols: u8 = 0
+        let mut k: i64 = 1
+        let one_u8: u8 = 1
+        while k < llen {
+            if byte_at(line, k) == 124 { cols = cols + one_u8 }
+            k = k + 1
+        }
+        let bid = raw.next_block_id
+        raw.next_block_id = bid + 1
+        let (blk, next_eid) = mds_build_inline_rich_block(
+            bid,
+            RichBlockKind.TableRow { is_header: false, col_count: if cols == 0 { one_u8 } else { cols } },
+            line,
+            raw.mono_font_px,
+            400,
+            true,
+            1,
+            raw.next_embed_id,
+        )
+        raw.next_embed_id = next_eid
+        raw.blocks.push(blk)
+        return raw
+    }
+
+    // Default: accumulate into active paragraph & update mutable TransientStream preview
+    if byte_len(raw.para_acc) > 0 {
+        raw.para_acc = raw.para_acc + " " + line
+    } else {
+        raw.para_acc = line
+    }
+    raw = mds_flush_paragraph(raw, false)
+    return raw
+}
+
+fn mds_refresh_live_partial_line(mut raw: MdStreamRaw) -> MdStreamRaw {
+    if byte_len(raw.line_buf) == 0 { return raw }
+    if raw.mode == 0 {
+        let preview = if byte_len(raw.para_acc) > 0 {
+            raw.para_acc + " " + mds_trim_cr(raw.line_buf)
+        } else {
+            mds_trim_cr(raw.line_buf)
+        }
+        if byte_len(preview) > 0 {
+            let saved = raw.para_acc
+            raw.para_acc = preview
+            raw = mds_flush_paragraph(raw, false)
+            raw.para_acc = saved
+        }
+    } else if raw.mode == 1 {
+        let saved_f = raw.fence_acc
+        raw.fence_acc = if byte_len(saved_f) > 0 { saved_f + "\n" + mds_trim_cr(raw.line_buf) } else { mds_trim_cr(raw.line_buf) }
+        raw = mds_sync_active_fence(raw, false)
+        raw.fence_acc = saved_f
+    }
+    return raw
+}
+
+pub struct KovaStreamMarkdown {
+    handle: usize,
+}
+
+impl KovaStreamMarkdown {
+    @io
+    pub fn create(body_font_px: f32, mono_font_px: f32) -> KovaStreamMarkdown {
+        let raw_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[MdStreamRaw]())) }
+        mds_store(raw_ptr, MdStreamRaw {
+            carry0: 0,
+            carry1: 0,
+            carry2: 0,
+            carry_len: 0,
+            line_buf: "",
+            blocks: Vec[RichDocBlock].new(),
+            next_block_id: 1,
+            next_embed_id: 1,
+            body_font_px: if body_font_px > 6.0 { body_font_px } else { 14.0 },
+            mono_font_px: if mono_font_px > 6.0 { mono_font_px } else { 13.0 },
+            mode: 0,
+            fence_char: 0,
+            fence_lang: "",
+            fence_acc: "",
+            fence_lines: 0,
+            math_acc: "",
+            thinking_slot_key: 0,
+            thinking_lines: 0,
+            para_acc: "",
+            revision: 0,
+        })
+        return KovaStreamMarkdown { handle: raw_ptr }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if self.handle == 0 { return }
+        let raw = mds_load(self.handle)
+        let blks = raw.blocks
+        let mut i: i64 = 0
+        while i < blks.len() {
+            blks.index_get(i).destroy()
+            i = i + 1
+        }
+        blks.destroy()
+        unsafe { kova_pal_free(self.handle) }
+    }
+
+    /// Feeds arbitrary raw byte chunks (handling 1..3 byte split UTF-8 sequences cleanly via 4-byte carryover!).
+    @io
+    pub fn feed_bytes(self, chunk_ptr: usize, chunk_len: i64) -> void {
+        if chunk_ptr == 0 || chunk_len <= 0 { return }
+        let mut raw = mds_load(self.handle)
+        let cl = builtin.to[i64](raw.carry_len)
+        let total = cl + chunk_len
+        let merged = unsafe { kova_pal_calloc(builtin.lossy_to[usize](total + 1), 1) }
+        defer unsafe { kova_pal_free(merged) }
+        if cl >= 1 { unsafe { ptr_store[u8](builtin.lossy_to[i64](merged), 0, raw.carry0) } }
+        if cl >= 2 { unsafe { ptr_store[u8](builtin.lossy_to[i64](merged.wrapping_add(1)), 0, raw.carry1) } }
+        if cl >= 3 { unsafe { ptr_store[u8](builtin.lossy_to[i64](merged.wrapping_add(2)), 0, raw.carry2) } }
+        let mut i: i64 = 0
+        while i < chunk_len {
+            let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](chunk_ptr.wrapping_add(builtin.lossy_to[usize](i))), 0) }
+            unsafe { ptr_store[u8](builtin.lossy_to[i64](merged.wrapping_add(builtin.lossy_to[usize](cl + i))), 0, b) }
+            i = i + 1
+        }
+
+        let rem = mds_trailing_incomplete_utf8(merged, total)
+        let valid_n = total - rem
+        raw.carry_len = builtin.lossy_to[u8](rem)
+        if rem >= 1 {
+            raw.carry0 = unsafe { ptr_load[u8](builtin.lossy_to[i64](merged.wrapping_add(builtin.lossy_to[usize](valid_n))), 0) }
+        }
+        if rem >= 2 {
+            raw.carry1 = unsafe { ptr_load[u8](builtin.lossy_to[i64](merged.wrapping_add(builtin.lossy_to[usize](valid_n + 1))), 0) }
+        }
+        if rem >= 3 {
+            raw.carry2 = unsafe { ptr_load[u8](builtin.lossy_to[i64](merged.wrapping_add(builtin.lossy_to[usize](valid_n + 2))), 0) }
+        }
+
+        if valid_n <= 0 {
+            mds_store(self.handle, raw)
+            return
+        }
+
+        // Scan `merged[0..valid_n]` for `\n` line boundaries
+        let mut seg_start: i64 = 0
+        let mut pos: i64 = 0
+        while pos < valid_n {
+            let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](merged.wrapping_add(builtin.lossy_to[usize](pos))), 0) }
+            if b == 10 {
+                let sb = sb_new()
+                sb_str(sb, raw.line_buf)
+                let mut k = seg_start
+                while k < pos {
+                    let kb = unsafe { ptr_load[u8](builtin.lossy_to[i64](merged.wrapping_add(builtin.lossy_to[usize](k))), 0) }
+                    sb_byte(sb, kb)
+                    k = k + 1
+                }
+                raw.line_buf = ""
+                let full_line = sb_finish(sb)
+                raw = mds_process_complete_line(raw, full_line)
+                seg_start = pos + 1
+            }
+            pos = pos + 1
+        }
+
+        if seg_start < valid_n {
+            let sb = sb_new()
+            sb_str(sb, raw.line_buf)
+            let mut k = seg_start
+            while k < valid_n {
+                let kb = unsafe { ptr_load[u8](builtin.lossy_to[i64](merged.wrapping_add(builtin.lossy_to[usize](k))), 0) }
+                sb_byte(sb, kb)
+                k = k + 1
+            }
+            raw.line_buf = sb_finish(sb)
+        }
+        raw = mds_refresh_live_partial_line(raw)
+        mds_store(self.handle, raw)
+    }
+
+    @io
+    pub fn feed_str(self, chunk: String) -> void {
+        let n = byte_len(chunk)
+        if n <= 0 { return }
+        let scratch = unsafe { kova_pal_calloc(builtin.lossy_to[usize](n + 1), 1) }
+        defer unsafe { kova_pal_free(scratch) }
+        let mut i: i64 = 0
+        while i < n {
+            unsafe { ptr_store[u8](builtin.lossy_to[i64](scratch.wrapping_add(builtin.lossy_to[usize](i))), 0, builtin.lossy_to[u8](byte_at(chunk, i))) }
+            i = i + 1
+        }
+        self.feed_bytes(scratch, n)
+    }
+
+    /// Flushes any trailing partial line and seals all remaining open blocks as `immutable = true`.
+    @io
+    pub fn finalize(self) -> void {
+        let mut raw = mds_load(self.handle)
+        raw.carry_len = 0
+        if byte_len(raw.line_buf) > 0 {
+            let tail = raw.line_buf
+            raw.line_buf = ""
+            raw = mds_process_complete_line(raw, tail)
+        }
+        if raw.mode == 1 {
+            if byte_len(raw.fence_acc) > 0 || (raw.blocks.len() > 0 && !raw.blocks.index_get(raw.blocks.len() - 1).immutable) {
+                raw = mds_sync_active_fence(raw, true)
+            }
+            raw.mode = 0
+        } else if raw.mode == 2 {
+            let bid = raw.next_block_id
+            raw.next_block_id = bid + 1
+            raw.blocks.push(RichDocBlock.math_fallback(bid, raw.math_acc, raw.mono_font_px, true, raw.revision + 1))
+            raw.math_acc = ""
+            raw.mode = 0
+        } else {
+            raw = mds_flush_paragraph(raw, true)
+        }
+        mds_store(self.handle, raw)
+    }
+
+    pub fn blocks(self) -> Vec[RichDocBlock] {
+        return mds_load(self.handle).blocks
+    }
+
+    pub fn block_count(self) -> i64 {
+        return mds_load(self.handle).blocks.len()
+    }
+
+    pub fn carry_len(self) -> u8 {
+        return mds_load(self.handle).carry_len
+    }
+
+    pub fn immutable_block_count(self) -> i64 {
+        let blks = mds_load(self.handle).blocks
+        let mut cnt: i64 = 0
+        let mut i: i64 = 0
+        while i < blks.len() {
+            if blks.index_get(i).immutable { cnt = cnt + 1 }
+            i = i + 1
+        }
+        return cnt
+    }
+}
