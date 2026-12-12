@@ -41,9 +41,10 @@ Never retain a graph or registry in a worker after teardown.
    failed spawn, error or cancellation. A worker may produce a result long
    before it finishes using its buffers. Retain the ticket through that gap.
 4. `close` blocks admission and publication throughout the subtree.
-   Signal cancellation via the existing task manager and detach event sources.
+   Linked supervisors receive runtime cancellation once. Detach event
+   sources and signal any work managed outside the registry.
    Wait for children and external cleanup, then `retire` from leaves to root.
-   `snapshot` reports direct children, local pending work and effective phase.
+   `snapshot` reports direct children, linked groups, local work and phase.
    Ancestor checks take time proportional to nesting depth.
 5. Drop all callbacks and handles before the owner calls `destroy` exactly
    once. Never use copies afterwards.
@@ -110,7 +111,13 @@ job state by handle and read group totals through `usage()`. Publish through
 `claim` before joining. A join closes the owner and waits for the batch.
 For external work, the provider must call `external_final` after its last
 access. The budget is released when both events have occurred. Do not
-manually finish a supervised job. Drive a local manager before joining.
+manually finish a supervised job. Drive a local manager before joining. On disconnect call
+`app.close(connection)` once. The registry scans linked groups and sends
+cancellation through their TaskScopes, including nested sessions. A normal
+join unlinks its own handle first, so it can drain without self-canceling.
+The group count is bounded by `max_scopes`. Destroy every supervisor before
+destroying its registry or manager. An empty group still pins its owner
+until join or destruction.
 
 ## Writing a component
 

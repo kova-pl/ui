@@ -4,7 +4,7 @@ package x.app.supervisor
 
 import std.collections.{SlotKey, SlotMap, Vec}
 import std.task.{TaskEntry, TaskMgr, TaskScope}
-import x.app.scope.{AppScopes, ScopeId, WorkTicket}
+import x.app.scope.{AppScopes, ScopeId, TaskLink, WorkTicket}
 
 pub enum ResourceClass { Session, Background, Pool, External }
 pub enum AdmissionError { Invalid, Closed, Capacity, Spawn }
@@ -35,6 +35,7 @@ pub struct Supervisor {
     owner: ScopeId,
     resource: ResourceClass,
     tasks: TaskScope,
+    link: TaskLink,
     jobs: SlotMap[Job],
     ledger: Vec[Usage],
     limit: i64,
@@ -47,19 +48,29 @@ impl Supervisor {
                   manager: TaskMgr, limit: i64, bytes: i64) -> Result[Supervisor, AdmissionError] {
         if limit <= 0 || limit > 4294967296 || bytes < 0 { return Err(AdmissionError.Invalid) }
         if !app.is_open(owner) { return Err(AdmissionError.Closed) }
+        let tasks = TaskScope.create(manager, 0)
+        let link = app.link_tasks(owner, tasks) catch {
+            tasks.destroy()
+            return Err(AdmissionError.Capacity)
+        }
         let ledger = Vec[Usage].with_capacity(1)
         ledger.push(Usage {})
         return Ok(Supervisor {
             app: app, owner: owner, resource: resource,
-            tasks: TaskScope.create(manager, 0), jobs: SlotMap[Job].with_capacity(limit),
+            tasks: tasks, link: link, jobs: SlotMap[Job].with_capacity(limit),
             ledger: ledger, limit: limit, byte_limit: bytes,
         })
     }
 
-    pub fn usage(self) -> Usage { return self.ledger.index_get(0) }
+    pub fn usage(self) -> Usage {
+        let usage = self.ledger.index_get(0)
+        if self.app.canceled(self.link) { return Usage { canceled: usage.jobs, ..usage } }
+        return usage
+    }
 
     pub fn inspect(self, id: JobId) -> Option[JobSnapshot] {
         let job = self.jobs.get(id.key) ?? { return None }
+        if self.app.canceled(self.link) { return Some(JobSnapshot { canceled: true, ..job.state }) }
         return Some(job.state)
     }
 
@@ -132,39 +143,27 @@ impl Supervisor {
         return true
     }
 
-    // Call for each supervisor underneath a closing owner, before join.
+    // An ancestor disconnect takes the same route via AppScopes.close.
     @io
-    pub fn cancel(self) -> void {
-        let _ = self.app.close(self.owner)
-        self.tasks.cancel()
-        let mut usage = self.usage()
-        let mut i: i64 = 0
-        while i < self.limit {
-            if let Some(key) = self.jobs.key_at(i) {
-                if let Some(job) = self.jobs.get(key) {
-                    if !job.state.canceled && !job.state.joined {
-                        let state = JobSnapshot { canceled: true, ..job.state }
-                        let _ = self.jobs.set(key, Job { ticket: job.ticket, state: state })
-                        usage.canceled += 1
-                    }
-                }
-            }
-            i += 1
-        }
-        let _ = self.ledger.set(0, usage)
-    }
+    pub fn cancel(self) -> void { let _ = self.app.close(self.owner) }
 
     // A batch lives through join, even when individual tasks have returned.
     // Drive a local manager from outside its children before joining.
     @io
     pub fn join(self) -> i64 {
+        // Remove our own handle before closing admission for a graceful join.
+        // Preserve cancellation facts until the final provider receipt.
+        let canceled = self.app.canceled(self.link)
+        let usage = self.usage()
+        let _ = self.ledger.set(0, usage)
+        let _ = self.app.unlink_tasks(self.link)
         let _ = self.app.close(self.owner)
         let result = self.tasks.join()
         let mut i: i64 = 0
         while i < self.limit {
             if let Some(key) = self.jobs.key_at(i) {
                 if let Some(job) = self.jobs.get(key) {
-                    let state = JobSnapshot { joined: true, ..job.state }
+                    let state = JobSnapshot { joined: true, canceled: canceled || job.state.canceled, ..job.state }
                     self.update(key, Job { ticket: job.ticket, state: state })
                 }
             }
@@ -176,6 +175,7 @@ impl Supervisor {
     @io
     pub fn destroy(self) -> void {
         assert(self.jobs.is_empty())
+        let _ = self.app.unlink_tasks(self.link)
         let ledger = self.ledger
         let jobs = self.jobs
         let tasks = self.tasks
