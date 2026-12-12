@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(desktop_link_test LANGUAGES C CXX)
+find_package(KovaDesktop CONFIG REQUIRED)
+add_executable(desktop_link_test check.c)
+target_link_libraries(desktop_link_test PRIVATE KovaUI::Desktop)
+enable_testing()
+add_test(NAME abi COMMAND desktop_link_test)
