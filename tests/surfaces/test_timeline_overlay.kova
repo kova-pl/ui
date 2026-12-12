@@ -1,0 +1,402 @@
+//! End-to-end verification & 4K@120Hz performance gate for M4 Wave-2 Surfaces, Agent Views & Pure-Kova UAX.
+
+package tests.surfaces.test_timeline_overlay
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_len, contains}
+import std.time.{Instant}
+import x.infra.compositor.scene_core.{
+    SceneApplyStatsC,
+    SceneRectC,
+    VirtualAxItemC,
+    kova_scene_agent_snapshot_json,
+    kova_scene_apply_mount_batch,
+    kova_scene_create,
+    kova_scene_destroy,
+    kova_scene_set_virtual_ax_subtree,
+}
+import x.infra.text.unicode_bidi.{analyze_uax_str, kova_unicode_analyze_utf8}
+import x.infra.text.unicode_grapheme.{count_uax29_graphemes_str, is_east_asian_wide}
+import x.infra.text.unicode_linebreak.{count_uax14_line_breaks_str}
+import x.pal.sys.{alloc_cstr, kova_pal_calloc, kova_pal_free, ptr_to_string_len}
+import x.ui.agent_views.computer_use_overlay.{ComputerUseOverlay, ComputerUseStep, GuiActionKind}
+import x.ui.agent_views.trace_waterfall.{AgentTraceEvent, AgentTraceKind, AgentTraceWaterfall}
+import x.ui.canvas.{Canvas}
+import x.ui.surfaces.annotation_overlay.{
+    AnnotationArrowCurve,
+    AnnotationBoxItem,
+    OverlayViewportTransform,
+    SceneAnnotationOverlay,
+    SpotlightCutout,
+}
+import x.ui.surfaces.timeline_lane.{
+    ConnectorStyle,
+    TIMELINE_DIRTY_PAINT,
+    TimelineDependencyEdge,
+    TimelineIntervalSpan,
+    TimelineLaneDef,
+    TimelineLaneSurface,
+}
+import x.ui.surfaces.types.{SurfaceThemeTokens}
+import x.ui.surfaces.waveform_strip.{WaveformStripSurface}
+import x.ui.text_layout.{Rect}
+
+extern "C" fn keel_arena_create(budget: i64) -> i64
+extern "C" fn keel_arena_destroy(arena: i64) -> void
+extern "C" fn keel_mem_push(mgr: i64) -> void
+extern "C" fn keel_mem_pop() -> void
+
+fn m4_abs_f32(v: f32) -> f32 {
+    let zero_f32: f32 = 0.0
+    return if v < zero_f32 { zero_f32 - v } else { v }
+}
+
+fn write_u32_word(base: usize, word_idx: usize, val: u32) -> void {
+    unsafe { ptr_store[u32](builtin.lossy_to[i64](base.wrapping_add(word_idx.wrapping_mul(4))), 0, val) }
+}
+
+fn test_pure_kova_uax_oracle_t() -> void {
+    let mixed = "Kova 终端 مرحبا 👨‍👩‍👧"
+    assert_eq(count_uax29_graphemes_str(mixed), 15)
+    let res = analyze_uax_str(mixed)
+    assert_eq(res.grapheme_clusters_uax29, 15)
+    assert_msg(res.line_break_ops_uax14 >= 5, "UAX #14 identifies CJK & space line breaks")
+    assert_msg(res.bidi_visual_runs_uax9 >= 2 && res.has_rtl_runs, "UAX #9 detects mixed LTR + Arabic RTL runs")
+
+    let cstr = alloc_cstr(mixed)
+    let out_buf = unsafe { kova_pal_calloc(1, 32) }
+    assert_msg(cstr != 0 && out_buf != 0, "alloc UAX C11 test buffer")
+    let ok = kova_unicode_analyze_utf8(cstr, builtin.lossy_to[usize](byte_len(mixed)), out_buf)
+    assert_msg(ok, "kova_unicode_analyze_utf8 returned true")
+    let g29 = unsafe { ptr_load[u32](builtin.lossy_to[i64](out_buf), 0) }
+    let l14 = unsafe { ptr_load[u32](builtin.lossy_to[i64](out_buf) + 4, 0) }
+    let b9 = unsafe { ptr_load[u32](builtin.lossy_to[i64](out_buf) + 8, 0) }
+    assert_eq(g29, 15)
+    assert_msg(l14 >= 5 && b9 >= 2, "C11 UAX analysis fields populated")
+    unsafe {
+        kova_pal_free(cstr)
+        kova_pal_free(out_buf)
+    }
+
+    assert_eq(count_uax29_graphemes_str("🇯🇵🇺🇸"), 2)
+    assert_eq(count_uax29_graphemes_str("👋🏽"), 1)
+    assert_eq(count_uax14_line_breaks_str("好。"), 1)
+    assert_eq(count_uax14_line_breaks_str("好世"), 2)
+
+    assert_msg(!is_east_asian_wide(0x0041), "ASCII 'A' narrow")
+    assert_msg(is_east_asian_wide(0x4e2d), "CJK '中' wide")
+    assert_msg(is_east_asian_wide(0x1f642), "Emoji '🙂' wide")
+}
+
+fn test_timeline_10k_4k_120hz_gate() -> void {
+    let tl = TimelineLaneSurface.create(3840.0, 2160.0, 0.0, 10000000.0)
+    defer tl.destroy()
+
+    let lanes = Vec[TimelineLaneDef].new()
+    defer lanes.destroy()
+    let mut l: u32 = 0
+    while l < 16 {
+        let one_u8: u8 = 1
+        let zero_u8: u8 = 0
+        lanes.push(TimelineLaneDef {
+            lane_id: l,
+            parent_lane_id: if l >= 8 { Some(0) } else { None },
+            depth: if l >= 8 { one_u8 } else { zero_u8 },
+            collapsed: false,
+            row_height_px: 24.0,
+            title: "Worker Lane " + fmt_i64(builtin.to[i64](l)),
+        })
+        l = l + 1
+    }
+    tl.set_lanes(lanes)
+
+    let spans = Vec[TimelineIntervalSpan].with_capacity(10000)
+    defer spans.destroy()
+    let mut i: i64 = 0
+    while i < 10000 {
+        let start_us = builtin.lossy_to[f64](i) * 1000.0
+        let lane = builtin.lossy_to[u32](i & 15)
+        let is_live = i >= 9984
+        spans.push(TimelineIntervalSpan {
+            span_id: builtin.lossy_to[u64](i + 1),
+            lane_id: lane,
+            start_us: start_us,
+            end_us: if is_live { None } else { Some(start_us + 450.0) },
+            label: "span",
+            color_rgba: if is_live { 0x22c55eff } else { 0x38bdf8ff },
+        })
+        i = i + 1
+    }
+    tl.set_spans(spans, 10005000.0)
+    tl.zoom_at_pointer(3600.0, 0.08)
+
+    let _ = tl.cull_and_build_commands(false)
+
+    let mut total_ns: u64 = 0
+    let mut tick: i64 = 0
+    while tick < 20 {
+        let now_us = 10010000.0 + builtin.lossy_to[f64](tick) * 8333.0
+        let t0 = Instant.now()
+        let dirty = tl.advance_live_clock(now_us)
+        let stats = tl.cull_and_build_commands(false)
+        let dt = t0.elapsed_ns()
+        assert_eq(dirty, TIMELINE_DIRTY_PAINT)
+        assert_eq(stats.dirty_tree_count, 0)
+        assert_eq(stats.live_open_spans, 16)
+        assert_msg(stats.visible_spans_emitted > 0 && stats.culled_spans > 8500, "1D interval pruning active")
+        total_ns = total_ns + dt
+        tick = tick + 1
+    }
+    let avg_ns = total_ns / 20
+    assert_msg(avg_ns < 400000, "10,000-span 4K@120Hz cull + command build must average < 0.4ms (400,000 ns)")
+    assert_eq(tl.dirty_tree_total(), 0)
+
+    let small_canvas = Canvas.create(360, 140) catch { assert_msg(false, "create timeline canvas"); return }
+    defer small_canvas.destroy()
+    let edges = Vec[TimelineDependencyEdge].new()
+    defer edges.destroy()
+    edges.push(TimelineDependencyEdge {
+        from_span_id: 9985,
+        to_span_id: 9986,
+        style: ConnectorStyle.CubicBezier,
+    })
+    tl.set_dependency_edges(edges)
+    let _ = tl.set_crosshair_scrub(260.0, true)
+    let rstats = tl.render_offscreen(small_canvas, SurfaceThemeTokens {})
+    assert_eq(rstats.dirty_tree_count, 0)
+}
+
+fn test_annotation_overlay_hidpi_hit_test_and_ax() -> void {
+    let ov = SceneAnnotationOverlay.create()
+    defer ov.destroy()
+
+    let focus_norm = Rect { x: 0.25, y: 0.20, w: 0.30, h: 0.25 }
+    ov.add_box(AnnotationBoxItem {
+        item_id: 77,
+        badge_number: 1,
+        norm_rect: focus_norm,
+        label: "Submit PR Button",
+    })
+    ov.set_spotlight(SpotlightCutout {
+        enabled: true,
+        norm_focus_rect: focus_norm,
+        dim_rgba: 0x000000c0,
+    })
+    ov.add_bezier_arrow(AnnotationArrowCurve {
+        arrow_id: 88,
+        start_nx: 0.10,
+        start_ny: 0.10,
+        ctrl1_nx: 0.20,
+        ctrl1_ny: 0.10,
+        ctrl2_nx: 0.20,
+        ctrl2_ny: 0.25,
+        end_nx: 0.25,
+        end_ny: 0.25,
+        label: "Move cursor to Submit",
+    })
+    ov.trigger_click_ripple(99, 0.40, 0.32, "Click Submit", 0xf43f5eff)
+    let _ = ov.step_springs(0.016)
+    let _ = ov.step_springs(0.016)
+
+    let xf_1x = OverlayViewportTransform {
+        origin_x_px: 20.0,
+        origin_y_px: 10.0,
+        width_px: 300.0,
+        height_px: 200.0,
+        dpi_scale: 1.0,
+    }
+    let sr_1x = xf_1x.norm_to_screen_rect(focus_norm)
+    assert_msg(m4_abs_f32(sr_1x.x - 95.0) <= 0.5 && m4_abs_f32(sr_1x.y - 50.0) <= 0.5, "1.0x screen projection <=0.5px")
+    assert_eq(ov.hit_test_box(xf_1x, 95.2, 50.2) ?? 0, 77)
+    assert_eq(ov.hit_test_box(xf_1x, 94.0, 50.2) ?? 0, 0)
+
+    let xf_2x_crop = OverlayViewportTransform {
+        origin_x_px: 15.25,
+        origin_y_px: 24.75,
+        width_px: 400.0,
+        height_px: 300.0,
+        dpi_scale: 2.0,
+        crop_norm: Rect { x: 0.10, y: 0.10, w: 0.50, h: 0.50 },
+    }
+    let sr_2x = xf_2x_crop.norm_to_screen_rect(focus_norm)
+    assert_msg(m4_abs_f32(sr_2x.x - 135.25) <= 0.5 && m4_abs_f32(sr_2x.y - 84.75) <= 0.5, "2.0x cropped projection <=0.5px")
+    assert_eq(ov.hit_test_box(xf_2x_crop, 136.0, 86.0) ?? 0, 77)
+    assert_eq(ov.hit_test_box(xf_2x_crop, 10.0, 86.0) ?? 0, 0)
+
+    let cv = Canvas.create(200, 160) catch { assert_msg(false, "create overlay canvas"); return }
+    defer cv.destroy()
+    let xf_cv = OverlayViewportTransform {
+        origin_x_px: 0.0,
+        origin_y_px: 0.0,
+        width_px: 200.0,
+        height_px: 160.0,
+        dpi_scale: 1.0,
+    }
+    let drawn_cnt = ov.render_offscreen(cv, xf_cv)
+    assert_eq(drawn_cnt, 4)
+    let dim_px = cv.pixel_at(10, 140) ?? 0
+    let cut_px = cv.pixel_at(62, 50) ?? 0
+    assert_msg((dim_px & 0xff) >= 150, "EvenOdd spotlight dims outside focus rect")
+    assert_eq(cut_px & 0xff, 0)
+
+    // Project VirtualAxBadges into SceneCore and verify x.ui.agent snapshot reads them!
+    let badges = ov.virtual_ax_badges()
+    assert_eq(badges.len(), 3)
+    let scene = kova_scene_create(0)
+    defer kova_scene_destroy(scene)
+
+    let stats_addr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[SceneApplyStatsC]())) }
+    defer unsafe { kova_pal_free(stats_addr) }
+    let b_mount = unsafe { kova_pal_calloc(26, 4) }
+    defer unsafe { kova_pal_free(b_mount) }
+    write_u32_word(b_mount, 0, 0x31424d4b)
+    write_u32_word(b_mount, 1, 1)
+    write_u32_word(b_mount, 2, 104)
+    write_u32_word(b_mount, 3, 2)
+    let create_hdr: u32 = (6 << 8) | (1 << 16)
+    write_u32_word(b_mount, 4, create_hdr)
+    write_u32_word(b_mount, 5, 42)
+    write_u32_word(b_mount, 15, 5)
+    write_u32_word(b_mount, 16, 42)
+    let zf: f32 = 0.0
+    let wf: f32 = 200.0
+    let hf: f32 = 160.0
+    write_u32_word(b_mount, 17, builtin.bitcast[u32](zf))
+    write_u32_word(b_mount, 18, builtin.bitcast[u32](zf))
+    write_u32_word(b_mount, 19, builtin.bitcast[u32](wf))
+    write_u32_word(b_mount, 20, builtin.bitcast[u32](hf))
+    assert_eq(kova_scene_apply_mount_batch(scene, b_mount, 104, stats_addr), 0)
+
+    let ax_c_buf = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[VirtualAxItemC]())) }
+    let b0 = badges.index_get(0)
+    let k_cstr = alloc_cstr(b0.stable_key)
+    let l_cstr = alloc_cstr(b0.label)
+    let v_cstr = alloc_cstr(b0.value)
+    defer {
+        unsafe {
+            kova_pal_free(k_cstr)
+            kova_pal_free(l_cstr)
+            kova_pal_free(v_cstr)
+            kova_pal_free(ax_c_buf)
+        }
+    }
+    unsafe {
+        ptr_store[VirtualAxItemC](builtin.lossy_to[i64](ax_c_buf), 0, VirtualAxItemC {
+            virtual_id: b0.virtual_id,
+            role: b0.role_code,
+            heading_level: b0.heading_level,
+            flags: 1,
+            local_bounds: SceneRectC {
+                x: b0.local_bounds.x,
+                y: b0.local_bounds.y,
+                w: b0.local_bounds.w,
+                h: b0.local_bounds.h,
+            },
+            stable_key_utf8: k_cstr,
+            stable_key_len: builtin.lossy_to[u32](byte_len(b0.stable_key)),
+            label_utf8: l_cstr,
+            label_len: builtin.lossy_to[u32](byte_len(b0.label)),
+            value_utf8: v_cstr,
+            value_len: builtin.lossy_to[u32](byte_len(b0.value)),
+        })
+    }
+    assert_msg(kova_scene_set_virtual_ax_subtree(scene, 42, ax_c_buf, 1), "project overlay VirtualAX into SceneCore")
+    let n_snap = kova_scene_agent_snapshot_json(scene, 0, 0)
+    let snap_buf = unsafe { kova_pal_calloc(1, n_snap.wrapping_add(2)) }
+    defer unsafe { kova_pal_free(snap_buf) }
+    let _ = kova_scene_agent_snapshot_json(scene, snap_buf, n_snap.wrapping_add(2))
+    let snap_json = ptr_to_string_len(snap_buf, n_snap)
+    assert_msg(contains(snap_json, "Submit PR Button"), "SceneAnnotationOverlay VirtualAX readable in agent snapshot")
+}
+
+fn test_wave2_agent_views_and_waveform() -> void {
+    let wf = WaveformStripSurface.create(160.0, 32.0)
+    defer wf.destroy()
+    let sample_peaks: [8]f32 = [0.15, 0.4, 0.85, 0.6, 0.95, 0.5, 0.3, 0.7]
+    wf.set_peaks(sample_peaks[0..8])
+    let wf_cv = Canvas.create(160, 32) catch { assert_msg(false, "create waveform canvas"); return }
+    defer wf_cv.destroy()
+    let bars = wf.render_offscreen(wf_cv, 0.65, true, SurfaceThemeTokens {})
+    assert_eq(bars, 8)
+    assert_eq(wf.virtual_ax_badges().len(), 1)
+
+    let wf_trace = AgentTraceWaterfall.create(640.0, 180.0, 0.0, 50000.0)
+    defer wf_trace.destroy()
+    let lanes = Vec[TimelineLaneDef].new()
+    defer lanes.destroy()
+    lanes.push(TimelineLaneDef { lane_id: 0, title: "Main Orchestrator" })
+    lanes.push(TimelineLaneDef { lane_id: 1, title: "Subagent Worker" })
+    wf_trace.set_agent_lanes(lanes)
+
+    let events = Vec[AgentTraceEvent].new()
+    defer events.destroy()
+    events.push(AgentTraceEvent {
+        event_id: 101,
+        lane_id: 0,
+        kind: AgentTraceKind.ModelTurn,
+        title: "Plan Wave 2",
+        start_us: 1000.0,
+        end_us: Some(12000.0),
+    })
+    events.push(AgentTraceEvent {
+        event_id: 102,
+        lane_id: 1,
+        kind: AgentTraceKind.ToolCall,
+        title: "kova test",
+        start_us: 12500.0,
+        end_us: None,
+        depends_on_event_id: Some(101),
+    })
+    wf_trace.bind_trace_events(events, 30000.0)
+    let _ = wf_trace.tick_live(38000.0)
+    let tr_cv = Canvas.create(640, 180) catch { assert_msg(false, "create trace canvas"); return }
+    defer tr_cv.destroy()
+    let tr_stats = wf_trace.render_offscreen(tr_cv, SurfaceThemeTokens {})
+    assert_eq(tr_stats.visible_spans_emitted, 2)
+    assert_eq(tr_stats.live_open_spans, 1)
+
+    let cu = ComputerUseOverlay.create()
+    defer cu.destroy()
+    let steps = Vec[ComputerUseStep].new()
+    defer steps.destroy()
+    steps.push(ComputerUseStep {
+        step_id: 1,
+        kind: GuiActionKind.InspectTarget,
+        target_norm_rect: Rect { x: 0.1, y: 0.1, w: 0.2, h: 0.12 },
+        label: "Search Input",
+        confidence_pct: 98,
+    })
+    steps.push(ComputerUseStep {
+        step_id: 2,
+        kind: GuiActionKind.LeftClick,
+        target_norm_rect: Rect { x: 0.55, y: 0.45, w: 0.25, h: 0.15 },
+        label: "Confirm Dialog",
+        confidence_pct: 99,
+        prev_norm_x: Some(0.2),
+        prev_norm_y: Some(0.16),
+    })
+    cu.load_steps(steps, true)
+    let _ = cu.step_motion(0.016)
+    let cu_cv = Canvas.create(320, 240) catch { assert_msg(false, "create computer use canvas"); return }
+    defer cu_cv.destroy()
+    let cu_xf = OverlayViewportTransform { width_px: 320.0, height_px: 240.0, dpi_scale: 1.0 }
+    let cu_prims = cu.render_offscreen(cu_cv, cu_xf)
+    assert_msg(cu_prims >= 4, "ComputerUseOverlay renders spotlight, boxes, arrow, and ripple")
+    assert_eq(cu.hit_test_target(cu_xf, 200.0, 120.0) ?? 0, 2)
+}
+
+fn main() -> void {
+    let bench_arena = unsafe { keel_arena_create(67108864) }
+    unsafe { keel_mem_push(bench_arena) }
+    defer {
+        unsafe {
+            keel_mem_pop()
+            keel_arena_destroy(bench_arena)
+        }
+    }
+    test_pure_kova_uax_oracle_t()
+    test_timeline_10k_4k_120hz_gate()
+    test_annotation_overlay_hidpi_hit_test_and_ax()
+    test_wave2_agent_views_and_waveform()
+}

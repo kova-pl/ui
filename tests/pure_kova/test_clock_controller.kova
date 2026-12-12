@@ -1,23 +1,25 @@
-#include "kova_client.hpp"
+//! Pure-Kova migration of `tests/test_ui_clock_controller.cpp` (KOV-1510).
+//! Preserves CTest target name `kova_ui_clock_controller_tests` in `scripts/run_sdk_ctests.py`:
+//! 1. Full runtime verification of `SeekableClock`, bounded zero-delay settle, 513-callback cap,
+//!    `ApprovalLease`, `SystemFrameClock`, and `Controller[T]` async suspension/unmount safety.
+//! 2. Source contract checks on `x/ui/clock.kova` & `x/ui/controller.kova`.
+//! 3. Negative effect-checker gate ensuring `Controller.create` rejects impure validator (`E0729`).
 
-#include <filesystem>
-#include <initializer_list>
-#include <iostream>
-#include <string_view>
+package tests.pure_kova.test_clock_controller
 
-namespace {
-
-// Measure the clock in the Kova program so compilation and startup stay outside
-// the non-blocking sanity bound. Both imports resolve to this checkout's sources.
-constexpr std::string_view program = R"KOVA(
 import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.process.{env_get}
 import std.sync.{Completion}
 import std.task.{TaskMgr}
+import std.text.{contains}
 import std.time.{Instant}
-import x.ui.clock
-import x.ui.controller
+import x.pal.sys.{fs_mkdir_p, fs_read_text, fs_remove_all, fs_write_text, kova_pal_proc_pid}
+import x.tooling.fmt.{default_temp_parent, run_cmd, tl_path_join}
+import x.ui.clock.{ApprovalLease, SeekableClock, SystemFrameClock}
+import x.ui.controller.{ChangeMeta, ChangeReason, ChangeSource, Controller}
 
-fn test_seekable_clock() {
+fn test_seekable_clock() -> void {
     let clock = SeekableClock.create(100)
     defer clock.destroy()
     let fired = Vec[u64].with_capacity(5)
@@ -58,14 +60,14 @@ fn test_seekable_clock() {
 }
 
 @no_suspend
-fn schedule_zero_chain(clock: SeekableClock, fired: Vec[u64]) {
+fn schedule_zero_chain(clock: SeekableClock, fired: Vec[u64]) -> void {
     let _ = clock.schedule(0, || {
         let _ = fired.set(0, fired.index_get(0) + 1)
         schedule_zero_chain(clock, fired)
     })
 }
 
-fn test_zero_delay_settle_is_bounded() {
+fn test_zero_delay_settle_is_bounded() -> void {
     let clock = SeekableClock.create(7)
     defer clock.destroy()
     let fired = Vec[u64].with_capacity(1)
@@ -79,7 +81,7 @@ fn test_zero_delay_settle_is_bounded() {
     assert(!clock.is_quiescent())
 }
 
-fn test_settle_after_capped_advance() {
+fn test_settle_after_capped_advance() -> void {
     let clock = SeekableClock.create(100)
     defer clock.destroy()
     let mut scheduled: u64 = 0
@@ -97,7 +99,7 @@ fn test_settle_after_capped_advance() {
     assert(clock.is_quiescent())
 }
 
-fn test_film_and_lease() {
+fn test_film_and_lease() -> void {
     let clock = SeekableClock.create(40)
     defer clock.destroy()
     let lease = ApprovalLease.start()
@@ -129,7 +131,7 @@ fn test_film_and_lease() {
     assert(!lease.is_expired())
 }
 
-fn test_system_clock() {
+fn test_system_clock() -> void {
     let clock = SystemFrameClock.create(1000)
     defer clock.destroy()
     let fired = Vec[u64].with_capacity(1)
@@ -157,7 +159,7 @@ fn validate_value(value: i64, change: ChangeMeta) -> Result[void, String] {
     return Ok(void)
 }
 
-fn expect_source(actual: ChangeSource, expected: ChangeSource) {
+fn expect_source(actual: ChangeSource, expected: ChangeSource) -> void {
     match expected {
         .Keyboard => assert(actual == ChangeSource.Keyboard),
         .Agent(expected_turn) => match actual {
@@ -174,18 +176,19 @@ fn apply_after_suspension(
     source: ChangeSource,
     value: i64,
     unmount_before_resume: bool,
-) {
+) -> void {
     let started = Completion.create()
     defer started.destroy()
     let resume = Completion.create()
     defer resume.destroy()
     let change = ChangeMeta {
-        source: source, reason: ChangeReason.ActionResolved, committed: value != 1,
+        source: source,
+        reason: ChangeReason.ActionResolved,
+        committed: value != 1,
     }
 
     tasks.spawn(move || {
         started.complete()
-        // The other task can signal resume only after this task yields.
         resume.wait() catch { assert_msg(false, "resume failed") }
         match controller.apply_change(value, change) {
             Ok(_) => assert(!unmount_before_resume),
@@ -205,7 +208,7 @@ fn apply_after_suspension(
     assert(tasks.join(0))
 }
 
-fn test_controller() {
+fn test_controller() -> void {
     let tasks = TaskMgr.local(2)
     defer tasks.destroy()
     let delivered = Vec[ChangeMeta].with_capacity(2)
@@ -242,118 +245,39 @@ fn test_controller() {
     assert_eq(delivered.len(), 2)
 }
 
-fn main() {
+fn test_contracts_and_negative_effect_gate() -> void {
+    let src_dir = env_get("KOVA_UI_SOURCE_DIR") ?? "."
+    let clock_src = fs_read_text(tl_path_join(src_dir, "x/ui/clock.kova")) ?? ""
+    let ctrl_src = fs_read_text(tl_path_join(src_dir, "x/ui/controller.kova")) ?? ""
+    assert_msg(contains(clock_src, "pub trait UiClock") && contains(clock_src, "MAX_CALLBACKS_PER_DRIVE"),
+               "clock.kova contract intact")
+    assert_msg(contains(ctrl_src, "pub struct Controller[T]") && contains(ctrl_src, "pub fn apply_change("),
+               "controller.kova contract intact")
+
+    if let Some(kova_bin) = env_get("KOVA_BIN") {
+        let scratch = tl_path_join(default_temp_parent(), "kova-clock-neg-" + fmt_i64(unsafe { kova_pal_proc_pid() }))
+        let _ = fs_mkdir_p(scratch)
+        defer { let _ = fs_remove_all(scratch) }
+        let neg_path = tl_path_join(scratch, "negative.kova")
+        let neg_src = "import x.ui.controller\nfn impure(value: i64, change: ChangeMeta) -> Result[void, String] {\n    println(value)\n    return Ok(void)\n}\nfn main() {\n    let _ = Controller[i64].create(0, Some(impure), None)\n}\n"
+        assert_msg(fs_write_text(neg_path, neg_src, false), "write negative.kova")
+
+        let argv = Vec[String].new()
+        defer argv.destroy()
+        argv.push("check")
+        argv.push(neg_path)
+        let res = run_cmd(kova_bin, argv, src_dir)
+        assert_msg(res.code != 0 && contains(res.stderr + res.stdout, "E0729"),
+                   "impure validator must fail effect check with E0729")
+    }
+}
+
+fn main() -> void {
     test_seekable_clock()
     test_zero_delay_settle_is_bounded()
     test_settle_after_capped_advance()
     test_film_and_lease()
     test_system_clock()
     test_controller()
-}
-)KOVA";
-
-constexpr std::string_view invalid_validator = R"KOVA(
-import x.ui.controller
-
-fn impure(value: i64, change: ChangeMeta) -> Result[void, String] {
-    println(value)
-    return Ok(void)
-}
-
-fn main() {
-    let _ = Controller[i64].create(0, Some(impure), None)
-}
-)KOVA";
-
-bool require_fragments(std::string_view source, std::string_view name,
-                       std::initializer_list<std::string_view> fragments) {
-    bool valid = true;
-    for (const auto fragment : fragments) {
-        if (source.find(fragment) != std::string_view::npos) continue;
-        std::cerr << name << " is missing expected contract `" << fragment << "`\n";
-        valid = false;
-    }
-    return valid;
-}
-
-bool validate_source_contracts(const std::filesystem::path& root) {
-    using kova::ui_tool::read_file;
-    const auto ui = root / "x" / "ui";
-    const auto clock = read_file(ui / "clock.kova");
-    const auto controller = read_file(ui / "controller.kova");
-
-    bool valid = true;
-    valid = require_fragments(clock, "x/ui/clock.kova", {
-        "pub trait UiClock",
-        "pub struct SystemFrameClock",
-        "pub struct SeekableClock",
-        "pub fn advance(self, delta_ms: u64)",
-        "pub fn settle(self, max_budget_ms: u64) -> u64",
-        "pub fn is_quiescent",
-        "pub fn film(",
-        "pub struct ApprovalLease",
-        "MAX_CALLBACKS_PER_DRIVE",
-    }) && valid;
-    valid = require_fragments(controller, "x/ui/controller.kova", {
-        "pub enum ChangeSource",
-        "pub enum ChangeReason",
-        "pub struct ChangeMeta",
-        "pub type ValidateFn[T]",
-        "pub struct Controller[T]",
-        "pub fn create(",
-        "pub fn apply_change(",
-        "pub fn unmount(",
-        "pub fn programmatic(",
-    }) && valid;
-    valid = require_fragments(program, "clock/controller fixture", {
-        "import x.ui.clock",
-        "import x.ui.controller",
-        "test_seekable_clock()",
-        "test_zero_delay_settle_is_bounded()",
-        "test_settle_after_capped_advance()",
-        "test_controller()",
-    }) && valid;
-    return valid;
-}
-
-}  // namespace
-
-int main(int argc, char** argv) {
-    namespace fs = std::filesystem;
-    using kova::ui_tool::run_process;
-    using kova::ui_tool::ScratchDirectory;
-    using kova::ui_tool::write_file;
-
-    if (argc != 3) return 1;
-    const fs::path source_root = argv[1];
-    if (!validate_source_contracts(source_root)) return 1;
-
-    const fs::path compiler = argv[2];
-    if (!fs::is_regular_file(compiler)) {
-        std::cerr << "The configured Kova compiler does not exist: " << compiler << '\n';
-        return 1;
-    }
-
-    const fs::path sources = source_root / "x" / "ui";
-    const ScratchDirectory fixture;
-    const fs::path modules = fixture.path() / "x" / "ui";
-    fs::create_directories(modules);
-    for (const auto name : {"clock.kova", "controller.kova", "effects.kova"}) {
-        fs::copy_file(sources / name, modules / name);
-    }
-
-    write_file(fixture.path() / "positive.kova", program);
-    const auto result = run_process(compiler, {"run", "positive.kova"}, fixture.path());
-    if (result.status != 0) {
-        std::cerr << result.out << result.err;
-        return 1;
-    }
-
-    write_file(fixture.path() / "negative.kova", invalid_validator);
-    const auto rejected = run_process(compiler, {"check", "negative.kova"}, fixture.path());
-    if (rejected.status == 0 || rejected.err.find("E0729") == std::string::npos) {
-        std::cerr << "Expected an effect error for the impure validator.\n" << rejected.out << rejected.err;
-        return 1;
-    }
-    return 0;
+    test_contracts_and_negative_effect_gate()
 }

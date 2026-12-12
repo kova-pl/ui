@@ -4,38 +4,27 @@
 
 > **Experimental:** Kova and its ecosystem packages are under active early development. APIs, syntax, tooling, and binary formats may change without notice and are not yet recommended for production use.
 
-Experimental user-interface framework and rendering runtime for the Kova programming language. This repository contains Kova UI packages, the ViewHIR and KView runtime, a deterministic headless simulator, native platform host adapters, and standalone contract test fixtures (including the Python text-editing reference model).
+Pure-Kova user-interface framework, high-performance self-drawn surfaces (`x.ui.surfaces`), streaming Agent views (`x.ui.agent_views`), and thin C11 native platform host runtime for the Kova programming language.
 
-## Independent releases
+## Architecture Highlights
 
-`kova-pl/ui` is an independently released Kova ecosystem repository. It consumes the
-Kova compiler and runtime SDK. The core repository owns its 6-Core C
-dependency set. UI, windowing, and rendering dependencies belong to the
-ecosystem release. This repository owns Pure-Kova `x.ui`, headless Sim and
-CDP, the Web/Wasm runtime, and the thin C11 native host ABI.
+- **100% Pure-Kova Core & Tooling (`x/**`, `cmd/**`)**: Declarative `@view`/`@state` reactive graph, dual-tier text layout cache with Pure-Kova Unicode UAX #9/#14/#29 segmentation (zero ICU), unified 2D `RenderTape` & `MonoGrid` scroll-blit surfaces, `SceneCore` + `VirtualAxSubtree` 64-bit CDP loop, and Pure-Kova `kova-ui` / `kova_ui_sim` / `kova_ui_dev_host` CLIs (zero `yyjson`).
+- **General Self-Drawn Surfaces (`x.ui.surfaces`) & Agent Specializations (`x.ui.agent_views`)**: `VariableVirtualList`, `MonoCodeSurface`, `DiffSurface`, single-canvas `RichDocumentSurface`, `RichInputSurface`, `TimelineLaneSurface`, `SceneAnnotationOverlay`, and `WaveformStripSurface` powering `StreamingMarkdownView`, `AgentTimeline` (`< 1.0 ms` p99 at 4K@120Hz), `StreamingPatchCard`, `AgentPromptComposer`, `AgentTraceWaterfall`, and `ComputerUseOverlay`.
+- **Frozen C11 Host ABI & Thin 5-OS Shells**: Native C/C++/ObjC++ is ratcheted by `scripts/check_decpp_budget.py --strict` (`src/ <= 5,800 LOC`, `src/ui/ = 0`, `third_party/yyjson = 0`) across macOS AppKit, iOS UIKit, Windows Win32/Direct2D, Linux GTK4/Cairo/Pango, Android JNI, and GPUI/Web/Wasm.
 
-The UI package version is declared in `mod.kova`. Its `kova` field declares
-the SDK version expected by the package. UI releases can advance independently
-of SDK releases and must identify the SDK version they were tested against.
-Native hosts and clients must match the version of the C11 ABI or wire
-contract they use. The Web runtime declares its own package version in
-`web/runtime/package.json`.
+## Desktop Build & Verification
 
-## Desktop build
-
-Set `KOVA_SDK_DIR` to the installed SDK root and use its compiler for the
-compiler-backed tests.
+Set `KOVA_SDK_DIR` to the installed Kova SDK root (`kova-pl/setup-kova`) and configure with CMake:
 
 ```sh
 cmake -S . -B build -DKOVA_SDK_DIR="$KOVA_SDK_DIR" \
   -DKOVA_UI_KOVA_BIN="$KOVA_SDK_DIR/bin/kova"
-cmake --build build
+cmake --build build --parallel
+python3 scripts/check_decpp_budget.py --strict
 ctest --test-dir build --output-on-failure
 ```
 
-The supported workbench widget package is Pure-Kova `x.ui.workbench`. The C++
-workbench defaults to `OFF`. Configure with `-DKOVA_UI_BUILD_WORKBENCH=ON` to
-build the legacy C++ widgets and the conformance fixtures that link them.
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for package layering and native PAL boundaries.
 
 ## Governance & Licensing
 

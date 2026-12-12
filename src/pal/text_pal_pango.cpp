@@ -1,10 +1,6 @@
 #include "kova/pal/kova_render_pal.h"
 #if !defined(_WIN32) && !defined(__APPLE__)
 #include <pango/pangocairo.h>
-#include <unicode/ubidi.h>
-#include <unicode/ubrk.h>
-#include <unicode/uchar.h>
-#include <unicode/utf8.h>
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -13,6 +9,14 @@
 #include <string>
 #include <string_view>
 #include <vector>
+extern "C" {
+uint32_t kova_uax_codepoint_props(uint32_t cp);
+uint8_t kova_uax_segment_u16(const uint16_t* u16_ptr, uint32_t u16_len, uint8_t* out_gbrk, uint8_t* out_lbrk,
+                             uint8_t* out_bidi_lv, uint8_t* out_orig_bidi);
+void kova_uax_reorder_line_visual(const uint8_t* para_levels, const uint8_t* orig_bidi, uint8_t para_level,
+                                  uint32_t line_u16_start, uint32_t line_u16_end, const uint32_t* cluster_u16_starts,
+                                  uint32_t cluster_count, uint8_t* out_cluster_levels, int32_t* out_visual_order);
+}
 namespace { constexpr float kPS = PANGO_SCALE;
 struct SpanIn { uint32_t s = 0, e = 0, tok = 0; float sz = 14.f; uint32_t wt = 400, fl = 0; };
 struct BoxIn { uint32_t off = 0; float w = 0, asc = 0, desc = 0; }; struct Seg { uint32_t bs, be, u16s, u16e, span, box; };
@@ -21,6 +25,18 @@ inline uint32_t rd32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); retu
 inline float rdf(const uint8_t* p) { return std::bit_cast<float>(rd32(p)); }
 inline void wr32(std::vector<uint8_t>& b, uint32_t v) { const auto* p = reinterpret_cast<const uint8_t*>(&v); b.insert(b.end(), p, p + 4); }
 inline void wrf(std::vector<uint8_t>& b, float v) { wr32(b, std::bit_cast<uint32_t>(v)); }
+bool next_u8_cp(const uint8_t* s, size_t len, size_t& i, uint32_t& cp) {
+    if (i >= len) return false;
+    const uint8_t b0 = s[i++]; if (b0 < 0x80u) { cp = b0; return true; }
+    if ((b0 & 0xe0u) == 0xc0u && i < len && (s[i] & 0xc0u) == 0x80u) {
+        cp = ((uint32_t(b0 & 0x1fu) << 6) | uint32_t(s[i++] & 0x3fu)); return cp >= 0x80u; }
+    if ((b0 & 0xf0u) == 0xe0u && i + 1 < len && (s[i] & 0xc0u) == 0x80u && (s[i + 1] & 0xc0u) == 0x80u) {
+        cp = (uint32_t(b0 & 0x0fu) << 12) | (uint32_t(s[i] & 0x3fu) << 6) | uint32_t(s[i + 1] & 0x3fu); i += 2;
+        return cp >= 0x800u && !(cp >= 0xd800u && cp <= 0xdfffu); }
+    if ((b0 & 0xf8u) == 0xf0u && i + 2 < len && (s[i] & 0xc0u) == 0x80u && (s[i + 1] & 0xc0u) == 0x80u && (s[i + 2] & 0xc0u) == 0x80u) {
+        cp = (uint32_t(b0 & 0x07u) << 18) | (uint32_t(s[i] & 0x3fu) << 12) | (uint32_t(s[i + 1] & 0x3fu) << 6) | uint32_t(s[i + 2] & 0x3fu);
+        i += 3; return cp >= 0x10000u && cp <= 0x10ffffu; }
+    return false; }
 int pu(float v) { return static_cast<int>(std::clamp(double{v} * kPS, -double{G_MAXINT}, double{G_MAXINT})); }
 PangoLayout* tl_layout(PangoDirection dir = PANGO_DIRECTION_NEUTRAL) {
     static thread_local PangoFontMap* fm = pango_cairo_font_map_new(); PangoContext* ctx = pango_font_map_create_context(fm);
@@ -48,11 +64,10 @@ void capture_path_block(cairo_t* cr, uint32_t span_idx, float ox, float oy, floa
             wrf(elems, oy + static_cast<float>(path->data[i + n].point.y)); } ++cnt; } cairo_path_destroy(path);
     if (cnt > 0 && span_idx != kNo) { wr32(out, span_idx); wr32(out, cnt); out.insert(out.end(), elems.begin(), elems.end()); } }
 float sim_adv(std::string_view sv, uint32_t tok, float sz) { if (sv.empty()) return 0.f;
-    const float u = (tok == 4u) ? (sz * 0.6f) : (sz * 0.5f); int32_t i = 0, len = static_cast<int32_t>(sv.size()); UChar32 cp = 0;
-    U8_NEXT(reinterpret_cast<const uint8_t*>(sv.data()), i, len, cp); if (cp < 0) return u;
-    const int eaw = u_getIntPropertyValue(cp, UCHAR_EAST_ASIAN_WIDTH);
-    const bool wide = (eaw == U_EA_WIDE || eaw == U_EA_FULLWIDTH) || (cp >= 0x1F300 && cp <= 0x1FAFF) || (cp >= 0x2600 && cp <= 0x27BF);
-    return wide ? sz : u; } template <class T> T* copy_pod(const std::vector<T>& v) { if (v.empty()) return nullptr;
+    const float u = (tok == 4u) ? (sz * 0.6f) : (sz * 0.5f); size_t off = 0; uint32_t cp = 0;
+    if (!next_u8_cp(reinterpret_cast<const uint8_t*>(sv.data()), sv.size(), off, cp)) return u;
+    return (kova_uax_codepoint_props(cp) & 1u) ? sz : u; }
+template <class T> T* copy_pod(const std::vector<T>& v) { if (v.empty()) return nullptr;
     auto* p = static_cast<T*>(std::calloc(v.size(), sizeof(T))); if (p) std::memcpy(p, v.data(), v.size() * sizeof(T)); return p; }
 } // namespace
 extern "C" { void kova_pal_shaped_paragraph_free(kova_pal_shaped_paragraph_c_t* s) { if (!s) return;
@@ -73,25 +88,28 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const ui
     }; while (true) { while (si < spans.size() && spans[si].e <= off) ++si;
         const uint32_t st = (si < spans.size() && spans[si].s <= off) ? si : kNo;
         while (bi < boxes.size() && boxes[bi].off == off) { append(0xfffcu, "\xef\xbf\xbc", 3, st, bi); ++bi; }
-        if (off == utf8_len) break; int32_t idx = static_cast<int32_t>(off), lim = static_cast<int32_t>(utf8_len); UChar32 cp = 0;
-        U8_NEXT(utf8_raw, idx, lim, cp); if (cp < 0) return false; const size_t bl = static_cast<size_t>(idx) - off;
-        append(static_cast<uint32_t>(cp), reinterpret_cast<const char*>(utf8_raw + off), bl, st, kNo);
-        orig += (cp > 0xffff) ? 2u : 1u; off = static_cast<uint32_t>(idx); }
+        if (off == utf8_len) break; size_t next_off = off; uint32_t cp = 0;
+        if (!next_u8_cp(utf8_raw, utf8_len, next_off, cp)) return false; const size_t bl = next_off - off;
+        append(cp, reinterpret_cast<const char*>(utf8_raw + off), bl, st, kNo);
+        orig += (cp > 0xffffu) ? 2u : 1u; off = static_cast<uint32_t>(next_off); }
     pos.push_back({static_cast<uint32_t>(u8.size()), kNo, kNo}); orig_off.push_back(orig); std::vector<Seg> segs;
     for (uint32_t s = 0; s < u16.size();) { const auto ps = pos[s]; uint32_t e = s + 1;
         if (ps.box == kNo) while (e < u16.size() && pos[e].box == kNo && pos[e].span == ps.span) ++e;
-        segs.push_back({ps.byte, pos[e].byte, s, e, ps.span, ps.box}); s = e; } UErrorCode err = U_ZERO_ERROR;
-    UBreakIterator* gb = ubrk_open(UBRK_CHARACTER, "root", u16.data(), static_cast<int32_t>(u16.size()), &err);
-    UBreakIterator* lb = ubrk_open(UBRK_LINE, "root", u16.data(), static_cast<int32_t>(u16.size()), &err);
-    if (U_FAILURE(err)) { if (gb) ubrk_close(gb); if (lb) ubrk_close(lb); return false; }
-    std::vector<bool> lbrk(u16.size() + 1, false);
-    for (int32_t e = ubrk_next(lb); e != UBRK_DONE; e = ubrk_next(lb)) lbrk[static_cast<size_t>(e)] = true;
-    std::vector<Clus> clus; uint32_t cs = 0; for (int32_t e = ubrk_next(gb); e != UBRK_DONE; e = ubrk_next(gb)) { do {
-            uint32_t nx = cs + 1; if (pos[cs].box == kNo) while (nx < static_cast<uint32_t>(e) && pos[nx].box == kNo) ++nx;
+        segs.push_back({ps.byte, pos[e].byte, s, e, ps.span, ps.box}); s = e; }
+    const uint32_t n16 = static_cast<uint32_t>(u16.size());
+    std::vector<uint8_t> gbrk(n16 + 1, 0), lbrk(n16 + 1, 0);
+    std::vector<uint8_t> para_lv(deterministic && n16 ? n16 : 1, 0), orig_bidi(deterministic && n16 ? n16 : 1, 0);
+    const uint8_t para_level = kova_uax_segment_u16(
+        reinterpret_cast<const uint16_t*>(u16.data()), n16, gbrk.data(), lbrk.data(),
+        deterministic ? para_lv.data() : nullptr, deterministic ? orig_bidi.data() : nullptr);
+    std::vector<Clus> clus; clus.reserve(n16); uint32_t cs = 0;
+    for (uint32_t e = 1; e <= n16; ++e) { if (!gbrk[e]) continue; do {
+            uint32_t nx = cs + 1; if (pos[cs].box == kNo) while (nx < e && pos[nx].box == kNo) ++nx;
             const auto ps = pos[cs]; const char16_t ch = u16[cs];
-            const bool nl = u_charDirection(ch) == U_BLOCK_SEPARATOR || ch == u'\v' || ch == u'\f' || ch == u'\u2028';
-            clus.push_back({ps.byte, pos[nx].byte, cs, nx, ps.span, ps.box, nl, ch == u' ' || ch == u'\u200b', lbrk[cs]}); cs = nx;
-        } while (cs < static_cast<uint32_t>(e)); } ubrk_close(gb); ubrk_close(lb);
+            const bool nl = ch == u'\n' || ch == u'\r' || ch == u'\v' || ch == u'\f' ||
+                            ch == u'\u0085' || ch == u'\u2028' || ch == u'\u2029' || (ch >= 0x1cu && ch <= 0x1eu);
+            clus.push_back({ps.byte, pos[nx].byte, cs, nx, ps.span, ps.box, nl, ch == u' ' || ch == u'\u200b', lbrk[cs] != 0}); cs = nx;
+        } while (cs < e); }
     std::vector<kova_pal_line_metrics_c_t> lines; std::vector<kova_pal_cluster_cell_c_t> cells;
     std::vector<kova_ui_rect_c_t> box_rects(boxes.size()); std::vector<uint8_t> outlines; float bw = 0.f, bh = 0.f;
     auto add_cell = [&](const Clus& c, float lead, float trail, float asc, float desc) {
@@ -133,18 +151,18 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const ui
                 while (sgi < segs.size() && segs[sgi].be <= c.bs) ++sgi; size_t ei = sgi; float msz = st.sz;
                 for (; ei < segs.size() && segs[ei].bs < c.be; ++ei) msz = std::max(msz, style_of(segs[ei].span).sz);
                 cms.push_back({adv, msz * 0.9f, msz * 0.3f, static_cast<uint32_t>(sgi), static_cast<uint32_t>(ei)}); } }
-        UBiDi* pbd = ubidi_open(); UBiDi* lbd = ubidi_open();
-        if (!u16.empty()) ubidi_setPara(pbd, u16.data(), static_cast<int32_t>(u16.size()), UBIDI_DEFAULT_LTR, nullptr, &err);
         auto emit_line = [&](size_t f, size_t e, uint32_t e_off, float lw) { float asc = 0, desc = 0;
             for (size_t i = f; i < e; ++i) { asc = std::max(asc, cms[i].asc); desc = std::max(desc, cms[i].desc); }
             if (f == e) { auto st = style_of(f < clus.size() ? clus[f].span : kNo); asc = st.sz * 0.9f; desc = st.sz * 0.3f; }
             const uint32_t s_off = f < clus.size() ? orig_off[clus[f].u16s] : orig;
             const float base = bh + asc; lines.push_back({s_off, e_off, base, asc, desc, lw}); bw = std::max(bw, lw); bh += asc + desc;
             if (f == e) return; const uint32_t ls16 = clus[f].u16s, le16 = clus[e - 1].u16e;
-            UErrorCode berr = U_ZERO_ERROR; ubidi_setLine(pbd, ls16, le16, lbd, &berr);
-            const size_t n = e - f; std::vector<UBiDiLevel> lv(n); std::vector<int32_t> vo(n); std::vector<float> lefts(n);
-            for (size_t i = f; i < e; ++i) lv[i - f] = ubidi_getLevelAt(lbd, clus[i].u16s - ls16);
-            ubidi_reorderVisual(lv.data(), static_cast<int32_t>(n), vo.data()); size_t ve = e; while (ve > f && clus[ve - 1].sp) --ve;
+            const size_t n = e - f; std::vector<uint32_t> cstarts(n);
+            for (size_t i = f; i < e; ++i) cstarts[i - f] = clus[i].u16s;
+            std::vector<uint8_t> lv(n, para_level); std::vector<int32_t> vo(n, 0); std::vector<float> lefts(n);
+            kova_uax_reorder_line_visual(para_lv.data(), orig_bidi.data(), para_level, ls16, le16,
+                                         cstarts.data(), static_cast<uint32_t>(n), lv.data(), vo.data());
+            size_t ve = e; while (ve > f && clus[ve - 1].sp) --ve;
             float x = 0.f; if (ve != f) for (int32_t lg : vo) { if (f + lg < ve) break; x -= cms[f + lg].adv; }
             cairo_t* cr = tl_outline_cr(); for (int32_t lg : vo) {
                 const size_t i = f + static_cast<size_t>(lg); lefts[lg] = x; const bool rtl = (lv[lg] & 1) != 0;
@@ -184,7 +202,7 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const ui
                     x = nx; if (!clus[cur].sp) vis = x; } const bool sb = cur < e && lb0 > f; const size_t lim = sb ? lb0 : cur;
                 emit_line(f, lim, cstart(lim), sb ? bw0 : vis); f = lim; } }; size_t f = 0;
         for (size_t i = 0; i < clus.size(); ++i) if (clus[i].nl) { wrap_range(f, i); f = i + 1; } wrap_range(f, clus.size());
-        ubidi_close(pbd); ubidi_close(lbd); } out->bounds_w = bw; out->bounds_h = bh;
+    } out->bounds_w = bw; out->bounds_h = bh;
     out->line_count = static_cast<uint32_t>(lines.size()); out->cell_count = static_cast<uint32_t>(cells.size());
     out->box_count = static_cast<uint32_t>(box_rects.size()); out->outline_byte_len = static_cast<uint32_t>(outlines.size());
     out->lines = copy_pod(lines); out->cells = copy_pod(cells); out->boxes = copy_pod(box_rects); out->outline_bytes = copy_pod(outlines);
