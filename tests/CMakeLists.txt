@@ -58,6 +58,9 @@ target_link_libraries(kova_stage1_state_snap_migration PRIVATE kova_ui_runtime)
 add_test(NAME kova_handoff_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_handoff.kova")
 set_tests_properties(kova_handoff_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
+add_test(NAME kova_supervisor_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_supervisor.kova")
+set_tests_properties(kova_supervisor_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
 add_test(NAME kova_app_scopes_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_app_scopes.kova")
 add_test(NAME kova_pure_view_backend_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
