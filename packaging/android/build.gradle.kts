@@ -8,7 +8,7 @@ plugins {
 val kovaRoot = providers.gradleProperty("kovaSourceRoot")
     .map { file(it) }.getOrElse(projectDir.resolve("../..").canonicalFile)
 val kovaAssets = providers.gradleProperty("kovaAssets")
-val kovaIcu = providers.gradleProperty("kovaIcuRoot")
+val kovaUiLibs = providers.gradleProperty("kovaUiLibRoot")
 val kovaBuildDir = providers.gradleProperty("kovaBuildDir")
 val kovaNativeDir = providers.gradleProperty("kovaNativeDir")
 if (kovaBuildDir.isPresent) layout.buildDirectory.set(file(kovaBuildDir.get()))
@@ -28,7 +28,7 @@ android {
         externalNativeBuild.cmake {
             arguments += listOf("-DKOVA_SOURCE_ROOT=${kovaRoot.absolutePath}",
                 "-DANDROID_WEAK_API_DEFS=ON", "-DANDROID_STL=c++_shared")
-            if (kovaIcu.isPresent) arguments += "-DKOVA_ANDROID_ICU_ROOT=${file(kovaIcu.get())}"
+            if (kovaUiLibs.isPresent) arguments += "-DKOVA_ANDROID_UI_LIB_ROOT=${file(kovaUiLibs.get())}"
         }
     }
 

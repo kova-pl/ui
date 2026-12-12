@@ -24,6 +24,7 @@ endfunction()
 
 # Native OS Host Handle, PAL C11 ABI, Font Fallback & Ed25519 Sandbox Tests (<= 2,200 LOC native budget).
 kova_ui_test(kova_app_infra_stage1_tests test_app_infra_stage1.cpp kova_ui)
+kova_ui_test(kova_render_tape_pixel_tests test_render_tape_pixels.cpp kova_ui)
 kova_ui_test(kova_app_infra_stage2_tests test_app_infra_stage2.cpp kova_ui)
 kova_ui_test(kova_mono_font_fallback_color_emoji_tests test_mono_font_fallback_color_emoji.cpp kova_ui)
 kova_ui_test(kova_ui_host_c_abi_tests test_ui_host_c_abi.cpp kova_ui)

@@ -81,7 +81,10 @@ def main() -> int:
         errors.append("third_party/yyjson directory still exists despite 0 LOC budget")
 
     root_cmake = (repo / "CMakeLists.txt").read_text(encoding="utf-8")
+    android_cmake = (repo / "packaging/android/CMakeLists.txt").read_text(encoding="utf-8")
     if cfg.get("forbid_production_yyjson", False):
+        if "yyjson" in android_cmake:
+            errors.append("Android packaging must not reference yyjson")
         if "kova_yyjson" in root_cmake:
             errors.append("root CMakeLists.txt must not define or link kova_yyjson in production targets")
         for prod_dir in (repo / "src", repo / "include"):
@@ -90,6 +93,8 @@ def main() -> int:
                     errors.append(f"production source references yyjson: {fp.relative_to(repo)}")
 
     if cfg.get("forbid_production_icu", False):
+        if "ICU::" in android_cmake or "find_package(ICU" in android_cmake:
+            errors.append("Android packaging must not reference ICU")
         if "ICU::" in root_cmake or "find_package(ICU" in root_cmake:
             errors.append("root CMakeLists.txt must not reference ICU::* or find_package(ICU)")
         for prod_dir in (repo / "src", repo / "include"):
@@ -106,8 +111,7 @@ def main() -> int:
     if errors:
         for err in errors:
             print(f"[decpp-gate] ERROR: {err}", file=sys.stderr)
-        if args.strict or True:
-            return 1
+        return 1
     print("[decpp-gate] PASS")
     return 0
 
