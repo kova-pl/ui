@@ -22,13 +22,6 @@ void draw_styled_text_frame(CGContextRef context, CTFrameRef frame, NSString* te
 CGImageRef decode_image(std::span<const std::byte> encoded) CF_RETURNS_RETAINED;
 #endif
 [[nodiscard]] std::string_view accessibility_role(ui::Role role);
-struct AccessibilityNode {
-    std::string role, label; std::array<double, 4> bounds; std::span<const ui::NodeId> children;
-    ui::AccessibilityMetadata metadata; std::vector<ui::ProjectedAccessNode> fragments;
-};
-[[nodiscard]] std::string json_quote(std::string_view value);
-[[nodiscard]] std::string accessibility_tree_json(std::span<const ui::NodeId> roots,
-                                                  const std::function<AccessibilityNode(ui::NodeId)>& read);
 struct SpringSample { double a, b, c, d, tx, ty, opacity; };
 class CompositeSpring {
 public:

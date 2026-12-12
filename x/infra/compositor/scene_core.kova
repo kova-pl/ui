@@ -213,6 +213,41 @@ pub struct RenderPassBatchC {
     pub viewport: SceneRectC,
 }
 
+pub const MAX_VIRTUAL_AX_ITEMS: u32 = 256
+
+@repr(c)
+pub struct VirtualAxItemC {
+    pub virtual_id: u32,
+    pub role: u8,
+    pub heading_level: u8,
+    pub flags: u16,
+    pub local_bounds: SceneRectC,
+    pub stable_key_utf8: usize,
+    pub stable_key_len: u32,
+    pub pad0: u32 = 0,
+    pub label_utf8: usize,
+    pub label_len: u32,
+    pub pad1: u32 = 0,
+    pub value_utf8: usize,
+    pub value_len: u32,
+    pub pad2: u32 = 0,
+}
+
+@repr(c)
+struct OwnedVirtualAxItem {
+    virtual_id: u32,
+    role: u8,
+    heading_level: u8,
+    flags: u16,
+    local_bounds: SceneRectC,
+    key_ptr: usize,
+    key_len: u32,
+    label_ptr: usize,
+    label_len: u32,
+    value_ptr: usize,
+    value_len: u32,
+}
+
 struct DeferredText {
     pending: bool,
     text_ptr: usize,
@@ -292,6 +327,9 @@ struct SceneNode {
     edit_composing: bool,
     deferred: DeferredText,
     spring: NodeSpringState,
+    vax_ptr: usize = 0,
+    vax_count: u32 = 0,
+    vax_gen: u64 = 0,
 }
 
 struct StagedNode {
@@ -328,6 +366,7 @@ struct SceneCoreRaw {
     grid_cursors_ptr: usize, // GRID_CELLS * u32
     grid_entries: Vec[u32],
     scratch_ptr: usize,      // 16 bytes for bitcasts
+    last_vax_target: u64 = 0,
 }
 
 // ---------------------------------------------------------------------------
@@ -611,12 +650,31 @@ fn staged_at(overlay: Vec[StagedNode], idx: i64) -> StagedNode {
     return overlay.get(idx) ?? dummy_staged_node()
 }
 
+fn vax_item_at(vax_ptr: usize, idx: u32) -> OwnedVirtualAxItem {
+    let off = (idx as usize).wrapping_mul(builtin.lossy_to[usize](sizeof[OwnedVirtualAxItem]()))
+    return unsafe { ptr_load[OwnedVirtualAxItem](builtin.lossy_to[i64](vax_ptr.wrapping_add(off)), 0) }
+}
+
+fn free_vax_items(vax_ptr: usize, count: u32) -> void {
+    if vax_ptr == 0 { return }
+    let mut i: u32 = 0
+    while i < count {
+        let it = vax_item_at(vax_ptr, i)
+        if it.key_ptr != 0 { unsafe { kova_pal_free(it.key_ptr) } }
+        if it.label_ptr != 0 { unsafe { kova_pal_free(it.label_ptr) } }
+        if it.value_ptr != 0 { unsafe { kova_pal_free(it.value_ptr) } }
+        i = i + 1
+    }
+    unsafe { kova_pal_free(vax_ptr) }
+}
+
 fn free_node_buffers(n: SceneNode) -> void {
     if n.name_ptr != 0 { unsafe { kova_pal_free(n.name_ptr) } }
     if n.role_desc_ptr != 0 { unsafe { kova_pal_free(n.role_desc_ptr) } }
     if n.text_ptr != 0 { unsafe { kova_pal_free(n.text_ptr) } }
     if n.spans_ptr != 0 { unsafe { kova_pal_free(n.spans_ptr) } }
     if n.deferred.text_ptr != 0 { unsafe { kova_pal_free(n.deferred.text_ptr) } }
+    if n.vax_ptr != 0 { free_vax_items(n.vax_ptr, n.vax_count) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1567,6 +1625,40 @@ fn emit_a11y_subtree(b: StringBuffer, st: SceneCoreRaw, id: u32, apple_ax: bool)
         emit_a11y_subtree(b, st, n.children.get(i) ?? 0, apple_ax)
         i = i + 1
     }
+    let mut vi: u32 = 0
+    while vi < n.vax_count && n.vax_ptr != 0 {
+        if i > 0 || vi > 0 { sb_byte(b, 44) }
+        let vit = vax_item_at(n.vax_ptr, vi)
+        sb_str(b, "{\"virtual_id\":")
+        sb_i64(b, vit.virtual_id as i64)
+        sb_str(b, ",\"stable_key\":")
+        sb_json_ptr_len(b, vit.key_ptr, vit.key_len)
+        sb_str(b, ",\"role\":")
+        if apple_ax {
+            sb_json_str(b, apple_ax_role_str(vit.role))
+            sb_str(b, ",\"label\":")
+        } else {
+            sb_json_str(b, role_name_str(vit.role))
+            sb_str(b, ",\"name\":")
+        }
+        sb_json_ptr_len(b, vit.label_ptr, vit.label_len)
+        sb_str(b, ",\"value\":")
+        sb_json_ptr_len(b, vit.value_ptr, vit.value_len)
+        if vit.heading_level != 0 {
+            sb_str(b, ",\"heading_level\":")
+            sb_i64(b, vit.heading_level as i64)
+        }
+        sb_str(b, ",\"bounds\":{\"x\":")
+        sb_f32_clean(b, n.bounds.x + vit.local_bounds.x)
+        sb_str(b, ",\"y\":")
+        sb_f32_clean(b, n.bounds.y + vit.local_bounds.y)
+        sb_str(b, ",\"w\":")
+        sb_f32_clean(b, vit.local_bounds.w)
+        sb_str(b, ",\"h\":")
+        sb_f32_clean(b, vit.local_bounds.h)
+        sb_str(b, "},\"children\":[]}")
+        vi = vi + 1
+    }
     sb_str(b, "]}")
 }
 
@@ -1684,6 +1776,39 @@ fn extract_json_field(src: String, key: String) -> String {
         i = i + 1
     }
     return ""
+}
+
+fn emit_virtual_agent_entry(b: StringBuffer, host: SceneNode, vit: OwnedVirtualAxItem) -> void {
+    let bid: u64 = ((host.id as u64) << 32) | (vit.virtual_id as u64)
+    sb_str(b, "{\"ref\":\"v")
+    sb_i64(b, host.id as i64)
+    sb_byte(b, 58)
+    sb_i64(b, vit.virtual_id as i64)
+    sb_str(b, "@g")
+    sb_str(b, fmt_u64(host.vax_gen))
+    sb_str(b, "\",\"node_id\":")
+    sb_i64(b, host.id as i64)
+    sb_str(b, ",\"virtual_id\":")
+    sb_i64(b, vit.virtual_id as i64)
+    sb_str(b, ",\"backend_node_id\":")
+    sb_str(b, fmt_u64(bid))
+    sb_str(b, ",\"role\":")
+    sb_json_str(b, role_name_str(vit.role))
+    sb_str(b, ",\"label\":")
+    sb_json_ptr_len(b, vit.label_ptr, vit.label_len)
+    sb_str(b, ",\"text\":")
+    sb_json_ptr_len(b, vit.value_ptr, vit.value_len)
+    sb_str(b, ",\"focusable\":")
+    if (vit.flags & 1) != 0 || is_focusable(PRIM_VIEW, vit.role) { sb_str(b, "true") } else { sb_str(b, "false") }
+    sb_str(b, ",\"bounds\":{\"x\":")
+    sb_f32_clean(b, host.bounds.x + vit.local_bounds.x)
+    sb_str(b, ",\"y\":")
+    sb_f32_clean(b, host.bounds.y + vit.local_bounds.y)
+    sb_str(b, ",\"w\":")
+    sb_f32_clean(b, vit.local_bounds.w)
+    sb_str(b, ",\"h\":")
+    sb_f32_clean(b, vit.local_bounds.h)
+    sb_str(b, "}}")
 }
 
 fn emit_agent_entry(b: StringBuffer, n: SceneNode) -> void {
@@ -3040,6 +3165,13 @@ pub fn kova_scene_agent_snapshot_json(scene: usize, out_buf: usize, buf_cap: usi
             if emitted > 0 { sb_byte(b, 44) }
             emit_agent_entry(b, n)
             emitted = emitted + 1
+            let mut vi: u32 = 0
+            while vi < n.vax_count && n.vax_ptr != 0 {
+                sb_byte(b, 44)
+                emit_virtual_agent_entry(b, n, vax_item_at(n.vax_ptr, vi))
+                emitted = emitted + 1
+                vi = vi + 1
+            }
         }
         i = i + 1
     }
@@ -3082,6 +3214,21 @@ pub fn kova_scene_agent_query_json(
                 if emitted > 0 { sb_byte(b, 44) }
                 emit_agent_entry(b, n)
                 emitted = emitted + 1
+            }
+            let mut vi: u32 = 0
+            while vi < n.vax_count && n.vax_ptr != 0 {
+                let vit = vax_item_at(n.vax_ptr, vi)
+                let vl = ptr_to_string_len(vit.label_ptr, vit.label_len as usize)
+                let vv = ptr_to_string_len(vit.value_ptr, vit.value_len as usize)
+                let vr = role_name_str(vit.role)
+                let vtok = byte_len(needle_text) == 0 || str_contains_icase(vl, needle_text) || str_contains_icase(vv, needle_text)
+                let vkok = byte_len(needle_kind) == 0 || str_contains_icase(vr, needle_kind)
+                if vtok && vkok {
+                    if emitted > 0 { sb_byte(b, 44) }
+                    emit_virtual_agent_entry(b, n, vit)
+                    emitted = emitted + 1
+                }
+                vi = vi + 1
             }
         }
         i = i + 1
@@ -3154,6 +3301,66 @@ pub fn kova_scene_agent_act_json(
     if byte_len(ref_s) == 0 || byte_len(action_s) == 0 {
         return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"invalid_structure\"}}", out_buf, buf_cap)
     }
+    if byte_len(ref_s) > 3 && byte_at(ref_s, 0) == 118 { // 'v<host>:<vid>@g<gen>'
+        let rn = byte_len(ref_s)
+        let mut p: i64 = 1
+        let mut host_acc: u64 = 0
+        while p < rn && byte_at(ref_s, p) >= 48 && byte_at(ref_s, p) <= 57 {
+            host_acc = host_acc * 10 + builtin.lossy_to[u64](byte_at(ref_s, p) - 48)
+            p = p + 1
+        }
+        if p >= rn || byte_at(ref_s, p) != 58 {
+            return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"stale_ref\"}}", out_buf, buf_cap)
+        }
+        p = p + 1
+        let mut vid_acc: u64 = 0
+        while p < rn && byte_at(ref_s, p) >= 48 && byte_at(ref_s, p) <= 57 {
+            vid_acc = vid_acc * 10 + builtin.lossy_to[u64](byte_at(ref_s, p) - 48)
+            p = p + 1
+        }
+        let mut gen_acc: u64 = 0
+        let mut has_gen = false
+        if p + 1 < rn && byte_at(ref_s, p) == 64 && byte_at(ref_s, p + 1) == 103 {
+            has_gen = true
+            p = p + 2
+            while p < rn && byte_at(ref_s, p) >= 48 && byte_at(ref_s, p) <= 57 {
+                gen_acc = gen_acc * 10 + builtin.lossy_to[u64](byte_at(ref_s, p) - 48)
+                p = p + 1
+            }
+        }
+        let hid = builtin.lossy_to[u32](host_acc)
+        let vid = builtin.lossy_to[u32](vid_acc)
+        let vslot = map_lookup_slot(st, hid)
+        if vslot == 0 {
+            return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"stale_ref\"}}", out_buf, buf_cap)
+        }
+        let hnode = node_at(st.nodes, (vslot - 1) as i64)
+        if has_gen && gen_acc != hnode.vax_gen {
+            return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"stale_ref\"}}", out_buf, buf_cap)
+        }
+        let mut found_v = false
+        let mut vi: u32 = 0
+        while vi < hnode.vax_count && hnode.vax_ptr != 0 {
+            if vax_item_at(hnode.vax_ptr, vi).virtual_id == vid { found_v = true; break }
+            vi = vi + 1
+        }
+        if !found_v {
+            return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"stale_ref\"}}", out_buf, buf_cap)
+        }
+        if action_s != "click" && action_s != "press" && action_s != "focus" {
+            return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"unknown_action\"}}", out_buf, buf_cap)
+        }
+        st.last_vax_target = (builtin.to[u64](hid) << 32) | builtin.to[u64](vid)
+        st.focused_id = hid
+        unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+        let vb = sb_new()
+        sb_str(vb, "{\"ok\":true,\"steps\":[{\"ref\":")
+        sb_json_str(vb, ref_s)
+        sb_str(vb, ",\"action\":")
+        sb_json_str(vb, action_s)
+        sb_str(vb, "}]}")
+        return write_out_cstr(sb_finish(vb), out_buf, buf_cap)
+    }
     let target_id = parse_ref_node_id(st, ref_s)
     if target_id == 0 {
         return write_out_cstr("{\"ok\":false,\"steps\":[],\"failed_step\":{\"code\":\"stale_ref\"}}", out_buf, buf_cap)
@@ -3188,4 +3395,211 @@ pub fn kova_scene_agent_act_json(
     sb_json_str(b, action_s)
     sb_str(b, "}]}")
     return write_out_cstr(sb_finish(b), out_buf, buf_cap)
+}
+
+// ---------------------------------------------------------------------------
+// M1-C (KOV-1506): VirtualAxSubtree C11 Exports (<=256 cap, 0 DIRTY_TREE, 64-bit CDP ID)
+// ---------------------------------------------------------------------------
+
+@io
+@export
+pub fn kova_scene_set_virtual_ax_subtree(
+    scene: usize,
+    host_node_id: u32,
+    items_ptr: usize,
+    count: u32,
+) -> bool {
+    if scene == 0 || count > MAX_VIRTUAL_AX_ITEMS || (count > 0 && items_ptr == 0) {
+        return false
+    }
+    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let slot = map_lookup_slot(st, host_node_id)
+    if slot == 0 { return false }
+    let mut n = node_at(st.nodes, (slot - 1) as i64)
+
+    let mut new_ptr: usize = 0
+    if count > 0 {
+        new_ptr = unsafe {
+            kova_pal_calloc(count as usize, builtin.lossy_to[usize](sizeof[OwnedVirtualAxItem]()))
+        }
+        if new_ptr == 0 { return false }
+        let in_stride = builtin.lossy_to[usize](sizeof[VirtualAxItemC]())
+        let out_stride = builtin.lossy_to[usize](sizeof[OwnedVirtualAxItem]())
+        let mut i: u32 = 0
+        while i < count {
+            let src = unsafe {
+                ptr_load[VirtualAxItemC](builtin.lossy_to[i64](items_ptr.wrapping_add((i as usize).wrapping_mul(in_stride))), 0)
+            }
+            let owned = OwnedVirtualAxItem {
+                virtual_id: src.virtual_id,
+                role: src.role,
+                heading_level: src.heading_level,
+                flags: src.flags,
+                local_bounds: src.local_bounds,
+                key_ptr: if src.stable_key_len > 0 && src.stable_key_utf8 != 0 {
+                    alloc_copy_bytes_nul(src.stable_key_utf8, src.stable_key_len)
+                } else { alloc_empty_cstr() },
+                key_len: src.stable_key_len,
+                label_ptr: if src.label_len > 0 && src.label_utf8 != 0 {
+                    alloc_copy_bytes_nul(src.label_utf8, src.label_len)
+                } else { alloc_empty_cstr() },
+                label_len: src.label_len,
+                value_ptr: if src.value_len > 0 && src.value_utf8 != 0 {
+                    alloc_copy_bytes_nul(src.value_utf8, src.value_len)
+                } else { alloc_empty_cstr() },
+                value_len: src.value_len,
+            }
+            unsafe {
+                ptr_store[OwnedVirtualAxItem](builtin.lossy_to[i64](new_ptr.wrapping_add((i as usize).wrapping_mul(out_stride))), 0, owned)
+            }
+            i = i + 1
+        }
+    }
+
+    if n.vax_ptr != 0 { free_vax_items(n.vax_ptr, n.vax_count) }
+    n.vax_ptr = new_ptr
+    n.vax_count = count
+    n.vax_gen = n.vax_gen + 1
+    let _ = st.nodes.set((slot - 1) as i64, n)
+    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+    return true
+}
+
+@export
+pub fn kova_scene_virtual_ax_children(
+    scene: usize,
+    host_node_id: u32,
+    out_virtual_ids: usize,
+    cap: u32,
+) -> u32 {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let slot = map_lookup_slot(st, host_node_id)
+    if slot == 0 { return 0 }
+    let n = node_at(st.nodes, (slot - 1) as i64)
+    if out_virtual_ids != 0 && cap > 0 && n.vax_ptr != 0 {
+        let lim = if n.vax_count < cap { n.vax_count } else { cap }
+        let mut i: u32 = 0
+        while i < lim {
+            let vid = vax_item_at(n.vax_ptr, i).virtual_id
+            unsafe {
+                ptr_store[u32](builtin.lossy_to[i64](out_virtual_ids.wrapping_add((i as usize).wrapping_mul(4))), 0, vid)
+            }
+            i = i + 1
+        }
+    }
+    return n.vax_count
+}
+
+@export
+pub fn kova_scene_get_virtual_ax_item(
+    scene: usize,
+    host_node_id: u32,
+    virtual_id: u32,
+    out_item: usize,
+) -> bool {
+    if scene == 0 || out_item == 0 { return false }
+    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let slot = map_lookup_slot(st, host_node_id)
+    if slot == 0 { return false }
+    let n = node_at(st.nodes, (slot - 1) as i64)
+    let mut i: u32 = 0
+    while i < n.vax_count && n.vax_ptr != 0 {
+        let it = vax_item_at(n.vax_ptr, i)
+        if it.virtual_id == virtual_id {
+            let out_c = VirtualAxItemC {
+                virtual_id: it.virtual_id,
+                role: it.role,
+                heading_level: it.heading_level,
+                flags: it.flags,
+                local_bounds: it.local_bounds,
+                stable_key_utf8: it.key_ptr,
+                stable_key_len: it.key_len,
+                label_utf8: it.label_ptr,
+                label_len: it.label_len,
+                value_utf8: it.value_ptr,
+                value_len: it.value_len,
+            }
+            unsafe { ptr_store[VirtualAxItemC](builtin.lossy_to[i64](out_item), 0, out_c) }
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+@io
+@export
+pub fn kova_scene_hit_test_virtual_ax(
+    scene: usize,
+    vx: f32, vy: f32, vw: f32, vh: f32,
+    x: f32, y: f32,
+    out_local_x: usize, out_local_y: usize,
+) -> u64 {
+    if scene == 0 { return 0 }
+    let lx_box = unsafe { kova_pal_calloc(2, 4) }
+    if lx_box == 0 { return 0 }
+    defer unsafe { kova_pal_free(lx_box) }
+    let ly_box = lx_box.wrapping_add(4)
+    let hit_host = kova_scene_hit_test(scene, vx, vy, vw, vh, x, y, 0, lx_box, ly_box)
+    if hit_host == 0 { return 0 }
+    let lx = unsafe { ptr_load[f32](builtin.lossy_to[i64](lx_box), 0) }
+    let ly = unsafe { ptr_load[f32](builtin.lossy_to[i64](ly_box), 0) }
+    if out_local_x != 0 { unsafe { ptr_store[f32](builtin.lossy_to[i64](out_local_x), 0, lx) } }
+    if out_local_y != 0 { unsafe { ptr_store[f32](builtin.lossy_to[i64](out_local_y), 0, ly) } }
+
+    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    let slot = map_lookup_slot(st, hit_host)
+    if slot != 0 {
+        let n = node_at(st.nodes, (slot - 1) as i64)
+        let mut k = n.vax_count
+        while k > 0 && n.vax_ptr != 0 {
+            k = k - 1
+            let it = vax_item_at(n.vax_ptr, k)
+            if rect_contains(it.local_bounds, lx, ly) {
+                return ((hit_host as u64) << 32) | (it.virtual_id as u64)
+            }
+        }
+    }
+    return (hit_host as u64) << 32
+}
+
+@io
+@export
+pub fn kova_scene_dispatch_virtual_ax_action(
+    scene: usize,
+    backend_node_id: u64,
+    action_utf8: usize,
+    action_len: usize,
+) -> bool {
+    if scene == 0 || backend_node_id == 0 { return false }
+    let mut st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    if st.global_editing { return false }
+    let act = ptr_to_string_len(action_utf8, action_len)
+    if act != "click" && act != "press" && act != "focus" { return false }
+    let hid = builtin.lossy_to[u32](backend_node_id >> 32)
+    let vid = builtin.lossy_to[u32](backend_node_id & 0xffffffff)
+    let slot = map_lookup_slot(st, hid)
+    if slot == 0 { return false }
+    let n = node_at(st.nodes, (slot - 1) as i64)
+    if vid != 0 {
+        let mut ok = false
+        let mut i: u32 = 0
+        while i < n.vax_count && n.vax_ptr != 0 {
+            if vax_item_at(n.vax_ptr, i).virtual_id == vid { ok = true; break }
+            i = i + 1
+        }
+        if !ok { return false }
+    }
+    st.last_vax_target = backend_node_id
+    st.focused_id = hid
+    unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+    return true
+}
+
+@export
+pub fn kova_scene_last_virtual_ax_target(scene: usize) -> u64 {
+    if scene == 0 { return 0 }
+    let st = unsafe { ptr_load[SceneCoreRaw](builtin.lossy_to[i64](scene), 0) }
+    return st.last_vax_target
 }

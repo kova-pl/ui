@@ -337,22 +337,45 @@ add_custom_command(
 )
 set_source_files_properties("${KOVA_SCENE_CORE_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 
+set(KOVA_TEXT_LAYOUT_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_text_layout${CMAKE_C_OUTPUT_EXTENSION}")
+add_custom_command(
+    OUTPUT "${KOVA_TEXT_LAYOUT_OBJ}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-b3t"
+        "${KOVA_UI_KOVA_BIN}" build
+        "${PROJECT_SOURCE_DIR}/x/ui/text_layout.kova"
+        --emit-obj --export-only --release
+        -o "${KOVA_TEXT_LAYOUT_OBJ}"
+    DEPENDS
+        "${PROJECT_SOURCE_DIR}/x/ui/text_layout.kova"
+        "${PROJECT_SOURCE_DIR}/x/infra/text/text_pal.kova"
+        "${PROJECT_SOURCE_DIR}/x/pal/sys.kova"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    VERBATIM
+)
+set_source_files_properties("${KOVA_TEXT_LAYOUT_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+
 add_library(kova_ui STATIC
     "${KOVA_HOST_ABI_OBJ}"
     "${KOVA_SCENE_CORE_OBJ}"
+    "${KOVA_TEXT_LAYOUT_OBJ}"
     src/pal/render_pal.cpp
-    src/pal/sys_pal.c
-    src/ui/canvas.cpp
-    src/ui/prepared_text.cpp)
+    src/pal/render_pal_codec.cpp
+    src/pal/unicode_pal_icu.c
+    src/pal/sys_pal.c)
 target_include_directories(kova_ui PUBLIC include)
 target_compile_features(kova_ui PUBLIC cxx_std_20)
 if(_kova_canvas_backend STREQUAL "d2d")
-    target_sources(kova_ui PRIVATE src/ui/canvas_d2d.cpp)
+    target_sources(kova_ui PRIVATE src/pal/render_pal_d2d.cpp src/pal/text_pal_dwrite.cpp)
     target_compile_definitions(kova_ui PUBLIC KOVA_UI_CANVAS_D2D=1)
     target_link_libraries(kova_ui PUBLIC kova_ui_runtime
         PRIVATE ICU::uc ICU::i18n Threads::Threads d2d1 dwrite windowscodecs ole32 ${CMAKE_DL_LIBS})
+elseif(APPLE)
+    target_sources(kova_ui PRIVATE src/pal/render_pal_cairo.cpp src/pal/text_pal_coretext.mm)
+    set_source_files_properties(src/pal/text_pal_coretext.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(kova_ui PUBLIC kova_ui_runtime
+        PRIVATE ICU::uc ICU::i18n Threads::Threads PkgConfig::KOVA_CANVAS "-framework Foundation" "-framework CoreText" "-framework CoreGraphics" ${CMAKE_DL_LIBS})
 else()
-    target_sources(kova_ui PRIVATE src/ui/canvas_replay.cpp src/ui/offscreen_canvas.cpp)
+    target_sources(kova_ui PRIVATE src/pal/render_pal_cairo.cpp src/pal/text_pal_pango.cpp)
     target_link_libraries(kova_ui PUBLIC kova_ui_runtime
         PRIVATE ICU::uc ICU::i18n Threads::Threads PkgConfig::KOVA_CANVAS ${CMAKE_DL_LIBS})
 endif()
@@ -363,11 +386,6 @@ else()
     target_compile_definitions(kova_ui PUBLIC KOVA_UI_HAS_WEBP=0)
 endif()
 set_target_properties(kova_ui PROPERTIES POSITION_INDEPENDENT_CODE ON)
-
-add_library(kova_canvas SHARED src/ui/canvas_ffi.cpp)
-target_link_libraries(kova_canvas PRIVATE kova_ui)
-set_target_properties(kova_canvas PROPERTIES CXX_VISIBILITY_PRESET hidden)
-install(TARGETS kova_canvas LIBRARY DESTINATION lib RUNTIME DESTINATION bin ARCHIVE DESTINATION lib)
 
 include("${PROJECT_SOURCE_DIR}/cmake/KovaUiHosts.cmake")
 

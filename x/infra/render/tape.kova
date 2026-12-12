@@ -1,0 +1,376 @@
+//! Unified Pure-Kova Binary RenderTape Wire Encoder, Slot Resolver & SVG Path Parser (KOV-1505).
+
+package x.infra.render.tape
+
+import std.bytes.{Bytes}
+import std.text.{byte_at, byte_len}
+
+pub const OP_BEGIN_PATH: u32 = 0
+pub const OP_MOVE_TO: u32 = 1
+pub const OP_LINE_TO: u32 = 2
+pub const OP_QUAD_TO: u32 = 3
+pub const OP_CUBIC_TO: u32 = 4
+pub const OP_ARC_TO: u32 = 5
+pub const OP_ELLIPSE_TO: u32 = 6
+pub const OP_RECT: u32 = 7
+pub const OP_ROUNDED_RECT: u32 = 8
+pub const OP_CLOSE_PATH: u32 = 9
+pub const OP_SAVE: u32 = 10
+pub const OP_RESTORE: u32 = 11
+pub const OP_TRANSLATE: u32 = 12
+pub const OP_ROTATE: u32 = 13
+pub const OP_SCALE: u32 = 14
+pub const OP_TRANSFORM: u32 = 15
+pub const OP_FILL_COLOR: u32 = 16
+pub const OP_STROKE_COLOR: u32 = 17
+pub const OP_STROKE_WIDTH: u32 = 18
+pub const OP_LINEAR_GRADIENT: u32 = 19
+pub const OP_RADIAL_GRADIENT: u32 = 20
+pub const OP_COLOR_STOP: u32 = 21
+pub const OP_SHADOW: u32 = 22
+pub const OP_CLIP: u32 = 23
+pub const OP_FILL: u32 = 24
+pub const OP_STROKE: u32 = 25
+pub const OP_DRAW_TEXT: u32 = 26
+pub const OP_DRAW_PARAGRAPH_SPAN: u32 = 27
+pub const OP_DRAW_BITMAP: u32 = 28
+pub const OP_PUSH_LINEAR_MASK: u32 = 29
+pub const OP_POP_MASK: u32 = 30
+
+@repr(c)
+pub struct TapeRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+pub enum TapeError {
+    OutOfMemory,
+    InvalidTape,
+    InvalidPath,
+    InvalidSlot,
+}
+
+pub fn encode_literal_word(v: f32) -> u64 {
+    return builtin.to[u64](builtin.bitcast[u32](v))
+}
+
+pub fn encode_slot_word(slot_id: u32) -> u64 {
+    let one: u64 = 1
+    return (one << 32) | builtin.to[u64](slot_id)
+}
+
+pub fn tape_push_u32(buf: Bytes, v: u32) -> Result[void, TapeError] {
+    buf.push_byte(builtin.lossy_to[u8](v & 255)) catch { return Err(TapeError.OutOfMemory) }
+    buf.push_byte(builtin.lossy_to[u8]((v >> 8) & 255)) catch { return Err(TapeError.OutOfMemory) }
+    buf.push_byte(builtin.lossy_to[u8]((v >> 16) & 255)) catch { return Err(TapeError.OutOfMemory) }
+    buf.push_byte(builtin.lossy_to[u8]((v >> 24) & 255)) catch { return Err(TapeError.OutOfMemory) }
+    return Ok({})
+}
+
+pub fn tape_read_u32(buf: Bytes, pos: i64) -> Result[u32, TapeError] {
+    if pos < 0 || pos + 4 > buf.len() { return Err(TapeError.InvalidTape) }
+    let b0 = builtin.to[u32](buf.at(pos) ?? 0)
+    let b1 = builtin.to[u32](buf.at(pos + 1) ?? 0)
+    let b2 = builtin.to[u32](buf.at(pos + 2) ?? 0)
+    let b3 = builtin.to[u32](buf.at(pos + 3) ?? 0)
+    return Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+pub fn tape_emit_op_flags(buf: Bytes, opcode: u32, flags: u32, args: []u64) -> Result[void, TapeError] {
+    if args.len > 7 { return Err(TapeError.InvalidTape) }
+    let mut anim_mask: u32 = 0
+    let one_u32: u32 = 1
+    let mut i: i64 = 0
+    while i < args.len {
+        if (args[i] >> 32) != 0 {
+            anim_mask = anim_mask | (one_u32 << builtin.lossy_to[u32](i))
+        }
+        i = i + 1
+    }
+    let argc_u32 = builtin.lossy_to[u32](args.len)
+    let hdr: u32 = (opcode & 255) | ((argc_u32 & 255) << 8) | ((anim_mask & 255) << 16) | ((flags & 255) << 24)
+    tape_push_u32(buf, hdr)?
+    i = 0
+    while i < args.len {
+        let low: u32 = builtin.lossy_to[u32](args[i] & 0xffffffff)
+        tape_push_u32(buf, low)?
+        i = i + 1
+    }
+    return Ok({})
+}
+
+pub fn tape_emit_op(buf: Bytes, opcode: u32, args: []u64) -> Result[void, TapeError] {
+    return tape_emit_op_flags(buf, opcode, 0, args)
+}
+
+pub fn tape_resolve_word(word_u32: u32, is_anim: bool, slots: []f32) -> Result[f32, TapeError] {
+    if !is_anim {
+        return Ok(builtin.bitcast[f32](word_u32))
+    }
+    let idx = builtin.to[i64](word_u32) - 1
+    if idx < 0 || idx >= slots.len { return Err(TapeError.InvalidSlot) }
+    let v = slots[idx]
+    if v != v { return Err(TapeError.InvalidSlot) }
+    return Ok(v)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Kova SVG Path -> RenderTape Parser (`M/m/L/l/H/h/V/v/Q/q/T/t/C/c/S/s/A/a/Z/z`)
+// ---------------------------------------------------------------------------
+
+fn tape_svg_is_ws_or_comma(ch: i64) -> bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 44
+}
+
+fn tape_svg_is_ws(ch: i64) -> bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13
+}
+
+fn tape_svg_is_cmd(ch: i64) -> bool {
+    return ch == 77 || ch == 109 || ch == 76 || ch == 108 || ch == 72 || ch == 104 ||
+           ch == 86 || ch == 118 || ch == 81 || ch == 113 || ch == 84 || ch == 116 ||
+           ch == 67 || ch == 99 || ch == 83 || ch == 115 || ch == 65 || ch == 97 ||
+           ch == 90 || ch == 122
+}
+
+fn tape_svg_skip_sep(s: String, mut idx: i64, n: i64) -> i64 {
+    while idx < n && tape_svg_is_ws(byte_at(s, idx)) { idx = idx + 1 }
+    if idx < n && byte_at(s, idx) == 44 {
+        idx = idx + 1
+        while idx < n && tape_svg_is_ws(byte_at(s, idx)) { idx = idx + 1 }
+    }
+    return idx
+}
+
+fn tape_svg_parse_num(s: String, start_idx: i64, n: i64) -> Result[(f32, i64), TapeError] {
+    let mut i = tape_svg_skip_sep(s, start_idx, n)
+    if i >= n { return Err(TapeError.InvalidPath) }
+    let mut neg = false
+    let c0 = byte_at(s, i)
+    if c0 == 45 { neg = true; i = i + 1 }
+    else if c0 == 43 { i = i + 1 }
+    let mut has_digit = false
+    let mut val: f64 = 0.0
+    while i < n && byte_at(s, i) >= 48 && byte_at(s, i) <= 57 {
+        has_digit = true
+        val = val * 10.0 + builtin.lossy_to[f64](byte_at(s, i) - 48)
+        i = i + 1
+    }
+    if i < n && byte_at(s, i) == 46 {
+        i = i + 1
+        let mut scale: f64 = 0.1
+        while i < n && byte_at(s, i) >= 48 && byte_at(s, i) <= 57 {
+            has_digit = true
+            val = val + builtin.lossy_to[f64](byte_at(s, i) - 48) * scale
+            scale = scale * 0.1
+            i = i + 1
+        }
+    }
+    if !has_digit { return Err(TapeError.InvalidPath) }
+    if i < n && (byte_at(s, i) == 101 || byte_at(s, i) == 69) {
+        i = i + 1
+        let mut exp_neg = false
+        if i < n && byte_at(s, i) == 45 { exp_neg = true; i = i + 1 }
+        else if i < n && byte_at(s, i) == 43 { i = i + 1 }
+        let mut has_exp = false
+        let mut exp_v: i64 = 0
+        while i < n && byte_at(s, i) >= 48 && byte_at(s, i) <= 57 {
+            has_exp = true
+            exp_v = exp_v * 10 + (byte_at(s, i) - 48)
+            i = i + 1
+        }
+        if !has_exp { return Err(TapeError.InvalidPath) }
+        let mut k: i64 = 0
+        while k < exp_v && k < 45 {
+            val = if exp_neg { val * 0.1 } else { val * 10.0 }
+            k = k + 1
+        }
+    }
+    let out_f: f32 = builtin.lossy_to[f32](if neg { 0.0 - val } else { val })
+    return Ok((out_f, i))
+}
+
+fn tape_svg_parse_flag(s: String, start_idx: i64, n: i64) -> Result[(f32, i64), TapeError] {
+    let i = tape_svg_skip_sep(s, start_idx, n)
+    if i >= n { return Err(TapeError.InvalidPath) }
+    let ch = byte_at(s, i)
+    if ch == 48 { return Ok((0.0, i + 1)) }
+    if ch == 49 { return Ok((1.0, i + 1)) }
+    return Err(TapeError.InvalidPath)
+}
+
+fn tape_svg_has_next_num(s: String, idx: i64, n: i64) -> bool {
+    let i = tape_svg_skip_sep(s, idx, n)
+    if i >= n { return false }
+    let ch = byte_at(s, i)
+    return (ch >= 48 && ch <= 57) || ch == 45 || ch == 43 || ch == 46
+}
+
+pub fn parse_svg_path_to_tape(svg: String) -> Result[Bytes, TapeError] {
+    let n = byte_len(svg)
+    let out = Bytes.owned_with_capacity(if n > 32 { n * 2 } else { 64 }) catch { return Err(TapeError.OutOfMemory) }
+    let mut i: i64 = 0
+    while i < n && tape_svg_is_ws(byte_at(svg, i)) { i = i + 1 }
+    if i >= n { return Ok(out) }
+
+    let mut cx: f32 = 0.0
+    let mut cy: f32 = 0.0
+    let mut sx: f32 = 0.0
+    let mut sy: f32 = 0.0
+    let mut last_qx: f32 = 0.0
+    let mut last_qy: f32 = 0.0
+    let mut last_cx: f32 = 0.0
+    let mut last_cy: f32 = 0.0
+    let mut prev_cmd: i64 = 0
+    let mut have_subpath = false
+    let empty_a: [0]u64 = []
+    let mut a2: [2]u64 = [0, 0]
+    let mut a4: [4]u64 = [0, 0, 0, 0]
+    let mut a6: [6]u64 = [0, 0, 0, 0, 0, 0]
+    let mut a7: [7]u64 = [0, 0, 0, 0, 0, 0, 0]
+    let deg_to_rad: f32 = 0.0174532925
+
+    while i < n {
+        while i < n && tape_svg_is_ws(byte_at(svg, i)) { i = i + 1 }
+        if i >= n { break }
+        let ch = byte_at(svg, i)
+        if !tape_svg_is_cmd(ch) {
+            out.destroy()
+            return Err(TapeError.InvalidPath)
+        }
+        if !have_subpath && ch != 77 && ch != 109 {
+            out.destroy()
+            return Err(TapeError.InvalidPath)
+        }
+        i = i + 1
+        if ch == 90 || ch == 122 {
+            tape_emit_op(out, OP_CLOSE_PATH, empty_a[0..0]) catch err { out.destroy(); return Err(err) }
+            cx = sx; cy = sy
+            prev_cmd = ch
+        } else {
+            let mut first_iter = true
+            while first_iter || tape_svg_has_next_num(svg, i, n) {
+                if !first_iter && !tape_svg_has_next_num(svg, i, n) { break }
+                if first_iter && !tape_svg_has_next_num(svg, i, n) {
+                    out.destroy()
+                    return Err(TapeError.InvalidPath)
+                }
+                let rel = ch >= 97
+                let mut eff = ch
+                if !first_iter && (ch == 77 || ch == 109) {
+                    eff = if ch == 77 { 76 } else { 108 }
+                }
+                if eff == 77 || eff == 109 || eff == 76 || eff == 108 {
+                    let (vx, i1) = tape_svg_parse_num(svg, i, n) catch err { out.destroy(); return Err(err) }
+                    let (vy, i2) = tape_svg_parse_num(svg, i1, n) catch err { out.destroy(); return Err(err) }
+                    i = i2
+                    let nx = if rel { cx + vx } else { vx }
+                    let ny = if rel { cy + vy } else { vy }
+                    a2[0] = encode_literal_word(nx); a2[1] = encode_literal_word(ny)
+                    let op = if eff == 77 || eff == 109 { OP_MOVE_TO } else { OP_LINE_TO }
+                    tape_emit_op(out, op, a2[0..2]) catch err { out.destroy(); return Err(err) }
+                    cx = nx; cy = ny
+                    if eff == 77 || eff == 109 { sx = nx; sy = ny; have_subpath = true }
+                } else if eff == 72 || eff == 104 {
+                    let (vx, i1) = tape_svg_parse_num(svg, i, n) catch err { out.destroy(); return Err(err) }
+                    i = i1
+                    cx = if rel { cx + vx } else { vx }
+                    a2[0] = encode_literal_word(cx); a2[1] = encode_literal_word(cy)
+                    tape_emit_op(out, OP_LINE_TO, a2[0..2]) catch err { out.destroy(); return Err(err) }
+                } else if eff == 86 || eff == 118 {
+                    let (vy, i1) = tape_svg_parse_num(svg, i, n) catch err { out.destroy(); return Err(err) }
+                    i = i1
+                    cy = if rel { cy + vy } else { vy }
+                    a2[0] = encode_literal_word(cx); a2[1] = encode_literal_word(cy)
+                    tape_emit_op(out, OP_LINE_TO, a2[0..2]) catch err { out.destroy(); return Err(err) }
+                } else if eff == 81 || eff == 113 {
+                    let (qx0, i1) = tape_svg_parse_num(svg, i, n) catch err { out.destroy(); return Err(err) }
+                    let (qy0, i2) = tape_svg_parse_num(svg, i1, n) catch err { out.destroy(); return Err(err) }
+                    let (x1, i3) = tape_svg_parse_num(svg, i2, n) catch err { out.destroy(); return Err(err) }
+                    let (y1, i4) = tape_svg_parse_num(svg, i3, n) catch err { out.destroy(); return Err(err) }
+                    i = i4
+                    let qx = if rel { cx + qx0 } else { qx0 }
+                    let qy = if rel { cy + qy0 } else { qy0 }
+                    let nx = if rel { cx + x1 } else { x1 }
+                    let ny = if rel { cy + y1 } else { y1 }
+                    a4[0] = encode_literal_word(qx); a4[1] = encode_literal_word(qy)
+                    a4[2] = encode_literal_word(nx); a4[3] = encode_literal_word(ny)
+                    tape_emit_op(out, OP_QUAD_TO, a4[0..4]) catch err { out.destroy(); return Err(err) }
+                    last_qx = qx; last_qy = qy; cx = nx; cy = ny
+                } else if eff == 84 || eff == 116 {
+                    let (x1, i1) = tape_svg_parse_num(svg, i, n) catch err { out.destroy(); return Err(err) }
+                    let (y1, i2) = tape_svg_parse_num(svg, i1, n) catch err { out.destroy(); return Err(err) }
+                    i = i2
+                    let has_q = prev_cmd == 81 || prev_cmd == 113 || prev_cmd == 84 || prev_cmd == 116
+                    let qx = if has_q { cx * 2.0 - last_qx } else { cx }
+                    let qy = if has_q { cy * 2.0 - last_qy } else { cy }
+                    let nx = if rel { cx + x1 } else { x1 }
+                    let ny = if rel { cy + y1 } else { y1 }
+                    a4[0] = encode_literal_word(qx); a4[1] = encode_literal_word(qy)
+                    a4[2] = encode_literal_word(nx); a4[3] = encode_literal_word(ny)
+                    tape_emit_op(out, OP_QUAD_TO, a4[0..4]) catch err { out.destroy(); return Err(err) }
+                    last_qx = qx; last_qy = qy; cx = nx; cy = ny
+                } else if eff == 67 || eff == 99 {
+                    let (c1x0, i1) = tape_svg_parse_num(svg, i, n) catch err { out.destroy(); return Err(err) }
+                    let (c1y0, i2) = tape_svg_parse_num(svg, i1, n) catch err { out.destroy(); return Err(err) }
+                    let (c2x0, i3) = tape_svg_parse_num(svg, i2, n) catch err { out.destroy(); return Err(err) }
+                    let (c2y0, i4) = tape_svg_parse_num(svg, i3, n) catch err { out.destroy(); return Err(err) }
+                    let (x1, i5) = tape_svg_parse_num(svg, i4, n) catch err { out.destroy(); return Err(err) }
+                    let (y1, i6) = tape_svg_parse_num(svg, i5, n) catch err { out.destroy(); return Err(err) }
+                    i = i6
+                    let c1x = if rel { cx + c1x0 } else { c1x0 }
+                    let c1y = if rel { cy + c1y0 } else { c1y0 }
+                    let c2x = if rel { cx + c2x0 } else { c2x0 }
+                    let c2y = if rel { cy + c2y0 } else { c2y0 }
+                    let nx = if rel { cx + x1 } else { x1 }
+                    let ny = if rel { cy + y1 } else { y1 }
+                    a6[0] = encode_literal_word(c1x); a6[1] = encode_literal_word(c1y)
+                    a6[2] = encode_literal_word(c2x); a6[3] = encode_literal_word(c2y)
+                    a6[4] = encode_literal_word(nx); a6[5] = encode_literal_word(ny)
+                    tape_emit_op(out, OP_CUBIC_TO, a6[0..6]) catch err { out.destroy(); return Err(err) }
+                    last_cx = c2x; last_cy = c2y; cx = nx; cy = ny
+                } else if eff == 83 || eff == 115 {
+                    let (c2x0, i1) = tape_svg_parse_num(svg, i, n) catch err { out.destroy(); return Err(err) }
+                    let (c2y0, i2) = tape_svg_parse_num(svg, i1, n) catch err { out.destroy(); return Err(err) }
+                    let (x1, i3) = tape_svg_parse_num(svg, i2, n) catch err { out.destroy(); return Err(err) }
+                    let (y1, i4) = tape_svg_parse_num(svg, i3, n) catch err { out.destroy(); return Err(err) }
+                    i = i4
+                    let has_c = prev_cmd == 67 || prev_cmd == 99 || prev_cmd == 83 || prev_cmd == 115
+                    let c1x = if has_c { cx * 2.0 - last_cx } else { cx }
+                    let c1y = if has_c { cy * 2.0 - last_cy } else { cy }
+                    let c2x = if rel { cx + c2x0 } else { c2x0 }
+                    let c2y = if rel { cy + c2y0 } else { c2y0 }
+                    let nx = if rel { cx + x1 } else { x1 }
+                    let ny = if rel { cy + y1 } else { y1 }
+                    a6[0] = encode_literal_word(c1x); a6[1] = encode_literal_word(c1y)
+                    a6[2] = encode_literal_word(c2x); a6[3] = encode_literal_word(c2y)
+                    a6[4] = encode_literal_word(nx); a6[5] = encode_literal_word(ny)
+                    tape_emit_op(out, OP_CUBIC_TO, a6[0..6]) catch err { out.destroy(); return Err(err) }
+                    last_cx = c2x; last_cy = c2y; cx = nx; cy = ny
+                } else if eff == 65 || eff == 97 {
+                    let (rx, i1) = tape_svg_parse_num(svg, i, n) catch err { out.destroy(); return Err(err) }
+                    let (ry, i2) = tape_svg_parse_num(svg, i1, n) catch err { out.destroy(); return Err(err) }
+                    let (rot, i3) = tape_svg_parse_num(svg, i2, n) catch err { out.destroy(); return Err(err) }
+                    let (large, i4) = tape_svg_parse_flag(svg, i3, n) catch err { out.destroy(); return Err(err) }
+                    let (sweep, i5) = tape_svg_parse_flag(svg, i4, n) catch err { out.destroy(); return Err(err) }
+                    let (x1, i6) = tape_svg_parse_num(svg, i5, n) catch err { out.destroy(); return Err(err) }
+                    let (y1, i7) = tape_svg_parse_num(svg, i6, n) catch err { out.destroy(); return Err(err) }
+                    i = i7
+                    let nx = if rel { cx + x1 } else { x1 }
+                    let ny = if rel { cy + y1 } else { y1 }
+                    a7[0] = encode_literal_word(rx); a7[1] = encode_literal_word(ry)
+                    a7[2] = encode_literal_word(rot * deg_to_rad)
+                    a7[3] = encode_literal_word(large); a7[4] = encode_literal_word(sweep)
+                    a7[5] = encode_literal_word(nx); a7[6] = encode_literal_word(ny)
+                    tape_emit_op(out, OP_ELLIPSE_TO, a7[0..7]) catch err { out.destroy(); return Err(err) }
+                    cx = nx; cy = ny
+                }
+                prev_cmd = eff
+                first_iter = false
+            }
+        }
+    }
+    return Ok(out)
+}

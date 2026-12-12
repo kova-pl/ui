@@ -65,6 +65,18 @@ size_t kova_scene_agent_act_json(KovaScene* scene, const char* req_utf8, size_t 
 int64_t kova_ui_hatch_publish(uint64_t view_ptr, uint32_t kind); bool kova_ui_hatch_revoke(int64_t generation);
 int64_t kova_ui_hatch_acquire(int64_t key, uint32_t kind); uint64_t kova_ui_hatch_resolve(int64_t lease, uint32_t kind);
 void kova_ui_hatch_release(int64_t lease);
+typedef struct KovaVirtualAxItemC {
+uint32_t virtual_id; uint8_t role, heading_level; uint16_t flags; KovaUiRect local_bounds;
+const char* stable_key_utf8; uint32_t stable_key_len, pad0;
+const char* label_utf8; uint32_t label_len, pad1;
+const char* value_utf8; uint32_t value_len, pad2;
+} KovaVirtualAxItemC;
+bool kova_scene_set_virtual_ax_subtree(KovaScene* scene, uint32_t host_node_id, const KovaVirtualAxItemC* items, uint32_t count);
+uint32_t kova_scene_virtual_ax_children(const KovaScene* scene, uint32_t host_node_id, uint32_t* out_virtual_ids, uint32_t cap);
+bool kova_scene_get_virtual_ax_item(const KovaScene* scene, uint32_t host_node_id, uint32_t virtual_id, KovaVirtualAxItemC* out_item);
+uint64_t kova_scene_hit_test_virtual_ax(KovaScene* scene, float vx, float vy, float vw, float vh, float x, float y, float* out_local_x, float* out_local_y);
+bool kova_scene_dispatch_virtual_ax_action(KovaScene* scene, uint64_t backend_node_id, const char* action_utf8, size_t action_len);
+uint64_t kova_scene_last_virtual_ax_target(const KovaScene* scene);
 #ifdef __cplusplus
 }
 #include <algorithm>

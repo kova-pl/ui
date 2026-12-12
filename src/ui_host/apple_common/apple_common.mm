@@ -97,29 +97,8 @@ std::string_view accessibility_role(Role role) { switch (role) { case Role::None
     case Role::TabList: return "AXTabGroup"; case Role::Tab: return "AXRadioButton"; case Role::Tree: return "AXOutline";
     case Role::Table: return "AXTable"; case Role::Cell: return "AXCell"; case Role::ColumnHeader: return "AXColumn";
     case Role::Separator: return "AXSplitter";
-    } throw std::invalid_argument("unknown UI accessibility role"); } std::string json_quote(std::string_view value) {
-    constexpr char hex[] = "0123456789abcdef"; std::string out = "\""; for (const unsigned char ch : value) {
-        if (ch == '"') { out += "\\\""; } else if (ch == '\\') { out += "\\\\"; } else if (ch == '\b') { out += "\\b"; } else if (ch == '\t') { out += "\\t"; }
-        else if (ch == '\n') { out += "\\n"; } else if (ch == '\f') { out += "\\f"; } else if (ch == '\r') { out += "\\r"; }
-        else if (ch < 32) { out += "\\u00"; out += hex[ch >> 4]; out += hex[ch & 15]; } else { out += static_cast<char>(ch); } } return out + '"';
-} std::string accessibility_tree_json(std::span<const ui::NodeId> roots,
-                                    const std::function<AccessibilityNode(ui::NodeId)>& read) {
-    std::string out = "{\"role\":\"AXGroup\",\"label\":\"\",\"children\":["; const auto append = [&](std::span<const ui::NodeId> sibs, auto&& self) -> void {
-        bool first = true; for (auto id : sibs) { if (!first) { out += ','; } first = false; const auto n = read(id); const auto [x, y, w, h] = n.bounds;
-            out += "{\"node_id\":" + std::to_string(id) + ",\"role\":" + json_quote(n.role) + ",\"label\":" + json_quote(n.label);
-            if (n.metadata.heading_level) { out += ",\"heading_level\":" + std::to_string(*n.metadata.heading_level); }
-            if (!n.metadata.role_description.empty()) { out += ",\"role_description\":" + json_quote(n.metadata.role_description); }
-            out += ",\"bounds\":{\"x\":" + std::to_string(x) + ",\"y\":" + std::to_string(y) +
-                   ",\"w\":" + std::to_string(w) + ",\"h\":" + std::to_string(h) + "},\"children\":["; self(n.children, self); bool comma = !n.children.empty();
-            for (const auto& f : n.fragments) { if (comma) { out += ','; } comma = true;
-                out += "{\"stable_key\":" + json_quote(f.descriptor.stable_key) + ",\"role\":" +
-                       json_quote(accessibility_role(f.descriptor.role)) + ",\"label\":" + json_quote(f.descriptor.label) +
-                       ",\"value\":" + json_quote(f.descriptor.value);
-                if (f.descriptor.metadata.heading_level) { out += ",\"heading_level\":" + std::to_string(*f.descriptor.metadata.heading_level); }
-                if (!f.descriptor.metadata.role_description.empty()) { out += ",\"role_description\":" + json_quote(f.descriptor.metadata.role_description); }
-                out += ",\"bounds\":{\"x\":" + std::to_string(f.bounds.x) + ",\"y\":" + std::to_string(f.bounds.y) +
-                       ",\"w\":" + std::to_string(f.bounds.w) + ",\"h\":" + std::to_string(f.bounds.h) + "},\"children\":[]}"; } out += "]}"; } };
-    append(roots, append); return out + "]}"; } bool CompositeSpring::set_frequency(float f) {
+    } throw std::invalid_argument("unknown UI accessibility role"); }
+bool CompositeSpring::set_frequency(float f) {
     if (!std::isfinite(f) || f < 0) { throw std::invalid_argument("invalid UI spring frequency"); }
     frequency_ = f; if (f == 0) { displacement_ = {}; velocity_ = {}; active_ = false; } return active_; } bool CompositeSpring::set_target(Composite v) {
     active_ = false; if (frequency_ != 0) { for (size_t i = 0; i < std::size(spring_fields); ++i) {

@@ -91,6 +91,10 @@ bool kova_pal_draw_mono_grid_to_texture_scroll(kova_gpu_device_t* dev, kova_gpu_
 kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch, const kova_mono_grid_scroll_c_t* scroll);
 bool kova_pal_scroll_blit_mono_grid_to_texture(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
 kova_pal_mono_font_t* font, const kova_mono_grid_batch_c_t* batch, int32_t scroll_delta_rows);
+bool kova_pal_texture_is_ring_active(const kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex);
+bool kova_pal_render_tape_submit_to_texture(kova_gpu_device_t* dev, kova_gpu_texture_handle_c_t tex,
+const uint8_t* tape_bytes, size_t tape_len, const float* anim_slots, size_t slot_count,
+const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips);
 #ifdef __cplusplus
 }
 #endif

@@ -1,0 +1,365 @@
+//! Pure-Kova Geometric Path & Stroke Hit-Testing over Binary RenderTape (KOV-1505).
+//! Supports NonZero winding, EvenOdd parity, unclosed/closed stroke hit-testing,
+//! 2D affine transform stacks, quadratic/cubic Bézier flattening, rounded rects & arcs.
+
+package x.infra.render.hit_test
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.infra.render.tape.{
+    OP_ARC_TO,
+    OP_BEGIN_PATH,
+    OP_CLOSE_PATH,
+    OP_CUBIC_TO,
+    OP_DRAW_BITMAP,
+    OP_DRAW_PARAGRAPH_SPAN,
+    OP_DRAW_TEXT,
+    OP_ELLIPSE_TO,
+    OP_LINE_TO,
+    OP_MOVE_TO,
+    OP_POP_MASK,
+    OP_PUSH_LINEAR_MASK,
+    OP_QUAD_TO,
+    OP_RECT,
+    OP_RESTORE,
+    OP_ROTATE,
+    OP_ROUNDED_RECT,
+    OP_SAVE,
+    OP_SCALE,
+    OP_STROKE_WIDTH,
+    OP_TRANSFORM,
+    OP_TRANSLATE,
+    tape_read_u32,
+    tape_resolve_word,
+}
+
+fn ht_abs(v: f32) -> f32 { let z: f32 = 0.0; return if v < z { z - v } else { v } }
+fn ht_min(a: f32, b: f32) -> f32 { return if a < b { a } else { b } }
+fn ht_max(a: f32, b: f32) -> f32 { return if a > b { a } else { b } }
+
+fn ht_cos(mut x: f32) -> f32 {
+    let two_pi: f32 = 6.2831853
+    let pi: f32 = 3.14159265
+    while x > pi { x = x - two_pi }
+    while x < (0.0 - pi) { x = x + two_pi }
+    let x2 = x * x
+    let x4 = x2 * x2
+    let x6 = x4 * x2
+    return 1.0 - x2 * 0.5 + x4 * 0.041666668 - x6 * 0.0013888889
+}
+
+fn ht_sin(mut x: f32) -> f32 {
+    let two_pi: f32 = 6.2831853
+    let pi: f32 = 3.14159265
+    while x > pi { x = x - two_pi }
+    while x < (0.0 - pi) { x = x + two_pi }
+    let x2 = x * x
+    let x3 = x2 * x
+    let x5 = x3 * x2
+    let x7 = x5 * x2
+    return x - x3 * 0.16666667 + x5 * 0.008333334 - x7 * 0.0001984127
+}
+
+struct HtAffine {
+    a: f32 = 1.0,
+    b: f32 = 0.0,
+    c: f32 = 0.0,
+    d: f32 = 1.0,
+    tx: f32 = 0.0,
+    ty: f32 = 0.0,
+    line_w: f32 = 1.0,
+}
+
+fn ht_mul(p: HtAffine, q: HtAffine) -> HtAffine {
+    return HtAffine {
+        a: p.a * q.a + p.c * q.b,
+        b: p.b * q.a + p.d * q.b,
+        c: p.a * q.c + p.c * q.d,
+        d: p.b * q.c + p.d * q.d,
+        tx: p.a * q.tx + p.c * q.ty + p.tx,
+        ty: p.b * q.tx + p.d * q.ty + p.ty,
+        line_w: p.line_w,
+    }
+}
+
+fn ht_map(m: HtAffine, x: f32, y: f32) -> (f32, f32) {
+    return (m.a * x + m.c * y + m.tx, m.b * x + m.d * y + m.ty)
+}
+
+fn ht_inv_point(m: HtAffine, wx: f32, wy: f32) -> Option[(f32, f32)] {
+    let det = m.a * m.d - m.b * m.c
+    if ht_abs(det) < 1e-8 { return None }
+    let dx = wx - m.tx
+    let dy = wy - m.ty
+    return Some(((m.d * dx - m.c * dy) / det, (m.a * dy - m.b * dx) / det))
+}
+
+struct HtSeg {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    stroked: bool, // false for implicit fill-closing edge of an unclosed subpath!
+}
+
+fn ht_add_quad_segs(segs: Vec[HtSeg], m: HtAffine, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32) -> void {
+    let steps: i32 = 12
+    let mut px = x0
+    let mut py = y0
+    let mut k: i32 = 1
+    while k <= steps {
+        let t = builtin.lossy_to[f32](k) / builtin.lossy_to[f32](steps)
+        let u = 1.0 - t
+        let nx = u * u * x0 + 2.0 * u * t * cx + t * t * x1
+        let ny = u * u * y0 + 2.0 * u * t * cy + t * t * y1
+        let (w0x, w0y) = ht_map(m, px, py)
+        let (w1x, w1y) = ht_map(m, nx, ny)
+        segs.push(HtSeg { x0: w0x, y0: w0y, x1: w1x, y1: w1y, stroked: true })
+        px = nx; py = ny
+        k = k + 1
+    }
+}
+
+fn ht_add_cubic_segs(
+    segs: Vec[HtSeg],
+    m: HtAffine,
+    x0: f32, y0: f32,
+    c1x: f32, c1y: f32,
+    c2x: f32, c2y: f32,
+    x1: f32, y1: f32,
+) -> void {
+    let steps: i32 = 16
+    let mut px = x0
+    let mut py = y0
+    let mut k: i32 = 1
+    while k <= steps {
+        let t = builtin.lossy_to[f32](k) / builtin.lossy_to[f32](steps)
+        let u = 1.0 - t
+        let nx = u * u * u * x0 + 3.0 * u * u * t * c1x + 3.0 * u * t * t * c2x + t * t * t * x1
+        let ny = u * u * u * y0 + 3.0 * u * u * t * c1y + 3.0 * u * t * t * c2y + t * t * t * y1
+        let (w0x, w0y) = ht_map(m, px, py)
+        let (w1x, w1y) = ht_map(m, nx, ny)
+        segs.push(HtSeg { x0: w0x, y0: w0y, x1: w1x, y1: w1y, stroked: true })
+        px = nx; py = ny
+        k = k + 1
+    }
+}
+
+fn ht_add_rect_segs(segs: Vec[HtSeg], m: HtAffine, x: f32, y: f32, w: f32, h: f32) -> void {
+    let (p0x, p0y) = ht_map(m, x, y)
+    let (p1x, p1y) = ht_map(m, x + w, y)
+    let (p2x, p2y) = ht_map(m, x + w, y + h)
+    let (p3x, p3y) = ht_map(m, x, y + h)
+    segs.push(HtSeg { x0: p0x, y0: p0y, x1: p1x, y1: p1y, stroked: true })
+    segs.push(HtSeg { x0: p1x, y0: p1y, x1: p2x, y1: p2y, stroked: true })
+    segs.push(HtSeg { x0: p2x, y0: p2y, x1: p3x, y1: p3y, stroked: true })
+    segs.push(HtSeg { x0: p3x, y0: p3y, x1: p0x, y1: p0y, stroked: true })
+}
+
+fn ht_extract_segments(tape: Bytes, slots: []f32) -> (Vec[HtSeg], HtAffine, bool) {
+    let segs = Vec[HtSeg].new()
+    let stack = Vec[HtAffine].new()
+    defer stack.destroy()
+    let mut m = HtAffine {}
+    let mut cx: f32 = 0.0
+    let mut cy: f32 = 0.0
+    let mut sx: f32 = 0.0
+    let mut sy: f32 = 0.0
+    let mut has_cur = false
+    let mut has_open_subpath = false
+    let mut v: [7]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    let close_implicit = |s_vec: Vec[HtSeg], open: bool, cx_w: f32, cy_w: f32, sx_w: f32, sy_w: f32| -> void {
+        if open && (cx_w != sx_w || cy_w != sy_w) {
+            s_vec.push(HtSeg { x0: cx_w, y0: cy_w, x1: sx_w, y1: sy_w, stroked: false })
+        }
+    }
+
+    let mut pos: i64 = 0
+    let end = tape.len()
+    let one_u32: u32 = 1
+    while pos < end {
+        let hdr = tape_read_u32(tape, pos) catch { return (segs, m, false) }
+        pos = pos + 4
+        let op: u32 = hdr & 255
+        let argc: i64 = builtin.to[i64]((hdr >> 8) & 255)
+        let amask: u32 = (hdr >> 16) & 255
+        if argc > 7 || pos + argc * 4 > end { return (segs, m, false) }
+        let mut i: i64 = 0
+        while i < argc {
+            let w = tape_read_u32(tape, pos + i * 4) catch { return (segs, m, false) }
+            let is_a = (amask & (one_u32 << builtin.lossy_to[u32](i))) != 0
+            v[i] = tape_resolve_word(w, is_a, slots) catch { return (segs, m, false) }
+            i = i + 1
+        }
+        pos = pos + argc * 4
+
+        if op == OP_BEGIN_PATH {
+            segs.clear()
+            has_cur = false
+            has_open_subpath = false
+        } else if op == OP_MOVE_TO {
+            close_implicit(segs, has_open_subpath, cx, cy, sx, sy)
+            let (wx, wy) = ht_map(m, v[0], v[1])
+            cx = wx; cy = wy; sx = wx; sy = wy
+            has_cur = true; has_open_subpath = true
+        } else if op == OP_LINE_TO {
+            let (wx, wy) = ht_map(m, v[0], v[1])
+            if has_cur {
+                segs.push(HtSeg { x0: cx, y0: cy, x1: wx, y1: wy, stroked: true })
+            } else {
+                sx = wx; sy = wy; has_open_subpath = true
+            }
+            cx = wx; cy = wy; has_cur = true
+        } else if op == OP_QUAD_TO {
+            if !has_cur {
+                let (wx0, wy0) = ht_map(m, v[0], v[1])
+                cx = wx0; cy = wy0; sx = wx0; sy = wy0; has_cur = true; has_open_subpath = true
+            }
+            if let Some(lp) = ht_inv_point(m, cx, cy) {
+                let (lx0, ly0) = lp
+                ht_add_quad_segs(segs, m, lx0, ly0, v[0], v[1], v[2], v[3])
+            }
+            let (wx, wy) = ht_map(m, v[2], v[3])
+            cx = wx; cy = wy
+        } else if op == OP_CUBIC_TO {
+            if !has_cur {
+                let (wx0, wy0) = ht_map(m, v[0], v[1])
+                cx = wx0; cy = wy0; sx = wx0; sy = wy0; has_cur = true; has_open_subpath = true
+            }
+            if let Some(lp) = ht_inv_point(m, cx, cy) {
+                let (lx0, ly0) = lp
+                ht_add_cubic_segs(segs, m, lx0, ly0, v[0], v[1], v[2], v[3], v[4], v[5])
+            }
+            let (wx, wy) = ht_map(m, v[4], v[5])
+            cx = wx; cy = wy
+        } else if op == OP_ARC_TO {
+            let (w1x, w1y) = ht_map(m, v[0], v[1])
+            let (w2x, w2y) = ht_map(m, v[2], v[3])
+            if has_cur { segs.push(HtSeg { x0: cx, y0: cy, x1: w1x, y1: w1y, stroked: true }) }
+            else { sx = w1x; sy = w1y; has_open_subpath = true }
+            segs.push(HtSeg { x0: w1x, y0: w1y, x1: w2x, y1: w2y, stroked: true })
+            cx = w2x; cy = w2y; has_cur = true
+        } else if op == OP_ELLIPSE_TO {
+            let (wx, wy) = ht_map(m, v[5], v[6])
+            if has_cur { segs.push(HtSeg { x0: cx, y0: cy, x1: wx, y1: wy, stroked: true }) }
+            else { sx = wx; sy = wy; has_open_subpath = true }
+            cx = wx; cy = wy; has_cur = true
+        } else if op == OP_RECT || op == OP_ROUNDED_RECT {
+            close_implicit(segs, has_open_subpath, cx, cy, sx, sy)
+            ht_add_rect_segs(segs, m, v[0], v[1], v[2], v[3])
+            let (wx, wy) = ht_map(m, v[0], v[1])
+            cx = wx; cy = wy; sx = wx; sy = wy
+            has_cur = true; has_open_subpath = false
+        } else if op == OP_CLOSE_PATH {
+            if has_open_subpath {
+                segs.push(HtSeg { x0: cx, y0: cy, x1: sx, y1: sy, stroked: true })
+                cx = sx; cy = sy
+                has_open_subpath = false
+            }
+        } else if op == OP_SAVE || op == OP_PUSH_LINEAR_MASK {
+            stack.push(m)
+        } else if op == OP_RESTORE || op == OP_POP_MASK {
+            if stack.len() > 0 { m = stack.pop() ?? m }
+        } else if op == OP_TRANSLATE {
+            m = ht_mul(m, HtAffine { tx: v[0], ty: v[1], line_w: m.line_w })
+        } else if op == OP_ROTATE {
+            let cs = ht_cos(v[0]); let sn = ht_sin(v[0])
+            m = ht_mul(m, HtAffine { a: cs, b: sn, c: 0.0 - sn, d: cs, line_w: m.line_w })
+        } else if op == OP_SCALE {
+            m = ht_mul(m, HtAffine { a: v[0], d: v[1], line_w: m.line_w })
+        } else if op == OP_TRANSFORM {
+            m = ht_mul(m, HtAffine { a: v[0], b: v[1], c: v[2], d: v[3], tx: v[4], ty: v[5], line_w: m.line_w })
+        } else if op == OP_STROKE_WIDTH {
+            m.line_w = ht_max(0.0, v[0])
+        } else if op == OP_DRAW_TEXT {
+            let tl = builtin.to[i64](tape_read_u32(tape, pos) catch { return (segs, m, false) })
+            let fl = builtin.to[i64](tape_read_u32(tape, pos + 4) catch { return (segs, m, false) })
+            pos = pos + 8 + tl + fl
+        } else if op == OP_DRAW_PARAGRAPH_SPAN {
+            let bl = builtin.to[i64](tape_read_u32(tape, pos) catch { return (segs, m, false) })
+            pos = pos + 4 + bl
+        } else if op == OP_DRAW_BITMAP {
+            let bw = builtin.to[i64](tape_read_u32(tape, pos) catch { return (segs, m, false) })
+            let bh = builtin.to[i64](tape_read_u32(tape, pos + 4) catch { return (segs, m, false) })
+            pos = pos + 8 + bw * bh * 4
+        }
+    }
+    close_implicit(segs, has_open_subpath, cx, cy, sx, sy)
+    return (segs, m, true)
+}
+
+fn ht_point_seg_dist2(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let vx = x1 - x0
+    let vy = y1 - y0
+    let len2 = vx * vx + vy * vy
+    if len2 <= 1e-12 {
+        let dx = px - x0
+        let dy = py - y0
+        return dx * dx + dy * dy
+    }
+    let t_raw = ((px - x0) * vx + (py - y0) * vy) / len2
+    let t = ht_min(1.0, ht_max(0.0, t_raw))
+    let qx = x0 + t * vx
+    let qy = y0 + t * vy
+    let dx = px - qx
+    let dy = py - qy
+    return dx * dx + dy * dy
+}
+
+pub fn tape_is_point_in_path(tape: Bytes, px: f32, py: f32, even_odd: bool, slots: []f32) -> bool {
+    if px != px || py != py { return false }
+    let (segs, _, ok) = ht_extract_segments(tape, slots)
+    defer segs.destroy()
+    if !ok || segs.len() == 0 { return false }
+
+    let mut winding: i32 = 0
+    let mut crossings: i32 = 0
+    let mut i: i64 = 0
+    while i < segs.len() {
+        let s = segs.index_get(i)
+        // Exact boundary hit counts as inside
+        if ht_point_seg_dist2(px, py, s.x0, s.y0, s.x1, s.y1) <= 1e-8 {
+            return true
+        }
+        if (s.y0 <= py && s.y1 > py) || (s.y1 <= py && s.y0 > py) {
+            let t = (py - s.y0) / (s.y1 - s.y0)
+            let x_int = s.x0 + t * (s.x1 - s.x0)
+            if px < x_int {
+                crossings = crossings + 1
+            }
+        }
+        if s.y0 <= py {
+            if s.y1 > py {
+                let is_left = (s.x1 - s.x0) * (py - s.y0) - (px - s.x0) * (s.y1 - s.y0)
+                if is_left > 0.0 { winding = winding + 1 }
+            }
+        } else {
+            if s.y1 <= py {
+                let is_left = (s.x1 - s.x0) * (py - s.y0) - (px - s.x0) * (s.y1 - s.y0)
+                if is_left < 0.0 { winding = winding - 1 }
+            }
+        }
+        i = i + 1
+    }
+    return if even_odd { (crossings & 1) != 0 } else { winding != 0 }
+}
+
+pub fn tape_is_point_in_stroke(tape: Bytes, px: f32, py: f32, slots: []f32) -> bool {
+    if px != px || py != py { return false }
+    let (segs, m, ok) = ht_extract_segments(tape, slots)
+    defer segs.destroy()
+    if !ok || segs.len() == 0 || m.line_w <= 0.0 { return false }
+    let scale = ht_max(ht_abs(m.a) + ht_abs(m.c), ht_abs(m.b) + ht_abs(m.d))
+    let half = m.line_w * 0.5 * (if scale > 0.0 { scale } else { 1.0 })
+    let r2 = half * half + 1e-6
+    let mut i: i64 = 0
+    while i < segs.len() {
+        let s = segs.index_get(i)
+        if s.stroked && ht_point_seg_dist2(px, py, s.x0, s.y0, s.x1, s.y1) <= r2 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}

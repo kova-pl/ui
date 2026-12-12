@@ -1,0 +1,630 @@
+//! Single-Pass Pure-Kova Analytical RenderTape Damage Tracker (KOV-1505).
+//! Computes exact quadratic & cubic Bézier derivative extrema (`a*t^2 + b*t + c = 0`),
+//! tracks 2D affine/clip/shadow/mask stacks across `before_slots` & `after_slots`,
+//! skips 100% of static draw calls in O(1), and coalesces overlapping damage rectangles.
+
+package x.infra.render.damage
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.infra.render.tape.{
+    OP_ARC_TO,
+    OP_BEGIN_PATH,
+    OP_CLIP,
+    OP_CLOSE_PATH,
+    OP_COLOR_STOP,
+    OP_CUBIC_TO,
+    OP_DRAW_BITMAP,
+    OP_DRAW_PARAGRAPH_SPAN,
+    OP_DRAW_TEXT,
+    OP_ELLIPSE_TO,
+    OP_FILL,
+    OP_FILL_COLOR,
+    OP_LINEAR_GRADIENT,
+    OP_LINE_TO,
+    OP_MOVE_TO,
+    OP_POP_MASK,
+    OP_PUSH_LINEAR_MASK,
+    OP_QUAD_TO,
+    OP_RADIAL_GRADIENT,
+    OP_RECT,
+    OP_RESTORE,
+    OP_ROTATE,
+    OP_ROUNDED_RECT,
+    OP_SAVE,
+    OP_SCALE,
+    OP_SHADOW,
+    OP_STROKE,
+    OP_STROKE_COLOR,
+    OP_STROKE_WIDTH,
+    OP_TRANSFORM,
+    OP_TRANSLATE,
+    TapeError,
+    TapeRect,
+    tape_read_u32,
+    tape_resolve_word,
+}
+
+fn dmg_min(a: f32, b: f32) -> f32 { return if a < b { a } else { b } }
+fn dmg_max(a: f32, b: f32) -> f32 { return if a > b { a } else { b } }
+fn dmg_abs(v: f32) -> f32 { let z: f32 = 0.0; return if v < z { z - v } else { v } }
+
+fn dmg_sqrt(x: f32) -> f32 {
+    let z: f32 = 0.0
+    if x <= z { return z }
+    let mut g: f32 = if x > 1.0 { x * 0.5 } else { 1.0 }
+    let mut i: i32 = 0
+    while i < 7 {
+        g = 0.5 * (g + x / g)
+        i = i + 1
+    }
+    return g
+}
+
+fn dmg_cos(mut x: f32) -> f32 {
+    let two_pi: f32 = 6.2831853
+    let pi: f32 = 3.14159265
+    while x > pi { x = x - two_pi }
+    while x < (0.0 - pi) { x = x + two_pi }
+    let x2 = x * x
+    let x4 = x2 * x2
+    let x6 = x4 * x2
+    return 1.0 - x2 * 0.5 + x4 * 0.041666668 - x6 * 0.0013888889
+}
+
+fn dmg_sin(mut x: f32) -> f32 {
+    let two_pi: f32 = 6.2831853
+    let pi: f32 = 3.14159265
+    while x > pi { x = x - two_pi }
+    while x < (0.0 - pi) { x = x + two_pi }
+    let x2 = x * x
+    let x3 = x2 * x
+    let x5 = x3 * x2
+    let x7 = x5 * x2
+    return x - x3 * 0.16666667 + x5 * 0.008333334 - x7 * 0.0001984127
+}
+
+fn dmg_floor(v: f32) -> f32 {
+    let iv = builtin.lossy_to[i32](v)
+    let fv = builtin.lossy_to[f32](iv)
+    return if fv > v { fv - 1.0 } else { fv }
+}
+
+fn dmg_ceil(v: f32) -> f32 {
+    let iv = builtin.lossy_to[i32](v)
+    let fv = builtin.lossy_to[f32](iv)
+    return if fv < v { fv + 1.0 } else { fv }
+}
+
+struct DmgAffine {
+    a: f32 = 1.0,
+    b: f32 = 0.0,
+    c: f32 = 0.0,
+    d: f32 = 1.0,
+    tx: f32 = 0.0,
+    ty: f32 = 0.0,
+}
+
+fn dmg_mul_affine(p: DmgAffine, q: DmgAffine) -> DmgAffine {
+    return DmgAffine {
+        a: p.a * q.a + p.c * q.b,
+        b: p.b * q.a + p.d * q.b,
+        c: p.a * q.c + p.c * q.d,
+        d: p.b * q.c + p.d * q.d,
+        tx: p.a * q.tx + p.c * q.ty + p.tx,
+        ty: p.b * q.tx + p.d * q.ty + p.ty,
+    }
+}
+
+fn dmg_map_pt(m: DmgAffine, x: f32, y: f32) -> (f32, f32) {
+    return (m.a * x + m.c * y + m.tx, m.b * x + m.d * y + m.ty)
+}
+
+struct DmgBox {
+    empty: bool = true,
+    x0: f32 = 0.0,
+    y0: f32 = 0.0,
+    x1: f32 = 0.0,
+    y1: f32 = 0.0,
+}
+
+fn dmg_box_add_pt(b: DmgBox, x: f32, y: f32) -> DmgBox {
+    if b.empty {
+        return DmgBox { empty: false, x0: x, y0: y, x1: x, y1: y }
+    }
+    return DmgBox {
+        empty: false,
+        x0: dmg_min(b.x0, x),
+        y0: dmg_min(b.y0, y),
+        x1: dmg_max(b.x1, x),
+        y1: dmg_max(b.y1, y),
+    }
+}
+
+fn dmg_box_add_rect(mut b: DmgBox, m: DmgAffine, x: f32, y: f32, w: f32, h: f32) -> DmgBox {
+    let (p0x, p0y) = dmg_map_pt(m, x, y)
+    let (p1x, p1y) = dmg_map_pt(m, x + w, y)
+    let (p2x, p2y) = dmg_map_pt(m, x, y + h)
+    let (p3x, p3y) = dmg_map_pt(m, x + w, y + h)
+    b = dmg_box_add_pt(b, p0x, p0y)
+    b = dmg_box_add_pt(b, p1x, p1y)
+    b = dmg_box_add_pt(b, p2x, p2y)
+    b = dmg_box_add_pt(b, p3x, p3y)
+    return b
+}
+
+fn dmg_eval_quad(p0: f32, p1: f32, p2: f32, t: f32) -> f32 {
+    let u = 1.0 - t
+    return u * u * p0 + 2.0 * u * t * p1 + t * t * p2
+}
+
+fn dmg_box_add_quad_1d(mut lo: f32, mut hi: f32, p0: f32, p1: f32, p2: f32) -> (f32, f32) {
+    lo = dmg_min(lo, dmg_min(p0, p2))
+    hi = dmg_max(hi, dmg_max(p0, p2))
+    let denom = p0 - 2.0 * p1 + p2
+    if dmg_abs(denom) > 1e-6 {
+        let t = (p0 - p1) / denom
+        if t > 0.0 && t < 1.0 {
+            let v = dmg_eval_quad(p0, p1, p2, t)
+            lo = dmg_min(lo, v)
+            hi = dmg_max(hi, v)
+        }
+    }
+    return (lo, hi)
+}
+
+fn dmg_eval_cubic(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let u = 1.0 - t
+    return u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+}
+
+fn dmg_box_add_cubic_1d(mut lo: f32, mut hi: f32, p0: f32, p1: f32, p2: f32, p3: f32) -> (f32, f32) {
+    lo = dmg_min(lo, dmg_min(p0, p3))
+    hi = dmg_max(hi, dmg_max(p0, p3))
+    // Derivative: 3 * (a*t^2 + b*t + c) = 0 where a = -p0 + 3p1 - 3p2 + p3, b = 2(p0 - 2p1 + p2), c = p1 - p0
+    let a = (0.0 - p0) + 3.0 * p1 - 3.0 * p2 + p3
+    let b = 2.0 * (p0 - 2.0 * p1 + p2)
+    let c = p1 - p0
+    if dmg_abs(a) < 1e-6 {
+        if dmg_abs(b) > 1e-6 {
+            let t = (0.0 - c) / b
+            if t > 0.0 && t < 1.0 {
+                let v = dmg_eval_cubic(p0, p1, p2, p3, t)
+                lo = dmg_min(lo, v); hi = dmg_max(hi, v)
+            }
+        }
+    } else {
+        let disc = b * b - 4.0 * a * c
+        if disc >= 0.0 {
+            let s = dmg_sqrt(disc)
+            let t1 = ((0.0 - b) - s) / (2.0 * a)
+            let t2 = ((0.0 - b) + s) / (2.0 * a)
+            if t1 > 0.0 && t1 < 1.0 {
+                let v1 = dmg_eval_cubic(p0, p1, p2, p3, t1)
+                lo = dmg_min(lo, v1); hi = dmg_max(hi, v1)
+            }
+            if t2 > 0.0 && t2 < 1.0 {
+                let v2 = dmg_eval_cubic(p0, p1, p2, p3, t2)
+                lo = dmg_min(lo, v2); hi = dmg_max(hi, v2)
+            }
+        }
+    }
+    return (lo, hi)
+}
+
+fn dmg_box_add_quad(mut b: DmgBox, m: DmgAffine, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32) -> DmgBox {
+    let (q0x, q0y) = dmg_map_pt(m, x0, y0)
+    let (q1x, q1y) = dmg_map_pt(m, cx, cy)
+    let (q2x, q2y) = dmg_map_pt(m, x1, y1)
+    let (xlo, xhi) = dmg_box_add_quad_1d(q0x, q0x, q0x, q1x, q2x)
+    let (ylo, yhi) = dmg_box_add_quad_1d(q0y, q0y, q0y, q1y, q2y)
+    b = dmg_box_add_pt(b, xlo, ylo)
+    b = dmg_box_add_pt(b, xhi, yhi)
+    return b
+}
+
+fn dmg_box_add_cubic(
+    mut b: DmgBox,
+    m: DmgAffine,
+    x0: f32, y0: f32,
+    c1x: f32, c1y: f32,
+    c2x: f32, c2y: f32,
+    x1: f32, y1: f32,
+) -> DmgBox {
+    let (q0x, q0y) = dmg_map_pt(m, x0, y0)
+    let (q1x, q1y) = dmg_map_pt(m, c1x, c1y)
+    let (q2x, q2y) = dmg_map_pt(m, c2x, c2y)
+    let (q3x, q3y) = dmg_map_pt(m, x1, y1)
+    let (xlo, xhi) = dmg_box_add_cubic_1d(q0x, q0x, q0x, q1x, q2x, q3x)
+    let (ylo, yhi) = dmg_box_add_cubic_1d(q0y, q0y, q0y, q1y, q2y, q3y)
+    b = dmg_box_add_pt(b, xlo, ylo)
+    b = dmg_box_add_pt(b, xhi, yhi)
+    return b
+}
+
+fn dmg_intersect_rect(a: TapeRect, b: TapeRect) -> TapeRect {
+    let x0 = dmg_max(a.x, b.x)
+    let y0 = dmg_max(a.y, b.y)
+    let x1 = dmg_min(a.x + a.w, b.x + b.w)
+    let y1 = dmg_min(a.y + a.h, b.y + b.h)
+    let z: f32 = 0.0
+    return TapeRect { x: x0, y: y0, w: dmg_max(z, x1 - x0), h: dmg_max(z, y1 - y0) }
+}
+
+fn dmg_unite_rect(a: TapeRect, b: TapeRect) -> TapeRect {
+    let x0 = dmg_min(a.x, b.x)
+    let y0 = dmg_min(a.y, b.y)
+    let x1 = dmg_max(a.x + a.w, b.x + b.w)
+    let y1 = dmg_max(a.y + a.h, b.y + b.h)
+    return TapeRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+pub fn coalesce_damage_rect(damage: Vec[TapeRect], mut rect: TapeRect) -> void {
+    let z: f32 = 0.0
+    if rect.w <= z || rect.h <= z { return }
+    let mut merged = true
+    while merged {
+        merged = false
+        let mut i: i64 = 0
+        while i < damage.len() {
+            let cur = damage.index_get(i)
+            let ov = dmg_intersect_rect(rect, cur)
+            if ov.w > z && ov.h > z {
+                rect = dmg_unite_rect(rect, cur)
+                let last_idx = damage.len() - 1
+                if i < last_idx {
+                    let _ = damage.set(i, damage.index_get(last_idx))
+                }
+                let _ = damage.pop()
+                merged = true
+            } else {
+                i = i + 1
+            }
+        }
+    }
+    damage.push(rect)
+}
+
+struct DmgTrackState {
+    m: DmgAffine = DmgAffine {},
+    clip: TapeRect,
+    line_w: f32 = 1.0,
+    sh_a: f32 = 0.0,
+    sh_dx: f32 = 0.0,
+    sh_dy: f32 = 0.0,
+    sh_blur: f32 = 0.0,
+    m_changed: bool = false,
+    clip_changed: bool = false,
+    fill_changed: bool = false,
+    stroke_changed: bool = false,
+    width_changed: bool = false,
+    shadow_changed: bool = false,
+}
+
+fn dmg_emit_box_with_state(
+    damage: Vec[TapeRect],
+    viewport: TapeRect,
+    st: DmgTrackState,
+    bx: DmgBox,
+    pad_stroke: bool,
+) -> void {
+    if bx.empty { return }
+    let scale_est = dmg_max(dmg_abs(st.m.a) + dmg_abs(st.m.c), dmg_abs(st.m.b) + dmg_abs(st.m.d))
+    let stroke_pad = if pad_stroke { st.line_w * 0.5 * dmg_max(1.0, scale_est) + 1.0 } else { 1.0 }
+    let mut x0 = bx.x0 - stroke_pad
+    let mut y0 = bx.y0 - stroke_pad
+    let mut x1 = bx.x1 + stroke_pad
+    let mut y1 = bx.y1 + stroke_pad
+    if st.sh_a > 0.0 {
+        let br = dmg_ceil(st.sh_blur)
+        x0 = dmg_min(x0, bx.x0 + st.sh_dx - br - stroke_pad)
+        y0 = dmg_min(y0, bx.y0 + st.sh_dy - br - stroke_pad)
+        x1 = dmg_max(x1, bx.x1 + st.sh_dx + br + stroke_pad)
+        y1 = dmg_max(y1, bx.y1 + st.sh_dy + br + stroke_pad)
+    }
+    let raw = TapeRect {
+        x: dmg_floor(x0),
+        y: dmg_floor(y0),
+        w: dmg_ceil(x1) - dmg_floor(x0),
+        h: dmg_ceil(y1) - dmg_floor(y0),
+    }
+    let clipped = dmg_intersect_rect(viewport, dmg_intersect_rect(st.clip, raw))
+    coalesce_damage_rect(damage, clipped)
+}
+
+fn dmg_outline_bounds(buf: Bytes, start: i64, blen: i64, m: DmgAffine, ox: f32, oy: f32) -> Result[DmgBox, TapeError] {
+    let mut bx = DmgBox {}
+    let mut pos = start
+    let end = start + blen
+    while pos < end {
+        let vb = buf.at(pos) ?? 255
+        pos = pos + 1
+        let nf: i64 = if vb == 0 || vb == 1 { 2 } else if vb == 2 { 6 } else if vb == 3 { 0 } else { return Err(TapeError.InvalidTape) }
+        if pos + nf * 4 > end { return Err(TapeError.InvalidTape) }
+        if nf == 2 {
+            let px = ox + builtin.bitcast[f32](tape_read_u32(buf, pos)?)
+            let py = oy + builtin.bitcast[f32](tape_read_u32(buf, pos + 4)?)
+            let (wx, wy) = dmg_map_pt(m, px, py)
+            bx = dmg_box_add_pt(bx, wx, wy)
+        } else if nf == 6 {
+            let mut k: i64 = 0
+            while k < 3 {
+                let px = ox + builtin.bitcast[f32](tape_read_u32(buf, pos + k * 8)?)
+                let py = oy + builtin.bitcast[f32](tape_read_u32(buf, pos + k * 8 + 4)?)
+                let (wx, wy) = dmg_map_pt(m, px, py)
+                bx = dmg_box_add_pt(bx, wx, wy)
+                k = k + 1
+            }
+        }
+        pos = pos + nf * 4
+    }
+    return Ok(bx)
+}
+
+/// Computes single-pass analytical damage between `before_slots` and `after_slots`.
+/// When `full_damage` is true (initial frame or structure reset), emits damage for every draw call.
+fn dmg_compute_impl(
+    tape: Bytes,
+    before_slots: []f32,
+    after_slots: []f32,
+    viewport: TapeRect,
+    full_damage: bool,
+) -> Result[Vec[TapeRect], TapeError] {
+    let out = Vec[TapeRect].new()
+    let mut st0 = DmgTrackState { clip: viewport }
+    let mut st1 = DmgTrackState { clip: viewport }
+    let stack0 = Vec[DmgTrackState].new()
+    defer stack0.destroy()
+    let stack1 = Vec[DmgTrackState].new()
+    defer stack1.destroy()
+    let mask_changed_stack = Vec[bool].new()
+    defer mask_changed_stack.destroy()
+
+    let mut path0 = DmgBox {}
+    let mut path1 = DmgBox {}
+    let mut cur0_x: f32 = 0.0
+    let mut cur0_y: f32 = 0.0
+    let mut cur1_x: f32 = 0.0
+    let mut cur1_y: f32 = 0.0
+    let mut path_changed = false
+    let mut last_grad_target: u32 = 0 // 0=none, 1=fill, 2=stroke, 3=mask
+
+    let mut v0: [7]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let mut v1: [7]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    let mut pos: i64 = 0
+    let end = tape.len()
+    let one_u32: u32 = 1
+
+    while pos < end {
+        let hdr = tape_read_u32(tape, pos) catch err { out.destroy(); return Err(err) }
+        pos = pos + 4
+        let op: u32 = hdr & 255
+        let argc: i64 = builtin.to[i64]((hdr >> 8) & 255)
+        let amask: u32 = (hdr >> 16) & 255
+        if argc > 7 || pos + argc * 4 > end {
+            out.destroy()
+            return Err(TapeError.InvalidTape)
+        }
+        let mut op_changed = full_damage
+        let mut ai: i64 = 0
+        while ai < argc {
+            let w = tape_read_u32(tape, pos + ai * 4) catch err { out.destroy(); return Err(err) }
+            let is_a = (amask & (one_u32 << builtin.lossy_to[u32](ai))) != 0
+            let a_val = tape_resolve_word(w, is_a, after_slots) catch err { out.destroy(); return Err(err) }
+            let b_val = if full_damage { a_val } else {
+                tape_resolve_word(w, is_a, before_slots) catch err { out.destroy(); return Err(err) }
+            }
+            v0[ai] = b_val
+            v1[ai] = a_val
+            if a_val != b_val { op_changed = true }
+            ai = ai + 1
+        }
+        pos = pos + argc * 4
+
+        let mut mask_dirty = false
+        let mut mi: i64 = 0
+        while mi < mask_changed_stack.len() {
+            if mask_changed_stack.index_get(mi) { mask_dirty = true }
+            mi = mi + 1
+        }
+
+        if op != OP_COLOR_STOP { last_grad_target = 0 }
+
+        if op == OP_BEGIN_PATH {
+            path0 = DmgBox {}; path1 = DmgBox {}
+            path_changed = false
+        } else if op == OP_MOVE_TO || op == OP_LINE_TO {
+            let (w0x, w0y) = dmg_map_pt(st0.m, v0[0], v0[1])
+            let (w1x, w1y) = dmg_map_pt(st1.m, v1[0], v1[1])
+            path0 = dmg_box_add_pt(path0, w0x, w0y)
+            path1 = dmg_box_add_pt(path1, w1x, w1y)
+            cur0_x = v0[0]; cur0_y = v0[1]
+            cur1_x = v1[0]; cur1_y = v1[1]
+            if op_changed || st1.m_changed { path_changed = true }
+        } else if op == OP_QUAD_TO {
+            path0 = dmg_box_add_quad(path0, st0.m, cur0_x, cur0_y, v0[0], v0[1], v0[2], v0[3])
+            path1 = dmg_box_add_quad(path1, st1.m, cur1_x, cur1_y, v1[0], v1[1], v1[2], v1[3])
+            cur0_x = v0[2]; cur0_y = v0[3]
+            cur1_x = v1[2]; cur1_y = v1[3]
+            if op_changed || st1.m_changed { path_changed = true }
+        } else if op == OP_CUBIC_TO {
+            path0 = dmg_box_add_cubic(path0, st0.m, cur0_x, cur0_y, v0[0], v0[1], v0[2], v0[3], v0[4], v0[5])
+            path1 = dmg_box_add_cubic(path1, st1.m, cur1_x, cur1_y, v1[0], v1[1], v1[2], v1[3], v1[4], v1[5])
+            cur0_x = v0[4]; cur0_y = v0[5]
+            cur1_x = v1[4]; cur1_y = v1[5]
+            if op_changed || st1.m_changed { path_changed = true }
+        } else if op == OP_ARC_TO {
+            let r0 = dmg_abs(v0[4]); let r1 = dmg_abs(v1[4])
+            path0 = dmg_box_add_rect(path0, st0.m, dmg_min(cur0_x, dmg_min(v0[0], v0[2])) - r0, dmg_min(cur0_y, dmg_min(v0[1], v0[3])) - r0, r0 * 2.0 + dmg_abs(v0[2] - cur0_x), r0 * 2.0 + dmg_abs(v0[3] - cur0_y))
+            path1 = dmg_box_add_rect(path1, st1.m, dmg_min(cur1_x, dmg_min(v1[0], v1[2])) - r1, dmg_min(cur1_y, dmg_min(v1[1], v1[3])) - r1, r1 * 2.0 + dmg_abs(v1[2] - cur1_x), r1 * 2.0 + dmg_abs(v1[3] - cur1_y))
+            cur0_x = v0[2]; cur0_y = v0[3]
+            cur1_x = v1[2]; cur1_y = v1[3]
+            if op_changed || st1.m_changed { path_changed = true }
+        } else if op == OP_ELLIPSE_TO {
+            let rx0 = dmg_abs(v0[0]) + dmg_abs(v0[1]); let rx1 = dmg_abs(v1[0]) + dmg_abs(v1[1])
+            path0 = dmg_box_add_rect(path0, st0.m, dmg_min(cur0_x, v0[5]) - rx0, dmg_min(cur0_y, v0[6]) - rx0, dmg_abs(v0[5] - cur0_x) + rx0 * 2.0, dmg_abs(v0[6] - cur0_y) + rx0 * 2.0)
+            path1 = dmg_box_add_rect(path1, st1.m, dmg_min(cur1_x, v1[5]) - rx1, dmg_min(cur1_y, v1[6]) - rx1, dmg_abs(v1[5] - cur1_x) + rx1 * 2.0, dmg_abs(v1[6] - cur1_y) + rx1 * 2.0)
+            cur0_x = v0[5]; cur0_y = v0[6]
+            cur1_x = v1[5]; cur1_y = v1[6]
+            if op_changed || st1.m_changed { path_changed = true }
+        } else if op == OP_RECT || op == OP_ROUNDED_RECT {
+            path0 = dmg_box_add_rect(path0, st0.m, v0[0], v0[1], v0[2], v0[3])
+            path1 = dmg_box_add_rect(path1, st1.m, v1[0], v1[1], v1[2], v1[3])
+            cur0_x = v0[0]; cur0_y = v0[1]
+            cur1_x = v1[0]; cur1_y = v1[1]
+            if op_changed || st1.m_changed { path_changed = true }
+        } else if op == OP_CLOSE_PATH {
+            if op_changed { path_changed = true }
+        } else if op == OP_SAVE {
+            stack0.push(st0); stack1.push(st1)
+        } else if op == OP_RESTORE {
+            if stack0.len() > 0 { st0 = stack0.pop() ?? st0 }
+            if stack1.len() > 0 { st1 = stack1.pop() ?? st1 }
+        } else if op == OP_TRANSLATE {
+            st0.m = dmg_mul_affine(st0.m, DmgAffine { tx: v0[0], ty: v0[1] })
+            st1.m = dmg_mul_affine(st1.m, DmgAffine { tx: v1[0], ty: v1[1] })
+            if op_changed { st1.m_changed = true }
+        } else if op == OP_ROTATE {
+            let c0 = dmg_cos(v0[0]); let s0 = dmg_sin(v0[0])
+            let c1 = dmg_cos(v1[0]); let s1 = dmg_sin(v1[0])
+            st0.m = dmg_mul_affine(st0.m, DmgAffine { a: c0, b: s0, c: 0.0 - s0, d: c0 })
+            st1.m = dmg_mul_affine(st1.m, DmgAffine { a: c1, b: s1, c: 0.0 - s1, d: c1 })
+            if op_changed { st1.m_changed = true }
+        } else if op == OP_SCALE {
+            st0.m = dmg_mul_affine(st0.m, DmgAffine { a: v0[0], d: v0[1] })
+            st1.m = dmg_mul_affine(st1.m, DmgAffine { a: v1[0], d: v1[1] })
+            if op_changed { st1.m_changed = true }
+        } else if op == OP_TRANSFORM {
+            st0.m = dmg_mul_affine(st0.m, DmgAffine { a: v0[0], b: v0[1], c: v0[2], d: v0[3], tx: v0[4], ty: v0[5] })
+            st1.m = dmg_mul_affine(st1.m, DmgAffine { a: v1[0], b: v1[1], c: v1[2], d: v1[3], tx: v1[4], ty: v1[5] })
+            if op_changed { st1.m_changed = true }
+        } else if op == OP_FILL_COLOR {
+            st1.fill_changed = op_changed
+        } else if op == OP_STROKE_COLOR {
+            st1.stroke_changed = op_changed
+        } else if op == OP_STROKE_WIDTH {
+            st0.line_w = dmg_max(0.0, v0[0])
+            st1.line_w = dmg_max(0.0, v1[0])
+            st1.width_changed = op_changed
+        } else if op == OP_LINEAR_GRADIENT || op == OP_RADIAL_GRADIENT {
+            let is_st = v1[0] != 0.0
+            last_grad_target = if is_st { 2 } else { 1 }
+            if is_st { st1.stroke_changed = op_changed || st1.m_changed }
+            else { st1.fill_changed = op_changed || st1.m_changed }
+        } else if op == OP_COLOR_STOP {
+            if op_changed {
+                if last_grad_target == 1 { st1.fill_changed = true }
+                else if last_grad_target == 2 { st1.stroke_changed = true }
+                else if last_grad_target == 3 && mask_changed_stack.len() > 0 {
+                    let _ = mask_changed_stack.set(mask_changed_stack.len() - 1, true)
+                }
+            }
+        } else if op == OP_SHADOW {
+            st0.sh_a = v0[3]; st0.sh_dx = v0[4]; st0.sh_dy = v0[5]; st0.sh_blur = dmg_max(0.0, v0[6])
+            st1.sh_a = v1[3]; st1.sh_dx = v1[4]; st1.sh_dy = v1[5]; st1.sh_blur = dmg_max(0.0, v1[6])
+            st1.shadow_changed = op_changed
+        } else if op == OP_CLIP {
+            if !path0.empty {
+                st0.clip = dmg_intersect_rect(st0.clip, TapeRect { x: path0.x0, y: path0.y0, w: path0.x1 - path0.x0, h: path0.y1 - path0.y0 })
+            }
+            if !path1.empty {
+                st1.clip = dmg_intersect_rect(st1.clip, TapeRect { x: path1.x0, y: path1.y0, w: path1.x1 - path1.x0, h: path1.y1 - path1.y0 })
+            }
+            if path_changed || op_changed { st1.clip_changed = true }
+        } else if op == OP_FILL {
+            let affected = full_damage || mask_dirty || op_changed || path_changed || st1.clip_changed || st1.fill_changed || st1.shadow_changed
+            if affected {
+                if !full_damage { dmg_emit_box_with_state(out, viewport, st0, path0, false) }
+                dmg_emit_box_with_state(out, viewport, st1, path1, false)
+            }
+        } else if op == OP_STROKE {
+            let affected = full_damage || mask_dirty || path_changed || st1.m_changed || st1.clip_changed || st1.width_changed || st1.stroke_changed || st1.shadow_changed
+            if affected {
+                if !full_damage && st0.line_w > 0.0 { dmg_emit_box_with_state(out, viewport, st0, path0, true) }
+                if st1.line_w > 0.0 { dmg_emit_box_with_state(out, viewport, st1, path1, true) }
+            }
+        } else if op == OP_DRAW_TEXT {
+            let tl = builtin.to[i64](tape_read_u32(tape, pos) catch err { out.destroy(); return Err(err) })
+            let fl = builtin.to[i64](tape_read_u32(tape, pos + 4) catch err { out.destroy(); return Err(err) })
+            pos = pos + 8
+            if pos + tl + fl > end { out.destroy(); return Err(TapeError.InvalidTape) }
+            pos = pos + tl + fl
+            let affected = full_damage || mask_dirty || op_changed || st1.m_changed || st1.clip_changed || st1.fill_changed || st1.shadow_changed
+            if affected && tl > 0 {
+                let w0 = builtin.lossy_to[f32](tl) * v0[2] * 0.75 + 4.0
+                let w1 = builtin.lossy_to[f32](tl) * v1[2] * 0.75 + 4.0
+                if !full_damage {
+                    let b0 = dmg_box_add_rect(DmgBox {}, st0.m, v0[0] - 2.0, v0[1] - v0[2] * 1.2, w0, v0[2] * 1.6)
+                    dmg_emit_box_with_state(out, viewport, st0, b0, false)
+                }
+                let b1 = dmg_box_add_rect(DmgBox {}, st1.m, v1[0] - 2.0, v1[1] - v1[2] * 1.2, w1, v1[2] * 1.6)
+                dmg_emit_box_with_state(out, viewport, st1, b1, false)
+            }
+        } else if op == OP_DRAW_PARAGRAPH_SPAN {
+            let blen = builtin.to[i64](tape_read_u32(tape, pos) catch err { out.destroy(); return Err(err) })
+            pos = pos + 4
+            if pos + blen > end { out.destroy(); return Err(TapeError.InvalidTape) }
+            let affected = full_damage || mask_dirty || op_changed || st1.m_changed || st1.clip_changed || st1.shadow_changed
+            if affected && blen > 0 {
+                if !full_damage {
+                    let b0 = dmg_outline_bounds(tape, pos, blen, st0.m, v0[0], v0[1]) catch err { out.destroy(); return Err(err) }
+                    dmg_emit_box_with_state(out, viewport, st0, b0, false)
+                }
+                let b1 = dmg_outline_bounds(tape, pos, blen, st1.m, v1[0], v1[1]) catch err { out.destroy(); return Err(err) }
+                dmg_emit_box_with_state(out, viewport, st1, b1, false)
+            }
+            pos = pos + blen
+        } else if op == OP_DRAW_BITMAP {
+            let bw = builtin.to[i64](tape_read_u32(tape, pos) catch err { out.destroy(); return Err(err) })
+            let bh = builtin.to[i64](tape_read_u32(tape, pos + 4) catch err { out.destroy(); return Err(err) })
+            pos = pos + 8
+            let nb = bw * bh * 4
+            if pos + nb > end { out.destroy(); return Err(TapeError.InvalidTape) }
+            pos = pos + nb
+            let affected = full_damage || mask_dirty || op_changed || st1.m_changed || st1.clip_changed || st1.shadow_changed
+            if affected {
+                if !full_damage {
+                    let b0 = dmg_box_add_rect(DmgBox {}, st0.m, v0[0], v0[1], v0[2], v0[3])
+                    dmg_emit_box_with_state(out, viewport, st0, b0, false)
+                }
+                let b1 = dmg_box_add_rect(DmgBox {}, st1.m, v1[0], v1[1], v1[2], v1[3])
+                dmg_emit_box_with_state(out, viewport, st1, b1, false)
+            }
+        } else if op == OP_PUSH_LINEAR_MASK {
+            stack0.push(st0); stack1.push(st1)
+            mask_changed_stack.push(op_changed || st1.m_changed)
+            last_grad_target = 3
+        } else if op == OP_POP_MASK {
+            if mask_changed_stack.len() == 0 { out.destroy(); return Err(TapeError.InvalidTape) }
+            let _ = mask_changed_stack.pop()
+            if stack0.len() > 0 { st0 = stack0.pop() ?? st0 }
+            if stack1.len() > 0 { st1 = stack1.pop() ?? st1 }
+        } else {
+            out.destroy()
+            return Err(TapeError.InvalidTape)
+        }
+    }
+    if mask_changed_stack.len() != 0 {
+        out.destroy()
+        return Err(TapeError.InvalidTape)
+    }
+    return Ok(out)
+}
+
+pub fn compute_tape_damage_rects(
+    tape: Bytes,
+    before_slots: []f32,
+    after_slots: []f32,
+    viewport: TapeRect,
+) -> Result[Vec[TapeRect], TapeError] {
+    return dmg_compute_impl(tape, before_slots, after_slots, viewport, false)
+}
+
+pub fn compute_initial_tape_damage(
+    tape: Bytes,
+    slots: []f32,
+    viewport: TapeRect,
+) -> Result[Vec[TapeRect], TapeError] {
+    return dmg_compute_impl(tape, slots, slots, viewport, true)
+}
