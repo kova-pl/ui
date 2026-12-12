@@ -776,6 +776,15 @@ fn load_edit_module(path: String, digest: String) -> Result[KviewModuleView, Str
 
 struct CdpHandlersCell {
     active_module: Option[KviewModuleView] = None,
+    active_path: String = "",
+    active_digest: String = "",
+    active_build: String = "",
+    active_source: String = "",
+    snapshot_session: String = "",
+    snapshot_target: String = "",
+    snapshot_run: String = "",
+    snapshot_revision: i64 = -1,
+    snapshot_hashes: HashMap[i64, String] = HashMap[i64, String].new(),
     // 1. DOM/AX diagnostics
     diagnostics_enabled: bool,
     protected_instance_ids: HashMap[String, bool],
@@ -1912,6 +1921,8 @@ fn format_edit_batch_trace_json(r: EditBatchTraceRecord) -> String {
     append_json_escaped(b, r.build_identity)
     sb_str(b, ",\"writableOutputPath\":")
     append_json_escaped(b, r.writable_output_path)
+    sb_str(b, ",\"artifactSha256\":")
+    append_json_escaped(b, r.artifact_sha256)
     sb_str(b, ",\"compileMs\":")
     sb_str(b, fmt_f64_fixed(r.compile_ms, 3))
     sb_str(b, ",\"loadMs\":")
@@ -2826,6 +2837,19 @@ impl CdpHandlerSuite {
     // Domain Dispatchers
     // ------------------------------------------------------------------------
 
+    @io
+    pub fn reload_candidate(self, build: String, revision: String) -> Result[String, String] {
+        let mut st = self.cell.index_get(0)
+        if st.active_build == "" || build != st.active_build || revision != st.active_source {
+            return Err("candidate was not loaded from this edit batch")
+        }
+        let fresh = try load_edit_module(st.active_path, st.active_digest)
+        st.active_module = Some(fresh)
+        let _ = self.cell.set(0, st)
+        return Ok(st.active_digest)
+    }
+
+    @io
     fn dispatch_dom(self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
         if ctx.method == "DOM.enable" {
             let st = self.cell.index_get(0)
@@ -2938,6 +2962,79 @@ impl CdpHandlerSuite {
         }
 
         if ctx.method == "DOM.getDocument" {
+            // Opt-in flat snapshot keeps legacy CDP documents unchanged. A
+            // cursor from a different run/session always gets a full baseline.
+            if doc.flag(doc.at(p, "withMetadata")) || doc.is_num(doc.at(p, "since_state_revision")) {
+                let mut cache = self.cell.index_get(0)
+                let rev = self.session.state_revision()
+                let since = doc.i64_or(doc.at(p, "since_state_revision"), -1)
+                let incremental = since >= 0 && since == cache.snapshot_revision &&
+                    cache.snapshot_run == cfg.application_run_id && cache.snapshot_target == ctx.target_id &&
+                    cache.snapshot_session == ctx.cdp_session_id
+                let hashes = HashMap[i64, String].new()
+                let buf = sb_new()
+                sb_str(buf, "{\"state_revision\":" + u64_to_str(rev) + ",\"baseline\":")
+                sb_str(buf, if incremental { "false" } else { "true" })
+                sb_str(buf, ",\"nodes\":[")
+                let mut first = true
+                let mut idx: i64 = 0
+                while idx < nodes.len() {
+                    let n = nodes.index_get(idx)
+                    let prov = n.provenance
+                    let box = compute_viewport_clipped_box(nodes, idx, vw, vh, 1.0)
+                    let item = sb_new()
+                    sb_str(item, "{\"id\":" + json_quote(i64_to_str(n.backend_node_id)))
+                    sb_str(item, ",\"parent\":" + json_quote(i64_to_str(n.parent_backend_node_id)))
+                    sb_str(item, ",\"box\":")
+                    if box.in_clip {
+                        sb_str(item, "[" + fmt_num(box.x) + "," + fmt_num(box.y) + "," +
+                            fmt_num(box.w) + "," + fmt_num(box.h) + "]")
+                    } else { sb_str(item, "null") }
+                    sb_str(item, ",\"provenance\":")
+                    if prov.resolved && !should_redact_node(n, cache.protected_instance_ids, cache.protected_backend_node_ids) {
+                        sb_str(item, "{\"file\":" + json_quote(prov.relative_file) +
+                            ",\"line\":" + u32_to_str(prov.line) + ",\"column\":" + u32_to_str(prov.column) + "}")
+                    } else { sb_str(item, "null") }
+                    sb_str(item, ",\"node\":")
+                    write_dom_node_json(item, nodes, idx, 0, cache.protected_instance_ids, cache.protected_backend_node_ids)
+                    sb_byte(item, 125)
+                    let row = sb_finish(item)
+                    let digest = sha256_hex_str(row)
+                    let _ = hashes.insert(n.backend_node_id, digest)
+                    if !incremental || (cache.snapshot_hashes.get(n.backend_node_id) ?? "") != digest {
+                        if !first { sb_byte(buf, 44) }
+                        first = false
+                        sb_str(buf, row)
+                    }
+                    idx += 1
+                }
+                sb_str(buf, "],\"removed\":[")
+                if incremental {
+                    let ids = cache.snapshot_hashes.keys()
+                    let mut k: i64 = 0
+                    first = true
+                    while k < ids.len() {
+                        let id = ids.index_get(k)
+                        if !hashes.contains(id) {
+                            if !first { sb_byte(buf, 44) }
+                            first = false
+                            append_json_escaped(buf, i64_to_str(id))
+                        }
+                        k += 1
+                    }
+                }
+                sb_str(buf, "]}")
+                if self.session.state_revision() != rev {
+                    return cdp_err(CDP_ERR_FRAME_BARRIER_TIMEOUT, "FRAME_BARRIER_TIMEOUT: changed during snapshot")
+                }
+                cache.snapshot_hashes = hashes
+                cache.snapshot_run = cfg.application_run_id
+                cache.snapshot_target = ctx.target_id
+                cache.snapshot_session = ctx.cdp_session_id
+                cache.snapshot_revision = builtin.lossy_to[i64](rev)
+                let _ = self.cell.set(0, cache)
+                return cdp_ok(sb_finish(buf))
+            }
             let depth = if doc.is_obj(p) && doc.is_num(doc.at(p, "depth")) {
                 doc.i64_or(doc.at(p, "depth"), -1)
             } else {
@@ -7250,7 +7347,7 @@ impl CdpHandlerSuite {
             } else {
                 req_bid
             }
-            if byte_len(rec.artifact_sha256) != 64 || !fs_is_file(writable_out) {
+            if byte_len(rec.artifact_sha256) != 64 || byte_len(writable_out) == 0 || !fs_is_file(writable_out) {
                 rec.stage = "rejected"
                 rec.rejection_code = "MISSING_KVIEW"
                 rec.diagnostic = "real KVW1 output and digest required"
@@ -7377,10 +7474,14 @@ impl CdpHandlerSuite {
                     continue
                 }
                 st.active_module = Some(candidate)
+                st.active_digest = rec.artifact_sha256
+                st.active_path = rec.writable_output_path
+                st.active_build = rec.build_identity
+                st.active_source = rec.source_revision
                 self.session.apply_in_place_code_epoch(rec.source_revision, rec.build_identity, "")
                 let t_l1 = unsafe { kova_pal_monotonic_ns() }
                 let raw_lms = (builtin.lossy_to[f64](t_l1 - t_l0)) / 1000000.0
-                rec.load_ms = max_f64(0.001, raw_lms)
+                rec.load_ms = raw_lms
                 rec.loaded_code_epoch = self.session.code_epoch()
                 rec.stage = "artifact_loaded"
                 rec.frame_refreshed = false

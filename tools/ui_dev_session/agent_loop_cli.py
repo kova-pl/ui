@@ -794,6 +794,7 @@ class AgentUiDevLoopSession:
         self,
         *,
         mode: str = "page_reload",
+        candidate: str = "",
         source_revision: str = "",
     ) -> dict[str, Any]:
         """Conservative recovery baseline (KOV-618): either in-process `Page.reload` fixture reset
@@ -807,6 +808,8 @@ class AgentUiDevLoopSession:
 
         if mode == "clean_restart":
             q = f"?source_revision={urllib.parse.quote(source_revision)}" if source_revision else ""
+            if candidate:
+                q += ("&" if q else "?") + urllib.parse.urlencode({"candidate": candidate})
             code, body = http_json(f"{self.http_base}/restart{q}", method="POST")
             if code != 200 or not body.get("ok"):
                 raise AgentLoopError(FAILURE_LOAD, f"clean_restart failed: {body}")
@@ -833,6 +836,7 @@ class AgentUiDevLoopSession:
             return {
                 "mode": "clean_restart",
                 "state_reset": True,
+                "artifact_sha256": body.get("artifact_sha256", ""),
                 "new_application_run_id": body["application_run_id"],
                 "new_target_id": self.target_id,
                 "new_session_id": self.session_id,
