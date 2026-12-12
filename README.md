@@ -14,15 +14,25 @@ Pure-Kova user-interface framework, high-performance self-drawn surfaces (`x.ui.
 
 ## Desktop Build & Verification
 
-Set `KOVA_SDK_DIR` to the installed Kova SDK root (`kova-pl/setup-kova`) and configure with CMake:
+Run the desktop build from the repository root with a compatible Kova SDK
+(dev/0.4.6 dialect). Keep the compiler and SDK on the same version.
 
 ```sh
-cmake -S . -B build -DKOVA_SDK_DIR="$KOVA_SDK_DIR" \
-  -DKOVA_UI_KOVA_BIN="$KOVA_SDK_DIR/bin/kova"
-cmake --build build --parallel
-python3 scripts/check_decpp_budget.py --strict
-ctest --test-dir build --output-on-failure
+export PATH="$KOVA_SDK_DIR/bin:$PATH"
+kova build --release
+python3 scripts/run_sdk_ctests.py --test-dir build
 ```
+
+[`mod.kova`](mod.kova) declares the CLI, simulator, dev host, system PAL
+and C ABI object exports. The default desktop graph installs these under
+`kova-out/bin` and `kova-out/obj` before invoking CMake for native libraries,
+platform hosts and CTest adapters in `build/`. Run `kova build --release`
+after changing Kova sources. Use `kova build --release -Dnative=false`
+to skip the CMake stage. A host C compiler is still required for the tools.
+
+Run `scripts/test.sh` for the build, dependency budgets, SDK tests and
+simulator verification. Apple mobile and Android packaging keep their
+platform-specific entry points.
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for package layering and native PAL boundaries.
 
