@@ -178,6 +178,7 @@ fn main() -> i64 { return 0 }
                 elapsed.append(time.perf_counter_ns() - start)
                 assert not result.isError, result
                 current = json.loads(result.content[0].text)["artifact_sha256"]
+                print(f"source refresh {n + 1}: {elapsed[-1] / 1e6:.3f} ms", flush=True)
                 assert current == artifacts() and current != receipt["artifact_sha256"]
                 receipt["artifact_sha256"] = current
             timings("one Text, source edit through MCP refresh", elapsed)
