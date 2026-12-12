@@ -38,7 +38,7 @@ if(APPLE)
     set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
     set(CMAKE_OBJCXX_EXTENSIONS OFF)
     add_library(kova_apple_common STATIC src/ui_host/apple_common/apple_common.mm)
-    target_include_directories(kova_apple_common PUBLIC include)
+    target_include_directories(kova_apple_common PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>")
     target_compile_features(kova_apple_common PUBLIC cxx_std_20)
     target_compile_options(kova_apple_common PRIVATE -fobjc-arc)
     target_link_libraries(kova_apple_common PRIVATE
@@ -102,22 +102,7 @@ if(NOT KOVA_SDK_DIR OR NOT EXISTS "${KOVA_SDK_DIR}/include")
 endif()
 get_filename_component(KOVA_SDK_DIR "${KOVA_SDK_DIR}" ABSOLUTE)
 
-find_library(KOVA_SDK_RUNTIME_LIB
-    NAMES kova_rt keel_rt
-    PATHS "${KOVA_SDK_DIR}/lib"
-    NO_DEFAULT_PATH)
-if(NOT KOVA_SDK_RUNTIME_LIB)
-    message(FATAL_ERROR
-        "Could not find libkova_rt.a or libkeel_rt.a under ${KOVA_SDK_DIR}/lib.")
-endif()
-find_library(KOVA_SDK_RUNTIME_CORE_LIB
-    NAMES kova_rt_core keel_rt_core
-    PATHS "${KOVA_SDK_DIR}/lib"
-    NO_DEFAULT_PATH)
-set(KOVA_SDK_RUNTIME_LIBS "${KOVA_SDK_RUNTIME_LIB}")
-if(KOVA_SDK_RUNTIME_CORE_LIB)
-    list(APPEND KOVA_SDK_RUNTIME_LIBS "${KOVA_SDK_RUNTIME_CORE_LIB}" "${KOVA_SDK_RUNTIME_LIB}")
-endif()
+include("${PROJECT_SOURCE_DIR}/cmake/KovaRuntimeLibraries.cmake")
 
 if(EXISTS "${KOVA_SDK_DIR}/include/kova/runtime/rt_types.h")
     set(KOVA_SDK_USE_KEEL_ABI 0)
@@ -294,21 +279,21 @@ add_library(kova_ui STATIC
     src/pal/render_pal.cpp
     src/pal/render_pal_codec.cpp
     src/pal/sys_pal.c)
-target_include_directories(kova_ui PUBLIC include)
+target_include_directories(kova_ui PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:include>")
 target_compile_features(kova_ui PUBLIC cxx_std_20)
 if(_kova_canvas_backend STREQUAL "d2d")
     target_sources(kova_ui PRIVATE src/pal/render_pal_d2d.cpp src/pal/text_pal_dwrite.cpp)
     target_compile_definitions(kova_ui PUBLIC KOVA_UI_CANVAS_D2D=1)
-    target_link_libraries(kova_ui PUBLIC kova_ui_runtime
+    target_link_libraries(kova_ui PUBLIC "$<BUILD_INTERFACE:kova_ui_runtime>" "$<INSTALL_INTERFACE:KovaUI::Runtime>"
         PRIVATE Threads::Threads d2d1 dwrite windowscodecs ole32 ${CMAKE_DL_LIBS})
 elseif(APPLE)
     target_sources(kova_ui PRIVATE src/pal/render_pal_cg.mm src/pal/text_pal_coretext.mm)
     set_source_files_properties(src/pal/render_pal_cg.mm src/pal/text_pal_coretext.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-    target_link_libraries(kova_ui PUBLIC kova_ui_runtime
+    target_link_libraries(kova_ui PUBLIC "$<BUILD_INTERFACE:kova_ui_runtime>" "$<INSTALL_INTERFACE:KovaUI::Runtime>"
         PRIVATE Threads::Threads "-framework Foundation" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO" ${CMAKE_DL_LIBS})
 else()
     target_sources(kova_ui PRIVATE src/pal/render_pal_cairo.cpp src/pal/text_pal_pango.cpp)
-    target_link_libraries(kova_ui PUBLIC kova_ui_runtime
+    target_link_libraries(kova_ui PUBLIC "$<BUILD_INTERFACE:kova_ui_runtime>" "$<INSTALL_INTERFACE:KovaUI::Runtime>"
         PRIVATE Threads::Threads PkgConfig::KOVA_CANVAS ${CMAKE_DL_LIBS})
 endif()
 if(KOVA_UI_ENABLE_WEBP)
@@ -320,6 +305,7 @@ endif()
 set_target_properties(kova_ui PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 include("${PROJECT_SOURCE_DIR}/cmake/KovaUiHosts.cmake")
+include("${PROJECT_SOURCE_DIR}/cmake/KovaDesktopSdk.cmake")
 
 # CTest and SDK packaging use the same executables as the project build.
 set(KOVA_UI_EXE "${KOVA_UI_OUT}/bin/kova-ui${CMAKE_EXECUTABLE_SUFFIX}")

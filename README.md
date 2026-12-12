@@ -14,6 +14,8 @@ Pure-Kova user-interface framework, high-performance self-drawn surfaces (`x.ui.
 
 See [Scope-bound hybrid components](docs/application-and-hybrid.md) for typed services, bounded work, native input overlays and executable examples.
 
+See [Desktop SDK v1](docs/desktop-sdk.md) for the installed consumer, capability model and native link package.
+
 ## Agent quick start
 
 Use a matching dev/0.4.6 compiler and SDK. From the checkout root, build the
