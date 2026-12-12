@@ -541,7 +541,11 @@ font->font_map = pango_cairo_font_map_get_default(); font->pango_ctx = pango_fon
 apply_mono_fallback_chain_platform(font); font->scratch_gs = pango_glyph_string_new(); font->scratch_w = 64; font->scratch_h = 64;
 font->scratch_a8 = cairo_image_surface_create(CAIRO_FORMAT_A8, font->scratch_w, font->scratch_h);
 font->scratch_cr = cairo_create(font->scratch_a8);
-PangoFont* pf = pango_font_map_load_font(font->font_map, font->pango_ctx, font->descs[0]); if (pf) {
+// Measure the primary face alone so fixed-size emoji fallbacks cannot set the ASCII grid.
+PangoFontDescription* primary = pango_font_description_copy(font->descs[0]);
+pango_font_description_set_family(primary, font->family.c_str());
+PangoFont* pf = pango_font_map_load_font(font->font_map, font->pango_ctx, primary);
+pango_font_description_free(primary); if (pf) {
 PangoFontMetrics* pm = pango_font_get_metrics(pf, nullptr); if (pm) {
 const float cw = static_cast<float>(pango_font_metrics_get_approximate_digit_width(pm)) / PANGO_SCALE;
 const float asc = static_cast<float>(pango_font_metrics_get_ascent(pm)) / PANGO_SCALE;

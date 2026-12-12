@@ -87,6 +87,13 @@ void test_unified_text_layout_selection_and_ime_geometry() {
               g_scrolled.ime_candidate_anchor.y <= viewport.y + viewport.h,
           "IME candidate popup clamped inside viewport under scroll");
 
+    kova_text_ime_geometry_c_t empty{};
+    check(kova_text_layout_compute_ime_geometry(
+              eng, nullptr, 0, 14.0f, 1.0f, "zh-CN", 140.0f,
+              0u, 0u, 0u, 0.0f, 0.0f, node_bounds, viewport, &empty),
+          "empty text shapes without a style span");
+    check(empty.selection_rect_count == 0, "empty text has no selection");
+
     kova_text_layout_engine_destroy(eng);
 }
 

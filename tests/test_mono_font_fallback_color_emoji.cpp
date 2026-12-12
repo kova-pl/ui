@@ -91,6 +91,14 @@ void test_pipeline_caps_and_fallback_chain() {
 }
 
 void test_color_emoji_and_cjk_rasterization(float dpi_scale) {
+    auto* default_font = kova_pal_mono_font_create(nullptr, 18.0f, dpi_scale);
+    check(default_font != nullptr, "default font create");
+    float w = 0.0f, h = 0.0f, b = 0.0f;
+    kova_pal_mono_font_metrics(default_font, &w, &h, &b);
+    kova_pal_mono_font_destroy(default_font);
+    check(w >= 4.0f && w <= 27.0f * dpi_scale && h >= 12.0f,
+          "fixed-size emoji fallbacks must not distort default monospace cells");
+
     kova_pal_mono_font_t* font = kova_pal_mono_font_create("Cascadia Mono", 16.0f, dpi_scale);
     check(font != nullptr, "font create");
     float cell_w = 0.0f, cell_h = 0.0f, baseline = 0.0f;
