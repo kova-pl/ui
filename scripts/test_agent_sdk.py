@@ -5,6 +5,8 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import struct
+import zlib
 import sys
 import tempfile
 
@@ -41,6 +43,12 @@ async def exercise(path):
 
             before = await call("ui.snapshot")
             assert before[0]["label"] == "Save"
+            query = await client.call_tool("ui.query", {"request": '{"text":"Save"}'})
+            assert not query.isError and len(json.loads(query.content[0].text)["entries"]) == 1
+            await call("observe")
+            await call("ui.commands")
+            for name in ("ui.act", "dev.replay"):
+                assert (await client.call_tool(name, {"request": '{"steps":[{"ref":"unknown","action":"click"}]}'})).isError
             path.write_text("broken")
             assert (await client.call_tool("dev.refresh", {})).isError
             assert await call("ui.snapshot") == before
@@ -69,10 +77,11 @@ def gates(path):
                               capture_output=True, text=True, timeout=15)
         assert proc.returncode in (0, 1), proc
         report = json.loads(proc.stdout)
-        assert report["verified"] == (proc.returncode == 0)
+        assert report["cases_passed"] == (proc.returncode == 0)
+        assert not report["runtime_verified"]
         return report
 
-    assert run(case)["verified"] and run(case, "verify")["verified"]
+    assert run(case)["cases_passed"] and run(case, "verify")["cases_passed"]
     for layer, inject in [
         ("L1", lambda c: c["boxes"][1].update(x=80)),
         ("L1", lambda c: c["boxes"][1].update(x=20)),
@@ -85,7 +94,59 @@ def gates(path):
         bad = copy.deepcopy(case)
         inject(bad)
         report = run(bad)
-        assert not report["verified"] and not report["cases"][0][layer], report
+        assert not report["cases_passed"] and not report["cases"][0][layer], report
+
+
+async def source_refresh(root):
+    source = root / "main.kova"
+    out = root / "web"
+    initial = """package main
+import x.ui
+
+@x.ui.view
+pub fn hello() -> UiNode {
+    return Text(TextProps { text: Rx[String].const("Welcome") })
+}
+
+fn main() -> i64 { return 0 }
+"""
+    source.write_text(initial)
+    params = StdioServerParameters(command=str(EXE), args=["mcp", "--source", str(source), "--out", str(out)])
+    async with stdio_client(params) as (reader, writer):
+        async with ClientSession(reader, writer) as client:
+            await client.initialize()
+            def artifacts():
+                files = [f.read_bytes() for f in out.rglob("*.kview")]
+                assert len(files) == 1 and files[0][:4] == b"KVW1", files[:1]
+                return hashlib.sha256(files[0]).hexdigest()
+
+            old = artifacts()
+            source.write_text("invalid syntax")
+            assert (await client.call_tool("dev.refresh", {})).isError
+            assert artifacts() == old
+            source.write_text(initial.replace("Welcome", "Updated"))
+            result = await client.call_tool("dev.refresh", {})
+            assert not result.isError, result
+            assert artifacts() != old
+    print("Source compilation, rollback and changed KVW1 passed")
+
+
+def png_evidence(root):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    ref = root / "reference.ppm"
+    actual = root / "candidate.png"
+    ref.write_bytes(b"P6\n2 1\n255\n\xff\x00\x00\x00\xff\x00")
+    header = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 6, 0, 0, 0))
+    raw = zlib.compress(b"\0\xff\0\0\xff\0\xff\0\xff", level=0)
+    png = header + chunk(b"IDAT", raw) + chunk(b"IEND", b"")
+    for payload, valid in [(png, True), (png[:-1], False), (png[:-1] + b"\0", False),
+                           (header + chunk(b"IDAT", raw[:-1] + b"\0") + chunk(b"IEND", b""), False)]:
+        actual.write_bytes(payload)
+        proc = subprocess.run([EXE, "evidence", ref, actual, "--format=json"],
+                              capture_output=True, text=True, timeout=15)
+        assert (proc.returncode == 0) == valid and proc.returncode >= 0, proc
 
 
 if __name__ == "__main__":
@@ -94,4 +155,6 @@ if __name__ == "__main__":
         path.write_text(component("Save"))
         asyncio.run(asyncio.wait_for(exercise(path), timeout=45))
         gates(path)
+        png_evidence(Path(tmp))
+        asyncio.run(asyncio.wait_for(source_refresh(Path(tmp)), timeout=120))
     print("External MCP client, atomic refresh, component checks and seven negative cases passed")
