@@ -1,0 +1,400 @@
+//! Self-drawn Unified & Side-by-Side `DiffSurface` backed by `MonoGrid` (`layer=0` line tints +
+//! `layer=1` word-level `MonoBgSpanC` highlights) and integer-row sibling `Overlay`
+//! `BlockDecorationSlot` hunk/action bars — P-KOV-166 M2-2 (KOV-1498).
+
+package x.ui.surfaces.diff_surface
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_len}
+import x.infra.render.mono_grid_pal.{
+    MonoBgSpanC,
+    MonoGlyphInstC,
+    MonoGridBatchC,
+    PalMonoFont,
+    pal_draw_mono_grid_rgba,
+}
+import x.pal.sys.{kova_pal_calloc, kova_pal_free}
+import x.ui.effects.{io}
+import x.ui.surfaces.mono_code_surface.{mcs_append_ascii_glyphs}
+import x.ui.surfaces.types.{BlockDecorationSlot, SurfaceThemeTokens}
+import x.ui.workbench.diff_state.{DiffMode, DiffRowKind}
+import x.ui.{Canvas, CanvasProps, Overlay, OverlayProps, Role, Style, UiChildren, UiNode, View, ViewProps}
+
+pub struct DiffWordSpan {
+    pub text: String,
+    pub changed: bool = false,
+}
+
+pub struct DiffSurfaceRow {
+    pub row_index: i64,
+    pub kind: DiffRowKind,
+    pub old_line_no: i64 = 0,
+    pub new_line_no: i64 = 0,
+    pub heading: String = "",
+    pub left_spans: Vec[DiffWordSpan],
+    pub right_spans: Vec[DiffWordSpan],
+    pub hunk_slot_key: u64 = 0,
+    pub hunk_action_rows: u32 = 0,
+}
+
+struct DiffSurfaceRaw {
+    cols: u32,
+    rows: u32,
+    gutter_cols: u32,
+    width_px: u32,
+    height_px: u32,
+    cell_w_px: f32,
+    cell_h_px: f32,
+    baseline_px: f32,
+    cell_h_int: u32,
+    font: PalMonoFont,
+    rgba_ptr: usize,
+    last_bg_layer0_count: u32,
+    last_bg_layer1_count: u32,
+    last_glyph_count: u32,
+}
+
+fn ds_load(handle: usize) -> DiffSurfaceRaw {
+    assert_msg(handle != 0, "null DiffSurface handle")
+    return unsafe { ptr_load[DiffSurfaceRaw](builtin.lossy_to[i64](handle), 0) }
+}
+
+fn ds_store(handle: usize, raw: DiffSurfaceRaw) -> void {
+    unsafe { ptr_store[DiffSurfaceRaw](builtin.lossy_to[i64](handle), 0, raw) }
+}
+
+fn ds_emit_pane_spans(
+    glyphs: Vec[MonoGlyphInstC],
+    bg_spans: Vec[MonoBgSpanC],
+    spans: Vec[DiffWordSpan],
+    row_u16: u16,
+    start_col: u16,
+    max_col: u32,
+    fg_rgba8: u32,
+    word_bg_rgba8: u32,
+) -> u32 {
+    let mut cur_col = start_col
+    let mut layer1_cnt: u32 = 0
+    let n = spans.len()
+    let mut i: i64 = 0
+    while i < n && builtin.to[u32](cur_col) < max_col {
+        let sp = spans.index_get(i)
+        let before_col = cur_col
+        let after_col = mcs_append_ascii_glyphs(glyphs, sp.text, row_u16, before_col, max_col, fg_rgba8, 0)
+        if sp.changed && after_col > before_col {
+            bg_spans.push(MonoBgSpanC {
+                row: row_u16,
+                start_col: before_col,
+                span_cols: after_col - before_col,
+                layer: 1,
+                rgba8: word_bg_rgba8,
+                radius_px: 2.0,
+            })
+            layer1_cnt = layer1_cnt + 1
+        }
+        cur_col = after_col
+        i = i + 1
+    }
+    return layer1_cnt
+}
+
+fn ds_emit_gutter_num(
+    glyphs: Vec[MonoGlyphInstC],
+    line_no: i64,
+    row_u16: u16,
+    col_start: u32,
+    width_cols: u32,
+    muted_rgba: u32,
+) -> void {
+    if line_no <= 0 { return }
+    let s = fmt_i64(line_no)
+    let slen = builtin.lossy_to[u32](byte_len(s))
+    let pad = if width_cols > slen + 1 { width_cols - slen - 1 } else { 0 }
+    let _ = mcs_append_ascii_glyphs(
+        glyphs, s, row_u16, builtin.lossy_to[u16](col_start + pad), col_start + width_cols, muted_rgba, 0
+    )
+}
+
+pub struct DiffSurface {
+    handle: usize,
+}
+
+impl DiffSurface {
+    @io
+    pub fn create(cols: u32, rows: u32, gutter_cols: u32, font_px: f32, dpi_scale: f32) -> DiffSurface {
+        let c: u32 = if cols < 24 { 24 } else { cols }
+        let r: u32 = if rows < 2 { 2 } else { rows }
+        let g: u32 = if gutter_cols < 4 { 5 } else { gutter_cols }
+        let font = PalMonoFont.create("monospace", if font_px > 4.0 { font_px } else { 13.0 }, if dpi_scale > 0.25 { dpi_scale } else { 1.0 })
+        let m = font.metrics()
+        let ch_int: u32 = builtin.lossy_to[u32](if m.cell_h_px >= 1.0 { m.cell_h_px + 0.5 } else { 18.0 })
+        let cw_int: u32 = builtin.lossy_to[u32](if m.cell_w_px >= 1.0 { m.cell_w_px + 0.5 } else { 8.0 })
+        let w_px: u32 = c * cw_int
+        let h_px: u32 = r * ch_int
+        let rgba_ptr = unsafe { kova_pal_calloc(builtin.lossy_to[usize](w_px * h_px), 4) }
+        let raw_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[DiffSurfaceRaw]())) }
+        ds_store(raw_ptr, DiffSurfaceRaw {
+            cols: c,
+            rows: r,
+            gutter_cols: g,
+            width_px: w_px,
+            height_px: h_px,
+            cell_w_px: builtin.lossy_to[f32](cw_int),
+            cell_h_px: builtin.lossy_to[f32](ch_int),
+            baseline_px: if m.baseline_px > 1.0 { m.baseline_px } else { builtin.lossy_to[f32](ch_int) * 0.78 },
+            cell_h_int: ch_int,
+            font: font,
+            rgba_ptr: rgba_ptr,
+            last_bg_layer0_count: 0,
+            last_bg_layer1_count: 0,
+            last_glyph_count: 0,
+        })
+        return DiffSurface { handle: raw_ptr }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if self.handle == 0 { return }
+        let raw = ds_load(self.handle)
+        let rp = raw.rgba_ptr
+        raw.font.destroy()
+        if rp != 0 { unsafe { kova_pal_free(rp) } }
+        unsafe { kova_pal_free(self.handle) }
+    }
+
+    pub fn width_px(self) -> u32 { return ds_load(self.handle).width_px }
+    pub fn height_px(self) -> u32 { return ds_load(self.handle).height_px }
+    pub fn cell_h_px(self) -> u32 { return ds_load(self.handle).cell_h_int }
+    pub fn rgba_ptr(self) -> usize { return ds_load(self.handle).rgba_ptr }
+    pub fn last_bg_layer0_count(self) -> u32 { return ds_load(self.handle).last_bg_layer0_count }
+    pub fn last_bg_layer1_count(self) -> u32 { return ds_load(self.handle).last_bg_layer1_count }
+    pub fn last_glyph_count(self) -> u32 { return ds_load(self.handle).last_glyph_count }
+
+    /// Renders Unified or SideBySide diff rows onto `MonoGrid` while reserving integer grid rows
+    /// (`span_rows * cell_h_px`) for sibling `Overlay` `BlockDecorationSlot` hunk approval bars!
+    @io
+    pub fn render_diff(
+        self,
+        mode: DiffMode,
+        diff_rows: Vec[DiffSurfaceRow],
+        theme: SurfaceThemeTokens,
+    ) -> (bool, Vec[BlockDecorationSlot]) {
+        let mut raw = ds_load(self.handle)
+        let slots = Vec[BlockDecorationSlot].new()
+        let glyphs = Vec[MonoGlyphInstC].new()
+        defer glyphs.destroy()
+        let bg_spans = Vec[MonoBgSpanC].new()
+        defer bg_spans.destroy()
+
+        let mut layer0_cnt: u32 = 0
+        let mut layer1_cnt: u32 = 0
+        let mut grid_row: u32 = 0
+        let n = diff_rows.len()
+        let mut i: i64 = 0
+        while i < n && grid_row < raw.rows {
+            let dr = diff_rows.index_get(i)
+            // Reserve integer sibling Overlay hunk bar rows before HunkHeader if requested
+            if dr.hunk_action_rows > 0 && dr.hunk_slot_key != 0 {
+                let avail = raw.rows - grid_row
+                let span = if dr.hunk_action_rows > avail { avail } else { dr.hunk_action_rows }
+                slots.push(BlockDecorationSlot.from_grid_rows(dr.hunk_slot_key, grid_row, span, raw.cell_h_int))
+                grid_row = grid_row + span
+                if grid_row >= raw.rows { break }
+            }
+
+            let row_u16 = builtin.lossy_to[u16](grid_row)
+            match dr.kind {
+                .HunkHeader => {
+                    bg_spans.push(MonoBgSpanC {
+                        row: row_u16,
+                        start_col: 0,
+                        span_cols: builtin.lossy_to[u16](raw.cols),
+                        layer: 0,
+                        rgba8: 0x1e3a5f88,
+                        radius_px: 0.0,
+                    })
+                    layer0_cnt = layer0_cnt + 1
+                    let _ = mcs_append_ascii_glyphs(glyphs, dr.heading, row_u16, 1, raw.cols, theme.accent_rgba, 0)
+                },
+                _ => {
+                    match mode {
+                        .Unified => {
+                            let line_bg: u32 = match dr.kind {
+                                .Added => theme.diff_add_bg_rgba,
+                                .Removed => theme.diff_del_bg_rgba,
+                                .Modified => theme.diff_add_bg_rgba,
+                                _ => 0,
+                            }
+                            if line_bg != 0 {
+                                bg_spans.push(MonoBgSpanC {
+                                    row: row_u16,
+                                    start_col: 0,
+                                    span_cols: builtin.lossy_to[u16](raw.cols),
+                                    layer: 0,
+                                    rgba8: line_bg,
+                                    radius_px: 0.0,
+                                })
+                                layer0_cnt = layer0_cnt + 1
+                            }
+                            ds_emit_gutter_num(glyphs, dr.old_line_no, row_u16, 0, raw.gutter_cols, theme.muted_rgba)
+                            ds_emit_gutter_num(glyphs, dr.new_line_no, row_u16, raw.gutter_cols, raw.gutter_cols, theme.muted_rgba)
+                            let prefix_col = raw.gutter_cols * 2
+                            let marker = match dr.kind {
+                                .Added => "+",
+                                .Removed => "-",
+                                _ => " ",
+                            }
+                            let _ = mcs_append_ascii_glyphs(
+                                glyphs, marker, row_u16, builtin.lossy_to[u16](prefix_col), raw.cols, theme.fg_rgba, 0
+                            )
+                            let use_right = match dr.kind { .Removed => false, _ => dr.right_spans.len() > 0 }
+                            let word_bg = match dr.kind {
+                                .Removed => theme.diff_del_word_rgba,
+                                _ => theme.diff_add_word_rgba,
+                            }
+                            let active_spans = if use_right { dr.right_spans } else { dr.left_spans }
+                            layer1_cnt = layer1_cnt + ds_emit_pane_spans(
+                                glyphs, bg_spans, active_spans, row_u16,
+                                builtin.lossy_to[u16](prefix_col + 2), raw.cols, theme.fg_rgba, word_bg,
+                            )
+                        },
+                        .SideBySide => {
+                            let half_cols: u32 = raw.cols / 2
+                            if dr.left_spans.len() > 0 {
+                                let lbg: u32 = match dr.kind {
+                                    .Removed => theme.diff_del_bg_rgba,
+                                    .Modified => theme.diff_del_bg_rgba,
+                                    _ => 0,
+                                }
+                                if lbg != 0 {
+                                    bg_spans.push(MonoBgSpanC {
+                                        row: row_u16,
+                                        start_col: 0,
+                                        span_cols: builtin.lossy_to[u16](half_cols),
+                                        layer: 0,
+                                        rgba8: lbg,
+                                        radius_px: 0.0,
+                                    })
+                                    layer0_cnt = layer0_cnt + 1
+                                }
+                                ds_emit_gutter_num(glyphs, dr.old_line_no, row_u16, 0, raw.gutter_cols, theme.muted_rgba)
+                                layer1_cnt = layer1_cnt + ds_emit_pane_spans(
+                                    glyphs, bg_spans, dr.left_spans, row_u16,
+                                    builtin.lossy_to[u16](raw.gutter_cols + 1), half_cols, theme.fg_rgba, theme.diff_del_word_rgba,
+                                )
+                            }
+                            if dr.right_spans.len() > 0 {
+                                let rbg: u32 = match dr.kind {
+                                    .Added => theme.diff_add_bg_rgba,
+                                    .Modified => theme.diff_add_bg_rgba,
+                                    _ => 0,
+                                }
+                                if rbg != 0 {
+                                    bg_spans.push(MonoBgSpanC {
+                                        row: row_u16,
+                                        start_col: builtin.lossy_to[u16](half_cols),
+                                        span_cols: builtin.lossy_to[u16](raw.cols - half_cols),
+                                        layer: 0,
+                                        rgba8: rbg,
+                                        radius_px: 0.0,
+                                    })
+                                    layer0_cnt = layer0_cnt + 1
+                                }
+                                ds_emit_gutter_num(glyphs, dr.new_line_no, row_u16, half_cols, raw.gutter_cols, theme.muted_rgba)
+                                layer1_cnt = layer1_cnt + ds_emit_pane_spans(
+                                    glyphs, bg_spans, dr.right_spans, row_u16,
+                                    builtin.lossy_to[u16](half_cols + raw.gutter_cols + 1), raw.cols, theme.fg_rgba, theme.diff_add_word_rgba,
+                                )
+                            }
+                        },
+                    }
+                },
+            }
+            grid_row = grid_row + 1
+            i = i + 1
+        }
+
+        let g_cnt = glyphs.len()
+        let bg_cnt = bg_spans.len()
+        let g_ptr = if g_cnt > 0 {
+            unsafe { kova_pal_calloc(builtin.lossy_to[usize](g_cnt), builtin.lossy_to[usize](sizeof[MonoGlyphInstC]())) }
+        } else { 0 }
+        defer { if g_ptr != 0 { unsafe { kova_pal_free(g_ptr) } } }
+        let mut gi: i64 = 0
+        while gi < g_cnt {
+            let off = builtin.lossy_to[usize](gi) * builtin.lossy_to[usize](sizeof[MonoGlyphInstC]())
+            unsafe { ptr_store[MonoGlyphInstC](builtin.lossy_to[i64](g_ptr.wrapping_add(off)), 0, glyphs.index_get(gi)) }
+            gi = gi + 1
+        }
+
+        let bg_ptr = if bg_cnt > 0 {
+            unsafe { kova_pal_calloc(builtin.lossy_to[usize](bg_cnt), builtin.lossy_to[usize](sizeof[MonoBgSpanC]())) }
+        } else { 0 }
+        defer { if bg_ptr != 0 { unsafe { kova_pal_free(bg_ptr) } } }
+        let mut bi: i64 = 0
+        while bi < bg_cnt {
+            let off = builtin.lossy_to[usize](bi) * builtin.lossy_to[usize](sizeof[MonoBgSpanC]())
+            unsafe { ptr_store[MonoBgSpanC](builtin.lossy_to[i64](bg_ptr.wrapping_add(off)), 0, bg_spans.index_get(bi)) }
+            bi = bi + 1
+        }
+
+        let batch_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[MonoGridBatchC]())) }
+        defer unsafe { kova_pal_free(batch_ptr) }
+        unsafe {
+            ptr_store[MonoGridBatchC](builtin.lossy_to[i64](batch_ptr), 0, MonoGridBatchC {
+                cols: raw.cols,
+                rows: raw.rows,
+                padding_px: 0.0,
+                cell_w_px: raw.cell_w_px,
+                cell_h_px: raw.cell_h_px,
+                baseline_px: raw.baseline_px,
+                default_bg_rgba8: theme.code_bg_rgba,
+                full_clear: true,
+                dirty_row_bitset: 0,
+                dirty_bitset_words: 0,
+                bg_spans: bg_ptr,
+                bg_span_count: builtin.lossy_to[u32](bg_cnt),
+                glyphs: g_ptr,
+                glyph_count: builtin.lossy_to[u32](g_cnt),
+                images: 0,
+                image_count: 0,
+                ext_utf8_pool: 0,
+                ext_utf8_pool_len: 0,
+            })
+        }
+
+        let ok = pal_draw_mono_grid_rgba(
+            raw.rgba_ptr, raw.width_px, raw.height_px, raw.width_px * 4, raw.font, batch_ptr
+        )
+        if ok {
+            raw.last_bg_layer0_count = layer0_cnt
+            raw.last_bg_layer1_count = layer1_cnt
+            raw.last_glyph_count = builtin.lossy_to[u32](g_cnt)
+        }
+        ds_store(self.handle, raw)
+        return (ok, slots)
+    }
+
+    pub fn build_sibling_ui(self, style: Style, overlay_controls: UiChildren) -> UiNode {
+        let raw = ds_load(self.handle)
+        return View(ViewProps {
+            style: style,
+            role: Role.Group,
+            children: UiChildren.from_slice([
+                Canvas(CanvasProps {
+                    role: Role.List,
+                    style: Style {
+                        width: builtin.lossy_to[i32](raw.width_px),
+                        height: builtin.lossy_to[i32](raw.height_px),
+                        repaint_boundary: true,
+                    },
+                }),
+                Overlay(OverlayProps {
+                    role: Role.Group,
+                    children: overlay_controls,
+                }),
+            ]),
+        })
+    }
+}

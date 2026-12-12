@@ -1,0 +1,436 @@
+//! High-performance self-drawn monospace code surface (`MonoCodeSurface`) backed by `MonoGrid`
+//! scroll-blit PAL (`1` FFI call per frame) + integer-row sibling `Overlay` `BlockDecorationSlot`
+//! (zero inter-island nesting) — P-KOV-166 M2-2 (KOV-1498).
+
+package x.ui.surfaces.mono_code_surface
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len}
+import x.infra.render.mono_grid_pal.{
+    MonoBgSpanC,
+    MonoGlyphInstC,
+    MonoGridBatchC,
+    MonoGridScrollC,
+    PalMonoFont,
+    pal_draw_mono_grid_rgba,
+    pal_draw_mono_grid_rgba_scroll,
+}
+import x.pal.sys.{kova_pal_calloc, kova_pal_free}
+import x.ui.effects.{io}
+import x.ui.surfaces.types.{BlockDecorationSlot, SurfaceThemeTokens}
+import x.ui.{Canvas, CanvasProps, Overlay, OverlayProps, Role, Style, UiChildren, UiNode, View, ViewProps}
+
+pub struct MonoSyntaxToken {
+    pub start_col: u16,
+    pub span_cols: u16,
+    pub fg_rgba8: u32,
+    pub style_flags: u8 = 0,
+}
+
+pub struct MonoWordHighlight {
+    pub row_offset: u16,
+    pub start_col: u16,
+    pub span_cols: u16,
+    pub layer: u16 = 1,
+    pub rgba8: u32,
+    pub radius_px: f32 = 2.0,
+}
+
+pub struct MonoCodeLine {
+    pub line_number: i64,
+    pub text: String,
+    pub line_bg_rgba8: u32 = 0,
+    pub syntax_fg_rgba8: u32 = 0xe2e8f0ff,
+}
+
+pub struct MonoCodeDecorationReq {
+    pub slot_key: u64,
+    pub after_line_index: i64,
+    pub span_rows: u32 = 1,
+}
+
+struct MonoCodeSurfaceRaw {
+    cols: u32,
+    rows: u32,
+    gutter_cols: u32,
+    width_px: u32,
+    height_px: u32,
+    cell_w_px: f32,
+    cell_h_px: f32,
+    baseline_px: f32,
+    cell_h_int: u32,
+    font: PalMonoFont,
+    rgba_ptr: usize,
+    last_first_line: i64,
+    has_drawn: bool,
+    last_glyph_count: u32,
+    last_bg_count: u32,
+    scroll_blit_frames: u64,
+    full_draw_frames: u64,
+}
+
+fn mcs_load(handle: usize) -> MonoCodeSurfaceRaw {
+    assert_msg(handle != 0, "null MonoCodeSurface handle")
+    return unsafe { ptr_load[MonoCodeSurfaceRaw](builtin.lossy_to[i64](handle), 0) }
+}
+
+fn mcs_store(handle: usize, raw: MonoCodeSurfaceRaw) -> void {
+    unsafe { ptr_store[MonoCodeSurfaceRaw](builtin.lossy_to[i64](handle), 0, raw) }
+}
+
+pub fn mcs_decode_utf8_scalar(s: String, idx: i64, n: i64) -> (u32, i64, u8) {
+    let b0 = builtin.lossy_to[u32](byte_at(s, idx))
+    let one_u8: u8 = 1
+    let two_u8: u8 = 2
+    if b0 < 0x80 {
+        return (b0, idx + 1, one_u8)
+    }
+    if (b0 & 0xe0) == 0xc0 && idx + 1 < n {
+        let b1 = builtin.lossy_to[u32](byte_at(s, idx + 1)) & 0x3f
+        let cp = ((b0 & 0x1f) << 6) | b1
+        return (cp, idx + 2, one_u8)
+    }
+    if (b0 & 0xf0) == 0xe0 && idx + 2 < n {
+        let b1 = builtin.lossy_to[u32](byte_at(s, idx + 1)) & 0x3f
+        let b2 = builtin.lossy_to[u32](byte_at(s, idx + 2)) & 0x3f
+        let cp = ((b0 & 0x0f) << 12) | (b1 << 6) | b2
+        let wide = (cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0x9fff) ||
+                   (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) ||
+                   (cp >= 0xff01 && cp <= 0xff60)
+        return (cp, idx + 3, if wide { two_u8 } else { one_u8 })
+    }
+    if (b0 & 0xf8) == 0xf0 && idx + 3 < n {
+        let b1 = builtin.lossy_to[u32](byte_at(s, idx + 1)) & 0x3f
+        let b2 = builtin.lossy_to[u32](byte_at(s, idx + 2)) & 0x3f
+        let b3 = builtin.lossy_to[u32](byte_at(s, idx + 3)) & 0x3f
+        let cp = ((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3
+        return (cp, idx + 4, two_u8)
+    }
+    return (0xfffd, idx + 1, one_u8)
+}
+
+pub fn mcs_append_ascii_glyphs(
+    glyphs: Vec[MonoGlyphInstC],
+    text: String,
+    row: u16,
+    start_col: u16,
+    max_cols: u32,
+    fg_rgba8: u32,
+    style_flags: u8,
+) -> u16 {
+    let n = byte_len(text)
+    let mut i: i64 = 0
+    let mut col = builtin.to[u32](start_col)
+    while i < n && col < max_cols {
+        let (cp, next_i, span) = mcs_decode_utf8_scalar(text, i, n)
+        i = next_i
+        if cp == 10 || cp == 13 { continue }
+        if cp == 32 {
+            col = col + 1
+            continue
+        }
+        let span_u32 = builtin.to[u32](span)
+        if col + span_u32 > max_cols { break }
+        glyphs.push(MonoGlyphInstC {
+            codepoint: cp,
+            col: builtin.lossy_to[u16](col),
+            row: row,
+            fg_rgba8: fg_rgba8,
+            cell_span: span,
+            style_flags: style_flags,
+            ext_cluster_id: 0,
+        })
+        col = col + span_u32
+    }
+    return builtin.lossy_to[u16](col)
+}
+
+pub struct MonoCodeSurface {
+    handle: usize,
+}
+
+impl MonoCodeSurface {
+    @io
+    pub fn create(cols: u32, rows: u32, gutter_cols: u32, font_px: f32, dpi_scale: f32) -> MonoCodeSurface {
+        let c: u32 = if cols < 16 { 16 } else { cols }
+        let r: u32 = if rows < 2 { 2 } else { rows }
+        let g: u32 = if gutter_cols > c / 2 { 6 } else { gutter_cols }
+        let font = PalMonoFont.create("monospace", if font_px > 4.0 { font_px } else { 13.0 }, if dpi_scale > 0.25 { dpi_scale } else { 1.0 })
+        let m = font.metrics()
+        let ch_int: u32 = builtin.lossy_to[u32](if m.cell_h_px >= 1.0 { m.cell_h_px + 0.5 } else { 18.0 })
+        let cw_int: u32 = builtin.lossy_to[u32](if m.cell_w_px >= 1.0 { m.cell_w_px + 0.5 } else { 8.0 })
+        let w_px: u32 = c * cw_int
+        let h_px: u32 = r * ch_int
+        let rgba_ptr = unsafe { kova_pal_calloc(builtin.lossy_to[usize](w_px * h_px), 4) }
+        let raw_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[MonoCodeSurfaceRaw]())) }
+        mcs_store(raw_ptr, MonoCodeSurfaceRaw {
+            cols: c,
+            rows: r,
+            gutter_cols: g,
+            width_px: w_px,
+            height_px: h_px,
+            cell_w_px: builtin.lossy_to[f32](cw_int),
+            cell_h_px: builtin.lossy_to[f32](ch_int),
+            baseline_px: if m.baseline_px > 1.0 { m.baseline_px } else { builtin.lossy_to[f32](ch_int) * 0.78 },
+            cell_h_int: ch_int,
+            font: font,
+            rgba_ptr: rgba_ptr,
+            last_first_line: -1,
+            has_drawn: false,
+            last_glyph_count: 0,
+            last_bg_count: 0,
+            scroll_blit_frames: 0,
+            full_draw_frames: 0,
+        })
+        return MonoCodeSurface { handle: raw_ptr }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if self.handle == 0 { return }
+        let raw = mcs_load(self.handle)
+        let rp = raw.rgba_ptr
+        raw.font.destroy()
+        if rp != 0 { unsafe { kova_pal_free(rp) } }
+        unsafe { kova_pal_free(self.handle) }
+    }
+
+    pub fn width_px(self) -> u32 { return mcs_load(self.handle).width_px }
+    pub fn height_px(self) -> u32 { return mcs_load(self.handle).height_px }
+    pub fn cell_h_px(self) -> u32 { return mcs_load(self.handle).cell_h_int }
+    pub fn rgba_ptr(self) -> usize { return mcs_load(self.handle).rgba_ptr }
+    pub fn last_glyph_count(self) -> u32 { return mcs_load(self.handle).last_glyph_count }
+    pub fn last_bg_span_count(self) -> u32 { return mcs_load(self.handle).last_bg_count }
+    pub fn scroll_blit_frames(self) -> u64 { return mcs_load(self.handle).scroll_blit_frames }
+    pub fn full_draw_frames(self) -> u64 { return mcs_load(self.handle).full_draw_frames }
+
+    /// Computes integer-row-aligned sibling `Overlay` `BlockDecorationSlot` descriptors
+    /// (`y_px == anchor_row * cell_h_px`, `height_px == span_rows * cell_h_px`).
+    pub fn project_decoration_slots(
+        self,
+        first_line: i64,
+        decos: []MonoCodeDecorationReq,
+    ) -> Vec[BlockDecorationSlot] {
+        let raw = mcs_load(self.handle)
+        let out = Vec[BlockDecorationSlot].new()
+        let rows_i64 = builtin.to[i64](raw.rows)
+        let mut acc_extra_rows: u32 = 0
+        let mut i: i64 = 0
+        while i < decos.len {
+            let req = decos[i]
+            let rel = req.after_line_index - first_line + 1
+            if rel >= 0 && rel < rows_i64 {
+                let anchor_row = builtin.lossy_to[u32](rel) + acc_extra_rows
+                if anchor_row < raw.rows {
+                    let avail = raw.rows - anchor_row
+                    let one_u32: u32 = 1
+                    let span: u32 = if req.span_rows == 0 { one_u32 } else if req.span_rows > avail { avail } else { req.span_rows }
+                    out.push(BlockDecorationSlot.from_grid_rows(req.slot_key, anchor_row, span, raw.cell_h_int))
+                    acc_extra_rows = acc_extra_rows + span
+                }
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    /// Renders a visible code window via `MonoGrid` PAL (`1` FFI call per frame), automatically
+    /// taking the `kova_pal_draw_mono_grid_rgba_scroll` blit fast-path on small scroll steps!
+    @io
+    pub fn render_window(
+        self,
+        first_line: i64,
+        lines: []MonoCodeLine,
+        highlights: []MonoWordHighlight,
+        theme: SurfaceThemeTokens,
+    ) -> bool {
+        let mut raw = mcs_load(self.handle)
+        let delta_i64 = first_line - raw.last_first_line
+        let abs_delta = if delta_i64 < 0 { 0 - delta_i64 } else { delta_i64 }
+        let rows_i64 = builtin.to[i64](raw.rows)
+        let use_scroll = raw.has_drawn && raw.last_first_line >= 0 && abs_delta > 0 && abs_delta < rows_i64
+
+        let words_needed: u32 = (raw.rows + 63) / 64
+        let dirty_ptr = unsafe { kova_pal_calloc(builtin.lossy_to[usize](words_needed), 8) }
+        defer unsafe { kova_pal_free(dirty_ptr) }
+
+        let glyphs = Vec[MonoGlyphInstC].new()
+        defer glyphs.destroy()
+        let bg_spans = Vec[MonoBgSpanC].new()
+        defer bg_spans.destroy()
+
+        let mut r: u32 = 0
+        while r < raw.rows {
+            let r_i64 = builtin.to[i64](r)
+            let is_dirty = if !use_scroll {
+                true
+            } else if delta_i64 > 0 {
+                r_i64 >= rows_i64 - delta_i64
+            } else {
+                r_i64 < abs_delta
+            }
+            if is_dirty {
+                let word_idx = builtin.lossy_to[usize](r / 64) * 8
+                let one_u64: u64 = 1
+                let bit: u64 = one_u64 << builtin.lossy_to[u64](r % 64)
+                let prev_w = unsafe { ptr_load[u64](builtin.lossy_to[i64](dirty_ptr.wrapping_add(word_idx)), 0) }
+                unsafe { ptr_store[u64](builtin.lossy_to[i64](dirty_ptr.wrapping_add(word_idx)), 0, prev_w | bit) }
+
+                if r_i64 < lines.len {
+                    let ln = lines[r_i64]
+                    let r_u16 = builtin.lossy_to[u16](r)
+                    if ln.line_bg_rgba8 != 0 {
+                        bg_spans.push(MonoBgSpanC {
+                            row: r_u16,
+                            start_col: 0,
+                            span_cols: builtin.lossy_to[u16](raw.cols),
+                            layer: 0,
+                            rgba8: ln.line_bg_rgba8,
+                            radius_px: 0.0,
+                        })
+                    }
+                    let num_s = fmt_i64(ln.line_number)
+                    let num_len = builtin.lossy_to[u32](byte_len(num_s))
+                    let pad_col: u32 = if raw.gutter_cols > num_len + 1 { raw.gutter_cols - num_len - 1 } else { 0 }
+                    let _ = mcs_append_ascii_glyphs(
+                        glyphs, num_s, r_u16, builtin.lossy_to[u16](pad_col), raw.gutter_cols, theme.muted_rgba, 0
+                    )
+                    let _ = mcs_append_ascii_glyphs(
+                        glyphs, ln.text, r_u16, builtin.lossy_to[u16](raw.gutter_cols), raw.cols, ln.syntax_fg_rgba8, 0
+                    )
+                }
+            }
+            r = r + 1
+        }
+
+        let mut hi: i64 = 0
+        while hi < highlights.len {
+            let h = highlights[hi]
+            let r_i64 = builtin.to[i64](h.row_offset)
+            let row_dirty = if !use_scroll {
+                true
+            } else if delta_i64 > 0 {
+                r_i64 >= rows_i64 - delta_i64
+            } else {
+                r_i64 < abs_delta
+            }
+            if row_dirty && builtin.to[u32](h.row_offset) < raw.rows {
+                bg_spans.push(MonoBgSpanC {
+                    row: h.row_offset,
+                    start_col: h.start_col,
+                    span_cols: h.span_cols,
+                    layer: h.layer,
+                    rgba8: h.rgba8,
+                    radius_px: h.radius_px,
+                })
+            }
+            hi = hi + 1
+        }
+
+        let g_cnt = glyphs.len()
+        let bg_cnt = bg_spans.len()
+        let g_ptr = if g_cnt > 0 {
+            unsafe { kova_pal_calloc(builtin.lossy_to[usize](g_cnt), builtin.lossy_to[usize](sizeof[MonoGlyphInstC]())) }
+        } else { 0 }
+        defer { if g_ptr != 0 { unsafe { kova_pal_free(g_ptr) } } }
+        let mut gi: i64 = 0
+        while gi < g_cnt {
+            let off = builtin.lossy_to[usize](gi) * builtin.lossy_to[usize](sizeof[MonoGlyphInstC]())
+            unsafe { ptr_store[MonoGlyphInstC](builtin.lossy_to[i64](g_ptr.wrapping_add(off)), 0, glyphs.index_get(gi)) }
+            gi = gi + 1
+        }
+
+        let bg_ptr = if bg_cnt > 0 {
+            unsafe { kova_pal_calloc(builtin.lossy_to[usize](bg_cnt), builtin.lossy_to[usize](sizeof[MonoBgSpanC]())) }
+        } else { 0 }
+        defer { if bg_ptr != 0 { unsafe { kova_pal_free(bg_ptr) } } }
+        let mut bi: i64 = 0
+        while bi < bg_cnt {
+            let off = builtin.lossy_to[usize](bi) * builtin.lossy_to[usize](sizeof[MonoBgSpanC]())
+            unsafe { ptr_store[MonoBgSpanC](builtin.lossy_to[i64](bg_ptr.wrapping_add(off)), 0, bg_spans.index_get(bi)) }
+            bi = bi + 1
+        }
+
+        let batch_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[MonoGridBatchC]())) }
+        defer unsafe { kova_pal_free(batch_ptr) }
+        unsafe {
+            ptr_store[MonoGridBatchC](builtin.lossy_to[i64](batch_ptr), 0, MonoGridBatchC {
+                cols: raw.cols,
+                rows: raw.rows,
+                padding_px: 0.0,
+                cell_w_px: raw.cell_w_px,
+                cell_h_px: raw.cell_h_px,
+                baseline_px: raw.baseline_px,
+                default_bg_rgba8: theme.code_bg_rgba,
+                full_clear: !use_scroll,
+                dirty_row_bitset: if use_scroll { dirty_ptr } else { 0 },
+                dirty_bitset_words: if use_scroll { words_needed } else { 0 },
+                bg_spans: bg_ptr,
+                bg_span_count: builtin.lossy_to[u32](bg_cnt),
+                glyphs: g_ptr,
+                glyph_count: builtin.lossy_to[u32](g_cnt),
+                images: 0,
+                image_count: 0,
+                ext_utf8_pool: 0,
+                ext_utf8_pool_len: 0,
+            })
+        }
+
+        let ok = if use_scroll {
+            let sc_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[MonoGridScrollC]())) }
+            unsafe {
+                ptr_store[MonoGridScrollC](builtin.lossy_to[i64](sc_ptr), 0, MonoGridScrollC {
+                    scroll_delta_rows: builtin.lossy_to[i32](delta_i64),
+                    viewport_row_start: 0,
+                    viewport_rows: raw.rows,
+                    flags: 0,
+                })
+            }
+            let rc = pal_draw_mono_grid_rgba_scroll(
+                raw.rgba_ptr, raw.width_px, raw.height_px, raw.width_px * 4, raw.font, batch_ptr, sc_ptr
+            )
+            unsafe { kova_pal_free(sc_ptr) }
+            if rc { raw.scroll_blit_frames = raw.scroll_blit_frames + 1 }
+            rc
+        } else {
+            let rc = pal_draw_mono_grid_rgba(
+                raw.rgba_ptr, raw.width_px, raw.height_px, raw.width_px * 4, raw.font, batch_ptr
+            )
+            if rc { raw.full_draw_frames = raw.full_draw_frames + 1 }
+            rc
+        }
+
+        if ok {
+            raw.last_first_line = first_line
+            raw.has_drawn = true
+            raw.last_glyph_count = builtin.lossy_to[u32](g_cnt)
+            raw.last_bg_count = builtin.lossy_to[u32](bg_cnt)
+        }
+        mcs_store(self.handle, raw)
+        return ok
+    }
+
+    /// Builds the zero-inter-island-nesting UI structure: a self-drawn `Canvas` with a sibling `Overlay`
+    /// containing any active `BlockDecorationSlot` interactive controls.
+    pub fn build_sibling_ui(self, style: Style, overlay_children: UiChildren) -> UiNode {
+        let raw = mcs_load(self.handle)
+        let canvas_node = Canvas(CanvasProps {
+            role: Role.TextBox,
+            style: Style {
+                width: builtin.lossy_to[i32](raw.width_px),
+                height: builtin.lossy_to[i32](raw.height_px),
+                repaint_boundary: true,
+            },
+        })
+        let overlay_node = Overlay(OverlayProps {
+            role: Role.Group,
+            children: overlay_children,
+        })
+        return View(ViewProps {
+            style: style,
+            role: Role.Group,
+            children: UiChildren.from_slice([canvas_node, overlay_node]),
+        })
+    }
+}

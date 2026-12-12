@@ -1,0 +1,191 @@
+//! Cross-block UTF-16 hit-test, drag selection highlight rectangles, and plain-text copy
+//! extraction for `RichDocumentSurface` — P-KOV-166 M2-3 (KOV-1495).
+
+package x.ui.surfaces.doc_selection
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{sb_finish, sb_new, sb_str, slice_bytes_exact}
+import x.ui.effects.{io}
+import x.ui.surfaces.types.{SurfaceSelectionPoint, SurfaceSelectionRange}
+import x.ui.text_layout.{Rect, ShapedParagraph}
+
+@repr(c)
+pub struct BlockLayoutMetric {
+    pub block_index: u32,
+    pub top_y: f32,
+    pub height_px: f32,
+    pub content_x: f32,
+    pub content_y: f32,
+    pub utf16_len: u32,
+    pub para_handle: usize,
+}
+
+/// Converts a UTF-16 code-unit offset inside a valid UTF-8 `String` into a byte offset.
+pub fn utf16_offset_to_utf8_byte(s: String, target_utf16: u32) -> i64 {
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    let mut u16_acc: u32 = 0
+    let one: u32 = 1
+    let two: u32 = 2
+    while i < n && u16_acc < target_utf16 {
+        let b0 = byte_at(s, i)
+        if b0 < 0x80 {
+            u16_acc = u16_acc + one
+            i = i + 1
+        } else if (b0 & 0xe0) == 0xc0 {
+            u16_acc = u16_acc + one
+            i = if i + 2 <= n { i + 2 } else { n }
+        } else if (b0 & 0xf0) == 0xe0 {
+            u16_acc = u16_acc + one
+            i = if i + 3 <= n { i + 3 } else { n }
+        } else {
+            u16_acc = u16_acc + two
+            i = if i + 4 <= n { i + 4 } else { n }
+        }
+    }
+    return i
+}
+
+/// Converts a UTF-8 byte offset inside `s` into a UTF-16 code-unit offset.
+pub fn utf8_byte_to_utf16_offset(s: String, target_byte: u32) -> u32 {
+    let n = byte_len(s)
+    let lim = if builtin.to[i64](target_byte) < n { builtin.to[i64](target_byte) } else { n }
+    let mut i: i64 = 0
+    let mut u16_acc: u32 = 0
+    let one: u32 = 1
+    let two: u32 = 2
+    while i < lim {
+        let b0 = byte_at(s, i)
+        if b0 < 0x80 {
+            u16_acc = u16_acc + one
+            i = i + 1
+        } else if (b0 & 0xe0) == 0xc0 {
+            u16_acc = u16_acc + one
+            i = i + 2
+        } else if (b0 & 0xf0) == 0xe0 {
+            u16_acc = u16_acc + one
+            i = i + 3
+        } else {
+            u16_acc = u16_acc + two
+            i = i + 4
+        }
+    }
+    return u16_acc
+}
+
+/// O(log B) document coordinate `(doc_x, doc_y)` hit-testing to `SurfaceSelectionPoint`.
+@io
+pub fn hit_test_document_point(
+    metrics: Vec[BlockLayoutMetric],
+    paragraphs: Vec[Option[ShapedParagraph]],
+    doc_x: f32,
+    doc_y: f32,
+) -> SurfaceSelectionPoint {
+    let n = metrics.len()
+    if n <= 0 {
+        return SurfaceSelectionPoint { block_index: 0, utf16_offset: 0 }
+    }
+    let mut lo: i64 = 0
+    let mut hi: i64 = n - 1
+    let mut chosen: i64 = n - 1
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2
+        let m = metrics.index_get(mid)
+        if doc_y < m.top_y + m.height_px {
+            chosen = mid
+            hi = mid - 1
+        } else {
+            lo = mid + 1
+        }
+    }
+    let bm = metrics.index_get(chosen)
+    if let Some(opt_p) = paragraphs.get(chosen) {
+        if let Some(para) = opt_p {
+            let lx = doc_x - bm.content_x
+            let ly = doc_y - bm.content_y
+            let hit = para.hit_test(lx, ly)
+            return SurfaceSelectionPoint {
+                block_index: bm.block_index,
+                utf16_offset: hit.utf16_offset,
+            }
+        }
+    }
+    return SurfaceSelectionPoint {
+        block_index: bm.block_index,
+        utf16_offset: if doc_y < bm.top_y { 0 } else { bm.utf16_len },
+    }
+}
+
+/// Computes document-space selection highlight rectangles across `[range.anchor .. range.focus]`.
+@io
+pub fn compute_cross_block_selection_rects(
+    metrics: Vec[BlockLayoutMetric],
+    paragraphs: Vec[Option[ShapedParagraph]],
+    range: SurfaceSelectionRange,
+) -> Vec[Rect] {
+    let out = Vec[Rect].new()
+    if range.is_empty() || metrics.len() == 0 { return out }
+    let (start_pt, end_pt) = range.normalized()
+    let n = metrics.len()
+    let s_bi = builtin.to[i64](start_pt.block_index)
+    let e_bi = builtin.to[i64](end_pt.block_index)
+    let mut bi = if s_bi < 0 { 0 } else { s_bi }
+    let last_bi = if e_bi >= n { n - 1 } else { e_bi }
+    while bi <= last_bi {
+        let bm = metrics.index_get(bi)
+        let u_start: u32 = if bi == s_bi { start_pt.utf16_offset } else { 0 }
+        let u_end: u32 = if bi == e_bi { end_pt.utf16_offset } else { bm.utf16_len }
+        if u_end > u_start {
+            if let Some(opt_p) = paragraphs.get(bi) {
+                if let Some(para) = opt_p {
+                    let prects = para.selection_rects(u_start, u_end)
+                    let pn = prects.len()
+                    let mut ri: i64 = 0
+                    while ri < pn {
+                        let r = prects.index_get(ri)
+                        out.push(Rect {
+                            x: bm.content_x + r.x,
+                            y: bm.content_y + r.y,
+                            w: r.w,
+                            h: r.h,
+                        })
+                        ri = ri + 1
+                    }
+                    prects.destroy()
+                }
+            }
+        }
+        bi = bi + 1
+    }
+    return out
+}
+
+/// Extracts UTF-8 plain text across multi-block `SurfaceSelectionRange` with `\n` block separators.
+pub fn extract_selected_text(block_texts: Vec[String], range: SurfaceSelectionRange) -> String {
+    if range.is_empty() || block_texts.len() == 0 { return "" }
+    let (start_pt, end_pt) = range.normalized()
+    let n = block_texts.len()
+    let s_bi = builtin.to[i64](start_pt.block_index)
+    let e_bi = builtin.to[i64](end_pt.block_index)
+    let first = if s_bi < 0 { 0 } else { s_bi }
+    let last = if e_bi >= n { n - 1 } else { e_bi }
+    let sb = sb_new()
+    let mut bi = first
+    let mut emitted_any = false
+    while bi <= last {
+        let txt = block_texts.get(bi) ?? ""
+        let tlen = byte_len(txt)
+        let b_start = if bi == s_bi { utf16_offset_to_utf8_byte(txt, start_pt.utf16_offset) } else { 0 }
+        let b_end = if bi == e_bi { utf16_offset_to_utf8_byte(txt, end_pt.utf16_offset) } else { tlen }
+        if emitted_any {
+            sb_str(sb, "\n")
+        }
+        if b_end > b_start {
+            sb_str(sb, slice_bytes_exact(txt, b_start, b_end))
+        }
+        emitted_any = true
+        bi = bi + 1
+    }
+    return sb_finish(sb)
+}

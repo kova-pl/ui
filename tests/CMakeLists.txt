@@ -85,6 +85,23 @@ add_test(NAME kova_ui_clock_controller_tests COMMAND kova_ui_clock_controller_te
 set_tests_properties(kova_ui_clock_controller_tests PROPERTIES
     TIMEOUT 90 ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
+add_test(NAME kova_surface_variable_list_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_variable_list.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_surface_diff_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_diff_surface.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_surface_rich_doc_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_rich_doc_surface.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_surface_rich_input_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_rich_input.kova" ${kova_ui_pal_link_args})
+set_tests_properties(
+    kova_surface_variable_list_tests
+    kova_surface_diff_tests
+    kova_surface_rich_doc_tests
+    kova_surface_rich_input_tests
+    PROPERTIES TIMEOUT 120 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+
 add_executable(kova_ui_fmt_lint_tests test_ui_fmt_lint.cpp)
 target_compile_definitions(kova_ui_fmt_lint_tests PRIVATE
     KOVA_UI_SOURCE_ROOT="${PROJECT_SOURCE_DIR}")
@@ -165,6 +182,16 @@ endforeach()
 set(kova_ui_pal_link_args "--link-lib=$<TARGET_FILE:kova_ui>")
 if(WIN32)
     list(APPEND kova_ui_pal_link_args "--link-lib=-ld2d1" "--link-lib=-ldwrite" "--link-lib=-lwindowscodecs" "--link-lib=-lole32" "--link-lib=-licu")
+elseif(APPLE)
+    list(APPEND kova_ui_pal_link_args "--link-lib=-framework" "--link-lib=Foundation" "--link-lib=-framework" "--link-lib=CoreText" "--link-lib=-framework" "--link-lib=CoreGraphics" "--link-lib=-framework" "--link-lib=ImageIO" "--link-lib=-lc++")
+    if(KOVA_UI_ENABLE_WEBP)
+        foreach(_lib IN LISTS KOVA_WEBP_LINK_LIBRARIES)
+            list(APPEND kova_ui_pal_link_args "--link-lib=${_lib}")
+        endforeach()
+    endif()
+    foreach(_lib IN LISTS ICU_LIBRARIES)
+        list(APPEND kova_ui_pal_link_args "--link-lib=${_lib}")
+    endforeach()
 else()
     foreach(_lib IN LISTS KOVA_CANVAS_LINK_LIBRARIES)
         list(APPEND kova_ui_pal_link_args "--link-lib=${_lib}")

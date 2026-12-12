@@ -1,0 +1,568 @@
+//! Universal rich inline atomic input surface (`RichInputSurface`): `AtomicChip` zero-width
+//! UTF-16 `original_offsets` `InlineBoxSpec`, atomic Backspace/Caret navigation, `GhostText`
+//! completion preview, auto-height clamping & pure-Kova box-aware IME — M2-4 (KOV-1496).
+//! Strictly decoupled from optional Wave-2 `WaveformStripSurface` (`KOV-1497`).
+
+package x.ui.surfaces.rich_input_surface
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{kova_pal_calloc, kova_pal_free, slice_bytes_exact}
+import x.ui.canvas.{Canvas, CanvasColor, CanvasFont, CanvasValue, FillRule}
+import x.ui.effects.{io}
+import x.ui.surfaces.doc_selection.{utf16_offset_to_utf8_byte, utf8_byte_to_utf16_offset}
+import x.ui.surfaces.types.{SurfaceThemeTokens}
+import x.ui.text_layout.{
+    BoxAwareImeGeometry,
+    ByteRange,
+    InlineBoxSpec,
+    ParagraphCacheTier,
+    ParagraphLayoutCache,
+    Rect,
+    ShapedParagraph,
+    StrutMetrics,
+    TextBackend,
+    TextSpan,
+    compute_box_aware_ime_geometry,
+}
+
+pub struct AtomicChip {
+    pub chip_id: u32,
+    pub byte_offset: u32,
+    pub trigger_byte: u8 = 64,
+    pub label: String,
+    pub payload: String,
+    pub width: f32,
+    pub ascent: f32 = 14.0,
+    pub descent: f32 = 4.0,
+    pub bg_rgba: u32 = 0x1e3a8aff,
+    pub fg_rgba: u32 = 0xdbeafeff,
+}
+
+pub struct RichInputSnapshot {
+    pub text: String,
+    pub ghost_text: String,
+    pub chip_count: i64,
+    pub caret_byte_offset: u32,
+    pub caret_utf16_offset: u32,
+    pub clamped_height_px: f32,
+    pub content_height_px: f32,
+    pub internal_scroll_y: f32,
+    pub ime_geometry: BoxAwareImeGeometry,
+}
+
+struct RichInputRaw {
+    cache: ParagraphLayoutCache,
+    canvas: Canvas,
+    text: String,
+    ghost_text: String,
+    chips: Vec[AtomicChip],
+    next_chip_id: u32,
+    revision: u32,
+    caret_byte: u32,
+    sel_start_byte: u32,
+    sel_end_byte: u32,
+    width_px: f32,
+    padding_px: f32,
+    font_size_px: f32,
+    min_height_px: f32,
+    max_height_px: f32,
+    clamped_height_px: f32,
+    content_height_px: f32,
+    scroll_y: f32,
+}
+
+fn ris_load(handle: usize) -> RichInputRaw {
+    assert_msg(handle != 0, "null RichInputSurface handle")
+    return unsafe { ptr_load[RichInputRaw](builtin.lossy_to[i64](handle), 0) }
+}
+
+fn ris_store(handle: usize, raw: RichInputRaw) -> void {
+    unsafe { ptr_store[RichInputRaw](builtin.lossy_to[i64](handle), 0, raw) }
+}
+
+fn ris_max_f32(a: f32, b: f32) -> f32 { return if a > b { a } else { b } }
+fn ris_min_f32(a: f32, b: f32) -> f32 { return if a < b { a } else { b } }
+
+fn ris_rgba(rgba: u32) -> CanvasColor {
+    let r = builtin.lossy_to[f32]((rgba >> 24) & 255) / 255.0
+    let g = builtin.lossy_to[f32]((rgba >> 16) & 255) / 255.0
+    let b = builtin.lossy_to[f32]((rgba >> 8) & 255) / 255.0
+    let a = builtin.lossy_to[f32](rgba & 255) / 255.0
+    return CanvasColor.rgba(r, g, b, a)
+}
+
+fn ris_prev_utf8_boundary(s: String, cur_byte: u32) -> u32 {
+    if cur_byte == 0 { return 0 }
+    let n = byte_len(s)
+    let mut idx = builtin.to[i64](cur_byte) - 1
+    if idx >= n { idx = n - 1 }
+    while idx > 0 && (byte_at(s, idx) & 0xc0) == 0x80 {
+        idx = idx - 1
+    }
+    return builtin.lossy_to[u32](if idx < 0 { 0 } else { idx })
+}
+
+pub struct RichInputSurface {
+    handle: usize,
+}
+
+impl RichInputSurface {
+    @io
+    pub fn create(
+        width_px: f32,
+        min_height_px: f32,
+        max_height_px: f32,
+        font_size_px: f32,
+        backend: TextBackend,
+    ) -> RichInputSurface {
+        let w = if width_px > 64.0 { width_px } else { 480.0 }
+        let min_h = if min_height_px > 18.0 { min_height_px } else { 36.0 }
+        let max_h = if max_height_px >= min_h { max_height_px } else { min_h * 4.0 }
+        let fpx = if font_size_px > 6.0 { font_size_px } else { 14.0 }
+        let cache = ParagraphLayoutCache.create(32, backend)
+        let canvas = Canvas.create(builtin.lossy_to[i32](w), builtin.lossy_to[i32](max_h)) catch {
+            assert_msg(false, "failed to create RichInputSurface Canvas")
+            return RichInputSurface { handle: 0 }
+        }
+        let raw_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[RichInputRaw]())) }
+        ris_store(raw_ptr, RichInputRaw {
+            cache: cache,
+            canvas: canvas,
+            text: "",
+            ghost_text: "",
+            chips: Vec[AtomicChip].new(),
+            next_chip_id: 1,
+            revision: 1,
+            caret_byte: 0,
+            sel_start_byte: 0,
+            sel_end_byte: 0,
+            width_px: w,
+            padding_px: 8.0,
+            font_size_px: fpx,
+            min_height_px: min_h,
+            max_height_px: max_h,
+            clamped_height_px: min_h,
+            content_height_px: min_h,
+            scroll_y: 0.0,
+        })
+        return RichInputSurface { handle: raw_ptr }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if self.handle == 0 { return }
+        let raw = ris_load(self.handle)
+        let ch = raw.chips
+        let cv = raw.canvas
+        let ca = raw.cache
+        ch.destroy()
+        cv.destroy()
+        ca.destroy()
+        unsafe { kova_pal_free(self.handle) }
+    }
+
+    pub fn text(self) -> String { return ris_load(self.handle).text }
+    pub fn ghost_text(self) -> String { return ris_load(self.handle).ghost_text }
+    pub fn chip_count(self) -> i64 { return ris_load(self.handle).chips.len() }
+    pub fn clamped_height_px(self) -> f32 { return ris_load(self.handle).clamped_height_px }
+    pub fn internal_scroll_y(self) -> f32 { return ris_load(self.handle).scroll_y }
+
+    /// Inserts UTF-8 text at the current caret, shifting all `AtomicChip`s at `>= caret_byte`.
+    @io
+    pub fn insert_text(self, inserted: String) -> void {
+        let ilen = byte_len(inserted)
+        if ilen <= 0 { return }
+        let mut raw = ris_load(self.handle)
+        let old_len = byte_len(raw.text)
+        let c_i64 = if builtin.to[i64](raw.caret_byte) <= old_len { builtin.to[i64](raw.caret_byte) } else { old_len }
+        let prefix = slice_bytes_exact(raw.text, 0, c_i64)
+        let suffix = slice_bytes_exact(raw.text, c_i64, old_len)
+        raw.text = prefix + inserted + suffix
+        let delta_u32 = builtin.lossy_to[u32](ilen)
+        let mut i: i64 = 0
+        while i < raw.chips.len() {
+            let mut ch = raw.chips.index_get(i)
+            if ch.byte_offset >= raw.caret_byte {
+                ch.byte_offset = ch.byte_offset + delta_u32
+                let _ = raw.chips.set(i, ch)
+            }
+            i = i + 1
+        }
+        raw.caret_byte = builtin.lossy_to[u32](c_i64) + delta_u32
+        raw.sel_start_byte = raw.caret_byte
+        raw.sel_end_byte = raw.caret_byte
+        raw.revision = raw.revision + 1
+        ris_store(self.handle, raw)
+    }
+
+    /// Inserts an indivisible `AtomicChip` at the current caret via zero-width UTF-16 `InlineBoxSpec`
+    /// (`byte_offset` stays anchored to `original_offsets` without mutating string characters!).
+    @io
+    pub fn insert_atomic_chip(self, trigger_byte: u8, label: String, payload: String, explicit_width: f32) -> u32 {
+        let mut raw = ris_load(self.handle)
+        let cid = raw.next_chip_id
+        raw.next_chip_id = cid + 1
+        let auto_w = 16.0 + builtin.lossy_to[f32](byte_len(label)) * 7.6
+        let w = if explicit_width > 4.0 { explicit_width } else { auto_w }
+        let chip = AtomicChip {
+            chip_id: cid,
+            byte_offset: raw.caret_byte,
+            trigger_byte: trigger_byte,
+            label: label,
+            payload: payload,
+            width: w,
+            ascent: raw.font_size_px * 0.95,
+            descent: raw.font_size_px * 0.28,
+        }
+        // Keep chips sorted by `byte_offset` so `InlineBoxSpec` array is monotonic
+        let mut ins_pos = raw.chips.len()
+        let mut i: i64 = 0
+        while i < raw.chips.len() {
+            if raw.chips.index_get(i).byte_offset > raw.caret_byte {
+                ins_pos = i
+                break
+            }
+            i = i + 1
+        }
+        raw.chips.push(chip)
+        let mut k = raw.chips.len() - 1
+        while k > ins_pos {
+            let prev_c = raw.chips.index_get(k - 1)
+            let _ = raw.chips.set(k, prev_c)
+            k = k - 1
+        }
+        let _ = raw.chips.set(ins_pos, chip)
+        raw.revision = raw.revision + 1
+        ris_store(self.handle, raw)
+        return cid
+    }
+
+    /// Atomic Backspace: if one or more `AtomicChip`s sit immediately at `caret_byte`, removes the
+    /// rightmost chip atomically without deleting surrounding characters; otherwise deletes 1 UTF-8 scalar.
+    @io
+    pub fn backspace_atomic(self) -> bool {
+        let mut raw = ris_load(self.handle)
+        let mut hit_chip_idx: i64 = -1
+        let mut i = raw.chips.len() - 1
+        while i >= 0 {
+            if raw.chips.index_get(i).byte_offset == raw.caret_byte {
+                hit_chip_idx = i
+                break
+            }
+            i = i - 1
+        }
+        if hit_chip_idx >= 0 {
+            let last = raw.chips.len() - 1
+            let mut k = hit_chip_idx
+            while k < last {
+                let _ = raw.chips.set(k, raw.chips.index_get(k + 1))
+                k = k + 1
+            }
+            let _ = raw.chips.pop()
+            raw.revision = raw.revision + 1
+            ris_store(self.handle, raw)
+            return true
+        }
+        if raw.caret_byte == 0 { return false }
+        let prev_b = ris_prev_utf8_boundary(raw.text, raw.caret_byte)
+        let removed_bytes = raw.caret_byte - prev_b
+        let old_len = byte_len(raw.text)
+        raw.text = slice_bytes_exact(raw.text, 0, builtin.to[i64](prev_b)) +
+                   slice_bytes_exact(raw.text, builtin.to[i64](raw.caret_byte), old_len)
+        let mut ci: i64 = 0
+        while ci < raw.chips.len() {
+            let mut ch = raw.chips.index_get(ci)
+            if ch.byte_offset >= raw.caret_byte {
+                ch.byte_offset = ch.byte_offset - removed_bytes
+                let _ = raw.chips.set(ci, ch)
+            }
+            ci = ci + 1
+        }
+        raw.caret_byte = prev_b
+        raw.sel_start_byte = prev_b
+        raw.sel_end_byte = prev_b
+        raw.revision = raw.revision + 1
+        ris_store(self.handle, raw)
+        return true
+    }
+
+    @io
+    pub fn set_ghost_text(self, ghost: String) -> void {
+        let mut raw = ris_load(self.handle)
+        raw.ghost_text = ghost
+        raw.revision = raw.revision + 1
+        ris_store(self.handle, raw)
+    }
+
+    /// Commits active `GhostText` inline completion (`Tab` key acceptance) at the caret.
+    @io
+    pub fn accept_ghost_text(self) -> bool {
+        let raw = ris_load(self.handle)
+        if byte_len(raw.ghost_text) == 0 { return false }
+        let ghost = raw.ghost_text
+        self.set_ghost_text("")
+        self.insert_text(ghost)
+        return true
+    }
+
+    @io
+    pub fn set_caret_utf16(self, utf16_off: u32) -> void {
+        let mut raw = ris_load(self.handle)
+        let b = utf16_offset_to_utf8_byte(raw.text, utf16_off)
+        raw.caret_byte = builtin.lossy_to[u32](b)
+        raw.sel_start_byte = raw.caret_byte
+        raw.sel_end_byte = raw.caret_byte
+        ris_store(self.handle, raw)
+    }
+
+    /// Shapes input paragraph with `AtomicChip` `InlineBoxSpec`s, computes box-aware IME candidate
+    /// anchor, updates auto-height (`[min_height_px, max_height_px]`) & records single-canvas `RenderTape`.
+    @io
+    pub fn layout_and_paint(
+        self,
+        node_world_bounds: Rect,
+        viewport_bounds: Rect,
+        theme: SurfaceThemeTokens,
+    ) -> RichInputSnapshot {
+        let mut raw = ris_load(self.handle)
+        let tlen = builtin.lossy_to[u32](byte_len(raw.text))
+        let spans: [1]TextSpan = [TextSpan {
+            byte_range: ByteRange { start: 0, end: tlen },
+            font_token: 0,
+            font_size: raw.font_size_px,
+        }]
+        let mut bx_arr: [32]InlineBoxSpec = [
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+        ]
+        let bx_n = if raw.chips.len() < 32 { raw.chips.len() } else { 32 }
+        let mut bi: i64 = 0
+        while bi < bx_n {
+            let ch = raw.chips.index_get(bi)
+            bx_arr[bi] = InlineBoxSpec {
+                byte_offset: ch.byte_offset,
+                width: ch.width,
+                ascent: ch.ascent,
+                descent: ch.descent,
+            }
+            bi = bi + 1
+        }
+
+        let wrap_w = if raw.width_px - raw.padding_px * 2.0 > 32.0 {
+            raw.width_px - raw.padding_px * 2.0
+        } else {
+            32.0
+        }
+        let strut = StrutMetrics {
+            min_ascent: raw.font_size_px * 0.9,
+            min_descent: raw.font_size_px * 0.28,
+            enabled: true,
+        }
+        let tier = ParagraphCacheTier.TransientStream { revision: raw.revision, slot_hint: 0 }
+        let sp_len: i64 = if tlen > 0 { 1 } else { 0 }
+        let para = raw.cache.shape_tiered(tier, raw.text, spans[0..sp_len], bx_arr[0..bx_n], wrap_w, strut) catch {
+            assert_msg(false, "RichInputSurface paragraph shape failed")
+            return RichInputSnapshot {
+                text: raw.text,
+                ghost_text: raw.ghost_text,
+                chip_count: raw.chips.len(),
+                caret_byte_offset: raw.caret_byte,
+                caret_utf16_offset: 0,
+                clamped_height_px: raw.min_height_px,
+                content_height_px: raw.min_height_px,
+                internal_scroll_y: 0.0,
+                ime_geometry: BoxAwareImeGeometry {
+                    paragraph_bounds: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+                    caret_rect: Rect { x: 0.0, y: 0.0, w: 1.0, h: raw.font_size_px },
+                    ime_candidate_anchor: Rect { x: node_world_bounds.x, y: node_world_bounds.y, w: 1.0, h: raw.font_size_px },
+                    selection_rect_count: 0,
+                    line_count: 1,
+                },
+            }
+        }
+
+        let pb = para.bounds()
+        let content_h = ris_max_f32(raw.min_height_px, pb.h + raw.padding_px * 2.0)
+        let clamped_h = ris_min_f32(raw.max_height_px, content_h)
+        raw.content_height_px = content_h
+        raw.clamped_height_px = clamped_h
+
+        let caret_u16 = utf8_byte_to_utf16_offset(raw.text, raw.caret_byte)
+        let sel_s_u16 = utf8_byte_to_utf16_offset(raw.text, raw.sel_start_byte)
+        let sel_e_u16 = utf8_byte_to_utf16_offset(raw.text, raw.sel_end_byte)
+
+        // If content exceeds `max_height_px`, auto-scroll so caret stays visible inside `[scroll_y, scroll_y + inner_h]`
+        let mut cm_raw = para.caret_metrics(caret_u16, false)
+        let mut cbi: i64 = 0
+        while cbi < bx_n {
+            if raw.chips.index_get(cbi).byte_offset == raw.caret_byte {
+                let cbr = para.inline_box_rect(builtin.lossy_to[usize](cbi))
+                if cbr.x + cbr.w > cm_raw.rect.x {
+                    cm_raw.rect.x = cbr.x + cbr.w
+                    cm_raw.rect.y = cbr.y
+                }
+            }
+            cbi = cbi + 1
+        }
+        let inner_h = clamped_h - raw.padding_px * 2.0
+        if content_h > raw.max_height_px && inner_h > 4.0 {
+            if cm_raw.rect.y + cm_raw.rect.h > raw.scroll_y + inner_h {
+                raw.scroll_y = (cm_raw.rect.y + cm_raw.rect.h) - inner_h
+            } else if cm_raw.rect.y < raw.scroll_y {
+                raw.scroll_y = cm_raw.rect.y
+            }
+        } else {
+            raw.scroll_y = 0.0
+        }
+
+        let content_world = Rect {
+            x: node_world_bounds.x + raw.padding_px,
+            y: node_world_bounds.y + raw.padding_px,
+            w: wrap_w,
+            h: inner_h,
+        }
+        // note: trailing_affinity = true so caret sits to the RIGHT of any `AtomicChip` inserted at `caret_byte`!
+        let mut ime = compute_box_aware_ime_geometry(
+            para,
+            caret_u16,
+            true,
+            sel_s_u16,
+            sel_e_u16,
+            0.0,
+            raw.scroll_y,
+            content_world,
+            viewport_bounds,
+        )
+        // Ensure `caret_rect` reflects `trailing_affinity = true` past zero-width inline chip boxes
+        ime.caret_rect = Rect {
+            x: cm_raw.rect.x,
+            y: cm_raw.rect.y,
+            w: ris_max_f32(1.5, cm_raw.rect.w),
+            h: cm_raw.rect.h,
+        }
+        let mut ax = content_world.x + ime.caret_rect.x
+        let mut ay = content_world.y - raw.scroll_y + ime.caret_rect.y + ime.caret_rect.h
+        if viewport_bounds.w > 2.0 && viewport_bounds.h > 2.0 {
+            ax = ris_min_f32(ris_max_f32(ax, viewport_bounds.x), viewport_bounds.x + viewport_bounds.w - 2.0)
+            ay = ris_min_f32(ris_max_f32(ay, viewport_bounds.y), viewport_bounds.y + viewport_bounds.h - 2.0)
+        }
+        ime.ime_candidate_anchor = Rect { x: ax, y: ay, w: ime.caret_rect.w, h: ime.caret_rect.h }
+
+        // Record single-canvas RenderTape (background + paragraph + AtomicChip pills + GhostText + Caret)
+        let ctx = raw.canvas.context()
+        ctx.reset()
+        ctx.begin_path()
+        ctx.rounded_rect(
+            CanvasValue.literal(0.0),
+            CanvasValue.literal(0.0),
+            CanvasValue.literal(raw.width_px),
+            CanvasValue.literal(clamped_h),
+            CanvasValue.literal(8.0),
+        )
+        ctx.set_fill_color(ris_rgba(theme.code_bg_rgba))
+        ctx.fill(FillRule.NonZero)
+
+        if sp_len > 0 {
+            let fg_arr: [1]CanvasColor = [ris_rgba(theme.fg_rgba)]
+            ctx.draw_paragraph_colors(
+                para,
+                CanvasValue.literal(raw.padding_px),
+                CanvasValue.literal(raw.padding_px - raw.scroll_y),
+                fg_arr[0..1],
+            ) catch {}
+        }
+
+        bi = 0
+        while bi < bx_n {
+            let ch = raw.chips.index_get(bi)
+            let br = para.inline_box_rect(builtin.lossy_to[usize](bi))
+            let cx = raw.padding_px + br.x
+            let cy = raw.padding_px - raw.scroll_y + br.y
+            ctx.begin_path()
+            ctx.rounded_rect(
+                CanvasValue.literal(cx),
+                CanvasValue.literal(cy),
+                CanvasValue.literal(br.w),
+                CanvasValue.literal(br.h),
+                CanvasValue.literal(4.0),
+            )
+            ctx.set_fill_color(ris_rgba(ch.bg_rgba))
+            ctx.fill(FillRule.NonZero)
+            ctx.set_fill_color(ris_rgba(ch.fg_rgba))
+            ctx.draw_text(
+                ch.label,
+                CanvasValue.literal(cx + 4.0),
+                CanvasValue.literal(cy + ch.ascent),
+                CanvasFont { family: "sans-serif", size: CanvasValue.literal(raw.font_size_px * 0.86) },
+            ) catch {}
+            bi = bi + 1
+        }
+
+        if byte_len(raw.ghost_text) > 0 {
+            ctx.set_fill_color(ris_rgba(theme.muted_rgba))
+            ctx.draw_text(
+                raw.ghost_text,
+                CanvasValue.literal(raw.padding_px + ime.caret_rect.x + 2.0),
+                CanvasValue.literal(raw.padding_px - raw.scroll_y + cm_raw.baseline),
+                CanvasFont { family: "sans-serif", size: CanvasValue.literal(raw.font_size_px) },
+            ) catch {}
+        }
+
+        // Caret beam
+        ctx.begin_path()
+        ctx.rect(
+            CanvasValue.literal(raw.padding_px + ime.caret_rect.x),
+            CanvasValue.literal(raw.padding_px - raw.scroll_y + ime.caret_rect.y),
+            CanvasValue.literal(1.5),
+            CanvasValue.literal(ime.caret_rect.h),
+        )
+        ctx.set_fill_color(ris_rgba(theme.accent_rgba))
+        ctx.fill(FillRule.NonZero)
+
+        let _ = raw.canvas.repaint() catch { 0 }
+        ris_store(self.handle, raw)
+
+        return RichInputSnapshot {
+            text: raw.text,
+            ghost_text: raw.ghost_text,
+            chip_count: raw.chips.len(),
+            caret_byte_offset: raw.caret_byte,
+            caret_utf16_offset: caret_u16,
+            clamped_height_px: clamped_h,
+            content_height_px: content_h,
+            internal_scroll_y: raw.scroll_y,
+            ime_geometry: ime,
+        }
+    }
+}

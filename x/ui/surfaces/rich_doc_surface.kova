@@ -1,0 +1,596 @@
+//! Single-canvas `RichDocumentSurface` backed by unified `RenderTape` + dual-tier
+//! `ParagraphLayoutCache` (`RetainedImmutable(2048)` + `TransientStream(4)`), consuming parent
+//! `ViewportWindowY` (zero nested `VirtualList`), sibling `Overlay` `CustomSlotBlock` projection,
+//! `InlineEmbedSpec`, `deps: .{}` TeX fallback & `VirtualAxBadge` (`<=256`) — M2-3 (KOV-1495).
+
+package x.ui.surfaces.rich_doc_surface
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+import std.text.{byte_len}
+import x.pal.sys.{kova_pal_calloc, kova_pal_free}
+import x.ui.canvas.{Canvas, CanvasColor, CanvasContext2D, CanvasFont, CanvasValue, FillRule}
+import x.ui.effects.{io}
+import x.ui.surfaces.doc_selection.{
+    BlockLayoutMetric,
+    compute_cross_block_selection_rects,
+    extract_selected_text,
+    hit_test_document_point,
+}
+import x.ui.surfaces.rich_doc_model.{RichBlockKind, RichDocBlock}
+import x.ui.surfaces.types.{
+    BlockDecorationSlot,
+    InlineEmbedSpec,
+    SurfaceSelectionPoint,
+    SurfaceSelectionRange,
+    SurfaceThemeTokens,
+    ViewportWindowY,
+    VirtualAxBadge,
+}
+import x.ui.text_layout.{
+    ByteRange,
+    InlineBoxSpec,
+    ParagraphCacheTier,
+    ParagraphLayoutCache,
+    RETAINED_PARAGRAPH_CACHE_CAP,
+    Rect,
+    ShapedParagraph,
+    StrutMetrics,
+    TextBackend,
+    TextSpan,
+}
+
+const RDS_ROLE_HEADING: u8 = 2
+const RDS_ROLE_TEXT: u8 = 3
+const RDS_ROLE_LINK: u8 = 5
+const RDS_ROLE_GROUP: u8 = 1
+const RDS_MAX_VIRTUAL_AX: i64 = 256
+
+fn rds_rgba_to_canvas_color(rgba: u32) -> CanvasColor {
+    let r = builtin.lossy_to[f32]((rgba >> 24) & 255) / 255.0
+    let g = builtin.lossy_to[f32]((rgba >> 16) & 255) / 255.0
+    let b = builtin.lossy_to[f32]((rgba >> 8) & 255) / 255.0
+    let a = builtin.lossy_to[f32](rgba & 255) / 255.0
+    return CanvasColor.rgba(r, g, b, a)
+}
+
+struct RichDocSurfaceRaw {
+    cache: ParagraphLayoutCache,
+    canvas: Canvas,
+    width_px: f32,
+    canvas_height_px: i32,
+    padding_x: f32,
+    block_gap_y: f32,
+    total_height_px: f32,
+    last_drawn_blocks: u32,
+    last_culled_blocks: u32,
+    selection: SurfaceSelectionRange,
+}
+
+fn rds_load(handle: usize) -> RichDocSurfaceRaw {
+    assert_msg(handle != 0, "null RichDocumentSurface handle")
+    return unsafe { ptr_load[RichDocSurfaceRaw](builtin.lossy_to[i64](handle), 0) }
+}
+
+fn rds_store(handle: usize, raw: RichDocSurfaceRaw) -> void {
+    unsafe { ptr_store[RichDocSurfaceRaw](builtin.lossy_to[i64](handle), 0, raw) }
+}
+
+pub struct RichDocFrameOutput {
+    pub total_height_px: f32,
+    pub drawn_block_count: u32,
+    pub culled_block_count: u32,
+    pub overlay_slots: Vec[BlockDecorationSlot],
+    pub ax_badges: Vec[VirtualAxBadge],
+    pub selection_rect_count: u32,
+}
+
+impl RichDocFrameOutput {
+    pub fn destroy(self) -> void {
+        let os = self.overlay_slots
+        let ab = self.ax_badges
+        os.destroy()
+        ab.destroy()
+    }
+}
+
+pub struct RichDocumentSurface {
+    handle: usize,
+}
+
+impl RichDocumentSurface {
+    @io
+    pub fn create(width_px: f32, viewport_canvas_height_px: i32, backend: TextBackend) -> RichDocumentSurface {
+        let w = if width_px > 64.0 { width_px } else { 640.0 }
+        let ch = if viewport_canvas_height_px > 32 { viewport_canvas_height_px } else { 480 }
+        let cache = ParagraphLayoutCache.create(RETAINED_PARAGRAPH_CACHE_CAP, backend)
+        let canvas = Canvas.create(builtin.lossy_to[i32](w), ch) catch {
+            assert_msg(false, "failed to create RichDocumentSurface Canvas")
+            return RichDocumentSurface { handle: 0 }
+        }
+        let raw_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[RichDocSurfaceRaw]())) }
+        rds_store(raw_ptr, RichDocSurfaceRaw {
+            cache: cache,
+            canvas: canvas,
+            width_px: w,
+            canvas_height_px: ch,
+            padding_x: 16.0,
+            block_gap_y: 10.0,
+            total_height_px: 0.0,
+            last_drawn_blocks: 0,
+            last_culled_blocks: 0,
+            selection: SurfaceSelectionRange {
+                anchor: SurfaceSelectionPoint { block_index: 0, utf16_offset: 0 },
+                focus: SurfaceSelectionPoint { block_index: 0, utf16_offset: 0 },
+            },
+        })
+        return RichDocumentSurface { handle: raw_ptr }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if self.handle == 0 { return }
+        let raw = rds_load(self.handle)
+        let cv = raw.canvas
+        let ca = raw.cache
+        cv.destroy()
+        ca.destroy()
+        unsafe { kova_pal_free(self.handle) }
+    }
+
+    pub fn cache(self) -> ParagraphLayoutCache { return rds_load(self.handle).cache }
+    pub fn canvas(self) -> Canvas { return rds_load(self.handle).canvas }
+    pub fn total_height_px(self) -> f32 { return rds_load(self.handle).total_height_px }
+    pub fn last_drawn_blocks(self) -> u32 { return rds_load(self.handle).last_drawn_blocks }
+    pub fn last_culled_blocks(self) -> u32 { return rds_load(self.handle).last_culled_blocks }
+
+    @io
+    pub fn set_selection(self, sel: SurfaceSelectionRange) -> void {
+        let mut raw = rds_load(self.handle)
+        raw.selection = sel
+        rds_store(self.handle, raw)
+    }
+
+    pub fn selection(self) -> SurfaceSelectionRange {
+        return rds_load(self.handle).selection
+    }
+
+    @io
+    fn shape_block(
+        cache: ParagraphLayoutCache,
+        blk: RichDocBlock,
+        max_w: f32,
+        slot_hint: u8,
+        theme: SurfaceThemeTokens,
+    ) -> Option[ShapedParagraph] {
+        match blk.kind {
+            .ThematicBreak => { return None },
+            .CustomSlotBlock(_skey, _tag, _sh) => { return None },
+            _ => {},
+        }
+        let mut sp_arr: [16]TextSpan = [
+            TextSpan { byte_range: ByteRange { start: 0, end: 0 } }, TextSpan { byte_range: ByteRange { start: 0, end: 0 } },
+            TextSpan { byte_range: ByteRange { start: 0, end: 0 } }, TextSpan { byte_range: ByteRange { start: 0, end: 0 } },
+            TextSpan { byte_range: ByteRange { start: 0, end: 0 } }, TextSpan { byte_range: ByteRange { start: 0, end: 0 } },
+            TextSpan { byte_range: ByteRange { start: 0, end: 0 } }, TextSpan { byte_range: ByteRange { start: 0, end: 0 } },
+            TextSpan { byte_range: ByteRange { start: 0, end: 0 } }, TextSpan { byte_range: ByteRange { start: 0, end: 0 } },
+            TextSpan { byte_range: ByteRange { start: 0, end: 0 } }, TextSpan { byte_range: ByteRange { start: 0, end: 0 } },
+            TextSpan { byte_range: ByteRange { start: 0, end: 0 } }, TextSpan { byte_range: ByteRange { start: 0, end: 0 } },
+            TextSpan { byte_range: ByteRange { start: 0, end: 0 } }, TextSpan { byte_range: ByteRange { start: 0, end: 0 } },
+        ]
+        let tlen_u32 = builtin.lossy_to[u32](byte_len(blk.text))
+        let mut sp_n = if blk.spans.len() < 16 { blk.spans.len() } else { 16 }
+        if sp_n == 0 && tlen_u32 > 0 {
+            sp_arr[0] = TextSpan {
+                byte_range: ByteRange { start: 0, end: tlen_u32 },
+                font_size: theme.body_font_px,
+            }
+            sp_n = 1
+        } else {
+            let mut si: i64 = 0
+            while si < sp_n {
+                sp_arr[si] = blk.spans.index_get(si)
+                si = si + 1
+            }
+        }
+
+        let mut bx_arr: [16]InlineBoxSpec = [
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
+        ]
+        let bx_n = if blk.embeds.len() < 16 { blk.embeds.len() } else { 16 }
+        let mut bi: i64 = 0
+        while bi < bx_n {
+            let em: InlineEmbedSpec = blk.embeds.index_get(bi)
+            bx_arr[bi] = InlineBoxSpec {
+                byte_offset: em.byte_offset,
+                width: em.width,
+                ascent: em.ascent,
+                descent: em.descent,
+            }
+            bi = bi + 1
+        }
+
+        let tier = if blk.immutable {
+            ParagraphCacheTier.RetainedImmutable { precomputed_hash: blk.content_hash }
+        } else {
+            ParagraphCacheTier.TransientStream { revision: blk.revision, slot_hint: slot_hint }
+        }
+        let strut = StrutMetrics {
+            min_ascent: theme.body_font_px * 0.85,
+            min_descent: theme.body_font_px * 0.25,
+            enabled: true,
+        }
+        let para = cache.shape_tiered(tier, blk.text, sp_arr[0..sp_n], bx_arr[0..bx_n], max_w, strut) catch {
+            return None
+        }
+        return Some(para)
+    }
+
+    /// Measures all blocks using dual-tier `ParagraphLayoutCache` and records `RenderTape` ONLY
+    /// for blocks intersecting `window: ViewportWindowY` (zero nested `VirtualList`!).
+    @io
+    pub fn render_window(
+        self,
+        blocks: Vec[RichDocBlock],
+        window: ViewportWindowY,
+        theme: SurfaceThemeTokens,
+    ) -> RichDocFrameOutput {
+        let mut raw = rds_load(self.handle)
+        let n = blocks.len()
+        let metrics = Vec[BlockLayoutMetric].with_capacity(n)
+        defer metrics.destroy()
+        let paras = Vec[Option[ShapedParagraph]].with_capacity(n)
+        defer paras.destroy()
+        let overlay_slots = Vec[BlockDecorationSlot].new()
+        let ax_badges = Vec[VirtualAxBadge].new()
+
+        let mut cur_y: f32 = 8.0
+        let mut i: i64 = 0
+        while i < n {
+            let blk = blocks.index_get(i)
+            let mut indent_x: f32 = raw.padding_x
+            let mut pad_y: f32 = 0.0
+            let one_u8: u8 = 1
+            match blk.kind {
+                .BlockQuote(d) => {
+                    let eff_d: u8 = if d == 0 { one_u8 } else { d }
+                    let depth_f = builtin.lossy_to[f32](eff_d)
+                    indent_x = raw.padding_x + depth_f * 14.0
+                },
+                .ListItem(_ord, _num, d, _chk) => {
+                    let depth_f = builtin.lossy_to[f32](d)
+                    indent_x = raw.padding_x + 18.0 + depth_f * 14.0
+                },
+                .CodeFence(_lang, _closed) => {
+                    indent_x = raw.padding_x + 10.0
+                    pad_y = 8.0
+                },
+                .MathBlockFallback(_) => {
+                    indent_x = raw.padding_x + 12.0
+                    pad_y = 8.0
+                },
+                _ => {},
+            }
+            let avail_w = if raw.width_px - indent_x - raw.padding_x > 32.0 {
+                raw.width_px - indent_x - raw.padding_x
+            } else {
+                32.0
+            }
+
+            let opt_p = RichDocumentSurface.shape_block(raw.cache, blk, avail_w, builtin.lossy_to[u8](i & 3), theme)
+            paras.push(opt_p)
+
+            let mut bh: f32 = 16.0
+            let mut u16_len: u32 = 0
+            let mut p_handle: usize = 0
+            match blk.kind {
+                .ThematicBreak => { bh = 12.0 },
+                .CustomSlotBlock(skey, _tag, sh) => {
+                    bh = sh
+                    let cell_h: u32 = 20
+                    let one_u32: u32 = 1
+                    let span_r: u32 = builtin.lossy_to[u32]((sh + 19.0) / 20.0)
+                    overlay_slots.push(BlockDecorationSlot {
+                        slot_key: skey,
+                        anchor_row: builtin.lossy_to[u32](cur_y / 20.0),
+                        span_rows: if span_r == 0 { one_u32 } else { span_r },
+                        cell_h_px: cell_h,
+                        y_px: cur_y,
+                        height_px: bh,
+                    })
+                },
+                _ => {
+                    if let Some(p) = opt_p {
+                        let b = p.bounds()
+                        bh = b.h + pad_y * 2.0
+                        if bh < 18.0 { bh = 18.0 }
+                        u16_len = p.utf16_length()
+                        p_handle = p.native_handle()
+                    }
+                },
+            }
+            metrics.push(BlockLayoutMetric {
+                block_index: builtin.lossy_to[u32](i),
+                top_y: cur_y,
+                height_px: bh,
+                content_x: indent_x,
+                content_y: cur_y + pad_y,
+                utf16_len: u16_len,
+                para_handle: p_handle,
+            })
+            cur_y = cur_y + bh + raw.block_gap_y
+            i = i + 1
+        }
+
+        let total_h = cur_y
+        raw.total_height_px = total_h
+
+        // Record single-canvas RenderTape strictly for blocks intersecting `window: ViewportWindowY`
+        let ctx: CanvasContext2D = raw.canvas.context()
+        ctx.reset()
+        ctx.begin_path()
+        ctx.rect(
+            CanvasValue.literal(0.0),
+            CanvasValue.literal(0.0),
+            CanvasValue.literal(raw.width_px),
+            CanvasValue.literal(builtin.lossy_to[f32](raw.canvas_height_px)),
+        )
+        ctx.set_fill_color(rds_rgba_to_canvas_color(theme.bg_rgba))
+        ctx.fill(FillRule.NonZero)
+
+        let sel_rects = compute_cross_block_selection_rects(metrics, paras, raw.selection)
+        defer sel_rects.destroy()
+        let sel_cnt = sel_rects.len()
+        let mut sri: i64 = 0
+        while sri < sel_cnt {
+            let sr = sel_rects.index_get(sri)
+            if window.intersects(sr.y, sr.h) {
+                let vy = sr.y - window.top_y
+                ctx.begin_path()
+                ctx.rect(
+                    CanvasValue.literal(sr.x),
+                    CanvasValue.literal(vy),
+                    CanvasValue.literal(sr.w),
+                    CanvasValue.literal(sr.h),
+                )
+                ctx.set_fill_color(rds_rgba_to_canvas_color(theme.selection_rgba))
+                ctx.fill(FillRule.NonZero)
+            }
+            sri = sri + 1
+        }
+
+        let mut drawn: u32 = 0
+        let mut culled: u32 = 0
+        let mut next_vid: u32 = 1
+        i = 0
+        while i < n {
+            let bm = metrics.index_get(i)
+            if !window.intersects(bm.top_y, bm.height_px) {
+                culled = culled + 1
+                i = i + 1
+                continue
+            }
+            drawn = drawn + 1
+            let blk = blocks.index_get(i)
+            let vy_top = bm.top_y - window.top_y
+            let vy_content = bm.content_y - window.top_y
+
+            match blk.kind {
+                .CodeFence(_lang, _closed) => {
+                    ctx.begin_path()
+                    ctx.rounded_rect(
+                        CanvasValue.literal(raw.padding_x),
+                        CanvasValue.literal(vy_top),
+                        CanvasValue.literal(raw.width_px - raw.padding_x * 2.0),
+                        CanvasValue.literal(bm.height_px),
+                        CanvasValue.literal(6.0),
+                    )
+                    ctx.set_fill_color(rds_rgba_to_canvas_color(theme.code_bg_rgba))
+                    ctx.fill(FillRule.NonZero)
+                },
+                .MathBlockFallback(_) => {
+                    ctx.begin_path()
+                    ctx.rounded_rect(
+                        CanvasValue.literal(raw.padding_x),
+                        CanvasValue.literal(vy_top),
+                        CanvasValue.literal(raw.width_px - raw.padding_x * 2.0),
+                        CanvasValue.literal(bm.height_px),
+                        CanvasValue.literal(6.0),
+                    )
+                    ctx.set_fill_color(rds_rgba_to_canvas_color(0x1e1b4b99))
+                    ctx.fill(FillRule.NonZero)
+                },
+                .BlockQuote(_) => {
+                    ctx.begin_path()
+                    ctx.rect(
+                        CanvasValue.literal(raw.padding_x),
+                        CanvasValue.literal(vy_top),
+                        CanvasValue.literal(3.0),
+                        CanvasValue.literal(bm.height_px),
+                    )
+                    ctx.set_fill_color(rds_rgba_to_canvas_color(theme.accent_rgba))
+                    ctx.fill(FillRule.NonZero)
+                },
+                .ThematicBreak => {
+                    ctx.begin_path()
+                    ctx.rect(
+                        CanvasValue.literal(raw.padding_x),
+                        CanvasValue.literal(vy_top + 5.0),
+                        CanvasValue.literal(raw.width_px - raw.padding_x * 2.0),
+                        CanvasValue.literal(1.0),
+                    )
+                    ctx.set_fill_color(rds_rgba_to_canvas_color(theme.muted_rgba))
+                    ctx.fill(FillRule.NonZero)
+                },
+                _ => {},
+            }
+
+            if let Some(opt_p) = paras.get(i) {
+                if let Some(para) = opt_p {
+                    let fg_c = rds_rgba_to_canvas_color(theme.fg_rgba)
+                    let colors16: [16]CanvasColor = [
+                        fg_c, fg_c, fg_c, fg_c, fg_c, fg_c, fg_c, fg_c,
+                        fg_c, fg_c, fg_c, fg_c, fg_c, fg_c, fg_c, fg_c,
+                    ]
+                    let sp_cnt = builtin.to[i64](para.span_count())
+                    let c_lim = if sp_cnt < 16 { sp_cnt } else { 16 }
+                    if c_lim > 0 {
+                        ctx.draw_paragraph_colors(
+                            para,
+                            CanvasValue.literal(bm.content_x),
+                            CanvasValue.literal(vy_content),
+                            colors16[0..c_lim],
+                        ) catch {}
+                    }
+
+                    // Render inline embeds (`CitationPill`, `MathInlineFallback`, `InlineBadge`) at exact `inline_box_rect`
+                    let em_cnt = if blk.embeds.len() < 16 { blk.embeds.len() } else { 16 }
+                    let mut ei: i64 = 0
+                    while ei < em_cnt {
+                        let em = blk.embeds.index_get(ei)
+                        let br = para.inline_box_rect(builtin.lossy_to[usize](ei))
+                        let bx = bm.content_x + br.x
+                        let by = vy_content + br.y
+                        ctx.begin_path()
+                        ctx.rounded_rect(
+                            CanvasValue.literal(bx),
+                            CanvasValue.literal(by),
+                            CanvasValue.literal(br.w),
+                            CanvasValue.literal(br.h),
+                            CanvasValue.literal(4.0),
+                        )
+                        ctx.set_fill_color(rds_rgba_to_canvas_color(em.bg_rgba))
+                        ctx.fill(FillRule.NonZero)
+                        ctx.set_fill_color(rds_rgba_to_canvas_color(em.fg_rgba))
+                        ctx.draw_text(
+                            em.label,
+                            CanvasValue.literal(bx + 4.0),
+                            CanvasValue.literal(by + em.ascent),
+                            CanvasFont { family: "sans-serif", size: CanvasValue.literal(11.5) },
+                        ) catch {}
+                        if ax_badges.len() < RDS_MAX_VIRTUAL_AX {
+                            ax_badges.push(VirtualAxBadge {
+                                virtual_id: next_vid,
+                                role_code: RDS_ROLE_LINK,
+                                heading_level: 0,
+                                clickable: true,
+                                stable_key: "embed-" + fmt_u64(blk.block_id) + "-" + fmt_u64(builtin.to[u64](em.embed_id)),
+                                label: em.label,
+                                value: em.target_ref,
+                                local_bounds: Rect { x: bx, y: bm.content_y + br.y, w: br.w, h: br.h },
+                            })
+                            next_vid = next_vid + 1
+                        }
+                        ei = ei + 1
+                    }
+                }
+            }
+
+            if ax_badges.len() < RDS_MAX_VIRTUAL_AX {
+                let zero_u8: u8 = 0
+                let role_pair = match blk.kind {
+                    .Heading(lvl) => (RDS_ROLE_HEADING, lvl),
+                    .CodeFence(_lang, _closed) => (RDS_ROLE_GROUP, zero_u8),
+                    .CustomSlotBlock(_skey, _tag, _sh) => (RDS_ROLE_GROUP, zero_u8),
+                    _ => (RDS_ROLE_TEXT, zero_u8),
+                }
+                let (rcode, hlevel) = role_pair
+                ax_badges.push(VirtualAxBadge {
+                    virtual_id: next_vid,
+                    role_code: rcode,
+                    heading_level: hlevel,
+                    clickable: false,
+                    stable_key: "blk-" + fmt_u64(blk.block_id),
+                    label: blk.text,
+                    value: "",
+                    local_bounds: Rect { x: bm.content_x, y: bm.top_y, w: raw.width_px - bm.content_x - raw.padding_x, h: bm.height_px },
+                })
+                next_vid = next_vid + 1
+            }
+
+            i = i + 1
+        }
+
+        let _ = raw.canvas.repaint() catch { 0 }
+        raw.last_drawn_blocks = drawn
+        raw.last_culled_blocks = culled
+        rds_store(self.handle, raw)
+
+        return RichDocFrameOutput {
+            total_height_px: total_h,
+            drawn_block_count: drawn,
+            culled_block_count: culled,
+            overlay_slots: overlay_slots,
+            ax_badges: ax_badges,
+            selection_rect_count: builtin.lossy_to[u32](sel_cnt),
+        }
+    }
+
+    /// Hit-tests `(doc_x, doc_y)` against `blocks` to return a `SurfaceSelectionPoint`.
+    @io
+    pub fn hit_test(self, blocks: Vec[RichDocBlock], doc_x: f32, doc_y: f32, theme: SurfaceThemeTokens) -> SurfaceSelectionPoint {
+        let raw = rds_load(self.handle)
+        let n = blocks.len()
+        let metrics = Vec[BlockLayoutMetric].with_capacity(n)
+        defer metrics.destroy()
+        let paras = Vec[Option[ShapedParagraph]].with_capacity(n)
+        defer paras.destroy()
+        let mut cur_y: f32 = 8.0
+        let mut i: i64 = 0
+        while i < n {
+            let blk = blocks.index_get(i)
+            let avail_w = if raw.width_px - raw.padding_x * 2.0 > 32.0 { raw.width_px - raw.padding_x * 2.0 } else { 32.0 }
+            let opt_p = RichDocumentSurface.shape_block(raw.cache, blk, avail_w, builtin.lossy_to[u8](i & 3), theme)
+            paras.push(opt_p)
+            let mut bh: f32 = 18.0
+            let mut u16_len: u32 = 0
+            let mut ph: usize = 0
+            if let Some(p) = opt_p {
+                bh = p.bounds().h
+                if bh < 18.0 { bh = 18.0 }
+                u16_len = p.utf16_length()
+                ph = p.native_handle()
+            }
+            metrics.push(BlockLayoutMetric {
+                block_index: builtin.lossy_to[u32](i),
+                top_y: cur_y,
+                height_px: bh,
+                content_x: raw.padding_x,
+                content_y: cur_y,
+                utf16_len: u16_len,
+                para_handle: ph,
+            })
+            cur_y = cur_y + bh + raw.block_gap_y
+            i = i + 1
+        }
+        return hit_test_document_point(metrics, paras, doc_x, doc_y)
+    }
+
+    /// Extracts selected UTF-8 plain text across `blocks` for clipboard copy (`Cmd/Ctrl+C`).
+    pub fn copy_selected_text(self, blocks: Vec[RichDocBlock]) -> String {
+        let raw = rds_load(self.handle)
+        let texts = Vec[String].with_capacity(blocks.len())
+        defer texts.destroy()
+        let mut i: i64 = 0
+        while i < blocks.len() {
+            texts.push(blocks.index_get(i).text)
+            i = i + 1
+        }
+        return extract_selected_text(texts, raw.selection)
+    }
+}

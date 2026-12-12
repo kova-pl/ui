@@ -1,0 +1,642 @@
+//! Variable-height prefix-sum virtualized viewport (`VariableVirtualList`) with `f32`
+//! bidirectional scroll anchoring, parent `ViewportWindowY` projection for oversized child
+//! surfaces, and fixed-slot `OP_SET_COMPOSITE` recycling (`0 DIRTY_TREE`) — M2-1 (KOV-1494).
+
+package x.ui.surfaces.variable_list
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.pal.sys.{kova_pal_calloc, kova_pal_free}
+import x.ui.effects.{io}
+import x.ui.surfaces.sum_tree.{SumTree}
+import x.ui.surfaces.types.{ScrollAnchorMode, ViewportWindowY, VirtualSlotRange}
+
+const VL_MOUNT_MAGIC: u32 = 0x31424d4b
+const VL_MOUNT_VERSION: u16 = 1
+const VL_OP_CREATE_NODE: u8 = 0
+const VL_OP_SET_COMPOSITE: u8 = 3
+const VL_OP_SET_BOUNDS: u8 = 5
+const VL_PRIM_VIEW: u8 = 0
+const VL_PRIM_SCROLL: u8 = 3
+const VL_ROLE_LIST: u8 = 7
+const VL_ROLE_LIST_ITEM: u8 = 8
+
+@repr(c)
+pub struct RecycledSlotBinding {
+    pub slot_index: u32,
+    pub node_id: u32,
+    pub item_index: i64,
+    pub item_key: u64,
+    pub top_y: f32,
+    pub visual_y: f32,
+    pub height: f32,
+    pub visible: bool,
+    pub rebound: bool,
+}
+
+struct VariableListRaw {
+    tree: SumTree,
+    keys_ptr: usize,
+    keys_cap: i64,
+    viewport_width: f32,
+    viewport_height: f32,
+    overscan_px: f32,
+    scroll_y: f32,
+    anchor_kind: u8,
+    detach_threshold_px: f32,
+    pinned_key: u64,
+    pinned_intra_y: f32,
+    root_node_id: u32,
+    slot_base_node_id: u32,
+    slot_cap: u32,
+    slot_assigned_ptr: usize,
+    rebind_count: u64,
+}
+
+fn vl_max_f32(a: f32, b: f32) -> f32 { return if a > b { a } else { b } }
+fn vl_min_f32(a: f32, b: f32) -> f32 { return if a < b { a } else { b } }
+
+fn vl_load(handle: usize) -> VariableListRaw {
+    assert_msg(handle != 0, "null VariableVirtualList handle")
+    return unsafe { ptr_load[VariableListRaw](builtin.lossy_to[i64](handle), 0) }
+}
+
+fn vl_store(handle: usize, raw: VariableListRaw) -> void {
+    unsafe { ptr_store[VariableListRaw](builtin.lossy_to[i64](handle), 0, raw) }
+}
+
+fn vl_key_get(ptr: usize, idx: i64) -> u64 {
+    let off = builtin.lossy_to[usize](idx) * 8
+    return unsafe { ptr_load[u64](builtin.lossy_to[i64](ptr.wrapping_add(off)), 0) }
+}
+
+fn vl_key_set(ptr: usize, idx: i64, key: u64) -> void {
+    let off = builtin.lossy_to[usize](idx) * 8
+    unsafe { ptr_store[u64](builtin.lossy_to[i64](ptr.wrapping_add(off)), 0, key) }
+}
+
+fn vl_slot_item_get(ptr: usize, slot_idx: u32) -> i64 {
+    let off = builtin.lossy_to[usize](slot_idx) * 8
+    return unsafe { ptr_load[i64](builtin.lossy_to[i64](ptr.wrapping_add(off)), 0) }
+}
+
+fn vl_slot_item_set(ptr: usize, slot_idx: u32, item_idx: i64) -> void {
+    let off = builtin.lossy_to[usize](slot_idx) * 8
+    unsafe { ptr_store[i64](builtin.lossy_to[i64](ptr.wrapping_add(off)), 0, item_idx) }
+}
+
+fn vl_max_scroll(total_h: f32, vp_h: f32) -> f32 {
+    let z: f32 = 0.0
+    return vl_max_f32(z, total_h - vp_h)
+}
+
+fn vl_clamp_scroll(total_h: f32, vp_h: f32, y: f32) -> f32 {
+    let z: f32 = 0.0
+    if y != y || y <= z { return z }
+    return vl_min_f32(y, vl_max_scroll(total_h, vp_h))
+}
+
+fn vl_find_key_index(keys_ptr: usize, n: i64, target_key: u64) -> i64 {
+    let mut i: i64 = 0
+    while i < n {
+        if vl_key_get(keys_ptr, i) == target_key { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+@io
+fn vl_ensure_keys_cap(mut raw: VariableListRaw, needed: i64) -> VariableListRaw {
+    if needed <= raw.keys_cap { return raw }
+    let mut next_cap = if raw.keys_cap < 16 { 16 } else { raw.keys_cap * 2 }
+    while next_cap < needed { next_cap = next_cap * 2 }
+    let np = unsafe { kova_pal_calloc(builtin.lossy_to[usize](next_cap), 8) }
+    let n = raw.tree.len()
+    let lim = if n < raw.keys_cap { n } else { raw.keys_cap }
+    let mut i: i64 = 0
+    while i < lim {
+        vl_key_set(np, i, vl_key_get(raw.keys_ptr, i))
+        i = i + 1
+    }
+    if raw.keys_ptr != 0 { unsafe { kova_pal_free(raw.keys_ptr) } }
+    raw.keys_ptr = np
+    raw.keys_cap = next_cap
+    return raw
+}
+
+fn vl_capture_top_pin(mut raw: VariableListRaw) -> VariableListRaw {
+    if raw.tree.len() <= 0 {
+        raw.anchor_kind = 2
+        return raw
+    }
+    let (idx, item_top) = raw.tree.find_index_at_y(raw.scroll_y)
+    raw.anchor_kind = 1
+    raw.pinned_key = vl_key_get(raw.keys_ptr, idx)
+    raw.pinned_intra_y = raw.scroll_y - item_top
+    return raw
+}
+
+fn vl_reconcile_anchor_scroll(mut raw: VariableListRaw) -> VariableListRaw {
+    if raw.anchor_kind == 0 {
+        raw.scroll_y = vl_max_scroll(raw.tree.total_height(), raw.viewport_height)
+        return raw
+    }
+    if raw.anchor_kind == 1 {
+        let idx = vl_find_key_index(raw.keys_ptr, raw.tree.len(), raw.pinned_key)
+        if idx >= 0 {
+            let item_top = raw.tree.prefix_y(idx)
+            raw.scroll_y = vl_clamp_scroll(raw.tree.total_height(), raw.viewport_height, item_top + raw.pinned_intra_y)
+            return raw
+        }
+    }
+    raw.scroll_y = vl_clamp_scroll(raw.tree.total_height(), raw.viewport_height, raw.scroll_y)
+    return raw
+}
+
+// MountBatch binary helpers (exact 16B header + 44B KovaMountOp wire layout)
+fn vl_push_u8(b: Bytes, v: u8) -> void { b.push_byte(v) catch { return } }
+fn vl_push_u16(b: Bytes, v: u16) -> void {
+    vl_push_u8(b, builtin.lossy_to[u8](v & 255))
+    vl_push_u8(b, builtin.lossy_to[u8]((v >> 8) & 255))
+}
+fn vl_push_u32(b: Bytes, v: u32) -> void {
+    vl_push_u8(b, builtin.lossy_to[u8](v & 255))
+    vl_push_u8(b, builtin.lossy_to[u8]((v >> 8) & 255))
+    vl_push_u8(b, builtin.lossy_to[u8]((v >> 16) & 255))
+    vl_push_u8(b, builtin.lossy_to[u8]((v >> 24) & 255))
+}
+fn vl_push_f32(b: Bytes, v: f32) -> void {
+    vl_push_u32(b, builtin.bitcast[u32](v))
+}
+fn vl_push_zeros(b: Bytes, count: i64) -> void {
+    let mut i: i64 = 0
+    while i < count {
+        vl_push_u8(b, 0)
+        i = i + 1
+    }
+}
+
+fn vl_emit_header(b: Bytes, op_count: u32) -> void {
+    let byte_size: u32 = 16 + op_count * 44
+    vl_push_u32(b, VL_MOUNT_MAGIC)
+    vl_push_u16(b, VL_MOUNT_VERSION)
+    vl_push_u16(b, 0)
+    vl_push_u32(b, byte_size)
+    vl_push_u32(b, op_count)
+}
+
+fn vl_emit_create_op(b: Bytes, node_id: u32, parent_id: u32, slot_id: u32, prim: u8, role: u8) -> void {
+    vl_push_u8(b, VL_OP_CREATE_NODE)
+    vl_push_u8(b, 0)
+    vl_push_u16(b, 0)
+    vl_push_u32(b, node_id)
+    vl_push_u32(b, parent_id)
+    vl_push_u32(b, 0)
+    vl_push_u32(b, slot_id)
+    vl_push_u8(b, prim)
+    vl_push_u8(b, role)
+    vl_push_u8(b, 3)
+    vl_push_u8(b, 0)
+    vl_push_zeros(b, 20)
+}
+
+fn vl_emit_bounds_op(b: Bytes, node_id: u32, x: f32, y: f32, w: f32, h: f32) -> void {
+    vl_push_u8(b, VL_OP_SET_BOUNDS)
+    vl_push_u8(b, 0)
+    vl_push_u16(b, 0)
+    vl_push_u32(b, node_id)
+    vl_push_f32(b, x)
+    vl_push_f32(b, y)
+    vl_push_f32(b, w)
+    vl_push_f32(b, h)
+    vl_push_f32(b, 0.0)
+    vl_push_u32(b, 0)
+    vl_push_zeros(b, 12)
+}
+
+fn vl_emit_composite_op(b: Bytes, node_id: u32, tx: f32, ty: f32, opacity: f32) -> void {
+    vl_push_u8(b, VL_OP_SET_COMPOSITE)
+    vl_push_u8(b, 0)
+    vl_push_u16(b, 0)
+    vl_push_u32(b, node_id)
+    vl_push_f32(b, 1.0)
+    vl_push_f32(b, 0.0)
+    vl_push_f32(b, 0.0)
+    vl_push_f32(b, 1.0)
+    vl_push_f32(b, tx)
+    vl_push_f32(b, ty)
+    vl_push_f32(b, opacity)
+    vl_push_f32(b, 0.0)
+    vl_push_f32(b, 0.0)
+}
+
+pub struct VariableVirtualList {
+    handle: usize,
+}
+
+impl VariableVirtualList {
+    @io
+    pub fn create(
+        initial_len: i64,
+        default_height: f32,
+        viewport_width: f32,
+        viewport_height: f32,
+        overscan_px: f32,
+        slot_cap: u32,
+        anchor: ScrollAnchorMode,
+    ) -> VariableVirtualList {
+        let n = if initial_len < 0 { 0 } else { initial_len }
+        let tree = SumTree.create(n, default_height)
+        let kcap = if n < 16 { 16 } else { n }
+        let keys_ptr = unsafe { kova_pal_calloc(builtin.lossy_to[usize](kcap), 8) }
+        let mut i: i64 = 0
+        while i < n {
+            vl_key_set(keys_ptr, i, builtin.lossy_to[u64](i + 1))
+            i = i + 1
+        }
+        let one_u32: u32 = 1
+        let scap = if slot_cap == 0 { builtin.lossy_to[u32](32) } else if slot_cap < one_u32 { one_u32 } else { slot_cap }
+        let assigned_ptr = unsafe { kova_pal_calloc(builtin.lossy_to[usize](scap), 8) }
+        let mut s: u32 = 0
+        while s < scap {
+            vl_slot_item_set(assigned_ptr, s, -1)
+            s = s + one_u32
+        }
+        let mut ak: u8 = 2
+        let mut detach_th: f32 = 8.0
+        let mut pkey: u64 = 0
+        let mut pintra: f32 = 0.0
+        let mut sy: f32 = 0.0
+        match anchor {
+            .FollowBottom(th) => {
+                ak = 0
+                detach_th = if th > 0.0 { th } else { 8.0 }
+            },
+            .PinItemOffset(k, iy) => {
+                ak = 1
+                pkey = k
+                pintra = iy
+            },
+            .FreeScroll(y) => {
+                ak = 2
+                sy = y
+            },
+        }
+        let raw_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[VariableListRaw]())) }
+        let mut raw = VariableListRaw {
+            tree: tree,
+            keys_ptr: keys_ptr,
+            keys_cap: kcap,
+            viewport_width: if viewport_width > 1.0 { viewport_width } else { 640.0 },
+            viewport_height: if viewport_height > 1.0 { viewport_height } else { 480.0 },
+            overscan_px: if overscan_px >= 0.0 { overscan_px } else { 128.0 },
+            scroll_y: sy,
+            anchor_kind: ak,
+            detach_threshold_px: detach_th,
+            pinned_key: pkey,
+            pinned_intra_y: pintra,
+            root_node_id: 1,
+            slot_base_node_id: 2,
+            slot_cap: scap,
+            slot_assigned_ptr: assigned_ptr,
+            rebind_count: 0,
+        }
+        raw = vl_reconcile_anchor_scroll(raw)
+        vl_store(raw_ptr, raw)
+        return VariableVirtualList { handle: raw_ptr }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if self.handle == 0 { return }
+        let raw = vl_load(self.handle)
+        let kp = raw.keys_ptr
+        let sp = raw.slot_assigned_ptr
+        raw.tree.destroy()
+        if kp != 0 { unsafe { kova_pal_free(kp) } }
+        if sp != 0 { unsafe { kova_pal_free(sp) } }
+        unsafe { kova_pal_free(self.handle) }
+    }
+
+    pub fn len(self) -> i64 { return vl_load(self.handle).tree.len() }
+    pub fn total_height(self) -> f32 { return vl_load(self.handle).tree.total_height() }
+    pub fn scroll_y(self) -> f32 { return vl_load(self.handle).scroll_y }
+    pub fn rebind_count(self) -> u64 { return vl_load(self.handle).rebind_count }
+    pub fn slot_cap(self) -> u32 { return vl_load(self.handle).slot_cap }
+    pub fn item_top_y(self, index: i64) -> f32 { return vl_load(self.handle).tree.prefix_y(index) }
+    pub fn item_height(self, index: i64) -> f32 { return vl_load(self.handle).tree.height_at(index) }
+
+    pub fn is_following_bottom(self) -> bool {
+        return vl_load(self.handle).anchor_kind == 0
+    }
+
+    pub fn anchor_mode(self) -> ScrollAnchorMode {
+        let raw = vl_load(self.handle)
+        if raw.anchor_kind == 0 {
+            return ScrollAnchorMode.FollowBottom { detach_threshold_px: raw.detach_threshold_px }
+        }
+        if raw.anchor_kind == 1 {
+            return ScrollAnchorMode.PinItemOffset {
+                item_key: raw.pinned_key,
+                intra_offset_y: raw.pinned_intra_y,
+            }
+        }
+        return ScrollAnchorMode.FreeScroll { scroll_y: raw.scroll_y }
+    }
+
+    @io
+    pub fn set_item_key(self, index: i64, key: u64) -> void {
+        let raw = vl_load(self.handle)
+        if index >= 0 && index < raw.tree.len() {
+            vl_key_set(raw.keys_ptr, index, key)
+        }
+    }
+
+    @io
+    pub fn set_anchor_mode(self, mode: ScrollAnchorMode) -> void {
+        let mut raw = vl_load(self.handle)
+        match mode {
+            .FollowBottom(th) => {
+                raw.anchor_kind = 0
+                raw.detach_threshold_px = if th > 0.0 { th } else { 8.0 }
+            },
+            .PinItemOffset(k, iy) => {
+                raw.anchor_kind = 1
+                raw.pinned_key = k
+                raw.pinned_intra_y = iy
+            },
+            .FreeScroll(y) => {
+                raw.anchor_kind = 2
+                raw.scroll_y = y
+            },
+        }
+        raw = vl_reconcile_anchor_scroll(raw)
+        vl_store(self.handle, raw)
+    }
+
+    /// Updates a single item's measured `f32` height while preserving visual anchor stability.
+    @io
+    pub fn update_item_height(self, index: i64, new_height: f32) -> f32 {
+        let mut raw = vl_load(self.handle)
+        let delta = raw.tree.set_height(index, new_height)
+        raw = vl_reconcile_anchor_scroll(raw)
+        vl_store(self.handle, raw)
+        return delta
+    }
+
+    /// Appends a new item `(key, height)` and sticks to bottom when `FollowBottom` is active.
+    @io
+    pub fn append_item(self, item_key: u64, height: f32) -> i64 {
+        let mut raw = vl_load(self.handle)
+        let next_n = raw.tree.len() + 1
+        raw = vl_ensure_keys_cap(raw, next_n)
+        let idx = raw.tree.push_height(height)
+        vl_key_set(raw.keys_ptr, idx, item_key)
+        raw = vl_reconcile_anchor_scroll(raw)
+        vl_store(self.handle, raw)
+        return idx
+    }
+
+    /// Prepends history items at index 0 while maintaining `PinItemOffset` / visual stability.
+    @io
+    pub fn prepend_items(self, keys: []u64, heights: []f32) -> f32 {
+        let k = heights.len
+        if k <= 0 || keys.len != k { return 0.0 }
+        let mut raw = vl_load(self.handle)
+        if raw.anchor_kind == 2 && raw.tree.len() > 0 {
+            raw = vl_capture_top_pin(raw)
+        }
+        let old_n = raw.tree.len()
+        raw = vl_ensure_keys_cap(raw, old_n + k)
+        let mut i = old_n - 1
+        while i >= 0 {
+            vl_key_set(raw.keys_ptr, i + k, vl_key_get(raw.keys_ptr, i))
+            i = i - 1
+        }
+        let mut j: i64 = 0
+        while j < k {
+            vl_key_set(raw.keys_ptr, j, keys[j])
+            j = j + 1
+        }
+        let added_h = raw.tree.prepend_heights(heights)
+        if raw.anchor_kind == 2 {
+            raw.scroll_y = vl_clamp_scroll(raw.tree.total_height(), raw.viewport_height, raw.scroll_y + added_h)
+        } else {
+            raw = vl_reconcile_anchor_scroll(raw)
+        }
+        vl_store(self.handle, raw)
+        return added_h
+    }
+
+    /// Applies user wheel delta (`delta_y < 0.0` scrolls up, `delta_y > 0.0` scrolls down).
+    /// Upward wheel with `-delta_y >= detach_threshold_px` detaches `FollowBottom` into `PinItemOffset`.
+    @io
+    pub fn scroll_by_wheel(self, delta_y: f32) -> f32 {
+        let mut raw = vl_load(self.handle)
+        let z: f32 = 0.0
+        let max_sy = vl_max_scroll(raw.tree.total_height(), raw.viewport_height)
+        let next_sy = vl_clamp_scroll(raw.tree.total_height(), raw.viewport_height, raw.scroll_y + delta_y)
+        if raw.anchor_kind == 0 {
+            if delta_y < z && (z - delta_y) >= raw.detach_threshold_px && next_sy < max_sy {
+                raw.scroll_y = next_sy
+                raw = vl_capture_top_pin(raw)
+            } else {
+                raw.scroll_y = next_sy
+            }
+        } else {
+            raw.scroll_y = next_sy
+            if max_sy - next_sy <= raw.detach_threshold_px {
+                raw.anchor_kind = 0
+                raw.scroll_y = max_sy
+            } else {
+                raw = vl_capture_top_pin(raw)
+            }
+        }
+        let out_y = raw.scroll_y
+        vl_store(self.handle, raw)
+        return out_y
+    }
+
+    @io
+    pub fn resize_viewport(self, width: f32, height: f32) -> void {
+        let mut raw = vl_load(self.handle)
+        if width > 1.0 { raw.viewport_width = width }
+        if height > 1.0 { raw.viewport_height = height }
+        raw = vl_reconcile_anchor_scroll(raw)
+        vl_store(self.handle, raw)
+    }
+
+    /// O(log N) calculation of the visible + overscan item window `[first_index, end_index)`.
+    pub fn visible_range(self) -> VirtualSlotRange {
+        let raw = vl_load(self.handle)
+        let n = raw.tree.len()
+        if n <= 0 {
+            return VirtualSlotRange { first_index: 0, end_index: 0, total_height: 0.0, first_top_y: 0.0 }
+        }
+        let z: f32 = 0.0
+        let win_top = vl_max_f32(z, raw.scroll_y - raw.overscan_px)
+        let win_bot = raw.scroll_y + raw.viewport_height + raw.overscan_px
+        let (first_idx, first_top) = raw.tree.find_index_at_y(win_top)
+        let (last_cand, _) = raw.tree.find_index_at_y(win_bot)
+        let max_span = builtin.to[i64](raw.slot_cap)
+        let mut end_idx = if last_cand + 1 < n { last_cand + 1 } else { n }
+        if end_idx - first_idx > max_span {
+            end_idx = first_idx + max_span
+        }
+        return VirtualSlotRange {
+            first_index: first_idx,
+            end_index: end_idx,
+            total_height: raw.tree.total_height(),
+            first_top_y: first_top,
+        }
+    }
+
+    /// Projects parent `[scroll_y, scroll_y + viewport_height]` into child item local Y space
+    /// so oversized `RichDocumentSurface` (`50,000px`) draws strictly visible blocks with zero nested VirtualLists.
+    pub fn child_viewport_window(self, item_index: i64) -> ViewportWindowY {
+        let raw = vl_load(self.handle)
+        let z: f32 = 0.0
+        let item_top = raw.tree.prefix_y(item_index)
+        let item_h = raw.tree.height_at(item_index)
+        let local_top = vl_min_f32(item_h, vl_max_f32(z, raw.scroll_y - item_top))
+        let local_bot = vl_min_f32(item_h, vl_max_f32(z, (raw.scroll_y + raw.viewport_height) - item_top))
+        return ViewportWindowY {
+            top_y: local_top,
+            bottom_y: local_bot,
+            overscan_px: raw.overscan_px,
+        }
+    }
+
+    /// Modulo fixed-slot assignment (`slot = item_index % slot_cap`): scrolling rebinds ONLY newly
+    /// entering items while already-visible items keep their exact slot without moving tree nodes.
+    @io
+    pub fn recycle_slots(self) -> Vec[RecycledSlotBinding] {
+        let mut raw = vl_load(self.handle)
+        let rng = self.visible_range()
+        let scap_i64 = builtin.to[i64](raw.slot_cap)
+        let out = Vec[RecycledSlotBinding].with_capacity(scap_i64)
+        let mut used_flags = Vec[bool].with_capacity(scap_i64)
+        defer used_flags.destroy()
+        let mut s: i64 = 0
+        while s < scap_i64 {
+            used_flags.push(false)
+            out.push(RecycledSlotBinding {
+                slot_index: builtin.lossy_to[u32](s),
+                node_id: raw.slot_base_node_id + builtin.lossy_to[u32](s),
+                item_index: -1,
+                item_key: 0,
+                top_y: 0.0,
+                visual_y: -100000.0,
+                height: 0.0,
+                visible: false,
+                rebound: false,
+            })
+            s = s + 1
+        }
+        let mut cur_y = rng.first_top_y
+        let mut idx = rng.first_index
+        while idx < rng.end_index {
+            let slot_i = idx % scap_i64
+            let slot_u32 = builtin.lossy_to[u32](slot_i)
+            let prev_item = vl_slot_item_get(raw.slot_assigned_ptr, slot_u32)
+            let rebound = prev_item != idx
+            if rebound {
+                vl_slot_item_set(raw.slot_assigned_ptr, slot_u32, idx)
+                raw.rebind_count = raw.rebind_count + 1
+            }
+            let h = raw.tree.height_at(idx)
+            let _ = used_flags.set(slot_i, true)
+            let _ = out.set(slot_i, RecycledSlotBinding {
+                slot_index: slot_u32,
+                node_id: raw.slot_base_node_id + slot_u32,
+                item_index: idx,
+                item_key: vl_key_get(raw.keys_ptr, idx),
+                top_y: cur_y,
+                visual_y: cur_y - raw.scroll_y,
+                height: h,
+                visible: true,
+                rebound: rebound,
+            })
+            cur_y = cur_y + h
+            idx = idx + 1
+        }
+        s = 0
+        while s < scap_i64 {
+            if !(used_flags.get(s) ?? false) {
+                let prev = vl_slot_item_get(raw.slot_assigned_ptr, builtin.lossy_to[u32](s))
+                let _ = out.set(s, RecycledSlotBinding {
+                    slot_index: builtin.lossy_to[u32](s),
+                    node_id: raw.slot_base_node_id + builtin.lossy_to[u32](s),
+                    item_index: prev,
+                    item_key: 0,
+                    top_y: 0.0,
+                    visual_y: -100000.0,
+                    height: 0.0,
+                    visible: false,
+                    rebound: false,
+                })
+            }
+            s = s + 1
+        }
+        vl_store(self.handle, raw)
+        return out
+    }
+
+    /// Emits the one-time initial MountBatch creating the container + fixed slot pool (`slot_cap` nodes).
+    @io
+    pub fn build_initial_pool_mount_batch(self, root_node_id: u32, slot_base_node_id: u32) -> Option[Bytes] {
+        let mut raw = vl_load(self.handle)
+        raw.root_node_id = root_node_id
+        raw.slot_base_node_id = slot_base_node_id
+        vl_store(self.handle, raw)
+
+        let one: u32 = 1
+        let op_count: u32 = 2 + raw.slot_cap * 3
+        let buf = Bytes.owned_with_capacity(builtin.lossy_to[i64](16 + op_count * 44)) catch { return None }
+        vl_emit_header(buf, op_count)
+        vl_emit_create_op(buf, root_node_id, 0, 0, VL_PRIM_SCROLL, VL_ROLE_LIST)
+        vl_emit_bounds_op(buf, root_node_id, 0.0, 0.0, raw.viewport_width, raw.viewport_height)
+        let mut s: u32 = 0
+        while s < raw.slot_cap {
+            let nid = slot_base_node_id + s
+            vl_emit_create_op(buf, nid, root_node_id, s + one, VL_PRIM_VIEW, VL_ROLE_LIST_ITEM)
+            vl_emit_bounds_op(buf, nid, 0.0, 0.0, raw.viewport_width, 0.0)
+            vl_emit_composite_op(buf, nid, 0.0, -100000.0, 0.0)
+            s = s + one
+        }
+        return Some(buf)
+    }
+
+    /// Emits a zero-`DIRTY_TREE` scroll/update MountBatch (`OP_SET_COMPOSITE` + `OP_SET_BOUNDS` only;
+    /// zero `OP_CREATE_NODE` / `OP_REMOVE_NODE` / `OP_MOVE_NODE`).
+    @io
+    pub fn build_scroll_update_mount_batch(self) -> Option[Bytes] {
+        let raw = vl_load(self.handle)
+        let slots = self.recycle_slots()
+        defer slots.destroy()
+        let n_slots = slots.len()
+        let mut op_count: u32 = 0
+        let mut i: i64 = 0
+        while i < n_slots {
+            let b = slots.index_get(i)
+            op_count = op_count + (if b.rebound { 2 } else { 1 })
+            i = i + 1
+        }
+        let buf = Bytes.owned_with_capacity(builtin.lossy_to[i64](16 + op_count * 44)) catch { return None }
+        vl_emit_header(buf, op_count)
+        i = 0
+        while i < n_slots {
+            let b = slots.index_get(i)
+            if b.visible {
+                if b.rebound {
+                    vl_emit_bounds_op(buf, b.node_id, 0.0, 0.0, raw.viewport_width, b.height)
+                }
+                vl_emit_composite_op(buf, b.node_id, 0.0, b.visual_y, 1.0)
+            } else {
+                vl_emit_composite_op(buf, b.node_id, 0.0, -100000.0, 0.0)
+            }
+            i = i + 1
+        }
+        return Some(buf)
+    }
+}

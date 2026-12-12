@@ -4,7 +4,10 @@
 #include <webp/decode.h>
 #include <webp/encode.h>
 #endif
-#if !defined(_WIN32) && !defined(__APPLE__)
+#if defined(__APPLE__)
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
+#elif !defined(_WIN32)
 #include <cairo/cairo.h>
 #endif
 #include <cstdlib>
@@ -34,7 +37,18 @@ uint8_t* kova_pal_decode_image_rgba(const uint8_t* enc, size_t len, uint32_t* ou
     }
     const uint8_t png_sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
     if (std::memcmp(enc, png_sig, 8) != 0) return nullptr;
-#if !defined(_WIN32) && !defined(__APPLE__)
+#if defined(__APPLE__)
+    CFDataRef cf = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, enc, static_cast<CFIndex>(len), kCFAllocatorNull);
+    CGImageSourceRef src_ref = cf ? CGImageSourceCreateWithData(cf, nullptr) : nullptr;
+    CGImageRef img = src_ref ? CGImageSourceCreateImageAtIndex(src_ref, 0, nullptr) : nullptr;
+    if (src_ref) CFRelease(src_ref); if (cf) CFRelease(cf); if (!img) return nullptr;
+    const size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+    auto* out = (w && h) ? static_cast<uint8_t*>(std::malloc(w * h * 4u)) : nullptr;
+    if (out) { CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(out, w, h, 8, w * 4u, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img); CGContextRelease(ctx); CGColorSpaceRelease(cs);
+        *out_w = uint32_t(w); *out_h = uint32_t(h); } CGImageRelease(img); return out;
+#elif !defined(_WIN32)
     struct Reader { const uint8_t* p; size_t rem; };
     Reader r{enc, len};
     auto read_cb = [](void* closure, unsigned char* dst, unsigned int n) -> cairo_status_t {
