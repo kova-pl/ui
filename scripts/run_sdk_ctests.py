@@ -13,6 +13,7 @@ SDK_TESTS = {
     "kova_handoff_tests",
     "kova_handoff_rejections",
     "kova_app_scopes_tests",
+    "kova_hybrid_sdk_tests",
     "kova_hybrid_component_tests",
     "kova_kview_runtime_link",
     "kova_pure_cdp_dev_host_tests",
