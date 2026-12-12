@@ -12,6 +12,8 @@ Pure-Kova user-interface framework, high-performance self-drawn surfaces (`x.ui.
 - **General Self-Drawn Surfaces (`x.ui.surfaces`) & Agent Specializations (`x.ui.agent_views`)**: `VariableVirtualList`, `MonoCodeSurface`, `DiffSurface`, single-canvas `RichDocumentSurface`, `RichInputSurface`, `TimelineLaneSurface`, `SceneAnnotationOverlay`, and `WaveformStripSurface` powering `StreamingMarkdownView`, `AgentTimeline` (`< 1.0 ms` p99 at 4K@120Hz), `StreamingPatchCard`, `AgentPromptComposer`, `AgentTraceWaterfall`, and `ComputerUseOverlay`.
 - **Frozen C11 Host ABI & Thin 5-OS Shells**: Native C/C++/ObjC++ is ratcheted by `scripts/check_decpp_budget.py --strict` (`src/ <= 5,800 LOC`, `src/ui/ = 0`, `third_party/yyjson = 0`) across macOS AppKit, iOS UIKit, Windows Win32/Direct2D, Linux GTK4/Cairo/Pango, Android JNI, and GPUI/Web/Wasm.
 
+See [Scope-bound hybrid components](docs/application-and-hybrid.md) for typed services, bounded work, native input overlays and executable examples.
+
 ## Desktop Build & Verification
 
 Run the desktop build from the repository root with a compatible Kova SDK

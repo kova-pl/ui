@@ -1,0 +1,104 @@
+//! Compile-time dependency plan for a verified native KView module.
+//! Build once in the module arena. Never retain its sites across replacement.
+package x.view_backend.incremental
+
+import std.collections.{Vec}
+import x.view_backend.kview_verifier.{ViewHostRegistry, verify_kview_module}
+import x.view_backend.kview_wire.{
+    KviewReactiveBindingSummary, KviewSignalDependencyMap,
+    inspect_kview_signal_dependencies, read_kview_module_view,
+}
+import x.view_backend.view_hir.{DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_TREE, sha256_hex_vec}
+
+pub enum UpdateReason { Unchanged, Properties, Structure, ChildView, Replacement, UnknownImport }
+
+pub struct UpdateStats {
+    pub reason: UpdateReason = UpdateReason.Unchanged,
+    pub evaluated: i64 = 0,
+    pub paint: i64 = 0,
+    pub layout: i64 = 0,
+}
+
+pub struct ViewPlan {
+    digest: String,
+    props_schema: u64,
+    field_count: i64,
+    deps: KviewSignalDependencyMap,
+}
+
+fn intersects(fields: Vec[u32], changed: []u32) -> bool {
+    let mut i: i64 = 0
+    while i < fields.len() {
+        let field = fields.index_get(i)
+        let mut j: i64 = 0
+        while j < changed.len {
+            if field == changed[j] { return true }
+            j += 1
+        }
+        i += 1
+    }
+    return false
+}
+
+impl ViewPlan {
+    @io
+    pub fn compile(bytes: Vec[u8], registry: ViewHostRegistry, props_schema: u64) -> Result[ViewPlan, String] {
+        let check = verify_kview_module(bytes, registry, false)
+        if !check.ok() { return Err(check.diagnostic) }
+        let module = try read_kview_module_view(bytes)
+        let deps = try inspect_kview_signal_dependencies(module)
+        let digest = sha256_hex_vec(bytes)
+        if digest == "" { return Err("cannot fingerprint KView") }
+        return Ok(ViewPlan { digest: digest, props_schema: props_schema,
+            field_count: registry.field_imports.len(), deps: deps })
+    }
+
+    // Check once when swapping artifacts. A changed template, property codec,
+    // callback or constant invalidates all sites even with identical layout.
+    pub fn reusable(self, next: ViewPlan) -> bool {
+        return self.props_schema == next.props_schema && self.digest == next.digest
+    }
+
+    // The caller checks instance identity (including UiKey and owner epoch).
+    // Preflight the whole batch so no partial writes precede a full rebuild.
+    @io
+    pub fn visit(self, same_instance: bool, changed: []u32,
+                 evaluate: @no_suspend fn(KviewReactiveBindingSummary) -> void) -> UpdateStats {
+        if !same_instance { return UpdateStats { reason: UpdateReason.Replacement } }
+        if changed.len == 0 { return UpdateStats {} }
+        let mut i: i64 = 0
+        while i < changed.len {
+            if changed[i] as i64 >= self.field_count {
+                return UpdateStats { reason: UpdateReason.UnknownImport }
+            }
+            i += 1
+        }
+        if self.deps.has_child_invocations { return UpdateStats { reason: UpdateReason.ChildView } }
+        if intersects(self.deps.structural_field_imports, changed) {
+            return UpdateStats { reason: UpdateReason.Structure }
+        }
+        let sites = self.deps.property_bindings
+        i = 0
+        while i < sites.len() {
+            let site = sites.index_get(i)
+            if site.dirty_tier == DIRTY_TREE && intersects(site.field_imports, changed) {
+                return UpdateStats { reason: UpdateReason.Structure }
+            }
+            i += 1
+        }
+        let mut stats = UpdateStats {}
+        i = 0
+        while i < sites.len() {
+            let site = sites.index_get(i)
+            if intersects(site.field_imports, changed) {
+                evaluate(site)
+                stats.reason = UpdateReason.Properties
+                stats.evaluated += 1
+                if site.dirty_tier >= DIRTY_PAINT { stats.paint += 1 }
+                if site.dirty_tier >= DIRTY_LAYOUT { stats.layout += 1 }
+            }
+            i += 1
+        }
+        return stats
+    }
+}

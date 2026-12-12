@@ -383,12 +383,13 @@ void test_gtk4_composition() {
         return;
     }
     FrameArena arena;
-    for (const NodeId id : {1u, 2u}) {
+    for (const NodeId id : {1u, 2u, 3u}) {
         KovaMountOp create{};
         create.opcode = static_cast<uint8_t>(MountOpcode::CreateNode);
         create.node_id = id;
         create.payload.create.placement.parent = id == 1 ? kNoNode : 1;
         if (id == 2) create.payload.create.primitive = static_cast<uint8_t>(kova::ui_host::PrimitiveKind::Canvas);
+        if (id == 3) create.payload.create.primitive = static_cast<uint8_t>(kova::ui_host::PrimitiveKind::Input);
         arena.push(create);
         KovaMountOp bounds{};
         bounds.node_id = id;
@@ -407,6 +408,9 @@ void test_gtk4_composition() {
     GtkWidget* picture = gtk_widget_get_first_child(node);
     check(GTK_IS_PICTURE(picture) && gtk_widget_get_next_sibling(picture) ==
               gtk_widget_get_parent(gtk.native_widget(2)), "GTK4 GPU view covered a native child");
+    GtkWidget* entry = gtk.native_widget(3);
+    check(GTK_IS_ENTRY(entry) && gtk_widget_get_next_sibling(gtk_widget_get_parent(gtk.native_widget(2))) ==
+              gtk_widget_get_parent(entry), "GTK4 input must be above the canvas");
     GdkPaintable* texture = gtk_picture_get_paintable(GTK_PICTURE(picture));
     const int scale = gtk_widget_get_scale_factor(picture);
     check(GDK_IS_MEMORY_TEXTURE(texture) && gdk_texture_get_width(GDK_TEXTURE(texture)) == 24 * scale &&

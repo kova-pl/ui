@@ -1,0 +1,186 @@
+//! One owner-loop supervisor per service budget. The runtime owns task
+//! cancellation and joining. Providers report final external access separately.
+package x.app.supervisor
+
+import std.collections.{SlotKey, SlotMap, Vec}
+import std.task.{TaskEntry, TaskMgr, TaskScope}
+import x.app.scope.{AppScopes, ScopeId, TaskLink, WorkTicket}
+
+pub enum ResourceClass { Session, Background, Pool, External }
+pub enum AdmissionError { Invalid, Closed, Capacity, Spawn }
+pub struct JobId { key: SlotKey }
+pub struct Usage {
+    pub jobs: i64 = 0,
+    pub bytes: i64 = 0,
+    pub refused: i64 = 0,
+    pub spawn_failed: i64 = 0,
+    pub canceled: i64 = 0,
+    pub finalized: i64 = 0,
+}
+pub struct JobSnapshot {
+    pub owner: ScopeId,
+    pub epoch: u64,
+    pub resource: ResourceClass,
+    pub bytes: i64,
+    pub canceled: bool,
+    pub joined: bool,
+    pub external_done: bool,
+}
+struct Job {
+    ticket: WorkTicket,
+    state: JobSnapshot,
+}
+pub struct Supervisor {
+    app: AppScopes,
+    owner: ScopeId,
+    resource: ResourceClass,
+    tasks: TaskScope,
+    link: TaskLink,
+    jobs: SlotMap[Job],
+    ledger: Vec[Usage],
+    limit: i64,
+    byte_limit: i64,
+}
+
+impl Supervisor {
+    @io
+    pub fn create(app: AppScopes, owner: ScopeId, resource: ResourceClass,
+                  manager: TaskMgr, limit: i64, bytes: i64) -> Result[Supervisor, AdmissionError] {
+        if limit <= 0 || limit > 4294967296 || bytes < 0 { return Err(AdmissionError.Invalid) }
+        if !app.is_open(owner) { return Err(AdmissionError.Closed) }
+        let tasks = TaskScope.create(manager, 0)
+        let link = app.link_tasks(owner, tasks) catch {
+            tasks.destroy()
+            return Err(AdmissionError.Capacity)
+        }
+        let ledger = Vec[Usage].with_capacity(1)
+        ledger.push(Usage {})
+        return Ok(Supervisor {
+            app: app, owner: owner, resource: resource,
+            tasks: tasks, link: link, jobs: SlotMap[Job].with_capacity(limit),
+            ledger: ledger, limit: limit, byte_limit: bytes,
+        })
+    }
+
+    pub fn usage(self) -> Usage {
+        let usage = self.ledger.index_get(0)
+        if self.app.canceled(self.link) { return Usage { canceled: usage.jobs, ..usage } }
+        return usage
+    }
+
+    pub fn inspect(self, id: JobId) -> Option[JobSnapshot] {
+        let job = self.jobs.get(id.key) ?? { return None }
+        if self.app.canceled(self.link) { return Some(JobSnapshot { canceled: true, ..job.state }) }
+        return Some(job.state)
+    }
+
+    @io
+    pub fn spawn(self, bytes: i64, external: bool, body: TaskEntry) -> Result[JobId, AdmissionError] {
+        if bytes < 0 { return Err(AdmissionError.Invalid) }
+        if !self.app.is_open(self.owner) { return Err(AdmissionError.Closed) }
+        let mut usage = self.usage()
+        if usage.jobs >= self.limit || bytes > self.byte_limit - usage.bytes {
+            usage.refused += 1
+            let _ = self.ledger.set(0, usage)
+            return Err(AdmissionError.Capacity)
+        }
+        let ticket = self.app.admit(self.owner) catch {
+            usage.refused += 1
+            let _ = self.ledger.set(0, usage)
+            return Err(AdmissionError.Capacity)
+        }
+        let initial = JobSnapshot {
+            owner: self.owner, epoch: 0, resource: self.resource, bytes: bytes,
+            canceled: false, joined: false, external_done: !external,
+        }
+        let key = self.jobs.insert_reserved(Job { ticket: ticket, state: initial }) catch {
+            assert(self.app.finish(ticket))
+            return Err(AdmissionError.Capacity)
+        }
+        let state = JobSnapshot { epoch: key.generation, ..initial }
+        let _ = self.jobs.set(key, Job { ticket: ticket, state: state })
+        // Publication is last. A failed spawn has no worker or provider.
+        let tasks = self.tasks
+        tasks.spawn(move || { body() }) catch {
+            let _ = self.jobs.remove(key)
+            assert(self.app.finish(ticket))
+            usage.spawn_failed += 1
+            let _ = self.ledger.set(0, usage)
+            return Err(AdmissionError.Spawn)
+        }
+        usage.jobs += 1
+        usage.bytes += bytes
+        let _ = self.ledger.set(0, usage)
+        return Ok(JobId { key: key })
+    }
+
+    pub fn claim(self, id: JobId) -> bool {
+        let job = self.jobs.get(id.key) ?? { return false }
+        return self.app.claim(self.owner, job.ticket).is_ok()
+    }
+
+    @io
+    fn update(self, key: SlotKey, job: Job) -> void {
+        if !job.state.joined || !job.state.external_done {
+            let _ = self.jobs.set(key, job)
+            return
+        }
+        let _ = self.jobs.remove(key)
+        assert(self.app.finish(job.ticket))
+        let mut usage = self.usage()
+        usage.jobs -= 1
+        usage.bytes -= job.state.bytes
+        usage.finalized += 1
+        let _ = self.ledger.set(0, usage)
+    }
+
+    @io
+    pub fn external_final(self, id: JobId) -> bool {
+        let mut job = self.jobs.get(id.key) ?? { return false }
+        if job.state.external_done { return false }
+        job.state.external_done = true
+        self.update(id.key, job)
+        return true
+    }
+
+    // An ancestor disconnect takes the same route via AppScopes.close.
+    @io
+    pub fn cancel(self) -> void { let _ = self.app.close(self.owner) }
+
+    // A batch lives through join, even when individual tasks have returned.
+    // Drive a local manager from outside its children before joining.
+    @io
+    pub fn join(self) -> i64 {
+        // Remove our own handle before closing admission for a graceful join.
+        // Preserve cancellation facts until the final provider receipt.
+        let canceled = self.app.canceled(self.link)
+        let usage = self.usage()
+        let _ = self.ledger.set(0, usage)
+        let _ = self.app.unlink_tasks(self.link)
+        let _ = self.app.close(self.owner)
+        let result = self.tasks.join()
+        let mut i: i64 = 0
+        while i < self.limit {
+            if let Some(key) = self.jobs.key_at(i) {
+                if let Some(job) = self.jobs.get(key) {
+                    let state = JobSnapshot { joined: true, canceled: canceled || job.state.canceled, ..job.state }
+                    self.update(key, Job { ticket: job.ticket, state: state })
+                }
+            }
+            i += 1
+        }
+        return result
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        assert(self.jobs.is_empty())
+        let _ = self.app.unlink_tasks(self.link)
+        let ledger = self.ledger
+        let jobs = self.jobs
+        let tasks = self.tasks
+        tasks.destroy()
+        jobs.destroy()
+        ledger.destroy()
+    }
+}
