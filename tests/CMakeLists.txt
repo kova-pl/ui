@@ -22,33 +22,14 @@ function(kova_ui_test target source)
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
 
-# Black-box CLI & dynamic-dlopen test support harness (test-only, excluded from production LOC).
-add_library(kova_test_support STATIC
-    support/kova_client.cpp
-    support/agent_stream.cpp
-    "${PROJECT_SOURCE_DIR}/third_party/yyjson/yyjson.c")
-target_include_directories(kova_test_support PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}/support"
-    "${PROJECT_SOURCE_DIR}/include"
-    "${PROJECT_SOURCE_DIR}/third_party/yyjson")
-target_link_libraries(kova_test_support PUBLIC kova_ui_runtime)
-target_compile_features(kova_test_support PUBLIC cxx_std_20)
-target_compile_definitions(kova_test_support PUBLIC KOVA_UI_SOURCE_ROOT="${PROJECT_SOURCE_DIR}")
-
-# Native PAL, C11 ABI, Canvas/Cairo/WebP, Ed25519 Sandbox & Multi-Host PAL Tests.
+# Native OS Host Handle, PAL C11 ABI, Font Fallback & Ed25519 Sandbox Tests (<= 2,200 LOC native budget).
 kova_ui_test(kova_app_infra_stage1_tests test_app_infra_stage1.cpp kova_ui)
 kova_ui_test(kova_app_infra_stage2_tests test_app_infra_stage2.cpp kova_ui)
-kova_ui_test(kova_mono_grid_scroll_blit_tests test_mono_grid_scroll_blit.cpp kova_ui)
 kova_ui_test(kova_mono_font_fallback_color_emoji_tests test_mono_font_fallback_color_emoji.cpp kova_ui)
 kova_ui_test(kova_ui_host_c_abi_tests test_ui_host_c_abi.cpp kova_ui)
-kova_ui_test(test_ui_host_android test_ui_host_android.cpp kova_ui_host_android kova_test_support)
+kova_ui_test(test_ui_host_android test_ui_host_android.cpp kova_ui_host_android)
 kova_ui_test(kova_ui_hosts_pal_smoke_tests test_ui_hosts_pal_smoke.cpp
     kova_ui_host_gtk4 kova_ui_host_win32 kova_ui_host_android kova_ui_host_gpui Threads::Threads)
-if(KOVA_UI_ENABLE_WEBP)
-    kova_ui_test(kova_ui_canvas_tests test_ui_canvas.cpp kova_ui PkgConfig::KOVA_WEBP)
-else()
-    kova_ui_test(kova_ui_canvas_tests test_ui_canvas.cpp kova_ui)
-endif()
 kova_ui_test(kova_ed25519_sandbox_tests test_ed25519_sandbox.cpp kova_kview_rt)
 if(MSVC)
     set_property(TARGET kova_ed25519_sandbox_tests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
@@ -63,41 +44,6 @@ if(APPLE)
     target_compile_options(kova_ui_gpu_view_tests PRIVATE -fobjc-arc)
     target_link_libraries(kova_ui_gpu_view_tests PRIVATE kova_ui_host_macos)
 endif()
-
-# Black-Box CLI & Clock Controller Tests against Pure-Kova kova-ui.
-add_executable(test_ui_package_cli test_ui_package_cli.cpp)
-target_link_libraries(test_ui_package_cli PRIVATE kova_test_support)
-add_dependencies(test_ui_package_cli kova_ui_bin)
-add_test(NAME test_ui_package_cli COMMAND test_ui_package_cli "${KOVA_UI_EXE}")
-set_tests_properties(test_ui_package_cli PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
-
-add_executable(kova_ui_evidence_tests test_ui_evidence.cpp)
-target_compile_features(kova_ui_evidence_tests PRIVATE cxx_std_20)
-add_dependencies(kova_ui_evidence_tests kova_ui_bin)
-add_test(NAME kova_ui_evidence_tests COMMAND kova_ui_evidence_tests "${KOVA_UI_EXE}")
-
-kova_ui_test(kova_ui_web_publish_tests test_web_publish.cpp kova_test_support)
-
-add_executable(kova_ui_clock_controller_tests test_ui_clock_controller.cpp)
-target_link_libraries(kova_ui_clock_controller_tests PRIVATE kova_test_support)
-add_test(NAME kova_ui_clock_controller_tests COMMAND kova_ui_clock_controller_tests
-    "${PROJECT_SOURCE_DIR}" "${KOVA_UI_KOVA_BIN}")
-set_tests_properties(kova_ui_clock_controller_tests PROPERTIES
-    TIMEOUT 90 ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
-
-
-
-add_executable(kova_ui_fmt_lint_tests test_ui_fmt_lint.cpp)
-target_compile_definitions(kova_ui_fmt_lint_tests PRIVATE
-    KOVA_UI_SOURCE_ROOT="${PROJECT_SOURCE_DIR}")
-target_link_libraries(kova_ui_fmt_lint_tests PRIVATE kova_test_support)
-add_dependencies(kova_ui_fmt_lint_tests kova_ui_bin)
-add_test(NAME kova_ui_fmt_lint_tests COMMAND kova_ui_fmt_lint_tests
-    "${KOVA_UI_KOVA_BIN}" "${KOVA_UI_EXE}")
-set_tests_properties(kova_ui_fmt_lint_tests PROPERTIES
-    TIMEOUT 120
-    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-    ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
 # Dynamic glibc dlopen() + Pure-Kova state_snap_migration_runner harness for test_stage1_state_snap.py.
 set(KOVA_STATE_SNAP_MIGRATION_OBJ "${CMAKE_CURRENT_BINARY_DIR}/state_snap_migration_runner${CMAKE_C_OUTPUT_EXTENSION}")
@@ -122,7 +68,7 @@ add_executable(kova_stage1_state_snap_migration
     "${KOVA_STATE_SNAP_MIGRATION_OBJ}")
 target_link_libraries(kova_stage1_state_snap_migration PRIVATE kova_ui_runtime)
 
-# Pure-Kova Comprehensive Unit & Integration Test Suites (Category A + B).
+# Pure-Kova Comprehensive Unit, CLI, Clock/Controller & Packaging Test Suites (zero yyjson / zero C++ KovaClient).
 add_test(NAME kova_pure_view_backend_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_view_backend.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
@@ -138,12 +84,24 @@ add_test(NAME kova_pure_scene_core_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 add_test(NAME kova_pure_tui_workbench_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_tui_workbench.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+add_test(NAME kova_ui_clock_controller_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_clock_controller.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+add_test(NAME kova_ui_fmt_lint_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_fmt_lint.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+add_test(NAME test_ui_package_cli COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_package_evidence.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 set_tests_properties(
     kova_pure_view_backend_tests
     kova_pure_tooling_cli_tests
     kova_pure_cdp_dev_host_tests
     kova_pure_scene_core_tests
     kova_pure_tui_workbench_tests
+    kova_ui_clock_controller_tests
+    kova_ui_fmt_lint_tests
+    test_ui_package_cli
     PROPERTIES
         TIMEOUT 180
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
@@ -163,10 +121,10 @@ foreach(scenario IN ITEMS data-table diff-view)
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 30)
 endforeach()
 
-# Stage-1 Conformance, Canvas FFI, KView Runtime Link & Showcase App E2E Tests.
+# Stage-1 Conformance, Self-Drawn Surfaces, Agent Views & PAL Link Arguments (zero ICU!).
 set(kova_ui_pal_link_args "--link-lib=$<TARGET_FILE:kova_ui>")
 if(WIN32)
-    list(APPEND kova_ui_pal_link_args "--link-lib=-ld2d1" "--link-lib=-ldwrite" "--link-lib=-lwindowscodecs" "--link-lib=-lole32" "--link-lib=-licu")
+    list(APPEND kova_ui_pal_link_args "--link-lib=-ld2d1" "--link-lib=-ldwrite" "--link-lib=-lwindowscodecs" "--link-lib=-lole32")
 elseif(APPLE)
     list(APPEND kova_ui_pal_link_args "--link-lib=-framework" "--link-lib=Foundation" "--link-lib=-framework" "--link-lib=CoreText" "--link-lib=-framework" "--link-lib=CoreGraphics" "--link-lib=-framework" "--link-lib=ImageIO" "--link-lib=-lc++")
     if(KOVA_UI_ENABLE_WEBP)
@@ -174,9 +132,6 @@ elseif(APPLE)
             list(APPEND kova_ui_pal_link_args "--link-lib=${_lib}")
         endforeach()
     endif()
-    foreach(_lib IN LISTS ICU_LIBRARIES)
-        list(APPEND kova_ui_pal_link_args "--link-lib=${_lib}")
-    endforeach()
 else()
     foreach(_lib IN LISTS KOVA_CANVAS_LINK_LIBRARIES)
         list(APPEND kova_ui_pal_link_args "--link-lib=${_lib}")
@@ -186,12 +141,11 @@ else()
             list(APPEND kova_ui_pal_link_args "--link-lib=${_lib}")
         endforeach()
     endif()
-    foreach(_lib IN LISTS ICU_LIBRARIES)
-        list(APPEND kova_ui_pal_link_args "--link-lib=${_lib}")
-    endforeach()
     list(APPEND kova_ui_pal_link_args "--link-lib=-lstdc++" "--link-lib=-lm")
 endif()
 
+add_test(NAME kova_ui_canvas_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_canvas_and_mono_grid.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_surface_variable_list_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_variable_list.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_surface_diff_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
@@ -200,19 +154,23 @@ add_test(NAME kova_surface_rich_doc_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_rich_doc_surface.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_surface_rich_input_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_rich_input.kova" ${kova_ui_pal_link_args})
+add_test(NAME kova_surface_wave2_timeline_overlay_tests COMMAND "${KOVA_UI_KOVA_BIN}" run --release
+    "${CMAKE_CURRENT_SOURCE_DIR}/surfaces/test_timeline_overlay.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_agent_md_stream_invariance_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/agent_views/test_md_stream_invariance.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_agent_interactions_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/agent_views/test_agent_interactions.kova" ${kova_ui_pal_link_args})
-add_test(NAME kova_agent_stream_4k_120hz_bench COMMAND "${KOVA_UI_KOVA_BIN}" run
+add_test(NAME kova_agent_stream_4k_120hz_bench COMMAND "${KOVA_UI_KOVA_BIN}" run --release
     "${PROJECT_SOURCE_DIR}/benchmarks/bench_ui_agent_stream.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_example_agent_workbench COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${PROJECT_SOURCE_DIR}/examples/agent_workbench/main.kova" ${kova_ui_pal_link_args})
 set_tests_properties(
+    kova_ui_canvas_tests
     kova_surface_variable_list_tests
     kova_surface_diff_tests
     kova_surface_rich_doc_tests
     kova_surface_rich_input_tests
+    kova_surface_wave2_timeline_overlay_tests
     kova_agent_md_stream_invariance_tests
     kova_agent_interactions_tests
     kova_agent_stream_4k_120hz_bench
@@ -365,7 +323,7 @@ if(Python3_Interpreter_FOUND)
     endif()
 endif()
 
-# De-C++ Wave 2 quantitative budget & frozen-ABI gate + frozen surfaces contracts (KOV-1503).
+# De-C++ Wave 2 quantitative budget & frozen-ABI gate + frozen surfaces contracts (KOV-1503 / KOV-1510).
 add_test(NAME kova_decpp_budget_gate
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/check_decpp_budget.py" --strict)
 set_tests_properties(kova_decpp_budget_gate PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 30)

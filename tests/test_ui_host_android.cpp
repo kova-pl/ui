@@ -1,5 +1,4 @@
 #include "kova/ui_host/android_host.hpp"
-#include "kova/common/json.hpp"
 
 #include <array>
 #include <cstring>
@@ -12,7 +11,6 @@
 
 using namespace kova::ui;
 using namespace kova::ui_host;
-using kova::common::JsonReader;
 
 namespace {
 
@@ -259,8 +257,8 @@ void scene_agent_and_hit_test() {
     check(host.text_spans_of(2).size() == 2);
     check(host.hit_test({200, 120}, 40, 24) == 2u);
 
-    const auto snap = JsonReader(host.agent_snapshot()).read();
-    check(!snap.items().empty());
+    const auto snap = host.agent_snapshot();
+    check(snap.find("fn main()") != std::string::npos);
 
     host.set_human_editing(true);
     check(host.agent_act(R"({"ref":"n2","action":"set_value","args":"blocked"})").find("human_editing") != std::string::npos);

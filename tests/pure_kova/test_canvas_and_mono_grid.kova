@@ -1,0 +1,320 @@
+//! Pure-Kova migration of `tests/test_ui_canvas.cpp` & `tests/test_mono_grid_scroll_blit.cpp` (KOV-1510).
+
+package tests.pure_kova.test_canvas_and_mono_grid
+
+import std.bytes.{Bytes}
+import std.fmt.{fmt_i64}
+import x.infra.render.mono_grid_pal.{MonoGridBatchC, MonoGridScrollC, PalMonoFont}
+import x.infra.render.tape.{
+    OP_BEGIN_PATH,
+    OP_FILL,
+    OP_FILL_COLOR,
+    OP_RECT,
+    OP_TRANSLATE,
+    encode_literal_word,
+    encode_slot_word,
+    tape_emit_op,
+}
+import x.infra.render.tape_pal.{pal_decode_image_rgba, pal_encode_webp_rgba, pal_replay_tape_rgba}
+import x.pal.sys.{kova_pal_calloc, kova_pal_encode_png_rgba, kova_pal_free}
+import x.ui.ffi.host_abi.{HostRectC}
+import x.ui.surfaces.mono_code_surface.{MonoCodeLine, MonoCodeSurface, MonoWordHighlight}
+import x.ui.surfaces.types.{SurfaceThemeTokens}
+
+@repr(c)
+struct GpuTexHandleC {
+    slot: u32,
+    generation: u32,
+    device_epoch: u32,
+    width: u32,
+    height: u32,
+}
+
+extern "c" fn kova_ui_host_create(w: f32, h: f32) -> usize
+extern "c" fn kova_ui_host_destroy(host: usize) -> void
+extern "c" fn kova_gpu_device_create_for_host(host: usize) -> usize
+extern "c" fn kova_gpu_device_destroy(dev: usize) -> void
+extern "c" fn kova_gpu_texture_create(dev: usize, w: u32, h: u32, out_tex: usize) -> bool
+extern "c" fn kova_gpu_texture_release(dev: usize, tex: GpuTexHandleC) -> bool
+extern "c" fn kova_gpu_texture_readback_rgba(dev: usize, tex: GpuTexHandleC, out_rgba: usize, buf_len: usize) -> bool
+extern "c" fn kova_pal_draw_mono_grid_to_texture(dev: usize, tex: GpuTexHandleC, font: usize, batch: usize) -> bool
+extern "c" fn kova_pal_draw_mono_grid_to_texture_scroll(
+    dev: usize,
+    tex: GpuTexHandleC,
+    font: usize,
+    batch: usize,
+    scroll: usize,
+) -> bool
+extern "c" fn kova_pal_texture_is_ring_active(dev: usize, tex: GpuTexHandleC) -> bool
+extern "c" fn kova_pal_render_tape_submit_to_texture(
+    dev: usize,
+    tex: GpuTexHandleC,
+    tape_bytes: usize,
+    tape_len: usize,
+    anim_slots: usize,
+    slot_count: usize,
+    clip_rects: usize,
+    clip_count: usize,
+    clear_clips: bool,
+) -> bool
+
+fn emit_checked(tape: Bytes, op: u32, args: []u64) -> void {
+    tape_emit_op(tape, op, args) catch { assert_msg(false, "tape_emit_op failed"); return }
+}
+
+fn px_rgba_be(buf: usize, stride_px: i64, x: i64, y: i64) -> u32 {
+    let base = builtin.lossy_to[i64](buf) + (y * stride_px + x) * 4
+    let r = builtin.to[u32](unsafe { ptr_load[u8](base, 0) })
+    let g = builtin.to[u32](unsafe { ptr_load[u8](base, 1) })
+    let b = builtin.to[u32](unsafe { ptr_load[u8](base, 2) })
+    let a = builtin.to[u32](unsafe { ptr_load[u8](base, 3) })
+    return (r << 24) | (g << 16) | (b << 8) | a
+}
+
+fn test_oracle_m_three_band_ring_seam_tape_overlay() -> void {
+    let host = unsafe { kova_ui_host_create(240.0, 160.0) }
+    assert_msg(host != 0, "create host")
+    defer { unsafe { kova_ui_host_destroy(host) } }
+
+    let dev = unsafe { kova_gpu_device_create_for_host(host) }
+    assert_msg(dev != 0, "create gpu device")
+    defer { unsafe { kova_gpu_device_destroy(dev) } }
+
+    let tex_ptr = unsafe { kova_pal_calloc(1, 32) }
+    assert_msg(tex_ptr != 0, "alloc tex struct")
+    defer { unsafe { kova_pal_free(tex_ptr) } }
+    assert_msg(unsafe { kova_gpu_texture_create(dev, 120, 80, tex_ptr) }, "create 120x80 texture")
+    let tex = unsafe { ptr_load[GpuTexHandleC](builtin.lossy_to[i64](tex_ptr), 0) }
+    defer { let _ = unsafe { kova_gpu_texture_release(dev, tex) } }
+
+    let font = PalMonoFont.create("monospace", 13.0, 1.0)
+    assert_msg(font.raw != 0, "create mono font")
+    defer font.destroy()
+
+    let batch_ptr = unsafe { kova_pal_calloc(1, 128) }
+    let dirty_ptr = unsafe { kova_pal_calloc(1, 8) }
+    let sc_ptr = unsafe { kova_pal_calloc(1, 32) }
+    defer {
+        unsafe {
+            kova_pal_free(sc_ptr)
+            kova_pal_free(dirty_ptr)
+            kova_pal_free(batch_ptr)
+        }
+    }
+
+    unsafe {
+        ptr_store[MonoGridBatchC](builtin.lossy_to[i64](batch_ptr), 0, MonoGridBatchC {
+            cols: 12,
+            rows: 4,
+            padding_px: 0.0,
+            cell_w_px: 10.0,
+            cell_h_px: 20.0,
+            baseline_px: 15.0,
+            default_bg_rgba8: 0x102030ff,
+            full_clear: true,
+            dirty_row_bitset: 0,
+            dirty_bitset_words: 0,
+            bg_spans: 0,
+            bg_span_count: 0,
+            glyphs: 0,
+            glyph_count: 0,
+            images: 0,
+            image_count: 0,
+            ext_utf8_pool: 0,
+            ext_utf8_pool_len: 0,
+        })
+    }
+    assert_msg(unsafe { kova_pal_draw_mono_grid_to_texture(dev, tex, font.raw, batch_ptr) }, "initial mono grid draw")
+
+    let dirty_row3: u64 = 8
+    unsafe {
+        ptr_store[u64](builtin.lossy_to[i64](dirty_ptr), 0, dirty_row3)
+        ptr_store[MonoGridBatchC](builtin.lossy_to[i64](batch_ptr), 0, MonoGridBatchC {
+            cols: 12,
+            rows: 4,
+            padding_px: 0.0,
+            cell_w_px: 10.0,
+            cell_h_px: 20.0,
+            baseline_px: 15.0,
+            default_bg_rgba8: 0x102030ff,
+            full_clear: false,
+            dirty_row_bitset: dirty_ptr,
+            dirty_bitset_words: 1,
+            bg_spans: 0,
+            bg_span_count: 0,
+            glyphs: 0,
+            glyph_count: 0,
+            images: 0,
+            image_count: 0,
+            ext_utf8_pool: 0,
+            ext_utf8_pool_len: 0,
+        })
+        ptr_store[MonoGridScrollC](builtin.lossy_to[i64](sc_ptr), 0, MonoGridScrollC {
+            scroll_delta_rows: 1,
+            viewport_row_start: 0,
+            viewport_rows: 4,
+            flags: 0,
+        })
+    }
+    assert_msg(unsafe { kova_pal_draw_mono_grid_to_texture_scroll(dev, tex, font.raw, batch_ptr, sc_ptr) },
+               "ring scroll +1 row")
+    assert_msg(unsafe { kova_pal_texture_is_ring_active(dev, tex) }, "ring buffer active after scroll")
+
+    let tape = Bytes.owned_with_capacity(128) catch { assert_msg(false, "alloc tape"); return }
+    defer tape.destroy()
+    let empty_args: [0]u64 = []
+    let rect_args: [4]u64 = [
+        encode_literal_word(20.0),
+        encode_literal_word(48.0),
+        encode_literal_word(40.0),
+        encode_literal_word(24.0),
+    ]
+    let green_args: [4]u64 = [
+        encode_literal_word(0.0),
+        encode_literal_word(1.0),
+        encode_literal_word(0.0),
+        encode_literal_word(1.0),
+    ]
+    let fill_args: [1]u64 = [encode_literal_word(0.0)]
+    emit_checked(tape, OP_BEGIN_PATH, empty_args[0..0])
+    emit_checked(tape, OP_RECT, rect_args[0..4])
+    emit_checked(tape, OP_FILL_COLOR, green_args[0..4])
+    emit_checked(tape, OP_FILL, fill_args[0..1])
+
+    let clip_ptr = unsafe { kova_pal_calloc(1, 16) }
+    defer { unsafe { kova_pal_free(clip_ptr) } }
+    unsafe {
+        ptr_store[HostRectC](builtin.lossy_to[i64](clip_ptr), 0, HostRectC { x: 18.0, y: 46.0, w: 44.0, h: 28.0 })
+    }
+    let tape_addr = builtin.addr(tape.as_mut_ptr())
+    let tape_len = builtin.lossy_to[usize](tape.len())
+    assert_msg(unsafe {
+        kova_pal_render_tape_submit_to_texture(dev, tex, tape_addr, tape_len, 0, 0, clip_ptr, 1, false)
+    }, "submit tape across ring seam")
+    assert_msg(unsafe { kova_pal_texture_is_ring_active(dev, tex) },
+               "3-band ring-seam clipping MUST NOT materialize/rotate the ring buffer")
+
+    let rgba_len: usize = 120 * 80 * 4
+    let linear = unsafe { kova_pal_calloc(rgba_len, 1) }
+    defer { unsafe { kova_pal_free(linear) } }
+    assert_msg(unsafe { kova_gpu_texture_readback_rgba(dev, tex, linear, rgba_len) }, "readback linear rgba")
+    assert_eq(px_rgba_be(linear, 120, 30, 52), 0x00ff00ff)
+    assert_eq(px_rgba_be(linear, 120, 30, 68), 0x00ff00ff)
+    assert_eq(px_rgba_be(linear, 120, 10, 10), 0x102030ff)
+}
+
+fn test_render_tape_pal_and_image_codecs() -> void {
+    let rgba_bytes: usize = 16 * 16 * 4
+    let rgba = unsafe { kova_pal_calloc(rgba_bytes, 1) }
+    let slot_ptr = unsafe { kova_pal_calloc(2, 4) }
+    defer {
+        unsafe {
+            kova_pal_free(slot_ptr)
+            kova_pal_free(rgba)
+        }
+    }
+    unsafe { ptr_store[f32](builtin.lossy_to[i64](slot_ptr), 0, 4.0) }
+
+    let tape = Bytes.owned_with_capacity(128) catch { assert_msg(false, "alloc tape"); return }
+    defer tape.destroy()
+    let tr_args: [2]u64 = [encode_slot_word(1), encode_literal_word(2.0)]
+    let rc_args: [4]u64 = [
+        encode_literal_word(0.0),
+        encode_literal_word(0.0),
+        encode_literal_word(6.0),
+        encode_literal_word(6.0),
+    ]
+    let red_args: [4]u64 = [
+        encode_literal_word(1.0),
+        encode_literal_word(0.0),
+        encode_literal_word(0.0),
+        encode_literal_word(1.0),
+    ]
+    let fill_args: [1]u64 = [encode_literal_word(0.0)]
+    emit_checked(tape, OP_TRANSLATE, tr_args[0..2])
+    emit_checked(tape, OP_RECT, rc_args[0..4])
+    emit_checked(tape, OP_FILL_COLOR, red_args[0..4])
+    emit_checked(tape, OP_FILL, fill_args[0..1])
+
+    let t_ptr = builtin.addr(tape.as_mut_ptr())
+    let t_len = builtin.lossy_to[usize](tape.len())
+    assert_msg(pal_replay_tape_rgba(rgba, 16, 16, 64, t_ptr, t_len, slot_ptr, 1, 0, 0, true), "stateless replay")
+    assert_eq(px_rgba_be(rgba, 16, 6, 4), 0xff0000ff)
+    assert_msg(!pal_replay_tape_rgba(rgba, 16, 16, 64, t_ptr, t_len - 1, slot_ptr, 1, 0, 0, false),
+               "truncated tape rejected")
+
+    let out_len_ptr = unsafe { kova_pal_calloc(1, 8) }
+    let wh_ptr = unsafe { kova_pal_calloc(2, 4) }
+    defer {
+        unsafe {
+            kova_pal_free(wh_ptr)
+            kova_pal_free(out_len_ptr)
+        }
+    }
+    let png = unsafe { kova_pal_encode_png_rgba(rgba, 16, 16, out_len_ptr) }
+    let png_len = unsafe { ptr_load[usize](builtin.lossy_to[i64](out_len_ptr), 0) }
+    assert_msg(png != 0 && png_len > 8, "encode PNG")
+    let dec_png = pal_decode_image_rgba(png, png_len, wh_ptr, wh_ptr.wrapping_add(4))
+    unsafe { kova_pal_free(png) }
+    assert_msg(dec_png != 0, "decode PNG")
+    assert_eq(px_rgba_be(dec_png, 16, 6, 4), 0xff0000ff)
+    unsafe { kova_pal_free(dec_png) }
+
+    let webp = pal_encode_webp_rgba(rgba, 16, 16, out_len_ptr)
+    if webp != 0 {
+        let webp_len = unsafe { ptr_load[usize](builtin.lossy_to[i64](out_len_ptr), 0) }
+        assert_msg(webp_len > 12, "encode lossless WebP")
+        let dec_webp = pal_decode_image_rgba(webp, webp_len, wh_ptr, wh_ptr.wrapping_add(4))
+        unsafe { kova_pal_free(webp) }
+        assert_msg(dec_webp != 0, "decode WebP")
+        assert_eq(px_rgba_be(dec_webp, 16, 6, 4), 0xff0000ff)
+        unsafe { kova_pal_free(dec_webp) }
+    }
+}
+
+fn test_mono_grid_scroll_blit_invariance() -> void {
+    let surf = MonoCodeSurface.create(48, 12, 4, 13.0, 1.0)
+    defer surf.destroy()
+
+    let mut lines: [40]MonoCodeLine = [MonoCodeLine { line_number: 0, text: "" }; 40]
+    let mut i: i64 = 0
+    while i < 40 {
+        lines[i] = MonoCodeLine {
+            line_number: i + 1,
+            text: "fn row_" + fmt_i64(i) + "() { return \"终端 CJK\" }",
+        }
+        i = i + 1
+    }
+    let empty_hi: [0]MonoWordHighlight = []
+    let theme = SurfaceThemeTokens {}
+
+    assert_msg(surf.render_window(0, lines[0..12], empty_hi[0..0], theme), "initial draw")
+    assert_eq(surf.full_draw_frames(), 1)
+
+    assert_msg(surf.render_window(1, lines[1..13], empty_hi[0..0], theme), "scroll +1")
+    assert_msg(surf.render_window(4, lines[4..16], empty_hi[0..0], theme), "scroll +3")
+    assert_msg(surf.render_window(2, lines[2..14], empty_hi[0..0], theme), "scroll -2")
+    assert_eq(surf.scroll_blit_frames(), 3)
+
+    let fresh = MonoCodeSurface.create(48, 12, 4, 13.0, 1.0)
+    defer fresh.destroy()
+    assert_msg(fresh.render_window(2, lines[2..14], empty_hi[0..0], theme), "fresh reference draw")
+    let total_px = builtin.to[i64](surf.width_px() * surf.height_px())
+    let p_a = builtin.lossy_to[i64](surf.rgba_ptr())
+    let p_b = builtin.lossy_to[i64](fresh.rgba_ptr())
+    let mut k: i64 = 0
+    while k < total_px {
+        let a = unsafe { ptr_load[u32](p_a, k) }
+        let b = unsafe { ptr_load[u32](p_b, k) }
+        if a != b {
+            assert_msg(false, "scroll-blit pixel diverged from full-draw reference")
+        }
+        k = k + 1
+    }
+}
+
+fn main() -> void {
+    test_oracle_m_three_band_ring_seam_tape_overlay()
+    test_render_tape_pal_and_image_codecs()
+    test_mono_grid_scroll_blit_invariance()
+}

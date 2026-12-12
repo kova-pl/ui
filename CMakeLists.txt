@@ -246,7 +246,6 @@ foreach(triple IN LISTS kova_runtime_targets)
     install(TARGETS kova_kview_rt ARCHIVE DESTINATION "lib/${triple}" COMPONENT KViewRuntime)
 endforeach()
 
-option(KOVA_UI_WIN32_INBOX_ICU "Use Windows 10/11 inbox icu.dll instead of external ICU on Windows" ON)
 set(KOVA_UI_CANVAS_BACKEND "auto" CACHE STRING "Offscreen canvas raster backend: auto|d2d|cg|cairo")
 set_property(CACHE KOVA_UI_CANVAS_BACKEND PROPERTY STRINGS auto d2d cg cairo)
 
@@ -271,32 +270,6 @@ elseif(NOT _kova_canvas_backend MATCHES "^(d2d|cg|cairo)$")
     message(FATAL_ERROR "Unsupported KOVA_UI_CANVAS_BACKEND='${KOVA_UI_CANVAS_BACKEND}'")
 endif()
 
-if(WIN32 AND KOVA_UI_WIN32_INBOX_ICU)
-    set(_kova_inbox_icu_dir "${CMAKE_CURRENT_BINARY_DIR}/win32_inbox_icu")
-    foreach(_icu_hdr ubidi.h ubrk.h uchar.h unorm2.h ustring.h utext.h utf8.h utf16.h)
-        file(WRITE "${_kova_inbox_icu_dir}/unicode/${_icu_hdr}" "#pragma once\n#include <icu.h>\n")
-    endforeach()
-    if(NOT TARGET ICU::uc)
-        add_library(kova_win32_inbox_icu INTERFACE)
-        target_include_directories(kova_win32_inbox_icu INTERFACE "${_kova_inbox_icu_dir}")
-        target_compile_definitions(kova_win32_inbox_icu INTERFACE
-            KOVA_UI_WIN32_INBOX_ICU=1
-            KOVA_UI_USE_WIN32_INBOX_ICU=1)
-        target_link_libraries(kova_win32_inbox_icu INTERFACE icu)
-        add_library(ICU::uc ALIAS kova_win32_inbox_icu)
-        add_library(ICU::i18n ALIAS kova_win32_inbox_icu)
-    endif()
-else()
-    if(APPLE AND NOT ICU_ROOT)
-        find_path(KOVA_UI_ICU_ROOT NAMES include/unicode/utypes.h
-            PATHS /opt/homebrew/opt/icu4c /usr/local/opt/icu4c NO_DEFAULT_PATH)
-        if(KOVA_UI_ICU_ROOT)
-            set(ICU_ROOT "${KOVA_UI_ICU_ROOT}")
-        endif()
-    endif()
-    find_package(ICU REQUIRED COMPONENTS uc i18n)
-endif()
-
 if(_kova_canvas_backend STREQUAL "cairo" OR KOVA_UI_ENABLE_WEBP)
     find_package(PkgConfig REQUIRED)
 endif()
@@ -307,7 +280,7 @@ if(KOVA_UI_ENABLE_WEBP)
     pkg_check_modules(KOVA_WEBP REQUIRED IMPORTED_TARGET libwebp)
 endif()
 
-# Pure-Kova C11 ABI objects linked into kova_ui (host ABI exports + shared scene compositor core).
+# Pure-Kova C11 ABI objects linked into kova_ui (host ABI exports + SceneCore + TextLayout + Pure-Kova UAX #9/#14/#29).
 set(KOVA_HOST_ABI_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_host_abi_exports${CMAKE_C_OUTPUT_EXTENSION}")
 add_custom_command(
     OUTPUT "${KOVA_HOST_ABI_OBJ}"
@@ -356,13 +329,31 @@ add_custom_command(
 )
 set_source_files_properties("${KOVA_TEXT_LAYOUT_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 
+set(KOVA_UNICODE_UAX_OBJ "${CMAKE_CURRENT_BINARY_DIR}/kova_unicode_uax${CMAKE_C_OUTPUT_EXTENSION}")
+add_custom_command(
+    OUTPUT "${KOVA_UNICODE_UAX_OBJ}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KOVA_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/.kova-cache-b3u"
+        "${KOVA_UI_KOVA_BIN}" build
+        "${PROJECT_SOURCE_DIR}/x/infra/text/unicode_bidi.kova"
+        --emit-obj --export-only --release
+        -o "${KOVA_UNICODE_UAX_OBJ}"
+    DEPENDS
+        "${PROJECT_SOURCE_DIR}/x/infra/text/unicode_bidi.kova"
+        "${PROJECT_SOURCE_DIR}/x/infra/text/unicode_linebreak.kova"
+        "${PROJECT_SOURCE_DIR}/x/infra/text/unicode_grapheme.kova"
+        "${PROJECT_SOURCE_DIR}/x/pal/sys.kova"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    VERBATIM
+)
+set_source_files_properties("${KOVA_UNICODE_UAX_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+
 add_library(kova_ui STATIC
     "${KOVA_HOST_ABI_OBJ}"
     "${KOVA_SCENE_CORE_OBJ}"
     "${KOVA_TEXT_LAYOUT_OBJ}"
+    "${KOVA_UNICODE_UAX_OBJ}"
     src/pal/render_pal.cpp
     src/pal/render_pal_codec.cpp
-    src/pal/unicode_pal_icu.c
     src/pal/sys_pal.c)
 target_include_directories(kova_ui PUBLIC include)
 target_compile_features(kova_ui PUBLIC cxx_std_20)
@@ -370,16 +361,16 @@ if(_kova_canvas_backend STREQUAL "d2d")
     target_sources(kova_ui PRIVATE src/pal/render_pal_d2d.cpp src/pal/text_pal_dwrite.cpp)
     target_compile_definitions(kova_ui PUBLIC KOVA_UI_CANVAS_D2D=1)
     target_link_libraries(kova_ui PUBLIC kova_ui_runtime
-        PRIVATE ICU::uc ICU::i18n Threads::Threads d2d1 dwrite windowscodecs ole32 ${CMAKE_DL_LIBS})
+        PRIVATE Threads::Threads d2d1 dwrite windowscodecs ole32 ${CMAKE_DL_LIBS})
 elseif(APPLE)
     target_sources(kova_ui PRIVATE src/pal/render_pal_cg.mm src/pal/text_pal_coretext.mm)
     set_source_files_properties(src/pal/render_pal_cg.mm src/pal/text_pal_coretext.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(kova_ui PUBLIC kova_ui_runtime
-        PRIVATE ICU::uc ICU::i18n Threads::Threads "-framework Foundation" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO" ${CMAKE_DL_LIBS})
+        PRIVATE Threads::Threads "-framework Foundation" "-framework CoreText" "-framework CoreGraphics" "-framework ImageIO" ${CMAKE_DL_LIBS})
 else()
     target_sources(kova_ui PRIVATE src/pal/render_pal_cairo.cpp src/pal/text_pal_pango.cpp)
     target_link_libraries(kova_ui PUBLIC kova_ui_runtime
-        PRIVATE ICU::uc ICU::i18n Threads::Threads PkgConfig::KOVA_CANVAS ${CMAKE_DL_LIBS})
+        PRIVATE Threads::Threads PkgConfig::KOVA_CANVAS ${CMAKE_DL_LIBS})
 endif()
 if(KOVA_UI_ENABLE_WEBP)
     target_compile_definitions(kova_ui PUBLIC KOVA_UI_HAS_WEBP=1)
