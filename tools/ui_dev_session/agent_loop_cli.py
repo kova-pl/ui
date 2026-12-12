@@ -138,6 +138,8 @@ def classify_cdp_error(method: str, error_obj: dict[str, Any]) -> AgentLoopError
         or "STATE_RESET_REQUIRED" in upper
     ):
         return AgentLoopError(FAILURE_LOAD, msg, cdp_code=code, detail={"method": method})
+    if method == "KovaDev.waitForFrameBarrier" and msg == "FRAME_BARRIER_TIMEOUT: requested build is not live":
+        return AgentLoopError(FAILURE_STALE_TARGET, msg, cdp_code=code, detail={"method": method})
     if "CROSS_WORKTREE" in upper:
         return AgentLoopError(FAILURE_STALE_TARGET, msg, cdp_code=code, detail={"method": method})
     if code == -32004 or "CAPTURE_BACKEND_FAILED" in upper or "STALE_TEXTURE" in upper:

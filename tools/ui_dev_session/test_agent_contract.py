@@ -37,6 +37,13 @@ class AgentContract(unittest.TestCase):
                     self.session.wait_for_build()
                 self.assertIsNone(self.session._last_dom_widgets)
 
+    def test_barrier_failure_class(self):
+        for reason, category in [("requested build is not live", loop.FAILURE_STALE_TARGET),
+                                 ("capture timed out", loop.FAILURE_CAPTURE)]:
+            err = loop.classify_cdp_error("KovaDev.waitForFrameBarrier",
+                                          {"code": -32007, "message": "FRAME_BARRIER_TIMEOUT: " + reason})
+            self.assertEqual(err.failure_class, category)
+
     def test_bad_image(self):
         self.result["image"] = "YWJj"
         with self.assertRaisesRegex(loop.AgentLoopError, "digest"):

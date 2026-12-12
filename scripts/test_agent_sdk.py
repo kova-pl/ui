@@ -37,8 +37,8 @@ async def exercise(path):
             assert names == {"ui.snapshot", "ui.query", "ui.act", "ui.commands",
                              "observe", "dev.refresh", "dev.replay", "dev.diagnose"}
 
-            async def call(name):
-                result = await client.call_tool(name, {})
+            async def call(name, **args):
+                result = await client.call_tool(name, args)
                 assert not result.isError, result
                 return json.loads(result.content[0].text)
 
@@ -61,6 +61,22 @@ async def exercise(path):
             hit = await client.call_tool("dev.diagnose", {"entity_id": diff["changed"][0]["id"]})
             assert json.loads(hit.content[0].text)["span"]["line"] == 7
             assert not (await call("dev.refresh"))["changed"]
+            editable = json.loads(component("Apply"))
+            editable["agent_descriptors"][0].update(
+                component_kind="textbox", actions=[dict(name="set_value", args=[8], callback_import=0)])
+            path.write_text(json.dumps(editable))
+            await call("dev.refresh")
+            commands = await call("ui.commands")
+            assert commands == [dict(ref="c1", action="set_value", policy_kind="Allow", arg_codecs=[8])]
+            request = json.dumps({"steps": [{"ref": "c1", "action": "set_value", "args": ["new title"]}]})
+            assert (await call("dev.replay", request=request))["ok"]
+            assert await call("observe") == []
+            assert (await call("ui.act", request=request))["ok"]
+            assert (await call("ui.snapshot"))[0]["value"] == "new title"
+            events = await call("observe")
+            assert len(events) == 1 and events[0]["value"] == "new title"
+            assert await call("observe", after=events[0]["id"]) == []
+            path.write_text(component("Apply"))
 
 
 def gates(path):
@@ -135,7 +151,32 @@ fn main() -> i64 { return 0 }
             assert artifacts() != old
             receipt = json.loads(result.content[0].text)
             assert receipt["artifact_sha256"] == artifacts() and receipt["mount_us"] > 0, receipt
-    print("Source compilation, rollback and changed KVW1 passed")
+    cold = root / "cold"
+    subprocess.run([EXE, "build", source, "--target=web", "-o", cold], check=True, timeout=60)
+    assert {p.name: p.read_bytes() for p in cold.glob("*.kview")} == {
+        p.name: p.read_bytes() for p in out.glob("*.kview")}
+    assert (cold / "index.html").read_bytes() == (out / "index.html").read_bytes()
+    print("Source refresh and cold build agree on KVW1 and HTML")
+
+
+def accessibility_lint(root):
+    source = root / "affordance.kova"
+    for layout in ["View", "Row"]:
+        source.write_text("""package main
+import x.ui
+pub fn save() -> void {}
+@x.ui.view
+pub fn panel() -> UiNode {
+    return LAYOUT(LAYOUTProps { on_click: Some(save), children: UiChildren.from_slice([
+        Text(TextProps { text: Rx[String].const("Save") })
+    ]) })
+}
+fn main() -> i64 { return 0 }
+""".replace("LAYOUT", layout))
+        proc = subprocess.run([EXE, "lint", source, "--format=json"], capture_output=True,
+                              text=True, timeout=45)
+        assert proc.returncode == 0 and "W1229" in proc.stdout, proc
+    print("Default W1229 caught unnamed interactive View and Row")
 
 
 def png_evidence(root):
@@ -163,5 +204,6 @@ if __name__ == "__main__":
         asyncio.run(asyncio.wait_for(exercise(path), timeout=45))
         gates(path)
         png_evidence(Path(tmp))
-        asyncio.run(asyncio.wait_for(source_refresh(Path(tmp)), timeout=120))
+        asyncio.run(asyncio.wait_for(source_refresh(Path(tmp)), timeout=180))
+        accessibility_lint(Path(tmp))
     print("External MCP client, atomic refresh, component checks and seven negative cases passed")
