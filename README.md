@@ -9,8 +9,98 @@ Pure-Kova user-interface framework, high-performance self-drawn surfaces (`x.ui.
 ## Architecture Highlights
 
 - **100% Pure-Kova Core & Tooling (`x/**`, `cmd/**`)**: Declarative `@view`/`@state` reactive graph, dual-tier text layout cache with Pure-Kova Unicode UAX #9/#14/#29 segmentation (zero ICU), unified 2D `RenderTape` & `MonoGrid` scroll-blit surfaces, `SceneCore` + `VirtualAxSubtree` 64-bit CDP loop, and Pure-Kova `kova-ui` / `kova_ui_sim` / `kova_ui_dev_host` CLIs (zero `yyjson`).
-- **General Self-Drawn Surfaces (`x.ui.surfaces`) & Agent Specializations (`x.ui.agent_views`)**: `VariableVirtualList`, `MonoCodeSurface`, `DiffSurface`, single-canvas `RichDocumentSurface`, `RichInputSurface`, `TimelineLaneSurface`, `SceneAnnotationOverlay`, and `WaveformStripSurface` powering `StreamingMarkdownView`, `AgentTimeline` (`< 1.0 ms` p99 at 4K@120Hz), `StreamingPatchCard`, `AgentPromptComposer`, `AgentTraceWaterfall`, and `ComputerUseOverlay`.
+- **General Self-Drawn Surfaces (`x.ui.surfaces`) & Agent Specializations (`x.ui.agent_views`)**: `VariableVirtualList`, `MonoCodeSurface`, `DiffSurface`, single-canvas `RichDocumentSurface`, `RichInputSurface`, `TimelineLaneSurface`, `SceneAnnotationOverlay`, and `WaveformStripSurface` powering `StreamingMarkdownView`, `AgentTimeline`, `StreamingPatchCard`, `AgentPromptComposer`, `AgentTraceWaterfall`, and `ComputerUseOverlay`.
 - **Frozen C11 Host ABI & Thin 5-OS Shells**: Native C/C++/ObjC++ is ratcheted by `scripts/check_decpp_budget.py --strict` (`src/ <= 5,800 LOC`, `src/ui/ = 0`, `third_party/yyjson = 0`) across macOS AppKit, iOS UIKit, Windows Win32/Direct2D, Linux GTK4/Cairo/Pango, Android JNI, and GPUI/Web/Wasm.
+
+## Agent quick start
+
+Use a matching dev/0.4.6 compiler and SDK. From the checkout root, build the
+tools, write a small component and inspect its first simulated frame.
+
+```sh
+kova build --release -Dnative=false
+export PATH="$PWD/kova-out/bin:$PATH"
+kova-ui vocab --recipes
+mkdir -p kova-out/tutorial
+cd kova-out/tutorial
+cat > main.kova <<'KOVA'
+package main
+import x.ui
+
+@x.ui.view
+pub fn hello() -> UiNode {
+    return Text(TextProps { text: Rx[String].const("Welcome") })
+}
+fn main() -> i64 { return 0 }
+KOVA
+cd ../..
+kova-ui check kova-out/tutorial/main.kova --emit-view-hir=kova-out/tutorial/view.jsonl
+kova-ui lint kova-out/tutorial/main.kova
+kova-ui sim --trace kova-out/tutorial/view.jsonl
+```
+
+Choose a host based on what you want to measure.
+
+| Entry point | What it observes |
+| --- | --- |
+| `kova-ui dev` | Web preview |
+| `kova-ui sim --trace` | Simulated mount operations |
+| `kova-ui mcp --source kova-out/tutorial/main.kova --out kova-out/tutorial/web` | A persistent stdio session with source compilation, KVW1 readback and ViewHIR semantics |
+| `kova_ui_dev_host` | Native CDP subset with DOM, focus, input, frame barriers and screenshot capture |
+
+Configure your MCP client to launch the command above from this checkout.
+Use `ui.snapshot` and `ui.commands` to inspect controls. Static text alone
+can produce an empty control list. Edit Welcome to Updated, save and call
+`dev.refresh`. Compare the artifact SHA-256 with the emitted file. A semantic
+diff covers controls, so a text-only edit can change the artifact without
+changing any controls. A compile failure preserves the live session. A
+successful refresh starts a new simulated session.
+
+For a component with controls, call `ui.query` with
+`{"request":"{\"text\":\"Save\"}"}`. Select a unique ref and an advertised
+action. Pass a JSON-encoded steps array in the request string, for example
+`{"request":"{\"steps\":[{\"ref\":\"c1\",\"action\":\"click\"}]}"}`
+to `ui.act`. Check the receipt and use `observe` with an `after` cursor.
+`dev.replay` uses a fresh mount. Pass a changed node's string ID as
+`entity_id` to `dev.diagnose` for a source span where available.
+File precision alone cannot identify a triggering signal.
+
+Run the executable examples from the checkout root in a Python environment
+with the MCP client installed.
+
+```sh
+python3 -m pip install mcp==1.26.0
+python3 scripts/test_agent_sdk.py
+python3 tools/ui_dev_session/test_agent_contract.py
+python3 tools/ui_dev_session/test_agent_loop_e2e.py kova-out/bin/kova_ui_dev_host
+```
+
+The SDK test creates a two-button case with an expected semantic snapshot,
+edits a real source file and checks rollback. See [the case builder](scripts/test_agent_sdk.py)
+for the exact input to `kova-ui verify --component view.jsonl --cases cases.json`.
+Use the digest of the exact ViewHIR bytes. Each case starts independently.
+The report separates simulator results from supplied rectangles, focus order
+and counters. `cases_passed` alone cannot certify native rendering.
+The native test starts and stops its own host, fills a textbox, clicks a
+button, scrolls and checks the resulting state. Refresh stale handles from
+the latest DOM. Resolve ambiguous names by backend ID. The CDP subset has
+`full_browser_compatible = false` and does not execute JavaScript.
+
+### Repair exercise for a real consumer
+
+In [jihuayu/terminal](https://github.com/jihuayu/terminal), use
+[`cmd/kova_terminal/config.kova`](https://github.com/jihuayu/terminal/blob/main/cmd/kova_terminal/config.kova)
+as the baseline for a theme contrast regression. In a disposable checkout,
+lower one built-in theme's foreground contrast and reproduce a failure with
+`kova run cmd/kova_terminal/config.kova`. Repair the palette, rerun the
+contrast check for every built-in theme and confirm the default stays
+`Kova Dark`. Capture the selected theme before and after a cold start.
+This is a proposed consumer exercise. Record results only after running it.
+
+The historical KOV-622 simulated efficiency figures are withdrawn from
+acceptance criteria. Workbench fixtures and simulator timings describe
+their own workloads. Report device frame times, heap allocations and
+edit latency only from instrumented runs with the workload and build ID.
 
 ## Desktop Build & Verification
 

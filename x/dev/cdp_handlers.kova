@@ -12,6 +12,9 @@
 
 package x.dev.cdp_handlers
 
+import x.view_backend.kview_wire.{KviewModuleView, read_kview_module_view}
+import x.view_backend.view_hir.{sha256_hex_vec}
+import x.tooling.fmt.{read_raw_file_bytes}
 import std.collections.{HashMap, Vec}
 import std.math.{abs_i64, ceil, floor, max_f64, max_i64, min_f64, min_i64, round, sqrt}
 import std.text.{byte_at, byte_len}
@@ -744,6 +747,7 @@ struct EditBatchTraceRecord {
     abi_tag: String,
     build_identity: String,
     writable_output_path: String,
+    artifact_sha256: String = "",
     frozen_files: Vec[FrozenSnapshotFile],
     compiler_diagnostics: Vec[String],
     compile_ms: f64,
@@ -755,7 +759,32 @@ struct EditBatchTraceRecord {
 }
 
 // Unified Mutable Suite Cell
+@io
+fn load_edit_module(path: String, digest: String) -> Result[KviewModuleView, String] {
+    if byte_len(digest) != 64 { return Err("missing artifact digest") }
+    let Some(raw) = read_raw_file_bytes(path) else { return Err("cannot open KVW1") }
+    let bytes = Vec[u8].with_capacity(raw.len())
+    let mut i: i64 = 0
+    while i < raw.len() {
+        bytes.push(raw.at(i) ?? 0)
+        i += 1
+    }
+    raw.destroy()
+    if sha256_hex_vec(bytes) != digest { return Err("KVW1 changed since compilation") }
+    return read_kview_module_view(bytes)
+}
+
 struct CdpHandlersCell {
+    active_module: Option[KviewModuleView] = None,
+    active_path: String = "",
+    active_digest: String = "",
+    active_build: String = "",
+    active_source: String = "",
+    snapshot_session: String = "",
+    snapshot_target: String = "",
+    snapshot_run: String = "",
+    snapshot_revision: i64 = -1,
+    snapshot_hashes: HashMap[i64, String],
     // 1. DOM/AX diagnostics
     diagnostics_enabled: bool,
     protected_instance_ids: HashMap[String, bool],
@@ -869,6 +898,7 @@ pub fn install_all_cdp_handlers(session: DevSession, router: CdpRouter) -> CdpHa
 
     let cell = Vec[CdpHandlersCell].new()
     cell.push(CdpHandlersCell {
+        snapshot_hashes: HashMap[i64, String].new(),
         diagnostics_enabled: false,
         protected_instance_ids: HashMap[String, bool].new(),
         protected_backend_node_ids: HashMap[i64, bool].new(),
@@ -1892,6 +1922,8 @@ fn format_edit_batch_trace_json(r: EditBatchTraceRecord) -> String {
     append_json_escaped(b, r.build_identity)
     sb_str(b, ",\"writableOutputPath\":")
     append_json_escaped(b, r.writable_output_path)
+    sb_str(b, ",\"artifactSha256\":")
+    append_json_escaped(b, r.artifact_sha256)
     sb_str(b, ",\"compileMs\":")
     sb_str(b, fmt_f64_fixed(r.compile_ms, 3))
     sb_str(b, ",\"loadMs\":")
@@ -2806,6 +2838,19 @@ impl CdpHandlerSuite {
     // Domain Dispatchers
     // ------------------------------------------------------------------------
 
+    @io
+    pub fn reload_candidate(self, build: String, revision: String) -> Result[String, String] {
+        let mut st = self.cell.index_get(0)
+        if st.active_build == "" || build != st.active_build || revision != st.active_source {
+            return Err("candidate was not loaded from this edit batch")
+        }
+        let fresh = try load_edit_module(st.active_path, st.active_digest)
+        st.active_module = Some(fresh)
+        let _ = self.cell.set(0, st)
+        return Ok(st.active_digest)
+    }
+
+    @io
     fn dispatch_dom(self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
         if ctx.method == "DOM.enable" {
             let st = self.cell.index_get(0)
@@ -2868,14 +2913,8 @@ impl CdpHandlerSuite {
                 return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: stale backendNodeId")
             }
             let found = nodes.index_get(nidx)
-            if !found.enabled || (found.role != "button" && found.role != "textbox" && found.primitive != "INPUT") {
-                return cdp_err(
-                    CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
-                    "ACTION_OCCLUDED_OR_DISABLED: node is disabled or non-focusable",
-                )
-            }
-            let payload = if found.role == "textbox" || found.primitive == "INPUT" { "input" } else { "button" }
-            let _ = self.session.dispatch(HostMessageEnvelope {
+            let payload = i64_to_str(found.backend_node_id) + ":" + found.instance_id
+            let res = self.session.dispatch(HostMessageEnvelope {
                 application_run_id: ctx.application_run_id,
                 target_id: ctx.target_id,
                 cdp_session_id: ctx.cdp_session_id,
@@ -2883,6 +2922,9 @@ impl CdpHandlerSuite {
                 method: "control.focus",
                 payload: payload,
             })
+            if !res.ok || res.message != "focused=" + payload {
+                return cdp_err(CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, "ACTION_OCCLUDED_OR_DISABLED: focus rejected")
+            }
             return cdp_ok("{}")
         }
 
@@ -2921,6 +2963,79 @@ impl CdpHandlerSuite {
         }
 
         if ctx.method == "DOM.getDocument" {
+            // Opt-in flat snapshot keeps legacy CDP documents unchanged. A
+            // cursor from a different run/session always gets a full baseline.
+            if doc.flag(doc.at(p, "withMetadata")) || doc.is_num(doc.at(p, "since_state_revision")) {
+                let mut cache = self.cell.index_get(0)
+                let rev = self.session.state_revision()
+                let since = doc.i64_or(doc.at(p, "since_state_revision"), -1)
+                let incremental = since >= 0 && since == cache.snapshot_revision &&
+                    cache.snapshot_run == cfg.application_run_id && cache.snapshot_target == ctx.target_id &&
+                    cache.snapshot_session == ctx.cdp_session_id
+                let hashes = HashMap[i64, String].new()
+                let buf = sb_new()
+                sb_str(buf, "{\"state_revision\":" + u64_to_str(rev) + ",\"baseline\":")
+                sb_str(buf, if incremental { "false" } else { "true" })
+                sb_str(buf, ",\"nodes\":[")
+                let mut first = true
+                let mut idx: i64 = 0
+                while idx < nodes.len() {
+                    let n = nodes.index_get(idx)
+                    let prov = n.provenance
+                    let box = compute_viewport_clipped_box(nodes, idx, vw, vh, 1.0)
+                    let item = sb_new()
+                    sb_str(item, "{\"id\":" + json_quote(i64_to_str(n.backend_node_id)))
+                    sb_str(item, ",\"parent\":" + json_quote(i64_to_str(n.parent_backend_node_id)))
+                    sb_str(item, ",\"box\":")
+                    if box.in_clip {
+                        sb_str(item, "[" + fmt_num(box.x) + "," + fmt_num(box.y) + "," +
+                            fmt_num(box.w) + "," + fmt_num(box.h) + "]")
+                    } else { sb_str(item, "null") }
+                    sb_str(item, ",\"provenance\":")
+                    if prov.resolved && !should_redact_node(n, cache.protected_instance_ids, cache.protected_backend_node_ids) {
+                        sb_str(item, "{\"file\":" + json_quote(prov.relative_file) +
+                            ",\"line\":" + u32_to_str(prov.line) + ",\"column\":" + u32_to_str(prov.column) + "}")
+                    } else { sb_str(item, "null") }
+                    sb_str(item, ",\"node\":")
+                    write_dom_node_json(item, nodes, idx, 0, cache.protected_instance_ids, cache.protected_backend_node_ids)
+                    sb_byte(item, 125)
+                    let row = sb_finish(item)
+                    let digest = sha256_hex_str(row)
+                    let _ = hashes.insert(n.backend_node_id, digest)
+                    if !incremental || (cache.snapshot_hashes.get(n.backend_node_id) ?? "") != digest {
+                        if !first { sb_byte(buf, 44) }
+                        first = false
+                        sb_str(buf, row)
+                    }
+                    idx += 1
+                }
+                sb_str(buf, "],\"removed\":[")
+                if incremental {
+                    let ids = cache.snapshot_hashes.keys()
+                    let mut k: i64 = 0
+                    first = true
+                    while k < ids.len() {
+                        let id = ids.index_get(k)
+                        if !hashes.contains(id) {
+                            if !first { sb_byte(buf, 44) }
+                            first = false
+                            append_json_escaped(buf, i64_to_str(id))
+                        }
+                        k += 1
+                    }
+                }
+                sb_str(buf, "]}")
+                if self.session.state_revision() != rev {
+                    return cdp_err(CDP_ERR_FRAME_BARRIER_TIMEOUT, "FRAME_BARRIER_TIMEOUT: changed during snapshot")
+                }
+                cache.snapshot_hashes = hashes
+                cache.snapshot_run = cfg.application_run_id
+                cache.snapshot_target = ctx.target_id
+                cache.snapshot_session = ctx.cdp_session_id
+                cache.snapshot_revision = builtin.lossy_to[i64](rev)
+                let _ = self.cell.set(0, cache)
+                return cdp_ok(sb_finish(buf))
+            }
             let depth = if doc.is_obj(p) && doc.is_num(doc.at(p, "depth")) {
                 doc.i64_or(doc.at(p, "depth"), -1)
             } else {
@@ -5595,6 +5710,65 @@ impl CdpHandlerSuite {
             let req_build = doc.str_val(doc.at(p, "buildIdentity"))
             let cfg = self.session.active_config()
 
+            // A single serialized request owns the capture and the DOM walk.
+            // Historical barriers cannot furnish pixels for a retired build.
+            if doc.flag(doc.at(p, "snapshot")) {
+                if (mode != "latest" && mode != "exact_build") ||
+                   (mode == "exact_build" && (req_build == "" || req_build != cfg.build_identity)) {
+                    return cdp_err(CDP_ERR_FRAME_BARRIER_TIMEOUT, "FRAME_BARRIER_TIMEOUT: requested build is not live")
+                }
+                let before = self.session.frame_id()
+                let cap = self.capture_target_frame(ctx.target_id, ctx.cdp_session_id, default_capture_clip())
+                if !cap.ok { return cdp_err(cap.cdp_error_code, cap.error_code + ": " + cap.diagnostic) }
+                let mut rec = empty_barrier_record()
+                rec.worktree_id = cfg.worktree_id
+                rec.application_run_id = cfg.application_run_id
+                rec.source_revision = cfg.source_revision
+                rec.build_identity = cfg.build_identity
+                rec.target_id = ctx.target_id
+                rec.cdp_session_id = ctx.cdp_session_id
+                rec.code_epoch = cap.code_epoch
+                rec.state_revision = cap.state_revision
+                rec.frame_id = cap.frame_id
+                rec.content_sha256 = cap.png_sha256
+                rec.observation_envelope_json = build_observation_envelope_json(self.session, rec, "applied", "ready")
+                let b = sb_new()
+                sb_str(b, "{\"barrier\":")
+                sb_str(b, format_barrier_record_json(rec))
+                sb_str(b, ",\"frame\":")
+                sb_str(b, format_capture_receipt_json(cap))
+                if doc.flag(doc.at(p, "includeImage")) {
+                    sb_str(b, ",\"image\":")
+                    append_json_escaped(b, cap.base64_png)
+                }
+                if doc.flag(doc.at(p, "includeTree")) {
+                    let nodes = self.session.inspect_scene_nodes(ctx.target_id)
+                    let st = self.cell.index_get(0)
+                    sb_str(b, ",\"root\":{\"nodeId\":1,\"backendNodeId\":1,\"nodeType\":9,\"nodeName\":\"#document\",\"children\":[")
+                    let mut i: i64 = 0
+                    let mut first = true
+                    while i < nodes.len() {
+                        if nodes.index_get(i).parent_backend_node_id == 0 {
+                            if !first { sb_byte(b, 44) }
+                            write_dom_node_json(b, nodes, i, -1, st.protected_instance_ids, st.protected_backend_node_ids)
+                            first = false
+                        }
+                        i += 1
+                    }
+                    sb_str(b, "]}")
+                }
+                sb_byte(b, 125)
+                let live = self.session.active_config()
+                if before != self.session.frame_id() || live.application_run_id != cap.application_run_id ||
+                   live.build_identity != cap.build_identity || self.session.code_epoch() != cap.code_epoch ||
+                   self.session.state_revision() != cap.state_revision ||
+                   self.cell.index_get(0).last_capture_receipt.frame_id != cap.frame_id {
+                    let _ = sb_finish(b)
+                    return cdp_err(CDP_ERR_FRAME_BARRIER_TIMEOUT, "FRAME_BARRIER_TIMEOUT: torn observation")
+                }
+                return cdp_ok(sb_finish(b))
+            }
+
             if self.cell.index_get(0).barrier_ring.len() == 0 &&
                (mode == "latest" || req_build == cfg.build_identity) {
                 let cap = self.capture_target_frame(ctx.target_id, ctx.cdp_session_id, default_capture_clip())
@@ -7065,6 +7239,7 @@ impl CdpHandlerSuite {
             let writable_out = doc.str_val(doc.at(p, "writableOutputPath"))
             let foreign_root = doc.str_val(doc.at(p, "foreignWritableRoot"))
             rec.writable_output_path = writable_out
+            rec.artifact_sha256 = doc.str_val(doc.at(p, "artifactSha256"))
             rec.frame_refreshed = false
 
             if !self.session.is_ready() {
@@ -7173,6 +7348,15 @@ impl CdpHandlerSuite {
             } else {
                 req_bid
             }
+            if byte_len(rec.artifact_sha256) != 64 || byte_len(writable_out) == 0 || !fs_is_file(writable_out) {
+                rec.stage = "rejected"
+                rec.rejection_code = "MISSING_KVIEW"
+                rec.diagnostic = "real KVW1 output and digest required"
+                let _ = st.eb_batches.set(bidx, rec)
+                st = CdpHandlerSuite.push_eb_trace(st, rec)
+                let _ = self.cell.set(0, st)
+                return cdp_ok(format_edit_batch_trace_json(rec))
+            }
             rec.stage = "artifact_ready"
             rec.rejection_code = ""
             rec.diagnostic = "artifact compiled and attributed; awaiting host load & frame composition"
@@ -7280,10 +7464,25 @@ impl CdpHandlerSuite {
                 let mut rec = st.eb_batches.index_get(bidx)
 
                 let t_l0 = unsafe { kova_pal_monotonic_ns() }
+                let candidate = load_edit_module(rec.writable_output_path, rec.artifact_sha256) catch err {
+                    rec.stage = "rejected"
+                    rec.rejection_code = "INVALID_KVIEW"
+                    rec.diagnostic = err
+                    let _ = st.eb_batches.set(bidx, rec)
+                    st = CdpHandlerSuite.push_eb_trace(st, rec)
+                    let _ = self.cell.set(0, st)
+                    li += 1
+                    continue
+                }
+                st.active_module = Some(candidate)
+                st.active_digest = rec.artifact_sha256
+                st.active_path = rec.writable_output_path
+                st.active_build = rec.build_identity
+                st.active_source = rec.source_revision
                 self.session.apply_in_place_code_epoch(rec.source_revision, rec.build_identity, "")
                 let t_l1 = unsafe { kova_pal_monotonic_ns() }
                 let raw_lms = (builtin.lossy_to[f64](t_l1 - t_l0)) / 1000000.0
-                rec.load_ms = max_f64(0.001, raw_lms)
+                rec.load_ms = raw_lms
                 rec.loaded_code_epoch = self.session.code_epoch()
                 rec.stage = "artifact_loaded"
                 rec.frame_refreshed = false
