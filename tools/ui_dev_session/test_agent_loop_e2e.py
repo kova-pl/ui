@@ -91,6 +91,12 @@ def main() -> int:
             assert cli_json["active_build_identity"] == "bld_w4_v1_0001"
 
             # 2. Familiar Agent interaction loop: fill -> click -> scroll -> edit style/callback -> wait -> verify
+            for role, name in (("textbox", "DevTextInput"), ("button", "IncrementButton")):
+                widget = sess._resolve_widget(role=role, name=name)
+                sess._cdp_call("DOM.focus", {"backendNodeId": widget.backend_node_id})
+                focused = [w["backend_node_id"] for w in sess.snapshot(include_full_tree=False)["widgets"]
+                           if w["focused"]]
+                assert focused == [widget.backend_node_id], (role, focused)
             sess.fill("agent_query_v1", name="DevTextInput")
             sess.click(role="button", name="IncrementButton")
             sess.scroll(48.0, name="DevScrollList")
@@ -184,7 +190,7 @@ def main() -> int:
 
             # 3. Verify ALL 6 distinct failure classes!
             # (a) unsupported_capability: Runtime.evaluate MUST NOT be interpreted as Kova code!
-            _expect_failure(lambda: sess.evaluate_js("1 + 1"), al.FAILURE_UNSUPPORTED)
+            _expect_failure(lambda: sess._cdp_call("Runtime.evaluate", {"expression": "1 + 1"}), al.FAILURE_UNSUPPORTED)
 
             # (b) compile_failed: rejected without corrupting running build bld_w4_v2_0002
             _expect_failure(

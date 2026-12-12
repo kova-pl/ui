@@ -257,6 +257,90 @@ fn parse_ppm_positive_u32(tok: String, field: String) -> Result[i64, String] {
     return Ok(acc)
 }
 
+fn png_word(data: Bytes, off: i64) -> u32 {
+    return ((data.at(off) ?? 0) as u32) << 24 |
+        ((data.at(off + 1) ?? 0) as u32) << 16 |
+        ((data.at(off + 2) ?? 0) as u32) << 8 |
+        ((data.at(off + 3) ?? 0) as u32)
+}
+
+fn png_crc_ok(data: Bytes, offset: i64, size: i64) -> bool {
+    let mut crc: u32 = 0xffffffff
+    let mut i = offset
+    while i < offset + size {
+        crc = crc ^ ((data.at(i) ?? 0) as u32)
+        let mut bit: i64 = 0
+        while bit < 8 {
+            let mask: u32 = if (crc & 1) == 1 { 0xedb88320 } else { 0 }
+            crc = (crc >> 1) ^ mask
+            bit += 1
+        }
+        i += 1
+    }
+    return (crc ^ 0xffffffff) == png_word(data, offset + size)
+}
+
+// Decode exactly the representation emitted by kova_pal_encode_png_rgba:
+// RGBA8, one IDAT, stored DEFLATE blocks, filter 0. Reject all other profiles.
+pub fn decode_evidence_bytes(id: String, path: String, data: Bytes) -> Result[VisualArtifact, String] {
+    if path_ext(path) != ".png" { return decode_ppm_bytes(id, path, data) }
+    if data.len() < 73 || png_word(data, 0) != 0x89504e47 || png_word(data, 4) != 0x0d0a1a0a ||
+       png_word(data, 8) != 13 || png_word(data, 12) != 0x49484452 ||
+       png_word(data, 24) != 0x08060000 || (data.at(28) ?? 1) != 0 || !png_crc_ok(data, 12, 17) {
+        return Err("invalid PAL PNG header")
+    }
+    let w = png_word(data, 16) as i64
+    let h = png_word(data, 20) as i64
+    let zlen = png_word(data, 33) as i64
+    if h == 0 || w == 0 || w > 33554432 / h || zlen + 57 != data.len() ||
+       png_word(data, 37) != 0x49444154 || !png_crc_ok(data, 37, zlen + 4) ||
+       png_word(data, 45 + zlen) != 0 || png_word(data, 49 + zlen) != 0x49454e44 ||
+       !png_crc_ok(data, 49 + zlen, 4) || (data.at(41) ?? 0) != 120 || (data.at(42) ?? 0) != 1 {
+        return Err("invalid PAL PNG chunks")
+    }
+    let stride = w * 4 + 1
+    let total = stride * h
+    if zlen != 6 + total + 5 * ((total + 65534) / 65535) { return Err("invalid IDAT length") }
+    let pixels = Vec[SrgbSample].with_capacity(w * h)
+    let mut pos: i64 = 43
+    let mut i: i64 = 0
+    let mut a: u32 = 1
+    let mut b: u32 = 0
+    let mut r: u16 = 0
+    let mut g: u16 = 0
+    let mut blue: u16 = 0
+    while i < total {
+        if i % 65535 == 0 {
+            let n = if total - i < 65535 { total - i } else { 65535 }
+            let final_flag: u8 = if i + n == total { 1 } else { 0 }
+            let size = ((data.at(pos + 1) ?? 0) as i64) + ((data.at(pos + 2) ?? 0) as i64) * 256
+            let inv = ((data.at(pos + 3) ?? 0) as i64) + ((data.at(pos + 4) ?? 0) as i64) * 256
+            if (data.at(pos) ?? 255) != final_flag || size != n || inv + n != 65535 {
+                return Err("invalid stored block")
+            }
+            pos += 5
+        }
+        let byte = data.at(pos) ?? 0
+        a = (a + (byte as u32)) % 65521
+        b = (b + a) % 65521
+        let x = i % stride
+        if x == 0 {
+            if byte != 0 { return Err("unsupported PNG filter") }
+        } else if x % 4 == 1 { r = byte as u16 }
+        else if x % 4 == 2 { g = byte as u16 }
+        else if x % 4 == 3 { blue = byte as u16 }
+        else {
+            // Evidence comparison uses opaque sRGB samples.
+            if byte != 255 { return Err("transparent evidence requires a reference background") }
+            pixels.push(SrgbSample { r: r, g: g, b: blue })
+        }
+        pos += 1
+        i += 1
+    }
+    if ((b << 16) | a) != png_word(data, pos) { return Err("invalid PNG Adler checksum") }
+    return Ok(VisualArtifact { id: id, path: path, width: w, height: h, pixels: pixels, max_value: 255 })
+}
+
 pub fn decode_ppm_bytes(id: String, path: String, bytes: Bytes) -> Result[VisualArtifact, String] {
     let n = bytes.len()
     let magic = try ppm_next_token(bytes, 0)
@@ -657,14 +741,14 @@ fn load_evidence_inputs(inp: EvidenceInput, out: Vec[VisualArtifact]) -> Result[
         while i < entries.len() {
             let name = entries.index_get(i)
             let full = tl_path_join(inp.path, name)
-            if fs_is_file(full) && path_ext(name) == ".ppm" {
+            if fs_is_file(full) && (path_ext(name) == ".ppm" || path_ext(name) == ".png") {
                 files.push(full)
             }
             i = i + 1
         }
         files.sort_by(|a, b| str_lt(a, b))
         if files.is_empty() {
-            return Err("no PPM files in " + inp.path)
+            return Err("no PAL PNG or PPM files in " + inp.path)
         }
         let mut k: i64 = 0
         while k < files.len() {
@@ -672,7 +756,7 @@ fn load_evidence_inputs(inp: EvidenceInput, out: Vec[VisualArtifact]) -> Result[
             let Some(raw) = read_raw_file_bytes(file) else {
                 return Err("cannot open " + file)
             }
-            let art = decode_ppm_bytes(inp.id + "/" + default_evidence_id(file), file, raw) catch err {
+            let art = decode_evidence_bytes(inp.id + "/" + default_evidence_id(file), file, raw) catch err {
                 raw.destroy()
                 return Err(err)
             }
@@ -688,7 +772,7 @@ fn load_evidence_inputs(inp: EvidenceInput, out: Vec[VisualArtifact]) -> Result[
     let Some(raw) = read_raw_file_bytes(inp.path) else {
         return Err("cannot open " + inp.path)
     }
-    let art = decode_ppm_bytes(inp.id, inp.path, raw) catch err {
+    let art = decode_evidence_bytes(inp.id, inp.path, raw) catch err {
         raw.destroy()
         return Err(err)
     }
@@ -702,7 +786,7 @@ pub fn run_evidence(args: Vec[String]) -> i32 {
     let usage =
         "usage: kova-ui evidence --reference <id=path> --candidate <id=path> [--threshold=<dE00>] [--format=json|text]\n" +
         "       kova-ui evidence <reference.ppm> <candidate.ppm> [--format=json]\n\n" +
-        "Each path may be a P6 PPM file or a directory of PPM files. Repeated\n" +
+        "Each path may be a PAL PNG, P6 PPM or directory of either. Repeated\n" +
         "--reference/--candidate flags form a rectangular matrix. The first\n" +
         "positional form is shorthand for one reference and one candidate.\n"
 
