@@ -9,7 +9,7 @@ from pathlib import Path
 
 def main(compiler: str) -> None:
     sources = {
-        path for root in (Path("x/ui"), Path("x/infra")) for path in root.rglob("*.kova")
+        path for root in (Path("x/app"), Path("x/ui"), Path("x/infra")) for path in root.rglob("*.kova")
     }
     if not sources:
         raise SystemExit("No UI or App Infra package sources found")

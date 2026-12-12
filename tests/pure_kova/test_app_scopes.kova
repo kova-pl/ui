@@ -1,0 +1,143 @@
+//! Lifecycle examples use only public API and std. No network or host needed.
+package tests.pure_kova.test_app_scopes
+
+import std.sync.{Completion}
+import std.task.{TaskMgr}
+import x.app.scope.{AppScopes, Scoped, ScopePhase, ScopeKind}
+
+struct Services { timeout_ms: i64 }
+
+fn request_timeout(ctx: Scoped[Services]) -> i64 { return ctx.services.timeout_ms }
+
+@io
+fn web_request() -> void {
+    let app = AppScopes.create(4, 2) catch { assert_msg(false, "init"); return }
+    let root = app.root()
+    assert(app.open(root, ScopeKind.Transaction).is_err())
+    let request = app.open(root, ScopeKind.Request) catch { assert_msg(false, "request"); return }
+    let ctx = Scoped[Services] { scope: request, services: Services { timeout_ms: 50 } }
+    assert_eq(request_timeout(ctx), 50)
+    let tx = app.open(request, ScopeKind.Transaction) catch { assert_msg(false, "transaction"); return }
+    let job = app.admit(tx) catch { assert_msg(false, "admission"); return }
+    assert(app.claim(request, job).is_err())
+    assert(app.claim(tx, job).is_ok())
+    assert(app.claim(tx, job).is_err())
+    assert(app.close(request))
+    assert(app.close(request))
+    assert(!app.is_open(tx))
+    assert(app.admit(tx).is_err())
+    assert(app.open(request, ScopeKind.Operation).is_err())
+    assert(app.retire(tx).is_err())
+    assert(app.retire(request).is_err())
+    assert(app.finish(job))
+    assert(!app.finish(job))
+    assert(app.retire(tx).is_ok())
+    let snap = app.snapshot(request) ?? { assert_msg(false, "lost request"); return }
+    assert(snap.phase == ScopePhase.Quiet && snap.children == 0)
+    assert(app.retire(request).is_ok())
+    assert(app.close(root))
+    assert(app.retire(root).is_ok())
+    app.destroy()
+}
+
+@io
+fn ssh_session() -> void {
+    let app = AppScopes.create(4, 2) catch { assert_msg(false, "init"); return }
+    let conn = app.open(app.root(), ScopeKind.Connection) catch { assert_msg(false, "connect"); return }
+    let session = app.open(conn, ScopeKind.Session) catch { assert_msg(false, "login"); return }
+    let pane = app.open(session, ScopeKind.Component) catch { assert_msg(false, "pane"); return }
+    assert(app.open(session, ScopeKind.Component).is_err())
+    let old = app.admit_latest(pane) catch { assert_msg(false, "old"); return }
+    let latest = app.admit_latest(pane) catch { assert_msg(false, "latest"); return }
+    assert(app.admit_latest(pane).is_err())
+    assert(app.claim(pane, latest).is_ok())
+    assert(app.finish(latest))
+    assert(app.claim(pane, old).is_err())
+    let late = app.admit(pane) catch { assert_msg(false, "late"); return }
+    assert(!app.finish(latest))
+    let before = app.snapshot(pane) ?? { assert_msg(false, "pane"); return }
+    assert_eq(before.pending, 2)
+    assert(app.close(conn))
+    assert(app.claim(pane, late).is_err())
+    assert(app.finish(old))
+    assert(app.retire(pane).is_err())
+    assert(app.finish(late))
+    assert(app.retire(pane).is_ok())
+    assert(app.retire(session).is_ok())
+    assert(app.retire(conn).is_ok())
+    let fresh = app.open(app.root(), ScopeKind.Session) catch { assert_msg(false, "reconnect"); return }
+    assert(!app.close(conn))
+    assert(app.is_open(fresh))
+    assert(app.close(app.root()))
+    assert(app.retire(fresh).is_ok())
+    assert(app.retire(app.root()).is_ok())
+    app.destroy()
+}
+
+@io
+fn isolation() -> void {
+    assert(AppScopes.create(0, 1).is_err())
+    assert(AppScopes.create(1, 4294967297).is_err())
+    let a = AppScopes.create(2, 1) catch { assert_msg(false, "a"); return }
+    let b = AppScopes.create(2, 1) catch { assert_msg(false, "b"); return }
+    let first = a.admit(a.root()) catch { assert_msg(false, "a"); return }
+    let second = b.admit(b.root()) catch { assert_msg(false, "b"); return }
+    assert(!a.close(b.root()))
+    assert(!a.finish(second))
+    assert(a.claim(b.root(), first).is_err())
+    assert(a.finish(first))
+    assert(b.finish(second))
+    let mut i: i64 = 0
+    while i < 1000 {
+        let child = a.open(a.root(), ScopeKind.Request) catch { assert_msg(false, "slot leaked"); return }
+        let ticket = a.admit(child) catch { assert_msg(false, "admission leaked"); return }
+        assert(!a.finish(first))
+        assert(a.finish(ticket))
+        assert(a.close(child))
+        assert(a.retire(child).is_ok())
+        i += 1
+    }
+    assert(a.close(a.root()) && b.close(b.root()))
+    assert(a.retire(a.root()).is_ok() && b.retire(b.root()).is_ok())
+    a.destroy()
+    b.destroy()
+}
+
+// The worker signals readiness before releasing external access. Only the
+// second task touches the owner state until join. No timers or scheduling bets.
+@io
+fn external_access() -> void {
+    let tasks = TaskMgr.local(2)
+    defer tasks.destroy()
+    let ready = Completion.create()
+    defer ready.destroy()
+    let release = Completion.create()
+    defer release.destroy()
+    let app = AppScopes.create(2, 1) catch { assert(false); return }
+    let request = app.open(app.root(), ScopeKind.Request) catch { assert(false); return }
+    let ticket = app.admit(request) catch { assert(false); return }
+    tasks.spawn(move || {
+        ready.complete()
+        release.wait() catch { assert(false) }
+    }) catch { assert(false) }
+    tasks.spawn(move || {
+        ready.wait() catch { assert(false) }
+        assert(app.claim(request, ticket).is_ok())
+        assert(app.close(request))
+        assert(app.retire(request).is_err())
+        release.complete()
+    }) catch { assert(false) }
+    assert(tasks.join(0))
+    assert(app.finish(ticket))
+    assert(app.retire(request).is_ok())
+    assert(app.close(app.root()))
+    assert(app.retire(app.root()).is_ok())
+    app.destroy()
+}
+
+fn main() -> void {
+    external_access()
+    web_request()
+    ssh_session()
+    isolation()
+}
