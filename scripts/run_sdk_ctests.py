@@ -9,6 +9,12 @@ from pathlib import Path
 
 # Keep this list independent of CMake registration so missing tests fail CI.
 SDK_TESTS = {
+    "kova_supervisor_tests",
+    "kova_handoff_tests",
+    "kova_handoff_rejections",
+    "kova_app_scopes_tests",
+    "kova_hybrid_sdk_tests",
+    "kova_hybrid_component_tests",
     "kova_kview_runtime_link",
     "kova_pure_cdp_dev_host_tests",
     "kova_pure_scene_core_tests",

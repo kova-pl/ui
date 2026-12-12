@@ -55,6 +55,14 @@ add_executable(kova_stage1_state_snap_migration
 target_link_libraries(kova_stage1_state_snap_migration PRIVATE kova_ui_runtime)
 
 # Pure-Kova Comprehensive Unit, CLI, Clock/Controller & Packaging Test Suites (zero yyjson / zero C++ KovaClient).
+add_test(NAME kova_handoff_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_handoff.kova")
+set_tests_properties(kova_handoff_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
+add_test(NAME kova_supervisor_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_supervisor.kova")
+set_tests_properties(kova_supervisor_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
+add_test(NAME kova_app_scopes_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_app_scopes.kova")
 add_test(NAME kova_pure_view_backend_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_view_backend.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
@@ -66,6 +74,9 @@ add_test(NAME kova_pure_cdp_dev_host_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 add_test(NAME kova_pure_scene_core_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_scene_core.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+add_test(NAME kova_hybrid_sdk_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${PROJECT_SOURCE_DIR}/examples/hybrid_chart/main.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 add_test(NAME kova_pure_tui_workbench_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_tui_workbench.kova"
@@ -80,10 +91,12 @@ add_test(NAME test_ui_package_cli COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_package_evidence.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 set_tests_properties(
+    kova_app_scopes_tests
     kova_pure_view_backend_tests
     kova_pure_tooling_cli_tests
     kova_pure_cdp_dev_host_tests
     kova_pure_scene_core_tests
+    kova_hybrid_sdk_tests
     kova_pure_tui_workbench_tests
     kova_ui_clock_controller_tests
     kova_ui_fmt_lint_tests
@@ -130,6 +143,10 @@ else()
     list(APPEND kova_ui_pal_link_args "--link-lib=-lstdc++" "--link-lib=-lm")
 endif()
 
+add_test(NAME kova_hybrid_component_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_hybrid.kova" ${kova_ui_pal_link_args})
+set_tests_properties(kova_hybrid_component_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
 add_test(NAME kova_ui_canvas_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_canvas_and_mono_grid.kova" ${kova_ui_pal_link_args})
 add_test(NAME kova_surface_variable_list_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
@@ -320,3 +337,6 @@ add_test(NAME kova_surfaces_contracts_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 set_tests_properties(kova_surfaces_contracts_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 90
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_handoff_rejections COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/negative/check_handoff.py" "${KOVA_UI_KOVA_BIN}")
