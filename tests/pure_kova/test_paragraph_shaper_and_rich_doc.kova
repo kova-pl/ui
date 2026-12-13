@@ -1,0 +1,347 @@
+//! Out-of-tree pure-Kova verification suite for Wave B (`KOV-1664`):
+//! - `x.ui.paragraph_shaper`: multi-line soft wrap (`\n`, ASCII word wrap, CJK inter-char wrap,
+//!   over-long token fallback), multi-span `ParaTextSpan`, indivisible `ParaInlineBoxSpec` (`AtomicChip`),
+//!   `hit_test_point`, UTF-8/UTF-16 `PureBoxAwareImeGeometry`, cross-line `selection_rects_for_range`,
+//!   and dual-tier `RetainedImmutable(2048)` + `TransientStream(4)` LRU cache;
+//! - `x.ui.surfaces.{rich_doc_model,doc_selection,rich_doc_surface,rich_input_surface}` + `PaintComponent`;
+//! - `x.ui.agent_views.{md_stream,markdown_view,composer,patch_card,timeline}` compiled out-of-tree
+//!   solely against installed `desktop-sdk/` packages.
+package main
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_len, contains}
+import x.app.scope.{AppScopes}
+import x.ui.{FontInstance, FontSpec, PrimitiveKind, ReactiveGraph, WriteCtx}
+import x.ui.agent_views.composer.{AgentPromptComposer}
+import x.ui.agent_views.markdown_view.{StreamingMarkdownView}
+import x.ui.agent_views.md_stream.{KovaStreamMarkdown, MAX_ACTIVE_FENCE_LINES}
+import x.ui.agent_views.patch_card.{HunkDecision, StreamingPatchCard}
+import x.ui.agent_views.timeline.{AgentTimeline, AgentTurnKind}
+import x.ui.desktop.{Availability, Backend, DesktopWindow, HostReport}
+import x.ui.hybrid.{Extent, HostCapabilities}
+import x.ui.paragraph_shaper.{
+    ParaByteRange,
+    ParaInlineBoxSpec,
+    PureParagraphCacheTier,
+    PureParagraphCache,
+    PureParagraph,
+    ParaStrutMetrics,
+    PureTextBackend,
+    ParaTextSpan,
+    fnv1a_para_hash,
+    utf16_offset_to_utf8_byte,
+    utf8_byte_to_utf16_offset,
+}
+import x.ui.surfaces.doc_selection.{expand_document_click_selection}
+import x.ui.surfaces.rich_doc_model.{RichDocBlock}
+import x.ui.surfaces.rich_doc_surface.{
+    RichDocPaintProps,
+    RichDocumentSurface,
+    rich_document_paint_component,
+}
+import x.ui.surfaces.rich_input_surface.{
+    RichInputPaintProps,
+    RichInputSurface,
+    rich_input_paint_component,
+}
+import x.ui.surfaces.types.{
+    SurfaceRect,
+    SurfaceSelectionPoint,
+    SurfaceSelectionRange,
+    SurfaceThemeTokens,
+    ViewportWindowY,
+}
+import x.ui.text_shaper.{TextShaper}
+import x.ui.workbench.diff_state.{DiffMode}
+
+fn abs_f32(v: f32) -> f32 {
+    return if v < 0.0 { 0.0 - v } else { v }
+}
+
+@io
+fn test_paragraph_shaper_wrap_hittest_and_cache() -> void {
+    let fb = Vec[String].new()
+    fb.push("Noto Sans CJK SC")
+    fb.push("Noto Color Emoji")
+    let font = FontInstance.create(FontSpec {
+        primary_family: "Inter",
+        fallbacks: fb,
+        size_pt: 14.0,
+        dpi_scale: 1.0,
+    })
+    let shaper = TextShaper.create_default(font)
+
+    // 1. Mixed CJK + ASCII + Emoji + AtomicChip soft-wrapping & hard `\n`
+    let sample = "Hello Kova多行段落排版引擎支持内联胶囊与自动软折行 🚀\nSecond line after hard break"
+    let n_u32 = builtin.lossy_to[u32](byte_len(sample))
+    let spans = Vec[ParaTextSpan].new()
+    defer spans.destroy()
+    spans.push(ParaTextSpan { byte_range: ParaByteRange { start: 0, end: 10 }, font_size: 15.0, weight: 700, fg_rgba: 0x38bdf8ff })
+    spans.push(ParaTextSpan { byte_range: ParaByteRange { start: 10, end: n_u32 }, font_size: 14.0, weight: 400, fg_rgba: 0xe2e8f0ff })
+    let chip_boxes = Vec[ParaInlineBoxSpec].new()
+    defer chip_boxes.destroy()
+    chip_boxes.push(ParaInlineBoxSpec { byte_offset: 10, width: 68.0, ascent: 13.0, descent: 3.0 })
+    let strut = ParaStrutMetrics { min_ascent: 12.0, min_descent: 3.5, enabled: true }
+
+    let para = PureParagraph.shape(font, shaper, sample, spans, chip_boxes, 180.0, strut) catch {
+        assert(false)
+        return
+    }
+    assert_msg(para.line_count() >= 4, "L91")
+    assert_msg(para.bounds().h > 60.0, "L92")
+    let chip_r = para.inline_box_rect(0)
+    assert_msg(abs_f32(chip_r.w - 68.0) < 0.01 && chip_r.h >= 15.5, "L94")
+
+    // Caret with trailing_affinity=true sits to the right of the 68px AtomicChip at byte 10,
+    // whereas trailing_affinity=false sits at its leading edge.
+    let u16_at_chip = utf8_byte_to_utf16_offset(sample, 10)
+    let cm_lead = para.caret_metrics(u16_at_chip, false)
+    let cm_trail = para.caret_metrics(u16_at_chip, true)
+    assert_msg(cm_trail.rect.x > cm_lead.rect.x || cm_trail.line_index > cm_lead.line_index, "L101")
+
+    // Hit-testing round-trip on line 0 and last line
+    let hit0 = para.hit_test_point(1.0, 2.0)
+    assert_msg(hit0 == 0, "L105")
+    let hit_last = para.hit_test_point(40.0, para.bounds().h - 3.0)
+    assert_msg(hit_last > 30 && hit_last <= n_u32, "L107")
+
+    // Multi-line selection rectangles across wrapped lines
+    let sel_rects = para.selection_rects_for_range(0, n_u32)
+    assert_msg(sel_rects.len() >= 3, "L111")
+    sel_rects.destroy()
+
+    // Over-long unbroken ASCII token character-level fallback wrap
+    let long_tok = "supercalifragilisticexpialidocious_unbroken_identifier_token"
+    let long_sp = Vec[ParaTextSpan].new()
+    defer long_sp.destroy()
+    long_sp.push(ParaTextSpan {
+        byte_range: ParaByteRange { start: 0, end: builtin.lossy_to[u32](byte_len(long_tok)) },
+        font_size: 14.0,
+    })
+    let empty_bx = Vec[ParaInlineBoxSpec].new()
+    defer empty_bx.destroy()
+    let p_long = PureParagraph.shape(font, shaper, long_tok, long_sp, empty_bx, 110.0, strut) catch {
+        assert(false)
+        return
+    }
+    assert_msg(p_long.line_count() >= 3, "L128")
+    p_long.destroy()
+    para.destroy()
+
+    // 2. Dual-tier cache: bounded LRU eviction on small capacity + zero Retained eviction from TransientStream(4)
+    let small_cache = PureParagraphCache.create(6, PureTextBackend.Deterministic)
+    let mut ci: i64 = 0
+    while ci < 9 {
+        let txt = "Immutable block #" + fmt_i64(ci)
+        let sp1 = Vec[ParaTextSpan].new()
+        sp1.push(ParaTextSpan {
+            byte_range: ParaByteRange { start: 0, end: builtin.lossy_to[u32](byte_len(txt)) },
+            font_size: 14.0,
+        })
+        let _ = small_cache.shape_tiered(
+            PureParagraphCacheTier.RetainedImmutable { precomputed_hash: fnv1a_para_hash(txt) },
+            txt,
+            sp1,
+            empty_bx,
+            200.0,
+            strut,
+        ) catch { sp1.destroy(); assert(false); return }
+        sp1.destroy()
+        ci = ci + 1
+    }
+    assert_msg(small_cache.retained_len() == 6 && small_cache.retained_evictions() == 3, "L153")
+    let ev_before_stream = small_cache.retained_evictions()
+    let mut rev: u32 = 1
+    while rev <= 16 {
+        let stxt = "Streaming delta " + fmt_i64(builtin.to[i64](rev))
+        let sp_s = Vec[ParaTextSpan].new()
+        sp_s.push(ParaTextSpan {
+            byte_range: ParaByteRange { start: 0, end: builtin.lossy_to[u32](byte_len(stxt)) },
+            font_size: 14.0,
+        })
+        let _ = small_cache.shape_tiered(
+            PureParagraphCacheTier.TransientStream { revision: rev, slot_hint: builtin.lossy_to[u8](rev & 3) },
+            stxt,
+            sp_s,
+            empty_bx,
+            200.0,
+            strut,
+        ) catch { sp_s.destroy(); assert(false); return }
+        sp_s.destroy()
+        rev = rev + 1
+    }
+    assert_msg(small_cache.retained_evictions() == ev_before_stream && small_cache.transient_shapes() == 16, "L174")
+
+    // UTF-16 <-> UTF-8 surrogate boundary safety on 4-byte emoji
+    let emoji_str = "A🚀中"
+    assert_msg(utf8_byte_to_utf16_offset(emoji_str, 1) == 1, "L178")
+    assert_msg(utf8_byte_to_utf16_offset(emoji_str, 5) == 3, "L179")
+    // Mid-surrogate offset 2 clamps safely to byte 1 (start of 🚀)
+    assert_msg(utf16_offset_to_utf8_byte(emoji_str, 2) == 1, "L181")
+    assert_msg(utf16_offset_to_utf8_byte(emoji_str, 3) == 5, "L182")
+
+    small_cache.destroy()
+    shaper.destroy()
+    font.destroy()
+    fb.destroy()
+}
+
+@io
+fn test_rich_surfaces_and_agent_views_out_of_tree(graph: WriteCtx, app: AppScopes) -> void {
+    let theme = SurfaceThemeTokens {}
+
+    // 1. RichDocumentSurface + double/triple-click selection + hit-test + PaintComponent
+    let doc_surf = RichDocumentSurface.create(520.0, 280, PureTextBackend.Deterministic)
+    let blocks = Vec[RichDocBlock].new()
+    blocks.push(RichDocBlock.heading(1, 2, "Wave B 纯 Kova 富文档", 14.0, true, 1))
+    let mut blk_p = RichDocBlock.paragraph(2, "支持双层缓存与行内引用  及公式 .", 14.0, true, 1)
+    blk_p = blk_p.add_citation_pill(1, 33, "[2.1]", "https://kova.dev/2.1")
+    blk_p = blk_p.add_inline_math_fallback(2, 43, "O(1)")
+    blocks.push(blk_p)
+    blocks.push(RichDocBlock.code_fence(3, "kova", "let ok = true", true, 13.0, 1))
+
+    let win = ViewportWindowY { top_y: 0.0, bottom_y: 280.0, overscan_px: 40.0 }
+    let (rec_doc, out_doc) = doc_surf.record_window(blocks, win, theme) catch { assert(false); return }
+    assert_msg(rec_doc.tape_len() > 64 && out_doc.drawn_block_count == 3, "L206")
+    rec_doc.destroy()
+    out_doc.destroy()
+
+    let hit_pt = doc_surf.hit_test(blocks, 24.0, 12.0, theme)
+    assert_msg(hit_pt.block_index == 0, "L211")
+    let btexts = Vec[String].new()
+    btexts.push(blocks.index_get(0).text)
+    btexts.push(blocks.index_get(1).text)
+    btexts.push(blocks.index_get(2).text)
+    let word_sel = expand_document_click_selection(
+        btexts,
+        SurfaceSelectionPoint { block_index: 0, utf16_offset: 1 },
+        2,
+    )
+    assert_msg(!word_sel.is_empty(), "L221")
+    doc_surf.set_selection(SurfaceSelectionRange {
+        anchor: SurfaceSelectionPoint { block_index: 0, utf16_offset: 0 },
+        focus: SurfaceSelectionPoint { block_index: 0, utf16_offset: 6 },
+    })
+    assert_msg(doc_surf.copy_selected_text(blocks) == "Wave B", "L226")
+    btexts.destroy()
+
+    // 2. RichInputSurface + AtomicChip + IME preedit underline + hit_test_caret + PaintComponent
+    let inp_surf = RichInputSurface.create(360.0, 38.0, 110.0, 14.0, PureTextBackend.Deterministic)
+    let world = SurfaceRect { x: 20.0, y: 400.0, w: 360.0, h: 38.0 }
+    let vp = SurfaceRect { x: 0.0, y: 0.0, w: 1280.0, h: 800.0 }
+    inp_surf.insert_text("检查 ")
+    let s0 = inp_surf.layout_and_paint(world, vp, theme)
+    let _ = inp_surf.insert_atomic_chip(64, "@paragraph_shaper.kova", "x/ui/paragraph_shaper.kova", 92.0)
+    let s1 = inp_surf.layout_and_paint(world, vp, theme)
+    assert_msg(abs_f32((s1.ime_geometry.ime_candidate_anchor.x - s0.ime_geometry.ime_candidate_anchor.x) - 92.0) < 1.0, "L237")
+
+    inp_surf.set_ime_composition("shuru", 5)
+    let (rec_ime, s_ime) = inp_surf.record_input(world, vp, theme) catch { assert(false); return }
+    assert_msg(s_ime.ime_preedit == "shuru" && rec_ime.tape_len() > 64, "L241")
+    rec_ime.destroy()
+    inp_surf.commit_ime_composition("输入完成")
+    assert_msg(inp_surf.ime_preedit() == "" && contains(inp_surf.text(), "输入完成"), "L244")
+    let _ = inp_surf.hit_test_caret(12.0, 14.0)
+
+    // Mount both PaintComponents on Headless DesktopWindow
+    let report = HostReport {
+        backend: Backend.Headless,
+        recording: Availability.Available,
+        font_metrics: Availability.Available,
+    }
+    let dwin = DesktopWindow.attach(app, graph, Backend.Headless, Some(report)) catch { assert(false); return }
+    let caps = HostCapabilities { accelerated: true, can_overlay_native: true }
+
+    let placed_doc = rich_document_paint_component().build().place(
+        dwin.mount,
+        RichDocPaintProps { surface: doc_surf, blocks: blocks, window: win, theme: theme },
+        Extent { width: 520, height: 280 },
+        caps,
+    ) catch { assert(false); return }
+    assert_msg(placed_doc.node.kind == PrimitiveKind.Canvas, "L262")
+    let doc_tape = placed_doc.record() catch { assert(false); return }
+    assert_msg(doc_tape.len() > 64, "L264")
+    doc_tape.destroy()
+
+    let placed_inp = rich_input_paint_component().build().place(
+        dwin.mount,
+        RichInputPaintProps { surface: inp_surf, node_world_bounds: world, viewport_bounds: vp, theme: theme },
+        Extent { width: 360, height: 42 },
+        caps,
+    ) catch { assert(false); return }
+    let inp_tape = placed_inp.record() catch { assert(false); return }
+    assert_msg(inp_tape.len() > 48, "L274")
+    inp_tape.destroy()
+    assert_msg(dwin.close() && dwin.detach().is_ok(), "L276")
+
+    let mut bi: i64 = 0
+    while bi < blocks.len() {
+        blocks.index_get(bi).destroy()
+        bi = bi + 1
+    }
+    blocks.destroy()
+    inp_surf.destroy()
+    doc_surf.destroy()
+
+    // 3. Out-of-tree Agent Views (`KovaStreamMarkdown`, `StreamingMarkdownView`, `AgentPromptComposer`, `StreamingPatchCard`, `AgentTimeline`)
+    assert_msg(MAX_ACTIVE_FENCE_LINES == 48, "L288")
+    let md = KovaStreamMarkdown.create(14.0, 13.0)
+    let one_byte_a: [1]u8 = [0xe4]
+    let two_bytes_b: [2]u8 = [0xb8, 0xad]
+    md.feed_slice(one_byte_a[0..1])
+    assert_msg(md.carry_len() == 1, "L293")
+    md.feed_slice(two_bytes_b[0..2])
+    assert_msg(md.carry_len() == 0, "L295")
+    md.feed_str("文流式 [1.1] $x^2$\n")
+    md.finalize()
+    assert_msg(md.block_count() == 1 && md.immutable_block_count() == 1, "L298")
+    md.destroy()
+
+    let smv = StreamingMarkdownView.create(600.0, 320, theme, PureTextBackend.Deterministic)
+    smv.append_chunk_str("# Title\n\nBody with [1.2]\n")
+    smv.seal()
+    let fr_smv = smv.render_window(win, theme)
+    let ax_nodes = smv.project_virtual_ax_nodes(fr_smv.ax_badges)
+    assert_msg(ax_nodes.len() >= 2, "L306")
+    ax_nodes.destroy()
+    fr_smv.destroy()
+    smv.destroy()
+
+    let comp = AgentPromptComposer.create(600.0, 40.0, 160.0, PureTextBackend.Deterministic)
+    let _ = comp.insert_slash_command("fix")
+    comp.type_text("Migrate ")
+    let _ = comp.insert_file_mention("rich_doc_surface.kova", "x/ui/surfaces/rich_doc_surface.kova")
+    assert_msg(comp.paste_clipboard("l1\nl2\nl3\nl4\nl5\nl6"), "L315")
+    let sub = comp.compile_submission()
+    assert_msg(sub.slash_command == "fix" && sub.folded_paste_count == 1 && sub.mention_targets.len() == 1, "L317")
+    sub.destroy()
+    comp.destroy()
+
+    let pcard = StreamingPatchCard.create("x/ui/paragraph_shaper.kova", 80, 12, DiffMode.Unified)
+    pcard.append_diff_chunk("@@ -1,1 +1,2 @@\n-old\n+new\n")
+    pcard.seal()
+    let hunks = pcard.render(theme)
+    assert_msg(hunks.len() == 1 && pcard.decide_hunk(hunks.index_get(0).hunk_id, HunkDecision.Approved), "L325")
+    hunks.destroy()
+    pcard.destroy()
+
+    let tl = AgentTimeline.create(640.0, 360.0, 12, PureTextBackend.Deterministic)
+    let _ = tl.push_card_turn(1, AgentTurnKind.UserPrompt, 52.0)
+    let (t_idx, _tmv) = tl.push_assistant_markdown_turn(2, theme)
+    let _ = tl.stream_tokens_to_turn(t_idx, "## Done\n\nWave B portable.\n", theme)
+    assert_msg(tl.render_visible_turns(theme) == 2, "L333")
+    tl.destroy()
+}
+
+fn main() -> void {
+    test_paragraph_shaper_wrap_hittest_and_cache()
+    let app = AppScopes.create(2, 1) catch { assert(false); return }
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| test_rich_surfaces_and_agent_views_out_of_tree(write, app))
+    graph.destroy()
+    assert_msg(app.close(app.root()), "L343")
+    assert_msg(app.retire(app.root()).is_ok(), "L344")
+    app.destroy()
+    println("rich_surfaces_wave_b PASS (paragraph_shaper + 4 rich surfaces + 5 agent views verified)")
+}

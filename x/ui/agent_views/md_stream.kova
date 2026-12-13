@@ -1,50 +1,25 @@
-//! Incremental streaming Markdown parser (`KovaStreamMarkdown`) with 4-byte UTF-8 carryover
-//! buffer, 1-line lookahead block sealing, $O(1)$ linear cap on long unclosed code fences,
-//! pluggable `<thinking>` / custom slots, `[1.2]` `CitationPill` & `deps: .{}` TeX fallback
-//! — P-KOV-166 M3-1 (KOV-1499).
+//! Portable Incremental Streaming Markdown Parser (`KovaStreamMarkdown`) — Wave B (`KOV-1664`).
+//! Pure-Kova (`0` native pal or legacy layout imports): 4-byte UTF-8 carryover buffer,
+//! 1-line lookahead block sealing, $O(1)$ linear cap on long unclosed code fences,
+//! pluggable `<thinking>` custom slots, `[1.2]` `CitationPill` & inline/display TeX fallback.
 
 package x.ui.agent_views.md_stream
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.{byte_at, byte_len}
-import x.pal.sys.{kova_pal_calloc, kova_pal_free, sb_byte, sb_finish, sb_new, sb_str, slice_bytes_exact}
 import x.ui.effects.{io}
+import x.ui.paragraph_shaper.{ParaByteRange, ParaTextSpan, fnv1a_para_hash}
 import x.ui.surfaces.rich_doc_model.{RichBlockKind, RichDocBlock}
-import x.ui.text_layout.{ByteRange, TextSpan, fnv1a_text_hash}
 
 pub const MAX_ACTIVE_FENCE_LINES: u32 = 48
 
-struct MdStreamRaw {
-    carry0: u8,
-    carry1: u8,
-    carry2: u8,
-    carry_len: u8,
-    line_buf: String,
-    blocks: Vec[RichDocBlock],
-    next_block_id: u64,
-    next_embed_id: u32,
-    body_font_px: f32,
-    mono_font_px: f32,
-    mode: u8,
-    fence_char: u8,
-    fence_lang: String,
-    fence_acc: String,
-    fence_lines: u32,
-    math_acc: String,
-    thinking_slot_key: u64,
-    thinking_lines: u32,
-    para_acc: String,
-    revision: u32,
-}
-
-fn mds_load(handle: usize) -> MdStreamRaw {
-    assert_msg(handle != 0, "null KovaStreamMarkdown handle")
-    return unsafe { ptr_load[MdStreamRaw](builtin.lossy_to[i64](handle), 0) }
-}
-
-fn mds_store(handle: usize, raw: MdStreamRaw) -> void {
-    unsafe { ptr_store[MdStreamRaw](builtin.lossy_to[i64](handle), 0, raw) }
+fn mds_slice_str(s: String, start: i64, end: i64) -> String {
+    let n = byte_len(s)
+    let lo = if start < 0 { 0 } else if start > n { n } else { start }
+    let hi = if end < lo { lo } else if end > n { n } else { end }
+    if lo >= hi { return "" }
+    return s[lo..hi] + ""
 }
 
 fn mds_utf8_seq_len(b0: u8) -> u8 {
@@ -59,14 +34,14 @@ fn mds_utf8_seq_len(b0: u8) -> u8 {
     return one
 }
 
-/// Checks how many trailing bytes (`0..3`) in `buf[0..n]` form an incomplete multi-byte UTF-8 sequence.
-fn mds_trailing_incomplete_utf8(buf_ptr: usize, n: i64) -> i64 {
+fn mds_trailing_incomplete_utf8_vec(buf: Vec[u8]) -> i64 {
+    let n = buf.len()
     if n <= 0 { return 0 }
     let max_back = if n < 3 { n } else { 3 }
     let mut back: i64 = 1
     while back <= max_back {
         let idx = n - back
-        let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](buf_ptr.wrapping_add(builtin.lossy_to[usize](idx))), 0) }
+        let b = buf.index_get(idx)
         if (b & 0xc0) != 0x80 {
             let need = builtin.to[i64](mds_utf8_seq_len(b))
             return if need > back { back } else { 0 }
@@ -79,7 +54,7 @@ fn mds_trailing_incomplete_utf8(buf_ptr: usize, n: i64) -> i64 {
 fn mds_trim_cr(line: String) -> String {
     let n = byte_len(line)
     if n > 0 && byte_at(line, n - 1) == 13 {
-        return slice_bytes_exact(line, 0, n - 1)
+        return mds_slice_str(line, 0, n - 1)
     }
     return line
 }
@@ -112,8 +87,12 @@ fn mds_is_thematic_break(line: String) -> bool {
     return cnt >= 3
 }
 
-/// Parses inline `[1.2]` / `[1.1.11]` citation pills and `$...$` inline TeX embeds from `raw_text`,
-/// returning `(clean_text, RichDocBlock with spans & embeds)`.
+struct InlineEmbedTmp {
+    byte_off: u32,
+    kind_code: u8,
+    label: String,
+}
+
 fn mds_build_inline_rich_block(
     block_id: u64,
     kind: RichBlockKind,
@@ -125,15 +104,17 @@ fn mds_build_inline_rich_block(
     mut next_embed_id: u32,
 ) -> (RichDocBlock, u32) {
     let n = byte_len(raw_text)
-    let sb = sb_new()
+    let buf = Bytes.owned_with_capacity(if n > 0 { n } else { 16 }) catch {
+        return (RichDocBlock.paragraph(block_id, raw_text, font_px, immutable, revision), next_embed_id)
+    }
+    defer buf.destroy()
     let mut out_bytes: u32 = 0
-    let embeds_tmp = Vec[(u32, u8, String)].try_owned_with_capacity(8) ?? Vec.new()
+    let embeds_tmp = Vec[InlineEmbedTmp].new()
     defer embeds_tmp.destroy()
 
     let mut i: i64 = 0
     while i < n {
         let b = byte_at(raw_text, i)
-        // Detect `[digit(.digit)*]` CitationPill
         if b == 91 && i + 2 < n && byte_at(raw_text, i + 1) >= 48 && byte_at(raw_text, i + 1) <= 57 {
             let mut j = i + 1
             let mut valid_cite = true
@@ -151,13 +132,12 @@ fn mds_build_inline_rich_block(
                 j = j + 1
             }
             if valid_cite && close_pos > i + 1 {
-                let pill_lbl = slice_bytes_exact(raw_text, i, close_pos + 1)
-                embeds_tmp.push((out_bytes, 1, pill_lbl))
+                let pill_lbl = mds_slice_str(raw_text, i, close_pos + 1)
+                embeds_tmp.push(InlineEmbedTmp { byte_off: out_bytes, kind_code: 1, label: pill_lbl })
                 i = close_pos + 1
                 continue
             }
         }
-        // Detect `$expr$` inline math fallback (single `$`, non-empty, no space right after opening `$`)
         if b == 36 && i + 2 < n && byte_at(raw_text, i + 1) != 36 && byte_at(raw_text, i + 1) != 32 {
             let mut j = i + 1
             let mut close_math: i64 = -1
@@ -169,13 +149,12 @@ fn mds_build_inline_rich_block(
                 j = j + 1
             }
             if close_math > i + 1 {
-                let tex = slice_bytes_exact(raw_text, i + 1, close_math)
-                embeds_tmp.push((out_bytes, 2, tex))
+                let tex = mds_slice_str(raw_text, i + 1, close_math)
+                embeds_tmp.push(InlineEmbedTmp { byte_off: out_bytes, kind_code: 2, label: tex })
                 i = close_math + 1
                 continue
             }
         }
-        // Strip simple `**` / `*` / `` ` `` emphasis markers into clean display text
         if b == 96 {
             i = i + 1
             continue
@@ -184,16 +163,16 @@ fn mds_build_inline_rich_block(
             i = i + 2
             continue
         }
-        sb_byte(sb, builtin.lossy_to[u8](b))
+        buf.push_byte(builtin.lossy_to[u8](b)) catch {}
         out_bytes = out_bytes + 1
         i = i + 1
     }
 
-    let clean = sb_finish(sb)
-    let spans = Vec[TextSpan].try_owned_with_capacity(2) ?? Vec.new()
+    let clean = buf.to_str() catch { "" }
+    let spans = Vec[ParaTextSpan].new()
     if out_bytes > 0 {
-        spans.push(TextSpan {
-            byte_range: ByteRange { start: 0, end: out_bytes },
+        spans.push(ParaTextSpan {
+            byte_range: ParaByteRange { start: 0, end: out_bytes },
             font_token: if weight >= 600 { 2 } else { 0 },
             font_size: font_px,
             weight: weight,
@@ -204,528 +183,565 @@ fn mds_build_inline_rich_block(
         kind: kind,
         text: clean,
         spans: spans,
-        embeds: Vec.try_owned_with_capacity(4) ?? Vec.new(),
+        embeds: Vec.new(),
         immutable: immutable,
         revision: revision,
         content_hash: 0,
     }
     let mut ei: i64 = 0
     while ei < embeds_tmp.len() {
-        let (boff, ekind, lbl) = embeds_tmp.index_get(ei)
-        if ekind == 1 {
-            blk = blk.add_citation_pill(next_embed_id, boff, lbl, "cite://" + lbl)
+        let em = embeds_tmp.index_get(ei)
+        if em.kind_code == 1 {
+            blk = blk.add_citation_pill(next_embed_id, em.byte_off, em.label, "cite://" + em.label)
         } else {
-            blk = blk.add_inline_math_fallback(next_embed_id, boff, lbl)
+            blk = blk.add_inline_math_fallback(next_embed_id, em.byte_off, em.label)
         }
         next_embed_id = next_embed_id + 1
         ei = ei + 1
     }
     if immutable {
-        blk.content_hash = fnv1a_text_hash(clean) ^ (builtin.to[u64](builtin.lossy_to[u32](embeds_tmp.len())) << 40)
+        blk.content_hash = fnv1a_para_hash(clean) ^ (builtin.to[u64](builtin.lossy_to[u32](embeds_tmp.len())) << 40)
     }
     return (blk, next_embed_id)
 }
 
-fn mds_replace_or_push_tail(raw: MdStreamRaw, blk: RichDocBlock, replace_mutable_tail: bool) -> void {
-    let n = raw.blocks.len()
-    if replace_mutable_tail && n > 0 {
-        let last = raw.blocks.index_get(n - 1)
-        if !last.immutable && last.block_id == blk.block_id {
-            last.destroy()
-            let _ = raw.blocks.set(n - 1, blk)
-            return
-        }
-    }
-    raw.blocks.push(blk)
-}
-
-fn mds_drop_unsealed_tail(raw: MdStreamRaw) -> void {
-    let n = raw.blocks.len()
-    if n > 0 && !raw.blocks.index_get(n - 1).immutable {
-        if let Some(old_blk) = raw.blocks.pop() {
-            old_blk.destroy()
-        }
-    }
-}
-
-fn mds_flush_paragraph(mut raw: MdStreamRaw, seal: bool) -> MdStreamRaw {
-    if byte_len(raw.para_acc) == 0 {
-        if seal { mds_drop_unsealed_tail(raw) }
-        return raw
-    }
-    raw.revision = raw.revision + 1
-    let n = raw.blocks.len()
-    let reuse_tail = n > 0 && !raw.blocks.index_get(n - 1).immutable &&
-                     match raw.blocks.index_get(n - 1).kind { .Paragraph => true, _ => false }
-    let bid = if reuse_tail {
-        raw.blocks.index_get(n - 1).block_id
-    } else {
-        let id = raw.next_block_id
-        raw.next_block_id = id + 1
-        id
-    }
-    let (blk, next_eid) = mds_build_inline_rich_block(
-        bid, RichBlockKind.Paragraph, raw.para_acc, raw.body_font_px, 400, seal, raw.revision, raw.next_embed_id
-    )
-    raw.next_embed_id = next_eid
-    mds_replace_or_push_tail(raw, blk, reuse_tail)
-    if seal {
-        raw.para_acc = ""
-    }
-    return raw
-}
-
-fn mds_sync_active_fence(mut raw: MdStreamRaw, seal: bool) -> MdStreamRaw {
-    if seal && byte_len(raw.fence_acc) == 0 && raw.fence_lines == 0 && raw.blocks.len() > 0 {
-        let last = raw.blocks.index_get(raw.blocks.len() - 1)
-        if last.immutable { return raw }
-        mds_drop_unsealed_tail(raw)
-        return raw
-    }
-    raw.revision = raw.revision + 1
-    let n = raw.blocks.len()
-    let reuse_tail = n > 0 && !raw.blocks.index_get(n - 1).immutable &&
-                     match raw.blocks.index_get(n - 1).kind { .CodeFence(_l, _c) => true, _ => false }
-    let bid = if reuse_tail {
-        raw.blocks.index_get(n - 1).block_id
-    } else {
-        let id = raw.next_block_id
-        raw.next_block_id = id + 1
-        id
-    }
-    let blk = RichDocBlock.code_fence(bid, raw.fence_lang, raw.fence_acc, seal, raw.mono_font_px, raw.revision)
-    mds_replace_or_push_tail(raw, blk, reuse_tail)
-    if seal {
-        raw.fence_acc = ""
-        raw.fence_lines = 0
-    }
-    return raw
-}
-
-fn mds_process_complete_line(mut raw: MdStreamRaw, raw_line: String) -> MdStreamRaw {
-    let line = mds_trim_cr(raw_line)
-    let llen = byte_len(line)
-
-    // Mode 1: Inside code fence (``` or ~~~) with O(1) linear chunk splitting at MAX_ACTIVE_FENCE_LINES
-    if raw.mode == 1 {
-        let fc = builtin.to[i64](raw.fence_char)
-        if llen >= 3 && byte_at(line, 0) == fc && byte_at(line, 1) == fc && byte_at(line, 2) == fc {
-            raw = mds_sync_active_fence(raw, true)
-            raw.mode = 0
-            raw.fence_lang = ""
-            return raw
-        }
-        if byte_len(raw.fence_acc) > 0 {
-            raw.fence_acc = raw.fence_acc + "\n" + line
-        } else {
-            raw.fence_acc = line
-        }
-        raw.fence_lines = raw.fence_lines + 1
-        if raw.fence_lines >= MAX_ACTIVE_FENCE_LINES {
-            // Seal upper 48-line chunk as immutable so Retained cache holds it and active tail stays O(1)!
-            raw = mds_sync_active_fence(raw, true)
-        } else {
-            raw = mds_sync_active_fence(raw, false)
-        }
-        return raw
-    }
-
-    // Mode 2: Inside `$$ ... $$` MathBlockFallback
-    if raw.mode == 2 {
-        if mds_starts_with(line, "$$") {
-            raw.revision = raw.revision + 1
-            let bid = raw.next_block_id
-            raw.next_block_id = bid + 1
-            raw.blocks.push(RichDocBlock.math_fallback(bid, raw.math_acc, raw.mono_font_px, true, raw.revision))
-            raw.math_acc = ""
-            raw.mode = 0
-            return raw
-        }
-        raw.math_acc = if byte_len(raw.math_acc) > 0 { raw.math_acc + "\n" + line } else { line }
-        return raw
-    }
-
-    // Mode 3: Inside `<thinking> ... </thinking>` CustomSlotBlock
-    if raw.mode == 3 {
-        if mds_starts_with(line, "</thinking>") {
-            raw.mode = 0
-            return raw
-        }
-        raw.thinking_lines = raw.thinking_lines + 1
-        return raw
-    }
-
-    // Mode 0: Normal block-level Markdown grammar
-    if llen == 0 {
-        raw = mds_flush_paragraph(raw, true)
-        return raw
-    }
-
-    // Opening `<thinking>` tag -> sibling Overlay CustomSlotBlock!
-    if mds_starts_with(line, "<thinking>") {
-        raw = mds_flush_paragraph(raw, true)
-        let bid = raw.next_block_id
-        raw.next_block_id = bid + 1
-        let skey: u64 = 0x74686b00 + bid
-        raw.thinking_slot_key = skey
-        raw.thinking_lines = 0
-        raw.blocks.push(RichDocBlock.custom_slot(bid, skey, "thinking", 44.0))
-        if !mds_starts_with(line, "<thinking></thinking>") {
-            raw.mode = 3
-        }
-        return raw
-    }
-
-    // Opening ``` or ~~~ code fence
-    if llen >= 3 && ((byte_at(line, 0) == 96 && byte_at(line, 1) == 96 && byte_at(line, 2) == 96) ||
-                     (byte_at(line, 0) == 126 && byte_at(line, 1) == 126 && byte_at(line, 2) == 126)) {
-        raw = mds_flush_paragraph(raw, true)
-        raw.mode = 1
-        raw.fence_char = builtin.lossy_to[u8](byte_at(line, 0))
-        raw.fence_lang = slice_bytes_exact(line, 3, llen)
-        raw.fence_acc = ""
-        raw.fence_lines = 0
-        return raw
-    }
-
-    // Opening `$$` math block
-    if mds_starts_with(line, "$$") {
-        raw = mds_flush_paragraph(raw, true)
-        if llen > 4 && byte_at(line, llen - 1) == 36 && byte_at(line, llen - 2) == 36 {
-            let expr = slice_bytes_exact(line, 2, llen - 2)
-            let bid = raw.next_block_id
-            raw.next_block_id = bid + 1
-            raw.blocks.push(RichDocBlock.math_fallback(bid, expr, raw.mono_font_px, true, 1))
-        } else {
-            raw.mode = 2
-            raw.math_acc = ""
-        }
-        return raw
-    }
-
-    // Thematic break (`---`, `***`)
-    if mds_is_thematic_break(line) {
-        raw = mds_flush_paragraph(raw, true)
-        let bid = raw.next_block_id
-        raw.next_block_id = bid + 1
-        raw.blocks.push(RichDocBlock {
-            block_id: bid,
-            kind: RichBlockKind.ThematicBreak,
-            text: "",
-            spans: Vec.try_owned_with_capacity(1) ?? Vec.new(),
-            embeds: Vec.try_owned_with_capacity(4) ?? Vec.new(),
-            immutable: true,
-            revision: 1,
-            content_hash: bid,
-        })
-        return raw
-    }
-
-    // ATX Heading `# ` .. `###### `
-    if byte_at(line, 0) == 35 {
-        let mut hashes: i64 = 0
-        while hashes < llen && hashes < 6 && byte_at(line, hashes) == 35 {
-            hashes = hashes + 1
-        }
-        if hashes < llen && byte_at(line, hashes) == 32 {
-            raw = mds_flush_paragraph(raw, true)
-            let htext = slice_bytes_exact(line, hashes + 1, llen)
-            let lvl = builtin.lossy_to[u8](hashes)
-            let scale: f32 = if lvl == 1 { 1.65 } else if lvl == 2 { 1.4 } else if lvl == 3 { 1.2 } else { 1.08 }
-            let bid = raw.next_block_id
-            raw.next_block_id = bid + 1
-            let (blk, next_eid) = mds_build_inline_rich_block(
-                bid, RichBlockKind.Heading { level: lvl }, htext, raw.body_font_px * scale, 700, true, 1, raw.next_embed_id
-            )
-            raw.next_embed_id = next_eid
-            raw.blocks.push(blk)
-            return raw
-        }
-    }
-
-    // BlockQuote `> `
-    if byte_at(line, 0) == 62 {
-        raw = mds_flush_paragraph(raw, true)
-        let start_off: i64 = if llen > 1 && byte_at(line, 1) == 32 { 2 } else { 1 }
-        let qtext = slice_bytes_exact(line, start_off, llen)
-        let bid = raw.next_block_id
-        raw.next_block_id = bid + 1
-        let (blk, next_eid) = mds_build_inline_rich_block(
-            bid, RichBlockKind.BlockQuote { depth: 1 }, qtext, raw.body_font_px, 400, true, 1, raw.next_embed_id
-        )
-        raw.next_embed_id = next_eid
-        raw.blocks.push(blk)
-        return raw
-    }
-
-    // Unordered list `- ` or `* `
-    if llen >= 2 && (byte_at(line, 0) == 45 || byte_at(line, 0) == 42) && byte_at(line, 1) == 32 {
-        raw = mds_flush_paragraph(raw, true)
-        let mut content_off: i64 = 2
-        let mut checked: Option[bool] = None
-        if llen >= 6 && byte_at(line, 2) == 91 && byte_at(line, 4) == 93 && byte_at(line, 5) == 32 {
-            let mark = byte_at(line, 3)
-            if mark == 120 || mark == 88 { checked = Some(true); content_off = 6 }
-            else if mark == 32 { checked = Some(false); content_off = 6 }
-        }
-        let ltext = "• " + slice_bytes_exact(line, content_off, llen)
-        let bid = raw.next_block_id
-        raw.next_block_id = bid + 1
-        let (blk, next_eid) = mds_build_inline_rich_block(
-            bid,
-            RichBlockKind.ListItem { ordered: false, ordinal: 0, depth: 0, checked: checked },
-            ltext,
-            raw.body_font_px,
-            400,
-            true,
-            1,
-            raw.next_embed_id,
-        )
-        raw.next_embed_id = next_eid
-        raw.blocks.push(blk)
-        return raw
-    }
-
-    // Table row `| ... |`
-    if llen >= 2 && byte_at(line, 0) == 124 {
-        raw = mds_flush_paragraph(raw, true)
-        let mut cols: u8 = 0
-        let mut k: i64 = 1
-        let one_u8: u8 = 1
-        while k < llen {
-            if byte_at(line, k) == 124 { cols = cols + one_u8 }
-            k = k + 1
-        }
-        let bid = raw.next_block_id
-        raw.next_block_id = bid + 1
-        let (blk, next_eid) = mds_build_inline_rich_block(
-            bid,
-            RichBlockKind.TableRow { is_header: false, col_count: if cols == 0 { one_u8 } else { cols } },
-            line,
-            raw.mono_font_px,
-            400,
-            true,
-            1,
-            raw.next_embed_id,
-        )
-        raw.next_embed_id = next_eid
-        raw.blocks.push(blk)
-        return raw
-    }
-
-    // Default: accumulate into active paragraph & update mutable TransientStream preview
-    if byte_len(raw.para_acc) > 0 {
-        raw.para_acc = raw.para_acc + " " + line
-    } else {
-        raw.para_acc = line
-    }
-    raw = mds_flush_paragraph(raw, false)
-    return raw
-}
-
-fn mds_refresh_live_partial_line(mut raw: MdStreamRaw) -> MdStreamRaw {
-    if byte_len(raw.line_buf) == 0 { return raw }
-    if raw.mode == 0 {
-        let preview = if byte_len(raw.para_acc) > 0 {
-            raw.para_acc + " " + mds_trim_cr(raw.line_buf)
-        } else {
-            mds_trim_cr(raw.line_buf)
-        }
-        if byte_len(preview) > 0 {
-            let saved = raw.para_acc
-            raw.para_acc = preview
-            raw = mds_flush_paragraph(raw, false)
-            raw.para_acc = saved
-        }
-    } else if raw.mode == 1 {
-        let saved_f = raw.fence_acc
-        raw.fence_acc = if byte_len(saved_f) > 0 { saved_f + "\n" + mds_trim_cr(raw.line_buf) } else { mds_trim_cr(raw.line_buf) }
-        raw = mds_sync_active_fence(raw, false)
-        raw.fence_acc = saved_f
-    }
-    return raw
-}
-
+// str_v layout: [0] line_buf, [1] fence_lang, [2] fence_acc, [3] math_acc, [4] para_acc
+// fs layout: [0] body_font_px, [1] mono_font_px
+// us layout: [0] next_block_id, [1] next_embed_id, [2] mode, [3] fence_char,
+//            [4] fence_lines, [5] thinking_slot_key, [6] thinking_lines, [7] revision, [8] alive
 pub struct KovaStreamMarkdown {
-    handle: usize,
+    carry: Vec[u8],
+    str_v: Vec[String],
+    blocks_v: Vec[RichDocBlock],
+    fs: Vec[f32],
+    us: Vec[u64],
 }
 
 impl KovaStreamMarkdown {
     @io
     pub fn create(body_font_px: f32, mono_font_px: f32) -> KovaStreamMarkdown {
-        let raw_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[MdStreamRaw]())) }
-        mds_store(raw_ptr, MdStreamRaw {
-            carry0: 0,
-            carry1: 0,
-            carry2: 0,
-            carry_len: 0,
-            line_buf: "",
-            blocks: Vec[RichDocBlock].new(),
-            next_block_id: 1,
-            next_embed_id: 1,
-            body_font_px: if body_font_px > 6.0 { body_font_px } else { 14.0 },
-            mono_font_px: if mono_font_px > 6.0 { mono_font_px } else { 13.0 },
-            mode: 0,
-            fence_char: 0,
-            fence_lang: "",
-            fence_acc: "",
-            fence_lines: 0,
-            math_acc: "",
-            thinking_slot_key: 0,
-            thinking_lines: 0,
-            para_acc: "",
-            revision: 0,
-        })
-        return KovaStreamMarkdown { handle: raw_ptr }
+        let str_v = Vec[String].with_capacity(5)
+        str_v.push("")
+        str_v.push("")
+        str_v.push("")
+        str_v.push("")
+        str_v.push("")
+        let fs = Vec[f32].with_capacity(2)
+        fs.push(if body_font_px > 6.0 { body_font_px } else { 14.0 })
+        fs.push(if mono_font_px > 6.0 { mono_font_px } else { 13.0 })
+        let us = Vec[u64].with_capacity(9)
+        us.push(1)
+        us.push(1)
+        us.push(0)
+        us.push(0)
+        us.push(0)
+        us.push(0)
+        us.push(0)
+        us.push(0)
+        us.push(1)
+        return KovaStreamMarkdown {
+            carry: Vec[u8].with_capacity(4),
+            str_v: str_v,
+            blocks_v: Vec[RichDocBlock].new(),
+            fs: fs,
+            us: us,
+        }
     }
 
     @io
     pub fn destroy(self) -> void {
-        if self.handle == 0 { return }
-        let raw = mds_load(self.handle)
-        let blks = raw.blocks
-        let mut i: i64 = 0
-        while i < blks.len() {
-            blks.index_get(i).destroy()
-            i = i + 1
+        let carry = self.carry
+        let str_v = self.str_v
+        let blks = self.blocks_v
+        let fs = self.fs
+        let us = self.us
+        if us.len() >= 9 && us.index_get(8) != 0 {
+            let _ = us.set(8, 0)
+            let mut i: i64 = 0
+            while i < blks.len() {
+                blks.index_get(i).destroy()
+                i = i + 1
+            }
+            blks.destroy()
+            carry.destroy()
+            str_v.destroy()
         }
-        blks.destroy()
-        unsafe { kova_pal_free(self.handle) }
+        fs.destroy()
+        us.destroy()
     }
 
-    /// Feeds arbitrary raw byte chunks (handling 1..3 byte split UTF-8 sequences cleanly via 4-byte carryover!).
-    @io
-    pub fn feed_bytes(self, chunk_ptr: usize, chunk_len: i64) -> void {
-        if chunk_ptr == 0 || chunk_len <= 0 { return }
-        let mut raw = mds_load(self.handle)
-        let cl = builtin.to[i64](raw.carry_len)
-        let total = cl + chunk_len
-        let merged = unsafe { kova_pal_calloc(builtin.lossy_to[usize](total + 1), 1) }
-        defer unsafe { kova_pal_free(merged) }
-        if cl >= 1 { unsafe { ptr_store[u8](builtin.lossy_to[i64](merged), 0, raw.carry0) } }
-        if cl >= 2 { unsafe { ptr_store[u8](builtin.lossy_to[i64](merged.wrapping_add(1)), 0, raw.carry1) } }
-        if cl >= 3 { unsafe { ptr_store[u8](builtin.lossy_to[i64](merged.wrapping_add(2)), 0, raw.carry2) } }
-        let mut i: i64 = 0
-        while i < chunk_len {
-            let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](chunk_ptr.wrapping_add(builtin.lossy_to[usize](i))), 0) }
-            unsafe { ptr_store[u8](builtin.lossy_to[i64](merged.wrapping_add(builtin.lossy_to[usize](cl + i))), 0, b) }
-            i = i + 1
-        }
+    fn alloc_block_id(self) -> u64 {
+        let id = self.us.index_get(0)
+        let _ = self.us.set(0, id + 1)
+        return id
+    }
 
-        let rem = mds_trailing_incomplete_utf8(merged, total)
-        let valid_n = total - rem
-        raw.carry_len = builtin.lossy_to[u8](rem)
-        if rem >= 1 {
-            raw.carry0 = unsafe { ptr_load[u8](builtin.lossy_to[i64](merged.wrapping_add(builtin.lossy_to[usize](valid_n))), 0) }
-        }
-        if rem >= 2 {
-            raw.carry1 = unsafe { ptr_load[u8](builtin.lossy_to[i64](merged.wrapping_add(builtin.lossy_to[usize](valid_n + 1))), 0) }
-        }
-        if rem >= 3 {
-            raw.carry2 = unsafe { ptr_load[u8](builtin.lossy_to[i64](merged.wrapping_add(builtin.lossy_to[usize](valid_n + 2))), 0) }
-        }
+    fn bump_rev(self) -> u32 {
+        let r = builtin.lossy_to[u32](self.us.index_get(7) + 1)
+        let _ = self.us.set(7, builtin.to[u64](r))
+        return r
+    }
 
-        if valid_n <= 0 {
-            mds_store(self.handle, raw)
+    fn replace_or_push_tail(self, blk: RichDocBlock, replace_mutable_tail: bool) -> void {
+        let n = self.blocks_v.len()
+        if replace_mutable_tail && n > 0 {
+            let last = self.blocks_v.index_get(n - 1)
+            if !last.immutable && last.block_id == blk.block_id {
+                last.destroy()
+                let _ = self.blocks_v.set(n - 1, blk)
+                return
+            }
+        }
+        self.blocks_v.push(blk)
+    }
+
+    fn drop_unsealed_tail(self) -> void {
+        let n = self.blocks_v.len()
+        if n > 0 && !self.blocks_v.index_get(n - 1).immutable {
+            if let Some(old_blk) = self.blocks_v.pop() {
+                old_blk.destroy()
+            }
+        }
+    }
+
+    fn flush_paragraph(self, seal: bool) -> void {
+        let para_acc = self.str_v.index_get(4)
+        if byte_len(para_acc) == 0 {
+            if seal { self.drop_unsealed_tail() }
+            return
+        }
+        let rev = self.bump_rev()
+        let n = self.blocks_v.len()
+        let reuse_tail = n > 0 && !self.blocks_v.index_get(n - 1).immutable &&
+                         match self.blocks_v.index_get(n - 1).kind { .Paragraph => true, _ => false }
+        let bid = if reuse_tail {
+            self.blocks_v.index_get(n - 1).block_id
+        } else {
+            self.alloc_block_id()
+        }
+        let next_eid0 = builtin.lossy_to[u32](self.us.index_get(1))
+        let (blk, next_eid) = mds_build_inline_rich_block(
+            bid, RichBlockKind.Paragraph, para_acc, self.fs.index_get(0), 400, seal, rev, next_eid0,
+        )
+        let _ = self.us.set(1, builtin.to[u64](next_eid))
+        self.replace_or_push_tail(blk, reuse_tail)
+        if seal {
+            let _ = self.str_v.set(4, "")
+        }
+    }
+
+    fn sync_active_fence(self, seal: bool) -> void {
+        let fence_acc = self.str_v.index_get(2)
+        let fence_lines = builtin.lossy_to[u32](self.us.index_get(4))
+        if seal && byte_len(fence_acc) == 0 && fence_lines == 0 && self.blocks_v.len() > 0 {
+            let last = self.blocks_v.index_get(self.blocks_v.len() - 1)
+            if last.immutable { return }
+            self.drop_unsealed_tail()
+            return
+        }
+        let rev = self.bump_rev()
+        let n = self.blocks_v.len()
+        let reuse_tail = n > 0 && !self.blocks_v.index_get(n - 1).immutable &&
+                         match self.blocks_v.index_get(n - 1).kind { .CodeFence(_l, _c) => true, _ => false }
+        let bid = if reuse_tail {
+            self.blocks_v.index_get(n - 1).block_id
+        } else {
+            self.alloc_block_id()
+        }
+        let blk = RichDocBlock.code_fence(bid, self.str_v.index_get(1), fence_acc, seal, self.fs.index_get(1), rev)
+        self.replace_or_push_tail(blk, reuse_tail)
+        if seal {
+            let _ = self.str_v.set(2, "")
+            let _ = self.us.set(4, 0)
+        }
+    }
+
+    fn process_complete_line(self, raw_line: String) -> void {
+        let line = mds_trim_cr(raw_line)
+        let llen = byte_len(line)
+        let mode = self.us.index_get(2)
+
+        if mode == 1 {
+            let fc = builtin.lossy_to[i64](self.us.index_get(3))
+            if llen >= 3 && byte_at(line, 0) == fc && byte_at(line, 1) == fc && byte_at(line, 2) == fc {
+                self.sync_active_fence(true)
+                let _ = self.us.set(2, 0)
+                let _ = self.str_v.set(1, "")
+                return
+            }
+            let cur_acc = self.str_v.index_get(2)
+            let next_acc = if byte_len(cur_acc) > 0 { cur_acc + "\n" + line } else { line }
+            let _ = self.str_v.set(2, next_acc)
+            let next_fl = builtin.lossy_to[u32](self.us.index_get(4)) + 1
+            let _ = self.us.set(4, builtin.to[u64](next_fl))
+            if next_fl >= MAX_ACTIVE_FENCE_LINES {
+                self.sync_active_fence(true)
+            } else {
+                self.sync_active_fence(false)
+            }
             return
         }
 
-        // Scan `merged[0..valid_n]` for `\n` line boundaries
+        if mode == 2 {
+            if mds_starts_with(line, "$$") {
+                let rev = self.bump_rev()
+                let bid = self.alloc_block_id()
+                self.blocks_v.push(RichDocBlock.math_fallback(bid, self.str_v.index_get(3), self.fs.index_get(1), true, rev))
+                let _ = self.str_v.set(3, "")
+                let _ = self.us.set(2, 0)
+                return
+            }
+            let cur_m = self.str_v.index_get(3)
+            let _ = self.str_v.set(3, if byte_len(cur_m) > 0 { cur_m + "\n" + line } else { line })
+            return
+        }
+
+        if mode == 3 {
+            if mds_starts_with(line, "</thinking>") {
+                let _ = self.us.set(2, 0)
+                return
+            }
+            let _ = self.us.set(6, self.us.index_get(6) + 1)
+            return
+        }
+
+        if llen == 0 {
+            self.flush_paragraph(true)
+            return
+        }
+
+        if mds_starts_with(line, "<thinking>") {
+            self.flush_paragraph(true)
+            let bid = self.alloc_block_id()
+            let skey: u64 = 0x74686b00 + bid
+            let _ = self.us.set(5, skey)
+            let _ = self.us.set(6, 0)
+            self.blocks_v.push(RichDocBlock.custom_slot(bid, skey, "thinking", 44.0))
+            if !mds_starts_with(line, "<thinking></thinking>") {
+                let _ = self.us.set(2, 3)
+            }
+            return
+        }
+
+        if llen >= 3 && ((byte_at(line, 0) == 96 && byte_at(line, 1) == 96 && byte_at(line, 2) == 96) ||
+                         (byte_at(line, 0) == 126 && byte_at(line, 1) == 126 && byte_at(line, 2) == 126)) {
+            self.flush_paragraph(true)
+            let _ = self.us.set(2, 1)
+            let _ = self.us.set(3, builtin.lossy_to[u64](byte_at(line, 0)))
+            let _ = self.str_v.set(1, mds_slice_str(line, 3, llen))
+            let _ = self.str_v.set(2, "")
+            let _ = self.us.set(4, 0)
+            return
+        }
+
+        if mds_starts_with(line, "$$") {
+            self.flush_paragraph(true)
+            if llen > 4 && byte_at(line, llen - 1) == 36 && byte_at(line, llen - 2) == 36 {
+                let expr = mds_slice_str(line, 2, llen - 2)
+                let bid = self.alloc_block_id()
+                self.blocks_v.push(RichDocBlock.math_fallback(bid, expr, self.fs.index_get(1), true, 1))
+            } else {
+                let _ = self.us.set(2, 2)
+                let _ = self.str_v.set(3, "")
+            }
+            return
+        }
+
+        if mds_is_thematic_break(line) {
+            self.flush_paragraph(true)
+            let bid = self.alloc_block_id()
+            self.blocks_v.push(RichDocBlock {
+                block_id: bid,
+                kind: RichBlockKind.ThematicBreak,
+                text: "",
+                spans: Vec.new(),
+                embeds: Vec.new(),
+                immutable: true,
+                revision: 1,
+                content_hash: bid,
+            })
+            return
+        }
+
+        if byte_at(line, 0) == 35 {
+            let mut hashes: i64 = 0
+            while hashes < llen && hashes < 6 && byte_at(line, hashes) == 35 {
+                hashes = hashes + 1
+            }
+            if hashes < llen && byte_at(line, hashes) == 32 {
+                self.flush_paragraph(true)
+                let htext = mds_slice_str(line, hashes + 1, llen)
+                let lvl = builtin.lossy_to[u8](hashes)
+                let scale: f32 = if lvl == 1 { 1.65 } else if lvl == 2 { 1.4 } else if lvl == 3 { 1.2 } else { 1.08 }
+                let bid = self.alloc_block_id()
+                let next_eid0 = builtin.lossy_to[u32](self.us.index_get(1))
+                let (blk, next_eid) = mds_build_inline_rich_block(
+                    bid, RichBlockKind.Heading { level: lvl }, htext, self.fs.index_get(0) * scale, 700, true, 1, next_eid0,
+                )
+                let _ = self.us.set(1, builtin.to[u64](next_eid))
+                self.blocks_v.push(blk)
+                return
+            }
+        }
+
+        if byte_at(line, 0) == 62 {
+            self.flush_paragraph(true)
+            let start_off: i64 = if llen > 1 && byte_at(line, 1) == 32 { 2 } else { 1 }
+            let qtext = mds_slice_str(line, start_off, llen)
+            let bid = self.alloc_block_id()
+            let next_eid0 = builtin.lossy_to[u32](self.us.index_get(1))
+            let (blk, next_eid) = mds_build_inline_rich_block(
+                bid, RichBlockKind.BlockQuote { depth: 1 }, qtext, self.fs.index_get(0), 400, true, 1, next_eid0,
+            )
+            let _ = self.us.set(1, builtin.to[u64](next_eid))
+            self.blocks_v.push(blk)
+            return
+        }
+
+        if llen >= 2 && (byte_at(line, 0) == 45 || byte_at(line, 0) == 42) && byte_at(line, 1) == 32 {
+            self.flush_paragraph(true)
+            let mut content_off: i64 = 2
+            let mut checked: Option[bool] = None
+            if llen >= 6 && byte_at(line, 2) == 91 && byte_at(line, 4) == 93 && byte_at(line, 5) == 32 {
+                let mark = byte_at(line, 3)
+                if mark == 120 || mark == 88 { checked = Some(true); content_off = 6 }
+                else if mark == 32 { checked = Some(false); content_off = 6 }
+            }
+            let ltext = "• " + mds_slice_str(line, content_off, llen)
+            let bid = self.alloc_block_id()
+            let next_eid0 = builtin.lossy_to[u32](self.us.index_get(1))
+            let (blk, next_eid) = mds_build_inline_rich_block(
+                bid,
+                RichBlockKind.ListItem { ordered: false, ordinal: 0, depth: 0, checked: checked },
+                ltext,
+                self.fs.index_get(0),
+                400,
+                true,
+                1,
+                next_eid0,
+            )
+            let _ = self.us.set(1, builtin.to[u64](next_eid))
+            self.blocks_v.push(blk)
+            return
+        }
+
+        if llen >= 2 && byte_at(line, 0) == 124 {
+            self.flush_paragraph(true)
+            let mut cols: u8 = 0
+            let mut k: i64 = 1
+            let one_u8: u8 = 1
+            while k < llen {
+                if byte_at(line, k) == 124 { cols = cols + one_u8 }
+                k = k + 1
+            }
+            let bid = self.alloc_block_id()
+            let next_eid0 = builtin.lossy_to[u32](self.us.index_get(1))
+            let (blk, next_eid) = mds_build_inline_rich_block(
+                bid,
+                RichBlockKind.TableRow { is_header: false, col_count: if cols == 0 { one_u8 } else { cols } },
+                line,
+                self.fs.index_get(1),
+                400,
+                true,
+                1,
+                next_eid0,
+            )
+            let _ = self.us.set(1, builtin.to[u64](next_eid))
+            self.blocks_v.push(blk)
+            return
+        }
+
+        let cur_p = self.str_v.index_get(4)
+        let _ = self.str_v.set(4, if byte_len(cur_p) > 0 { cur_p + " " + line } else { line })
+        self.flush_paragraph(false)
+    }
+
+    fn refresh_live_partial_line(self) -> void {
+        let line_buf = self.str_v.index_get(0)
+        if byte_len(line_buf) == 0 { return }
+        let mode = self.us.index_get(2)
+        if mode == 0 {
+            let saved = self.str_v.index_get(4)
+            let preview = if byte_len(saved) > 0 {
+                saved + " " + mds_trim_cr(line_buf)
+            } else {
+                mds_trim_cr(line_buf)
+            }
+            if byte_len(preview) > 0 {
+                let _ = self.str_v.set(4, preview)
+                self.flush_paragraph(false)
+                let _ = self.str_v.set(4, saved)
+            }
+        } else if mode == 1 {
+            let saved_f = self.str_v.index_get(2)
+            let preview_f = if byte_len(saved_f) > 0 { saved_f + "\n" + mds_trim_cr(line_buf) } else { mds_trim_cr(line_buf) }
+            let _ = self.str_v.set(2, preview_f)
+            self.sync_active_fence(false)
+            let _ = self.str_v.set(2, saved_f)
+        }
+    }
+
+    fn ingest_merged_bytes(self, merged: Vec[u8]) -> void {
+        let total = merged.len()
+        let rem = mds_trailing_incomplete_utf8_vec(merged)
+        let valid_n = total - rem
+        self.carry.clear()
+        let mut ri: i64 = 0
+        while ri < rem {
+            self.carry.push(merged.index_get(valid_n + ri))
+            ri = ri + 1
+        }
+        if valid_n <= 0 { return }
+
         let mut seg_start: i64 = 0
         let mut pos: i64 = 0
         while pos < valid_n {
-            let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](merged.wrapping_add(builtin.lossy_to[usize](pos))), 0) }
-            if b == 10 {
-                let sb = sb_new()
-                sb_str(sb, raw.line_buf)
+            if merged.index_get(pos) == 10 {
+                let line_prefix = self.str_v.index_get(0)
+                let lp_len = byte_len(line_prefix)
+                let b_acc = Bytes.owned_with_capacity(lp_len + (pos - seg_start) + 4) catch { return }
+                let mut pi: i64 = 0
+                while pi < lp_len {
+                    b_acc.push_byte(builtin.lossy_to[u8](byte_at(line_prefix, pi))) catch {}
+                    pi = pi + 1
+                }
                 let mut k = seg_start
                 while k < pos {
-                    let kb = unsafe { ptr_load[u8](builtin.lossy_to[i64](merged.wrapping_add(builtin.lossy_to[usize](k))), 0) }
-                    sb_byte(sb, kb)
+                    b_acc.push_byte(merged.index_get(k)) catch {}
                     k = k + 1
                 }
-                raw.line_buf = ""
-                let full_line = sb_finish(sb)
-                raw = mds_process_complete_line(raw, full_line)
+                let full_line = b_acc.to_str() catch { "" }
+                b_acc.destroy()
+                let _ = self.str_v.set(0, "")
+                self.process_complete_line(full_line)
                 seg_start = pos + 1
             }
             pos = pos + 1
         }
 
         if seg_start < valid_n {
-            let sb = sb_new()
-            sb_str(sb, raw.line_buf)
+            let line_prefix = self.str_v.index_get(0)
+            let lp_len = byte_len(line_prefix)
+            let b_tail = Bytes.owned_with_capacity(lp_len + (valid_n - seg_start) + 4) catch { return }
+            let mut pi: i64 = 0
+            while pi < lp_len {
+                b_tail.push_byte(builtin.lossy_to[u8](byte_at(line_prefix, pi))) catch {}
+                pi = pi + 1
+            }
             let mut k = seg_start
             while k < valid_n {
-                let kb = unsafe { ptr_load[u8](builtin.lossy_to[i64](merged.wrapping_add(builtin.lossy_to[usize](k))), 0) }
-                sb_byte(sb, kb)
+                b_tail.push_byte(merged.index_get(k)) catch {}
                 k = k + 1
             }
-            raw.line_buf = sb_finish(sb)
+            let tail_str = b_tail.to_str() catch { "" }
+            b_tail.destroy()
+            let _ = self.str_v.set(0, tail_str)
         }
-        raw = mds_refresh_live_partial_line(raw)
-        mds_store(self.handle, raw)
+        self.refresh_live_partial_line()
+    }
+
+    /// Safe pure-Kova byte-slice streaming entry point (handles 1..3 byte split UTF-8 sequences cleanly).
+    @io
+    pub fn feed_slice(self, chunk: []u8) -> void {
+        if chunk.len() <= 0 { return }
+        let merged = Vec[u8].with_capacity(self.carry.len() + chunk.len())
+        defer merged.destroy()
+        let mut ci: i64 = 0
+        while ci < self.carry.len() {
+            merged.push(self.carry.index_get(ci))
+            ci = ci + 1
+        }
+        let mut i: i64 = 0
+        while i < chunk.len() {
+            merged.push(chunk[i])
+            i = i + 1
+        }
+        self.ingest_merged_bytes(merged)
+    }
+
+    /// Raw pointer + length streaming entry point compatible with network ring buffers.
+    @io
+    pub fn feed_bytes(self, chunk_ptr: usize, chunk_len: i64) -> void {
+        if chunk_ptr == 0 || chunk_len <= 0 { return }
+        let merged = Vec[u8].with_capacity(self.carry.len() + chunk_len)
+        defer merged.destroy()
+        let mut ci: i64 = 0
+        while ci < self.carry.len() {
+            merged.push(self.carry.index_get(ci))
+            ci = ci + 1
+        }
+        let mut i: i64 = 0
+        while i < chunk_len {
+            let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](chunk_ptr.wrapping_add(builtin.lossy_to[usize](i))), 0) }
+            merged.push(b)
+            i = i + 1
+        }
+        self.ingest_merged_bytes(merged)
     }
 
     @io
     pub fn feed_str(self, chunk: String) -> void {
         let n = byte_len(chunk)
         if n <= 0 { return }
-        let scratch = unsafe { kova_pal_calloc(builtin.lossy_to[usize](n + 1), 1) }
-        defer unsafe { kova_pal_free(scratch) }
+        let merged = Vec[u8].with_capacity(self.carry.len() + n)
+        defer merged.destroy()
+        let mut ci: i64 = 0
+        while ci < self.carry.len() {
+            merged.push(self.carry.index_get(ci))
+            ci = ci + 1
+        }
         let mut i: i64 = 0
         while i < n {
-            unsafe { ptr_store[u8](builtin.lossy_to[i64](scratch.wrapping_add(builtin.lossy_to[usize](i))), 0, builtin.lossy_to[u8](byte_at(chunk, i))) }
+            merged.push(builtin.lossy_to[u8](byte_at(chunk, i)))
             i = i + 1
         }
-        self.feed_bytes(scratch, n)
+        self.ingest_merged_bytes(merged)
     }
 
     /// Flushes any trailing partial line and seals all remaining open blocks as `immutable = true`.
     @io
     pub fn finalize(self) -> void {
-        let mut raw = mds_load(self.handle)
-        raw.carry_len = 0
-        if byte_len(raw.line_buf) > 0 {
-            let tail = raw.line_buf
-            raw.line_buf = ""
-            raw = mds_process_complete_line(raw, tail)
+        self.carry.clear()
+        let line_buf = self.str_v.index_get(0)
+        if byte_len(line_buf) > 0 {
+            let _ = self.str_v.set(0, "")
+            self.process_complete_line(line_buf)
         }
-        if raw.mode == 1 {
-            if byte_len(raw.fence_acc) > 0 || (raw.blocks.len() > 0 && !raw.blocks.index_get(raw.blocks.len() - 1).immutable) {
-                raw = mds_sync_active_fence(raw, true)
+        let mode = self.us.index_get(2)
+        if mode == 1 {
+            let fence_acc = self.str_v.index_get(2)
+            if byte_len(fence_acc) > 0 || (self.blocks_v.len() > 0 && !self.blocks_v.index_get(self.blocks_v.len() - 1).immutable) {
+                self.sync_active_fence(true)
             }
-            raw.mode = 0
-        } else if raw.mode == 2 {
-            let bid = raw.next_block_id
-            raw.next_block_id = bid + 1
-            raw.blocks.push(RichDocBlock.math_fallback(bid, raw.math_acc, raw.mono_font_px, true, raw.revision + 1))
-            raw.math_acc = ""
-            raw.mode = 0
+            let _ = self.us.set(2, 0)
+        } else if mode == 2 {
+            let rev = self.bump_rev()
+            let bid = self.alloc_block_id()
+            self.blocks_v.push(RichDocBlock.math_fallback(bid, self.str_v.index_get(3), self.fs.index_get(1), true, rev))
+            let _ = self.str_v.set(3, "")
+            let _ = self.us.set(2, 0)
         } else {
-            raw = mds_flush_paragraph(raw, true)
+            self.flush_paragraph(true)
         }
-        mds_store(self.handle, raw)
     }
 
     pub fn blocks(self) -> Vec[RichDocBlock] {
-        return mds_load(self.handle).blocks
+        return self.blocks_v
     }
 
     pub fn block_count(self) -> i64 {
-        return mds_load(self.handle).blocks.len()
+        return self.blocks_v.len()
     }
 
     pub fn carry_len(self) -> u8 {
-        return mds_load(self.handle).carry_len
+        return builtin.lossy_to[u8](self.carry.len())
     }
 
     pub fn immutable_block_count(self) -> i64 {
-        let blks = mds_load(self.handle).blocks
         let mut cnt: i64 = 0
         let mut i: i64 = 0
-        while i < blks.len() {
-            if blks.index_get(i).immutable { cnt = cnt + 1 }
+        while i < self.blocks_v.len() {
+            if self.blocks_v.index_get(i).immutable { cnt = cnt + 1 }
             i = i + 1
         }
         return cnt
