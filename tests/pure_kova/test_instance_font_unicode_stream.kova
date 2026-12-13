@@ -1,0 +1,314 @@
+//! Instance-scoped FontSpec/FontInstance, 7-axis cache key & streaming UAX #29 grapheme tests (`KOV-1579`).
+//! Verifies:
+//! 1. Two monospace font instances side-by-side in the same process + one proportional document font:
+//!    measure == draw consistency across 1.0x, 1.5x, 2.0x DPI, zero global default-font mutation!
+//! 2. Same-point-size family switch (14pt JetBrains Mono -> 14pt Iosevka) retires old cache entries
+//!    and emits FontMetricsInvalidation without affecting sibling or document font instances.
+//! 3. 7-axis cache key isolation (family, fallback order, size, DPI scale, weight/italic, features, policy generation).
+//! 4. Digits, '#', '*', Chinese CJK, ZWJ family emoji, VS16 ('#' + U+FE0F vs '#'), combining diacritics,
+//!    and consumer-controlled column width / control placeholder policy.
+//! 5. Streaming UAX #29 GraphemeStream across 1-byte and arbitrary multi-chunk UTF-8 splits
+//!    matching single-pass full-buffer segmentation cluster-for-cluster.
+package main
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import x.infra.text.text_pal.{compute_pal_font_instance_key}
+import x.infra.text.unicode_grapheme.{ClusterAnalysis, GraphemeStream}
+import x.ui.{
+    FontInstance, FontSpec, ResolvedFontTier,
+    compute_font_cache_key, create_grapheme_stream, encode_scalar_utf8, inspect_grapheme,
+    query_unicode_version, segment_graphemes,
+}
+
+fn abs_f32(v: f32) -> f32 { return if v < 0.0 { 0.0 - v } else { v } }
+
+fn grid_width_policy(info: ClusterAnalysis) -> u32 {
+    if info.is_control { return 0 }
+    if info.is_emoji_presentation || info.is_east_asian_wide { return 2 }
+    return 1
+}
+
+fn slice_bytes_str(s: String, start: i64, end: i64) -> String {
+    let b = Bytes.with_capacity(end - start) catch { return "" }
+    defer b.destroy()
+    let mut i = start
+    while i < end {
+        b.push_byte(builtin.lossy_to[u8](byte_at(s, i))) catch { return "" }
+        i += 1
+    }
+    return b.to_str() catch { return "" }
+}
+
+fn assert_clusters_eq(a: Vec[String], b: Vec[String]) -> void {
+    assert(a.len() == b.len())
+    let mut i: i64 = 0
+    while i < a.len() {
+        assert(a.index_get(i) == b.index_get(i))
+        i += 1
+    }
+}
+
+fn make_fallbacks_a() -> Vec[String] {
+    let v = Vec[String].new()
+    v.push("Noto Sans Mono CJK SC")
+    v.push("Noto Color Emoji")
+    v.push("Symbols Nerd Font Mono")
+    return v
+}
+
+fn make_fallbacks_reordered() -> Vec[String] {
+    let v = Vec[String].new()
+    v.push("Noto Color Emoji")
+    v.push("Noto Sans Mono CJK SC")
+    v.push("Symbols Nerd Font Mono")
+    return v
+}
+
+fn verify_seven_axis_cache_key() -> void {
+    let fb1 = make_fallbacks_a()
+    defer fb1.destroy()
+    let fb2 = make_fallbacks_reordered()
+    defer fb2.destroy()
+
+    let base = FontSpec {
+        primary_family: "JetBrains Mono",
+        fallbacks: fb1,
+        size_pt: 14.0,
+        dpi_scale: 1.0,
+        weight: 400,
+        italic: false,
+        features: "calt=1,liga=0",
+        policy_generation: 1,
+        monospace: true,
+    }
+    let k0 = compute_font_cache_key(base)
+    assert(k0 == compute_font_cache_key(base))
+    // Axis 1: primary family
+    assert(k0 != compute_font_cache_key(FontSpec { primary_family: "Iosevka", ..base }))
+    // Axis 2: fallback order
+    assert(k0 != compute_font_cache_key(FontSpec { fallbacks: fb2, ..base }))
+    // Axis 3: point size
+    assert(k0 != compute_font_cache_key(FontSpec { size_pt: 15.0, ..base }))
+    // Axis 4: DPI scale
+    assert(k0 != compute_font_cache_key(FontSpec { dpi_scale: 1.5, ..base }))
+    // Axis 5: style (weight & italic)
+    assert(k0 != compute_font_cache_key(FontSpec { weight: 700, ..base }))
+    assert(k0 != compute_font_cache_key(FontSpec { italic: true, ..base }))
+    // Axis 6: OpenType features
+    assert(k0 != compute_font_cache_key(FontSpec { features: "calt=0,tnum=1", ..base }))
+    // Axis 7: policy generation
+    assert(k0 != compute_font_cache_key(FontSpec { policy_generation: 2, ..base }))
+
+    // Also verify PAL key parity
+    let pal_k1 = compute_pal_font_instance_key(
+        "JetBrains Mono", ["Noto Sans CJK", "Noto Color Emoji"], 14.0, 1.0, 400, false, "tnum=1", 1,
+    )
+    let pal_k2 = compute_pal_font_instance_key(
+        "JetBrains Mono", ["Noto Color Emoji", "Noto Sans CJK"], 14.0, 1.0, 400, false, "tnum=1", 1,
+    )
+    assert(pal_k1 != pal_k2)
+}
+
+fn verify_dual_instances_dpi_and_document_isolation() -> void {
+    let fb_jb = make_fallbacks_a()
+    defer fb_jb.destroy()
+    let fb_fc = Vec[String].new()
+    defer fb_fc.destroy()
+    fb_fc.push("PingFang SC")
+    fb_fc.push("Apple Color Emoji")
+
+    let fb_doc = Vec[String].new()
+    defer fb_doc.destroy()
+    fb_doc.push("Noto Sans CJK SC")
+
+    // Two monospace instances side-by-side + one ordinary proportional document font
+    let inst_left = FontInstance.create(FontSpec {
+        primary_family: "JetBrains Mono",
+        fallbacks: fb_jb,
+        size_pt: 14.0,
+        dpi_scale: 1.0,
+        features: "tnum=1",
+        policy_generation: 1,
+        monospace: true,
+    })
+    defer inst_left.destroy()
+
+    let inst_right = FontInstance.create(FontSpec {
+        primary_family: "Fira Code",
+        fallbacks: fb_fc,
+        size_pt: 14.0,
+        dpi_scale: 2.0,
+        features: "calt=1",
+        policy_generation: 1,
+        monospace: true,
+    })
+    defer inst_right.destroy()
+
+    let doc_font = FontInstance.create(FontSpec {
+        primary_family: "Inter",
+        fallbacks: fb_doc,
+        size_pt: 15.0,
+        dpi_scale: 1.0,
+        monospace: false,
+    })
+    defer doc_font.destroy()
+
+    let doc_key_before = doc_font.cache_key()
+    let doc_gm_before = doc_font.grid_metrics()
+    let right_key_before = inst_right.cache_key()
+
+    // Measure == draw across digits, '#', '*', Chinese, ZWJ, VS16, combining marks on both instances
+    let m_digit = inst_left.measure_cluster("8", grid_width_policy)
+    let d_digit = inst_left.draw_cluster("8", grid_width_policy)
+    assert(m_digit.cache_key == d_digit.cache_key && abs_f32(m_digit.advance_px - d_digit.advance_px) < 0.001)
+    assert(m_digit.tier == ResolvedFontTier.Primary && m_digit.cell_columns == 1)
+
+    // Plain '#' & '*' are 1-column Primary; '#' + VS16 (U+FE0F) & '*' + VS16 are 2-column EmojiColorFallback!
+    let m_hash = inst_left.measure_cluster("#", grid_width_policy)
+    let m_star = inst_left.measure_cluster("*", grid_width_policy)
+    let m_hash_vs16 = inst_left.measure_cluster(("#" + encode_scalar_utf8(0xFE0F)), grid_width_policy)
+    let m_star_vs16 = inst_left.measure_cluster(("*" + encode_scalar_utf8(0xFE0F)), grid_width_policy)
+    assert(m_hash.cell_columns == 1 && m_hash.tier == ResolvedFontTier.Primary)
+    assert(m_star.cell_columns == 1 && m_star.tier == ResolvedFontTier.Primary)
+    assert(m_hash_vs16.cell_columns == 2 && m_hash_vs16.tier == ResolvedFontTier.EmojiColorFallback)
+    assert(m_star_vs16.cell_columns == 2 && m_star_vs16.tier == ResolvedFontTier.EmojiColorFallback)
+    assert(m_hash_vs16.resolved_family == "Noto Color Emoji")
+    assert(abs_f32(m_hash_vs16.advance_px - m_hash.advance_px * 2.0) < 0.001)
+
+    // Chinese CJK & ZWJ family emoji & combining diacritics on both 1.0x left and 2.0x right instances
+    let l_cjk = inst_left.measure_cluster("中", grid_width_policy)
+    let r_cjk = inst_right.measure_cluster("中", grid_width_policy)
+    let r_cjk_draw = inst_right.draw_cluster("中", grid_width_policy)
+    assert(l_cjk.tier == ResolvedFontTier.CjkFallback && l_cjk.resolved_family == "Noto Sans Mono CJK SC")
+    assert(r_cjk.tier == ResolvedFontTier.CjkFallback && r_cjk.resolved_family == "PingFang SC")
+    assert(abs_f32(r_cjk.advance_px - r_cjk_draw.advance_px) < 0.001 && r_cjk.advance_px > l_cjk.advance_px)
+
+    let l_zwj = inst_left.measure_cluster("👨‍👩‍👧", grid_width_policy)
+    let r_zwj = inst_right.measure_cluster("👨‍👩‍👧", grid_width_policy)
+    assert(l_zwj.cell_columns == 2 && l_zwj.tier == ResolvedFontTier.EmojiColorFallback)
+    assert(r_zwj.cell_columns == 2 && r_zwj.resolved_family == "Apple Color Emoji")
+
+    let l_comb = inst_left.measure_cluster(("e" + encode_scalar_utf8(0x0301)), grid_width_policy)
+    assert(l_comb.cell_columns == 1 && l_comb.tier == ResolvedFontTier.Primary)
+
+    // Check 1.5x DPI scale consistency as well
+    let inst_15x = FontInstance.create(FontSpec {
+        primary_family: "JetBrains Mono",
+        fallbacks: fb_jb,
+        size_pt: 14.0,
+        dpi_scale: 1.5,
+        monospace: true,
+    })
+    defer inst_15x.destroy()
+    let m15 = inst_15x.measure_cluster("A", grid_width_policy)
+    let d15 = inst_15x.draw_cluster("A", grid_width_policy)
+    assert(abs_f32(m15.advance_px - d15.advance_px) < 0.001 && m15.advance_px > m_digit.advance_px)
+
+    // Switch primary family at same 14.0pt size on inst_left ("JetBrains Mono" -> "Iosevka"):
+    // Retires cached entries, increments generation, changes cell_w_px, AND leaves inst_right & doc_font untouched!
+    let left_gm_before = inst_left.grid_metrics()
+    let inv = inst_left.reconfigure(FontSpec {
+        primary_family: "Iosevka",
+        fallbacks: fb_jb,
+        size_pt: 14.0,
+        dpi_scale: 1.0,
+        features: "tnum=1",
+        policy_generation: 1,
+        monospace: true,
+    })
+    let left_gm_after = inst_left.grid_metrics()
+    assert(inv.previous_key != inv.new_key && inv.new_instance_generation == 2 && inv.retired_cache_entries >= 6)
+    assert(left_gm_after.cell_w_px < left_gm_before.cell_w_px)
+
+    // Document font & sibling monospace instance MUST be 100% unaffected!
+    assert(doc_font.cache_key() == doc_key_before && doc_font.primary_family() == "Inter")
+    assert(abs_f32(doc_font.grid_metrics().cell_w_px - doc_gm_before.cell_w_px) < 0.001)
+    assert(inst_right.cache_key() == right_key_before && inst_right.generation() == 1)
+}
+
+fn verify_streaming_uax29_chunk_boundaries() -> void {
+    assert(query_unicode_version() == "16.0.0")
+
+    // Corpus combining digits, '#', '*', '#'+VS16, '*'+VS16, CRLF, Chinese, combining diacritics, and ZWJ family emoji
+    let vs16 = encode_scalar_utf8(0xFE0F)
+    let ac = encode_scalar_utf8(0x0301)
+    let um = encode_scalar_utf8(0x0308)
+    let mc = encode_scalar_utf8(0x0304)
+    let corpus = "09#*" + "#" + vs16 + "*" + vs16 + "\r\n中文e" + ac + "a" + um + mc + "👨‍👩‍👧🇨🇳!"
+    let expected = segment_graphemes(corpus)
+    defer expected.destroy()
+    // Expected clusters:
+    // "0", "9", "#", "*", ("#" + encode_scalar_utf8(0xFE0F)), ("*" + encode_scalar_utf8(0xFE0F)), "\r\n", "中", "文", ("e" + encode_scalar_utf8(0x0301)), ("a" + um + mc), "👨‍👩‍👧", "🇨🇳", "!"
+    assert(expected.len() == 14)
+    assert(expected.index_get(2) == "#" && !inspect_grapheme(expected.index_get(2)).has_vs16)
+    assert(expected.index_get(4) == ("#" + encode_scalar_utf8(0xFE0F)) && inspect_grapheme(expected.index_get(4)).has_vs16)
+    assert(expected.index_get(5) == ("*" + encode_scalar_utf8(0xFE0F)) && inspect_grapheme(expected.index_get(5)).is_emoji_presentation)
+    assert(expected.index_get(6) == "\r\n")
+    assert(expected.index_get(9) == ("e" + encode_scalar_utf8(0x0301)) && inspect_grapheme(expected.index_get(9)).has_combining_mark)
+    assert(expected.index_get(11) == "👨‍👩‍👧" && inspect_grapheme(expected.index_get(11)).has_zwj)
+    assert(expected.index_get(12) == "🇨🇳")
+
+    // 1. Extreme 1-byte-per-chunk raw UTF-8 streaming (splits EVERY multi-byte UTF-8 scalar, ZWJ, VS16, CRLF & combining mark!)
+    let raw_corpus = Bytes.from_str(corpus) catch { assert(false); return }
+    defer raw_corpus.destroy()
+    let one_byte_out = Vec[String].new()
+    defer one_byte_out.destroy()
+    let s1: GraphemeStream = create_grapheme_stream()
+    let total_bytes = raw_corpus.len()
+    let mut bi: i64 = 0
+    while bi < total_bytes {
+        let piece = raw_corpus.slice(bi, bi + 1) catch { assert(false); return }
+        s1.push_bytes(piece, one_byte_out)
+        piece.destroy()
+        bi += 1
+    }
+    s1.finish(one_byte_out)
+    s1.destroy()
+    assert_clusters_eq(one_byte_out, expected)
+
+    // 2. Every possible 2-chunk raw byte split point across `corpus`
+    let mut split: i64 = 1
+    while split < total_bytes {
+        let two_out = Vec[String].new()
+        let s2 = create_grapheme_stream()
+        let left_b = raw_corpus.slice(0, split) catch { assert(false); return }
+        let right_b = raw_corpus.slice(split, total_bytes) catch { assert(false); return }
+        s2.push_bytes(left_b, two_out)
+        s2.push_bytes(right_b, two_out)
+        s2.finish(two_out)
+        left_b.destroy()
+        right_b.destroy()
+        s2.destroy()
+        assert_clusters_eq(two_out, expected)
+        two_out.destroy()
+        split += 1
+    }
+
+    // 3. Multi-chunk valid String streaming splitting across '#', VS16, CR, LF, combining marks, and ZWJ
+    let str_out = Vec[String].new()
+    defer str_out.destroy()
+    let s3 = create_grapheme_stream()
+    s3.push_chunk("09#*", str_out)
+    s3.push_chunk("#", str_out)
+    s3.push_chunk(vs16, str_out)
+    s3.push_chunk("*", str_out)
+    s3.push_chunk(vs16 + "\r", str_out)
+    s3.push_chunk("\n中文e", str_out)
+    s3.push_chunk(ac + "a" + um, str_out)
+    s3.push_chunk(mc + "👨", str_out)
+    s3.push_chunk(encode_scalar_utf8(0x200D) + "👩", str_out)
+    s3.push_chunk(encode_scalar_utf8(0x200D) + "👧🇨", str_out)
+    s3.push_chunk("🇳!", str_out)
+    s3.finish(str_out)
+    s3.destroy()
+    assert_clusters_eq(str_out, expected)
+}
+
+fn main() -> void {
+    verify_seven_axis_cache_key()
+    verify_dual_instances_dpi_and_document_isolation()
+    verify_streaming_uax29_chunk_boundaries()
+    println("test_instance_font_unicode_stream: PASS")
+}

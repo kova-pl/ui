@@ -1,11 +1,16 @@
-//! Pure-Kova Unicode UAX #29 Grapheme Cluster Segmentation & East Asian Width Tables (KOV-1510).
-//! Replaces external `ICU::uc` / `ubrk_open(UBRK_CHARACTER)` and `u_getIntPropertyValue(UCHAR_EAST_ASIAN_WIDTH)`
-//! with zero-dependency compressed range tables and the full UAX #29 GB3–GB13 state machine.
+//! Pure-Kova Unicode UAX #29 Grapheme Cluster Segmentation, Streaming Chunk State Machine
+//! & East Asian Width Tables (KOV-1510 / KOV-1579).
+//! Replaces external `ICU::uc` with zero-dependency compressed range tables, full UAX #29 GB3–GB13,
+//! and an arbitrary byte-chunk streaming segmenter (`GraphemeStream`).
 
 package x.infra.text.unicode_grapheme
 
-import std.collections.{Vec}
+import std.bytes.{Bytes}
+import std.collections.{SlotKey, SlotMap, Vec}
 import std.text.{byte_at, byte_len}
+import x.ui.effects.{io}
+
+pub const UNICODE_DATA_VERSION: String = "16.0.0"
 
 pub const GCB_OTHER: u8 = 0
 pub const GCB_CR: u8 = 1
@@ -28,6 +33,13 @@ pub struct Uax29State {
     pub ep_streak: bool = false,
     pub after_ep_zwj: bool = false,
     pub ri_odd: bool = false,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn unicode_data_version() -> String {
+    return UNICODE_DATA_VERSION
 }
 
 @pure
@@ -85,7 +97,7 @@ pub fn classify_gcb(cp: u32) -> u8 {
         return if ((cp - 0xac00) % 28) == 0 { GCB_LV } else { GCB_LVT }
     }
 
-    // Extend: combining marks, ZWNJ, variation selectors, emoji skin-tone & tag modifiers
+    // Extend: combining marks, ZWNJ, variation selectors (VS1..VS16), keycap enclosing mark, emoji skin-tone & tag modifiers
     if (cp >= 0x0300 && cp <= 0x036f) || (cp >= 0x0483 && cp <= 0x0489) { return GCB_EXTEND }
     if (cp >= 0x0591 && cp <= 0x05bd) || cp == 0x05bf || (cp >= 0x05c1 && cp <= 0x05c2) ||
        (cp >= 0x05c4 && cp <= 0x05c5) || cp == 0x05c7 {
@@ -292,4 +304,286 @@ pub fn collect_uax29_boundaries_str(text: String) -> Vec[u32] {
         out.push(builtin.lossy_to[u32](n))
     }
     return out
+}
+
+@io
+pub fn segment_uax29_clusters_str(text: String) -> Vec[String] {
+    let out = Vec[String].new()
+    let mut stream = GraphemeStream.create()
+    stream.push_chunk(text, out)
+    stream.finish(out)
+    stream.destroy()
+    return out
+}
+
+// Streaming UAX #29 grapheme cluster state machine capable of advancing across
+// arbitrary UTF-8 byte-chunk boundaries (mid-codepoint, mid-ZWJ, mid-VS16, mid-CRLF, mid-combining).
+struct GraphemeStreamState {
+    uax_state: Uax29State = Uax29State {},
+    pending_cluster: Bytes,
+    utf8_buf: Bytes,
+    utf8_need: i64 = 0,
+}
+
+pub struct GraphemeStream {
+    store: SlotMap[GraphemeStreamState],
+    key: SlotKey,
+}
+
+impl GraphemeStream {
+    @io
+    pub fn create() -> GraphemeStream {
+        let pc = Bytes.owned_with_capacity(32) catch { assert(false); return GraphemeStream.create() }
+        let ub = Bytes.owned_with_capacity(8) catch { pc.destroy(); assert(false); return GraphemeStream.create() }
+        let store = SlotMap[GraphemeStreamState].with_capacity(1)
+        let key = store.insert(GraphemeStreamState {
+            pending_cluster: pc,
+            utf8_buf: ub,
+        })
+        return GraphemeStream { store: store, key: key }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    fn utf8_seq_len(b0: u8) -> i64 {
+        let v = builtin.lossy_to[u32](b0)
+        if v < 0x80 { return 1 }
+        if (v & 0xE0) == 0xC0 { return 2 }
+        if (v & 0xF0) == 0xE0 { return 3 }
+        if (v & 0xF8) == 0xF0 { return 4 }
+        return 1
+    }
+
+    fn decode_buf_scalar(buf: Bytes) -> u32 {
+        let n = buf.len()
+        if n <= 0 { return 0 }
+        let b0 = builtin.lossy_to[u32](buf.at(0) ?? 0)
+        if n == 1 {
+            return if b0 < 0x80 { b0 } else { 0xFFFD }
+        }
+        if n == 2 {
+            let b1 = builtin.lossy_to[u32](buf.at(1) ?? 0)
+            if (b1 & 0xC0) != 0x80 { return 0xFFFD }
+            let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+            return if cp >= 0x80 { cp } else { 0xFFFD }
+        }
+        if n == 3 {
+            let b1 = builtin.lossy_to[u32](buf.at(1) ?? 0)
+            let b2 = builtin.lossy_to[u32](buf.at(2) ?? 0)
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return 0xFFFD }
+            let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) { return 0xFFFD }
+            return cp
+        }
+        if n == 4 {
+            let b1 = builtin.lossy_to[u32](buf.at(1) ?? 0)
+            let b2 = builtin.lossy_to[u32](buf.at(2) ?? 0)
+            let b3 = builtin.lossy_to[u32](buf.at(3) ?? 0)
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return 0xFFFD }
+            let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+            if cp < 0x10000 || cp > 0x10FFFF { return 0xFFFD }
+            return cp
+        }
+        return 0xFFFD
+    }
+
+    fn feed_scalar(st: GraphemeStreamState, cp: u32, raw_bytes: Bytes, out_clusters: Vec[String]) -> GraphemeStreamState {
+        let gcb = classify_gcb(cp)
+        let (is_break, next_uax) = step_uax29(st.uax_state, gcb)
+        if is_break && st.pending_cluster.len() > 0 {
+            if let Ok(s) = st.pending_cluster.to_str() {
+                out_clusters.push(s)
+            }
+            st.pending_cluster.clear()
+        }
+        st.pending_cluster.append_bytes(raw_bytes) catch {}
+        return GraphemeStreamState {
+            uax_state: next_uax,
+            pending_cluster: st.pending_cluster,
+            utf8_buf: st.utf8_buf,
+            utf8_need: st.utf8_need,
+        }
+    }
+
+    @io
+    pub fn push_bytes(self, chunk: Bytes, out_clusters: Vec[String]) -> void {
+        let mut st = self.store.get(self.key) ?? { return }
+        let n = chunk.len()
+        let mut i: i64 = 0
+        while i < n {
+            let b = chunk.at(i) ?? 0
+            if st.utf8_need == 0 {
+                let need = GraphemeStream.utf8_seq_len(b)
+                st.utf8_buf.clear()
+                st.utf8_buf.push_byte(b) catch {}
+                if need == 1 {
+                    let cp = GraphemeStream.decode_buf_scalar(st.utf8_buf)
+                    st = GraphemeStream.feed_scalar(st, cp, st.utf8_buf, out_clusters)
+                    st.utf8_buf.clear()
+                } else {
+                    st.utf8_need = need
+                }
+                i += 1
+            } else {
+                if (b & 0xC0) != 0x80 {
+                    if let Ok(rep) = Bytes.with_capacity(3) {
+                        rep.push_byte(0xEF) catch {}
+                        rep.push_byte(0xBF) catch {}
+                        rep.push_byte(0xBD) catch {}
+                        st = GraphemeStream.feed_scalar(st, 0xFFFD, rep, out_clusters)
+                        rep.destroy()
+                    }
+                    st.utf8_buf.clear()
+                    st.utf8_need = 0
+                } else {
+                    st.utf8_buf.push_byte(b) catch {}
+                    if st.utf8_buf.len() >= st.utf8_need {
+                        let cp = GraphemeStream.decode_buf_scalar(st.utf8_buf)
+                        st = GraphemeStream.feed_scalar(st, cp, st.utf8_buf, out_clusters)
+                        st.utf8_buf.clear()
+                        st.utf8_need = 0
+                    }
+                    i += 1
+                }
+            }
+        }
+        let _ = self.store.set(self.key, st)
+    }
+
+    @io
+    pub fn push_chunk(self, chunk: String, out_clusters: Vec[String]) -> void {
+        let mut st = self.store.get(self.key) ?? { return }
+        let n = byte_len(chunk)
+        let mut i: i64 = 0
+        while i < n {
+            let b = builtin.lossy_to[u8](byte_at(chunk, i))
+            if st.utf8_need == 0 {
+                let need = GraphemeStream.utf8_seq_len(b)
+                st.utf8_buf.clear()
+                st.utf8_buf.push_byte(b) catch {}
+                if need == 1 {
+                    let cp = GraphemeStream.decode_buf_scalar(st.utf8_buf)
+                    st = GraphemeStream.feed_scalar(st, cp, st.utf8_buf, out_clusters)
+                    st.utf8_buf.clear()
+                } else {
+                    st.utf8_need = need
+                }
+                i += 1
+            } else {
+                if (b & 0xC0) != 0x80 {
+                    if let Ok(rep) = Bytes.with_capacity(3) {
+                        rep.push_byte(0xEF) catch {}
+                        rep.push_byte(0xBF) catch {}
+                        rep.push_byte(0xBD) catch {}
+                        st = GraphemeStream.feed_scalar(st, 0xFFFD, rep, out_clusters)
+                        rep.destroy()
+                    }
+                    st.utf8_buf.clear()
+                    st.utf8_need = 0
+                } else {
+                    st.utf8_buf.push_byte(b) catch {}
+                    if st.utf8_buf.len() >= st.utf8_need {
+                        let cp = GraphemeStream.decode_buf_scalar(st.utf8_buf)
+                        st = GraphemeStream.feed_scalar(st, cp, st.utf8_buf, out_clusters)
+                        st.utf8_buf.clear()
+                        st.utf8_need = 0
+                    }
+                    i += 1
+                }
+            }
+        }
+        let _ = self.store.set(self.key, st)
+    }
+
+    @io
+    pub fn finish(self, out_clusters: Vec[String]) -> void {
+        let mut st = self.store.get(self.key) ?? { return }
+        if st.utf8_need > 0 && st.utf8_buf.len() > 0 {
+            if let Ok(rep) = Bytes.with_capacity(3) {
+                rep.push_byte(0xEF) catch {}
+                rep.push_byte(0xBF) catch {}
+                rep.push_byte(0xBD) catch {}
+                st = GraphemeStream.feed_scalar(st, 0xFFFD, rep, out_clusters)
+                rep.destroy()
+            }
+            st.utf8_buf.clear()
+            st.utf8_need = 0
+        }
+        if st.pending_cluster.len() > 0 {
+            if let Ok(s) = st.pending_cluster.to_str() {
+                out_clusters.push(s)
+            }
+            st.pending_cluster.clear()
+        }
+        st.uax_state = Uax29State {}
+        let _ = self.store.set(self.key, st)
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if let Some(st) = self.store.remove(self.key) {
+            let pc = st.pending_cluster
+            let ub = st.utf8_buf
+            pc.destroy()
+            ub.destroy()
+        }
+        let store = self.store
+        store.destroy()
+    }
+}
+
+// Inspect properties of a single segmented grapheme cluster without imposing terminal cell policy.
+pub struct ClusterAnalysis {
+    pub first_scalar: u32,
+    pub scalar_count: u32,
+    pub is_control: bool,
+    pub is_east_asian_wide: bool,
+    pub has_zwj: bool,
+    pub has_vs16: bool,
+    pub has_vs15: bool,
+    pub has_combining_mark: bool,
+    pub is_emoji_presentation: bool,
+}
+
+pub fn analyze_grapheme_cluster(cluster: String) -> ClusterAnalysis {
+    let n = byte_len(cluster)
+    let mut i: i64 = 0
+    let mut first_cp: u32 = 0
+    let mut count: u32 = 0
+    let mut has_zwj = false
+    let mut has_vs16 = false
+    let mut has_vs15 = false
+    let mut has_comb = false
+    let mut any_ep = false
+    while i < n {
+        let (cp, adv) = decode_utf8_at_str(cluster, i)
+        if adv <= 0 { break }
+        if count == 0 { first_cp = cp }
+        count += 1
+        if cp == 0x200D { has_zwj = true }
+        if cp == 0xFE0F || cp == 0x20E3 { has_vs16 = true }
+        if cp == 0xFE0E { has_vs15 = true }
+        if count > 1 && classify_gcb(cp) == GCB_EXTEND && cp != 0xFE0F && cp != 0xFE0E {
+            has_comb = true
+        }
+        if is_extended_pictographic(cp) || (cp >= 0x1F1E6 && cp <= 0x1F1FF) {
+            any_ep = true
+        }
+        i += adv
+    }
+    let ctrl = count > 0 && (first_cp < 0x20 || (first_cp >= 0x7F && first_cp <= 0x9F))
+    let wide = count > 0 && is_east_asian_wide(first_cp)
+    let emoji_pres = !has_vs15 && (has_vs16 || has_zwj || any_ep)
+    return ClusterAnalysis {
+        first_scalar: first_cp,
+        scalar_count: count,
+        is_control: ctrl,
+        is_east_asian_wide: wide,
+        has_zwj: has_zwj,
+        has_vs16: has_vs16,
+        has_vs15: has_vs15,
+        has_combining_mark: has_comb,
+        is_emoji_presentation: emoji_pres,
+    }
 }
