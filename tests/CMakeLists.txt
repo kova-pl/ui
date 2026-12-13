@@ -39,6 +39,12 @@ kova_ui_test(kova_ui_gpu_view_tests test_ui_gpu_view.cpp kova_ui_host_win32 Thre
 set_tests_properties(kova_ui_gpu_view_tests PROPERTIES TIMEOUT 30)
 if(KOVA_UI_ENABLE_GTK4)
     target_link_libraries(kova_ui_gpu_view_tests PRIVATE kova_ui_host_gtk4)
+    add_test(NAME kova_gtk4_x11_wayland_tests COMMAND "${Python3_EXECUTABLE}"
+        "${PROJECT_SOURCE_DIR}/scripts/test_gtk4_x11_wayland.py"
+        --kova "${KOVA_UI_KOVA_BIN}" --build-dir "${PROJECT_BINARY_DIR}")
+    set_tests_properties(kova_gtk4_x11_wayland_tests PROPERTIES
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180
+        ENVIRONMENT "TMPDIR=${PROJECT_BINARY_DIR}")
 endif()
 if(APPLE)
     set_source_files_properties(test_ui_gpu_view.cpp PROPERTIES LANGUAGE OBJCXX)

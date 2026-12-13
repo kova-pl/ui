@@ -1,0 +1,169 @@
+//! Real GTK4 X11, Wayland, and No-Display lifecycle & Scope integration test (`KOV-1573`).
+package main
+
+import std.os.{args}
+import x.app.scope.{AppScopes}
+import x.pal.sys.{alloc_cstr, cstr_to_string, kova_pal_calloc, kova_pal_free}
+import x.ui.{ReactiveGraph, WriteCtx}
+import x.ui.desktop.{
+    Backend, Capability, DesktopWindow, LinuxDisplayBackend, LinuxHostProbe,
+    WindowError, WindowEvent, WindowEventKind, resolve_linux_host_report,
+}
+import x.ui.hybrid.{Extent}
+
+extern "C" fn kova_gtk4_desktop_new(w: i32, h: i32) -> usize
+extern "C" fn kova_gtk4_desktop_free(h: usize) -> void
+extern "C" fn kova_gtk4_desktop_open(h: usize, nat: bool, err: usize, cap: usize) -> u32
+extern "C" fn kova_gtk4_desktop_close(h: usize) -> u32
+extern "C" fn kova_gtk4_desktop_pump(h: usize, steps: u32) -> u32
+extern "C" fn kova_gtk4_desktop_wake(h: usize, target_gen: u64) -> bool
+extern "C" fn kova_gtk4_desktop_resize(h: usize, w: i32, h_px: i32, sc: f32) -> void
+extern "C" fn kova_gtk4_desktop_backend(h: usize) -> u32
+extern "C" fn kova_gtk4_desktop_native_count() -> u32
+extern "C" fn kova_gtk4_desktop_generation(h: usize) -> u64
+extern "C" fn kova_gtk4_desktop_wakes(h: usize) -> u64
+extern "C" fn kova_gtk4_desktop_mapped(h: usize) -> bool
+extern "C" fn kova_gtk4_desktop_phys_w(h: usize) -> u32
+extern "C" fn kova_gtk4_desktop_paint_and_hash(h: usize, bg_rgba: u32, txt: usize, out_hash: usize) -> bool
+
+@io
+fn run_no_display_case(graph: WriteCtx, app: AppScopes) -> void {
+    let probe = LinuxHostProbe {
+        display_env: false,
+        wayland_env: false,
+        detected: LinuxDisplayBackend.None,
+        gtk4_compiled: true,
+    }
+    assert(resolve_linux_host_report(Backend.Native, probe) == Err(WindowError.Unavailable))
+    let headless_report = resolve_linux_host_report(Backend.Headless, probe) catch { assert(false); return }
+    let win = DesktopWindow.attach(app, graph, Backend.Headless, Some(headless_report)) catch { assert(false); return }
+
+    let host = unsafe { kova_gtk4_desktop_new(640, 400) }
+    assert(host != 0)
+    let err_buf = unsafe { kova_pal_calloc(1, 256) }
+    let rc_native = unsafe { kova_gtk4_desktop_open(host, true, err_buf, 256) }
+    let reason = cstr_to_string(err_buf)
+    unsafe { kova_pal_free(err_buf) }
+    // 1 == Gtk4HostError::MissingDisplayEnv
+    assert(rc_native == 1)
+    assert(reason.len() > 10)
+    assert(unsafe { kova_gtk4_desktop_native_count() } == 0)
+
+    // Explicit Headless succeeds with zero native window count
+    let rc_headless = unsafe { kova_gtk4_desktop_open(host, false, 0, 0) }
+    assert(rc_headless == 0)
+    assert(unsafe { kova_gtk4_desktop_backend(host) } == 0)
+    assert(unsafe { kova_gtk4_desktop_native_count() } == 0)
+    let g1 = unsafe { kova_gtk4_desktop_generation(host) }
+    assert(unsafe { kova_gtk4_desktop_wake(host, g1) })
+    assert(unsafe { kova_gtk4_desktop_wakes(host) } == 1)
+    assert(unsafe { kova_gtk4_desktop_close(host) } == 0)
+    assert(!unsafe { kova_gtk4_desktop_wake(host, g1) })
+    unsafe { kova_gtk4_desktop_free(host) }
+    assert(win.close() && win.detach().is_ok())
+    println("gtk4_no_display: PASS (" + reason + ")")
+}
+
+@io
+fn run_live_compositor_case(expected_backend: u32, label: String, graph: WriteCtx, app: AppScopes) -> void {
+    let host = unsafe { kova_gtk4_desktop_new(640, 400) }
+    assert(host != 0)
+    let err_buf = unsafe { kova_pal_calloc(1, 256) }
+    let rc = unsafe { kova_gtk4_desktop_open(host, true, err_buf, 256) }
+    let reason = cstr_to_string(err_buf)
+    unsafe { kova_pal_free(err_buf) }
+    if rc != 0 {
+        println("gtk4_open_failed: " + reason)
+        assert(false)
+    }
+    assert(unsafe { kova_gtk4_desktop_native_count() } == 1)
+    let actual_backend = unsafe { kova_gtk4_desktop_backend(host) }
+    assert(actual_backend == expected_backend)
+    assert(unsafe { kova_gtk4_desktop_mapped(host) })
+    let gen1 = unsafe { kova_gtk4_desktop_generation(host) }
+
+    let detected = if actual_backend == 2 { LinuxDisplayBackend.Wayland } else { LinuxDisplayBackend.X11 }
+    let report = resolve_linux_host_report(Backend.Native, LinuxHostProbe {
+        display_env: actual_backend == 1,
+        wayland_env: actual_backend == 2,
+        detected: detected,
+        gtk4_compiled: true,
+        present_clock: true,
+    }) catch { assert(false); return }
+    let win = DesktopWindow.attach(app, graph, Backend.Native, Some(report)) catch { assert(false); return }
+    let ticket = win.begin(Capability.Present) catch { assert(false); return }
+
+    // Initial paint & live GskRenderer readback hash
+    let hash_ptr = unsafe { kova_pal_calloc(2, 8) }
+    let t1 = alloc_cstr("frame-1")
+    let ok1 = unsafe { kova_gtk4_desktop_paint_and_hash(host, 0x0f172aff, t1, hash_ptr) }
+    unsafe { kova_pal_free(t1) }
+    assert(ok1)
+    let h1 = unsafe { ptr_load[u64](builtin.lossy_to[i64](hash_ptr), 0) }
+
+    // Inject input, resize + scale update, wake UI loop, and verify pixel hash changes
+    assert(unsafe { kova_gtk4_desktop_wake(host, gen1) })
+    assert(win.wake(win.generation()))
+    unsafe { kova_gtk4_desktop_resize(host, 800, 520, 2.0) }
+    assert(unsafe { kova_gtk4_desktop_phys_w(host) } == 1600)
+    assert(win.post_event(WindowEvent {
+        kind: WindowEventKind.Resize,
+        logical_size: Extent { width: 800, height: 520 },
+        physical_width: 1600,
+        physical_height: 1040,
+        scale: 2.0,
+    }).is_ok())
+
+    let t2 = alloc_cstr("frame-2-updated")
+    let ok2 = unsafe { kova_gtk4_desktop_paint_and_hash(host, 0xdc2626ff, t2, hash_ptr.wrapping_add(8)) }
+    unsafe { kova_pal_free(t2) }
+    assert(ok2)
+    let h2 = unsafe { ptr_load[u64](builtin.lossy_to[i64](hash_ptr.wrapping_add(8)), 0) }
+    unsafe { kova_pal_free(hash_ptr) }
+    assert(h1 != 0 && h2 != 0 && h1 != h2)
+    assert(win.claim(ticket))
+    assert(app.finish(ticket))
+
+    // Close and reopen on the same host; verify generation increments and old wake is rejected
+    assert(unsafe { kova_gtk4_desktop_close(host) } == 0)
+    assert(unsafe { kova_gtk4_desktop_native_count() } == 0)
+    assert(!unsafe { kova_gtk4_desktop_wake(host, gen1) })
+    assert(win.close() && win.detach().is_ok())
+
+    let rc2 = unsafe { kova_gtk4_desktop_open(host, true, 0, 0) }
+    assert(rc2 == 0)
+    let gen2 = unsafe { kova_gtk4_desktop_generation(host) }
+    assert(gen2 > gen1)
+    assert(unsafe { kova_gtk4_desktop_mapped(host) })
+    assert(unsafe { kova_gtk4_desktop_native_count() } == 1)
+    assert(!unsafe { kova_gtk4_desktop_wake(host, gen1) })
+    assert(unsafe { kova_gtk4_desktop_wake(host, gen2) })
+    assert(unsafe { kova_gtk4_desktop_pump(host, 8) } == 0)
+    assert(unsafe { kova_gtk4_desktop_close(host) } == 0)
+    assert(unsafe { kova_gtk4_desktop_native_count() } == 0)
+    unsafe { kova_gtk4_desktop_free(host) }
+    println("gtk4_" + label + "_live: PASS")
+}
+
+fn main() -> void {
+    let argv = args()
+    let mode = if argv.len() > 1 { argv.index_get(1) } else { "model_only" }
+    let app = AppScopes.create(4, 2) catch { assert(false); return }
+    let mut graph = ReactiveGraph.create()
+    if mode == "no_display" {
+        graph.with_write(|w: WriteCtx| run_no_display_case(w, app))
+    } else if mode == "x11" {
+        graph.with_write(|w: WriteCtx| run_live_compositor_case(1, "x11", w, app))
+    } else if mode == "wayland" {
+        graph.with_write(|w: WriteCtx| run_live_compositor_case(2, "wayland", w, app))
+    } else {
+        let p = LinuxHostProbe { display_env: false, wayland_env: false, gtk4_compiled: true }
+        assert(resolve_linux_host_report(Backend.Native, p) == Err(WindowError.Unavailable))
+        assert(resolve_linux_host_report(Backend.Headless, p).is_ok())
+        println("gtk4_model_only: PASS")
+    }
+    graph.destroy()
+    assert(app.close(app.root()))
+    assert(app.retire(app.root()).is_ok())
+    app.destroy()
+}
