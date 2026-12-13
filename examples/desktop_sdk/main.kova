@@ -1,16 +1,21 @@
 //! Installed model consumer. No window, GPU, IME or presentation is simulated.
 package main
 
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import x.app.scope.{AppScopes}
-import x.ui.{AccessibilityBounds, CanvasProps, Input, InputProps, KeyEvent,
-    ListItems, PrimitiveKind, ReactiveGraph, Role, Rx, UiNode, VirtualAccessNode, WriteCtx}
+import x.ui.{AccessibilityBounds, CanvasProps, FontToken, Input, InputProps,
+    KeyEvent, ListItems, PrimitiveKind, ReactiveGraph, Role, Rx, Text, TextProps, TransferData,
+    TransferFormat, TransferItem, UiNode, VirtualAccessNode, WriteCtx}
 import x.ui.desktop.{Availability, Backend, Capability, DesktopWindow, HostReport,
-    WindowError, negotiate}
+    WindowError, WindowEvent, WindowEventKind, negotiate}
 import x.ui.hybrid.{Extent, HostCapabilities}
 import x.ui.hybrid_shapes.{Fill, RectComponent}
 
-struct Grid { on_edit: fn(String) -> void }
+struct Grid {
+    font: FontToken,
+    on_edit: fn(String) -> void,
+}
 
 fn grid_size(data: Grid) -> Extent { return Extent { width: 320, height: 160 } }
 
@@ -29,9 +34,11 @@ fn grid_paint(data: Grid, bounds: Extent) -> ListItems[Fill] {
 fn grid_surface(data: Grid) -> CanvasProps {
     let item = VirtualAccessNode { stable_key: "grid", role: Role.Image, label: "32 samples",
         bounds_in_surface: AccessibilityBounds { x: 0.0, y: 0.0, w: 320.0, h: 160.0 } }
-    return CanvasProps { virtual_accessibility: Some(|| ListItems[VirtualAccessNode] {
-        len: 1, at: |i: i64| item,
-    }) }
+    return CanvasProps {
+        virtual_accessibility: Some(|| ListItems[VirtualAccessNode] {
+            len: 1, at: |i: i64| item,
+        }),
+    }
 }
 
 fn editor(data: Grid) -> UiNode {
@@ -41,26 +48,49 @@ fn editor(data: Grid) -> UiNode {
 
 @io
 fn exercise(graph: WriteCtx, app: AppScopes) -> void {
-    let model = HostReport { backend: Backend.Headless, recording: Availability.Available }
+    let model = HostReport {
+        backend: Backend.Headless,
+        recording: Availability.Available,
+        font_metrics: Availability.Available,
+    }
     assert(negotiate(Backend.Native, None).is_err())
     assert(negotiate(Backend.Native, Some(model)).is_err())
     let bad = HostReport { present_clock: Availability.Available, ..model }
     assert(negotiate(Backend.Headless, Some(bad)).is_err())
+    let bad_menu = HostReport { menu: Availability.Available, ..model }
+    assert(negotiate(Backend.Headless, Some(bad_menu)).is_err())
     let lost = HostReport { backend: Backend.Native, present: Availability.DeviceLost }
     match negotiate(Backend.Native, Some(lost)) {
         Err(error) => { assert(error == WindowError.DeviceLost) },
         Ok(_) => { assert(false) },
     }
     let window = DesktopWindow.attach(app, graph, Backend.Headless, Some(model)) catch { assert(false); return }
+    let first_gen = window.generation()
+    assert(first_gen != 0)
     assert(window.begin(Capability.Clipboard).is_err())
+    assert(window.host.require(Capability.FontMetrics).is_ok())
+
+    // Verify Transfer payload construction without claiming native clipboard on Headless.
+    let clip_bytes = Bytes.from_str("log-entry") catch { assert(false); return }
+    let formats = Vec[TransferFormat].new()
+    formats.push(TransferFormat { mime: "text/plain", bytes: clip_bytes })
+    let items = Vec[TransferItem].new()
+    items.push(TransferItem { formats: formats })
+    let transfer = TransferData { items: items }
+    assert(transfer.items.len() == 1)
+    clip_bytes.destroy()
+    formats.destroy()
+    items.destroy()
+
     let edits = Vec[String].new()
     defer edits.destroy()
-    let grid = Grid { on_edit: |text: String| edits.push(text) }
+    let grid = Grid { font: FontToken.Mono, on_edit: |text: String| edits.push(text) }
     let builder = RectComponent[Grid] { measure: grid_size, surface: grid_surface,
         draw: grid_paint, max_shapes: 32, island: Some(editor) }
-    // Check ordering of declared controls. This only exercises tree composition.
     let caps = HostCapabilities { software: true, can_overlay_native: true }
     let view = builder.build().place(window.mount, grid, grid_size(grid), caps) catch { assert(false); return }
+    let badge = Text(TextProps { text: Rx[String].const("mono"), font: grid.font, role: Role.Status })
+    assert(badge.kind == PrimitiveKind.Text)
     let canvas = view.node.children.get(0) ?? { assert(false); return }
     let field = view.node.children.get(1) ?? { assert(false); return }
     assert(canvas.kind == PrimitiveKind.Canvas && field.kind == PrimitiveKind.Input)
@@ -68,8 +98,39 @@ fn exercise(graph: WriteCtx, app: AppScopes) -> void {
     assert(read().len == 1)
     let edit = field.on_input ?? { assert(false); return }
     edit("中文")
-    let key = window.subscribe_key(|e: KeyEvent| e.key == 32)
+
+    // Verify ordered window event queue, resize coalescing, wake coalescing, and generation fencing.
     let space = KeyEvent { key: 32, code: 0, mods: 0, repeat: false, timestamp_ms: 1 }
+    assert(window.post_event(WindowEvent { kind: WindowEventKind.Focus }).is_ok())
+    assert(window.post_event(WindowEvent {
+        kind: WindowEventKind.Resize,
+        logical_size: Extent { width: 640, height: 400 },
+        physical_width: 640, physical_height: 400, scale: 1.0,
+    }).is_ok())
+    assert(window.post_event(WindowEvent {
+        kind: WindowEventKind.Resize,
+        logical_size: Extent { width: 800, height: 500 },
+        physical_width: 1600, physical_height: 1000, scale: 2.0,
+    }).is_ok())
+    assert(window.post_event(WindowEvent { kind: WindowEventKind.Key, key: space }).is_ok())
+    assert(window.post_event(WindowEvent { kind: WindowEventKind.CloseRequested }).is_ok())
+    assert(window.wake(first_gen) && window.wake(first_gen))
+    assert(window.coalesced_resizes() == 1 && window.wake_count() == 2)
+    assert(window.post_event(WindowEvent { kind: WindowEventKind.Focus, generation: first_gen + 99 }).is_err())
+
+    let ev0 = window.next_event() ?? { assert(false); return }
+    let ev1 = window.next_event() ?? { assert(false); return }
+    let ev2 = window.next_event() ?? { assert(false); return }
+    let ev3 = window.next_event() ?? { assert(false); return }
+    let ev4 = window.next_event() ?? { assert(false); return }
+    assert(ev0.kind == WindowEventKind.Focus)
+    assert(ev1.kind == WindowEventKind.Resize && ev1.logical_size.width == 800 && ev1.physical_width == 1600)
+    assert(ev2.kind == WindowEventKind.Key && ev2.key.key == 32)
+    assert(ev3.kind == WindowEventKind.CloseRequested)
+    assert(ev4.kind == WindowEventKind.Wake)
+    assert(window.next_event().is_none())
+
+    let key = window.subscribe_key(|e: KeyEvent| e.key == 32)
     assert(key(space))
     let ticket = window.begin(Capability.Recording) catch { assert(false); return }
     let tape = view.record() catch { assert(false); return }
@@ -79,14 +140,21 @@ fn exercise(graph: WriteCtx, app: AppScopes) -> void {
     assert(app.finish(ticket))
     let late = window.begin(Capability.Recording) catch { assert(false); return }
     assert(window.begin(Capability.Recording).is_err())
+    assert(window.post_event(WindowEvent { kind: WindowEventKind.Blur }).is_ok())
     assert(window.close())
     assert(window.close())
+    assert(window.next_event().is_none())
+    assert(!window.wake(first_gen))
     assert(window.detach().is_err())
     assert(!window.claim(late))
     assert(!key(space) && read().len == 0 && view.record().is_err())
     assert(app.finish(late))
     assert(window.detach().is_ok())
+
     let next = DesktopWindow.attach(app, graph, Backend.Headless, Some(model)) catch { assert(false); return }
+    assert(next.generation() != first_gen)
+    assert(!next.wake(first_gen))
+    assert(next.post_event(WindowEvent { kind: WindowEventKind.Focus, generation: first_gen }).is_err())
     edit("late")
     assert(edits.len() == 1 && !key(space) && !next.claim(late))
     assert(next.close() && next.detach().is_ok())

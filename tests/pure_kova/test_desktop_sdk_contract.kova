@@ -1,0 +1,146 @@
+//! Contract tests for Desktop SDK v1 (`KOV-1571`):
+//! - Backend negotiation (`Native`, `Headless`, `Unsupported`, `Unavailable`, `DeviceLost`, contradictory capabilities)
+//! - Ordered per-window event queue with `Resize` coalescing & `Wake` coalescing
+//! - Repeated close, pending detach rejection, late callback & stale generation fencing
+package main
+
+import x.app.scope.{AppScopes}
+import x.ui.{KeyEvent, ReactiveGraph, WriteCtx}
+import x.ui.desktop.{
+    Availability, Backend, Capability, DesktopWindow, HostReport,
+    WindowError, WindowEvent, WindowEventKind, negotiate,
+}
+import x.ui.hybrid.{Extent, HybridError}
+
+@io
+fn test_capability_negotiation() -> void {
+    // Missing provider report -> Unavailable
+    match negotiate(Backend.Native, None) {
+        Err(err) => assert(err == WindowError.Unavailable),
+        Ok(_) => assert(false),
+    }
+    // Backend mismatch -> InvalidReport
+    let headless_ok = HostReport {
+        backend: Backend.Headless,
+        recording: Availability.Available,
+        font_metrics: Availability.Available,
+    }
+    match negotiate(Backend.Native, Some(headless_ok)) {
+        Err(err) => assert(err == WindowError.InvalidReport),
+        Ok(_) => assert(false),
+    }
+    // Contradictory Headless claims -> InvalidReport
+    let bad_clock = HostReport { present_clock: Availability.Available, ..headless_ok }
+    assert(negotiate(Backend.Headless, Some(bad_clock)) == Err(WindowError.InvalidReport))
+    let bad_clip = HostReport { clipboard: Availability.Available, ..headless_ok }
+    assert(negotiate(Backend.Headless, Some(bad_clip)) == Err(WindowError.InvalidReport))
+    let bad_menu = HostReport { menu: Availability.Available, ..headless_ok }
+    assert(negotiate(Backend.Headless, Some(bad_menu)) == Err(WindowError.InvalidReport))
+    let bad_notify = HostReport { notification: Availability.Available, ..headless_ok }
+    assert(negotiate(Backend.Headless, Some(bad_notify)) == Err(WindowError.InvalidReport))
+    let bad_ax = HostReport { virtual_ax: Availability.Available, ..headless_ok }
+    assert(negotiate(Backend.Headless, Some(bad_ax)) == Err(WindowError.InvalidReport))
+
+    // Native requires Present; granular Unsupported / Unavailable / DeviceLost
+    let native_unavail = HostReport { backend: Backend.Native, present: Availability.Unavailable }
+    assert(negotiate(Backend.Native, Some(native_unavail)) == Err(WindowError.Unavailable))
+    let native_lost = HostReport { backend: Backend.Native, present: Availability.DeviceLost }
+    assert(negotiate(Backend.Native, Some(native_lost)) == Err(WindowError.DeviceLost))
+    let native_ok = HostReport {
+        backend: Backend.Native,
+        present: Availability.Available,
+        present_clock: Availability.Unsupported,
+        clipboard: Availability.Available,
+        notification: Availability.Unavailable,
+    }
+    let checked = negotiate(Backend.Native, Some(native_ok)) catch { assert(false); return }
+    assert(checked.require(Capability.Present).is_ok())
+    assert(checked.require(Capability.PresentClock) == Err(WindowError.Unsupported))
+    assert(checked.require(Capability.Notification) == Err(WindowError.Unavailable))
+}
+
+@io
+fn test_window_queue_coalescing_and_fencing(graph: WriteCtx, app: AppScopes) -> void {
+    let report = HostReport { backend: Backend.Headless, recording: Availability.Available }
+    let win = DesktopWindow.attach(app, graph, Backend.Headless, Some(report)) catch { assert(false); return }
+    let gen1 = win.generation()
+
+    // Invalid resize dimensions are rejected without corrupting queue
+    assert(win.post_event(WindowEvent {
+        kind: WindowEventKind.Resize,
+        logical_size: Extent { width: 0, height: 480 },
+        scale: 1.0,
+    }) == Err(WindowError.InvalidReport))
+
+    // Resize bursts coalesce only adjacent Resizes; Focus/Key/Blur/Close order is preserved
+    assert(win.post_event(WindowEvent { kind: WindowEventKind.Focus }).is_ok())
+    assert(win.post_event(WindowEvent {
+        kind: WindowEventKind.Resize,
+        logical_size: Extent { width: 800, height: 600 },
+        physical_width: 800, physical_height: 600, scale: 1.0,
+    }).is_ok())
+    assert(win.post_event(WindowEvent {
+        kind: WindowEventKind.Resize,
+        logical_size: Extent { width: 960, height: 720 },
+        physical_width: 1920, physical_height: 1440, scale: 2.0,
+    }).is_ok())
+    let enter = KeyEvent { key: 0x110000, code: 40, mods: 0, repeat: false, timestamp_ms: 10 }
+    assert(win.post_event(WindowEvent { kind: WindowEventKind.Key, key: enter }).is_ok())
+    assert(win.post_event(WindowEvent {
+        kind: WindowEventKind.Resize,
+        logical_size: Extent { width: 1024, height: 768 },
+        physical_width: 2048, physical_height: 1536, scale: 2.0,
+    }).is_ok())
+    assert(win.post_event(WindowEvent { kind: WindowEventKind.Blur }).is_ok())
+    assert(win.post_event(WindowEvent { kind: WindowEventKind.CloseRequested }).is_ok())
+    assert(win.coalesced_resizes() == 1)
+    assert(win.pending_events() == 6)
+
+    let e0 = win.next_event() ?? { assert(false); return }
+    let e1 = win.next_event() ?? { assert(false); return }
+    let e2 = win.next_event() ?? { assert(false); return }
+    let e3 = win.next_event() ?? { assert(false); return }
+    let e4 = win.next_event() ?? { assert(false); return }
+    let e5 = win.next_event() ?? { assert(false); return }
+    assert(e0.kind == WindowEventKind.Focus && e0.generation == gen1)
+    assert(e1.kind == WindowEventKind.Resize && e1.logical_size.width == 960 && e1.physical_width == 1920)
+    assert(e2.kind == WindowEventKind.Key && e2.key.code == 40)
+    assert(e3.kind == WindowEventKind.Resize && e3.logical_size.width == 1024)
+    assert(e4.kind == WindowEventKind.Blur)
+    assert(e5.kind == WindowEventKind.CloseRequested)
+    assert(win.next_event().is_none())
+
+    // Repeated close, pending ticket blocks detach, late events & stale generation fenced
+    let inflight = win.begin(Capability.Recording) catch { assert(false); return }
+    assert(win.post_event(WindowEvent { kind: WindowEventKind.TextInput, text: "queued" }).is_ok())
+    assert(win.close())
+    assert(win.close())
+    assert(win.next_event().is_none())
+    assert(win.post_event(WindowEvent { kind: WindowEventKind.Focus }) == Err(WindowError.Inactive))
+    assert(win.detach() == Err(HybridError.Pending))
+    assert(!win.claim(inflight))
+    assert(app.finish(inflight))
+    assert(win.detach().is_ok())
+
+    // Recreated window gets a new generation and rejects gen1 events/wakes
+    let win2 = DesktopWindow.attach(app, graph, Backend.Headless, Some(report)) catch { assert(false); return }
+    assert(win2.generation() != gen1)
+    assert(!win2.wake(gen1))
+    assert(win2.post_event(WindowEvent { kind: WindowEventKind.Focus, generation: gen1 }) == Err(WindowError.StaleGeneration))
+    assert(win2.wake(win2.generation()))
+    let wake_ev = win2.next_event() ?? { assert(false); return }
+    assert(wake_ev.kind == WindowEventKind.Wake && wake_ev.generation == win2.generation())
+    assert(win2.close() && win2.detach().is_ok())
+}
+
+fn main() -> void {
+    test_capability_negotiation()
+    let app = AppScopes.create(4, 2) catch { assert(false); return }
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| test_window_queue_coalescing_and_fencing(write, app))
+    graph.destroy()
+    assert(app.close(app.root()))
+    assert(app.retire(app.root()).is_ok())
+    app.destroy()
+    println("test_desktop_sdk_contract: PASS")
+}

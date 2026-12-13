@@ -1,7 +1,8 @@
-"""Audit the public desktop model and run a downstream app outside the checkout."""
+"""Audit the public desktop model and run downstream apps outside the checkout."""
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -12,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = Path('contracts/desktop-sdk-v1.json')
 SAMPLE = ROOT / 'examples/desktop_sdk/main.kova'
 IMPORT = re.compile(r'\bimport\s+([\w.]+?)(?:\.\{([^}]*)\}|(?=\s|$))', re.S)
+FORBIDDEN_SDK_DOMAIN = re.compile(r'\b(?:VtParser|SshSession|PtyHandle|TerminalPane)\b')
+REQUIRED_FAMILIES = {'App/Window', 'KeyEvent/TextInput', 'Surface', 'Font', 'Transfer', 'VirtualAX'}
 
 
 def imports(text):
@@ -39,6 +42,7 @@ def no_reverse(text):
 def audit():
     metadata = json.loads((ROOT / CONTRACT).read_bytes())
     assert metadata['id'] == 'kova.ui.desktop.v1' and metadata['host_abi'] == 1
+    assert set(metadata.get('families', ())) == REQUIRED_FAMILIES
     header = ROOT / 'include/kova/ffi/kova_ui_host_abi.h'
     assert hashlib.sha256(header.read_bytes()).hexdigest() == metadata['host_header_sha256']
     for tree in ['x', 'cmd']:
@@ -51,6 +55,7 @@ def audit():
     public_only(SAMPLE.read_text(encoding='utf8'), packages)
     for bad in ['import x.infra.render.{RectF}', 'import x.ui.{Secret as Alias}',
                 'import x.pal.sys', 'extern "c" fn kova_gpu_hidden()',
+                'extern "C" fn kova_ui_host_create()',
                 'import x.terminal.core.{Provider}']:
         try:
             if 'terminal' in bad:
@@ -71,14 +76,15 @@ def audit():
         if name.suffix != '.kova':
             continue
         source = (ROOT / name).read_text(encoding='utf8')
+        assert not FORBIDDEN_SDK_DOMAIN.search(source), f'terminal domain leak in {name}'
         pkg = re.search(r'^package (\S+)', source, re.M)[1]
         definitions.setdefault(pkg, set()).update(
-            re.findall(r'^pub (?:struct|enum|fn|type) (\w+)', source, re.M))
+            re.findall(r'^pub (?:struct|enum|fn|type|const) (\w+)', source, re.M))
         for dep, _ in imports(source):
             if dep.startswith('std.'):
                 continue
             prefix = Path(*dep.split('.')) if '.' in dep else name.parent / dep
-            assert prefix.with_suffix('.kova') in paths or prefix / (prefix.name + '.kova') in paths, (name,dep)
+            assert prefix.with_suffix('.kova') in paths or prefix / (prefix.name + '.kova') in paths, (name, dep)
     for pkg, names in packages.items():
         assert not set(names) - definitions[pkg], (pkg, set(names) - definitions[pkg])
     return paths
@@ -97,15 +103,40 @@ def run(directory, paths, compiler):
         result = subprocess.run([compiler, 'run', 'main.kova'], cwd=root, check=True,
                                 stdout=subprocess.PIPE, text=True, timeout=180)
         assert 'desktop-sdk.v1 model passed' in result.stdout, result.stdout
-        print(result.stdout)
+        print(result.stdout.strip())
+
+
+def run_cmake_consumer(cmake_build_dir, kova_sdk_dir):
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        prefix = base / 'prefix'
+        consumer = base / 'consumer'
+        out = base / 'build'
+        subprocess.run(['cmake', '--install', str(cmake_build_dir), '--component', 'DesktopSDK',
+                        '--prefix', str(prefix)], check=True, timeout=120)
+        installed_headers = {p.relative_to(prefix).as_posix() for p in (prefix / 'include').rglob('*') if p.is_file()}
+        assert installed_headers == {'include/kova/ffi/kova_ui_host_abi.h'}, installed_headers
+        shutil.copytree(ROOT / 'examples/desktop_sdk', consumer)
+        env = dict(os.environ)
+        if kova_sdk_dir:
+            env['KOVA_SDK_DIR'] = str(kova_sdk_dir)
+        subprocess.run(['cmake', '-S', str(consumer), '-B', str(out),
+                        f'-DCMAKE_PREFIX_PATH={prefix}'], env=env, check=True, timeout=120)
+        subprocess.run(['cmake', '--build', str(out)], env=env, check=True, timeout=120)
+        subprocess.run(['ctest', '--test-dir', str(out), '--output-on-failure'], env=env, check=True, timeout=60)
+        print('CMake DesktopSDK install and out-of-tree native link verified')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--installed', type=Path)
-    parser.add_argument('--compiler', default='kova')
+    parser.add_argument('--compiler', default=os.environ.get('KOVA_BIN', 'kova'))
+    parser.add_argument('--cmake-build', type=Path)
+    parser.add_argument('--kova-sdk-dir', type=Path, default=os.environ.get('KOVA_SDK_DIR'))
     args = parser.parse_args()
     paths = audit()
     print(f'ABI, SDK import policy and {len(paths)} install entries verified')
     if args.installed:
         run(args.installed, paths, args.compiler)
+    if args.cmake_build:
+        run_cmake_consumer(args.cmake_build, args.kova_sdk_dir)
