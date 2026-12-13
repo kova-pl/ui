@@ -457,3 +457,9 @@ add_test(NAME kova_ui_kit_composites_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 set_tests_properties(kova_ui_kit_composites_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_aesthetic_diagnostics_w1301_w1306_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_aesthetic_diagnostics_w1301_w1306.kova")
+set_tests_properties(kova_aesthetic_diagnostics_w1301_w1306_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
