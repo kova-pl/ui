@@ -1,0 +1,514 @@
+//! Independent Scroll Domain, Ring-Scroll `ScrollBlitDesc` Planner, Bounded `DamageRectPx`
+//! Coalescer & Honest Host Capability Downgrade (`KOV-1685`, Spec `KOV-1681`).
+//!
+//! Coordinates independent scroll viewports inside a shared `BoundedSurfacePresenter`:
+//! - Full-width unoccluded scroll bands on `ring_scroll && partial_present` hosts emit `O(1)`
+//!   `ScrollBlitDesc` + **only the newly exposed strip** `DamageRectPx` (shifting in-band pre-scroll
+//!   dirty rects by `-delta_px`);
+//! - Narrow sub-column scroll panes (`viewport.width < surface_width`), overlay-occluded bands,
+//!   or `!ring_scroll` hosts downgrade honestly to localized pane `DamageRectPx` with zero ring
+//!   corruption of sibling sidebars or pinned headers/footers;
+//! - `!partial_present` hosts or mandatory `FullRepaintReason` frames downgrade honestly to a
+//!   single full-surface `DamageRectPx`.
+
+package x.ui.scroll_domain
+
+import std.collections.{Vec}
+import x.ui.effects.{io}
+import x.ui.hybrid.{
+    DamageRectPx,
+    FullRepaintReason,
+    ScrollBlitDesc,
+    SurfaceBackendCaps,
+    damage_rect_px_from_surface_rect,
+}
+import x.ui.surfaces.types.{SurfaceRect}
+
+pub enum ScrollPlanMode {
+    NoScroll,
+    RingBlitExposedStrip,
+    RingWrapBandRepaint,
+    SubPaneOrNoRingFallback,
+    FullSurfaceHostFallback,
+}
+
+pub struct ScrollFramePlan {
+    pub mode: ScrollPlanMode = ScrollPlanMode.NoScroll,
+    pub scroll_blit: ScrollBlitDesc = ScrollBlitDesc {},
+    pub damage_rects: Vec[DamageRectPx],
+    pub total_damage_area_px: u64 = 0,
+    pub clamped_scroll_y_px: i32 = 0,
+    pub applied_delta_px: i32 = 0,
+}
+
+impl ScrollFramePlan {
+    @io
+    pub fn destroy(self) -> void {
+        let dr = self.damage_rects
+        dr.destroy()
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn sd_u32_min(a: u32, b: u32) -> u32 { return if a < b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn sd_u32_max(a: u32, b: u32) -> u32 { return if a > b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn sd_i32_clamp(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn clip_damage_rect(r: DamageRectPx, lim_x0: u32, lim_y0: u32, lim_x1: u32, lim_y1: u32) -> Option[DamageRectPx] {
+    if r.width == 0 || r.height == 0 || lim_x1 <= lim_x0 || lim_y1 <= lim_y0 {
+        return None
+    }
+    let x0 = sd_u32_max(r.x, lim_x0)
+    let y0 = sd_u32_max(r.y, lim_y0)
+    let x1 = sd_u32_min(r.x + r.width, lim_x1)
+    let y1 = sd_u32_min(r.y + r.height, lim_y1)
+    if x1 <= x0 || y1 <= y0 {
+        return None
+    }
+    return Some(DamageRectPx {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    })
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn damage_rects_intersect_or_touch(a: DamageRectPx, b: DamageRectPx) -> bool {
+    let ax1 = a.x + a.width
+    let ay1 = a.y + a.height
+    let bx1 = b.x + b.width
+    let by1 = b.y + b.height
+    if ax1 < b.x || bx1 < a.x { return false }
+    if ay1 < b.y || by1 < a.y { return false }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn damage_rects_strictly_intersect(a: DamageRectPx, b: DamageRectPx) -> bool {
+    let ax1 = a.x + a.width
+    let ay1 = a.y + a.height
+    let bx1 = b.x + b.width
+    let by1 = b.y + b.height
+    if ax1 <= b.x || bx1 <= a.x { return false }
+    if ay1 <= b.y || by1 <= a.y { return false }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn union_damage_rect(a: DamageRectPx, b: DamageRectPx) -> DamageRectPx {
+    let x0 = sd_u32_min(a.x, b.x)
+    let y0 = sd_u32_min(a.y, b.y)
+    let x1 = sd_u32_max(a.x + a.width, b.x + b.width)
+    let y1 = sd_u32_max(a.y + a.height, b.y + b.height)
+    return DamageRectPx {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    }
+}
+
+/// Bounded `DamageRectPx` accumulator (`max_rects`) that clips to surface bounds, merges overlapping
+/// or touching regions, and collapses into a single bounding union if rect count exceeds `max_rects`.
+pub struct DamageRegionAccumulator {
+    surface_w_px: u32,
+    surface_h_px: u32,
+    max_rects: i64,
+    rects: Vec[DamageRectPx],
+}
+
+impl DamageRegionAccumulator {
+    pub fn create(surface_w_px: u32, surface_h_px: u32, max_rects: u32) -> DamageRegionAccumulator {
+        let cap = if max_rects < 1 { 1 } else if max_rects > 32 { 32 } else { builtin.to[i64](max_rects) }
+        return DamageRegionAccumulator {
+            surface_w_px: surface_w_px,
+            surface_h_px: surface_h_px,
+            max_rects: cap,
+            rects: Vec[DamageRectPx].new(),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let r = self.rects
+        r.destroy()
+    }
+
+    pub fn clear(self) -> void {
+        self.rects.clear()
+    }
+
+    pub fn rect_count(self) -> i64 { return self.rects.len() }
+
+    pub fn total_area_px(self) -> u64 {
+        let mut area: u64 = 0
+        let mut i: i64 = 0
+        while i < self.rects.len() {
+            let r = self.rects.index_get(i)
+            area = area + builtin.to[u64](r.width) * builtin.to[u64](r.height)
+            i = i + 1
+        }
+        return area
+    }
+
+    pub fn push_surface_rect(self, rect: SurfaceRect) -> void {
+        if let Some(px) = damage_rect_px_from_surface_rect(rect, self.surface_w_px, self.surface_h_px) {
+            self.push_px(px)
+        }
+    }
+
+    pub fn push_px(self, raw_rect: DamageRectPx) -> void {
+        let clipped = clip_damage_rect(raw_rect, 0, 0, self.surface_w_px, self.surface_h_px) ?? { return }
+        let mut candidate = clipped
+        let mut merged_any = true
+        while merged_any {
+            merged_any = false
+            let mut i: i64 = 0
+            while i < self.rects.len() {
+                let existing = self.rects.index_get(i)
+                if damage_rects_intersect_or_touch(candidate, existing) {
+                    candidate = union_damage_rect(candidate, existing)
+                    let last = self.rects.len() - 1
+                    if i < last {
+                        let _ = self.rects.set(i, self.rects.index_get(last))
+                    }
+                    let _ = self.rects.pop()
+                    merged_any = true
+                    break
+                }
+                i = i + 1
+            }
+        }
+        self.rects.push(candidate)
+        if self.rects.len() > self.max_rects && self.rects.len() > 1 {
+            let mut u = self.rects.index_get(0)
+            let mut k: i64 = 1
+            while k < self.rects.len() {
+                u = union_damage_rect(u, self.rects.index_get(k))
+                k = k + 1
+            }
+            self.rects.clear()
+            self.rects.push(u)
+        }
+    }
+
+    pub fn clone_rects(self) -> Vec[DamageRectPx] {
+        let out = Vec[DamageRectPx].with_capacity(self.rects.len())
+        let mut i: i64 = 0
+        while i < self.rects.len() {
+            out.push(self.rects.index_get(i))
+            i = i + 1
+        }
+        return out
+    }
+}
+
+struct ScrollDomainState {
+    domain_id: u64,
+    viewport_px: DamageRectPx,
+    pinned_header_px: u32,
+    pinned_footer_px: u32,
+    content_height_px: u32,
+    scroll_y_px: i32,
+}
+
+/// Independent scroll domain controller with pinned header/footer exclusions, floating overlay
+/// hazard detection, and automatic host capability downgrade (`KOV-1685`).
+pub struct IndependentScrollDomain {
+    slot: Vec[ScrollDomainState],
+}
+
+impl IndependentScrollDomain {
+    pub fn create(
+        domain_id: u64,
+        viewport_px: DamageRectPx,
+        pinned_header_px: u32,
+        pinned_footer_px: u32,
+        content_height_px: u32,
+    ) -> IndependentScrollDomain {
+        let s = Vec[ScrollDomainState].with_capacity(1)
+        s.push(ScrollDomainState {
+            domain_id: domain_id,
+            viewport_px: viewport_px,
+            pinned_header_px: pinned_header_px,
+            pinned_footer_px: pinned_footer_px,
+            content_height_px: content_height_px,
+            scroll_y_px: 0,
+        })
+        return IndependentScrollDomain { slot: s }
+    }
+
+    pub fn destroy(self) -> void {
+        let s = self.slot
+        s.destroy()
+    }
+
+    pub fn domain_id(self) -> u64 { return self.slot.index_get(0).domain_id }
+    pub fn scroll_y_px(self) -> i32 { return self.slot.index_get(0).scroll_y_px }
+    pub fn viewport_px(self) -> DamageRectPx { return self.slot.index_get(0).viewport_px }
+
+    pub fn scroll_band_rect(self) -> DamageRectPx {
+        let st = self.slot.index_get(0)
+        let y0 = st.viewport_px.y + st.pinned_header_px
+        let y1_raw = st.viewport_px.y + st.viewport_px.height
+        let y1 = if y1_raw > st.pinned_footer_px { y1_raw - st.pinned_footer_px } else { y0 }
+        let h = if y1 > y0 { y1 - y0 } else { 0 }
+        return DamageRectPx {
+            x: st.viewport_px.x,
+            y: y0,
+            width: st.viewport_px.width,
+            height: h,
+        }
+    }
+
+    pub fn set_content_height(self, content_height_px: u32) -> void {
+        let mut st = self.slot.index_get(0)
+        st.content_height_px = content_height_px
+        let band = self.scroll_band_rect()
+        let max_scroll = if content_height_px > band.height {
+            builtin.lossy_to[i32](content_height_px - band.height)
+        } else {
+            0
+        }
+        st.scroll_y_px = sd_i32_clamp(st.scroll_y_px, 0, max_scroll)
+        let _ = self.slot.set(0, st)
+    }
+
+    pub fn set_viewport(
+        self,
+        viewport_px: DamageRectPx,
+        pinned_header_px: u32,
+        pinned_footer_px: u32,
+    ) -> void {
+        let mut st = self.slot.index_get(0)
+        st.viewport_px = viewport_px
+        st.pinned_header_px = pinned_header_px
+        st.pinned_footer_px = pinned_footer_px
+        let _ = self.slot.set(0, st)
+        self.set_content_height(st.content_height_px)
+    }
+
+    /// Plans a frame's `ScrollBlitDesc` and bounded `DamageRectPx` list for a requested scroll delta,
+    /// combining any component-local `pre_scroll_dirty` rects and `overlay_occluders` under `caps`.
+    pub fn plan_scroll_frame(
+        self,
+        requested_delta_y_px: i32,
+        surface_w_px: u32,
+        surface_h_px: u32,
+        caps: SurfaceBackendCaps,
+        required_full_repaint: FullRepaintReason,
+        pre_scroll_dirty: []DamageRectPx,
+        overlay_occluders: []DamageRectPx,
+        max_damage_rects: u32,
+    ) -> ScrollFramePlan {
+        let mut st = self.slot.index_get(0)
+        let band = self.scroll_band_rect()
+        let max_scroll = if st.content_height_px > band.height {
+            builtin.lossy_to[i32](st.content_height_px - band.height)
+        } else {
+            0
+        }
+        let prev_scroll = st.scroll_y_px
+        let next_scroll = sd_i32_clamp(prev_scroll + requested_delta_y_px, 0, max_scroll)
+        let delta_px = next_scroll - prev_scroll
+        st.scroll_y_px = next_scroll
+        let _ = self.slot.set(0, st)
+
+        let acc = DamageRegionAccumulator.create(surface_w_px, surface_h_px, max_damage_rects)
+
+        // 1. Mandatory full-surface repaint or host lacks partial_present
+        if !caps.partial_present || required_full_repaint != FullRepaintReason.None {
+            acc.push_px(DamageRectPx { x: 0, y: 0, width: surface_w_px, height: surface_h_px })
+            let rects = acc.clone_rects()
+            let area = acc.total_area_px()
+            acc.destroy()
+            return ScrollFramePlan {
+                mode: ScrollPlanMode.FullSurfaceHostFallback,
+                scroll_blit: ScrollBlitDesc {},
+                damage_rects: rects,
+                total_damage_area_px: area,
+                clamped_scroll_y_px: next_scroll,
+                applied_delta_px: delta_px,
+            }
+        }
+
+        // 2. Zero effective scroll delta -> preserve localized component dirty rects only
+        if delta_px == 0 || band.height == 0 || band.width == 0 {
+            let mut di: i64 = 0
+            while di < pre_scroll_dirty.len() {
+                acc.push_px(pre_scroll_dirty[di])
+                di = di + 1
+            }
+            let rects = acc.clone_rects()
+            let area = acc.total_area_px()
+            acc.destroy()
+            return ScrollFramePlan {
+                mode: ScrollPlanMode.NoScroll,
+                scroll_blit: ScrollBlitDesc {},
+                damage_rects: rects,
+                total_damage_area_px: area,
+                clamped_scroll_y_px: next_scroll,
+                applied_delta_px: 0,
+            }
+        }
+
+        let abs_d: u32 = if delta_px < 0 {
+            builtin.lossy_to[u32](0 - delta_px)
+        } else {
+            builtin.lossy_to[u32](delta_px)
+        }
+
+        // Check whether any floating overlay occluder intersects the scroll band
+        let mut band_occluded = false
+        let mut oi: i64 = 0
+        while oi < overlay_occluders.len() {
+            if damage_rects_strictly_intersect(band, overlay_occluders[oi]) {
+                band_occluded = true
+                break
+            }
+            oi = oi + 1
+        }
+
+        let is_full_width_band = band.x == 0 && band.width == surface_w_px &&
+                                 (band.y + band.height) <= surface_h_px
+
+        // 3. Sub-column pane, overlay hazard, or host without ring_scroll -> repaint pane band locally!
+        if !caps.ring_scroll || !is_full_width_band || band_occluded {
+            acc.push_px(band)
+            let mut di: i64 = 0
+            while di < pre_scroll_dirty.len() {
+                let dr = pre_scroll_dirty[di]
+                if !damage_rects_strictly_intersect(dr, band) {
+                    acc.push_px(dr)
+                }
+                di = di + 1
+            }
+            let rects = acc.clone_rects()
+            let area = acc.total_area_px()
+            acc.destroy()
+            return ScrollFramePlan {
+                mode: ScrollPlanMode.SubPaneOrNoRingFallback,
+                scroll_blit: ScrollBlitDesc {},
+                damage_rects: rects,
+                total_damage_area_px: area,
+                clamped_scroll_y_px: next_scroll,
+                applied_delta_px: delta_px,
+            }
+        }
+
+        // 4. Jump scroll >= band height -> repaint entire band without ring wrap
+        if abs_d >= band.height {
+            acc.push_px(band)
+            let mut di: i64 = 0
+            while di < pre_scroll_dirty.len() {
+                let dr = pre_scroll_dirty[di]
+                if !damage_rects_strictly_intersect(dr, band) {
+                    acc.push_px(dr)
+                }
+                di = di + 1
+            }
+            let rects = acc.clone_rects()
+            let area = acc.total_area_px()
+            acc.destroy()
+            return ScrollFramePlan {
+                mode: ScrollPlanMode.RingWrapBandRepaint,
+                scroll_blit: ScrollBlitDesc {},
+                damage_rects: rects,
+                total_damage_area_px: area,
+                clamped_scroll_y_px: next_scroll,
+                applied_delta_px: delta_px,
+            }
+        }
+
+        // 5. Fast-path O(1) RingBlitExposedStrip!
+        let band_y0 = band.y
+        let band_y1 = band.y + band.height
+        let exposed = if delta_px > 0 {
+            DamageRectPx {
+                x: 0,
+                y: band_y1 - abs_d,
+                width: surface_w_px,
+                height: abs_d,
+            }
+        } else {
+            DamageRectPx {
+                x: 0,
+                y: band_y0,
+                width: surface_w_px,
+                height: abs_d,
+            }
+        }
+        acc.push_px(exposed)
+
+        // Translate any pre-scroll in-band dirty rects by `-delta_px` (clipped to band), and preserve out-of-band dirty rects!
+        let mut di: i64 = 0
+        while di < pre_scroll_dirty.len() {
+            let dr = pre_scroll_dirty[di]
+            if let Some(in_band) = clip_damage_rect(dr, 0, band_y0, surface_w_px, band_y1) {
+                let shifted_y0_i32 = builtin.lossy_to[i32](in_band.y) - delta_px
+                let shifted_y1_i32 = shifted_y0_i32 + builtin.lossy_to[i32](in_band.height)
+                let clamp_y0 = sd_i32_clamp(shifted_y0_i32, builtin.lossy_to[i32](band_y0), builtin.lossy_to[i32](band_y1))
+                let clamp_y1 = sd_i32_clamp(shifted_y1_i32, builtin.lossy_to[i32](band_y0), builtin.lossy_to[i32](band_y1))
+                if clamp_y1 > clamp_y0 {
+                    acc.push_px(DamageRectPx {
+                        x: in_band.x,
+                        y: builtin.lossy_to[u32](clamp_y0),
+                        width: in_band.width,
+                        height: builtin.lossy_to[u32](clamp_y1 - clamp_y0),
+                    })
+                }
+            }
+            // Preserve header / footer parts outside [band_y0..band_y1)
+            if dr.y < band_y0 {
+                if let Some(top_part) = clip_damage_rect(dr, 0, 0, surface_w_px, band_y0) {
+                    acc.push_px(top_part)
+                }
+            }
+            if dr.y + dr.height > band_y1 {
+                if let Some(bot_part) = clip_damage_rect(dr, 0, band_y1, surface_w_px, surface_h_px) {
+                    acc.push_px(bot_part)
+                }
+            }
+            di = di + 1
+        }
+
+        let rects = acc.clone_rects()
+        let area = acc.total_area_px()
+        acc.destroy()
+        return ScrollFramePlan {
+            mode: ScrollPlanMode.RingBlitExposedStrip,
+            scroll_blit: ScrollBlitDesc {
+                delta_rows_px: delta_px,
+                band_y0: band_y0,
+                band_y1: band_y1,
+            },
+            damage_rects: rects,
+            total_damage_area_px: area,
+            clamped_scroll_y_px: next_scroll,
+            applied_delta_px: delta_px,
+        }
+    }
+}

@@ -427,3 +427,9 @@ add_test(NAME kova_retained_recording_and_paintslot_gen_tests COMMAND "${KOVA_UI
 set_tests_properties(kova_retained_recording_and_paintslot_gen_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_independent_scroll_domain_damage_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_independent_scroll_domain_damage.kova")
+set_tests_properties(kova_independent_scroll_domain_damage_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
