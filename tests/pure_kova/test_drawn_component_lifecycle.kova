@@ -1,0 +1,479 @@
+//! Out-of-tree pure-Kova verification suite for `KOV-1683` (`[Notebook UI 02] DrawnComponent 生命周期与阶段失效`):
+//! 1. Single `UiNode` (`PrimitiveKind.Canvas`) + `HybridMount` integration (zero second widget tree);
+//! 2. Dynamic conditional subscription inside `paint_stage` (`use_branch_b == false` -> subscribes `sig_a`;
+//!    flipping `use_branch_b == true` unsubscribes `sig_a` and subscribes `sig_b` so subsequent writes to
+//!    `sig_a` produce ZERO dirty bits & ZERO paint runs!);
+//! 3. `update_props` swapping both `SignalHandle` props AND `SnapshotSignal` handles (`snap_a` -> `snap_b`)
+//!    without remounting, cleanly unsubscribing old handles;
+//! 4. Independent orthogonal invalidation (`DRAWN_DIRTY_SEMANTICS`, `DRAWN_DIRTY_IME_GEOMETRY`) without
+//!    triggering `measure` or `paint`, plus `FixedExternalViewport` external `measure` skip vs internal layout;
+//! 5. Stage failure baseline preservation (failed `paint_stage` keeps previous valid `PaintRecording` intact),
+//!    domain-state vs render-cache isolation (`evict_render_caches`), frame version barrier monotonicity,
+//!    strict stage re-entrancy rejection (`ReentrancyForbidden`), and unmount / remount generation callback fencing.
+package main
+
+import std.collections.{Vec}
+import x.app.scope.{AppScopes, ScopeKind}
+import x.ui.{
+    AccessibilityBounds,
+    CanvasProps,
+    PrimitiveKind,
+    ReactiveGraph,
+    Role,
+    SignalHandle,
+    UiKey,
+    VirtualAccessNode,
+    WriteCtx,
+}
+import x.ui.drawn_component.{
+    DRAWN_DIRTY_IME_GEOMETRY,
+    DRAWN_DIRTY_LAYOUT_EXTERNAL,
+    DRAWN_DIRTY_LAYOUT_INTERNAL,
+    DRAWN_DIRTY_NONE,
+    DRAWN_DIRTY_PAINT,
+    DRAWN_DIRTY_SEMANTICS,
+    DrawnComponentInstance,
+    DrawnComponentSpec,
+    DrawnStageDeps,
+    SnapshotLayoutImpact,
+    ViewportSizingMode,
+}
+import x.ui.hybrid.{Extent}
+import x.ui.paint.{Paint, Painter}
+import x.ui.store.snapshot_signal.{
+    SnapshotPull,
+    SnapshotSignal,
+}
+import x.ui.surfaces.types.{SurfaceRect}
+
+struct EditorTestProps {
+    pub use_alt_theme_sig: SignalHandle,
+    pub theme_a_sig: SignalHandle,
+    pub theme_b_sig: SignalHandle,
+    pub ax_status_sig: SignalHandle,
+    pub ime_caret_x_sig: SignalHandle,
+    pub inject_paint_failure: bool = false,
+}
+
+struct EditorDomainState {
+    pub user_edits: u64 = 0,
+    pub unmount_counter_ref: Vec[u64],
+}
+
+struct EditorInternalLayout {
+    pub wrapped_lines: u32 = 1,
+    pub line_height_px: i32 = 20,
+}
+
+struct DocSnapModel {
+    pub line_count: u32 = 10,
+    pub rev: u64 = 1,
+}
+
+struct ReentryProbe {
+    pub check: fn() -> bool,
+}
+
+struct DocDeltaOp {
+    pub changed_line_count: bool = false,
+    pub paint_only_highlight: bool = false,
+}
+
+fn classify_doc_pull(pull: SnapshotPull[DocSnapModel, DocDeltaOp]) -> SnapshotLayoutImpact {
+    return match pull {
+        .Unchanged(_, _) => SnapshotLayoutImpact.Unchanged,
+        .FullReset(_, _, _, _) => SnapshotLayoutImpact.IntrinsicSizeChanged,
+        .Incremental(_, _, deltas, _) => {
+            let mut size_chg = false
+            let mut internal_chg = false
+            let mut i: i64 = 0
+            while i < deltas.len() {
+                let d = deltas.index_get(i).delta
+                if d.changed_line_count {
+                    size_chg = true
+                } else if !d.paint_only_highlight {
+                    internal_chg = true
+                }
+                i = i + 1
+            }
+            deltas.destroy()
+            if size_chg {
+                SnapshotLayoutImpact.IntrinsicSizeChanged
+            } else if internal_chg {
+                SnapshotLayoutImpact.InternalLayoutOnly
+            } else {
+                SnapshotLayoutImpact.PaintOnly
+            }
+        },
+    }
+}
+
+fn build_editor_spec(
+    sizing: ViewportSizingMode,
+    unmount_counter: Vec[u64],
+    reentry_probe: Vec[ReentryProbe],
+) -> DrawnComponentSpec[EditorTestProps, EditorDomainState, EditorInternalLayout] {
+    return DrawnComponentSpec[EditorTestProps, EditorDomainState, EditorInternalLayout] {
+        sizing_mode: sizing,
+        init_domain: |_p: EditorTestProps| EditorDomainState {
+            user_edits: 0,
+            unmount_counter_ref: unmount_counter,
+        },
+        init_layout_cache: || EditorInternalLayout { wrapped_lines: 4, line_height_px: 20 },
+        on_props_updated: |old_p: EditorTestProps, new_p: EditorTestProps, dom: EditorDomainState| {
+            let _ = old_p
+            let _ = new_p
+            return (dom, DRAWN_DIRTY_PAINT)
+        },
+        measure_external: |_deps: DrawnStageDeps, _p: EditorTestProps, _dom: EditorDomainState, limit: Extent| {
+            return Ok(Extent {
+                width: if limit.width < 480 { limit.width } else { 480 },
+                height: if limit.height < 240 { limit.height } else { 240 },
+            })
+        },
+        layout_internal: |_deps: DrawnStageDeps, _p: EditorTestProps, dom: EditorDomainState, bounds: Extent, prev: EditorInternalLayout| {
+            let lines = builtin.lossy_to[u32](4 + (dom.user_edits % 8))
+            let _ = bounds
+            return Ok(EditorInternalLayout {
+                wrapped_lines: lines,
+                line_height_px: prev.line_height_px,
+            })
+        },
+        paint_stage: |deps: DrawnStageDeps, p: EditorTestProps, _dom: EditorDomainState, lc: EditorInternalLayout, ext: Extent, painter: Painter| {
+            if reentry_probe.len() > 0 {
+                let rejected = (reentry_probe.index_get(0).check)()
+                if !rejected {
+                    return Err("reentrancy_was_not_rejected")
+                }
+            }
+            if p.inject_paint_failure {
+                return Err("injected_paint_error")
+            }
+            let use_b = deps.read_bool(p.use_alt_theme_sig) ?? false
+            let rgba_val = if use_b {
+                deps.read_i64(p.theme_b_sig) ?? 0x224488ff
+            } else {
+                deps.read_i64(p.theme_a_sig) ?? 0x112233ff
+            }
+            let content_h = builtin.lossy_to[f32](builtin.lossy_to[i32](lc.wrapped_lines) * lc.line_height_px)
+            painter.draw_rect(
+                SurfaceRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: builtin.lossy_to[f32](ext.width),
+                    h: content_h,
+                },
+                Paint.fill(builtin.lossy_to[u32](rgba_val)),
+            )
+            return Ok(void)
+        },
+        project_semantics: |deps: DrawnStageDeps, p: EditorTestProps, _dom: EditorDomainState, _lc: EditorInternalLayout, ext: Extent| {
+            let label = deps.read_str(p.ax_status_sig) ?? "ready"
+            let nodes = Vec[VirtualAccessNode].with_capacity(1)
+            nodes.push(VirtualAccessNode {
+                stable_key: "drawn-editor-root",
+                role: Role.TextBox,
+                label: label,
+                value: label,
+                bounds_in_surface: AccessibilityBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    w: builtin.lossy_to[f32](ext.width),
+                    h: builtin.lossy_to[f32](ext.height),
+                },
+            })
+            return Ok(nodes)
+        },
+        compute_ime_geometry: |deps: DrawnStageDeps, p: EditorTestProps, _dom: EditorDomainState, _lc: EditorInternalLayout, _ext: Extent| {
+            let cx = deps.read_f64(p.ime_caret_x_sig) ?? 12.0
+            return Ok(SurfaceRect {
+                x: builtin.lossy_to[f32](cx),
+                y: 20.0,
+                w: 2.0,
+                h: 18.0,
+            })
+        },
+        on_unmount: Some(|dom: EditorDomainState, _lc: EditorInternalLayout| {
+            let cur = dom.unmount_counter_ref.index_get(0)
+            let _ = dom.unmount_counter_ref.set(0, cur + 1)
+        }),
+    }
+}
+
+fn verify_drawn_component_lifecycle(mut write: WriteCtx, app: AppScopes) -> void {
+    let page_scope = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+    let owners_baseline = write.active_owners()
+
+    let use_alt = write.create_bool(false)
+    let theme_a = write.create_i64(0x1e293bff)
+    let theme_b = write.create_i64(0x0f172aff)
+    let theme_c = write.create_i64(0x334155ff)
+    let ax_sig = write.create_str("Idle")
+    let ime_sig = write.create_f64(16.0)
+
+    let unmount_cnt = Vec[u64].with_capacity(1)
+    unmount_cnt.push(0)
+    let reentry_probe = Vec[ReentryProbe].new()
+
+    let props0 = EditorTestProps {
+        use_alt_theme_sig: use_alt,
+        theme_a_sig: theme_a,
+        theme_b_sig: theme_b,
+        ax_status_sig: ax_sig,
+        ime_caret_x_sig: ime_sig,
+        inject_paint_failure: false,
+    }
+
+    let comp = DrawnComponentInstance[EditorTestProps, EditorDomainState, EditorInternalLayout].mount(
+        app,
+        page_scope,
+        write,
+        UiKey.Text("notebook-code-pane"),
+        1,
+        props0,
+        build_editor_spec(ViewportSizingMode.FixedExternalViewport, unmount_cnt, reentry_probe),
+    ) catch { assert(false); return }
+
+    let comp_for_probe = comp
+    let write_for_probe = write
+    reentry_probe.push(ReentryProbe {
+        check: || {
+            let attempt = comp_for_probe.mutate_domain(write_for_probe, |d: EditorDomainState| (d, DRAWN_DIRTY_PAINT))
+            return attempt.is_err()
+        },
+    })
+
+    // 1. Frame 1 initial pipeline pass + single UiNode projection check
+    let d1 = comp.begin_frame_barrier(write, 1) catch { assert(false); return }
+    assert_msg(d1 != DRAWN_DIRTY_NONE, "DC_F1_DIRTY")
+    assert_msg(comp.begin_frame_barrier(write, 1).is_err(), "DC_NON_MONOTONIC_BARRIER")
+
+    let ext1 = comp.run_measure(write, Extent { width: 800, height: 600 }) catch { assert(false); return }
+    assert_msg(ext1.width == 480 && ext1.height == 240, "DC_F1_EXTENT")
+    assert_msg(comp.run_place_and_internal_layout(write, ext1).is_ok(), "DC_F1_PLACE")
+    let tape_b1 = comp.run_paint(write) catch { assert(false); return }
+    assert_msg(tape_b1 > 0, "DC_F1_PAINT")
+    assert_msg((comp.run_semantics(write) catch { 0 }) == 1, "DC_F1_AX")
+    let ime_r1 = comp.run_ime_geometry(write) catch { assert(false); return }
+    assert_msg(ime_r1.x == 16.0, "DC_F1_IME")
+
+    let ui_node = comp.to_ui_node(CanvasProps {}) catch { assert(false); return }
+    assert_msg(ui_node.kind == PrimitiveKind.Canvas && ui_node.owner.is_some(), "DC_SINGLE_UINODE")
+    if let Some(vax) = ui_node.virtual_accessibility {
+        let items = vax()
+        assert_msg(items.len == 1 && (items.at)(0).label == "Idle", "DC_UINODE_VAX_LIVE")
+    } else {
+        assert(false)
+    }
+
+    let d2 = comp.begin_frame_barrier(write, 2) catch { assert(false); return }
+    assert_msg(d2 == DRAWN_DIRTY_NONE, "DC_F2_CLEAN")
+    let st_f2 = comp.stats()
+    assert_msg(st_f2.measure_runs == 1 && st_f2.internal_layout_runs == 1 && st_f2.paint_runs == 1, "DC_F2_COUNTS")
+
+    // 2. Conditional subscription test
+    let _ = write.set_i64(theme_b, 0x991122ff)
+    let d3 = comp.begin_frame_barrier(write, 3) catch { assert(false); return }
+    assert_msg(d3 == DRAWN_DIRTY_NONE, "DC_INACTIVE_BRANCH_IGNORED")
+
+    let _ = write.set_bool(use_alt, true)
+    let d4 = comp.begin_frame_barrier(write, 4) catch { assert(false); return }
+    assert_msg(d4 == DRAWN_DIRTY_PAINT, "DC_FLIP_BRANCH_PAINT_ONLY")
+    assert_msg(comp.run_paint(write).is_ok(), "DC_F4_PAINT")
+    assert_msg(comp.stats().measure_runs == 1 && comp.stats().internal_layout_runs == 1 && comp.stats().paint_runs == 2, "DC_F4_COUNTS")
+
+    let _ = write.set_i64(theme_a, 0xdeadbeeff)
+    let d5 = comp.begin_frame_barrier(write, 5) catch { assert(false); return }
+    assert_msg(d5 == DRAWN_DIRTY_NONE, "DC_OLD_BRANCH_UNSUBSCRIBED")
+
+    let _ = write.set_i64(theme_b, 0x55aaeeff)
+    let d6 = comp.begin_frame_barrier(write, 6) catch { assert(false); return }
+    assert_msg(d6 == DRAWN_DIRTY_PAINT, "DC_NEW_BRANCH_ACTIVE")
+    assert_msg(comp.run_paint(write).is_ok(), "DC_F6_PAINT")
+
+    // 3. `update_props` swapping `theme_b_sig` -> `theme_c`: old `theme_b` MUST be unsubscribed!
+    let props_swapped = EditorTestProps {
+        use_alt_theme_sig: use_alt,
+        theme_a_sig: theme_a,
+        theme_b_sig: theme_c,
+        ax_status_sig: ax_sig,
+        ime_caret_x_sig: ime_sig,
+        inject_paint_failure: false,
+    }
+    assert_msg(comp.update_props(write, props_swapped).is_ok(), "DC_UPD_PROPS_SWAP")
+    let _ = comp.begin_frame_barrier(write, 7) catch { assert(false); return }
+    assert_msg(comp.run_paint(write).is_ok(), "DC_F7_SWAP_PAINT")
+
+    let _ = write.set_i64(theme_b, 0x123456ff)
+    let d8 = comp.begin_frame_barrier(write, 8) catch { assert(false); return }
+    assert_msg(d8 == DRAWN_DIRTY_NONE, "DC_OLD_PROP_HANDLE_UNSUBSCRIBED")
+
+    // 4. Orthogonal `DRAWN_DIRTY_SEMANTICS` & `DRAWN_DIRTY_IME_GEOMETRY` without `measure` or `paint`!
+    let paints_before_ortho = comp.stats().paint_runs
+    let _ = write.set_str(ax_sig, "Composing Pinyin")
+    let _ = write.set_f64(ime_sig, 84.5)
+    let d9 = comp.begin_frame_barrier(write, 9) catch { assert(false); return }
+    assert_msg(d9 == (DRAWN_DIRTY_SEMANTICS | DRAWN_DIRTY_IME_GEOMETRY), "DC_ORTHOGONAL_DIRTY_ONLY")
+    assert_msg((comp.run_semantics(write) catch { 0 }) == 1, "DC_F9_AX")
+    let ime_r9 = comp.run_ime_geometry(write) catch { assert(false); return }
+    assert_msg(ime_r9.x == 84.5, "DC_F9_IME")
+    assert_msg(comp.stats().paint_runs == paints_before_ortho && comp.stats().measure_runs == 1, "DC_ORTHO_ZERO_PAINT_ZERO_MEASURE")
+
+    // 5. `SnapshotSignal` layout impact classification + `FixedExternalViewport` external `measure` skip + handle swap (`snap_a` -> `snap_b`)!
+    let snap_a = SnapshotSignal[DocSnapModel, DocDeltaOp].create(
+        write,
+        DocSnapModel { line_count: 10, rev: 1 },
+        10,
+        8,
+        1024,
+    )
+    let snap_b = SnapshotSignal[DocSnapModel, DocDeltaOp].create(
+        write,
+        DocSnapModel { line_count: 20, rev: 1 },
+        20,
+        8,
+        1024,
+    )
+    assert_msg(comp.bind_snapshot_signal(write, snap_a, 16, classify_doc_pull).is_ok(), "DC_BIND_SNAP_A")
+    let _ = comp.begin_frame_barrier(write, 10) catch { assert(false); return }
+    assert_msg((comp.stats().latched_dirty_mask & DRAWN_DIRTY_LAYOUT_EXTERNAL) == 0, "DC_FIXED_VP_NO_EXT_MEASURE")
+    assert_msg((comp.stats().latched_dirty_mask & DRAWN_DIRTY_LAYOUT_INTERNAL) != 0, "DC_FIXED_VP_HAS_INT_LAYOUT")
+    assert_msg(comp.run_measure(write, Extent { width: 800, height: 600 }).is_ok(), "DC_F10_MEASURE_SKIP")
+    assert_msg(comp.stats().measure_runs == 1, "DC_FIXED_VP_MEASURE_STILL_1")
+    assert_msg(comp.run_place_and_internal_layout(write, ext1).is_ok(), "DC_F10_INT_LAYOUT")
+    assert_msg(comp.run_paint(write).is_ok(), "DC_F10_PAINT")
+    assert_msg(comp.run_semantics(write).is_ok(), "DC_F10_SEM")
+    assert_msg(comp.run_ime_geometry(write).is_ok(), "DC_F10_IME")
+
+    // Publish a PaintOnly highlight delta on `snap_a` -> marks ONLY `PAINT | IME_GEOMETRY` (0 internal layout)!
+    assert_msg(snap_a.publish(
+        write,
+        DocSnapModel { line_count: 10, rev: 2 },
+        DocDeltaOp { changed_line_count: false, paint_only_highlight: true },
+        32,
+        10,
+    ).is_ok(), "DC_SNAP_A_PUB2")
+    let d11 = comp.begin_frame_barrier(write, 11) catch { assert(false); return }
+    assert_msg(d11 == (DRAWN_DIRTY_PAINT | DRAWN_DIRTY_IME_GEOMETRY), "DC_SNAP_PAINT_ONLY_IMPACT")
+    assert_msg(comp.run_paint(write).is_ok(), "DC_F11_PAINT")
+    assert_msg(comp.run_ime_geometry(write).is_ok(), "DC_F11_IME")
+
+    // Hot-swap `snap_a` -> `snap_b`! Publishing to old `snap_a` MUST now produce 0 dirty bits!
+    assert_msg(comp.bind_snapshot_signal(write, snap_b, 16, classify_doc_pull).is_ok(), "DC_SWAP_TO_SNAP_B")
+    let _ = comp.begin_frame_barrier(write, 12) catch { assert(false); return }
+    assert_msg(comp.run_place_and_internal_layout(write, ext1).is_ok(), "DC_F12_PLACE")
+    assert_msg(comp.run_paint(write).is_ok(), "DC_F12_PAINT")
+    assert_msg(comp.run_semantics(write).is_ok(), "DC_F12_SEM")
+    assert_msg(comp.run_ime_geometry(write).is_ok(), "DC_F12_IME")
+
+    assert_msg(snap_a.publish(
+        write,
+        DocSnapModel { line_count: 99, rev: 3 },
+        DocDeltaOp { changed_line_count: true, paint_only_highlight: false },
+        64,
+        99,
+    ).is_ok(), "DC_SNAP_A_PUB3")
+    let d13 = comp.begin_frame_barrier(write, 13) catch { assert(false); return }
+    assert_msg(d13 == DRAWN_DIRTY_NONE, "DC_OLD_SNAP_A_UNSUBSCRIBED")
+
+    // 6. Stage Failure Recovery & Domain/Cache Isolation
+    let _ = comp.mutate_domain(write, |dom: EditorDomainState| {
+        return (
+            EditorDomainState { user_edits: 7, unmount_counter_ref: dom.unmount_counter_ref },
+            DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_PAINT,
+        )
+    }) catch { assert(false); 0 }
+    assert_msg(comp.evict_render_caches().is_ok(), "DC_EVICT_CACHE")
+    assert_msg(comp.stats().retained_tape_bytes == 0 && comp.domain_state().user_edits == 7, "DC_DOMAIN_SURVIVES_CACHE_EVICT")
+    let _ = comp.begin_frame_barrier(write, 14) catch { assert(false); return }
+    assert_msg(comp.run_place_and_internal_layout(write, ext1).is_ok(), "DC_F14_LAYOUT")
+    let good_tape_bytes = comp.run_paint(write) catch { assert(false); return }
+    assert_msg(good_tape_bytes > 0 && comp.layout_cache().wrapped_lines == 11, "DC_F14_GOOD_BASELINE")
+
+    let failing_props = EditorTestProps {
+        use_alt_theme_sig: use_alt,
+        theme_a_sig: theme_a,
+        theme_b_sig: theme_c,
+        ax_status_sig: ax_sig,
+        ime_caret_x_sig: ime_sig,
+        inject_paint_failure: true,
+    }
+    assert_msg(comp.update_props(write, failing_props).is_ok(), "DC_UPD_FAIL_PROPS")
+    let _ = comp.begin_frame_barrier(write, 15) catch { assert(false); return }
+    assert_msg(comp.run_paint(write).is_err(), "DC_F15_FAIL_DETECTED")
+    assert_msg(comp.stats().stage_failures == 1 && comp.stats().retained_tape_bytes == good_tape_bytes, "DC_FAILURE_PRESERVES_BASELINE")
+
+    assert_msg(comp.update_props(write, props_swapped).is_ok(), "DC_RESTORE_PROPS")
+    let _ = comp.begin_frame_barrier(write, 16) catch { assert(false); return }
+    assert_msg(comp.run_paint(write).is_ok(), "DC_F16_RECOVERED")
+
+    // 7. Callback generation fencing across unmount and same-UiKey remount
+    let token_gen1 = comp.issue_callback_token() catch { assert(false); return }
+    assert_msg((comp.dispatch_callback(write, token_gen1, |d: EditorDomainState| {
+        return (
+            EditorDomainState { user_edits: d.user_edits + 1, unmount_counter_ref: d.unmount_counter_ref },
+            DRAWN_DIRTY_NONE,
+        )
+    }) catch { false }), "DC_LIVE_CALLBACK_OK")
+    assert_msg(comp.domain_state().user_edits == 8, "DC_EDITS_8")
+
+    assert_msg(comp.unmount(write).is_ok(), "DC_UNMOUNT_GEN1")
+    assert_msg(unmount_cnt.index_get(0) == 1 && !comp.is_mounted(), "DC_UNMOUNT_HOOK_RAN")
+    if let Some(vax) = ui_node.virtual_accessibility {
+        assert_msg(vax().len == 0, "DC_UNMOUNTED_VAX_FENCED")
+    }
+    let stale_after_unmount = comp.dispatch_callback(write, token_gen1, |d: EditorDomainState| {
+        return (
+            EditorDomainState { user_edits: 999, unmount_counter_ref: d.unmount_counter_ref },
+            DRAWN_DIRTY_PAINT,
+        )
+    }) catch { true }
+    assert_msg(!stale_after_unmount && comp.stats().stale_callbacks_dropped == 1, "DC_STALE_AFTER_UNMOUNT")
+
+    let comp_gen2 = DrawnComponentInstance[EditorTestProps, EditorDomainState, EditorInternalLayout].mount(
+        app,
+        page_scope,
+        write,
+        UiKey.Text("notebook-code-pane"),
+        2,
+        props_swapped,
+        build_editor_spec(ViewportSizingMode.IntrinsicContent, unmount_cnt, reentry_probe),
+    ) catch { assert(false); return }
+
+    let cross_gen_stale = comp_gen2.dispatch_callback(write, token_gen1, |d: EditorDomainState| {
+        return (
+            EditorDomainState { user_edits: 777, unmount_counter_ref: d.unmount_counter_ref },
+            DRAWN_DIRTY_PAINT,
+        )
+    }) catch { true }
+    assert_msg(!cross_gen_stale && comp_gen2.domain_state().user_edits == 0 && comp_gen2.stats().stale_callbacks_dropped == 1, "DC_CROSS_GEN_FENCED")
+
+    assert_msg(comp_gen2.bind_snapshot_signal(write, snap_b, 16, classify_doc_pull).is_ok(), "DC_GEN2_BIND_SNAP_B")
+    let d_g2 = comp_gen2.begin_frame_barrier(write, 1) catch { assert(false); return }
+    assert_msg((d_g2 & DRAWN_DIRTY_LAYOUT_EXTERNAL) != 0, "DC_INTRINSIC_SETS_EXT_MEASURE")
+
+    assert_msg(comp_gen2.unmount(write).is_ok(), "DC_UNMOUNT_GEN2")
+    assert_msg(snap_a.dispose(write) && snap_b.dispose(write), "DC_DISPOSE_SNAPS")
+
+    assert_msg(write.active_owners() == owners_baseline, "DC_ZERO_OWNER_LEAK")
+
+    comp_gen2.destroy()
+    comp.destroy()
+    snap_a.destroy()
+    snap_b.destroy()
+    reentry_probe.destroy()
+    unmount_cnt.destroy()
+    assert_msg(app.close(page_scope), "DC_CLOSE_PAGE")
+    assert_msg(app.retire(page_scope).is_ok(), "DC_RETIRE_PAGE")
+}
+
+fn main() -> void {
+    let app = AppScopes.create(64, 32) catch { assert(false); return }
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|w: WriteCtx| verify_drawn_component_lifecycle(w, app))
+    graph.destroy()
+    assert_msg(app.close(app.root()), "DC_CLOSE_ROOT")
+    assert_msg(app.retire(app.root()).is_ok(), "DC_RETIRE_ROOT")
+    app.destroy()
+    println("drawn_component_lifecycle PASS (KOV-1683)")
+}
