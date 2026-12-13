@@ -1,0 +1,136 @@
+//! Win32 Native Host lifecycle, 100/150/200% DPI & client-rect conversion, resize coalescing,
+//! cross-thread wake, stale-generation fencing, and dual-window independent close test (`KOV-1572`).
+package main
+
+import x.pal.sys.{kova_pal_calloc, kova_pal_free}
+import x.ui.desktop.{WindowError, compute_win32_client_metrics}
+
+extern "C" fn kova_win32_desktop_new(w: u32, h: u32, dpi: u32, accessory: bool) -> usize
+extern "C" fn kova_win32_desktop_free(h: usize) -> void
+extern "C" fn kova_win32_desktop_open(h: usize) -> bool
+extern "C" fn kova_win32_desktop_close(h: usize) -> void
+extern "C" fn kova_win32_desktop_gen(h: usize) -> u64
+extern "C" fn kova_win32_desktop_wake(h: usize, target_gen: u64) -> bool
+extern "C" fn kova_win32_desktop_resize_px(h: usize, pw: u32, ph: u32, minimized: bool) -> void
+extern "C" fn kova_win32_desktop_dpi(h: usize, new_dpi: u32, pw: u32, ph: u32) -> void
+extern "C" fn kova_win32_desktop_focus(h: usize, focused: bool) -> void
+extern "C" fn kova_win32_desktop_key(h: usize, vk: u32, down: bool) -> void
+extern "C" fn kova_win32_desktop_ptr_px(h: usize, px: f32, py: f32, down: bool, up: bool) -> void
+extern "C" fn kova_win32_desktop_next(
+    h: usize, lx: usize, ly: usize, lw: usize, lh: usize, pw: usize, ph: usize, sc: usize,
+) -> i32
+extern "C" fn kova_win32_desktop_surface(h: usize, pw: usize, ph: usize, sc: usize) -> void
+extern "C" fn kova_win32_desktop_coalesced(h: usize) -> u64
+extern "C" fn kova_win32_desktop_stale_drops(h: usize) -> u64
+extern "C" fn kova_win32_desktop_captured(h: usize) -> bool
+extern "C" fn kova_win32_desktop_active_cnt() -> u32
+extern "C" fn kova_win32_desktop_quit_posted() -> bool
+
+fn abs_f32(v: f32) -> f32 { return if v < 0.0 { 0.0 - v } else { v } }
+
+@io
+fn main() -> void {
+    // 1. Pure public SDK Win32 DPI math across 100%, 150%, 200% and invalid inputs
+    assert(compute_win32_client_metrics(0, 480, 96).is_err())
+    assert(compute_win32_client_metrics(640, 480, 24).is_err())
+    let m100 = compute_win32_client_metrics(640, 480, 96) catch { assert(false); return }
+    let m150 = compute_win32_client_metrics(960, 720, 144) catch { assert(false); return }
+    let m200 = compute_win32_client_metrics(1280, 960, 192) catch { assert(false); return }
+    assert(m100.logical_size.width == 640 && m150.logical_size.width == 640 && m200.logical_size.width == 640)
+    assert(m200.physical_width == 1280 && abs_f32(m150.scale - 1.5) < 0.001)
+
+    // 2. Dual-window independent close (closing winA MUST NOT post quit while winB is open)
+    let win_a = unsafe { kova_win32_desktop_new(640, 480, 96, false) }
+    let win_b = unsafe { kova_win32_desktop_new(800, 600, 144, false) }
+    assert(unsafe { kova_win32_desktop_open(win_a) })
+    assert(unsafe { kova_win32_desktop_open(win_b) })
+    assert(unsafe { kova_win32_desktop_active_cnt() } == 2)
+    assert(!unsafe { kova_win32_desktop_quit_posted() })
+
+    // 3. Pointer capture, 100% -> 150% -> 200% cross-monitor DPI, minimize/restore & resize coalescing on winA
+    let scratch = unsafe { kova_pal_calloc(8, 4) }
+    let p_lx = scratch
+    let p_ly = scratch.wrapping_add(4)
+    let p_lw = scratch.wrapping_add(8)
+    let p_lh = scratch.wrapping_add(12)
+    let p_pw = scratch.wrapping_add(16)
+    let p_ph = scratch.wrapping_add(20)
+    let p_sc = scratch.wrapping_add(24)
+
+    unsafe {
+        kova_win32_desktop_focus(win_a, true)
+        // Burst of 3 resizes across 100% -> 150% -> 200% DPI coalesces into 1 Resize before KeyDown!
+        kova_win32_desktop_resize_px(win_a, 640, 480, false)
+        kova_win32_desktop_dpi(win_a, 144, 960, 720)
+        kova_win32_desktop_dpi(win_a, 192, 1280, 960)
+        kova_win32_desktop_key(win_a, 0x20, true)
+        // Pointer down at physical (400, 300) @ 200% DPI -> logical (200, 150), acquires capture
+        kova_win32_desktop_ptr_px(win_a, 400.0, 300.0, true, false)
+    }
+    assert(unsafe { kova_win32_desktop_captured(win_a) })
+    assert(unsafe { kova_win32_desktop_coalesced(win_a) } == 2)
+
+    // Verify Surface receives physical 1280x960 @ scale 2.0 while events emit logical 640x480 & (200, 150)
+    unsafe { kova_win32_desktop_surface(win_a, p_pw, p_ph, p_sc) }
+    assert(unsafe { ptr_load[u32](builtin.lossy_to[i64](p_pw), 0) } == 1280)
+    assert(unsafe { ptr_load[u32](builtin.lossy_to[i64](p_ph), 0) } == 960)
+    assert(abs_f32(unsafe { ptr_load[f32](builtin.lossy_to[i64](p_sc), 0) } - 2.0) < 0.001)
+
+    // Minimize (0x0) & Restore preserves logical/physical surface without 0x0 corruption
+    unsafe {
+        kova_win32_desktop_resize_px(win_a, 0, 0, true)
+        kova_win32_desktop_surface(win_a, p_pw, p_ph, p_sc)
+    }
+    assert(unsafe { ptr_load[u32](builtin.lossy_to[i64](p_pw), 0) } == 1280)
+    unsafe { kova_win32_desktop_resize_px(win_a, 1280, 960, false) }
+
+    // Drain ordered sequence: Focus(0) -> Resize(5) -> KeyDown(2) -> Pointer(4) -> Minimize(6) -> Restore(7) -> Resize(5)
+    assert(unsafe { kova_win32_desktop_next(win_a, p_lx, p_ly, p_lw, p_lh, p_pw, p_ph, p_sc) } == 0)
+    assert(unsafe { kova_win32_desktop_next(win_a, p_lx, p_ly, p_lw, p_lh, p_pw, p_ph, p_sc) } == 5)
+    assert(unsafe { ptr_load[i32](builtin.lossy_to[i64](p_lw), 0) } == 640)
+    assert(unsafe { ptr_load[u32](builtin.lossy_to[i64](p_pw), 0) } == 1280)
+    assert(unsafe { kova_win32_desktop_next(win_a, p_lx, p_ly, p_lw, p_lh, p_pw, p_ph, p_sc) } == 2)
+    assert(unsafe { kova_win32_desktop_next(win_a, p_lx, p_ly, p_lw, p_lh, p_pw, p_ph, p_sc) } == 4)
+    assert(abs_f32(unsafe { ptr_load[f32](builtin.lossy_to[i64](p_lx), 0) } - 200.0) < 0.01)
+    assert(abs_f32(unsafe { ptr_load[f32](builtin.lossy_to[i64](p_ly), 0) } - 150.0) < 0.01)
+    assert(unsafe { kova_win32_desktop_next(win_a, p_lx, p_ly, p_lw, p_lh, p_pw, p_ph, p_sc) } == 6)
+    assert(unsafe { kova_win32_desktop_next(win_a, p_lx, p_ly, p_lw, p_lh, p_pw, p_ph, p_sc) } == 7)
+    assert(unsafe { kova_win32_desktop_next(win_a, p_lx, p_ly, p_lw, p_lh, p_pw, p_ph, p_sc) } == 5)
+
+    // 4. Cross-thread wake coalescing (0 idle wake storms) & generation-guarded teardown
+    let gen_a1 = unsafe { kova_win32_desktop_gen(win_a) }
+    assert(unsafe { kova_win32_desktop_wake(win_a, gen_a1) })
+    assert(unsafe { kova_win32_desktop_wake(win_a, gen_a1) })
+    // Only 1 Wake(9) + 1 FrameOpportunity(10) enqueued despite duplicate wake calls
+    assert(unsafe { kova_win32_desktop_next(win_a, 0, 0, 0, 0, 0, 0, 0) } == 9)
+    assert(unsafe { kova_win32_desktop_next(win_a, 0, 0, 0, 0, 0, 0, 0) } == 10)
+    assert(unsafe { kova_win32_desktop_next(win_a, 0, 0, 0, 0, 0, 0, 0) } == -1)
+
+    // Close win_a while captured: releases capture, increments generation, drops stale wake, win_b stays alive!
+    unsafe { kova_win32_desktop_close(win_a) }
+    assert(!unsafe { kova_win32_desktop_captured(win_a) })
+    assert(unsafe { kova_win32_desktop_active_cnt() } == 1)
+    assert(!unsafe { kova_win32_desktop_quit_posted() })
+    assert(!unsafe { kova_win32_desktop_wake(win_a, gen_a1) })
+    assert(unsafe { kova_win32_desktop_stale_drops(win_a) } >= 1)
+
+    // Reopen win_a -> stale gen_a1 wake is STILL rejected!
+    assert(unsafe { kova_win32_desktop_open(win_a) })
+    let gen_a2 = unsafe { kova_win32_desktop_gen(win_a) }
+    assert(gen_a2 > gen_a1)
+    assert(!unsafe { kova_win32_desktop_wake(win_a, gen_a1) })
+    unsafe { kova_win32_desktop_close(win_a) }
+    assert(!unsafe { kova_win32_desktop_quit_posted() })
+
+    // Closing final interactive window win_b triggers quit exactly once
+    unsafe { kova_win32_desktop_close(win_b) }
+    assert(unsafe { kova_win32_desktop_active_cnt() } == 0)
+    assert(unsafe { kova_win32_desktop_quit_posted() })
+
+    unsafe {
+        kova_pal_free(scratch)
+        kova_win32_desktop_free(win_a)
+        kova_win32_desktop_free(win_b)
+    }
+    println("test_win32_host_contract: PASS")
+}
