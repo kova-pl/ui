@@ -79,6 +79,8 @@ add_test(NAME kova_async_transfer_services_tests COMMAND "${KOVA_UI_KOVA_BIN}" r
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_async_transfer_services.kova")
 add_test(NAME kova_surface_partial_present_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_surface_partial_present.kova")
+add_test(NAME kova_instance_font_unicode_stream_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_instance_font_unicode_stream.kova")
 add_test(NAME kova_pure_view_backend_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_view_backend.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
@@ -113,6 +115,7 @@ set_tests_properties(
     kova_unified_input_ime_tests
     kova_async_transfer_services_tests
     kova_surface_partial_present_tests
+    kova_instance_font_unicode_stream_tests
     kova_pure_view_backend_tests
     kova_pure_tooling_cli_tests
     kova_pure_cdp_dev_host_tests

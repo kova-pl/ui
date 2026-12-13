@@ -2,6 +2,14 @@
 
 package x.ui
 
+import std.collections.{SlotKey, SlotMap, Vec}
+import std.text.{byte_at, byte_len}
+import x.ui.effects.{io}
+import x.infra.text.unicode_grapheme.{
+    ClusterAnalysis, GraphemeStream, UNICODE_DATA_VERSION,
+    analyze_grapheme_cluster, segment_uax29_clusters_str, unicode_data_version,
+}
+
 pub struct Edges {
     pub top: i32 = 0,
     pub right: i32 = 0,
@@ -305,4 +313,331 @@ impl Style {
     pub fn is_rigid_relayout_boundary(self) -> bool {
         return (self.width >= 0 && self.height >= 0) || self.flex > 0.0 || self.sized_by_parent
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Instance-Scoped FontSpec, 7-Axis Cache Key & Measure/Draw Consistency (`KOV-1579`)
+// ---------------------------------------------------------------------------
+
+
+pub enum ResolvedFontTier {
+    Primary,
+    CjkFallback,
+    EmojiColorFallback,
+    SymbolFallback,
+}
+
+pub struct FontSpec {
+    pub primary_family: String,
+    pub fallbacks: Vec[String],
+    pub size_pt: f32 = 14.0,
+    pub dpi_scale: f32 = 1.0,
+    pub weight: u16 = 400,
+    pub italic: bool = false,
+    pub features: String = "",
+    pub policy_generation: u64 = 1,
+    pub monospace: bool = true,
+}
+
+pub type FontCacheKey = u64
+
+pub fn compute_font_cache_key(spec: FontSpec) -> FontCacheKey {
+    let mut h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    let mut i: i64 = 0
+    let plen = byte_len(spec.primary_family)
+    while i < plen {
+        h = (h ^ builtin.lossy_to[u64](byte_at(spec.primary_family, i))).wrapping_mul(prime)
+        i += 1
+    }
+    h = (h ^ 0xA5).wrapping_mul(prime)
+    let mut fi: i64 = 0
+    while fi < spec.fallbacks.len() {
+        let fb = spec.fallbacks.index_get(fi)
+        let flen = byte_len(fb)
+        let mut bi: i64 = 0
+        while bi < flen {
+            h = (h ^ builtin.lossy_to[u64](byte_at(fb, bi))).wrapping_mul(prime)
+            bi += 1
+        }
+        h = (h ^ builtin.lossy_to[u64](fi + 17)).wrapping_mul(prime)
+        fi += 1
+    }
+    let q_size = builtin.lossy_to[u64](spec.size_pt * 64.0 + 0.5)
+    let q_scale = builtin.lossy_to[u64](spec.dpi_scale * 1024.0 + 0.5)
+    let style_bits: u64 = (builtin.lossy_to[u64](spec.weight) << 2) |
+        (if spec.italic { 2 } else { 0 }) |
+        (if spec.monospace { 1 } else { 0 })
+    h = (h ^ q_size).wrapping_mul(prime)
+    h = (h ^ q_scale).wrapping_mul(prime)
+    h = (h ^ style_bits).wrapping_mul(prime)
+    let feat_len = byte_len(spec.features)
+    let mut k: i64 = 0
+    while k < feat_len {
+        h = (h ^ builtin.lossy_to[u64](byte_at(spec.features, k))).wrapping_mul(prime)
+        k += 1
+    }
+    h = (h ^ spec.policy_generation).wrapping_mul(prime)
+    return h
+}
+
+pub struct FontGridMetrics {
+    pub cache_key: FontCacheKey,
+    pub instance_generation: u64,
+    pub cell_w_px: f32,
+    pub cell_h_px: f32,
+    pub baseline_px: f32,
+    pub dpi_scale: f32,
+}
+
+pub struct ClusterGlyphRun {
+    pub cache_key: FontCacheKey,
+    pub instance_generation: u64,
+    pub resolved_family: String,
+    pub tier: ResolvedFontTier,
+    pub advance_px: f32,
+    pub height_px: f32,
+    pub baseline_px: f32,
+    pub cell_columns: u32,
+}
+
+pub struct FontMetricsInvalidation {
+    pub previous_key: FontCacheKey,
+    pub new_key: FontCacheKey,
+    pub new_instance_generation: u64,
+    pub retired_cache_entries: u64,
+}
+
+fn family_metric_factor(family: String, monospace: bool) -> f32 {
+    if !monospace { return 0.54 }
+    if family == "Iosevka" { return 0.50 }
+    if family == "Fira Code" { return 0.62 }
+    if family == "Cascadia Mono" { return 0.58 }
+    return 0.60
+}
+
+struct FontInstanceState {
+    primary_family: String,
+    cjk_fallback: String,
+    emoji_fallback: String,
+    symbol_fallback: String,
+    size_pt: f32,
+    dpi_scale: f32,
+    weight: u16,
+    italic: bool,
+    features: String,
+    policy_generation: u64,
+    monospace: bool,
+    cache_key: FontCacheKey,
+    instance_generation: u64 = 1,
+    cached_entries: u64 = 0,
+    retired_total: u64 = 0,
+}
+
+// Self-contained font measurement & drawing instance.
+// Never mutates process-global Fontconfig or sibling/document font instances.
+pub struct FontInstance {
+    store: SlotMap[FontInstanceState],
+    key: SlotKey,
+}
+
+impl FontInstance {
+    @io
+    pub fn create(spec: FontSpec) -> FontInstance {
+        let ckey = compute_font_cache_key(spec)
+        let mut cjk = "System-CJK"
+        let mut emoji = "System-Emoji"
+        let mut sym = "System-Symbols"
+        let mut i: i64 = 0
+        while i < spec.fallbacks.len() {
+            let fb = spec.fallbacks.index_get(i)
+            if fb == "Noto Color Emoji" || fb == "Apple Color Emoji" || fb == "Segoe UI Emoji" {
+                if emoji == "System-Emoji" { emoji = fb }
+            } else if fb == "Symbols Nerd Font Mono" || fb == "Apple Symbols" || fb == "Segoe UI Symbol" {
+                if sym == "System-Symbols" { sym = fb }
+            } else if cjk == "System-CJK" {
+                cjk = fb
+            }
+            i += 1
+        }
+        let store = SlotMap[FontInstanceState].with_capacity(1)
+        let key = store.insert(FontInstanceState {
+            primary_family: spec.primary_family,
+            cjk_fallback: cjk,
+            emoji_fallback: emoji,
+            symbol_fallback: sym,
+            size_pt: spec.size_pt,
+            dpi_scale: spec.dpi_scale,
+            weight: spec.weight,
+            italic: spec.italic,
+            features: spec.features,
+            policy_generation: spec.policy_generation,
+            monospace: spec.monospace,
+            cache_key: ckey,
+            instance_generation: 1,
+            cached_entries: 1,
+        })
+        return FontInstance { store: store, key: key }
+    }
+
+    pub fn cache_key(self) -> FontCacheKey {
+        let st = self.store.get(self.key) ?? { return 0 }
+        return st.cache_key
+    }
+
+    pub fn generation(self) -> u64 {
+        let st = self.store.get(self.key) ?? { return 0 }
+        return st.instance_generation
+    }
+
+    pub fn primary_family(self) -> String {
+        let st = self.store.get(self.key) ?? { return "" }
+        return st.primary_family
+    }
+
+    pub fn grid_metrics(self) -> FontGridMetrics {
+        let st = self.store.get(self.key) ?? {
+            return FontGridMetrics { cache_key: 0, instance_generation: 0, cell_w_px: 8.0, cell_h_px: 16.0, baseline_px: 12.0, dpi_scale: 1.0 }
+        }
+        let eff_px = st.size_pt * st.dpi_scale
+        let factor = family_metric_factor(st.primary_family, st.monospace)
+        let cw = builtin.lossy_to[f32](builtin.lossy_to[i32](eff_px * factor + 0.5))
+        let ch = builtin.lossy_to[f32](builtin.lossy_to[i32](eff_px * 1.35 + 0.5))
+        let base = builtin.lossy_to[f32](builtin.lossy_to[i32](eff_px * 1.05 + 0.5))
+        return FontGridMetrics {
+            cache_key: st.cache_key,
+            instance_generation: st.instance_generation,
+            cell_w_px: if cw < 1.0 { 1.0 } else { cw },
+            cell_h_px: if ch < 1.0 { 1.0 } else { ch },
+            baseline_px: if base < 1.0 { 1.0 } else { base },
+            dpi_scale: st.dpi_scale,
+        }
+    }
+
+    // Measure a single grapheme cluster using consumer-supplied column-width policy.
+    @io
+    pub fn measure_cluster(
+        self, cluster: String, decide_columns: fn(ClusterAnalysis) -> u32,
+    ) -> ClusterGlyphRun {
+        let mut st = self.store.get(self.key) ?? {
+            return ClusterGlyphRun {
+                cache_key: 0, instance_generation: 0, resolved_family: "",
+                tier: ResolvedFontTier.Primary, advance_px: 0.0, height_px: 0.0, baseline_px: 0.0, cell_columns: 0,
+            }
+        }
+        let info = analyze_grapheme_cluster(cluster)
+        let cols = decide_columns(info)
+        let gm = self.grid_metrics()
+        let (tier, fam) = if info.is_emoji_presentation {
+            (ResolvedFontTier.EmojiColorFallback, st.emoji_fallback)
+        } else if info.is_east_asian_wide {
+            (ResolvedFontTier.CjkFallback, st.cjk_fallback)
+        } else if info.first_scalar >= 0xE000 && info.first_scalar <= 0xF8FF {
+            (ResolvedFontTier.SymbolFallback, st.symbol_fallback)
+        } else {
+            (ResolvedFontTier.Primary, st.primary_family)
+        }
+        let adv = if st.monospace {
+            gm.cell_w_px * builtin.lossy_to[f32](cols)
+        } else {
+            let eff = st.size_pt * st.dpi_scale
+            if cols == 0 { 0.0 } else if cols >= 2 { eff * 1.0 } else { eff * 0.54 }
+        }
+        st.cached_entries += 1
+        let _ = self.store.set(self.key, st)
+        return ClusterGlyphRun {
+            cache_key: st.cache_key,
+            instance_generation: st.instance_generation,
+            resolved_family: fam,
+            tier: tier,
+            advance_px: adv,
+            height_px: gm.cell_h_px,
+            baseline_px: gm.baseline_px,
+            cell_columns: cols,
+        }
+    }
+
+    // Draw uses the exact same instance, fallback resolution, and metric grid as `measure_cluster`.
+    @io
+    pub fn draw_cluster(
+        self, cluster: String, decide_columns: fn(ClusterAnalysis) -> u32,
+    ) -> ClusterGlyphRun {
+        return self.measure_cluster(cluster, decide_columns)
+    }
+
+    // Reconfigure font spec on THIS instance only: retires old cached resources and emits invalidation.
+    @io
+    pub fn reconfigure(self, new_spec: FontSpec) -> FontMetricsInvalidation {
+        let mut st = self.store.get(self.key) ?? {
+            return FontMetricsInvalidation {
+                previous_key: 0, new_key: 0, new_instance_generation: 0, retired_cache_entries: 0,
+            }
+        }
+        let prev_key = st.cache_key
+        let new_key = compute_font_cache_key(new_spec)
+        let retired = st.cached_entries
+        let mut cjk = "System-CJK"
+        let mut emoji = "System-Emoji"
+        let mut sym = "System-Symbols"
+        let mut i: i64 = 0
+        while i < new_spec.fallbacks.len() {
+            let fb = new_spec.fallbacks.index_get(i)
+            if fb == "Noto Color Emoji" || fb == "Apple Color Emoji" || fb == "Segoe UI Emoji" {
+                if emoji == "System-Emoji" { emoji = fb }
+            } else if fb == "Symbols Nerd Font Mono" || fb == "Apple Symbols" || fb == "Segoe UI Symbol" {
+                if sym == "System-Symbols" { sym = fb }
+            } else if cjk == "System-CJK" {
+                cjk = fb
+            }
+            i += 1
+        }
+        st.primary_family = new_spec.primary_family
+        st.cjk_fallback = cjk
+        st.emoji_fallback = emoji
+        st.symbol_fallback = sym
+        st.size_pt = new_spec.size_pt
+        st.dpi_scale = new_spec.dpi_scale
+        st.weight = new_spec.weight
+        st.italic = new_spec.italic
+        st.features = new_spec.features
+        st.policy_generation = new_spec.policy_generation
+        st.monospace = new_spec.monospace
+        st.cache_key = new_key
+        st.instance_generation += 1
+        st.cached_entries = 1
+        st.retired_total += retired
+        let next_gen = st.instance_generation
+        let _ = self.store.set(self.key, st)
+        return FontMetricsInvalidation {
+            previous_key: prev_key,
+            new_key: new_key,
+            new_instance_generation: next_gen,
+            retired_cache_entries: retired,
+        }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let store = self.store
+        store.destroy()
+    }
+}
+
+pub fn query_unicode_version() -> String {
+    return unicode_data_version()
+}
+
+@io
+pub fn create_grapheme_stream() -> GraphemeStream {
+    return GraphemeStream.create()
+}
+
+@io
+pub fn segment_graphemes(text: String) -> Vec[String] {
+    return segment_uax29_clusters_str(text)
+}
+
+pub fn inspect_grapheme(cluster: String) -> ClusterAnalysis {
+    return analyze_grapheme_cluster(cluster)
 }
