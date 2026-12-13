@@ -1,0 +1,330 @@
+//! Out-of-tree pure-Kova verification suite for `KOV-1687` (`[Notebook UI 06] 全文语义访问与文本映射契约补齐`):
+//! 1. UTF-8 / UTF-16 / UAX #29 Grapheme coordinate triples across ASCII, Chinese, surrogate-pair Emoji,
+//!    and ZWJ family clusters (including mid-byte / mid-surrogate / mid-cluster clamping);
+//! 2. `VersionedOffsetMapping` (`Identity` / `FoldedHidden` / `AtomicReplacement`) with `Upstream` vs
+//!    `Downstream` affinity disambiguation and `StaleVersion` epoch fence;
+//! 3. Chinese IME composition (`TextInputClient` + `DualFocusChannel` over `MappedImeEditorBuffer`):
+//!    `set_marked_text` -> on-demand candidate `bounds_for_range` -> agent deferral -> cancel & commit
+//!    at both `Downstream` (inside bold) and `Upstream` (outside bold) hidden-fold boundaries;
+//! 4. Long mixed-script paragraph chunking (`plan_shaping_safe_chunks` with Chinese + English + ZWJ Emoji +
+//!    Arabic RTL runs) preserving every UTF-8 scalar, UAX #29 grapheme cluster, and BiDi shaping phrase;
+//! 5. Off-screen full-text logical range extraction, heading/word navigation with ZERO shaping calls,
+//!    on-demand range geometry, and `AccessibilityState` demand-driven `VirtualAccessNode` projection.
+package main
+
+import std.text.{byte_at, byte_len}
+import x.ui.{
+    AccessibilityState,
+    ChangeSource,
+    ReactiveGraph,
+    Role,
+    WriteCtx,
+}
+import x.ui.behaviors.focus.{DualFocusChannel}
+import x.ui.behaviors.text_input.{TextInputClient, TextPoint, TextRange}
+import x.ui.paragraph_shaper.{PureParagraphCache, PureTextBackend}
+import x.ui.text_mapping.{
+    FullTextSemanticDoc,
+    MappedImeEditorBuffer,
+    MappingAffinity,
+    OffsetMappingError,
+    SemanticDocBlock,
+    SemanticDocRange,
+    VersionedOffsetMapping,
+    plan_shaping_safe_chunks,
+    resolve_text_coord_from_grapheme,
+    resolve_text_coord_from_utf16,
+    resolve_text_coord_from_utf8,
+}
+
+fn fmt_idx(v: i64) -> String {
+    if v <= 0 { return "0" }
+    let digits = "0123456789"
+    let mut x = v
+    let mut s = ""
+    while x > 0 {
+        let d = x % 10
+        s = (digits[d..d + 1] + "") + s
+        x = x / 10
+    }
+    return s
+}
+
+fn verify_coord_triples() -> void {
+    // "A中😀👨‍👩‍👧"
+    // 'A' (1B, 1 u16, g=0)
+    // '中' (3B [1..4), 1 u16 [1..2), g=1)
+    // '😀' (4B [4..8), 2 u16 [2..4), g=2)
+    // '👨‍👩‍👧' = 👨(4B,2u16) + ZWJ(3B,1u16) + 👩(4B,2u16) + ZWJ(3B,1u16) + 👧(4B,2u16) = 18B [8..26), 8 u16 [4..12), g=3
+    let sample = "A中😀👨‍👩‍👧!"
+    let c0 = resolve_text_coord_from_grapheme(sample, 0)
+    assert_msg(c0.utf8_byte == 0 && c0.utf16_unit == 0 && c0.grapheme_idx == 0, "TM_C0")
+
+    let c1 = resolve_text_coord_from_grapheme(sample, 1)
+    assert_msg(c1.utf8_byte == 1 && c1.utf16_unit == 1 && c1.grapheme_idx == 1, "TM_C1")
+
+    let c2 = resolve_text_coord_from_grapheme(sample, 2)
+    assert_msg(c2.utf8_byte == 4 && c2.utf16_unit == 2 && c2.grapheme_idx == 2, "TM_C2")
+
+    // Mid-byte inside '中' (byte 2) clamps to start of '中' (byte 1, u16 1, g 1)
+    let mid_cjk = resolve_text_coord_from_utf8(sample, 2)
+    assert_msg(mid_cjk.utf8_byte == 1 && mid_cjk.utf16_unit == 1 && mid_cjk.grapheme_idx == 1, "TM_MID_CJK")
+
+    // Mid-surrogate inside '😀' (utf16 = 3) clamps to start of '😀' (byte 4, u16 2, g 2)
+    let mid_surr = resolve_text_coord_from_utf16(sample, 3)
+    assert_msg(mid_surr.utf8_byte == 4 && mid_surr.utf16_unit == 2 && mid_surr.grapheme_idx == 2, "TM_MID_SURR")
+
+    // Mid-ZWJ inside '👨‍👩‍👧' (byte 15 or utf16 8) clamps to cluster start (byte 8, u16 4, g 3)
+    let mid_zwj_u8 = resolve_text_coord_from_utf8(sample, 15)
+    assert_msg(mid_zwj_u8.utf8_byte == 8 && mid_zwj_u8.utf16_unit == 4 && mid_zwj_u8.grapheme_idx == 3, "TM_MID_ZWJ_U8")
+    let mid_zwj_u16 = resolve_text_coord_from_utf16(sample, 8)
+    assert_msg(mid_zwj_u16.utf8_byte == 8 && mid_zwj_u16.utf16_unit == 4 && mid_zwj_u16.grapheme_idx == 3, "TM_MID_ZWJ_U16")
+
+    // Trailing '!' is grapheme 4 at byte 26, utf16 12
+    let c4 = resolve_text_coord_from_grapheme(sample, 4)
+    assert_msg(c4.utf8_byte == 26 && c4.utf16_unit == 12 && c4.grapheme_idx == 4, "TM_C4")
+}
+
+fn verify_offset_mapping_and_affinity() -> void {
+    // Raw: "Hi **知** @[chip]!"
+    // Seg 0: Identity "Hi " (raw 0..3, disp 0..3)
+    // Seg 1: FoldedHidden "**" (raw 3..5, disp 3..3)
+    // Seg 2: Identity "知" (raw 5..8, disp 3..6)
+    // Seg 3: FoldedHidden "**" (raw 8..10, disp 6..6)
+    // Seg 4: Identity " " (raw 10..11, disp 6..7)
+    // Seg 5: AtomicReplacement "@[chip]" -> "\u{FFFC}" (raw 11..18 [7B], disp 7..10 [3B])
+    // Seg 6: Identity "!" (raw 18..19, disp 10..11)
+    let m = VersionedOffsetMapping.create(42)
+    m.push_identity(3)
+    m.push_folded_hidden(2)
+    m.push_identity(3)
+    m.push_folded_hidden(2)
+    m.push_identity(1)
+    m.push_atomic_replacement(7, 3)
+    m.push_identity(1)
+
+    assert_msg(m.raw_byte_len() == 19 && m.display_byte_len() == 11, "TM_MAP_LEN")
+
+    // At display byte 3 (folded "**" boundary): Upstream -> raw 3, Downstream -> raw 5
+    let r_up = m.display_to_raw(42, 3, MappingAffinity.Upstream) catch { 999 }
+    let r_dn = m.display_to_raw(42, 3, MappingAffinity.Downstream) catch { 999 }
+    assert_msg(r_up == 3 && r_dn == 5, "TM_FOLD_AFFINITY")
+
+    // Interior of AtomicReplacement (display byte 8): Upstream -> raw 11, Downstream -> raw 18
+    let a_up = m.display_to_raw(42, 8, MappingAffinity.Upstream) catch { 999 }
+    let a_dn = m.display_to_raw(42, 8, MappingAffinity.Downstream) catch { 999 }
+    assert_msg(a_up == 11 && a_dn == 18, "TM_ATOMIC_AFFINITY")
+
+    // Stale version check MUST fail cleanly with StaleVersion
+    let stale_res = m.display_to_raw(41, 3, MappingAffinity.Upstream)
+    let mut caught_stale = false
+    match stale_res {
+        Ok(_) => {},
+        Err(err) => {
+            if let .StaleVersion(exp, act) = err {
+                caught_stale = exp == 41 && act == 42
+            }
+        },
+    }
+    assert_msg(caught_stale, "TM_STALE_VER")
+    m.destroy()
+}
+
+@io
+fn verify_chinese_ime_over_folded_markdown(cache: PureParagraphCache) -> void {
+    // Raw markdown: "前**文**后" -> Display base: "前文后" (UTF-16 offsets: '前'=0..1, fold "**" at disp u16=1, '文'=1..2, fold "**" at disp u16=2, '后'=2..3)
+    let focus = DualFocusChannel.create()
+    let buf = MappedImeEditorBuffer.create(cache, "前**文**后", 360.0)
+    assert_msg(buf.display_base_text() == "前文后", "IME_DISP_BASE")
+    let stale_map_v1 = buf.current_mapping()
+
+    let client = TextInputClient.attach(101, focus, buf.as_text_input_surface())
+    focus.request(Some(101), ChangeSource.Keyboard, |_| {})
+
+    // Place caret at display UTF-16 = 1 with Downstream affinity (inside `**...**`, right before '文')
+    buf.set_caret_display(1, MappingAffinity.Downstream)
+
+    // 1. Start Chinese pinyin preedit "zhong"
+    client.set_marked_text(None, "zhong", TextRange { start: 5, end: 5 })
+    assert_msg(focus.human().composing && !focus.allows_escape_dismissal(), "IME_COMPOSING_ON")
+    assert_msg(buf.active_display_text() == "前zhong文后", "IME_PREEDIT_ACTIVE")
+
+    let mr = client.marked_range() ?? TextRange { start: 0, end: 0 }
+    assert_msg(mr.start == 1 && mr.end == 6, "IME_MARKED_RANGE")
+    assert_msg(client.text_for_range(mr) == "zhong", "IME_MARKED_TEXT")
+
+    // Candidate popup anchor geometry on demand
+    let rect = client.bounds_for_range(mr) ?? { assert(false); return }
+    assert_msg(rect.width > 0.0 && rect.height > 0.0 && rect.x >= 0.0, "IME_CANDIDATE_RECT")
+    let hit_u16 = client.character_index_at(TextPoint { x: rect.x + 1.0, y: rect.y + 2.0 }) ?? 999
+    assert_msg(hit_u16 <= 8, "IME_HIT_TEST")
+
+    // Conflicting Agent write during active human IME composition MUST be deferred
+    let agent_allowed = client.apply_text_change(ChangeSource.Agent(7), || {
+        assert_msg(false, "agent write must be deferred during IME composition")
+    })
+    assert_msg(!agent_allowed, "IME_AGENT_DEFERRED")
+
+    // 2. Cancel preedit with empty string -> restores display text & exits composition
+    client.set_marked_text(None, "", TextRange { start: 0, end: 0 })
+    assert_msg(!focus.human().composing && buf.active_display_text() == "前文后", "IME_CANCEL_RESTORE")
+
+    // 3. Re-enter Chinese IME preedit "zhishi" and commit "知识" with Downstream affinity (inside bold `**知识文**`)
+    client.set_marked_text(None, "zhishi", TextRange { start: 6, end: 6 })
+    client.replace_text(None, "知识")
+    assert_msg(!focus.human().composing, "IME_COMMIT_DONE")
+    assert_msg(buf.version() == 2, "IME_VER_2")
+    assert_msg(buf.raw_text() == "前**知识文**后", "IME_RAW_DOWNSTREAM")
+    assert_msg(buf.display_base_text() == "前知识文后", "IME_DISP_DOWNSTREAM")
+
+    // Old v1 mapping queried with new v2 version MUST reject
+    assert_msg(stale_map_v1.raw_to_display(buf.version(), 0, MappingAffinity.Upstream).is_err(), "IME_OLD_MAP_FENCED")
+    stale_map_v1.destroy()
+
+    // 4. Switch caret to display UTF-16 = 1 with Upstream affinity (OUTSIDE bold, right after '前' and before `**`)
+    buf.set_caret_display(1, MappingAffinity.Upstream)
+    client.set_marked_text(None, "xin", TextRange { start: 3, end: 3 })
+    client.unmark_text()
+    //Wait: unmark_text commits "xin"; let's also test committing Chinese "新" at Upstream boundary!
+    assert_msg(buf.raw_text() == "前xin**知识文**后", "IME_RAW_UPSTREAM")
+
+    client.detach()
+    buf.destroy()
+    focus.destroy()
+}
+
+fn verify_shaping_safe_bidi_chunking() -> void {
+    // Build a long paragraph (~2,400+ bytes) mixing Chinese, English, ZWJ Emoji, and Arabic RTL phrases
+    let unit = "章节 Alpha 中文排版测试 👨‍👩‍👧‍👦 مرحبا بالعالم العربي 2026 结束。 "
+    let mut long_para = ""
+    let mut rep: i64 = 0
+    while rep < 24 {
+        long_para = long_para + unit
+        rep = rep + 1
+    }
+    let total_bytes = builtin.lossy_to[u32](byte_len(long_para))
+    let chunks = plan_shaping_safe_chunks(long_para, 180)
+    assert_msg(chunks.len() >= 10, "CHUNK_COUNT")
+
+    let mut expected_start: u32 = 0
+    let mut ci: i64 = 0
+    while ci < chunks.len() {
+        let ch = chunks.index_get(ci)
+        assert_msg(ch.byte_start == expected_start && ch.byte_end > ch.byte_start, "CHUNK_CONTIGUOUS")
+        assert_msg(ch.grapheme_count > 0, "CHUNK_GRAPHEMES")
+
+        // Verify byte_end is never a UTF-8 continuation byte (10xxxxxx)
+        if ch.byte_end < total_bytes {
+            let lead = byte_at(long_para, builtin.to[i64](ch.byte_end))
+            assert_msg((lead & 0xc0) != 0x80, "CHUNK_UTF8_BOUNDARY")
+        }
+
+        // Verify byte_end is an exact UAX #29 grapheme cluster boundary
+        let snapped = resolve_text_coord_from_utf8(long_para, ch.byte_end)
+        assert_msg(snapped.utf8_byte == ch.byte_end, "CHUNK_UAX29_BOUNDARY")
+
+        // Verify we never cut between two Arabic RTL words ("مرحبا بالعالم العربي 2026")
+        if ch.byte_end < total_bytes && ch.byte_start > 0 {
+            let prev_g = resolve_text_coord_from_utf8(long_para, ch.byte_end - 1)
+            let prev_first = byte_at(long_para, builtin.to[i64](prev_g.utf8_byte))
+            let next_first = byte_at(long_para, builtin.to[i64](ch.byte_end))
+            // Arabic UTF-8 lead bytes in U+0600..U+06FF are 0xD8..0xDB
+            let prev_is_arabic = prev_first >= 0xd8 && prev_first <= 0xdb
+            let next_is_arabic = next_first >= 0xd8 && next_first <= 0xdb
+            assert_msg(!(prev_is_arabic && next_is_arabic), "CHUNK_NO_ARABIC_SPLIT")
+        }
+
+        expected_start = ch.byte_end
+        ci = ci + 1
+    }
+    assert_msg(expected_start == total_bytes, "CHUNK_FULL_COVER")
+    chunks.destroy()
+}
+
+@io
+fn verify_offscreen_semantic_doc_and_ax(mut write: WriteCtx, cache: PureParagraphCache) -> void {
+    let doc = FullTextSemanticDoc.create(520.0)
+    // Populate 60 blocks (only 0..4 mounted in viewport; 5..59 are off-screen up to y = 3,000px)
+    let mut bi: i64 = 0
+    while bi < 60 {
+        let is_heading = (bi % 15) == 0
+        let lvl: Option[u8] = if is_heading { Some(builtin.lossy_to[u8]((bi / 15) + 1)) } else { None }
+        let txt = if is_heading {
+            "Heading Section " + fmt_idx(bi) + " 架构章节"
+        } else {
+            "Paragraph block " + fmt_idx(bi) + " 离屏全文语义与按需几何测试。"
+        }
+        doc.push_block(SemanticDocBlock {
+            block_id: builtin.lossy_to[u64](5000 + bi),
+            role: if is_heading { Role.Heading } else { Role.Paragraph },
+            heading_level: lvl,
+            logical_text: txt,
+            estimated_y: builtin.lossy_to[f32](bi) * 48.0,
+            estimated_h: 36.0,
+            mounted_in_viewport: bi < 5,
+        })
+        bi = bi + 1
+    }
+
+    let misses_before = cache.retained_misses()
+
+    // 1. Off-screen logical text extraction across blocks 44..46 -> ZERO shaping calls!
+    let cross_text = doc.read_logical_range(SemanticDocRange {
+        start_block: 44,
+        start_utf8: 0,
+        end_block: 45,
+        end_utf8: 15,
+    })
+    assert_msg(byte_len(cross_text) > 20, "AX_OFFSCREEN_READ")
+
+    // 2. Off-screen structural heading navigation & word navigation -> ZERO shaping calls!
+    let h1 = doc.next_heading(-1, 1, 6) ?? -1
+    let h2 = doc.next_heading(h1, 1, 6) ?? -1
+    let h3 = doc.next_heading(h2, 1, 6) ?? -1
+    let h_back = doc.prev_heading(h3, 1, 6) ?? -1
+    assert_msg(h1 == 0 && h2 == 15 && h3 == 30 && h_back == 15, "AX_HEADING_NAV")
+
+    let w0 = doc.next_word_in_block(45, 0) ?? { assert(false); return }
+    let w1 = doc.next_word_in_block(45, w0.end) ?? { assert(false); return }
+    assert_msg(w0.start == 0 && w0.end == 7 && w1.start == 8 && w1.end == 15, "AX_WORD_NAV")
+    assert_msg(cache.retained_misses() == misses_before, "AX_ZERO_SHAPING_FOR_LOGICAL_OPS")
+
+    // 3. Demand-driven AccessibilityState projection:
+    // Inactive -> 0 nodes; Active -> all 60 blocks (including off-screen blocks 5..59)
+    let mut ax = AccessibilityState.create(write)
+    let idle_items = doc.project_ax_nodes(ax, write)
+    assert_msg(idle_items.len == 0, "AX_IDLE_ZERO")
+
+    ax.set_active(write, true)
+    let live_items = doc.project_ax_nodes(ax, write)
+    assert_msg(live_items.len == 60, "AX_ACTIVE_FULL_DOC")
+    let offscreen_heading = (live_items.at)(45)
+    assert_msg(offscreen_heading.role == Role.Heading && offscreen_heading.heading_level == Some(4), "AX_NODE_45_ROLE")
+    assert_msg(offscreen_heading.role_description == "offscreen-virtual", "AX_NODE_45_DESC")
+    assert_msg(cache.retained_misses() == misses_before, "AX_PROJECTION_ZERO_SHAPING")
+
+    // 4. On-demand range geometry on off-screen block 45 shapes ONLY block 45 (+1 cache miss)
+    let bounds = doc.query_range_geometry_on_demand(cache, 45, 0, 15) ?? { assert(false); return }
+    assert_msg(bounds.w > 10.0 && bounds.h > 8.0 && bounds.y >= 45.0 * 48.0, "AX_ONDEMAND_GEOM")
+    assert_msg(cache.retained_misses() == misses_before + 1, "AX_SINGLE_BLOCK_SHAPED")
+
+    doc.destroy()
+}
+
+fn main() -> void {
+    verify_coord_triples()
+    verify_offset_mapping_and_affinity()
+
+    let cache = PureParagraphCache.create(64, PureTextBackend.Deterministic)
+    verify_chinese_ime_over_folded_markdown(cache)
+    verify_shaping_safe_bidi_chunking()
+
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|w: WriteCtx| {
+        verify_offscreen_semantic_doc_and_ax(w, cache)
+    })
+    graph.destroy()
+    cache.destroy()
+
+    println("fulltext_ax_and_text_mapping PASS")
+}
