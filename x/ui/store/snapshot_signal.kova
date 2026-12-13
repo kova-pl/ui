@@ -1,0 +1,678 @@
+//! Multi-Consumer Versioned Snapshot & Bounded Dual-Quota Delta Ring (`KOV-1682`, Spec `KOV-1681`).
+//!
+//! Bridges large immutable/COW domain snapshots (e.g. Notebook Rope `CodeTextEngine`, structured
+//! `BlockTree`, or 100k-row data models) into `x.ui.ReactiveGraph` using **one single epoch
+//! `SignalHandle`** owned by a dedicated `OwnerHandle` — zero per-line or per-block signals:
+//! - Atomic `publish` advances monotonic `epoch`, retires previous snapshot via deterministic
+//!   release hook, and enforces both `max_deltas` entry count and `max_bytes` byte quotas;
+//! - Jumbo deltas (`approx_bytes > max_bytes`) immediately clear stale ring entries in one step;
+//! - Independent per-consumer cursors (`SnapshotConsumerId`) receive `Unchanged`, contiguous
+//!   `Incremental` delta batches, or `FullReset` paired with bounded per-frame `ChunkedResetPlan`.
+
+package x.ui.store.snapshot_signal
+
+import std.collections.{Vec}
+import x.ui.{
+    OwnerHandle,
+    ReadCtx,
+    SignalHandle,
+    TrackCtx,
+    WriteCtx,
+}
+import x.ui.effects.{io}
+
+const SNAP_EPOCH_MASK: u64 = 0x0000ffffffffffff
+const SNAP_COOKIE_SHIFT: u64 = 48
+
+pub struct SnapshotConsumerId {
+    pub slot: u32 = 0,
+    pub generation: u32 = 0,
+}
+
+pub struct DeltaEnvelope[D] {
+    pub from_epoch: u64 = 0,
+    pub to_epoch: u64 = 0,
+    pub approx_bytes: u32 = 0,
+    pub delta: D,
+}
+
+pub enum FullResetReason {
+    InitialBootstrap,
+    CountRingOverflow,
+    ByteBudgetOverflow,
+    JumboDeltaReset,
+}
+
+pub enum SnapshotSignalError {
+    Disposed,
+    ComputePhaseWriteForbidden,
+    ForeignGraphOrDisposed,
+    InvalidConsumer,
+    EpochSuperseded { expected: u64, actual: u64 },
+}
+
+/// Bounded per-frame recovery cursor when a lagging consumer receives `SnapshotPull.FullReset`.
+pub struct ChunkedResetPlan {
+    pub target_epoch: u64 = 0,
+    pub total_units: u32 = 0,
+    pub chunk_size: u32 = 1,
+    pub next_unit_cursor: u32 = 0,
+    pub completed: bool = true,
+}
+
+impl ChunkedResetPlan {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn begin(target_epoch: u64, total_units: u32, max_units_per_frame: u32) -> ChunkedResetPlan {
+        let step_sz: u32 = if max_units_per_frame == 0 { 64 } else { max_units_per_frame }
+        return ChunkedResetPlan {
+            target_epoch: target_epoch,
+            total_units: total_units,
+            chunk_size: step_sz,
+            next_unit_cursor: 0,
+            completed: total_units == 0,
+        }
+    }
+
+    /// Advances one frame's worth of reset work `[unit_start, unit_end)`, rejecting cleanly with
+    /// `EpochSuperseded` if a newer snapshot epoch was published before recovery completed.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn advance_frame(
+        self,
+        live_epoch: u64,
+    ) -> Result[(u32, u32, ChunkedResetPlan), SnapshotSignalError] {
+        if live_epoch != self.target_epoch {
+            return Err(SnapshotSignalError.EpochSuperseded {
+                expected: self.target_epoch,
+                actual: live_epoch,
+            })
+        }
+        if self.completed || self.next_unit_cursor >= self.total_units {
+            return Ok((
+                self.total_units,
+                self.total_units,
+                ChunkedResetPlan {
+                    target_epoch: self.target_epoch,
+                    total_units: self.total_units,
+                    chunk_size: self.chunk_size,
+                    next_unit_cursor: self.total_units,
+                    completed: true,
+                },
+            ))
+        }
+        let start_u = self.next_unit_cursor
+        let rem = self.total_units - start_u
+        let take = if rem < self.chunk_size { rem } else { self.chunk_size }
+        let end_u = start_u + take
+        return Ok((
+            start_u,
+            end_u,
+            ChunkedResetPlan {
+                target_epoch: self.target_epoch,
+                total_units: self.total_units,
+                chunk_size: self.chunk_size,
+                next_unit_cursor: end_u,
+                completed: end_u >= self.total_units,
+            },
+        ))
+    }
+}
+
+pub enum SnapshotPull[S, D] {
+    Unchanged {
+        epoch: u64,
+        snapshot: S,
+    },
+    Incremental {
+        epoch: u64,
+        snapshot: S,
+        deltas: Vec[DeltaEnvelope[D]],
+        total_delta_bytes: u64,
+    },
+    FullReset {
+        epoch: u64,
+        snapshot: S,
+        reason: FullResetReason,
+        reset_plan: ChunkedResetPlan,
+    },
+}
+
+pub struct SnapshotRingStats {
+    pub current_epoch: u64 = 0,
+    pub oldest_delta_from_epoch: u64 = 0,
+    pub buffered_deltas: u32 = 0,
+    pub buffered_bytes: u64 = 0,
+    pub max_deltas: u32 = 0,
+    pub max_bytes: u64 = 0,
+    pub retired_snapshots: u64 = 0,
+    pub jumbo_resets: u64 = 0,
+    pub active_consumers: u32 = 0,
+}
+
+struct SnapshotConsumerSlot {
+    active: bool,
+    generation: u32,
+    last_seen_epoch: u64,
+    reset_chunk_units: u32,
+}
+
+struct SnapshotInnerState[S] {
+    current_snapshot: S,
+    current_epoch: u64,
+    total_units_hint: u32,
+    max_deltas: u32,
+    max_bytes: u64,
+    buffered_bytes: u64,
+    retired_snapshots: u64,
+    jumbo_resets: u64,
+    last_jumbo_epoch: u64,
+    last_evict_was_bytes: bool,
+    cookie_hi15: u64,
+    disposed: bool,
+    release_hook: Option[fn(S) -> void],
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ss_pack_signal_word(cookie_hi15: u64, epoch: u64) -> i64 {
+    let word = ((cookie_hi15 & 0x7fff) << SNAP_COOKIE_SHIFT) | (epoch & SNAP_EPOCH_MASK)
+    return builtin.lossy_to[i64](word)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ss_verify_signal_word(raw_word: i64, expected_cookie_hi15: u64) -> Option[u64] {
+    if raw_word < 0 { return None }
+    let uword = builtin.lossy_to[u64](raw_word)
+    let hi = (uword >> SNAP_COOKIE_SHIFT) & 0x7fff
+    if hi != (expected_cookie_hi15 & 0x7fff) {
+        return None
+    }
+    return Some(uword & SNAP_EPOCH_MASK)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ss_derive_cookie(owner: OwnerHandle, sig: SignalHandle, max_deltas: u32, max_bytes: u64) -> u64 {
+    let mix = (builtin.to[u64](owner.idx) + 17).wrapping_mul(0x9e3779b1) ^
+              (builtin.to[u64](owner.generation) + 31).wrapping_mul(0x85ebca6b) ^
+              (builtin.to[u64](sig.idx) + 47).wrapping_mul(0xc2b2ae35) ^
+              (builtin.to[u64](sig.generation) + 59).wrapping_mul(0x27d4eb2f) ^
+              (builtin.to[u64](max_deltas) << 3) ^
+              max_bytes
+    let c = (mix ^ (mix >> 16)) & 0x7fff
+    return if c == 0 { 0x5a3c } else { c }
+}
+
+pub struct SnapshotSignal[S, D] {
+    owner: OwnerHandle,
+    epoch_sig: SignalHandle,
+    state: Vec[SnapshotInnerState[S]],
+    ring: Vec[DeltaEnvelope[D]],
+    consumers: Vec[SnapshotConsumerSlot],
+}
+
+impl[S, D] SnapshotSignal[S, D] {
+    /// Creates a `SnapshotSignal` backed by a dedicated `OwnerHandle` and a single `SignalHandle`
+    /// inside `write`'s `ReactiveGraph` (initial `epoch == 1`).
+    @io
+    pub fn create(
+        write: WriteCtx,
+        initial: S,
+        total_units_hint: u32,
+        max_deltas: u32,
+        max_bytes: u64,
+    ) -> SnapshotSignal[S, D] {
+        let no_hook: Option[fn(S) -> void] = None
+        return SnapshotSignal[S, D].create_with_release(
+            write,
+            initial,
+            total_units_hint,
+            max_deltas,
+            max_bytes,
+            no_hook,
+        )
+    }
+
+    /// Creates a `SnapshotSignal` with an explicit snapshot retirement callback invoked whenever
+    /// an older snapshot `S` is superseded by `publish` or torn down by `dispose`.
+    @io
+    pub fn create_with_release(
+        write: WriteCtx,
+        initial: S,
+        total_units_hint: u32,
+        max_deltas: u32,
+        max_bytes: u64,
+        release_snapshot: Option[fn(S) -> void],
+    ) -> SnapshotSignal[S, D] {
+        let mut graph = write
+        let prev_owner = graph.current_owner()
+        let owner = graph.push_owner()
+        let sig = graph.create_i64(1)
+        graph.restore_owner(prev_owner)
+
+        let cap_d: u32 = if max_deltas == 0 { 1 } else { max_deltas }
+        let cap_b: u64 = if max_bytes == 0 { 64 } else { max_bytes }
+        let cookie = ss_derive_cookie(owner, sig, cap_d, cap_b)
+        let _ = graph.set_i64(sig, ss_pack_signal_word(cookie, 1))
+
+        let st = Vec[SnapshotInnerState[S]].with_capacity(1)
+        st.push(SnapshotInnerState[S] {
+            current_snapshot: initial,
+            current_epoch: 1,
+            total_units_hint: total_units_hint,
+            max_deltas: cap_d,
+            max_bytes: cap_b,
+            buffered_bytes: 0,
+            retired_snapshots: 0,
+            jumbo_resets: 0,
+            last_jumbo_epoch: 0,
+            last_evict_was_bytes: false,
+            cookie_hi15: cookie,
+            disposed: false,
+            release_hook: release_snapshot,
+        })
+        return SnapshotSignal[S, D] {
+            owner: owner,
+            epoch_sig: sig,
+            state: st,
+            ring: Vec[DeltaEnvelope[D]].new(),
+            consumers: Vec[SnapshotConsumerSlot].new(),
+        }
+    }
+
+    pub fn owner_handle(self) -> OwnerHandle { return self.owner }
+    pub fn epoch_signal(self) -> SignalHandle { return self.epoch_sig }
+
+    pub fn stats(self) -> SnapshotRingStats {
+        let st = self.state.index_get(0)
+        let mut live_c: u32 = 0
+        let mut ci: i64 = 0
+        while ci < self.consumers.len() {
+            if self.consumers.index_get(ci).active {
+                live_c = live_c + 1
+            }
+            ci = ci + 1
+        }
+        let oldest = if self.ring.len() > 0 {
+            self.ring.index_get(0).from_epoch
+        } else {
+            st.current_epoch
+        }
+        return SnapshotRingStats {
+            current_epoch: st.current_epoch,
+            oldest_delta_from_epoch: oldest,
+            buffered_deltas: builtin.lossy_to[u32](self.ring.len()),
+            buffered_bytes: st.buffered_bytes,
+            max_deltas: st.max_deltas,
+            max_bytes: st.max_bytes,
+            retired_snapshots: st.retired_snapshots,
+            jumbo_resets: st.jumbo_resets,
+            active_consumers: live_c,
+        }
+    }
+
+    /// Registers an independent consumer cursor starting at `last_seen_epoch = 0`
+    /// (so its initial `pull` yields `FullReset { reason: InitialBootstrap }`).
+    pub fn register_consumer(
+        self,
+        default_reset_chunk_units: u32,
+    ) -> Result[SnapshotConsumerId, SnapshotSignalError] {
+        let st = self.state.index_get(0)
+        if st.disposed {
+            return Err(SnapshotSignalError.Disposed)
+        }
+        let chunk_u: u32 = if default_reset_chunk_units == 0 { 64 } else { default_reset_chunk_units }
+        let mut i: i64 = 0
+        while i < self.consumers.len() {
+            let slot = self.consumers.index_get(i)
+            if !slot.active {
+                let next_gen = slot.generation + 1
+                let _ = self.consumers.set(i, SnapshotConsumerSlot {
+                    active: true,
+                    generation: next_gen,
+                    last_seen_epoch: 0,
+                    reset_chunk_units: chunk_u,
+                })
+                return Ok(SnapshotConsumerId {
+                    slot: builtin.lossy_to[u32](i),
+                    generation: next_gen,
+                })
+            }
+            i = i + 1
+        }
+        let idx = self.consumers.len()
+        self.consumers.push(SnapshotConsumerSlot {
+            active: true,
+            generation: 1,
+            last_seen_epoch: 0,
+            reset_chunk_units: chunk_u,
+        })
+        return Ok(SnapshotConsumerId {
+            slot: builtin.lossy_to[u32](idx),
+            generation: 1,
+        })
+    }
+
+    pub fn unregister_consumer(self, consumer: SnapshotConsumerId) -> bool {
+        let idx = builtin.to[i64](consumer.slot)
+        if idx < 0 || idx >= self.consumers.len() {
+            return false
+        }
+        let cur = self.consumers.index_get(idx)
+        if !cur.active || cur.generation != consumer.generation {
+            return false
+        }
+        let _ = self.consumers.set(idx, SnapshotConsumerSlot {
+            active: false,
+            generation: cur.generation + 1,
+            last_seen_epoch: 0,
+            reset_chunk_units: cur.reset_chunk_units,
+        })
+        return true
+    }
+
+    /// Atomically publishes `(next_snapshot, delta)` into the bounded dual-quota ring and bumps
+    /// the single `ReactiveGraph` epoch signal. Prohibited inside reactive compute phases.
+    @io
+    pub fn publish(
+        self,
+        write: WriteCtx,
+        next_snapshot: S,
+        delta: D,
+        approx_bytes: u32,
+        total_units_hint: u32,
+    ) -> Result[u64, SnapshotSignalError] {
+        let mut st = self.state.index_get(0)
+        if st.disposed {
+            return Err(SnapshotSignalError.Disposed)
+        }
+        let mut graph = write
+        if graph.is_in_compute_phase() {
+            return Err(SnapshotSignalError.ComputePhaseWriteForbidden)
+        }
+        if !graph.owner_is_live(self.owner) {
+            return Err(SnapshotSignalError.ForeignGraphOrDisposed)
+        }
+        let raw_cur = graph.peek_i64(self.epoch_sig) ?? {
+            return Err(SnapshotSignalError.ForeignGraphOrDisposed)
+        }
+        let sig_epoch = ss_verify_signal_word(raw_cur, st.cookie_hi15) ?? {
+            return Err(SnapshotSignalError.ForeignGraphOrDisposed)
+        }
+        if sig_epoch != st.current_epoch {
+            return Err(SnapshotSignalError.ForeignGraphOrDisposed)
+        }
+
+        let prev_snap = st.current_snapshot
+        let prev_epoch = st.current_epoch
+        let next_epoch = prev_epoch + 1
+        let d_bytes = builtin.to[u64](approx_bytes)
+
+        if d_bytes > st.max_bytes {
+            // Single jumbo delta exceeds total ring byte budget: clear ring in one step.
+            self.ring.clear()
+            st.buffered_bytes = 0
+            st.jumbo_resets = st.jumbo_resets + 1
+            st.last_jumbo_epoch = next_epoch
+            st.last_evict_was_bytes = true
+        } else {
+            self.ring.push(DeltaEnvelope[D] {
+                from_epoch: prev_epoch,
+                to_epoch: next_epoch,
+                approx_bytes: approx_bytes,
+                delta: delta,
+            })
+            st.buffered_bytes = st.buffered_bytes + d_bytes
+
+            let max_cnt = builtin.to[i64](st.max_deltas)
+            while self.ring.len() > max_cnt || st.buffered_bytes > st.max_bytes {
+                let over_bytes = st.buffered_bytes > st.max_bytes
+                let evicted = self.ring.index_get(0)
+                let ev_b = builtin.to[u64](evicted.approx_bytes)
+                st.buffered_bytes = if st.buffered_bytes >= ev_b { st.buffered_bytes - ev_b } else { 0 }
+                st.last_evict_was_bytes = over_bytes
+
+                let last_idx = self.ring.len() - 1
+                let mut k: i64 = 0
+                while k < last_idx {
+                    let _ = self.ring.set(k, self.ring.index_get(k + 1))
+                    k = k + 1
+                }
+                let _ = self.ring.pop()
+            }
+        }
+
+        st.current_snapshot = next_snapshot
+        st.current_epoch = next_epoch
+        st.total_units_hint = total_units_hint
+        st.retired_snapshots = st.retired_snapshots + 1
+        let hook = st.release_hook
+        let _ = self.state.set(0, st)
+
+        if let Some(rel) = hook {
+            rel(prev_snap)
+        }
+        let _ = graph.set_i64(self.epoch_sig, ss_pack_signal_word(st.cookie_hi15, next_epoch))
+        return Ok(next_epoch)
+    }
+
+    /// Subscribes the active `TrackCtx` computation (`Memo`, `Effect`, or `DrawnComponent` stage)
+    /// to this `SnapshotSignal`'s single epoch node and returns the current `epoch`.
+    @io
+    @no_suspend
+    pub fn track_epoch(self, track: TrackCtx) -> Result[u64, SnapshotSignalError] {
+        let st = self.state.index_get(0)
+        if st.disposed {
+            return Err(SnapshotSignalError.Disposed)
+        }
+        let raw = track.get_i64(self.epoch_sig) ?? {
+            return Err(SnapshotSignalError.ForeignGraphOrDisposed)
+        }
+        let ep = ss_verify_signal_word(raw, st.cookie_hi15) ?? {
+            return Err(SnapshotSignalError.ForeignGraphOrDisposed)
+        }
+        if ep != st.current_epoch {
+            return Err(SnapshotSignalError.ForeignGraphOrDisposed)
+        }
+        return Ok(ep)
+    }
+
+    /// Reads the current `epoch` without recording a reactive dependency edge.
+    @io
+    @no_suspend
+    pub fn peek_epoch(self, read: ReadCtx) -> Result[u64, SnapshotSignalError] {
+        let st = self.state.index_get(0)
+        if st.disposed {
+            return Err(SnapshotSignalError.Disposed)
+        }
+        let raw = read.peek_i64(self.epoch_sig) ?? {
+            return Err(SnapshotSignalError.ForeignGraphOrDisposed)
+        }
+        let ep = ss_verify_signal_word(raw, st.cookie_hi15) ?? {
+            return Err(SnapshotSignalError.ForeignGraphOrDisposed)
+        }
+        if ep != st.current_epoch {
+            return Err(SnapshotSignalError.ForeignGraphOrDisposed)
+        }
+        return Ok(ep)
+    }
+
+    /// Reads the authoritative snapshot `S` without advancing any consumer cursor.
+    @io
+    @no_suspend
+    pub fn peek_snapshot(self, read: ReadCtx) -> Result[S, SnapshotSignalError] {
+        let _ = self.peek_epoch(read)?
+        return Ok(self.state.index_get(0).current_snapshot)
+    }
+
+    fn pull_after_verified_epoch(
+        self,
+        live_epoch: u64,
+        consumer: SnapshotConsumerId,
+    ) -> Result[SnapshotPull[S, D], SnapshotSignalError] {
+        let st = self.state.index_get(0)
+        let idx = builtin.to[i64](consumer.slot)
+        if idx < 0 || idx >= self.consumers.len() {
+            return Err(SnapshotSignalError.InvalidConsumer)
+        }
+        let mut slot = self.consumers.index_get(idx)
+        if !slot.active || slot.generation != consumer.generation {
+            return Err(SnapshotSignalError.InvalidConsumer)
+        }
+
+        // 1. Idempotent duplicate pull at same epoch -> Unchanged
+        if slot.last_seen_epoch == live_epoch {
+            return Ok(SnapshotPull.Unchanged {
+                epoch: live_epoch,
+                snapshot: st.current_snapshot,
+            })
+        }
+
+        let prev_seen = slot.last_seen_epoch
+        slot.last_seen_epoch = live_epoch
+        let _ = self.consumers.set(idx, slot)
+
+        // 2. First pull from newly registered consumer -> InitialBootstrap FullReset
+        if prev_seen == 0 {
+            return Ok(SnapshotPull.FullReset {
+                epoch: live_epoch,
+                snapshot: st.current_snapshot,
+                reason: FullResetReason.InitialBootstrap,
+                reset_plan: ChunkedResetPlan.begin(live_epoch, st.total_units_hint, slot.reset_chunk_units),
+            })
+        }
+
+        // 3. Check if a jumbo delta occurred since `prev_seen` or if `prev_seen` fell off the ring
+        if st.last_jumbo_epoch > prev_seen {
+            return Ok(SnapshotPull.FullReset {
+                epoch: live_epoch,
+                snapshot: st.current_snapshot,
+                reason: FullResetReason.JumboDeltaReset,
+                reset_plan: ChunkedResetPlan.begin(live_epoch, st.total_units_hint, slot.reset_chunk_units),
+            })
+        }
+
+        if self.ring.len() == 0 || self.ring.index_get(0).from_epoch > prev_seen {
+            let reason = if st.last_evict_was_bytes {
+                FullResetReason.ByteBudgetOverflow
+            } else {
+                FullResetReason.CountRingOverflow
+            }
+            return Ok(SnapshotPull.FullReset {
+                epoch: live_epoch,
+                snapshot: st.current_snapshot,
+                reason: reason,
+                reset_plan: ChunkedResetPlan.begin(live_epoch, st.total_units_hint, slot.reset_chunk_units),
+            })
+        }
+
+        // 4. Locate exact contiguous chain `prev_seen -> ... -> live_epoch`
+        let deltas = Vec[DeltaEnvelope[D]].new()
+        let mut expected_from = prev_seen
+        let mut bytes_acc: u64 = 0
+        let mut ri: i64 = 0
+        while ri < self.ring.len() {
+            let env = self.ring.index_get(ri)
+            if env.from_epoch == expected_from {
+                deltas.push(env)
+                bytes_acc = bytes_acc + builtin.to[u64](env.approx_bytes)
+                expected_from = env.to_epoch
+                if expected_from == live_epoch {
+                    break
+                }
+            }
+            ri = ri + 1
+        }
+
+        if expected_from != live_epoch {
+            deltas.destroy()
+            let reason = if st.last_evict_was_bytes {
+                FullResetReason.ByteBudgetOverflow
+            } else {
+                FullResetReason.CountRingOverflow
+            }
+            return Ok(SnapshotPull.FullReset {
+                epoch: live_epoch,
+                snapshot: st.current_snapshot,
+                reason: reason,
+                reset_plan: ChunkedResetPlan.begin(live_epoch, st.total_units_hint, slot.reset_chunk_units),
+            })
+        }
+
+        return Ok(SnapshotPull.Incremental {
+            epoch: live_epoch,
+            snapshot: st.current_snapshot,
+            deltas: deltas,
+            total_delta_bytes: bytes_acc,
+        })
+    }
+
+    /// Pulls changes for `consumer` via `ReadCtx` without creating a reactive dependency edge.
+    @io
+    pub fn pull(
+        self,
+        read: ReadCtx,
+        consumer: SnapshotConsumerId,
+    ) -> Result[SnapshotPull[S, D], SnapshotSignalError] {
+        let ep = self.peek_epoch(read)?
+        return self.pull_after_verified_epoch(ep, consumer)
+    }
+
+    /// Subscribes the active `TrackCtx` to the single epoch signal and pulls changes for `consumer`.
+    @io
+    pub fn pull_tracked(
+        self,
+        track: TrackCtx,
+        consumer: SnapshotConsumerId,
+    ) -> Result[SnapshotPull[S, D], SnapshotSignalError] {
+        let ep = self.track_epoch(track)?
+        return self.pull_after_verified_epoch(ep, consumer)
+    }
+
+    /// Disposes the underlying `OwnerHandle` in `ReactiveGraph`, releases the retained snapshot `S`,
+    /// clears the delta ring, and fences any subsequent `publish`/`pull`.
+    @io
+    pub fn dispose(self, write: WriteCtx) -> bool {
+        let mut st = self.state.index_get(0)
+        if st.disposed {
+            return false
+        }
+        let mut graph = write
+        if graph.is_in_compute_phase() || !graph.owner_is_live(self.owner) {
+            return false
+        }
+        let raw_cur = graph.peek_i64(self.epoch_sig) ?? { return false }
+        if ss_verify_signal_word(raw_cur, st.cookie_hi15).is_none() {
+            return false
+        }
+        let disposed_ok = graph.dispose_owner(self.owner)
+        let last_snap = st.current_snapshot
+        let hook = st.release_hook
+        st.disposed = true
+        st.buffered_bytes = 0
+        st.retired_snapshots = st.retired_snapshots + 1
+        let _ = self.state.set(0, st)
+        self.ring.clear()
+        if let Some(rel) = hook {
+            rel(last_snap)
+        }
+        return disposed_ok
+    }
+
+    /// Releases heap containers owned by the `SnapshotSignal` handle.
+    pub fn destroy(self) -> void {
+        let st = self.state
+        let rg = self.ring
+        let cs = self.consumers
+        rg.destroy()
+        cs.destroy()
+        st.destroy()
+    }
+}
