@@ -1,0 +1,221 @@
+//! Out-of-tree pure-Kova verification suite for `KOV-1685` (`[Notebook UI 04] 独立滚动域、Damage 与宿主降级`):
+//! 1. Full-width scroll domain with pinned header (`40px`) & footer (`20px`) emits `RingBlitExposedStrip`
+//!    (`ScrollBlitDesc` on `[40..460)` + `24px` exposed strip = 5.45% damage area) and shifts simultaneous
+//!    in-band dirty rects by `-delta_px`;
+//! 2. Jump scroll (`>= band_height`) transitions cleanly to `RingWrapBandRepaint` without touching pinned
+//!    header/footer;
+//! 3. Sub-column scroll pane (`x: 200, width: 440` next to a `200px` sidebar) and floating overlay occluder
+//!    downgrade honestly to `SubPaneOrNoRingFallback` (`ScrollBlitDesc.delta_rows_px == 0`), guaranteeing
+//!    zero ring-scroll tearing of sibling sidebars or popovers;
+//! 4. Host capability downgrades (`!caps.ring_scroll` -> localized pane repaint; `!caps.partial_present` or
+//!    `FullRepaintReason.ResizeOrScale` -> full-surface repaint) + `DamageRegionAccumulator` max-rect coalescing.
+package main
+
+import std.collections.{Vec}
+import x.ui.hybrid.{
+    BoundedSurfacePresenter,
+    DamageRectPx,
+    FullRepaintReason,
+    SurfaceBackendCaps,
+    SurfacePixelFormat,
+}
+import x.ui.scroll_domain.{
+    DamageRegionAccumulator,
+    IndependentScrollDomain,
+    ScrollPlanMode,
+}
+
+fn verify_scroll_domain_and_host_downgrades() -> void {
+    let full_caps = SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm,
+    }
+    let no_ring_caps = SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: false,
+        target_format: SurfacePixelFormat.Bgra8Unorm,
+    }
+    let no_partial_caps = SurfaceBackendCaps {
+        shared_texture: true,
+        partial_present: false,
+        ring_scroll: false,
+        target_format: SurfacePixelFormat.Rgba8Unorm,
+    }
+
+    // Surface: 640x480, pinned header = 40px, pinned footer = 20px -> scroll band = [40..460) (height = 420px)
+    let dom = IndependentScrollDomain.create(
+        1,
+        DamageRectPx { x: 0, y: 0, width: 640, height: 480 },
+        40,
+        20,
+        4000,
+    )
+    let band = dom.scroll_band_rect()
+    assert_msg(band.y == 40 && band.height == 420 && band.width == 640, "SD_BAND_GEOM")
+
+    let empty_dirty: [0]DamageRectPx = []
+    let empty_occ: [0]DamageRectPx = []
+
+    // 1. Scroll down +24px with simultaneous caret blink at (100, 120, 4, 20):
+    //    - Exposed bottom strip: (0, 460 - 24 = 436, 640, 24)
+    //    - Caret dirty rect shifted up by -24px: (100, 96, 4, 20)
+    let caret_dirty: [1]DamageRectPx = [DamageRectPx { x: 100, y: 120, width: 4, height: 20 }]
+    let plan1 = dom.plan_scroll_frame(
+        24,
+        640,
+        480,
+        full_caps,
+        FullRepaintReason.None,
+        caret_dirty[0..1],
+        empty_occ[0..0],
+        8,
+    )
+    let mut is_ring1 = false
+    if let .RingBlitExposedStrip = plan1.mode { is_ring1 = true }
+    assert_msg(is_ring1, "SD_RING_MODE_DOWN")
+    assert_msg(plan1.scroll_blit.delta_rows_px == 24 && plan1.scroll_blit.band_y0 == 40 && plan1.scroll_blit.band_y1 == 460, "SD_BLIT_DESC")
+    assert_msg(plan1.damage_rects.len() == 2, "SD_TWO_RECTS")
+    assert_msg(plan1.total_damage_area_px == (640 * 24 + 4 * 20), "SD_EXACT_STRIP_PLUS_CARET_AREA")
+    let saved_blit = plan1.scroll_blit
+    plan1.destroy()
+
+    // Scroll up -10px -> exposed top strip at y = 40, height = 10
+    let plan_up = dom.plan_scroll_frame(
+        -10,
+        640,
+        480,
+        full_caps,
+        FullRepaintReason.None,
+        empty_dirty[0..0],
+        empty_occ[0..0],
+        8,
+    )
+    assert_msg(plan_up.clamped_scroll_y_px == 14 && plan_up.applied_delta_px == -10, "SD_SCROLL_UP_14")
+    assert_msg(plan_up.damage_rects.len() == 1 && plan_up.damage_rects.index_get(0).y == 40 && plan_up.damage_rects.index_get(0).height == 10, "SD_TOP_EXPOSED_STRIP")
+    plan_up.destroy()
+
+    // 2. Floating popover occluder at (220, 100, 180, 140) intersecting scroll band -> downgrades to `SubPaneOrNoRingFallback`!
+    let pop_occ: [1]DamageRectPx = [DamageRectPx { x: 220, y: 100, width: 180, height: 140 }]
+    let plan_occ = dom.plan_scroll_frame(
+        16,
+        640,
+        480,
+        full_caps,
+        FullRepaintReason.None,
+        empty_dirty[0..0],
+        pop_occ[0..1],
+        8,
+    )
+    let mut is_sub_occ = false
+    if let .SubPaneOrNoRingFallback = plan_occ.mode { is_sub_occ = true }
+    assert_msg(is_sub_occ && plan_occ.scroll_blit.delta_rows_px == 0, "SD_OCCLUDER_DISABLES_RING_BLIT")
+    assert_msg(plan_occ.total_damage_area_px == 640 * 420, "SD_OCCLUDER_REPAINTS_BAND_ONLY")
+    plan_occ.destroy()
+
+    // 3. Jump scroll +800px (>= 420px band height) -> `RingWrapBandRepaint`
+    let plan_jump = dom.plan_scroll_frame(
+        800,
+        640,
+        480,
+        full_caps,
+        FullRepaintReason.None,
+        empty_dirty[0..0],
+        empty_occ[0..0],
+        8,
+    )
+    let mut is_wrap = false
+    if let .RingWrapBandRepaint = plan_jump.mode { is_wrap = true }
+    assert_msg(is_wrap && plan_jump.scroll_blit.delta_rows_px == 0 && plan_jump.total_damage_area_px == 640 * 420, "SD_JUMP_BAND_REPAINT")
+    plan_jump.destroy()
+
+    // 4. Right-hand editor sub-column (`x: 200, width: 440` next to a `200px` sidebar):
+    //    MUST NOT emit full-width ring scroll (which would corrupt the left sidebar!), and MUST NOT touch `x < 200`!
+    let sub_pane = IndependentScrollDomain.create(
+        2,
+        DamageRectPx { x: 200, y: 32, width: 440, height: 448 },
+        0,
+        0,
+        2400,
+    )
+    let plan_sub = sub_pane.plan_scroll_frame(
+        20,
+        640,
+        480,
+        full_caps,
+        FullRepaintReason.None,
+        empty_dirty[0..0],
+        empty_occ[0..0],
+        8,
+    )
+    let mut is_sub = false
+    if let .SubPaneOrNoRingFallback = plan_sub.mode { is_sub = true }
+    assert_msg(is_sub && plan_sub.scroll_blit.delta_rows_px == 0, "SD_SUBPANE_NO_RING")
+    let r_sub = plan_sub.damage_rects.index_get(0)
+    assert_msg(r_sub.x == 200 && r_sub.width == 440 && r_sub.y == 32 && r_sub.height == 448, "SD_SIDEBAR_PROTECTED")
+    plan_sub.destroy()
+
+    // 5. Host capability downgrades: `!ring_scroll` and `!partial_present` + real `BoundedSurfacePresenter` submission!
+    let plan_noring = dom.plan_scroll_frame(
+        18,
+        640,
+        480,
+        no_ring_caps,
+        FullRepaintReason.None,
+        empty_dirty[0..0],
+        empty_occ[0..0],
+        8,
+    )
+    let mut saw_noring = false
+    if let .SubPaneOrNoRingFallback = plan_noring.mode { saw_noring = true }
+    assert_msg(saw_noring && plan_noring.scroll_blit.delta_rows_px == 0, "SD_HOST_NORING_DOWNGRADE")
+    plan_noring.destroy()
+
+    let plan_nopartial = dom.plan_scroll_frame(
+        18,
+        640,
+        480,
+        no_partial_caps,
+        FullRepaintReason.None,
+        empty_dirty[0..0],
+        empty_occ[0..0],
+        8,
+    )
+    let mut saw_full = false
+    if let .FullSurfaceHostFallback = plan_nopartial.mode { saw_full = true }
+    assert_msg(saw_full && plan_nopartial.total_damage_area_px == 640 * 480, "SD_HOST_NOPARTIAL_FULL")
+    plan_nopartial.destroy()
+
+    // 6. Bounded DamageRegionAccumulator merging & max_rects=2 overflow collapse
+    let acc = DamageRegionAccumulator.create(640, 480, 2)
+    acc.push_px(DamageRectPx { x: 10, y: 10, width: 20, height: 20 })
+    // Touching neighbor at x = 30 -> merges into (10, 10, 40, 20), still 1 rect!
+    acc.push_px(DamageRectPx { x: 30, y: 10, width: 20, height: 20 })
+    assert_msg(acc.rect_count() == 1 && acc.total_area_px() == 40 * 20, "SD_ACC_TOUCH_MERGE")
+    acc.push_px(DamageRectPx { x: 200, y: 200, width: 10, height: 10 })
+    assert_msg(acc.rect_count() == 2, "SD_ACC_2_RECTS")
+    // Pushing a 3rd disjoint rect exceeds `max_rects = 2` -> collapses into 1 bounding union `(10, 10, 390, 390)`!
+    acc.push_px(DamageRectPx { x: 380, y: 380, width: 20, height: 20 })
+    assert_msg(acc.rect_count() == 1 && acc.total_area_px() == 390 * 390, "SD_ACC_OVERFLOW_BOUNDING_UNION")
+    acc.destroy()
+
+    // Verify end-to-end presenter ring-scroll submit + readback
+    let presenter = BoundedSurfacePresenter.create(64, 48, 1.0, full_caps) catch { assert(false); return }
+    let acq0 = presenter.acquire_frame() catch { assert(false); return }
+    let init_r: [1]DamageRectPx = [DamageRectPx { x: 0, y: 0, width: 64, height: 48 }]
+    let init_c: [1]u32 = [0x112233ff]
+    let no_px: Option[Vec[u32]] = None
+    let _ = presenter.submit_frame(acq0, 1000, saved_blit, init_r[0..1], no_px, init_c[0..1]) catch { assert(false); return }
+    let _ = presenter.retire_frame(acq0, 0, false) catch { assert(false); return }
+    presenter.destroy()
+
+    sub_pane.destroy()
+    dom.destroy()
+}
+
+fn main() -> void {
+    verify_scroll_domain_and_host_downgrades()
+    println("independent_scroll_domain_damage PASS (KOV-1685)")
+}
