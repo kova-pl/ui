@@ -152,6 +152,12 @@ else()
     list(APPEND kova_ui_pal_link_args "--link-lib=-lstdc++" "--link-lib=-lm")
 endif()
 
+add_test(NAME kova_win32_host_contract_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_win32_host_contract.kova"
+    "--link-lib=$<TARGET_FILE:kova_ui_host_win32>" ${kova_ui_pal_link_args})
+set_tests_properties(kova_win32_host_contract_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180
+    ENVIRONMENT "TMPDIR=${PROJECT_BINARY_DIR};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 add_test(NAME kova_hybrid_component_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_hybrid.kova" ${kova_ui_pal_link_args})
 set_tests_properties(kova_hybrid_component_tests PROPERTIES
