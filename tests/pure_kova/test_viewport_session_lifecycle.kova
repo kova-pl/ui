@@ -1,0 +1,147 @@
+//! Out-of-tree pure-Kova verification suite for `KOV-1686` (`[Notebook UI 05] 视口挂载与交互会话生命周期`):
+//! 1. Round-trip scrolling across 200 variable-height items mounts `Visible + Overscan` items and
+//!    disposes scrolled-out `OwnerHandle`s & view `WorkTicket`s so `active_owners` drops back to
+//!    the exact bounded steady-state watermark;
+//! 2. Document-level background `WorkTicket`s (`doc_scope`) survive viewport scrolling & view teardowns;
+//! 3. Off-screen IME composition, pointer capture, drag selection, and focus hold lifecycles stay
+//!    independent, with bounded retention evicting oldest non-IME focus/drag holds while preserving IME;
+//! 4. Giant 24,000px single item is sliced into bounded sub-chunks per frame via `plan_oversized_item_chunks`.
+package main
+
+import x.app.scope.{AppScopes, ScopeKind}
+import x.ui.{ReactiveGraph, TrackCtx, WriteCtx}
+import x.ui.surfaces.types.{ScrollAnchorMode}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+import x.ui.surfaces.viewport_session.{
+    HOLD_DRAG_SELECTION,
+    HOLD_IME_COMPOSITION,
+    HOLD_POINTER_CAPTURE,
+    InteractionSessionKind,
+    ViewportSessionManager,
+    plan_oversized_item_chunks,
+}
+
+@no_suspend
+fn compute_item_memo(_t: TrackCtx, seed: i64) -> i64 {
+    return seed * 2
+}
+
+@io
+fn exercise_viewport_sessions(mut write: WriteCtx, app: AppScopes) -> void {
+    let doc_scope = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+
+    // 200 items x 60px = 12,000px document in a 240px viewport with 60px overscan (~6 items visible+overscan)
+    let vlist = VariableVirtualList.create(
+        200,
+        60.0,
+        640.0,
+        240.0,
+        60.0,
+        16,
+        ScrollAnchorMode.FreeScroll { scroll_y: 0.0 },
+    )
+    let mut i: i64 = 0
+    while i < 200 {
+        vlist.set_item_key(i, builtin.lossy_to[u64](1000 + i))
+        i = i + 1
+    }
+
+    let mgr = ViewportSessionManager.create(app, doc_scope, write, vlist, 2) catch { assert(false); return }
+    let owners_baseline = write.active_owners()
+
+    // 1. Initial reconcile at top (scroll_y = 0)
+    let st0 = mgr.reconcile(write) catch { assert(false); return }
+    assert_msg(st0.visible_or_overscan_count > 0 && st0.visible_or_overscan_count <= 8, "VP_L54")
+    assert_msg(st0.retained_offscreen_count == 0, "VP_L55")
+
+    // Attach reactive signal + effect inside item 1001's OwnerHandle and start both doc work & view work
+    let doc_ticket = mgr.admit_document_work() catch { assert(false); return }
+    let view_ticket_1001 = mgr.admit_item_view_work(1001) catch { assert(false); return }
+    let src_sig = write.create_i64(10)
+    let _ = src_sig
+    let attached_ok = mgr.with_item_owner(write, 1001, |w: WriteCtx, _child| {
+        let mut wm = w
+        let _ = wm.create_i64(42)
+        let _ = wm.create_memo(compute_item_memo, 21)
+    })
+    assert_msg(attached_ok, "VP_L67")
+    let owners_top = write.active_owners()
+    assert_msg(owners_top > owners_baseline, "VP_L69")
+
+    // 2. Begin IME composition + pointer capture on item 1002, then release pointer capture:
+    // IME hold MUST remain intact!
+    assert_msg(mgr.begin_interaction(write, 1002, InteractionSessionKind.ImeComposition).is_ok(), "VP_L73")
+    assert_msg(mgr.begin_interaction(write, 1002, InteractionSessionKind.PointerCapture).is_ok(), "VP_L74")
+    assert_msg(mgr.item_hold_mask(1002) == (HOLD_IME_COMPOSITION | HOLD_POINTER_CAPTURE), "VP_L75")
+    assert_msg(mgr.end_interaction(write, 1002, InteractionSessionKind.PointerCapture), "VP_L76")
+    assert_msg(mgr.item_hold_mask(1002) == HOLD_IME_COMPOSITION, "VP_L77")
+    let gen_1002 = mgr.item_mount_generation(1002) ?? 0
+    assert_msg(gen_1002 != 0, "VP_L79")
+
+    // Also hold focus on 1003 and drag selection on 1004 (total 3 held items > max_retained_offscreen=2!)
+    assert_msg(mgr.begin_interaction(write, 1003, InteractionSessionKind.KeyboardFocus).is_ok(), "VP_L82")
+    assert_msg(mgr.begin_interaction(write, 1004, InteractionSessionKind.DragSelection).is_ok(), "VP_L83")
+    assert_msg((mgr.item_hold_mask(1004) & HOLD_DRAG_SELECTION) != 0, "VP_L84")
+
+    // 3. Scroll far down to y = 6000px (items ~100..106):
+    // - Unheld item 1001 unmounts -> its view_ticket_1001 is cancelled/fenced!
+    // - Document-level doc_ticket remains 100% claimable!
+    // - Offscreen retention cap = 2 evicts oldest non-IME hold (1003), while keeping IME item 1002 alive
+    //   at its exact same mount_generation!
+    let _ = vlist.scroll_by_wheel(6000.0)
+    let st_mid = mgr.reconcile(write) catch { assert(false); return }
+    assert_msg(!mgr.is_item_mounted(1001), "VP_L93")
+    assert_msg(!mgr.claim_item_view_work(1001, view_ticket_1001), "VP_L94")
+    assert_msg(app.finish(view_ticket_1001), "VP_L95")
+    assert_msg(mgr.claim_document_work(doc_ticket), "VP_L96")
+    assert_msg(app.finish(doc_ticket), "VP_L97")
+
+    assert_msg(st_mid.retained_offscreen_count == 2 && st_mid.evicted_holds_this_pass == 1, "VP_L99")
+    assert_msg(mgr.is_item_mounted(1002), "VP_L100")
+    assert_msg((mgr.item_mount_generation(1002) ?? 0) == gen_1002, "VP_L101")
+    assert_msg(!mgr.is_item_mounted(1003), "VP_L102")
+    assert_msg(mgr.is_item_mounted(1004), "VP_L103")
+
+    // Commit/end off-screen IME composition on 1002 and drag on 1004 -> both immediately unmount!
+    assert_msg(mgr.end_interaction(write, 1002, InteractionSessionKind.ImeComposition), "VP_L106")
+    assert_msg(mgr.end_interaction(write, 1004, InteractionSessionKind.DragSelection), "VP_L107")
+    assert_msg(!mgr.is_item_mounted(1002) && !mgr.is_item_mounted(1004), "VP_L108")
+
+    // 4. Round-trip fast scroll to bottom (y = 11,500) and back to top (y = 0):
+    // Active OwnerHandle count MUST settle back to bounded steady-state (zero owner leak!).
+    let _ = vlist.scroll_by_wheel(5500.0)
+    let _ = mgr.reconcile(write) catch { assert(false); return }
+    let _ = vlist.scroll_by_wheel(-12000.0)
+    let st_back = mgr.reconcile(write) catch { assert(false); return }
+    assert_msg(st_back.retained_offscreen_count == 0, "VP_L116")
+    assert_msg(mgr.mounted_count() == builtin.to[i64](st_back.visible_or_overscan_count), "VP_L117")
+    assert_msg(write.active_owners() <= owners_baseline + mgr.mounted_count() + 1, "VP_L118")
+
+    // 5. Giant 24,000px single item internal chunking with per-frame chunk budget
+    let _ = vlist.update_item_height(0, 24000.0)
+    let plan = plan_oversized_item_chunks(vlist, 0, 64.0, 3) catch { assert(false); return }
+    assert_msg(plan.total_chunks == 375, "VP_L123")
+    assert_msg(plan.active_chunk_start == 0 && plan.active_chunk_end == 3, "VP_L124")
+    assert_msg(plan.budget_clamped, "VP_L125")
+    assert_msg(plan.local_y_end == 192.0, "VP_L126")
+
+    // Shutdown views cleanly while doc_scope remains open until explicit close/retire
+    assert_msg(mgr.shutdown_views(write).is_ok(), "VP_L129")
+    assert_msg(write.active_owners() == owners_baseline - 1, "VP_L130")
+    assert_msg(app.is_open(doc_scope), "VP_L131")
+    mgr.destroy()
+    vlist.destroy()
+    assert_msg(app.close(doc_scope), "VP_L134")
+    assert_msg(app.retire(doc_scope).is_ok(), "VP_L135")
+}
+
+fn main() -> void {
+    let app = AppScopes.create(64, 32) catch { assert(false); return }
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| exercise_viewport_sessions(write, app))
+    graph.destroy()
+    assert_msg(app.close(app.root()), "VP_L143")
+    assert_msg(app.retire(app.root()).is_ok(), "VP_L144")
+    app.destroy()
+    println("viewport_session_lifecycle PASS (KOV-1686)")
+}

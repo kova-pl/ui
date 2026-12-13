@@ -397,3 +397,9 @@ add_test(NAME kova_rich_surfaces_wave_b_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 set_tests_properties(kova_rich_surfaces_wave_b_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_viewport_session_lifecycle_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_viewport_session_lifecycle.kova")
+set_tests_properties(kova_viewport_session_lifecycle_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
