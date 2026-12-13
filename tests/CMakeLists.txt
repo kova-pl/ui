@@ -445,3 +445,9 @@ add_test(NAME kova_notebook_dual_engine_sdk_consumer_tests COMMAND "${KOVA_UI_KO
 set_tests_properties(kova_notebook_dual_engine_sdk_consumer_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_ui_kit_tokens_and_primitives_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_kit_tokens_and_primitives.kova")
+set_tests_properties(kova_ui_kit_tokens_and_primitives_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
