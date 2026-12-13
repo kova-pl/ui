@@ -15,6 +15,7 @@ SAMPLE = ROOT / 'examples/desktop_sdk/main.kova'
 PAINT_SAMPLE = ROOT / 'examples/desktop_sdk/paint_consumer.kova'
 WAVE_A_SAMPLE = ROOT / 'tests/pure_kova/test_rich_surfaces_wave_a.kova'
 WAVE_B_SAMPLE = ROOT / 'tests/pure_kova/test_paragraph_shaper_and_rich_doc.kova'
+VP_SESSION_SAMPLE = ROOT / 'tests/pure_kova/test_viewport_session_lifecycle.kova'
 IMPORT = re.compile(r'\bimport\s+([\w.]+?)(?:\.\{([^}]*)\}|(?=\s|$))', re.S)
 FORBIDDEN_SDK_DOMAIN = re.compile(r'\b(?:VtParser|SshSession|PtyHandle|TerminalPane)\b')
 REQUIRED_FAMILIES = {'App/Window', 'KeyEvent/TextInput', 'Surface', 'Font', 'Transfer', 'VirtualAX'}
@@ -59,6 +60,7 @@ def audit():
     public_only(PAINT_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(WAVE_A_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(WAVE_B_SAMPLE.read_text(encoding='utf8'), packages)
+    public_only(VP_SESSION_SAMPLE.read_text(encoding='utf8'), packages)
     for bad in ['import x.infra.render.{RectF}', 'import x.ui.{Secret as Alias}',
                 'import x.pal.sys', 'extern "c" fn kova_gpu_hidden()',
                 'extern "C" fn kova_ui_host_create()',
@@ -117,6 +119,7 @@ def run(directory, paths, compiler):
     _run_one_consumer(compiler, directory, PAINT_SAMPLE, 'paint_consumer.kova', 'desktop-sdk.v1.2 paint consumer passed')
     _run_one_consumer(compiler, directory, WAVE_A_SAMPLE, 'wave_a.kova', 'rich_surfaces_wave_a PASS')
     _run_one_consumer(compiler, directory, WAVE_B_SAMPLE, 'wave_b.kova', 'rich_surfaces_wave_b PASS')
+    _run_one_consumer(compiler, directory, VP_SESSION_SAMPLE, 'vp_session.kova', 'viewport_session_lifecycle PASS')
 
 
 def run_cmake_consumer(cmake_build_dir, kova_sdk_dir):
