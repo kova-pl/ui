@@ -439,3 +439,9 @@ add_test(NAME kova_incremental_render_oracle_tests COMMAND "${KOVA_UI_KOVA_BIN}"
 set_tests_properties(kova_incremental_render_oracle_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_notebook_dual_engine_sdk_consumer_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${PROJECT_SOURCE_DIR}/examples/desktop_sdk/notebook_dual_engine_consumer.kova")
+set_tests_properties(kova_notebook_dual_engine_sdk_consumer_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")

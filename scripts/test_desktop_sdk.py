@@ -22,6 +22,7 @@ DRAWN_COMPONENT_SAMPLE = ROOT / 'tests/pure_kova/test_drawn_component_lifecycle.
 RETAINED_RECORDING_SAMPLE = ROOT / 'tests/pure_kova/test_retained_recording_and_paintslot_gen.kova'
 SCROLL_DOMAIN_SAMPLE = ROOT / 'tests/pure_kova/test_independent_scroll_domain_damage.kova'
 INCREMENTAL_ORACLE_SAMPLE = ROOT / 'tests/pure_kova/test_incremental_render_oracle.kova'
+NOTEBOOK_DUAL_ENGINE_SAMPLE = ROOT / 'examples/desktop_sdk/notebook_dual_engine_consumer.kova'
 IMPORT = re.compile(r'\bimport\s+([\w.]+?)(?:\.\{([^}]*)\}|(?=\s|$))', re.S)
 FORBIDDEN_SDK_DOMAIN = re.compile(r'\b(?:VtParser|SshSession|PtyHandle|TerminalPane)\b')
 REQUIRED_FAMILIES = {'App/Window', 'KeyEvent/TextInput', 'Surface', 'Font', 'Transfer', 'VirtualAX'}
@@ -73,9 +74,14 @@ def audit():
     public_only(RETAINED_RECORDING_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(SCROLL_DOMAIN_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(INCREMENTAL_ORACLE_SAMPLE.read_text(encoding='utf8'), packages)
+    public_only(NOTEBOOK_DUAL_ENGINE_SAMPLE.read_text(encoding='utf8'), packages)
     for bad in ['import x.infra.render.{RectF}', 'import x.ui.{Secret as Alias}',
                 'import x.pal.sys', 'extern "c" fn kova_gpu_hidden()',
                 'extern "C" fn kova_ui_host_create()',
+                'import x.infra.render.display_list.{DisplayList}',
+                'import x.ui.store.graph_identity.{StoreGraphIdentity}',
+                'import x.dev.cdp_handlers.{CdpHandlerSuite}',
+                'import x.tooling.sim.{run_kova_ui_sim_cli}',
                 'import x.terminal.core.{Provider}']:
         try:
             if 'terminal' in bad:
@@ -138,6 +144,7 @@ def run(directory, paths, compiler):
     _run_one_consumer(compiler, directory, RETAINED_RECORDING_SAMPLE, 'retained_recording_consumer.kova', 'retained_recording_and_paintslot_gen PASS (KOV-1684)')
     _run_one_consumer(compiler, directory, SCROLL_DOMAIN_SAMPLE, 'scroll_domain_consumer.kova', 'independent_scroll_domain_damage PASS (KOV-1685)')
     _run_one_consumer(compiler, directory, INCREMENTAL_ORACLE_SAMPLE, 'incremental_oracle_consumer.kova', 'incremental_render_oracle PASS (KOV-1688)')
+    _run_one_consumer(compiler, directory, NOTEBOOK_DUAL_ENGINE_SAMPLE, 'notebook_dual_engine_consumer.kova', 'notebook_dual_engine_sdk_consumer PASS (KOV-1689)')
 
 
 def run_cmake_consumer(cmake_build_dir, kova_sdk_dir):
