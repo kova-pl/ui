@@ -1,8 +1,12 @@
-//! Component author API. One ordinary UiNode tree, one reactive owner and a
-//! separate lifetime for work that may outlive the visible component.
+//! Component author & bounded partial-presentation Surface API (`KOV-1574`).
+//! One ordinary UiNode tree, one reactive owner, and an explicit bounded-buffer Surface
+//! lifecycle (`FrameId`, `Generation`, `DamageRectPx`, `ScrollBlitDesc`, `acquire` / `submit` / `retire`)
+//! with ring-buffer scroll, target pixel-format partial damage blitting, explicit readback,
+//! and honest `Submitted / Presented / Dropped / Unknown` frame receipts.
 package x.ui.hybrid
 
 import std.bytes.{Bytes}
+import std.collections.{SlotKey, SlotMap, Vec}
 import x.app.scope.{AppScopes, ScopeId, ScopeKind, ScopePhase, ScopeError, WorkTicket}
 import x.infra.render.tape.{TapeError}
 import x.ui.{
@@ -13,7 +17,648 @@ import x.ui.{
 }
 
 pub enum SurfacePath { Accelerated, Software, Alternative }
-pub enum HybridError { InvalidSize, UnsupportedComposition, Inactive, Pending, Busy, PaintFailed }
+pub enum HybridError {
+    InvalidSize,
+    UnsupportedComposition,
+    Inactive,
+    Pending,
+    Busy,
+    PaintFailed,
+    DeviceLost,
+    StaleGeneration,
+}
+
+pub type FrameId = u64
+
+pub enum SurfacePixelFormat {
+    Rgba8Unorm,
+    Bgra8Unorm,
+}
+
+pub enum PresentClockSource {
+    None,
+    CompositorMonotonic,
+    VSyncPredicted,
+}
+
+pub enum FramePresentStatus {
+    Submitted,
+    Presented,
+    Dropped,
+    Unknown,
+}
+
+pub enum FullRepaintReason {
+    None,
+    ColdStart,
+    ResizeOrScale,
+    DeviceRecreated,
+    OcclusionExposed,
+    RingWrapOverflow,
+}
+
+pub struct DamageRectPx {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct ScrollBlitDesc {
+    pub delta_rows_px: i32 = 0,
+    pub band_y0: u32 = 0,
+    pub band_y1: u32 = 0,
+}
+
+pub struct SurfaceBackendCaps {
+    pub shared_texture: bool = false,
+    pub partial_present: bool = true,
+    pub ring_scroll: bool = true,
+    pub target_format: SurfacePixelFormat = SurfacePixelFormat.Bgra8Unorm,
+    pub clock_source: PresentClockSource = PresentClockSource.None,
+    pub max_in_flight: u32 = 2,
+}
+
+pub struct FrameTelemetry {
+    pub frame_id: FrameId,
+    pub generation: u64,
+    pub copy_bytes: u64 = 0,
+    pub damage_area_px: u64 = 0,
+    pub full_repaint_reason: FullRepaintReason = FullRepaintReason.None,
+    pub readback_count: u64 = 0,
+    pub readback_bytes: u64 = 0,
+    pub full_color_swizzle_count: u64 = 0,
+    pub in_flight_count: u32 = 0,
+    pub coalesced_invalidations: u64 = 0,
+}
+
+pub struct FrameReceipt {
+    pub frame_id: FrameId,
+    pub generation: u64,
+    pub status: FramePresentStatus,
+    pub submit_mono_ns: u64 = 0,
+    pub present_mono_ns: u64 = 0,
+    pub telemetry: FrameTelemetry,
+}
+
+pub struct AcquiredFrame {
+    pub frame_id: FrameId,
+    pub generation: u64,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub scale: f32,
+    pub required_full_repaint: FullRepaintReason,
+    slot_key: SlotKey,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn pack_surface_pixel(rgba8: u32, fmt: SurfacePixelFormat) -> u32 {
+    let r = (rgba8 >> 24) & 0xFF
+    let g = (rgba8 >> 16) & 0xFF
+    let b = (rgba8 >> 8) & 0xFF
+    let a = rgba8 & 0xFF
+    return match fmt {
+        SurfacePixelFormat.Rgba8Unorm => (r << 24) | (g << 16) | (b << 8) | a,
+        SurfacePixelFormat.Bgra8Unorm => (b << 24) | (g << 16) | (r << 8) | a,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn unpack_surface_pixel_to_rgba8(word: u32, fmt: SurfacePixelFormat) -> u32 {
+    return match fmt {
+        SurfacePixelFormat.Rgba8Unorm => word,
+        SurfacePixelFormat.Bgra8Unorm => {
+            let b = (word >> 24) & 0xFF
+            let g = (word >> 16) & 0xFF
+            let r = (word >> 8) & 0xFF
+            let a = word & 0xFF
+            (r << 24) | (g << 16) | (b << 8) | a
+        },
+    }
+}
+
+struct InFlightEntry {
+    frame_id: FrameId,
+    generation: u64,
+    submitted: bool = false,
+    submit_mono_ns: u64 = 0,
+    telemetry: FrameTelemetry,
+}
+
+struct PresenterState {
+    width_px: u32,
+    height_px: u32,
+    scale: f32,
+    caps: SurfaceBackendCaps,
+    generation: u64 = 1,
+    next_frame_id: FrameId = 1,
+    in_flight: u32 = 0,
+    lost: bool = false,
+    pending_full_reason: FullRepaintReason = FullRepaintReason.ColdStart,
+    ring_active: bool = false,
+    ring_origin_y: u32 = 0,
+    ring_band_y0: u32 = 0,
+    ring_band_y1: u32 = 0,
+    has_coalesced_dirty: bool = false,
+    coalesced_x0: u32 = 0,
+    coalesced_y0: u32 = 0,
+    coalesced_x1: u32 = 0,
+    coalesced_y1: u32 = 0,
+    coalesced_scroll_px: i32 = 0,
+    coalesced_count: u64 = 0,
+    total_readback_count: u64 = 0,
+    total_readback_bytes: u64 = 0,
+    total_full_swizzles: u64 = 0,
+}
+
+pub struct BoundedSurfacePresenter {
+    pixels: Vec[u32],
+    inflight: SlotMap[InFlightEntry],
+    pstate: SlotMap[PresenterState],
+    pstate_key: SlotKey,
+}
+
+impl BoundedSurfacePresenter {
+    @io
+    pub fn create(
+        width_px: u32, height_px: u32, scale: f32, caps: SurfaceBackendCaps,
+    ) -> Result[BoundedSurfacePresenter, HybridError] {
+        if width_px == 0 || height_px == 0 || scale <= 0.0 || caps.max_in_flight == 0 || caps.max_in_flight > 16 {
+            return Err(HybridError.InvalidSize)
+        }
+        let total = builtin.lossy_to[i64](width_px) * builtin.lossy_to[i64](height_px)
+        let pixels = Vec[u32].with_capacity(total)
+        let mut i: i64 = 0
+        while i < total {
+            pixels.push(0)
+            i += 1
+        }
+        let pstate = SlotMap[PresenterState].with_capacity(1)
+        let pstate_key = pstate.insert(PresenterState {
+            width_px: width_px,
+            height_px: height_px,
+            scale: scale,
+            caps: caps,
+        })
+        return Ok(BoundedSurfacePresenter {
+            pixels: pixels,
+            inflight: SlotMap[InFlightEntry].with_capacity(builtin.lossy_to[i64](caps.max_in_flight) + 4),
+            pstate: pstate,
+            pstate_key: pstate_key,
+        })
+    }
+
+    pub fn generation(self) -> u64 {
+        let st = self.pstate.get(self.pstate_key) ?? { return 0 }
+        return st.generation
+    }
+
+    pub fn in_flight_count(self) -> u32 {
+        let st = self.pstate.get(self.pstate_key) ?? { return 0 }
+        return st.in_flight
+    }
+
+    pub fn readback_count(self) -> u64 {
+        let st = self.pstate.get(self.pstate_key) ?? { return 0 }
+        return st.total_readback_count
+    }
+
+    pub fn full_color_swizzle_count(self) -> u64 {
+        let st = self.pstate.get(self.pstate_key) ?? { return 0 }
+        return st.total_full_swizzles
+    }
+
+    pub fn pending_full_repaint_reason(self) -> FullRepaintReason {
+        let st = self.pstate.get(self.pstate_key) ?? { return FullRepaintReason.None }
+        return st.pending_full_reason
+    }
+
+    pub fn coalesced_dirty_rect(self) -> Option[DamageRectPx] {
+        let st = self.pstate.get(self.pstate_key) ?? { return None }
+        if !st.has_coalesced_dirty || st.coalesced_x1 <= st.coalesced_x0 || st.coalesced_y1 <= st.coalesced_y0 {
+            return None
+        }
+        return Some(DamageRectPx {
+            x: st.coalesced_x0,
+            y: st.coalesced_y0,
+            width: st.coalesced_x1 - st.coalesced_x0,
+            height: st.coalesced_y1 - st.coalesced_y0,
+        })
+    }
+
+    // Coalesce incoming invalidations when the bounded in-flight queue is busy.
+    @io
+    pub fn coalesce_busy_invalidation(self, rect: DamageRectPx, scroll_delta_px: i32) -> void {
+        if let Some(mut st) = self.pstate.get(self.pstate_key) {
+            let rx1 = if rect.x + rect.width > st.width_px { st.width_px } else { rect.x + rect.width }
+            let ry1 = if rect.y + rect.height > st.height_px { st.height_px } else { rect.y + rect.height }
+            if rx1 > rect.x && ry1 > rect.y {
+                if !st.has_coalesced_dirty {
+                    st.has_coalesced_dirty = true
+                    st.coalesced_x0 = rect.x
+                    st.coalesced_y0 = rect.y
+                    st.coalesced_x1 = rx1
+                    st.coalesced_y1 = ry1
+                } else {
+                    if rect.x < st.coalesced_x0 { st.coalesced_x0 = rect.x }
+                    if rect.y < st.coalesced_y0 { st.coalesced_y0 = rect.y }
+                    if rx1 > st.coalesced_x1 { st.coalesced_x1 = rx1 }
+                    if ry1 > st.coalesced_y1 { st.coalesced_y1 = ry1 }
+                }
+            }
+            st.coalesced_scroll_px += scroll_delta_px
+            st.coalesced_count += 1
+            let _ = self.pstate.set(self.pstate_key, st)
+        }
+    }
+
+    @io
+    pub fn acquire_frame(self) -> Result[AcquiredFrame, HybridError] {
+        let mut st = self.pstate.get(self.pstate_key) ?? { return Err(HybridError.Inactive) }
+        if st.lost { return Err(HybridError.DeviceLost) }
+        if st.in_flight >= st.caps.max_in_flight {
+            return Err(HybridError.Busy)
+        }
+        let fid = st.next_frame_id
+        st.next_frame_id += 1
+        st.in_flight += 1
+        let cur_gen = st.generation
+        let reason = st.pending_full_reason
+        let key = self.inflight.insert_reserved(InFlightEntry {
+            frame_id: fid,
+            generation: cur_gen,
+            telemetry: FrameTelemetry {
+                frame_id: fid,
+                generation: cur_gen,
+                full_repaint_reason: reason,
+                in_flight_count: st.in_flight,
+                coalesced_invalidations: st.coalesced_count,
+            },
+        }) catch {
+            st.in_flight -= 1
+            let _ = self.pstate.set(self.pstate_key, st)
+            return Err(HybridError.Busy)
+        }
+        let _ = self.pstate.set(self.pstate_key, st)
+        return Ok(AcquiredFrame {
+            frame_id: fid,
+            generation: cur_gen,
+            width_px: st.width_px,
+            height_px: st.height_px,
+            scale: st.scale,
+            required_full_repaint: reason,
+            slot_key: key,
+        })
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    fn map_ring_y(st: PresenterState, y: u32) -> u32 {
+        if !st.ring_active || y < st.ring_band_y0 || y >= st.ring_band_y1 {
+            return y
+        }
+        let band_h = st.ring_band_y1 - st.ring_band_y0
+        if band_h == 0 { return y }
+        let mut rel = (y - st.ring_band_y0) + (st.ring_origin_y % band_h)
+        if rel >= band_h { rel -= band_h }
+        return st.ring_band_y0 + rel
+    }
+
+    @io
+    fn unroll_ring_in_place(self, mut st: PresenterState) -> PresenterState {
+        if !st.ring_active || st.ring_origin_y == 0 ||
+            st.ring_band_y0 >= st.ring_band_y1 || st.ring_band_y1 > st.height_px {
+            st.ring_active = false
+            st.ring_origin_y = 0
+            st.ring_band_y0 = 0
+            st.ring_band_y1 = 0
+            return st
+        }
+        let band_h = st.ring_band_y1 - st.ring_band_y0
+        let orig = st.ring_origin_y % band_h
+        if orig != 0 {
+            let count = builtin.lossy_to[i64](band_h) * builtin.lossy_to[i64](st.width_px)
+            let tmp = Vec[u32].with_capacity(count)
+            let mut ry: u32 = 0
+            while ry < band_h {
+                let py = BoundedSurfacePresenter.map_ring_y(st, st.ring_band_y0 + ry)
+                let row_off = builtin.lossy_to[i64](py) * builtin.lossy_to[i64](st.width_px)
+                let mut x: u32 = 0
+                while x < st.width_px {
+                    tmp.push(self.pixels.index_get(row_off + builtin.lossy_to[i64](x)))
+                    x += 1
+                }
+                ry += 1
+            }
+            let dst_base = builtin.lossy_to[i64](st.ring_band_y0) * builtin.lossy_to[i64](st.width_px)
+            let mut idx: i64 = 0
+            while idx < count {
+                let _ = self.pixels.set(dst_base + idx, tmp.index_get(idx))
+                idx += 1
+            }
+            tmp.destroy()
+        }
+        st.ring_active = false
+        st.ring_origin_y = 0
+        st.ring_band_y0 = 0
+        st.ring_band_y1 = 0
+        return st
+    }
+
+    // Submit damaged rectangles (with optional O(1) ring-buffer scroll) directly in target pixel format.
+    // `rect_pixels_rgba8` packs all pixels of `rects` in row-major order. If `rect_solid_colors_rgba8`
+    // has length == `rects.len()` and `rect_pixels_rgba8` is empty, each rect is filled with its solid color
+    // (enabling O(damage) 4K partial updates without allocating full-frame staging buffers).
+    @io
+    pub fn submit_frame(
+        self,
+        acq: AcquiredFrame,
+        submit_mono_ns: u64,
+        scroll: ScrollBlitDesc,
+        rects: []DamageRectPx,
+        rect_pixels_rgba8: Option[Vec[u32]],
+        rect_solid_colors_rgba8: []u32,
+    ) -> Result[FrameReceipt, HybridError] {
+        let mut st = self.pstate.get(self.pstate_key) ?? { return Err(HybridError.Inactive) }
+        if st.lost { return Err(HybridError.DeviceLost) }
+        if acq.generation != st.generation {
+            return Err(HybridError.StaleGeneration)
+        }
+        let mut entry = self.inflight.get(acq.slot_key) ?? { return Err(HybridError.StaleGeneration) }
+        if entry.frame_id != acq.frame_id || entry.submitted {
+            return Err(HybridError.StaleGeneration)
+        }
+
+        let mut reason = st.pending_full_reason
+        if reason != FullRepaintReason.None {
+            st.ring_active = false
+            st.ring_origin_y = 0
+            st.ring_band_y0 = 0
+            st.ring_band_y1 = 0
+        } else if scroll.delta_rows_px != 0 {
+            let by0 = scroll.band_y0
+            let by1 = if scroll.band_y1 == 0 || scroll.band_y1 > st.height_px { st.height_px } else { scroll.band_y1 }
+            if st.caps.ring_scroll && by0 < by1 {
+                let band_h = by1 - by0
+                let abs_d = if scroll.delta_rows_px < 0 {
+                    builtin.lossy_to[u32](0 - scroll.delta_rows_px)
+                } else {
+                    builtin.lossy_to[u32](scroll.delta_rows_px)
+                }
+                if abs_d >= band_h {
+                    st.ring_active = false
+                    st.ring_origin_y = 0
+                    reason = FullRepaintReason.RingWrapOverflow
+                } else {
+                    if st.ring_active && (st.ring_band_y0 != by0 || st.ring_band_y1 != by1) {
+                        st = self.unroll_ring_in_place(st)
+                    }
+                    st.ring_active = true
+                    st.ring_band_y0 = by0
+                    st.ring_band_y1 = by1
+                    if scroll.delta_rows_px > 0 {
+                        st.ring_origin_y = (st.ring_origin_y + abs_d) % band_h
+                    } else {
+                        st.ring_origin_y = (st.ring_origin_y + band_h - (abs_d % band_h)) % band_h
+                    }
+                }
+            }
+        }
+
+        let use_solid = rect_pixels_rgba8.is_none() && rect_solid_colors_rgba8.len() == rects.len()
+        let mut src_cursor: i64 = 0
+        let mut damaged_px: u64 = 0
+        let mut ri: i64 = 0
+        while ri < rects.len() {
+            let r = rects[ri]
+            let r_area = builtin.lossy_to[i64](r.width) * builtin.lossy_to[i64](r.height)
+            let x0 = if r.x > st.width_px { st.width_px } else { r.x }
+            let y0 = if r.y > st.height_px { st.height_px } else { r.y }
+            let x1 = if r.x + r.width > st.width_px { st.width_px } else { r.x + r.width }
+            let y1 = if r.y + r.height > st.height_px { st.height_px } else { r.y + r.height }
+            if x1 > x0 && y1 > y0 {
+                let solid_packed = if use_solid {
+                    pack_surface_pixel(rect_solid_colors_rgba8[ri], st.caps.target_format)
+                } else {
+                    0
+                }
+                let mut y = y0
+                while y < y1 {
+                    let py = BoundedSurfacePresenter.map_ring_y(st, y)
+                    let dst_row = builtin.lossy_to[i64](py) * builtin.lossy_to[i64](st.width_px)
+                    let src_row = src_cursor + builtin.lossy_to[i64](y - r.y) * builtin.lossy_to[i64](r.width)
+                    let mut x = x0
+                    while x < x1 {
+                        let packed = if use_solid {
+                            solid_packed
+                        } else {
+                            let sidx = src_row + builtin.lossy_to[i64](x - r.x)
+                            let raw_rgba: u32 = match rect_pixels_rgba8 {
+                                Some(pxs) => if sidx < pxs.len() { pxs.index_get(sidx) } else { 0 },
+                                None => 0,
+                            }
+                            pack_surface_pixel(raw_rgba, st.caps.target_format)
+                        }
+                        let _ = self.pixels.set(dst_row + builtin.lossy_to[i64](x), packed)
+                        x += 1
+                    }
+                    y += 1
+                }
+                damaged_px += builtin.lossy_to[u64](x1 - x0) * builtin.lossy_to[u64](y1 - y0)
+            }
+            src_cursor += r_area
+            ri += 1
+        }
+
+        let copy_bytes: u64 = if st.caps.shared_texture && !st.caps.partial_present {
+            builtin.lossy_to[u64](st.width_px) * builtin.lossy_to[u64](st.height_px) * 4
+        } else {
+            damaged_px * 4
+        }
+
+        st.pending_full_reason = FullRepaintReason.None
+        st.has_coalesced_dirty = false
+        st.coalesced_scroll_px = 0
+
+        let telemetry = FrameTelemetry {
+            frame_id: acq.frame_id,
+            generation: st.generation,
+            copy_bytes: copy_bytes,
+            damage_area_px: damaged_px,
+            full_repaint_reason: reason,
+            readback_count: st.total_readback_count,
+            readback_bytes: st.total_readback_bytes,
+            full_color_swizzle_count: st.total_full_swizzles,
+            in_flight_count: st.in_flight,
+            coalesced_invalidations: st.coalesced_count,
+        }
+        entry.submitted = true
+        entry.submit_mono_ns = submit_mono_ns
+        entry.telemetry = telemetry
+        let _ = self.inflight.set(acq.slot_key, entry)
+        let _ = self.pstate.set(self.pstate_key, st)
+
+        return Ok(FrameReceipt {
+            frame_id: acq.frame_id,
+            generation: st.generation,
+            status: FramePresentStatus.Submitted,
+            submit_mono_ns: submit_mono_ns,
+            present_mono_ns: 0,
+            telemetry: telemetry,
+        })
+    }
+
+    // Retire an in-flight frame and emit honest presentation status.
+    // Unobservable backends (`PresentClockSource.None`) ALWAYS report `FramePresentStatus.Unknown`
+    // and `present_mono_ns = 0` — never faking scanout presentation time with `submit_mono_ns`.
+    @io
+    pub fn retire_frame(
+        self, acq: AcquiredFrame, observed_present_ns: u64, dropped: bool,
+    ) -> Result[FrameReceipt, HybridError] {
+        let mut st = self.pstate.get(self.pstate_key) ?? { return Err(HybridError.Inactive) }
+        let entry = self.inflight.remove(acq.slot_key) ?? { return Err(HybridError.StaleGeneration) }
+        if acq.generation == st.generation && st.in_flight > 0 {
+            st.in_flight -= 1
+        }
+        let stale = acq.generation != st.generation || st.lost
+        let status = if dropped || stale || !entry.submitted {
+            FramePresentStatus.Dropped
+        } else if st.caps.clock_source == PresentClockSource.None || observed_present_ns == 0 {
+            FramePresentStatus.Unknown
+        } else {
+            FramePresentStatus.Presented
+        }
+        let present_ns: u64 = if status == FramePresentStatus.Presented { observed_present_ns } else { 0 }
+        let telemetry = FrameTelemetry {
+            in_flight_count: st.in_flight,
+            readback_count: st.total_readback_count,
+            readback_bytes: st.total_readback_bytes,
+            full_color_swizzle_count: st.total_full_swizzles,
+            ..entry.telemetry
+        }
+        let _ = self.pstate.set(self.pstate_key, st)
+        return Ok(FrameReceipt {
+            frame_id: entry.frame_id,
+            generation: entry.generation,
+            status: status,
+            submit_mono_ns: entry.submit_mono_ns,
+            present_mono_ns: present_ns,
+            telemetry: telemetry,
+        })
+    }
+
+    @io
+    pub fn notify_resize_or_scale(self, width_px: u32, height_px: u32, scale: f32) -> Result[u64, HybridError] {
+        if width_px == 0 || height_px == 0 || scale <= 0.0 {
+            return Err(HybridError.InvalidSize)
+        }
+        let mut st = self.pstate.get(self.pstate_key) ?? { return Err(HybridError.Inactive) }
+        st.width_px = width_px
+        st.height_px = height_px
+        st.scale = scale
+        st.generation += 1
+        st.in_flight = 0
+        st.ring_active = false
+        st.ring_origin_y = 0
+        st.ring_band_y0 = 0
+        st.ring_band_y1 = 0
+        st.pending_full_reason = FullRepaintReason.ResizeOrScale
+        let total = builtin.lossy_to[i64](width_px) * builtin.lossy_to[i64](height_px)
+        self.pixels.clear()
+        let mut i: i64 = 0
+        while i < total {
+            self.pixels.push(0)
+            i += 1
+        }
+        let new_gen = st.generation
+        let _ = self.pstate.set(self.pstate_key, st)
+        return Ok(new_gen)
+    }
+
+    @io
+    pub fn notify_occlusion_exposed(self) -> void {
+        if let Some(mut st) = self.pstate.get(self.pstate_key) {
+            if st.pending_full_reason == FullRepaintReason.None {
+                st.pending_full_reason = FullRepaintReason.OcclusionExposed
+                let _ = self.pstate.set(self.pstate_key, st)
+            }
+        }
+    }
+
+    @io
+    pub fn notify_device_lost(self) -> void {
+        if let Some(mut st) = self.pstate.get(self.pstate_key) {
+            st.lost = true
+            st.in_flight = 0
+            st.ring_active = false
+            st.ring_origin_y = 0
+            let _ = self.pstate.set(self.pstate_key, st)
+        }
+    }
+
+    @io
+    pub fn recover_device(self) -> Result[u64, HybridError] {
+        let mut st = self.pstate.get(self.pstate_key) ?? { return Err(HybridError.Inactive) }
+        st.lost = false
+        st.generation += 1
+        st.in_flight = 0
+        st.ring_active = false
+        st.ring_origin_y = 0
+        st.pending_full_reason = FullRepaintReason.DeviceRecreated
+        let mut i: i64 = 0
+        while i < self.pixels.len() {
+            let _ = self.pixels.set(i, 0)
+            i += 1
+        }
+        let new_gen = st.generation
+        let _ = self.pstate.set(self.pstate_key, st)
+        return Ok(new_gen)
+    }
+
+    // Explicit linear readback for screenshot/verification ONLY.
+    // Unrolls ring seam and converts target format to RGBA8, incrementing readback telemetry.
+    @io
+    pub fn explicit_readback_rgba8(self) -> Result[Vec[u32], HybridError] {
+        let mut st = self.pstate.get(self.pstate_key) ?? { return Err(HybridError.Inactive) }
+        if st.lost { return Err(HybridError.DeviceLost) }
+        let total = builtin.lossy_to[i64](st.width_px) * builtin.lossy_to[i64](st.height_px)
+        let out = Vec[u32].with_capacity(total)
+        let mut y: u32 = 0
+        while y < st.height_px {
+            let py = BoundedSurfacePresenter.map_ring_y(st, y)
+            let row_off = builtin.lossy_to[i64](py) * builtin.lossy_to[i64](st.width_px)
+            let mut x: u32 = 0
+            while x < st.width_px {
+                let raw = self.pixels.index_get(row_off + builtin.lossy_to[i64](x))
+                out.push(unpack_surface_pixel_to_rgba8(raw, st.caps.target_format))
+                x += 1
+            }
+            y += 1
+        }
+        st.total_readback_count += 1
+        st.total_readback_bytes += builtin.lossy_to[u64](total) * 4
+        if st.caps.target_format == SurfacePixelFormat.Bgra8Unorm {
+            st.total_full_swizzles += 1
+        }
+        let _ = self.pstate.set(self.pstate_key, st)
+        return Ok(out)
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let pixels = self.pixels
+        let inflight = self.inflight
+        let pstate = self.pstate
+        pixels.destroy()
+        inflight.destroy()
+        pstate.destroy()
+    }
+}
 
 pub struct HostCapabilities {
     pub accelerated: bool = false,
