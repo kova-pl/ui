@@ -19,6 +19,7 @@ VP_SESSION_SAMPLE = ROOT / 'tests/pure_kova/test_viewport_session_lifecycle.kova
 TEXT_MAPPING_SAMPLE = ROOT / 'tests/pure_kova/test_fulltext_ax_and_text_mapping.kova'
 SNAPSHOT_SIGNAL_SAMPLE = ROOT / 'tests/pure_kova/test_snapshot_signal.kova'
 DRAWN_COMPONENT_SAMPLE = ROOT / 'tests/pure_kova/test_drawn_component_lifecycle.kova'
+RETAINED_RECORDING_SAMPLE = ROOT / 'tests/pure_kova/test_retained_recording_and_paintslot_gen.kova'
 IMPORT = re.compile(r'\bimport\s+([\w.]+?)(?:\.\{([^}]*)\}|(?=\s|$))', re.S)
 FORBIDDEN_SDK_DOMAIN = re.compile(r'\b(?:VtParser|SshSession|PtyHandle|TerminalPane)\b')
 REQUIRED_FAMILIES = {'App/Window', 'KeyEvent/TextInput', 'Surface', 'Font', 'Transfer', 'VirtualAX'}
@@ -67,6 +68,7 @@ def audit():
     public_only(TEXT_MAPPING_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(SNAPSHOT_SIGNAL_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(DRAWN_COMPONENT_SAMPLE.read_text(encoding='utf8'), packages)
+    public_only(RETAINED_RECORDING_SAMPLE.read_text(encoding='utf8'), packages)
     for bad in ['import x.infra.render.{RectF}', 'import x.ui.{Secret as Alias}',
                 'import x.pal.sys', 'extern "c" fn kova_gpu_hidden()',
                 'extern "C" fn kova_ui_host_create()',
@@ -129,6 +131,7 @@ def run(directory, paths, compiler):
     _run_one_consumer(compiler, directory, TEXT_MAPPING_SAMPLE, 'text_mapping_consumer.kova', 'fulltext_ax_and_text_mapping PASS')
     _run_one_consumer(compiler, directory, SNAPSHOT_SIGNAL_SAMPLE, 'snapshot_signal_consumer.kova', 'snapshot_signal PASS (KOV-1682)')
     _run_one_consumer(compiler, directory, DRAWN_COMPONENT_SAMPLE, 'drawn_component_consumer.kova', 'drawn_component_lifecycle PASS (KOV-1683)')
+    _run_one_consumer(compiler, directory, RETAINED_RECORDING_SAMPLE, 'retained_recording_consumer.kova', 'retained_recording_and_paintslot_gen PASS (KOV-1684)')
 
 
 def run_cmake_consumer(cmake_build_dir, kova_sdk_dir):
