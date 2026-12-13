@@ -1,17 +1,24 @@
-//! Clipboard and drag/drop data. Each item can offer several MIME representations.
+//! Clipboard and drag/drop data (`KOV-1575`).
+//! Provides bounded, single-snapshot async clipboard reads with owner/generation fencing,
+//! explicit byte limits, cancellation, and strict separation between native host backends
+//! and explicit memory test mode (never masking OS failures as in-memory success).
 
 package x.ui
 
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.collections.{SlotKey, SlotMap, Vec}
 import x.ui.effects.{io}
 
 pub const MIME_HTML: String = "text/html"
 pub const MIME_TEXT: String = "text/plain"
 pub const MIME_TSV: String = "text/tab-separated-values"
+pub const MIME_URI_LIST: String = "text/uri-list"
 pub const MIME_PNG: String = "image/png"
 pub const MIME_WEBP: String = "image/webp"
 pub const MIME_JPEG: String = "image/jpeg"
+
+pub const DEFAULT_CLIPBOARD_LIMIT_BYTES: i64 = 65536
+pub const MAX_CLIPBOARD_LIMIT_BYTES: i64 = 67108864
 
 pub struct TransferFormat {
     pub mime: String,
@@ -36,7 +43,315 @@ pub struct DropEvent {
     pub items: TransferData,
 }
 
-pub enum TransferError { InvalidData, OutOfMemory, Host }
+pub enum TransferError {
+    InvalidData,
+    OutOfMemory,
+    Host,
+    Empty,
+    ExceedsLimit,
+    Unavailable,
+    PermissionDenied,
+    Cancelled,
+    StaleOwner,
+}
+
+pub enum ClipboardBackendMode {
+    NativeHost,
+    ExplicitMemoryTest,
+}
+
+pub struct ClipboardReadSpec {
+    pub mime: String = "text/plain",
+    pub max_bytes: i64 = 65536,
+    pub owner_token: u64 = 0,
+    pub generation: u64 = 0,
+}
+
+// Immutable single-read snapshot captured at completion time.
+pub struct ClipboardSnapshot {
+    pub snapshot_id: u64,
+    pub mime: String,
+    pub text: String,
+    pub byte_len: i64,
+    pub owner_token: u64,
+    pub generation: u64,
+}
+
+pub enum AsyncClipboardState {
+    Pending,
+    Ready,
+    Cancelled,
+    Failed,
+}
+
+struct AsyncClipboardEntry {
+    request_id: u64,
+    spec: ClipboardReadSpec,
+    state: AsyncClipboardState = AsyncClipboardState.Pending,
+    snapshot: Option[ClipboardSnapshot] = None,
+    error: Option[TransferError] = None,
+}
+
+pub struct AsyncClipboardRequest {
+    key: SlotKey,
+    pub request_id: u64,
+    pub owner_token: u64,
+    pub generation: u64,
+}
+
+struct AsyncClipboardMeta {
+    mode: ClipboardBackendMode,
+    native_available: bool = false,
+    permission_granted: bool = true,
+    next_id: u64 = 1,
+    memory_mime: String = "",
+    memory_payload: String = "",
+    memory_has_data: bool = false,
+}
+
+// Non-blocking async clipboard coordinator bound to UI owner & generation.
+// Never spawns synchronous external clipboard subprocesses on the UI thread,
+// and never falls back to memory when mode == ClipboardBackendMode.NativeHost.
+pub struct AsyncClipboardService {
+    entries: SlotMap[AsyncClipboardEntry],
+    mstate: SlotMap[AsyncClipboardMeta],
+    mstate_key: SlotKey,
+}
+
+impl AsyncClipboardService {
+    @io
+    pub fn create(mode: ClipboardBackendMode, native_available: bool) -> AsyncClipboardService {
+        let mstate = SlotMap[AsyncClipboardMeta].with_capacity(1)
+        let mstate_key = mstate.insert(AsyncClipboardMeta {
+            mode: mode,
+            native_available: native_available,
+            permission_granted: true,
+        })
+        return AsyncClipboardService {
+            entries: SlotMap[AsyncClipboardEntry].with_capacity(64),
+            mstate: mstate,
+            mstate_key: mstate_key,
+        }
+    }
+
+    pub fn mode(self) -> ClipboardBackendMode {
+        let m = self.mstate.get(self.mstate_key) ?? { return ClipboardBackendMode.NativeHost }
+        return m.mode
+    }
+
+    @io
+    pub fn set_native_status(self, available: bool, permission_granted: bool) -> void {
+        if let Some(mut m) = self.mstate.get(self.mstate_key) {
+            m.native_available = available
+            m.permission_granted = permission_granted
+            let _ = self.mstate.set(self.mstate_key, m)
+        }
+    }
+
+    // Write to the explicit memory backend ONLY when ExplicitMemoryTest mode is active.
+    // Fails with TransferError.Unavailable in NativeHost mode so system failures are never masked.
+    @io
+    pub fn seed_memory_test_data(self, mime: String, payload: String) -> Result[void, TransferError] {
+        let mut m = self.mstate.get(self.mstate_key) ?? { return Err(TransferError.Unavailable) }
+        if m.mode != ClipboardBackendMode.ExplicitMemoryTest {
+            return Err(TransferError.Unavailable)
+        }
+        if mime.len() <= 0 || payload.len() > MAX_CLIPBOARD_LIMIT_BYTES {
+            return Err(TransferError.InvalidData)
+        }
+        m.memory_mime = mime
+        m.memory_payload = payload
+        m.memory_has_data = payload.len() > 0
+        let _ = self.mstate.set(self.mstate_key, m)
+        return Ok(void)
+    }
+
+    @io
+    pub fn clear_memory_test_data(self) -> Result[void, TransferError] {
+        let mut m = self.mstate.get(self.mstate_key) ?? { return Err(TransferError.Unavailable) }
+        if m.mode != ClipboardBackendMode.ExplicitMemoryTest {
+            return Err(TransferError.Unavailable)
+        }
+        m.memory_mime = ""
+        m.memory_payload = ""
+        m.memory_has_data = false
+        let _ = self.mstate.set(self.mstate_key, m)
+        return Ok(void)
+    }
+
+    @io
+    pub fn begin_read(self, spec: ClipboardReadSpec) -> Result[AsyncClipboardRequest, TransferError] {
+        if spec.owner_token == 0 || spec.generation == 0 ||
+            spec.mime.len() <= 0 || spec.max_bytes <= 0 || spec.max_bytes > MAX_CLIPBOARD_LIMIT_BYTES {
+            return Err(TransferError.InvalidData)
+        }
+        let mut m = self.mstate.get(self.mstate_key) ?? { return Err(TransferError.Unavailable) }
+        if m.mode == ClipboardBackendMode.NativeHost {
+            if !m.native_available { return Err(TransferError.Unavailable) }
+            if !m.permission_granted { return Err(TransferError.PermissionDenied) }
+        }
+        let req_id = m.next_id
+        m.next_id += 1
+        let _ = self.mstate.set(self.mstate_key, m)
+        let key = self.entries.insert_reserved(AsyncClipboardEntry {
+            request_id: req_id,
+            spec: spec,
+            state: AsyncClipboardState.Pending,
+        }) catch {
+            return Err(TransferError.OutOfMemory)
+        }
+        return Ok(AsyncClipboardRequest {
+            key: key,
+            request_id: req_id,
+            owner_token: spec.owner_token,
+            generation: spec.generation,
+        })
+    }
+
+    // Complete a pending read from explicit test memory in one immutable snapshot.
+    @io
+    pub fn pump_memory_test(self, req: AsyncClipboardRequest) -> Result[void, TransferError] {
+        let m = self.mstate.get(self.mstate_key) ?? { return Err(TransferError.Unavailable) }
+        if m.mode != ClipboardBackendMode.ExplicitMemoryTest {
+            return Err(TransferError.Unavailable)
+        }
+        if !m.memory_has_data || m.memory_payload.len() == 0 {
+            return self.fail_async(req, TransferError.Empty)
+        }
+        if m.memory_mime != req.spec_mime(self) {
+            return self.fail_async(req, TransferError.Empty)
+        }
+        return self.complete_async(req, m.memory_mime, m.memory_payload)
+    }
+
+    // Deliver async host completion bound to the request's original owner & generation.
+    @io
+    pub fn complete_async(
+        self, req: AsyncClipboardRequest, mime: String, payload: String,
+    ) -> Result[void, TransferError] {
+        let mut entry = self.entries.get(req.key) ?? { return Err(TransferError.StaleOwner) }
+        if entry.request_id != req.request_id { return Err(TransferError.StaleOwner) }
+        if entry.state == AsyncClipboardState.Cancelled {
+            return Err(TransferError.Cancelled)
+        }
+        if entry.state != AsyncClipboardState.Pending {
+            return Ok(void)
+        }
+        let len = payload.len()
+        if len == 0 {
+            entry.state = AsyncClipboardState.Failed
+            entry.error = Some(TransferError.Empty)
+            let _ = self.entries.set(req.key, entry)
+            return Err(TransferError.Empty)
+        }
+        if mime != entry.spec.mime {
+            entry.state = AsyncClipboardState.Failed
+            entry.error = Some(TransferError.InvalidData)
+            let _ = self.entries.set(req.key, entry)
+            return Err(TransferError.InvalidData)
+        }
+        if len > entry.spec.max_bytes {
+            entry.state = AsyncClipboardState.Failed
+            entry.error = Some(TransferError.ExceedsLimit)
+            let _ = self.entries.set(req.key, entry)
+            return Err(TransferError.ExceedsLimit)
+        }
+        // Materialize an owned immutable copy so future mutations never alter this snapshot.
+        let owned_copy = Bytes.owned_from_str(payload) catch {
+            return Err(TransferError.OutOfMemory)
+        }
+        let snap_text = owned_copy.to_str() catch {
+            owned_copy.destroy()
+            return Err(TransferError.InvalidData)
+        }
+        owned_copy.destroy()
+        entry.state = AsyncClipboardState.Ready
+        entry.snapshot = Some(ClipboardSnapshot {
+            snapshot_id: entry.request_id,
+            mime: mime,
+            text: snap_text,
+            byte_len: len,
+            owner_token: entry.spec.owner_token,
+            generation: entry.spec.generation,
+        })
+        let _ = self.entries.set(req.key, entry)
+        return Ok(void)
+    }
+
+    @io
+    pub fn fail_async(self, req: AsyncClipboardRequest, err: TransferError) -> Result[void, TransferError] {
+        let mut entry = self.entries.get(req.key) ?? { return Err(TransferError.StaleOwner) }
+        if entry.request_id != req.request_id { return Err(TransferError.StaleOwner) }
+        if entry.state == AsyncClipboardState.Cancelled { return Err(TransferError.Cancelled) }
+        if entry.state == AsyncClipboardState.Pending {
+            entry.state = AsyncClipboardState.Failed
+            entry.error = Some(err)
+            let _ = self.entries.set(req.key, entry)
+        }
+        return Err(err)
+    }
+
+    @io
+    pub fn cancel(self, req: AsyncClipboardRequest) -> bool {
+        let mut entry = self.entries.get(req.key) ?? { return false }
+        if entry.request_id != req.request_id { return false }
+        if entry.state == AsyncClipboardState.Cancelled { return false }
+        entry.state = AsyncClipboardState.Cancelled
+        entry.snapshot = None
+        entry.error = Some(TransferError.Cancelled)
+        let _ = self.entries.set(req.key, entry)
+        return true
+    }
+
+    // Poll immutable snapshot on the owning UI loop, validating live owner_token & generation.
+    // Repeated polls on a completed request return the exact same immutable ClipboardSnapshot.
+    pub fn poll_snapshot(
+        self, req: AsyncClipboardRequest, active_owner_token: u64, active_generation: u64,
+    ) -> Result[Option[ClipboardSnapshot], TransferError] {
+        let entry = self.entries.get(req.key) ?? { return Err(TransferError.StaleOwner) }
+        if entry.request_id != req.request_id { return Err(TransferError.StaleOwner) }
+        if active_owner_token == 0 || active_generation == 0 ||
+            entry.spec.owner_token != active_owner_token ||
+            entry.spec.generation != active_generation {
+            return Err(TransferError.StaleOwner)
+        }
+        return match entry.state {
+            AsyncClipboardState.Pending => Ok(None),
+            AsyncClipboardState.Cancelled => Err(TransferError.Cancelled),
+            AsyncClipboardState.Failed => Err(entry.error ?? TransferError.Host),
+            AsyncClipboardState.Ready => match entry.snapshot {
+                Some(snap) => Ok(Some(snap)),
+                None => Err(TransferError.Empty),
+            },
+        }
+    }
+
+    @io
+    pub fn release_request(self, req: AsyncClipboardRequest) -> bool {
+        if let Some(entry) = self.entries.get(req.key) {
+            if entry.request_id == req.request_id {
+                let _ = self.entries.remove(req.key)
+                return true
+            }
+        }
+        return false
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let entries = self.entries
+        let mstate = self.mstate
+        entries.destroy()
+        mstate.destroy()
+    }
+}
+
+impl AsyncClipboardRequest {
+    fn spec_mime(self, svc: AsyncClipboardService) -> String {
+        let entry = svc.entries.get(self.key) ?? { return "" }
+        return entry.spec.mime
+    }
+}
 
 const MAX_TRANSFER_BYTES: i64 = 67108864
 
@@ -141,15 +456,25 @@ impl Transfer {
         defer buffer.destroy()
         encode_into(data, buffer)?
         let ticket = unsafe { kova_transfer_write(self.endpoint, buffer.as_mut_ptr(), builtin.lossy_to[usize](buffer.len())) }
-        if ticket == 0 { return Err(TransferError.Host) }
+        if ticket == 0 { return Err(TransferError.Unavailable) }
         return Ok(ClipboardWrite { ticket: ticket })
     }
 
     @io
     pub fn read_clipboard(self) -> Result[ClipboardRead, TransferError] {
         let ticket = unsafe { kova_transfer_read(self.endpoint) }
-        if ticket == 0 { return Err(TransferError.Host) }
-        return Ok(ClipboardRead { ticket: ticket })
+        if ticket == 0 { return Err(TransferError.Unavailable) }
+        return Ok(ClipboardRead { ticket: ticket, max_bytes: MAX_TRANSFER_BYTES })
+    }
+
+    @io
+    pub fn read_clipboard_bounded(self, max_bytes: i64) -> Result[ClipboardRead, TransferError] {
+        if max_bytes <= 0 || max_bytes > MAX_TRANSFER_BYTES {
+            return Err(TransferError.InvalidData)
+        }
+        let ticket = unsafe { kova_transfer_read(self.endpoint) }
+        if ticket == 0 { return Err(TransferError.Unavailable) }
+        return Ok(ClipboardRead { ticket: ticket, max_bytes: max_bytes })
     }
 }
 
@@ -158,11 +483,14 @@ pub struct ClipboardWrite {
 }
 
 impl ClipboardWrite {
-    // True when complete, false while the browser is awaiting a clipboard write.
+    // True when complete, false while the host is awaiting an async clipboard write.
     @io
     pub fn poll(self) -> Result[bool, TransferError] {
         let status = unsafe { kova_transfer_poll(self.ticket) }
         if status == -1 { return Ok(false) }
+        if status == -4 { return Err(TransferError.Unavailable) }
+        if status == -5 { return Err(TransferError.PermissionDenied) }
+        if status == -6 { return Err(TransferError.Cancelled) }
         if status != 0 { return Err(TransferError.Host) }
         return Ok(true)
     }
@@ -173,6 +501,7 @@ impl ClipboardWrite {
 
 pub struct ClipboardRead {
     ticket: usize,
+    max_bytes: i64 = 67108864,
 }
 
 impl ClipboardRead {
@@ -181,7 +510,13 @@ impl ClipboardRead {
     pub fn poll(self) -> Result[Option[TransferData], TransferError] {
         let length = unsafe { kova_transfer_poll(self.ticket) }
         if length == -1 { return Ok(None) }
+        if length == -2 || length == 0 { return Err(TransferError.Empty) }
+        if length == -3 { return Err(TransferError.ExceedsLimit) }
+        if length == -4 { return Err(TransferError.Unavailable) }
+        if length == -5 { return Err(TransferError.PermissionDenied) }
+        if length == -6 { return Err(TransferError.Cancelled) }
         if length < 0 || length > MAX_TRANSFER_BYTES { return Err(TransferError.Host) }
+        if length > self.max_bytes { return Err(TransferError.ExceedsLimit) }
         let buffer = Bytes.with_capacity(length) catch { return Err(TransferError.OutOfMemory) }
         defer buffer.destroy()
         if unsafe { kova_transfer_copy(self.ticket, buffer.as_mut_ptr(), builtin.lossy_to[usize](length)) } == 0 {
