@@ -1,15 +1,35 @@
-//! Normalized `[0.0, 1.0]` Vector Screen Annotation Overlay (`SceneAnnotationOverlay`) — Wave 2 / M4-2 (KOV-1497).
+//! Portable Normalized `[0.0, 1.0]` Vector Screen Annotation Overlay (`SceneAnnotationOverlay`) — Wave A (`KOV-1658`).
+//! Pure-Kova (`0` `native pal`, `0` `legacy canvas`, `0` `legacy text-layout`, `0` `x.ui.clock` imports)
+//! backed by unified Skia-lite `x.ui.paint.Painter`, `KOV-1611` `TextShaper` / `ShapedRun`,
+//! closed-form analytical spring ripples, and `x.ui.hybrid.PaintComponent` for `desktop-sdk/`.
 
 package x.ui.surfaces.annotation_overlay
 
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
-import x.pal.sys.{kova_pal_calloc, kova_pal_free}
-import x.ui.canvas.{Canvas, CanvasColor, CanvasContext2D, CanvasFont, CanvasValue, FillRule}
+import x.ui.{
+    AccessibilityBounds,
+    CanvasProps,
+    FontInstance,
+    FontSpec,
+    ListItems,
+    Role,
+    VirtualAccessNode,
+}
 import x.ui.effects.{io}
-import x.ui.motion.spring.{ReducedMotion, SpringSpec}
-import x.ui.surfaces.types.{SceneAnnotationPin, VirtualAxBadge}
-import x.ui.text_layout.{Rect}
+import x.ui.hybrid.{Extent, PaintComponent}
+import x.ui.paint.{
+    Paint,
+    PaintError,
+    PaintPoint,
+    PaintRecording,
+    Painter,
+    PathBuilder,
+    PathFillRule,
+    RRect,
+}
+import x.ui.surfaces.types.{SceneAnnotationPin, SurfaceRect, VirtualAxBadge}
+import x.ui.text_shaper.{TextShaper, destroy_shaped_runs}
 
 pub struct OverlayViewportTransform {
     pub origin_x_px: f32 = 0.0,
@@ -17,10 +37,13 @@ pub struct OverlayViewportTransform {
     pub width_px: f32 = 800.0,
     pub height_px: f32 = 600.0,
     pub dpi_scale: f32 = 1.0,
-    pub crop_norm: Rect = Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
+    pub crop_norm: SurfaceRect = SurfaceRect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
 }
 
 impl OverlayViewportTransform {
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn norm_to_screen_point(self, nx: f32, ny: f32) -> (f32, f32) {
         let one_f32: f32 = 1.0
         let cw: f32 = if self.crop_norm.w <= 0.00001 { one_f32 } else { self.crop_norm.w }
@@ -35,17 +58,23 @@ impl OverlayViewportTransform {
         return (phys_x / dpi, phys_y / dpi)
     }
 
-    pub fn norm_to_screen_rect(self, nr: Rect) -> Rect {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn norm_to_screen_rect(self, nr: SurfaceRect) -> SurfaceRect {
         let zero_f32: f32 = 0.0
         let (x0, y0) = self.norm_to_screen_point(nr.x, nr.y)
         let (x1, y1) = self.norm_to_screen_point(nr.x + nr.w, nr.y + nr.h)
         let w: f32 = if x1 > x0 { x1 - x0 } else { zero_f32 }
         let h: f32 = if y1 > y0 { y1 - y0 } else { zero_f32 }
-        return Rect { x: x0, y: y0, w: w, h: h }
+        return SurfaceRect { x: x0, y: y0, w: w, h: h }
     }
 
-    pub fn clip_bounds(self) -> Rect {
-        return Rect {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn clip_bounds(self) -> SurfaceRect {
+        return SurfaceRect {
             x: self.origin_x_px,
             y: self.origin_y_px,
             w: self.width_px,
@@ -57,7 +86,7 @@ impl OverlayViewportTransform {
 pub struct AnnotationBoxItem {
     pub item_id: u32,
     pub badge_number: u32,
-    pub norm_rect: Rect,
+    pub norm_rect: SurfaceRect,
     pub label: String,
     pub stroke_rgba: u32 = 0x22c55eff,
     pub badge_bg_rgba: u32 = 0x15803dff,
@@ -80,7 +109,7 @@ pub struct AnnotationArrowCurve {
 
 pub struct SpotlightCutout {
     pub enabled: bool = false,
-    pub norm_focus_rect: Rect = Rect { x: 0.25, y: 0.25, w: 0.5, h: 0.5 },
+    pub norm_focus_rect: SurfaceRect = SurfaceRect { x: 0.25, y: 0.25, w: 0.5, h: 0.5 },
     pub dim_rgba: u32 = 0x020617b8,
     pub radius_px: f32 = 8.0,
 }
@@ -97,32 +126,21 @@ pub struct ClickRippleItem {
     pub color_rgba: u32 = 0xf43f5eff,
 }
 
-struct AnnotationOverlayRaw {
-    boxes: Vec[AnnotationBoxItem],
-    arrows: Vec[AnnotationArrowCurve],
-    ripples: Vec[ClickRippleItem],
-    spotlight: SpotlightCutout,
-    ax_badges: Vec[VirtualAxBadge],
+pub struct AnnotationPaintProps {
+    pub overlay: SceneAnnotationOverlay,
+    pub transform: OverlayViewportTransform = OverlayViewportTransform {},
+    pub shaper: Option[TextShaper] = None,
 }
 
-fn ao_load(handle: usize) -> AnnotationOverlayRaw {
-    assert_msg(handle != 0, "null SceneAnnotationOverlay handle")
-    return unsafe { ptr_load[AnnotationOverlayRaw](builtin.lossy_to[i64](handle), 0) }
-}
+const AO_PI_F64: f64 = 3.14159265358979323846
+const AO_TWO_PI_F64: f64 = 6.28318530717958647692
+const AO_HALF_PI_F64: f64 = 1.57079632679489661923
+const AO_LN2_F64: f64 = 0.69314718055994530942
 
-fn ao_store(handle: usize, raw: AnnotationOverlayRaw) -> void {
-    unsafe { ptr_store[AnnotationOverlayRaw](builtin.lossy_to[i64](handle), 0, raw) }
-}
-
-fn ao_rgba(rgba: u32) -> CanvasColor {
-    let r = builtin.lossy_to[f32]((rgba >> 24) & 0xff) / 255.0
-    let g = builtin.lossy_to[f32]((rgba >> 16) & 0xff) / 255.0
-    let b = builtin.lossy_to[f32]((rgba >> 8) & 0xff) / 255.0
-    let a = builtin.lossy_to[f32](rgba & 0xff) / 255.0
-    return CanvasColor.rgba(r, g, b, a)
-}
-
-fn ao_rect_intersect(a: Rect, b: Rect) -> Option[Rect] {
+@pure
+@no_alloc
+@no_suspend
+fn ao_rect_intersect(a: SurfaceRect, b: SurfaceRect) -> Option[SurfaceRect] {
     let x0 = if a.x > b.x { a.x } else { b.x }
     let y0 = if a.y > b.y { a.y } else { b.y }
     let ax1 = a.x + a.w
@@ -132,9 +150,12 @@ fn ao_rect_intersect(a: Rect, b: Rect) -> Option[Rect] {
     let x1 = if ax1 < bx1 { ax1 } else { bx1 }
     let y1 = if ay1 < by1 { ay1 } else { by1 }
     if x1 <= x0 || y1 <= y0 { return None }
-    return Some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+    return Some(SurfaceRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
 }
 
+@pure
+@no_alloc
+@no_suspend
 fn ao_sqrt_f32(v: f32) -> f32 {
     let zero_f32: f32 = 0.0
     let one_f32: f32 = 1.0
@@ -148,49 +169,188 @@ fn ao_sqrt_f32(v: f32) -> f32 {
     return g
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn ao_abs_f64(v: f64) -> f64 {
+    return if v < 0.0 { 0.0 - v } else { v }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ao_sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 || x != x { return 0.0 }
+    let mut g: f64 = if x >= 1.0 { x * 0.5 } else { 1.0 }
+    let mut it: i32 = 0
+    while it < 10 {
+        g = 0.5 * (g + x / g)
+        it = it + 1
+    }
+    return g
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ao_exp_f64(x: f64) -> f64 {
+    if x != x { return 0.0 }
+    if x > 80.0 { return 5.54e34 }
+    if x < -80.0 { return 0.0 }
+    let kf = if x >= 0.0 {
+        builtin.lossy_to[i64](x / AO_LN2_F64 + 0.5)
+    } else {
+        0 - builtin.lossy_to[i64]((0.0 - x) / AO_LN2_F64 + 0.5)
+    }
+    let r = x - builtin.lossy_to[f64](kf) * AO_LN2_F64
+    let mut term = 1.0
+    let mut sum = 1.0
+    let mut n: i32 = 1
+    while n <= 16 {
+        term = term * r / builtin.lossy_to[f64](n)
+        sum = sum + term
+        n = n + 1
+    }
+    let mut pow2 = 1.0
+    if kf >= 0 {
+        let mut left = kf
+        while left > 0 { pow2 = pow2 * 2.0; left = left - 1 }
+    } else {
+        let mut left = 0 - kf
+        while left > 0 { pow2 = pow2 * 0.5; left = left - 1 }
+    }
+    return sum * pow2
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ao_sin_f64(x: f64) -> f64 {
+    let turns = if x >= 0.0 {
+        builtin.lossy_to[f64](builtin.lossy_to[i64](x / AO_TWO_PI_F64 + 0.5))
+    } else {
+        0.0 - builtin.lossy_to[f64](builtin.lossy_to[i64]((0.0 - x) / AO_TWO_PI_F64 + 0.5))
+    }
+    let mut a = x - turns * AO_TWO_PI_F64
+    let mut sign = 1.0
+    if a > AO_HALF_PI_F64 { a = AO_PI_F64 - a }
+    else if a < (0.0 - AO_HALF_PI_F64) { a = (0.0 - AO_PI_F64) - a }
+    if a < 0.0 { a = 0.0 - a; sign = -1.0 }
+    let a2 = a * a
+    let mut term = a
+    let mut sum = a
+    let mut k: i32 = 1
+    while k <= 8 {
+        let denom = builtin.lossy_to[f64]((2 * k) * (2 * k + 1))
+        term = (0.0 - term) * a2 / denom
+        sum = sum + term
+        k = k + 1
+    }
+    return sign * sum
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ao_cos_f64(x: f64) -> f64 {
+    return ao_sin_f64(x + AO_HALF_PI_F64)
+}
+
+// Analytical closed-form underdamped spring step (`SpringSpec::snappy`: m=1.0, k=320.0, c=30.0 -> target=1.0).
+@pure
+@no_alloc
+@no_suspend
+fn ao_step_snappy_spring(val: f64, vel: f64, dt: f64) -> (f64, f64, bool) {
+    let target: f64 = 1.0
+    let rest_disp: f64 = 0.0005
+    let rest_vel: f64 = 0.005
+    if dt != dt || dt <= 0.0 {
+        let resting = ao_abs_f64(val - target) <= rest_disp && ao_abs_f64(vel) <= rest_vel
+        return if resting { (target, 0.0, true) } else { (val, vel, false) }
+    }
+    if ao_abs_f64(val - target) <= rest_disp && ao_abs_f64(vel) <= rest_vel {
+        return (target, 0.0, true)
+    }
+    let u0 = val - target
+    let v0 = vel
+    let omega0 = ao_sqrt_f64(320.0)
+    let zeta = 30.0 / (2.0 * omega0) // ~0.8385 < 1.0 (underdamped)
+    let omega_d = omega0 * ao_sqrt_f64(1.0 - zeta * zeta)
+    let decay = ao_exp_f64((0.0 - zeta) * omega0 * dt)
+    let sin_t = ao_sin_f64(omega_d * dt)
+    let cos_t = ao_cos_f64(omega_d * dt)
+    let b = (v0 + zeta * omega0 * u0) / omega_d
+    let u = decay * (u0 * cos_t + b * sin_t)
+    let v = decay * (v0 * cos_t - (u0 * omega_d + zeta * omega0 * b) * sin_t)
+    if ao_abs_f64(u) <= rest_disp && ao_abs_f64(v) <= rest_vel {
+        return (target, 0.0, true)
+    }
+    return (target + u, v, false)
+}
+
+// spot_fs: [0] focus_x, [1] focus_y, [2] focus_w, [3] focus_h, [4] radius_px
+// spot_us: [0] enabled (0/1), [1] dim_rgba, [2] alive (0/1)
 pub struct SceneAnnotationOverlay {
-    handle: usize,
+    boxes: Vec[AnnotationBoxItem],
+    arrows: Vec[AnnotationArrowCurve],
+    ripples: Vec[ClickRippleItem],
+    ax_badges: Vec[VirtualAxBadge],
+    spot_fs: Vec[f32],
+    spot_us: Vec[u64],
 }
 
 impl SceneAnnotationOverlay {
     @io
     pub fn create() -> SceneAnnotationOverlay {
-        let ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[AnnotationOverlayRaw]())) }
-        assert_msg(ptr != 0, "SceneAnnotationOverlay allocation failed")
-        ao_store(ptr, AnnotationOverlayRaw {
+        let spot_fs = Vec[f32].with_capacity(5)
+        spot_fs.push(0.25)
+        spot_fs.push(0.25)
+        spot_fs.push(0.5)
+        spot_fs.push(0.5)
+        spot_fs.push(8.0)
+        let spot_us = Vec[u64].with_capacity(3)
+        spot_us.push(0)
+        spot_us.push(0x020617b8)
+        spot_us.push(1)
+        return SceneAnnotationOverlay {
             boxes: Vec[AnnotationBoxItem].new(),
             arrows: Vec[AnnotationArrowCurve].new(),
             ripples: Vec[ClickRippleItem].new(),
-            spotlight: SpotlightCutout {},
             ax_badges: Vec[VirtualAxBadge].new(),
-        })
-        return SceneAnnotationOverlay { handle: ptr }
+            spot_fs: spot_fs,
+            spot_us: spot_us,
+        }
     }
 
     @io
     pub fn destroy(self) -> void {
-        if self.handle == 0 { return }
-        let AnnotationOverlayRaw { boxes, arrows, ripples, ax_badges, .. } = ao_load(self.handle)
-        boxes.destroy()
-        arrows.destroy()
-        ripples.destroy()
-        ax_badges.destroy()
-        unsafe { kova_pal_free(self.handle) }
+        let boxes = self.boxes
+        let arrows = self.arrows
+        let ripples = self.ripples
+        let ax_badges = self.ax_badges
+        let sfs = self.spot_fs
+        let sus = self.spot_us
+        if sus.len() >= 3 && sus.index_get(2) != 0 {
+            let _ = sus.set(2, 0)
+            boxes.destroy()
+            arrows.destroy()
+            ripples.destroy()
+            ax_badges.destroy()
+        }
+        sfs.destroy()
+        sus.destroy()
     }
 
     pub fn clear(self) -> void {
-        let mut raw = ao_load(self.handle)
-        raw.boxes.clear()
-        raw.arrows.clear()
-        raw.ripples.clear()
-        raw.spotlight = SpotlightCutout {}
-        raw.ax_badges.clear()
-        ao_store(self.handle, raw)
+        self.boxes.clear()
+        self.arrows.clear()
+        self.ripples.clear()
+        self.ax_badges.clear()
+        self.set_spotlight(SpotlightCutout {})
     }
 
     pub fn add_box(self, item: AnnotationBoxItem) -> void {
-        let raw = ao_load(self.handle)
-        raw.boxes.push(item)
+        self.boxes.push(item)
     }
 
     pub fn add_frozen_pin(self, pin: SceneAnnotationPin, badge_number: u32) -> void {
@@ -206,19 +366,35 @@ impl SceneAnnotationOverlay {
     }
 
     pub fn add_bezier_arrow(self, arrow: AnnotationArrowCurve) -> void {
-        let raw = ao_load(self.handle)
-        raw.arrows.push(arrow)
+        self.arrows.push(arrow)
     }
 
     pub fn set_spotlight(self, cutout: SpotlightCutout) -> void {
-        let mut raw = ao_load(self.handle)
-        raw.spotlight = cutout
-        ao_store(self.handle, raw)
+        let _ = self.spot_us.set(0, if cutout.enabled { 1 } else { 0 })
+        let _ = self.spot_us.set(1, builtin.to[u64](cutout.dim_rgba))
+        let _ = self.spot_fs.set(0, cutout.norm_focus_rect.x)
+        let _ = self.spot_fs.set(1, cutout.norm_focus_rect.y)
+        let _ = self.spot_fs.set(2, cutout.norm_focus_rect.w)
+        let _ = self.spot_fs.set(3, cutout.norm_focus_rect.h)
+        let _ = self.spot_fs.set(4, cutout.radius_px)
+    }
+
+    pub fn spotlight(self) -> SpotlightCutout {
+        return SpotlightCutout {
+            enabled: self.spot_us.index_get(0) != 0,
+            norm_focus_rect: SurfaceRect {
+                x: self.spot_fs.index_get(0),
+                y: self.spot_fs.index_get(1),
+                w: self.spot_fs.index_get(2),
+                h: self.spot_fs.index_get(3),
+            },
+            dim_rgba: builtin.lossy_to[u32](self.spot_us.index_get(1)),
+            radius_px: self.spot_fs.index_get(4),
+        }
     }
 
     pub fn trigger_click_ripple(self, ripple_id: u32, norm_x: f32, norm_y: f32, label: String, color_rgba: u32) -> void {
-        let raw = ao_load(self.handle)
-        raw.ripples.push(ClickRippleItem {
+        self.ripples.push(ClickRippleItem {
             ripple_id: ripple_id,
             norm_x: norm_x,
             norm_y: norm_y,
@@ -232,18 +408,16 @@ impl SceneAnnotationOverlay {
     }
 
     pub fn step_springs(self, dt_seconds: f64) -> bool {
-        let raw = ao_load(self.handle)
-        let spec = SpringSpec.snappy()
         let mut any_active = false
         let mut i: i64 = 0
-        while i < raw.ripples.len() {
-            let mut rp = raw.ripples.index_get(i)
+        while i < self.ripples.len() {
+            let mut rp = self.ripples.index_get(i)
             if !rp.at_rest {
-                let sample = spec.step_state(rp.progress, rp.velocity, 1.0, dt_seconds, ReducedMotion.Animate)
-                rp.progress = sample.value
-                rp.velocity = sample.velocity
-                rp.at_rest = sample.at_rest
-                let _ = raw.ripples.set(i, rp)
+                let (next_val, next_vel, resting) = ao_step_snappy_spring(rp.progress, rp.velocity, dt_seconds)
+                rp.progress = next_val
+                rp.velocity = next_vel
+                rp.at_rest = resting
+                let _ = self.ripples.set(i, rp)
                 if !rp.at_rest {
                     any_active = true
                 }
@@ -259,10 +433,9 @@ impl SceneAnnotationOverlay {
            screen_y < clip.y || screen_y > clip.y + clip.h {
             return None
         }
-        let raw = ao_load(self.handle)
-        let mut i = raw.boxes.len() - 1
+        let mut i = self.boxes.len() - 1
         while i >= 0 {
-            let bx = raw.boxes.index_get(i)
+            let bx = self.boxes.index_get(i)
             let sr = xf.norm_to_screen_rect(bx.norm_rect)
             if let Some(vis_r) = ao_rect_intersect(sr, clip) {
                 if screen_x >= vis_r.x && screen_x <= vis_r.x + vis_r.w &&
@@ -276,85 +449,85 @@ impl SceneAnnotationOverlay {
     }
 
     pub fn virtual_ax_badges(self) -> Vec[VirtualAxBadge] {
-        return ao_load(self.handle).ax_badges
+        return self.ax_badges
     }
 
+    /// Records the spotlight `EvenOdd` rounded cutout (`draw_drrect`), target boxes + `ShapedRun`
+    /// numbered pill badges, cubic Bézier trajectory arrows, and spring click ripples onto `Painter`.
     @io
-    pub fn record_to_canvas(self, ctx: CanvasContext2D, xf: OverlayViewportTransform) -> u32 {
-        let raw = ao_load(self.handle)
-        raw.ax_badges.clear()
+    pub fn paint(
+        self,
+        painter: Painter,
+        xf: OverlayViewportTransform,
+        shaper: Option[TextShaper],
+    ) -> u32 {
+        self.ax_badges.clear()
         let clip = xf.clip_bounds()
         let mut prims_drawn: u32 = 0
 
-        if raw.spotlight.enabled {
-            let focus_r = xf.norm_to_screen_rect(raw.spotlight.norm_focus_rect)
-            ctx.begin_path()
-            ctx.rect(
-                CanvasValue.literal(clip.x),
-                CanvasValue.literal(clip.y),
-                CanvasValue.literal(clip.w),
-                CanvasValue.literal(clip.h),
-            )
+        let spot = self.spotlight()
+        if spot.enabled {
+            let focus_r = xf.norm_to_screen_rect(spot.norm_focus_rect)
             if let Some(cut_r) = ao_rect_intersect(focus_r, clip) {
-                ctx.rect(
-                    CanvasValue.literal(cut_r.x),
-                    CanvasValue.literal(cut_r.y),
-                    CanvasValue.literal(cut_r.w),
-                    CanvasValue.literal(cut_r.h),
+                painter.draw_drrect(
+                    RRect.from_rect(clip),
+                    RRect.uniform(cut_r, spot.radius_px),
+                    Paint.fill(spot.dim_rgba),
                 )
+            } else {
+                painter.draw_rect(clip, Paint.fill(spot.dim_rgba))
             }
-            ctx.set_fill_color(ao_rgba(raw.spotlight.dim_rgba))
-            ctx.fill(FillRule.EvenOdd)
             prims_drawn = prims_drawn + 1
         }
 
-        let badge_font = CanvasFont {
-            family: "sans-serif",
-            size: CanvasValue.literal(11.0),
-            tabular_nums: true,
+        let mut owned_shaper: Option[TextShaper] = None
+        let active_shaper = match shaper {
+            Some(ts) => ts,
+            None => {
+                let fallbacks = Vec[String].new()
+                let dpi = if xf.dpi_scale > 0.25 { xf.dpi_scale } else { 1.0 }
+                let font = FontInstance.create(FontSpec {
+                    primary_family: "sans-serif",
+                    fallbacks: fallbacks,
+                    size_pt: 11.0,
+                    dpi_scale: dpi,
+                })
+                let ts = TextShaper.create_default(font)
+                owned_shaper = Some(ts)
+                ts
+            },
         }
+        defer {
+            if let Some(ts) = owned_shaper {
+                ts.destroy()
+            }
+        }
+
         let mut i: i64 = 0
-        while i < raw.boxes.len() {
-            let bx = raw.boxes.index_get(i)
+        while i < self.boxes.len() {
+            let bx = self.boxes.index_get(i)
             let sr = xf.norm_to_screen_rect(bx.norm_rect)
             if let Some(vis_r) = ao_rect_intersect(sr, clip) {
-                ctx.begin_path()
-                ctx.rounded_rect(
-                    CanvasValue.literal(vis_r.x),
-                    CanvasValue.literal(vis_r.y),
-                    CanvasValue.literal(vis_r.w),
-                    CanvasValue.literal(vis_r.h),
-                    CanvasValue.literal(bx.radius_px),
+                painter.draw_rrect(
+                    RRect.uniform(vis_r, bx.radius_px),
+                    Paint.stroke_inside(bx.stroke_rgba, 2.0),
                 )
-                ctx.set_stroke_color(ao_rgba(bx.stroke_rgba))
-                ctx.set_stroke_width(CanvasValue.literal(2.0))
-                ctx.stroke()
 
                 let cap_w: f32 = 22.0
                 let cap_h: f32 = 16.0
                 let cap_y: f32 = if vis_r.y >= clip.y + cap_h { vis_r.y - cap_h } else { vis_r.y }
-                ctx.begin_path()
-                ctx.rounded_rect(
-                    CanvasValue.literal(vis_r.x),
-                    CanvasValue.literal(cap_y),
-                    CanvasValue.literal(cap_w),
-                    CanvasValue.literal(cap_h),
-                    CanvasValue.literal(8.0),
+                painter.draw_rrect(
+                    RRect.uniform(SurfaceRect { x: vis_r.x, y: cap_y, w: cap_w, h: cap_h }, 8.0),
+                    Paint.fill(bx.badge_bg_rgba),
                 )
-                ctx.set_fill_color(ao_rgba(bx.badge_bg_rgba))
-                ctx.fill(FillRule.NonZero)
                 let num_txt = fmt_i64(builtin.to[i64](bx.badge_number))
-                ctx.set_fill_color(CanvasColor.rgba(1.0, 1.0, 1.0, 1.0))
-                ctx.draw_text(
-                    num_txt,
-                    CanvasValue.literal(vis_r.x + 6.0),
-                    CanvasValue.literal(cap_y + 12.0),
-                    badge_font,
-                ) catch {}
+                let runs = active_shaper.shape_line(num_txt)
+                painter.draw_shaped_runs(runs, vis_r.x + 6.0, cap_y + 1.0, 0xffffffff)
+                destroy_shaped_runs(runs)
 
                 prims_drawn = prims_drawn + 1
-                if raw.ax_badges.len() < 256 {
-                    raw.ax_badges.push(VirtualAxBadge {
+                if self.ax_badges.len() < 256 {
+                    self.ax_badges.push(VirtualAxBadge {
                         virtual_id: bx.item_id,
                         role_code: 10,
                         heading_level: 0,
@@ -371,26 +544,23 @@ impl SceneAnnotationOverlay {
 
         let min_span: f32 = 4.0
         let mut ai: i64 = 0
-        while ai < raw.arrows.len() {
-            let ar = raw.arrows.index_get(ai)
+        while ai < self.arrows.len() {
+            let ar = self.arrows.index_get(ai)
             let (sx, sy) = xf.norm_to_screen_point(ar.start_nx, ar.start_ny)
             let (c1x, c1y) = xf.norm_to_screen_point(ar.ctrl1_nx, ar.ctrl1_ny)
             let (c2x, c2y) = xf.norm_to_screen_point(ar.ctrl2_nx, ar.ctrl2_ny)
             let (ex, ey) = xf.norm_to_screen_point(ar.end_nx, ar.end_ny)
 
-            ctx.begin_path()
-            ctx.move_to(CanvasValue.literal(sx), CanvasValue.literal(sy))
-            ctx.cubic_to(
-                CanvasValue.literal(c1x),
-                CanvasValue.literal(c1y),
-                CanvasValue.literal(c2x),
-                CanvasValue.literal(c2y),
-                CanvasValue.literal(ex),
-                CanvasValue.literal(ey),
-            )
-            ctx.set_stroke_color(ao_rgba(ar.color_rgba))
-            ctx.set_stroke_width(CanvasValue.literal(2.0))
-            ctx.stroke()
+            if let Ok(pb) = PathBuilder.create() {
+                pb.move_to(sx, sy)
+                pb.cubic_to(c1x, c1y, c2x, c2y, ex, ey)
+                if let Ok(shaft) = pb.build(PathFillRule.NonZero) {
+                    painter.draw_path(shaft, Paint.stroke_center(ar.color_rgba, 2.0))
+                    shaft.destroy()
+                } else {
+                    pb.destroy()
+                }
+            }
 
             let dx = ex - c2x
             let dy = ey - c2y
@@ -402,24 +572,29 @@ impl SceneAnnotationOverlay {
                 let head_half: f32 = 4.5
                 let bx = ex - ux * head_len
                 let by = ey - uy * head_len
-                let px = -uy * head_half
+                let px = (0.0 - uy) * head_half
                 let py = ux * head_half
-                ctx.begin_path()
-                ctx.move_to(CanvasValue.literal(ex), CanvasValue.literal(ey))
-                ctx.line_to(CanvasValue.literal(bx + px), CanvasValue.literal(by + py))
-                ctx.line_to(CanvasValue.literal(bx - px), CanvasValue.literal(by - py))
-                ctx.close_path()
-                ctx.set_fill_color(ao_rgba(ar.color_rgba))
-                ctx.fill(FillRule.NonZero)
+                if let Ok(hpb) = PathBuilder.create() {
+                    hpb.move_to(ex, ey)
+                    hpb.line_to(bx + px, by + py)
+                    hpb.line_to(bx - px, by - py)
+                    hpb.close()
+                    if let Ok(head) = hpb.build(PathFillRule.NonZero) {
+                        painter.draw_path(head, Paint.fill(ar.color_rgba))
+                        head.destroy()
+                    } else {
+                        hpb.destroy()
+                    }
+                }
             }
 
             prims_drawn = prims_drawn + 1
-            if raw.ax_badges.len() < 256 {
+            if self.ax_badges.len() < 256 {
                 let min_x = if sx < ex { sx } else { ex }
                 let min_y = if sy < ey { sy } else { ey }
                 let max_x = if sx > ex { sx } else { ex }
                 let max_y = if sy > ey { sy } else { ey }
-                raw.ax_badges.push(VirtualAxBadge {
+                self.ax_badges.push(VirtualAxBadge {
                     virtual_id: ar.arrow_id,
                     role_code: 11,
                     heading_level: 0,
@@ -427,7 +602,7 @@ impl SceneAnnotationOverlay {
                     stable_key: "ann-arrow-" + fmt_i64(builtin.to[i64](ar.arrow_id)),
                     label: ar.label,
                     value: "arrow",
-                    local_bounds: Rect {
+                    local_bounds: SurfaceRect {
                         x: min_x,
                         y: min_y,
                         w: if max_x - min_x < min_span { min_span } else { max_x - min_x },
@@ -439,38 +614,23 @@ impl SceneAnnotationOverlay {
         }
 
         let mut ri: i64 = 0
-        while ri < raw.ripples.len() {
-            let rp = raw.ripples.index_get(ri)
+        while ri < self.ripples.len() {
+            let rp = self.ripples.index_get(ri)
             let (cx, cy) = xf.norm_to_screen_point(rp.norm_x, rp.norm_y)
             let clamped_p = if rp.progress < 0.0 { 0.0 } else if rp.progress > 1.25 { 1.25 } else { rp.progress }
             let prog_f32 = builtin.lossy_to[f32](clamped_p)
             let rad: f32 = 4.0 + rp.max_radius_px * prog_f32
 
-            ctx.begin_path()
-            ctx.rounded_rect(
-                CanvasValue.literal(cx - rad),
-                CanvasValue.literal(cy - rad),
-                CanvasValue.literal(rad * 2.0),
-                CanvasValue.literal(rad * 2.0),
-                CanvasValue.literal(rad),
-            )
-            ctx.set_stroke_color(ao_rgba(rp.color_rgba))
-            ctx.set_stroke_width(CanvasValue.literal(2.0))
-            ctx.stroke()
+            painter.draw_circle(cx, cy, rad, Paint.stroke_center(rp.color_rgba, 2.0))
 
             let arm: f32 = 7.0
-            ctx.begin_path()
-            ctx.move_to(CanvasValue.literal(cx - arm), CanvasValue.literal(cy))
-            ctx.line_to(CanvasValue.literal(cx + arm), CanvasValue.literal(cy))
-            ctx.move_to(CanvasValue.literal(cx), CanvasValue.literal(cy - arm))
-            ctx.line_to(CanvasValue.literal(cx), CanvasValue.literal(cy + arm))
-            ctx.set_stroke_color(ao_rgba(rp.color_rgba))
-            ctx.set_stroke_width(CanvasValue.literal(1.5))
-            ctx.stroke()
+            let cross_paint = Paint.stroke_center(rp.color_rgba, 1.5)
+            painter.draw_line(PaintPoint { x: cx - arm, y: cy }, PaintPoint { x: cx + arm, y: cy }, cross_paint)
+            painter.draw_line(PaintPoint { x: cx, y: cy - arm }, PaintPoint { x: cx, y: cy + arm }, cross_paint)
 
             prims_drawn = prims_drawn + 1
-            if raw.ax_badges.len() < 256 {
-                raw.ax_badges.push(VirtualAxBadge {
+            if self.ax_badges.len() < 256 {
+                self.ax_badges.push(VirtualAxBadge {
                     virtual_id: rp.ripple_id,
                     role_code: 4,
                     heading_level: 0,
@@ -478,7 +638,7 @@ impl SceneAnnotationOverlay {
                     stable_key: "ann-ripple-" + fmt_i64(builtin.to[i64](rp.ripple_id)),
                     label: rp.label,
                     value: "click-target",
-                    local_bounds: Rect { x: cx - rad, y: cy - rad, w: rad * 2.0, h: rad * 2.0 },
+                    local_bounds: SurfaceRect { x: cx - rad, y: cy - rad, w: rad * 2.0, h: rad * 2.0 },
                 })
             }
             ri = ri + 1
@@ -488,11 +648,54 @@ impl SceneAnnotationOverlay {
     }
 
     @io
-    pub fn render_offscreen(self, canvas: Canvas, xf: OverlayViewportTransform) -> u32 {
-        let ctx = canvas.context()
-        ctx.reset()
-        let count = self.record_to_canvas(ctx, xf)
-        let _ = canvas.repaint() catch { return count }
-        return count
+    pub fn record_painting(
+        self,
+        xf: OverlayViewportTransform,
+        shaper: Option[TextShaper],
+    ) -> Result[(PaintRecording, u32), PaintError] {
+        let vp_w = if xf.origin_x_px + xf.width_px > 1.0 { xf.origin_x_px + xf.width_px } else { 800.0 }
+        let vp_h = if xf.origin_y_px + xf.height_px > 1.0 { xf.origin_y_px + xf.height_px } else { 600.0 }
+        let painter = Painter.create(vp_w, vp_h)?
+        let count = self.paint(painter, xf, shaper)
+        let rec = painter.finish() catch err {
+            painter.destroy()
+            return Err(err)
+        }
+        return Ok((rec, count))
+    }
+
+    pub fn paint_component() -> PaintComponent[AnnotationPaintProps] {
+        return PaintComponent[AnnotationPaintProps] {
+            measure: |props: AnnotationPaintProps| Extent {
+                width: builtin.lossy_to[i32](props.transform.origin_x_px + props.transform.width_px + 0.5),
+                height: builtin.lossy_to[i32](props.transform.origin_y_px + props.transform.height_px + 0.5),
+            },
+            surface: |props: AnnotationPaintProps| {
+                let badges = props.overlay.virtual_ax_badges()
+                CanvasProps {
+                    virtual_accessibility: Some(|| ListItems[VirtualAccessNode] {
+                        len: badges.len(),
+                        at: |idx: i64| {
+                            let b = badges.index_get(idx)
+                            VirtualAccessNode {
+                                stable_key: b.stable_key,
+                                role: if b.clickable { Role.Button } else { Role.Image },
+                                label: b.label,
+                                value: b.value,
+                                bounds_in_surface: AccessibilityBounds {
+                                    x: b.local_bounds.x,
+                                    y: b.local_bounds.y,
+                                    w: b.local_bounds.w,
+                                    h: b.local_bounds.h,
+                                },
+                            }
+                        },
+                    }),
+                }
+            },
+            draw: |props: AnnotationPaintProps, size: Extent, painter: Painter| {
+                let _ = props.overlay.paint(painter, props.transform, props.shaper)
+            },
+        }
     }
 }

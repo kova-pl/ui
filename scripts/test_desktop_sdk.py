@@ -12,6 +12,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = Path('contracts/desktop-sdk-v1.json')
 SAMPLE = ROOT / 'examples/desktop_sdk/main.kova'
+WAVE_A_SAMPLE = ROOT / 'tests/pure_kova/test_rich_surfaces_wave_a.kova'
 IMPORT = re.compile(r'\bimport\s+([\w.]+?)(?:\.\{([^}]*)\}|(?=\s|$))', re.S)
 FORBIDDEN_SDK_DOMAIN = re.compile(r'\b(?:VtParser|SshSession|PtyHandle|TerminalPane)\b')
 REQUIRED_FAMILIES = {'App/Window', 'KeyEvent/TextInput', 'Surface', 'Font', 'Transfer', 'VirtualAX'}
@@ -53,6 +54,7 @@ def audit():
                 raise ValueError(f'{file}: {e}') from e
     packages = metadata['packages']
     public_only(SAMPLE.read_text(encoding='utf8'), packages)
+    public_only(WAVE_A_SAMPLE.read_text(encoding='utf8'), packages)
     for bad in ['import x.infra.render.{RectF}', 'import x.ui.{Secret as Alias}',
                 'import x.pal.sys', 'extern "c" fn kova_gpu_hidden()',
                 'extern "C" fn kova_ui_host_create()',
@@ -104,6 +106,11 @@ def run(directory, paths, compiler):
                                 stdout=subprocess.PIPE, text=True, timeout=180)
         assert 'desktop-sdk.v1 model passed' in result.stdout, result.stdout
         print(result.stdout.strip())
+        shutil.copyfile(WAVE_A_SAMPLE, root / 'wave_a.kova')
+        wave_res = subprocess.run([compiler, 'run', 'wave_a.kova'], cwd=root, check=True,
+                                  stdout=subprocess.PIPE, text=True, timeout=180)
+        assert 'rich_surfaces_wave_a PASS' in wave_res.stdout, wave_res.stdout
+        print(wave_res.stdout.strip())
 
 
 def run_cmake_consumer(cmake_build_dir, kova_sdk_dir):
