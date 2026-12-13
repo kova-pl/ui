@@ -307,7 +307,7 @@ const uint32_t vc = kova_scene_virtual_ax_children(scene, id, nullptr, 0); if (v
 for (uint32_t vid : vids) { KovaVirtualAxItemC vi{}; if (!kova_scene_get_virtual_ax_item(scene, id, vid, &vi)) continue; const size_t vidx = tree->nodes.size(); tree->nodes[idx].children.push_back(vidx);
 ui::AccessibilityMetadata md{vi.heading_level ? std::optional<uint8_t>(vi.heading_level) : std::nullopt, {}};
 Rect pb{n.physical_bounds.x + vi.local_bounds.x * sc, n.physical_bounds.y + vi.local_bounds.y * sc, vi.local_bounds.w * sc, vi.local_bounds.h * sc};
-tree->nodes.push_back({id, {vi.stable_key_utf8, vi.stable_key_len}, static_cast<Role>(vi.role), std::move(md), {vi.label_utf8, vi.label_len}, {vi.value_utf8, vi.value_len}, pb, idx, {}}); } }
+tree->nodes.push_back({id, {vi.stable_key_utf8, vi.stable_key_len}, static_cast<Role>(vi.role), std::move(md), {vi.label_utf8, vi.label_len}, {vi.value_utf8, vi.value_len}, pb, idx, {}, vi.flags}); } }
 for (NodeId ch : n.children) self(self, ch, idx);
 }; for (NodeId r : roots) visit(visit, r, 0); uia_window->publish(std::move(tree)); return true; } static LRESULT CALLBACK window_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
 auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(win, GWLP_USERDATA)); if (msg == WM_NCCREATE) { self = static_cast<Impl*>(reinterpret_cast<const CREATESTRUCTW*>(lp)->lpCreateParams);

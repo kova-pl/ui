@@ -1,11 +1,32 @@
-//! Pure-Kova code editor selection, UTF-8 boundary, IME preedit projection, and span-run merging.
-//!
-//! Replaces the pure business/state and interval-splicing logic in src/ui/code_editor.cpp
-//! with an allocation-lean, linear-sweep Kova module producing canonical TextSpanRun records.
+//! Pure-Kova ergonomic text selection, script-aware multi-click word/paragraph segmentation,
+//! 4px pointer drag threshold, directional caret collapse vs Shift extension, sticky vertical
+//! goal column, IME empty-preedit replacement-range preservation, clean Copy/Cut/Paste,
+//! and linear-sweep span-run merging (modeled on `jihuayu/text`).
 
 package x.ui.workbench.editor_state
 
+import std.bytes.{Bytes}
 import std.collections.{Vec}
+import x.ui.effects.{io}
+import x.ui.{segment_graphemes}
+
+@pure
+@no_alloc
+@no_suspend
+fn str_byte_len(s: String) -> i64 {
+    return s.len()
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn str_byte_at(s: String, idx: i64) -> u8 {
+    return s[idx]
+}
+
+pub const SELECTION_DRAG_THRESHOLD_PX: f32 = 4.0
+pub const MULTI_CLICK_MAX_INTERVAL_MS: u64 = 500
+pub const MULTI_CLICK_MAX_DISTANCE_PX: f32 = 4.0
 
 pub struct EditorByteRange {
     pub begin: i64 = 0,
@@ -26,6 +47,13 @@ impl EditorByteRange {
     @no_suspend
     pub fn is_empty(self) -> bool {
         return self.end <= self.begin
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn contains_offset(self, offset: i64) -> bool {
+        return offset >= self.begin && offset < self.end
     }
 }
 
@@ -52,6 +80,429 @@ pub fn project_window_range(range: EditorByteRange, window_begin: i64, window_en
 @no_suspend
 pub fn is_utf8_lead_or_ascii(byte_val: u8) -> bool {
     return (byte_val & 192) != 128
+}
+
+/// Clamps `offset` into `[0, str_byte_len(text)]` and snaps backward to a valid UTF-8 scalar boundary.
+@pure
+@no_alloc
+@no_suspend
+pub fn clamp_utf8_char_boundary(text: String, offset: i64) -> i64 {
+    let n = str_byte_len(text)
+    if offset <= 0 { return 0 }
+    if offset >= n { return n }
+    let mut cur = offset
+    while cur > 0 && !is_utf8_lead_or_ascii(str_byte_at(text, cur)) {
+        cur = cur - 1
+    }
+    return cur
+}
+
+/// Decodes the UTF-8 scalar at `idx`, returning `(codepoint, next_idx, display_cols)`.
+@pure
+@no_alloc
+@no_suspend
+pub fn decode_scalar_at(text: String, idx: i64) -> (u32, i64, i64) {
+    let n = str_byte_len(text)
+    if idx < 0 || idx >= n { return (0, n, 0) }
+    let b0 = builtin.lossy_to[u32](str_byte_at(text, idx))
+    if b0 < 0x80 {
+        return (b0, idx + 1, 1)
+    }
+    if (b0 & 0xe0) == 0xc0 && idx + 1 < n {
+        let b1 = builtin.lossy_to[u32](str_byte_at(text, idx + 1)) & 0x3f
+        let cp = ((b0 & 0x1f) << 6) | b1
+        return (cp, idx + 2, 1)
+    }
+    if (b0 & 0xf0) == 0xe0 && idx + 2 < n {
+        let b1 = builtin.lossy_to[u32](str_byte_at(text, idx + 1)) & 0x3f
+        let b2 = builtin.lossy_to[u32](str_byte_at(text, idx + 2)) & 0x3f
+        let cp = ((b0 & 0x0f) << 12) | (b1 << 6) | b2
+        let wide = (cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0x9fff) ||
+                   (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) ||
+                   (cp >= 0xff01 && cp <= 0xff60)
+        return (cp, idx + 3, if wide { 2 } else { 1 })
+    }
+    if (b0 & 0xf8) == 0xf0 && idx + 3 < n {
+        let b1 = builtin.lossy_to[u32](str_byte_at(text, idx + 1)) & 0x3f
+        let b2 = builtin.lossy_to[u32](str_byte_at(text, idx + 2)) & 0x3f
+        let b3 = builtin.lossy_to[u32](str_byte_at(text, idx + 3)) & 0x3f
+        let cp = ((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3
+        return (cp, idx + 4, 2)
+    }
+    return (0xfffd, idx + 1, 1)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn previous_scalar_boundary(text: String, offset: i64) -> i64 {
+    let cur = clamp_utf8_char_boundary(text, offset)
+    if cur <= 0 { return 0 }
+    let mut prev = cur - 1
+    while prev > 0 && !is_utf8_lead_or_ascii(str_byte_at(text, prev)) {
+        prev = prev - 1
+    }
+    return prev
+}
+
+/// Converts a UTF-16 code-unit offset to a UTF-8 byte offset, returning `None` if `utf16_offset`
+/// falls out of bounds or splits a UTF-16 surrogate pair (`jihuayu/text` `utf16_to_utf8_offset`).
+@pure
+@no_alloc
+@no_suspend
+pub fn utf16_to_utf8_checked(text: String, utf16_offset: u32) -> Option[i64] {
+    let n = str_byte_len(text)
+    let mut i: i64 = 0
+    let mut u16_acc: u32 = 0
+    let one: u32 = 1
+    let two: u32 = 2
+    while i < n {
+        if u16_acc == utf16_offset { return Some(i) }
+        let (cp, next_i, _) = decode_scalar_at(text, i)
+        let step: u32 = if cp > 0xffff { two } else { one }
+        if u16_acc + step > utf16_offset {
+            return None
+        }
+        u16_acc = u16_acc + step
+        i = next_i
+    }
+    if u16_acc == utf16_offset { return Some(n) }
+    return None
+}
+
+/// Snaps `offset` backward to a UAX #29 extended grapheme cluster boundary so carets and
+/// selection endpoints never split ZWJ emoji, Hangul jamo, or combining mark clusters.
+@io
+pub fn clamp_grapheme_boundary(text: String, offset: i64) -> i64 {
+    let n = str_byte_len(text)
+    if offset <= 0 { return 0 }
+    if offset >= n { return n }
+    let clusters = segment_graphemes(text)
+    defer clusters.destroy()
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < clusters.len() {
+        let clen = str_byte_len(clusters.index_get(i))
+        if acc + clen > offset {
+            return acc
+        }
+        acc = acc + clen
+        if acc == offset { return acc }
+        i = i + 1
+    }
+    return n
+}
+
+@io
+pub fn prev_grapheme_boundary(text: String, offset: i64) -> i64 {
+    let clamped = clamp_grapheme_boundary(text, offset)
+    if clamped <= 0 { return 0 }
+    let clusters = segment_graphemes(text)
+    defer clusters.destroy()
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < clusters.len() {
+        let clen = str_byte_len(clusters.index_get(i))
+        if acc + clen >= clamped {
+            return acc
+        }
+        acc = acc + clen
+        i = i + 1
+    }
+    return 0
+}
+
+@io
+pub fn next_grapheme_boundary(text: String, offset: i64) -> i64 {
+    let n = str_byte_len(text)
+    let clamped = clamp_grapheme_boundary(text, offset)
+    if clamped >= n { return n }
+    let clusters = segment_graphemes(text)
+    defer clusters.destroy()
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < clusters.len() {
+        let clen = str_byte_len(clusters.index_get(i))
+        if acc == clamped {
+            return acc + clen
+        }
+        acc = acc + clen
+        i = i + 1
+    }
+    return n
+}
+
+/// Script classification for double-click word selection (`jihuayu/text` `FallbackWordCharKind`).
+pub enum WordScriptKind {
+    None,
+    Latin,
+    Han,
+    Kana,
+    Hangul,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn classify_word_scalar(cp: u32) -> WordScriptKind {
+    if cp == 95 || (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) ||
+       (cp >= 0x00c0 && cp <= 0x024f && cp != 0x00d7 && cp != 0x00f7) {
+        return WordScriptKind.Latin
+    }
+    if (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff) ||
+       (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0x20000 && cp <= 0x2ebef) ||
+       (cp >= 0x30000 && cp <= 0x3134f) {
+        return WordScriptKind.Han
+    }
+    if (cp >= 0x3040 && cp <= 0x30ff) || (cp >= 0x31f0 && cp <= 0x31ff) {
+        return WordScriptKind.Kana
+    }
+    if (cp >= 0xac00 && cp <= 0xd7af) || (cp >= 0x1100 && cp <= 0x11ff) ||
+       (cp >= 0x3130 && cp <= 0x318f) {
+        return WordScriptKind.Hangul
+    }
+    return WordScriptKind.None
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn same_word_script(a: WordScriptKind, b: WordScriptKind) -> bool {
+    return match a {
+        .Latin => match b { .Latin => true, _ => false },
+        .Han => match b { .Han => true, _ => false },
+        .Kana => match b { .Kana => true, _ => false },
+        .Hangul => match b { .Hangul => true, _ => false },
+        .None => false,
+    }
+}
+
+/// Resolves the target word scalar at `offset`, falling back by 1 scalar when `offset` lands on
+/// trailing punctuation/whitespace/EOL (`jihuayu/text` `word_cursor_offset`), so double-clicking
+/// the right edge of `"hello,"` at byte `5` selects `"hello"` (`0..5`), whereas byte `6` returns `None`.
+@pure
+@no_alloc
+@no_suspend
+pub fn word_cursor_offset(text: String, offset: i64) -> Option[i64] {
+    let n = str_byte_len(text)
+    if n <= 0 { return None }
+    let cur = clamp_utf8_char_boundary(text, offset)
+    if cur < n {
+        let (cp, _, _) = decode_scalar_at(text, cur)
+        if same_word_script(classify_word_scalar(cp), classify_word_scalar(cp)) {
+            return Some(cur)
+        }
+    }
+    if cur > 0 {
+        let prev = previous_scalar_boundary(text, cur)
+        let (pcp, _, _) = decode_scalar_at(text, prev)
+        if same_word_script(classify_word_scalar(pcp), classify_word_scalar(pcp)) {
+            return Some(prev)
+        }
+    }
+    return None
+}
+
+/// Computes the script-homogeneous word range around `offset` (`Latin`, `Han`, `Kana`, or `Hangul`).
+@pure
+@no_alloc
+@no_suspend
+pub fn word_range_at(text: String, offset: i64) -> Option[EditorByteRange] {
+    let seed = word_cursor_offset(text, offset) ?? { return None }
+    let n = str_byte_len(text)
+    let (seed_cp, seed_next, _) = decode_scalar_at(text, seed)
+    let kind = classify_word_scalar(seed_cp)
+    if !same_word_script(kind, kind) { return None }
+
+    let mut start = seed
+    while start > 0 {
+        let prev = previous_scalar_boundary(text, start)
+        let (pcp, _, _) = decode_scalar_at(text, prev)
+        if !same_word_script(kind, classify_word_scalar(pcp)) { break }
+        start = prev
+    }
+
+    let mut end = seed_next
+    while end < n {
+        let (ncp, next_end, _) = decode_scalar_at(text, end)
+        if !same_word_script(kind, classify_word_scalar(ncp)) { break }
+        end = next_end
+    }
+    if end <= start { return None }
+    return Some(EditorByteRange { begin: start, end: end })
+}
+
+/// Computes the `\n`-delimited logical line range around `offset`.
+@pure
+@no_alloc
+@no_suspend
+pub fn line_range_at(text: String, offset: i64, include_newline: bool) -> EditorByteRange {
+    let n = str_byte_len(text)
+    if n <= 0 { return EditorByteRange { begin: 0, end: 0 } }
+    let mut cur = clamp_utf8_char_boundary(text, offset)
+    if cur == n && cur > 0 && str_byte_at(text, cur - 1) != 10 {
+        cur = cur - 1
+    }
+    let mut start = cur
+    while start > 0 && str_byte_at(text, start - 1) != 10 {
+        start = start - 1
+    }
+    let mut end = cur
+    while end < n && str_byte_at(text, end) != 10 {
+        end = end + 1
+    }
+    if include_newline && end < n && str_byte_at(text, end) == 10 {
+        end = end + 1
+    }
+    return EditorByteRange { begin: start, end: end }
+}
+
+/// Computes the `\n\n`-delimited paragraph range around `offset` with trimmed leading/trailing `\n`
+/// (`jihuayu/text` `paragraph_range` + `trim_paragraph_edges`).
+@pure
+@no_alloc
+@no_suspend
+pub fn paragraph_range_at(text: String, offset: i64) -> Option[EditorByteRange] {
+    let n = str_byte_len(text)
+    if n <= 0 { return None }
+    let cur = clamp_utf8_char_boundary(text, offset)
+    let probe = if cur == n && n > 0 { n - 1 } else { cur }
+    // Clicking inside a blank-line separator run (`\n\n`) selects that blank separator run.
+    if str_byte_at(text, probe) == 10 {
+        let on_blank = (probe == 0 || str_byte_at(text, probe - 1) == 10) ||
+                       (probe + 1 < n && str_byte_at(text, probe + 1) == 10)
+        if on_blank {
+            let mut bs = probe
+            while bs > 0 && str_byte_at(text, bs - 1) == 10 { bs = bs - 1 }
+            let mut be = probe + 1
+            while be < n && str_byte_at(text, be) == 10 { be = be + 1 }
+            return if be > bs { Some(EditorByteRange { begin: bs, end: be }) } else { None }
+        }
+    }
+
+    let mut start = probe
+    while start > 0 {
+        if start >= 2 && str_byte_at(text, start - 1) == 10 && str_byte_at(text, start - 2) == 10 {
+            break
+        }
+        start = start - 1
+    }
+    let mut end = probe
+    while end < n {
+        if end + 1 < n && str_byte_at(text, end) == 10 && str_byte_at(text, end + 1) == 10 {
+            break
+        }
+        end = end + 1
+    }
+    while start < end && str_byte_at(text, start) == 10 { start = start + 1 }
+    while end > start && str_byte_at(text, end - 1) == 10 { end = end - 1 }
+    if end <= start { return None }
+    return Some(EditorByteRange { begin: start, end: end })
+}
+
+pub enum SelectionLanguage {
+    Undetermined,
+    English,
+    SimplifiedChinese,
+    TraditionalChinese,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_traditional_signal_han(cp: u32) -> bool {
+    return cp == 0x9ad4 || cp == 0x570b || cp == 0x5b78 || cp == 0x8a9e || cp == 0x9078 ||
+           cp == 0x64c7 || cp == 0x8907 || cp == 0x88fd || cp == 0x7de8 || cp == 0x8f2f
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_simplified_signal_han(cp: u32) -> bool {
+    return cp == 0x4f53 || cp == 0x56fd || cp == 0x5b66 || cp == 0x8bed || cp == 0x9009 ||
+           cp == 0x62e9 || cp == 0x590d || cp == 0x5236 || cp == 0x7f16 || cp == 0x8f91
+}
+
+/// Inspects a local `±64`-scalar window around `offset` to infer `zh-Hans` / `zh-Hant` / `en-US` / `und`
+/// (`jihuayu/text` `detect_selection_language`).
+@pure
+@no_alloc
+@no_suspend
+pub fn detect_selection_language(text: String, offset: i64) -> SelectionLanguage {
+    let n = str_byte_len(text)
+    if n <= 0 { return SelectionLanguage.Undetermined }
+    let center = clamp_utf8_char_boundary(text, offset)
+    let mut start = center
+    let mut back: i64 = 0
+    while start > 0 && back < 64 {
+        start = previous_scalar_boundary(text, start)
+        back = back + 1
+    }
+    let mut cur = start
+    let mut count: i64 = 0
+    let mut han_count: i64 = 0
+    let mut simp_signals: i64 = 0
+    let mut trad_signals: i64 = 0
+    let mut latin_count: i64 = 0
+    while cur < n && count < 128 {
+        let (cp, next_i, _) = decode_scalar_at(text, cur)
+        cur = next_i
+        count = count + 1
+        match classify_word_scalar(cp) {
+            .Han => {
+                han_count = han_count + 1
+                if is_traditional_signal_han(cp) { trad_signals = trad_signals + 1 }
+                if is_simplified_signal_han(cp) { simp_signals = simp_signals + 1 }
+            },
+            .Latin => { latin_count = latin_count + 1 },
+            _ => {},
+        }
+    }
+    if han_count > 0 {
+        if trad_signals > simp_signals { return SelectionLanguage.TraditionalChinese }
+        return SelectionLanguage.SimplifiedChinese
+    }
+    if latin_count > 0 { return SelectionLanguage.English }
+    return SelectionLanguage.Undetermined
+}
+
+/// Midpoint-affinity monospace hit-testing with `allow_horizontal_overflow` (`jihuayu/text` `renderer_mouse.rs`):
+/// - On initial press (`allow_horizontal_overflow == false`), negative X (gutter/margin) returns `None`.
+/// - During active drag (`allow_horizontal_overflow == true`), negative X clamps smoothly to `0` and
+///   right-side overflow clamps smoothly to `str_byte_len(line_text)`.
+/// - Within each glyph of width `span * cell_w_px`, left half snaps to leading boundary and right half to trailing!
+@pure
+@no_alloc
+@no_suspend
+pub fn hit_test_mono_line_byte(
+    local_x_px: f32,
+    cell_w_px: f32,
+    line_text: String,
+    allow_horizontal_overflow: bool,
+) -> Option[i64] {
+    let cw: f32 = if cell_w_px > 1.0 { cell_w_px } else { 8.0 }
+    let z: f32 = 0.0
+    if local_x_px < z {
+        return if allow_horizontal_overflow { Some(0) } else { None }
+    }
+    let n = str_byte_len(line_text)
+    let mut idx: i64 = 0
+    let mut pen_x: f32 = 0.0
+    let half: f32 = 0.5
+    while idx < n {
+        let (cp, next_idx, cols) = decode_scalar_at(line_text, idx)
+        if cp == 10 || cp == 13 {
+            return Some(idx)
+        }
+        let adv = builtin.lossy_to[f32](cols) * cw
+        if local_x_px < pen_x + adv {
+            let rel = local_x_px - pen_x
+            return Some(if rel < adv * half { idx } else { next_idx })
+        }
+        pen_x = pen_x + adv
+        idx = next_idx
+    }
+    return Some(n)
 }
 
 pub struct EditorSelectionState {
@@ -92,6 +543,646 @@ impl EditorSelectionState {
         if delta < 0 { delta = 0 }
         let next = edit_range.begin + delta
         return EditorSelectionState { anchor: next, cursor: next }
+    }
+}
+
+pub enum SelectionGranularity {
+    Character,
+    Word,
+    Line,
+    Paragraph,
+}
+
+pub enum TripleClickMode {
+    Paragraph,
+    Line,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn text_click_continues_sequence(text: String, prev_offset: i64, cur_offset: i64) -> bool {
+    let a = clamp_utf8_char_boundary(text, prev_offset)
+    let b = clamp_utf8_char_boundary(text, cur_offset)
+    if a == b { return true }
+    if let Some(wa) = word_range_at(text, a) {
+        if let Some(wb) = word_range_at(text, b) {
+            if wa.begin == wb.begin && wa.end == wb.end { return true }
+        }
+    }
+    if let Some(pa) = paragraph_range_at(text, a) {
+        if let Some(pb) = paragraph_range_at(text, b) {
+            if pa.begin == pb.begin && pa.end == pb.end { return true }
+        }
+    }
+    return false
+}
+
+/// Stateful pointer selection controller implementing `jihuayu/text` mouse ergonomics:
+/// - `4.0 * scale` pixel drag threshold before starting drag selection (prevents click micro-jitter)
+/// - `500ms` / `4.0 * scale` multi-click `1 -> 2 (word) -> 3 (paragraph/line)` sequence continuity
+/// - Word/line/paragraph anchor range preservation during double/triple-click-and-drag
+/// - Right-click drag cancellation without losing an existing non-empty selection
+pub struct PointerSelectionState {
+    pub selection: EditorSelectionState = EditorSelectionState {},
+    pub granularity: SelectionGranularity = SelectionGranularity.Character,
+    pub snap_anchor_range: EditorByteRange = EditorByteRange {},
+    pub pending_drag_active: bool = false,
+    pub is_dragging_selection: bool = false,
+    pub press_x: f32 = 0.0,
+    pub press_y: f32 = 0.0,
+    pub press_offset: i64 = 0,
+    pub last_click_ms: u64 = 0,
+    pub last_click_x: f32 = 0.0,
+    pub last_click_y: f32 = 0.0,
+    pub last_click_offset: i64 = -1,
+    pub click_count: u8 = 0,
+}
+
+impl PointerSelectionState {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn create() -> PointerSelectionState {
+        return PointerSelectionState {}
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn on_primary_press(
+        mut self,
+        text: String,
+        raw_offset: i64,
+        x_px: f32,
+        y_px: f32,
+        timestamp_ms: u64,
+        dpi_scale: f32,
+        shift_extend: bool,
+        triple_mode: TripleClickMode,
+    ) -> PointerSelectionState {
+        let offset = clamp_utf8_char_boundary(text, raw_offset)
+        let scale: f32 = if dpi_scale > 1.0 { dpi_scale } else { 1.0 }
+        let max_dist = MULTI_CLICK_MAX_DISTANCE_PX * scale
+        if shift_extend {
+            let anch = clamp_utf8_char_boundary(text, self.selection.anchor)
+            self.selection = EditorSelectionState { anchor: anch, cursor: offset }
+            self.granularity = SelectionGranularity.Character
+            self.snap_anchor_range = EditorByteRange { begin: anch, end: anch }
+            self.pending_drag_active = true
+            self.is_dragging_selection = false
+            self.press_x = x_px
+            self.press_y = y_px
+            self.press_offset = anch
+            self.click_count = 1
+            return self
+        }
+
+        let dx = x_px - self.last_click_x
+        let dy = y_px - self.last_click_y
+        let within_time = self.click_count > 0 && timestamp_ms >= self.last_click_ms &&
+                          (timestamp_ms - self.last_click_ms) <= MULTI_CLICK_MAX_INTERVAL_MS
+        let within_dist = (dx * dx + dy * dy) <= (max_dist * max_dist)
+        let continues = self.last_click_offset >= 0 &&
+                        text_click_continues_sequence(text, self.last_click_offset, offset)
+
+        let next_count: u8 = if within_time && within_dist && continues {
+            if self.click_count == 1 { 2 } else if self.click_count == 2 { 3 } else { 1 }
+        } else {
+            1
+        }
+
+        self.last_click_ms = timestamp_ms
+        self.last_click_x = x_px
+        self.last_click_y = y_px
+        self.last_click_offset = offset
+        self.click_count = next_count
+        self.press_x = x_px
+        self.press_y = y_px
+        self.press_offset = offset
+        self.pending_drag_active = true
+        self.is_dragging_selection = false
+
+        if next_count == 2 {
+            self.granularity = SelectionGranularity.Word
+            if let Some(wr) = word_range_at(text, offset) {
+                self.snap_anchor_range = wr
+                self.selection = EditorSelectionState { anchor: wr.begin, cursor: wr.end }
+            } else {
+                let r = EditorByteRange { begin: offset, end: offset }
+                self.snap_anchor_range = r
+                self.selection = EditorSelectionState.collapsed(offset)
+            }
+            return self
+        }
+
+        if next_count >= 3 {
+            match triple_mode {
+                .Paragraph => {
+                    self.granularity = SelectionGranularity.Paragraph
+                    if let Some(pr) = paragraph_range_at(text, offset) {
+                        self.snap_anchor_range = pr
+                        self.selection = EditorSelectionState { anchor: pr.begin, cursor: pr.end }
+                    } else {
+                        let lr = line_range_at(text, offset, false)
+                        self.snap_anchor_range = lr
+                        self.selection = EditorSelectionState { anchor: lr.begin, cursor: lr.end }
+                    }
+                },
+                .Line => {
+                    self.granularity = SelectionGranularity.Line
+                    let lr = line_range_at(text, offset, false)
+                    self.snap_anchor_range = lr
+                    self.selection = EditorSelectionState { anchor: lr.begin, cursor: lr.end }
+                },
+            }
+            return self
+        }
+
+        self.granularity = SelectionGranularity.Character
+        self.snap_anchor_range = EditorByteRange { begin: offset, end: offset }
+        self.selection = EditorSelectionState.collapsed(offset)
+        return self
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn on_pointer_move(
+        mut self,
+        text: String,
+        raw_offset: i64,
+        x_px: f32,
+        y_px: f32,
+        dpi_scale: f32,
+    ) -> PointerSelectionState {
+        if !self.pending_drag_active && !self.is_dragging_selection {
+            return self
+        }
+        let scale: f32 = if dpi_scale > 1.0 { dpi_scale } else { 1.0 }
+        let thresh = SELECTION_DRAG_THRESHOLD_PX * scale
+        if !self.is_dragging_selection {
+            let dx = x_px - self.press_x
+            let dy = y_px - self.press_y
+            if (dx * dx + dy * dy) < (thresh * thresh) {
+                return self
+            }
+            self.is_dragging_selection = true
+        }
+
+        let target = clamp_utf8_char_boundary(text, raw_offset)
+        match self.granularity {
+            .Character => {
+                self.selection = EditorSelectionState { anchor: self.press_offset, cursor: target }
+            },
+            .Word => {
+                let target_range = word_range_at(text, target) ?? EditorByteRange { begin: target, end: target }
+                if target_range.begin < self.snap_anchor_range.begin {
+                    self.selection = EditorSelectionState {
+                        anchor: self.snap_anchor_range.end,
+                        cursor: target_range.begin,
+                    }
+                } else {
+                    self.selection = EditorSelectionState {
+                        anchor: self.snap_anchor_range.begin,
+                        cursor: target_range.end,
+                    }
+                }
+            },
+            .Line => {
+                let lr = line_range_at(text, target, false)
+                if lr.begin < self.snap_anchor_range.begin {
+                    self.selection = EditorSelectionState { anchor: self.snap_anchor_range.end, cursor: lr.begin }
+                } else {
+                    self.selection = EditorSelectionState { anchor: self.snap_anchor_range.begin, cursor: lr.end }
+                }
+            },
+            .Paragraph => {
+                let pr = paragraph_range_at(text, target) ?? line_range_at(text, target, false)
+                if pr.begin < self.snap_anchor_range.begin {
+                    self.selection = EditorSelectionState { anchor: self.snap_anchor_range.end, cursor: pr.begin }
+                } else {
+                    self.selection = EditorSelectionState { anchor: self.snap_anchor_range.begin, cursor: pr.end }
+                }
+            },
+        }
+        return self
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn on_primary_release(mut self) -> PointerSelectionState {
+        self.pending_drag_active = false
+        self.is_dragging_selection = false
+        return self
+    }
+
+    /// Right-click cancels any active drag/multi-click sequence while preserving an existing
+    /// non-empty selection so context-menu Copy works naturally (`jihuayu/text` `renderer_mouse.rs`).
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn on_secondary_press(mut self, text: String, raw_offset: i64) -> PointerSelectionState {
+        self.pending_drag_active = false
+        self.is_dragging_selection = false
+        self.click_count = 0
+        if self.selection.is_collapsed() {
+            let off = clamp_utf8_char_boundary(text, raw_offset)
+            self.selection = EditorSelectionState.collapsed(off)
+        }
+        return self
+    }
+}
+
+pub enum CaretMoveCommand {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Up,
+    Down,
+    LineStart,
+    LineEnd,
+    DocumentStart,
+    DocumentEnd,
+}
+
+pub enum EmptySelectionCopyPolicy {
+    NoOp,
+    WholeLine,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn display_cols_between(text: String, start_byte: i64, end_byte: i64) -> i64 {
+    let mut cur = start_byte
+    let mut cols: i64 = 0
+    while cur < end_byte {
+        let (cp, next_i, w) = decode_scalar_at(text, cur)
+        if cp == 10 || cp == 13 { break }
+        cols = cols + w
+        cur = next_i
+    }
+    return cols
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn byte_at_display_col(text: String, line_start: i64, line_end: i64, target_cols: i64) -> i64 {
+    let mut cur = line_start
+    let mut cols: i64 = 0
+    while cur < line_end {
+        if cols >= target_cols { return cur }
+        let (cp, next_i, w) = decode_scalar_at(text, cur)
+        if cp == 10 || cp == 13 { return cur }
+        if cols + w > target_cols { return cur }
+        cols = cols + w
+        cur = next_i
+    }
+    return line_end
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn step_word_left(text: String, from_offset: i64) -> i64 {
+    let mut cur = clamp_utf8_char_boundary(text, from_offset)
+    while cur > 0 {
+        let prev = previous_scalar_boundary(text, cur)
+        let (cp, _, _) = decode_scalar_at(text, prev)
+        if same_word_script(classify_word_scalar(cp), classify_word_scalar(cp)) {
+            if let Some(wr) = word_range_at(text, prev) {
+                return wr.begin
+            }
+            return prev
+        }
+        cur = prev
+    }
+    return 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn step_word_right(text: String, from_offset: i64) -> i64 {
+    let n = str_byte_len(text)
+    let mut cur = clamp_utf8_char_boundary(text, from_offset)
+    while cur < n {
+        let (cp, next_i, _) = decode_scalar_at(text, cur)
+        if same_word_script(classify_word_scalar(cp), classify_word_scalar(cp)) {
+            if let Some(wr) = word_range_at(text, cur) {
+                return wr.end
+            }
+            return next_i
+        }
+        cur = next_i
+    }
+    return n
+}
+
+fn splice_utf8_range(base: String, range: EditorByteRange, inserted: String) -> String {
+    let n = str_byte_len(base)
+    let lo = clamp_utf8_char_boundary(base, range.begin)
+    let hi = clamp_utf8_char_boundary(base, if range.end < lo { lo } else { range.end })
+    let ins_len = str_byte_len(inserted)
+    let out = Bytes.owned_with_capacity(n - (hi - lo) + ins_len + 8) catch { return base }
+    defer out.destroy()
+    let mut i: i64 = 0
+    while i < lo {
+        out.push_byte(str_byte_at(base, i)) catch { return base }
+        i = i + 1
+    }
+    let mut j: i64 = 0
+    while j < ins_len {
+        out.push_byte(str_byte_at(inserted, j)) catch { return base }
+        j = j + 1
+    }
+    let mut k = hi
+    while k < n {
+        out.push_byte(str_byte_at(base, k)) catch { return base }
+        k = k + 1
+    }
+    return out.to_str() catch { return base }
+}
+
+/// Normalizes `\r\n` and standalone `\r` into `\n` (or `" "` when `single_line == true`),
+/// matching `jihuayu/text` `handle_text_commit` & `paste`.
+pub fn normalize_inserted_text(raw: String, single_line: bool) -> String {
+    let n = str_byte_len(raw)
+    if n <= 0 { return "" }
+    let out = Bytes.owned_with_capacity(n) catch { return "" }
+    defer out.destroy()
+    let nl_byte: u8 = if single_line { 32 } else { 10 }
+    let mut i: i64 = 0
+    while i < n {
+        let b = str_byte_at(raw, i)
+        if b == 13 {
+            if i + 1 < n && str_byte_at(raw, i + 1) == 10 {
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+            out.push_byte(nl_byte) catch { return "" }
+        } else if b == 10 {
+            out.push_byte(nl_byte) catch { return "" }
+            i = i + 1
+        } else {
+            out.push_byte(b) catch { return "" }
+            i = i + 1
+        }
+    }
+    return out.to_str() catch { return "" }
+}
+
+pub fn slice_utf8_range(text: String, range: EditorByteRange) -> String {
+    let n = str_byte_len(text)
+    let lo = clamp_utf8_char_boundary(text, range.begin)
+    let hi = clamp_utf8_char_boundary(text, range.end)
+    if hi <= lo || lo >= n { return "" }
+    return text[lo..hi] + ""
+}
+
+/// Ergonomic text editing, keyboard selection, IME preedit & clipboard controller modeled on `jihuayu/text`:
+/// - Non-Shift directional collapse (`Left`/`Up`/`LineStart` -> `range.begin`, `Right`/`Down`/`LineEnd` -> `range.end`)
+/// - Shift-held anchor-preserving selection extension
+/// - Sticky vertical goal column (`preferred_column_cols`) across `Up`/`Down`
+/// - Read-only-safe `copy_selected` + `select_all` + `Escape` clear
+/// - IME empty-preedit replacement range preservation (`pending_ime_commit_range`)
+pub struct TextEditSession {
+    pub text: String = "",
+    pub selection: EditorSelectionState = EditorSelectionState {},
+    pub read_only: bool = false,
+    pub single_line: bool = false,
+    pub preferred_column_cols: i64 = -1,
+    pub preedit_text: String = "",
+    pub preedit_caret_byte: i64 = 0,
+    pub preedit_range: Option[EditorByteRange] = None,
+    pub pending_ime_commit_range: Option[EditorByteRange] = None,
+}
+
+impl TextEditSession {
+    pub fn create(initial_text: String, read_only: bool, single_line: bool) -> TextEditSession {
+        return TextEditSession {
+            text: initial_text,
+            selection: EditorSelectionState.collapsed(0),
+            read_only: read_only,
+            single_line: single_line,
+        }
+    }
+
+    pub fn select_all(mut self) -> TextEditSession {
+        let n = str_byte_len(self.text)
+        self.selection = EditorSelectionState { anchor: 0, cursor: n }
+        self.preferred_column_cols = -1
+        return self
+    }
+
+    /// `Escape` clears active IME preedit first, else collapses any non-empty selection.
+    pub fn handle_escape(mut self) -> (TextEditSession, bool) {
+        if self.preedit_range.is_some() || str_byte_len(self.preedit_text) > 0 {
+            self.preedit_text = ""
+            self.preedit_caret_byte = 0
+            self.preedit_range = None
+            self.pending_ime_commit_range = None
+            return (self, true)
+        }
+        if !self.selection.is_collapsed() {
+            let cur = clamp_utf8_char_boundary(self.text, self.selection.cursor)
+            self.selection = EditorSelectionState.collapsed(cur)
+            self.preferred_column_cols = -1
+            return (self, true)
+        }
+        return (self, false)
+    }
+
+    @io
+    pub fn move_caret(mut self, cmd: CaretMoveCommand, extend_selection: bool) -> TextEditSession {
+        let n = str_byte_len(self.text)
+        let cur = clamp_grapheme_boundary(self.text, self.selection.cursor)
+        let anch = clamp_grapheme_boundary(self.text, self.selection.anchor)
+        let has_sel = anch != cur
+        let r = self.selection.range()
+
+        // Non-Shift collapse on directional keys without stepping an extra character (`jihuayu/text` parity)
+        if has_sel && !extend_selection {
+            match cmd {
+                .Left | .Up | .LineStart => {
+                    self.selection = EditorSelectionState.collapsed(r.begin)
+                    self.preferred_column_cols = -1
+                    return self
+                },
+                .Right | .Down | .LineEnd => {
+                    self.selection = EditorSelectionState.collapsed(r.end)
+                    self.preferred_column_cols = -1
+                    return self
+                },
+                _ => {},
+            }
+        }
+
+        let target: i64 = match cmd {
+            .Left => {
+                self.preferred_column_cols = -1
+                prev_grapheme_boundary(self.text, cur)
+            },
+            .Right => {
+                self.preferred_column_cols = -1
+                next_grapheme_boundary(self.text, cur)
+            },
+            .WordLeft => {
+                self.preferred_column_cols = -1
+                step_word_left(self.text, cur)
+            },
+            .WordRight => {
+                self.preferred_column_cols = -1
+                step_word_right(self.text, cur)
+            },
+            .LineStart => {
+                self.preferred_column_cols = -1
+                line_range_at(self.text, cur, false).begin
+            },
+            .LineEnd => {
+                self.preferred_column_cols = -1
+                line_range_at(self.text, cur, false).end
+            },
+            .DocumentStart => {
+                self.preferred_column_cols = -1
+                0
+            },
+            .DocumentEnd => {
+                self.preferred_column_cols = -1
+                n
+            },
+            .Up => {
+                let cur_line = line_range_at(self.text, cur, false)
+                let goal = if self.preferred_column_cols >= 0 {
+                    self.preferred_column_cols
+                } else {
+                    display_cols_between(self.text, cur_line.begin, cur)
+                }
+                self.preferred_column_cols = goal
+                if cur_line.begin <= 0 {
+                    0
+                } else {
+                    let prev_end = cur_line.begin - 1
+                    let prev_line = line_range_at(self.text, prev_end, false)
+                    clamp_grapheme_boundary(self.text, byte_at_display_col(self.text, prev_line.begin, prev_line.end, goal))
+                }
+            },
+            .Down => {
+                let cur_line = line_range_at(self.text, cur, false)
+                let goal = if self.preferred_column_cols >= 0 {
+                    self.preferred_column_cols
+                } else {
+                    display_cols_between(self.text, cur_line.begin, cur)
+                }
+                self.preferred_column_cols = goal
+                if cur_line.end >= n {
+                    n
+                } else {
+                    let next_start = cur_line.end + 1
+                    let next_line = line_range_at(self.text, next_start, false)
+                    clamp_grapheme_boundary(self.text, byte_at_display_col(self.text, next_line.begin, next_line.end, goal))
+                }
+            },
+        }
+
+        if extend_selection {
+            self.selection = EditorSelectionState { anchor: anch, cursor: target }
+        } else {
+            self.selection = EditorSelectionState.collapsed(target)
+        }
+        return self
+    }
+
+    /// Copies the active selection (works in both editable and `read_only` modes).
+    /// With `EmptySelectionCopyPolicy.NoOp` (default), returns `None` when selection is empty so the
+    /// user's clipboard is never clobbered; with `.WholeLine`, copies the active line + `\n`.
+    pub fn copy_selected(self, policy: EmptySelectionCopyPolicy) -> Option[String] {
+        if !self.selection.is_collapsed() {
+            return Some(slice_utf8_range(self.text, self.selection.range()))
+        }
+        return match policy {
+            .NoOp => None,
+            .WholeLine => {
+                if str_byte_len(self.text) == 0 { return None }
+                let lr = line_range_at(self.text, self.selection.cursor, true)
+                let raw = slice_utf8_range(self.text, lr)
+                let rn = str_byte_len(raw)
+                if rn > 0 && str_byte_at(raw, rn - 1) == 10 {
+                    Some(raw)
+                } else {
+                    Some(raw + "\n")
+                }
+            },
+        }
+    }
+
+    /// Cuts the active selection (or whole line under `.WholeLine`), blocked when `read_only == true`.
+    pub fn cut_selected(mut self, policy: EmptySelectionCopyPolicy) -> (TextEditSession, Option[String]) {
+        if self.read_only { return (self, None) }
+        if !self.selection.is_collapsed() {
+            let r = self.selection.range()
+            let copied = slice_utf8_range(self.text, r)
+            self.text = splice_utf8_range(self.text, r, "")
+            self.selection = EditorSelectionState.collapsed(r.begin)
+            self.preferred_column_cols = -1
+            return (self, Some(copied))
+        }
+        match policy {
+            .NoOp => { return (self, None) },
+            .WholeLine => {
+                if str_byte_len(self.text) == 0 { return (self, None) }
+                let lr = line_range_at(self.text, self.selection.cursor, true)
+                let raw = slice_utf8_range(self.text, lr)
+                let rn = str_byte_len(raw)
+                let copied = if rn > 0 && str_byte_at(raw, rn - 1) == 10 { raw } else { raw + "\n" }
+                self.text = splice_utf8_range(self.text, lr, "")
+                self.selection = EditorSelectionState.collapsed(clamp_utf8_char_boundary(self.text, lr.begin))
+                self.preferred_column_cols = -1
+                return (self, Some(copied))
+            },
+        }
+    }
+
+    /// Updates IME preedit. When the IME sends an empty preedit string right before `commit_text`,
+    /// preserves `pending_ime_commit_range` so `commit_text` still replaces the original selection
+    /// (`jihuayu/text` `clear_ime_preedit_keep_commit_range`).
+    pub fn set_ime_preedit(mut self, preedit: String, caret_byte: i64) -> TextEditSession {
+        if self.read_only { return self }
+        if str_byte_len(preedit) == 0 {
+            if let Some(active_range) = self.preedit_range {
+                self.pending_ime_commit_range = Some(active_range)
+            }
+            self.preedit_text = ""
+            self.preedit_caret_byte = 0
+            self.preedit_range = None
+            return self
+        }
+        let rep = self.preedit_range ?? self.pending_ime_commit_range ?? self.selection.range()
+        self.preedit_range = Some(rep)
+        self.pending_ime_commit_range = None
+        self.preedit_text = preedit
+        self.preedit_caret_byte = clamp_byte_offset(caret_byte, 0, str_byte_len(preedit))
+        return self
+    }
+
+    /// Commits typed, pasted, or IME-finalized text into the buffer (normalizing `\r\n` / `\r`).
+    pub fn commit_text(mut self, inserted: String) -> TextEditSession {
+        if self.read_only { return self }
+        let target = self.preedit_range ?? self.pending_ime_commit_range ?? self.selection.range()
+        self.preedit_text = ""
+        self.preedit_caret_byte = 0
+        self.preedit_range = None
+        self.pending_ime_commit_range = None
+        let clean = normalize_inserted_text(inserted, self.single_line)
+        self.text = splice_utf8_range(self.text, target, clean)
+        self.selection = EditorSelectionState.after_edit(target, str_byte_len(clean))
+        self.preferred_column_cols = -1
+        return self
     }
 }
 

@@ -1,0 +1,350 @@
+//! Comprehensive verification suite for Desktop SDK v1.1:
+//! 1. `jihuayu/text`-modeled ergonomic selection, multi-click script word/paragraph segmentation,
+//!    4px drag threshold, directional collapse, sticky goal column, IME commit range & clean Copy/Cut
+//! 2. Zero-PAL portable `VirtualDataTable`, `MonoCodeSurface` & `DiffSurface` (scroll-blit + pane copy)
+//! 3. `KOV-1611` layered `TextShaper` / `ShapedRun` fast-path vs pluggable Complex/BiDi slow-path
+//! 4. 5-platform `VirtualAX` on-demand guard & flag encoding
+
+import std.collections.{Vec}
+import x.ui.{
+    AccessibilityBounds,
+    AccessibilityState,
+    DataTable,
+    DataTableProps,
+    FontInstance,
+    FontSpec,
+    ListItems,
+    ReactiveGraph,
+    Role,
+    Rx,
+    SortState,
+    TableColumn,
+    TableRow,
+    VAX_FLAG_CLICKABLE,
+    VAX_FLAG_DISABLED,
+    VAX_FLAG_FOCUSED,
+    VAX_FLAG_SELECTED,
+    VirtualAccessNode,
+    WriteCtx,
+    encode_scalar_utf8,
+    encode_virtual_ax_flags,
+}
+import x.ui.behaviors.listbox.{VirtualDataSource}
+import x.ui.surfaces.diff_surface.{
+    DiffCopyPane,
+    DiffSurface,
+    DiffSurfaceRow,
+    DiffWordSpan,
+    extract_diff_copy_text,
+}
+import x.ui.surfaces.mono_code_surface.{
+    MonoCodeLine,
+    MonoCodeSurface,
+    MonoWordHighlight,
+}
+import x.ui.surfaces.types.{SurfaceThemeTokens}
+import x.ui.text_shaper.{
+    ComplexScriptPolicy,
+    ScriptComplexity,
+    ShapedGlyphCluster,
+    ShapedRun,
+    TextDirection,
+    TextShaper,
+    caret_x_in_shaped_runs,
+    classify_text_fast_path,
+    destroy_shaped_runs,
+    hit_test_shaped_runs_ltr,
+}
+import x.ui.workbench.data_table.{VirtualDataTable, VirtualTableProps}
+import x.ui.workbench.diff_state.{DiffMode, DiffRowKind}
+import x.ui.workbench.editor_state.{
+    CaretMoveCommand,
+    EmptySelectionCopyPolicy,
+    PointerSelectionState,
+    SelectionLanguage,
+    TextEditSession,
+    TripleClickMode,
+    clamp_grapheme_boundary,
+    detect_selection_language,
+    hit_test_mono_line_byte,
+    paragraph_range_at,
+    slice_utf8_range,
+    utf16_to_utf8_checked,
+    word_range_at,
+}
+
+fn test_jihuayu_text_word_paragraph_and_utf16_boundaries() -> void {
+    // 1. Trailing-edge word fallback (`word_cursor_offset`): offset 5 (on `,`) selects `hello`, offset 6 -> None.
+    let sample = "hello, 世界foo_99かな한글"
+    let w_edge = word_range_at(sample, 5) ?? { assert_msg(false, "trailing edge word"); return }
+    assert_eq(slice_utf8_range(sample, w_edge), "hello")
+    assert_msg(word_range_at(sample, 6).is_none(), "space after comma should not select word")
+
+    // 2. Script-homogeneous segmentation: Han ("世界"), Latin ("foo_99"), Kana ("かな"), Hangul ("한글").
+    let w_han = word_range_at(sample, 7) ?? { assert_msg(false, "han word"); return }
+    assert_eq(slice_utf8_range(sample, w_han), "世界")
+    let w_lat = word_range_at(sample, 13) ?? { assert_msg(false, "latin word"); return }
+    assert_eq(slice_utf8_range(sample, w_lat), "foo_99")
+    let w_kana = word_range_at(sample, 19) ?? { assert_msg(false, "kana word"); return }
+    assert_eq(slice_utf8_range(sample, w_kana), "かな")
+    let w_hangul = word_range_at(sample, 25) ?? { assert_msg(false, "hangul word"); return }
+    assert_eq(slice_utf8_range(sample, w_hangul), "한글")
+
+    // 3. Language detection window (`zh-Hans` vs `zh-Hant` vs `en-US`).
+    assert_msg(detect_selection_language("这里支持简体中文选区与复制编辑", 6) == SelectionLanguage.SimplifiedChinese, "zh-Hans")
+    assert_msg(detect_selection_language("這裡支援繁體中文選區與複製編輯", 6) == SelectionLanguage.TraditionalChinese, "zh-Hant")
+    assert_msg(detect_selection_language(" ergonomic selection & copy ", 4) == SelectionLanguage.English, "en-US")
+
+    // 4. Paragraph segmentation (`\n\n` delimited with trimmed edges).
+    let paras = "first line\nsecond line\n\nthird para\n\nfourth"
+    let p0 = paragraph_range_at(paras, 3) ?? { assert_msg(false, "para 0"); return }
+    assert_eq(slice_utf8_range(paras, p0), "first line\nsecond line")
+    let p1 = paragraph_range_at(paras, 26) ?? { assert_msg(false, "para 1"); return }
+    assert_eq(slice_utf8_range(paras, p1), "third para")
+
+    // 5. UTF-16 mid-surrogate rejection & UAX #29 ZWJ grapheme boundary clamping.
+    let rocket = "a🚀b" // 'a' (1B, 1u16), '🚀' (4B, 2u16), 'b' (1B, 1u16)
+    assert_eq(utf16_to_utf8_checked(rocket, 0) ?? -1, 0)
+    assert_eq(utf16_to_utf8_checked(rocket, 1) ?? -1, 1)
+    assert_msg(utf16_to_utf8_checked(rocket, 2).is_none(), "mid-surrogate UTF-16 offset must return None")
+    assert_eq(utf16_to_utf8_checked(rocket, 3) ?? -1, 5)
+    let family = "x👨‍👩‍👧y"
+    // Clamping inside the middle of the ZWJ family sequence snaps back to byte 1 (start of emoji cluster)!
+    assert_eq(clamp_grapheme_boundary(family, 6), 1)
+}
+
+fn test_pointer_drag_threshold_multiclick_and_hit_test() -> void {
+    // 1. Midpoint glyph hit-test + horizontal overflow clamping.
+    let line = "abcd" // cell_w = 8.0 -> 'a'=[0..8), 'b'=[8..16)
+    assert_msg(hit_test_mono_line_byte(-5.0, 8.0, line, false).is_none(), "negative gutter rejected on initial press")
+    assert_eq(hit_test_mono_line_byte(-5.0, 8.0, line, true) ?? -1, 0)
+    assert_eq(hit_test_mono_line_byte(3.5, 8.0, line, false) ?? -1, 0) // left half of 'a' -> 0
+    assert_eq(hit_test_mono_line_byte(4.5, 8.0, line, false) ?? -1, 1) // right half of 'a' -> 1
+    assert_eq(hit_test_mono_line_byte(999.0, 8.0, line, true) ?? -1, 4)
+
+    // 2. 4px * scale drag threshold & 500ms multi-click 1 -> 2 (word) -> 3 (paragraph) + word-snap drag!
+    let doc = "alpha beta_two gamma\n\nsecond paragraph"
+    let mut ps = PointerSelectionState.create()
+    // Single click at 'beta_two' (offset 7), dpi_scale = 2.0 -> threshold = 8.0px!
+    ps = ps.on_primary_press(doc, 7, 100.0, 20.0, 1000, 2.0, false, TripleClickMode.Paragraph)
+    assert_msg(ps.selection.is_collapsed() && ps.click_count == 1, "click 1 collapsed")
+    // Move by 6.0px (< 8.0px scaled threshold) -> must NOT start dragging!
+    ps = ps.on_pointer_move(doc, 15, 105.0, 23.0, 2.0)
+    assert_msg(!ps.is_dragging_selection && ps.selection.is_collapsed(), "sub-threshold jitter ignored")
+    ps = ps.on_primary_release()
+
+    // Second click within 500ms & 8px on same word -> selects "beta_two" (6..14) and enables word-snap drag!
+    ps = ps.on_primary_press(doc, 9, 103.0, 21.0, 1280, 2.0, false, TripleClickMode.Paragraph)
+    assert_eq(ps.click_count, 2)
+    assert_eq(slice_utf8_range(doc, ps.selection.range()), "beta_two")
+    // Drag backward to 'alpha' (offset 2, moved 30px >= 8px) -> snaps whole word "alpha beta_two"!
+    ps = ps.on_pointer_move(doc, 2, 70.0, 21.0, 2.0)
+    assert_msg(ps.is_dragging_selection, "word drag active")
+    assert_eq(slice_utf8_range(doc, ps.selection.range()), "alpha beta_two")
+    ps = ps.on_primary_release()
+
+    // Right-click preserves active non-empty selection while cancelling drag/click sequence!
+    ps = ps.on_secondary_press(doc, 18)
+    assert_eq(slice_utf8_range(doc, ps.selection.range()), "alpha beta_two")
+
+    // Fresh 1 -> 2 -> 3 triple click selects full paragraph ("alpha beta_two gamma")!
+    ps = ps.on_primary_press(doc, 7, 100.0, 20.0, 2000, 1.0, false, TripleClickMode.Paragraph)
+    ps = ps.on_primary_release()
+    ps = ps.on_primary_press(doc, 8, 101.0, 20.0, 2150, 1.0, false, TripleClickMode.Paragraph)
+    ps = ps.on_primary_release()
+    ps = ps.on_primary_press(doc, 8, 101.0, 20.0, 2300, 1.0, false, TripleClickMode.Paragraph)
+    assert_eq(ps.click_count, 3)
+    assert_eq(slice_utf8_range(doc, ps.selection.range()), "alpha beta_two gamma")
+}
+
+@io
+fn test_keyboard_collapse_sticky_column_ime_and_copy() -> void {
+    // 1. Directional collapse without extra character step vs Shift anchor-preserving extension.
+    let mut ed = TextEditSession.create("0123456789\nab\n0123456789", false, false)
+    ed.selection.anchor = 8
+    ed.selection.cursor = 3 // backward selection [3..8)
+    let mut left_ed = ed
+    left_ed = left_ed.move_caret(CaretMoveCommand.Left, false)
+    assert_msg(left_ed.selection.is_collapsed() && left_ed.selection.cursor == 3, "Left collapses to begin")
+    let mut right_ed = ed
+    right_ed = right_ed.move_caret(CaretMoveCommand.Right, false)
+    assert_msg(right_ed.selection.is_collapsed() && right_ed.selection.cursor == 8, "Right collapses to end")
+
+    // Shift+Right extends from original anchor (8) while moving cursor (3 -> 4)!
+    let mut shift_ed = ed
+    shift_ed = shift_ed.move_caret(CaretMoveCommand.Right, true)
+    assert_eq(shift_ed.selection.anchor, 8)
+    assert_eq(shift_ed.selection.cursor, 4)
+
+    // 2. Sticky vertical goal column across Long (col 7) -> Short ("ab", clamps col 2) -> Long (restores col 7!).
+    let mut col_ed = TextEditSession.create("0123456789\nab\nabcdefghij", false, false)
+    col_ed.selection.anchor = 7
+    col_ed.selection.cursor = 7
+    col_ed = col_ed.move_caret(CaretMoveCommand.Down, false)
+    assert_eq(col_ed.selection.cursor, 13) // end of "ab"
+    col_ed = col_ed.move_caret(CaretMoveCommand.Down, false)
+    assert_eq(col_ed.selection.cursor, 21) // column 7 on "abcdefghij" (14 + 7 = 21)!
+
+    // 3. Empty-selection Copy policy (`NoOp` vs `WholeLine`), read-only safety, CRLF normalization & IME preedit commit range.
+    assert_msg(col_ed.copy_selected(EmptySelectionCopyPolicy.NoOp).is_none(), "NoOp preserves clipboard on empty selection")
+    assert_eq(col_ed.copy_selected(EmptySelectionCopyPolicy.WholeLine) ?? "", "abcdefghij\n")
+
+    let mut ro = TextEditSession.create("secret value", true, false)
+    ro = ro.select_all()
+    assert_eq(ro.copy_selected(EmptySelectionCopyPolicy.NoOp) ?? "", "secret value")
+    let (ro_after_cut, cut_res) = ro.cut_selected(EmptySelectionCopyPolicy.NoOp)
+    assert_msg(cut_res.is_none() && ro_after_cut.text == "secret value", "read_only blocks cut")
+
+    let mut ime = TextEditSession.create("fn old_name() {}", false, true)
+    ime.selection.anchor = 3
+    ime.selection.cursor = 11 // "old_name"
+    ime = ime.set_ime_preedit("xin", 3)
+    ime = ime.set_ime_preedit("", 0) // engine clears preedit immediately before commit
+    ime = ime.commit_text("new_name\r\nv2") // single_line normalizes \r\n -> ' '
+    assert_eq(ime.text, "fn new_name v2() {}")
+}
+
+@io
+fn test_portable_surfaces_table_shaper_and_vax() -> void {
+    let mut graph = ReactiveGraph.create()
+    defer graph.destroy()
+    graph.with_write(|write: WriteCtx| {
+        // 1. Both DataTable & VirtualDataTable construct cleanly without PAL.
+        let cols = ListItems[TableColumn] {
+            len: 2,
+            at: |i| if i == 0 { TableColumn { key: "k", title: "Key", width: 80 } } else { TableColumn { key: "v", title: "Val", width: 160 } },
+        }
+        let rows = ListItems[TableRow] {
+            len: 2,
+            at: |i| TableRow { id: i, cells: ListItems[String] { len: 2, at: |c| if c == 0 { "k" } else { "v" } } },
+        }
+        let dt = DataTable(DataTableProps {
+            columns: cols,
+            rows: Rx.const (rows),
+            sort: Rx.const (SortState {}),
+            sort_column: Rx.const (-1),
+            sort_ascending: Rx.const (true),
+        }.bind(write))
+        let vdt = VirtualDataTable(VirtualTableProps {
+            source: VirtualDataSource[TableRow, i64] { items: rows, key: |r: TableRow| r.id },
+            columns: cols,
+        })
+        assert_msg(dt.role == Role.Table && vdt.role == Role.Table, "DataTable and VirtualDataTable roles")
+
+        // 2. MonoCodeSurface hit-test + gutter-free copy & DiffSurface pane-clean copy.
+        let theme = SurfaceThemeTokens {}
+        let mcs = MonoCodeSurface.create(40, 4, 5, 13.0, 1.0)
+        let lines: [2]MonoCodeLine = [
+            MonoCodeLine { line_number: 10, text: "let x = 1;" },
+            MonoCodeLine { line_number: 11, text: "let y = 2;" },
+        ]
+        let no_hi: [0]MonoWordHighlight = []
+        assert_msg(mcs.render_window(10, lines[0..2], no_hi[0..0], theme), "mcs draw")
+        let gutter_hit = mcs.hit_test_code_offset(4.0, 4.0, lines[0..2], false)
+        assert_msg(gutter_hit.is_none(), "clicking line-number gutter does not trigger code selection")
+        mcs.destroy()
+
+        let ds = DiffSurface.create(60, 6, 4, 13.0, 1.0)
+        let drows = Vec[DiffSurfaceRow].new()
+        let empty_l = Vec[DiffWordSpan].new()
+        let empty_r = Vec[DiffWordSpan].new()
+        drows.push(DiffSurfaceRow {
+            row_index: 0, kind: DiffRowKind.HunkHeader, heading: "@@ -1 +1 @@",
+            left_spans: empty_l, right_spans: empty_r,
+        })
+        let l1 = Vec[DiffWordSpan].new()
+        l1.push(DiffWordSpan { text: "old_a()", changed: true })
+        let r1 = Vec[DiffWordSpan].new()
+        r1.push(DiffWordSpan { text: "new_b()", changed: true })
+        drows.push(DiffSurfaceRow {
+            row_index: 1, kind: DiffRowKind.Modified, old_line_no: 1, new_line_no: 1,
+            left_spans: l1, right_spans: r1,
+        })
+        assert_eq(extract_diff_copy_text(drows, 0, 1, DiffCopyPane.UnifiedClean), "new_b()")
+        assert_eq(extract_diff_copy_text(drows, 0, 1, DiffCopyPane.LeftOldOnly), "old_a()")
+        assert_eq(extract_diff_copy_text(drows, 0, 1, DiffCopyPane.RightNewOnly), "new_b()")
+        empty_l.destroy()
+        empty_r.destroy()
+        l1.destroy()
+        r1.destroy()
+        drows.destroy()
+        ds.destroy()
+
+        // 3. KOV-1611 TextShaper fast-path vs CoreFastPathOnly degraded fallback vs ExternalExtensionShaper hook.
+        let fb = Vec[String].new()
+        fb.push("Noto Sans CJK SC")
+        let font = FontInstance.create(FontSpec { primary_family: "JetBrains Mono", fallbacks: fb, size_pt: 13.0, dpi_scale: 1.0, monospace: true })
+        let core_shaper = TextShaper.create_default(font)
+        let r_fast = core_shaper.shape_line("code 中文 🚀")
+        assert_msg(r_fast.len() == 1 && core_shaper.fast_path_calls() == 1 && core_shaper.degraded_complex_runs() == 0, "fast path")
+        assert_msg((hit_test_shaped_runs_ltr(r_fast, caret_x_in_shaped_runs(r_fast, 5) + 1.0, false) ?? 0) == 5, "fast path hit test")
+        destroy_shaped_runs(r_fast)
+
+        let heb = "id=" + encode_scalar_utf8(0x05d0) + encode_scalar_utf8(0x05d1)
+        assert_msg(classify_text_fast_path(heb).complexity == ScriptComplexity.ComplexOrBidi, "Hebrew detected as ComplexOrBidi")
+        let r_deg = core_shaper.shape_line(heb)
+        assert_msg(r_deg.len() == 2 && core_shaper.degraded_complex_runs() == 1 && r_deg.index_get(1).degraded_complex_fallback, "CoreFastPathOnly degrades cleanly")
+        destroy_shaped_runs(r_deg)
+
+        let ext_shaper = TextShaper.with_slow_path(
+            font,
+            ComplexScriptPolicy.ExternalExtensionShaper,
+            Some(|txt: String, b0: u32, b1: u32, f: FontInstance| {
+                let cls = Vec[ShapedGlyphCluster].new()
+                let gm = f.grid_metrics()
+                cls.push(ShapedGlyphCluster {
+                    byte_start: b0, byte_end: b1, first_scalar: 0x05d0,
+                    advance_px: gm.cell_w_px * 2.0, cell_columns: 2,
+                    tier: f.measure_cluster("a", |_| 1).tier,
+                    direction: TextDirection.Rtl, is_contextual_shaped: true,
+                })
+                return Some(ShapedRun {
+                    byte_start: b0, byte_end: b1, direction: TextDirection.Rtl,
+                    font_cache_key: f.cache_key(), resolved_family: "Ext-BiDi-Shaper",
+                    tier: f.measure_cluster("a", |_| 1).tier,
+                    advance_px: gm.cell_w_px * 2.0, line_height_px: gm.cell_h_px,
+                    baseline_px: gm.baseline_px, used_slow_path: true, clusters: cls,
+                })
+            }),
+        )
+        let r_ext = ext_shaper.shape_line(heb)
+        assert_msg(r_ext.len() == 2 && ext_shaper.slow_path_calls() == 1 && r_ext.index_get(1).used_slow_path, "ExternalExtensionShaper invoked on BiDi tail")
+        destroy_shaped_runs(r_ext)
+        core_shaper.destroy()
+        ext_shaper.destroy()
+        font.destroy()
+        fb.destroy()
+
+        // 4. 5-Platform VirtualAX lazy demand guard & flag encoding.
+        assert_eq(encode_virtual_ax_flags(true, true, true, true), VAX_FLAG_CLICKABLE | VAX_FLAG_FOCUSED | VAX_FLAG_SELECTED | VAX_FLAG_DISABLED)
+        let mut ax = AccessibilityState.create(write)
+        let hits = Vec[i64].new()
+        defer hits.destroy()
+        let prov = || {
+            hits.push(1)
+            return ListItems[VirtualAccessNode] {
+                len: 1,
+                at: |_| VirtualAccessNode {
+                    stable_key: "cell-0", role: Role.Cell, label: "Cell 0",
+                    focused: true, selected: true,
+                    bounds_in_surface: AccessibilityBounds { x: 0.0, y: 0.0, w: 60.0, h: 20.0 },
+                },
+            }
+        }
+        assert_eq(ax.project_on_demand(write, prov).len, 0)
+        assert_eq(hits.len(), 0)
+        ax.set_active(write, true)
+        let live = ax.project_on_demand(write, prov)
+        assert_eq(live.len, 1)
+        assert_eq(hits.len(), 1)
+        assert_eq(live.at(0).host_flags(), VAX_FLAG_FOCUSED | VAX_FLAG_SELECTED)
+    })
+}
+
+fn main() -> void {
+    test_jihuayu_text_word_paragraph_and_utf16_boundaries()
+    test_pointer_drag_threshold_multiclick_and_hit_test()
+    test_keyboard_collapse_sticky_column_ime_and_copy()
+    test_portable_surfaces_table_shaper_and_vax()
+    println("Desktop SDK v1.1 surfaces, jihuayu/text selection & copy, KOV-1611 shaper, and VirtualAX tests passed")
+}
