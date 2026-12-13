@@ -5,7 +5,8 @@
 
 package x.ui.workbench.dock_model
 
-import std.collections.{Vec}
+import std.collections.{SlotKey, SlotMap, Vec}
+import x.ui.effects.{io}
 
 pub enum DockAxis {
     Horizontal,
@@ -137,5 +138,391 @@ impl TabGroupState {
             self.set_active(n - 1)
         }
         return true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Desktop SDK Dock Workspace: Stable Content IDs, Drag Capture,
+// Keyboard Split/Tab Navigation & Host-Vetoable Close Intents (`KOV-1581`)
+// Strictly generic UI contracts with zero product-specific domain enums.
+// ---------------------------------------------------------------------------
+
+pub type DockContentId = u64
+pub type DockSlotId = u32
+
+pub enum DockCloseDecision {
+    AllowDetachLayout,
+    VetoKeepOpen,
+}
+
+pub struct DockCloseIntent {
+    pub slot_id: DockSlotId,
+    pub content_id: DockContentId,
+}
+
+pub enum DockNavKey {
+    NextSplit,
+    PrevSplit,
+    NextTab,
+    PrevTab,
+}
+
+pub enum DockLayoutEventKind {
+    SplitRatioChanged,
+    SashDragStarted,
+    SashDragEnded,
+    ContentMoved,
+    ContentActivated,
+    FocusSlotChanged,
+    CloseRequested,
+    CloseVetoed,
+    ContentDetachedFromLayout,
+}
+
+pub struct DockLayoutEvent {
+    pub kind: DockLayoutEventKind,
+    pub slot_id: DockSlotId = 0,
+    pub target_slot_id: DockSlotId = 0,
+    pub content_id: DockContentId = 0,
+    pub split_ratio: f64 = 0.5,
+}
+
+struct RegisteredDockContent {
+    id: DockContentId,
+    title: String,
+}
+
+struct DockWorkspaceState {
+    axis: DockAxis = DockAxis.Horizontal,
+    split_ratio: f64 = 0.35,
+    divider_px: f64 = 6.0,
+    sash_captured: bool = false,
+    sash_drag_origin_px: f64 = 0.0,
+    sash_drag_start_ratio: f64 = 0.35,
+    focused_slot: DockSlotId = 1,
+    first_tabs: TabGroupState,
+    second_tabs: TabGroupState,
+    contents: Vec[RegisteredDockContent],
+    events: Vec[DockLayoutEvent],
+}
+
+pub struct PublicDockWorkspace {
+    store: SlotMap[DockWorkspaceState],
+    key: SlotKey,
+}
+
+impl PublicDockWorkspace {
+    @io
+    pub fn create(axis: DockAxis, initial_ratio: f64) -> PublicDockWorkspace {
+        let store = SlotMap[DockWorkspaceState].with_capacity(1)
+        let key = store.insert(DockWorkspaceState {
+            axis: axis,
+            split_ratio: clamp_split_ratio(initial_ratio),
+            sash_drag_start_ratio: clamp_split_ratio(initial_ratio),
+            first_tabs: TabGroupState.create(),
+            second_tabs: TabGroupState.create(),
+            contents: Vec[RegisteredDockContent].new(),
+            events: Vec[DockLayoutEvent].new(),
+        })
+        return PublicDockWorkspace { store: store, key: key }
+    }
+
+    // Content lifecycle is independent from layout slots: registering or detaching
+    // from a split never destroys content unless `unregister_content` is called.
+    @io
+    pub fn register_content(self, content_id: DockContentId, title: String) -> bool {
+        if content_id == 0 { return false }
+        let mut st = self.store.get(self.key) ?? { return false }
+        let mut i: i64 = 0
+        while i < st.contents.len() {
+            if st.contents.index_get(i).id == content_id {
+                let _ = st.contents.set(i, RegisteredDockContent { id: content_id, title: title })
+                let _ = self.store.set(self.key, st)
+                return true
+            }
+            i += 1
+        }
+        st.contents.push(RegisteredDockContent { id: content_id, title: title })
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    pub fn is_content_registered(self, content_id: DockContentId) -> bool {
+        let st = self.store.get(self.key) ?? { return false }
+        let mut i: i64 = 0
+        while i < st.contents.len() {
+            if st.contents.index_get(i).id == content_id { return true }
+            i += 1
+        }
+        return false
+    }
+
+    @io
+    pub fn unregister_content(self, content_id: DockContentId) -> bool {
+        let mut st = self.store.get(self.key) ?? { return false }
+        let _ = st.first_tabs.close_tab(content_id)
+        let _ = st.second_tabs.close_tab(content_id)
+        let mut found = false
+        let mut i: i64 = 0
+        while i < st.contents.len() {
+            if st.contents.index_get(i).id == content_id {
+                let _ = st.contents.remove(i)
+                found = true
+                break
+            }
+            i += 1
+        }
+        let _ = self.store.set(self.key, st)
+        return found
+    }
+
+    @io
+    pub fn mount_in_slot(self, slot_id: DockSlotId, content_id: DockContentId) -> bool {
+        if (slot_id != 1 && slot_id != 2) || !self.is_content_registered(content_id) {
+            return false
+        }
+        let mut st = self.store.get(self.key) ?? { return false }
+        if slot_id == 1 {
+            let _ = st.first_tabs.open_tab(content_id)
+        } else {
+            let _ = st.second_tabs.open_tab(content_id)
+        }
+        st.events.push(DockLayoutEvent {
+            kind: DockLayoutEventKind.ContentActivated,
+            slot_id: slot_id,
+            content_id: content_id,
+            split_ratio: st.split_ratio,
+        })
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    pub fn active_content(self, slot_id: DockSlotId) -> Option[DockContentId] {
+        let st = self.store.get(self.key) ?? { return None }
+        let group = if slot_id == 1 { st.first_tabs } else if slot_id == 2 { st.second_tabs } else { return None }
+        let idx = group.active_index()
+        if idx < 0 || idx >= group.count() { return None }
+        return Some(group.tabs.index_get(idx))
+    }
+
+    pub fn split_ratio(self) -> f64 {
+        let st = self.store.get(self.key) ?? { return 0.5 }
+        return st.split_ratio
+    }
+
+    pub fn compute_geometry(self, bounds: DockRect) -> SplitPair {
+        let st = self.store.get(self.key) ?? {
+            return split_dock_rect(bounds, DockAxis.Horizontal, 0.5, 6.0)
+        }
+        return split_dock_rect(bounds, st.axis, st.split_ratio, st.divider_px)
+    }
+
+    pub fn sash_captured(self) -> bool {
+        let st = self.store.get(self.key) ?? { return false }
+        return st.sash_captured
+    }
+
+    @io
+    pub fn begin_sash_drag(self, pointer_axis_px: f64) -> void {
+        if let Some(mut st) = self.store.get(self.key) {
+            st.sash_captured = true
+            st.sash_drag_origin_px = pointer_axis_px
+            st.sash_drag_start_ratio = st.split_ratio
+            st.events.push(DockLayoutEvent {
+                kind: DockLayoutEventKind.SashDragStarted,
+                split_ratio: st.split_ratio,
+            })
+            let _ = self.store.set(self.key, st)
+        }
+    }
+
+    @io
+    pub fn update_sash_drag(self, pointer_axis_px: f64, total_extent_px: f64) -> f64 {
+        let mut st = self.store.get(self.key) ?? { return 0.5 }
+        if !st.sash_captured || total_extent_px <= st.divider_px {
+            return st.split_ratio
+        }
+        let usable = total_extent_px - st.divider_px
+        let delta_ratio = (pointer_axis_px - st.sash_drag_origin_px) / usable
+        let next_ratio = clamp_split_ratio(st.sash_drag_start_ratio + delta_ratio)
+        st.split_ratio = next_ratio
+        st.events.push(DockLayoutEvent {
+            kind: DockLayoutEventKind.SplitRatioChanged,
+            split_ratio: next_ratio,
+        })
+        let _ = self.store.set(self.key, st)
+        return next_ratio
+    }
+
+    @io
+    pub fn end_sash_drag(self) -> void {
+        if let Some(mut st) = self.store.get(self.key) {
+            if st.sash_captured {
+                st.sash_captured = false
+                st.events.push(DockLayoutEvent {
+                    kind: DockLayoutEventKind.SashDragEnded,
+                    split_ratio: st.split_ratio,
+                })
+                let _ = self.store.set(self.key, st)
+            }
+        }
+    }
+
+    // Drag content across split slots without destroying or recreating content state.
+    @io
+    pub fn drag_move_content(
+        self, from_slot: DockSlotId, to_slot: DockSlotId, content_id: DockContentId,
+    ) -> bool {
+        if from_slot == to_slot || (from_slot != 1 && from_slot != 2) || (to_slot != 1 && to_slot != 2) {
+            return false
+        }
+        let mut st = self.store.get(self.key) ?? { return false }
+        let removed = if from_slot == 1 {
+            st.first_tabs.close_tab(content_id)
+        } else {
+            st.second_tabs.close_tab(content_id)
+        }
+        if !removed { return false }
+        if to_slot == 1 {
+            let _ = st.first_tabs.open_tab(content_id)
+        } else {
+            let _ = st.second_tabs.open_tab(content_id)
+        }
+        st.focused_slot = to_slot
+        st.events.push(DockLayoutEvent {
+            kind: DockLayoutEventKind.ContentMoved,
+            slot_id: from_slot,
+            target_slot_id: to_slot,
+            content_id: content_id,
+            split_ratio: st.split_ratio,
+        })
+        let _ = self.store.set(self.key, st)
+        return true
+    }
+
+    pub fn focused_slot(self) -> DockSlotId {
+        let st = self.store.get(self.key) ?? { return 1 }
+        return st.focused_slot
+    }
+
+    @io
+    pub fn navigate_key(self, nav: DockNavKey) -> DockSlotId {
+        let mut st = self.store.get(self.key) ?? { return 1 }
+        match nav {
+            DockNavKey.NextSplit | DockNavKey.PrevSplit => {
+                st.focused_slot = if st.focused_slot == 1 { 2 } else { 1 }
+                st.events.push(DockLayoutEvent {
+                    kind: DockLayoutEventKind.FocusSlotChanged,
+                    slot_id: st.focused_slot,
+                    split_ratio: st.split_ratio,
+                })
+            },
+            DockNavKey.NextTab | DockNavKey.PrevTab => {
+                let grp = if st.focused_slot == 1 { st.first_tabs } else { st.second_tabs }
+                let n = grp.count()
+                if n > 1 {
+                    let cur = grp.active_index()
+                    let next_idx = match nav {
+                        DockNavKey.NextTab => (cur + 1) % n,
+                        _ => (cur + n - 1) % n,
+                    }
+                    let cid = grp.tabs.index_get(next_idx)
+                    let _ = grp.activate(cid)
+                    st.events.push(DockLayoutEvent {
+                        kind: DockLayoutEventKind.ContentActivated,
+                        slot_id: st.focused_slot,
+                        content_id: cid,
+                        split_ratio: st.split_ratio,
+                    })
+                }
+            },
+        }
+        let f = st.focused_slot
+        let _ = self.store.set(self.key, st)
+        return f
+    }
+
+    // Request closing a layout tab via host-vetoable intent.
+    // Even when `AllowDetachLayout` is returned, the registered content stays alive
+    // until the consumer explicitly calls `unregister_content`.
+    @io
+    pub fn request_close(
+        self,
+        slot_id: DockSlotId,
+        content_id: DockContentId,
+        decide: fn(DockCloseIntent) -> DockCloseDecision,
+    ) -> DockCloseDecision {
+        let mut st = self.store.get(self.key) ?? { return DockCloseDecision.VetoKeepOpen }
+        st.events.push(DockLayoutEvent {
+            kind: DockLayoutEventKind.CloseRequested,
+            slot_id: slot_id,
+            content_id: content_id,
+            split_ratio: st.split_ratio,
+        })
+        let _ = self.store.set(self.key, st)
+
+        let decision = decide(DockCloseIntent { slot_id: slot_id, content_id: content_id })
+        let mut st2 = self.store.get(self.key) ?? { return DockCloseDecision.VetoKeepOpen }
+        match decision {
+            DockCloseDecision.VetoKeepOpen => {
+                st2.events.push(DockLayoutEvent {
+                    kind: DockLayoutEventKind.CloseVetoed,
+                    slot_id: slot_id,
+                    content_id: content_id,
+                    split_ratio: st2.split_ratio,
+                })
+            },
+            DockCloseDecision.AllowDetachLayout => {
+                let detached = if slot_id == 1 {
+                    st2.first_tabs.close_tab(content_id)
+                } else if slot_id == 2 {
+                    st2.second_tabs.close_tab(content_id)
+                } else {
+                    false
+                }
+                if detached {
+                    st2.events.push(DockLayoutEvent {
+                        kind: DockLayoutEventKind.ContentDetachedFromLayout,
+                        slot_id: slot_id,
+                        content_id: content_id,
+                        split_ratio: st2.split_ratio,
+                    })
+                }
+            },
+        }
+        let _ = self.store.set(self.key, st2)
+        return decision
+    }
+
+    pub fn event_count(self) -> i64 {
+        let st = self.store.get(self.key) ?? { return 0 }
+        return st.events.len()
+    }
+
+    pub fn last_event(self) -> Option[DockLayoutEvent] {
+        let st = self.store.get(self.key) ?? { return None }
+        let n = st.events.len()
+        if n <= 0 { return None }
+        return Some(st.events.index_get(n - 1))
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        if let Some(st) = self.store.remove(self.key) {
+            let t1 = st.first_tabs.tabs
+            let a1 = st.first_tabs.active_slot
+            let t2 = st.second_tabs.tabs
+            let a2 = st.second_tabs.active_slot
+            let c = st.contents
+            let e = st.events
+            t1.destroy()
+            a1.destroy()
+            t2.destroy()
+            a2.destroy()
+            c.destroy()
+            e.destroy()
+        }
+        let store = self.store
+        store.destroy()
     }
 }

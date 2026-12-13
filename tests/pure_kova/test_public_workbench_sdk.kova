@@ -1,0 +1,231 @@
+//! Comprehensive conformance tests for Desktop SDK 07 (`KOV-1581`):
+//! - 10,000-row keyed VirtualWorkbenchList: visible + bounded overscan layout only
+//! - Single-item badge update by stable key with 0 full-tree rebuilds
+//! - Scroll anchoring across top prepend & deterministic focus recovery on item removal
+//! - Visible-viewport-bound scrollbar metrics, overlay projection & VirtualAX focus subtree
+//! - Post-destroy late operation rejection (`VirtualWorkbenchError.Destroyed`)
+//! - PublicDockWorkspace: stable content IDs independent of layout lifecycle, cross-split drag,
+//!   sash drag capture & clamping, host-vetoable close intents, and keyboard split/tab navigation.
+
+package main
+
+import std.collections.{Vec}
+import x.ui.{ChangeSource, Container, ContainerProps, FontToken, Input, InputProps, ListItems,
+    PrimitiveKind, Role, Rx, Style, Text, TextProps, UiChildren, UiNode, encode_scalar_utf8}
+import x.ui.behaviors.focus.{DualFocusChannel}
+import x.ui.workbench.dock_area.{DockArea, DockGroup, DockGroupProps, DockSplitProps, DockTab, focus_dock_tab}
+import x.ui.workbench.dock_model.{DockAxis, DockCloseDecision, DockCloseIntent, DockLayoutEventKind,
+    DockNavKey, DockRect, PublicDockWorkspace}
+import x.ui.workbench.window.{VirtualRowItem, VirtualWorkbenchError, VirtualWorkbenchList}
+
+fn make_row_label(index: i64, stable_key: u64) -> String {
+    let mix = (stable_key ^ 0x517CC1B727220A95).wrapping_mul(0x94D049BB133111EB)
+    let kind = mix & 3
+    if kind == 0 { return "row-ascii" }
+    if kind == 1 { return "中文条目" }
+    if kind == 2 { return "e" + encode_scalar_utf8(0x0301) + "-combining" }
+    return "🔥-alert"
+}
+
+fn make_row_item(index: i64, stable_key: u64) -> VirtualRowItem {
+    return VirtualRowItem {
+        key: stable_key,
+        label: make_row_label(index, stable_key),
+    }
+}
+
+fn veto_close(intent: DockCloseIntent) -> DockCloseDecision {
+    return DockCloseDecision.VetoKeepOpen
+}
+
+fn allow_detach(intent: DockCloseIntent) -> DockCloseDecision {
+    return DockCloseDecision.AllowDetachLayout
+}
+
+@io
+fn test_10k_virtual_list_incremental_anchor_focus_and_ax() -> void {
+    // Invalid viewport dimensions are rejected cleanly.
+    assert(VirtualWorkbenchList.create(10000, 0.0, 320.0, 240.0, 4).is_err())
+    assert(VirtualWorkbenchList.create(-1, 24.0, 320.0, 240.0, 4).is_err())
+
+    // 10,000 rows, 24px row height, 240px viewport (10 visible rows), overscan = 4 rows each side.
+    let vlist = VirtualWorkbenchList.create(10000, 24.0, 320.0, 240.0, 4) catch { assert(false); return }
+
+    // 1. At top (scroll_top = 0): visible [0, 10), render [0, 14) -> only 14 rows laid out!
+    let s0 = vlist.layout_window(make_row_item) catch { assert(false); return }
+    assert(s0.total_rows == 10000)
+    assert(s0.visible_begin == 0 && s0.visible_end == 10)
+    assert(s0.render_begin == 0 && s0.render_end == 14)
+    assert(s0.laid_out_count == 14)
+    assert(s0.full_tree_rebuilds == 1 && s0.incremental_badge_patches == 0)
+
+    // Scroll into middle: scroll_top = 2406.0 (row 100 + 6px intra-row offset).
+    // Visible rows: [100, 111) (11 rows straddling 240px), render window: [96, 115) (19 rows).
+    let scrolled = vlist.scroll_to(2406.0) catch { assert(false); return }
+    assert(scrolled > 2405.9 && scrolled < 2406.1)
+    let s1 = vlist.layout_window(make_row_item) catch { assert(false); return }
+    assert(s1.visible_begin == 100 && s1.visible_end == 111)
+    assert(s1.render_begin == 96 && s1.render_end == 115)
+    assert(s1.laid_out_count == 19)
+
+    // 2. Single-item badge update: 0 full-tree rebuilds (`full_tree_rebuilds` stays 1).
+    let key_103: u64 = 100103
+    let key_9000: u64 = 109000
+    let in_win_103 = vlist.update_badge_by_key(key_103, "WARN-7") catch { assert(false); return }
+    let in_win_9000 = vlist.update_badge_by_key(key_9000, "OFFSCREEN") catch { assert(false); return }
+    assert(in_win_103 && !in_win_9000)
+    assert(vlist.update_badge_by_key(999999, "MISSING").is_err())
+
+    let s2 = vlist.layout_window(make_row_item) catch { assert(false); return }
+    assert(s2.full_tree_rebuilds == 1 && s2.incremental_badge_patches == 2)
+
+    // Overlay projection strictly emits only visible-viewport badges (key_103, NOT key_9000).
+    let ovs = vlist.project_visible_overlays() catch { assert(false); return }
+    assert(ovs.len() == 1)
+    assert(ovs.index_get(0).row_key == key_103 && ovs.index_get(0).badge == "WARN-7")
+    // Row 103 top = 103*24 = 2472; relative to scroll_top 2406 => y = 66px.
+    assert(ovs.index_get(0).y_in_viewport_px > 65.9 && ovs.index_get(0).y_in_viewport_px < 66.1)
+    ovs.destroy()
+
+    // 3. Scroll anchoring across prepended rows: prepend 50 rows above viewport.
+    // Anchor key 100100 moves from index 100 -> 150, so scroll_top shifts by +50*24 = +1200px to 3606.0!
+    let anchored_top = vlist.prepend_rows_preserving_anchor(50) catch { assert(false); return }
+    assert(anchored_top > 3605.9 && anchored_top < 3606.1)
+    let s3 = vlist.layout_window(make_row_item) catch { assert(false); return }
+    assert(s3.total_rows == 10050 && s3.visible_begin == 150)
+
+    // 4. Accessibility focus & deterministic focus recovery on item removal.
+    assert(vlist.set_focused_key(key_103).is_ok())
+    assert(vlist.focused_key() == Some(key_103))
+
+    let ax_before = vlist.project_virtual_ax(make_row_label) catch { assert(false); return }
+    assert(ax_before.len() == 11)
+    assert(ax_before.index_get(3).value == "focused,selected")
+    assert(ax_before.index_get(3).role_description == "active-item")
+    ax_before.destroy()
+
+    // Remove focused key 100103 -> focus deterministically recovers to next surviving neighbor 100104!
+    let restored = vlist.remove_and_restore_focus(key_103) catch { assert(false); return }
+    assert(restored == Some(100104) && vlist.focused_key() == Some(100104))
+
+    let sb = vlist.scrollbar_metrics() catch { assert(false); return }
+    assert(sb.visible && sb.thumb_height_px >= 16.0 && sb.thumb_top_px > 0.0)
+
+    // 5. Destroy list -> late operations must be rejected with `VirtualWorkbenchError.Destroyed`.
+    vlist.destroy_list()
+    assert(vlist.focused_key().is_none())
+    match vlist.layout_window(make_row_item) {
+        Err(e) => { assert(e == VirtualWorkbenchError.Destroyed) },
+        Ok(_) => { assert(false) },
+    }
+    match vlist.update_badge_by_key(100104, "LATE") {
+        Err(e) => { assert(e == VirtualWorkbenchError.Destroyed) },
+        Ok(_) => { assert(false) },
+    }
+    match vlist.project_virtual_ax(make_row_label) {
+        Err(e) => { assert(e == VirtualWorkbenchError.Destroyed) },
+        Ok(_) => { assert(false) },
+    }
+    vlist.free_storage()
+}
+
+@io
+fn test_public_dock_drag_resize_veto_and_keyboard_nav() -> void {
+    let dock = PublicDockWorkspace.create(DockAxis.Horizontal, 0.30)
+
+    // Register 3 generic content items (content lifecycle separated from layout slots).
+    assert(!dock.register_content(0, "invalid-zero"))
+    assert(dock.register_content(10, "Log Stream"))
+    assert(dock.register_content(20, "Trace Inspector"))
+    assert(dock.register_content(30, "Query Editor"))
+    assert(!dock.mount_in_slot(1, 999))
+
+    assert(dock.mount_in_slot(1, 10))
+    assert(dock.mount_in_slot(1, 20))
+    assert(dock.mount_in_slot(2, 30))
+    assert(dock.active_content(1) == Some(20) && dock.active_content(2) == Some(30))
+
+    // 1. Keyboard tab & split navigation.
+    assert(dock.focused_slot() == 1)
+    assert(dock.navigate_key(DockNavKey.NextTab) == 1)
+    assert(dock.active_content(1) == Some(10))
+    assert(dock.navigate_key(DockNavKey.PrevTab) == 1)
+    assert(dock.active_content(1) == Some(20))
+    assert(dock.navigate_key(DockNavKey.NextSplit) == 2)
+    assert(dock.focused_slot() == 2)
+    assert(dock.navigate_key(DockNavKey.PrevSplit) == 1)
+
+    // 2. Cross-split drag: move content 20 from slot 1 -> slot 2 without losing registration.
+    assert(dock.drag_move_content(1, 2, 20))
+    assert(dock.active_content(1) == Some(10))
+    assert(dock.active_content(2) == Some(20))
+    assert(dock.focused_slot() == 2)
+    let ev_move = dock.last_event() ?? { assert(false); return }
+    assert(ev_move.kind == DockLayoutEventKind.ContentMoved && ev_move.slot_id == 1 && ev_move.target_slot_id == 2)
+
+    // 3. Sash drag capture, ratio update, and clamping [0.1, 0.9].
+    assert(!dock.sash_captured())
+    dock.begin_sash_drag(300.0)
+    assert(dock.sash_captured())
+    let r_mid = dock.update_sash_drag(500.0, 1006.0)
+    assert(r_mid > 0.49 && r_mid < 0.51)
+    let r_clamped = dock.update_sash_drag(5000.0, 1006.0)
+    assert(r_clamped > 0.89 && r_clamped <= 0.90)
+    dock.end_sash_drag()
+    assert(!dock.sash_captured())
+
+    let geom = dock.compute_geometry(DockRect { x: 0.0, y: 0.0, w: 1006.0, h: 500.0 })
+    assert(geom.divider.w > 5.9 && geom.divider.w < 6.1)
+    assert(geom.first.w > 899.0 && geom.second.w > 99.0)
+
+    // 4. Close-intent veto vs layout detachment (preserving content lifecycle).
+    assert(dock.request_close(2, 20, veto_close) == DockCloseDecision.VetoKeepOpen)
+    assert(dock.active_content(2) == Some(20))
+    let ev_veto = dock.last_event() ?? { assert(false); return }
+    assert(ev_veto.kind == DockLayoutEventKind.CloseVetoed)
+
+    assert(dock.request_close(2, 20, allow_detach) == DockCloseDecision.AllowDetachLayout)
+    assert(dock.active_content(2) == Some(30))
+    // Detached from slot 2, yet content 20 remains alive and re-mountable!
+    assert(dock.is_content_registered(20))
+    assert(dock.mount_in_slot(1, 20) && dock.active_content(1) == Some(20))
+    assert(dock.unregister_content(20) && !dock.is_content_registered(20))
+
+    // 5. Exercise public `DockGroup`, `DockArea`, and `focus_dock_tab` view builders.
+    let focus_ch = DualFocusChannel.create()
+    let focused_targets = Vec[i64].new()
+    focus_dock_tab(focus_ch, Some(10), ChangeSource.Keyboard, |target: Option[i64]| {
+        if let Some(id) = target { focused_targets.push(id) }
+    })
+    assert(focused_targets.len() == 1 && focused_targets.index_get(0) == 10)
+    focused_targets.destroy()
+
+    let tab_a = DockTab {
+        id: 10,
+        title: "Logs",
+        content: || Text(TextProps { text: Rx[String].const("10k rows"), font: FontToken.Mono, role: Role.List }),
+    }
+    let grp_node = DockGroup(DockGroupProps {
+        tabs: ListItems[DockTab] { len: 1, at: |i: i64| tab_a },
+        active: Some(tab_a),
+        on_activate: |id: i64| {},
+        on_close: |id: i64| {},
+    })
+    let area_node = DockArea(DockSplitProps {
+        horizontal: true,
+        fraction: 0.4,
+        first: grp_node,
+        second: Input(InputProps { value: Rx[String].const("search"), role: Role.TextBox }),
+        sash: Container(ContainerProps { role: Role.Separator, style: Style { width: 6 }, children: UiChildren.from_slice([]) }),
+    })
+    assert(area_node.kind == PrimitiveKind.View)
+
+    focus_ch.destroy()
+    dock.destroy()
+}
+
+fn main() -> void {
+    test_10k_virtual_list_incremental_anchor_focus_and_ax()
+    test_public_dock_drag_resize_veto_and_keyboard_nav()
+    println("KOV-1581 public dock, 10k virtual list & accessible workbench tests passed")
+}

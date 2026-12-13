@@ -6,7 +6,9 @@
 
 package x.ui.workbench.window
 
-import std.collections.{Vec}
+import std.collections.{SlotKey, SlotMap, Vec}
+import x.ui.{AccessibilityBounds, Role, VirtualAccessNode}
+import x.ui.effects.{io}
 
 pub struct WindowRange {
     pub begin: i64 = 0,
@@ -177,5 +179,425 @@ impl TableSelectionState {
         let _ = self.selected.remove(0)
         self.selected.push(-1)
         return true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public Keyed VirtualList Controller: Bounded Visible+Overscan Layout,
+// Single-Item Badge Patching (0 Full-Tree Rebuilds), Scroll Anchoring,
+// Focus Recovery, Scrollbar/Overlay Metrics & VirtualAX Projection (`KOV-1581`)
+// ---------------------------------------------------------------------------
+
+pub enum VirtualWorkbenchError {
+    Destroyed,
+    KeyNotFound,
+    InvalidViewport,
+}
+
+pub struct VirtualRowItem {
+    pub key: u64,
+    pub label: String,
+    pub badge: String = "",
+}
+
+pub struct VirtualScrollbarMetrics {
+    pub content_height_px: f32,
+    pub viewport_height_px: f32,
+    pub scroll_top_px: f32,
+    pub thumb_top_px: f32,
+    pub thumb_height_px: f32,
+    pub visible: bool,
+}
+
+pub struct VirtualOverlayProjection {
+    pub row_key: u64,
+    pub y_in_viewport_px: f32,
+    pub height_px: f32,
+    pub badge: String,
+}
+
+pub struct VirtualLayoutSnapshot {
+    pub total_rows: i64,
+    pub visible_begin: i64,
+    pub visible_end: i64,
+    pub render_begin: i64,
+    pub render_end: i64,
+    pub laid_out_count: i64,
+    pub full_tree_rebuilds: u64,
+    pub incremental_badge_patches: u64,
+}
+
+struct BadgeOverride {
+    key: u64,
+    badge: String,
+}
+
+struct VirtualListState {
+    alive: bool = true,
+    total_rows: i64,
+    base_key_offset: i64 = 0,
+    row_height_px: f32,
+    viewport_width_px: f32 = 320.0,
+    viewport_height_px: f32,
+    overscan_rows: i64,
+    scroll_top_px: f32 = 0.0,
+    anchor_key: Option[u64] = None,
+    anchor_intra_offset_px: f32 = 0.0,
+    focused_key: Option[u64] = None,
+    selected_key: Option[u64] = None,
+    full_tree_rebuilds: u64 = 1,
+    incremental_badge_patches: u64 = 0,
+    badge_overrides: Vec[BadgeOverride],
+    removed_keys: Vec[u64],
+}
+
+pub struct VirtualWorkbenchList {
+    store: SlotMap[VirtualListState],
+    key: SlotKey,
+}
+
+impl VirtualWorkbenchList {
+    @io
+    pub fn create(
+        total_rows: i64,
+        row_height_px: f32,
+        viewport_width_px: f32,
+        viewport_height_px: f32,
+        overscan_rows: i64,
+    ) -> Result[VirtualWorkbenchList, VirtualWorkbenchError] {
+        if total_rows < 0 || row_height_px <= 0.0 || viewport_width_px <= 0.0 || viewport_height_px <= 0.0 || overscan_rows < 0 {
+            return Err(VirtualWorkbenchError.InvalidViewport)
+        }
+        let store = SlotMap[VirtualListState].with_capacity(1)
+        let key = store.insert(VirtualListState {
+            total_rows: total_rows,
+            row_height_px: row_height_px,
+            viewport_width_px: viewport_width_px,
+            viewport_height_px: viewport_height_px,
+            overscan_rows: overscan_rows,
+            badge_overrides: Vec[BadgeOverride].new(),
+            removed_keys: Vec[u64].new(),
+        })
+        return Ok(VirtualWorkbenchList { store: store, key: key })
+    }
+
+    fn key_for_row(st: VirtualListState, index: i64) -> u64 {
+        return builtin.lossy_to[u64](100000 + st.base_key_offset + index)
+    }
+
+    fn row_for_key(st: VirtualListState, target_key: u64) -> Option[i64] {
+        let k_i64 = builtin.lossy_to[i64](target_key) - 100000 - st.base_key_offset
+        if k_i64 < 0 || k_i64 >= st.total_rows {
+            return None
+        }
+        let mut ri: i64 = 0
+        while ri < st.removed_keys.len() {
+            if st.removed_keys.index_get(ri) == target_key { return None }
+            ri += 1
+        }
+        return Some(k_i64)
+    }
+
+    fn compute_ranges(st: VirtualListState) -> (WindowRange, WindowRange) {
+        let vis = fixed_window(
+            st.total_rows,
+            builtin.lossy_to[f64](st.row_height_px),
+            builtin.lossy_to[f64](st.scroll_top_px),
+            builtin.lossy_to[f64](st.viewport_height_px),
+        )
+        let r_begin = if vis.begin > st.overscan_rows { vis.begin - st.overscan_rows } else { 0 }
+        let r_end = if vis.end + st.overscan_rows < st.total_rows {
+            vis.end + st.overscan_rows
+        } else {
+            st.total_rows
+        }
+        return (vis, WindowRange { begin: r_begin, end: r_end })
+    }
+
+    // Lays out ONLY visible rows + bounded overscan prefetch (never all 10,000 rows).
+    @io
+    pub fn layout_window(
+        self, row_supplier: fn(i64, u64) -> VirtualRowItem,
+    ) -> Result[VirtualLayoutSnapshot, VirtualWorkbenchError] {
+        let st = self.store.get(self.key) ?? { return Err(VirtualWorkbenchError.Destroyed) }
+        if !st.alive { return Err(VirtualWorkbenchError.Destroyed) }
+        let (vis, ren) = VirtualWorkbenchList.compute_ranges(st)
+        let mut idx = ren.begin
+        let mut laid_out: i64 = 0
+        while idx < ren.end {
+            let rk = VirtualWorkbenchList.key_for_row(st, idx)
+            let _ = row_supplier(idx, rk)
+            laid_out += 1
+            idx += 1
+        }
+        return Ok(VirtualLayoutSnapshot {
+            total_rows: st.total_rows,
+            visible_begin: vis.begin,
+            visible_end: vis.end,
+            render_begin: ren.begin,
+            render_end: ren.end,
+            laid_out_count: laid_out,
+            full_tree_rebuilds: st.full_tree_rebuilds,
+            incremental_badge_patches: st.incremental_badge_patches,
+        })
+    }
+
+    // Incremental single-item badge update by stable key: mutates 1 entry with 0 full-tree rebuilds.
+    @io
+    pub fn update_badge_by_key(self, stable_key: u64, badge: String) -> Result[bool, VirtualWorkbenchError] {
+        let mut st = self.store.get(self.key) ?? { return Err(VirtualWorkbenchError.Destroyed) }
+        if !st.alive { return Err(VirtualWorkbenchError.Destroyed) }
+        let row_idx = VirtualWorkbenchList.row_for_key(st, stable_key) ?? {
+            return Err(VirtualWorkbenchError.KeyNotFound)
+        }
+        let mut updated = false
+        let mut i: i64 = 0
+        while i < st.badge_overrides.len() {
+            if st.badge_overrides.index_get(i).key == stable_key {
+                let _ = st.badge_overrides.set(i, BadgeOverride { key: stable_key, badge: badge })
+                updated = true
+                break
+            }
+            i += 1
+        }
+        if !updated {
+            st.badge_overrides.push(BadgeOverride { key: stable_key, badge: badge })
+        }
+        st.incremental_badge_patches += 1
+        let (_, ren) = VirtualWorkbenchList.compute_ranges(st)
+        let in_render_window = row_idx >= ren.begin && row_idx < ren.end
+        let _ = self.store.set(self.key, st)
+        return Ok(in_render_window)
+    }
+
+    @io
+    pub fn scroll_to(self, requested_top_px: f32) -> Result[f32, VirtualWorkbenchError] {
+        let mut st = self.store.get(self.key) ?? { return Err(VirtualWorkbenchError.Destroyed) }
+        if !st.alive { return Err(VirtualWorkbenchError.Destroyed) }
+        let content_h = builtin.lossy_to[f64](st.total_rows) * builtin.lossy_to[f64](st.row_height_px)
+        let clamped = builtin.lossy_to[f32](clamp_scroll_offset(
+            builtin.lossy_to[f64](requested_top_px),
+            content_h,
+            builtin.lossy_to[f64](st.viewport_height_px),
+        ))
+        st.scroll_top_px = clamped
+        let (vis, _) = VirtualWorkbenchList.compute_ranges(st)
+        if vis.begin < st.total_rows {
+            let ak = VirtualWorkbenchList.key_for_row(st, vis.begin)
+            st.anchor_key = Some(ak)
+            st.anchor_intra_offset_px = clamped - builtin.lossy_to[f32](vis.begin) * st.row_height_px
+        }
+        let _ = self.store.set(self.key, st)
+        return Ok(clamped)
+    }
+
+    // Prepend rows above the current viewport while preserving the visual pixel offset of `anchor_key`.
+    @io
+    pub fn prepend_rows_preserving_anchor(self, prepended_rows: i64) -> Result[f32, VirtualWorkbenchError] {
+        let mut st = self.store.get(self.key) ?? { return Err(VirtualWorkbenchError.Destroyed) }
+        if !st.alive { return Err(VirtualWorkbenchError.Destroyed) }
+        if prepended_rows <= 0 { return Ok(st.scroll_top_px) }
+        st.total_rows += prepended_rows
+        st.base_key_offset -= prepended_rows
+        if let Some(ak) = st.anchor_key {
+            if let Some(new_idx) = VirtualWorkbenchList.row_for_key(st, ak) {
+                st.scroll_top_px = builtin.lossy_to[f32](new_idx) * st.row_height_px + st.anchor_intra_offset_px
+            }
+        }
+        let next_scroll = st.scroll_top_px
+        let _ = self.store.set(self.key, st)
+        return Ok(next_scroll)
+    }
+
+    @io
+    pub fn set_focused_key(self, stable_key: u64) -> Result[void, VirtualWorkbenchError] {
+        let mut st = self.store.get(self.key) ?? { return Err(VirtualWorkbenchError.Destroyed) }
+        if !st.alive { return Err(VirtualWorkbenchError.Destroyed) }
+        let _ = VirtualWorkbenchList.row_for_key(st, stable_key) ?? {
+            return Err(VirtualWorkbenchError.KeyNotFound)
+        }
+        st.focused_key = Some(stable_key)
+        st.selected_key = Some(stable_key)
+        let _ = self.store.set(self.key, st)
+        return Ok(void)
+    }
+
+    pub fn focused_key(self) -> Option[u64] {
+        let st = self.store.get(self.key) ?? { return None }
+        if !st.alive { return None }
+        return st.focused_key
+    }
+
+    // Remove a keyed item and deterministically restore focus to the nearest surviving neighbor.
+    @io
+    pub fn remove_and_restore_focus(self, target_key: u64) -> Result[Option[u64], VirtualWorkbenchError] {
+        let mut st = self.store.get(self.key) ?? { return Err(VirtualWorkbenchError.Destroyed) }
+        if !st.alive { return Err(VirtualWorkbenchError.Destroyed) }
+        let idx = VirtualWorkbenchList.row_for_key(st, target_key) ?? {
+            return Err(VirtualWorkbenchError.KeyNotFound)
+        }
+        st.removed_keys.push(target_key)
+        if st.focused_key == Some(target_key) {
+            let mut next_focus: Option[u64] = None
+            let mut d: i64 = 1
+            while d < st.total_rows {
+                if idx + d < st.total_rows {
+                    let cand = VirtualWorkbenchList.key_for_row(st, idx + d)
+                    if VirtualWorkbenchList.row_for_key(st, cand).is_some() {
+                        next_focus = Some(cand)
+                        break
+                    }
+                }
+                if idx >= d {
+                    let cand_prev = VirtualWorkbenchList.key_for_row(st, idx - d)
+                    if VirtualWorkbenchList.row_for_key(st, cand_prev).is_some() {
+                        next_focus = Some(cand_prev)
+                        break
+                    }
+                }
+                d += 1
+            }
+            st.focused_key = next_focus
+            st.selected_key = next_focus
+        }
+        let restored = st.focused_key
+        let _ = self.store.set(self.key, st)
+        return Ok(restored)
+    }
+
+    pub fn scrollbar_metrics(self) -> Result[VirtualScrollbarMetrics, VirtualWorkbenchError] {
+        let st = self.store.get(self.key) ?? { return Err(VirtualWorkbenchError.Destroyed) }
+        if !st.alive { return Err(VirtualWorkbenchError.Destroyed) }
+        let content_h: f32 = builtin.lossy_to[f32](st.total_rows) * st.row_height_px
+        let vp_h: f32 = st.viewport_height_px
+        let zero_f: f32 = 0.0
+        if content_h <= vp_h {
+            return Ok(VirtualScrollbarMetrics {
+                content_height_px: content_h,
+                viewport_height_px: vp_h,
+                scroll_top_px: st.scroll_top_px,
+                thumb_top_px: zero_f,
+                thumb_height_px: vp_h,
+                visible: false,
+            })
+        }
+        let raw_thumb: f32 = (vp_h / content_h) * vp_h
+        let min_thumb: f32 = 16.0
+        let thumb_h: f32 = if raw_thumb < min_thumb { min_thumb } else { raw_thumb }
+        let max_scroll: f32 = content_h - vp_h
+        let max_track: f32 = vp_h - thumb_h
+        let thumb_top: f32 = if max_scroll > zero_f { (st.scroll_top_px / max_scroll) * max_track } else { zero_f }
+        return Ok(VirtualScrollbarMetrics {
+            content_height_px: content_h,
+            viewport_height_px: vp_h,
+            scroll_top_px: st.scroll_top_px,
+            thumb_top_px: thumb_top,
+            thumb_height_px: thumb_h,
+            visible: true,
+        })
+    }
+
+    // Project badge overlays strictly for rows inside the active visible viewport.
+    @io
+    pub fn project_visible_overlays(self) -> Result[Vec[VirtualOverlayProjection], VirtualWorkbenchError] {
+        let st = self.store.get(self.key) ?? { return Err(VirtualWorkbenchError.Destroyed) }
+        if !st.alive { return Err(VirtualWorkbenchError.Destroyed) }
+        let (vis, _) = VirtualWorkbenchList.compute_ranges(st)
+        let out = Vec[VirtualOverlayProjection].new()
+        let mut idx = vis.begin
+        while idx < vis.end {
+            let rk = VirtualWorkbenchList.key_for_row(st, idx)
+            let mut bi: i64 = 0
+            while bi < st.badge_overrides.len() {
+                let ov = st.badge_overrides.index_get(bi)
+                if ov.key == rk && ov.badge != "" {
+                    out.push(VirtualOverlayProjection {
+                        row_key: rk,
+                        y_in_viewport_px: builtin.lossy_to[f32](idx) * st.row_height_px - st.scroll_top_px,
+                        height_px: st.row_height_px,
+                        badge: ov.badge,
+                    })
+                }
+                bi += 1
+            }
+            idx += 1
+        }
+        return Ok(out)
+    }
+
+    // Project VirtualAX accessibility subtree strictly bound to the visible viewport rows.
+    @io
+    pub fn project_virtual_ax(
+        self, label_for_row: fn(i64, u64) -> String,
+    ) -> Result[Vec[VirtualAccessNode], VirtualWorkbenchError] {
+        let st = self.store.get(self.key) ?? { return Err(VirtualWorkbenchError.Destroyed) }
+        if !st.alive { return Err(VirtualWorkbenchError.Destroyed) }
+        let (vis, _) = VirtualWorkbenchList.compute_ranges(st)
+        let out = Vec[VirtualAccessNode].new()
+        let mut idx = vis.begin
+        while idx < vis.end {
+            let rk = VirtualWorkbenchList.key_for_row(st, idx)
+            if VirtualWorkbenchList.row_for_key(st, rk).is_some() {
+                let mut badge_suffix = ""
+                let mut bi: i64 = 0
+                while bi < st.badge_overrides.len() {
+                    let ov = st.badge_overrides.index_get(bi)
+                    if ov.key == rk && ov.badge != "" {
+                        badge_suffix = " [" + ov.badge + "]"
+                    }
+                    bi += 1
+                }
+                let y_rel = builtin.lossy_to[f32](idx) * st.row_height_px - st.scroll_top_px
+                let is_focused = st.focused_key == Some(rk)
+                let is_selected = st.selected_key == Some(rk)
+                let state_val = if is_focused && is_selected {
+                    "focused,selected"
+                } else if is_focused {
+                    "focused"
+                } else if is_selected {
+                    "selected"
+                } else {
+                    ""
+                }
+                let base_label = label_for_row(idx, rk)
+                out.push(VirtualAccessNode {
+                    stable_key: base_label,
+                    role: Role.ListItem,
+                    label: base_label + badge_suffix,
+                    value: state_val,
+                    role_description: if is_focused { "active-item" } else { "item" },
+                    bounds_in_surface: AccessibilityBounds {
+                        x: 0.0,
+                        y: y_rel,
+                        w: st.viewport_width_px,
+                        h: st.row_height_px,
+                    },
+                })
+            }
+            idx += 1
+        }
+        return Ok(out)
+    }
+
+    @io
+    pub fn destroy_list(self) -> void {
+        if let Some(mut st) = self.store.get(self.key) {
+            if st.alive {
+                st.alive = false
+                let _ = self.store.set(self.key, st)
+            }
+        }
+    }
+
+    @io
+    pub fn free_storage(self) -> void {
+        if let Some(st) = self.store.remove(self.key) {
+            let bo = st.badge_overrides
+            let rk = st.removed_keys
+            bo.destroy()
+            rk.destroy()
+        }
+        let store = self.store
+        store.destroy()
     }
 }

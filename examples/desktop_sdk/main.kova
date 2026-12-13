@@ -1,16 +1,24 @@
-//! Installed model consumer. No window, GPU, IME or presentation is simulated.
+//! Standalone Desktop SDK v1 Dual-Pane Log Viewer & Editor Consumer.
+//! Compiled out-of-tree solely against installed `desktop-sdk/` packages.
 package main
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import x.app.scope.{AppScopes}
-import x.ui.{AccessibilityBounds, CanvasProps, FontToken, Input, InputProps,
-    KeyEvent, ListItems, PrimitiveKind, ReactiveGraph, Role, Rx, Text, TextProps, TransferData,
-    TransferFormat, TransferItem, UiNode, VirtualAccessNode, WriteCtx}
+import x.ui.{AccessibilityBounds, AsyncClipboardService, CanvasProps, ClipboardBackendMode,
+    ClipboardReadSpec, Container, ContainerProps, DEFAULT_CLIPBOARD_LIMIT_BYTES, FontInstance,
+    FontSpec, FontToken, Input, InputProps, KeyEvent, ListItems, MIME_TEXT, PrimitiveKind,
+    ReactiveGraph, Role, Rx, Style, Text, TextProps, TransferData, TransferFormat, TransferItem,
+    UiChildren, UiNode, VirtualAccessNode, WriteCtx, encode_scalar_utf8}
 import x.ui.desktop.{Availability, Backend, Capability, DesktopWindow, HostReport,
     WindowError, WindowEvent, WindowEventKind, negotiate}
-import x.ui.hybrid.{Extent, HostCapabilities}
+import x.ui.hybrid.{BoundedSurfacePresenter, DamageRectPx, Extent, FramePresentStatus,
+    HostCapabilities, PresentClockSource, ScrollBlitDesc, SurfaceBackendCaps, SurfacePixelFormat}
 import x.ui.hybrid_shapes.{Fill, RectComponent}
+import x.ui.workbench.dock_area.{DockArea, DockSplitProps}
+import x.ui.workbench.dock_model.{DockAxis, DockCloseDecision, DockCloseIntent, DockNavKey,
+    DockRect, PublicDockWorkspace}
+import x.ui.workbench.window.{VirtualRowItem, VirtualWorkbenchError, VirtualWorkbenchList}
 
 struct Grid {
     font: FontToken,
@@ -44,6 +52,188 @@ fn grid_surface(data: Grid) -> CanvasProps {
 fn editor(data: Grid) -> UiNode {
     return Input(InputProps { value: Rx[String].const("filter"), role: Role.TextBox,
         on_input: Some(data.on_edit) })
+}
+
+// Deterministic fixed-seed mixed Unicode log generator: ASCII, Chinese, combining accent, Emoji.
+fn seeded_log_line(index: i64, stable_key: u64) -> String {
+    let seed = (stable_key ^ 0x9E3779B97F4A7C15).wrapping_mul(0xBF58476D1CE4E5B9)
+    let bucket = seed & 3
+    if bucket == 0 {
+        return "[INFO] worker-tick ascii-ok"
+    }
+    if bucket == 1 {
+        return "[审计] 中文结构化日志记录已完成"
+    }
+    if bucket == 2 {
+        return "[WARN] cafe" + encode_scalar_utf8(0x0301) + " combining-accent"
+    }
+    return "[ALERT] 🚀 pipeline-burst"
+}
+
+fn build_seeded_row(index: i64, stable_key: u64) -> VirtualRowItem {
+    return VirtualRowItem {
+        key: stable_key,
+        label: seeded_log_line(index, stable_key),
+    }
+}
+
+fn veto_close_handler(intent: DockCloseIntent) -> DockCloseDecision {
+    return DockCloseDecision.VetoKeepOpen
+}
+
+fn allow_detach_handler(intent: DockCloseIntent) -> DockCloseDecision {
+    return DockCloseDecision.AllowDetachLayout
+}
+
+@io
+fn exercise_dual_pane_log_workbench() -> void {
+    // 1. Left pane: 10,000-row keyed VirtualWorkbenchList with bounded visible+overscan layout.
+    let vlist = VirtualWorkbenchList.create(10000, 20.0, 280.0, 200.0, 3) catch { assert(false); return }
+    let snap0 = vlist.layout_window(build_seeded_row) catch { assert(false); return }
+    assert(snap0.total_rows == 10000)
+    assert(snap0.visible_begin == 0 && snap0.visible_end == 10)
+    assert(snap0.render_begin == 0 && snap0.render_end == 13 && snap0.laid_out_count == 13)
+    assert(snap0.full_tree_rebuilds == 1 && snap0.incremental_badge_patches == 0)
+
+    // Single-item badge update does not trigger a full-tree rebuild.
+    let key_row2: u64 = 100002
+    let in_win = vlist.update_badge_by_key(key_row2, "ERR-3") catch { assert(false); return }
+    assert(in_win)
+    let snap1 = vlist.layout_window(build_seeded_row) catch { assert(false); return }
+    assert(snap1.full_tree_rebuilds == 1 && snap1.incremental_badge_patches == 1)
+
+    assert(vlist.set_focused_key(key_row2).is_ok())
+    let ax_nodes = vlist.project_virtual_ax(seeded_log_line) catch { assert(false); return }
+    assert(ax_nodes.len() == 10)
+    assert(ax_nodes.index_get(2).value == "focused,selected")
+    ax_nodes.destroy()
+
+    let overlays = vlist.project_visible_overlays() catch { assert(false); return }
+    assert(overlays.len() == 1 && overlays.index_get(0).badge == "ERR-3")
+    overlays.destroy()
+
+    // 2. Right pane: scrollable self-drawn BoundedSurfacePresenter + instance-scoped FontSpec switch.
+    let fallbacks = Vec[String].new()
+    fallbacks.push("Noto Sans CJK SC")
+    fallbacks.push("Noto Color Emoji")
+    let font = FontInstance.create(FontSpec {
+        primary_family: "JetBrains Mono",
+        fallbacks: fallbacks,
+        size_pt: 14.0,
+        dpi_scale: 2.0,
+    })
+    let m14 = font.grid_metrics()
+    let fallbacks16 = Vec[String].new()
+    fallbacks16.push("Noto Sans CJK SC")
+    fallbacks16.push("Noto Color Emoji")
+    let inv = font.reconfigure(FontSpec {
+        primary_family: "JetBrains Mono",
+        fallbacks: fallbacks16,
+        size_pt: 16.0,
+        dpi_scale: 2.0,
+    })
+    let m16 = font.grid_metrics()
+    assert(inv.previous_key != inv.new_key && m16.cell_h_px > m14.cell_h_px)
+
+    let caps = SurfaceBackendCaps {
+        partial_present: true,
+        ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm,
+        clock_source: PresentClockSource.CompositorMonotonic,
+        max_in_flight: 2,
+    }
+    let surface = BoundedSurfacePresenter.create(64, 32, 2.0, caps) catch {
+        assert(false); return
+    }
+    let f1 = surface.acquire_frame() catch { assert(false); return }
+    let no_pixels: Option[Vec[u32]] = None
+    let r1 = surface.submit_frame(
+        f1,
+        100000,
+        ScrollBlitDesc {},
+        [DamageRectPx { x: 0, y: 0, width: 64, height: 32 }],
+        no_pixels,
+        [0x1E2430FF],
+    ) catch { assert(false); return }
+    let p1 = surface.retire_frame(f1, 108000, false) catch { assert(false); return }
+    assert(r1.status == FramePresentStatus.Submitted && p1.status == FramePresentStatus.Presented)
+
+    // O(1) ring-buffer scroll + 4x4 cursor partial damage update (0 readbacks, 64 bytes uploaded).
+    let f2 = surface.acquire_frame() catch { assert(false); return }
+    let no_pixels2: Option[Vec[u32]] = None
+    let r2 = surface.submit_frame(
+        f2,
+        116000,
+        ScrollBlitDesc { delta_rows_px: 4, band_y0: 0, band_y1: 32 },
+        [DamageRectPx { x: 0, y: 28, width: 4, height: 4 }],
+        no_pixels2,
+        [0x4AF626FF],
+    ) catch { assert(false); return }
+    let p2 = surface.retire_frame(f2, 124000, false) catch { assert(false); return }
+    assert(p2.status == FramePresentStatus.Presented && r2.telemetry.copy_bytes == 64)
+    assert(surface.readback_count() == 0 && surface.full_color_swizzle_count() == 0)
+
+    // 3. Slow-source simulation via AsyncClipboardService with explicit byte limit & owner fencing.
+    let clip = AsyncClipboardService.create(ClipboardBackendMode.ExplicitMemoryTest, false)
+    assert(clip.seed_memory_test_data(MIME_TEXT, "slow-remote-log-filter").is_ok())
+    let req = clip.begin_read(ClipboardReadSpec {
+        mime: MIME_TEXT,
+        max_bytes: DEFAULT_CLIPBOARD_LIMIT_BYTES,
+        owner_token: 1,
+        generation: 1,
+    }) catch { assert(false); return }
+    let pending = clip.poll_snapshot(req, 1, 1) catch { assert(false); return }
+    assert(pending.is_none())
+    assert(clip.pump_memory_test(req).is_ok())
+    let ready_opt = clip.poll_snapshot(req, 1, 1) catch { assert(false); return }
+    let snap_clip = ready_opt ?? { assert(false); return }
+    assert(snap_clip.byte_len == 22 && snap_clip.text == "slow-remote-log-filter")
+    assert(clip.release_request(req))
+
+    // 4. Dual-pane DockWorkspace split tree: sash resize, host-vetoed close, detach & re-mount.
+    let dock = PublicDockWorkspace.create(DockAxis.Horizontal, 0.35)
+    assert(dock.register_content(101, "Logs (10k)") && dock.register_content(202, "Surface + Filter"))
+    assert(dock.mount_in_slot(1, 101) && dock.mount_in_slot(2, 202))
+    dock.begin_sash_drag(350.0)
+    let next_ratio = dock.update_sash_drag(420.0, 1006.0)
+    dock.end_sash_drag()
+    assert(next_ratio > 0.40 && !dock.sash_captured())
+    assert(dock.navigate_key(DockNavKey.NextSplit) == 2)
+    assert(dock.request_close(2, 202, veto_close_handler) == DockCloseDecision.VetoKeepOpen)
+    assert(dock.active_content(2) == Some(202))
+    assert(dock.request_close(2, 202, allow_detach_handler) == DockCloseDecision.AllowDetachLayout)
+    assert(dock.active_content(2).is_none() && dock.is_content_registered(202))
+    assert(dock.mount_in_slot(2, 202) && dock.active_content(2) == Some(202))
+
+    let split_view = DockArea(DockSplitProps {
+        horizontal: true,
+        fraction: builtin.lossy_to[f32](dock.split_ratio()),
+        first: Container(ContainerProps { role: Role.List, children: UiChildren.from_slice([
+            Text(TextProps { text: Rx[String].const("Logs (10k)"), font: FontToken.Mono, role: Role.Heading, heading_level: Some(2) }),
+        ]) }),
+        second: Container(ContainerProps { role: Role.Group, children: UiChildren.from_slice([
+            Input(InputProps { value: Rx[String].const("slow-remote-log-filter"), role: Role.TextBox }),
+        ]) }),
+        sash: Container(ContainerProps { role: Role.Separator, style: Style { width: 6 }, children: UiChildren.from_slice([]) }),
+    })
+    assert(split_view.kind == PrimitiveKind.View)
+    let geom = dock.compute_geometry(DockRect { x: 0.0, y: 0.0, w: 1006.0, h: 640.0 })
+    assert(geom.first.w > 400.0 && geom.second.w > 500.0)
+
+    // Destroy list and verify late operations fail cleanly with `Destroyed`.
+    vlist.destroy_list()
+    match vlist.update_badge_by_key(key_row2, "LATE") {
+        Err(err) => { assert(err == VirtualWorkbenchError.Destroyed) },
+        Ok(_) => { assert(false) },
+    }
+
+    vlist.free_storage()
+    dock.destroy()
+    clip.destroy()
+    surface.destroy()
+    font.destroy()
+    fallbacks.destroy()
+    fallbacks16.destroy()
 }
 
 @io
@@ -158,6 +348,8 @@ fn exercise(graph: WriteCtx, app: AppScopes) -> void {
     edit("late")
     assert(edits.len() == 1 && !key(space) && !next.claim(late))
     assert(next.close() && next.detach().is_ok())
+
+    exercise_dual_pane_log_workbench()
 }
 
 fn main() -> void {
