@@ -1,0 +1,624 @@
+//! Incremental Rendering Differential Oracle & Performance Telemetry (`KOV-1688`).
+//!
+//! Runs the incremental self-drawn pipeline (`RetainedRecordingArena` + `VersionedPaintSlot` fast
+//! mutations + `IndependentScrollDomain` `ScrollBlitDesc` ring-scroll + partial `DamageRectPx`
+//! submission on `BoundedSurfacePresenter`) side-by-side against an independent from-scratch
+//! full-surface `RenderTape` software rasterizer, verifying **0-pixel RGBA8 divergence** while
+//! measuring exact pixel-write and copy-byte savings.
+
+package x.ui.incremental_oracle
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.infra.render.tape.{
+    OP_BEGIN_PATH,
+    OP_CLIP,
+    OP_DRAW_BITMAP,
+    OP_DRAW_TEXT,
+    OP_FILL,
+    OP_FILL_COLOR,
+    OP_RECT,
+    OP_RESTORE,
+    OP_ROUNDED_RECT,
+    OP_SAVE,
+    OP_STROKE,
+    OP_STROKE_COLOR,
+    OP_STROKE_WIDTH,
+    OP_TRANSLATE,
+    tape_read_u32,
+}
+import x.ui.effects.{io}
+import x.ui.hybrid.{
+    BoundedSurfacePresenter,
+    DamageRectPx,
+    FullRepaintReason,
+    HybridError,
+    ScrollBlitDesc,
+    SurfaceBackendCaps,
+}
+import x.ui.scroll_domain.{
+    ScrollFramePlan,
+    ScrollPlanMode,
+}
+
+pub struct FrameDiffVerdict {
+    pub frame_index: u64 = 0,
+    pub matched: bool = true,
+    pub mismatched_pixels: u64 = 0,
+    pub max_channel_error: u32 = 0,
+    pub first_bad_x: u32 = 0,
+    pub first_bad_y: u32 = 0,
+    pub full_surface_area_px: u64 = 0,
+    pub incremental_damage_area_px: u64 = 0,
+    pub presenter_copy_bytes: u64 = 0,
+}
+
+pub struct OraclePerfSummary {
+    pub frames_verified: u64 = 0,
+    pub slot_fast_frames: u64 = 0,
+    pub ring_scroll_blit_frames: u64 = 0,
+    pub partial_damage_frames: u64 = 0,
+    pub full_repaint_frames: u64 = 0,
+    pub total_full_pixels: u64 = 0,
+    pub total_incremental_pixels: u64 = 0,
+    pub total_copy_bytes: u64 = 0,
+    pub total_mismatched_pixels: u64 = 0,
+    pub max_channel_error: u32 = 0,
+    pub pixel_write_savings_permille: u32 = 0,
+}
+
+struct SoftRasterState {
+    tx: f32,
+    ty: f32,
+    clip_x0: i32,
+    clip_y0: i32,
+    clip_x1: i32,
+    clip_y1: i32,
+    fill_rgba8: u32,
+    stroke_rgba8: u32,
+    stroke_w: f32,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn io_i32_max(a: i32, b: i32) -> i32 { return if a > b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn io_i32_min(a: i32, b: i32) -> i32 { return if a < b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn io_f32_clamp01(v: f32) -> f32 {
+    if v <= 0.0 { return 0.0 }
+    if v >= 1.0 { return 1.0 }
+    return v
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn io_pack_rgba_floats(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let rb = builtin.lossy_to[u32](io_f32_clamp01(r) * 255.0 + 0.5) & 255
+    let gb = builtin.lossy_to[u32](io_f32_clamp01(g) * 255.0 + 0.5) & 255
+    let bb = builtin.lossy_to[u32](io_f32_clamp01(b) * 255.0 + 0.5) & 255
+    let ab = builtin.lossy_to[u32](io_f32_clamp01(a) * 255.0 + 0.5) & 255
+    return (rb << 24) | (gb << 16) | (bb << 8) | ab
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn blend_src_over_rgba8(dst: u32, src: u32) -> u32 {
+    let sa = src & 255
+    if sa == 0 { return dst }
+    if sa == 255 { return src }
+    let inv_sa: u32 = 255 - sa
+    let sr = (src >> 24) & 255
+    let sg = (src >> 16) & 255
+    let sb = (src >> 8) & 255
+
+    let dr = (dst >> 24) & 255
+    let dg = (dst >> 16) & 255
+    let db = (dst >> 8) & 255
+    let da = dst & 255
+
+    let out_r = ((sr * sa + dr * inv_sa + 127) / 255) & 255
+    let out_g = ((sg * sa + dg * inv_sa + 127) / 255) & 255
+    let out_b = ((sb * sa + db * inv_sa + 127) / 255) & 255
+    let out_a = (sa + ((da * inv_sa + 127) / 255)) & 255
+    return (out_r << 24) | (out_g << 16) | (out_b << 8) | out_a
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn io_channel_max_diff(a: u32, b: u32) -> u32 {
+    let ar = (a >> 24) & 255
+    let ag = (a >> 16) & 255
+    let ab = (a >> 8) & 255
+    let aa = a & 255
+
+    let br = (b >> 24) & 255
+    let bg = (b >> 16) & 255
+    let bb = (b >> 8) & 255
+    let ba = b & 255
+
+    let dr = if ar > br { ar - br } else { br - ar }
+    let dg = if ag > bg { ag - bg } else { bg - ag }
+    let db = if ab > bb { ab - bb } else { bb - ab }
+    let da = if aa > ba { aa - ba } else { ba - aa }
+    let m1 = if dr > dg { dr } else { dg }
+    let m2 = if db > da { db } else { da }
+    return if m1 > m2 { m1 } else { m2 }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn io_point_in_rrect(px: f32, py: f32, rx: f32, ry: f32, rw: f32, rh: f32, rad: f32) -> bool {
+    if px < rx || py < ry || px >= rx + rw || py >= ry + rh {
+        return false
+    }
+    if rad <= 0.5 {
+        return true
+    }
+    let r = if rad * 2.0 > rw { rw * 0.5 } else if rad * 2.0 > rh { rh * 0.5 } else { rad }
+    let left_cx = rx + r
+    let right_cx = rx + rw - r
+    let top_cy = ry + r
+    let bot_cy = ry + rh - r
+
+    let mut dx: f32 = 0.0
+    let mut dy: f32 = 0.0
+    if px < left_cx { dx = left_cx - px }
+    else if px > right_cx { dx = px - right_cx }
+    if py < top_cy { dy = top_cy - py }
+    else if py > bot_cy { dy = py - bot_cy }
+
+    if dx == 0.0 || dy == 0.0 {
+        return true
+    }
+    return (dx * dx + dy * dy) <= (r * r)
+}
+
+fn io_fill_rrect_in_region(
+    buf: Vec[u32],
+    buf_offset: i64,
+    region: DamageRectPx,
+    st: SoftRasterState,
+    local_x: f32,
+    local_y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    rgba8: u32,
+) -> void {
+    if w <= 0.0 || h <= 0.0 || (rgba8 & 255) == 0 {
+        return
+    }
+    let wx = local_x + st.tx
+    let wy = local_y + st.ty
+    let reg_x0 = builtin.lossy_to[i32](region.x)
+    let reg_y0 = builtin.lossy_to[i32](region.y)
+    let reg_x1 = reg_x0 + builtin.lossy_to[i32](region.width)
+    let reg_y1 = reg_y0 + builtin.lossy_to[i32](region.height)
+
+    let ix0 = io_i32_max(io_i32_max(reg_x0, st.clip_x0), builtin.lossy_to[i32](wx))
+    let iy0 = io_i32_max(io_i32_max(reg_y0, st.clip_y0), builtin.lossy_to[i32](wy))
+    let ix1 = io_i32_min(io_i32_min(reg_x1, st.clip_x1), builtin.lossy_to[i32](wx + w + 0.999))
+    let iy1 = io_i32_min(io_i32_min(reg_y1, st.clip_y1), builtin.lossy_to[i32](wy + h + 0.999))
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return
+    }
+
+    let reg_w = builtin.lossy_to[i64](region.width)
+    let mut py = iy0
+    while py < iy1 {
+        let sample_y = builtin.lossy_to[f32](py) + 0.5
+        let row_idx = buf_offset + builtin.to[i64](py - reg_y0) * reg_w
+        let mut px = ix0
+        while px < ix1 {
+            let sample_x = builtin.lossy_to[f32](px) + 0.5
+            if io_point_in_rrect(sample_x, sample_y, wx, wy, w, h, radius) {
+                let cell = row_idx + builtin.to[i64](px - reg_x0)
+                let prev = buf.index_get(cell)
+                let _ = buf.set(cell, blend_src_over_rgba8(prev, rgba8))
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+}
+
+/// Pure-Kova deterministic software rasterizer for resolved `RenderTape` commands over one or
+/// more `DamageRectPx` sub-regions, appending packed row-major `RGBA8` pixels into `out_pixels`.
+pub fn rasterize_resolved_tape_rects_rgba8(
+    tape: Bytes,
+    surface_w_px: u32,
+    surface_h_px: u32,
+    bg_rgba8: u32,
+    rects: []DamageRectPx,
+) -> Vec[u32] {
+    let mut total_px: i64 = 0
+    let mut ri: i64 = 0
+    while ri < rects.len() {
+        total_px = total_px + builtin.to[i64](rects[ri].width) * builtin.to[i64](rects[ri].height)
+        ri = ri + 1
+    }
+    let out = Vec[u32].with_capacity(total_px)
+    let mut fi: i64 = 0
+    while fi < total_px {
+        out.push(bg_rgba8)
+        fi = fi + 1
+    }
+
+    let n = tape.len()
+    let mut rect_base: i64 = 0
+    ri = 0
+    while ri < rects.len() {
+        let reg = rects[ri]
+        let reg_area = builtin.to[i64](reg.width) * builtin.to[i64](reg.height)
+        if reg_area > 0 {
+            let stack = Vec[SoftRasterState].new()
+            let mut st = SoftRasterState {
+                tx: 0.0,
+                ty: 0.0,
+                clip_x0: 0,
+                clip_y0: 0,
+                clip_x1: builtin.lossy_to[i32](surface_w_px),
+                clip_y1: builtin.lossy_to[i32](surface_h_px),
+                fill_rgba8: 0x000000ff,
+                stroke_rgba8: 0x000000ff,
+                stroke_w: 1.0,
+            }
+            let mut has_path_rect = false
+            let mut path_x: f32 = 0.0
+            let mut path_y: f32 = 0.0
+            let mut path_w: f32 = 0.0
+            let mut path_h: f32 = 0.0
+            let mut path_rad: f32 = 0.0
+
+            let mut pos: i64 = 0
+            while pos + 4 <= n {
+                let hdr = tape_read_u32(tape, pos) catch { break }
+                let opcode = hdr & 255
+                let argc = (hdr >> 8) & 255
+                pos = pos + 4
+                let mut args_f: [7]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                let mut ai: u32 = 0
+                while ai < argc && ai < 7 {
+                    let w_u32 = tape_read_u32(tape, pos) catch { 0 }
+                    pos = pos + 4
+                    args_f[builtin.to[i64](ai)] = builtin.bitcast[f32](w_u32)
+                    ai = ai + 1
+                }
+
+                if opcode == OP_SAVE {
+                    stack.push(st)
+                } else if opcode == OP_RESTORE {
+                    if let Some(prev_st) = stack.pop() {
+                        st = prev_st
+                    }
+                } else if opcode == OP_TRANSLATE && argc >= 2 {
+                    st.tx = st.tx + args_f[0]
+                    st.ty = st.ty + args_f[1]
+                } else if opcode == OP_BEGIN_PATH {
+                    has_path_rect = false
+                    path_rad = 0.0
+                } else if opcode == OP_RECT && argc >= 4 {
+                    has_path_rect = true
+                    path_x = args_f[0]
+                    path_y = args_f[1]
+                    path_w = args_f[2]
+                    path_h = args_f[3]
+                    path_rad = 0.0
+                } else if opcode == OP_ROUNDED_RECT && argc >= 5 {
+                    has_path_rect = true
+                    path_x = args_f[0]
+                    path_y = args_f[1]
+                    path_w = args_f[2]
+                    path_h = args_f[3]
+                    path_rad = args_f[4]
+                } else if opcode == OP_CLIP {
+                    if has_path_rect {
+                        let cx0 = builtin.lossy_to[i32](path_x + st.tx)
+                        let cy0 = builtin.lossy_to[i32](path_y + st.ty)
+                        let cx1 = builtin.lossy_to[i32](path_x + path_w + st.tx + 0.999)
+                        let cy1 = builtin.lossy_to[i32](path_y + path_h + st.ty + 0.999)
+                        st.clip_x0 = io_i32_max(st.clip_x0, cx0)
+                        st.clip_y0 = io_i32_max(st.clip_y0, cy0)
+                        st.clip_x1 = io_i32_min(st.clip_x1, cx1)
+                        st.clip_y1 = io_i32_min(st.clip_y1, cy1)
+                    }
+                } else if opcode == OP_FILL_COLOR && argc >= 4 {
+                    st.fill_rgba8 = io_pack_rgba_floats(args_f[0], args_f[1], args_f[2], args_f[3])
+                } else if opcode == OP_STROKE_COLOR && argc >= 4 {
+                    st.stroke_rgba8 = io_pack_rgba_floats(args_f[0], args_f[1], args_f[2], args_f[3])
+                } else if opcode == OP_STROKE_WIDTH && argc >= 1 {
+                    st.stroke_w = args_f[0]
+                } else if opcode == OP_FILL {
+                    if has_path_rect {
+                        io_fill_rrect_in_region(out, rect_base, reg, st, path_x, path_y, path_w, path_h, path_rad, st.fill_rgba8)
+                    }
+                } else if opcode == OP_STROKE {
+                    if has_path_rect && st.stroke_w > 0.0 {
+                        let hw = st.stroke_w * 0.5
+                        // Top, bottom, left, right border bars for deterministic pixel-exact rect stroke
+                        io_fill_rrect_in_region(out, rect_base, reg, st, path_x - hw, path_y - hw, path_w + st.stroke_w, st.stroke_w, 0.0, st.stroke_rgba8)
+                        io_fill_rrect_in_region(out, rect_base, reg, st, path_x - hw, path_y + path_h - hw, path_w + st.stroke_w, st.stroke_w, 0.0, st.stroke_rgba8)
+                        io_fill_rrect_in_region(out, rect_base, reg, st, path_x - hw, path_y + hw, st.stroke_w, path_h - st.stroke_w, 0.0, st.stroke_rgba8)
+                        io_fill_rrect_in_region(out, rect_base, reg, st, path_x + path_w - hw, path_y + hw, st.stroke_w, path_h - st.stroke_w, 0.0, st.stroke_rgba8)
+                    }
+                } else if opcode == OP_DRAW_TEXT && argc >= 3 {
+                    let tlen = tape_read_u32(tape, pos) catch { 0 }
+                    let flen = tape_read_u32(tape, pos + 4) catch { 0 }
+                    pos = pos + 8 + builtin.to[i64](tlen) + builtin.to[i64](flen)
+                    let gx = args_f[0]
+                    let baseline_y = args_f[1]
+                    let fsz = if args_f[2] > 2.0 { args_f[2] } else { 10.0 }
+                    let gw = fsz * 0.55
+                    let gh = fsz * 0.75
+                    io_fill_rrect_in_region(out, rect_base, reg, st, gx, baseline_y - gh, gw, gh, 0.0, st.fill_rgba8)
+                } else if opcode == OP_DRAW_BITMAP {
+                    let bw = tape_read_u32(tape, pos) catch { 0 }
+                    let bh = tape_read_u32(tape, pos + 4) catch { 0 }
+                    pos = pos + 8 + builtin.to[i64](bw) * builtin.to[i64](bh) * 4
+                }
+            }
+            stack.destroy()
+        }
+        rect_base = rect_base + reg_area
+        ri = ri + 1
+    }
+    return out
+}
+
+struct OraclePerfState {
+    surface_w_px: u32,
+    surface_h_px: u32,
+    frames_verified: u64,
+    slot_fast_frames: u64,
+    ring_scroll_blit_frames: u64,
+    partial_damage_frames: u64,
+    full_repaint_frames: u64,
+    total_full_pixels: u64,
+    total_incremental_pixels: u64,
+    total_copy_bytes: u64,
+    total_mismatched_pixels: u64,
+    max_channel_error: u32,
+}
+
+/// Differential rendering oracle driving an incremental `BoundedSurfacePresenter` against a
+/// full-surface reference rasterizer on every frame (`KOV-1688`).
+pub struct IncrementalDifferentialOracle {
+    presenter: BoundedSurfacePresenter,
+    state: Vec[OraclePerfState],
+}
+
+impl IncrementalDifferentialOracle {
+    @io
+    pub fn create(
+        width_px: u32,
+        height_px: u32,
+        scale: f32,
+        caps: SurfaceBackendCaps,
+    ) -> Result[IncrementalDifferentialOracle, HybridError] {
+        let pres = BoundedSurfacePresenter.create(width_px, height_px, scale, caps)?
+        let st = Vec[OraclePerfState].with_capacity(1)
+        st.push(OraclePerfState {
+            surface_w_px: width_px,
+            surface_h_px: height_px,
+            frames_verified: 0,
+            slot_fast_frames: 0,
+            ring_scroll_blit_frames: 0,
+            partial_damage_frames: 0,
+            full_repaint_frames: 0,
+            total_full_pixels: 0,
+            total_incremental_pixels: 0,
+            total_copy_bytes: 0,
+            total_mismatched_pixels: 0,
+            max_channel_error: 0,
+        })
+        return Ok(IncrementalDifferentialOracle {
+            presenter: pres,
+            state: st,
+        })
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let pres = self.presenter
+        let st = self.state
+        pres.destroy()
+        st.destroy()
+    }
+
+    pub fn presenter_handle(self) -> BoundedSurfacePresenter { return self.presenter }
+
+    pub fn pending_full_repaint_reason(self) -> FullRepaintReason {
+        return self.presenter.pending_full_repaint_reason()
+    }
+
+    @io
+    pub fn notify_resize_or_scale(self, width_px: u32, height_px: u32, scale: f32) -> Result[u64, HybridError] {
+        let g = self.presenter.notify_resize_or_scale(width_px, height_px, scale)?
+        let mut st = self.state.index_get(0)
+        st.surface_w_px = width_px
+        st.surface_h_px = height_px
+        let _ = self.state.set(0, st)
+        return Ok(g)
+    }
+
+    pub fn summary(self) -> OraclePerfSummary {
+        let st = self.state.index_get(0)
+        let savings: u32 = if st.total_full_pixels == 0 || st.total_incremental_pixels >= st.total_full_pixels {
+            0
+        } else {
+            let saved = st.total_full_pixels - st.total_incremental_pixels
+            builtin.lossy_to[u32]((saved * 1000) / st.total_full_pixels)
+        }
+        return OraclePerfSummary {
+            frames_verified: st.frames_verified,
+            slot_fast_frames: st.slot_fast_frames,
+            ring_scroll_blit_frames: st.ring_scroll_blit_frames,
+            partial_damage_frames: st.partial_damage_frames,
+            full_repaint_frames: st.full_repaint_frames,
+            total_full_pixels: st.total_full_pixels,
+            total_incremental_pixels: st.total_incremental_pixels,
+            total_copy_bytes: st.total_copy_bytes,
+            total_mismatched_pixels: st.total_mismatched_pixels,
+            max_channel_error: st.max_channel_error,
+            pixel_write_savings_permille: savings,
+        }
+    }
+
+    /// Executes one frame through both Arm A (incremental partial damage + ring scroll on
+    /// `BoundedSurfacePresenter`) and Arm B (full-surface from-scratch reference rasterization),
+    /// returning the exact pixel-by-pixel comparison verdict.
+    @io
+    pub fn verify_frame(
+        self,
+        incremental_resolved_tape: Bytes,
+        oracle_full_resolved_tape: Bytes,
+        plan: ScrollFramePlan,
+        is_slot_fast_only: bool,
+        bg_rgba8: u32,
+    ) -> Result[FrameDiffVerdict, HybridError] {
+        let mut st = self.state.index_get(0)
+        let w = st.surface_w_px
+        let h = st.surface_h_px
+        let full_area = builtin.to[u64](w) * builtin.to[u64](h)
+
+        let acq = self.presenter.acquire_frame()?
+
+        // Copy Vec[DamageRectPx] into slice-friendly contiguous array/Vec read
+        let d_count = plan.damage_rects.len()
+        let dmg_arr = Vec[DamageRectPx].with_capacity(d_count)
+        let mut di: i64 = 0
+        while di < d_count {
+            dmg_arr.push(plan.damage_rects.index_get(di))
+            di = di + 1
+        }
+
+        // Rasterize ONLY the damaged rectangles for Arm A!
+        // Build temporary slice up to 8 rects (DamageRegionAccumulator guarantees bounded count)
+        let mut r_buf: [8]DamageRectPx = [
+            DamageRectPx { x: 0, y: 0, width: 0, height: 0 },
+            DamageRectPx { x: 0, y: 0, width: 0, height: 0 },
+            DamageRectPx { x: 0, y: 0, width: 0, height: 0 },
+            DamageRectPx { x: 0, y: 0, width: 0, height: 0 },
+            DamageRectPx { x: 0, y: 0, width: 0, height: 0 },
+            DamageRectPx { x: 0, y: 0, width: 0, height: 0 },
+            DamageRectPx { x: 0, y: 0, width: 0, height: 0 },
+            DamageRectPx { x: 0, y: 0, width: 0, height: 0 },
+        ]
+        let clamped_n = if d_count > 8 { 8 } else { d_count }
+        let mut ci: i64 = 0
+        while ci < clamped_n {
+            r_buf[ci] = dmg_arr.index_get(ci)
+            ci = ci + 1
+        }
+        dmg_arr.destroy()
+
+        let partial_px = rasterize_resolved_tape_rects_rgba8(
+            incremental_resolved_tape,
+            w,
+            h,
+            bg_rgba8,
+            r_buf[0..clamped_n],
+        )
+        let empty_solids: [0]u32 = []
+        let sub_receipt = self.presenter.submit_frame(
+            acq,
+            (st.frames_verified + 1) * 16666667,
+            plan.scroll_blit,
+            r_buf[0..clamped_n],
+            Some(partial_px),
+            empty_solids[0..0],
+        )
+        match sub_receipt {
+            Ok(rcpt) => {
+                partial_px.destroy()
+                let _ = self.presenter.retire_frame(acq, (st.frames_verified + 1) * 16666667 + 2000000, false)?
+
+                // Arm B: Full-surface from-scratch reference rasterization!
+                let full_rect: [1]DamageRectPx = [DamageRectPx { x: 0, y: 0, width: w, height: h }]
+                let expected_px = rasterize_resolved_tape_rects_rgba8(
+                    oracle_full_resolved_tape,
+                    w,
+                    h,
+                    bg_rgba8,
+                    full_rect[0..1],
+                )
+                let actual_px = self.presenter.explicit_readback_rgba8()?
+
+                let total_cells = builtin.to[i64](w) * builtin.to[i64](h)
+                let mut mismatches: u64 = 0
+                let mut max_err: u32 = 0
+                let mut bad_x: u32 = 0
+                let mut bad_y: u32 = 0
+                let mut pi: i64 = 0
+                while pi < total_cells {
+                    let a_val = actual_px.index_get(pi)
+                    let e_val = expected_px.index_get(pi)
+                    if a_val != e_val {
+                        let ch_err = io_channel_max_diff(a_val, e_val)
+                        if mismatches == 0 {
+                            bad_x = builtin.lossy_to[u32](pi) % w
+                            bad_y = builtin.lossy_to[u32](pi) / w
+                        }
+                        if ch_err > max_err {
+                            max_err = ch_err
+                        }
+                        mismatches = mismatches + 1
+                    }
+                    pi = pi + 1
+                }
+                actual_px.destroy()
+                expected_px.destroy()
+
+                let frame_idx = st.frames_verified + 1
+                st.frames_verified = frame_idx
+                if is_slot_fast_only {
+                    st.slot_fast_frames = st.slot_fast_frames + 1
+                }
+                if let .RingBlitExposedStrip = plan.mode {
+                    st.ring_scroll_blit_frames = st.ring_scroll_blit_frames + 1
+                }
+                if rcpt.telemetry.damage_area_px < full_area {
+                    st.partial_damage_frames = st.partial_damage_frames + 1
+                } else {
+                    st.full_repaint_frames = st.full_repaint_frames + 1
+                }
+                st.total_full_pixels = st.total_full_pixels + full_area
+                st.total_incremental_pixels = st.total_incremental_pixels + rcpt.telemetry.damage_area_px
+                st.total_copy_bytes = st.total_copy_bytes + rcpt.telemetry.copy_bytes
+                st.total_mismatched_pixels = st.total_mismatched_pixels + mismatches
+                if max_err > st.max_channel_error {
+                    st.max_channel_error = max_err
+                }
+                let _ = self.state.set(0, st)
+
+                return Ok(FrameDiffVerdict {
+                    frame_index: frame_idx,
+                    matched: mismatches == 0,
+                    mismatched_pixels: mismatches,
+                    max_channel_error: max_err,
+                    first_bad_x: bad_x,
+                    first_bad_y: bad_y,
+                    full_surface_area_px: full_area,
+                    incremental_damage_area_px: rcpt.telemetry.damage_area_px,
+                    presenter_copy_bytes: rcpt.telemetry.copy_bytes,
+                })
+            },
+            Err(err) => {
+                partial_px.destroy()
+                return Err(err)
+            },
+        }
+    }
+}
