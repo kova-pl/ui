@@ -1,0 +1,529 @@
+//! Retained `PaintRecording` Subtree Cache, ABA-Proof `VersionedPaintSlot` Generation Fencing
+//! & Shared-Surface Subtree Composition (`KOV-1684`, Spec `KOV-1681`).
+//!
+//! Enables stateful `DrawnComponent` hierarchies (such as a `RichDoc` page embedding multiple
+//! self-drawn `CodeBlock` or `ChartView` islands) to retain per-subtree `PaintRecording`s and
+//! compose them onto **one single outer `BoundedSurfacePresenter`** with zero per-child textures:
+//! - Structural re-records (`commit_subtree`) monotonically advance `recording_generation`;
+//! - Tombstones (`remove_subtree`) preserve highest seen generation so re-inserted subtree keys
+//!   never suffer ABA slot collisions;
+//! - Fast-path `DIRTY_SLOT_FAST` updates (`mutate_scalar_slot`, `mutate_translate_slot`,
+//!   `mutate_rgba_slot`, `mutate_opacity_slot`) mutate `PaintRecording` slots in `O(1)` with zero
+//!   tape re-recording, emit tight union `SurfaceRect` damage, and strictly reject stale-generation
+//!   `VersionedPaintSlot` handles with `StaleSlotGeneration`.
+
+package x.ui.retained_recording
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.infra.render.tape.{TapeError}
+import x.ui.effects.{io}
+import x.ui.paint.{
+    PaintSlot,
+    PaintRecording,
+    rgba8_to_channels,
+}
+import x.ui.surfaces.types.{SurfaceRect}
+
+pub enum PaintSlotKind {
+    ScalarF32,
+    TranslateXY,
+    ColorRgba8,
+    OpacityAlpha,
+}
+
+pub enum RetainedRecordingError {
+    SubtreeNotFound { subtree_key: u64 },
+    StaleSlotGeneration { subtree_key: u64, expected: u64, actual: u64 },
+    SlotKindMismatch,
+    NonFiniteOrInvalidSlot,
+    TapeComposeFailed,
+}
+
+/// Generation-fenced handle to 1..4 `PaintSlot`s inside a specific `PaintRecording` generation.
+pub struct VersionedPaintSlot {
+    pub subtree_key: u64 = 0,
+    pub recording_generation: u64 = 0,
+    pub kind: PaintSlotKind = PaintSlotKind.ScalarF32,
+    pub s0: u32 = 0,
+    pub s1: u32 = 0,
+    pub s2: u32 = 0,
+    pub s3: u32 = 0,
+    pub base_bounds: SurfaceRect = SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+}
+
+pub struct SubtreePlacement {
+    pub subtree_key: u64 = 0,
+    pub offset_x: f32 = 0.0,
+    pub offset_y: f32 = 0.0,
+    pub clip_rect: Option[SurfaceRect] = None,
+}
+
+pub struct RetainedRecordingStats {
+    pub active_subtrees: u32 = 0,
+    pub total_commits: u64 = 0,
+    pub slot_fast_updates: u64 = 0,
+    pub stale_slot_rejections: u64 = 0,
+    pub shared_surface_compositions: u64 = 0,
+}
+
+struct RetainedSubtreeEntry {
+    subtree_key: u64,
+    generation: u64,
+    active: bool,
+    recording: Option[PaintRecording],
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn rr_min(a: f32, b: f32) -> f32 { return if a < b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn rr_max(a: f32, b: f32) -> f32 { return if a > b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn rr_is_finite(v: f32) -> bool {
+    if v != v { return false }
+    let lim: f32 = 3.4e38
+    return v <= lim && v >= (0.0 - lim)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn rr_union_rects(a: SurfaceRect, b: SurfaceRect) -> SurfaceRect {
+    if a.w <= 0.0 || a.h <= 0.0 { return b }
+    if b.w <= 0.0 || b.h <= 0.0 { return a }
+    let x0 = rr_min(a.x, b.x)
+    let y0 = rr_min(a.y, b.y)
+    let x1 = rr_max(a.x + a.w, b.x + b.w)
+    let y1 = rr_max(a.y + a.h, b.y + b.h)
+    return SurfaceRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+// counters layout: [0] total_commits, [1] slot_fast_updates, [2] stale_slot_rejections, [3] shared_surface_compositions
+pub struct RetainedRecordingArena {
+    entries: Vec[RetainedSubtreeEntry],
+    counters: Vec[u64],
+}
+
+impl RetainedRecordingArena {
+    pub fn create() -> RetainedRecordingArena {
+        let c = Vec[u64].with_capacity(4)
+        c.push(0)
+        c.push(0)
+        c.push(0)
+        c.push(0)
+        return RetainedRecordingArena {
+            entries: Vec[RetainedSubtreeEntry].new(),
+            counters: c,
+        }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let ents = self.entries
+        let cnts = self.counters
+        let mut i: i64 = 0
+        while i < ents.len() {
+            let opt_r = ents.index_get(i).recording
+            if let Some(rec) = opt_r {
+                rec.destroy()
+            }
+            i = i + 1
+        }
+        ents.destroy()
+        cnts.destroy()
+    }
+
+    pub fn stats(self) -> RetainedRecordingStats {
+        let mut live: u32 = 0
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if self.entries.index_get(i).active {
+                live = live + 1
+            }
+            i = i + 1
+        }
+        return RetainedRecordingStats {
+            active_subtrees: live,
+            total_commits: self.counters.index_get(0),
+            slot_fast_updates: self.counters.index_get(1),
+            stale_slot_rejections: self.counters.index_get(2),
+            shared_surface_compositions: self.counters.index_get(3),
+        }
+    }
+
+    fn find_idx(self, subtree_key: u64) -> Option[i64] {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            if self.entries.index_get(i).subtree_key == subtree_key {
+                return Some(i)
+            }
+            i = i + 1
+        }
+        return None
+    }
+
+    /// Commits a newly recorded `PaintRecording` for `subtree_key`, destroying any previous
+    /// recording and monotonically advancing `recording_generation` (`g -> g + 1`).
+    @io
+    pub fn commit_subtree(self, subtree_key: u64, recording: PaintRecording) -> u64 {
+        let _ = self.counters.set(0, self.counters.index_get(0) + 1)
+        if let Some(idx) = self.find_idx(subtree_key) {
+            let prev = self.entries.index_get(idx)
+            if let Some(old_rec) = prev.recording {
+                old_rec.destroy()
+            }
+            let next_gen = prev.generation + 1
+            let _ = self.entries.set(idx, RetainedSubtreeEntry {
+                subtree_key: subtree_key,
+                generation: next_gen,
+                active: true,
+                recording: Some(recording),
+            })
+            return next_gen
+        }
+        self.entries.push(RetainedSubtreeEntry {
+            subtree_key: subtree_key,
+            generation: 1,
+            active: true,
+            recording: Some(recording),
+        })
+        return 1
+    }
+
+    /// Retires `subtree_key`'s recording while keeping a generation tombstone so a future
+    /// re-mount under the same `subtree_key` strictly advances past all historical generations.
+    @io
+    pub fn remove_subtree(self, subtree_key: u64) -> bool {
+        let idx = self.find_idx(subtree_key) ?? { return false }
+        let cur = self.entries.index_get(idx)
+        if !cur.active {
+            return false
+        }
+        if let Some(old_rec) = cur.recording {
+            old_rec.destroy()
+        }
+        let no_rec: Option[PaintRecording] = None
+        let _ = self.entries.set(idx, RetainedSubtreeEntry {
+            subtree_key: subtree_key,
+            generation: cur.generation + 1,
+            active: false,
+            recording: no_rec,
+        })
+        return true
+    }
+
+    pub fn subtree_generation(self, subtree_key: u64) -> Option[u64] {
+        let idx = self.find_idx(subtree_key)?
+        let e = self.entries.index_get(idx)
+        if !e.active { return None }
+        return Some(e.generation)
+    }
+
+    pub fn subtree_tape_len(self, subtree_key: u64) -> Option[i64] {
+        let idx = self.find_idx(subtree_key)?
+        let e = self.entries.index_get(idx)
+        if !e.active { return None }
+        let rec = e.recording?
+        return Some(rec.tape_len())
+    }
+
+    pub fn bind_scalar_slot(
+        self,
+        subtree_key: u64,
+        slot: PaintSlot,
+        base_bounds: SurfaceRect,
+    ) -> Result[VersionedPaintSlot, RetainedRecordingError] {
+        let idx = self.find_idx(subtree_key) ?? {
+            return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: subtree_key })
+        }
+        let e = self.entries.index_get(idx)
+        if !e.active {
+            return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: subtree_key })
+        }
+        let rec = e.recording ?? {
+            return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: subtree_key })
+        }
+        if !slot.is_valid() || slot.id() > rec.slot_count() {
+            return Err(RetainedRecordingError.NonFiniteOrInvalidSlot)
+        }
+        return Ok(VersionedPaintSlot {
+            subtree_key: subtree_key,
+            recording_generation: e.generation,
+            kind: PaintSlotKind.ScalarF32,
+            s0: slot.id(),
+            base_bounds: base_bounds,
+        })
+    }
+
+    pub fn bind_translate_slot(
+        self,
+        subtree_key: u64,
+        slot_x: PaintSlot,
+        slot_y: PaintSlot,
+        local_bounds: SurfaceRect,
+    ) -> Result[VersionedPaintSlot, RetainedRecordingError] {
+        let idx = self.find_idx(subtree_key) ?? {
+            return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: subtree_key })
+        }
+        let e = self.entries.index_get(idx)
+        if !e.active {
+            return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: subtree_key })
+        }
+        let rec = e.recording ?? {
+            return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: subtree_key })
+        }
+        if !slot_x.is_valid() || !slot_y.is_valid() ||
+           slot_x.id() > rec.slot_count() || slot_y.id() > rec.slot_count() {
+            return Err(RetainedRecordingError.NonFiniteOrInvalidSlot)
+        }
+        return Ok(VersionedPaintSlot {
+            subtree_key: subtree_key,
+            recording_generation: e.generation,
+            kind: PaintSlotKind.TranslateXY,
+            s0: slot_x.id(),
+            s1: slot_y.id(),
+            base_bounds: local_bounds,
+        })
+    }
+
+    pub fn bind_rgba_slot(
+        self,
+        subtree_key: u64,
+        slot_r: PaintSlot,
+        slot_g: PaintSlot,
+        slot_b: PaintSlot,
+        slot_a: PaintSlot,
+        base_bounds: SurfaceRect,
+    ) -> Result[VersionedPaintSlot, RetainedRecordingError] {
+        let idx = self.find_idx(subtree_key) ?? {
+            return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: subtree_key })
+        }
+        let e = self.entries.index_get(idx)
+        if !e.active {
+            return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: subtree_key })
+        }
+        let rec = e.recording ?? {
+            return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: subtree_key })
+        }
+        let sc = rec.slot_count()
+        if !slot_r.is_valid() || !slot_g.is_valid() || !slot_b.is_valid() || !slot_a.is_valid() ||
+           slot_r.id() > sc || slot_g.id() > sc || slot_b.id() > sc || slot_a.id() > sc {
+            return Err(RetainedRecordingError.NonFiniteOrInvalidSlot)
+        }
+        return Ok(VersionedPaintSlot {
+            subtree_key: subtree_key,
+            recording_generation: e.generation,
+            kind: PaintSlotKind.ColorRgba8,
+            s0: slot_r.id(),
+            s1: slot_g.id(),
+            s2: slot_b.id(),
+            s3: slot_a.id(),
+            base_bounds: base_bounds,
+        })
+    }
+
+    pub fn bind_opacity_slot(
+        self,
+        subtree_key: u64,
+        slot_alpha: PaintSlot,
+        base_bounds: SurfaceRect,
+    ) -> Result[VersionedPaintSlot, RetainedRecordingError] {
+        let idx = self.find_idx(subtree_key) ?? {
+            return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: subtree_key })
+        }
+        let e = self.entries.index_get(idx)
+        if !e.active {
+            return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: subtree_key })
+        }
+        let rec = e.recording ?? {
+            return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: subtree_key })
+        }
+        if !slot_alpha.is_valid() || slot_alpha.id() > rec.slot_count() {
+            return Err(RetainedRecordingError.NonFiniteOrInvalidSlot)
+        }
+        return Ok(VersionedPaintSlot {
+            subtree_key: subtree_key,
+            recording_generation: e.generation,
+            kind: PaintSlotKind.OpacityAlpha,
+            s0: slot_alpha.id(),
+            base_bounds: base_bounds,
+        })
+    }
+
+    fn verify_live_slot(
+        self,
+        vslot: VersionedPaintSlot,
+        expected_kind: PaintSlotKind,
+    ) -> Result[PaintRecording, RetainedRecordingError] {
+        let idx = self.find_idx(vslot.subtree_key) ?? {
+            return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: vslot.subtree_key })
+        }
+        let e = self.entries.index_get(idx)
+        if !e.active {
+            let _ = self.counters.set(2, self.counters.index_get(2) + 1)
+            return Err(RetainedRecordingError.StaleSlotGeneration {
+                subtree_key: vslot.subtree_key,
+                expected: e.generation,
+                actual: vslot.recording_generation,
+            })
+        }
+        if e.generation != vslot.recording_generation {
+            let _ = self.counters.set(2, self.counters.index_get(2) + 1)
+            return Err(RetainedRecordingError.StaleSlotGeneration {
+                subtree_key: vslot.subtree_key,
+                expected: e.generation,
+                actual: vslot.recording_generation,
+            })
+        }
+        let kind_ok = match expected_kind {
+            .ScalarF32 => match vslot.kind { .ScalarF32 => true, _ => false },
+            .TranslateXY => match vslot.kind { .TranslateXY => true, _ => false },
+            .ColorRgba8 => match vslot.kind { .ColorRgba8 => true, _ => false },
+            .OpacityAlpha => match vslot.kind { .OpacityAlpha => true, _ => false },
+        }
+        if !kind_ok {
+            return Err(RetainedRecordingError.SlotKindMismatch)
+        }
+        let rec = e.recording ?? {
+            return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: vslot.subtree_key })
+        }
+        return Ok(rec)
+    }
+
+    @io
+    pub fn mutate_scalar_slot(
+        self,
+        vslot: VersionedPaintSlot,
+        next_val: f32,
+    ) -> Result[SurfaceRect, RetainedRecordingError] {
+        if !rr_is_finite(next_val) {
+            return Err(RetainedRecordingError.NonFiniteOrInvalidSlot)
+        }
+        let rec = self.verify_live_slot(vslot, PaintSlotKind.ScalarF32)?
+        rec.set_slot_by_id(vslot.s0, next_val) catch {
+            return Err(RetainedRecordingError.NonFiniteOrInvalidSlot)
+        }
+        let _ = self.counters.set(1, self.counters.index_get(1) + 1)
+        return Ok(vslot.base_bounds)
+    }
+
+    @io
+    pub fn mutate_translate_slot(
+        self,
+        vslot: VersionedPaintSlot,
+        next_dx: f32,
+        next_dy: f32,
+    ) -> Result[SurfaceRect, RetainedRecordingError] {
+        if !rr_is_finite(next_dx) || !rr_is_finite(next_dy) {
+            return Err(RetainedRecordingError.NonFiniteOrInvalidSlot)
+        }
+        let rec = self.verify_live_slot(vslot, PaintSlotKind.TranslateXY)?
+        let prev_dx = rec.slot_by_id(vslot.s0) ?? 0.0
+        let prev_dy = rec.slot_by_id(vslot.s1) ?? 0.0
+        rec.set_slot_by_id(vslot.s0, next_dx) catch {
+            return Err(RetainedRecordingError.NonFiniteOrInvalidSlot)
+        }
+        rec.set_slot_by_id(vslot.s1, next_dy) catch {
+            return Err(RetainedRecordingError.NonFiniteOrInvalidSlot)
+        }
+        let _ = self.counters.set(1, self.counters.index_get(1) + 1)
+        let old_r = SurfaceRect {
+            x: vslot.base_bounds.x + prev_dx,
+            y: vslot.base_bounds.y + prev_dy,
+            w: vslot.base_bounds.w,
+            h: vslot.base_bounds.h,
+        }
+        let new_r = SurfaceRect {
+            x: vslot.base_bounds.x + next_dx,
+            y: vslot.base_bounds.y + next_dy,
+            w: vslot.base_bounds.w,
+            h: vslot.base_bounds.h,
+        }
+        return Ok(rr_union_rects(old_r, new_r))
+    }
+
+    @io
+    pub fn mutate_rgba_slot(
+        self,
+        vslot: VersionedPaintSlot,
+        next_rgba8: u32,
+    ) -> Result[SurfaceRect, RetainedRecordingError] {
+        let rec = self.verify_live_slot(vslot, PaintSlotKind.ColorRgba8)?
+        let (r, g, b, a) = rgba8_to_channels(next_rgba8)
+        rec.set_slot_by_id(vslot.s0, r) catch { return Err(RetainedRecordingError.NonFiniteOrInvalidSlot) }
+        rec.set_slot_by_id(vslot.s1, g) catch { return Err(RetainedRecordingError.NonFiniteOrInvalidSlot) }
+        rec.set_slot_by_id(vslot.s2, b) catch { return Err(RetainedRecordingError.NonFiniteOrInvalidSlot) }
+        rec.set_slot_by_id(vslot.s3, a) catch { return Err(RetainedRecordingError.NonFiniteOrInvalidSlot) }
+        let _ = self.counters.set(1, self.counters.index_get(1) + 1)
+        return Ok(vslot.base_bounds)
+    }
+
+    @io
+    pub fn mutate_opacity_slot(
+        self,
+        vslot: VersionedPaintSlot,
+        next_alpha: f32,
+    ) -> Result[SurfaceRect, RetainedRecordingError] {
+        if !rr_is_finite(next_alpha) {
+            return Err(RetainedRecordingError.NonFiniteOrInvalidSlot)
+        }
+        let clamped = rr_min(1.0, rr_max(0.0, next_alpha))
+        let rec = self.verify_live_slot(vslot, PaintSlotKind.OpacityAlpha)?
+        rec.set_slot_by_id(vslot.s0, clamped) catch {
+            return Err(RetainedRecordingError.NonFiniteOrInvalidSlot)
+        }
+        let _ = self.counters.set(1, self.counters.index_get(1) + 1)
+        return Ok(vslot.base_bounds)
+    }
+
+    /// Composes multiple retained subtree recordings (parent + nested child islands) onto a single
+    /// shared-Surface binary `RenderTape` (`Bytes`), resolving live `PaintSlot` values in place
+    /// without allocating per-child pixel textures or re-recording unchanged subtrees.
+    @io
+    pub fn compose_shared_surface_tape(
+        self,
+        placements: []SubtreePlacement,
+    ) -> Result[Bytes, RetainedRecordingError] {
+        let out = Bytes.with_capacity(512) catch {
+            return Err(RetainedRecordingError.TapeComposeFailed)
+        }
+        let mut i: i64 = 0
+        while i < placements.len() {
+            let pl = placements[i]
+            let idx = self.find_idx(pl.subtree_key) ?? {
+                out.destroy()
+                return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: pl.subtree_key })
+            }
+            let e = self.entries.index_get(idx)
+            if !e.active {
+                out.destroy()
+                return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: pl.subtree_key })
+            }
+            let rec = e.recording ?? {
+                out.destroy()
+                return Err(RetainedRecordingError.SubtreeNotFound { subtree_key: pl.subtree_key })
+            }
+            let bake_res: Result[void, TapeError] = rec.bake_resolved_tape_into(
+                out,
+                pl.offset_x,
+                pl.offset_y,
+                pl.clip_rect,
+            )
+            if bake_res.is_err() {
+                out.destroy()
+                return Err(RetainedRecordingError.TapeComposeFailed)
+            }
+            i = i + 1
+        }
+        let _ = self.counters.set(3, self.counters.index_get(3) + 1)
+        return Ok(out)
+    }
+}
