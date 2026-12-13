@@ -379,3 +379,9 @@ add_test(NAME kova_sdk_surfaces_selection_vax_tests COMMAND "${KOVA_UI_KOVA_BIN}
 set_tests_properties(kova_sdk_surfaces_selection_vax_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_ui_paint_skia_facade_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_paint_skia_facade.kova")
+set_tests_properties(kova_ui_paint_skia_facade_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
