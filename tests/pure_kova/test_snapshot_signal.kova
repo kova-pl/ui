@@ -1,0 +1,517 @@
+//! Out-of-tree pure-Kova verification suite for `KOV-1682` (`[Notebook UI 01] SnapshotSignal：多消费者版本快照与有界 Delta`):
+//! 1. Single-`SignalHandle` `ReactiveGraph` budget proof (`active_nodes` delta == 1 across a 256-slot
+//!    logical document model — zero per-row signals) + `MemoHandle` invalidation via `track_epoch`;
+//! 2. Multi-speed independent consumer cursors (fast every-commit vs slow periodic consumer),
+//!    idempotent duplicate pulls (`Unchanged`), count-limit & byte-limit ring overflows (`FullReset`),
+//!    and multi-frame `ChunkedResetPlan.advance_frame` recovery (including `EpochSuperseded` guard);
+//! 3. Jumbo single delta (`approx_bytes > max_bytes`) one-step ring reset (`JumboDeltaReset`);
+//! 4. Deterministic snapshot release accounting (`release_snapshot` hook + `retired_snapshots`),
+//!    foreign `ReactiveGraph` rejection, compute-phase write rejection, and `dispose` fencing;
+//! 5. 200-step deterministic `xorshift64*` randomized transaction fuzz test comparing 3 independent
+//!    consumers (periods 1, 3, and 11) against an authoritative full snapshot after every step.
+package main
+
+import std.collections.{Vec}
+import x.ui.{
+    MemoHandle,
+    ReadCtx,
+    ReactiveGraph,
+    SignalHandle,
+    TrackCtx,
+    WriteCtx,
+}
+import x.ui.store.snapshot_signal.{
+    ChunkedResetPlan,
+    DeltaEnvelope,
+    FullResetReason,
+    SnapshotConsumerId,
+    SnapshotPull,
+    SnapshotSignal,
+    SnapshotSignalError,
+}
+
+struct DocDigestSnap {
+    pub doc_id: u64 = 0,
+    pub line_count: u32 = 0,
+    pub checksum: u64 = 0,
+}
+
+struct LineMutationDelta {
+    pub slot_idx: u32 = 0,
+    pub xor_mask: u64 = 0,
+    pub line_count_after: u32 = 0,
+}
+
+fn clone_slots(src: Vec[u64]) -> Vec[u64] {
+    let out = Vec[u64].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        out.push(src.index_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn apply_delta_to_replica(replica: Vec[u64], d: LineMutationDelta) -> void {
+    let idx = builtin.to[i64](d.slot_idx)
+    let prev = replica.index_get(idx)
+    let _ = replica.set(idx, prev ^ d.xor_mask)
+}
+
+fn compute_slots_checksum(slots: Vec[u64]) -> u64 {
+    let mut acc: u64 = 0xcbf29ce484222325
+    let prime: u64 = 0x100000001b3
+    let mut i: i64 = 0
+    while i < slots.len() {
+        let v = slots.index_get(i) ^ builtin.lossy_to[u64](i).wrapping_mul(0x9e3779b97f4a7c15)
+        acc = (acc ^ v).wrapping_mul(prime)
+        i = i + 1
+    }
+    return acc
+}
+
+@no_suspend
+fn observe_epoch_memo(track: TrackCtx, raw_sig_packed: i64) -> i64 {
+    let idx = builtin.lossy_to[u32]((builtin.lossy_to[u64](raw_sig_packed) >> 32) & 0xffffffff)
+    let sig_gen = builtin.lossy_to[u32](builtin.lossy_to[u64](raw_sig_packed) & 0xffffffff)
+    let sh = SignalHandle { idx: idx, generation: sig_gen }
+    let word = track.get_i64(sh) ?? -1
+    if word < 0 { return -1 }
+    return builtin.lossy_to[i64](builtin.lossy_to[u64](word) & 0x0000ffffffffffff)
+}
+
+fn verify_multi_speed_quotas_jumbo_and_release() -> void {
+    let mut graph = ReactiveGraph.create()
+    let mut foreign_graph = ReactiveGraph.create()
+
+    let released_counter = Vec[u64].with_capacity(1)
+    released_counter.push(0)
+
+    // Create SnapshotSignal with max_deltas = 3, max_bytes = 300, total_units_hint = 100
+    let mut snap_holder = Vec[SnapshotSignal[DocDigestSnap, LineMutationDelta]].new()
+    let mut memo_holder = Vec[MemoHandle].new()
+
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let nodes_before = wm.active_nodes()
+        let owners_before = wm.active_owners()
+
+        let rc = released_counter
+        let sig = SnapshotSignal[DocDigestSnap, LineMutationDelta].create_with_release(
+            wm,
+            DocDigestSnap { doc_id: 1, line_count: 100, checksum: 1000 },
+            100,
+            3,
+            300,
+            Some(|_old: DocDigestSnap| {
+                let _ = rc.set(0, rc.index_get(0) + 1)
+            }),
+        )
+        // Strict proof: exactly 1 SignalHandle and 1 OwnerHandle added (ZERO per-line signals!)
+        assert_msg(wm.active_nodes() == nodes_before + 1, "SS_SINGLE_SIGNAL_NODE")
+        assert_msg(wm.active_owners() == owners_before + 1, "SS_SINGLE_OWNER")
+
+        let sh = sig.epoch_signal()
+        let packed = builtin.lossy_to[i64]((builtin.to[u64](sh.idx) << 32) | builtin.to[u64](sh.generation))
+        let mh = wm.create_memo(observe_epoch_memo, packed)
+        assert_msg((wm.refresh_memo(mh) ?? 0) == 1, "SS_MEMO_E1")
+
+        snap_holder.push(sig)
+        memo_holder.push(mh)
+    })
+
+    let snap = snap_holder.index_get(0)
+    let mh = memo_holder.index_get(0)
+
+    // Foreign graph MUST be rejected on both peek and publish
+    foreign_graph.with_read(|fr: ReadCtx| {
+        assert_msg(snap.peek_epoch(fr).is_err(), "SS_FOREIGN_READ_REJECT")
+    })
+    foreign_graph.with_write(|fw: WriteCtx| {
+        let res = snap.publish(
+            fw,
+            DocDigestSnap { doc_id: 1, line_count: 100, checksum: 9999 },
+            LineMutationDelta { slot_idx: 0, xor_mask: 1, line_count_after: 100 },
+            32,
+            100,
+        )
+        assert_msg(res.is_err(), "SS_FOREIGN_WRITE_REJECT")
+    })
+
+    // Register fast consumer (chunk=40) and slow consumer (chunk=35)
+    let fast_c = snap.register_consumer(40) catch { assert(false); return }
+    let slow_c = snap.register_consumer(35) catch { assert(false); return }
+
+    // Initial pull for both -> InitialBootstrap FullReset at epoch 1; second immediate pull -> Unchanged
+    graph.with_read(|r: ReadCtx| {
+        let p_fast0 = snap.pull(r, fast_c) catch { assert(false); return }
+        let mut saw_boot = false
+        if let .FullReset(ep, s, reason, plan) = p_fast0 {
+            if let .InitialBootstrap = reason {
+                saw_boot = ep == 1 && s.checksum == 1000 && plan.total_units == 100 && plan.chunk_size == 40
+            }
+        }
+        assert_msg(saw_boot, "SS_FAST_BOOTSTRAP")
+
+        // Duplicate pull at same epoch 1 -> Unchanged
+        let p_dup = snap.pull(r, fast_c) catch { assert(false); return }
+        let mut saw_unchanged = false
+        if let .Unchanged(ep, s) = p_dup {
+            saw_unchanged = ep == 1 && s.checksum == 1000
+        }
+        assert_msg(saw_unchanged, "SS_DUP_UNCHANGED")
+
+        let p_slow0 = snap.pull(r, slow_c) catch { assert(false); return }
+        let mut slow_boot = false
+        if let .FullReset(ep, _, _, _) = p_slow0 {
+            slow_boot = ep == 1
+        }
+        assert_msg(slow_boot, "SS_SLOW_BOOTSTRAP")
+    })
+
+    // Publish 2 normal deltas (epoch 2: 80B, epoch 3: 90B -> total 170B <= 300B, 2 <= 3 deltas)
+    graph.with_write(|w: WriteCtx| {
+        let mut wm = w
+        let e2 = snap.publish(
+            wm,
+            DocDigestSnap { doc_id: 1, line_count: 101, checksum: 1010 },
+            LineMutationDelta { slot_idx: 1, xor_mask: 10, line_count_after: 101 },
+            80,
+            101,
+        ) catch { 0 }
+        let e3 = snap.publish(
+            wm,
+            DocDigestSnap { doc_id: 1, line_count: 102, checksum: 1030 },
+            LineMutationDelta { slot_idx: 2, xor_mask: 20, line_count_after: 102 },
+            90,
+            102,
+        ) catch { 0 }
+        assert_msg(e2 == 2 && e3 == 3, "SS_PUB_2_3")
+        assert_msg((wm.refresh_memo(mh) ?? 0) == 3, "SS_MEMO_E3")
+    })
+    // 2 older snapshots (epoch 1 & epoch 2) retired deterministically!
+    assert_msg(released_counter.index_get(0) == 2, "SS_RELEASE_COUNT_2")
+
+    // Fast consumer pulls at epoch 3 -> Incremental with 2 deltas (170B)
+    graph.with_read(|r: ReadCtx| {
+        let pf = snap.pull(r, fast_c) catch { assert(false); return }
+        let mut ok_inc = false
+        match pf {
+            .Incremental(ep, s, deltas, total_b) => {
+                ok_inc = ep == 3 && s.checksum == 1030 && deltas.len() == 2 &&
+                         deltas.index_get(0).from_epoch == 1 && deltas.index_get(1).to_epoch == 3 &&
+                         total_b == 170
+                deltas.destroy()
+            },
+            _ => {},
+        }
+        assert_msg(ok_inc, "SS_FAST_INC_2")
+    })
+
+    // Publish 2 more small deltas (epoch 4: 40B, epoch 5: 40B) -> total 4 deltas since epoch 1 > max_deltas=3!
+    // Fast consumer (was at epoch 3) still gets Incremental(2 deltas: 3->4, 4->5),
+    // while Slow consumer (still at epoch 1!) overflows count ring -> FullReset(CountRingOverflow) + 3-frame chunk recovery!
+    graph.with_write(|w: WriteCtx| {
+        let e4 = snap.publish(
+            w,
+            DocDigestSnap { doc_id: 1, line_count: 102, checksum: 1070 },
+            LineMutationDelta { slot_idx: 3, xor_mask: 40, line_count_after: 102 },
+            40,
+            102,
+        ) catch { 0 }
+        let e5 = snap.publish(
+            w,
+            DocDigestSnap { doc_id: 1, line_count: 105, checksum: 1120 },
+            LineMutationDelta { slot_idx: 4, xor_mask: 50, line_count_after: 105 },
+            40,
+            105,
+        ) catch { 0 }
+        assert_msg(e4 == 4 && e5 == 5, "SS_PUB_4_5")
+    })
+
+    graph.with_read(|r: ReadCtx| {
+        let pf = snap.pull(r, fast_c) catch { assert(false); return }
+        let mut fast_ok = false
+        match pf {
+            .Incremental(ep, _, deltas, _) => {
+                fast_ok = ep == 5 && deltas.len() == 2
+                deltas.destroy()
+            },
+            _ => {},
+        }
+        assert_msg(fast_ok, "SS_FAST_STILL_INC")
+
+        let ps = snap.pull(r, slow_c) catch { assert(false); return }
+        let mut plan_recovered = false
+        if let .FullReset(ep, _, reason, plan0) = ps {
+            let mut is_cnt = false
+            if let .CountRingOverflow = reason { is_cnt = true }
+            assert_msg(is_cnt && ep == 5 && plan0.total_units == 105 && !plan0.completed, "SS_SLOW_CNT_OVERFLOW")
+
+            // Execute 3 bounded frames (35 units/frame -> 0..35, 35..70, 70..105)
+            let (s1, e1, p1) = plan0.advance_frame(5) catch { assert(false); return }
+            let (s2, e2, p2) = p1.advance_frame(5) catch { assert(false); return }
+            let (s3, e3, p3) = p2.advance_frame(5) catch { assert(false); return }
+            assert_msg(s1 == 0 && e1 == 35 && !p1.completed, "SS_CHUNK_F1")
+            assert_msg(s2 == 35 && e2 == 70 && !p2.completed, "SS_CHUNK_F2")
+            assert_msg(s3 == 70 && e3 == 105 && p3.completed, "SS_CHUNK_F3")
+
+            // Verify EpochSuperseded guard if epoch advances to 6 mid-recovery
+            let sup = p1.advance_frame(6)
+            assert_msg(sup.is_err(), "SS_CHUNK_EPOCH_SUPERSEDED")
+            plan_recovered = true
+        }
+        assert_msg(plan_recovered, "SS_SLOW_RESET_PLAN")
+    })
+
+    // Test ByteBudgetOverflow: publish two 180B deltas (180 + 180 = 360 > max_bytes=300, even though 2 <= max_deltas=3!)
+    graph.with_write(|w: WriteCtx| {
+        let _ = snap.publish(
+            w,
+            DocDigestSnap { doc_id: 1, line_count: 105, checksum: 1300 },
+            LineMutationDelta { slot_idx: 5, xor_mask: 180, line_count_after: 105 },
+            180,
+            105,
+        ) catch { 0 }
+        let _ = snap.publish(
+            w,
+            DocDigestSnap { doc_id: 1, line_count: 105, checksum: 1480 },
+            LineMutationDelta { slot_idx: 6, xor_mask: 180, line_count_after: 105 },
+            180,
+            105,
+        ) catch { 0 }
+    })
+    graph.with_read(|r: ReadCtx| {
+        // fast_c was at epoch 5; epoch 5->6 (180B) was evicted by epoch 6->7 (180B) due to max_bytes=300!
+        let pf = snap.pull(r, fast_c) catch { assert(false); return }
+        let mut saw_byte_ovf = false
+        if let .FullReset(ep, _, reason, _) = pf {
+            if let .ByteBudgetOverflow = reason {
+                saw_byte_ovf = ep == 7
+            }
+        }
+        assert_msg(saw_byte_ovf, "SS_BYTE_BUDGET_OVERFLOW")
+        let _ = snap.pull(r, slow_c) catch { assert(false); return }
+    })
+
+    // Test JumboDeltaReset: single delta of 1024B > max_bytes=300 clears ring immediately in 1 step!
+    graph.with_write(|w: WriteCtx| {
+        let e8 = snap.publish(
+            w,
+            DocDigestSnap { doc_id: 1, line_count: 200, checksum: 9000 },
+            LineMutationDelta { slot_idx: 0, xor_mask: 9000, line_count_after: 200 },
+            1024,
+            200,
+        ) catch { 0 }
+        assert_msg(e8 == 8, "SS_JUMBO_E8")
+    })
+    let st_jumbo = snap.stats()
+    assert_msg(st_jumbo.buffered_deltas == 0 && st_jumbo.buffered_bytes == 0 && st_jumbo.jumbo_resets == 1, "SS_JUMBO_RING_ZEROED")
+
+    graph.with_read(|r: ReadCtx| {
+        let pf = snap.pull(r, fast_c) catch { assert(false); return }
+        let mut saw_jumbo = false
+        if let .FullReset(ep, s, reason, plan) = pf {
+            if let .JumboDeltaReset = reason {
+                saw_jumbo = ep == 8 && s.checksum == 9000 && plan.total_units == 200
+            }
+        }
+        assert_msg(saw_jumbo, "SS_JUMBO_PULL")
+    })
+
+    // Unregister slow_c -> invalidates its handle; then dispose SnapshotSignal -> releases final snapshot & fences!
+    assert_msg(snap.unregister_consumer(slow_c), "SS_UNREG_SLOW")
+    graph.with_read(|r: ReadCtx| {
+        assert_msg(snap.pull(r, slow_c).is_err(), "SS_UNREG_FENCED")
+    })
+
+    let retired_before_dispose = released_counter.index_get(0)
+    assert_msg(retired_before_dispose == 7, "SS_RETIRED_7")
+    graph.with_write(|w: WriteCtx| {
+        assert_msg(snap.dispose(w), "SS_DISPOSE_OK")
+        assert_msg(!snap.dispose(w), "SS_DISPOSE_IDEMPOTENT")
+        let post = snap.publish(
+            w,
+            DocDigestSnap { doc_id: 1, line_count: 1, checksum: 1 },
+            LineMutationDelta { slot_idx: 0, xor_mask: 1, line_count_after: 1 },
+            8,
+            1,
+        )
+        assert_msg(post.is_err(), "SS_POST_DISPOSE_WRITE_FENCED")
+    })
+    assert_msg(released_counter.index_get(0) == 8, "SS_FINAL_SNAPSHOT_RELEASED")
+
+    snap.destroy()
+    snap_holder.destroy()
+    memo_holder.destroy()
+    released_counter.destroy()
+    foreign_graph.destroy()
+    graph.destroy()
+}
+
+fn sync_consumer_against_signal(
+    read: ReadCtx,
+    snap: SnapshotSignal[Vec[u64], LineMutationDelta],
+    cid: SnapshotConsumerId,
+    replica: Vec[u64],
+) -> void {
+    let res = snap.pull(read, cid) catch { assert(false); return }
+    match res {
+        .Unchanged(_, _) => {},
+        .Incremental(_, _, deltas, _) => {
+            let mut di: i64 = 0
+            while di < deltas.len() {
+                apply_delta_to_replica(replica, deltas.index_get(di).delta)
+                di = di + 1
+            }
+            deltas.destroy()
+        },
+        .FullReset(ep, auth_snap, _, plan0) => {
+            // Reconstruct replica strictly chunk-by-chunk via ChunkedResetPlan!
+            let mut plan = plan0
+            while !plan.completed {
+                let (u0, u1, next_p) = plan.advance_frame(ep) catch { assert(false); return }
+                let mut ui = builtin.to[i64](u0)
+                while ui < builtin.to[i64](u1) {
+                    let _ = replica.set(ui, auth_snap.index_get(ui))
+                    ui = ui + 1
+                }
+                plan = next_p
+            }
+        },
+    }
+}
+
+fn verify_200_random_transactions_against_oracle() -> void {
+    let mut graph = ReactiveGraph.create()
+    let num_lines: i64 = 64
+
+    let authoritative = Vec[u64].with_capacity(num_lines)
+    let rep_p1 = Vec[u64].with_capacity(num_lines)
+    let rep_p3 = Vec[u64].with_capacity(num_lines)
+    let rep_p11 = Vec[u64].with_capacity(num_lines)
+    let mut li: i64 = 0
+    while li < num_lines {
+        let init_v = builtin.lossy_to[u64](li * 131 + 17)
+        authoritative.push(init_v)
+        rep_p1.push(0)
+        rep_p3.push(0)
+        rep_p11.push(0)
+        li = li + 1
+    }
+
+    let retired_snaps = Vec[Vec[u64]].new()
+    let holder = Vec[SnapshotSignal[Vec[u64], LineMutationDelta]].new()
+    graph.with_write(|w: WriteCtx| {
+        let rs = retired_snaps
+        let sig = SnapshotSignal[Vec[u64], LineMutationDelta].create_with_release(
+            w,
+            clone_slots(authoritative),
+            builtin.lossy_to[u32](num_lines),
+            6,
+            256,
+            Some(|old_vec: Vec[u64]| {
+                rs.push(old_vec)
+            }),
+        )
+        holder.push(sig)
+    })
+    let snap = holder.index_get(0)
+
+    let c1 = snap.register_consumer(16) catch { assert(false); return }
+    let c3 = snap.register_consumer(19) catch { assert(false); return }
+    let c11 = snap.register_consumer(13) catch { assert(false); return }
+
+    // Bootstrap all 3 consumers at epoch 1
+    graph.with_read(|r: ReadCtx| {
+        sync_consumer_against_signal(r, snap, c1, rep_p1)
+        sync_consumer_against_signal(r, snap, c3, rep_p3)
+        sync_consumer_against_signal(r, snap, c11, rep_p11)
+    })
+
+    let mut prng: u64 = 0x243f6a8885a308d3
+    let mut step_idx: i64 = 1
+    while step_idx <= 200 {
+        // xorshift64*
+        prng = prng ^ (prng >> 12)
+        prng = prng ^ (prng << 25)
+        prng = prng ^ (prng >> 27)
+        let rnd = prng.wrapping_mul(0x2545f4914f6cdd1d)
+
+        let slot = builtin.lossy_to[u32](rnd % builtin.lossy_to[u64](num_lines))
+        let mask = (rnd >> 8) | 1
+        // Mix small (24..104B) and periodic jumbo (400B > 256B) deltas!
+        let approx_b: u32 = if (step_idx % 29) == 0 {
+            400
+        } else {
+            builtin.lossy_to[u32](24 + ((rnd >> 3) % 80))
+        }
+
+        let delta = LineMutationDelta {
+            slot_idx: slot,
+            xor_mask: mask,
+            line_count_after: builtin.lossy_to[u32](num_lines),
+        }
+        apply_delta_to_replica(authoritative, delta)
+        let next_copy = clone_slots(authoritative)
+
+        graph.with_write(|w: WriteCtx| {
+            let _ = snap.publish(
+                w,
+                next_copy,
+                delta,
+                approx_b,
+                builtin.lossy_to[u32](num_lines),
+            ) catch { assert(false); 0 }
+        })
+
+        let oracle_sum = compute_slots_checksum(authoritative)
+
+        graph.with_read(|r: ReadCtx| {
+            // Period-1 fast consumer pulls EVERY step (+ duplicate pull check!)
+            sync_consumer_against_signal(r, snap, c1, rep_p1)
+            sync_consumer_against_signal(r, snap, c1, rep_p1)
+            assert_msg(compute_slots_checksum(rep_p1) == oracle_sum, "FUZZ_C1_MATCH")
+
+            // Period-3 medium consumer (mostly Incremental, hits ByteBudgetOverflow/JumboDeltaReset)
+            if (step_idx % 3) == 0 || step_idx == 200 {
+                sync_consumer_against_signal(r, snap, c3, rep_p3)
+                assert_msg(compute_slots_checksum(rep_p3) == oracle_sum, "FUZZ_C3_MATCH")
+            }
+
+            // Period-11 slow consumer (crosses max_deltas=6 -> CountRingOverflow + ChunkedResetPlan)
+            if (step_idx % 11) == 0 || step_idx == 200 {
+                sync_consumer_against_signal(r, snap, c11, rep_p11)
+                assert_msg(compute_slots_checksum(rep_p11) == oracle_sum, "FUZZ_C11_MATCH")
+            }
+        })
+
+        step_idx = step_idx + 1
+    }
+
+    graph.with_write(|w: WriteCtx| {
+        assert_msg(snap.dispose(w), "FUZZ_DISPOSE")
+    })
+    // 1 initial + 200 published = 201 snapshots deterministically retired!
+    assert_msg(retired_snaps.len() == 201, "FUZZ_ALL_201_RETIRED")
+    let mut ri: i64 = 0
+    while ri < retired_snaps.len() {
+        retired_snaps.index_get(ri).destroy()
+        ri = ri + 1
+    }
+    retired_snaps.destroy()
+
+    snap.destroy()
+    holder.destroy()
+    authoritative.destroy()
+    rep_p1.destroy()
+    rep_p3.destroy()
+    rep_p11.destroy()
+    graph.destroy()
+}
+
+fn main() -> void {
+    verify_multi_speed_quotas_jumbo_and_release()
+    verify_200_random_transactions_against_oracle()
+    println("snapshot_signal PASS (KOV-1682)")
+}

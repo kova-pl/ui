@@ -409,3 +409,9 @@ add_test(NAME kova_fulltext_ax_and_text_mapping_tests COMMAND "${KOVA_UI_KOVA_BI
 set_tests_properties(kova_fulltext_ax_and_text_mapping_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_snapshot_signal_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_snapshot_signal.kova")
+set_tests_properties(kova_snapshot_signal_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
