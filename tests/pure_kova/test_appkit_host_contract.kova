@@ -1,0 +1,159 @@
+//! AppKit macOS host contract verification (`KOV-1576`):
+//! - Single logical-point <-> backing-pixel Retina conversion (rejecting double conversion)
+//! - Cross-screen Retina 1.0x <-> 2.0x resize coalescing
+//! - Generic action-ID menu single-fire dispatch, disabled item gating & system shortcut reservation
+//! - Multi-window independent close, blur cleanup & stale-generation callback rejection on close/reopen.
+package main
+
+import x.app.scope.{AppScopes}
+import x.ui.{ReactiveGraph, WriteCtx}
+import x.ui.desktop.{
+    AppKitCoord, AppKitCoordSpace, Availability, Backend, Capability,
+    DesktopMenuItem, DesktopWindow, HostReport, MenuShortcutOutcome,
+    WindowError, WindowEvent, WindowEventKind,
+    appkit_to_backing_once, appkit_to_logical_once, is_appkit_system_shortcut,
+}
+import x.ui.hybrid.{Extent}
+
+fn abs_f32(v: f32) -> f32 { return if v < 0.0 { 0.0 - v } else { v } }
+
+fn macos_host_report() -> HostReport {
+    return HostReport {
+        backend: Backend.Native,
+        recording: Availability.Available,
+        text_input: Availability.Available,
+        clipboard: Availability.Available,
+        menu: Availability.Available,
+        notification: Availability.Available,
+        font_metrics: Availability.Available,
+        virtual_ax: Availability.Available,
+        present: Availability.Available,
+        present_clock: Availability.Available,
+    }
+}
+
+@io
+fn run_appkit_lifecycle(write: WriteCtx, app: AppScopes) -> void {
+    let win_a = DesktopWindow.attach(app, write, Backend.Native, Some(macos_host_report())) catch {
+        assert(false)
+        return
+    }
+    let win_b = DesktopWindow.attach(app, write, Backend.Native, Some(macos_host_report())) catch {
+        assert(false)
+        return
+    }
+    let gen_a1 = win_a.generation()
+    let gen_b1 = win_b.generation()
+    assert(gen_a1 != gen_b1)
+
+    let menu = [
+        DesktopMenuItem { action_id: 1001, label: "New Tab", enabled: true, key_lower: 116, mods: 8 },
+        DesktopMenuItem { action_id: 1002, label: "Export Log", enabled: false, key_lower: 101, mods: 8 },
+        DesktopMenuItem { action_id: 9999, label: "Hijack Quit", enabled: true, key_lower: 113, mods: 8 },
+    ]
+
+    // System shortcut Cmd+Q -> SystemReserved, 0 MenuAction events posted
+    let sys_res = win_a.dispatch_menu_shortcut(menu, 113, 8) catch { assert(false); return }
+    assert(sys_res.outcome == MenuShortcutOutcome.SystemReserved && win_a.pending_events() == 0)
+
+    // Disabled shortcut Cmd+E -> Disabled, 0 MenuAction events posted
+    let dis_res = win_a.dispatch_menu_shortcut(menu, 101, 8) catch { assert(false); return }
+    assert(dis_res.outcome == MenuShortcutOutcome.Disabled && dis_res.action_id == 1002 && win_a.pending_events() == 0)
+
+    // Enabled shortcut Cmd+T -> Triggered ONCE, posts exactly 1 MenuAction(1001)
+    let trig_res = win_a.dispatch_menu_shortcut(menu, 116, 8) catch { assert(false); return }
+    assert(trig_res.outcome == MenuShortcutOutcome.Triggered && trig_res.action_id == 1001 && win_a.pending_events() == 1)
+
+    // Cross-screen Retina 1.0x -> 2.0x resize burst coalesces while preserving MenuAction & Blur order
+    assert(win_a.post_event(WindowEvent {
+        kind: WindowEventKind.Resize,
+        logical_size: Extent { width: 960, height: 640 },
+        physical_width: 960,
+        physical_height: 640,
+        scale: 1.0,
+    }).is_ok())
+    assert(win_a.post_event(WindowEvent {
+        kind: WindowEventKind.Resize,
+        logical_size: Extent { width: 960, height: 640 },
+        physical_width: 1920,
+        physical_height: 1280,
+        scale: 2.0,
+    }).is_ok())
+    assert(win_a.post_event(WindowEvent { kind: WindowEventKind.Blur }).is_ok())
+    assert(win_a.coalesced_resizes() == 1)
+
+    let ev0 = win_a.next_event() ?? { assert(false); return }
+    let ev1 = win_a.next_event() ?? { assert(false); return }
+    let ev2 = win_a.next_event() ?? { assert(false); return }
+    assert(ev0.kind == WindowEventKind.MenuAction && ev0.action_id == 1001)
+    assert(ev1.kind == WindowEventKind.Resize && ev1.physical_width == 1920 && abs_f32(ev1.scale - 2.0) < 0.001)
+    assert(ev2.kind == WindowEventKind.Blur)
+
+    // Close win_a & reopen -> win_b stays open & active; stale gen_a1 callbacks cannot write to reopened win_a2!
+    let ticket_a1 = win_a.begin(Capability.TextInput) catch { assert(false); return }
+    assert(win_a.close())
+    assert(!win_a.claim(ticket_a1))
+    assert(app.finish(ticket_a1))
+    assert(win_a.detach().is_ok())
+    assert(win_b.mount.active() && win_b.wake(gen_b1))
+
+    let win_a2 = DesktopWindow.attach(app, write, Backend.Native, Some(macos_host_report())) catch {
+        assert(false)
+        return
+    }
+    assert(win_a2.generation() != gen_a1)
+    assert(!win_a2.wake(gen_a1))
+    assert(win_a2.post_event(WindowEvent { kind: WindowEventKind.Focus, generation: gen_a1 }) == Err(WindowError.StaleGeneration))
+    assert(!win_a2.claim(ticket_a1))
+
+    assert(win_a2.close() && win_a2.detach().is_ok())
+    assert(win_b.close() && win_b.detach().is_ok())
+}
+
+fn main() -> void {
+    // 1. Retina logical points <-> backing pixels convert EXACTLY once
+    let logical_pt = AppKitCoord {
+        space: AppKitCoordSpace.LogicalPoints,
+        width: 960.0,
+        height: 640.0,
+        backing_scale: 2.0,
+    }
+    let backing = appkit_to_backing_once(logical_pt) catch { assert(false); return }
+    assert(backing.space == AppKitCoordSpace.BackingPixels && backing.converted)
+    assert(abs_f32(backing.width - 1920.0) < 0.01 && abs_f32(backing.height - 1280.0) < 0.01)
+    assert(appkit_to_backing_once(backing).is_err())
+    assert(appkit_to_logical_once(backing).is_err())
+
+    let raw_backing = AppKitCoord {
+        space: AppKitCoordSpace.BackingPixels,
+        width: 2880.0,
+        height: 1800.0,
+        backing_scale: 2.0,
+    }
+    let back_to_logical = appkit_to_logical_once(raw_backing) catch { assert(false); return }
+    assert(back_to_logical.space == AppKitCoordSpace.LogicalPoints && back_to_logical.converted)
+    assert(abs_f32(back_to_logical.width - 1440.0) < 0.01 && abs_f32(back_to_logical.height - 900.0) < 0.01)
+    assert(appkit_to_logical_once(back_to_logical).is_err())
+
+    // 2. System shortcuts reservation
+    assert(is_appkit_system_shortcut(113, 8))
+    assert(is_appkit_system_shortcut(104, 8))
+    assert(is_appkit_system_shortcut(104, 12))
+    assert(is_appkit_system_shortcut(109, 8))
+    assert(is_appkit_system_shortcut(9, 8))
+    assert(is_appkit_system_shortcut(32, 8))
+    assert(is_appkit_system_shortcut(96, 8))
+    assert(is_appkit_system_shortcut(102, 10))
+    assert(is_appkit_system_shortcut(52, 9))
+    assert(!is_appkit_system_shortcut(110, 8))
+
+    // 3. Multi-window independent lifecycle, Retina cross-screen resize coalescing & menu single-fire
+    let app = AppScopes.create(32, 32) catch { assert(false); return }
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| run_appkit_lifecycle(write, app))
+    graph.destroy()
+    assert(app.close(app.root()))
+    assert(app.retire(app.root()).is_ok())
+    app.destroy()
+    println("test_appkit_host_contract: PASS")
+}
