@@ -385,3 +385,9 @@ add_test(NAME kova_ui_paint_skia_facade_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 set_tests_properties(kova_ui_paint_skia_facade_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_rich_surfaces_wave_a_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_rich_surfaces_wave_a.kova")
+set_tests_properties(kova_rich_surfaces_wave_a_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")

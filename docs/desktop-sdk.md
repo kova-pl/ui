@@ -1,11 +1,12 @@
-# Desktop SDK v1 (`v1.2` Unified Skia-lite `x.ui.paint` Self-Drawn Facade, Portable Surfaces & 5-Platform VirtualAX)
+# Desktop SDK v1 (`v1.2` Unified Skia-lite `x.ui.paint` Self-Drawn Facade, Portable Rich Surfaces & 5-Platform VirtualAX)
 
 The [export manifest](../contracts/desktop-sdk-v1.json) defines the supported
 consumer imports across the six minimal interface families (`App/Window`,
 `KeyEvent/TextInput`, `Surface`, `Font`, `Transfer`, and `VirtualAX`), the
 unified zero-footprint Skia-lite self-drawn facade (`x.ui.paint` + `PaintComponent`),
 the full portable Workbench suite (`x.ui.workbench.{dock_model,dock_area,window,data_table,code_editor,diff_view,editor_state,diff_state}`),
-and the self-drawn monospace code & diff surfaces (`x.ui.surfaces.{types,mono_code_surface,diff_surface}`).
+the portable rich surfaces (`x.ui.surfaces.{types,mono_code_surface,diff_surface,sum_tree,variable_list,waveform_strip,timeline_lane,annotation_overlay}`),
+and the self-drawn Agent trace & computer-use overlays (`x.ui.agent_views.{trace_waterfall,computer_use_overlay}`).
 The standalone [dual-pane log viewer & editor sample](../examples/desktop_sdk/main.kova)
 composes a 10,000-row keyed `VirtualWorkbenchList`, portable `VirtualDataTable` /
 `DataTable`, self-drawn `MonoCodeSurface` (with incremental row scroll-blit,
@@ -32,12 +33,14 @@ python3 scripts/test_desktop_sdk.py --installed kova-out/desktop-sdk
 kova run tests/pure_kova/test_public_workbench_sdk.kova
 kova run tests/pure_kova/test_sdk_surfaces_selection_vax.kova
 kova run tests/pure_kova/test_ui_paint_skia_facade.kova
+kova run tests/pure_kova/test_rich_surfaces_wave_a.kova
 ```
 
 The script verifies frozen Host ABI v1 (`kova_ui_host_abi.h`), rejects reverse
 `x.terminal` dependencies and terminal domain leaks (`VtParser`, `SshSession`,
 `PtyHandle`, `TerminalPane`), checks every install entry, and builds and runs
-`main.kova` outside the checkout without relative paths or symlinks.
+both `main.kova` and the Wave-A rich surfaces suite outside the checkout without
+relative paths or symlinks.
 
 For native CMake package and link validation, set `KOVA_SDK_DIR` to the same
 installed compiler SDK, build `kova-pl/ui`, and run `--cmake-build`:
@@ -61,40 +64,41 @@ payloads, `WorkTicket` values, and `(ScopeId, generation)` tokens.
 | --- | --- | --- | --- |
 | App / Window | `x.app.scope`: `AppScopes`, `ScopeId`, `ScopeKind`, `ScopePhase`, `ScopeSnapshot`, `WorkTicket`; `x.ui`: `Button`, `Dialog`, `Menu`, `Popover`, `Select`, `Tabs`, `Tree`, `DataTable`; `x.ui.desktop`: `Backend`, `Capability`, `Availability`, `WindowError`, `WindowEvent`, `WindowEventKind`, `HostReport`, `negotiate`, `DesktopWindow`; `x.ui.workbench.{dock_model,dock_area,data_table}`: `PublicDockWorkspace`, `DockArea`, `DockGroup`, `VirtualDataTable` | `InvalidReport` on backend/capability contradiction; `Unavailable` on missing display/provider; `DeviceLost` on GPU/display reset; `StaleGeneration` on old window callbacks; `Inactive` after `close()`; `Pending` / `Busy` defers `detach()`. | GTK4 (`KOV-1573`), Win32 (`KOV-1572`), AppKit (`KOV-1576`) |
 | KeyEvent / TextInput & Ergonomic Selection | `x.ui`: `KeyEvent`, `LogicalKey`, `PhysicalKey`, `ModMask`, `KeyAction`, `CompositionEvent`, `PointerEvent`, `WheelEvent`, `Input`, `InputProps`; `x.ui.behaviors.text_input`: `TextInputSurface`, `TextInputClient`, `TextSelection`; `x.ui.hybrid_input`: `UnifiedInputSession`; `x.ui.workbench.editor_state`: `PointerSelectionState`, `TextEditSession`, `CaretMoveCommand`, `EmptySelectionCopyPolicy`, `word_range_at`, `paragraph_range_at`, `detect_selection_language` | `4px * scale` pointer drag threshold prevents click micro-jitter; `500ms` / `4px * scale` multi-click selects script-homogeneous `Latin`/`Han`/`Kana`/`Hangul` words (`word_cursor_offset` trailing-edge fallback) and `\n\n` paragraphs or code lines; non-Shift directional collapse to `begin`/`end` vs Shift extension; sticky vertical goal column; IME empty-preedit preserves `pending_ime_commit_range`. | Unified HID/logical/IME/capture (`KOV-1577`) + `jihuayu/text` selection model |
-| Surface (`x.ui.paint`, `Hybrid`, `MonoCodeSurface`, `DiffSurface`) | `x.ui.paint`: `Painter`, `Paint`, `Brush`, `BlendMode`, `StrokeAlign`, `CornerRadii`, `RRect`, `BoxShadow`, `PathBuilder`, `Path`, `PaintSlot`, `PaintRecording`; `x.ui.hybrid`: `PaintComponent`, `BoundedSurfacePresenter`, `DamageRectPx`, `damage_rect_px_from_surface_rect`, `ScrollBlitDesc`, `FrameReceipt`, `FramePresentStatus`, `SurfaceBackendCaps`, `HybridComponent`; `x.ui.surfaces.types`: `SurfaceRect`, `BlockDecorationSlot`, `SurfaceThemeTokens`, `SurfaceSelectionRange`, `VirtualAxBadge`; `x.ui.surfaces.mono_code_surface`: `MonoCodeSurface`, `MonoCodeLine`, `MonoWordHighlight`; `x.ui.surfaces.diff_surface`: `DiffSurface`, `DiffSurfaceRow`, `DiffCopyPane`, `extract_diff_copy_text`; `x.ui.workbench.{code_editor,diff_view}`: `CodeEditorMonoSurface`, `DiffViewMonoSurface` | Zero `x.pal.sys` / C11 `mono_grid_pal` or `ShapedParagraph` dependencies in portable SDK; CSS Backgrounds 3 / `SkRRect` proportional corner convergence & `StrokeAlign.Inside/Center/Outside` automatic offset; unbalanced manual `save()`/`restore()` rejected with `PaintError.UnbalancedStack`; deterministic `O(surviving + dirty)` row scroll-blit invariance; gutter-free code copy & pane-clean Unified/Side-by-Side diff copy extraction. | Skia-lite `RenderTape` fast/slow split (`KOV-1620`), partial damage, ring scroll & portable `MonoGrid` surfaces (`KOV-1574` / v1.1) |
+| Surface (`x.ui.paint`, `Hybrid`, `Surfaces` & `Agent Views`) | `x.ui.paint`: `Painter`, `Paint`, `Brush`, `BlendMode`, `StrokeAlign`, `CornerRadii`, `RRect`, `BoxShadow`, `PathBuilder`, `Path`, `PaintSlot`, `PaintRecording`; `x.ui.hybrid`: `PaintComponent`, `BoundedSurfacePresenter`, `DamageRectPx`, `damage_rect_px_from_surface_rect`, `ScrollBlitDesc`, `FrameReceipt`, `FramePresentStatus`, `SurfaceBackendCaps`, `HybridComponent`; `x.ui.surfaces.types`: `SurfaceRect`, `BlockDecorationSlot`, `SurfaceThemeTokens`, `SurfaceSelectionRange`, `VirtualAxBadge`, `ScrollAnchorMode`, `ViewportWindowY`; `x.ui.surfaces.{mono_code_surface,diff_surface,sum_tree,variable_list,waveform_strip,timeline_lane,annotation_overlay}`: `MonoCodeSurface`, `DiffSurface`, `SumTree`, `VariableVirtualList`, `WaveformStripSurface`, `TimelineLaneSurface`, `SceneAnnotationOverlay`; `x.ui.agent_views.{trace_waterfall,computer_use_overlay}`: `AgentTraceWaterfall`, `ComputerUseOverlay`; `x.ui.workbench.{code_editor,diff_view}`: `CodeEditorMonoSurface`, `DiffViewMonoSurface` | Zero `x.pal.sys`, `x.ui.canvas`, or C11 `ShapedParagraph` dependencies in portable SDK; `SumTree` & `VariableVirtualList` provide `O(log N)` `f64`-accumulated prefix sums, `0.0px` `PinItemOffset` anchor stability, and `0 DIRTY_TREE` slot recycling; `WaveformStripSurface`, `TimelineLaneSurface`, and `SceneAnnotationOverlay` record directly onto `x.ui.paint.Painter` + `ShapedRun` and expose `PaintComponent` builders. | Skia-lite `RenderTape` fast/slow split (`KOV-1620`), Wave-A rich surfaces (`KOV-1658`), partial damage, ring scroll & portable `MonoGrid` surfaces (`KOV-1574` / v1.1) |
 | Font | `x.ui`: `FontSpec`, `FontInstance`, `FontGridMetrics`, `FontCacheKey`, `FontMetricsInvalidation`, `FontToken`, `Style.font`, `create_grapheme_stream`, `segment_graphemes`, `inspect_grapheme`, `query_unicode_version`; `x.ui.text_shaper`: `TextShaper`, `ShapedRun`, `ShapedGlyphCluster`, `ComplexScriptPolicy`; `Capability.FontMetrics` | Gate measurement on `Capability.FontMetrics`. Instance-scoped `FontInstance.reconfigure` invalidates only its own cached metrics without mutating global Fontconfig or sibling surfaces; streaming UAX #29 handles arbitrary chunk splits. | Instance-scoped `FontSpec`, streaming UAX #29 (`KOV-1579`) & layered `TextShaper` (`KOV-1611`) |
 | Transfer | `x.ui`: `AsyncClipboardService`, `AsyncClipboardRequest`, `ClipboardReadSpec`, `ClipboardSnapshot`, `ClipboardBackendMode`, `Transfer`, `TransferData`, `TransferError`, `ClipboardRead`, `ClipboardWrite`; `x.ui.desktop`: `DesktopServiceMatrix`, `ServiceSupportLevel`, `NotificationRequest`, `NotificationReceipt`, `query_desktop_service_matrix` | Single immutable snapshot per read with explicit `max_bytes` (`64 KiB` default), cancellation, `(owner, generation)` fencing (`StaleOwner`), and distinct `Empty`/`ExceedsLimit`/`Unavailable`/`PermissionDenied` errors; `EmptySelectionCopyPolicy.NoOp` never overwrites clipboard on empty prose selection. | Async snapshot, byte limit, menu & notification (`KOV-1575`) |
 | VirtualAX (5-Platform On-Demand) & VirtualList | `x.ui`: `VirtualAccessNode`, `VirtualAccessibilityProvider`, `AccessibilityBounds`, `AccessibilityState`, `VAX_FLAG_CLICKABLE`, `VAX_FLAG_FOCUSED`, `VAX_FLAG_SELECTED`, `VAX_FLAG_DISABLED`, `encode_virtual_ax_flags`, `Role`, `VirtualList`, `CanvasProps.virtual_accessibility`; `x.ui.workbench.window`: `VirtualWorkbenchList` | `AccessibilityState.project_on_demand` runs with strictly zero provider invocations and zero allocations when assistive tech is inactive, and projects `<= 256` visible virtual items with focus/selection/disabled/heading traits when inspected. | Win32 UIA, macOS `NSAccessibility`, iOS `UIAccessibility`, Linux GTK4 `GtkAccessible`, Android JNI + `AccessibilityNodeProvider` |
 
-## Unified Skia-lite Self-Drawn Facade (`KOV-1620`)
+## Unified Skia-lite Self-Drawn Facade (`KOV-1620`) & Wave-A Portable Rich Surfaces (`KOV-1658`)
 
 `x.ui.paint` and `x.ui.hybrid.PaintComponent` provide a zero-footprint (`0 KB`
 Skia binary dependency, `0` `x.pal.sys` imports, `0` FFI handles) unified 2D
-drawing API modeled after `SkCanvas` + `SkPaint` + `SkRRect` + `SkPathBuilder`:
+drawing API modeled after `SkCanvas` + `SkPaint` + `SkRRect` + `SkPathBuilder`,
+now directly powering the Wave-A rich surfaces (`WaveformStripSurface`,
+`TimelineLaneSurface`, `SceneAnnotationOverlay`, `AgentTraceWaterfall`, and
+`ComputerUseOverlay`):
 
 * **95% UI Primitives -> SDF & Native Fast Path**: `draw_rect`, `draw_rrect`
   (4-corner `CornerRadii` with CSS Backgrounds 3 / `SkRRect` `normalized()`
   proportional scaling), `StrokeAlign { Inside, Center, Outside }` (automatic
   `±0.5 * stroke_width` geometry adjustment and `max(0.0, r - 0.5 * w)` inner
-  radius clamping), `draw_drrect`, `draw_circle`, `draw_line`, analytical
+  radius clamping), `draw_drrect` (including `SceneAnnotationOverlay`'s
+  `EvenOdd` rounded spotlight cutout), `draw_circle`, `draw_line`, analytical
   `draw_shadow` (`BoxShadow`), `draw_image`, and `draw_shaped_run` /
-  `draw_selection_rects` (consuming `KOV-1611` `ShapedRun` directly) emit
+  `draw_selection_rects` (consuming `KOV-1611` `ShapedRun` directly for lane
+  gutter titles and numbered annotation badges) emit
   `TAPE_FLAG_FAST_PRIMITIVE` / `TAPE_FLAG_FAST_RRECT4` / `TAPE_FLAG_FAST_SHADOW`
-  tagged `RenderTape` commands that map directly to desktop native primitives
-  and `KOV-1614`'s `< 200`-line WGSL SDF Uber-Shader with zero CPU tessellation.
+  tagged `RenderTape` commands.
 * **5% Arbitrary Vector Paths -> Automatic Downgrade & Atlas Slow Path**:
   `PathBuilder` produces an immutable `Path` carrying exact analytical quadratic
-  and cubic Bézier derivative extrema `tight_bounds: SurfaceRect`. Single
-  axis-aligned rectangles or rounded rectangles built through `PathBuilder`
-  automatically downgrade to `PathFastKind.AxisAlignedRect` /
-  `AxisAlignedRRect` inside `Painter.draw_path`; genuinely freehand curves emit
-  standard 31-op `RenderTape` path opcodes for desktop vector backends and Web
-  `OffscreenCanvas` zero-copy atlas caching.
+  and cubic Bézier derivative extrema `tight_bounds: SurfaceRect` (used by
+  `TimelineLaneSurface` dependency connectors and `SceneAnnotationOverlay`
+  trajectory arrows).
 * **Scoped Stack Guards & 120Hz `PaintSlot` Updates**: `with_transform`,
   `with_clip_rect`, `with_clip_rrect`, and `with_layer(bounds, opacity, blend, body)`
-  (matching `SkCanvas::saveLayer`) guarantee balanced stack restoration, while
-  `PaintSlot` + `PaintRecording.set_slot_f32` mutate animated coordinates in
-  `O(1)` without re-recording the tape.
+  guarantee balanced stack restoration, while `PaintSlot` +
+  `PaintRecording.set_slot_f32` mutate animated coordinates in `O(1)` without
+  re-recording the tape.
 
 ## Layered Text Shaping Architecture (`KOV-1611`)
 
@@ -120,6 +124,6 @@ contract so the core Desktop SDK remains 100% free of heavy shaping or BiDi libr
 
 ## Downstream dependency manifest & rollback
 
-* **Kova model consumers**: depend only on the installed `desktop-sdk/` directory (`contracts/desktop-sdk-v1.json` + 39 `.kova` package files and 3 license files = 43 install entries).
+* **Kova model consumers**: depend only on the installed `desktop-sdk/` directory (`contracts/desktop-sdk-v1.json` + 46 `.kova` package files and 3 license files = 50 install entries).
 * **Native link consumers**: depend on `KovaDesktopConfig.cmake` (`KovaUI::Desktop`), `KOVA_SDK_DIR`, and platform libraries declared in `contracts/desktop-sdk-v1.json` (`pangocairo>=1.50` + `gtk4` on Linux; `Cocoa`/`CoreText`/`QuartzCore`/`IOSurface` on macOS; `Direct2D`/`DirectWrite`/`DComp`/`IMM32` on Windows; optional `libwebp`).
-* **Rollback**: `kova_ui_host_abi.h` SHA-256 remains frozen at `ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`. Reverting `feat/kov-1620-ui-paint-skia-facade` to `6e99bdb` cleanly restores the v1.1 baseline without ABI breaks.
+* **Rollback**: `kova_ui_host_abi.h` SHA-256 remains frozen at `ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`. Reverting `feat/kov-1658-rich-surfaces-wave-a` to `68a2275` cleanly restores the 43-entry `KOV-1620` baseline without ABI breaks.

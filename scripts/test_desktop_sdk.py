@@ -12,6 +12,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = Path('contracts/desktop-sdk-v1.json')
 SAMPLE = ROOT / 'examples/desktop_sdk/main.kova'
+PAINT_SAMPLE = ROOT / 'examples/desktop_sdk/paint_consumer.kova'
+WAVE_A_SAMPLE = ROOT / 'tests/pure_kova/test_rich_surfaces_wave_a.kova'
 IMPORT = re.compile(r'\bimport\s+([\w.]+?)(?:\.\{([^}]*)\}|(?=\s|$))', re.S)
 FORBIDDEN_SDK_DOMAIN = re.compile(r'\b(?:VtParser|SshSession|PtyHandle|TerminalPane)\b')
 REQUIRED_FAMILIES = {'App/Window', 'KeyEvent/TextInput', 'Surface', 'Font', 'Transfer', 'VirtualAX'}
@@ -53,6 +55,8 @@ def audit():
                 raise ValueError(f'{file}: {e}') from e
     packages = metadata['packages']
     public_only(SAMPLE.read_text(encoding='utf8'), packages)
+    public_only(PAINT_SAMPLE.read_text(encoding='utf8'), packages)
+    public_only(WAVE_A_SAMPLE.read_text(encoding='utf8'), packages)
     for bad in ['import x.infra.render.{RectF}', 'import x.ui.{Secret as Alias}',
                 'import x.pal.sys', 'extern "c" fn kova_gpu_hidden()',
                 'extern "C" fn kova_ui_host_create()',
@@ -90,20 +94,26 @@ def audit():
     return paths
 
 
+def _run_one_consumer(compiler, directory, sample_path, target_name, expected_marker):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / 'downstream'
+        shutil.copytree(directory, root)
+        shutil.copyfile(sample_path, root / target_name)
+        res = subprocess.run([compiler, 'run', target_name], cwd=root, check=True,
+                             stdout=subprocess.PIPE, text=True, timeout=180)
+        assert expected_marker in res.stdout, res.stdout
+        print(res.stdout.strip())
+
+
 def run(directory, paths, compiler):
     actual = {p.relative_to(directory) for p in directory.rglob('*') if p.is_file()}
     assert actual == paths, actual ^ paths
     for name in paths:
         assert (directory / name).read_bytes() == (ROOT / name).read_bytes(), name
     assert not any(p.is_symlink() for p in directory.rglob('*'))
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp) / 'downstream'
-        shutil.copytree(directory, root)
-        shutil.copyfile(SAMPLE, root / 'main.kova')
-        result = subprocess.run([compiler, 'run', 'main.kova'], cwd=root, check=True,
-                                stdout=subprocess.PIPE, text=True, timeout=180)
-        assert 'desktop-sdk.v1 model passed' in result.stdout, result.stdout
-        print(result.stdout.strip())
+    _run_one_consumer(compiler, directory, SAMPLE, 'main.kova', 'desktop-sdk.v1 model passed')
+    _run_one_consumer(compiler, directory, PAINT_SAMPLE, 'paint_consumer.kova', 'desktop-sdk.v1.2 paint consumer passed')
+    _run_one_consumer(compiler, directory, WAVE_A_SAMPLE, 'wave_a.kova', 'rich_surfaces_wave_a PASS')
 
 
 def run_cmake_consumer(cmake_build_dir, kova_sdk_dir):
