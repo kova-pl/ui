@@ -1,5 +1,6 @@
-//! Unified IME preedit/commit, dual native-drawn focus, pointer capture & single-dispatch router (KOV-957).
-//! Prevents Agent input from preempting active user IME composition and guarantees zero double-dispatch.
+//! Unified IME preedit/commit, dual native-drawn focus, pointer capture & single-dispatch router (KOV-957 / KOV-1577).
+//! Prevents Agent input from preempting active user IME composition, enforces focus-generation fencing,
+//! releases capture & held keys on blur, and blocks duplicate character events after IME commit.
 
 package x.infra.platform.input_ime_router
 
@@ -19,28 +20,83 @@ pub enum RouterRejectReason {
     ActiveImePreemptBlocked,
     DuplicateEventSequence,
     NoFocusedTarget,
+    StaleFocusGeneration,
+    DuplicatePostCommitChar,
 }
 
 pub struct InputImeRouter {
     pub focused_node_id: u32 = 0,
     pub focused_is_drawn: bool = false,
+    pub focus_generation: u64 = 1,
     pub ime_phase: ImePhase = ImePhase.Idle,
     pub preedit_utf8: String = "",
     pub committed_utf8: String = "",
     pub pointer_capture_node: u32 = 0,
+    pub held_physical_key: u16 = 0,
     pub last_dispatched_seq: u64 = 0,
+    pub last_commit_seq: u64 = 0,
+    pub last_commit_chunk: String = "",
     pub total_dispatches: u64 = 0,
 }
 
 impl InputImeRouter {
     pub fn focus_target(mut self, node_id: u32, is_drawn: bool) -> void {
-        if self.focused_node_id != node_id && self.ime_phase == ImePhase.ComposingPreedit {
-            // Moving focus cancels uncommitted preedit cleanly
-            self.ime_phase = ImePhase.Idle
-            self.preedit_utf8 = ""
+        if self.focused_node_id != node_id || self.focused_is_drawn != is_drawn {
+            if self.ime_phase == ImePhase.ComposingPreedit {
+                // Moving focus cancels uncommitted preedit cleanly without committing stale bytes
+                self.ime_phase = ImePhase.Idle
+                self.preedit_utf8 = ""
+            }
+            self.pointer_capture_node = 0
+            self.held_physical_key = 0
+            self.focus_generation = self.focus_generation + 1
         }
         self.focused_node_id = node_id
         self.focused_is_drawn = is_drawn
+    }
+
+    pub fn on_focus_lost(mut self, event_seq: u64) -> Option[u16] {
+        if event_seq > self.last_dispatched_seq {
+            self.last_dispatched_seq = event_seq
+        }
+        if self.ime_phase == ImePhase.ComposingPreedit {
+            self.ime_phase = ImePhase.Idle
+            self.preedit_utf8 = ""
+        }
+        self.pointer_capture_node = 0
+        let reset_code: Option[u16] = if self.held_physical_key != 0 { Some(self.held_physical_key) } else { None }
+        self.held_physical_key = 0
+        self.focused_node_id = 0
+        self.focus_generation = self.focus_generation + 1
+        return reset_code
+    }
+
+    pub fn on_key_transition(
+        mut self,
+        event_seq: u64,
+        focus_gen: u64,
+        hid_code: u16,
+        is_up: bool,
+    ) -> Result[void, RouterRejectReason] {
+        if event_seq <= self.last_dispatched_seq {
+            return Err(RouterRejectReason.DuplicateEventSequence)
+        }
+        if focus_gen != 0 && focus_gen != self.focus_generation {
+            return Err(RouterRejectReason.StaleFocusGeneration)
+        }
+        if self.focused_node_id == 0 {
+            return Err(RouterRejectReason.NoFocusedTarget)
+        }
+        self.last_dispatched_seq = event_seq
+        self.total_dispatches = self.total_dispatches + 1
+        if is_up {
+            if self.held_physical_key == hid_code {
+                self.held_physical_key = 0
+            }
+        } else if hid_code != 0 {
+            self.held_physical_key = hid_code
+        }
+        return Ok(void)
     }
 
     pub fn begin_or_update_preedit(
@@ -61,6 +117,24 @@ impl InputImeRouter {
         return Ok(void)
     }
 
+    pub fn cancel_ime_preedit(
+        mut self,
+        event_seq: u64,
+        focus_gen: u64,
+    ) -> Result[void, RouterRejectReason] {
+        if event_seq <= self.last_dispatched_seq {
+            return Err(RouterRejectReason.DuplicateEventSequence)
+        }
+        if focus_gen != 0 && focus_gen != self.focus_generation {
+            return Err(RouterRejectReason.StaleFocusGeneration)
+        }
+        self.last_dispatched_seq = event_seq
+        self.total_dispatches = self.total_dispatches + 1
+        self.ime_phase = ImePhase.Idle
+        self.preedit_utf8 = ""
+        return Ok(void)
+    }
+
     pub fn commit_ime_text(
         mut self,
         event_seq: u64,
@@ -73,6 +147,8 @@ impl InputImeRouter {
             return Err(RouterRejectReason.NoFocusedTarget)
         }
         self.last_dispatched_seq = event_seq
+        self.last_commit_seq = event_seq
+        self.last_commit_chunk = committed
         self.total_dispatches = self.total_dispatches + 1
         self.ime_phase = ImePhase.Idle
         self.preedit_utf8 = ""
@@ -80,7 +156,8 @@ impl InputImeRouter {
         return Ok(self.committed_utf8)
     }
 
-    // Synthetic Agent input must never corrupt an active human IME composition session.
+    // Synthetic Agent input must never corrupt an active human IME composition session,
+    // and trailing character callbacks immediately duplicating an IME commit are dropped.
     pub fn dispatch_text_input(
         mut self,
         event_seq: u64,
@@ -95,6 +172,13 @@ impl InputImeRouter {
         }
         if origin == InputActorOrigin.SyntheticAgentCdp && self.ime_phase == ImePhase.ComposingPreedit {
             return Err(RouterRejectReason.ActiveImePreemptBlocked)
+        }
+        if origin == InputActorOrigin.HumanInteractive &&
+            self.last_commit_seq != 0 &&
+            event_seq == self.last_commit_seq + 1 &&
+            text == self.last_commit_chunk {
+            self.last_dispatched_seq = event_seq
+            return Err(RouterRejectReason.DuplicatePostCommitChar)
         }
         self.last_dispatched_seq = event_seq
         self.total_dispatches = self.total_dispatches + 1
@@ -112,7 +196,7 @@ impl InputImeRouter {
         return Ok(hit_node)
     }
 
-    // Out-of-bounds drag continues routing to pointer_capture_node until pointer_up_or_cancel.
+    // Out-of-bounds drag continues routing to pointer_capture_node until pointer_up_or_cancel or blur.
     pub fn on_pointer_move(mut self, event_seq: u64, hover_hit_node: u32) -> Result[u32, RouterRejectReason] {
         if event_seq <= self.last_dispatched_seq {
             return Err(RouterRejectReason.DuplicateEventSequence)

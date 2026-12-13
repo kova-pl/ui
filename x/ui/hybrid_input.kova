@@ -1,9 +1,15 @@
-//! Host-side routing for rectangular overlays in logical pixels.
+//! Host-side routing for rectangular overlays, unified keyboard/IME composition,
+//! focus-generation fencing, wheel routing & pointer capture in logical pixels (`KOV-1577`).
 package x.ui.hybrid_input
 
-import x.ui.{PointerEvent, PointerKind, PrimitiveKind, UiNode}
+import x.ui.{
+    CompositionEvent, CompositionPhase, HostInputPlatform, ImeCandidateAnchor,
+    InputDispatchOutcome, KeyAction, KeyEvent, PhysicalKey, PointerButton,
+    PointerEvent, PointerKind, PrimitiveKind, UiNode, WheelEvent,
+    classify_key_outcome, convert_ime_candidate_once,
+}
 import x.ui.hybrid.{Placement, SurfacePath}
-import x.ui.behaviors.focus.{DualFocusChannel}
+import x.ui.behaviors.focus.{DualFocusChannel, HumanFocus}
 import x.ui.controller.{ChangeSource}
 
 pub struct Rect {
@@ -18,7 +24,7 @@ impl Rect {
 
 // Clip and events are in window space. The optional island is in content
 // space, after scrolling. The host owns capture per pointer and releases it
-// on cancellation, replacement or unmount.
+// on cancellation, replacement, blur or unmount.
 pub struct HitRegion {
     pub clip: Rect,
     pub origin_x: f32 = 0.0,
@@ -53,13 +59,34 @@ impl HitRegion {
         let mut canvas = item.node
         if overlay { canvas = item.node.children.get(0) ?? { return Route.Release } }
         let handler = canvas.on_pointer ?? { return if captured { Route.Release } else { Route.Surface } }
-        let handled = handler(PointerEvent { x: x, y: y, ..event })
+        let handled = handler(PointerEvent { x: x, y: y, captured: captured, ..event })
         if captured && (event.kind == PointerKind.Up || event.kind == PointerKind.Cancel || !item.active()) {
             return Route.Release
         }
         if !handled { return Route.Surface }
         if !captured && event.kind == PointerKind.Down && item.active() { return Route.Capture }
         return Route.Handled
+    }
+
+    @io
+    pub fn dispatch_wheel(self, item: Placement, event: WheelEvent) -> Route {
+        if !item.active() || !self.clip.contains(event.x, event.y) { return Route.Miss }
+        let x = event.x - self.origin_x + self.scroll_x
+        let y = event.y - self.origin_y + self.scroll_y
+        let bounds = Rect { x: 0.0, y: 0.0, width: builtin.lossy_to[f32](item.size.width),
+            height: builtin.lossy_to[f32](item.size.height) }
+        if !bounds.contains(x, y) { return Route.Miss }
+        if item.path == SurfacePath.Alternative { return Route.Native }
+        let overlay = item.node.kind == PrimitiveKind.Overlay
+        if overlay {
+            if let Some(rect) = self.island {
+                if rect.contains(x, y) { return Route.Native }
+            }
+        }
+        let mut canvas = item.node
+        if overlay { canvas = item.node.children.get(0) ?? { return Route.Surface } }
+        let handler = canvas.on_wheel ?? { return Route.Surface }
+        return if handler(WheelEvent { x: x, y: y, ..event }) { Route.Handled } else { Route.Surface }
     }
 }
 
@@ -74,4 +101,245 @@ pub fn edit(item: Placement, editor: UiNode, focus: DualFocusChannel, target: i6
     let apply = editor.on_input ?? { return false }
     apply(text)
     return true
+}
+
+pub enum InputReject {
+    DuplicateSequence,
+    StaleFocusGeneration,
+    NoFocusedTarget,
+    DuplicatePostCommitText,
+    InvalidCandidateAnchor,
+}
+
+pub struct BlurCleanupReceipt {
+    pub new_focus_generation: u64,
+    pub cancelled_ime: bool,
+    pub released_capture_target: i64,
+    pub reset_key: Option[KeyEvent],
+}
+
+pub struct UnifiedInputSession {
+    pub platform: HostInputPlatform = HostInputPlatform.Gtk4,
+    pub focused_target: i64 = 0,
+    pub focused_is_native_input: bool = false,
+    pub focus_generation: u64 = 1,
+    pub composing: bool = false,
+    pub preedit_text: String = "",
+    pub committed_native: String = "",
+    pub committed_drawn: String = "",
+    pub captured_target: i64 = 0,
+    pub held_code: PhysicalKey = 0,
+    pub held_logical: u32 = 0,
+    pub last_seq: u64 = 0,
+    pub last_ime_commit_seq: u64 = 0,
+    pub last_ime_commit_text: String = "",
+    pub candidate_platform_anchor: Option[ImeCandidateAnchor] = None,
+}
+
+impl UnifiedInputSession {
+    pub fn switch_focus(
+        mut self, target: i64, is_native_input: bool, focus_channel: Option[DualFocusChannel], ts_ms: u64,
+    ) -> BlurCleanupReceipt {
+        let changed = self.focused_target != target || self.focused_is_native_input != is_native_input
+        let mut cancelled = false
+        let mut released: i64 = 0
+        let mut reset_ev: Option[KeyEvent] = None
+        if changed {
+            if self.composing {
+                self.composing = false
+                self.preedit_text = ""
+                cancelled = true
+            }
+            if self.captured_target != 0 {
+                released = self.captured_target
+                self.captured_target = 0
+            }
+            if self.held_code != 0 {
+                self.last_seq += 1
+                reset_ev = Some(KeyEvent {
+                    key: self.held_logical,
+                    code: self.held_code,
+                    mods: 0,
+                    repeat: false,
+                    timestamp_ms: ts_ms,
+                    action: KeyAction.Reset,
+                    seq: self.last_seq,
+                    focus_generation: self.focus_generation,
+                })
+                self.held_code = 0
+                self.held_logical = 0
+            }
+            self.focus_generation += 1
+            self.focused_target = target
+            self.focused_is_native_input = is_native_input
+            self.candidate_platform_anchor = None
+            if let Some(ch) = focus_channel {
+                let opt_t: Option[i64] = if target == 0 { None } else { Some(target) }
+                ch.observe_human(HumanFocus { target: opt_t, composing: false })
+            }
+        }
+        return BlurCleanupReceipt {
+            new_focus_generation: self.focus_generation,
+            cancelled_ime: cancelled,
+            released_capture_target: released,
+            reset_key: reset_ev,
+        }
+    }
+
+    pub fn blur(mut self, focus_channel: Option[DualFocusChannel], ts_ms: u64) -> BlurCleanupReceipt {
+        return self.switch_focus(0, false, focus_channel, ts_ms)
+    }
+
+    pub fn route_key(
+        mut self, ev: KeyEvent, host_shortcut_consumed: bool,
+    ) -> Result[InputDispatchOutcome, InputReject] {
+        if ev.seq != 0 && ev.seq <= self.last_seq {
+            return Err(InputReject.DuplicateSequence)
+        }
+        if ev.focus_generation != 0 && ev.focus_generation != self.focus_generation {
+            return Err(InputReject.StaleFocusGeneration)
+        }
+        if ev.seq != 0 { self.last_seq = ev.seq } else { self.last_seq += 1 }
+        if self.focused_target == 0 {
+            return Err(InputReject.NoFocusedTarget)
+        }
+        let outcome = classify_key_outcome(self.platform, ev, host_shortcut_consumed)
+        if outcome != InputDispatchOutcome.PassToWidget {
+            if ev.action == KeyAction.Up && self.held_code == ev.code {
+                self.held_code = 0
+                self.held_logical = 0
+            }
+            return Ok(outcome)
+        }
+        match ev.action {
+            KeyAction.Down | KeyAction.Repeat => {
+                if ev.code != 0 {
+                    self.held_code = ev.code
+                    self.held_logical = ev.key
+                }
+            },
+            KeyAction.Up | KeyAction.Reset => {
+                if self.held_code == ev.code {
+                    self.held_code = 0
+                    self.held_logical = 0
+                }
+            },
+        }
+        // Associated printable text on a key event must NEVER re-deliver an IME commit
+        // or inject text while preedit composition is active.
+        if ev.text != "" && !self.composing &&
+            (ev.mods & 0x0E) == 0 &&
+            !(self.last_ime_commit_seq != 0 && self.last_seq <= self.last_ime_commit_seq + 1 &&
+              ev.text == self.last_ime_commit_text) {
+            if self.focused_is_native_input {
+                self.committed_native = self.committed_native + ev.text
+            } else {
+                self.committed_drawn = self.committed_drawn + ev.text
+            }
+        }
+        return Ok(InputDispatchOutcome.PassToWidget)
+    }
+
+    pub fn route_composition(
+        mut self, ev: CompositionEvent, focus_channel: Option[DualFocusChannel],
+    ) -> Result[void, InputReject] {
+        if ev.seq != 0 && ev.seq <= self.last_seq {
+            return Err(InputReject.DuplicateSequence)
+        }
+        if ev.focus_generation != 0 && ev.focus_generation != self.focus_generation {
+            return Err(InputReject.StaleFocusGeneration)
+        }
+        if self.focused_target == 0 {
+            return Err(InputReject.NoFocusedTarget)
+        }
+        if ev.seq != 0 { self.last_seq = ev.seq } else { self.last_seq += 1 }
+        match ev.phase {
+            CompositionPhase.Begin | CompositionPhase.Update => {
+                self.composing = true
+                self.preedit_text = ev.text
+            },
+            CompositionPhase.Commit => {
+                self.composing = false
+                self.preedit_text = ""
+                self.last_ime_commit_seq = self.last_seq
+                self.last_ime_commit_text = ev.text
+                if self.focused_is_native_input {
+                    self.committed_native = self.committed_native + ev.text
+                } else {
+                    self.committed_drawn = self.committed_drawn + ev.text
+                }
+            },
+            CompositionPhase.Cancel => {
+                self.composing = false
+                self.preedit_text = ""
+            },
+        }
+        if let Some(ch) = focus_channel {
+            ch.observe_composition(self.focused_target, self.composing)
+        }
+        return Ok(void)
+    }
+
+    // Reject duplicate WM_CHAR / insertText character callbacks emitted immediately after an IME commit.
+    pub fn route_character_text(
+        mut self, seq: u64, focus_gen: u64, text: String,
+    ) -> Result[void, InputReject] {
+        if seq != 0 && seq <= self.last_seq {
+            return Err(InputReject.DuplicateSequence)
+        }
+        if focus_gen != 0 && focus_gen != self.focus_generation {
+            return Err(InputReject.StaleFocusGeneration)
+        }
+        if self.focused_target == 0 {
+            return Err(InputReject.NoFocusedTarget)
+        }
+        let cur_seq = if seq != 0 { seq } else { self.last_seq + 1 }
+        if self.last_ime_commit_seq != 0 && cur_seq <= self.last_ime_commit_seq + 1 &&
+            text == self.last_ime_commit_text {
+            self.last_seq = cur_seq
+            return Err(InputReject.DuplicatePostCommitText)
+        }
+        self.last_seq = cur_seq
+        if self.focused_is_native_input {
+            self.committed_native = self.committed_native + text
+        } else {
+            self.committed_drawn = self.committed_drawn + text
+        }
+        return Ok(void)
+    }
+
+    pub fn route_pointer_capture(
+        mut self, ev: PointerEvent, hit_target: i64,
+    ) -> Result[i64, InputReject] {
+        if ev.seq != 0 && ev.seq <= self.last_seq {
+            return Err(InputReject.DuplicateSequence)
+        }
+        if ev.focus_generation != 0 && ev.focus_generation != self.focus_generation {
+            return Err(InputReject.StaleFocusGeneration)
+        }
+        if ev.seq != 0 { self.last_seq = ev.seq } else { self.last_seq += 1 }
+        match ev.kind {
+            PointerKind.Down => {
+                self.captured_target = hit_target
+                return Ok(hit_target)
+            },
+            PointerKind.Move | PointerKind.Leave | PointerKind.Enter => {
+                if self.captured_target != 0 { return Ok(self.captured_target) }
+                return Ok(hit_target)
+            },
+            PointerKind.Up | PointerKind.Cancel => {
+                let target = if self.captured_target != 0 { self.captured_target } else { hit_target }
+                self.captured_target = 0
+                return Ok(target)
+            },
+        }
+    }
+
+    pub fn update_ime_candidate(mut self, anchor: ImeCandidateAnchor) -> Result[ImeCandidateAnchor, InputReject] {
+        let converted = convert_ime_candidate_once(anchor) ?? {
+            return Err(InputReject.InvalidCandidateAnchor)
+        }
+        self.candidate_platform_anchor = Some(converted)
+        return Ok(converted)
+    }
 }

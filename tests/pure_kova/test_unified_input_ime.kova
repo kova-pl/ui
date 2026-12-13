@@ -1,0 +1,316 @@
+//! Unified physical key, logical key, text, IME composition, wheel & pointer capture tests (`KOV-1577`).
+//! Verifies identical event sequences across Win32, AppKit, and GTK4:
+//! - Navigation keys, F1-F12, Delete/Insert, modifier combos (AltGr vs Ctrl+Alt, OS system-reserved)
+//! - Hold key then blur -> KeyAction.Reset + pointer capture release + IME cancel
+//! - Chinese Pinyin IME (Begin -> Update -> Commit single delivery, suppressing duplicate post-commit char)
+//! - Emoji (Win32 UTF-16 surrogate pair 😀 and multi-codepoint ZWJ family 👨‍👩‍👧)
+//! - Native Input <-> custom-drawn widget focus switch without double-commit or focus stealing.
+package main
+
+import std.collections.{Vec}
+import x.app.scope.{AppScopes}
+import x.infra.platform.input_ime_router.{
+    ImePhase, InputActorOrigin, InputImeRouter, RouterRejectReason,
+}
+import x.ui.{
+    AccessibilityBounds, CanvasProps, CompositionEvent, CompositionPhase,
+    HID_KEY_A, HID_KEY_ARROW_LEFT, HID_KEY_DELETE, HID_KEY_F1, HID_KEY_F12,
+    HID_KEY_INSERT, HostInputPlatform, ImeCandidateAnchor, Input, InputDispatchOutcome,
+    InputProps, KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP,
+    KEY_DELETE, KEY_END, KEY_ENTER, KEY_ESCAPE, KEY_F1, KEY_F4, KEY_F12,
+    KEY_HOME, KEY_INSERT, KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_TAB,
+    KeyAction, KeyEvent, ListItems, MOD_ALT, MOD_ALT_GR, MOD_CONTROL, MOD_META, MOD_SHIFT,
+    PointerButton, PointerEvent, PointerKind, ReactiveGraph, Role, Rx, UiNode,
+    VirtualAccessNode, WheelEvent, WheelPhase, WriteCtx,
+    classify_key_outcome, convert_ime_candidate_once, decode_utf16_scalar_utf8,
+    normalize_appkit_key, normalize_gtk4_key, normalize_win32_key,
+}
+import x.ui.behaviors.focus.{DualFocusChannel}
+import x.ui.controller.{ChangeSource}
+import x.ui.desktop.{Availability, Backend, DesktopWindow, HostReport}
+import x.ui.hybrid.{Extent, HostCapabilities}
+import x.ui.hybrid_input.{HitRegion, InputReject, Rect, Route, UnifiedInputSession, edit}
+import x.ui.hybrid_shapes.{Fill, RectComponent}
+
+fn abs_f32(v: f32) -> f32 { return if v < 0.0 { 0.0 - v } else { v } }
+
+fn verify_three_host_key_parity() -> void {
+    // 1. Navigation keys & Delete/Insert parity across Win32, AppKit, and GTK4
+    let w_left = normalize_win32_key(0x25, 0, 0, false, true, false, 0, 0, 1033, 1, 1, 10)
+    let m_left = normalize_appkit_key(123, 0, 0, 0, false, false, "", 1033, 1, 1, 10)
+    let g_left = normalize_gtk4_key(0xFF51, 0, 0, false, false, "", 1033, 1, 1, 10)
+    assert(w_left.key == KEY_ARROW_LEFT && m_left.key == KEY_ARROW_LEFT && g_left.key == KEY_ARROW_LEFT)
+    assert(w_left.code == HID_KEY_ARROW_LEFT && m_left.code == HID_KEY_ARROW_LEFT && g_left.code == HID_KEY_ARROW_LEFT)
+    assert(w_left.action == KeyAction.Down && m_left.action == KeyAction.Down && g_left.action == KeyAction.Down)
+
+    let w_del = normalize_win32_key(0x2E, 0, 0, false, true, false, 0, 0, 1033, 2, 1, 11)
+    let m_del = normalize_appkit_key(117, 0, 0, 0, false, false, "", 1033, 2, 1, 11)
+    let g_del = normalize_gtk4_key(0xFFFF, 0, 0, false, false, "", 1033, 2, 1, 11)
+    assert(w_del.key == KEY_DELETE && m_del.key == KEY_DELETE && g_del.key == KEY_DELETE)
+    assert(w_del.code == HID_KEY_DELETE && m_del.code == HID_KEY_DELETE && g_del.code == HID_KEY_DELETE)
+
+    let w_ins = normalize_win32_key(0x2D, 0, 0, false, true, false, 0, 0, 1033, 3, 1, 12)
+    let m_ins = normalize_appkit_key(114, 0, 0, 0, false, false, "", 1033, 3, 1, 12)
+    let g_ins = normalize_gtk4_key(0xFF63, 0, 0, false, false, "", 1033, 3, 1, 12)
+    assert(w_ins.key == KEY_INSERT && m_ins.key == KEY_INSERT && g_ins.key == KEY_INSERT)
+    assert(w_ins.code == HID_KEY_INSERT && m_ins.code == HID_KEY_INSERT && g_ins.code == HID_KEY_INSERT)
+
+    // Home / End / PageUp / PageDown / Up / Right / Down / Enter / Tab / Escape
+    assert(normalize_win32_key(0x24, 0, 0, false, true, false, 0, 0, 0, 4, 1, 0).key == KEY_HOME)
+    assert(normalize_appkit_key(115, 0, 0, 0, false, false, "", 0, 4, 1, 0).key == KEY_HOME)
+    assert(normalize_gtk4_key(0xFF50, 0, 0, false, false, "", 0, 4, 1, 0).key == KEY_HOME)
+
+    assert(normalize_win32_key(0x23, 0, 0, false, true, false, 0, 0, 0, 5, 1, 0).key == KEY_END)
+    assert(normalize_win32_key(0x21, 0, 0, false, true, false, 0, 0, 0, 6, 1, 0).key == KEY_PAGE_UP)
+    assert(normalize_win32_key(0x22, 0, 0, false, true, false, 0, 0, 0, 7, 1, 0).key == KEY_PAGE_DOWN)
+    assert(normalize_appkit_key(126, 0, 0, 0, false, false, "", 0, 8, 1, 0).key == KEY_ARROW_UP)
+    assert(normalize_appkit_key(124, 0, 0, 0, false, false, "", 0, 9, 1, 0).key == KEY_ARROW_RIGHT)
+    assert(normalize_gtk4_key(0xFF54, 0, 0, false, false, "", 0, 10, 1, 0).key == KEY_ARROW_DOWN)
+    assert(normalize_gtk4_key(0xFF0D, 0, 0, false, false, "", 0, 11, 1, 0).key == KEY_ENTER)
+    assert(normalize_gtk4_key(0xFF09, 0, 0, false, false, "", 0, 12, 1, 0).key == KEY_TAB)
+    assert(normalize_gtk4_key(0xFF1B, 0, 0, false, false, "", 0, 13, 1, 0).key == KEY_ESCAPE)
+
+    // 2. F1..F12 parity across Win32, AppKit, and GTK4
+    let appkit_f_codes: [12]u16 = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111]
+    let mut fi: u32 = 0
+    while fi < 12 {
+        let expected_logical = KEY_F1 + fi
+        let expected_hid = builtin.lossy_to[u16](HID_KEY_F1 + builtin.lossy_to[u16](fi))
+        let wf = normalize_win32_key(0x70 + fi, 0, 0, false, true, false, 0, 0, 0, 20 + builtin.lossy_to[u64](fi), 1, 0)
+        let mf = normalize_appkit_key(appkit_f_codes[builtin.lossy_to[i64](fi)], 0, 0, 0, false, false, "", 0, 20 + builtin.lossy_to[u64](fi), 1, 0)
+        let gf = normalize_gtk4_key(0xFFBE + fi, 0, 0, false, false, "", 0, 20 + builtin.lossy_to[u64](fi), 1, 0)
+        assert(wf.key == expected_logical && mf.key == expected_logical && gf.key == expected_logical)
+        assert(wf.code == expected_hid && mf.code == expected_hid && gf.code == expected_hid)
+        fi += 1
+    }
+    assert(HID_KEY_F1 + 11 == HID_KEY_F12 && KEY_F1 + 11 == KEY_F12)
+
+    // 3. Win32 AltGr disambiguation (synthetic Ctrl+Alt -> MOD_ALT_GR) & UTF-16 Emoji surrogate pair
+    let altgr_euro = normalize_win32_key(
+        0x45, HID_KEY_A + 4, MOD_CONTROL | MOD_ALT, true, true, false, 0x20AC, 0, 1031, 40, 1, 100,
+    )
+    assert(altgr_euro.mods == MOD_ALT_GR)
+    assert((altgr_euro.mods & MOD_CONTROL) == 0 && (altgr_euro.mods & MOD_ALT) == 0)
+    assert(altgr_euro.text == "€" && altgr_euro.layout_id == 1031)
+
+    // Win32 UTF-16 surrogate pair for 😀 (U+1F600 = D83D DE00) and invalid lone surrogate rejection
+    let grin = decode_utf16_scalar_utf8(0xD83D, 0xDE00)
+    assert(grin == "😀")
+    assert(decode_utf16_scalar_utf8(0xD83D, 0x0041) == "")
+    assert(decode_utf16_scalar_utf8(0xDE00, 0) == "")
+    let w_emoji = normalize_win32_key(0, 0, 0, false, true, false, 0xD83D, 0xDE00, 1033, 41, 1, 101)
+    assert(w_emoji.text == "😀")
+
+    // 4. Three dispatch outcomes: SystemReserved vs Consumed vs PassToWidget
+    let mac_cmd_q = normalize_appkit_key(12, 113, 0, MOD_META, false, false, "", 0, 50, 1, 0)
+    assert(classify_key_outcome(HostInputPlatform.AppKit, mac_cmd_q, false) == InputDispatchOutcome.SystemReserved)
+    let win_alt_f4 = normalize_win32_key(0x73, 0, MOD_ALT, false, true, false, 0, 0, 0, 51, 1, 0)
+    assert(win_alt_f4.key == KEY_F4)
+    assert(classify_key_outcome(HostInputPlatform.Win32, win_alt_f4, false) == InputDispatchOutcome.SystemReserved)
+    let linux_vt_switch = normalize_gtk4_key(0xFFBE, 0, MOD_CONTROL | MOD_ALT, false, false, "", 0, 52, 1, 0)
+    assert(classify_key_outcome(HostInputPlatform.Gtk4, linux_vt_switch, false) == InputDispatchOutcome.SystemReserved)
+
+    let app_shortcut = normalize_appkit_key(1, 115, 0, MOD_META, false, false, "", 0, 53, 1, 0)
+    assert(classify_key_outcome(HostInputPlatform.AppKit, app_shortcut, true) == InputDispatchOutcome.Consumed)
+    assert(classify_key_outcome(HostInputPlatform.AppKit, app_shortcut, false) == InputDispatchOutcome.PassToWidget)
+}
+
+@io
+fn verify_ime_hold_blur_and_dual_focus(write: WriteCtx, app: AppScopes) -> void {
+    let focus_ch = DualFocusChannel.create()
+    defer focus_ch.destroy()
+
+    let mut session = UnifiedInputSession { platform: HostInputPlatform.Win32 }
+    // Focus custom-drawn surface target #101
+    let r0 = session.switch_focus(101, false, Some(focus_ch), 10)
+    let gen_drawn = r0.new_focus_generation
+    assert(gen_drawn == 2)
+
+    // Pointer capture on #101, out-of-bounds drag stays on #101
+    let cap_down = session.route_pointer_capture(PointerEvent {
+        kind: PointerKind.Down, x: 20.0, y: 20.0, button: PointerButton.Primary,
+        clicks: 1, mods: 0, timestamp_ms: 11, seq: 1, focus_generation: gen_drawn,
+    }, 101) catch { assert(false); return }
+    assert(cap_down == 101 && session.captured_target == 101)
+
+    let cap_oob = session.route_pointer_capture(PointerEvent {
+        kind: PointerKind.Move, x: -250.0, y: 900.0, button: PointerButton.Primary,
+        clicks: 1, mods: 0, timestamp_ms: 12, seq: 2, focus_generation: gen_drawn,
+    }, 999) catch { assert(false); return }
+    assert(cap_oob == 101)
+
+    // Hold physical key 'A' (Down -> Repeat), start Chinese IME preedit, then blur!
+    let a_down = normalize_win32_key(0x41, HID_KEY_A, 0, false, true, false, 0, 0, 2052, 3, gen_drawn, 13)
+    let a_rep = normalize_win32_key(0x41, HID_KEY_A, 0, false, true, true, 0, 0, 2052, 4, gen_drawn, 14)
+    assert(a_down.action == KeyAction.Down && a_rep.action == KeyAction.Repeat && a_rep.repeat)
+    assert(session.route_key(a_down, false).is_ok())
+    assert(session.route_key(a_rep, false).is_ok())
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Begin, text: "zhong", cursor_utf8_offset: 5,
+        seq: 5, focus_generation: gen_drawn,
+    }, Some(focus_ch)).is_ok())
+    assert(session.composing && focus_ch.human().composing)
+
+    // IME candidate anchor converts logical -> platform pixels ONCE and rejects double conversion
+    let cand = session.update_ime_candidate(ImeCandidateAnchor {
+        logical_x: 40.0, logical_y: 80.0, logical_w: 12.0, logical_h: 20.0, scale: 2.0,
+    }) catch { assert(false); return }
+    assert(cand.converted && abs_f32(cand.logical_x - 80.0) < 0.01 && abs_f32(cand.logical_y - 160.0) < 0.01)
+    assert(convert_ime_candidate_once(cand).is_none())
+
+    // Blur while holding key + active pointer capture + active IME composition
+    let blur_receipt = session.blur(Some(focus_ch), 20)
+    assert(blur_receipt.cancelled_ime)
+    assert(blur_receipt.released_capture_target == 101)
+    assert(!session.composing && session.preedit_text == "" && session.captured_target == 0)
+    assert(session.committed_drawn == "")
+    let reset_ev = blur_receipt.reset_key ?? { assert(false); return }
+    assert(reset_ev.action == KeyAction.Reset && reset_ev.code == HID_KEY_A)
+
+    // Late event from previous focus_generation is fenced out
+    let stale_res = session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "中", seq: 10, focus_generation: gen_drawn,
+    }, Some(focus_ch))
+    match stale_res {
+        Err(err) => { assert(err == InputReject.StaleFocusGeneration) },
+        Ok(_) => { assert(false) },
+    }
+
+    // Re-focus custom-drawn widget #101: Chinese IME Begin -> Update -> Commit + ZWJ Emoji
+    let r1 = session.switch_focus(101, false, Some(focus_ch), 30)
+    let gen_drawn2 = r1.new_focus_generation
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Begin, text: "z", seq: 11, focus_generation: gen_drawn2,
+    }, Some(focus_ch)).is_ok())
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Update, text: "zhong'wen", cursor_utf8_offset: 9,
+        seq: 12, focus_generation: gen_drawn2,
+    }, Some(focus_ch)).is_ok())
+    // Agent input must be deferred while human IME composition is active!
+    assert(focus_ch.defers_text_change(101, ChangeSource.Agent(1)))
+
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "中文", seq: 13, focus_generation: gen_drawn2,
+    }, Some(focus_ch)).is_ok())
+    assert(!focus_ch.defers_text_change(101, ChangeSource.Agent(1)))
+    assert(session.committed_drawn == "中文")
+
+    // Immediately trailing WM_CHAR / insertText with identical committed string MUST be rejected!
+    let dup_char = session.route_character_text(14, gen_drawn2, "中文")
+    match dup_char {
+        Err(err) => { assert(err == InputReject.DuplicatePostCommitText) },
+        Ok(_) => { assert(false) },
+    }
+    assert(session.committed_drawn == "中文")
+
+    // Commit multi-codepoint ZWJ Emoji family 👨‍👩‍👧 via IME without duplication
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "👨‍👩‍👧", seq: 15, focus_generation: gen_drawn2,
+    }, Some(focus_ch)).is_ok())
+    assert(session.route_character_text(16, gen_drawn2, "👨‍👩‍👧").is_err())
+    assert(session.committed_drawn == "中文👨‍👩‍👧")
+
+    // Switch focus from custom-drawn #101 -> native Input #202 during preedit:
+    // Preedit on #101 is cancelled without double-commit, and subsequent commit lands ONLY on native #202!
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Begin, text: "ni", seq: 17, focus_generation: gen_drawn2,
+    }, Some(focus_ch)).is_ok())
+    let r2 = session.switch_focus(202, true, Some(focus_ch), 40)
+    assert(r2.cancelled_ime && session.committed_drawn == "中文👨‍👩‍👧" && session.committed_native == "")
+    let gen_native = r2.new_focus_generation
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "你好", seq: 18, focus_generation: gen_native,
+    }, Some(focus_ch)).is_ok())
+    assert(session.committed_native == "你好" && session.committed_drawn == "中文👨‍👩‍👧")
+
+    // Verify HitRegion wheel routing (precise trackpad + momentum phase vs native island)
+    let host_rep = HostReport {
+        backend: Backend.Headless,
+        recording: Availability.Available,
+        font_metrics: Availability.Available,
+    }
+    let window = DesktopWindow.attach(app, write, Backend.Headless, Some(host_rep)) catch {
+        assert(false)
+        return
+    }
+    let wheel_deltas = Vec[f32].new()
+    defer wheel_deltas.destroy()
+    let builder = RectComponent[i32] {
+        measure: |_d: i32| Extent { width: 200, height: 120 },
+        surface: |_d: i32| CanvasProps {
+            on_wheel: Some(|w: WheelEvent| {
+                if w.precise && w.phase == WheelPhase.Momentum {
+                    wheel_deltas.push(w.dy)
+                    return true
+                }
+                return false
+            }),
+            virtual_accessibility: Some(|| ListItems[VirtualAccessNode] {
+                len: 0, at: |_i: i64| VirtualAccessNode {
+                    stable_key: "", role: Role.Image, label: "",
+                    bounds_in_surface: AccessibilityBounds { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+                },
+            }),
+        },
+        draw: |_d: i32, _b: Extent| ListItems[Fill] {
+            len: 0, at: |_i: i64| Fill {
+                bounds: AccessibilityBounds { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+                red: 0.0, green: 0.0, blue: 0.0,
+            },
+        },
+        max_shapes: 4,
+        island: Some(|_d: i32| -> UiNode {
+            return Input(InputProps { value: Rx[String].const(""), role: Role.TextBox })
+        }),
+    }
+    let placement = builder.build().place(
+        window.mount, 1, Extent { width: 200, height: 120 },
+        HostCapabilities { software: true, can_overlay_native: true },
+    ) catch { assert(false); return }
+    let region = HitRegion {
+        clip: Rect { x: 0.0, y: 0.0, width: 200.0, height: 120.0 },
+        island: Some(Rect { x: 10.0, y: 10.0, width: 80.0, height: 24.0 }),
+    }
+    let w_native = WheelEvent { dx: 0.0, dy: -12.0, precise: true, phase: WheelPhase.Momentum, mods: 0, x: 20.0, y: 15.0 }
+    let w_drawn = WheelEvent { dx: 0.0, dy: -18.5, precise: true, phase: WheelPhase.Momentum, mods: 0, x: 140.0, y: 60.0 }
+    assert(region.dispatch_wheel(placement, w_native) == Route.Native)
+    assert(region.dispatch_wheel(placement, w_drawn) == Route.Handled)
+    assert(wheel_deltas.len() == 1 && abs_f32(wheel_deltas[0] + 18.5) < 0.01)
+
+    // Verify native Input edit respects active human IME composition deferral
+    let native_ed = placement.node.children.get(1) ?? { assert(false); return }
+    focus_ch.observe_human(HumanFocus { target: Some(202), composing: true })
+    assert(!edit(placement, native_ed, focus_ch, 202, ChangeSource.Agent(2), "steal"))
+
+    assert(window.close() && window.detach().is_ok())
+
+    // Also verify low-level platform InputImeRouter parity
+    let mut low = InputImeRouter {}
+    low.focus_target(10, true)
+    let g0 = low.focus_generation
+    assert(low.on_key_transition(1, g0, HID_KEY_A, false).is_ok())
+    assert(low.on_pointer_down(2, 10).is_ok())
+    assert(low.begin_or_update_preedit(3, "pin").is_ok() && low.ime_phase == ImePhase.ComposingPreedit)
+    let held = low.on_focus_lost(4) ?? { assert(false); return }
+    assert(held == HID_KEY_A && low.pointer_capture_node == 0 && low.ime_phase == ImePhase.Idle)
+    low.focus_target(10, true)
+    assert(low.commit_ime_text(5, "拼").is_ok())
+    let post = low.dispatch_text_input(6, InputActorOrigin.HumanInteractive, "拼")
+    match post {
+        Err(reason) => { assert(reason == RouterRejectReason.DuplicatePostCommitChar) },
+        Ok(_) => { assert(false) },
+    }
+    assert(low.committed_utf8 == "拼")
+}
+
+fn main() -> void {
+    verify_three_host_key_parity()
+    let app = AppScopes.create(4, 4) catch { assert(false); return }
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| verify_ime_hold_blur_and_dual_focus(write, app))
+    graph.destroy()
+    assert(app.close(app.root()))
+    assert(app.retire(app.root()).is_ok())
+    app.destroy()
+    println("test_unified_input_ime: PASS")
+}
