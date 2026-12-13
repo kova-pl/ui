@@ -2,20 +2,55 @@
 //! The provider supplies observed capabilities, never a guessed OS profile.
 package x.ui.desktop
 
+import std.collections.{SlotKey, SlotMap}
 import x.app.scope.{AppScopes, ScopeError, WorkTicket}
 import x.ui.{KeyEvent, WriteCtx}
-import x.ui.hybrid.{HybridError, HybridMount}
+import x.ui.hybrid.{Extent, HybridError, HybridMount}
 
 pub enum Backend { Headless, Native }
-pub enum Capability { Recording, TextInput, Clipboard, FontMetrics, VirtualAX, Present, PresentClock }
+pub enum Capability {
+    Recording,
+    TextInput,
+    Clipboard,
+    Menu,
+    Notification,
+    FontMetrics,
+    VirtualAX,
+    Present,
+    PresentClock,
+}
 pub enum Availability { Available, Unsupported, Unavailable, DeviceLost }
-pub enum WindowError { Unsupported, Unavailable, DeviceLost, InvalidReport, Inactive, Full }
+pub enum WindowError { Unsupported, Unavailable, DeviceLost, InvalidReport, Inactive, Full, StaleGeneration }
+
+pub enum WindowEventKind {
+    Focus,
+    Blur,
+    Key,
+    TextInput,
+    Resize,
+    ScaleChanged,
+    CloseRequested,
+    Wake,
+}
+
+pub struct WindowEvent {
+    pub kind: WindowEventKind,
+    pub generation: u64 = 0,
+    pub logical_size: Extent = Extent { width: 0, height: 0 },
+    pub physical_width: u32 = 0,
+    pub physical_height: u32 = 0,
+    pub scale: f32 = 1.0,
+    pub key: KeyEvent = KeyEvent { key: 0, code: 0, mods: 0, repeat: false, timestamp_ms: 0 },
+    pub text: String = "",
+}
 
 pub struct HostReport {
     pub backend: Backend,
     pub recording: Availability = Availability.Unsupported,
     pub text_input: Availability = Availability.Unsupported,
     pub clipboard: Availability = Availability.Unsupported,
+    pub menu: Availability = Availability.Unsupported,
+    pub notification: Availability = Availability.Unsupported,
     pub font_metrics: Availability = Availability.Unsupported,
     pub virtual_ax: Availability = Availability.Unsupported,
     pub present: Availability = Availability.Unsupported,
@@ -28,6 +63,8 @@ impl HostReport {
             Capability.Recording => self.recording,
             Capability.TextInput => self.text_input,
             Capability.Clipboard => self.clipboard,
+            Capability.Menu => self.menu,
+            Capability.Notification => self.notification,
             Capability.FontMetrics => self.font_metrics,
             Capability.VirtualAX => self.virtual_ax,
             Capability.Present => self.present,
@@ -53,8 +90,12 @@ pub fn negotiate(request: Backend, reply: Option[HostReport]) -> Result[HostRepo
         return Err(WindowError.InvalidReport)
     }
     if request == Backend.Headless {
-        if host.present == Availability.Available || host.text_input == Availability.Available ||
-            host.clipboard == Availability.Available || host.virtual_ax == Availability.Available {
+        if host.present == Availability.Available ||
+            host.text_input == Availability.Available ||
+            host.clipboard == Availability.Available ||
+            host.menu == Availability.Available ||
+            host.notification == Availability.Available ||
+            host.virtual_ax == Availability.Available {
             return Err(WindowError.InvalidReport)
         }
         host.require(Capability.Recording) catch err { return Err(err) }
@@ -64,10 +105,29 @@ pub fn negotiate(request: Backend, reply: Option[HostReport]) -> Result[HostRepo
     return Ok(host)
 }
 
+const MAX_WINDOW_EVENTS: i64 = 256
+
+struct QueuedWindowEvent {
+    event: WindowEvent,
+    next: Option[SlotKey] = None,
+}
+
+struct WindowQueueMeta {
+    head: Option[SlotKey] = None,
+    tail: Option[SlotKey] = None,
+    count: i64 = 0,
+    has_wake: bool = false,
+    wake_count: u64 = 0,
+    coalesced_resizes: u64 = 0,
+}
+
 pub struct DesktopWindow {
     pub host: HostReport,
     pub mount: HybridMount,
     app: AppScopes,
+    queue: SlotMap[QueuedWindowEvent],
+    qstate: SlotMap[WindowQueueMeta],
+    qstate_key: SlotKey,
 }
 
 impl DesktopWindow {
@@ -79,7 +139,140 @@ impl DesktopWindow {
             if err == ScopeError.Full { return Err(WindowError.Full) }
             return Err(WindowError.Inactive)
         }
-        return Ok(DesktopWindow { host: host, mount: mount, app: app })
+        let qstate = SlotMap[WindowQueueMeta].with_capacity(1)
+        let qstate_key = qstate.insert(WindowQueueMeta {})
+        return Ok(DesktopWindow {
+            host: host,
+            mount: mount,
+            app: app,
+            queue: SlotMap[QueuedWindowEvent].with_capacity(MAX_WINDOW_EVENTS),
+            qstate: qstate,
+            qstate_key: qstate_key,
+        })
+    }
+
+    pub fn generation(self) -> u64 {
+        return self.mount.scope_id().token()
+    }
+
+    pub fn wake_count(self) -> u64 {
+        let st = self.qstate.get(self.qstate_key) ?? { return 0 }
+        return st.wake_count
+    }
+
+    pub fn coalesced_resizes(self) -> u64 {
+        let st = self.qstate.get(self.qstate_key) ?? { return 0 }
+        return st.coalesced_resizes
+    }
+
+    pub fn pending_events(self) -> i64 {
+        if !self.mount.active() { return 0 }
+        let st = self.qstate.get(self.qstate_key) ?? { return 0 }
+        return st.count
+    }
+
+    @io
+    fn clear_queue(self) -> void {
+        if let Some(mut st) = self.qstate.get(self.qstate_key) {
+            let mut cur = st.head
+            while let Some(k) = cur {
+                let node = self.queue.remove(k)
+                cur = match node {
+                    Some(item) => item.next,
+                    None => None,
+                }
+            }
+            st.head = None
+            st.tail = None
+            st.count = 0
+            st.has_wake = false
+            let _ = self.qstate.set(self.qstate_key, st)
+        }
+    }
+
+    // Coalesce consecutive Resize notifications while strictly preserving
+    // Focus, Blur, Key, TextInput, ScaleChanged and CloseRequested ordering.
+    @io
+    pub fn post_event(self, event: WindowEvent) -> Result[void, WindowError] {
+        if !self.mount.active() { return Err(WindowError.Inactive) }
+        let cur_gen = self.generation()
+        if event.generation != 0 && event.generation != cur_gen {
+            return Err(WindowError.StaleGeneration)
+        }
+        let mut st = self.qstate.get(self.qstate_key) ?? { return Err(WindowError.Inactive) }
+        let stamped = WindowEvent { generation: cur_gen, ..event }
+        if stamped.kind == WindowEventKind.Resize {
+            if stamped.logical_size.width <= 0 || stamped.logical_size.height <= 0 || stamped.scale <= 0.0 {
+                return Err(WindowError.InvalidReport)
+            }
+            if let Some(tail_key) = st.tail {
+                if let Some(mut tail_node) = self.queue.get(tail_key) {
+                    if tail_node.event.kind == WindowEventKind.Resize {
+                        tail_node.event = stamped
+                        let _ = self.queue.set(tail_key, tail_node)
+                        st.coalesced_resizes += 1
+                        let _ = self.qstate.set(self.qstate_key, st)
+                        return Ok(void)
+                    }
+                }
+            }
+        }
+        if stamped.kind == WindowEventKind.Wake {
+            if st.has_wake { return Ok(void) }
+        }
+        if st.count >= MAX_WINDOW_EVENTS {
+            return Err(WindowError.Full)
+        }
+        let new_key = self.queue.insert_reserved(QueuedWindowEvent { event: stamped }) catch {
+            return Err(WindowError.Full)
+        }
+        if let Some(tail_key) = st.tail {
+            if let Some(mut tail_node) = self.queue.get(tail_key) {
+                tail_node.next = Some(new_key)
+                let _ = self.queue.set(tail_key, tail_node)
+            }
+        } else {
+            st.head = Some(new_key)
+        }
+        st.tail = Some(new_key)
+        st.count += 1
+        if stamped.kind == WindowEventKind.Wake {
+            st.has_wake = true
+        }
+        let _ = self.qstate.set(self.qstate_key, st)
+        return Ok(void)
+    }
+
+    // Signal the owning UI loop without delivering foreign data off-thread.
+    @io
+    pub fn wake(self, target_generation: u64) -> bool {
+        if !self.mount.active() { return false }
+        let cur_gen = self.generation()
+        if target_generation != 0 && target_generation != cur_gen { return false }
+        let mut st = self.qstate.get(self.qstate_key) ?? { return false }
+        st.wake_count += 1
+        let _ = self.qstate.set(self.qstate_key, st)
+        self.post_event(WindowEvent { kind: WindowEventKind.Wake, generation: cur_gen }) catch {
+            return false
+        }
+        return true
+    }
+
+    @io
+    pub fn next_event(self) -> Option[WindowEvent] {
+        if !self.mount.active() {
+            self.clear_queue()
+            return None
+        }
+        let mut st = self.qstate.get(self.qstate_key) ?? { return None }
+        let head_key = st.head ?? { return None }
+        let node = self.queue.remove(head_key) ?? { return None }
+        st.head = node.next
+        if st.head.is_none() { st.tail = None }
+        st.count -= 1
+        if node.event.kind == WindowEventKind.Wake { st.has_wake = false }
+        let _ = self.qstate.set(self.qstate_key, st)
+        return Some(node.event)
     }
 
     // Keep independent frames and service replies separate from latest-only refreshes.
@@ -103,8 +296,20 @@ impl DesktopWindow {
     }
 
     @io
-    pub fn close(self) -> bool { return self.mount.close() }
+    pub fn close(self) -> bool {
+        self.clear_queue()
+        return self.mount.close()
+    }
 
     @io
-    pub fn detach(self) -> Result[void, HybridError] { return self.mount.detach() }
+    pub fn detach(self) -> Result[void, HybridError] {
+        self.mount.detach() catch err { return Err(err) }
+        self.clear_queue()
+        let _ = self.qstate.remove(self.qstate_key)
+        let queue = self.queue
+        let qstate = self.qstate
+        queue.destroy()
+        qstate.destroy()
+        return Ok(void)
+    }
 }

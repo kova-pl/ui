@@ -63,6 +63,8 @@ add_test(NAME kova_supervisor_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 set_tests_properties(kova_supervisor_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
 add_test(NAME kova_app_scopes_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_app_scopes.kova")
+add_test(NAME kova_desktop_sdk_contract_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_desktop_sdk_contract.kova")
 add_test(NAME kova_pure_view_backend_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_view_backend.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
@@ -92,6 +94,7 @@ add_test(NAME test_ui_package_cli COMMAND "${KOVA_UI_KOVA_BIN}" run
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 set_tests_properties(
     kova_app_scopes_tests
+    kova_desktop_sdk_contract_tests
     kova_pure_view_backend_tests
     kova_pure_tooling_cli_tests
     kova_pure_cdp_dev_host_tests
