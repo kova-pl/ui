@@ -403,3 +403,9 @@ add_test(NAME kova_viewport_session_lifecycle_tests COMMAND "${KOVA_UI_KOVA_BIN}
 set_tests_properties(kova_viewport_session_lifecycle_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_fulltext_ax_and_text_mapping_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_fulltext_ax_and_text_mapping.kova")
+set_tests_properties(kova_fulltext_ax_and_text_mapping_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
