@@ -75,6 +75,10 @@ for (uint32_t vid : vids) { KovaVirtualAxItemC vi{}; if (!kova_scene_get_virtual
 UIAccessibilityElement* el = [[UIAccessibilityElement alloc] initWithAccessibilityContainer:s.view];
 el.accessibilityIdentifier = copy_string({vi.stable_key_utf8, vi.stable_key_len}); el.accessibilityLabel = copy_string({vi.label_utf8, vi.label_len});
 if (vi.value_len) el.accessibilityValue = copy_string({vi.value_utf8, vi.value_len});
+UIAccessibilityTraits tr = UIAccessibilityTraitNone; const auto rl = static_cast<Role>(vi.role);
+if (rl == Role::Heading || vi.heading_level) tr |= UIAccessibilityTraitHeader; if (rl == Role::Button || (vi.flags & 1)) tr |= UIAccessibilityTraitButton;
+if (rl == Role::Link) tr |= UIAccessibilityTraitLink; if (rl == Role::Image) tr |= UIAccessibilityTraitImage;
+if (vi.flags & 4) tr |= UIAccessibilityTraitSelected; if (vi.flags & 8) tr |= UIAccessibilityTraitNotEnabled; el.accessibilityTraits = tr;
 el.accessibilityFrameInContainerSpace = CGRectMake(vi.local_bounds.x, vi.local_bounds.y, vi.local_bounds.w, vi.local_bounds.h); [els addObject:el]; }
 s.view.isAccessibilityElement = NO; s.view.accessibilityElements = els; } void sync_parent(NodeId pid) {
 if (pid != kNoNode && !views.contains(pid)) { return; } auto& p = get(pid); const uint32_t n = kova_scene_paint_children(scene, pid, nullptr, 0);

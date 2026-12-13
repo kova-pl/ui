@@ -5,19 +5,30 @@ package main
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import x.app.scope.{AppScopes}
-import x.ui.{AccessibilityBounds, AsyncClipboardService, CanvasProps, ClipboardBackendMode,
-    ClipboardReadSpec, Container, ContainerProps, DEFAULT_CLIPBOARD_LIMIT_BYTES, FontInstance,
-    FontSpec, FontToken, Input, InputProps, KeyEvent, ListItems, MIME_TEXT, PrimitiveKind,
-    ReactiveGraph, Role, Rx, Style, Text, TextProps, TransferData, TransferFormat, TransferItem,
-    UiChildren, UiNode, VirtualAccessNode, WriteCtx, encode_scalar_utf8}
+import x.ui.{AccessibilityBounds, AccessibilityState, AsyncClipboardService, CanvasProps,
+    ClipboardBackendMode, ClipboardReadSpec, Container, ContainerProps, DEFAULT_CLIPBOARD_LIMIT_BYTES,
+    FontInstance, FontSpec, FontToken, Input, InputProps, KeyEvent, ListItems, MIME_TEXT,
+    PrimitiveKind, ReactiveGraph, Role, Rx, Style, TableColumn, TableRow, Text, TextProps,
+    TransferData, TransferFormat, TransferItem, UiChildren, UiNode, VAX_FLAG_CLICKABLE,
+    VAX_FLAG_FOCUSED, VAX_FLAG_SELECTED, VirtualAccessNode, WriteCtx, encode_scalar_utf8}
+import x.ui.behaviors.listbox.{VirtualDataSource}
 import x.ui.desktop.{Availability, Backend, Capability, DesktopWindow, HostReport,
     WindowError, WindowEvent, WindowEventKind, negotiate}
 import x.ui.hybrid.{BoundedSurfacePresenter, DamageRectPx, Extent, FramePresentStatus,
     HostCapabilities, PresentClockSource, ScrollBlitDesc, SurfaceBackendCaps, SurfacePixelFormat}
 import x.ui.hybrid_shapes.{Fill, RectComponent}
+import x.ui.surfaces.diff_surface.{DiffCopyPane, DiffSurface, DiffSurfaceRow, DiffWordSpan,
+    extract_diff_copy_text}
+import x.ui.surfaces.mono_code_surface.{MonoCodeLine, MonoCodeSurface, MonoWordHighlight}
+import x.ui.surfaces.types.{SurfaceThemeTokens}
+import x.ui.text_shaper.{ComplexScriptPolicy, ShapedGlyphCluster, ShapedRun, TextDirection, TextShaper, caret_x_in_shaped_runs, classify_text_fast_path, destroy_shaped_runs, hit_test_shaped_runs_ltr}
+import x.ui.workbench.data_table.{VirtualDataTable, VirtualTableProps}
+import x.ui.workbench.diff_state.{DiffMode, DiffRowKind}
 import x.ui.workbench.dock_area.{DockArea, DockSplitProps}
 import x.ui.workbench.dock_model.{DockAxis, DockCloseDecision, DockCloseIntent, DockNavKey,
     DockRect, PublicDockWorkspace}
+import x.ui.workbench.editor_state.{CaretMoveCommand, EmptySelectionCopyPolicy,
+    PointerSelectionState, TextEditSession, TripleClickMode}
 import x.ui.workbench.window.{VirtualRowItem, VirtualWorkbenchError, VirtualWorkbenchList}
 
 struct Grid {
@@ -236,6 +247,162 @@ fn exercise_dual_pane_log_workbench() -> void {
     fallbacks16.destroy()
 }
 
+
+@io
+fn exercise_surfaces_table_selection_and_vax(mut graph: WriteCtx) -> void {
+    // 1. Out-of-tree VirtualDataTable (zero x.pal.sys dependency).
+    let cols = ListItems[TableColumn] {
+        len: 2,
+        at: |i| if i == 0 { TableColumn { key: "id", title: "ID", width: 64 } } else { TableColumn { key: "msg", title: "Message", width: 240 } },
+    }
+    let rows = ListItems[TableRow] {
+        len: 3,
+        at: |i| TableRow {
+            id: i + 1,
+            cells: ListItems[String] { len: 2, at: |c| if c == 0 { "row" } else { "portable-table" } },
+        },
+    }
+    let table_node = VirtualDataTable(VirtualTableProps {
+        source: VirtualDataSource[TableRow, i64] { items: rows, key: |r: TableRow| r.id },
+        columns: cols,
+        row_count: 3,
+    })
+    assert(table_node.role == Role.Table && table_node.children.len() == 2)
+
+    // 2. Out-of-tree MonoCodeSurface + jihuayu/text-style multi-click/drag/keyboard selection & gutter-free copy.
+    let theme = SurfaceThemeTokens {}
+    let mcs = MonoCodeSurface.create(48, 4, 4, 13.0, 1.0)
+    let code_lines: [2]MonoCodeLine = [
+        MonoCodeLine { line_number: 1, text: "let 选区_alpha = 42" },
+        MonoCodeLine { line_number: 2, text: "return 选区_alpha" },
+    ]
+    let empty_hi: [0]MonoWordHighlight = []
+    assert(mcs.render_window(0, code_lines[0..2], empty_hi[0..0], theme))
+    assert(mcs.full_draw_frames() == 1)
+
+    let mut ptr_sel = PointerSelectionState.create()
+    let doc = "let 选区_alpha = 42\nreturn 选区_alpha"
+    // Click + 2px micro-jitter stays collapsed (< 4px threshold).
+    ptr_sel = ptr_sel.on_primary_press(doc, 4, 40.0, 6.0, 100, 1.0, false, TripleClickMode.Line)
+    ptr_sel = ptr_sel.on_pointer_move(doc, 10, 42.0, 7.0, 1.0)
+    assert(ptr_sel.selection.is_collapsed() && !ptr_sel.is_dragging_selection)
+    ptr_sel = ptr_sel.on_primary_release()
+    // Second click within 500ms & 4px selects script-homogeneous Han word "选区" (not "_alpha").
+    ptr_sel = ptr_sel.on_primary_press(doc, 4, 41.0, 6.0, 260, 1.0, false, TripleClickMode.Line)
+    let copied_han = MonoCodeSurface.extract_selected_code(code_lines[0..2], ptr_sel.selection, EmptySelectionCopyPolicy.NoOp) ?? ""
+    assert(copied_han == "选区")
+    let hi_vec = mcs.selection_to_highlights(code_lines[0..2], ptr_sel.selection, theme.selection_rgba)
+    assert(hi_vec.len() == 1 && hi_vec.index_get(0).start_col >= 4)
+    hi_vec.destroy()
+
+    let mut sess = TextEditSession.create("hello, 世界\nsecond", false, false)
+    sess = sess.select_all()
+    sess = sess.move_caret(CaretMoveCommand.Left, false)
+    assert(sess.selection.is_collapsed() && sess.selection.cursor == 0)
+    // IME preedit cleared right before commit still replaces original selection!
+    sess.selection = ptr_sel.selection
+    let mut ime_sess = TextEditSession.create("prefix OLD suffix", false, false)
+    ime_sess.selection.anchor = 7
+    ime_sess.selection.cursor = 10
+    ime_sess = ime_sess.set_ime_preedit("ni", 2)
+    ime_sess = ime_sess.set_ime_preedit("", 0)
+    ime_sess = ime_sess.commit_text("NEW")
+    assert(ime_sess.text == "prefix NEW suffix")
+    mcs.destroy()
+
+    // 3. Out-of-tree DiffSurface + pane-clean copy extraction (strips line numbers & +/- markers).
+    let ds = DiffSurface.create(64, 6, 4, 13.0, 1.0)
+    let drows = Vec[DiffSurfaceRow].new()
+    let l_sp = Vec[DiffWordSpan].new()
+    l_sp.push(DiffWordSpan { text: "old_call()", changed: true })
+    let r_sp = Vec[DiffWordSpan].new()
+    r_sp.push(DiffWordSpan { text: "new_call()", changed: true })
+    drows.push(DiffSurfaceRow {
+        row_index: 0, kind: DiffRowKind.Modified, old_line_no: 10, new_line_no: 10,
+        left_spans: l_sp, right_spans: r_sp,
+    })
+    let (dok, dslots) = ds.render_diff(DiffMode.SideBySide, drows, theme)
+    assert(dok && ds.last_bg_layer1_count() >= 2)
+    assert(extract_diff_copy_text(drows, 0, 0, DiffCopyPane.LeftOldOnly) == "old_call()")
+    assert(extract_diff_copy_text(drows, 0, 0, DiffCopyPane.RightNewOnly) == "new_call()")
+    dslots.destroy()
+    l_sp.destroy()
+    r_sp.destroy()
+    drows.destroy()
+    ds.destroy()
+
+    // 4. On-demand 5-platform VirtualAX guard: 0 invocations when AT inactive, full flags when active.
+    let mut ax = AccessibilityState.create(graph)
+    let calls = Vec[i64].new()
+    defer calls.destroy()
+    let provider = || {
+        calls.push(1)
+        let node = VirtualAccessNode {
+            stable_key: "row-2", role: Role.Row, label: "Selected log row",
+            clickable: true, focused: true, selected: true,
+            bounds_in_surface: AccessibilityBounds { x: 0.0, y: 20.0, w: 280.0, h: 20.0 },
+        }
+        return ListItems[VirtualAccessNode] { len: 1, at: |_| node }
+    }
+    let idle_items = ax.project_on_demand(graph, provider)
+    assert(idle_items.len == 0 && calls.len() == 0)
+    ax.set_active(graph, true)
+    let active_items = ax.project_on_demand(graph, provider)
+    assert(active_items.len == 1 && calls.len() == 1)
+    assert(active_items.at(0).host_flags() == (VAX_FLAG_CLICKABLE | VAX_FLAG_FOCUSED | VAX_FLAG_SELECTED))
+
+    // 5. KOV-1611 Layered TextShaper: zero-dependency ASCII/Latin/CJK fast path vs pluggable Complex/BiDi slow path.
+    let sf_fallbacks = Vec[String].new()
+    sf_fallbacks.push("Noto Sans CJK SC")
+    let sf_font = FontInstance.create(FontSpec {
+        primary_family: "JetBrains Mono",
+        fallbacks: sf_fallbacks,
+        size_pt: 14.0,
+        dpi_scale: 1.0,
+        monospace: true,
+    })
+    let probe_fast = classify_text_fast_path("fn main() { // 中文 FastPath 🚀 }")
+    assert(probe_fast.is_fast_path_ltr && !probe_fast.ascii_only && probe_fast.has_cjk_or_emoji)
+    let arabic_sample = "ltr: " + encode_scalar_utf8(0x0645) + encode_scalar_utf8(0x0631)
+    let probe_rtl = classify_text_fast_path(arabic_sample)
+    assert(!probe_rtl.is_fast_path_ltr && probe_rtl.first_complex_byte == 5)
+
+    let shaper = TextShaper.with_slow_path(
+        sf_font,
+        ComplexScriptPolicy.HostNativeDylibFallback,
+        Some(|txt: String, b0: u32, b1: u32, f: FontInstance| {
+            let cls = Vec[ShapedGlyphCluster].new()
+            let gm = f.grid_metrics()
+            cls.push(ShapedGlyphCluster {
+                byte_start: b0, byte_end: b1, first_scalar: 0x0645,
+                advance_px: gm.cell_w_px * 2.0, cell_columns: 2,
+                tier: f.measure_cluster("a", |_| 1).tier,
+                direction: TextDirection.Rtl, is_contextual_shaped: true,
+            })
+            return Some(ShapedRun {
+                byte_start: b0, byte_end: b1, direction: TextDirection.Rtl,
+                font_cache_key: f.cache_key(), resolved_family: "Host-Arabic-Dylib",
+                tier: f.measure_cluster("a", |_| 1).tier,
+                advance_px: gm.cell_w_px * 2.0, line_height_px: gm.cell_h_px,
+                baseline_px: gm.baseline_px, used_slow_path: true, clusters: cls,
+            })
+        }),
+    )
+    let fast_runs = shaper.shape_line("hello 中文")
+    assert(fast_runs.len() == 1 && shaper.fast_path_calls() == 1 && shaper.slow_path_calls() == 0)
+    let hit_mid = hit_test_shaped_runs_ltr(fast_runs, caret_x_in_shaped_runs(fast_runs, 6) + 1.0, false) ?? 0
+    assert(hit_mid == 6)
+    destroy_shaped_runs(fast_runs)
+
+    let mixed_runs = shaper.shape_line(arabic_sample)
+    assert(mixed_runs.len() == 2 && shaper.slow_path_calls() == 1)
+    assert(!mixed_runs.index_get(0).used_slow_path && mixed_runs.index_get(1).used_slow_path)
+    destroy_shaped_runs(mixed_runs)
+    shaper.destroy()
+    sf_font.destroy()
+    sf_fallbacks.destroy()
+}
+
 @io
 fn exercise(graph: WriteCtx, app: AppScopes) -> void {
     let model = HostReport {
@@ -350,6 +517,7 @@ fn exercise(graph: WriteCtx, app: AppScopes) -> void {
     assert(next.close() && next.detach().is_ok())
 
     exercise_dual_pane_log_workbench()
+    exercise_surfaces_table_selection_and_vax(graph)
 }
 
 fn main() -> void {

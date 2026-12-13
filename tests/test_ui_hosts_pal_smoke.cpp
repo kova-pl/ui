@@ -98,7 +98,6 @@ void test_gtk4_host() {
     }
     assert(found_vax);
 
-
     host.set_human_editing(2, true, true);
     assert(host.has_marked_text());
     assert(host.focused_editing_node() == 2);
@@ -138,8 +137,9 @@ void test_win32_host() {
     host.clear_animations();
     assert(host.transitions().empty());
     assert(std::abs(host.node(3)->composite.opacity - 0.25f) < 1e-3f);
-    assert(host.accessibility_tree_json().find("Modal") != std::string::npos);
-    assert(host.agent_snapshot().find("Submit") != std::string::npos);
+    KovaVirtualAxItemC wvax[1]{{21, static_cast<uint8_t>(Role::Row), 0, 7, {2, 4, 80, 18}, "r-2", 3, 0, "Selected Row", 12, 0, "focused,selected", 16, 0}};
+    assert(host.set_virtual_ax_subtree(3, wvax) && host.accessibility_tree_json().find("Selected Row") != std::string::npos);
+    assert(host.accessibility_tree_json().find("Modal") != std::string::npos && host.agent_snapshot().find("Submit") != std::string::npos);
 #ifdef _WIN32
     // Verify real native Win32 HWND creation, WM_NCCREATE caption, D2D1+DirectWrite
     // WM_PRINTCLIENT rendering (cached brush/format + pooled opacity layer), and teardown.
@@ -201,17 +201,17 @@ void test_android_host() {
     std::vector<std::byte> submitted;
     AndroidHostPlatform plat{};
     plat.submit = [&](std::span<const std::byte> wire) { submitted.assign(wire.begin(), wire.end()); };
-    plat.measure = [](std::string_view t, uint32_t, float sz, float) {
-        return ShapedText{static_cast<float>(t.size()) * sz * 0.5f, sz, t.empty() ? 0u : 1u};
-    };
+    plat.measure = [](std::string_view s, uint32_t, float sz, float) { return ShapedText{float(s.size()) * sz * 0.5f, sz, s.empty() ? 0u : 1u}; };
     AndroidNativeHost host(std::move(plat));
     host.apply(build_sample_batch(arena));
-    assert(!submitted.empty());
-    assert(host.node_count() == 4);
-    assert(host.text_spans_of(3).size() == 1);
+    assert(!submitted.empty() && host.node_count() == 4 && host.text_spans_of(3).size() == 1);
     assert(host.hit_test({640, 480}, 250, 25) == 4u);
-    assert(host.accessibility_tree_json().find("Search") != std::string::npos);
-    assert(host.agent_query(R"({"text":"Submit"})").find("Run") != std::string::npos);
+    KovaVirtualAxItemC avax[2]{{31, static_cast<uint8_t>(Role::Heading), 2, 0, {4, 6, 90, 20}, "ah-1", 4, 0, "Logs", 4, 0, "", 0, 0},
+                               {32, static_cast<uint8_t>(Role::Button), 0, 7, {10, 30, 80, 20}, "ab-2", 4, 0, "Copy Line", 9, 0, "focused,selected", 16, 0}};
+    assert(host.set_virtual_ax_subtree(3, avax));
+    const auto vkids = host.virtual_ax_children(3);
+    assert(vkids.size() == 2 && vkids[0].descriptor.metadata.heading_level == uint8_t(2) && vkids[1].bounds.x == 250.0f);
+    assert(host.accessibility_tree_json().find("Copy Line") != std::string::npos && host.agent_query(R"({"text":"Submit"})").find("Run") != std::string::npos);
 }
 
 void test_gpui_host() {

@@ -4,7 +4,7 @@
 #include <mutex>
 #include <windows.h>
 namespace kova::ui_host::detail { struct UiaNode { NodeId surface = ui::kNoNode; std::string key; Role role = Role::None;
-ui::AccessibilityMetadata metadata; std::string name, value; Rect bounds{}; size_t parent = 0; std::vector<size_t> children; };
+ui::AccessibilityMetadata metadata; std::string name, value; Rect bounds{}; size_t parent = 0; std::vector<size_t> children; uint16_t flags = 0; };
 struct UiaTree { std::vector<UiaNode> nodes; NodeId focus = ui::kNoNode; }; class UiaWindow { public: static constexpr UINT query_message = WM_APP + 0x1a1;
 explicit UiaWindow(HWND hwnd) : hwnd_(hwnd) {} [[nodiscard]] HWND hwnd() const noexcept { return hwnd_.load(); }
 [[nodiscard]] std::shared_ptr<const UiaTree> read() const; void publish(std::shared_ptr<const UiaTree> tree); void disconnect(); private:

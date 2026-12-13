@@ -373,3 +373,9 @@ set_tests_properties(kova_surfaces_contracts_tests PROPERTIES
 
 add_test(NAME kova_handoff_rejections COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/negative/check_handoff.py" "${KOVA_UI_KOVA_BIN}")
+
+add_test(NAME kova_sdk_surfaces_selection_vax_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_sdk_surfaces_selection_vax.kova")
+set_tests_properties(kova_sdk_surfaces_selection_vax_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")

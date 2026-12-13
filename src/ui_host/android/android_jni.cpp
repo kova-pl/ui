@@ -115,3 +115,11 @@ ASurfaceTransaction_setOnComplete(tx, new PresentCompletion{st, std::move(prev)}
 return JNI_TRUE; } return JNI_FALSE; }
 extern "C" JNIEXPORT jbyteArray JNICALL Java_org_kova_ui_KovaView_nativeAccessibilityTreeJson(JNIEnv* env, jobject, jlong host_ptr) {
 auto* h = reinterpret_cast<kova::ui_host::AndroidNativeHost*>(host_ptr); return h ? kova::ui_host::utf8(env, h->accessibility_tree_json()) : nullptr; }
+extern "C" JNIEXPORT jbyteArray JNICALL Java_org_kova_ui_KovaView_nativeVirtualAxSubtree(JNIEnv* env, jobject, jlong host_ptr, jint node_id) {
+auto* h = reinterpret_cast<kova::ui_host::AndroidNativeHost*>(host_ptr); if (!h) return nullptr;
+const auto kids = h->virtual_ax_children(static_cast<kova::ui::NodeId>(node_id)); std::string out;
+for (const auto& k : kids) { const auto& d = k.descriptor; out += d.stable_key; out.push_back('\t'); out += std::to_string(uint32_t(d.role)); out.push_back('\t');
+out += d.label; out.push_back('\t'); out += d.value; out.push_back('\t'); out += std::to_string(int(d.local_bounds.x)); out.push_back('\t');
+out += std::to_string(int(d.local_bounds.y)); out.push_back('\t'); out += std::to_string(int(d.local_bounds.w)); out.push_back('\t');
+out += std::to_string(int(d.local_bounds.h)); out.push_back('\t'); out += std::to_string(d.metadata.heading_level.value_or(0)); out.push_back('\n'); }
+return kova::ui_host::utf8(env, out); }

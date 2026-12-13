@@ -38,7 +38,8 @@ case UIA_NamePropertyId: return str(n.name); case UIA_AutomationIdPropertyId: re
 case UIA_LocalizedControlTypePropertyId: return str(n.metadata.role_description); case UIA_ValueValuePropertyId: return str(n.value);
 case UIA_ValueIsReadOnlyPropertyId: return flag(true); case UIA_IsControlElementPropertyId:
 case UIA_IsContentElementPropertyId: return flag(n.role != Role::None);
-case UIA_HasKeyboardFocusPropertyId: return flag(n.key.empty() && n.surface == t.focus); case UIA_IsKeyboardFocusablePropertyId: return flag(false);
+case UIA_HasKeyboardFocusPropertyId: return flag(n.key.empty() ? n.surface == t.focus : (n.flags & 2) != 0); case UIA_IsKeyboardFocusablePropertyId: return flag(!n.key.empty() && (n.flags & 3) != 0);
+case UIA_IsEnabledPropertyId: return flag((n.flags & 8) == 0); case UIA_SelectionItemIsSelectedPropertyId: return flag((n.flags & 4) != 0);
 case UIA_IsOffscreenPropertyId: return flag(n.bounds.w <= 0 || n.bounds.h <= 0); case UIA_HeadingLevelPropertyId:
 if (n.metadata.heading_level) { out->vt = VT_I4; out->lVal = 80050 + *n.metadata.heading_level; } break; } return S_OK; }); }
 HRESULT STDMETHODCALLTYPE get_HostRawElementProvider(IRawElementProviderSimple** out) noexcept override { *out = nullptr; if (surface_) return S_OK;
@@ -68,6 +69,7 @@ return read([&](const UiaTree& t, size_t) -> HRESULT { POINT o{}; if (!ClientToS
 x -= o.x; y -= o.y; for (const auto& n : std::views::reverse(t.nodes)) {
 if (x >= n.bounds.x && x < n.bounds.x + n.bounds.w && y >= n.bounds.y && y < n.bounds.y + n.bounds.h) { *out = fragment(n); break; } } return S_OK; }); }
 HRESULT STDMETHODCALLTYPE GetFocus(IRawElementProviderFragment** out) noexcept override { *out = nullptr; return read([&](const UiaTree& t, size_t) {
+for (const auto& n : t.nodes) if (!n.key.empty() && (n.flags & 2)) { *out = fragment(n); return S_OK; }
 if (t.focus) { for (const auto& n : t.nodes) if (n.surface == t.focus && n.key.empty()) { *out = fragment(n); break; } } return S_OK; }); }
 HRESULT STDMETHODCALLTYPE SetValue(LPCWSTR) noexcept override { return UIA_E_NOTSUPPORTED; }
 HRESULT STDMETHODCALLTYPE get_IsReadOnly(BOOL* out) noexcept override { *out = TRUE; return S_OK; }
