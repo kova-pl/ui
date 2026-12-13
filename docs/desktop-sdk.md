@@ -122,6 +122,18 @@ contract so the core Desktop SDK remains 100% free of heavy shaping or BiDi libr
   3. `ExternalExtensionShaper`: Option B — delegates complex/BiDi spans to an optional standalone
      extension package implementing `SlowPathShaperFn`.
 
+
+## Notebook Dual-Engine & Stateful DrawnComponent SDK (`KOV-1681`–`KOV-1689`)
+
+Out-of-tree flagship applications (such as `notebook` Dual-Engine `CodeTextEngine` + `RichDocEngine`) consume the complete stateful self-drawn pipeline strictly via `desktop-sdk/`:
+
+* `x.ui.store.snapshot_signal`: Single-`SignalHandle` versioned snapshot & bounded count+byte delta ring (`SnapshotSignal[S, D]`, `ChunkedResetPlan`).
+* `x.ui.drawn_component`: Single-`UiNode` stateful `DrawnComponentInstance[Props, DomainState, LayoutCache]` over `HybridMount`, per-stage `OwnerHandle` dynamic subscription swap, 4-stage + orthogonal (`SEMANTICS` / `HIT_TEST` / `IME_GEOMETRY`) dirty channels, `FixedExternalViewport` external `measure` isolation, failure baseline preservation, and `(UiKey, mount_generation)` callback fencing.
+* `x.ui.retained_recording`: `RetainedRecordingArena`, ABA-proof generation-fenced `VersionedPaintSlot` `O(1)` updates, and shared-Surface subtree tape composition (`compose_shared_surface_tape`).
+* `x.ui.scroll_domain`: `IndependentScrollDomain` (`RingBlitExposedStrip`, sub-pane & occluder hazard detection, honest host capability downgrade) and bounded `DamageRegionAccumulator`.
+* `x.ui.surfaces.viewport_session` & `x.ui.text_mapping`: `ViewportSessionManager` (`HOLD_IME_COMPOSITION` off-screen retention), UTF-8/16/UAX #29 `TextCoordTriple`, `VersionedOffsetMapping` (`Upstream` / `Downstream`), `MappedImeEditorBuffer` (`TextInputClient` Chinese IME), BiDi-safe `plan_shaping_safe_chunks`, and zero-shaping off-screen `FullTextSemanticDoc`.
+* `x.ui.incremental_oracle`: `IncrementalDifferentialOracle` pixel-exact differential verifier & pixel-write savings telemetry.
+
 ## Downstream dependency manifest & rollback
 
 * **Kova model consumers**: depend only on the installed `desktop-sdk/` directory (`contracts/desktop-sdk-v1.json` + 63 `.kova` package files and 3 license files = 67 install entries, including `x.ui.paragraph_shaper`, all 10 `x.ui.surfaces.*` modules, and all 7 `x.ui.agent_views.*` modules).

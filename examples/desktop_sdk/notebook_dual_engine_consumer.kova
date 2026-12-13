@@ -1,0 +1,378 @@
+//! Out-of-tree Dual-Engine Notebook SDK Sign-Off Consumer (`KOV-1689` / `NOTE-1`).
+//!
+//! Compiled strictly outside the `kova-pl/ui` checkout against `desktop-sdk/` using ONLY public
+//! symbols declared in `contracts/desktop-sdk-v1.json` (zero `x.pal.*`, zero private FFI, zero private
+//! `x.infra.*` packages). Proves end-to-end interoperability of all `Notebook UI 01..08` modules:
+//! - **Engine A (`CodeTextEngine`)**: `SnapshotSignal` + `DrawnComponentInstance` (`FixedExternalViewport`)
+//!   + `RetainedRecordingArena` (`VersionedPaintSlot`) + `IndependentScrollDomain` +
+//!   `IncrementalDifferentialOracle` pixel-exact verification;
+//! - **Engine B (`RichDocEngine`)**: `VariableVirtualList` + `ViewportSessionManager` (`HOLD_IME_COMPOSITION`)
+//!   + `PureParagraphCache` + `MappedImeEditorBuffer` (`TextInputClient` Chinese IME over folded Markdown)
+//!   + `FullTextSemanticDoc` (`AccessibilityState`) + shared-Surface embedded `CodeBlock` sub-recording.
+package main
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.app.scope.{AppScopes, ScopeKind}
+import x.ui.{
+    AccessibilityBounds,
+    AccessibilityState,
+    CanvasProps,
+    ChangeSource,
+    PrimitiveKind,
+    ReactiveGraph,
+    Role,
+    SignalHandle,
+    UiKey,
+    VirtualAccessNode,
+    WriteCtx,
+}
+import x.ui.behaviors.focus.{DualFocusChannel}
+import x.ui.behaviors.text_input.{TextInputClient, TextRange}
+import x.ui.drawn_component.{
+    DRAWN_DIRTY_LAYOUT_EXTERNAL,
+    DRAWN_DIRTY_PAINT,
+    DrawnComponentInstance,
+    DrawnComponentSpec,
+    DrawnStageDeps,
+    SnapshotLayoutImpact,
+    ViewportSizingMode,
+}
+import x.ui.hybrid.{
+    DamageRectPx,
+    Extent,
+    FullRepaintReason,
+    PresentClockSource,
+    SurfaceBackendCaps,
+    SurfacePixelFormat,
+}
+import x.ui.incremental_oracle.{IncrementalDifferentialOracle}
+import x.ui.paint.{Paint, Painter}
+import x.ui.paragraph_shaper.{PureParagraphCache, PureTextBackend}
+import x.ui.retained_recording.{
+    RetainedRecordingArena,
+    SubtreePlacement,
+}
+import x.ui.scroll_domain.{IndependentScrollDomain}
+import x.ui.store.snapshot_signal.{
+    SnapshotPull,
+    SnapshotSignal,
+}
+import x.ui.surfaces.types.{ScrollAnchorMode, SurfaceRect}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+import x.ui.surfaces.viewport_session.{
+    HOLD_IME_COMPOSITION,
+    InteractionSessionKind,
+    ViewportSessionManager,
+}
+import x.ui.text_mapping.{
+    FullTextSemanticDoc,
+    MappedImeEditorBuffer,
+    MappingAffinity,
+    SemanticDocBlock,
+    SemanticDocRange,
+    plan_shaping_safe_chunks,
+}
+
+struct NbCodeProps {
+    pub accent_sig: SignalHandle,
+}
+
+struct NbCodeDomain {
+    pub active_line: u32 = 0,
+}
+
+struct NbCodeLayoutCache {
+    pub visible_rows: u32 = 16,
+}
+
+struct NbRopeSnapshot {
+    pub total_lines: u32 = 32,
+    pub active_line: u32 = 1,
+}
+
+struct NbRopeDelta {
+    pub line_count_changed: bool = false,
+}
+
+fn classify_rope_pull(pull: SnapshotPull[NbRopeSnapshot, NbRopeDelta]) -> SnapshotLayoutImpact {
+    return match pull {
+        .Unchanged(_, _) => SnapshotLayoutImpact.Unchanged,
+        .FullReset(_, _, _, _) => SnapshotLayoutImpact.IntrinsicSizeChanged,
+        .Incremental(_, _, deltas, _) => {
+            let mut grew = false
+            let mut i: i64 = 0
+            while i < deltas.len() {
+                if deltas.index_get(i).delta.line_count_changed {
+                    grew = true
+                }
+                i = i + 1
+            }
+            deltas.destroy()
+            if grew {
+                SnapshotLayoutImpact.IntrinsicSizeChanged
+            } else {
+                SnapshotLayoutImpact.PaintOnly
+            }
+        },
+    }
+}
+
+fn build_fresh_code_tape(w: f32, h: f32, scroll_y: i32, caret_rgba: u32) -> Bytes {
+    let tmp = RetainedRecordingArena.create()
+    let ph = Painter.create(w, h) catch { assert(false); tmp.destroy(); return Bytes.with_capacity(8) catch { return build_fresh_code_tape(w, h, scroll_y, caret_rgba) } }
+    ph.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: w, h: 16.0 }, Paint.fill(0x1e293bff))
+    let rh = ph.finish() catch { assert(false); tmp.destroy(); return Bytes.with_capacity(8) catch { return build_fresh_code_tape(w, h, scroll_y, caret_rgba) } }
+    let _ = tmp.commit_subtree(1, rh)
+
+    let pb = Painter.create(w, 256.0) catch { assert(false); tmp.destroy(); return Bytes.with_capacity(8) catch { return build_fresh_code_tape(w, h, scroll_y, caret_rgba) } }
+    let mut r: i32 = 0
+    while r < 16 {
+        let col: u32 = if (r % 2) == 0 { 0x0f172aff } else { 0x111827ff }
+        pb.draw_rect(SurfaceRect { x: 0.0, y: builtin.lossy_to[f32](r * 16), w: w, h: 16.0 }, Paint.fill(col))
+        r = r + 1
+    }
+    let (sr, sg, sb, sa) = pb.alloc_rgba_slots(caret_rgba) catch { assert(false); tmp.destroy(); return Bytes.with_capacity(8) catch { return build_fresh_code_tape(w, h, scroll_y, caret_rgba) } }
+    pb.draw_rect_slot_rgba(SurfaceRect { x: 24.0, y: 20.0, w: 3.0, h: 12.0 }, sr, sg, sb, sa)
+    let rb = pb.finish() catch { assert(false); tmp.destroy(); return Bytes.with_capacity(8) catch { return build_fresh_code_tape(w, h, scroll_y, caret_rgba) } }
+    let _ = tmp.commit_subtree(2, rb)
+
+    let pl: [2]SubtreePlacement = [
+        SubtreePlacement {
+            subtree_key: 2,
+            offset_x: 0.0,
+            offset_y: 16.0 - builtin.lossy_to[f32](scroll_y),
+            clip_rect: Some(SurfaceRect { x: 0.0, y: 16.0, w: w, h: h - 16.0 }),
+        },
+        SubtreePlacement { subtree_key: 1, offset_x: 0.0, offset_y: 0.0, clip_rect: None },
+    ]
+    let out = tmp.compose_shared_surface_tape(pl[0..2]) catch { assert(false); tmp.destroy(); return Bytes.with_capacity(8) catch { return build_fresh_code_tape(w, h, scroll_y, caret_rgba) } }
+    tmp.destroy()
+    return out
+}
+
+fn verify_engine_a_code_text_vertical_slice(mut write: WriteCtx, app: AppScopes) -> void {
+    let sess = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+    let accent_sig = write.create_i64(0x38bdf8ff)
+    let rope_snap = SnapshotSignal[NbRopeSnapshot, NbRopeDelta].create(
+        write,
+        NbRopeSnapshot { total_lines: 16, active_line: 1 },
+        16,
+        8,
+        512,
+    )
+
+    let spec = DrawnComponentSpec[NbCodeProps, NbCodeDomain, NbCodeLayoutCache] {
+        sizing_mode: ViewportSizingMode.FixedExternalViewport,
+        init_domain: |_p: NbCodeProps| NbCodeDomain { active_line: 1 },
+        init_layout_cache: || NbCodeLayoutCache { visible_rows: 8 },
+        on_props_updated: |_o: NbCodeProps, _n: NbCodeProps, d: NbCodeDomain| (d, DRAWN_DIRTY_PAINT),
+        measure_external: |_deps: DrawnStageDeps, _p: NbCodeProps, _d: NbCodeDomain, lim: Extent| {
+            return Ok(Extent { width: lim.width, height: lim.height })
+        },
+        layout_internal: |_deps: DrawnStageDeps, _p: NbCodeProps, _d: NbCodeDomain, _b: Extent, lc: NbCodeLayoutCache| Ok(lc),
+        paint_stage: |deps: DrawnStageDeps, p: NbCodeProps, _d: NbCodeDomain, _lc: NbCodeLayoutCache, ext: Extent, painter: Painter| {
+            let col = builtin.lossy_to[u32](deps.read_i64(p.accent_sig) ?? 0x38bdf8ff)
+            painter.draw_rect(
+                SurfaceRect { x: 0.0, y: 0.0, w: builtin.lossy_to[f32](ext.width), h: builtin.lossy_to[f32](ext.height) },
+                Paint.fill(col),
+            )
+            return Ok(void)
+        },
+        project_semantics: |_deps: DrawnStageDeps, _p: NbCodeProps, _d: NbCodeDomain, _lc: NbCodeLayoutCache, ext: Extent| {
+            let v = Vec[VirtualAccessNode].with_capacity(1)
+            v.push(VirtualAccessNode {
+                stable_key: "nb-engine-a",
+                role: Role.TextBox,
+                label: "Notebook Code Engine",
+                bounds_in_surface: AccessibilityBounds {
+                    x: 0.0, y: 0.0, w: builtin.lossy_to[f32](ext.width), h: builtin.lossy_to[f32](ext.height),
+                },
+            })
+            return Ok(v)
+        },
+        compute_ime_geometry: |_deps: DrawnStageDeps, _p: NbCodeProps, _d: NbCodeDomain, _lc: NbCodeLayoutCache, _ext: Extent| {
+            return Ok(SurfaceRect { x: 24.0, y: 36.0, w: 3.0, h: 12.0 })
+        },
+    }
+
+    let comp = DrawnComponentInstance[NbCodeProps, NbCodeDomain, NbCodeLayoutCache].mount(
+        app,
+        sess,
+        write,
+        UiKey.Text("nb-code-engine"),
+        1,
+        NbCodeProps { accent_sig: accent_sig },
+        spec,
+    ) catch { assert(false); return }
+    assert_msg(comp.bind_snapshot_signal(write, rope_snap, 8, classify_rope_pull).is_ok(), "NB_A_BIND_SNAP")
+
+    let _ = comp.begin_frame_barrier(write, 1) catch { assert(false); return }
+    let ext = comp.run_measure(write, Extent { width: 96, height: 64 }) catch { assert(false); return }
+    assert_msg(comp.run_place_and_internal_layout(write, ext).is_ok(), "NB_A_PLACE")
+    assert_msg(comp.run_paint(write).is_ok(), "NB_A_PAINT")
+    let node = comp.to_ui_node(CanvasProps {}) catch { assert(false); return }
+    assert_msg(node.kind == PrimitiveKind.Canvas, "NB_A_UINODE")
+
+    // Publish a line-count change -> FixedExternalViewport MUST NOT trigger external measure!
+    assert_msg(rope_snap.publish(
+        write,
+        NbRopeSnapshot { total_lines: 20, active_line: 2 },
+        NbRopeDelta { line_count_changed: true },
+        48,
+        20,
+    ).is_ok(), "NB_A_SNAP_PUB")
+    let d2 = comp.begin_frame_barrier(write, 2) catch { assert(false); return }
+    assert_msg((d2 & DRAWN_DIRTY_LAYOUT_EXTERNAL) == 0, "NB_A_FIXED_VP_ISOLATED")
+    assert_msg(comp.run_measure(write, Extent { width: 96, height: 64 }).is_ok(), "NB_A_M2")
+    assert_msg(comp.stats().measure_runs == 1, "NB_A_MEASURE_ONCE")
+
+    // Verify retained slot fast-path + ring-scroll through IncrementalDifferentialOracle
+    let caps = SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm,
+        clock_source: PresentClockSource.CompositorMonotonic,
+        max_in_flight: 2,
+    }
+    let oracle = IncrementalDifferentialOracle.create(96, 64, 1.0, caps) catch { assert(false); return }
+    let sdom = IndependentScrollDomain.create(1, DamageRectPx { x: 0, y: 0, width: 96, height: 64 }, 16, 0, 256)
+    let arena = RetainedRecordingArena.create()
+
+    let ph = Painter.create(96.0, 64.0) catch { assert(false); return }
+    ph.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: 96.0, h: 16.0 }, Paint.fill(0x1e293bff))
+    let _ = arena.commit_subtree(1, ph.finish() catch { assert(false); return })
+
+    let pb = Painter.create(96.0, 256.0) catch { assert(false); return }
+    let mut r: i32 = 0
+    while r < 16 {
+        let col: u32 = if (r % 2) == 0 { 0x0f172aff } else { 0x111827ff }
+        pb.draw_rect(SurfaceRect { x: 0.0, y: builtin.lossy_to[f32](r * 16), w: 96.0, h: 16.0 }, Paint.fill(col))
+        r = r + 1
+    }
+    let (sr, sg, sb, sa) = pb.alloc_rgba_slots(0x38bdf8ff) catch { assert(false); return }
+    pb.draw_rect_slot_rgba(SurfaceRect { x: 24.0, y: 20.0, w: 3.0, h: 12.0 }, sr, sg, sb, sa)
+    let _ = arena.commit_subtree(2, pb.finish() catch { assert(false); return })
+    let v_caret = arena.bind_rgba_slot(2, sr, sg, sb, sa, SurfaceRect { x: 24.0, y: 20.0, w: 3.0, h: 12.0 }) catch { assert(false); return }
+
+    let empty_d: [0]DamageRectPx = []
+    let p_cold = sdom.plan_scroll_frame(0, 96, 64, caps, oracle.pending_full_repaint_reason(), empty_d[0..0], empty_d[0..0], 8)
+    let pl0: [2]SubtreePlacement = [
+        SubtreePlacement { subtree_key: 2, offset_x: 0.0, offset_y: 16.0, clip_rect: Some(SurfaceRect { x: 0.0, y: 16.0, w: 96.0, h: 48.0 }) },
+        SubtreePlacement { subtree_key: 1, offset_x: 0.0, offset_y: 0.0, clip_rect: None },
+    ]
+    let ti0 = arena.compose_shared_surface_tape(pl0[0..2]) catch { assert(false); return }
+    let tr0 = build_fresh_code_tape(96.0, 64.0, 0, 0x38bdf8ff)
+    let v0 = oracle.verify_frame(ti0, tr0, p_cold, false, 0x0f172aff) catch { assert(false); return }
+    assert_msg(v0.matched, "NB_A_ORACLE_F1")
+    ti0.destroy(); tr0.destroy(); p_cold.destroy()
+
+    // Blink caret via slot + scroll +12px in next frames
+    let _ = arena.mutate_rgba_slot(v_caret, 0x38bdf840) catch { assert(false); SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    let caret_d: [1]DamageRectPx = [DamageRectPx { x: 23, y: 35, width: 5, height: 14 }]
+    let p_slot = sdom.plan_scroll_frame(0, 96, 64, caps, FullRepaintReason.None, caret_d[0..1], empty_d[0..0], 8)
+    let ti1 = arena.compose_shared_surface_tape(pl0[0..2]) catch { assert(false); return }
+    let tr1 = build_fresh_code_tape(96.0, 64.0, 0, 0x38bdf840)
+    let v1 = oracle.verify_frame(ti1, tr1, p_slot, true, 0x0f172aff) catch { assert(false); return }
+    assert_msg(v1.matched, "NB_A_ORACLE_SLOT")
+    ti1.destroy(); tr1.destroy(); p_slot.destroy()
+
+    let p_scr = sdom.plan_scroll_frame(12, 96, 64, caps, FullRepaintReason.None, empty_d[0..0], empty_d[0..0], 8)
+    let pl2: [2]SubtreePlacement = [
+        SubtreePlacement { subtree_key: 2, offset_x: 0.0, offset_y: 4.0, clip_rect: Some(SurfaceRect { x: 0.0, y: 16.0, w: 96.0, h: 48.0 }) },
+        SubtreePlacement { subtree_key: 1, offset_x: 0.0, offset_y: 0.0, clip_rect: None },
+    ]
+    let ti2 = arena.compose_shared_surface_tape(pl2[0..2]) catch { assert(false); return }
+    let tr2 = build_fresh_code_tape(96.0, 64.0, 12, 0x38bdf840)
+    let v2 = oracle.verify_frame(ti2, tr2, p_scr, false, 0x0f172aff) catch { assert(false); return }
+    assert_msg(v2.matched && oracle.summary().total_mismatched_pixels == 0, "NB_A_ORACLE_SCROLL")
+    ti2.destroy(); tr2.destroy(); p_scr.destroy()
+
+    arena.destroy()
+    sdom.destroy()
+    oracle.destroy()
+    assert_msg(comp.unmount(write).is_ok(), "NB_A_UNMOUNT")
+    assert_msg(rope_snap.dispose(write), "NB_A_SNAP_DISPOSE")
+    comp.destroy()
+    rope_snap.destroy()
+    assert_msg(app.close(sess) && app.retire(sess).is_ok(), "NB_A_CLOSE_SESS")
+}
+
+fn verify_engine_b_rich_doc_vertical_slice(mut write: WriteCtx, app: AppScopes) -> void {
+    let doc_scope = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+    let cache = PureParagraphCache.create(64, PureTextBackend.Deterministic)
+
+    // 1. Virtualized block session with off-screen IME hold retention
+    let vlist = VariableVirtualList.create(80, 48.0, 520.0, 160.0, 48.0, 12, ScrollAnchorMode.FreeScroll { scroll_y: 0.0 })
+    let mut i: i64 = 0
+    while i < 80 {
+        vlist.set_item_key(i, builtin.lossy_to[u64](2000 + i))
+        i = i + 1
+    }
+    let vpm = ViewportSessionManager.create(app, doc_scope, write, vlist, 2) catch { assert(false); return }
+    let _ = vpm.reconcile(write) catch { assert(false); return }
+    assert_msg(vpm.begin_interaction(write, 2001, InteractionSessionKind.ImeComposition).is_ok(), "NB_B_IME_HOLD")
+
+    // Scroll block 2001 far off-screen -> stays alive while composing Chinese IME!
+    let _ = vlist.scroll_by_wheel(1800.0)
+    let _ = vpm.reconcile(write) catch { assert(false); return }
+    assert_msg(vpm.is_item_mounted(2001) && vpm.item_hold_mask(2001) == HOLD_IME_COMPOSITION, "NB_B_OFFSCREEN_IME_ALIVE")
+
+    // 2. Live-Preview folded Markdown + Chinese IME commit via `TextInputClient`
+    let focus = DualFocusChannel.create()
+    let ime_buf = MappedImeEditorBuffer.create(cache, "双引擎 **架构** 笔记", 480.0)
+    let client = TextInputClient.attach(2001, focus, ime_buf.as_text_input_surface())
+    focus.request(Some(2001), ChangeSource.Keyboard, |_| {})
+    // Display base is "双引擎 架构 笔记": '双'(1) '引'(1) '擎'(1) ' '(1) = UTF-16 offset 4 right at opening `**`!
+    ime_buf.set_caret_display(4, MappingAffinity.Downstream)
+    client.set_marked_text(None, "hexin", TextRange { start: 5, end: 5 })
+    assert_msg((client.bounds_for_range(TextRange { start: 4, end: 9 }) ?? { assert(false); return }).width > 0.0, "NB_B_IME_RECT")
+    client.replace_text(None, "核心")
+    assert_msg(ime_buf.raw_text() == "双引擎 **核心架构** 笔记", "NB_B_IME_FOLD_COMMIT")
+    client.detach()
+    ime_buf.destroy()
+    focus.destroy()
+
+    // Release IME hold -> off-screen block 2001 unmounts cleanly!
+    assert_msg(vpm.end_interaction(write, 2001, InteractionSessionKind.ImeComposition), "NB_B_IME_END")
+    assert_msg(!vpm.is_item_mounted(2001), "NB_B_OFFSCREEN_RELEASED")
+
+    // 3. BiDi/ZWJ safe chunking + Full-text off-screen AX navigation (0 shaping calls!)
+    let chunks = plan_shaping_safe_chunks("段落 👨‍👩‍👧‍👦 مرحبا بالعالم 2026 中文混排测试。", 24)
+    assert_msg(chunks.len() >= 2, "NB_B_CHUNKS")
+    chunks.destroy()
+
+    let sdoc = FullTextSemanticDoc.create(520.0)
+    sdoc.push_block(SemanticDocBlock { block_id: 2000, role: Role.Heading, heading_level: Some(1), logical_text: "第一章 绪论", estimated_y: 0.0, estimated_h: 40.0, mounted_in_viewport: false })
+    sdoc.push_block(SemanticDocBlock { block_id: 2040, role: Role.Heading, heading_level: Some(2), logical_text: "第二节 双引擎", estimated_y: 1920.0, estimated_h: 36.0, mounted_in_viewport: false })
+    let misses0 = cache.retained_misses()
+    assert_msg((sdoc.next_heading(0, 1, 6) ?? -1) == 1, "NB_B_AX_HEADING")
+    assert_msg(sdoc.read_logical_range(SemanticDocRange { start_block: 0, start_utf8: 0, end_block: 1, end_utf8: 9 }) != "", "NB_B_AX_TEXT")
+    assert_msg(cache.retained_misses() == misses0, "NB_B_ZERO_SHAPING")
+
+    let mut ax = AccessibilityState.create(write)
+    ax.set_active(write, true)
+    assert_msg(sdoc.project_ax_nodes(ax, write).len == 2, "NB_B_AX_PROJECT")
+    assert_msg(sdoc.query_range_geometry_on_demand(cache, 1, 0, 9).is_some(), "NB_B_ONDEMAND_GEOM")
+
+    sdoc.destroy()
+    assert_msg(vpm.shutdown_views(write).is_ok(), "NB_B_SHUTDOWN_VIEWS")
+    vpm.destroy()
+    vlist.destroy()
+    cache.destroy()
+    assert_msg(app.close(doc_scope) && app.retire(doc_scope).is_ok(), "NB_B_CLOSE_DOC")
+}
+
+fn main() -> void {
+    let app = AppScopes.create(64, 32) catch { assert(false); return }
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|w: WriteCtx| {
+        verify_engine_a_code_text_vertical_slice(w, app)
+        verify_engine_b_rich_doc_vertical_slice(w, app)
+    })
+    graph.destroy()
+    assert_msg(app.close(app.root()) && app.retire(app.root()).is_ok(), "NB_CLOSE_ROOT")
+    app.destroy()
+    println("notebook_dual_engine_sdk_consumer PASS (KOV-1689)")
+}
