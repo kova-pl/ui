@@ -73,6 +73,8 @@ add_test(NAME kova_desktop_sdk_contract_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_desktop_sdk_contract.kova")
 add_test(NAME kova_appkit_host_contract_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_appkit_host_contract.kova")
+add_test(NAME kova_unified_input_ime_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_unified_input_ime.kova")
 add_test(NAME kova_pure_view_backend_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_view_backend.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
@@ -104,6 +106,7 @@ set_tests_properties(
     kova_app_scopes_tests
     kova_desktop_sdk_contract_tests
     kova_appkit_host_contract_tests
+    kova_unified_input_ime_tests
     kova_pure_view_backend_tests
     kova_pure_tooling_cli_tests
     kova_pure_cdp_dev_host_tests
