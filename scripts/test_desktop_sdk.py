@@ -24,6 +24,7 @@ SCROLL_DOMAIN_SAMPLE = ROOT / 'tests/pure_kova/test_independent_scroll_domain_da
 INCREMENTAL_ORACLE_SAMPLE = ROOT / 'tests/pure_kova/test_incremental_render_oracle.kova'
 NOTEBOOK_DUAL_ENGINE_SAMPLE = ROOT / 'examples/desktop_sdk/notebook_dual_engine_consumer.kova'
 UI_KIT_TOKENS_SAMPLE = ROOT / 'tests/pure_kova/test_ui_kit_tokens_and_primitives.kova'
+UI_KIT_COMPOSITES_SAMPLE = ROOT / 'tests/pure_kova/test_ui_kit_composites.kova'
 IMPORT = re.compile(r'\bimport\s+([\w.]+?)(?:\.\{([^}]*)\}|(?=\s|$))', re.S)
 FORBIDDEN_SDK_DOMAIN = re.compile(r'\b(?:VtParser|SshSession|PtyHandle|TerminalPane)\b')
 REQUIRED_FAMILIES = {'App/Window', 'KeyEvent/TextInput', 'Surface', 'Font', 'Transfer', 'VirtualAX'}
@@ -77,6 +78,7 @@ def audit():
     public_only(INCREMENTAL_ORACLE_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(NOTEBOOK_DUAL_ENGINE_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(UI_KIT_TOKENS_SAMPLE.read_text(encoding='utf8'), packages)
+    public_only(UI_KIT_COMPOSITES_SAMPLE.read_text(encoding='utf8'), packages)
     for bad in ['import x.infra.render.{RectF}', 'import x.ui.{Secret as Alias}',
                 'import x.pal.sys', 'extern "c" fn kova_gpu_hidden()',
                 'extern "C" fn kova_ui_host_create()',
@@ -148,6 +150,7 @@ def run(directory, paths, compiler):
     _run_one_consumer(compiler, directory, INCREMENTAL_ORACLE_SAMPLE, 'incremental_oracle_consumer.kova', 'incremental_render_oracle PASS (KOV-1688)')
     _run_one_consumer(compiler, directory, NOTEBOOK_DUAL_ENGINE_SAMPLE, 'notebook_dual_engine_consumer.kova', 'notebook_dual_engine_sdk_consumer PASS (KOV-1689)')
     _run_one_consumer(compiler, directory, UI_KIT_TOKENS_SAMPLE, 'ui_kit_tokens_consumer.kova', 'ui_kit_tokens_and_primitives PASS (KOV-1659)')
+    _run_one_consumer(compiler, directory, UI_KIT_COMPOSITES_SAMPLE, 'ui_kit_composites_consumer.kova', 'ui_kit_composites PASS (KOV-1662)')
 
 
 def run_cmake_consumer(cmake_build_dir, kova_sdk_dir):
