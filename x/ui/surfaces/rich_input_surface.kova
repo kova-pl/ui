@@ -1,30 +1,31 @@
-//! Universal rich inline atomic input surface (`RichInputSurface`): `AtomicChip` zero-width
-//! UTF-16 `original_offsets` `InlineBoxSpec`, atomic Backspace/Caret navigation, `GhostText`
-//! completion preview, auto-height clamping & pure-Kova box-aware IME — M2-4 (KOV-1496).
-//! Strictly decoupled from optional Wave-2 `WaveformStripSurface` (`KOV-1497`).
+//! Portable Universal Rich Inline Atomic Input Surface (`RichInputSurface`) — Wave B (`KOV-1664`).
+//! Pure-Kova (`0` native pal or legacy canvas/layout imports) backed by `x.ui.paint.Painter`,
+//! `x.ui.paragraph_shaper.{PureParagraph, PureParagraphCache, PureBoxAwareImeGeometry}`, and
+//! `x.ui.hybrid.PaintComponent` for `desktop-sdk/`.
 
 package x.ui.surfaces.rich_input_surface
 
 import std.collections.{Vec}
 import std.text.{byte_at, byte_len}
-import x.pal.sys.{kova_pal_calloc, kova_pal_free, slice_bytes_exact}
-import x.ui.canvas.{Canvas, CanvasColor, CanvasFont, CanvasValue, FillRule}
+import x.ui.{AccessibilityBounds, CanvasProps, ListItems, Role, VirtualAccessNode}
 import x.ui.effects.{io}
-import x.ui.surfaces.doc_selection.{utf16_offset_to_utf8_byte, utf8_byte_to_utf16_offset}
-import x.ui.surfaces.types.{SurfaceThemeTokens}
-import x.ui.text_layout.{
-    BoxAwareImeGeometry,
-    ByteRange,
-    InlineBoxSpec,
-    ParagraphCacheTier,
-    ParagraphLayoutCache,
-    Rect,
-    ShapedParagraph,
-    StrutMetrics,
-    TextBackend,
-    TextSpan,
-    compute_box_aware_ime_geometry,
+import x.ui.hybrid.{Extent, PaintComponent}
+import x.ui.paint.{Paint, PaintError, PaintRecording, Painter, RRect}
+import x.ui.paragraph_shaper.{
+    PureBoxAwareImeGeometry,
+    ParaByteRange,
+    ParaInlineBoxSpec,
+    PureParagraphCacheTier,
+    PureParagraphCache,
+    ParaStrutMetrics,
+    PureTextBackend,
+    ParaTextSpan,
+    compute_pure_box_aware_ime_geometry,
+    utf16_offset_to_utf8_byte,
+    utf8_byte_to_utf16_offset,
 }
+import x.ui.surfaces.types.{SurfaceRect, SurfaceThemeTokens}
+import x.ui.text_shaper.{destroy_shaped_runs}
 
 pub struct AtomicChip {
     pub chip_id: u32,
@@ -42,54 +43,32 @@ pub struct AtomicChip {
 pub struct RichInputSnapshot {
     pub text: String,
     pub ghost_text: String,
+    pub ime_preedit: String = "",
     pub chip_count: i64,
     pub caret_byte_offset: u32,
     pub caret_utf16_offset: u32,
     pub clamped_height_px: f32,
     pub content_height_px: f32,
     pub internal_scroll_y: f32,
-    pub ime_geometry: BoxAwareImeGeometry,
+    pub ime_geometry: PureBoxAwareImeGeometry,
 }
 
-struct RichInputRaw {
-    cache: ParagraphLayoutCache,
-    canvas: Canvas,
-    text: String,
-    ghost_text: String,
-    chips: Vec[AtomicChip],
-    next_chip_id: u32,
-    revision: u32,
-    caret_byte: u32,
-    sel_start_byte: u32,
-    sel_end_byte: u32,
-    width_px: f32,
-    padding_px: f32,
-    font_size_px: f32,
-    min_height_px: f32,
-    max_height_px: f32,
-    clamped_height_px: f32,
-    content_height_px: f32,
-    scroll_y: f32,
-}
-
-fn ris_load(handle: usize) -> RichInputRaw {
-    assert_msg(handle != 0, "null RichInputSurface handle")
-    return unsafe { ptr_load[RichInputRaw](builtin.lossy_to[i64](handle), 0) }
-}
-
-fn ris_store(handle: usize, raw: RichInputRaw) -> void {
-    unsafe { ptr_store[RichInputRaw](builtin.lossy_to[i64](handle), 0, raw) }
+pub struct RichInputPaintProps {
+    pub surface: RichInputSurface,
+    pub node_world_bounds: SurfaceRect,
+    pub viewport_bounds: SurfaceRect,
+    pub theme: SurfaceThemeTokens = SurfaceThemeTokens {},
 }
 
 fn ris_max_f32(a: f32, b: f32) -> f32 { return if a > b { a } else { b } }
 fn ris_min_f32(a: f32, b: f32) -> f32 { return if a < b { a } else { b } }
 
-fn ris_rgba(rgba: u32) -> CanvasColor {
-    let r = builtin.lossy_to[f32]((rgba >> 24) & 255) / 255.0
-    let g = builtin.lossy_to[f32]((rgba >> 16) & 255) / 255.0
-    let b = builtin.lossy_to[f32]((rgba >> 8) & 255) / 255.0
-    let a = builtin.lossy_to[f32](rgba & 255) / 255.0
-    return CanvasColor.rgba(r, g, b, a)
+fn ris_slice_str(s: String, start: i64, end: i64) -> String {
+    let n = byte_len(s)
+    let lo = if start < 0 { 0 } else if start > n { n } else { start }
+    let hi = if end < lo { lo } else if end > n { n } else { end }
+    if lo >= hi { return "" }
+    return s[lo..hi] + ""
 }
 
 fn ris_prev_utf8_boundary(s: String, cur_byte: u32) -> u32 {
@@ -103,8 +82,17 @@ fn ris_prev_utf8_boundary(s: String, cur_byte: u32) -> u32 {
     return builtin.lossy_to[u32](if idx < 0 { 0 } else { idx })
 }
 
+// str_v layout: [0] text, [1] ghost_text, [2] ime_preedit
+// fs layout: [0] width_px, [1] padding_px, [2] font_size_px, [3] min_height_px,
+//            [4] max_height_px, [5] clamped_height_px, [6] content_height_px, [7] scroll_y
+// us layout: [0] next_chip_id, [1] revision, [2] caret_byte, [3] sel_start_byte,
+//            [4] sel_end_byte, [5] ime_cursor_in_preedit, [6] last_tape_len, [7] alive
 pub struct RichInputSurface {
-    handle: usize,
+    cache: PureParagraphCache,
+    str_v: Vec[String],
+    chips: Vec[AtomicChip],
+    fs: Vec[f32],
+    us: Vec[u64],
 }
 
 impl RichInputSurface {
@@ -114,298 +102,403 @@ impl RichInputSurface {
         min_height_px: f32,
         max_height_px: f32,
         font_size_px: f32,
-        backend: TextBackend,
+        backend: PureTextBackend,
     ) -> RichInputSurface {
         let w = if width_px > 64.0 { width_px } else { 480.0 }
         let min_h = if min_height_px > 18.0 { min_height_px } else { 36.0 }
         let max_h = if max_height_px >= min_h { max_height_px } else { min_h * 4.0 }
         let fpx = if font_size_px > 6.0 { font_size_px } else { 14.0 }
-        let cache = ParagraphLayoutCache.create(32, backend)
-        let canvas = Canvas.create(builtin.lossy_to[i32](w), builtin.lossy_to[i32](max_h)) catch {
-            assert_msg(false, "failed to create RichInputSurface Canvas")
-            return RichInputSurface { handle: 0 }
-        }
-        let raw_ptr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[RichInputRaw]())) }
-        ris_store(raw_ptr, RichInputRaw {
+        let cache = PureParagraphCache.create(32, backend)
+
+        let str_v = Vec[String].with_capacity(3)
+        str_v.push("")
+        str_v.push("")
+        str_v.push("")
+
+        let fs = Vec[f32].with_capacity(8)
+        fs.push(w)
+        fs.push(8.0)
+        fs.push(fpx)
+        fs.push(min_h)
+        fs.push(max_h)
+        fs.push(min_h)
+        fs.push(min_h)
+        fs.push(0.0)
+
+        let us = Vec[u64].with_capacity(8)
+        us.push(1)
+        us.push(1)
+        us.push(0)
+        us.push(0)
+        us.push(0)
+        us.push(0)
+        us.push(0)
+        us.push(1)
+
+        return RichInputSurface {
             cache: cache,
-            canvas: canvas,
-            text: "",
-            ghost_text: "",
+            str_v: str_v,
             chips: Vec[AtomicChip].new(),
-            next_chip_id: 1,
-            revision: 1,
-            caret_byte: 0,
-            sel_start_byte: 0,
-            sel_end_byte: 0,
-            width_px: w,
-            padding_px: 8.0,
-            font_size_px: fpx,
-            min_height_px: min_h,
-            max_height_px: max_h,
-            clamped_height_px: min_h,
-            content_height_px: min_h,
-            scroll_y: 0.0,
-        })
-        return RichInputSurface { handle: raw_ptr }
+            fs: fs,
+            us: us,
+        }
     }
 
     @io
     pub fn destroy(self) -> void {
-        if self.handle == 0 { return }
-        let raw = ris_load(self.handle)
-        let ch = raw.chips
-        let cv = raw.canvas
-        let ca = raw.cache
-        ch.destroy()
-        cv.destroy()
-        ca.destroy()
-        unsafe { kova_pal_free(self.handle) }
+        let ca = self.cache
+        let str_v = self.str_v
+        let ch = self.chips
+        let fs = self.fs
+        let us = self.us
+        if us.len() >= 8 && us.index_get(7) != 0 {
+            let _ = us.set(7, 0)
+            ca.destroy()
+            str_v.destroy()
+            ch.destroy()
+        }
+        fs.destroy()
+        us.destroy()
     }
 
-    pub fn text(self) -> String { return ris_load(self.handle).text }
-    pub fn ghost_text(self) -> String { return ris_load(self.handle).ghost_text }
-    pub fn chip_count(self) -> i64 { return ris_load(self.handle).chips.len() }
-    pub fn clamped_height_px(self) -> f32 { return ris_load(self.handle).clamped_height_px }
-    pub fn internal_scroll_y(self) -> f32 { return ris_load(self.handle).scroll_y }
+    pub fn text(self) -> String { return self.str_v.index_get(0) }
+    pub fn ghost_text(self) -> String { return self.str_v.index_get(1) }
+    pub fn ime_preedit(self) -> String { return self.str_v.index_get(2) }
+    pub fn chip_count(self) -> i64 { return self.chips.len() }
+    pub fn width_px(self) -> f32 { return self.fs.index_get(0) }
+    pub fn clamped_height_px(self) -> f32 { return self.fs.index_get(5) }
+    pub fn internal_scroll_y(self) -> f32 { return self.fs.index_get(7) }
+    pub fn caret_byte_offset(self) -> u32 { return builtin.lossy_to[u32](self.us.index_get(2)) }
+    pub fn last_tape_len(self) -> i64 { return builtin.lossy_to[i64](self.us.index_get(6)) }
+
+    fn bump_revision(self) -> void {
+        let _ = self.us.set(1, self.us.index_get(1) + 1)
+    }
 
     /// Inserts UTF-8 text at the current caret, shifting all `AtomicChip`s at `>= caret_byte`.
     @io
     pub fn insert_text(self, inserted: String) -> void {
         let ilen = byte_len(inserted)
         if ilen <= 0 { return }
-        let mut raw = ris_load(self.handle)
-        let old_len = byte_len(raw.text)
-        let c_i64 = if builtin.to[i64](raw.caret_byte) <= old_len { builtin.to[i64](raw.caret_byte) } else { old_len }
-        let prefix = slice_bytes_exact(raw.text, 0, c_i64)
-        let suffix = slice_bytes_exact(raw.text, c_i64, old_len)
-        raw.text = prefix + inserted + suffix
+        let cur_text = self.str_v.index_get(0)
+        let old_len = byte_len(cur_text)
+        let caret_b = builtin.lossy_to[u32](self.us.index_get(2))
+        let c_i64 = if builtin.to[i64](caret_b) <= old_len { builtin.to[i64](caret_b) } else { old_len }
+        let prefix = ris_slice_str(cur_text, 0, c_i64)
+        let suffix = ris_slice_str(cur_text, c_i64, old_len)
+        let _ = self.str_v.set(0, prefix + inserted + suffix)
+
         let delta_u32 = builtin.lossy_to[u32](ilen)
         let mut i: i64 = 0
-        while i < raw.chips.len() {
-            let mut ch = raw.chips.index_get(i)
-            if ch.byte_offset >= raw.caret_byte {
+        while i < self.chips.len() {
+            let mut ch = self.chips.index_get(i)
+            if ch.byte_offset >= caret_b {
                 ch.byte_offset = ch.byte_offset + delta_u32
-                let _ = raw.chips.set(i, ch)
+                let _ = self.chips.set(i, ch)
             }
             i = i + 1
         }
-        raw.caret_byte = builtin.lossy_to[u32](c_i64) + delta_u32
-        raw.sel_start_byte = raw.caret_byte
-        raw.sel_end_byte = raw.caret_byte
-        raw.revision = raw.revision + 1
-        ris_store(self.handle, raw)
+        let next_caret = builtin.lossy_to[u32](c_i64) + delta_u32
+        let _ = self.us.set(2, builtin.to[u64](next_caret))
+        let _ = self.us.set(3, builtin.to[u64](next_caret))
+        let _ = self.us.set(4, builtin.to[u64](next_caret))
+        self.bump_revision()
     }
 
-    /// Inserts an indivisible `AtomicChip` at the current caret via zero-width UTF-16 `InlineBoxSpec`
+    /// Sets or updates active IME preedit composition string (rendered with composition underline at caret).
+    pub fn set_ime_composition(self, preedit: String, cursor_byte_in_preedit: u32) -> void {
+        let plen = builtin.lossy_to[u32](byte_len(preedit))
+        let clamped = if cursor_byte_in_preedit <= plen { cursor_byte_in_preedit } else { plen }
+        let _ = self.str_v.set(2, preedit)
+        let _ = self.us.set(5, builtin.to[u64](clamped))
+        self.bump_revision()
+    }
+
+    /// Clears active IME preedit composition without committing text.
+    pub fn clear_ime_composition(self) -> void {
+        let _ = self.str_v.set(2, "")
+        let _ = self.us.set(5, 0)
+        self.bump_revision()
+    }
+
+    /// Commits active IME preedit (or explicit `committed` text) at the caret and clears composition state.
+    @io
+    pub fn commit_ime_composition(self, committed: String) -> void {
+        self.clear_ime_composition()
+        self.insert_text(committed)
+    }
+
+    /// Inserts an indivisible `AtomicChip` at the current caret via zero-width UTF-16 `ParaInlineBoxSpec`
     /// (`byte_offset` stays anchored to `original_offsets` without mutating string characters!).
     @io
     pub fn insert_atomic_chip(self, trigger_byte: u8, label: String, payload: String, explicit_width: f32) -> u32 {
-        let mut raw = ris_load(self.handle)
-        let cid = raw.next_chip_id
-        raw.next_chip_id = cid + 1
+        let cid = builtin.lossy_to[u32](self.us.index_get(0))
+        let _ = self.us.set(0, builtin.to[u64](cid + 1))
+        let caret_b = builtin.lossy_to[u32](self.us.index_get(2))
+        let font_px = self.fs.index_get(2)
         let auto_w = 16.0 + builtin.lossy_to[f32](byte_len(label)) * 7.6
         let w = if explicit_width > 4.0 { explicit_width } else { auto_w }
         let chip = AtomicChip {
             chip_id: cid,
-            byte_offset: raw.caret_byte,
+            byte_offset: caret_b,
             trigger_byte: trigger_byte,
             label: label,
             payload: payload,
             width: w,
-            ascent: raw.font_size_px * 0.95,
-            descent: raw.font_size_px * 0.28,
+            ascent: font_px * 0.95,
+            descent: font_px * 0.28,
         }
-        // Keep chips sorted by `byte_offset` so `InlineBoxSpec` array is monotonic
-        let mut ins_pos = raw.chips.len()
+        let mut ins_pos = self.chips.len()
         let mut i: i64 = 0
-        while i < raw.chips.len() {
-            if raw.chips.index_get(i).byte_offset > raw.caret_byte {
+        while i < self.chips.len() {
+            if self.chips.index_get(i).byte_offset > caret_b {
                 ins_pos = i
                 break
             }
             i = i + 1
         }
-        raw.chips.push(chip)
-        let mut k = raw.chips.len() - 1
+        self.chips.push(chip)
+        let mut k = self.chips.len() - 1
         while k > ins_pos {
-            let prev_c = raw.chips.index_get(k - 1)
-            let _ = raw.chips.set(k, prev_c)
+            let prev_c = self.chips.index_get(k - 1)
+            let _ = self.chips.set(k, prev_c)
             k = k - 1
         }
-        let _ = raw.chips.set(ins_pos, chip)
-        raw.revision = raw.revision + 1
-        ris_store(self.handle, raw)
+        let _ = self.chips.set(ins_pos, chip)
+        self.bump_revision()
         return cid
     }
 
-    /// Atomic Backspace: if one or more `AtomicChip`s sit immediately at `caret_byte`, removes the
-    /// rightmost chip atomically without deleting surrounding characters; otherwise deletes 1 UTF-8 scalar.
+    /// Atomic Backspace: removes the rightmost `AtomicChip` at `caret_byte` if present, else deletes 1 UTF-8 scalar.
     @io
     pub fn backspace_atomic(self) -> bool {
-        let mut raw = ris_load(self.handle)
+        let caret_b = builtin.lossy_to[u32](self.us.index_get(2))
         let mut hit_chip_idx: i64 = -1
-        let mut i = raw.chips.len() - 1
+        let mut i = self.chips.len() - 1
         while i >= 0 {
-            if raw.chips.index_get(i).byte_offset == raw.caret_byte {
+            if self.chips.index_get(i).byte_offset == caret_b {
                 hit_chip_idx = i
                 break
             }
             i = i - 1
         }
         if hit_chip_idx >= 0 {
-            let last = raw.chips.len() - 1
+            let last = self.chips.len() - 1
             let mut k = hit_chip_idx
             while k < last {
-                let _ = raw.chips.set(k, raw.chips.index_get(k + 1))
+                let _ = self.chips.set(k, self.chips.index_get(k + 1))
                 k = k + 1
             }
-            let _ = raw.chips.pop()
-            raw.revision = raw.revision + 1
-            ris_store(self.handle, raw)
+            let _ = self.chips.pop()
+            self.bump_revision()
             return true
         }
-        if raw.caret_byte == 0 { return false }
-        let prev_b = ris_prev_utf8_boundary(raw.text, raw.caret_byte)
-        let removed_bytes = raw.caret_byte - prev_b
-        let old_len = byte_len(raw.text)
-        raw.text = slice_bytes_exact(raw.text, 0, builtin.to[i64](prev_b)) +
-                   slice_bytes_exact(raw.text, builtin.to[i64](raw.caret_byte), old_len)
+        if caret_b == 0 { return false }
+        let cur_text = self.str_v.index_get(0)
+        let prev_b = ris_prev_utf8_boundary(cur_text, caret_b)
+        let removed_bytes = caret_b - prev_b
+        let old_len = byte_len(cur_text)
+        let next_text = ris_slice_str(cur_text, 0, builtin.to[i64](prev_b)) +
+                        ris_slice_str(cur_text, builtin.to[i64](caret_b), old_len)
+        let _ = self.str_v.set(0, next_text)
         let mut ci: i64 = 0
-        while ci < raw.chips.len() {
-            let mut ch = raw.chips.index_get(ci)
-            if ch.byte_offset >= raw.caret_byte {
+        while ci < self.chips.len() {
+            let mut ch = self.chips.index_get(ci)
+            if ch.byte_offset >= caret_b {
                 ch.byte_offset = ch.byte_offset - removed_bytes
-                let _ = raw.chips.set(ci, ch)
+                let _ = self.chips.set(ci, ch)
             }
             ci = ci + 1
         }
-        raw.caret_byte = prev_b
-        raw.sel_start_byte = prev_b
-        raw.sel_end_byte = prev_b
-        raw.revision = raw.revision + 1
-        ris_store(self.handle, raw)
+        let _ = self.us.set(2, builtin.to[u64](prev_b))
+        let _ = self.us.set(3, builtin.to[u64](prev_b))
+        let _ = self.us.set(4, builtin.to[u64](prev_b))
+        self.bump_revision()
         return true
     }
 
-    @io
     pub fn set_ghost_text(self, ghost: String) -> void {
-        let mut raw = ris_load(self.handle)
-        raw.ghost_text = ghost
-        raw.revision = raw.revision + 1
-        ris_store(self.handle, raw)
+        let _ = self.str_v.set(1, ghost)
+        self.bump_revision()
     }
 
     /// Commits active `GhostText` inline completion (`Tab` key acceptance) at the caret.
     @io
     pub fn accept_ghost_text(self) -> bool {
-        let raw = ris_load(self.handle)
-        if byte_len(raw.ghost_text) == 0 { return false }
-        let ghost = raw.ghost_text
+        let ghost = self.str_v.index_get(1)
+        if byte_len(ghost) == 0 { return false }
         self.set_ghost_text("")
         self.insert_text(ghost)
         return true
     }
 
-    @io
     pub fn set_caret_utf16(self, utf16_off: u32) -> void {
-        let mut raw = ris_load(self.handle)
-        let b = utf16_offset_to_utf8_byte(raw.text, utf16_off)
-        raw.caret_byte = builtin.lossy_to[u32](b)
-        raw.sel_start_byte = raw.caret_byte
-        raw.sel_end_byte = raw.caret_byte
-        ris_store(self.handle, raw)
+        let cur_text = self.str_v.index_get(0)
+        let b = utf16_offset_to_utf8_byte(cur_text, utf16_off)
+        let bu = builtin.lossy_to[u32](b)
+        let _ = self.us.set(2, builtin.to[u64](bu))
+        let _ = self.us.set(3, builtin.to[u64](bu))
+        let _ = self.us.set(4, builtin.to[u64](bu))
     }
 
-    /// Shapes input paragraph with `AtomicChip` `InlineBoxSpec`s, computes box-aware IME candidate
-    /// anchor, updates auto-height (`[min_height_px, max_height_px]`) & records single-canvas `RenderTape`.
+    pub fn set_selection_bytes(self, anchor_byte: u32, focus_byte: u32) -> void {
+        let n = builtin.lossy_to[u32](byte_len(self.str_v.index_get(0)))
+        let a = if anchor_byte <= n { anchor_byte } else { n }
+        let f = if focus_byte <= n { focus_byte } else { n }
+        let s = if a < f { a } else { f }
+        let e = if a < f { f } else { a }
+        let _ = self.us.set(2, builtin.to[u64](f))
+        let _ = self.us.set(3, builtin.to[u64](s))
+        let _ = self.us.set(4, builtin.to[u64](e))
+    }
+
+    /// Hit-tests local surface coordinates `(local_x, local_y)` and moves caret to the hit byte offset.
     @io
-    pub fn layout_and_paint(
-        self,
-        node_world_bounds: Rect,
-        viewport_bounds: Rect,
-        theme: SurfaceThemeTokens,
-    ) -> RichInputSnapshot {
-        let mut raw = ris_load(self.handle)
-        let tlen = builtin.lossy_to[u32](byte_len(raw.text))
-        let spans: [1]TextSpan = [TextSpan {
-            byte_range: ByteRange { start: 0, end: tlen },
-            font_token: 0,
-            font_size: raw.font_size_px,
-        }]
-        let mut bx_arr: [32]InlineBoxSpec = [
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-            InlineBoxSpec { byte_offset: 0, width: 0.0, ascent: 0.0, descent: 0.0 },
-        ]
-        let bx_n = if raw.chips.len() < 32 { raw.chips.len() } else { 32 }
+    pub fn hit_test_caret(self, local_x: f32, local_y: f32) -> u32 {
+        let width_px = self.fs.index_get(0)
+        let pad = self.fs.index_get(1)
+        let font_px = self.fs.index_get(2)
+        let scroll_y = self.fs.index_get(7)
+        let cur_text = self.str_v.index_get(0)
+        let tlen = builtin.lossy_to[u32](byte_len(cur_text))
+        let sp_vec = Vec[ParaTextSpan].new()
+        defer sp_vec.destroy()
+        if tlen > 0 {
+            sp_vec.push(ParaTextSpan {
+                byte_range: ParaByteRange { start: 0, end: tlen },
+                font_size: font_px,
+            })
+        }
+        let bx_vec = Vec[ParaInlineBoxSpec].with_capacity(self.chips.len())
+        defer bx_vec.destroy()
         let mut bi: i64 = 0
-        while bi < bx_n {
-            let ch = raw.chips.index_get(bi)
-            bx_arr[bi] = InlineBoxSpec {
+        while bi < self.chips.len() {
+            let ch = self.chips.index_get(bi)
+            bx_vec.push(ParaInlineBoxSpec {
                 byte_offset: ch.byte_offset,
                 width: ch.width,
                 ascent: ch.ascent,
                 descent: ch.descent,
+            })
+            bi = bi + 1
+        }
+        let wrap_w = if width_px - pad * 2.0 > 32.0 { width_px - pad * 2.0 } else { 32.0 }
+        let strut = ParaStrutMetrics { min_ascent: font_px * 0.9, min_descent: font_px * 0.28, enabled: true }
+        let rev = builtin.lossy_to[u32](self.us.index_get(1))
+        let para = self.cache.shape_tiered(
+            PureParagraphCacheTier.TransientStream { revision: rev, slot_hint: 0 },
+            cur_text,
+            sp_vec,
+            bx_vec,
+            wrap_w,
+            strut,
+        ) catch { return 0 }
+        let hit_b = para.hit_test_point(local_x - pad, local_y - pad + scroll_y)
+        let _ = self.us.set(2, builtin.to[u64](hit_b))
+        let _ = self.us.set(3, builtin.to[u64](hit_b))
+        let _ = self.us.set(4, builtin.to[u64](hit_b))
+        return hit_b
+    }
+
+    /// Shapes input paragraph with `AtomicChip` `ParaInlineBoxSpec`s + optional IME preedit composition,
+    /// computes `PureBoxAwareImeGeometry`, updates auto-height (`[min_height_px, max_height_px]`),
+    /// and draws into `painter: Painter`.
+    @io
+    pub fn paint_input(
+        self,
+        painter: Painter,
+        node_world_bounds: SurfaceRect,
+        viewport_bounds: SurfaceRect,
+        theme: SurfaceThemeTokens,
+    ) -> RichInputSnapshot {
+        let base_text = self.str_v.index_get(0)
+        let ghost_text = self.str_v.index_get(1)
+        let preedit = self.str_v.index_get(2)
+        let width_px = self.fs.index_get(0)
+        let padding_px = self.fs.index_get(1)
+        let font_size_px = self.fs.index_get(2)
+        let min_height_px = self.fs.index_get(3)
+        let max_height_px = self.fs.index_get(4)
+        let mut scroll_y = self.fs.index_get(7)
+
+        let caret_byte = builtin.lossy_to[u32](self.us.index_get(2))
+        let sel_start_byte = builtin.lossy_to[u32](self.us.index_get(3))
+        let sel_end_byte = builtin.lossy_to[u32](self.us.index_get(4))
+        let ime_cur = builtin.lossy_to[u32](self.us.index_get(5))
+        let rev = builtin.lossy_to[u32](self.us.index_get(1))
+
+        let pre_len_i64 = byte_len(preedit)
+        let pre_len_u32 = builtin.lossy_to[u32](pre_len_i64)
+        let base_len_i64 = byte_len(base_text)
+        let c_i64 = if builtin.to[i64](caret_byte) <= base_len_i64 { builtin.to[i64](caret_byte) } else { base_len_i64 }
+        let display_text = if pre_len_i64 > 0 {
+            ris_slice_str(base_text, 0, c_i64) + preedit + ris_slice_str(base_text, c_i64, base_len_i64)
+        } else {
+            base_text
+        }
+        let disp_tlen = builtin.lossy_to[u32](byte_len(display_text))
+        let sp_vec = Vec[ParaTextSpan].new()
+        defer sp_vec.destroy()
+        if disp_tlen > 0 {
+            sp_vec.push(ParaTextSpan {
+                byte_range: ParaByteRange { start: 0, end: disp_tlen },
+                font_token: 0,
+                font_size: font_size_px,
+            })
+        }
+
+        let bx_n = self.chips.len()
+        let bx_vec = Vec[ParaInlineBoxSpec].with_capacity(bx_n)
+        defer bx_vec.destroy()
+        let mut bi: i64 = 0
+        while bi < bx_n {
+            let ch = self.chips.index_get(bi)
+            let shifted_off = if pre_len_u32 > 0 && ch.byte_offset > caret_byte {
+                ch.byte_offset + pre_len_u32
+            } else {
+                ch.byte_offset
             }
+            bx_vec.push(ParaInlineBoxSpec {
+                byte_offset: shifted_off,
+                width: ch.width,
+                ascent: ch.ascent,
+                descent: ch.descent,
+            })
             bi = bi + 1
         }
 
-        let wrap_w = if raw.width_px - raw.padding_px * 2.0 > 32.0 {
-            raw.width_px - raw.padding_px * 2.0
+        let wrap_w = if width_px - padding_px * 2.0 > 32.0 {
+            width_px - padding_px * 2.0
         } else {
             32.0
         }
-        let strut = StrutMetrics {
-            min_ascent: raw.font_size_px * 0.9,
-            min_descent: raw.font_size_px * 0.28,
+        let strut = ParaStrutMetrics {
+            min_ascent: font_size_px * 0.9,
+            min_descent: font_size_px * 0.28,
             enabled: true,
         }
-        let tier = ParagraphCacheTier.TransientStream { revision: raw.revision, slot_hint: 0 }
-        let sp_len: i64 = if tlen > 0 { 1 } else { 0 }
-        let para = raw.cache.shape_tiered(tier, raw.text, spans[0..sp_len], bx_arr[0..bx_n], wrap_w, strut) catch {
-            assert_msg(false, "RichInputSurface paragraph shape failed")
+        let tier = PureParagraphCacheTier.TransientStream { revision: rev, slot_hint: 0 }
+        let sp_len: i64 = sp_vec.len()
+        let para = self.cache.shape_tiered(tier, display_text, sp_vec, bx_vec, wrap_w, strut) catch {
             return RichInputSnapshot {
-                text: raw.text,
-                ghost_text: raw.ghost_text,
-                chip_count: raw.chips.len(),
-                caret_byte_offset: raw.caret_byte,
+                text: base_text,
+                ghost_text: ghost_text,
+                ime_preedit: preedit,
+                chip_count: self.chips.len(),
+                caret_byte_offset: caret_byte,
                 caret_utf16_offset: 0,
-                clamped_height_px: raw.min_height_px,
-                content_height_px: raw.min_height_px,
+                clamped_height_px: min_height_px,
+                content_height_px: min_height_px,
                 internal_scroll_y: 0.0,
-                ime_geometry: BoxAwareImeGeometry {
-                    paragraph_bounds: Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
-                    caret_rect: Rect { x: 0.0, y: 0.0, w: 1.0, h: raw.font_size_px },
-                    ime_candidate_anchor: Rect { x: node_world_bounds.x, y: node_world_bounds.y, w: 1.0, h: raw.font_size_px },
+                ime_geometry: PureBoxAwareImeGeometry {
+                    paragraph_bounds: SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+                    caret_rect: SurfaceRect { x: 0.0, y: 0.0, w: 1.5, h: font_size_px },
+                    ime_candidate_anchor: SurfaceRect {
+                        x: node_world_bounds.x,
+                        y: node_world_bounds.y,
+                        w: 1.5,
+                        h: font_size_px,
+                    },
                     selection_rect_count: 0,
                     line_count: 1,
                 },
@@ -413,20 +506,21 @@ impl RichInputSurface {
         }
 
         let pb = para.bounds()
-        let content_h = ris_max_f32(raw.min_height_px, pb.h + raw.padding_px * 2.0)
-        let clamped_h = ris_min_f32(raw.max_height_px, content_h)
-        raw.content_height_px = content_h
-        raw.clamped_height_px = clamped_h
+        let content_h = ris_max_f32(min_height_px, pb.h + padding_px * 2.0)
+        let clamped_h = ris_min_f32(max_height_px, content_h)
+        let _ = self.fs.set(5, clamped_h)
+        let _ = self.fs.set(6, content_h)
 
-        let caret_u16 = utf8_byte_to_utf16_offset(raw.text, raw.caret_byte)
-        let sel_s_u16 = utf8_byte_to_utf16_offset(raw.text, raw.sel_start_byte)
-        let sel_e_u16 = utf8_byte_to_utf16_offset(raw.text, raw.sel_end_byte)
+        let effective_caret_byte = if pre_len_u32 > 0 { caret_byte + ime_cur } else { caret_byte }
+        let caret_u16 = utf8_byte_to_utf16_offset(display_text, effective_caret_byte)
+        let base_caret_u16 = utf8_byte_to_utf16_offset(base_text, caret_byte)
+        let sel_s_u16 = utf8_byte_to_utf16_offset(base_text, sel_start_byte)
+        let sel_e_u16 = utf8_byte_to_utf16_offset(base_text, sel_end_byte)
 
-        // If content exceeds `max_height_px`, auto-scroll so caret stays visible inside `[scroll_y, scroll_y + inner_h]`
-        let mut cm_raw = para.caret_metrics(caret_u16, false)
+        let mut cm_raw = para.caret_metrics(caret_u16, true)
         let mut cbi: i64 = 0
         while cbi < bx_n {
-            if raw.chips.index_get(cbi).byte_offset == raw.caret_byte {
+            if self.chips.index_get(cbi).byte_offset == caret_byte && pre_len_u32 == 0 {
                 let cbr = para.inline_box_rect(builtin.lossy_to[usize](cbi))
                 if cbr.x + cbr.w > cm_raw.rect.x {
                     cm_raw.rect.x = cbr.x + cbr.w
@@ -435,134 +529,232 @@ impl RichInputSurface {
             }
             cbi = cbi + 1
         }
-        let inner_h = clamped_h - raw.padding_px * 2.0
-        if content_h > raw.max_height_px && inner_h > 4.0 {
-            if cm_raw.rect.y + cm_raw.rect.h > raw.scroll_y + inner_h {
-                raw.scroll_y = (cm_raw.rect.y + cm_raw.rect.h) - inner_h
-            } else if cm_raw.rect.y < raw.scroll_y {
-                raw.scroll_y = cm_raw.rect.y
+
+        let inner_h = clamped_h - padding_px * 2.0
+        if content_h > max_height_px && inner_h > 4.0 {
+            if cm_raw.rect.y + cm_raw.rect.h > scroll_y + inner_h {
+                scroll_y = (cm_raw.rect.y + cm_raw.rect.h) - inner_h
+            } else if cm_raw.rect.y < scroll_y {
+                scroll_y = cm_raw.rect.y
             }
         } else {
-            raw.scroll_y = 0.0
+            scroll_y = 0.0
         }
+        let _ = self.fs.set(7, scroll_y)
 
-        let content_world = Rect {
-            x: node_world_bounds.x + raw.padding_px,
-            y: node_world_bounds.y + raw.padding_px,
+        let content_world = SurfaceRect {
+            x: node_world_bounds.x + padding_px,
+            y: node_world_bounds.y + padding_px,
             w: wrap_w,
             h: inner_h,
         }
-        // note: trailing_affinity = true so caret sits to the RIGHT of any `AtomicChip` inserted at `caret_byte`!
-        let mut ime = compute_box_aware_ime_geometry(
+        let mut ime = compute_pure_box_aware_ime_geometry(
             para,
             caret_u16,
             true,
             sel_s_u16,
             sel_e_u16,
             0.0,
-            raw.scroll_y,
+            scroll_y,
             content_world,
             viewport_bounds,
         )
-        // Ensure `caret_rect` reflects `trailing_affinity = true` past zero-width inline chip boxes
-        ime.caret_rect = Rect {
+        ime.caret_rect = SurfaceRect {
             x: cm_raw.rect.x,
             y: cm_raw.rect.y,
             w: ris_max_f32(1.5, cm_raw.rect.w),
             h: cm_raw.rect.h,
         }
         let mut ax = content_world.x + ime.caret_rect.x
-        let mut ay = content_world.y - raw.scroll_y + ime.caret_rect.y + ime.caret_rect.h
+        let mut ay = content_world.y - scroll_y + ime.caret_rect.y + ime.caret_rect.h
         if viewport_bounds.w > 2.0 && viewport_bounds.h > 2.0 {
             ax = ris_min_f32(ris_max_f32(ax, viewport_bounds.x), viewport_bounds.x + viewport_bounds.w - 2.0)
             ay = ris_min_f32(ris_max_f32(ay, viewport_bounds.y), viewport_bounds.y + viewport_bounds.h - 2.0)
         }
-        ime.ime_candidate_anchor = Rect { x: ax, y: ay, w: ime.caret_rect.w, h: ime.caret_rect.h }
+        ime.ime_candidate_anchor = SurfaceRect { x: ax, y: ay, w: ime.caret_rect.w, h: ime.caret_rect.h }
 
-        // Record single-canvas RenderTape (background + paragraph + AtomicChip pills + GhostText + Caret)
-        let ctx = raw.canvas.context()
-        ctx.reset()
-        ctx.begin_path()
-        ctx.rounded_rect(
-            CanvasValue.literal(0.0),
-            CanvasValue.literal(0.0),
-            CanvasValue.literal(raw.width_px),
-            CanvasValue.literal(clamped_h),
-            CanvasValue.literal(8.0),
-        )
-        ctx.set_fill_color(ris_rgba(theme.code_bg_rgba))
-        ctx.fill(FillRule.NonZero)
+        // Draw rounded container + selection + paragraph + AtomicChip pills + IME underline + GhostText + Caret
+        let box_rr = RRect.uniform(SurfaceRect { x: 0.0, y: 0.0, w: width_px, h: clamped_h }, 8.0)
+        painter.draw_rrect(box_rr, Paint.fill(theme.code_bg_rgba))
+        painter.draw_rrect(box_rr, Paint.stroke_inside(0x334155cc, 1.0))
+
+        if sel_e_u16 > sel_s_u16 && pre_len_u32 == 0 {
+            let srects = para.selection_rects(sel_s_u16, sel_e_u16)
+            let mut si: i64 = 0
+            while si < srects.len() {
+                let sr = srects.index_get(si)
+                painter.draw_rect(
+                    SurfaceRect {
+                        x: padding_px + sr.x,
+                        y: padding_px - scroll_y + sr.y,
+                        w: sr.w,
+                        h: sr.h,
+                    },
+                    Paint.fill(theme.selection_rgba),
+                )
+                si = si + 1
+            }
+            srects.destroy()
+        }
 
         if sp_len > 0 {
-            let fg_arr: [1]CanvasColor = [ris_rgba(theme.fg_rgba)]
-            ctx.draw_paragraph_colors(
-                para,
-                CanvasValue.literal(raw.padding_px),
-                CanvasValue.literal(raw.padding_px - raw.scroll_y),
-                fg_arr[0..1],
-            ) catch {}
+            para.draw(painter, padding_px, padding_px - scroll_y, theme.fg_rgba)
         }
 
         bi = 0
         while bi < bx_n {
-            let ch = raw.chips.index_get(bi)
+            let ch = self.chips.index_get(bi)
             let br = para.inline_box_rect(builtin.lossy_to[usize](bi))
-            let cx = raw.padding_px + br.x
-            let cy = raw.padding_px - raw.scroll_y + br.y
-            ctx.begin_path()
-            ctx.rounded_rect(
-                CanvasValue.literal(cx),
-                CanvasValue.literal(cy),
-                CanvasValue.literal(br.w),
-                CanvasValue.literal(br.h),
-                CanvasValue.literal(4.0),
-            )
-            ctx.set_fill_color(ris_rgba(ch.bg_rgba))
-            ctx.fill(FillRule.NonZero)
-            ctx.set_fill_color(ris_rgba(ch.fg_rgba))
-            ctx.draw_text(
-                ch.label,
-                CanvasValue.literal(cx + 4.0),
-                CanvasValue.literal(cy + ch.ascent),
-                CanvasFont { family: "sans-serif", size: CanvasValue.literal(raw.font_size_px * 0.86) },
-            ) catch {}
+            let cx = padding_px + br.x
+            let cy = padding_px - scroll_y + br.y
+            let chip_rr = RRect.uniform(SurfaceRect { x: cx, y: cy, w: br.w, h: br.h }, 4.0)
+            painter.draw_rrect(chip_rr, Paint.fill(ch.bg_rgba))
+            if byte_len(ch.label) > 0 {
+                let cruns = self.cache.shaper().shape_line(ch.label)
+                if cruns.len() > 0 {
+                    painter.draw_shaped_run(cruns.index_get(0), cx + 4.0, cy + 1.0, ch.fg_rgba)
+                }
+                destroy_shaped_runs(cruns)
+            }
             bi = bi + 1
         }
 
-        if byte_len(raw.ghost_text) > 0 {
-            ctx.set_fill_color(ris_rgba(theme.muted_rgba))
-            ctx.draw_text(
-                raw.ghost_text,
-                CanvasValue.literal(raw.padding_px + ime.caret_rect.x + 2.0),
-                CanvasValue.literal(raw.padding_px - raw.scroll_y + cm_raw.baseline),
-                CanvasFont { family: "sans-serif", size: CanvasValue.literal(raw.font_size_px) },
-            ) catch {}
+        // Active IME composition preedit underline
+        if pre_len_u32 > 0 {
+            let pre_rects = para.selection_rects_for_range(caret_byte, caret_byte + pre_len_u32)
+            let mut pri: i64 = 0
+            while pri < pre_rects.len() {
+                let pr = pre_rects.index_get(pri)
+                painter.draw_rect(
+                    SurfaceRect {
+                        x: padding_px + pr.x,
+                        y: padding_px - scroll_y + pr.y + pr.h - 2.0,
+                        w: pr.w,
+                        h: 1.5,
+                    },
+                    Paint.fill(theme.accent_rgba),
+                )
+                pri = pri + 1
+            }
+            pre_rects.destroy()
+        }
+
+        if byte_len(ghost_text) > 0 {
+            let gruns = self.cache.shaper().shape_line(ghost_text)
+            if gruns.len() > 0 {
+                painter.draw_shaped_run(
+                    gruns.index_get(0),
+                    padding_px + ime.caret_rect.x + 2.0,
+                    padding_px - scroll_y + ime.caret_rect.y,
+                    theme.muted_rgba,
+                )
+            }
+            destroy_shaped_runs(gruns)
         }
 
         // Caret beam
-        ctx.begin_path()
-        ctx.rect(
-            CanvasValue.literal(raw.padding_px + ime.caret_rect.x),
-            CanvasValue.literal(raw.padding_px - raw.scroll_y + ime.caret_rect.y),
-            CanvasValue.literal(1.5),
-            CanvasValue.literal(ime.caret_rect.h),
+        painter.draw_rect(
+            SurfaceRect {
+                x: padding_px + ime.caret_rect.x,
+                y: padding_px - scroll_y + ime.caret_rect.y,
+                w: 1.5,
+                h: ime.caret_rect.h,
+            },
+            Paint.fill(theme.accent_rgba),
         )
-        ctx.set_fill_color(ris_rgba(theme.accent_rgba))
-        ctx.fill(FillRule.NonZero)
-
-        let _ = raw.canvas.repaint() catch { 0 }
-        ris_store(self.handle, raw)
 
         return RichInputSnapshot {
-            text: raw.text,
-            ghost_text: raw.ghost_text,
-            chip_count: raw.chips.len(),
-            caret_byte_offset: raw.caret_byte,
-            caret_utf16_offset: caret_u16,
+            text: base_text,
+            ghost_text: ghost_text,
+            ime_preedit: preedit,
+            chip_count: self.chips.len(),
+            caret_byte_offset: caret_byte,
+            caret_utf16_offset: base_caret_u16,
             clamped_height_px: clamped_h,
             content_height_px: content_h,
-            internal_scroll_y: raw.scroll_y,
+            internal_scroll_y: scroll_y,
             ime_geometry: ime,
         }
+    }
+
+    @io
+    pub fn record_input(
+        self,
+        node_world_bounds: SurfaceRect,
+        viewport_bounds: SurfaceRect,
+        theme: SurfaceThemeTokens,
+    ) -> Result[(PaintRecording, RichInputSnapshot), PaintError] {
+        let painter = Painter.create(self.fs.index_get(0), self.fs.index_get(4))?
+        let snap = self.paint_input(painter, node_world_bounds, viewport_bounds, theme)
+        let rec = painter.finish()?
+        let _ = self.us.set(6, builtin.lossy_to[u64](rec.tape_len()))
+        return Ok((rec, snap))
+    }
+
+    @io
+    pub fn layout_and_paint(
+        self,
+        node_world_bounds: SurfaceRect,
+        viewport_bounds: SurfaceRect,
+        theme: SurfaceThemeTokens,
+    ) -> RichInputSnapshot {
+        let res = self.record_input(node_world_bounds, viewport_bounds, theme)
+        match res {
+            Ok(pair) => {
+                let (rec, snap) = pair
+                rec.destroy()
+                return snap
+            },
+            Err(_) => {
+                let min_h = self.fs.index_get(3)
+                return RichInputSnapshot {
+                    text: self.text(),
+                    ghost_text: self.ghost_text(),
+                    ime_preedit: self.ime_preedit(),
+                    chip_count: self.chip_count(),
+                    caret_byte_offset: self.caret_byte_offset(),
+                    caret_utf16_offset: 0,
+                    clamped_height_px: min_h,
+                    content_height_px: min_h,
+                    internal_scroll_y: 0.0,
+                    ime_geometry: PureBoxAwareImeGeometry {},
+                }
+            },
+        }
+    }
+
+    pub fn canvas_props(self) -> CanvasProps {
+        let txt = self.text()
+        let w = self.width_px()
+        let h = self.clamped_height_px()
+        return CanvasProps {
+            virtual_accessibility: Some(|| {
+                let item = VirtualAccessNode {
+                    stable_key: "rich-input",
+                    role: Role.TextBox,
+                    label: "Rich prompt input",
+                    value: txt,
+                    focused: true,
+                    bounds_in_surface: AccessibilityBounds { x: 0.0, y: 0.0, w: w, h: h },
+                }
+                return ListItems[VirtualAccessNode] {
+                    len: 1,
+                    at: |_: i64| item,
+                }
+            }),
+        }
+    }
+}
+
+pub fn rich_input_paint_component() -> PaintComponent[RichInputPaintProps] {
+    return PaintComponent[RichInputPaintProps] {
+        measure: |p: RichInputPaintProps| Extent {
+            width: builtin.lossy_to[i32](p.surface.width_px()),
+            height: builtin.lossy_to[i32](p.surface.clamped_height_px()),
+        },
+        surface: |p: RichInputPaintProps| p.surface.canvas_props(),
+        draw: |p: RichInputPaintProps, _sz: Extent, pt: Painter| {
+            let _ = p.surface.paint_input(pt, p.node_world_bounds, p.viewport_bounds, p.theme)
+        },
     }
 }

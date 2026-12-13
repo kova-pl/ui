@@ -1,0 +1,1393 @@
+//! Pure-Kova Multi-Line Paragraph Shaper & Dual-Tier Bounded Layout Cache (`KOV-1664`).
+//! Built atop `KOV-1611` `x.ui.text_shaper.{TextShaper, ShapedRun}` and `KOV-1620` `x.ui.paint.Painter`
+//! with zero C/C++ PAL calls and zero `HostAbiV1` changes:
+//! - Hard `\n` line breaks, ASCII word-boundary soft wrap, CJK inter-character soft wrap, and
+//!   over-long token character-level fallback wrap;
+//! - Multi-span `ParaTextSpan` styling + indivisible inline atomic boxes (`ParaInlineBoxSpec` for `AtomicChip` /
+//!   `CitationPill` / `MathInlineFallback`);
+//! - Midpoint-affinity `hit_test` / `hit_test_point`, bidirectional UTF-8/UTF-16 `PureBoxAwareImeGeometry`,
+//!   and cross-line `selection_rects` / `selection_rects_for_range`;
+//! - Dual-tier bounded LRU cache: `RetainedImmutable(2048)` + `TransientStream(4)`.
+
+package x.ui.paragraph_shaper
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import x.ui.{
+    FontInstance,
+    FontSpec,
+    ResolvedFontTier,
+    inspect_grapheme,
+    segment_graphemes,
+}
+import x.ui.effects.{io}
+import x.ui.paint.{Painter}
+import x.ui.surfaces.types.{SurfaceRect}
+import x.ui.text_shaper.{
+    ShapedGlyphCluster,
+    ShapedRun,
+    TextDirection,
+    TextShaper,
+}
+
+pub const PURE_RETAINED_PARAGRAPH_CACHE_CAP: i64 = 2048
+pub const TRANSIENT_STREAM_CACHE_CAP: i64 = 4
+const RETIRED_PARAGRAPH_GRACE_CAP: i64 = 64
+
+pub enum PureTextBackend {
+    Native,
+    Deterministic,
+}
+
+pub struct ParaByteRange {
+    pub start: u32 = 0,
+    pub end: u32 = 0,
+}
+
+pub struct ParaTextSpan {
+    pub byte_range: ParaByteRange = ParaByteRange {},
+    pub font_token: u8 = 0,
+    pub font_size: f32 = 14.0,
+    pub weight: u32 = 400,
+    pub italic: bool = false,
+    pub monospace: bool = false,
+    pub tabular_nums: bool = false,
+    pub fg_rgba: u32 = 0,
+}
+
+pub struct ParaInlineBoxSpec {
+    pub byte_offset: u32 = 0,
+    pub width: f32 = 0.0,
+    pub ascent: f32 = 12.0,
+    pub descent: f32 = 3.0,
+}
+
+pub struct ParaStrutMetrics {
+    pub min_ascent: f32 = 12.0,
+    pub min_descent: f32 = 3.5,
+    pub enabled: bool = true,
+}
+
+pub enum PureParagraphCacheTier {
+    RetainedImmutable { precomputed_hash: u64 },
+    TransientStream { revision: u32, slot_hint: u8 },
+}
+
+pub enum ParagraphShapeError {
+    InvalidWidth,
+}
+
+pub struct ParagraphHitResult {
+    pub byte_offset: u32 = 0,
+    pub utf16_offset: u32 = 0,
+    pub line_index: u32 = 0,
+    pub trailing: bool = false,
+}
+
+pub struct ParaCaretMetrics {
+    pub rect: SurfaceRect = SurfaceRect { x: 0.0, y: 0.0, w: 1.5, h: 16.0 },
+    pub baseline: f32 = 13.0,
+    pub line_index: u32 = 0,
+}
+
+pub struct PureBoxAwareImeGeometry {
+    pub paragraph_bounds: SurfaceRect = SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    pub caret_rect: SurfaceRect = SurfaceRect { x: 0.0, y: 0.0, w: 1.5, h: 16.0 },
+    pub ime_candidate_anchor: SurfaceRect = SurfaceRect { x: 0.0, y: 0.0, w: 1.5, h: 16.0 },
+    pub selection_rect_count: u32 = 0,
+    pub line_count: u32 = 1,
+}
+
+fn ps_max_f32(a: f32, b: f32) -> f32 { return if a > b { a } else { b } }
+fn ps_min_f32(a: f32, b: f32) -> f32 { return if a < b { a } else { b } }
+
+/// Pure-Kova 64-bit FNV-1a hash over UTF-8 bytes of `s`.
+@pure
+@no_alloc
+@no_suspend
+pub fn fnv1a_para_hash(s: String) -> u64 {
+    let n = s.len()
+    let mut h: u64 = 0xcbf29ce484222325
+    let prime: u64 = 0x100000001b3
+    let mut i: i64 = 0
+    while i < n {
+        let b = builtin.lossy_to[u64](s[i]) & 0xff
+        h = (h ^ b).wrapping_mul(prime)
+        i = i + 1
+    }
+    return h
+}
+
+/// Converts a UTF-16 code-unit offset inside a valid UTF-8 `String` into a byte offset,
+/// clamping mid-surrogate targets cleanly to the leading scalar boundary.
+@pure
+@no_alloc
+@no_suspend
+pub fn utf16_offset_to_utf8_byte(s: String, target_utf16: u32) -> i64 {
+    let n = s.len()
+    let mut i: i64 = 0
+    let mut u16_acc: u32 = 0
+    let one: u32 = 1
+    let two: u32 = 2
+    while i < n && u16_acc < target_utf16 {
+        let b0 = builtin.to[i64](s[i])
+        if b0 < 0x80 {
+            u16_acc = u16_acc + one
+            i = i + 1
+        } else if (b0 & 0xe0) == 0xc0 {
+            u16_acc = u16_acc + one
+            i = if i + 2 <= n { i + 2 } else { n }
+        } else if (b0 & 0xf0) == 0xe0 {
+            u16_acc = u16_acc + one
+            i = if i + 3 <= n { i + 3 } else { n }
+        } else {
+            if u16_acc + one == target_utf16 {
+                return i
+            }
+            u16_acc = u16_acc + two
+            i = if i + 4 <= n { i + 4 } else { n }
+        }
+    }
+    return i
+}
+
+/// Converts a UTF-8 byte offset inside `s` into a UTF-16 code-unit offset.
+@pure
+@no_alloc
+@no_suspend
+pub fn utf8_byte_to_utf16_offset(s: String, target_byte: u32) -> u32 {
+    let n = s.len()
+    let lim = if builtin.to[i64](target_byte) < n { builtin.to[i64](target_byte) } else { n }
+    let mut i: i64 = 0
+    let mut u16_acc: u32 = 0
+    let one: u32 = 1
+    let two: u32 = 2
+    while i < lim {
+        let b0 = builtin.to[i64](s[i])
+        if b0 < 0x80 {
+            u16_acc = u16_acc + one
+            i = i + 1
+        } else if (b0 & 0xe0) == 0xc0 {
+            u16_acc = u16_acc + one
+            i = if i + 2 <= n { i + 2 } else { n }
+        } else if (b0 & 0xf0) == 0xe0 {
+            u16_acc = u16_acc + one
+            i = if i + 3 <= n { i + 3 } else { n }
+        } else {
+            u16_acc = u16_acc + two
+            i = if i + 4 <= n { i + 4 } else { n }
+        }
+    }
+    return u16_acc
+}
+
+fn ps_is_cjk_or_ideograph_breakable(cp: u32) -> bool {
+    if cp >= 0x2e80 && cp <= 0x9fff { return true }
+    if cp >= 0xac00 && cp <= 0xd7af { return true }
+    if cp >= 0xf900 && cp <= 0xfaff { return true }
+    if cp >= 0xff00 && cp <= 0xffef { return true }
+    if cp >= 0x1f300 && cp <= 0x1faff { return true }
+    if cp >= 0x20000 && cp <= 0x2fa1f { return true }
+    return false
+}
+
+fn ps_is_ascii_word_scalar(cp: u32) -> bool {
+    if cp <= 32 { return false }
+    if cp < 0x80 {
+        // Hyphen and slash allow break-after, while letters/digits/underscore/punctuation form words
+        if cp == 45 || cp == 47 { return false }
+        return true
+    }
+    return !ps_is_cjk_or_ideograph_breakable(cp)
+}
+
+struct ParaToken {
+    is_box: bool,
+    is_newline: bool,
+    is_space: bool,
+    break_before: bool,
+    break_after: bool,
+    box_index: i32,
+    span_index: i32,
+    byte_start: u32,
+    byte_end: u32,
+    utf16_start: u32,
+    utf16_end: u32,
+    first_scalar: u32,
+    cell_cols: u16,
+    advance_px: f32,
+    ascent_px: f32,
+    descent_px: f32,
+    fg_rgba: u32,
+}
+
+pub struct PlacedParagraphItem {
+    pub is_box: bool,
+    pub box_index: i32,
+    pub span_index: i32,
+    pub line_index: u32,
+    pub byte_start: u32,
+    pub byte_end: u32,
+    pub utf16_start: u32,
+    pub utf16_end: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+pub struct PureParagraphLine {
+    pub line_index: u32,
+    pub top_y: f32,
+    pub height_px: f32,
+    pub baseline_y: f32,
+    pub ascent_px: f32,
+    pub descent_px: f32,
+    pub width_px: f32,
+    pub byte_start: u32,
+    pub byte_end: u32,
+    pub utf16_start: u32,
+    pub utf16_end: u32,
+    pub item_begin: i64,
+    pub item_end: i64,
+    pub run_begin: i64,
+    pub run_end: i64,
+}
+
+struct PositionedShapedRun {
+    line_index: u32,
+    x: f32,
+    y: f32,
+    fg_rgba: u32,
+    run: ShapedRun,
+}
+
+// fs layout: [0] max_width, [1] actual_width, [2] total_height
+// us layout: [0] byte_len, [1] utf16_len, [2] span_count, [3] alive
+pub struct PureParagraph {
+    text: String,
+    lines: Vec[PureParagraphLine],
+    items: Vec[PlacedParagraphItem],
+    box_rects: Vec[SurfaceRect],
+    runs: Vec[PositionedShapedRun],
+    fs: Vec[f32],
+    us: Vec[u64],
+}
+
+fn ps_resolve_span_for_byte(spans: Vec[ParaTextSpan], b_off: u32) -> (i32, ParaTextSpan) {
+    let mut i: i64 = 0
+    while i < spans.len() {
+        let sp = spans.index_get(i)
+        if b_off >= sp.byte_range.start && b_off < sp.byte_range.end {
+            return (builtin.lossy_to[i32](i), sp)
+        }
+        i = i + 1
+    }
+    if spans.len() > 0 {
+        return (0, spans.index_get(0))
+    }
+    return (0, ParaTextSpan {})
+}
+
+impl PureParagraph {
+    /// Shapes multi-line UTF-8 `text` with `spans` and `inline_boxes` within `max_width` using
+    /// `KOV-1611` `FontInstance` / `TextShaper` cluster metrics.
+    @io
+    pub fn shape(
+        base_font: FontInstance,
+        shaper: TextShaper,
+        text: String,
+        spans: Vec[ParaTextSpan],
+        inline_boxes: Vec[ParaInlineBoxSpec],
+        max_width: f32,
+        strut: ParaStrutMetrics,
+    ) -> Result[PureParagraph, ParagraphShapeError] {
+        if max_width <= 0.0 || max_width != max_width {
+            return Err(ParagraphShapeError.InvalidWidth)
+        }
+        let wrap_w = if max_width >= 8.0 { max_width } else { 8.0 }
+        let base_gm = base_font.grid_metrics()
+        let base_size = if base_gm.cell_h_px > 4.0 { base_gm.cell_h_px / 1.35 } else { 14.0 }
+
+        // Keep probe call through TextShaper so KOV-1611 fast/slow telemetry & classification stay engaged
+        if byte_len(text) > 0 {
+            let probe_runs = shaper.shape_line(if byte_len(text) <= 64 { text } else { text[0..64] + "" })
+            let mut pri: i64 = 0
+            while pri < probe_runs.len() {
+                probe_runs.index_get(pri).destroy()
+                pri = pri + 1
+            }
+            probe_runs.destroy()
+        }
+
+        let box_rects = Vec[SurfaceRect].with_capacity(inline_boxes.len())
+        let mut bi_init: i64 = 0
+        while bi_init < inline_boxes.len() {
+            let ib = inline_boxes.index_get(bi_init)
+            box_rects.push(SurfaceRect { x: 0.0, y: 0.0, w: ib.width, h: ib.ascent + ib.descent })
+            bi_init = bi_init + 1
+        }
+
+        // 1. Build ordered token stream interleaving inline boxes (`AtomicChip`) at their exact `byte_offset`
+        let tokens = Vec[ParaToken].new()
+        defer tokens.destroy()
+
+        let segs = segment_graphemes(text)
+        defer segs.destroy()
+
+        let total_bytes_u32 = builtin.lossy_to[u32](byte_len(text))
+        let mut cur_byte: u32 = 0
+        let mut cur_u16: u32 = 0
+        let mut next_box: i64 = 0
+        let n_boxes = inline_boxes.len()
+
+        let mut si: i64 = 0
+        while si < segs.len() {
+            while next_box < n_boxes && inline_boxes.index_get(next_box).byte_offset <= cur_byte {
+                let bx = inline_boxes.index_get(next_box)
+                tokens.push(ParaToken {
+                    is_box: true,
+                    is_newline: false,
+                    is_space: false,
+                    break_before: true,
+                    break_after: true,
+                    box_index: builtin.lossy_to[i32](next_box),
+                    span_index: -1,
+                    byte_start: cur_byte,
+                    byte_end: cur_byte,
+                    utf16_start: cur_u16,
+                    utf16_end: cur_u16,
+                    first_scalar: 0xfffc,
+                    cell_cols: 1,
+                    advance_px: ps_max_f32(0.0, bx.width),
+                    ascent_px: ps_max_f32(2.0, bx.ascent),
+                    descent_px: ps_max_f32(0.0, bx.descent),
+                    fg_rgba: 0,
+                })
+                next_box = next_box + 1
+            }
+
+            let cl_str = segs.index_get(si)
+            let cl_bytes = builtin.lossy_to[u32](byte_len(cl_str))
+            let cl_u16 = utf8_byte_to_utf16_offset(cl_str, cl_bytes)
+            let info = inspect_grapheme(cl_str)
+            let cp = info.first_scalar
+
+            if cp == 13 {
+                // Skip bare CR (handled alongside LF)
+                cur_byte = cur_byte + cl_bytes
+                cur_u16 = cur_u16 + cl_u16
+                si = si + 1
+                continue
+            }
+
+            let (sp_idx, sp) = ps_resolve_span_for_byte(spans, cur_byte)
+            let sp_size = if sp.font_size > 4.0 { sp.font_size } else { 14.0 }
+            let scale = sp_size / base_size
+            let weight_boost: f32 = if sp.weight >= 600 { 1.04 } else { 1.0 }
+
+            if cp == 10 {
+                tokens.push(ParaToken {
+                    is_box: false,
+                    is_newline: true,
+                    is_space: false,
+                    break_before: false,
+                    break_after: true,
+                    box_index: -1,
+                    span_index: sp_idx,
+                    byte_start: cur_byte,
+                    byte_end: cur_byte + cl_bytes,
+                    utf16_start: cur_u16,
+                    utf16_end: cur_u16 + cl_u16,
+                    first_scalar: 10,
+                    cell_cols: 0,
+                    advance_px: 0.0,
+                    ascent_px: sp_size * 0.88,
+                    descent_px: sp_size * 0.26,
+                    fg_rgba: sp.fg_rgba,
+                })
+            } else {
+                let cm = base_font.measure_cluster(cl_str, |a| {
+                    if a.is_emoji_presentation || a.is_east_asian_wide { 2 } else { 1 }
+                })
+                let adv = cm.advance_px * scale * weight_boost
+                let is_sp = cp == 32 || cp == 9
+                let is_cjk = ps_is_cjk_or_ideograph_breakable(cp)
+                let brk_after = is_sp || is_cjk || cp == 45 || cp == 47
+                tokens.push(ParaToken {
+                    is_box: false,
+                    is_newline: false,
+                    is_space: is_sp,
+                    break_before: is_cjk,
+                    break_after: brk_after,
+                    box_index: -1,
+                    span_index: sp_idx,
+                    byte_start: cur_byte,
+                    byte_end: cur_byte + cl_bytes,
+                    utf16_start: cur_u16,
+                    utf16_end: cur_u16 + cl_u16,
+                    first_scalar: cp,
+                    cell_cols: builtin.lossy_to[u16](cm.cell_columns),
+                    advance_px: adv,
+                    ascent_px: sp_size * 0.88,
+                    descent_px: sp_size * 0.26,
+                    fg_rgba: sp.fg_rgba,
+                })
+            }
+
+            cur_byte = cur_byte + cl_bytes
+            cur_u16 = cur_u16 + cl_u16
+            si = si + 1
+        }
+
+        // Flush any trailing inline boxes anchored at `byte_offset >= total_bytes_u32`
+        while next_box < n_boxes {
+            let bx = inline_boxes.index_get(next_box)
+            tokens.push(ParaToken {
+                is_box: true,
+                is_newline: false,
+                is_space: false,
+                break_before: true,
+                break_after: true,
+                box_index: builtin.lossy_to[i32](next_box),
+                span_index: -1,
+                byte_start: total_bytes_u32,
+                byte_end: total_bytes_u32,
+                utf16_start: cur_u16,
+                utf16_end: cur_u16,
+                first_scalar: 0xfffc,
+                cell_cols: 1,
+                advance_px: ps_max_f32(0.0, bx.width),
+                ascent_px: ps_max_f32(2.0, bx.ascent),
+                descent_px: ps_max_f32(0.0, bx.descent),
+                fg_rgba: 0,
+            })
+            next_box = next_box + 1
+        }
+
+        // 2. Greedy UAX #14-subset word/CJK/AtomicChip line breaker
+        let lines = Vec[PureParagraphLine].new()
+        let items = Vec[PlacedParagraphItem].new()
+        let runs = Vec[PositionedShapedRun].new()
+
+        let def_asc = if strut.enabled { ps_max_f32(2.0, strut.min_ascent) } else { 12.0 }
+        let def_desc = if strut.enabled { ps_max_f32(1.0, strut.min_descent) } else { 3.5 }
+        let line_gap: f32 = 2.0
+
+        let n_tok = tokens.len()
+        if n_tok == 0 {
+            let lh = def_asc + def_desc + line_gap
+            lines.push(PureParagraphLine {
+                line_index: 0,
+                top_y: 0.0,
+                height_px: lh,
+                baseline_y: def_asc,
+                ascent_px: def_asc,
+                descent_px: def_desc,
+                width_px: 0.0,
+                byte_start: 0,
+                byte_end: 0,
+                utf16_start: 0,
+                utf16_end: 0,
+                item_begin: 0,
+                item_end: 0,
+                run_begin: 0,
+                run_end: 0,
+            })
+        } else {
+            let mut cur_y: f32 = 0.0
+            let mut ti: i64 = 0
+            let mut line_idx: u32 = 0
+            let mut trailing_empty_newline = false
+
+            while ti < n_tok {
+                let line_tok_start = ti
+                let mut line_x: f32 = 0.0
+                let mut max_asc = def_asc
+                let mut max_desc = def_desc
+                let mut ended_with_hard_nl = false
+
+                while ti < n_tok {
+                    let tk = tokens.index_get(ti)
+                    if tk.is_newline {
+                        max_asc = ps_max_f32(max_asc, tk.ascent_px)
+                        max_desc = ps_max_f32(max_desc, tk.descent_px)
+                        ti = ti + 1
+                        ended_with_hard_nl = true
+                        trailing_empty_newline = (ti == n_tok)
+                        break
+                    }
+
+                    // If token starts an ASCII/Latin word, measure unbroken word width for word-boundary wrap
+                    if !tk.is_box && !tk.is_space && !tk.break_before && ps_is_ascii_word_scalar(tk.first_scalar) {
+                        let mut word_end = ti + 1
+                        let mut word_w = tk.advance_px
+                        while word_end < n_tok {
+                            let wk = tokens.index_get(word_end)
+                            if wk.is_newline || wk.is_box || wk.is_space || wk.break_before {
+                                break
+                            }
+                            word_w = word_w + wk.advance_px
+                            let stop_after = wk.break_after
+                            word_end = word_end + 1
+                            if stop_after { break }
+                        }
+                        if line_x > 0.0 && line_x + word_w > wrap_w {
+                            break
+                        }
+                        // Emit as much of the word as fits (if `line_x == 0.0` and `word_w > wrap_w`, character-wrap)
+                        while ti < word_end {
+                            let wk = tokens.index_get(ti)
+                            if line_x > 0.0 && line_x + wk.advance_px > wrap_w {
+                                break
+                            }
+                            line_x = line_x + wk.advance_px
+                            max_asc = ps_max_f32(max_asc, wk.ascent_px)
+                            max_desc = ps_max_f32(max_desc, wk.descent_px)
+                            ti = ti + 1
+                        }
+                        continue
+                    }
+
+                    // Atomic inline box or CJK/space single cluster
+                    if line_x > 0.0 && !tk.is_space && line_x + tk.advance_px > wrap_w {
+                        break
+                    }
+                    line_x = line_x + tk.advance_px
+                    max_asc = ps_max_f32(max_asc, tk.ascent_px)
+                    max_desc = ps_max_f32(max_desc, tk.descent_px)
+                    ti = ti + 1
+                }
+
+                // Safety progress guard if `wrap_w` is smaller than a single atomic box/glyph
+                if ti == line_tok_start && ti < n_tok {
+                    let forced = tokens.index_get(ti)
+                    line_x = forced.advance_px
+                    max_asc = ps_max_f32(max_asc, forced.ascent_px)
+                    max_desc = ps_max_f32(max_desc, forced.descent_px)
+                    ti = ti + 1
+                }
+
+                let line_tok_end = ti
+                let lh = max_asc + max_desc + line_gap
+                let item_begin = items.len()
+                let run_begin = runs.len()
+
+                let first_tk = tokens.index_get(line_tok_start)
+                let last_content_idx = if ended_with_hard_nl && line_tok_end - 1 > line_tok_start {
+                    line_tok_end - 2
+                } else {
+                    line_tok_end - 1
+                }
+                let last_tk = tokens.index_get(last_content_idx)
+                let l_b_start = first_tk.byte_start
+                let l_u_start = first_tk.utf16_start
+                let l_b_end = if ended_with_hard_nl && line_tok_end - 1 == line_tok_start {
+                    first_tk.byte_start
+                } else {
+                    last_tk.byte_end
+                }
+                let l_u_end = if ended_with_hard_nl && line_tok_end - 1 == line_tok_start {
+                    first_tk.utf16_start
+                } else {
+                    last_tk.utf16_end
+                }
+
+                // Materialize placed items, inline box rects, and contiguous ShapedRuns for this line
+                let mut pen_x: f32 = 0.0
+                let mut run_clusters = Vec[ShapedGlyphCluster].new()
+                let mut run_active = false
+                let mut run_x: f32 = 0.0
+                let mut run_adv: f32 = 0.0
+                let mut run_b0: u32 = 0
+                let mut run_b1: u32 = 0
+                let mut run_fg: u32 = 0
+
+                let mut k = line_tok_start
+                while k < line_tok_end {
+                    let tk = tokens.index_get(k)
+                    if tk.is_newline {
+                        k = k + 1
+                        continue
+                    }
+                    if tk.is_box {
+                        if run_active {
+                            runs.push(PositionedShapedRun {
+                                line_index: line_idx,
+                                x: run_x,
+                                y: cur_y,
+                                fg_rgba: run_fg,
+                                run: ShapedRun {
+                                    byte_start: run_b0,
+                                    byte_end: run_b1,
+                                    direction: TextDirection.Ltr,
+                                    font_cache_key: base_gm.cache_key,
+                                    resolved_family: base_font.primary_family(),
+                                    tier: ResolvedFontTier.Primary,
+                                    advance_px: run_adv,
+                                    line_height_px: lh,
+                                    baseline_px: max_asc,
+                                    clusters: run_clusters,
+                                },
+                            })
+                            run_clusters = Vec[ShapedGlyphCluster].new()
+                            run_active = false
+                        }
+                        let by = cur_y + ps_max_f32(0.0, max_asc - tk.ascent_px)
+                        let bh = tk.ascent_px + tk.descent_px
+                        let b_idx = builtin.to[i64](tk.box_index)
+                        if b_idx >= 0 && b_idx < box_rects.len() {
+                            let _ = box_rects.set(b_idx, SurfaceRect {
+                                x: pen_x,
+                                y: by,
+                                w: tk.advance_px,
+                                h: bh,
+                            })
+                        }
+                        items.push(PlacedParagraphItem {
+                            is_box: true,
+                            box_index: tk.box_index,
+                            span_index: -1,
+                            line_index: line_idx,
+                            byte_start: tk.byte_start,
+                            byte_end: tk.byte_end,
+                            utf16_start: tk.utf16_start,
+                            utf16_end: tk.utf16_end,
+                            x: pen_x,
+                            y: cur_y,
+                            w: tk.advance_px,
+                            h: lh,
+                        })
+                        pen_x = pen_x + tk.advance_px
+                    } else {
+                        if run_active && run_fg != tk.fg_rgba {
+                            runs.push(PositionedShapedRun {
+                                line_index: line_idx,
+                                x: run_x,
+                                y: cur_y,
+                                fg_rgba: run_fg,
+                                run: ShapedRun {
+                                    byte_start: run_b0,
+                                    byte_end: run_b1,
+                                    direction: TextDirection.Ltr,
+                                    font_cache_key: base_gm.cache_key,
+                                    resolved_family: base_font.primary_family(),
+                                    tier: ResolvedFontTier.Primary,
+                                    advance_px: run_adv,
+                                    line_height_px: lh,
+                                    baseline_px: max_asc,
+                                    clusters: run_clusters,
+                                },
+                            })
+                            run_clusters = Vec[ShapedGlyphCluster].new()
+                            run_active = false
+                        }
+                        if !run_active {
+                            run_active = true
+                            run_x = pen_x
+                            run_adv = 0.0
+                            run_b0 = tk.byte_start
+                            run_b1 = tk.byte_end
+                            run_fg = tk.fg_rgba
+                        }
+                        run_b1 = tk.byte_end
+                        run_adv = run_adv + tk.advance_px
+                        run_clusters.push(ShapedGlyphCluster {
+                            byte_start: tk.byte_start,
+                            byte_end: tk.byte_end,
+                            first_scalar: tk.first_scalar,
+                            advance_px: tk.advance_px,
+                            cell_columns: tk.cell_cols,
+                            tier: ResolvedFontTier.Primary,
+                            direction: TextDirection.Ltr,
+                            is_contextual_shaped: false,
+                        })
+                        items.push(PlacedParagraphItem {
+                            is_box: false,
+                            box_index: -1,
+                            span_index: tk.span_index,
+                            line_index: line_idx,
+                            byte_start: tk.byte_start,
+                            byte_end: tk.byte_end,
+                            utf16_start: tk.utf16_start,
+                            utf16_end: tk.utf16_end,
+                            x: pen_x,
+                            y: cur_y,
+                            w: tk.advance_px,
+                            h: lh,
+                        })
+                        pen_x = pen_x + tk.advance_px
+                    }
+                    k = k + 1
+                }
+
+                if run_active {
+                    runs.push(PositionedShapedRun {
+                        line_index: line_idx,
+                        x: run_x,
+                        y: cur_y,
+                        fg_rgba: run_fg,
+                        run: ShapedRun {
+                            byte_start: run_b0,
+                            byte_end: run_b1,
+                            direction: TextDirection.Ltr,
+                            font_cache_key: base_gm.cache_key,
+                            resolved_family: base_font.primary_family(),
+                            tier: ResolvedFontTier.Primary,
+                            advance_px: run_adv,
+                            line_height_px: lh,
+                            baseline_px: max_asc,
+                            clusters: run_clusters,
+                        },
+                    })
+                } else {
+                    run_clusters.destroy()
+                }
+
+                lines.push(PureParagraphLine {
+                    line_index: line_idx,
+                    top_y: cur_y,
+                    height_px: lh,
+                    baseline_y: cur_y + max_asc,
+                    ascent_px: max_asc,
+                    descent_px: max_desc,
+                    width_px: pen_x,
+                    byte_start: l_b_start,
+                    byte_end: l_b_end,
+                    utf16_start: l_u_start,
+                    utf16_end: l_u_end,
+                    item_begin: item_begin,
+                    item_end: items.len(),
+                    run_begin: run_begin,
+                    run_end: runs.len(),
+                })
+                cur_y = cur_y + lh
+                line_idx = line_idx + 1
+            }
+
+            if trailing_empty_newline {
+                let lh = def_asc + def_desc + line_gap
+                lines.push(PureParagraphLine {
+                    line_index: line_idx,
+                    top_y: cur_y,
+                    height_px: lh,
+                    baseline_y: cur_y + def_asc,
+                    ascent_px: def_asc,
+                    descent_px: def_desc,
+                    width_px: 0.0,
+                    byte_start: total_bytes_u32,
+                    byte_end: total_bytes_u32,
+                    utf16_start: cur_u16,
+                    utf16_end: cur_u16,
+                    item_begin: items.len(),
+                    item_end: items.len(),
+                    run_begin: runs.len(),
+                    run_end: runs.len(),
+                })
+            }
+        }
+
+        let mut actual_w: f32 = 0.0
+        let mut total_h: f32 = 0.0
+        let mut li: i64 = 0
+        while li < lines.len() {
+            let ln = lines.index_get(li)
+            if ln.width_px > actual_w { actual_w = ln.width_px }
+            total_h = ln.top_y + ln.height_px
+            li = li + 1
+        }
+
+        let fs = Vec[f32].with_capacity(3)
+        fs.push(wrap_w)
+        fs.push(actual_w)
+        fs.push(total_h)
+
+        let us = Vec[u64].with_capacity(4)
+        us.push(builtin.to[u64](total_bytes_u32))
+        us.push(builtin.to[u64](cur_u16))
+        us.push(builtin.lossy_to[u64](if spans.len() > 0 { spans.len() } else { 1 }))
+        us.push(1)
+
+        return Ok(PureParagraph {
+            text: text,
+            lines: lines,
+            items: items,
+            box_rects: box_rects,
+            runs: runs,
+            fs: fs,
+            us: us,
+        })
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let lines = self.lines
+        let items = self.items
+        let box_rects = self.box_rects
+        let runs = self.runs
+        let fs = self.fs
+        let us = self.us
+        if us.len() >= 4 && us.index_get(3) != 0 {
+            let _ = us.set(3, 0)
+            let mut ri: i64 = 0
+            while ri < runs.len() {
+                runs.index_get(ri).run.destroy()
+                ri = ri + 1
+            }
+            runs.destroy()
+            lines.destroy()
+            items.destroy()
+            box_rects.destroy()
+        }
+        fs.destroy()
+        us.destroy()
+    }
+
+    pub fn bounds(self) -> SurfaceRect {
+        return SurfaceRect {
+            x: 0.0,
+            y: 0.0,
+            w: self.fs.index_get(0),
+            h: self.fs.index_get(2),
+        }
+    }
+
+    pub fn max_intrinsic_line_width(self) -> f32 { return self.fs.index_get(1) }
+    pub fn line_count(self) -> u32 { return builtin.lossy_to[u32](self.lines.len()) }
+    pub fn byte_length(self) -> u32 { return builtin.lossy_to[u32](self.us.index_get(0)) }
+    pub fn utf16_length(self) -> u32 { return builtin.lossy_to[u32](self.us.index_get(1)) }
+    pub fn span_count(self) -> u32 { return builtin.lossy_to[u32](self.us.index_get(2)) }
+    pub fn inline_box_count(self) -> i64 { return self.box_rects.len() }
+
+    pub fn inline_box_rect(self, index: usize) -> SurfaceRect {
+        let idx = builtin.lossy_to[i64](index)
+        if idx >= 0 && idx < self.box_rects.len() {
+            return self.box_rects.index_get(idx)
+        }
+        return SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+
+    /// Draws all shaped runs of this paragraph into `painter` at `(origin_x, origin_y)`.
+    @io
+    pub fn draw(self, painter: Painter, origin_x: f32, origin_y: f32, default_fg_rgba: u32) -> void {
+        let mut ri: i64 = 0
+        while ri < self.runs.len() {
+            let pr = self.runs.index_get(ri)
+            let fg = if pr.fg_rgba != 0 { pr.fg_rgba } else { default_fg_rgba }
+            painter.draw_shaped_run(pr.run, origin_x + pr.x, origin_y + pr.y, fg)
+            ri = ri + 1
+        }
+    }
+
+    /// Midpoint-affinity hit-test at local paragraph coordinates `(local_x, local_y)`.
+    pub fn hit_test(self, local_x: f32, local_y: f32) -> ParagraphHitResult {
+        let n_lines = self.lines.len()
+        if n_lines == 0 {
+            return ParagraphHitResult {}
+        }
+        let mut chosen: i64 = n_lines - 1
+        if local_y <= 0.0 {
+            chosen = 0
+        } else {
+            let mut li: i64 = 0
+            while li < n_lines {
+                let ln = self.lines.index_get(li)
+                if local_y < ln.top_y + ln.height_px {
+                    chosen = li
+                    break
+                }
+                li = li + 1
+            }
+        }
+        let ln = self.lines.index_get(chosen)
+        if local_x <= 0.0 || ln.item_begin >= ln.item_end {
+            return ParagraphHitResult {
+                byte_offset: ln.byte_start,
+                utf16_offset: ln.utf16_start,
+                line_index: ln.line_index,
+                trailing: false,
+            }
+        }
+        let half: f32 = 0.5
+        let mut ii = ln.item_begin
+        while ii < ln.item_end {
+            let it = self.items.index_get(ii)
+            if local_x < it.x + it.w {
+                let rel = local_x - it.x
+                let right_half = rel >= it.w * half
+                return ParagraphHitResult {
+                    byte_offset: if right_half { it.byte_end } else { it.byte_start },
+                    utf16_offset: if right_half { it.utf16_end } else { it.utf16_start },
+                    line_index: ln.line_index,
+                    trailing: right_half,
+                }
+            }
+            ii = ii + 1
+        }
+        return ParagraphHitResult {
+            byte_offset: ln.byte_end,
+            utf16_offset: ln.utf16_end,
+            line_index: ln.line_index,
+            trailing: true,
+        }
+    }
+
+    /// Convenience UTF-8 byte-offset hit-test at `(local_x, local_y)`.
+    pub fn hit_test_point(self, local_x: f32, local_y: f32) -> u32 {
+        return self.hit_test(local_x, local_y).byte_offset
+    }
+
+    /// Computes caret rectangle & baseline for `target_utf16` (`trailing_affinity == true` places caret
+    /// to the right of any zero-width `ParaInlineBoxSpec` / `AtomicChip` anchored at `target_utf16`).
+    pub fn caret_metrics(self, target_utf16: u32, trailing_affinity: bool) -> ParaCaretMetrics {
+        let n_lines = self.lines.len()
+        if n_lines == 0 {
+            return ParaCaretMetrics {}
+        }
+        let max_u16 = self.utf16_length()
+        let clamped_u16 = if target_utf16 > max_u16 { max_u16 } else { target_utf16 }
+
+        let mut chosen: i64 = n_lines - 1
+        let mut li: i64 = 0
+        while li < n_lines {
+            let ln = self.lines.index_get(li)
+            if clamped_u16 < ln.utf16_end || (clamped_u16 == ln.utf16_end && li == n_lines - 1) {
+                chosen = li
+                break
+            }
+            if clamped_u16 == ln.utf16_end && !trailing_affinity {
+                // Check if next line starts at a strictly greater offset (hard newline)
+                if li + 1 < n_lines && self.lines.index_get(li + 1).utf16_start > clamped_u16 {
+                    chosen = li
+                    break
+                }
+            }
+            li = li + 1
+        }
+
+        let ln = self.lines.index_get(chosen)
+        let mut cx: f32 = 0.0
+        let mut ii = ln.item_begin
+        while ii < ln.item_end {
+            let it = self.items.index_get(ii)
+            if it.is_box {
+                if it.utf16_start < clamped_u16 || (trailing_affinity && it.utf16_start == clamped_u16) {
+                    cx = it.x + it.w
+                } else {
+                    cx = it.x
+                    break
+                }
+            } else {
+                if clamped_u16 <= it.utf16_start {
+                    if !(trailing_affinity && it.utf16_start == clamped_u16) {
+                        cx = it.x
+                        break
+                    }
+                }
+                if clamped_u16 < it.utf16_end {
+                    cx = it.x
+                    break
+                }
+                cx = it.x + it.w
+            }
+            ii = ii + 1
+        }
+
+        return ParaCaretMetrics {
+            rect: SurfaceRect {
+                x: cx,
+                y: ln.top_y,
+                w: 1.5,
+                h: ln.height_px,
+            },
+            baseline: ln.baseline_y,
+            line_index: ln.line_index,
+        }
+    }
+
+    /// Computes selection highlight rectangles across UTF-16 `[utf16_start, utf16_end)`.
+    pub fn selection_rects(self, utf16_start: u32, utf16_end: u32) -> Vec[SurfaceRect] {
+        let out = Vec[SurfaceRect].new()
+        if utf16_start == utf16_end || self.lines.len() == 0 {
+            return out
+        }
+        let s = if utf16_start < utf16_end { utf16_start } else { utf16_end }
+        let e = if utf16_start < utf16_end { utf16_end } else { utf16_start }
+
+        let mut li: i64 = 0
+        while li < self.lines.len() {
+            let ln = self.lines.index_get(li)
+            if e <= ln.utf16_start && !(ln.utf16_start == ln.utf16_end && s <= ln.utf16_start && e > ln.utf16_start) {
+                li = li + 1
+                continue
+            }
+            if s > ln.utf16_end {
+                li = li + 1
+                continue
+            }
+            let mut found = false
+            let mut min_x: f32 = 0.0
+            let mut max_x: f32 = 0.0
+            let mut ii = ln.item_begin
+            while ii < ln.item_end {
+                let it = self.items.index_get(ii)
+                let overlaps = if it.is_box {
+                    it.utf16_start >= s && it.utf16_start < e
+                } else {
+                    it.utf16_end > s && it.utf16_start < e
+                }
+                if overlaps {
+                    if !found {
+                        min_x = it.x
+                        max_x = it.x + it.w
+                        found = true
+                    } else {
+                        if it.x < min_x { min_x = it.x }
+                        if it.x + it.w > max_x { max_x = it.x + it.w }
+                    }
+                }
+                ii = ii + 1
+            }
+            if found && max_x > min_x {
+                out.push(SurfaceRect {
+                    x: min_x,
+                    y: ln.top_y,
+                    w: max_x - min_x,
+                    h: ln.height_px,
+                })
+            } else if ln.item_begin == ln.item_end && s <= ln.utf16_start && e > ln.utf16_start {
+                out.push(SurfaceRect {
+                    x: 0.0,
+                    y: ln.top_y,
+                    w: 4.0,
+                    h: ln.height_px,
+                })
+            }
+            li = li + 1
+        }
+        return out
+    }
+
+    /// Computes selection highlight rectangles across UTF-8 byte offsets `[byte_start, byte_end)`.
+    pub fn selection_rects_for_range(self, byte_start: u32, byte_end: u32) -> Vec[SurfaceRect] {
+        let u0 = utf8_byte_to_utf16_offset(self.text, byte_start)
+        let u1 = utf8_byte_to_utf16_offset(self.text, byte_end)
+        return self.selection_rects(u0, u1)
+    }
+}
+
+/// Computes box-aware IME candidate window anchor & caret geometry clamped inside `viewport_bounds`.
+pub fn compute_pure_box_aware_ime_geometry(
+    para: PureParagraph,
+    caret_utf16: u32,
+    trailing_affinity: bool,
+    sel_start_utf16: u32,
+    sel_end_utf16: u32,
+    scroll_x: f32,
+    scroll_y: f32,
+    content_world_bounds: SurfaceRect,
+    viewport_bounds: SurfaceRect,
+) -> PureBoxAwareImeGeometry {
+    let cm = para.caret_metrics(caret_utf16, trailing_affinity)
+    let sel_rects = para.selection_rects(sel_start_utf16, sel_end_utf16)
+    let sel_cnt = builtin.lossy_to[u32](sel_rects.len())
+    sel_rects.destroy()
+
+    let caret_r = SurfaceRect {
+        x: cm.rect.x,
+        y: cm.rect.y,
+        w: ps_max_f32(1.5, cm.rect.w),
+        h: cm.rect.h,
+    }
+    let mut ax = content_world_bounds.x - scroll_x + caret_r.x
+    let mut ay = content_world_bounds.y - scroll_y + caret_r.y + caret_r.h
+    if viewport_bounds.w > 2.0 && viewport_bounds.h > 2.0 {
+        ax = ps_min_f32(ps_max_f32(ax, viewport_bounds.x), viewport_bounds.x + viewport_bounds.w - 2.0)
+        ay = ps_min_f32(ps_max_f32(ay, viewport_bounds.y), viewport_bounds.y + viewport_bounds.h - 2.0)
+    }
+    return PureBoxAwareImeGeometry {
+        paragraph_bounds: para.bounds(),
+        caret_rect: caret_r,
+        ime_candidate_anchor: SurfaceRect {
+            x: ax,
+            y: ay,
+            w: caret_r.w,
+            h: caret_r.h,
+        },
+        selection_rect_count: sel_cnt,
+        line_count: para.line_count(),
+    }
+}
+
+fn ps_hash_style_and_boxes(spans: Vec[ParaTextSpan], boxes: Vec[ParaInlineBoxSpec], strut: ParaStrutMetrics) -> u64 {
+    let mut h: u64 = 0x9e3779b97f4a7c15
+    let prime: u64 = 0x100000001b3
+    let mut i: i64 = 0
+    while i < spans.len() {
+        let sp = spans.index_get(i)
+        let packed = (builtin.to[u64](sp.byte_range.start) << 32) |
+                     builtin.to[u64](sp.byte_range.end) ^
+                     (builtin.to[u64](builtin.lossy_to[u32](sp.font_size * 16.0)) << 16) ^
+                     builtin.to[u64](sp.weight) ^
+                     (builtin.to[u64](sp.fg_rgba) << 1)
+        h = (h ^ packed).wrapping_mul(prime)
+        i = i + 1
+    }
+    let mut bi: i64 = 0
+    while bi < boxes.len() {
+        let bx = boxes.index_get(bi)
+        let bpack = (builtin.to[u64](bx.byte_offset) << 32) ^
+                    (builtin.to[u64](builtin.lossy_to[u32](bx.width * 16.0)) << 12) ^
+                    builtin.to[u64](builtin.lossy_to[u32]((bx.ascent + bx.descent) * 16.0))
+        h = (h ^ bpack).wrapping_mul(prime)
+        bi = bi + 1
+    }
+    if strut.enabled {
+        let spack = (builtin.to[u64](builtin.lossy_to[u32](strut.min_ascent * 16.0)) << 16) ^
+                    builtin.to[u64](builtin.lossy_to[u32](strut.min_descent * 16.0))
+        h = (h ^ spack).wrapping_mul(prime)
+    }
+    return h
+}
+
+struct PureRetainedCacheEntry {
+    text_hash: u64,
+    style_hash: u64,
+    width_q4: u32,
+    last_used_tick: u64,
+    para: PureParagraph,
+}
+
+struct PureTransientCacheSlot {
+    occupied: bool,
+    revision: u32,
+    text_hash: u64,
+    style_hash: u64,
+    width_q4: u32,
+    para: Option[PureParagraph],
+}
+
+// stats us layout:
+// [0] retained_cap, [1] retained_hits, [2] retained_misses, [3] retained_evictions,
+// [4] transient_shapes, [5] transient_hits, [6] lru_clock, [7] alive
+pub struct PureParagraphCache {
+    font: FontInstance,
+    shaper: TextShaper,
+    fallbacks: Vec[String],
+    retained: Vec[PureRetainedCacheEntry],
+    transient: Vec[PureTransientCacheSlot],
+    retired: Vec[PureParagraph],
+    us: Vec[u64],
+}
+
+@io
+fn ps_retire_gracefully(retired: Vec[PureParagraph], old_para: PureParagraph) -> void {
+    if retired.len() >= RETIRED_PARAGRAPH_GRACE_CAP {
+        let victim = retired.index_get(0)
+        victim.destroy()
+        let last = retired.len() - 1
+        let mut k: i64 = 0
+        while k < last {
+            let _ = retired.set(k, retired.index_get(k + 1))
+            k = k + 1
+        }
+        let _ = retired.set(last, old_para)
+    } else {
+        retired.push(old_para)
+    }
+}
+
+impl PureParagraphCache {
+    @io
+    pub fn create(retained_cap: i64, _backend: PureTextBackend) -> PureParagraphCache {
+        let cap = if retained_cap > 4 { retained_cap } else { PURE_RETAINED_PARAGRAPH_CACHE_CAP }
+        let fb = Vec[String].new()
+        fb.push("Noto Sans CJK SC")
+        fb.push("Noto Color Emoji")
+        let font = FontInstance.create(FontSpec {
+            primary_family: "Inter",
+            fallbacks: fb,
+            size_pt: 14.0,
+            dpi_scale: 1.0,
+            monospace: false,
+        })
+        let shaper = TextShaper.create_default(font)
+        let transient = Vec[PureTransientCacheSlot].with_capacity(TRANSIENT_STREAM_CACHE_CAP)
+        let mut ti: i64 = 0
+        while ti < TRANSIENT_STREAM_CACHE_CAP {
+            transient.push(PureTransientCacheSlot {
+                occupied: false,
+                revision: 0,
+                text_hash: 0,
+                style_hash: 0,
+                width_q4: 0,
+                para: None,
+            })
+            ti = ti + 1
+        }
+        let us = Vec[u64].with_capacity(8)
+        us.push(builtin.lossy_to[u64](cap))
+        us.push(0)
+        us.push(0)
+        us.push(0)
+        us.push(0)
+        us.push(0)
+        us.push(1)
+        us.push(1)
+        return PureParagraphCache {
+            font: font,
+            shaper: shaper,
+            fallbacks: fb,
+            retained: Vec[PureRetainedCacheEntry].new(),
+            transient: transient,
+            retired: Vec[PureParagraph].new(),
+            us: us,
+        }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let ret = self.retained
+        let tr = self.transient
+        let old = self.retired
+        let fb = self.fallbacks
+        let sh = self.shaper
+        let fnt = self.font
+        let us = self.us
+        if us.len() >= 8 && us.index_get(7) != 0 {
+            let _ = us.set(7, 0)
+            let mut i: i64 = 0
+            while i < ret.len() {
+                ret.index_get(i).para.destroy()
+                i = i + 1
+            }
+            ret.destroy()
+            let mut ti: i64 = 0
+            while ti < tr.len() {
+                if let Some(p) = tr.index_get(ti).para {
+                    p.destroy()
+                }
+                ti = ti + 1
+            }
+            tr.destroy()
+            let mut oi: i64 = 0
+            while oi < old.len() {
+                old.index_get(oi).destroy()
+                oi = oi + 1
+            }
+            old.destroy()
+            sh.destroy()
+            fnt.destroy()
+            fb.destroy()
+        }
+        us.destroy()
+    }
+
+    pub fn retained_cap(self) -> i64 { return builtin.lossy_to[i64](self.us.index_get(0)) }
+    pub fn retained_len(self) -> i64 { return self.retained.len() }
+    pub fn retained_hits(self) -> u64 { return self.us.index_get(1) }
+    pub fn retained_misses(self) -> u64 { return self.us.index_get(2) }
+    pub fn retained_evictions(self) -> u64 { return self.us.index_get(3) }
+    pub fn transient_shapes(self) -> u64 { return self.us.index_get(4) }
+    pub fn transient_hits(self) -> u64 { return self.us.index_get(5) }
+    pub fn shaper(self) -> TextShaper { return self.shaper }
+
+
+
+    /// Shapes `text` into a `PureParagraph` routed strictly to either `RetainedImmutable(2048)` or
+    /// `TransientStream(4)` so streaming tail blocks never evict immutable document blocks.
+    @io
+    pub fn shape_tiered(
+        self,
+        tier: PureParagraphCacheTier,
+        text: String,
+        spans: Vec[ParaTextSpan],
+        inline_boxes: Vec[ParaInlineBoxSpec],
+        max_width: f32,
+        strut: ParaStrutMetrics,
+    ) -> Result[PureParagraph, ParagraphShapeError] {
+        let width_q4 = builtin.lossy_to[u32](ps_max_f32(1.0, max_width) * 16.0)
+        let style_h = ps_hash_style_and_boxes(spans, inline_boxes, strut)
+
+        match tier {
+            .RetainedImmutable(pre_hash) => {
+                let th = if pre_hash != 0 { pre_hash } else { fnv1a_para_hash(text) }
+                let tick = self.us.index_get(6) + 1
+                let _ = self.us.set(6, tick)
+
+                let mut i: i64 = 0
+                while i < self.retained.len() {
+                    let mut e = self.retained.index_get(i)
+                    if e.text_hash == th && e.style_hash == style_h && e.width_q4 == width_q4 {
+                        e.last_used_tick = tick
+                        let _ = self.retained.set(i, e)
+                        let _ = self.us.set(1, self.us.index_get(1) + 1)
+                        return Ok(e.para)
+                    }
+                    i = i + 1
+                }
+
+                let _ = self.us.set(2, self.us.index_get(2) + 1)
+                let shaped = PureParagraph.shape(self.font, self.shaper, text, spans, inline_boxes, max_width, strut)?
+                let cap = builtin.lossy_to[i64](self.us.index_get(0))
+                if self.retained.len() >= cap && self.retained.len() > 0 {
+                    let mut victim_idx: i64 = 0
+                    let mut min_tick = self.retained.index_get(0).last_used_tick
+                    let mut j: i64 = 1
+                    while j < self.retained.len() {
+                        let jt = self.retained.index_get(j).last_used_tick
+                        if jt < min_tick {
+                            min_tick = jt
+                            victim_idx = j
+                        }
+                        j = j + 1
+                    }
+                    ps_retire_gracefully(self.retired, self.retained.index_get(victim_idx).para)
+                    let _ = self.retained.set(victim_idx, PureRetainedCacheEntry {
+                        text_hash: th,
+                        style_hash: style_h,
+                        width_q4: width_q4,
+                        last_used_tick: tick,
+                        para: shaped,
+                    })
+                    let _ = self.us.set(3, self.us.index_get(3) + 1)
+                } else {
+                    self.retained.push(PureRetainedCacheEntry {
+                        text_hash: th,
+                        style_hash: style_h,
+                        width_q4: width_q4,
+                        last_used_tick: tick,
+                        para: shaped,
+                    })
+                }
+                return Ok(shaped)
+            },
+            .TransientStream(rev, slot_hint) => {
+                let slot_idx = builtin.to[i64](slot_hint) & (TRANSIENT_STREAM_CACHE_CAP - 1)
+                let th = fnv1a_para_hash(text)
+                let cur = self.transient.index_get(slot_idx)
+                if cur.occupied && cur.revision == rev && cur.text_hash == th &&
+                   cur.style_hash == style_h && cur.width_q4 == width_q4 {
+                    if let Some(p) = cur.para {
+                        let _ = self.us.set(5, self.us.index_get(5) + 1)
+                        return Ok(p)
+                    }
+                }
+                let shaped = PureParagraph.shape(self.font, self.shaper, text, spans, inline_boxes, max_width, strut)?
+                if let Some(old_p) = cur.para {
+                    ps_retire_gracefully(self.retired, old_p)
+                }
+                let _ = self.transient.set(slot_idx, PureTransientCacheSlot {
+                    occupied: true,
+                    revision: rev,
+                    text_hash: th,
+                    style_hash: style_h,
+                    width_q4: width_q4,
+                    para: Some(shaped),
+                })
+                let _ = self.us.set(4, self.us.index_get(4) + 1)
+                return Ok(shaped)
+            },
+        }
+    }
+}
