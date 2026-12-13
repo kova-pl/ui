@@ -1,0 +1,301 @@
+//! Async clipboard snapshot, generic action-ID menu & notification service contract tests (`KOV-1575`).
+//! Verifies with an independent Input edit box:
+//! - Chinese UTF-8, multi-line text, exact 64 KiB boundary (65536 ok vs 65537 ExceedsLimit) & 256 KiB large text
+//! - Slow async clipboard source: UI key/text input remains responsive while clipboard read is Pending
+//! - Explicit cancellation, post-close / reopened-window StaleOwner rejection
+//! - Single-read immutable snapshot (unaffected by later clipboard mutations or clears)
+//! - Native failure never disguised as memory success (ExplicitMemoryTest required for memory backend)
+//! - Three-platform (Win32, AppKit, GTK4 X11/Wayland & Headless) Menu/Clipboard/Notification support & degradation matrix.
+package main
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import x.app.scope.{AppScopes}
+import x.ui.{
+    AsyncClipboardService, ClipboardBackendMode, DEFAULT_CLIPBOARD_LIMIT_BYTES,
+    Input, InputProps, MIME_TEXT, MIME_URI_LIST, PrimitiveKind, ReactiveGraph,
+    Role, Rx, TransferError, WriteCtx,
+}
+import x.ui.desktop.{
+    Availability, Backend, DesktopHostPlatform, DesktopMenuItem, DesktopServiceMatrix,
+    DesktopWindow, HostReport, MenuShortcutOutcome, NotificationOutcome, NotificationRequest,
+    ServiceSupportLevel, WindowEventKind, query_desktop_service_matrix,
+}
+
+fn make_repeated_ascii(len: i64, byte_val: u8) -> String {
+    let b = Bytes.with_capacity(len) catch { return "" }
+    defer b.destroy()
+    let mut i: i64 = 0
+    while i < len {
+        b.push_byte(byte_val) catch { return "" }
+        i += 1
+    }
+    return b.to_str() catch { return "" }
+}
+
+fn native_full_report() -> HostReport {
+    return HostReport {
+        backend: Backend.Native,
+        recording: Availability.Available,
+        text_input: Availability.Available,
+        clipboard: Availability.Available,
+        menu: Availability.Available,
+        notification: Availability.Available,
+        font_metrics: Availability.Available,
+        virtual_ax: Availability.Available,
+        present: Availability.Available,
+        present_clock: Availability.Available,
+    }
+}
+
+fn verify_three_platform_service_matrix() -> void {
+    let full = native_full_report()
+    let win_m = query_desktop_service_matrix(DesktopHostPlatform.Win32, full, true, true)
+    let mac_m = query_desktop_service_matrix(DesktopHostPlatform.AppKit, full, true, true)
+    let x11_m = query_desktop_service_matrix(DesktopHostPlatform.Gtk4X11, full, true, true)
+    assert(win_m.clipboard == ServiceSupportLevel.Supported && win_m.menu == ServiceSupportLevel.Supported && win_m.notification == ServiceSupportLevel.Supported)
+    assert(mac_m.clipboard == ServiceSupportLevel.Supported && mac_m.menu == ServiceSupportLevel.Supported && mac_m.notification == ServiceSupportLevel.Supported)
+    assert(x11_m.clipboard == ServiceSupportLevel.Supported && x11_m.menu == ServiceSupportLevel.Supported && x11_m.notification == ServiceSupportLevel.Supported)
+
+    // Wayland without notification D-Bus daemon explicitly degrades Notification while keeping Clipboard & Menu
+    let wl_no_daemon = query_desktop_service_matrix(DesktopHostPlatform.Gtk4Wayland, full, false, true)
+    assert(wl_no_daemon.clipboard == ServiceSupportLevel.Supported)
+    assert(wl_no_daemon.menu == ServiceSupportLevel.Supported)
+    assert(wl_no_daemon.notification == ServiceSupportLevel.Degraded)
+
+    // Notification permission denied is distinguished from Degraded and Unavailable
+    let mac_denied = query_desktop_service_matrix(DesktopHostPlatform.AppKit, full, true, false)
+    assert(mac_denied.notification == ServiceSupportLevel.PermissionDenied)
+
+    // Headless reports Unavailable across all OS desktop services
+    let headless_rep = HostReport {
+        backend: Backend.Headless,
+        recording: Availability.Available,
+        font_metrics: Availability.Available,
+    }
+    let hl_m: DesktopServiceMatrix = query_desktop_service_matrix(DesktopHostPlatform.Headless, headless_rep, true, true)
+    assert(hl_m.clipboard == ServiceSupportLevel.Unavailable && hl_m.menu == ServiceSupportLevel.Unavailable && hl_m.notification == ServiceSupportLevel.Unavailable)
+}
+
+@io
+fn verify_async_clipboard_and_generic_services(write: WriteCtx, app: AppScopes) -> void {
+    // 1. NativeHost mode MUST NOT allow seeding or falling back to in-memory test data!
+    let native_svc = AsyncClipboardService.create(ClipboardBackendMode.NativeHost, false)
+    defer native_svc.destroy()
+    assert(native_svc.seed_memory_test_data(MIME_TEXT, "fake").is_err())
+
+    let win = DesktopWindow.attach(app, write, Backend.Native, Some(native_full_report())) catch {
+        assert(false)
+        return
+    }
+    match win.request_clipboard_read(native_svc, MIME_TEXT, DEFAULT_CLIPBOARD_LIMIT_BYTES) {
+        Err(err) => { assert(err == TransferError.Unavailable) },
+        Ok(_) => { assert(false) },
+    }
+    native_svc.set_native_status(true, false)
+    match win.request_clipboard_read(native_svc, MIME_TEXT, DEFAULT_CLIPBOARD_LIMIT_BYTES) {
+        Err(err) => { assert(err == TransferError.PermissionDenied) },
+        Ok(_) => { assert(false) },
+    }
+    native_svc.set_native_status(true, true)
+
+    // Independent Input edit box collecting user keystrokes and async paste snapshots
+    let editor_log = Vec[String].new()
+    defer editor_log.destroy()
+    let edit_box = Input(InputProps {
+        value: Rx[String].const(""),
+        role: Role.TextBox,
+        on_input: Some(|s: String| editor_log.push(s)),
+    })
+    assert(edit_box.kind == PrimitiveKind.Input)
+    let push_edit = edit_box.on_input ?? { assert(false); return }
+
+    // 2. Slow async source: start read -> Pending -> user continues typing into edit box unimpeded!
+    let slow_req = win.request_clipboard_read(native_svc, MIME_TEXT, DEFAULT_CLIPBOARD_LIMIT_BYTES) catch {
+        assert(false)
+        return
+    }
+    let p0 = win.poll_clipboard_read(native_svc, slow_req) catch { assert(false); return }
+    assert(p0.is_none())
+    push_edit("正在输入:")
+    assert(editor_log.len() == 1 && editor_log[0] == "正在输入:")
+
+    // Deliver Chinese + multi-line snapshot asynchronously and verify immutable single-read snapshot
+    let multiline_zh = "第一行：异步剪贴板中文\n第二行：多行无终端控制符\r\n第三行：完成"
+    assert(native_svc.complete_async(slow_req, MIME_TEXT, multiline_zh).is_ok())
+    let snap1_opt = win.poll_clipboard_read(native_svc, slow_req) catch { assert(false); return }
+    let snap1 = snap1_opt ?? { assert(false); return }
+    assert(snap1.text == multiline_zh && snap1.mime == MIME_TEXT && snap1.byte_len == multiline_zh.len())
+    push_edit(snap1.text)
+    assert(editor_log.len() == 2 && editor_log[1] == multiline_zh)
+
+    // 3. ExplicitMemoryTest mode: single-read snapshot immutability, Empty, 64 KiB exact boundary & 256 KiB large text
+    let mem_svc = AsyncClipboardService.create(ClipboardBackendMode.ExplicitMemoryTest, false)
+    defer mem_svc.destroy()
+
+    // Empty clipboard returns TransferError.Empty (distinct from Unavailable)
+    let empty_req = win.request_clipboard_read(mem_svc, MIME_TEXT, DEFAULT_CLIPBOARD_LIMIT_BYTES) catch {
+        assert(false)
+        return
+    }
+    assert(mem_svc.pump_memory_test(empty_req).is_err())
+    match win.poll_clipboard_read(mem_svc, empty_req) {
+        Err(err) => { assert(err == TransferError.Empty) },
+        Ok(_) => { assert(false) },
+    }
+    assert(mem_svc.release_request(empty_req))
+
+    // Exact 64 KiB boundary: 65536 bytes succeeds, 65537 bytes fails with ExceedsLimit
+    let exact_64k = make_repeated_ascii(65536, 65)
+    assert(exact_64k.len() == 65536)
+    assert(mem_svc.seed_memory_test_data(MIME_TEXT, exact_64k).is_ok())
+    let req_64k = win.request_clipboard_read(mem_svc, MIME_TEXT, DEFAULT_CLIPBOARD_LIMIT_BYTES) catch {
+        assert(false)
+        return
+    }
+    assert(mem_svc.pump_memory_test(req_64k).is_ok())
+    let snap_64k = (win.poll_clipboard_read(mem_svc, req_64k) catch { assert(false); return }) ?? {
+        assert(false)
+        return
+    }
+    assert(snap_64k.byte_len == 65536)
+
+    // Mutate & clear memory store after completion -> polling req_64k again returns the SAME immutable snapshot!
+    assert(mem_svc.seed_memory_test_data(MIME_TEXT, "mutated").is_ok())
+    assert(mem_svc.clear_memory_test_data().is_ok())
+    let snap_64k_again = (win.poll_clipboard_read(mem_svc, req_64k) catch { assert(false); return }) ?? {
+        assert(false)
+        return
+    }
+    assert(snap_64k_again.byte_len == 65536 && snap_64k_again.snapshot_id == snap_64k.snapshot_id)
+    assert(mem_svc.release_request(req_64k))
+
+    // 65537 bytes > 64 KiB -> TransferError.ExceedsLimit
+    let over_64k = make_repeated_ascii(65537, 66)
+    assert(mem_svc.seed_memory_test_data(MIME_TEXT, over_64k).is_ok())
+    let req_over = win.request_clipboard_read(mem_svc, MIME_TEXT, DEFAULT_CLIPBOARD_LIMIT_BYTES) catch {
+        assert(false)
+        return
+    }
+    match mem_svc.pump_memory_test(req_over) {
+        Err(err) => { assert(err == TransferError.ExceedsLimit) },
+        Ok(_) => { assert(false) },
+    }
+    match win.poll_clipboard_read(mem_svc, req_over) {
+        Err(err) => { assert(err == TransferError.ExceedsLimit) },
+        Ok(_) => { assert(false) },
+    }
+    assert(mem_svc.release_request(req_over))
+
+    // Large 256 KiB text succeeds with raised explicit limit (512 KiB)
+    let large_256k = make_repeated_ascii(262144, 67)
+    assert(mem_svc.seed_memory_test_data(MIME_TEXT, large_256k).is_ok())
+    let req_large = win.request_clipboard_read(mem_svc, MIME_TEXT, 524288) catch {
+        assert(false)
+        return
+    }
+    assert(mem_svc.pump_memory_test(req_large).is_ok())
+    let snap_large = (win.poll_clipboard_read(mem_svc, req_large) catch { assert(false); return }) ?? {
+        assert(false)
+        return
+    }
+    assert(snap_large.byte_len == 262144)
+    assert(mem_svc.release_request(req_large))
+
+    // Format mismatch (requesting text/uri-list when only text/plain is available) -> Empty
+    let req_uri = win.request_clipboard_read(mem_svc, MIME_URI_LIST, 4096) catch {
+        assert(false)
+        return
+    }
+    match mem_svc.pump_memory_test(req_uri) {
+        Err(err) => { assert(err == TransferError.Empty) },
+        Ok(_) => { assert(false) },
+    }
+    assert(mem_svc.release_request(req_uri))
+
+    // 4. Cancellation before async completion -> Cancelled, late completion rejected
+    let req_cancel = win.request_clipboard_read(native_svc, MIME_TEXT, DEFAULT_CLIPBOARD_LIMIT_BYTES) catch {
+        assert(false)
+        return
+    }
+    assert(native_svc.cancel(req_cancel))
+    assert(!native_svc.cancel(req_cancel))
+    match native_svc.complete_async(req_cancel, MIME_TEXT, "too-late") {
+        Err(err) => { assert(err == TransferError.Cancelled) },
+        Ok(_) => { assert(false) },
+    }
+    match win.poll_clipboard_read(native_svc, req_cancel) {
+        Err(err) => { assert(err == TransferError.Cancelled) },
+        Ok(_) => { assert(false) },
+    }
+
+    // 5. Generic action-ID Menu & Notification (with explicit Degraded mode)
+    let items = [
+        DesktopMenuItem { action_id: 1001, label: "Paste", enabled: true, key_lower: 118, mods: 8 },
+        DesktopMenuItem { action_id: 1002, label: "Clear", enabled: false, key_lower: 107, mods: 8 },
+    ]
+    let m_ok = win.trigger_menu_action(items, 1001) catch { assert(false); return }
+    let m_dis = win.trigger_menu_action(items, 1002) catch { assert(false); return }
+    assert(m_ok.outcome == MenuShortcutOutcome.Triggered && m_ok.action_id == 1001)
+    assert(m_dis.outcome == MenuShortcutOutcome.Disabled && m_dis.action_id == 1002)
+
+    let wl_degraded = query_desktop_service_matrix(DesktopHostPlatform.Gtk4Wayland, win.host, false, true)
+    let n_deg = win.post_notification(wl_degraded, NotificationRequest {
+        notification_id: 77, action_id: 2001, action_enabled: true, title: "Task", body: "Done",
+    })
+    assert(n_deg.outcome == NotificationOutcome.DegradedInApp && n_deg.action_id == 2001)
+
+    let gen1 = win.generation()
+    let n_act = win.complete_notification_action(gen1, NotificationRequest {
+        notification_id: 77, action_id: 2001, action_enabled: true,
+    })
+    assert(n_act.outcome == NotificationOutcome.Delivered)
+
+    let ev_menu = win.next_event() ?? { assert(false); return }
+    let ev_notify = win.next_event() ?? { assert(false); return }
+    assert(ev_menu.kind == WindowEventKind.MenuAction && ev_menu.action_id == 1001)
+    assert(ev_notify.kind == WindowEventKind.NotificationAction && ev_notify.action_id == 2001)
+
+    // 6. Close window while an async clipboard read is in flight, then open a new window:
+    // Late callback/poll from old window generation MUST fail with StaleOwner and StaleGeneration!
+    let req_inflight = win.request_clipboard_read(native_svc, MIME_TEXT, DEFAULT_CLIPBOARD_LIMIT_BYTES) catch {
+        assert(false)
+        return
+    }
+    assert(win.close())
+    assert(native_svc.complete_async(req_inflight, MIME_TEXT, "after-close-secret").is_ok())
+    match win.poll_clipboard_read(native_svc, req_inflight) {
+        Err(err) => { assert(err == TransferError.StaleOwner) },
+        Ok(_) => { assert(false) },
+    }
+    assert(win.detach().is_ok())
+
+    let win2 = DesktopWindow.attach(app, write, Backend.Native, Some(native_full_report())) catch {
+        assert(false)
+        return
+    }
+    assert(win2.generation() != gen1)
+    match win2.poll_clipboard_read(native_svc, req_inflight) {
+        Err(err) => { assert(err == TransferError.StaleOwner) },
+        Ok(_) => { assert(false) },
+    }
+    let stale_notify = win2.complete_notification_action(gen1, NotificationRequest {
+        notification_id: 77, action_id: 2001, action_enabled: true,
+    })
+    assert(stale_notify.outcome == NotificationOutcome.StaleGeneration)
+    assert(win2.next_event().is_none())
+    assert(editor_log.len() == 2)
+    assert(win2.close() && win2.detach().is_ok())
+}
+
+fn main() -> void {
+    verify_three_platform_service_matrix()
+    let app = AppScopes.create(4, 4) catch { assert(false); return }
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| verify_async_clipboard_and_generic_services(write, app))
+    graph.destroy()
+    assert(app.close(app.root()))
+    assert(app.retire(app.root()).is_ok())
+    app.destroy()
+    println("test_async_transfer_services: PASS")
+}

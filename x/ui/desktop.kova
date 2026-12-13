@@ -4,11 +4,16 @@ package x.ui.desktop
 
 import std.collections.{SlotKey, SlotMap}
 import x.app.scope.{AppScopes, ScopeError, WorkTicket}
-import x.ui.{KeyEvent, WriteCtx}
+import x.ui.{
+    AsyncClipboardRequest, AsyncClipboardService, ClipboardBackendMode,
+    ClipboardReadSpec, ClipboardSnapshot, KeyEvent, TransferError, WriteCtx,
+}
 import x.ui.hybrid.{Extent, HybridError, HybridMount}
 
 pub enum Backend { Headless, Native }
 pub enum LinuxDisplayBackend { None, X11, Wayland }
+pub enum DesktopHostPlatform { Headless, Win32, AppKit, Gtk4X11, Gtk4Wayland }
+pub enum ServiceSupportLevel { Supported, Degraded, Unavailable, PermissionDenied }
 pub enum Capability {
     Recording,
     TextInput,
@@ -22,6 +27,89 @@ pub enum Capability {
 }
 pub enum Availability { Available, Unsupported, Unavailable, DeviceLost }
 pub enum WindowError { Unsupported, Unavailable, DeviceLost, InvalidReport, Inactive, Full, StaleGeneration }
+
+pub struct DesktopServiceMatrix {
+    pub platform: DesktopHostPlatform,
+    pub clipboard: ServiceSupportLevel,
+    pub menu: ServiceSupportLevel,
+    pub notification: ServiceSupportLevel,
+}
+
+// Report generic Menu, Clipboard & Notification capability matrix across
+// Win32, AppKit, GTK4 (X11/Wayland) and Headless without faking missing notification daemons.
+@pure
+@no_alloc
+@no_suspend
+pub fn query_desktop_service_matrix(
+    platform: DesktopHostPlatform,
+    report: HostReport,
+    notification_daemon_present: bool,
+    notification_permission_granted: bool,
+) -> DesktopServiceMatrix {
+    if platform == DesktopHostPlatform.Headless || report.backend == Backend.Headless {
+        return DesktopServiceMatrix {
+            platform: DesktopHostPlatform.Headless,
+            clipboard: ServiceSupportLevel.Unavailable,
+            menu: ServiceSupportLevel.Unavailable,
+            notification: ServiceSupportLevel.Unavailable,
+        }
+    }
+    let clip = if report.clipboard == Availability.Available {
+        ServiceSupportLevel.Supported
+    } else {
+        ServiceSupportLevel.Unavailable
+    }
+    let menu = if report.menu == Availability.Available {
+        match platform {
+            DesktopHostPlatform.AppKit | DesktopHostPlatform.Win32 |
+            DesktopHostPlatform.Gtk4X11 | DesktopHostPlatform.Gtk4Wayland => ServiceSupportLevel.Supported,
+            DesktopHostPlatform.Headless => ServiceSupportLevel.Unavailable,
+        }
+    } else {
+        ServiceSupportLevel.Unavailable
+    }
+    let notify = if !notification_permission_granted {
+        ServiceSupportLevel.PermissionDenied
+    } else if report.notification == Availability.Available && notification_daemon_present {
+        ServiceSupportLevel.Supported
+    } else if report.present == Availability.Available {
+        // Explicit degradation when OS notification daemon (e.g. org.freedesktop.Notifications) is absent.
+        ServiceSupportLevel.Degraded
+    } else {
+        ServiceSupportLevel.Unavailable
+    }
+    return DesktopServiceMatrix {
+        platform: platform,
+        clipboard: clip,
+        menu: menu,
+        notification: notify,
+    }
+}
+
+// Generic notification request carrying ONLY action ID, enabled flag & opaque title/body.
+// Selection copy, paste bracket protocol, OSC auth, and notification deduplication stay in consumer.
+pub struct NotificationRequest {
+    pub notification_id: u64,
+    pub action_id: u32 = 0,
+    pub action_enabled: bool = true,
+    pub title: String = "",
+    pub body: String = "",
+}
+
+pub enum NotificationOutcome {
+    Delivered,
+    DegradedInApp,
+    PermissionDenied,
+    Unavailable,
+    DisabledAction,
+    StaleGeneration,
+}
+
+pub struct NotificationReceipt {
+    pub notification_id: u64,
+    pub action_id: u32,
+    pub outcome: NotificationOutcome,
+}
 
 pub struct LinuxHostProbe {
     pub display_env: bool = false,
@@ -122,6 +210,7 @@ pub enum WindowEventKind {
     Resize,
     ScaleChanged,
     MenuAction,
+    NotificationAction,
     CloseRequested,
     Wake,
 }
@@ -341,7 +430,7 @@ impl DesktopWindow {
     }
 
     // Coalesce consecutive Resize notifications while strictly preserving
-    // Focus, Blur, Key, TextInput, ScaleChanged, MenuAction and CloseRequested ordering.
+    // Focus, Blur, Key, TextInput, ScaleChanged, MenuAction, NotificationAction and CloseRequested ordering.
     @io
     pub fn post_event(self, event: WindowEvent) -> Result[void, WindowError] {
         if !self.mount.active() { return Err(WindowError.Inactive) }
@@ -393,6 +482,68 @@ impl DesktopWindow {
         return Ok(void)
     }
 
+    // Begin an async clipboard read bound to this window's live Scope owner & generation.
+    // Never falls back to memory unless service.mode() == ExplicitMemoryTest.
+    @io
+    pub fn request_clipboard_read(
+        self, service: AsyncClipboardService, mime: String, max_bytes: i64,
+    ) -> Result[AsyncClipboardRequest, TransferError] {
+        if !self.mount.active() { return Err(TransferError.StaleOwner) }
+        if service.mode() == ClipboardBackendMode.NativeHost {
+            if self.host.clipboard != Availability.Available {
+                return Err(TransferError.Unavailable)
+            }
+        }
+        let cur_gen = self.generation()
+        return service.begin_read(ClipboardReadSpec {
+            mime: mime,
+            max_bytes: max_bytes,
+            owner_token: cur_gen,
+            generation: cur_gen,
+        })
+    }
+
+    // Poll a window-bound async clipboard request. Immediately rejects with StaleOwner after close().
+    pub fn poll_clipboard_read(
+        self, service: AsyncClipboardService, req: AsyncClipboardRequest,
+    ) -> Result[Option[ClipboardSnapshot], TransferError] {
+        if !self.mount.active() { return Err(TransferError.StaleOwner) }
+        let cur_gen = self.generation()
+        return service.poll_snapshot(req, cur_gen, cur_gen)
+    }
+
+    // Invoke a menu item directly by generic action ID, respecting enabled state.
+    @io
+    pub fn trigger_menu_action(
+        self, items: []DesktopMenuItem, action_id: u32,
+    ) -> Result[MenuDispatchResult, WindowError] {
+        if !self.mount.active() { return Err(WindowError.Inactive) }
+        self.host.require(Capability.Menu) catch err { return Err(err) }
+        let mut i: i64 = 0
+        while i < items.len() {
+            let item = items[i]
+            if item.action_id == action_id {
+                if !item.enabled {
+                    return Ok(MenuDispatchResult {
+                        outcome: MenuShortcutOutcome.Disabled,
+                        action_id: action_id,
+                    })
+                }
+                self.post_event(WindowEvent {
+                    kind: WindowEventKind.MenuAction,
+                    generation: self.generation(),
+                    action_id: action_id,
+                }) catch err { return Err(err) }
+                return Ok(MenuDispatchResult {
+                    outcome: MenuShortcutOutcome.Triggered,
+                    action_id: action_id,
+                })
+            }
+            i += 1
+        }
+        return Ok(MenuDispatchResult { outcome: MenuShortcutOutcome.Unmatched })
+    }
+
     // Dispatch a generic action-ID menu shortcut once without swallowing system shortcuts.
     @io
     pub fn dispatch_menu_shortcut(
@@ -427,6 +578,79 @@ impl DesktopWindow {
             i += 1
         }
         return Ok(MenuDispatchResult { outcome: MenuShortcutOutcome.Unmatched })
+    }
+
+    // Generic notification delivery & action callback bound to owner generation,
+    // supporting explicit degradation when native notification daemons are absent.
+    @io
+    pub fn post_notification(
+        self, matrix: DesktopServiceMatrix, req: NotificationRequest,
+    ) -> NotificationReceipt {
+        if !self.mount.active() {
+            return NotificationReceipt {
+                notification_id: req.notification_id,
+                action_id: req.action_id,
+                outcome: NotificationOutcome.StaleGeneration,
+            }
+        }
+        return match matrix.notification {
+            ServiceSupportLevel.Supported => NotificationReceipt {
+                notification_id: req.notification_id,
+                action_id: req.action_id,
+                outcome: NotificationOutcome.Delivered,
+            },
+            ServiceSupportLevel.Degraded => NotificationReceipt {
+                notification_id: req.notification_id,
+                action_id: req.action_id,
+                outcome: NotificationOutcome.DegradedInApp,
+            },
+            ServiceSupportLevel.PermissionDenied => NotificationReceipt {
+                notification_id: req.notification_id,
+                action_id: req.action_id,
+                outcome: NotificationOutcome.PermissionDenied,
+            },
+            ServiceSupportLevel.Unavailable => NotificationReceipt {
+                notification_id: req.notification_id,
+                action_id: req.action_id,
+                outcome: NotificationOutcome.Unavailable,
+            },
+        }
+    }
+
+    @io
+    pub fn complete_notification_action(
+        self, target_generation: u64, req: NotificationRequest,
+    ) -> NotificationReceipt {
+        if !self.mount.active() || (target_generation != 0 && target_generation != self.generation()) {
+            return NotificationReceipt {
+                notification_id: req.notification_id,
+                action_id: req.action_id,
+                outcome: NotificationOutcome.StaleGeneration,
+            }
+        }
+        if !req.action_enabled || req.action_id == 0 {
+            return NotificationReceipt {
+                notification_id: req.notification_id,
+                action_id: req.action_id,
+                outcome: NotificationOutcome.DisabledAction,
+            }
+        }
+        self.post_event(WindowEvent {
+            kind: WindowEventKind.NotificationAction,
+            generation: self.generation(),
+            action_id: req.action_id,
+        }) catch {
+            return NotificationReceipt {
+                notification_id: req.notification_id,
+                action_id: req.action_id,
+                outcome: NotificationOutcome.Unavailable,
+            }
+        }
+        return NotificationReceipt {
+            notification_id: req.notification_id,
+            action_id: req.action_id,
+            outcome: NotificationOutcome.Delivered,
+        }
     }
 
     // Signal the owning UI loop without delivering foreign data off-thread.
