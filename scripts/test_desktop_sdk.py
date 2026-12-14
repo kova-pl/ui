@@ -28,6 +28,7 @@ UI_KIT_COMPOSITES_SAMPLE = ROOT / 'tests/pure_kova/test_ui_kit_composites.kova'
 UI_KIT_DIAGNOSTICS_SAMPLE = ROOT / 'tests/pure_kova/test_aesthetic_diagnostics_w1301_w1306.kova'
 UI_KIT_OVERLAY_SAMPLE = ROOT / 'tests/pure_kova/test_violation_overlay_and_provenance.kova'
 UI_KIT_ELEMENTS_SAMPLE = ROOT / 'tests/pure_kova/test_ui_kit_elements_and_theme.kova'
+UI_KIT_FORMS_SAMPLE = ROOT / 'tests/pure_kova/test_ui_kit_forms.kova'
 IMPORT = re.compile(r'\bimport\s+([\w.]+?)(?:\.\{([^}]*)\}|(?=\s|$))', re.S)
 FORBIDDEN_SDK_DOMAIN = re.compile(r'\b(?:VtParser|SshSession|PtyHandle|TerminalPane)\b')
 REQUIRED_FAMILIES = {'App/Window', 'KeyEvent/TextInput', 'Surface', 'Font', 'Transfer', 'VirtualAX'}
@@ -85,6 +86,7 @@ def audit():
     public_only(UI_KIT_DIAGNOSTICS_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(UI_KIT_OVERLAY_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(UI_KIT_ELEMENTS_SAMPLE.read_text(encoding='utf8'), packages)
+    public_only(UI_KIT_FORMS_SAMPLE.read_text(encoding='utf8'), packages)
     for bad in ['import x.infra.render.{RectF}', 'import x.ui.{Secret as Alias}',
                 'import x.pal.sys', 'extern "c" fn kova_gpu_hidden()',
                 'extern "C" fn kova_ui_host_create()',
@@ -160,6 +162,7 @@ def run(directory, paths, compiler):
     _run_one_consumer(compiler, directory, UI_KIT_DIAGNOSTICS_SAMPLE, 'ui_kit_diagnostics_consumer.kova', 'aesthetic_diagnostics_w1301_w1306 PASS (KOV-1660)')
     _run_one_consumer(compiler, directory, UI_KIT_OVERLAY_SAMPLE, 'ui_kit_overlay_consumer.kova', 'violation_overlay_and_provenance PASS (KOV-1661)')
     _run_one_consumer(compiler, directory, UI_KIT_ELEMENTS_SAMPLE, 'ui_kit_elements_consumer.kova', 'ui_kit_elements_and_theme PASS (KOV-1707)')
+    _run_one_consumer(compiler, directory, UI_KIT_FORMS_SAMPLE, 'ui_kit_forms_consumer.kova', 'ui_kit_forms PASS (KOV-1708)')
 
 
 def run_cmake_consumer(cmake_build_dir, kova_sdk_dir):
