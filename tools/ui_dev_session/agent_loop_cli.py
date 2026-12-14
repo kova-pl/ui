@@ -181,6 +181,36 @@ def _index_dom_widgets(doc_root: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return widgets
 
 
+_UNSET: Any = object()
+
+
+def _find_dom_widget_by_backend_node_id(
+    doc_root: dict[str, Any], backend_node_id: int
+) -> WidgetMatch | None:
+    target_bid = int(backend_node_id)
+
+    def walk(node: dict[str, Any]) -> WidgetMatch | None:
+        raw = node.get("attributes") or []
+        attrs = {str(raw[i]): str(raw[i + 1]) for i in range(0, len(raw) - 1, 2)}
+        bid = int(node.get("backendNodeId", 0) or 0)
+        if bid == target_bid:
+            return WidgetMatch(
+                backend_node_id=bid,
+                role=attrs.get("data-kova-role", ""),
+                name=attrs.get("data-kova-name", ""),
+                instance_id=attrs.get("data-kova-instance-id", ""),
+                template_id=attrs.get("data-kova-template-id", ""),
+                value=str(node.get("nodeValue", "")),
+            )
+        for ch in node.get("children") or []:
+            found = walk(ch)
+            if found is not None:
+                return found
+        return None
+
+    return walk(doc_root)
+
+
 def _compute_semantic_delta(
     prev_widgets: dict[str, dict[str, Any]] | None,
     curr_widgets: dict[str, dict[str, Any]],
@@ -683,18 +713,28 @@ class AgentUiDevLoopSession:
         backend_node_id: int | None = None,
     ) -> WidgetMatch:
         if backend_node_id is not None:
+            bid = int(backend_node_id)
             # Validate handle liveness via DOM.getContentQuads (detects stale/moved handles!)
-            quads = self._cdp_call("DOM.getContentQuads", {"backendNodeId": int(backend_node_id)})
+            quads = self._cdp_call("DOM.getContentQuads", {"backendNodeId": bid})
             if not quads.get("quads"):
-                raise AgentLoopError(FAILURE_STALE_TARGET, f"empty quads for node {backend_node_id}")
-            return WidgetMatch(
-                backend_node_id=int(backend_node_id),
-                role=role or "",
-                name=name or "",
-                instance_id="",
-                template_id="",
-                value="",
-            )
+                raise AgentLoopError(FAILURE_STALE_TARGET, f"empty quads for node {bid}")
+            doc = self._cdp_call("DOM.getDocument")
+            match = _find_dom_widget_by_backend_node_id(doc.get("root") or {}, bid)
+            if match is None:
+                raise AgentLoopError(
+                    FAILURE_STALE_TARGET, f"stale backend_node_id not in DOM: {bid}"
+                )
+            if role is not None and match.role != role:
+                raise AgentLoopError(
+                    FAILURE_STALE_TARGET,
+                    f"backend_node_id {bid} role mismatch: expected {role!r}, got {match.role!r}",
+                )
+            if name is not None and match.name != name:
+                raise AgentLoopError(
+                    FAILURE_STALE_TARGET,
+                    f"backend_node_id {bid} name mismatch: expected {name!r}, got {match.name!r}",
+                )
+            return match
         matches = self.client.locate_widgets(role=role, name=name)
         if not matches:
             raise AgentLoopError(
@@ -780,13 +820,15 @@ class AgentUiDevLoopSession:
         self,
         text: str,
         *,
-        role: str | None = "textbox",
-        name: str | None = "DevTextInput",
+        role: str | None = _UNSET,
+        name: str | None = _UNSET,
         backend_node_id: int | None = None,
         clear_first: bool = True,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
-        w = self._resolve_widget(role=role, name=name, backend_node_id=backend_node_id)
+        eff_role = ("textbox" if backend_node_id is None else None) if role is _UNSET else role
+        eff_name = ("DevTextInput" if backend_node_id is None else None) if name is _UNSET else name
+        w = self._resolve_widget(role=eff_role, name=eff_name, backend_node_id=backend_node_id)
         self.click(backend_node_id=w.backend_node_id)
         if clear_first and w.value:
             for _ in range(len(w.value)):
@@ -807,7 +849,7 @@ class AgentUiDevLoopSession:
             eb.ActionRecord(
                 seq=len(self.action_log) + 1,
                 action_kind="fill",
-                selector_or_target=f"role={role},name={name}",
+                selector_or_target=f"role={w.role},name={w.name},bid={w.backend_node_id}",
                 payload_summary=text,
                 outcome="delivered",
                 frame_id_after=int(rec.get("frame_id", 0)),
@@ -820,12 +862,14 @@ class AgentUiDevLoopSession:
         self,
         delta_y: float,
         *,
-        role: str | None = "list",
-        name: str | None = "DevScrollList",
+        role: str | None = _UNSET,
+        name: str | None = _UNSET,
         backend_node_id: int | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
-        w = self._resolve_widget(role=role, name=name, backend_node_id=backend_node_id)
+        eff_role = ("list" if backend_node_id is None else None) if role is _UNSET else role
+        eff_name = ("DevScrollList" if backend_node_id is None else None) if name is _UNSET else name
+        w = self._resolve_widget(role=eff_role, name=eff_name, backend_node_id=backend_node_id)
         quad = self._cdp_call("DOM.getContentQuads", {"backendNodeId": w.backend_node_id})["quads"][0]
         cx = 0.5 * (float(quad[0]) + float(quad[2]))
         cy = 0.5 * (float(quad[1]) + float(quad[5]))

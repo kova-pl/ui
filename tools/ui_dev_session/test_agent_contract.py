@@ -11,6 +11,36 @@ import fixture_replay as replay
 from edit_batch_builder import UiEditBatchBuildAdapter
 
 
+def _duplicate_inputs_doc(second_value: str = "old") -> dict:
+    return {
+        "root": {
+            "backendNodeId": 1,
+            "children": [
+                {
+                    "backendNodeId": 5,
+                    "nodeValue": "keep",
+                    "attributes": [
+                        "data-kova-role", "textbox",
+                        "data-kova-name", "Search",
+                        "data-kova-instance-id", "inst_input_1",
+                        "data-kova-template-id", "tpl_input",
+                    ],
+                },
+                {
+                    "backendNodeId": 7,
+                    "nodeValue": second_value,
+                    "attributes": [
+                        "data-kova-role", "textbox",
+                        "data-kova-name", "Search",
+                        "data-kova-instance-id", "inst_input_2",
+                        "data-kova-template-id", "tpl_input",
+                    ],
+                },
+            ],
+        }
+    }
+
+
 class AgentContract(unittest.TestCase):
     def setUp(self):
         self.session = object.__new__(loop.AgentUiDevLoopSession)
@@ -108,23 +138,103 @@ class AgentContract(unittest.TestCase):
             self.session.fill("hello", role="textbox", name="A")
 
     def test_focus_disambiguates_by_backend_node_id_and_checks_receipt(self):
+        doc = _duplicate_inputs_doc(second_value="old")
         self.session._cdp_call.side_effect = [
             {"quads": [[10, 10, 50, 10, 50, 30, 10, 30]]},
+            doc,
             {},
         ]
-        res = self.session.focus(role="textbox", name="A", backend_node_id=7)
+        res = self.session.focus(role="textbox", name="Search", backend_node_id=7)
         self.assertTrue(res["ok"])
         self.assertEqual(res["backend_node_id"], 7)
-        self.assertEqual(self.session._cdp_call.call_args_list[1].args, ("DOM.focus", {"backendNodeId": 7}))
+        self.assertEqual(res["instance_id"], "inst_input_2")
+        self.assertEqual(res["role"], "textbox")
+        self.assertEqual(res["name"], "Search")
+        self.assertEqual(self.session._cdp_call.call_args_list[2].args, ("DOM.focus", {"backendNodeId": 7}))
+
+        # Mismatched role/name or missing node in DOM must fail as stale_target
+        self.session._cdp_call.reset_mock()
+        self.session._cdp_call.side_effect = [
+            {"quads": [[10, 10, 50, 10, 50, 30, 10, 30]]},
+            doc,
+        ]
+        with self.assertRaisesRegex(loop.AgentLoopError, "role mismatch"):
+            self.session.focus(role="button", backend_node_id=7)
 
         self.session._cdp_call.reset_mock()
         self.session._cdp_call.side_effect = [
             {"quads": [[10, 10, 50, 10, 50, 30, 10, 30]]},
+            doc,
             loop.AgentLoopError(loop.FAILURE_STALE_TARGET, "ACTION_OCCLUDED_OR_DISABLED: focus rejected", cdp_code=-32003),
         ]
         with self.assertRaisesRegex(loop.AgentLoopError, "focus rejected") as err:
             self.session.focus(backend_node_id=7)
         self.assertEqual(err.exception.cdp_code, -32003)
+
+    def test_fill_by_backend_node_id_clears_replaces_and_syncs_second_duplicate_input(self):
+        # Simulate stateful DOM + transient control state for two duplicate-named textboxes ("Search").
+        state = {"inst_input_1": "keep", "inst_input_2": "old"}
+        transient_syncs: list[dict] = []
+        key_events: list[dict] = []
+        inserted_texts: list[str] = []
+
+        def fake_cdp(method: str, params: dict | None = None):
+            params = params or {}
+            if method == "DOM.getContentQuads":
+                return {"quads": [[10, 10, 90, 10, 90, 34, 10, 34]]}
+            if method == "DOM.getDocument":
+                return _duplicate_inputs_doc(second_value=state["inst_input_2"])
+            if method == "Input.dispatchKeyEvent":
+                key_events.append(params)
+                if params.get("key") == "Backspace" and state["inst_input_2"]:
+                    state["inst_input_2"] = state["inst_input_2"][:-1]
+                return {}
+            if method == "Input.insertText":
+                txt = str(params.get("text", ""))
+                inserted_texts.append(txt)
+                state["inst_input_2"] += txt
+                return {}
+            if method == "KovaDev.setControlTransientState":
+                transient_syncs.append(params)
+                state[params["stableKey"]] = params["textValue"]
+                return {"ok": True}
+            if method == "KovaDev.getLastInputReceipt":
+                return {"frame_id": 12, "action_delivered": "dispatched"}
+            return {}
+
+        self.session._cdp_call.side_effect = fake_cdp
+        self.session.click = Mock(return_value={"frame_id": 11})
+
+        # 1) Clear existing text ("old") on the 2nd duplicate textbox (bid=7) with text=""
+        self.session.fill("", backend_node_id=7, clear_first=True)
+        self.session.click.assert_called_once_with(backend_node_id=7)
+        self.assertEqual(len(key_events), 3)
+        self.assertTrue(all(ev["key"] == "Backspace" for ev in key_events))
+        self.assertEqual(inserted_texts, [])
+        self.assertEqual(transient_syncs, [{"stableKey": "inst_input_2", "textValue": ""}])
+        self.assertEqual(state["inst_input_2"], "")
+        self.assertEqual(state["inst_input_1"], "keep")
+
+        # 2) Seed new existing text ("abc"), then replace via fill("updated", ...) and verify post-refresh identity/value
+        state["inst_input_2"] = "abc"
+        key_events.clear()
+        inserted_texts.clear()
+        transient_syncs.clear()
+        self.session.click.reset_mock()
+
+        self.session.fill("updated", role="textbox", name="Search", backend_node_id=7, clear_first=True)
+        self.session.click.assert_called_once_with(backend_node_id=7)
+        self.assertEqual(len(key_events), 3)
+        self.assertEqual(inserted_texts, ["updated"])
+        self.assertEqual(transient_syncs, [{"stableKey": "inst_input_2", "textValue": "updated"}])
+
+        # Verify refreshed tree resolves exact instance_id & replaced value for bid=7 while bid=5 is untouched
+        refreshed_second = self.session._resolve_widget(role="textbox", name="Search", backend_node_id=7)
+        refreshed_first = self.session._resolve_widget(role="textbox", name="Search", backend_node_id=5)
+        self.assertEqual(refreshed_second.instance_id, "inst_input_2")
+        self.assertEqual(refreshed_second.value, "updated")
+        self.assertEqual(refreshed_first.instance_id, "inst_input_1")
+        self.assertEqual(refreshed_first.value, "keep")
 
     def test_layout_error(self):
         doc = {"root": {"backendNodeId": 7, "attributes": ["data-kova-instance-id", "a"]}}
