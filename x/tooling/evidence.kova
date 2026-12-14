@@ -280,65 +280,525 @@ fn png_crc_ok(data: Bytes, offset: i64, size: i64) -> bool {
     return (crc ^ 0xffffffff) == png_word(data, offset + size)
 }
 
-// Decode exactly the representation emitted by kova_pal_encode_png_rgba:
-// RGBA8, one IDAT, stored DEFLATE blocks, filter 0. Reject all other profiles.
-pub fn decode_evidence_bytes(id: String, path: String, data: Bytes) -> Result[VisualArtifact, String] {
-    if path_ext(path) != ".png" { return decode_ppm_bytes(id, path, data) }
-    if data.len() < 73 || png_word(data, 0) != 0x89504e47 || png_word(data, 4) != 0x0d0a1a0a ||
-       png_word(data, 8) != 13 || png_word(data, 12) != 0x49484452 ||
-       png_word(data, 24) != 0x08060000 || (data.at(28) ?? 1) != 0 || !png_crc_ok(data, 12, 17) {
-        return Err("invalid PAL PNG header")
+struct PngBitReader {
+    data: Bytes,
+    byte_pos: i64,
+    bit_pos: i64,
+}
+
+fn png_br_read_bits(mut br: PngBitReader, count: i64) -> Result[(u32, PngBitReader), String] {
+    let mut out: u32 = 0
+    let mut k: i64 = 0
+    while k < count {
+        if br.byte_pos >= br.data.len() {
+            return Err("truncated PNG deflate stream")
+        }
+        let b = (br.data.at(br.byte_pos) ?? 0) as u32
+        let bit = (b >> builtin.lossy_to[u32](br.bit_pos)) & 1
+        out = out | (bit << builtin.lossy_to[u32](k))
+        br.bit_pos = br.bit_pos + 1
+        if br.bit_pos == 8 {
+            br.bit_pos = 0
+            br.byte_pos = br.byte_pos + 1
+        }
+        k = k + 1
     }
-    let w = png_word(data, 16) as i64
-    let h = png_word(data, 20) as i64
-    let zlen = png_word(data, 33) as i64
-    if h == 0 || w == 0 || w > 33554432 / h || zlen + 57 != data.len() ||
-       png_word(data, 37) != 0x49444154 || !png_crc_ok(data, 37, zlen + 4) ||
-       png_word(data, 45 + zlen) != 0 || png_word(data, 49 + zlen) != 0x49454e44 ||
-       !png_crc_ok(data, 49 + zlen, 4) || (data.at(41) ?? 0) != 120 || (data.at(42) ?? 0) != 1 {
-        return Err("invalid PAL PNG chunks")
+    return Ok((out, br))
+}
+
+fn png_br_align_byte(mut br: PngBitReader) -> PngBitReader {
+    if br.bit_pos > 0 {
+        br.bit_pos = 0
+        br.byte_pos = br.byte_pos + 1
     }
-    let stride = w * 4 + 1
-    let total = stride * h
-    if zlen != 6 + total + 5 * ((total + 65534) / 65535) { return Err("invalid IDAT length") }
-    let pixels = Vec[SrgbSample].with_capacity(w * h)
-    let mut pos: i64 = 43
+    return br
+}
+
+struct PngHuffTable {
+    counts: Vec[i64],
+    symbols: Vec[i64],
+}
+
+fn png_build_huff(lengths: Vec[i64], max_sym: i64) -> Result[PngHuffTable, String] {
+    let counts = Vec[i64].with_capacity(16)
     let mut i: i64 = 0
-    let mut a: u32 = 1
-    let mut b: u32 = 0
-    let mut r: u16 = 0
-    let mut g: u16 = 0
-    let mut blue: u16 = 0
+    while i < 16 {
+        counts.push(0)
+        i = i + 1
+    }
+    let mut s: i64 = 0
+    while s < max_sym {
+        let l = lengths.index_get(s)
+        if l < 0 || l > 15 {
+            return Err("invalid PNG huffman code length")
+        }
+        if l > 0 {
+            let _ = counts.set(l, counts.index_get(l) + 1)
+        }
+        s = s + 1
+    }
+    let offsets = Vec[i64].with_capacity(16)
+    let mut total: i64 = 0
+    i = 0
+    while i < 16 {
+        offsets.push(total)
+        total = total + counts.index_get(i)
+        i = i + 1
+    }
+    let symbols = Vec[i64].with_capacity(if total > 0 { total } else { 1 })
+    i = 0
     while i < total {
-        if i % 65535 == 0 {
-            let n = if total - i < 65535 { total - i } else { 65535 }
-            let final_flag: u8 = if i + n == total { 1 } else { 0 }
-            let size = ((data.at(pos + 1) ?? 0) as i64) + ((data.at(pos + 2) ?? 0) as i64) * 256
-            let inv = ((data.at(pos + 3) ?? 0) as i64) + ((data.at(pos + 4) ?? 0) as i64) * 256
-            if (data.at(pos) ?? 255) != final_flag || size != n || inv + n != 65535 {
+        symbols.push(0)
+        i = i + 1
+    }
+    s = 0
+    while s < max_sym {
+        let l = lengths.index_get(s)
+        if l > 0 {
+            let pos = offsets.index_get(l)
+            let _ = symbols.set(pos, s)
+            let _ = offsets.set(l, pos + 1)
+        }
+        s = s + 1
+    }
+    return Ok(PngHuffTable { counts: counts, symbols: symbols })
+}
+
+fn png_decode_huff(mut br: PngBitReader, tbl: PngHuffTable) -> Result[(i64, PngBitReader), String] {
+    let mut code: i64 = 0
+    let mut first: i64 = 0
+    let mut index: i64 = 0
+    let mut len: i64 = 1
+    while len <= 15 {
+        let pair = try png_br_read_bits(br, 1)
+        br = pair.1
+        code = (code << 1) | (pair.0 as i64)
+        let cnt = tbl.counts.index_get(len)
+        if code - cnt < first {
+            let sym_idx = index + (code - first)
+            if sym_idx < 0 || sym_idx >= tbl.symbols.len() {
+                return Err("PNG huffman symbol out of range")
+            }
+            return Ok((tbl.symbols.index_get(sym_idx), br))
+        }
+        index = index + cnt
+        first = (first + cnt) << 1
+        len = len + 1
+    }
+    return Err("invalid PNG huffman code")
+}
+
+fn png_fixed_lit_table() -> Result[PngHuffTable, String] {
+    let lens = Vec[i64].with_capacity(288)
+    let mut i: i64 = 0
+    while i < 288 {
+        let l: i64 = if i <= 143 { 8 } else if i <= 255 { 9 } else if i <= 279 { 7 } else { 8 }
+        lens.push(l)
+        i = i + 1
+    }
+    return png_build_huff(lens, 288)
+}
+
+fn png_fixed_dist_table() -> Result[PngHuffTable, String] {
+    let lens = Vec[i64].with_capacity(32)
+    let mut i: i64 = 0
+    while i < 32 {
+        lens.push(5)
+        i = i + 1
+    }
+    return png_build_huff(lens, 32)
+}
+
+fn png_len_base(sym: i64) -> i64 {
+    let bases: [29]i64 = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    ]
+    return bases[sym - 257]
+}
+
+fn png_len_extra(sym: i64) -> i64 {
+    let extra: [29]i64 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ]
+    return extra[sym - 257]
+}
+
+fn png_dist_base(sym: i64) -> i64 {
+    let bases: [30]i64 = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ]
+    return bases[sym]
+}
+
+fn png_dist_extra(sym: i64) -> i64 {
+    let extra: [30]i64 = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    ]
+    return extra[sym]
+}
+
+fn png_inflate_zlib(zdata: Bytes, expected_len: i64) -> Result[Bytes, String] {
+    if zdata.len() < 6 {
+        return Err("truncated PNG zlib stream")
+    }
+    let cmf = (zdata.at(0) ?? 0) as i64
+    let flg = (zdata.at(1) ?? 0) as i64
+    if (cmf & 15) != 8 || ((cmf * 256 + flg) % 31) != 0 || (flg & 32) != 0 {
+        return Err("invalid PNG zlib header")
+    }
+    let out = Bytes.owned_with_capacity(if expected_len > 0 { expected_len } else { 64 }) catch {
+        return Err("out of memory inflating PNG")
+    }
+    let mut br = PngBitReader { data: zdata, byte_pos: 2, bit_pos: 0 }
+    let mut is_final = false
+    while !is_final {
+        let bfinal_p = try png_br_read_bits(br, 1)
+        br = bfinal_p.1
+        is_final = bfinal_p.0 != 0
+        let btype_p = try png_br_read_bits(br, 2)
+        br = btype_p.1
+        let btype = btype_p.0
+        if btype == 0 {
+            br = png_br_align_byte(br)
+            if br.byte_pos + 4 > zdata.len() {
+                out.destroy()
+                return Err("truncated PNG stored block")
+            }
+            let sz = ((zdata.at(br.byte_pos) ?? 0) as i64) + ((zdata.at(br.byte_pos + 1) ?? 0) as i64) * 256
+            let inv = ((zdata.at(br.byte_pos + 2) ?? 0) as i64) + ((zdata.at(br.byte_pos + 3) ?? 0) as i64) * 256
+            if sz + inv != 65535 {
+                out.destroy()
                 return Err("invalid stored block")
             }
-            pos += 5
+            br.byte_pos = br.byte_pos + 4
+            if br.byte_pos + sz > zdata.len() {
+                out.destroy()
+                return Err("truncated PNG stored payload")
+            }
+            let mut k: i64 = 0
+            while k < sz {
+                out.push_byte(zdata.at(br.byte_pos + k) ?? 0) catch {
+                    out.destroy()
+                    return Err("out of memory inflating PNG")
+                }
+                k = k + 1
+            }
+            br.byte_pos = br.byte_pos + sz
+        } else if btype == 1 || btype == 2 {
+            let mut lit_tbl = PngHuffTable { counts: Vec[i64].new(), symbols: Vec[i64].new() }
+            let mut dist_tbl = PngHuffTable { counts: Vec[i64].new(), symbols: Vec[i64].new() }
+            if btype == 1 {
+                lit_tbl = png_fixed_lit_table() catch err { out.destroy(); return Err(err) }
+                dist_tbl = png_fixed_dist_table() catch err { out.destroy(); return Err(err) }
+            } else {
+                let hlit_p = png_br_read_bits(br, 5) catch err { out.destroy(); return Err(err) }
+                br = hlit_p.1
+                let hdist_p = png_br_read_bits(br, 5) catch err { out.destroy(); return Err(err) }
+                br = hdist_p.1
+                let hclen_p = png_br_read_bits(br, 4) catch err { out.destroy(); return Err(err) }
+                br = hclen_p.1
+                let hlit = (hlit_p.0 as i64) + 257
+                let hdist = (hdist_p.0 as i64) + 1
+                let hclen = (hclen_p.0 as i64) + 4
+                let cl_order: [19]i64 = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+                let cl_lens = Vec[i64].with_capacity(19)
+                let mut ci: i64 = 0
+                while ci < 19 { cl_lens.push(0); ci = ci + 1 }
+                ci = 0
+                while ci < hclen {
+                    let vp = png_br_read_bits(br, 3) catch err { out.destroy(); return Err(err) }
+                    br = vp.1
+                    let _ = cl_lens.set(cl_order[ci], vp.0 as i64)
+                    ci = ci + 1
+                }
+                let cl_tbl = png_build_huff(cl_lens, 19) catch err { out.destroy(); return Err(err) }
+                let all_lens = Vec[i64].with_capacity(hlit + hdist)
+                while all_lens.len() < hlit + hdist {
+                    let sp = png_decode_huff(br, cl_tbl) catch err { out.destroy(); return Err(err) }
+                    br = sp.1
+                    let sym = sp.0
+                    if sym < 16 {
+                        all_lens.push(sym)
+                    } else if sym == 16 {
+                        if all_lens.is_empty() { out.destroy(); return Err("invalid PNG repeat code") }
+                        let rp = png_br_read_bits(br, 2) catch err { out.destroy(); return Err(err) }
+                        br = rp.1
+                        let prev = all_lens.index_get(all_lens.len() - 1)
+                        let mut rep: i64 = 0
+                        while rep < (rp.0 as i64) + 3 { all_lens.push(prev); rep = rep + 1 }
+                    } else if sym == 17 {
+                        let rp = png_br_read_bits(br, 3) catch err { out.destroy(); return Err(err) }
+                        br = rp.1
+                        let mut rep: i64 = 0
+                        while rep < (rp.0 as i64) + 3 { all_lens.push(0); rep = rep + 1 }
+                    } else {
+                        let rp = png_br_read_bits(br, 7) catch err { out.destroy(); return Err(err) }
+                        br = rp.1
+                        let mut rep: i64 = 0
+                        while rep < (rp.0 as i64) + 11 { all_lens.push(0); rep = rep + 1 }
+                    }
+                }
+                let lit_lens = Vec[i64].with_capacity(hlit)
+                let mut li: i64 = 0
+                while li < hlit { lit_lens.push(all_lens.index_get(li)); li = li + 1 }
+                let dist_lens = Vec[i64].with_capacity(hdist)
+                let mut di: i64 = 0
+                while di < hdist { dist_lens.push(all_lens.index_get(hlit + di)); di = di + 1 }
+                lit_tbl = png_build_huff(lit_lens, hlit) catch err { out.destroy(); return Err(err) }
+                dist_tbl = png_build_huff(dist_lens, hdist) catch err { out.destroy(); return Err(err) }
+            }
+            while true {
+                let sp = png_decode_huff(br, lit_tbl) catch err { out.destroy(); return Err(err) }
+                br = sp.1
+                let sym = sp.0
+                if sym < 256 {
+                    out.push_byte(builtin.lossy_to[u8](sym)) catch { out.destroy(); return Err("out of memory") }
+                } else if sym == 256 {
+                    break
+                } else if sym <= 285 {
+                    let extra_l = png_len_extra(sym)
+                    let mut match_len = png_len_base(sym)
+                    if extra_l > 0 {
+                        let ep = png_br_read_bits(br, extra_l) catch err { out.destroy(); return Err(err) }
+                        br = ep.1
+                        match_len = match_len + (ep.0 as i64)
+                    }
+                    let dp = png_decode_huff(br, dist_tbl) catch err { out.destroy(); return Err(err) }
+                    br = dp.1
+                    if dp.0 < 0 || dp.0 >= 30 { out.destroy(); return Err("invalid PNG distance symbol") }
+                    let extra_d = png_dist_extra(dp.0)
+                    let mut dist = png_dist_base(dp.0)
+                    if extra_d > 0 {
+                        let dep = png_br_read_bits(br, extra_d) catch err { out.destroy(); return Err(err) }
+                        br = dep.1
+                        dist = dist + (dep.0 as i64)
+                    }
+                    if dist <= 0 || dist > out.len() { out.destroy(); return Err("PNG distance out of bounds") }
+                    let mut cp: i64 = 0
+                    while cp < match_len {
+                        let prev_b = out.at(out.len() - dist) ?? 0
+                        out.push_byte(prev_b) catch { out.destroy(); return Err("out of memory") }
+                        cp = cp + 1
+                    }
+                } else {
+                    out.destroy()
+                    return Err("invalid PNG literal/length symbol")
+                }
+            }
+        } else {
+            out.destroy()
+            return Err("invalid PNG deflate block type")
         }
-        let byte = data.at(pos) ?? 0
-        a = (a + (byte as u32)) % 65521
-        b = (b + a) % 65521
-        let x = i % stride
-        if x == 0 {
-            if byte != 0 { return Err("unsupported PNG filter") }
-        } else if x % 4 == 1 { r = byte as u16 }
-        else if x % 4 == 2 { g = byte as u16 }
-        else if x % 4 == 3 { blue = byte as u16 }
-        else {
-            // Evidence comparison uses opaque sRGB samples.
-            if byte != 255 { return Err("transparent evidence requires a reference background") }
-            pixels.push(SrgbSample { r: r, g: g, b: blue })
-        }
-        pos += 1
-        i += 1
     }
-    if ((b << 16) | a) != png_word(data, pos) { return Err("invalid PNG Adler checksum") }
+    br = png_br_align_byte(br)
+    if br.byte_pos + 4 > zdata.len() {
+        out.destroy()
+        return Err("missing PNG Adler checksum")
+    }
+    let mut a: u32 = 1
+    let mut b: u32 = 0
+    let mut oi: i64 = 0
+    while oi < out.len() {
+        a = (a + ((out.at(oi) ?? 0) as u32)) % 65521
+        b = (b + a) % 65521
+        oi = oi + 1
+    }
+    if ((b << 16) | a) != png_word(zdata, br.byte_pos) {
+        out.destroy()
+        return Err("invalid PNG Adler checksum")
+    }
+    return Ok(out)
+}
+
+fn png_paeth(a: i64, b: i64, c: i64) -> i64 {
+    let p = a + b - c
+    let pa = if p >= a { p - a } else { a - p }
+    let pb = if p >= b { p - b } else { b - p }
+    let pc = if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc { return a }
+    if pb <= pc { return b }
+    return c
+}
+
+/// Convert raw RGBA8 pixel bytes (e.g., from PAL `pal_decode_image_rgba`) into a `VisualArtifact`.
+pub fn decode_rgba_evidence_pixels(
+    id: String,
+    path: String,
+    width: i64,
+    height: i64,
+    rgba: Bytes,
+) -> Result[VisualArtifact, String] {
+    if width <= 0 || height <= 0 || width > 33554432 / height {
+        return Err("invalid RGBA evidence dimensions")
+    }
+    let expected = width * height * 4
+    if rgba.len() != expected {
+        return Err("RGBA evidence byte length mismatch")
+    }
+    let pixels = Vec[SrgbSample].with_capacity(width * height)
+    let mut i: i64 = 0
+    while i < expected {
+        let r = (rgba.at(i) ?? 0) as u16
+        let g = (rgba.at(i + 1) ?? 0) as u16
+        let b = (rgba.at(i + 2) ?? 0) as u16
+        let a = rgba.at(i + 3) ?? 0
+        if a != 255 {
+            return Err("transparent evidence requires a reference background")
+        }
+        pixels.push(SrgbSample { r: r, g: g, b: b })
+        i = i + 4
+    }
+    return Ok(VisualArtifact { id: id, path: path, width: width, height: height, pixels: pixels, max_value: 255 })
+}
+
+/// Pure-Kova PNG decoder supporting PAL PNGs (`kova_pal_encode_png_rgba`) and standard
+/// RGB8/RGBA8 PNGs (multi-IDAT, stored + fixed/dynamic Huffman DEFLATE, all 5 PNG scanline filters).
+pub fn decode_png_bytes(id: String, path: String, data: Bytes) -> Result[VisualArtifact, String] {
+    if data.len() < 33 || png_word(data, 0) != 0x89504e47 || png_word(data, 4) != 0x0d0a1a0a {
+        return Err("invalid PAL PNG header")
+    }
+    let mut pos: i64 = 8
+    let mut saw_ihdr = false
+    let mut saw_iend = false
+    let mut w: i64 = 0
+    let mut h: i64 = 0
+    let mut color_type: u8 = 0
+    let idat = Bytes.owned_with_capacity(data.len()) catch {
+        return Err("out of memory decoding PNG")
+    }
+    while pos + 12 <= data.len() {
+        let clen = png_word(data, pos) as i64
+        let ctype = png_word(data, pos + 4)
+        if clen < 0 || pos + 12 + clen > data.len() {
+            idat.destroy()
+            return Err("invalid PAL PNG chunks")
+        }
+        if !png_crc_ok(data, pos + 4, clen + 4) {
+            idat.destroy()
+            return Err("invalid PAL PNG chunks")
+        }
+        if ctype == 0x49484452 {
+            // IHDR
+            if clen != 13 {
+                idat.destroy()
+                return Err("invalid PAL PNG header")
+            }
+            w = png_word(data, pos + 8) as i64
+            h = png_word(data, pos + 12) as i64
+            let bit_depth = data.at(pos + 16) ?? 0
+            color_type = data.at(pos + 17) ?? 0
+            let comp = data.at(pos + 18) ?? 1
+            let filt = data.at(pos + 19) ?? 1
+            let interlace = data.at(pos + 20) ?? 1
+            if w <= 0 || h <= 0 || w > 33554432 / h || bit_depth != 8 ||
+               (color_type != 2 && color_type != 6) || comp != 0 || filt != 0 || interlace != 0 {
+                idat.destroy()
+                return Err("invalid PAL PNG header")
+            }
+            saw_ihdr = true
+        } else if ctype == 0x49444154 {
+            // IDAT
+            let mut k: i64 = 0
+            while k < clen {
+                idat.push_byte(data.at(pos + 8 + k) ?? 0) catch {
+                    idat.destroy()
+                    return Err("out of memory decoding PNG")
+                }
+                k = k + 1
+            }
+        } else if ctype == 0x49454e44 {
+            // IEND
+            saw_iend = true
+            break
+        }
+        pos = pos + 12 + clen
+    }
+    if !saw_ihdr || !saw_iend || idat.len() < 6 {
+        idat.destroy()
+        return Err("invalid PAL PNG chunks")
+    }
+    let bpp: i64 = if color_type == 6 { 4 } else { 3 }
+    let row_bytes = w * bpp
+    let stride = row_bytes + 1
+    let total = stride * h
+    let raw = png_inflate_zlib(idat, total) catch err {
+        idat.destroy()
+        return Err(err)
+    }
+    idat.destroy()
+    if raw.len() != total {
+        raw.destroy()
+        return Err("invalid IDAT length")
+    }
+    let recon = Bytes.owned_with_capacity(row_bytes * h) catch {
+        raw.destroy()
+        return Err("out of memory decoding PNG")
+    }
+    let mut y: i64 = 0
+    while y < h {
+        let ftype = raw.at(y * stride) ?? 255
+        if ftype > 4 {
+            raw.destroy()
+            recon.destroy()
+            return Err("unsupported PNG filter")
+        }
+        let mut x: i64 = 0
+        while x < row_bytes {
+            let filt_b = (raw.at(y * stride + 1 + x) ?? 0) as i64
+            let a_b: i64 = if x >= bpp { (recon.at(y * row_bytes + x - bpp) ?? 0) as i64 } else { 0 }
+            let b_b: i64 = if y > 0 { (recon.at((y - 1) * row_bytes + x) ?? 0) as i64 } else { 0 }
+            let c_b: i64 = if x >= bpp && y > 0 { (recon.at((y - 1) * row_bytes + x - bpp) ?? 0) as i64 } else { 0 }
+            let val: i64 = if ftype == 0 {
+                filt_b
+            } else if ftype == 1 {
+                (filt_b + a_b) & 255
+            } else if ftype == 2 {
+                (filt_b + b_b) & 255
+            } else if ftype == 3 {
+                (filt_b + ((a_b + b_b) >> 1)) & 255
+            } else {
+                (filt_b + png_paeth(a_b, b_b, c_b)) & 255
+            }
+            recon.push_byte(builtin.lossy_to[u8](val)) catch {
+                raw.destroy()
+                recon.destroy()
+                return Err("out of memory decoding PNG")
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    raw.destroy()
+    let pixels = Vec[SrgbSample].with_capacity(w * h)
+    let mut pi: i64 = 0
+    while pi < w * h {
+        let off = pi * bpp
+        let r = (recon.at(off) ?? 0) as u16
+        let g = (recon.at(off + 1) ?? 0) as u16
+        let b = (recon.at(off + 2) ?? 0) as u16
+        if bpp == 4 {
+            let alpha = recon.at(off + 3) ?? 0
+            if alpha != 255 {
+                recon.destroy()
+                return Err("transparent evidence requires a reference background")
+            }
+        }
+        pixels.push(SrgbSample { r: r, g: g, b: b })
+        pi = pi + 1
+    }
+    recon.destroy()
     return Ok(VisualArtifact { id: id, path: path, width: w, height: h, pixels: pixels, max_value: 255 })
+}
+
+pub fn decode_evidence_bytes(id: String, path: String, data: Bytes) -> Result[VisualArtifact, String] {
+    if path_ext(path) == ".png" || (data.len() >= 8 && png_word(data, 0) == 0x89504e47 && png_word(data, 4) == 0x0d0a1a0a) {
+        return decode_png_bytes(id, path, data)
+    }
+    return decode_ppm_bytes(id, path, data)
 }
 
 pub fn decode_ppm_bytes(id: String, path: String, bytes: Bytes) -> Result[VisualArtifact, String] {
@@ -785,7 +1245,7 @@ fn load_evidence_inputs(inp: EvidenceInput, out: Vec[VisualArtifact]) -> Result[
 pub fn run_evidence(args: Vec[String]) -> i32 {
     let usage =
         "usage: kova-ui evidence --reference <id=path> --candidate <id=path> [--threshold=<dE00>] [--format=json|text]\n" +
-        "       kova-ui evidence <reference.ppm> <candidate.ppm> [--format=json]\n\n" +
+        "       kova-ui evidence <reference.png|ppm> <candidate.png|ppm> [--format=json]\n\n" +
         "Each path may be a PAL PNG, P6 PPM or directory of either. Repeated\n" +
         "--reference/--candidate flags form a rectangular matrix. The first\n" +
         "positional form is shorthand for one reference and one candidate.\n"
@@ -879,7 +1339,7 @@ pub fn run_evidence(args: Vec[String]) -> i32 {
 
     if !positional.is_empty() {
         if !refs.is_empty() || !cands.is_empty() || positional.len() != 2 {
-            write_stderr("kova-ui: positional evidence input requires exactly two PPM paths\n")
+            write_stderr("kova-ui: positional evidence input requires exactly two PNG or PPM paths\n")
             return 2
         }
         let r0 = parse_evidence_input(positional.index_get(0), "reference") catch err {

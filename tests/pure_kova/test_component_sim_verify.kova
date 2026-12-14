@@ -1,0 +1,582 @@
+//! Pure-Kova KOV-1518 Headless Single-Component Workbench & Zero-Config 4-Layer Gate Tests.
+//! Covers:
+//!   - All 6 negative gates (overflow, hitbox overlap, zero-width widget, excess steady-state
+//!     heap allocations, missing keyboard-reachable focus, removing business fix fails red)
+//!   - Unreachable primary button outside viewport
+//!   - 5-host focus-restoration stack, Tab order, roving group Arrow/Home/End, Escape restore
+//!   - Positive single-component 5-state Fixture matrix & composed full-app scenario reuse (< 1s)
+//!   - PAL PNG & filtered PNG evidence decoding (`x.tooling.evidence`)
+//!   - Real RenderTape + TextLayout `run_workbench_trace`
+
+package main
+
+import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64}
+import std.text.{contains}
+import x.pal.sys.{
+    fs_mkdir_p, fs_remove_all, fs_write_text, kova_pal_calloc, kova_pal_encode_png_rgba,
+    kova_pal_free, kova_pal_proc_pid, write_stdout,
+}
+import x.tooling.evidence.{
+    SrgbSample, compare_visual_artifacts, decode_evidence_bytes, decode_png_bytes,
+    decode_rgba_evidence_pixels, run_evidence,
+}
+import x.tooling.fmt.{default_temp_parent, fmt_f64_g, tl_path_join}
+import x.tooling.sim.{
+    ComponentBox, ComponentBudgetLimits, ComponentFixtureSpec, ComponentViewport, ComponentViolation,
+    FocusHostMachine, Layer3Assertion, SimFocusGroup, SimFocusKeyEvent, SimFocusNode,
+    SimFocusScope, default_component_budget_limits, evaluate_layer1_geometry,
+    evaluate_layer2_focus, evaluate_layer4_budget, format_component_workbench_report_json,
+    run_component_workbench, run_sim_component, run_workbench_trace,
+}
+import x.tooling.verify.{
+    AppBusinessAssertionSpec, AppVerifyScenario, format_app_verify_result_json,
+    verify_app_scenario,
+}
+
+fn has_violation_code(vs: Vec[ComponentViolation], code: String) -> bool {
+    let mut i: i64 = 0
+    while i < vs.len() {
+        if vs.index_get(i).code == code { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn mk_box(
+    id: String,
+    parent_idx: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    is_scroll: bool,
+    is_interactive: bool,
+    is_primary: bool,
+    text: String,
+    single_line: bool,
+) -> ComponentBox {
+    return ComponentBox {
+        id: id,
+        parent_idx: parent_idx,
+        x: x,
+        y: y,
+        w: w,
+        h: h,
+        is_scroll: is_scroll,
+        is_interactive: is_interactive,
+        is_primary: is_primary,
+        is_disabled: false,
+        is_hidden: false,
+        text: text,
+        font_size: 14.0,
+        single_line: single_line,
+    }
+}
+
+@io
+fn test_negative_gate_1_overflow() -> void {
+    let vp = ComponentViewport { width: 400, height: 300 }
+
+    // 1a. Child box extends past non-scrollable parent
+    let boxes = Vec[ComponentBox].new()
+    boxes.push(mk_box("panel", -1, 0, 0, 200, 120, false, false, false, "", false))
+    boxes.push(mk_box("child_overflow", 0, 10, 10, 240, 40, false, true, false, "Save", true))
+    let r1 = evaluate_layer1_geometry(vp, boxes)
+    assert_msg(!r1.pass, "non-scrollable child overflow must fail L1")
+    assert_msg(r1.overflow_count > 0 && has_violation_code(r1.violations, "L1_OVERFLOW_CLIP"),
+               "expected L1_OVERFLOW_CLIP violation")
+
+    // 1b. Long single-line text overflows narrow non-scrollable box via real TextLayout
+    let tboxes = Vec[ComponentBox].new()
+    tboxes.push(mk_box(
+        "narrow_badge",
+        -1,
+        10,
+        10,
+        48,
+        24,
+        false,
+        false,
+        false,
+        "ExtremelyLongUnwrappedLabelThatMustOverflowFortyEightPixels",
+        true,
+    ))
+    let r2 = evaluate_layer1_geometry(vp, tboxes)
+    assert_msg(!r2.pass, "TextLayout overflow in non-scrollable box must fail L1")
+    assert_msg(has_violation_code(r2.violations, "L1_OVERFLOW_CLIP"), "expected TextLayout L1_OVERFLOW_CLIP")
+
+    // 1c. Scrollable parent permits child extending beyond parent height
+    let sboxes = Vec[ComponentBox].new()
+    sboxes.push(mk_box("scroll_list", -1, 0, 0, 200, 120, true, false, false, "", false))
+    sboxes.push(mk_box("row_far", 0, 0, 150, 180, 32, false, false, false, "Row", false))
+    let r3 = evaluate_layer1_geometry(vp, sboxes)
+    assert_msg(r3.pass, "scrollable parent should allow child overflow")
+    write_stdout("[PASS] negative_gate_1_overflow\n")
+}
+
+@io
+fn test_negative_gate_2_hitbox_overlap() -> void {
+    let vp = ComponentViewport { width: 400, height: 300 }
+    let boxes = Vec[ComponentBox].new()
+    boxes.push(mk_box("toolbar", -1, 0, 0, 400, 60, false, false, false, "", false))
+    boxes.push(mk_box("btn_cancel", 0, 16, 12, 100, 32, false, true, false, "Cancel", true))
+    boxes.push(mk_box("btn_submit", 0, 80, 12, 100, 32, false, true, true, "Submit", true))
+    let res = evaluate_layer1_geometry(vp, boxes)
+    assert_msg(!res.pass, "overlapping interactive sibling hitboxes must fail L1")
+    assert_msg(res.overlap_count > 0 && has_violation_code(res.violations, "L1_HITBOX_OVERLAP"),
+               "expected L1_HITBOX_OVERLAP violation")
+    write_stdout("[PASS] negative_gate_2_hitbox_overlap\n")
+}
+
+@io
+fn test_negative_gate_3_zero_width_and_offviewport_primary() -> void {
+    let vp = ComponentViewport { width: 320, height: 480 }
+
+    // Zero-width interactive widget
+    let zboxes = Vec[ComponentBox].new()
+    zboxes.push(mk_box("btn_zero", -1, 16, 16, 0, 32, false, true, false, "", true))
+    let r1 = evaluate_layer1_geometry(vp, zboxes)
+    assert_msg(!r1.pass, "zero-width widget must fail L1")
+    assert_msg(r1.invalid_dim_count > 0 && has_violation_code(r1.violations, "L1_NON_POSITIVE_DIM"),
+               "expected L1_NON_POSITIVE_DIM violation")
+
+    // Unreachable primary button outside viewport
+    let pboxes = Vec[ComponentBox].new()
+    pboxes.push(mk_box("scroll_wrap", -1, 0, 0, 320, 480, true, false, false, "", false))
+    pboxes.push(mk_box("btn_primary", 0, 280, 16, 120, 36, false, true, true, "Confirm", true))
+    let r2 = evaluate_layer1_geometry(vp, pboxes)
+    assert_msg(!r2.pass, "off-viewport primary button must fail L1")
+    assert_msg(r2.unreachable_primary_count > 0 && has_violation_code(r2.violations, "L1_PRIMARY_OUTSIDE_VIEWPORT"),
+               "expected L1_PRIMARY_OUTSIDE_VIEWPORT violation")
+    write_stdout("[PASS] negative_gate_3_zero_width_and_offviewport_primary\n")
+}
+
+@io
+fn test_negative_gate_4_steady_state_heap_allocs() -> void {
+    let boxes = Vec[ComponentBox].new()
+    boxes.push(mk_box("card", -1, 0, 0, 320, 120, false, false, false, "Card Header", false))
+    boxes.push(mk_box("cta", 0, 16, 64, 120, 36, false, true, true, "Apply", true))
+    let limits = default_component_budget_limits()
+
+    // Clean steady-state run: real RenderTape + TextLayout cache hit -> heap_allocs == 0
+    let ok_res = evaluate_layer4_budget(boxes, limits, 0)
+    assert_msg(ok_res.pass, "clean steady-state budget must pass L4")
+    assert_eq(ok_res.heap_allocs, 0)
+    assert_msg(ok_res.tape_bytes > 0 && ok_res.mount_ops >= 4 && ok_res.text_cache_hits >= 2,
+               "expected real RenderTape bytes and TextLayout cache hits")
+
+    // Injected excess steady-state heap allocation -> fails red
+    let bad_res = evaluate_layer4_budget(boxes, limits, 3)
+    assert_msg(!bad_res.pass, "excess steady-state heap_allocs must fail L4")
+    assert_eq(bad_res.heap_allocs, 3)
+    assert_msg(has_violation_code(bad_res.violations, "L4_STEADY_STATE_HEAP_ALLOC"),
+               "expected L4_STEADY_STATE_HEAP_ALLOC violation")
+    write_stdout("[PASS] negative_gate_4_steady_state_heap_allocs\n")
+}
+
+fn test_negative_gate_5_missing_keyboard_focus() -> void {
+    let boxes = Vec[ComponentBox].new()
+    boxes.push(mk_box("btn_ok", -1, 16, 16, 100, 32, false, true, true, "OK", true))
+    boxes.push(mk_box("btn_orphan", -1, 132, 16, 100, 32, false, true, false, "Orphan", true))
+
+    // Focus graph omits btn_orphan -> L2 must fail red
+    let fnodes = Vec[SimFocusNode].new()
+    fnodes.push(SimFocusNode {
+        id: "btn_ok",
+        role: "button",
+        scope: "root",
+        group: "",
+        focusable: true,
+        disabled: false,
+        hidden: false,
+        selected: false,
+    })
+    let res = evaluate_layer2_focus(
+        boxes,
+        fnodes,
+        Vec[SimFocusGroup].new(),
+        Vec[SimFocusScope].new(),
+        Vec[SimFocusKeyEvent].new(),
+        "",
+    )
+    assert_msg(!res.pass, "missing keyboard-reachable focus must fail L2")
+    assert_msg(res.unreachable_focus_ids.len() == 1 && res.unreachable_focus_ids.index_get(0) == "btn_orphan",
+               "expected btn_orphan in unreachable_focus_ids")
+    assert_msg(has_violation_code(res.violations, "L2_UNREACHABLE_FOCUS"),
+               "expected L2_UNREACHABLE_FOCUS violation")
+    write_stdout("[PASS] negative_gate_5_missing_keyboard_focus\n")
+}
+
+fn test_five_host_focus_restoration_stack_and_keys() -> void {
+    let scopes = Vec[SimFocusScope].new()
+    scopes.push(SimFocusScope { id: "root", parent: "", modal: false, restore: "" })
+    scopes.push(SimFocusScope { id: "confirm_dialog", parent: "root", modal: true, restore: "" })
+    scopes.push(SimFocusScope { id: "explicit_restore_dialog", parent: "root", modal: true, restore: "btn_save" })
+
+    let members = Vec[String].new()
+    members.push("tab_general")
+    members.push("tab_security")
+    members.push("tab_billing")
+    let groups = Vec[SimFocusGroup].new()
+    groups.push(SimFocusGroup {
+        id: "nav_tabs",
+        orientation: "horizontal",
+        tab_stop: "active",
+        active: "tab_general",
+        members: members,
+    })
+
+    let nodes = Vec[SimFocusNode].new()
+    nodes.push(SimFocusNode { id: "btn_save", role: "button", scope: "root", group: "", focusable: true, disabled: false, hidden: false, selected: false })
+    nodes.push(SimFocusNode { id: "tab_general", role: "tab", scope: "root", group: "nav_tabs", focusable: true, disabled: false, hidden: false, selected: true })
+    nodes.push(SimFocusNode { id: "tab_security", role: "tab", scope: "root", group: "nav_tabs", focusable: true, disabled: false, hidden: false, selected: false })
+    nodes.push(SimFocusNode { id: "tab_billing", role: "tab", scope: "root", group: "nav_tabs", focusable: true, disabled: false, hidden: false, selected: false })
+    nodes.push(SimFocusNode { id: "dlg_ok", role: "button", scope: "confirm_dialog", group: "", focusable: true, disabled: false, hidden: false, selected: false })
+    nodes.push(SimFocusNode { id: "exp_ok", role: "button", scope: "explicit_restore_dialog", group: "", focusable: true, disabled: false, hidden: false, selected: false })
+
+    let mut m = FocusHostMachine.create(nodes, groups, scopes)
+
+    // 1. Tab order collapses roving group to active tab
+    let order = m.tab_order()
+    assert_eq(order.len(), 2)
+    assert_eq(order.index_get(0), "btn_save")
+    assert_eq(order.index_get(1), "tab_general")
+
+    // 2. Tab -> btn_save -> Tab -> tab_general -> ArrowRight -> tab_security -> End -> tab_billing
+    assert_msg(m.apply_key("Tab", false) && m.human_node == "btn_save", "first Tab focuses btn_save")
+    assert_msg(m.apply_key("Tab", false) && m.human_node == "tab_general", "second Tab focuses active tab")
+    assert_msg(m.apply_key("ArrowRight", false) && m.human_node == "tab_security", "ArrowRight moves in horizontal group")
+    assert_msg(!m.apply_key("ArrowDown", false) && m.last_error == "not_in_group", "ArrowDown rejected on horizontal group")
+    assert_msg(m.apply_key("End", false) && m.human_node == "tab_billing", "End jumps to last member")
+    assert_msg(m.apply_key("Home", false) && m.human_node == "tab_general", "Home jumps to first member")
+
+    // 3. Modal open_scope pushes focus_restore_stack; Escape restores previous focus (tab_general)
+    assert_msg(m.open_scope("confirm_dialog", "dlg_ok") && m.human_node == "dlg_ok", "modal opens on dlg_ok")
+    assert_msg(m.apply_key("Escape", false) && m.human_node == "tab_general", "Escape restores previous focus")
+
+    // 4. Explicit restore target overrides previous focus
+    assert_msg(m.open_scope("explicit_restore_dialog", "exp_ok") && m.human_node == "exp_ok", "explicit modal opens")
+    assert_msg(m.apply_key("Escape", false) && m.human_node == "btn_save", "Escape restores explicit restore target")
+
+    // 5. Fallback to nearest focusable ancestor when previous node becomes disabled
+    assert_msg(m.set_focus("tab_billing"), "focus tab_billing")
+    assert_msg(m.open_scope("confirm_dialog", "dlg_ok"), "re-open confirm_dialog")
+    assert_msg(m.apply_event(SimFocusKeyEvent { kind: "disable", key: "", shift: false, scope: "", target: "tab_billing" }),
+               "disable previous focus node")
+    assert_msg(m.apply_key("Escape", false) && m.human_node == "btn_save",
+               "Escape falls back to nearest focusable ancestor in root scope")
+    write_stdout("[PASS] five_host_focus_restoration_stack_and_keys\n")
+}
+
+fn build_clean_component_fixture_matrix() -> Vec[ComponentFixtureSpec] {
+    let names = Vec[String].new()
+    names.push("empty_state")
+    names.push("long_text")
+    names.push("narrow_viewport")
+    names.push("error_state")
+    names.push("keyboard_navigation")
+
+    let out = Vec[ComponentFixtureSpec].new()
+    let mut i: i64 = 0
+    while i < names.len() {
+        let nm = names.index_get(i)
+        let vp = if nm == "narrow_viewport" {
+            ComponentViewport { width: 320, height: 480 }
+        } else {
+            ComponentViewport { width: 640, height: 400 }
+        }
+        let w_inner = vp.width - 32
+        let boxes = Vec[ComponentBox].new()
+        boxes.push(mk_box("comp_root", -1, 0, 0, vp.width, vp.height, false, false, false, "", false))
+        let label = if nm == "empty_state" {
+            ""
+        } else if nm == "long_text" {
+            "Multi-line wrapped component description that fits comfortably within a 96px tall box without clipping"
+        } else if nm == "error_state" {
+            "Error: network timeout - retry"
+        } else {
+            "Ready"
+        }
+        let text_h: i64 = if nm == "long_text" { 96 } else { 32 }
+        boxes.push(mk_box("comp_label", 0, 16, 16, w_inner, text_h, false, false, false, label, false))
+        boxes.push(mk_box("comp_primary", 0, 16, 16 + text_h + 12, 120, 36, false, true, true, "Confirm", true))
+        boxes.push(mk_box("comp_secondary", 0, 148, 16 + text_h + 12, 120, 36, false, true, false, "Cancel", true))
+
+        let fnodes = Vec[SimFocusNode].new()
+        fnodes.push(SimFocusNode { id: "comp_primary", role: "button", scope: "root", group: "", focusable: true, disabled: false, hidden: false, selected: false })
+        fnodes.push(SimFocusNode { id: "comp_secondary", role: "button", scope: "root", group: "", focusable: true, disabled: false, hidden: false, selected: false })
+
+        let scopes = Vec[SimFocusScope].new()
+        scopes.push(SimFocusScope { id: "root", parent: "", modal: false, restore: "" })
+
+        let events = Vec[SimFocusKeyEvent].new()
+        let mut exp_focus = ""
+        if nm == "keyboard_navigation" {
+            events.push(SimFocusKeyEvent { kind: "key", key: "Tab", shift: false, scope: "", target: "" })
+            events.push(SimFocusKeyEvent { kind: "key", key: "Tab", shift: false, scope: "", target: "" })
+            exp_focus = "comp_secondary"
+        }
+
+        let asserts = Vec[Layer3Assertion].new()
+        asserts.push(Layer3Assertion { id: nm + ".ready", expected: "ok", actual: "ok", passed: true })
+
+        out.push(ComponentFixtureSpec {
+            name: nm,
+            viewport: vp,
+            boxes: boxes,
+            focus_nodes: fnodes,
+            focus_groups: Vec[SimFocusGroup].new(),
+            focus_scopes: scopes,
+            key_events: events,
+            expected_final_focus: exp_focus,
+            assertions: asserts,
+            injected_steady_state_allocs: 0,
+            limits: default_component_budget_limits(),
+        })
+        i = i + 1
+    }
+    return out
+}
+
+@io
+fn test_negative_gate_6_and_positive_component_app_reuse() -> void {
+    let assertions = Vec[AppBusinessAssertionSpec].new()
+    assertions.push(AppBusinessAssertionSpec {
+        id: "confirm_saves_draft",
+        description: "Confirm action persists draft status",
+        key: "draft_status",
+        expected: "saved",
+    })
+
+    let unfixed = HashMap[String, String].new()
+    let _ = unfixed.insert("draft_status", "dirty")
+    let fixed = HashMap[String, String].new()
+    let _ = fixed.insert("draft_status", "saved")
+
+    // 1. Positive single-component verification with fix probe enabled
+    let sc_ok = AppVerifyScenario {
+        name: "confirm_dialog_scenario",
+        component: "ConfirmCard",
+        fixtures: build_clean_component_fixture_matrix(),
+        assertions: assertions,
+        baseline_unfixed_values: unfixed,
+        fixed_values: fixed,
+        require_fix_regression_probe: true,
+    }
+    let comp_res = verify_app_scenario(
+        sc_ok,
+        "component",
+        ComponentViewport { width: 1024, height: 768 },
+        Vec[ComponentBox].new(),
+        0,
+        0,
+    )
+    assert_msg(comp_res.pass, "positive single-component 5-state verification must pass")
+    assert_msg(comp_res.fix_probe_failed_without_fix, "fix regression probe must confirm unfixed baseline fails")
+    assert_msg(comp_res.elapsed_ms < 1000.0 && comp_res.component_report.within_1s, "component verify must finish in < 1s")
+    assert_eq(comp_res.component_report.states.len(), 5)
+    let comp_json = format_app_verify_result_json(comp_res)
+    assert_msg(contains(comp_json, "\"schema\":\"kova.ui.verify.general.v1\"") &&
+               contains(comp_json, "\"runtime_verified\":true") &&
+               contains(comp_json, "\"measurement\":\"runtime_tape_text_layout\""),
+               "structured JSON report fields present")
+
+    // 2. Positive full-app composed verification reusing the EXACT SAME scenario
+    let shell_chrome = Vec[ComponentBox].new()
+    shell_chrome.push(mk_box("app_shell", -1, 0, 0, 1024, 768, false, false, false, "", false))
+    shell_chrome.push(mk_box("app_nav_btn", 0, 16, 16, 100, 32, false, true, false, "Home", true))
+    let sc_app = AppVerifyScenario {
+        name: "confirm_dialog_scenario",
+        component: "ConfirmCard",
+        fixtures: build_clean_component_fixture_matrix(),
+        assertions: assertions,
+        baseline_unfixed_values: unfixed,
+        fixed_values: fixed,
+        require_fix_regression_probe: true,
+    }
+    let app_res = verify_app_scenario(
+        sc_app,
+        "app",
+        ComponentViewport { width: 1024, height: 768 },
+        shell_chrome,
+        200,
+        80,
+    )
+    assert_msg(app_res.pass, "full-app composed verification reusing component scenario must pass")
+    assert_msg(app_res.elapsed_ms < 1000.0, "full-app composed verify must finish in < 1s")
+
+    // 3. Negative Gate 6: Removing the business fix causes red failure
+    let sc_removed_fix = AppVerifyScenario {
+        name: "confirm_dialog_scenario_unfixed",
+        component: "ConfirmCard",
+        fixtures: build_clean_component_fixture_matrix(),
+        assertions: assertions,
+        baseline_unfixed_values: unfixed,
+        fixed_values: unfixed,
+        require_fix_regression_probe: true,
+    }
+    let unfixed_res = verify_app_scenario(
+        sc_removed_fix,
+        "component",
+        ComponentViewport { width: 1024, height: 768 },
+        Vec[ComponentBox].new(),
+        0,
+        0,
+    )
+    assert_msg(!unfixed_res.pass && !unfixed_res.business_assertions_passed,
+               "removing business fix must fail red")
+
+    // 4. Vacuous assertion guard: if baseline_unfixed also passes, probe rejects it
+    let sc_vacuous = AppVerifyScenario {
+        name: "vacuous_scenario",
+        component: "ConfirmCard",
+        fixtures: build_clean_component_fixture_matrix(),
+        assertions: assertions,
+        baseline_unfixed_values: fixed,
+        fixed_values: fixed,
+        require_fix_regression_probe: true,
+    }
+    let vac_res = verify_app_scenario(
+        sc_vacuous,
+        "component",
+        ComponentViewport { width: 1024, height: 768 },
+        Vec[ComponentBox].new(),
+        0,
+        0,
+    )
+    assert_msg(!vac_res.pass && !vac_res.fix_probe_failed_without_fix,
+               "vacuous assertion must fail regression probe")
+
+    write_stdout("[PASS] negative_gate_6_and_positive_component_app_reuse (component=" +
+        fmt_f64_g(comp_res.elapsed_ms, 4) + "ms, app=" + fmt_f64_g(app_res.elapsed_ms, 4) + "ms)\n")
+}
+
+@io
+fn test_evidence_pal_png_and_rgba_decoding(root: String) -> void {
+    // 1. Encode 2x2 opaque RGBA8 image using PAL `kova_pal_encode_png_rgba`
+    let rgba_ptr = unsafe { kova_pal_calloc(16, 1) }
+    assert_msg(rgba_ptr != 0, "alloc rgba")
+    defer { unsafe { kova_pal_free(rgba_ptr) } }
+    let mut p: i64 = 0
+    while p < 4 {
+        let base = builtin.lossy_to[i64](rgba_ptr) + p * 4
+        unsafe {
+            ptr_store[u8](base, 0, 30)
+            ptr_store[u8](base, 1, 144)
+            ptr_store[u8](base, 2, 255)
+            ptr_store[u8](base, 3, 255)
+        }
+        p = p + 1
+    }
+    let len_box = unsafe { kova_pal_calloc(1, 8) }
+    assert_msg(len_box != 0, "alloc len_box")
+    defer { unsafe { kova_pal_free(len_box) } }
+    let png_ptr = unsafe { kova_pal_encode_png_rgba(rgba_ptr, 2, 2, len_box) }
+    assert_msg(png_ptr != 0, "PAL PNG encode succeeded")
+    defer { unsafe { kova_pal_free(png_ptr) } }
+    let png_len = builtin.lossy_to[i64](unsafe { ptr_load[usize](builtin.lossy_to[i64](len_box), 0) })
+    assert_msg(png_len > 33, "encoded PNG has valid size")
+
+    let png_bytes = Bytes.owned_with_capacity(png_len) catch {
+        assert_msg(false, "alloc png_bytes")
+        return
+    }
+    defer png_bytes.destroy()
+    let mut i: i64 = 0
+    while i < png_len {
+        let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](png_ptr), i) }
+        png_bytes.push_byte(b) catch { assert_msg(false, "push png byte"); return }
+        i = i + 1
+    }
+
+    let art = decode_png_bytes("pal_ref", "ref.png", png_bytes) catch err {
+        assert_msg(false, "decode_png_bytes failed: " + err)
+        return
+    }
+    assert_eq(art.width, 2)
+    assert_eq(art.height, 2)
+    assert_eq(art.pixels.len(), 4)
+    let px0 = art.pixels.index_get(0)
+    assert_msg(px0.r == 30 && px0.g == 144 && px0.b == 255, "decoded PAL PNG pixel matches sRGB")
+
+    // 2. Compare via `decode_evidence_bytes` + `compare_visual_artifacts`
+    let art2 = decode_evidence_bytes("pal_cand", "cand.png", png_bytes) catch err {
+        assert_msg(false, "decode_evidence_bytes failed: " + err)
+        return
+    }
+    let dist = compare_visual_artifacts(art, art2) catch err {
+        assert_msg(false, "compare_visual_artifacts failed: " + err)
+        return
+    }
+    assert_eq(dist.max, 0.0)
+
+    // 3. Direct RGBA helper (`decode_rgba_evidence_pixels`)
+    let raw_rgba = Bytes.owned_with_capacity(16) catch { assert_msg(false, "alloc raw_rgba"); return }
+    defer raw_rgba.destroy()
+    let mut k: i64 = 0
+    while k < 4 {
+        raw_rgba.push_byte(30) catch {}
+        raw_rgba.push_byte(144) catch {}
+        raw_rgba.push_byte(255) catch {}
+        raw_rgba.push_byte(255) catch {}
+        k = k + 1
+    }
+    let rgba_art = decode_rgba_evidence_pixels("rgba_direct", "direct.png", 2, 2, raw_rgba) catch err {
+        assert_msg(false, "decode_rgba_evidence_pixels failed: " + err)
+        return
+    }
+    let dist_rgba = compare_visual_artifacts(art, rgba_art) catch err {
+        assert_msg(false, "compare_visual_artifacts rgba failed: " + err)
+        return
+    }
+    assert_eq(dist_rgba.max, 0.0)
+    let _ = root
+    write_stdout("[PASS] evidence_pal_png_and_rgba_decoding\n")
+}
+
+@io
+fn test_workbench_trace_and_sim_component_cli(root: String) -> void {
+    let dt = run_workbench_trace("data-table") catch err {
+        assert_msg(false, "run_workbench_trace data-table failed: " + err)
+        return
+    }
+    assert_eq(dt, 0)
+    let dv = run_workbench_trace("diff-view") catch err {
+        assert_msg(false, "run_workbench_trace diff-view failed: " + err)
+        return
+    }
+    assert_eq(dv, 0)
+
+    // Test `run_sim_component` with a minimal ViewHIR JSON file
+    let hir_path = tl_path_join(root, "card.view.hir.json")
+    let hir_json = "{\"schema\":\"kova.view_hir.v1\",\"view_id\":1,\"templates\":[{\"template_id\":1,\"nodes\":[{\"structural_slot_id\":1,\"primitive\":1,\"props\":[{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Hello Card\"}}],\"children\":[]},{\"structural_slot_id\":2,\"primitive\":3,\"props\":[{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Submit\"}}],\"children\":[]}]}],\"style_consts\":[],\"child_imports\":[],\"agent_descriptors\":[]}"
+    assert_msg(fs_write_text(hir_path, hir_json, false), "write hir fixture")
+    let cli_args = Vec[String].new()
+    cli_args.push("--component")
+    cli_args.push(hir_path)
+    cli_args.push("--viewport")
+    cli_args.push("640x480")
+    cli_args.push("--format=json")
+    let code = run_sim_component(cli_args, "")
+    assert_eq(code, 0)
+    write_stdout("[PASS] workbench_trace_and_sim_component_cli\n")
+}
+
+fn main() -> void {
+    let root = tl_path_join(default_temp_parent(), "kova-kov1518-" + fmt_i64(unsafe { kova_pal_proc_pid() }))
+    assert_msg(fs_mkdir_p(root), "mkdir temp root")
+    defer { let _ = fs_remove_all(root) }
+
+    test_negative_gate_1_overflow()
+    test_negative_gate_2_hitbox_overlap()
+    test_negative_gate_3_zero_width_and_offviewport_primary()
+    test_negative_gate_4_steady_state_heap_allocs()
+    test_negative_gate_5_missing_keyboard_focus()
+    test_five_host_focus_restoration_stack_and_keys()
+    test_negative_gate_6_and_positive_component_app_reuse()
+    test_evidence_pal_png_and_rgba_decoding(root)
+    test_workbench_trace_and_sim_component_cli(root)
+    write_stdout("[PASS] ALL KOV-1518 COMPONENT SIM & VERIFY GATES PASSED\n")
+}

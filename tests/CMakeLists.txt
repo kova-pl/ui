@@ -509,3 +509,10 @@ add_test(NAME kova_example_notebook_workbench_tests COMMAND "${KOVA_UI_KOVA_BIN}
 set_tests_properties(kova_example_notebook_workbench_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_component_sim_verify_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_component_sim_verify.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+set_tests_properties(kova_component_sim_verify_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
