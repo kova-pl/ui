@@ -5,6 +5,7 @@
 package x.ui.store
 
 import std.collections.{HashKey, HashMap, Vec}
+import std.mem.{ArenaMgr, ArenaRef}
 import x.ui.{OwnerHandle, Rx, SelectorHandle, SignalHandle, TrackCtx, UiKey, WriteCtx}
 
 struct StoreRow[T] {
@@ -18,13 +19,23 @@ struct OrderedKey[K] {
     token: i64,
 }
 
-pub struct StoreVec[K, T] {
+struct StoreVecInner[K, T] {
     rows: HashMap[K, StoreRow[T]],
     order: Vec[OrderedKey[K]],
+}
+
+pub struct StoreVec[K, T] {
+    arena: ArenaMgr,
+    ptr: *mut StoreVecInner[K, T],
     owner: OwnerHandle,
     revision: SignalHandle,
     selected: SignalHandle,
     selector: SelectorHandle,
+}
+
+fn sv_lookup_row[K: HashKey, T](rows: HashMap[K, StoreRow[T]], key: K) -> Option[StoreRow[T]] {
+    let entry = rows.get(key) ?? { return None }
+    return Some(entry[0])
 }
 
 impl[K: HashKey, T] StoreVec[K, T] {
@@ -35,13 +46,34 @@ impl[K: HashKey, T] StoreVec[K, T] {
         let owner = graph.push_owner()
         defer { graph.restore_owner(previous) }
         let selected = graph.create_i64(0)
+        let revision = graph.create_i64(0)
+        let selector = graph.create_selector(selected)
+        let arena = ArenaMgr.new(sizeof[StoreVecInner[K, T]]() + 4096)
+        let r = ArenaRef[StoreVecInner[K, T]].new(arena) ?? {
+            assert(false)
+            return StoreVec[K, T] {
+                arena: arena,
+                ptr: unsafe { ptr.from_addr[*mut StoreVecInner[K, T]](0) },
+                owner: owner,
+                revision: revision,
+                selected: selected,
+                selector: selector,
+            }
+        }
+        let p = unsafe { ptr.from_addr[*mut StoreVecInner[K, T]](r.address()) }
+        unsafe {
+            *p = StoreVecInner[K, T] {
+                rows: HashMap[K, StoreRow[T]].new(),
+                order: Vec[OrderedKey[K]].new(),
+            }
+        }
         return StoreVec[K, T] {
-            rows: HashMap[K, StoreRow[T]].create(),
-            order: Vec[OrderedKey[K]].create(),
+            arena: arena,
+            ptr: p,
             owner: owner,
-            revision: graph.create_i64(0),
+            revision: revision,
             selected: selected,
-            selector: graph.create_selector(selected),
+            selector: selector,
         }
     }
 
@@ -52,10 +84,10 @@ impl[K: HashKey, T] StoreVec[K, T] {
         let mut graph = write
         assert(!graph.is_in_compute_phase())
         let _ = graph.dispose_owner(self.owner)
-        let rows = self.rows
-        let order = self.order
-        rows.destroy()
-        order.destroy()
+        if builtin.addr(self.ptr) != 0 {
+            unsafe { builtin.drop_in_place[StoreVecInner[K, T]](*self.ptr) }
+        }
+        self.arena.destroy()
     }
 
     // Track this only when reading the list's membership or order.
@@ -65,16 +97,16 @@ impl[K: HashKey, T] StoreVec[K, T] {
         return track.get_i64(self.revision)
     }
 
-    pub fn len(self) -> i64 { return self.order.len() }
+    pub fn len(self) -> i64 { return unsafe { (*self.ptr).order.len() } }
 
     pub fn key_at(self, index: i64) -> Option[K] {
-        let entry = self.order.get(index) ?? { return None }
-        return Some(entry.key)
+        if index < 0 || index >= unsafe { (*self.ptr).order.len() } { return None }
+        return Some(unsafe { (*self.ptr).order.index_get(index).key })
     }
 
     pub fn row(self, key: K) -> Option[T] {
-        let entry = self.rows.get(key) ?? { return None }
-        return Some(entry.fields)
+        let row_val = sv_lookup_row[K, T](unsafe { (*self.ptr).rows }, key) ?? { return None }
+        return Some(row_val.fields)
     }
 
     fn next_revision(self, write: WriteCtx) -> Option[i64] {
@@ -88,14 +120,14 @@ impl[K: HashKey, T] StoreVec[K, T] {
     // that change membership, so commit only after it returns.
     @io
     pub fn append(self, write: WriteCtx, key: K, project: fn(WriteCtx) -> T) -> Option[T] {
-        if self.rows.get(key).is_some() { return None }
+        if unsafe { (*self.ptr).rows.contains(key) } { return None }
         let mut graph = write
         let previous = graph.current_owner()
         let owner = graph.push_owner_under(self.owner) ?? { return None }
         let fields = project(graph)
         graph.restore_owner(previous)
 
-        if self.rows.get(key).is_some() {
+        if unsafe { (*self.ptr).rows.contains(key) } {
             let _ = graph.dispose_owner(owner)
             return None
         }
@@ -103,16 +135,19 @@ impl[K: HashKey, T] StoreVec[K, T] {
             let _ = graph.dispose_owner(owner)
             return None
         }
-        let _ = self.rows.insert(key, StoreRow[T] { fields: fields, owner: owner, token: revision })
-        self.order.push(OrderedKey[K] { key: key, token: revision })
+        unsafe {
+            let _ = (*self.ptr).rows.insert(key, StoreRow[T] { fields: fields, owner: owner, token: revision })
+            (*self.ptr).order.push(OrderedKey[K] { key: key, token: revision })
+        }
         let _ = graph.set_i64(self.revision, revision)
         return Some(fields)
     }
 
     fn index_of(self, token: i64) -> i64 {
         let mut index = 0
-        while index < self.order.len() {
-            if self.order.index_get(index).token == token { return index }
+        let count = unsafe { (*self.ptr).order.len() }
+        while index < count {
+            if unsafe { (*self.ptr).order.index_get(index).token } == token { return index }
             index += 1
         }
         return -1
@@ -120,19 +155,21 @@ impl[K: HashKey, T] StoreVec[K, T] {
 
     @io
     pub fn move_to(self, write: WriteCtx, key: K, index: i64) -> bool {
-        if index < 0 || index >= self.order.len() { return false }
-        let entry = self.rows.get(key) ?? { return false }
-        let from = self.index_of(entry.token)
+        if index < 0 || index >= unsafe { (*self.ptr).order.len() } { return false }
+        let row_val = sv_lookup_row[K, T](unsafe { (*self.ptr).rows }, key) ?? { return false }
+        let entry_token = row_val.token
+        let from = self.index_of(entry_token)
         if from < 0 || from == index { return false }
         let revision = self.next_revision(write) ?? { return false }
-        let stored_key = self.order.index_get(from)
+        let stored_key = unsafe { (*self.ptr).order.index_get(from) }
         let step = if from < index { 1 } else { -1 }
         let mut cursor = from
         while cursor != index {
-            let _ = self.order.set(cursor, self.order.index_get(cursor + step))
+            let next_val = unsafe { (*self.ptr).order.index_get(cursor + step) }
+            let _ = unsafe { (*self.ptr).order.set(cursor, next_val) }
             cursor += step
         }
-        let _ = self.order.set(index, stored_key)
+        let _ = unsafe { (*self.ptr).order.set(index, stored_key) }
         let mut graph = write
         return graph.set_i64(self.revision, revision)
     }
@@ -140,8 +177,11 @@ impl[K: HashKey, T] StoreVec[K, T] {
     @io
     pub fn remove(self, write: WriteCtx, key: K) -> bool {
         let revision = self.next_revision(write) ?? { return false }
-        let entry = self.rows.remove(key) ?? { return false }
-        let _ = self.order.remove(self.index_of(entry.token))
+        let entry = unsafe { (*self.ptr).rows.remove(key) } ?? { return false }
+        let order_idx = self.index_of(entry.token)
+        if order_idx >= 0 {
+            let _ = unsafe { (*self.ptr).order.remove(order_idx) }
+        }
         let mut graph = write
         if (graph.peek_i64(self.selected) ?? 0) == entry.token {
             let _ = graph.set_i64(self.selected, 0)
@@ -153,8 +193,8 @@ impl[K: HashKey, T] StoreVec[K, T] {
     pub fn select(self, write: WriteCtx, key: Option[K]) -> bool {
         let token = match key {
             Some(value) => {
-                let entry = self.rows.get(value) ?? { return false }
-                entry.token
+                let row_val = sv_lookup_row[K, T](unsafe { (*self.ptr).rows }, value) ?? { return false }
+                row_val.token
             },
             None => 0,
         }
@@ -166,7 +206,8 @@ impl[K: HashKey, T] StoreVec[K, T] {
     @io
     pub fn selected_rx(self, write: WriteCtx, key: K) -> Option[Rx[bool]] {
         let selected = write.peek_i64(self.selected) ?? { return None }
-        let entry = self.rows.get(key) ?? { return None }
-        return Some(Rx[bool].selected(self.selector, UiKey.Signed(entry.token), selected == entry.token))
+        let row_val = sv_lookup_row[K, T](unsafe { (*self.ptr).rows }, key) ?? { return None }
+        let entry_token = row_val.token
+        return Some(Rx[bool].selected(self.selector, UiKey.Signed(entry_token), selected == entry_token))
     }
 }
