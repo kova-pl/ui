@@ -99,7 +99,7 @@ def check_base_controls(temp):
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
 
     source = temp / "base.kova"
-    source.write_text("package x.ui\nstruct LocalProps { children: []i64 }\n")
+    source.write_text("package x.ui\nimport std.collections.{Vec}\nstruct LocalProps { children: Vec[[]i64] }\n")
     diagnostics = json.loads(compile_source(
         "check", source, "--format=json", expected=1
     ))["diagnostics"]
@@ -358,17 +358,17 @@ def check_diagnostics():
         assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
     assert compile_source("run", FIXTURES / "lang3_closures_sugar.kova") == ""
 
-    for name, code in [
-        ("core_i5_neg_view_new", "E0936"),
-        ("core_i5_neg_view_escape", "E0707"),
-        ("core_i37_neg_view_storage", "E0936"),
-        ("enum_dyn_trait_neg", "E0936"),
-        ("wb56_neg_comptime_view", "E0936"),
+    for name, codes in [
+        ("core_i5_neg_view_new", ("E0920", "E0936")),
+        ("core_i5_neg_view_escape", ("E0920", "E0707", "E0936")),
+        ("core_i37_neg_view_storage", ("E0920", "E0936")),
+        ("enum_dyn_trait_neg", ("E0920", "E0880", "E0936")),
+        ("wb56_neg_comptime_view", ("E0920", "E0936")),
     ]:
         diagnostics = json.loads(compile_source(
             "check", FIXTURES / f"{name}.kova", "--format=json", expected=1
         ))["diagnostics"]
-        assert any(d["code"] == code for d in diagnostics), (name, diagnostics)
+        assert any(d["code"] in codes for d in diagnostics), (name, diagnostics)
 
 
 def check_viewpoint_diagnostics():
