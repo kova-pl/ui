@@ -494,5 +494,14 @@ set_tests_properties(kova_notebook_dual_engine_core_tests PROPERTIES
 add_test(NAME kova_ui_kit_full_showcase_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_kit_full_showcase.kova")
 set_tests_properties(kova_ui_kit_full_showcase_tests PROPERTIES
+add_test(NAME kova_notebook_workbench_and_oracle_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_notebook_workbench_and_oracle.kova")
+set_tests_properties(kova_notebook_workbench_and_oracle_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_example_notebook_workbench_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${PROJECT_SOURCE_DIR}/examples/notebook_workbench/main.kova")
+set_tests_properties(kova_example_notebook_workbench_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
