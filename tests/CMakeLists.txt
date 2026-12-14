@@ -469,3 +469,9 @@ add_test(NAME kova_violation_overlay_and_provenance_tests COMMAND "${KOVA_UI_KOV
 set_tests_properties(kova_violation_overlay_and_provenance_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_ui_kit_elements_and_theme_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_kit_elements_and_theme.kova")
+set_tests_properties(kova_ui_kit_elements_and_theme_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
