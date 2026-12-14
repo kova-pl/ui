@@ -1,7 +1,8 @@
-"""Negative cases for the public observation and verification boundaries."""
+"""Negative cases for the public observation and verification boundaries (KOV-1514)."""
 import base64
 import hashlib
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -15,11 +16,20 @@ class AgentContract(unittest.TestCase):
         self.session = object.__new__(loop.AgentUiDevLoopSession)
         self.session._last_dom_widgets = None
         self.session._cdp_call = Mock()
+        self.session.manifest = {
+            "identity": {"worktree_root": "/tmp/wt"},
+            "host": {"backend": "gtk4"},
+        }
+        self.session.target_id = "tgt_1"
+        self.session.session_id = "sid_1"
+        self.session.action_log = []
+        self.session.latency_log = []
         frame = dict(application_run_id="a", build_identity="build", code_epoch=2,
                      state_revision=7, frame_id=11)
         self.result = dict(
             frame=frame,
-            barrier=dict(**frame, status="ready", envelope=dict(application_run_id="a", worktree_id="w"),
+            barrier=dict(**frame, status="ready",
+                         envelope=dict(application_run_id="a", worktree_id="w", provenance={}),
                          coherence_mode="atomic", source_revision="r",
                          content_sha256=hashlib.sha256(b"image").hexdigest()),
             image=base64.b64encode(b"image").decode(), root={"children": []})
@@ -37,9 +47,38 @@ class AgentContract(unittest.TestCase):
                     self.session.wait_for_build()
                 self.assertIsNone(self.session._last_dom_widgets)
 
+    def test_torn_frame_bounded_retry_recovers_or_rejects(self):
+        torn = dict(self.result, frame=dict(self.result["frame"], frame_id=12))
+        self.session._cdp_call.side_effect = [torn, self.result]
+        obs = self.session.wait_for_build(max_torn_retries=1)
+        self.assertTrue(obs["ok"])
+        self.assertEqual(self.session._cdp_call.call_count, 2)
+
+        self.session._last_dom_widgets = None
+        self.session._cdp_call.reset_mock()
+        self.session._cdp_call.side_effect = [torn, torn]
+        with self.assertRaisesRegex(loop.AgentLoopError, "incoherent") as err:
+            self.session.wait_for_build(max_torn_retries=1)
+        self.assertEqual(err.exception.failure_class, loop.FAILURE_CAPTURE)
+        self.assertEqual(self.session._cdp_call.call_count, 2)
+        self.assertIsNone(self.session._last_dom_widgets)
+
+    def test_verify_and_save_evidence_rejects_torn_frame(self):
+        torn = dict(self.result, frame=dict(self.result["frame"], frame_id=99))
+        self.session._cdp_call.return_value = torn
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(loop.AgentLoopError, "incoherent") as err:
+                self.session.verify_and_save_evidence(
+                    tmp,
+                    bundle_id="torn_bundle",
+                    expected_widget_values={},
+                )
+            self.assertEqual(err.exception.failure_class, loop.FAILURE_CAPTURE)
+
     def test_barrier_failure_class(self):
         for reason, category in [("requested build is not live", loop.FAILURE_STALE_TARGET),
-                                 ("capture timed out", loop.FAILURE_CAPTURE)]:
+                                 ("capture timed out", loop.FAILURE_CAPTURE),
+                                 ("torn observation", loop.FAILURE_CAPTURE)]:
             err = loop.classify_cdp_error("KovaDev.waitForFrameBarrier",
                                           {"code": -32007, "message": "FRAME_BARRIER_TIMEOUT: " + reason})
             self.assertEqual(err.failure_class, category)
@@ -49,6 +88,12 @@ class AgentContract(unittest.TestCase):
         with self.assertRaisesRegex(loop.AgentLoopError, "digest"):
             self.session.wait_for_build()
 
+    def test_runtime_evaluate_removed_and_rejected(self):
+        self.assertFalse(hasattr(self.session, "evaluate"))
+        self.assertFalse(hasattr(self.session, "runtime_evaluate"))
+        err = loop.classify_cdp_error("Runtime.evaluate", {"code": -32001, "message": "UNSUPPORTED_CAPABILITY"})
+        self.assertEqual(err.failure_class, loop.FAILURE_UNSUPPORTED)
+
     def test_ambiguity(self):
         self.session.client = Mock()
         self.session.client.locate_widgets.return_value = [Mock(backend_node_id=n) for n in (5, 7)]
@@ -57,31 +102,69 @@ class AgentContract(unittest.TestCase):
                 self.session._resolve_widget(role=role, name="A")
             self.assertEqual(err.exception.cdp_code, -32002)
             self.assertEqual(err.exception.detail["candidates"], [5, 7])
+            with self.assertRaisesRegex(loop.AgentLoopError, "AMBIGUOUS"):
+                self.session.focus(role=role, name="A")
+        with self.assertRaisesRegex(loop.AgentLoopError, "AMBIGUOUS"):
+            self.session.fill("hello", role="textbox", name="A")
+
+    def test_focus_disambiguates_by_backend_node_id_and_checks_receipt(self):
+        self.session._cdp_call.side_effect = [
+            {"quads": [[10, 10, 50, 10, 50, 30, 10, 30]]},
+            {},
+        ]
+        res = self.session.focus(role="textbox", name="A", backend_node_id=7)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["backend_node_id"], 7)
+        self.assertEqual(self.session._cdp_call.call_args_list[1].args, ("DOM.focus", {"backendNodeId": 7}))
+
+        self.session._cdp_call.reset_mock()
+        self.session._cdp_call.side_effect = [
+            {"quads": [[10, 10, 50, 10, 50, 30, 10, 30]]},
+            loop.AgentLoopError(loop.FAILURE_STALE_TARGET, "ACTION_OCCLUDED_OR_DISABLED: focus rejected", cdp_code=-32003),
+        ]
+        with self.assertRaisesRegex(loop.AgentLoopError, "focus rejected") as err:
+            self.session.focus(backend_node_id=7)
+        self.assertEqual(err.exception.cdp_code, -32003)
 
     def test_layout_error(self):
         doc = {"root": {"backendNodeId": 7, "attributes": ["data-kova-instance-id", "a"]}}
-        for msg in ("STALE_TARGET_OR_SESSION", "COORDINATE_OUT_OF_CLIP: scrolled"):
-            self.session._cdp_call.side_effect = [doc, loop.AgentLoopError(loop.FAILURE_STALE_TARGET, msg)]
-            if msg.startswith("STALE"):
-                with self.assertRaisesRegex(loop.AgentLoopError, "STALE"):
-                    self.session.snapshot(include_full_tree=False, include_layout=True)
-            else:
+        for failure_cls, msg in (
+            (loop.FAILURE_STALE_TARGET, "STALE_TARGET_OR_SESSION"),
+            (loop.FAILURE_CAPTURE, "CAPTURE_BACKEND_FAILED: texture lost"),
+            (loop.FAILURE_STALE_TARGET, "COORDINATE_OUT_OF_CLIP: scrolled"),
+        ):
+            self.session._cdp_call.side_effect = [doc, loop.AgentLoopError(failure_cls, msg)]
+            if msg.startswith("COORDINATE_OUT_OF_CLIP:"):
                 boxes = self.session.snapshot(include_full_tree=False, include_layout=True)["layout_boxes"]
                 self.assertTrue(boxes["a"]["clipped_out_of_viewport"])
+            else:
+                with self.assertRaises(loop.AgentLoopError) as err:
+                    self.session.snapshot(include_full_tree=False, include_layout=True)
+                self.assertEqual(err.exception.failure_class, failure_cls)
+                self.assertIn(msg, str(err.exception))
 
-    def test_double_failure(self):
+    def test_double_failure_and_unverified_cold_candidate(self):
         with patch.object(replay, "register_and_enter_fixture"), patch.object(replay, "BoundedReplayRunner") as runner:
             runner.return_value.execute_bundle.return_value = dict(
                 verified=False, application_run_id="a", business_state={}, scroll=0,
                 rgba_sha256="a", png_sha256="b")
+            sess = Mock()
+            sess.reload_or_restart.return_value = {"artifact_sha256": ""}
             result = replay.verify_dual_hot_and_clean(
-                Mock(), Mock(), updated_source_revision="r", updated_build_identity="b", bundle=Mock())
+                sess, Mock(), updated_source_revision="r", updated_build_identity="b", bundle=Mock())
             self.assertIn("cold_verification_failed", result["unexplained_regressions"])
             self.assertIn("hot_verification_failed", result["unexplained_regressions"])
+            self.assertIn("cold_candidate_unverified", result["unexplained_regressions"])
 
-    def test_missing_compiler(self):
+    def test_missing_compiler_rejects_without_brace_fallback(self):
         builder = UiEditBatchBuildAdapter(Mock(), kova_bin=Path("missing/kova"))
-        self.assertFalse(builder._compile_frozen_snapshot(Path("."), ["main.kova"]).ok)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "main.kova"
+            p.write_text("package app\nfn main() { let x = 1 }\n", encoding="utf-8")
+            res = builder._compile_frozen_snapshot(Path(tmp), ["main.kova"])
+            self.assertFalse(res.ok)
+            self.assertEqual(res.verification_stage, "unavailable")
+            self.assertIn("KOVA_BIN unavailable", res.diagnostics)
 
 
 if __name__ == "__main__":
