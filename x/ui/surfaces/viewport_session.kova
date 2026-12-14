@@ -10,6 +10,7 @@
 package x.ui.surfaces.viewport_session
 
 import std.collections.{Vec}
+import std.mem.{ArenaMgr, ArenaRef}
 import x.app.scope.{AppScopes, ScopeError, ScopeId, ScopeKind, ScopePhase, WorkTicket}
 import x.ui.{OwnerHandle, WriteCtx}
 import x.ui.effects.{io}
@@ -166,7 +167,7 @@ pub fn plan_oversized_item_chunks(
 // us layout:
 // [0] max_retained_offscreen, [1] next_mount_gen, [2] next_hold_stamp,
 // [3] total_mounts, [4] total_unmounts, [5] alive
-pub struct ViewportSessionManager {
+struct ViewportSessionManagerInner {
     app: AppScopes,
     doc_scope: ScopeId,
     view_root_scope: ScopeId,
@@ -175,19 +176,23 @@ pub struct ViewportSessionManager {
     mounted: Vec[MountedViewportItem],
     draining_scopes: Vec[ScopeId],
     us: Vec[u64],
+    alive: bool,
 }
 
-impl ViewportSessionManager {
+pub struct ViewportSessionManager {
+    arena: ArenaMgr,
+    raw_ptr: *mut ViewportSessionManagerInner,
+}
+
+impl ViewportSessionManagerInner {
     /// Creates a `ViewportSessionManager` separating `doc_scope` (long-lived document/resource tasks)
     /// from `view_root_scope` / `view_root_owner` (transient per-item view mounts & subscriptions).
     @io
-    pub fn create(
-        app: AppScopes,
+    fn create_inner(app: AppScopes,
         doc_scope: ScopeId,
         mut write: WriteCtx,
         vlist: VariableVirtualList,
-        max_retained_offscreen: i64,
-    ) -> Result[ViewportSessionManager, ViewportSessionError] {
+        max_retained_offscreen: i64,) -> Result[ViewportSessionManagerInner, ViewportSessionError] {
         if write.is_in_compute_phase() || !app.is_open(doc_scope) {
             return Err(ViewportSessionError.ScopeFailure)
         }
@@ -199,7 +204,7 @@ impl ViewportSessionManager {
         write.restore_owner(prev_owner)
 
         let cap = if max_retained_offscreen >= 0 { max_retained_offscreen } else { 8 }
-        let us = Vec[u64].with_capacity(6)
+        let mut us = Vec[u64].with_capacity(6)
         us.push(builtin.lossy_to[u64](cap))
         us.push(1)
         us.push(1)
@@ -207,7 +212,8 @@ impl ViewportSessionManager {
         us.push(0)
         us.push(1)
 
-        return Ok(ViewportSessionManager {
+        return Ok(ViewportSessionManagerInner {
+            alive: true,
             app: app,
             doc_scope: doc_scope,
             view_root_scope: view_root_scope,
@@ -215,18 +221,18 @@ impl ViewportSessionManager {
             vlist: vlist,
             mounted: Vec[MountedViewportItem].new(),
             draining_scopes: Vec[ScopeId].new(),
-            us: us,
+            us: move us,
         })
     }
 
-    pub fn document_scope(self) -> ScopeId { return self.doc_scope }
-    pub fn view_root_scope(self) -> ScopeId { return self.view_root_scope }
-    pub fn mounted_count(self) -> i64 { return self.mounted.len() }
-    pub fn draining_scope_count(self) -> i64 { return self.draining_scopes.len() }
-    pub fn total_mounts(self) -> u64 { return self.us.index_get(3) }
-    pub fn total_unmounts(self) -> u64 { return self.us.index_get(4) }
+    fn document_scope(mut self) -> ScopeId { return self.doc_scope }
+    fn view_root_scope(mut self) -> ScopeId { return self.view_root_scope }
+    fn mounted_count(mut self) -> i64 { return self.mounted.len() }
+    fn draining_scope_count(mut self) -> i64 { return self.draining_scopes.len() }
+    fn total_mounts(mut self) -> u64 { return self.us.index_get(3) }
+    fn total_unmounts(mut self) -> u64 { return self.us.index_get(4) }
 
-    fn find_mounted_pos(self, item_key: u64) -> i64 {
+    fn find_mounted_pos(mut self, item_key: u64) -> i64 {
         let mut i: i64 = 0
         while i < self.mounted.len() {
             if self.mounted.index_get(i).item_key == item_key {
@@ -237,23 +243,23 @@ impl ViewportSessionManager {
         return -1
     }
 
-    pub fn is_item_mounted(self, item_key: u64) -> bool {
+    fn is_item_mounted(mut self, item_key: u64) -> bool {
         return self.find_mounted_pos(item_key) >= 0
     }
 
-    pub fn item_owner(self, item_key: u64) -> Option[OwnerHandle] {
+    fn item_owner(mut self, item_key: u64) -> Option[OwnerHandle] {
         let pos = self.find_mounted_pos(item_key)
         if pos < 0 { return None }
         return Some(self.mounted.index_get(pos).owner)
     }
 
-    pub fn item_hold_mask(self, item_key: u64) -> u32 {
+    fn item_hold_mask(mut self, item_key: u64) -> u32 {
         let pos = self.find_mounted_pos(item_key)
         if pos < 0 { return 0 }
         return self.mounted.index_get(pos).hold_mask
     }
 
-    pub fn item_mount_generation(self, item_key: u64) -> Option[u64] {
+    fn item_mount_generation(mut self, item_key: u64) -> Option[u64] {
         let pos = self.find_mounted_pos(item_key)
         if pos < 0 { return None }
         return Some(self.mounted.index_get(pos).mount_generation)
@@ -261,18 +267,18 @@ impl ViewportSessionManager {
 
     /// Admits long-lived document/resource background work under `doc_scope` (unaffected by viewport scroll).
     @io
-    pub fn admit_document_work(self) -> Result[WorkTicket, ScopeError] {
+    fn admit_document_work(mut self) -> Result[WorkTicket, ScopeError] {
         return self.app.admit(self.doc_scope)
     }
 
-    pub fn claim_document_work(self, ticket: WorkTicket) -> bool {
+    fn claim_document_work(mut self, ticket: WorkTicket) -> bool {
         return self.app.claim(self.doc_scope, ticket).is_ok()
     }
 
     /// Admits view-item async work (e.g. thumbnail decode / syntax highlight for a visible block).
     /// Automatically fenced as soon as the item unmounts!
     @io
-    pub fn admit_item_view_work(self, item_key: u64) -> Result[WorkTicket, ViewportSessionError] {
+    fn admit_item_view_work(mut self, item_key: u64) -> Result[WorkTicket, ViewportSessionError] {
         let pos = self.find_mounted_pos(item_key)
         if pos < 0 { return Err(ViewportSessionError.UnknownItemKey) }
         let m = self.mounted.index_get(pos)
@@ -282,7 +288,7 @@ impl ViewportSessionManager {
         return Ok(ticket)
     }
 
-    pub fn claim_item_view_work(self, item_key: u64, ticket: WorkTicket) -> bool {
+    fn claim_item_view_work(mut self, item_key: u64, ticket: WorkTicket) -> bool {
         let pos = self.find_mounted_pos(item_key)
         if pos < 0 { return false }
         let m = self.mounted.index_get(pos)
@@ -292,12 +298,10 @@ impl ViewportSessionManager {
     /// Runs `init_fn` inside the mounted item's reactive `OwnerHandle` so all Signals/Memos/Effects
     /// created for that item view are automatically disposed when the item unmounts.
     @io
-    pub fn with_item_owner(
-        self,
+    fn with_item_owner(mut self,
         mut write: WriteCtx,
         item_key: u64,
-        action: fn(WriteCtx, OwnerHandle) -> void,
-    ) -> bool {
+        action: fn(WriteCtx, OwnerHandle) -> void,) -> bool {
         let pos = self.find_mounted_pos(item_key)
         if pos < 0 { return false }
         let item_owner = self.mounted.index_get(pos).owner
@@ -310,13 +314,11 @@ impl ViewportSessionManager {
     }
 
     @io
-    fn mount_single_item(
-        self,
+    fn mount_single_item(mut self,
         mut write: WriteCtx,
         item_key: u64,
         item_index: i64,
-        in_vp: bool,
-    ) -> Result[i64, ViewportSessionError] {
+        in_vp: bool,) -> Result[i64, ViewportSessionError] {
         let existing = self.find_mounted_pos(item_key)
         if existing >= 0 {
             return Ok(existing)
@@ -349,14 +351,14 @@ impl ViewportSessionManager {
     }
 
     @io
-    fn unmount_at_pos(self, mut write: WriteCtx, pos: i64) -> void {
+    fn unmount_at_pos(mut self, mut write: WriteCtx, pos: i64) -> void {
         let m = self.mounted.index_get(pos)
         if write.owner_is_live(m.owner) {
             let _ = write.dispose_owner(m.owner)
         }
         let _ = self.app.close(m.view_scope)
         if self.app.retire(m.view_scope).is_err() {
-            self.draining_scopes.push(m.view_scope)
+            self.draining_scopes.push({ let __cp = m.view_scope; __cp })
         }
         let last = self.mounted.len() - 1
         let mut k = pos
@@ -369,7 +371,7 @@ impl ViewportSessionManager {
     }
 
     @io
-    pub fn sweep_draining_view_scopes(self) -> u32 {
+    fn sweep_draining_view_scopes(mut self) -> u32 {
         let mut i: i64 = 0
         while i < self.draining_scopes.len() {
             let sc = self.draining_scopes.index_get(i)
@@ -402,12 +404,10 @@ impl ViewportSessionManager {
     /// Starts or refreshes an independent interaction session (`ImeComposition`, `PointerCapture`,
     /// `DragSelection`, or `KeyboardFocus`) on `item_key`, mounting it if not yet mounted.
     @io
-    pub fn begin_interaction(
-        self,
+    fn begin_interaction(mut self,
         mut write: WriteCtx,
         item_key: u64,
-        kind: InteractionSessionKind,
-    ) -> Result[void, ViewportSessionError] {
+        kind: InteractionSessionKind,) -> Result[void, ViewportSessionError] {
         if self.us.index_get(5) == 0 {
             return Err(ViewportSessionError.Inactive)
         }
@@ -434,7 +434,7 @@ impl ViewportSessionManager {
         m.hold_mask = m.hold_mask | interaction_hold_bit(kind)
         m.hold_stamp = stamp
         m.in_viewport_or_overscan = in_vp
-        let _ = self.mounted.set(pos, m)
+        let _ = self.mounted.set(pos, { let __cp = m; __cp })
         return Ok(void)
     }
 
@@ -442,18 +442,16 @@ impl ViewportSessionManager {
     /// on the same item; if the item is off-screen and no holds remain, unmounts it on the next reconcile
     /// (or immediately).
     @io
-    pub fn end_interaction(
-        self,
+    fn end_interaction(mut self,
         mut write: WriteCtx,
         item_key: u64,
-        kind: InteractionSessionKind,
-    ) -> bool {
+        kind: InteractionSessionKind,) -> bool {
         let pos = self.find_mounted_pos(item_key)
         if pos < 0 { return false }
         let bit = interaction_hold_bit(kind)
         let mut m = self.mounted.index_get(pos)
         m.hold_mask = m.hold_mask & (0xffffffff ^ bit)
-        let _ = self.mounted.set(pos, m)
+        let _ = self.mounted.set(pos, { let __cp = m; __cp })
         if !m.in_viewport_or_overscan && m.hold_mask == HOLD_NONE {
             self.unmount_at_pos(write, pos)
         }
@@ -466,7 +464,7 @@ impl ViewportSessionManager {
     /// 3. Enforces `max_retained_offscreen` cap on off-screen held items (evicting oldest non-IME holds
     ///    first so IME composition is never dropped by casual focus/drag holds).
     @io
-    pub fn reconcile(self, mut write: WriteCtx) -> Result[ViewportReconcileStats, ViewportSessionError] {
+    fn reconcile(mut self, mut write: WriteCtx) -> Result[ViewportReconcileStats, ViewportSessionError] {
         if self.us.index_get(5) == 0 {
             return Err(ViewportSessionError.Inactive)
         }
@@ -483,7 +481,7 @@ impl ViewportSessionManager {
             if let Some(cur_idx) = self.vlist.index_of_key(m.item_key) {
                 m.item_index = cur_idx
                 m.in_viewport_or_overscan = cur_idx >= rng.first_index && cur_idx < rng.end_index
-                let _ = self.mounted.set(i, m)
+                let _ = self.mounted.set(i, { let __cp = m; __cp })
                 i = i + 1
             } else {
                 // Item removed from underlying list -> unconditionally unmount
@@ -581,7 +579,7 @@ impl ViewportSessionManager {
 
     /// Shuts down all view mounts & `view_root_scope` / `view_root_owner` while leaving `doc_scope` untouched.
     @io
-    pub fn shutdown_views(self, mut write: WriteCtx) -> Result[void, ViewportSessionError] {
+    fn shutdown_views(mut self, mut write: WriteCtx) -> Result[void, ViewportSessionError] {
         if self.us.index_get(5) != 0 {
             let _ = self.us.set(5, 0)
             while self.mounted.len() > 0 {
@@ -603,12 +601,141 @@ impl ViewportSessionManager {
     }
 
     @io
-    pub fn destroy(self) -> void {
-        let m = self.mounted
-        let d = self.draining_scopes
-        let us = self.us
-        m.destroy()
-        d.destroy()
-        us.destroy()
+    fn destroy(mut self) -> void {
+        let _ = self.us.set(5, 0)
     }
+
+    fn try_begin_destroy(mut self) -> bool {
+        if !self.alive { return false }
+        self.alive = false
+        return true
+    }
+}
+
+impl ViewportSessionManager {
+    @io
+    pub fn create(app: AppScopes,
+        doc_scope: ScopeId,
+        mut write: WriteCtx,
+        vlist: VariableVirtualList,
+        max_retained_offscreen: i64,) -> Result[ViewportSessionManager, ViewportSessionError] {
+        let init_val = ViewportSessionManagerInner.create_inner(app, doc_scope, mut write, vlist, max_retained_offscreen)?
+        let arena = ArenaMgr.new(sizeof[ViewportSessionManagerInner]() + 4096)
+        let r = ArenaRef[ViewportSessionManagerInner].new(arena) ?? {
+            return Err(ViewportSessionError.ScopeFailure)
+        }
+        let p = unsafe { ptr.from_addr[*mut ViewportSessionManagerInner](r.address()) }
+        unsafe { *p = move init_val }
+        return Ok(ViewportSessionManager { arena: arena, raw_ptr: p })
+    }
+
+    pub fn document_scope(self) -> ScopeId {
+        return unsafe { (*self.raw_ptr).document_scope() }
+    }
+
+    pub fn view_root_scope(self) -> ScopeId {
+        return unsafe { (*self.raw_ptr).view_root_scope() }
+    }
+
+    pub fn mounted_count(self) -> i64 {
+        return unsafe { (*self.raw_ptr).mounted_count() }
+    }
+
+    pub fn draining_scope_count(self) -> i64 {
+        return unsafe { (*self.raw_ptr).draining_scope_count() }
+    }
+
+    pub fn total_mounts(self) -> u64 {
+        return unsafe { (*self.raw_ptr).total_mounts() }
+    }
+
+    pub fn total_unmounts(self) -> u64 {
+        return unsafe { (*self.raw_ptr).total_unmounts() }
+    }
+
+    pub fn is_item_mounted(self, item_key: u64) -> bool {
+        return unsafe { (*self.raw_ptr).is_item_mounted(item_key) }
+    }
+
+    pub fn item_owner(self, item_key: u64) -> Option[OwnerHandle] {
+        return unsafe { (*self.raw_ptr).item_owner(item_key) }
+    }
+
+    pub fn item_hold_mask(self, item_key: u64) -> u32 {
+        return unsafe { (*self.raw_ptr).item_hold_mask(item_key) }
+    }
+
+    pub fn item_mount_generation(self, item_key: u64) -> Option[u64] {
+        return unsafe { (*self.raw_ptr).item_mount_generation(item_key) }
+    }
+
+    @io
+    pub fn admit_document_work(self) -> Result[WorkTicket, ScopeError] {
+        return unsafe { (*self.raw_ptr).admit_document_work() }
+    }
+
+    pub fn claim_document_work(self, ticket: WorkTicket) -> bool {
+        return unsafe { (*self.raw_ptr).claim_document_work(ticket) }
+    }
+
+    @io
+    pub fn admit_item_view_work(self, item_key: u64) -> Result[WorkTicket, ViewportSessionError] {
+        return unsafe { (*self.raw_ptr).admit_item_view_work(item_key) }
+    }
+
+    pub fn claim_item_view_work(self, item_key: u64, ticket: WorkTicket) -> bool {
+        return unsafe { (*self.raw_ptr).claim_item_view_work(item_key, ticket) }
+    }
+
+    @io
+    pub fn with_item_owner(self,
+        mut write: WriteCtx,
+        item_key: u64,
+        action: fn(WriteCtx, OwnerHandle) -> void,) -> bool {
+        return unsafe { (*self.raw_ptr).with_item_owner(mut write, item_key, action) }
+    }
+
+    @io
+    pub fn sweep_draining_view_scopes(self) -> u32 {
+        return unsafe { (*self.raw_ptr).sweep_draining_view_scopes() }
+    }
+
+    @io
+    pub fn begin_interaction(self,
+        mut write: WriteCtx,
+        item_key: u64,
+        kind: InteractionSessionKind,) -> Result[void, ViewportSessionError] {
+        return unsafe { (*self.raw_ptr).begin_interaction(mut write, item_key, kind) }
+    }
+
+    @io
+    pub fn end_interaction(self,
+        mut write: WriteCtx,
+        item_key: u64,
+        kind: InteractionSessionKind,) -> bool {
+        return unsafe { (*self.raw_ptr).end_interaction(mut write, item_key, kind) }
+    }
+
+    @io
+    pub fn reconcile(self, mut write: WriteCtx) -> Result[ViewportReconcileStats, ViewportSessionError] {
+        return unsafe { (*self.raw_ptr).reconcile(mut write) }
+    }
+
+    @io
+    pub fn shutdown_views(self, mut write: WriteCtx) -> Result[void, ViewportSessionError] {
+        return unsafe { (*self.raw_ptr).shutdown_views(mut write) }
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let p = self.raw_ptr
+        if builtin.addr(p) != 0 {
+            if unsafe { (*p).try_begin_destroy() } {
+                unsafe { (*p).destroy() }
+                builtin.drop_in_place[ViewportSessionManagerInner](unsafe { *p })
+                self.arena.destroy()
+            }
+        }
+    }
+
 }
