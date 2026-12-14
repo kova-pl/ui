@@ -487,3 +487,9 @@ add_test(NAME kova_ui_kit_overlays_and_nav_tests COMMAND "${KOVA_UI_KOVA_BIN}" r
 set_tests_properties(kova_ui_kit_overlays_and_nav_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
+add_test(NAME kova_notebook_dual_engine_core_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_notebook_dual_engine_core.kova")
+set_tests_properties(kova_notebook_dual_engine_core_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
