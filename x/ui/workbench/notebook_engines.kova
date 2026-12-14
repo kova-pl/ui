@@ -1,0 +1,3938 @@
+//! Dual-Engine Notebook Core SDK Module (`NOTE-6` & `NOTE-8`, Package `x.ui.workbench.notebook_engines`).
+//!
+//! Pure-Kova (`0` PAL imports, `0` private FFI, `0` private `x.infra.*` imports) core engines for the
+//! Kova Notebook flagship workbench:
+//! - **`NOTE-6` (`CodeTextEngine`)**:
+//!   - `CodeBufferSnapshot` & `CodeBufferDelta` + `classify_code_snapshot_pull`;
+//!   - `CodeEditorStateHolder`: Jetpack Compose `BasicTextField2`-style single source of truth wrapping
+//!     `SnapshotSignal[CodeBufferSnapshot, CodeBufferDelta]` (single epoch `SignalHandle`, zero per-line
+//!     signals), `TextEditSession`, `PointerSelectionState` (`4px * scale` drag threshold, `500ms`
+//!     script-homogeneous CJK/Latin multi-click word/paragraph selection, gutter-free clean copy),
+//!     atomic `edit_transaction` with `InputTransformation` (auto-pair brackets + Markdown list
+//!     continuation) and `OutputTransformation` (`CodeDisplayProjection` Tab expansion + code folds);
+//!   - `CodeTextEngineController`: mounts `DrawnComponentInstance` with `FixedExternalViewport`
+//!     (proving multi-line edits keep outer `measure_runs == 1` and `DRAWN_DIRTY_LAYOUT_EXTERNAL == 0`),
+//!     retains `RetainedRecordingArena` header/gutter + code-row subtrees with generation-fenced
+//!     `VersionedPaintSlot` (`O(1)` 120Hz caret blink & active-line highlight updates + ABA fence),
+//!     and drives `IndependentScrollDomain` (`RingBlitExposedStrip` fast-path vs sub-pane fallback).
+//! - **`NOTE-8` (`RichDocEngine` & `NotebookDualEngineSession`)**:
+//!   - `NotebookBlockKind` (`Heading`, `Paragraph`, `TaskItem`, `Quote`, `Callout`, `FencedCode`) &
+//!     `NotebookBlockSpec` with lossless Markdown parse/serialize;
+//!   - `RichDocEngineController`: `VariableVirtualList` + `ViewportSessionManager` off-screen
+//!     interaction locks (`HOLD_IME_COMPOSITION`, `HOLD_KEYBOARD_FOCUS`, `HOLD_DRAG_SELECTION`),
+//!     unfocused syntax-marker hiding (`**bold**`, `## `, `- [x] `) via `VersionedOffsetMapping` and
+//!     single-pass `PureParagraphCache` shaping, focused Chinese IME via `MappedImeEditorBuffer` +
+//!     `TextInputClient` + `DualFocusChannel`, and shared-surface embedded `FencedCodeBlock` recording
+//!     (`record_embedded_code_block_subtree`) composited onto ONE single shared outer Surface tape via
+//!     `compose_shared_surface_tape` (zero per-block off-screen textures, exact viewport `clip_rect`);
+//!   - `NotebookDualEngineSession`: lossless `RichWysiwyg <-> LargeCodeText` round-trip mode switching
+//!     with logical cursor/block anchor preservation and deterministic `active_owners == 0` teardown.
+
+package x.ui.workbench.notebook_engines
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import x.app.scope.{AppScopes, ScopeId, ScopeKind}
+import x.ui.{
+    AccessibilityBounds,
+    AccessibilityState,
+    CanvasProps,
+    ChangeSource,
+    ListItems,
+    PrimitiveKind,
+    ReadCtx,
+    Role,
+    SignalHandle,
+    UiKey,
+    UiNode,
+    VirtualAccessNode,
+    WriteCtx,
+}
+import x.ui.behaviors.focus.{DualFocusChannel}
+import x.ui.behaviors.text_input.{TextInputClient, TextRange, TextRect}
+import x.ui.drawn_component.{
+    DRAWN_DIRTY_IME_GEOMETRY,
+    DRAWN_DIRTY_LAYOUT_EXTERNAL,
+    DRAWN_DIRTY_LAYOUT_INTERNAL,
+    DRAWN_DIRTY_NONE,
+    DRAWN_DIRTY_PAINT,
+    DRAWN_DIRTY_SEMANTICS,
+    DRAWN_DIRTY_SLOT_FAST,
+    DrawnComponentInstance,
+    DrawnComponentSpec,
+    DrawnComponentStats,
+    DrawnLifecycleError,
+    DrawnStageDeps,
+    SnapshotLayoutImpact,
+    ViewportSizingMode,
+}
+import x.ui.hybrid.{
+    DamageRectPx,
+    Extent,
+    FullRepaintReason,
+    SurfaceBackendCaps,
+    damage_rect_px_from_surface_rect,
+}
+import x.ui.kit.tokens.{KitThemeResolved, TypeRole}
+import x.ui.paint.{Paint, PaintSlot, Painter, RRect}
+import x.ui.paragraph_shaper.{
+    PURE_RETAINED_PARAGRAPH_CACHE_CAP,
+    ParaByteRange,
+    ParaInlineBoxSpec,
+    ParaStrutMetrics,
+    ParaTextSpan,
+    PureParagraph,
+    PureParagraphCache,
+    PureParagraphCacheTier,
+    PureTextBackend,
+    fnv1a_para_hash,
+}
+import x.ui.retained_recording.{
+    PaintSlotKind,
+    RetainedRecordingArena,
+    RetainedRecordingError,
+    RetainedRecordingStats,
+    SubtreePlacement,
+    VersionedPaintSlot,
+}
+import x.ui.scroll_domain.{IndependentScrollDomain, ScrollFramePlan}
+import x.ui.store.snapshot_signal.{SnapshotPull, SnapshotSignal}
+import x.ui.surfaces.types.{ScrollAnchorMode, SurfaceRect}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+import x.ui.surfaces.viewport_session.{
+    HOLD_DRAG_SELECTION,
+    HOLD_IME_COMPOSITION,
+    HOLD_KEYBOARD_FOCUS,
+    HOLD_NONE,
+    InteractionSessionKind,
+    ViewportReconcileStats,
+    ViewportSessionError,
+    ViewportSessionManager,
+}
+import x.ui.text_mapping.{
+    FullTextSemanticDoc,
+    MappedImeEditorBuffer,
+    MappingAffinity,
+    SemanticDocBlock,
+    VersionedOffsetMapping,
+    project_markdown_bold_folds,
+}
+import x.ui.text_shaper.{destroy_shaped_runs}
+import x.ui.workbench.editor_state.{
+    CaretMoveCommand,
+    EditorByteRange,
+    EditorSelectionState,
+    EmptySelectionCopyPolicy,
+    PointerSelectionState,
+    TextEditSession,
+    TripleClickMode,
+    clamp_byte_offset,
+    clamp_utf8_char_boundary,
+    decode_scalar_at,
+    hit_test_mono_line_byte,
+    line_range_at,
+    normalize_inserted_text,
+    previous_scalar_boundary,
+    slice_utf8_range,
+}
+
+pub const CODE_SUBTREE_HEADER_KEY: u64 = 1
+pub const CODE_SUBTREE_ROWS_KEY: u64 = 2
+pub const RICHDOC_BG_SUBTREE_KEY: u64 = 1
+pub const RICHDOC_PROSE_SUBTREE_BASE: u64 = 100000
+pub const RICHDOC_CODE_SUBTREE_BASE: u64 = 200000
+
+// ===========================================================================
+// Low-level UTF-8 & String Helpers (Pure-Kova, zero PAL)
+// ===========================================================================
+
+@pure
+@no_alloc
+@no_suspend
+fn nb_f32_max(a: f32, b: f32) -> f32 { return if a > b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn nb_f32_min(a: f32, b: f32) -> f32 { return if a < b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn nb_u32_max(a: u32, b: u32) -> u32 { return if a > b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn nb_u32_min(a: u32, b: u32) -> u32 { return if a < b { a } else { b } }
+
+fn nb_slice_str(s: String, lo: i64, hi: i64) -> String {
+    let n = byte_len(s)
+    let a = if lo < 0 { 0 } else if lo > n { n } else { lo }
+    let b = if hi < a { a } else if hi > n { n } else { hi }
+    if b <= a { return "" }
+    return s[a..b] + ""
+}
+
+fn nb_starts_with(s: String, prefix: String) -> bool {
+    let sn = byte_len(s)
+    let pn = byte_len(prefix)
+    if pn > sn { return false }
+    let mut i: i64 = 0
+    while i < pn {
+        if byte_at(s, i) != byte_at(prefix, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn nb_u64_to_str(val: u64) -> String {
+    if val == 0 { return "0" }
+    let digits = "0123456789"
+    let mut v = val
+    let mut out = ""
+    while v > 0 {
+        let d = builtin.lossy_to[i64](v % 10)
+        out = nb_slice_str(digits, d, d + 1) + out
+        v = v / 10
+    }
+    return out
+}
+
+fn nb_splice_utf8(base: String, range: EditorByteRange, inserted: String) -> String {
+    let n = byte_len(base)
+    let lo = clamp_utf8_char_boundary(base, range.begin)
+    let hi = clamp_utf8_char_boundary(base, if range.end < lo { lo } else { range.end })
+    let ins_n = byte_len(inserted)
+    let out = Bytes.owned_with_capacity(n - (hi - lo) + ins_n + 8) catch { return base }
+    defer out.destroy()
+    let mut i: i64 = 0
+    while i < lo {
+        out.push_byte(builtin.lossy_to[u8](byte_at(base, i))) catch { return base }
+        i = i + 1
+    }
+    let mut j: i64 = 0
+    while j < ins_n {
+        out.push_byte(builtin.lossy_to[u8](byte_at(inserted, j))) catch { return base }
+        j = j + 1
+    }
+    let mut k = hi
+    while k < n {
+        out.push_byte(builtin.lossy_to[u8](byte_at(base, k))) catch { return base }
+        k = k + 1
+    }
+    return out.to_str() catch { return base }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn nb_empty_vslot() -> VersionedPaintSlot {
+    return VersionedPaintSlot {
+        subtree_key: 0,
+        recording_generation: 0,
+        kind: PaintSlotKind.ScalarF32,
+        s0: 0,
+        s1: 0,
+        s2: 0,
+        s3: 0,
+        base_bounds: SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn nb_empty_placement() -> SubtreePlacement {
+    return SubtreePlacement {
+        subtree_key: 0,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        clip_rect: None,
+    }
+}
+
+struct NbLineSpan {
+    start_byte: i64,
+    end_byte: i64,
+}
+
+fn nb_split_lines(text: String) -> Vec[NbLineSpan] {
+    let out = Vec[NbLineSpan].new()
+    let n = byte_len(text)
+    let mut line_start: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(text, i) == 10 {
+            out.push(NbLineSpan { start_byte: line_start, end_byte: i })
+            line_start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(NbLineSpan { start_byte: line_start, end_byte: n })
+    return out
+}
+
+// ===========================================================================
+// NOTE-6: CodeTextEngine — Snapshot, Transformations & CodeEditorStateHolder
+// ===========================================================================
+
+pub enum CodeEditorError {
+    Disposed,
+    PublishFailed,
+}
+
+pub struct CodeBufferSnapshot {
+    pub version: u64 = 1,
+    pub total_lines: u32 = 1,
+    pub total_bytes: u32 = 0,
+    pub active_line: u32 = 0,
+    pub active_col: u32 = 0,
+    pub selection_begin: u32 = 0,
+    pub selection_end: u32 = 0,
+    pub cursor_byte: u32 = 0,
+    pub anchor_byte: u32 = 0,
+    pub fold_count: u32 = 0,
+    pub visible_line_count: u32 = 1,
+}
+
+pub struct CodeBufferDelta {
+    pub edit_begin: u32 = 0,
+    pub removed_bytes: u32 = 0,
+    pub inserted_bytes: u32 = 0,
+    pub prev_total_lines: u32 = 1,
+    pub next_total_lines: u32 = 1,
+    pub line_count_changed: bool = false,
+    pub fold_topology_changed: bool = false,
+    pub selection_only: bool = false,
+}
+
+/// Classifies incoming `SnapshotPull[CodeBufferSnapshot, CodeBufferDelta]` updates for
+/// `DrawnComponentInstance.bind_snapshot_signal`:
+/// - Line-count or fold-topology changes classify as `IntrinsicSizeChanged` (which under
+///   `ViewportSizingMode.FixedExternalViewport` marks `DRAWN_DIRTY_LAYOUT_INTERNAL` without ever
+///   dirtying `DRAWN_DIRTY_LAYOUT_EXTERNAL`, keeping outer `measure_runs == 1`);
+/// - Same-line typing or cursor/selection updates classify as `PaintOnly`.
+pub fn classify_code_snapshot_pull(
+    pull: SnapshotPull[CodeBufferSnapshot, CodeBufferDelta],
+) -> SnapshotLayoutImpact {
+    return match pull {
+        .Unchanged(_, _) => SnapshotLayoutImpact.Unchanged,
+        .FullReset(_, _, _, _) => SnapshotLayoutImpact.IntrinsicSizeChanged,
+        .Incremental(_, _, deltas, _) => {
+            let mut structural = false
+            let mut i: i64 = 0
+            while i < deltas.len() {
+                let d = deltas.index_get(i).delta
+                if d.line_count_changed || d.fold_topology_changed {
+                    structural = true
+                }
+                i = i + 1
+            }
+            deltas.destroy()
+            if structural {
+                SnapshotLayoutImpact.IntrinsicSizeChanged
+            } else {
+                SnapshotLayoutImpact.PaintOnly
+            }
+        },
+    }
+}
+
+pub enum CodeInputTransformPolicy {
+    Identity,
+    AutoPairBrackets,
+    MarkdownListContinuation,
+    AutoPairAndMarkdownList,
+}
+
+pub struct InputTransformation {
+    pub policy: CodeInputTransformPolicy = CodeInputTransformPolicy.AutoPairAndMarkdownList,
+    pub custom_filter: Option[fn(String, EditorByteRange, String) -> (String, i64)] = None,
+}
+
+impl InputTransformation {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn default_auto() -> InputTransformation {
+        return InputTransformation {
+            policy: CodeInputTransformPolicy.AutoPairAndMarkdownList,
+            custom_filter: None,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn identity() -> InputTransformation {
+        return InputTransformation {
+            policy: CodeInputTransformPolicy.Identity,
+            custom_filter: None,
+        }
+    }
+}
+
+fn nb_detect_list_continuation_prefix(base_text: String, caret_byte: i64) -> Option[String] {
+    let lr = line_range_at(base_text, caret_byte, false)
+    let line_prefix = nb_slice_str(base_text, lr.begin, caret_byte)
+    let n = byte_len(line_prefix)
+    let mut ws_end: i64 = 0
+    while ws_end < n {
+        let b = byte_at(line_prefix, ws_end)
+        if b == 32 || b == 9 {
+            ws_end = ws_end + 1
+        } else {
+            break
+        }
+    }
+    let indent = nb_slice_str(line_prefix, 0, ws_end)
+    let rest = nb_slice_str(line_prefix, ws_end, n)
+    if nb_starts_with(rest, "- [ ] ") && byte_len(rest) > 6 {
+        return Some(indent + "- [ ] ")
+    }
+    if (nb_starts_with(rest, "- [x] ") || nb_starts_with(rest, "- [X] ")) && byte_len(rest) > 6 {
+        return Some(indent + "- [ ] ")
+    }
+    if nb_starts_with(rest, "- ") && byte_len(rest) > 2 {
+        return Some(indent + "- ")
+    }
+    if nb_starts_with(rest, "* ") && byte_len(rest) > 2 {
+        return Some(indent + "* ")
+    }
+    return None
+}
+
+/// Applies `InputTransformation` to `raw_inserted` over `replace_range` inside `base_text`,
+/// returning `(transformed_text, caret_offset_within_transformed_text)`.
+@io
+pub fn apply_code_input_transformation(
+    tx: InputTransformation,
+    base_text: String,
+    replace_range: EditorByteRange,
+    raw_inserted: String,
+) -> (String, i64) {
+    let clean = normalize_inserted_text(raw_inserted, false)
+    if let Some(filter) = tx.custom_filter {
+        return filter(base_text, replace_range, clean)
+    }
+    let do_pair = match tx.policy {
+        .AutoPairBrackets => true,
+        .AutoPairAndMarkdownList => true,
+        _ => false,
+    }
+    let do_list = match tx.policy {
+        .MarkdownListContinuation => true,
+        .AutoPairAndMarkdownList => true,
+        _ => false,
+    }
+
+    if do_pair && replace_range.is_empty() && byte_len(clean) == 1 {
+        let ch = byte_at(clean, 0)
+        if ch == 40 { return ("()", 1) }   // '(' -> '()'
+        if ch == 91 { return ("[]", 1) }   // '[' -> '[]'
+        if ch == 123 { return ("{}", 1) }  // '{' -> '{}'
+        if ch == 34 { return ("\"\"", 1) } // '"' -> '""'
+        if ch == 96 { return ("``", 1) }   // '`' -> '``'
+    }
+
+    if do_list && replace_range.is_empty() && clean == "\n" {
+        if let Some(cont) = nb_detect_list_continuation_prefix(base_text, replace_range.begin) {
+            let expanded = "\n" + cont
+            return (expanded, byte_len(expanded))
+        }
+    }
+
+    return (clean, byte_len(clean))
+}
+
+pub struct CodeFoldRegion {
+    pub start_line: u32 = 0,
+    pub end_line: u32 = 0,
+    pub placeholder: String = " ...",
+}
+
+pub struct OutputTransformation {
+    pub tab_size: u8 = 4,
+    pub show_fold_placeholder: bool = true,
+}
+
+impl OutputTransformation {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn default_code() -> OutputTransformation {
+        return OutputTransformation { tab_size: 4, show_fold_placeholder: true }
+    }
+}
+
+pub struct ProjectedCodeLine {
+    pub source_line: u32 = 0,
+    pub line_number_1based: u32 = 1,
+    pub display_text: String = "",
+    pub raw_byte_start: u32 = 0,
+    pub raw_byte_end: u32 = 0,
+    pub folded_hidden_lines: u32 = 0,
+}
+
+pub struct CodeDisplayProjection {
+    pub tab_size: u8 = 4,
+    pub total_source_lines: u32 = 1,
+    pub visible_lines: Vec[ProjectedCodeLine],
+}
+
+impl CodeDisplayProjection {
+    pub fn destroy(self) -> void {
+        let vl = self.visible_lines
+        vl.destroy()
+    }
+}
+
+fn nb_expand_tabs(line: String, tab_size: u8, tab_Width_min: u8) -> String {
+    let ts: i64 = if tab_size >= tab_Width_min { builtin.to[i64](tab_size) } else { 4 }
+    let n = byte_len(line)
+    if n <= 0 { return "" }
+    let mut has_tab = false
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(line, i) == 9 {
+            has_tab = true
+            break
+        }
+        i = i + 1
+    }
+    if !has_tab { return line }
+
+    let out = Bytes.owned_with_capacity(n + 16) catch { return line }
+    defer out.destroy()
+    let mut col: i64 = 0
+    let mut idx: i64 = 0
+    while idx < n {
+        let b = byte_at(line, idx)
+        if b == 9 {
+            let spaces = ts - (col % ts)
+            let mut s: i64 = 0
+            while s < spaces {
+                out.push_byte(32) catch { return line }
+                s = s + 1
+            }
+            col = col + spaces
+            idx = idx + 1
+        } else {
+            let (_, next_idx, w) = decode_scalar_at(line, idx)
+            let mut k = idx
+            while k < next_idx {
+                out.push_byte(builtin.lossy_to[u8](byte_at(line, k))) catch { return line }
+                k = k + 1
+            }
+            col = col + w
+            idx = next_idx
+        }
+    }
+    return out.to_str() catch { return line }
+}
+
+fn nb_map_display_byte_to_raw_line_byte(raw_line: String, display_byte: i64, tab_size: u8) -> i64 {
+    let ts: i64 = if tab_size >= 1 { builtin.to[i64](tab_size) } else { 4 }
+    let raw_n = byte_len(raw_line)
+    let mut raw_idx: i64 = 0
+    let mut disp_idx: i64 = 0
+    let mut col: i64 = 0
+    while raw_idx < raw_n {
+        if disp_idx >= display_byte {
+            return raw_idx
+        }
+        if byte_at(raw_line, raw_idx) == 9 {
+            let spaces = ts - (col % ts)
+            if display_byte < disp_idx + spaces {
+                let rel = display_byte - disp_idx
+                return if rel * 2 < spaces { raw_idx } else { raw_idx + 1 }
+            }
+            disp_idx = disp_idx + spaces
+            col = col + spaces
+            raw_idx = raw_idx + 1
+        } else {
+            let (_, next_raw, w) = decode_scalar_at(raw_line, raw_idx)
+            let scalar_bytes = next_raw - raw_idx
+            if display_byte < disp_idx + scalar_bytes {
+                return raw_idx
+            }
+            disp_idx = disp_idx + scalar_bytes
+            col = col + w
+            raw_idx = next_raw
+        }
+    }
+    return raw_n
+}
+
+fn nb_find_fold_covering_hidden_line(folds: Vec[CodeFoldRegion], line_idx: u32) -> bool {
+    let mut i: i64 = 0
+    while i < folds.len() {
+        let f = folds.index_get(i)
+        if f.end_line > f.start_line && line_idx > f.start_line && line_idx <= f.end_line {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn nb_find_fold_header(folds: Vec[CodeFoldRegion], line_idx: u32) -> Option[CodeFoldRegion] {
+    let mut i: i64 = 0
+    while i < folds.len() {
+        let f = folds.index_get(i)
+        if f.end_line > f.start_line && f.start_line == line_idx {
+            return Some(f)
+        }
+        i = i + 1
+    }
+    return None
+}
+
+fn nb_build_code_projection(
+    raw_text: String,
+    output_tx: OutputTransformation,
+    folds: Vec[CodeFoldRegion],
+) -> CodeDisplayProjection {
+    let raw_lines = nb_split_lines(raw_text)
+    defer raw_lines.destroy()
+    let total_src = builtin.lossy_to[u32](raw_lines.len())
+    let vis = Vec[ProjectedCodeLine].with_capacity(raw_lines.len())
+    let one_u8: u8 = 1
+    let mut i: i64 = 0
+    while i < raw_lines.len() {
+        let ln_u32 = builtin.lossy_to[u32](i)
+        if !nb_find_fold_covering_hidden_line(folds, ln_u32) {
+            let sp = raw_lines.index_get(i)
+            let raw_ln = nb_slice_str(raw_text, sp.start_byte, sp.end_byte)
+            let mut disp = nb_expand_tabs(raw_ln, output_tx.tab_size, one_u8)
+            let mut hidden_cnt: u32 = 0
+            if let Some(fh) = nb_find_fold_header(folds, ln_u32) {
+                let max_end = if fh.end_line < total_src { fh.end_line } else { total_src - 1 }
+                if max_end > fh.start_line {
+                    hidden_cnt = max_end - fh.start_line
+                    if output_tx.show_fold_placeholder {
+                        disp = disp + fh.placeholder
+                    }
+                }
+            }
+            vis.push(ProjectedCodeLine {
+                source_line: ln_u32,
+                line_number_1based: ln_u32 + 1,
+                display_text: disp,
+                raw_byte_start: builtin.lossy_to[u32](sp.start_byte),
+                raw_byte_end: builtin.lossy_to[u32](sp.end_byte),
+                folded_hidden_lines: hidden_cnt,
+            })
+        }
+        i = i + 1
+    }
+    return CodeDisplayProjection {
+        tab_size: output_tx.tab_size,
+        total_source_lines: if total_src == 0 { 1 } else { total_src },
+        visible_lines: vis,
+    }
+}
+
+fn nb_compute_code_snapshot(
+    version: u64,
+    text: String,
+    sel: EditorSelectionState,
+    folds: Vec[CodeFoldRegion],
+    tab_size: u8,
+) -> CodeBufferSnapshot {
+    let n = byte_len(text)
+    let cur = clamp_utf8_char_boundary(text, sel.cursor)
+    let anch = clamp_utf8_char_boundary(text, sel.anchor)
+    let norm = EditorSelectionState { anchor: anch, cursor: cur }.range()
+    let ts: i64 = if tab_size >= 1 { builtin.to[i64](tab_size) } else { 4 }
+
+    let lines = nb_split_lines(text)
+    defer lines.destroy()
+    let total_lines_u32 = builtin.lossy_to[u32](if lines.len() > 0 { lines.len() } else { 1 })
+
+    let mut active_ln: u32 = 0
+    let mut active_col: u32 = 0
+    let mut vis_count: u32 = 0
+    let mut li: i64 = 0
+    while li < lines.len() {
+        let sp = lines.index_get(li)
+        let ln_u32 = builtin.lossy_to[u32](li)
+        if !nb_find_fold_covering_hidden_line(folds, ln_u32) {
+            vis_count = vis_count + 1
+        }
+        if cur >= sp.start_byte && (cur <= sp.end_byte || li + 1 == lines.len()) {
+            active_ln = ln_u32
+            let mut p = sp.start_byte
+            let mut col_acc: i64 = 0
+            while p < cur && p < sp.end_byte {
+                if byte_at(text, p) == 9 {
+                    col_acc = col_acc + (ts - (col_acc % ts))
+                    p = p + 1
+                } else {
+                    let (_, next_p, w) = decode_scalar_at(text, p)
+                    col_acc = col_acc + w
+                    p = next_p
+                }
+            }
+            active_col = builtin.lossy_to[u32](col_acc)
+        }
+        li = li + 1
+    }
+
+    let mut valid_folds: u32 = 0
+    let mut fi: i64 = 0
+    while fi < folds.len() {
+        let f = folds.index_get(fi)
+        if f.end_line > f.start_line && f.start_line < total_lines_u32 {
+            valid_folds = valid_folds + 1
+        }
+        fi = fi + 1
+    }
+
+    return CodeBufferSnapshot {
+        version: version,
+        total_lines: total_lines_u32,
+        total_bytes: builtin.lossy_to[u32](n),
+        active_line: active_ln,
+        active_col: active_col,
+        selection_begin: builtin.lossy_to[u32](norm.begin),
+        selection_end: builtin.lossy_to[u32](norm.end),
+        cursor_byte: builtin.lossy_to[u32](cur),
+        anchor_byte: builtin.lossy_to[u32](anch),
+        fold_count: valid_folds,
+        visible_line_count: if vis_count == 0 { 1 } else { vis_count },
+    }
+}
+
+struct CodeEditStaging {
+    text: String,
+    selection: EditorSelectionState,
+    input_tx: InputTransformation,
+    first_edit_begin: i64,
+    removed_bytes_acc: u32,
+    inserted_bytes_acc: u32,
+    mutated_text: bool,
+}
+
+/// Mutable transactional staging buffer passed into `CodeEditorStateHolder.edit_transaction`.
+pub struct CodeEditBuffer {
+    slot: Vec[CodeEditStaging],
+}
+
+impl CodeEditBuffer {
+    pub fn text(self) -> String { return self.slot.index_get(0).text }
+    pub fn selection(self) -> EditorSelectionState { return self.slot.index_get(0).selection }
+
+    pub fn set_cursor(self, byte_offset: i64) -> void {
+        let mut st = self.slot.index_get(0)
+        let off = clamp_utf8_char_boundary(st.text, byte_offset)
+        st.selection = EditorSelectionState.collapsed(off)
+        let _ = self.slot.set(0, st)
+    }
+
+    pub fn set_selection(self, anchor: i64, cursor: i64) -> void {
+        let mut st = self.slot.index_get(0)
+        let a = clamp_utf8_char_boundary(st.text, anchor)
+        let c = clamp_utf8_char_boundary(st.text, cursor)
+        st.selection = EditorSelectionState { anchor: a, cursor: c }
+        let _ = self.slot.set(0, st)
+    }
+
+    /// Replaces `range` directly without applying user-keystroke `InputTransformation`.
+    pub fn replace(self, range: EditorByteRange, replacement: String) -> void {
+        let mut st = self.slot.index_get(0)
+        let lo = clamp_utf8_char_boundary(st.text, range.begin)
+        let hi = clamp_utf8_char_boundary(st.text, if range.end < lo { lo } else { range.end })
+        let clean = normalize_inserted_text(replacement, false)
+        let clean_len = byte_len(clean)
+        if !st.mutated_text || lo < st.first_edit_begin {
+            st.first_edit_begin = lo
+        }
+        st.removed_bytes_acc = st.removed_bytes_acc + builtin.lossy_to[u32](hi - lo)
+        st.inserted_bytes_acc = st.inserted_bytes_acc + builtin.lossy_to[u32](clean_len)
+        st.mutated_text = true
+        st.text = nb_splice_utf8(st.text, EditorByteRange { begin: lo, end: hi }, clean)
+        st.selection = EditorSelectionState.collapsed(lo + clean_len)
+        let _ = self.slot.set(0, st)
+    }
+
+    /// Inserts user-typed text at the current selection, running `InputTransformation`
+    /// (auto-pair brackets `(` -> `()` with inner caret, Markdown list continuation `\n- `, etc.).
+    @io
+    pub fn insert_user_text(self, raw_inserted: String) -> void {
+        let mut st = self.slot.index_get(0)
+        let rep = st.selection.range()
+        let lo = clamp_utf8_char_boundary(st.text, rep.begin)
+        let hi = clamp_utf8_char_boundary(st.text, rep.end)
+        let norm_rep = EditorByteRange { begin: lo, end: hi }
+        let (transformed, caret_rel) = apply_code_input_transformation(st.input_tx, st.text, norm_rep, raw_inserted)
+        let t_len = byte_len(transformed)
+        if !st.mutated_text || lo < st.first_edit_begin {
+            st.first_edit_begin = lo
+        }
+        st.removed_bytes_acc = st.removed_bytes_acc + builtin.lossy_to[u32](hi - lo)
+        st.inserted_bytes_acc = st.inserted_bytes_acc + builtin.lossy_to[u32](t_len)
+        st.mutated_text = true
+        st.text = nb_splice_utf8(st.text, norm_rep, transformed)
+        let next_cur = clamp_utf8_char_boundary(st.text, lo + clamp_byte_offset(caret_rel, 0, t_len))
+        st.selection = EditorSelectionState.collapsed(next_cur)
+        let _ = self.slot.set(0, st)
+    }
+
+    pub fn delete_backward(self) -> void {
+        let st = self.slot.index_get(0)
+        let r = st.selection.range()
+        if !r.is_empty() {
+            self.replace(r, "")
+            return
+        }
+        if r.begin <= 0 { return }
+        let prev = previous_scalar_boundary(st.text, r.begin)
+        self.replace(EditorByteRange { begin: prev, end: r.begin }, "")
+    }
+
+    @io
+    pub fn move_caret(self, cmd: CaretMoveCommand, extend_selection: bool) -> void {
+        let mut st = self.slot.index_get(0)
+        let mut tmp = TextEditSession.create(st.text, false, false)
+        tmp.selection = st.selection
+        tmp = tmp.move_caret(cmd, extend_selection)
+        st.selection = tmp.selection
+        let _ = self.slot.set(0, st)
+    }
+}
+
+struct CodeHolderInner {
+    session: TextEditSession,
+    pointer: PointerSelectionState,
+    snapshot: CodeBufferSnapshot,
+    input_tx: InputTransformation,
+    output_tx: OutputTransformation,
+    cell_w_px: f32,
+    cell_h_px: f32,
+    gutter_w_px: f32,
+    disposed: bool,
+}
+
+/// Jetpack Compose `BasicTextField2`-style single source of truth for `CodeTextEngine` (`NOTE-6`).
+/// Bridges immutable `CodeBufferSnapshot` commits into `ReactiveGraph` via ONE epoch `SignalHandle`.
+pub struct CodeEditorStateHolder {
+    snapshot_sig: SnapshotSignal[CodeBufferSnapshot, CodeBufferDelta],
+    inner: Vec[CodeHolderInner],
+    folds: Vec[CodeFoldRegion],
+}
+
+impl CodeEditorStateHolder {
+    @io
+    pub fn create(
+        write: WriteCtx,
+        initial_text: String,
+        input_tx: InputTransformation,
+        output_tx: OutputTransformation,
+    ) -> CodeEditorStateHolder {
+        let clean_init = normalize_inserted_text(initial_text, false)
+        let sess = TextEditSession.create(clean_init, false, false)
+        let ptr = PointerSelectionState.create()
+        let folds = Vec[CodeFoldRegion].new()
+        let init_snap = nb_compute_code_snapshot(1, clean_init, sess.selection, folds, output_tx.tab_size)
+        let snap_sig = SnapshotSignal[CodeBufferSnapshot, CodeBufferDelta].create(
+            write,
+            init_snap,
+            init_snap.total_lines,
+            32,
+            16384,
+        )
+        let inner = Vec[CodeHolderInner].with_capacity(1)
+        inner.push(CodeHolderInner {
+            session: sess,
+            pointer: ptr,
+            snapshot: init_snap,
+            input_tx: input_tx,
+            output_tx: output_tx,
+            cell_w_px: 8.0,
+            cell_h_px: 18.0,
+            gutter_w_px: 48.0,
+            disposed: false,
+        })
+        return CodeEditorStateHolder {
+            snapshot_sig: snap_sig,
+            inner: inner,
+            folds: folds,
+        }
+    }
+
+    pub fn snapshot_signal(self) -> SnapshotSignal[CodeBufferSnapshot, CodeBufferDelta] {
+        return self.snapshot_sig
+    }
+
+    pub fn epoch_signal(self) -> SignalHandle {
+        return self.snapshot_sig.epoch_signal()
+    }
+
+    pub fn raw_text(self) -> String {
+        return self.inner.index_get(0).session.text
+    }
+
+    pub fn current_snapshot(self) -> CodeBufferSnapshot {
+        return self.inner.index_get(0).snapshot
+    }
+
+    pub fn selection(self) -> EditorSelectionState {
+        return self.inner.index_get(0).session.selection
+    }
+
+    pub fn pointer_state(self) -> PointerSelectionState {
+        return self.inner.index_get(0).pointer
+    }
+
+    pub fn cell_w_px(self) -> f32 { return self.inner.index_get(0).cell_w_px }
+    pub fn cell_h_px(self) -> f32 { return self.inner.index_get(0).cell_h_px }
+    pub fn gutter_w_px(self) -> f32 { return self.inner.index_get(0).gutter_w_px }
+
+    pub fn set_metrics(self, cell_w_px: f32, cell_h_px: f32, gutter_w_px: f32) -> void {
+        let mut st = self.inner.index_get(0)
+        if cell_w_px >= 4.0 { st.cell_w_px = cell_w_px }
+        if cell_h_px >= 10.0 { st.cell_h_px = cell_h_px }
+        if gutter_w_px >= 0.0 { st.gutter_w_px = gutter_w_px }
+        let _ = self.inner.set(0, st)
+    }
+
+    pub fn set_input_transformation(self, tx: InputTransformation) -> void {
+        let mut st = self.inner.index_get(0)
+        st.input_tx = tx
+        let _ = self.inner.set(0, st)
+    }
+
+    pub fn set_output_transformation(self, tx: OutputTransformation) -> void {
+        let mut st = self.inner.index_get(0)
+        st.output_tx = tx
+        let _ = self.inner.set(0, st)
+    }
+
+    /// Projects the raw source buffer through `OutputTransformation` (Tab expansion + folded regions)
+    /// without mutating underlying source truth.
+    pub fn project_display(self) -> CodeDisplayProjection {
+        let st = self.inner.index_get(0)
+        return nb_build_code_projection(st.session.text, st.output_tx, self.folds)
+    }
+
+    @io
+    fn publish_current_folds(self, write: WriteCtx) -> Result[CodeBufferSnapshot, CodeEditorError] {
+        let mut st = self.inner.index_get(0)
+        if st.disposed { return Err(CodeEditorError.Disposed) }
+        let prev_snap = st.snapshot
+        let next_ver = prev_snap.version + 1
+        let next_snap = nb_compute_code_snapshot(
+            next_ver,
+            st.session.text,
+            st.session.selection,
+            self.folds,
+            st.output_tx.tab_size,
+        )
+        let delta = CodeBufferDelta {
+            edit_begin: 0,
+            removed_bytes: 0,
+            inserted_bytes: 0,
+            prev_total_lines: prev_snap.total_lines,
+            next_total_lines: next_snap.total_lines,
+            line_count_changed: prev_snap.visible_line_count != next_snap.visible_line_count,
+            fold_topology_changed: true,
+            selection_only: false,
+        }
+        self.snapshot_sig.publish(write, next_snap, delta, 32, next_snap.visible_line_count) catch {
+            return Err(CodeEditorError.PublishFailed)
+        }
+        st.snapshot = next_snap
+        let _ = self.inner.set(0, st)
+        return Ok(next_snap)
+    }
+
+    @io
+    pub fn set_folds(
+        self,
+        write: WriteCtx,
+        next_folds: []CodeFoldRegion,
+    ) -> Result[CodeBufferSnapshot, CodeEditorError] {
+        if self.inner.index_get(0).disposed { return Err(CodeEditorError.Disposed) }
+        self.folds.clear()
+        let mut i: i64 = 0
+        while i < next_folds.len() {
+            let f = next_folds[i]
+            if f.end_line > f.start_line {
+                // Own a fresh copy of placeholder string so no stack slice reference can escape
+                let owned_ph = f.placeholder + ""
+                self.folds.push(CodeFoldRegion {
+                    start_line: f.start_line,
+                    end_line: f.end_line,
+                    placeholder: owned_ph,
+                })
+            }
+            i = i + 1
+        }
+        return self.publish_current_folds(write)
+    }
+
+    @io
+    pub fn clear_folds(self, write: WriteCtx) -> Result[CodeBufferSnapshot, CodeEditorError] {
+        if self.inner.index_get(0).disposed { return Err(CodeEditorError.Disposed) }
+        self.folds.clear()
+        return self.publish_current_folds(write)
+    }
+
+    /// Executes an atomic `BasicTextField2`-style `edit_transaction`, coalescing all mutations inside
+    /// `tx_fn` into ONE immutable `CodeBufferSnapshot` & `CodeBufferDelta` publication.
+    @io
+    pub fn edit_transaction(
+        self,
+        write: WriteCtx,
+        tx_fn: fn(CodeEditBuffer) -> void,
+    ) -> Result[CodeBufferSnapshot, String] {
+        let mut st = self.inner.index_get(0)
+        if st.disposed { return Err("CodeEditorStateHolder disposed") }
+        let slot = Vec[CodeEditStaging].with_capacity(1)
+        slot.push(CodeEditStaging {
+            text: st.session.text,
+            selection: st.session.selection,
+            input_tx: st.input_tx,
+            first_edit_begin: st.session.selection.range().begin,
+            removed_bytes_acc: 0,
+            inserted_bytes_acc: 0,
+            mutated_text: false,
+        })
+        let buf = CodeEditBuffer { slot: slot }
+        tx_fn(buf)
+        let staged = buf.slot.index_get(0)
+        buf.slot.destroy()
+
+        let text_changed = staged.text != st.session.text
+        let sel_changed = staged.selection.anchor != st.session.selection.anchor ||
+                          staged.selection.cursor != st.session.selection.cursor
+        if !text_changed && !sel_changed {
+            return Ok(st.snapshot)
+        }
+
+        let prev_snap = st.snapshot
+        st.session.text = staged.text
+        st.session.selection = staged.selection
+        st.session.preferred_column_cols = -1
+        st.pointer.selection = staged.selection
+
+        let next_ver = prev_snap.version + 1
+        let next_snap = nb_compute_code_snapshot(
+            next_ver,
+            st.session.text,
+            st.session.selection,
+            self.folds,
+            st.output_tx.tab_size,
+        )
+        let delta = CodeBufferDelta {
+            edit_begin: builtin.lossy_to[u32](if staged.first_edit_begin > 0 { staged.first_edit_begin } else { 0 }),
+            removed_bytes: staged.removed_bytes_acc,
+            inserted_bytes: staged.inserted_bytes_acc,
+            prev_total_lines: prev_snap.total_lines,
+            next_total_lines: next_snap.total_lines,
+            line_count_changed: prev_snap.total_lines != next_snap.total_lines ||
+                                prev_snap.visible_line_count != next_snap.visible_line_count,
+            fold_topology_changed: false,
+            selection_only: !text_changed,
+        }
+        let approx_b: u32 = 32 + staged.inserted_bytes_acc
+        self.snapshot_sig.publish(write, next_snap, delta, approx_b, next_snap.visible_line_count) catch {
+            return Err("SnapshotSignal publish failed")
+        }
+        st.snapshot = next_snap
+        let _ = self.inner.set(0, st)
+        return Ok(next_snap)
+    }
+
+    @io
+    pub fn type_text(self, write: WriteCtx, inserted: String) -> Result[CodeBufferSnapshot, String] {
+        return self.edit_transaction(write, |buf: CodeEditBuffer| {
+            buf.insert_user_text(inserted)
+        })
+    }
+
+    @io
+    pub fn replace_all_text(
+        self,
+        write: WriteCtx,
+        next_text: String,
+        cursor_byte: i64,
+    ) -> Result[CodeBufferSnapshot, String] {
+        let cur_len = byte_len(self.raw_text())
+        return self.edit_transaction(write, |buf: CodeEditBuffer| {
+            buf.replace(EditorByteRange { begin: 0, end: cur_len }, next_text)
+            buf.set_cursor(cursor_byte)
+        })
+    }
+
+    /// Hit-tests viewport coordinates `(x_px, y_px)` through `CodeDisplayProjection` (respecting
+    /// `gutter_w_px` exclusion on initial press, `header_h_px`, `scroll_y_px`, Tab expansion, and folds)
+    /// into a raw UTF-8 byte offset in `raw_text()`.
+    pub fn hit_test_pointer_offset(
+        self,
+        x_px: f32,
+        y_px: f32,
+        scroll_y_px: i32,
+        header_h_px: f32,
+        allow_horizontal_overflow: bool,
+    ) -> Option[i64] {
+        let st = self.inner.index_get(0)
+        let local_y = (y_px - header_h_px) + builtin.lossy_to[f32](scroll_y_px)
+        if !allow_horizontal_overflow && (x_px < st.gutter_w_px || y_px < header_h_px) {
+            return None
+        }
+        let proj = self.project_display()
+        defer proj.destroy()
+        let vcnt = proj.visible_lines.len()
+        if vcnt <= 0 {
+            return Some(0)
+        }
+        let mut vrow: i64 = if local_y <= 0.0 {
+            0
+        } else {
+            builtin.lossy_to[i64](local_y / st.cell_h_px)
+        }
+        if vrow >= vcnt { vrow = vcnt - 1 }
+        let pline = proj.visible_lines.index_get(vrow)
+        let code_x = x_px - st.gutter_w_px
+        let disp_byte = hit_test_mono_line_byte(
+            code_x,
+            st.cell_w_px,
+            pline.display_text,
+            allow_horizontal_overflow,
+        ) ?? { return None }
+        let raw_line = nb_slice_str(
+            st.session.text,
+            builtin.to[i64](pline.raw_byte_start),
+            builtin.to[i64](pline.raw_byte_end),
+        )
+        let raw_rel = nb_map_display_byte_to_raw_line_byte(raw_line, disp_byte, st.output_tx.tab_size)
+        return Some(builtin.to[i64](pline.raw_byte_start) + raw_rel)
+    }
+
+    @io
+    fn publish_selection_update(self, write: WriteCtx, next_sel: EditorSelectionState) -> void {
+        let mut st = self.inner.index_get(0)
+        let prev_sel = st.session.selection
+        st.session.selection = next_sel
+        if prev_sel.anchor == next_sel.anchor && prev_sel.cursor == next_sel.cursor {
+            let _ = self.inner.set(0, st)
+            return
+        }
+        let prev_snap = st.snapshot
+        let next_ver = prev_snap.version + 1
+        let next_snap = nb_compute_code_snapshot(
+            next_ver,
+            st.session.text,
+            next_sel,
+            self.folds,
+            st.output_tx.tab_size,
+        )
+        let delta = CodeBufferDelta {
+            edit_begin: next_snap.cursor_byte,
+            removed_bytes: 0,
+            inserted_bytes: 0,
+            prev_total_lines: prev_snap.total_lines,
+            next_total_lines: next_snap.total_lines,
+            line_count_changed: false,
+            fold_topology_changed: false,
+            selection_only: true,
+        }
+        match self.snapshot_sig.publish(write, next_snap, delta, 24, next_snap.visible_line_count) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        st.snapshot = next_snap
+        let _ = self.inner.set(0, st)
+    }
+
+    @io
+    pub fn on_pointer_press(
+        self,
+        write: WriteCtx,
+        x_px: f32,
+        y_px: f32,
+        scroll_y_px: i32,
+        header_h_px: f32,
+        timestamp_ms: u64,
+        dpi_scale: f32,
+        shift_extend: bool,
+        triple_mode: TripleClickMode,
+    ) -> bool {
+        let hit_off = self.hit_test_pointer_offset(x_px, y_px, scroll_y_px, header_h_px, false) ?? {
+            return false
+        }
+        let mut st = self.inner.index_get(0)
+        st.pointer = st.pointer.on_primary_press(
+            st.session.text,
+            hit_off,
+            x_px,
+            y_px,
+            timestamp_ms,
+            dpi_scale,
+            shift_extend,
+            triple_mode,
+        )
+        let next_sel = st.pointer.selection
+        let _ = self.inner.set(0, st)
+        self.publish_selection_update(write, next_sel)
+        return true
+    }
+
+    @io
+    pub fn on_pointer_move(
+        self,
+        write: WriteCtx,
+        x_px: f32,
+        y_px: f32,
+        scroll_y_px: i32,
+        header_h_px: f32,
+        dpi_scale: f32,
+    ) -> bool {
+        let st_before = self.inner.index_get(0)
+        if !st_before.pointer.pending_drag_active && !st_before.pointer.is_dragging_selection {
+            return false
+        }
+        let hit_off = self.hit_test_pointer_offset(x_px, y_px, scroll_y_px, header_h_px, true) ?? 0
+        let mut st = self.inner.index_get(0)
+        st.pointer = st.pointer.on_pointer_move(st.session.text, hit_off, x_px, y_px, dpi_scale)
+        let dragging = st.pointer.is_dragging_selection
+        let next_sel = st.pointer.selection
+        let _ = self.inner.set(0, st)
+        if dragging {
+            self.publish_selection_update(write, next_sel)
+        }
+        return dragging
+    }
+
+    pub fn on_pointer_release(self) -> void {
+        let mut st = self.inner.index_get(0)
+        st.pointer = st.pointer.on_primary_release()
+        let _ = self.inner.set(0, st)
+    }
+
+    /// Gutter-free clean copy extraction (`EmptySelectionCopyPolicy.NoOp` or `.WholeLine`),
+    /// strictly returning raw source text without line numbers or fold placeholders.
+    pub fn copy_clean_text(self, policy: EmptySelectionCopyPolicy) -> Option[String] {
+        return self.inner.index_get(0).session.copy_selected(policy)
+    }
+
+    @io
+    pub fn dispose(self, write: WriteCtx) -> bool {
+        let mut st = self.inner.index_get(0)
+        if st.disposed { return false }
+        st.disposed = true
+        let _ = self.inner.set(0, st)
+        return self.snapshot_sig.dispose(write)
+    }
+
+    pub fn destroy(self) -> void {
+        let sig = self.snapshot_sig
+        let inn = self.inner
+        let fl = self.folds
+        sig.destroy()
+        fl.destroy()
+        inn.destroy()
+    }
+
+    @io
+    pub fn dispose_and_destroy(self, write: WriteCtx) -> bool {
+        let ok = self.dispose(write)
+        self.destroy()
+        return ok
+    }
+}
+
+// ===========================================================================
+// NOTE-6: CodeTextEngineController — FixedExternalViewport + Retained + Scroll
+// ===========================================================================
+
+pub struct CodeEngineProps {
+    pub epoch_sig: SignalHandle,
+    pub header_h_px: u32 = 20,
+}
+
+pub struct CodeEngineDomain {
+    pub active_line: u32 = 0,
+    pub total_lines: u32 = 1,
+}
+
+pub struct CodeEngineLayoutCache {
+    pub visible_rows: u32 = 16,
+    pub content_height_px: u32 = 256,
+}
+
+struct CodeControllerInner {
+    viewport_px: DamageRectPx,
+    header_h_px: u32,
+    theme: KitThemeResolved,
+    caret_slot: VersionedPaintSlot,
+    active_line_slot: VersionedPaintSlot,
+    caret_rgba8: u32,
+    active_line_rgba8: u32,
+    last_recorded_version: u64,
+    unmounted: bool,
+}
+
+pub struct CodeTextEngineController {
+    holder: CodeEditorStateHolder,
+    comp: DrawnComponentInstance[CodeEngineProps, CodeEngineDomain, CodeEngineLayoutCache],
+    arena: RetainedRecordingArena,
+    scroll_dom: IndependentScrollDomain,
+    pending_slot_dirty: Vec[DamageRectPx],
+    inner: Vec[CodeControllerInner],
+}
+
+impl CodeTextEngineController {
+    @io
+    pub fn create_and_mount(
+        app: AppScopes,
+        parent_scope: ScopeId,
+        write: WriteCtx,
+        key: UiKey,
+        holder: CodeEditorStateHolder,
+        viewport_px: DamageRectPx,
+        header_h_px: u32,
+        theme: KitThemeResolved,
+    ) -> Result[CodeTextEngineController, DrawnLifecycleError] {
+        let vp_w = if viewport_px.width >= 32 { viewport_px.width } else { 320 }
+        let vp_h = if viewport_px.height >= 32 { viewport_px.height } else { 200 }
+        let hdr_h: u32 = if header_h_px < vp_h - 16 { header_h_px } else { 16 }
+        let norm_vp = DamageRectPx {
+            x: viewport_px.x,
+            y: viewport_px.y,
+            width: vp_w,
+            height: vp_h,
+        }
+        let holder_ref = holder
+        let cell_h_u32 = builtin.lossy_to[u32](holder.cell_h_px())
+        let row_h: u32 = if cell_h_u32 >= 12 { cell_h_u32 } else { 18 }
+
+        let spec = DrawnComponentSpec[CodeEngineProps, CodeEngineDomain, CodeEngineLayoutCache] {
+            sizing_mode: ViewportSizingMode.FixedExternalViewport,
+            init_domain: |_p: CodeEngineProps| {
+                let s = holder_ref.current_snapshot()
+                return CodeEngineDomain { active_line: s.active_line, total_lines: s.total_lines }
+            },
+            init_layout_cache: || CodeEngineLayoutCache {
+                visible_rows: (vp_h - hdr_h) / row_h + 1,
+                content_height_px: row_h * 16,
+            },
+            on_props_updated: |_o: CodeEngineProps, _n: CodeEngineProps, d: CodeEngineDomain| {
+                return (d, DRAWN_DIRTY_PAINT)
+            },
+            measure_external: |_deps: DrawnStageDeps, _p: CodeEngineProps, _d: CodeEngineDomain, lim: Extent| {
+                return Ok(Extent { width: lim.width, height: lim.height })
+            },
+            layout_internal: |_deps: DrawnStageDeps, p: CodeEngineProps, _d: CodeEngineDomain, b: Extent, _lc: CodeEngineLayoutCache| {
+                let snap = holder_ref.current_snapshot()
+                let band_h = if builtin.lossy_to[u32](b.height) > p.header_h_px {
+                    builtin.lossy_to[u32](b.height) - p.header_h_px
+                } else {
+                    row_h
+                }
+                let content_h = nb_u32_max(band_h, snap.visible_line_count * row_h + 16)
+                return Ok(CodeEngineLayoutCache {
+                    visible_rows: band_h / row_h + 2,
+                    content_height_px: content_h,
+                })
+            },
+            paint_stage: |_deps: DrawnStageDeps, p: CodeEngineProps, _d: CodeEngineDomain, _lc: CodeEngineLayoutCache, ext: Extent, painter: Painter| {
+                let w_f = builtin.lossy_to[f32](ext.width)
+                let h_f = builtin.lossy_to[f32](ext.height)
+                let hh_f = builtin.lossy_to[f32](p.header_h_px)
+                painter.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: w_f, h: h_f }, Paint.fill(theme.canvas_rgba))
+                painter.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: w_f, h: hh_f }, Paint.fill(theme.raised_rgba))
+                return Ok(void)
+            },
+            project_semantics: |_deps: DrawnStageDeps, _p: CodeEngineProps, _d: CodeEngineDomain, _lc: CodeEngineLayoutCache, ext: Extent| {
+                let snap = holder_ref.current_snapshot()
+                let v = Vec[VirtualAccessNode].with_capacity(1)
+                v.push(VirtualAccessNode {
+                    stable_key: "nb-code-text-engine",
+                    role: Role.TextBox,
+                    label: "Notebook Code Editor (" + nb_u64_to_str(builtin.to[u64](snap.total_lines)) + " lines)",
+                    value: holder_ref.raw_text(),
+                    bounds_in_surface: AccessibilityBounds {
+                        x: 0.0,
+                        y: 0.0,
+                        w: builtin.lossy_to[f32](ext.width),
+                        h: builtin.lossy_to[f32](ext.height),
+                    },
+                })
+                return Ok(v)
+            },
+            compute_ime_geometry: |_deps: DrawnStageDeps, p: CodeEngineProps, _d: CodeEngineDomain, _lc: CodeEngineLayoutCache, _ext: Extent| {
+                let snap = holder_ref.current_snapshot()
+                let cx = holder_ref.gutter_w_px() + builtin.lossy_to[f32](snap.active_col) * holder_ref.cell_w_px()
+                let cy = builtin.lossy_to[f32](p.header_h_px) + builtin.lossy_to[f32](snap.active_line) * holder_ref.cell_h_px()
+                return Ok(SurfaceRect { x: cx, y: cy, w: 2.0, h: holder_ref.cell_h_px() })
+            },
+            on_unmount: None,
+        }
+
+        let comp = DrawnComponentInstance[CodeEngineProps, CodeEngineDomain, CodeEngineLayoutCache].mount(
+            app,
+            parent_scope,
+            write,
+            key,
+            1,
+            CodeEngineProps { epoch_sig: holder.epoch_signal(), header_h_px: hdr_h },
+            spec,
+        )?
+        if let Err(bind_err) = comp.bind_snapshot_signal(write, holder.snapshot_signal(), 16, classify_code_snapshot_pull) {
+            match comp.unmount(write) { Ok(_) => {}, Err(_) => {} }
+            comp.destroy()
+            return Err(bind_err)
+        }
+
+        let init_snap = holder.current_snapshot()
+        let init_content_h = nb_u32_max(vp_h - hdr_h, init_snap.visible_line_count * row_h + 16)
+        let arena = RetainedRecordingArena.create()
+        let sdom = IndependentScrollDomain.create(101, norm_vp, hdr_h, 0, init_content_h)
+        let inner = Vec[CodeControllerInner].with_capacity(1)
+        inner.push(CodeControllerInner {
+            viewport_px: norm_vp,
+            header_h_px: hdr_h,
+            theme: theme,
+            caret_slot: nb_empty_vslot(),
+            active_line_slot: nb_empty_vslot(),
+            caret_rgba8: theme.accent_fill_rgba,
+            active_line_rgba8: theme.surface_selected_rgba,
+            last_recorded_version: 0,
+            unmounted: false,
+        })
+
+        let ctrl = CodeTextEngineController {
+            holder: holder,
+            comp: comp,
+            arena: arena,
+            scroll_dom: sdom,
+            pending_slot_dirty: Vec[DamageRectPx].new(),
+            inner: inner,
+        }
+        match ctrl.record_retained_subtrees() { Ok(_) => {}, Err(_) => {} }
+        return Ok(ctrl)
+    }
+
+    pub fn component_stats(self) -> DrawnComponentStats { return self.comp.stats() }
+    pub fn arena(self) -> RetainedRecordingArena { return self.arena }
+    pub fn arena_stats(self) -> RetainedRecordingStats { return self.arena.stats() }
+    pub fn scroll_domain(self) -> IndependentScrollDomain { return self.scroll_dom }
+    pub fn caret_slot(self) -> VersionedPaintSlot { return self.inner.index_get(0).caret_slot }
+    pub fn active_line_slot(self) -> VersionedPaintSlot { return self.inner.index_get(0).active_line_slot }
+    pub fn state_holder(self) -> CodeEditorStateHolder { return self.holder }
+
+    @io
+    pub fn to_ui_node(self, base_props: CanvasProps) -> Result[UiNode, DrawnLifecycleError] {
+        return self.comp.to_ui_node(base_props)
+    }
+
+    pub fn set_viewport(self, viewport_px: DamageRectPx, header_h_px: u32) -> void {
+        let mut st = self.inner.index_get(0)
+        st.viewport_px = viewport_px
+        st.header_h_px = header_h_px
+        let _ = self.inner.set(0, st)
+        self.scroll_dom.set_viewport(viewport_px, header_h_px, 0)
+    }
+
+    /// Structurally records `CODE_SUBTREE_HEADER_KEY` (pinned header + gutter chrome) and
+    /// `CODE_SUBTREE_ROWS_KEY` (zebra rows + active-line highlight slot + selection + caret slot),
+    /// monotonically advancing `recording_generation` so stale `VersionedPaintSlot` handles fail ABA check.
+    @io
+    pub fn record_retained_subtrees(self) -> Result[u64, String] {
+        let mut st = self.inner.index_get(0)
+        let vp_w_f = builtin.lossy_to[f32](st.viewport_px.width)
+        let vp_h_f = builtin.lossy_to[f32](st.viewport_px.height)
+        let hdr_h_f = builtin.lossy_to[f32](st.header_h_px)
+        let cell_w = self.holder.cell_w_px()
+        let cell_h = self.holder.cell_h_px()
+        let gutter_w = self.holder.gutter_w_px()
+        let snap = self.holder.current_snapshot()
+        let proj = self.holder.project_display()
+        defer proj.destroy()
+
+        // 1. Pinned header subtree (key = 1)
+        let ph = Painter.create(vp_w_f, nb_f32_max(16.0, hdr_h_f)) catch {
+            return Err("header painter alloc failed")
+        }
+        ph.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: vp_w_f, h: hdr_h_f }, Paint.fill(st.theme.raised_rgba))
+        ph.draw_rect(
+            SurfaceRect { x: 0.0, y: nb_f32_max(0.0, hdr_h_f - 1.0), w: vp_w_f, h: 1.0 },
+            Paint.fill(st.theme.border_subtle_rgba),
+        )
+        let rec_h = ph.finish() catch { return Err("header painter finish failed") }
+        let _ = self.arena.commit_subtree(CODE_SUBTREE_HEADER_KEY, rec_h)
+
+        // 2. Scrollable code rows subtree (key = 2)
+        let v_count = proj.visible_lines.len()
+        let rows_to_draw = if v_count > 16 { v_count } else { 16 }
+        let rows_h_f = nb_f32_max(vp_h_f - hdr_h_f, builtin.lossy_to[f32](rows_to_draw) * cell_h + 16.0)
+        let rows_h_u32 = builtin.lossy_to[u32](rows_h_f)
+        self.scroll_dom.set_content_height(rows_h_u32)
+
+        let pb = Painter.create(vp_w_f, rows_h_f) catch {
+            return Err("rows painter alloc failed")
+        }
+        let mut r: i64 = 0
+        let mut active_visual_row: i64 = 0
+        while r < rows_to_draw {
+            let ry = builtin.lossy_to[f32](r) * cell_h
+            let row_bg = if (r % 2) == 0 { st.theme.canvas_rgba } else { st.theme.sunken_rgba }
+            pb.draw_rect(SurfaceRect { x: 0.0, y: ry, w: vp_w_f, h: cell_h }, Paint.fill(row_bg))
+            // Gutter strip + 1px divider
+            pb.draw_rect(SurfaceRect { x: 0.0, y: ry, w: gutter_w, h: cell_h }, Paint.fill(st.theme.sunken_rgba))
+            pb.draw_rect(
+                SurfaceRect { x: nb_f32_max(0.0, gutter_w - 1.0), y: ry, w: 1.0, h: cell_h },
+                Paint.fill(st.theme.border_subtle_rgba),
+            )
+            if r < v_count {
+                let pl = proj.visible_lines.index_get(r)
+                if pl.source_line == snap.active_line {
+                    active_visual_row = r
+                }
+            }
+            r = r + 1
+        }
+
+        // Dynamic active-line highlight RGBA slot (O(1) 120Hz mutation without re-recording!)
+        let active_y = builtin.lossy_to[f32](active_visual_row) * cell_h
+        let active_rect = SurfaceRect {
+            x: gutter_w,
+            y: active_y,
+            w: nb_f32_max(8.0, vp_w_f - gutter_w),
+            h: cell_h,
+        }
+        let (al_r, al_g, al_b, al_a) = pb.alloc_rgba_slots(st.active_line_rgba8) catch {
+            pb.destroy()
+            return Err("active line slot alloc failed")
+        }
+        pb.draw_rect_slot_rgba(active_rect, al_r, al_g, al_b, al_a)
+
+        // Selection bar + non-whitespace code token bars per visible line
+        let mut vr: i64 = 0
+        while vr < v_count {
+            let pl = proj.visible_lines.index_get(vr)
+            let ry = builtin.lossy_to[f32](vr) * cell_h
+            if snap.selection_end > snap.selection_begin &&
+               snap.selection_end > pl.raw_byte_start &&
+               snap.selection_begin <= pl.raw_byte_end {
+                let sb0 = nb_u32_max(snap.selection_begin, pl.raw_byte_start) - pl.raw_byte_start
+                let sb1 = nb_u32_min(snap.selection_end, pl.raw_byte_end) - pl.raw_byte_start
+                let sx0 = gutter_w + builtin.lossy_to[f32](sb0) * cell_w
+                let sw = nb_f32_max(cell_w, builtin.lossy_to[f32](sb1 - sb0) * cell_w)
+                pb.draw_rect(
+                    SurfaceRect { x: sx0, y: ry + 1.0, w: nb_f32_min(sw, vp_w_f - sx0), h: cell_h - 2.0 },
+                    Paint.fill(st.theme.selection_bg_rgba),
+                )
+            }
+            let dlen = byte_len(pl.display_text)
+            if dlen > 0 {
+                let glyph_w = nb_f32_min(vp_w_f - gutter_w - 8.0, builtin.lossy_to[f32](dlen) * (cell_w * 0.65))
+                if glyph_w > 2.0 {
+                    pb.draw_rect(
+                        SurfaceRect { x: gutter_w + 4.0, y: ry + 5.0, w: glyph_w, h: nb_f32_max(4.0, cell_h - 10.0) },
+                        Paint.fill(st.theme.fg_secondary_rgba),
+                    )
+                }
+            }
+            vr = vr + 1
+        }
+
+        // Dynamic caret RGBA slot (O(1) 120Hz caret blink without tape re-recording!)
+        let caret_x = nb_f32_min(
+            vp_w_f - 4.0,
+            gutter_w + builtin.lossy_to[f32](snap.active_col) * cell_w,
+        )
+        let caret_rect = SurfaceRect {
+            x: caret_x,
+            y: active_y + 2.0,
+            w: 2.0,
+            h: nb_f32_max(8.0, cell_h - 4.0),
+        }
+        let (cr, cg, cb, ca) = pb.alloc_rgba_slots(st.caret_rgba8) catch {
+            pb.destroy()
+            return Err("caret slot alloc failed")
+        }
+        pb.draw_rect_slot_rgba(caret_rect, cr, cg, cb, ca)
+
+        let rec_b = pb.finish() catch { return Err("rows painter finish failed") }
+        let rows_gen = self.arena.commit_subtree(CODE_SUBTREE_ROWS_KEY, rec_b)
+
+        let v_active = self.arena.bind_rgba_slot(
+            CODE_SUBTREE_ROWS_KEY, al_r, al_g, al_b, al_a, active_rect,
+        ) catch { return Err("bind active_line_slot failed") }
+        let v_caret = self.arena.bind_rgba_slot(
+            CODE_SUBTREE_ROWS_KEY, cr, cg, cb, ca, caret_rect,
+        ) catch { return Err("bind caret_slot failed") }
+
+        st.active_line_slot = v_active
+        st.caret_slot = v_caret
+        st.last_recorded_version = snap.version
+        let _ = self.inner.set(0, st)
+        return Ok(rows_gen)
+    }
+
+    fn queue_rows_local_damage_in_viewport(self, local_rect: SurfaceRect) -> void {
+        let st = self.inner.index_get(0)
+        let sy = builtin.lossy_to[f32](self.scroll_dom.scroll_y_px())
+        let world_rect = SurfaceRect {
+            x: builtin.lossy_to[f32](st.viewport_px.x) + local_rect.x,
+            y: builtin.lossy_to[f32](st.viewport_px.y + st.header_h_px) - sy + local_rect.y,
+            w: local_rect.w,
+            h: local_rect.h,
+        }
+        let lim_w = st.viewport_px.x + st.viewport_px.width
+        let lim_h = st.viewport_px.y + st.viewport_px.height
+        if let Some(px) = damage_rect_px_from_surface_rect(world_rect, lim_w, lim_h) {
+            self.pending_slot_dirty.push(px)
+        }
+    }
+
+    /// `O(1)` 120Hz caret blink mutation via generation-fenced `VersionedPaintSlot` (zero tape re-record!).
+    @io
+    pub fn blink_caret_slot(self, next_caret_rgba8: u32) -> Result[SurfaceRect, RetainedRecordingError] {
+        let mut st = self.inner.index_get(0)
+        let dmg = self.arena.mutate_rgba_slot(st.caret_slot, next_caret_rgba8)?
+        st.caret_rgba8 = next_caret_rgba8
+        let _ = self.inner.set(0, st)
+        self.queue_rows_local_damage_in_viewport(dmg)
+        return Ok(dmg)
+    }
+
+    /// `O(1)` active-line highlight color mutation via generation-fenced `VersionedPaintSlot`.
+    @io
+    pub fn update_active_line_highlight_slot(
+        self,
+        next_highlight_rgba8: u32,
+    ) -> Result[SurfaceRect, RetainedRecordingError] {
+        let mut st = self.inner.index_get(0)
+        let dmg = self.arena.mutate_rgba_slot(st.active_line_slot, next_highlight_rgba8)?
+        st.active_line_rgba8 = next_highlight_rgba8
+        let _ = self.inner.set(0, st)
+        self.queue_rows_local_damage_in_viewport(dmg)
+        return Ok(dmg)
+    }
+
+    /// Advances one frame of the `DrawnComponentInstance` pipeline (`begin_frame_barrier` ->
+    /// `run_measure` -> `run_place_and_internal_layout` -> `run_paint` + retained subtree refresh),
+    /// returning the latched dirty bitmask from `begin_frame_barrier` (where
+    /// `(dirty & DRAWN_DIRTY_LAYOUT_EXTERNAL) == 0` on all post-mount buffer edits!).
+    @io
+    pub fn step_frame(
+        self,
+        write: WriteCtx,
+        frame_id: u64,
+        bounds: Extent,
+    ) -> Result[u32, DrawnLifecycleError] {
+        let latched = self.comp.begin_frame_barrier(write, frame_id)?
+        let measured = self.comp.run_measure(write, bounds)?
+        self.comp.run_place_and_internal_layout(write, measured)?
+        if (latched & (DRAWN_DIRTY_PAINT | DRAWN_DIRTY_LAYOUT_INTERNAL)) != 0 {
+            let _ = self.comp.run_paint(write)?
+            let cur_ver = self.holder.current_snapshot().version
+            if cur_ver != self.inner.index_get(0).last_recorded_version {
+                match self.record_retained_subtrees() { Ok(_) => {}, Err(_) => {} }
+            }
+        }
+        return Ok(latched)
+    }
+
+    /// Plans a scroll frame through `IndependentScrollDomain` (`RingBlitExposedStrip` fast-path on
+    /// full-width unoccluded viewports vs `SubPaneOrNoRingFallback` on split sub-panes / overlays),
+    /// automatically folding in any queued `VersionedPaintSlot` dirty rects.
+    pub fn plan_scroll(
+        self,
+        delta_y_px: i32,
+        surface_w_px: u32,
+        surface_h_px: u32,
+        caps: SurfaceBackendCaps,
+        required_full_repaint: FullRepaintReason,
+        overlay_occluders: []DamageRectPx,
+    ) -> ScrollFramePlan {
+        let n_pre = self.pending_slot_dirty.len()
+        let zero_r = DamageRectPx { x: 0, y: 0, width: 0, height: 0 }
+        let mut pre_buf: [8]DamageRectPx = [
+            zero_r, zero_r, zero_r, zero_r, zero_r, zero_r, zero_r, zero_r,
+        ]
+        let take = if n_pre > 8 { 8 } else { n_pre }
+        let mut i: i64 = 0
+        while i < take {
+            pre_buf[i] = self.pending_slot_dirty.index_get(i)
+            i = i + 1
+        }
+        self.pending_slot_dirty.clear()
+        let plan = self.scroll_dom.plan_scroll_frame(
+            delta_y_px,
+            surface_w_px,
+            surface_h_px,
+            caps,
+            required_full_repaint,
+            pre_buf[0..take],
+            overlay_occluders,
+            8,
+        )
+        return plan
+    }
+
+    /// Composites `CODE_SUBTREE_ROWS_KEY` (translated by `-scroll_y` & clipped below `header_h_px`)
+    /// and `CODE_SUBTREE_HEADER_KEY` onto a single shared-Surface resolved `RenderTape` (`Bytes`).
+    @io
+    pub fn compose_frame_tape(self) -> Result[Bytes, RetainedRecordingError] {
+        let st = self.inner.index_get(0)
+        let vx = builtin.lossy_to[f32](st.viewport_px.x)
+        let vy = builtin.lossy_to[f32](st.viewport_px.y)
+        let vw = builtin.lossy_to[f32](st.viewport_px.width)
+        let vh = builtin.lossy_to[f32](st.viewport_px.height)
+        let hh = builtin.lossy_to[f32](st.header_h_px)
+        let sy = builtin.lossy_to[f32](self.scroll_dom.scroll_y_px())
+        let pl: [2]SubtreePlacement = [
+            SubtreePlacement {
+                subtree_key: CODE_SUBTREE_ROWS_KEY,
+                offset_x: vx,
+                offset_y: vy + hh - sy,
+                clip_rect: Some(SurfaceRect {
+                    x: vx,
+                    y: vy + hh,
+                    w: vw,
+                    h: nb_f32_max(1.0, vh - hh),
+                }),
+            },
+            SubtreePlacement {
+                subtree_key: CODE_SUBTREE_HEADER_KEY,
+                offset_x: vx,
+                offset_y: vy,
+                clip_rect: Some(SurfaceRect { x: vx, y: vy, w: vw, h: hh }),
+            },
+        ]
+        let tape_res = self.arena.compose_shared_surface_tape(pl[0..2])
+        return tape_res
+    }
+
+    @io
+    pub fn unmount_and_destroy(self, write: WriteCtx) -> Result[void, DrawnLifecycleError] {
+        let mut st = self.inner.index_get(0)
+        if !st.unmounted {
+            st.unmounted = true
+            let _ = self.inner.set(0, st)
+            self.comp.unmount(write)?
+        }
+        let comp = self.comp
+        let arena = self.arena
+        let sdom = self.scroll_dom
+        let pre = self.pending_slot_dirty
+        let inn = self.inner
+        comp.destroy()
+        arena.destroy()
+        sdom.destroy()
+        pre.destroy()
+        inn.destroy()
+        return Ok(void)
+    }
+}
+
+// ===========================================================================
+// NOTE-8: RichDocEngine — Block Model, Lossless Markdown & Folded Prose
+// ===========================================================================
+
+pub enum NotebookBlockKind {
+    Heading { level: u8 },
+    Paragraph,
+    TaskItem { checked: bool },
+    Quote,
+    Callout,
+    FencedCode { lang: String },
+}
+
+pub struct NotebookBlockSpec {
+    pub block_id: u64 = 0,
+    pub kind: NotebookBlockKind,
+    pub raw_content: String = "",
+    pub callout_tag: String = "NOTE",
+    pub task_bullet: u8 = 45,
+    pub task_check_char: u8 = 120,
+    pub closed_fence: bool = true,
+    pub has_inner_fence_lines: bool = true,
+    pub leading_newlines: u32 = 0,
+    pub newlines_after: u32 = 2,
+}
+
+impl NotebookBlockSpec {
+    pub fn heading(block_id: u64, level: u8, text: String) -> NotebookBlockSpec {
+        let one_u8: u8 = 1
+        let six_u8: u8 = 6
+        let lvl = if level < one_u8 { one_u8 } else if level > six_u8 { six_u8 } else { level }
+        return NotebookBlockSpec {
+            block_id: block_id,
+            kind: NotebookBlockKind.Heading { level: lvl },
+            raw_content: text,
+        }
+    }
+
+    pub fn paragraph(block_id: u64, text: String) -> NotebookBlockSpec {
+        return NotebookBlockSpec {
+            block_id: block_id,
+            kind: NotebookBlockKind.Paragraph,
+            raw_content: text,
+        }
+    }
+
+    pub fn task_item(block_id: u64, checked: bool, text: String) -> NotebookBlockSpec {
+        return NotebookBlockSpec {
+            block_id: block_id,
+            kind: NotebookBlockKind.TaskItem { checked: checked },
+            raw_content: text,
+            task_bullet: 45,
+            task_check_char: if checked { 120 } else { 32 },
+        }
+    }
+
+    pub fn quote(block_id: u64, text: String) -> NotebookBlockSpec {
+        return NotebookBlockSpec {
+            block_id: block_id,
+            kind: NotebookBlockKind.Quote,
+            raw_content: text,
+        }
+    }
+
+    pub fn callout(block_id: u64, tag: String, text: String) -> NotebookBlockSpec {
+        return NotebookBlockSpec {
+            block_id: block_id,
+            kind: NotebookBlockKind.Callout,
+            raw_content: text,
+            callout_tag: if byte_len(tag) > 0 { tag } else { "NOTE" },
+        }
+    }
+
+    pub fn fenced_code(block_id: u64, lang: String, code: String) -> NotebookBlockSpec {
+        return NotebookBlockSpec {
+            block_id: block_id,
+            kind: NotebookBlockKind.FencedCode { lang: lang },
+            raw_content: code,
+            closed_fence: true,
+            has_inner_fence_lines: true,
+        }
+    }
+
+    /// Returns the leading Markdown syntax marker string for block-level folding & cursor mapping
+    /// (e.g., `"## "`, `"- [x] "`, `"> "`, `"> [!NOTE] "`, `"```kova\n"`).
+    pub fn syntax_prefix(self) -> String {
+        return match self.kind {
+            .Heading(lvl) => {
+                let mut hashes = ""
+                let mut k: u8 = 0
+                let one_u8: u8 = 1
+                while k < lvl {
+                    hashes = hashes + "#"
+                    k = k + one_u8
+                }
+                hashes + " "
+            },
+            .Paragraph => "",
+            .TaskItem(checked) => {
+                let bullet = if self.task_bullet == 42 { "*" } else { "-" }
+                let mark = if checked {
+                    if self.task_check_char == 88 { "X" } else { "x" }
+                } else {
+                    " "
+                }
+                bullet + " [" + mark + "] "
+            },
+            .Quote => if byte_len(self.raw_content) > 0 { "> " } else { ">" },
+            .Callout => {
+                let base = "> [!" + self.callout_tag + "]"
+                if byte_len(self.raw_content) > 0 && byte_at(self.raw_content, 0) != 10 {
+                    base + " "
+                } else {
+                    base
+                }
+            },
+            .FencedCode(lang) => "```" + lang + "\n",
+        }
+    }
+
+    pub fn syntax_prefix_bytes(self) -> u32 {
+        return builtin.lossy_to[u32](byte_len(self.syntax_prefix()))
+    }
+
+    /// Serializes this single block back to its exact Markdown source representation.
+    pub fn to_markdown_block(self) -> String {
+        return match self.kind {
+            .Heading(_) => self.syntax_prefix() + self.raw_content,
+            .Paragraph => self.raw_content,
+            .TaskItem(_) => self.syntax_prefix() + self.raw_content,
+            .Quote => {
+                let lines = nb_split_lines(self.raw_content)
+                defer lines.destroy()
+                let mut acc = ""
+                let mut i: i64 = 0
+                while i < lines.len() {
+                    if i > 0 { acc = acc + "\n" }
+                    let sp = lines.index_get(i)
+                    let ln = nb_slice_str(self.raw_content, sp.start_byte, sp.end_byte)
+                    if byte_len(ln) > 0 {
+                        acc = acc + "> " + ln
+                    } else {
+                        acc = acc + ">"
+                    }
+                    i = i + 1
+                }
+                acc
+            },
+            .Callout => {
+                let lines = nb_split_lines(self.raw_content)
+                defer lines.destroy()
+                let mut acc = "> [!" + self.callout_tag + "]"
+                let mut i: i64 = 0
+                while i < lines.len() {
+                    let sp = lines.index_get(i)
+                    let ln = nb_slice_str(self.raw_content, sp.start_byte, sp.end_byte)
+                    if i == 0 {
+                        if byte_len(ln) > 0 {
+                            acc = acc + " " + ln
+                        }
+                    } else {
+                        if byte_len(ln) > 0 {
+                            acc = acc + "\n> " + ln
+                        } else {
+                            acc = acc + "\n>"
+                        }
+                    }
+                    i = i + 1
+                }
+                acc
+            },
+            .FencedCode(lang) => {
+                let open_line = "```" + lang
+                if !self.has_inner_fence_lines {
+                    if self.closed_fence { open_line + "\n```" } else { open_line }
+                } else if self.closed_fence {
+                    open_line + "\n" + self.raw_content + "\n```"
+                } else {
+                    open_line + "\n" + self.raw_content
+                }
+            },
+        }
+    }
+}
+
+fn nb_parse_heading_line(line: String) -> Option[(u8, String)] {
+    let n = byte_len(line)
+    let mut hashes: i64 = 0
+    while hashes < n && hashes < 7 && byte_at(line, hashes) == 35 {
+        hashes = hashes + 1
+    }
+    if hashes >= 1 && hashes <= 6 && hashes < n && byte_at(line, hashes) == 32 {
+        return Some((builtin.lossy_to[u8](hashes), nb_slice_str(line, hashes + 1, n)))
+    }
+    return None
+}
+
+fn nb_parse_task_line(line: String) -> Option[(bool, u8, u8, String)] {
+    let n = byte_len(line)
+    if n < 6 { return None }
+    let b0 = byte_at(line, 0)
+    if (b0 != 45 && b0 != 42) || byte_at(line, 1) != 32 || byte_at(line, 2) != 91 ||
+       byte_at(line, 4) != 93 || byte_at(line, 5) != 32 {
+        return None
+    }
+    let chk = byte_at(line, 3)
+    if chk == 32 {
+        return Some((false, builtin.lossy_to[u8](b0), 32, nb_slice_str(line, 6, n)))
+    }
+    if chk == 120 || chk == 88 {
+        return Some((true, builtin.lossy_to[u8](b0), builtin.lossy_to[u8](chk), nb_slice_str(line, 6, n)))
+    }
+    return None
+}
+
+fn nb_parse_callout_header(line: String) -> Option[(String, String)] {
+    if !nb_starts_with(line, "> [!") { return None }
+    let n = byte_len(line)
+    let mut close_idx: i64 = -1
+    let mut i: i64 = 4
+    while i < n {
+        if byte_at(line, i) == 93 {
+            close_idx = i
+            break
+        }
+        i = i + 1
+    }
+    if close_idx <= 4 { return None }
+    let tag = nb_slice_str(line, 4, close_idx)
+    let after = if close_idx + 1 < n && byte_at(line, close_idx + 1) == 32 {
+        nb_slice_str(line, close_idx + 2, n)
+    } else {
+        nb_slice_str(line, close_idx + 1, n)
+    }
+    return Some((tag, after))
+}
+
+fn nb_is_quote_line(line: String) -> bool {
+    let n = byte_len(line)
+    if n == 1 && byte_at(line, 0) == 62 { return true }
+    if n >= 2 && byte_at(line, 0) == 62 && byte_at(line, 1) == 32 { return true }
+    return false
+}
+
+fn nb_strip_quote_marker(line: String) -> String {
+    let n = byte_len(line)
+    if n >= 2 && byte_at(line, 0) == 62 && byte_at(line, 1) == 32 {
+        return nb_slice_str(line, 2, n)
+    }
+    if n >= 1 && byte_at(line, 0) == 62 {
+        return nb_slice_str(line, 1, n)
+    }
+    return line
+}
+
+fn nb_starts_block_marker(line: String) -> bool {
+    if nb_starts_with(line, "```") { return true }
+    if nb_parse_heading_line(line).is_some() { return true }
+    if nb_parse_task_line(line).is_some() { return true }
+    if nb_parse_callout_header(line).is_some() { return true }
+    if nb_is_quote_line(line) { return true }
+    return false
+}
+
+/// Parses Markdown source into `Vec[NotebookBlockSpec]` while recording exact inter-block
+/// newline counts so `serialize_notebook_blocks_to_markdown` round-trips 100% losslessly.
+pub fn parse_markdown_to_notebook_blocks(raw_md: String) -> Vec[NotebookBlockSpec] {
+    let md = normalize_inserted_text(raw_md, false)
+    let out = Vec[NotebookBlockSpec].new()
+    if byte_len(md) == 0 {
+        let mut empty_p = NotebookBlockSpec.paragraph(1000, "")
+        empty_p.newlines_after = 0
+        out.push(empty_p)
+        return out
+    }
+
+    let lines = nb_split_lines(md)
+    defer lines.destroy()
+    let total_lines = lines.len()
+    let mut li: i64 = 0
+    let mut leading_nl: u32 = 0
+    while li < total_lines {
+        let sp = lines.index_get(li)
+        if sp.end_byte == sp.start_byte && li + 1 < total_lines {
+            leading_nl = leading_nl + 1
+            li = li + 1
+        } else {
+            break
+        }
+    }
+
+    let mut next_id: u64 = 1000
+    while li < total_lines {
+        let sp0 = lines.index_get(li)
+        let line0 = nb_slice_str(md, sp0.start_byte, sp0.end_byte)
+
+        // Trailing EOF empty line after final `\n`
+        if byte_len(line0) == 0 && li + 1 == total_lines && out.len() > 0 {
+            break
+        }
+
+        let mut blk = NotebookBlockSpec.paragraph(next_id, "")
+        next_id = next_id + 1
+
+        if nb_starts_with(line0, "```") {
+            let lang = nb_slice_str(line0, 3, byte_len(line0))
+            li = li + 1
+            let mut code_acc = ""
+            let mut inner_cnt: i64 = 0
+            let mut closed = false
+            while li < total_lines {
+                let spc = lines.index_get(li)
+                let lnc = nb_slice_str(md, spc.start_byte, spc.end_byte)
+                if lnc == "```" {
+                    closed = true
+                    li = li + 1
+                    break
+                }
+                if inner_cnt > 0 { code_acc = code_acc + "\n" }
+                code_acc = code_acc + lnc
+                inner_cnt = inner_cnt + 1
+                li = li + 1
+            }
+            blk.kind = NotebookBlockKind.FencedCode { lang: lang }
+            blk.raw_content = code_acc
+            blk.closed_fence = closed
+            blk.has_inner_fence_lines = inner_cnt > 0
+        } else if let Some(h_pair) = nb_parse_heading_line(line0) {
+            let (lvl, h_txt) = h_pair
+            blk.kind = NotebookBlockKind.Heading { level: lvl }
+            blk.raw_content = h_txt
+            li = li + 1
+        } else if let Some(t_quad) = nb_parse_task_line(line0) {
+            let (checked, bul, chk_c, t_txt) = t_quad
+            blk.kind = NotebookBlockKind.TaskItem { checked: checked }
+            blk.raw_content = t_txt
+            blk.task_bullet = bul
+            blk.task_check_char = chk_c
+            li = li + 1
+        } else if let Some(c_pair) = nb_parse_callout_header(line0) {
+            let (tag, first_txt) = c_pair
+            let mut c_acc = first_txt
+            li = li + 1
+            while li < total_lines {
+                let spq = lines.index_get(li)
+                let lnq = nb_slice_str(md, spq.start_byte, spq.end_byte)
+                if nb_parse_callout_header(lnq).is_some() || !nb_is_quote_line(lnq) {
+                    break
+                }
+                c_acc = c_acc + "\n" + nb_strip_quote_marker(lnq)
+                li = li + 1
+            }
+            blk.kind = NotebookBlockKind.Callout
+            blk.callout_tag = tag
+            blk.raw_content = c_acc
+        } else if nb_is_quote_line(line0) {
+            let mut q_acc = nb_strip_quote_marker(line0)
+            li = li + 1
+            while li < total_lines {
+                let spq = lines.index_get(li)
+                let lnq = nb_slice_str(md, spq.start_byte, spq.end_byte)
+                if nb_parse_callout_header(lnq).is_some() || !nb_is_quote_line(lnq) {
+                    break
+                }
+                q_acc = q_acc + "\n" + nb_strip_quote_marker(lnq)
+                li = li + 1
+            }
+            blk.kind = NotebookBlockKind.Quote
+            blk.raw_content = q_acc
+        } else {
+            let mut p_acc = line0
+            li = li + 1
+            while li < total_lines {
+                let spp = lines.index_get(li)
+                let lnp = nb_slice_str(md, spp.start_byte, spp.end_byte)
+                if byte_len(lnp) == 0 || nb_starts_block_marker(lnp) {
+                    break
+                }
+                p_acc = p_acc + "\n" + lnp
+                li = li + 1
+            }
+            blk.kind = NotebookBlockKind.Paragraph
+            blk.raw_content = p_acc
+        }
+
+        if out.len() == 0 {
+            blk.leading_newlines = leading_nl
+        }
+
+        // Count exact newlines following this block
+        if li >= total_lines {
+            blk.newlines_after = 0
+        } else {
+            let mut nl_after: u32 = 1
+            while li < total_lines {
+                let sp_blank = lines.index_get(li)
+                if sp_blank.end_byte == sp_blank.start_byte {
+                    if li + 1 == total_lines {
+                        // File ended with `\n` (the final empty split element)
+                        li = li + 1
+                        break
+                    }
+                    nl_after = nl_after + 1
+                    li = li + 1
+                } else {
+                    break
+                }
+            }
+            blk.newlines_after = nl_after
+        }
+        out.push(blk)
+    }
+
+    if out.len() == 0 {
+        let mut fallback = NotebookBlockSpec.paragraph(1000, "")
+        fallback.leading_newlines = leading_nl
+        fallback.newlines_after = 0
+        out.push(fallback)
+    }
+    return out
+}
+
+/// Serializes `[]NotebookBlockSpec` back into a raw Markdown string losslessly.
+pub fn serialize_notebook_blocks_to_markdown(blocks: []NotebookBlockSpec) -> String {
+    if blocks.len() == 0 { return "" }
+    let buf = Bytes.owned_with_capacity(blocks.len() * 64) catch { return "" }
+    defer buf.destroy()
+    let mut i: i64 = 0
+    while i < blocks.len() {
+        let blk = blocks[i]
+        if i == 0 {
+            let mut l: u32 = 0
+            while l < blk.leading_newlines {
+                buf.push_byte(10) catch { return "" }
+                l = l + 1
+            }
+        }
+        let s = blk.to_markdown_block()
+        let sn = byte_len(s)
+        let mut bi: i64 = 0
+        while bi < sn {
+            buf.push_byte(builtin.lossy_to[u8](byte_at(s, bi))) catch { return "" }
+            bi = bi + 1
+        }
+        let mut na: u32 = 0
+        while na < blk.newlines_after {
+            buf.push_byte(10) catch { return "" }
+            na = na + 1
+        }
+        i = i + 1
+    }
+    return buf.to_str() catch { return "" }
+}
+
+pub fn serialize_notebook_block_vec_to_markdown(blocks: Vec[NotebookBlockSpec]) -> String {
+    let n = blocks.len()
+    if n == 0 { return "" }
+    let buf = Bytes.owned_with_capacity(n * 64) catch { return "" }
+    defer buf.destroy()
+    let mut i: i64 = 0
+    while i < n {
+        let blk = blocks.index_get(i)
+        if i == 0 {
+            let mut l: u32 = 0
+            while l < blk.leading_newlines {
+                buf.push_byte(10) catch { return "" }
+                l = l + 1
+            }
+        }
+        let s = blk.to_markdown_block()
+        let sn = byte_len(s)
+        let mut bi: i64 = 0
+        while bi < sn {
+            buf.push_byte(builtin.lossy_to[u8](byte_at(s, bi))) catch { return "" }
+            bi = bi + 1
+        }
+        let mut na: u32 = 0
+        while na < blk.newlines_after {
+            buf.push_byte(10) catch { return "" }
+            na = na + 1
+        }
+        i = i + 1
+    }
+    return buf.to_str() catch { return "" }
+}
+
+pub struct ProseFoldProjection {
+    pub display_text: String = "",
+    pub mapping: VersionedOffsetMapping,
+    pub spans: Vec[ParaTextSpan],
+}
+
+impl ProseFoldProjection {
+    pub fn destroy(self) -> void {
+        let m = self.mapping
+        let sp = self.spans
+        m.destroy()
+        sp.destroy()
+    }
+}
+
+/// Projects an unfocused prose `NotebookBlockSpec` by hiding both its leading block syntax marker
+/// (`## `, `- [x] `, `> `, `> [!NOTE] `) and balanced inline `**bold**` markers inside a single
+/// `VersionedOffsetMapping` (built via `project_markdown_bold_folds`), emitting multi-span
+/// `Vec[ParaTextSpan]` for single-pass `PureParagraphCache` shaping (`0` per-span `UiNode` fragments).
+pub fn project_unfocused_prose_block(
+    version: u64,
+    spec: NotebookBlockSpec,
+    theme: KitThemeResolved,
+) -> ProseFoldProjection {
+    let prefix_b = spec.syntax_prefix_bytes()
+    let (body_disp, body_map) = project_markdown_bold_folds(version, spec.raw_content)
+    let full_map = VersionedOffsetMapping.create(version)
+    if prefix_b > 0 {
+        full_map.push_folded_hidden(prefix_b)
+    }
+
+    // Reconstruct full mapping segments and compute bold span byte ranges in `body_disp`
+    let raw_body = spec.raw_content
+    let raw_n = byte_len(raw_body)
+    let markers = Vec[i64].new()
+    let mut scan: i64 = 0
+    while scan + 1 < raw_n {
+        if byte_at(raw_body, scan) == 0x2a && byte_at(raw_body, scan + 1) == 0x2a {
+            markers.push(scan)
+            scan = scan + 2
+        } else {
+            scan = scan + 1
+        }
+    }
+    body_map.destroy()
+
+    let base_font_px: f32 = match spec.kind {
+        .Heading(lvl) => {
+            if lvl == 1 {
+                builtin.lossy_to[f32](TypeRole.Display.size_px(theme.archetype))
+            } else if lvl == 2 {
+                builtin.lossy_to[f32](TypeRole.Title.size_px(theme.archetype))
+            } else {
+                builtin.lossy_to[f32](TypeRole.SectionHeading.size_px(theme.archetype))
+            }
+        },
+        _ => builtin.lossy_to[f32](TypeRole.Body.size_px(theme.archetype)),
+    }
+    let base_weight: u32 = match spec.kind {
+        .Heading(_) => 700,
+        _ => 400,
+    }
+    let base_fg: u32 = match spec.kind {
+        .Quote => theme.fg_secondary_rgba,
+        _ => theme.fg_primary_rgba,
+    }
+
+    let spans = Vec[ParaTextSpan].new()
+    let pair_limit = (markers.len() / 2) * 2
+    let mut cursor: i64 = 0
+    let mut disp_cursor: u32 = 0
+    let mut mi: i64 = 0
+    while mi < pair_limit {
+        let open_pos = markers.index_get(mi)
+        let close_pos = markers.index_get(mi + 1)
+        if open_pos > cursor {
+            let plain_len = builtin.lossy_to[u32](open_pos - cursor)
+            full_map.push_identity(plain_len)
+            spans.push(ParaTextSpan {
+                byte_range: ParaByteRange { start: disp_cursor, end: disp_cursor + plain_len },
+                font_token: 0,
+                font_size: base_font_px,
+                weight: base_weight,
+                fg_rgba: base_fg,
+            })
+            disp_cursor = disp_cursor + plain_len
+        }
+        full_map.push_folded_hidden(2)
+        let bold_start = open_pos + 2
+        if close_pos > bold_start {
+            let bold_len = builtin.lossy_to[u32](close_pos - bold_start)
+            full_map.push_identity(bold_len)
+            spans.push(ParaTextSpan {
+                byte_range: ParaByteRange { start: disp_cursor, end: disp_cursor + bold_len },
+                font_token: 1,
+                font_size: base_font_px,
+                weight: 700,
+                fg_rgba: theme.fg_primary_rgba,
+            })
+            disp_cursor = disp_cursor + bold_len
+        }
+        full_map.push_folded_hidden(2)
+        cursor = close_pos + 2
+        mi = mi + 2
+    }
+    if cursor < raw_n {
+        let tail_len = builtin.lossy_to[u32](raw_n - cursor)
+        full_map.push_identity(tail_len)
+        spans.push(ParaTextSpan {
+            byte_range: ParaByteRange { start: disp_cursor, end: disp_cursor + tail_len },
+            font_token: 0,
+            font_size: base_font_px,
+            weight: base_weight,
+            fg_rgba: base_fg,
+        })
+    }
+    markers.destroy()
+
+    if spans.len() == 0 && byte_len(body_disp) > 0 {
+        spans.push(ParaTextSpan {
+            byte_range: ParaByteRange { start: 0, end: builtin.lossy_to[u32](byte_len(body_disp)) },
+            font_token: 0,
+            font_size: base_font_px,
+            weight: base_weight,
+            fg_rgba: base_fg,
+        })
+    }
+
+    return ProseFoldProjection {
+        display_text: body_disp,
+        mapping: full_map,
+        spans: spans,
+    }
+}
+
+// ===========================================================================
+// NOTE-8: Shared-Surface Embedded FencedCodeBlock Subtree Recording
+// ===========================================================================
+
+pub struct EmbeddedCodeBlockRecordResult {
+    pub subtree_key: u64 = 0,
+    pub generation: u64 = 0,
+    pub block_width: f32 = 0.0,
+    pub block_height: f32 = 0.0,
+    pub line_count: u32 = 0,
+    pub has_caret_slot: bool = false,
+    pub caret_slot: VersionedPaintSlot,
+}
+
+fn nb_classify_code_line_fg(line: String, theme: KitThemeResolved) -> u32 {
+    let n = byte_len(line)
+    let mut i: i64 = 0
+    while i < n && (byte_at(line, i) == 32 || byte_at(line, i) == 9) {
+        i = i + 1
+    }
+    let trimmed = nb_slice_str(line, i, n)
+    if nb_starts_with(trimmed, "//") || nb_starts_with(trimmed, "#") {
+        return theme.fg_muted_rgba
+    }
+    if nb_starts_with(trimmed, "fn ") || nb_starts_with(trimmed, "pub ") ||
+       nb_starts_with(trimmed, "let ") || nb_starts_with(trimmed, "struct ") ||
+       nb_starts_with(trimmed, "enum ") || nb_starts_with(trimmed, "return ") ||
+       nb_starts_with(trimmed, "import ") {
+        return theme.fg_accent_rgba
+    }
+    return theme.fg_primary_rgba
+}
+
+/// Records an embedded `FencedCodeBlock` (card chrome, rounded language tag pill, line-number
+/// gutter, zebra/syntax code rows, and optional active caret `VersionedPaintSlot`) directly into
+/// a dedicated `subtree_key` inside the parent `RetainedRecordingArena` (`0` per-block textures!).
+@io
+pub fn record_embedded_code_block_subtree(
+    arena: RetainedRecordingArena,
+    cache: PureParagraphCache,
+    subtree_key: u64,
+    lang: String,
+    code_text: String,
+    width_px: f32,
+    is_active: bool,
+    active_line: u32,
+    caret_col: u32,
+    caret_rgba8: u32,
+    theme: KitThemeResolved,
+) -> Result[EmbeddedCodeBlockRecordResult, String] {
+    let w = nb_f32_max(120.0, width_px)
+    let lines = nb_split_lines(code_text)
+    defer lines.destroy()
+    let line_cnt_i64 = if lines.len() > 0 { lines.len() } else { 1 }
+    let header_h: f32 = 28.0
+    let row_h: f32 = 18.0
+    let pad_bottom: f32 = 8.0
+    let total_h = header_h + builtin.lossy_to[f32](line_cnt_i64) * row_h + pad_bottom
+
+    let painter = Painter.create(w, total_h) catch {
+        return Err("embedded code painter alloc failed")
+    }
+    let outer_rr = RRect.uniform(SurfaceRect { x: 0.0, y: 0.0, w: w, h: total_h }, 8.0)
+    painter.draw_rrect(outer_rr, Paint.fill(theme.sunken_rgba))
+    painter.draw_rrect(
+        outer_rr,
+        Paint.stroke_inside(
+            if is_active { theme.focus_ring_rgba } else { theme.border_subtle_rgba },
+            1.0,
+        ),
+    )
+
+    // Header divider & language tag pill
+    painter.draw_rect(
+        SurfaceRect { x: 1.0, y: header_h - 1.0, w: w - 2.0, h: 1.0 },
+        Paint.fill(theme.border_subtle_rgba),
+    )
+    let lang_label = if byte_len(lang) > 0 { lang } else { "code" }
+    let pill_w = nb_f32_min(w - 24.0, 18.0 + builtin.lossy_to[f32](byte_len(lang_label)) * 7.5)
+    let pill_rr = RRect.uniform(SurfaceRect { x: 10.0, y: 5.0, w: pill_w, h: 18.0 }, 4.0)
+    painter.draw_rrect(pill_rr, Paint.fill(theme.accent_subtle_rgba))
+    let lang_runs = cache.shaper().shape_line(lang_label)
+    if lang_runs.len() > 0 {
+        painter.draw_shaped_run(lang_runs.index_get(0), 16.0, 6.0, theme.fg_accent_rgba)
+    }
+    destroy_shaped_runs(lang_runs)
+
+    // Zebra & syntax-highlighted code rows
+    let gutter_w: f32 = 36.0
+    let mut li: i64 = 0
+    while li < line_cnt_i64 {
+        let ry = header_h + builtin.lossy_to[f32](li) * row_h
+        let ln_u32 = builtin.lossy_to[u32](li)
+        let row_fill = if is_active && ln_u32 == active_line {
+            theme.surface_selected_rgba
+        } else if (li % 2) == 1 {
+            theme.raised_rgba
+        } else {
+            theme.sunken_rgba
+        }
+        painter.draw_rect(
+            SurfaceRect { x: 2.0, y: ry, w: w - 4.0, h: row_h },
+            Paint.fill(row_fill),
+        )
+        // Line number & gutter divider
+        painter.draw_rect(
+            SurfaceRect { x: gutter_w, y: ry, w: 1.0, h: row_h },
+            Paint.fill(theme.border_subtle_rgba),
+        )
+        let num_str = nb_u64_to_str(builtin.to[u64](ln_u32 + 1))
+        let num_runs = cache.shaper().shape_line(num_str)
+        if num_runs.len() > 0 {
+            painter.draw_shaped_run(num_runs.index_get(0), 10.0, ry + 1.0, theme.fg_muted_rgba)
+        }
+        destroy_shaped_runs(num_runs)
+
+        if li < lines.len() {
+            let sp = lines.index_get(li)
+            let code_ln = nb_slice_str(code_text, sp.start_byte, sp.end_byte)
+            if byte_len(code_ln) > 0 {
+                let syn_fg = nb_classify_code_line_fg(code_ln, theme)
+                let code_runs = cache.shaper().shape_line(code_ln)
+                if code_runs.len() > 0 {
+                    painter.draw_shaped_run(code_runs.index_get(0), gutter_w + 8.0, ry + 1.0, syn_fg)
+                }
+                destroy_shaped_runs(code_runs)
+            }
+        }
+        li = li + 1
+    }
+
+    let mut has_slot = false
+    let mut sr_opt: Option[PaintSlot] = None
+    let mut sg_opt: Option[PaintSlot] = None
+    let mut sb_opt: Option[PaintSlot] = None
+    let mut sa_opt: Option[PaintSlot] = None
+    let clamped_line = if active_line < builtin.lossy_to[u32](line_cnt_i64) {
+        active_line
+    } else {
+        builtin.lossy_to[u32](line_cnt_i64 - 1)
+    }
+    let caret_rect = SurfaceRect {
+        x: nb_f32_min(w - 6.0, gutter_w + 8.0 + builtin.lossy_to[f32](caret_col) * 8.0),
+        y: header_h + builtin.lossy_to[f32](clamped_line) * row_h + 2.0,
+        w: 2.0,
+        h: row_h - 4.0,
+    }
+    if is_active {
+        let (sr, sg, sb, sa) = painter.alloc_rgba_slots(caret_rgba8) catch {
+            painter.destroy()
+            return Err("embedded code caret slot alloc failed")
+        }
+        painter.draw_rect_slot_rgba(caret_rect, sr, sg, sb, sa)
+        sr_opt = Some(sr)
+        sg_opt = Some(sg)
+        sb_opt = Some(sb)
+        sa_opt = Some(sa)
+        has_slot = true
+    }
+
+    let rec = painter.finish() catch { return Err("embedded code painter finish failed") }
+    let gen_val = arena.commit_subtree(subtree_key, rec)
+
+    let mut bound_slot = nb_empty_vslot()
+    if has_slot {
+        if let Some(sr) = sr_opt {
+            if let Some(sg) = sg_opt {
+                if let Some(sb) = sb_opt {
+                    if let Some(sa) = sa_opt {
+                        bound_slot = arena.bind_rgba_slot(subtree_key, sr, sg, sb, sa, caret_rect) catch {
+                            return Err("embedded code bind_rgba_slot failed")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return Ok(EmbeddedCodeBlockRecordResult {
+        subtree_key: subtree_key,
+        generation: gen_val,
+        block_width: w,
+        block_height: total_h,
+        line_count: builtin.lossy_to[u32](line_cnt_i64),
+        has_caret_slot: has_slot,
+        caret_slot: bound_slot,
+    })
+}
+
+// ===========================================================================
+// NOTE-8: RichDocEngineController — Virtualized WYSIWYG + Chinese IME + Tape
+// ===========================================================================
+
+pub struct RichDocComposeStats {
+    pub visible_block_count: u32 = 0,
+    pub prose_subtrees: u32 = 0,
+    pub embedded_code_subtrees: u32 = 0,
+    pub tape_bytes: i64 = 0,
+    pub viewport_clip: SurfaceRect,
+}
+
+struct FocusedProseImeSession {
+    block_id: u64,
+    ime_buf: MappedImeEditorBuffer,
+    client: TextInputClient,
+    holds_focus_offscreen: bool,
+    holds_ime_offscreen: bool,
+}
+
+struct EmbeddedCodeSlotEntry {
+    block_id: u64,
+    active_line: u32,
+    caret_col: u32,
+    caret_rgba8: u32,
+    vslot: VersionedPaintSlot,
+    dirty: bool,
+}
+
+struct RichBlockRenderStamp {
+    block_id: u64,
+    content_hash: u64,
+    focused_state: bool,
+    recorded_height: f32,
+}
+
+struct RichControllerInner {
+    viewport_w: f32,
+    viewport_h: f32,
+    pad_x: f32,
+    block_gap_y: f32,
+    theme: KitThemeResolved,
+    bg_dirty: bool,
+    revision_counter: u64,
+    shutdown_done: bool,
+}
+
+pub struct RichDocEngineController {
+    cache: PureParagraphCache,
+    vlist: VariableVirtualList,
+    vpm: ViewportSessionManager,
+    arena: RetainedRecordingArena,
+    focus: DualFocusChannel,
+    sdoc: FullTextSemanticDoc,
+    blocks: Vec[NotebookBlockSpec],
+    ime_session: Vec[FocusedProseImeSession],
+    code_slots: Vec[EmbeddedCodeSlotEntry],
+    stamps: Vec[RichBlockRenderStamp],
+    inner: Vec[RichControllerInner],
+}
+
+fn nb_semantic_role_for_kind(kind: NotebookBlockKind) -> (Role, Option[u8]) {
+    let none_u8: Option[u8] = None
+    return match kind {
+        .Heading(lvl) => (Role.Heading, Some(lvl)),
+        .Paragraph => (Role.Paragraph, none_u8),
+        .TaskItem(_) => (Role.ListItem, none_u8),
+        .Quote => (Role.Group, none_u8),
+        .Callout => (Role.Group, none_u8),
+        .FencedCode(_) => (Role.TextBox, none_u8),
+    }
+}
+
+impl RichDocEngineController {
+    @io
+    pub fn create(
+        app: AppScopes,
+        doc_scope: ScopeId,
+        write: WriteCtx,
+        initial_blocks: []NotebookBlockSpec,
+        viewport_w: f32,
+        viewport_h: f32,
+        overscan_px: f32,
+        max_retained_offscreen: i64,
+        theme: KitThemeResolved,
+    ) -> Result[RichDocEngineController, ViewportSessionError] {
+        let vw = if viewport_w >= 120.0 { viewport_w } else { 640.0 }
+        let vh = if viewport_h >= 80.0 { viewport_h } else { 480.0 }
+        let pad_x: f32 = 20.0
+        let gap_y: f32 = 10.0
+
+        let cache = PureParagraphCache.create(PURE_RETAINED_PARAGRAPH_CACHE_CAP, PureTextBackend.Deterministic)
+        let n_init = initial_blocks.len()
+        let vlist = VariableVirtualList.create(
+            n_init,
+            48.0,
+            vw,
+            vh,
+            if overscan_px >= 0.0 { overscan_px } else { 64.0 },
+            24,
+            ScrollAnchorMode.FreeScroll { scroll_y: 0.0 },
+        )
+        let blocks = Vec[NotebookBlockSpec].with_capacity(if n_init > 0 { n_init } else { 8 })
+        let mut i: i64 = 0
+        while i < n_init {
+            let mut b = initial_blocks[i]
+            if b.block_id == 0 {
+                b.block_id = builtin.lossy_to[u64](1000 + i)
+            }
+            blocks.push(b)
+            i = i + 1
+        }
+        let mut ki: i64 = 0
+        while ki < blocks.len() {
+            vlist.set_item_key(ki, blocks.index_get(ki).block_id)
+            ki = ki + 1
+        }
+
+        let vpm = ViewportSessionManager.create(app, doc_scope, write, vlist, max_retained_offscreen) catch err {
+            blocks.destroy()
+            vlist.destroy()
+            cache.destroy()
+            return Err(err)
+        }
+
+        let arena = RetainedRecordingArena.create()
+        let focus = DualFocusChannel.create()
+        let sdoc = FullTextSemanticDoc.create(vw - pad_x * 2.0)
+        let inner = Vec[RichControllerInner].with_capacity(1)
+        inner.push(RichControllerInner {
+            viewport_w: vw,
+            viewport_h: vh,
+            pad_x: pad_x,
+            block_gap_y: gap_y,
+            theme: theme,
+            bg_dirty: true,
+            revision_counter: 1,
+            shutdown_done: false,
+        })
+
+        let ctrl = RichDocEngineController {
+            cache: cache,
+            vlist: vlist,
+            vpm: vpm,
+            arena: arena,
+            focus: focus,
+            sdoc: sdoc,
+            blocks: blocks,
+            ime_session: Vec[FocusedProseImeSession].new(),
+            code_slots: Vec[EmbeddedCodeSlotEntry].new(),
+            stamps: Vec[RichBlockRenderStamp].new(),
+            inner: inner,
+        }
+        ctrl.refresh_measured_heights_and_semantics()
+        let _ = ctrl.vpm.reconcile(write)?
+        return Ok(ctrl)
+    }
+
+    pub fn block_count(self) -> i64 { return self.blocks.len() }
+    pub fn scroll_y(self) -> f32 { return self.vlist.scroll_y() }
+    pub fn mounted_count(self) -> i64 { return self.vpm.mounted_count() }
+    pub fn is_block_mounted(self, block_id: u64) -> bool { return self.vpm.is_item_mounted(block_id) }
+    pub fn block_hold_mask(self, block_id: u64) -> u32 { return self.vpm.item_hold_mask(block_id) }
+    pub fn arena(self) -> RetainedRecordingArena { return self.arena }
+    pub fn paragraph_cache(self) -> PureParagraphCache { return self.cache }
+    pub fn semantic_doc(self) -> FullTextSemanticDoc { return self.sdoc }
+    pub fn virtual_list(self) -> VariableVirtualList { return self.vlist }
+    pub fn viewport_manager(self) -> ViewportSessionManager { return self.vpm }
+
+    pub fn block_at(self, index: i64) -> Option[NotebookBlockSpec] {
+        return self.blocks.get(index)
+    }
+
+    fn find_block_index(self, block_id: u64) -> i64 {
+        let mut i: i64 = 0
+        while i < self.blocks.len() {
+            if self.blocks.index_get(i).block_id == block_id {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    pub fn block_by_id(self, block_id: u64) -> Option[NotebookBlockSpec] {
+        let idx = self.find_block_index(block_id)
+        if idx < 0 { return None }
+        return Some(self.blocks.index_get(idx))
+    }
+
+    pub fn clone_blocks(self) -> Vec[NotebookBlockSpec] {
+        let out = Vec[NotebookBlockSpec].with_capacity(self.blocks.len())
+        let mut i: i64 = 0
+        while i < self.blocks.len() {
+            out.push(self.blocks.index_get(i))
+            i = i + 1
+        }
+        return out
+    }
+
+    pub fn to_markdown(self) -> String {
+        return serialize_notebook_block_vec_to_markdown(self.blocks)
+    }
+
+    @io
+    fn measure_single_block_height(self, spec: NotebookBlockSpec) -> f32 {
+        let st = self.inner.index_get(0)
+        let content_w = nb_f32_max(80.0, st.viewport_w - st.pad_x * 2.0)
+        match spec.kind {
+            .FencedCode(_) => {
+                let lines = nb_split_lines(spec.raw_content)
+                let cnt = if lines.len() > 0 { lines.len() } else { 1 }
+                lines.destroy()
+                return 28.0 + builtin.lossy_to[f32](cnt) * 18.0 + 8.0 + st.block_gap_y
+            },
+            _ => {
+                let mut indent: f32 = 0.0
+                let mut extra_v: f32 = 8.0
+                match spec.kind {
+                    .TaskItem(_) => { indent = 24.0 },
+                    .Quote => { indent = 14.0 },
+                    .Callout => { indent = 16.0; extra_v = 28.0 },
+                    .Heading(_) => { extra_v = 12.0 },
+                    _ => {},
+                }
+                let proj = project_unfocused_prose_block(st.revision_counter, spec, st.theme)
+                let boxes = Vec[ParaInlineBoxSpec].new()
+                let shaped = self.cache.shape_tiered(
+                    PureParagraphCacheTier.RetainedImmutable { precomputed_hash: 0 },
+                    proj.display_text,
+                    proj.spans,
+                    boxes,
+                    nb_f32_max(48.0, content_w - indent),
+                    ParaStrutMetrics {},
+                )
+                boxes.destroy()
+                proj.destroy()
+                let fallback_h: f32 = 22.0
+                let h: f32 = match shaped {
+                    Ok(p) => p.bounds().h,
+                    Err(_) => fallback_h,
+                }
+                return nb_f32_max(28.0, h + extra_v) + st.block_gap_y
+            },
+        }
+    }
+
+    @io
+    fn refresh_measured_heights_and_semantics(self) -> void {
+        let mut i: i64 = 0
+        while i < self.blocks.len() {
+            let blk = self.blocks.index_get(i)
+            let h = self.measure_single_block_height(blk)
+            let _ = self.vlist.update_item_height(i, h)
+            i = i + 1
+        }
+        self.rebuild_semantic_doc()
+    }
+
+    fn rebuild_semantic_doc(self) -> void {
+        // Sync FullTextSemanticDoc block metadata (zero shaping calls!)
+        while self.sdoc.block_count() < self.blocks.len() {
+            let idx = self.sdoc.block_count()
+            let blk = self.blocks.index_get(idx)
+            let (role, hlvl) = nb_semantic_role_for_kind(blk.kind)
+            self.sdoc.push_block(SemanticDocBlock {
+                block_id: blk.block_id,
+                role: role,
+                heading_level: hlvl,
+                logical_text: blk.raw_content,
+                estimated_y: self.vlist.item_top_y(idx),
+                estimated_h: self.vlist.item_height(idx),
+                mounted_in_viewport: self.vpm.is_item_mounted(blk.block_id),
+            })
+        }
+    }
+
+    @io
+    pub fn append_block(
+        self,
+        write: WriteCtx,
+        mut spec: NotebookBlockSpec,
+    ) -> Result[i64, ViewportSessionError] {
+        if spec.block_id == 0 {
+            spec.block_id = builtin.lossy_to[u64](1000 + self.blocks.len())
+        }
+        let h = self.measure_single_block_height(spec)
+        self.blocks.push(spec)
+        let idx = self.vlist.append_item(spec.block_id, h)
+        self.rebuild_semantic_doc()
+        let _ = self.vpm.reconcile(write)?
+        return Ok(idx)
+    }
+
+    /// Replaces the entire block list (used when switching back from `LargeCodeText` -> `RichWysiwyg`),
+    /// reusing existing `VariableVirtualList` slots or extending/updating keys cleanly.
+    fn copy_slice_into_blocks(self, next_blocks: []NotebookBlockSpec, base_id_gen: u64) -> void {
+        self.blocks.clear()
+        let mut i: i64 = 0
+        while i < next_blocks.len() {
+            let mut b = next_blocks[i]
+            if b.block_id == 0 {
+                b.block_id = base_id_gen + builtin.lossy_to[u64](i)
+            }
+            self.blocks.push(b)
+            i = i + 1
+        }
+    }
+
+    @io
+    fn sync_vlist_from_loaded_blocks(self, write: WriteCtx) -> Result[ViewportReconcileStats, ViewportSessionError] {
+        let mut i: i64 = 0
+        while i < self.blocks.len() {
+            let b = self.blocks.index_get(i)
+            let h = self.measure_single_block_height(b)
+            if i < self.vlist.len() {
+                self.vlist.set_item_key(i, b.block_id)
+                let _ = self.vlist.update_item_height(i, h)
+            } else {
+                let _ = self.vlist.append_item(b.block_id, h)
+            }
+            i = i + 1
+        }
+        while i < self.vlist.len() {
+            self.vlist.set_item_key(i, 0xdead000000000000 + builtin.lossy_to[u64](i))
+            let _ = self.vlist.update_item_height(i, 0.001)
+            i = i + 1
+        }
+        return self.vpm.reconcile(write)
+    }
+
+    @io
+    pub fn set_blocks(
+        self,
+        write: WriteCtx,
+        next_blocks: []NotebookBlockSpec,
+    ) -> Result[ViewportReconcileStats, ViewportSessionError] {
+        let mut st = self.inner.index_get(0)
+        st.revision_counter = st.revision_counter + 1
+        let next_id_gen: u64 = 1000 + st.revision_counter * 10000
+        let _ = self.inner.set(0, st)
+        // Consume slice completely before any @io suspension points
+        self.copy_slice_into_blocks(next_blocks, next_id_gen)
+
+        self.blur_focused_block(write)
+        let mut si: i64 = 0
+        while si < self.stamps.len() {
+            let old_id = self.stamps.index_get(si).block_id
+            let _ = self.arena.remove_subtree(RICHDOC_PROSE_SUBTREE_BASE + old_id)
+            let _ = self.arena.remove_subtree(RICHDOC_CODE_SUBTREE_BASE + old_id)
+            si = si + 1
+        }
+        self.stamps.clear()
+        self.code_slots.clear()
+        return self.sync_vlist_from_loaded_blocks(write)
+    }
+
+    @io
+    pub fn set_blocks_vec(
+        self,
+        write: WriteCtx,
+        vec_blocks: Vec[NotebookBlockSpec],
+    ) -> Result[ViewportReconcileStats, ViewportSessionError] {
+        self.blur_focused_block(write)
+        let mut si: i64 = 0
+        while si < self.stamps.len() {
+            let old_id = self.stamps.index_get(si).block_id
+            let _ = self.arena.remove_subtree(RICHDOC_PROSE_SUBTREE_BASE + old_id)
+            let _ = self.arena.remove_subtree(RICHDOC_CODE_SUBTREE_BASE + old_id)
+            si = si + 1
+        }
+        self.stamps.clear()
+        self.code_slots.clear()
+
+        let mut st = self.inner.index_get(0)
+        st.revision_counter = st.revision_counter + 1
+        let next_id_gen: u64 = 1000 + st.revision_counter * 10000
+        let _ = self.inner.set(0, st)
+
+        self.blocks.clear()
+        let mut i: i64 = 0
+        while i < vec_blocks.len() {
+            let mut b = vec_blocks.index_get(i)
+            if b.block_id == 0 {
+                b.block_id = next_id_gen + builtin.lossy_to[u64](i)
+            }
+            self.blocks.push(b)
+            i = i + 1
+        }
+        return self.sync_vlist_from_loaded_blocks(write)
+    }
+
+    @io
+    pub fn scroll_by_wheel(
+        self,
+        write: WriteCtx,
+        delta_y: f32,
+    ) -> Result[ViewportReconcileStats, ViewportSessionError] {
+        let _ = self.vlist.scroll_by_wheel(delta_y)
+        return self.vpm.reconcile(write)
+    }
+
+    @io
+    pub fn begin_focus_hold(self, write: WriteCtx, block_id: u64) -> Result[void, ViewportSessionError] {
+        return self.vpm.begin_interaction(write, block_id, InteractionSessionKind.KeyboardFocus)
+    }
+
+    @io
+    pub fn end_focus_hold(self, write: WriteCtx, block_id: u64) -> bool {
+        return self.vpm.end_interaction(write, block_id, InteractionSessionKind.KeyboardFocus)
+    }
+
+    @io
+    pub fn begin_drag_selection_hold(self, write: WriteCtx, block_id: u64) -> Result[void, ViewportSessionError] {
+        return self.vpm.begin_interaction(write, block_id, InteractionSessionKind.DragSelection)
+    }
+
+    @io
+    pub fn end_drag_selection_hold(self, write: WriteCtx, block_id: u64) -> bool {
+        return self.vpm.end_interaction(write, block_id, InteractionSessionKind.DragSelection)
+    }
+
+    pub fn focused_block_id(self) -> Option[u64] {
+        if self.ime_session.len() == 0 { return None }
+        return Some(self.ime_session.index_get(0).block_id)
+    }
+
+    /// Attaches `MappedImeEditorBuffer` + `TextInputClient` + `DualFocusChannel` onto prose `block_id`
+    /// for live Chinese IME composition over folded Markdown (`**bold**`).
+    @io
+    pub fn focus_prose_block(
+        self,
+        write: WriteCtx,
+        block_id: u64,
+        caret_display_u16: u32,
+        affinity: MappingAffinity,
+        hold_focus_offscreen: bool,
+    ) -> Result[void, String] {
+        let idx = self.find_block_index(block_id)
+        if idx < 0 { return Err("unknown block_id") }
+        let blk = self.blocks.index_get(idx)
+        if let .FencedCode(_) = blk.kind {
+            return Err("use activate_embedded_code_block for FencedCode")
+        }
+        self.blur_focused_block(write)
+
+        let st = self.inner.index_get(0)
+        let content_w = nb_f32_max(80.0, st.viewport_w - st.pad_x * 2.0)
+        let ime_buf = MappedImeEditorBuffer.create(self.cache, blk.raw_content, content_w)
+        ime_buf.set_caret_display(caret_display_u16, affinity)
+        let target_i64 = builtin.lossy_to[i64](block_id)
+        let client = TextInputClient.attach(target_i64, self.focus, ime_buf.as_text_input_surface())
+        self.focus.request(Some(target_i64), ChangeSource.Keyboard, |_| {})
+
+        let mut held_focus = false
+        if hold_focus_offscreen {
+            if self.vpm.begin_interaction(write, block_id, InteractionSessionKind.KeyboardFocus).is_ok() {
+                held_focus = true
+            }
+        }
+        self.ime_session.push(FocusedProseImeSession {
+            block_id: block_id,
+            ime_buf: ime_buf,
+            client: client,
+            holds_focus_offscreen: held_focus,
+            holds_ime_offscreen: false,
+        })
+        self.invalidate_block_stamp(block_id)
+        return Ok(void)
+    }
+
+    pub fn ime_set_caret_display(self, display_utf16: u32, affinity: MappingAffinity) -> bool {
+        if self.ime_session.len() == 0 { return false }
+        let sess = self.ime_session.index_get(0)
+        sess.ime_buf.set_caret_display(display_utf16, affinity)
+        self.invalidate_block_stamp(sess.block_id)
+        return true
+    }
+
+    /// Starts or updates Chinese IME preedit (`set_marked_text`) on the focused prose block and
+    /// acquires `HOLD_IME_COMPOSITION` on `ViewportSessionManager` so scrolling far off-screen
+    /// never unmounts the block mid-composition!
+    @io
+    pub fn ime_set_marked_text(
+        self,
+        write: WriteCtx,
+        preedit: String,
+        selected_in_preedit: TextRange,
+    ) -> Result[void, String] {
+        if self.ime_session.len() == 0 {
+            return Err("no focused prose block")
+        }
+        let mut sess = self.ime_session.index_get(0)
+        if byte_len(preedit) > 0 {
+            if !sess.holds_ime_offscreen {
+                self.vpm.begin_interaction(write, sess.block_id, InteractionSessionKind.ImeComposition) catch {
+                    return Err("ViewportSessionManager begin_interaction(ImeComposition) failed")
+                }
+                sess.holds_ime_offscreen = true
+            }
+            sess.client.set_marked_text(None, preedit, selected_in_preedit)
+        } else {
+            sess.client.set_marked_text(None, "", TextRange { start: 0, end: 0 })
+            if sess.holds_ime_offscreen {
+                let _ = self.vpm.end_interaction(write, sess.block_id, InteractionSessionKind.ImeComposition)
+                sess.holds_ime_offscreen = false
+            }
+        }
+        let _ = self.ime_session.set(0, sess)
+        self.invalidate_block_stamp(sess.block_id)
+        return Ok(void)
+    }
+
+    @io
+    pub fn ime_bounds_for_range(self, range: TextRange) -> Option[TextRect] {
+        if self.ime_session.len() == 0 { return None }
+        return self.ime_session.index_get(0).client.bounds_for_range(range)
+    }
+
+    pub fn ime_active_display_text(self) -> Option[String] {
+        if self.ime_session.len() == 0 { return None }
+        return Some(self.ime_session.index_get(0).ime_buf.active_display_text())
+    }
+
+    /// Commits Chinese IME text (`replace_text`) back into the underlying Markdown block source,
+    /// releases `HOLD_IME_COMPOSITION` (and optionally blurs/releases off-screen focus so an
+    /// off-screen block cleanly unmounts right away!), and returns the updated block raw Markdown.
+    @io
+    pub fn ime_commit_text(
+        self,
+        write: WriteCtx,
+        committed: String,
+        release_focus_if_offscreen: bool,
+    ) -> Result[String, String] {
+        if self.ime_session.len() == 0 {
+            return Err("no focused prose block")
+        }
+        let mut sess = self.ime_session.index_get(0)
+        sess.client.replace_text(None, committed)
+        let next_raw = sess.ime_buf.raw_text()
+        let blk_id = sess.block_id
+
+        let idx = self.find_block_index(blk_id)
+        if idx >= 0 {
+            let mut blk = self.blocks.index_get(idx)
+            blk.raw_content = next_raw
+            let _ = self.blocks.set(idx, blk)
+            let new_h = self.measure_single_block_height(blk)
+            let _ = self.vlist.update_item_height(idx, new_h)
+        }
+
+        if sess.holds_ime_offscreen {
+            let _ = self.vpm.end_interaction(write, blk_id, InteractionSessionKind.ImeComposition)
+            sess.holds_ime_offscreen = false
+        }
+        let _ = self.ime_session.set(0, sess)
+        self.invalidate_block_stamp(blk_id)
+
+        // If the block scrolled off-screen (or caller requested release), release focus hold & detach IME
+        if release_focus_if_offscreen || !self.vpm.is_item_mounted(blk_id) {
+            self.blur_focused_block(write)
+        }
+        return Ok(next_raw)
+    }
+
+    @io
+    pub fn blur_focused_block(self, write: WriteCtx) -> void {
+        if self.ime_session.len() == 0 { return }
+        let sess = self.ime_session.index_get(0)
+        let blk_id = sess.block_id
+        let _ = self.ime_session.pop()
+        if sess.holds_ime_offscreen {
+            let _ = self.vpm.end_interaction(write, blk_id, InteractionSessionKind.ImeComposition)
+        }
+        if sess.holds_focus_offscreen {
+            let _ = self.vpm.end_interaction(write, blk_id, InteractionSessionKind.KeyboardFocus)
+        }
+        sess.client.detach()
+        sess.ime_buf.destroy()
+        self.focus.request(None, ChangeSource.Programmatic, |_| {})
+        self.invalidate_block_stamp(blk_id)
+    }
+
+    fn invalidate_block_stamp(self, block_id: u64) -> void {
+        let mut i: i64 = 0
+        while i < self.stamps.len() {
+            if self.stamps.index_get(i).block_id == block_id {
+                let last = self.stamps.len() - 1
+                if i < last {
+                    let _ = self.stamps.set(i, self.stamps.index_get(last))
+                }
+                let _ = self.stamps.pop()
+                return
+            }
+            i = i + 1
+        }
+    }
+
+    fn find_code_slot_idx(self, block_id: u64) -> i64 {
+        let mut i: i64 = 0
+        while i < self.code_slots.len() {
+            if self.code_slots.index_get(i).block_id == block_id {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    /// Marks an embedded `FencedCode` block as active so its shared-surface subtree records a
+    /// generation-fenced caret `VersionedPaintSlot` for `O(1)` 120Hz blinking.
+    pub fn activate_embedded_code_block(
+        self,
+        block_id: u64,
+        active_line: u32,
+        caret_col: u32,
+        caret_rgba8: u32,
+    ) -> bool {
+        let idx = self.find_block_index(block_id)
+        if idx < 0 { return false }
+        let blk = self.blocks.index_get(idx)
+        let is_code = match blk.kind { .FencedCode(_) => true, _ => false }
+        if !is_code { return false }
+
+        let c_idx = self.find_code_slot_idx(block_id)
+        if c_idx >= 0 {
+            let mut cur = self.code_slots.index_get(c_idx)
+            cur.active_line = active_line
+            cur.caret_col = caret_col
+            cur.caret_rgba8 = caret_rgba8
+            cur.dirty = true
+            let _ = self.code_slots.set(c_idx, cur)
+        } else {
+            self.code_slots.push(EmbeddedCodeSlotEntry {
+                block_id: block_id,
+                active_line: active_line,
+                caret_col: caret_col,
+                caret_rgba8: caret_rgba8,
+                vslot: nb_empty_vslot(),
+                dirty: true,
+            })
+        }
+        self.invalidate_block_stamp(block_id)
+        return true
+    }
+
+    /// `O(1)` caret blink on an active embedded `FencedCode` block inside the shared `RetainedRecordingArena`!
+    @io
+    pub fn blink_embedded_code_caret(
+        self,
+        block_id: u64,
+        next_caret_rgba8: u32,
+    ) -> Result[SurfaceRect, RetainedRecordingError] {
+        let c_idx = self.find_code_slot_idx(block_id)
+        if c_idx < 0 {
+            return Err(RetainedRecordingError.SubtreeNotFound {
+                subtree_key: RICHDOC_CODE_SUBTREE_BASE + block_id,
+            })
+        }
+        let mut entry = self.code_slots.index_get(c_idx)
+        let dmg = self.arena.mutate_rgba_slot(entry.vslot, next_caret_rgba8)?
+        entry.caret_rgba8 = next_caret_rgba8
+        let _ = self.code_slots.set(c_idx, entry)
+        return Ok(dmg)
+    }
+
+    fn has_fresh_stamp(self, block_id: u64, hash_val: u64, is_focused: bool) -> bool {
+        let mut i: i64 = 0
+        while i < self.stamps.len() {
+            let s = self.stamps.index_get(i)
+            if s.block_id == block_id {
+                return s.content_hash == hash_val && s.focused_state == is_focused
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    fn save_stamp(self, block_id: u64, hash_val: u64, is_focused: bool, rec_h: f32) -> void {
+        let mut i: i64 = 0
+        while i < self.stamps.len() {
+            if self.stamps.index_get(i).block_id == block_id {
+                let _ = self.stamps.set(i, RichBlockRenderStamp {
+                    block_id: block_id,
+                    content_hash: hash_val,
+                    focused_state: is_focused,
+                    recorded_height: rec_h,
+                })
+                return
+            }
+            i = i + 1
+        }
+        self.stamps.push(RichBlockRenderStamp {
+            block_id: block_id,
+            content_hash: hash_val,
+            focused_state: is_focused,
+            recorded_height: rec_h,
+        })
+    }
+
+    @io
+    fn ensure_prose_block_subtree_recorded(self, spec: NotebookBlockSpec, block_h: f32) -> Result[u64, RetainedRecordingError] {
+        let st = self.inner.index_get(0)
+        let sub_key = RICHDOC_PROSE_SUBTREE_BASE + spec.block_id
+        let is_focused = self.ime_session.len() > 0 && self.ime_session.index_get(0).block_id == spec.block_id
+        let text_for_hash = if is_focused {
+            self.ime_session.index_get(0).ime_buf.active_display_text()
+        } else {
+            spec.to_markdown_block()
+        }
+        let h_val = fnv1a_para_hash(text_for_hash)
+        if self.has_fresh_stamp(spec.block_id, h_val, is_focused) && self.arena.subtree_generation(sub_key).is_some() {
+            return Ok(sub_key)
+        }
+
+        let content_w = nb_f32_max(80.0, st.viewport_w - st.pad_x * 2.0)
+        let draw_h = nb_f32_max(20.0, block_h - st.block_gap_y)
+        let painter = Painter.create(content_w, draw_h) catch {
+            return Err(RetainedRecordingError.TapeComposeFailed)
+        }
+
+        let mut text_x: f32 = 0.0
+        let mut text_y: f32 = 4.0
+        match spec.kind {
+            .TaskItem(checked) => {
+                text_x = 24.0
+                let box_rr = RRect.uniform(SurfaceRect { x: 2.0, y: 5.0, w: 15.0, h: 15.0 }, 4.0)
+                if checked {
+                    painter.draw_rrect(box_rr, Paint.fill(st.theme.accent_fill_rgba))
+                } else {
+                    painter.draw_rrect(box_rr, Paint.stroke_inside(st.theme.border_strong_rgba, 1.5))
+                }
+            },
+            .Quote => {
+                text_x = 14.0
+                painter.draw_rect(
+                    SurfaceRect { x: 0.0, y: 2.0, w: 3.0, h: nb_f32_max(12.0, draw_h - 4.0) },
+                    Paint.fill(st.theme.accent_fill_rgba),
+                )
+            },
+            .Callout => {
+                text_x = 12.0
+                text_y = 24.0
+                let card_rr = RRect.uniform(SurfaceRect { x: 0.0, y: 0.0, w: content_w, h: draw_h }, 8.0)
+                painter.draw_rrect(card_rr, Paint.fill(st.theme.accent_subtle_rgba))
+                painter.draw_rrect(card_rr, Paint.stroke_inside(st.theme.accent_fill_rgba, 1.0))
+                let tag_runs = self.cache.shaper().shape_line(spec.callout_tag)
+                if tag_runs.len() > 0 {
+                    painter.draw_shaped_run(tag_runs.index_get(0), 12.0, 5.0, st.theme.fg_accent_rgba)
+                }
+                destroy_shaped_runs(tag_runs)
+            },
+            _ => {},
+        }
+
+        let avail_w = nb_f32_max(48.0, content_w - text_x - 4.0)
+        if is_focused {
+            let sess = self.ime_session.index_get(0)
+            let active_disp = sess.ime_buf.active_display_text()
+            let sp = Vec[ParaTextSpan].new()
+            let bx = Vec[ParaInlineBoxSpec].new()
+            let shaped = self.cache.shape_tiered(
+                PureParagraphCacheTier.TransientStream {
+                    revision: builtin.lossy_to[u32](sess.ime_buf.version()),
+                    slot_hint: 1,
+                },
+                active_disp,
+                sp,
+                bx,
+                avail_w,
+                ParaStrutMetrics {},
+            )
+            sp.destroy()
+            bx.destroy()
+            if let Ok(para) = shaped {
+                para.draw(painter, text_x, text_y, st.theme.fg_primary_rgba)
+                let sel = sess.client.selection()
+                let cm = para.caret_metrics(sel.focus, false)
+                painter.draw_rect(
+                    SurfaceRect { x: text_x + cm.rect.x, y: text_y + cm.rect.y, w: 2.0, h: cm.rect.h },
+                    Paint.fill(st.theme.accent_fill_rgba),
+                )
+            }
+        } else {
+            let proj = project_unfocused_prose_block(st.revision_counter, spec, st.theme)
+            let bx = Vec[ParaInlineBoxSpec].new()
+            let shaped = self.cache.shape_tiered(
+                PureParagraphCacheTier.RetainedImmutable { precomputed_hash: h_val },
+                proj.display_text,
+                proj.spans,
+                bx,
+                avail_w,
+                ParaStrutMetrics {},
+            )
+            bx.destroy()
+            if let Ok(para) = shaped {
+                para.draw(painter, text_x, text_y, st.theme.fg_primary_rgba)
+            }
+            proj.destroy()
+        }
+
+        let rec = painter.finish() catch { return Err(RetainedRecordingError.TapeComposeFailed) }
+        let _ = self.arena.commit_subtree(sub_key, rec)
+        self.save_stamp(spec.block_id, h_val, is_focused, block_h)
+        return Ok(sub_key)
+    }
+
+    @io
+    fn ensure_code_block_subtree_recorded(
+        self,
+        spec: NotebookBlockSpec,
+        lang: String,
+    ) -> Result[u64, RetainedRecordingError] {
+        let st = self.inner.index_get(0)
+        let sub_key = RICHDOC_CODE_SUBTREE_BASE + spec.block_id
+        let c_idx = self.find_code_slot_idx(spec.block_id)
+        let is_active = c_idx >= 0
+        let h_val = fnv1a_para_hash(lang + ":" + spec.raw_content)
+        let slot_dirty = if c_idx >= 0 { self.code_slots.index_get(c_idx).dirty } else { false }
+
+        if !slot_dirty && self.has_fresh_stamp(spec.block_id, h_val, is_active) &&
+           self.arena.subtree_generation(sub_key).is_some() {
+            return Ok(sub_key)
+        }
+
+        let content_w = nb_f32_max(120.0, st.viewport_w - st.pad_x * 2.0)
+        let zero_u32: u32 = 0
+        let (act_ln, act_col, caret_col_rgba) = if c_idx >= 0 {
+            let e = self.code_slots.index_get(c_idx)
+            (e.active_line, e.caret_col, e.caret_rgba8)
+        } else {
+            (zero_u32, zero_u32, st.theme.accent_fill_rgba)
+        }
+
+        let res = record_embedded_code_block_subtree(
+            self.arena,
+            self.cache,
+            sub_key,
+            lang,
+            spec.raw_content,
+            content_w,
+            is_active,
+            act_ln,
+            act_col,
+            caret_col_rgba,
+            st.theme,
+        ) catch {
+            return Err(RetainedRecordingError.TapeComposeFailed)
+        }
+
+        if c_idx >= 0 {
+            let mut e = self.code_slots.index_get(c_idx)
+            e.vslot = res.caret_slot
+            e.dirty = false
+            let _ = self.code_slots.set(c_idx, e)
+        }
+        self.save_stamp(spec.block_id, h_val, is_active, res.block_height)
+        return Ok(sub_key)
+    }
+
+    /// Composites the document background + all visible prose blocks & embedded `FencedCodeBlock`
+    /// subtrees onto ONE SINGLE shared outer Surface `RenderTape` via `compose_shared_surface_tape`
+    /// (`0` per-block off-screen pixel textures, exact viewport `clip_rect`).
+    @io
+    pub fn compose_visible_surface_tape(self) -> Result[(Bytes, RichDocComposeStats), RetainedRecordingError] {
+        let mut st = self.inner.index_get(0)
+        let vp_clip = SurfaceRect { x: 0.0, y: 0.0, w: st.viewport_w, h: st.viewport_h }
+        if st.bg_dirty || self.arena.subtree_generation(RICHDOC_BG_SUBTREE_KEY).is_none() {
+            let p_bg = Painter.create(st.viewport_w, st.viewport_h) catch {
+                return Err(RetainedRecordingError.TapeComposeFailed)
+            }
+            p_bg.draw_rect(vp_clip, Paint.fill(st.theme.canvas_rgba))
+            let r_bg = p_bg.finish() catch { return Err(RetainedRecordingError.TapeComposeFailed) }
+            let _ = self.arena.commit_subtree(RICHDOC_BG_SUBTREE_KEY, r_bg)
+            st.bg_dirty = false
+            let _ = self.inner.set(0, st)
+        }
+
+        let e = nb_empty_placement()
+        let mut pl_buf: [32]SubtreePlacement = [
+            e, e, e, e, e, e, e, e, e, e, e, e, e, e, e, e,
+            e, e, e, e, e, e, e, e, e, e, e, e, e, e, e, e,
+        ]
+        pl_buf[0] = SubtreePlacement {
+            subtree_key: RICHDOC_BG_SUBTREE_KEY,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            clip_rect: None,
+        }
+        let mut pl_count: i64 = 1
+        let mut prose_cnt: u32 = 0
+        let mut code_cnt: u32 = 0
+        let rng = self.vlist.visible_range()
+        let sy = self.vlist.scroll_y()
+        let n_blocks = self.blocks.len()
+
+        let mut idx = rng.first_index
+        while idx < rng.end_index && idx < n_blocks && pl_count < 32 {
+            let blk = self.blocks.index_get(idx)
+            let item_top = self.vlist.item_top_y(idx)
+            let item_h = self.vlist.item_height(idx)
+            let visual_y = item_top - sy
+            let sub_key = match blk.kind {
+                .FencedCode(lang) => {
+                    code_cnt = code_cnt + 1
+                    self.ensure_code_block_subtree_recorded(blk, lang)?
+                },
+                _ => {
+                    prose_cnt = prose_cnt + 1
+                    self.ensure_prose_block_subtree_recorded(blk, item_h)?
+                },
+            }
+            pl_buf[pl_count] = SubtreePlacement {
+                subtree_key: sub_key,
+                offset_x: st.pad_x,
+                offset_y: visual_y,
+                clip_rect: Some(vp_clip),
+            }
+            pl_count = pl_count + 1
+            idx = idx + 1
+        }
+
+        let tape = self.arena.compose_shared_surface_tape(pl_buf[0..pl_count])?
+        let t_len = tape.len()
+        return Ok((
+            tape,
+            RichDocComposeStats {
+                visible_block_count: prose_cnt + code_cnt,
+                prose_subtrees: prose_cnt,
+                embedded_code_subtrees: code_cnt,
+                tape_bytes: t_len,
+                viewport_clip: vp_clip,
+            },
+        ))
+    }
+
+    @io
+    pub fn shutdown_and_destroy(self, write: WriteCtx) -> Result[void, ViewportSessionError] {
+        let mut st = self.inner.index_get(0)
+        if !st.shutdown_done {
+            st.shutdown_done = true
+            let _ = self.inner.set(0, st)
+            self.blur_focused_block(write)
+            self.vpm.shutdown_views(write)?
+        }
+        let vpm = self.vpm
+        let vlist = self.vlist
+        let arena = self.arena
+        let focus = self.focus
+        let sdoc = self.sdoc
+        let cache = self.cache
+        let blks = self.blocks
+        let ime_s = self.ime_session
+        let cslots = self.code_slots
+        let stmps = self.stamps
+        let inn = self.inner
+
+        vpm.destroy()
+        vlist.destroy()
+        arena.destroy()
+        focus.destroy()
+        sdoc.destroy()
+        cache.destroy()
+        blks.destroy()
+        ime_s.destroy()
+        cslots.destroy()
+        stmps.destroy()
+        inn.destroy()
+        return Ok(void)
+    }
+}
+
+// ===========================================================================
+// NOTE-8: NotebookDualEngineSession — Lossless Mode Switch & Anchor Mapping
+// ===========================================================================
+
+pub enum NotebookEngineMode {
+    RichWysiwyg,
+    LargeCodeText,
+}
+
+pub struct NotebookCursorAnchor {
+    pub block_index: u32 = 0,
+    pub block_id: u64 = 0,
+    pub intra_block_utf8: u32 = 0,
+    pub raw_markdown_utf8: u32 = 0,
+    pub line_index: u32 = 0,
+}
+
+fn nb_line_index_at_utf8(md: String, byte_off: u32) -> u32 {
+    let lim = clamp_byte_offset(builtin.to[i64](byte_off), 0, byte_len(md))
+    let mut ln: u32 = 0
+    let mut i: i64 = 0
+    while i < lim {
+        if byte_at(md, i) == 10 {
+            ln = ln + 1
+        }
+        i = i + 1
+    }
+    return ln
+}
+
+/// Maps `(block_index, intra_block_utf8)` from `RichDocEngineController` blocks into the exact
+/// UTF-8 byte offset inside `serialize_notebook_block_vec_to_markdown(blocks)`.
+pub fn map_block_anchor_to_markdown_utf8(
+    blocks: Vec[NotebookBlockSpec],
+    block_index: u32,
+    intra_block_utf8: u32,
+) -> NotebookCursorAnchor {
+    let n = blocks.len()
+    if n == 0 {
+        return NotebookCursorAnchor {}
+    }
+    let target_idx = if builtin.to[i64](block_index) >= n { n - 1 } else { builtin.to[i64](block_index) }
+    let full_md = serialize_notebook_block_vec_to_markdown(blocks)
+
+    let mut acc_bytes: u32 = 0
+    let mut i: i64 = 0
+    while i < target_idx {
+        let b = blocks.index_get(i)
+        if i == 0 {
+            acc_bytes = acc_bytes + b.leading_newlines
+        }
+        acc_bytes = acc_bytes + builtin.lossy_to[u32](byte_len(b.to_markdown_block())) + b.newlines_after
+        i = i + 1
+    }
+
+    let target_blk = blocks.index_get(target_idx)
+    if target_idx == 0 {
+        acc_bytes = acc_bytes + target_blk.leading_newlines
+    }
+    let clamped_intra = builtin.lossy_to[u32](clamp_utf8_char_boundary(
+        target_blk.raw_content,
+        builtin.to[i64](intra_block_utf8),
+    ))
+
+    // Account for per-line quote markers on multi-line Quote / Callout blocks
+    let mut prefix_plus_intra: u32 = target_blk.syntax_prefix_bytes() + clamped_intra
+    match target_blk.kind {
+        .Quote | .Callout => {
+            let mut k: i64 = 0
+            let lim = builtin.to[i64](clamped_intra)
+            let mut extra_line_markers: u32 = 0
+            while k < lim {
+                if byte_at(target_blk.raw_content, k) == 10 {
+                    // Each continuation line in Quote/Callout starts with "> " (or ">" if empty line)
+                    let next_is_empty = (k + 1 >= byte_len(target_blk.raw_content)) ||
+                                        (byte_at(target_blk.raw_content, k + 1) == 10)
+                    extra_line_markers = extra_line_markers + (if next_is_empty { 1 } else { 2 })
+                }
+                k = k + 1
+            }
+            prefix_plus_intra = target_blk.syntax_prefix_bytes() + clamped_intra + extra_line_markers
+        },
+        _ => {},
+    }
+
+    let blk_md_len = builtin.lossy_to[u32](byte_len(target_blk.to_markdown_block()))
+    let raw_off = acc_bytes + nb_u32_min(prefix_plus_intra, blk_md_len)
+    return NotebookCursorAnchor {
+        block_index: builtin.lossy_to[u32](target_idx),
+        block_id: target_blk.block_id,
+        intra_block_utf8: clamped_intra,
+        raw_markdown_utf8: raw_off,
+        line_index: nb_line_index_at_utf8(full_md, raw_off),
+    }
+}
+
+/// Maps a raw Markdown UTF-8 cursor byte offset back into `(block_index, block_id, intra_block_utf8)`
+/// over `blocks`.
+pub fn map_markdown_utf8_to_block_anchor(
+    blocks: Vec[NotebookBlockSpec],
+    full_md: String,
+    raw_utf8: u32,
+) -> NotebookCursorAnchor {
+    let n = blocks.len()
+    if n == 0 {
+        return NotebookCursorAnchor {}
+    }
+    let clamped_raw = builtin.lossy_to[u32](clamp_utf8_char_boundary(full_md, builtin.to[i64](raw_utf8)))
+    let mut cursor: u32 = 0
+    let mut chosen_idx: i64 = n - 1
+    let mut chosen_blk_start: u32 = 0
+
+    let mut i: i64 = 0
+    while i < n {
+        let b = blocks.index_get(i)
+        if i == 0 {
+            cursor = cursor + b.leading_newlines
+        }
+        let b_start = cursor
+        let b_len = builtin.lossy_to[u32](byte_len(b.to_markdown_block()))
+        let b_end_with_sep = b_start + b_len + b.newlines_after
+        if clamped_raw < b_end_with_sep || i + 1 == n {
+            chosen_idx = i
+            chosen_blk_start = b_start
+            break
+        }
+        cursor = b_end_with_sep
+        i = i + 1
+    }
+
+    let blk = blocks.index_get(chosen_idx)
+    let rel_in_blk_md = if clamped_raw > chosen_blk_start { clamped_raw - chosen_blk_start } else { 0 }
+    let pfx = blk.syntax_prefix_bytes()
+    let raw_content_len = builtin.lossy_to[u32](byte_len(blk.raw_content))
+    let approx_intra = if rel_in_blk_md > pfx {
+        nb_u32_min(rel_in_blk_md - pfx, raw_content_len)
+    } else {
+        0
+    }
+    let clean_intra = builtin.lossy_to[u32](clamp_utf8_char_boundary(
+        blk.raw_content,
+        builtin.to[i64](approx_intra),
+    ))
+    return NotebookCursorAnchor {
+        block_index: builtin.lossy_to[u32](chosen_idx),
+        block_id: blk.block_id,
+        intra_block_utf8: clean_intra,
+        raw_markdown_utf8: clamped_raw,
+        line_index: nb_line_index_at_utf8(full_md, clamped_raw),
+    }
+}
+
+struct DualSessionInner {
+    mode: NotebookEngineMode,
+    anchor: NotebookCursorAnchor,
+    switch_count: u64,
+    destroyed: bool,
+}
+
+/// Lossless dual-engine coordinator (`NOTE-8`) bridging `RichDocEngineController` (`RichWysiwyg`)
+/// and `CodeTextEngineController` + `CodeEditorStateHolder` (`LargeCodeText`) under a single
+/// child `ScopeId` with deterministic `active_owners == 0` teardown.
+pub struct NotebookDualEngineSession {
+    app: AppScopes,
+    session_scope: ScopeId,
+    code_holder: CodeEditorStateHolder,
+    code_ctrl: CodeTextEngineController,
+    rich_ctrl: RichDocEngineController,
+    inner: Vec[DualSessionInner],
+}
+
+impl NotebookDualEngineSession {
+    @io
+    pub fn create(
+        app: AppScopes,
+        parent_scope: ScopeId,
+        write: WriteCtx,
+        initial_markdown: String,
+        initial_mode: NotebookEngineMode,
+        viewport_px: DamageRectPx,
+        theme: KitThemeResolved,
+    ) -> Result[NotebookDualEngineSession, String] {
+        let sess_scope = app.open(parent_scope, ScopeKind.Component) catch {
+            return Err("failed to open NotebookDualEngineSession scope")
+        }
+        let norm_md = normalize_inserted_text(initial_markdown, false)
+        let parsed_vec = parse_markdown_to_notebook_blocks(norm_md)
+        let n_parsed = parsed_vec.len()
+
+        let holder = CodeEditorStateHolder.create(
+            write,
+            norm_md,
+            InputTransformation.default_auto(),
+            OutputTransformation.default_code(),
+        )
+        let code_ctrl = CodeTextEngineController.create_and_mount(
+            app,
+            sess_scope,
+            write,
+            UiKey.Text("notebook-dual-code-engine"),
+            holder,
+            viewport_px,
+            22,
+            theme,
+        ) catch {
+            parsed_vec.destroy()
+            let _ = holder.dispose_and_destroy(write)
+            let _ = app.close(sess_scope)
+            match app.retire(sess_scope) { Ok(_) => {}, Err(_) => {} }
+            return Err("failed to mount CodeTextEngineController")
+        }
+
+        // Bootstrap RichDocEngineController with parsed blocks
+        let empty_specs: [0]NotebookBlockSpec = []
+        let rich_ctrl = RichDocEngineController.create(
+            app,
+            sess_scope,
+            write,
+            empty_specs[0..0],
+            builtin.lossy_to[f32](if viewport_px.width >= 120 { viewport_px.width } else { 640 }),
+            builtin.lossy_to[f32](if viewport_px.height >= 80 { viewport_px.height } else { 480 }),
+            64.0,
+            4,
+            theme,
+        ) catch {
+            parsed_vec.destroy()
+            match code_ctrl.unmount_and_destroy(write) { Ok(_) => {}, Err(_) => {} }
+            let _ = holder.dispose_and_destroy(write)
+            let _ = app.close(sess_scope)
+            match app.retire(sess_scope) { Ok(_) => {}, Err(_) => {} }
+            return Err("failed to create RichDocEngineController")
+        }
+
+        let mut bi: i64 = 0
+        while bi < n_parsed {
+            match rich_ctrl.append_block(write, parsed_vec.index_get(bi)) { Ok(_) => {}, Err(_) => {} }
+            bi = bi + 1
+        }
+        let first_id = if n_parsed > 0 { parsed_vec.index_get(0).block_id } else { 0 }
+        parsed_vec.destroy()
+
+        let inner = Vec[DualSessionInner].with_capacity(1)
+        inner.push(DualSessionInner {
+            mode: initial_mode,
+            anchor: NotebookCursorAnchor {
+                block_index: 0,
+                block_id: first_id,
+                intra_block_utf8: 0,
+                raw_markdown_utf8: 0,
+                line_index: 0,
+            },
+            switch_count: 0,
+            destroyed: false,
+        })
+        return Ok(NotebookDualEngineSession {
+            app: app,
+            session_scope: sess_scope,
+            code_holder: holder,
+            code_ctrl: code_ctrl,
+            rich_ctrl: rich_ctrl,
+            inner: inner,
+        })
+    }
+
+    pub fn mode(self) -> NotebookEngineMode { return self.inner.index_get(0).mode }
+    pub fn cursor_anchor(self) -> NotebookCursorAnchor { return self.inner.index_get(0).anchor }
+    pub fn switch_count(self) -> u64 { return self.inner.index_get(0).switch_count }
+    pub fn code_holder(self) -> CodeEditorStateHolder { return self.code_holder }
+    pub fn code_engine(self) -> CodeTextEngineController { return self.code_ctrl }
+    pub fn rich_engine(self) -> RichDocEngineController { return self.rich_ctrl }
+
+    pub fn current_markdown(self) -> String {
+        return match self.inner.index_get(0).mode {
+            .RichWysiwyg => self.rich_ctrl.to_markdown(),
+            .LargeCodeText => self.code_holder.raw_text(),
+        }
+    }
+
+    /// Sets the logical cursor anchor while in `RichWysiwyg` mode so switching to `LargeCodeText`
+    /// places the raw editor caret at the exact corresponding Markdown UTF-8 byte & line.
+    pub fn set_rich_cursor_anchor(self, block_index: u32, intra_block_utf8: u32) -> void {
+        let mut st = self.inner.index_get(0)
+        let blks = self.rich_ctrl.clone_blocks()
+        st.anchor = map_block_anchor_to_markdown_utf8(blks, block_index, intra_block_utf8)
+        blks.destroy()
+        let _ = self.inner.set(0, st)
+    }
+
+    /// Losslessly switches between `RichWysiwyg` and `LargeCodeText`, round-tripping the full
+    /// Markdown document and preserving the logical cursor/block anchor across engines.
+    @io
+    pub fn switch_mode(
+        self,
+        write: WriteCtx,
+        target_mode: NotebookEngineMode,
+    ) -> Result[NotebookCursorAnchor, String] {
+        let mut st = self.inner.index_get(0)
+        if st.destroyed { return Err("session destroyed") }
+        let same = match st.mode {
+            .RichWysiwyg => match target_mode { .RichWysiwyg => true, _ => false },
+            .LargeCodeText => match target_mode { .LargeCodeText => true, _ => false },
+        }
+        if same {
+            return Ok(st.anchor)
+        }
+
+        match target_mode {
+            .LargeCodeText => {
+                // 1. Flush any focused IME session cleanly in RichDocEngineController
+                self.rich_ctrl.blur_focused_block(write)
+                let blks = self.rich_ctrl.clone_blocks()
+                let md = serialize_notebook_block_vec_to_markdown(blks)
+                let mapped = map_block_anchor_to_markdown_utf8(
+                    blks,
+                    st.anchor.block_index,
+                    st.anchor.intra_block_utf8,
+                )
+                blks.destroy()
+
+                let _ = self.code_holder.replace_all_text(
+                    write,
+                    md,
+                    builtin.to[i64](mapped.raw_markdown_utf8),
+                )?
+                let _ = self.code_ctrl.record_retained_subtrees()?
+                st.mode = NotebookEngineMode.LargeCodeText
+                st.anchor = mapped
+                st.switch_count = st.switch_count + 1
+                let _ = self.inner.set(0, st)
+                return Ok(mapped)
+            },
+            .RichWysiwyg => {
+                let raw_md = self.code_holder.raw_text()
+                let cur_byte = builtin.lossy_to[u32](
+                    clamp_utf8_char_boundary(raw_md, self.code_holder.selection().cursor),
+                )
+                let parsed = parse_markdown_to_notebook_blocks(raw_md)
+                let mapped = map_markdown_utf8_to_block_anchor(parsed, raw_md, cur_byte)
+
+                // Rebuild RichDocEngineController blocks via slice batches or rebuild
+                self.rich_ctrl.blur_focused_block(write)
+                let n_p = parsed.len()
+                // Copy into temporary dynamic transfer via set_blocks_vec helper
+                self.reload_rich_blocks_from_vec(write, parsed) catch {
+                    parsed.destroy()
+                    return Err("RichDocEngineController reload failed")
+                }
+                parsed.destroy()
+
+                // Re-resolve block_id after reload & pin scroll anchor to target block
+                if let Some(reloaded_blk) = self.rich_ctrl.block_at(builtin.to[i64](mapped.block_index)) {
+                    let final_anchor = NotebookCursorAnchor {
+                        block_index: mapped.block_index,
+                        block_id: reloaded_blk.block_id,
+                        intra_block_utf8: mapped.intra_block_utf8,
+                        raw_markdown_utf8: mapped.raw_markdown_utf8,
+                        line_index: mapped.line_index,
+                    }
+                    self.rich_ctrl.virtual_list().set_anchor_mode(
+                        ScrollAnchorMode.PinItemOffset {
+                            item_key: reloaded_blk.block_id,
+                            intra_offset_y: 0.0,
+                        },
+                    )
+                    match self.rich_ctrl.viewport_manager().reconcile(write) { Ok(_) => {}, Err(_) => {} }
+                    st.mode = NotebookEngineMode.RichWysiwyg
+                    st.anchor = final_anchor
+                    st.switch_count = st.switch_count + 1
+                    let _ = self.inner.set(0, st)
+                    return Ok(final_anchor)
+                }
+
+                st.mode = NotebookEngineMode.RichWysiwyg
+                st.anchor = mapped
+                st.switch_count = st.switch_count + 1
+                let _ = self.inner.set(0, st)
+                return Ok(mapped)
+            },
+        }
+    }
+
+    @io
+    fn reload_rich_blocks_from_vec(
+        self,
+        write: WriteCtx,
+        vec_blocks: Vec[NotebookBlockSpec],
+    ) -> Result[void, ViewportSessionError] {
+        let _ = self.rich_ctrl.set_blocks_vec(write, vec_blocks)?
+        return Ok(void)
+    }
+
+    /// Deterministically tears down both engines, disposes all `ReactiveGraph` owners
+    /// (`active_owners == 0`), and closes + retires `session_scope`.
+    @io
+    pub fn destroy(self, write: WriteCtx) -> Result[void, String] {
+        let mut st = self.inner.index_get(0)
+        if st.destroyed { return Ok(void) }
+        st.destroyed = true
+        let _ = self.inner.set(0, st)
+
+        self.rich_ctrl.shutdown_and_destroy(write) catch {
+            return Err("RichDocEngineController shutdown failed")
+        }
+        self.code_ctrl.unmount_and_destroy(write) catch {
+            return Err("CodeTextEngineController unmount failed")
+        }
+        if !self.code_holder.dispose_and_destroy(write) {
+            return Err("CodeEditorStateHolder dispose failed")
+        }
+        if !self.app.close(self.session_scope) {
+            return Err("session_scope close failed")
+        }
+        self.app.retire(self.session_scope) catch {
+            return Err("session_scope retire failed")
+        }
+        let inn = self.inner
+        inn.destroy()
+        return Ok(void)
+    }
+}
