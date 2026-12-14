@@ -104,6 +104,9 @@ add_test(NAME kova_pure_tui_workbench_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 add_test(NAME kova_ui_clock_controller_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_clock_controller.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+add_test(NAME kova_ui_kov1515_guards_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_kov1515_guards.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 add_test(NAME kova_ui_fmt_lint_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_fmt_lint.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
@@ -126,6 +129,7 @@ set_tests_properties(
     kova_hybrid_sdk_tests
     kova_pure_tui_workbench_tests
     kova_ui_clock_controller_tests
+    kova_ui_kov1515_guards_tests
     kova_ui_fmt_lint_tests
     test_ui_package_cli
     PROPERTIES
