@@ -1,11 +1,11 @@
-# ADR-0001: Freeze `kova:web_pal` Wasm Import Contract, Cross-Platform Consistency Matrix & `<= 550 KiB / < 5s` First-Paint Budget (`KOV-1612`)
+# Web Self-Drawn Architecture & Frozen `kova:web_pal` v1 Contract (`KOV-1612`)
 
 - **Status**: Accepted & Frozen (`W0-1` Gate)
 - **Date**: 2026-12-14
 - **Linear Issue**: `KOV-1612` (`P-KOV-175` — Kova UI Web Self-Drawn, Milestone `W0`)
 - **Normative Artifacts**:
-  - Schema: [`contracts/web-pal-v1.schema.json`](../contracts/web-pal-v1.schema.json)
-  - Manifest: [`contracts/web-pal-v1.json`](../contracts/web-pal-v1.json)
+  - Schema: [`contracts/web-drawn/web-pal-v1.schema.json`](../contracts/web-drawn/web-pal-v1.schema.json)
+  - Manifest: [`contracts/web-drawn/web-pal-v1.json`](../contracts/web-drawn/web-pal-v1.json)
   - Validators: [`scripts/check_web_pal_contract.py`](../scripts/check_web_pal_contract.py), [`tests/wasm/test_web_pal_contract.mjs`](../tests/wasm/test_web_pal_contract.mjs)
 - **Related Decisions**: `KOV-1611` (`x.ui.text_shaper` layered fast/slow shaping), `KOV-1620` (Skia-lite `x.ui.paint` & `TAPE_FLAG_FAST_*`), `KOV-1664` (`x.ui.paragraph_shaper`), `KOV-1681`–`KOV-1689` (`DrawnComponentInstance`, `RetainedRecordingArena`, `IndependentScrollDomain`, `IncrementalDifferentialOracle`)
 
@@ -18,7 +18,7 @@ Conventional self-drawn WebAssembly UI toolkits (early Flutter CanvasKit, Qt for
 
 Following `P-KOV-166` (De-C++ Wave 2), `kova-pl/ui` already executes its entire three-spine engine—**Spine 1** (`x.ui.paragraph_shaper`, `x.ui.text_shaper`, Pure-Kova UAX #9/#14/#29 tables), **Spine 2** (`x.ui.paint`, 31-opcode `RenderTape`, single-pass analytical Bézier-AABB damage, 16×16 CSR `hit_test`, 3-band ring-scrolled `MonoGrid`), and **Spine 3** (`SceneCore`, `DrawnComponentInstance`, `VirtualAxSubtree`, `InputImeRouter`)—in **100% Pure Kova** (`x/**`), alongside zero-dependency browser ESM modules in `@kova-pl/ui-web-runtime` (`web/runtime/`).
 
-This ADR freezes the **W0-1 boundary contract** for the `wasm32-unknown-unknown` self-drawn Web target:
+This document freezes the **W0-1 boundary contract** for the `wasm32-unknown-unknown` self-drawn Web target:
 
 - **Zero mutation to frozen C11 Host ABI v1**: `include/kova/ffi/kova_ui_host_abi.h` remains SHA-256-locked at `ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`, and native C/C++ LOC ratchets in `scripts/decpp_budget.json` remain untouched (`<= 5,800` total native LOC, `0` `src/ui`, `0` `ICU`, `0` `yyjson`).
 - **Architectural Golden Rule**: *100% of structure, layout geometry, reactive scheduling, text line-breaking/caching, hit-testing, and interaction state machines execute in Pure-Kova Wasm; heavy glyph rasterization, hardware GPU composition, image decoding, OS IME candidate windows, clipboard, and screen-reader bridges delegate 100% to native browser APIs across the thin `"kova:web_pal"` import namespace.*
@@ -106,9 +106,9 @@ Any allocation inside Pure-Kova Wasm can execute `memory.grow`, immediately deta
 
 ## 3. Graphics Pipeline: WebGPU SDF Primary + Zero-Copy Atlas + Canvas 2D Fallback
 
-1. **Primary Fast Path (`95%` of UI primitives — Single `< 200`-LOC WGSL SDF Uber-Shader)**:
+1. **Primary Fast Path (`95%` of UI primitives — Single `< 200`-LOC (`<= 199` LOC) WGSL SDF Uber-Shader)**:
    - Shares one `GPUDevice` with `web/runtime/kova-ui-shader.mjs`.
-   - Pre-compiles one `< 200`-line WGSL Uber-Shader asynchronously via `device.createRenderPipelineAsync` **in parallel with `.wasm` network streaming**, hiding 50–150 ms of GPU driver shader compilation completely inside Wasm download time.
+   - Pre-compiles one strictly `< 200`-line (`maximum: 199` LOC) WGSL Uber-Shader asynchronously via `device.createRenderPipelineAsync` **in parallel with `.wasm` network streaming**, hiding 50–150 ms of GPU driver shader compilation completely inside Wasm download time.
    - Renders `TAPE_FLAG_FAST_PRIMITIVE`, `TAPE_FLAG_FAST_RRECT4` (asymmetric `CornerRadii` + `StrokeAlign`), `TAPE_FLAG_FAST_SHADOW` (analytical Gaussian `BoxShadow`), linear/radial gradients, 3-band ring-scrolled `MonoGrid` textures, and `DrawParagraphSpan`/`DrawBitmap` textured quads in instanced draw calls with sRGB premultiplied alpha.
 2. **Zero-Copy Auxiliary Atlas (`5%` arbitrary Bézier paths & glyph clusters)**:
    - Arbitrary `CubicTo` / `ArcTo` / `EvenOdd` vector paths (e.g., `TimelineLaneSurface` dependency curves, `SceneAnnotationOverlay` spotlight cutouts) and uncached glyph clusters rasterize onto an `OffscreenCanvas` 2D context and upload via `device.queue.copyExternalImageToTexture()` directly inside GPU VRAM—zero CPU `getImageData` readback and zero Wasm tessellation bloat.
@@ -127,7 +127,7 @@ Any allocation inside Pure-Kova Wasm can execute `memory.grow`, immediately deta
 | **IME Composition** | `browser_host_pal` | `protocol_fenced_host_delegated` | `InputImeRouter` `focus_generation` fencing, post-commit dedup, `ActiveImePreemptBlocked` guard | Hidden `<textarea>` proxy positioned at `ime_candidate_anchor` for OS IME popup |
 | **Clipboard/Transfer** | `browser_host_pal` | `protocol_fenced_host_delegated` | `AsyncClipboardService` (`64 KiB` cap, `StaleOwner` fence, `EmptySelectionCopyPolicy.NoOp`) | `navigator.clipboard`, `ClipboardItem` & `DataTransfer` `KVT1` broker |
 | **Accessibility / VirtualAX** | `browser_host_pal` | `viewport_bounded_host_delegated` | `AccessibilityState.project_on_demand` (`<= 256` nodes, `0` cost when inactive), 64-bit VirtualAX IDs | `kova-ui-a11y.mjs` `pointer-events:none` ARIA shadow overlay & `kova-ui-agent.mjs` |
-| **GPU / Raster Backend** | `browser_host_pal` | `perceptual_ssim_locked` | `SurfaceSlot` backing extent rounding, `DeviceLost` generation recovery, premultiplied sRGB contract | `< 200`-LOC WebGPU SDF Uber-Shader, `copyExternalImageToTexture` atlas, `createImageBitmap`, Canvas 2D fallback |
+| **GPU / Raster Backend** | `browser_host_pal` | `perceptual_ssim_locked` | `SurfaceSlot` backing extent rounding, `DeviceLost` generation recovery, premultiplied sRGB contract | `< 200`-LOC (`<= 199` LOC) WebGPU SDF Uber-Shader, `copyExternalImageToTexture` atlas, `createImageBitmap`, Canvas 2D fallback |
 
 ### Seven Hard Architectural Red Lines
 
@@ -145,16 +145,16 @@ Any allocation inside Pure-Kova Wasm can execute `memory.grow`, immediately deta
 
 | Component ID | Hard Cap (Compressed) | Default `HostSystemFont` Mode | Role & Enforcement Notes |
 | :--- | ---: | ---: | :--- |
-| `pure_kova_core_and_ui_wasm` | `460,800 B` (`450 KiB`) | `460,800 B` (`450 KiB`) | Freestanding `wasm32` 3-spine core + `x.ui.surfaces` + UAX tables (`--gc-sections`, LTO, DWARF sidecar stripped, `wasm-opt -Oz`, `.wasm.br` q11) |
-| `html_boot_shell_and_wgsl_uber_shader` | `8,192 B` (`8 KiB`) | `8,192 B` (`8 KiB`) | Instant-paint inline HTML/CSS skeleton, `<link rel="preload" as="fetch" type="application/wasm" crossorigin>`, and `< 200`-LOC WGSL SDF Uber-Shader |
-| `web_pal_js_host_loader` | `27,648 B` (`27 KiB`) | `27,648 B` (`27 KiB`) | Thin `kova:web_pal` ESM loader + `@kova-pl/ui-web-runtime` modules + `KVT1` `web_transfer.mjs` (`8 + 27 = 35 KiB` total HTML+JS+WGSL glue; measured baseline: `14,826 B` shipped `web/runtime/*.mjs`, `18,831 B` with `web_transfer.mjs`) |
-| `initial_latin_subset_font_and_metrics` | `32,768 B` (`32 KiB`) | `0 B` (`0 KiB`) | `0 B` in default `HostSystemFont` mode; reserves `<= 32 KiB` when opt-in `DeterministicSubsetFont` (`mono-ascii-subset.woff2`) is enabled |
-| `headroom` | `33,792 B` (`33 KiB`) | `0 B` (`0 KiB`) | Unallocated safety reserve preventing incremental regressions from breaching `550 KiB` |
-| **Total Envelope** | **`563,200 B` (`550 KiB`)** | **`496,640 B` (`485 KiB`)** | Enforced by `scripts/check_web_pal_contract.py --strict` and `tests/wasm/test_web_pal_contract.mjs` |
+| `pure_kova_core_and_ui_wasm` | `460,800 B` (`<= 450 KiB`) | `460,800 B` (`450 KiB`) | Freestanding `wasm32` 3-spine core + `x.ui.surfaces` + UAX tables (`--gc-sections`, LTO, DWARF sidecar stripped, `wasm-opt -Oz`, `.wasm.br` q11) |
+| `html_boot_shell_and_wgsl_uber_shader` | `8,192 B` (`<= 8 KiB`) | `8,192 B` (`8 KiB`) | Instant-paint inline HTML/CSS skeleton, `<link rel="preload" as="fetch" type="application/wasm" crossorigin>`, and `< 200`-LOC (`<= 199` LOC) WGSL SDF Uber-Shader |
+| `web_pal_js_host_loader` | `27,648 B` (`<= 27 KiB`) | `27,648 B` (`27 KiB`) | Thin `kova:web_pal` ESM loader + `@kova-pl/ui-web-runtime` modules + `KVT1` `web_transfer.mjs` (`8 + 27 = 35 KiB` / `35,840 B` hard ceiling for combined HTML+JS+WGSL glue; measured baseline: `14,826 B` shipped `web/runtime/*.mjs`, `18,831 B` with `web_transfer.mjs`) |
+| `initial_latin_subset_font_and_metrics` | `32,767 B` (`< 32 KiB`) | `0 B` (`0 KiB`) | Strictly `== 0 B` in default `HostSystemFont` mode; reserves strictly `< 32 KiB` (`<= 32,767 B`) within the `550 KiB` envelope when opt-in `DeterministicSubsetFont` (`mono-ascii-subset.woff2`) is enabled |
+| `headroom` | `33,793 B` (`~33.0 KiB`) | `0 B` (`0 KiB`) | Unallocated safety reserve balancing the `32,767 B` (`< 32 KiB`) subset font reserve so all component caps sum exactly to `563,200 B` (`550 KiB`) without allowing Wasm (`<= 450 KiB`) or glue (`<= 35 KiB`) to raid headroom |
+| **Total Envelope** | **`563,200 B` (`550 KiB`)** | **`496,640 B` (`485 KiB`)** | Enforced independently per sub-budget by `scripts/check_web_pal_contract.py --strict` and `tests/wasm/test_web_pal_contract.mjs` |
 
 ### 5.2 Three-Way Parallel Boot & Cold First-Frame Latency Ledger (`< 5000 ms`)
 
-At `T + 0 ms`, the `< 8 KiB` inline skeleton HTML paints immediately and launches three concurrent pipelines: (1) `WebAssembly.instantiateStreaming(fetch(wasmUrl), webPalImports)`, (2) `navigator.gpu.requestAdapter() -> requestDevice() -> createRenderPipelineAsync(wgslUberShader)`, and (3) initial application data `fetch`. Because WGSL driver compilation (`50–150 ms`) and streaming Wasm baseline compilation overlap with network transfer, only the post-download tail contributes to critical-path TTI:
+At `T + 0 ms`, the `<= 8 KiB` inline skeleton HTML paints immediately and launches three concurrent pipelines: (1) `WebAssembly.instantiateStreaming(fetch(wasmUrl), webPalImports)`, (2) `navigator.gpu.requestAdapter() -> requestDevice() -> createRenderPipelineAsync(wgslUberShader)`, and (3) initial application data `fetch`. Because WGSL driver compilation (`50–150 ms`) and streaming Wasm baseline compilation overlap with network transfer, only the post-download tail contributes to critical-path TTI:
 
 | Critical-Path Phase | Slow 4G Cold CI Gate (`1.6 Mbps`, `150 ms` RTT, `4x` CPU) | Broadband / Fast 4G Target (`>= 10 Mbps`, `40 ms` RTT) |
 | :--- | ---: | ---: |
@@ -163,7 +163,7 @@ At `T + 0 ms`, the `< 8 KiB` inline skeleton HTML paints immediately and launche
 | `font_bootstrap` (`OffscreenCanvas` grid probe + `ParaStrutMetrics`) | `250 ms` | `80 ms` |
 | `first_layout_and_tape` (`SceneCore` + `PureParagraph` + `RenderTape`) | `220 ms` | `90 ms` |
 | `first_gpu_present` (glyph atlas zero-copy upload + `queue.submit`) | `180 ms` | `60 ms` |
-| **Total Cold First-Frame (`TTI`)** | **`4,700 ms` (`< 5,000 ms` cap)** | **`1,460 ms` (`<= 1,800 ms` cap)** |
+| **Total Cold First-Frame (`TTI`)** | **`4,700 ms` (`< 5,000 ms` / `<= 4,999 ms` hard cap)** | **`1,460 ms` (`<= 1,800 ms` hard cap)** |
 
 Repeat visits hit `Cache-Control: public, max-age=31536000, immutable`, browser Wasm machine-code cache, and WebGPU pipeline cache for **`<= 300 ms`** cold-tab first frame.
 
@@ -172,11 +172,11 @@ Repeat visits hit `Cache-Control: public, max-age=31536000, immutable`, browser 
 1. **Default Mode — `HostSystemFont` (`0 B` First-Paint Font Download)**:
    - Uses OS-installed system fonts (`PingFang SC`, `Hiragino Sans`, `Microsoft YaHei`, `Noto Sans CJK`, native color Emoji) measured and rasterized via `OffscreenCanvas` -> `copyExternalImageToTexture`.
    - Pure-Kova `ParaStrutMetrics` enforces a cross-OS minimum ascent/descent floor so line heights and scroll heights remain deterministic without downloading multi-megabyte font files.
-2. **Opt-In Pixel-Parity Mode — `DeterministicSubsetFont` (`<= 32 KiB` Lazy Subpath)**:
-   - Published at `@kova-pl/ui-web-runtime/fonts/mono-ascii-subset.woff2` (OFL/Apache-2.0 ASCII `U+0020–007E` + Box Drawing `U+2500–257F`, excluded from the default bundle).
+2. **Opt-In Pixel-Parity Mode — `DeterministicSubsetFont` (`< 32 KiB` / `<= 32,767 B` Lazy Subpath)**:
+   - Published at `@kova-pl/ui-web-runtime/fonts/mono-ascii-subset.woff2` (OFL/Apache-2.0 ASCII `U+0020–007E` + Box Drawing `U+2500–257F`, strictly `< 32,768 B`, excluded from the default bundle).
    - Never blocks first paint: frame 1 renders with `HostSystemFont`; when `web_pal_font_stream_poll` returns `0`, Pure-Kova calls instance-scoped `FontInstance.reconfigure` (`KOV-1579`) to re-measure and refresh only subscribed surfaces.
 3. **Progressive `unicode-range` CJK/Emoji Shards (`<= 96 KiB` per chunk, Monolithic Bundles Forbidden)**:
-   - Applications opting into custom web CJK/Emoji typography MUST partition glyphs into non-blocking frequency shards (`tag_id = 0` ASCII/Box `<= 32 KiB`, `tag_id = 1` Latin-Ext `<= 28 KiB`, `tag_id = 2` CJK Punctuation + Top-500 Hanzi `<= 64 KiB`, `tag_id = 3+` Level-1 Hanzi/Hangul/Kana shards `<= 96 KiB` each) streamed on demand via `web_pal_font_stream_subset` while uncached scalars render immediately through `HostSystemFont` fallback.
+   - Applications opting into custom web CJK/Emoji typography MUST partition glyphs into non-blocking frequency shards (`tag_id = 0` ASCII/Box `< 32 KiB` / `<= 32,767 B`, `tag_id = 1` Latin-Ext `<= 28 KiB`, `tag_id = 2` CJK Punctuation + Top-500 Hanzi `<= 64 KiB`, `tag_id = 3+` Level-1 Hanzi/Hangul/Kana shards `<= 96 KiB` each) streamed on demand via `web_pal_font_stream_subset` while uncached scalars render immediately through `HostSystemFont` fallback.
 
 ## 6. Rejected Alternatives & CI Gate Enforcement Plan
 
@@ -186,7 +186,7 @@ Repeat visits hit `Cache-Control: public, max-age=31536000, immutable`, browser 
 
 ### CI Enforcement Roadmap (`W0` -> `W4`)
 
-- **W0-1 (`KOV-1612`, active now)**: `python3 scripts/check_web_pal_contract.py --strict` and `node tests/wasm/test_web_pal_contract.mjs` validate `contracts/web-pal-v1.json` against `contracts/web-pal-v1.schema.json`, compile a synthetic Wasm binary importing all 35 `"kova:web_pal"` signatures through V8 `WebAssembly.Module`, verify frozen `kova_ui_host_abi.h` SHA-256 parity, enforce `"pure_kova_wasm"` red-line ownership, check `<= 563,200 B` / `< 5,000 ms` ledgers, and assert measured `web/runtime/*.mjs` + `web_transfer.mjs` gzip sizes stay within the `27 KiB` JS host loader sub-budget.
+- **W0-1 (`KOV-1612`, active now)**: `python3 scripts/check_web_pal_contract.py --strict` and `node tests/wasm/test_web_pal_contract.mjs` validate `contracts/web-drawn/web-pal-v1.json` against `contracts/web-drawn/web-pal-v1.schema.json` **and** against an independent frozen v1 pin table (all 35 `"kova:web_pal"` import signatures, 12 `wasm_exports`, 10 `WEB_PAL_*` error codes, 14 `CAP_*` capability bits, 9 consistency-matrix owners/boundaries, per-component `<= 450 KiB` Wasm / `<= 35 KiB` glue / `== 0 B` default font / `< 32 KiB` subset font / `< 200` LOC WGSL / `<= 1,800 ms` broadband / `< 5,000 ms` Slow 4G caps, and live `web/runtime/*.mjs` + `web_transfer.mjs` gzip sizes).
 - **W0-2 (`KOV-1613`)**: `wasm-objdump` zero-`env.*`/`wasi_*` import gate + 16× `memory.grow` stress test (`test_wasm_web_pal_mem.mjs`).
 - **W3-1 (`KOV-1618`)**: `kova ui build --target=web-drawn` production artifact size gate (`check_web_drawn_budget.py`) enforcing `.wasm.br <= 450 KiB`, total compressed bundle `<= 550 KiB`, and `0` default font requests.
 - **W4-1 (`KOV-1619`)**: Chromium / WebKit / Firefox × native `kova_ui_sim` golden SSIM (`>= 0.99`) differential TCK and throttled Slow 4G `< 5,000 ms` first-frame telemetry gate.
