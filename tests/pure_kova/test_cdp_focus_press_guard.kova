@@ -1,30 +1,34 @@
-//! Regression test for CDP mousePressed focus-rejection press rollback (KOV-1514 R1).
+//! Regression test for CDP mousePressed focus-rejection press rollback and UTF-8 Backspace
+//! (KOV-1514 R1 + R2), driving both helper invariants and the real DevSession + CdpRouter +
+//! CdpHandlerSuite dispatch path.
 
 package tests.pure_kova.test_cdp_focus_press_guard
 
-import x.dev.cdp_handlers.{apply_mouse_press_gesture, consume_mouse_release_gesture}
+import x.dev.cdp_handlers.{
+    apply_mouse_press_gesture, consume_mouse_release_gesture, install_all_cdp_handlers,
+    pop_last_utf8_codepoint,
+}
+import x.dev.cdp_router.{CdpDomainDispatchContext, cdp_router_new}
+import x.dev.dev_session.{
+    HostBackendKind, default_launch_config, dev_session_new,
+}
+import x.dev.ws_http.{fmt_f64_fixed, i64_to_str, jdoc_parse, json_quote}
 
-fn main() {
+fn test_gesture_and_utf8_helpers() {
     let left_mask: u32 = 1
     let btn_id: i64 = 42
     let other_btn_id: i64 = 99
 
-    // Negative case 1: mousePressed focus rejected from idle state -> subsequent mouseReleased
-    // on the same button MUST NOT satisfy had_press (no spurious button.click).
     let (m1, id1) = apply_mouse_press_gesture(0, 0, left_mask, btn_id, false)
     assert(m1 == 0 && id1 == 0)
     let (had1, m1_after, id1_after) = consume_mouse_release_gesture(m1, id1, left_mask, btn_id)
     assert(!had1 && m1_after == 0 && id1_after == 0)
 
-    // Negative case 2: mousePressed focus rejected even if a stale press bit was set ->
-    // press state is rolled back and mouseReleased on the same button MUST NOT click.
     let (m2, id2) = apply_mouse_press_gesture(left_mask, btn_id, left_mask, btn_id, false)
     assert(m2 == 0 && id2 == 0)
     let (had2, _, _) = consume_mouse_release_gesture(m2, id2, left_mask, btn_id)
     assert(!had2)
 
-    // Positive case: mousePressed focus accepted -> mouseReleased on the same button
-    // triggers had_press and clears state; second release does not double-click.
     let (m3, id3) = apply_mouse_press_gesture(0, 0, left_mask, btn_id, true)
     assert(m3 == left_mask && id3 == btn_id)
     let (had3, m3_after, id3_after) = consume_mouse_release_gesture(m3, id3, left_mask, btn_id)
@@ -32,10 +36,142 @@ fn main() {
     let (had3_again, _, _) = consume_mouse_release_gesture(m3_after, id3_after, left_mask, btn_id)
     assert(!had3_again)
 
-    // Cross-button negative case: press on btn_id, release on other_btn_id -> no click.
     let (m4, id4) = apply_mouse_press_gesture(0, 0, left_mask, btn_id, true)
     let (had4, m4_after, id4_after) = consume_mouse_release_gesture(m4, id4, left_mask, other_btn_id)
     assert(!had4 && m4_after == 0 && id4_after == 0)
 
-    println("PASS: test_cdp_focus_press_guard (focus rejection rollback + release click guard)")
+    // UTF-8 codepoint Backspace checks (3-byte CJK + 4-byte emoji + ASCII)
+    assert(pop_last_utf8_codepoint("你好") == "你")
+    assert(pop_last_utf8_codepoint("你") == "")
+    assert(pop_last_utf8_codepoint("a😀") == "a")
+    assert(pop_last_utf8_codepoint("a") == "")
+    assert(pop_last_utf8_codepoint("") == "")
+}
+
+fn test_real_cdp_dispatch_focus_rejection_and_utf8_backspace() {
+    let mut cfg = default_launch_config()
+    cfg.worktree_id = "wt_cdp_r2"
+    cfg.worktree_root = "/tmp/wt_cdp_r2"
+    cfg.app_name = "CdpR2GuardApp"
+    cfg.application_run_id = "run_cdp_r2_live"
+    cfg.build_identity = "bld_cdp_r2_001"
+
+    let session = dev_session_new(cfg.worktree_id, cfg.worktree_root, cfg.app_name, HostBackendKind.Gtk4)
+    match session.launch(cfg) {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+
+    let router = cdp_router_new(session)
+    let suite = install_all_cdp_handlers(session, router)
+
+    let targets = session.live_windows()
+    assert(targets.len() > 0)
+    let target_id = targets.index_get(0).target_id
+    let (cid, sid, err) = router.connect_page_client(target_id, "controller")
+    assert(err == "" && cid > 0 && sid != "")
+
+    // Locate the real IncrementButton and DevTextInput nodes from the live scene tree.
+    let nodes = session.inspect_scene_nodes(target_id)
+    let mut btn_cx: f64 = 0.0
+    let mut btn_cy: f64 = 0.0
+    let mut found_btn = false
+    let mut input_bid: i64 = 0
+    let mut i: i64 = 0
+    while i < nodes.len() {
+        let n = nodes.index_get(i)
+        if n.role == "button" && n.name == "IncrementButton" {
+            btn_cx = n.local_x + n.width * 0.5
+            btn_cy = n.local_y + n.height * 0.5
+            found_btn = true
+        }
+        if n.role == "textbox" && n.name == "DevTextInput" {
+            input_bid = n.backend_node_id
+        }
+        i = i + 1
+    }
+    assert(found_btn && input_bid > 0)
+    assert(session.app_snapshot(target_id).button_clicks == 0)
+
+    // 1) Real CDP dispatch negative case: mousePressed hits the real enabled IncrementButton,
+    //    control.focus is rejected by DevSession (retired/mismatched application_run_id),
+    //    so dispatch_input returns focus rejected and MUST NOT leave pressed state behind.
+    let press_params = "{\"type\":\"mousePressed\",\"x\":" + fmt_f64_fixed(btn_cx, 1) +
+                       ",\"y\":" + fmt_f64_fixed(btn_cy, 1) + ",\"button\":\"left\"}"
+    let press_doc = match jdoc_parse(press_params) {
+        Ok(d) => d,
+        Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let press_res = suite.dispatch_input(CdpDomainDispatchContext {
+        client_id: cid,
+        application_run_id: "run_stale_focus_reject",
+        process_generation: 1,
+        target_id: target_id,
+        cdp_session_id: sid,
+        session_role: "controller",
+        method: "Input.dispatchMouseEvent",
+        doc: press_doc,
+        params_idx: 0,
+    })
+    assert(press_res.handled && !press_res.ok)
+    assert(press_res.error_message == "ACTION_OCCLUDED_OR_DISABLED: focus rejected")
+
+    // Follow up with a valid mouseReleased on the exact same button via real CdpRouter wire dispatch.
+    let rel_msg = "{\"id\":10,\"sessionId\":" + json_quote(sid) +
+                  ",\"method\":\"Input.dispatchMouseEvent\",\"params\":{\"type\":\"mouseReleased\",\"x\":" +
+                  fmt_f64_fixed(btn_cx, 1) + ",\"y\":" + fmt_f64_fixed(btn_cy, 1) + ",\"button\":\"left\"}}"
+    let _ = router.handle_message(cid, rel_msg)
+    assert(session.app_snapshot(target_id).button_clicks == 0)
+
+    // 2) Real CDP dispatch positive case: valid mousePressed + mouseReleased clicks once.
+    let valid_press_msg = "{\"id\":11,\"sessionId\":" + json_quote(sid) +
+                          ",\"method\":\"Input.dispatchMouseEvent\",\"params\":{\"type\":\"mousePressed\",\"x\":" +
+                          fmt_f64_fixed(btn_cx, 1) + ",\"y\":" + fmt_f64_fixed(btn_cy, 1) + ",\"button\":\"left\"}}"
+    let _ = router.handle_message(cid, valid_press_msg)
+    let valid_rel_msg = "{\"id\":12,\"sessionId\":" + json_quote(sid) +
+                        ",\"method\":\"Input.dispatchMouseEvent\",\"params\":{\"type\":\"mouseReleased\",\"x\":" +
+                        fmt_f64_fixed(btn_cx, 1) + ",\"y\":" + fmt_f64_fixed(btn_cy, 1) + ",\"button\":\"left\"}}"
+    let _ = router.handle_message(cid, valid_rel_msg)
+    assert(session.app_snapshot(target_id).button_clicks == 1)
+
+    // 3) Real CDP Unicode Backspace path: focus DevTextInput, clear "initial", insert "你好",
+    //    then send 2 Backspace keyDown events and verify exact codepoint deletion ("你" -> "").
+    let focus_msg = "{\"id\":20,\"sessionId\":" + json_quote(sid) +
+                    ",\"method\":\"DOM.focus\",\"params\":{\"backendNodeId\":" + i64_to_str(input_bid) + "}}"
+    let _ = router.handle_message(cid, focus_msg)
+
+    let mut bi: i64 = 0
+    while bi < 7 {
+        let bs = "{\"id\":" + i64_to_str(21 + bi) + ",\"sessionId\":" + json_quote(sid) +
+                 ",\"method\":\"Input.dispatchKeyEvent\",\"params\":{\"type\":\"keyDown\",\"key\":\"Backspace\"}}"
+        let _ = router.handle_message(cid, bs)
+        bi = bi + 1
+    }
+    assert(session.app_snapshot(target_id).input_text == "")
+
+    let ins_msg = "{\"id\":30,\"sessionId\":" + json_quote(sid) +
+                  ",\"method\":\"Input.insertText\",\"params\":{\"text\":\"你好\"}}"
+    let _ = router.handle_message(cid, ins_msg)
+    assert(session.app_snapshot(target_id).input_text == "你好")
+
+    let bs1 = "{\"id\":31,\"sessionId\":" + json_quote(sid) +
+              ",\"method\":\"Input.dispatchKeyEvent\",\"params\":{\"type\":\"keyDown\",\"key\":\"Backspace\"}}"
+    let _ = router.handle_message(cid, bs1)
+    assert(session.app_snapshot(target_id).input_text == "你")
+
+    let bs2 = "{\"id\":32,\"sessionId\":" + json_quote(sid) +
+              ",\"method\":\"Input.dispatchKeyEvent\",\"params\":{\"type\":\"keyDown\",\"key\":\"Backspace\"}}"
+    let _ = router.handle_message(cid, bs2)
+    assert(session.app_snapshot(target_id).input_text == "")
+
+    session.shutdown()
+}
+
+fn main() {
+    test_gesture_and_utf8_helpers()
+    test_real_cdp_dispatch_focus_rejection_and_utf8_backspace()
+    println("PASS: test_cdp_focus_press_guard (real CDP focus-rejection rollback + UTF-8 Backspace)")
 }

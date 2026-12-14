@@ -97,6 +97,35 @@ def main() -> int:
                 focused = [w["backend_node_id"] for w in sess.snapshot(include_full_tree=False)["widgets"]
                            if w["focused"]]
                 assert focused == [widget.backend_node_id], (role, focused)
+            # Unicode clear/replace E2E on live host (verifies UTF-8 codepoint Backspace)
+            sess.fill("你好", name="DevTextInput", clear_first=True)
+            vals = {w["name"]: w["value"] for w in sess.snapshot(include_full_tree=False)["widgets"]}
+            assert vals["DevTextInput"] == "你好", vals
+            sess.fill("", name="DevTextInput", clear_first=True)
+            vals = {w["name"]: w["value"] for w in sess.snapshot(include_full_tree=False)["widgets"]}
+            assert vals["DevTextInput"] == "", vals
+            sess.fill("你好", name="DevTextInput", clear_first=True)
+            sess.fill("世界", name="DevTextInput", clear_first=True)
+            vals = {w["name"]: w["value"] for w in sess.snapshot(include_full_tree=False)["widgets"]}
+            assert vals["DevTextInput"] == "世界", vals
+
+            # [REDACTED] sensitive field clear rejection E2E on live host (must NOT silently deliver)
+            sess._cdp_call(
+                "KovaDev.configureRenderDiagnostics",
+                {"protectedInstanceIds": ["inst_input_primary"]},
+            )
+            vals_redacted = {w["name"]: w["value"] for w in sess.snapshot(include_full_tree=False)["widgets"]}
+            assert vals_redacted["DevTextInput"] == "[REDACTED]", vals_redacted
+            redacted_err = _expect_failure(
+                lambda: sess.fill("", name="DevTextInput", clear_first=True),
+                al.FAILURE_UNSUPPORTED,
+            )
+            assert "REDACTED_FIELD_CLEAR_UNSUPPORTED" in str(redacted_err), str(redacted_err)
+            sess._cdp_call(
+                "KovaDev.configureRenderDiagnostics",
+                {"protectedInstanceIds": []},
+            )
+
             sess.fill("agent_query_v1", name="DevTextInput")
             sess.click(role="button", name="IncrementButton")
             sess.scroll(48.0, name="DevScrollList")

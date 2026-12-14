@@ -184,6 +184,27 @@ def _index_dom_widgets(doc_root: dict[str, Any]) -> dict[str, dict[str, Any]]:
 _UNSET: Any = object()
 
 
+def _is_dom_widget_redacted(doc_root: dict[str, Any], backend_node_id: int) -> bool:
+    target_bid = int(backend_node_id)
+
+    def walk(node: dict[str, Any]) -> bool | None:
+        raw = node.get("attributes") or []
+        attrs = {str(raw[i]): str(raw[i + 1]) for i in range(0, len(raw) - 1, 2)}
+        bid = int(node.get("backendNodeId", 0) or 0)
+        if bid == target_bid:
+            return (
+                attrs.get("data-kova-redacted", "false") == "true"
+                or str(node.get("nodeValue", "")) == "[REDACTED]"
+            )
+        for ch in node.get("children") or []:
+            found = walk(ch)
+            if found is not None:
+                return found
+        return None
+
+    return bool(walk(doc_root))
+
+
 def _find_dom_widget_by_backend_node_id(
     doc_root: dict[str, Any], backend_node_id: int
 ) -> WidgetMatch | None:
@@ -829,6 +850,17 @@ class AgentUiDevLoopSession:
         eff_role = ("textbox" if backend_node_id is None else None) if role is _UNSET else role
         eff_name = ("DevTextInput" if backend_node_id is None else None) if name is _UNSET else name
         w = self._resolve_widget(role=eff_role, name=eff_name, backend_node_id=backend_node_id)
+        if clear_first:
+            is_redacted = w.value == "[REDACTED]"
+            if not is_redacted:
+                doc = self._cdp_call("DOM.getDocument")
+                is_redacted = _is_dom_widget_redacted(doc.get("root") or {}, w.backend_node_id)
+            if is_redacted:
+                raise AgentLoopError(
+                    FAILURE_UNSUPPORTED,
+                    f"REDACTED_FIELD_CLEAR_UNSUPPORTED: cannot safely clear redacted field backend_node_id={w.backend_node_id}",
+                    detail={"backend_node_id": w.backend_node_id, "instance_id": w.instance_id},
+                )
         self.click(backend_node_id=w.backend_node_id)
         if clear_first and w.value:
             for _ in range(len(w.value)):

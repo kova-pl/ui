@@ -236,6 +236,115 @@ class AgentContract(unittest.TestCase):
         self.assertEqual(refreshed_first.instance_id, "inst_input_1")
         self.assertEqual(refreshed_first.value, "keep")
 
+    def test_fill_unicode_clears_and_replaces_without_byte_truncation(self):
+        state = {"inst_unicode": "你好"}
+        key_events = []
+        inserted_texts = []
+        transient_syncs = []
+
+        def fake_cdp(method, params=None):
+            params = params or {}
+            if method == "DOM.getContentQuads":
+                return {"quads": [[0, 0, 100, 0, 100, 30, 0, 30]]}
+            if method == "DOM.getDocument":
+                return {
+                    "root": {
+                        "backendNodeId": 1,
+                        "attributes": ["data-kova-role", "root", "data-kova-name", "Root"],
+                        "children": [
+                            {
+                                "backendNodeId": 9,
+                                "nodeValue": state["inst_unicode"],
+                                "attributes": [
+                                    "data-kova-role", "textbox",
+                                    "data-kova-name", "Search",
+                                    "data-kova-instance-id", "inst_unicode",
+                                    "data-kova-template-id", "tpl_input",
+                                ],
+                            }
+                        ],
+                    }
+                }
+            if method == "Input.dispatchKeyEvent":
+                key_events.append(params)
+                if params.get("key") == "Backspace" and state["inst_unicode"]:
+                    state["inst_unicode"] = state["inst_unicode"][:-1]
+                return {}
+            if method == "Input.insertText":
+                inserted_texts.append(params["text"])
+                state["inst_unicode"] += params["text"]
+                return {}
+            if method == "KovaDev.setControlTransientState":
+                transient_syncs.append(params)
+                state[params["stableKey"]] = params["textValue"]
+                return {"ok": True}
+            if method == "KovaDev.getLastInputReceipt":
+                return {"frame_id": 51, "action_delivered": "dispatched"}
+            raise AssertionError(f"unexpected method: {method}")
+
+        self.session._cdp_call.side_effect = fake_cdp
+        self.session.click = Mock(return_value={"frame_id": 50})
+
+        self.session.fill("", role="textbox", name="Search", backend_node_id=9, clear_first=True)
+        self.assertEqual(len(key_events), 2)
+        self.assertEqual(inserted_texts, [])
+        self.assertEqual(state["inst_unicode"], "")
+        self.assertEqual(transient_syncs, [{"stableKey": "inst_unicode", "textValue": ""}])
+
+        state["inst_unicode"] = "你好"
+        key_events.clear()
+        inserted_texts.clear()
+        transient_syncs.clear()
+
+        self.session.fill("世界", role="textbox", name="Search", backend_node_id=9, clear_first=True)
+        self.assertEqual(len(key_events), 2)
+        self.assertEqual(inserted_texts, ["世界"])
+        self.assertEqual(state["inst_unicode"], "世界")
+        self.assertEqual(transient_syncs, [{"stableKey": "inst_unicode", "textValue": "世界"}])
+
+    def test_fill_rejects_clearing_redacted_sensitive_field(self):
+        dispatched = []
+
+        def fake_cdp(method, params=None):
+            params = params or {}
+            if method == "DOM.getContentQuads":
+                return {"quads": [[0, 0, 100, 0, 100, 30, 0, 30]]}
+            if method == "DOM.getDocument":
+                return {
+                    "root": {
+                        "backendNodeId": 1,
+                        "attributes": ["data-kova-role", "root", "data-kova-name", "Root"],
+                        "children": [
+                            {
+                                "backendNodeId": 11,
+                                "nodeValue": "[REDACTED]",
+                                "attributes": [
+                                    "data-kova-role", "textbox",
+                                    "data-kova-name", "PasswordInput",
+                                    "data-kova-instance-id", "inst_secret",
+                                    "data-kova-template-id", "tpl_secret",
+                                    "data-kova-redacted", "true",
+                                ],
+                            }
+                        ],
+                    }
+                }
+            dispatched.append((method, params))
+            return {"frame_id": 60, "action_delivered": "dispatched"}
+
+        self.session._cdp_call.side_effect = fake_cdp
+        self.session.click = Mock(return_value={"frame_id": 59})
+
+        for text in ("", "replacement_secret"):
+            with self.assertRaises(loop.AgentLoopError) as err:
+                self.session.fill(text, backend_node_id=11, clear_first=True)
+            self.assertEqual(err.exception.failure_class, loop.FAILURE_UNSUPPORTED)
+            self.assertIn("REDACTED_FIELD_CLEAR_UNSUPPORTED", str(err.exception))
+
+        self.session.click.assert_not_called()
+        self.assertEqual(dispatched, [])
+        self.assertEqual(self.session.action_log, [])
+
     def test_layout_error(self):
         doc = {"root": {"backendNodeId": 7, "attributes": ["data-kova-instance-id", "a"]}}
         for failure_cls, msg in (
