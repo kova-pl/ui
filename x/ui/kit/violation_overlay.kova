@@ -1,0 +1,572 @@
+//! Native Window Aesthetic Violation Overlay & Closed-Token Provenance Inspector (`KOV-1661`).
+//!
+//! Pure-Kova (`0` native PAL imports, `0` C FFI declarations) visual diagnostic overlay and
+//! `--kova-*` token provenance inspector exported in portable `desktop-sdk/`:
+//! - **`render_violation_overlay`**: Renders `W1301`–`W1306` `AestheticAuditReport` bounding boxes,
+//!   45-degree clipped hatch stripes, `W1303` concentric/Gestalt padding guides, and pill severity
+//!   badges onto `x.ui.paint.Painter` inside an isolated `with_layer` pass.
+//! - **`OverlayBuildMode.ReleaseStripped`**: Enforces `0` emitted paint commands and `0` bytes on
+//!   `RenderTape` for zero-bloat production binaries.
+//! - **`TokenProvenanceEntry` & `inspect_ui_node_provenance`**: Reverse-maps resolved `UiNode` /
+//!   `Style` geometry and color/typography properties back to closed `--kova-*` CSS custom
+//!   properties while flagging ad-hoc pixel literals and outer margins as `"RAW_NON_TOKEN"`.
+
+package x.ui.kit.violation_overlay
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_at, byte_len}
+import x.ui.effects.{io}
+import x.ui.{
+    ColorToken, Edges, FontToken, Style, UiNode, encode_scalar_utf8,
+}
+import x.ui.surfaces.types.{SurfaceRect}
+import x.ui.text_shaper.{ShapedRun}
+import x.ui.paint.{
+    BlendMode, Paint, PaintPoint, Painter, RRect,
+}
+import x.ui.kit.tokens.{
+    BorderTone, KitRadius, KitSpace, SurfaceTone, TextTone,
+}
+import x.ui.kit.diagnostics.{
+    AestheticAuditReport, AestheticCode, AestheticDiagnostic, DiagnosticSeverity,
+    is_closed_kit_radius_px, is_closed_kit_space_px,
+}
+
+pub enum OverlayBuildMode {
+    DevEnabled,
+    ReleaseStripped,
+}
+
+pub struct ViolationOverlayConfig {
+    pub mode: OverlayBuildMode = OverlayBuildMode.DevEnabled,
+    pub layer_opacity: f32 = 0.92,
+    pub stripe_pitch_px: f32 = 10.0,
+    pub draw_proximity_guides: bool = true,
+    pub draw_severity_badges: bool = true,
+}
+
+pub struct OverlayRenderStats {
+    pub stripped_for_release: bool = false,
+    pub boxes_drawn: u32 = 0,
+    pub hatch_lines_drawn: u32 = 0,
+    pub guide_rects_drawn: u32 = 0,
+    pub badges_emitted: u32 = 0,
+}
+
+pub struct TokenProvenanceEntry {
+    pub property: String,
+    pub resolved_value: String,
+    pub css_token: String,
+    pub is_raw_non_token: bool,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ov_min_f32(a: f32, b: f32) -> f32 {
+    return if a < b { a } else { b }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ov_max_f32(a: f32, b: f32) -> f32 {
+    return if a > b { a } else { b }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn clamp_box_to_viewport(rect: SurfaceRect, vp_w: f32, vp_h: f32) -> SurfaceRect {
+    let x0 = ov_max_f32(0.0, rect.x)
+    let y0 = ov_max_f32(0.0, rect.y)
+    let x1 = ov_min_f32(vp_w, rect.x + rect.w)
+    let y1 = ov_min_f32(vp_h, rect.y + rect.h)
+    return SurfaceRect {
+        x: x0,
+        y: y0,
+        w: ov_max_f32(0.0, x1 - x0),
+        h: ov_max_f32(0.0, y1 - y0),
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn palette_for_diagnostic(code: AestheticCode, severity: DiagnosticSeverity) -> (u32, u32, u32, u32) {
+    if severity == DiagnosticSeverity.Error {
+        return (0xef444426, 0xdc2626ee, 0xef444488, 0xb91c1cff)
+    }
+    return match code {
+        .W1301 => (0xef444426, 0xdc2626ee, 0xef444488, 0xb91c1cff),
+        .W1302 => (0xd946ef22, 0xc026d3ee, 0xd946ef80, 0xa21cafff),
+        .W1303 => (0xf59e0b24, 0xd97706ee, 0xf59e0b88, 0xb45309ff),
+        .W1304 => (0x0284c722, 0x0284c7ee, 0x0ea5e980, 0x0369a1ff),
+        .W1305 => (0x7c3aed22, 0x7c3aedee, 0x8b5cf680, 0x6d28d9ff),
+        .W1306 => (0xea580c24, 0xea580cee, 0xf9731688, 0xc2410cff),
+    }
+}
+
+@io
+fn bump_stat(counts: Vec[u32], idx: i64, delta: u32) -> void {
+    let cur = counts.index_get(idx)
+    let mut m = counts
+    let _ = m.set(idx, cur + delta)
+}
+
+@io
+fn draw_single_violation(
+    lp: Painter,
+    diag: AestheticDiagnostic,
+    vp_w: f32,
+    vp_h: f32,
+    cfg: ViolationOverlayConfig,
+    optional_badge_run: Option[ShapedRun],
+    counts: Vec[u32],
+) -> void {
+    let box_rect = clamp_box_to_viewport(diag.bounds, vp_w, vp_h)
+    if box_rect.w <= 0.0 || box_rect.h <= 0.0 {
+        return
+    }
+    let (fill_rgba, stroke_rgba, hatch_rgba, badge_rgba) = palette_for_diagnostic(diag.code, diag.severity)
+    let outer_rr = RRect.uniform(box_rect, 4.0)
+    lp.draw_rrect(outer_rr, Paint.fill(fill_rgba))
+    lp.draw_rrect(outer_rr, Paint.stroke_inside(stroke_rgba, 1.5))
+    bump_stat(counts, 0, 1)
+
+    let pitch = ov_max_f32(6.0, cfg.stripe_pitch_px)
+    let span = box_rect.w + box_rect.h
+    lp.with_clip_rect(box_rect, |cp: Painter| {
+        let hatch_paint = Paint.stroke_center(hatch_rgba, 1.0)
+        let mut offset: f32 = pitch
+        let mut lines: u32 = 0
+        while offset < span && lines < 24 {
+            let p0 = PaintPoint { x: box_rect.x + offset, y: box_rect.y }
+            let p1 = PaintPoint { x: box_rect.x, y: box_rect.y + offset }
+            cp.draw_line(p0, p1, hatch_paint)
+            lines = lines + 1
+            offset = offset + pitch
+        }
+        bump_stat(counts, 1, lines)
+    })
+
+    if cfg.draw_proximity_guides && (diag.code == AestheticCode.W1303 || diag.guide_aux_px > 0.0) {
+        let raw_inset = if diag.guide_aux_px > 0.0 { diag.guide_aux_px } else { 4.0 }
+        let max_inset = ov_min_f32(box_rect.w * 0.35, box_rect.h * 0.35)
+        let inset = ov_min_f32(raw_inset, ov_max_f32(1.0, max_inset))
+        let gw = box_rect.w - inset * 2.0
+        let gh = box_rect.h - inset * 2.0
+        if gw > 2.0 && gh > 2.0 {
+            let guide_rect = SurfaceRect {
+                x: box_rect.x + inset,
+                y: box_rect.y + inset,
+                w: gw,
+                h: gh,
+            }
+            lp.draw_rrect(RRect.uniform(guide_rect, 2.0), Paint.stroke_inside(0xfbbf24ee, 1.0))
+            bump_stat(counts, 2, 1)
+        }
+    }
+
+    if cfg.draw_severity_badges {
+        let badge_w: f32 = 54.0
+        let badge_h: f32 = 16.0
+        let bx = ov_min_f32(ov_max_f32(2.0, box_rect.x + 2.0), ov_max_f32(2.0, vp_w - badge_w - 2.0))
+        let by = if box_rect.y >= badge_h + 4.0 {
+            box_rect.y - badge_h - 2.0
+        } else {
+            ov_min_f32(box_rect.y + 2.0, ov_max_f32(2.0, vp_h - badge_h - 2.0))
+        }
+        let badge_rect = SurfaceRect { x: bx, y: by, w: badge_w, h: badge_h }
+        let badge_rr = RRect.uniform(badge_rect, 8.0)
+        lp.draw_rrect(badge_rr, Paint.fill(badge_rgba))
+        lp.draw_rrect(badge_rr, Paint.stroke_inside(0xffffff66, 1.0))
+        lp.draw_circle(bx + 7.0, by + 8.0, 2.5, Paint.fill(0xffffffff))
+        if let Some(run) = optional_badge_run {
+            lp.draw_shaped_run(run, bx + 13.0, by + 2.0, 0xffffffff)
+        }
+        bump_stat(counts, 3, 1)
+    }
+}
+
+@io
+pub fn render_violation_overlay(
+    painter: Painter,
+    viewport_w: f32,
+    viewport_h: f32,
+    report: AestheticAuditReport,
+    cfg: ViolationOverlayConfig,
+    optional_badge_run: Option[ShapedRun],
+) -> OverlayRenderStats {
+    if cfg.mode == OverlayBuildMode.ReleaseStripped {
+        return OverlayRenderStats { stripped_for_release: true }
+    }
+    if viewport_w <= 0.0 || viewport_h <= 0.0 || report.diagnostics.len() == 0 {
+        return OverlayRenderStats { stripped_for_release: false }
+    }
+
+    let counts = Vec[u32].with_capacity(4)
+    counts.push(0)
+    counts.push(0)
+    counts.push(0)
+    counts.push(0)
+
+    let vp_rect = SurfaceRect { x: 0.0, y: 0.0, w: viewport_w, h: viewport_h }
+    painter.with_layer(vp_rect, cfg.layer_opacity, BlendMode.SrcOver, |lp: Painter| {
+        let mut i: i64 = 0
+        while i < report.diagnostics.len() {
+            let diag = report.diagnostics.index_get(i)
+            draw_single_violation(lp, diag, viewport_w, viewport_h, cfg, optional_badge_run, counts)
+            i = i + 1
+        }
+    })
+
+    let stats = OverlayRenderStats {
+        stripped_for_release: false,
+        boxes_drawn: counts.index_get(0),
+        hatch_lines_drawn: counts.index_get(1),
+        guide_rects_drawn: counts.index_get(2),
+        badges_emitted: counts.index_get(3),
+    }
+    counts.destroy()
+    return stats
+}
+
+@pure
+@no_suspend
+pub fn space_px_to_css_token(px: i32) -> String {
+    return match px {
+        0 => KitSpace.Zero.css_var(),
+        2 => KitSpace.Xxs.css_var(),
+        4 => KitSpace.Xs.css_var(),
+        8 => KitSpace.Sm.css_var(),
+        12 => KitSpace.Md.css_var(),
+        16 => KitSpace.Lg.css_var(),
+        24 => KitSpace.Xl.css_var(),
+        32 => KitSpace.Xxl.css_var(),
+        _ => "RAW_NON_TOKEN",
+    }
+}
+
+@pure
+@no_suspend
+pub fn radius_px_to_css_token(px: i32) -> String {
+    return match px {
+        0 => KitRadius.None.css_var(),
+        4 => KitRadius.Sm.css_var(),
+        8 => KitRadius.Md.css_var(),
+        12 => KitRadius.Lg.css_var(),
+        999 => KitRadius.Pill.css_var(),
+        _ => "RAW_NON_TOKEN",
+    }
+}
+
+@pure
+@no_suspend
+fn color_token_name(tok: ColorToken) -> String {
+    return match tok {
+        .Transparent => "Transparent",
+        .FgPrimary => "FgPrimary",
+        .FgSecondary => "FgSecondary",
+        .Surface => "Surface",
+        .SurfaceCard => "SurfaceCard",
+        .BorderSubtle => "BorderSubtle",
+        .Accent => "Accent",
+        .Success => "Success",
+        .Warning => "Warning",
+        .Danger => "Danger",
+        .Info => "Info",
+        .DiffAdded => "DiffAdded",
+        .DiffRemoved => "DiffRemoved",
+        .CodeSurface => "CodeSurface",
+        .CodeKeyword => "CodeKeyword",
+    }
+}
+
+@pure
+@no_suspend
+fn bg_color_to_css_token(tok: ColorToken) -> String {
+    return match tok {
+        .Transparent => "--kova-color-transparent",
+        .Surface => SurfaceTone.Canvas.css_var(),
+        .CodeSurface => SurfaceTone.Sunken.css_var(),
+        .SurfaceCard => SurfaceTone.Raised.css_var(),
+        .DiffAdded => SurfaceTone.AccentSubtle.css_var(),
+        .DiffRemoved => SurfaceTone.DangerSubtle.css_var(),
+        .Accent => "--kova-accent-fill",
+        .Danger => "--kova-danger-fill",
+        .BorderSubtle => BorderTone.Subtle.css_var(),
+        .FgPrimary => TextTone.Primary.css_var(),
+        .FgSecondary => TextTone.Secondary.css_var(),
+        .Success => TextTone.Success.css_var(),
+        .Warning => TextTone.Warning.css_var(),
+        .Info => "--kova-color-info",
+        .CodeKeyword => "--kova-code-keyword",
+    }
+}
+
+@pure
+@no_suspend
+fn border_color_to_css_token(tok: ColorToken) -> String {
+    return match tok {
+        .Transparent => BorderTone.None.css_var(),
+        .BorderSubtle => BorderTone.Subtle.css_var(),
+        .FgSecondary => BorderTone.Strong.css_var(),
+        .Accent => BorderTone.FocusRing.css_var(),
+        .Danger => BorderTone.Danger.css_var(),
+        _ => bg_color_to_css_token(tok),
+    }
+}
+
+@pure
+@no_suspend
+fn fg_color_to_css_token(tok: ColorToken) -> String {
+    return match tok {
+        .FgPrimary => TextTone.Primary.css_var(),
+        .FgSecondary => TextTone.Secondary.css_var(),
+        .SurfaceCard => TextTone.OnAccent.css_var(),
+        .Accent => TextTone.Accent.css_var(),
+        .Danger => TextTone.Danger.css_var(),
+        .Success => TextTone.Success.css_var(),
+        .Warning => TextTone.Warning.css_var(),
+        _ => bg_color_to_css_token(tok),
+    }
+}
+
+@pure
+@no_suspend
+fn font_token_name_and_css(tok: FontToken) -> (String, String) {
+    return match tok {
+        .TitleLg => ("TitleLg", "--kova-type-title"),
+        .TitleMd => ("TitleMd", "--kova-type-section-heading"),
+        .Body => ("Body", "--kova-type-body"),
+        .Caption => ("Caption", "--kova-type-caption"),
+        .Mono => ("Mono", "--kova-type-mono-code"),
+        .TabularNums => ("TabularNums", "--kova-type-tabular-metric"),
+    }
+}
+
+fn fmt_px(px: i32) -> String {
+    return fmt_i64(builtin.lossy_to[i64](px)) + "px"
+}
+
+fn fmt_edges_px(e: Edges) -> String {
+    if e.top == e.right && e.right == e.bottom && e.bottom == e.left {
+        return fmt_px(e.top)
+    }
+    return fmt_px(e.top) + " " + fmt_px(e.right) + " " + fmt_px(e.bottom) + " " + fmt_px(e.left)
+}
+
+@io
+fn append_padding_entries(entries: Vec[TokenProvenanceEntry], pad: Edges) -> void {
+    if pad.top == pad.right && pad.right == pad.bottom && pad.bottom == pad.left {
+        let ok = is_closed_kit_space_px(pad.top)
+        entries.push(TokenProvenanceEntry {
+            property: "padding",
+            resolved_value: fmt_px(pad.top),
+            css_token: space_px_to_css_token(pad.top),
+            is_raw_non_token: !ok,
+        })
+        return
+    }
+    entries.push(TokenProvenanceEntry {
+        property: "padding-top",
+        resolved_value: fmt_px(pad.top),
+        css_token: space_px_to_css_token(pad.top),
+        is_raw_non_token: !is_closed_kit_space_px(pad.top),
+    })
+    entries.push(TokenProvenanceEntry {
+        property: "padding-right",
+        resolved_value: fmt_px(pad.right),
+        css_token: space_px_to_css_token(pad.right),
+        is_raw_non_token: !is_closed_kit_space_px(pad.right),
+    })
+    entries.push(TokenProvenanceEntry {
+        property: "padding-bottom",
+        resolved_value: fmt_px(pad.bottom),
+        css_token: space_px_to_css_token(pad.bottom),
+        is_raw_non_token: !is_closed_kit_space_px(pad.bottom),
+    })
+    entries.push(TokenProvenanceEntry {
+        property: "padding-left",
+        resolved_value: fmt_px(pad.left),
+        css_token: space_px_to_css_token(pad.left),
+        is_raw_non_token: !is_closed_kit_space_px(pad.left),
+    })
+}
+
+@io
+fn inspect_style_provenance_inner(
+    style: Style,
+    fg_color: ColorToken,
+    font_token: FontToken,
+    allow_bounded_bleed: bool,
+) -> Vec[TokenProvenanceEntry] {
+    let entries = Vec[TokenProvenanceEntry].new()
+    append_padding_entries(entries, style.padding)
+
+    let has_margin = style.margin.top != 0 || style.margin.right != 0 ||
+        style.margin.bottom != 0 || style.margin.left != 0
+    if !has_margin {
+        entries.push(TokenProvenanceEntry {
+            property: "margin",
+            resolved_value: "0px",
+            css_token: KitSpace.Zero.css_var(),
+            is_raw_non_token: false,
+        })
+    } else if allow_bounded_bleed {
+        entries.push(TokenProvenanceEntry {
+            property: "margin",
+            resolved_value: fmt_edges_px(style.margin),
+            css_token: "--kova-bleed-bounded",
+            is_raw_non_token: false,
+        })
+    } else {
+        entries.push(TokenProvenanceEntry {
+            property: "margin",
+            resolved_value: fmt_edges_px(style.margin),
+            css_token: "RAW_NON_TOKEN",
+            is_raw_non_token: true,
+        })
+    }
+
+    let gap_ok = is_closed_kit_space_px(style.gap)
+    entries.push(TokenProvenanceEntry {
+        property: "gap",
+        resolved_value: fmt_px(style.gap),
+        css_token: space_px_to_css_token(style.gap),
+        is_raw_non_token: !gap_ok,
+    })
+
+    if style.row_gap >= 0 && style.row_gap != style.gap {
+        entries.push(TokenProvenanceEntry {
+            property: "row-gap",
+            resolved_value: fmt_px(style.row_gap),
+            css_token: space_px_to_css_token(style.row_gap),
+            is_raw_non_token: !is_closed_kit_space_px(style.row_gap),
+        })
+    }
+    if style.column_gap >= 0 && style.column_gap != style.gap {
+        entries.push(TokenProvenanceEntry {
+            property: "column-gap",
+            resolved_value: fmt_px(style.column_gap),
+            css_token: space_px_to_css_token(style.column_gap),
+            is_raw_non_token: !is_closed_kit_space_px(style.column_gap),
+        })
+    }
+
+    let rad_ok = is_closed_kit_radius_px(style.radius)
+    entries.push(TokenProvenanceEntry {
+        property: "border-radius",
+        resolved_value: fmt_px(style.radius),
+        css_token: radius_px_to_css_token(style.radius),
+        is_raw_non_token: !rad_ok,
+    })
+
+    entries.push(TokenProvenanceEntry {
+        property: "background-color",
+        resolved_value: color_token_name(style.bg),
+        css_token: bg_color_to_css_token(style.bg),
+        is_raw_non_token: false,
+    })
+
+    entries.push(TokenProvenanceEntry {
+        property: "border-color",
+        resolved_value: color_token_name(style.border_color),
+        css_token: border_color_to_css_token(style.border_color),
+        is_raw_non_token: false,
+    })
+
+    entries.push(TokenProvenanceEntry {
+        property: "color",
+        resolved_value: color_token_name(fg_color),
+        css_token: fg_color_to_css_token(fg_color),
+        is_raw_non_token: false,
+    })
+
+    let (font_name, font_css) = font_token_name_and_css(font_token)
+    entries.push(TokenProvenanceEntry {
+        property: "font",
+        resolved_value: font_name,
+        css_token: font_css,
+        is_raw_non_token: false,
+    })
+
+    return entries
+}
+
+@io
+pub fn inspect_style_provenance(
+    style: Style,
+    fg_color: ColorToken,
+    font_token: FontToken,
+) -> Vec[TokenProvenanceEntry] {
+    return inspect_style_provenance_inner(style, fg_color, font_token, false)
+}
+
+@io
+pub fn inspect_ui_node_provenance(node: UiNode) -> Vec[TokenProvenanceEntry] {
+    let is_bleed = node.role_description == "kit-tier1:bounded-bleed"
+    return inspect_style_provenance_inner(node.style, node.color, node.font, is_bleed)
+}
+
+pub fn count_raw_non_token_leaks(entries: Vec[TokenProvenanceEntry]) -> u32 {
+    let mut leaks: u32 = 0
+    let mut i: i64 = 0
+    while i < entries.len() {
+        if entries.index_get(i).is_raw_non_token {
+            leaks = leaks + 1
+        }
+        i = i + 1
+    }
+    return leaks
+}
+
+fn escape_prov_json(s: String) -> String {
+    let mut out = "\""
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(s, i)
+        if ch == 34 {
+            out = out + "\\\""
+        } else if ch == 92 {
+            out = out + "\\\\"
+        } else if ch == 10 {
+            out = out + "\\n"
+        } else if ch == 13 {
+            out = out + "\\r"
+        } else if ch == 9 {
+            out = out + "\\t"
+        } else {
+            out = out + encode_scalar_utf8(builtin.lossy_to[u32](ch))
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+pub fn format_token_provenance_json(node_id: u32, entries: Vec[TokenProvenanceEntry]) -> String {
+    let leaks = count_raw_non_token_leaks(entries)
+    let clean_str = if leaks == 0 { "true" } else { "false" }
+    let mut json = "{\"nodeId\":" + fmt_u64(builtin.lossy_to[u64](node_id)) +
+        ",\"rawLeakCount\":" + fmt_u64(builtin.lossy_to[u64](leaks)) +
+        ",\"allClosedTokens\":" + clean_str +
+        ",\"entries\":["
+    let mut i: i64 = 0
+    while i < entries.len() {
+        if i > 0 {
+            json = json + ","
+        }
+        let e = entries.index_get(i)
+        let raw_flag = if e.is_raw_non_token { "true" } else { "false" }
+        json = json + "{\"property\":" + escape_prov_json(e.property) +
+            ",\"resolvedValue\":" + escape_prov_json(e.resolved_value) +
+            ",\"cssToken\":" + escape_prov_json(e.css_token) +
+            ",\"isRawNonToken\":" + raw_flag + "}"
+        i = i + 1
+    }
+    json = json + "]}"
+    return json
+}

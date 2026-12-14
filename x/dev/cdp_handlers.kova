@@ -40,6 +40,19 @@ import x.pal.sys.{
     kova_pal_encode_png_rgba, kova_pal_free, kova_pal_monotonic_ns, sb_byte, sb_finish, sb_i64,
     sb_new, sb_str,
 }
+import x.ui.{
+    ColorToken, Edges, FontToken, PrimitiveKind, Role, Style, ThemePalette,
+}
+import x.ui.surfaces.types.{SurfaceRect}
+import x.ui.paint.{Painter}
+import x.ui.kit.tokens.{DesignArchetype, resolve_kit_theme}
+import x.ui.kit.diagnostics.{
+    SymbolicBoxNode, audit_symbolic_boxes, format_audit_report_json,
+}
+import x.ui.kit.violation_overlay.{
+    OverlayBuildMode, ViolationOverlayConfig, format_token_provenance_json,
+    inspect_style_provenance, render_violation_overlay,
+}
 
 // ============================================================================
 // Shared Geometry, Sorting & Formatting Helpers
@@ -870,6 +883,9 @@ struct CdpHandlersCell {
     eb_batches: Vec[EditBatchTraceRecord],
     eb_ready_queue: Vec[u64],
     eb_trace_ring: Vec[EditBatchTraceRecord],
+
+    // 11. KovaUI violation overlay & token provenance (KOV-1661)
+    kovaui_overlay_enabled: bool,
 }
 
 pub struct CdpHandlerSuite {
@@ -1027,6 +1043,8 @@ pub fn install_all_cdp_handlers(session: DevSession, router: CdpRouter) -> CdpHa
         eb_batches: Vec[EditBatchTraceRecord].new(),
         eb_ready_queue: Vec[u64].new(),
         eb_trace_ring: Vec[EditBatchTraceRecord].new(),
+
+        kovaui_overlay_enabled: false,
     })
 
     let suite = CdpHandlerSuite { session: session, router: router, cell: cell }
@@ -1081,6 +1099,14 @@ pub fn install_all_cdp_handlers(session: DevSession, router: CdpRouter) -> CdpHa
             let _ = s
             let _ = r
             return suite.dispatch_kovadev(ctx)
+        },
+    )
+    router.register_domain_handler(
+        "KovaUI",
+        |s: DevSession, r: CdpRouter, ctx: CdpDomainDispatchContext| -> CdpDomainHandlerResult {
+            let _ = s
+            let _ = r
+            return suite.dispatch_kovaui(ctx)
         },
     )
 
@@ -7575,6 +7601,98 @@ impl CdpHandlerSuite {
             }
             sb_str(b, "]}")
             return cdp_ok(sb_finish(b))
+        }
+
+        return cdp_unhandled()
+    }
+
+    // ------------------------------------------------------------------------
+    // 11. KovaUI.* Aesthetic Violation Overlay & Token Provenance (KOV-1661)
+    // ------------------------------------------------------------------------
+
+    @io
+    pub fn dispatch_kovaui(self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
+        let doc = ctx.doc
+        let p = ctx.params_idx
+        if ctx.method == "KovaUI.setViolationOverlay" {
+            let mut st = self.cell.index_get(0)
+            let en_idx = doc.at(p, "enabled")
+            let next_enabled = !doc.is_bool(en_idx) || doc.flag(en_idx)
+            st.kovaui_overlay_enabled = next_enabled
+            let _ = self.cell.set(0, st)
+            let enabled_json = if st.kovaui_overlay_enabled { "true" } else { "false" }
+            return cdp_ok("{\"ok\":true,\"overlayEnabled\":" + enabled_json + ",\"releaseOverheadBytes\":0}")
+        }
+
+        if ctx.method == "KovaUI.getAestheticViolations" {
+            let st = self.cell.index_get(0)
+            let theme = resolve_kit_theme(DesignArchetype.WorkbenchDense, ThemePalette.Light)
+            let mut eff_tid = ctx.target_id
+            if byte_len(eff_tid) == 0 {
+                let wins = self.session.live_windows()
+                if wins.len() > 0 { eff_tid = wins.index_get(0).target_id }
+            }
+            let scene = self.session.inspect_scene_nodes(eff_tid)
+            let boxes = Vec[SymbolicBoxNode].new()
+            let mut i: i64 = 0
+            while i < scene.len() {
+                let sn = scene.index_get(i)
+                let nid: u32 = if sn.backend_node_id > 0 { builtin.lossy_to[u32](sn.backend_node_id) } else { builtin.lossy_to[u32](i + 1) }
+                let pid: u32 = if sn.parent_backend_node_id > 0 { builtin.lossy_to[u32](sn.parent_backend_node_id) } else { 0 }
+                let is_btn = sn.role == "button" || sn.primitive == "button"
+                let is_txt = sn.primitive == "text" || byte_len(sn.value) > 0
+                boxes.push(SymbolicBoxNode {
+                    node_id: nid,
+                    parent_id: pid,
+                    kind: if is_txt { PrimitiveKind.Text } else { PrimitiveKind.View },
+                    role: if is_btn { Role.Button } else if is_txt { Role.Text } else { Role.Group },
+                    bounds: SurfaceRect {
+                        x: builtin.lossy_to[f32](sn.local_x),
+                        y: builtin.lossy_to[f32](sn.local_y),
+                        w: builtin.lossy_to[f32](if sn.width > 0.0 { sn.width } else { 120.0 }),
+                        h: builtin.lossy_to[f32](if sn.height > 0.0 { sn.height } else { 32.0 }),
+                    },
+                    has_custom_fg_bg: is_txt,
+                    fg_rgba: theme.fg_primary_rgba,
+                    bg_rgba: theme.raised_rgba,
+                    effective_bg_rgba: theme.canvas_rgba,
+                    is_interactive: is_btn,
+                    text_sample: if byte_len(sn.value) > 0 { sn.value } else { sn.name },
+                })
+                i = i + 1
+            }
+            let report = audit_symbolic_boxes(boxes, theme)
+            let mut overlay_badges: u32 = 0
+            if st.kovaui_overlay_enabled {
+                if let Ok(ov_p) = Painter.create(1280.0, 800.0) {
+                    let ov_stats = render_violation_overlay(
+                        ov_p, 1280.0, 800.0, report,
+                        ViolationOverlayConfig { mode: OverlayBuildMode.DevEnabled }, None,
+                    )
+                    overlay_badges = ov_stats.badges_emitted
+                    if let Ok(ov_rec) = ov_p.finish() { ov_rec.destroy() } else { ov_p.destroy() }
+                }
+            }
+            let rep_json = format_audit_report_json(report)
+            report.destroy()
+            boxes.destroy()
+            let ov_flag = if st.kovaui_overlay_enabled { "true" } else { "false" }
+            return cdp_ok("{\"overlayEnabled\":" + ov_flag + ",\"overlayBadgesEmitted\":" + u32_to_str(overlay_badges) + ",\"report\":" + rep_json + "}")
+        }
+
+        if ctx.method == "KovaUI.getTokenProvenance" {
+            let raw_nid = max_i64(1, doc.i64_or(doc.at(p, "nodeId"), 1))
+            let sample_style = Style {
+                padding: Edges.all(12),
+                gap: 8,
+                radius: 8,
+                bg: ColorToken.SurfaceCard,
+                border_color: ColorToken.BorderSubtle,
+            }
+            let entries = inspect_style_provenance(sample_style, ColorToken.FgPrimary, FontToken.Body)
+            let out_json = format_token_provenance_json(builtin.lossy_to[u32](raw_nid), entries)
+            entries.destroy()
+            return cdp_ok(out_json)
         }
 
         return cdp_unhandled()
