@@ -32,6 +32,8 @@ UI_KIT_FORMS_SAMPLE = ROOT / 'tests/pure_kova/test_ui_kit_forms.kova'
 UI_KIT_OVERLAYS_NAV_SAMPLE = ROOT / 'tests/pure_kova/test_ui_kit_overlays_and_nav.kova'
 NOTEBOOK_DUAL_ENGINE_CORE_SAMPLE = ROOT / 'tests/pure_kova/test_notebook_dual_engine_core.kova'
 UI_KIT_FULL_SHOWCASE_SAMPLE = ROOT / 'tests/pure_kova/test_ui_kit_full_showcase.kova'
+NOTEBOOK_WORKBENCH_SAMPLE = ROOT / 'tests/pure_kova/test_notebook_workbench_and_oracle.kova'
+NOTEBOOK_WORKBENCH_APP_SAMPLE = ROOT / 'examples/notebook_workbench/main.kova'
 IMPORT = re.compile(r'\bimport\s+([\w.]+?)(?:\.\{([^}]*)\}|(?=\s|$))', re.S)
 FORBIDDEN_SDK_DOMAIN = re.compile(r'\b(?:VtParser|SshSession|PtyHandle|TerminalPane)\b')
 REQUIRED_FAMILIES = {'App/Window', 'KeyEvent/TextInput', 'Surface', 'Font', 'Transfer', 'VirtualAX'}
@@ -93,6 +95,8 @@ def audit():
     public_only(UI_KIT_OVERLAYS_NAV_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(NOTEBOOK_DUAL_ENGINE_CORE_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(UI_KIT_FULL_SHOWCASE_SAMPLE.read_text(encoding='utf8'), packages)
+    public_only(NOTEBOOK_WORKBENCH_SAMPLE.read_text(encoding='utf8'), packages)
+    public_only(NOTEBOOK_WORKBENCH_APP_SAMPLE.read_text(encoding='utf8'), packages)
     for bad in ['import x.infra.render.{RectF}', 'import x.ui.{Secret as Alias}',
                 'import x.pal.sys', 'extern "c" fn kova_gpu_hidden()',
                 'extern "C" fn kova_ui_host_create()',
@@ -172,6 +176,8 @@ def run(directory, paths, compiler):
     _run_one_consumer(compiler, directory, UI_KIT_OVERLAYS_NAV_SAMPLE, 'ui_kit_overlays_nav_consumer.kova', 'ui_kit_overlays_and_nav PASS (KOV-1709)')
     _run_one_consumer(compiler, directory, NOTEBOOK_DUAL_ENGINE_CORE_SAMPLE, 'notebook_dual_engine_core_consumer.kova', 'notebook_dual_engine_core PASS (NOTE-6/NOTE-8)')
     _run_one_consumer(compiler, directory, UI_KIT_FULL_SHOWCASE_SAMPLE, 'ui_kit_full_showcase_consumer.kova', 'ui_kit_full_showcase PASS (KOV-1710)')
+    _run_one_consumer(compiler, directory, NOTEBOOK_WORKBENCH_SAMPLE, 'notebook_workbench_consumer.kova', 'notebook_workbench_and_oracle PASS (NOTE-11/NOTE-12)')
+    _run_one_consumer(compiler, directory, NOTEBOOK_WORKBENCH_APP_SAMPLE, 'notebook_workbench_app.kova', 'notebook_workbench_app PASS')
 
 
 def run_cmake_consumer(cmake_build_dir, kova_sdk_dir):
