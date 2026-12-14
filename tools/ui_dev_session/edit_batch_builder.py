@@ -44,6 +44,7 @@ class CompilerInvocationResult:
     ok: bool
     compile_ms: float
     diagnostics: list[str] = dataclasses.field(default_factory=list)
+    verification_stage: str = "kova_check"
 
 
 class FileWatcherEditBatchCollector:
@@ -146,7 +147,10 @@ class UiEditBatchBuildAdapter:
 
         reason = "KOVA_BIN unavailable" if kova_files else "no Kova sources in snapshot"
         return CompilerInvocationResult(
-            ok=False, compile_ms=(time.perf_counter() - t0) * 1000, diagnostics=[reason],
+            ok=False,
+            compile_ms=(time.perf_counter() - t0) * 1000,
+            diagnostics=[reason],
+            verification_stage="unavailable",
         )
 
     def submit_batch(
@@ -263,6 +267,7 @@ class UiEditBatchBuildAdapter:
             try:
                 out_path = self._lower_snapshot(snap_dir, bld_id)
                 digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
+                comp.verification_stage = "kview_artifact"
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 comp.ok = False
                 comp.diagnostics.append(str(exc))
