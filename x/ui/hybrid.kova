@@ -6,7 +6,8 @@
 package x.ui.hybrid
 
 import std.bytes.{Bytes}
-import std.collections.{SlotKey, SlotMap, Vec}
+import std.collections.{BoundedVec, SlotKey, SlotMap, Vec}
+import std.mem.{PoolMgr}
 import x.app.scope.{AppScopes, ScopeId, ScopeKind, ScopePhase, ScopeError, WorkTicket}
 import x.infra.render.tape.{TapeError}
 import x.ui.{
@@ -178,11 +179,22 @@ struct PresenterState {
     total_full_swizzles: u64 = 0,
 }
 
-pub struct BoundedSurfacePresenter {
+struct BoundedSurfacePresenterInner {
     pixels: Vec[u32],
     inflight: SlotMap[InFlightEntry],
-    pstate: SlotMap[PresenterState],
-    pstate_key: SlotKey,
+}
+
+fn bsp_get_inflight(inflight: SlotMap[InFlightEntry], key: SlotKey) -> Option[InFlightEntry] {
+    if let Some(s) = inflight.get(key) {
+        return Some(s[0])
+    }
+    return None
+}
+
+pub struct BoundedSurfacePresenter {
+    pool: PoolMgr,
+    ptr: *mut BoundedSurfacePresenterInner,
+    pstate: BoundedVec[PresenterState],
 }
 
 impl BoundedSurfacePresenter {
@@ -194,54 +206,63 @@ impl BoundedSurfacePresenter {
             return Err(HybridError.InvalidSize)
         }
         let total = builtin.lossy_to[i64](width_px) * builtin.lossy_to[i64](height_px)
-        let pixels = Vec[u32].with_capacity(total)
+        let mut pixels = Vec[u32].with_capacity(total)
         let mut i: i64 = 0
         while i < total {
             pixels.push(0)
             i += 1
         }
-        let pstate = SlotMap[PresenterState].with_capacity(1)
-        let pstate_key = pstate.insert(PresenterState {
+        let pstate = BoundedVec[PresenterState].new(1)
+        let _ = pstate.try_push(PresenterState {
             width_px: width_px,
             height_px: height_px,
             scale: scale,
             caps: caps,
         })
+        let pool = PoolMgr.new(sizeof[BoundedSurfacePresenterInner](), 1)
+        let slot = pool.alloc_slot()
+        let p = unsafe { ptr.from_addr[*mut BoundedSurfacePresenterInner](builtin.lossy_to[usize](slot)) }
+        unsafe {
+            *p = BoundedSurfacePresenterInner {
+                pixels: move pixels,
+                inflight: SlotMap[InFlightEntry].with_capacity(builtin.lossy_to[i64](caps.max_in_flight) + 4),
+            }
+        }
         return Ok(BoundedSurfacePresenter {
-            pixels: pixels,
-            inflight: SlotMap[InFlightEntry].with_capacity(builtin.lossy_to[i64](caps.max_in_flight) + 4),
+            pool: pool,
+            ptr: p,
             pstate: pstate,
-            pstate_key: pstate_key,
         })
     }
 
     pub fn generation(self) -> u64 {
-        let st = self.pstate.get(self.pstate_key) ?? { return 0 }
-        return st.generation
+        if self.pstate.len() == 0 { return 0 }
+        return self.pstate.iter_get(0).generation
     }
 
     pub fn in_flight_count(self) -> u32 {
-        let st = self.pstate.get(self.pstate_key) ?? { return 0 }
-        return st.in_flight
+        if self.pstate.len() == 0 { return 0 }
+        return self.pstate.iter_get(0).in_flight
     }
 
     pub fn readback_count(self) -> u64 {
-        let st = self.pstate.get(self.pstate_key) ?? { return 0 }
-        return st.total_readback_count
+        if self.pstate.len() == 0 { return 0 }
+        return self.pstate.iter_get(0).total_readback_count
     }
 
     pub fn full_color_swizzle_count(self) -> u64 {
-        let st = self.pstate.get(self.pstate_key) ?? { return 0 }
-        return st.total_full_swizzles
+        if self.pstate.len() == 0 { return 0 }
+        return self.pstate.iter_get(0).total_full_swizzles
     }
 
     pub fn pending_full_repaint_reason(self) -> FullRepaintReason {
-        let st = self.pstate.get(self.pstate_key) ?? { return FullRepaintReason.None }
-        return st.pending_full_reason
+        if self.pstate.len() == 0 { return FullRepaintReason.None }
+        return self.pstate.iter_get(0).pending_full_reason
     }
 
     pub fn coalesced_dirty_rect(self) -> Option[DamageRectPx] {
-        let st = self.pstate.get(self.pstate_key) ?? { return None }
+        if self.pstate.len() == 0 { return None }
+        let st = self.pstate.iter_get(0)
         if !st.has_coalesced_dirty || st.coalesced_x1 <= st.coalesced_x0 || st.coalesced_y1 <= st.coalesced_y0 {
             return None
         }
@@ -256,7 +277,8 @@ impl BoundedSurfacePresenter {
     // Coalesce incoming invalidations when the bounded in-flight queue is busy.
     @io
     pub fn coalesce_busy_invalidation(self, rect: DamageRectPx, scroll_delta_px: i32) -> void {
-        if let Some(mut st) = self.pstate.get(self.pstate_key) {
+        if self.pstate.len() > 0 {
+            let mut st = self.pstate.iter_get(0)
             let rx1 = if rect.x + rect.width > st.width_px { st.width_px } else { rect.x + rect.width }
             let ry1 = if rect.y + rect.height > st.height_px { st.height_px } else { rect.y + rect.height }
             if rx1 > rect.x && ry1 > rect.y {
@@ -275,13 +297,14 @@ impl BoundedSurfacePresenter {
             }
             st.coalesced_scroll_px += scroll_delta_px
             st.coalesced_count += 1
-            let _ = self.pstate.set(self.pstate_key, st)
+            if let Ok(_) = self.pstate.replace(0, st) {}
         }
     }
 
     @io
     pub fn acquire_frame(self) -> Result[AcquiredFrame, HybridError] {
-        let mut st = self.pstate.get(self.pstate_key) ?? { return Err(HybridError.Inactive) }
+        if self.pstate.len() == 0 { return Err(HybridError.Inactive) }
+        let mut st = self.pstate.iter_get(0)
         if st.lost { return Err(HybridError.DeviceLost) }
         if st.in_flight >= st.caps.max_in_flight {
             return Err(HybridError.Busy)
@@ -291,7 +314,7 @@ impl BoundedSurfacePresenter {
         st.in_flight += 1
         let cur_gen = st.generation
         let reason = st.pending_full_reason
-        let key = self.inflight.insert_reserved(InFlightEntry {
+        let key = (unsafe { (*self.ptr).inflight }).insert_reserved(InFlightEntry {
             frame_id: fid,
             generation: cur_gen,
             telemetry: FrameTelemetry {
@@ -303,16 +326,19 @@ impl BoundedSurfacePresenter {
             },
         }) catch {
             st.in_flight -= 1
-            let _ = self.pstate.set(self.pstate_key, st)
+            if let Ok(_) = self.pstate.replace(0, st) {}
             return Err(HybridError.Busy)
         }
-        let _ = self.pstate.set(self.pstate_key, st)
+        let w_px = st.width_px
+        let h_px = st.height_px
+        let sc_val = st.scale
+        if let Ok(_) = self.pstate.replace(0, st) {}
         return Ok(AcquiredFrame {
             frame_id: fid,
             generation: cur_gen,
-            width_px: st.width_px,
-            height_px: st.height_px,
-            scale: st.scale,
+            width_px: w_px,
+            height_px: h_px,
+            scale: sc_val,
             required_full_repaint: reason,
             slot_key: key,
         })
@@ -346,14 +372,14 @@ impl BoundedSurfacePresenter {
         let orig = st.ring_origin_y % band_h
         if orig != 0 {
             let count = builtin.lossy_to[i64](band_h) * builtin.lossy_to[i64](st.width_px)
-            let tmp = Vec[u32].with_capacity(count)
+            let mut tmp = Vec[u32].with_capacity(count)
             let mut ry: u32 = 0
             while ry < band_h {
                 let py = BoundedSurfacePresenter.map_ring_y(st, st.ring_band_y0 + ry)
                 let row_off = builtin.lossy_to[i64](py) * builtin.lossy_to[i64](st.width_px)
                 let mut x: u32 = 0
                 while x < st.width_px {
-                    tmp.push(self.pixels.index_get(row_off + builtin.lossy_to[i64](x)))
+                    tmp.push((unsafe { (*self.ptr).pixels }).index_get(row_off + builtin.lossy_to[i64](x)))
                     x += 1
                 }
                 ry += 1
@@ -361,10 +387,10 @@ impl BoundedSurfacePresenter {
             let dst_base = builtin.lossy_to[i64](st.ring_band_y0) * builtin.lossy_to[i64](st.width_px)
             let mut idx: i64 = 0
             while idx < count {
-                let _ = self.pixels.set(dst_base + idx, tmp.index_get(idx))
+                let _ = (unsafe { (*self.ptr).pixels }).set(dst_base + idx, tmp.index_get(idx))
                 idx += 1
             }
-            tmp.destroy()
+            tmp.drop()
         }
         st.ring_active = false
         st.ring_origin_y = 0
@@ -387,12 +413,13 @@ impl BoundedSurfacePresenter {
         rect_pixels_rgba8: Option[Vec[u32]],
         rect_solid_colors_rgba8: []u32,
     ) -> Result[FrameReceipt, HybridError] {
-        let mut st = self.pstate.get(self.pstate_key) ?? { return Err(HybridError.Inactive) }
+        if self.pstate.len() == 0 { return Err(HybridError.Inactive) }
+        let mut st = self.pstate.iter_get(0)
         if st.lost { return Err(HybridError.DeviceLost) }
         if acq.generation != st.generation {
             return Err(HybridError.StaleGeneration)
         }
-        let mut entry = self.inflight.get(acq.slot_key) ?? { return Err(HybridError.StaleGeneration) }
+        let mut entry = bsp_get_inflight(unsafe { (*self.ptr).inflight }, acq.slot_key) ?? { return Err(HybridError.StaleGeneration) }
         if entry.frame_id != acq.frame_id || entry.submitted {
             return Err(HybridError.StaleGeneration)
         }
@@ -467,7 +494,7 @@ impl BoundedSurfacePresenter {
                             }
                             pack_surface_pixel(raw_rgba, st.caps.target_format)
                         }
-                        let _ = self.pixels.set(dst_row + builtin.lossy_to[i64](x), packed)
+                        let _ = (unsafe { (*self.ptr).pixels }).set(dst_row + builtin.lossy_to[i64](x), packed)
                         x += 1
                     }
                     y += 1
@@ -503,12 +530,13 @@ impl BoundedSurfacePresenter {
         entry.submitted = true
         entry.submit_mono_ns = submit_mono_ns
         entry.telemetry = telemetry
-        let _ = self.inflight.set(acq.slot_key, entry)
-        let _ = self.pstate.set(self.pstate_key, st)
+        let _ = (unsafe { (*self.ptr).inflight }).set(acq.slot_key, entry)
+        let st_gen = st.generation
+        if let Ok(_) = self.pstate.replace(0, st) {}
 
         return Ok(FrameReceipt {
             frame_id: acq.frame_id,
-            generation: st.generation,
+            generation: st_gen,
             status: FramePresentStatus.Submitted,
             submit_mono_ns: submit_mono_ns,
             present_mono_ns: 0,
@@ -523,8 +551,9 @@ impl BoundedSurfacePresenter {
     pub fn retire_frame(
         self, acq: AcquiredFrame, observed_present_ns: u64, dropped: bool,
     ) -> Result[FrameReceipt, HybridError] {
-        let mut st = self.pstate.get(self.pstate_key) ?? { return Err(HybridError.Inactive) }
-        let entry = self.inflight.remove(acq.slot_key) ?? { return Err(HybridError.StaleGeneration) }
+        if self.pstate.len() == 0 { return Err(HybridError.Inactive) }
+        let mut st = self.pstate.iter_get(0)
+        let entry = (unsafe { (*self.ptr).inflight }).remove(acq.slot_key) ?? { return Err(HybridError.StaleGeneration) }
         if acq.generation == st.generation && st.in_flight > 0 {
             st.in_flight -= 1
         }
@@ -544,7 +573,7 @@ impl BoundedSurfacePresenter {
             full_color_swizzle_count: st.total_full_swizzles,
             ..entry.telemetry
         }
-        let _ = self.pstate.set(self.pstate_key, st)
+        if let Ok(_) = self.pstate.replace(0, st) {}
         return Ok(FrameReceipt {
             frame_id: entry.frame_id,
             generation: entry.generation,
@@ -560,7 +589,8 @@ impl BoundedSurfacePresenter {
         if width_px == 0 || height_px == 0 || scale <= 0.0 {
             return Err(HybridError.InvalidSize)
         }
-        let mut st = self.pstate.get(self.pstate_key) ?? { return Err(HybridError.Inactive) }
+        if self.pstate.len() == 0 { return Err(HybridError.Inactive) }
+        let mut st = self.pstate.iter_get(0)
         st.width_px = width_px
         st.height_px = height_px
         st.scale = scale
@@ -572,41 +602,44 @@ impl BoundedSurfacePresenter {
         st.ring_band_y1 = 0
         st.pending_full_reason = FullRepaintReason.ResizeOrScale
         let total = builtin.lossy_to[i64](width_px) * builtin.lossy_to[i64](height_px)
-        self.pixels.clear()
+        (unsafe { (*self.ptr).pixels }).clear()
         let mut i: i64 = 0
         while i < total {
-            self.pixels.push(0)
+            (unsafe { (*self.ptr).pixels }).push(0)
             i += 1
         }
         let new_gen = st.generation
-        let _ = self.pstate.set(self.pstate_key, st)
+        if let Ok(_) = self.pstate.replace(0, st) {}
         return Ok(new_gen)
     }
 
     @io
     pub fn notify_occlusion_exposed(self) -> void {
-        if let Some(mut st) = self.pstate.get(self.pstate_key) {
+        if self.pstate.len() > 0 {
+            let mut st = self.pstate.iter_get(0)
             if st.pending_full_reason == FullRepaintReason.None {
                 st.pending_full_reason = FullRepaintReason.OcclusionExposed
-                let _ = self.pstate.set(self.pstate_key, st)
+                if let Ok(_) = self.pstate.replace(0, st) {}
             }
         }
     }
 
     @io
     pub fn notify_device_lost(self) -> void {
-        if let Some(mut st) = self.pstate.get(self.pstate_key) {
+        if self.pstate.len() > 0 {
+            let mut st = self.pstate.iter_get(0)
             st.lost = true
             st.in_flight = 0
             st.ring_active = false
             st.ring_origin_y = 0
-            let _ = self.pstate.set(self.pstate_key, st)
+            if let Ok(_) = self.pstate.replace(0, st) {}
         }
     }
 
     @io
     pub fn recover_device(self) -> Result[u64, HybridError] {
-        let mut st = self.pstate.get(self.pstate_key) ?? { return Err(HybridError.Inactive) }
+        if self.pstate.len() == 0 { return Err(HybridError.Inactive) }
+        let mut st = self.pstate.iter_get(0)
         st.lost = false
         st.generation += 1
         st.in_flight = 0
@@ -614,12 +647,12 @@ impl BoundedSurfacePresenter {
         st.ring_origin_y = 0
         st.pending_full_reason = FullRepaintReason.DeviceRecreated
         let mut i: i64 = 0
-        while i < self.pixels.len() {
-            let _ = self.pixels.set(i, 0)
+        while i < (unsafe { (*self.ptr).pixels }).len() {
+            let _ = (unsafe { (*self.ptr).pixels }).set(i, 0)
             i += 1
         }
         let new_gen = st.generation
-        let _ = self.pstate.set(self.pstate_key, st)
+        if let Ok(_) = self.pstate.replace(0, st) {}
         return Ok(new_gen)
     }
 
@@ -627,17 +660,18 @@ impl BoundedSurfacePresenter {
     // Unrolls ring seam and converts target format to RGBA8, incrementing readback telemetry.
     @io
     pub fn explicit_readback_rgba8(self) -> Result[Vec[u32], HybridError] {
-        let mut st = self.pstate.get(self.pstate_key) ?? { return Err(HybridError.Inactive) }
+        if self.pstate.len() == 0 { return Err(HybridError.Inactive) }
+        let mut st = self.pstate.iter_get(0)
         if st.lost { return Err(HybridError.DeviceLost) }
         let total = builtin.lossy_to[i64](st.width_px) * builtin.lossy_to[i64](st.height_px)
-        let out = Vec[u32].with_capacity(total)
+        let mut out = Vec[u32].with_capacity(total)
         let mut y: u32 = 0
         while y < st.height_px {
             let py = BoundedSurfacePresenter.map_ring_y(st, y)
             let row_off = builtin.lossy_to[i64](py) * builtin.lossy_to[i64](st.width_px)
             let mut x: u32 = 0
             while x < st.width_px {
-                let raw = self.pixels.index_get(row_off + builtin.lossy_to[i64](x))
+                let raw = (unsafe { (*self.ptr).pixels }).index_get(row_off + builtin.lossy_to[i64](x))
                 out.push(unpack_surface_pixel_to_rgba8(raw, st.caps.target_format))
                 x += 1
             }
@@ -648,18 +682,17 @@ impl BoundedSurfacePresenter {
         if st.caps.target_format == SurfacePixelFormat.Bgra8Unorm {
             st.total_full_swizzles += 1
         }
-        let _ = self.pstate.set(self.pstate_key, st)
+        if let Ok(_) = self.pstate.replace(0, st) {}
         return Ok(out)
     }
 
     @io
     pub fn destroy(self) -> void {
-        let pixels = self.pixels
-        let inflight = self.inflight
-        let pstate = self.pstate
-        pixels.destroy()
-        inflight.destroy()
-        pstate.destroy()
+        self.pstate.destroy()
+        if builtin.addr(self.ptr) != 0 {
+            unsafe { builtin.drop_in_place[BoundedSurfacePresenterInner](*self.ptr) }
+        }
+        unsafe { self.pool.destroy() }
     }
 }
 
@@ -832,7 +865,7 @@ impl Placement {
         let paint = self.painter ?? { return Err(HybridError.UnsupportedComposition) }
         let tape = paint() catch { return Err(HybridError.PaintFailed) }
         if !self.mount.active() {
-            tape.destroy()
+            tape.drop()
             return Err(HybridError.Inactive)
         }
         return Ok(tape)

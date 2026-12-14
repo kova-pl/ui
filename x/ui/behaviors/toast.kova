@@ -3,7 +3,9 @@
 package x.ui.behaviors.toast
 
 import std.collections.{Vec}
+import std.mem.{PoolMgr}
 
+import x.ui.effects.{io}
 import x.ui.behaviors.focus.{DualFocusChannel}
 import x.ui.clock.{TimerHandle, UiClock}
 import x.ui.controller.{ChangeMeta}
@@ -63,40 +65,67 @@ struct ToastQueueState {
     expired_count: u64 = 0,
 }
 
+struct ToastQueueInner[T] {
+    visible: Vec[ToastRecord[T]],
+    waiting: Vec[ToastRecord[T]],
+}
+
 pub struct ToastQueue[T] {
     pub max_visible: i64 = 3,
     pub max_queued: i64 = 32,
-    state: Vec[ToastQueueState],
-    visible: Vec[ToastRecord[T]],
-    waiting: Vec[ToastRecord[T]],
+    state_pool: PoolMgr,
+    state_slot: i64,
+    pool: PoolMgr,
+    ptr: *mut ToastQueueInner[T],
 }
 
 impl[T] ToastQueue[T] {
     pub fn create(max_visible: i64, max_queued: i64) -> ToastQueue[T] {
         let vis_cap = if max_visible > 0 { max_visible } else { 1 }
         let queue_cap = if max_queued >= 0 { max_queued } else { 0 }
-        let state = Vec[ToastQueueState].with_capacity(1)
-        state.push(ToastQueueState {})
+        let state_pool = PoolMgr.new(sizeof[ToastQueueState](), 1)
+        let state_slot = state_pool.alloc_slot()
+        unsafe { ptr_store[ToastQueueState](state_slot, 0, ToastQueueState {}) }
+        let pool = PoolMgr.new(sizeof[ToastQueueInner[T]](), 1)
+        let slot = pool.alloc_slot()
+        let p = unsafe { ptr.from_addr[*mut ToastQueueInner[T]](builtin.lossy_to[usize](slot)) }
+        unsafe {
+            *p = ToastQueueInner[T] {
+                visible: Vec[ToastRecord[T]].with_capacity(vis_cap),
+                waiting: Vec[ToastRecord[T]].new(),
+            }
+        }
         return ToastQueue[T] {
             max_visible: vis_cap,
             max_queued: queue_cap,
-            state: state,
-            visible: Vec[ToastRecord[T]].with_capacity(vis_cap),
-            waiting: Vec[ToastRecord[T]].create(),
+            state_pool: state_pool,
+            state_slot: state_slot,
+            pool: pool,
+            ptr: p,
         }
     }
 
-    pub fn visible_count(self) -> i64 { return self.visible.len() }
+    @no_suspend
+    fn load_st(self) -> ToastQueueState {
+        return unsafe { ptr_load[ToastQueueState](self.state_slot, 0) }
+    }
 
-    pub fn queued_count(self) -> i64 { return self.waiting.len() }
+    @no_suspend
+    fn store_st(self, st: ToastQueueState) -> void {
+        unsafe { ptr_store[ToastQueueState](self.state_slot, 0, st) }
+    }
 
-    pub fn is_paused(self) -> bool { return self.state.index_get(0).paused }
+    pub fn visible_count(self) -> i64 { return unsafe { (*self.ptr).visible.len() } }
 
-    pub fn expired_count(self) -> u64 { return self.state.index_get(0).expired_count }
+    pub fn queued_count(self) -> i64 { return unsafe { (*self.ptr).waiting.len() } }
+
+    pub fn is_paused(self) -> bool { return self.load_st().paused }
+
+    pub fn expired_count(self) -> u64 { return self.load_st().expired_count }
 
     pub fn visible_at(self, index: i64) -> Option[ToastView[T]] {
-        if index < 0 || index >= self.visible.len() { return None }
-        let rec = self.visible.index_get(index)
+        if index < 0 || index >= unsafe { (*self.ptr).visible.len() } { return None }
+        let rec = unsafe { (*self.ptr).visible.index_get(index) }
         return Some(ToastView[T] {
             id: rec.id,
             severity: rec.severity,
@@ -118,16 +147,32 @@ impl[T] ToastQueue[T] {
     }
 
     @no_suspend
-    fn remove_record_at(records: Vec[ToastRecord[T]], index: i64) -> Option[ToastRecord[T]] {
-        let n = records.len()
+    fn remove_visible_at(self, index: i64) -> Option[ToastRecord[T]] {
+        let n = unsafe { (*self.ptr).visible.len() }
         if index < 0 || index >= n { return None }
-        let removed = records.index_get(index)
+        let removed = unsafe { (*self.ptr).visible.index_get(index) }
         let mut i = index
         while i + 1 < n {
-            let _ = records.set(i, records.index_get(i + 1))
+            let next_rec = unsafe { (*self.ptr).visible.index_get(i + 1) }
+            let _ = unsafe { (*self.ptr).visible.set(i, next_rec) }
             i += 1
         }
-        let _ = records.pop()
+        let _ = unsafe { (*self.ptr).visible.pop() }
+        return Some(removed)
+    }
+
+    @no_suspend
+    fn remove_waiting_at(self, index: i64) -> Option[ToastRecord[T]] {
+        let n = unsafe { (*self.ptr).waiting.len() }
+        if index < 0 || index >= n { return None }
+        let removed = unsafe { (*self.ptr).waiting.index_get(index) }
+        let mut i = index
+        while i + 1 < n {
+            let next_rec = unsafe { (*self.ptr).waiting.index_get(i + 1) }
+            let _ = unsafe { (*self.ptr).waiting.set(i, next_rec) }
+            i += 1
+        }
+        let _ = unsafe { (*self.ptr).waiting.pop() }
         return Some(removed)
     }
 
@@ -143,14 +188,14 @@ impl[T] ToastQueue[T] {
 
     @no_suspend
     fn arm_record[C: UiClock](self, clock: C, index: i64) -> void {
-        let state = self.state.index_get(0)
-        let mut rec = self.visible.index_get(index)
+        let state = self.load_st()
+        let mut rec = unsafe { (*self.ptr).visible.index_get(index) }
         if let Some(old_timer) = rec.timer {
             clock.cancel(old_timer)
             rec.timer = None
         }
         if state.paused || rec.sticky || rec.remaining_ms == 0 {
-            let _ = self.visible.set(index, rec)
+            let _ = unsafe { (*self.ptr).visible.set(index, rec) }
             return
         }
         let toast_id = rec.id
@@ -160,27 +205,27 @@ impl[T] ToastQueue[T] {
             self.expire_on_timer(clock, toast_id)
         },
         ))
-        let _ = self.visible.set(index, rec)
+        let _ = unsafe { (*self.ptr).visible.set(index, rec) }
     }
 
     @no_suspend
     fn promote_waiting[C: UiClock](self, clock: C) -> void {
-        while self.visible.len() < self.max_visible && !self.waiting.is_empty() {
-            let next = ToastQueue[T].remove_record_at(self.waiting, 0) ?? { return }
-            let idx = self.visible.len()
-            self.visible.push(next)
+        while unsafe { (*self.ptr).visible.len() } < self.max_visible && !unsafe { (*self.ptr).waiting.is_empty() } {
+            let next = self.remove_waiting_at(0) ?? { return }
+            let idx = unsafe { (*self.ptr).visible.len() }
+            unsafe { (*self.ptr).visible.push(next) }
             self.arm_record(clock, idx)
         }
     }
 
     @no_suspend
     fn expire_on_timer[C: UiClock](self, clock: C, toast_id: u64) -> void {
-        let idx = ToastQueue[T].find_by_id(self.visible, toast_id)
+        let idx = ToastQueue[T].find_by_id(unsafe { (*self.ptr).visible }, toast_id)
         if idx < 0 { return }
-        let _ = ToastQueue[T].remove_record_at(self.visible, idx)
-        let mut st = self.state.index_get(0)
+        let _ = self.remove_visible_at(idx)
+        let mut st = self.load_st()
         st.expired_count += 1
-        let _ = self.state.set(0, st)
+        self.store_st(st)
         self.promote_waiting(clock)
     }
 
@@ -189,36 +234,38 @@ impl[T] ToastQueue[T] {
         let duration = spec.duration_ms ?? spec.severity.default_duration_ms()
         let sticky = duration == 0
         if spec.dedupe_key.len() > 0 {
-            let vis_idx = ToastQueue[T].find_by_dedupe(self.visible, spec.dedupe_key)
+            let vis_idx = ToastQueue[T].find_by_dedupe(unsafe { (*self.ptr).visible }, spec.dedupe_key)
             if vis_idx >= 0 {
-                let mut existing = self.visible.index_get(vis_idx)
+                let mut existing = unsafe { (*self.ptr).visible.index_get(vis_idx) }
+                let ex_id = existing.id
                 existing.payload = spec.payload
                 existing.severity = spec.severity
                 existing.remaining_ms = duration
                 existing.sticky = sticky
-                let _ = self.visible.set(vis_idx, existing)
+                let _ = unsafe { (*self.ptr).visible.set(vis_idx, existing) }
                 self.arm_record(clock, vis_idx)
-                return Some(existing.id)
+                return Some(ex_id)
             }
-            let wait_idx = ToastQueue[T].find_by_dedupe(self.waiting, spec.dedupe_key)
+            let wait_idx = ToastQueue[T].find_by_dedupe(unsafe { (*self.ptr).waiting }, spec.dedupe_key)
             if wait_idx >= 0 {
-                let mut queued = self.waiting.index_get(wait_idx)
+                let mut queued = unsafe { (*self.ptr).waiting.index_get(wait_idx) }
+                let q_id = queued.id
                 queued.payload = spec.payload
                 queued.severity = spec.severity
                 queued.remaining_ms = duration
                 queued.sticky = sticky
-                let _ = self.waiting.set(wait_idx, queued)
-                return Some(queued.id)
+                let _ = unsafe { (*self.ptr).waiting.set(wait_idx, queued) }
+                return Some(q_id)
             }
         }
 
-        if self.visible.len() >= self.max_visible && self.waiting.len() >= self.max_queued {
+        if unsafe { (*self.ptr).visible.len() } >= self.max_visible && unsafe { (*self.ptr).waiting.len() } >= self.max_queued {
             return None
         }
-        let mut st = self.state.index_get(0)
+        let mut st = self.load_st()
         let id = st.next_id
         st.next_id += 1
-        let _ = self.state.set(0, st)
+        self.store_st(st)
 
         let record = ToastRecord[T] {
             id: id,
@@ -229,26 +276,26 @@ impl[T] ToastQueue[T] {
             started_at_ms: clock.now_ms(),
             sticky: sticky,
         }
-        if self.visible.len() < self.max_visible {
-            let idx = self.visible.len()
-            self.visible.push(record)
+        if unsafe { (*self.ptr).visible.len() } < self.max_visible {
+            let idx = unsafe { (*self.ptr).visible.len() }
+            unsafe { (*self.ptr).visible.push(record) }
             self.arm_record(clock, idx)
         } else {
-            self.waiting.push(record)
+            unsafe { (*self.ptr).waiting.push(record) }
         }
         return Some(id)
     }
 
     pub fn pause[C: UiClock](self, clock: C) -> bool {
-        let mut st = self.state.index_get(0)
+        let mut st = self.load_st()
         if st.paused { return false }
         let now = clock.now_ms()
         st.paused = true
         st.paused_at_ms = now
-        let _ = self.state.set(0, st)
+        self.store_st(st)
         let mut i = 0
-        while i < self.visible.len() {
-            let mut rec = self.visible.index_get(i)
+        while i < unsafe { (*self.ptr).visible.len() } {
+            let mut rec = unsafe { (*self.ptr).visible.index_get(i) }
             if let Some(handle) = rec.timer {
                 clock.cancel(handle)
                 rec.timer = None
@@ -261,19 +308,19 @@ impl[T] ToastQueue[T] {
                     builtin.lossy_to[u64](1)
                 }
             }
-            let _ = self.visible.set(i, rec)
+            let _ = unsafe { (*self.ptr).visible.set(i, rec) }
             i += 1
         }
         return true
     }
 
     pub fn resume[C: UiClock](self, clock: C) -> bool {
-        let mut st = self.state.index_get(0)
+        let mut st = self.load_st()
         if !st.paused { return false }
         st.paused = false
-        let _ = self.state.set(0, st)
+        self.store_st(st)
         let mut i = 0
-        while i < self.visible.len() {
+        while i < unsafe { (*self.ptr).visible.len() } {
             self.arm_record(clock, i)
             i += 1
         }
@@ -311,18 +358,18 @@ impl[T] ToastQueue[T] {
         if let.EscapeKey = change.reason {
             if focus.human().composing { return false }
         }
-        let vis_idx = ToastQueue[T].find_by_id(self.visible, toast_id)
+        let vis_idx = ToastQueue[T].find_by_id(unsafe { (*self.ptr).visible }, toast_id)
         if vis_idx >= 0 {
-            let removed = self.visible.remove(vis_idx) ?? { return false }
+            let removed = unsafe { (*self.ptr).visible.remove(vis_idx) } ?? { return false }
             if let Some(handle) = removed.timer {
                 clock.cancel(handle)
             }
             self.promote_waiting(clock)
             return true
         }
-        let wait_idx = ToastQueue[T].find_by_id(self.waiting, toast_id)
+        let wait_idx = ToastQueue[T].find_by_id(unsafe { (*self.ptr).waiting }, toast_id)
         if wait_idx >= 0 {
-            let _ = self.waiting.remove(wait_idx)
+            let _ = unsafe { (*self.ptr).waiting.remove(wait_idx) }
             return true
         }
         return false
@@ -330,22 +377,21 @@ impl[T] ToastQueue[T] {
 
     @io
     pub fn clear[C: UiClock](self, clock: C) -> void {
-        while let Some(rec) = self.visible.pop() {
+        while let Some(rec) = unsafe { (*self.ptr).visible.pop() } {
             if let Some(handle) = rec.timer {
                 clock.cancel(handle)
             }
         }
-        self.waiting.clear()
+        unsafe { (*self.ptr).waiting.clear() }
     }
 
     @io
     pub fn destroy[C: UiClock](self, clock: C) -> void {
         self.clear(clock)
-        let visible = self.visible
-        let waiting = self.waiting
-        let state = self.state
-        visible.destroy()
-        waiting.destroy()
-        state.destroy()
+        if builtin.addr(self.ptr) != 0 {
+            unsafe { builtin.drop_in_place[ToastQueueInner[T]](*self.ptr) }
+        }
+        unsafe { self.pool.destroy() }
+        unsafe { self.state_pool.destroy() }
     }
 }
