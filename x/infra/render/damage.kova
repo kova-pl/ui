@@ -41,7 +41,7 @@ import x.infra.render.tape.{
     OP_TRANSLATE,
     TapeError,
     TapeRect,
-    tape_read_u32,
+    tape_read_u32_slice,
     tape_resolve_word,
 }
 
@@ -259,7 +259,8 @@ fn dmg_unite_rect(a: TapeRect, b: TapeRect) -> TapeRect {
     return TapeRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
 }
 
-pub fn coalesce_damage_rect(damage: Vec[TapeRect], mut rect: TapeRect) -> void {
+@io
+pub fn coalesce_damage_rect(mut damage: Vec[TapeRect], mut rect: TapeRect) -> void {
     let z: f32 = 0.0
     if rect.w <= z || rect.h <= z { return }
     let mut merged = true
@@ -301,8 +302,9 @@ struct DmgTrackState {
     shadow_changed: bool = false,
 }
 
+@io
 fn dmg_emit_box_with_state(
-    damage: Vec[TapeRect],
+    mut damage: Vec[TapeRect],
     viewport: TapeRect,
     st: DmgTrackState,
     bx: DmgBox,
@@ -329,28 +331,28 @@ fn dmg_emit_box_with_state(
         h: dmg_ceil(y1) - dmg_floor(y0),
     }
     let clipped = dmg_intersect_rect(viewport, dmg_intersect_rect(st.clip, raw))
-    coalesce_damage_rect(damage, clipped)
+    coalesce_damage_rect(mut damage, clipped)
 }
 
-fn dmg_outline_bounds(buf: Bytes, start: i64, blen: i64, m: DmgAffine, ox: f32, oy: f32) -> Result[DmgBox, TapeError] {
+fn dmg_outline_bounds(buf: []u8, start: i64, blen: i64, m: DmgAffine, ox: f32, oy: f32) -> Result[DmgBox, TapeError] {
     let mut bx = DmgBox {}
     let mut pos = start
     let end = start + blen
     while pos < end {
-        let vb = buf.at(pos) ?? 255
+        let vb = if pos >= 0 && pos < buf.len() { buf[pos] } else { 255 }
         pos = pos + 1
         let nf: i64 = if vb == 0 || vb == 1 { 2 } else if vb == 2 { 6 } else if vb == 3 { 0 } else { return Err(TapeError.InvalidTape) }
         if pos + nf * 4 > end { return Err(TapeError.InvalidTape) }
         if nf == 2 {
-            let px = ox + builtin.bitcast[f32](tape_read_u32(buf, pos)?)
-            let py = oy + builtin.bitcast[f32](tape_read_u32(buf, pos + 4)?)
+            let px = ox + builtin.bitcast[f32](try tape_read_u32_slice(buf, pos))
+            let py = oy + builtin.bitcast[f32](try tape_read_u32_slice(buf, pos + 4))
             let (wx, wy) = dmg_map_pt(m, px, py)
             bx = dmg_box_add_pt(bx, wx, wy)
         } else if nf == 6 {
             let mut k: i64 = 0
             while k < 3 {
-                let px = ox + builtin.bitcast[f32](tape_read_u32(buf, pos + k * 8)?)
-                let py = oy + builtin.bitcast[f32](tape_read_u32(buf, pos + k * 8 + 4)?)
+                let px = ox + builtin.bitcast[f32](try tape_read_u32_slice(buf, pos + k * 8))
+                let py = oy + builtin.bitcast[f32](try tape_read_u32_slice(buf, pos + k * 8 + 4))
                 let (wx, wy) = dmg_map_pt(m, px, py)
                 bx = dmg_box_add_pt(bx, wx, wy)
                 k = k + 1
@@ -363,22 +365,30 @@ fn dmg_outline_bounds(buf: Bytes, start: i64, blen: i64, m: DmgAffine, ox: f32, 
 
 /// Computes single-pass analytical damage between `before_slots` and `after_slots`.
 /// When `full_damage` is true (initial frame or structure reset), emits damage for every draw call.
+fn copy_track_state(s: DmgTrackState) -> DmgTrackState {
+    return DmgTrackState {
+        m: s.m, clip: s.clip, line_w: s.line_w,
+        sh_a: s.sh_a, sh_dx: s.sh_dx, sh_dy: s.sh_dy, sh_blur: s.sh_blur,
+        m_changed: s.m_changed, clip_changed: s.clip_changed,
+        fill_changed: s.fill_changed, stroke_changed: s.stroke_changed,
+        width_changed: s.width_changed, shadow_changed: s.shadow_changed,
+    }
+}
+
+@io
 fn dmg_compute_impl(
-    tape: Bytes,
+    tape_s: []u8,
     before_slots: []f32,
     after_slots: []f32,
     viewport: TapeRect,
     full_damage: bool,
 ) -> Result[Vec[TapeRect], TapeError] {
-    let out = Vec[TapeRect].new()
+    let mut out = Vec[TapeRect].new()
     let mut st0 = DmgTrackState { clip: viewport }
     let mut st1 = DmgTrackState { clip: viewport }
-    let stack0 = Vec[DmgTrackState].new()
-    defer stack0.destroy()
-    let stack1 = Vec[DmgTrackState].new()
-    defer stack1.destroy()
-    let mask_changed_stack = Vec[bool].new()
-    defer mask_changed_stack.destroy()
+    let mut stack0 = Vec[DmgTrackState].new()
+    let mut stack1 = Vec[DmgTrackState].new()
+    let mut mask_changed_stack = Vec[bool].new()
 
     let mut path0 = DmgBox {}
     let mut path1 = DmgBox {}
@@ -393,27 +403,26 @@ fn dmg_compute_impl(
     let mut v1: [7]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
     let mut pos: i64 = 0
-    let end = tape.len()
+    let end = tape_s.len()
     let one_u32: u32 = 1
 
     while pos < end {
-        let hdr = tape_read_u32(tape, pos) catch err { out.destroy(); return Err(err) }
+        let hdr = try tape_read_u32_slice(tape_s, pos)
         pos = pos + 4
         let op: u32 = hdr & 255
         let argc: i64 = builtin.to[i64]((hdr >> 8) & 255)
         let amask: u32 = (hdr >> 16) & 255
         if argc > 7 || pos + argc * 4 > end {
-            out.destroy()
             return Err(TapeError.InvalidTape)
         }
         let mut op_changed = full_damage
         let mut ai: i64 = 0
         while ai < argc {
-            let w = tape_read_u32(tape, pos + ai * 4) catch err { out.destroy(); return Err(err) }
+            let w = try tape_read_u32_slice(tape_s, pos + ai * 4)
             let is_a = (amask & (one_u32 << builtin.lossy_to[u32](ai))) != 0
-            let a_val = tape_resolve_word(w, is_a, after_slots) catch err { out.destroy(); return Err(err) }
+            let a_val = try tape_resolve_word(w, is_a, after_slots)
             let b_val = if full_damage { a_val } else {
-                tape_resolve_word(w, is_a, before_slots) catch err { out.destroy(); return Err(err) }
+                try tape_resolve_word(w, is_a, before_slots)
             }
             v0[ai] = b_val
             v1[ai] = a_val
@@ -477,7 +486,7 @@ fn dmg_compute_impl(
         } else if op == OP_CLOSE_PATH {
             if op_changed { path_changed = true }
         } else if op == OP_SAVE {
-            stack0.push(st0); stack1.push(st1)
+            stack0.push(copy_track_state(st0)); stack1.push(copy_track_state(st1))
         } else if op == OP_RESTORE {
             if stack0.len() > 0 { st0 = stack0.pop() ?? st0 }
             if stack1.len() > 0 { st1 = stack1.pop() ?? st1 }
@@ -535,20 +544,20 @@ fn dmg_compute_impl(
         } else if op == OP_FILL {
             let affected = full_damage || mask_dirty || op_changed || path_changed || st1.clip_changed || st1.fill_changed || st1.shadow_changed
             if affected {
-                if !full_damage { dmg_emit_box_with_state(out, viewport, st0, path0, false) }
-                dmg_emit_box_with_state(out, viewport, st1, path1, false)
+                if !full_damage { dmg_emit_box_with_state(mut out, viewport, copy_track_state(st0), path0, false) }
+                dmg_emit_box_with_state(mut out, viewport, copy_track_state(st1), path1, false)
             }
         } else if op == OP_STROKE {
             let affected = full_damage || mask_dirty || path_changed || st1.m_changed || st1.clip_changed || st1.width_changed || st1.stroke_changed || st1.shadow_changed
             if affected {
-                if !full_damage && st0.line_w > 0.0 { dmg_emit_box_with_state(out, viewport, st0, path0, true) }
-                if st1.line_w > 0.0 { dmg_emit_box_with_state(out, viewport, st1, path1, true) }
+                if !full_damage && st0.line_w > 0.0 { dmg_emit_box_with_state(mut out, viewport, copy_track_state(st0), path0, true) }
+                if st1.line_w > 0.0 { dmg_emit_box_with_state(mut out, viewport, copy_track_state(st1), path1, true) }
             }
         } else if op == OP_DRAW_TEXT {
-            let tl = builtin.to[i64](tape_read_u32(tape, pos) catch err { out.destroy(); return Err(err) })
-            let fl = builtin.to[i64](tape_read_u32(tape, pos + 4) catch err { out.destroy(); return Err(err) })
+            let tl = builtin.to[i64](try tape_read_u32_slice(tape_s, pos))
+            let fl = builtin.to[i64](try tape_read_u32_slice(tape_s, pos + 4))
             pos = pos + 8
-            if pos + tl + fl > end { out.destroy(); return Err(TapeError.InvalidTape) }
+            if pos + tl + fl > end { return Err(TapeError.InvalidTape) }
             pos = pos + tl + fl
             let affected = full_damage || mask_dirty || op_changed || st1.m_changed || st1.clip_changed || st1.fill_changed || st1.shadow_changed
             if affected && tl > 0 {
@@ -556,77 +565,77 @@ fn dmg_compute_impl(
                 let w1 = builtin.lossy_to[f32](tl) * v1[2] * 0.75 + 4.0
                 if !full_damage {
                     let b0 = dmg_box_add_rect(DmgBox {}, st0.m, v0[0] - 2.0, v0[1] - v0[2] * 1.2, w0, v0[2] * 1.6)
-                    dmg_emit_box_with_state(out, viewport, st0, b0, false)
+                    dmg_emit_box_with_state(mut out, viewport, copy_track_state(st0), b0, false)
                 }
                 let b1 = dmg_box_add_rect(DmgBox {}, st1.m, v1[0] - 2.0, v1[1] - v1[2] * 1.2, w1, v1[2] * 1.6)
-                dmg_emit_box_with_state(out, viewport, st1, b1, false)
+                dmg_emit_box_with_state(mut out, viewport, copy_track_state(st1), b1, false)
             }
         } else if op == OP_DRAW_PARAGRAPH_SPAN {
-            let blen = builtin.to[i64](tape_read_u32(tape, pos) catch err { out.destroy(); return Err(err) })
+            let blen = builtin.to[i64](try tape_read_u32_slice(tape_s, pos))
             pos = pos + 4
-            if pos + blen > end { out.destroy(); return Err(TapeError.InvalidTape) }
+            if pos + blen > end { return Err(TapeError.InvalidTape) }
             let affected = full_damage || mask_dirty || op_changed || st1.m_changed || st1.clip_changed || st1.shadow_changed
             if affected && blen > 0 {
                 if !full_damage {
-                    let b0 = dmg_outline_bounds(tape, pos, blen, st0.m, v0[0], v0[1]) catch err { out.destroy(); return Err(err) }
-                    dmg_emit_box_with_state(out, viewport, st0, b0, false)
+                    let b0 = try dmg_outline_bounds(tape_s, pos, blen, st0.m, v0[0], v0[1])
+                    dmg_emit_box_with_state(mut out, viewport, copy_track_state(st0), b0, false)
                 }
-                let b1 = dmg_outline_bounds(tape, pos, blen, st1.m, v1[0], v1[1]) catch err { out.destroy(); return Err(err) }
-                dmg_emit_box_with_state(out, viewport, st1, b1, false)
+                let b1 = try dmg_outline_bounds(tape_s, pos, blen, st1.m, v1[0], v1[1])
+                dmg_emit_box_with_state(mut out, viewport, copy_track_state(st1), b1, false)
             }
             pos = pos + blen
         } else if op == OP_DRAW_BITMAP {
-            let bw = builtin.to[i64](tape_read_u32(tape, pos) catch err { out.destroy(); return Err(err) })
-            let bh = builtin.to[i64](tape_read_u32(tape, pos + 4) catch err { out.destroy(); return Err(err) })
+            let bw = builtin.to[i64](try tape_read_u32_slice(tape_s, pos))
+            let bh = builtin.to[i64](try tape_read_u32_slice(tape_s, pos + 4))
             pos = pos + 8
             let nb = bw * bh * 4
-            if pos + nb > end { out.destroy(); return Err(TapeError.InvalidTape) }
+            if pos + nb > end { return Err(TapeError.InvalidTape) }
             pos = pos + nb
             let affected = full_damage || mask_dirty || op_changed || st1.m_changed || st1.clip_changed || st1.shadow_changed
             if affected {
                 if !full_damage {
                     let b0 = dmg_box_add_rect(DmgBox {}, st0.m, v0[0], v0[1], v0[2], v0[3])
-                    dmg_emit_box_with_state(out, viewport, st0, b0, false)
+                    dmg_emit_box_with_state(mut out, viewport, copy_track_state(st0), b0, false)
                 }
                 let b1 = dmg_box_add_rect(DmgBox {}, st1.m, v1[0], v1[1], v1[2], v1[3])
-                dmg_emit_box_with_state(out, viewport, st1, b1, false)
+                dmg_emit_box_with_state(mut out, viewport, copy_track_state(st1), b1, false)
             }
         } else if op == OP_PUSH_LINEAR_MASK {
-            stack0.push(st0); stack1.push(st1)
+            stack0.push(copy_track_state(st0)); stack1.push(copy_track_state(st1))
             mask_changed_stack.push(op_changed || st1.m_changed)
             last_grad_target = 3
         } else if op == OP_POP_MASK {
-            if mask_changed_stack.len() == 0 { out.destroy(); return Err(TapeError.InvalidTape) }
+            if mask_changed_stack.len() == 0 { return Err(TapeError.InvalidTape) }
             let _ = mask_changed_stack.pop()
             if stack0.len() > 0 { st0 = stack0.pop() ?? st0 }
             if stack1.len() > 0 { st1 = stack1.pop() ?? st1 }
         } else {
-            out.destroy()
             return Err(TapeError.InvalidTape)
         }
     }
     if mask_changed_stack.len() != 0 {
-        out.destroy()
         return Err(TapeError.InvalidTape)
     }
     return Ok(out)
 }
 
+@io
 pub fn compute_tape_damage_rects(
     tape: Bytes,
     before_slots: []f32,
     after_slots: []f32,
     viewport: TapeRect,
 ) -> Result[Vec[TapeRect], TapeError] {
-    return dmg_compute_impl(tape, before_slots, after_slots, viewport, false)
+    return dmg_compute_impl(tape.as_slice(), before_slots, after_slots, viewport, false)
 }
 
+@io
 pub fn compute_initial_tape_damage(
     tape: Bytes,
     slots: []f32,
     viewport: TapeRect,
 ) -> Result[Vec[TapeRect], TapeError] {
-    return dmg_compute_impl(tape, slots, slots, viewport, true)
+    return dmg_compute_impl(tape.as_slice(), slots, slots, viewport, true)
 }
 
 
