@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-KOVA_PATH = ROOT / "x/infra/ui_drawn/hybrid_chart_slice.kova"
+KOVA_PATH = ROOT / "examples/hybrid_chart/hybrid_chart_slice.kova"
 CONTRACT_PATH = ROOT / "contracts/app-infra/u2-hybrid-chart-slice/hybrid-chart-slice.v1.json"
 ADR_PATH = ROOT / "contracts/app-infra/u2-hybrid-chart-slice/ADR-U2-hybrid-chart-slice.md"
 
@@ -27,7 +27,7 @@ class TestU2Contract(unittest.TestCase):
         self.assertGreaterEqual(len(self.contract["negative_cases"]), 2)
 
     def test_kova_symbols_and_no_foreign_build_calls(self):
-        self.assertIn("package x.infra.ui_drawn", self.kova_src)
+        self.assertIn("package examples.hybrid_chart.hybrid_chart_slice", self.kova_src)
         self.assertIn('LINEAR_ISSUE: String = "KOV-945"', self.kova_src)
         for sym in ['FocusRingTarget', 'HybridSliceState', 'next_tab_target']:
             self.assertIn(sym, self.kova_src)
