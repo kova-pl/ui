@@ -18,7 +18,7 @@ See [Desktop SDK v1](docs/desktop-sdk.md) for the installed consumer, capability
 
 ## Agent quick start
 
-Use a matching dev/0.4.6 compiler and SDK. From the checkout root, build the
+Use a matching `dev/0.4.6` (`kova 0.5.0-breaking`) compiler and SDK. From the checkout root, build the
 tools, write a small component and inspect its first simulated frame.
 
 ```sh
@@ -109,7 +109,7 @@ edit latency only from instrumented runs with the workload and build ID.
 ## Desktop Build & Verification
 
 Run the desktop build from the repository root with a compatible Kova SDK
-(dev/0.4.6 dialect). Keep the compiler and SDK on the same version.
+(`dev/0.4.6` / `kova 0.5.0-breaking` dialect). Keep the compiler and SDK on the same version.
 
 ```sh
 export PATH="$KOVA_SDK_DIR/bin:$PATH"

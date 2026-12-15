@@ -1,0 +1,312 @@
+//! Regression gate suite for KOV-1515:
+//! 1. Controller[T] async epoch fence (`stale_mutation`) & post-destroy write/cancel rejection (`unmounted`).
+//! 2. Default-enabled W1229 accessibility lint on bare interactive `View`/`Row`.
+//! 3. Runtime duplicate `UiKey` diagnostic (`E_UI_DUPLICATE_KEY`) in both `Each` and `VirtualList`.
+//! 4. Bounded reactive flush depth cycle error (`E_UI_FLUSH_LIMIT`) in `x/ui/reactive.kova`.
+
+package tests.pure_kova.test_kov1515_guards
+
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+import std.process.{current_args}
+import std.text.{contains}
+import x.tooling.dev_server.{DevCompileResult, run_dev_with_compiler}
+import x.tooling.fmt.{run_cmd}
+import x.tooling.lint.{lint_source_text}
+import x.ui.{
+    ChangeMeta, ChangeReason, Controller, Each, EachProps, ListItems, MAX_FLUSH_DEPTH,
+    ReactiveGraph, Rx, SignalHandle, Text, TextProps, TrackCtx, UiNode, VirtualList,
+    VirtualListProps, WriteCtx,
+}
+import x.ui.vocab.{VocabFormatMode, parse_vocab_cli_args, render_vocab_cli}
+
+fn test_controller_epoch_and_destroy_fence() -> void {
+    let meta = ChangeMeta.programmatic(ChangeReason.ActionResolved, true)
+    let ctrl = Controller[i64].create(10, None, None)
+    assert_eq(ctrl.current_epoch(), builtin.lossy_to[u64](0))
+
+    let stale = ctrl.issue_epoch()
+    assert_eq(stale.epoch(), builtin.lossy_to[u64](1))
+    let latest = ctrl.issue_epoch()
+    assert_eq(latest.epoch(), builtin.lossy_to[u64](2))
+    assert_eq(ctrl.current_epoch(), builtin.lossy_to[u64](2))
+
+    match latest.apply_change_at_epoch(20, meta) {
+        Ok(_) => {},
+        Err(msg) => assert_msg(false, "latest epoch rejected: " + msg),
+    }
+    assert_eq(ctrl.value(), 20)
+
+    // Slow async callback with stale epoch must be rejected without clobbering newer state.
+    match stale.apply_change_at_epoch(99, meta) {
+        Ok(_) => assert_msg(false, "stale epoch write must be rejected"),
+        Err(msg) => assert_eq(msg, "stale_mutation"),
+    }
+    assert_eq(ctrl.value(), 20)
+
+    // Destroy invalidates epoch and blocks all in-flight tickets cleanly without dangling access.
+    let inflight_a = ctrl.issue_epoch()
+    let inflight_b = ctrl.issue_epoch()
+    assert_eq(ctrl.current_epoch(), builtin.lossy_to[u64](4))
+    ctrl.destroy()
+
+    match inflight_a.apply_change_at_epoch(30, meta) {
+        Ok(_) => assert_msg(false, "post-destroy write must be rejected"),
+        Err(msg) => assert_eq(msg, "unmounted"),
+    }
+    // Cancelling the final in-flight ticket releases the backing state cleanly.
+    inflight_b.cancel()
+}
+
+fn has_w1229(src: String) -> bool {
+    let diags = lint_source_text("", "kov1515_a11y.kova", "", src, false)
+    defer diags.destroy()
+    let mut i: i64 = 0
+    while i < diags.len() {
+        if diags.index_get(i).code == "W1229" {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn test_default_w1229_accessibility_lint() -> void {
+    let bare_view =
+        "@view\nfn bad_view() -> UiNode {\n" +
+        "    return View(ViewProps { on_click: || act() })\n" +
+        "}\n"
+    assert_msg(has_w1229(bare_view), "default lint must report W1229 on bare interactive View")
+
+    let bare_row =
+        "@view\nfn bad_row() -> UiNode {\n" +
+        "    return Row(RowProps { on_click: || act() })\n" +
+        "}\n"
+    assert_msg(has_w1229(bare_row), "default lint must report W1229 on bare interactive Row")
+
+    let accessible_view =
+        "@view\nfn good_view() -> UiNode {\n" +
+        "    return View(ViewProps { role: Role.Button, web: WebProps { aria_label: \"Submit\" }, on_click: || act() })\n" +
+        "}\n"
+    assert_msg(!has_w1229(accessible_view), "accessible View with role and aria_label must pass W1229")
+}
+
+fn dummy_dev_compile(_entry: String, _out_dir: String) -> DevCompileResult {
+    return DevCompileResult {
+        ok: true,
+        html: "<!doctype html><html><body>ok</body></html>",
+        css: "",
+        error_text: "",
+    }
+}
+
+fn test_vocab_recipes_contract() -> void {
+    let args = Vec[String].new()
+    defer args.destroy()
+    args.push("--recipes")
+    let decision = parse_vocab_cli_args(args)
+    assert_eq(decision.exit_code, 0)
+    match decision.mode {
+        .Recipes => {},
+        _ => assert_msg(false, "expected VocabFormatMode.Recipes"),
+    }
+    let out = render_vocab_cli(decision)
+    assert_msg(contains(out, "kova-ui check"), "recipes include check")
+    assert_msg(contains(out, "kova-ui lint"), "recipes include lint")
+    assert_msg(contains(out, "kova-ui sim --trace"), "recipes include sim --trace")
+    assert_msg(contains(out, "kova-ui mcp"), "recipes include mcp")
+    assert_msg(contains(out, "kova-ui verify"), "recipes include verify")
+    assert_msg(contains(out, "cases.json matching view.jsonl"), "recipes note cases.json source")
+    assert_msg(contains(out, "kova-ui dev .\n"), "recipes pass workspace directory to kova-ui dev")
+    assert_msg(!contains(out, "kova-ui dev main.kova"), "recipes must not pass a file to kova-ui dev")
+
+    // Verify the exact dev argument (".") succeeds in run_dev_with_compiler --once,
+    // while passing a regular file fails with exit code 2 ("dev workspace must be a directory").
+    let dev_dir_args = Vec[String].new()
+    defer dev_dir_args.destroy()
+    dev_dir_args.push(".")
+    dev_dir_args.push("--port")
+    dev_dir_args.push("0")
+    dev_dir_args.push("--once")
+    let dir_rc = run_dev_with_compiler(dev_dir_args, ".", dummy_dev_compile)
+    assert_eq(dir_rc, 0)
+
+    let dev_file_args = Vec[String].new()
+    defer dev_file_args.destroy()
+    dev_file_args.push("README.md")
+    dev_file_args.push("--port")
+    dev_file_args.push("0")
+    dev_file_args.push("--once")
+    let file_rc = run_dev_with_compiler(dev_file_args, ".", dummy_dev_compile)
+    assert_eq(file_rc, 2)
+}
+
+fn trigger_duplicate_each_key() -> void {
+    let items = Rx[ListItems[i64]].const(ListItems[i64] { len: 2, at: |_: i64| 7 })
+    let _ = Each[i64, i64](EachProps[i64, i64] {
+        items: items,
+        key: |v: i64| v,
+        render: |_: i64| Text(TextProps { text: Rx[String].const("x") }),
+    })
+}
+
+fn trigger_duplicate_vlist_key() -> void {
+    let items = Rx[ListItems[String]].const(ListItems[String] { len: 2, at: |_: i64| "dup" })
+    let _ = VirtualList[String, String](VirtualListProps[String, String] {
+        items: items,
+        row_height: 24,
+        key: |v: String| v,
+        render_row: |_: String| Text(TextProps { text: Rx[String].const("x") }),
+    })
+}
+
+fn test_each_and_virtual_list_unique_and_duplicate_keys(self_exe: String) -> void {
+    // Positive: unique keys in Each and VirtualList succeed cleanly.
+    let items = Rx[ListItems[i64]].const(ListItems[i64] {
+        len: 3,
+        at: |idx: i64| idx + 10,
+    })
+    let _each_ok = Each[i64, i64](EachProps[i64, i64] {
+        items: items,
+        key: |v: i64| v,
+        render: |_: i64| Text(TextProps { text: Rx[String].const("item") }),
+    })
+    let _vlist_ok = VirtualList[i64, i64](VirtualListProps[i64, i64] {
+        items: items,
+        row_height: 24,
+        key: |v: i64| v,
+        render_row: |_: i64| Text(TextProps { text: Rx[String].const("row") }),
+    })
+
+    // Negative: duplicate UiKey in Each and VirtualList deterministically aborts with E_UI_DUPLICATE_KEY.
+    let argv1 = Vec[String].new()
+    defer argv1.destroy()
+    argv1.push("--child-dup-each")
+    let res1 = run_cmd(self_exe, argv1, "")
+    assert_msg(res1.code != 0 && contains(res1.stderr + res1.stdout, "E_UI_DUPLICATE_KEY"),
+               "Each duplicate UiKey must fail with E_UI_DUPLICATE_KEY")
+
+    let argv2 = Vec[String].new()
+    defer argv2.destroy()
+    argv2.push("--child-dup-vlist")
+    let res2 = run_cmd(self_exe, argv2, "")
+    assert_msg(res2.code != 0 && contains(res2.stderr + res2.stdout, "E_UI_DUPLICATE_KEY"),
+               "VirtualList duplicate UiKey must fail with E_UI_DUPLICATE_KEY")
+}
+
+struct CycleCtx {
+    sig: SignalHandle,
+    steps: i64 = 0,
+}
+
+@no_suspend
+fn read_cycle_sig(track: TrackCtx, ctx: i64) -> i64 {
+    let state = unsafe { ptr_load[CycleCtx](ctx, 0) }
+    return track.get_i64(state.sig) ?? 0
+}
+
+fn write_cycle_sig(mut write: WriteCtx, value: i64, ctx: i64) -> void {
+    let mut state = unsafe { ptr_load[CycleCtx](ctx, 0) }
+    state.steps += 1
+    unsafe { ptr_store[CycleCtx](ctx, 0, state) }
+    // Re-dirtying the same signal every frame forms an unbounded reactive loop.
+    let _ = write.set_i64(state.sig, value + 1)
+}
+
+fn write_bounded_once(mut write: WriteCtx, value: i64, ctx: i64) -> void {
+    let mut state = unsafe { ptr_load[CycleCtx](ctx, 0) }
+    state.steps += 1
+    unsafe { ptr_store[CycleCtx](ctx, 0, state) }
+    if value < 3 {
+        let _ = write.set_i64(state.sig, value + 1)
+    }
+}
+
+fn write_exact_limit_64(mut write: WriteCtx, value: i64, ctx: i64) -> void {
+    let mut state = unsafe { ptr_load[CycleCtx](ctx, 0) }
+    state.steps += 1
+    unsafe { ptr_store[CycleCtx](ctx, 0, state) }
+    if value < MAX_FLUSH_DEPTH - 1 {
+        let _ = write.set_i64(state.sig, value + 1)
+    }
+}
+
+fn run_finite_and_cycle_checks(mut w: WriteCtx) -> void {
+    // Positive: finite multi-frame cascade settles cleanly within MAX_FLUSH_DEPTH.
+    let owner1 = w.push_owner()
+    let sig1 = w.create_i64(0)
+    let ctx1 = keel_typed_alloc_raw[CycleCtx](1)
+    unsafe { ptr_store[CycleCtx](ctx1, 0, CycleCtx { sig: sig1, steps: 0 }) }
+    let _ = w.create_effect(read_cycle_sig, write_bounded_once, ctx1)
+    match w.settle() {
+        Ok(frames) => {
+            assert(frames > 0 && frames < MAX_FLUSH_DEPTH)
+            assert_eq(unsafe { ptr_load[CycleCtx](ctx1, 0) }.steps, 4)
+        },
+        Err(msg) => assert_msg(false, "finite cascade failed to settle: " + msg),
+    }
+    let _ = w.dispose_owner(owner1)
+
+    // Boundary positive: finite cascade of exactly MAX_FLUSH_DEPTH (64) dirty frames
+    // settles cleanly on the 64th frame without falsely triggering E_UI_FLUSH_LIMIT.
+    let owner_boundary = w.push_owner()
+    let sig_b = w.create_i64(0)
+    let ctx_b = keel_typed_alloc_raw[CycleCtx](1)
+    unsafe { ptr_store[CycleCtx](ctx_b, 0, CycleCtx { sig: sig_b, steps: 0 }) }
+    let _ = w.create_effect(read_cycle_sig, write_exact_limit_64, ctx_b)
+    match w.settle() {
+        Ok(frames) => {
+            assert_eq(frames, MAX_FLUSH_DEPTH)
+            assert_eq(unsafe { ptr_load[CycleCtx](ctx_b, 0) }.steps, MAX_FLUSH_DEPTH)
+        },
+        Err(msg) => assert_msg(false, "exact MAX_FLUSH_DEPTH cascade must settle cleanly: " + msg),
+    }
+    let _ = w.dispose_owner(owner_boundary)
+
+    // Negative: unbounded self-retriggering effect cycle must fail with E_UI_FLUSH_LIMIT.
+    let owner2 = w.push_owner()
+    let sig2 = w.create_i64(0)
+    let ctx2 = keel_typed_alloc_raw[CycleCtx](1)
+    unsafe { ptr_store[CycleCtx](ctx2, 0, CycleCtx { sig: sig2, steps: 0 }) }
+    let _ = w.create_effect(read_cycle_sig, write_cycle_sig, ctx2)
+    match w.settle() {
+        Ok(_) => assert_msg(false, "reactive cycle must hit E_UI_FLUSH_LIMIT"),
+        Err(msg) => assert_eq(msg, "E_UI_FLUSH_LIMIT"),
+    }
+    assert_eq(unsafe { ptr_load[CycleCtx](ctx2, 0) }.steps, MAX_FLUSH_DEPTH)
+    let _ = w.dispose_owner(owner2)
+}
+
+fn test_reactive_bounded_flush_cycle() -> void {
+    let arena = ArenaMgr.create(16777216)
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        defer graph.destroy()
+        graph.with_write(|write: WriteCtx| {
+            run_finite_and_cycle_checks(write)
+        })
+    }
+}
+
+fn main() -> void {
+    let args = current_args()
+    if args.len() > 1 {
+        let mode = args.index_get(1)
+        if mode == "--child-dup-each" {
+            trigger_duplicate_each_key()
+            return
+        }
+        if mode == "--child-dup-vlist" {
+            trigger_duplicate_vlist_key()
+            return
+        }
+    }
+    let self_exe = if args.len() > 0 { args.index_get(0) } else { "" }
+    test_controller_epoch_and_destroy_fence()
+    test_default_w1229_accessibility_lint()
+    test_vocab_recipes_contract()
+    test_each_and_virtual_list_unique_and_duplicate_keys(self_exe)
+    test_reactive_bounded_flush_cycle()
+    println("KOV-1515 guards passed")
+}
