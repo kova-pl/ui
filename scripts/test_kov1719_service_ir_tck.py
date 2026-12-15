@@ -73,6 +73,15 @@ def main() -> None:
         run([str(gen_bin), "--ir", str(ir_path), "--out-kova", str(out1), "--out-schema", str(sch1), "--out-mcp", str(mcp1), "--package", "examples.service_ir_consumer.note_ledger_gen", "--mcp-allow", allow])
         run([str(gen_bin), "--ir", str(ir_path), "--out-kova", str(out2), "--out-schema", str(sch2), "--out-mcp", str(mcp2), "--package", "examples.service_ir_consumer.note_ledger_gen", "--mcp-allow", allow])
 
+        nested_out = tmp / "new" / "nested" / "output.kova"
+        run([str(gen_bin), "--ir", str(ir_path), "--out-kova", str(nested_out), "--package", "examples.service_ir_consumer.note_ledger_gen", "--mcp-allow", allow])
+        assert sha256(nested_out) == sha256(out1), "Nested output differs from output in existing directory"
+        blocked_dir = tmp / "not_a_directory"
+        blocked_dir.write_text("sentinel", encoding="utf-8")
+        blocked = run([str(gen_bin), "--ir", str(ir_path), "--out-kova", str(blocked_dir / "output.kova")], check=False)
+        assert blocked.returncode != 0, "A file cannot be used as an output directory"
+        assert blocked_dir.read_text(encoding="utf-8") == "sentinel", "Failed directory creation modified existing file"
+
         h1, h2 = sha256(out1), sha256(out2)
         assert h1 == h2, f"Non-deterministic kova output: {h1} != {h2}"
         assert sha256(sch1) == sha256(sch2), "Non-deterministic schema output"
