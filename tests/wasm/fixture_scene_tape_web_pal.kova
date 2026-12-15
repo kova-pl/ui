@@ -1,0 +1,290 @@
+//! Minimal self-drawn `SceneCore + RenderTape` freestanding `wasm32` fixture (KOV-1613).
+//!
+//! Verifies:
+//! 1. Importing `x.pal.sys`, `x.pal.web_pal`, `x.infra.render.tape`, and
+//!    `x.infra.compositor.scene_core` compiles cleanly for `wasm32-unknown-unknown`
+//!    with ZERO `env.*` / `wasi_*` OS symbol imports.
+//! 2. Browser surface/viewport capability negotiation via `WebSurfaceCapabilities` / `WebSurfaceSlot`.
+//! 3. `RenderTape` submission + `FontGridMetrics` / `ShapedCell` round-trip across repeated
+//!    `memory.grow` heap expansions.
+
+package main
+
+import std.bytes.{Bytes}
+import x.infra.compositor.scene_core.{
+    SCENE_FLAG_SINGLE_ROOT,
+    kova_scene_create,
+    kova_scene_destroy,
+    kova_scene_node_count,
+    kova_scene_valid_viewport,
+}
+import x.infra.render.tape.{
+    OP_DRAW_PARAGRAPH_SPAN,
+    OP_FILL_COLOR,
+    OP_RECT,
+    OP_ROUNDED_RECT,
+    encode_literal_word,
+    encode_slot_word,
+    tape_emit_op_flags,
+}
+import x.pal.sys.{
+    kova_pal_calloc,
+    kova_pal_dynlib_open,
+    kova_pal_free,
+    kova_pal_monotonic_ns,
+    kova_pal_net_listen_loopback,
+    kova_pal_proc_pid,
+    kova_pal_tty_enter_raw,
+}
+import x.pal.web_pal.{
+    WEB_PAL_ABI_VERSION,
+    WEB_PAL_ERR_INVALID_ARG,
+    WEB_PAL_OK,
+    make_web_surface_slot,
+    web_backend_to_i32,
+    web_pal_font_query_grid_metrics,
+    web_pal_font_shape_complex_span,
+    web_pal_query_capabilities,
+    web_pal_surface_create,
+    web_pal_surface_present,
+    web_pal_surface_submit_tape,
+}
+
+const SCRATCH_CAP_BYTES: i32 = 16384
+
+@export("kova_web_abi_version")
+pub fn kova_web_abi_version() -> i32 {
+    return WEB_PAL_ABI_VERSION
+}
+
+@io
+@export("kova_web_scratch_ptr")
+pub fn kova_web_scratch_ptr() -> i32 {
+    let p = unsafe { kova_pal_calloc(builtin.lossy_to[usize](SCRATCH_CAP_BYTES), 1) }
+    return builtin.lossy_to[i32](p)
+}
+
+@export("kova_web_scratch_cap")
+pub fn kova_web_scratch_cap() -> i32 {
+    return SCRATCH_CAP_BYTES
+}
+
+@io
+@export("kova_web_app_init")
+pub fn kova_web_app_init(
+    canvas_dom_slot: i32,
+    logical_w: f32,
+    logical_h: f32,
+    dpr: f32,
+    caps_mask: i32,
+) -> i64 {
+    if !kova_scene_valid_viewport(logical_w, logical_h) {
+        return 0
+    }
+    let host_caps = unsafe { web_pal_query_capabilities() }
+    let effective_caps = if caps_mask != 0 { caps_mask } else { host_caps }
+    let slot = make_web_surface_slot(
+        builtin.lossy_to[u32](canvas_dom_slot),
+        1,
+        effective_caps,
+        logical_w,
+        logical_h,
+        dpr,
+    )
+    let preferred = web_backend_to_i32(slot.backend)
+    return unsafe { web_pal_surface_create(canvas_dom_slot, logical_w, logical_h, dpr, preferred) }
+}
+
+@io
+@export("kova_web_test_monotonic_ns")
+pub fn kova_web_test_monotonic_ns() -> i64 {
+    return unsafe { kova_pal_monotonic_ns() }
+}
+
+@io
+@export("kova_web_test_pruned_os_stubs")
+pub fn kova_web_test_pruned_os_stubs() -> i32 {
+    let tty_ok = unsafe { kova_pal_tty_enter_raw() }
+    let dyn_h = unsafe { kova_pal_dynlib_open(0) }
+    let net_fd = unsafe { kova_pal_net_listen_loopback(0, 0) }
+    let pid = unsafe { kova_pal_proc_pid() }
+    if tty_ok || dyn_h != 0 || net_fd >= 0 || pid != 0 {
+        return -1
+    }
+    return WEB_PAL_OK
+}
+
+/// Allocates `grow_bytes` on the Wasm linear heap (forcing `memory.grow`), builds a
+/// minimal `SceneCore` + `RenderTape`, submits the tape via `kova:web_pal`, queries
+/// 24-byte `FontGridMetrics` and 28-byte `ShapedCell` into caller-allocated buffers,
+/// and validates the round-tripped values.
+@io
+@export("kova_web_test_scene_tape_grow")
+pub fn kova_web_test_scene_tape_grow(
+    surface_handle: i64,
+    frame_id: i64,
+    grow_bytes: i32,
+) -> i32 {
+    let scene = kova_scene_create(SCENE_FLAG_SINGLE_ROOT)
+    if scene == 0 { return WEB_PAL_ERR_INVALID_ARG }
+    defer kova_scene_destroy(scene)
+
+    // Force linear heap expansion (memory.grow) before submitting tape & shaping text.
+    let ballast = if grow_bytes > 0 {
+        unsafe { kova_pal_calloc(builtin.lossy_to[usize](grow_bytes), 1) }
+    } else {
+        0
+    }
+    if grow_bytes > 0 && ballast == 0 {
+        return WEB_PAL_ERR_INVALID_ARG
+    }
+
+    // Build a real binary RenderTape using x.infra.render.tape.
+    let tape = Bytes.owned_with_capacity(128) catch {
+        if ballast != 0 { unsafe { kova_pal_free(ballast) } }
+        return WEB_PAL_ERR_INVALID_ARG
+    }
+    defer tape.destroy()
+
+    tape_emit_op_flags(tape, OP_FILL_COLOR, 1, [encode_literal_word(0.25)]) catch {
+        if ballast != 0 { unsafe { kova_pal_free(ballast) } }
+        return WEB_PAL_ERR_INVALID_ARG
+    }
+    tape_emit_op_flags(
+        tape,
+        OP_ROUNDED_RECT,
+        2,
+        [
+            encode_literal_word(12.0),
+            encode_literal_word(24.0),
+            encode_literal_word(320.0),
+            encode_literal_word(180.0),
+            encode_slot_word(1),
+        ],
+    ) catch {
+        if ballast != 0 { unsafe { kova_pal_free(ballast) } }
+        return WEB_PAL_ERR_INVALID_ARG
+    }
+    tape_emit_op_flags(
+        tape,
+        OP_RECT,
+        1,
+        [
+            encode_literal_word(0.0),
+            encode_literal_word(0.0),
+            encode_literal_word(640.0),
+            encode_literal_word(480.0),
+        ],
+    ) catch {
+        if ballast != 0 { unsafe { kova_pal_free(ballast) } }
+        return WEB_PAL_ERR_INVALID_ARG
+    }
+    tape_emit_op_flags(
+        tape,
+        OP_DRAW_PARAGRAPH_SPAN,
+        0,
+        [
+            encode_literal_word(16.0),
+            encode_literal_word(40.0),
+            encode_literal_word(builtin.lossy_to[f32](frame_id)),
+        ],
+    ) catch {
+        if ballast != 0 { unsafe { kova_pal_free(ballast) } }
+        return WEB_PAL_ERR_INVALID_ARG
+    }
+
+    let tape_ptr = builtin.lossy_to[i32](builtin.addr(tape.as_mut_ptr()))
+    let tape_len = builtin.lossy_to[i32](tape.len())
+    let rc_submit = unsafe {
+        web_pal_surface_submit_tape(
+            surface_handle,
+            frame_id,
+            tape_ptr,
+            tape_len,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
+    if rc_submit != WEB_PAL_OK {
+        if ballast != 0 { unsafe { kova_pal_free(ballast) } }
+        return rc_submit
+    }
+
+    // Query 24-byte FontGridMetrics into freshly allocated linear memory.
+    let metrics_buf = unsafe { kova_pal_calloc(24, 1) }
+    if metrics_buf == 0 {
+        if ballast != 0 { unsafe { kova_pal_free(ballast) } }
+        return WEB_PAL_ERR_INVALID_ARG
+    }
+    let rc_metrics = unsafe {
+        web_pal_font_query_grid_metrics(
+            frame_id,
+            0,
+            0,
+            14.0,
+            1.5,
+            400,
+            builtin.lossy_to[i32](metrics_buf),
+            24,
+        )
+    }
+    let cell_w = unsafe { ptr_load[f32](builtin.lossy_to[i64](metrics_buf), 0) }
+    unsafe { kova_pal_free(metrics_buf) }
+    if rc_metrics != WEB_PAL_OK || cell_w <= 0.0 {
+        if ballast != 0 { unsafe { kova_pal_free(ballast) } }
+        return -11
+    }
+
+    // Shape complex span into caller-allocated 2 * 28 = 56 byte buffer.
+    let cells_buf = unsafe { kova_pal_calloc(56, 1) }
+    if cells_buf == 0 {
+        if ballast != 0 { unsafe { kova_pal_free(ballast) } }
+        return WEB_PAL_ERR_INVALID_ARG
+    }
+    let rc_shape = unsafe {
+        web_pal_font_shape_complex_span(
+            frame_id,
+            0,
+            0,
+            0,
+            builtin.lossy_to[i32](cells_buf),
+            56,
+        )
+    }
+    let glyph0 = unsafe { ptr_load[u32](builtin.lossy_to[i64](cells_buf), 0) }
+    let adv0 = unsafe { ptr_load[f32](builtin.lossy_to[i64](cells_buf) + 12, 0) }
+    unsafe { kova_pal_free(cells_buf) }
+    if rc_shape <= 0 || glyph0 == 0 || adv0 <= 0.0 {
+        if ballast != 0 { unsafe { kova_pal_free(ballast) } }
+        return -12
+    }
+
+    let rc_present = unsafe { web_pal_surface_present(surface_handle, frame_id) }
+    if ballast != 0 { unsafe { kova_pal_free(ballast) } }
+    if rc_present != WEB_PAL_OK { return rc_present }
+    let _ = kova_scene_node_count(scene)
+    return WEB_PAL_OK
+}
+
+
+@io
+@export("kova_web_test_alloc_ballast")
+pub fn kova_web_test_alloc_ballast(bytes: i32) -> i32 {
+    if bytes <= 0 { return 0 }
+    let p = unsafe { kova_pal_calloc(builtin.lossy_to[usize](bytes), 1) }
+    return builtin.lossy_to[i32](p)
+}
+
+@io
+@export("kova_web_test_free_ballast")
+pub fn kova_web_test_free_ballast(ptr: i32) -> void {
+    if ptr != 0 {
+        unsafe { kova_pal_free(builtin.lossy_to[usize](ptr)) }
+    }
+}
+
+fn main() -> void {}
