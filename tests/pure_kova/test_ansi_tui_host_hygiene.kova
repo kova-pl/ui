@@ -1,0 +1,386 @@
+//! Memory hygiene, PTY raw-mode restore & height-shrink differential cache regression suite
+//! for `AnsiTuiHost` (KOV-1714).
+//!
+//! Covers:
+//! 1. Real POSIX PTY (`posix_openpt` / `grantpt` / `unlockpt` / `ptsname` / `dup2`) raw-mode
+//!    teardown regression:
+//!    - Active branch (`enter_raw() -> destroy()`): proves kernel `termios` on `fd 0` genuinely
+//!      mutates on `enter_raw()` and is byte-for-byte restored to the pre-raw `termios` snapshot
+//!      by `AnsiTuiHost.destroy()` (fails deterministically if `kova_pal_tty_leave_raw()` in
+//!      `AnsiTuiHost.destroy()` is removed);
+//!    - Inactive branch (`raw_active == false -> destroy()`): proves `destroy()` does NOT call
+//!      `kova_pal_tty_leave_raw()` or clobber ambient raw `termios` when `raw_active` is false;
+//! 2. `TestDomain` resource leak audit (`50 rows -> 20 rows -> 50 rows` + `AnsiAgentItem`
+//!    registration/clear + `AnsiTuiHost.destroy()`) AND `keel_rt_audit_live_handles` /
+//!    `keel_rt_audit_live_bytes` exact heap collection accounting (proving non-vacuous live
+//!    buffer detection before `destroy()` and zero surviving handles/bytes after `destroy()`);
+//! 3. Differential output correctness across height shrink and re-expansion (surviving unchanged
+//!    rows `1..20` are not redundantly re-emitted, while regrown rows `21..50` with identical
+//!    historical strings MUST re-emit instead of hitting stale `prev_lines` cache entries);
+//! 4. Edge & negative boundary cases: zero-height (`0` rows) initial/shrink/repeated/regrow frames,
+//!    shrink with simultaneous surviving-row mutation, `(0, 0)` fallback host dimensions, empty TTY
+//!    flush fast path, and immutable-binding `destroy()`.
+
+package tests.pure_kova.test_ansi_tui_host_hygiene
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.mem.{ArenaMgr}
+import std.testing.{TestDomain}
+import std.text.{contains}
+import x.pal.sys.{
+    fs_exists_kind, kova_pal_calloc, kova_pal_free, kova_pal_tty_enter_raw, kova_pal_tty_leave_raw,
+}
+import x.ui.tui.ansi_host.{AnsiAgentItem, AnsiTuiHost}
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+extern "C" fn close(fd: i32) -> i32
+extern "C" fn dup(oldfd: i32) -> i32
+extern "C" fn dup2(oldfd: i32, newfd: i32) -> i32
+extern "C" fn grantpt(fd: i32) -> i32
+extern "C" fn isatty(fd: i32) -> i32
+extern "C" fn memcmp(s1: usize, s2: usize, n: usize) -> i32
+extern "C" fn open(path: usize, flags: i32) -> i32
+extern "C" fn posix_openpt(flags: i32) -> i32
+extern "C" fn ptsname(fd: i32) -> usize
+extern "C" fn tcgetattr(fd: i32, termios_p: usize) -> i32
+extern "C" fn unlockpt(fd: i32) -> i32
+
+const TERMIOS_SNAP_BYTES: usize = 256
+const POSIX_O_RDWR: i32 = 2
+const LINUX_O_NOCTTY: i32 = 256
+const DARWIN_O_NOCTTY: i32 = 131072
+
+fn make_row_line(idx: i64, tag: String) -> String {
+    // Exceeds 23-byte SSO threshold so dynamic string storage is exercised alongside Vec slots.
+    return "row-" + fmt_i64(idx) + "- ansi-tui-hygiene-payload-" + tag
+}
+
+fn build_frame(count: i64, tag: String) -> Vec[String] {
+    let lines = Vec[String].with_capacity(count)
+    let mut i: i64 = 0
+    while i < count {
+        lines.push(make_row_line(i, tag))
+        i += 1
+    }
+    return lines
+}
+
+fn verify_pty_raw_restore_on_destroy() -> void {
+    let orig_termios = unsafe { kova_pal_calloc(1, TERMIOS_SNAP_BYTES) }
+    let raw_termios = unsafe { kova_pal_calloc(1, TERMIOS_SNAP_BYTES) }
+    let after_termios = unsafe { kova_pal_calloc(1, TERMIOS_SNAP_BYTES) }
+    let still_raw_termios = unsafe { kova_pal_calloc(1, TERMIOS_SNAP_BYTES) }
+    let final_termios = unsafe { kova_pal_calloc(1, TERMIOS_SNAP_BYTES) }
+    assert_msg(
+        orig_termios != 0 && raw_termios != 0 && after_termios != 0 &&
+        still_raw_termios != 0 && final_termios != 0,
+        "failed to allocate termios snapshot buffers",
+    )
+    defer {
+        unsafe { kova_pal_free(final_termios) }
+        unsafe { kova_pal_free(still_raw_termios) }
+        unsafe { kova_pal_free(after_termios) }
+        unsafe { kova_pal_free(raw_termios) }
+        unsafe { kova_pal_free(orig_termios) }
+    }
+
+    let saved_stdin = unsafe { dup(0) }
+    assert_msg(saved_stdin >= 0, "dup(0) failed while saving stdin")
+    defer {
+        let _ = unsafe { dup2(saved_stdin, 0) }
+        let _ = unsafe { close(saved_stdin) }
+    }
+
+    // Linux has /proc/self (O_NOCTTY = 0x100); macOS/Darwin does not (O_NOCTTY = 0x20000).
+    let preferred_noctty = if fs_exists_kind("/proc/self") != 0 {
+        LINUX_O_NOCTTY
+    } else {
+        DARWIN_O_NOCTTY
+    }
+    let mut open_flags = POSIX_O_RDWR | preferred_noctty
+    let mut master_fd = unsafe { posix_openpt(open_flags) }
+    if master_fd < 0 {
+        open_flags = POSIX_O_RDWR
+        master_fd = unsafe { posix_openpt(open_flags) }
+    }
+    assert_msg(master_fd >= 0, "posix_openpt failed")
+    defer {
+        let _ = unsafe { close(master_fd) }
+    }
+
+    assert_eq(unsafe { grantpt(master_fd) }, 0)
+    assert_eq(unsafe { unlockpt(master_fd) }, 0)
+    let slave_name = unsafe { ptsname(master_fd) }
+    assert_msg(slave_name != 0, "ptsname returned null")
+
+    let slave_fd = unsafe { open(slave_name, open_flags) }
+    assert_msg(slave_fd >= 0, "open(ptsname) failed")
+    defer {
+        unsafe { kova_pal_tty_leave_raw() }
+        let _ = unsafe { close(slave_fd) }
+    }
+
+    assert_eq(unsafe { dup2(slave_fd, 0) }, 0)
+    assert_eq(unsafe { isatty(0) }, 1)
+    assert_eq(unsafe { tcgetattr(0, orig_termios) }, 0)
+
+    // 1. Active raw-mode branch: `enter_raw() -> destroy()` MUST restore kernel termios on fd 0.
+    let mut host_active = AnsiTuiHost.create(80, 24)
+    assert_eq(host_active.raw_active, false)
+    assert_msg(host_active.enter_raw(), "AnsiTuiHost.enter_raw() must succeed on PTY slave stdin")
+    assert_eq(host_active.raw_active, true)
+
+    assert_eq(unsafe { tcgetattr(0, raw_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(orig_termios, raw_termios, TERMIOS_SNAP_BYTES) } != 0,
+        "kernel PTY termios must change after AnsiTuiHost.enter_raw()",
+    )
+
+    host_active.destroy()
+
+    assert_eq(unsafe { tcgetattr(0, after_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(orig_termios, after_termios, TERMIOS_SNAP_BYTES) } == 0,
+        "AnsiTuiHost.destroy() failed to restore pre-raw PTY termios when raw_active was true",
+    )
+
+    // 2. Inactive branch: when `raw_active == false`, `destroy()` MUST NOT call `kova_pal_tty_leave_raw()`
+    // or overwrite an ambient raw termios configuration owned outside this host instance.
+    assert_msg(unsafe { kova_pal_tty_enter_raw() }, "ambient kova_pal_tty_enter_raw() must succeed on PTY")
+    assert_eq(unsafe { tcgetattr(0, raw_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(orig_termios, raw_termios, TERMIOS_SNAP_BYTES) } != 0,
+        "ambient PTY stdin must be in raw mode before inactive host.destroy()",
+    )
+
+    let host_inactive = AnsiTuiHost.create(80, 24)
+    assert_eq(host_inactive.raw_active, false)
+    host_inactive.destroy()
+
+    assert_eq(unsafe { tcgetattr(0, still_raw_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(raw_termios, still_raw_termios, TERMIOS_SNAP_BYTES) } == 0,
+        "AnsiTuiHost.destroy() with raw_active == false must not alter ambient PTY termios",
+    )
+
+    unsafe { kova_pal_tty_leave_raw() }
+    assert_eq(unsafe { tcgetattr(0, final_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(orig_termios, final_termios, TERMIOS_SNAP_BYTES) } == 0,
+        "explicit kova_pal_tty_leave_raw() must restore original PTY termios",
+    )
+}
+
+fn verify_shrink_regrow_50_20_50() -> void {
+    let mut host = AnsiTuiHost.create(120, 50)
+    defer host.destroy()
+
+    host.register_agent_item(AnsiAgentItem {
+        id: 101,
+        role: "grid",
+        label: "Primary Log Pane (long label exceeding inline SSO capacity)",
+        col: 0,
+        row: 0,
+        width: 120,
+        height: 50,
+    })
+    host.register_agent_item(AnsiAgentItem {
+        id: 102,
+        role: "status",
+        label: "Footer Status Bar (long label exceeding inline SSO capacity)",
+        col: 0,
+        row: 49,
+        width: 120,
+        height: 1,
+    })
+    assert_eq(host.items.len(), 2)
+
+    // Frame 1: 50 rows.
+    let f50_initial = build_frame(50, "v1")
+    defer f50_initial.destroy()
+    let ansi1 = host.encode_diff_ansi(f50_initial)
+    assert_eq(host.prev_lines.len(), 50)
+    assert_eq(host.frame_epoch, builtin.lossy_to[u64](1))
+    assert_msg(contains(ansi1, "\x1b[?25l\x1b[2J"), "first frame must emit hide-cursor + clear")
+    assert_msg(contains(ansi1, "\x1b[1;1H" + make_row_line(0, "v1") + "\x1b[K"), "row 1 missing")
+    assert_msg(contains(ansi1, "\x1b[20;1H" + make_row_line(19, "v1") + "\x1b[K"), "row 20 missing")
+    assert_msg(contains(ansi1, "\x1b[21;1H" + make_row_line(20, "v1") + "\x1b[K"), "row 21 missing")
+    assert_msg(contains(ansi1, "\x1b[50;1H" + make_row_line(49, "v1") + "\x1b[K"), "row 50 missing")
+
+    // Frame 2: Shrink 50 -> 20 with identical top-20 lines.
+    let f20_shrunk = build_frame(20, "v1")
+    defer f20_shrunk.destroy()
+    let ansi2 = host.encode_diff_ansi(f20_shrunk)
+    assert_eq(ansi2, "")
+    assert_eq(host.prev_lines.len(), 20)
+    assert_msg(host.prev_lines.get(20).is_none(), "stale row index 20 must be truncated")
+    assert_msg(host.prev_lines.get(49).is_none(), "stale row index 49 must be truncated")
+
+    // Frame 3: Regrow 20 -> 50 with the EXACT SAME strings as Frame 1.
+    // Rows 1..20 must remain cached (not re-emitted); rows 21..50 must all re-emit!
+    let f50_regrown = build_frame(50, "v1")
+    defer f50_regrown.destroy()
+    let ansi3 = host.encode_diff_ansi(f50_regrown)
+    assert_eq(host.prev_lines.len(), 50)
+    assert_msg(!contains(ansi3, "\x1b[?25l\x1b[2J"), "subsequent frame must not re-emit epoch-0 clear")
+    let mut r_kept: i64 = 0
+    while r_kept < 20 {
+        let cup = "\x1b[" + fmt_i64(r_kept + 1) + ";1H"
+        assert_msg(!contains(ansi3, cup), "unchanged surviving row re-emitted: " + cup)
+        r_kept += 1
+    }
+    let mut r_grown: i64 = 20
+    while r_grown < 50 {
+        let expected_seq = "\x1b[" + fmt_i64(r_grown + 1) + ";1H" + make_row_line(r_grown, "v1") + "\x1b[K"
+        assert_msg(contains(ansi3, expected_seq), "regrown row hit stale cache: row " + fmt_i64(r_grown + 1))
+        r_grown += 1
+    }
+
+    // Frame 4: Steady-state 50 -> 50 identical frame emits nothing.
+    let ansi4 = host.encode_diff_ansi(f50_regrown)
+    assert_eq(ansi4, "")
+    assert_eq(host.prev_lines.len(), 50)
+
+    let proj = host.agent_projection_json()
+    assert_msg(contains(proj, "\"epoch\":4"), "projection must reflect frame_epoch 4")
+    host.clear_agent_items()
+    assert_eq(host.items.len(), 0)
+    let proj_empty = host.agent_projection_json()
+    assert_msg(contains(proj_empty, "\"nodes\":[]"), "cleared items must project empty nodes array")
+}
+
+fn verify_edge_and_negative_boundaries() -> void {
+    // 1. Zero-dimension create(0, 0) + initial zero-row frame -> non-empty -> zero-row collapse -> regrow.
+    let mut host = AnsiTuiHost.create(0, 0)
+
+    let empty = Vec[String].new()
+    defer empty.destroy()
+
+    // Initial 0-row frame still emits epoch-0 cursor-hide + clear preamble, keeping prev_lines empty.
+    let ansi_e0 = host.encode_diff_ansi(empty)
+    assert_eq(ansi_e0, "\x1b[?25l\x1b[2J")
+    assert_eq(host.prev_lines.len(), 0)
+    assert_eq(host.frame_epoch, builtin.lossy_to[u64](1))
+
+    // Repeated 0-row frame at epoch >= 1 is a clean no-op.
+    assert_eq(host.encode_diff_ansi(empty), "")
+    assert_eq(host.prev_lines.len(), 0)
+
+    // Grow 0 -> 8 rows.
+    let f8 = build_frame(8, "edge")
+    defer f8.destroy()
+    let ansi_g8 = host.encode_diff_ansi(f8)
+    assert_eq(host.prev_lines.len(), 8)
+    assert_msg(contains(ansi_g8, "\x1b[1;1H" + make_row_line(0, "edge") + "\x1b[K"), "grow 0->8 row 1")
+    assert_msg(contains(ansi_g8, "\x1b[8;1H" + make_row_line(7, "edge") + "\x1b[K"), "grow 0->8 row 8")
+
+    // Shrink 8 -> 3 while mutating row index 1 (ANSI row 2).
+    let f3_mut = Vec[String].with_capacity(3)
+    defer f3_mut.destroy()
+    f3_mut.push(make_row_line(0, "edge"))
+    f3_mut.push(make_row_line(1, "mutated-on-shrink"))
+    f3_mut.push(make_row_line(2, "edge"))
+    let ansi_s3 = host.encode_diff_ansi(f3_mut)
+    assert_eq(host.prev_lines.len(), 3)
+    assert_msg(!contains(ansi_s3, "\x1b[1;1H"), "row 1 unchanged during shrink")
+    assert_msg(contains(ansi_s3, "\x1b[2;1H" + make_row_line(1, "mutated-on-shrink") + "\x1b[K"), "row 2 mutated during shrink")
+    assert_msg(!contains(ansi_s3, "\x1b[3;1H"), "row 3 unchanged during shrink")
+    assert_msg(host.prev_lines.get(3).is_none(), "row index 3 must be truncated")
+
+    // Collapse 3 -> 0 -> 0 -> regrow 0 -> 8 with original f8 lines: ALL 8 rows must re-emit!
+    assert_eq(host.encode_diff_ansi(empty), "")
+    assert_eq(host.prev_lines.len(), 0)
+    assert_eq(host.encode_diff_ansi(empty), "")
+    assert_eq(host.prev_lines.len(), 0)
+
+    let ansi_re8 = host.encode_diff_ansi(f8)
+    assert_eq(host.prev_lines.len(), 8)
+    let mut i: i64 = 0
+    while i < 8 {
+        let seq = "\x1b[" + fmt_i64(i + 1) + ";1H" + make_row_line(i, "edge") + "\x1b[K"
+        assert_msg(contains(ansi_re8, seq), "post-zero regrow missing row " + fmt_i64(i + 1))
+        i += 1
+    }
+
+    assert_msg(host.flush_ansi_to_tty(""), "empty flush must succeed without TTY write")
+    host.destroy()
+
+    // 2. Immutable binding `let immut_host` can call `destroy(self)` without requiring `mut`.
+    let immut_host = AnsiTuiHost.create(80, 24)
+    immut_host.register_agent_item(AnsiAgentItem {
+        id: 1,
+        role: "button",
+        label: "OK",
+        col: 1,
+        row: 1,
+        width: 4,
+        height: 1,
+    })
+    assert_eq(immut_host.items.len(), 1)
+    immut_host.destroy()
+}
+
+fn verify_test_domain_and_heap_handle_audit() -> void {
+    // Phase 1: Full-category ("all": chunk + island + heap) TestDomain audit inside an ArenaMgr scope.
+    let td = TestDomain.create(1714)
+    defer td.destroy()
+    assert_msg(td.track_alloc("all"), "failed to enable TestDomain 'all' tracking")
+
+    let arena = ArenaMgr.create(4194304)
+    with (mem: arena) {
+        verify_pty_raw_restore_on_destroy()
+        verify_shrink_regrow_50_20_50()
+        verify_edge_and_negative_boundaries()
+    }
+    arena.destroy()
+    td.stop_tracking()
+
+    assert_msg(td.audit(), "TestDomain 'all' audit failed")
+    let report = td.audit_json()
+    assert_msg(contains(report, "\"clean\":true"), "arena-scoped 'all' audit must be clean: " + report)
+    assert_msg(contains(report, "\"live_sites\":[]"), "arena-scoped 'all' live_sites must be empty: " + report)
+    assert_msg(contains(report, "\"live_allocations\":0"), "live_allocations must be 0: " + report)
+
+    // Phase 2: Exact non-arena heap collection handle & byte accounting via runtime collection audit.
+    let base_handles = unsafe { keel_rt_audit_live_handles() }
+    let base_bytes = unsafe { keel_rt_audit_live_bytes() }
+
+    verify_pty_raw_restore_on_destroy()
+    verify_shrink_regrow_50_20_50()
+    verify_edge_and_negative_boundaries()
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, base_handles)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, base_bytes)
+
+    // Non-vacuous proof: while an AnsiTuiHost is still alive, both `prev_lines` and `items`
+    // register live heap handles & bytes; calling `destroy()` brings both counters back to baseline.
+    let mut live_probe = AnsiTuiHost.create(80, 24)
+    let probe_lines = build_frame(16, "live")
+    let _ = live_probe.encode_diff_ansi(probe_lines)
+    probe_lines.destroy()
+    live_probe.register_agent_item(AnsiAgentItem {
+        id: 9,
+        role: "pane",
+        label: "Live Heap Probe",
+        col: 0,
+        row: 0,
+        width: 80,
+        height: 24,
+    })
+
+    let mid_handles = unsafe { keel_rt_audit_live_handles() }
+    let mid_bytes = unsafe { keel_rt_audit_live_bytes() }
+    assert_msg(mid_handles >= base_handles + 2, "expected >= 2 live heap Vec handles before destroy()")
+    assert_msg(mid_bytes > base_bytes, "expected positive live heap Vec bytes before destroy()")
+
+    live_probe.destroy()
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, base_handles)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, base_bytes)
+}
+
+fn main() -> void {
+    verify_test_domain_and_heap_handle_audit()
+    println("PASS: test_ansi_tui_host_hygiene (KOV-1714 PTY raw-restore + height-shrink truncation + TestDomain/heap audit)")
+}

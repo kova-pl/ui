@@ -136,6 +136,15 @@ set_tests_properties(
         TIMEOUT 180
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
         ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_UI_SOURCE_DIR=${PROJECT_SOURCE_DIR};KOVA_UI_BIN=${KOVA_UI_EXE};KOVA_UI_SIM_BIN=${KOVA_UI_SIM_EXE};KOVA_UI_FIXTURES=${PROJECT_SOURCE_DIR}/conformance/fixtures;KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+if(UNIX)
+    add_test(NAME kova_pure_ansi_tui_host_hygiene_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ansi_tui_host_hygiene.kova"
+        "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+    set_tests_properties(kova_pure_ansi_tui_host_hygiene_tests PROPERTIES
+        TIMEOUT 180
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_UI_SOURCE_DIR=${PROJECT_SOURCE_DIR};KOVA_UI_BIN=${KOVA_UI_EXE};KOVA_UI_SIM_BIN=${KOVA_UI_SIM_EXE};KOVA_UI_FIXTURES=${PROJECT_SOURCE_DIR}/conformance/fixtures;KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+endif()
 
 # Pure-Kova CLI Conformance & 120k-Row Workbench Frame-Budget Traces.
 add_test(NAME kova_ui_verify_settings COMMAND "${KOVA_UI_EXE}" verify
