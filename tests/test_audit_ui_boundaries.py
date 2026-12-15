@@ -68,10 +68,21 @@ import x.{pal as ui}
 ''')
         status, out, err = self.run_audit()
         self.assertEqual(status, 1)
-        self.assertIn("3 violation(s)", out)
+        self.assertIn("1 violation(s)", out)
         self.assertIn("example.kova:5: x/pal cannot import x.ui.effects", err)
-        self.assertIn("example.kova:7: x/pal cannot import x.infra", err)
-        self.assertIn("example.kova:7: x/pal cannot import x.app", err)
+        self.assertNotIn("example.kova:7:", err)
+        self.assertNotIn("example.kova:8:", err)
+
+    def test_root_selective_members_are_not_packages(self):
+        for layer in ("pal", "infra", "app"):
+            self.write(layer, "import x.{ui, dev as tooling, infra, app}\n"
+                       "import x.ui.{pal, Thing as app}\n")
+        status, out, err = self.run_audit()
+        self.assertEqual(status, 1)
+        self.assertIn("3 violation(s)", out)
+        for layer in ("pal", "infra", "app"):
+            self.assertIn(f"x/{layer}/nested/example.kova:2: x/{layer} cannot import x.ui", err)
+            self.assertNotIn(f"x/{layer}/nested/example.kova:1:", err)
 
     def test_cli_exit_status_and_repository_relative_location(self):
         script = self.repo / "scripts" / SCRIPT.name

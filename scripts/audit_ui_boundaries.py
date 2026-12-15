@@ -25,7 +25,6 @@ IMPORT_PATH = re.compile(
     r"(?<![\w.])import\s+(x\b(?:\s*\.\s*[A-Za-z_][A-Za-z_0-9]*)*)"
     r"(?:\s*\.\s*\{([^}]*)\})?"
 )
-GROUP_MEMBER = re.compile(r"(?:^|,)\s*([A-Za-z_][A-Za-z_0-9]*)")
 
 
 def block_comment_end(source: str, start: int) -> int:
@@ -93,16 +92,10 @@ def audit(repo: Path) -> int:
             for match in IMPORT_PATH.finditer(mask_comments_and_literals(source)):
                 target = re.sub(r"\s+", "", match[1])
                 components = target.split(".")
-                # `import x.{ui, pal}` names layers in the member list;
-                # for deeper imports the first path component determines it.
-                targets = ([components[1]] if len(components) > 1 else
-                           GROUP_MEMBER.findall(match[2] or ""))
-                for layer_name in targets:
-                    if layer_name not in forbidden:
-                        continue
+                # Selective members are symbols of the preceding package path.
+                if len(components) > 1 and components[1] in forbidden:
                     line = source.count("\n", 0, match.start()) + 1
-                    dependency = target if len(components) > 1 else f"x.{layer_name}"
-                    print(f"{path.relative_to(repo)}:{line}: x/{layer} cannot import {dependency}", file=sys.stderr)
+                    print(f"{path.relative_to(repo)}:{line}: x/{layer} cannot import {target}", file=sys.stderr)
                     violations += 1
     print(f"UI boundary audit: {violations} violation(s)")
     return 1 if violations else 0
