@@ -1,0 +1,962 @@
+//! Comprehensive positive & negative tests for KOV-1717:
+//! Generic runtime-decoupled plugin contribution model, panels, commands, permissions,
+//! update budgets, safety rules, 4-gate MCP tool exposure, crash isolation, and HTTP projection.
+//!
+//! Includes both domain-agnostic consumers (`acme.notes`, `acme.metrics`) and a DBX-style
+//! consumer (`dbx.explorer`, `dbx.formatter`) implemented strictly on the test side via generic
+//! declarative IDs without polluting `x/app/plugin/` with any domain-specific types.
+
+package tests.pure_kova.test_kov1717_plugin_contribution
+
+import std.collections.{Vec}
+import std.text.{contains}
+import x.app.plugin.http_projection.{handle_http_projection, project_catalog_json}
+import x.app.plugin.lifecycle.{PluginManifest}
+import x.app.plugin.mcp_gate.{McpToolSpec}
+import x.app.plugin.permission.{DelegationChain, Principal}
+import x.app.plugin.registry.{ContributionRegistry, ContributionSpec}
+import x.app.plugin.types.{
+    ClientTarget,
+    ContributionKind,
+    HostCompat,
+    IsolationMode,
+    LifecycleState,
+    PluginError,
+    RenderSurfaceKind,
+    RuntimeKind,
+    SemVer,
+    UpdateBudget,
+}
+import x.app.plugin.view_model.{DeclarativeViewModel, ViewNode}
+
+fn sv(maj: i64, min: i64, pat: i64) -> SemVer {
+    return SemVer { major: maj, minor: min, patch: pat }
+}
+
+fn default_budget() -> UpdateBudget {
+    return UpdateBudget {
+        max_tree_depth: 4,
+        max_node_count: 8,
+        max_payload_bytes: 2048,
+        max_updates_per_window: 3,
+    }
+}
+
+fn default_compat() -> HostCompat {
+    return HostCompat {
+        min_host: sv(0, 4, 0),
+        max_host: sv(1, 0, 0),
+        abi_version: 1,
+    }
+}
+
+fn vec1(a: String) -> Vec[String] {
+    let v = Vec[String].new()
+    v.push(a)
+    return v
+}
+
+fn vec2(a: String, b: String) -> Vec[String] {
+    let v = Vec[String].new()
+    v.push(a)
+    v.push(b)
+    return v
+}
+
+fn vec3(a: String, b: String, c: String) -> Vec[String] {
+    let v = Vec[String].new()
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    return v
+}
+
+fn vec4(a: String, b: String, c: String, d: String) -> Vec[String] {
+    let v = Vec[String].new()
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v.push(d)
+    return v
+}
+
+fn single_chain(id: String, scopes: Vec[String]) -> DelegationChain {
+    let hops = Vec[Principal].new()
+    hops.push(Principal { id: id, scopes: scopes })
+    return DelegationChain { hops: hops }
+}
+
+fn make_manifest(
+    plugin_id: String,
+    rt: RuntimeKind,
+    iso: IsolationMode,
+    fate_shared: bool,
+    perms: Vec[String],
+    mcp_tools: Vec[String],
+) -> PluginManifest {
+    return PluginManifest {
+        plugin_id: plugin_id,
+        version: sv(1, 0, 0),
+        schema_version: "kova.plugin.v1",
+        host_compat: default_compat(),
+        runtime_kind: rt,
+        isolation_mode: iso,
+        fate_shared: fate_shared,
+        declared_permissions: perms,
+        declared_mcp_tools: mcp_tools,
+        budget: default_budget(),
+    }
+}
+
+fn make_cmd(id: String, plugin_id: String, generation: i64, title: String, perm: String) -> ContributionSpec {
+    return ContributionSpec {
+        id: id,
+        plugin_id: plugin_id,
+        generation: generation,
+        kind: ContributionKind.Command,
+        title: title,
+        schema_version: "kova.contrib.v1",
+        required_permission: perm,
+        surface_kind: RenderSurfaceKind.DeclarativeStandard,
+        web_fallback: "",
+        unsupported_reason: "",
+        keybinding: "Ctrl+Shift+P",
+        menu_group: "plugins",
+        view_model: None,
+    }
+}
+
+fn make_inspector(
+    id: String,
+    plugin_id: String,
+    generation: i64,
+    title: String,
+    perm: String,
+    surface: RenderSurfaceKind,
+    web_fallback: String,
+    unsupported_reason: String,
+) -> ContributionSpec {
+    let nodes = Vec[ViewNode].new()
+    nodes.push(ViewNode {
+        node_id: "root",
+        role: "panel",
+        label: title,
+        value: "ready",
+        action_id: id + ".refresh",
+        depth: 1,
+    })
+    let vm = DeclarativeViewModel {
+        contribution_id: id,
+        plugin_id: plugin_id,
+        generation: generation,
+        title: title,
+        schema_version: "kova.vm.v1",
+        surface_kind: surface,
+        web_fallback: web_fallback,
+        unsupported_reason: unsupported_reason,
+        nodes: nodes,
+        payload_bytes: 128,
+    }
+    return ContributionSpec {
+        id: id,
+        plugin_id: plugin_id,
+        generation: generation,
+        kind: ContributionKind.Inspector,
+        title: title,
+        schema_version: "kova.contrib.v1",
+        required_permission: perm,
+        surface_kind: surface,
+        web_fallback: web_fallback,
+        unsupported_reason: unsupported_reason,
+        keybinding: "",
+        menu_group: "inspectors",
+        view_model: Some(vm),
+    }
+}
+
+fn is_err_code[T](res: Result[T, PluginError], expected: PluginError) -> bool {
+    return match res {
+        Ok(_) => false,
+        Err(e) => e == expected,
+    }
+}
+
+/// 1. Normal registration, Native + JS/Script runtimes (command + inspector each),
+///    domain-agnostic + DBX-style consumer, dual-client discovery, and all declarative kinds.
+fn test_normal_registration_and_dual_runtime() -> void {
+    let policy = vec4("ui.command.invoke", "ui.inspector.read", "ui.theme.read", "ui.settings.read")
+    let mut reg = ContributionRegistry.create(sv(0, 4, 5), 1, policy, Vec[String].new())
+
+    // Domain-agnostic Native runtime plugin (`acme.notes`)
+    let notes_m = make_manifest(
+        "acme.notes",
+        RuntimeKind.Native,
+        IsolationMode.Isolated,
+        false,
+        vec3("ui.command.invoke", "ui.inspector.read", "ui.theme.read"),
+        Vec[String].new(),
+    )
+    let g_notes = reg.register_plugin(notes_m) catch { assert_msg(false, "register acme.notes"); return }
+    assert_eq(g_notes, 1)
+    let _ = reg.activate_plugin("acme.notes", vec3("ui.command.invoke", "ui.inspector.read", "ui.theme.read"), Vec[String].new()) catch {
+        assert_msg(false, "activate acme.notes")
+        return
+    }
+    assert(reg.register_contribution(make_cmd("acme.notes.create", "acme.notes", 1, "Create Note", "ui.command.invoke")).is_ok())
+    assert(reg.register_contribution(make_inspector(
+        "acme.notes.inspector",
+        "acme.notes",
+        1,
+        "Notes Outline Inspector",
+        "ui.inspector.read",
+        RenderSurfaceKind.DeclarativeStandard,
+        "",
+        "",
+    )).is_ok())
+
+    // Domain-agnostic JS/Script runtime plugin (`acme.metrics`)
+    let metrics_m = make_manifest(
+        "acme.metrics",
+        RuntimeKind.JsScript,
+        IsolationMode.Isolated,
+        false,
+        vec3("ui.command.invoke", "ui.inspector.read", "ui.settings.read"),
+        Vec[String].new(),
+    )
+    let _ = reg.register_plugin(metrics_m) catch { assert_msg(false, "register acme.metrics"); return }
+    let _ = reg.activate_plugin("acme.metrics", vec3("ui.command.invoke", "ui.inspector.read", "ui.settings.read"), Vec[String].new()) catch {
+        assert_msg(false, "activate acme.metrics")
+        return
+    }
+    assert(reg.register_contribution(make_cmd("acme.metrics.snapshot", "acme.metrics", 1, "Capture Snapshot", "ui.command.invoke")).is_ok())
+    assert(reg.register_contribution(make_inspector(
+        "acme.metrics.inspector",
+        "acme.metrics",
+        1,
+        "Metrics Live Inspector",
+        "ui.inspector.read",
+        RenderSurfaceKind.DeclarativeStandard,
+        "",
+        "",
+    )).is_ok())
+
+    // Also cover Menu, Keybinding, Theme, Settings declarative kinds
+    let theme_spec = ContributionSpec {
+        id: "acme.notes.solarized",
+        plugin_id: "acme.notes",
+        generation: 1,
+        kind: ContributionKind.Theme,
+        title: "Notes Solarized",
+        schema_version: "kova.theme.v1",
+        required_permission: "ui.theme.read",
+        surface_kind: RenderSurfaceKind.DeclarativeStandard,
+        web_fallback: "",
+        unsupported_reason: "",
+        keybinding: "",
+        menu_group: "",
+        view_model: None,
+    }
+    assert(reg.register_contribution(theme_spec).is_ok())
+
+    let settings_spec = ContributionSpec {
+        id: "acme.metrics.settings",
+        plugin_id: "acme.metrics",
+        generation: 1,
+        kind: ContributionKind.Settings,
+        title: "Metrics Sampling Interval",
+        schema_version: "kova.settings.v1",
+        required_permission: "ui.settings.read",
+        surface_kind: RenderSurfaceKind.DeclarativeStandard,
+        web_fallback: "",
+        unsupported_reason: "",
+        keybinding: "",
+        menu_group: "",
+        view_model: None,
+    }
+    assert(reg.register_contribution(settings_spec).is_ok())
+
+    // DBX-style consumer (test-side only, purely generic SDK IDs/schemas, zero DBX types in x/app/plugin)
+    let dbx_native_m = make_manifest(
+        "dbx.explorer",
+        RuntimeKind.Native,
+        IsolationMode.Isolated,
+        false,
+        vec2("ui.command.invoke", "ui.inspector.read"),
+        Vec[String].new(),
+    )
+    let _ = reg.register_plugin(dbx_native_m) catch { assert_msg(false, "register dbx.explorer"); return }
+    let _ = reg.activate_plugin("dbx.explorer", vec2("ui.command.invoke", "ui.inspector.read"), Vec[String].new()) catch {
+        assert_msg(false, "activate dbx.explorer")
+        return
+    }
+    assert(reg.register_contribution(make_cmd("dbx.explorer.refresh_tree", "dbx.explorer", 1, "Refresh Catalog Tree", "ui.command.invoke")).is_ok())
+    assert(reg.register_contribution(make_inspector(
+        "dbx.explorer.node_inspector",
+        "dbx.explorer",
+        1,
+        "Catalog Node Inspector",
+        "ui.inspector.read",
+        RenderSurfaceKind.NativeDeep,
+        "declarative.tree_fallback",
+        "",
+    )).is_ok())
+
+    // Cover remaining declarative kinds: Menu, Keybinding, Panel, View
+    assert(reg.register_contribution(ContributionSpec {
+        id: "acme.notes.menu_file",
+        plugin_id: "acme.notes",
+        generation: 1,
+        kind: ContributionKind.Menu,
+        title: "Notes Menu",
+        schema_version: "kova.menu.v1",
+        required_permission: "ui.command.invoke",
+        surface_kind: RenderSurfaceKind.DeclarativeStandard,
+        web_fallback: "",
+        unsupported_reason: "",
+        keybinding: "",
+        menu_group: "file",
+        view_model: None,
+    }).is_ok())
+    assert(reg.register_contribution(ContributionSpec {
+        id: "acme.notes.kb_create",
+        plugin_id: "acme.notes",
+        generation: 1,
+        kind: ContributionKind.Keybinding,
+        title: "Create Note Shortcut",
+        schema_version: "kova.keybinding.v1",
+        required_permission: "ui.command.invoke",
+        surface_kind: RenderSurfaceKind.DeclarativeStandard,
+        web_fallback: "",
+        unsupported_reason: "",
+        keybinding: "Ctrl+Alt+N",
+        menu_group: "",
+        view_model: None,
+    }).is_ok())
+    assert(reg.register_contribution(ContributionSpec {
+        id: "acme.metrics.panel_main",
+        plugin_id: "acme.metrics",
+        generation: 1,
+        kind: ContributionKind.Panel,
+        title: "Metrics Panel",
+        schema_version: "kova.panel.v1",
+        required_permission: "ui.inspector.read",
+        surface_kind: RenderSurfaceKind.DeclarativeStandard,
+        web_fallback: "",
+        unsupported_reason: "",
+        keybinding: "",
+        menu_group: "panels",
+        view_model: None,
+    }).is_ok())
+    assert(reg.register_contribution(ContributionSpec {
+        id: "acme.metrics.view_summary",
+        plugin_id: "acme.metrics",
+        generation: 1,
+        kind: ContributionKind.View,
+        title: "Metrics Summary View",
+        schema_version: "kova.view.v1",
+        required_permission: "ui.inspector.read",
+        surface_kind: RenderSurfaceKind.DeclarativeStandard,
+        web_fallback: "",
+        unsupported_reason: "",
+        keybinding: "",
+        menu_group: "views",
+        view_model: None,
+    }).is_ok())
+
+    // Native and Web clients discover the exact same 12 declarative contributions
+    let user = Principal { id: "user:alice", scopes: policy }
+    let native_items = reg.discover_contributions(ClientTarget.NativeDesktop, user)
+    let web_items = reg.discover_contributions(ClientTarget.WebBrowser, user)
+    assert_eq(native_items.len(), 12)
+    assert_eq(web_items.len(), 12)
+
+    // Command invocation succeeds for active generation
+    let chain = single_chain("user:alice", policy)
+    assert(reg.invoke_command("acme.notes.create", 1, chain).is_ok())
+    assert(reg.invoke_command("dbx.explorer.refresh_tree", 1, chain).is_ok())
+}
+
+/// 2. Upgrade lifecycle: generation 1 -> 2, old gen & late callback rejected, audit trail preserved.
+fn test_upgrade_generation_and_late_callbacks() -> void {
+    let policy = vec2("ui.command.invoke", "ui.inspector.read")
+    let mut reg = ContributionRegistry.create(sv(0, 4, 5), 1, policy, Vec[String].new())
+
+    let m1 = make_manifest("acme.notes", RuntimeKind.Native, IsolationMode.Isolated, false, policy, Vec[String].new())
+    let _ = reg.register_plugin(m1) catch { assert_msg(false, "reg"); return }
+    let _ = reg.activate_plugin("acme.notes", policy, Vec[String].new()) catch { assert_msg(false, "act"); return }
+    assert(reg.register_contribution(make_cmd("acme.notes.open", "acme.notes", 1, "Open Note v1", "ui.command.invoke")).is_ok())
+    assert(reg.deliver_callback("acme.notes", 1, "cb.init").is_ok())
+
+    let audit_before_upgrade = reg.audit_count()
+
+    // Upgrade to v2 -> drains gen 1, purges old contributions, bumps generation to 2
+    let mut m2 = make_manifest("acme.notes", RuntimeKind.Native, IsolationMode.Isolated, false, policy, Vec[String].new())
+    m2 = PluginManifest {
+        plugin_id: m2.plugin_id,
+        version: sv(2, 0, 0),
+        schema_version: m2.schema_version,
+        host_compat: m2.host_compat,
+        runtime_kind: m2.runtime_kind,
+        isolation_mode: m2.isolation_mode,
+        fate_shared: m2.fate_shared,
+        declared_permissions: m2.declared_permissions,
+        declared_mcp_tools: m2.declared_mcp_tools,
+        budget: m2.budget,
+    }
+    let g2 = reg.upgrade_plugin("acme.notes", m2, policy, Vec[String].new()) catch { assert_msg(false, "upgrade"); return }
+    assert_eq(g2, 2)
+    assert_eq(reg.plugin_generation("acme.notes"), 2)
+
+    // Register v2 command at generation 2
+    assert(reg.register_contribution(make_cmd("acme.notes.open", "acme.notes", 2, "Open Note v2", "ui.command.invoke")).is_ok())
+
+    // Stale generation 1 command invocation and late callback MUST be rejected
+    let chain = single_chain("user:alice", policy)
+    assert(is_err_code(reg.invoke_command("acme.notes.open", 1, chain), PluginError.StaleGeneration))
+    assert(is_err_code(reg.deliver_callback("acme.notes", 1, "cb.late_v1"), PluginError.StaleGeneration))
+
+    // Generation 2 succeeds
+    assert(reg.invoke_command("acme.notes.open", 2, chain).is_ok())
+    assert(reg.deliver_callback("acme.notes", 2, "cb.v2").is_ok())
+
+    // Disable immediately revokes discovery & new calls while preserving audit log
+    let _ = reg.disable_plugin("acme.notes") catch { assert_msg(false, "disable"); return }
+    assert(is_err_code(reg.deliver_callback("acme.notes", 2, "cb.after_disable"), PluginError.PluginNotActive))
+    let user = Principal { id: "user:alice", scopes: policy }
+    assert_eq(reg.discover_contributions(ClientTarget.NativeDesktop, user).len(), 0)
+    assert(reg.audit_count() > audit_before_upgrade)
+}
+
+/// 3. Permission revocation & delegation chain anti-escalation.
+fn test_permission_revocation_and_delegation() -> void {
+    let policy = vec2("ui.command.invoke", "data.write")
+    let mut reg = ContributionRegistry.create(sv(0, 4, 5), 1, policy, Vec[String].new())
+
+    let m = make_manifest("acme.notes", RuntimeKind.JsScript, IsolationMode.Isolated, false, policy, Vec[String].new())
+    let _ = reg.register_plugin(m) catch { assert_msg(false, "reg"); return }
+    let _ = reg.activate_plugin("acme.notes", policy, Vec[String].new()) catch { assert_msg(false, "act"); return }
+    assert(reg.register_contribution(make_cmd("acme.notes.save", "acme.notes", 1, "Save", "data.write")).is_ok())
+
+    // Valid narrowing delegation: root has [ui.command.invoke, data.write] -> delegate has [data.write]
+    let valid_hops = Vec[Principal].new()
+    valid_hops.push(Principal { id: "user:alice", scopes: vec2("ui.command.invoke", "data.write") })
+    valid_hops.push(Principal { id: "agent:helper", scopes: vec1("data.write") })
+    assert(reg.invoke_command("acme.notes.save", 1, DelegationChain { hops: valid_hops }).is_ok())
+
+    // Escalation attempt: root has ONLY [ui.command.invoke], child tries to claim [data.write] -> DENIED
+    let esc_hops = Vec[Principal].new()
+    esc_hops.push(Principal { id: "user:bob", scopes: vec1("ui.command.invoke") })
+    esc_hops.push(Principal { id: "agent:rogue", scopes: vec2("ui.command.invoke", "data.write") })
+    assert(is_err_code(
+        reg.invoke_command("acme.notes.save", 1, DelegationChain { hops: esc_hops }),
+        PluginError.DelegationEscalationDenied,
+    ))
+
+    // Host revokes `data.write` -> immediate denial for both discovery and invocation
+    reg.revoke_host_permission("data.write")
+    let alice = Principal { id: "user:alice", scopes: policy }
+    assert_eq(reg.discover_contributions(ClientTarget.WebBrowser, alice).len(), 0)
+    assert(is_err_code(
+        reg.invoke_command("acme.notes.save", 1, single_chain("user:alice", policy)),
+        PluginError.PermissionDenied,
+    ))
+}
+
+/// 4. Closing a view/panel immediately blocks subsequent view actions.
+fn test_view_close_blocks_actions() -> void {
+    let policy = vec1("ui.inspector.read")
+    let mut reg = ContributionRegistry.create(sv(0, 4, 5), 1, policy, Vec[String].new())
+
+    let m = make_manifest("acme.notes", RuntimeKind.Native, IsolationMode.Isolated, false, policy, Vec[String].new())
+    let _ = reg.register_plugin(m) catch { assert_msg(false, "reg"); return }
+    let _ = reg.activate_plugin("acme.notes", policy, Vec[String].new()) catch { assert_msg(false, "act"); return }
+    assert(reg.register_contribution(make_inspector(
+        "acme.notes.inspector",
+        "acme.notes",
+        1,
+        "Notes Inspector",
+        "ui.inspector.read",
+        RenderSurfaceKind.DeclarativeStandard,
+        "",
+        "",
+    )).is_ok())
+
+    let chain = single_chain("user:alice", policy)
+    // Action before opening -> ViewClosed
+    assert(is_err_code(reg.dispatch_view_action("acme.notes.inspector", "refresh", 1, chain), PluginError.ViewClosed))
+
+    // Open -> action succeeds
+    assert(reg.open_view("acme.notes.inspector", 1).is_ok())
+    assert(reg.dispatch_view_action("acme.notes.inspector", "refresh", 1, chain).is_ok())
+
+    // Close -> subsequent action rejected with ViewClosed
+    assert(reg.close_view("acme.notes.inspector").is_ok())
+    assert(is_err_code(reg.dispatch_view_action("acme.notes.inspector", "refresh", 1, chain), PluginError.ViewClosed))
+}
+
+/// 5. Duplicate IDs, invalid namespaced IDs, host compatibility, and fate_shared config checks.
+fn test_duplicates_ids_and_host_compat() -> void {
+    let policy = vec1("ui.command.invoke")
+    let mut reg = ContributionRegistry.create(sv(0, 4, 5), 1, policy, Vec[String].new())
+
+    // Invalid plugin namespace (only 1 segment or uppercase)
+    let bad_ns = make_manifest("badplugin", RuntimeKind.Native, IsolationMode.Isolated, false, policy, Vec[String].new())
+    assert(is_err_code(reg.register_plugin(bad_ns), PluginError.InvalidNamespacedId))
+
+    // Host incompatible ABI
+    let bad_abi = PluginManifest {
+        plugin_id: "acme.compat",
+        version: sv(1, 0, 0),
+        schema_version: "kova.plugin.v1",
+        host_compat: HostCompat { min_host: sv(0, 4, 0), max_host: sv(1, 0, 0), abi_version: 99 },
+        runtime_kind: RuntimeKind.Native,
+        isolation_mode: IsolationMode.Isolated,
+        fate_shared: false,
+        declared_permissions: policy,
+        declared_mcp_tools: Vec[String].new(),
+        budget: default_budget(),
+    }
+    assert(is_err_code(reg.register_plugin(bad_abi), PluginError.HostIncompatible))
+
+    // Host incompatible semver (requires >= 2.0.0)
+    let bad_ver = PluginManifest {
+        plugin_id: "acme.future",
+        version: sv(1, 0, 0),
+        schema_version: "kova.plugin.v1",
+        host_compat: HostCompat { min_host: sv(2, 0, 0), max_host: sv(3, 0, 0), abi_version: 1 },
+        runtime_kind: RuntimeKind.Native,
+        isolation_mode: IsolationMode.Isolated,
+        fate_shared: false,
+        declared_permissions: policy,
+        declared_mcp_tools: Vec[String].new(),
+        budget: default_budget(),
+    }
+    assert(is_err_code(reg.register_plugin(bad_ver), PluginError.HostIncompatible))
+
+    // TrustedInProcess without fate_shared: true rejected
+    let bad_fate = make_manifest("acme.unsafe_inproc", RuntimeKind.Native, IsolationMode.TrustedInProcess, false, policy, Vec[String].new())
+    assert(is_err_code(reg.register_plugin(bad_fate), PluginError.InvalidFateSharedConfig))
+
+    // Valid plugin + duplicate plugin ID rejected
+    let ok_m = make_manifest("acme.notes", RuntimeKind.Native, IsolationMode.Isolated, false, policy, Vec[String].new())
+    assert(reg.register_plugin(ok_m).is_ok())
+    assert(is_err_code(reg.register_plugin(ok_m), PluginError.DuplicatePluginId))
+    let _ = reg.activate_plugin("acme.notes", policy, Vec[String].new()) catch { assert_msg(false, "act"); return }
+
+    // Invalid contribution ID (<3 segments) rejected
+    assert(is_err_code(
+        reg.register_contribution(make_cmd("acme.open", "acme.notes", 1, "Bad ID", "ui.command.invoke")),
+        PluginError.InvalidNamespacedId,
+    ))
+
+    // Duplicate namespaced contribution ID rejected
+    assert(reg.register_contribution(make_cmd("acme.notes.open", "acme.notes", 1, "Open", "ui.command.invoke")).is_ok())
+    assert(is_err_code(
+        reg.register_contribution(make_cmd("acme.notes.open", "acme.notes", 1, "Duplicate Open", "ui.command.invoke")),
+        PluginError.DuplicateContributionId,
+    ))
+}
+
+/// 6. Update budget exceeded negative tests (tree depth, node count, payload bytes, update rate).
+fn test_update_budgets_exceeded() -> void {
+    let policy = vec1("ui.inspector.read")
+    let mut reg = ContributionRegistry.create(sv(0, 4, 5), 1, policy, Vec[String].new())
+
+    let tight_budget = UpdateBudget {
+        max_tree_depth: 2,
+        max_node_count: 2,
+        max_payload_bytes: 256,
+        max_updates_per_window: 2,
+    }
+    let m = PluginManifest {
+        plugin_id: "acme.budget",
+        version: sv(1, 0, 0),
+        schema_version: "kova.plugin.v1",
+        host_compat: default_compat(),
+        runtime_kind: RuntimeKind.JsScript,
+        isolation_mode: IsolationMode.Isolated,
+        fate_shared: false,
+        declared_permissions: policy,
+        declared_mcp_tools: Vec[String].new(),
+        budget: tight_budget,
+    }
+    let _ = reg.register_plugin(m) catch { assert_msg(false, "reg"); return }
+    let _ = reg.activate_plugin("acme.budget", policy, Vec[String].new()) catch { assert_msg(false, "act"); return }
+    assert(reg.register_contribution(make_inspector(
+        "acme.budget.panel",
+        "acme.budget",
+        1,
+        "Budget Panel",
+        "ui.inspector.read",
+        RenderSurfaceKind.DeclarativeStandard,
+        "",
+        "",
+    )).is_ok())
+    assert(reg.open_view("acme.budget.panel", 1).is_ok())
+
+    // (a) Tree depth exceeded (depth 5 > max 2)
+    let deep_nodes = Vec[ViewNode].new()
+    deep_nodes.push(ViewNode { node_id: "n1", role: "item", label: "Deep", value: "v", action_id: "a", depth: 5 })
+    let vm_deep = DeclarativeViewModel {
+        contribution_id: "acme.budget.panel",
+        plugin_id: "acme.budget",
+        generation: 1,
+        title: "Deep",
+        schema_version: "kova.vm.v1",
+        surface_kind: RenderSurfaceKind.DeclarativeStandard,
+        web_fallback: "",
+        unsupported_reason: "",
+        nodes: deep_nodes,
+        payload_bytes: 64,
+    }
+    assert(is_err_code(reg.update_view_model("acme.budget.panel", 1, vm_deep), PluginError.BudgetExceededDepth))
+
+    // (b) Node count exceeded (3 > max 2)
+    let many_nodes = Vec[ViewNode].new()
+    many_nodes.push(ViewNode { node_id: "n1", role: "item", label: "1", value: "v", action_id: "a", depth: 1 })
+    many_nodes.push(ViewNode { node_id: "n2", role: "item", label: "2", value: "v", action_id: "a", depth: 1 })
+    many_nodes.push(ViewNode { node_id: "n3", role: "item", label: "3", value: "v", action_id: "a", depth: 1 })
+    let vm_many = DeclarativeViewModel {
+        contribution_id: "acme.budget.panel",
+        plugin_id: "acme.budget",
+        generation: 1,
+        title: "Many",
+        schema_version: "kova.vm.v1",
+        surface_kind: RenderSurfaceKind.DeclarativeStandard,
+        web_fallback: "",
+        unsupported_reason: "",
+        nodes: many_nodes,
+        payload_bytes: 64,
+    }
+    assert(is_err_code(reg.update_view_model("acme.budget.panel", 1, vm_many), PluginError.BudgetExceededNodes))
+
+    // (c) Payload bytes exceeded (512 > max 256)
+    let ok_nodes = Vec[ViewNode].new()
+    ok_nodes.push(ViewNode { node_id: "n1", role: "item", label: "Ok", value: "v", action_id: "a", depth: 1 })
+    let vm_big = DeclarativeViewModel {
+        contribution_id: "acme.budget.panel",
+        plugin_id: "acme.budget",
+        generation: 1,
+        title: "Big",
+        schema_version: "kova.vm.v1",
+        surface_kind: RenderSurfaceKind.DeclarativeStandard,
+        web_fallback: "",
+        unsupported_reason: "",
+        nodes: ok_nodes,
+        payload_bytes: 512,
+    }
+    assert(is_err_code(reg.update_view_model("acme.budget.panel", 1, vm_big), PluginError.BudgetExceededPayload))
+
+    // (d) Rate limit: 2 valid updates succeed, 3rd update rejected with BudgetExceededRate
+    let vm_ok = DeclarativeViewModel {
+        contribution_id: "acme.budget.panel",
+        plugin_id: "acme.budget",
+        generation: 1,
+        title: "Ok",
+        schema_version: "kova.vm.v1",
+        surface_kind: RenderSurfaceKind.DeclarativeStandard,
+        web_fallback: "",
+        unsupported_reason: "",
+        nodes: ok_nodes,
+        payload_bytes: 64,
+    }
+    assert(reg.update_view_model("acme.budget.panel", 1, vm_ok).is_ok())
+    assert(reg.update_view_model("acme.budget.panel", 1, vm_ok).is_ok())
+    assert(is_err_code(reg.update_view_model("acme.budget.panel", 1, vm_ok), PluginError.BudgetExceededRate))
+}
+
+/// 7. Unsafe content (DOM/HTML/script/raw UI pointer) and NativeDeep web fallback rules.
+fn test_safety_and_native_deep_fallback() -> void {
+    let policy = vec2("ui.command.invoke", "ui.inspector.read")
+    let mut reg = ContributionRegistry.create(sv(0, 4, 5), 1, policy, Vec[String].new())
+
+    let m = make_manifest("acme.sec", RuntimeKind.Native, IsolationMode.Isolated, false, policy, Vec[String].new())
+    let _ = reg.register_plugin(m) catch { assert_msg(false, "reg"); return }
+    let _ = reg.activate_plugin("acme.sec", policy, Vec[String].new()) catch { assert_msg(false, "act"); return }
+
+    // Script injection rejected
+    assert(is_err_code(
+        reg.register_contribution(make_cmd("acme.sec.xss", "acme.sec", 1, "<script>alert(1)</script>", "ui.command.invoke")),
+        PluginError.UnsafeContentRejected,
+    ))
+
+    // Raw HTML injection rejected
+    assert(is_err_code(
+        reg.register_contribution(make_cmd("acme.sec.html", "acme.sec", 1, "<div onclick=1>hi</div>", "ui.command.invoke")),
+        PluginError.UnsafeContentRejected,
+    ))
+
+    // Private native UI pointer marker rejected
+    assert(is_err_code(
+        reg.register_contribution(make_cmd("acme.sec.ptr", "acme.sec", 1, "ui_ptr:0xdeadbeef", "ui.command.invoke")),
+        PluginError.UnsafeContentRejected,
+    ))
+
+    // NativeDeep component WITHOUT web_fallback or unsupported_reason rejected
+    assert(is_err_code(
+        reg.register_contribution(make_inspector(
+            "acme.sec.deep_bad",
+            "acme.sec",
+            1,
+            "GPU Profiler",
+            "ui.inspector.read",
+            RenderSurfaceKind.NativeDeep,
+            "",
+            "",
+        )),
+        PluginError.MissingWebFallback,
+    ))
+
+    // NativeDeep component WITH unsupported_reason accepted
+    assert(reg.register_contribution(make_inspector(
+        "acme.sec.deep_ok",
+        "acme.sec",
+        1,
+        "GPU Profiler",
+        "ui.inspector.read",
+        RenderSurfaceKind.NativeDeep,
+        "",
+        "Requires native Metal/Vulkan surface; use desktop app.",
+    )).is_ok())
+}
+
+/// 8. Four-gate MCP tool exposure & UI command non-auto-exposure.
+fn test_mcp_four_gate_governance() -> void {
+    let policy = vec3("ui.command.invoke", "mcp.read", "mcp.write")
+    let allowlist = vec2("dbx.formatter.format_doc", "dbx.formatter.not_registered_rt")
+    let mut reg = ContributionRegistry.create(sv(0, 4, 5), 1, policy, allowlist)
+
+    // DBX-style JS/Script plugin declaring MCP tools in manifest
+    let m = make_manifest(
+        "dbx.formatter",
+        RuntimeKind.JsScript,
+        IsolationMode.Isolated,
+        false,
+        vec2("ui.command.invoke", "mcp.write"),
+        vec3("dbx.formatter.format_doc", "dbx.formatter.unlisted_tool", "dbx.formatter.not_registered_rt"),
+    )
+    let _ = reg.register_plugin(m) catch { assert_msg(false, "reg"); return }
+    // Runtime only registers `format_doc` and `unlisted_tool`, NOT `runtime_missing_tool`
+    let _ = reg.activate_plugin(
+        "dbx.formatter",
+        vec2("ui.command.invoke", "mcp.write"),
+        vec2("dbx.formatter.format_doc", "dbx.formatter.unlisted_tool"),
+    ) catch { assert_msg(false, "act"); return }
+
+    // Register a UI command -> MUST NOT auto-expose as MCP tool!
+    assert(reg.register_contribution(make_cmd("dbx.formatter.ui_only", "dbx.formatter", 1, "UI Format", "ui.command.invoke")).is_ok())
+    let full_chain = single_chain("agent:copilot", policy)
+    assert(is_err_code(
+        reg.invoke_mcp_tool("dbx.formatter.ui_only", 1, full_chain),
+        PluginError.McpUiCommandNotAutoExposed,
+    ))
+
+    // Register MCP tool specs for gate testing
+    assert(reg.register_mcp_tool(McpToolSpec {
+        tool_id: "dbx.formatter.format_doc",
+        plugin_id: "dbx.formatter",
+        generation: 1,
+        required_permission: "mcp.write",
+        is_write_capable: true,
+        description: "Format structured document",
+        schema_version: "kova.mcp.v1",
+    }).is_ok())
+
+    assert(reg.register_mcp_tool(McpToolSpec {
+        tool_id: "dbx.formatter.not_in_manifest",
+        plugin_id: "dbx.formatter",
+        generation: 1,
+        required_permission: "mcp.write",
+        is_write_capable: true,
+        description: "Undeclared tool",
+        schema_version: "kova.mcp.v1",
+    }).is_ok())
+
+    assert(reg.register_mcp_tool(McpToolSpec {
+        tool_id: "dbx.formatter.unlisted_tool",
+        plugin_id: "dbx.formatter",
+        generation: 1,
+        required_permission: "mcp.write",
+        is_write_capable: true,
+        description: "Not in host allowlist",
+        schema_version: "kova.mcp.v1",
+    }).is_ok())
+
+    assert(reg.register_mcp_tool(McpToolSpec {
+        tool_id: "dbx.formatter.not_registered_rt",
+        plugin_id: "dbx.formatter",
+        generation: 1,
+        required_permission: "mcp.write",
+        is_write_capable: true,
+        description: "Declared in manifest and allowlist, but missing runtime registration",
+        schema_version: "kova.mcp.v1",
+    }).is_ok())
+
+    // Gate 1 fail: not declared in manifest
+    assert(is_err_code(
+        reg.invoke_mcp_tool("dbx.formatter.not_in_manifest", 1, full_chain),
+        PluginError.McpGateDeniedManifest,
+    ))
+
+    // Gate 2 fail: declared in manifest & allowlist, but not registered in runtime_mcp_tools
+    assert(is_err_code(
+        reg.invoke_mcp_tool("dbx.formatter.not_registered_rt", 1, full_chain),
+        PluginError.McpGateDeniedRuntime,
+    ))
+
+    // Gate 3 fail: not in host allowlist
+    assert(is_err_code(
+        reg.invoke_mcp_tool("dbx.formatter.unlisted_tool", 1, full_chain),
+        PluginError.McpGateDeniedAllowlist,
+    ))
+
+    // Gate 4 fail: principal lacks `mcp.write`
+    let readonly_chain = single_chain("agent:reader", vec1("mcp.read"))
+    assert(is_err_code(
+        reg.invoke_mcp_tool("dbx.formatter.format_doc", 1, readonly_chain),
+        PluginError.McpGateDeniedPrincipal,
+    ))
+
+    // All 4 gates pass!
+    assert(reg.invoke_mcp_tool("dbx.formatter.format_doc", 1, full_chain).is_ok())
+
+    // Host revokes allowlist -> immediately blocked
+    reg.revoke_mcp_allowlist("dbx.formatter.format_doc")
+    assert(is_err_code(
+        reg.invoke_mcp_tool("dbx.formatter.format_doc", 1, full_chain),
+        PluginError.McpGateDeniedAllowlist,
+    ))
+}
+
+/// 9. Isolated crash recovery vs TrustedInProcess fate-shared semantics.
+fn test_crash_isolation_vs_fate_shared() -> void {
+    let policy = vec1("ui.command.invoke")
+    let mut reg = ContributionRegistry.create(sv(0, 4, 5), 1, policy, Vec[String].new())
+
+    let iso_m = make_manifest("acme.isolated", RuntimeKind.JsScript, IsolationMode.Isolated, false, policy, Vec[String].new())
+    let sib_m = make_manifest("acme.sibling", RuntimeKind.Native, IsolationMode.Isolated, false, policy, Vec[String].new())
+    let _ = reg.register_plugin(iso_m) catch { assert_msg(false, "reg iso"); return }
+    let _ = reg.register_plugin(sib_m) catch { assert_msg(false, "reg sib"); return }
+    let _ = reg.activate_plugin("acme.isolated", policy, Vec[String].new()) catch { assert_msg(false, "act iso"); return }
+    let _ = reg.activate_plugin("acme.sibling", policy, Vec[String].new()) catch { assert_msg(false, "act sib"); return }
+    assert(reg.register_contribution(make_cmd("acme.sibling.ping", "acme.sibling", 1, "Ping", "ui.command.invoke")).is_ok())
+
+    // Crash isolated plugin -> host stays alive, sibling continues working, audit retained
+    assert(reg.report_plugin_crash("acme.isolated", "uncaught_exception").is_ok())
+    assert(reg.host_alive)
+    let st = reg.plugin_state("acme.isolated") ?? { assert_msg(false, "state"); return }
+    assert(st == LifecycleState.Failed)
+    let chain = single_chain("user:alice", policy)
+    assert(reg.invoke_command("acme.sibling.ping", 1, chain).is_ok())
+
+    // Recover isolated plugin -> generation bumps from 1 to 2
+    let gen2 = reg.recover_isolated_plugin("acme.isolated", policy, Vec[String].new()) catch {
+        assert_msg(false, "recover")
+        return
+    }
+    assert_eq(gen2, 2)
+    assert(reg.host_alive)
+
+    // Now test TrustedInProcess (`fate_shared: true`) crash -> terminates host
+    let trusted_m = make_manifest("acme.kernel_ext", RuntimeKind.Native, IsolationMode.TrustedInProcess, true, policy, Vec[String].new())
+    let _ = reg.register_plugin(trusted_m) catch { assert_msg(false, "reg trusted"); return }
+    let _ = reg.activate_plugin("acme.kernel_ext", policy, Vec[String].new()) catch { assert_msg(false, "act trusted"); return }
+
+    let audit_before_fatal = reg.audit_count()
+    assert(is_err_code(
+        reg.report_plugin_crash("acme.kernel_ext", "segfault_in_process"),
+        PluginError.FateSharedHostTerminated,
+    ))
+    assert(!reg.host_alive)
+    // Sibling commands are now blocked because host is terminated, and audit log is preserved
+    assert(is_err_code(
+        reg.invoke_command("acme.sibling.ping", 1, chain),
+        PluginError.FateSharedHostTerminated,
+    ))
+    assert(reg.audit_count() > audit_before_fatal)
+}
+
+/// 10. HTTP/Web declarative projection & Web native-loader blocking.
+fn test_http_projection_and_web_guards() -> void {
+    let policy = vec2("ui.command.invoke", "ui.inspector.read")
+    let mut reg = ContributionRegistry.create(sv(0, 4, 5), 1, policy, Vec[String].new())
+
+    let m = make_manifest("dbx.explorer", RuntimeKind.Native, IsolationMode.Isolated, false, policy, Vec[String].new())
+    let _ = reg.register_plugin(m) catch { assert_msg(false, "reg"); return }
+    let _ = reg.activate_plugin("dbx.explorer", policy, Vec[String].new()) catch { assert_msg(false, "act"); return }
+    assert(reg.register_contribution(make_cmd("dbx.explorer.open", "dbx.explorer", 1, "Open Explorer", "ui.command.invoke")).is_ok())
+    assert(reg.register_contribution(make_inspector(
+        "dbx.explorer.gpu_grid",
+        "dbx.explorer",
+        1,
+        "GPU Grid Inspector",
+        "ui.inspector.read",
+        RenderSurfaceKind.NativeDeep,
+        "declarative.table_fallback",
+        "Requires native GPU pipeline",
+    )).is_ok())
+
+    let web_user = Principal { id: "web:carol", scopes: policy }
+    let catalog = project_catalog_json(reg, ClientTarget.WebBrowser, web_user)
+    assert(contains(catalog, "\"client\":\"web_browser\""))
+    assert(contains(catalog, "\"id\":\"dbx.explorer.open\""))
+    assert(contains(catalog, "\"surface_kind\":\"native_deep\""))
+    assert(contains(catalog, "\"web_fallback\":\"declarative.table_fallback\""))
+    assert(contains(catalog, "\"unsupported_reason\":\"Requires native GPU pipeline\""))
+
+    // GET /api/v1/plugins/contributions succeeds
+    let resp = handle_http_projection(
+        reg,
+        "GET",
+        "/api/v1/plugins/contributions",
+        "",
+        ClientTarget.WebBrowser,
+        web_user,
+        "",
+        0,
+    ) catch { assert_msg(false, "http get"); return }
+    assert_eq(resp.status_code, 200)
+    assert(contains(resp.body, "dbx.explorer.gpu_grid"))
+
+    // Web attempting to load a native DLL / shared library MUST be rejected
+    assert(is_err_code(
+        handle_http_projection(
+            reg,
+            "POST",
+            "/api/v1/plugins/load-native",
+            "{\"path\":\"libdbx_explorer.dll\"}",
+            ClientTarget.WebBrowser,
+            web_user,
+            "",
+            0,
+        ),
+        PluginError.WebNativeLoaderForbidden,
+    ))
+    assert(is_err_code(
+        handle_http_projection(
+            reg,
+            "POST",
+            "/api/v1/plugins/upload/custom.so",
+            "",
+            ClientTarget.WebBrowser,
+            web_user,
+            "",
+            0,
+        ),
+        PluginError.WebNativeLoaderForbidden,
+    ))
+}
+
+fn main() -> void {
+    test_normal_registration_and_dual_runtime()
+    test_upgrade_generation_and_late_callbacks()
+    test_permission_revocation_and_delegation()
+    test_view_close_blocks_actions()
+    test_duplicates_ids_and_host_compat()
+    test_update_budgets_exceeded()
+    test_safety_and_native_deep_fallback()
+    test_mcp_four_gate_governance()
+    test_crash_isolation_vs_fate_shared()
+    test_http_projection_and_web_guards()
+    println("KOV-1717 pure-Kova plugin contribution model tests: ALL 10 SUITES PASSED")
+}
