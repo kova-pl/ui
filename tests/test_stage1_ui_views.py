@@ -358,17 +358,21 @@ def check_diagnostics():
         assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
     assert compile_source("run", FIXTURES / "lang3_closures_sugar.kova") == ""
 
-    for name, codes in [
-        ("core_i5_neg_view_new", ("E0920", "E0936")),
-        ("core_i5_neg_view_escape", ("E0920", "E0707", "E0936")),
-        ("core_i37_neg_view_storage", ("E0920", "E0936")),
-        ("enum_dyn_trait_neg", ("E0920", "E0880", "E0936")),
-        ("wb56_neg_comptime_view", ("E0920", "E0936")),
+    # Kova v0.5.0 retired `@view struct` (v0.4 E0936) in favor of `@unique struct` + recursive
+    # `drop_in_place[T]` (which permits `@unique` inside `Option[T]` / `Vec[T]`, retiring the
+    # `Option[@view]` rule while preserving E0906 against raw slice storage in `Vec[[]T]`).
+    # Keep genuine semantic negative assertions below rather than `@view` syntax retirement E0920:
+    for name, code in [
+        ("core_i5_neg_view_new", "E0714"),      # `new` cannot place an `@unique` value behind a shared reference
+        ("core_i5_neg_view_escape", "E0712"),   # cannot return a borrowed slice or reference from a function
+        ("core_i37_neg_view_storage", "E0906"), # cannot store a raw slice view in `Vec` (`Option[@unique]` is now valid)
+        ("enum_dyn_trait_neg", "E0880"),        # `dyn` trait coercion / assoc-type / mutability negative diagnostics
+        ("wb56_neg_comptime_view", "E0811"),    # `comptime` cannot construct `@unique` resource
     ]:
         diagnostics = json.loads(compile_source(
             "check", FIXTURES / f"{name}.kova", "--format=json", expected=1
         ))["diagnostics"]
-        assert any(d["code"] in codes for d in diagnostics), (name, diagnostics)
+        assert any(d["code"] == code for d in diagnostics), (name, diagnostics)
 
 
 def check_viewpoint_diagnostics():
