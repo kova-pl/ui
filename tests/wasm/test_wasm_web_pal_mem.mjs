@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import {existsSync, readFileSync} from "node:fs"
+import {readFileSync} from "node:fs"
 import test from "node:test"
 import {
   CAP_ASYNC_CLIPBOARD_KVT1,
@@ -23,7 +23,7 @@ import {
 const OP_RECT = 7
 const OP_ROUNDED_RECT = 8
 const OP_FILL_COLOR = 16
-const OP_DRAW_PARAGRAPH_SPAN = 27
+const OP_FILL = 24
 
 const FORBIDDEN_MODULES = new Set([
   "env",
@@ -83,8 +83,8 @@ test("bounds, null-pointer, UTF-8, and RenderTape validation fail closed", () =>
 
   // Exceeding maxOps fails closed with WEB_PAL_ERR_EXCEEDS_LIMIT
   const smallTape = encodeTapeOps([
-    {opcode: OP_FILL_COLOR, args: [0.5]},
-    {opcode: OP_FILL_COLOR, args: [1.0]},
+    {opcode: OP_FILL_COLOR, args: [0.5, 0, 0, 1]},
+    {opcode: OP_FILL_COLOR, args: [1, 0, 0, 1]},
   ])
   assert.equal(mem.writeBytes(256, smallTape, smallTape.byteLength).ok, true)
   const over = mem.readRenderTape(256, smallTape.byteLength, 1)
@@ -133,14 +133,14 @@ test("16 consecutive memory.grow events preserve RenderTape, FontGridMetrics, Sh
 
     // 1. Write & decode RenderTape on the newly grown page
     const tapeBytes = encodeTapeOps([
-      {opcode: OP_FILL_COLOR, flags: 1, args: [round / 16]},
+      {opcode: OP_FILL_COLOR, flags: 1, args: [round / 16, 0, 0, 1]},
       {
         opcode: OP_ROUNDED_RECT,
         flags: 2,
         animMask: 1 << 4,
         args: [round * 10, round * 20, 320, 180, round],
       },
-      {opcode: OP_DRAW_PARAGRAPH_SPAN, flags: 0, args: [16, 40, round]},
+      {opcode: OP_RECT, flags: 0, args: [round, 40, 64, 48]},
     ])
     const wTape = mem.writeBytes(tapePtr, tapeBytes, tapeBytes.byteLength)
     assert.equal(wTape.ok, true)
@@ -151,8 +151,8 @@ test("16 consecutive memory.grow events preserve RenderTape, FontGridMetrics, Sh
     assert.equal(rTape.ops[1].opcode, OP_ROUNDED_RECT)
     assert.equal(rTape.ops[1].animMask, 16)
     assert.equal(rTape.ops[1].words[4], round)
-    assert.equal(rTape.ops[2].opcode, OP_DRAW_PARAGRAPH_SPAN)
-    assert.equal(rTape.ops[2].floats[2], round)
+    assert.equal(rTape.ops[2].opcode, OP_RECT)
+    assert.equal(rTape.ops[2].floats[0], round)
 
     // 2. Write & verify 24-byte FontGridMetrics
     const wMetrics = mem.writeFontGridMetrics(metricsPtr, FONT_GRID_METRICS_BYTES, {
@@ -211,7 +211,7 @@ test("16 consecutive memory.grow events preserve RenderTape, FontGridMetrics, Sh
 
 test("compiled freestanding SceneCore + RenderTape Wasm module has zero env/wasi imports and survives 16x memory.grow", async (t) => {
   const fixturePath = process.env.KOVA_WASM_FIXTURE
-  if (!fixturePath || !existsSync(fixturePath)) {
+  if (!fixturePath) {
     t.skip("set KOVA_WASM_FIXTURE=/path/to/fixture_scene_tape_web_pal.wasm to run compiled Wasm gate")
     return
   }
@@ -242,9 +242,16 @@ test("compiled freestanding SceneCore + RenderTape Wasm module has zero env/wasi
     web_pal_query_capabilities: () =>
       CAP_WEBGPU_SDF_PRIMARY | CAP_CANVAS2D_FALLBACK | CAP_PARTIAL_DAMAGE_PRESENT | CAP_FRACTIONAL_DPR,
     web_pal_surface_create: (slot, _w, _h, _dpr, _backend) => (1n << 32n) | BigInt(slot >>> 0),
-    web_pal_surface_submit_tape: (_handle, frameId, tapePtr, tapeLen) => {
+    web_pal_surface_submit_tape: (handle, frameId, tapePtr, tapeLen, slotsPtr, slotCount) => {
+      assert.equal(handle, (1n << 32n) | 7n)
       const decoded = mem.readRenderTape(tapePtr, tapeLen)
       if (!decoded.ok) return decoded.code
+      assert.equal(slotCount, 1)
+      const slots = mem.readF32ArrayCopy(slotsPtr, slotCount)
+      if (!slots.ok) return slots.code
+      const roundedRect = decoded.ops[1]
+      assert.equal(roundedRect.animMask, 1 << 4)
+      assert.equal(slots.values[roundedRect.words[4] - 1], 6)
       submittedFrames.push({frameId, ops: decoded.ops})
       return WEB_PAL_OK
     },
@@ -264,10 +271,15 @@ test("compiled freestanding SceneCore + RenderTape Wasm module has zero env/wasi
       })
       return res.code
     },
-    web_pal_font_shape_complex_span: (_key, _up, _ul, _dir, outPtr, outCap) => {
-      const res = mem.writeShapedCells(outPtr, outCap, [
-        {glyphId: 42, clusterStart: 0, clusterEnd: 1, advanceX: 9.0, offsetX: 0, offsetY: 0, flags: 0},
-        {glyphId: 43, clusterStart: 1, clusterEnd: 2, advanceX: 9.0, offsetX: 0, offsetY: 0, flags: 0},
+    web_pal_font_shape_complex_span: (_key, utf8Ptr, utf8Len, _dir, outPtr, outCellCount) => {
+      assert.equal(outCellCount, 2, "shaping capacity is a count of ShapedCells")
+      const input = mem.readUtf8(utf8Ptr, utf8Len)
+      if (!input.ok) return input.code
+      assert.equal(input.text, "אב")
+      const outBytes = outCellCount * SHAPED_CELL_BYTES
+      const res = mem.writeShapedCells(outPtr, outBytes, [
+        {glyphId: 42, clusterStart: 0, clusterEnd: 2, advanceX: 9.0, offsetX: 0, offsetY: 0, flags: 0},
+        {glyphId: 43, clusterStart: 2, clusterEnd: 4, advanceX: 9.0, offsetX: 0, offsetY: 0, flags: 0},
       ])
       return res.ok ? res.written : res.code
     },
@@ -312,10 +324,12 @@ test("compiled freestanding SceneCore + RenderTape Wasm module has zero env/wasi
   assert.ok(growCount >= 16, `expected >= 16 memory.grow events, observed ${growCount}`)
   assert.equal(submittedFrames.length, 16)
   for (let i = 0; i < 16; i++) {
+    assert.equal(submittedFrames[i].frameId, BigInt(i + 1))
     assert.equal(submittedFrames[i].ops.length, 4)
     assert.equal(submittedFrames[i].ops[0].opcode, OP_FILL_COLOR)
+    assert.deepEqual([...submittedFrames[i].ops[0].floats], [0.25, 0, 0, 1])
     assert.equal(submittedFrames[i].ops[1].opcode, OP_ROUNDED_RECT)
     assert.equal(submittedFrames[i].ops[2].opcode, OP_RECT)
-    assert.equal(submittedFrames[i].ops[3].opcode, OP_DRAW_PARAGRAPH_SPAN)
+    assert.equal(submittedFrames[i].ops[3].opcode, OP_FILL)
   }
 })
