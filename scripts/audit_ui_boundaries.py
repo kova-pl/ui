@@ -14,11 +14,51 @@ FORBIDDEN_IMPORTS = {
 }
 
 COMMENT_OR_LITERAL = re.compile(
-    r"""//[^\n]* | /\* | "(?:\\[\s\S]|[^"\\])*" | '(?:\\[\s\S]|[^'\\])*'""",
+    r"""(?P<template>\b(?:f|sql|cmd|log)") | //[^\n]* | /\* |
+        "(?:\\[\s\S]|[^"\\])*" | '(?:\\[\s\S]|[^'\\])*'""",
     re.VERBOSE,
 )
 BLOCK_DELIMITER = re.compile(r"/\*|\*/")
+TEMPLATE_TEXT = re.compile(r'\\[^\n]|\{\{|\}\}|["{\n]')
+INTERPOLATION_TOKEN = re.compile(COMMENT_OR_LITERAL.pattern + r" | [{}\n]", re.VERBOSE)
 IMPORT_PATH = re.compile(r"\bimport\s+(x(?:\s*\.\s*[A-Za-z_][A-Za-z_0-9]*)+)")
+
+
+def block_comment_end(source: str, start: int) -> int:
+    depth = 1
+    for delimiter in BLOCK_DELIMITER.finditer(source, start):
+        depth += 1 if delimiter[0] == "/*" else -1
+        if depth == 0:
+            return delimiter.end()
+    return len(source)
+
+
+def template_end(source: str, start: int) -> int:
+    """Scan text and interpolation tokens until the outer template closes."""
+    # Each nested template starts in text mode at brace depth zero.
+    brace_depths = [0]
+    while brace_depths:
+        in_interpolation = brace_depths[-1] > 0
+        tokens = INTERPOLATION_TOKEN if in_interpolation else TEMPLATE_TEXT
+        match = tokens.search(source, start)
+        if match is None:
+            return len(source)
+        token = match[0]
+        start = match.end()
+        if token == "\n":
+            return match.start()
+        if token == "{":
+            brace_depths[-1] += 1
+        elif in_interpolation:
+            if token == "}":
+                brace_depths[-1] -= 1
+            elif token == "/*":
+                start = block_comment_end(source, start)
+            elif match["template"]:
+                brace_depths.append(0)
+        elif token == '"':
+            brace_depths.pop()
+    return start
 
 
 def mask_comments_and_literals(source: str) -> str:
@@ -29,16 +69,11 @@ def mask_comments_and_literals(source: str) -> str:
         parts.append(source[start:match.start()])
         end = match.end()
         if match[0] == "/*":
-            depth = 1
-            for delimiter in BLOCK_DELIMITER.finditer(source, end):
-                depth += 1 if delimiter[0] == "/*" else -1
-                if depth == 0:
-                    end = delimiter.end()
-                    break
-            else:
-                end = len(source)
+            end = block_comment_end(source, end)
+        elif match["template"]:
+            end = template_end(source, end)
         masked = re.sub(r"[^\n]", " ", source[match.start():end])
-        if match[0].startswith(('"', "'")):
+        if match["template"] or match[0].startswith(('"', "'")):
             masked = '"' + masked[1:]
         parts.append(masked)
         start = end
