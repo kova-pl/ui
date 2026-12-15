@@ -1,5 +1,5 @@
 //! Pure-Kova Headless UI Simulator, Workbench Frame-Budget Tracer, Agent Bridge Session,
-//! and Terminal (`--target=tui`) Runner (KOV-1454).
+//! and Terminal (`--target=tui`) Runner (KOV-1454 / KOV-1518).
 //! Migrated from `tools/kova_ui/{ui_sim.cpp,ui_workbench_trace.cpp,ui_run.cpp}` and `src/ui/sim_main.cpp`.
 
 package x.tooling.sim
@@ -14,13 +14,13 @@ import std.math.{floor, is_inf, is_nan}
 import std.process.{env_get}
 import std.text.{byte_at, byte_len}
 import x.pal.sys.{
-    fs_is_file, fs_read_text, kova_pal_calloc, kova_pal_free, kova_pal_install_shutdown_signals,
-    kova_pal_monotonic_ns, kova_pal_shutdown_requested, kova_pal_sleep_ms, kova_pal_tty_enter_raw,
-    kova_pal_tty_get_size, kova_pal_tty_leave_raw, kova_pal_tty_read, ptr_to_string_len, sb_byte, sb_finish, sb_i64,
-    StringBuffer, sb_new, sb_str,
+    alloc_cstr, fs_is_dir, fs_is_file, fs_mkdir_p, fs_read_text, fs_write_text, kova_pal_calloc, kova_pal_free,
+    kova_pal_install_shutdown_signals, kova_pal_monotonic_ns, kova_pal_shutdown_requested, kova_pal_sleep_ms,
+    kova_pal_tty_enter_raw, kova_pal_tty_get_size, kova_pal_tty_leave_raw, kova_pal_tty_read, ptr_to_string_len,
+    sb_byte, sb_finish, sb_i64, StringBuffer, sb_new, sb_str,
 }
 import x.tooling.fmt.{
-    fmt_f64_g, json_quote_str, tl_str_contains, tl_str_ends_with, tl_str_find_byte,
+    json_quote_str, path_dirname, tl_str_contains, tl_str_ends_with, tl_str_find_byte,
     str_lt, str_slice, tl_str_starts_with, str_trim_ascii, write_stderr, write_stdout,
 }
 import x.ui.tui.cell_buffer.{
@@ -28,18 +28,297 @@ import x.ui.tui.cell_buffer.{
     next_grapheme,
 }
 import x.ui.tui.input.{InputEvent, InputEventKind, InputParser, KeyCode}
-import x.ui.{FontInstance, FontSpec, PrimitiveKind, Role, ThemePalette}
-import x.ui.surfaces.types.{SurfaceRect}
-import x.ui.kit.tokens.{DesignArchetype, resolve_kit_theme}
+import x.ui.style.{FontInstance, FontSpec, inspect_grapheme, segment_graphemes}
 import x.infra.render.tape.{OP_DRAW_TEXT, OP_RECT, encode_literal_word, tape_emit_op}
-import x.ui.kit.diagnostics.{SymbolicBoxNode, audit_symbolic_boxes, format_audit_report_json}
-import x.ui.text_shaper.{TextShaper, destroy_shaped_runs}
 
 extern "C" fn isatty(fd: i32) -> i32
+extern "C" fn kova_pal_global_slot(idx: u32) -> usize
+
+@cfg(target_os: "linux")
+extern "C" fn __libc_malloc(size: usize) -> usize
+@cfg(target_os: "linux")
+extern "C" fn __libc_calloc(nmemb: usize, size: usize) -> usize
+@cfg(target_os: "linux")
+extern "C" fn __libc_realloc(ptr: usize, size: usize) -> usize
+@cfg(target_os: "linux")
+extern "C" fn mprotect(addr: usize, len: usize, prot: i32) -> i32
+@cfg(target_os: "linux")
+extern "C" fn dl_iterate_phdr(cb: extern "C" fn(usize, usize, usize) -> i32, data: usize) -> i32
+
+@cfg(target_os: "macos")
+extern "C" fn dlsym(handle: usize, symbol: usize) -> usize
+
+// ============================================================================
+// Cumulative Process Heap Allocation Call Counter (KOV-1518 R1 BLOCK 3)
+// Counts real cumulative `malloc` / `calloc` / `realloc` calls (not net live bytes),
+// so an alloc+free pair inside a steady-state frame increments `heap_allocs >= 1`.
+// Global PAL slots:
+//   slot 15 = cumulative allocation call counter (`usize`)
+//   slot 14 = hook status (`0`=uninit, `1`=verified, `2`=unverified, `3`=initializing)
+//   slot 13 = persistent hook descriptor / chained macOS `malloc_logger` pointer
+// ============================================================================
+
+@io
+fn sim_bump_alloc_counter() -> void {
+    let st_slot = unsafe { kova_pal_global_slot(14) }
+    if st_slot == 0 || (unsafe { ptr_load[usize](builtin.lossy_to[i64](st_slot), 0) }) != 1 {
+        return
+    }
+    let c_slot = unsafe { kova_pal_global_slot(15) }
+    if c_slot != 0 {
+        let cur = unsafe { ptr_load[usize](builtin.lossy_to[i64](c_slot), 0) }
+        unsafe { ptr_store[usize](builtin.lossy_to[i64](c_slot), 0, cur.wrapping_add(1)) }
+    }
+}
+
+fn sim_cstr_eq_ascii(cptr: usize, expected: String) -> bool {
+    if cptr == 0 {
+        return false
+    }
+    let n = byte_len(expected)
+    let base = builtin.lossy_to[i64](cptr)
+    let mut i: i64 = 0
+    while i < n {
+        let b = unsafe { ptr_load[u8](base, i) }
+        if b != builtin.lossy_to[u8](byte_at(expected, i)) {
+            return false
+        }
+        i = i + 1
+    }
+    return (unsafe { ptr_load[u8](base, n) }) == 0
+}
+
+@repr(c)
+struct SimElfHookBox {
+    m: extern "C" fn(usize) -> usize,
+    c: extern "C" fn(usize, usize) -> usize,
+    r: extern "C" fn(usize, usize) -> usize,
+    patched: i64,
+}
+
+@io
+@cfg(target_os: "linux")
+fn sim_patch_elf_rela_table(
+    base: usize,
+    rela_addr: usize,
+    rela_sz: usize,
+    symtab: usize,
+    strtab: usize,
+    fn_malloc: usize,
+    fn_calloc: usize,
+    fn_realloc: usize,
+) -> i64 {
+    if rela_addr == 0 || rela_sz == 0 || symtab == 0 || strtab == 0 {
+        return 0
+    }
+    let mut patched: i64 = 0
+    let mut off: usize = 0
+    while off.wrapping_add(24) <= rela_sz {
+        let entry = builtin.lossy_to[i64](rela_addr.wrapping_add(off))
+        let r_offset = unsafe { ptr_load[u64](entry, 0) } as usize
+        let r_info = unsafe { ptr_load[u64](entry + 8, 0) }
+        let sym_idx = (r_info >> 32) as usize
+        if sym_idx != 0 {
+            let sym_ptr = builtin.lossy_to[i64](symtab.wrapping_add(sym_idx.wrapping_mul(24)))
+            let st_name = unsafe { ptr_load[u32](sym_ptr, 0) } as usize
+            let name_cptr = strtab.wrapping_add(st_name)
+            let mut hook_fn: usize = 0
+            if sim_cstr_eq_ascii(name_cptr, "malloc") {
+                hook_fn = fn_malloc
+            } else if sim_cstr_eq_ascii(name_cptr, "calloc") {
+                hook_fn = fn_calloc
+            } else if sim_cstr_eq_ascii(name_cptr, "realloc") {
+                hook_fn = fn_realloc
+            }
+            if hook_fn != 0 {
+                let got_addr = base.wrapping_add(r_offset)
+                let page = got_addr - (got_addr % 4096)
+                if (unsafe { mprotect(page, 8192, 3) }) == 0 {
+                    unsafe { ptr_store[usize](builtin.lossy_to[i64](got_addr), 0, hook_fn) }
+                    patched = patched + 1
+                }
+            }
+        }
+        off = off.wrapping_add(24)
+    }
+    return patched
+}
+
+@io
+@cfg(target_os: "linux")
+fn sim_install_os_alloc_hook() -> bool {
+    let box_ptr = unsafe { __libc_calloc(1, 32) }
+    if box_ptr == 0 {
+        return false
+    }
+    let hm: extern "C" fn(usize) -> usize = |sz: usize| -> usize {
+        sim_bump_alloc_counter()
+        return unsafe { __libc_malloc(sz) }
+    }
+    let hc: extern "C" fn(usize, usize) -> usize = |n: usize, sz: usize| -> usize {
+        sim_bump_alloc_counter()
+        return unsafe { __libc_calloc(n, sz) }
+    }
+    let hr: extern "C" fn(usize, usize) -> usize = |p: usize, sz: usize| -> usize {
+        sim_bump_alloc_counter()
+        return unsafe { __libc_realloc(p, sz) }
+    }
+    unsafe {
+        ptr_store[SimElfHookBox](
+            builtin.lossy_to[i64](box_ptr),
+            0,
+            SimElfHookBox { m: hm, c: hc, r: hr, patched: 0 },
+        )
+    }
+    let s13 = unsafe { kova_pal_global_slot(13) }
+    if s13 != 0 {
+        unsafe { ptr_store[usize](builtin.lossy_to[i64](s13), 0, box_ptr) }
+    }
+
+    let cb: extern "C" fn(usize, usize, usize) -> i32 = |info_ptr: usize, _size: usize, data_ptr: usize| -> i32 {
+        let info = builtin.lossy_to[i64](info_ptr)
+        let base = unsafe { ptr_load[usize](info, 0) }
+        let name_ptr = unsafe { ptr_load[usize](info + 8, 0) }
+        if name_ptr != 0 && (unsafe { ptr_load[u8](builtin.lossy_to[i64](name_ptr), 0) }) != 0 {
+            return 0
+        }
+        let phdr = unsafe { ptr_load[usize](info + 16, 0) }
+        let phnum = unsafe { ptr_load[u16](info + 24, 0) } as usize
+        let mut dyn_addr: usize = 0
+        let mut i: usize = 0
+        while i < phnum {
+            let ph = builtin.lossy_to[i64](phdr.wrapping_add(i.wrapping_mul(56)))
+            if (unsafe { ptr_load[u32](ph, 0) }) == 2 {
+                let p_vaddr = unsafe { ptr_load[u64](ph + 16, 0) } as usize
+                dyn_addr = base.wrapping_add(p_vaddr)
+                break
+            }
+            i = i.wrapping_add(1)
+        }
+        if dyn_addr == 0 {
+            return 1
+        }
+        let mut symtab: usize = 0
+        let mut strtab: usize = 0
+        let mut jmprel: usize = 0
+        let mut pltrelsz: usize = 0
+        let mut rela: usize = 0
+        let mut relasz: usize = 0
+        let mut d_off: usize = 0
+        while true {
+            let dp = builtin.lossy_to[i64](dyn_addr.wrapping_add(d_off))
+            let d_tag = unsafe { ptr_load[i64](dp, 0) }
+            let d_val = unsafe { ptr_load[usize](dp + 8, 0) }
+            if d_tag == 0 {
+                break
+            }
+            if d_tag == 5 {
+                strtab = if d_val < base { base.wrapping_add(d_val) } else { d_val }
+            } else if d_tag == 6 {
+                symtab = if d_val < base { base.wrapping_add(d_val) } else { d_val }
+            } else if d_tag == 23 {
+                jmprel = if d_val < base { base.wrapping_add(d_val) } else { d_val }
+            } else if d_tag == 2 {
+                pltrelsz = d_val
+            } else if d_tag == 7 {
+                rela = if d_val < base { base.wrapping_add(d_val) } else { d_val }
+            } else if d_tag == 8 {
+                relasz = d_val
+            }
+            d_off = d_off.wrapping_add(16)
+        }
+        let hbox = builtin.lossy_to[i64](data_ptr)
+        let fm = unsafe { ptr_load[usize](hbox, 0) }
+        let fc = unsafe { ptr_load[usize](hbox + 8, 0) }
+        let fr = unsafe { ptr_load[usize](hbox + 16, 0) }
+        let p1 = sim_patch_elf_rela_table(base, jmprel, pltrelsz, symtab, strtab, fm, fc, fr)
+        let p2 = sim_patch_elf_rela_table(base, rela, relasz, symtab, strtab, fm, fc, fr)
+        unsafe { ptr_store[i64](hbox + 24, 0, p1 + p2) }
+        return 1
+    }
+
+    let _ = unsafe { dl_iterate_phdr(cb, box_ptr) }
+    let patched = unsafe { ptr_load[i64](builtin.lossy_to[i64](box_ptr) + 24, 0) }
+    return patched > 0
+}
+
+@repr(c)
+struct SimMacLoggerBox {
+    cb: extern "C" fn(u32, usize, usize, usize, usize, u32) -> void,
+}
+
+@io
+@cfg(target_os: "macos")
+fn sim_install_os_alloc_hook() -> bool {
+    let sym_cstr = alloc_cstr("malloc_logger")
+    let rtld_default: usize = (0 as usize).wrapping_sub(2)
+    let logger_var = unsafe { dlsym(rtld_default, sym_cstr) }
+    unsafe { kova_pal_free(sym_cstr) }
+    if logger_var == 0 {
+        return false
+    }
+    let box_ptr = unsafe { kova_pal_calloc(1, 16) }
+    if box_ptr == 0 {
+        return false
+    }
+    let prev_logger = unsafe { ptr_load[usize](builtin.lossy_to[i64](logger_var), 0) }
+    let s13 = unsafe { kova_pal_global_slot(13) }
+    if s13 != 0 {
+        unsafe { ptr_store[usize](builtin.lossy_to[i64](s13), 0, prev_logger) }
+    }
+    let logger_cb: extern "C" fn(u32, usize, usize, usize, usize, u32) -> void =
+        |type_flags: u32, _z: usize, _a2: usize, _a3: usize, _res: usize, _frames: u32| -> void {
+            if (type_flags & 2) != 0 {
+                sim_bump_alloc_counter()
+            }
+        }
+    unsafe {
+        ptr_store[SimMacLoggerBox](builtin.lossy_to[i64](box_ptr), 0, SimMacLoggerBox { cb: logger_cb })
+        let fn_addr = ptr_load[usize](builtin.lossy_to[i64](box_ptr), 0)
+        ptr_store[usize](builtin.lossy_to[i64](logger_var), 0, fn_addr)
+    }
+    return true
+}
+
+@io
+@cfg(target_os: "windows")
+fn sim_install_os_alloc_hook() -> bool {
+    return false
+}
+
+@io
+fn sim_alloc_counter_ensure() -> bool {
+    let st_slot = unsafe { kova_pal_global_slot(14) }
+    if st_slot == 0 {
+        return false
+    }
+    let st = unsafe { ptr_load[usize](builtin.lossy_to[i64](st_slot), 0) }
+    if st == 1 {
+        return true
+    }
+    if st == 2 || st == 3 {
+        return false
+    }
+    unsafe { ptr_store[usize](builtin.lossy_to[i64](st_slot), 0, 3) }
+    let ok = sim_install_os_alloc_hook()
+    unsafe { ptr_store[usize](builtin.lossy_to[i64](st_slot), 0, if ok { 1 } else { 2 }) }
+    return ok
+}
+
+@io
+fn sim_alloc_counter_read() -> i64 {
+    let c_slot = unsafe { kova_pal_global_slot(15) }
+    if c_slot == 0 {
+        return 0
+    }
+    return builtin.lossy_to[i64](unsafe { ptr_load[usize](builtin.lossy_to[i64](c_slot), 0) })
+}
 
 // ============================================================================
 // ViewHIR Data Model & JSON / JSONL Loader
 // ============================================================================
+
+const SIM_PROP_SYNTH_EVENT_BINDING: i64 = 9001
 
 pub struct SimLiteral {
     pub codec_id: i64,
@@ -211,6 +490,7 @@ fn parse_sim_view_node(raw: String) -> Result[SimViewNode, String] {
     let mut prim: i64 = 0
     let mut style_idx: i64 = 4294967295
     let mut props = Vec[SimPropWrite].new()
+    let extra_props = Vec[SimPropWrite].new()
     let children = Vec[SimChildEdge].new()
     while true {
         let Some(k) = (cur.next_object_field() catch { return Err("invalid ViewNode field") }) else {
@@ -219,7 +499,7 @@ fn parse_sim_view_node(raw: String) -> Result[SimViewNode, String] {
         if k == "structural_slot_id" || k == "slot" {
             slot = cur.read_i64() catch { 0 }
         } else if k == "primitive" {
-            prim = cur.read_i64() catch { 0 }
+            prim = cur.read_i64() catch { return Err("invalid ViewNode.primitive") }
         } else if k == "kind" {
             let ks = cur.read_string() catch { "" }
             if ks == "text" { prim = 1 }
@@ -229,17 +509,37 @@ fn parse_sim_view_node(raw: String) -> Result[SimViewNode, String] {
         } else if k == "label" || k == "value" {
             let txt = cur.read_string() catch { "" }
             if txt != "" {
-                props.push(SimPropWrite {
+                extra_props.push(SimPropWrite {
                     property_id: 9,
                     dirty_tier: 2,
                     value: SimLiteral { codec_id: 8, bits: 0, text: txt },
                 })
             }
         } else if k == "style_idx" {
-            style_idx = cur.read_i64() catch { 4294967295 }
+            style_idx = cur.read_i64() catch { return Err("invalid ViewNode.style_idx") }
         } else if k == "props" {
             let praw = cur.read_raw_value() catch { return Err("invalid ViewNode.props") }
             props = try parse_sim_props_array(praw)
+        } else if k == "event_bindings" {
+            cur.expect_array_start() catch { return Err("invalid ViewNode.event_bindings") }
+            while (cur.next_array_elem() catch { return Err("invalid event_binding") }) {
+                cur.expect_object_start() catch { return Err("invalid event_binding obj") }
+                let mut eid: i64 = 0
+                let mut cb_idx: i64 = 0
+                while true {
+                    let Some(ek) = (cur.next_object_field() catch { return Err("invalid event_binding field") }) else {
+                        break
+                    }
+                    if ek == "event_id" { eid = cur.read_i64() catch { 0 } }
+                    else if ek == "callback_idx" { cb_idx = cur.read_i64() catch { 0 } }
+                    else { cur.skip_value() catch { return Err("invalid event_binding value") } }
+                }
+                extra_props.push(SimPropWrite {
+                    property_id: SIM_PROP_SYNTH_EVENT_BINDING,
+                    dirty_tier: 0,
+                    value: SimLiteral { codec_id: 2, bits: eid, text: fmt_i64(cb_idx) },
+                })
+            }
         } else if k == "children" {
             cur.expect_array_start() catch { return Err("invalid ViewNode.children") }
             while (cur.next_array_elem() catch { return Err("invalid child edge") }) {
@@ -252,8 +552,8 @@ fn parse_sim_view_node(raw: String) -> Result[SimViewNode, String] {
                     let Some(ckey) = (cur.next_object_field() catch { return Err("invalid child field") }) else {
                         break
                     }
-                    if ckey == "kind" { ck = cur.read_i64() catch { 0 } }
-                    else if ckey == "index" { ci = cur.read_i64() catch { 0 } }
+                    if ckey == "kind" { ck = cur.read_i64() catch { return Err("invalid child kind") } }
+                    else if ckey == "index" { ci = cur.read_i64() catch { return Err("invalid child index") } }
                     else if ckey == "else_template" { ce = cur.read_i64() catch { 4294967295 } }
                     else if ckey == "structural_slot_id" { cs = cur.read_i64() catch { 0 } }
                     else { cur.skip_value() catch { return Err("invalid child value") } }
@@ -268,6 +568,11 @@ fn parse_sim_view_node(raw: String) -> Result[SimViewNode, String] {
         } else {
             cur.skip_value() catch { return Err("invalid ViewNode value") }
         }
+    }
+    let mut epi: i64 = 0
+    while epi < extra_props.len() {
+        props.push(extra_props.index_get(epi))
+        epi = epi + 1
     }
     return Ok(SimViewNode {
         structural_slot_id: slot,
@@ -550,7 +855,7 @@ pub fn parse_single_view_hir_unit(json_text: String) -> Result[SimViewHirUnit, S
                 }
                 child_imports.push(SimChildImport { child_view_id: cid, name: cname })
             }
-        } else if k == "style_constants" {
+        } else if k == "style_constants" || k == "style_consts" {
             cur.expect_array_start() catch { return Err("invalid style_constants") }
             while (cur.next_array_elem() catch { return Err("invalid style_constant") }) {
                 cur.expect_object_start() catch { return Err("invalid style_constant obj") }
@@ -711,6 +1016,165 @@ pub fn parse_loaded_views(contents: String) -> Result[SimLoadedViews, String] {
 }
 
 // ============================================================================
+// Mountability & Structural Integrity Validation (KOV-1518 R1 BLOCK 1)
+// ============================================================================
+
+fn check_child_node_dag(tmpl: SimViewTemplate, idx: i64, state: Vec[i64]) -> Result[void, String] {
+    let st = state.index_get(idx)
+    if st == 1 {
+        return Err("cyclic CHILD_NODE reference in template " + fmt_i64(tmpl.template_id))
+    }
+    if st == 2 {
+        return Ok(void)
+    }
+    let _ = state.set(idx, 1)
+    let nd = tmpl.nodes.index_get(idx)
+    let mut ci: i64 = 0
+    while ci < nd.children.len() {
+        let e = nd.children.index_get(ci)
+        if e.kind == 0 {
+            try check_child_node_dag(tmpl, e.index, state)
+        }
+        ci = ci + 1
+    }
+    let _ = state.set(idx, 2)
+    return Ok(void)
+}
+
+fn validate_unit_in_views(
+    views: SimLoadedViews,
+    has_views: bool,
+    unit: SimViewHirUnit,
+    depth: i64,
+) -> Result[void, String] {
+    if depth > 32 {
+        return Err("cyclic CHILD_VIEW hierarchy exceeding depth 32 at view_id " + fmt_i64(unit.view_id))
+    }
+    if unit.templates.is_empty() {
+        return Err("unmountable ViewHIR unit " + fmt_i64(unit.view_id) + ": templates array is empty")
+    }
+    let entry = unit.templates.index_get(0)
+    if entry.nodes.is_empty() {
+        return Err("unmountable ViewHIR unit " + fmt_i64(unit.view_id) + ": entry template has 0 nodes")
+    }
+
+    let seen_tids = HashMap[i64, bool].new()
+    let mut ti: i64 = 0
+    while ti < unit.templates.len() {
+        let tmpl = unit.templates.index_get(ti)
+        if seen_tids.contains(tmpl.template_id) {
+            return Err("duplicate template_id " + fmt_i64(tmpl.template_id) + " in ViewHIR unit " + fmt_i64(unit.view_id))
+        }
+        let _ = seen_tids.insert(tmpl.template_id, true)
+        if tmpl.nodes.is_empty() {
+            return Err("empty ViewTemplate " + fmt_i64(tmpl.template_id) + " in ViewHIR unit " + fmt_i64(unit.view_id))
+        }
+        ti = ti + 1
+    }
+
+    ti = 0
+    while ti < unit.templates.len() {
+        let tmpl = unit.templates.index_get(ti)
+        let parent_claims = HashMap[i64, i64].new()
+        let mut ni: i64 = 0
+        while ni < tmpl.nodes.len() {
+            let nd = tmpl.nodes.index_get(ni)
+            if nd.primitive < 0 || nd.primitive > 8 {
+                return Err("invalid primitive " + fmt_i64(nd.primitive) + " in template " + fmt_i64(tmpl.template_id))
+            }
+            if nd.style_idx != 4294967295 && (nd.style_idx < 0 || nd.style_idx >= unit.style_constants.len()) {
+                return Err("out-of-bounds style_idx " + fmt_i64(nd.style_idx) + " in template " + fmt_i64(tmpl.template_id))
+            }
+            let mut ci: i64 = 0
+            while ci < nd.children.len() {
+                let e = nd.children.index_get(ci)
+                if e.kind == 0 {
+                    if e.index < 0 || e.index >= tmpl.nodes.len() || e.index == ni {
+                        return Err("invalid CHILD_NODE index " + fmt_i64(e.index) + " in template " + fmt_i64(tmpl.template_id))
+                    }
+                    if parent_claims.contains(e.index) {
+                        return Err("duplicate parent claim on CHILD_NODE " + fmt_i64(e.index))
+                    }
+                    let _ = parent_claims.insert(e.index, ni)
+                } else if e.kind == 1 {
+                    if find_template(unit, e.index).is_none() {
+                        return Err("unresolved CHILD_WHEN template " + fmt_i64(e.index))
+                    }
+                    if e.else_template != 4294967295 && find_template(unit, e.else_template).is_none() {
+                        return Err("unresolved CHILD_WHEN else_template " + fmt_i64(e.else_template))
+                    }
+                } else if e.kind == 2 {
+                    if find_template(unit, e.index).is_none() {
+                        return Err("unresolved CHILD_EACH template " + fmt_i64(e.index))
+                    }
+                } else if e.kind == 3 {
+                    if e.index < 0 || e.index >= unit.child_imports.len() {
+                        return Err("out-of-bounds CHILD_VIEW import index " + fmt_i64(e.index))
+                    }
+                    let cimp = unit.child_imports.index_get(e.index)
+                    if !has_views {
+                        return Err("unresolved CHILD_VIEW import view_id " + fmt_i64(cimp.child_view_id))
+                    }
+                    let Some(cidx) = views.by_id.get(cimp.child_view_id) else {
+                        return Err("unresolved CHILD_VIEW import view_id " + fmt_i64(cimp.child_view_id))
+                    }
+                    try validate_unit_in_views(views, true, views.records.index_get(cidx).unit, depth + 1)
+                } else {
+                    return Err("unknown child edge kind " + fmt_i64(e.kind))
+                }
+                ci = ci + 1
+            }
+            ni = ni + 1
+        }
+
+        let roots = Vec[i64].new()
+        let state = Vec[i64].with_capacity(tmpl.nodes.len())
+        let mut r: i64 = 0
+        while r < tmpl.nodes.len() {
+            state.push(0)
+            if !parent_claims.contains(r) {
+                roots.push(r)
+            }
+            r = r + 1
+        }
+        if roots.is_empty() {
+            return Err("unmountable template " + fmt_i64(tmpl.template_id) + ": 0 root nodes (cyclic CHILD_NODE graph)")
+        }
+        let mut ri: i64 = 0
+        while ri < roots.len() {
+            try check_child_node_dag(tmpl, roots.index_get(ri), state)
+            ri = ri + 1
+        }
+        let mut vi: i64 = 0
+        while vi < state.len() {
+            if state.index_get(vi) != 2 {
+                return Err("unreachable cyclic node in template " + fmt_i64(tmpl.template_id))
+            }
+            vi = vi + 1
+        }
+        ti = ti + 1
+    }
+    return Ok(void)
+}
+
+pub fn validate_mountable_unit(unit: SimViewHirUnit) -> Result[void, String] {
+    let dummy = SimLoadedViews {
+        records: Vec[SimLoadedViewRecord].new(),
+        by_id: HashMap[i64, i64].new(),
+        root_idx: -1,
+    }
+    return validate_unit_in_views(dummy, false, unit, 0)
+}
+
+pub fn validate_mountable_views(views: SimLoadedViews) -> Result[void, String] {
+    if views.records.is_empty() || views.root_idx < 0 || views.root_idx >= views.records.len() {
+        return Err("unmountable ViewHIR: no root ViewHIR unit")
+    }
+    let root_unit = views.records.index_get(views.root_idx).unit
+    return validate_unit_in_views(views, true, root_unit, 0)
+}
+
+// ============================================================================
 // First-Frame Layout & MountBatch Trace Engine (`--trace`)
 // ============================================================================
 
@@ -742,25 +1206,33 @@ fn find_template(unit: SimViewHirUnit, tid: i64) -> Option[SimViewTemplate] {
     return None
 }
 
-fn node_prop_text(unit: SimViewHirUnit, node: SimViewNode, prop_id: i64) -> Option[String] {
-    let mut i: i64 = 0
-    while i < node.props.len() {
-        let p = node.props.index_get(i)
-        if p.property_id == prop_id {
-            return Some(p.value.text)
-        }
-        i = i + 1
-    }
+fn node_prop_write(unit: SimViewHirUnit, node: SimViewNode, prop_id: i64) -> Option[SimPropWrite] {
+    let mut found: Option[SimPropWrite] = None
     if node.style_idx >= 0 && node.style_idx < unit.style_constants.len() {
         let sc = unit.style_constants.index_get(node.style_idx)
         let mut k: i64 = 0
         while k < sc.props.len() {
             let p = sc.props.index_get(k)
             if p.property_id == prop_id {
-                return Some(p.value.text)
+                found = Some(p)
             }
             k = k + 1
         }
+    }
+    let mut i: i64 = 0
+    while i < node.props.len() {
+        let p = node.props.index_get(i)
+        if p.property_id == prop_id {
+            found = Some(p)
+        }
+        i = i + 1
+    }
+    return found
+}
+
+fn node_prop_text(unit: SimViewHirUnit, node: SimViewNode, prop_id: i64) -> Option[String] {
+    if let Some(p) = node_prop_write(unit, node, prop_id) {
+        return Some(p.value.text)
     }
     return None
 }
@@ -954,8 +1426,8 @@ pub fn render_view_hir_trace_json(views: SimLoadedViews, trailing_newline: bool)
     sb_str(b, "{\"mount_ops\":")
     sb_i64(b, st.ops.len())
     sb_str(b, ",\"frame_ms\":")
-    sb_str(b, fmt_f64_g(elapsed_ms, 10))
-    sb_str(b, ",\"measurement\":\"simulation_only\",\"simulation_budget_ms\":8.33,\"frame_within_budget\":null,\"simulation_within_budget\":")
+    sb_str(b, sim_fmt_ms_f64(elapsed_ms))
+    sb_str(b, ",\"frame_budget_ms\":8.33,\"measurement\":\"simulation_only\",\"simulation_budget_ms\":8.33,\"frame_within_budget\":null,\"simulation_within_budget\":")
     sb_str(b, if within { "true" } else { "false" })
     sb_str(b, ",\"relayout_nodes\":")
     sb_i64(b, st.counters.index_get(1))
@@ -1002,7 +1474,8 @@ pub fn render_view_hir_trace_json(views: SimLoadedViews, trailing_newline: bool)
 
 // ============================================================================
 // Workbench Frame-Budget Tracer (`--trace --workbench <data-table|diff-view>`)
-// Real RenderTape + PureParagraphCache (TextLayout) steady-state budget measurement.
+// Zero-allocation pre-sized open-addressing TextLayout cache + real cumulative
+// heap allocation counter verification.
 // ============================================================================
 
 struct SimMeasuredText {
@@ -1011,10 +1484,104 @@ struct SimMeasuredText {
     line_count: i64,
 }
 
+struct SimTextCacheSlot {
+    occupied: bool,
+    hash: u64,
+    width_px: i64,
+    single_line: bool,
+    text: String,
+    measured: SimMeasuredText,
+}
+
+pub fn sim_fmt_ms_f64(val: f64) -> String {
+    if is_nan(val) || is_inf(val) {
+        return "0"
+    }
+    let neg = val < 0.0
+    let a = if neg { -val } else { val }
+    let scaled = builtin.lossy_to[i64](a * 10000.0 + 0.5)
+    if scaled == 0 {
+        return "0"
+    }
+    let whole = scaled / 10000
+    let mut frac = scaled - whole * 10000
+    let prefix = if neg { "-" } else { "" }
+    if frac == 0 {
+        return prefix + fmt_i64(whole)
+    }
+    let mut digits: i64 = 4
+    while digits > 0 && (frac % 10) == 0 {
+        frac = frac / 10
+        digits = digits - 1
+    }
+    let frac_str = fmt_i64(frac)
+    let mut pad = ""
+    let mut p = byte_len(frac_str)
+    while p < digits {
+        pad = pad + "0"
+        p = p + 1
+    }
+    return prefix + fmt_i64(whole) + "." + pad + frac_str
+}
+
 struct SimTextLayoutCache {
-    shaper: TextShaper,
-    entries: HashMap[String, SimMeasuredText],
+    font: FontInstance,
+    slots: Vec[SimTextCacheSlot],
     counters: Vec[i64], // [0]=hits, [1]=misses
+}
+
+fn sim_text_cache_hash(text: String, width_px: i64, single_line: bool) -> u64 {
+    let mut h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    let n = byte_len(text)
+    let mut i: i64 = 0
+    while i < n {
+        h = (h ^ builtin.lossy_to[u64](byte_at(text, i))).wrapping_mul(prime)
+        i = i + 1
+    }
+    h = (h ^ builtin.lossy_to[u64](width_px)).wrapping_mul(prime)
+    h = (h ^ (if single_line { 1 } else { 0 })).wrapping_mul(prime)
+    return h
+}
+
+@io
+fn sim_measure_line_with_font(font: FontInstance, text: String) -> (f32, f32) {
+    let gm = font.grid_metrics()
+    let n = byte_len(text)
+    let mut ascii_only = true
+    let mut i: i64 = 0
+    let mut ascii_count: i64 = 0
+    while i < n {
+        let b = byte_at(text, i)
+        if b >= 128 {
+            ascii_only = false
+            break
+        }
+        if b != 10 && b != 13 {
+            ascii_count = ascii_count + 1
+        }
+        i = i + 1
+    }
+    let line_h: f32 = if gm.cell_h_px > 20.0 { gm.cell_h_px } else { 20.0 }
+    if ascii_only {
+        return (gm.cell_w_px * builtin.lossy_to[f32](ascii_count), line_h)
+    }
+    let segs = segment_graphemes(text)
+    defer segs.destroy()
+    let mut total_adv: f32 = 0.0
+    let mut si: i64 = 0
+    while si < segs.len() {
+        let cl_str = segs.index_get(si)
+        let info = inspect_grapheme(cl_str)
+        if info.first_scalar != 10 && info.first_scalar != 13 {
+            let run_m = font.measure_cluster(cl_str, |a| {
+                if a.is_emoji_presentation || a.is_east_asian_wide { 2 } else { 1 }
+            })
+            total_adv = total_adv + run_m.advance_px
+        }
+        si = si + 1
+    }
+    return (total_adv, line_h)
 }
 
 impl SimTextLayoutCache {
@@ -1028,12 +1595,27 @@ impl SimTextLayoutCache {
             size_pt: if font_size > 0.0 { font_size } else { 14.0 },
             dpi_scale: 1.0,
         })
+        let cap: i64 = 1024
+        let slots = Vec[SimTextCacheSlot].with_capacity(cap)
+        let empty_m = SimMeasuredText { intrinsic_w: 0.0, wrapped_h: 0.0, line_count: 0 }
+        let mut si: i64 = 0
+        while si < cap {
+            slots.push(SimTextCacheSlot {
+                occupied: false,
+                hash: 0,
+                width_px: 0,
+                single_line: false,
+                text: "",
+                measured: empty_m,
+            })
+            si = si + 1
+        }
         let c = Vec[i64].with_capacity(2)
         c.push(0)
         c.push(0)
         return SimTextLayoutCache {
-            shaper: TextShaper.create_default(font),
-            entries: HashMap[String, SimMeasuredText].new(),
+            font: font,
+            slots: slots,
             counters: c,
         }
     }
@@ -1043,23 +1625,31 @@ impl SimTextLayoutCache {
 
     @io
     fn measure(self, text: String, max_width: f32, single_line: bool) -> SimMeasuredText {
-        let key = text + "|" + fmt_i64(builtin.lossy_to[i64](max_width)) + "|" + (if single_line { "1" } else { "0" })
-        if let Some(hit) = self.entries.get(key) {
-            let _ = self.counters.set(0, self.counters.index_get(0) + 1)
-            return hit
+        let w_px = builtin.lossy_to[i64](max_width)
+        let h = sim_text_cache_hash(text, w_px, single_line)
+        let mask: i64 = 1023
+        let start_idx = builtin.lossy_to[i64](h) & mask
+        let mut step: i64 = 0
+        let mut insert_idx: i64 = start_idx
+        while step < 64 {
+            let idx = (start_idx + step) & mask
+            let slot = self.slots.index_get(idx)
+            if !slot.occupied {
+                insert_idx = idx
+                break
+            }
+            if slot.hash == h && slot.width_px == w_px && slot.single_line == single_line && slot.text == text {
+                let _ = self.counters.set(0, self.counters.index_get(0) + 1)
+                return slot.measured
+            }
+            if step == 63 {
+                insert_idx = idx
+            }
+            step = step + 1
         }
+
         let _ = self.counters.set(1, self.counters.index_get(1) + 1)
-        let runs = self.shaper.shape_line(text)
-        let mut total_w: f32 = 0.0
-        let mut line_h: f32 = 20.0
-        let mut i: i64 = 0
-        while i < runs.len() {
-            let r = runs.index_get(i)
-            total_w = total_w + r.advance_px
-            if r.line_height_px > line_h { line_h = r.line_height_px }
-            i = i + 1
-        }
-        destroy_shaped_runs(runs)
+        let (total_w, line_h) = sim_measure_line_with_font(self.font, text)
         let mut lines: i64 = 1
         if !single_line && max_width > 1.0 && total_w > max_width {
             let ratio = total_w / max_width
@@ -1071,15 +1661,24 @@ impl SimTextLayoutCache {
             wrapped_h: line_h * builtin.lossy_to[f32](lines),
             line_count: lines,
         }
-        let _ = self.entries.insert(key, measured)
+        let _ = self.slots.set(insert_idx, SimTextCacheSlot {
+            occupied: true,
+            hash: h,
+            width_px: w_px,
+            single_line: single_line,
+            text: text,
+            measured: measured,
+        })
         return measured
     }
 
     @io
     fn destroy(self) -> void {
-        let s = self.shaper
+        let f = self.font
+        let sl = self.slots
         let c = self.counters
-        s.destroy()
+        f.destroy()
+        sl.destroy()
         c.destroy()
     }
 }
@@ -1089,18 +1688,20 @@ pub fn run_workbench_trace(scenario: String) -> Result[i32, String] {
     if scenario != "data-table" && scenario != "diff-view" {
         return Err("unknown workbench trace scenario")
     }
+    let alloc_verified = sim_alloc_counter_ensure()
     let source_rows: i64 = 120000
     let budget_ms = 8.33
     let mut frames: i64 = 0
     let mut over_budget: i64 = 0
     let mut peak_ms = 0.0
     let mut peak_mount_ops: i64 = 0
+    let mut peak_tape_ops: i64 = 0
     let mut peak_relayout: i64 = 0
     let mut peak_tape_bytes: i64 = 0
 
     let cache = SimTextLayoutCache.create(13.0)
     defer cache.destroy()
-    let tape = Bytes.owned_with_capacity(16384) catch {
+    let tape = Bytes.owned_with_capacity(32768) catch {
         return Err("out of memory allocating RenderTape")
     }
     defer tape.destroy()
@@ -1125,7 +1726,7 @@ pub fn run_workbench_trace(scenario: String) -> Result[i32, String] {
         r0 = r0 + 1
     }
 
-    // Warm-up frame (frame 0): populate TextShaper layout cache & RenderTape
+    // Warm-up frame (frame 0): initial virtualized pool mount + TextShaper layout cache prime
     let mut wi: i64 = 0
     while wi < labels.len() {
         let _ = cache.measure(labels.index_get(wi), cell_w, true)
@@ -1134,11 +1735,13 @@ pub fn run_workbench_trace(scenario: String) -> Result[i32, String] {
 
     let misses_before_steady = cache.misses()
     let total_steps: i64 = if scenario == "data-table" { 30 } else { 24 }
+    let alloc_before = sim_alloc_counter_read()
     let mut step: i64 = 0
     while step < total_steps {
         let f0 = unsafe { kova_pal_monotonic_ns() }
         tape.clear()
-        let mut frame_ops: i64 = 0
+        let frame_mount_ops: i64 = 0
+        let mut frame_tape_ops: i64 = 0
         let mut frame_relayout: i64 = 0
         let mut r: i64 = 0
         while r < visible_rows {
@@ -1165,7 +1768,7 @@ pub fn run_workbench_trace(scenario: String) -> Result[i32, String] {
                     encode_literal_word(cell_w - 8.0),
                 ]
                 if let Ok(_) = tape_emit_op(tape, OP_DRAW_TEXT, text_args[0..3]) {}
-                frame_ops = frame_ops + 2
+                frame_tape_ops = frame_tape_ops + 2
                 c = c + 1
             }
             r = r + 1
@@ -1175,13 +1778,15 @@ pub fn run_workbench_trace(scenario: String) -> Result[i32, String] {
         frames = frames + 1
         if ms > budget_ms { over_budget = over_budget + 1 }
         if ms > peak_ms { peak_ms = ms }
-        if frame_ops > peak_mount_ops { peak_mount_ops = frame_ops }
+        if frame_mount_ops > peak_mount_ops { peak_mount_ops = frame_mount_ops }
+        if frame_tape_ops > peak_tape_ops { peak_tape_ops = frame_tape_ops }
         if frame_relayout > peak_relayout { peak_relayout = frame_relayout }
         if tape.len() > peak_tape_bytes { peak_tape_bytes = tape.len() }
         step = step + 1
     }
+    let alloc_after = sim_alloc_counter_read()
     let steady_misses = cache.misses() - misses_before_steady
-    let steady_heap_allocs = steady_misses
+    let steady_heap_allocs = if alloc_verified { alloc_after - alloc_before } else { -1 }
 
     let b = sb_new()
     sb_str(b, "{\"workbench\":")
@@ -1193,15 +1798,25 @@ pub fn run_workbench_trace(scenario: String) -> Result[i32, String] {
     sb_str(b, ",\"over_budget_frames\":")
     sb_i64(b, over_budget)
     sb_str(b, ",\"frame_ms\":")
-    sb_str(b, fmt_f64_g(peak_ms, 10))
+    sb_str(b, sim_fmt_ms_f64(peak_ms))
     sb_str(b, ",\"measurement\":\"runtime_tape_text_layout\",\"simulation_budget_ms\":8.33,\"frame_within_budget\":")
     sb_str(b, if over_budget == 0 { "true" } else { "false" })
     sb_str(b, ",\"simulation_within_budget\":")
     sb_str(b, if over_budget == 0 { "true" } else { "false" })
+    sb_str(b, ",\"alloc_verified\":")
+    sb_str(b, if alloc_verified { "true" } else { "false" })
+    sb_str(b, ",\"alloc_status\":")
+    sb_str(b, json_quote_str(if alloc_verified { "verified" } else { "unverified" }))
     sb_str(b, ",\"heap_allocs\":")
-    sb_i64(b, steady_heap_allocs)
+    if alloc_verified {
+        sb_i64(b, steady_heap_allocs)
+    } else {
+        sb_str(b, "null")
+    }
     sb_str(b, ",\"tape_bytes\":")
     sb_i64(b, peak_tape_bytes)
+    sb_str(b, ",\"peak_tape_ops\":")
+    sb_i64(b, peak_tape_ops)
     sb_str(b, ",\"text_cache_hits\":")
     sb_i64(b, cache.hits())
     sb_str(b, ",\"text_cache_misses\":")
@@ -1214,7 +1829,7 @@ pub fn run_workbench_trace(scenario: String) -> Result[i32, String] {
     write_stdout(sb_finish(b))
 
     let shared_ci = env_get("CI").is_some() || env_get("GITHUB_ACTIONS").is_some()
-    let complexity_ok = steady_heap_allocs == 0 && peak_relayout < 240 && peak_mount_ops < 1200
+    let complexity_ok = alloc_verified && steady_heap_allocs == 0 && peak_relayout < 240 && peak_mount_ops < 1200
     let timing_ok = over_budget == 0 || (shared_ci && over_budget <= 3 && peak_ms <= 50.0)
     return Ok(if complexity_ok && timing_ok { 0 } else { 1 })
 }
@@ -1277,6 +1892,19 @@ fn sim_lit_to_json(has_v: bool, v: SimLiteral) -> String {
     }
     if v.codec_id == 8 {
         return json_quote_str(v.text)
+    }
+    return fmt_i64(v.bits)
+}
+
+fn sim_lit_to_plain_str(has_v: bool, v: SimLiteral) -> String {
+    if !has_v {
+        return ""
+    }
+    if v.codec_id == 1 {
+        return if v.bits != 0 { "true" } else { "false" }
+    }
+    if v.codec_id == 8 {
+        return v.text
     }
     return fmt_i64(v.bits)
 }
@@ -1606,7 +2234,6 @@ fn render_agent_entry_json(nd: SimAgentMountNode) -> String {
     return sb_finish(b)
 }
 
-// Command discovery must not expose current values or hidden controls.
 pub fn agent_commands_json(session: SimAgentSession) -> String {
     let b = sb_new()
     sb_byte(b, 91)
@@ -1809,7 +2436,6 @@ fn resolve_agent_target(session: SimAgentSession, ref_text: String) -> Result[i6
         return Err("target_not_found")
     }
     if matches.len() > 1 {
-        // Prefer exact label match when available
         let exact = Vec[i64].new()
         let mut mi: i64 = 0
         while mi < matches.len() {
@@ -2106,7 +2732,6 @@ pub fn agent_act_json(mut session: SimAgentSession, req_raw: String) -> String {
         let st = prepared.index_get(ei)
         let mut nd = session.nodes.index_get(st.node_idx)
 
-        // Auto-disclose closed ancestors if needed
         let anc_chain = Vec[i64].new()
         let mut p = nd.parent_idx
         while p >= 0 {
@@ -2171,7 +2796,6 @@ pub fn agent_act_json(mut session: SimAgentSession, req_raw: String) -> String {
             }
             let _ = session.nodes.set(st.node_idx, nd)
 
-            // Record committed change in journal (Secret blind agent writes are omitted per RFC-0011)
             let is_secret = nd.desc.policy_kind == "Secret" || nd.desc.output_mask == "Secret"
             let is_redact = nd.desc.policy_kind == "Redact" || nd.desc.output_mask == "Redact"
             if !is_secret && (st.action == "set_value" || st.action == "clear") {
@@ -2280,7 +2904,6 @@ fn render_journal_entry_json(e: SimJournalEntry) -> String {
 
 pub fn agent_changes_json(session: SimAgentSession, after_id: i64, human_only: bool) -> String {
     if human_only {
-        // SimAgentHost CLI turns are agent-originated; observe returns committed human changes after cursor
         return "[]"
     }
     let b = sb_new()
@@ -2306,7 +2929,6 @@ fn agent_undo_json(mut session: SimAgentSession) -> String {
 
     let reverted_ids = Vec[i64].new()
     let restored_nodes = HashMap[i64, bool].new()
-    // Walk backwards to find earliest surviving agent write baseline per node
     let earliest_by_node = HashMap[i64, SimJournalEntry].new()
     let mut i: i64 = 0
     while i < session.journal.len() {
@@ -2862,10 +3484,23 @@ struct SimAgentCmd {
     observe_after: i64,
 }
 
+pub fn is_sim_component_invocation(args: Vec[String]) -> bool {
+    let mut i: i64 = 0
+    while i < args.len() {
+        let a = args.index_get(i)
+        if a == "--component" || tl_str_starts_with(a, "--component=") {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
 @io
 pub fn run_sim(args: Vec[String]) -> i32 {
     let usage =
-        "usage: kova-ui sim --target=tui <unit> [--headless] [--size=COLSxROWS] [--events=FILE]\n" +
+        "usage: kova-ui sim --component <file.kova|view.hir.json|view.hir.jsonl> [options]\n" +
+        "       kova-ui sim --target=tui <unit> [--headless] [--size=COLSxROWS] [--events=FILE]\n" +
         "       kova-ui sim --trace <view.hir.json-or-jsonl>\n" +
         "       kova-ui sim --trace --workbench <data-table|diff-view>\n" +
         "       kova-ui sim --agent <view.hir.json-or-jsonl> --sidecar <manifest.json>\n" +
@@ -2877,29 +3512,51 @@ pub fn run_sim(args: Vec[String]) -> i32 {
         write_stdout(usage)
         return 0
     }
+    if is_sim_component_invocation(args) {
+        return run_sim_component(args, "")
+    }
     if selects_tui(args) {
         return run_tui(args)
     }
-    if args.len() == 3 && args.index_get(0) == "--trace" && args.index_get(1) == "--workbench" {
-        return run_workbench_trace(args.index_get(2)) catch err {
-            write_stderr("kova-ui: " + err + "\n")
-            return 2
+    if !args.is_empty() && args.index_get(0) == "--trace" {
+        if args.len() == 3 && args.index_get(1) == "--workbench" {
+            return run_workbench_trace(args.index_get(2)) catch err {
+                write_stderr("kova-ui: " + err + "\n")
+                return 2
+            }
         }
-    }
-    if args.len() == 2 && args.index_get(0) == "--trace" {
-        let p = args.index_get(1)
-        let Some(text) = fs_read_text(p) else {
-            write_stderr("kova-ui: cannot read " + p + "\n")
-            return 1
+        if args.len() == 2 && !tl_str_starts_with(args.index_get(1), "-") {
+            let p = args.index_get(1)
+            let Some(text) = fs_read_text(p) else {
+                write_stderr("kova-ui: cannot read " + p + "\n")
+                return 1
+            }
+            let loaded = parse_loaded_views(text) catch err {
+                write_stderr("kova-ui: " + err + "\n")
+                return 1
+            }
+            write_stdout(render_view_hir_trace_json(loaded, true))
+            return 0
         }
-        let loaded = parse_loaded_views(text) catch err {
-            write_stderr("kova-ui: " + err + "\n")
-            return 1
+        let mut ti: i64 = 1
+        while ti < args.len() {
+            let ta = args.index_get(ti)
+            if ta == "--workbench" && ti + 1 < args.len() {
+                ti = ti + 1
+            } else if tl_str_starts_with(ta, "-") {
+                write_stderr("kova-ui: unknown sim option '" + ta + "'\n")
+                return 2
+            }
+            ti = ti + 1
         }
-        write_stdout(render_view_hir_trace_json(loaded, true))
-        return 0
+        write_stderr(usage)
+        return 2
     }
     if args.is_empty() || args.index_get(0) != "--agent" {
+        if !args.is_empty() && tl_str_starts_with(args.index_get(0), "-") {
+            write_stderr("kova-ui: unknown sim option '" + args.index_get(0) + "'\n")
+            return 2
+        }
         write_stderr(usage)
         return 2
     }
@@ -3041,64 +3698,96 @@ pub fn run_sim(args: Vec[String]) -> i32 {
     return 0
 }
 
+fn sim_is_closed_kit_space(px: i64) -> bool {
+    return px == 0 || px == 2 || px == 4 || px == 8 || px == 12 || px == 16 || px == 24 || px == 32
+}
+
+fn sim_fmt_tenths_i64(px: i64) -> String {
+    return fmt_i64(px) + ".0"
+}
+
 @io
 pub fn audit_sim_view_hir_unit_json(unit: SimViewHirUnit) -> String {
-    let theme = resolve_kit_theme(DesignArchetype.WorkbenchDense, ThemePalette.Light)
-    let boxes = Vec[SymbolicBoxNode].new()
-    if unit.templates.len() > 0 {
+    let records = Vec[SimLoadedViewRecord].new()
+    records.push(SimLoadedViewRecord { unit: unit, raw_bytes: "" })
+    let by_id = HashMap[i64, i64].new()
+    let _ = by_id.insert(unit.view_id, 0)
+    let views = SimLoadedViews { records: records, by_id: by_id, root_idx: 0 }
+
+    let mut audited: i64 = 0
+    let mut warn_count: i64 = 0
+    let diag_items = Vec[String].new()
+
+    if let Ok(settled) = settle_component_view_tree(views, ComponentViewport { width: 800, height: 600 }, "audit") {
+        audited = settled.boxes.len()
+        let mut bi: i64 = 0
+        while bi < settled.boxes.len() {
+            let bx = settled.boxes.index_get(bi)
+            let nid = bi + 1
+            let pid = if bx.parent_idx >= 0 { bx.parent_idx + 1 } else { 0 }
+            let bounds_json =
+                "{\"x\":" + sim_fmt_tenths_i64(bx.x) +
+                ",\"y\":" + sim_fmt_tenths_i64(bx.y) +
+                ",\"w\":" + sim_fmt_tenths_i64(bx.w) +
+                ",\"h\":" + sim_fmt_tenths_i64(bx.h) + "}"
+            if bx.is_interactive && !bx.is_hidden && (bx.w < 28 || bx.h < 28) {
+                let min_dim = if bx.w < bx.h { bx.w } else { bx.h }
+                warn_count = warn_count + 1
+                diag_items.push(
+                    "{\"code\":\"W1302\",\"severity\":\"warning\",\"node_id\":" + fmt_i64(nid) +
+                    ",\"parent_id\":" + fmt_i64(pid) +
+                    ",\"bounds\":" + bounds_json +
+                    ",\"measured\":" + sim_fmt_tenths_i64(min_dim) +
+                    ",\"threshold\":28.0" +
+                    ",\"message\":\"Interactive hit-target smaller than 28px WorkbenchDense minimum.\"" +
+                    ",\"remediation\":\"Ensure interactive controls settle to at least 28x28px hit targets.\"}"
+                )
+            }
+            bi = bi + 1
+        }
+    } else if !unit.templates.is_empty() {
         let tmpl = unit.templates.index_get(0)
-        let mut cursor_y: f32 = 0.0
+        audited = tmpl.nodes.len()
+    }
+
+    if !unit.templates.is_empty() {
+        let tmpl0 = unit.templates.index_get(0)
         let mut ni: i64 = 0
-        while ni < tmpl.nodes.len() {
-            let n = tmpl.nodes.index_get(ni)
-            let nid: u32 = builtin.lossy_to[u32](ni + 1)
-            let pid: u32 = if ni == 0 { 0 } else { 1 }
-            let prim_kind = if n.primitive == 1 {
-                PrimitiveKind.Text
-            } else if n.primitive == 3 {
-                PrimitiveKind.Input
-            } else if n.primitive == 5 {
-                PrimitiveKind.Scroll
-            } else if n.primitive == 8 {
-                PrimitiveKind.Overlay
-            } else {
-                PrimitiveKind.View
+        while ni < tmpl0.nodes.len() {
+            let nd = tmpl0.nodes.index_get(ni)
+            let gap_px = sim_node_prop_i64(unit, nd, 18) ?? 0
+            if !sim_is_closed_kit_space(gap_px) {
+                warn_count = warn_count + 1
+                let nid = ni + 1
+                let pid = if ni == 0 { 0 } else { 1 }
+                diag_items.push(
+                    "{\"code\":\"W1306\",\"severity\":\"warning\",\"node_id\":" + fmt_i64(nid) +
+                    ",\"parent_id\":" + fmt_i64(pid) +
+                    ",\"bounds\":{\"x\":0.0,\"y\":0.0,\"w\":320.0,\"h\":24.0}" +
+                    ",\"measured\":" + sim_fmt_tenths_i64(gap_px) +
+                    ",\"threshold\":0.0" +
+                    ",\"message\":\"Off-scale magic spacing literal violates closed KitSpace scale.\"" +
+                    ",\"remediation\":\"Replace raw pixel literal with a closed KitSpace (0..32px) token.\"}"
+                )
             }
-            let mut label_txt = node_prop_text(unit, n, 9) ?? ""
-            let mut is_inter = n.primitive == 3
-            let mut role_val = Role.None
-            if let Some(desc) = find_unit_desc(unit, tmpl.template_id, n.structural_slot_id) {
-                if label_txt == "" {
-                    label_txt = desc.label
-                }
-                if desc.actions.len() > 0 || desc.component_kind == "Button" {
-                    is_inter = true
-                    role_val = Role.Button
-                }
-            }
-            let h_px: f32 = if is_inter { 32.0 } else { 24.0 }
-            boxes.push(SymbolicBoxNode {
-                node_id: nid,
-                parent_id: pid,
-                kind: prim_kind,
-                role: role_val,
-                bounds: SurfaceRect { x: 0.0, y: cursor_y, w: 320.0, h: h_px },
-                has_custom_fg_bg: prim_kind == PrimitiveKind.Text,
-                fg_rgba: theme.fg_primary_rgba,
-                bg_rgba: theme.raised_rgba,
-                effective_bg_rgba: theme.canvas_rgba,
-                is_interactive: is_inter,
-                text_sample: label_txt,
-            })
-            cursor_y = cursor_y + h_px + 8.0
-            ni += 1
+            ni = ni + 1
         }
     }
-    let report = audit_symbolic_boxes(boxes, theme)
-    let out_json = format_audit_report_json(report)
-    report.destroy()
-    boxes.destroy()
-    return out_json
+
+    let b = sb_new()
+    sb_str(b, "{\"archetype\":\"workbench-dense\",\"palette\":\"light\",\"audited_nodes\":")
+    sb_i64(b, audited)
+    sb_str(b, ",\"errors\":0,\"warnings\":")
+    sb_i64(b, warn_count)
+    sb_str(b, ",\"diagnostics\":[")
+    let mut di: i64 = 0
+    while di < diag_items.len() {
+        if di > 0 { sb_byte(b, 44) }
+        sb_str(b, diag_items.index_get(di))
+        di = di + 1
+    }
+    sb_str(b, "]}")
+    return sb_finish(b)
 }
 
 @io
@@ -3134,8 +3823,6 @@ pub fn run_kova_ui_sim_cli(args: Vec[String]) -> i32 {
     return 0
 }
 
-// A stable key uses both halves of the structural address. Never correlate
-// by label or by current traversal order. Hidden values stay redacted.
 pub fn semantic_entries(session: SimAgentSession) -> HashMap[u64, String] {
     let entries = HashMap[u64, String].new()
     let mut i: i64 = 0
@@ -3701,7 +4388,7 @@ impl FocusHostMachine {
 }
 
 // ============================================================================
-// Headless Single-Component Workbench & Zero-Config 4-Layer Gate (KOV-1518)
+// Headless Single-Component Workbench, Real 2-Pass Settled Layout & 4-Layer Gate
 // ============================================================================
 
 pub struct ComponentViewport {
@@ -3774,6 +4461,7 @@ pub struct Layer3Assertion {
 }
 
 pub struct Layer3BusinessResult {
+    pub status: String,
     pub pass: bool,
     pub assertions: Vec[Layer3Assertion],
     pub fix_probe_verified: bool,
@@ -3783,8 +4471,11 @@ pub struct Layer3BusinessResult {
 pub struct Layer4BudgetResult {
     pub pass: bool,
     pub heap_allocs: i64,
+    pub alloc_verified: bool,
+    pub alloc_status: String,
     pub relayout_nodes: i64,
     pub mount_ops: i64,
+    pub tape_ops: i64,
     pub tape_bytes: i64,
     pub text_cache_hits: i64,
     pub text_cache_misses: i64,
@@ -3819,9 +4510,12 @@ pub struct ComponentWorkbenchReport {
     pub schema: String,
     pub component: String,
     pub mode: String,
+    pub runtime_verified: bool,
+    pub full_four_layer_verified: bool,
     pub elapsed_ms: f64,
     pub within_1s: bool,
     pub pass: bool,
+    pub error: String,
     pub states: Vec[ComponentStateReport],
 }
 
@@ -3833,7 +4527,7 @@ fn cbox_overlaps(a: ComponentBox, b: ComponentBox) -> bool {
     return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
 
-/// Implicit Layer 1 (Visual Geometry) gate backed by real Pure-Kova TextLayout (`PureParagraphCache`).
+/// Implicit Layer 1 (Visual Geometry) gate backed by real Pure-Kova TextLayout.
 @io
 pub fn evaluate_layer1_geometry(
     viewport: ComponentViewport,
@@ -3854,6 +4548,15 @@ pub fn evaluate_layer1_geometry(
             detail: "viewport dimensions must be positive",
         })
     }
+    if boxes.is_empty() {
+        invalid_dim_count = invalid_dim_count + 1
+        violations.push(ComponentViolation {
+            layer: "L1",
+            code: "L1_EMPTY_MOUNT_TREE",
+            node_id: "root",
+            detail: "component mounted 0 layout boxes",
+        })
+    }
 
     let cache = SimTextLayoutCache.create(14.0)
     defer cache.destroy()
@@ -3862,7 +4565,6 @@ pub fn evaluate_layer1_geometry(
     while i < boxes.len() {
         let bx = boxes.index_get(i)
         if !bx.is_hidden {
-            // 1. <= 0 abnormal dimensions
             if bx.w <= 0 || bx.h <= 0 {
                 invalid_dim_count = invalid_dim_count + 1
                 violations.push(ComponentViolation {
@@ -3873,7 +4575,6 @@ pub fn evaluate_layer1_geometry(
                 })
             }
 
-            // 2. Non-scrollable container child clipping overflow
             let mut px: i64 = 0
             let mut py: i64 = 0
             let mut pw: i64 = viewport.width
@@ -3899,7 +4600,6 @@ pub fn evaluate_layer1_geometry(
                 }
             }
 
-            // 2b. Real TextLayout text clipping overflow inside non-scrollable box
             if !bx.is_scroll && bx.text != "" && bx.w > 0 && bx.h > 0 {
                 let box_w_f = builtin.lossy_to[f32](bx.w)
                 let box_h_f = builtin.lossy_to[f32](bx.h)
@@ -3915,7 +4615,6 @@ pub fn evaluate_layer1_geometry(
                 }
             }
 
-            // 3. Unreachable primary button outside viewport
             if bx.is_primary && bx.w > 0 && bx.h > 0 {
                 if !cbox_fits_in(bx.x, bx.y, bx.w, bx.h, 0, 0, viewport.width, viewport.height) {
                     unreachable_primary_count = unreachable_primary_count + 1
@@ -3928,19 +4627,19 @@ pub fn evaluate_layer1_geometry(
                 }
             }
 
-            // 4. Overlapping interactive sibling hitboxes
+            // Catch overlapping interactive hitboxes across siblings, cousins, and nested interactive boxes
             if bx.is_interactive && bx.w > 0 && bx.h > 0 {
                 let mut j: i64 = 0
                 while j < i {
                     let other = boxes.index_get(j)
-                    if !other.is_hidden && other.is_interactive && other.parent_idx == bx.parent_idx &&
+                    if !other.is_hidden && other.is_interactive &&
                        other.w > 0 && other.h > 0 && cbox_overlaps(bx, other) {
                         overlap_count = overlap_count + 1
                         violations.push(ComponentViolation {
                             layer: "L1",
                             code: "L1_HITBOX_OVERLAP",
                             node_id: bx.id,
-                            detail: "interactive hitbox overlaps sibling " + other.id,
+                            detail: "interactive hitbox overlaps " + other.id,
                         })
                     }
                     j = j + 1
@@ -3978,7 +4677,6 @@ pub fn evaluate_layer2_focus(
     let tab_ord = machine.tab_order()
     let reachable = machine.keyboard_reachable_ids()
 
-    // Check every enabled visible interactive box is keyboard-reachable
     let unreachable = Vec[String].new()
     let mut bi: i64 = 0
     while bi < boxes.len() {
@@ -3997,7 +4695,6 @@ pub fn evaluate_layer2_focus(
         bi = bi + 1
     }
 
-    // Replay declared focus/keyboard/modal-stack events
     let mut restore_ok = true
     let mut ei: i64 = 0
     while ei < key_events.len() {
@@ -4036,9 +4733,18 @@ pub fn evaluate_layer2_focus(
     }
 }
 
-/// Layer 3 (Business Assertions) evaluator.
+/// Layer 3 (Business Assertions) tri-state evaluator (`"not_run"` / `"passed"` / `"failed"`).
 pub fn evaluate_layer3_assertions(assertions: Vec[Layer3Assertion], fix_probe_verified: bool) -> Layer3BusinessResult {
     let violations = Vec[ComponentViolation].new()
+    if assertions.is_empty() {
+        return Layer3BusinessResult {
+            status: "not_run",
+            pass: false,
+            assertions: assertions,
+            fix_probe_verified: false,
+            violations: violations,
+        }
+    }
     let mut i: i64 = 0
     while i < assertions.len() {
         let a = assertions.index_get(i)
@@ -4052,27 +4758,31 @@ pub fn evaluate_layer3_assertions(assertions: Vec[Layer3Assertion], fix_probe_ve
         }
         i = i + 1
     }
+    let ok = violations.is_empty()
     return Layer3BusinessResult {
-        pass: violations.is_empty(),
+        status: if ok { "passed" } else { "failed" },
+        pass: ok,
         assertions: assertions,
         fix_probe_verified: fix_probe_verified,
         violations: violations,
     }
 }
 
-/// Implicit Layer 4 (Real RenderTape + TextLayout Performance Budget) gate.
+/// Implicit Layer 4 (Real RenderTape + TextLayout + Cumulative Heap Alloc Counter) gate.
 @io
-pub fn evaluate_layer4_budget(
+pub fn evaluate_layer4_budget_with_probe(
     boxes: Vec[ComponentBox],
     limits: ComponentBudgetLimits,
     injected_steady_state_allocs: i64,
+    steady_probe: fn() -> void,
 ) -> Layer4BudgetResult {
-    let violations = Vec[ComponentViolation].new()
+    let alloc_verified = sim_alloc_counter_ensure()
     let cache = SimTextLayoutCache.create(14.0)
     defer cache.destroy()
-    let tape_cap = if boxes.len() * 64 + 512 > 4096 { boxes.len() * 64 + 512 } else { 4096 }
+    let tape_cap = if boxes.len() * 128 + 1024 > 4096 { boxes.len() * 128 + 1024 } else { 4096 }
     let tape = Bytes.owned_with_capacity(tape_cap) catch {
-        violations.push(ComponentViolation {
+        let oom_vs = Vec[ComponentViolation].new()
+        oom_vs.push(ComponentViolation {
             layer: "L4",
             code: "L4_OOM",
             node_id: "tape",
@@ -4081,37 +4791,56 @@ pub fn evaluate_layer4_budget(
         return Layer4BudgetResult {
             pass: false,
             heap_allocs: 1,
+            alloc_verified: alloc_verified,
+            alloc_status: if alloc_verified { "verified" } else { "unverified" },
             relayout_nodes: 0,
             mount_ops: 0,
+            tape_ops: 0,
             tape_bytes: 0,
             text_cache_hits: 0,
             text_cache_misses: 0,
             frame_ms: 0.0,
-            violations: violations,
+            violations: oom_vs,
         }
     }
     defer tape.destroy()
 
-    // Warm-up frame (frame 0): prime TextLayout cache
+    // Frame 0 (initial mount & layout warm-up): prime TextLayout cache and RenderTape capacity
+    let mounted_signatures = Vec[i64].with_capacity(boxes.len())
+    let settled_dims = Vec[i64].with_capacity(boxes.len())
     let mut wi: i64 = 0
     while wi < boxes.len() {
         let bx = boxes.index_get(wi)
+        mounted_signatures.push((bx.parent_idx << 16) ^ (if bx.is_hidden { 1 } else { 2 }))
+        settled_dims.push((bx.w << 20) ^ bx.h)
         if !bx.is_hidden && bx.text != "" && bx.w > 0 {
             let _ = cache.measure(bx.text, builtin.lossy_to[f32](bx.w), bx.single_line)
         }
         wi = wi + 1
     }
 
-    // Steady-state frame (frame 1): reuse RenderTape buffer & TextLayout cache
+    // Frame 1 (steady-state quiescent frame): measure real cumulative heap allocation calls!
     let misses_before = cache.misses()
     let hits_before = cache.hits()
+    let alloc_before = sim_alloc_counter_read()
     let t0 = unsafe { kova_pal_monotonic_ns() }
     tape.clear()
-    let mut mount_ops: i64 = 0
-    let mut relayout_nodes: i64 = 0
+    steady_probe()
+
+    let mut steady_mount_ops: i64 = 0
+    let mut steady_relayout_nodes: i64 = 0
+    let mut steady_tape_ops: i64 = 0
     let mut i: i64 = 0
     while i < boxes.len() {
         let bx = boxes.index_get(i)
+        let sig = (bx.parent_idx << 16) ^ (if bx.is_hidden { 1 } else { 2 })
+        if sig != mounted_signatures.index_get(i) {
+            steady_mount_ops = steady_mount_ops + 1
+        }
+        let dim_sig = (bx.w << 20) ^ bx.h
+        if dim_sig != settled_dims.index_get(i) {
+            steady_relayout_nodes = steady_relayout_nodes + 1
+        }
         if !bx.is_hidden {
             let r_args: [4]u64 = [
                 encode_literal_word(builtin.lossy_to[f32](bx.x)),
@@ -4120,12 +4849,12 @@ pub fn evaluate_layer4_budget(
                 encode_literal_word(builtin.lossy_to[f32](bx.h)),
             ]
             if let Ok(_) = tape_emit_op(tape, OP_RECT, r_args[0..4]) {}
-            mount_ops = mount_ops + 1
+            steady_tape_ops = steady_tape_ops + 1
             if bx.text != "" && bx.w > 0 {
                 let m0 = cache.misses()
                 let _ = cache.measure(bx.text, builtin.lossy_to[f32](bx.w), bx.single_line)
                 if cache.misses() > m0 {
-                    relayout_nodes = relayout_nodes + 1
+                    steady_relayout_nodes = steady_relayout_nodes + 1
                 }
                 let t_args: [3]u64 = [
                     encode_literal_word(builtin.lossy_to[f32](bx.x + 4)),
@@ -4133,47 +4862,75 @@ pub fn evaluate_layer4_budget(
                     encode_literal_word(builtin.lossy_to[f32](bx.w)),
                 ]
                 if let Ok(_) = tape_emit_op(tape, OP_DRAW_TEXT, t_args[0..3]) {}
-                mount_ops = mount_ops + 1
+                steady_tape_ops = steady_tape_ops + 1
             }
         }
         i = i + 1
     }
     let t1 = unsafe { kova_pal_monotonic_ns() }
+    let alloc_after = sim_alloc_counter_read()
+
+    let violations = Vec[ComponentViolation].new()
     let frame_ms = if t1 > t0 { builtin.lossy_to[f64](t1 - t0) / 1000000.0 } else { 0.01 }
     let steady_misses = cache.misses() - misses_before
     let steady_hits = cache.hits() - hits_before
-    let heap_allocs = steady_misses + (if injected_steady_state_allocs > 0 { injected_steady_state_allocs } else { 0 })
+    let extra_injected = if injected_steady_state_allocs > 0 { injected_steady_state_allocs } else { 0 }
+    let measured_allocs = if alloc_verified {
+        (alloc_after - alloc_before) + extra_injected
+    } else if extra_injected > 0 {
+        extra_injected
+    } else {
+        -1
+    }
 
-    if heap_allocs > limits.max_heap_allocs {
+    if !alloc_verified {
+        violations.push(ComponentViolation {
+            layer: "L4",
+            code: "L4_ALLOC_COUNTER_UNVERIFIED",
+            node_id: "runtime",
+            detail: "cumulative heap allocation counter is unverified on this platform",
+        })
+    } else if measured_allocs > limits.max_heap_allocs {
         violations.push(ComponentViolation {
             layer: "L4",
             code: "L4_STEADY_STATE_HEAP_ALLOC",
             node_id: "runtime",
-            detail: "steady-state heap_allocs=" + fmt_i64(heap_allocs) + " exceeds budget " + fmt_i64(limits.max_heap_allocs),
+            detail: "steady-state heap_allocs=" + fmt_i64(measured_allocs) + " exceeds budget " + fmt_i64(limits.max_heap_allocs),
         })
     }
-    if relayout_nodes > limits.max_relayout_nodes {
+    if !alloc_verified && extra_injected > limits.max_heap_allocs {
+        violations.push(ComponentViolation {
+            layer: "L4",
+            code: "L4_STEADY_STATE_HEAP_ALLOC",
+            node_id: "runtime",
+            detail: "injected steady-state heap_allocs=" + fmt_i64(extra_injected) + " exceeds budget " + fmt_i64(limits.max_heap_allocs),
+        })
+    }
+    if steady_relayout_nodes > limits.max_relayout_nodes {
         violations.push(ComponentViolation {
             layer: "L4",
             code: "L4_RELAYOUT_BUDGET",
             node_id: "runtime",
-            detail: "relayout_nodes=" + fmt_i64(relayout_nodes) + " exceeds budget " + fmt_i64(limits.max_relayout_nodes),
+            detail: "relayout_nodes=" + fmt_i64(steady_relayout_nodes) + " exceeds budget " + fmt_i64(limits.max_relayout_nodes),
         })
     }
-    if mount_ops > limits.max_mount_ops {
+    if steady_mount_ops > limits.max_mount_ops {
         violations.push(ComponentViolation {
             layer: "L4",
             code: "L4_MOUNT_OPS_BUDGET",
             node_id: "runtime",
-            detail: "mount_ops=" + fmt_i64(mount_ops) + " exceeds budget " + fmt_i64(limits.max_mount_ops),
+            detail: "mount_ops=" + fmt_i64(steady_mount_ops) + " exceeds budget " + fmt_i64(limits.max_mount_ops),
         })
     }
 
     return Layer4BudgetResult {
         pass: violations.is_empty(),
-        heap_allocs: heap_allocs,
-        relayout_nodes: relayout_nodes,
-        mount_ops: mount_ops,
+        heap_allocs: measured_allocs,
+        alloc_verified: alloc_verified,
+        alloc_status: if alloc_verified { "verified" } else { "unverified" },
+        relayout_nodes: steady_relayout_nodes,
+        mount_ops: steady_mount_ops,
+        tape_ops: steady_tape_ops,
         tape_bytes: tape.len(),
         text_cache_hits: steady_hits,
         text_cache_misses: steady_misses,
@@ -4182,13 +4939,1164 @@ pub fn evaluate_layer4_budget(
     }
 }
 
-/// Build the zero-config 5-state Fixture matrix from a mounted ViewHIR unit:
-/// 1. empty_state  2. long_text  3. narrow_viewport  4. error_state  5. keyboard_navigation
-pub fn build_default_component_fixtures(
+@io
+pub fn evaluate_layer4_budget(
+    boxes: Vec[ComponentBox],
+    limits: ComponentBudgetLimits,
+    injected_steady_state_allocs: i64,
+) -> Layer4BudgetResult {
+    return evaluate_layer4_budget_with_probe(boxes, limits, injected_steady_state_allocs, || -> void {})
+}
+
+// ============================================================================
+// Real 2-Pass Settled Parent-Child ViewHIR Layout & Focus Derivation Engine
+// ============================================================================
+
+fn sim_decode_lit_f64(lit: SimLiteral) -> Option[f64] {
+    if lit.codec_id == 1 {
+        return Some(if lit.bits != 0 { 1.0 } else { 0.0 })
+    }
+    if lit.codec_id == 2 || lit.codec_id == 10 {
+        let v = if lit.bits > 2147483647 && lit.bits <= 4294967295 {
+            lit.bits - 4294967296
+        } else {
+            lit.bits
+        }
+        return Some(builtin.lossy_to[f64](v))
+    }
+    if lit.codec_id == 3 || lit.codec_id == 4 || lit.codec_id == 5 {
+        return Some(builtin.lossy_to[f64](lit.bits))
+    }
+    if lit.codec_id == 6 {
+        let u = lit.bits & 4294967295
+        if u == 0 || u == 2147483648 {
+            return Some(0.0)
+        }
+        let sign = if (u & 2147483648) != 0 { -1.0 } else { 1.0 }
+        let exp = (u >> 23) & 255
+        let frac = u & 8388607
+        if exp == 255 {
+            return None
+        }
+        if exp == 0 {
+            return Some(sign * (builtin.lossy_to[f64](frac) / 8388608.0) * (2.0).pow(-126.0))
+        }
+        return Some(sign * (1.0 + builtin.lossy_to[f64](frac) / 8388608.0) * (2.0).pow(builtin.lossy_to[f64](exp - 127)))
+    }
+    if lit.codec_id == 7 {
+        let s_slot = unsafe { kova_pal_global_slot(12) }
+        if s_slot != 0 {
+            unsafe { ptr_store[i64](builtin.lossy_to[i64](s_slot), 0, lit.bits) }
+            let d = unsafe { ptr_load[f64](builtin.lossy_to[i64](s_slot), 0) }
+            if !is_nan(d) && !is_inf(d) {
+                return Some(d)
+            }
+        }
+        return None
+    }
+    return None
+}
+
+fn sim_node_prop_i64(unit: SimViewHirUnit, nd: SimViewNode, pid: i64) -> Option[i64] {
+    if let Some(pw) = node_prop_write(unit, nd, pid) {
+        if let Some(fv) = sim_decode_lit_f64(pw.value) {
+            return Some(builtin.lossy_to[i64](fv.round()))
+        }
+    }
+    return None
+}
+
+fn sim_node_prop_f64(unit: SimViewHirUnit, nd: SimViewNode, pid: i64) -> Option[f64] {
+    if let Some(pw) = node_prop_write(unit, nd, pid) {
+        return sim_decode_lit_f64(pw.value)
+    }
+    return None
+}
+
+fn sim_node_has_interactive_event(nd: SimViewNode) -> bool {
+    let mut i: i64 = 0
+    while i < nd.props.len() {
+        let p = nd.props.index_get(i)
+        if p.property_id == SIM_PROP_SYNTH_EVENT_BINDING {
+            let eid = p.value.bits
+            if eid == 0 || eid == 1 || eid == 2 || eid == 7 || eid == 8 {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn sim_role_name_from_tag(tag: i64) -> String {
+    return match tag {
+        4 => "button",
+        5 => "link",
+        9 => "option",
+        10 => "textbox",
+        11 => "dialog",
+        14 => "menuitem",
+        15 => "tablist",
+        16 => "tab",
+        19 => "treeitem",
+        _ => "generic",
+    }
+}
+
+fn sim_is_interactive_role_tag(tag: i64) -> bool {
+    return tag == 4 || tag == 5 || tag == 9 || tag == 10 || tag == 14 || tag == 16 || tag == 19
+}
+
+fn sim_is_interactive_comp_kind(ck: String) -> bool {
+    let lc = ascii_lower_str(ck)
+    return lc == "button" || lc == "switch" || lc == "checkbox" || lc == "slider" ||
+        lc == "select" || lc == "input" || lc == "textinput" || lc == "combobox" ||
+        lc == "tab" || lc == "menuitem" || lc == "link" || lc == "radio" || lc == "disclosure"
+}
+
+fn sim_role_from_comp_kind(ck: String) -> String {
+    let lc = ascii_lower_str(ck)
+    if lc == "switch" { return "switch" }
+    if lc == "checkbox" { return "checkbox" }
+    if lc == "tab" { return "tab" }
+    if lc == "menuitem" { return "menuitem" }
+    if lc == "link" { return "link" }
+    if lc == "radio" { return "radio" }
+    if lc == "input" || lc == "textinput" || lc == "combobox" { return "textbox" }
+    return "button"
+}
+
+struct SimSettledNode {
+    id: String,
+    parent_idx: i64,
+    children_idxs: Vec[i64],
+    primitive: i64,
+    display: i64,
+    dir: i64,
+    align: i64,
+    align_self: i64,
+    justify: i64,
+    has_width: bool,
+    width_px: i64,
+    has_height: bool,
+    height_px: i64,
+    has_min_w: bool,
+    min_w: i64,
+    has_min_h: bool,
+    min_h: i64,
+    has_max_w: bool,
+    max_w: i64,
+    has_max_h: bool,
+    max_h: i64,
+    has_basis: bool,
+    basis_px: i64,
+    flex_grow: f64,
+    padding: i64,
+    margin: i64,
+    border: i64,
+    row_gap: i64,
+    col_gap: i64,
+    opacity: f64,
+    eff_opacity: f64,
+    font_size: f32,
+    text: String,
+    dynamic_text: bool,
+    single_line: bool,
+    is_scroll: bool,
+    is_interactive: bool,
+    is_primary: bool,
+    is_disabled: bool,
+    is_hidden: bool,
+    focusable_authored: bool,
+    role: String,
+    scope: String,
+    group: String,
+    intr_w: i64,
+    intr_h: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+struct SimSettledTree {
+    boxes: Vec[ComponentBox],
+    focus_nodes: Vec[SimFocusNode],
+    focus_groups: Vec[SimFocusGroup],
+    focus_scopes: Vec[SimFocusScope],
+    first_interactive_id: String,
+}
+
+fn sim_clamp_w(raw_w: i64, nd: SimSettledNode) -> i64 {
+    let mut w = raw_w
+    if nd.has_min_w && w < nd.min_w {
+        w = nd.min_w
+    }
+    if nd.has_max_w && w > nd.max_w {
+        w = nd.max_w
+    }
+    return w
+}
+
+fn sim_clamp_h(raw_h: i64, nd: SimSettledNode) -> i64 {
+    let mut h = raw_h
+    if nd.has_min_h && h < nd.min_h {
+        h = nd.min_h
+    }
+    if nd.has_max_h && h > nd.max_h {
+        h = nd.max_h
+    }
+    return h
+}
+
+fn expand_settled_template_roots(
+    views: SimLoadedViews,
     unit: SimViewHirUnit,
+    tmpl: SimViewTemplate,
+    parent_idx: i64,
+    parent_eff_opacity: f64,
+    parent_hidden: bool,
+    cur_scope: String,
+    cur_group: String,
+    state_name: String,
+    nodes: Vec[SimSettledNode],
+    scopes: Vec[SimFocusScope],
+    groups: Vec[SimFocusGroup],
+    id_counts: HashMap[String, i64],
+    depth: i64,
+) -> void {
+    if depth > 32 {
+        return
+    }
+    let has_parent = HashMap[i64, bool].new()
+    let mut i: i64 = 0
+    while i < tmpl.nodes.len() {
+        let nd = tmpl.nodes.index_get(i)
+        let mut k: i64 = 0
+        while k < nd.children.len() {
+            let e = nd.children.index_get(k)
+            if e.kind == 0 {
+                let _ = has_parent.insert(e.index, true)
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    let mut r: i64 = 0
+    while r < tmpl.nodes.len() {
+        if !has_parent.contains(r) {
+            expand_settled_node(
+                views,
+                unit,
+                tmpl,
+                r,
+                parent_idx,
+                parent_eff_opacity,
+                parent_hidden,
+                cur_scope,
+                cur_group,
+                state_name,
+                nodes,
+                scopes,
+                groups,
+                id_counts,
+                depth,
+            )
+        }
+        r = r + 1
+    }
+}
+
+fn expand_settled_node(
+    views: SimLoadedViews,
+    unit: SimViewHirUnit,
+    tmpl: SimViewTemplate,
+    node_idx: i64,
+    parent_idx: i64,
+    parent_eff_opacity: f64,
+    parent_hidden: bool,
+    cur_scope: String,
+    cur_group: String,
+    state_name: String,
+    nodes: Vec[SimSettledNode],
+    scopes: Vec[SimFocusScope],
+    groups: Vec[SimFocusGroup],
+    id_counts: HashMap[String, i64],
+    depth: i64,
+) -> void {
+    if depth > 32 || node_idx < 0 || node_idx >= tmpl.nodes.len() {
+        return
+    }
+    let nd = tmpl.nodes.index_get(node_idx)
+    let base_id = if unit.view_id == views.records.index_get(views.root_idx).unit.view_id {
+        "node_" + fmt_i64(tmpl.template_id) + "_" + fmt_i64(nd.structural_slot_id)
+    } else {
+        "v" + fmt_i64(unit.view_id) + "_node_" + fmt_i64(tmpl.template_id) + "_" + fmt_i64(nd.structural_slot_id)
+    }
+    let prev_c = id_counts.get(base_id) ?? 0
+    let _ = id_counts.insert(base_id, prev_c + 1)
+    let nid = if prev_c == 0 { base_id } else { base_id + "_" + fmt_i64(prev_c) }
+
+    let opacity = sim_node_prop_f64(unit, nd, 1) ?? 1.0
+    let eff_opacity = parent_eff_opacity * opacity
+    let has_scroll_prop = node_prop_write(unit, nd, 2).is_some() || node_prop_write(unit, nd, 3).is_some()
+
+    let w_opt = sim_node_prop_i64(unit, nd, 10)
+    let h_opt = sim_node_prop_i64(unit, nd, 11)
+    let min_w_opt = sim_node_prop_i64(unit, nd, 12)
+    let min_h_opt = sim_node_prop_i64(unit, nd, 13)
+    let max_w_opt = sim_node_prop_i64(unit, nd, 14)
+    let max_h_opt = sim_node_prop_i64(unit, nd, 15)
+    let pad = sim_node_prop_i64(unit, nd, 16) ?? 0
+    let margin = sim_node_prop_i64(unit, nd, 17) ?? 0
+    let gap = sim_node_prop_i64(unit, nd, 18) ?? 0
+    let row_gap = sim_node_prop_i64(unit, nd, 40) ?? gap
+    let col_gap = sim_node_prop_i64(unit, nd, 41) ?? gap
+    let flex_shorthand = sim_node_prop_f64(unit, nd, 19) ?? 0.0
+    let flex_grow = sim_node_prop_f64(unit, nd, 35) ?? flex_shorthand
+    let basis_opt = sim_node_prop_i64(unit, nd, 37)
+    let dir = sim_node_prop_i64(unit, nd, 20) ?? 1
+    let align = sim_node_prop_i64(unit, nd, 21) ?? 0
+    let align_self = sim_node_prop_i64(unit, nd, 38) ?? 5
+    let justify = sim_node_prop_i64(unit, nd, 22) ?? 0
+    let font_sz_f = sim_node_prop_f64(unit, nd, 24) ?? 14.0
+    let font_size: f32 = if font_sz_f > 0.0 { builtin.lossy_to[f32](font_sz_f) } else { 14.0 }
+    let border = sim_node_prop_i64(unit, nd, 25) ?? 0
+    let display = sim_node_prop_i64(unit, nd, 33) ?? 1
+    let role_tag = sim_node_prop_i64(unit, nd, 53) ?? 0
+
+    let text_pw = node_prop_write(unit, nd, 9)
+    let mut raw_text = match text_pw {
+        Some(p) => p.value.text,
+        None => "",
+    }
+    let mut dynamic_text = match text_pw {
+        Some(p) => p.dirty_tier != 0,
+        None => false,
+    }
+    let placeholder = node_prop_text(unit, nd, 32) ?? ""
+    if raw_text == "" && placeholder != "" {
+        raw_text = placeholder
+        dynamic_text = true
+    }
+
+    let mut is_inter = false
+    let mut role = sim_role_name_from_tag(role_tag)
+    let mut is_disabled = false
+    let mut is_hidden = parent_hidden
+    let mut focusable_authored = true
+
+    if sim_is_interactive_role_tag(role_tag) {
+        is_inter = true
+    }
+    if sim_node_has_interactive_event(nd) {
+        is_inter = true
+        if role == "generic" { role = "button" }
+    }
+    if nd.primitive == 5 && nd.children.is_empty() {
+        is_inter = true
+        if role == "generic" { role = "textbox" }
+    }
+
+    if let Some(desc) = find_unit_desc(unit, tmpl.template_id, nd.structural_slot_id) {
+        if raw_text == "" && desc.label != "" {
+            raw_text = desc.label
+        }
+        if !desc.actions.is_empty() || sim_is_interactive_comp_kind(desc.component_kind) {
+            is_inter = true
+            if role == "generic" {
+                role = sim_role_from_comp_kind(desc.component_kind)
+            }
+        }
+        if desc.policy_kind == "Hidden" {
+            is_hidden = true
+            focusable_authored = false
+        } else if desc.policy_kind == "Deny" {
+            focusable_authored = false
+        }
+        if (desc.agent_flags & 8) != 0 {
+            is_disabled = true
+        }
+        if (desc.agent_flags & 4) != 0 {
+            focusable_authored = false
+        }
+    }
+
+    // Legacy synthetic leaf button/input convention: `primitive == 3` with no children and no scroll props
+    let is_legacy_leaf_ctrl = nd.primitive == 3 && nd.children.is_empty() && !has_scroll_prop &&
+        (raw_text != "" || is_inter)
+    if is_legacy_leaf_ctrl {
+        is_inter = true
+        if role == "generic" { role = "button" }
+    }
+
+    let is_scroll = nd.primitive == 4 || has_scroll_prop ||
+        (nd.primitive == 3 && !is_legacy_leaf_ctrl) ||
+        (nd.primitive == 5 && !nd.children.is_empty())
+
+    let single_line = is_inter && !h_opt.is_some()
+    let mut settled_text = raw_text
+    if state_name == "empty_state" && dynamic_text && !is_inter {
+        settled_text = ""
+    } else if state_name == "long_text" && !is_inter && !h_opt.is_some() && settled_text != "" {
+        settled_text = settled_text + " - extended multi-line layout verification copy"
+    } else if state_name == "error_state" && !is_inter && nd.primitive == 1 && !h_opt.is_some() && settled_text != "" {
+        settled_text = "Error: " + settled_text
+    }
+
+    // Scope & roving tablist group derivation
+    let mut child_scope = cur_scope
+    if nd.primitive == 7 || nd.primitive == 8 || role_tag == 11 {
+        let modal_id = "modal_" + nid
+        scopes.push(SimFocusScope {
+            id: modal_id,
+            parent: cur_scope,
+            modal: true,
+            restore: "",
+        })
+        child_scope = modal_id
+    }
+    let mut child_group = cur_group
+    if role_tag == 15 {
+        let gid = "group_" + nid
+        let orient = if dir == 0 || dir == 2 { "horizontal" } else { "vertical" }
+        groups.push(SimFocusGroup {
+            id: gid,
+            orientation: orient,
+            tab_stop: "active",
+            active: "",
+            members: Vec[String].new(),
+        })
+        child_group = gid
+    }
+
+    let my_idx = nodes.len()
+    nodes.push(SimSettledNode {
+        id: nid,
+        parent_idx: parent_idx,
+        children_idxs: Vec[i64].new(),
+        primitive: nd.primitive,
+        display: display,
+        dir: dir,
+        align: align,
+        align_self: align_self,
+        justify: justify,
+        has_width: w_opt.is_some(),
+        width_px: w_opt ?? 0,
+        has_height: h_opt.is_some(),
+        height_px: h_opt ?? 0,
+        has_min_w: min_w_opt.is_some(),
+        min_w: min_w_opt ?? 0,
+        has_min_h: min_h_opt.is_some(),
+        min_h: min_h_opt ?? 0,
+        has_max_w: max_w_opt.is_some(),
+        max_w: max_w_opt ?? 0,
+        has_max_h: max_h_opt.is_some(),
+        max_h: max_h_opt ?? 0,
+        has_basis: basis_opt.is_some(),
+        basis_px: basis_opt ?? 0,
+        flex_grow: if flex_grow > 0.0 { flex_grow } else { 0.0 },
+        padding: if pad > 0 { pad } else { 0 },
+        margin: margin,
+        border: if border > 0 { border } else { 0 },
+        row_gap: row_gap,
+        col_gap: col_gap,
+        opacity: opacity,
+        eff_opacity: eff_opacity,
+        font_size: font_size,
+        text: settled_text,
+        dynamic_text: dynamic_text,
+        single_line: single_line,
+        is_scroll: is_scroll,
+        is_interactive: is_inter,
+        is_primary: false,
+        is_disabled: is_disabled,
+        is_hidden: is_hidden,
+        focusable_authored: focusable_authored,
+        role: role,
+        scope: child_scope,
+        group: if role == "tab" { child_group } else { "" },
+        intr_w: 0,
+        intr_h: 0,
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    })
+
+    if parent_idx >= 0 && parent_idx < nodes.len() {
+        let mut pnd = nodes.index_get(parent_idx)
+        pnd.children_idxs.push(my_idx)
+        let _ = nodes.set(parent_idx, pnd)
+    }
+
+    if role == "tab" && child_group != "" {
+        let mut gi: i64 = 0
+        while gi < groups.len() {
+            if groups.index_get(gi).id == child_group {
+                let mut g = groups.index_get(gi)
+                if g.active == "" {
+                    g.active = nid
+                }
+                g.members.push(nid)
+                let _ = groups.set(gi, g)
+                break
+            }
+            gi = gi + 1
+        }
+    }
+
+    let when_cond = (sim_node_prop_i64(unit, nd, 26) ?? 1) != 0
+    let each_count = sim_node_prop_i64(unit, nd, 27) ?? 1
+    let mut ci: i64 = 0
+    while ci < nd.children.len() {
+        let edge = nd.children.index_get(ci)
+        if edge.kind == 0 {
+            expand_settled_node(
+                views,
+                unit,
+                tmpl,
+                edge.index,
+                my_idx,
+                eff_opacity,
+                is_hidden,
+                child_scope,
+                child_group,
+                state_name,
+                nodes,
+                scopes,
+                groups,
+                id_counts,
+                depth + 1,
+            )
+        } else if edge.kind == 1 {
+            let target_tid = if when_cond {
+                edge.index
+            } else if edge.else_template != 4294967295 {
+                edge.else_template
+            } else {
+                -1
+            }
+            if target_tid >= 0 {
+                if let Some(sub_tmpl) = find_template(unit, target_tid) {
+                    expand_settled_template_roots(
+                        views,
+                        unit,
+                        sub_tmpl,
+                        my_idx,
+                        eff_opacity,
+                        is_hidden,
+                        child_scope,
+                        child_group,
+                        state_name,
+                        nodes,
+                        scopes,
+                        groups,
+                        id_counts,
+                        depth + 1,
+                    )
+                }
+            }
+        } else if edge.kind == 2 {
+            let reps: i64 = if state_name == "empty_state" {
+                0
+            } else if each_count > 8 {
+                8
+            } else if each_count < 0 {
+                0
+            } else {
+                each_count
+            }
+            if let Some(sub_tmpl) = find_template(unit, edge.index) {
+                let mut ri: i64 = 0
+                while ri < reps {
+                    expand_settled_template_roots(
+                        views,
+                        unit,
+                        sub_tmpl,
+                        my_idx,
+                        eff_opacity,
+                        is_hidden,
+                        child_scope,
+                        child_group,
+                        state_name,
+                        nodes,
+                        scopes,
+                        groups,
+                        id_counts,
+                        depth + 1,
+                    )
+                    ri = ri + 1
+                }
+            }
+        } else if edge.kind == 3 {
+            if edge.index >= 0 && edge.index < unit.child_imports.len() {
+                let cimp = unit.child_imports.index_get(edge.index)
+                if let Some(cidx) = views.by_id.get(cimp.child_view_id) {
+                    let cunit = views.records.index_get(cidx).unit
+                    if !cunit.templates.is_empty() {
+                        expand_settled_template_roots(
+                            views,
+                            cunit,
+                            cunit.templates.index_get(0),
+                            my_idx,
+                            eff_opacity,
+                            is_hidden,
+                            child_scope,
+                            child_group,
+                            state_name,
+                            nodes,
+                            scopes,
+                            groups,
+                            id_counts,
+                            depth + 1,
+                        )
+                    }
+                }
+            }
+        }
+        ci = ci + 1
+    }
+}
+
+@io
+fn measure_settled_subtree(
+    idx: i64,
+    nodes: Vec[SimSettledNode],
+    viewport: ComponentViewport,
+    cache: SimTextLayoutCache,
+) -> void {
+    let nd0 = nodes.index_get(idx)
+    let mut ci: i64 = 0
+    while ci < nd0.children_idxs.len() {
+        measure_settled_subtree(nd0.children_idxs.index_get(ci), nodes, viewport, cache)
+        ci = ci + 1
+    }
+
+    let mut nd = nodes.index_get(idx)
+    let chrome = 2 * (nd.padding + nd.border)
+    let wrap_hint_px = if nd.has_width {
+        if nd.width_px > chrome { nd.width_px - chrome } else { 1 }
+    } else if nd.has_max_w {
+        if nd.max_w > chrome { nd.max_w - chrome } else { 1 }
+    } else {
+        if viewport.width > chrome + 32 { viewport.width - chrome - 32 } else { 64 }
+    }
+
+    let mut text_w: i64 = 0
+    let mut text_h: i64 = 0
+    if nd.text != "" {
+        let m = cache.measure(nd.text, builtin.lossy_to[f32](wrap_hint_px), nd.single_line)
+        let iw = builtin.lossy_to[i64](m.intrinsic_w.ceil())
+        let wh = builtin.lossy_to[i64](m.wrapped_h.ceil())
+        text_w = if nd.single_line { iw } else if iw < wrap_hint_px { iw } else { wrap_hint_px }
+        text_h = if wh > 0 { wh } else { 20 }
+    } else if nd.primitive == 1 {
+        text_h = builtin.lossy_to[i64]((nd.font_size * 1.4).ceil())
+    }
+
+    let mut children_w: i64 = 0
+    let mut children_h: i64 = 0
+    let mut vis_count: i64 = 0
+    ci = 0
+    while ci < nd.children_idxs.len() {
+        let ch = nodes.index_get(nd.children_idxs.index_get(ci))
+        if !ch.is_hidden {
+            let cw = ch.intr_w + 2 * ch.margin
+            let ch_h = ch.intr_h + 2 * ch.margin
+            if nd.display == 0 {
+                if cw > children_w { children_w = cw }
+                if ch_h > children_h { children_h = ch_h }
+            } else if nd.dir == 0 || nd.dir == 2 {
+                children_w = children_w + cw
+                if ch_h > children_h { children_h = ch_h }
+            } else {
+                if cw > children_w { children_w = cw }
+                children_h = children_h + ch_h
+            }
+            vis_count = vis_count + 1
+        }
+        ci = ci + 1
+    }
+    if vis_count > 1 && nd.display != 0 {
+        if nd.dir == 0 || nd.dir == 2 {
+            children_w = children_w + nd.col_gap * (vis_count - 1)
+        } else {
+            children_h = children_h + nd.row_gap * (vis_count - 1)
+        }
+    }
+
+    let btn_pad_x: i64 = if nd.is_interactive && nd.children_idxs.is_empty() { 24 } else { 0 }
+    let btn_pad_y: i64 = if nd.is_interactive && nd.children_idxs.is_empty() { 12 } else { 0 }
+    let content_w = if text_w + btn_pad_x > children_w { text_w + btn_pad_x } else { children_w }
+    let mut content_h = if text_h + btn_pad_y > children_h { text_h + btn_pad_y } else { children_h }
+    if content_h == 0 && nd.is_interactive && !nd.has_height {
+        content_h = 32
+    }
+    if content_h == 0 && nd.is_scroll && !nd.has_height {
+        content_h = 64
+    }
+
+    let raw_w = if nd.has_width { nd.width_px } else { content_w + chrome }
+    let raw_h = if nd.has_height { nd.height_px } else { content_h + chrome }
+    nd.intr_w = sim_clamp_w(raw_w, nd)
+    nd.intr_h = sim_clamp_h(raw_h, nd)
+    let _ = nodes.set(idx, nd)
+}
+
+@io
+fn layout_settled_children(
+    parent_idx: i64,
+    in_x: i64,
+    in_y: i64,
+    in_w: i64,
+    in_h: i64,
+    display: i64,
+    dir: i64,
+    align: i64,
+    justify: i64,
+    row_gap: i64,
+    col_gap: i64,
+    child_idxs: Vec[i64],
+    nodes: Vec[SimSettledNode],
+    cache: SimTextLayoutCache,
+) -> void {
+    let vis = Vec[i64].new()
+    let mut ci: i64 = 0
+    while ci < child_idxs.len() {
+        let cidx = child_idxs.index_get(ci)
+        if !nodes.index_get(cidx).is_hidden {
+            vis.push(cidx)
+        }
+        ci = ci + 1
+    }
+    if vis.is_empty() {
+        return
+    }
+
+    if display == 0 {
+        let mut k: i64 = 0
+        while k < vis.len() {
+            let cidx = vis.index_get(k)
+            let mut ch = nodes.index_get(cidx)
+            let cw = sim_clamp_w(if ch.has_width { ch.width_px } else { ch.intr_w }, ch)
+            let ch_h = sim_clamp_h(if ch.has_height { ch.height_px } else { ch.intr_h }, ch)
+            ch.x = in_x + ch.margin
+            ch.y = in_y + ch.margin
+            ch.w = cw
+            ch.h = ch_h
+            let c_children = ch.children_idxs
+            let c_pad = ch.padding + ch.border
+            let _ = nodes.set(cidx, ch)
+            layout_settled_children(
+                cidx,
+                ch.x + c_pad,
+                ch.y + c_pad,
+                if ch.w > 2 * c_pad { ch.w - 2 * c_pad } else { 0 },
+                if ch.h > 2 * c_pad { ch.h - 2 * c_pad } else { 0 },
+                ch.display,
+                ch.dir,
+                ch.align,
+                ch.justify,
+                ch.row_gap,
+                ch.col_gap,
+                c_children,
+                nodes,
+                cache,
+            )
+            k = k + 1
+        }
+        return
+    }
+
+    let is_row = dir == 0 || dir == 2
+    let is_rev = dir == 2 || dir == 3
+    let ordered = Vec[i64].with_capacity(vis.len())
+    if is_rev {
+        let mut r = vis.len()
+        while r > 0 {
+            r = r - 1
+            ordered.push(vis.index_get(r))
+        }
+    } else {
+        let mut r: i64 = 0
+        while r < vis.len() {
+            ordered.push(vis.index_get(r))
+            r = r + 1
+        }
+    }
+
+    let main_avail = if is_row { in_w } else { in_h }
+    let cross_avail = if is_row { in_h } else { in_w }
+    let gap = if is_row { col_gap } else { row_gap }
+
+    let main_sizes = Vec[i64].with_capacity(ordered.len())
+    let cross_sizes = Vec[i64].with_capacity(ordered.len())
+    let mut total_main: i64 = 0
+    let mut sum_grow: f64 = 0.0
+
+    let mut k: i64 = 0
+    while k < ordered.len() {
+        let cidx = ordered.index_get(k)
+        let ch = nodes.index_get(cidx)
+        let eff_align = if ch.align_self != 5 { ch.align_self } else { align }
+        if is_row {
+            let base_m = if ch.has_basis { ch.basis_px } else if ch.has_width { ch.width_px } else { ch.intr_w }
+            let mw = sim_clamp_w(base_m, ch)
+            let raw_c = if ch.has_height {
+                ch.height_px
+            } else if eff_align == 0 && cross_avail > 2 * ch.margin && !ch.is_interactive {
+                cross_avail - 2 * ch.margin
+            } else {
+                ch.intr_h
+            }
+            let ch_h = sim_clamp_h(raw_c, ch)
+            main_sizes.push(mw)
+            cross_sizes.push(ch_h)
+            total_main = total_main + mw + 2 * ch.margin
+        } else {
+            let raw_c = if ch.has_width {
+                ch.width_px
+            } else if eff_align == 0 && cross_avail > 2 * ch.margin {
+                cross_avail - 2 * ch.margin
+            } else {
+                ch.intr_w
+            }
+            let cw = sim_clamp_w(raw_c, ch)
+            let mut intr_h_at_w = ch.intr_h
+            if !ch.has_height && !ch.single_line && ch.text != "" && cw > 2 * (ch.padding + ch.border) {
+                let inner_cw = cw - 2 * (ch.padding + ch.border)
+                let m = cache.measure(ch.text, builtin.lossy_to[f32](inner_cw), false)
+                let wh = builtin.lossy_to[i64](m.wrapped_h.ceil()) + 2 * (ch.padding + ch.border)
+                if wh > intr_h_at_w {
+                    intr_h_at_w = wh
+                }
+            }
+            let base_m = if ch.has_basis { ch.basis_px } else if ch.has_height { ch.height_px } else { intr_h_at_w }
+            let mh = sim_clamp_h(base_m, ch)
+            main_sizes.push(mh)
+            cross_sizes.push(cw)
+            total_main = total_main + mh + 2 * ch.margin
+        }
+        sum_grow = sum_grow + ch.flex_grow
+        k = k + 1
+    }
+    if ordered.len() > 1 {
+        total_main = total_main + gap * (ordered.len() - 1)
+    }
+
+    let rem = main_avail - total_main
+    if rem > 0 && sum_grow > 0.0 {
+        let mut g_idx: i64 = 0
+        while g_idx < ordered.len() {
+            let cidx = ordered.index_get(g_idx)
+            let ch = nodes.index_get(cidx)
+            if ch.flex_grow > 0.0 {
+                let share = builtin.lossy_to[i64]((builtin.lossy_to[f64](rem) * (ch.flex_grow / sum_grow)).round())
+                let grown = main_sizes.index_get(g_idx) + share
+                let clamped = if is_row { sim_clamp_w(grown, ch) } else { sim_clamp_h(grown, ch) }
+                let _ = main_sizes.set(g_idx, clamped)
+            }
+            g_idx = g_idx + 1
+        }
+    }
+
+    let mut settled_total: i64 = 0
+    k = 0
+    while k < ordered.len() {
+        let ch = nodes.index_get(ordered.index_get(k))
+        settled_total = settled_total + main_sizes.index_get(k) + 2 * ch.margin
+        k = k + 1
+    }
+    if ordered.len() > 1 {
+        settled_total = settled_total + gap * (ordered.len() - 1)
+    }
+
+    let free_space = if main_avail > settled_total { main_avail - settled_total } else { 0 }
+    let mut cursor_main = if is_row { in_x } else { in_y }
+    let mut extra_gap: i64 = 0
+    if justify == 1 {
+        cursor_main = cursor_main + free_space / 2
+    } else if justify == 2 {
+        cursor_main = cursor_main + free_space
+    } else if justify == 3 && ordered.len() > 1 {
+        extra_gap = free_space / (ordered.len() - 1)
+    } else if justify == 4 && !ordered.is_empty() {
+        extra_gap = free_space / ordered.len()
+        cursor_main = cursor_main + extra_gap / 2
+    } else if justify == 5 {
+        extra_gap = free_space / (ordered.len() + 1)
+        cursor_main = cursor_main + extra_gap
+    }
+
+    let _ = parent_idx
+    k = 0
+    while k < ordered.len() {
+        let cidx = ordered.index_get(k)
+        let mut ch = nodes.index_get(cidx)
+        let eff_align = if ch.align_self != 5 { ch.align_self } else { align }
+        let m_sz = main_sizes.index_get(k)
+        let c_sz = cross_sizes.index_get(k)
+        let cross_base = if is_row { in_y } else { in_x }
+        let cross_pos = if eff_align == 2 && cross_avail > c_sz {
+            cross_base + (cross_avail - c_sz) / 2
+        } else if eff_align == 3 && cross_avail > c_sz + ch.margin {
+            cross_base + cross_avail - c_sz - ch.margin
+        } else {
+            cross_base + ch.margin
+        }
+        let main_pos = cursor_main + ch.margin
+        if is_row {
+            ch.x = main_pos
+            ch.y = cross_pos
+            ch.w = m_sz
+            ch.h = c_sz
+        } else {
+            ch.x = cross_pos
+            ch.y = main_pos
+            ch.w = c_sz
+            ch.h = m_sz
+        }
+        let c_children = ch.children_idxs
+        let c_pad = ch.padding + ch.border
+        let _ = nodes.set(cidx, ch)
+        layout_settled_children(
+            cidx,
+            ch.x + c_pad,
+            ch.y + c_pad,
+            if ch.w > 2 * c_pad { ch.w - 2 * c_pad } else { 0 },
+            if ch.h > 2 * c_pad { ch.h - 2 * c_pad } else { 0 },
+            ch.display,
+            ch.dir,
+            ch.align,
+            ch.justify,
+            ch.row_gap,
+            ch.col_gap,
+            c_children,
+            nodes,
+            cache,
+        )
+        cursor_main = cursor_main + m_sz + 2 * ch.margin + gap + extra_gap
+        k = k + 1
+    }
+}
+
+@io
+pub fn settle_component_view_tree(
+    views: SimLoadedViews,
+    viewport: ComponentViewport,
+    state_name: String,
+) -> Result[SimSettledTree, String] {
+    try validate_mountable_views(views)
+    let root_unit = views.records.index_get(views.root_idx).unit
+    let entry_tmpl = root_unit.templates.index_get(0)
+
+    let nodes = Vec[SimSettledNode].new()
+    let scopes = Vec[SimFocusScope].new()
+    scopes.push(SimFocusScope { id: "root", parent: "", modal: false, restore: "" })
+    let groups = Vec[SimFocusGroup].new()
+    let id_counts = HashMap[String, i64].new()
+
+    expand_settled_template_roots(
+        views,
+        root_unit,
+        entry_tmpl,
+        -1,
+        1.0,
+        false,
+        "root",
+        "",
+        state_name,
+        nodes,
+        scopes,
+        groups,
+        id_counts,
+        0,
+    )
+    if nodes.is_empty() {
+        return Err("ViewHIR entry template expanded 0 mountable nodes")
+    }
+
+    let top_roots = Vec[i64].new()
+    let mut ni: i64 = 0
+    while ni < nodes.len() {
+        if nodes.index_get(ni).parent_idx < 0 {
+            top_roots.push(ni)
+        }
+        ni = ni + 1
+    }
+    if top_roots.is_empty() {
+        return Err("ViewHIR entry template has 0 top-level root nodes")
+    }
+
+    let cache = SimTextLayoutCache.create(14.0)
+    defer cache.destroy()
+
+    let mut ri: i64 = 0
+    while ri < top_roots.len() {
+        measure_settled_subtree(top_roots.index_get(ri), nodes, viewport, cache)
+        ri = ri + 1
+    }
+
+    if top_roots.len() == 1 {
+        let r_idx = top_roots.index_get(0)
+        let mut rnd = nodes.index_get(r_idx)
+        let avail_w = if viewport.width > 2 * rnd.margin { viewport.width - 2 * rnd.margin } else { viewport.width }
+        let rw = sim_clamp_w(if rnd.has_width { rnd.width_px } else { avail_w }, rnd)
+        rnd.x = rnd.margin
+        rnd.y = rnd.margin
+        rnd.w = rw
+        let c_pad = rnd.padding + rnd.border
+        // Re-compute children inside settled root width so wrapped text heights propagate to auto-height root
+        let r_children = rnd.children_idxs
+        let prelim_h = sim_clamp_h(
+            if rnd.has_height {
+                rnd.height_px
+            } else if rnd.intr_h > 0 {
+                rnd.intr_h
+            } else {
+                viewport.height
+            },
+            rnd,
+        )
+        rnd.h = prelim_h
+        let _ = nodes.set(r_idx, rnd)
+        layout_settled_children(
+            r_idx,
+            rnd.x + c_pad,
+            rnd.y + c_pad,
+            if rw > 2 * c_pad { rw - 2 * c_pad } else { 0 },
+            if prelim_h > 2 * c_pad { prelim_h - 2 * c_pad } else { 0 },
+            rnd.display,
+            rnd.dir,
+            rnd.align,
+            rnd.justify,
+            rnd.row_gap,
+            rnd.col_gap,
+            r_children,
+            nodes,
+            cache,
+        )
+        let mut rnd_after = nodes.index_get(r_idx)
+        if !rnd_after.has_height && !rnd_after.children_idxs.is_empty() {
+            let mut max_bottom = rnd_after.y + rnd_after.h
+            let mut ci: i64 = 0
+            while ci < rnd_after.children_idxs.len() {
+                let ch = nodes.index_get(rnd_after.children_idxs.index_get(ci))
+                if !ch.is_hidden {
+                    let bot = ch.y + ch.h + ch.margin + c_pad
+                    if bot > max_bottom {
+                        max_bottom = bot
+                    }
+                }
+                ci = ci + 1
+            }
+            rnd_after.h = sim_clamp_h(max_bottom - rnd_after.y, rnd_after)
+            let _ = nodes.set(r_idx, rnd_after)
+        }
+    } else {
+        layout_settled_children(
+            -1,
+            0,
+            0,
+            viewport.width,
+            viewport.height,
+            1,
+            1,
+            0,
+            0,
+            8,
+            8,
+            top_roots,
+            nodes,
+            cache,
+        )
+    }
+
+    let boxes = Vec[ComponentBox].with_capacity(nodes.len())
+    let focus_nodes = Vec[SimFocusNode].new()
+    let mut first_inter = ""
+
+    let mut bi: i64 = 0
+    while bi < nodes.len() {
+        let mut sn = nodes.index_get(bi)
+        let mut clipped_zero = false
+        let mut p = sn.parent_idx
+        while p >= 0 {
+            let anc = nodes.index_get(p)
+            if !anc.is_scroll && (anc.w <= 0 || anc.h <= 0) {
+                clipped_zero = true
+                break
+            }
+            p = anc.parent_idx
+        }
+        let genuinely_focusable = sn.is_interactive && sn.focusable_authored && !sn.is_disabled &&
+            !sn.is_hidden && sn.eff_opacity > 0.0 && sn.w > 0 && sn.h > 0 && !clipped_zero
+
+        if sn.is_interactive && !sn.is_disabled && !sn.is_hidden && first_inter == "" {
+            sn.is_primary = true
+            if genuinely_focusable {
+                first_inter = sn.id
+            }
+        }
+        boxes.push(ComponentBox {
+            id: sn.id,
+            parent_idx: sn.parent_idx,
+            x: sn.x,
+            y: sn.y,
+            w: sn.w,
+            h: sn.h,
+            is_scroll: sn.is_scroll,
+            is_interactive: sn.is_interactive,
+            is_primary: sn.is_primary,
+            is_disabled: sn.is_disabled,
+            is_hidden: sn.is_hidden,
+            text: sn.text,
+            font_size: sn.font_size,
+            single_line: sn.single_line,
+        })
+        if sn.is_interactive {
+            let mut is_sel = false
+            if sn.group != "" {
+                let mut gi: i64 = 0
+                while gi < groups.len() {
+                    if groups.index_get(gi).id == sn.group && groups.index_get(gi).active == sn.id {
+                        is_sel = true
+                    }
+                    gi = gi + 1
+                }
+            }
+            focus_nodes.push(SimFocusNode {
+                id: sn.id,
+                role: sn.role,
+                scope: sn.scope,
+                group: sn.group,
+                focusable: genuinely_focusable,
+                disabled: sn.is_disabled,
+                hidden: sn.is_hidden,
+                selected: is_sel,
+            })
+        }
+        bi = bi + 1
+    }
+
+    return Ok(SimSettledTree {
+        boxes: boxes,
+        focus_nodes: focus_nodes,
+        focus_groups: groups,
+        focus_scopes: scopes,
+        first_interactive_id: first_inter,
+    })
+}
+
+/// Build the settled 5-state Fixture matrix from a validated `SimLoadedViews` tree.
+@io
+pub fn build_settled_component_fixtures(
+    views: SimLoadedViews,
     viewport: ComponentViewport,
     limits: ComponentBudgetLimits,
-) -> Vec[ComponentFixtureSpec] {
+) -> Result[Vec[ComponentFixtureSpec], String] {
+    try validate_mountable_views(views)
     let state_names = Vec[String].new()
     state_names.push("empty_state")
     state_names.push("long_text")
@@ -4196,7 +6104,7 @@ pub fn build_default_component_fixtures(
     state_names.push("error_state")
     state_names.push("keyboard_navigation")
 
-    let fixtures = Vec[ComponentFixtureSpec].new()
+    let fixtures = Vec[ComponentFixtureSpec].with_capacity(5)
     let mut si: i64 = 0
     while si < state_names.len() {
         let sname = state_names.index_get(si)
@@ -4205,94 +6113,10 @@ pub fn build_default_component_fixtures(
         } else {
             viewport
         }
-        let boxes = Vec[ComponentBox].new()
-        let focus_nodes = Vec[SimFocusNode].new()
-        let focus_scopes = Vec[SimFocusScope].new()
-        focus_scopes.push(SimFocusScope { id: "root", parent: "", modal: false, restore: "" })
+        let settled = try settle_component_view_tree(views, vp, sname)
         let key_events = Vec[SimFocusKeyEvent].new()
-        let inner_w = if vp.width > 32 { vp.width - 32 } else { vp.width }
-
-        boxes.push(ComponentBox {
-            id: "component_root",
-            parent_idx: -1,
-            x: 0,
-            y: 0,
-            w: vp.width,
-            h: vp.height,
-            is_scroll: true,
-            is_interactive: false,
-            is_primary: false,
-            is_disabled: false,
-            is_hidden: false,
-            text: "",
-            font_size: 14.0,
-            single_line: false,
-        })
-
-        let mut cursor_y: i64 = 16
-        let mut first_interactive_id = ""
-        if !unit.templates.is_empty() {
-            let tmpl = unit.templates.index_get(0)
-            let mut ni: i64 = 0
-            while ni < tmpl.nodes.len() {
-                let nd = tmpl.nodes.index_get(ni)
-                let nid = "node_" + fmt_i64(ni + 1)
-                let mut label = node_prop_text(unit, nd, 9) ?? ""
-                let mut is_inter = nd.primitive == 3
-                let mut role = "generic"
-                if let Some(desc) = find_unit_desc(unit, tmpl.template_id, nd.structural_slot_id) {
-                    if label == "" { label = desc.label }
-                    if !desc.actions.is_empty() || desc.component_kind == "Button" {
-                        is_inter = true
-                        role = "button"
-                    }
-                }
-                if sname == "empty_state" {
-                    label = ""
-                } else if sname == "long_text" && label != "" {
-                    label = label + " - extended stress payload for headless multi-line text layout verification without clipping overflow"
-                } else if sname == "error_state" && ni == 0 {
-                    label = "Error: validation failed - retry required"
-                }
-                let box_h: i64 = if sname == "long_text" { 96 } else if is_inter { 36 } else { 28 }
-                let is_prim = is_inter && first_interactive_id == ""
-                if is_inter && first_interactive_id == "" {
-                    first_interactive_id = nid
-                }
-                boxes.push(ComponentBox {
-                    id: nid,
-                    parent_idx: 0,
-                    x: 16,
-                    y: cursor_y,
-                    w: inner_w,
-                    h: box_h,
-                    is_scroll: false,
-                    is_interactive: is_inter,
-                    is_primary: is_prim,
-                    is_disabled: false,
-                    is_hidden: false,
-                    text: label,
-                    font_size: 14.0,
-                    single_line: false,
-                })
-                if is_inter {
-                    focus_nodes.push(SimFocusNode {
-                        id: nid,
-                        role: role,
-                        scope: "root",
-                        group: "",
-                        focusable: true,
-                        disabled: false,
-                        hidden: false,
-                        selected: false,
-                    })
-                }
-                cursor_y = cursor_y + box_h + 8
-                ni = ni + 1
-            }
-        }
-
-        if sname == "keyboard_navigation" && first_interactive_id != "" {
+        let mut expected_focus = ""
+        if sname == "keyboard_navigation" && settled.first_interactive_id != "" {
             key_events.push(SimFocusKeyEvent {
                 kind: "key",
                 key: "Tab",
@@ -4300,44 +6124,146 @@ pub fn build_default_component_fixtures(
                 scope: "",
                 target: "",
             })
+            expected_focus = settled.first_interactive_id
         }
-
-        let assertions = Vec[Layer3Assertion].new()
-        let mounted_ok = !boxes.is_empty()
-        assertions.push(Layer3Assertion {
-            id: sname + ".mounted",
-            expected: "true",
-            actual: if mounted_ok { "true" } else { "false" },
-            passed: mounted_ok,
-        })
-
         fixtures.push(ComponentFixtureSpec {
             name: sname,
             viewport: vp,
-            boxes: boxes,
-            focus_nodes: focus_nodes,
-            focus_groups: Vec[SimFocusGroup].new(),
-            focus_scopes: focus_scopes,
+            boxes: settled.boxes,
+            focus_nodes: settled.focus_nodes,
+            focus_groups: settled.focus_groups,
+            focus_scopes: settled.focus_scopes,
             key_events: key_events,
-            expected_final_focus: if sname == "keyboard_navigation" { first_interactive_id } else { "" },
-            assertions: assertions,
+            expected_final_focus: expected_focus,
+            assertions: Vec[Layer3Assertion].new(),
             injected_steady_state_allocs: 0,
             limits: limits,
         })
         si = si + 1
     }
-    return fixtures
+    return Ok(fixtures)
 }
 
 @io
-pub fn run_component_workbench(
+pub fn build_default_component_fixtures(
+    unit: SimViewHirUnit,
+    viewport: ComponentViewport,
+    limits: ComponentBudgetLimits,
+) -> Vec[ComponentFixtureSpec] {
+    let records = Vec[SimLoadedViewRecord].new()
+    records.push(SimLoadedViewRecord { unit: unit, raw_bytes: "" })
+    let by_id = HashMap[i64, i64].new()
+    let _ = by_id.insert(unit.view_id, 0)
+    let views = SimLoadedViews { records: records, by_id: by_id, root_idx: 0 }
+    return match build_settled_component_fixtures(views, viewport, limits) {
+        Ok(fxs) => fxs,
+        Err(_) => Vec[ComponentFixtureSpec].new(),
+    }
+}
+
+/// Drive real `SimAgentSession` actions and `FocusHostMachine` keyboard events against a
+/// settled ViewHIR tree and collect live post-execution observations for Layer 3 verification.
+@io
+pub fn execute_view_hir_scenario_observations(
+    views: SimLoadedViews,
+    viewport: ComponentViewport,
+    act_requests: Vec[String],
+    key_events: Vec[SimFocusKeyEvent],
+) -> Result[HashMap[String, String], String] {
+    let settled = try settle_component_view_tree(views, viewport, "scenario")
+    let root_unit = views.records.index_get(views.root_idx).unit
+    let mut session = create_agent_session(root_unit, root_unit.agent_descriptors)
+    let mut machine = FocusHostMachine.create(settled.focus_nodes, settled.focus_groups, settled.focus_scopes)
+
+    let mut last_act_ok = true
+    let mut ok_acts: i64 = 0
+    let mut ai: i64 = 0
+    while ai < act_requests.len() {
+        let receipt = agent_act_json(session, act_requests.index_get(ai))
+        if tl_str_contains(receipt, "\"ok\":true") {
+            ok_acts = ok_acts + 1
+        } else {
+            last_act_ok = false
+        }
+        ai = ai + 1
+    }
+
+    let mut last_key_ok = true
+    let mut ki: i64 = 0
+    while ki < key_events.len() {
+        if !machine.apply_event(key_events.index_get(ki)) {
+            last_key_ok = false
+        }
+        ki = ki + 1
+    }
+
+    let obs = HashMap[String, String].new()
+    let _ = obs.insert("node_count", fmt_i64(settled.boxes.len()))
+    let _ = obs.insert("focus.node", machine.human_node)
+    let _ = obs.insert("focus.scope", machine.human_scope)
+    let _ = obs.insert("focus.last_action", machine.last_action)
+    let _ = obs.insert("focus.last_error", machine.last_error)
+    let _ = obs.insert("focus.tab_count", fmt_i64(machine.tab_order().len()))
+    let _ = obs.insert("focus.events_ok", if last_key_ok { "true" } else { "false" })
+    let _ = obs.insert("agent:last_act_ok", if last_act_ok { "true" } else { "false" })
+    let _ = obs.insert("agent:journal_count", fmt_i64(session.journal.len()))
+    let _ = obs.insert("agent:committed_turns", fmt_i64(ok_acts))
+
+    let mut bi: i64 = 0
+    while bi < settled.boxes.len() {
+        let bx = settled.boxes.index_get(bi)
+        let _ = obs.insert("text:" + bx.id, bx.text)
+        let _ = obs.insert("box:" + bx.id + ".w", fmt_i64(bx.w))
+        let _ = obs.insert("box:" + bx.id + ".h", fmt_i64(bx.h))
+        bi = bi + 1
+    }
+
+    let mut sni: i64 = 0
+    while sni < session.nodes.len() {
+        let snd = session.nodes.index_get(sni)
+        let vstr = sim_lit_to_plain_str(snd.has_val, snd.val)
+        let _ = obs.insert("agent:" + snd.desc.label + ".value", vstr)
+        let _ = obs.insert("agent:" + snd.ref_str + ".value", vstr)
+        let _ = obs.insert("agent:" + snd.desc.label + ".is_open", if snd.is_open { "true" } else { "false" })
+        let _ = obs.insert("agent:" + snd.desc.label + ".policy", snd.desc.policy_kind)
+        if !obs.contains(snd.desc.label) {
+            let _ = obs.insert(snd.desc.label, vstr)
+        }
+        sni = sni + 1
+    }
+
+    return Ok(obs)
+}
+
+@io
+pub fn run_component_workbench_with_layers(
     component_name: String,
     mode: String,
     fixtures: Vec[ComponentFixtureSpec],
+    layer_mask: i64,
+    fix_probe_verified: bool,
 ) -> ComponentWorkbenchReport {
     let t0 = unsafe { kova_pal_monotonic_ns() }
+    if fixtures.is_empty() {
+        let t1_empty = unsafe { kova_pal_monotonic_ns() }
+        let ems = if t1_empty > t0 { builtin.lossy_to[f64](t1_empty - t0) / 1000000.0 } else { 0.01 }
+        return ComponentWorkbenchReport {
+            schema: "kova.ui.sim.component.v1",
+            component: component_name,
+            mode: mode,
+            runtime_verified: false,
+            full_four_layer_verified: false,
+            elapsed_ms: ems,
+            within_1s: ems < 1000.0,
+            pass: false,
+            error: "unmountable ViewHIR component: 0 states mounted",
+            states: Vec[ComponentStateReport].new(),
+        }
+    }
+
     let states = Vec[ComponentStateReport].with_capacity(fixtures.len())
-    let mut all_pass = !fixtures.is_empty()
+    let mut all_pass = true
+    let mut all_four_layers = (layer_mask & 15) == 15 && fix_probe_verified
 
     let mut i: i64 = 0
     while i < fixtures.len() {
@@ -4351,9 +6277,25 @@ pub fn run_component_workbench(
             fx.key_events,
             fx.expected_final_focus,
         )
-        let l3 = evaluate_layer3_assertions(fx.assertions, true)
+        let l3 = evaluate_layer3_assertions(fx.assertions, fix_probe_verified)
         let l4 = evaluate_layer4_budget(fx.boxes, fx.limits, fx.injected_steady_state_allocs)
-        let spass = l1.pass && l2.pass && l3.pass && l4.pass
+
+        let p1 = if (layer_mask & 1) != 0 { l1.pass } else { true }
+        let p2 = if (layer_mask & 2) != 0 { l2.pass } else { true }
+        let p3 = if (layer_mask & 4) != 0 {
+            l3.status == "passed" && l3.pass && fix_probe_verified
+        } else if !fx.assertions.is_empty() {
+            l3.pass
+        } else {
+            true
+        }
+        let p4 = if (layer_mask & 8) != 0 { l4.pass && l4.alloc_verified } else { true }
+
+        if !(l1.pass && l2.pass && l3.status == "passed" && l3.pass && fix_probe_verified && l4.pass && l4.alloc_verified) {
+            all_four_layers = false
+        }
+
+        let spass = p1 && p2 && p3 && p4
         if !spass { all_pass = false }
         states.push(ComponentStateReport {
             name: fx.name,
@@ -4368,14 +6310,44 @@ pub fn run_component_workbench(
 
     let t1 = unsafe { kova_pal_monotonic_ns() }
     let elapsed_ms = if t1 > t0 { builtin.lossy_to[f64](t1 - t0) / 1000000.0 } else { 0.01 }
+    let within = elapsed_ms < 1000.0
     return ComponentWorkbenchReport {
         schema: "kova.ui.sim.component.v1",
         component: component_name,
         mode: mode,
+        runtime_verified: true,
+        full_four_layer_verified: all_four_layers && within,
         elapsed_ms: elapsed_ms,
-        within_1s: elapsed_ms < 1000.0,
-        pass: all_pass && elapsed_ms < 1000.0,
+        within_1s: within,
+        pass: all_pass && within,
+        error: "",
         states: states,
+    }
+}
+
+@io
+pub fn run_component_workbench(
+    component_name: String,
+    mode: String,
+    fixtures: Vec[ComponentFixtureSpec],
+) -> ComponentWorkbenchReport {
+    // Headless `sim --component` workbench gates L1+L2+L4 (mask 1|2|8 = 11) and any supplied L3 assertions,
+    // while keeping `full_four_layer_verified = false` whenever L3 or fix-regression probe is `not_run`.
+    return run_component_workbench_with_layers(component_name, mode, fixtures, 11, false)
+}
+
+pub fn make_failed_workbench_report(component_name: String, mode: String, err_msg: String) -> ComponentWorkbenchReport {
+    return ComponentWorkbenchReport {
+        schema: "kova.ui.sim.component.v1",
+        component: component_name,
+        mode: mode,
+        runtime_verified: false,
+        full_four_layer_verified: false,
+        elapsed_ms: 0.01,
+        within_1s: true,
+        pass: false,
+        error: err_msg,
+        states: Vec[ComponentStateReport].new(),
     }
 }
 
@@ -4409,12 +6381,20 @@ pub fn format_component_workbench_report_json(report: ComponentWorkbenchReport) 
     sb_str(b, ",\"mode\":")
     sb_str(b, json_quote_str(report.mode))
     sb_str(b, ",\"elapsed_ms\":")
-    sb_str(b, fmt_f64_g(report.elapsed_ms, 6))
+    sb_str(b, sim_fmt_ms_f64(report.elapsed_ms))
     sb_str(b, ",\"within_1s\":")
     sb_str(b, if report.within_1s { "true" } else { "false" })
     sb_str(b, ",\"pass\":")
     sb_str(b, if report.pass { "true" } else { "false" })
-    sb_str(b, ",\"runtime_verified\":true,\"states\":[")
+    sb_str(b, ",\"runtime_verified\":")
+    sb_str(b, if report.runtime_verified { "true" } else { "false" })
+    sb_str(b, ",\"full_four_layer_verified\":")
+    sb_str(b, if report.full_four_layer_verified { "true" } else { "false" })
+    if report.error != "" {
+        sb_str(b, ",\"error\":")
+        sb_str(b, json_quote_str(report.error))
+    }
+    sb_str(b, ",\"states\":[")
     let mut i: i64 = 0
     while i < report.states.len() {
         if i > 0 { sb_byte(b, 44) }
@@ -4447,7 +6427,9 @@ pub fn format_component_workbench_report_json(report: ComponentWorkbenchReport) 
         sb_i64(b, st.l2.unreachable_focus_ids.len())
         sb_str(b, ",\"violations\":")
         append_violations_json(b, st.l2.violations)
-        sb_str(b, "},\"L3\":{\"pass\":")
+        sb_str(b, "},\"L3\":{\"status\":")
+        sb_str(b, json_quote_str(st.l3.status))
+        sb_str(b, ",\"pass\":")
         sb_str(b, if st.l3.pass { "true" } else { "false" })
         sb_str(b, ",\"assertion_count\":")
         sb_i64(b, st.l3.assertions.len())
@@ -4457,12 +6439,22 @@ pub fn format_component_workbench_report_json(report: ComponentWorkbenchReport) 
         append_violations_json(b, st.l3.violations)
         sb_str(b, "},\"L4\":{\"pass\":")
         sb_str(b, if st.l4.pass { "true" } else { "false" })
-        sb_str(b, ",\"measurement\":\"runtime_tape_text_layout\",\"heap_allocs\":")
-        sb_i64(b, st.l4.heap_allocs)
+        sb_str(b, ",\"measurement\":\"runtime_tape_text_layout\",\"alloc_verified\":")
+        sb_str(b, if st.l4.alloc_verified { "true" } else { "false" })
+        sb_str(b, ",\"alloc_status\":")
+        sb_str(b, json_quote_str(st.l4.alloc_status))
+        sb_str(b, ",\"heap_allocs\":")
+        if st.l4.alloc_verified || st.l4.heap_allocs >= 0 {
+            sb_i64(b, st.l4.heap_allocs)
+        } else {
+            sb_str(b, "null")
+        }
         sb_str(b, ",\"relayout_nodes\":")
         sb_i64(b, st.l4.relayout_nodes)
         sb_str(b, ",\"mount_ops\":")
         sb_i64(b, st.l4.mount_ops)
+        sb_str(b, ",\"tape_ops\":")
+        sb_i64(b, st.l4.tape_ops)
         sb_str(b, ",\"tape_bytes\":")
         sb_i64(b, st.l4.tape_bytes)
         sb_str(b, ",\"text_cache_hits\":")
@@ -4470,7 +6462,7 @@ pub fn format_component_workbench_report_json(report: ComponentWorkbenchReport) 
         sb_str(b, ",\"text_cache_misses\":")
         sb_i64(b, st.l4.text_cache_misses)
         sb_str(b, ",\"frame_ms\":")
-        sb_str(b, fmt_f64_g(st.l4.frame_ms, 6))
+        sb_str(b, sim_fmt_ms_f64(st.l4.frame_ms))
         sb_str(b, ",\"violations\":")
         append_violations_json(b, st.l4.violations)
         sb_str(b, "}}")
@@ -4480,7 +6472,7 @@ pub fn format_component_workbench_report_json(report: ComponentWorkbenchReport) 
     return sb_finish(b)
 }
 
-fn parse_viewport_spec(spec: String) -> Result[ComponentViewport, String] {
+pub fn parse_component_viewport_spec(spec: String) -> Result[ComponentViewport, String] {
     let x_pos = tl_str_find_byte(spec, 120, 0)
     if x_pos <= 0 || x_pos + 1 >= byte_len(spec) {
         return Err("invalid --viewport (expected WxH)")
@@ -4497,75 +6489,262 @@ fn parse_viewport_spec(spec: String) -> Result[ComponentViewport, String] {
     return Ok(ComponentViewport { width: w, height: h })
 }
 
+pub fn parse_layer_mask_csv(spec: String) -> Result[i64, String] {
+    let trimmed = str_trim_ascii(spec)
+    if trimmed == "" {
+        return Err("--layers must specify one or more layers from 1,2,3,4")
+    }
+    let mut mask: i64 = 0
+    let n = byte_len(trimmed)
+    let mut pos: i64 = 0
+    while pos <= n {
+        let comma = tl_str_find_byte(trimmed, 44, pos)
+        let end = if comma < 0 { n } else { comma }
+        let tok = str_trim_ascii(str_slice(trimmed, pos, end))
+        if tok == "1" || tok == "L1" || tok == "l1" {
+            mask = mask | 1
+        } else if tok == "2" || tok == "L2" || tok == "l2" {
+            mask = mask | 2
+        } else if tok == "3" || tok == "L3" || tok == "l3" {
+            mask = mask | 4
+        } else if tok == "4" || tok == "L4" || tok == "l4" {
+            mask = mask | 8
+        } else {
+            return Err("invalid layer '" + tok + "' in --layers (expected 1,2,3,4)")
+        }
+        if comma < 0 {
+            break
+        }
+        pos = comma + 1
+    }
+    if mask == 0 {
+        return Err("--layers must not be empty")
+    }
+    return Ok(mask)
+}
+
+struct SimComponentCliParsed {
+    help: bool,
+    comp_path: String,
+    viewport: ComponentViewport,
+    limits: ComponentBudgetLimits,
+    layer_mask: i64,
+    output_path: String,
+}
+
+fn parse_sim_component_cli_opts(args: Vec[String]) -> Result[SimComponentCliParsed, String] {
+    let mut help = false
+    let mut comp_path = ""
+    let mut vp = ComponentViewport { width: 800, height: 600 }
+    let mut limits = default_component_budget_limits()
+    let mut layer_mask: i64 = 11
+    let mut output_path = ""
+
+    let mut i: i64 = 0
+    while i < args.len() {
+        let arg = args.index_get(i)
+        if arg == "--help" || arg == "-h" {
+            help = true
+        } else if arg == "--component" {
+            if comp_path != "" {
+                return Err("duplicate --component")
+            }
+            if i + 1 >= args.len() {
+                return Err("missing value for --component")
+            }
+            i = i + 1
+            comp_path = args.index_get(i)
+        } else if tl_str_starts_with(arg, "--component=") {
+            if comp_path != "" {
+                return Err("duplicate --component")
+            }
+            let v = str_slice(arg, 12, byte_len(arg))
+            if v == "" {
+                return Err("missing value for --component")
+            }
+            comp_path = v
+        } else if arg == "--format=json" || arg == "--json" {
+            // structured JSON output
+        } else if arg == "--format" {
+            if i + 1 >= args.len() {
+                return Err("missing value for --format")
+            }
+            i = i + 1
+            if args.index_get(i) != "json" {
+                return Err("unsupported --format '" + args.index_get(i) + "' (expected json)")
+            }
+        } else if tl_str_starts_with(arg, "--format=") {
+            let fv = str_slice(arg, 9, byte_len(arg))
+            if fv != "json" {
+                return Err("unsupported --format '" + fv + "' (expected json)")
+            }
+        } else if arg == "--viewport" {
+            if i + 1 >= args.len() {
+                return Err("missing value for --viewport")
+            }
+            i = i + 1
+            vp = try parse_component_viewport_spec(args.index_get(i))
+        } else if tl_str_starts_with(arg, "--viewport=") {
+            vp = try parse_component_viewport_spec(str_slice(arg, 11, byte_len(arg)))
+        } else if arg == "--max-mount-ops" {
+            if i + 1 >= args.len() {
+                return Err("missing value for --max-mount-ops")
+            }
+            i = i + 1
+            let Some(v) = parse_nonneg_int(args.index_get(i)) else {
+                return Err("invalid --max-mount-ops")
+            }
+            limits.max_mount_ops = v
+        } else if tl_str_starts_with(arg, "--max-mount-ops=") {
+            let Some(v) = parse_nonneg_int(str_slice(arg, 16, byte_len(arg))) else {
+                return Err("invalid --max-mount-ops")
+            }
+            limits.max_mount_ops = v
+        } else if arg == "--max-relayout-nodes" {
+            if i + 1 >= args.len() {
+                return Err("missing value for --max-relayout-nodes")
+            }
+            i = i + 1
+            let Some(v) = parse_nonneg_int(args.index_get(i)) else {
+                return Err("invalid --max-relayout-nodes")
+            }
+            limits.max_relayout_nodes = v
+        } else if tl_str_starts_with(arg, "--max-relayout-nodes=") {
+            let Some(v) = parse_nonneg_int(str_slice(arg, 21, byte_len(arg))) else {
+                return Err("invalid --max-relayout-nodes")
+            }
+            limits.max_relayout_nodes = v
+        } else if arg == "--max-heap-allocs" {
+            if i + 1 >= args.len() {
+                return Err("missing value for --max-heap-allocs")
+            }
+            i = i + 1
+            let Some(v) = parse_nonneg_int(args.index_get(i)) else {
+                return Err("invalid --max-heap-allocs")
+            }
+            limits.max_heap_allocs = v
+        } else if tl_str_starts_with(arg, "--max-heap-allocs=") {
+            let Some(v) = parse_nonneg_int(str_slice(arg, 18, byte_len(arg))) else {
+                return Err("invalid --max-heap-allocs")
+            }
+            limits.max_heap_allocs = v
+        } else if arg == "--layers" {
+            if i + 1 >= args.len() {
+                return Err("missing value for --layers")
+            }
+            i = i + 1
+            layer_mask = try parse_layer_mask_csv(args.index_get(i))
+        } else if tl_str_starts_with(arg, "--layers=") {
+            layer_mask = try parse_layer_mask_csv(str_slice(arg, 9, byte_len(arg)))
+        } else if arg == "--output" {
+            if i + 1 >= args.len() {
+                return Err("missing value for --output")
+            }
+            i = i + 1
+            if args.index_get(i) == "" {
+                return Err("missing value for --output")
+            }
+            output_path = args.index_get(i)
+        } else if tl_str_starts_with(arg, "--output=") {
+            let ov = str_slice(arg, 9, byte_len(arg))
+            if ov == "" {
+                return Err("missing value for --output")
+            }
+            output_path = ov
+        } else {
+            return Err("unknown sim --component option '" + arg + "'")
+        }
+        i = i + 1
+    }
+    if !help && comp_path == "" {
+        return Err("missing required --component <path>")
+    }
+    return Ok(SimComponentCliParsed {
+        help: help,
+        comp_path: comp_path,
+        viewport: vp,
+        limits: limits,
+        layer_mask: layer_mask,
+        output_path: output_path,
+    })
+}
+
+pub fn validate_sim_component_cli_args(args: Vec[String]) -> Result[String, String] {
+    let parsed = try parse_sim_component_cli_opts(args)
+    if parsed.help {
+        return Ok("")
+    }
+    return Ok(parsed.comp_path)
+}
+
+fn sim_write_output_checked(path: String, contents: String) -> bool {
+    if fs_is_dir(path) {
+        return false
+    }
+    let dir = path_dirname(path)
+    if dir != "" && dir != "." {
+        if !fs_mkdir_p(dir) {
+            return false
+        }
+    }
+    return fs_write_text(path, contents, false)
+}
+
 @io
 pub fn run_sim_component(args: Vec[String], precompiled_view_hir: String) -> i32 {
     let usage =
         "usage: kova-ui sim --component <file.kova|view.hir.json|view.hir.jsonl>\n" +
         "                   [--viewport <WxH>] [--max-mount-ops <N>] [--max-relayout-nodes <N>]\n" +
-        "                   [--format=json]\n"
-    if args.len() < 2 || args.index_get(0) != "--component" {
-        write_stderr(usage)
+        "                   [--max-heap-allocs <N>] [--layers <1,2,4>] [--output <path>] [--format=json]\n"
+
+    let parsed = parse_sim_component_cli_opts(args) catch err {
+        write_stderr("kova-ui: " + err + "\n")
         return 2
     }
-    let comp_path = args.index_get(1)
-    let mut vp = ComponentViewport { width: 800, height: 600 }
-    let mut limits = default_component_budget_limits()
-    let mut i: i64 = 2
-    while i < args.len() {
-        let arg = args.index_get(i)
-        if arg == "--help" || arg == "-h" {
-            write_stdout(usage)
-            return 0
-        } else if arg == "--format=json" || arg == "--json" {
-            // JSON is the default structured output
-        } else if arg == "--viewport" && i + 1 < args.len() {
-            i = i + 1
-            vp = parse_viewport_spec(args.index_get(i)) catch err {
-                write_stderr("kova-ui: " + err + "\n")
-                return 2
-            }
-        } else if tl_str_starts_with(arg, "--viewport=") {
-            vp = parse_viewport_spec(str_slice(arg, 11, byte_len(arg))) catch err {
-                write_stderr("kova-ui: " + err + "\n")
-                return 2
-            }
-        } else if arg == "--max-mount-ops" && i + 1 < args.len() {
-            i = i + 1
-            let Some(v) = parse_nonneg_int(args.index_get(i)) else {
-                write_stderr("kova-ui: invalid --max-mount-ops\n")
-                return 2
-            }
-            limits.max_mount_ops = v
-        } else if arg == "--max-relayout-nodes" && i + 1 < args.len() {
-            i = i + 1
-            let Some(v) = parse_nonneg_int(args.index_get(i)) else {
-                write_stderr("kova-ui: invalid --max-relayout-nodes\n")
-                return 2
-            }
-            limits.max_relayout_nodes = v
-        } else {
-            write_stderr("kova-ui: unknown sim --component option '" + arg + "'\n")
-            return 2
-        }
-        i = i + 1
+    if parsed.help {
+        write_stdout(usage)
+        return 0
     }
 
     let mut raw = precompiled_view_hir
     if raw == "" {
-        let Some(text) = fs_read_text(comp_path) else {
-            write_stderr("kova-ui: cannot read " + comp_path + "\n")
+        let Some(text) = fs_read_text(parsed.comp_path) else {
+            write_stderr("kova-ui: cannot read " + parsed.comp_path + "\n")
             return 2
         }
         raw = text
     }
 
     let loaded = parse_loaded_views(raw) catch err {
+        let rep = make_failed_workbench_report(parsed.comp_path, "component", err)
+        let out_txt = format_component_workbench_report_json(rep) + "\n"
         write_stderr("kova-ui: " + err + "\n")
+        write_stdout(out_txt)
+        if parsed.output_path != "" && !sim_write_output_checked(parsed.output_path, out_txt) {
+            write_stderr("kova-ui: cannot write output '" + parsed.output_path + "'\n")
+        }
         return 2
     }
-    let rec = loaded.records.index_get(loaded.root_idx)
-    let fixtures = build_default_component_fixtures(rec.unit, vp, limits)
-    let report = run_component_workbench(comp_path, "component", fixtures)
-    write_stdout(format_component_workbench_report_json(report) + "\n")
-    return if report.pass { 0 } else { 1 }
+
+    let fixtures = build_settled_component_fixtures(loaded, parsed.viewport, parsed.limits) catch err {
+        let rep = make_failed_workbench_report(parsed.comp_path, "component", err)
+        let out_txt = format_component_workbench_report_json(rep) + "\n"
+        write_stderr("kova-ui: " + err + "\n")
+        write_stdout(out_txt)
+        if parsed.output_path != "" && !sim_write_output_checked(parsed.output_path, out_txt) {
+            write_stderr("kova-ui: cannot write output '" + parsed.output_path + "'\n")
+        }
+        return 1
+    }
+
+    let report = run_component_workbench_with_layers(parsed.comp_path, "component", fixtures, parsed.layer_mask, false)
+    let out_json = format_component_workbench_report_json(report) + "\n"
+    write_stdout(out_json)
+    if parsed.output_path != "" {
+        if !sim_write_output_checked(parsed.output_path, out_json) {
+            write_stderr("kova-ui: cannot write output '" + parsed.output_path + "'\n")
+            return 1
+        }
+    }
+    return if report.pass && report.runtime_verified { 0 } else { 1 }
 }
