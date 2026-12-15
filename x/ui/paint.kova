@@ -24,11 +24,12 @@ import x.infra.render.tape.{
     OP_DRAW_BITMAP, OP_DRAW_TEXT, OP_FILL, OP_FILL_COLOR, OP_LINEAR_GRADIENT, OP_LINE_TO,
     OP_MOVE_TO, OP_POP_MASK, OP_PUSH_LINEAR_MASK, OP_QUAD_TO, OP_RADIAL_GRADIENT, OP_RECT,
     OP_RESTORE, OP_ROUNDED_RECT, OP_SAVE, OP_SHADOW, OP_STROKE, OP_STROKE_COLOR,
-    OP_STROKE_WIDTH, OP_TRANSFORM, OP_TRANSLATE, TapeError, encode_literal_word,
-    encode_slot_word, parse_svg_path_to_tape, tape_emit_op, tape_emit_op_flags,
+    OP_STROKE_WIDTH, OP_TRANSFORM, OP_TRANSLATE, TAPE_FLAG_COLOR_TOKEN, TapeError,
+    encode_literal_word, encode_slot_word, parse_svg_path_to_tape, tape_emit_fill_color_slot,
+    tape_emit_op, tape_emit_op_flags, tape_emit_stroke_color_slot, tape_has_color_token_flag,
     tape_push_u32, tape_read_u32, tape_resolve_word,
 }
-import x.ui.{encode_scalar_utf8}
+import x.ui.{ColorToken, ThemePalette, encode_scalar_utf8, resolve_slot}
 import x.ui.effects.{io}
 import x.ui.surfaces.types.{SurfaceRect}
 import x.ui.text_shaper.{ShapedGlyphCluster, ShapedRun, TextDirection}
@@ -93,6 +94,49 @@ impl Paint {
         return Paint {
             brush: Brush.LinearGradient { x0: x0, y0: y0, x1: x1, y1: y1, stops: stops },
             style: PaintStyle.Fill,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn fill_token(token: ColorToken) -> Paint {
+        return Paint { brush: Brush.Token { token: token }, style: PaintStyle.Fill }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn stroke_inside_token(token: ColorToken, width: f32) -> Paint {
+        return Paint {
+            brush: Brush.Token { token: token },
+            style: PaintStyle.Stroke,
+            stroke_width: width,
+            stroke_align: StrokeAlign.Inside,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn stroke_center_token(token: ColorToken, width: f32) -> Paint {
+        return Paint {
+            brush: Brush.Token { token: token },
+            style: PaintStyle.Stroke,
+            stroke_width: width,
+            stroke_align: StrokeAlign.Center,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn stroke_outside_token(token: ColorToken, width: f32) -> Paint {
+        return Paint {
+            brush: Brush.Token { token: token },
+            style: PaintStyle.Stroke,
+            stroke_width: width,
+            stroke_align: StrokeAlign.Outside,
         }
     }
 
@@ -260,6 +304,13 @@ fn emit_brush_to_tape(tape: Bytes, brush: Brush, is_stroke: bool) -> Result[void
             let c4: [4]u64 = [encode_literal_word(r), encode_literal_word(g), encode_literal_word(b), encode_literal_word(a)]
             let op = if is_stroke { OP_STROKE_COLOR } else { OP_FILL_COLOR }
             return tape_emit_op(tape, op, c4[0..4])
+        },
+        Brush.Token(token) => {
+            return if is_stroke {
+                tape_emit_stroke_color_slot(tape, token.slot())
+            } else {
+                tape_emit_fill_color_slot(tape, token.slot())
+            }
         },
         Brush.LinearGradient(x0, y0, x1, y1, stops) => {
             let g5: [5]u64 = [
@@ -893,6 +944,18 @@ impl PaintRecording {
         offset_y: f32,
         clip_rect: Option[SurfaceRect],
     ) -> Result[void, TapeError] {
+        return self.bake_resolved_tape_for_theme_into(dst, offset_x, offset_y, clip_rect, ThemePalette.Light)
+    }
+
+    @io
+    pub fn bake_resolved_tape_for_theme_into(
+        self,
+        dst: Bytes,
+        offset_x: f32,
+        offset_y: f32,
+        clip_rect: Option[SurfaceRect],
+        palette: ThemePalette,
+    ) -> Result[void, TapeError] {
         if self.um.index_get(4) != 0 { return Err(TapeError.InvalidTape) }
         let empty: [0]u64 = []
         tape_emit_op(dst, OP_SAVE, empty[0..0])?
@@ -920,24 +983,86 @@ impl PaintRecording {
             let anim_mask = (hdr >> 16) & 255
             let flags = (hdr >> 24) & 255
             pos = pos + 4
-            let mut resolved_args: [7]u64 = [0, 0, 0, 0, 0, 0, 0]
+            let mut raw_words: [7]u32 = [0, 0, 0, 0, 0, 0, 0]
             let mut ai: u32 = 0
             let one_u32: u32 = 1
             while ai < argc && ai < 7 {
-                let raw_w = tape_read_u32(self.tape, pos)?
+                raw_words[builtin.to[i64](ai)] = tape_read_u32(self.tape, pos)?
                 pos = pos + 4
-                let is_anim = (anim_mask & (one_u32 << ai)) != 0
-                let fval = if is_anim {
-                    let sidx = builtin.to[i64](raw_w) - 1
+                ai = ai + 1
+            }
+            if tape_has_color_token_flag(flags) && (opcode == OP_FILL_COLOR || opcode == OP_STROKE_COLOR) {
+                if argc != 1 { return Err(TapeError.InvalidTape) }
+                let Some(rgba8) = resolve_slot(raw_words[0], palette) else { return Err(TapeError.InvalidSlot) }
+                let (r, g, b, a) = rgba8_to_channels(rgba8)
+                let c4: [4]u64 = [
+                    encode_literal_word(r), encode_literal_word(g),
+                    encode_literal_word(b), encode_literal_word(a),
+                ]
+                let cleared_flags = flags & (255 ^ TAPE_FLAG_COLOR_TOKEN)
+                tape_emit_op_flags(dst, opcode, cleared_flags, c4[0..4])?
+            } else if tape_has_color_token_flag(flags) && opcode == OP_COLOR_STOP {
+                if argc != 2 { return Err(TapeError.InvalidTape) }
+                let off_is_anim = (anim_mask & one_u32) != 0
+                let off_val = if off_is_anim {
+                    let sidx = builtin.to[i64](raw_words[0]) - 1
                     if sidx < 0 || sidx >= self.slots.len() { return Err(TapeError.InvalidSlot) }
                     self.slots.index_get(sidx)
                 } else {
-                    builtin.bitcast[f32](raw_w)
+                    builtin.bitcast[f32](raw_words[0])
                 }
-                resolved_args[builtin.to[i64](ai)] = encode_literal_word(fval)
-                ai = ai + 1
+                let Some(rgba8) = resolve_slot(raw_words[1], palette) else { return Err(TapeError.InvalidSlot) }
+                let (r, g, b, a) = rgba8_to_channels(rgba8)
+                let s5: [5]u64 = [
+                    encode_literal_word(off_val),
+                    encode_literal_word(r), encode_literal_word(g),
+                    encode_literal_word(b), encode_literal_word(a),
+                ]
+                let cleared_flags = flags & (255 ^ TAPE_FLAG_COLOR_TOKEN)
+                tape_emit_op_flags(dst, opcode, cleared_flags, s5[0..5])?
+            } else if tape_has_color_token_flag(flags) && opcode == OP_SHADOW {
+                if argc != 4 { return Err(TapeError.InvalidTape) }
+                let Some(rgba8) = resolve_slot(raw_words[0], palette) else { return Err(TapeError.InvalidSlot) }
+                let (r, g, b, a) = rgba8_to_channels(rgba8)
+                let mut svals: [3]f32 = [0.0, 0.0, 0.0]
+                let mut si: u32 = 1
+                while si < 4 {
+                    let is_anim = (anim_mask & (one_u32 << si)) != 0
+                    let fval = if is_anim {
+                        let sidx = builtin.to[i64](raw_words[builtin.to[i64](si)]) - 1
+                        if sidx < 0 || sidx >= self.slots.len() { return Err(TapeError.InvalidSlot) }
+                        self.slots.index_get(sidx)
+                    } else {
+                        builtin.bitcast[f32](raw_words[builtin.to[i64](si)])
+                    }
+                    svals[builtin.to[i64](si - 1)] = fval
+                    si = si + 1
+                }
+                let sh7: [7]u64 = [
+                    encode_literal_word(r), encode_literal_word(g),
+                    encode_literal_word(b), encode_literal_word(a),
+                    encode_literal_word(svals[0]), encode_literal_word(svals[1]), encode_literal_word(svals[2]),
+                ]
+                let cleared_flags = flags & (255 ^ TAPE_FLAG_COLOR_TOKEN)
+                tape_emit_op_flags(dst, opcode, cleared_flags, sh7[0..7])?
+            } else {
+                let mut resolved_args: [7]u64 = [0, 0, 0, 0, 0, 0, 0]
+                ai = 0
+                while ai < argc && ai < 7 {
+                    let raw_w = raw_words[builtin.to[i64](ai)]
+                    let is_anim = (anim_mask & (one_u32 << ai)) != 0
+                    let fval = if is_anim {
+                        let sidx = builtin.to[i64](raw_w) - 1
+                        if sidx < 0 || sidx >= self.slots.len() { return Err(TapeError.InvalidSlot) }
+                        self.slots.index_get(sidx)
+                    } else {
+                        builtin.bitcast[f32](raw_w)
+                    }
+                    resolved_args[builtin.to[i64](ai)] = encode_literal_word(fval)
+                    ai = ai + 1
+                }
+                tape_emit_op_flags(dst, opcode, flags, resolved_args[0..builtin.to[i64](argc)])?
             }
-            tape_emit_op_flags(dst, opcode, flags, resolved_args[0..builtin.to[i64](argc)])?
             if opcode == OP_DRAW_TEXT {
                 let tlen = tape_read_u32(self.tape, pos)?
                 let flen = tape_read_u32(self.tape, pos + 4)?
