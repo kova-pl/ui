@@ -88,6 +88,7 @@ class UiEditBatchBuildAdapter:
         self.compiler_fn = compiler_fn
         self.target_triple = target_triple
         self.abi_tag = abi_tag
+        self._last_edit_us: dict[int, int] = {}
 
     @property
     def writable_artifacts_dir(self) -> pathlib.Path:
@@ -207,9 +208,11 @@ class UiEditBatchBuildAdapter:
         if submitted.get("stage") != "submitted":
             return (submitted, None)
 
+        t_edit0 = time.perf_counter_ns()
         snap_dir = self._stage_frozen_snapshot(
             int(submitted["batchSeq"]), declared_files, captured_inline
         )
+        self._last_edit_us[int(submitted["batchSeq"])] = max(1, (time.perf_counter_ns() - t_edit0) // 1000)
         return (submitted, snap_dir)
 
     def _lower_snapshot(self, snap_dir: pathlib.Path, build_id: str) -> pathlib.Path:
@@ -288,6 +291,8 @@ class UiEditBatchBuildAdapter:
                 "foreignWritableRoot": str(foreign_writable_root) if foreign_writable_root else "",
                 "compileOk": comp.ok,
                 "compileMs": comp.compile_ms,
+                "editUs": self._last_edit_us.get(batch_seq, 0),
+                "compileUs": max(1, int(round(comp.compile_ms * 1000.0))) if comp.compile_ms > 0 else 0,
                 "diagnostics": comp.diagnostics,
             },
         )
