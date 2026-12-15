@@ -1,0 +1,195 @@
+//! Line-delimited JSON-RPC stdio transport for Application MCP Host.
+//!
+//! - stdout emits ONLY JSON-RPC protocol messages (one JSON object per line)
+//! - diagnostics and logs go strictly to stderr (`std.io.eprintln`)
+//! - trusted `Principal` is established from startup bootstrap credentials
+//! - handles `notifications/cancelled` by propagating cancellation to request ownership
+//!   without inferring business rollback.
+package x.app.mcp.stdio
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.io.{eprintln}
+import std.text.{byte_len, byte_slice, trim_ascii}
+import x.app.mcp.legacy.{LegacyMcpAdapter}
+import x.app.mcp.protocol.{ProtocolReply, handle_modern_request, json_field_raw, json_field_string, parse_rpc_request}
+import x.app.mcp.registry.{AppMcpHost}
+import x.app.mcp.types.{CancelFlag, Principal}
+
+extern "C" fn getchar() -> i32
+extern "C" fn keel_rt_host_write(fd: i32, text: String, count: i64) -> i64
+
+const MAX_STDIO_LINE_BYTES: i64 = 4194304
+
+@io
+pub fn write_protocol_line(json_line: String) -> void {
+    let payload = json_line + "\n"
+    let n = byte_len(payload)
+    let mut off: i64 = 0
+    while off < n {
+        let chunk = if off == 0 { payload } else { byte_slice(payload, off, n) }
+        let wrote = unsafe { keel_rt_host_write(1, chunk, n - off) }
+        if wrote <= 0 { return }
+        off += wrote
+    }
+}
+
+@io
+fn read_stdin_line() -> Option[String] {
+    let buf = Bytes.with_capacity(256) catch { return None }
+    defer buf.destroy()
+    let mut count: i64 = 0
+    while true {
+        let c = unsafe { getchar() }
+        if c < 0 {
+            if count == 0 { return None }
+            break
+        }
+        if c == 10 { break }
+        if c == 13 { continue }
+        count += 1
+        if count > MAX_STDIO_LINE_BYTES {
+            eprintln("[app-mcp-stdio] line exceeds maximum length")
+            return None
+        }
+        buf.push_byte(builtin.lossy_to[u8](c)) catch { return None }
+    }
+    let text = buf.to_str() catch { return Some("") }
+    return Some(text)
+}
+
+struct CancelledEntry {
+    request_id: String,
+    reason: String,
+}
+
+/// Tracks `notifications/cancelled` by requestId for stdio transport.
+pub struct StdioCancelTracker {
+    entries: Vec[CancelledEntry],
+}
+
+impl StdioCancelTracker {
+    pub fn create() -> StdioCancelTracker {
+        return StdioCancelTracker { entries: Vec[CancelledEntry].new() }
+    }
+
+    pub fn record_cancel(self, request_id: String, reason: String) -> void {
+        if request_id == "" { return }
+        self.entries.push(CancelledEntry { request_id: request_id, reason: reason })
+    }
+
+    /// Returns Some(reason) if request_id was cancelled via `notifications/cancelled`.
+    pub fn consume_cancel(self, request_id: String) -> Option[String] {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let e = self.entries.index_get(i)
+            if e.request_id == request_id {
+                let _ = self.entries.remove(i)
+                return Some(e.reason)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn destroy(self) -> void {
+        self.entries.destroy()
+    }
+}
+
+/// Process a single line of stdio input in modern `2026-07-28` mode.
+/// Exported for deterministic unit testing as well as live `serve_stdio_modern`.
+@io
+pub fn process_stdio_line_modern[S](host: AppMcpHost[S], principal: Principal,
+                                    tracker: StdioCancelTracker, raw_line: String) -> Option[ProtocolReply] {
+    let line = trim_ascii(raw_line)
+    if line == "" { return None }
+
+    // Intercept `notifications/cancelled` per MCP cancellation spec.
+    if let Ok(req) = parse_rpc_request(line) {
+        if req.method == "notifications/cancelled" {
+            let target_id = json_field_raw(req.params_raw, "requestId") ?? ""
+            let reason = json_field_string(req.params_raw, "reason") ?? "stdio_notification_cancelled"
+            if target_id != "" {
+                tracker.record_cancel(target_id, reason)
+                eprintln("[app-mcp-stdio] cancelled requestId=" + target_id + " reason=" + reason)
+            }
+            return None
+        }
+        let cancel = CancelFlag.create()
+        defer cancel.destroy()
+        if req.has_id {
+            if let Some(reason) = tracker.consume_cancel(req.id_raw) {
+                cancel.cancel(reason)
+            }
+        }
+        let reply = handle_modern_request[S](host, principal, line, cancel, None)
+        if !reply.has_response { return None }
+        return Some(reply)
+    }
+
+    let cancel = CancelFlag.create()
+    defer cancel.destroy()
+    let reply = handle_modern_request[S](host, principal, line, cancel, None)
+    if !reply.has_response { return None }
+    return Some(reply)
+}
+
+/// Run the live stdio server loop for MCP `2026-07-28`.
+/// stdout is reserved strictly for JSON-RPC protocol lines; logs go to stderr.
+@io
+pub fn serve_stdio_modern[S](host: AppMcpHost[S], principal: Principal) -> i32 {
+    eprintln("[app-mcp-stdio] serving modern 2026-07-28 host=" + host.server_name + " subject=" + principal.subject)
+    let tracker = StdioCancelTracker.create()
+    defer tracker.destroy()
+    while true {
+        let Some(line) = read_stdin_line() else { break }
+        if let Some(reply) = process_stdio_line_modern[S](host, principal, tracker, line) {
+            write_protocol_line(reply.json_body)
+        }
+    }
+    return 0
+}
+
+/// Run the live stdio server loop for the isolated legacy `2025-06-18` adapter.
+@io
+pub fn serve_stdio_legacy[S](adapter: LegacyMcpAdapter[S], principal: Principal) -> i32 {
+    eprintln("[app-mcp-stdio] serving legacy 2025-06-18 adapter=" + adapter.host.server_name + " subject=" + principal.subject)
+    let tracker = StdioCancelTracker.create()
+    defer tracker.destroy()
+    while true {
+        let Some(line) = read_stdin_line() else { break }
+        let trimmed = trim_ascii(line)
+        if trimmed == "" { continue }
+        if let Ok(req) = parse_rpc_request(trimmed) {
+            if req.method == "notifications/cancelled" {
+                let target_id = json_field_raw(req.params_raw, "requestId") ?? ""
+                let reason = json_field_string(req.params_raw, "reason") ?? "stdio_notification_cancelled"
+                if target_id != "" {
+                    tracker.record_cancel(target_id, reason)
+                    eprintln("[app-mcp-stdio] legacy cancelled requestId=" + target_id)
+                }
+                continue
+            }
+            let cancel = CancelFlag.create()
+            defer cancel.destroy()
+            if req.has_id {
+                if let Some(reason) = tracker.consume_cancel(req.id_raw) {
+                    cancel.cancel(reason)
+                }
+            }
+            let reply = adapter.handle_request(principal, trimmed, cancel)
+            if reply.has_response {
+                write_protocol_line(reply.json_body)
+            }
+            continue
+        }
+        let cancel = CancelFlag.create()
+        defer cancel.destroy()
+        let reply = adapter.handle_request(principal, trimmed, cancel)
+        if reply.has_response {
+            write_protocol_line(reply.json_body)
+        }
+    }
+    return 0
+}
