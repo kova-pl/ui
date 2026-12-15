@@ -21,7 +21,11 @@ COMMENT_OR_LITERAL = re.compile(
 BLOCK_DELIMITER = re.compile(r"/\*|\*/")
 TEMPLATE_TEXT = re.compile(r'\\[^\n]|\{\{|\}\}|["{\n]')
 INTERPOLATION_TOKEN = re.compile(COMMENT_OR_LITERAL.pattern + r" | [{}\n]", re.VERBOSE)
-IMPORT_PATH = re.compile(r"\bimport\s+(x(?:\s*\.\s*[A-Za-z_][A-Za-z_0-9]*)+)")
+IMPORT_PATH = re.compile(
+    r"(?<![\w.])import\s+(x\b(?:\s*\.\s*[A-Za-z_][A-Za-z_0-9]*)*)"
+    r"(?:\s*\.\s*\{([^}]*)\})?"
+)
+GROUP_MEMBER = re.compile(r"(?:^|,)\s*([A-Za-z_][A-Za-z_0-9]*)")
 
 
 def block_comment_end(source: str, start: int) -> int:
@@ -81,20 +85,31 @@ def mask_comments_and_literals(source: str) -> str:
     return "".join(parts)
 
 
-def main() -> int:
-    repo = Path(__file__).resolve().parents[1]
+def audit(repo: Path) -> int:
     violations = 0
     for layer, forbidden in FORBIDDEN_IMPORTS.items():
         for path in sorted((repo / "x" / layer).rglob("*.kova")):
             source = path.read_text(encoding="utf-8")
             for match in IMPORT_PATH.finditer(mask_comments_and_literals(source)):
                 target = re.sub(r"\s+", "", match[1])
-                if target.split(".")[1] in forbidden:
+                components = target.split(".")
+                # `import x.{ui, pal}` names layers in the member list;
+                # for deeper imports the first path component determines it.
+                targets = ([components[1]] if len(components) > 1 else
+                           GROUP_MEMBER.findall(match[2] or ""))
+                for layer_name in targets:
+                    if layer_name not in forbidden:
+                        continue
                     line = source.count("\n", 0, match.start()) + 1
-                    print(f"{path.relative_to(repo)}:{line}: x/{layer} cannot import {target}", file=sys.stderr)
+                    dependency = target if len(components) > 1 else f"x.{layer_name}"
+                    print(f"{path.relative_to(repo)}:{line}: x/{layer} cannot import {dependency}", file=sys.stderr)
                     violations += 1
     print(f"UI boundary audit: {violations} violation(s)")
     return 1 if violations else 0
+
+
+def main() -> int:
+    return audit(Path(__file__).resolve().parents[1])
 
 
 if __name__ == "__main__":
