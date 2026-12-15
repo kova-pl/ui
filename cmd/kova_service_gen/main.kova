@@ -1,0 +1,238 @@
+//! Host-target CLI code generator for `kova.service.v1` Service IR.
+//! Intended to be built for the host target (non-wasm) and invoked from `mod.kova`
+//! build graphs (`add_run_artifact` / `add_output_file` / `add_generated_module`) or CLI.
+//! Guarantees failure-safe atomic output writes: if parsing, validation, compatibility
+//! checking, or MCP allowlist checks fail, existing output files are never overwritten.
+package cmd.kova_service_gen
+
+import std.collections.{Vec}
+import std.fs.{OsFs, path_dirname, path_join}
+import std.os.{args, cwd, exit}
+import std.text.{byte_len, byte_slice, split_vec, starts_with, trim}
+import x.app.service.codegen.{generate_service_bundle}
+import x.app.service.compat.{check_compatibility}
+import x.app.service.ir.{parse_service_ir, validate_service_ir}
+
+fn resolve_abs(base_cwd: String, p: String) -> String {
+    if starts_with(p, "/") {
+        return p
+    }
+    return path_join(base_cwd, p)
+}
+
+fn strip_leading_slash(p: String) -> String {
+    let n = byte_len(p)
+    if n > 0 && starts_with(p, "/") {
+        // OsFs.open("/") expects relative paths without leading '/' or handles them cleanly.
+        // We open the parent directory directly for each file to be 100% portable.
+        return p
+    }
+    return p
+}
+
+fn read_text_file(abs_path: String) -> Result[String, String] {
+    let dir = path_dirname(abs_path)
+    let base_start = byte_len(dir)
+    let total = byte_len(abs_path)
+    let fs = OsFs.open(dir) catch {
+        return Err("failed to open directory: " + dir)
+    }
+    defer fs.destroy()
+    // Extract basename relative to dir
+    let rel = if dir == "/" {
+        byte_slice(abs_path, 1, total)
+    } else if base_start + 1 < total {
+        byte_slice(abs_path, base_start + 1, total)
+    } else {
+        abs_path
+    }
+    let content = fs.read_to_string(rel, 16777216) catch {
+        return Err("failed to read file: " + abs_path)
+    }
+    return Ok(content)
+}
+
+fn write_text_file_atomic(abs_path: String, content: String) -> Result[bool, String] {
+    let dir = path_dirname(abs_path)
+    let total = byte_len(abs_path)
+    let base_start = byte_len(dir)
+    // Ensure parent directory exists via root OsFs
+    let root_fs = OsFs.open("/") catch {
+        return Err("failed to open root fs")
+    }
+    defer root_fs.destroy()
+    if byte_len(dir) > 1 && starts_with(dir, "/") {
+        let rel_dir = byte_slice(dir, 1, byte_len(dir))
+        root_fs.mkdir_all(rel_dir) catch {
+            return Err("failed to create output directory: " + dir)
+        }
+    }
+    let fs = OsFs.open(dir) catch {
+        return Err("failed to open output directory: " + dir)
+    }
+    defer fs.destroy()
+    let rel = if dir == "/" {
+        byte_slice(abs_path, 1, total)
+    } else if base_start + 1 < total {
+        byte_slice(abs_path, base_start + 1, total)
+    } else {
+        abs_path
+    }
+    fs.write_atomic(rel, content) catch {
+        return Err("failed to atomically write file: " + abs_path)
+    }
+    return Ok(true)
+}
+
+fn main() -> void {
+    let argv = args()
+    let mut ir_path = ""
+    let mut out_kova = ""
+    let mut out_schema = ""
+    let mut out_mcp = ""
+    let mut pkg_name = "generated.service"
+    let mut mcp_allow_csv = ""
+    let mut compat_base_path = ""
+
+    let mut i: i64 = 1
+    while i < argv.len() {
+        let flag = argv[i]
+        if flag == "--ir" && i + 1 < argv.len() {
+            ir_path = argv[i + 1]
+            i = i + 2
+        } else if flag == "--out-kova" && i + 1 < argv.len() {
+            out_kova = argv[i + 1]
+            i = i + 2
+        } else if flag == "--out-schema" && i + 1 < argv.len() {
+            out_schema = argv[i + 1]
+            i = i + 2
+        } else if flag == "--out-mcp" && i + 1 < argv.len() {
+            out_mcp = argv[i + 1]
+            i = i + 2
+        } else if flag == "--package" && i + 1 < argv.len() {
+            pkg_name = argv[i + 1]
+            i = i + 2
+        } else if flag == "--mcp-allow" && i + 1 < argv.len() {
+            mcp_allow_csv = argv[i + 1]
+            i = i + 2
+        } else if flag == "--compat-base" && i + 1 < argv.len() {
+            compat_base_path = argv[i + 1]
+            i = i + 2
+        } else {
+            println("kova_service_gen error: unknown or incomplete flag: " + flag)
+            exit(2)
+            return
+        }
+    }
+
+    if byte_len(ir_path) == 0 || byte_len(out_kova) == 0 {
+        println("Usage: kova_service_gen --ir <ir.json> --out-kova <out.kova> [--out-schema <schema.json>] [--out-mcp <mcp.json>] [--package <pkg>] [--mcp-allow <id1,id2>] [--compat-base <base_ir.json>]")
+        exit(2)
+        return
+    }
+
+    let cur_dir = cwd() catch {
+        println("kova_service_gen error: failed to determine cwd")
+        exit(1)
+        return
+    }
+
+    let abs_ir = resolve_abs(cur_dir, ir_path)
+    let ir_json = read_text_file(abs_ir) catch err {
+        println("kova_service_gen error: " + err)
+        exit(1)
+        return
+    }
+
+    // Parse and validate candidate IR before touching any output file
+    let cand_ir = parse_service_ir(ir_json) catch err {
+        println("kova_service_gen error [" + err.code + "] at " + err.path + ": " + err.message)
+        exit(1)
+        return
+    }
+    let val_errs = validate_service_ir(cand_ir)
+    if val_errs.len() > 0 {
+        let mut ei: i64 = 0
+        while ei < val_errs.len() {
+            let e = val_errs[ei]
+            println("kova_service_gen validation error [" + e.code + "] at " + e.path + ": " + e.message)
+            ei = ei + 1
+        }
+        exit(1)
+        return
+    }
+
+    // Optional compatibility check against baseline IR
+    if byte_len(compat_base_path) > 0 {
+        let abs_base = resolve_abs(cur_dir, compat_base_path)
+        let base_json = read_text_file(abs_base) catch err {
+            println("kova_service_gen error: " + err)
+            exit(1)
+            return
+        }
+        let base_ir = parse_service_ir(base_json) catch err {
+            println("kova_service_gen baseline parse error [" + err.code + "]: " + err.message)
+            exit(1)
+            return
+        }
+        let report = check_compatibility(base_ir, cand_ir)
+        if !report.compatible {
+            let mut ci: i64 = 0
+            while ci < report.issues.len() {
+                let iss = report.issues[ci]
+                println("kova_service_gen compat error [" + iss.code + "] at " + iss.path + ": " + iss.message)
+                ci = ci + 1
+            }
+            exit(1)
+            return
+        }
+    }
+
+    // Parse explicit MCP allowlist
+    let allowlist = Vec[String].new()
+    if byte_len(trim(mcp_allow_csv)) > 0 {
+        let parts = split_vec(mcp_allow_csv, ",")
+        let mut pi: i64 = 0
+        while pi < parts.len() {
+            let item = trim(parts[pi])
+            if byte_len(item) > 0 {
+                allowlist.push(item)
+            }
+            pi = pi + 1
+        }
+    }
+
+    // Generate all outputs in memory first; only write atomically if everything succeeded
+    let bundle = generate_service_bundle(ir_json, pkg_name, allowlist) catch err {
+        println("kova_service_gen codegen error [" + err.code + "] at " + err.path + ": " + err.message)
+        exit(1)
+        return
+    }
+
+    let abs_kova = resolve_abs(cur_dir, out_kova)
+    let _ = write_text_file_atomic(abs_kova, bundle.kova_source) catch err {
+        println("kova_service_gen write error: " + err)
+        exit(1)
+        return
+    }
+
+    if byte_len(out_schema) > 0 {
+        let abs_schema = resolve_abs(cur_dir, out_schema)
+        let _ = write_text_file_atomic(abs_schema, bundle.schema_json) catch err {
+            println("kova_service_gen write error: " + err)
+            exit(1)
+            return
+        }
+    }
+
+    if byte_len(out_mcp) > 0 {
+        let abs_mcp = resolve_abs(cur_dir, out_mcp)
+        let _ = write_text_file_atomic(abs_mcp, bundle.mcp_json) catch err {
+            println("kova_service_gen write error: " + err)
+            exit(1)
+            return
+        }
+    }
+
+    println("kova_service_gen OK: fingerprint=" + bundle.ir_fingerprint + " generator=" + bundle.generator_version)
+}

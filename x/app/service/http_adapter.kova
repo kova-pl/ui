@@ -1,0 +1,359 @@
+//! HTTP adapter utilities for Kova Service IR HTTP binding.
+//! Handles protocol major negotiation, auth/CallContext extraction, payload size bounds,
+//! structured business vs delivery error envelopes, and real loopback HTTP client transport.
+package x.app.service.http_adapter
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.http.{HttpClientConn, HttpRequest, HttpResponse, header_value}
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.{byte_len, parse_i64, strip_prefix}
+import x.app.service.runtime.{
+    CallContext, DeliveryError, InvocationTrace, ServiceError,
+}
+
+pub const HEADER_PROTOCOL_MAJOR: String = "X-Kova-Service-Major"
+pub const HEADER_PRINCIPAL: String = "X-Kova-Principal"
+pub const HEADER_POLICY_REV: String = "X-Kova-Policy-Revision"
+pub const HEADER_TRACE_ID: String = "X-Kova-Trace-Id"
+pub const HEADER_REQUEST_ID: String = "X-Kova-Request-Id"
+pub const HEADER_IDEMPOTENCY_KEY: String = "X-Kova-Idempotency-Key"
+pub const HEADER_DEADLINE_MS: String = "X-Kova-Deadline-Ms"
+pub const HEADER_BUDGET_UNITS: String = "X-Kova-Budget-Units"
+pub const HEADER_CANCELLED: String = "X-Kova-Cancelled"
+pub const HEADER_AUTHORIZATION: String = "Authorization"
+
+pub struct HttpAuthPolicy {
+    pub require_bearer: bool,
+    pub expected_token: String,
+    pub allowed_principals: Vec[String],
+}
+
+impl HttpAuthPolicy {
+    pub fn bearer_with_principals(token: String, principals: Vec[String]) -> HttpAuthPolicy {
+        return HttpAuthPolicy {
+            require_bearer: true,
+            expected_token: token,
+            allowed_principals: principals,
+        }
+    }
+
+    pub fn open() -> HttpAuthPolicy {
+        return HttpAuthPolicy {
+            require_bearer: false,
+            expected_token: "",
+            allowed_principals: Vec[String].new(),
+        }
+    }
+}
+
+pub enum HttpEnvelopeErr {
+    Biz(ServiceError),
+    Delivery(DeliveryError),
+}
+
+fn principal_allowed(allowed: Vec[String], principal: String) -> bool {
+    if allowed.len() == 0 {
+        return true
+    }
+    let mut i: i64 = 0
+    while i < allowed.len() {
+        if allowed[i] == principal {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+pub fn encode_ok_envelope(payload_json: String, protocol_major: i64) -> HttpResponse {
+    let mut b = JsonBuilder.create()
+    b.begin_object()
+    b.field_bool("ok", true)
+    b.field_i64("protocol_major", protocol_major)
+    b.field_raw("data", payload_json)
+    b.end_object()
+    return HttpResponse.json_with_status(200, b.finish())
+}
+
+pub fn encode_business_error_envelope(err: ServiceError, protocol_major: i64) -> HttpResponse {
+    let mut b = JsonBuilder.create()
+    b.begin_object()
+    b.field_bool("ok", false)
+    b.field_str("kind", "business")
+    b.field_i64("protocol_major", protocol_major)
+    b.field_str("code", err.code)
+    b.field_str("message", err.message)
+    b.field_bool("retryable", err.retryable)
+    b.end_object()
+    return HttpResponse.json_with_status(err.http_status(), b.finish())
+}
+
+pub fn encode_protocol_error_response(status: i64, code: String, message: String, protocol_major: i64) -> HttpResponse {
+    let mut b = JsonBuilder.create()
+    b.begin_object()
+    b.field_bool("ok", false)
+    b.field_str("kind", "protocol")
+    b.field_i64("protocol_major", protocol_major)
+    b.field_str("code", code)
+    b.field_str("message", message)
+    b.end_object()
+    return HttpResponse.json_with_status(status, b.finish())
+}
+
+pub fn extract_call_context(
+    req: HttpRequest,
+    expected_major: i64,
+    auth: HttpAuthPolicy,
+    max_body_bytes: i64,
+) -> Result[CallContext, HttpResponse] {
+    if max_body_bytes > 0 && byte_len(req.body) > max_body_bytes {
+        return Err(encode_business_error_envelope(
+            ServiceError.invalid_argument("request payload exceeds max_request_bytes"),
+            expected_major,
+        ))
+    }
+
+    // Protocol major version check
+    let major_hdr = header_value(req.headers, HEADER_PROTOCOL_MAJOR)
+    let mut major_val: i64 = expected_major
+    match major_hdr {
+        .Some(raw) => {
+            let parsed = parse_i64(raw)
+            match parsed {
+                .Some(v) => { major_val = v },
+                .None => {
+                    return Err(encode_protocol_error_response(
+                        426, "ProtocolMismatch", "invalid X-Kova-Service-Major header", expected_major
+                    ))
+                },
+            }
+        },
+        .None => {
+            return Err(encode_protocol_error_response(
+                426, "ProtocolMismatch", "missing X-Kova-Service-Major header", expected_major
+            ))
+        },
+    }
+    if major_val != expected_major {
+        return Err(encode_protocol_error_response(
+            426, "ProtocolMismatch",
+            "incompatible service major version: got " + fmt_i64(major_val) + ", expected " + fmt_i64(expected_major),
+            expected_major,
+        ))
+    }
+
+    // Authentication check (401 Unauthorized)
+    if auth.require_bearer {
+        let auth_hdr = header_value(req.headers, HEADER_AUTHORIZATION)
+        let Some(raw_auth) = auth_hdr else {
+            return Err(encode_protocol_error_response(401, "Unauthorized", "missing Authorization header", expected_major))
+        }
+        let tok_opt = strip_prefix(raw_auth, "Bearer ")
+        let Some(tok) = tok_opt else {
+            return Err(encode_protocol_error_response(401, "Unauthorized", "expected Bearer token", expected_major))
+        }
+        if tok != auth.expected_token {
+            return Err(encode_protocol_error_response(401, "Unauthorized", "invalid Bearer token", expected_major))
+        }
+    }
+
+    let principal = header_value(req.headers, HEADER_PRINCIPAL) ?? "anonymous"
+    if !principal_allowed(auth.allowed_principals, principal) {
+        return Err(encode_business_error_envelope(
+            ServiceError.permission_denied("principal not authorized: " + principal),
+            expected_major,
+        ))
+    }
+
+    let policy_rev = header_value(req.headers, HEADER_POLICY_REV) ?? "v1"
+    let trace_id = header_value(req.headers, HEADER_TRACE_ID) ?? ""
+    let request_id = header_value(req.headers, HEADER_REQUEST_ID) ?? ""
+    let idempotency_key = header_value(req.headers, HEADER_IDEMPOTENCY_KEY) ?? ""
+    let deadline_raw = header_value(req.headers, HEADER_DEADLINE_MS) ?? "0"
+    let deadline_ms = parse_i64(deadline_raw) ?? 0
+    let budget_raw = header_value(req.headers, HEADER_BUDGET_UNITS) ?? "0"
+    let budget_units = parse_i64(budget_raw) ?? 0
+    let cancel_raw = header_value(req.headers, HEADER_CANCELLED) ?? "false"
+    let cancelled = cancel_raw == "true" || cancel_raw == "1"
+
+    return Ok(CallContext {
+        principal: principal,
+        policy_revision: policy_rev,
+        trace_id: trace_id,
+        request_id: request_id,
+        idempotency_key: idempotency_key,
+        deadline_ms: deadline_ms,
+        budget_units: budget_units,
+        cancelled: cancelled,
+        protocol_major: major_val,
+    })
+}
+
+pub fn check_payload_size_413(req: HttpRequest, max_body_bytes: i64, expected_major: i64) -> Option[HttpResponse] {
+    if max_body_bytes > 0 && byte_len(req.body) > max_body_bytes {
+        return Some(encode_protocol_error_response(
+            413, "PayloadTooLarge",
+            "request body exceeds limit of " + fmt_i64(max_body_bytes) + " bytes",
+            expected_major,
+        ))
+    }
+    return None
+}
+
+pub fn build_http_request_headers(ctx: CallContext, bearer_token: String) -> String {
+    let mut h = HEADER_PROTOCOL_MAJOR + ": " + fmt_i64(ctx.protocol_major) + "\r\n"
+    if byte_len(bearer_token) > 0 {
+        h = h + HEADER_AUTHORIZATION + ": Bearer " + bearer_token + "\r\n"
+    }
+    h = h + HEADER_PRINCIPAL + ": " + ctx.principal + "\r\n"
+    h = h + HEADER_POLICY_REV + ": " + ctx.policy_revision + "\r\n"
+    h = h + HEADER_TRACE_ID + ": " + ctx.trace_id + "\r\n"
+    h = h + HEADER_REQUEST_ID + ": " + ctx.request_id + "\r\n"
+    if byte_len(ctx.idempotency_key) > 0 {
+        h = h + HEADER_IDEMPOTENCY_KEY + ": " + ctx.idempotency_key + "\r\n"
+    }
+    h = h + HEADER_DEADLINE_MS + ": " + fmt_i64(ctx.deadline_ms) + "\r\n"
+    h = h + HEADER_BUDGET_UNITS + ": " + fmt_i64(ctx.budget_units) + "\r\n"
+    let cancel_str = if ctx.cancelled { "true" } else { "false" }
+    h = h + HEADER_CANCELLED + ": " + cancel_str + "\r\n"
+    return h
+}
+
+pub fn decode_http_response_envelope(resp: HttpResponse, expected_major: i64) -> Result[String, HttpEnvelopeErr] {
+    if byte_len(resp.body) == 0 {
+        return Err(HttpEnvelopeErr.Delivery(
+            DeliveryError.response_lost(resp.status, "empty HTTP response body")
+        ))
+    }
+    let cursor = JsonCursor.create(resp.body)
+    cursor.expect_object_start() catch {
+        return Err(HttpEnvelopeErr.Delivery(
+            DeliveryError.malformed_response(resp.status, "HTTP response is not a JSON object")
+        ))
+    }
+    let mut has_ok = false
+    let mut ok_val = false
+    let mut kind = ""
+    let mut code = ""
+    let mut message = ""
+    let mut data_raw = ""
+    let mut resp_major: i64 = expected_major
+    let mut has_major = false
+
+    while true {
+        let key_opt = cursor.next_object_field() catch {
+            return Err(HttpEnvelopeErr.Delivery(
+                DeliveryError.malformed_response(resp.status, "malformed JSON field in HTTP response")
+            ))
+        }
+        let Some(key) = key_opt else { break }
+        if key == "ok" {
+            ok_val = cursor.read_bool() catch {
+                return Err(HttpEnvelopeErr.Delivery(
+                    DeliveryError.malformed_response(resp.status, "invalid 'ok' field in HTTP response")
+                ))
+            }
+            has_ok = true
+        } else if key == "kind" {
+            kind = cursor.read_string() catch {
+                return Err(HttpEnvelopeErr.Delivery(
+                    DeliveryError.malformed_response(resp.status, "invalid 'kind' field")
+                ))
+            }
+        } else if key == "protocol_major" {
+            resp_major = cursor.read_i64() catch {
+                return Err(HttpEnvelopeErr.Delivery(
+                    DeliveryError.malformed_response(resp.status, "invalid 'protocol_major' field")
+                ))
+            }
+            has_major = true
+        } else if key == "code" {
+            code = cursor.read_string() catch {
+                return Err(HttpEnvelopeErr.Delivery(
+                    DeliveryError.malformed_response(resp.status, "invalid 'code' field")
+                ))
+            }
+        } else if key == "message" {
+            message = cursor.read_string() catch {
+                return Err(HttpEnvelopeErr.Delivery(
+                    DeliveryError.malformed_response(resp.status, "invalid 'message' field")
+                ))
+            }
+        } else if key == "data" {
+            data_raw = cursor.read_raw_value() catch {
+                return Err(HttpEnvelopeErr.Delivery(
+                    DeliveryError.malformed_response(resp.status, "invalid 'data' field")
+                ))
+            }
+        } else {
+            cursor.skip_value() catch {
+                return Err(HttpEnvelopeErr.Delivery(
+                    DeliveryError.malformed_response(resp.status, "invalid trailing field")
+                ))
+            }
+        }
+    }
+
+    if !has_ok {
+        return Err(HttpEnvelopeErr.Delivery(
+            DeliveryError.malformed_response(resp.status, "missing 'ok' field in response envelope")
+        ))
+    }
+    if resp.status == 426 || code == "ProtocolMismatch" {
+        return Err(HttpEnvelopeErr.Delivery(
+            DeliveryError.protocol_mismatch(resp.status, message)
+        ))
+    }
+    if has_major && resp_major != expected_major {
+        return Err(HttpEnvelopeErr.Delivery(
+            DeliveryError.protocol_mismatch(resp.status, "response protocol_major mismatch")
+        ))
+    }
+    if ok_val {
+        if byte_len(data_raw) == 0 {
+            return Err(HttpEnvelopeErr.Delivery(
+                DeliveryError.malformed_response(resp.status, "missing 'data' field in ok response")
+            ))
+        }
+        return Ok(data_raw)
+    }
+    if kind == "business" {
+        return Err(HttpEnvelopeErr.Biz(ServiceError.from_code(code, message)))
+    }
+    if resp.status == 401 {
+        return Err(HttpEnvelopeErr.Biz(ServiceError.permission_denied(message)))
+    }
+    if resp.status == 413 {
+        return Err(HttpEnvelopeErr.Biz(ServiceError.invalid_argument(message)))
+    }
+    if resp.status == 404 {
+        return Err(HttpEnvelopeErr.Biz(ServiceError.not_found(message)))
+    }
+    return Err(HttpEnvelopeErr.Delivery(
+        DeliveryError.malformed_response(resp.status, "unexpected protocol error: " + code + ": " + message)
+    ))
+}
+
+pub fn send_loopback_http(
+    port: i64,
+    method: String,
+    path: String,
+    ctx: CallContext,
+    bearer_token: String,
+    body_json: String,
+    trace: InvocationTrace,
+) -> Result[HttpResponse, DeliveryError] {
+    trace.record_http()
+    trace.record_wire_codec()
+    let conn = HttpClientConn.connect_loopback(port) catch {
+        return Err(DeliveryError.unreachable("failed to connect to loopback HTTP port " + fmt_i64(port)))
+    }
+    let headers = build_http_request_headers(ctx, bearer_token)
+    let resp = conn.request_with_headers(method, path, headers, "application/json", body_json) catch {
+        conn.close()
+        return Err(DeliveryError.response_lost(0, "HTTP request failed or response lost"))
+    }
+    conn.close()
+    return Ok(resp)
+}
