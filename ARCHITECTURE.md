@@ -1,8 +1,28 @@
-# `kova-pl/ui` Pure-Kova Unified 3-Spine & Thin C11 PAL Architecture
+# `kova-pl/ui` Pure-Kova UI & Independent App SDK Architecture
 
-`kova-pl/ui` implements a **Pure-Kova-first, frozen C11 thin-PAL/host, external-SDK** architecture (`P-KOV-166` De-C++ Wave 2). All layout, reactive scheduling, text caching, UAX #9/#14/#29 Unicode segmentation, 2D vector command recording/damage/hit-testing, self-drawn surfaces, streaming Agent views, and VirtualAX/CDP projection run in **100% Pure Kova** (`x/**`). Native C/C++/ObjC++ is strictly confined to thin OS widget shells (`src/ui_host/*`), stateless OS raster/shaping PAL backends (`src/pal/*`), and the frozen 69-LOC Ed25519 `.kview` signature shim (`src/runtime/rt_ed25519.c` + `third_party/monocypher/`).
+`kova-pl/ui` implements a **Pure-Kova-first, frozen C11 thin-PAL/host, external-SDK** architecture (`P-KOV-166` De-C++ Wave 2). The UI has one authoritative, forward-only path from its declarative semantic tree through scene computation to platform output. Layout, reactive scheduling, text caching, UAX #9/#14/#29 Unicode segmentation, 2D vector command recording/damage/hit-testing, self-drawn surfaces, streaming Agent views, and VirtualAX/CDP projection run in **100% Pure Kova** (`x/**`). The rendering-independent App SDK lives separately in `x/app/**`. Native C/C++/ObjC++ is strictly confined to thin OS widget shells (`src/ui_host/*`), stateless OS raster/shaping PAL backends (`src/pal/*`), and the frozen 69-LOC Ed25519 `.kview` signature shim (`src/runtime/rt_ed25519.c` + `third_party/monocypher/`).
 
-## 1. Unified Pure-Kova Three-Spine Core (`x/ui/*` & `x/infra/*`)
+## 1. UI Rendering Data Flow and Source of Truth
+
+```text
+Layer 1: ViewTree
+    -> Layer 2: SceneCore
+        -> Layer 3a: RenderTape (WebGPU / Canvas2D / Desktop / Sim)
+        -> Layer 3b: CellBuffer (TUI)
+
+Layer 4: x/app/ App SDK (independent of the rendering pipeline)
+```
+
+| Layer | Authoritative role |
+| :--- | :--- |
+| **1: `ViewTree`** | The unified declarative semantic tree and the single source of truth for UI structure and meaning. |
+| **2: `SceneCore`** | The sole owner of derived scene state: layout, hit-testing, dirty rectangles, IME geometry, and `VirtualAxSubtree`. It derives this state from `ViewTree` and sends it forward to an output backend. |
+| **3: Render outputs** | `RenderTape` carries self-drawn graphics to WebGPU, Canvas2D, Desktop, and Sim; `CellBuffer` carries the terminal representation to TUI. These are outputs, not alternate sources of UI state. |
+| **4: `x/app/` App SDK** | Rendering-independent application APIs, including scopes, services, and plugin lifecycle/contributions. This SDK is outside the UI rendering flow. |
+
+`ViewTree -> SceneCore -> RenderTape/CellBuffer` is unidirectional: each layer consumes the authoritative result from the preceding layer, and rendering output does not feed back as a competing UI model.
+
+## 2. Unified Pure-Kova Three-Spine Core (`x/ui/*` & `x/infra/*`)
 
 | Spine / Package | Path | Responsibility |
 | :--- | :--- | :--- |
@@ -13,11 +33,11 @@
 | **Streaming Agent Views (`x.ui.agent_views`)** | `x/ui/agent_views/{md_stream,markdown_view,timeline,patch_card,composer,trace_waterfall,computer_use_overlay}.kova` | Agent specializations layered strictly on `x.ui.surfaces`: two-phase `StreamingMarkdownParser` (`CommittedPrefix` + `ActiveTail`), `StreamingMarkdownView`, `AgentTimeline` (< 1.0 ms p99 at 4K@120Hz, 0% retained eviction), `StreamingPatchCard`, `AgentPromptComposer`, `AgentTraceWaterfall`, and `ComputerUseOverlay` |
 | **Core UI, Behaviors, Motion, TUI & Tooling** | `x/ui/{behaviors,motion,store,tui,workbench,vocab}`, `x/tooling/*`, `cmd/*` | Declarative `@view`/`@state`, closed-form damped springs, CSS Grid solver, terminal `CellBuffer`, and 100% Pure-Kova `kova-ui`, `kova_ui_sim`, and `kova_ui_dev_host` binaries (zero `yyjson`) |
 
-## 2. Web / Wasm Runtime Package (`web/runtime/`)
+## 3. Web / Wasm Runtime Package (`web/runtime/`)
 
-- `@kova-pl/ui-web-runtime` (`web/runtime/package.json`): Zero-dependency ESM modules for SSR resumable hydration (`kova-ui-resume.mjs`), Web Agent semantic bridge (`kova-ui-agent.mjs`), WebGPU/WebGL2 WGSL shader surface (`kova-ui-shader.mjs`), and virtual accessibility (`kova-ui-a11y.mjs`).
+- `@kova-pl/ui-web-runtime` (`web/runtime/package.json`): Web uses the same `SceneCore`-derived `RenderTape` in a self-drawn WebGPU or Canvas2D path; it does not emit HTML DOM as rendered output. Zero-dependency ESM modules provide the Web Agent semantic bridge (`kova-ui-agent.mjs`), WebGPU/WebGL2 WGSL shader surface (`kova-ui-shader.mjs`), and virtual accessibility (`kova-ui-a11y.mjs`).
 
-## 3. Thin Native C11 PAL & 5-OS Host Shells (`<= 5,800 LOC` Ratchet)
+## 4. Thin Native C11 PAL & 5-OS Host Shells (`<= 5,800 LOC` Ratchet)
 
 | Target | Path | Role & Budget Constraint |
 | :--- | :--- | :--- |
