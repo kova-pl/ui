@@ -1,16 +1,25 @@
-//! Memory hygiene & height-shrink differential cache regression suite for `AnsiTuiHost` (KOV-1714).
+//! Memory hygiene, PTY raw-mode restore & height-shrink differential cache regression suite
+//! for `AnsiTuiHost` (KOV-1714).
 //!
 //! Covers:
-//! 1. `TestDomain` resource leak audit (`50 rows -> 20 rows -> 50 rows` + `AnsiAgentItem`
+//! 1. Real POSIX PTY (`posix_openpt` / `grantpt` / `unlockpt` / `ptsname` / `dup2`) raw-mode
+//!    teardown regression:
+//!    - Active branch (`enter_raw() -> destroy()`): proves kernel `termios` on `fd 0` genuinely
+//!      mutates on `enter_raw()` and is byte-for-byte restored to the pre-raw `termios` snapshot
+//!      by `AnsiTuiHost.destroy()` (fails deterministically if `kova_pal_tty_leave_raw()` in
+//!      `AnsiTuiHost.destroy()` is removed);
+//!    - Inactive branch (`raw_active == false -> destroy()`): proves `destroy()` does NOT call
+//!      `kova_pal_tty_leave_raw()` or clobber ambient raw `termios` when `raw_active` is false;
+//! 2. `TestDomain` resource leak audit (`50 rows -> 20 rows -> 50 rows` + `AnsiAgentItem`
 //!    registration/clear + `AnsiTuiHost.destroy()`) AND `keel_rt_audit_live_handles` /
 //!    `keel_rt_audit_live_bytes` exact heap collection accounting (proving non-vacuous live
 //!    buffer detection before `destroy()` and zero surviving handles/bytes after `destroy()`);
-//! 2. Differential output correctness across height shrink and re-expansion (surviving unchanged
+//! 3. Differential output correctness across height shrink and re-expansion (surviving unchanged
 //!    rows `1..20` are not redundantly re-emitted, while regrown rows `21..50` with identical
 //!    historical strings MUST re-emit instead of hitting stale `prev_lines` cache entries);
-//! 3. Edge & negative boundary cases: zero-height (`0` rows) initial/shrink/repeated/regrow frames,
+//! 4. Edge & negative boundary cases: zero-height (`0` rows) initial/shrink/repeated/regrow frames,
 //!    shrink with simultaneous surviving-row mutation, `(0, 0)` fallback host dimensions, empty TTY
-//!    flush fast path, active `raw_active` teardown on `destroy()`, and immutable-binding `destroy()`.
+//!    flush fast path, and immutable-binding `destroy()`.
 
 package tests.pure_kova.test_ansi_tui_host_hygiene
 
@@ -19,10 +28,30 @@ import std.fmt.{fmt_i64}
 import std.mem.{ArenaMgr}
 import std.testing.{TestDomain}
 import std.text.{contains}
+import x.pal.sys.{
+    fs_exists_kind, kova_pal_calloc, kova_pal_free, kova_pal_tty_enter_raw, kova_pal_tty_leave_raw,
+}
 import x.ui.tui.ansi_host.{AnsiAgentItem, AnsiTuiHost}
 
 extern "C" fn keel_rt_audit_live_bytes() -> i64
 extern "C" fn keel_rt_audit_live_handles() -> i64
+
+extern "C" fn close(fd: i32) -> i32
+extern "C" fn dup(oldfd: i32) -> i32
+extern "C" fn dup2(oldfd: i32, newfd: i32) -> i32
+extern "C" fn grantpt(fd: i32) -> i32
+extern "C" fn isatty(fd: i32) -> i32
+extern "C" fn memcmp(s1: usize, s2: usize, n: usize) -> i32
+extern "C" fn open(path: usize, flags: i32) -> i32
+extern "C" fn posix_openpt(flags: i32) -> i32
+extern "C" fn ptsname(fd: i32) -> usize
+extern "C" fn tcgetattr(fd: i32, termios_p: usize) -> i32
+extern "C" fn unlockpt(fd: i32) -> i32
+
+const TERMIOS_SNAP_BYTES: usize = 256
+const POSIX_O_RDWR: i32 = 2
+const LINUX_O_NOCTTY: i32 = 256
+const DARWIN_O_NOCTTY: i32 = 131072
 
 fn make_row_line(idx: i64, tag: String) -> String {
     // Exceeds 23-byte SSO threshold so dynamic string storage is exercised alongside Vec slots.
@@ -37,6 +66,112 @@ fn build_frame(count: i64, tag: String) -> Vec[String] {
         i += 1
     }
     return lines
+}
+
+fn verify_pty_raw_restore_on_destroy() -> void {
+    let orig_termios = unsafe { kova_pal_calloc(1, TERMIOS_SNAP_BYTES) }
+    let raw_termios = unsafe { kova_pal_calloc(1, TERMIOS_SNAP_BYTES) }
+    let after_termios = unsafe { kova_pal_calloc(1, TERMIOS_SNAP_BYTES) }
+    let still_raw_termios = unsafe { kova_pal_calloc(1, TERMIOS_SNAP_BYTES) }
+    let final_termios = unsafe { kova_pal_calloc(1, TERMIOS_SNAP_BYTES) }
+    assert_msg(
+        orig_termios != 0 && raw_termios != 0 && after_termios != 0 &&
+        still_raw_termios != 0 && final_termios != 0,
+        "failed to allocate termios snapshot buffers",
+    )
+    defer {
+        unsafe { kova_pal_free(final_termios) }
+        unsafe { kova_pal_free(still_raw_termios) }
+        unsafe { kova_pal_free(after_termios) }
+        unsafe { kova_pal_free(raw_termios) }
+        unsafe { kova_pal_free(orig_termios) }
+    }
+
+    let saved_stdin = unsafe { dup(0) }
+    assert_msg(saved_stdin >= 0, "dup(0) failed while saving stdin")
+    defer {
+        let _ = unsafe { dup2(saved_stdin, 0) }
+        let _ = unsafe { close(saved_stdin) }
+    }
+
+    // Linux has /proc/self (O_NOCTTY = 0x100); macOS/Darwin does not (O_NOCTTY = 0x20000).
+    let preferred_noctty = if fs_exists_kind("/proc/self") != 0 {
+        LINUX_O_NOCTTY
+    } else {
+        DARWIN_O_NOCTTY
+    }
+    let mut open_flags = POSIX_O_RDWR | preferred_noctty
+    let mut master_fd = unsafe { posix_openpt(open_flags) }
+    if master_fd < 0 {
+        open_flags = POSIX_O_RDWR
+        master_fd = unsafe { posix_openpt(open_flags) }
+    }
+    assert_msg(master_fd >= 0, "posix_openpt failed")
+    defer {
+        let _ = unsafe { close(master_fd) }
+    }
+
+    assert_eq(unsafe { grantpt(master_fd) }, 0)
+    assert_eq(unsafe { unlockpt(master_fd) }, 0)
+    let slave_name = unsafe { ptsname(master_fd) }
+    assert_msg(slave_name != 0, "ptsname returned null")
+
+    let slave_fd = unsafe { open(slave_name, open_flags) }
+    assert_msg(slave_fd >= 0, "open(ptsname) failed")
+    defer {
+        unsafe { kova_pal_tty_leave_raw() }
+        let _ = unsafe { close(slave_fd) }
+    }
+
+    assert_eq(unsafe { dup2(slave_fd, 0) }, 0)
+    assert_eq(unsafe { isatty(0) }, 1)
+    assert_eq(unsafe { tcgetattr(0, orig_termios) }, 0)
+
+    // 1. Active raw-mode branch: `enter_raw() -> destroy()` MUST restore kernel termios on fd 0.
+    let mut host_active = AnsiTuiHost.create(80, 24)
+    assert_eq(host_active.raw_active, false)
+    assert_msg(host_active.enter_raw(), "AnsiTuiHost.enter_raw() must succeed on PTY slave stdin")
+    assert_eq(host_active.raw_active, true)
+
+    assert_eq(unsafe { tcgetattr(0, raw_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(orig_termios, raw_termios, TERMIOS_SNAP_BYTES) } != 0,
+        "kernel PTY termios must change after AnsiTuiHost.enter_raw()",
+    )
+
+    host_active.destroy()
+
+    assert_eq(unsafe { tcgetattr(0, after_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(orig_termios, after_termios, TERMIOS_SNAP_BYTES) } == 0,
+        "AnsiTuiHost.destroy() failed to restore pre-raw PTY termios when raw_active was true",
+    )
+
+    // 2. Inactive branch: when `raw_active == false`, `destroy()` MUST NOT call `kova_pal_tty_leave_raw()`
+    // or overwrite an ambient raw termios configuration owned outside this host instance.
+    assert_msg(unsafe { kova_pal_tty_enter_raw() }, "ambient kova_pal_tty_enter_raw() must succeed on PTY")
+    assert_eq(unsafe { tcgetattr(0, raw_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(orig_termios, raw_termios, TERMIOS_SNAP_BYTES) } != 0,
+        "ambient PTY stdin must be in raw mode before inactive host.destroy()",
+    )
+
+    let host_inactive = AnsiTuiHost.create(80, 24)
+    assert_eq(host_inactive.raw_active, false)
+    host_inactive.destroy()
+
+    assert_eq(unsafe { tcgetattr(0, still_raw_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(raw_termios, still_raw_termios, TERMIOS_SNAP_BYTES) } == 0,
+        "AnsiTuiHost.destroy() with raw_active == false must not alter ambient PTY termios",
+    )
+
+    unsafe { kova_pal_tty_leave_raw() }
+    assert_eq(unsafe { tcgetattr(0, final_termios) }, 0)
+    assert_msg(
+        unsafe { memcmp(orig_termios, final_termios, TERMIOS_SNAP_BYTES) } == 0,
+        "explicit kova_pal_tty_leave_raw() must restore original PTY termios",
+    )
 }
 
 fn verify_shrink_regrow_50_20_50() -> void {
@@ -170,9 +305,7 @@ fn verify_edge_and_negative_boundaries() -> void {
         i += 1
     }
 
-    // Empty flush fast path + active raw_active flag safe teardown on destroy().
     assert_msg(host.flush_ansi_to_tty(""), "empty flush must succeed without TTY write")
-    host.raw_active = true
     host.destroy()
 
     // 2. Immutable binding `let immut_host` can call `destroy(self)` without requiring `mut`.
@@ -198,6 +331,7 @@ fn verify_test_domain_and_heap_handle_audit() -> void {
 
     let arena = ArenaMgr.create(4194304)
     with (mem: arena) {
+        verify_pty_raw_restore_on_destroy()
         verify_shrink_regrow_50_20_50()
         verify_edge_and_negative_boundaries()
     }
@@ -214,6 +348,7 @@ fn verify_test_domain_and_heap_handle_audit() -> void {
     let base_handles = unsafe { keel_rt_audit_live_handles() }
     let base_bytes = unsafe { keel_rt_audit_live_bytes() }
 
+    verify_pty_raw_restore_on_destroy()
     verify_shrink_regrow_50_20_50()
     verify_edge_and_negative_boundaries()
     assert_eq(unsafe { keel_rt_audit_live_handles() }, base_handles)
@@ -247,5 +382,5 @@ fn verify_test_domain_and_heap_handle_audit() -> void {
 
 fn main() -> void {
     verify_test_domain_and_heap_handle_audit()
-    println("PASS: test_ansi_tui_host_hygiene (KOV-1714 destroy + height-shrink truncation + TestDomain/heap audit)")
+    println("PASS: test_ansi_tui_host_hygiene (KOV-1714 PTY raw-restore + height-shrink truncation + TestDomain/heap audit)")
 }
