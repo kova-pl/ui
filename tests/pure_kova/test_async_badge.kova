@@ -1,0 +1,104 @@
+//! One native worker must service a new request while the retired one drains.
+package tests.pure_kova.test_async_badge
+
+import x.ui.async_badge.{AsyncBadge, CountSource}
+import std.io.{Reactor}
+import std.sync.{Channel, Completion}
+import std.task.{TaskMgr, worker_index, monotonic_now_ns, is_canceled, with_cancel_shield}
+import std.time.{Deadline, Duration}
+
+struct OldCount {
+    started: Completion,
+    cleanup: Completion,
+    observed: Channel[i64],
+    offset: i64,
+}
+
+impl CountSource for OldCount {
+    @io
+    fn load(self, key: i64) -> Option[i64] {
+        assert(worker_index() >= 0)
+        let timer = Reactor.new()
+        defer timer.destroy()
+        self.started.complete()
+        assert(timer.sleep(Duration.from_ms(15000)).is_err())
+        assert(is_canceled())
+        with_cancel_shield[void](Duration.from_ms(5000), || {
+            assert(self.cleanup.wait().is_ok())
+            // Last access to the old request must survive slot reuse.
+            assert(self.observed.send(key + self.offset).is_ok())
+        })
+        assert(is_canceled())
+        return Some(999)
+    }
+}
+
+struct FreshCount { updates: Channel[i64] }
+
+impl CountSource for FreshCount {
+    @io
+    fn load(self, key: i64) -> Option[i64] {
+        assert(worker_index() >= 0)
+        assert_eq(key, 20)
+        return self.updates.try_recv()
+    }
+}
+
+fn limit() -> Deadline { return Deadline.at_ns(monotonic_now_ns() + 5000000000) }
+
+fn main() -> i64 {
+    assert_eq(worker_index(), -1)
+    let workers = TaskMgr.isolated(1, 4)
+    defer workers.destroy()
+    let timer = Reactor.new()
+    defer timer.destroy()
+    let started = Completion.new()
+    defer started.destroy()
+    let cleanup = Completion.new()
+    defer cleanup.destroy()
+    let observed = Channel[i64].new(1)
+    defer observed.destroy()
+    let updates = Channel[i64].new(1)
+    defer updates.destroy()
+    let mut badge = AsyncBadge.new(20, 9)
+    defer badge.drop()
+    let old = badge.mount(7)
+    assert(badge.refresh(old, workers, OldCount {
+        started: started, cleanup: cleanup, observed: observed, offset: 979,
+    }))
+    assert(started.wait_deadline(limit()).is_ok())
+
+    // Produce the next payload on the same worker. Progress here requires the
+    // old job to suspend. Keep the direct spawn eligible for stackless lowering.
+    assert(workers.spawn(move || {
+        assert(timer.sleep(Duration.from_ms(3)).is_ok())
+        assert(updates.send(42).is_ok())
+    }).is_ok())
+    let end = limit().as_ns()
+    while workers.completed() < 1 { assert(monotonic_now_ns() < end) }
+    assert_eq(badge.pump(1), 0)
+    assert_eq(badge.value(old) ?? -1, 7)
+    assert(badge.unmount(old))
+    assert(!badge.unmount(old))
+    let now = badge.mount(8)
+    assert_eq(old.index(), now.index())
+    assert(old.generation() != now.generation())
+    assert(badge.value(old).is_none())
+    assert(!badge.refresh(old, workers, FreshCount { updates: updates }))
+    assert(badge.refresh(now, workers, FreshCount { updates: updates }))
+    while (badge.value(now) ?? -1) != 42 {
+        assert(monotonic_now_ns() < end)
+        let _applied = badge.pump(2)
+    }
+    assert_eq(badge.in_flight(), 1)
+    assert(observed.try_recv().is_none())
+    cleanup.complete()
+    assert(workers.join(limit()))
+    assert_eq(observed.try_recv() ?? -1, 999)
+    assert_eq(badge.pump(1), 0)
+    assert_eq(badge.in_flight(), 0)
+    assert_eq(badge.discarded(), 1)
+    assert_eq(badge.value(now) ?? -1, 42)
+    assert(badge.unmount(now))
+    return 0
+}
