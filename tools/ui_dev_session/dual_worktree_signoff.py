@@ -61,7 +61,7 @@ class SignoffGateInputs:
 
 
 def evaluate_w6_signoff_gate(inp: SignoffGateInputs) -> str:
-    """Mirrors `x.ui.dev_multi_worktree_signoff.evaluate_w6_signoff` strictly."""
+    """Return the first rejection verdict or sign off on the native host baseline."""
     if inp.worktrees_verified < 2 or inp.total_paired_samples < 4:
         return "RejectedInsufficientSamples"
     if inp.cross_instance_contaminations > 0:

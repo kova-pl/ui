@@ -1,0 +1,353 @@
+//! Regression gate suite for KOV-1516:
+//! 1. Runtime Light/Dark switching over a single compiled `RenderTape` / `PaintRecording`
+//!    with symbolic `ColorToken` slots (zero recompilation / zero re-recording).
+//! 2. Runtime Light/Dark switching over `ViewHirUnit` `x.ui.ThemeSlot` field imports.
+//! 3. Static single-source-of-truth verification: `x/tooling/lowerer.kova` has zero duplicate
+//!    hardcoded RGBA constants for `ColorToken` and delegates exclusively to `x/ui/style.kova`.
+//! 4. Dual Light/Dark semantic palettes (Status + Diff/Code surfaces), `SpaceToken`,
+//!    `ButtonVariant`, `TypeScaleToken`, `StatusVariant`, progressive escape hatches, and lint.
+
+package tests.pure_kova.test_rendertape_color_token_themes
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.process.{env_get}
+import std.text.{byte_at, byte_len, contains}
+import x.infra.render.tape.{
+    OP_BEGIN_PATH, OP_COLOR_STOP, OP_FILL, OP_FILL_COLOR, OP_RECT, OP_SHADOW, OP_STROKE_COLOR,
+    TAPE_FLAG_COLOR_TOKEN, encode_literal_word, tape_emit_color_stop_slot,
+    tape_emit_fill_color_slot, tape_emit_op, tape_emit_shadow_slot, tape_emit_stroke_color_slot,
+    tape_has_color_token_flag, tape_read_u32,
+}
+import x.pal.sys.{fs_read_text}
+import x.tooling.lint.{lint_source_text}
+import x.ui.{
+    ButtonVariant, COLOR_TOKEN_SLOT_MAX, COLOR_TOKEN_SLOT_MIN, ColorToken, ColorValue, FontToken,
+    SpaceToken, SpaceValue, StatusVariant, ThemePalette, TypeScaleToken, is_valid_space_px,
+    resolve_slot, theme_slot, token_at,
+}
+import x.ui.incremental_oracle.{DamageRectPx, rasterize_resolved_tape_rects_rgba8}
+import x.ui.paint.{Paint, Painter, RRect}
+import x.ui.surfaces.types.{SurfaceRect}
+import x.ui.theme.{
+    ThemeContext, resolve_surface_theme, resolve_tape_for_theme,
+    resolve_view_hir_theme_fields, tape_contains_symbolic_color_tokens,
+    tape_symbolic_color_slot_count,
+}
+import x.view_backend.view_hir.{CODEC_U32, FieldImport}
+
+fn fnv1a_64_str(s: String) -> u64 {
+    let mut h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        h = (h ^ builtin.lossy_to[u64](byte_at(s, i))).wrapping_mul(prime)
+        i = i + 1
+    }
+    return h
+}
+
+fn pack_rgba_f32(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let clamp_byte = |v: f32| -> u32 {
+        let z: f32 = 0.0
+        let one: f32 = 1.0
+        let clamped: f32 = if v <= z { z } else if v >= one { one } else { v }
+        return builtin.lossy_to[u32](clamped * 255.0 + 0.5) & 255
+    }
+    return (clamp_byte(r) << 24) | (clamp_byte(g) << 16) | (clamp_byte(b) << 8) | clamp_byte(a)
+}
+
+fn collect_resolved_color_ops(tape: Bytes) -> Vec[u32] {
+    let out = Vec[u32].new()
+    let n = tape.len()
+    let mut pos: i64 = 0
+    while pos + 4 <= n {
+        let hdr = tape_read_u32(tape, pos) catch { break }
+        let opcode = hdr & 255
+        let argc = (hdr >> 8) & 255
+        let flags = (hdr >> 24) & 255
+        pos = pos + 4
+        assert_msg(!tape_has_color_token_flag(flags), "resolved tape must not retain TAPE_FLAG_COLOR_TOKEN")
+        let mut args_f: [7]f32 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let mut ai: u32 = 0
+        while ai < argc && ai < 7 {
+            let w = tape_read_u32(tape, pos) catch { 0 }
+            pos = pos + 4
+            args_f[builtin.to[i64](ai)] = builtin.bitcast[f32](w)
+            ai = ai + 1
+        }
+        if (opcode == OP_FILL_COLOR || opcode == OP_STROKE_COLOR) && argc == 4 {
+            out.push(pack_rgba_f32(args_f[0], args_f[1], args_f[2], args_f[3]))
+        } else if opcode == OP_COLOR_STOP && argc == 5 {
+            out.push(pack_rgba_f32(args_f[1], args_f[2], args_f[3], args_f[4]))
+        } else if opcode == OP_SHADOW && argc == 7 {
+            out.push(pack_rgba_f32(args_f[0], args_f[1], args_f[2], args_f[3]))
+        }
+    }
+    return out
+}
+
+fn test_rendertape_runtime_theme_switching() -> void {
+    // Gate 1A: Low-level binary RenderTape with symbolic ColorToken slots + literal escape hatch.
+    let raw = Bytes.with_capacity(256) catch { assert_msg(false, "alloc raw tape"); return }
+    defer raw.destroy()
+
+    assert_msg(tape_emit_fill_color_slot(raw, ColorToken.SurfaceCard.slot()).is_ok(), "emit fill slot")
+    assert_msg(tape_emit_stroke_color_slot(raw, ColorToken.BorderSubtle.slot()).is_ok(), "emit stroke slot")
+    assert_msg(
+        tape_emit_color_stop_slot(raw, encode_literal_word(0.5), ColorToken.Accent.slot()).is_ok(),
+        "emit color_stop slot",
+    )
+    assert_msg(
+        tape_emit_shadow_slot(
+            raw,
+            ColorToken.Danger.slot(),
+            encode_literal_word(0.0),
+            encode_literal_word(4.0),
+            encode_literal_word(8.0),
+        ).is_ok(),
+        "emit shadow slot",
+    )
+    // Explicit escape hatch: literal RGBA8 color stays invariant across Light/Dark themes.
+    let esc_r: f32 = 18.0 / 255.0
+    let esc_g: f32 = 52.0 / 255.0
+    let esc_b: f32 = 86.0 / 255.0
+    let esc_a: f32 = 1.0
+    let lit4: [4]u64 = [
+        encode_literal_word(esc_r), encode_literal_word(esc_g),
+        encode_literal_word(esc_b), encode_literal_word(esc_a),
+    ]
+    assert_msg(tape_emit_op(raw, OP_FILL_COLOR, lit4[0..4]).is_ok(), "emit literal escape hatch")
+
+    let has_sym = tape_contains_symbolic_color_tokens(raw) catch { false }
+    assert_msg(has_sym, "raw RenderTape must preserve symbolic ColorToken slots")
+    let sym_cnt = tape_symbolic_color_slot_count(raw) catch { 0 }
+    assert_eq(sym_cnt, builtin.lossy_to[u32](4))
+
+    let empty_slots: [0]f32 = []
+    let light_tape = resolve_tape_for_theme(raw, empty_slots[0..0], ThemePalette.Light) catch {
+        assert_msg(false, "resolve Light tape"); return
+    }
+    defer light_tape.destroy()
+    let dark_tape = resolve_tape_for_theme(raw, empty_slots[0..0], ThemePalette.Dark) catch {
+        assert_msg(false, "resolve Dark tape"); return
+    }
+    defer dark_tape.destroy()
+
+    let light_colors = collect_resolved_color_ops(light_tape)
+    defer light_colors.destroy()
+    let dark_colors = collect_resolved_color_ops(dark_tape)
+    defer dark_colors.destroy()
+
+    assert_eq(light_colors.len(), 5)
+    assert_eq(dark_colors.len(), 5)
+    assert_eq(light_colors.index_get(0), ColorToken.SurfaceCard.resolve(ThemePalette.Light))
+    assert_eq(dark_colors.index_get(0), ColorToken.SurfaceCard.resolve(ThemePalette.Dark))
+    assert_eq(light_colors.index_get(1), ColorToken.BorderSubtle.resolve(ThemePalette.Light))
+    assert_eq(dark_colors.index_get(1), ColorToken.BorderSubtle.resolve(ThemePalette.Dark))
+    assert_eq(light_colors.index_get(2), ColorToken.Accent.resolve(ThemePalette.Light))
+    assert_eq(dark_colors.index_get(2), ColorToken.Accent.resolve(ThemePalette.Dark))
+    assert_eq(light_colors.index_get(3), ColorToken.Danger.resolve(ThemePalette.Light))
+    assert_eq(dark_colors.index_get(3), ColorToken.Danger.resolve(ThemePalette.Dark))
+    // Literal escape hatch unchanged across both themes.
+    assert_eq(light_colors.index_get(4), builtin.lossy_to[u32](0x123456ff))
+    assert_eq(dark_colors.index_get(4), builtin.lossy_to[u32](0x123456ff))
+    assert_msg(light_colors.index_get(0) != dark_colors.index_get(0), "Light and Dark SurfaceCard must differ")
+
+    // Invalid slot ID must fail cleanly with Err(TapeError.InvalidSlot).
+    let bad_tape = Bytes.with_capacity(32) catch { assert_msg(false, "alloc bad tape"); return }
+    defer bad_tape.destroy()
+    assert_msg(tape_emit_fill_color_slot(bad_tape, 9999).is_ok(), "emit out-of-range slot")
+    assert_msg(resolve_tape_for_theme(bad_tape, empty_slots[0..0], ThemePalette.Dark).is_err(), "invalid slot rejected")
+
+    // Gate 1B: PaintRecording with Brush.Token switches Light/Dark at playback & rasterizes exact pixels.
+    let painter = Painter.create(16.0, 16.0) catch { assert_msg(false, "create painter"); return }
+    let box = RRect.uniform(SurfaceRect { x: 0.0, y: 0.0, w: 16.0, h: 16.0 }, 0.0)
+    painter.draw_rrect(box, Paint.fill_token(ColorToken.Accent))
+    let rec = painter.finish() catch { assert_msg(false, "finish recording"); return }
+    defer rec.destroy()
+
+    let baked_light = Bytes.with_capacity(256) catch { assert_msg(false, "alloc baked_light"); return }
+    defer baked_light.destroy()
+    let baked_dark = Bytes.with_capacity(256) catch { assert_msg(false, "alloc baked_dark"); return }
+    defer baked_dark.destroy()
+
+    assert_msg(rec.bake_resolved_tape_for_theme_into(baked_light, 0.0, 0.0, None, ThemePalette.Light).is_ok(), "bake Light")
+    assert_msg(rec.bake_resolved_tape_for_theme_into(baked_dark, 0.0, 0.0, None, ThemePalette.Dark).is_ok(), "bake Dark")
+
+    let full_rect: [1]DamageRectPx = [DamageRectPx { x: 0, y: 0, width: 16, height: 16 }]
+    let px_light = rasterize_resolved_tape_rects_rgba8(baked_light, 16, 16, 0x000000ff, full_rect[0..1])
+    defer px_light.destroy()
+    let px_dark = rasterize_resolved_tape_rects_rgba8(baked_dark, 16, 16, 0x000000ff, full_rect[0..1])
+    defer px_dark.destroy()
+
+    assert_eq(px_light.index_get(0), ColorToken.Accent.resolve(ThemePalette.Light))
+    assert_eq(px_dark.index_get(0), ColorToken.Accent.resolve(ThemePalette.Dark))
+    assert_msg(px_light.index_get(0) != px_dark.index_get(0), "rasterized Light and Dark pixels must differ")
+}
+
+fn test_view_hir_theme_slot_switching() -> void {
+    let owner = fnv1a_64_str("x.ui.ThemeSlot")
+    let fields = Vec[FieldImport].new()
+    defer fields.destroy()
+    let mut slot: u32 = COLOR_TOKEN_SLOT_MIN
+    while slot <= COLOR_TOKEN_SLOT_MAX {
+        fields.push(FieldImport {
+            owner_type_id: owner,
+            field_id: slot,
+            codec_id: CODEC_U32,
+            align: 4,
+            offset: (slot - 1) * 4,
+            width: 4,
+        })
+        slot = slot + 1
+    }
+    // Add one non-theme field import to verify it is left untouched (`None`).
+    fields.push(FieldImport {
+        owner_type_id: fnv1a_64_str("app.MyState"),
+        field_id: 1,
+        codec_id: CODEC_U32,
+        align: 4,
+        offset: 0,
+        width: 4,
+    })
+
+    let light_vals = resolve_view_hir_theme_fields(fields, ThemePalette.Light)
+    defer light_vals.destroy()
+    let dark_vals = resolve_view_hir_theme_fields(fields, ThemePalette.Dark)
+    defer dark_vals.destroy()
+
+    assert_eq(light_vals.len(), fields.len())
+    assert_eq(dark_vals.len(), fields.len())
+
+    let mut i: i64 = 0
+    let slot_count = builtin.to[i64](COLOR_TOKEN_SLOT_MAX)
+    while i < slot_count {
+        let s = builtin.lossy_to[u32](i + 1)
+        let Some(tok) = token_at(s) else { assert_msg(false, "missing token_at"); return }
+        assert_eq(tok.slot(), s)
+        assert_eq(theme_slot(tok.name()) ?? 0, s)
+        assert_eq(light_vals.index_get(i) ?? 0, tok.resolve(ThemePalette.Light))
+        assert_eq(dark_vals.index_get(i) ?? 0, tok.resolve(ThemePalette.Dark))
+        assert_eq(resolve_slot(s, ThemePalette.Light) ?? 0, tok.resolve(ThemePalette.Light))
+        assert_eq(resolve_slot(s, ThemePalette.Dark) ?? 0, tok.resolve(ThemePalette.Dark))
+        i = i + 1
+    }
+    assert_msg(light_vals.index_get(slot_count).is_none(), "non-theme field must resolve to None")
+    assert_msg(dark_vals.index_get(slot_count).is_none(), "non-theme field must resolve to None")
+}
+
+fn test_single_source_of_truth_static_consistency() -> void {
+    // Gate 2: lowerer.kova must not hardcode ColorToken RGBA constants or fold ColorToken via lookup_color_token.
+    let src_root = env_get("KOVA_UI_SOURCE_DIR") ?? "."
+    let lowerer_path = src_root + "/x/tooling/lowerer.kova"
+    let style_path = src_root + "/x/ui/style.kova"
+    let palette_path = src_root + "/x/ui/theme/palette/palette.kova"
+
+    let lowerer_src = fs_read_text(lowerer_path) ?? ""
+    let style_src = fs_read_text(style_path) ?? ""
+    let palette_src = fs_read_text(palette_path) ?? ""
+    assert_msg(contains(palette_src, "pub fn palette_resolve_slot_rgba("), "palette.kova must define single-source-of-truth palette_resolve_slot_rgba")
+    assert_msg(contains(style_src, "import x.ui.theme.palette."), "style.kova must import canonical x.ui.theme.palette")
+    assert_msg(contains(style_src, "pub fn resolve_slot("), "style.kova must expose canonical resolve_slot")
+    assert_msg(contains(lowerer_src, "import x.ui.theme.palette.{palette_resolve_slot_rgba, palette_theme_slot}"), "lowerer.kova must import canonical x.ui.theme.palette helpers")
+    assert_msg(!contains(lowerer_src, "lookup_color_token"), "lowerer.kova must not retain lookup_color_token light-theme folding")
+
+    // Verify none of the canonical ColorToken hex literals are duplicated in lowerer.kova or style.kova.
+    let forbidden: [12]String = [
+        "0x172033ff", "0x526078ff", "0xf5f7fbff", "0xdce2ecff",
+        "0x2563ebff", "0x166534ff", "0x92400eff", "0xb91c1cff",
+        "0x075985ff", "0xdcfce7ff", "0xfee2e2ff", "0x6b21a8ff",
+    ]
+    let mut fi: i64 = 0
+    while fi < 12 {
+        assert_msg(!contains(lowerer_src, forbidden[fi]), "duplicate RGBA literal found in lowerer.kova: " + forbidden[fi])
+        assert_msg(!contains(style_src, forbidden[fi]), "duplicate RGBA literal found in style.kova: " + forbidden[fi])
+        fi = fi + 1
+    }
+}
+
+fn test_dual_themes_surface_tokens_and_variants() -> void {
+    // Gate 3: Dual Light/Dark semantic tokens, SurfaceThemeTokens bridge, constrained variants & escape hatches.
+    let light_ctx = ThemeContext.with_palette(ThemePalette.Light)
+    let dark_ctx = ThemeContext.with_palette(ThemePalette.Dark)
+    assert_eq(light_ctx.resolve_token(ColorToken.Success), ColorToken.Success.resolve(ThemePalette.Light))
+    assert_eq(dark_ctx.resolve_token(ColorToken.Success), ColorToken.Success.resolve(ThemePalette.Dark))
+    assert_msg(light_ctx.resolve_token(ColorToken.Success) != dark_ctx.resolve_token(ColorToken.Success), "Success Light != Dark")
+    assert_msg(light_ctx.resolve_token(ColorToken.Warning) != dark_ctx.resolve_token(ColorToken.Warning), "Warning Light != Dark")
+    assert_msg(light_ctx.resolve_token(ColorToken.Danger) != dark_ctx.resolve_token(ColorToken.Danger), "Danger Light != Dark")
+    assert_msg(light_ctx.resolve_token(ColorToken.Info) != dark_ctx.resolve_token(ColorToken.Info), "Info Light != Dark")
+
+    let surf_light = resolve_surface_theme(ThemePalette.Light)
+    let surf_dark = resolve_surface_theme(ThemePalette.Dark)
+    assert_eq(surf_light.bg_rgba, ColorToken.Surface.resolve(ThemePalette.Light))
+    assert_eq(surf_dark.bg_rgba, ColorToken.Surface.resolve(ThemePalette.Dark))
+    assert_eq(surf_light.diff_add_bg_rgba, ColorToken.DiffAdded.resolve(ThemePalette.Light))
+    assert_eq(surf_dark.diff_add_bg_rgba, ColorToken.DiffAdded.resolve(ThemePalette.Dark))
+    assert_eq(surf_light.diff_add_word_rgba, ColorToken.DiffAddedWord.resolve(ThemePalette.Light))
+    assert_eq(surf_dark.diff_add_word_rgba, ColorToken.DiffAddedWord.resolve(ThemePalette.Dark))
+    assert_eq(surf_light.diff_del_bg_rgba, ColorToken.DiffRemoved.resolve(ThemePalette.Light))
+    assert_eq(surf_dark.diff_del_bg_rgba, ColorToken.DiffRemoved.resolve(ThemePalette.Dark))
+    assert_eq(surf_light.diff_del_word_rgba, ColorToken.DiffRemovedWord.resolve(ThemePalette.Light))
+    assert_eq(surf_dark.diff_del_word_rgba, ColorToken.DiffRemovedWord.resolve(ThemePalette.Dark))
+    assert_eq(surf_light.code_bg_rgba, ColorToken.CodeSurface.resolve(ThemePalette.Light))
+    assert_eq(surf_dark.code_bg_rgba, ColorToken.CodeSurface.resolve(ThemePalette.Dark))
+
+    // Constrained SpaceToken + SpaceValue escape hatch.
+    assert_msg(is_valid_space_px(SpaceToken.Sm.px()), "Sm is valid space px")
+    assert_msg(!is_valid_space_px(13), "13px is off-scale")
+    let sv_tok = SpaceValue.Token { token: SpaceToken.Md }
+    let sv_esc = SpaceValue.CustomPx { px: 13 }
+    assert_eq(sv_tok.px(), 12)
+    assert_msg(!sv_tok.is_escape_hatch(), "token SpaceValue is not escape hatch")
+    assert_eq(sv_esc.px(), 13)
+    assert_msg(sv_esc.is_escape_hatch(), "custom SpaceValue is escape hatch")
+
+    // Constrained ColorValue + progressive escape hatch.
+    let cv_tok = ColorValue.Token { token: ColorToken.Accent }
+    let cv_esc = ColorValue.CustomRgba { rgba: 0xabcdef99 }
+    assert_eq(cv_tok.resolve(ThemePalette.Dark), ColorToken.Accent.resolve(ThemePalette.Dark))
+    assert_eq(cv_tok.token_slot() ?? 0, ColorToken.Accent.slot())
+    assert_msg(!cv_tok.is_escape_hatch(), "token ColorValue is not escape hatch")
+    assert_eq(cv_esc.resolve(ThemePalette.Dark), builtin.lossy_to[u32](0xabcdef99))
+    assert_msg(cv_esc.token_slot().is_none(), "custom ColorValue has no token slot")
+    assert_msg(cv_esc.is_escape_hatch(), "custom ColorValue is escape hatch")
+
+    // ButtonVariant & StatusVariant & TypeScaleToken contracts.
+    let primary_style = ButtonVariant.Primary.to_style()
+    assert_eq(primary_style.bg, ColorToken.Accent)
+    assert_eq(ButtonVariant.Primary.foreground(), ColorToken.OnAccent)
+    let secondary_style = ButtonVariant.Secondary.to_style()
+    assert_eq(secondary_style.bg, ColorToken.SurfaceCard)
+    assert_eq(secondary_style.border_color, ColorToken.BorderSubtle)
+    assert_eq(secondary_style.border_width, 1)
+    assert_eq(StatusVariant.Success.background(), ColorToken.SuccessSubtle)
+    assert_eq(StatusVariant.Danger.foreground(), ColorToken.Danger)
+    assert_eq(TypeScaleToken.Code.font_token(), FontToken.Mono)
+    assert_eq(TypeScaleToken.Heading.size_px(), 18)
+
+    // Lint check: raw hex color and off-scale gap trigger W_UI_1233 / W_UI_1234.
+    let kova_bin = env_get("KOVA_BIN") ?? "kova"
+    let raw_style_view = "@view\npub fn RawCard() -> UiNode {\n    return View(ViewProps { style: Style { bg: \"#ff0000\", gap: 13 } }, [])\n}\n"
+    let diags = lint_source_text(kova_bin, "raw_card.kova", "", raw_style_view, false)
+    defer diags.destroy()
+    let mut saw_1233 = false
+    let mut saw_1234 = false
+    let mut di: i64 = 0
+    while di < diags.len() {
+        let d = diags.index_get(di)
+        if d.code == "W_UI_1233" { saw_1233 = true }
+        if d.code == "W_UI_1234" { saw_1234 = true }
+        di = di + 1
+    }
+    assert_msg(saw_1233, "kova-ui lint must flag raw hex color with W_UI_1233")
+    assert_msg(saw_1234, "kova-ui lint must flag off-scale gap with W_UI_1234")
+}
+
+fn main() -> void {
+    test_rendertape_runtime_theme_switching()
+    test_view_hir_theme_slot_switching()
+    test_single_source_of_truth_static_consistency()
+    test_dual_themes_surface_tokens_and_variants()
+}

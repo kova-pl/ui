@@ -1,0 +1,479 @@
+//! Primary MCP `2026-07-28` stateless protocol dispatcher.
+//!
+//! - Supports `server/discover`, `ping`, `tools/list`, `tools/call`
+//! - Stateless per-request version & capability metadata (no `initialize` handshake)
+//! - Validates HTTP/transport metadata consistency (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`)
+//! - Separates protocol errors from actionable business errors (`isError: true` + `structuredContent`)
+package x.app.mcp.protocol
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder, JsonCursor}
+import x.app.mcp.registry.{AppMcpHost}
+import x.app.mcp.types.{
+    CallContext, CancelFlag, EffectKind, MCP_PROTOCOL_2026_07_28, McpError,
+    Principal, ProtocolProfile, ToolOutput, ToolSpec, compute_deadline_ns,
+    mcp_monotonic_now_ns,
+}
+
+/// Optional transport-level metadata (e.g. HTTP headers) that MUST match the JSON-RPC body.
+pub struct TransportMeta {
+    pub protocol_version: String,
+    pub method: String,
+    pub tool_name: String,
+    pub approval_token: String,
+}
+
+pub struct ParsedRpcRequest {
+    pub jsonrpc: String,
+    pub id_raw: String,
+    pub has_id: bool,
+    pub method: String,
+    pub params_raw: String,
+}
+
+pub struct ProtocolReply {
+    pub has_response: bool,
+    pub http_status: i64,
+    pub json_body: String,
+    pub is_protocol_error: bool,
+    pub error_kind: String,
+}
+
+
+pub fn json_field_raw(obj_json: String, field: String) -> Option[String] {
+    let cursor = JsonCursor.new(obj_json)
+    cursor.expect_object_start() catch { return None }
+    while true {
+        let key_opt = cursor.next_object_field() catch { return None }
+        let Some(key) = key_opt else { break }
+        if key == field {
+            let v = cursor.read_raw_value() catch { return None }
+            return Some(v)
+        }
+        cursor.skip_value() catch { return None }
+    }
+    return None
+}
+
+pub fn json_field_string(obj_json: String, field: String) -> Option[String] {
+    let cursor = JsonCursor.new(obj_json)
+    cursor.expect_object_start() catch { return None }
+    while true {
+        let key_opt = cursor.next_object_field() catch { return None }
+        let Some(key) = key_opt else { break }
+        if key == field {
+            let v = cursor.read_string() catch { return None }
+            return Some(v)
+        }
+        cursor.skip_value() catch { return None }
+    }
+    return None
+}
+
+pub fn json_field_i64(obj_json: String, field: String) -> Option[i64] {
+    let cursor = JsonCursor.new(obj_json)
+    cursor.expect_object_start() catch { return None }
+    while true {
+        let key_opt = cursor.next_object_field() catch { return None }
+        let Some(key) = key_opt else { break }
+        if key == field {
+            let v = cursor.read_i64() catch { return None }
+            return Some(v)
+        }
+        cursor.skip_value() catch { return None }
+    }
+    return None
+}
+
+pub fn json_field_bool(obj_json: String, field: String) -> Option[bool] {
+    let cursor = JsonCursor.new(obj_json)
+    cursor.expect_object_start() catch { return None }
+    while true {
+        let key_opt = cursor.next_object_field() catch { return None }
+        let Some(key) = key_opt else { break }
+        if key == field {
+            let v = cursor.read_bool() catch { return None }
+            return Some(v)
+        }
+        cursor.skip_value() catch { return None }
+    }
+    return None
+}
+
+pub fn parse_rpc_request(raw: String) -> Result[ParsedRpcRequest, McpError] {
+    let cursor = JsonCursor.new(raw)
+    cursor.expect_object_start() catch {
+        return Err(McpError.parse_error("invalid JSON-RPC request object"))
+    }
+    let mut jsonrpc = ""
+    let mut id_raw = "null"
+    let mut has_id = false
+    let mut method = ""
+    let mut params_raw = "{}"
+    while true {
+        let key_opt = cursor.next_object_field() catch {
+            return Err(McpError.parse_error("malformed JSON-RPC object"))
+        }
+        let Some(key) = key_opt else { break }
+        if key == "jsonrpc" {
+            jsonrpc = cursor.read_string() catch {
+                return Err(McpError.invalid_request("jsonrpc must be a string"))
+            }
+        } else if key == "id" {
+            id_raw = cursor.read_raw_value() catch {
+                return Err(McpError.parse_error("invalid id value"))
+            }
+            has_id = true
+        } else if key == "method" {
+            method = cursor.read_string() catch {
+                return Err(McpError.invalid_request("method must be a string"))
+            }
+        } else if key == "params" {
+            params_raw = cursor.read_raw_value() catch {
+                return Err(McpError.parse_error("invalid params value"))
+            }
+        } else {
+            cursor.skip_value() catch {
+                return Err(McpError.parse_error("invalid field value"))
+            }
+        }
+    }
+    cursor.expect_eof() catch {
+        return Err(McpError.parse_error("trailing garbage after JSON-RPC request"))
+    }
+    if jsonrpc != "2.0" {
+        return Err(McpError.invalid_request("jsonrpc must be \"2.0\""))
+    }
+    if method == "" {
+        return Err(McpError.invalid_request("missing method"))
+    }
+    return Ok(ParsedRpcRequest {
+        jsonrpc: jsonrpc,
+        id_raw: id_raw,
+        has_id: has_id,
+        method: method,
+        params_raw: params_raw,
+    })
+}
+
+pub fn format_rpc_result(id_raw: String, result_json: String) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_str("jsonrpc", "2.0")
+    b.field_raw("id", id_raw)
+    b.field_raw("result", result_json)
+    b.end_object()
+    return b.finish()
+}
+
+pub fn format_rpc_error(id_raw: String, err: McpError) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_str("jsonrpc", "2.0")
+    b.field_raw("id", id_raw)
+    b.begin_field_object("error")
+    b.field_i64("code", err.code)
+    b.field_str("message", err.message)
+    b.begin_field_object("data")
+    b.field_str("kind", err.kind)
+    if err.data_json != "" {
+        b.field_raw("details", err.data_json)
+    }
+    b.end_object()
+    b.end_object()
+    b.end_object()
+    return b.finish()
+}
+
+pub fn error_to_http_status(err: McpError) -> i64 {
+    if err.kind == "unauthorized" { return 401 }
+    if err.kind == "forbidden" || err.kind == "invalidOrigin" || err.kind == "approvalRequired" { return 403 }
+    if err.kind == "metaMismatch" || err.kind == "parseError" || err.kind == "invalidRequest" || err.kind == "invalidParams" { return 400 }
+    if err.kind == "deadlineExceeded" { return 504 }
+    if err.kind == "cancelled" { return 499 }
+    return 200
+}
+
+pub fn format_tool_spec_json(spec: ToolSpec) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_str("name", spec.full_name())
+    if spec.namespace != "" {
+        b.field_str("namespace", spec.namespace)
+    }
+    b.field_str("description", spec.description)
+    let in_schema = if spec.input_schema_json == "" { "{\"type\":\"object\"}" } else { spec.input_schema_json }
+    b.field_raw("inputSchema", in_schema)
+    if spec.output_schema_json != "" {
+        b.field_raw("outputSchema", spec.output_schema_json)
+    }
+    b.begin_field_object("annotations")
+    b.field_str("effect", spec.effect_name())
+    b.field_bool("readOnlyHint", spec.effect == EffectKind.Read)
+    if spec.result_type != "" {
+        b.field_str("resultType", spec.result_type)
+    }
+    b.end_object()
+    b.end_object()
+    return b.finish()
+}
+
+pub fn format_tools_list_json(specs: Vec[ToolSpec], protocol_version: String) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    if protocol_version != "" {
+        b.field_str("protocolVersion", protocol_version)
+    }
+    b.begin_field_array("tools")
+    let mut i: i64 = 0
+    while i < specs.len() {
+        b.elem_raw(format_tool_spec_json(specs.index_get(i)))
+        i += 1
+    }
+    b.end_array()
+    b.end_object()
+    return b.finish()
+}
+
+pub fn format_modern_tool_output(out: ToolOutput) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_str("protocolVersion", MCP_PROTOCOL_2026_07_28)
+    b.field_str("resultType", if out.result_type == "" { "application/json" } else { out.result_type })
+    b.field_bool("isError", out.is_error)
+    let structured = if out.structured_json == "" { "{}" } else { out.structured_json }
+    b.field_raw("structuredContent", structured)
+    b.begin_field_array("content")
+    b.begin_object()
+    b.field_str("type", "text")
+    b.field_str("text", out.text)
+    b.end_object()
+    b.end_array()
+    b.field_bool("truncated", out.truncated)
+    if out.truncated {
+        b.field_str("truncationReason", out.truncation_reason)
+    }
+    b.end_object()
+    return b.finish()
+}
+
+fn validate_transport_meta(req: ParsedRpcRequest, tool_name: String, body_version: String,
+                           tmeta: TransportMeta) -> Result[void, McpError] {
+    if tmeta.protocol_version != "" && tmeta.protocol_version != MCP_PROTOCOL_2026_07_28 {
+        return Err(McpError.meta_mismatch("unsupported MCP-Protocol-Version header: " + tmeta.protocol_version))
+    }
+    if body_version != "" {
+        if body_version != MCP_PROTOCOL_2026_07_28 {
+            return Err(McpError.meta_mismatch("unsupported body protocolVersion: " + body_version))
+        }
+        if tmeta.protocol_version != "" && tmeta.protocol_version != body_version {
+            return Err(McpError.meta_mismatch("MCP-Protocol-Version header does not match body protocolVersion"))
+        }
+    }
+    if tmeta.method != "" && tmeta.method != req.method {
+        return Err(McpError.meta_mismatch("Mcp-Method header (" + tmeta.method + ") does not match body method (" + req.method + ")"))
+    }
+    if req.method == "tools/call" {
+        if tmeta.tool_name != "" && tmeta.tool_name != tool_name {
+            return Err(McpError.meta_mismatch("Mcp-Name header (" + tmeta.tool_name + ") does not match params.name (" + tool_name + ")"))
+        }
+    } else if tmeta.tool_name != "" {
+        return Err(McpError.meta_mismatch("Mcp-Name header is only valid for tools/call"))
+    }
+    return Ok(void)
+}
+
+/// Dispatch a single MCP `2026-07-28` request against `AppMcpHost[S]`.
+@io
+pub fn handle_modern_request[S](host: AppMcpHost[S], principal: Principal, raw_json: String,
+                                cancel: CancelFlag, transport_meta: Option[TransportMeta]) -> ProtocolReply {
+    let req = parse_rpc_request(raw_json) catch err {
+        return ProtocolReply {
+            has_response: true,
+            http_status: error_to_http_status(err),
+            json_body: format_rpc_error("null", err),
+            is_protocol_error: true,
+            error_kind: err.kind,
+        }
+    }
+
+    // Notifications have no id and produce no JSON-RPC response.
+    if !req.has_id {
+        return ProtocolReply {
+            has_response: false,
+            http_status: 202,
+            json_body: "",
+            is_protocol_error: false,
+            error_kind: "",
+        }
+    }
+
+    // Extract per-request metadata from params._meta (if present).
+    let meta_raw = json_field_raw(req.params_raw, "_meta") ?? "{}"
+    let body_version = json_field_string(meta_raw, "protocolVersion") ?? ""
+    let client_timeout_ms = json_field_i64(meta_raw, "timeoutMs")
+    let meta_approval = json_field_string(meta_raw, "approvalToken") ?? ""
+    let tool_name = if req.method == "tools/call" {
+        json_field_string(req.params_raw, "name") ?? ""
+    } else { "" }
+
+    // Validate header vs body metadata consistency.
+    if let Some(tmeta) = transport_meta {
+        if let Err(err) = validate_transport_meta(req, tool_name, body_version, tmeta) {
+            return ProtocolReply {
+                has_response: true,
+                http_status: error_to_http_status(err),
+                json_body: format_rpc_error(req.id_raw, err),
+                is_protocol_error: true,
+                error_kind: err.kind,
+            }
+        }
+    } else if body_version != "" && body_version != MCP_PROTOCOL_2026_07_28 {
+        let err = McpError.meta_mismatch("unsupported body protocolVersion: " + body_version)
+        return ProtocolReply {
+            has_response: true,
+            http_status: error_to_http_status(err),
+            json_body: format_rpc_error(req.id_raw, err),
+            is_protocol_error: true,
+            error_kind: err.kind,
+        }
+    }
+
+    if req.method == "server/discover" {
+        let namespaces = host.list_namespaces_for(principal)
+        defer namespaces.destroy()
+        let mut b = JsonBuilder.new()
+        defer b.close()
+        b.begin_object()
+        b.field_str("protocolVersion", MCP_PROTOCOL_2026_07_28)
+        b.field_bool("stateless", true)
+        b.begin_field_object("serverInfo")
+        b.field_str("name", host.server_name)
+        b.field_str("version", host.server_version)
+        b.end_object()
+        b.begin_field_object("capabilities")
+        b.begin_field_object("tools")
+        b.field_bool("listChanged", false)
+        b.field_bool("structuredContent", true)
+        b.end_object()
+        b.field_bool("cancellation", true)
+        b.begin_field_array("transports")
+        b.elem_str("stdio")
+        b.elem_str("streamable-http")
+        b.end_array()
+        b.end_object()
+        b.begin_field_array("namespaces")
+        let mut i: i64 = 0
+        while i < namespaces.len() {
+            b.elem_str(namespaces.index_get(i))
+            i += 1
+        }
+        b.end_array()
+        b.end_object()
+        return ProtocolReply {
+            has_response: true,
+            http_status: 200,
+            json_body: format_rpc_result(req.id_raw, b.finish()),
+            is_protocol_error: false,
+            error_kind: "",
+        }
+    }
+
+    if req.method == "ping" {
+        return ProtocolReply {
+            has_response: true,
+            http_status: 200,
+            json_body: format_rpc_result(req.id_raw, "{}"),
+            is_protocol_error: false,
+            error_kind: "",
+        }
+    }
+
+    if req.method == "tools/list" {
+        let specs = host.list_tools_for(principal)
+        defer specs.destroy()
+        return ProtocolReply {
+            has_response: true,
+            http_status: 200,
+            json_body: format_rpc_result(req.id_raw, format_tools_list_json(specs, MCP_PROTOCOL_2026_07_28)),
+            is_protocol_error: false,
+            error_kind: "",
+        }
+    }
+
+    if req.method == "tools/call" {
+        if tool_name == "" {
+            let err = McpError.invalid_params("tools/call requires params.name")
+            return ProtocolReply {
+                has_response: true,
+                http_status: error_to_http_status(err),
+                json_body: format_rpc_error(req.id_raw, err),
+                is_protocol_error: true,
+                error_kind: err.kind,
+            }
+        }
+        let args_raw = json_field_raw(req.params_raw, "arguments") ?? "{}"
+        let now_ns = mcp_monotonic_now_ns()
+        let deadline_ns = compute_deadline_ns(now_ns, host.default_budget, client_timeout_ms)
+        let mut approval_tok = meta_approval
+        if let Some(tmeta) = transport_meta {
+            if tmeta.approval_token != "" { approval_tok = tmeta.approval_token }
+        }
+        let ctx = CallContext {
+            request_id: req.id_raw,
+            principal: principal,
+            profile: ProtocolProfile.Modern2026_07_28,
+            started_ns: now_ns,
+            deadline_ns: deadline_ns,
+            budget: host.default_budget,
+            cancel: cancel,
+            approval_token: approval_tok,
+        }
+        match host.invoke_tool(ctx, tool_name, args_raw) {
+            Ok(out) => {
+                return ProtocolReply {
+                    has_response: true,
+                    http_status: 200,
+                    json_body: format_rpc_result(req.id_raw, format_modern_tool_output(out)),
+                    is_protocol_error: false,
+                    error_kind: "",
+                }
+            },
+            Err(err) => {
+                return ProtocolReply {
+                    has_response: true,
+                    http_status: error_to_http_status(err),
+                    json_body: format_rpc_error(req.id_raw, err),
+                    is_protocol_error: true,
+                    error_kind: err.kind,
+                }
+            },
+        }
+    }
+
+    if req.method == "initialize" {
+        let err = McpError.method_not_found(
+            "MCP 2026-07-28 is stateless and does not use initialize; use LegacyMcpAdapter for 2025-06-18")
+        return ProtocolReply {
+            has_response: true,
+            http_status: 400,
+            json_body: format_rpc_error(req.id_raw, err),
+            is_protocol_error: true,
+            error_kind: err.kind,
+        }
+    }
+
+    let err = McpError.method_not_found("unknown method: " + req.method)
+    return ProtocolReply {
+        has_response: true,
+        http_status: 404,
+        json_body: format_rpc_error(req.id_raw, err),
+        is_protocol_error: true,
+        error_kind: err.kind,
+    }
+}

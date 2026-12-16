@@ -1,0 +1,606 @@
+//! Scene ABI types, shared state, and paged node lookup.
+
+package x.infra.compositor.scene_core
+
+import std.collections.{Vec}
+import x.pal.sys.{kova_pal_calloc, kova_pal_free}
+
+struct ScVec[T] {
+    hdr: usize,
+}
+
+@io
+fn sc_pool_new() -> usize {
+    return unsafe { kova_pal_calloc(1, 8) }
+}
+
+@io
+fn sc_pool_free_all(pool_ptr: usize) -> void {
+    if pool_ptr == 0 { return }
+    let mut cur = unsafe { ptr_load[usize](builtin.lossy_to[i64](pool_ptr), 0) }
+    unsafe { ptr_store[usize](builtin.lossy_to[i64](pool_ptr), 0, 0) }
+    while cur != 0 {
+        let data_ptr = unsafe { ptr_load[usize](builtin.lossy_to[i64](cur), 0) }
+        let next_hdr = unsafe { ptr_load[usize](builtin.lossy_to[i64](cur.wrapping_add(40)), 0) }
+        if data_ptr != 0 {
+            unsafe { kova_pal_free(data_ptr) }
+        }
+        unsafe { kova_pal_free(cur) }
+        cur = next_hdr
+    }
+}
+
+@io
+fn sc_pool_destroy(pool_ptr: usize) -> void {
+    if pool_ptr == 0 { return }
+    sc_pool_free_all(pool_ptr)
+    unsafe { kova_pal_free(pool_ptr) }
+}
+
+impl[T] ScVec[T] {
+    fn empty() -> ScVec[T] {
+        return ScVec[T] { hdr: 0 }
+    }
+
+    @io
+    fn new_in(pool_ptr: usize) -> ScVec[T] {
+        if pool_ptr == 0 {
+            return ScVec[T] { hdr: 0 }
+        }
+        let h = unsafe { kova_pal_calloc(6, 8) }
+        if h == 0 {
+            return ScVec[T] { hdr: 0 }
+        }
+        let old_head = unsafe { ptr_load[usize](builtin.lossy_to[i64](pool_ptr), 0) }
+        unsafe {
+            ptr_store[usize](builtin.lossy_to[i64](h.wrapping_add(24)), 0, pool_ptr)
+            ptr_store[usize](builtin.lossy_to[i64](h.wrapping_add(32)), 0, 0)
+            ptr_store[usize](builtin.lossy_to[i64](h.wrapping_add(40)), 0, old_head)
+        }
+        if old_head != 0 {
+            unsafe { ptr_store[usize](builtin.lossy_to[i64](old_head.wrapping_add(32)), 0, h) }
+        }
+        unsafe { ptr_store[usize](builtin.lossy_to[i64](pool_ptr), 0, h) }
+        return ScVec[T] { hdr: h }
+    }
+
+    fn pool(self) -> usize {
+        if self.hdr == 0 { return 0 }
+        return unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(24)), 0) }
+    }
+
+    fn len(self) -> i64 {
+        if self.hdr == 0 { return 0 }
+        let n = unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(8)), 0) }
+        return builtin.lossy_to[i64](n)
+    }
+
+    fn clear(self) -> void {
+        if self.hdr == 0 { return }
+        unsafe { ptr_store[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(8)), 0, 0) }
+    }
+
+    fn truncate(self, new_len: i64) -> void {
+        if self.hdr == 0 { return }
+        let cur = self.len()
+        if new_len >= 0 && new_len < cur {
+            unsafe { ptr_store[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(8)), 0, builtin.lossy_to[usize](new_len)) }
+        }
+    }
+
+    fn get(self, index: i64) -> Option[T] {
+        if self.hdr == 0 || index < 0 { return None }
+        let n = unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(8)), 0) }
+        let idx = builtin.lossy_to[usize](index)
+        if idx >= n { return None }
+        let data_ptr = unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr), 0) }
+        if data_ptr == 0 { return None }
+        let stride = builtin.lossy_to[usize](sizeof[T]())
+        let addr = data_ptr.wrapping_add(idx.wrapping_mul(stride))
+        return Some(unsafe { ptr_load[T](builtin.lossy_to[i64](addr), 0) })
+    }
+
+    fn set(self, index: i64, val: T) -> bool {
+        if self.hdr == 0 || index < 0 { return false }
+        let n = unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(8)), 0) }
+        let idx = builtin.lossy_to[usize](index)
+        if idx >= n { return false }
+        let data_ptr = unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr), 0) }
+        if data_ptr == 0 { return false }
+        let stride = builtin.lossy_to[usize](sizeof[T]())
+        let addr = data_ptr.wrapping_add(idx.wrapping_mul(stride))
+        unsafe { ptr_store[T](builtin.lossy_to[i64](addr), 0, val) }
+        return true
+    }
+
+    @io
+    fn push(self, val: T) -> void {
+        if self.hdr == 0 { return }
+        let data_ptr = unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr), 0) }
+        let n = unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(8)), 0) }
+        let cap = unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(16)), 0) }
+        let stride = builtin.lossy_to[usize](sizeof[T]())
+        let mut dst_base = data_ptr
+        if n >= cap {
+            let next_cap: usize = if cap == 0 { 8 } else { cap.wrapping_mul(2) }
+            let new_data = unsafe { kova_pal_calloc(next_cap, stride) }
+            if new_data == 0 { return }
+            if data_ptr != 0 && n > 0 {
+                let copy_bytes = n.wrapping_mul(stride)
+                let mut bi: usize = 0
+                while bi < copy_bytes {
+                    let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](data_ptr.wrapping_add(bi)), 0) }
+                    unsafe { ptr_store[u8](builtin.lossy_to[i64](new_data.wrapping_add(bi)), 0, b) }
+                    bi = bi.wrapping_add(1)
+                }
+                unsafe { kova_pal_free(data_ptr) }
+            }
+            unsafe {
+                ptr_store[usize](builtin.lossy_to[i64](self.hdr), 0, new_data)
+                ptr_store[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(16)), 0, next_cap)
+            }
+            dst_base = new_data
+        }
+        let addr = dst_base.wrapping_add(n.wrapping_mul(stride))
+        unsafe {
+            ptr_store[T](builtin.lossy_to[i64](addr), 0, val)
+            ptr_store[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(8)), 0, n.wrapping_add(1))
+        }
+    }
+
+    fn pop(self) -> Option[T] {
+        if self.hdr == 0 { return None }
+        let n = unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(8)), 0) }
+        if n == 0 { return None }
+        let next_n = n.wrapping_sub(1)
+        unsafe { ptr_store[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(8)), 0, next_n) }
+        let data_ptr = unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr), 0) }
+        let stride = builtin.lossy_to[usize](sizeof[T]())
+        let addr = data_ptr.wrapping_add(next_n.wrapping_mul(stride))
+        return Some(unsafe { ptr_load[T](builtin.lossy_to[i64](addr), 0) })
+    }
+
+    @io
+    fn free(self) -> void {
+        if self.hdr == 0 { return }
+        let data_ptr = unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr), 0) }
+        let pool_ptr = unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(24)), 0) }
+        let prev_hdr = unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(32)), 0) }
+        let next_hdr = unsafe { ptr_load[usize](builtin.lossy_to[i64](self.hdr.wrapping_add(40)), 0) }
+        if prev_hdr != 0 {
+            unsafe { ptr_store[usize](builtin.lossy_to[i64](prev_hdr.wrapping_add(40)), 0, next_hdr) }
+        } else if pool_ptr != 0 {
+            let head = unsafe { ptr_load[usize](builtin.lossy_to[i64](pool_ptr), 0) }
+            if head == self.hdr {
+                unsafe { ptr_store[usize](builtin.lossy_to[i64](pool_ptr), 0, next_hdr) }
+            }
+        }
+        if next_hdr != 0 {
+            unsafe { ptr_store[usize](builtin.lossy_to[i64](next_hdr.wrapping_add(32)), 0, prev_hdr) }
+        }
+        if data_ptr != 0 {
+            unsafe { kova_pal_free(data_ptr) }
+        }
+        unsafe { kova_pal_free(self.hdr) }
+    }
+}
+
+// MountBatch wire constants
+const MOUNT_MAGIC: u32 = 0x31424d4b
+const MOUNT_VERSION: u16 = 1
+const MOUNT_HEADER_BYTES: usize = 16
+const MOUNT_OP_BYTES: usize = 44
+const MOUNT_SPAN_BYTES: usize = 20
+
+const OP_CREATE_NODE: u8 = 0
+const OP_REMOVE_NODE: u8 = 1
+const OP_MOVE_NODE: u8 = 2
+const OP_SET_COMPOSITE: u8 = 3
+const OP_SET_PAINT: u8 = 4
+const OP_SET_BOUNDS: u8 = 5
+const OP_SET_TEXT: u8 = 6
+const OP_SET_REPAINT_LAYER: u8 = 7
+const OP_SET_NAME: u8 = 8
+const OP_SET_TEXT_SPANS: u8 = 9
+
+const SCROLL_X_CHANGED: u8 = 1
+const SCROLL_Y_CHANGED: u8 = 2
+const HAS_SCROLL_FLAGS: u8 = 4
+
+// 16x16 CSR spatial grid
+const GRID_DIM: i32 = 16
+const GRID_CELLS: usize = 256
+
+const SPRING_LN2: f64 = 0.69314718055994530942
+
+const PRIM_VIEW: u8 = 0
+const PRIM_TEXT: u8 = 1
+const PRIM_IMAGE: u8 = 2
+const PRIM_SCROLL: u8 = 3
+const PRIM_VIRTUAL_LIST: u8 = 4
+const PRIM_INPUT: u8 = 5
+const PRIM_CANVAS: u8 = 6
+const PRIM_OVERLAY: u8 = 7
+
+const ROLE_NONE: u8 = 0
+const ROLE_GROUP: u8 = 1
+const ROLE_HEADING: u8 = 2
+const ROLE_TEXT: u8 = 3
+const ROLE_BUTTON: u8 = 4
+const ROLE_LINK: u8 = 5
+const ROLE_IMAGE: u8 = 6
+const ROLE_LIST: u8 = 7
+const ROLE_LIST_ITEM: u8 = 8
+const ROLE_OPTION: u8 = 9
+const ROLE_TEXT_BOX: u8 = 10
+const ROLE_DIALOG: u8 = 11
+const ROLE_STATUS: u8 = 12
+const MAX_ROLE: u8 = 25
+
+const BOUNDARY_REPAINT_LAYER: u8 = 2
+const MAX_VIEW_DEPTH: u32 = 256
+
+// Scene flags & status codes
+pub const SCENE_FLAG_NONE: u32 = 0
+pub const SCENE_FLAG_SINGLE_ROOT: u32 = 1
+pub const SCENE_FLAG_SPRING_COMPOSITE: u32 = 2
+
+pub const SCENE_OK: i32 = 0
+pub const SCENE_ERR_INVALID: i32 = -1
+pub const SCENE_ERR_NOT_FOUND: i32 = -2
+pub const SCENE_ERR_CYCLE: i32 = -3
+pub const SCENE_ERR_DEPTH: i32 = -4
+
+// Paged node table parameters (1024 pages x 1024 slots = 1,048,576 O(1) direct IDs)
+const PAGE_SHIFT: u32 = 10
+const PAGE_COUNT: usize = 1024
+const PAGE_SLOTS: usize = 1024
+const PAGE_MASK: u32 = 1023
+const FAST_ID_LIMIT: u32 = 1048576
+
+@repr(c)
+pub struct SceneRectC {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+@repr(c)
+pub struct SceneCompositeC {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+    pub tx: f32,
+    pub ty: f32,
+    pub opacity: f32,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+}
+
+@repr(c)
+pub struct ScenePaintC {
+    pub bg: u32,
+    pub color: u32,
+    pub border_color: u32,
+    pub shadow: u32,
+    pub backdrop: u32,
+    pub radius: f32,
+}
+
+@repr(c)
+pub struct SceneTextSpanRunC {
+    pub byte_begin: u32,
+    pub byte_end: u32,
+    pub color: u32,
+    pub bg: u32,
+    pub flags: u32,
+}
+
+@repr(c)
+pub struct SceneApplyStatsC {
+    pub op_count: u32,
+    pub dirty_composite: u32,
+    pub dirty_paint: u32,
+    pub dirty_layout: u32,
+    pub dirty_tree: u32,
+    pub creates: u32,
+    pub removes: u32,
+    pub moves: u32,
+    pub bounds_ops: u32,
+    pub text_ops: u32,
+    pub paint_ops: u32,
+    pub repaint_layer_ops: u32,
+    pub composite_ops: u32,
+    pub retired_count: u32,
+    pub structural: u32,
+    pub geometry_changed: u32,
+}
+
+@repr(c)
+pub struct SceneNodeSnapshotC {
+    pub generation: u64,
+    pub id: u32,
+    pub parent: u32,
+    pub depth: u32,
+    pub structural_slot_id: u32,
+    pub primitive: u8,
+    pub role: u8,
+    pub boundary_flags: u8,
+    pub heading_level: u8,
+    pub repaint_layer: u8,
+    pub tabular_nums: u8,
+    pub focusable: u8,
+    pub pad0: u8,
+    pub bounds: SceneRectC,
+    pub border_width: f32,
+    pub paint_order: u32,
+    pub target_composite: SceneCompositeC,
+    pub presented_composite: SceneCompositeC,
+    pub paint: ScenePaintC,
+    pub font_token: u32,
+    pub font_size: f32,
+    pub text_origin_x: f32,
+    pub text_origin_y: f32,
+    pub prepared_text_index: u32,
+    pub child_count: u32,
+    pub name_len: u32,
+    pub role_desc_len: u32,
+    pub text_len: u32,
+    pub span_count: u32,
+}
+
+@repr(c)
+pub struct RenderPassOpC {
+    pub node_id: u32,
+    pub parent_id: u32,
+    pub primitive: u8,
+    pub role: u8,
+    pub repaint_layer: u8,
+    pub visible: u8,
+    pub border_width: f32,
+    pub world_bounds: SceneRectC,
+    pub clip_rect: SceneRectC,
+    pub local_bounds: SceneRectC,
+    pub world_transform: SceneCompositeC,
+    pub paint: ScenePaintC,
+    pub font_token: u32,
+    pub font_size: f32,
+    pub text_len: u32,
+    pub text_utf8: usize,
+    pub spans: usize,
+    pub span_count: u32,
+    pub pad0: u32,
+}
+
+@repr(c)
+pub struct RenderPassBatchC {
+    pub ops: usize,
+    pub count: u32,
+    pub pad0: u32,
+    pub viewport: SceneRectC,
+}
+
+pub const MAX_VIRTUAL_AX_ITEMS: u32 = 256
+
+@repr(c)
+pub struct VirtualAxItemC {
+    pub virtual_id: u32,
+    pub role: u8,
+    pub heading_level: u8,
+    pub flags: u16,
+    pub local_bounds: SceneRectC,
+    pub stable_key_utf8: usize,
+    pub stable_key_len: u32,
+    pub pad0: u32 = 0,
+    pub label_utf8: usize,
+    pub label_len: u32,
+    pub pad1: u32 = 0,
+    pub value_utf8: usize,
+    pub value_len: u32,
+    pub pad2: u32 = 0,
+}
+
+@repr(c)
+struct OwnedVirtualAxItem {
+    virtual_id: u32,
+    role: u8,
+    heading_level: u8,
+    flags: u16,
+    local_bounds: SceneRectC,
+    key_ptr: usize,
+    key_len: u32,
+    label_ptr: usize,
+    label_len: u32,
+    value_ptr: usize,
+    value_len: u32,
+}
+
+struct DeferredText {
+    pending: bool,
+    text_ptr: usize,
+    text_len: u32,
+    font_token: u32,
+    font_size: f32,
+    origin_x: f32,
+    origin_y: f32,
+    prepared_idx: u32,
+    tabular_nums: u8,
+}
+
+struct NodeSpringState {
+    mode: u8, // 0 = disabled, 1 = Euler stiffness/damping, 2 = critically-damped omega
+    active: bool,
+    stiffness: f32,
+    damping: f32,
+    omega: f32,
+    vel_a: f32,
+    vel_b: f32,
+    vel_c: f32,
+    vel_d: f32,
+    vel_tx: f32,
+    vel_ty: f32,
+    vel_op: f32,
+    disp_a: f64,
+    disp_b: f64,
+    disp_c: f64,
+    disp_d: f64,
+    disp_tx: f64,
+    disp_ty: f64,
+    disp_op: f64,
+    cvel_a: f64,
+    cvel_b: f64,
+    cvel_c: f64,
+    cvel_d: f64,
+    cvel_tx: f64,
+    cvel_ty: f64,
+    cvel_op: f64,
+}
+
+struct SceneNode {
+    alive: bool,
+    id: u32,
+    parent: u32,
+    depth: u32,
+    structural_slot_id: u32,
+    generation: u64,
+    created_epoch: u64,
+    primitive: u8,
+    role: u8,
+    boundary_flags: u8,
+    heading_level: u8,
+    repaint_layer: bool,
+    tabular_nums: u8,
+    bounds: SceneRectC,
+    border_width: f32,
+    paint_order: u32,
+    target_comp: SceneCompositeC,
+    presented_comp: SceneCompositeC,
+    paint: ScenePaintC,
+    font_token: u32,
+    font_size: f32,
+    text_origin_x: f32,
+    text_origin_y: f32,
+    prepared_text_index: u32,
+    children: ScVec[u32],
+    name_ptr: usize,
+    name_len: u32,
+    role_desc_ptr: usize,
+    role_desc_len: u32,
+    text_ptr: usize,
+    text_len: u32,
+    spans_ptr: usize,
+    span_count: u32,
+    edit_focused: bool,
+    edit_composing: bool,
+    deferred: DeferredText,
+    spring: NodeSpringState,
+    vax_ptr: usize = 0,
+    vax_count: u32 = 0,
+    vax_gen: u64 = 0,
+}
+
+struct StagedNode {
+    id: u32,
+    parent: u32,
+    depth: u32,
+    removed: bool,
+    children: ScVec[u32],
+}
+
+struct SceneCoreRaw {
+    flags: u32,
+    live_count: u32,
+    next_generation: u64,
+    batch_epoch: u64,
+    focused_id: u32,
+    global_editing: bool,
+    roots: ScVec[u32],
+    nodes: ScVec[SceneNode],
+    free_slots: ScVec[u32],
+    pages_dir_ptr: usize, // 1024 * usize page pointers; each page is 1024 * u32 (slot_idx + 1)
+    sparse_ids: ScVec[u32],
+    sparse_slots: ScVec[u32],
+    retired_last: ScVec[u32],
+    geometry_dirty: bool,
+    indexed_vp: SceneRectC,
+    pass_ops_ptr: usize,
+    pass_ops_cap: u32,
+    pass_ops_len: u32,
+    pass_dense_ptr: usize, // FAST_ID_LIMIT u32s allocated lazily or paged? Let's use paged or Vec!
+    pass_node_ids: ScVec[u32],
+    grid_ready: bool,
+    grid_offsets_ptr: usize, // (GRID_CELLS + 1) * u32
+    grid_cursors_ptr: usize, // GRID_CELLS * u32
+    grid_entries: ScVec[u32],
+    scratch_ptr: usize,      // 16 bytes for bitcasts
+    last_vax_target: u64 = 0,
+}
+
+fn empty_paint() -> ScenePaintC {
+    return ScenePaintC {
+        bg: 0, color: 0, border_color: 0, shadow: 0, backdrop: 0, radius: 0.0,
+    }
+}
+
+fn is_focusable(prim: u8, role: u8) -> bool {
+    return prim == PRIM_INPUT || role == ROLE_TEXT_BOX || role == ROLE_BUTTON ||
+           role == ROLE_OPTION || role == ROLE_LINK || role == ROLE_LIST_ITEM
+}
+
+// ---------------------------------------------------------------------------
+// HostPagedNodeMap O(1) lookup + sparse extreme-ID fallback
+// ---------------------------------------------------------------------------
+
+fn map_lookup_slot(st: SceneCoreRaw, id: u32) -> u32 {
+    if id == 0 { return 0 }
+    if id < FAST_ID_LIMIT {
+        if st.pages_dir_ptr == 0 { return 0 }
+        let page_idx = (id >> PAGE_SHIFT) as usize
+        let page_ptr = unsafe { ptr_load[usize](builtin.lossy_to[i64](st.pages_dir_ptr.wrapping_add(page_idx.wrapping_mul(8))), 0) }
+        if page_ptr == 0 { return 0 }
+        let slot_in_page = (id & PAGE_MASK) as usize
+        return unsafe { ptr_load[u32](builtin.lossy_to[i64](page_ptr.wrapping_add(slot_in_page.wrapping_mul(4))), 0) }
+    }
+    let mut i: i64 = 0
+    while i < st.sparse_ids.len() {
+        let k = st.sparse_ids.get(i) ?? 0
+        if k == id {
+            return st.sparse_slots.get(i) ?? 0
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn map_set_slot(mut st: SceneCoreRaw, id: u32, slot_plus_1: u32) -> SceneCoreRaw {
+    if id == 0 { return st }
+    if id < FAST_ID_LIMIT {
+        let page_idx = (id >> PAGE_SHIFT) as usize
+        let dir_off = page_idx.wrapping_mul(8)
+        let mut page_ptr = unsafe { ptr_load[usize](builtin.lossy_to[i64](st.pages_dir_ptr.wrapping_add(dir_off)), 0) }
+        if page_ptr == 0 {
+            if slot_plus_1 == 0 { return st }
+            page_ptr = unsafe { kova_pal_calloc(PAGE_SLOTS, 4) }
+            unsafe { ptr_store[usize](builtin.lossy_to[i64](st.pages_dir_ptr.wrapping_add(dir_off)), 0, page_ptr) }
+        }
+        let slot_off = ((id & PAGE_MASK) as usize).wrapping_mul(4)
+        unsafe { ptr_store[u32](builtin.lossy_to[i64](page_ptr.wrapping_add(slot_off)), 0, slot_plus_1) }
+        return st
+    }
+    let mut i: i64 = 0
+    while i < st.sparse_ids.len() {
+        let k = st.sparse_ids.get(i) ?? 0
+        if k == id {
+            let _ = st.sparse_slots.set(i, slot_plus_1)
+            return st
+        }
+        i = i + 1
+    }
+    if slot_plus_1 != 0 {
+        st.sparse_ids.push(id)
+        st.sparse_slots.push(slot_plus_1)
+    }
+    return st
+}

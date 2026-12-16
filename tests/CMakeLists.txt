@@ -69,6 +69,8 @@ add_test(NAME kova_supervisor_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 set_tests_properties(kova_supervisor_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
 add_test(NAME kova_app_scopes_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_app_scopes.kova")
+add_test(NAME kova_app_mcp_host_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_app_mcp_host.kova")
 add_test(NAME kova_desktop_sdk_contract_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_desktop_sdk_contract.kova")
 add_test(NAME kova_appkit_host_contract_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
@@ -107,6 +109,9 @@ add_test(NAME kova_ui_clock_controller_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 add_test(NAME kova_ui_kov1515_guards_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_kov1515_guards.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+add_test(NAME kova_ui_rendertape_color_token_themes_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_rendertape_color_token_themes.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 add_test(NAME kova_ui_fmt_lint_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_fmt_lint.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
@@ -115,6 +120,7 @@ add_test(NAME test_ui_package_cli COMMAND "${KOVA_UI_KOVA_BIN}" run
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 set_tests_properties(
     kova_app_scopes_tests
+    kova_app_mcp_host_tests
     kova_desktop_sdk_contract_tests
     kova_appkit_host_contract_tests
     kova_unified_input_ime_tests
@@ -130,6 +136,7 @@ set_tests_properties(
     kova_pure_tui_workbench_tests
     kova_ui_clock_controller_tests
     kova_ui_kov1515_guards_tests
+    kova_ui_rendertape_color_token_themes_tests
     kova_ui_fmt_lint_tests
     test_ui_package_cli
     PROPERTIES

@@ -1,0 +1,210 @@
+//! Isolated Legacy MCP `2025-06-18` Adapter.
+//!
+//! Strictly separates legacy `initialize` handshake state from the stateless
+//! primary `2026-07-28` profile. Shares the underlying `AppMcpHost[S]` allowlist,
+//! principal scoping, write approval hook, opaque handle registry, budgets, and audit.
+package x.app.mcp.legacy
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import x.app.mcp.protocol.{
+    ProtocolReply, error_to_http_status, format_rpc_error, format_rpc_result,
+    format_tools_list_json, json_field_i64, json_field_raw, json_field_string, parse_rpc_request,
+}
+import x.app.mcp.registry.{AppMcpHost}
+import x.app.mcp.types.{
+    CallContext, CancelFlag, MCP_PROTOCOL_LEGACY_2025_06_18, McpError, Principal,
+    ProtocolProfile, ToolOutput, compute_deadline_ns, mcp_monotonic_now_ns,
+}
+
+struct LegacyState {
+    initialized: bool,
+    client_name: String,
+}
+
+pub struct LegacyMcpAdapter[S] {
+    pub host: AppMcpHost[S],
+    state: Vec[LegacyState],
+}
+
+fn format_legacy_tool_output(out: ToolOutput) -> String {
+    let mut b = JsonBuilder.new()
+    defer b.close()
+    b.begin_object()
+    b.field_bool("isError", out.is_error)
+    b.begin_field_array("content")
+    b.begin_object()
+    b.field_str("type", "text")
+    b.field_str("text", if out.text != "" { out.text } else { out.structured_json })
+    b.end_object()
+    b.end_array()
+    if out.structured_json != "" {
+        b.field_raw("structuredContent", out.structured_json)
+    }
+    b.end_object()
+    return b.finish()
+}
+
+impl[S] LegacyMcpAdapter[S] {
+    pub fn create(host: AppMcpHost[S]) -> LegacyMcpAdapter[S] {
+        let st = Vec[LegacyState].with_capacity(1)
+        st.push(LegacyState { initialized: false, client_name: "" })
+        return LegacyMcpAdapter[S] { host: host, state: st }
+    }
+
+    pub fn is_initialized(self) -> bool {
+        return self.state.index_get(0).initialized
+    }
+
+    @io
+    pub fn handle_request(self, principal: Principal, raw_json: String, cancel: CancelFlag) -> ProtocolReply {
+        let req = parse_rpc_request(raw_json) catch err {
+            return ProtocolReply {
+                has_response: true,
+                http_status: error_to_http_status(err),
+                json_body: format_rpc_error("null", err),
+                is_protocol_error: true,
+                error_kind: err.kind,
+            }
+        }
+
+        // Handle legacy initialized notification without emitting a response.
+        if req.method == "notifications/initialized" || !req.has_id {
+            return ProtocolReply {
+                has_response: false,
+                http_status: 202,
+                json_body: "",
+                is_protocol_error: false,
+                error_kind: "",
+            }
+        }
+
+        if req.method == "initialize" {
+            let cinfo = json_field_raw(req.params_raw, "clientInfo") ?? "{}"
+            let client_name = json_field_string(cinfo, "name") ?? ""
+            let mut st = self.state.index_get(0)
+            st.initialized = true
+            st.client_name = client_name
+            let _ = self.state.set(0, st)
+
+            let mut b = JsonBuilder.new()
+            defer b.close()
+            b.begin_object()
+            b.field_str("protocolVersion", MCP_PROTOCOL_LEGACY_2025_06_18)
+            b.begin_field_object("capabilities")
+            b.begin_field_object("tools")
+            b.end_object()
+            b.end_object()
+            b.begin_field_object("serverInfo")
+            b.field_str("name", self.host.server_name)
+            b.field_str("version", self.host.server_version)
+            b.end_object()
+            b.end_object()
+            return ProtocolReply {
+                has_response: true,
+                http_status: 200,
+                json_body: format_rpc_result(req.id_raw, b.finish()),
+                is_protocol_error: false,
+                error_kind: "",
+            }
+        }
+
+        if req.method == "ping" {
+            return ProtocolReply {
+                has_response: true,
+                http_status: 200,
+                json_body: format_rpc_result(req.id_raw, "{}"),
+                is_protocol_error: false,
+                error_kind: "",
+            }
+        }
+
+        // Legacy 2025-06-18 strictly requires initialize before tools/list or tools/call.
+        if !self.is_initialized() {
+            let err = McpError.not_initialized("legacy 2025-06-18 adapter requires initialize before " + req.method)
+            return ProtocolReply {
+                has_response: true,
+                http_status: 400,
+                json_body: format_rpc_error(req.id_raw, err),
+                is_protocol_error: true,
+                error_kind: err.kind,
+            }
+        }
+
+        if req.method == "tools/list" {
+            let specs = self.host.list_tools_for(principal)
+            defer specs.destroy()
+            return ProtocolReply {
+                has_response: true,
+                http_status: 200,
+                json_body: format_rpc_result(req.id_raw, format_tools_list_json(specs, "")),
+                is_protocol_error: false,
+                error_kind: "",
+            }
+        }
+
+        if req.method == "tools/call" {
+            let tool_name = json_field_string(req.params_raw, "name") ?? ""
+            if tool_name == "" {
+                let err = McpError.invalid_params("tools/call requires params.name")
+                return ProtocolReply {
+                    has_response: true,
+                    http_status: error_to_http_status(err),
+                    json_body: format_rpc_error(req.id_raw, err),
+                    is_protocol_error: true,
+                    error_kind: err.kind,
+                }
+            }
+            let args_raw = json_field_raw(req.params_raw, "arguments") ?? "{}"
+            let meta_raw = json_field_raw(req.params_raw, "_meta") ?? "{}"
+            let client_timeout_ms = json_field_i64(meta_raw, "timeoutMs")
+            let approval_tok = json_field_string(meta_raw, "approvalToken") ?? ""
+            let now_ns = mcp_monotonic_now_ns()
+            let deadline_ns = compute_deadline_ns(now_ns, self.host.default_budget, client_timeout_ms)
+            let ctx = CallContext {
+                request_id: req.id_raw,
+                principal: principal,
+                profile: ProtocolProfile.Legacy2025_06_18,
+                started_ns: now_ns,
+                deadline_ns: deadline_ns,
+                budget: self.host.default_budget,
+                cancel: cancel,
+                approval_token: approval_tok,
+            }
+            match self.host.invoke_tool(ctx, tool_name, args_raw) {
+                Ok(out) => {
+                    return ProtocolReply {
+                        has_response: true,
+                        http_status: 200,
+                        json_body: format_rpc_result(req.id_raw, format_legacy_tool_output(out)),
+                        is_protocol_error: false,
+                        error_kind: "",
+                    }
+                },
+                Err(err) => {
+                    return ProtocolReply {
+                        has_response: true,
+                        http_status: error_to_http_status(err),
+                        json_body: format_rpc_error(req.id_raw, err),
+                        is_protocol_error: true,
+                        error_kind: err.kind,
+                    }
+                },
+            }
+        }
+
+        // `server/discover` is intentionally NOT exposed on the legacy 2025-06-18 adapter.
+        let err = McpError.method_not_found("unknown legacy method: " + req.method)
+        return ProtocolReply {
+            has_response: true,
+            http_status: 404,
+            json_body: format_rpc_error(req.id_raw, err),
+            is_protocol_error: true,
+            error_kind: err.kind,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.state.destroy()
+    }
+}

@@ -1,0 +1,449 @@
+//! Pure-Kova `kova ui build --target=web-drawn` Fast Packager (KOV-1618).
+//!
+//! Orchestrates:
+//!   1. `wasm32-unknown-unknown` Release compilation with `--gc-sections`
+//!      and DWARF/symbol stripping (preserving unstripped debug sidecar outside
+//!      the production `.wasm` payload).
+//!   2. Optional `wasm-opt -Oz` pass when available in PATH (with deterministic
+//!      build toggle).
+//!   3. SHA-256 short-hash fingerprinted immutable artifacts:
+//!      `app.<hash>.wasm`, `app.<hash>.wasm.br`, `app.<hash>.wasm.gz`,
+//!      `runtime.<hash>.mjs`, plus tree-shaken `@kova-pl/ui-web-runtime` modules.
+//!   4. Zero-waterfall `< 8 KiB` inline-skeleton `index.html` with
+//!      `<link rel="preload" as="fetch" type="application/wasm" crossorigin>`,
+//!      0 default font requests, and `cdn-headers.json` immutable cache manifest.
+
+package x.tooling.web_drawn_pack
+
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64}
+import std.text.{byte_len}
+import x.pal.sys.{
+    fs_copy, fs_is_dir, fs_is_file, fs_mkdir_p, fs_read_text, fs_remove_all, fs_write_text,
+    sb_byte, sb_finish, sb_new, sb_str,
+}
+import x.tooling.fmt.{
+    json_quote_str, make_scratch_dir, path_basename, path_dirname, path_stem,
+    read_raw_file_bytes, resolve_in_path, run_cmd, str_slice, tl_path_join, tl_resolve_kova_bin,
+    tl_str_starts_with,
+}
+import x.view_backend.view_hir.{sha256_hex_vec}
+
+pub const WEB_DRAWN_TOTAL_BUDGET_BYTES: i64 = 563200
+pub const WEB_DRAWN_WASM_BR_BUDGET_BYTES: i64 = 460800
+pub const WEB_DRAWN_HTML_SHELL_BUDGET_BYTES: i64 = 8192
+pub const WEB_DRAWN_GLUE_BUDGET_BYTES: i64 = 35840
+
+pub struct WebDrawnBuildOptions {
+    pub source_path: String,
+    pub out_dir: String,
+    pub kova_bin: String,
+    pub repo_root: String,
+    pub title: String,
+    pub data_url: String,
+    pub theme: String,
+    pub deterministic: bool,
+    pub use_wasm_opt: bool,
+    pub emit_debug_sidecar: bool,
+    pub include_shader: bool,
+    pub include_a11y: bool,
+    pub include_agent: bool,
+    pub include_transfer: bool,
+}
+
+pub struct WebDrawnBuildOutcome {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub wasm_file: String,
+    pub runtime_file: String,
+    pub manifest_path: String,
+    pub cdn_headers_path: String,
+}
+
+pub fn default_web_drawn_options(
+    source_path: String,
+    out_dir: String,
+    kova_bin: String,
+    repo_root: String,
+) -> WebDrawnBuildOptions {
+    let target_dir = if out_dir != "" { out_dir } else { "kova-out/web-drawn" }
+    let title = if fs_is_dir(source_path) {
+        path_basename(source_path)
+    } else {
+        path_stem(source_path)
+    }
+    return WebDrawnBuildOptions {
+        source_path: source_path,
+        out_dir: target_dir,
+        kova_bin: kova_bin,
+        repo_root: repo_root,
+        title: if title != "" { title } else { "Kova UI" },
+        data_url: "",
+        theme: "dark",
+        deterministic: true,
+        use_wasm_opt: true,
+        emit_debug_sidecar: true,
+        include_shader: false,
+        include_a11y: false,
+        include_agent: false,
+        include_transfer: false,
+    }
+}
+
+fn short_hash_12(hex64: String) -> String {
+    if byte_len(hex64) <= 12 {
+        return hex64
+    }
+    return str_slice(hex64, 0, 12)
+}
+
+fn hash_file_short12(path: String) -> Result[String, String] {
+    let Some(raw) = read_raw_file_bytes(path) else {
+        return Err("cannot read file for hashing: " + path)
+    }
+    let hex = sha256_hex_vec(raw)
+    return Ok(short_hash_12(hex))
+}
+
+fn file_byte_size(path: String) -> i64 {
+    let Some(raw) = read_raw_file_bytes(path) else {
+        return -1
+    }
+    let n = raw.len()
+    return n
+}
+
+fn find_runtime_asset(repo_root: String, filename: String) -> String {
+    let rel = tl_path_join("web/runtime", filename)
+    if repo_root != "" {
+        let cand = tl_path_join(repo_root, rel)
+        if fs_is_file(cand) {
+            return cand
+        }
+    }
+    if fs_is_file(rel) {
+        return rel
+    }
+    return ""
+}
+
+fn compress_gzip_deterministic(src_path: String, dst_path: String) -> bool {
+    let py = resolve_in_path("python3")
+    if py != "" {
+        let mut args = Vec[String].new()
+        args.push("-c")
+        args.push(
+            "import gzip,sys;from pathlib import Path;" +
+            "Path(sys.argv[2]).write_bytes(gzip.compress(Path(sys.argv[1]).read_bytes(),compresslevel=9,mtime=0))",
+        )
+        args.push(src_path)
+        args.push(dst_path)
+        let res = run_cmd(py, args, "")
+        if res.code == 0 && fs_is_file(dst_path) {
+            return true
+        }
+    }
+    let gz = resolve_in_path("gzip")
+    if gz != "" {
+        let mut args = Vec[String].new()
+        args.push("-9")
+        args.push("-n")
+        args.push("-c")
+        args.push(src_path)
+        let res = run_cmd(gz, args, "")
+        if res.code == 0 {
+            return fs_write_text(dst_path, res.stdout, false)
+        }
+    }
+    return false
+}
+
+fn compress_brotli_q11(src_path: String, dst_path: String) -> bool {
+    let br = resolve_in_path("brotli")
+    if br != "" {
+        let mut args = Vec[String].new()
+        args.push("-q")
+        args.push("11")
+        args.push("-f")
+        args.push("-o")
+        args.push(dst_path)
+        args.push(src_path)
+        let res = run_cmd(br, args, "")
+        if res.code == 0 && fs_is_file(dst_path) {
+            return true
+        }
+    }
+    let py = resolve_in_path("python3")
+    if py != "" {
+        let mut args = Vec[String].new()
+        args.push("-c")
+        args.push(
+            "import brotli,sys;from pathlib import Path;" +
+            "Path(sys.argv[2]).write_bytes(brotli.compress(Path(sys.argv[1]).read_bytes(),quality=11))",
+        )
+        args.push(src_path)
+        args.push(dst_path)
+        let res = run_cmd(py, args, "")
+        if res.code == 0 && fs_is_file(dst_path) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn render_web_drawn_index_html(
+    title: String,
+    wasm_file: String,
+    runtime_file: String,
+    data_url: String,
+    theme: String,
+) -> String {
+    let is_light = theme == "light"
+    let bg = if is_light { "#f8fafc" } else { "#0b0d10" }
+    let bar_bg = if is_light { "#e2e8f0" } else { "#141920" }
+    let fg = if is_light { "#0f172a" } else { "#e2e8f0" }
+    let boot_cfg = if data_url != "" {
+        "{wasmUrl:" + json_quote_str("./" + wasm_file) + ",dataUrl:" + json_quote_str(data_url) + "}"
+    } else {
+        "{wasmUrl:" + json_quote_str("./" + wasm_file) + "}"
+    }
+    let b = sb_new()
+    sb_str(b, "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    sb_str(b, "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    sb_str(b, "<title>" + title + "</title>")
+    sb_str(b, "<link rel=\"preload\" as=\"fetch\" type=\"application/wasm\" href=\"./" + wasm_file + "\" crossorigin>")
+    sb_str(b, "<link rel=\"modulepreload\" href=\"./" + runtime_file + "\">")
+    sb_str(b, "<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:" + bg + ";color:" + fg + ";font-family:system-ui,-apple-system,sans-serif}#kova-canvas{display:block;width:100%;height:100%;opacity:0;transition:opacity 80ms linear}#kova-skeleton{position:fixed;inset:0;display:flex;flex-direction:column;background:" + bg + ";z-index:1}#kova-skel-bar{height:40px;background:" + bar_bg + ";border-bottom:1px solid rgba(128,128,128,.16)}#kova-skel-body{flex:1;padding:16px}</style>")
+    sb_str(b, "</head><body><div id=\"kova-skeleton\" data-kova-skeleton=\"true\" role=\"status\" aria-label=\"Loading\"><div id=\"kova-skel-bar\"></div><div id=\"kova-skel-body\"></div></div>")
+    sb_str(b, "<canvas id=\"kova-canvas\" tabindex=\"0\"></canvas>")
+    sb_str(b, "<script type=\"module\">import{bootWebDrawn}from\"./" + runtime_file + "\";bootWebDrawn(" + boot_cfg + ");</script>")
+    sb_str(b, "</body></html>\n")
+    return sb_finish(b)
+}
+
+pub fn render_web_drawn_cdn_headers(
+    wasm_file: String,
+    runtime_file: String,
+    copied_modules: Vec[String],
+) -> String {
+    let b = sb_new()
+    sb_str(b, "{\n")
+    sb_str(b, "  \"schema\": \"kova.ui.web_drawn.cdn_headers.v1\",\n")
+    sb_str(b, "  \"immutableCacheControl\": \"public, max-age=31536000, immutable\",\n")
+    sb_str(b, "  \"wasmContentType\": \"application/wasm\",\n")
+    sb_str(b, "  \"rules\": [\n")
+    sb_str(b, "    {\"path\": \"/index.html\", \"headers\": {\"Cache-Control\": \"no-cache\", \"Content-Type\": \"text/html; charset=utf-8\"}},\n")
+    sb_str(b, "    {\"path\": " + json_quote_str("/" + wasm_file) + ", \"headers\": {\"Cache-Control\": \"public, max-age=31536000, immutable\", \"Content-Type\": \"application/wasm\", \"Cross-Origin-Resource-Policy\": \"cross-origin\"}},\n")
+    sb_str(b, "    {\"path\": " + json_quote_str("/" + wasm_file + ".br") + ", \"headers\": {\"Cache-Control\": \"public, max-age=31536000, immutable\", \"Content-Type\": \"application/wasm\", \"Content-Encoding\": \"br\", \"Cross-Origin-Resource-Policy\": \"cross-origin\"}},\n")
+    sb_str(b, "    {\"path\": " + json_quote_str("/" + wasm_file + ".gz") + ", \"headers\": {\"Cache-Control\": \"public, max-age=31536000, immutable\", \"Content-Type\": \"application/wasm\", \"Content-Encoding\": \"gzip\", \"Cross-Origin-Resource-Policy\": \"cross-origin\"}},\n")
+    sb_str(b, "    {\"path\": " + json_quote_str("/" + runtime_file) + ", \"headers\": {\"Cache-Control\": \"public, max-age=31536000, immutable\", \"Content-Type\": \"text/javascript; charset=utf-8\"}}")
+    let mut i: i64 = 0
+    while i < copied_modules.len() {
+        let m = copied_modules.index_get(i)
+        sb_str(b, ",\n    {\"path\": " + json_quote_str("/" + m) + ", \"headers\": {\"Cache-Control\": \"public, max-age=31536000, immutable\", \"Content-Type\": \"text/javascript; charset=utf-8\"}}")
+        i = i + 1
+    }
+    sb_str(b, "\n  ]\n}\n")
+    return sb_finish(b)
+}
+
+@io
+pub fn build_web_drawn_bundle(opts: WebDrawnBuildOptions) -> WebDrawnBuildOutcome {
+    let bin = if opts.kova_bin != "" { opts.kova_bin } else { tl_resolve_kova_bin("") }
+    let out_dir = if opts.out_dir != "" { opts.out_dir } else { "kova-out/web-drawn" }
+    if !fs_mkdir_p(out_dir) {
+        return WebDrawnBuildOutcome {
+            exit_code: 1, stdout: "", stderr: "kova-ui: cannot create output directory " + out_dir + "\n",
+            wasm_file: "", runtime_file: "", manifest_path: "", cdn_headers_path: "",
+        }
+    }
+
+    let scratch = make_scratch_dir(out_dir)
+    let raw_wasm = tl_path_join(scratch, "app.raw.wasm")
+    let prod_wasm = tl_path_join(scratch, "app.prod.wasm")
+
+    // Step 1: Release wasm32 freestanding compile with --gc-sections.
+    let mut build_args = Vec[String].new()
+    build_args.push("build")
+    build_args.push(opts.source_path)
+    build_args.push("--target=wasm32-unknown-unknown")
+    build_args.push("--release")
+    build_args.push("--gc-sections")
+    build_args.push("-o")
+    build_args.push(raw_wasm)
+    let build_res = run_cmd(bin, build_args, "")
+    if build_res.code != 0 || !fs_is_file(raw_wasm) {
+        let _ = fs_remove_all(scratch)
+        return WebDrawnBuildOutcome {
+            exit_code: if build_res.code != 0 { build_res.code } else { 1 },
+            stdout: build_res.stdout,
+            stderr: build_res.stderr + "kova-ui: wasm32 release compilation failed for --target=web-drawn\n",
+            wasm_file: "", runtime_file: "", manifest_path: "", cdn_headers_path: "",
+        }
+    }
+
+    // Step 2: Strip debug/DWARF into sidecar and optionally run wasm-opt -Oz.
+    let mut used_wasm_opt = false
+    let wasm_opt_bin = if opts.use_wasm_opt { resolve_in_path("wasm-opt") } else { "" }
+    if wasm_opt_bin != "" {
+        let mut opt_args = Vec[String].new()
+        opt_args.push("-Oz")
+        opt_args.push("--strip-debug")
+        opt_args.push("--strip-producers")
+        opt_args.push("--vacuum")
+        if opts.deterministic {
+            opt_args.push("--converge")
+        }
+        opt_args.push(raw_wasm)
+        opt_args.push("-o")
+        opt_args.push(prod_wasm)
+        let opt_res = run_cmd(wasm_opt_bin, opt_args, "")
+        if opt_res.code == 0 && fs_is_file(prod_wasm) {
+            used_wasm_opt = true
+        } else {
+            let _ = fs_copy(raw_wasm, prod_wasm)
+        }
+    } else {
+        let _ = fs_copy(raw_wasm, prod_wasm)
+    }
+
+    // Step 3: SHA-256 fingerprint immutable artifacts + .br/.gz pre-compression.
+    let wasm_hash = hash_file_short12(prod_wasm) catch err {
+        let _ = fs_remove_all(scratch)
+        return WebDrawnBuildOutcome {
+            exit_code: 1, stdout: "", stderr: "kova-ui: " + err + "\n",
+            wasm_file: "", runtime_file: "", manifest_path: "", cdn_headers_path: "",
+        }
+    }
+    let wasm_file = "app." + wasm_hash + ".wasm"
+    let wasm_dest = tl_path_join(out_dir, wasm_file)
+    if !fs_copy(prod_wasm, wasm_dest) {
+        let _ = fs_remove_all(scratch)
+        return WebDrawnBuildOutcome {
+            exit_code: 1, stdout: "", stderr: "kova-ui: cannot copy " + wasm_file + "\n",
+            wasm_file: "", runtime_file: "", manifest_path: "", cdn_headers_path: "",
+        }
+    }
+    if opts.emit_debug_sidecar {
+        let debug_dir = tl_path_join(out_dir, "debug")
+        let _ = fs_mkdir_p(debug_dir)
+        let _ = fs_copy(raw_wasm, tl_path_join(debug_dir, "app." + wasm_hash + ".debug.wasm"))
+    }
+    let _ = compress_brotli_q11(wasm_dest, wasm_dest + ".br")
+    let _ = compress_gzip_deterministic(wasm_dest, wasm_dest + ".gz")
+
+    // Step 4: Tree-shaken copy of @kova-pl/ui-web-runtime modules.
+    let boot_src = find_runtime_asset(opts.repo_root, "kova-ui-boot.mjs")
+    if boot_src == "" {
+        let _ = fs_remove_all(scratch)
+        return WebDrawnBuildOutcome {
+            exit_code: 1, stdout: "", stderr: "kova-ui: missing web/runtime/kova-ui-boot.mjs\n",
+            wasm_file: "", runtime_file: "", manifest_path: "", cdn_headers_path: "",
+        }
+    }
+    let rt_hash = hash_file_short12(boot_src) catch err {
+        let _ = fs_remove_all(scratch)
+        return WebDrawnBuildOutcome {
+            exit_code: 1, stdout: "", stderr: "kova-ui: " + err + "\n",
+            wasm_file: "", runtime_file: "", manifest_path: "", cdn_headers_path: "",
+        }
+    }
+    let runtime_file = "runtime." + rt_hash + ".mjs"
+    if !fs_copy(boot_src, tl_path_join(out_dir, runtime_file)) {
+        let _ = fs_remove_all(scratch)
+        return WebDrawnBuildOutcome {
+            exit_code: 1, stdout: "", stderr: "kova-ui: cannot copy " + runtime_file + "\n",
+            wasm_file: "", runtime_file: "", manifest_path: "", cdn_headers_path: "",
+        }
+    }
+
+    let mut core_mods = Vec[String].new()
+    core_mods.push("kova-ui-wasm-mem.mjs")
+    core_mods.push("kova-ui-surface.mjs")
+    core_mods.push("kova-ui-text-pal.mjs")
+    core_mods.push("kova-ui-ime.mjs")
+
+    let mut copied = Vec[String].new()
+    let mut ci: i64 = 0
+    while ci < core_mods.len() {
+        let m = core_mods.index_get(ci)
+        let src = find_runtime_asset(opts.repo_root, m)
+        if src == "" || !fs_copy(src, tl_path_join(out_dir, m)) {
+            let _ = fs_remove_all(scratch)
+            return WebDrawnBuildOutcome {
+                exit_code: 1, stdout: "", stderr: "kova-ui: cannot copy runtime module " + m + "\n",
+                wasm_file: "", runtime_file: "", manifest_path: "", cdn_headers_path: "",
+            }
+        }
+        copied.push(m)
+        ci = ci + 1
+    }
+
+    // Optional lazy modules copied only on demand (tree-shaken out of first paint).
+    let mut lazy_mods = Vec[String].new()
+    if opts.include_shader { lazy_mods.push("kova-ui-shader.mjs") }
+    if opts.include_a11y { lazy_mods.push("kova-ui-a11y.mjs") }
+    if opts.include_agent { lazy_mods.push("kova-ui-agent.mjs") }
+    if opts.include_transfer { lazy_mods.push("web_transfer.mjs") }
+    let mut li: i64 = 0
+    while li < lazy_mods.len() {
+        let m = lazy_mods.index_get(li)
+        let src = find_runtime_asset(opts.repo_root, m)
+        if src != "" && fs_copy(src, tl_path_join(out_dir, m)) {
+            copied.push(m)
+        }
+        li = li + 1
+    }
+
+    // Step 5: Emit < 8 KiB zero-waterfall index.html, cdn-headers.json & manifest.
+    let html = render_web_drawn_index_html(opts.title, wasm_file, runtime_file, opts.data_url, opts.theme)
+    if !fs_write_text(tl_path_join(out_dir, "index.html"), html, false) {
+        let _ = fs_remove_all(scratch)
+        return WebDrawnBuildOutcome {
+            exit_code: 1, stdout: "", stderr: "kova-ui: cannot write index.html\n",
+            wasm_file: "", runtime_file: "", manifest_path: "", cdn_headers_path: "",
+        }
+    }
+
+    let cdn_headers = render_web_drawn_cdn_headers(wasm_file, runtime_file, copied)
+    let cdn_headers_path = tl_path_join(out_dir, "cdn-headers.json")
+    let _ = fs_write_text(cdn_headers_path, cdn_headers, false)
+
+    let wasm_raw_sz = file_byte_size(wasm_dest)
+    let wasm_br_sz = file_byte_size(wasm_dest + ".br")
+    let wasm_gz_sz = file_byte_size(wasm_dest + ".gz")
+    let mb = sb_new()
+    sb_str(mb, "{\n")
+    sb_str(mb, "  \"schema\": \"kova.ui.web_drawn.manifest.v1\",\n")
+    sb_str(mb, "  \"target\": \"web-drawn\",\n")
+    sb_str(mb, "  \"deterministic\": " + (if opts.deterministic { "true" } else { "false" }) + ",\n")
+    sb_str(mb, "  \"wasm_opt_applied\": " + (if used_wasm_opt { "true" } else { "false" }) + ",\n")
+    sb_str(mb, "  \"entry_html\": \"index.html\",\n")
+    sb_str(mb, "  \"wasm\": " + json_quote_str(wasm_file) + ",\n")
+    sb_str(mb, "  \"wasm_br\": " + json_quote_str(wasm_file + ".br") + ",\n")
+    sb_str(mb, "  \"wasm_gz\": " + json_quote_str(wasm_file + ".gz") + ",\n")
+    sb_str(mb, "  \"wasm_sha256_short\": " + json_quote_str(wasm_hash) + ",\n")
+    sb_str(mb, "  \"wasm_raw_bytes\": " + fmt_i64(wasm_raw_sz) + ",\n")
+    sb_str(mb, "  \"wasm_br_bytes\": " + fmt_i64(wasm_br_sz) + ",\n")
+    sb_str(mb, "  \"wasm_gz_bytes\": " + fmt_i64(wasm_gz_sz) + ",\n")
+    sb_str(mb, "  \"runtime\": " + json_quote_str(runtime_file) + ",\n")
+    sb_str(mb, "  \"runtime_sha256_short\": " + json_quote_str(rt_hash) + ",\n")
+    sb_str(mb, "  \"default_font_requests\": 0,\n")
+    sb_str(mb, "  \"cdn_headers\": \"cdn-headers.json\"\n")
+    sb_str(mb, "}\n")
+    let manifest_path = tl_path_join(out_dir, "web-drawn-manifest.json")
+    let _ = fs_write_text(manifest_path, sb_finish(mb), false)
+
+    let _ = fs_remove_all(scratch)
+    return WebDrawnBuildOutcome {
+        exit_code: 0,
+        stdout: "built web-drawn bundle -> " + out_dir + " (" + wasm_file + ", " + runtime_file + ")\n",
+        stderr: "",
+        wasm_file: wasm_file,
+        runtime_file: runtime_file,
+        manifest_path: manifest_path,
+        cdn_headers_path: cdn_headers_path,
+    }
+}
