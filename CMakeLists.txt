@@ -288,14 +288,15 @@ add_library(kova_ui STATIC
     "${KOVA_UNICODE_UAX_OBJ}"
     src/pal/render_pal.cpp
     src/pal/render_pal_codec.cpp
-    src/pal/sys_pal.c)
+    src/pal/sys_pal.c
+    src/ui_host/desktop_host_c_abi.cpp)
 target_include_directories(kova_ui PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:include>")
 target_compile_features(kova_ui PUBLIC cxx_std_20)
 if(_kova_canvas_backend STREQUAL "d2d")
     target_sources(kova_ui PRIVATE src/pal/render_pal_d2d.cpp src/pal/text_pal_dwrite.cpp)
     target_compile_definitions(kova_ui PUBLIC KOVA_UI_CANVAS_D2D=1)
     target_link_libraries(kova_ui PUBLIC "$<BUILD_INTERFACE:kova_ui_runtime>" "$<INSTALL_INTERFACE:KovaUI::Runtime>"
-        PRIVATE Threads::Threads d2d1 dwrite windowscodecs ole32 ${CMAKE_DL_LIBS})
+        PRIVATE Threads::Threads d2d1 dwrite windowscodecs ole32 user32 gdi32 dwmapi ${CMAKE_DL_LIBS})
 elseif(APPLE)
     target_sources(kova_ui PRIVATE src/pal/render_pal_cg.mm src/pal/text_pal_coretext.mm)
     set_source_files_properties(src/pal/render_pal_cg.mm src/pal/text_pal_coretext.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
