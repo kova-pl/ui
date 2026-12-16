@@ -1,0 +1,424 @@
+//! Generic Application Business Command Registry & MCP Host (`AppMcpHost[S]`).
+//!
+//! - Explicit tool allowlist (never auto-exposes arbitrary service methods)
+//! - Deterministic stable sorting & principal-scoped filtering for `tools/list`
+//! - Read vs Write effect enforcement: normal `Read` needs no approval;
+//!   `Write` requires application `WriteApprovalHook` (fail-closed; agent cannot self-approve)
+//! - Permission, deadline (monotonic, client can only shorten), cancel, budget, and audit hooks
+//! - Native code calls typed service `S` directly; registry is strictly for external discovery/invocation.
+package x.app.mcp.registry
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice}
+import x.app.mcp.handle.{HandleRegistry}
+import x.app.mcp.types.{
+    ApprovalDecision, AuditEvent, CallBudget, CallContext, EffectKind, McpError,
+    MutationIntent, Principal, ToolOutput, ToolSpec, escape_json_str, mcp_monotonic_now_ns,
+}
+
+pub type ToolHandler[S] = fn(S, CallContext, String) -> Result[ToolOutput, McpError]
+pub type WriteApprovalHook[S] = fn(S, CallContext, MutationIntent) -> ApprovalDecision
+pub type PermissionHook[S] = fn(S, Principal, ToolSpec) -> bool
+pub type AuditHook[S] = fn(S, AuditEvent) -> void
+
+struct RegisteredTool[S] {
+    spec: ToolSpec,
+    handler: ToolHandler[S],
+}
+
+struct Hooks[S] {
+    write_hook: Option[WriteApprovalHook[S]],
+    permission_hook: Option[PermissionHook[S]],
+    audit_hook: Option[AuditHook[S]],
+}
+
+pub struct AppMcpHost[S] {
+    pub server_name: String,
+    pub server_version: String,
+    pub service: S,
+    pub handles: HandleRegistry,
+    pub default_budget: CallBudget,
+    tools: Vec[RegisteredTool[S]],
+    allowlist: Vec[String],
+    hooks: Vec[Hooks[S]],
+    audit_log: Vec[AuditEvent],
+}
+
+fn str_less(a: String, b: String) -> bool {
+    let la = byte_len(a)
+    let lb = byte_len(b)
+    let min_len = if la < lb { la } else { lb }
+    let mut i: i64 = 0
+    while i < min_len {
+        let ca = byte_at(a, i)
+        let cb = byte_at(b, i)
+        if ca != cb { return ca < cb }
+        i += 1
+    }
+    return la < lb
+}
+
+impl[S] AppMcpHost[S] {
+    @io
+    pub fn create(server_name: String, server_version: String, service: S,
+                  budget: CallBudget) -> AppMcpHost[S] {
+        let handles = HandleRegistry.create(1)
+        return AppMcpHost[S].with_handles(server_name, server_version, service, budget, handles)
+    }
+
+    pub fn with_handles(server_name: String, server_version: String, service: S,
+                        budget: CallBudget, handles: HandleRegistry) -> AppMcpHost[S] {
+        let hooks = Vec[Hooks[S]].with_capacity(1)
+        hooks.push(Hooks[S] {
+            write_hook: None,
+            permission_hook: None,
+            audit_hook: None,
+        })
+        return AppMcpHost[S] {
+            server_name: server_name,
+            server_version: server_version,
+            service: service,
+            handles: handles,
+            default_budget: budget,
+            tools: Vec[RegisteredTool[S]].new(),
+            allowlist: Vec[String].new(),
+            hooks: hooks,
+            audit_log: Vec[AuditEvent].new(),
+        }
+    }
+
+    pub fn set_write_hook(self, hook: WriteApprovalHook[S]) -> void {
+        let mut h = self.hooks.index_get(0)
+        h.write_hook = Some(hook)
+        let _ = self.hooks.set(0, h)
+    }
+
+    pub fn set_permission_hook(self, hook: PermissionHook[S]) -> void {
+        let mut h = self.hooks.index_get(0)
+        h.permission_hook = Some(hook)
+        let _ = self.hooks.set(0, h)
+    }
+
+    pub fn set_audit_hook(self, hook: AuditHook[S]) -> void {
+        let mut h = self.hooks.index_get(0)
+        h.audit_hook = Some(hook)
+        let _ = self.hooks.set(0, h)
+    }
+
+    /// Register a tool WITHOUT exposing it. It only becomes discoverable and callable
+    /// once explicitly added to the allowlist via `allow_tool`.
+    pub fn register_tool(self, spec: ToolSpec, handler: ToolHandler[S]) -> void {
+        let full = spec.full_name()
+        let mut i: i64 = 0
+        while i < self.tools.len() {
+            if self.tools.index_get(i).spec.full_name() == full {
+                let _ = self.tools.set(i, RegisteredTool[S] { spec: spec, handler: handler })
+                return
+            }
+            i += 1
+        }
+        self.tools.push(RegisteredTool[S] { spec: spec, handler: handler })
+    }
+
+    /// Explicitly add a tool full name (`namespace.name`) to the allowlist.
+    pub fn allow_tool(self, full_name: String) -> void {
+        if self.is_allowlisted(full_name) { return }
+        self.allowlist.push(full_name)
+    }
+
+    /// Convenience helper to register and explicitly allowlist a tool in one step.
+    pub fn register_allowed_tool(self, spec: ToolSpec, handler: ToolHandler[S]) -> void {
+        let full = spec.full_name()
+        self.register_tool(spec, handler)
+        self.allow_tool(full)
+    }
+
+    pub fn is_allowlisted(self, full_name: String) -> bool {
+        let mut i: i64 = 0
+        while i < self.allowlist.len() {
+            if self.allowlist.index_get(i) == full_name { return true }
+            i += 1
+        }
+        return false
+    }
+
+    fn find_tool(self, full_name: String) -> Option[RegisteredTool[S]] {
+        let mut i: i64 = 0
+        while i < self.tools.len() {
+            let entry = self.tools.index_get(i)
+            if entry.spec.full_name() == full_name { return Some(entry) }
+            i += 1
+        }
+        return None
+    }
+
+    @io
+    fn is_permitted(self, principal: Principal, spec: ToolSpec) -> bool {
+        if !principal.has_scope(spec.required_scope) { return false }
+        let h = self.hooks.index_get(0)
+        if let Some(perm_fn) = h.permission_hook {
+            return perm_fn(self.service, principal, spec)
+        }
+        return true
+    }
+
+    /// Return allowlisted, principal-authorized tools in deterministic lexicographical order.
+    @io
+    pub fn list_tools_for(self, principal: Principal) -> Vec[ToolSpec] {
+        let result = Vec[ToolSpec].new()
+        let mut i: i64 = 0
+        while i < self.tools.len() {
+            let entry = self.tools.index_get(i)
+            if self.is_allowlisted(entry.spec.full_name()) && self.is_permitted(principal, entry.spec) {
+                result.push(entry.spec)
+            }
+            i += 1
+        }
+        // Deterministic insertion sort by full_name.
+        let mut a: i64 = 1
+        while a < result.len() {
+            let cur = result.index_get(a)
+            let cur_name = cur.full_name()
+            let mut b = a - 1
+            while b >= 0 && str_less(cur_name, result.index_get(b).full_name()) {
+                let _ = result.set(b + 1, result.index_get(b))
+                b -= 1
+            }
+            let _ = result.set(b + 1, cur)
+            a += 1
+        }
+        return result
+    }
+
+    /// Return distinct namespaces visible to the given principal, deterministically sorted.
+    @io
+    pub fn list_namespaces_for(self, principal: Principal) -> Vec[String] {
+        let specs = self.list_tools_for(principal)
+        defer specs.destroy()
+        let ns = Vec[String].new()
+        let mut i: i64 = 0
+        while i < specs.len() {
+            let cur = specs.index_get(i).namespace
+            if cur != "" {
+                let mut seen = false
+                let mut j: i64 = 0
+                while j < ns.len() {
+                    if ns.index_get(j) == cur { seen = true; break }
+                    j += 1
+                }
+                if !seen { ns.push(cur) }
+            }
+            i += 1
+        }
+        return ns
+    }
+
+    @io
+    fn record_audit(self, ev: AuditEvent) -> void {
+        self.audit_log.push(ev)
+        let h = self.hooks.index_get(0)
+        if let Some(audit_fn) = h.audit_hook {
+            audit_fn(self.service, ev)
+        }
+    }
+
+    pub fn audit_count(self) -> i64 {
+        return self.audit_log.len()
+    }
+
+    pub fn audit_at(self, index: i64) -> Option[AuditEvent] {
+        if index < 0 || index >= self.audit_log.len() { return None }
+        return Some(self.audit_log.index_get(index))
+    }
+
+    /// Enforce output row & byte budgets deterministically with explicit truncation metadata.
+    pub fn enforce_budget(self, mut output: ToolOutput, budget: CallBudget) -> ToolOutput {
+        let max_bytes = if budget.max_bytes > 0 { budget.max_bytes } else { self.default_budget.max_bytes }
+        let max_rows = if budget.max_rows > 0 { budget.max_rows } else { self.default_budget.max_rows }
+
+        if output.row_count > max_rows {
+            output.truncated = true
+            if output.truncation_reason == "" {
+                output.truncation_reason = "max_rows_exceeded"
+            }
+        }
+        let cur_bytes = byte_len(output.structured_json)
+        if cur_bytes > max_bytes {
+            let preview_cap = if max_bytes > 160 { max_bytes - 160 } else { 32 }
+            let preview_len = if cur_bytes < preview_cap { cur_bytes } else { preview_cap }
+            let preview = byte_slice(output.structured_json, 0, preview_len)
+            output.structured_json = "{\"truncated\":true,\"truncationReason\":\"max_bytes_exceeded\",\"maxBytes\":" +
+                fmt_i64(max_bytes) + ",\"originalBytes\":" + fmt_i64(cur_bytes) +
+                ",\"preview\":\"" + escape_json_str(preview) + "\"}"
+            output.truncated = true
+            output.truncation_reason = "max_bytes_exceeded"
+        }
+        return output
+    }
+
+    /// Invoke an allowlisted business command with full security, effect, deadline, cancel, budget, and audit checks.
+    @io
+    pub fn invoke_tool(self, ctx: CallContext, tool_name: String,
+                       arguments_json: String) -> Result[ToolOutput, McpError] {
+        let start_ns = mcp_monotonic_now_ns()
+
+        // 1. Check cancellation & monotonic deadline before dispatch.
+        if let Err(err) = ctx.check_active(start_ns) {
+            let outcome = if err.kind == "cancelled" { "cancelled" } else { "timeout" }
+            self.record_audit(AuditEvent {
+                request_id: ctx.request_id, principal: ctx.principal.subject,
+                method: "tools/call", tool_name: tool_name, effect: EffectKind.Read,
+                outcome: outcome, error_code: err.code, duration_us: 0,
+                row_count: 0, byte_count: 0, truncated: false,
+            })
+            return Err(err)
+        }
+
+        // 2. Explicit allowlist + registration check.
+        if !self.is_allowlisted(tool_name) {
+            let err = McpError.invalid_params("tool not allowlisted or unknown: " + tool_name)
+            self.record_audit(AuditEvent {
+                request_id: ctx.request_id, principal: ctx.principal.subject,
+                method: "tools/call", tool_name: tool_name, effect: EffectKind.Read,
+                outcome: "denied", error_code: err.code, duration_us: 0,
+                row_count: 0, byte_count: 0, truncated: false,
+            })
+            return Err(err)
+        }
+        let Some(entry) = self.find_tool(tool_name) else {
+            let err = McpError.invalid_params("tool not registered: " + tool_name)
+            self.record_audit(AuditEvent {
+                request_id: ctx.request_id, principal: ctx.principal.subject,
+                method: "tools/call", tool_name: tool_name, effect: EffectKind.Read,
+                outcome: "denied", error_code: err.code, duration_us: 0,
+                row_count: 0, byte_count: 0, truncated: false,
+            })
+            return Err(err)
+        }
+
+        // 3. Principal scope & custom permission hook check.
+        if !self.is_permitted(ctx.principal, entry.spec) {
+            let err = McpError.forbidden("principal lacks permission for tool: " + tool_name)
+            self.record_audit(AuditEvent {
+                request_id: ctx.request_id, principal: ctx.principal.subject,
+                method: "tools/call", tool_name: tool_name, effect: entry.spec.effect,
+                outcome: "denied", error_code: err.code, duration_us: 0,
+                row_count: 0, byte_count: 0, truncated: false,
+            })
+            return Err(err)
+        }
+
+        // 4. Write effect approval hook (fail-closed; request payload cannot self-approve).
+        if entry.spec.effect == EffectKind.Write {
+            let h = self.hooks.index_get(0)
+            let Some(write_fn) = h.write_hook else {
+                let err = McpError.approval_required("write tool requires configured approval policy: " + tool_name)
+                self.record_audit(AuditEvent {
+                    request_id: ctx.request_id, principal: ctx.principal.subject,
+                    method: "tools/call", tool_name: tool_name, effect: EffectKind.Write,
+                    outcome: "approval_denied", error_code: err.code, duration_us: 0,
+                    row_count: 0, byte_count: 0, truncated: false,
+                })
+                return Err(err)
+            }
+            let intent = MutationIntent {
+                tool_name: tool_name,
+                namespace: entry.spec.namespace,
+                principal_subject: ctx.principal.subject,
+                arguments_json: arguments_json,
+                approval_token: ctx.approval_token,
+                request_id: ctx.request_id,
+            }
+            match write_fn(self.service, ctx, intent) {
+                .Allow => {},
+                .RequireApproval(reason) => {
+                    let err = McpError.approval_required(reason)
+                    self.record_audit(AuditEvent {
+                        request_id: ctx.request_id, principal: ctx.principal.subject,
+                        method: "tools/call", tool_name: tool_name, effect: EffectKind.Write,
+                        outcome: "approval_denied", error_code: err.code, duration_us: 0,
+                        row_count: 0, byte_count: 0, truncated: false,
+                    })
+                    return Err(err)
+                },
+                .Deny(reason) => {
+                    let err = McpError.forbidden(reason)
+                    self.record_audit(AuditEvent {
+                        request_id: ctx.request_id, principal: ctx.principal.subject,
+                        method: "tools/call", tool_name: tool_name, effect: EffectKind.Write,
+                        outcome: "approval_denied", error_code: err.code, duration_us: 0,
+                        row_count: 0, byte_count: 0, truncated: false,
+                    })
+                    return Err(err)
+                },
+            }
+        }
+
+        // 5. Execute typed service handler and re-check cancellation & deadline.
+        let handler_fn = entry.handler
+        match handler_fn(self.service, ctx, arguments_json) {
+            Err(err) => {
+                let end_ns = mcp_monotonic_now_ns()
+                let dur_us = if end_ns > start_ns { (end_ns - start_ns) / 1000 } else { 0 }
+                if let Err(active_err) = ctx.check_active(end_ns) {
+                    let outcome = if active_err.kind == "cancelled" { "cancelled" } else { "timeout" }
+                    self.record_audit(AuditEvent {
+                        request_id: ctx.request_id, principal: ctx.principal.subject,
+                        method: "tools/call", tool_name: tool_name, effect: entry.spec.effect,
+                        outcome: outcome, error_code: active_err.code, duration_us: dur_us,
+                        row_count: 0, byte_count: 0, truncated: false,
+                    })
+                    return Err(active_err)
+                }
+                self.record_audit(AuditEvent {
+                    request_id: ctx.request_id, principal: ctx.principal.subject,
+                    method: "tools/call", tool_name: tool_name, effect: entry.spec.effect,
+                    outcome: "error", error_code: err.code, duration_us: dur_us,
+                    row_count: 0, byte_count: 0, truncated: false,
+                })
+                return Err(err)
+            },
+            Ok(raw_output) => {
+                let end_ns = mcp_monotonic_now_ns()
+                let dur_us = if end_ns > start_ns { (end_ns - start_ns) / 1000 } else { 0 }
+                if let Err(active_err) = ctx.check_active(end_ns) {
+                    let outcome = if active_err.kind == "cancelled" { "cancelled" } else { "timeout" }
+                    self.record_audit(AuditEvent {
+                        request_id: ctx.request_id, principal: ctx.principal.subject,
+                        method: "tools/call", tool_name: tool_name, effect: entry.spec.effect,
+                        outcome: outcome, error_code: active_err.code, duration_us: dur_us,
+                        row_count: 0, byte_count: 0, truncated: false,
+                    })
+                    return Err(active_err)
+                }
+                let mut bounded = self.enforce_budget(raw_output, ctx.budget)
+                if bounded.result_type == "" {
+                    bounded.result_type = entry.spec.result_type
+                }
+                let out_bytes = byte_len(bounded.structured_json)
+                let outcome = if bounded.is_error { "business_error" } else { "ok" }
+                self.record_audit(AuditEvent {
+                    request_id: ctx.request_id, principal: ctx.principal.subject,
+                    method: "tools/call", tool_name: tool_name, effect: entry.spec.effect,
+                    outcome: outcome, error_code: 0, duration_us: dur_us,
+                    row_count: bounded.row_count, byte_count: out_bytes, truncated: bounded.truncated,
+                })
+                return Ok(bounded)
+            },
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let handles = self.handles
+        let tools = self.tools
+        let allowlist = self.allowlist
+        let hooks = self.hooks
+        let audit_log = self.audit_log
+        handles.destroy()
+        tools.destroy()
+        allowlist.destroy()
+        hooks.destroy()
+        audit_log.destroy()
+    }
+}

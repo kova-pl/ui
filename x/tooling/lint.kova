@@ -5,6 +5,11 @@
 package x.tooling.lint
 
 import std.collections.{HashMap, Vec}
+import x.tooling.lint_rules.{
+    DeclSpan, UiDeclarations, NestedLiteral, LintField, PropsLiteral, DecodedString, LabelValue, slice_has_str, push_unique_str, upsert_const_label,
+    skip_group, find_declarations, props_literals_in_view, collect_fields, find_token_in_field,
+    find_props_literals, call_open, named_field, decode_string_token, empty_label, constant_path, path_name, static_label,
+}
 import std.fmt.{fmt_i64}
 import std.json.{JsonCursor}
 import std.math.{is_inf, is_nan}
@@ -21,6 +26,21 @@ import x.tooling.fmt.{
 
 extern "C" fn strtod(nptr: usize, endptr: usize) -> f64
 
+fn __lint_ro_slice[T](data: i64, count: i64) -> []T {
+    let base = if count == 0 { 0 } else { data }
+    let words: [2]usize = [builtin.lossy_to[usize](base), builtin.lossy_to[usize](count)]
+    let header = words[0..2]
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(header.as_ptr())) }
+    return unsafe { ptr_load[[]T](address, 0) }
+}
+
+fn __lint_vec_slice[T](v: Vec[T]) -> []T {
+    let n = v.len()
+    let s = v.as_slice()
+    let base = if n == 0 { 0 } else { unsafe { builtin.lossy_to[i64](builtin.addr(s.as_ptr())) } }
+    return __lint_ro_slice[T](base, n)
+}
+
 pub struct LintWarning {
     pub rule: String,
     pub code: String,
@@ -31,54 +51,9 @@ pub struct LintWarning {
     pub order: i64,
 }
 
-struct DeclSpan {
-    open: i64,
-    close: i64,
-}
-
-struct UiDeclarations {
-    views: Vec[DeclSpan],
-    props: Vec[DeclSpan],
-    suspending: HashMap[String, bool],
-}
-
-struct NestedLiteral {
-    open: i64,
-    close: i64,
-    name_index: i64,
-    depth: i64,
-}
-
-struct LintField {
-    name: i64,
-    first: i64,
-    end: i64,
-}
-
-struct PropsLiteral {
-    type_name: String,
-    owner_name: String,
-    type_index: i64,
-    open: i64,
-    close: i64,
-    fields: Vec[LintField],
-}
-
-struct DecodedString {
-    text: String,
-    formatted: bool,
-}
-
-struct LabelValue {
-    text: String,
-    token: i64,
-    present: bool,
-    literal: bool,
-}
-
 struct SensitiveFacts {
-    fields: HashMap[String, bool],
-    types: HashMap[String, bool],
+    fields: Vec[String],
+    types: Vec[String],
 }
 
 struct ImplRange {
@@ -88,7 +63,8 @@ struct ImplRange {
 }
 
 struct CallableIndex {
-    impl_methods: HashMap[String, HashMap[String, bool]],
+    impl_types: Vec[String],
+    impl_pairs: Vec[String],
     impls: Vec[ImplRange],
 }
 
@@ -109,393 +85,6 @@ struct StaticNumber {
     value: f64,
     offset: i64,
     length: i64,
-}
-
-fn skip_group(tokens: Vec[SourceToken], i: i64) -> i64 {
-    let m = tokens.index_get(i).match_idx
-    return if m >= 0 && m > i { m + 1 } else { i + 1 }
-}
-
-fn find_declarations(tokens: Vec[SourceToken]) -> UiDeclarations {
-    let views = Vec[DeclSpan].new()
-    let props = Vec[DeclSpan].new()
-    let suspending = HashMap[String, bool].new()
-    let mut is_view = false
-    let mut is_suspending = false
-    let n = tokens.len()
-    let mut i: i64 = 0
-    while i < n {
-        let tok = tokens.index_get(i)
-        let word = tok.text
-        if word == "@" && i + 1 < n {
-            i = i + 1
-            while i + 2 < n &&
-                (tokens.index_get(i + 1).text == "." || tokens.index_get(i + 1).text == "::") &&
-                token_kind_eq(tokens.index_get(i + 2).kind, SourceTokenKind.Word) {
-                i = i + 2
-            }
-            if tokens.index_get(i).text == "view" {
-                is_view = true
-            }
-            if tokens.index_get(i).text == "may_suspend" {
-                is_suspending = true
-            }
-            i = i + 1
-            if i < n && tokens.index_get(i).text == "(" {
-                i = skip_group(tokens, i)
-            }
-            continue
-        }
-        if word == "pub" || word == "extern" || token_kind_eq(tok.kind, SourceTokenKind.Literal) {
-            i = i + 1
-            continue
-        }
-        if (word == "fn" || word == "struct") && i + 1 < n &&
-            token_kind_eq(tokens.index_get(i + 1).kind, SourceTokenKind.Word) {
-            let name = tokens.index_get(i + 1).text
-            if word == "fn" && is_suspending {
-                let _ = suspending.insert(name, true)
-            }
-            let mut open = i + 2
-            while open < n {
-                let t = tokens.index_get(open).text
-                if t == "{" || t == "}" || t == ";" || t == "@" || t == "pub" ||
-                    t == "struct" || t == "fn" || t == "extern" {
-                    break
-                }
-                open = skip_group(tokens, open)
-            }
-            if open < n && tokens.index_get(open).text == "{" && tokens.index_get(open).match_idx >= 0 {
-                let close = tokens.index_get(open).match_idx
-                let decl = DeclSpan { open: open, close: close }
-                if word == "fn" && is_view {
-                    views.push(decl)
-                }
-                if word == "struct" && tl_str_ends_with(name, "Props") {
-                    props.push(decl)
-                }
-                i = close + 1
-            } else {
-                i = open
-            }
-        } else {
-            i = i + 1
-        }
-        is_view = false
-        is_suspending = false
-    }
-    return UiDeclarations { views: views, props: props, suspending: suspending }
-}
-
-fn is_view_props_ctx(w: String) -> bool {
-    return w == "(" || w == "[" || w == "," || w == "=" || w == ":" || w == "{" || w == "return" || w == "=>"
-}
-
-fn props_literals_in_view(tokens: Vec[SourceToken], view: DeclSpan) -> Vec[NestedLiteral] {
-    let literals = Vec[NestedLiteral].new()
-    let enclosing = Vec[i64].new()
-    let mut open = view.open + 1
-    while open < view.close {
-        let tok = tokens.index_get(open)
-        if tok.text == "{" && tok.match_idx >= 0 {
-            let mut head = open - 1
-            let mut ok = true
-            if tokens.index_get(head).text == "]" {
-                let bracket = tokens.index_get(head).match_idx
-                if bracket <= 0 {
-                    ok = false
-                } else {
-                    head = bracket - 1
-                }
-            }
-            if ok && head > 0 &&
-                token_kind_eq(tokens.index_get(head).kind, SourceTokenKind.Word) &&
-                tl_str_ends_with(tokens.index_get(head).text, "Props") &&
-                is_view_props_ctx(tokens.index_get(head - 1).text) {
-                while !enclosing.is_empty() && enclosing.index_get(enclosing.len() - 1) < open {
-                    let _ = enclosing.pop()
-                }
-                literals.push(NestedLiteral {
-                    open: open,
-                    close: tok.match_idx,
-                    name_index: head,
-                    depth: enclosing.len() + 1,
-                })
-                enclosing.push(tok.match_idx)
-            }
-        }
-        open = open + 1
-    }
-    return literals
-}
-
-fn collect_fields(tokens: Vec[SourceToken], open: i64, close: i64) -> Vec[LintField] {
-    let fields = Vec[LintField].new()
-    let mut first = open + 1
-    let mut i = first
-    while i < close {
-        if tokens.index_get(i).text == "," {
-            add_collected_field(tokens, fields, first, i)
-            first = i + 1
-            i = i + 1
-        } else {
-            i = skip_group(tokens, i)
-        }
-    }
-    add_collected_field(tokens, fields, first, close)
-    return fields
-}
-
-fn add_collected_field(
-    tokens: Vec[SourceToken],
-    fields: Vec[LintField],
-    mut first: i64,
-    end: i64,
-) -> void {
-    while first < end {
-        let t = tokens.index_get(first).text
-        if t == "pub" || t == "mut" || t == "own" {
-            first = first + 1
-        } else {
-            break
-        }
-    }
-    if first >= end || !token_kind_eq(tokens.index_get(first).kind, SourceTokenKind.Word) {
-        return
-    }
-    if first + 1 < end && tokens.index_get(first + 1).text == ":" {
-        fields.push(LintField { name: first, first: first + 2, end: end })
-    } else {
-        fields.push(LintField { name: first, first: first, end: first + 1 })
-    }
-}
-
-fn find_token_in_field(
-    tokens: Vec[SourceToken],
-    field: LintField,
-    word: String,
-    top_level: bool,
-) -> i64 {
-    let mut i = field.first
-    while i < field.end {
-        if tokens.index_get(i).text == word {
-            return i
-        }
-        i = if top_level { skip_group(tokens, i) } else { i + 1 }
-    }
-    return -1
-}
-
-fn find_props_literals(tokens: Vec[SourceToken], begin: i64, end: i64) -> Vec[PropsLiteral] {
-    let literals = Vec[PropsLiteral].new()
-    let n = tokens.len()
-    let mut i = begin
-    while i < end {
-        let tok = tokens.index_get(i)
-        if token_kind_eq(tok.kind, SourceTokenKind.Word) &&
-            tl_str_ends_with(tok.text, "Props") && i + 1 < n {
-            let mut open = i + 1
-            let o_text = tokens.index_get(open).text
-            if (o_text == "[" || o_text == "<") && tokens.index_get(open).match_idx >= 0 {
-                open = tokens.index_get(open).match_idx + 1
-            }
-            if open < n && tokens.index_get(open).text == "{" && tokens.index_get(open).match_idx >= 0 {
-                let close = tokens.index_get(open).match_idx
-                let owner = if i > 1 && tokens.index_get(i - 1).text == "(" &&
-                    token_kind_eq(tokens.index_get(i - 2).kind, SourceTokenKind.Word) {
-                    tokens.index_get(i - 2).text
-                } else {
-                    ""
-                }
-                literals.push(PropsLiteral {
-                    type_name: tok.text,
-                    owner_name: owner,
-                    type_index: i,
-                    open: open,
-                    close: close,
-                    fields: collect_fields(tokens, open, close),
-                })
-            }
-        }
-        i = i + 1
-    }
-    return literals
-}
-
-fn call_open(tokens: Vec[SourceToken], i: i64) -> i64 {
-    if !token_kind_eq(tokens.index_get(i).kind, SourceTokenKind.Word) {
-        return -1
-    }
-    let n = tokens.len()
-    let mut open = i + 1
-    if open < n {
-        let t = tokens.index_get(open).text
-        if (t == "[" || t == "<") && tokens.index_get(open).match_idx >= 0 {
-            open = tokens.index_get(open).match_idx + 1
-        }
-    }
-    if open >= n || tokens.index_get(open).text != "(" || tokens.index_get(open).match_idx < 0 {
-        return -1
-    }
-    return open
-}
-
-fn named_field(tokens: Vec[SourceToken], fields: Vec[LintField], name: String) -> Option[LintField] {
-    let mut i: i64 = 0
-    while i < fields.len() {
-        let f = fields.index_get(i)
-        if tokens.index_get(f.name).text == name {
-            return Some(f)
-        }
-        i = i + 1
-    }
-    return None
-}
-
-fn decode_string_token(raw: String) -> DecodedString {
-    let mut formatted = false
-    let mut tok = raw
-    if tl_str_starts_with(tok, "f\"") || tl_str_starts_with(tok, "f'") {
-        formatted = true
-        tok = str_slice(tok, 1, byte_len(tok))
-    }
-    let n = byte_len(tok)
-    if n < 2 {
-        return DecodedString { text: "", formatted: formatted }
-    }
-    let q = byte_at(tok, 0)
-    if (q != 34 && q != 39) || byte_at(tok, n - 1) != q {
-        return DecodedString { text: "", formatted: formatted }
-    }
-    let inner = str_slice(tok, 1, n - 1)
-    let m = byte_len(inner)
-    let buf = sb_new()
-    let mut has_brace = false
-    let mut i: i64 = 0
-    while i < m {
-        let c = byte_at(inner, i)
-        if c != 92 || i + 1 == m {
-            if c == 123 {
-                has_brace = true
-            }
-            sb_byte(buf, builtin.lossy_to[u8](c))
-            i = i + 1
-            continue
-        }
-        i = i + 1
-        let esc = byte_at(inner, i)
-        if esc == 110 {
-            sb_byte(buf, 10)
-        } else if esc == 114 {
-            sb_byte(buf, 13)
-        } else if esc == 116 {
-            sb_byte(buf, 9)
-        } else if esc == 92 {
-            sb_byte(buf, 92)
-        } else if esc == 34 {
-            sb_byte(buf, 34)
-        } else if esc == 39 {
-            sb_byte(buf, 39)
-        } else {
-            sb_byte(buf, 92)
-            sb_byte(buf, builtin.lossy_to[u8](esc))
-            if esc == 123 {
-                has_brace = true
-            }
-        }
-        i = i + 1
-    }
-    return DecodedString {
-        text: sb_finish(buf),
-        formatted: formatted || has_brace,
-    }
-}
-
-fn empty_label() -> LabelValue {
-    return LabelValue { text: "", token: -1, present: false, literal: false }
-}
-
-fn constant_path(tokens: Vec[SourceToken], first: i64, end: i64) -> bool {
-    let mut saw_word = false
-    let mut i = first
-    while i < end {
-        let tok = tokens.index_get(i)
-        if token_kind_eq(tok.kind, SourceTokenKind.Word) {
-            saw_word = true
-        } else if tok.text != "." && tok.text != "::" {
-            return false
-        }
-        i = i + 1
-    }
-    return saw_word
-}
-
-fn path_name(tokens: Vec[SourceToken], first: i64, end: i64) -> String {
-    let mut i = end
-    while i > first {
-        i = i - 1
-        let tok = tokens.index_get(i)
-        if token_kind_eq(tok.kind, SourceTokenKind.Word) {
-            return tok.text
-        }
-    }
-    return ""
-}
-
-fn static_label(
-    tokens: Vec[SourceToken],
-    field: LintField,
-    constants: HashMap[String, LabelValue],
-    use_constants: bool,
-) -> LabelValue {
-    let mut first = field.first
-    let mut end = field.end
-    while first < end && tokens.index_get(first).text == "(" &&
-        tokens.index_get(first).match_idx >= 0 &&
-        tokens.index_get(first).match_idx + 1 == end {
-        first = first + 1
-        end = end - 1
-    }
-    if first >= end {
-        return empty_label()
-    }
-    if end == first + 1 && token_kind_eq(tokens.index_get(first).kind, SourceTokenKind.Literal) {
-        let raw = tokens.index_get(first).text
-        let decoded = decode_string_token(raw)
-        if decoded.text != "" || tl_str_starts_with(raw, "\"") || tl_str_starts_with(raw, "f\"") {
-            return LabelValue {
-                text: decoded.text,
-                token: first,
-                present: str_trim_ascii(decoded.text) != "",
-                literal: !decoded.formatted,
-            }
-        }
-    }
-    if use_constants && constant_path(tokens, first, end) {
-        let pname = path_name(tokens, first, end)
-        if let Some(found) = constants.get(pname) {
-            return LabelValue {
-                text: found.text,
-                token: first,
-                present: found.present,
-                literal: found.literal,
-            }
-        }
-    }
-    let mut res = LabelValue { text: "", token: -1, present: true, literal: false }
-    let mut i = first
-    while i < end {
-        let tok = tokens.index_get(i)
-        if token_kind_eq(tok.kind, SourceTokenKind.Literal) {
-            let decoded = decode_string_token(tok.text)
-            if decoded.text != "" || tl_str_starts_with(tok.text, "\"") || tl_str_starts_with(tok.text, "f\"") {
-                res = LabelValue { text: decoded.text, token: i, present: true, literal: false }
-                break
-            }
-        }
-        i = i + 1
-    }
-    return res
 }
 
 fn line_break_between(tokens: Vec[SourceToken], source: String, left: i64, right: i64) -> bool {
@@ -519,14 +108,14 @@ fn expression_continues(prev: String, next: String) -> bool {
     return is_continuation_tok(prev) || is_continuation_tok(next)
 }
 
-fn statement_end(tokens: Vec[SourceToken], source: String, begin: i64, limit: i64) -> i64 {
+fn statement_end(tokens: []SourceToken, source: String, begin: i64, limit: i64) -> i64 {
     let mut i = begin
     while i < limit {
-        if tokens.index_get(i).text == ";" {
+        if tokens[i].text == ";" {
             return i
         }
         if i > begin && line_break_between(tokens, source, i - 1, i) &&
-            !expression_continues(tokens.index_get(i - 1).text, tokens.index_get(i).text) {
+            !expression_continues(tokens[i - 1].text, tokens[i].text) {
             return i
         }
         i = skip_group(tokens, i)
@@ -534,14 +123,14 @@ fn statement_end(tokens: Vec[SourceToken], source: String, begin: i64, limit: i6
     return limit
 }
 
-fn assignment_operator(tokens: Vec[SourceToken], source: String, begin: i64, limit: i64) -> i64 {
+fn assignment_operator(tokens: []SourceToken, source: String, begin: i64, limit: i64) -> i64 {
     let mut i = begin
     while i < limit {
-        if tokens.index_get(i).text == "=" {
+        if tokens[i].text == "=" {
             return i
         }
         if i > begin && line_break_between(tokens, source, i - 1, i) &&
-            !expression_continues(tokens.index_get(i - 1).text, tokens.index_get(i).text) {
+            !expression_continues(tokens[i - 1].text, tokens[i].text) {
             return -1
         }
         i = skip_group(tokens, i)
@@ -549,15 +138,15 @@ fn assignment_operator(tokens: Vec[SourceToken], source: String, begin: i64, lim
     return -1
 }
 
-fn collect_literal_constants(tokens: Vec[SourceToken], source: String) -> HashMap[String, LabelValue] {
-    let constants = HashMap[String, LabelValue].new()
+fn collect_literal_constants(tokens: []SourceToken, source: String) -> Vec[ConstLabelEntry] {
+    let mut constants = Vec[ConstLabelEntry].new()
     let n = tokens.len()
     let mut pass: i64 = 0
     while pass < 2 {
         let mut i: i64 = 0
         while i < n {
-            if tokens.index_get(i).text == "const" && i + 1 < n &&
-                token_kind_eq(tokens.index_get(i + 1).kind, SourceTokenKind.Word) {
+            if tokens[i].text == "const" && i + 1 < n &&
+                token_kind_eq(tokens[i + 1].kind, SourceTokenKind.Word) {
                 let name_idx = i + 1
                 let assign = assignment_operator(tokens, source, name_idx + 1, n)
                 if assign >= 0 && assign + 1 < n {
@@ -566,11 +155,11 @@ fn collect_literal_constants(tokens: Vec[SourceToken], source: String) -> HashMa
                     let val = static_label(
                         tokens,
                         LintField { name: name_idx, first: first, end: last },
-                        constants,
+                        constants.as_slice(),
                         pass > 0,
                     )
                     if val.literal {
-                        let _ = constants.insert(tokens.index_get(name_idx).text, val)
+                        upsert_const_label(mut constants, tokens[name_idx].text, val)
                     }
                 }
             }
@@ -582,11 +171,11 @@ fn collect_literal_constants(tokens: Vec[SourceToken], source: String) -> HashMa
 }
 
 fn named_label_2(
-    tokens: Vec[SourceToken],
-    fields: Vec[LintField],
+    tokens: []SourceToken,
+    fields: []LintField,
     n1: String,
     n2: String,
-    constants: HashMap[String, LabelValue],
+    constants: []ConstLabelEntry,
 ) -> LabelValue {
     if let Some(f1) = named_field(tokens, fields, n1) {
         return static_label(tokens, f1, constants, true)
@@ -604,21 +193,21 @@ fn is_a11y_field_name(w: String) -> bool {
 }
 
 fn has_accessibility_name(
-    tokens: Vec[SourceToken],
-    literal: PropsLiteral,
-    constants: HashMap[String, LabelValue],
+    tokens: []SourceToken,
+    fields: []LintField,
+    constants: []ConstLabelEntry,
 ) -> bool {
     let mut fi: i64 = 0
-    while fi < literal.fields.len() {
-        let field = literal.fields.index_get(fi)
-        let fname = tokens.index_get(field.name).text
+    while fi < fields.len() {
+        let field = fields[fi]
+        let fname = tokens[field.name].text
         if fname != "children" {
             if is_a11y_field_name(fname) && static_label(tokens, field, constants, true).present {
                 return true
             }
             let mut i = field.first
             while i < field.end {
-                if is_a11y_field_name(tokens.index_get(i).text) {
+                if is_a11y_field_name(tokens[i].text) {
                     let colon = find_token_in_field(
                         tokens,
                         LintField { name: i, first: i + 1, end: field.end },
@@ -627,7 +216,7 @@ fn has_accessibility_name(
                     )
                     if colon >= 0 {
                         let mut end = colon + 1
-                        while end < field.end && tokens.index_get(end).text != "," {
+                        while end < field.end && tokens[end].text != "," {
                             end = end + 1
                         }
                         if static_label(
@@ -663,10 +252,10 @@ fn is_layout_primitive(name: String) -> bool {
         name == "Each" || name == "Field" || name == "FieldSet" || name == "Section"
 }
 
-fn has_action_field(tokens: Vec[SourceToken], literal: PropsLiteral) -> bool {
+fn has_action_field(tokens: []SourceToken, fields: []LintField) -> bool {
     let mut i: i64 = 0
-    while i < literal.fields.len() {
-        if tl_str_starts_with(tokens.index_get(literal.fields.index_get(i).name).text, "on_") {
+    while i < fields.len() {
+        if tl_str_starts_with(tokens[fields[i].name].text, "on_") {
             return true
         }
         i = i + 1
@@ -674,15 +263,15 @@ fn has_action_field(tokens: Vec[SourceToken], literal: PropsLiteral) -> bool {
     return false
 }
 
-fn find_policy_token(tokens: Vec[SourceToken], fields: Vec[LintField], policy: String) -> i64 {
+fn find_policy_token(tokens: []SourceToken, fields: []LintField, policy: String) -> i64 {
     let mut fi: i64 = 0
     while fi < fields.len() {
-        let field = fields.index_get(fi)
-        let name = tokens.index_get(field.name).text
+        let field = fields[fi]
+        let name = tokens[field.name].text
         if name == "agent" || name == "agent_policy" || name == "policy" {
             let mut i = field.first
             while i < field.end {
-                if tokens.index_get(i).text == policy {
+                if tokens[i].text == policy {
                     return i
                 }
                 i = i + 1
@@ -693,7 +282,7 @@ fn find_policy_token(tokens: Vec[SourceToken], fields: Vec[LintField], policy: S
     return -1
 }
 
-fn is_hidden_policy(tokens: Vec[SourceToken], fields: Vec[LintField]) -> bool {
+fn is_hidden_policy(tokens: []SourceToken, fields: []LintField) -> bool {
     return find_policy_token(tokens, fields, "Hidden") >= 0
 }
 
@@ -718,26 +307,26 @@ fn is_keyed_row_owner(owner: String, type_name: String) -> bool {
 
 fn fold_latin1(cp: i64) -> i64 {
     if (cp >= 0x00c0 && cp <= 0x00c5) || (cp >= 0x00e0 && cp <= 0x00e5) || cp == 0x00c6 || cp == 0x00e6 {
-        return 97 // 'a'
+        return 97
     }
     if (cp >= 0x00c8 && cp <= 0x00cb) || (cp >= 0x00e8 && cp <= 0x00eb) {
-        return 101 // 'e'
+        return 101
     }
     if (cp >= 0x00cc && cp <= 0x00cf) || (cp >= 0x00ec && cp <= 0x00ef) {
-        return 105 // 'i'
+        return 105
     }
     if (cp >= 0x00d2 && cp <= 0x00d6) || (cp >= 0x00f2 && cp <= 0x00f6) || cp == 0x00d8 || cp == 0x00f8 {
-        return 111 // 'o'
+        return 111
     }
     if (cp >= 0x00d9 && cp <= 0x00dc) || (cp >= 0x00f9 && cp <= 0x00fc) {
-        return 117 // 'u'
+        return 117
     }
-    if cp == 0x00c7 || cp == 0x00e7 { return 99 }  // 'c'
-    if cp == 0x00d0 || cp == 0x00f0 { return 100 } // 'd'
-    if cp == 0x00d1 || cp == 0x00f1 { return 110 } // 'n'
-    if cp == 0x00dd || cp == 0x00fd || cp == 0x00ff { return 121 } // 'y'
-    if cp == 0x00de || cp == 0x00fe { return 116 } // 't'
-    if cp == 0x00df { return 115 } // 's'
+    if cp == 0x00c7 || cp == 0x00e7 { return 99 }
+    if cp == 0x00d0 || cp == 0x00f0 { return 100 }
+    if cp == 0x00d1 || cp == 0x00f1 { return 110 }
+    if cp == 0x00dd || cp == 0x00fd || cp == 0x00ff { return 121 }
+    if cp == 0x00de || cp == 0x00fe { return 116 }
+    if cp == 0x00df { return 115 }
     return 0
 }
 
@@ -789,7 +378,7 @@ fn normalize_label(text: String) -> String {
                 continue
             }
         }
-        if cp >= 0x0300 && cp <= 0x036f {
+        if cp >= 0x0300 && cp >= 0x036f {
             i = i + length
             continue
         }
@@ -804,38 +393,34 @@ fn normalize_label(text: String) -> String {
     return sb_finish(buf)
 }
 
-fn fields_have_key(tokens: Vec[SourceToken], fields: Vec[LintField]) -> bool {
+fn fields_have_key(tokens: []SourceToken, fields: []LintField) -> bool {
     return named_field(tokens, fields, "key").is_some()
 }
 
 fn collect_local_bindings(
-    tokens: Vec[SourceToken],
+    tokens: []SourceToken,
     source: String,
     begin: i64,
     end: i64,
-) -> HashMap[String, Vec[LintField]] {
-    let bindings = HashMap[String, Vec[LintField]].new()
+) -> Vec[LocalBindingEntry] {
+    let mut bindings = Vec[LocalBindingEntry].new()
     let mut i = begin
     while i < end {
-        if tokens.index_get(i).text == "let" {
+        if tokens[i].text == "let" {
             let mut name_idx = i + 1
-            if name_idx < end && tokens.index_get(name_idx).text == "mut" {
+            if name_idx < end && tokens[name_idx].text == "mut" {
                 name_idx = name_idx + 1
             }
-            if name_idx < end && token_kind_eq(tokens.index_get(name_idx).kind, SourceTokenKind.Word) {
+            if name_idx < end && token_kind_eq(tokens[name_idx].kind, SourceTokenKind.Word) {
                 let assign = assignment_operator(tokens, source, name_idx + 1, end)
                 if assign >= 0 && assign + 1 < end {
                     let first = assign + 1
                     let last = statement_end(tokens, source, first, end)
-                    let key = tokens.index_get(name_idx).text
-                    let entry = LintField { name: name_idx, first: first, end: last }
-                    if let Some(list) = bindings.get(key) {
-                        list.push(entry)
-                    } else {
-                        let list = Vec[LintField].new()
-                        list.push(entry)
-                        let _ = bindings.insert(key, list)
-                    }
+                    let key = tokens[name_idx].text
+                    bindings.push(LocalBindingEntry {
+                        name: key,
+                        field: LintField { name: name_idx, first: first, end: last },
+                    })
                 }
             }
         }
@@ -844,32 +429,32 @@ fn collect_local_bindings(
     return bindings
 }
 
-fn collect_sensitive_facts(tokens: Vec[SourceToken]) -> SensitiveFacts {
-    let fields = HashMap[String, bool].new()
-    let types = HashMap[String, bool].new()
+fn collect_sensitive_facts(tokens: []SourceToken) -> SensitiveFacts {
+    let mut fields = Vec[String].new()
+    let mut types = Vec[String].new()
     let n = tokens.len()
     let mut i: i64 = 0
     while i < n {
-        if tokens.index_get(i).text == "@" && i + 1 < n {
+        if tokens[i].text == "@" && i + 1 < n {
             let mut marker = i + 1
             while marker + 2 < n &&
-                (tokens.index_get(marker + 1).text == "." || tokens.index_get(marker + 1).text == "::") &&
-                token_kind_eq(tokens.index_get(marker + 2).kind, SourceTokenKind.Word) {
+                (tokens[marker + 1].text == "." || tokens[marker + 1].text == "::") &&
+                token_kind_eq(tokens[marker + 2].kind, SourceTokenKind.Word) {
                 marker = marker + 2
             }
-            if tokens.index_get(marker).text == "sensitive" {
+            if tokens[marker].text == "sensitive" {
                 let mut j = marker + 1
                 while j < n && j <= marker + 8 {
-                    let tj = tokens.index_get(j).text
+                    let tj = tokens[j].text
                     if tj == "struct" || tj == "enum" {
-                        if j + 1 < n && token_kind_eq(tokens.index_get(j + 1).kind, SourceTokenKind.Word) {
-                            let _ = types.insert(tokens.index_get(j + 1).text, true)
+                        if j + 1 < n && token_kind_eq(tokens[j + 1].kind, SourceTokenKind.Word) {
+                            push_unique_str(mut types, tokens[j + 1].text)
                         }
                         break
                     }
                     if tj == ":" {
-                        if j > marker + 1 && token_kind_eq(tokens.index_get(j - 1).kind, SourceTokenKind.Word) {
-                            let _ = fields.insert(tokens.index_get(j - 1).text, true)
+                        if j > marker + 1 && token_kind_eq(tokens[j - 1].kind, SourceTokenKind.Word) {
+                            push_unique_str(mut fields, tokens[j - 1].text)
                         }
                         break
                     }
@@ -882,33 +467,45 @@ fn collect_sensitive_facts(tokens: Vec[SourceToken]) -> SensitiveFacts {
         }
         i = i + 1
     }
-    return SensitiveFacts { fields: fields, types: types }
+    return SensitiveFacts { fields: move fields, types: move types }
 }
 
 fn range_references_sensitive(
-    tokens: Vec[SourceToken],
+    tokens: []SourceToken,
     begin: i64,
     end: i64,
-    facts: SensitiveFacts,
-    bindings: HashMap[String, Vec[LintField]],
-    resolving: HashMap[String, bool],
+    sens_fields: []String,
+    sens_types: []String,
+    bindings: []LocalBindingEntry,
+    mut resolving: HashMap[String, bool],
 ) -> bool {
     let mut i = begin
     while i < end {
-        let tok = tokens.index_get(i)
+        let tok = tokens[i]
         if token_kind_eq(tok.kind, SourceTokenKind.Word) {
-            if facts.fields.contains(tok.text) || facts.types.contains(tok.text) {
+            if slice_has_str(sens_fields, tok.text) || slice_has_str(sens_types, tok.text) {
                 return true
             }
-            if let Some(b_list) = bindings.get(tok.text) {
-                if !resolving.contains(tok.text) {
+            if !resolving.contains(tok.text) {
+                let mut has_binding = false
+                let mut bi: i64 = 0
+                while bi < bindings.len() {
+                    if bindings[bi].name == tok.text {
+                        has_binding = true
+                        break
+                    }
+                    bi = bi + 1
+                }
+                if has_binding {
                     let _ = resolving.insert(tok.text, true)
                     let mut k: i64 = 0
-                    while k < b_list.len() {
-                        let bf = b_list.index_get(k)
-                        if range_references_sensitive(tokens, bf.first, bf.end, facts, bindings, resolving) {
-                            let _ = resolving.remove(tok.text)
-                            return true
+                    while k < bindings.len() {
+                        if bindings[k].name == tok.text {
+                            let bf = bindings[k].field
+                            if range_references_sensitive(tokens, bf.first, bf.end, sens_fields, sens_types, bindings, mut resolving) {
+                                let _ = resolving.remove(tok.text)
+                                return true
+                            }
                         }
                         k = k + 1
                     }
@@ -922,16 +519,17 @@ fn range_references_sensitive(
 }
 
 fn props_references_sensitive(
-    tokens: Vec[SourceToken],
-    literal: PropsLiteral,
-    facts: SensitiveFacts,
-    bindings: HashMap[String, Vec[LintField]],
+    tokens: []SourceToken,
+    fields: []LintField,
+    sens_fields: []String,
+    sens_types: []String,
+    bindings: []LocalBindingEntry,
 ) -> bool {
-    let resolving = HashMap[String, bool].new()
+    let mut resolving = HashMap[String, bool].new()
     let mut i: i64 = 0
-    while i < literal.fields.len() {
-        let f = literal.fields.index_get(i)
-        if range_references_sensitive(tokens, f.first, f.end, facts, bindings, resolving) {
+    while i < fields.len() {
+        let f = fields[i]
+        if range_references_sensitive(tokens, f.first, f.end, sens_fields, sens_types, bindings, mut resolving) {
             return true
         }
         i = i + 1
@@ -944,24 +542,24 @@ struct SpanPair {
     length: i64,
 }
 
-fn allow_policy_span(tokens: Vec[SourceToken], fields: Vec[LintField]) -> SpanPair {
+fn allow_policy_span(tokens: []SourceToken, fields: []LintField) -> SpanPair {
     let mut fi: i64 = 0
     while fi < fields.len() {
-        let field = fields.index_get(fi)
-        let name = tokens.index_get(field.name).text
+        let field = fields[fi]
+        let name = tokens[field.name].text
         if name == "agent" || name == "agent_policy" || name == "policy" {
             let mut i = field.first
             while i < field.end {
-                if tokens.index_get(i).text == "Allow" {
+                if tokens[i].text == "Allow" {
                     let mut first = i
-                    if i >= 2 && tokens.index_get(i - 1).text == "." &&
-                        token_kind_eq(tokens.index_get(i - 2).kind, SourceTokenKind.Word) {
+                    if i >= 2 && tokens[i - 1].text == "." &&
+                        token_kind_eq(tokens[i - 2].kind, SourceTokenKind.Word) {
                         first = i - 2
-                    } else if i >= 1 && tokens.index_get(i - 1).text == "." {
+                    } else if i >= 1 && tokens[i - 1].text == "." {
                         first = i - 1
                     }
-                    let start_off = tokens.index_get(first).offset
-                    let end_tok = tokens.index_get(i)
+                    let start_off = tokens[first].offset
+                    let end_tok = tokens[i]
                     return SpanPair {
                         offset: start_off,
                         length: end_tok.offset + byte_len(end_tok.text) - start_off,
@@ -980,7 +578,7 @@ fn is_keyed_list_props(name: String) -> bool {
 }
 
 fn push_warning_tok(
-    warnings: Vec[LintWarning],
+    mut warnings: Vec[LintWarning],
     rule: String,
     code: String,
     message: String,
@@ -1001,7 +599,7 @@ fn push_warning_tok(
 }
 
 fn push_warning_span(
-    warnings: Vec[LintWarning],
+    mut warnings: Vec[LintWarning],
     rule: String,
     code: String,
     message: String,
@@ -1022,21 +620,21 @@ fn push_warning_span(
 }
 
 fn lint_handlers(
-    tokens: Vec[SourceToken],
-    fields: Vec[LintField],
-    warnings: Vec[LintWarning],
+    tokens: []SourceToken,
+    fields: []LintField,
+    mut warnings: Vec[LintWarning],
 ) -> void {
     let mut i: i64 = 0
     while i < fields.len() {
-        let field = fields.index_get(i)
-        let name_tok = tokens.index_get(field.name)
+        let field = fields[i]
+        let name_tok = tokens[field.name]
         if tl_str_starts_with(name_tok.text, "on_") {
             let arrow = find_token_in_field(tokens, field, "->", true)
             if arrow >= 0 && arrow + 1 < field.end {
-                let ret_type = tokens.index_get(arrow + 1).text
+                let ret_type = tokens[arrow + 1].text
                 if ret_type != "void" {
                     push_warning_tok(
-                        warnings,
+                        mut warnings,
                         "ui-non-void-handler",
                         "W1222",
                         "`" + name_tok.text + "` returns `" + ret_type +
@@ -1053,15 +651,16 @@ fn lint_handlers(
 }
 
 fn lint_nested_props(
-    tokens: Vec[SourceToken],
+    tokens: []SourceToken,
     literal: NestedLiteral,
-    warnings: Vec[LintWarning],
+    mut warnings: Vec[LintWarning],
 ) -> void {
-    let name_tok = tokens.index_get(literal.name_index)
-    let fields = collect_fields(tokens, literal.open, literal.close)
+    let name_tok = tokens[literal.name_index]
+    let fields_vec = collect_fields(tokens, literal.open, literal.close)
+    let fields = fields_vec.as_slice()
     if literal.depth > 4 {
         push_warning_tok(
-            warnings,
+            mut warnings,
             "ui-max-nesting-depth",
             "W1220",
             "View nesting depth " + fmt_i64(literal.depth) +
@@ -1073,7 +672,7 @@ fn lint_nested_props(
     }
     if is_keyed_list_props(name_tok.text) && !fields_have_key(tokens, fields) {
         push_warning_tok(
-            warnings,
+            mut warnings,
             "ui-missing-list-key",
             "W1223",
             "`" + name_tok.text +
@@ -1085,19 +684,19 @@ fn lint_nested_props(
     }
     let mut fi: i64 = 0
     while fi < fields.len() {
-        let field = fields.index_get(fi)
-        let fname = tokens.index_get(field.name).text
+        let field = fields[fi]
+        let fname = tokens[field.name].text
         if fname == "children" && !is_keyed_list_props(name_tok.text) {
             let found_for = find_token_in_field(tokens, field, "for", false)
             let found_while = if found_for >= 0 { -1 } else { find_token_in_field(tokens, field, "while", false) }
             let found_loop = if found_for >= 0 { found_for } else { found_while }
             if found_loop >= 0 {
                 push_warning_tok(
-                    warnings,
+                    mut warnings,
                     "ui-missing-list-key",
                     "W1223",
                     "Loop-built `children` has no stable key; use `Each` or `VirtualList` with a `key:` field.",
-                    tokens.index_get(found_loop),
+                    tokens[found_loop],
                     0,
                     false,
                 )
@@ -1111,12 +710,12 @@ fn lint_nested_props(
                 let found = find_token_in_field(tokens, field, kw, true)
                 if found >= 0 {
                     push_warning_tok(
-                        warnings,
+                        mut warnings,
                         "ui-inline-complex-compute",
                         "W1221",
                         "Inline `" + kw +
                             "` in a Props field; hoist it to `let xxx = memo(|| ...)` at the top of the `@view` function.",
-                        tokens.index_get(found),
+                        tokens[found],
                         0,
                         false,
                     )
@@ -1127,26 +726,26 @@ fn lint_nested_props(
         }
         fi = fi + 1
     }
-    lint_handlers(tokens, fields, warnings)
+    lint_handlers(tokens, fields, mut warnings)
 }
 
 fn nested_collection_label(
-    tokens: Vec[SourceToken],
-    literal: PropsLiteral,
-    constants: HashMap[String, LabelValue],
+    tokens: []SourceToken,
+    fields: []LintField,
+    constants: []ConstLabelEntry,
 ) -> LabelValue {
     let mut fi: i64 = 0
-    while fi < literal.fields.len() {
-        let field = literal.fields.index_get(fi)
-        let fname = tokens.index_get(field.name).text
+    while fi < fields.len() {
+        let field = fields[fi]
+        let fname = tokens[field.name].text
         if fname == "items" || fname == "columns" || fname == "nodes" || fname == "options" {
             let mut i = field.first
             while i < field.end {
-                let t = tokens.index_get(i).text
+                let t = tokens[i].text
                 if (t == "label" || t == "title") && i + 1 < field.end &&
-                    tokens.index_get(i + 1).text == ":" {
+                    tokens[i + 1].text == ":" {
                     let mut end = i + 2
-                    while end < field.end && tokens.index_get(end).text != "," {
+                    while end < field.end && tokens[end].text != "," {
                         end = end + 1
                     }
                     let lbl = static_label(
@@ -1168,54 +767,48 @@ fn nested_collection_label(
 }
 
 fn control_label(
-    tokens: Vec[SourceToken],
-    literal: PropsLiteral,
-    constants: HashMap[String, LabelValue],
+    tokens: []SourceToken,
+    fields: []LintField,
+    constants: []ConstLabelEntry,
 ) -> LabelValue {
-    let lbl = named_label_2(tokens, literal.fields, "label", "title", constants)
+    let lbl = named_label_2(tokens, fields, "label", "title", constants)
     if lbl.present {
         return lbl
     }
-    return nested_collection_label(tokens, literal, constants)
+    return nested_collection_label(tokens, fields, constants)
 }
 
-fn collect_callables(tokens: Vec[SourceToken]) -> CallableIndex {
-    let impl_methods = HashMap[String, HashMap[String, bool]].new()
-    let impls = Vec[ImplRange].new()
+fn collect_callables(tokens: []SourceToken) -> CallableIndex {
+    let mut impl_types = Vec[String].new()
+    let mut impl_pairs = Vec[String].new()
+    let mut impls = Vec[ImplRange].new()
     let n = tokens.len()
     let mut i: i64 = 0
     while i < n {
-        if tokens.index_get(i).text == "impl" {
+        if tokens[i].text == "impl" {
             let mut tp = i + 1
-            while tp < n && tokens.index_get(tp).text == "[" {
-                let m = tokens.index_get(tp).match_idx
+            while tp < n && tokens[tp].text == "[" {
+                let m = tokens[tp].match_idx
                 if m < 0 {
                     break
                 }
                 tp = m + 1
             }
-            if tp < n && token_kind_eq(tokens.index_get(tp).kind, SourceTokenKind.Word) {
-                let type_name = tokens.index_get(tp).text
+            if tp < n && token_kind_eq(tokens[tp].kind, SourceTokenKind.Word) {
+                let type_name = tokens[tp].text
                 let mut open = tp + 1
-                while open < n && tokens.index_get(open).text != "{" {
+                while open < n && tokens[open].text != "{" {
                     open = open + 1
                 }
-                if open < n && tokens.index_get(open).match_idx >= 0 {
-                    let close = tokens.index_get(open).match_idx
+                if open < n && tokens[open].match_idx >= 0 {
+                    let close = tokens[open].match_idx
                     impls.push(ImplRange { type_name: type_name, open: open, close: close })
-                    let methods = match impl_methods.get(type_name) {
-                        Some(existing) => existing,
-                        None => {
-                            let created = HashMap[String, bool].new()
-                            let _ = impl_methods.insert(type_name, created)
-                            created
-                        },
-                    }
+                    push_unique_str(mut impl_types, type_name)
                     let mut j = open + 1
                     while j < close {
-                        if tokens.index_get(j).text == "fn" && j + 1 < n &&
-                            token_kind_eq(tokens.index_get(j + 1).kind, SourceTokenKind.Word) {
-                            let _ = methods.insert(tokens.index_get(j + 1).text, true)
+                        if tokens[j].text == "fn" && j + 1 < n &&
+                            token_kind_eq(tokens[j + 1].kind, SourceTokenKind.Word) {
+                            push_unique_str(mut impl_pairs, type_name + "::" + tokens[j + 1].text)
                         }
                         j = j + 1
                     }
@@ -1224,19 +817,23 @@ fn collect_callables(tokens: Vec[SourceToken]) -> CallableIndex {
         }
         i = i + 1
     }
-    return CallableIndex { impl_methods: impl_methods, impls: impls }
+    return CallableIndex {
+        impl_types: move impl_types,
+        impl_pairs: move impl_pairs,
+        impls: move impls,
+    }
 }
 
-fn collect_action_refs(tokens: Vec[SourceToken], field: LintField) -> Vec[ActionRef] {
-    let actions = Vec[ActionRef].new()
+fn collect_action_refs(tokens: []SourceToken, field: LintField) -> Vec[ActionRef] {
+    let mut actions = Vec[ActionRef].new()
     let mut first = field.first
     let mut end = field.end
     let mut i = first
     while i < end {
-        if tokens.index_get(i).text == "[" {
+        if tokens[i].text == "[" {
             first = i + 1
-            if tokens.index_get(i).match_idx >= 0 {
-                end = tokens.index_get(i).match_idx
+            if tokens[i].match_idx >= 0 {
+                end = tokens[i].match_idx
             }
             break
         }
@@ -1245,35 +842,35 @@ fn collect_action_refs(tokens: Vec[SourceToken], field: LintField) -> Vec[Action
     let mut start = first
     while start < end {
         let mut close = start
-        while close < end && tokens.index_get(close).text != "," {
+        while close < end && tokens[close].text != "," {
             close = skip_group(tokens, close)
         }
         let mut act_name = ""
         let mut act_qual = ""
         let mut act_tok: i64 = -1
-        let words = Vec[i64].new()
+        let mut words = Vec[i64].new()
         let mut k = start
         while k < close {
-            let tok = tokens.index_get(k)
+            let tok = tokens[k]
             if token_kind_eq(tok.kind, SourceTokenKind.Literal) && tl_str_starts_with(tok.text, "\"") {
                 act_name = decode_string_token(tok.text).text
-                act_tok = k
+                act_tok = k + 0
             } else if token_kind_eq(tok.kind, SourceTokenKind.Word) &&
                 tok.text != "Some" && tok.text != "Option" && tok.text != "AgentAction" {
-                words.push(k)
+                words.push(k + 0)
             }
             k = k + 1
         }
         if act_name == "" && !words.is_empty() {
             let last_w = words.index_get(words.len() - 1)
-            act_name = tokens.index_get(last_w).text
+            act_name = tokens[last_w].text
             act_tok = last_w
             if words.len() >= 2 {
                 let prev_w = words.index_get(words.len() - 2)
                 if prev_w + 1 < tokens.len() {
-                    let sep = tokens.index_get(prev_w + 1).text
+                    let sep = tokens[prev_w + 1].text
                     if sep == "." || sep == "::" {
-                        act_qual = tokens.index_get(prev_w).text
+                        act_qual = tokens[prev_w].text
                     }
                 }
             }
@@ -1287,9 +884,10 @@ fn collect_action_refs(tokens: Vec[SourceToken], field: LintField) -> Vec[Action
 }
 
 fn associated_controller(
-    tokens: Vec[SourceToken],
-    callables: CallableIndex,
-    fields: Vec[LintField],
+    tokens: []SourceToken,
+    impl_types: []String,
+    impls: []ImplRange,
+    fields: []LintField,
     spec_token: i64,
 ) -> Option[String] {
     let cnames = ["controller", "controller_type", "owner_controller"]
@@ -1298,9 +896,9 @@ fn associated_controller(
         if let Some(field) = named_field(tokens, fields, cnames[ci]) {
             let mut i = field.first
             while i < field.end {
-                let tok = tokens.index_get(i)
+                let tok = tokens[i]
                 if token_kind_eq(tok.kind, SourceTokenKind.Word) &&
-                    callables.impl_methods.contains(tok.text) {
+                    slice_has_str(impl_types, tok.text) {
                     return Some(tok.text)
                 }
                 i = i + 1
@@ -1308,7 +906,7 @@ fn associated_controller(
             let mut j = field.end
             while j > field.first {
                 j = j - 1
-                let tok = tokens.index_get(j)
+                let tok = tokens[j]
                 if token_kind_eq(tok.kind, SourceTokenKind.Word) &&
                     tl_str_ends_with(tok.text, "Controller") {
                     return Some(tok.text)
@@ -1318,24 +916,24 @@ fn associated_controller(
         ci = ci + 1
     }
     if spec_token >= 0 {
-        let spec = tokens.index_get(spec_token).text
+        let spec = tokens[spec_token].text
         if tl_str_ends_with(spec, "AgentSpec") && byte_len(spec) > 9 {
             let base = str_slice(spec, 0, byte_len(spec) - 9)
-            if tl_str_ends_with(base, "Controller") && callables.impl_methods.contains(base) {
+            if tl_str_ends_with(base, "Controller") && slice_has_str(impl_types, base) {
                 return Some(base)
             }
             let ctrl = base + "Controller"
-            if callables.impl_methods.contains(ctrl) {
+            if slice_has_str(impl_types, ctrl) {
                 return Some(ctrl)
             }
-            if callables.impl_methods.contains(base) {
+            if slice_has_str(impl_types, base) {
                 return Some(base)
             }
         }
     }
     let mut ii: i64 = 0
-    while ii < callables.impls.len() {
-        let imp = callables.impls.index_get(ii)
+    while ii < impls.len() {
+        let imp = impls[ii]
         if spec_token > imp.open && spec_token < imp.close {
             return Some(imp.type_name)
         }
@@ -1344,10 +942,10 @@ fn associated_controller(
     return None
 }
 
-fn field_has_reader(tokens: Vec[SourceToken], field: LintField) -> bool {
+fn field_has_reader(tokens: []SourceToken, field: LintField) -> bool {
     let mut i = field.first
     while i < field.end {
-        let tok = tokens.index_get(i)
+        let tok = tokens[i]
         let t = tok.text
         if t != "None" && t != "null" && t != "Some" && t != "Option" {
             if token_kind_eq(tok.kind, SourceTokenKind.Word) ||
@@ -1360,22 +958,25 @@ fn field_has_reader(tokens: Vec[SourceToken], field: LintField) -> bool {
     return false
 }
 
-fn lint_agent_specs(tokens: Vec[SourceToken], warnings: Vec[LintWarning]) -> void {
+fn lint_agent_specs(tokens: []SourceToken, mut warnings: Vec[LintWarning]) -> void {
     let callables = collect_callables(tokens)
+    let impl_types = callables.impl_types.as_slice()
+    let impl_pairs = callables.impl_pairs.as_slice()
+    let impls = callables.impls.as_slice()
     let n = tokens.len()
     let mut i: i64 = 0
     while i < n {
-        let t = tokens.index_get(i).text
+        let t = tokens[i].text
         let mut annotation = false
         if t == "agent" || t == "agent_spec" {
             let mut p = i
             while p >= 2 &&
-                (tokens.index_get(p - 1).text == "." || tokens.index_get(p - 1).text == "::") &&
-                token_kind_eq(tokens.index_get(p - 2).kind, SourceTokenKind.Word) {
+                (tokens[p - 1].text == "." || tokens[p - 1].text == "::") &&
+                token_kind_eq(tokens[p - 2].kind, SourceTokenKind.Word) {
                 p = p - 2
             }
-            if p > 0 && tokens.index_get(p - 1).text == "@" && i + 1 < n {
-                let nxt = tokens.index_get(i + 1).text
+            if p > 0 && tokens[p - 1].text == "@" && i + 1 < n {
+                let nxt = tokens[i + 1].text
                 annotation = nxt == "(" || nxt == "{"
             }
         }
@@ -1384,8 +985,8 @@ fn lint_agent_specs(tokens: Vec[SourceToken], warnings: Vec[LintWarning]) -> voi
             i = i + 1
             continue
         }
-        if i > 1 && (tokens.index_get(i - 1).text == "struct" ||
-            (tokens.index_get(i - 2).text == "struct" && tokens.index_get(i - 1).text == "pub")) {
+        if i > 1 && (tokens[i - 1].text == "struct" ||
+            (tokens[i - 2].text == "struct" && tokens[i - 1].text == "pub")) {
             i = i + 1
             continue
         }
@@ -1394,13 +995,14 @@ fn lint_agent_specs(tokens: Vec[SourceToken], warnings: Vec[LintWarning]) -> voi
             i = i + 1
             continue
         }
-        let open_tok = tokens.index_get(open)
+        let open_tok = tokens[open]
         if (open_tok.text != "{" && open_tok.text != "(") || open_tok.match_idx < 0 {
             i = i + 1
             continue
         }
         let close = open_tok.match_idx
-        let fields = collect_fields(tokens, open, close)
+        let fields_vec = collect_fields(tokens, open, close)
+        let fields = fields_vec.as_slice()
         let mut actions_opt = named_field(tokens, fields, "actions")
         if actions_opt.is_none() {
             actions_opt = named_field(tokens, fields, "action_names")
@@ -1408,7 +1010,7 @@ fn lint_agent_specs(tokens: Vec[SourceToken], warnings: Vec[LintWarning]) -> voi
         if actions_opt.is_none() {
             actions_opt = named_field(tokens, fields, "agent_actions")
         }
-        let ctrl_opt = associated_controller(tokens, callables, fields, if named { i } else { -1 })
+        let ctrl_opt = associated_controller(tokens, impl_types, impls, fields, if named { i } else { -1 })
         if let Some(actions_field) = actions_opt {
             let refs = collect_action_refs(tokens, actions_field)
             let mut ri: i64 = 0
@@ -1416,18 +1018,14 @@ fn lint_agent_specs(tokens: Vec[SourceToken], warnings: Vec[LintWarning]) -> voi
                 let act = refs.index_get(ri)
                 let mut valid = false
                 if act.qualifier != "" {
-                    if let Some(methods) = callables.impl_methods.get(act.qualifier) {
-                        if methods.contains(act.name) {
-                            valid = match ctrl_opt {
-                                Some(c) => act.qualifier == c,
-                                None => true,
-                            }
+                    if slice_has_str(impl_pairs, act.qualifier + "::" + act.name) {
+                        valid = match ctrl_opt {
+                            Some(c) => act.qualifier == c,
+                            None => true,
                         }
                     }
                 } else if let Some(c) = ctrl_opt {
-                    if let Some(methods) = callables.impl_methods.get(c) {
-                        valid = methods.contains(act.name)
-                    }
+                    valid = slice_has_str(impl_pairs, c + "::" + act.name)
                 }
                 if !valid && act.token >= 0 {
                     let suffix = match ctrl_opt {
@@ -1435,12 +1033,12 @@ fn lint_agent_specs(tokens: Vec[SourceToken], warnings: Vec[LintWarning]) -> voi
                         None => ".",
                     }
                     push_warning_tok(
-                        warnings,
+                        mut warnings,
                         "ui-agent-invalid-spec",
                         "W1227",
                         "`AgentSpec` action `" + act.name +
                             "` is not declared by the associated `Controller`" + suffix,
-                        tokens.index_get(act.token),
+                        tokens[act.token],
                         0,
                         false,
                     )
@@ -1452,7 +1050,7 @@ fn lint_agent_specs(tokens: Vec[SourceToken], warnings: Vec[LintWarning]) -> voi
             let mut is_closed = false
             let mut j = closed_field.first
             while j < closed_field.end {
-                if tokens.index_get(j).text == "true" {
+                if tokens[j].text == "true" {
                     is_closed = true
                 }
                 j = j + 1
@@ -1474,11 +1072,11 @@ fn lint_agent_specs(tokens: Vec[SourceToken], warnings: Vec[LintWarning]) -> voi
                 }
                 if !has_domain {
                     push_warning_tok(
-                        warnings,
+                        mut warnings,
                         "ui-agent-invalid-spec",
                         "W1227",
                         "`AgentSpec.closed` requires a static enum domain or an `items` reader.",
-                        tokens.index_get(closed_field.name),
+                        tokens[closed_field.name],
                         0,
                         false,
                     )
@@ -1489,40 +1087,44 @@ fn lint_agent_specs(tokens: Vec[SourceToken], warnings: Vec[LintWarning]) -> voi
     }
 }
 
-fn find_props_by_type_idx(literals: Vec[PropsLiteral], type_idx: i64) -> Option[PropsLiteral] {
+fn find_props_idx_by_type_idx(literals: []PropsLiteral, type_idx: i64) -> i64 {
     let mut i: i64 = 0
     while i < literals.len() {
-        let p = literals.index_get(i)
-        if p.type_index == type_idx {
-            return Some(p)
+        if literals[i].type_index == type_idx {
+            return i
         }
         i = i + 1
     }
-    return None
+    return -1
 }
 
 fn lint_agent_surface(
-    tokens: Vec[SourceToken],
+    tokens: []SourceToken,
     source: String,
-    declarations: UiDeclarations,
-    warnings: Vec[LintWarning],
+    views: []DeclSpan,
+    mut warnings: Vec[LintWarning],
 ) -> void {
     let sensitive = collect_sensitive_facts(tokens)
-    let constants = collect_literal_constants(tokens, source)
+    let sens_fields = sensitive.fields.as_slice()
+    let sens_types = sensitive.types.as_slice()
+    let constants_vec = collect_literal_constants(tokens, source)
+    let constants = constants_vec.as_slice()
     let mut vi: i64 = 0
-    while vi < declarations.views.len() {
-        let view = declarations.views.index_get(vi)
-        let bindings = collect_local_bindings(tokens, source, view.open + 1, view.close)
-        let literals = find_props_literals(tokens, view.open + 1, view.close)
+    while vi < views.len() {
+        let view = views[vi]
+        let bindings_vec = collect_local_bindings(tokens, source, view.open + 1, view.close)
+        let bindings = bindings_vec.as_slice()
+        let literals_vec = find_props_literals(tokens, view.open + 1, view.close)
+        let literals = literals_vec.as_slice()
         let mut li: i64 = 0
         while li < literals.len() {
-            let lit = literals.index_get(li)
-            let pspan = allow_policy_span(tokens, lit.fields)
+            let lit_fields = __lint_vec_slice(literals[li].fields)
+            let pspan = allow_policy_span(tokens, lit_fields)
             if pspan.offset >= 0 {
-                let is_pw = lit.owner_name == "PasswordInput" || lit.owner_name == "OtpInput"
-                if is_pw || props_references_sensitive(tokens, lit, sensitive, bindings) {
+                let is_pw = literals[li].owner_name == "PasswordInput" || literals[li].owner_name == "OtpInput"
+                if is_pw || props_references_sensitive(tokens, lit_fields, sens_fields, sens_types, bindings) {
                     push_warning_span(
-                        warnings,
+                        mut warnings,
                         "ui-sensitive-exposed",
                         "E_UI_SENSITIVE_EXPOSED",
                         "sensitive UI data cannot use an explicit `AgentPolicy.Allow`; use `Secret` or `Hidden`.",
@@ -1535,47 +1137,63 @@ fn lint_agent_surface(
             li = li + 1
         }
 
-        let labelled = Vec[LabelOccurrence].new()
+        let mut labelled = Vec[LabelOccurrence].new()
         let mut i = view.open + 1
         while i < view.close {
             let open = call_open(tokens, i)
             if open >= 0 {
-                if let Some(props) = find_props_by_type_idx(literals, open + 1) {
-                    let name = tokens.index_get(i).text
-                    if is_known_control(name) || (!is_layout_primitive(name) && has_action_field(tokens, props)) {
-                        let ancestors = Vec[PropsLiteral].new()
+                let pidx = find_props_idx_by_type_idx(literals, open + 1)
+                if pidx >= 0 {
+                    let props_fields = __lint_vec_slice(literals[pidx].fields)
+                    let name = tokens[i].text
+                    if is_known_control(name) || (!is_layout_primitive(name) && has_action_field(tokens, props_fields)) {
+                        let mut anc_indices = Vec[i64].new()
                         let mut ai: i64 = 0
                         while ai < literals.len() {
-                            let cand = literals.index_get(ai)
-                            if cand.open < i && i < cand.close {
-                                ancestors.push(cand)
+                            if literals[ai].open < i && i < literals[ai].close {
+                                anc_indices.push(ai + 0)
                             }
                             ai = ai + 1
                         }
-                        ancestors.sort_by(|a, b| a.open < b.open)
+                        let mut si: i64 = 1
+                        while si < anc_indices.len() {
+                            let cur_idx = anc_indices.index_get(si)
+                            let cur_open = literals[cur_idx].open
+                            let mut sj = si - 1
+                            while sj >= 0 && literals[anc_indices.index_get(sj)].open > cur_open {
+                                let prev_idx = anc_indices.index_get(sj)
+                                let _ = anc_indices.set(sj + 1, prev_idx + 0)
+                                sj = sj - 1
+                            }
+                            let _ = anc_indices.set(sj + 1, cur_idx + 0)
+                            si = si + 1
+                        }
 
-                        let mut hidden = is_hidden_policy(tokens, props.fields)
+                        let mut hidden = is_hidden_policy(tokens, props_fields)
                         let mut in_keyed_rows = false
                         let mut field_lbl = empty_label()
                         let mut section = ""
                         let mut k: i64 = 0
-                        while k < ancestors.len() {
-                            let anc = ancestors.index_get(k)
-                            if is_hidden_policy(tokens, anc.fields) {
+                        while k < anc_indices.len() {
+                            let a_idx = anc_indices.index_get(k)
+                            let anc_fields = __lint_vec_slice(literals[a_idx].fields)
+                            let anc_owner = literals[a_idx].owner_name
+                            let anc_type = literals[a_idx].type_name
+                            if is_hidden_policy(tokens, anc_fields) {
                                 hidden = true
                             }
-                            if is_keyed_row_owner(anc.owner_name, anc.type_name) &&
-                                fields_have_key(tokens, anc.fields) {
+                            if is_keyed_row_owner(anc_owner, anc_type) &&
+                                fields_have_key(tokens, anc_fields) {
                                 in_keyed_rows = true
                             }
-                            if is_field_owner(anc.owner_name, anc.type_name) {
-                                let al = named_label_2(tokens, anc.fields, "label", "title", constants)
+                            if is_field_owner(anc_owner, anc_type) {
+                                let al = named_label_2(tokens, anc_fields, "label", "title", constants)
                                 if al.present {
                                     field_lbl = al
                                 }
                             }
-                            if is_section_owner(anc.owner_name, anc.type_name) {
-                                let sl = named_label_2(tokens, anc.fields, "label", "title", constants)
+                            if is_section_owner(anc_owner, anc_type) {
+                                let sl = named_label_2(tokens, anc_fields, "label", "title", constants)
                                 if section != "" {
                                     section = section + "/"
                                 }
@@ -1584,25 +1202,25 @@ fn lint_agent_surface(
                             k = k + 1
                         }
 
-                        let mut lbl = control_label(tokens, props, constants)
+                        let mut lbl = control_label(tokens, props_fields, constants)
                         if !lbl.present {
                             lbl = field_lbl
                         }
-                        if !hidden && !lbl.present && !has_accessibility_name(tokens, props, constants) {
+                        if !hidden && !lbl.present && !has_accessibility_name(tokens, props_fields, constants) {
                             push_warning_tok(
-                                warnings,
+                                mut warnings,
                                 "ui-agent-unnamed-control",
                                 "W1225",
                                 "`" + name +
                                     "` has no visible label, accessibility name, or named `Field`; add a semantic label or mark it `AgentPolicy.Hidden`.",
-                                tokens.index_get(i),
+                                tokens[i],
                                 0,
                                 false,
                             )
                         }
                         if !hidden && lbl.present && lbl.literal && !in_keyed_rows {
                             labelled.push(LabelOccurrence {
-                                control_token: i,
+                                control_token: i + 0,
                                 label_token: lbl.token,
                                 canonical: normalize_label(lbl.text),
                                 section: section,
@@ -1614,13 +1232,13 @@ fn lint_agent_surface(
             i = i + 1
         }
 
-        let group_counts = HashMap[String, i64].new()
+        let mut group_counts = HashMap[String, i64].new()
         let mut gi: i64 = 0
         while gi < labelled.len() {
             let occ = labelled.index_get(gi)
             if occ.canonical != "" {
                 let gkey = occ.section + "\n" + occ.canonical
-                let prev = group_counts.get(gkey) ?? 0
+                let prev = if group_counts.contains(gkey) { group_counts.index_get(gkey) } else { 0 }
                 let _ = group_counts.insert(gkey, prev + 1)
             }
             gi = gi + 1
@@ -1630,14 +1248,15 @@ fn lint_agent_surface(
             let occ = labelled.index_get(oi)
             if occ.canonical != "" {
                 let gkey = occ.section + "\n" + occ.canonical
-                if (group_counts.get(gkey) ?? 0) >= 2 && occ.label_token >= 0 {
+                let cnt = if group_counts.contains(gkey) { group_counts.index_get(gkey) } else { 0 }
+                if cnt >= 2 && occ.label_token >= 0 {
                     push_warning_tok(
-                        warnings,
+                        mut warnings,
                         "ui-agent-ambiguous-label",
                         "W1226",
                         "multiple interactive controls in this section share the label `" +
                             occ.canonical + "`; add a verb or object qualifier.",
-                        tokens.index_get(occ.label_token),
+                        tokens[occ.label_token],
                         0,
                         false,
                     )
@@ -1647,7 +1266,7 @@ fn lint_agent_surface(
         }
         vi = vi + 1
     }
-    lint_agent_specs(tokens, warnings)
+    lint_agent_specs(tokens, mut warnings)
 }
 
 fn strip_underscores(s: String) -> String {
@@ -1709,7 +1328,7 @@ fn parse_decimal_f64(s: String) -> Option[f64] {
     return Some(v)
 }
 
-fn static_number(tokens: Vec[SourceToken], field_opt: Option[LintField]) -> Option[StaticNumber] {
+fn static_number(tokens: []SourceToken, field_opt: Option[LintField]) -> Option[StaticNumber] {
     let Some(field) = field_opt else {
         return None
     }
@@ -1717,14 +1336,14 @@ fn static_number(tokens: Vec[SourceToken], field_opt: Option[LintField]) -> Opti
         return None
     }
     let mut first = field.first
-    let negative = tokens.index_get(first).text == "-"
+    let negative = tokens[first].text == "-"
     if negative {
         first = first + 1
     }
-    if first + 1 != field.end || !token_kind_eq(tokens.index_get(first).kind, SourceTokenKind.Literal) {
+    if first + 1 != field.end || !token_kind_eq(tokens[first].kind, SourceTokenKind.Literal) {
         return None
     }
-    let tok = tokens.index_get(first)
+    let tok = tokens[first]
     let clean = strip_underscores(tok.text)
     let cn = byte_len(clean)
     let mut num: f64 = 0.0
@@ -1748,7 +1367,7 @@ fn static_number(tokens: Vec[SourceToken], field_opt: Option[LintField]) -> Opti
         }
         num = fv
     }
-    let start_off = tokens.index_get(field.first).offset
+    let start_off = tokens[field.first].offset
     return Some(StaticNumber {
         value: if negative { -num } else { num },
         offset: start_off,
@@ -1756,7 +1375,7 @@ fn static_number(tokens: Vec[SourceToken], field_opt: Option[LintField]) -> Opti
     })
 }
 
-fn inline_fields(tokens: Vec[SourceToken], field_opt: Option[LintField]) -> Vec[LintField] {
+fn inline_fields(tokens: []SourceToken, field_opt: Option[LintField]) -> Vec[LintField] {
     let empty = Vec[LintField].new()
     let Some(field) = field_opt else {
         return empty
@@ -1765,11 +1384,11 @@ fn inline_fields(tokens: Vec[SourceToken], field_opt: Option[LintField]) -> Vec[
         return empty
     }
     let open = field.first + 1
-    if open >= field.end || tokens.index_get(open).text != "{" ||
-        tokens.index_get(open).match_idx + 1 != field.end {
+    if open >= field.end || tokens[open].text != "{" ||
+        tokens[open].match_idx + 1 != field.end {
         return empty
     }
-    return collect_fields(tokens, open, tokens.index_get(open).match_idx)
+    return collect_fields(tokens, open, tokens[open].match_idx)
 }
 
 fn is_touch_control(name: String) -> bool {
@@ -1786,7 +1405,7 @@ fn is_interactive_role_name(w: String) -> bool {
         w == "Checkbox" || w == "Radio" || w == "Slider"
 }
 
-fn has_interactive_role(tokens: Vec[SourceToken], role_opt: Option[LintField]) -> bool {
+fn has_interactive_role(tokens: []SourceToken, role_opt: Option[LintField]) -> bool {
     let Some(role) = role_opt else {
         return false
     }
@@ -1802,11 +1421,11 @@ fn is_interaction_handler_name(w: String) -> bool {
         w == "on_key_down" || w == "on_key"
 }
 
-fn has_interaction(tokens: Vec[SourceToken], props: PropsLiteral) -> bool {
+fn has_interaction(tokens: []SourceToken, fields: []LintField) -> bool {
     let mut i: i64 = 0
-    while i < props.fields.len() {
-        let field = props.fields.index_get(i)
-        if is_interaction_handler_name(tokens.index_get(field.name).text) {
+    while i < fields.len() {
+        let field = fields[i]
+        if is_interaction_handler_name(tokens[field.name].text) {
             if field.first == field.name || constant_path(tokens, field.first, field.end) {
                 if path_name(tokens, field.first, field.end) == "None" {
                     i = i + 1
@@ -1821,8 +1440,8 @@ fn has_interaction(tokens: Vec[SourceToken], props: PropsLiteral) -> bool {
 }
 
 fn small_touch_bound(
-    tokens: Vec[SourceToken],
-    fields: Vec[LintField],
+    tokens: []SourceToken,
+    fields: []LintField,
     dim: String,
     min_name: String,
     max_name: String,
@@ -1852,10 +1471,10 @@ fn small_touch_bound(
 }
 
 fn lint_touch_bounds(
-    tokens: Vec[SourceToken],
-    props: PropsLiteral,
-    fields: Vec[LintField],
-    warnings: Vec[LintWarning],
+    tokens: []SourceToken,
+    owner_name: String,
+    fields: []LintField,
+    mut warnings: Vec[LintWarning],
 ) -> void {
     let w_opt = small_touch_bound(tokens, fields, "width", "min_width", "max_width")
     let h_opt = small_touch_bound(tokens, fields, "height", "min_height", "max_height")
@@ -1877,10 +1496,10 @@ fn lint_touch_bounds(
         "height"
     }
     push_warning_span(
-        warnings,
+        mut warnings,
         "ui-mobile-touch-target",
         "W1228",
-        "`" + props.owner_name + "` has an explicit " + dim_text +
+        "`" + owner_name + "` has an explicit " + dim_text +
             " below 44pt. Give the interactive target at least 44×44pt.",
         chosen.offset,
         chosen.length,
@@ -1888,14 +1507,14 @@ fn lint_touch_bounds(
     )
 }
 
-fn is_raw_color(tokens: Vec[SourceToken], field: LintField) -> bool {
+fn is_raw_color(tokens: []SourceToken, field: LintField) -> bool {
     if static_number(tokens, Some(field)).is_some() {
         return true
     }
     if field.first + 1 != field.end {
         return false
     }
-    let decoded = decode_string_token(tokens.index_get(field.first).text)
+    let decoded = decode_string_token(tokens[field.first].text)
     if decoded.formatted {
         return false
     }
@@ -1912,13 +1531,13 @@ fn is_dim_field_name(w: String) -> bool {
     return w == "width" || w == "height" || w == "radius" || w == "border_width" || w == "font_size"
 }
 
-fn lint_design_tokens(tokens: Vec[SourceToken], fields: Vec[LintField], warnings: Vec[LintWarning]) -> void {
+fn lint_design_tokens(tokens: []SourceToken, fields: []LintField, mut warnings: Vec[LintWarning]) -> void {
     let mut i: i64 = 0
     while i < fields.len() {
-        let field = fields.index_get(i)
+        let field = fields[i]
         i += 1
         if field.first >= field.end { continue }
-        let name = tokens.index_get(field.name).text
+        let name = tokens[field.name].text
         let mut code = ""
         let mut advice = ""
         if is_color_field_name(name) && is_raw_color(tokens, field) {
@@ -1938,21 +1557,21 @@ fn lint_design_tokens(tokens: Vec[SourceToken], fields: Vec[LintField], warnings
             }
         }
         if code != "" {
-            push_warning_tok(warnings, "ui-design-system", code, advice, tokens.index_get(field.first), 0, false)
+            push_warning_tok(mut warnings, "ui-design-system", code, advice, tokens[field.first], 0, false)
         }
     }
 }
 
 fn lint_hardcoded_chrome(
-    tokens: Vec[SourceToken],
-    fields: Vec[LintField],
+    tokens: []SourceToken,
+    fields: []LintField,
     is_control: bool,
-    warnings: Vec[LintWarning],
+    mut warnings: Vec[LintWarning],
 ) -> void {
     let mut fi: i64 = 0
     while fi < fields.len() {
-        let field = fields.index_get(fi)
-        let name = tokens.index_get(field.name).text
+        let field = fields[fi]
+        let name = tokens[field.name].text
         let color = is_color_field_name(name)
         let dim = is_control && is_dim_field_name(name)
         if (color || dim) && field.first < field.end {
@@ -1963,10 +1582,10 @@ fn lint_hardcoded_chrome(
                 None => false,
             }
             if hit_color || hit_dim {
-                let first_tok = tokens.index_get(field.first)
-                let last_tok = tokens.index_get(field.end - 1)
+                let first_tok = tokens[field.first]
+                let last_tok = tokens[field.end - 1]
                 push_warning_span(
-                    warnings,
+                    mut warnings,
                     "ui-hardcoded-tell",
                     "W1229",
                     "Hardcoded `" + name +
@@ -1982,60 +1601,61 @@ fn lint_hardcoded_chrome(
 }
 
 fn lint_native_affordances(
-    tokens: Vec[SourceToken],
+    tokens: []SourceToken,
     source: String,
-    declarations: UiDeclarations,
+    views: []DeclSpan,
     no_tells: bool,
-    warnings: Vec[LintWarning],
+    mut warnings: Vec[LintWarning],
 ) -> void {
-    let constants = collect_literal_constants(tokens, source)
+    let constants_vec = collect_literal_constants(tokens, source)
+    let constants = constants_vec.as_slice()
     let platforms = ["mobile", "ios", "android"]
     let mut vi: i64 = 0
-    while vi < declarations.views.len() {
-        let view = declarations.views.index_get(vi)
-        let props_list = find_props_literals(tokens, view.open + 1, view.close)
+    while vi < views.len() {
+        let view = views[vi]
+        let props_list_vec = find_props_literals(tokens, view.open + 1, view.close)
+        let props_list = props_list_vec.as_slice()
         let mut pi: i64 = 0
         while pi < props_list.len() {
-            let props = props_list.index_get(pi)
-            let name = props.owner_name
+            let name = props_list[pi].owner_name
+            let p_fields = __lint_vec_slice(props_list[pi].fields)
+            let p_type_idx = props_list[pi].type_index
             if name != "" {
-                let style = inline_fields(tokens, named_field(tokens, props.fields, "style"))
+                let style_vec = inline_fields(tokens, named_field(tokens, p_fields, "style"))
+                let style = style_vec.as_slice()
                 let native_control = is_touch_control(name)
-                let semantic_role = has_interactive_role(tokens, named_field(tokens, props.fields, "role"))
-                let handler = has_interaction(tokens, props)
+                let semantic_role = has_interactive_role(tokens, named_field(tokens, p_fields, "role"))
+                let handler = has_interaction(tokens, p_fields)
                 if native_control || semantic_role || handler {
-                    lint_touch_bounds(tokens, props, style, warnings)
-                    lint_touch_bounds(tokens, props, props.fields, warnings)
+                    lint_touch_bounds(tokens, name, style, mut warnings)
+                    lint_touch_bounds(tokens, name, p_fields, mut warnings)
                     let mut pli: i64 = 0
                     while pli < 3 {
-                        let bag = inline_fields(tokens, named_field(tokens, props.fields, platforms[pli]))
-                        lint_touch_bounds(tokens, props, bag, warnings)
-                        lint_touch_bounds(
-                            tokens,
-                            props,
-                            inline_fields(tokens, named_field(tokens, bag, "style")),
-                            warnings,
-                        )
+                        let bag_vec = inline_fields(tokens, named_field(tokens, p_fields, platforms[pli]))
+                        let bag = bag_vec.as_slice()
+                        lint_touch_bounds(tokens, name, bag, mut warnings)
+                        let bag_style_vec = inline_fields(tokens, named_field(tokens, bag, "style"))
+                        lint_touch_bounds(tokens, name, bag_style_vec.as_slice(), mut warnings)
                         pli = pli + 1
                     }
                 }
-                lint_design_tokens(tokens, style, warnings)
+                lint_design_tokens(tokens, style, mut warnings)
                 if no_tells {
-                    lint_hardcoded_chrome(tokens, style, native_control, warnings)
-                    lint_hardcoded_chrome(tokens, props.fields, native_control, warnings)
+                    lint_hardcoded_chrome(tokens, style, native_control, mut warnings)
+                    lint_hardcoded_chrome(tokens, p_fields, native_control, mut warnings)
                 }
                 if handler && is_layout_primitive(name) {
-                    let named = control_label(tokens, props, constants).present ||
-                        named_label_2(tokens, props.fields, "text", "", constants).present ||
-                        has_accessibility_name(tokens, props, constants)
+                    let named = control_label(tokens, p_fields, constants).present ||
+                        named_label_2(tokens, p_fields, "text", "", constants).present ||
+                        has_accessibility_name(tokens, p_fields, constants)
                     if !semantic_role || !named {
                         push_warning_tok(
-                            warnings,
+                            mut warnings,
                             "ui-accessible-interaction",
                             "W1229",
                             "Interactive `" + name +
                                 "` needs a semantic role and accessible name. Use a native control or supply both affordances.",
-                            tokens.index_get(props.type_index),
+                            tokens[p_type_idx],
                             0,
                             false,
                         )
@@ -2052,26 +1672,26 @@ fn load_semantic_effects(
     kova_bin: String,
     file: String,
     analysis_path: String,
-    suspending: HashMap[String, bool],
+    mut suspending: HashMap[String, bool],
 ) -> void {
     if kova_bin == "" || file == "" {
         return
     }
-    let args = Vec[String].new()
+    let mut args = Vec[String].new()
     args.push("check")
     args.push(file)
     args.push("--emit-analysis=" + analysis_path)
-    let res = run_cmd(kova_bin, args, "")
+    let res = run_cmd(kova_bin, move args, "")
     if res.code != 0 || !fs_is_file(analysis_path) {
         return
     }
     let Some(bytes) = fs_read_text(analysis_path) else {
         return
     }
-    parse_analysis_effects(bytes, suspending)
+    parse_analysis_effects(bytes, mut suspending)
 }
 
-fn parse_analysis_effects(json_text: String, suspending: HashMap[String, bool]) -> void {
+fn parse_analysis_effects(json_text: String, mut suspending: HashMap[String, bool]) -> void {
     let cur = JsonCursor.create(json_text)
     cur.expect_object_start() catch { return }
     let mut schema_ok = false
@@ -2167,16 +1787,17 @@ pub fn lint_source_text(
     no_tells: bool,
 ) -> Vec[LintWarning] {
     let scanned = scan_source(source, false)
-    let tokens = scanned.tokens
-    let declarations = find_declarations(tokens)
+    let tokens = scanned.tokens.as_slice()
+    let mut declarations = find_declarations(tokens)
     if !declarations.views.is_empty() && analysis_path != "" {
-        load_semantic_effects(kova_bin, file, analysis_path, declarations.suspending)
+        load_semantic_effects(kova_bin, file, analysis_path, mut declarations.suspending)
     }
-    let warnings = Vec[LintWarning].new()
+    let mut warnings = Vec[LintWarning].new()
     let mut pi: i64 = 0
     while pi < declarations.props.len() {
         let p = declarations.props.index_get(pi)
-        lint_handlers(tokens, collect_fields(tokens, p.open, p.close), warnings)
+        let f_vec = collect_fields(tokens, p.open, p.close)
+        lint_handlers(tokens, f_vec.as_slice(), mut warnings)
         pi = pi + 1
     }
     let mut vi: i64 = 0
@@ -2185,32 +1806,34 @@ pub fn lint_source_text(
         let literals = props_literals_in_view(tokens, view)
         let mut li: i64 = 0
         while li < literals.len() {
-            lint_nested_props(tokens, literals.index_get(li), warnings)
+            lint_nested_props(tokens, literals.index_get(li), mut warnings)
             li = li + 1
         }
         let mut i = view.open + 1
         while i < view.close {
-            let tok = tokens.index_get(i)
+            let tok = tokens[i]
             let text = tok.text
-            let next = if i + 1 < tokens.len() { tokens.index_get(i + 1).text } else { "" }
+            let next = if i + 1 < tokens.len() { tokens[i + 1].text } else { "" }
             if text == "." && i + 2 < view.close && next == "map" &&
-                tokens.index_get(i + 2).text == "(" {
+                tokens[i + 2].text == "(" {
                 let mut inside_keyed = false
                 let mut m = literals.len()
                 while m > 0 {
                     m = m - 1
                     let lit = literals.index_get(m)
                     if lit.open < i && i < lit.close {
-                        if is_keyed_list_props(tokens.index_get(lit.name_index).text) &&
-                            fields_have_key(tokens, collect_fields(tokens, lit.open, lit.close)) {
-                            inside_keyed = true
+                        if is_keyed_list_props(tokens[lit.name_index].text) {
+                            let lf_vec = collect_fields(tokens, lit.open, lit.close)
+                            if fields_have_key(tokens, lf_vec.as_slice()) {
+                                inside_keyed = true
+                            }
                         }
                         break
                     }
                 }
                 if !inside_keyed {
                     push_warning_tok(
-                        warnings,
+                        mut warnings,
                         "ui-missing-list-key",
                         "W1223",
                         "Dynamic `.map(...)` inside `@view` has no stable identity; use `Each` or `VirtualList` with a `key:` field.",
@@ -2224,7 +1847,7 @@ pub fn lint_source_text(
             let io_mod = next == "." && (text == "http" || text == "fs" || text == "sql")
             if known || io_mod || text == "await" || (text == "@" && next == "may_suspend") {
                 push_warning_tok(
-                    warnings,
+                    mut warnings,
                     "ui-suspending-view",
                     "W1224",
                     "`@view` functions must not suspend or block; move `" + text +
@@ -2238,8 +1861,9 @@ pub fn lint_source_text(
         }
         vi = vi + 1
     }
-    lint_agent_surface(tokens, source, declarations, warnings)
-    lint_native_affordances(tokens, source, declarations, no_tells, warnings)
+    let views_s = declarations.views.as_slice()
+    lint_agent_surface(tokens, source, views_s, mut warnings)
+    lint_native_affordances(tokens, source, views_s, no_tells, mut warnings)
     warnings.sort_by(|a, b| {
         if a.offset != b.offset {
             return a.offset < b.offset
@@ -2250,7 +1874,7 @@ pub fn lint_source_text(
 }
 
 fn line_starts(source: String) -> Vec[i64] {
-    let lines = Vec[i64].new()
+    let mut lines = Vec[i64].new()
     lines.push(0)
     let n = byte_len(source)
     let mut i: i64 = 0
@@ -2263,12 +1887,12 @@ fn line_starts(source: String) -> Vec[i64] {
     return lines
 }
 
-fn upper_bound_line(lines: Vec[i64], offset: i64) -> i64 {
+fn upper_bound_line(lines: []i64, offset: i64) -> i64 {
     let mut lo: i64 = 0
     let mut hi = lines.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if lines.index_get(mid) <= offset {
+        if lines[mid] <= offset {
             lo = mid + 1
         } else {
             hi = mid
@@ -2277,12 +1901,12 @@ fn upper_bound_line(lines: Vec[i64], offset: i64) -> i64 {
     return if lo <= 0 { 1 } else { lo }
 }
 
-fn warning_to_json(w: LintWarning, file: String, lines: Vec[i64]) -> String {
+fn warning_to_json(w: LintWarning, file: String, lines: []i64) -> String {
     let ln = upper_bound_line(lines, w.offset)
-    let col = w.offset - lines.index_get(ln - 1) + 1
+    let col = w.offset - lines[ln - 1] + 1
     let end = w.offset + w.length
     let end_ln = upper_bound_line(lines, end)
-    let end_col = end - lines.index_get(end_ln - 1) + 1
+    let end_col = end - lines[end_ln - 1] + 1
     let sev = if w.is_error { "error" } else { "warning" }
     let ack = if w.is_error { "unwaivable" } else { "unacked" }
 
@@ -2332,10 +1956,10 @@ struct BaseLintReport {
 fn parse_base_lint_report(raw_json: String) -> Result[BaseLintReport, String] {
     let cur = JsonCursor.create(raw_json)
     cur.expect_object_start() catch { return Err("expected a lint report") }
-    let members = Vec[LintJsonMember].new()
-    let targets = Vec[String].new()
-    let warnings_raw = Vec[String].new()
-    let errors_raw = Vec[String].new()
+    let mut members = Vec[LintJsonMember].new()
+    let mut targets = Vec[String].new()
+    let mut warnings_raw = Vec[String].new()
+    let mut errors_raw = Vec[String].new()
     let mut saw_targets = false
     let mut saw_warnings = false
     let mut base_clean = false
@@ -2398,10 +2022,10 @@ fn parse_base_lint_report(raw_json: String) -> Result[BaseLintReport, String] {
         return Err("expected a lint report")
     }
     return Ok(BaseLintReport {
-        members: members,
-        targets: targets,
-        warnings_raw: warnings_raw,
-        errors_raw: errors_raw,
+        members: move members,
+        targets: move targets,
+        warnings_raw: move warnings_raw,
+        errors_raw: move errors_raw,
         base_clean: base_clean,
         acked_count: acked_count,
     })
@@ -2506,7 +2130,7 @@ fn print_lint_diagnostic(raw_diag: String) -> void {
 @io
 pub fn run_lint(kova_bin: String, args: Vec[String]) -> i32 {
     let usage = "usage: kova-ui lint [file|dir|./...] [--format=json] [--deny-warnings] [--no-tells]\n"
-    let cmd_args = Vec[String].new()
+    let mut cmd_args = Vec[String].new()
     cmd_args.push("lint")
     cmd_args.push("--format=json")
     let mut json = false
@@ -2531,8 +2155,9 @@ pub fn run_lint(kova_bin: String, args: Vec[String]) -> i32 {
             if arg == "--deny-warnings" {
                 deny_warnings = true
             }
+            let is_dd = arg == "--"
             cmd_args.push(arg)
-            if arg == "--" {
+            if is_dd {
                 let mut rest = i + 1
                 while rest < args.len() {
                     cmd_args.push(args.index_get(rest))
@@ -2544,7 +2169,7 @@ pub fn run_lint(kova_bin: String, args: Vec[String]) -> i32 {
         i = i + 1
     }
 
-    let base = run_cmd(kova_bin, cmd_args, "")
+    let base = run_cmd(kova_bin, move cmd_args, "")
     if byte_len(base.stderr) > 0 {
         write_stderr(base.stderr)
     }
@@ -2558,23 +2183,25 @@ pub fn run_lint(kova_bin: String, args: Vec[String]) -> i32 {
         return if base.code != 0 { base.code } else { 2 }
     }
 
-    let seen_warnings = HashMap[String, bool].new()
-    let warnings = Vec[String].new()
+    let mut seen_warnings = HashMap[String, bool].new()
+    let mut warnings = Vec[String].new()
     let mut wi: i64 = 0
     while wi < report.warnings_raw.len() {
         let wraw = report.warnings_raw.index_get(wi)
+        let dkey = diag_dedup_key(wraw)
         warnings.push(wraw)
-        let _ = seen_warnings.insert(diag_dedup_key(wraw), true)
+        let _ = seen_warnings.insert(dkey, true)
         wi = wi + 1
     }
 
-    let seen_errors = HashMap[String, bool].new()
-    let errors = Vec[String].new()
+    let mut seen_errors = HashMap[String, bool].new()
+    let mut errors = Vec[String].new()
     let mut ei: i64 = 0
     while ei < report.errors_raw.len() {
         let eraw = report.errors_raw.index_get(ei)
+        let dkey = diag_dedup_key(eraw)
         errors.push(eraw)
-        let _ = seen_errors.insert(diag_dedup_key(eraw), true)
+        let _ = seen_errors.insert(dkey, true)
         ei = ei + 1
     }
 
@@ -2593,7 +2220,8 @@ pub fn run_lint(kova_bin: String, args: Vec[String]) -> i32 {
         }
         let local = lint_source_text(kova_bin, file, analysis_path, source, no_tells)
         if !local.is_empty() {
-            let lines = line_starts(source)
+            let lines_vec = line_starts(source)
+            let lines = lines_vec.as_slice()
             let mut k: i64 = 0
             while k < local.len() {
                 let lw = local.index_get(k)

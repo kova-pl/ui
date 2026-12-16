@@ -3,6 +3,7 @@
 package x.app.scope
 
 import std.collections.{SlotKey, SlotMap}
+import std.mem.{ArenaMgr, ArenaRef}
 import std.task.{TaskScope}
 
 pub enum ScopeKind { Application, Connection, Session, Request, Component, Operation, Transaction }
@@ -91,10 +92,41 @@ fn accepts(parent: ScopeKind, child: ScopeKind) -> bool {
     }
 }
 
-pub struct AppScopes {
+struct AppScopesInner {
     entries: SlotMap[Entry],
     work: SlotMap[Work],
     groups: SlotMap[LinkedGroup],
+}
+
+impl AppScopesInner {
+    @no_suspend
+    fn get_entry(self, key: SlotKey) -> Option[Entry] {
+        if let Some(s) = self.entries.get(key) {
+            return Some(s[0])
+        }
+        return None
+    }
+
+    @no_suspend
+    fn get_work(self, key: SlotKey) -> Option[Work] {
+        if let Some(s) = self.work.get(key) {
+            return Some(s[0])
+        }
+        return None
+    }
+
+    @no_suspend
+    fn get_group(self, key: SlotKey) -> Option[LinkedGroup] {
+        if let Some(s) = self.groups.get(key) {
+            return Some(s[0])
+        }
+        return None
+    }
+}
+
+pub struct AppScopes {
+    arena: ArenaMgr,
+    ptr: *mut AppScopesInner,
     root_id: ScopeId,
     max_scopes: i64,
     max_work: i64,
@@ -106,16 +138,43 @@ impl AppScopes {
         if max_scopes < 1 || max_work < 1 || max_scopes > 4294967296 || max_work > 4294967296 {
             return Err(ScopeError.InvalidLimit)
         }
-        let entries = SlotMap[Entry].with_capacity(max_scopes)
+        let mut entries = SlotMap[Entry].with_capacity(max_scopes)
         let key = entries.insert(Entry { kind: ScopeKind.Application })
+        let arena = ArenaMgr.new(sizeof[AppScopesInner]() + 4096)
+        let r = ArenaRef[AppScopesInner].new(arena) ?? {
+            arena.destroy()
+            return Err(ScopeError.Full)
+        }
+        let p = unsafe { ptr.from_addr[*mut AppScopesInner](r.address()) }
+        unsafe {
+            *p = AppScopesInner {
+                entries: move entries,
+                work: SlotMap[Work].with_capacity(max_work),
+                groups: SlotMap[LinkedGroup].new(),
+            }
+        }
         return Ok(AppScopes {
-            entries: entries,
-            work: SlotMap[Work].with_capacity(max_work),
-            groups: SlotMap[LinkedGroup].create(),
+            arena: arena,
+            ptr: p,
             root_id: ScopeId { key: key },
             max_scopes: max_scopes,
             max_work: max_work,
         })
+    }
+
+    @no_suspend
+    fn get_entry(self, key: SlotKey) -> Option[Entry] {
+        return unsafe { (*self.ptr).get_entry(key) }
+    }
+
+    @no_suspend
+    fn get_work(self, key: SlotKey) -> Option[Work] {
+        return unsafe { (*self.ptr).get_work(key) }
+    }
+
+    @no_suspend
+    fn get_group(self, key: SlotKey) -> Option[LinkedGroup] {
+        return unsafe { (*self.ptr).get_group(key) }
     }
 
     pub fn root(self) -> ScopeId { return self.root_id }
@@ -126,7 +185,7 @@ impl AppScopes {
     pub fn is_open(self, id: ScopeId) -> bool {
         let mut at = id
         while true {
-            let row = self.entries.get(at.key) ?? { return false }
+            let row = self.get_entry(at.key) ?? { return false }
             if row.closing { return false }
             at = row.parent ?? { return true }
         }
@@ -138,7 +197,7 @@ impl AppScopes {
     pub fn encloses(self, parent: ScopeId, child: ScopeId) -> bool {
         let mut at = child
         while true {
-            let row = self.entries.get(at.key) ?? { return false }
+            let row = self.get_entry(at.key) ?? { return false }
             at = row.parent ?? { return false }
             if same_key(at.key, parent.key) { return self.is_open(parent) }
         }
@@ -146,7 +205,7 @@ impl AppScopes {
     }
 
     pub fn snapshot(self, id: ScopeId) -> Option[ScopeSnapshot] {
-        let row = self.entries.get(id.key) ?? { return None }
+        let row = self.get_entry(id.key) ?? { return None }
         let mut phase = ScopePhase.Open
         if !self.is_open(id) {
             phase = if row.pending == 0 && row.children == 0 && row.groups == 0 { ScopePhase.Quiet } else { ScopePhase.Draining }
@@ -156,15 +215,15 @@ impl AppScopes {
 
     @io
     pub fn open(self, parent: ScopeId, kind: ScopeKind) -> Result[ScopeId, ScopeError] {
-        let mut row = self.entries.get(parent.key) ?? { return Err(ScopeError.Stale) }
+        let mut row = self.get_entry(parent.key) ?? { return Err(ScopeError.Stale) }
         if !self.is_open(parent) { return Err(ScopeError.Closing) }
         if !accepts(row.kind, kind) { return Err(ScopeError.InvalidParent) }
-        if self.entries.len() >= self.max_scopes { return Err(ScopeError.Full) }
-        let key = self.entries.insert_reserved(Entry { kind: kind, parent: Some(parent) }) catch {
+        if unsafe { (*self.ptr).entries.len() } >= self.max_scopes { return Err(ScopeError.Full) }
+        let key = unsafe { (*self.ptr).entries.insert_reserved(Entry { kind: kind, parent: Some(parent) }) } catch {
             return Err(ScopeError.Full)
         }
         row.children += 1
-        let _ = self.entries.set(parent.key, row)
+        let _ = unsafe { (*self.ptr).entries.set(parent.key, row) }
         return Ok(ScopeId { key: key })
     }
 
@@ -172,15 +231,15 @@ impl AppScopes {
     // invalidates the current job. Independent jobs do not enter this lane.
     @io
     fn start(self, id: ScopeId, latest_only: bool) -> Result[WorkTicket, ScopeError] {
-        let mut row = self.entries.get(id.key) ?? { return Err(ScopeError.Stale) }
+        let mut row = self.get_entry(id.key) ?? { return Err(ScopeError.Stale) }
         if !self.is_open(id) { return Err(ScopeError.Closing) }
-        if self.work.len() >= self.max_work { return Err(ScopeError.Full) }
-        let key = self.work.insert_reserved(Work { scope: id, latest_only: latest_only }) catch {
+        if unsafe { (*self.ptr).work.len() } >= self.max_work { return Err(ScopeError.Full) }
+        let key = unsafe { (*self.ptr).work.insert_reserved(Work { scope: id, latest_only: latest_only }) } catch {
             return Err(ScopeError.Full)
         }
         if latest_only { row.latest = Some(key) }
         row.pending += 1
-        let _ = self.entries.set(id.key, row)
+        let _ = unsafe { (*self.ptr).entries.set(id.key, row) }
         return Ok(WorkTicket { key: key })
     }
 
@@ -198,17 +257,17 @@ impl AppScopes {
     // this check and publication. Neither success nor rejection releases a slot.
     @no_suspend
     pub fn claim(self, destination: ScopeId, ticket: WorkTicket) -> Result[void, ScopeError] {
-        let mut job = self.work.get(ticket.key) ?? { return Err(ScopeError.Stale) }
+        let mut job = self.get_work(ticket.key) ?? { return Err(ScopeError.Stale) }
         if !same_key(job.scope.key, destination.key) { return Err(ScopeError.Stale) }
         if !self.is_open(destination) { return Err(ScopeError.Closing) }
         if job.delivered { return Err(ScopeError.AlreadyDelivered) }
         if job.latest_only {
-            let row = self.entries.get(destination.key) ?? { return Err(ScopeError.Stale) }
+            let row = self.get_entry(destination.key) ?? { return Err(ScopeError.Stale) }
             let latest = row.latest ?? { return Err(ScopeError.Stale) }
             if !same_key(latest, ticket.key) { return Err(ScopeError.Stale) }
         }
         job.delivered = true
-        let _ = self.work.set(ticket.key, job)
+        let _ = unsafe { (*self.ptr).work.replace(ticket.key, job) }.is_ok()
         return Ok(void)
     }
 
@@ -216,55 +275,55 @@ impl AppScopes {
     // adapter that knows external access has ended may issue this receipt.
     @io
     pub fn finish(self, ticket: WorkTicket) -> bool {
-        let job = self.work.remove(ticket.key) ?? { return false }
-        let mut row = self.entries.get(job.scope.key) ?? { return false }
+        let job = unsafe { (*self.ptr).work.remove(ticket.key) } ?? { return false }
+        let mut row = self.get_entry(job.scope.key) ?? { return false }
         row.pending -= 1
         if let Some(latest) = row.latest {
             if same_key(latest, ticket.key) { row.latest = None }
         }
-        return self.entries.set(job.scope.key, row)
+        return unsafe { (*self.ptr).entries.set(job.scope.key, row) }
     }
 
     // Borrow the runtime handle until unlink. Keep the registry free of
     // user callbacks and cap group count independently of admitted jobs.
     @io
     pub fn link_tasks(self, owner: ScopeId, tasks: TaskScope) -> Result[TaskLink, ScopeError] {
-        let mut row = self.entries.get(owner.key) ?? { return Err(ScopeError.Stale) }
+        let mut row = self.get_entry(owner.key) ?? { return Err(ScopeError.Stale) }
         if !self.is_open(owner) { return Err(ScopeError.Closing) }
-        if self.groups.len() >= self.max_scopes { return Err(ScopeError.Full) }
-        let key = self.groups.insert(LinkedGroup { owner: owner, tasks: tasks })
+        if unsafe { (*self.ptr).groups.len() } >= self.max_scopes { return Err(ScopeError.Full) }
+        let key = unsafe { (*self.ptr).groups.insert(LinkedGroup { owner: owner, tasks: tasks }) }
         row.groups += 1
-        let _ = self.entries.set(owner.key, row)
+        let _ = unsafe { (*self.ptr).entries.set(owner.key, row) }
         return Ok(TaskLink { key: key })
     }
 
     pub fn canceled(self, link: TaskLink) -> bool {
-        let group = self.groups.get(link.key) ?? { return false }
+        let group = self.get_group(link.key) ?? { return false }
         return group.notified
     }
 
     @io
     pub fn unlink_tasks(self, link: TaskLink) -> bool {
-        let group = self.groups.remove(link.key) ?? { return false }
-        let mut row = self.entries.get(group.owner.key) ?? { return false }
+        let group = unsafe { (*self.ptr).groups.remove(link.key) } ?? { return false }
+        let mut row = self.get_entry(group.owner.key) ?? { return false }
         row.groups -= 1
-        return self.entries.set(group.owner.key, row)
+        return unsafe { (*self.ptr).entries.set(group.owner.key, row) }
     }
 
     // Fence the entire subtree first. Only visit registered runtime groups,
     // including groups whose owner is below the disconnected connection.
     @io
     pub fn close(self, id: ScopeId) -> bool {
-        let mut row = self.entries.get(id.key) ?? { return false }
+        let mut row = self.get_entry(id.key) ?? { return false }
         if row.closing { return true }
         row.closing = true
-        if !self.entries.set(id.key, row) { return false }
+        if !unsafe { (*self.ptr).entries.set(id.key, row) } { return false }
         let mut i: i64 = 0
-        while i < self.groups.capacity() {
-            if let Some(key) = self.groups.key_at(i) {
-                if let Some(group) = self.groups.get(key) {
+        while i < unsafe { (*self.ptr).groups.capacity() } {
+            if let Some(key) = unsafe { (*self.ptr).groups.key_at(i) } {
+                if let Some(group) = self.get_group(key) {
                     if !group.notified && !self.is_open(group.owner) {
-                        let _ = self.groups.set(key, LinkedGroup { notified: true, ..group })
+                        let _ = unsafe { (*self.ptr).groups.set(key, LinkedGroup { notified: true, ..group }) }
                         group.tasks.cancel()
                     }
                 }
@@ -277,13 +336,13 @@ impl AppScopes {
     // Release bottom-up only after the owner's cleanup has actually finished.
     @io
     pub fn retire(self, id: ScopeId) -> Result[void, ScopeError] {
-        let row = self.entries.get(id.key) ?? { return Err(ScopeError.Stale) }
+        let row = self.get_entry(id.key) ?? { return Err(ScopeError.Stale) }
         if self.is_open(id) || row.children != 0 || row.pending != 0 || row.groups != 0 { return Err(ScopeError.Pending) }
-        let _ = self.entries.remove(id.key)
+        let _ = unsafe { (*self.ptr).entries.remove(id.key) }
         if let Some(parent) = row.parent {
-            let mut p = self.entries.get(parent.key) ?? { return Err(ScopeError.Stale) }
+            let mut p = self.get_entry(parent.key) ?? { return Err(ScopeError.Stale) }
             p.children -= 1
-            let _ = self.entries.set(parent.key, p)
+            let _ = unsafe { (*self.ptr).entries.set(parent.key, p) }
         }
         return Ok(void)
     }
@@ -291,12 +350,10 @@ impl AppScopes {
     // Single owning caller, exactly once after root retirement.
     @io
     pub fn destroy(self) -> void {
-        assert(self.entries.is_empty() && self.work.is_empty() && self.groups.is_empty())
-        let groups = self.groups
-        groups.destroy()
-        let work = self.work
-        let entries = self.entries
-        work.destroy()
-        entries.destroy()
+        assert(unsafe { (*self.ptr).entries.is_empty() && (*self.ptr).work.is_empty() && (*self.ptr).groups.is_empty() })
+        if builtin.addr(self.ptr) != 0 {
+            unsafe { builtin.drop_in_place[AppScopesInner](*self.ptr) }
+        }
+        self.arena.destroy()
     }
 }

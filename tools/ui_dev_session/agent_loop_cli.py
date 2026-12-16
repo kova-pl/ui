@@ -181,6 +181,57 @@ def _index_dom_widgets(doc_root: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return widgets
 
 
+_UNSET: Any = object()
+
+
+def _is_dom_widget_redacted(doc_root: dict[str, Any], backend_node_id: int) -> bool:
+    target_bid = int(backend_node_id)
+
+    def walk(node: dict[str, Any]) -> bool | None:
+        raw = node.get("attributes") or []
+        attrs = {str(raw[i]): str(raw[i + 1]) for i in range(0, len(raw) - 1, 2)}
+        bid = int(node.get("backendNodeId", 0) or 0)
+        if bid == target_bid:
+            return (
+                attrs.get("data-kova-redacted", "false") == "true"
+                or str(node.get("nodeValue", "")) == "[REDACTED]"
+            )
+        for ch in node.get("children") or []:
+            found = walk(ch)
+            if found is not None:
+                return found
+        return None
+
+    return bool(walk(doc_root))
+
+
+def _find_dom_widget_by_backend_node_id(
+    doc_root: dict[str, Any], backend_node_id: int
+) -> WidgetMatch | None:
+    target_bid = int(backend_node_id)
+
+    def walk(node: dict[str, Any]) -> WidgetMatch | None:
+        raw = node.get("attributes") or []
+        attrs = {str(raw[i]): str(raw[i + 1]) for i in range(0, len(raw) - 1, 2)}
+        bid = int(node.get("backendNodeId", 0) or 0)
+        if bid == target_bid:
+            return WidgetMatch(
+                backend_node_id=bid,
+                role=attrs.get("data-kova-role", ""),
+                name=attrs.get("data-kova-name", ""),
+                instance_id=attrs.get("data-kova-instance-id", ""),
+                template_id=attrs.get("data-kova-template-id", ""),
+                value=str(node.get("nodeValue", "")),
+            )
+        for ch in node.get("children") or []:
+            found = walk(ch)
+            if found is not None:
+                return found
+        return None
+
+    return walk(doc_root)
+
+
 def _compute_semantic_delta(
     prev_widgets: dict[str, dict[str, Any]] | None,
     curr_widgets: dict[str, dict[str, Any]],
@@ -407,6 +458,57 @@ class AgentUiDevLoopSession:
             "tested_capability_subset": TESTED_CLIENT_CAPABILITY_MATRIX,
         }
 
+    def _read_coherent_snapshot(
+        self,
+        *,
+        mode: str = "latest",
+        build_identity: str = "",
+        include_image: bool = True,
+        include_tree: bool = True,
+        max_torn_retries: int = 0,
+    ) -> tuple[dict[str, Any], dict[str, Any], str | None, str, dict[str, Any] | None]:
+        """Fetch an atomic barrier+frame(+image)(+DOM) snapshot with bounded torn-frame retries."""
+        if max_torn_retries < 0:
+            raise ValueError("max_torn_retries must be >= 0")
+        params: dict[str, Any] = {"mode": mode}
+        if build_identity:
+            params["buildIdentity"] = build_identity
+        params.update(snapshot=True, includeImage=include_image, includeTree=include_tree)
+
+        last_exc: AgentLoopError | None = None
+        for attempt in range(max_torn_retries + 1):
+            try:
+                result = self._cdp_call("KovaDev.waitForFrameBarrier", params)
+            except AgentLoopError as exc:
+                if (
+                    attempt < max_torn_retries
+                    and exc.failure_class == FAILURE_CAPTURE
+                    and "torn observation" in str(exc).lower()
+                ):
+                    last_exc = exc
+                    continue
+                raise
+            try:
+                bar = result["barrier"]
+                expected = FrameCoherenceTuple.read(bar)
+                if bar["status"] != "ready" or (mode == "exact_build" and expected.build_identity != build_identity):
+                    raise ValueError("unexpected build")
+                if FrameCoherenceTuple.read(result["frame"]) != expected:
+                    raise ValueError("frame changed")
+                png_sha256 = bar["content_sha256"]
+                png_b64 = result["image"] if include_image else None
+                if include_image and hashlib.sha256(base64.b64decode(png_b64, validate=True)).hexdigest() != png_sha256:
+                    raise ValueError("image digest mismatch")
+                root = result["root"] if include_tree else None
+                return bar, result["frame"], png_b64, png_sha256, root
+            except (KeyError, ValueError, TypeError) as exc:
+                last_exc = AgentLoopError(FAILURE_CAPTURE, f"incoherent frame: {exc}")
+                if attempt < max_torn_retries and str(exc) == "frame changed":
+                    continue
+                raise last_exc from exc
+        assert last_exc is not None
+        raise last_exc
+
     def wait_for_build(
         self,
         *,
@@ -414,31 +516,22 @@ class AgentUiDevLoopSession:
         build_identity: str = "",
         include_image: bool = True,
         include_semantic_delta: bool = True,
+        max_torn_retries: int = 0,
     ) -> dict[str, Any]:
         """Zero-sleep build-to-frame observation barrier (KOV-617)."""
-        params: dict[str, Any] = {"mode": mode}
-        if build_identity:
-            params["buildIdentity"] = build_identity
-        params.update(snapshot=True, includeImage=include_image, includeTree=include_semantic_delta)
-        result = self._cdp_call("KovaDev.waitForFrameBarrier", params)
-        try:
-            bar = result["barrier"]
-            expected = FrameCoherenceTuple.read(bar)
-            if bar["status"] != "ready" or (mode == "exact_build" and expected.build_identity != build_identity):
-                raise ValueError("unexpected build")
-            if FrameCoherenceTuple.read(result["frame"]) != expected:
-                raise ValueError("frame changed")
-            png_sha256 = bar["content_sha256"]
-            png_b64 = result["image"] if include_image else None
-            if include_image and hashlib.sha256(base64.b64decode(png_b64, validate=True)).hexdigest() != png_sha256:
-                raise ValueError("image digest mismatch")
-            delta = None
-            if include_semantic_delta:
-                curr = _index_dom_widgets(result["root"])
-                delta = _compute_semantic_delta(self._last_dom_widgets, curr)
-                self._last_dom_widgets = curr
-        except (KeyError, ValueError, TypeError) as exc:
-            raise AgentLoopError(FAILURE_CAPTURE, f"incoherent frame: {exc}") from exc
+        bar, _frame, png_b64, png_sha256, root = self._read_coherent_snapshot(
+            mode=mode,
+            build_identity=build_identity,
+            include_image=include_image,
+            include_tree=include_semantic_delta,
+            max_torn_retries=max_torn_retries,
+        )
+        delta = None
+        if include_semantic_delta:
+            assert root is not None
+            curr = _index_dom_widgets(root)
+            delta = _compute_semantic_delta(self._last_dom_widgets, curr)
+            self._last_dom_widgets = curr
 
         return {
             "ok": True,
@@ -641,18 +734,28 @@ class AgentUiDevLoopSession:
         backend_node_id: int | None = None,
     ) -> WidgetMatch:
         if backend_node_id is not None:
+            bid = int(backend_node_id)
             # Validate handle liveness via DOM.getContentQuads (detects stale/moved handles!)
-            quads = self._cdp_call("DOM.getContentQuads", {"backendNodeId": int(backend_node_id)})
+            quads = self._cdp_call("DOM.getContentQuads", {"backendNodeId": bid})
             if not quads.get("quads"):
-                raise AgentLoopError(FAILURE_STALE_TARGET, f"empty quads for node {backend_node_id}")
-            return WidgetMatch(
-                backend_node_id=int(backend_node_id),
-                role=role or "",
-                name=name or "",
-                instance_id="",
-                template_id="",
-                value="",
-            )
+                raise AgentLoopError(FAILURE_STALE_TARGET, f"empty quads for node {bid}")
+            doc = self._cdp_call("DOM.getDocument")
+            match = _find_dom_widget_by_backend_node_id(doc.get("root") or {}, bid)
+            if match is None:
+                raise AgentLoopError(
+                    FAILURE_STALE_TARGET, f"stale backend_node_id not in DOM: {bid}"
+                )
+            if role is not None and match.role != role:
+                raise AgentLoopError(
+                    FAILURE_STALE_TARGET,
+                    f"backend_node_id {bid} role mismatch: expected {role!r}, got {match.role!r}",
+                )
+            if name is not None and match.name != name:
+                raise AgentLoopError(
+                    FAILURE_STALE_TARGET,
+                    f"backend_node_id {bid} name mismatch: expected {name!r}, got {match.name!r}",
+                )
+            return match
         matches = self.client.locate_widgets(role=role, name=name)
         if not matches:
             raise AgentLoopError(
@@ -664,6 +767,24 @@ class AgentUiDevLoopSession:
                 cdp_code=-32002, detail={"candidates": [m.backend_node_id for m in matches]},
             )
         return matches[0]
+
+    def focus(
+        self,
+        *,
+        role: str | None = None,
+        name: str | None = None,
+        backend_node_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Focuses a single unambiguously resolved control via DOM.focus."""
+        w = self._resolve_widget(role=role, name=name, backend_node_id=backend_node_id)
+        self._cdp_call("DOM.focus", {"backendNodeId": w.backend_node_id})
+        return {
+            "ok": True,
+            "backend_node_id": w.backend_node_id,
+            "instance_id": w.instance_id,
+            "role": w.role,
+            "name": w.name,
+        }
 
     def click(
         self,
@@ -720,12 +841,26 @@ class AgentUiDevLoopSession:
         self,
         text: str,
         *,
-        role: str = "textbox",
-        name: str | None = "DevTextInput",
+        role: str | None = _UNSET,
+        name: str | None = _UNSET,
+        backend_node_id: int | None = None,
         clear_first: bool = True,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
-        w = self._resolve_widget(role=role, name=name)
+        eff_role = ("textbox" if backend_node_id is None else None) if role is _UNSET else role
+        eff_name = ("DevTextInput" if backend_node_id is None else None) if name is _UNSET else name
+        w = self._resolve_widget(role=eff_role, name=eff_name, backend_node_id=backend_node_id)
+        if clear_first:
+            is_redacted = w.value == "[REDACTED]"
+            if not is_redacted:
+                doc = self._cdp_call("DOM.getDocument")
+                is_redacted = _is_dom_widget_redacted(doc.get("root") or {}, w.backend_node_id)
+            if is_redacted:
+                raise AgentLoopError(
+                    FAILURE_UNSUPPORTED,
+                    f"REDACTED_FIELD_CLEAR_UNSUPPORTED: cannot safely clear redacted field backend_node_id={w.backend_node_id}",
+                    detail={"backend_node_id": w.backend_node_id, "instance_id": w.instance_id},
+                )
         self.click(backend_node_id=w.backend_node_id)
         if clear_first and w.value:
             for _ in range(len(w.value)):
@@ -746,7 +881,7 @@ class AgentUiDevLoopSession:
             eb.ActionRecord(
                 seq=len(self.action_log) + 1,
                 action_kind="fill",
-                selector_or_target=f"role={role},name={name}",
+                selector_or_target=f"role={w.role},name={w.name},bid={w.backend_node_id}",
                 payload_summary=text,
                 outcome="delivered",
                 frame_id_after=int(rec.get("frame_id", 0)),
@@ -759,11 +894,14 @@ class AgentUiDevLoopSession:
         self,
         delta_y: float,
         *,
-        role: str = "list",
-        name: str | None = "DevScrollList",
+        role: str | None = _UNSET,
+        name: str | None = _UNSET,
+        backend_node_id: int | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
-        w = self._resolve_widget(role=role, name=name)
+        eff_role = ("list" if backend_node_id is None else None) if role is _UNSET else role
+        eff_name = ("DevScrollList" if backend_node_id is None else None) if name is _UNSET else name
+        w = self._resolve_widget(role=eff_role, name=eff_name, backend_node_id=backend_node_id)
         quad = self._cdp_call("DOM.getContentQuads", {"backendNodeId": w.backend_node_id})["quads"][0]
         cx = 0.5 * (float(quad[0]) + float(quad[2]))
         cy = 0.5 * (float(quad[1]) + float(quad[5]))
@@ -857,11 +995,16 @@ class AgentUiDevLoopSession:
         """Verifies expected widget values (raising `assertion_failed` after saving failed evidence
         if any value mismatches) and persists an immutable KOV-628 evidence bundle.
         """
-        bar = self._cdp_call("KovaDev.waitForFrameBarrier", {"mode": "latest"})
-        png = self.screenshot()
-        dom = self._cdp_call("DOM.getDocument")
+        bar, _frame, png_b64, _png_sha256, root = self._read_coherent_snapshot(
+            mode="latest",
+            include_image=True,
+            include_tree=True,
+        )
+        assert png_b64 is not None and root is not None
+        png = base64.b64decode(png_b64, validate=True)
+        dom = {"root": root}
         ax = self._cdp_call("Accessibility.getFullAXTree")
-        widgets = _index_dom_widgets(dom["root"])
+        widgets = _index_dom_widgets(root)
 
         mismatches: list[str] = []
         for inst_key, expected_text in expected_widget_values.items():

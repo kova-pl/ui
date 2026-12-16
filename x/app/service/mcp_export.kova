@@ -1,0 +1,211 @@
+//! Explicit allowlist MCP metadata exporter consumable by KOV-1715.
+//! Never auto-exposes all methods: a method is exported ONLY if `mcp.expose == true`
+//! AND its `method_id` appears in the host-provided explicit allowlist.
+package x.app.service.mcp_export
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import x.app.service.ir.{
+    FieldDef, MethodDef, ServiceIr, TypeDef,
+    find_method_by_id, find_type_by_id, unwrap_container_type,
+}
+
+pub struct McpExportError {
+    pub method_id: String,
+    pub code: String,
+    pub message: String,
+}
+
+pub struct McpToolSpec {
+    pub tool_name: String,
+    pub method_id: String,
+    pub service_id: String,
+    pub major_version: i64,
+    pub description: String,
+    pub effect: String,
+    pub idempotency: String,
+    pub input_schema_json: String,
+    pub output_schema_json: String,
+}
+
+fn emit_field_json_schema(mut b: JsonBuilder, ir: ServiceIr, field_type: String, max_utf8_bytes: i64, max_items: i64) -> void {
+    let (container, inner) = unwrap_container_type(field_type)
+    if container == "list" {
+        b.begin_object()
+        b.field_str("type", "array")
+        if max_items > 0 {
+            b.field_i64("maxItems", max_items)
+        }
+        b.begin_field_object("items")
+        b.end_object()
+        b.end_object()
+        return
+    }
+    if container == "option" {
+        emit_field_json_schema(b, ir, inner, max_utf8_bytes, max_items)
+        return
+    }
+    b.begin_object()
+    if field_type == "string" || field_type == "bytes" {
+        b.field_str("type", "string")
+        if max_utf8_bytes > 0 {
+            b.field_i64("maxLength", max_utf8_bytes)
+        }
+    } else if field_type == "i64" {
+        b.field_str("type", "integer")
+        b.field_str("format", "int64")
+    } else if field_type == "f64" {
+        b.field_str("type", "number")
+    } else if field_type == "bool" {
+        b.field_str("type", "boolean")
+    } else {
+        let td_opt = find_type_by_id(ir, field_type)
+        match td_opt {
+            .Some(td) => {
+                if td.kind == "enum" {
+                    b.field_str("type", "string")
+                    b.begin_field_array("enum")
+                    let mut vi: i64 = 0
+                    while vi < td.variants.len() {
+                        b.elem_str(td.variants[vi].name)
+                        vi = vi + 1
+                    }
+                    b.end_array()
+                } else {
+                    b.field_str("type", "object")
+                    b.field_str("x-kova-type-id", td.type_id)
+                }
+            },
+            .None => {
+                b.field_str("type", "object")
+            },
+        }
+    }
+    b.end_object()
+}
+
+pub fn build_type_json_schema(ir: ServiceIr, type_id: String) -> String {
+    let mut b = JsonBuilder.create()
+    let td_opt = find_type_by_id(ir, type_id)
+    match td_opt {
+        .None => {
+            b.begin_object()
+            b.field_str("type", "object")
+            b.end_object()
+            return b.finish()
+        },
+        .Some(td) => {
+            if td.kind == "enum" {
+                b.begin_object()
+                b.field_str("type", "string")
+                b.begin_field_array("enum")
+                let mut vi: i64 = 0
+                while vi < td.variants.len() {
+                    b.elem_str(td.variants[vi].name)
+                    vi = vi + 1
+                }
+                b.end_array()
+                b.end_object()
+                return b.finish()
+            }
+            b.begin_object()
+            b.field_str("type", "object")
+            b.field_str("title", td.kova_name)
+            b.field_str("x-kova-type-id", td.type_id)
+            b.begin_field_object("properties")
+            let mut fi: i64 = 0
+            while fi < td.fields.len() {
+                let f = td.fields[fi]
+                let mut fb = JsonBuilder.create()
+                emit_field_json_schema(fb, ir, f.field_type, f.max_utf8_bytes, f.max_items)
+                b.field_raw(f.name, fb.finish())
+                fi = fi + 1
+            }
+            b.end_object()
+            b.begin_field_array("required")
+            let mut rfi: i64 = 0
+            while rfi < td.fields.len() {
+                if td.fields[rfi].required {
+                    b.elem_str(td.fields[rfi].name)
+                }
+                rfi = rfi + 1
+            }
+            b.end_array()
+            b.field_bool("additionalProperties", false)
+            b.end_object()
+            return b.finish()
+        },
+    }
+}
+
+pub fn export_mcp_tools(ir: ServiceIr, allowlist: Vec[String]) -> Result[Vec[McpToolSpec], McpExportError] {
+    let tools = Vec[McpToolSpec].new()
+    let mut ai: i64 = 0
+    while ai < allowlist.len() {
+        let mid = allowlist[ai]
+        let m_opt = find_method_by_id(ir, mid)
+        let Some(m) = m_opt else {
+            return Err(McpExportError {
+                method_id: mid,
+                code: "MCP_UNKNOWN_METHOD",
+                message: "allowlist method_id not found in service IR: " + mid,
+            })
+        }
+        if !m.mcp_expose {
+            return Err(McpExportError {
+                method_id: mid,
+                code: "MCP_NOT_ALLOWED",
+                message: "method is not marked mcp.expose=true in service IR: " + mid,
+            })
+        }
+        let tool_name = if m.mcp_tool_name != "" { m.mcp_tool_name } else { ir.service_id + "." + m.kova_name }
+        let desc = if m.mcp_description != "" { m.mcp_description } else { "Invoke " + m.method_id }
+        tools.push(McpToolSpec {
+            tool_name: tool_name,
+            method_id: m.method_id,
+            service_id: ir.service_id,
+            major_version: ir.major_version,
+            description: desc,
+            effect: m.effect,
+            idempotency: m.idempotency,
+            input_schema_json: build_type_json_schema(ir, m.request_type),
+            output_schema_json: build_type_json_schema(ir, m.response_type),
+        })
+        ai = ai + 1
+    }
+    return Ok(tools)
+}
+
+pub fn render_mcp_export_json(
+    ir: ServiceIr,
+    tools: Vec[McpToolSpec],
+    ir_fingerprint: String,
+    generator_version: String,
+) -> String {
+    let mut b = JsonBuilder.create()
+    b.begin_object()
+    b.field_str("format", "kova.mcp.export.v1")
+    b.field_str("generator_version", generator_version)
+    b.field_str("ir_fingerprint", ir_fingerprint)
+    b.field_str("service_id", ir.service_id)
+    b.field_i64("major_version", ir.major_version)
+    b.field_i64("minor_version", ir.minor_version)
+    b.begin_field_array("tools")
+    let mut i: i64 = 0
+    while i < tools.len() {
+        let t = tools[i]
+        b.begin_object()
+        b.field_str("name", t.tool_name)
+        b.field_str("method_id", t.method_id)
+        b.field_str("description", t.description)
+        b.field_str("effect", t.effect)
+        b.field_str("idempotency", t.idempotency)
+        b.field_raw("input_schema", t.input_schema_json)
+        b.field_raw("output_schema", t.output_schema_json)
+        b.end_object()
+        i = i + 1
+    }
+    b.end_array()
+    b.end_object()
+    return b.finish()
+}

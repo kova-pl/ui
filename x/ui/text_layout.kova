@@ -12,6 +12,11 @@ import x.infra.text.text_pal.{
     pal_shape_paragraph,
     pal_shaped_paragraph_free,
 }
+import x.infra.text.web_text_pal.{
+    FontConsistencyTier,
+    FontLoadState,
+    WebFontLoadNotification,
+}
 import x.pal.sys.{alloc_cstr, kova_pal_calloc, kova_pal_free, ptr_to_string_len}
 import x.ui.effects.{io}
 import x.ui.surfaces.types.{SurfaceRect}
@@ -322,26 +327,27 @@ fn tl_resolve_caret_in_cells(
     return None
 }
 
-fn tl_flush_sorted_line_rects(line_rects: Vec[Rect], result: Vec[Rect]) -> void {
+@io
+fn tl_flush_sorted_line_rects(line_rects: []mut Rect, move mut result: Vec[Rect]) -> Vec[Rect] {
     let n = line_rects.len()
-    if n == 0 { return }
+    if n == 0 { return move result }
     // Insertion sort by x
     let mut i: i64 = 1
     while i < n {
-        let cur = line_rects.index_get(i)
+        let cur = line_rects[i]
         let mut j = i - 1
-        while j >= 0 && line_rects.index_get(j).x > cur.x {
-            let _ = line_rects.set(j + 1, line_rects.index_get(j))
+        while j >= 0 && line_rects[j].x > cur.x {
+            line_rects[j + 1] = line_rects[j]
             j = j - 1
         }
-        let _ = line_rects.set(j + 1, cur)
+        line_rects[j + 1] = cur
         i = i + 1
     }
     let first = result.len()
     let eps: f32 = 0.001
     let mut k: i64 = 0
     while k < n {
-        let r = line_rects.index_get(k)
+        let r = line_rects[k]
         let rlen = result.len()
         if rlen > first {
             let prev = result.index_get(rlen - 1)
@@ -356,7 +362,7 @@ fn tl_flush_sorted_line_rects(line_rects: Vec[Rect], result: Vec[Rect]) -> void 
         }
         k = k + 1
     }
-    line_rects.clear()
+    return move result
 }
 
 pub struct ShapedParagraph {
@@ -688,21 +694,21 @@ impl ShapedParagraph {
     pub fn lines(self) -> Vec[LineMetrics] {
         let rec = tl_load_paragraph_record(self.handle)
         let n = builtin.to[i64](rec.line_count)
-        let out = Vec[LineMetrics].with_capacity(n)
+        let mut out = Vec[LineMetrics].with_capacity(n)
         let mut i: i64 = 0
         while i < n {
             out.push(tl_rec_line_at(rec, i))
             i = i + 1
         }
-        return out
+        return move out
     }
 
     @io
     pub fn selection_rects(self, utf16_start: u32, utf16_end: u32) -> Vec[Rect] {
-        let result = Vec[Rect].new()
-        if utf16_start >= utf16_end { return result }
+        let mut result = Vec[Rect].new()
+        if utf16_start >= utf16_end { return move result }
         let rec = tl_load_paragraph_record(self.handle)
-        let line_rects = Vec[Rect].new()
+        let mut line_rects = Vec[Rect].new()
         let mut cur_line: u32 = 0
         let cc = builtin.to[i64](rec.cell_count)
         let mut ci: i64 = 0
@@ -710,7 +716,8 @@ impl ShapedParagraph {
             let cell = tl_rec_cell_at(rec, ci)
             if cell.utf16_end > utf16_start && cell.utf16_start < utf16_end {
                 if cell.line_index != cur_line {
-                    tl_flush_sorted_line_rects(line_rects, result)
+                    result = tl_flush_sorted_line_rects(line_rects.as_mut_slice(), move result)
+                    line_rects.clear()
                     cur_line = cell.line_index
                 }
                 let w = tl_abs_f32(cell.trailing_x - cell.leading_x)
@@ -727,9 +734,9 @@ impl ShapedParagraph {
             }
             ci = ci + 1
         }
-        tl_flush_sorted_line_rects(line_rects, result)
-        line_rects.destroy()
-        return result
+        result = tl_flush_sorted_line_rects(line_rects.as_mut_slice(), move result)
+        line_rects.drop()
+        return move result
     }
 }
 
@@ -1135,7 +1142,7 @@ pub fn compute_box_aware_ime_geometry(
     if sel_utf16_end > sel_utf16_start {
         let srects = paragraph.selection_rects(sel_utf16_start, sel_utf16_end)
         sel_cnt = builtin.lossy_to[u32](srects.len())
-        srects.destroy()
+        srects.drop()
     }
     let mut ax = node_world_bounds.x - scroll_x + caret_r.x
     let mut ay = node_world_bounds.y - scroll_y + caret_r.y + caret_r.h
@@ -1263,4 +1270,55 @@ pub fn kova_text_layout_compute_ime_geometry(
     }
     unsafe { ptr_store[KovaTextImeGeometryC](builtin.lossy_to[i64](out_geom_ptr), 0, out_c) }
     return true
+}
+
+// ---------------------------------------------------------------------------
+// Web PAL Integration & Dual-Tier Font Loading State Notifications (KOV-1615)
+// ---------------------------------------------------------------------------
+
+pub struct DualTierFontBinding {
+    pub instance_id: u64,
+    pub tier: FontConsistencyTier,
+    pub load_state: FontLoadState,
+    pub active_font_key: u64,
+    pub downloaded_bytes: u32,
+    pub strut: StrutMetrics,
+    pub pending_reflow: bool,
+}
+
+/// Default `HostSystemFont` StrutMetrics floor (0 KB font download) preventing
+/// cross-platform macOS/Windows/Linux vertical clipping or line overlap.
+@pure
+@no_alloc
+@no_suspend
+pub fn default_host_system_strut(font_size_px: f32) -> StrutMetrics {
+    return StrutMetrics {
+        min_ascent: font_size_px * 0.85,
+        min_descent: font_size_px * 0.25,
+        enabled: true,
+    }
+}
+
+/// Applies an instance-scoped Web PAL font loading notification (`Pending -> Ready | Failed`).
+/// Only the target component instance (`binding.instance_id == note.instance_id`) transitions
+/// and sets `pending_reflow = true` for targeted `FontInstance.reconfigure`; sibling bindings
+/// remain completely untouched.
+@pure
+@no_alloc
+@no_suspend
+pub fn apply_web_font_load_notification(
+    mut binding: DualTierFontBinding,
+    note: WebFontLoadNotification,
+) -> DualTierFontBinding {
+    if binding.instance_id != note.instance_id {
+        return binding
+    }
+    binding.tier = note.tier
+    binding.load_state = note.state
+    if note.requires_reconfigure && note.state == FontLoadState.Ready {
+        binding.active_font_key = note.new_font_key
+        binding.downloaded_bytes = binding.downloaded_bytes + note.downloaded_bytes
+        binding.pending_reflow = true
+    }
+    return binding
 }

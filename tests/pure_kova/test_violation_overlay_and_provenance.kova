@@ -1,0 +1,311 @@
+//! Out-of-tree & in-tree conformance suite for `x.ui.kit.violation_overlay` (`KOV-1661`).
+//!
+//! Verifies:
+//! 1. `OverlayBuildMode.ReleaseStripped` enforces strictly `0` emitted paint commands and `0`
+//!    bytes on `RenderTape` even when diagnostics exist (production binary zero-bloat gate).
+//! 2. `OverlayBuildMode.DevEnabled` emits `0` bytes on clean reports, and accurately draws
+//!    isolated `with_layer` tinted `RRect` boxes, 45-degree clipped hatch stripes, `W1303`
+//!    concentric/proximity padding guides, and pill severity badges (with optional `ShapedRun`)
+//!    when `W1301`–`W1306` violations are reported.
+//! 3. `inspect_ui_node_provenance` reports `0` non-token leaks for standard `KitSurface` and
+//!    bounded `KitBleed` primitives while flagging raw pixel literals across `padding`, `gap`,
+//!    `radius`, and `margin` as `"RAW_NON_TOKEN"`.
+
+package main
+
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+import std.text.{byte_at, byte_len}
+import x.ui.{
+    ColorToken, Container, ContainerProps, Edges, FontInstance, FontSpec,
+    FontToken, Overflow, PrimitiveKind, Role, Style, ThemePalette, UiChildren,
+    View, ViewProps,
+}
+import x.ui.surfaces.types.{SurfaceRect}
+import x.ui.text_shaper.{TextShaper, destroy_shaped_runs}
+import x.ui.paint.{Painter}
+import x.ui.kit.tokens.{
+    BorderTone, DesignArchetype, KitRadius, KitSpace, SurfaceTone,
+    resolve_kit_theme,
+}
+import x.ui.kit.primitives.{
+    KitSurface, KitSurfaceProps,
+}
+import x.ui.kit.composites.{
+    BleedAxis, KitBleed, KitBleedProps,
+}
+import x.ui.kit.diagnostics.{
+    AestheticCode, SymbolicBoxNode, audit_symbolic_boxes, audit_ui_node_tree,
+}
+import x.ui.kit.violation_overlay.{
+    OverlayBuildMode, TokenProvenanceEntry, ViolationOverlayConfig,
+    count_raw_non_token_leaks, format_token_provenance_json,
+    inspect_style_provenance, inspect_ui_node_provenance,
+    radius_px_to_css_token, render_violation_overlay, space_px_to_css_token,
+}
+
+fn substr_present(haystack: String, needle: String) -> bool {
+    let hl = byte_len(haystack)
+    let nl = byte_len(needle)
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    let limit = hl - nl
+    let mut i: i64 = 0
+    while i <= limit {
+        let mut j: i64 = 0
+        let mut matched = true
+        while j < nl {
+            if byte_at(haystack, i + j) != byte_at(needle, j) {
+                matched = false
+                break
+            }
+            j = j + 1
+        }
+        if matched { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn find_entry_token(entries: []TokenProvenanceEntry, prop_name: String) -> String {
+    let mut i: i64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        if e.property == prop_name {
+            return e.css_token
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn verify_overlay_release_zero_bloat_and_dev_rendering() -> void {
+    let theme = resolve_kit_theme(DesignArchetype.WorkbenchDense, ThemePalette.Light)
+
+    // 1. Clean KitSurface report in DevEnabled -> 0 overlay ops and 0 tape bytes.
+    let clean_surface = KitSurface(KitSurfaceProps {
+        tone: SurfaceTone.Raised,
+        border: BorderTone.Subtle,
+        padding: KitSpace.Md,
+        radius: KitRadius.Lg,
+        children: UiChildren.from_slice([]),
+    })
+    let clean_report = audit_ui_node_tree(clean_surface, 640, 480, theme)
+    assert(clean_report.is_clean())
+    if let Ok(p_clean) = Painter.create(640.0, 480.0) {
+        let st_clean = render_violation_overlay(
+            p_clean, 640.0, 480.0, move clean_report,
+            ViolationOverlayConfig { mode: OverlayBuildMode.DevEnabled }, None,
+        )
+        assert(!st_clean.stripped_for_release)
+        assert(st_clean.boxes_drawn == 0 && st_clean.badges_emitted == 0)
+        assert(p_clean.fast_path_ops() == 0 && p_clean.slow_path_ops() == 0)
+        if let Ok(rec_clean) = p_clean.finish() {
+            assert(rec_clean.tape_len() == 0)
+            rec_clean.destroy()
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+
+    // 2. Multi-violation report triggering W1301 (Error), W1302, W1303 (guide), W1304, and W1306.
+    let mut boxes = Vec[SymbolicBoxNode].new()
+    boxes.push(SymbolicBoxNode {
+        node_id: 1,
+        parent_id: 0,
+        kind: PrimitiveKind.View,
+        bounds: SurfaceRect { x: 24.0, y: 32.0, w: 320.0, h: 200.0 },
+        padding: Edges.all(4),
+        gap_px: 24,
+        radius_px: 12,
+        border_width_px: 1,
+        effective_bg_rgba: 0xffffffff,
+    })
+    // W1303 concentric corner pinch (child radius 12 inside outer radius 12 - pad 4 = 8)
+    boxes.push(SymbolicBoxNode {
+        node_id: 2,
+        parent_id: 1,
+        kind: PrimitiveKind.View,
+        bounds: SurfaceRect { x: 28.0, y: 36.0, w: 180.0, h: 64.0 },
+        radius_px: 12,
+        effective_bg_rgba: 0xf1f5f9ff,
+    })
+    // W1301 low-contrast APCA text + W1304 Overflow.Hidden clip
+    boxes.push(SymbolicBoxNode {
+        node_id: 3,
+        parent_id: 1,
+        kind: PrimitiveKind.Text,
+        role: Role.Text,
+        bounds: SurfaceRect { x: 32.0, y: 112.0, w: 56.0, h: 18.0 },
+        overflow: Overflow.Hidden,
+        has_custom_fg_bg: true,
+        fg_rgba: 0xb8c0ccff,
+        effective_bg_rgba: 0xffffffff,
+        font_size_px: 14,
+        text_sample: "Low contrast clipped label",
+    })
+    // W1302 undersized interactive button + W1306 off-scale magic radius 7
+    boxes.push(SymbolicBoxNode {
+        node_id: 4,
+        parent_id: 1,
+        kind: PrimitiveKind.View,
+        role: Role.Button,
+        bounds: SurfaceRect { x: 32.0, y: 144.0, w: 18.0, h: 18.0 },
+        radius_px: 7,
+        is_interactive: true,
+        effective_bg_rgba: 0xffffffff,
+    })
+
+    let boxes_for_dev = boxes.clone()
+    let report = audit_symbolic_boxes(move boxes, theme)
+    let report_dev = audit_symbolic_boxes(move boxes_for_dev, theme)
+    assert(report.error_count >= 1)
+    assert(report.warning_count >= 4)
+    assert(report.count_by_code(AestheticCode.W1303) >= 1)
+
+    // 2a. ReleaseStripped gate: strictly 0 ops & 0 tape bytes!
+    if let Ok(p_rel) = Painter.create(800.0, 600.0) {
+        let st_rel = render_violation_overlay(
+            p_rel, 800.0, 600.0, move report,
+            ViolationOverlayConfig { mode: OverlayBuildMode.ReleaseStripped }, None,
+        )
+        assert(st_rel.stripped_for_release)
+        assert(st_rel.boxes_drawn == 0)
+        assert(st_rel.hatch_lines_drawn == 0)
+        assert(st_rel.guide_rects_drawn == 0)
+        assert(st_rel.badges_emitted == 0)
+        assert(p_rel.fast_path_ops() == 0 && p_rel.slow_path_ops() == 0)
+        if let Ok(rec_rel) = p_rel.finish() {
+            assert(rec_rel.tape_len() == 0)
+            rec_rel.destroy()
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+
+    // 2b. DevEnabled gate with ShapedRun badge text: draws isolated layer, hatches, W1303 guide, and pill badges!
+    let mut fb = Vec[String].new()
+    let font = FontInstance.create(FontSpec {
+        primary_family: "JetBrains Mono",
+        fallbacks: move fb,
+        size_pt: 11.0,
+        dpi_scale: 1.0,
+        monospace: true,
+    })
+    let shaper = TextShaper.create_default(font)
+    let mut badge_runs = shaper.shape_line("W13")
+    assert(badge_runs.len() == 1)
+
+    let expected_count = builtin.lossy_to[u32](report_dev.diagnostics.len())
+    if let Ok(p_dev) = Painter.create(800.0, 600.0) {
+        let br_opt = badge_runs.swap_remove(0)
+        let st_dev = render_violation_overlay(
+            p_dev, 800.0, 600.0, move report_dev,
+            ViolationOverlayConfig { mode: OverlayBuildMode.DevEnabled },
+            move br_opt,
+        )
+        assert(!st_dev.stripped_for_release)
+        assert(st_dev.boxes_drawn == expected_count)
+        assert(st_dev.hatch_lines_drawn >= expected_count)
+        assert(st_dev.guide_rects_drawn >= 1)
+        assert(st_dev.badges_emitted == expected_count)
+        assert(p_dev.save_depth() == 0 && p_dev.layer_depth() == 0)
+        if let Ok(rec_dev) = p_dev.finish() {
+            assert(rec_dev.tape_len() > 200)
+            assert(rec_dev.fast_path_ops() > expected_count * 4)
+            assert(rec_dev.glyph_clusters_drawn() >= expected_count * 3)
+            rec_dev.destroy()
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+
+    destroy_shaped_runs(move badge_runs)
+    shaper.destroy()
+    font.destroy()
+}
+
+fn verify_token_provenance_mapping_and_leak_detection() -> void {
+    assert(space_px_to_css_token(0) == "--kova-space-0")
+    assert(space_px_to_css_token(12) == "--kova-space-md")
+    assert(space_px_to_css_token(13) == "RAW_NON_TOKEN")
+    assert(radius_px_to_css_token(8) == "--kova-radius-md")
+    assert(radius_px_to_css_token(999) == "--kova-radius-pill")
+    assert(radius_px_to_css_token(7) == "RAW_NON_TOKEN")
+
+    // 1. Standard KitSurface -> 0 raw leaks, exact --kova-* CSS custom properties.
+    let surface = KitSurface(KitSurfaceProps {
+        tone: SurfaceTone.Raised,
+        border: BorderTone.Subtle,
+        padding: KitSpace.Md,
+        radius: KitRadius.Lg,
+        children: UiChildren.from_slice([]),
+    })
+    let mut clean_entries = inspect_ui_node_provenance(surface)
+    assert(count_raw_non_token_leaks(clean_entries.clone()) == 0)
+    assert(find_entry_token(clean_entries.as_slice(), "padding") == "--kova-space-md")
+    assert(find_entry_token(clean_entries.as_slice(), "margin") == "--kova-space-0")
+    assert(find_entry_token(clean_entries.as_slice(), "gap") == "--kova-space-0")
+    assert(find_entry_token(clean_entries.as_slice(), "border-radius") == "--kova-radius-lg")
+    assert(find_entry_token(clean_entries.as_slice(), "background-color") == "--kova-surface-raised")
+    assert(find_entry_token(clean_entries.as_slice(), "border-color") == "--kova-border-subtle")
+    assert(find_entry_token(clean_entries.as_slice(), "color") == "--kova-fg-primary")
+    assert(find_entry_token(clean_entries.as_slice(), "font") == "--kova-type-body")
+
+    let clean_json = format_token_provenance_json(101, move clean_entries)
+    assert(substr_present(clean_json, "\"rawLeakCount\":0"))
+    assert(substr_present(clean_json, "\"allClosedTokens\":true"))
+    assert(substr_present(clean_json, "\"--kova-space-md\""))
+    // 2. Bounded KitBleed negative margin -> recognized as --kova-bleed-bounded (0 leaks).
+    let bleed_node = KitBleed(KitBleedProps {
+        parent_padding: KitSpace.Md,
+        bleed: KitSpace.Md,
+        axis: BleedAxis.Horizontal,
+        child: View(ViewProps { children: UiChildren.from_slice([]) }),
+    })
+    let mut bleed_entries = inspect_ui_node_provenance(bleed_node)
+    assert(count_raw_non_token_leaks(bleed_entries.clone()) == 0)
+    assert(find_entry_token(bleed_entries.as_slice(), "margin") == "--kova-bleed-bounded")
+    // 3. Raw Container leaking magic pixel literals in padding, gap, radius, and margin -> 4 RAW_NON_TOKEN leaks.
+    let leaky_node = Container(ContainerProps {
+        style: Style {
+            padding: Edges.all(13),
+            margin: Edges.all(10),
+            gap: 7,
+            radius: 9,
+            bg: ColorToken.SurfaceCard,
+            border_color: ColorToken.BorderSubtle,
+        },
+        children: UiChildren.from_slice([]),
+    })
+    let mut leaky_entries = inspect_ui_node_provenance(leaky_node)
+    assert(count_raw_non_token_leaks(leaky_entries.clone()) == 4)
+    assert(find_entry_token(leaky_entries.as_slice(), "padding") == "RAW_NON_TOKEN")
+    assert(find_entry_token(leaky_entries.as_slice(), "margin") == "RAW_NON_TOKEN")
+    assert(find_entry_token(leaky_entries.as_slice(), "gap") == "RAW_NON_TOKEN")
+    assert(find_entry_token(leaky_entries.as_slice(), "border-radius") == "RAW_NON_TOKEN")
+
+    let mut style_entries = inspect_style_provenance(leaky_node.style, ColorToken.FgPrimary, FontToken.Mono)
+    assert(count_raw_non_token_leaks(style_entries.clone()) == 4)
+    assert(find_entry_token(style_entries.as_slice(), "font") == "--kova-type-mono-code")
+    let leaky_json = format_token_provenance_json(202, move style_entries)
+    assert(substr_present(leaky_json, "\"rawLeakCount\":4"))
+    assert(substr_present(leaky_json, "\"allClosedTokens\":false"))
+    assert(substr_present(leaky_json, "\"RAW_NON_TOKEN\""))
+}
+
+fn main() -> void {
+    let arena = ArenaMgr.create(16777216)
+    defer arena.destroy()
+    with (mem: arena) {
+        verify_overlay_release_zero_bloat_and_dev_rendering()
+        verify_token_provenance_mapping_and_leak_detection()
+        println("violation_overlay_and_provenance PASS (KOV-1661)")
+    }
+}

@@ -3,7 +3,8 @@
 
 package x.ui.store
 
-import std.collections.{Vec}
+import std.collections.{Vec, slice_get}
+import std.mem.{ArenaMgr, ArenaRef}
 import x.ui.{BOUNDARY_RELAYOUT_RIGID, FlexDir, FlexWrap, Overflow, Style}
 
 pub enum TrackMinimum {
@@ -49,14 +50,7 @@ pub struct GridTemplate {
 }
 
 impl GridTemplate {
-    pub fn destroy(self) {
-        let cols = self.cols
-        let rows = self.rows
-        let areas = self.areas
-        cols.destroy()
-        rows.destroy()
-        if let Some(a) = areas { a.destroy() }
-    }
+    pub fn destroy(move self) {}
 }
 
 pub struct GridItem {
@@ -176,19 +170,26 @@ fn position_and_clip(rect: LayoutRect, bounds: LayoutRect, style: Style, boundar
     return result
 }
 
-fn grid_placement(template: GridTemplate, item: GridItem) -> Option[GridPlacement] {
+fn grid_placement(has_areas: bool, areas: []GridArea, item: GridItem) -> Option[GridPlacement] {
     let name = item.area ?? { return Some(item.placement) }
-    let areas = template.areas ?? { return None }
-    for area in areas {
-        if area.name == name && area.placement.col_start > 0 && area.placement.row_start > 0 {
-            return Some(area.placement)
+    if has_areas {
+        let mut ai = 0
+        while ai < areas.len() {
+            let area = areas[ai]
+            if area.name == name && area.placement.col_start > 0 && area.placement.row_start > 0 {
+                return Some(area.placement)
+            }
+            ai += 1
         }
     }
     return None
 }
 
 fn grid_collision(items: Vec[PackedItem], item: GridPlacement) -> Option[GridPlacement] {
-    for other in items {
+    let mut oi = 0
+    while oi < items.len() {
+        let other = items.index_get(oi)
+        oi += 1
         if other.placed {
             let p = other.placement
             if item.col_start < p.col_start + p.col_span && p.col_start < item.col_start + item.col_span &&
@@ -204,38 +205,40 @@ fn last_track(start: i64, span: i64) -> i64 { return (if start > 0 { start - 1 }
 
 fn max_count(a: i64, b: i64) -> i64 { return if a > b { a } else { b } }
 
-fn pack_rows(items: Vec[PackedItem], cols: i64, row_starts: Vec[i64]) -> i64 {
+fn pack_rows(p_ws: *mut GridWorkspaceInner, cols: i64) -> i64 {
     let mut width = 1
     let mut index = 0
-    while index < items.len() {
-        let mut item = items.index_get(index)
+    let count = unsafe { (*p_ws).packed.len() }
+    while index < count {
+        let mut item = unsafe { (*p_ws).packed.index_get(index) }
         let mut p = item.placement
         if !item.placed && p.row_start != 0 {
-            p.col_start = row_starts.get(p.row_start - 1) ?? 1
+            p.col_start = if p.row_start - 1 >= 0 && p.row_start - 1 < unsafe { (*p_ws).row_starts.len() } { unsafe { (*p_ws).row_starts.index_get(p.row_start - 1) } } else { 1 }
             while true {
                 if p.col_start > cols - p.col_span + 1 { return 0 }
-                let overlap = grid_collision(items, p) ?? { break }
+                let overlap = grid_collision(unsafe { (*p_ws).packed }, p) ?? { break }
                 p.col_start = overlap.col_start + overlap.col_span
             }
             let after = p.col_start + p.col_span
-            let _ = row_starts.set(p.row_start - 1, after)
             width = max_count(width, after - 1)
+            let _ = unsafe { (*p_ws).row_starts.set(p.row_start - 1, after) }
             item.placement = p
             item.placed = true
-            let _ = items.set(index, item)
+            let _ = unsafe { (*p_ws).packed.set(index, item) }
         }
         index += 1
     }
     return width
 }
 
-fn pack_cursor(items: Vec[PackedItem], cols: i64, rows: i64) -> i64 {
+fn pack_cursor(p_ws: *mut GridWorkspaceInner, cols: i64, rows: i64) -> i64 {
     let mut height = 1
     let mut col = 1
     let mut row = 1
     let mut index = 0
-    while index < items.len() {
-        let mut item = items.index_get(index)
+    let count = unsafe { (*p_ws).packed.len() }
+    while index < count {
+        let mut item = unsafe { (*p_ws).packed.index_get(index) }
         if !item.placed {
             let mut p = item.placement
             if !item.auto_column {
@@ -250,7 +253,7 @@ fn pack_cursor(items: Vec[PackedItem], cols: i64, rows: i64) -> i64 {
                 if row > rows - p.row_span + 1 { return 0 }
                 p.col_start = col
                 p.row_start = row
-                let overlap = grid_collision(items, p) ?? { break }
+                let overlap = grid_collision(unsafe { (*p_ws).packed }, p) ?? { break }
                 if item.auto_column {
                     col = overlap.col_start + overlap.col_span
                 } else {
@@ -259,7 +262,7 @@ fn pack_cursor(items: Vec[PackedItem], cols: i64, rows: i64) -> i64 {
             }
             item.placement = p
             item.placed = true
-            let _ = items.set(index, item)
+            let _ = unsafe { (*p_ws).packed.set(index, item) }
             height = max_count(height, last_track(row, p.row_span))
         }
         index += 1
@@ -267,28 +270,40 @@ fn pack_cursor(items: Vec[PackedItem], cols: i64, rows: i64) -> i64 {
     return height
 }
 
-fn init_axis(tracks: Vec[AxisTrack], template: Vec[TrackSize], count: i64, available: f64) -> bool {
-    tracks.clear()
+fn init_axis_ws(p_ws: *mut GridWorkspaceInner, is_cols: bool, template: []TrackSize, count: i64, available: f64) -> bool {
+    if is_cols { unsafe { (*p_ws).cols.clear() } } else { unsafe { (*p_ws).rows.clear() } }
     let mut i = 0
     while i < count {
-        let size = if i < template.len() { template.index_get(i) } else { Dimension.Auto }
+        let size = if i < template.len() { template[i] } else { Dimension.Auto }
         let track = axis_track(size, available)
         if track.size < 0.0 || track.weight < 0.0 { return false }
-        tracks.push(track)
+        if is_cols { unsafe { (*p_ws).cols.push(track) } } else { unsafe { (*p_ws).rows.push(track) } }
         i += 1
     }
     return true
 }
 
+fn ws_track_get(ptr_addr: usize, mode: i32, i: i64) -> AxisTrack {
+    if mode == 0 { return unsafe { (*ptr.from_addr[*mut GridWorkspaceInner](ptr_addr)).cols.index_get(i) } }
+    if mode == 1 { return unsafe { (*ptr.from_addr[*mut GridWorkspaceInner](ptr_addr)).rows.index_get(i) } }
+    return unsafe { (*ptr.from_addr[*mut FlexWorkspaceInner](ptr_addr)).tracks.index_get(i) }
+}
+
+fn ws_track_set(ptr_addr: usize, mode: i32, i: i64, track: AxisTrack) -> void {
+    if mode == 0 { let _ = unsafe { (*ptr.from_addr[*mut GridWorkspaceInner](ptr_addr)).cols.set(i, track) }; return }
+    if mode == 1 { let _ = unsafe { (*ptr.from_addr[*mut GridWorkspaceInner](ptr_addr)).rows.set(i, track) }; return }
+    let _ = unsafe { (*ptr.from_addr[*mut FlexWorkspaceInner](ptr_addr)).tracks.set(i, track) }
+}
+
 // Share the deficit across eligible tracks, redistributing any amount left
 // by a growth limit. The same water-filling step maximizes bounded tracks.
-fn grow_tracks(tracks: Vec[AxisTrack], start: i64, end: i64, deficit: f64, intrinsic: bool) {
+fn grow_tracks(ptr_addr: usize, mode: i32, start: i64, end: i64, deficit: f64, intrinsic: bool) {
     let mut remaining = deficit
     while remaining > 0.0 {
         let mut count = 0
         let mut i = start
         while i < end {
-            let track = tracks.index_get(i)
+            let track = ws_track_get(ptr_addr, mode, i)
             if can_grow(track, intrinsic) { count += 1 }
             i += 1
         }
@@ -297,12 +312,12 @@ fn grow_tracks(tracks: Vec[AxisTrack], start: i64, end: i64, deficit: f64, intri
         let mut unshared = 0.0
         i = start
         while i < end {
-            let mut track = tracks.index_get(i)
+            let mut track = ws_track_get(ptr_addr, mode, i)
             if can_grow(track, intrinsic) {
                 let gain = if track.limit < 0.0 { share } else { min_extent(share, track.limit - track.size) }
                 track.size += gain
                 unshared += share - gain
-                let _ = tracks.set(i, track)
+                ws_track_set(ptr_addr, mode, i, track)
             }
             i += 1
         }
@@ -315,32 +330,32 @@ fn can_grow(track: AxisTrack, intrinsic: bool) -> bool {
     return track.size < track.limit
 }
 
-fn contribute(tracks: Vec[AxisTrack], start: i64, span: i64, gap: f64, content: f64) {
+fn contribute(ptr_addr: usize, mode: i32, start: i64, span: i64, gap: f64, content: f64) {
     let end = start + span
     let mut deficit = content - gap * (builtin.lossy_to[f64](span - 1))
     let mut i = start
     while i < end {
-        deficit -= tracks.index_get(i).size
+        deficit -= ws_track_get(ptr_addr, mode, i).size
         i += 1
     }
-    grow_tracks(tracks, start, end, deficit, true)
+    grow_tracks(ptr_addr, mode, start, end, deficit, true)
 }
 
-fn size_tracks(tracks: Vec[AxisTrack], start: i64, end: i64, available: f64, gap: f64) {
+fn size_tracks(ptr_addr: usize, mode: i32, start: i64, end: i64, available: f64, gap: f64) {
     let track_space = available - gap * (builtin.lossy_to[f64](end - start - 1))
     let mut free = track_space
     let mut i = start
     while i < end {
-        free -= tracks.index_get(i).size
+        free -= ws_track_get(ptr_addr, mode, i).size
         i += 1
     }
-    grow_tracks(tracks, start, end, free, false)
+    grow_tracks(ptr_addr, mode, start, end, free, false)
 
     let mut space = track_space
     let mut weight = 0.0
     i = start
     while i < end {
-        let track = tracks.index_get(i)
+        let track = ws_track_get(ptr_addr, mode, i)
         if track.weight > 0.0 { weight += track.weight } else { space -= track.size }
         i += 1
     }
@@ -350,24 +365,27 @@ fn size_tracks(tracks: Vec[AxisTrack], start: i64, end: i64, available: f64, gap
         let mut remaining_weight = 0.0
         i = start
         while i < end {
-            let mut track = tracks.index_get(i)
+            let mut track = ws_track_get(ptr_addr, mode, i)
             if track.weight > 0.0 && track.size > track.weight * unit {
                 space -= track.size
                 track.weight = 0.0
-                let _ = tracks.set(i, track)
+                let w = track.weight
+                ws_track_set(ptr_addr, mode, i, track)
                 clamped = true
+                remaining_weight += w
+            } else {
+                remaining_weight += track.weight
             }
-            remaining_weight += track.weight
             i += 1
         }
         weight = remaining_weight
         if !clamped {
             i = start
             while i < end {
-                let mut track = tracks.index_get(i)
+                let mut track = ws_track_get(ptr_addr, mode, i)
                 if track.weight > 0.0 {
                     track.size = track.weight * unit
-                    let _ = tracks.set(i, track)
+                    ws_track_set(ptr_addr, mode, i, track)
                 }
                 i += 1
             }
@@ -378,22 +396,21 @@ fn size_tracks(tracks: Vec[AxisTrack], start: i64, end: i64, available: f64, gap
     let mut offset = 0.0
     i = start
     while i < end {
-        let mut track = tracks.index_get(i)
+        let mut track = ws_track_get(ptr_addr, mode, i)
         track.start = offset
-        let _ = tracks.set(i, track)
-        offset += track.size + gap
+        let next_off = offset + track.size + gap
+        ws_track_set(ptr_addr, mode, i, track)
+        offset = next_off
         i += 1
     }
 }
 
-fn span_size(tracks: Vec[AxisTrack], first: AxisTrack, last: i64) -> f64 {
-    let end = tracks.index_get(last - 1)
+fn span_size(tracks: []AxisTrack, first: AxisTrack, last: i64) -> f64 {
+    let end = tracks[last - 1]
     return end.start - first.start + end.size
 }
 
-// Allocate scratch once. Capacities include implicit tracks. A failed solve
-// clears the public results, so callers can retry with a larger workspace.
-pub struct GridWorkspace {
+struct GridWorkspaceInner {
     cols: Vec[AxisTrack],
     rows: Vec[AxisTrack],
     packed: Vec[PackedItem],
@@ -401,36 +418,49 @@ pub struct GridWorkspace {
     results: Vec[LayoutRect],
 }
 
+// Allocate scratch once. Capacities include implicit tracks. A failed solve
+// clears the public results, so callers can retry with a larger workspace.
+pub struct GridWorkspace {
+    arena: ArenaMgr,
+    ptr: *mut GridWorkspaceInner,
+}
+
 impl GridWorkspace {
     pub fn with_capacity(cols: i64, rows: i64, items: i64) -> GridWorkspace {
         assert(cols > 0 && rows > 0 && items >= 0)
-        return GridWorkspace {
-            cols: Vec[AxisTrack].with_capacity(cols),
-            rows: Vec[AxisTrack].with_capacity(rows),
-            packed: Vec[PackedItem].with_capacity(items),
-            row_starts: Vec[i64].with_capacity(rows),
-            results: Vec[LayoutRect].with_capacity(items),
+        let arena = ArenaMgr.new(sizeof[GridWorkspaceInner]() + 4096)
+        let r = ArenaRef[GridWorkspaceInner].new(arena) ?? {
+            assert(false)
+            return GridWorkspace { arena: arena, ptr: unsafe { ptr.from_addr[*mut GridWorkspaceInner](0) } }
         }
+        let p = unsafe { ptr.from_addr[*mut GridWorkspaceInner](r.address()) }
+        unsafe {
+            *p = GridWorkspaceInner {
+                cols: Vec[AxisTrack].with_capacity(cols),
+                rows: Vec[AxisTrack].with_capacity(rows),
+                packed: Vec[PackedItem].with_capacity(items),
+                row_starts: Vec[i64].with_capacity(rows),
+                results: Vec[LayoutRect].with_capacity(items),
+            }
+        }
+        return GridWorkspace { arena: arena, ptr: p }
     }
 
     pub fn destroy(self) {
-        let cols = self.cols
-        let rows = self.rows
-        let packed = self.packed
-        let row_starts = self.row_starts
-        let results = self.results
-        cols.destroy()
-        rows.destroy()
-        packed.destroy()
-        row_starts.destroy()
-        results.destroy()
+        if builtin.addr(self.ptr) != 0 {
+            unsafe { builtin.drop_in_place[GridWorkspaceInner](*self.ptr) }
+        }
+        self.arena.destroy()
     }
 
-    pub fn rect_at(self, index: i64) -> Option[LayoutRect] { return self.results.get(index) }
+    pub fn rect_at(self, index: i64) -> Option[LayoutRect] {
+        if index < 0 || index >= unsafe { (*self.ptr).results.len() } { return None }
+        return Some(unsafe { (*self.ptr).results.index_get(index) })
+    }
 
     pub fn placement_at(self, index: i64) -> Option[GridPlacement] {
-        if index < 0 || index >= self.results.len() { return None }
-        return Some(self.packed.index_get(index).placement)
+        if index < 0 || index >= unsafe { (*self.ptr).results.len() } { return None }
+        return Some(unsafe { (*self.ptr).packed.index_get(index).placement })
     }
 
     // Input items are in placement order. Implicit tracks use Auto sizing.
@@ -439,18 +469,30 @@ impl GridWorkspace {
         self, template: GridTemplate, items: []GridItem, bounds: LayoutRect, style: Style,
         boundaries: u8,
     ) -> Result[void, LayoutError] {
-        self.results.clear()
+        let p_ws = self.ptr
+        unsafe { (*p_ws).results.clear() }
         if !valid_bounds(bounds) { return Err(LayoutError.InvalidInput) }
-        let col_cap = self.cols.capacity()
-        let row_cap = self.rows.capacity()
-        if template.cols.len() > col_cap || template.rows.len() > row_cap || items.len > self.packed.capacity() {
+        let col_cap = unsafe { (*p_ws).cols.capacity() }
+        let row_cap = unsafe { (*p_ws).rows.capacity() }
+        let packed_cap = unsafe { (*p_ws).packed.capacity() }
+        if template.cols.len() > col_cap || template.rows.len() > row_cap || items.len() > packed_cap {
             return Err(LayoutError.CapacityExceeded)
         }
-        self.packed.clear()
+        unsafe { (*p_ws).packed.clear() }
         let mut cols = max_count(1, template.cols.len())
         let mut rows = max_count(1, template.rows.len())
+        let mut has_areas = false
+        let mut area_buf = Vec[GridArea].new()
+        if let Some(areas) = template.areas {
+            has_areas = true
+            let mut ai = 0
+            while ai < areas.len() {
+                area_buf.push(areas.index_get(ai))
+                ai += 1
+            }
+        }
         for item in items {
-            let p = grid_placement(template, item) ?? { return Err(LayoutError.InvalidInput) }
+            let p = grid_placement(has_areas, area_buf.as_slice(), item) ?? { return Err(LayoutError.InvalidInput) }
             if !valid_extent(item.min_width) || !valid_extent(item.min_height) ||
                 p.col_start < 0 || p.row_start < 0 || p.col_span <= 0 || p.row_span <= 0 {
                 return Err(LayoutError.InvalidInput)
@@ -461,20 +503,25 @@ impl GridWorkspace {
             }
             cols = max_count(cols, last_track(p.col_start, p.col_span))
             rows = max_count(rows, last_track(p.row_start, p.row_span))
-            self.packed.push(PackedItem {
-                placement: p, placed: p.col_start > 0 && p.row_start > 0, auto_column: p.col_start == 0,
-            })
+            unsafe {
+                (*p_ws).packed.push(PackedItem {
+                    placement: p, placed: p.col_start > 0 && p.row_start > 0, auto_column: p.col_start == 0,
+                })
+            }
         }
-        self.row_starts.clear()
-        while self.row_starts.len() < rows { self.row_starts.push(1) }
-        let anchored = pack_rows(self.packed, col_cap, self.row_starts)
+        unsafe {
+            (*p_ws).row_starts.clear()
+            while (*p_ws).row_starts.len() < rows { (*p_ws).row_starts.push(1) }
+        }
+        let ws_addr = builtin.addr(p_ws)
+        let anchored = pack_rows(p_ws, col_cap)
         if anchored == 0 { return Err(LayoutError.CapacityExceeded) }
         cols = max_count(cols, anchored)
-        let automatic = pack_cursor(self.packed, cols, row_cap)
+        let automatic = pack_cursor(p_ws, cols, row_cap)
         if automatic == 0 { return Err(LayoutError.CapacityExceeded) }
         rows = max_count(rows, automatic)
-        if !init_axis(self.cols, template.cols, cols, bounds.width) ||
-            !init_axis(self.rows, template.rows, rows, bounds.height) {
+        if !init_axis_ws(p_ws, true, template.cols.as_slice(), cols, bounds.width) ||
+            !init_axis_ws(p_ws, false, template.rows.as_slice(), rows, bounds.height) {
             return Err(LayoutError.InvalidInput)
         }
 
@@ -484,32 +531,37 @@ impl GridWorkspace {
         let mut single = true
         while true {
             let mut i = 0
-            while i < items.len {
+            while i < items.len() {
                 let item = items[i]
-                let p = self.packed.index_get(i).placement
+                let p = unsafe { (*p_ws).packed.index_get(i).placement }
                 if (p.col_span == 1) == single {
-                    contribute(self.cols, p.col_start - 1, p.col_span, x_gap, item.min_width)
+                    contribute(ws_addr, 0, p.col_start - 1, p.col_span, x_gap, item.min_width)
                 }
                 if (p.row_span == 1) == single {
-                    contribute(self.rows, p.row_start - 1, p.row_span, y_gap, item.min_height)
+                    contribute(ws_addr, 1, p.row_start - 1, p.row_span, y_gap, item.min_height)
                 }
                 i += 1
             }
             if !single { break }
             single = false
         }
-        size_tracks(self.cols, 0, cols, bounds.width, x_gap)
-        size_tracks(self.rows, 0, rows, bounds.height, y_gap)
-        for item in self.packed {
-            let p = item.placement
-            let x = self.cols.index_get(p.col_start - 1)
-            let y = self.rows.index_get(p.row_start - 1)
+        size_tracks(ws_addr, 0, 0, cols, bounds.width, x_gap)
+        size_tracks(ws_addr, 1, 0, rows, bounds.height, y_gap)
+        let mut pi = 0
+        let plen = unsafe { (*p_ws).packed.len() }
+        while pi < plen {
+            let p = unsafe { (*p_ws).packed.index_get(pi).placement }
+            let x = unsafe { (*p_ws).cols.index_get(p.col_start - 1) }
+            let y = unsafe { (*p_ws).rows.index_get(p.row_start - 1) }
+            let x_end = unsafe { (*p_ws).cols.index_get(last_track(p.col_start, p.col_span) - 1) }
+            let y_end = unsafe { (*p_ws).rows.index_get(last_track(p.row_start, p.row_span) - 1) }
             let rect = LayoutRect {
                 x: x.start, y: y.start,
-                width: span_size(self.cols, x, last_track(p.col_start, p.col_span)),
-                height: span_size(self.rows, y, last_track(p.row_start, p.row_span)),
+                width: x_end.start - x.start + x_end.size,
+                height: y_end.start - y.start + y_end.size,
             }
-            self.results.push(position_and_clip(rect, bounds, style, boundaries))
+            unsafe { (*p_ws).results.push(position_and_clip(rect, bounds, style, boundaries)) }
+            pi += 1
         }
         return Ok(void)
     }
@@ -522,37 +574,55 @@ pub struct FlexItem {
     pub cross_size: f64 = 0.0,
 }
 
-pub struct FlexWorkspace {
+struct FlexWorkspaceInner {
     tracks: Vec[AxisTrack],
     results: Vec[LayoutRect],
+}
+
+pub struct FlexWorkspace {
+    arena: ArenaMgr,
+    ptr: *mut FlexWorkspaceInner,
 }
 
 impl FlexWorkspace {
     pub fn with_capacity(items: i64) -> FlexWorkspace {
         assert(items >= 0)
-        return FlexWorkspace {
-            tracks: Vec[AxisTrack].with_capacity(items),
-            results: Vec[LayoutRect].with_capacity(items),
+        let arena = ArenaMgr.new(sizeof[FlexWorkspaceInner]() + 4096)
+        let r = ArenaRef[FlexWorkspaceInner].new(arena) ?? {
+            assert(false)
+            return FlexWorkspace { arena: arena, ptr: unsafe { ptr.from_addr[*mut FlexWorkspaceInner](0) } }
         }
+        let p = unsafe { ptr.from_addr[*mut FlexWorkspaceInner](r.address()) }
+        unsafe {
+            *p = FlexWorkspaceInner {
+                tracks: Vec[AxisTrack].with_capacity(items),
+                results: Vec[LayoutRect].with_capacity(items),
+            }
+        }
+        return FlexWorkspace { arena: arena, ptr: p }
     }
 
     pub fn destroy(self) {
-        let tracks = self.tracks
-        let results = self.results
-        tracks.destroy()
-        results.destroy()
+        if builtin.addr(self.ptr) != 0 {
+            unsafe { builtin.drop_in_place[FlexWorkspaceInner](*self.ptr) }
+        }
+        self.arena.destroy()
     }
 
-    pub fn rect_at(self, index: i64) -> Option[LayoutRect] { return self.results.get(index) }
+    pub fn rect_at(self, index: i64) -> Option[LayoutRect] {
+        if index < 0 || index >= unsafe { (*self.ptr).results.len() } { return None }
+        return Some(unsafe { (*self.ptr).results.index_get(index) })
+    }
 
     // Wrap on resolved bases and intrinsic minimums, then distribute Fr
     // space per line. Items and lines start at their respective leading edges.
     pub fn solve(
         self, items: []FlexItem, bounds: LayoutRect, style: Style, boundaries: u8,
     ) -> Result[void, LayoutError] {
-        self.results.clear()
+        let p_ws = self.ptr
+        unsafe { (*p_ws).results.clear() }
         if !valid_bounds(bounds) { return Err(LayoutError.InvalidInput) }
-        if items.len > self.tracks.capacity() { return Err(LayoutError.CapacityExceeded) }
+        if items.len() > unsafe { (*p_ws).tracks.capacity() } { return Err(LayoutError.CapacityExceeded) }
         let horizontal = match style.direction { .Row | .RowReverse => true, _ => false }
         let reverse = match style.direction { .RowReverse | .ColumnReverse => true, _ => false }
         let wrap = match style.flex_wrap { .NoWrap => false, _ => true }
@@ -566,7 +636,7 @@ impl FlexWorkspace {
         // Allow a few f64 rounding steps when resolved bases fill the line.
         let wrap_tolerance = main * 1e-15
 
-        self.tracks.clear()
+        unsafe { (*p_ws).tracks.clear() }
         for item in items {
             let mut track = axis_track(item.basis, main)
             if !valid_extent(item.min_main) || !valid_extent(item.cross_size) ||
@@ -577,27 +647,28 @@ impl FlexWorkspace {
                 let natural = max_extent(track.size, item.min_main)
                 track.size = if track.limit < 0.0 { natural } else { min_extent(natural, track.limit) }
             }
-            self.tracks.push(track)
+            unsafe { (*p_ws).tracks.push(track) }
         }
 
+        let ws_addr = builtin.addr(p_ws)
         let mut start = 0
         let mut line_offset = 0.0
-        while start < items.len {
+        while start < items.len() {
             let mut end = start + 1
-            let mut line_main = self.tracks.index_get(start).size
+            let mut line_main = unsafe { (*p_ws).tracks.index_get(start).size }
             let mut line_cross = items[start].cross_size
-            while end < items.len {
-                let next = line_main + main_gap + self.tracks.index_get(end).size
+            while end < items.len() {
+                let next = line_main + main_gap + unsafe { (*p_ws).tracks.index_get(end).size }
                 if wrap && next - main > wrap_tolerance { break }
                 line_main = next
                 line_cross = max_extent(line_cross, items[end].cross_size)
                 end += 1
             }
 
-            size_tracks(self.tracks, start, end, main, main_gap)
+            size_tracks(ws_addr, 2, start, end, main, main_gap)
             let mut i = start
             while i < end {
-                let track = self.tracks.index_get(i)
+                let track = unsafe { (*p_ws).tracks.index_get(i) }
                 let cross_size = items[i].cross_size
                 let m = if reverse { main - track.start - track.size } else { track.start }
                 let c = if wrap_reverse { cross - line_offset - cross_size } else { line_offset }
@@ -606,7 +677,7 @@ impl FlexWorkspace {
                 } else {
                     LayoutRect { x: c, y: m, width: cross_size, height: track.size }
                 }
-                self.results.push(position_and_clip(rect, bounds, style, boundaries))
+                unsafe { (*p_ws).results.push(position_and_clip(rect, bounds, style, boundaries)) }
                 i += 1
             }
             line_offset += line_cross + cross_gap

@@ -3,6 +3,7 @@
 package x.ui
 
 import std.collections.{Vec}
+import std.mem.{ArenaMgr, ArenaRef}
 import std.time.{Instant}
 import x.ui.effects.{io}
 
@@ -22,6 +23,7 @@ pub trait UiClock {
     @no_suspend
     fn now_ms(self) -> u64
     @no_suspend
+    @io
     fn schedule(self, delay_ms: u64, cb: TimerCallback) -> TimerHandle
     @no_suspend
     fn cancel(self, handle: TimerHandle) -> void
@@ -39,9 +41,27 @@ struct ClockState {
     driving: bool = false,
 }
 
-struct TimerQueue {
+struct TimerQueueInner {
     timers: Vec[Timer],
-    state: Vec[ClockState],
+    state: ClockState,
+}
+
+impl TimerQueueInner {
+    fn set_state(mut self, st: ClockState) -> void {
+        self.state = st
+    }
+
+    fn last_timer(self) -> Option[Timer] {
+        if let Some(s) = self.timers.last() {
+            return Some(s[0])
+        }
+        return None
+    }
+}
+
+struct TimerQueue {
+    arena: ArenaMgr,
+    ptr: *mut TimerQueueInner,
 }
 
 // Bound callback work per drive so a zero-delay rearm loop cannot wedge a
@@ -56,65 +76,75 @@ fn time_after(now: u64, delay: u64) -> u64 {
 
 impl TimerQueue {
     fn create(start_ms: u64) -> TimerQueue {
-        let state = Vec[ClockState].with_capacity(1)
-        state.push(ClockState { now: start_ms })
-        return TimerQueue { timers: Vec[Timer].create(), state: state }
+        let arena = ArenaMgr.new(sizeof[TimerQueueInner]() + 4096)
+        let r = ArenaRef[TimerQueueInner].new(arena) ?? {
+            assert(false)
+            return TimerQueue { arena: arena, ptr: unsafe { ptr.from_addr[*mut TimerQueueInner](0) } }
+        }
+        let p = unsafe { ptr.from_addr[*mut TimerQueueInner](r.address()) }
+        unsafe {
+            *p = TimerQueueInner {
+                timers: Vec[Timer].new(),
+                state: ClockState { now: start_ms },
+            }
+        }
+        return TimerQueue { arena: arena, ptr: p }
     }
 
     @no_suspend
     fn now_ms(self) -> u64 {
-        return self.state.index_get(0).now
+        return unsafe { (*self.ptr).state.now }
     }
 
     fn set_time(self, time: u64) -> void {
-        let mut state = self.state.index_get(0)
+        let mut state = unsafe { (*self.ptr).state }
         state.now = time
-        let _ = self.state.set(0, state)
+        unsafe { (*self.ptr).set_state(state) }
     }
 
     fn set_driving(self, driving: bool) -> void {
-        let mut state = self.state.index_get(0)
+        let mut state = unsafe { (*self.ptr).state }
         assert_msg(state.driving != driving, "a clock callback cannot drive its own clock")
         state.driving = driving
-        let _ = self.state.set(0, state)
+        unsafe { (*self.ptr).set_state(state) }
     }
 
     @no_suspend
+    @io
     fn schedule(self, delay_ms: u64, cb: TimerCallback) -> TimerHandle {
-        let mut state = self.state.index_get(0)
+        let mut state = unsafe { (*self.ptr).state }
         let handle = TimerHandle { id: state.next_id }
         state.next_id += 1
-        let _ = self.state.set(0, state)
+        unsafe { (*self.ptr).set_state(state) }
         let deadline = time_after(state.now, delay_ms)
         let timer = Timer { handle: handle, deadline: deadline, callback: cb }
 
         // Keep the earliest deadline at the back for a constant-time pop.
         // Insert new ties before existing ones so the oldest fires first.
-        let mut index = self.timers.len()
-        self.timers.push(timer)
+        let mut index = unsafe { (*self.ptr).timers.len() }
+        unsafe { (*self.ptr).timers.push(timer) }
         while index > 0 {
-            let previous = self.timers.index_get(index - 1)
-            if previous.deadline > deadline {
+            if unsafe { (*self.ptr).timers.index_get(index - 1).deadline } > deadline {
                 break
             }
-            let _ = self.timers.set(index, previous)
+            let _ = unsafe { (*self.ptr).timers.swap(index, index - 1) }
             index -= 1
         }
-        let _ = self.timers.set(index, timer)
         return handle
     }
 
     @no_suspend
     fn cancel(self, handle: TimerHandle) -> void {
         let mut index = 0
-        let count = self.timers.len()
+        let count = unsafe { (*self.ptr).timers.len() }
         while index < count {
-            if self.timers.index_get(index).handle.id == handle.id {
+            if unsafe { (*self.ptr).timers.index_get(index).handle.id } == handle.id {
                 while index + 1 < count {
-                    let _ = self.timers.set(index, self.timers.index_get(index + 1))
+                    let next_t = unsafe { (*self.ptr).timers.index_get(index + 1) }
+                    let _ = unsafe { (*self.ptr).timers.set(index, next_t) }
                     index += 1
                 }
-                let _ = self.timers.pop()
+                let _ = unsafe { (*self.ptr).timers.pop() }
                 return
             }
             index += 1
@@ -125,11 +155,11 @@ impl TimerQueue {
     fn drain(self, until: u64, seek: bool) -> void {
         let mut callbacks: u64 = 0
         while callbacks < MAX_CALLBACKS_PER_DRIVE {
-            let timer = self.timers.last() ?? { return }
+            let timer = unsafe { (*self.ptr).last_timer() } ?? { return }
             if timer.deadline > until {
                 return
             }
-            let _ = self.timers.pop()
+            let _ = unsafe { (*self.ptr).timers.pop() }
             if seek && timer.deadline > self.now_ms() {
                 self.set_time(timer.deadline)
             }
@@ -144,12 +174,17 @@ impl TimerQueue {
         self.set_time(target)
     }
 
+    fn is_empty(self) -> bool {
+        return unsafe { (*self.ptr).timers.is_empty() }
+    }
+
+    @io
     fn destroy(self) -> void {
-        assert_msg(!self.state.index_get(0).driving, "cannot destroy a clock from its callback")
-        let state = self.state
-        let timers = self.timers
-        timers.destroy()
-        state.destroy()
+        assert_msg(!unsafe { (*self.ptr).state.driving }, "cannot destroy a clock from its callback")
+        if builtin.addr(self.ptr) != 0 {
+            unsafe { builtin.drop_in_place[TimerQueueInner](*self.ptr) }
+        }
+        self.arena.destroy()
     }
 }
 
@@ -176,6 +211,7 @@ impl SystemFrameClock {
         self.queue.drain(frame, false)
     }
 
+    @io
     pub fn destroy(self) -> void { self.queue.destroy() }
 }
 
@@ -183,6 +219,7 @@ impl UiClock for SystemFrameClock {
     @no_suspend
     pub fn now_ms(self) -> u64 { return self.queue.now_ms() }
     @no_suspend
+    @io
     pub fn schedule(self, delay_ms: u64, cb: TimerCallback) -> TimerHandle {
         return self.queue.schedule(delay_ms, cb)
     }
@@ -227,7 +264,7 @@ impl SeekableClock {
         return if end > start { end - start } else { 0 }
     }
 
-    pub fn is_quiescent(self) -> bool { return self.queue.timers.is_empty() }
+    pub fn is_quiescent(self) -> bool { return self.queue.is_empty() }
 
     // Pass relative times to sample, including both zero and duration_ms.
     @io
@@ -247,6 +284,7 @@ impl SeekableClock {
         }
     }
 
+    @io
     pub fn destroy(self) -> void { self.queue.destroy() }
 }
 
@@ -254,6 +292,7 @@ impl UiClock for SeekableClock {
     @no_suspend
     pub fn now_ms(self) -> u64 { return self.queue.now_ms() }
     @no_suspend
+    @io
     pub fn schedule(self, delay_ms: u64, cb: TimerCallback) -> TimerHandle {
         return self.queue.schedule(delay_ms, cb)
     }
@@ -284,6 +323,8 @@ impl ApprovalLease {
 
     @io
     pub fn is_expired(self) -> bool {
-        return self.started.elapsed_ns() >= self.duration_ns
+        let raw = self.started.elapsed_ns()
+        let elapsed: u64 = if raw > 0 { builtin.lossy_to[u64](raw) } else { 0 }
+        return elapsed >= self.duration_ns
     }
 }

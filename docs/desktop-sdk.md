@@ -136,6 +136,6 @@ Out-of-tree flagship applications (such as `notebook` Dual-Engine `CodeTextEngin
 
 ## Downstream dependency manifest & rollback
 
-* **Kova model consumers**: depend only on the installed `desktop-sdk/` directory (`contracts/desktop-sdk-v1.json` + 67 `.kova` package files and 3 license files = 71 install entries, including `x.ui.paragraph_shaper`, all 10 `x.ui.surfaces.*` modules, and all 7 `x.ui.agent_views.*` modules).
+* **Kova model consumers**: depend only on the installed `desktop-sdk/` directory (`contracts/desktop-sdk-v1.json` + 80 `.kova` package files and 3 license files = 84 install entries, including `x.ui.paragraph_shaper`, all 10 `x.ui.surfaces.*` modules, and all 7 `x.ui.agent_views.*` modules).
 * **Native link consumers**: depend on `KovaDesktopConfig.cmake` (`KovaUI::Desktop`), `KOVA_SDK_DIR`, and platform libraries declared in `contracts/desktop-sdk-v1.json` (`pangocairo>=1.50` + `gtk4` on Linux; `Cocoa`/`CoreText`/`QuartzCore`/`IOSurface` on macOS; `Direct2D`/`DirectWrite`/`DComp`/`IMM32` on Windows; optional `libwebp`).
 * **Rollback**: `kova_ui_host_abi.h` SHA-256 remains frozen at `ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`. Reverting `feat/kov-1658-rich-surfaces-wave-a` to `68a2275` cleanly restores the 43-entry `KOV-1620` baseline without ABI breaks.

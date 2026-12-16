@@ -99,7 +99,7 @@ def check_base_controls(temp):
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
 
     source = temp / "base.kova"
-    source.write_text("package x.ui\nstruct LocalProps { children: []i64 }\n")
+    source.write_text("package x.ui\nimport std.collections.{Vec}\nstruct LocalProps { children: Vec[[]i64] }\n")
     diagnostics = json.loads(compile_source(
         "check", source, "--format=json", expected=1
     ))["diagnostics"]
@@ -358,12 +358,16 @@ def check_diagnostics():
         assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
     assert compile_source("run", FIXTURES / "lang3_closures_sugar.kova") == ""
 
+    # Kova v0.5.0 retired `@view struct` (v0.4 E0936) in favor of `@unique struct` + recursive
+    # `drop_in_place[T]` (which permits `@unique` inside `Option[T]` / `Vec[T]`, retiring the
+    # `Option[@view]` rule while preserving E0906 against raw slice storage in `Vec[[]T]`).
+    # Keep genuine semantic negative assertions below rather than `@view` syntax retirement E0920:
     for name, code in [
-        ("core_i5_neg_view_new", "E0936"),
-        ("core_i5_neg_view_escape", "E0707"),
-        ("core_i37_neg_view_storage", "E0936"),
-        ("enum_dyn_trait_neg", "E0936"),
-        ("wb56_neg_comptime_view", "E0936"),
+        ("core_i5_neg_view_new", "E0714"),      # `new` cannot place an `@unique` value behind a shared reference
+        ("core_i5_neg_view_escape", "E0712"),   # cannot return a borrowed slice or reference from a function
+        ("core_i37_neg_view_storage", "E0906"), # cannot store a raw slice view in `Vec` (`Option[@unique]` is now valid)
+        ("enum_dyn_trait_neg", "E0880"),        # `dyn` trait coercion / assoc-type / mutability negative diagnostics
+        ("wb56_neg_comptime_view", "E0811"),    # `comptime` cannot construct `@unique` resource
     ]:
         diagnostics = json.loads(compile_source(
             "check", FIXTURES / f"{name}.kova", "--format=json", expected=1

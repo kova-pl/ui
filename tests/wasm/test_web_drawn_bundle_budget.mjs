@@ -1,0 +1,393 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '../..');
+const RUNTIME_DIR = path.join(REPO_ROOT, 'web/runtime');
+const BUDGET_SCRIPT = path.join(REPO_ROOT, 'scripts/check_web_drawn_budget.py');
+
+const bootMin = await import(pathToFileURL(path.join(RUNTIME_DIR, 'kova-ui-boot.mjs')).href);
+const bootSrc = await import(pathToFileURL(path.join(RUNTIME_DIR, 'kova-ui-boot.src.mjs')).href);
+
+function createMockDocument() {
+  const attrs = new Map();
+  let removed = false;
+  const skeleton = {
+    style: {},
+    setAttribute(k, v) { attrs.set(`skel:${k}`, v); },
+    remove() { removed = true; },
+  };
+  const canvas = {
+    style: { opacity: '0' },
+    setAttribute(k, v) { attrs.set(`canvas:${k}`, v); },
+  };
+  return {
+    attrs,
+    isSkeletonRemoved: () => removed,
+    querySelector(sel) {
+      if (sel.includes('kova-skeleton')) return removed ? null : skeleton;
+      if (sel.includes('kova-canvas')) return canvas;
+      return null;
+    },
+  };
+}
+
+function runBudgetScript(args) {
+  try {
+    const stdout = execFileSync('python3', [BUDGET_SCRIPT, ...args], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { code: 0, stdout, stderr: '' };
+  } catch (err) {
+    return {
+      code: err.status ?? 1,
+      stdout: String(err.stdout ?? ''),
+      stderr: String(err.stderr ?? ''),
+    };
+  }
+}
+
+test('web/runtime/package.json unifies all W0/W1/W2/W3 subpath exports and every module imports cleanly', async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(RUNTIME_DIR, 'package.json'), 'utf8'));
+  assert.equal(pkg.name, '@kova-pl/ui-web-runtime');
+  assert.equal(pkg.type, 'module');
+  assert.equal(pkg.sideEffects, false);
+
+  const requiredSubpaths = [
+    './boot',
+    './boot/src',
+    './surface',
+    './surface/src',
+    './shader',
+    './text-pal',
+    './text-pal/src',
+    './ime',
+    './ime/src',
+    './a11y',
+    './agent',
+    './agent/src',
+    './transfer',
+    './wasm-mem',
+    './resume',
+    './hybrid',
+    './fonts/*',
+  ];
+  for (const sub of requiredSubpaths) {
+    assert.ok(sub in pkg.exports, `Missing subpath export: ${sub}`);
+  }
+
+  // Verify live dynamic import + key symbol exports across W0, W1, W2, W3
+  const expectedSymbols = {
+    './boot': ['bootWebDrawn', 'instantiateWasmStreaming', 'createLazyExtensionLoader', 'renderWebDrawnHtml', 'buildCdnHeadersManifest'],
+    './surface': ['createWebSurfaceManager', 'prewarmWebGpuSdfPipeline', 'SDF_UBER_SHADER_WGSL'],
+    './shader': ['createCustomShaderLayer', 'getSharedGpuDevice'],
+    './text-pal': ['createWebTextAndImagePal', 'createFontInstanceRegistry', 'createDualGlyphAtlas'],
+    './ime': ['createWebImeProxy', 'createInputImeRouterMirror', 'computeScreenImeAnchor'],
+    './a11y': ['createAccessibilityOverlay', 'createCanvasAgentAdapter'],
+    './agent': ['createAgent', 'registerWebMcpTools'],
+    './transfer': ['createWebTransfer', 'encodeTransfer', 'decodeTransfer'],
+    './wasm-mem': ['createWasmMemoryBridge', 'detectBrowserCapabilities'],
+  };
+
+  for (const [sub, symbols] of Object.entries(expectedSymbols)) {
+    const filePath = path.join(RUNTIME_DIR, pkg.exports[sub]);
+    assert.ok(fs.existsSync(filePath), `Export target missing on disk: ${filePath}`);
+    const mod = await import(pathToFileURL(filePath).href);
+    for (const sym of symbols) {
+      assert.ok(sym in mod, `Export ${sub} missing expected symbol ${sym}`);
+    }
+  }
+
+  // Minified and source boot modules must expose identical symbol sets
+  assert.deepEqual(Object.keys(bootMin).sort(), Object.keys(bootSrc).sort());
+});
+
+test('renderWebDrawnHtml emits < 8 KiB zero-framework inline skeleton with wasm preload and 0 default fonts', () => {
+  const html = bootMin.renderWebDrawnHtml({
+    title: 'Kova Workbench',
+    wasmFile: './app.deadbeef1234.wasm',
+    runtimeFile: './runtime.cafebabe5678.mjs',
+    dataUrl: '/api/bootstrap.json',
+  });
+  const byteLen = Buffer.byteLength(html, 'utf8');
+  assert.ok(byteLen < 8192, `HTML shell (${byteLen} B) must be < 8192 B`);
+  assert.match(html, /<link rel="preload" as="fetch" type="application\/wasm" href="\.\/app\.deadbeef1234\.wasm" crossorigin>/);
+  assert.match(html, /<link rel="modulepreload" href="\.\/runtime\.cafebabe5678\.mjs">/);
+  assert.match(html, /id="kova-skeleton"/);
+  assert.match(html, /id="kova-canvas"/);
+  assert.doesNotMatch(html, /@font-face|\.woff2?|\.ttf|\.otf/i);
+  assert.doesNotMatch(html, /react|vue|angular|svelte/i);
+
+  const cdn = bootMin.buildCdnHeadersManifest([
+    { file: 'index.html' },
+    { file: 'app.deadbeef1234.wasm' },
+    { file: 'app.deadbeef1234.wasm.br' },
+    { file: 'app.deadbeef1234.wasm.gz' },
+    { file: 'runtime.cafebabe5678.mjs' },
+  ]);
+  assert.equal(cdn.schema, 'kova.ui.web_drawn.cdn_headers.v1');
+  const byPath = Object.fromEntries(cdn.rules.map((r) => [r.path, r.headers]));
+  assert.equal(byPath['/index.html']['Cache-Control'], 'no-cache');
+  assert.equal(byPath['/app.deadbeef1234.wasm']['Cache-Control'], 'public, max-age=31536000, immutable');
+  assert.equal(byPath['/app.deadbeef1234.wasm']['Content-Type'], 'application/wasm');
+  assert.equal(byPath['/app.deadbeef1234.wasm.br']['Content-Encoding'], 'br');
+  assert.equal(byPath['/app.deadbeef1234.wasm.gz']['Content-Encoding'], 'gzip');
+});
+
+test('E2E static HTTP server: bootWebDrawn hits instantiateStreaming with >80% parallel data overlap and seamless skeleton swap', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kova-web-drawn-http-'));
+  try {
+    const packRes = runBudgetScript([
+      '--pack-dir', tmpDir,
+      '--data-url', '/api/initial.json',
+      '--json',
+    ]);
+    assert.equal(packRes.code, 0, `Pack failed: ${packRes.stderr}`);
+    const report = JSON.parse(packRes.stdout);
+    assert.equal(report.ok, true);
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(tmpDir, 'web-drawn-manifest.json'), 'utf8'));
+    const cdnHeaders = JSON.parse(fs.readFileSync(path.join(tmpDir, 'cdn-headers.json'), 'utf8'));
+    const headerMap = new Map(cdnHeaders.rules.map((r) => [r.path, r.headers]));
+
+    const server = http.createServer((req, res) => {
+      const urlPath = (req.url || '/').split('?')[0];
+      if (urlPath === '/api/initial.json') {
+        setTimeout(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'ready', items: 42 }));
+        }, 45);
+        return;
+      }
+      if (urlPath === '/bad-mime.wasm') {
+        const wasmBytes = fs.readFileSync(path.join(tmpDir, manifest.wasm));
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(wasmBytes);
+        return;
+      }
+      const filePath = path.join(tmpDir, urlPath === '/' ? 'index.html' : urlPath.slice(1));
+      if (!fs.existsSync(filePath)) {
+        res.writeHead(404);
+        res.end('not found');
+        return;
+      }
+      const hdrs = headerMap.get(urlPath) ?? { 'Content-Type': 'application/octet-stream' };
+      const body = fs.readFileSync(filePath);
+      const delayMs = urlPath.endsWith('.wasm') ? 45 : 0;
+      setTimeout(() => {
+        res.writeHead(200, hdrs);
+        res.end(body);
+      }, delayMs);
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // Verify static index.html served cleanly
+      const htmlResp = await fetch(`${base}/index.html`);
+      assert.equal(htmlResp.status, 200);
+      assert.equal(htmlResp.headers.get('cache-control'), 'no-cache');
+
+      // Primary path: WebAssembly.instantiateStreaming + parallel data fetch
+      const mockDoc = createMockDocument();
+      let firstFrameCalled = false;
+      let gpuPrewarmed = false;
+      const booted = await bootMin.bootWebDrawn({
+        wasmUrl: `${base}/${manifest.wasm}`,
+        dataUrl: `${base}/api/initial.json`,
+        document: mockDoc,
+        prewarmGpu: async () => {
+          gpuPrewarmed = true;
+          return { backend: 'webgpu-prewarmed' };
+        },
+        onFirstFrame: ({ instance, initialData, gpu }) => {
+          firstFrameCalled = true;
+          assert.equal(instance.exports.kova_web_frame_tick(1n), 0);
+          assert.equal(initialData.status, 'ready');
+          assert.equal(gpu.backend, 'webgpu-prewarmed');
+        },
+      });
+
+      assert.equal(firstFrameCalled, true);
+      assert.equal(gpuPrewarmed, true);
+      assert.equal(booted.metrics.usedStreaming, true);
+      assert.equal(booted.metrics.fallbackReason, null);
+      assert.equal(booted.metrics.skeletonRemoved, true);
+      assert.equal(mockDoc.isSkeletonRemoved(), true);
+      assert.equal(mockDoc.attrs.get('canvas:data-kova-ready'), 'true');
+      assert.equal(booted.metrics.defaultFontRequests, 0);
+      assert.ok(
+        booted.metrics.parallelOverlapRatio > 0.8,
+        `Expected >80% parallel overlap, got ${(booted.metrics.parallelOverlapRatio * 100).toFixed(1)}%`
+      );
+
+      // Fallback path: static host missing application/wasm MIME -> warns & falls back to ArrayBuffer
+      const warnings = [];
+      const fallbackBoot = await bootMin.bootWebDrawn({
+        wasmUrl: `${base}/bad-mime.wasm`,
+        document: createMockDocument(),
+        warn: (msg) => warnings.push(msg),
+      });
+      assert.equal(fallbackBoot.metrics.usedStreaming, false);
+      assert.match(fallbackBoot.metrics.fallbackReason, /invalid_wasm_mime/);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /application\/wasm/);
+      assert.equal(fallbackBoot.instance.exports.kova_web_frame_tick(2n), 0);
+    } finally {
+      server.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('createLazyExtensionLoader defers heavy extensions without blocking first paint and enforces <32KiB subset font cap', async () => {
+  let importCount = 0;
+  let fontReadyInfo = null;
+  const addedFaces = [];
+
+  class FakeFontFace {
+    constructor(family, source, desc) {
+      this.family = family;
+      this.source = source;
+      this.desc = desc;
+      this.loaded = false;
+    }
+    async load() {
+      this.loaded = true;
+      return this;
+    }
+  }
+
+  const loader = bootMin.createLazyExtensionLoader({
+    importModule: async (spec) => {
+      importCount += 1;
+      await new Promise((r) => setTimeout(r, 10));
+      return { spec, ready: true };
+    },
+    fetch: async (url) => {
+      if (url.includes('oversized.woff2')) {
+        return { ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(33_000) };
+      }
+      if (url.includes('.woff2')) {
+        return { ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(12_345) };
+      }
+      return { ok: true, status: 200, json: async () => ({ grammars: ['kova', 'js'] }) };
+    },
+    FontFace: FakeFontFace,
+    fonts: { add: (face) => addedFaces.push(face) },
+    onFontReady: (info) => { fontReadyInfo = info; },
+  });
+
+  // Zero extensions loaded before explicit demand
+  assert.equal(loader.isLoaded('a11y'), false);
+  assert.equal(loader.isLoaded('complexScriptBidi'), false);
+  assert.equal(loader.isLoaded('deterministicSubsetFont'), false);
+
+  // Deduplicate concurrent ESM loads
+  const [m1, m2] = await Promise.all([loader.load('a11y'), loader.load('a11y')]);
+  assert.equal(importCount, 1);
+  assert.strictEqual(m1, m2);
+  assert.equal(loader.isLoaded('a11y'), true);
+
+  // Load syntaxHighlight asset lazily
+  const syntax = await loader.load('syntaxHighlight');
+  assert.deepEqual(syntax.grammars, ['kova', 'js']);
+
+  // Load deterministic subset font lazily (< 32 KiB) and trigger FontInstance.reconfigure hook
+  const fontRes = await loader.load('deterministicSubsetFont');
+  assert.equal(fontRes.bytes, 12_345);
+  assert.equal(addedFaces.length, 1);
+  assert.equal(addedFaces[0].loaded, true);
+  assert.equal(fontReadyInfo.family, 'KovaMonoSubset');
+
+  // Reject oversized subset font (>= 32 KiB)
+  const strictLoader = bootMin.createLazyExtensionLoader({
+    fetch: async () => ({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(33_000) }),
+    FontFace: FakeFontFace,
+  });
+  await assert.rejects(
+    () => strictLoader.load('deterministicSubsetFont', { url: './fonts/oversized.woff2' }),
+    /exceeds cap/
+  );
+});
+
+test('check_web_drawn_budget.py hard-blocks oversized wasm.br, total >550KiB, default font requests, and >=8KiB HTML', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kova-web-drawn-ratchet-'));
+  try {
+    // Baseline pack passes
+    const okRes = runBudgetScript(['--pack-dir', tmpDir, '--json']);
+    assert.equal(okRes.code, 0, okRes.stderr);
+    const okReport = JSON.parse(okRes.stdout);
+    assert.equal(okReport.ok, true);
+    assert.ok(okReport.totals.total_first_paint_br_bytes <= 563_200);
+    assert.ok(okReport.totals.total_first_paint_gz_bytes <= 563_200);
+    assert.ok(okReport.totals.glue_br_bytes <= 35_840);
+    assert.ok(okReport.totals.glue_gz_bytes <= 35_840);
+    assert.equal(okReport.totals.default_font_bytes, 0);
+    assert.equal(okReport.totals.default_font_requests, 0);
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(tmpDir, 'web-drawn-manifest.json'), 'utf8'));
+
+    // 1. Oversized wasm.br (> 450 KiB) -> hard block
+    const origBr = fs.readFileSync(path.join(tmpDir, manifest.wasm_br));
+    fs.writeFileSync(path.join(tmpDir, manifest.wasm_br), Buffer.alloc(460_801, 0xaa));
+    const wasmFail = runBudgetScript(['--bundle-dir', tmpDir, '--json']);
+    assert.equal(wasmFail.code, 1);
+    assert.match(wasmFail.stdout, /wasm\.br.*exceeds cap/);
+    fs.writeFileSync(path.join(tmpDir, manifest.wasm_br), origBr);
+
+    // 2. Total budget tighter than actual bundle -> hard block
+    const totalFail = runBudgetScript(['--bundle-dir', tmpDir, '--max-total-bytes', '1024', '--json']);
+    assert.equal(totalFail.code, 1);
+    assert.match(totalFail.stdout, /total first-paint.*exceeds cap/);
+
+    // 3. Default font preload injected into index.html -> hard block
+    const htmlPath = path.join(tmpDir, 'index.html');
+    const origHtml = fs.readFileSync(htmlPath, 'utf8');
+    fs.writeFileSync(
+      htmlPath,
+      origHtml.replace('</head>', '<link rel="preload" as="font" href="./cjk.woff2"></head>')
+    );
+    const fontFail = runBudgetScript(['--bundle-dir', tmpDir, '--json']);
+    assert.equal(fontFail.code, 1);
+    assert.match(fontFail.stdout, /0 font requests/);
+
+    // 4. HTML >= 8 KiB -> hard block
+    fs.writeFileSync(htmlPath, origHtml + '<!--' + 'x'.repeat(8192) + '-->');
+    const htmlFail = runBudgetScript(['--bundle-dir', tmpDir, '--json']);
+    assert.equal(htmlFail.code, 1);
+    assert.match(htmlFail.stdout, /index\.html raw size/);
+    fs.writeFileSync(htmlPath, origHtml);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Pure-Kova tooling wires --target=web-drawn across web_drawn_pack.kova, package.kova, and cmd/kova_ui/main.kova', () => {
+  const packKova = fs.readFileSync(path.join(REPO_ROOT, 'x/tooling/web_drawn_pack.kova'), 'utf8');
+  const mainKova = fs.readFileSync(path.join(REPO_ROOT, 'cmd/kova_ui/main.kova'), 'utf8');
+  const pkgKova = fs.readFileSync(path.join(REPO_ROOT, 'x/tooling/package.kova'), 'utf8');
+
+  assert.match(packKova, /package x\.tooling\.web_drawn_pack/);
+  assert.match(packKova, /--gc-sections/);
+  assert.match(packKova, /wasm-opt/);
+  assert.match(packKova, /-Oz/);
+  assert.match(packKova, /public, max-age=31536000, immutable/);
+  assert.match(packKova, /application\/wasm/);
+  assert.match(packKova, /bootWebDrawn/);
+
+  assert.match(mainKova, /import x\.tooling\.web_drawn_pack/);
+  assert.match(mainKova, /opts\.target == "web-drawn"/);
+  assert.match(pkgKova, /name: "web-drawn"/);
+});

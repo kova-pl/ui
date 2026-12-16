@@ -1,0 +1,521 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import {
+    computeScreenImeAnchor,
+    createInputImeRouterMirror,
+    createWebImeProxy,
+    ImePhase,
+    InputActorOrigin,
+    RouterRejectReason,
+} from '../../web/runtime/kova-ui-ime.mjs'
+
+import {
+    bindHybrid,
+    computeModifierMask,
+    isPrimaryShortcut,
+    LogicalKey,
+    mapDomCodeToHid,
+    mapDomKeyToLogical,
+    ModMask,
+    normalizeKeyEvent,
+    normalizeWheelEvent,
+    PhysicalKey,
+} from '../../web/runtime/kova-ui-hybrid.mjs'
+
+import {
+    createAsyncClipboardBridge,
+    createTransferImports,
+    createWebTransfer,
+    DEFAULT_CLIPBOARD_LIMIT_BYTES,
+    encodeTransfer,
+    readClipboardDataTransfer,
+    TransferErrorCode,
+    writeClipboardDataTransfer,
+} from '../../web/runtime/web_transfer.mjs'
+
+const enc = s => new TextEncoder().encode(s)
+const flush = () => new Promise(resolve => setImmediate(resolve))
+
+function createMockDomEnv({ canvasRect = { left: 120, top: 80, width: 800, height: 600 } } = {}) {
+    class MockWindow extends EventTarget {}
+    class MockDocument extends EventTarget {
+        hidden = false
+        visibilityState = 'visible'
+        defaultView = null
+        body = {
+            children: [],
+            appendChild(el) {
+                this.children.push(el)
+                el.parentNode = this
+                return el
+            },
+        }
+        createElement(tag) {
+            const el = new MockElement(tag, this)
+            return el
+        }
+    }
+    class MockElement extends EventTarget {
+        constructor(tagName, ownerDocument) {
+            super()
+            this.tagName = tagName.toUpperCase()
+            this.ownerDocument = ownerDocument
+            this.style = {}
+            this.attrs = new Map()
+            this.value = ''
+            this.selectionStart = 0
+            this.selectionEnd = 0
+            this.tabIndex = 0
+            this.spellcheck = true
+            this.focused = false
+            this.isConnected = true
+            this.parentNode = null
+            this.parentElement = ownerDocument.body
+            this.captures = new Set()
+        }
+        setAttribute(k, v) { this.attrs.set(k, String(v)) }
+        getAttribute(k) { return this.attrs.get(k) ?? null }
+        hasAttribute(k) { return this.attrs.has(k) }
+        focus() { this.focused = true }
+        blur() { this.focused = false }
+        setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b }
+        remove() {
+            if (this.parentNode?.children) {
+                const idx = this.parentNode.children.indexOf(this)
+                if (idx >= 0) this.parentNode.children.splice(idx, 1)
+            }
+            this.parentNode = null
+            this.isConnected = false
+        }
+        getBoundingClientRect() { return { ...canvasRect } }
+        setPointerCapture(id) { this.captures.add(id) }
+        hasPointerCapture(id) { return this.captures.has(id) }
+        releasePointerCapture(id) { this.captures.delete(id) }
+    }
+
+    const win = new MockWindow()
+    const doc = new MockDocument()
+    doc.defaultView = win
+    const canvas = doc.createElement('canvas')
+    doc.body.appendChild(canvas)
+    return { win, doc, canvas }
+}
+
+function fire(target, type, props = {}) {
+    const ev = new Event(type, { cancelable: true })
+    Object.assign(ev, props)
+    target.dispatchEvent(ev)
+    return ev
+}
+
+test('IME proxy anchors hidden <textarea> to BoxAwareImeGeometry within < 2px across scroll, zoom, and container offset', () => {
+    const { win, doc, canvas } = createMockDomEnv({
+        canvasRect: { left: 140.5, top: 96.25, width: 900, height: 600 },
+    })
+    const proxy = createWebImeProxy(canvas, { window: win, document: doc })
+    try {
+        assert.equal(proxy.textarea.getAttribute('aria-hidden'), 'true')
+        assert.equal(proxy.textarea.getAttribute('data-kova-ime-proxy'), 'true')
+        assert.equal(proxy.textarea.style.opacity, '0')
+        assert.equal(proxy.textarea.style.pointerEvents, 'none')
+        assert.equal(proxy.textarea.tabIndex, -1)
+
+        const geometry = {
+            paragraph_bounds: { x: 20, y: 10, w: 320, h: 48 },
+            caret_rect: { x: 184.4, y: 52.0, w: 2.0, h: 20.0 },
+            ime_candidate_anchor: { x: 184.4, y: 72.0, w: 2.0, h: 20.0 },
+        }
+        const transform = {
+            scrollX: 34.4,
+            scrollY: 12.0,
+            scaleX: 1.5,
+            scaleY: 1.5,
+            containerOffsetX: 10.0,
+            containerOffsetY: 4.0,
+            viewport: { x: 0, y: 0, w: 1920, h: 1080 },
+        }
+
+        proxy.focusTarget(101, true, geometry, transform)
+        assert.equal(proxy.active, true)
+        assert.equal(proxy.textarea.focused, true)
+
+        // Expected: x = 140.5 + 10 + (184.4 - 34.4) * 1.5 = 375.5
+        // Expected: y = 96.25 + 4 + (72.0 - 12.0) * 1.5 = 190.25
+        const expectedX = 375.5
+        const expectedY = 190.25
+        const actualX = parseFloat(proxy.textarea.style.left)
+        const actualY = parseFloat(proxy.textarea.style.top)
+        assert.ok(Math.abs(actualX - expectedX) < 2, `actualX=${actualX} expected=${expectedX}`)
+        assert.ok(Math.abs(actualY - expectedY) < 2, `actualY=${actualY} expected=${expectedY}`)
+        assert.equal(proxy.lastAnchor.x, expectedX)
+        assert.equal(proxy.lastAnchor.y, expectedY)
+
+        // Pure helper also clamps cleanly to viewport bounds
+        const clamped = computeScreenImeAnchor(
+            { ime_candidate_anchor: { x: 5000, y: 5000, w: 2, h: 18 } },
+            { left: 0, top: 0, width: 800, height: 600 },
+            { viewport: { x: 0, y: 0, w: 800, h: 600 } },
+        )
+        assert.equal(clamped.x, 798)
+        assert.equal(clamped.y, 598)
+    } finally {
+        proxy.dispose()
+    }
+})
+
+test('Chinese IME continuous composition, DuplicatePostCommitChar guard, Esc cancel, and focus switch leave zero garbage', () => {
+    const { win, doc, canvas } = createMockDomEnv()
+    const events = []
+    let clock = 1000
+    const proxy = createWebImeProxy(canvas, {
+        window: win,
+        document: doc,
+        now: () => clock,
+        onEvent: ev => events.push(ev),
+    })
+
+    try {
+        proxy.focusTarget(42, true, { ime_candidate_anchor: { x: 10, y: 24, w: 2, h: 18 } })
+
+        // 1. Continuous Chinese composition #1: "ni" -> "nihao" -> "你好"
+        fire(proxy.textarea, 'compositionstart', { data: '' })
+        assert.equal(proxy.composing, true)
+        assert.equal(proxy.router.state.imePhase, ImePhase.ComposingPreedit)
+
+        proxy.textarea.value = 'ni'
+        proxy.textarea.setSelectionRange(0, 2)
+        fire(proxy.textarea, 'compositionupdate', { data: 'ni' })
+        assert.equal(proxy.router.state.preeditUtf8, 'ni')
+        assert.equal(proxy.router.state.preeditUnderlineStart, 0)
+        assert.equal(proxy.router.state.preeditUnderlineEnd, 2)
+
+        // Synthetic Agent input must be blocked during active human IME preedit
+        const agentBlocked = proxy.router.dispatchTextInput(999, InputActorOrigin.SyntheticAgentCdp, 'AGENT')
+        assert.equal(agentBlocked.ok, false)
+        assert.equal(agentBlocked.reason, RouterRejectReason.ActiveImePreemptBlocked)
+
+        proxy.textarea.value = 'nihao'
+        proxy.textarea.setSelectionRange(2, 5)
+        fire(proxy.textarea, 'compositionupdate', { data: 'nihao' })
+        assert.equal(proxy.router.state.preeditUtf8, 'nihao')
+        assert.equal(proxy.router.state.preeditUnderlineStart, 2)
+        assert.equal(proxy.router.state.preeditUnderlineEnd, 5)
+
+        fire(proxy.textarea, 'compositionend', { data: '你好' })
+        assert.equal(proxy.composing, false)
+        assert.equal(proxy.router.state.imePhase, ImePhase.Idle)
+        assert.equal(proxy.router.state.committedUtf8, '你好')
+        assert.equal(proxy.textarea.value, '')
+
+        // Redundant post-commit beforeinput/input/keydown must be suppressed (DuplicatePostCommitChar)
+        clock += 5
+        const dupBefore = fire(proxy.textarea, 'beforeinput', { inputType: 'insertText', data: '你好' })
+        assert.equal(dupBefore.defaultPrevented, true)
+        assert.equal(proxy.router.state.committedUtf8, '你好')
+        assert.ok(events.some(e => e.suppressed && e.reason === RouterRejectReason.DuplicatePostCommitChar))
+
+        // 2. Continuous composition #2: "shijie" -> "世界" + trailing duplicate keydown
+        clock += 100
+        fire(proxy.textarea, 'compositionstart', { data: '' })
+        fire(proxy.textarea, 'compositionupdate', { data: 'shijie' })
+        fire(proxy.textarea, 'compositionend', { data: '世界' })
+        assert.equal(proxy.router.state.committedUtf8, '你好世界')
+
+        clock += 4
+        const dupKey = fire(proxy.textarea, 'keydown', { key: '界', code: 'Enter', keyCode: 229 })
+        assert.equal(dupKey.defaultPrevented, true)
+        assert.equal(proxy.router.state.committedUtf8, '你好世界')
+
+        // 3. Mid-composition Escape cancels cleanly even if browser fires trailing compositionend
+        clock += 100
+        fire(proxy.textarea, 'compositionstart', { data: '' })
+        fire(proxy.textarea, 'compositionupdate', { data: 'zhongwen' })
+        const escEv = fire(proxy.textarea, 'keydown', { key: 'Escape', code: 'Escape' })
+        assert.equal(escEv.defaultPrevented, true)
+        assert.equal(proxy.composing, false)
+        assert.equal(proxy.router.state.imePhase, ImePhase.Idle)
+        assert.equal(proxy.router.state.preeditUtf8, '')
+        // Trailing browser compositionend must be suppressed and not commit "zhongwen"
+        fire(proxy.textarea, 'compositionend', { data: 'zhongwen' })
+        assert.equal(proxy.router.state.committedUtf8, '你好世界')
+
+        // 4. Clicking another widget mid-composition cancels preedit and increments focusGeneration
+        clock += 100
+        const genBefore = proxy.router.state.focusGeneration
+        fire(proxy.textarea, 'compositionstart', { data: '' })
+        fire(proxy.textarea, 'compositionupdate', { data: 'ceshi' })
+        assert.equal(proxy.router.state.preeditUtf8, 'ceshi')
+
+        // Switch focus to a non-text button widget (node 77, isDrawn=false)
+        const genAfter = proxy.focusTarget(77, false)
+        assert.ok(genAfter > genBefore)
+        assert.equal(proxy.active, false)
+        assert.equal(proxy.router.state.imePhase, ImePhase.Idle)
+        assert.equal(proxy.router.state.preeditUtf8, '')
+        // Any late compositionend must not leak into committed text
+        fire(proxy.textarea, 'compositionend', { data: 'ceshi' })
+        assert.equal(proxy.router.state.committedUtf8, '你好世界')
+    } finally {
+        proxy.dispose()
+    }
+})
+
+test('Unified HID keycodes (F1..F12, MOD_ALT_GR, macOS Meta vs Ctrl) and WheelEvent normalization', () => {
+    // F1..F12 physical HID & logical keys match x/ui/events.kova
+    for (let i = 1; i <= 12; i++) {
+        assert.equal(mapDomCodeToHid(`F${i}`), PhysicalKey.F1 + (i - 1))
+        assert.equal(mapDomKeyToLogical(`F${i}`), LogicalKey.F1 + (i - 1))
+    }
+    assert.equal(mapDomCodeToHid('KeyA'), PhysicalKey.KeyA)
+    assert.equal(mapDomCodeToHid('Enter'), PhysicalKey.Enter)
+    assert.equal(mapDomCodeToHid('ArrowLeft'), PhysicalKey.ArrowLeft)
+    assert.equal(mapDomKeyToLogical('Enter'), LogicalKey.Enter)
+    assert.equal(mapDomKeyToLogical('a'), 97)
+
+    // AltGr disambiguation: synthetic Ctrl+Alt on AltRight collapses to MOD_ALT_GR (32)
+    const altGrMods = computeModifierMask({
+        code: 'AltRight',
+        key: '€',
+        ctrlKey: true,
+        altKey: true,
+        shiftKey: false,
+        metaKey: false,
+        getModifierState: m => m === 'AltGraph',
+    }, { isMac: false })
+    assert.equal(altGrMods, ModMask.AltGr)
+
+    // macOS Meta vs non-macOS Ctrl primary shortcut normalization
+    const macCmdC = normalizeKeyEvent({
+        type: 'keydown', code: 'KeyC', key: 'c', metaKey: true, ctrlKey: false,
+    }, { isMac: true })
+    assert.equal(macCmdC.primaryShortcut, true)
+    assert.equal(macCmdC.code, PhysicalKey.KeyA + 2)
+    assert.equal(macCmdC.text, '')
+
+    const macCtrlC = normalizeKeyEvent({
+        type: 'keydown', code: 'KeyC', key: 'c', metaKey: false, ctrlKey: true,
+    }, { isMac: true })
+    assert.equal(macCtrlC.primaryShortcut, false)
+    assert.equal(isPrimaryShortcut(ModMask.Control, false), true)
+    assert.equal(isPrimaryShortcut(ModMask.Meta, false), false)
+
+    // WheelEvent: trackpad pixel vs mouse line vs pinch-zoom (ctrlKey)
+    const trackpad = normalizeWheelEvent({ deltaX: -3.5, deltaY: 12.25, deltaMode: 0, ctrlKey: false })
+    assert.equal(trackpad.precise, true)
+    assert.equal(trackpad.dx, -3.5)
+    assert.equal(trackpad.dy, 12.25)
+    assert.equal(trackpad.isPinchZoom, false)
+
+    const mouseLine = normalizeWheelEvent({ deltaX: 0, deltaY: 3, deltaMode: 1, ctrlKey: false }, { lineHeightPx: 20 })
+    assert.equal(mouseLine.precise, false)
+    assert.equal(mouseLine.dy, 60)
+    assert.equal(mouseLine.isPinchZoom, false)
+
+    const pinch = normalizeWheelEvent({ deltaX: 0, deltaY: -10, deltaMode: 0, ctrlKey: true })
+    assert.equal(pinch.isPinchZoom, true)
+    assert.ok(pinch.zoomDelta > 0)
+})
+
+test('Dock sash drag out-of-bounds, window.blur, visibilitychange, and lostpointercapture release capture & held keys cleanly', () => {
+    const { win, doc, canvas } = createMockDomEnv()
+    const router = createInputImeRouterMirror()
+    const imeProxy = createWebImeProxy(canvas, {
+        window: win,
+        document: doc,
+        router,
+        bindWindowLifecycle: false, // bindHybrid coordinates lifecycle
+    })
+    const dispatched = []
+    const focusLostReasons = []
+    const dispose = bindHybrid(canvas, ev => {
+        dispatched.push(ev)
+        return true
+    }, {
+        window: win,
+        document: doc,
+        imeProxy,
+        onFocusLost: reason => focusLostReasons.push(reason),
+        isMac: false,
+    })
+
+    try {
+        // Focus drawn node + start IME composition + hold Shift + drag Dock sash outside canvas
+        imeProxy.focusTarget(200, true, { ime_candidate_anchor: { x: 40, y: 30, w: 2, h: 16 } })
+        fire(imeProxy.textarea, 'compositionstart', { data: '' })
+        fire(imeProxy.textarea, 'compositionupdate', { data: 'sash' })
+        fire(canvas, 'keydown', { code: 'ShiftLeft', key: 'Shift', shiftKey: true })
+        fire(canvas, 'pointerdown', { pointerId: 7, pointerType: 'mouse', button: 0, clientX: 200, clientY: 120 })
+        assert.equal(canvas.hasPointerCapture(7), true)
+
+        // Drag sash outside canvas bounds (-50) -> still forwarded while captured
+        fire(canvas, 'pointermove', { pointerId: 7, pointerType: 'mouse', button: 0, clientX: 70, clientY: 120 })
+        assert.equal(dispatched.at(-1).type, 'pointermove')
+        assert.equal(dispatched.at(-1).x, -50)
+
+        // 1. Switch tab (visibilitychange hidden) -> releases capture, held Shift key, and IME preedit
+        doc.hidden = true
+        doc.visibilityState = 'hidden'
+        fire(doc, 'visibilitychange')
+        assert.equal(canvas.hasPointerCapture(7), false)
+        assert.ok(dispatched.some(e => e.type === 'pointercancel' && e.pointerId === 7 && e.reason === 'visibility_hidden'))
+        assert.ok(dispatched.some(e => e.type === 'keyup' && e.action === 'Reset' && e.code === PhysicalKey.ShiftLeft))
+        assert.equal(router.state.imePhase, ImePhase.Idle)
+        assert.equal(router.state.preeditUtf8, '')
+        assert.equal(focusLostReasons.at(-1), 'visibility_hidden')
+
+        // 2. Re-acquire capture & hold KeyA, then trigger window.blur
+        doc.hidden = false
+        doc.visibilityState = 'visible'
+        fire(canvas, 'keydown', { code: 'KeyA', key: 'a' })
+        fire(canvas, 'pointerdown', { pointerId: 8, pointerType: 'mouse', button: 0, clientX: 220, clientY: 140 })
+        assert.equal(canvas.hasPointerCapture(8), true)
+        fire(win, 'blur')
+        assert.equal(canvas.hasPointerCapture(8), false)
+        assert.ok(dispatched.some(e => e.type === 'pointercancel' && e.pointerId === 8 && e.reason === 'window_blur'))
+        assert.ok(dispatched.some(e => e.type === 'keyup' && e.action === 'Reset' && e.code === PhysicalKey.KeyA))
+
+        // 3. Re-acquire capture, then trigger lostpointercapture directly
+        fire(canvas, 'pointerdown', { pointerId: 9, pointerType: 'mouse', button: 0, clientX: 240, clientY: 160 })
+        assert.equal(canvas.hasPointerCapture(9), true)
+        fire(canvas, 'lostpointercapture', { pointerId: 9, pointerType: 'mouse' })
+        assert.ok(dispatched.some(e => e.type === 'pointercancel' && e.pointerId === 9 && e.reason === 'lostpointercapture'))
+        assert.equal(focusLostReasons.at(-1), 'lostpointercapture')
+    } finally {
+        dispose()
+        imeProxy.dispose()
+    }
+})
+
+test('AsyncClipboardBridge KVT1 multi-format, 64 KiB limit, ExceedsLimit, PermissionDenied, and (owner, generation) fencing', async () => {
+    const webEnvelope = 'web application/x-kova-transfer-v1'
+    class MockClipboardItem {
+        constructor(values) {
+            this.values = values
+            this.types = Object.keys(values)
+        }
+        static supports(type) { return type === webEnvelope }
+        async getType(type) { return this.values[type] }
+    }
+
+    let stored = []
+    let deferredReadResolve = null
+    const clipboard = {
+        async write(val) { stored = val },
+        async read() {
+            if (deferredReadResolve) {
+                return new Promise(resolve => { deferredReadResolve = () => resolve(stored) })
+            }
+            return stored
+        },
+    }
+
+    const bridge = createAsyncClipboardBridge({ clipboard, ClipboardItem: MockClipboardItem })
+    assert.equal(bridge.defaultLimitBytes, DEFAULT_CLIPBOARD_LIMIT_BYTES)
+    assert.equal(DEFAULT_CLIPBOARD_LIMIT_BYTES, 65536)
+
+    // 1. Multi-format KVT1 write & read inside user gesture via navigator.clipboard
+    const richItems = [
+        new Map([
+            ['text/plain', enc('你好 Kova')],
+            ['text/html', enc('<b>你好 Kova</b>')],
+            ['application/x-kova-grid', Uint8Array.of(1, 2, 3, 4)],
+        ]),
+    ]
+    const wRes = await bridge.writeInGesture({ items: richItems, ownerToken: 10, generation: 1 })
+    assert.equal(wRes.ok, true)
+
+    const rStart = bridge.beginRead({ ownerToken: 10, generation: 1, mime: 'text/plain' })
+    assert.equal(rStart.ok, true)
+    await rStart.request.done
+    const snap = bridge.pollSnapshot(rStart.request.requestId, 10, 1)
+    assert.equal(snap.ok, true)
+    assert.equal(snap.pending, false)
+    assert.equal(snap.snapshot.text, '你好 Kova')
+    assert.deepEqual(snap.snapshot.items, richItems)
+
+    // 2. Synchronous ClipboardEvent.clipboardData KVT1 roundtrip (copy/paste gesture)
+    const clipDataStore = new Map()
+    const clipboardData = {
+        get types() { return [...clipDataStore.keys()] },
+        setData(k, v) { clipDataStore.set(k, v) },
+        getData(k) { return clipDataStore.get(k) ?? '' },
+    }
+    const syncWrite = writeClipboardDataTransfer(clipboardData, richItems)
+    assert.equal(syncWrite.ok, true)
+    const syncRead = readClipboardDataTransfer(clipboardData)
+    assert.equal(syncRead.ok, true)
+    assert.deepEqual(syncRead.items, richItems)
+
+    // 3. ExceedsLimit (> 64 KiB default cap) on both write and read
+    const oversized = [new Map([['text/plain', new Uint8Array(DEFAULT_CLIPBOARD_LIMIT_BYTES + 128).fill(65)]])]
+    const overWrite = await bridge.writeInGesture({ items: oversized, ownerToken: 10, generation: 1 })
+    assert.equal(overWrite.ok, false)
+    assert.equal(overWrite.error, 'ExceedsLimit')
+    assert.equal(overWrite.code, TransferErrorCode.ExceedsLimit)
+
+    // Bypass write cap using larger explicit limit, then read with default 64 KiB cap -> ExceedsLimit
+    const bigWrite = await bridge.writeInGesture({
+        items: oversized, ownerToken: 10, generation: 1, maxBytes: 128 * 1024,
+    })
+    assert.equal(bigWrite.ok, true)
+    const overRead = bridge.beginRead({ ownerToken: 10, generation: 1 })
+    await overRead.request.done
+    const overPoll = bridge.pollSnapshot(overRead.request.requestId, 10, 1)
+    assert.equal(overPoll.ok, false)
+    assert.equal(overPoll.error, 'ExceedsLimit')
+    assert.equal(overPoll.code, TransferErrorCode.ExceedsLimit)
+
+    // 4. (ownerToken, generation) fencing blocks stale async writeback
+    await bridge.writeInGesture({ items: richItems, ownerToken: 10, generation: 1 })
+    deferredReadResolve = true
+    const fenced = bridge.beginRead({ ownerToken: 10, generation: 2 })
+    // Poll while pending
+    assert.equal(bridge.pollSnapshot(fenced.request.requestId, 10, 2).pending, true)
+    await flush()
+    // Resolve async read after owner/generation moved to (10, 3)
+    deferredReadResolve()
+    deferredReadResolve = null
+    await fenced.request.done
+    const staleByGen = bridge.pollSnapshot(fenced.request.requestId, 10, 3)
+    assert.equal(staleByGen.ok, false)
+    assert.equal(staleByGen.error, 'StaleOwner')
+    assert.equal(staleByGen.code, TransferErrorCode.StaleOwner)
+    const staleByOwner = bridge.pollSnapshot(fenced.request.requestId, 99, 2)
+    assert.equal(staleByOwner.ok, false)
+    assert.equal(staleByOwner.error, 'StaleOwner')
+
+    // 5. PermissionDenied honest receipt (never masked as success)
+    const deniedErr = new Error('Clipboard read permission denied')
+    deniedErr.name = 'NotAllowedError'
+    const deniedClipboard = {
+        async write() { throw deniedErr },
+        async read() { throw deniedErr },
+    }
+    const deniedBridge = createAsyncClipboardBridge({ clipboard: deniedClipboard, ClipboardItem: MockClipboardItem })
+    const deniedW = await deniedBridge.writeInGesture({ items: richItems, ownerToken: 1, generation: 1 })
+    assert.equal(deniedW.ok, false)
+    assert.equal(deniedW.error, 'PermissionDenied')
+    assert.equal(deniedW.code, TransferErrorCode.PermissionDenied)
+
+    const deniedR = deniedBridge.beginRead({ ownerToken: 1, generation: 1 })
+    await deniedR.request.done
+    const deniedPoll = deniedBridge.pollSnapshot(deniedR.request.requestId, 1, 1)
+    assert.equal(deniedPoll.ok, false)
+    assert.equal(deniedPoll.error, 'PermissionDenied')
+    assert.equal(deniedPoll.code, TransferErrorCode.PermissionDenied)
+
+    // Detailed wasm transfer imports return -5n for PermissionDenied
+    const memory = new WebAssembly.Memory({ initial: 1 })
+    const wire = encodeTransfer(richItems)
+    new Uint8Array(memory.buffer, 64, wire.length).set(wire)
+    const wasmBridge = createTransferImports(
+        () => memory,
+        createWebTransfer({ clipboard: deniedClipboard, ClipboardItem: MockClipboardItem }),
+        { detailedErrors: true },
+    )
+    const ticket = wasmBridge.kova_transfer_write(1, 64, wire.length)
+    await flush()
+    assert.equal(wasmBridge.kova_transfer_poll(ticket), BigInt(TransferErrorCode.PermissionDenied))
+    wasmBridge.kova_transfer_destroy(ticket)
+})
