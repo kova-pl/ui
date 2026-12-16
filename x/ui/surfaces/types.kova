@@ -280,12 +280,12 @@ pub struct DataRowRecord {
     pub last_touch_tick: u64,
 }
 
-fn dd_estimate_row_bytes(cells: Vec[String]) -> i64 {
+fn dd_estimate_row_bytes(cells: []String) -> i64 {
     let mut total: i64 = 64
     let n = cells.len()
     let mut i: i64 = 0
     while i < n {
-        total += cells.index_get(i).len() + 24
+        total += cells[i].len() + 24
         i += 1
     }
     return total
@@ -319,6 +319,7 @@ pub struct DataWindowStore {
 }
 
 impl DataWindowStore {
+    @io
     pub fn create(budget: DataBudgetConfig) -> Result[DataWindowStore, DataDenseError] {
         if budget.max_cached_rows <= 0 || budget.max_cached_bytes <= 0 || budget.page_size <= 0 {
             return Err(DataDenseError.InvalidConfig)
@@ -390,7 +391,7 @@ impl DataWindowStore {
         let n = self.rows.len()
         let mut i: i64 = 0
         while i < n {
-            if self.rows.index_get(i).row_index == row_index {
+            if self.rows.as_slice()[i].row_index == row_index {
                 return i
             }
             i += 1
@@ -402,18 +403,17 @@ impl DataWindowStore {
         let n = self.rows.len()
         if n <= 0 { return false }
         let mut oldest_idx: i64 = 0
-        let mut oldest_tick: u64 = self.rows.index_get(0).last_touch_tick
+        let mut oldest_tick: u64 = self.rows.as_slice()[0].last_touch_tick
         let mut i: i64 = 1
         while i < n {
-            let t = self.rows.index_get(i).last_touch_tick
+            let t = self.rows.as_slice()[i].last_touch_tick
             if t < oldest_tick {
                 oldest_tick = t
                 oldest_idx = i
             }
             i += 1
         }
-        let evicted = self.rows.index_get(oldest_idx)
-        self.stats.cached_bytes -= evicted.approx_bytes
+        self.stats.cached_bytes -= self.rows.as_slice()[oldest_idx].approx_bytes
         if self.stats.cached_bytes < 0 { self.stats.cached_bytes = 0 }
         let _ = self.rows.swap_remove(oldest_idx)
         self.stats.cached_rows = self.rows.len()
@@ -423,12 +423,13 @@ impl DataWindowStore {
 
     /// Inserts or updates a single row for `snap_gen`, enforcing row & byte budgets via LRU eviction.
     /// Rejects stale generations or cancelled loads cleanly.
+    @io
     pub fn apply_snapshot_row(
         mut self,
         snap_gen: u64,
         row_index: i64,
         key: RowKey,
-        cells: Vec[String],
+        move cells: Vec[String],
         total_hint: Option[i64],
     ) -> Result[bool, DataDenseError] {
         if self.cancelled {
@@ -442,7 +443,7 @@ impl DataWindowStore {
         if row_index < 0 {
             return Err(DataDenseError.OutOfBounds)
         }
-        let row_bytes = dd_estimate_row_bytes(cells)
+        let row_bytes = dd_estimate_row_bytes(cells.as_slice())
         if row_bytes > self.budget.max_cached_bytes {
             return Err(DataDenseError.BudgetExceeded)
         }
@@ -456,44 +457,28 @@ impl DataWindowStore {
         let tick = self.touch_clock
 
         let existing = self.find_slot_by_row_index(row_index)
+        let rec = DataRowRecord {
+            row_index: row_index,
+            key: key,
+            cells: move cells,
+            approx_bytes: row_bytes,
+            last_touch_tick: tick,
+        }
         if existing >= 0 {
-            let prev = self.rows.index_get(existing)
-            self.stats.cached_bytes -= prev.approx_bytes
-            if self.stats.cached_bytes < 0 { self.stats.cached_bytes = 0 }
-            while self.stats.cached_bytes + row_bytes > self.budget.max_cached_bytes && self.rows.len() > 1 {
-                if !self.evict_lru_one() { break }
-            }
-            let slot_now = self.find_slot_by_row_index(row_index)
-            let rec = DataRowRecord {
-                row_index: row_index,
-                key: key,
-                cells: cells,
-                approx_bytes: row_bytes,
-                last_touch_tick: tick,
-            }
-            if slot_now >= 0 {
-                let _ = self.rows.set(slot_now, rec)
-            } else {
-                self.rows.push(rec)
-            }
-            self.stats.cached_bytes += row_bytes
-            self.stats.cached_rows = self.rows.len()
+            // Replace before eviction. The new row is the most recently touched;
+            // its predecessor must not be counted or evicted a second time.
+            let previous = self.rows.replace(existing, move rec) catch { return Err(DataDenseError.OutOfBounds) }
+            self.stats.cached_bytes -= previous.approx_bytes
         } else {
-            while (self.rows.len() >= self.budget.max_cached_rows ||
-                   self.stats.cached_bytes + row_bytes > self.budget.max_cached_bytes) &&
-                  self.rows.len() > 0 {
+            while self.rows.len() >= self.budget.max_cached_rows {
                 if !self.evict_lru_one() { break }
             }
-            let rec = DataRowRecord {
-                row_index: row_index,
-                key: key,
-                cells: cells,
-                approx_bytes: row_bytes,
-                last_touch_tick: tick,
-            }
-            self.rows.push(rec)
-            self.stats.cached_bytes += row_bytes
-            self.stats.cached_rows = self.rows.len()
+            self.rows.push(move rec)
+        }
+        self.stats.cached_bytes += row_bytes
+        self.stats.cached_rows = self.rows.len()
+        while self.stats.cached_bytes > self.budget.max_cached_bytes {
+            if !self.evict_lru_one() { break }
         }
 
         if self.stats.cached_rows > self.stats.high_water_rows {
@@ -514,18 +499,11 @@ impl DataWindowStore {
         let slot = self.find_slot_by_row_index(row_index)
         if slot < 0 { return None }
         self.touch_clock += 1
-        let rec = self.rows.index_get(slot)
-        let updated = DataRowRecord {
-            row_index: rec.row_index,
-            key: rec.key,
-            cells: rec.cells,
-            approx_bytes: rec.approx_bytes,
-            last_touch_tick: self.touch_clock,
-        }
-        let _ = self.rows.set(slot, updated)
+        let mut rows = self.rows.as_mut_slice()
+        rows[slot].last_touch_tick = self.touch_clock
         return Some(RowViewToken {
-            row_index: rec.row_index,
-            row_key: rec.key,
+            row_index: rows[slot].row_index,
+            row_key: rows[slot].key,
             frame_epoch: self.frame_epoch,
             snapshot_gen: self.snapshot_gen,
             slot_index: slot,
@@ -541,28 +519,28 @@ impl DataWindowStore {
         if token.slot_index < 0 || token.slot_index >= self.rows.len() {
             return Err(DataDenseError.StaleRowView)
         }
-        let rec = self.rows.index_get(token.slot_index)
-        if rec.row_index != token.row_index || rec.key.value != token.row_key.value {
+        let rows = self.rows.as_slice()
+        if rows[token.slot_index].row_index != token.row_index || rows[token.slot_index].key.value != token.row_key.value {
             return Err(DataDenseError.StaleRowView)
         }
-        if col_index < 0 || col_index >= rec.cells.len() {
+        if col_index < 0 || col_index >= rows[token.slot_index].cells.len() {
             return Err(DataDenseError.OutOfBounds)
         }
-        return Ok(rec.cells.index_get(col_index))
+        return Ok(rows[token.slot_index].cells.index_get(col_index))
     }
 
     pub fn read_cell_direct(self, row_index: i64, col_index: i64) -> Option[String] {
         let slot = self.find_slot_by_row_index(row_index)
         if slot < 0 { return None }
-        let rec = self.rows.index_get(slot)
-        if col_index < 0 || col_index >= rec.cells.len() { return None }
-        return Some(rec.cells.index_get(col_index))
+        let rows = self.rows.as_slice()
+        if col_index < 0 || col_index >= rows[slot].cells.len() { return None }
+        return Some(rows[slot].cells.index_get(col_index))
     }
 
     pub fn row_key_at(self, row_index: i64) -> Option[RowKey] {
         let slot = self.find_slot_by_row_index(row_index)
         if slot < 0 { return None }
-        return Some(self.rows.index_get(slot).key)
+        return Some(self.rows.as_slice()[slot].key)
     }
 
     pub fn cached_row_count(self) -> i64 {
