@@ -1,0 +1,855 @@
+//! Out-of-tree pure-Kova verification suite for `KOV-1764` (M3 — Subscription group bound to
+//! `OwnerHandle`, guaranteeing `SnapshotSignal` rebind failure recovery):
+//! 1. Rollback-safe "Prepare → Commit → Cleanup" on disposed `SnapshotSignal`, foreign
+//!    `ReactiveGraph`, dead parent `OwnerHandle`, and duplicate `bind_snapshot` rejection;
+//! 2. Consecutive rebinds: `A → B → C → (failed disposed D) → B → E → E`, verifying only the
+//!    currently active binding receives updates and failed rebind preserves `C`;
+//! 3. Close during callback via both reactive `SubscriptionCallbackAction.CloseSubscription`
+//!    and host-driven reentrant `close()` inside `begin_callback` / `end_callback` deferral;
+//! 4. Multiple cancels (`close()`) in the same frame (strict idempotency, zero underflow or
+//!    double-disposal, suppression of pending unflushed updates);
+//! 5. Resource hygiene (`active_owners()`, `active_bindings()`, `active_nodes()`, and
+//!    `active_consumers` returning to exact baseline) + shared `SnapshotSignal` isolation
+//!    between sibling `SubscriptionOwnerGroup`s + M2 (`DrawnComponent`) wiring helper.
+
+package main
+
+import x.ui.{
+    OwnerHandle,
+    ReactiveGraph,
+    SignalHandle,
+    WriteCtx,
+}
+import x.ui.effects.{io}
+import x.ui.store.snapshot_signal.{
+    SnapshotPull,
+    SnapshotSignal,
+}
+import x.ui.subscription_owner.{
+    SubscriptionCallbackAction,
+    SubscriptionOwnerError,
+    SubscriptionOwnerGroup,
+}
+
+struct ModelSnap {
+    pub tag: u32 = 0,
+    pub value: i64 = 0,
+}
+
+struct ModelDelta {
+    pub delta: i64 = 0,
+}
+
+@io
+fn bump_counter(write: WriteCtx, counter_sig: SignalHandle) -> void {
+    let mut wm = write
+    let cur = wm.peek_i64(counter_sig) ?? 0
+    let _ = wm.set_i64(counter_sig, cur + 1)
+}
+
+@io
+fn record_pull(
+    write: WriteCtx,
+    count_sig: SignalHandle,
+    last_val_sig: SignalHandle,
+    pull: SnapshotPull[ModelSnap, ModelDelta],
+) -> void {
+    let mut wm = write
+    bump_counter(wm, count_sig)
+    let v = match pull {
+        .Unchanged(_, s) => s.value,
+        .Incremental(_, s, _, _) => s.value,
+        .FullReset(_, s, _, _) => s.value,
+    }
+    let _ = wm.set_i64(last_val_sig, v)
+}
+
+@io
+fn publish_model(
+    write: WriteCtx,
+    snap: SnapshotSignal[ModelSnap, ModelDelta],
+    tag: u32,
+    val: i64,
+) -> void {
+    let _ = snap.publish(
+        write,
+        ModelSnap { tag: tag, value: val },
+        ModelDelta { delta: val },
+        16,
+        16,
+    ) catch {
+        assert_msg(false, "TEST_PUBLISH_FAILED")
+        0
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_signal_disposed(err: SubscriptionOwnerError) -> bool {
+    return match err {
+        .SignalDisposed => true,
+        _ => false,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_foreign_or_invalid(err: SubscriptionOwnerError) -> bool {
+    return match err {
+        .ForeignGraphOrInvalidSignal => true,
+        _ => false,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_parent_dead(err: SubscriptionOwnerError) -> bool {
+    return match err {
+        .ParentOwnerDead => true,
+        _ => false,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_already_bound(err: SubscriptionOwnerError) -> bool {
+    return match err {
+        .AlreadyBound => true,
+        _ => false,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_reentrancy_forbidden(err: SubscriptionOwnerError) -> bool {
+    return match err {
+        .ReentrancyForbidden => true,
+        _ => false,
+    }
+}
+
+/// 1. Verify initial bind failure rollbacks (disposed signal, foreign graph, dead parent)
+///    and contrast with rollback-safe `replace_snapshot` preserving the old live binding.
+@io
+fn verify_disposed_foreign_and_dead_parent_rollback(write: WriteCtx, foreign_write: WriteCtx) -> void {
+    let mut wm = write
+    let mut fw = foreign_write
+
+    let telemetry_owner = wm.push_owner()
+    let count_a = wm.create_i64(0)
+    let last_a = wm.create_i64(0)
+    let count_bad = wm.create_i64(0)
+    let last_bad = wm.create_i64(0)
+    wm.pop_owner()
+
+    let parent_owner = wm.push_owner()
+    wm.pop_owner()
+
+    let dead_parent = wm.push_owner()
+    wm.pop_owner()
+    assert_msg(wm.dispose_owner(dead_parent), "DISPOSE_DEAD_PARENT")
+
+    let snap_a = SnapshotSignal[ModelSnap, ModelDelta].create(
+        wm,
+        ModelSnap { tag: 1, value: 10 },
+        16,
+        4,
+        256,
+    )
+    let snap_disposed = SnapshotSignal[ModelSnap, ModelDelta].create(
+        wm,
+        ModelSnap { tag: 99, value: 999 },
+        16,
+        4,
+        256,
+    )
+    assert_msg(snap_disposed.dispose(wm), "DISPOSE_SNAP_D")
+
+    let foreign_snap = SnapshotSignal[ModelSnap, ModelDelta].create(
+        fw,
+        ModelSnap { tag: 77, value: 777 },
+        16,
+        4,
+        256,
+    )
+
+    let owners_base = wm.active_owners()
+    let bindings_base = wm.active_bindings()
+    let nodes_base = wm.active_nodes()
+
+    // 1a. Initial bind to disposed signal fails cleanly with zero leaks.
+    let mut group = SubscriptionOwnerGroup.new(parent_owner)
+    let w_cb = wm
+    let r_disp = group.bind_snapshot(
+        wm,
+        snap_disposed,
+        8,
+        1,
+        0,
+        1,
+        |pull: SnapshotPull[ModelSnap, ModelDelta]| {
+            record_pull(w_cb, count_bad, last_bad, move pull)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    )
+    match r_disp {
+        Ok(_) => { assert_msg(false, "BIND_DISPOSED_MUST_FAIL") },
+        Err(err) => { assert_msg(is_signal_disposed(err), "BIND_DISPOSED_ERR_KIND") },
+    }
+    assert_msg(!group.is_bound(wm), "BIND_DISPOSED_STAYS_UNBOUND")
+    assert_msg(wm.active_owners() == owners_base, "BIND_DISPOSED_ZERO_OWNER_LEAK")
+    assert_msg(wm.active_bindings() == bindings_base, "BIND_DISPOSED_ZERO_BINDING_LEAK")
+    assert_msg(wm.active_nodes() == nodes_base, "BIND_DISPOSED_ZERO_NODE_LEAK")
+
+    // 1b. Initial bind to foreign-graph SnapshotSignal fails and unregisters temporary consumer.
+    let r_foreign = group.bind_snapshot(
+        wm,
+        foreign_snap,
+        8,
+        1,
+        0,
+        1,
+        |pull: SnapshotPull[ModelSnap, ModelDelta]| {
+            record_pull(w_cb, count_bad, last_bad, move pull)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    )
+    match r_foreign {
+        Ok(_) => { assert_msg(false, "BIND_FOREIGN_MUST_FAIL") },
+        Err(err) => { assert_msg(is_foreign_or_invalid(err), "BIND_FOREIGN_ERR_KIND") },
+    }
+    assert_msg(!group.is_bound(wm), "BIND_FOREIGN_STAYS_UNBOUND")
+    assert_msg(foreign_snap.stats().active_consumers == 0, "BIND_FOREIGN_CONSUMER_ROLLED_BACK")
+    assert_msg(wm.active_owners() == owners_base, "BIND_FOREIGN_ZERO_OWNER_LEAK")
+    assert_msg(wm.active_nodes() == nodes_base, "BIND_FOREIGN_ZERO_NODE_LEAK")
+
+    // 1c. Bind under dead parent owner fails and rolls back consumer registration.
+    let mut dead_group = SubscriptionOwnerGroup.new(dead_parent)
+    let r_dead = dead_group.bind_snapshot(
+        wm,
+        snap_a,
+        8,
+        1,
+        0,
+        1,
+        |pull: SnapshotPull[ModelSnap, ModelDelta]| {
+            record_pull(w_cb, count_bad, last_bad, move pull)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    )
+    match r_dead {
+        Ok(_) => { assert_msg(false, "BIND_DEAD_PARENT_MUST_FAIL") },
+        Err(err) => { assert_msg(is_parent_dead(err), "BIND_DEAD_PARENT_ERR_KIND") },
+    }
+    assert_msg(snap_a.stats().active_consumers == 0, "BIND_DEAD_PARENT_NO_CONSUMER_LEAK")
+    assert_msg(wm.active_owners() == owners_base, "BIND_DEAD_PARENT_ZERO_OWNER_LEAK")
+    let _ = dead_group.destroy(wm)
+
+    // 1d. Bind live `snap_a` succeeds; duplicate `bind_snapshot` rejected with `AlreadyBound`.
+    let info_a = group.bind_snapshot(
+        wm,
+        snap_a,
+        8,
+        1,
+        0,
+        1,
+        |pull: SnapshotPull[ModelSnap, ModelDelta]| {
+            record_pull(w_cb, count_a, last_a, move pull)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    ) catch {
+        assert_msg(false, "BIND_A_OK")
+        return
+    }
+    assert_msg(group.is_bound(wm), "GROUP_BOUND_A")
+    assert_msg(snap_a.stats().active_consumers == 1, "SNAP_A_1_CONSUMER")
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(count_a) ?? -1) == 0, "INITIAL_WORD_SUPPRESSED")
+
+    let r_dup = group.bind_snapshot(
+        wm,
+        snap_a,
+        8,
+        1,
+        0,
+        1,
+        |pull: SnapshotPull[ModelSnap, ModelDelta]| {
+            record_pull(w_cb, count_bad, last_bad, move pull)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    )
+    match r_dup {
+        Ok(_) => { assert_msg(false, "DUP_BIND_MUST_FAIL") },
+        Err(err) => { assert_msg(is_already_bound(err), "DUP_BIND_ALREADY_BOUND") },
+    }
+    assert_msg(snap_a.stats().active_consumers == 1, "DUP_BIND_NO_EXTRA_CONSUMER")
+
+    // 1e. Replace with disposed signal FAILS and preserves `snap_a` healthy and active!
+    let owners_while_a = wm.active_owners()
+    let bindings_while_a = wm.active_bindings()
+    let nodes_while_a = wm.active_nodes()
+
+    let r_rep_disp = group.replace_snapshot(
+        wm,
+        snap_disposed,
+        8,
+        1,
+        0,
+        1,
+        |pull: SnapshotPull[ModelSnap, ModelDelta]| {
+            record_pull(w_cb, count_bad, last_bad, move pull)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    )
+    match r_rep_disp {
+        Ok(_) => { assert_msg(false, "REPLACE_DISPOSED_MUST_FAIL") },
+        Err(err) => { assert_msg(is_signal_disposed(err), "REPLACE_DISPOSED_ERR_KIND") },
+    }
+    assert_msg(group.is_bound(wm), "OLD_BINDING_STILL_BOUND")
+    assert_msg(group.generation() == info_a.generation, "OLD_GENERATION_PRESERVED")
+    assert_msg(snap_a.stats().active_consumers == 1, "OLD_CONSUMER_PRESERVED")
+    assert_msg(wm.active_owners() == owners_while_a, "REPLACE_FAIL_NO_OWNER_LEAK")
+    assert_msg(wm.active_bindings() == bindings_while_a, "REPLACE_FAIL_NO_BINDING_LEAK")
+    assert_msg(wm.active_nodes() == nodes_while_a, "REPLACE_FAIL_NO_NODE_LEAK")
+
+    // Also test replace with foreign graph signal -> preserves `snap_a`!
+    let r_rep_foreign = group.replace_snapshot(
+        wm,
+        foreign_snap,
+        8,
+        1,
+        0,
+        1,
+        |pull: SnapshotPull[ModelSnap, ModelDelta]| {
+            record_pull(w_cb, count_bad, last_bad, move pull)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    )
+    match r_rep_foreign {
+        Ok(_) => { assert_msg(false, "REPLACE_FOREIGN_MUST_FAIL") },
+        Err(err) => { assert_msg(is_foreign_or_invalid(err), "REPLACE_FOREIGN_ERR_KIND") },
+    }
+    assert_msg(foreign_snap.stats().active_consumers == 0, "REPLACE_FOREIGN_NO_CONSUMER_LEAK")
+    assert_msg(wm.active_owners() == owners_while_a, "REPLACE_FOREIGN_NO_OWNER_LEAK")
+
+    // Prove old `snap_a` binding STILL receives updates after both failed rebinds!
+    publish_model(wm, snap_a, 1, 42)
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(count_a) ?? -1) == 1, "OLD_A_STILL_RECEIVES_UPDATE")
+    assert_msg((wm.peek_i64(last_a) ?? -1) == 42, "OLD_A_VALUE_42")
+    assert_msg((wm.peek_i64(count_bad) ?? -1) == 0, "BAD_CB_NEVER_CALLED")
+
+    // Clean close returns all counters to exact baseline.
+    assert_msg(group.close(wm), "CLOSE_AFTER_ROLLBACK_OK")
+    assert_msg(snap_a.stats().active_consumers == 0, "SNAP_A_0_CONSUMERS_AFTER_CLOSE")
+    assert_msg(wm.active_owners() == owners_base, "OWNERS_BACK_TO_BASELINE")
+    assert_msg(wm.active_bindings() == bindings_base, "BINDINGS_BACK_TO_BASELINE")
+    assert_msg(wm.active_nodes() == nodes_base, "NODES_BACK_TO_BASELINE")
+
+    let _ = group.destroy(wm)
+    let _ = snap_a.dispose(wm)
+    let _ = foreign_snap.dispose(fw)
+    snap_a.destroy()
+    snap_disposed.destroy()
+    foreign_snap.destroy()
+    let _ = wm.dispose_owner(parent_owner)
+    let _ = wm.dispose_owner(telemetry_owner)
+}
+
+/// 2. Consecutive rebinds: `A → B → C → (failed disposed D) → B → E → E`,
+///    verifying strict active-only notification routing and zero owner/consumer leaks.
+@io
+fn verify_consecutive_rebinds_chain(write: WriteCtx) -> void {
+    let mut wm = write
+    let telemetry_owner = wm.push_owner()
+    let cnt_a = wm.create_i64(0)
+    let cnt_b = wm.create_i64(0)
+    let cnt_c = wm.create_i64(0)
+    let cnt_d = wm.create_i64(0)
+    let cnt_e = wm.create_i64(0)
+    let last_v = wm.create_i64(0)
+    wm.pop_owner()
+
+    let parent_owner = wm.push_owner()
+    wm.pop_owner()
+
+    let snap_a = SnapshotSignal[ModelSnap, ModelDelta].create(wm, ModelSnap { tag: 1, value: 1 }, 16, 4, 256)
+    let snap_b = SnapshotSignal[ModelSnap, ModelDelta].create(wm, ModelSnap { tag: 2, value: 2 }, 16, 4, 256)
+    let snap_c = SnapshotSignal[ModelSnap, ModelDelta].create(wm, ModelSnap { tag: 3, value: 3 }, 16, 4, 256)
+    let snap_d = SnapshotSignal[ModelSnap, ModelDelta].create(wm, ModelSnap { tag: 4, value: 4 }, 16, 4, 256)
+    let snap_e = SnapshotSignal[ModelSnap, ModelDelta].create(wm, ModelSnap { tag: 5, value: 5 }, 16, 4, 256)
+    assert_msg(snap_d.dispose(wm), "CHAIN_DISPOSE_D")
+
+    let owners_base = wm.active_owners()
+    let bindings_base = wm.active_bindings()
+    let nodes_base = wm.active_nodes()
+
+    let mut group = SubscriptionOwnerGroup.new(parent_owner)
+    let w_cb = wm
+
+    // Step 1: bind A
+    let _ = group.bind_snapshot(wm, snap_a, 8, 1, 0, 1, |p: SnapshotPull[ModelSnap, ModelDelta]| {
+        record_pull(w_cb, cnt_a, last_v, move p)
+        return SubscriptionCallbackAction.KeepAlive
+    }) catch { assert_msg(false, "CHAIN_BIND_A"); return }
+    let _ = wm.flush_frame()
+    publish_model(wm, snap_a, 1, 101)
+    publish_model(wm, snap_b, 2, 201)
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(cnt_a) ?? -1) == 1 && (wm.peek_i64(cnt_b) ?? -1) == 0, "CHAIN_STEP1_ONLY_A")
+    assert_msg((wm.peek_i64(last_v) ?? -1) == 101, "CHAIN_STEP1_VAL_101")
+
+    // Step 2: A -> B
+    let _ = group.replace_snapshot(wm, snap_b, 8, 1, 0, 1, |p: SnapshotPull[ModelSnap, ModelDelta]| {
+        record_pull(w_cb, cnt_b, last_v, move p)
+        return SubscriptionCallbackAction.KeepAlive
+    }) catch { assert_msg(false, "CHAIN_REP_B"); return }
+    assert_msg(snap_a.stats().active_consumers == 0 && snap_b.stats().active_consumers == 1, "CHAIN_STEP2_CONSUMERS")
+    let _ = wm.flush_frame()
+    publish_model(wm, snap_a, 1, 102)
+    publish_model(wm, snap_b, 2, 202)
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(cnt_a) ?? -1) == 1 && (wm.peek_i64(cnt_b) ?? -1) == 1, "CHAIN_STEP2_ONLY_B")
+    assert_msg((wm.peek_i64(last_v) ?? -1) == 202, "CHAIN_STEP2_VAL_202")
+
+    // Step 3: B -> C
+    let _ = group.replace_snapshot(wm, snap_c, 8, 1, 0, 1, |p: SnapshotPull[ModelSnap, ModelDelta]| {
+        record_pull(w_cb, cnt_c, last_v, move p)
+        return SubscriptionCallbackAction.KeepAlive
+    }) catch { assert_msg(false, "CHAIN_REP_C"); return }
+    assert_msg(snap_b.stats().active_consumers == 0 && snap_c.stats().active_consumers == 1, "CHAIN_STEP3_CONSUMERS")
+    let _ = wm.flush_frame()
+    publish_model(wm, snap_b, 2, 203)
+    publish_model(wm, snap_c, 3, 301)
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(cnt_b) ?? -1) == 1 && (wm.peek_i64(cnt_c) ?? -1) == 1, "CHAIN_STEP3_ONLY_C")
+    assert_msg((wm.peek_i64(last_v) ?? -1) == 301, "CHAIN_STEP3_VAL_301")
+
+    // Step 4: C -> (failed disposed D) -> C MUST remain active!
+    let r_d = group.replace_snapshot(wm, snap_d, 8, 1, 0, 1, |p: SnapshotPull[ModelSnap, ModelDelta]| {
+        record_pull(w_cb, cnt_d, last_v, move p)
+        return SubscriptionCallbackAction.KeepAlive
+    })
+    assert_msg(r_d.is_err(), "CHAIN_STEP4_D_REJECTED")
+    assert_msg(snap_c.stats().active_consumers == 1, "CHAIN_STEP4_C_PRESERVED")
+    publish_model(wm, snap_c, 3, 302)
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(cnt_c) ?? -1) == 2 && (wm.peek_i64(cnt_d) ?? -1) == 0, "CHAIN_STEP4_C_STILL_FIRES")
+    assert_msg((wm.peek_i64(last_v) ?? -1) == 302, "CHAIN_STEP4_VAL_302")
+
+    // Step 5: C -> B
+    let _ = group.replace_snapshot(wm, snap_b, 8, 1, 0, 1, |p: SnapshotPull[ModelSnap, ModelDelta]| {
+        record_pull(w_cb, cnt_b, last_v, move p)
+        return SubscriptionCallbackAction.KeepAlive
+    }) catch { assert_msg(false, "CHAIN_REP_B2"); return }
+    assert_msg(snap_c.stats().active_consumers == 0 && snap_b.stats().active_consumers == 1, "CHAIN_STEP5_CONSUMERS")
+    let _ = wm.flush_frame()
+    publish_model(wm, snap_c, 3, 303)
+    publish_model(wm, snap_b, 2, 204)
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(cnt_c) ?? -1) == 2 && (wm.peek_i64(cnt_b) ?? -1) == 2, "CHAIN_STEP5_ONLY_B")
+    assert_msg((wm.peek_i64(last_v) ?? -1) == 204, "CHAIN_STEP5_VAL_204")
+
+    // Step 6: B -> E
+    let _ = group.replace_snapshot(wm, snap_e, 8, 1, 0, 1, |p: SnapshotPull[ModelSnap, ModelDelta]| {
+        record_pull(w_cb, cnt_e, last_v, move p)
+        return SubscriptionCallbackAction.KeepAlive
+    }) catch { assert_msg(false, "CHAIN_REP_E"); return }
+    assert_msg(snap_b.stats().active_consumers == 0 && snap_e.stats().active_consumers == 1, "CHAIN_STEP6_CONSUMERS")
+    let _ = wm.flush_frame()
+    publish_model(wm, snap_b, 2, 205)
+    publish_model(wm, snap_e, 5, 501)
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(cnt_b) ?? -1) == 2 && (wm.peek_i64(cnt_e) ?? -1) == 1, "CHAIN_STEP6_ONLY_E")
+    assert_msg((wm.peek_i64(last_v) ?? -1) == 501, "CHAIN_STEP6_VAL_501")
+
+    // Step 7: Self-rebind E -> E (allocates fresh consumer + child owner, cleans up prior E consumer)
+    let _ = group.replace_snapshot(wm, snap_e, 8, 1, 0, 1, |p: SnapshotPull[ModelSnap, ModelDelta]| {
+        record_pull(w_cb, cnt_e, last_v, move p)
+        return SubscriptionCallbackAction.KeepAlive
+    }) catch { assert_msg(false, "CHAIN_SELF_REP_E"); return }
+    assert_msg(snap_e.stats().active_consumers == 1, "CHAIN_STEP7_E_SINGLE_CONSUMER")
+    let _ = wm.flush_frame()
+    publish_model(wm, snap_e, 5, 502)
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(cnt_e) ?? -1) == 2 && (wm.peek_i64(last_v) ?? -1) == 502, "CHAIN_STEP7_E_FIRES")
+
+    // Final close -> exact baseline restoration
+    assert_msg(group.close(wm), "CHAIN_FINAL_CLOSE")
+    assert_msg(snap_a.stats().active_consumers == 0, "CHAIN_A_0")
+    assert_msg(snap_b.stats().active_consumers == 0, "CHAIN_B_0")
+    assert_msg(snap_c.stats().active_consumers == 0, "CHAIN_C_0")
+    assert_msg(snap_e.stats().active_consumers == 0, "CHAIN_E_0")
+    assert_msg(wm.active_owners() == owners_base, "CHAIN_OWNERS_BASELINE")
+    assert_msg(wm.active_bindings() == bindings_base, "CHAIN_BINDINGS_BASELINE")
+    assert_msg(wm.active_nodes() == nodes_base, "CHAIN_NODES_BASELINE")
+
+    let _ = group.destroy(wm)
+    let _ = snap_a.dispose(wm)
+    let _ = snap_b.dispose(wm)
+    let _ = snap_c.dispose(wm)
+    let _ = snap_e.dispose(wm)
+    snap_a.destroy()
+    snap_b.destroy()
+    snap_c.destroy()
+    snap_d.destroy()
+    snap_e.destroy()
+    let _ = wm.dispose_owner(parent_owner)
+    let _ = wm.dispose_owner(telemetry_owner)
+}
+
+/// 3. Close during callback:
+///    (a) Reactive `on_pull` returning `SubscriptionCallbackAction.CloseSubscription`;
+///    (b) Host-driven reentrant `group.close(write)` inside `begin_callback` / `end_callback`.
+@io
+fn verify_close_during_callback(write: WriteCtx) -> void {
+    let mut wm = write
+    let telemetry_owner = wm.push_owner()
+    let reactive_cnt = wm.create_i64(0)
+    let reactive_last = wm.create_i64(0)
+    let guarded_cnt = wm.create_i64(0)
+    let guarded_last = wm.create_i64(0)
+    wm.pop_owner()
+
+    let parent_owner = wm.push_owner()
+    wm.pop_owner()
+
+    let snap_r = SnapshotSignal[ModelSnap, ModelDelta].create(wm, ModelSnap { tag: 10, value: 1 }, 16, 4, 256)
+    let snap_g = SnapshotSignal[ModelSnap, ModelDelta].create(wm, ModelSnap { tag: 20, value: 1 }, 16, 4, 256)
+
+    let owners_base = wm.active_owners()
+    let bindings_base = wm.active_bindings()
+    let nodes_base = wm.active_nodes()
+    let w_cb = wm
+
+    // 3a. Reactive callback self-closing via `SubscriptionCallbackAction.CloseSubscription`.
+    let mut group_r = SubscriptionOwnerGroup.new(parent_owner)
+    let _ = group_r.bind_snapshot(wm, snap_r, 8, 1, 0, 1, |p: SnapshotPull[ModelSnap, ModelDelta]| {
+        record_pull(w_cb, reactive_cnt, reactive_last, move p)
+        return SubscriptionCallbackAction.CloseSubscription
+    }) catch { assert_msg(false, "CB_SELF_CLOSE_BIND"); return }
+    let _ = wm.flush_frame()
+
+    publish_model(wm, snap_r, 10, 111)
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(reactive_cnt) ?? -1) == 1, "CB_SELF_CLOSE_RAN_ONCE")
+    assert_msg((wm.peek_i64(reactive_last) ?? -1) == 111, "CB_SELF_CLOSE_VAL_111")
+    assert_msg(!group_r.is_bound(wm), "CB_SELF_CLOSE_NOW_UNBOUND")
+    assert_msg(snap_r.stats().active_consumers == 0, "CB_SELF_CLOSE_CONSUMER_UNREGISTERED")
+    assert_msg(wm.active_owners() == owners_base, "CB_SELF_CLOSE_OWNER_DISPOSED")
+    assert_msg(wm.active_bindings() == bindings_base, "CB_SELF_CLOSE_BINDING_DISPOSED")
+    assert_msg(wm.active_nodes() == nodes_base, "CB_SELF_CLOSE_NODES_DISPOSED")
+
+    // Subsequent publish must NOT deliver; calling `close()` afterwards is idempotent.
+    publish_model(wm, snap_r, 10, 222)
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(reactive_cnt) ?? -1) == 1, "CB_SELF_CLOSE_NO_STALE_DELIVERY")
+    assert_msg(!group_r.close(wm), "CB_SELF_CLOSE_IDEMPOTENT_HOST_CLOSE")
+    assert_msg(!group_r.close(wm), "CB_SELF_CLOSE_IDEMPOTENT_HOST_CLOSE_2")
+    let _ = group_r.destroy(wm)
+
+    // 3b. Host-driven reentrant `close()` inside `begin_callback` / `end_callback`.
+    let mut group_g = SubscriptionOwnerGroup.new(parent_owner)
+    let info_g = group_g.bind_snapshot(wm, snap_g, 8, 1, 0, 1, |p: SnapshotPull[ModelSnap, ModelDelta]| {
+        record_pull(w_cb, guarded_cnt, guarded_last, move p)
+        return SubscriptionCallbackAction.KeepAlive
+    }) catch { assert_msg(false, "CB_GUARD_BIND"); return }
+    let _ = wm.flush_frame()
+
+    // Stale generation is rejected by `begin_callback`.
+    assert_msg(group_g.begin_callback(wm, info_g.generation + 99).is_none(), "CB_GUARD_STALE_GEN_REJECTED")
+
+    let tok_opt = group_g.begin_callback(wm, info_g.generation)
+    let tok = tok_opt ?? { assert_msg(false, "CB_GUARD_ENTER_OK"); return }
+    assert_msg(group_g.is_in_callback() && group_g.callback_depth() == 1, "CB_GUARD_DEPTH_1")
+
+    // Reentrant `replace_snapshot` during callback is rejected cleanly.
+    let reent_rep = group_g.replace_snapshot(wm, snap_r, 8, 1, 0, 1, |p: SnapshotPull[ModelSnap, ModelDelta]| {
+        record_pull(w_cb, guarded_cnt, guarded_last, move p)
+        return SubscriptionCallbackAction.KeepAlive
+    })
+    match reent_rep {
+        Ok(_) => { assert_msg(false, "CB_GUARD_REENTRANT_REPLACE_REJECTED") },
+        Err(err) => { assert_msg(is_reentrancy_forbidden(err), "CB_GUARD_REENTRANT_ERR_KIND") },
+    }
+
+    // Reentrant `close()` inside callback: defers disposal, fences immediately, idempotent on repeat.
+    assert_msg(group_g.close(wm), "CB_GUARD_REENTRANT_CLOSE_SCHEDULED")
+    assert_msg(!group_g.close(wm), "CB_GUARD_REENTRANT_CLOSE_2_IDEMPOTENT")
+    assert_msg(group_g.has_pending_close(), "CB_GUARD_PENDING_CLOSE_TRUE")
+    assert_msg(wm.active_owners() == owners_base + 1, "CB_GUARD_DISPOSAL_DEFERRED_UNTIL_EXIT")
+
+    // Nested callback entry and reactive deliveries are immediately suppressed while pending_close!
+    assert_msg(group_g.begin_callback(wm, info_g.generation).is_none(), "CB_GUARD_NESTED_SUPPRESSED")
+    publish_model(wm, snap_g, 20, 333)
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(guarded_cnt) ?? -1) == 0, "CB_GUARD_FENCED_SUPPRESSES_DELIVERY")
+
+    // Exiting callback executes deferred cleanup deterministically!
+    assert_msg(group_g.end_callback(wm, tok), "CB_GUARD_DEFERRED_CLEANUP_RAN")
+    assert_msg(!group_g.is_in_callback() && group_g.callback_depth() == 0, "CB_GUARD_DEPTH_0")
+    assert_msg(!group_g.has_pending_close() && group_g.is_closed(), "CB_GUARD_CLOSED_CLEAN")
+    assert_msg(snap_g.stats().active_consumers == 0, "CB_GUARD_CONSUMER_UNREGISTERED")
+    assert_msg(wm.active_owners() == owners_base, "CB_GUARD_OWNERS_BASELINE")
+    assert_msg(wm.active_bindings() == bindings_base, "CB_GUARD_BINDINGS_BASELINE")
+    assert_msg(wm.active_nodes() == nodes_base, "CB_GUARD_NODES_BASELINE")
+
+    // Extra close after deferred cleanup is strictly idempotent.
+    assert_msg(!group_g.close(wm), "CB_GUARD_POST_CLOSE_IDEMPOTENT")
+    let _ = group_g.destroy(wm)
+
+    let _ = snap_r.dispose(wm)
+    let _ = snap_g.dispose(wm)
+    snap_r.destroy()
+    snap_g.destroy()
+    let _ = wm.dispose_owner(parent_owner)
+    let _ = wm.dispose_owner(telemetry_owner)
+}
+
+/// 4. Multiple cancels in the same frame + plain `i64` `SignalHandle` rollback & cancel hygiene.
+@io
+fn verify_multiple_cancels_same_frame_and_signal_i64(write: WriteCtx) -> void {
+    let mut wm = write
+    let telemetry_owner = wm.push_owner()
+    let snap_cnt = wm.create_i64(0)
+    let snap_last = wm.create_i64(0)
+    let sig_cnt = wm.create_i64(0)
+    let sig_last = wm.create_i64(0)
+    wm.pop_owner()
+
+    let parent_owner = wm.push_owner()
+    wm.pop_owner()
+
+    let snap = SnapshotSignal[ModelSnap, ModelDelta].create(wm, ModelSnap { tag: 30, value: 1 }, 16, 4, 256)
+    let live_sig_owner = wm.push_owner()
+    let live_sig = wm.create_i64(10)
+    wm.pop_owner()
+    let dead_sig_owner = wm.push_owner()
+    let dead_sig = wm.create_i64(99)
+    wm.pop_owner()
+    assert_msg(wm.dispose_owner(dead_sig_owner), "DISPOSE_DEAD_I64_SIG")
+
+    let owners_base = wm.active_owners()
+    let bindings_base = wm.active_bindings()
+    let nodes_base = wm.active_nodes()
+    let w_cb = wm
+
+    // Publish an update, then cancel 4 times in the same frame before `flush_frame()`.
+    let mut group = SubscriptionOwnerGroup.new(parent_owner)
+    let _ = group.bind_snapshot(wm, snap, 8, 1, 0, 1, |p: SnapshotPull[ModelSnap, ModelDelta]| {
+        record_pull(w_cb, snap_cnt, snap_last, move p)
+        return SubscriptionCallbackAction.KeepAlive
+    }) catch { assert_msg(false, "MULTI_CANCEL_BIND"); return }
+    let _ = wm.flush_frame()
+
+    publish_model(wm, snap, 30, 444)
+    assert_msg(group.close(wm), "MULTI_CANCEL_1_TRUE")
+    assert_msg(!group.close(wm), "MULTI_CANCEL_2_FALSE")
+    assert_msg(!group.close(wm), "MULTI_CANCEL_3_FALSE")
+    assert_msg(!group.close(wm), "MULTI_CANCEL_4_FALSE")
+
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(snap_cnt) ?? -1) == 0, "MULTI_CANCEL_SUPPRESSED_PENDING_FLUSH")
+    assert_msg(snap.stats().active_consumers == 0, "MULTI_CANCEL_0_CONSUMERS")
+    assert_msg(wm.active_owners() == owners_base, "MULTI_CANCEL_OWNERS_BASELINE")
+    assert_msg(wm.active_bindings() == bindings_base, "MULTI_CANCEL_BINDINGS_BASELINE")
+    assert_msg(wm.active_nodes() == nodes_base, "MULTI_CANCEL_NODES_BASELINE")
+
+    // Verify `bind_signal_i64` + rollback-safe `replace_signal_i64` against disposed signal.
+    let _ = group.bind_signal_i64(wm, live_sig, 2, 0, 1, |v: i64| {
+        let mut w_inner = w_cb
+        bump_counter(w_inner, sig_cnt)
+        let _ = w_inner.set_i64(sig_last, v)
+        return SubscriptionCallbackAction.KeepAlive
+    }) catch { assert_msg(false, "SIG_I64_BIND_OK"); return }
+    let _ = wm.flush_frame()
+
+    let r_dead_sig = group.replace_signal_i64(wm, dead_sig, 2, 0, 1, |_v: i64| {
+        return SubscriptionCallbackAction.KeepAlive
+    })
+    match r_dead_sig {
+        Ok(_) => { assert_msg(false, "SIG_I64_REPLACE_DEAD_MUST_FAIL") },
+        Err(err) => { assert_msg(is_signal_disposed(err), "SIG_I64_REPLACE_DEAD_ERR") },
+    }
+    let _ = wm.set_i64(live_sig, 77)
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(sig_cnt) ?? -1) == 1 && (wm.peek_i64(sig_last) ?? -1) == 77, "SIG_I64_OLD_PRESERVED")
+
+    assert_msg(group.close(wm), "SIG_I64_CLOSE_1")
+    assert_msg(!group.close(wm), "SIG_I64_CLOSE_2_IDEMPOTENT")
+    assert_msg(wm.active_owners() == owners_base, "SIG_I64_OWNERS_BASELINE")
+    assert_msg(wm.active_bindings() == bindings_base, "SIG_I64_BINDINGS_BASELINE")
+    assert_msg(wm.active_nodes() == nodes_base, "SIG_I64_NODES_BASELINE")
+
+    let _ = group.destroy(wm)
+    let _ = snap.dispose(wm)
+    snap.destroy()
+    let _ = wm.dispose_owner(live_sig_owner)
+    let _ = wm.dispose_owner(parent_owner)
+    let _ = wm.dispose_owner(telemetry_owner)
+}
+
+/// Simulated M2 (`DrawnComponent`) host wrapper showing clean `bind` / `replace` / `close`
+/// integration without touching `x/ui/drawn_component.kova`.
+@unique
+struct SimulatedDrawnHost {
+    root_owner: OwnerHandle,
+    snapshot_group: SubscriptionOwnerGroup,
+    dirty_count_sig: SignalHandle,
+}
+
+impl SimulatedDrawnHost {
+    @io
+    fn mount(write: WriteCtx, dirty_count_sig: SignalHandle) -> SimulatedDrawnHost {
+        let mut wm = write
+        let root = wm.push_owner()
+        wm.pop_owner()
+        return SimulatedDrawnHost {
+            root_owner: root,
+            snapshot_group: SubscriptionOwnerGroup.new(root),
+            dirty_count_sig: dirty_count_sig,
+        }
+    }
+
+    @io
+    fn bind_or_swap_snapshot(
+        mut self,
+        write: WriteCtx,
+        snap: SnapshotSignal[ModelSnap, ModelDelta],
+    ) -> Result[u64, SubscriptionOwnerError] {
+        let dirty_sig = self.dirty_count_sig
+        let w_cb = write
+        let info = match self.snapshot_group.replace_snapshot(
+            write,
+            snap,
+            8,
+            1,
+            0,
+            1,
+            |_p: SnapshotPull[ModelSnap, ModelDelta]| {
+                bump_counter(w_cb, dirty_sig)
+                return SubscriptionCallbackAction.KeepAlive
+            },
+        ) {
+            Ok(i) => i,
+            Err(err) => { return Err(err) },
+        }
+        return Ok(info.generation)
+    }
+
+    @io
+    fn unmount(move self, write: WriteCtx) -> void {
+        let SimulatedDrawnHost {
+            root_owner: root,
+            snapshot_group: group,
+            dirty_count_sig: _,
+        } = move self
+        let _ = group.destroy(write)
+        let mut wm = write
+        let _ = wm.dispose_owner(root)
+    }
+}
+
+/// 5. Shared `SnapshotSignal` source isolation between sibling subscribers + M2 host wiring.
+@io
+fn verify_shared_source_isolation_and_m2_wiring(write: WriteCtx) -> void {
+    let mut wm = write
+    let telemetry_owner = wm.push_owner()
+    let dirty_host1 = wm.create_i64(0)
+    let dirty_host2 = wm.create_i64(0)
+    wm.pop_owner()
+
+    let shared_snap = SnapshotSignal[ModelSnap, ModelDelta].create(
+        wm,
+        ModelSnap { tag: 50, value: 1 },
+        16,
+        4,
+        256,
+    )
+    let other_snap = SnapshotSignal[ModelSnap, ModelDelta].create(
+        wm,
+        ModelSnap { tag: 51, value: 1 },
+        16,
+        4,
+        256,
+    )
+    let dead_snap = SnapshotSignal[ModelSnap, ModelDelta].create(
+        wm,
+        ModelSnap { tag: 52, value: 1 },
+        16,
+        4,
+        256,
+    )
+    assert_msg(dead_snap.dispose(wm), "SHARED_DISPOSE_DEAD")
+
+    let owners_base = wm.active_owners()
+    let bindings_base = wm.active_bindings()
+    let nodes_base = wm.active_nodes()
+
+    let mut host1 = SimulatedDrawnHost.mount(wm, dirty_host1)
+    let mut host2 = SimulatedDrawnHost.mount(wm, dirty_host2)
+
+    let _ = host1.bind_or_swap_snapshot(wm, shared_snap) catch { assert_msg(false, "H1_BIND_SHARED"); return }
+    let _ = host2.bind_or_swap_snapshot(wm, shared_snap) catch { assert_msg(false, "H2_BIND_SHARED"); return }
+    assert_msg(shared_snap.stats().active_consumers == 2, "SHARED_2_CONSUMERS")
+    let _ = wm.flush_frame()
+
+    // Both sibling hosts receive shared updates.
+    publish_model(wm, shared_snap, 50, 10)
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(dirty_host1) ?? -1) == 1 && (wm.peek_i64(dirty_host2) ?? -1) == 1, "BOTH_SIBLINGS_NOTIFIED")
+
+    // Host 1 attempts failed rebind to disposed signal -> rolls back without harming Host 1 or Host 2!
+    assert_msg(host1.bind_or_swap_snapshot(wm, dead_snap).is_err(), "H1_DEAD_REBIND_ERR")
+    assert_msg(shared_snap.stats().active_consumers == 2, "SHARED_STILL_2_CONSUMERS")
+
+    // Host 1 switches to `other_snap`, then unmounts -> `shared_snap` and Host 2 stay 100% healthy!
+    let _ = host1.bind_or_swap_snapshot(wm, other_snap) catch { assert_msg(false, "H1_SWAP_OTHER"); return }
+    assert_msg(shared_snap.stats().active_consumers == 1, "SHARED_NOW_1_CONSUMER")
+    assert_msg(other_snap.stats().active_consumers == 1, "OTHER_NOW_1_CONSUMER")
+    host1.unmount(wm)
+    assert_msg(other_snap.stats().active_consumers == 0, "OTHER_0_AFTER_H1_UNMOUNT")
+    assert_msg(shared_snap.stats().active_consumers == 1, "SHARED_ISOLATED_FOR_H2")
+
+    // Publish to `shared_snap` -> Host 2 still receives update cleanly; Host 1 stays silent.
+    publish_model(wm, shared_snap, 50, 20)
+    let _ = wm.flush_frame()
+    assert_msg((wm.peek_i64(dirty_host1) ?? -1) == 1, "H1_SILENT_AFTER_UNMOUNT")
+    assert_msg((wm.peek_i64(dirty_host2) ?? -1) == 2, "H2_STILL_RECEIVES_SHARED_UPDATES")
+
+    // Unmount Host 2 -> exact baseline resource hygiene restored.
+    host2.unmount(wm)
+    assert_msg(shared_snap.stats().active_consumers == 0, "SHARED_0_AFTER_H2_UNMOUNT")
+    assert_msg(wm.active_owners() == owners_base, "SHARED_OWNERS_BASELINE")
+    assert_msg(wm.active_bindings() == bindings_base, "SHARED_BINDINGS_BASELINE")
+    assert_msg(wm.active_nodes() == nodes_base, "SHARED_NODES_BASELINE")
+
+    let _ = shared_snap.dispose(wm)
+    let _ = other_snap.dispose(wm)
+    shared_snap.destroy()
+    other_snap.destroy()
+    dead_snap.destroy()
+    let _ = wm.dispose_owner(telemetry_owner)
+}
+
+fn main() -> void {
+    let mut graph = ReactiveGraph.create()
+    let mut foreign_graph = ReactiveGraph.create()
+    graph.with_write(|w: WriteCtx| {
+        foreign_graph.with_write(|fw: WriteCtx| {
+            verify_disposed_foreign_and_dead_parent_rollback(w, fw)
+        })
+        verify_consecutive_rebinds_chain(w)
+        verify_close_during_callback(w)
+        verify_multiple_cancels_same_frame_and_signal_i64(w)
+        verify_shared_source_isolation_and_m2_wiring(w)
+    })
+    foreign_graph.destroy()
+    graph.destroy()
+    println("subscription_owner_rollback PASS (KOV-1764)")
+}

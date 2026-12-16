@@ -442,6 +442,12 @@ set_tests_properties(kova_drawn_component_lifecycle_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
+add_test(NAME kova_subscription_owner_rollback_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_subscription_owner_rollback.kova")
+set_tests_properties(kova_subscription_owner_rollback_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
 add_test(NAME kova_retained_recording_and_paintslot_gen_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_retained_recording_and_paintslot_gen.kova")
 set_tests_properties(kova_retained_recording_and_paintslot_gen_tests PROPERTIES
