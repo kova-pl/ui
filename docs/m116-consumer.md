@@ -47,3 +47,8 @@ warned about three unused test functions, three badge handles even after
 unmount and drainage, and two unused imports in dependencies. The public
 badge API showed no explicit release method. The warnings alone cannot
 establish whether a leak occurred.
+
+After the library fix I restored private visibility on both MailboxCount
+and load. Standalone check and lint then exited successfully without E0211,
+and all three tests passed. The same eight warnings remained. The checked-in
+consumer keeps both declarations private to catch a recurrence.
