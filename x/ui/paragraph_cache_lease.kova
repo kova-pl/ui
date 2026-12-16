@@ -1,0 +1,602 @@
+//! Paragraph Cache Eviction & Short-Borrow vs Explicit-Lease Boundary Prototype (`KOV-1761` / M4).
+//!
+//! Models `x/ui/text_layout.kova`'s two-tier paragraph cache (`TransientStream` ring overwrite and
+//! `RetainedImmutable` LRU eviction) over `EntityStore[ParagraphSlotRecord]` to separate:
+//! 1. **Cache Ownership**: `EntityStore` + transient ring index + retained LRU/hash index;
+//! 2. **External Usage Right**:
+//!    - *Short Borrow* (`with_paragraph_sync`): synchronous per-paragraph read via `EntityStore.read`
+//!      (one handle check per paragraph, never per glyph; zero lease allocation);
+//!    - *Explicit Cross-Frame Lease* (`acquire_lease` / `release_lease`): bounded by
+//!      `max_retained_lease_bytes` with explicit `LeaseBudgetExceeded` rejection when in-flight
+//!      evicted/retired paragraphs exceed budget;
+//! 3. **Physical Release**: Deferred whenever `active_leases > 0` during transient ring overwrite,
+//!    LRU eviction, or cache teardown (`destroy_or_retire`). The old `ParagraphId` is immediately
+//!    detached from the cache index (so new lookups never observe stale entries), active leases
+//!    remain readable until their final `release_lease`, and physical free runs strictly once.
+//!
+//! Ownership invariants: zero raw pointers, zero manual pool allocators, zero single-element
+//! shared-state containers, Host ABI untouched, general allocator untouched.
+
+package x.ui.paragraph_cache_lease
+
+import std.collections.{Vec}
+import std.collections.entity_store.{EntityId, EntityStore}
+
+pub const DEFAULT_TRANSIENT_RING_CAP: i64 = 16
+
+pub enum ParagraphLeaseTier {
+    /// Streaming / transient paragraph indexed by `(revision, slot_hint)` in a bounded ring.
+    TransientStream { revision: u32, slot_hint: u32 },
+    /// Immutable retained paragraph indexed by `(key_hash, width_bits)` under LRU eviction.
+    RetainedImmutable { key_hash: u64, width_bits: u32 },
+}
+
+pub enum ParagraphLeaseError {
+    CacheDestroyed,
+    StaleParagraphId,
+    StaleLeaseToken,
+    LeaseBudgetExceeded { requested_bytes: i64, retained_bytes: i64, budget_bytes: i64 },
+    InvalidCapacity,
+}
+
+/// Copyable, generation-fenced paragraph handle stored in cache indices and passed across frames.
+pub struct ParagraphId {
+    pub entity: EntityId,
+}
+
+/// Explicit cross-frame usage right issued when a caller (e.g. async paint/compositor pass)
+/// must keep a shaped paragraph readable across potential ring overwrites or LRU evictions.
+pub struct ParagraphLeaseToken {
+    pub paragraph_id: ParagraphId,
+    pub lease_serial: u64,
+    pub byte_footprint: i64,
+}
+
+/// Per-paragraph metrics snapshot returned by synchronous short borrows or leased reads
+/// (single handle check per paragraph — never per glyph).
+pub struct ParagraphMetricsSnapshot {
+    pub text_hash: u64,
+    pub width_bits: u32,
+    pub glyph_count: u32,
+    pub line_count: u32,
+    pub byte_footprint: i64,
+    pub detached_from_cache: bool,
+}
+
+/// Telemetry reported for baseline vs prototype comparison (`KOV-1761` acceptance metrics).
+pub struct ParagraphCacheTelemetry {
+    pub retained_hits: u64 = 0,
+    pub retained_misses: u64 = 0,
+    pub retained_evictions: u64 = 0,
+    pub transient_hits: u64 = 0,
+    pub transient_overwrites: u64 = 0,
+    pub live_entries: i64 = 0,
+    pub detached_leased_entries: i64 = 0,
+    pub active_leases: i64 = 0,
+    pub physical_frees: u64 = 0,
+    pub stale_id_rejections: u64 = 0,
+    pub stale_lease_rejections: u64 = 0,
+    pub sync_borrow_calls: u64 = 0,
+    pub lease_acquires: u64 = 0,
+    pub lease_releases: u64 = 0,
+    pub lease_budget_rejections: u64 = 0,
+    pub handle_checks: u64 = 0,
+    pub current_live_bytes: i64 = 0,
+    pub peak_live_bytes: i64 = 0,
+    pub retained_lease_bytes: i64 = 0,
+    pub peak_retained_lease_bytes: i64 = 0,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn paragraph_ids_equal(a: ParagraphId, b: ParagraphId) -> bool {
+    return a.entity.store_id == b.entity.store_id &&
+           a.entity.index == b.entity.index &&
+           a.entity.generation == b.entity.generation
+}
+
+struct ParagraphSlotRecord {
+    text_hash: u64,
+    width_bits: u32,
+    glyph_count: u32,
+    line_count: u32,
+    byte_footprint: i64,
+    /// `true` once overwritten in transient ring, evicted by LRU, or cache destroyed.
+    detached_from_cache: bool,
+    /// Number of active cross-frame `ParagraphLeaseToken` holders keeping physical storage alive.
+    active_leases: i64,
+    /// Monotonic touch stamp for LRU ordering (higher = more recently used).
+    lru_stamp: u64,
+}
+
+struct TransientRingEntry {
+    occupied: bool,
+    revision: u32,
+    width_bits: u32,
+    paragraph_id: ParagraphId,
+}
+
+struct RetainedIndexEntry {
+    key_hash: u64,
+    width_bits: u32,
+    paragraph_id: ParagraphId,
+    lru_stamp: u64,
+}
+
+struct ActiveLeaseRecord {
+    lease_serial: u64,
+    paragraph_id: ParagraphId,
+    byte_footprint: i64,
+}
+
+/// Single-owner paragraph cache separating cache ownership (`EntityStore`), external usage
+/// rights (synchronous short borrow vs bounded explicit `ParagraphLeaseToken`), and deferred
+/// physical release.
+@unique
+pub struct ParagraphLeaseCache {
+    store: EntityStore[ParagraphSlotRecord],
+    retained_cap: i64,
+    ring_cap: i64,
+    max_retained_lease_bytes: i64,
+    destroyed: bool,
+    lru_clock: u64,
+    next_lease_serial: u64,
+    ring: Vec[TransientRingEntry],
+    retained: Vec[RetainedIndexEntry],
+    leases: Vec[ActiveLeaseRecord],
+    telemetry: ParagraphCacheTelemetry,
+}
+
+impl ParagraphLeaseCache {
+    pub fn create(
+        retained_cap: i64,
+        ring_cap: i64,
+        max_retained_lease_bytes: i64,
+    ) -> Result[ParagraphLeaseCache, ParagraphLeaseError] {
+        if retained_cap < 0 || ring_cap <= 0 || max_retained_lease_bytes < 0 {
+            return Err(ParagraphLeaseError.InvalidCapacity)
+        }
+        let dummy_id = ParagraphId {
+            entity: EntityId { store_id: 0, index: 0, generation: 0 },
+        }
+        let mut ring = Vec[TransientRingEntry].with_capacity(ring_cap)
+        let mut i: i64 = 0
+        while i < ring_cap {
+            ring.push(TransientRingEntry {
+                occupied: false,
+                revision: 0,
+                width_bits: 0,
+                paragraph_id: dummy_id,
+            })
+            i = i + 1
+        }
+        return Ok(ParagraphLeaseCache {
+            store: EntityStore[ParagraphSlotRecord].new(),
+            retained_cap: retained_cap,
+            ring_cap: ring_cap,
+            max_retained_lease_bytes: max_retained_lease_bytes,
+            destroyed: false,
+            lru_clock: 0,
+            next_lease_serial: 1,
+            ring: move ring,
+            retained: Vec[RetainedIndexEntry].new(),
+            leases: Vec[ActiveLeaseRecord].new(),
+            telemetry: ParagraphCacheTelemetry {},
+        })
+    }
+
+    pub fn is_destroyed(self) -> bool { return self.destroyed }
+    pub fn telemetry(self) -> ParagraphCacheTelemetry { return self.telemetry }
+    pub fn residual_paragraphs(self) -> i64 { return self.store.len() }
+
+    fn record_live_bytes(mut self, delta: i64) -> void {
+        self.telemetry.current_live_bytes = self.telemetry.current_live_bytes + delta
+        if self.telemetry.current_live_bytes > self.telemetry.peak_live_bytes {
+            self.telemetry.peak_live_bytes = self.telemetry.current_live_bytes
+        }
+        self.telemetry.live_entries = self.store.len()
+    }
+
+    fn record_retained_lease_bytes(mut self, delta: i64) -> void {
+        self.telemetry.retained_lease_bytes = self.telemetry.retained_lease_bytes + delta
+        if self.telemetry.retained_lease_bytes > self.telemetry.peak_retained_lease_bytes {
+            self.telemetry.peak_retained_lease_bytes = self.telemetry.retained_lease_bytes
+        }
+    }
+
+    /// Detaches `pid` from cache ownership:
+    /// - If `active_leases == 0`, physically removes the entry from `EntityStore` immediately
+    ///   (incrementing `physical_frees` once);
+    /// - If `active_leases > 0`, marks `detached_from_cache = true` and accounts its footprint
+    ///   against `retained_lease_bytes` until the last lease returns.
+    fn detach_or_free_entry(mut self, pid: ParagraphId) -> void {
+        let mut should_free_now = false
+        let mut footprint: i64 = 0
+        let _ = self.store.modify(pid.entity, |mut rec| -> void {
+            if !rec.detached_from_cache {
+                rec.detached_from_cache = true
+                footprint = rec.byte_footprint
+                if rec.active_leases == 0 {
+                    should_free_now = true
+                }
+            }
+        })
+        if should_free_now {
+            if let Some(removed) = self.store.remove(pid.entity) {
+                self.telemetry.physical_frees = self.telemetry.physical_frees + 1
+                self.record_live_bytes(-removed.byte_footprint)
+            }
+        } else if footprint > 0 {
+            self.telemetry.detached_leased_entries = self.telemetry.detached_leased_entries + 1
+            self.record_retained_lease_bytes(footprint)
+        }
+    }
+
+    /// Inserts or retrieves a shaped paragraph in either `TransientStream` (ring overwrite) or
+    /// `RetainedImmutable` (LRU cache). Returns a generation-fenced `ParagraphId`.
+    pub fn shape_or_lookup(
+        mut self,
+        tier: ParagraphLeaseTier,
+        text_hash: u64,
+        width_bits: u32,
+        glyph_count: u32,
+        line_count: u32,
+        byte_footprint: i64,
+    ) -> Result[ParagraphId, ParagraphLeaseError] {
+        if self.destroyed {
+            return Err(ParagraphLeaseError.CacheDestroyed)
+        }
+        let footprint = if byte_footprint > 0 { byte_footprint } else { 64 }
+        return match tier {
+            .TransientStream { revision, slot_hint } => {
+                let slot_idx = builtin.to[i64](slot_hint) % self.ring_cap
+                let cur = self.ring.index_get(slot_idx)
+                if cur.occupied && cur.revision == revision && cur.width_bits == width_bits {
+                    self.telemetry.handle_checks = self.telemetry.handle_checks + 1
+                    if self.store.validate_id(cur.paragraph_id.entity).is_ok() {
+                        self.telemetry.transient_hits = self.telemetry.transient_hits + 1
+                        return Ok(cur.paragraph_id)
+                    }
+                }
+
+                // Evict/detach previous slot owner before writing new revision.
+                if cur.occupied {
+                    self.telemetry.transient_overwrites = self.telemetry.transient_overwrites + 1
+                    self.detach_or_free_entry(cur.paragraph_id)
+                }
+
+                self.lru_clock = self.lru_clock + 1
+                let eid = self.store.insert(ParagraphSlotRecord {
+                    text_hash: text_hash,
+                    width_bits: width_bits,
+                    glyph_count: glyph_count,
+                    line_count: line_count,
+                    byte_footprint: footprint,
+                    detached_from_cache: false,
+                    active_leases: 0,
+                    lru_stamp: self.lru_clock,
+                })
+                let pid = ParagraphId { entity: eid }
+                self.record_live_bytes(footprint)
+                let _ = self.ring.set(slot_idx, TransientRingEntry {
+                    occupied: true,
+                    revision: revision,
+                    width_bits: width_bits,
+                    paragraph_id: pid,
+                })
+                Ok(pid)
+            },
+            .RetainedImmutable { key_hash, width_bits: req_w } => {
+                // Probe retained index for cache hit.
+                let mut i: i64 = 0
+                while i < self.retained.len() {
+                    let mut entry = self.retained.index_get(i)
+                    if entry.key_hash == key_hash && entry.width_bits == req_w {
+                        self.telemetry.handle_checks = self.telemetry.handle_checks + 1
+                        if self.store.validate_id(entry.paragraph_id.entity).is_ok() {
+                            self.lru_clock = self.lru_clock + 1
+                            entry.lru_stamp = self.lru_clock
+                            let _ = self.retained.set(i, entry)
+                            let stamp_now = self.lru_clock
+                            let _ = self.store.modify(entry.paragraph_id.entity, |mut rec| -> void {
+                                rec.lru_stamp = stamp_now
+                            })
+                            self.telemetry.retained_hits = self.telemetry.retained_hits + 1
+                            return Ok(entry.paragraph_id)
+                        }
+                    }
+                    i = i + 1
+                }
+
+                self.telemetry.retained_misses = self.telemetry.retained_misses + 1
+
+                // Evict LRU entry if at capacity.
+                if self.retained_cap > 0 && self.retained.len() >= self.retained_cap {
+                    let mut victim_pos: i64 = 0
+                    let mut min_stamp = self.retained.index_get(0).lru_stamp
+                    let mut j: i64 = 1
+                    while j < self.retained.len() {
+                        let st = self.retained.index_get(j).lru_stamp
+                        if st < min_stamp {
+                            min_stamp = st
+                            victim_pos = j
+                        }
+                        j = j + 1
+                    }
+                    let victim = self.retained.index_get(victim_pos)
+                    let last = self.retained.len() - 1
+                    if victim_pos < last {
+                        let _ = self.retained.set(victim_pos, self.retained.index_get(last))
+                    }
+                    let _ = self.retained.pop()
+                    self.telemetry.retained_evictions = self.telemetry.retained_evictions + 1
+                    self.detach_or_free_entry(victim.paragraph_id)
+                }
+
+                self.lru_clock = self.lru_clock + 1
+                let eid = self.store.insert(ParagraphSlotRecord {
+                    text_hash: text_hash,
+                    width_bits: req_w,
+                    glyph_count: glyph_count,
+                    line_count: line_count,
+                    byte_footprint: footprint,
+                    detached_from_cache: false,
+                    active_leases: 0,
+                    lru_stamp: self.lru_clock,
+                })
+                let pid = ParagraphId { entity: eid }
+                self.record_live_bytes(footprint)
+                if self.retained_cap > 0 {
+                    self.retained.push(RetainedIndexEntry {
+                        key_hash: key_hash,
+                        width_bits: req_w,
+                        paragraph_id: pid,
+                        lru_stamp: self.lru_clock,
+                    })
+                }
+                Ok(pid)
+            },
+        }
+    }
+
+    /// **Mode A — Synchronous Short Borrow**:
+    /// Validates `pid` ONCE per paragraph (avoiding per-glyph handle lookups) and executes `reader`
+    /// synchronously. Rejects destroyed caches, stale `EntityId`s, and detached/evicted IDs!
+    pub fn with_paragraph_sync[R](
+        mut self,
+        pid: ParagraphId,
+        reader: fn(ParagraphMetricsSnapshot) -> R,
+    ) -> Result[R, ParagraphLeaseError] {
+        if self.destroyed {
+            self.telemetry.stale_id_rejections = self.telemetry.stale_id_rejections + 1
+            return Err(ParagraphLeaseError.CacheDestroyed)
+        }
+        self.telemetry.handle_checks = self.telemetry.handle_checks + 1
+        let snap_res = self.store.read(pid.entity, |rec: ParagraphSlotRecord| -> Result[ParagraphMetricsSnapshot, ParagraphLeaseError] {
+            if rec.detached_from_cache {
+                return Err(ParagraphLeaseError.StaleParagraphId)
+            }
+            return Ok(ParagraphMetricsSnapshot {
+                text_hash: rec.text_hash,
+                width_bits: rec.width_bits,
+                glyph_count: rec.glyph_count,
+                line_count: rec.line_count,
+                byte_footprint: rec.byte_footprint,
+                detached_from_cache: rec.detached_from_cache,
+            })
+        })
+        let snap = match snap_res {
+            Ok(Ok(s)) => s,
+            _ => {
+                self.telemetry.stale_id_rejections = self.telemetry.stale_id_rejections + 1
+                return Err(ParagraphLeaseError.StaleParagraphId)
+            },
+        }
+        self.telemetry.sync_borrow_calls = self.telemetry.sync_borrow_calls + 1
+        return Ok(reader(snap))
+    }
+
+    /// **Mode B — Explicit Cross-Frame Lease**:
+    /// Pins external usage right on a live, non-detached paragraph across frames (e.g., async paint
+    /// or compositor upload). Enforces `max_retained_lease_bytes` against currently retained
+    /// detached-lease bytes plus the requested paragraph footprint.
+    pub fn acquire_lease(
+        mut self,
+        pid: ParagraphId,
+    ) -> Result[ParagraphLeaseToken, ParagraphLeaseError] {
+        if self.destroyed {
+            self.telemetry.stale_id_rejections = self.telemetry.stale_id_rejections + 1
+            return Err(ParagraphLeaseError.CacheDestroyed)
+        }
+        self.telemetry.handle_checks = self.telemetry.handle_checks + 1
+        let mut footprint: i64 = 0
+        let check = self.store.read(pid.entity, |rec: ParagraphSlotRecord| -> Result[i64, ParagraphLeaseError] {
+            if rec.detached_from_cache {
+                return Err(ParagraphLeaseError.StaleParagraphId)
+            }
+            return Ok(rec.byte_footprint)
+        })
+        match check {
+            Ok(Ok(fp)) => { footprint = fp },
+            _ => {
+                self.telemetry.stale_id_rejections = self.telemetry.stale_id_rejections + 1
+                return Err(ParagraphLeaseError.StaleParagraphId)
+            },
+        }
+
+        // Enforce retained lease byte budget before issuing a new cross-frame lease.
+        if self.telemetry.retained_lease_bytes + footprint > self.max_retained_lease_bytes {
+            self.telemetry.lease_budget_rejections = self.telemetry.lease_budget_rejections + 1
+            return Err(ParagraphLeaseError.LeaseBudgetExceeded {
+                requested_bytes: footprint,
+                retained_bytes: self.telemetry.retained_lease_bytes,
+                budget_bytes: self.max_retained_lease_bytes,
+            })
+        }
+
+        let _ = self.store.modify(pid.entity, |mut rec| -> void {
+            rec.active_leases = rec.active_leases + 1
+        })
+        let serial = self.next_lease_serial
+        self.next_lease_serial = self.next_lease_serial + 1
+        self.leases.push(ActiveLeaseRecord {
+            lease_serial: serial,
+            paragraph_id: pid,
+            byte_footprint: footprint,
+        })
+        self.telemetry.active_leases = self.leases.len()
+        self.telemetry.lease_acquires = self.telemetry.lease_acquires + 1
+        return Ok(ParagraphLeaseToken {
+            paragraph_id: pid,
+            lease_serial: serial,
+            byte_footprint: footprint,
+        })
+    }
+
+    /// Reads a paragraph through an active `ParagraphLeaseToken` (remains valid even after the
+    /// paragraph was overwritten in `TransientStream`, evicted by LRU, or cache `destroy_or_retire`
+    /// was called — until `release_lease` is invoked!). Single handle check per paragraph.
+    pub fn read_leased[R](
+        mut self,
+        token: ParagraphLeaseToken,
+        reader: fn(ParagraphMetricsSnapshot) -> R,
+    ) -> Result[R, ParagraphLeaseError] {
+        let mut found = false
+        let mut i: i64 = 0
+        while i < self.leases.len() {
+            let lr = self.leases.index_get(i)
+            if lr.lease_serial == token.lease_serial && paragraph_ids_equal(lr.paragraph_id, token.paragraph_id) {
+                found = true
+                break
+            }
+            i = i + 1
+        }
+        if !found {
+            self.telemetry.stale_lease_rejections = self.telemetry.stale_lease_rejections + 1
+            return Err(ParagraphLeaseError.StaleLeaseToken)
+        }
+        self.telemetry.handle_checks = self.telemetry.handle_checks + 1
+        let snap_res = self.store.read(token.paragraph_id.entity, |rec: ParagraphSlotRecord| -> ParagraphMetricsSnapshot {
+            return ParagraphMetricsSnapshot {
+                text_hash: rec.text_hash,
+                width_bits: rec.width_bits,
+                glyph_count: rec.glyph_count,
+                line_count: rec.line_count,
+                byte_footprint: rec.byte_footprint,
+                detached_from_cache: rec.detached_from_cache,
+            }
+        })
+        let snap = match snap_res {
+            Ok(s) => s,
+            Err(_) => {
+                self.telemetry.stale_lease_rejections = self.telemetry.stale_lease_rejections + 1
+                return Err(ParagraphLeaseError.StaleLeaseToken)
+            },
+        }
+        return Ok(reader(snap))
+    }
+
+    /// Releases an explicit `ParagraphLeaseToken`. If this was the LAST active lease on a
+    /// detached/evicted/destroyed paragraph, triggers physical free strictly once.
+    pub fn release_lease(
+        mut self,
+        token: ParagraphLeaseToken,
+    ) -> Result[bool, ParagraphLeaseError] {
+        let mut pos: i64 = -1
+        let mut i: i64 = 0
+        while i < self.leases.len() {
+            let lr = self.leases.index_get(i)
+            if lr.lease_serial == token.lease_serial && paragraph_ids_equal(lr.paragraph_id, token.paragraph_id) {
+                pos = i
+                break
+            }
+            i = i + 1
+        }
+        if pos < 0 {
+            self.telemetry.stale_lease_rejections = self.telemetry.stale_lease_rejections + 1
+            return Err(ParagraphLeaseError.StaleLeaseToken)
+        }
+
+        let last = self.leases.len() - 1
+        if pos < last {
+            let _ = self.leases.set(pos, self.leases.index_get(last))
+        }
+        let _ = self.leases.pop()
+        self.telemetry.active_leases = self.leases.len()
+        self.telemetry.lease_releases = self.telemetry.lease_releases + 1
+
+        let mut should_free_now = false
+        let mut detached_fp: i64 = 0
+        let _ = self.store.modify(token.paragraph_id.entity, |mut rec| -> void {
+            if rec.active_leases > 0 {
+                rec.active_leases = rec.active_leases - 1
+            }
+            if rec.detached_from_cache && rec.active_leases == 0 {
+                should_free_now = true
+                detached_fp = rec.byte_footprint
+            }
+        })
+
+        if should_free_now {
+            if let Some(removed) = self.store.remove(token.paragraph_id.entity) {
+                self.telemetry.physical_frees = self.telemetry.physical_frees + 1
+                self.telemetry.detached_leased_entries = self.telemetry.detached_leased_entries - 1
+                self.record_retained_lease_bytes(-detached_fp)
+                self.record_live_bytes(-removed.byte_footprint)
+                return Ok(true)
+            }
+        }
+        return Ok(false)
+    }
+
+    /// Destroys/retires the cache: immediately detaches all transient & retained entries and
+    /// physically frees every entry with `active_leases == 0`. Entries still held by in-flight
+    /// leases stay alive until their final `release_lease`, guaranteeing zero use-after-free and
+    /// zero leaks once all leases return.
+    pub fn destroy_or_retire(mut self) -> i64 {
+        if self.destroyed {
+            return self.store.len()
+        }
+        self.destroyed = true
+
+        // Detach all transient ring entries.
+        let mut r: i64 = 0
+        while r < self.ring.len() {
+            let mut slot = self.ring.index_get(r)
+            if slot.occupied {
+                slot.occupied = false
+                let _ = self.ring.set(r, slot)
+                self.detach_or_free_entry(slot.paragraph_id)
+            }
+            r = r + 1
+        }
+
+        // Detach all retained LRU entries.
+        while let Some(entry) = self.retained.pop() {
+            self.detach_or_free_entry(entry.paragraph_id)
+        }
+
+        return self.store.len()
+    }
+
+    pub fn drop_cache(move self) -> void {
+        self.drop()
+    }
+}
+
+impl Drop for ParagraphLeaseCache {
+    fn drop(move self) -> void {
+        let ParagraphLeaseCache {
+            store: move store,
+            ring: move ring,
+            retained: move retained,
+            leases: move leases,
+            ..
+        } = move self
+        store.drop()
+        ring.drop()
+        retained.drop()
+        leases.drop()
+    }
+}
