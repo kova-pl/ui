@@ -10,7 +10,7 @@ package x.ui
 
 import std.bytes.bytesize.{ByteSize}
 import std.collections.{SlotKey, SlotMap, Vec}
-import std.mem.{ArenaMgr, ArenaRef}
+import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import x.ui.effects.{io}
 import reactive_graph
 
@@ -232,12 +232,6 @@ impl[T] VecCell[T] {
         return VecCell[T] { ptr: p }
     }
 
-    fn with_one_in(arena: ArenaMgr, initial: T) -> VecCell[T] {
-        let c = VecCell[T].alloc_in(arena)
-        c.push(initial)
-        return c
-    }
-
     @no_suspend
     fn index_get(self, index: i64) -> T {
         return unsafe { (*self.ptr).index_get(index) }
@@ -289,9 +283,12 @@ impl[T] VecCell[T] {
     }
 }
 
+// QueueEnds and GraphState contain only scalar values. The graph arena
+// owns each cell until graph destruction on the engine thread. Read by
+// value and reacquire after callbacks so no mutable view survives reentry.
 struct NodeQueue {
     entries: MapCell[QueueEntry],
-    ends: VecCell[QueueEnds],
+    ends: UnsafeCell[QueueEnds],
 }
 
 struct OwnerScope {
@@ -360,7 +357,7 @@ struct GraphStorage {
     bool_computations: MapCell[Computation[bool]],
     str_slab: MapCell[String],
     str_computations: MapCell[Computation[String]],
-    state: VecCell[GraphState],
+    state: UnsafeCell[GraphState],
 }
 
 impl GraphStorage {
@@ -390,17 +387,17 @@ impl GraphStorage {
             bool_computations: MapCell[Computation[bool]].alloc_in(arena),
             str_slab: MapCell[String].alloc_in(arena),
             str_computations: MapCell[Computation[String]].alloc_in(arena),
-            state: VecCell[GraphState].with_one_in(arena, GraphState {}),
+            state: with (mem: arena) { UnsafeCell[GraphState].new(GraphState {}) },
         }
     }
 
     // Destroy once, before releasing the containing memory scope.
     fn destroy(self) -> void {
-        let phase = self.state.index_get(0)
+        let phase = self.state.get()
         assert_msg(!self.is_in_compute_phase() && !phase.flushing, "cannot destroy an active graph")
         let GraphStorage {
             arena: arena,
-            nodes: nodes, owners: owners, edges: edges, push_stack: push_stack, state: state,
+            nodes: nodes, owners: owners, edges: edges, push_stack: push_stack, state: _,
             lost: lost, dirty: dirty, dirty_selectors: dirty_selectors,
             ready: ready, bindings: bindings, selector_keys: selector_keys,
             buckets: buckets, bucket_scratch: bucket_scratch,
@@ -432,7 +429,6 @@ impl GraphStorage {
         bool_computations.destroy()
         str_slab.destroy()
         str_computations.destroy()
-        state.destroy()
         arena.destroy()
     }
 
@@ -446,7 +442,7 @@ impl GraphStorage {
     fn active_owners(self) -> i64 { return self.owners.len() }
     @no_suspend
     fn is_in_compute_phase(self) -> bool {
-        return self.state.index_get(0).tracking != NO_LINK
+        return self.state.get().tracking != NO_LINK
     }
 
     @no_suspend
@@ -488,17 +484,17 @@ impl GraphStorage {
     @no_suspend
     fn push_owner(self) -> OwnerHandle {
         assert_msg(!self.is_in_compute_phase(), "cannot push an owner during compute")
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         let owner = self.link_new_owner(state.owner)
         let index = builtin.lossy_to[i32](owner.idx)
         state.owner = index
-        let _ = self.state.set(0, state)
+        self.state.set(state)
         return owner
     }
 
     @no_suspend
     fn current_owner(self) -> Option[OwnerHandle] {
-        let index = self.state.index_get(0).owner
+        let index = self.state.get().owner
         if index == NO_LINK { return None }
         let owner = self.owner_at(index)
         return Some(OwnerHandle { idx: builtin.lossy_to[u32](index), generation: owner.generation })
@@ -514,31 +510,31 @@ impl GraphStorage {
         if self.is_in_compute_phase() { return None }
         let key = graph_slot(self.owners, parent.idx, parent.generation)
         if !self.owners.contains_key(key) { return None }
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         let owner = self.link_new_owner(link_index(key))
         state.owner = builtin.lossy_to[i32](owner.idx)
-        let _ = self.state.set(0, state)
+        self.state.set(state)
         return Some(owner)
     }
 
     @no_suspend
     fn restore_owner(self, previous: Option[OwnerHandle]) -> void {
         if self.is_in_compute_phase() { return }
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         state.owner = match previous {
             Some(handle) if self.owner_is_live(handle) => builtin.lossy_to[i32](handle.idx),
             _ => NO_LINK,
         }
-        let _ = self.state.set(0, state)
+        self.state.set(state)
     }
 
     @no_suspend
     fn pop_owner(self) -> void {
         if self.is_in_compute_phase() { return }
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         if state.owner == NO_LINK { return }
         state.owner = self.owner_at(state.owner).parent
-        let _ = self.state.set(0, state)
+        self.state.set(state)
     }
 
     @no_suspend
@@ -577,10 +573,10 @@ impl GraphStorage {
             while node_index != NO_LINK {
                 node_index = self.dispose_node(node_index)
             }
-            let mut state = self.state.index_get(0)
+            let mut state = self.state.get()
             if state.owner == index {
                 state.owner = owner.parent
-                let _ = self.state.set(0, state)
+                self.state.set(state)
             }
             self.unlink_owner(owner)
             owner.disposed = true
@@ -650,7 +646,7 @@ impl GraphStorage {
 
     @no_suspend
     fn insert_node(self, mut node: NodeHeader) -> SlotKey {
-        let index = self.state.index_get(0).owner
+        let index = self.state.get().owner
         if index != NO_LINK {
             let owner = self.owner_at(index)
             node.owner_idx = builtin.lossy_to[u32](index)
@@ -673,18 +669,17 @@ impl NodeQueue {
     fn create_in(arena: ArenaMgr) -> NodeQueue {
         return NodeQueue {
             entries: MapCell[QueueEntry].alloc_in(arena),
-            ends: VecCell[QueueEnds].with_one_in(arena, QueueEnds {}),
+            ends: with (mem: arena) { UnsafeCell[QueueEnds].new(QueueEnds {}) },
         }
     }
 
     fn destroy(self) -> void {
-        let NodeQueue { entries: entries, ends: ends } = self
+        let NodeQueue { entries: entries, ends: _ } = self
         entries.destroy()
-        ends.destroy()
     }
 
     @no_suspend
-    fn first(self) -> i32 { return self.ends.index_get(0).first }
+    fn first(self) -> i32 { return self.ends.get().first }
 
     @no_suspend
     fn entry_at(self, index: i32) -> QueueEntry {
@@ -708,7 +703,7 @@ impl NodeQueue {
 
     @no_suspend
     fn append(self, index: i32) -> void {
-        let mut ends = self.ends.index_get(0)
+        let mut ends = self.ends.get()
         let entry = self.entry_at(index)
         self.save_entry(index, QueueEntry { node: entry.node, prev: ends.last })
         if ends.last != NO_LINK {
@@ -719,13 +714,13 @@ impl NodeQueue {
             ends.first = index
         }
         ends.last = index
-        let _ = self.ends.set(0, ends)
+        self.ends.set(ends)
     }
 
     @no_suspend
     fn unlink(self, index: i32) -> void {
         let entry = self.entry_at(index)
-        let mut ends = self.ends.index_get(0)
+        let mut ends = self.ends.get()
         if entry.prev != NO_LINK {
             let mut prev = self.entry_at(entry.prev)
             prev.next = entry.next
@@ -740,7 +735,7 @@ impl NodeQueue {
         } else {
             ends.last = entry.prev
         }
-        let _ = self.ends.set(0, ends)
+        self.ends.set(ends)
     }
 
     @no_suspend
@@ -782,7 +777,7 @@ impl GraphStorage {
     fn grow_buckets(self) -> void {
         let capacity = self.buckets.len()
         let next = if capacity == 0 { 8 } else { capacity * 2 }
-        self.bucket_scratch.reserve(self.state.index_get(0).bucket_count)
+        self.bucket_scratch.reserve(self.state.get().bucket_count)
         let mut index = 0
         while index < capacity {
             let bucket = self.buckets.index_get(index)
@@ -807,14 +802,14 @@ impl GraphStorage {
         let mut index = self.find_bucket(edge.src_node, key)
         let head = self.buckets.index_get(index).head
         if head == NO_LINK {
-            let mut state = self.state.index_get(0)
+            let mut state = self.state.get()
             let capacity = self.buckets.len()
             if state.bucket_count >= capacity - capacity / 4 {
                 self.grow_buckets()
                 index = self.find_bucket(edge.src_node, key)
             }
             state.bucket_count += 1
-            let _ = self.state.set(0, state)
+            self.state.set(state)
         } else {
             let mut next = self.edge_at(head)
             next.prev_bucket = edge_index
@@ -864,9 +859,9 @@ impl GraphStorage {
             bucket = self.buckets.index_get(index)
         }
         let _ = self.buckets.set(hole, SelectorBucket {})
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         state.bucket_count -= 1
-        let _ = self.state.set(0, state)
+        self.state.set(state)
     }
 
     @no_suspend
@@ -1120,25 +1115,25 @@ impl GraphStorage {
     @no_suspend
     fn begin_batch(self) -> void {
         if self.is_in_compute_phase() { return }
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         state.batch_depth += 1
-        let _ = self.state.set(0, state)
+        self.state.set(state)
     }
 
     // Only the outermost end commits. Unbatched writes coalesce until flush_frame.
     fn end_batch(self) -> bool {
         if self.is_in_compute_phase() { return false }
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         if state.batch_depth == 0 { return false }
         state.batch_depth -= 1
-        let _ = self.state.set(0, state)
+        self.state.set(state)
         return self.flush_frame()
     }
 
     // Pure read-only check for pending work that would cause another flush_frame() pass.
     @no_suspend
     fn has_pending_flush_work(self) -> bool {
-        let state = self.state.index_get(0)
+        let state = self.state.get()
         if state.tracking != NO_LINK || state.batch_depth != 0 { return false }
         return self.async_ready.first() != NO_LINK ||
             self.lost.first() != NO_LINK ||
@@ -1149,7 +1144,7 @@ impl GraphStorage {
     // True if this commit processed pending completions or leaves. Apply writes become
     // inputs to the next commit, so every leaf runs at most once per frame.
     fn flush_frame(self) -> bool {
-        let mut state = self.state.index_get(0)
+        let mut state = self.state.get()
         assert_msg(!state.flushing, "E_UI_REENTRANT_FLUSH")
         if state.tracking != NO_LINK || state.batch_depth != 0 { return false }
 
@@ -1157,7 +1152,7 @@ impl GraphStorage {
         self.propagate_lost_dependencies()
         if self.dirty.first() == NO_LINK && self.dirty_selectors.first() == NO_LINK { return completed }
         state.flushing = true
-        let _ = self.state.set(0, state)
+        self.state.set(state)
         self.prepare_leaves()
 
         let mut index = 0
@@ -1170,9 +1165,9 @@ impl GraphStorage {
             index += 1
         }
         self.ready.clear()
-        state = self.state.index_get(0)
+        state = self.state.get()
         state.flushing = false
-        let _ = self.state.set(0, state)
+        self.state.set(state)
         return true
     }
 
