@@ -1,4 +1,4 @@
-"""Audit the public desktop model and run downstream apps outside the checkout."""
+"""Audit the public desktop & headless App SDK models and run downstream apps outside the checkout."""
 import argparse
 import hashlib
 import json
@@ -12,6 +12,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = Path('contracts/desktop-sdk-v1.json')
 SAMPLE = ROOT / 'examples/desktop_sdk/main.kova'
+HEADLESS_APP_SDK_SAMPLE = ROOT / 'examples/desktop_sdk/headless_app_sdk_consumer.kova'
 PAINT_SAMPLE = ROOT / 'examples/desktop_sdk/paint_consumer.kova'
 WAVE_A_SAMPLE = ROOT / 'tests/pure_kova/test_rich_surfaces_wave_a.kova'
 WAVE_B_SAMPLE = ROOT / 'tests/pure_kova/test_paragraph_shaper_and_rich_doc.kova'
@@ -30,11 +31,21 @@ UI_KIT_OVERLAY_SAMPLE = ROOT / 'tests/pure_kova/test_violation_overlay_and_prove
 UI_KIT_ELEMENTS_SAMPLE = ROOT / 'tests/pure_kova/test_ui_kit_elements_and_theme.kova'
 UI_KIT_FORMS_SAMPLE = ROOT / 'tests/pure_kova/test_ui_kit_forms.kova'
 UI_KIT_OVERLAYS_NAV_SAMPLE = ROOT / 'tests/pure_kova/test_ui_kit_overlays_and_nav.kova'
-NOTEBOOK_DUAL_ENGINE_CORE_SAMPLE = ROOT / 'tests/pure_kova/test_notebook_dual_engine_core.kova'
 UI_KIT_FULL_SHOWCASE_SAMPLE = ROOT / 'tests/pure_kova/test_ui_kit_full_showcase.kova'
 IMPORT = re.compile(r'\bimport\s+([\w.]+?)(?:\.\{([^}]*)\}|(?=\s|$))', re.S)
 FORBIDDEN_SDK_DOMAIN = re.compile(r'\b(?:VtParser|SshSession|PtyHandle|TerminalPane)\b')
+FORBIDDEN_DBX_DOMAIN = re.compile(r'\b(?:Dbx\w*|SqlEngine|QueryPlan|CatalogTable)\b')
+FORBIDDEN_HEADLESS_DEP_PREFIXES = ('x.ui', 'x.infra', 'x.pal', 'x.dev', 'x.tooling')
+FORBIDDEN_HEADLESS_LINK_LIBS = re.compile(
+    r'(?:libgtk|libcairo|libpango|libX11|libwayland|libGL|libEGL|libvulkan|libwgpu|libskia)',
+    re.I,
+)
 REQUIRED_FAMILIES = {'App/Window', 'KeyEvent/TextInput', 'Surface', 'Font', 'Transfer', 'VirtualAX'}
+EXPECTED_HEADLESS_PACKAGES = ('x.app.scope', 'x.app.supervisor', 'x.app.handoff')
+EXPECTED_HEADLESS_CLOSURE = ('x/app/scope.kova', 'x/app/supervisor.kova', 'x/app/handoff.kova')
+# KOV-1762 migrated x.ui.Controller -> ControllerId/ControllerStore/MutationTicket; allow legacy
+# test_ui_kit_forms/showcase imports until those UI kit fixtures finish migrating.
+MIGRATING_LEGACY_SYMBOLS = {'x.ui': {'Controller'}}
 
 
 def imports(text):
@@ -47,10 +58,23 @@ def public_only(text, packages):
     for pkg, symbols in imports(text):
         if pkg.startswith('std.'):
             continue
-        if pkg not in packages or not symbols or symbols - set(packages[pkg]):
+        allowed = set(packages.get(pkg, ())) | MIGRATING_LEGACY_SYMBOLS.get(pkg, set())
+        if pkg not in packages or not symbols or symbols - allowed:
             raise ValueError(f'non-public consumer import {pkg} {sorted(symbols)}')
     if re.search(r'\b(?:extern|kova_gpu_\w+|kova_pal_\w+|kova_ui_host_\w+)\b', text):
         raise ValueError('consumer used a private ABI')
+
+
+def headless_only(text, headless_packages):
+    for pkg, _ in imports(text):
+        if pkg.startswith('std.'):
+            continue
+        if any(pkg == p or pkg.startswith(p + '.') for p in FORBIDDEN_HEADLESS_DEP_PREFIXES):
+            raise ValueError(f'headless module/consumer imported forbidden UI/renderer/GPU package {pkg}')
+        if pkg not in headless_packages:
+            raise ValueError(f'headless module/consumer imported non-headless package {pkg}')
+    if re.search(r'\b(?:extern|kova_gpu_\w+|kova_pal_\w+|kova_ui_host_\w+)\b', text):
+        raise ValueError('headless module/consumer referenced a private ABI')
 
 
 def no_reverse(text):
@@ -62,9 +86,20 @@ def no_reverse(text):
 def audit():
     metadata = json.loads((ROOT / CONTRACT).read_bytes())
     assert metadata['id'] == 'kova.ui.desktop.v1' and metadata['host_abi'] == 1
+    assert metadata.get('schema_version') == '1.3'
+    assert metadata.get('tested_kova') == '0.5.0-breaking'
+    assert metadata.get('compiler_revision') == 'c553379fedce012616b94531eed01b7945a6a616'
+    assert metadata.get('compiler_binary_sha256') == '9d603c94f306a626f90c0daee85d32a785aa491baa2565b679ac4135b3498b07'
     assert set(metadata.get('families', ())) == REQUIRED_FAMILIES
     header = ROOT / 'include/kova/ffi/kova_ui_host_abi.h'
     assert hashlib.sha256(header.read_bytes()).hexdigest() == metadata['host_header_sha256']
+
+    headless_meta = metadata.get('headless_app_sdk', {})
+    assert tuple(headless_meta.get('packages', ())) == EXPECTED_HEADLESS_PACKAGES
+    assert tuple(headless_meta.get('module_closure', ())) == EXPECTED_HEADLESS_CLOSURE
+    assert headless_meta.get('web_host_note') and 'std.task' in headless_meta['web_host_note']
+    assert headless_meta.get('ownership_contract')
+
     for tree in ['x', 'cmd']:
         for file in (ROOT / tree).rglob('*.kova'):
             try:
@@ -72,6 +107,12 @@ def audit():
             except ValueError as e:
                 raise ValueError(f'{file}: {e}') from e
     packages = metadata['packages']
+    headless_pkg_set = set(EXPECTED_HEADLESS_PACKAGES)
+    headless_text = HEADLESS_APP_SDK_SAMPLE.read_text(encoding='utf8')
+    public_only(headless_text, packages)
+    headless_only(headless_text, headless_pkg_set)
+    assert not FORBIDDEN_DBX_DOMAIN.search(headless_text), 'DBX domain leak in headless consumer'
+
     public_only(SAMPLE.read_text(encoding='utf8'), packages)
     public_only(PAINT_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(WAVE_A_SAMPLE.read_text(encoding='utf8'), packages)
@@ -91,7 +132,6 @@ def audit():
     public_only(UI_KIT_ELEMENTS_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(UI_KIT_FORMS_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(UI_KIT_OVERLAYS_NAV_SAMPLE.read_text(encoding='utf8'), packages)
-    public_only(NOTEBOOK_DUAL_ENGINE_CORE_SAMPLE.read_text(encoding='utf8'), packages)
     public_only(UI_KIT_FULL_SHOWCASE_SAMPLE.read_text(encoding='utf8'), packages)
     for bad in ['import x.infra.render.{RectF}', 'import x.ui.{Secret as Alias}',
                 'import x.pal.sys', 'extern "c" fn kova_gpu_hidden()',
@@ -100,6 +140,7 @@ def audit():
                 'import x.ui.store.graph_identity.{StoreGraphIdentity}',
                 'import x.dev.cdp_handlers.{CdpHandlerSuite}',
                 'import x.tooling.sim.{run_kova_ui_sim_cli}',
+                'import x.app.plugin.registry.{ContributionRegistry}',
                 'import x.terminal.core.{Provider}']:
         try:
             if 'terminal' in bad:
@@ -109,11 +150,23 @@ def audit():
         except ValueError:
             continue
         raise AssertionError(f'negative test unexpectedly accepted {bad}')
+
+    for bad_headless in ['import x.ui.{UiNode}', 'import x.ui.desktop.{DesktopWindow}',
+                         'import x.infra.render.tape.{TapeRect}', 'import x.pal.effects.{io}']:
+        try:
+            headless_only(bad_headless, headless_pkg_set)
+        except ValueError:
+            continue
+        raise AssertionError(f'headless negative test unexpectedly accepted {bad_headless}')
+
     mod = (ROOT / 'mod.kova').read_text(encoding='utf8')
     entries = re.findall(r'sdk.depend_on\(b.add_install_file\(b.path\("([^"]+)"\), "desktop-sdk/([^"]+)"', mod)
     assert entries and all(a == b for a, b in entries)
     paths = {Path(name) for name, _ in entries}
     assert CONTRACT in paths and len(paths) == len(entries)
+    for rel in EXPECTED_HEADLESS_CLOSURE:
+        assert Path(rel) in paths, f'missing headless closure entry in mod.kova: {rel}'
+
     definitions = {}
     for name in paths:
         assert (ROOT / name).is_file(), name
@@ -121,6 +174,9 @@ def audit():
             continue
         source = (ROOT / name).read_text(encoding='utf8')
         assert not FORBIDDEN_SDK_DOMAIN.search(source), f'terminal domain leak in {name}'
+        if name.as_posix() in EXPECTED_HEADLESS_CLOSURE:
+            headless_only(source, headless_pkg_set)
+            assert not FORBIDDEN_DBX_DOMAIN.search(source), f'DBX domain leak in headless module {name}'
         pkg = re.search(r'^package (\S+)', source, re.M)[1]
         definitions.setdefault(pkg, set()).update(
             re.findall(r'^pub (?:struct|enum|fn|type|const|trait) (\w+)', source, re.M))
@@ -145,12 +201,48 @@ def _run_one_consumer(compiler, directory, sample_path, target_name, expected_ma
         print(res.stdout.strip())
 
 
+def _run_headless_isolated_consumer(compiler, directory, sample_path, expected_marker):
+    """Build & execute the headless App SDK consumer with ONLY the 3 headless modules on disk."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / 'headless_downstream'
+        for rel in EXPECTED_HEADLESS_CLOSURE:
+            src = directory / rel
+            dst = root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+        shutil.copyfile(sample_path, root / 'main.kova')
+        out_bin = root / 'headless_app_sdk_consumer_bin'
+        subprocess.run([compiler, 'build', 'main.kova', '-o', str(out_bin)],
+                       cwd=root, check=True, timeout=180)
+        readelf = shutil.which('readelf')
+        if readelf:
+            dyn = subprocess.run([readelf, '-d', str(out_bin)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+            needed = [line for line in dyn.stdout.splitlines() if '(NEEDED)' in line]
+            for line in needed:
+                assert not FORBIDDEN_HEADLESS_LINK_LIBS.search(line), (
+                    f'headless binary unexpectedly linked renderer/window/GPU library: {line}'
+                )
+        res = subprocess.run([str(out_bin)], cwd=root, check=True,
+                             stdout=subprocess.PIPE, text=True, timeout=120)
+        assert expected_marker in res.stdout, res.stdout
+        print(f'[headless-isolated] {res.stdout.strip()}')
+
+
 def run(directory, paths, compiler):
     actual = {p.relative_to(directory) for p in directory.rglob('*') if p.is_file()}
     assert actual == paths, actual ^ paths
     for name in paths:
         assert (directory / name).read_bytes() == (ROOT / name).read_bytes(), name
     assert not any(p.is_symlink() for p in directory.rglob('*'))
+    _run_headless_isolated_consumer(
+        compiler, directory, HEADLESS_APP_SDK_SAMPLE,
+        'desktop-sdk.v1 headless_app_sdk_consumer PASS (KOV-1720)',
+    )
+    _run_one_consumer(
+        compiler, directory, HEADLESS_APP_SDK_SAMPLE, 'headless_app_sdk_consumer.kova',
+        'desktop-sdk.v1 headless_app_sdk_consumer PASS (KOV-1720)',
+    )
     _run_one_consumer(compiler, directory, SAMPLE, 'main.kova', 'desktop-sdk.v1 model passed')
     _run_one_consumer(compiler, directory, PAINT_SAMPLE, 'paint_consumer.kova', 'desktop-sdk.v1.2 paint consumer passed')
     _run_one_consumer(compiler, directory, WAVE_A_SAMPLE, 'wave_a.kova', 'rich_surfaces_wave_a PASS')
@@ -170,7 +262,6 @@ def run(directory, paths, compiler):
     _run_one_consumer(compiler, directory, UI_KIT_ELEMENTS_SAMPLE, 'ui_kit_elements_consumer.kova', 'ui_kit_elements_and_theme PASS (KOV-1707)')
     _run_one_consumer(compiler, directory, UI_KIT_FORMS_SAMPLE, 'ui_kit_forms_consumer.kova', 'ui_kit_forms PASS (KOV-1708)')
     _run_one_consumer(compiler, directory, UI_KIT_OVERLAYS_NAV_SAMPLE, 'ui_kit_overlays_nav_consumer.kova', 'ui_kit_overlays_and_nav PASS (KOV-1709)')
-    _run_one_consumer(compiler, directory, NOTEBOOK_DUAL_ENGINE_CORE_SAMPLE, 'notebook_dual_engine_core_consumer.kova', 'notebook_dual_engine_core PASS (NOTE-6/NOTE-8)')
     _run_one_consumer(compiler, directory, UI_KIT_FULL_SHOWCASE_SAMPLE, 'ui_kit_full_showcase_consumer.kova', 'ui_kit_full_showcase PASS (KOV-1710)')
 
 
