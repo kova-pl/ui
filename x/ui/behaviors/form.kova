@@ -2,7 +2,8 @@
 
 package x.ui.behaviors.form
 
-import std.collections.{SlotMap, SlotKey, Vec}
+import std.collections.{BoundedVec, SlotMap, SlotKey, Vec}
+import std.mem.{PoolMgr}
 import x.ui.effects.{io}
 import x.ui.controller.{ChangeMeta, ChangeReason, Controller, ValidateFn}
 
@@ -20,31 +21,55 @@ impl FieldFlags {
     }
 }
 
-pub struct FormScope {
-    state: Vec[FieldFlags],
-    parent_flags: Option[fn() -> FieldFlags],
+struct FormResetsInner {
     resets: SlotMap[Option[fn(ChangeMeta) -> void]],
+}
+
+fn form_lookup_reset(
+    resets: SlotMap[Option[fn(ChangeMeta) -> void]], key: SlotKey,
+) -> Option[fn(ChangeMeta) -> void] {
+    if let Some(s) = resets.get(key) {
+        return s[0]
+    }
+    return None
+}
+
+pub struct FormScope {
+    state: BoundedVec[FieldFlags],
+    parent_flags: Option[fn() -> FieldFlags],
+    pool: PoolMgr,
+    ptr: *mut FormResetsInner,
 }
 
 impl FormScope {
     @io
     pub fn create(flags: FieldFlags) -> FormScope {
-        let state = Vec[FieldFlags].with_capacity(1)
-        state.push(flags)
-        return FormScope { state: state, parent_flags: None, resets: SlotMap[Option[fn(ChangeMeta) -> void]].create() }
+        let state = BoundedVec[FieldFlags].new(1)
+        let _ = state.try_push(flags)
+        let pool = PoolMgr.new(sizeof[FormResetsInner](), 1)
+        let slot = pool.alloc_slot()
+        let p = unsafe { ptr.from_addr[*mut FormResetsInner](builtin.lossy_to[usize](slot)) }
+        unsafe {
+            *p = FormResetsInner {
+                resets: SlotMap[Option[fn(ChangeMeta) -> void]].new(),
+            }
+        }
+        return FormScope { state: state, parent_flags: None, pool: pool, ptr: p }
     }
 
     pub fn child(self, flags: FieldFlags) -> FormScope {
-        let state = Vec[FieldFlags].with_capacity(1)
-        state.push(flags)
-        return FormScope { parent_flags: Some(|| self.flags()), resets: self.resets, state: state }
+        let state = BoundedVec[FieldFlags].new(1)
+        let _ = state.try_push(flags)
+        return FormScope { parent_flags: Some(|| self.flags()), pool: self.pool, ptr: self.ptr, state: state }
     }
 
-    pub fn set_flags(self, flags: FieldFlags) -> void { let _ = self.state.set(0, flags) }
+    pub fn set_flags(self, flags: FieldFlags) -> void {
+        if let Ok(_) = self.state.replace(0, flags) {}
+    }
 
     @io
     pub fn flags(self) -> FieldFlags {
-        let flags = self.state.index_get(0)
+        let flags = self.state.iter_get(0)
         if let Some(parent) = self.parent_flags { return flags.inherited(parent()) }
         return flags
     }
@@ -55,23 +80,32 @@ impl FormScope {
     pub fn reset(self, change: ChangeMeta) -> void {
         if !change.committed { return }
         let reset = ChangeMeta { reason: ChangeReason.Reset, ..change }
-        let fields = Vec[SlotKey].with_capacity(self.resets.len())
-        defer fields.destroy()
+        let mut fields = Vec[SlotKey].with_capacity(unsafe { (*self.ptr).resets.len() })
         let mut index = 0
-        while index < self.resets.capacity() {
-            if let Some(key) = self.resets.key_at(index) { fields.push(key) }
+        let cap = unsafe { (*self.ptr).resets.capacity() }
+        while index < cap {
+            if let Some(key) = unsafe { (*self.ptr).resets.key_at(index) } { fields.push(key) }
             index += 1
         }
-        for key in fields {
-            if let Some(Some(apply)) = self.resets.get(key) { apply(reset) }
+        let mut fi = 0
+        while fi < fields.len() {
+            let key = fields.index_get(fi)
+            if let Some(apply) = form_lookup_reset(unsafe { (*self.ptr).resets }, key) {
+                apply(reset)
+            }
+            fi += 1
         }
     }
 
     @io
     pub fn destroy(self) -> void {
-        let state = self.state
-        if self.parent_flags.is_none() { self.resets.destroy() }
-        state.destroy()
+        self.state.destroy()
+        if self.parent_flags.is_none() {
+            if builtin.addr(self.ptr) != 0 {
+                unsafe { builtin.drop_in_place[FormResetsInner](*self.ptr) }
+            }
+            unsafe { self.pool.destroy() }
+        }
     }
 }
 
@@ -86,7 +120,7 @@ pub struct FieldInfo {
 pub struct FieldControl[T] {
     pub info: FieldInfo,
     scope: FormScope,
-    local: Vec[FieldFlags],
+    local: BoundedVec[FieldFlags],
     controller: Controller[T],
     validate: Option[ValidateFn[T]],
     reset_key: SlotKey,
@@ -99,11 +133,13 @@ impl[T] FieldControl[T] {
         validate: Option[ValidateFn[T]], notify: Option[fn(T, ChangeMeta) -> void],
     ) -> FieldControl[T] {
         let controller = Controller[T].create(default_value, None, notify)
-        let local = Vec[FieldFlags].with_capacity(1)
-        local.push(flags)
-        let key = scope.resets.insert(Some(|change: ChangeMeta| {
-            controller.apply_change(default_value, change) catch {}
-        }))
+        let local = BoundedVec[FieldFlags].new(1)
+        let _ = local.try_push(flags)
+        let key = unsafe {
+            (*scope.ptr).resets.insert(Some(|change: ChangeMeta| {
+                controller.apply_change(default_value, change) catch {}
+            }))
+        }
         return FieldControl[T] {
             info: info, scope: scope, local: local, controller: controller,
             validate: validate, reset_key: key,
@@ -113,9 +149,11 @@ impl[T] FieldControl[T] {
     pub fn value(self) -> T { return self.controller.value() }
 
     @io
-    pub fn flags(self) -> FieldFlags { return self.local.index_get(0).inherited(self.scope.flags()) }
+    pub fn flags(self) -> FieldFlags { return self.local.iter_get(0).inherited(self.scope.flags()) }
 
-    pub fn set_flags(self, flags: FieldFlags) -> void { let _ = self.local.set(0, flags) }
+    pub fn set_flags(self, flags: FieldFlags) -> void {
+        if let Ok(_) = self.local.replace(0, flags) {}
+    }
 
     @io
     pub fn apply_change(self, value: T, change: ChangeMeta) -> Result[void, String] {
@@ -131,8 +169,8 @@ impl[T] FieldControl[T] {
     @io
     pub fn unmount(self) -> void {
         self.controller.unmount()
-        if self.scope.resets.set(self.reset_key, None) {
-            let _ = self.scope.resets.remove(self.reset_key)
+        if unsafe { (*self.scope.ptr).resets.set(self.reset_key, None) } {
+            let _ = unsafe { (*self.scope.ptr).resets.remove(self.reset_key) }
         }
     }
 
@@ -140,9 +178,8 @@ impl[T] FieldControl[T] {
     @io
     pub fn destroy(self) -> void {
         self.unmount()
-        let local = self.local
         self.controller.destroy()
-        local.destroy()
+        self.local.destroy()
     }
 }
 

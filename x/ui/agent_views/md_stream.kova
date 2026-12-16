@@ -7,10 +7,12 @@ package x.ui.agent_views.md_stream
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
+import std.mem.{PoolMgr}
 import std.text.{byte_at, byte_len}
 import x.ui.effects.{io}
 import x.ui.paragraph_shaper.{ParaByteRange, ParaTextSpan, fnv1a_para_hash}
 import x.ui.surfaces.rich_doc_model.{RichBlockKind, RichDocBlock}
+import x.ui.surfaces.types.{InlineEmbedKind, InlineEmbedSpec}
 
 pub const MAX_ACTIVE_FENCE_LINES: u32 = 48
 
@@ -34,14 +36,14 @@ fn mds_utf8_seq_len(b0: u8) -> u8 {
     return one
 }
 
-fn mds_trailing_incomplete_utf8_vec(buf: Vec[u8]) -> i64 {
+fn mds_trailing_incomplete_utf8_vec(buf: []u8) -> i64 {
     let n = buf.len()
     if n <= 0 { return 0 }
     let max_back = if n < 3 { n } else { 3 }
     let mut back: i64 = 1
     while back <= max_back {
         let idx = n - back
-        let b = buf.index_get(idx)
+        let b = buf[idx]
         if (b & 0xc0) != 0x80 {
             let need = builtin.to[i64](mds_utf8_seq_len(b))
             return if need > back { back } else { 0 }
@@ -104,13 +106,11 @@ fn mds_build_inline_rich_block(
     mut next_embed_id: u32,
 ) -> (RichDocBlock, u32) {
     let n = byte_len(raw_text)
-    let buf = Bytes.owned_with_capacity(if n > 0 { n } else { 16 }) catch {
+    let mut buf = Bytes.try_with_capacity(if n > 0 { n } else { 16 }) catch {
         return (RichDocBlock.paragraph(block_id, raw_text, font_px, immutable, revision), next_embed_id)
     }
-    defer buf.destroy()
     let mut out_bytes: u32 = 0
-    let embeds_tmp = Vec[InlineEmbedTmp].new()
-    defer embeds_tmp.destroy()
+    let mut embeds_tmp = Vec[InlineEmbedTmp].new()
 
     let mut i: i64 = 0
     while i < n {
@@ -169,7 +169,7 @@ fn mds_build_inline_rich_block(
     }
 
     let clean = buf.to_str() catch { "" }
-    let spans = Vec[ParaTextSpan].new()
+    let mut spans = Vec[ParaTextSpan].new()
     if out_bytes > 0 {
         spans.push(ParaTextSpan {
             byte_range: ParaByteRange { start: 0, end: out_bytes },
@@ -178,38 +178,66 @@ fn mds_build_inline_rich_block(
             weight: weight,
         })
     }
-    let mut blk = RichDocBlock {
-        block_id: block_id,
-        kind: kind,
-        text: clean,
-        spans: spans,
-        embeds: Vec.new(),
-        immutable: immutable,
-        revision: revision,
-        content_hash: 0,
-    }
+    let mut embeds = Vec[InlineEmbedSpec].new()
     let mut ei: i64 = 0
     while ei < embeds_tmp.len() {
         let em = embeds_tmp.index_get(ei)
         if em.kind_code == 1 {
-            blk = blk.add_citation_pill(next_embed_id, em.byte_off, em.label, "cite://" + em.label)
+            let char_w: f32 = 7.5
+            let w: f32 = 12.0 + builtin.lossy_to[f32](byte_len(em.label)) * char_w
+            embeds.push(InlineEmbedSpec {
+                embed_id: next_embed_id,
+                byte_offset: em.byte_off,
+                kind: InlineEmbedKind.CitationPill,
+                label: em.label,
+                target_ref: "cite://" + em.label,
+                width: w,
+                ascent: 13.0,
+                descent: 3.0,
+                bg_rgba: 0x1e3a8aff,
+                fg_rgba: 0x93c5fdff,
+            })
         } else {
-            blk = blk.add_inline_math_fallback(next_embed_id, em.byte_off, em.label)
+            let w: f32 = 14.0 + builtin.lossy_to[f32](byte_len(em.label)) * 7.8
+            embeds.push(InlineEmbedSpec {
+                embed_id: next_embed_id,
+                byte_offset: em.byte_off,
+                kind: InlineEmbedKind.MathInlineFallback,
+                label: em.label,
+                target_ref: "",
+                width: w,
+                ascent: 13.5,
+                descent: 3.5,
+                bg_rgba: 0x312e81ff,
+                fg_rgba: 0xe0e7ffff,
+            })
         }
         next_embed_id = next_embed_id + 1
         ei = ei + 1
     }
-    if immutable {
-        blk.content_hash = fnv1a_para_hash(clean) ^ (builtin.to[u64](builtin.lossy_to[u32](embeds_tmp.len())) << 40)
+    let chash: u64 = if immutable {
+        fnv1a_para_hash(clean) ^ (builtin.to[u64](builtin.lossy_to[u32](embeds_tmp.len())) << 40)
+    } else {
+        0
     }
-    return (blk, next_embed_id)
+    let blk = RichDocBlock {
+        block_id: block_id,
+        kind: kind,
+        text: clean,
+        spans: move spans,
+        embeds: move embeds,
+        immutable: immutable,
+        revision: revision,
+        content_hash: chash,
+    }
+    return (move blk, next_embed_id)
 }
 
 // str_v layout: [0] line_buf, [1] fence_lang, [2] fence_acc, [3] math_acc, [4] para_acc
 // fs layout: [0] body_font_px, [1] mono_font_px
 // us layout: [0] next_block_id, [1] next_embed_id, [2] mode, [3] fence_char,
 //            [4] fence_lines, [5] thinking_slot_key, [6] thinking_lines, [7] revision, [8] alive
-pub struct KovaStreamMarkdown {
+struct KovaStreamMarkdownInner {
     carry: Vec[u8],
     str_v: Vec[String],
     blocks_v: Vec[RichDocBlock],
@@ -217,19 +245,84 @@ pub struct KovaStreamMarkdown {
     us: Vec[u64],
 }
 
+fn mds_tail_meta(blocks: Vec[RichDocBlock]) -> (bool, bool, u64, u8) {
+    let n = blocks.len()
+    if n <= 0 { return (false, true, 0, 0) }
+    if let Some(s) = blocks.get(n - 1) {
+        let ktag: u8 = match s[0].kind {
+            .Paragraph => 1,
+            .CodeFence(_l, _c) => 2,
+            _ => 0,
+        }
+        return (true, s[0].immutable, s[0].block_id, ktag)
+    }
+    return (false, true, 0, 0)
+}
+
+fn mds_count_immutable(blocks: Vec[RichDocBlock]) -> i64 {
+    let mut cnt: i64 = 0
+    let mut i: i64 = 0
+    while i < blocks.len() {
+        if let Some(s) = blocks.get(i) {
+            if s[0].immutable { cnt = cnt + 1 }
+        }
+        i = i + 1
+    }
+    return cnt
+}
+
+fn mds_clone_blocks(blocks: Vec[RichDocBlock]) -> Vec[RichDocBlock] {
+    let mut out = Vec[RichDocBlock].with_capacity(blocks.len())
+    let mut i: i64 = 0
+    while i < blocks.len() {
+        if let Some(s) = blocks.get(i) {
+            let mut sp = Vec[ParaTextSpan].with_capacity(s[0].spans.len())
+            let mut si: i64 = 0
+            while si < s[0].spans.len() {
+                sp.push(s[0].spans.index_get(si))
+                si += 1
+            }
+            let mut em = Vec[InlineEmbedSpec].with_capacity(s[0].embeds.len())
+            let mut ei: i64 = 0
+            while ei < s[0].embeds.len() {
+                em.push(s[0].embeds.index_get(ei))
+                ei += 1
+            }
+            out.push(RichDocBlock {
+                block_id: s[0].block_id,
+                kind: s[0].kind,
+                text: s[0].text,
+                spans: move sp,
+                embeds: move em,
+                immutable: s[0].immutable,
+                revision: s[0].revision,
+                content_hash: s[0].content_hash,
+                ax_key: s[0].ax_key,
+            })
+        }
+        i += 1
+    }
+    return move out
+}
+
+pub struct KovaStreamMarkdown {
+    pool: PoolMgr,
+    ptr: *mut KovaStreamMarkdownInner,
+}
+
 impl KovaStreamMarkdown {
     @io
     pub fn create(body_font_px: f32, mono_font_px: f32) -> KovaStreamMarkdown {
-        let str_v = Vec[String].with_capacity(5)
+        let mut str_v = Vec[String].with_capacity(5)
         str_v.push("")
         str_v.push("")
         str_v.push("")
         str_v.push("")
         str_v.push("")
-        let fs = Vec[f32].with_capacity(2)
+        let mut fs = Vec[f32].with_capacity(2)
         fs.push(if body_font_px > 6.0 { body_font_px } else { 14.0 })
         fs.push(if mono_font_px > 6.0 { mono_font_px } else { 13.0 })
-        let us = Vec[u64].with_capacity(9)
+        let mut us = Vec[u64].with_capacity(9)
         us.push(1)
         us.push(1)
         us.push(0)
@@ -239,141 +332,123 @@ impl KovaStreamMarkdown {
         us.push(0)
         us.push(0)
         us.push(1)
-        return KovaStreamMarkdown {
-            carry: Vec[u8].with_capacity(4),
-            str_v: str_v,
-            blocks_v: Vec[RichDocBlock].new(),
-            fs: fs,
-            us: us,
+        let pool = PoolMgr.new(sizeof[KovaStreamMarkdownInner](), 1)
+        let slot = pool.alloc_slot()
+        let p = unsafe { ptr.from_addr[*mut KovaStreamMarkdownInner](builtin.lossy_to[usize](slot)) }
+        unsafe {
+            *p = KovaStreamMarkdownInner {
+                carry: Vec[u8].with_capacity(4),
+                str_v: move str_v,
+                blocks_v: Vec[RichDocBlock].new(),
+                fs: move fs,
+                us: move us,
+            }
         }
+        return KovaStreamMarkdown { pool: pool, ptr: p }
     }
 
     @io
     pub fn destroy(self) -> void {
-        let carry = self.carry
-        let str_v = self.str_v
-        let blks = self.blocks_v
-        let fs = self.fs
-        let us = self.us
-        if us.len() >= 9 && us.index_get(8) != 0 {
-            let _ = us.set(8, 0)
-            let mut i: i64 = 0
-            while i < blks.len() {
-                blks.index_get(i).destroy()
-                i = i + 1
-            }
-            blks.destroy()
-            carry.destroy()
-            str_v.destroy()
+        if builtin.addr(self.ptr) != 0 {
+            unsafe { builtin.drop_in_place[KovaStreamMarkdownInner](*self.ptr) }
         }
-        fs.destroy()
-        us.destroy()
+        unsafe { self.pool.destroy() }
     }
 
     fn alloc_block_id(self) -> u64 {
-        let id = self.us.index_get(0)
-        let _ = self.us.set(0, id + 1)
+        let id = (unsafe { (*self.ptr).us }).index_get(0)
+        let _ = (unsafe { (*self.ptr).us }).set(0, id + 1)
         return id
     }
 
     fn bump_rev(self) -> u32 {
-        let r = builtin.lossy_to[u32](self.us.index_get(7) + 1)
-        let _ = self.us.set(7, builtin.to[u64](r))
+        let r = builtin.lossy_to[u32]((unsafe { (*self.ptr).us }).index_get(7) + 1)
+        let _ = (unsafe { (*self.ptr).us }).set(7, builtin.to[u64](r))
         return r
     }
 
-    fn replace_or_push_tail(self, blk: RichDocBlock, replace_mutable_tail: bool) -> void {
-        let n = self.blocks_v.len()
-        if replace_mutable_tail && n > 0 {
-            let last = self.blocks_v.index_get(n - 1)
-            if !last.immutable && last.block_id == blk.block_id {
-                last.destroy()
-                let _ = self.blocks_v.set(n - 1, blk)
-                return
-            }
+    fn replace_or_push_tail(self, move blk: RichDocBlock, replace_mutable_tail: bool) -> void {
+        let (has_tail, tail_imm, tail_bid, _) = mds_tail_meta(unsafe { (*self.ptr).blocks_v })
+        if replace_mutable_tail && has_tail && !tail_imm && tail_bid == blk.block_id {
+            let _ = unsafe { (*self.ptr).blocks_v.pop() }
         }
-        self.blocks_v.push(blk)
+        unsafe { (*self.ptr).blocks_v.push(move blk) }
     }
 
     fn drop_unsealed_tail(self) -> void {
-        let n = self.blocks_v.len()
-        if n > 0 && !self.blocks_v.index_get(n - 1).immutable {
-            if let Some(old_blk) = self.blocks_v.pop() {
-                old_blk.destroy()
-            }
+        let (has_tail, tail_imm, _, _) = mds_tail_meta(unsafe { (*self.ptr).blocks_v })
+        if has_tail && !tail_imm {
+            let _ = unsafe { (*self.ptr).blocks_v.pop() }
         }
     }
 
     fn flush_paragraph(self, seal: bool) -> void {
-        let para_acc = self.str_v.index_get(4)
+        let para_acc = unsafe { (*self.ptr).str_v.index_get(4) }
         if byte_len(para_acc) == 0 {
             if seal { self.drop_unsealed_tail() }
             return
         }
         let rev = self.bump_rev()
-        let n = self.blocks_v.len()
-        let reuse_tail = n > 0 && !self.blocks_v.index_get(n - 1).immutable &&
-                         match self.blocks_v.index_get(n - 1).kind { .Paragraph => true, _ => false }
+        let (has_tail, tail_imm, tail_bid, tail_kind) = mds_tail_meta(unsafe { (*self.ptr).blocks_v })
+        let reuse_tail = has_tail && !tail_imm && tail_kind == 1
         let bid = if reuse_tail {
-            self.blocks_v.index_get(n - 1).block_id
+            tail_bid
         } else {
             self.alloc_block_id()
         }
-        let next_eid0 = builtin.lossy_to[u32](self.us.index_get(1))
-        let (blk, next_eid) = mds_build_inline_rich_block(
-            bid, RichBlockKind.Paragraph, para_acc, self.fs.index_get(0), 400, seal, rev, next_eid0,
+        let next_eid0 = builtin.lossy_to[u32](unsafe { (*self.ptr).us.index_get(1) })
+        let (move blk, next_eid) = mds_build_inline_rich_block(
+            bid, RichBlockKind.Paragraph, para_acc, unsafe { (*self.ptr).fs.index_get(0) }, 400, seal, rev, next_eid0,
         )
-        let _ = self.us.set(1, builtin.to[u64](next_eid))
-        self.replace_or_push_tail(blk, reuse_tail)
+        let _ = unsafe { (*self.ptr).us.set(1, builtin.to[u64](next_eid)) }
+        self.replace_or_push_tail(move blk, reuse_tail)
         if seal {
-            let _ = self.str_v.set(4, "")
+            let _ = unsafe { (*self.ptr).str_v.set(4, "") }
         }
     }
 
     fn sync_active_fence(self, seal: bool) -> void {
-        let fence_acc = self.str_v.index_get(2)
-        let fence_lines = builtin.lossy_to[u32](self.us.index_get(4))
-        if seal && byte_len(fence_acc) == 0 && fence_lines == 0 && self.blocks_v.len() > 0 {
-            let last = self.blocks_v.index_get(self.blocks_v.len() - 1)
-            if last.immutable { return }
+        let fence_acc = unsafe { (*self.ptr).str_v.index_get(2) }
+        let fence_lines = builtin.lossy_to[u32](unsafe { (*self.ptr).us.index_get(4) })
+        let (has_tail, tail_imm, tail_bid, tail_kind) = mds_tail_meta(unsafe { (*self.ptr).blocks_v })
+        if seal && byte_len(fence_acc) == 0 && fence_lines == 0 && has_tail {
+            if tail_imm { return }
             self.drop_unsealed_tail()
             return
         }
         let rev = self.bump_rev()
-        let n = self.blocks_v.len()
-        let reuse_tail = n > 0 && !self.blocks_v.index_get(n - 1).immutable &&
-                         match self.blocks_v.index_get(n - 1).kind { .CodeFence(_l, _c) => true, _ => false }
+        let reuse_tail = has_tail && !tail_imm && tail_kind == 2
         let bid = if reuse_tail {
-            self.blocks_v.index_get(n - 1).block_id
+            tail_bid
         } else {
             self.alloc_block_id()
         }
-        let blk = RichDocBlock.code_fence(bid, self.str_v.index_get(1), fence_acc, seal, self.fs.index_get(1), rev)
-        self.replace_or_push_tail(blk, reuse_tail)
+        let blk = RichDocBlock.code_fence(bid, unsafe { (*self.ptr).str_v.index_get(1) }, fence_acc, seal, unsafe { (*self.ptr).fs.index_get(1) }, rev)
+        self.replace_or_push_tail(move blk, reuse_tail)
         if seal {
-            let _ = self.str_v.set(2, "")
-            let _ = self.us.set(4, 0)
+            let _ = unsafe { (*self.ptr).str_v.set(2, "") }
+            let _ = unsafe { (*self.ptr).us.set(4, 0) }
         }
     }
 
     fn process_complete_line(self, raw_line: String) -> void {
         let line = mds_trim_cr(raw_line)
         let llen = byte_len(line)
-        let mode = self.us.index_get(2)
+        let mode = (unsafe { (*self.ptr).us }).index_get(2)
 
         if mode == 1 {
-            let fc = builtin.lossy_to[i64](self.us.index_get(3))
+            let fc = builtin.lossy_to[i64]((unsafe { (*self.ptr).us }).index_get(3))
             if llen >= 3 && byte_at(line, 0) == fc && byte_at(line, 1) == fc && byte_at(line, 2) == fc {
                 self.sync_active_fence(true)
-                let _ = self.us.set(2, 0)
-                let _ = self.str_v.set(1, "")
+                let _ = (unsafe { (*self.ptr).us }).set(2, 0)
+                let _ = (unsafe { (*self.ptr).str_v }).set(1, "")
                 return
             }
-            let cur_acc = self.str_v.index_get(2)
+            let cur_acc = (unsafe { (*self.ptr).str_v }).index_get(2)
             let next_acc = if byte_len(cur_acc) > 0 { cur_acc + "\n" + line } else { line }
-            let _ = self.str_v.set(2, next_acc)
-            let next_fl = builtin.lossy_to[u32](self.us.index_get(4)) + 1
-            let _ = self.us.set(4, builtin.to[u64](next_fl))
+            let _ = (unsafe { (*self.ptr).str_v }).set(2, next_acc)
+            let next_fl = builtin.lossy_to[u32]((unsafe { (*self.ptr).us }).index_get(4)) + 1
+            let _ = (unsafe { (*self.ptr).us }).set(4, builtin.to[u64](next_fl))
             if next_fl >= MAX_ACTIVE_FENCE_LINES {
                 self.sync_active_fence(true)
             } else {
@@ -386,22 +461,22 @@ impl KovaStreamMarkdown {
             if mds_starts_with(line, "$$") {
                 let rev = self.bump_rev()
                 let bid = self.alloc_block_id()
-                self.blocks_v.push(RichDocBlock.math_fallback(bid, self.str_v.index_get(3), self.fs.index_get(1), true, rev))
-                let _ = self.str_v.set(3, "")
-                let _ = self.us.set(2, 0)
+                unsafe { (*self.ptr).blocks_v.push(RichDocBlock.math_fallback(bid, (unsafe { (*self.ptr).str_v }).index_get(3), (unsafe { (*self.ptr).fs }).index_get(1), true, rev)) }
+                let _ = (unsafe { (*self.ptr).str_v }).set(3, "")
+                let _ = (unsafe { (*self.ptr).us }).set(2, 0)
                 return
             }
-            let cur_m = self.str_v.index_get(3)
-            let _ = self.str_v.set(3, if byte_len(cur_m) > 0 { cur_m + "\n" + line } else { line })
+            let cur_m = (unsafe { (*self.ptr).str_v }).index_get(3)
+            let _ = (unsafe { (*self.ptr).str_v }).set(3, if byte_len(cur_m) > 0 { cur_m + "\n" + line } else { line })
             return
         }
 
         if mode == 3 {
             if mds_starts_with(line, "</thinking>") {
-                let _ = self.us.set(2, 0)
+                let _ = (unsafe { (*self.ptr).us }).set(2, 0)
                 return
             }
-            let _ = self.us.set(6, self.us.index_get(6) + 1)
+            let _ = (unsafe { (*self.ptr).us }).set(6, (unsafe { (*self.ptr).us }).index_get(6) + 1)
             return
         }
 
@@ -414,11 +489,12 @@ impl KovaStreamMarkdown {
             self.flush_paragraph(true)
             let bid = self.alloc_block_id()
             let skey: u64 = 0x74686b00 + bid
-            let _ = self.us.set(5, skey)
-            let _ = self.us.set(6, 0)
-            self.blocks_v.push(RichDocBlock.custom_slot(bid, skey, "thinking", 44.0))
+            let skey_slot: u64 = skey
+            let _ = (unsafe { (*self.ptr).us }).set(5, skey)
+            let _ = (unsafe { (*self.ptr).us }).set(6, 0)
+            unsafe { (*self.ptr).blocks_v.push(RichDocBlock.custom_slot(bid, skey_slot, "thinking", 44.0)) }
             if !mds_starts_with(line, "<thinking></thinking>") {
-                let _ = self.us.set(2, 3)
+                let _ = (unsafe { (*self.ptr).us }).set(2, 3)
             }
             return
         }
@@ -426,11 +502,11 @@ impl KovaStreamMarkdown {
         if llen >= 3 && ((byte_at(line, 0) == 96 && byte_at(line, 1) == 96 && byte_at(line, 2) == 96) ||
                          (byte_at(line, 0) == 126 && byte_at(line, 1) == 126 && byte_at(line, 2) == 126)) {
             self.flush_paragraph(true)
-            let _ = self.us.set(2, 1)
-            let _ = self.us.set(3, builtin.lossy_to[u64](byte_at(line, 0)))
-            let _ = self.str_v.set(1, mds_slice_str(line, 3, llen))
-            let _ = self.str_v.set(2, "")
-            let _ = self.us.set(4, 0)
+            let _ = (unsafe { (*self.ptr).us }).set(2, 1)
+            let _ = (unsafe { (*self.ptr).us }).set(3, builtin.lossy_to[u64](byte_at(line, 0)))
+            let _ = (unsafe { (*self.ptr).str_v }).set(1, mds_slice_str(line, 3, llen))
+            let _ = (unsafe { (*self.ptr).str_v }).set(2, "")
+            let _ = (unsafe { (*self.ptr).us }).set(4, 0)
             return
         }
 
@@ -439,10 +515,10 @@ impl KovaStreamMarkdown {
             if llen > 4 && byte_at(line, llen - 1) == 36 && byte_at(line, llen - 2) == 36 {
                 let expr = mds_slice_str(line, 2, llen - 2)
                 let bid = self.alloc_block_id()
-                self.blocks_v.push(RichDocBlock.math_fallback(bid, expr, self.fs.index_get(1), true, 1))
+                unsafe { (*self.ptr).blocks_v.push(RichDocBlock.math_fallback(bid, expr, (unsafe { (*self.ptr).fs }).index_get(1), true, 1)) }
             } else {
-                let _ = self.us.set(2, 2)
-                let _ = self.str_v.set(3, "")
+                let _ = (unsafe { (*self.ptr).us }).set(2, 2)
+                let _ = (unsafe { (*self.ptr).str_v }).set(3, "")
             }
             return
         }
@@ -450,7 +526,7 @@ impl KovaStreamMarkdown {
         if mds_is_thematic_break(line) {
             self.flush_paragraph(true)
             let bid = self.alloc_block_id()
-            self.blocks_v.push(RichDocBlock {
+            (unsafe { (*self.ptr).blocks_v }).push(RichDocBlock {
                 block_id: bid,
                 kind: RichBlockKind.ThematicBreak,
                 text: "",
@@ -474,12 +550,12 @@ impl KovaStreamMarkdown {
                 let lvl = builtin.lossy_to[u8](hashes)
                 let scale: f32 = if lvl == 1 { 1.65 } else if lvl == 2 { 1.4 } else if lvl == 3 { 1.2 } else { 1.08 }
                 let bid = self.alloc_block_id()
-                let next_eid0 = builtin.lossy_to[u32](self.us.index_get(1))
-                let (blk, next_eid) = mds_build_inline_rich_block(
-                    bid, RichBlockKind.Heading { level: lvl }, htext, self.fs.index_get(0) * scale, 700, true, 1, next_eid0,
+                let next_eid0 = builtin.lossy_to[u32]((unsafe { (*self.ptr).us }).index_get(1))
+                let (move blk, next_eid) = mds_build_inline_rich_block(
+                    bid, RichBlockKind.Heading { level: lvl }, htext, (unsafe { (*self.ptr).fs }).index_get(0) * scale, 700, true, 1, next_eid0,
                 )
-                let _ = self.us.set(1, builtin.to[u64](next_eid))
-                self.blocks_v.push(blk)
+                let _ = (unsafe { (*self.ptr).us }).set(1, builtin.to[u64](next_eid))
+                unsafe { (*self.ptr).blocks_v.push(move blk) }
                 return
             }
         }
@@ -489,12 +565,12 @@ impl KovaStreamMarkdown {
             let start_off: i64 = if llen > 1 && byte_at(line, 1) == 32 { 2 } else { 1 }
             let qtext = mds_slice_str(line, start_off, llen)
             let bid = self.alloc_block_id()
-            let next_eid0 = builtin.lossy_to[u32](self.us.index_get(1))
-            let (blk, next_eid) = mds_build_inline_rich_block(
-                bid, RichBlockKind.BlockQuote { depth: 1 }, qtext, self.fs.index_get(0), 400, true, 1, next_eid0,
+            let next_eid0 = builtin.lossy_to[u32]((unsafe { (*self.ptr).us }).index_get(1))
+            let (move blk, next_eid) = mds_build_inline_rich_block(
+                bid, RichBlockKind.BlockQuote { depth: 1 }, qtext, (unsafe { (*self.ptr).fs }).index_get(0), 400, true, 1, next_eid0,
             )
-            let _ = self.us.set(1, builtin.to[u64](next_eid))
-            self.blocks_v.push(blk)
+            let _ = (unsafe { (*self.ptr).us }).set(1, builtin.to[u64](next_eid))
+            unsafe { (*self.ptr).blocks_v.push(move blk) }
             return
         }
 
@@ -509,19 +585,19 @@ impl KovaStreamMarkdown {
             }
             let ltext = "• " + mds_slice_str(line, content_off, llen)
             let bid = self.alloc_block_id()
-            let next_eid0 = builtin.lossy_to[u32](self.us.index_get(1))
-            let (blk, next_eid) = mds_build_inline_rich_block(
+            let next_eid0 = builtin.lossy_to[u32]((unsafe { (*self.ptr).us }).index_get(1))
+            let (move blk, next_eid) = mds_build_inline_rich_block(
                 bid,
                 RichBlockKind.ListItem { ordered: false, ordinal: 0, depth: 0, checked: checked },
                 ltext,
-                self.fs.index_get(0),
+                (unsafe { (*self.ptr).fs }).index_get(0),
                 400,
                 true,
                 1,
                 next_eid0,
             )
-            let _ = self.us.set(1, builtin.to[u64](next_eid))
-            self.blocks_v.push(blk)
+            let _ = (unsafe { (*self.ptr).us }).set(1, builtin.to[u64](next_eid))
+            unsafe { (*self.ptr).blocks_v.push(move blk) }
             return
         }
 
@@ -535,60 +611,60 @@ impl KovaStreamMarkdown {
                 k = k + 1
             }
             let bid = self.alloc_block_id()
-            let next_eid0 = builtin.lossy_to[u32](self.us.index_get(1))
-            let (blk, next_eid) = mds_build_inline_rich_block(
+            let next_eid0 = builtin.lossy_to[u32]((unsafe { (*self.ptr).us }).index_get(1))
+            let (move blk, next_eid) = mds_build_inline_rich_block(
                 bid,
                 RichBlockKind.TableRow { is_header: false, col_count: if cols == 0 { one_u8 } else { cols } },
                 line,
-                self.fs.index_get(1),
+                (unsafe { (*self.ptr).fs }).index_get(1),
                 400,
                 true,
                 1,
                 next_eid0,
             )
-            let _ = self.us.set(1, builtin.to[u64](next_eid))
-            self.blocks_v.push(blk)
+            let _ = (unsafe { (*self.ptr).us }).set(1, builtin.to[u64](next_eid))
+            unsafe { (*self.ptr).blocks_v.push(move blk) }
             return
         }
 
-        let cur_p = self.str_v.index_get(4)
-        let _ = self.str_v.set(4, if byte_len(cur_p) > 0 { cur_p + " " + line } else { line })
+        let cur_p = (unsafe { (*self.ptr).str_v }).index_get(4)
+        let _ = (unsafe { (*self.ptr).str_v }).set(4, if byte_len(cur_p) > 0 { cur_p + " " + line } else { line })
         self.flush_paragraph(false)
     }
 
     fn refresh_live_partial_line(self) -> void {
-        let line_buf = self.str_v.index_get(0)
+        let line_buf = (unsafe { (*self.ptr).str_v }).index_get(0)
         if byte_len(line_buf) == 0 { return }
-        let mode = self.us.index_get(2)
+        let mode = (unsafe { (*self.ptr).us }).index_get(2)
         if mode == 0 {
-            let saved = self.str_v.index_get(4)
+            let saved = (unsafe { (*self.ptr).str_v }).index_get(4)
             let preview = if byte_len(saved) > 0 {
                 saved + " " + mds_trim_cr(line_buf)
             } else {
                 mds_trim_cr(line_buf)
             }
             if byte_len(preview) > 0 {
-                let _ = self.str_v.set(4, preview)
+                let _ = (unsafe { (*self.ptr).str_v }).set(4, preview)
                 self.flush_paragraph(false)
-                let _ = self.str_v.set(4, saved)
+                let _ = (unsafe { (*self.ptr).str_v }).set(4, saved)
             }
         } else if mode == 1 {
-            let saved_f = self.str_v.index_get(2)
+            let saved_f = (unsafe { (*self.ptr).str_v }).index_get(2)
             let preview_f = if byte_len(saved_f) > 0 { saved_f + "\n" + mds_trim_cr(line_buf) } else { mds_trim_cr(line_buf) }
-            let _ = self.str_v.set(2, preview_f)
+            let _ = (unsafe { (*self.ptr).str_v }).set(2, preview_f)
             self.sync_active_fence(false)
-            let _ = self.str_v.set(2, saved_f)
+            let _ = (unsafe { (*self.ptr).str_v }).set(2, saved_f)
         }
     }
 
-    fn ingest_merged_bytes(self, merged: Vec[u8]) -> void {
+    fn ingest_merged_bytes(self, move merged: Vec[u8]) -> void {
         let total = merged.len()
-        let rem = mds_trailing_incomplete_utf8_vec(merged)
+        let rem = mds_trailing_incomplete_utf8_vec(merged.as_slice())
         let valid_n = total - rem
-        self.carry.clear()
+        unsafe { (*self.ptr).carry.clear() }
         let mut ri: i64 = 0
         while ri < rem {
-            self.carry.push(merged.index_get(valid_n + ri))
+            unsafe { (*self.ptr).carry.push(merged.index_get(valid_n + ri)) }
             ri = ri + 1
         }
         if valid_n <= 0 { return }
@@ -597,9 +673,9 @@ impl KovaStreamMarkdown {
         let mut pos: i64 = 0
         while pos < valid_n {
             if merged.index_get(pos) == 10 {
-                let line_prefix = self.str_v.index_get(0)
+                let line_prefix = (unsafe { (*self.ptr).str_v }).index_get(0)
                 let lp_len = byte_len(line_prefix)
-                let b_acc = Bytes.owned_with_capacity(lp_len + (pos - seg_start) + 4) catch { return }
+                let mut b_acc = Bytes.try_with_capacity(lp_len + (pos - seg_start) + 4) catch { return }
                 let mut pi: i64 = 0
                 while pi < lp_len {
                     b_acc.push_byte(builtin.lossy_to[u8](byte_at(line_prefix, pi))) catch {}
@@ -611,8 +687,8 @@ impl KovaStreamMarkdown {
                     k = k + 1
                 }
                 let full_line = b_acc.to_str() catch { "" }
-                b_acc.destroy()
-                let _ = self.str_v.set(0, "")
+                b_acc.drop()
+                let _ = (unsafe { (*self.ptr).str_v }).set(0, "")
                 self.process_complete_line(full_line)
                 seg_start = pos + 1
             }
@@ -620,9 +696,9 @@ impl KovaStreamMarkdown {
         }
 
         if seg_start < valid_n {
-            let line_prefix = self.str_v.index_get(0)
+            let line_prefix = (unsafe { (*self.ptr).str_v }).index_get(0)
             let lp_len = byte_len(line_prefix)
-            let b_tail = Bytes.owned_with_capacity(lp_len + (valid_n - seg_start) + 4) catch { return }
+            let mut b_tail = Bytes.try_with_capacity(lp_len + (valid_n - seg_start) + 4) catch { return }
             let mut pi: i64 = 0
             while pi < lp_len {
                 b_tail.push_byte(builtin.lossy_to[u8](byte_at(line_prefix, pi))) catch {}
@@ -634,8 +710,8 @@ impl KovaStreamMarkdown {
                 k = k + 1
             }
             let tail_str = b_tail.to_str() catch { "" }
-            b_tail.destroy()
-            let _ = self.str_v.set(0, tail_str)
+            b_tail.drop()
+            let _ = (unsafe { (*self.ptr).str_v }).set(0, tail_str)
         }
         self.refresh_live_partial_line()
     }
@@ -644,11 +720,10 @@ impl KovaStreamMarkdown {
     @io
     pub fn feed_slice(self, chunk: []u8) -> void {
         if chunk.len() <= 0 { return }
-        let merged = Vec[u8].with_capacity(self.carry.len() + chunk.len())
-        defer merged.destroy()
+        let mut merged = Vec[u8].with_capacity((unsafe { (*self.ptr).carry }).len() + chunk.len())
         let mut ci: i64 = 0
-        while ci < self.carry.len() {
-            merged.push(self.carry.index_get(ci))
+        while ci < (unsafe { (*self.ptr).carry }).len() {
+            merged.push((unsafe { (*self.ptr).carry }).index_get(ci))
             ci = ci + 1
         }
         let mut i: i64 = 0
@@ -656,18 +731,17 @@ impl KovaStreamMarkdown {
             merged.push(chunk[i])
             i = i + 1
         }
-        self.ingest_merged_bytes(merged)
+        self.ingest_merged_bytes(move merged)
     }
 
     /// Raw pointer + length streaming entry point compatible with network ring buffers.
     @io
     pub fn feed_bytes(self, chunk_ptr: usize, chunk_len: i64) -> void {
         if chunk_ptr == 0 || chunk_len <= 0 { return }
-        let merged = Vec[u8].with_capacity(self.carry.len() + chunk_len)
-        defer merged.destroy()
+        let mut merged = Vec[u8].with_capacity((unsafe { (*self.ptr).carry }).len() + chunk_len)
         let mut ci: i64 = 0
-        while ci < self.carry.len() {
-            merged.push(self.carry.index_get(ci))
+        while ci < (unsafe { (*self.ptr).carry }).len() {
+            merged.push((unsafe { (*self.ptr).carry }).index_get(ci))
             ci = ci + 1
         }
         let mut i: i64 = 0
@@ -676,18 +750,17 @@ impl KovaStreamMarkdown {
             merged.push(b)
             i = i + 1
         }
-        self.ingest_merged_bytes(merged)
+        self.ingest_merged_bytes(move merged)
     }
 
     @io
     pub fn feed_str(self, chunk: String) -> void {
         let n = byte_len(chunk)
         if n <= 0 { return }
-        let merged = Vec[u8].with_capacity(self.carry.len() + n)
-        defer merged.destroy()
+        let mut merged = Vec[u8].with_capacity((unsafe { (*self.ptr).carry }).len() + n)
         let mut ci: i64 = 0
-        while ci < self.carry.len() {
-            merged.push(self.carry.index_get(ci))
+        while ci < (unsafe { (*self.ptr).carry }).len() {
+            merged.push((unsafe { (*self.ptr).carry }).index_get(ci))
             ci = ci + 1
         }
         let mut i: i64 = 0
@@ -695,55 +768,50 @@ impl KovaStreamMarkdown {
             merged.push(builtin.lossy_to[u8](byte_at(chunk, i)))
             i = i + 1
         }
-        self.ingest_merged_bytes(merged)
+        self.ingest_merged_bytes(move merged)
     }
 
     /// Flushes any trailing partial line and seals all remaining open blocks as `immutable = true`.
     @io
     pub fn finalize(self) -> void {
-        self.carry.clear()
-        let line_buf = self.str_v.index_get(0)
+        unsafe { (*self.ptr).carry.clear() }
+        let line_buf = (unsafe { (*self.ptr).str_v }).index_get(0)
         if byte_len(line_buf) > 0 {
-            let _ = self.str_v.set(0, "")
+            let _ = (unsafe { (*self.ptr).str_v }).set(0, "")
             self.process_complete_line(line_buf)
         }
-        let mode = self.us.index_get(2)
+        let mode = (unsafe { (*self.ptr).us }).index_get(2)
         if mode == 1 {
-            let fence_acc = self.str_v.index_get(2)
-            if byte_len(fence_acc) > 0 || (self.blocks_v.len() > 0 && !self.blocks_v.index_get(self.blocks_v.len() - 1).immutable) {
+            let fence_acc = (unsafe { (*self.ptr).str_v }).index_get(2)
+            let (has_tail_f, tail_imm_f, _, _) = mds_tail_meta((unsafe { (*self.ptr).blocks_v }))
+            if byte_len(fence_acc) > 0 || (has_tail_f && !tail_imm_f) {
                 self.sync_active_fence(true)
             }
-            let _ = self.us.set(2, 0)
+            let _ = (unsafe { (*self.ptr).us }).set(2, 0)
         } else if mode == 2 {
             let rev = self.bump_rev()
             let bid = self.alloc_block_id()
-            self.blocks_v.push(RichDocBlock.math_fallback(bid, self.str_v.index_get(3), self.fs.index_get(1), true, rev))
-            let _ = self.str_v.set(3, "")
-            let _ = self.us.set(2, 0)
+            unsafe { (*self.ptr).blocks_v.push(RichDocBlock.math_fallback(bid, (unsafe { (*self.ptr).str_v }).index_get(3), (unsafe { (*self.ptr).fs }).index_get(1), true, rev)) }
+            let _ = (unsafe { (*self.ptr).str_v }).set(3, "")
+            let _ = (unsafe { (*self.ptr).us }).set(2, 0)
         } else {
             self.flush_paragraph(true)
         }
     }
 
     pub fn blocks(self) -> Vec[RichDocBlock] {
-        return self.blocks_v
+        return mds_clone_blocks(unsafe { (*self.ptr).blocks_v })
     }
 
     pub fn block_count(self) -> i64 {
-        return self.blocks_v.len()
+        return unsafe { (*self.ptr).blocks_v.len() }
     }
 
     pub fn carry_len(self) -> u8 {
-        return builtin.lossy_to[u8](self.carry.len())
+        return builtin.lossy_to[u8](unsafe { (*self.ptr).carry.len() })
     }
 
     pub fn immutable_block_count(self) -> i64 {
-        let mut cnt: i64 = 0
-        let mut i: i64 = 0
-        while i < self.blocks_v.len() {
-            if self.blocks_v.index_get(i).immutable { cnt = cnt + 1 }
-            i = i + 1
-        }
-        return cnt
+        return mds_count_immutable(unsafe { (*self.ptr).blocks_v })
     }
 }

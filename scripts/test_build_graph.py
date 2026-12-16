@@ -49,7 +49,8 @@ add_custom_command(TARGET probe POST_BUILD COMMAND "${CMAKE_COMMAND}" -E touch n
 """)
         for native in (False, True):
             args = [] if native else ["-Dnative=false"]
-            subprocess.run(["kova", "build", "--release", *args], cwd=root, check=True, timeout=180)
+            compiler = os.environ.get("KOVA_BIN", "kova")
+            subprocess.run([compiler, "build", "--release", *args], cwd=root, check=True, timeout=180)
             for name in TOOLS:
                 exe = name + (".exe" if os.name == "nt" else "")
                 subprocess.run([root / "kova-out/bin" / exe], cwd=root, check=True, timeout=10)

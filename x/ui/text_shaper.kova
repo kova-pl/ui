@@ -7,7 +7,8 @@
 
 package x.ui.text_shaper
 
-import std.collections.{SlotKey, SlotMap, Vec}
+import std.collections.{BoundedVec, Vec}
+import std.mem.{PoolMgr}
 import x.ui.effects.{io}
 import x.ui.{
     FontCacheKey,
@@ -77,20 +78,13 @@ pub struct ShapedRun {
 
 impl ShapedRun {
     @io
-    pub fn destroy(self) -> void {
-        let c = self.clusters
-        c.destroy()
+    pub fn destroy(move self) -> void {
     }
 }
 
 @io
-pub fn destroy_shaped_runs(runs: Vec[ShapedRun]) -> void {
-    let mut i: i64 = 0
-    while i < runs.len() {
-        runs.index_get(i).destroy()
-        i = i + 1
-    }
-    runs.destroy()
+pub fn destroy_shaped_runs(move runs: Vec[ShapedRun]) -> void {
+    runs.drop()
 }
 
 /// Optional slow-path callback invoked strictly for `ComplexOrBidi` byte spans `[byte_start .. byte_end)`.
@@ -186,8 +180,7 @@ pub fn classify_text_fast_path(text: String) -> TextFastPathProbe {
     }
 }
 
-struct TextShaperState {
-    font: FontInstance,
+struct TextShaperCounters {
     policy: ComplexScriptPolicy,
     slow_hook: Option[SlowPathShaperFn],
     fast_path_calls: u64,
@@ -195,9 +188,14 @@ struct TextShaperState {
     degraded_complex_runs: u64,
 }
 
+struct TextShaperInner {
+    font: FontInstance,
+    counters: BoundedVec[TextShaperCounters],
+}
+
 pub struct TextShaper {
-    store: SlotMap[TextShaperState],
-    key: SlotKey,
+    pool: PoolMgr,
+    ptr: *mut TextShaperInner,
 }
 
 impl TextShaper {
@@ -214,42 +212,49 @@ impl TextShaper {
         policy: ComplexScriptPolicy,
         slow_hook: Option[SlowPathShaperFn],
     ) -> TextShaper {
-        let store = SlotMap[TextShaperState].with_capacity(1)
-        let key = store.insert(TextShaperState {
-            font: font,
+        let counters = BoundedVec[TextShaperCounters].new(1)
+        let _ = counters.try_push(TextShaperCounters {
             policy: policy,
             slow_hook: slow_hook,
             fast_path_calls: 0,
             slow_path_calls: 0,
             degraded_complex_runs: 0,
         })
-        return TextShaper { store: store, key: key }
+        let pool = PoolMgr.new(sizeof[TextShaperInner](), 1)
+        let slot = pool.alloc_slot()
+        let p = unsafe { ptr.from_addr[*mut TextShaperInner](builtin.lossy_to[usize](slot)) }
+        unsafe {
+            *p = TextShaperInner {
+                font: font,
+                counters: counters,
+            }
+        }
+        return TextShaper { pool: pool, ptr: p }
     }
 
     @io
     pub fn destroy(self) -> void {
-        let s = self.store
-        s.destroy()
+        if builtin.addr(self.ptr) != 0 {
+            unsafe { (*self.ptr).counters.destroy() }
+            unsafe { builtin.drop_in_place[TextShaperInner](*self.ptr) }
+        }
+        unsafe { self.pool.destroy() }
     }
 
     pub fn policy(self) -> ComplexScriptPolicy {
-        let st = self.store.get(self.key) ?? { return ComplexScriptPolicy.CoreFastPathOnly }
-        return st.policy
+        return unsafe { (*self.ptr).counters.iter_get(0).policy }
     }
 
     pub fn fast_path_calls(self) -> u64 {
-        let st = self.store.get(self.key) ?? { return 0 }
-        return st.fast_path_calls
+        return unsafe { (*self.ptr).counters.iter_get(0).fast_path_calls }
     }
 
     pub fn slow_path_calls(self) -> u64 {
-        let st = self.store.get(self.key) ?? { return 0 }
-        return st.slow_path_calls
+        return unsafe { (*self.ptr).counters.iter_get(0).slow_path_calls }
     }
 
     pub fn degraded_complex_runs(self) -> u64 {
-        let st = self.store.get(self.key) ?? { return 0 }
-        return st.degraded_complex_runs
+        return unsafe { (*self.ptr).counters.iter_get(0).degraded_complex_runs }
     }
 
     @io
@@ -261,7 +266,7 @@ impl TextShaper {
         degraded_complex: bool,
     ) -> ShapedRun {
         let gm = font.grid_metrics()
-        let clusters = Vec[ShapedGlyphCluster].new()
+        let mut clusters = Vec[ShapedGlyphCluster].new()
         let n = span_text.len()
         if ascii_only {
             let mut i: i64 = 0
@@ -296,13 +301,12 @@ impl TextShaper {
                 baseline_px: gm.baseline_px,
                 used_slow_path: false,
                 degraded_complex_fallback: degraded_complex,
-                clusters: clusters,
+                clusters: move clusters,
             }
         }
 
         // Unicode fast path: UAX #29 grapheme segmentation + East Asian Wide / Emoji tier resolution
         let segs = segment_graphemes(span_text)
-        defer segs.destroy()
         let mut rel_byte: u32 = 0
         let mut total_adv: f32 = 0.0
         let mut dominant_tier = ResolvedFontTier.Primary
@@ -347,7 +351,7 @@ impl TextShaper {
             baseline_px: gm.baseline_px,
             used_slow_path: false,
             degraded_complex_fallback: degraded_complex,
-            clusters: clusters,
+            clusters: move clusters,
         }
     }
 
@@ -359,14 +363,14 @@ impl TextShaper {
     ///   UAX #29 cluster boundaries under `CoreFastPathOnly`.
     @io
     pub fn shape_line(self, text: String) -> Vec[ShapedRun] {
-        let out = Vec[ShapedRun].new()
-        let mut st = self.store.get(self.key) ?? { return out }
+        let mut out = Vec[ShapedRun].new()
+        let mut st = unsafe { (*self.ptr).counters.iter_get(0) }
         let n = text.len()
         let probe = classify_text_fast_path(text)
         if probe.is_fast_path_ltr {
             st.fast_path_calls = st.fast_path_calls + 1
-            let _ = self.store.set(self.key, st)
-            out.push(TextShaper.shape_fast_ltr_span(st.font, text, 0, probe.ascii_only, false))
+            if let Ok(_) = unsafe { (*self.ptr).counters.replace(0, st) } {}
+            out.push(TextShaper.shape_fast_ltr_span(unsafe { (*self.ptr).font }, text, 0, probe.ascii_only, false))
             return out
         }
 
@@ -375,7 +379,7 @@ impl TextShaper {
         if prefix_end > 0 {
             let prefix_str = text[0..prefix_end] + ""
             let p_probe = classify_text_fast_path(prefix_str)
-            out.push(TextShaper.shape_fast_ltr_span(st.font, prefix_str, 0, p_probe.ascii_only, false))
+            out.push(TextShaper.shape_fast_ltr_span(unsafe { (*self.ptr).font }, prefix_str, 0, p_probe.ascii_only, false))
         }
 
         let complex_start_u32 = builtin.lossy_to[u32](if prefix_end > 0 { prefix_end } else { 0 })
@@ -386,22 +390,22 @@ impl TextShaper {
         }
         if allow_hook {
             if let Some(hook) = st.slow_hook {
-                if let Some(shaped_complex) = hook(text, complex_start_u32, full_end_u32, st.font) {
+                if let Some(move shaped_complex) = hook(text, complex_start_u32, full_end_u32, unsafe { (*self.ptr).font }) {
                     st.slow_path_calls = st.slow_path_calls + 1
-                    let _ = self.store.set(self.key, st)
-                    out.push(shaped_complex)
-                    return out
+                    if let Ok(_) = unsafe { (*self.ptr).counters.replace(0, st) } {}
+                    out.push(move shaped_complex)
+                    return move out
                 }
             }
         }
 
         // Safe zero-crash UAX #29 degraded cluster fallback when no slow-path provider is attached
         st.degraded_complex_runs = st.degraded_complex_runs + 1
-        let _ = self.store.set(self.key, st)
+        if let Ok(_) = unsafe { (*self.ptr).counters.replace(0, st) } {}
         let tail_start = builtin.to[i64](complex_start_u32)
         let tail_str = text[tail_start..n] + ""
-        out.push(TextShaper.shape_fast_ltr_span(st.font, tail_str, complex_start_u32, false, true))
-        return out
+        out.push(TextShaper.shape_fast_ltr_span(unsafe { (*self.ptr).font }, tail_str, complex_start_u32, false, true))
+        return move out
     }
 }
 
@@ -410,24 +414,29 @@ pub fn hit_test_shaped_runs_ltr(runs: Vec[ShapedRun], x_px: f32, allow_overflow:
     let z: f32 = 0.0
     if runs.len() == 0 { return Some(0) }
     if x_px < z {
-        return if allow_overflow { Some(runs.index_get(0).byte_start) } else { None }
+        if allow_overflow {
+            if let Some(s0) = runs.get(0) { return Some(s0[0].byte_start) }
+            return Some(0)
+        }
+        return None
     }
     let half: f32 = 0.5
     let mut pen_x: f32 = 0.0
     let mut last_byte: u32 = 0
     let mut ri: i64 = 0
     while ri < runs.len() {
-        let run = runs.index_get(ri)
-        last_byte = run.byte_end
-        let mut ci: i64 = 0
-        while ci < run.clusters.len() {
-            let cl = run.clusters.index_get(ci)
-            if x_px < pen_x + cl.advance_px {
-                let rel = x_px - pen_x
-                return Some(if rel < cl.advance_px * half { cl.byte_start } else { cl.byte_end })
+        if let Some(sr) = runs.get(ri) {
+            last_byte = sr[0].byte_end
+            let mut ci: i64 = 0
+            while ci < sr[0].clusters.len() {
+                let cl = sr[0].clusters.index_get(ci)
+                if x_px < pen_x + cl.advance_px {
+                    let rel = x_px - pen_x
+                    return Some(if rel < cl.advance_px * half { cl.byte_start } else { cl.byte_end })
+                }
+                pen_x = pen_x + cl.advance_px
+                ci = ci + 1
             }
-            pen_x = pen_x + cl.advance_px
-            ci = ci + 1
         }
         ri = ri + 1
     }
@@ -439,18 +448,19 @@ pub fn caret_x_in_shaped_runs(runs: Vec[ShapedRun], target_byte: u32) -> f32 {
     let mut pen_x: f32 = 0.0
     let mut ri: i64 = 0
     while ri < runs.len() {
-        let run = runs.index_get(ri)
-        let mut ci: i64 = 0
-        while ci < run.clusters.len() {
-            let cl = run.clusters.index_get(ci)
-            if target_byte <= cl.byte_start {
-                return pen_x
+        if let Some(sr) = runs.get(ri) {
+            let mut ci: i64 = 0
+            while ci < sr[0].clusters.len() {
+                let cl = sr[0].clusters.index_get(ci)
+                if target_byte <= cl.byte_start {
+                    return pen_x
+                }
+                if target_byte < cl.byte_end {
+                    return pen_x
+                }
+                pen_x = pen_x + cl.advance_px
+                ci = ci + 1
             }
-            if target_byte < cl.byte_end {
-                return pen_x
-            }
-            pen_x = pen_x + cl.advance_px
-            ci = ci + 1
         }
         ri = ri + 1
     }

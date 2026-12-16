@@ -18,7 +18,8 @@
 
 package x.ui.drawn_component
 
-import std.collections.{Vec}
+import std.collections.{BoundedVec, Vec}
+import std.mem.{PoolMgr}
 import x.app.scope.{AppScopes, ScopeId}
 import x.ui.{
     AccessibilityBounds,
@@ -135,49 +136,80 @@ struct RecordedStageDep {
 /// `paint_stage`, `project_semantics`, and `compute_ime_geometry`.
 /// Any signal read here is automatically subscribed under that stage's isolated `OwnerHandle`
 /// when the stage succeeds (and unsubscribed automatically when a later run stops reading it).
+struct DrawnStageDepsInner {
+    recorded: Vec[RecordedStageDep],
+}
+
+fn dc_new_deps_recorder() -> (PoolMgr, *mut DrawnStageDepsInner) {
+    let pool = PoolMgr.new(sizeof[DrawnStageDepsInner](), 1)
+    let slot = pool.alloc_slot()
+    let p = unsafe { ptr.from_addr[*mut DrawnStageDepsInner](builtin.lossy_to[usize](slot)) }
+    unsafe {
+        *p = DrawnStageDepsInner {
+            recorded: Vec[RecordedStageDep].new(),
+        }
+    }
+    return (pool, p)
+}
+
+fn dc_destroy_deps_recorder(pool: PoolMgr, p: *mut DrawnStageDepsInner) -> void {
+    if builtin.addr(p) != 0 {
+        unsafe { builtin.drop_in_place[DrawnStageDepsInner](*p) }
+    }
+    unsafe { pool.destroy() }
+}
+
 pub struct DrawnStageDeps {
     read: ReadCtx,
-    recorded: Vec[RecordedStageDep],
+    ptr: *mut DrawnStageDepsInner,
 }
 
 impl DrawnStageDeps {
     @io
     pub fn read_i64(self, sig: SignalHandle) -> Option[i64] {
         let v = self.read.peek_i64(sig)?
-        self.recorded.push(RecordedStageDep {
-            signal: sig,
-            initial: RecordedDepValue.IntVal(v),
-        })
+        unsafe {
+            (*self.ptr).recorded.push(RecordedStageDep {
+                signal: sig,
+                initial: RecordedDepValue.IntVal(v),
+            })
+        }
         return Some(v)
     }
 
     @io
     pub fn read_f64(self, sig: SignalHandle) -> Option[f64] {
         let v = self.read.peek_f64(sig)?
-        self.recorded.push(RecordedStageDep {
-            signal: sig,
-            initial: RecordedDepValue.FloatVal(v),
-        })
+        unsafe {
+            (*self.ptr).recorded.push(RecordedStageDep {
+                signal: sig,
+                initial: RecordedDepValue.FloatVal(v),
+            })
+        }
         return Some(v)
     }
 
     @io
     pub fn read_bool(self, sig: SignalHandle) -> Option[bool] {
         let v = self.read.peek_bool(sig)?
-        self.recorded.push(RecordedStageDep {
-            signal: sig,
-            initial: RecordedDepValue.BoolVal(v),
-        })
+        unsafe {
+            (*self.ptr).recorded.push(RecordedStageDep {
+                signal: sig,
+                initial: RecordedDepValue.BoolVal(v),
+            })
+        }
         return Some(v)
     }
 
     @io
     pub fn read_str(self, sig: SignalHandle) -> Option[String] {
         let v = self.read.peek_str(sig)?
-        self.recorded.push(RecordedStageDep {
-            signal: sig,
-            initial: RecordedDepValue.StrVal(v),
-        })
+        unsafe {
+            (*self.ptr).recorded.push(RecordedStageDep {
+                signal: sig,
+                initial: RecordedDepValue.StrVal(v),
+            })
+        }
         return Some(v)
     }
 
@@ -293,27 +325,35 @@ struct DrawnDomainBox[Props, DomainState] {
     domain: DomainState,
 }
 
-struct DrawnRenderCacheBox[LayoutCache] {
-    layout_cache: LayoutCache,
-    retained_recording: Option[PaintRecording],
+struct DrawnComponentInner[Props, DomainState, LayoutCache] {
+    domain_box: BoundedVec[DrawnDomainBox[Props, DomainState]],
+    layout_box: BoundedVec[LayoutCache],
+    ime_box: BoundedVec[SurfaceRect],
+    retained_regs: Vec[PaintRecording],
     ax_nodes: Vec[VirtualAccessNode],
-    ime_rect: SurfaceRect,
 }
 
 struct DrawnStageSubTable {
-    owners: Vec[Option[OwnerHandle]],
-    sub_epochs: Vec[u64],
-    armed_flags: Vec[Vec[bool]],
+    owners: BoundedVec[Option[OwnerHandle]],
+    sub_epochs: BoundedVec[u64],
+    armed_flags: BoundedVec[BoundedVec[bool]],
 }
 
 pub struct DrawnComponentInstance[Props, DomainState, LayoutCache] {
     hybrid_mount: HybridMount,
     root_owner: OwnerHandle,
     spec: DrawnComponentSpec[Props, DomainState, LayoutCache],
-    ctrl: Vec[DrawnControlMeta],
-    domain_box: Vec[DrawnDomainBox[Props, DomainState]],
-    cache_box: Vec[DrawnRenderCacheBox[LayoutCache]],
+    ctrl: BoundedVec[DrawnControlMeta],
+    pool: PoolMgr,
+    ptr: *mut DrawnComponentInner[Props, DomainState, LayoutCache],
     subs: DrawnStageSubTable,
+}
+
+fn dc_retained_tape_len(regs: Vec[PaintRecording]) -> i64 {
+    if let Some(s) = regs.get(0) {
+        return s[0].tape_len()
+    }
+    return 0
 }
 
 impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState, LayoutCache] {
@@ -353,10 +393,10 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
                             DRAWN_DIRTY_SEMANTICS | DRAWN_DIRTY_HIT_TEST |
                             DRAWN_DIRTY_IME_GEOMETRY
 
-        let ctrl = Vec[DrawnControlMeta].with_capacity(1)
+        let ctrl = BoundedVec[DrawnControlMeta].new(1)
         let no_owner: Option[OwnerHandle] = None
         let no_clean: Option[fn() -> void] = None
-        ctrl.push(DrawnControlMeta {
+        let _ = ctrl.try_push(DrawnControlMeta {
             key: key,
             mount_generation: gen_val,
             instance_nonce: nonce,
@@ -383,29 +423,38 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
             snapshot_cleanup: no_clean,
         })
 
-        let dbox = Vec[DrawnDomainBox[Props, DomainState]].with_capacity(1)
-        dbox.push(DrawnDomainBox[Props, DomainState] {
+        let dbox = BoundedVec[DrawnDomainBox[Props, DomainState]].new(1)
+        let _ = dbox.try_push(DrawnDomainBox[Props, DomainState] {
             props: initial_props,
             domain: init_dom,
         })
 
-        let no_rec: Option[PaintRecording] = None
-        let cbox = Vec[DrawnRenderCacheBox[LayoutCache]].with_capacity(1)
-        cbox.push(DrawnRenderCacheBox[LayoutCache] {
-            layout_cache: init_lc,
-            retained_recording: no_rec,
-            ax_nodes: Vec[VirtualAccessNode].new(),
-            ime_rect: SurfaceRect { x: 0.0, y: 0.0, w: 1.5, h: 16.0 },
-        })
+        let lbox = BoundedVec[LayoutCache].new(1)
+        let _ = lbox.try_push(init_lc)
+        let ibox = BoundedVec[SurfaceRect].new(1)
+        let _ = ibox.try_push(SurfaceRect { x: 0.0, y: 0.0, w: 1.5, h: 16.0 })
 
-        let owners = Vec[Option[OwnerHandle]].with_capacity(STAGE_COUNT)
-        let epochs = Vec[u64].with_capacity(STAGE_COUNT)
-        let armed = Vec[Vec[bool]].with_capacity(STAGE_COUNT)
+        let pool = PoolMgr.new(sizeof[DrawnComponentInner[Props, DomainState, LayoutCache]](), 1)
+        let slot = pool.alloc_slot()
+        let p = unsafe { ptr.from_addr[*mut DrawnComponentInner[Props, DomainState, LayoutCache]](builtin.lossy_to[usize](slot)) }
+        unsafe {
+            *p = DrawnComponentInner[Props, DomainState, LayoutCache] {
+                domain_box: dbox,
+                layout_box: lbox,
+                ime_box: ibox,
+                retained_regs: Vec[PaintRecording].new(),
+                ax_nodes: Vec[VirtualAccessNode].new(),
+            }
+        }
+
+        let owners = BoundedVec[Option[OwnerHandle]].new(STAGE_COUNT)
+        let epochs = BoundedVec[u64].new(STAGE_COUNT)
+        let armed = BoundedVec[BoundedVec[bool]].new(STAGE_COUNT)
         let mut si: i64 = 0
         while si < STAGE_COUNT {
-            owners.push(no_owner)
-            epochs.push(0)
-            armed.push(Vec[bool].new())
+            let _ = owners.try_push(no_owner)
+            let _ = epochs.try_push(0)
+            let _ = armed.try_push(BoundedVec[bool].new(0))
             si = si + 1
         }
 
@@ -414,8 +463,8 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
             root_owner: root_owner,
             spec: spec,
             ctrl: ctrl,
-            domain_box: dbox,
-            cache_box: cbox,
+            pool: pool,
+            ptr: p,
             subs: DrawnStageSubTable {
                 owners: owners,
                 sub_epochs: epochs,
@@ -425,25 +474,20 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
     }
 
     pub fn is_mounted(self) -> bool {
-        let c = self.ctrl.index_get(0)
+        let c = self.ctrl.iter_get(0)
         return c.mounted && self.hybrid_mount.active()
     }
 
-    pub fn mount_generation(self) -> u64 { return self.ctrl.index_get(0).mount_generation }
-    pub fn key(self) -> UiKey { return self.ctrl.index_get(0).key }
-    pub fn domain_state(self) -> DomainState { return self.domain_box.index_get(0).domain }
-    pub fn props(self) -> Props { return self.domain_box.index_get(0).props }
-    pub fn layout_cache(self) -> LayoutCache { return self.cache_box.index_get(0).layout_cache }
-    pub fn last_error(self) -> String { return self.ctrl.index_get(0).last_error }
+    pub fn mount_generation(self) -> u64 { return self.ctrl.iter_get(0).mount_generation }
+    pub fn key(self) -> UiKey { return self.ctrl.iter_get(0).key }
+    pub fn domain_state(self) -> DomainState { return unsafe { (*self.ptr).domain_box.iter_get(0).domain } }
+    pub fn props(self) -> Props { return unsafe { (*self.ptr).domain_box.iter_get(0).props } }
+    pub fn layout_cache(self) -> LayoutCache { return unsafe { (*self.ptr).layout_box.iter_get(0) } }
+    pub fn last_error(self) -> String { return self.ctrl.iter_get(0).last_error }
 
     pub fn stats(self) -> DrawnComponentStats {
-        let c = self.ctrl.index_get(0)
-        let cb = self.cache_box.index_get(0)
-        let tape_b = if let Some(rec) = cb.retained_recording {
-            rec.tape_len()
-        } else {
-            0
-        }
+        let c = self.ctrl.iter_get(0)
+        let tape_b = dc_retained_tape_len(unsafe { (*self.ptr).retained_regs })
         return DrawnComponentStats {
             mount_generation: c.mount_generation,
             last_frame_id: c.last_frame_id,
@@ -468,10 +512,10 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         if !self.is_mounted() {
             return Err(DrawnLifecycleError.Unmounted)
         }
-        let c = self.ctrl.index_get(0)
+        let c = self.ctrl.iter_get(0)
         let expected_gen = c.mount_generation
+        let inst = self
         let ctrl_ref = self.ctrl
-        let cbox_ref = self.cache_box
         let mount_ref = self.hybrid_mount
         let placed = c.placed_extent
         let style = Style {
@@ -482,7 +526,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         let raw_node = Canvas(CanvasProps {
             style: style,
             virtual_accessibility: Some(|| {
-                let cur_c = ctrl_ref.index_get(0)
+                let cur_c = ctrl_ref.iter_get(0)
                 if !cur_c.mounted || cur_c.mount_generation != expected_gen || !mount_ref.active() {
                     return ListItems[VirtualAccessNode] {
                         len: 0,
@@ -493,10 +537,10 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
                         },
                     }
                 }
-                let nodes = cbox_ref.index_get(0).ax_nodes
+                let n = unsafe { (*inst.ptr).ax_nodes.len() }
                 return ListItems[VirtualAccessNode] {
-                    len: nodes.len(),
-                    at: |idx: i64| nodes.index_get(idx),
+                    len: n,
+                    at: |idx: i64| unsafe { (*inst.ptr).ax_nodes.index_get(idx) },
                 }
             }),
             ..base_props
@@ -509,7 +553,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
 
     /// Issues a generation-stamped callback token for async operations or queued UI events.
     pub fn issue_callback_token(self) -> Result[DrawnCallbackToken, DrawnLifecycleError] {
-        let c = self.ctrl.index_get(0)
+        let c = self.ctrl.iter_get(0)
         if !c.mounted || !self.hybrid_mount.active() {
             return Err(DrawnLifecycleError.Unmounted)
         }
@@ -529,7 +573,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         token: DrawnCallbackToken,
         handler: fn(DomainState) -> (DomainState, u32),
     ) -> Result[bool, DrawnLifecycleError] {
-        let mut c = self.ctrl.index_get(0)
+        let mut c = self.ctrl.iter_get(0)
         if c.in_stage {
             return Err(DrawnLifecycleError.ReentrancyForbidden)
         }
@@ -541,17 +585,17 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
            c.instance_nonce != token.instance_nonce ||
            !dc_keys_equal(c.key, token.key) {
             c.stale_callbacks_dropped = c.stale_callbacks_dropped + 1
-            let _ = self.ctrl.set(0, c)
+            if let Ok(_) = self.ctrl.replace(0, c) {}
             return Ok(false)
         }
-        let mut db = self.domain_box.index_get(0)
+        let mut db = unsafe { (*self.ptr).domain_box.iter_get(0) }
         let (next_dom, dirty_bits) = handler(db.domain)
         db.domain = next_dom
-        let _ = self.domain_box.set(0, db)
+        if let Ok(_) = unsafe { (*self.ptr).domain_box.replace(0, db) } {}
 
         c.pending_dirty_mask = c.pending_dirty_mask | dirty_bits
         c.latched_dirty_mask = c.latched_dirty_mask | dirty_bits
-        let _ = self.ctrl.set(0, c)
+        if let Ok(_) = self.ctrl.replace(0, c) {}
         return Ok(true)
     }
 
@@ -563,7 +607,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         write: WriteCtx,
         mutator: fn(DomainState) -> (DomainState, u32),
     ) -> Result[u32, DrawnLifecycleError] {
-        let mut c = self.ctrl.index_get(0)
+        let mut c = self.ctrl.iter_get(0)
         if c.in_stage {
             return Err(DrawnLifecycleError.ReentrancyForbidden)
         }
@@ -573,14 +617,14 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         if !c.mounted || !self.hybrid_mount.active() {
             return Err(DrawnLifecycleError.Unmounted)
         }
-        let mut db = self.domain_box.index_get(0)
+        let mut db = unsafe { (*self.ptr).domain_box.iter_get(0) }
         let (next_dom, dirty_bits) = mutator(db.domain)
         db.domain = next_dom
-        let _ = self.domain_box.set(0, db)
+        if let Ok(_) = unsafe { (*self.ptr).domain_box.replace(0, db) } {}
 
         c.pending_dirty_mask = c.pending_dirty_mask | dirty_bits
         c.latched_dirty_mask = c.latched_dirty_mask | dirty_bits
-        let _ = self.ctrl.set(0, c)
+        if let Ok(_) = self.ctrl.replace(0, c) {}
         return Ok(c.latched_dirty_mask)
     }
 
@@ -588,27 +632,23 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
     /// reset while keeping `Props` and `DomainState` 100% isolated and intact.
     @io
     pub fn evict_render_caches(self) -> Result[void, DrawnLifecycleError] {
-        let mut c = self.ctrl.index_get(0)
+        let mut c = self.ctrl.iter_get(0)
         if c.in_stage {
             return Err(DrawnLifecycleError.ReentrancyForbidden)
         }
         if !c.mounted {
             return Err(DrawnLifecycleError.Unmounted)
         }
-        let mut cb = self.cache_box.index_get(0)
-        if let Some(rec) = cb.retained_recording {
+        while let Some(rec) = unsafe { (*self.ptr).retained_regs.pop() } {
             rec.destroy()
         }
-        let no_rec: Option[PaintRecording] = None
-        cb.retained_recording = no_rec
-        cb.ax_nodes.clear()
-        let _ = self.cache_box.set(0, cb)
+        unsafe { (*self.ptr).ax_nodes.clear() }
 
         let mask = DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_PAINT |
                    DRAWN_DIRTY_SEMANTICS | DRAWN_DIRTY_HIT_TEST | DRAWN_DIRTY_IME_GEOMETRY
         c.pending_dirty_mask = c.pending_dirty_mask | mask
         c.latched_dirty_mask = c.latched_dirty_mask | mask
-        let _ = self.ctrl.set(0, c)
+        if let Ok(_) = self.ctrl.replace(0, c) {}
         return Ok(void)
     }
 
@@ -620,7 +660,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         write: WriteCtx,
         next_props: Props,
     ) -> Result[u32, DrawnLifecycleError] {
-        let mut c = self.ctrl.index_get(0)
+        let mut c = self.ctrl.iter_get(0)
         if c.in_stage {
             return Err(DrawnLifecycleError.ReentrancyForbidden)
         }
@@ -630,11 +670,11 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         if !c.mounted || !self.hybrid_mount.active() {
             return Err(DrawnLifecycleError.Unmounted)
         }
-        let mut db = self.domain_box.index_get(0)
+        let mut db = unsafe { (*self.ptr).domain_box.iter_get(0) }
         let (next_dom, dirty_from_props) = (self.spec.on_props_updated)(db.props, next_props, db.domain)
         db.props = next_props
         db.domain = next_dom
-        let _ = self.domain_box.set(0, db)
+        if let Ok(_) = unsafe { (*self.ptr).domain_box.replace(0, db) } {}
 
         let effective_dirty = match c.sizing_mode {
             .FixedExternalViewport => dirty_from_props & (~DRAWN_DIRTY_LAYOUT_EXTERNAL),
@@ -642,7 +682,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         }
         c.pending_dirty_mask = c.pending_dirty_mask | effective_dirty
         c.latched_dirty_mask = c.latched_dirty_mask | effective_dirty
-        let _ = self.ctrl.set(0, c)
+        if let Ok(_) = self.ctrl.replace(0, c) {}
         return Ok(c.latched_dirty_mask)
     }
 
@@ -658,7 +698,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         reset_chunk_units: u32,
         classify: fn(SnapshotPull[Snap, Delta]) -> SnapshotLayoutImpact,
     ) -> Result[SnapshotConsumerId, DrawnLifecycleError] {
-        let mut c = self.ctrl.index_get(0)
+        let mut c = self.ctrl.iter_get(0)
         if c.in_stage {
             return Err(DrawnLifecycleError.ReentrancyForbidden)
         }
@@ -684,15 +724,15 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         }
 
         let sizing = c.sizing_mode
-        let boot_cell = Vec[u32].with_capacity(1)
-        boot_cell.push(DRAWN_DIRTY_NONE)
+        let boot_cell = BoundedVec[u32].new(1)
+        let _ = boot_cell.try_push(DRAWN_DIRTY_NONE)
         graph.with_read(|r: ReadCtx| {
-            if let Ok(initial_pull) = snap.pull(r, cid) {
-                let impact = classify(initial_pull)
-                let _ = boot_cell.set(0, classify_snapshot_dirty_bits(impact, sizing))
+            if let Ok(move initial_pull) = snap.pull(r, cid) {
+                let impact = classify(move initial_pull)
+                if let Ok(_) = boot_cell.replace(0, classify_snapshot_dirty_bits(impact, sizing)) {}
             }
         })
-        let boot_dirty = boot_cell.index_get(0)
+        let boot_dirty = boot_cell.iter_get(0)
         boot_cell.destroy()
 
         let next_sub_ep = c.snapshot_sub_epoch + 1
@@ -702,8 +742,8 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
             return Err(DrawnLifecycleError.SnapshotBindFailed)
         }
         let init_word = graph.peek_i64(snap.epoch_signal()) ?? 0
-        let armed_cell = Vec[bool].with_capacity(1)
-        armed_cell.push(false)
+        let armed_cell = BoundedVec[bool].new(1)
+        let _ = armed_cell.try_push(false)
 
         let ctrl_ref = self.ctrl
         let graph_for_read = graph
@@ -713,24 +753,24 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
             0,
             1,
             |_slot: BindingSlot, new_word: i64, _ctx: i64| {
-                let cur = ctrl_ref.index_get(0)
+                let cur = ctrl_ref.iter_get(0)
                 if !cur.mounted || cur.snapshot_sub_epoch != next_sub_ep {
                     return
                 }
-                if !armed_cell.index_get(0) {
-                    let _ = armed_cell.set(0, true)
+                if !armed_cell.iter_get(0) {
+                    if let Ok(_) = armed_cell.replace(0, true) {}
                     if new_word == init_word {
                         return
                     }
                 }
                 let cur_sizing = cur.sizing_mode
                 graph_for_read.with_read(|r: ReadCtx| {
-                    if let Ok(pulled) = snap.pull(r, cid) {
-                        let imp = classify(pulled)
+                    if let Ok(move pulled) = snap.pull(r, cid) {
+                        let imp = classify(move pulled)
                         let add_bits = classify_snapshot_dirty_bits(imp, cur_sizing)
-                        let mut c_upd = ctrl_ref.index_get(0)
+                        let mut c_upd = ctrl_ref.iter_get(0)
                         c_upd.pending_dirty_mask = c_upd.pending_dirty_mask | add_bits
-                        let _ = ctrl_ref.set(0, c_upd)
+                        if let Ok(_) = ctrl_ref.replace(0, c_upd) {}
                     }
                 })
             },
@@ -746,7 +786,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         })
         c.pending_dirty_mask = c.pending_dirty_mask | boot_dirty
         c.latched_dirty_mask = c.latched_dirty_mask | boot_dirty
-        let _ = self.ctrl.set(0, c)
+        if let Ok(_) = self.ctrl.replace(0, c) {}
         return Ok(cid)
     }
 
@@ -758,25 +798,27 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         recorded: Vec[RecordedStageDep],
     ) -> void {
         let mut graph = write
-        if let Some(old_o) = self.subs.owners.index_get(stage_idx) {
+        if let Some(old_o) = self.subs.owners.iter_get(stage_idx) {
             if graph.owner_is_live(old_o) {
                 let _ = graph.dispose_owner(old_o)
             }
         }
-        let next_ep = self.subs.sub_epochs.index_get(stage_idx) + 1
-        let _ = self.subs.sub_epochs.set(stage_idx, next_ep)
+        let next_ep = self.subs.sub_epochs.iter_get(stage_idx) + 1
+        if let Ok(_) = self.subs.sub_epochs.replace(stage_idx, next_ep) {}
 
-        let armed_vec = self.subs.armed_flags.index_get(stage_idx)
-        armed_vec.clear()
+        let armed_vec = BoundedVec[bool].new(recorded.len())
         let mut ai: i64 = 0
         while ai < recorded.len() {
-            armed_vec.push(false)
+            let _ = armed_vec.try_push(false)
             ai = ai + 1
+        }
+        if let Ok(old_armed) = self.subs.armed_flags.replace(stage_idx, armed_vec) {
+            old_armed.destroy()
         }
 
         if recorded.len() == 0 {
             let no_o: Option[OwnerHandle] = None
-            let _ = self.subs.owners.set(stage_idx, no_o)
+            if let Ok(_) = self.subs.owners.replace(stage_idx, no_o) {}
             return
         }
 
@@ -801,14 +843,14 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
                         builtin.lossy_to[u32](stage_idx),
                         1,
                         |_slot: BindingSlot, new_v: i64, _ctx: i64| {
-                            let mut cur = ctrl_ref.index_get(0)
-                            if !cur.mounted || epochs_ref.index_get(stage_idx) != next_ep { return }
-                            if !armed_vec.index_get(dep_slot) {
-                                let _ = armed_vec.set(dep_slot, true)
+                            let mut cur = ctrl_ref.iter_get(0)
+                            if !cur.mounted || epochs_ref.iter_get(stage_idx) != next_ep { return }
+                            if !armed_vec.iter_get(dep_slot) {
+                                if let Ok(_) = armed_vec.replace(dep_slot, true) {}
                                 if new_v == init_v { return }
                             }
                             cur.pending_dirty_mask = cur.pending_dirty_mask | dc_dirty_for_stage(stage_idx, cur.sizing_mode)
-                            let _ = ctrl_ref.set(0, cur)
+                            if let Ok(_) = ctrl_ref.replace(0, cur) {}
                         },
                         0,
                     )
@@ -820,14 +862,14 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
                         builtin.lossy_to[u32](stage_idx),
                         1,
                         |_slot: BindingSlot, new_v: f64, _ctx: i64| {
-                            let mut cur = ctrl_ref.index_get(0)
-                            if !cur.mounted || epochs_ref.index_get(stage_idx) != next_ep { return }
-                            if !armed_vec.index_get(dep_slot) {
-                                let _ = armed_vec.set(dep_slot, true)
+                            let mut cur = ctrl_ref.iter_get(0)
+                            if !cur.mounted || epochs_ref.iter_get(stage_idx) != next_ep { return }
+                            if !armed_vec.iter_get(dep_slot) {
+                                if let Ok(_) = armed_vec.replace(dep_slot, true) {}
                                 if new_v == init_v { return }
                             }
                             cur.pending_dirty_mask = cur.pending_dirty_mask | dc_dirty_for_stage(stage_idx, cur.sizing_mode)
-                            let _ = ctrl_ref.set(0, cur)
+                            if let Ok(_) = ctrl_ref.replace(0, cur) {}
                         },
                         0,
                     )
@@ -839,14 +881,14 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
                         builtin.lossy_to[u32](stage_idx),
                         1,
                         |_slot: BindingSlot, new_v: bool, _ctx: i64| {
-                            let mut cur = ctrl_ref.index_get(0)
-                            if !cur.mounted || epochs_ref.index_get(stage_idx) != next_ep { return }
-                            if !armed_vec.index_get(dep_slot) {
-                                let _ = armed_vec.set(dep_slot, true)
+                            let mut cur = ctrl_ref.iter_get(0)
+                            if !cur.mounted || epochs_ref.iter_get(stage_idx) != next_ep { return }
+                            if !armed_vec.iter_get(dep_slot) {
+                                if let Ok(_) = armed_vec.replace(dep_slot, true) {}
                                 if new_v == init_v { return }
                             }
                             cur.pending_dirty_mask = cur.pending_dirty_mask | dc_dirty_for_stage(stage_idx, cur.sizing_mode)
-                            let _ = ctrl_ref.set(0, cur)
+                            if let Ok(_) = ctrl_ref.replace(0, cur) {}
                         },
                         0,
                     )
@@ -858,14 +900,14 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
                         builtin.lossy_to[u32](stage_idx),
                         1,
                         |_slot: BindingSlot, new_v: String, _ctx: i64| {
-                            let mut cur = ctrl_ref.index_get(0)
-                            if !cur.mounted || epochs_ref.index_get(stage_idx) != next_ep { return }
-                            if !armed_vec.index_get(dep_slot) {
-                                let _ = armed_vec.set(dep_slot, true)
+                            let mut cur = ctrl_ref.iter_get(0)
+                            if !cur.mounted || epochs_ref.iter_get(stage_idx) != next_ep { return }
+                            if !armed_vec.iter_get(dep_slot) {
+                                if let Ok(_) = armed_vec.replace(dep_slot, true) {}
                                 if new_v == init_v { return }
                             }
                             cur.pending_dirty_mask = cur.pending_dirty_mask | dc_dirty_for_stage(stage_idx, cur.sizing_mode)
-                            let _ = ctrl_ref.set(0, cur)
+                            if let Ok(_) = ctrl_ref.replace(0, cur) {}
                         },
                         0,
                     )
@@ -874,7 +916,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
             di = di + 1
         }
         graph.restore_owner(prev_cur)
-        let _ = self.subs.owners.set(stage_idx, Some(stage_owner))
+        if let Ok(_) = self.subs.owners.replace(stage_idx, Some(stage_owner)) {}
     }
 
     /// Monotonic frame version barrier: flushes pending `ReactiveGraph` signal updates and latches
@@ -885,7 +927,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         write: WriteCtx,
         frame_id: u64,
     ) -> Result[u32, DrawnLifecycleError] {
-        let mut c = self.ctrl.index_get(0)
+        let mut c = self.ctrl.iter_get(0)
         if c.in_stage {
             return Err(DrawnLifecycleError.ReentrancyForbidden)
         }
@@ -901,11 +943,11 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         let mut graph = write
         let _ = graph.flush_frame()
 
-        c = self.ctrl.index_get(0)
+        c = self.ctrl.iter_get(0)
         c.last_frame_id = frame_id
         c.latched_dirty_mask = c.latched_dirty_mask | c.pending_dirty_mask
         c.pending_dirty_mask = DRAWN_DIRTY_NONE
-        let _ = self.ctrl.set(0, c)
+        if let Ok(_) = self.ctrl.replace(0, c) {}
         return Ok(c.latched_dirty_mask)
     }
 
@@ -918,7 +960,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         write: WriteCtx,
         limit: Extent,
     ) -> Result[Extent, DrawnLifecycleError] {
-        let mut c = self.ctrl.index_get(0)
+        let mut c = self.ctrl.iter_get(0)
         if c.in_stage {
             return Err(DrawnLifecycleError.ReentrancyForbidden)
         }
@@ -933,42 +975,43 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         }
 
         c.in_stage = true
-        let _ = self.ctrl.set(0, c)
+        if let Ok(_) = self.ctrl.replace(0, c) {}
 
-        let db = self.domain_box.index_get(0)
-        let recorded = Vec[RecordedStageDep].new()
-        let ok_box = Vec[Extent].new()
-        let err_box = Vec[String].new()
+        let db = unsafe { (*self.ptr).domain_box.iter_get(0) }
+        let (rec_pool, rec_ptr) = dc_new_deps_recorder()
+        let ok_box = BoundedVec[Extent].new(1)
+        let err_box = BoundedVec[String].new(1)
+        let measure_fn = self.spec.measure_external
         write.with_read(|r: ReadCtx| {
-            let deps = DrawnStageDeps { read: r, recorded: recorded }
-            match (self.spec.measure_external)(deps, db.props, db.domain, limit) {
-                Ok(v) => ok_box.push(v),
-                Err(e) => err_box.push(e),
+            let deps = DrawnStageDeps { read: r, ptr: rec_ptr }
+            match measure_fn(deps, db.props, db.domain, limit) {
+                Ok(v) => { let _ = ok_box.try_push(v) },
+                Err(e) => { let _ = err_box.try_push(e) },
             }
         })
 
-        let mut c_after = self.ctrl.index_get(0)
+        let mut c_after = self.ctrl.iter_get(0)
         c_after.in_stage = false
         if err_box.len() > 0 {
-            let reason = err_box.index_get(0)
+            let reason = err_box.iter_get(0)
             ok_box.destroy()
             err_box.destroy()
-            recorded.destroy()
+            dc_destroy_deps_recorder(rec_pool, rec_ptr)
             c_after.stage_failures = c_after.stage_failures + 1
             c_after.last_error = reason
-            let _ = self.ctrl.set(0, c_after)
+            if let Ok(_) = self.ctrl.replace(0, c_after) {}
             return Err(DrawnLifecycleError.StageFailed { stage: "measure", reason: reason })
         }
 
-        let raw_ext = ok_box.index_get(0)
+        let raw_ext = ok_box.iter_get(0)
         ok_box.destroy()
         err_box.destroy()
         let clamped = Extent {
             width: if raw_ext.width <= 0 { 1 } else if raw_ext.width > limit.width { limit.width } else { raw_ext.width },
             height: if raw_ext.height <= 0 { 1 } else if raw_ext.height > limit.height { limit.height } else { raw_ext.height },
         }
-        self.replace_stage_subscriptions(write, STAGE_IDX_MEASURE, recorded)
-        recorded.destroy()
+        self.replace_stage_subscriptions(write, STAGE_IDX_MEASURE, unsafe { (*rec_ptr).recorded })
+        dc_destroy_deps_recorder(rec_pool, rec_ptr)
 
         let changed = !c_after.has_measured_once ||
                       c_after.measured_extent.width != clamped.width ||
@@ -987,7 +1030,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
                 DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_PAINT |
                 DRAWN_DIRTY_SEMANTICS | DRAWN_DIRTY_HIT_TEST | DRAWN_DIRTY_IME_GEOMETRY
         }
-        let _ = self.ctrl.set(0, c_after)
+        if let Ok(_) = self.ctrl.replace(0, c_after) {}
         return Ok(clamped)
     }
 
@@ -999,7 +1042,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         write: WriteCtx,
         bounds: Extent,
     ) -> Result[void, DrawnLifecycleError] {
-        let mut c = self.ctrl.index_get(0)
+        let mut c = self.ctrl.iter_get(0)
         if c.in_stage {
             return Err(DrawnLifecycleError.ReentrancyForbidden)
         }
@@ -1015,43 +1058,42 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         }
 
         c.in_stage = true
-        let _ = self.ctrl.set(0, c)
+        if let Ok(_) = self.ctrl.replace(0, c) {}
 
-        let db = self.domain_box.index_get(0)
-        let prev_lc = self.cache_box.index_get(0).layout_cache
-        let recorded = Vec[RecordedStageDep].new()
-        let ok_box = Vec[LayoutCache].new()
-        let err_box = Vec[String].new()
+        let db = unsafe { (*self.ptr).domain_box.iter_get(0) }
+        let prev_lc = unsafe { (*self.ptr).layout_box.iter_get(0) }
+        let (rec_pool, rec_ptr) = dc_new_deps_recorder()
+        let ok_box = BoundedVec[LayoutCache].new(1)
+        let err_box = BoundedVec[String].new(1)
+        let layout_fn = self.spec.layout_internal
         write.with_read(|r: ReadCtx| {
-            let deps = DrawnStageDeps { read: r, recorded: recorded }
-            match (self.spec.layout_internal)(deps, db.props, db.domain, bounds, prev_lc) {
-                Ok(v) => ok_box.push(v),
-                Err(e) => err_box.push(e),
+            let deps = DrawnStageDeps { read: r, ptr: rec_ptr }
+            match layout_fn(deps, db.props, db.domain, bounds, prev_lc) {
+                Ok(v) => { let _ = ok_box.try_push(v) },
+                Err(e) => { let _ = err_box.try_push(e) },
             }
         })
 
-        let mut c_after = self.ctrl.index_get(0)
+        let mut c_after = self.ctrl.iter_get(0)
         c_after.in_stage = false
         if err_box.len() > 0 {
-            let reason = err_box.index_get(0)
+            let reason = err_box.iter_get(0)
             ok_box.destroy()
             err_box.destroy()
-            recorded.destroy()
+            dc_destroy_deps_recorder(rec_pool, rec_ptr)
             c_after.stage_failures = c_after.stage_failures + 1
             c_after.last_error = reason
-            let _ = self.ctrl.set(0, c_after)
+            if let Ok(_) = self.ctrl.replace(0, c_after) {}
             return Err(DrawnLifecycleError.StageFailed { stage: "layout_internal", reason: reason })
         }
 
-        let next_lc = ok_box.index_get(0)
+        let next_lc = ok_box.iter_get(0)
         ok_box.destroy()
         err_box.destroy()
-        self.replace_stage_subscriptions(write, STAGE_IDX_INTERNAL_LAYOUT, recorded)
-        recorded.destroy()
+        self.replace_stage_subscriptions(write, STAGE_IDX_INTERNAL_LAYOUT, unsafe { (*rec_ptr).recorded })
+        dc_destroy_deps_recorder(rec_pool, rec_ptr)
 
-        let mut cb = self.cache_box.index_get(0)
-        cb.layout_cache = next_lc
-        let _ = self.cache_box.set(0, cb)
+        if let Ok(_) = unsafe { (*self.ptr).layout_box.replace(0, next_lc) } {}
 
         c_after.placed_extent = bounds
         c_after.internal_layout_runs = c_after.internal_layout_runs + 1
@@ -1068,7 +1110,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
                 semantics: c_after.revisions.semantics,
             }
         }
-        let _ = self.ctrl.set(0, c_after)
+        if let Ok(_) = self.ctrl.replace(0, c_after) {}
         return Ok(void)
     }
 
@@ -1076,14 +1118,14 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
     /// On failure, destroys only the failed `Painter` and keeps the previous valid `PaintRecording` intact!
     @io
     pub fn run_paint(self, write: WriteCtx) -> Result[i64, DrawnLifecycleError] {
-        let mut c = self.ctrl.index_get(0)
+        let mut c = self.ctrl.iter_get(0)
         if c.in_stage {
             return Err(DrawnLifecycleError.ReentrancyForbidden)
         }
         if !c.mounted || !self.hybrid_mount.active() {
             return Err(DrawnLifecycleError.Unmounted)
         }
-        let has_retained = self.cache_box.index_get(0).retained_recording.is_some()
+        let has_retained = unsafe { (*self.ptr).retained_regs.len() } > 0
         if has_retained && (c.latched_dirty_mask & DRAWN_DIRTY_PAINT) == 0 {
             return Ok(self.stats().retained_tape_bytes)
         }
@@ -1097,52 +1139,51 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         }
 
         c.in_stage = true
-        let _ = self.ctrl.set(0, c)
+        if let Ok(_) = self.ctrl.replace(0, c) {}
 
-        let db = self.domain_box.index_get(0)
-        let lc = self.cache_box.index_get(0).layout_cache
-        let recorded = Vec[RecordedStageDep].new()
-        let err_box = Vec[String].new()
+        let db = unsafe { (*self.ptr).domain_box.iter_get(0) }
+        let lc = unsafe { (*self.ptr).layout_box.iter_get(0) }
+        let (rec_pool, rec_ptr) = dc_new_deps_recorder()
+        let err_box = BoundedVec[String].new(1)
+        let paint_fn = self.spec.paint_stage
         write.with_read(|r: ReadCtx| {
-            let deps = DrawnStageDeps { read: r, recorded: recorded }
-            match (self.spec.paint_stage)(deps, db.props, db.domain, lc, ext, painter) {
+            let deps = DrawnStageDeps { read: r, ptr: rec_ptr }
+            match paint_fn(deps, db.props, db.domain, lc, ext, painter) {
                 Ok(_) => {},
-                Err(e) => err_box.push(e),
+                Err(e) => { let _ = err_box.try_push(e) },
             }
         })
 
-        let mut c_after = self.ctrl.index_get(0)
+        let mut c_after = self.ctrl.iter_get(0)
         c_after.in_stage = false
         if err_box.len() > 0 {
-            let reason = err_box.index_get(0)
+            let reason = err_box.iter_get(0)
             err_box.destroy()
             painter.destroy()
-            recorded.destroy()
+            dc_destroy_deps_recorder(rec_pool, rec_ptr)
             c_after.stage_failures = c_after.stage_failures + 1
             c_after.last_error = reason
-            let _ = self.ctrl.set(0, c_after)
+            if let Ok(_) = self.ctrl.replace(0, c_after) {}
             return Err(DrawnLifecycleError.StageFailed { stage: "paint", reason: reason })
         }
         err_box.destroy()
 
         let new_rec = painter.finish() catch {
             painter.destroy()
-            recorded.destroy()
+            dc_destroy_deps_recorder(rec_pool, rec_ptr)
             c_after.stage_failures = c_after.stage_failures + 1
             c_after.last_error = "painter_finish_failed"
-            let _ = self.ctrl.set(0, c_after)
+            if let Ok(_) = self.ctrl.replace(0, c_after) {}
             return Err(DrawnLifecycleError.StageFailed { stage: "paint", reason: "painter_finish_failed" })
         }
         let tape_len = new_rec.tape_len()
-        self.replace_stage_subscriptions(write, STAGE_IDX_PAINT, recorded)
-        recorded.destroy()
+        self.replace_stage_subscriptions(write, STAGE_IDX_PAINT, unsafe { (*rec_ptr).recorded })
+        dc_destroy_deps_recorder(rec_pool, rec_ptr)
 
-        let mut cb = self.cache_box.index_get(0)
-        if let Some(prev_rec) = cb.retained_recording {
+        while let Some(prev_rec) = unsafe { (*self.ptr).retained_regs.pop() } {
             prev_rec.destroy()
         }
-        cb.retained_recording = Some(new_rec)
-        let _ = self.cache_box.set(0, cb)
+        unsafe { (*self.ptr).retained_regs.push(new_rec) }
 
         c_after.paint_runs = c_after.paint_runs + 1
         c_after.latched_dirty_mask = c_after.latched_dirty_mask & (~(DRAWN_DIRTY_PAINT | DRAWN_DIRTY_SLOT_FAST))
@@ -1151,7 +1192,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
             paint: c_after.revisions.paint + 1,
             semantics: c_after.revisions.semantics,
         }
-        let _ = self.ctrl.set(0, c_after)
+        if let Ok(_) = self.ctrl.replace(0, c_after) {}
         return Ok(tape_len)
     }
 
@@ -1159,7 +1200,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
     /// (zero `measure` and zero `paint` invocations required).
     @io
     pub fn run_semantics(self, write: WriteCtx) -> Result[i64, DrawnLifecycleError] {
-        let mut c = self.ctrl.index_get(0)
+        let mut c = self.ctrl.iter_get(0)
         if c.in_stage {
             return Err(DrawnLifecycleError.ReentrancyForbidden)
         }
@@ -1167,54 +1208,56 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
             return Err(DrawnLifecycleError.Unmounted)
         }
         if c.semantics_runs > 0 && (c.latched_dirty_mask & DRAWN_DIRTY_SEMANTICS) == 0 {
-            return Ok(self.cache_box.index_get(0).ax_nodes.len())
+            return Ok(unsafe { (*self.ptr).ax_nodes.len() })
         }
 
         c.in_stage = true
-        let _ = self.ctrl.set(0, c)
+        if let Ok(_) = self.ctrl.replace(0, c) {}
 
-        let db = self.domain_box.index_get(0)
-        let lc = self.cache_box.index_get(0).layout_cache
+        let db = unsafe { (*self.ptr).domain_box.iter_get(0) }
+        let lc = unsafe { (*self.ptr).layout_box.iter_get(0) }
         let ext = c.placed_extent
-        let recorded = Vec[RecordedStageDep].new()
-        let ok_box = Vec[Vec[VirtualAccessNode]].new()
-        let err_box = Vec[String].new()
+        let (rec_pool, rec_ptr) = dc_new_deps_recorder()
+        let err_box = BoundedVec[String].new(1)
+        let cnt_box = BoundedVec[i64].new(1)
+        let inst = self
+        let sem_fn = self.spec.project_semantics
         write.with_read(|r: ReadCtx| {
-            let deps = DrawnStageDeps { read: r, recorded: recorded }
-            match (self.spec.project_semantics)(deps, db.props, db.domain, lc, ext) {
-                Ok(v) => ok_box.push(v),
-                Err(e) => err_box.push(e),
+            let deps = DrawnStageDeps { read: r, ptr: rec_ptr }
+            match sem_fn(deps, db.props, db.domain, lc, ext) {
+                Ok(move next_nodes) => {
+                    let n = next_nodes.len()
+                    let _ = cnt_box.try_push(n)
+                    unsafe { (*inst.ptr).ax_nodes.clear() }
+                    let mut ni: i64 = 0
+                    while ni < n {
+                        unsafe { (*inst.ptr).ax_nodes.push(next_nodes.index_get(ni)) }
+                        ni = ni + 1
+                    }
+                    next_nodes.drop()
+                },
+                Err(e) => { let _ = err_box.try_push(e) },
             }
         })
 
-        let mut c_after = self.ctrl.index_get(0)
+        let mut c_after = self.ctrl.iter_get(0)
         c_after.in_stage = false
         if err_box.len() > 0 {
-            let reason = err_box.index_get(0)
-            ok_box.destroy()
+            let reason = err_box.iter_get(0)
+            cnt_box.destroy()
             err_box.destroy()
-            recorded.destroy()
+            dc_destroy_deps_recorder(rec_pool, rec_ptr)
             c_after.stage_failures = c_after.stage_failures + 1
             c_after.last_error = reason
-            let _ = self.ctrl.set(0, c_after)
+            if let Ok(_) = self.ctrl.replace(0, c_after) {}
             return Err(DrawnLifecycleError.StageFailed { stage: "semantics", reason: reason })
         }
 
-        let next_nodes = ok_box.index_get(0)
-        ok_box.destroy()
+        let cnt = cnt_box.iter_get(0)
+        cnt_box.destroy()
         err_box.destroy()
-        let cnt = next_nodes.len()
-        self.replace_stage_subscriptions(write, STAGE_IDX_SEMANTICS, recorded)
-        recorded.destroy()
-
-        let cb = self.cache_box.index_get(0)
-        cb.ax_nodes.clear()
-        let mut ni: i64 = 0
-        while ni < cnt {
-            cb.ax_nodes.push(next_nodes.index_get(ni))
-            ni = ni + 1
-        }
-        next_nodes.destroy()
+        self.replace_stage_subscriptions(write, STAGE_IDX_SEMANTICS, unsafe { (*rec_ptr).recorded })
+        dc_destroy_deps_recorder(rec_pool, rec_ptr)
 
         c_after.semantics_runs = c_after.semantics_runs + 1
         c_after.latched_dirty_mask = c_after.latched_dirty_mask & (~DRAWN_DIRTY_SEMANTICS)
@@ -1223,7 +1266,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
             paint: c_after.revisions.paint,
             semantics: c_after.revisions.semantics + 1,
         }
-        let _ = self.ctrl.set(0, c_after)
+        if let Ok(_) = self.ctrl.replace(0, c_after) {}
         return Ok(cnt)
     }
 
@@ -1231,7 +1274,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
     /// (zero `measure` and zero `paint` invocations required).
     @io
     pub fn run_ime_geometry(self, write: WriteCtx) -> Result[SurfaceRect, DrawnLifecycleError] {
-        let mut c = self.ctrl.index_get(0)
+        let mut c = self.ctrl.iter_get(0)
         if c.in_stage {
             return Err(DrawnLifecycleError.ReentrancyForbidden)
         }
@@ -1239,52 +1282,51 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
             return Err(DrawnLifecycleError.Unmounted)
         }
         if c.ime_runs > 0 && (c.latched_dirty_mask & DRAWN_DIRTY_IME_GEOMETRY) == 0 {
-            return Ok(self.cache_box.index_get(0).ime_rect)
+            return Ok(unsafe { (*self.ptr).ime_box.iter_get(0) })
         }
 
         c.in_stage = true
-        let _ = self.ctrl.set(0, c)
+        if let Ok(_) = self.ctrl.replace(0, c) {}
 
-        let db = self.domain_box.index_get(0)
-        let lc = self.cache_box.index_get(0).layout_cache
+        let db = unsafe { (*self.ptr).domain_box.iter_get(0) }
+        let lc = unsafe { (*self.ptr).layout_box.iter_get(0) }
         let ext = c.placed_extent
-        let recorded = Vec[RecordedStageDep].new()
-        let ok_box = Vec[SurfaceRect].new()
-        let err_box = Vec[String].new()
+        let (rec_pool, rec_ptr) = dc_new_deps_recorder()
+        let ok_box = BoundedVec[SurfaceRect].new(1)
+        let err_box = BoundedVec[String].new(1)
+        let ime_fn = self.spec.compute_ime_geometry
         write.with_read(|r: ReadCtx| {
-            let deps = DrawnStageDeps { read: r, recorded: recorded }
-            match (self.spec.compute_ime_geometry)(deps, db.props, db.domain, lc, ext) {
-                Ok(v) => ok_box.push(v),
-                Err(e) => err_box.push(e),
+            let deps = DrawnStageDeps { read: r, ptr: rec_ptr }
+            match ime_fn(deps, db.props, db.domain, lc, ext) {
+                Ok(v) => { let _ = ok_box.try_push(v) },
+                Err(e) => { let _ = err_box.try_push(e) },
             }
         })
 
-        let mut c_after = self.ctrl.index_get(0)
+        let mut c_after = self.ctrl.iter_get(0)
         c_after.in_stage = false
         if err_box.len() > 0 {
-            let reason = err_box.index_get(0)
+            let reason = err_box.iter_get(0)
             ok_box.destroy()
             err_box.destroy()
-            recorded.destroy()
+            dc_destroy_deps_recorder(rec_pool, rec_ptr)
             c_after.stage_failures = c_after.stage_failures + 1
             c_after.last_error = reason
-            let _ = self.ctrl.set(0, c_after)
+            if let Ok(_) = self.ctrl.replace(0, c_after) {}
             return Err(DrawnLifecycleError.StageFailed { stage: "ime_geometry", reason: reason })
         }
 
-        let rect = ok_box.index_get(0)
+        let rect = ok_box.iter_get(0)
         ok_box.destroy()
         err_box.destroy()
-        self.replace_stage_subscriptions(write, STAGE_IDX_IME, recorded)
-        recorded.destroy()
+        self.replace_stage_subscriptions(write, STAGE_IDX_IME, unsafe { (*rec_ptr).recorded })
+        dc_destroy_deps_recorder(rec_pool, rec_ptr)
 
-        let mut cb = self.cache_box.index_get(0)
-        cb.ime_rect = rect
-        let _ = self.cache_box.set(0, cb)
+        if let Ok(_) = unsafe { (*self.ptr).ime_box.replace(0, rect) } {}
 
         c_after.ime_runs = c_after.ime_runs + 1
         c_after.latched_dirty_mask = c_after.latched_dirty_mask & (~DRAWN_DIRTY_IME_GEOMETRY)
-        let _ = self.ctrl.set(0, c_after)
+        if let Ok(_) = self.ctrl.replace(0, c_after) {}
         return Ok(rect)
     }
 
@@ -1293,7 +1335,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
     /// retained `PaintRecording`, and fences all outstanding `DrawnCallbackToken`s.
     @io
     pub fn unmount(self, write: WriteCtx) -> Result[void, DrawnLifecycleError] {
-        let mut c = self.ctrl.index_get(0)
+        let mut c = self.ctrl.iter_get(0)
         if c.in_stage {
             return Err(DrawnLifecycleError.ReentrancyForbidden)
         }
@@ -1320,12 +1362,12 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
 
         let mut si: i64 = 0
         while si < STAGE_COUNT {
-            if let Some(stg_o) = self.subs.owners.index_get(si) {
+            if let Some(stg_o) = self.subs.owners.iter_get(si) {
                 if graph.owner_is_live(stg_o) {
                     let _ = graph.dispose_owner(stg_o)
                 }
             }
-            let _ = self.subs.owners.set(si, no_owner)
+            if let Ok(_) = self.subs.owners.replace(si, no_owner) {}
             si = si + 1
         }
         if graph.owner_is_live(self.root_owner) {
@@ -1338,53 +1380,44 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
             Err(_) => {},
         }
 
-        let db = self.domain_box.index_get(0)
-        let mut cb = self.cache_box.index_get(0)
+        let db = unsafe { (*self.ptr).domain_box.iter_get(0) }
+        let lc = unsafe { (*self.ptr).layout_box.iter_get(0) }
         if let Some(hook) = self.spec.on_unmount {
-            hook(db.domain, cb.layout_cache)
+            hook(db.domain, lc)
         }
-        if let Some(rec) = cb.retained_recording {
+        while let Some(rec) = unsafe { (*self.ptr).retained_regs.pop() } {
             rec.destroy()
         }
-        let no_rec: Option[PaintRecording] = None
-        cb.retained_recording = no_rec
-        cb.ax_nodes.clear()
-        let _ = self.cache_box.set(0, cb)
+        unsafe { (*self.ptr).ax_nodes.clear() }
 
         c.mounted = false
         c.pending_dirty_mask = DRAWN_DIRTY_NONE
         c.latched_dirty_mask = DRAWN_DIRTY_NONE
-        let _ = self.ctrl.set(0, c)
+        if let Ok(_) = self.ctrl.replace(0, c) {}
         return Ok(void)
     }
 
     @io
     pub fn destroy(self) -> void {
-        let ctrl = self.ctrl
-        let dbox = self.domain_box
-        let cbox = self.cache_box
-        let owners = self.subs.owners
-        let epochs = self.subs.sub_epochs
-        let armed = self.subs.armed_flags
-
-        let cb = cbox.index_get(0)
-        let opt_rec = cb.retained_recording
-        let ax = cb.ax_nodes
-        if let Some(rec) = opt_rec {
-            rec.destroy()
+        if builtin.addr(self.ptr) != 0 {
+            while let Some(rec) = unsafe { (*self.ptr).retained_regs.pop() } {
+                rec.destroy()
+            }
+            unsafe { (*self.ptr).domain_box.destroy() }
+            unsafe { (*self.ptr).layout_box.destroy() }
+            unsafe { (*self.ptr).ime_box.destroy() }
+            unsafe { builtin.drop_in_place[DrawnComponentInner[Props, DomainState, LayoutCache]](*self.ptr) }
         }
-        ax.destroy()
+        unsafe { self.pool.destroy() }
 
         let mut i: i64 = 0
-        while i < armed.len() {
-            armed.index_get(i).destroy()
+        while i < self.subs.armed_flags.len() {
+            self.subs.armed_flags.iter_get(i).destroy()
             i = i + 1
         }
-        armed.destroy()
-        owners.destroy()
-        epochs.destroy()
-        cbox.destroy()
-        dbox.destroy()
-        ctrl.destroy()
+        self.subs.armed_flags.destroy()
+        self.subs.owners.destroy()
+        self.subs.sub_epochs.destroy()
+        self.ctrl.destroy()
     }
 }
