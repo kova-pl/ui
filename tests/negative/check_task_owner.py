@@ -14,12 +14,13 @@ def reject(name: str, code: str, *terms: str) -> None:
         raise SystemExit(f"{name}: expected rejection, got {check.returncode}\n{check.stdout}{check.stderr}")
     diagnostics = json.loads(check.stdout)["targets"][0]["diagnostics"]
     errors = [d for d in diagnostics if d["severity"] == "error"]
-    if not errors or any(d["code"] != code or not all(term in d["message"] for term in terms)
+    if not errors or any(d["code"] != code or Path(d["file"]).resolve() != source.resolve()
+                         or not all(term in d["message"] for term in terms)
                          for d in errors):
         raise SystemExit(f"{name}: expected {code} mentioning {terms}, got {errors}")
     print(f"{name} rejected with {code}")
 
 
 reject("ui_owner_send", "E0210", "TaskOwner", "Send")
-reject("ui_job", "E0905", "Load", "Send")
-reject("ui_job_output", "E0202", "expected i64, found bool")
+reject("ui_job", "E0210", "Load", "Send")
+reject("ui_job_output", "E0210", "Flag", "OwnerJob[Output = i64]")
