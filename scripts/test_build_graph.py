@@ -16,6 +16,7 @@ EXPORTS = (
     "x/ui/text_layout.kova",
     "x/infra/text/unicode_bidi.kova",
     "tests/pure_kova/state_snap_migration_runner.kova",
+    "x/pal/desktop_host_win32.kova",
 )
 
 
