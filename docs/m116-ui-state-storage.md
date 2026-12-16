@@ -41,10 +41,12 @@ On macOS arm64, run each file separately with the experimental 0.5.1 compiler th
 set -e
 ulimit -s 32768
 for source in tests/pure_kova/test_{composer_submission,dock_tab_storage,markdown_storage,patch_card_storage,sum_tree_storage,table_selection_value,waveform_storage}.kova \
-    tests/agent_views/test_agent_interactions.kova tests/issues/001_tui/input_test.kova
+    tests/agent_views/test_agent_interactions.kova tests/issues/001_tui/input_test.kova tests/pure_kova/test_paragraph_shaper_and_rich_doc.kova
 do
     "$KOVA_BIN" run --verify-llvm --sanitize=mem "$source"
 done
 ```
 
-During migration each of these cases passed on the applicable local compiler build. The combined Agent interactions case passed again after the Markdown migration. SumTree, dock tabs and terminal input also ran at opt level 2. The original host-linked variable-list suite still uses retired lowercase C ABI syntax. The larger paragraph suite encountered additional E0707 diagnostics. Neither is included in these passes. No native host screenshot, cross-platform run or heap reduction measurement is implied.
+All ten files above passed with LLVM verification and memory checking on the macOS arm64 Stage-1 compiler built from fbdfd8f86. The paragraph test transfers owned recording fields in the pattern and drops both tapes before the associated surfaces. SumTree, dock tabs and terminal input also ran at opt level 2 during migration.
+
+The separate host-linked variable-list test now uses the current C ABI spelling. The full test passed checking and object generation. Its non-host assertions ran separately. The native scene library still failed to build, so the 120 host scroll rounds have no runtime result. No native host screenshot, cross-platform run or heap reduction measurement is implied.

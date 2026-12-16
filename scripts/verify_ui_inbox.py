@@ -59,9 +59,16 @@ def main():
     run(kova, "test", "tests/pure_kova/test_badge_contract.kova")
     for suite in ("task_owner", "async_badge", "controller_entity_store",
                   "subscription_owner_scope", "subscription_owner_rollback",
-                  "notice_tree", "drawn_component_lifecycle"):
+                  "notice_tree", "drawn_component_lifecycle", "composer_submission",
+                  "dock_tab_storage", "markdown_storage", "patch_card_storage",
+                  "sum_tree_storage", "table_selection_value", "waveform_storage",
+                  "paragraph_shaper_and_rich_doc"):
         run(kova, "run", f"tests/pure_kova/test_{suite}.kova", "--verify-llvm", "--sanitize=mem")
         print(f"PASS {suite}", flush=True)
+    for source in ("tests/agent_views/test_agent_interactions.kova",
+                   "tests/issues/001_tui/input_test.kova"):
+        run(kova, "run", source, "--verify-llvm", "--sanitize=mem")
+        print(f"PASS {source}", flush=True)
 
 
 if __name__ == "__main__":
