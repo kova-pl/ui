@@ -281,15 +281,17 @@ kova_import_object(KOVA_TEXT_LAYOUT_OBJ "kova_text_layout.o")
 
 kova_import_object(KOVA_UNICODE_UAX_OBJ "kova_unicode_uax.o")
 
+kova_import_object(KOVA_DESKTOP_HOST_OBJ "kova_desktop_host.o")
+
 add_library(kova_ui STATIC
     "${KOVA_HOST_ABI_OBJ}"
     "${KOVA_SCENE_CORE_OBJ}"
     "${KOVA_TEXT_LAYOUT_OBJ}"
     "${KOVA_UNICODE_UAX_OBJ}"
+    "${KOVA_DESKTOP_HOST_OBJ}"
     src/pal/render_pal.cpp
     src/pal/render_pal_codec.cpp
-    src/pal/sys_pal.c
-    src/ui_host/desktop_host_c_abi.cpp)
+    src/pal/sys_pal.c)
 target_include_directories(kova_ui PUBLIC "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>" "$<INSTALL_INTERFACE:include>")
 target_compile_features(kova_ui PUBLIC cxx_std_20)
 if(_kova_canvas_backend STREQUAL "d2d")

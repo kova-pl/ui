@@ -1,0 +1,2652 @@
+//! Pure-Kova Win32 FFI + GDI Desktop Host (`KOV-1730`).
+//!
+//! Replaces `src/ui_host/desktop_host_c_abi.cpp` with pure Kova FFI (`user32`, `gdi32`,
+//! `kernel32`, `dwmapi`) and GDI `StretchDIBits` presentation (zero COM / zero Direct2D).
+//! Keeps `include/kova/ui_host/desktop_host_c_abi.h` C11 ABI 100% intact and preserves
+//! `src/pal/text_pal_dwrite.cpp` + `src/pal/render_pal_d2d.cpp` unchanged.
+//!
+// @governance-ack: KOV-1730 Owner-approved Win32 FFI + GDI desktop host replacing src/ui_host/desktop_host_c_abi.cpp
+
+package x.pal.desktop_host_win32
+
+import std.fmt.{Buf}
+import std.text.{byte_at, byte_len}
+
+// ============================================================================
+// C11 ABI Constants (`include/kova/ui_host/desktop_host_c_abi.h`)
+// ============================================================================
+
+pub const DESK_EV_NONE: u32 = 0
+pub const DESK_EV_FOCUS: u32 = 1
+pub const DESK_EV_BLUR: u32 = 2
+pub const DESK_EV_KEY: u32 = 3
+pub const DESK_EV_TEXT: u32 = 4
+pub const DESK_EV_RESIZE: u32 = 5
+pub const DESK_EV_SCALE: u32 = 6
+pub const DESK_EV_MENU_ACTION: u32 = 7
+pub const DESK_EV_CLOSE_REQUESTED: u32 = 8
+pub const DESK_EV_POINTER: u32 = 9
+pub const DESK_EV_WHEEL: u32 = 10
+
+pub const DESK_PTR_MOVE: i32 = 0
+pub const DESK_PTR_LEFT_DOWN: i32 = 1
+pub const DESK_PTR_LEFT_UP: i32 = 2
+pub const DESK_PTR_RIGHT_DOWN: i32 = 3
+pub const DESK_PTR_RIGHT_UP: i32 = 4
+
+pub const MENU_COPY: u32 = 1001
+pub const MENU_PASTE: u32 = 1002
+pub const MENU_SELECT_ALL: u32 = 1003
+pub const MENU_CLEAR: u32 = 1004
+pub const MENU_CLOSE: u32 = 1009
+
+pub const EVENT_SOFT_CAP: usize = 4096
+pub const EVENT_HARD_CAP: usize = 65536
+
+const DESK_EVENT_BYTES: usize = 84
+const BG_SPAN_BYTES: usize = 16
+const GLYPH_INST_BYTES: usize = 16
+const VT_CELL_BYTES: u32 = 16
+
+// ============================================================================
+// C-Layout Structs (`@repr(c)`)
+// ============================================================================
+
+@repr(c)
+pub struct DesktopEventC {
+    pub kind: u32,
+    pub key_vk: u32,
+    pub mods: u32,
+    pub repeat_flag: u32,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub scale: f32,
+    pub action_id: u32,
+    pub pointer_x: i32,
+    pub pointer_y: i32,
+    pub pointer_btn: i32,
+    pub wheel_delta: i32,
+    pub utf8_len: u32,
+    pub utf8_bytes: [32]u8,
+}
+
+@repr(c)
+struct KovaMonoBgSpanC {
+    row: u16,
+    start_col: u16,
+    span_cols: u16,
+    layer: u16,
+    rgba8: u32,
+    radius_px: f32,
+}
+
+@repr(c)
+struct KovaMonoGlyphInstC {
+    codepoint: u32,
+    col: u16,
+    row: u16,
+    fg_rgba8: u32,
+    cell_span: u8,
+    style_flags: u8,
+    ext_cluster_id: u16,
+}
+
+@repr(c)
+struct KovaMonoGridBatchC {
+    cols: u32,
+    rows: u32,
+    padding_px: f32,
+    cell_w_px: f32,
+    cell_h_px: f32,
+    baseline_px: f32,
+    default_bg_rgba8: u32,
+    full_clear: bool,
+    dirty_row_bitset: usize,
+    dirty_bitset_words: u32,
+    bg_spans: usize,
+    bg_span_count: u32,
+    glyphs: usize,
+    glyph_count: u32,
+    images: usize,
+    image_count: u32,
+    ext_utf8_pool: usize,
+    ext_utf8_pool_len: u32,
+}
+
+@repr(c)
+struct WinRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+@repr(c)
+struct WinPoint {
+    x: i32,
+    y: i32,
+}
+
+@repr(c)
+struct WinMsg {
+    hwnd: usize,
+    message: u32,
+    _pad0: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    pt_x: i32,
+    pt_y: i32,
+    _pad1: u32,
+}
+
+@repr(c)
+struct WinWndClassExW {
+    cb_size: u32,
+    style: u32,
+    lpfn_wnd_proc: extern "C" fn(usize, u32, usize, isize) -> isize,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: usize,
+    h_icon: usize,
+    h_cursor: usize,
+    hbr_background: usize,
+    lpsz_menu_name: usize,
+    lpsz_class_name: usize,
+    h_icon_sm: usize,
+}
+
+@repr(c)
+struct WinBitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+@repr(c)
+struct WinDpiCtxFnBox {
+    cb: extern "C" fn(isize) -> i32,
+}
+
+@repr(c)
+struct WinGetDpiFnBox {
+    cb: extern "C" fn(usize) -> u32,
+}
+
+@repr(c)
+struct WinHostState {
+    hwnd: usize,
+    width_px: u32,
+    height_px: u32,
+    dpi: u32,
+    high_surrogate: u32,
+    bmp_w: u32,
+    bmp_h: u32,
+    last_frame_w: u32,
+    last_frame_h: u32,
+    rgba_frame_ptr: usize,
+    rgba_frame_len: usize,
+    rgba_frame_cap: usize,
+    bgra_stage_ptr: usize,
+    bgra_stage_len: usize,
+    bgra_stage_cap: usize,
+    cached_font: usize,
+    cached_font_family_ptr: usize,
+    cached_font_family_len: usize,
+    cached_font_pt: f32,
+    cached_font_scale: f32,
+    bg_spans_ptr: usize,
+    bg_spans_cap: usize,
+    glyphs_ptr: usize,
+    glyphs_cap: usize,
+    events_ptr: usize,
+    events_head: usize,
+    events_len: usize,
+    events_cap: usize,
+}
+
+// ============================================================================
+// Portable Safe Wrapper Result Structs (consumed by `x/ui/desktop_native.kova`)
+// ============================================================================
+
+pub struct PalClientMetrics {
+    pub width_px: u32,
+    pub height_px: u32,
+    pub scale: f32,
+}
+
+pub struct PalMonoFontMetrics {
+    pub cell_w_px: f32,
+    pub cell_h_px: f32,
+    pub baseline_px: f32,
+}
+
+pub struct PalPolledEvent {
+    pub has_event: bool,
+    pub kind: u32,
+    pub key_vk: u32,
+    pub mods: u32,
+    pub repeat_flag: u32,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub scale: f32,
+    pub action_id: u32,
+    pub pointer_x: i32,
+    pub pointer_y: i32,
+    pub pointer_btn: i32,
+    pub wheel_delta: i32,
+    pub text: String,
+}
+
+// ============================================================================
+// C Runtime Allocator Externs
+// ============================================================================
+
+extern "C" fn kova_pal_calloc(nmemb: usize, size: usize) -> usize
+extern "C" fn kova_pal_free(ptr: usize) -> void
+
+@io
+fn host_calloc(nmemb: usize, size: usize) -> usize {
+    if nmemb == 0 || size == 0 {
+        return 0
+    }
+    return unsafe { kova_pal_calloc(nmemb, size) }
+}
+
+@io
+fn host_free(ptr: usize) -> void {
+    if ptr != 0 {
+        unsafe { kova_pal_free(ptr) }
+    }
+}
+
+// ============================================================================
+// Portable Pure-Kova Helpers (UTF-8, Color Packing, Event Queue, Buffer Ops)
+// ============================================================================
+
+pub fn empty_desktop_event() -> DesktopEventC {
+    return DesktopEventC {
+        kind: DESK_EV_NONE,
+        key_vk: 0,
+        mods: 0,
+        repeat_flag: 0,
+        width_px: 0,
+        height_px: 0,
+        scale: 0.0,
+        action_id: 0,
+        pointer_x: 0,
+        pointer_y: 0,
+        pointer_btn: 0,
+        wheel_delta: 0,
+        utf8_len: 0,
+        utf8_bytes: [
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+    }
+}
+
+pub fn encode_utf8_into_event(cp: u32, mut ev: DesktopEventC) -> DesktopEventC {
+    if cp < 0x80 {
+        ev.utf8_bytes[0] = builtin.truncate[u8](cp)
+        ev.utf8_len = 1
+        return ev
+    }
+    if cp < 0x800 {
+        ev.utf8_bytes[0] = builtin.truncate[u8](0xC0 | (cp >> 6))
+        ev.utf8_bytes[1] = builtin.truncate[u8](0x80 | (cp & 0x3F))
+        ev.utf8_len = 2
+        return ev
+    }
+    if cp < 0x10000 {
+        ev.utf8_bytes[0] = builtin.truncate[u8](0xE0 | (cp >> 12))
+        ev.utf8_bytes[1] = builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3F))
+        ev.utf8_bytes[2] = builtin.truncate[u8](0x80 | (cp & 0x3F))
+        ev.utf8_len = 3
+        return ev
+    }
+    if cp <= 0x10FFFF {
+        ev.utf8_bytes[0] = builtin.truncate[u8](0xF0 | (cp >> 18))
+        ev.utf8_bytes[1] = builtin.truncate[u8](0x80 | ((cp >> 12) & 0x3F))
+        ev.utf8_bytes[2] = builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3F))
+        ev.utf8_bytes[3] = builtin.truncate[u8](0x80 | (cp & 0x3F))
+        ev.utf8_len = 4
+        return ev
+    }
+    ev.utf8_len = 0
+    return ev
+}
+
+pub fn decode_utf16_surrogate_pair(high: u32, low: u32) -> u32 {
+    if high < 0xD800 || high > 0xDBFF || low < 0xDC00 || low > 0xDFFF {
+        return 0
+    }
+    return 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
+}
+
+fn rgb24_to_rgba8_be(rgb: u32, alpha: u8) -> u32 {
+    return ((rgb & 0x00FFFFFF) << 8) | builtin.to[u32](alpha)
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+fn round_f32_nonneg(v: f32) -> f32 {
+    if v <= 0.0 { return 0.0 }
+    let i = builtin.lossy_to[i32](v + 0.5)
+    return builtin.lossy_to[f32](i)
+}
+
+fn abs_diff_f32(a: f32, b: f32) -> f32 {
+    let d = a - b
+    return if d < 0.0 { -d } else { d }
+}
+
+fn memcpy_bytes(dst: usize, src: usize, len: usize) -> void {
+    if dst == 0 || src == 0 || len == 0 { return }
+    let d = builtin.lossy_to[i64](dst)
+    let s = builtin.lossy_to[i64](src)
+    let n = builtin.lossy_to[i64](len)
+    let mut i: i64 = 0
+    while i < n {
+        let b = unsafe { ptr_load[u8](s, i) }
+        unsafe { ptr_store[u8](d, i, b) }
+        i += 1
+    }
+}
+
+fn cstr_len(ptr: usize) -> usize {
+    if ptr == 0 { return 0 }
+    let base = builtin.lossy_to[i64](ptr)
+    let mut i: i64 = 0
+    while (unsafe { ptr_load[u8](base, i) }) != 0 {
+        i += 1
+    }
+    return builtin.lossy_to[usize](i)
+}
+
+fn cstr_eq_buf(a_ptr: usize, a_len: usize, b_ptr: usize, b_len: usize) -> bool {
+    if a_len != b_len { return false }
+    if a_len == 0 { return true }
+    if a_ptr == 0 || b_ptr == 0 { return false }
+    let a = builtin.lossy_to[i64](a_ptr)
+    let b = builtin.lossy_to[i64](b_ptr)
+    let n = builtin.lossy_to[i64](a_len)
+    let mut i: i64 = 0
+    while i < n {
+        if (unsafe { ptr_load[u8](a, i) }) != (unsafe { ptr_load[u8](b, i) }) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+@io
+fn alloc_cstr_from_string(s: String) -> usize {
+    let n = byte_len(s)
+    let p = host_calloc(1, builtin.lossy_to[usize](n + 1))
+    if p == 0 { return 0 }
+    let base = builtin.lossy_to[i64](p)
+    let mut i: i64 = 0
+    while i < n {
+        let b = builtin.truncate[u8](byte_at(s, i))
+        unsafe { ptr_store[u8](base, i, b) }
+        i += 1
+    }
+    unsafe { ptr_store[u8](base, n, 0) }
+    return p
+}
+
+fn bytes_ptr_to_string(ptr: usize, len: i64) -> String {
+    if ptr == 0 || len <= 0 { return "" }
+    let raw_bytes: [256]String = [
+        "", "\x01", "\x02", "\x03", "\x04", "\x05", "\x06", "\x07",
+        "\x08", "\x09", "\x0a", "\x0b", "\x0c", "\x0d", "\x0e", "\x0f",
+        "\x10", "\x11", "\x12", "\x13", "\x14", "\x15", "\x16", "\x17",
+        "\x18", "\x19", "\x1a", "\x1b", "\x1c", "\x1d", "\x1e", "\x1f",
+        "\x20", "\x21", "\x22", "\x23", "\x24", "\x25", "\x26", "\x27",
+        "\x28", "\x29", "\x2a", "\x2b", "\x2c", "\x2d", "\x2e", "\x2f",
+        "\x30", "\x31", "\x32", "\x33", "\x34", "\x35", "\x36", "\x37",
+        "\x38", "\x39", "\x3a", "\x3b", "\x3c", "\x3d", "\x3e", "\x3f",
+        "\x40", "\x41", "\x42", "\x43", "\x44", "\x45", "\x46", "\x47",
+        "\x48", "\x49", "\x4a", "\x4b", "\x4c", "\x4d", "\x4e", "\x4f",
+        "\x50", "\x51", "\x52", "\x53", "\x54", "\x55", "\x56", "\x57",
+        "\x58", "\x59", "\x5a", "\x5b", "\x5c", "\x5d", "\x5e", "\x5f",
+        "\x60", "\x61", "\x62", "\x63", "\x64", "\x65", "\x66", "\x67",
+        "\x68", "\x69", "\x6a", "\x6b", "\x6c", "\x6d", "\x6e", "\x6f",
+        "\x70", "\x71", "\x72", "\x73", "\x74", "\x75", "\x76", "\x77",
+        "\x78", "\x79", "\x7a", "\x7b", "\x7c", "\x7d", "\x7e", "\x7f",
+        "\x80", "\x81", "\x82", "\x83", "\x84", "\x85", "\x86", "\x87",
+        "\x88", "\x89", "\x8a", "\x8b", "\x8c", "\x8d", "\x8e", "\x8f",
+        "\x90", "\x91", "\x92", "\x93", "\x94", "\x95", "\x96", "\x97",
+        "\x98", "\x99", "\x9a", "\x9b", "\x9c", "\x9d", "\x9e", "\x9f",
+        "\xa0", "\xa1", "\xa2", "\xa3", "\xa4", "\xa5", "\xa6", "\xa7",
+        "\xa8", "\xa9", "\xaa", "\xab", "\xac", "\xad", "\xae", "\xaf",
+        "\xb0", "\xb1", "\xb2", "\xb3", "\xb4", "\xb5", "\xb6", "\xb7",
+        "\xb8", "\xb9", "\xba", "\xbb", "\xbc", "\xbd", "\xbe", "\xbf",
+        "\xc0", "\xc1", "\xc2", "\xc3", "\xc4", "\xc5", "\xc6", "\xc7",
+        "\xc8", "\xc9", "\xca", "\xcb", "\xcc", "\xcd", "\xce", "\xcf",
+        "\xd0", "\xd1", "\xd2", "\xd3", "\xd4", "\xd5", "\xd6", "\xd7",
+        "\xd8", "\xd9", "\xda", "\xdb", "\xdc", "\xdd", "\xde", "\xdf",
+        "\xe0", "\xe1", "\xe2", "\xe3", "\xe4", "\xe5", "\xe6", "\xe7",
+        "\xe8", "\xe9", "\xea", "\xeb", "\xec", "\xed", "\xee", "\xef",
+        "\xf0", "\xf1", "\xf2", "\xf3", "\xf4", "\xf5", "\xf6", "\xf7",
+        "\xf8", "\xf9", "\xfa", "\xfb", "\xfc", "\xfd", "\xfe", "\xff",
+    ]
+    let base = builtin.lossy_to[i64](ptr)
+    let mut b = Buf.create()
+    defer b.close()
+    let mut i: i64 = 0
+    while i < len {
+        let ch = unsafe { ptr_load[u8](base, i) }
+        if ch != 0 {
+            b.push_str(raw_bytes[builtin.to[i64](ch)])
+        }
+        i += 1
+    }
+    return b.finish()
+}
+
+// ============================================================================
+// Portable Bounded Event Ring Queue (Coalescing + Soft/Hard Cap Non-Dropping)
+// ============================================================================
+
+@io
+fn host_queue_ensure_cap(st_ptr: usize, need: usize) -> bool {
+    let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+    if st.events_cap >= need {
+        return true
+    }
+    let mut ncap: usize = if st.events_cap == 0 { 64 } else { st.events_cap }
+    while ncap < need {
+        ncap = ncap * 2
+        if ncap > EVENT_HARD_CAP {
+            ncap = EVENT_HARD_CAP
+            break
+        }
+    }
+    let nbuf = host_calloc(ncap, DESK_EVENT_BYTES)
+    if nbuf == 0 {
+        return false
+    }
+    let old_buf = st.events_ptr
+    let old_cap = st.events_cap
+    let mut i: usize = 0
+    while i < st.events_len {
+        let src_idx = (st.events_head + i) % old_cap
+        let ev = unsafe {
+            ptr_load[DesktopEventC](builtin.lossy_to[i64](old_buf), builtin.lossy_to[i64](src_idx))
+        }
+        unsafe {
+            ptr_store[DesktopEventC](builtin.lossy_to[i64](nbuf), builtin.lossy_to[i64](i), ev)
+        }
+        i += 1
+    }
+    host_free(old_buf)
+    st.events_ptr = nbuf
+    st.events_head = 0
+    st.events_cap = ncap
+    unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+    return true
+}
+
+@io
+fn host_push_event_with_caps(st_ptr: usize, ev: DesktopEventC, soft_cap: usize, hard_cap: usize) -> void {
+    if st_ptr == 0 { return }
+    let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+    if st.events_len > 0 && st.events_ptr != 0 && st.events_cap > 0 {
+        let back_idx = (st.events_head + st.events_len - 1) % st.events_cap
+        let mut back = unsafe {
+            ptr_load[DesktopEventC](builtin.lossy_to[i64](st.events_ptr), builtin.lossy_to[i64](back_idx))
+        }
+        if (ev.kind == DESK_EV_RESIZE || ev.kind == DESK_EV_SCALE) && back.kind == ev.kind {
+            unsafe {
+                ptr_store[DesktopEventC](builtin.lossy_to[i64](st.events_ptr), builtin.lossy_to[i64](back_idx), ev)
+            }
+            return
+        }
+        if ev.kind == DESK_EV_POINTER && ev.pointer_btn == DESK_PTR_MOVE && back.kind == DESK_EV_POINTER && back.pointer_btn == DESK_PTR_MOVE {
+            unsafe {
+                ptr_store[DesktopEventC](builtin.lossy_to[i64](st.events_ptr), builtin.lossy_to[i64](back_idx), ev)
+            }
+            return
+        }
+        if ev.kind == DESK_EV_WHEEL && back.kind == DESK_EV_WHEEL && back.mods == ev.mods {
+            back.wheel_delta = back.wheel_delta + ev.wheel_delta
+            unsafe {
+                ptr_store[DesktopEventC](builtin.lossy_to[i64](st.events_ptr), builtin.lossy_to[i64](back_idx), back)
+            }
+            return
+        }
+    }
+    if st.events_len >= soft_cap && st.events_ptr != 0 && st.events_cap > 0 {
+        let mut found: usize = st.events_len
+        let mut i: usize = 0
+        while i < st.events_len {
+            let idx = (st.events_head + i) % st.events_cap
+            let q = unsafe {
+                ptr_load[DesktopEventC](builtin.lossy_to[i64](st.events_ptr), builtin.lossy_to[i64](idx))
+            }
+            if q.kind == DESK_EV_POINTER && q.pointer_btn == DESK_PTR_MOVE {
+                found = i
+                break
+            }
+            i += 1
+        }
+        if found < st.events_len {
+            let mut j = found
+            while j + 1 < st.events_len {
+                let dst_idx = (st.events_head + j) % st.events_cap
+                let src_idx = (st.events_head + j + 1) % st.events_cap
+                let next_ev = unsafe {
+                    ptr_load[DesktopEventC](builtin.lossy_to[i64](st.events_ptr), builtin.lossy_to[i64](src_idx))
+                }
+                unsafe {
+                    ptr_store[DesktopEventC](builtin.lossy_to[i64](st.events_ptr), builtin.lossy_to[i64](dst_idx), next_ev)
+                }
+                j += 1
+            }
+            st.events_len = st.events_len - 1
+            unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+        }
+    }
+    if st.events_len < hard_cap {
+        if !host_queue_ensure_cap(st_ptr, st.events_len + 1) {
+            return
+        }
+        let mut st2 = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+        let slot = (st2.events_head + st2.events_len) % st2.events_cap
+        unsafe {
+            ptr_store[DesktopEventC](builtin.lossy_to[i64](st2.events_ptr), builtin.lossy_to[i64](slot), ev)
+        }
+        st2.events_len = st2.events_len + 1
+        unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st2) }
+        return
+    }
+    if ev.kind == DESK_EV_CLOSE_REQUESTED && st.events_len > 0 && st.events_ptr != 0 && st.events_cap > 0 {
+        let back_idx = (st.events_head + st.events_len - 1) % st.events_cap
+        unsafe {
+            ptr_store[DesktopEventC](builtin.lossy_to[i64](st.events_ptr), builtin.lossy_to[i64](back_idx), ev)
+        }
+    }
+}
+
+@io
+fn host_push_event(st_ptr: usize, ev: DesktopEventC) -> void {
+    host_push_event_with_caps(st_ptr, ev, EVENT_SOFT_CAP, EVENT_HARD_CAP)
+}
+
+@io
+fn host_pop_event(st_ptr: usize, out_ev_ptr: usize) -> bool {
+    if st_ptr == 0 || out_ev_ptr == 0 { return false }
+    let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+    if st.events_len == 0 || st.events_ptr == 0 || st.events_cap == 0 {
+        unsafe { ptr_store[DesktopEventC](builtin.lossy_to[i64](out_ev_ptr), 0, empty_desktop_event()) }
+        return false
+    }
+    let ev = unsafe {
+        ptr_load[DesktopEventC](builtin.lossy_to[i64](st.events_ptr), builtin.lossy_to[i64](st.events_head))
+    }
+    st.events_head = (st.events_head + 1) % st.events_cap
+    st.events_len = st.events_len - 1
+    unsafe {
+        ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st)
+        ptr_store[DesktopEventC](builtin.lossy_to[i64](out_ev_ptr), 0, ev)
+    }
+    return true
+}
+
+// ============================================================================
+// Portable Testable Blit Result & Queue Contract Helpers (for Unit Tests)
+// ============================================================================
+
+/// Evaluates GDI `StretchDIBits` / `GetDC` return contract:
+/// `hdc == 0` or `scanlines <= 0` (`0` or `GDI_ERROR = -1`) MUST propagate `false`.
+pub fn gdi_blit_succeeded(hdc: usize, scanlines: i32) -> bool {
+    return hdc != 0 && scanlines > 0
+}
+
+@io
+pub fn test_queue_create() -> usize {
+    return host_calloc(1, 256)
+}
+
+@io
+pub fn test_queue_destroy(q: usize) -> void {
+    if q == 0 { return }
+    let st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](q), 0) }
+    host_free(st.events_ptr)
+    host_free(q)
+}
+
+@io
+pub fn test_queue_push_capped(q: usize, ev: DesktopEventC, soft_cap: usize, hard_cap: usize) -> void {
+    host_push_event_with_caps(q, ev, soft_cap, hard_cap)
+}
+
+@io
+pub fn test_queue_len(q: usize) -> usize {
+    if q == 0 { return 0 }
+    let st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](q), 0) }
+    return st.events_len
+}
+
+@io
+pub fn test_queue_pop(q: usize) -> Option[DesktopEventC] {
+    if q == 0 { return None }
+    let buf = host_calloc(1, DESK_EVENT_BYTES)
+    if buf == 0 { return None }
+    defer host_free(buf)
+    if !host_pop_event(q, buf) {
+        return None
+    }
+    return Some(unsafe { ptr_load[DesktopEventC](builtin.lossy_to[i64](buf), 0) })
+}
+
+// ============================================================================
+// Win32 FFI + GDI Implementation (`@cfg(target_os: "windows")`)
+// ============================================================================
+
+@cfg(target_os: "windows")
+const CP_UTF8: u32 = 65001
+@cfg(target_os: "windows")
+const CS_HREDRAW: u32 = 0x0002
+@cfg(target_os: "windows")
+const CS_VREDRAW: u32 = 0x0001
+@cfg(target_os: "windows")
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000
+@cfg(target_os: "windows")
+const CW_USEDEFAULT: i32 = -2147483648
+@cfg(target_os: "windows")
+const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410
+@cfg(target_os: "windows")
+const IDC_IBEAM: usize = 32513
+@cfg(target_os: "windows")
+const GWLP_USERDATA: i32 = -21
+@cfg(target_os: "windows")
+const SW_SHOW: i32 = 5
+@cfg(target_os: "windows")
+const SWP_NOSIZE: u32 = 0x0001
+@cfg(target_os: "windows")
+const SWP_NOMOVE: u32 = 0x0002
+@cfg(target_os: "windows")
+const SWP_NOZORDER: u32 = 0x0004
+@cfg(target_os: "windows")
+const SWP_NOACTIVATE: u32 = 0x0010
+@cfg(target_os: "windows")
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20
+@cfg(target_os: "windows")
+const PM_REMOVE: u32 = 0x0001
+@cfg(target_os: "windows")
+const COLORONCOLOR: i32 = 3
+@cfg(target_os: "windows")
+const DIB_RGB_COLORS: u32 = 0
+@cfg(target_os: "windows")
+const SRCCOPY: u32 = 0x00CC0020
+@cfg(target_os: "windows")
+const CF_UNICODETEXT: u32 = 13
+@cfg(target_os: "windows")
+const GMEM_MOVEABLE: u32 = 0x0002
+@cfg(target_os: "windows")
+const MF_STRING: u32 = 0x0000
+@cfg(target_os: "windows")
+const MF_SEPARATOR: u32 = 0x0800
+@cfg(target_os: "windows")
+const TPM_RIGHTBUTTON: u32 = 0x0002
+@cfg(target_os: "windows")
+const TPM_RETURNCMD: u32 = 0x0100
+@cfg(target_os: "windows")
+const SIZE_MINIMIZED: usize = 1
+@cfg(target_os: "windows")
+const MK_LBUTTON: usize = 0x0001
+@cfg(target_os: "windows")
+const WHEEL_DELTA: i32 = 120
+
+// Win32 Window Messages
+@cfg(target_os: "windows")
+const WM_DESTROY: u32 = 0x0002
+@cfg(target_os: "windows")
+const WM_SIZE: u32 = 0x0005
+@cfg(target_os: "windows")
+const WM_SETFOCUS: u32 = 0x0007
+@cfg(target_os: "windows")
+const WM_KILLFOCUS: u32 = 0x0008
+@cfg(target_os: "windows")
+const WM_PAINT: u32 = 0x000F
+@cfg(target_os: "windows")
+const WM_CLOSE: u32 = 0x0010
+@cfg(target_os: "windows")
+const WM_QUIT: u32 = 0x0012
+@cfg(target_os: "windows")
+const WM_ERASEBKGND: u32 = 0x0014
+@cfg(target_os: "windows")
+const WM_NCCREATE: u32 = 0x0081
+@cfg(target_os: "windows")
+const WM_KEYDOWN: u32 = 0x0100
+@cfg(target_os: "windows")
+const WM_CHAR: u32 = 0x0102
+@cfg(target_os: "windows")
+const WM_SYSKEYDOWN: u32 = 0x0104
+@cfg(target_os: "windows")
+const WM_MOUSEMOVE: u32 = 0x0200
+@cfg(target_os: "windows")
+const WM_LBUTTONDOWN: u32 = 0x0201
+@cfg(target_os: "windows")
+const WM_LBUTTONUP: u32 = 0x0202
+@cfg(target_os: "windows")
+const WM_RBUTTONUP: u32 = 0x0205
+@cfg(target_os: "windows")
+const WM_MOUSEWHEEL: u32 = 0x020A
+@cfg(target_os: "windows")
+const WM_DPICHANGED: u32 = 0x02E0
+
+// Win32 Virtual Keys
+@cfg(target_os: "windows")
+const VK_BACK: u32 = 0x08
+@cfg(target_os: "windows")
+const VK_TAB: u32 = 0x09
+@cfg(target_os: "windows")
+const VK_RETURN: u32 = 0x0D
+@cfg(target_os: "windows")
+const VK_SHIFT: u32 = 0x10
+@cfg(target_os: "windows")
+const VK_CONTROL: u32 = 0x11
+@cfg(target_os: "windows")
+const VK_MENU: u32 = 0x12
+@cfg(target_os: "windows")
+const VK_ESCAPE: u32 = 0x1B
+@cfg(target_os: "windows")
+const VK_PRIOR: u32 = 0x21
+@cfg(target_os: "windows")
+const VK_NEXT: u32 = 0x22
+@cfg(target_os: "windows")
+const VK_END: u32 = 0x23
+@cfg(target_os: "windows")
+const VK_HOME: u32 = 0x24
+@cfg(target_os: "windows")
+const VK_LEFT: u32 = 0x25
+@cfg(target_os: "windows")
+const VK_UP: u32 = 0x26
+@cfg(target_os: "windows")
+const VK_RIGHT: u32 = 0x27
+@cfg(target_os: "windows")
+const VK_DOWN: u32 = 0x28
+@cfg(target_os: "windows")
+const VK_INSERT: u32 = 0x2D
+@cfg(target_os: "windows")
+const VK_DELETE: u32 = 0x2E
+@cfg(target_os: "windows")
+const VK_LWIN: i32 = 0x5B
+@cfg(target_os: "windows")
+const VK_RWIN: i32 = 0x5C
+@cfg(target_os: "windows")
+const VK_F1: u32 = 0x70
+@cfg(target_os: "windows")
+const VK_F12: u32 = 0x7B
+@cfg(target_os: "windows")
+const VK_LSHIFT: u32 = 0xA0
+@cfg(target_os: "windows")
+const VK_RSHIFT: u32 = 0xA1
+@cfg(target_os: "windows")
+const VK_LCONTROL: u32 = 0xA2
+@cfg(target_os: "windows")
+const VK_RCONTROL: u32 = 0xA3
+@cfg(target_os: "windows")
+const VK_LMENU: u32 = 0xA4
+@cfg(target_os: "windows")
+const VK_RMENU: u32 = 0xA5
+
+// kernel32.dll
+@cfg(target_os: "windows")
+extern "C" fn GetModuleHandleW(lp_module_name: usize) -> usize
+@cfg(target_os: "windows")
+extern "C" fn GetProcAddress(h_module: usize, lp_proc_name: usize) -> usize
+@cfg(target_os: "windows")
+extern "C" fn GetLastError() -> u32
+@cfg(target_os: "windows")
+extern "C" fn MultiByteToWideChar(
+    code_page: u32,
+    flags: u32,
+    src: usize,
+    src_len: i32,
+    dst: usize,
+    dst_len: i32,
+) -> i32
+@cfg(target_os: "windows")
+extern "C" fn WideCharToMultiByte(
+    code_page: u32,
+    flags: u32,
+    src: usize,
+    src_len: i32,
+    dst: usize,
+    dst_len: i32,
+    def_ch: usize,
+    used_def: usize,
+) -> i32
+@cfg(target_os: "windows")
+extern "C" fn GlobalAlloc(flags: u32, bytes: usize) -> usize
+@cfg(target_os: "windows")
+extern "C" fn GlobalLock(hmem: usize) -> usize
+@cfg(target_os: "windows")
+extern "C" fn GlobalUnlock(hmem: usize) -> i32
+@cfg(target_os: "windows")
+extern "C" fn GlobalFree(hmem: usize) -> usize
+
+// user32.dll
+@cfg(target_os: "windows")
+extern "C" fn RegisterClassExW(lpwcx: usize) -> u16
+@cfg(target_os: "windows")
+extern "C" fn CreateWindowExW(
+    ex_style: u32,
+    class_name: usize,
+    win_name: usize,
+    style: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    parent: usize,
+    menu: usize,
+    inst: usize,
+    param: usize,
+) -> usize
+@cfg(target_os: "windows")
+extern "C" fn DestroyWindow(hwnd: usize) -> i32
+@cfg(target_os: "windows")
+extern "C" fn ShowWindow(hwnd: usize, cmd: i32) -> i32
+@cfg(target_os: "windows")
+extern "C" fn UpdateWindow(hwnd: usize) -> i32
+@cfg(target_os: "windows")
+extern "C" fn SetForegroundWindow(hwnd: usize) -> i32
+@cfg(target_os: "windows")
+extern "C" fn SetFocus(hwnd: usize) -> usize
+@cfg(target_os: "windows")
+extern "C" fn SetCapture(hwnd: usize) -> usize
+@cfg(target_os: "windows")
+extern "C" fn GetCapture() -> usize
+@cfg(target_os: "windows")
+extern "C" fn ReleaseCapture() -> i32
+@cfg(target_os: "windows")
+extern "C" fn SetWindowTextW(hwnd: usize, text: usize) -> i32
+@cfg(target_os: "windows")
+extern "C" fn GetClientRect(hwnd: usize, rect: usize) -> i32
+@cfg(target_os: "windows")
+extern "C" fn AdjustWindowRectEx(rect: usize, style: u32, menu: i32, ex_style: u32) -> i32
+@cfg(target_os: "windows")
+extern "C" fn SetWindowPos(
+    hwnd: usize,
+    insert_after: usize,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+) -> i32
+@cfg(target_os: "windows")
+extern "C" fn InvalidateRect(hwnd: usize, rect: usize, erase: i32) -> i32
+@cfg(target_os: "windows")
+extern "C" fn GetWindowLongPtrW(hwnd: usize, index: i32) -> isize
+@cfg(target_os: "windows")
+extern "C" fn SetWindowLongPtrW(hwnd: usize, index: i32, new_long: isize) -> isize
+@cfg(target_os: "windows")
+extern "C" fn DefWindowProcW(hwnd: usize, msg: u32, wp: usize, lp: isize) -> isize
+@cfg(target_os: "windows")
+extern "C" fn PeekMessageW(msg: usize, hwnd: usize, fmin: u32, fmax: u32, rem: u32) -> i32
+@cfg(target_os: "windows")
+extern "C" fn TranslateMessage(msg: usize) -> i32
+@cfg(target_os: "windows")
+extern "C" fn DispatchMessageW(msg: usize) -> isize
+@cfg(target_os: "windows")
+extern "C" fn GetKeyState(vk: i32) -> i16
+@cfg(target_os: "windows")
+extern "C" fn LoadCursorW(inst: usize, name: usize) -> usize
+@cfg(target_os: "windows")
+extern "C" fn BeginPaint(hwnd: usize, ps: usize) -> usize
+@cfg(target_os: "windows")
+extern "C" fn EndPaint(hwnd: usize, ps: usize) -> i32
+@cfg(target_os: "windows")
+extern "C" fn GetDC(hwnd: usize) -> usize
+@cfg(target_os: "windows")
+extern "C" fn ReleaseDC(hwnd: usize, hdc: usize) -> i32
+@cfg(target_os: "windows")
+extern "C" fn ClientToScreen(hwnd: usize, pt: usize) -> i32
+@cfg(target_os: "windows")
+extern "C" fn CreatePopupMenu() -> usize
+@cfg(target_os: "windows")
+extern "C" fn AppendMenuW(menu: usize, flags: u32, id: usize, item: usize) -> i32
+@cfg(target_os: "windows")
+extern "C" fn TrackPopupMenu(
+    menu: usize,
+    flags: u32,
+    x: i32,
+    y: i32,
+    reserved: i32,
+    hwnd: usize,
+    rect: usize,
+) -> i32
+@cfg(target_os: "windows")
+extern "C" fn DestroyMenu(menu: usize) -> i32
+@cfg(target_os: "windows")
+extern "C" fn OpenClipboard(hwnd: usize) -> i32
+@cfg(target_os: "windows")
+extern "C" fn CloseClipboard() -> i32
+@cfg(target_os: "windows")
+extern "C" fn EmptyClipboard() -> i32
+@cfg(target_os: "windows")
+extern "C" fn GetClipboardData(fmt: u32) -> usize
+@cfg(target_os: "windows")
+extern "C" fn SetClipboardData(fmt: u32, hmem: usize) -> usize
+@cfg(target_os: "windows")
+extern "C" fn FillRect(hdc: usize, rect: usize, hbr: usize) -> i32
+
+// gdi32.dll (replaces D2D/COM presentation)
+@cfg(target_os: "windows")
+extern "C" fn StretchDIBits(
+    hdc: usize,
+    x_dest: i32,
+    y_dest: i32,
+    dest_w: i32,
+    dest_h: i32,
+    x_src: i32,
+    y_src: i32,
+    src_w: i32,
+    src_h: i32,
+    bits: usize,
+    bmi: usize,
+    usage: u32,
+    rop: u32,
+) -> i32
+@cfg(target_os: "windows")
+extern "C" fn SetStretchBltMode(hdc: usize, mode: i32) -> i32
+@cfg(target_os: "windows")
+extern "C" fn CreateSolidBrush(color: u32) -> usize
+@cfg(target_os: "windows")
+extern "C" fn DeleteObject(obj: usize) -> i32
+
+// dwmapi.dll
+@cfg(target_os: "windows")
+extern "C" fn DwmSetWindowAttribute(hwnd: usize, attr: u32, pv_attr: usize, cb_attr: u32) -> i32
+
+// Existing PAL mono font & grid rasterizer (kept in src/pal/text_pal_dwrite.cpp & render_pal_d2d.cpp)
+@cfg(target_os: "windows")
+extern "C" fn kova_pal_mono_font_create(family_utf8: usize, font_px: f32, dpi_scale: f32) -> usize
+@cfg(target_os: "windows")
+extern "C" fn kova_pal_mono_font_create_fallback(
+    primary_family_utf8: usize,
+    fallback_families_utf8: usize,
+    fallback_count: u32,
+    font_px: f32,
+    dpi_scale: f32,
+) -> usize
+@cfg(target_os: "windows")
+extern "C" fn kova_pal_mono_font_destroy(font: usize) -> void
+@cfg(target_os: "windows")
+extern "C" fn kova_pal_mono_font_metrics(
+    font: usize,
+    out_cell_w_px: usize,
+    out_cell_h_px: usize,
+    out_baseline_px: usize,
+) -> void
+@cfg(target_os: "windows")
+extern "C" fn kova_pal_draw_mono_grid_rgba(
+    rgba_pixels: usize,
+    width_px: u32,
+    height_px: u32,
+    stride_bytes: u32,
+    font: usize,
+    batch: usize,
+) -> bool
+
+// ---- Win32 UTF-8 <-> UTF-16 helpers ----
+
+@cfg(target_os: "windows")
+@io
+fn win_utf8_ptr_to_wide(src: usize, src_len: usize, out_wchars: usize) -> usize {
+    if src == 0 || src_len == 0 { return 0 }
+    let need = unsafe {
+        MultiByteToWideChar(CP_UTF8, 0, src, builtin.lossy_to[i32](src_len), 0, 0)
+    }
+    if need <= 0 { return 0 }
+    let wbuf = host_calloc(builtin.lossy_to[usize](need + 1), 2)
+    if wbuf == 0 { return 0 }
+    let got = unsafe {
+        MultiByteToWideChar(CP_UTF8, 0, src, builtin.lossy_to[i32](src_len), wbuf, need)
+    }
+    if got <= 0 {
+        host_free(wbuf)
+        return 0
+    }
+    if out_wchars != 0 {
+        unsafe { ptr_store[usize](builtin.lossy_to[i64](out_wchars), 0, builtin.lossy_to[usize](got)) }
+    }
+    return wbuf
+}
+
+@cfg(target_os: "windows")
+@io
+fn win_str_to_wide(s: String) -> usize {
+    let cstr = alloc_cstr_from_string(s)
+    if cstr == 0 { return 0 }
+    defer host_free(cstr)
+    let n = builtin.lossy_to[usize](byte_len(s))
+    return win_utf8_ptr_to_wide(cstr, n, 0)
+}
+
+@cfg(target_os: "windows")
+@io
+fn win_query_key_mods() -> u32 {
+    let mut m: u32 = 0
+    if (unsafe { GetKeyState(builtin.lossy_to[i32](VK_SHIFT)) } & -32768) != 0 { m = m | 1 }
+    if (unsafe { GetKeyState(builtin.lossy_to[i32](VK_CONTROL)) } & -32768) != 0 { m = m | 2 }
+    if (unsafe { GetKeyState(builtin.lossy_to[i32](VK_MENU)) } & -32768) != 0 { m = m | 4 }
+    let lwin = unsafe { GetKeyState(VK_LWIN) }
+    let rwin = unsafe { GetKeyState(VK_RWIN) }
+    if ((lwin | rwin) & -32768) != 0 { m = m | 8 }
+    return m
+}
+
+@cfg(target_os: "windows")
+@io
+fn win_enable_dpi_awareness() -> void {
+    let wmod = win_str_to_wide("user32.dll")
+    if wmod == 0 { return }
+    defer host_free(wmod)
+    let u32_mod = unsafe { GetModuleHandleW(wmod) }
+    if u32_mod == 0 { return }
+    let sym = alloc_cstr_from_string("SetProcessDpiAwarenessContext")
+    if sym == 0 { return }
+    defer host_free(sym)
+    let fn_ptr = unsafe { GetProcAddress(u32_mod, sym) }
+    if fn_ptr == 0 { return }
+    let slot = host_calloc(1, 8)
+    if slot == 0 { return }
+    defer host_free(slot)
+    unsafe {
+        ptr_store[usize](builtin.lossy_to[i64](slot), 0, fn_ptr)
+        let box_val = ptr_load[WinDpiCtxFnBox](builtin.lossy_to[i64](slot), 0)
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+        let _ = (box_val.cb)(-4)
+    }
+}
+
+@cfg(target_os: "windows")
+@io
+fn win_query_window_dpi(hwnd: usize) -> u32 {
+    if hwnd == 0 { return 96 }
+    let wmod = win_str_to_wide("user32.dll")
+    if wmod == 0 { return 96 }
+    defer host_free(wmod)
+    let u32_mod = unsafe { GetModuleHandleW(wmod) }
+    if u32_mod == 0 { return 96 }
+    let sym = alloc_cstr_from_string("GetDpiForWindow")
+    if sym == 0 { return 96 }
+    defer host_free(sym)
+    let fn_ptr = unsafe { GetProcAddress(u32_mod, sym) }
+    if fn_ptr == 0 { return 96 }
+    let slot = host_calloc(1, 8)
+    if slot == 0 { return 96 }
+    defer host_free(slot)
+    unsafe {
+        ptr_store[usize](builtin.lossy_to[i64](slot), 0, fn_ptr)
+        let box_val = ptr_load[WinGetDpiFnBox](builtin.lossy_to[i64](slot), 0)
+        let d = (box_val.cb)(hwnd)
+        if d >= 48 && d <= 960 {
+            return d
+        }
+    }
+    return 96
+}
+
+@cfg(target_os: "windows")
+fn win_loword_u32(v: usize) -> u32 {
+    return builtin.truncate[u32](v & 0xFFFF)
+}
+
+@cfg(target_os: "windows")
+fn win_hiword_u32(v: usize) -> u32 {
+    return builtin.truncate[u32]((v >> 16) & 0xFFFF)
+}
+
+@cfg(target_os: "windows")
+fn win_loword_i32(v: isize) -> i32 {
+    let raw = builtin.lossy_to[u16](v & 0xFFFF)
+    return builtin.to[i32](builtin.lossy_to[i16](raw))
+}
+
+@cfg(target_os: "windows")
+fn win_hiword_i32(v: isize) -> i32 {
+    let raw = builtin.lossy_to[u16]((v >> 16) & 0xFFFF)
+    return builtin.to[i32](builtin.lossy_to[i16](raw))
+}
+
+@cfg(target_os: "windows")
+fn win_wheel_delta(wp: usize) -> i32 {
+    let raw = builtin.lossy_to[u16]((wp >> 16) & 0xFFFF)
+    return builtin.to[i32](builtin.lossy_to[i16](raw))
+}
+
+// ---- Win32 GDI Presentation (Zero COM / Zero D2D) ----
+
+@cfg(target_os: "windows")
+@io
+fn win_paint_current_gdi(st_ptr: usize, existing_hdc: usize) -> bool {
+    if st_ptr == 0 { return false }
+    let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+    if st.hwnd == 0 { return false }
+    let rc_buf = host_calloc(1, 16)
+    if rc_buf == 0 { return false }
+    defer host_free(rc_buf)
+    if (unsafe { GetClientRect(st.hwnd, rc_buf) }) == 0 {
+        return false
+    }
+    let cl = unsafe { ptr_load[WinRect](builtin.lossy_to[i64](rc_buf), 0) }
+    let cw_i = cl.right - cl.left
+    let ch_i = cl.bottom - cl.top
+    let w: u32 = if cw_i > 1 { builtin.lossy_to[u32](cw_i) } else { 1 }
+    let h: u32 = if ch_i > 1 { builtin.lossy_to[u32](ch_i) } else { 1 }
+    st.width_px = w
+    st.height_px = h
+    unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+
+    let hdc: usize = if existing_hdc != 0 { existing_hdc } else { unsafe { GetDC(st.hwnd) } }
+    if hdc == 0 {
+        return false
+    }
+    let mut ok = false
+    if st.bgra_stage_ptr != 0 && st.bmp_w > 0 && st.bmp_h > 0 {
+        let bmi_buf = host_calloc(1, 44)
+        if bmi_buf != 0 {
+            let bmi = WinBitmapInfoHeader {
+                bi_size: 40,
+                bi_width: builtin.lossy_to[i32](st.bmp_w),
+                bi_height: -builtin.lossy_to[i32](st.bmp_h),
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0,
+                bi_size_image: st.bmp_w * st.bmp_h * 4,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            }
+            unsafe {
+                ptr_store[WinBitmapInfoHeader](builtin.lossy_to[i64](bmi_buf), 0, bmi)
+                let _ = SetStretchBltMode(hdc, COLORONCOLOR)
+                let lines = StretchDIBits(
+                    hdc,
+                    0,
+                    0,
+                    builtin.lossy_to[i32](w),
+                    builtin.lossy_to[i32](h),
+                    0,
+                    0,
+                    builtin.lossy_to[i32](st.bmp_w),
+                    builtin.lossy_to[i32](st.bmp_h),
+                    st.bgra_stage_ptr,
+                    bmi_buf,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                )
+                ok = gdi_blit_succeeded(hdc, lines)
+            }
+            host_free(bmi_buf)
+        }
+    } else {
+        // Clear to #0D1117 (COLORREF = 0x00BBGGRR = 0x0017110D)
+        let hbr = unsafe { CreateSolidBrush(0x0017110D) }
+        if hbr != 0 {
+            let filled = unsafe { FillRect(hdc, rc_buf, hbr) }
+            unsafe { let _ = DeleteObject(hbr) }
+            ok = filled != 0
+        }
+    }
+    if existing_hdc == 0 {
+        unsafe { let _ = ReleaseDC(st.hwnd, hdc) }
+    }
+    return ok
+}
+
+@cfg(target_os: "windows")
+@io
+fn win_show_context_menu(st_ptr: usize, sx: i32, sy: i32) -> void {
+    let st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+    if st.hwnd == 0 { return }
+    let m = unsafe { CreatePopupMenu() }
+    if m == 0 { return }
+    let s_copy = win_str_to_wide("复制\tCtrl+Shift+C")
+    let s_paste = win_str_to_wide("粘贴\tCtrl+Shift+V")
+    let s_sel = win_str_to_wide("全选")
+    let s_clear = win_str_to_wide("清屏")
+    let s_close = win_str_to_wide("关闭窗口")
+    unsafe {
+        if s_copy != 0 { let _ = AppendMenuW(m, MF_STRING, builtin.to[usize](MENU_COPY), s_copy) }
+        if s_paste != 0 { let _ = AppendMenuW(m, MF_STRING, builtin.to[usize](MENU_PASTE), s_paste) }
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, 0)
+        if s_sel != 0 { let _ = AppendMenuW(m, MF_STRING, builtin.to[usize](MENU_SELECT_ALL), s_sel) }
+        if s_clear != 0 { let _ = AppendMenuW(m, MF_STRING, builtin.to[usize](MENU_CLEAR), s_clear) }
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, 0)
+        if s_close != 0 { let _ = AppendMenuW(m, MF_STRING, builtin.to[usize](MENU_CLOSE), s_close) }
+        let _ = SetForegroundWindow(st.hwnd)
+    }
+    let cmd = unsafe {
+        TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, 0, st.hwnd, 0)
+    }
+    unsafe { let _ = DestroyMenu(m) }
+    host_free(s_copy)
+    host_free(s_paste)
+    host_free(s_sel)
+    host_free(s_clear)
+    host_free(s_close)
+    if cmd > 0 {
+        let mut ev = empty_desktop_event()
+        ev.kind = DESK_EV_MENU_ACTION
+        ev.action_id = builtin.lossy_to[u32](cmd)
+        host_push_event(st_ptr, ev)
+    }
+}
+
+@cfg(target_os: "windows")
+@io
+fn win_handle_msg(st_ptr: usize, win: usize, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg == WM_ERASEBKGND {
+        return 1
+    }
+    if msg == WM_PAINT {
+        let ps = host_calloc(1, 80)
+        if ps != 0 {
+            let hdc = unsafe { BeginPaint(win, ps) }
+            let _ = win_paint_current_gdi(st_ptr, hdc)
+            unsafe { let _ = EndPaint(win, ps) }
+            host_free(ps)
+        }
+        return 0
+    }
+    if msg == WM_SETFOCUS {
+        let mut ev = empty_desktop_event()
+        ev.kind = DESK_EV_FOCUS
+        host_push_event(st_ptr, ev)
+        return 0
+    }
+    if msg == WM_KILLFOCUS {
+        if (unsafe { GetCapture() }) == win {
+            unsafe { let _ = ReleaseCapture() }
+        }
+        let mut ev = empty_desktop_event()
+        ev.kind = DESK_EV_BLUR
+        host_push_event(st_ptr, ev)
+        return 0
+    }
+    if msg == WM_SIZE {
+        if wp != SIZE_MINIMIZED {
+            let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+            let lw = win_loword_u32(builtin.lossy_to[usize](lp))
+            let lh = win_hiword_u32(builtin.lossy_to[usize](lp))
+            st.width_px = if lw > 1 { lw } else { 1 }
+            st.height_px = if lh > 1 { lh } else { 1 }
+            let sc = builtin.lossy_to[f32](st.dpi) / 96.0
+            unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+            let mut ev = empty_desktop_event()
+            ev.kind = DESK_EV_RESIZE
+            ev.width_px = st.width_px
+            ev.height_px = st.height_px
+            ev.scale = sc
+            host_push_event(st_ptr, ev)
+            unsafe { let _ = InvalidateRect(win, 0, 0) }
+        }
+        return 0
+    }
+    if msg == WM_DPICHANGED {
+        let nd = win_loword_u32(wp)
+        if nd >= 48 && nd <= 960 {
+            let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+            st.dpi = nd
+            let sug_ptr = builtin.lossy_to[usize](lp)
+            if sug_ptr != 0 {
+                let sug = unsafe { ptr_load[WinRect](builtin.lossy_to[i64](sug_ptr), 0) }
+                unsafe {
+                    let _ = SetWindowPos(
+                        win,
+                        0,
+                        sug.left,
+                        sug.top,
+                        sug.right - sug.left,
+                        sug.bottom - sug.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                }
+            }
+            let rc_buf = host_calloc(1, 16)
+            if rc_buf != 0 {
+                if (unsafe { GetClientRect(win, rc_buf) }) != 0 {
+                    let cl = unsafe { ptr_load[WinRect](builtin.lossy_to[i64](rc_buf), 0) }
+                    let cw = cl.right - cl.left
+                    let ch = cl.bottom - cl.top
+                    st.width_px = if cw > 1 { builtin.lossy_to[u32](cw) } else { 1 }
+                    st.height_px = if ch > 1 { builtin.lossy_to[u32](ch) } else { 1 }
+                }
+                host_free(rc_buf)
+            }
+            let sc = builtin.lossy_to[f32](st.dpi) / 96.0
+            unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+            let mut ev = empty_desktop_event()
+            ev.kind = DESK_EV_SCALE
+            ev.width_px = st.width_px
+            ev.height_px = st.height_px
+            ev.scale = sc
+            host_push_event(st_ptr, ev)
+            unsafe { let _ = InvalidateRect(win, 0, 0) }
+        }
+        return 0
+    }
+    if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+        let vk = builtin.truncate[u32](wp)
+        let mods = win_query_key_mods()
+        let is_ctrl = (mods & 2) != 0
+        let is_alt = (mods & 4) != 0
+        let is_nav = vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN || vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT
+        let is_edit = vk == VK_RETURN || vk == VK_BACK || vk == VK_TAB || vk == VK_ESCAPE || vk == VK_INSERT || vk == VK_DELETE
+        let is_special = is_edit || is_nav || (vk >= VK_F1 && vk <= VK_F12) || is_ctrl || is_alt
+        let is_mod_key = vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LSHIFT || vk == VK_RSHIFT || vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_LMENU || vk == VK_RMENU
+        if is_special && !is_mod_key {
+            let mut ev = empty_desktop_event()
+            ev.kind = DESK_EV_KEY
+            ev.key_vk = vk
+            ev.mods = mods
+            ev.repeat_flag = if (builtin.lossy_to[usize](lp) & (1 << 30)) != 0 { 1 } else { 0 }
+            host_push_event(st_ptr, ev)
+            if is_ctrl || is_alt || vk == VK_RETURN || vk == VK_BACK || vk == VK_TAB || vk == VK_ESCAPE {
+                return 0
+            }
+        }
+        return unsafe { DefWindowProcW(win, msg, wp, lp) }
+    }
+    if msg == WM_CHAR {
+        let ch = builtin.truncate[u32](wp)
+        let mods = win_query_key_mods()
+        if (mods & 2) != 0 || (mods & 4) != 0 || ch < 0x20 || ch == 0x7F {
+            return 0
+        }
+        let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+        let mut cp = ch
+        if ch >= 0xD800 && ch <= 0xDBFF {
+            st.high_surrogate = ch
+            unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+            return 0
+        } else if ch >= 0xDC00 && ch <= 0xDFFF {
+            if st.high_surrogate == 0 {
+                return 0
+            }
+            cp = decode_utf16_surrogate_pair(st.high_surrogate, ch)
+            st.high_surrogate = 0
+            unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+        } else {
+            if st.high_surrogate != 0 {
+                st.high_surrogate = 0
+                unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+            }
+        }
+        let mut ev = empty_desktop_event()
+        ev.kind = DESK_EV_TEXT
+        ev.mods = mods
+        ev = encode_utf8_into_event(cp, ev)
+        if ev.utf8_len > 0 {
+            host_push_event(st_ptr, ev)
+        }
+        return 0
+    }
+    if msg == WM_LBUTTONDOWN {
+        unsafe {
+            let _ = SetFocus(win)
+            let _ = SetCapture(win)
+        }
+        let mut ev = empty_desktop_event()
+        ev.kind = DESK_EV_POINTER
+        ev.pointer_x = win_loword_i32(lp)
+        ev.pointer_y = win_hiword_i32(lp)
+        ev.pointer_btn = DESK_PTR_LEFT_DOWN
+        ev.mods = win_query_key_mods()
+        host_push_event(st_ptr, ev)
+        return 0
+    }
+    if msg == WM_MOUSEMOVE {
+        if (wp & MK_LBUTTON) != 0 {
+            let mut ev = empty_desktop_event()
+            ev.kind = DESK_EV_POINTER
+            ev.pointer_x = win_loword_i32(lp)
+            ev.pointer_y = win_hiword_i32(lp)
+            ev.pointer_btn = DESK_PTR_MOVE
+            ev.mods = win_query_key_mods()
+            host_push_event(st_ptr, ev)
+        }
+        return 0
+    }
+    if msg == WM_LBUTTONUP {
+        if (unsafe { GetCapture() }) == win {
+            unsafe { let _ = ReleaseCapture() }
+        }
+        let mut ev = empty_desktop_event()
+        ev.kind = DESK_EV_POINTER
+        ev.pointer_x = win_loword_i32(lp)
+        ev.pointer_y = win_hiword_i32(lp)
+        ev.pointer_btn = DESK_PTR_LEFT_UP
+        ev.mods = win_query_key_mods()
+        host_push_event(st_ptr, ev)
+        return 0
+    }
+    if msg == WM_RBUTTONUP {
+        let pt_buf = host_calloc(1, 8)
+        if pt_buf != 0 {
+            let pt = WinPoint { x: win_loword_i32(lp), y: win_hiword_i32(lp) }
+            unsafe {
+                ptr_store[WinPoint](builtin.lossy_to[i64](pt_buf), 0, pt)
+                let _ = ClientToScreen(win, pt_buf)
+                let spt = ptr_load[WinPoint](builtin.lossy_to[i64](pt_buf), 0)
+                host_free(pt_buf)
+                win_show_context_menu(st_ptr, spt.x, spt.y)
+            }
+        }
+        return 0
+    }
+    if msg == WM_MOUSEWHEEL {
+        let raw_delta = win_wheel_delta(wp)
+        let mut step = raw_delta / WHEEL_DELTA
+        if step == 0 {
+            step = if raw_delta > 0 { 1 } else { -1 }
+        }
+        let mut ev = empty_desktop_event()
+        ev.kind = DESK_EV_WHEEL
+        ev.wheel_delta = step
+        ev.mods = win_query_key_mods()
+        host_push_event(st_ptr, ev)
+        return 0
+    }
+    if msg == WM_CLOSE || msg == WM_DESTROY {
+        let mut ev = empty_desktop_event()
+        ev.kind = DESK_EV_CLOSE_REQUESTED
+        host_push_event(st_ptr, ev)
+        return 0
+    }
+    return unsafe { DefWindowProcW(win, msg, wp, lp) }
+}
+
+@cfg(target_os: "windows")
+@io
+@export
+fn win32_wnd_proc(win: usize, msg: u32, wp: usize, lp: isize) -> isize {
+    if msg == WM_NCCREATE {
+        let cs_ptr = builtin.lossy_to[usize](lp)
+        if cs_ptr != 0 {
+            // CREATESTRUCTW.lpCreateParams is the first field (offset 0)
+            let self_ptr = unsafe { ptr_load[usize](builtin.lossy_to[i64](cs_ptr), 0) }
+            unsafe { let _ = SetWindowLongPtrW(win, GWLP_USERDATA, builtin.lossy_to[isize](self_ptr)) }
+            if self_ptr != 0 {
+                let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](self_ptr), 0) }
+                st.hwnd = win
+                unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](self_ptr), 0, st) }
+            }
+        }
+        return unsafe { DefWindowProcW(win, msg, wp, lp) }
+    }
+    let self_ptr = builtin.lossy_to[usize](unsafe { GetWindowLongPtrW(win, GWLP_USERDATA) })
+    if self_ptr != 0 {
+        return win_handle_msg(self_ptr, win, msg, wp, lp)
+    }
+    return unsafe { DefWindowProcW(win, msg, wp, lp) }
+}
+
+@cfg(target_os: "windows")
+@io
+fn win_ensure_font(st_ptr: usize, family_utf8: usize, font_size_pt: f32) -> bool {
+    let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+    let def_fam = alloc_cstr_from_string("Cascadia Mono")
+    if def_fam == 0 { return false }
+    defer host_free(def_fam)
+
+    let has_fam = family_utf8 != 0 && (unsafe { ptr_load[u8](builtin.lossy_to[i64](family_utf8), 0) }) != 0
+    let fam_ptr = if has_fam { family_utf8 } else { def_fam }
+    let fam_len = cstr_len(fam_ptr)
+    let pt = clamp_f32(font_size_pt, 8.0, 64.0)
+    let sc = builtin.lossy_to[f32](st.dpi) / 96.0
+    if st.cached_font != 0 && cstr_eq_buf(st.cached_font_family_ptr, st.cached_font_family_len, fam_ptr, fam_len) && abs_diff_f32(st.cached_font_pt, pt) < 0.05 && abs_diff_f32(st.cached_font_scale, sc) < 0.01 {
+        return true
+    }
+    if st.cached_font != 0 {
+        unsafe { kova_pal_mono_font_destroy(st.cached_font) }
+        st.cached_font = 0
+    }
+    let fb0 = alloc_cstr_from_string("Cascadia Mono")
+    let fb1 = alloc_cstr_from_string("Consolas")
+    let fb2 = alloc_cstr_from_string("JetBrains Mono")
+    let fb3 = alloc_cstr_from_string("Microsoft YaHei UI")
+    let fb4 = alloc_cstr_from_string("SimSun")
+    let fb5 = alloc_cstr_from_string("Segoe UI Symbol")
+    let fb6 = alloc_cstr_from_string("Segoe UI Emoji")
+    let fb_arr = host_calloc(7, 8)
+    let mut font: usize = 0
+    if fb_arr != 0 {
+        let ab = builtin.lossy_to[i64](fb_arr)
+        unsafe {
+            ptr_store[usize](ab, 0, fb0)
+            ptr_store[usize](ab, 1, fb1)
+            ptr_store[usize](ab, 2, fb2)
+            ptr_store[usize](ab, 3, fb3)
+            ptr_store[usize](ab, 4, fb4)
+            ptr_store[usize](ab, 5, fb5)
+            ptr_store[usize](ab, 6, fb6)
+        }
+        font = unsafe { kova_pal_mono_font_create_fallback(fam_ptr, fb_arr, 7, pt, sc) }
+        host_free(fb_arr)
+    }
+    if font == 0 && fb1 != 0 {
+        font = unsafe { kova_pal_mono_font_create(fb1, pt, sc) }
+    }
+    host_free(fb0)
+    host_free(fb1)
+    host_free(fb2)
+    host_free(fb3)
+    host_free(fb4)
+    host_free(fb5)
+    host_free(fb6)
+    if font == 0 {
+        unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+        return false
+    }
+    host_free(st.cached_font_family_ptr)
+    let fam_copy = host_calloc(1, fam_len + 1)
+    if fam_copy != 0 {
+        memcpy_bytes(fam_copy, fam_ptr, fam_len)
+    }
+    st.cached_font = font
+    st.cached_font_family_ptr = fam_copy
+    st.cached_font_family_len = if fam_copy != 0 { fam_len } else { 0 }
+    st.cached_font_pt = pt
+    st.cached_font_scale = sc
+    unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+    return true
+}
+
+@cfg(target_os: "windows")
+@io
+fn win_ensure_frame_buffers(st_ptr: usize, bytes_needed: usize) -> bool {
+    let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+    if st.rgba_frame_cap < bytes_needed {
+        let nb = host_calloc(1, bytes_needed)
+        if nb == 0 { return false }
+        host_free(st.rgba_frame_ptr)
+        st.rgba_frame_ptr = nb
+        st.rgba_frame_cap = bytes_needed
+    }
+    if st.bgra_stage_cap < bytes_needed {
+        let nb = host_calloc(1, bytes_needed)
+        if nb == 0 { return false }
+        host_free(st.bgra_stage_ptr)
+        st.bgra_stage_ptr = nb
+        st.bgra_stage_cap = bytes_needed
+    }
+    st.rgba_frame_len = bytes_needed
+    st.bgra_stage_len = bytes_needed
+    unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+    return true
+}
+
+@cfg(target_os: "windows")
+@io
+fn win_push_bg_span(st_ptr: usize, count: usize, span: KovaMonoBgSpanC) -> usize {
+    let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+    if count >= st.bg_spans_cap {
+        let ncap: usize = if st.bg_spans_cap == 0 { 256 } else { st.bg_spans_cap * 2 }
+        let nb = host_calloc(ncap, BG_SPAN_BYTES)
+        if nb == 0 { return count }
+        if st.bg_spans_ptr != 0 && count > 0 {
+            memcpy_bytes(nb, st.bg_spans_ptr, count * BG_SPAN_BYTES)
+        }
+        host_free(st.bg_spans_ptr)
+        st.bg_spans_ptr = nb
+        st.bg_spans_cap = ncap
+        unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+    }
+    unsafe {
+        ptr_store[KovaMonoBgSpanC](builtin.lossy_to[i64](st.bg_spans_ptr), builtin.lossy_to[i64](count), span)
+    }
+    return count + 1
+}
+
+@cfg(target_os: "windows")
+@io
+fn win_push_glyph(st_ptr: usize, count: usize, g: KovaMonoGlyphInstC) -> usize {
+    let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+    if count >= st.glyphs_cap {
+        let ncap: usize = if st.glyphs_cap == 0 { 512 } else { st.glyphs_cap * 2 }
+        let nb = host_calloc(ncap, GLYPH_INST_BYTES)
+        if nb == 0 { return count }
+        if st.glyphs_ptr != 0 && count > 0 {
+            memcpy_bytes(nb, st.glyphs_ptr, count * GLYPH_INST_BYTES)
+        }
+        host_free(st.glyphs_ptr)
+        st.glyphs_ptr = nb
+        st.glyphs_cap = ncap
+        unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+    }
+    unsafe {
+        ptr_store[KovaMonoGlyphInstC](builtin.lossy_to[i64](st.glyphs_ptr), builtin.lossy_to[i64](count), g)
+    }
+    return count + 1
+}
+
+// ============================================================================
+// Exported C11 ABI (`kova_desktop_host_*`) — Windows Implementation
+// ============================================================================
+
+@cfg(target_os: "windows")
+@export
+@io
+pub fn kova_desktop_host_create(title_utf8: usize, width_px: u32, height_px: u32) -> usize {
+    win_enable_dpi_awareness()
+    let class_w = win_str_to_wide("Kova.DesktopHostWindow")
+    if class_w == 0 { return 0 }
+    defer host_free(class_w)
+
+    let hinst = unsafe { GetModuleHandleW(0) }
+    let wc_buf = host_calloc(1, 80)
+    if wc_buf == 0 { return 0 }
+    let wc = WinWndClassExW {
+        cb_size: 80,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfn_wnd_proc: win32_wnd_proc,
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: hinst,
+        h_icon: 0,
+        h_cursor: unsafe { LoadCursorW(0, IDC_IBEAM) },
+        hbr_background: 0,
+        lpsz_menu_name: 0,
+        lpsz_class_name: class_w,
+        h_icon_sm: 0,
+    }
+    unsafe { ptr_store[WinWndClassExW](builtin.lossy_to[i64](wc_buf), 0, wc) }
+    let atom = unsafe { RegisterClassExW(wc_buf) }
+    host_free(wc_buf)
+    if atom == 0 && (unsafe { GetLastError() }) != ERROR_CLASS_ALREADY_EXISTS {
+        return 0
+    }
+
+    let st_ptr = host_calloc(1, 256)
+    if st_ptr == 0 { return 0 }
+    let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+    st.width_px = 1024
+    st.height_px = 640
+    st.dpi = 96
+    unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+
+    let w0: u32 = if width_px > 160 { width_px } else { 160 }
+    let h0: u32 = if height_px > 120 { height_px } else { 120 }
+    let has_title = title_utf8 != 0 && (unsafe { ptr_load[u8](builtin.lossy_to[i64](title_utf8), 0) }) != 0
+    let wtitle: usize = if has_title {
+        win_utf8_ptr_to_wide(title_utf8, cstr_len(title_utf8), 0)
+    } else {
+        win_str_to_wide("Kova Desktop")
+    }
+    if wtitle == 0 {
+        host_free(st_ptr)
+        return 0
+    }
+    defer host_free(wtitle)
+
+    let wr_buf = host_calloc(1, 16)
+    if wr_buf == 0 {
+        host_free(st_ptr)
+        return 0
+    }
+    defer host_free(wr_buf)
+    unsafe {
+        ptr_store[WinRect](
+            builtin.lossy_to[i64](wr_buf),
+            0,
+            WinRect { left: 0, top: 0, right: builtin.lossy_to[i32](w0), bottom: builtin.lossy_to[i32](h0) },
+        )
+        let _ = AdjustWindowRectEx(wr_buf, WS_OVERLAPPEDWINDOW, 0, 0)
+    }
+    let wr = unsafe { ptr_load[WinRect](builtin.lossy_to[i64](wr_buf), 0) }
+    let win = unsafe {
+        CreateWindowExW(
+            0,
+            class_w,
+            wtitle,
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            wr.right - wr.left,
+            wr.bottom - wr.top,
+            0,
+            0,
+            hinst,
+            st_ptr,
+        )
+    }
+    if win == 0 {
+        host_free(st_ptr)
+        return 0
+    }
+    st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+    st.hwnd = win
+    st.dpi = win_query_window_dpi(win)
+    if st.dpi > 96 {
+        let s = builtin.lossy_to[f32](st.dpi) / 96.0
+        let sw_raw = builtin.lossy_to[i32](round_f32_nonneg(builtin.lossy_to[f32](w0) * s))
+        let sh_raw = builtin.lossy_to[i32](round_f32_nonneg(builtin.lossy_to[f32](h0) * s))
+        let min_sw: i32 = 320
+        let min_sh: i32 = 240
+        let sw: i32 = if sw_raw > min_sw { sw_raw } else { min_sw }
+        let sh: i32 = if sh_raw > min_sh { sh_raw } else { min_sh }
+        unsafe {
+            ptr_store[WinRect](
+                builtin.lossy_to[i64](wr_buf),
+                0,
+                WinRect { left: 0, top: 0, right: sw, bottom: sh },
+            )
+            let _ = AdjustWindowRectEx(wr_buf, WS_OVERLAPPEDWINDOW, 0, 0)
+            let swr = ptr_load[WinRect](builtin.lossy_to[i64](wr_buf), 0)
+            let _ = SetWindowPos(
+                win,
+                0,
+                0,
+                0,
+                swr.right - swr.left,
+                swr.bottom - swr.top,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+    }
+    let dark_buf = host_calloc(1, 4)
+    if dark_buf != 0 {
+        unsafe {
+            ptr_store[i32](builtin.lossy_to[i64](dark_buf), 0, 1)
+            let _ = DwmSetWindowAttribute(win, DWMWA_USE_IMMERSIVE_DARK_MODE, dark_buf, 4)
+        }
+        host_free(dark_buf)
+    }
+    if (unsafe { GetClientRect(win, wr_buf) }) != 0 {
+        let cl = unsafe { ptr_load[WinRect](builtin.lossy_to[i64](wr_buf), 0) }
+        let cw = cl.right - cl.left
+        let ch = cl.bottom - cl.top
+        st.width_px = if cw > 1 { builtin.lossy_to[u32](cw) } else { 1 }
+        st.height_px = if ch > 1 { builtin.lossy_to[u32](ch) } else { 1 }
+    }
+    unsafe {
+        ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st)
+        let _ = ShowWindow(win, SW_SHOW)
+        let _ = UpdateWindow(win)
+        let _ = SetForegroundWindow(win)
+        let _ = SetFocus(win)
+    }
+    return st_ptr
+}
+
+@cfg(target_os: "windows")
+@export
+@io
+pub fn kova_desktop_host_destroy(handle: usize) -> void {
+    if handle == 0 { return }
+    let st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](handle), 0) }
+    if st.cached_font != 0 {
+        unsafe { kova_pal_mono_font_destroy(st.cached_font) }
+    }
+    if st.hwnd != 0 {
+        unsafe {
+            let _ = SetWindowLongPtrW(st.hwnd, GWLP_USERDATA, 0)
+            let _ = DestroyWindow(st.hwnd)
+        }
+    }
+    host_free(st.cached_font_family_ptr)
+    host_free(st.rgba_frame_ptr)
+    host_free(st.bgra_stage_ptr)
+    host_free(st.bg_spans_ptr)
+    host_free(st.glyphs_ptr)
+    host_free(st.events_ptr)
+    host_free(handle)
+}
+
+@cfg(target_os: "windows")
+@export
+@io
+pub fn kova_desktop_host_set_title(handle: usize, title_utf8: usize) -> void {
+    if handle == 0 || title_utf8 == 0 { return }
+    let st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](handle), 0) }
+    if st.hwnd == 0 { return }
+    let wt = win_utf8_ptr_to_wide(title_utf8, cstr_len(title_utf8), 0)
+    if wt != 0 {
+        unsafe { let _ = SetWindowTextW(st.hwnd, wt) }
+        host_free(wt)
+    }
+}
+
+@cfg(target_os: "windows")
+@export
+@io
+pub fn kova_desktop_host_get_metrics(
+    handle: usize,
+    out_w_px: usize,
+    out_h_px: usize,
+    out_scale: usize,
+) -> bool {
+    if handle == 0 { return false }
+    let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](handle), 0) }
+    if st.hwnd == 0 { return false }
+    let rc_buf = host_calloc(1, 16)
+    if rc_buf != 0 {
+        if (unsafe { GetClientRect(st.hwnd, rc_buf) }) != 0 {
+            let cl = unsafe { ptr_load[WinRect](builtin.lossy_to[i64](rc_buf), 0) }
+            let cw = cl.right - cl.left
+            let ch = cl.bottom - cl.top
+            st.width_px = if cw > 1 { builtin.lossy_to[u32](cw) } else { 1 }
+            st.height_px = if ch > 1 { builtin.lossy_to[u32](ch) } else { 1 }
+            unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](handle), 0, st) }
+        }
+        host_free(rc_buf)
+    }
+    if out_w_px != 0 {
+        unsafe { ptr_store[u32](builtin.lossy_to[i64](out_w_px), 0, st.width_px) }
+    }
+    if out_h_px != 0 {
+        unsafe { ptr_store[u32](builtin.lossy_to[i64](out_h_px), 0, st.height_px) }
+    }
+    if out_scale != 0 {
+        unsafe { ptr_store[f32](builtin.lossy_to[i64](out_scale), 0, builtin.lossy_to[f32](st.dpi) / 96.0) }
+    }
+    return true
+}
+
+@cfg(target_os: "windows")
+@export
+@io
+pub fn kova_desktop_host_pump_and_poll(handle: usize, out_ev: usize) -> bool {
+    if handle == 0 || out_ev == 0 { return false }
+    let st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](handle), 0) }
+    if st.hwnd != 0 {
+        let msg_buf = host_calloc(1, 48)
+        if msg_buf != 0 {
+            let mut budget: u32 = 128
+            while budget > 0 {
+                budget = budget - 1
+                if (unsafe { PeekMessageW(msg_buf, 0, 0, 0, PM_REMOVE) }) == 0 {
+                    break
+                }
+                let msg = unsafe { ptr_load[WinMsg](builtin.lossy_to[i64](msg_buf), 0) }
+                if msg.message == WM_QUIT {
+                    let mut ev = empty_desktop_event()
+                    ev.kind = DESK_EV_CLOSE_REQUESTED
+                    host_push_event(handle, ev)
+                    break
+                }
+                unsafe {
+                    let _ = TranslateMessage(msg_buf)
+                    let _ = DispatchMessageW(msg_buf)
+                }
+            }
+            host_free(msg_buf)
+        }
+    }
+    return host_pop_event(handle, out_ev)
+}
+
+@cfg(target_os: "windows")
+@export
+@io
+pub fn kova_desktop_host_present_rgba8(
+    handle: usize,
+    pixels: usize,
+    width_px: u32,
+    height_px: u32,
+    is_bgra: bool,
+) -> bool {
+    if handle == 0 || pixels == 0 || width_px == 0 || height_px == 0 {
+        return false
+    }
+    let n = builtin.to[usize](width_px) * builtin.to[usize](height_px)
+    if !win_ensure_frame_buffers(handle, n * 4) {
+        return false
+    }
+    let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](handle), 0) }
+    let px_base = builtin.lossy_to[i64](pixels)
+    let db = builtin.lossy_to[i64](st.bgra_stage_ptr)
+    let dr = builtin.lossy_to[i64](st.rgba_frame_ptr)
+    let count = builtin.lossy_to[i64](n)
+    let mut i: i64 = 0
+    while i < count {
+        let w = unsafe { ptr_load[u32](px_base, i) }
+        let a = builtin.truncate[u8](w & 0xFF)
+        let g = builtin.truncate[u8]((w >> 16) & 0xFF)
+        let r = builtin.truncate[u8](if is_bgra { (w >> 8) & 0xFF } else { (w >> 24) & 0xFF })
+        let b = builtin.truncate[u8](if is_bgra { (w >> 24) & 0xFF } else { (w >> 8) & 0xFF })
+        let o = i * 4
+        unsafe {
+            ptr_store[u8](db, o, b)
+            ptr_store[u8](db, o + 1, g)
+            ptr_store[u8](db, o + 2, r)
+            ptr_store[u8](db, o + 3, a)
+            ptr_store[u8](dr, o, r)
+            ptr_store[u8](dr, o + 1, g)
+            ptr_store[u8](dr, o + 2, b)
+            ptr_store[u8](dr, o + 3, a)
+        }
+        i += 1
+    }
+    st.bmp_w = width_px
+    st.bmp_h = height_px
+    st.last_frame_w = width_px
+    st.last_frame_h = height_px
+    unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](handle), 0, st) }
+    return win_paint_current_gdi(handle, 0)
+}
+
+@cfg(target_os: "windows")
+@export
+@io
+pub fn kova_desktop_host_measure_mono_font(
+    handle: usize,
+    font_family_utf8: usize,
+    font_size_pt: f32,
+    line_height: f32,
+    out_cell_w_px: usize,
+    out_cell_h_px: usize,
+    out_baseline_px: usize,
+) -> bool {
+    if handle == 0 { return false }
+    if !win_ensure_font(handle, font_family_utf8, font_size_pt) {
+        return false
+    }
+    let st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](handle), 0) }
+    let mbuf = host_calloc(1, 16)
+    if mbuf == 0 { return false }
+    defer host_free(mbuf)
+    let base = builtin.lossy_to[i64](mbuf)
+    unsafe {
+        ptr_store[f32](base, 0, 9.0)
+        ptr_store[f32](base, 1, 18.0)
+        ptr_store[f32](base, 2, 14.0)
+        kova_pal_mono_font_metrics(st.cached_font, mbuf, mbuf + 4, mbuf + 8)
+    }
+    let cw = unsafe { ptr_load[f32](base, 0) }
+    let ch = unsafe { ptr_load[f32](base, 1) }
+    let bl = unsafe { ptr_load[f32](base, 2) }
+    let scaled_ch = round_f32_nonneg(ch * clamp_f32(line_height, 0.8, 3.0))
+    let eff_ch: f32 = if scaled_ch > 8.0 { scaled_ch } else { 8.0 }
+    let eff_cw_raw = round_f32_nonneg(cw)
+    let eff_cw: f32 = if eff_cw_raw > 4.0 { eff_cw_raw } else { 4.0 }
+    if out_cell_w_px != 0 {
+        unsafe { ptr_store[f32](builtin.lossy_to[i64](out_cell_w_px), 0, eff_cw) }
+    }
+    if out_cell_h_px != 0 {
+        unsafe { ptr_store[f32](builtin.lossy_to[i64](out_cell_h_px), 0, eff_ch) }
+    }
+    if out_baseline_px != 0 {
+        unsafe { ptr_store[f32](builtin.lossy_to[i64](out_baseline_px), 0, bl + (eff_ch - ch) * 0.5) }
+    }
+    return true
+}
+
+@cfg(target_os: "windows")
+@export
+@io
+pub fn kova_desktop_host_present_mono_grid(
+    handle: usize,
+    font_family_utf8: usize,
+    font_size_pt: f32,
+    line_height: f32,
+    padding_px: f32,
+    cols: u32,
+    rows: u32,
+    default_bg_rgb: u32,
+    default_fg_rgb: u32,
+    cursor_col: u32,
+    cursor_row: u32,
+    cursor_visible: bool,
+    cursor_rgb: u32,
+    vt_cells_ptr: usize,
+    vt_cell_stride: u32,
+    has_sel: bool,
+    sel_start_row: u32,
+    sel_start_col: u32,
+    sel_end_row: u32,
+    sel_end_col: u32,
+    sel_rgb: u32,
+) -> bool {
+    if handle == 0 || vt_cells_ptr == 0 || cols == 0 || rows == 0 || vt_cell_stride < VT_CELL_BYTES {
+        return false
+    }
+    let st0 = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](handle), 0) }
+    if st0.hwnd == 0 || !win_ensure_font(handle, font_family_utf8, font_size_pt) {
+        return false
+    }
+    let mbuf = host_calloc(1, 16)
+    if mbuf == 0 { return false }
+    let ok_m = kova_desktop_host_measure_mono_font(
+        handle,
+        font_family_utf8,
+        font_size_pt,
+        line_height,
+        mbuf,
+        mbuf + 4,
+        mbuf + 8,
+    )
+    if !ok_m {
+        host_free(mbuf)
+        return false
+    }
+    let mbase = builtin.lossy_to[i64](mbuf)
+    let cw = unsafe { ptr_load[f32](mbase, 0) }
+    let ch = unsafe { ptr_load[f32](mbase, 1) }
+    let bl = unsafe { ptr_load[f32](mbase, 2) }
+    host_free(mbuf)
+
+    let st1 = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](handle), 0) }
+    let w = st1.width_px
+    let h = st1.height_px
+    if w == 0 || h == 0 { return false }
+    let px_n = builtin.to[usize](w) * builtin.to[usize](h)
+    if !win_ensure_frame_buffers(handle, px_n * 4) {
+        return false
+    }
+
+    let def_bg = rgb24_to_rgba8_be(default_bg_rgb, 0xFF)
+    let def_fg = rgb24_to_rgba8_be(default_fg_rgb, 0xFF)
+    let sel_rgba = rgb24_to_rgba8_be(sel_rgb, 0xA8)
+    let mut bg_count: usize = 0
+    let mut glyph_count: usize = 0
+    let stride = builtin.to[usize](vt_cell_stride)
+
+    let mut r: u32 = 0
+    while r < rows {
+        let mut in_bg = false
+        let mut rs: u32 = 0
+        let mut rbg: u32 = def_bg
+        let mut c: u32 = 0
+        while c < cols {
+            let cell_addr = vt_cells_ptr + (builtin.to[usize](r) * builtin.to[usize](cols) + builtin.to[usize](c)) * stride
+            let cb = builtin.lossy_to[i64](cell_addr)
+            let codepoint = unsafe { ptr_load[u32](cb, 0) }
+            let raw_fg = unsafe { ptr_load[u32](cb, 1) }
+            let raw_bg = unsafe { ptr_load[u32](cb, 2) }
+            let cwidth = unsafe { ptr_load[u8](cb, 12) }
+            let cattrs = unsafe { ptr_load[u8](cb, 13) }
+
+            let mut fg = if raw_fg == 0xFFFFFFFF || raw_fg == 0x00E6EDF3 { def_fg } else { rgb24_to_rgba8_be(raw_fg, 0xFF) }
+            let mut bg = if raw_bg == 0xFFFFFFFF || raw_bg == 0x000D1117 { def_bg } else { rgb24_to_rgba8_be(raw_bg, 0xFF) }
+            if (cattrs & 0x10) != 0 {
+                let tmp = fg
+                fg = bg
+                bg = tmp
+            }
+            if bg != def_bg {
+                if !in_bg {
+                    in_bg = true
+                    rs = c
+                    rbg = bg
+                } else if bg != rbg {
+                    bg_count = win_push_bg_span(handle, bg_count, KovaMonoBgSpanC {
+                        row: builtin.truncate[u16](r),
+                        start_col: builtin.truncate[u16](rs),
+                        span_cols: builtin.truncate[u16](c - rs),
+                        layer: 0,
+                        rgba8: rbg,
+                        radius_px: 0.0,
+                    })
+                    rs = c
+                    rbg = bg
+                }
+            } else if in_bg {
+                bg_count = win_push_bg_span(handle, bg_count, KovaMonoBgSpanC {
+                    row: builtin.truncate[u16](r),
+                    start_col: builtin.truncate[u16](rs),
+                    span_cols: builtin.truncate[u16](c - rs),
+                    layer: 0,
+                    rgba8: rbg,
+                    radius_px: 0.0,
+                })
+                in_bg = false
+            }
+            if (cattrs & 0xA0) == 0 && cwidth != 0 && codepoint > 0x20 {
+                let mut sf: u8 = 0
+                if (cattrs & 1) != 0 { sf = sf | 1 }
+                if (cattrs & 4) != 0 { sf = sf | 2 }
+                if (cattrs & 8) != 0 { sf = sf | 4 }
+                if (cattrs & 2) != 0 { sf = sf | 8 }
+                glyph_count = win_push_glyph(handle, glyph_count, KovaMonoGlyphInstC {
+                    codepoint: codepoint,
+                    col: builtin.truncate[u16](c),
+                    row: builtin.truncate[u16](r),
+                    fg_rgba8: fg,
+                    cell_span: if cwidth >= 2 { 2 } else { 1 },
+                    style_flags: sf,
+                    ext_cluster_id: 0,
+                })
+            }
+            c += 1
+        }
+        if in_bg {
+            bg_count = win_push_bg_span(handle, bg_count, KovaMonoBgSpanC {
+                row: builtin.truncate[u16](r),
+                start_col: builtin.truncate[u16](rs),
+                span_cols: builtin.truncate[u16](cols - rs),
+                layer: 0,
+                rgba8: rbg,
+                radius_px: 0.0,
+            })
+        }
+        if has_sel && r >= sel_start_row && r <= sel_end_row {
+            let sc: u32 = if r == sel_start_row {
+                if sel_start_col < cols { sel_start_col } else { cols }
+            } else { 0 }
+            let ec: u32 = if r == sel_end_row {
+                let s1 = sel_end_col + 1
+                if s1 < cols { s1 } else { cols }
+            } else { cols }
+            if ec > sc {
+                bg_count = win_push_bg_span(handle, bg_count, KovaMonoBgSpanC {
+                    row: builtin.truncate[u16](r),
+                    start_col: builtin.truncate[u16](sc),
+                    span_cols: builtin.truncate[u16](ec - sc),
+                    layer: 1,
+                    rgba8: sel_rgba,
+                    radius_px: 0.0,
+                })
+            }
+        }
+        r += 1
+    }
+    if cursor_visible && cursor_row < rows && cursor_col < cols {
+        bg_count = win_push_bg_span(handle, bg_count, KovaMonoBgSpanC {
+            row: builtin.truncate[u16](cursor_row),
+            start_col: builtin.truncate[u16](cursor_col),
+            span_cols: 1,
+            layer: 2,
+            rgba8: rgb24_to_rgba8_be(cursor_rgb, 0xCC),
+            radius_px: 1.5,
+        })
+    }
+
+    let mut st2 = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](handle), 0) }
+    let batch_buf = host_calloc(1, 128)
+    if batch_buf == 0 { return false }
+    let batch = KovaMonoGridBatchC {
+        cols: cols,
+        rows: rows,
+        padding_px: if padding_px > 0.0 { padding_px } else { 0.0 },
+        cell_w_px: cw,
+        cell_h_px: ch,
+        baseline_px: bl,
+        default_bg_rgba8: def_bg,
+        full_clear: true,
+        dirty_row_bitset: 0,
+        dirty_bitset_words: 0,
+        bg_spans: if bg_count > 0 { st2.bg_spans_ptr } else { 0 },
+        bg_span_count: builtin.lossy_to[u32](bg_count),
+        glyphs: if glyph_count > 0 { st2.glyphs_ptr } else { 0 },
+        glyph_count: builtin.lossy_to[u32](glyph_count),
+        images: 0,
+        image_count: 0,
+        ext_utf8_pool: 0,
+        ext_utf8_pool_len: 0,
+    }
+    unsafe { ptr_store[KovaMonoGridBatchC](builtin.lossy_to[i64](batch_buf), 0, batch) }
+    let drawn = unsafe {
+        kova_pal_draw_mono_grid_rgba(st2.rgba_frame_ptr, w, h, w * 4, st2.cached_font, batch_buf)
+    }
+    host_free(batch_buf)
+    if !drawn {
+        return false
+    }
+
+    let src = builtin.lossy_to[i64](st2.rgba_frame_ptr)
+    let dst = builtin.lossy_to[i64](st2.bgra_stage_ptr)
+    let count = builtin.lossy_to[i64](px_n)
+    let mut i: i64 = 0
+    while i < count {
+        let o = i * 4
+        let cr = unsafe { ptr_load[u8](src, o) }
+        let cg = unsafe { ptr_load[u8](src, o + 1) }
+        let cb_px = unsafe { ptr_load[u8](src, o + 2) }
+        unsafe {
+            ptr_store[u8](dst, o, cb_px)
+            ptr_store[u8](dst, o + 1, cg)
+            ptr_store[u8](dst, o + 2, cr)
+            ptr_store[u8](dst, o + 3, 255)
+        }
+        i += 1
+    }
+    st2.bmp_w = w
+    st2.bmp_h = h
+    st2.last_frame_w = w
+    st2.last_frame_h = h
+    unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](handle), 0, st2) }
+    return win_paint_current_gdi(handle, 0)
+}
+
+@cfg(target_os: "windows")
+@export
+@io
+pub fn kova_desktop_host_copy_last_frame_rgba8(
+    handle: usize,
+    out_rgba: usize,
+    cap_bytes: usize,
+) -> usize {
+    if handle == 0 || out_rgba == 0 || cap_bytes == 0 { return 0 }
+    let st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](handle), 0) }
+    if st.rgba_frame_ptr == 0 || st.rgba_frame_len == 0 { return 0 }
+    let n = if cap_bytes < st.rgba_frame_len { cap_bytes } else { st.rgba_frame_len }
+    memcpy_bytes(out_rgba, st.rgba_frame_ptr, n)
+    return n
+}
+
+@cfg(target_os: "windows")
+@export
+@io
+pub fn kova_desktop_host_clipboard_read_utf8(
+    handle: usize,
+    out_buf: usize,
+    cap: usize,
+) -> usize {
+    if out_buf == 0 || cap == 0 { return 0 }
+    let owner: usize = if handle != 0 {
+        (unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](handle), 0) }).hwnd
+    } else {
+        0
+    }
+    if (unsafe { OpenClipboard(owner) }) == 0 { return 0 }
+    let mut written: usize = 0
+    let hd = unsafe { GetClipboardData(CF_UNICODETEXT) }
+    if hd != 0 {
+        let ws = unsafe { GlobalLock(hd) }
+        if ws != 0 {
+            let need = unsafe { WideCharToMultiByte(CP_UTF8, 0, ws, -1, 0, 0, 0, 0) }
+            if need > 1 {
+                let tmp = host_calloc(1, builtin.lossy_to[usize](need))
+                if tmp != 0 {
+                    let got = unsafe { WideCharToMultiByte(CP_UTF8, 0, ws, -1, tmp, need, 0, 0) }
+                    if got > 1 {
+                        let avail = builtin.lossy_to[usize](got - 1)
+                        written = if cap < avail { cap } else { avail }
+                        memcpy_bytes(out_buf, tmp, written)
+                    }
+                    host_free(tmp)
+                }
+            }
+            unsafe { let _ = GlobalUnlock(hd) }
+        }
+    }
+    unsafe { let _ = CloseClipboard() }
+    return written
+}
+
+@cfg(target_os: "windows")
+@export
+@io
+pub fn kova_desktop_host_clipboard_write_utf8(
+    handle: usize,
+    utf8: usize,
+    len: usize,
+) -> bool {
+    if utf8 == 0 || len == 0 { return false }
+    let owner: usize = if handle != 0 {
+        (unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](handle), 0) }).hwnd
+    } else {
+        0
+    }
+    let wlen_buf = host_calloc(1, 8)
+    if wlen_buf == 0 { return false }
+    let w = win_utf8_ptr_to_wide(utf8, len, wlen_buf)
+    let wchars = unsafe { ptr_load[usize](builtin.lossy_to[i64](wlen_buf), 0) }
+    host_free(wlen_buf)
+    if w == 0 || wchars == 0 {
+        host_free(w)
+        return false
+    }
+    defer host_free(w)
+    if (unsafe { OpenClipboard(owner) }) == 0 {
+        return false
+    }
+    unsafe { let _ = EmptyClipboard() }
+    let bytes = (wchars + 1) * 2
+    let mem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) }
+    let mut ok = false
+    if mem != 0 {
+        let dst = unsafe { GlobalLock(mem) }
+        if dst != 0 {
+            memcpy_bytes(dst, w, bytes)
+            unsafe { let _ = GlobalUnlock(mem) }
+            ok = (unsafe { SetClipboardData(CF_UNICODETEXT, mem) }) != 0
+        }
+        if !ok {
+            unsafe { let _ = GlobalFree(mem) }
+        }
+    }
+    unsafe { let _ = CloseClipboard() }
+    return ok
+}
+
+// ============================================================================
+// Exported C11 ABI (`kova_desktop_host_*`) — Non-Windows Headless Stubs
+// ============================================================================
+
+@cfg(target_os: "linux")
+@export
+pub fn kova_desktop_host_create(_title_utf8: usize, _width_px: u32, _height_px: u32) -> usize { return 0 }
+@cfg(target_os: "linux")
+@export
+pub fn kova_desktop_host_destroy(_handle: usize) -> void {}
+@cfg(target_os: "linux")
+@export
+pub fn kova_desktop_host_set_title(_handle: usize, _title_utf8: usize) -> void {}
+@cfg(target_os: "linux")
+@export
+pub fn kova_desktop_host_get_metrics(_handle: usize, _w: usize, _h: usize, _s: usize) -> bool { return false }
+@cfg(target_os: "linux")
+@export
+pub fn kova_desktop_host_pump_and_poll(_handle: usize, _out_ev: usize) -> bool { return false }
+@cfg(target_os: "linux")
+@export
+pub fn kova_desktop_host_present_rgba8(_handle: usize, _px: usize, _w: u32, _h: u32, _bgra: bool) -> bool { return false }
+@cfg(target_os: "linux")
+@export
+pub fn kova_desktop_host_measure_mono_font(_h: usize, _f: usize, _pt: f32, _lh: f32, _cw: usize, _ch: usize, _bl: usize) -> bool { return false }
+@cfg(target_os: "linux")
+@export
+pub fn kova_desktop_host_present_mono_grid(
+    _handle: usize, _fam: usize, _pt: f32, _lh: f32, _pad: f32,
+    _cols: u32, _rows: u32, _bg: u32, _fg: u32,
+    _cc: u32, _cr: u32, _cv: bool, _crgb: u32,
+    _vt: usize, _stride: u32,
+    _hs: bool, _sr: u32, _sc: u32, _er: u32, _ec: u32, _srgb: u32,
+) -> bool { return false }
+@cfg(target_os: "linux")
+@export
+pub fn kova_desktop_host_copy_last_frame_rgba8(_handle: usize, _out_rgba: usize, _cap: usize) -> usize { return 0 }
+@cfg(target_os: "linux")
+@export
+pub fn kova_desktop_host_clipboard_read_utf8(_handle: usize, _out_buf: usize, _cap: usize) -> usize { return 0 }
+@cfg(target_os: "linux")
+@export
+pub fn kova_desktop_host_clipboard_write_utf8(_handle: usize, _utf8: usize, _len: usize) -> bool { return false }
+
+@cfg(target_os: "macos")
+@export
+pub fn kova_desktop_host_create(_title_utf8: usize, _width_px: u32, _height_px: u32) -> usize { return 0 }
+@cfg(target_os: "macos")
+@export
+pub fn kova_desktop_host_destroy(_handle: usize) -> void {}
+@cfg(target_os: "macos")
+@export
+pub fn kova_desktop_host_set_title(_handle: usize, _title_utf8: usize) -> void {}
+@cfg(target_os: "macos")
+@export
+pub fn kova_desktop_host_get_metrics(_handle: usize, _w: usize, _h: usize, _s: usize) -> bool { return false }
+@cfg(target_os: "macos")
+@export
+pub fn kova_desktop_host_pump_and_poll(_handle: usize, _out_ev: usize) -> bool { return false }
+@cfg(target_os: "macos")
+@export
+pub fn kova_desktop_host_present_rgba8(_handle: usize, _px: usize, _w: u32, _h: u32, _bgra: bool) -> bool { return false }
+@cfg(target_os: "macos")
+@export
+pub fn kova_desktop_host_measure_mono_font(_h: usize, _f: usize, _pt: f32, _lh: f32, _cw: usize, _ch: usize, _bl: usize) -> bool { return false }
+@cfg(target_os: "macos")
+@export
+pub fn kova_desktop_host_present_mono_grid(
+    _handle: usize, _fam: usize, _pt: f32, _lh: f32, _pad: f32,
+    _cols: u32, _rows: u32, _bg: u32, _fg: u32,
+    _cc: u32, _cr: u32, _cv: bool, _crgb: u32,
+    _vt: usize, _stride: u32,
+    _hs: bool, _sr: u32, _sc: u32, _er: u32, _ec: u32, _srgb: u32,
+) -> bool { return false }
+@cfg(target_os: "macos")
+@export
+pub fn kova_desktop_host_copy_last_frame_rgba8(_handle: usize, _out_rgba: usize, _cap: usize) -> usize { return 0 }
+@cfg(target_os: "macos")
+@export
+pub fn kova_desktop_host_clipboard_read_utf8(_handle: usize, _out_buf: usize, _cap: usize) -> usize { return 0 }
+@cfg(target_os: "macos")
+@export
+pub fn kova_desktop_host_clipboard_write_utf8(_handle: usize, _utf8: usize, _len: usize) -> bool { return false }
+
+// Alloc / Free exported on all targets
+@export
+@io
+pub fn kova_desktop_host_alloc(bytes: usize) -> usize {
+    return host_calloc(1, bytes)
+}
+
+@export
+@io
+pub fn kova_desktop_host_free(ptr: usize) -> void {
+    host_free(ptr)
+}
+
+// ============================================================================
+// Safe Kova Facade (keeps `x/ui/desktop_native.kova` 100% free of `unsafe`/raw pointers)
+// ============================================================================
+
+@io
+pub fn pal_desktop_host_open(title: String, width_px: u32, height_px: u32) -> usize {
+    let c_title = alloc_cstr_from_string(title)
+    if c_title == 0 { return 0 }
+    defer host_free(c_title)
+    return kova_desktop_host_create(c_title, width_px, height_px)
+}
+
+@io
+pub fn pal_desktop_host_close(handle: usize) -> void {
+    if handle != 0 {
+        kova_desktop_host_destroy(handle)
+    }
+}
+
+@io
+pub fn pal_desktop_host_set_title(handle: usize, title: String) -> void {
+    if handle == 0 { return }
+    let c_title = alloc_cstr_from_string(title)
+    if c_title == 0 { return }
+    defer host_free(c_title)
+    kova_desktop_host_set_title(handle, c_title)
+}
+
+@io
+pub fn pal_desktop_host_client_metrics(handle: usize) -> Option[PalClientMetrics] {
+    if handle == 0 { return None }
+    let buf = host_calloc(1, 16)
+    if buf == 0 { return None }
+    defer host_free(buf)
+    if !kova_desktop_host_get_metrics(handle, buf, buf + 4, buf + 8) {
+        return None
+    }
+    let base = builtin.lossy_to[i64](buf)
+    let w = unsafe { ptr_load[u32](base, 0) }
+    let h = unsafe { ptr_load[u32](base, 1) }
+    let sc = unsafe { ptr_load[f32](base, 2) }
+    return Some(PalClientMetrics { width_px: w, height_px: h, scale: sc })
+}
+
+@io
+pub fn pal_desktop_host_measure_mono_font(
+    handle: usize,
+    font_family: String,
+    font_size_pt: f32,
+    line_height: f32,
+) -> Option[PalMonoFontMetrics] {
+    if handle == 0 { return None }
+    let c_fam = alloc_cstr_from_string(font_family)
+    if c_fam == 0 { return None }
+    defer host_free(c_fam)
+    let buf = host_calloc(1, 16)
+    if buf == 0 { return None }
+    defer host_free(buf)
+    if !kova_desktop_host_measure_mono_font(handle, c_fam, font_size_pt, line_height, buf, buf + 4, buf + 8) {
+        return None
+    }
+    let base = builtin.lossy_to[i64](buf)
+    let cw = unsafe { ptr_load[f32](base, 0) }
+    let ch = unsafe { ptr_load[f32](base, 1) }
+    let bl = unsafe { ptr_load[f32](base, 2) }
+    return Some(PalMonoFontMetrics { cell_w_px: cw, cell_h_px: ch, baseline_px: bl })
+}
+
+@io
+pub fn pal_desktop_host_poll_event(handle: usize) -> PalPolledEvent {
+    let empty = PalPolledEvent {
+        has_event: false,
+        kind: DESK_EV_NONE,
+        key_vk: 0,
+        mods: 0,
+        repeat_flag: 0,
+        width_px: 0,
+        height_px: 0,
+        scale: 1.0,
+        action_id: 0,
+        pointer_x: 0,
+        pointer_y: 0,
+        pointer_btn: 0,
+        wheel_delta: 0,
+        text: "",
+    }
+    if handle == 0 { return empty }
+    let ev_buf = host_calloc(1, 96)
+    if ev_buf == 0 { return empty }
+    defer host_free(ev_buf)
+    if !kova_desktop_host_pump_and_poll(handle, ev_buf) {
+        return empty
+    }
+    let base = builtin.lossy_to[i64](ev_buf)
+    let kind = unsafe { ptr_load[u32](base, 0) }
+    let key_vk = unsafe { ptr_load[u32](base, 1) }
+    let mods = unsafe { ptr_load[u32](base, 2) }
+    let rep = unsafe { ptr_load[u32](base, 3) }
+    let w_px = unsafe { ptr_load[u32](base, 4) }
+    let h_px = unsafe { ptr_load[u32](base, 5) }
+    let scale = unsafe { ptr_load[f32](base, 6) }
+    let action_id = unsafe { ptr_load[u32](base, 7) }
+    let ptr_x = unsafe { ptr_load[i32](base, 8) }
+    let ptr_y = unsafe { ptr_load[i32](base, 9) }
+    let ptr_btn = unsafe { ptr_load[i32](base, 10) }
+    let wheel_d = unsafe { ptr_load[i32](base, 11) }
+    let utf8_len = unsafe { ptr_load[u32](base, 12) }
+    let text = if kind == DESK_EV_TEXT && utf8_len > 0 {
+        bytes_ptr_to_string(ev_buf + 52, builtin.to[i64](utf8_len))
+    } else {
+        ""
+    }
+    return PalPolledEvent {
+        has_event: true,
+        kind: kind,
+        key_vk: key_vk,
+        mods: mods,
+        repeat_flag: rep,
+        width_px: w_px,
+        height_px: h_px,
+        scale: scale,
+        action_id: action_id,
+        pointer_x: ptr_x,
+        pointer_y: ptr_y,
+        pointer_btn: ptr_btn,
+        wheel_delta: wheel_d,
+        text: text,
+    }
+}
+
+@io
+pub fn pal_desktop_host_present_mono_grid(
+    handle: usize,
+    font_family: String,
+    font_size_pt: f32,
+    line_height: f32,
+    padding_px: f32,
+    cols: u32,
+    rows: u32,
+    default_bg_rgb: u32,
+    default_fg_rgb: u32,
+    cursor_col: u32,
+    cursor_row: u32,
+    cursor_visible: bool,
+    cursor_rgb: u32,
+    vt_cells_ptr: usize,
+    vt_cell_stride: u32,
+    has_sel: bool,
+    sel_start_row: u32,
+    sel_start_col: u32,
+    sel_end_row: u32,
+    sel_end_col: u32,
+    sel_rgb: u32,
+) -> bool {
+    if handle == 0 || vt_cells_ptr == 0 { return false }
+    let c_fam = alloc_cstr_from_string(font_family)
+    if c_fam == 0 { return false }
+    defer host_free(c_fam)
+    return kova_desktop_host_present_mono_grid(
+        handle,
+        c_fam,
+        font_size_pt,
+        line_height,
+        padding_px,
+        cols,
+        rows,
+        default_bg_rgb,
+        default_fg_rgb,
+        cursor_col,
+        cursor_row,
+        cursor_visible,
+        cursor_rgb,
+        vt_cells_ptr,
+        vt_cell_stride,
+        has_sel,
+        sel_start_row,
+        sel_start_col,
+        sel_end_row,
+        sel_end_col,
+        sel_rgb,
+    )
+}
+
+@io
+pub fn pal_desktop_host_copy_last_frame_rgba8(
+    handle: usize,
+    out_rgba: usize,
+    cap_bytes: usize,
+) -> usize {
+    if handle == 0 || out_rgba == 0 || cap_bytes == 0 { return 0 }
+    return kova_desktop_host_copy_last_frame_rgba8(handle, out_rgba, cap_bytes)
+}
+
+@io
+pub fn pal_desktop_host_read_clipboard_utf8(handle: usize) -> String {
+    if handle == 0 { return "" }
+    let cap: usize = 65536
+    let buf = host_calloc(1, cap)
+    if buf == 0 { return "" }
+    defer host_free(buf)
+    let n = kova_desktop_host_clipboard_read_utf8(handle, buf, cap)
+    if n == 0 { return "" }
+    return bytes_ptr_to_string(buf, builtin.lossy_to[i64](n))
+}
+
+@io
+pub fn pal_desktop_host_write_clipboard_utf8(handle: usize, text: String) -> bool {
+    if handle == 0 { return false }
+    let n = byte_len(text)
+    if n <= 0 { return false }
+    let c_txt = alloc_cstr_from_string(text)
+    if c_txt == 0 { return false }
+    defer host_free(c_txt)
+    return kova_desktop_host_clipboard_write_utf8(handle, c_txt, builtin.lossy_to[usize](n))
+}

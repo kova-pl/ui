@@ -10,6 +10,10 @@ import x.ui.desktop.{
     Availability, Backend, Capability, DesktopWindow, HostReport,
     WindowError, WindowEvent, WindowEventKind, negotiate,
 }
+import x.pal.desktop_host_win32.{
+    decode_utf16_surrogate_pair, empty_desktop_event, encode_utf8_into_event, gdi_blit_succeeded,
+}
+import x.ui.desktop_native.{NativeDesktopHost}
 import x.ui.hybrid.{Extent, HybridError}
 
 @io
@@ -133,11 +137,71 @@ fn test_window_queue_coalescing_and_fencing(graph: WriteCtx, app: AppScopes) -> 
     assert(win2.close() && win2.detach().is_ok())
 }
 
+@io
+fn test_win32_gdi_host_negative_contracts() -> void {
+    // Paint failure propagation: GetDC == NULL or StretchDIBits <= 0 (0 / GDI_ERROR = -1) MUST fail.
+    assert(!gdi_blit_succeeded(0, 600))
+    assert(!gdi_blit_succeeded(1, 0))
+    assert(!gdi_blit_succeeded(1, -1))
+    assert(gdi_blit_succeeded(1, 600))
+
+    // UTF-16 surrogate pair decoding & UTF-8 encoding contracts (including invalid inputs).
+    assert(decode_utf16_surrogate_pair(0xD83D, 0xDE00) == 0x1F600)
+    assert(decode_utf16_surrogate_pair(0x0041, 0xDE00) == 0)
+    assert(decode_utf16_surrogate_pair(0xD83D, 0x0041) == 0)
+
+    let ev_ascii = encode_utf8_into_event(0x41, empty_desktop_event())
+    assert(ev_ascii.utf8_len == 1 && ev_ascii.utf8_bytes[0] == 0x41)
+    let ev_cjk = encode_utf8_into_event(0x4E2D, empty_desktop_event())
+    assert(ev_cjk.utf8_len == 3 && ev_cjk.utf8_bytes[0] == 0xE4 && ev_cjk.utf8_bytes[1] == 0xB8 && ev_cjk.utf8_bytes[2] == 0xAD)
+    let ev_emoji = encode_utf8_into_event(0x1F600, empty_desktop_event())
+    assert(ev_emoji.utf8_len == 4 && ev_emoji.utf8_bytes[0] == 0xF0 && ev_emoji.utf8_bytes[1] == 0x9F)
+    let ev_bad = encode_utf8_into_event(0x110000, empty_desktop_event())
+    assert(ev_bad.utf8_len == 0)
+
+    // Closed native host handle safety (no-op / false / None / 0 without crashing).
+    let mut closed = NativeDesktopHost.closed()
+    assert(!closed.is_open())
+    assert(closed.client_metrics().is_none())
+    assert(closed.measure_mono_font("Cascadia Mono", 14.0, 1.2).is_none())
+    assert(closed.copy_last_frame_rgba8(1, 64) == 0)
+    assert(!closed.write_clipboard_utf8("hello"))
+    closed.close()
+}
+
+@io
+fn test_window_queue_burst_non_dropping(graph: WriteCtx, app: AppScopes) -> void {
+    let report = HostReport { backend: Backend.Headless, recording: Availability.Available }
+    let win = DesktopWindow.attach(app, graph, Backend.Headless, Some(report)) catch { assert(false); return }
+    // Burst of 2000 adjacent Resize events coalesces without dropping the final CloseRequested.
+    let mut i: i32 = 1
+    while i <= 2000 {
+        assert(win.post_event(WindowEvent {
+            kind: WindowEventKind.Resize,
+            logical_size: Extent { width: 400 + i, height: 300 + i },
+            physical_width: builtin.lossy_to[u32](400 + i),
+            physical_height: builtin.lossy_to[u32](300 + i),
+            scale: 1.0,
+        }).is_ok())
+        i += 1
+    }
+    assert(win.post_event(WindowEvent { kind: WindowEventKind.CloseRequested }).is_ok())
+    assert(win.coalesced_resizes() == 1999)
+    assert(win.pending_events() == 2)
+    let r = win.next_event() ?? { assert(false); return }
+    let c = win.next_event() ?? { assert(false); return }
+    assert(r.kind == WindowEventKind.Resize && r.logical_size.width == 2400 && r.logical_size.height == 2300)
+    assert(c.kind == WindowEventKind.CloseRequested)
+    assert(win.close() && win.detach().is_ok())
+}
+
 fn main() -> void {
     test_capability_negotiation()
+    test_win32_gdi_host_negative_contracts()
     let app = AppScopes.create(4, 2) catch { assert(false); return }
     let mut graph = ReactiveGraph.create()
     graph.with_write(|write: WriteCtx| test_window_queue_coalescing_and_fencing(write, app))
+    graph.with_write(|write: WriteCtx| test_window_queue_burst_non_dropping(write, app))
     graph.destroy()
     assert(app.close(app.root()))
     assert(app.retire(app.root()).is_ok())
