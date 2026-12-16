@@ -106,9 +106,7 @@ struct ActiveSubscription {
     child_owner: OwnerHandle,
     binding_handle: BindingHandle,
     source_signal: SignalHandle,
-    armed_sig: SignalHandle,
     fenced_sig: SignalHandle,
-    close_req_sig: SignalHandle,
     consumer_id: Option[SnapshotConsumerId],
     generation: u64,
     unsubscribe: Option[fn() -> bool],
@@ -186,6 +184,15 @@ fn prepare_snapshot_binding[S, D](
         return Err(SubscriptionOwnerError.ParentOwnerDead)
     }
 
+    // Reject a foreign or disposed snapshot before reserving a consumer or child owner.
+    let validation = wm.with_read_result[Result[u64, SnapshotSignalError]](|r: ReadCtx| snap.peek_epoch(r))
+    if let Err(err) = validation {
+        return Err(map_snapshot_error(err))
+    }
+    let epoch_sig = snap.epoch_signal()
+    let initial_word = wm.peek_i64(epoch_sig) ?? {
+        return Err(SubscriptionOwnerError.ForeignGraphOrInvalidSignal)
+    }
     let cid = match snap.register_consumer(reset_chunk_units) {
         Ok(c) => c,
         Err(err) => { return Err(map_snapshot_error(err)) },
@@ -202,33 +209,6 @@ fn prepare_snapshot_binding[S, D](
     // `child_owner` cleans up every node in one atomic postorder pass.
     let armed_sig = wm.create_bool(false)
     let fenced_sig = wm.create_bool(false)
-    let close_req_sig = wm.create_bool(false)
-
-    // Verify `snap` belongs to this `ReactiveGraph` and is live (using `armed_sig`
-    // temporarily as a read-verification flag, then resetting it to `false`).
-    let graph_for_verify = wm
-    wm.with_read(|r: ReadCtx| {
-        let mut w_inner = graph_for_verify
-        if snap.peek_epoch(r).is_ok() {
-            let _ = w_inner.set_bool(armed_sig, true)
-        }
-    })
-    let snap_valid = wm.peek_bool(armed_sig) ?? false
-    if !snap_valid {
-        wm.restore_owner(prev_owner)
-        let _ = snap.unregister_consumer(cid)
-        let _ = wm.dispose_owner(child_owner)
-        return Err(SubscriptionOwnerError.ForeignGraphOrInvalidSignal)
-    }
-    let _ = wm.set_bool(armed_sig, false)
-
-    let epoch_sig = snap.epoch_signal()
-    let initial_word = wm.peek_i64(epoch_sig) ?? {
-        wm.restore_owner(prev_owner)
-        let _ = snap.unregister_consumer(cid)
-        let _ = wm.dispose_owner(child_owner)
-        return Err(SubscriptionOwnerError.ForeignGraphOrInvalidSignal)
-    }
 
     let graph_for_cb = wm
     let binding_opt = wm.bind_i64(
@@ -248,19 +228,14 @@ fn prepare_snapshot_binding[S, D](
                     return
                 }
             }
-            w_cb.with_read(|r: ReadCtx| {
-                let mut w_inner = graph_for_cb
+            let decision = w_cb.with_read_result[SubscriptionCallbackAction](|r: ReadCtx| {
                 if let Ok(move pulled) = snap.pull(r, cid) {
-                    match on_pull(move pulled) {
-                        .KeepAlive => {},
-                        .CloseSubscription => {
-                            let _ = w_inner.set_bool(fenced_sig, true)
-                            let _ = w_inner.set_bool(close_req_sig, true)
-                        },
-                    }
+                    return on_pull(move pulled)
                 }
+                return SubscriptionCallbackAction.KeepAlive
             })
-            if w_cb.peek_bool(close_req_sig) ?? false {
+            if let SubscriptionCallbackAction.CloseSubscription = decision {
+                let _ = w_cb.set_bool(fenced_sig, true)
                 let _ = snap.unregister_consumer(cid)
                 let _ = w_cb.dispose_owner(child_owner)
             }
@@ -279,9 +254,7 @@ fn prepare_snapshot_binding[S, D](
         child_owner: child_owner,
         binding_handle: binding_handle,
         source_signal: epoch_sig,
-        armed_sig: armed_sig,
         fenced_sig: fenced_sig,
-        close_req_sig: close_req_sig,
         consumer_id: Some(cid),
         generation: next_generation,
         unsubscribe: Some(|| snap.unregister_consumer(cid)),
@@ -319,7 +292,6 @@ fn prepare_signal_i64_binding(
 
     let armed_sig = wm.create_bool(false)
     let fenced_sig = wm.create_bool(false)
-    let close_req_sig = wm.create_bool(false)
 
     let graph_for_cb = wm
     let binding_opt = wm.bind_i64(
@@ -339,14 +311,8 @@ fn prepare_signal_i64_binding(
                     return
                 }
             }
-            match on_value(new_val) {
-                .KeepAlive => {},
-                .CloseSubscription => {
-                    let _ = w_cb.set_bool(fenced_sig, true)
-                    let _ = w_cb.set_bool(close_req_sig, true)
-                },
-            }
-            if w_cb.peek_bool(close_req_sig) ?? false {
+            if let SubscriptionCallbackAction.CloseSubscription = on_value(new_val) {
+                let _ = w_cb.set_bool(fenced_sig, true)
                 let _ = w_cb.dispose_owner(child_owner)
             }
         },
@@ -365,9 +331,7 @@ fn prepare_signal_i64_binding(
         child_owner: child_owner,
         binding_handle: binding_handle,
         source_signal: signal,
-        armed_sig: armed_sig,
         fenced_sig: fenced_sig,
-        close_req_sig: close_req_sig,
         consumer_id: no_consumer,
         generation: next_generation,
         unsubscribe: no_unsub,
