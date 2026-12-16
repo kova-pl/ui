@@ -24,3 +24,5 @@ def reject(name: str, code: str, *terms: str) -> None:
 reject("ui_owner_send", "E0210", "TaskOwner", "Send")
 reject("ui_job", "E0210", "Load", "Send")
 reject("ui_job_output", "E0210", "Flag", "OwnerJob[Output = i64]")
+reject("ui_consumed_job", "E0208", "job")
+reject("ui_consumed_source", "E0208", "source")
