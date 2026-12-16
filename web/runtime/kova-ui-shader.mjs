@@ -1,14 +1,83 @@
 const selector = 'canvas[data-kova-wgsl]'
 const layers = new Map()
 const pending = new Set()
-let animation = 0, devicePromise
+const deviceLostListeners = new Set()
+const compositorHooks = new Map()
+let animation = 0, devicePromise, activeDevice = null
 
-async function requestDevice() {
-    const adapter = await navigator.gpu?.requestAdapter()
-    return adapter ? adapter.requestDevice() : null
+function notifyDeviceLost(device, info) {
+    if (activeDevice && device && activeDevice !== device) return
+    devicePromise = undefined
+    activeDevice = null
+    for (const layer of layers.values()) {
+        if (layer.gpu?.device === device) rebuild(layer)
+    }
+    for (const listener of Array.from(deviceLostListeners)) {
+        try { listener(info ?? { reason: 'unknown', message: 'GPUDevice lost' }, device) } catch {}
+    }
 }
 
-function shaderModule(source, hasUniforms) {
+async function requestDevice(env = globalThis) {
+    const gpu = env?.navigator?.gpu
+    if (!gpu?.requestAdapter) return null
+    const adapter = await gpu.requestAdapter()
+    if (!adapter) return null
+    const device = await adapter.requestDevice()
+    if (!device) return null
+    activeDevice = device
+    if (device.lost && typeof device.lost.then === 'function') {
+        device.lost.then(info => notifyDeviceLost(device, info)).catch(() => notifyDeviceLost(device, { reason: 'unknown' }))
+    }
+    return device
+}
+
+export function getSharedGpuDevice(env = globalThis) {
+    if (activeDevice) return Promise.resolve(activeDevice)
+    return (devicePromise ??= requestDevice(env).catch(err => {
+        devicePromise = undefined
+        activeDevice = null
+        throw err
+    }))
+}
+
+export function prewarmSharedGpuDevice(env = globalThis) {
+    if (!env?.navigator?.gpu) return Promise.resolve(null)
+    return getSharedGpuDevice(env).catch(() => null)
+}
+
+export function resetSharedGpuDevice(failedDevice = null) {
+    if (failedDevice && activeDevice && activeDevice !== failedDevice) return
+    const prev = failedDevice ?? activeDevice
+    devicePromise = undefined
+    activeDevice = null
+    for (const layer of layers.values()) {
+        if (!prev || layer.gpu?.device === prev) rebuild(layer)
+    }
+}
+
+export function onSharedGpuDeviceLost(listener) {
+    if (typeof listener !== 'function') return () => {}
+    deviceLostListeners.add(listener)
+    return () => deviceLostListeners.delete(listener)
+}
+
+export function getSharedGpuPreferredFormat(env = globalThis) {
+    return env?.navigator?.gpu?.getPreferredCanvasFormat?.() ?? 'bgra8unorm'
+}
+
+export function registerShaderCompositorHook(canvas, hook) {
+    if (!canvas || typeof hook !== 'function') return () => {}
+    compositorHooks.set(canvas, hook)
+    return () => {
+        if (compositorHooks.get(canvas) === hook) compositorHooks.delete(canvas)
+    }
+}
+
+export function unregisterShaderCompositorHook(canvas) {
+    compositorHooks.delete(canvas)
+}
+
+export function shaderModule(source, hasUniforms) {
     return `
 struct _kova_builtins { size: vec2f, time: f32, scale: f32 }
 @group(0) @binding(0) var<uniform> kova: _kova_builtins;
@@ -39,15 +108,63 @@ function unpackUniforms(text) {
     return bytes
 }
 
+export async function createCustomShaderLayer(device, format, source, uniformsHex = '', env = globalThis) {
+    const uniforms = unpackUniforms(uniformsHex)
+    const module = device.createShaderModule({ code: shaderModule(source, uniforms.length > 0) })
+    const gpuStage = env?.GPUShaderStage ?? globalThis.GPUShaderStage ?? { FRAGMENT: 2 }
+    const bufUsage = env?.GPUBufferUsage ?? globalThis.GPUBufferUsage ?? { UNIFORM: 64, COPY_DST: 8 }
+    const entries = [16, uniforms.length].filter(Boolean).map((minBindingSize, binding) => ({
+        binding, visibility: gpuStage.FRAGMENT, buffer: { type: 'uniform', minBindingSize },
+    }))
+    const layout = device.createBindGroupLayout({ entries })
+    const pipeline = await device.createRenderPipelineAsync({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+        vertex: { module, entryPoint: '_kova_vertex' },
+        fragment: {
+            module,
+            entryPoint: '_kova_fragment',
+            targets: [{
+                format,
+                blend: {
+                    color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+                    alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+                },
+            }],
+        },
+    })
+    const buffers = entries.map(({ buffer }) => device.createBuffer({
+        size: buffer.minBindingSize, usage: bufUsage.UNIFORM | bufUsage.COPY_DST,
+    }))
+    const bindings = device.createBindGroup({
+        layout, entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
+    })
+    if (uniforms.length) device.queue.writeBuffer(buffers[1], 0, uniforms)
+    return {
+        device, format, pipeline, bindings, buffers,
+        renderIntoPass(pass, width, height, timeSec, scale, clipRect) {
+            device.queue.writeBuffer(buffers[0], 0, new Float32Array([width, height, timeSec, scale]))
+            if (clipRect && typeof pass.setScissorRect === 'function') {
+                pass.setScissorRect(clipRect.x, clipRect.y, clipRect.w, clipRect.h)
+            }
+            pass.setPipeline(pipeline)
+            pass.setBindGroup(0, bindings)
+            pass.draw(3)
+        },
+        destroy() {
+            for (const buffer of buffers) buffer.destroy?.()
+        },
+    }
+}
+
 async function prepare(layer) {
     const revision = layer.revision
     try {
-        const device = await (devicePromise ??= requestDevice())
+        const device = await getSharedGpuDevice(globalThis)
         if (!device || !layer.canvas.isConnected || layers.get(layer.canvas) !== layer ||
             layer.revision !== revision) return
         const uniformText = layer.uniforms
         const uniforms = unpackUniforms(uniformText)
-        const format = navigator.gpu.getPreferredCanvasFormat()
+        const format = getSharedGpuPreferredFormat(globalThis)
         const module = device.createShaderModule({ code: shaderModule(layer.source, uniforms.length > 0) })
         const entries = [16, uniforms.length].filter(Boolean).map((minBindingSize, binding) => ({
             binding, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', minBindingSize },
@@ -110,9 +227,9 @@ function cornerPath(width, height, radius) {
 }
 
 function wake(layer) {
-    if (!layer?.visible || document.hidden) return
+    if (!layer?.visible || (typeof document !== 'undefined' && document.hidden)) return
     pending.add(layer)
-    if (!animation) animation = requestAnimationFrame(render)
+    if (!animation && typeof requestAnimationFrame === 'function') animation = requestAnimationFrame(render)
 }
 
 function render(time) {
@@ -150,15 +267,18 @@ function render(time) {
         if (canvas.height !== pixelHeight) canvas.height = pixelHeight
         device.queue.writeBuffer(buffers[0], 0, new Float32Array([width, height, time / 1000, scale]))
         const encoder = device.createCommandEncoder()
+        const view = context.getCurrentTexture().createView()
         const pass = encoder.beginRenderPass({
             colorAttachments: [{
-                view: context.getCurrentTexture().createView(), clearValue: [0, 0, 0, 0],
+                view, clearValue: [0, 0, 0, 0],
                 loadOp: 'clear', storeOp: 'store',
             }],
         })
         pass.setPipeline(pipeline)
         pass.setBindGroup(0, bindings)
         pass.draw(3)
+        const hook = compositorHooks.get(canvas)
+        if (hook) hook({ device, encoder, pass, view, width, height, pixelWidth, pixelHeight, scale, time })
         pass.end()
         device.queue.submit([encoder.finish()])
         Object.assign(layer, { frameWidth: width, frameHeight: height, scale })
@@ -166,7 +286,7 @@ function render(time) {
     }
 }
 
-const intersection = new IntersectionObserver(entries => {
+const intersection = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
     for (const entry of entries) {
         const layer = layers.get(entry.target)
         if (!layer) continue
@@ -174,8 +294,8 @@ const intersection = new IntersectionObserver(entries => {
         if (layer.visible) wake(layer)
         else pending.delete(layer)
     }
-})
-const resize = new ResizeObserver(entries => {
+}) : null
+const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(entries => {
     for (const entry of entries) {
         const layer = layers.get(entry.target)
         if (!layer) continue
@@ -183,7 +303,7 @@ const resize = new ResizeObserver(entries => {
         Object.assign(layer, { width, height })
         wake(layer)
     }
-})
+}) : null
 
 function mount(canvas) {
     const existing = layers.get(canvas)
@@ -193,8 +313,8 @@ function mount(canvas) {
         isStatic: canvas.hasAttribute('data-kova-shader-static'), visible: false, revision: 0,
     }
     layers.set(canvas, layer)
-    intersection.observe(canvas)
-    resize.observe(canvas)
+    intersection?.observe(canvas)
+    resize?.observe(canvas)
     return layer
 }
 
@@ -202,8 +322,8 @@ function unmount(canvas) {
     if (canvas.isConnected) return // Moving a native child preserves the retained frame.
     const layer = layers.get(canvas)
     if (!layer) return
-    intersection.unobserve(canvas)
-    resize.unobserve(canvas)
+    intersection?.unobserve(canvas)
+    resize?.unobserve(canvas)
     pending.delete(layer)
     layers.delete(canvas)
     releaseGpu(layer)
@@ -225,7 +345,7 @@ function updateShader(canvas, layer) {
     else wake(layer)
 }
 
-if (navigator.gpu) {
+if (typeof navigator !== 'undefined' && navigator.gpu && typeof document !== 'undefined' && typeof MutationObserver === 'function') {
     forCanvases(document, mount)
     new MutationObserver(records => {
         for (const record of records) {
