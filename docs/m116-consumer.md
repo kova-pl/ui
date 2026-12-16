@@ -23,3 +23,27 @@ Does pump count inspected, completed or applied requests? Which outcomes
 increment discarded? Does a None from load preserve the current value?
 Can mount replace an active slot? The example avoids relying on these
 details by checking visible values and unmounting before reuse.
+
+## Findings from the consumer
+
+Run `kova test tests/pure_kova/test_badge_contract.kova` from the checkout
+root. All three tests passed with the stage1 self-hosted Kova 0.5.0 binary.
+
+1. The worker completed while the badge still displayed 3. One UI poll
+   exposed 42.
+2. Driving only the second local manager first made 42 visible while one
+   request was outstanding. Completing the older request left 42 visible.
+3. Unmount invalidated the original ID immediately. Polling the queued
+   reply after remount left 7 visible and the old ID absent.
+
+Each case reached zero outstanding requests before manager destruction.
+These checks exercise controlled scheduling, without measuring thread
+latency or drawing a native frame.
+
+A private MailboxCount and load passed the test runner but standalone
+`kova check` and `kova lint` reported E0211 across the package boundary.
+Making both public allowed all three commands to succeed. Lint still
+warned about three unused test functions, three badge handles even after
+unmount and drainage, and two unused imports in dependencies. The public
+badge API showed no explicit release method. The warnings alone cannot
+establish whether a leak occurred.
