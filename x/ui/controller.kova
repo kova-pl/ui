@@ -329,19 +329,15 @@ impl[T] ControllerStore[T] {
     @no_suspend
     pub fn is_mounted(self, id: ControllerId) -> bool {
         if !self.is_valid_id(id) { return false }
-        let mounted = self.store.read(id.entity, |state: ControllerState[T]| -> bool {
-            return !state.unmounted && !state.retiring
-        }) catch _ { false }
-        return mounted
+        let Some(view) = self.store.get(id.entity) else { return false }
+        return !view[0].unmounted && !view[0].retiring
     }
 
     @no_suspend
     pub fn current_epoch(self, id: ControllerId) -> Result[u64, String] {
         if !self.is_valid_id(id) { return Err("unmounted") }
-        let ep = self.store.read(id.entity, |state: ControllerState[T]| -> u64 {
-            return state.mutation_epoch
-        }) catch _ { return Err("unmounted") }
-        return Ok(ep)
+        let Some(view) = self.store.get(id.entity) else { return Err("unmounted") }
+        return Ok(view[0].mutation_epoch)
     }
 
     // Prepare phase (UI thread, synchronous): rejects unmounted/retiring/stale IDs,
@@ -374,6 +370,32 @@ impl[T] ControllerStore[T] {
         self.settle_ticket(id)
     }
 
+    // Both commit paths settle a ticket exactly once. There is no user code
+    // or suspension between checking the generation and taking the write view.
+    @no_suspend
+    fn accept_ticket(mut self, move ticket: MutationTicket) -> Result[ControllerId, String] {
+        let MutationTicket { id: id, epoch: epoch } = move ticket
+        self.settle_ticket(id)
+        if !self.is_valid_id(id) { return Err("unmounted") }
+        let Some(view) = self.store.get(id.entity) else { return Err("unmounted") }
+        if view[0].unmounted || view[0].retiring { return Err("unmounted") }
+        if epoch != view[0].mutation_epoch { return Err("stale_mutation") }
+        return Ok(id)
+    }
+
+    /// Publish an owned result to a slot without hooks. Never bypass a
+    /// validator or observer. Use commit_ticket for slots with either hook.
+    @io
+    pub fn publish_ticket(mut self, move ticket: MutationTicket, move next: T) -> Result[void, String] {
+        let id = try self.accept_ticket(move ticket)
+        let Some(mut view) = self.store.get_mut(id.entity) else { return Err("unmounted") }
+        if view[0].validate.is_some() || view[0].on_value_change.is_some() {
+            return Err("requires_commit_ticket")
+        }
+        view[0].value = move next
+        return Ok(void)
+    }
+
     // Commit settles the issuing store ticket even on rejection. Validates object generation + store_epoch + mounted status +
     // business epoch, runs pure validator, writes new value inside `@no_suspend` modify lease,
     // and invokes `on_value_change` outside the write lease.
@@ -384,16 +406,9 @@ impl[T] ControllerStore[T] {
         move next: T,
         change: ChangeMeta,
     ) -> Result[void, String] {
-        let MutationTicket { id: id, epoch: epoch } = move ticket
-        self.settle_ticket(id)
-        if !self.is_valid_id(id) {
-            return Err("unmounted")
-        }
-
+        let id = try self.accept_ticket(move ticket)
         {
             let Some(mut view) = self.store.get_mut(id.entity) else { return Err("unmounted") }
-            if view[0].unmounted || view[0].retiring { return Err("unmounted") }
-            if epoch != view[0].mutation_epoch { return Err("stale_mutation") }
             if let Some(validate) = view[0].validate {
                 let accepted = try validate(move next, change)
                 view[0].value = move accepted
