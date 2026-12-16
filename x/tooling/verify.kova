@@ -1,4 +1,4 @@
-//! Pure-Kova RFC-0010/0011 Settings Conformance & Host Evidence Verifier (KOV-1454).
+//! Pure-Kova RFC-0010/0011 Settings Conformance, Host Evidence & Generalized 4-Layer Verifier (KOV-1454 / KOV-1518).
 //! Migrated from `tools/kova_ui/ui_verify.cpp`, `conformance/runner/evidence.cpp`,
 //! and `conformance/runner/settings_suite.cpp`.
 
@@ -17,8 +17,16 @@ import std.fmt.{fmt_i64}
 import std.process.{current_dir, env_get}
 import std.text.{byte_at, byte_len}
 import x.pal.sys.{
-    fs_exists_kind, fs_is_dir, fs_mkdir_p, fs_read_text, fs_write_text, sb_byte, sb_finish, sb_i64,
-    sb_new, sb_str,
+    fs_exists_kind, fs_is_dir, fs_mkdir_p, fs_read_text, fs_write_text, kova_pal_monotonic_ns,
+    sb_byte, sb_finish, sb_i64, sb_new, sb_str,
+}
+import x.tooling.sim.{
+    ComponentBox, ComponentBudgetLimits, ComponentFixtureSpec, ComponentViewport,
+    ComponentWorkbenchReport, Layer3Assertion, SimFocusGroup, SimFocusKeyEvent, SimFocusNode,
+    SimFocusScope, build_settled_component_fixtures, default_component_budget_limits,
+    execute_view_hir_scenario_observations, format_component_workbench_report_json,
+    make_failed_workbench_report, parse_component_viewport_spec, parse_layer_mask_csv,
+    parse_loaded_views, run_component_workbench_with_layers, sim_fmt_ms_f64,
 }
 import x.tooling.fmt.{
     json_quote_str, path_dirname, tl_path_join, read_raw_file_bytes, tl_str_contains,
@@ -1536,10 +1544,23 @@ fn resolve_host_build_digest(
     return Ok("")
 }
 
+pub fn is_verify_component_invocation(args: []String) -> bool {
+    let mut i: i64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--component" || tl_str_starts_with(a, "--component=") {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
 @io
 pub fn run_verify(move args: Vec[String], self_exe: String) -> i32 {
     let usage =
         "usage: kova-ui verify [options]\n\n" +
+        "  --component <file>           4-layer component/app verification (--scenario, --without-fix, --layers)\n" +
         "  --fixtures <dir>             Settings fixture directory\n" +
         "  --evidence <file>            Evidence JSONL store (default: user state directory)\n" +
         "  --case-results <host=file>   Executed case results for --record-host\n" +
@@ -1553,6 +1574,13 @@ pub fn run_verify(move args: Vec[String], self_exe: String) -> i32 {
     if args.len() == 1 && (args.index_get(0) == "--help" || args.index_get(0) == "-h") {
         write_stdout(usage)
         return 0
+    }
+    let is_comp_mode = {
+        let a_s = args.as_slice()
+        is_verify_component_invocation(a_s)
+    }
+    if is_comp_mode {
+        return run_verify_component_with_precompiled(move args, "", "")
     }
 
     let args_s = args.as_slice()
@@ -1796,7 +1824,7 @@ pub fn run_verify(move args: Vec[String], self_exe: String) -> i32 {
     let use_changed_only = !has_req_hosts && !changed.is_empty()
     let target_len = if use_changed_only { changed.len() } else { records.len() }
     if has_req_hosts || target_len > 0 {
-        let empty_req_vec = Vec[String].new()
+        let mut empty_req_vec = Vec[String].new()
         let mut val_errs = Vec[String].new()
         let mut fatal_errs = Vec[String].new()
         let ok_val = if use_changed_only {
@@ -1852,4 +1880,928 @@ pub fn run_verify(move args: Vec[String], self_exe: String) -> i32 {
     report.records = records.len()
     print_verify_success(mut report, json, has_rec_hosts)
     return 0
+}
+
+// ============================================================================
+// Generalized Layer 1–4 Application & Component Verifier (KOV-1518 R1 Fixed)
+// Enforces explicit tri-state Layer 3 status ("not_run" | "passed" | "failed"),
+// real live scenario driving (`SimAgentSession` + `FocusHostMachine` + settled
+// ViewHIR layout), full 4-layer gate enforcement, and strict CLI option parsing.
+// ============================================================================
+
+pub struct AppBusinessAssertionSpec {
+    pub id: String,
+    pub description: String,
+    pub key: String,
+    pub expected: String,
+}
+
+pub struct AppVerifyScenario {
+    pub name: String,
+    pub component: String,
+    pub fixtures: Vec[ComponentFixtureSpec],
+    pub assertions: Vec[AppBusinessAssertionSpec],
+    pub baseline_unfixed_values: HashMap[String, String],
+    pub fixed_values: HashMap[String, String],
+    pub require_fix_regression_probe: bool,
+}
+
+pub struct AppVerifyResult {
+    pub scenario: String,
+    pub mode: String,
+    pub component_report: ComponentWorkbenchReport,
+    pub l3_assertions_status: String,
+    pub fix_probe_status: String,
+    pub business_assertions_passed: bool,
+    pub fix_probe_failed_without_fix: bool,
+    pub full_four_layer_verified: bool,
+    pub runtime_verified: bool,
+    pub layer_mask: i64,
+    pub pass: bool,
+    pub elapsed_ms: f64,
+    pub errors: Vec[String],
+}
+
+pub fn evaluate_business_assertions_map(
+    specs: Vec[AppBusinessAssertionSpec],
+    observed: HashMap[String, String],
+) -> Vec[Layer3Assertion] {
+    let mut out = Vec[Layer3Assertion].with_capacity(specs.len())
+    let mut i: i64 = 0
+    while i < specs.len() {
+        let sp = specs.index_get(i)
+        let actual = observed.get(sp.key) ?? ""
+        out.push(Layer3Assertion {
+            id: sp.id,
+            expected: sp.expected,
+            actual: actual,
+            passed: actual == sp.expected,
+        })
+        i = i + 1
+    }
+    return out
+}
+
+fn all_l3_assertions_passed(items: Vec[Layer3Assertion]) -> bool {
+    if items.is_empty() {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < items.len() {
+        if !items.index_get(i).passed { return false }
+        i = i + 1
+    }
+    return true
+}
+
+/// Compose single-component fixtures into a full-app shell without duplicating scenario logic.
+pub fn compose_app_shell_fixtures(
+    fixtures: Vec[ComponentFixtureSpec],
+    shell_viewport: ComponentViewport,
+    shell_chrome_boxes: Vec[ComponentBox],
+    mount_x: i64,
+    mount_y: i64,
+) -> Vec[ComponentFixtureSpec] {
+    let mut composed = Vec[ComponentFixtureSpec].with_capacity(fixtures.len())
+    let mut fi: i64 = 0
+    while fi < fixtures.len() {
+        let fx = fixtures.index_get(fi)
+        let mut boxes = Vec[ComponentBox].new()
+        let mut focus_nodes = Vec[SimFocusNode].new()
+
+        let mut ci: i64 = 0
+        while ci < shell_chrome_boxes.len() {
+            boxes.push(shell_chrome_boxes.index_get(ci))
+            ci = ci + 1
+        }
+        let offset = shell_chrome_boxes.len()
+        let shell_root_idx: i64 = if offset > 0 { 0 } else { -1 }
+
+        let mut bi: i64 = 0
+        while bi < fx.boxes.len() {
+            let bx = fx.boxes.index_get(bi)
+            let new_parent = if bx.parent_idx < 0 { shell_root_idx } else { bx.parent_idx + offset }
+            boxes.push(ComponentBox {
+                id: bx.id,
+                parent_idx: new_parent,
+                x: bx.x + mount_x,
+                y: bx.y + mount_y,
+                w: bx.w,
+                h: bx.h,
+                is_scroll: bx.is_scroll,
+                is_interactive: bx.is_interactive,
+                is_primary: bx.is_primary,
+                is_disabled: bx.is_disabled,
+                is_hidden: bx.is_hidden,
+                text: bx.text,
+                font_size: bx.font_size,
+                single_line: bx.single_line,
+            })
+            bi = bi + 1
+        }
+
+        let mut fni: i64 = 0
+        while fni < fx.focus_nodes.len() {
+            focus_nodes.push(fx.focus_nodes.index_get(fni))
+            fni = fni + 1
+        }
+        let mut cfi: i64 = 0
+        while cfi < shell_chrome_boxes.len() {
+            let cb = shell_chrome_boxes.index_get(cfi)
+            if cb.is_interactive && !cb.is_disabled && !cb.is_hidden {
+                focus_nodes.push(SimFocusNode {
+                    id: cb.id,
+                    role: "button",
+                    scope: "root",
+                    group: "",
+                    focusable: true,
+                    disabled: false,
+                    hidden: false,
+                    selected: false,
+                })
+            }
+            cfi = cfi + 1
+        }
+
+        composed.push(ComponentFixtureSpec {
+            name: fx.name,
+            viewport: shell_viewport,
+            boxes: boxes,
+            focus_nodes: focus_nodes,
+            focus_groups: fx.focus_groups,
+            focus_scopes: fx.focus_scopes,
+            key_events: fx.key_events,
+            expected_final_focus: fx.expected_final_focus,
+            assertions: fx.assertions,
+            injected_steady_state_allocs: fx.injected_steady_state_allocs,
+            limits: fx.limits,
+        })
+        fi = fi + 1
+    }
+    return composed
+}
+
+/// Run a generalized 4-layer verification scenario with explicit tri-state L3 accounting
+/// and optional `--layers` subset scoping.
+@io
+pub fn verify_app_scenario_with_layers(
+    scenario: AppVerifyScenario,
+    mode: String,
+    shell_viewport: ComponentViewport,
+    shell_chrome_boxes: Vec[ComponentBox],
+    mount_x: i64,
+    mount_y: i64,
+    layer_mask: i64,
+    has_unfixed_baseline: bool,
+) -> AppVerifyResult {
+    let t0 = unsafe { kova_pal_monotonic_ns() }
+    let mut errors = Vec[String].new()
+    let require_l3 = (layer_mask & 4) != 0
+
+    let mut l3_assertions_status = "not_run"
+    let mut fix_probe_status = "not_run"
+    let mut fixed_eval = Vec[Layer3Assertion].new()
+
+    if scenario.assertions.is_empty() {
+        l3_assertions_status = "not_run"
+        if require_l3 {
+            errors.push("L3_NOT_RUN: full 4-layer verification requires business assertions (--scenario or --assert)")
+        }
+    } else {
+        fixed_eval = evaluate_business_assertions_map(scenario.assertions, scenario.fixed_values)
+        if all_l3_assertions_passed(fixed_eval) {
+            l3_assertions_status = "passed"
+        } else {
+            l3_assertions_status = "failed"
+            let mut ai: i64 = 0
+            while ai < fixed_eval.len() {
+                let a = fixed_eval.index_get(ai)
+                if !a.passed {
+                    errors.push("L3_ASSERTION_FAILED: " + a.id + " expected '" + a.expected + "', got '" + a.actual + "'")
+                }
+                ai = ai + 1
+            }
+        }
+    }
+
+    if scenario.require_fix_regression_probe && has_unfixed_baseline {
+        if scenario.assertions.is_empty() {
+            fix_probe_status = "failed"
+            errors.push("L3_VACUOUS_ASSERTION: scenario declares no business assertions")
+        } else {
+            let unfixed_eval = evaluate_business_assertions_map(scenario.assertions, scenario.baseline_unfixed_values)
+            if all_l3_assertions_passed(unfixed_eval) {
+                fix_probe_status = "failed"
+                errors.push("L3_VACUOUS_ASSERTION: removing business fix did not cause verification failure")
+            } else {
+                fix_probe_status = "passed"
+            }
+        }
+    } else {
+        fix_probe_status = "not_run"
+        if require_l3 {
+            errors.push("L3_FIX_PROBE_NOT_RUN: full 4-layer verification requires an unfixed baseline regression probe (--without-fix)")
+        }
+    }
+
+    let biz_passed = l3_assertions_status == "passed"
+    let fix_probe_passed = fix_probe_status == "passed"
+
+    let mut enriched = Vec[ComponentFixtureSpec].with_capacity(scenario.fixtures.len())
+    let mut fi: i64 = 0
+    while fi < scenario.fixtures.len() {
+        let fx = scenario.fixtures.index_get(fi)
+        let mut merged_asserts = Vec[Layer3Assertion].new()
+        let mut a0: i64 = 0
+        while a0 < fx.assertions.len() {
+            merged_asserts.push(fx.assertions.index_get(a0))
+            a0 = a0 + 1
+        }
+        let mut a1: i64 = 0
+        while a1 < fixed_eval.len() {
+            merged_asserts.push(fixed_eval.index_get(a1))
+            a1 = a1 + 1
+        }
+        enriched.push(ComponentFixtureSpec {
+            name: fx.name,
+            viewport: fx.viewport,
+            boxes: fx.boxes,
+            focus_nodes: fx.focus_nodes,
+            focus_groups: fx.focus_groups,
+            focus_scopes: fx.focus_scopes,
+            key_events: fx.key_events,
+            expected_final_focus: fx.expected_final_focus,
+            assertions: merged_asserts,
+            injected_steady_state_allocs: fx.injected_steady_state_allocs,
+            limits: fx.limits,
+        })
+        fi = fi + 1
+    }
+
+    let run_fixtures = if mode == "app" {
+        compose_app_shell_fixtures(enriched, shell_viewport, shell_chrome_boxes, mount_x, mount_y)
+    } else {
+        enriched
+    }
+    let comp_report = run_component_workbench_with_layers(
+        scenario.component,
+        mode,
+        run_fixtures,
+        layer_mask,
+        fix_probe_passed,
+    )
+    if !comp_report.runtime_verified && comp_report.error != "" {
+        errors.push(comp_report.error)
+    }
+
+    let t1 = unsafe { kova_pal_monotonic_ns() }
+    let elapsed_ms = if t1 > t0 { builtin.lossy_to[f64](t1 - t0) / 1000000.0 } else { 0.01 }
+    let l3_gate_ok = if require_l3 {
+        biz_passed && fix_probe_passed
+    } else {
+        l3_assertions_status != "failed" && fix_probe_status != "failed"
+    }
+    let full_4 = (layer_mask & 15) == 15 && comp_report.runtime_verified &&
+        comp_report.full_four_layer_verified && biz_passed && fix_probe_passed && errors.is_empty()
+    let all_ok = comp_report.runtime_verified && comp_report.pass && l3_gate_ok && errors.is_empty()
+
+    return AppVerifyResult {
+        scenario: scenario.name,
+        mode: mode,
+        component_report: comp_report,
+        l3_assertions_status: l3_assertions_status,
+        fix_probe_status: fix_probe_status,
+        business_assertions_passed: biz_passed,
+        fix_probe_failed_without_fix: fix_probe_passed,
+        full_four_layer_verified: full_4,
+        runtime_verified: comp_report.runtime_verified,
+        layer_mask: layer_mask,
+        pass: all_ok,
+        elapsed_ms: elapsed_ms,
+        errors: errors,
+    }
+}
+
+@io
+pub fn verify_app_scenario(
+    scenario: AppVerifyScenario,
+    mode: String,
+    shell_viewport: ComponentViewport,
+    shell_chrome_boxes: Vec[ComponentBox],
+    mount_x: i64,
+    mount_y: i64,
+) -> AppVerifyResult {
+    return verify_app_scenario_with_layers(
+        scenario,
+        mode,
+        shell_viewport,
+        shell_chrome_boxes,
+        mount_x,
+        mount_y,
+        15,
+        scenario.require_fix_regression_probe,
+    )
+}
+
+@io
+pub fn format_app_verify_result_json(res: AppVerifyResult) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"schema\":\"kova.ui.verify.general.v1\",\"scenario\":")
+    sb_str(b, json_quote_str(res.scenario))
+    sb_str(b, ",\"mode\":")
+    sb_str(b, json_quote_str(res.mode))
+    sb_str(b, ",\"pass\":")
+    sb_str(b, if res.pass { "true" } else { "false" })
+    sb_str(b, ",\"runtime_verified\":")
+    sb_str(b, if res.runtime_verified { "true" } else { "false" })
+    sb_str(b, ",\"full_four_layer_verified\":")
+    sb_str(b, if res.full_four_layer_verified { "true" } else { "false" })
+    sb_str(b, ",\"l3_assertions_status\":")
+    sb_str(b, json_quote_str(res.l3_assertions_status))
+    sb_str(b, ",\"fix_probe_status\":")
+    sb_str(b, json_quote_str(res.fix_probe_status))
+    sb_str(b, ",\"business_assertions_passed\":")
+    sb_str(b, if res.business_assertions_passed { "true" } else { "false" })
+    sb_str(b, ",\"fix_probe_failed_without_fix\":")
+    sb_str(b, if res.fix_probe_failed_without_fix { "true" } else { "false" })
+    sb_str(b, ",\"elapsed_ms\":")
+    sb_str(b, sim_fmt_ms_f64(res.elapsed_ms))
+    sb_str(b, ",\"within_1s\":")
+    sb_str(b, if res.elapsed_ms < 1000.0 { "true" } else { "false" })
+    sb_str(b, ",\"errors\":[")
+    let mut i: i64 = 0
+    while i < res.errors.len() {
+        if i > 0 { sb_byte(b, 44) }
+        sb_str(b, json_quote_str(res.errors.index_get(i)))
+        i = i + 1
+    }
+    sb_str(b, "],\"workbench\":")
+    sb_str(b, format_component_workbench_report_json(res.component_report))
+    sb_byte(b, 125)
+    return sb_finish(b)
+}
+
+fn parse_key_shorthand(raw: String) -> SimFocusKeyEvent {
+    let trimmed = str_trim_ascii(raw)
+    if tl_str_starts_with(trimmed, "Shift+") {
+        return SimFocusKeyEvent {
+            kind: "key",
+            key: str_slice(trimmed, 6, byte_len(trimmed)),
+            shift: true,
+            scope: "",
+            target: "",
+        }
+    }
+    return SimFocusKeyEvent {
+        kind: "key",
+        key: trimmed,
+        shift: false,
+        scope: "",
+        target: "",
+    }
+}
+
+fn normalize_act_request_json(raw: String) -> Result[String, String] {
+    let trimmed = str_trim_ascii(raw)
+    let obj = read_json_obj_map(trimmed, "scenario action")?
+    if obj.contains("steps") {
+        return Ok(trimmed)
+    }
+    let ref_raw = obj.get("ref") ?? (obj.get("label") ?? "")
+    if ref_raw == "" {
+        return Err("scenario action requires 'ref' or 'label'")
+    }
+    let target = read_raw_str(ref_raw, "scenario action target", true)?
+    let act_raw = obj.get("action") ?? ""
+    if act_raw == "" {
+        return Err("scenario action requires 'action'")
+    }
+    let act_name = read_raw_str(act_raw, "scenario action name", true)?
+    let mut args_json = "[]"
+    if let Some(ar) = obj.get("args") {
+        args_json = ar
+    } else if let Some(vr) = obj.get("value") {
+        args_json = "[" + vr + "]"
+    }
+    let mut conf_field = ""
+    if let Some(cr) = obj.get("confirmed") {
+        let cv = read_raw_bool(cr, "scenario action confirmed")?
+        if cv {
+            conf_field = ",\"confirmed\":true"
+        }
+    }
+    return Ok("{\"steps\":[{\"ref\":" + json_quote_str(target) + ",\"action\":" +
+        json_quote_str(act_name) + ",\"args\":" + args_json + conf_field + "}]}")
+}
+
+struct ParsedScenarioFile {
+    name: String,
+    act_requests: Vec[String],
+    key_events: Vec[SimFocusKeyEvent],
+    assertions: Vec[AppBusinessAssertionSpec],
+}
+
+fn parse_scenario_file_json(raw: String) -> Result[ParsedScenarioFile, String] {
+    let obj = read_json_obj_map(raw, "verify scenario")?
+    let mut name = "component_scenario"
+    if let Some(nraw) = obj.get("name") {
+        name = read_raw_str(nraw, "scenario.name", true)?
+    }
+    let mut act_requests = Vec[String].new()
+    if let Some(araw) = obj.get("actions") {
+        let arr = read_raw_array(araw, "scenario.actions")?
+        let mut i: i64 = 0
+        while i < arr.len() {
+            act_requests.push(normalize_act_request_json(arr.index_get(i))?)
+            i = i + 1
+        }
+    }
+    let mut key_events = Vec[SimFocusKeyEvent].new()
+    if let Some(kraw) = obj.get("key_events") {
+        let arr = read_raw_array(kraw, "scenario.key_events")?
+        let mut i: i64 = 0
+        while i < arr.len() {
+            let elem = str_trim_ascii(arr.index_get(i))
+            if tl_str_starts_with(elem, "\"") {
+                let ks = read_raw_str(elem, "scenario key_event", true)?
+                key_events.push(parse_key_shorthand(ks))
+            } else {
+                let kobj = read_json_obj_map(elem, "scenario key_event")?
+                let kind = if let Some(kr) = kobj.get("kind") { read_raw_str(kr, "key_event.kind", true)? } else { "key" }
+                let key = if let Some(kr) = kobj.get("key") { read_raw_str(kr, "key_event.key", false)? } else { "" }
+                let shift = if let Some(sr) = kobj.get("shift") { read_raw_bool(sr, "key_event.shift")? } else { false }
+                let scope = if let Some(sr) = kobj.get("scope") { read_raw_str(sr, "key_event.scope", false)? } else { "" }
+                let target = if let Some(tr) = kobj.get("target") { read_raw_str(tr, "key_event.target", false)? } else { "" }
+                key_events.push(SimFocusKeyEvent {
+                    kind: kind,
+                    key: key,
+                    shift: shift,
+                    scope: scope,
+                    target: target,
+                })
+            }
+            i = i + 1
+        }
+    }
+    let mut assertions = Vec[AppBusinessAssertionSpec].new()
+    if let Some(asraw) = obj.get("assertions") {
+        let arr = read_raw_array(asraw, "scenario.assertions")?
+        let mut i: i64 = 0
+        while i < arr.len() {
+            let aobj = read_json_obj_map(arr.index_get(i), "scenario assertion")?
+            let key = read_raw_str(aobj.get("key") ?? "", "assertion.key", true)?
+            let expected = read_raw_str(aobj.get("expected") ?? "", "assertion.expected", false)?
+            let id = if let Some(ir) = aobj.get("id") {
+                read_raw_str(ir, "assertion.id", true)?
+            } else {
+                "assert_" + fmt_i64(i + 1)
+            }
+            let desc = if let Some(dr) = aobj.get("description") {
+                read_raw_str(dr, "assertion.description", false)?
+            } else {
+                key + " == " + expected
+            }
+            assertions.push(AppBusinessAssertionSpec {
+                id: id,
+                description: desc,
+                key: key,
+                expected: expected,
+            })
+            i = i + 1
+        }
+    }
+    return Ok(ParsedScenarioFile {
+        name: name,
+        act_requests: act_requests,
+        key_events: key_events,
+        assertions: assertions,
+    })
+}
+
+struct VerifyComponentCliOpts {
+    help: bool,
+    comp_path: String,
+    without_fix_path: String,
+    scenario_path: String,
+    mode: String,
+    viewport: ComponentViewport,
+    limits: ComponentBudgetLimits,
+    layer_mask: i64,
+    output_path: String,
+    cli_acts: Vec[String],
+    cli_keys: Vec[SimFocusKeyEvent],
+    cli_assertions: Vec[AppBusinessAssertionSpec],
+}
+
+fn parse_verify_nonneg_int(s: String) -> Option[i64] {
+    let n = byte_len(s)
+    if n == 0 { return None }
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 { return None }
+        acc = acc * 10 + (c - 48)
+        i = i + 1
+    }
+    return Some(acc)
+}
+
+fn parse_verify_component_cli_opts(args: []String) -> Result[VerifyComponentCliOpts, String] {
+    let mut help = false
+    let mut comp_path = ""
+    let mut without_fix_path = ""
+    let mut scenario_path = ""
+    let mut mode = "component"
+    let mut vp = ComponentViewport { width: 800, height: 600 }
+    let mut limits = default_component_budget_limits()
+    let mut layer_mask: i64 = 15
+    let mut output_path = ""
+    let mut cli_acts = Vec[String].new()
+    let mut cli_keys = Vec[SimFocusKeyEvent].new()
+    let mut cli_assertions = Vec[AppBusinessAssertionSpec].new()
+
+    let mut i: i64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            help = true
+        } else if a == "--component" {
+            if comp_path != "" { return Err("duplicate --component") }
+            if i + 1 >= args.len() { return Err("missing value for --component") }
+            i = i + 1
+            comp_path = args[i]
+        } else if tl_str_starts_with(a, "--component=") {
+            if comp_path != "" { return Err("duplicate --component") }
+            let v = str_slice(a, 12, byte_len(a))
+            if v == "" { return Err("missing value for --component") }
+            comp_path = v
+        } else if a == "--without-fix" {
+            if without_fix_path != "" { return Err("duplicate --without-fix") }
+            if i + 1 >= args.len() { return Err("missing value for --without-fix") }
+            i = i + 1
+            without_fix_path = args[i]
+        } else if tl_str_starts_with(a, "--without-fix=") {
+            if without_fix_path != "" { return Err("duplicate --without-fix") }
+            let v = str_slice(a, 14, byte_len(a))
+            if v == "" { return Err("missing value for --without-fix") }
+            without_fix_path = v
+        } else if a == "--scenario" {
+            if scenario_path != "" { return Err("duplicate --scenario") }
+            if i + 1 >= args.len() { return Err("missing value for --scenario") }
+            i = i + 1
+            scenario_path = args[i]
+        } else if tl_str_starts_with(a, "--scenario=") {
+            if scenario_path != "" { return Err("duplicate --scenario") }
+            let v = str_slice(a, 11, byte_len(a))
+            if v == "" { return Err("missing value for --scenario") }
+            scenario_path = v
+        } else if a == "--mode" {
+            if i + 1 >= args.len() { return Err("missing value for --mode") }
+            i = i + 1
+            mode = args[i]
+            if mode != "component" && mode != "app" {
+                return Err("invalid --mode '" + mode + "' (expected component or app)")
+            }
+        } else if tl_str_starts_with(a, "--mode=") {
+            mode = str_slice(a, 7, byte_len(a))
+            if mode != "component" && mode != "app" {
+                return Err("invalid --mode '" + mode + "' (expected component or app)")
+            }
+        } else if a == "--layers" {
+            if i + 1 >= args.len() { return Err("missing value for --layers") }
+            i = i + 1
+            layer_mask = parse_layer_mask_csv(args[i])?
+        } else if tl_str_starts_with(a, "--layers=") {
+            layer_mask = parse_layer_mask_csv(str_slice(a, 9, byte_len(a)))?
+        } else if a == "--viewport" {
+            if i + 1 >= args.len() { return Err("missing value for --viewport") }
+            i = i + 1
+            vp = parse_component_viewport_spec(args[i])?
+        } else if tl_str_starts_with(a, "--viewport=") {
+            vp = parse_component_viewport_spec(str_slice(a, 11, byte_len(a)))?
+        } else if a == "--max-heap-allocs" {
+            if i + 1 >= args.len() { return Err("missing value for --max-heap-allocs") }
+            i = i + 1
+            let Some(v) = parse_verify_nonneg_int(args[i]) else { return Err("invalid --max-heap-allocs") }
+            limits.max_heap_allocs = v
+        } else if tl_str_starts_with(a, "--max-heap-allocs=") {
+            let Some(v) = parse_verify_nonneg_int(str_slice(a, 18, byte_len(a))) else { return Err("invalid --max-heap-allocs") }
+            limits.max_heap_allocs = v
+        } else if a == "--max-relayout-nodes" {
+            if i + 1 >= args.len() { return Err("missing value for --max-relayout-nodes") }
+            i = i + 1
+            let Some(v) = parse_verify_nonneg_int(args[i]) else { return Err("invalid --max-relayout-nodes") }
+            limits.max_relayout_nodes = v
+        } else if tl_str_starts_with(a, "--max-relayout-nodes=") {
+            let Some(v) = parse_verify_nonneg_int(str_slice(a, 21, byte_len(a))) else { return Err("invalid --max-relayout-nodes") }
+            limits.max_relayout_nodes = v
+        } else if a == "--max-mount-ops" {
+            if i + 1 >= args.len() { return Err("missing value for --max-mount-ops") }
+            i = i + 1
+            let Some(v) = parse_verify_nonneg_int(args[i]) else { return Err("invalid --max-mount-ops") }
+            limits.max_mount_ops = v
+        } else if tl_str_starts_with(a, "--max-mount-ops=") {
+            let Some(v) = parse_verify_nonneg_int(str_slice(a, 16, byte_len(a))) else { return Err("invalid --max-mount-ops") }
+            limits.max_mount_ops = v
+        } else if a == "--act" {
+            if i + 1 >= args.len() { return Err("missing value for --act") }
+            i = i + 1
+            cli_acts.push(normalize_act_request_json(args[i])?)
+        } else if tl_str_starts_with(a, "--act=") {
+            cli_acts.push(normalize_act_request_json(str_slice(a, 6, byte_len(a)))?)
+        } else if a == "--key" {
+            if i + 1 >= args.len() { return Err("missing value for --key") }
+            i = i + 1
+            cli_keys.push(parse_key_shorthand(args[i]))
+        } else if tl_str_starts_with(a, "--key=") {
+            cli_keys.push(parse_key_shorthand(str_slice(a, 6, byte_len(a))))
+        } else if a == "--assert" || tl_str_starts_with(a, "--assert=") {
+            let val = if a == "--assert" {
+                if i + 1 >= args.len() { return Err("missing value for --assert") }
+                i = i + 1
+                args[i]
+            } else {
+                str_slice(a, 9, byte_len(a))
+            }
+            let eq = tl_str_find_byte(val, 61, 0)
+            if eq <= 0 {
+                return Err("--assert expects <key=expected>")
+            }
+            let k = str_slice(val, 0, eq)
+            let exp = str_slice(val, eq + 1, byte_len(val))
+            cli_assertions.push(AppBusinessAssertionSpec {
+                id: "cli_assert_" + fmt_i64(cli_assertions.len() + 1),
+                description: val,
+                key: k,
+                expected: exp,
+            })
+        } else if a == "--output" {
+            if i + 1 >= args.len() { return Err("missing value for --output") }
+            i = i + 1
+            if args[i] == "" { return Err("missing value for --output") }
+            output_path = args[i]
+        } else if tl_str_starts_with(a, "--output=") {
+            let ov = str_slice(a, 9, byte_len(a))
+            if ov == "" { return Err("missing value for --output") }
+            output_path = ov
+        } else if a == "--format=json" || a == "--json" {
+            // structured JSON output
+        } else if a == "--format" {
+            if i + 1 >= args.len() { return Err("missing value for --format") }
+            i = i + 1
+            let fv = args[i]
+            if fv != "json" && fv != "text" {
+                return Err("invalid --format '" + fv + "' (expected json or text)")
+            }
+        } else if tl_str_starts_with(a, "--format=") {
+            let fv = str_slice(a, 9, byte_len(a))
+            if fv != "json" && fv != "text" {
+                return Err("invalid --format '" + fv + "' (expected json or text)")
+            }
+        } else {
+            return Err("unknown verify --component option '" + a + "'")
+        }
+        i = i + 1
+    }
+
+    if !help && comp_path == "" {
+        return Err("missing required --component <path>")
+    }
+    return Ok(VerifyComponentCliOpts {
+        help: help,
+        comp_path: comp_path,
+        without_fix_path: without_fix_path,
+        scenario_path: scenario_path,
+        mode: mode,
+        viewport: vp,
+        limits: limits,
+        layer_mask: layer_mask,
+        output_path: output_path,
+        cli_acts: cli_acts,
+        cli_keys: cli_keys,
+        cli_assertions: cli_assertions,
+    })
+}
+
+pub fn validate_verify_component_cli_paths(args: []String) -> Result[(String, String), String] {
+    let opts = parse_verify_component_cli_opts(args)?
+    if opts.help {
+        return Ok(("", ""))
+    }
+    return Ok((opts.comp_path, opts.without_fix_path))
+}
+
+fn verify_write_output_checked(path: String, contents: String) -> bool {
+    if fs_is_dir(path) {
+        return false
+    }
+    let dir = path_dirname(path)
+    if dir != "" && dir != "." {
+        if !fs_mkdir_p(dir) {
+            return false
+        }
+    }
+    return fs_write_text(path, contents, false)
+}
+
+@io
+fn emit_unmountable_verify_failure(
+    comp_path: String,
+    mode: String,
+    layer_mask: i64,
+    err_msg: String,
+    output_path: String,
+) -> i32 {
+    let mut errs = Vec[String].new()
+    errs.push(err_msg)
+    let failed_wb = make_failed_workbench_report(comp_path, mode, err_msg)
+    let res = AppVerifyResult {
+        scenario: comp_path,
+        mode: mode,
+        component_report: failed_wb,
+        l3_assertions_status: "not_run",
+        fix_probe_status: "not_run",
+        business_assertions_passed: false,
+        fix_probe_failed_without_fix: false,
+        full_four_layer_verified: false,
+        runtime_verified: false,
+        layer_mask: layer_mask,
+        pass: false,
+        elapsed_ms: 0.01,
+        errors: errs,
+    }
+    let out_json = format_app_verify_result_json(res) + "\n"
+    write_stderr("kova-ui: " + err_msg + "\n")
+    write_stdout(out_json)
+    if output_path != "" && !verify_write_output_checked(output_path, out_json) {
+        write_stderr("kova-ui: cannot write output '" + output_path + "'\n")
+    }
+    return 1
+}
+
+@io
+pub fn run_verify_component_with_precompiled(
+    move args: Vec[String],
+    precompiled_comp: String,
+    precompiled_without_fix: String,
+) -> i32 {
+    let usage =
+        "usage: kova-ui verify --component <file.kova|view.hir.json|view.hir.jsonl>\n" +
+        "                      [--scenario <scenario.json>] [--without-fix <unfixed.kova|view.hir.json>]\n" +
+        "                      [--act <json>] [--key <Key>] [--assert <key=expected>]\n" +
+        "                      [--layers <1,2,3,4>] [--mode <component|app>] [--viewport <WxH>]\n" +
+        "                      [--output <report.json>] [--format=json]\n"
+
+    let opts = parse_verify_component_cli_opts(args.as_slice()) catch err {
+        write_stderr("kova-ui: " + err + "\n")
+        return 2
+    }
+    if opts.help {
+        write_stdout(usage)
+        return 0
+    }
+
+    let mut comp_raw = precompiled_comp
+    if comp_raw == "" {
+        let Some(txt) = fs_read_text(opts.comp_path) else {
+            write_stderr("kova-ui: cannot read " + opts.comp_path + "\n")
+            return 2
+        }
+        comp_raw = txt
+    }
+
+    let loaded = parse_loaded_views(comp_raw) catch err {
+        return emit_unmountable_verify_failure(opts.comp_path, opts.mode, opts.layer_mask, err, opts.output_path)
+    }
+    let fixtures = build_settled_component_fixtures(loaded, opts.viewport, opts.limits) catch err {
+        return emit_unmountable_verify_failure(opts.comp_path, opts.mode, opts.layer_mask, err, opts.output_path)
+    }
+
+    let mut sc_name = opts.comp_path
+    let mut act_requests = Vec[String].new()
+    let mut key_events = Vec[SimFocusKeyEvent].new()
+    let mut assertions = Vec[AppBusinessAssertionSpec].new()
+
+    if opts.scenario_path != "" {
+        let Some(sc_raw) = fs_read_text(opts.scenario_path) else {
+            write_stderr("kova-ui: cannot read scenario " + opts.scenario_path + "\n")
+            return 2
+        }
+        let parsed_sc = parse_scenario_file_json(sc_raw) catch err {
+            write_stderr("kova-ui: " + err + "\n")
+            return 2
+        }
+        sc_name = parsed_sc.name
+        let mut i: i64 = 0
+        while i < parsed_sc.act_requests.len() {
+            act_requests.push(parsed_sc.act_requests.index_get(i))
+            i = i + 1
+        }
+        i = 0
+        while i < parsed_sc.key_events.len() {
+            key_events.push(parsed_sc.key_events.index_get(i))
+            i = i + 1
+        }
+        i = 0
+        while i < parsed_sc.assertions.len() {
+            assertions.push(parsed_sc.assertions.index_get(i))
+            i = i + 1
+        }
+    }
+
+    let mut cai: i64 = 0
+    while cai < opts.cli_acts.len() {
+        act_requests.push(opts.cli_acts.index_get(cai))
+        cai = cai + 1
+    }
+    let mut cki: i64 = 0
+    while cki < opts.cli_keys.len() {
+        key_events.push(opts.cli_keys.index_get(cki))
+        cki = cki + 1
+    }
+    let mut casi: i64 = 0
+    while casi < opts.cli_assertions.len() {
+        assertions.push(opts.cli_assertions.index_get(casi))
+        casi = casi + 1
+    }
+
+    let fixed_obs = if !assertions.is_empty() || !act_requests.is_empty() || !key_events.is_empty() {
+        execute_view_hir_scenario_observations(loaded, opts.viewport, act_requests, key_events) catch err {
+            return emit_unmountable_verify_failure(opts.comp_path, opts.mode, opts.layer_mask, err, opts.output_path)
+        }
+    } else {
+        HashMap[String, String].new()
+    }
+
+    let mut has_unfixed = false
+    let mut unfixed_obs = HashMap[String, String].new()
+    if opts.without_fix_path != "" {
+        let mut unfixed_raw = precompiled_without_fix
+        if unfixed_raw == "" {
+            let Some(utxt) = fs_read_text(opts.without_fix_path) else {
+                write_stderr("kova-ui: cannot read --without-fix " + opts.without_fix_path + "\n")
+                return 2
+            }
+            unfixed_raw = utxt
+        }
+        let unfixed_views = parse_loaded_views(unfixed_raw) catch err {
+            write_stderr("kova-ui: invalid --without-fix ViewHIR: " + err + "\n")
+            return 2
+        }
+        unfixed_obs = execute_view_hir_scenario_observations(unfixed_views, opts.viewport, act_requests, key_events) catch err {
+            write_stderr("kova-ui: unmountable --without-fix ViewHIR: " + err + "\n")
+            return 2
+        }
+        has_unfixed = true
+    }
+
+    let mut shell_chrome = Vec[ComponentBox].new()
+    if opts.mode == "app" {
+        shell_chrome.push(ComponentBox {
+            id: "app_shell_root",
+            parent_idx: -1,
+            x: 0,
+            y: 0,
+            w: 1024,
+            h: 768,
+            is_scroll: true,
+            is_interactive: false,
+            is_primary: false,
+            is_disabled: false,
+            is_hidden: false,
+            text: "",
+            font_size: 14.0,
+            single_line: false,
+        })
+    }
+
+    let scenario = AppVerifyScenario {
+        name: sc_name,
+        component: opts.comp_path,
+        fixtures: fixtures,
+        assertions: assertions,
+        baseline_unfixed_values: unfixed_obs,
+        fixed_values: fixed_obs,
+        require_fix_regression_probe: has_unfixed,
+    }
+    let res = verify_app_scenario_with_layers(
+        scenario,
+        opts.mode,
+        ComponentViewport { width: 1024, height: 768 },
+        shell_chrome,
+        32,
+        48,
+    opts.layer_mask,
+        has_unfixed,
+    )
+    let out_json = format_app_verify_result_json(res) + "\n"
+    write_stdout(out_json)
+    if opts.output_path != "" {
+        if !verify_write_output_checked(opts.output_path, out_json) {
+            write_stderr("kova-ui: cannot write output '" + opts.output_path + "'\n")
+            return 1
+        }
+    }
+    return if res.pass { 0 } else { 1 }
 }

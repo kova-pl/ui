@@ -1,0 +1,960 @@
+//! Pure-Kova KOV-1518 Headless Single-Component Workbench & Zero-Config 4-Layer Gate Tests.
+//! Covers all 6 core gates + all 3 R1 BLOCK review regressions:
+//!   - R1 BLOCK 1: Empty / unmountable / cyclic ViewHIR rejected (`rc != 0`, `runtime_verified == false`)
+//!     in both `run_sim_component` and `run_verify`; real settled 2-pass parent-child layout (`Row`, `Column`,
+//!     `Stack`, `padding`, `margin`, `gap`, `flex`, `width`/`height`, `opacity`, `CHILD_NODE`/`CHILD_WHEN`/
+//!     `CHILD_EACH`/`CHILD_VIEW`) catching real ViewHIR negative counterexamples:
+//!       (a) zero-width/collapsed box, (b) sibling/child unintended box overlap, (c) unreachable/trapped focus target.
+//!   - R1 BLOCK 2: Unknown CLI flags (`--unknown-option`) rejected (`rc == 2`) across `sim`, `sim --component`,
+//!     `verify`, `verify --component`, and `evidence`; explicit L3 tri-state (`"not_run"` / `"passed"` / `"failed"`)
+//!     blocking full 4-layer pass when unexecuted; real live `SimAgentSession` + `FocusHostMachine` CLI scenario
+//!     with `--without-fix` baseline passing when fixed and failing red from the exact same entrypoint when fix removed.
+//!   - R1 BLOCK 3: Real cumulative heap allocation call counter (`malloc`/`calloc`/`realloc`) catching a real
+//!     `kova_pal_calloc(1, 64)` + `kova_pal_free` pair inside `evaluate_layer4_budget_with_probe`'s steady-state
+//!     frame window (`heap_allocs >= 1`, `L4_STEADY_STATE_HEAP_ALLOC`), distinct steady-state `mount_ops` /
+//!     `relayout_nodes` vs `tape_ops`, and hard write-failure propagation on `--output`.
+
+package main
+
+import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64}
+import std.text.{contains}
+import x.pal.sys.{
+    alloc_cstr, fs_is_file, fs_mkdir_p, fs_read_text, fs_remove_all, fs_write_text,
+    kova_pal_calloc, kova_pal_encode_png_rgba, kova_pal_free, kova_pal_proc_pid, write_stdout,
+}
+import x.tooling.evidence.{
+    SrgbSample, compare_visual_artifacts, decode_evidence_bytes, decode_png_bytes,
+    decode_rgba_evidence_pixels, run_evidence,
+}
+import x.tooling.fmt.{default_temp_parent, fmt_f64_g, tl_path_join}
+import x.tooling.sim.{
+    ComponentBox, ComponentBudgetLimits, ComponentFixtureSpec, ComponentViewport, ComponentViolation,
+    FocusHostMachine, Layer3Assertion, SimFocusGroup, SimFocusKeyEvent, SimFocusNode,
+    SimFocusScope, build_settled_component_fixtures, default_component_budget_limits,
+    evaluate_layer1_geometry, evaluate_layer2_focus, evaluate_layer3_assertions,
+    evaluate_layer4_budget, evaluate_layer4_budget_with_probe,
+    format_component_workbench_report_json, parse_loaded_views, run_component_workbench,
+    run_sim, run_sim_component, run_workbench_trace, validate_mountable_views,
+}
+import x.tooling.verify.{
+    AppBusinessAssertionSpec, AppVerifyScenario, format_app_verify_result_json,
+    run_verify, verify_app_scenario,
+}
+
+extern "C" fn close(fd: i32) -> i32
+extern "C" fn creat(path: usize, mode: u32) -> i32
+extern "C" fn dup(oldfd: i32) -> i32
+extern "C" fn dup2(oldfd: i32, newfd: i32) -> i32
+
+struct CliCapture {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+@io
+fn capture_cli(root: String, tag: String, action: fn() -> i32) -> CliCapture {
+    let out_path = tl_path_join(root, tag + ".stdout")
+    let err_path = tl_path_join(root, tag + ".stderr")
+    let _ = fs_write_text(out_path, "", false)
+    let _ = fs_write_text(err_path, "", false)
+    let cout = alloc_cstr(out_path)
+    let cerr = alloc_cstr(err_path)
+    let out_fd = unsafe { creat(cout, 384) }
+    let err_fd = unsafe { creat(cerr, 384) }
+    unsafe {
+        kova_pal_free(cerr)
+        kova_pal_free(cout)
+    }
+    assert_msg(out_fd >= 0 && err_fd >= 0, "open capture files")
+    let saved_out = unsafe { dup(1) }
+    let saved_err = unsafe { dup(2) }
+    assert_msg(saved_out >= 0 && saved_err >= 0, "dup stdio")
+    let _ = unsafe { dup2(out_fd, 1) }
+    let _ = unsafe { dup2(err_fd, 2) }
+    let _ = unsafe { close(out_fd) }
+    let _ = unsafe { close(err_fd) }
+
+    let code = action()
+
+    let _ = unsafe { dup2(saved_out, 1) }
+    let _ = unsafe { dup2(saved_err, 2) }
+    let _ = unsafe { close(saved_out) }
+    let _ = unsafe { close(saved_err) }
+    return CliCapture {
+        code: code,
+        stdout: fs_read_text(out_path) ?? "",
+        stderr: fs_read_text(err_path) ?? "",
+    }
+}
+
+fn has_violation_code(vs: Vec[ComponentViolation], code: String) -> bool {
+    let mut i: i64 = 0
+    while i < vs.len() {
+        if vs.index_get(i).code == code { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn mk_box(
+    id: String,
+    parent_idx: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    is_scroll: bool,
+    is_interactive: bool,
+    is_primary: bool,
+    text: String,
+    single_line: bool,
+) -> ComponentBox {
+    return ComponentBox {
+        id: id,
+        parent_idx: parent_idx,
+        x: x,
+        y: y,
+        w: w,
+        h: h,
+        is_scroll: is_scroll,
+        is_interactive: is_interactive,
+        is_primary: is_primary,
+        is_disabled: false,
+        is_hidden: false,
+        text: text,
+        font_size: 14.0,
+        single_line: single_line,
+    }
+}
+
+@io
+fn test_negative_gate_1_overflow() -> void {
+    let vp = ComponentViewport { width: 400, height: 300 }
+
+    // 1a. Child box extends past non-scrollable parent
+    let mut boxes = Vec[ComponentBox].new()
+    boxes.push(mk_box("panel", -1, 0, 0, 200, 120, false, false, false, "", false))
+    boxes.push(mk_box("child_overflow", 0, 10, 10, 240, 40, false, true, false, "Save", true))
+    let r1 = evaluate_layer1_geometry(vp, boxes)
+    assert_msg(!r1.pass, "non-scrollable child overflow must fail L1")
+    assert_msg(r1.overflow_count > 0 && has_violation_code(r1.violations, "L1_OVERFLOW_CLIP"),
+               "expected L1_OVERFLOW_CLIP violation")
+
+    // 1b. Long single-line text overflows narrow non-scrollable box via real TextLayout
+    let mut tboxes = Vec[ComponentBox].new()
+    tboxes.push(mk_box(
+        "narrow_badge",
+        -1,
+        10,
+        10,
+        48,
+        24,
+        false,
+        false,
+        false,
+        "ExtremelyLongUnwrappedLabelThatMustOverflowFortyEightPixels",
+        true,
+    ))
+    let r2 = evaluate_layer1_geometry(vp, tboxes)
+    assert_msg(!r2.pass, "TextLayout overflow in non-scrollable box must fail L1")
+    assert_msg(has_violation_code(r2.violations, "L1_OVERFLOW_CLIP"), "expected TextLayout L1_OVERFLOW_CLIP")
+
+    // 1c. Scrollable parent permits child extending beyond parent height
+    let mut sboxes = Vec[ComponentBox].new()
+    sboxes.push(mk_box("scroll_list", -1, 0, 0, 200, 120, true, false, false, "", false))
+    sboxes.push(mk_box("row_far", 0, 0, 150, 180, 32, false, false, false, "Row", false))
+    let r3 = evaluate_layer1_geometry(vp, sboxes)
+    assert_msg(r3.pass, "scrollable parent should allow child overflow")
+    write_stdout("[PASS] negative_gate_1_overflow\n")
+}
+
+@io
+fn test_negative_gate_2_hitbox_overlap() -> void {
+    let vp = ComponentViewport { width: 400, height: 300 }
+    let mut boxes = Vec[ComponentBox].new()
+    boxes.push(mk_box("toolbar", -1, 0, 0, 400, 60, false, false, false, "", false))
+    boxes.push(mk_box("btn_cancel", 0, 16, 12, 100, 32, false, true, false, "Cancel", true))
+    boxes.push(mk_box("btn_submit", 0, 80, 12, 100, 32, false, true, true, "Submit", true))
+    let res = evaluate_layer1_geometry(vp, boxes)
+    assert_msg(!res.pass, "overlapping interactive sibling hitboxes must fail L1")
+    assert_msg(res.overlap_count > 0 && has_violation_code(res.violations, "L1_HITBOX_OVERLAP"),
+               "expected L1_HITBOX_OVERLAP violation")
+    write_stdout("[PASS] negative_gate_2_hitbox_overlap\n")
+}
+
+@io
+fn test_negative_gate_3_zero_width_and_offviewport_primary() -> void {
+    let vp = ComponentViewport { width: 320, height: 480 }
+
+    // Zero-width interactive widget
+    let mut zboxes = Vec[ComponentBox].new()
+    zboxes.push(mk_box("btn_zero", -1, 16, 16, 0, 32, false, true, false, "", true))
+    let r1 = evaluate_layer1_geometry(vp, zboxes)
+    assert_msg(!r1.pass, "zero-width widget must fail L1")
+    assert_msg(r1.invalid_dim_count > 0 && has_violation_code(r1.violations, "L1_NON_POSITIVE_DIM"),
+               "expected L1_NON_POSITIVE_DIM violation")
+
+    // Unreachable primary button outside viewport
+    let mut pboxes = Vec[ComponentBox].new()
+    pboxes.push(mk_box("scroll_wrap", -1, 0, 0, 320, 480, true, false, false, "", false))
+    pboxes.push(mk_box("btn_primary", 0, 280, 16, 120, 36, false, true, true, "Confirm", true))
+    let r2 = evaluate_layer1_geometry(vp, pboxes)
+    assert_msg(!r2.pass, "off-viewport primary button must fail L1")
+    assert_msg(r2.unreachable_primary_count > 0 && has_violation_code(r2.violations, "L1_PRIMARY_OUTSIDE_VIEWPORT"),
+               "expected L1_PRIMARY_OUTSIDE_VIEWPORT violation")
+    write_stdout("[PASS] negative_gate_3_zero_width_and_offviewport_primary\n")
+}
+
+@io
+fn test_r1_block3_real_steady_state_heap_alloc_counter() -> void {
+    let mut boxes = Vec[ComponentBox].new()
+    boxes.push(mk_box("card", -1, 0, 0, 320, 120, false, false, false, "Card Header", false))
+    boxes.push(mk_box("cta", 0, 16, 64, 120, 36, false, true, true, "Apply", true))
+    let limits = default_component_budget_limits()
+
+    // 1. Clean steady-state run: real cumulative allocator counter active, 0 steady-state allocs,
+    //    0 steady-state mount_ops, 0 steady-state relayout_nodes, and distinct RenderTape draw ops.
+    let ok_res = evaluate_layer4_budget(boxes, limits, 0)
+    assert_msg(ok_res.alloc_verified && ok_res.alloc_status == "verified",
+               "expected verified cumulative heap allocation counter on host")
+    assert_msg(ok_res.pass, "clean steady-state budget must pass L4")
+    assert_eq(ok_res.heap_allocs, 0)
+    assert_eq(ok_res.mount_ops, 0)
+    assert_eq(ok_res.relayout_nodes, 0)
+    assert_msg(ok_res.tape_bytes > 0 && ok_res.tape_ops >= 4 && ok_res.text_cache_hits >= 2,
+               "expected real RenderTape draw ops/bytes and TextLayout cache hits")
+
+    // 2. R1 BLOCK 3 regression probe: real `kova_pal_calloc(1, 64)` immediately freed by
+    //    `kova_pal_free(probe_ptr)` inside the steady-state window MUST increment cumulative
+    //    `heap_allocs >= 1` and fail L4 with `L4_STEADY_STATE_HEAP_ALLOC`!
+    let real_alloc_res = evaluate_layer4_budget_with_probe(boxes, limits, 0, || -> void {
+        let probe_ptr = unsafe { kova_pal_calloc(1, 64) }
+        unsafe { kova_pal_free(probe_ptr) }
+    })
+    assert_msg(real_alloc_res.alloc_verified, "cumulative allocator counter must be verified")
+    assert_msg(!real_alloc_res.pass, "real calloc+free pair in steady-state window must fail L4")
+    assert_msg(real_alloc_res.heap_allocs >= 1,
+               "expected cumulative heap_allocs >= 1 on calloc+free pair, got " + fmt_i64(real_alloc_res.heap_allocs))
+    assert_msg(has_violation_code(real_alloc_res.violations, "L4_STEADY_STATE_HEAP_ALLOC"),
+               "expected L4_STEADY_STATE_HEAP_ALLOC violation on real calloc+free pair")
+
+    // 3. Synthetic injected steady-state heap allocation count also still fails red
+    let bad_res = evaluate_layer4_budget(boxes, limits, 3)
+    assert_msg(!bad_res.pass && bad_res.heap_allocs >= 3, "injected steady-state heap_allocs must fail L4")
+    assert_msg(has_violation_code(bad_res.violations, "L4_STEADY_STATE_HEAP_ALLOC"),
+               "expected L4_STEADY_STATE_HEAP_ALLOC violation")
+    write_stdout("[PASS] r1_block3_real_steady_state_heap_alloc_counter (calloc_free_delta=" +
+        fmt_i64(real_alloc_res.heap_allocs) + ")\n")
+}
+
+fn test_negative_gate_5_missing_keyboard_focus() -> void {
+    let mut boxes = Vec[ComponentBox].new()
+    boxes.push(mk_box("btn_ok", -1, 16, 16, 100, 32, false, true, true, "OK", true))
+    boxes.push(mk_box("btn_orphan", -1, 132, 16, 100, 32, false, true, false, "Orphan", true))
+
+    let mut fnodes = Vec[SimFocusNode].new()
+    fnodes.push(SimFocusNode {
+        id: "btn_ok",
+        role: "button",
+        scope: "root",
+        group: "",
+        focusable: true,
+        disabled: false,
+        hidden: false,
+        selected: false,
+    })
+    let res = evaluate_layer2_focus(
+        boxes,
+        fnodes,
+        Vec[SimFocusGroup].new(),
+        Vec[SimFocusScope].new(),
+        Vec[SimFocusKeyEvent].new(),
+        "",
+    )
+    assert_msg(!res.pass, "missing keyboard-reachable focus must fail L2")
+    assert_msg(res.unreachable_focus_ids.len() == 1 && res.unreachable_focus_ids.index_get(0) == "btn_orphan",
+               "expected btn_orphan in unreachable_focus_ids")
+    assert_msg(has_violation_code(res.violations, "L2_UNREACHABLE_FOCUS"),
+               "expected L2_UNREACHABLE_FOCUS violation")
+    write_stdout("[PASS] negative_gate_5_missing_keyboard_focus\n")
+}
+
+fn test_five_host_focus_restoration_stack_and_keys() -> void {
+    let mut scopes = Vec[SimFocusScope].new()
+    scopes.push(SimFocusScope { id: "root", parent: "", modal: false, restore: "" })
+    scopes.push(SimFocusScope { id: "confirm_dialog", parent: "root", modal: true, restore: "" })
+    scopes.push(SimFocusScope { id: "explicit_restore_dialog", parent: "root", modal: true, restore: "btn_save" })
+
+    let mut members = Vec[String].new()
+    members.push("tab_general")
+    members.push("tab_security")
+    members.push("tab_billing")
+    let mut groups = Vec[SimFocusGroup].new()
+    groups.push(SimFocusGroup {
+        id: "nav_tabs",
+        orientation: "horizontal",
+        tab_stop: "active",
+        active: "tab_general",
+        members: members,
+    })
+
+    let mut nodes = Vec[SimFocusNode].new()
+    nodes.push(SimFocusNode { id: "btn_save", role: "button", scope: "root", group: "", focusable: true, disabled: false, hidden: false, selected: false })
+    nodes.push(SimFocusNode { id: "tab_general", role: "tab", scope: "root", group: "nav_tabs", focusable: true, disabled: false, hidden: false, selected: true })
+    nodes.push(SimFocusNode { id: "tab_security", role: "tab", scope: "root", group: "nav_tabs", focusable: true, disabled: false, hidden: false, selected: false })
+    nodes.push(SimFocusNode { id: "tab_billing", role: "tab", scope: "root", group: "nav_tabs", focusable: true, disabled: false, hidden: false, selected: false })
+    nodes.push(SimFocusNode { id: "dlg_ok", role: "button", scope: "confirm_dialog", group: "", focusable: true, disabled: false, hidden: false, selected: false })
+    nodes.push(SimFocusNode { id: "exp_ok", role: "button", scope: "explicit_restore_dialog", group: "", focusable: true, disabled: false, hidden: false, selected: false })
+
+    let mut m = FocusHostMachine.create(nodes, groups, scopes)
+
+    let order = m.tab_order()
+    assert_eq(order.len(), 2)
+    assert_eq(order.index_get(0), "btn_save")
+    assert_eq(order.index_get(1), "tab_general")
+
+    assert_msg(m.apply_key("Tab", false) && m.human_node == "btn_save", "first Tab focuses btn_save")
+    assert_msg(m.apply_key("Tab", false) && m.human_node == "tab_general", "second Tab focuses active tab")
+    assert_msg(m.apply_key("ArrowRight", false) && m.human_node == "tab_security", "ArrowRight moves in horizontal group")
+    assert_msg(!m.apply_key("ArrowDown", false) && m.last_error == "not_in_group", "ArrowDown rejected on horizontal group")
+    assert_msg(m.apply_key("End", false) && m.human_node == "tab_billing", "End jumps to last member")
+    assert_msg(m.apply_key("Home", false) && m.human_node == "tab_general", "Home jumps to first member")
+
+    assert_msg(m.open_scope("confirm_dialog", "dlg_ok") && m.human_node == "dlg_ok", "modal opens on dlg_ok")
+    assert_msg(m.apply_key("Escape", false) && m.human_node == "tab_general", "Escape restores previous focus")
+
+    assert_msg(m.open_scope("explicit_restore_dialog", "exp_ok") && m.human_node == "exp_ok", "explicit modal opens")
+    assert_msg(m.apply_key("Escape", false) && m.human_node == "btn_save", "Escape restores explicit restore target")
+
+    assert_msg(m.set_focus("tab_billing"), "focus tab_billing")
+    assert_msg(m.open_scope("confirm_dialog", "dlg_ok"), "re-open confirm_dialog")
+    assert_msg(m.apply_event(SimFocusKeyEvent { kind: "disable", key: "", shift: false, scope: "", target: "tab_billing" }),
+               "disable previous focus node")
+    assert_msg(m.apply_key("Escape", false) && m.human_node == "btn_save",
+               "Escape falls back to nearest focusable ancestor in root scope")
+    write_stdout("[PASS] five_host_focus_restoration_stack_and_keys\n")
+}
+
+fn build_clean_component_fixture_matrix() -> Vec[ComponentFixtureSpec] {
+    let mut names = Vec[String].new()
+    names.push("empty_state")
+    names.push("long_text")
+    names.push("narrow_viewport")
+    names.push("error_state")
+    names.push("keyboard_navigation")
+
+    let mut out = Vec[ComponentFixtureSpec].new()
+    let mut i: i64 = 0
+    while i < names.len() {
+        let nm = names.index_get(i)
+        let vp = if nm == "narrow_viewport" {
+            ComponentViewport { width: 320, height: 480 }
+        } else {
+            ComponentViewport { width: 640, height: 400 }
+        }
+        let w_inner = vp.width - 32
+        let mut boxes = Vec[ComponentBox].new()
+        let label = if nm == "empty_state" {
+            ""
+        } else if nm == "long_text" {
+            "Multi-line wrapped component description that fits comfortably within a 96px tall box without clipping"
+        } else if nm == "error_state" {
+            "Error: network timeout - retry"
+        } else {
+            "Ready"
+        }
+        let text_h: i64 = if nm == "long_text" { 96 } else { 32 }
+        let card_h: i64 = 16 + text_h + 12 + 36 + 16
+        boxes.push(mk_box("comp_root", -1, 0, 0, vp.width, card_h, false, false, false, "", false))
+        boxes.push(mk_box("comp_label", 0, 16, 16, w_inner, text_h, false, false, false, label, false))
+        boxes.push(mk_box("comp_primary", 0, 16, 16 + text_h + 12, 120, 36, false, true, true, "Confirm", true))
+        boxes.push(mk_box("comp_secondary", 0, 148, 16 + text_h + 12, 120, 36, false, true, false, "Cancel", true))
+
+        let mut fnodes = Vec[SimFocusNode].new()
+        fnodes.push(SimFocusNode { id: "comp_primary", role: "button", scope: "root", group: "", focusable: true, disabled: false, hidden: false, selected: false })
+        fnodes.push(SimFocusNode { id: "comp_secondary", role: "button", scope: "root", group: "", focusable: true, disabled: false, hidden: false, selected: false })
+
+        let mut scopes = Vec[SimFocusScope].new()
+        scopes.push(SimFocusScope { id: "root", parent: "", modal: false, restore: "" })
+
+        let mut events = Vec[SimFocusKeyEvent].new()
+        let mut exp_focus = ""
+        if nm == "keyboard_navigation" {
+            events.push(SimFocusKeyEvent { kind: "key", key: "Tab", shift: false, scope: "", target: "" })
+            events.push(SimFocusKeyEvent { kind: "key", key: "Tab", shift: false, scope: "", target: "" })
+            exp_focus = "comp_secondary"
+        }
+
+        out.push(ComponentFixtureSpec {
+            name: nm,
+            viewport: vp,
+            boxes: boxes,
+            focus_nodes: fnodes,
+            focus_groups: Vec[SimFocusGroup].new(),
+            focus_scopes: scopes,
+            key_events: events,
+            expected_final_focus: exp_focus,
+            assertions: Vec[Layer3Assertion].new(),
+            injected_steady_state_allocs: 0,
+            limits: default_component_budget_limits(),
+        })
+        i = i + 1
+    }
+    return out
+}
+
+@io
+fn test_r1_block1_empty_rejection_and_real_settled_layout(root: String) -> void {
+    // 1. Empty templates `[]` MUST be rejected in `validate_mountable_views`, `run_sim_component`, and `run_verify`
+    let empty_path = tl_path_join(root, "empty_templates.view.hir.json")
+    let empty_json = "{\"schema\":\"kova.view_hir.v1\",\"view_id\":1,\"templates\":[]}"
+    assert_msg(fs_write_text(empty_path, empty_json, false), "write empty_templates")
+
+    let parsed_empty = parse_loaded_views(empty_json) catch err {
+        assert_msg(false, "parse_loaded_views should parse syntactic JSON: " + err)
+        return
+    }
+    let val_ok = match validate_mountable_views(parsed_empty) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+    assert_msg(!val_ok, "validate_mountable_views must reject empty templates")
+
+    let sim_empty = capture_cli(root, "sim_empty", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--component")
+        a.push(empty_path)
+        return run_sim_component(move a, "")
+    })
+    assert_msg(sim_empty.code != 0, "run_sim_component must exit non-zero on empty templates")
+    assert_msg(contains(sim_empty.stdout, "\"runtime_verified\":false") && contains(sim_empty.stdout, "\"pass\":false"),
+               "run_sim_component must report runtime_verified:false on empty templates")
+
+    let ver_empty = capture_cli(root, "ver_empty", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--component")
+        a.push(empty_path)
+        return run_verify(move a, "")
+    })
+    assert_msg(ver_empty.code != 0, "run_verify must exit non-zero on empty templates")
+    assert_msg(contains(ver_empty.stdout, "\"runtime_verified\":false") && contains(ver_empty.stdout, "\"pass\":false"),
+               "run_verify must report runtime_verified:false on empty templates")
+
+    // 2. Cyclic / out-of-bounds CHILD_NODE edge rejected
+    let cyclic_path = tl_path_join(root, "cyclic.view.hir.json")
+    let cyclic_json = "{\"schema\":\"kova.view_hir.v1\",\"view_id\":2,\"templates\":[{\"template_id\":1,\"nodes\":[{\"structural_slot_id\":1,\"primitive\":0,\"props\":[],\"children\":[{\"kind\":0,\"index\":1,\"else_template\":4294967295,\"structural_slot_id\":2}]},{\"structural_slot_id\":2,\"primitive\":0,\"props\":[],\"children\":[{\"kind\":0,\"index\":0,\"else_template\":4294967295,\"structural_slot_id\":1}]}]}],\"style_constants\":[],\"child_imports\":[],\"agent_descriptors\":[]}"
+    assert_msg(fs_write_text(cyclic_path, cyclic_json, false), "write cyclic")
+    let sim_cyclic = capture_cli(root, "sim_cyclic", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--component")
+        a.push(cyclic_path)
+        return run_sim_component(move a, "")
+    })
+    assert_msg(sim_cyclic.code != 0 && contains(sim_cyclic.stdout, "\"runtime_verified\":false"),
+               "cyclic CHILD_NODE graph must be rejected with runtime_verified:false")
+
+    // 3. Real settled parent-child layout across Row/Column, padding, gap, CHILD_NODE, CHILD_WHEN, and CHILD_VIEW
+    let composed_jsonl =
+        "{\"schema\":\"kova.view_hir.v1\",\"view_id\":10,\"child_imports\":[{\"child_view_id\":20,\"name\":\"Badge\"}],\"style_constants\":[{\"props\":[{\"property_id\":20,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":1,\"text\":\"\"}},{\"property_id\":16,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":16,\"text\":\"\"}},{\"property_id\":18,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":12,\"text\":\"\"}}]},{\"props\":[{\"property_id\":20,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":0,\"text\":\"\"}},{\"property_id\":18,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":16,\"text\":\"\"}}]}],\"templates\":[{\"template_id\":1,\"nodes\":[{\"structural_slot_id\":1,\"primitive\":0,\"style_idx\":0,\"props\":[],\"children\":[{\"kind\":3,\"index\":0,\"else_template\":4294967295,\"structural_slot_id\":2},{\"kind\":1,\"index\":2,\"else_template\":4294967295,\"structural_slot_id\":3}]},{\"structural_slot_id\":99,\"primitive\":1,\"props\":[],\"children\":[]}]},{\"template_id\":2,\"nodes\":[{\"structural_slot_id\":4,\"primitive\":0,\"style_idx\":1,\"props\":[],\"children\":[{\"kind\":0,\"index\":1,\"else_template\":4294967295,\"structural_slot_id\":5},{\"kind\":0,\"index\":2,\"else_template\":4294967295,\"structural_slot_id\":6}]},{\"structural_slot_id\":5,\"primitive\":5,\"props\":[{\"property_id\":10,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":110,\"text\":\"\"}},{\"property_id\":11,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":34,\"text\":\"\"}},{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Save\"}},{\"property_id\":53,\"dirty_tier\":0,\"value\":{\"codec_id\":10,\"bits\":4,\"text\":\"\"}}],\"children\":[]},{\"structural_slot_id\":6,\"primitive\":5,\"props\":[{\"property_id\":10,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":110,\"text\":\"\"}},{\"property_id\":11,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":34,\"text\":\"\"}},{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Cancel\"}},{\"property_id\":53,\"dirty_tier\":0,\"value\":{\"codec_id\":10,\"bits\":4,\"text\":\"\"}}],\"children\":[]}]}],\"agent_descriptors\":[]}\n" +
+        "{\"schema\":\"kova.view_hir.v1\",\"view_id\":20,\"child_imports\":[],\"style_constants\":[],\"templates\":[{\"template_id\":1,\"nodes\":[{\"structural_slot_id\":1,\"primitive\":1,\"props\":[{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Profile Header\"}}],\"children\":[]}]}],\"agent_descriptors\":[]}\n"
+    // Note: slot 99 in template 1 above is an unreferenced second root; let's test clean single-root composed tree:
+    let clean_composed_jsonl =
+        "{\"schema\":\"kova.view_hir.v1\",\"view_id\":10,\"child_imports\":[{\"child_view_id\":20,\"name\":\"Badge\"}],\"style_constants\":[{\"props\":[{\"property_id\":20,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":1,\"text\":\"\"}},{\"property_id\":16,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":16,\"text\":\"\"}},{\"property_id\":18,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":12,\"text\":\"\"}}]},{\"props\":[{\"property_id\":20,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":0,\"text\":\"\"}},{\"property_id\":18,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":16,\"text\":\"\"}}]}],\"templates\":[{\"template_id\":1,\"nodes\":[{\"structural_slot_id\":1,\"primitive\":0,\"style_idx\":0,\"props\":[],\"children\":[{\"kind\":3,\"index\":0,\"else_template\":4294967295,\"structural_slot_id\":2},{\"kind\":1,\"index\":2,\"else_template\":4294967295,\"structural_slot_id\":3}]}]},{\"template_id\":2,\"nodes\":[{\"structural_slot_id\":4,\"primitive\":0,\"style_idx\":1,\"props\":[],\"children\":[{\"kind\":0,\"index\":1,\"else_template\":4294967295,\"structural_slot_id\":5},{\"kind\":0,\"index\":2,\"else_template\":4294967295,\"structural_slot_id\":6}]},{\"structural_slot_id\":5,\"primitive\":5,\"props\":[{\"property_id\":10,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":110,\"text\":\"\"}},{\"property_id\":11,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":34,\"text\":\"\"}},{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Save\"}},{\"property_id\":53,\"dirty_tier\":0,\"value\":{\"codec_id\":10,\"bits\":4,\"text\":\"\"}}],\"children\":[]},{\"structural_slot_id\":6,\"primitive\":5,\"props\":[{\"property_id\":10,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":110,\"text\":\"\"}},{\"property_id\":11,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":34,\"text\":\"\"}},{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Cancel\"}},{\"property_id\":53,\"dirty_tier\":0,\"value\":{\"codec_id\":10,\"bits\":4,\"text\":\"\"}}],\"children\":[]}]}],\"agent_descriptors\":[]}\n" +
+        "{\"schema\":\"kova.view_hir.v1\",\"view_id\":20,\"child_imports\":[],\"style_constants\":[],\"templates\":[{\"template_id\":1,\"nodes\":[{\"structural_slot_id\":1,\"primitive\":1,\"props\":[{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Profile Header\"}}],\"children\":[]}]}],\"agent_descriptors\":[]}\n"
+    let _ = composed_jsonl
+    let clean_views = parse_loaded_views(clean_composed_jsonl) catch err {
+        assert_msg(false, "parse clean_composed_jsonl: " + err)
+        return
+    }
+    let settled_fx = build_settled_component_fixtures(
+        clean_views,
+        ComponentViewport { width: 640, height: 400 },
+        default_component_budget_limits(),
+    ) catch err {
+        assert_msg(false, "build_settled_component_fixtures failed: " + err)
+        return
+    }
+    assert_eq(settled_fx.len(), 5)
+    // Verify Row layout actually positioned Save and Cancel side-by-side (different X, same Y!)
+    let fx0 = settled_fx.index_get(0)
+    assert_msg(fx0.boxes.len() >= 5, "expected root + CHILD_VIEW + CHILD_WHEN Row + 2 buttons")
+    let btn_a = fx0.boxes.index_get(3)
+    let btn_b = fx0.boxes.index_get(4)
+    assert_msg(btn_a.y == btn_b.y && btn_b.x >= btn_a.x + btn_a.w + 16,
+               "expected settled Row geometry with 16px horizontal gap, not single-column stack")
+    let clean_rep = run_component_workbench("ComposedProfile", "component", settled_fx)
+    assert_msg(clean_rep.pass && clean_rep.runtime_verified, "settled composed ViewHIR must pass workbench")
+
+    // 4a. Negative ViewHIR counterexample (a): zero-width collapsed button (`PROP_WIDTH = 0`)
+    let zero_w_path = tl_path_join(root, "neg_zero_width.view.hir.json")
+    let zero_w_json = "{\"schema\":\"kova.view_hir.v1\",\"view_id\":31,\"templates\":[{\"template_id\":1,\"nodes\":[{\"structural_slot_id\":1,\"primitive\":0,\"props\":[{\"property_id\":16,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":12,\"text\":\"\"}}],\"children\":[{\"kind\":0,\"index\":1,\"else_template\":4294967295,\"structural_slot_id\":2}]},{\"structural_slot_id\":2,\"primitive\":5,\"props\":[{\"property_id\":10,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":0,\"text\":\"\"}},{\"property_id\":11,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":32,\"text\":\"\"}},{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Collapsed\"}}],\"children\":[]}]}],\"style_constants\":[],\"child_imports\":[],\"agent_descriptors\":[]}"
+    assert_msg(fs_write_text(zero_w_path, zero_w_json, false), "write neg_zero_width")
+    let sim_zw = capture_cli(root, "sim_zw", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--component")
+        a.push(zero_w_path)
+        return run_sim_component(move a, "")
+    })
+    assert_msg(sim_zw.code != 0 && contains(sim_zw.stdout, "L1_NON_POSITIVE_DIM"),
+               "ViewHIR zero-width button must fail red with L1_NON_POSITIVE_DIM")
+
+    // 4b. Negative ViewHIR counterexample (b): unintended interactive box overlap (`PROP_DISPLAY = 0` Stack)
+    let overlap_path = tl_path_join(root, "neg_overlap.view.hir.json")
+    let overlap_json = "{\"schema\":\"kova.view_hir.v1\",\"view_id\":32,\"templates\":[{\"template_id\":1,\"nodes\":[{\"structural_slot_id\":1,\"primitive\":0,\"props\":[{\"property_id\":33,\"dirty_tier\":0,\"value\":{\"codec_id\":10,\"bits\":0,\"text\":\"\"}},{\"property_id\":16,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":8,\"text\":\"\"}}],\"children\":[{\"kind\":0,\"index\":1,\"else_template\":4294967295,\"structural_slot_id\":2},{\"kind\":0,\"index\":2,\"else_template\":4294967295,\"structural_slot_id\":3}]},{\"structural_slot_id\":2,\"primitive\":5,\"props\":[{\"property_id\":10,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":100,\"text\":\"\"}},{\"property_id\":11,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":32,\"text\":\"\"}},{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"First\"}}],\"children\":[]},{\"structural_slot_id\":3,\"primitive\":5,\"props\":[{\"property_id\":10,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":100,\"text\":\"\"}},{\"property_id\":11,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":32,\"text\":\"\"}},{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Second\"}}],\"children\":[]}]}],\"style_constants\":[],\"child_imports\":[],\"agent_descriptors\":[]}"
+    assert_msg(fs_write_text(overlap_path, overlap_json, false), "write neg_overlap")
+    let sim_ov = capture_cli(root, "sim_ov", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--component")
+        a.push(overlap_path)
+        return run_sim_component(move a, "")
+    })
+    assert_msg(sim_ov.code != 0 && contains(sim_ov.stdout, "L1_HITBOX_OVERLAP"),
+               "ViewHIR Display.Stack overlapping interactive buttons must fail red with L1_HITBOX_OVERLAP")
+
+    // 4c. Negative ViewHIR counterexample (c): unreachable / zero-opacity interactive focus target (`PROP_OPACITY = 0.0`)
+    let unreach_path = tl_path_join(root, "neg_unreach_focus.view.hir.json")
+    let unreach_json = "{\"schema\":\"kova.view_hir.v1\",\"view_id\":33,\"templates\":[{\"template_id\":1,\"nodes\":[{\"structural_slot_id\":1,\"primitive\":0,\"props\":[{\"property_id\":16,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":12,\"text\":\"\"}}],\"children\":[{\"kind\":0,\"index\":1,\"else_template\":4294967295,\"structural_slot_id\":2}]},{\"structural_slot_id\":2,\"primitive\":5,\"props\":[{\"property_id\":1,\"dirty_tier\":0,\"value\":{\"codec_id\":6,\"bits\":0,\"text\":\"\"}},{\"property_id\":10,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":100,\"text\":\"\"}},{\"property_id\":11,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":32,\"text\":\"\"}},{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"GhostCTA\"}}],\"children\":[]}]}],\"style_constants\":[],\"child_imports\":[],\"agent_descriptors\":[]}"
+    assert_msg(fs_write_text(unreach_path, unreach_json, false), "write neg_unreach_focus")
+    let sim_uf = capture_cli(root, "sim_uf", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--component")
+        a.push(unreach_path)
+        return run_sim_component(move a, "")
+    })
+    assert_msg(sim_uf.code != 0 && contains(sim_uf.stdout, "L2_UNREACHABLE_FOCUS"),
+               "ViewHIR zero-opacity interactive button must fail red with L2_UNREACHABLE_FOCUS")
+
+    write_stdout("[PASS] r1_block1_empty_rejection_and_real_settled_layout\n")
+}
+
+@io
+fn test_r1_block2_cli_flag_rejection_and_l3_tristate_gate(root: String) -> void {
+    let fixed_path = tl_path_join(root, "draft_card_fixed.view.hir.json")
+    let broken_path = tl_path_join(root, "draft_card_without_fix.view.hir.json")
+    let scenario_path = tl_path_join(root, "draft_save_scenario.json")
+
+    // Fixed component ViewHIR: interactive Toggle "AutoSave" (Bool domain) + Save button
+    let fixed_hir = "{\"schema\":\"kova.view_hir.v1\",\"view_id\":100,\"templates\":[{\"template_id\":1,\"nodes\":[{\"structural_slot_id\":1,\"primitive\":0,\"props\":[{\"property_id\":20,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":1,\"text\":\"\"}},{\"property_id\":16,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":16,\"text\":\"\"}},{\"property_id\":18,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":10,\"text\":\"\"}}],\"children\":[{\"kind\":0,\"index\":1,\"else_template\":4294967295,\"structural_slot_id\":2},{\"kind\":0,\"index\":2,\"else_template\":4294967295,\"structural_slot_id\":3}]},{\"structural_slot_id\":2,\"primitive\":1,\"props\":[{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Draft Editor\"}}],\"children\":[]},{\"structural_slot_id\":3,\"primitive\":5,\"props\":[{\"property_id\":10,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":140,\"text\":\"\"}},{\"property_id\":11,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":36,\"text\":\"\"}},{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"AutoSave\"}}],\"children\":[]}]}],\"style_constants\":[],\"child_imports\":[],\"agent_descriptors\":[{\"template_id\":1,\"structural_slot_id\":3,\"component_kind\":\"Switch\",\"label\":\"AutoSave\",\"section_chain\":[\"Editor\"],\"row_text_slot\":null,\"value_domain\":{\"kind\":\"Bool\"},\"policy_kind\":\"Allow\",\"confirmation_prompt\":\"\",\"output_mask\":\"Allow\",\"agent_flags\":0,\"actions\":[{\"name\":\"set_value\",\"callback_import\":0,\"args\":[1]}]}]}"
+
+    // Without-fix component ViewHIR: business fix missing (Switch action binding omitted / read-only policy Deny or no set_value)
+    let broken_hir = "{\"schema\":\"kova.view_hir.v1\",\"view_id\":100,\"templates\":[{\"template_id\":1,\"nodes\":[{\"structural_slot_id\":1,\"primitive\":0,\"props\":[{\"property_id\":20,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":1,\"text\":\"\"}},{\"property_id\":16,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":16,\"text\":\"\"}},{\"property_id\":18,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":10,\"text\":\"\"}}],\"children\":[{\"kind\":0,\"index\":1,\"else_template\":4294967295,\"structural_slot_id\":2},{\"kind\":0,\"index\":2,\"else_template\":4294967295,\"structural_slot_id\":3}]},{\"structural_slot_id\":2,\"primitive\":1,\"props\":[{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Draft Editor\"}}],\"children\":[]},{\"structural_slot_id\":3,\"primitive\":5,\"props\":[{\"property_id\":10,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":140,\"text\":\"\"}},{\"property_id\":11,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":36,\"text\":\"\"}},{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"AutoSave\"}}],\"children\":[]}]}],\"style_constants\":[],\"child_imports\":[],\"agent_descriptors\":[{\"template_id\":1,\"structural_slot_id\":3,\"component_kind\":\"Switch\",\"label\":\"AutoSave\",\"section_chain\":[\"Editor\"],\"row_text_slot\":null,\"value_domain\":{\"kind\":\"Bool\"},\"policy_kind\":\"Allow\",\"confirmation_prompt\":\"\",\"output_mask\":\"Allow\",\"agent_flags\":0,\"actions\":[]}]}"
+
+    let scenario_json = "{\"name\":\"autosave_toggle_persists\",\"actions\":[{\"label\":\"AutoSave\",\"action\":\"set_value\",\"value\":true}],\"key_events\":[\"Tab\"],\"assertions\":[{\"id\":\"autosave_on\",\"key\":\"agent:AutoSave.value\",\"expected\":\"true\"},{\"id\":\"journal_recorded\",\"key\":\"agent:journal_count\",\"expected\":\"1\"},{\"id\":\"tab_focused_switch\",\"key\":\"focus.node\",\"expected\":\"node_1_3\"}]}"
+
+    assert_msg(fs_write_text(fixed_path, fixed_hir, false), "write fixed_hir")
+    assert_msg(fs_write_text(broken_path, broken_hir, false), "write broken_hir")
+    assert_msg(fs_write_text(scenario_path, scenario_json, false), "write scenario_json")
+
+    // 1. Unknown CLI flags MUST be rejected with exit code 2 across sim, sim --component, verify, verify --component
+    let bad_ver_comp = capture_cli(root, "bad_ver_comp", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--component")
+        a.push(fixed_path)
+        a.push("--unknown-option")
+        return run_verify(move a, "")
+    })
+    assert_eq(bad_ver_comp.code, 2)
+    assert_msg(contains(bad_ver_comp.stderr, "--unknown-option"), "verify --component must report --unknown-option")
+
+    let bad_sim_comp = capture_cli(root, "bad_sim_comp", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--component")
+        a.push(fixed_path)
+        a.push("--unknown-option")
+        return run_sim_component(move a, "")
+    })
+    assert_eq(bad_sim_comp.code, 2)
+    assert_msg(contains(bad_sim_comp.stderr, "--unknown-option"), "sim --component must report --unknown-option")
+
+    let bad_sim_trace = capture_cli(root, "bad_sim_trace", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--trace")
+        a.push(fixed_path)
+        a.push("--unknown-option")
+        return run_sim(move a)
+    })
+    assert_eq(bad_sim_trace.code, 2)
+
+    // 2. Tri-state L3 enforcement: running default 4-layer `kova-ui verify --component` WITHOUT L3 scenario/probe
+    //    MUST report `"not_run"` (NEVER `true`) and exit non-zero!
+    let unexec_l3 = capture_cli(root, "unexec_l3", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--component")
+        a.push(fixed_path)
+        return run_verify(move a, "")
+    })
+    assert_msg(unexec_l3.code != 0, "default 4-layer verify MUST fail when L3 is not_run")
+    assert_msg(contains(unexec_l3.stdout, "\"l3_assertions_status\":\"not_run\"") &&
+               contains(unexec_l3.stdout, "\"fix_probe_status\":\"not_run\"") &&
+               contains(unexec_l3.stdout, "\"business_assertions_passed\":false") &&
+               contains(unexec_l3.stdout, "\"fix_probe_failed_without_fix\":false") &&
+               contains(unexec_l3.stdout, "\"full_four_layer_verified\":false") &&
+               contains(unexec_l3.stdout, "\"pass\":false"),
+               "unexecuted L3 must report not_run and false booleans")
+
+    // 3. Explicit scoped `--layers=1,2` passes L1+L2 while STILL honestly reporting L3 `"not_run"` and `full_four_layer_verified:false`
+    let scoped_l12 = capture_cli(root, "scoped_l12", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--component")
+        a.push(fixed_path)
+        a.push("--layers=1,2")
+        return run_verify(move a, "")
+    })
+    assert_eq(scoped_l12.code, 0)
+    assert_msg(contains(scoped_l12.stdout, "\"l3_assertions_status\":\"not_run\"") &&
+               contains(scoped_l12.stdout, "\"full_four_layer_verified\":false") &&
+               contains(scoped_l12.stdout, "\"pass\":true"),
+               "scoped --layers=1,2 must keep L3 not_run and full_four_layer_verified:false")
+
+    // 4. Full 4-layer verification WITH real scenario + `--without-fix` baseline passes (exit 0)!
+    let out_report = tl_path_join(root, "verify_full_ok.json")
+    let full_ok = capture_cli(root, "full_ok", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--component")
+        a.push(fixed_path)
+        a.push("--scenario")
+        a.push(scenario_path)
+        a.push("--without-fix")
+        a.push(broken_path)
+        a.push("--output")
+        a.push(out_report)
+        return run_verify(move a, "")
+    })
+    assert_eq(full_ok.code, 0)
+    assert_msg(fs_is_file(out_report), "expected --output report file written")
+    assert_msg(contains(full_ok.stdout, "\"l3_assertions_status\":\"passed\"") &&
+               contains(full_ok.stdout, "\"fix_probe_status\":\"passed\"") &&
+               contains(full_ok.stdout, "\"business_assertions_passed\":true") &&
+               contains(full_ok.stdout, "\"fix_probe_failed_without_fix\":true") &&
+               contains(full_ok.stdout, "\"full_four_layer_verified\":true") &&
+               contains(full_ok.stdout, "\"pass\":true"),
+               "valid 4-layer component verify with live scenario + without-fix baseline must pass")
+
+    // 5. Removing the business fix (passing `broken_path` to the EXACT SAME entrypoint) MUST fail red (`rc != 0`)!
+    let full_removed_fix = capture_cli(root, "full_removed_fix", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--component")
+        a.push(broken_path)
+        a.push("--scenario")
+        a.push(scenario_path)
+        a.push("--without-fix")
+        a.push(broken_path)
+        return run_verify(move a, "")
+    })
+    assert_msg(full_removed_fix.code != 0, "removing business fix from exact same CLI entrypoint must fail red")
+    assert_msg(contains(full_removed_fix.stdout, "\"l3_assertions_status\":\"failed\"") &&
+               contains(full_removed_fix.stdout, "\"business_assertions_passed\":false") &&
+               contains(full_removed_fix.stdout, "\"pass\":false"),
+               "removed fix must report l3_assertions_status:failed")
+
+    // 6. Hard write-failure propagation when `--output` points to an existing directory path
+    let bad_out_dir = tl_path_join(root, "unwritable_dir_target")
+    assert_msg(fs_mkdir_p(bad_out_dir), "mkdir bad_out_dir")
+    let write_fail_ver = capture_cli(root, "write_fail_ver", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--component")
+        a.push(fixed_path)
+        a.push("--layers=1,2")
+        a.push("--output")
+        a.push(bad_out_dir)
+        return run_verify(move a, "")
+    })
+    assert_msg(write_fail_ver.code != 0, "failed --output write in verify must return non-zero exit code")
+
+    let write_fail_sim = capture_cli(root, "write_fail_sim", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--component")
+        a.push(fixed_path)
+        a.push("--output")
+        a.push(bad_out_dir)
+        return run_sim_component(move a, "")
+    })
+    assert_msg(write_fail_sim.code != 0, "failed --output write in sim --component must return non-zero exit code")
+
+    // Unit-level tri-state check on evaluate_layer3_assertions
+    let l3_unrun = evaluate_layer3_assertions(Vec[Layer3Assertion].new(), false)
+    assert_msg(l3_unrun.status == "not_run" && !l3_unrun.pass && !l3_unrun.fix_probe_verified,
+               "empty assertions must yield not_run and pass=false")
+
+    write_stdout("[PASS] r1_block2_cli_flag_rejection_and_l3_tristate_gate\n")
+}
+
+@io
+fn test_negative_gate_6_and_positive_component_app_reuse() -> void {
+    let mut assertions = Vec[AppBusinessAssertionSpec].new()
+    assertions.push(AppBusinessAssertionSpec {
+        id: "confirm_saves_draft",
+        description: "Confirm action persists draft status",
+        key: "draft_status",
+        expected: "saved",
+    })
+
+    let mut unfixed = HashMap[String, String].new()
+    let _ = unfixed.insert("draft_status", "dirty")
+    let mut fixed = HashMap[String, String].new()
+    let _ = fixed.insert("draft_status", "saved")
+
+    // 1. Positive single-component verification with fix probe enabled
+    let sc_ok = AppVerifyScenario {
+        name: "confirm_dialog_scenario",
+        component: "ConfirmCard",
+        fixtures: build_clean_component_fixture_matrix(),
+        assertions: assertions,
+        baseline_unfixed_values: unfixed,
+        fixed_values: fixed,
+        require_fix_regression_probe: true,
+    }
+    let comp_res = verify_app_scenario(
+        sc_ok,
+        "component",
+        ComponentViewport { width: 1024, height: 768 },
+        Vec[ComponentBox].new(),
+        0,
+        0,
+    )
+    assert_msg(comp_res.pass && comp_res.full_four_layer_verified,
+               "positive single-component 5-state 4-layer verification must pass")
+    assert_msg(comp_res.l3_assertions_status == "passed" && comp_res.fix_probe_status == "passed",
+               "expected passed tri-state statuses")
+    assert_msg(comp_res.fix_probe_failed_without_fix, "fix regression probe must confirm unfixed baseline fails")
+    assert_msg(comp_res.elapsed_ms < 1000.0 && comp_res.component_report.within_1s, "component verify must finish in < 1s")
+    assert_eq(comp_res.component_report.states.len(), 5)
+    let comp_json = format_app_verify_result_json(comp_res)
+    assert_msg(contains(comp_json, "\"schema\":\"kova.ui.verify.general.v1\"") &&
+               contains(comp_json, "\"runtime_verified\":true") &&
+               contains(comp_json, "\"full_four_layer_verified\":true") &&
+               contains(comp_json, "\"measurement\":\"runtime_tape_text_layout\""),
+               "structured JSON report fields present")
+
+    // 2. Positive full-app composed verification reusing the EXACT SAME scenario
+    let mut shell_chrome = Vec[ComponentBox].new()
+    shell_chrome.push(mk_box("app_shell", -1, 0, 0, 1024, 768, false, false, false, "", false))
+    shell_chrome.push(mk_box("app_nav_btn", 0, 16, 16, 100, 32, false, true, false, "Home", true))
+    let sc_app = AppVerifyScenario {
+        name: "confirm_dialog_scenario",
+        component: "ConfirmCard",
+        fixtures: build_clean_component_fixture_matrix(),
+        assertions: assertions,
+        baseline_unfixed_values: unfixed,
+        fixed_values: fixed,
+        require_fix_regression_probe: true,
+    }
+    let app_res = verify_app_scenario(
+        sc_app,
+        "app",
+        ComponentViewport { width: 1024, height: 768 },
+        shell_chrome,
+        200,
+        80,
+    )
+    assert_msg(app_res.pass && app_res.full_four_layer_verified,
+               "full-app composed verification reusing component scenario must pass")
+    assert_msg(app_res.elapsed_ms < 1000.0, "full-app composed verify must finish in < 1s")
+
+    // 3. Negative Gate 6: Removing the business fix causes red failure
+    let sc_removed_fix = AppVerifyScenario {
+        name: "confirm_dialog_scenario_unfixed",
+        component: "ConfirmCard",
+        fixtures: build_clean_component_fixture_matrix(),
+        assertions: assertions,
+        baseline_unfixed_values: unfixed,
+        fixed_values: unfixed,
+        require_fix_regression_probe: true,
+    }
+    let unfixed_res = verify_app_scenario(
+        sc_removed_fix,
+        "component",
+        ComponentViewport { width: 1024, height: 768 },
+        Vec[ComponentBox].new(),
+        0,
+        0,
+    )
+    assert_msg(!unfixed_res.pass && !unfixed_res.business_assertions_passed && unfixed_res.l3_assertions_status == "failed",
+               "removing business fix must fail red")
+
+    // 4. Vacuous assertion guard: if baseline_unfixed also passes, probe rejects it
+    let sc_vacuous = AppVerifyScenario {
+        name: "vacuous_scenario",
+        component: "ConfirmCard",
+        fixtures: build_clean_component_fixture_matrix(),
+        assertions: assertions,
+        baseline_unfixed_values: fixed,
+        fixed_values: fixed,
+        require_fix_regression_probe: true,
+    }
+    let vac_res = verify_app_scenario(
+        sc_vacuous,
+        "component",
+        ComponentViewport { width: 1024, height: 768 },
+        Vec[ComponentBox].new(),
+        0,
+        0,
+    )
+    assert_msg(!vac_res.pass && !vac_res.fix_probe_failed_without_fix && vac_res.fix_probe_status == "failed",
+               "vacuous assertion must fail regression probe")
+
+    // 5. Tri-state guard on verify_app_scenario: require_fix_regression_probe=false cannot claim 4-layer pass
+    let sc_no_probe = AppVerifyScenario {
+        name: "no_probe_scenario",
+        component: "ConfirmCard",
+        fixtures: build_clean_component_fixture_matrix(),
+        assertions: assertions,
+        baseline_unfixed_values: HashMap[String, String].new(),
+        fixed_values: fixed,
+        require_fix_regression_probe: false,
+    }
+    let np_res = verify_app_scenario(
+        sc_no_probe,
+        "component",
+        ComponentViewport { width: 1024, height: 768 },
+        Vec[ComponentBox].new(),
+        0,
+        0,
+    )
+    assert_msg(!np_res.pass && !np_res.fix_probe_failed_without_fix &&
+               np_res.fix_probe_status == "not_run" && !np_res.full_four_layer_verified,
+               "disabled fix regression probe must report not_run and fail 4-layer gate")
+
+    write_stdout("[PASS] negative_gate_6_and_positive_component_app_reuse (component=" +
+        fmt_f64_g(comp_res.elapsed_ms, 4) + "ms, app=" + fmt_f64_g(app_res.elapsed_ms, 4) + "ms)\n")
+}
+
+@io
+fn test_evidence_pal_png_and_rgba_decoding(root: String) -> void {
+    let rgba_ptr = unsafe { kova_pal_calloc(16, 1) }
+    assert_msg(rgba_ptr != 0, "alloc rgba")
+    defer { unsafe { kova_pal_free(rgba_ptr) } }
+    let mut p: i64 = 0
+    while p < 4 {
+        let base = builtin.lossy_to[i64](rgba_ptr) + p * 4
+        unsafe {
+            ptr_store[u8](base, 0, 30)
+            ptr_store[u8](base, 1, 144)
+            ptr_store[u8](base, 2, 255)
+            ptr_store[u8](base, 3, 255)
+        }
+        p = p + 1
+    }
+    let len_box = unsafe { kova_pal_calloc(1, 8) }
+    assert_msg(len_box != 0, "alloc len_box")
+    defer { unsafe { kova_pal_free(len_box) } }
+    let png_ptr = unsafe { kova_pal_encode_png_rgba(rgba_ptr, 2, 2, len_box) }
+    assert_msg(png_ptr != 0, "PAL PNG encode succeeded")
+    defer { unsafe { kova_pal_free(png_ptr) } }
+    let png_len = builtin.lossy_to[i64](unsafe { ptr_load[usize](builtin.lossy_to[i64](len_box), 0) })
+    assert_msg(png_len > 33, "encoded PNG has valid size")
+
+    let mut png_bytes = Bytes.try_with_capacity(png_len) catch {
+        assert_msg(false, "alloc png_bytes")
+        return
+    }
+    let mut i: i64 = 0
+    while i < png_len {
+        let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](png_ptr), i) }
+        png_bytes.push_byte(b) catch { assert_msg(false, "push png byte"); return }
+        i = i + 1
+    }
+
+    let art = decode_png_bytes("pal_ref", "ref.png", png_bytes) catch err {
+        assert_msg(false, "decode_png_bytes failed: " + err)
+        return
+    }
+    assert_eq(art.width, 2)
+    assert_eq(art.height, 2)
+    assert_eq(art.pixels.len(), 4)
+    let px0 = art.pixels.index_get(0)
+    assert_msg(px0.r == 30 && px0.g == 144 && px0.b == 255, "decoded PAL PNG pixel matches sRGB")
+
+    let art2 = decode_evidence_bytes("pal_cand", "cand.png", png_bytes) catch err {
+        assert_msg(false, "decode_evidence_bytes failed: " + err)
+        return
+    }
+    let dist = compare_visual_artifacts(art, art2) catch err {
+        assert_msg(false, "compare_visual_artifacts failed: " + err)
+        return
+    }
+    assert_eq(dist.max, 0.0)
+
+    let mut raw_rgba = Bytes.try_with_capacity(16) catch { assert_msg(false, "alloc raw_rgba"); return }
+    let mut k: i64 = 0
+    while k < 4 {
+        raw_rgba.push_byte(30) catch {}
+        raw_rgba.push_byte(144) catch {}
+        raw_rgba.push_byte(255) catch {}
+        raw_rgba.push_byte(255) catch {}
+        k = k + 1
+    }
+    let rgba_art = decode_rgba_evidence_pixels("rgba_direct", "direct.png", 2, 2, raw_rgba) catch err {
+        assert_msg(false, "decode_rgba_evidence_pixels failed: " + err)
+        return
+    }
+    let dist_rgba = compare_visual_artifacts(art, rgba_art) catch err {
+        assert_msg(false, "compare_visual_artifacts rgba failed: " + err)
+        return
+    }
+    assert_eq(dist_rgba.max, 0.0)
+
+    // Unknown CLI flag on `run_evidence` rejected with exit code 2
+    let bad_ev = capture_cli(root, "bad_ev", || -> i32 {
+        let mut a = Vec[String].new()
+        a.push("--unknown-option")
+        return run_evidence(move a)
+    })
+    assert_eq(bad_ev.code, 2)
+    write_stdout("[PASS] evidence_pal_png_and_rgba_decoding\n")
+}
+
+@io
+fn test_workbench_trace_and_sim_component_cli(root: String) -> void {
+    let dt = run_workbench_trace("data-table") catch err {
+        assert_msg(false, "run_workbench_trace data-table failed: " + err)
+        return
+    }
+    assert_eq(dt, 0)
+    let dv = run_workbench_trace("diff-view") catch err {
+        assert_msg(false, "run_workbench_trace diff-view failed: " + err)
+        return
+    }
+    assert_eq(dv, 0)
+
+    let hir_path = tl_path_join(root, "card.view.hir.json")
+    let hir_json = "{\"schema\":\"kova.view_hir.v1\",\"view_id\":1,\"templates\":[{\"template_id\":1,\"nodes\":[{\"structural_slot_id\":1,\"primitive\":0,\"props\":[{\"property_id\":20,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":1,\"text\":\"\"}},{\"property_id\":16,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":16,\"text\":\"\"}},{\"property_id\":18,\"dirty_tier\":0,\"value\":{\"codec_id\":2,\"bits\":8,\"text\":\"\"}}],\"children\":[{\"kind\":0,\"index\":1,\"else_template\":4294967295,\"structural_slot_id\":2},{\"kind\":0,\"index\":2,\"else_template\":4294967295,\"structural_slot_id\":3}]},{\"structural_slot_id\":2,\"primitive\":1,\"props\":[{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Hello Card\"}}],\"children\":[]},{\"structural_slot_id\":3,\"primitive\":3,\"props\":[{\"property_id\":9,\"dirty_tier\":0,\"value\":{\"codec_id\":8,\"bits\":0,\"text\":\"Submit\"}}],\"children\":[]}]}],\"style_constants\":[],\"child_imports\":[],\"agent_descriptors\":[]}"
+    assert_msg(fs_write_text(hir_path, hir_json, false), "write hir fixture")
+    let sim_ok = capture_cli(root, "sim_card_ok", || -> i32 {
+        let mut cli_args = Vec[String].new()
+        cli_args.push("--component")
+        cli_args.push(hir_path)
+        cli_args.push("--viewport")
+        cli_args.push("640x480")
+        cli_args.push("--format=json")
+        return run_sim_component(move cli_args, "")
+    })
+    assert_eq(sim_ok.code, 0)
+    assert_msg(contains(sim_ok.stdout, "\"runtime_verified\":true") &&
+               contains(sim_ok.stdout, "\"status\":\"not_run\"") &&
+               contains(sim_ok.stdout, "\"full_four_layer_verified\":false"),
+               "sim --component reports runtime_verified:true and honest L3 status:not_run")
+    write_stdout("[PASS] workbench_trace_and_sim_component_cli\n")
+}
+
+fn main() -> void {
+    let root = tl_path_join(default_temp_parent(), "kova-kov1518-" + fmt_i64(unsafe { kova_pal_proc_pid() }))
+    assert_msg(fs_mkdir_p(root), "mkdir temp root")
+    defer { let _ = fs_remove_all(root) }
+
+    test_negative_gate_1_overflow()
+    test_negative_gate_2_hitbox_overlap()
+    test_negative_gate_3_zero_width_and_offviewport_primary()
+    test_r1_block3_real_steady_state_heap_alloc_counter()
+    test_negative_gate_5_missing_keyboard_focus()
+    test_five_host_focus_restoration_stack_and_keys()
+    test_r1_block1_empty_rejection_and_real_settled_layout(root)
+    test_r1_block2_cli_flag_rejection_and_l3_tristate_gate(root)
+    test_negative_gate_6_and_positive_component_app_reuse()
+    test_evidence_pal_png_and_rgba_decoding(root)
+    test_workbench_trace_and_sim_component_cli(root)
+    write_stdout("[PASS] ALL KOV-1518 R1 BLOCK FIXES & 4-LAYER GATES PASSED\n")
+}
