@@ -1,0 +1,140 @@
+//! UI-thread owner of independently mounted values. A worker receives only
+//! its job and its reply channel. Keep every submitted TaskMgr alive through
+//! the last pump. Unmount all IDs and drain in_flight() before dropping.
+package x.ui.task_owner
+
+import std.collections.{Deque}
+import std.sync.{Channel}
+import std.task.{TaskMgr, TaskScope}
+import std.time.{Deadline}
+import x.ui.controller.{ControllerId, ControllerStore, MutationTicket, ChangeMeta, ChangeReason}
+
+/// Output must match the owner value type. Send only owned data to run.
+pub trait OwnerJob {
+    type Output
+    @io
+    fn run(self) -> Option[Self.Output]
+}
+
+@unique
+struct Pending[T] {
+    ticket: MutationTicket,
+    tasks: TaskScope,
+    replies: Channel[T],
+}
+
+@unique
+pub struct TaskOwner[T] {
+    values: ControllerStore[T],
+    pending: Deque[Pending[T]],
+    ignored: i64,
+}
+
+impl[T: Copy + Send] TaskOwner[T] {
+    @io
+    pub fn new(store_epoch: u64) -> TaskOwner[T] {
+        return TaskOwner[T] {
+            values: ControllerStore[T].new(store_epoch),
+            pending: Deque[Pending[T]].new(),
+            ignored: 0,
+        }
+    }
+
+    @io
+    pub fn mount(mut self, initial: T) -> ControllerId {
+        return self.values.create(initial, None, None)
+    }
+
+    @io
+    pub fn value(self, id: ControllerId) -> Option[T] {
+        let value = self.values.read_value(id, |n: T| -> T { return n }) catch { return None }
+        return Some(value)
+    }
+
+    pub fn in_flight(self) -> i64 { return self.values.in_flight_count() }
+    pub fn discarded(self) -> i64 { return self.ignored }
+
+    /// Only the newest accepted job per ID can publish. A rejected submit
+    /// preserves the prior ticket. An accepted job returning None leaves the
+    /// displayed value unchanged and supersedes older jobs.
+    @io
+    pub fn submit[J: OwnerJob + Send](mut self, id: ControllerId, manager: TaskMgr, move job: J) -> bool {
+        if !self.values.is_mounted(id) { return false }
+        let tasks = TaskScope.new(manager, Deadline.none())
+        let replies = Channel[T].new(1)
+        let admission = tasks.spawn(move || {
+            if let Some(value) = job.run() {
+                let _sent = replies.send(value).is_ok()
+            }
+        })
+        if admission.is_err() {
+            tasks.destroy()
+            replies.destroy()
+            return false
+        }
+        // No UI callback ran during admission, so this ID is still live.
+        let ticket = self.values.issue_epoch(id) catch {
+            tasks.cancel()
+            let _done = tasks.join().is_ok()
+            tasks.destroy()
+            replies.destroy()
+            return false
+        }
+        self.pending.push_back(Pending[T] { ticket: move ticket, tasks: tasks, replies: replies })
+        return true
+    }
+
+    /// Invalidate the ID and request cancellation without joining the worker.
+    @io
+    pub fn unmount(mut self, id: ControllerId) -> bool {
+        if !self.values.destroy(id) { return false }
+        for i in 0..self.pending.len() {
+            let Some(view) = self.pending.get(i) else { assert(false) }
+            if view[0].ticket.controller_id().equals(id) { view[0].tasks.cancel() }
+        }
+        return true
+    }
+
+    /// Visit at most budget requests once each, rotating busy jobs to the
+    /// back. Return the number actually published, not the number settled.
+    @io
+    pub fn pump(mut self, budget: i64) -> i64 {
+        let limit = self.pending.len()
+        let mut applied = 0
+        let mut visited = 0
+        while visited < limit && visited < budget {
+            visited += 1
+            let Some(move work) = self.pending.pop_front() else { break }
+            if !work.tasks.poll() {
+                self.pending.push_back(move work)
+                continue
+            }
+            let Pending { ticket: move ticket, tasks: tasks, replies: replies } = move work
+            let finished = tasks.join().is_ok()
+            tasks.destroy()
+            let reply = replies.try_recv()
+            replies.destroy()
+            if finished {
+                if let Some(value) = reply {
+                    let change = ChangeMeta.programmatic(ChangeReason.ActionResolved, true)
+                    let result = self.values.commit_ticket(move ticket, value, change)
+                    if result.is_ok() { applied += 1 }
+                    else { self.ignored += 1 }
+                    continue
+                }
+            }
+            self.values.cancel_ticket(move ticket)
+            self.ignored += 1
+        }
+        return applied
+    }
+}
+
+impl[T] Drop for TaskOwner[T] {
+    fn drop(move self) {
+        let TaskOwner { values: move values, pending: move pending, .. } = move self
+        assert_msg(pending.is_empty() && values.is_empty(), "unmount and pump all requests before dropping the owner")
+        pending.drop()
+        values.drop()
+    }
+}
