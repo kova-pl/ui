@@ -1,0 +1,245 @@
+//! Standalone Headless App SDK Public Consumer (`x.app.{scope,supervisor,handoff}`, KOV-1720).
+//!
+//! Compiled out-of-tree in a clean directory containing ONLY the installed headless App SDK
+//! closure from `mod.kova` — zero `x.ui.*`, zero `x.infra.*`, zero `x.pal.*`, zero renderer/
+//! window/GPU imports, and zero UI repository private paths or domain types.
+package main
+
+import std.bytes.{Bytes}
+import std.io.{println}
+import std.mem.{ArenaMgr}
+import std.sync.{Completion}
+import std.task.{TaskMgr}
+import std.text.{byte_len}
+import x.app.handoff.{HandoffError, OwnedReply}
+import x.app.scope.{
+    AppScopes,
+    ScopeId,
+    ScopeKind,
+    ScopePhase,
+    ScopeSnapshot,
+    Scoped,
+    WorkTicket,
+}
+import x.app.supervisor.{
+    JobId,
+    JobSnapshot,
+    ResourceClass,
+    Supervisor,
+    Usage,
+}
+
+struct ConsumerServices {
+    byte_budget: i64,
+}
+
+fn budget_for(ctx: Scoped[ConsumerServices]) -> i64 {
+    return ctx.services.byte_budget
+}
+
+@io
+fn copy_from_ephemeral_arena(payload: String, budget: i64) -> Result[OwnedReply, HandoffError] {
+    let mut scratch = Bytes.from_str(payload) catch { return Err(HandoffError.Allocation) }
+    assert(scratch.is_arena_backed())
+    assert(OwnedReply.copy_from(scratch, 4).is_err())
+    let copied = OwnedReply.copy_from(scratch, budget)
+    scratch.clear()
+    return move copied
+}
+
+@io
+fn test_scope_create_latest_cancel_drain_retire() -> void {
+    let app = AppScopes.create(6, 4) catch { assert_msg(false, "app create"); return }
+    let root: ScopeId = app.root()
+    assert(app.open(root, ScopeKind.Transaction).is_err())
+
+    let conn = app.open(root, ScopeKind.Connection) catch { assert_msg(false, "conn"); return }
+    let session = app.open(conn, ScopeKind.Session) catch { assert_msg(false, "session"); return }
+    let req = app.open(session, ScopeKind.Request) catch { assert_msg(false, "req"); return }
+    let op = app.open(req, ScopeKind.Operation) catch { assert_msg(false, "op"); return }
+
+    let ctx = Scoped[ConsumerServices] {
+        scope: req,
+        services: ConsumerServices { byte_budget: 128 },
+    }
+    assert_eq(budget_for(ctx), 128)
+    assert(app.encloses(session, op))
+    assert(op.generation() > 0)
+
+    // Latest-only admission lane: newer ticket supersedes older ticket.
+    let stale_ticket: WorkTicket = app.admit_latest(op) catch { assert_msg(false, "stale"); return }
+    let latest_ticket: WorkTicket = app.admit_latest(op) catch { assert_msg(false, "latest"); return }
+    assert(latest_ticket.generation() > 0)
+    assert(app.claim(op, latest_ticket).is_ok())
+    // Double delivery rejected.
+    assert(app.claim(op, latest_ticket).is_err())
+    // Late superseded ticket rejected.
+    assert(app.claim(op, stale_ticket).is_err())
+
+    // Ancestor close fences the entire subtree and transitions active scopes to Draining.
+    let late_independent = app.admit(op) catch { assert_msg(false, "late"); return }
+    assert(app.close(conn))
+    assert(!app.is_open(op))
+    assert(app.claim(op, late_independent).is_err())
+    assert(app.admit(op).is_err())
+
+    let draining: ScopeSnapshot = app.snapshot(op) ?? { assert_msg(false, "draining snap"); return }
+    assert(draining.phase == ScopePhase.Draining && draining.pending == 3)
+    assert(app.retire(op).is_err())
+
+    assert(app.finish(latest_ticket))
+    assert(app.finish(stale_ticket))
+    assert(app.finish(late_independent))
+    assert(!app.finish(late_independent))
+
+    let quiet: ScopeSnapshot = app.snapshot(op) ?? { assert_msg(false, "quiet snap"); return }
+    assert(quiet.phase == ScopePhase.Quiet && quiet.pending == 0)
+
+    assert(app.retire(op).is_ok())
+    assert(app.retire(req).is_ok())
+    assert(app.retire(session).is_ok())
+    assert(app.retire(conn).is_ok())
+    assert(app.close(root))
+    assert(app.retire(root).is_ok())
+    app.destroy()
+}
+
+@io
+fn test_supervisor_budget_cancel_join_external_done() -> void {
+    let tasks = TaskMgr.isolated(1, 2)
+    defer tasks.destroy()
+    let started = Completion.create()
+    defer started.destroy()
+    let parked = Completion.create()
+    defer parked.destroy()
+
+    let app = AppScopes.create(4, 4) catch { assert_msg(false, "sup app"); return }
+    let conn = app.open(app.root(), ScopeKind.Connection) catch { assert_msg(false, "sup conn"); return }
+    let session = app.open(conn, ScopeKind.Session) catch { assert_msg(false, "sup session"); return }
+
+    let budget_bytes: i64 = 128
+    let sup = Supervisor.create(app, session, ResourceClass.Session, tasks, 2, budget_bytes) catch {
+        assert_msg(false, "supervisor create")
+        return
+    }
+
+    let payload = "headless-sdk-real-byte-payload-001"
+    let payload_bytes = byte_len(payload)
+    assert_eq(payload_bytes, 34)
+
+    let job: JobId = sup.spawn(payload_bytes, true, move || {
+        started.complete()
+        parked.wait() catch { return }
+        assert_msg(false, "worker unexpectedly resumed without cancellation")
+    }) catch {
+        assert_msg(false, "spawn job")
+        return
+    }
+
+    started.wait() catch { assert_msg(false, "wait started"); return }
+
+    // Over-budget admission must be refused without corrupting accounted bytes.
+    let over_budget = sup.spawn(budget_bytes - payload_bytes + 1, false, || {})
+    assert(over_budget.is_err())
+    let u1: Usage = sup.usage()
+    assert_eq(u1.jobs, 1)
+    assert_eq(u1.bytes, payload_bytes)
+    assert_eq(u1.refused, 1)
+
+    let snap_active: JobSnapshot = sup.inspect(job) ?? { assert_msg(false, "inspect active"); return }
+    assert(snap_active.epoch > 0 && !snap_active.canceled && !snap_active.joined && !snap_active.external_done)
+    assert_eq(snap_active.bytes, payload_bytes)
+
+    // Cancel via ancestor disconnect -> fences publication and cancels runtime TaskScope.
+    assert(app.close(conn))
+    assert(!sup.claim(job))
+    assert_eq(sup.usage().canceled, 1)
+
+    let join_rc = sup.join()
+    assert_eq(join_rc, -1)
+
+    // Worker joined, but external_final receipt is still pending -> cannot retire session yet.
+    let snap_joined: JobSnapshot = sup.inspect(job) ?? { assert_msg(false, "inspect joined"); return }
+    assert(snap_joined.joined && snap_joined.canceled && !snap_joined.external_done)
+    assert_eq(sup.usage().bytes, payload_bytes)
+    assert(app.retire(session).is_err())
+
+    // Deliver external_final receipt -> releases byte budget and finalizes job.
+    assert(sup.external_final(job))
+    assert(!sup.external_final(job))
+    let u2: Usage = sup.usage()
+    assert_eq(u2.jobs, 0)
+    assert_eq(u2.bytes, 0)
+    assert_eq(u2.finalized, 1)
+
+    sup.destroy()
+    assert(app.retire(session).is_ok())
+    assert(app.retire(conn).is_ok())
+    assert(app.close(app.root()) && app.retire(app.root()).is_ok())
+    app.destroy()
+}
+
+@io
+fn test_owned_reply_handoff_and_late_reply() -> void {
+    let app = AppScopes.create(5, 3) catch { assert_msg(false, "handoff app"); return }
+    let session = app.open(app.root(), ScopeKind.Session) catch { assert_msg(false, "handoff session"); return }
+    let sibling = app.open(app.root(), ScopeKind.Session) catch { assert_msg(false, "handoff sibling"); return }
+    let req = app.open(session, ScopeKind.Request) catch { assert_msg(false, "handoff req"); return }
+    let op = app.open(req, ScopeKind.Operation) catch { assert_msg(false, "handoff op"); return }
+
+    let ticket = app.admit(op) catch { assert_msg(false, "handoff admit"); return }
+
+    // Budget overflow on construction.
+    assert(OwnedReply.from_text("exceeds-budget", 4).is_err())
+
+    // Wrong destination rejection must not spend publication permission on ticket.
+    let wrong_dest = OwnedReply.from_text("wrong-dest", 16) catch { assert_msg(false, "wrong_dest"); return }
+    assert(wrong_dest.transfer(app, op, ticket, sibling, 16).is_err())
+
+    // Transfer budget overflow must not spend publication permission either.
+    let too_big = OwnedReply.from_text("too-big-for-dest", 32) catch { assert_msg(false, "too_big"); return }
+    assert(too_big.transfer(app, op, ticket, session, 4).is_err())
+
+    // Copy real bytes out of an ephemeral arena; reply must outlive arena.destroy().
+    let expected = "owned-byte-handoff-survives-arena-teardown"
+    let arena = ArenaMgr.create(65536)
+    let copied = with (mem: arena) { copy_from_ephemeral_arena(expected, 64) }
+    arena.destroy()
+
+    let outgoing = copied catch { assert_msg(false, "copied"); return }
+    let received = outgoing.transfer(app, op, ticket, session, 64) catch {
+        assert_msg(false, "valid transfer")
+        return
+    }
+    assert_eq(received.len(), byte_len(expected))
+    let first_byte = received.byte(0) ?? { assert_msg(false, "byte 0"); return }
+    assert_eq(first_byte, 111) // 'o'
+    let decoded = received.text() catch { assert_msg(false, "decode text"); return }
+    assert(decoded == expected)
+    received.destroy()
+
+    // Drain & retire request/operation.
+    assert(app.close(req))
+    assert(app.retire(op).is_err())
+    assert(app.finish(ticket))
+    assert(app.retire(op).is_ok() && app.retire(req).is_ok())
+
+    // Late reply after session close must be rejected cleanly.
+    let late_ticket = app.admit(session) catch { assert_msg(false, "late_ticket"); return }
+    assert(app.close(session))
+    let late_reply = OwnedReply.from_text("late-after-close", 32) catch { assert_msg(false, "late_reply"); return }
+    assert(late_reply.transfer(app, session, late_ticket, app.root(), 32).is_err())
+    assert(app.finish(late_ticket))
+
+    assert(app.retire(session).is_ok())
+    assert(app.close(app.root()))
+    assert(app.retire(sibling).is_ok() && app.retire(app.root()).is_ok())
+    app.destroy()
+}
+
+fn main() -> void {
+    test_scope_create_latest_cancel_drain_retire()
+    test_supervisor_budget_cancel_join_external_done()
+    test_owned_reply_handoff_and_late_reply()
+    println("desktop-sdk.v1 headless_app_sdk_consumer PASS (KOV-1720)")
+}

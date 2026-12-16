@@ -18,8 +18,11 @@ See [Desktop SDK v1](docs/desktop-sdk.md) for the installed consumer, capability
 
 ## Agent quick start
 
-Use a matching `dev/0.4.6` (`kova 0.5.0-breaking`) compiler and SDK. From the checkout root, build the
-tools, write a small component and inspect its first simulated frame.
+Use the locked `kova 0.5.0-breaking` (`stage1 self-hosted`, commit `c553379fedce012616b94531eed01b7945a6a616`,
+binary SHA-256 `9d603c94f306a626f90c0daee85d32a785aa491baa2565b679ac4135b3498b07`, UI baseline
+`9b7617ec1116a133e371e8c416058630cd9cf3b0`, frozen Host ABI v1 `ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`)
+compiler and SDK. Older `0.4.5` archives (`653c414a...`) are incompatible and fail on `SlotMap.insert_reserved` and
+float bitcasts. From the checkout root, build the tools, write a small component and inspect its first simulated frame.
 
 ```sh
 kova build --release -Dnative=false
@@ -108,8 +111,10 @@ edit latency only from instrumented runs with the workload and build ID.
 
 ## Desktop Build & Verification
 
-Run the desktop build from the repository root with a compatible Kova SDK
-(`dev/0.4.6` / `kova 0.5.0-breaking` dialect). Keep the compiler and SDK on the same version.
+Run the desktop build from the repository root with the locked Kova SDK
+(`kova 0.5.0-breaking` @ `c553379fedce012616b94531eed01b7945a6a616`, binary SHA-256
+`9d603c94f306a626f90c0daee85d32a785aa491baa2565b679ac4135b3498b07`; older `0.4.5` archive `653c414a...`
+fails on `SlotMap.insert_reserved` / float bitcast). Keep the compiler and SDK on the same version.
 
 ```sh
 export PATH="$KOVA_SDK_DIR/bin:$PATH"
