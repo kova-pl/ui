@@ -1,0 +1,256 @@
+//! Web Host Text Measurement, Dual-Tier Font Consistency & createImageBitmap Media Bridge (KOV-1615).
+//! Pure-Kova state machines and frozen `kova:web_pal` v1 wire descriptors for:
+//! - 0 KB HostSystemFont default with StrutMetrics floor
+//! - DeterministicSubsetFont non-blocking FontFace streaming -> instance-scoped FontInstance.reconfigure
+//! - Dual LRU Glyph Atlas format routing (R8 grayscale vs RGBA8 color Emoji)
+//! - Browser native createImageBitmap handle table (zero libpng/libwebp C deps, zero bulk RGBA copy)
+
+package x.infra.text.web_text_pal
+
+import std.collections.{Vec}
+
+pub const WEB_PAL_FONT_SUBSET_MAX_BYTES: u32 = 32767
+pub const WEB_PAL_FONT_GRID_METRICS_BYTES: u32 = 24
+pub const WEB_PAL_GLYPH_UV_BYTES: u32 = 24
+pub const WEB_PAL_IMAGE_META_BYTES: u32 = 12
+
+pub enum FontConsistencyTier {
+    /// Default tier: 0 bytes downloaded; reuses native host system CJK/Emoji/Latin fonts
+    /// while enforcing Kova `StrutMetrics` minimum line-height floor and baseline alignment.
+    HostSystemFont,
+    /// Strong-alignment tier: renders immediately with `HostSystemFont`, asynchronously loads
+    /// a `< 32 KiB` `.woff2` subset via `FontFace`, and triggers instance-scoped `FontInstance.reconfigure`.
+    DeterministicSubsetFont,
+}
+
+pub enum FontLoadState {
+    Idle,
+    Pending,
+    Ready,
+    Failed,
+}
+
+pub enum GlyphAtlasFormat {
+    R8Grayscale,
+    Rgba8ColorEmoji,
+}
+
+pub enum WebImageDecodeState {
+    Pending,
+    Ready,
+    Failed,
+    Destroyed,
+}
+
+/// 24-byte little-endian `FontGridMetrics` wire layout for `web_pal_font_query_grid_metrics`.
+@repr(c)
+pub struct WebFontGridMetricsC {
+    pub cell_width: f32,
+    pub cell_height: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub line_gap: f32,
+    pub underline_offset: f32,
+}
+
+/// 24-byte little-endian UV record written by `web_pal_font_raster_glyph_atlas`.
+@repr(c)
+pub struct WebGlyphAtlasUvC {
+    pub atlas_page: u32,
+    pub format: u32,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// 12-byte little-endian metadata written by `web_pal_image_poll` for `OP_DRAW_BITMAP` / `MonoGrid`.
+@repr(c)
+pub struct WebImageMetaC {
+    pub width: u32,
+    pub height: u32,
+    pub image_id: u32,
+}
+
+/// Instance-scoped notification emitted when a `DeterministicSubsetFont` finishes loading
+/// or fails, driving targeted `FontInstance.reconfigure` without polluting sibling caches.
+pub struct WebFontLoadNotification {
+    pub instance_id: u64,
+    pub tier: FontConsistencyTier,
+    pub state: FontLoadState,
+    pub previous_font_key: u64,
+    pub new_font_key: u64,
+    pub font_ticket: i32,
+    pub downloaded_bytes: u32,
+    pub requires_reconfigure: bool,
+}
+
+pub struct WebFontTierTracker {
+    pub instance_id: u64,
+    pub tier: FontConsistencyTier,
+    pub state: FontLoadState,
+    pub font_ticket: i32 = 0,
+    pub active_font_key: u64,
+    pub downloaded_bytes: u32 = 0,
+    pub reconfigure_count: u64 = 0,
+}
+
+pub struct WebImageHandleEntry {
+    pub image_id: u32,
+    pub generation: u32,
+    pub width: u32,
+    pub height: u32,
+    pub state: WebImageDecodeState,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn select_glyph_atlas_format(is_color_emoji: bool) -> GlyphAtlasFormat {
+    if is_color_emoji {
+        return GlyphAtlasFormat.Rgba8ColorEmoji
+    }
+    return GlyphAtlasFormat.R8Grayscale
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn resolve_web_strut_floor(
+    measured_ascent: f32,
+    measured_descent: f32,
+    min_ascent: f32,
+    min_descent: f32,
+) -> (f32, f32) {
+    let asc = if measured_ascent > min_ascent { measured_ascent } else { min_ascent }
+    let desc = if measured_descent > min_descent { measured_descent } else { min_descent }
+    return (asc, desc)
+}
+
+impl WebFontTierTracker {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn host_system_default(instance_id: u64, font_key: u64) -> WebFontTierTracker {
+        return WebFontTierTracker {
+            instance_id: instance_id,
+            tier: FontConsistencyTier.HostSystemFont,
+            state: FontLoadState.Ready,
+            font_ticket: 0,
+            active_font_key: font_key,
+            downloaded_bytes: 0,
+            reconfigure_count: 0,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn begin_deterministic_subset(
+        mut self,
+        font_ticket: i32,
+    ) -> (WebFontTierTracker, WebFontLoadNotification) {
+        self.tier = FontConsistencyTier.DeterministicSubsetFont
+        self.state = FontLoadState.Pending
+        self.font_ticket = font_ticket
+        let note = WebFontLoadNotification {
+            instance_id: self.instance_id,
+            tier: FontConsistencyTier.DeterministicSubsetFont,
+            state: FontLoadState.Pending,
+            previous_font_key: self.active_font_key,
+            new_font_key: self.active_font_key,
+            font_ticket: font_ticket,
+            downloaded_bytes: self.downloaded_bytes,
+            requires_reconfigure: false,
+        }
+        return (self, note)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn complete_deterministic_subset(
+        mut self,
+        new_font_key: u64,
+        downloaded_bytes: u32,
+    ) -> (WebFontTierTracker, WebFontLoadNotification) {
+        let prev_key = self.active_font_key
+        self.state = FontLoadState.Ready
+        self.active_font_key = new_font_key
+        self.downloaded_bytes = self.downloaded_bytes + downloaded_bytes
+        self.reconfigure_count = self.reconfigure_count + 1
+        let note = WebFontLoadNotification {
+            instance_id: self.instance_id,
+            tier: FontConsistencyTier.DeterministicSubsetFont,
+            state: FontLoadState.Ready,
+            previous_font_key: prev_key,
+            new_font_key: new_font_key,
+            font_ticket: self.font_ticket,
+            downloaded_bytes: downloaded_bytes,
+            requires_reconfigure: true,
+        }
+        return (self, note)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn fail_deterministic_subset(mut self) -> (WebFontTierTracker, WebFontLoadNotification) {
+        self.state = FontLoadState.Failed
+        let note = WebFontLoadNotification {
+            instance_id: self.instance_id,
+            tier: self.tier,
+            state: FontLoadState.Failed,
+            previous_font_key: self.active_font_key,
+            new_font_key: self.active_font_key,
+            font_ticket: self.font_ticket,
+            downloaded_bytes: 0,
+            requires_reconfigure: false,
+        }
+        return (self, note)
+    }
+}
+
+pub struct WebImageHandleTable {
+    pub entries: Vec[WebImageHandleEntry],
+    pub next_generation: u32 = 1,
+}
+
+impl WebImageHandleTable {
+    pub fn create() -> WebImageHandleTable {
+        return WebImageHandleTable {
+            entries: Vec[WebImageHandleEntry].with_capacity(16),
+            next_generation: 1,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.entries.destroy()
+    }
+
+    pub fn register_ready(mut self, meta: WebImageMetaC) -> WebImageHandleEntry {
+        let gen = self.next_generation
+        self.next_generation = self.next_generation + 1
+        let entry = WebImageHandleEntry {
+            image_id: meta.image_id,
+            generation: gen,
+            width: meta.width,
+            height: meta.height,
+            state: WebImageDecodeState.Ready,
+        }
+        self.entries.push(entry)
+        return entry
+    }
+
+    pub fn lookup(self, image_id: u32) -> Option[WebImageHandleEntry] {
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let e = self.entries.get(i) ?? { break }
+            if e.image_id == image_id && e.state == WebImageDecodeState.Ready {
+                return Some(e)
+            }
+            i = i + 1
+        }
+        return None
+    }
+}
