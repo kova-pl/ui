@@ -5,7 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 UI_KOVA = ROOT / "x/ui/ui.kova"
 SHADER_KOVA = ROOT / "x/ui/shader.kova"
-DRAWN_KOVA = ROOT / "x/infra/ui_drawn/draw_surface.kova"
+DRAWN_KOVA = ROOT / "x/ui/draw_surface.kova"
 GOLDEN_PATH = ROOT / "contracts/app-infra/u1-drawn-surface/fixtures/existing_ui_source_golden.v1.json"
 
 

@@ -1,0 +1,859 @@
+//! Versioned Service IR (`kova.service.v1`) parser, validator, and fingerprint helper.
+//! Pure Kova, completely independent of Web rendering, GUI, Wasm, and domain-specific drivers.
+package x.app.service.ir
+
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64}
+import std.json.{JsonCursor}
+import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, starts_with, to_lower}
+
+pub const SERVICE_IR_FORMAT: String = "kova.service.v1"
+
+pub struct FieldDef {
+    pub field_id: String,
+    pub name: String,
+    pub field_type: String,
+    pub required: bool,
+    pub max_utf8_bytes: i64,
+    pub max_items: i64,
+}
+
+pub struct EnumVariant {
+    pub variant_id: String,
+    pub name: String,
+}
+
+pub struct TypeDef {
+    pub type_id: String,
+    pub kova_name: String,
+    pub kind: String,
+    pub fields: Vec[FieldDef],
+    pub variants: Vec[EnumVariant],
+}
+
+pub struct MethodDef {
+    pub method_id: String,
+    pub kova_name: String,
+    pub request_type: String,
+    pub response_type: String,
+    pub errors: Vec[String],
+    pub effect: String,
+    pub idempotency: String,
+    pub bind_native_direct: bool,
+    pub bind_http: bool,
+    pub http_method: String,
+    pub http_path: String,
+    pub max_request_bytes: i64,
+    pub max_response_bytes: i64,
+    pub mcp_expose: bool,
+    pub mcp_tool_name: String,
+    pub mcp_description: String,
+}
+
+pub struct ServiceIr {
+    pub format: String,
+    pub service_id: String,
+    pub kova_name: String,
+    pub major_version: i64,
+    pub minor_version: i64,
+    pub types: Vec[TypeDef],
+    pub methods: Vec[MethodDef],
+}
+
+pub struct IrValidationError {
+    pub code: String,
+    pub path: String,
+    pub message: String,
+}
+
+pub fn make_ir_error(code: String, path: String, message: String) -> IrValidationError {
+    return IrValidationError { code: code, path: path, message: message }
+}
+
+pub fn compute_ir_fingerprint(ir_json: String) -> String {
+    return sha256_hex(ir_json)
+}
+
+pub fn is_valid_kova_ident(s: String) -> bool {
+    let n = byte_len(s)
+    if n <= 0 {
+        return false
+    }
+    let first = byte_at(s, 0)
+    let first_ok = (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95
+    if !first_ok {
+        return false
+    }
+    let mut i: i64 = 1
+    while i < n {
+        let ch = byte_at(s, i)
+        let ok = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95
+        if !ok {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn is_primitive_portable_type(t: String) -> bool {
+    return t == "string" || t == "i64" || t == "bool" || t == "f64" || t == "bytes"
+}
+
+pub fn unwrap_container_type(t: String) -> (String, String) {
+    if starts_with(t, "list<") && ends_with(t, ">") {
+        let n = byte_len(t)
+        if n > 6 {
+            return ("list", byte_slice(t, 5, n - 1))
+        }
+    }
+    if starts_with(t, "option<") && ends_with(t, ">") {
+        let n = byte_len(t)
+        if n > 8 {
+            return ("option", byte_slice(t, 7, n - 1))
+        }
+    }
+    return ("plain", t)
+}
+
+pub fn is_forbidden_non_portable_type(t: String) -> bool {
+    let low = to_lower(t)
+    if starts_with(low, "*") || contains(low, "ptr") || contains(low, "callback") || contains(low, "closure") {
+        return true
+    }
+    if low == "fn" || starts_with(low, "fn(") || contains(low, "handle") || contains(low, "os_path") || contains(low, "ospath") || contains(low, "filepath") || low == "path" {
+        return true
+    }
+    if low == "fd" || low == "socket" || contains(low, "file_desc") || contains(low, "driver") || contains(low, "raw_buf") {
+        return true
+    }
+    return false
+}
+
+pub fn is_known_business_error(code: String) -> bool {
+    if code == "InvalidArgument" || code == "PermissionDenied" || code == "NotFound" { return true }
+    if code == "Conflict" || code == "ResourceExpired" || code == "BudgetExceeded" { return true }
+    if code == "Cancelled" || code == "UnknownOutcome" || code == "Internal" { return true }
+    return false
+}
+
+pub fn find_type_by_id(ir: ServiceIr, type_id: String) -> Option[TypeDef] {
+    let mut i: i64 = 0
+    while i < ir.types.len() {
+        let td = ir.types[i]
+        if td.type_id == type_id {
+            return Some(td)
+        }
+        i = i + 1
+    }
+    return None
+}
+
+pub fn find_method_by_id(ir: ServiceIr, method_id: String) -> Option[MethodDef] {
+    let mut i: i64 = 0
+    while i < ir.methods.len() {
+        let m = ir.methods[i]
+        if m.method_id == method_id {
+            return Some(m)
+        }
+        i = i + 1
+    }
+    return None
+}
+
+pub fn is_known_enum_variant(td: TypeDef, variant_name: String) -> bool {
+    if td.kind != "enum" {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < td.variants.len() {
+        if td.variants[i].name == variant_name {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn parse_field_def(cursor: JsonCursor, path: String) -> Result[FieldDef, IrValidationError] {
+    cursor.expect_object_start() catch {
+        return Err(make_ir_error("INVALID_JSON", path, "expected field object"))
+    }
+    let mut field_id = ""
+    let mut name = ""
+    let mut field_type = ""
+    let mut required = true
+    let mut max_utf8_bytes: i64 = 0
+    let mut max_items: i64 = 0
+
+    while true {
+        let key_opt = cursor.next_object_field() catch {
+            return Err(make_ir_error("INVALID_JSON", path, "malformed field object"))
+        }
+        let Some(key) = key_opt else { break }
+        if key == "field_id" {
+            field_id = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".field_id", "expected string"))
+            }
+        } else if key == "name" {
+            name = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".name", "expected string"))
+            }
+        } else if key == "type" {
+            field_type = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".type", "expected string"))
+            }
+        } else if key == "required" {
+            required = cursor.read_bool() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".required", "expected bool"))
+            }
+        } else if key == "max_utf8_bytes" {
+            max_utf8_bytes = cursor.read_i64() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".max_utf8_bytes", "expected i64"))
+            }
+        } else if key == "max_items" {
+            max_items = cursor.read_i64() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".max_items", "expected i64"))
+            }
+        } else {
+            cursor.skip_value() catch {
+                return Err(make_ir_error("INVALID_JSON", path + "." + key, "invalid value"))
+            }
+        }
+    }
+    return Ok(FieldDef {
+        field_id: field_id,
+        name: name,
+        field_type: field_type,
+        required: required,
+        max_utf8_bytes: max_utf8_bytes,
+        max_items: max_items,
+    })
+}
+
+fn parse_variant_def(cursor: JsonCursor, path: String) -> Result[EnumVariant, IrValidationError] {
+    cursor.expect_object_start() catch {
+        return Err(make_ir_error("INVALID_JSON", path, "expected variant object"))
+    }
+    let mut variant_id = ""
+    let mut name = ""
+    while true {
+        let key_opt = cursor.next_object_field() catch {
+            return Err(make_ir_error("INVALID_JSON", path, "malformed variant object"))
+        }
+        let Some(key) = key_opt else { break }
+        if key == "variant_id" {
+            variant_id = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".variant_id", "expected string"))
+            }
+        } else if key == "name" {
+            name = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".name", "expected string"))
+            }
+        } else {
+            cursor.skip_value() catch {
+                return Err(make_ir_error("INVALID_JSON", path + "." + key, "invalid value"))
+            }
+        }
+    }
+    return Ok(EnumVariant { variant_id: variant_id, name: name })
+}
+
+fn parse_type_def(cursor: JsonCursor, path: String) -> Result[TypeDef, IrValidationError] {
+    cursor.expect_object_start() catch {
+        return Err(make_ir_error("INVALID_JSON", path, "expected type object"))
+    }
+    let mut type_id = ""
+    let mut kova_name = ""
+    let mut kind = ""
+    let fields = Vec[FieldDef].new()
+    let variants = Vec[EnumVariant].new()
+
+    while true {
+        let key_opt = cursor.next_object_field() catch {
+            return Err(make_ir_error("INVALID_JSON", path, "malformed type object"))
+        }
+        let Some(key) = key_opt else { break }
+        if key == "type_id" {
+            type_id = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".type_id", "expected string"))
+            }
+        } else if key == "kova_name" {
+            kova_name = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".kova_name", "expected string"))
+            }
+        } else if key == "kind" {
+            kind = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".kind", "expected string"))
+            }
+        } else if key == "fields" {
+            cursor.expect_array_start() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".fields", "expected array"))
+            }
+            let mut idx: i64 = 0
+            while true {
+                let has = cursor.next_array_elem() catch {
+                    return Err(make_ir_error("INVALID_JSON", path + ".fields", "malformed array"))
+                }
+                if !has { break }
+                let f = try parse_field_def(cursor, path + ".fields[" + fmt_i64(idx) + "]")
+                fields.push(f)
+                idx = idx + 1
+            }
+        } else if key == "variants" {
+            cursor.expect_array_start() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".variants", "expected array"))
+            }
+            let mut idx: i64 = 0
+            while true {
+                let has = cursor.next_array_elem() catch {
+                    return Err(make_ir_error("INVALID_JSON", path + ".variants", "malformed array"))
+                }
+                if !has { break }
+                let v = try parse_variant_def(cursor, path + ".variants[" + fmt_i64(idx) + "]")
+                variants.push(v)
+                idx = idx + 1
+            }
+        } else {
+            cursor.skip_value() catch {
+                return Err(make_ir_error("INVALID_JSON", path + "." + key, "invalid value"))
+            }
+        }
+    }
+    return Ok(TypeDef {
+        type_id: type_id,
+        kova_name: kova_name,
+        kind: kind,
+        fields: fields,
+        variants: variants,
+    })
+}
+
+fn parse_method_def(cursor: JsonCursor, path: String) -> Result[MethodDef, IrValidationError] {
+    cursor.expect_object_start() catch {
+        return Err(make_ir_error("INVALID_JSON", path, "expected method object"))
+    }
+    let mut method_id = ""
+    let mut kova_name = ""
+    let mut request_type = ""
+    let mut response_type = ""
+    let errors = Vec[String].new()
+    let mut effect = "read"
+    let mut idempotency = "none"
+    let mut bind_native_direct = false
+    let mut bind_http = false
+    let mut http_method = "POST"
+    let mut http_path = ""
+    let mut max_request_bytes: i64 = 65536
+    let mut max_response_bytes: i64 = 65536
+    let mut mcp_expose = false
+    let mut mcp_tool_name = ""
+    let mut mcp_description = ""
+
+    while true {
+        let key_opt = cursor.next_object_field() catch {
+            return Err(make_ir_error("INVALID_JSON", path, "malformed method object"))
+        }
+        let Some(key) = key_opt else { break }
+        if key == "method_id" {
+            method_id = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".method_id", "expected string"))
+            }
+        } else if key == "kova_name" {
+            kova_name = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".kova_name", "expected string"))
+            }
+        } else if key == "request_type" {
+            request_type = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".request_type", "expected string"))
+            }
+        } else if key == "response_type" {
+            response_type = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".response_type", "expected string"))
+            }
+        } else if key == "errors" {
+            cursor.expect_array_start() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".errors", "expected array"))
+            }
+            while true {
+                let has = cursor.next_array_elem() catch {
+                    return Err(make_ir_error("INVALID_JSON", path + ".errors", "malformed array"))
+                }
+                if !has { break }
+                let e = cursor.read_string() catch {
+                    return Err(make_ir_error("INVALID_JSON", path + ".errors", "expected string"))
+                }
+                errors.push(e)
+            }
+        } else if key == "effect" {
+            effect = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".effect", "expected string"))
+            }
+        } else if key == "idempotency" {
+            idempotency = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".idempotency", "expected string"))
+            }
+        } else if key == "max_request_bytes" {
+            max_request_bytes = cursor.read_i64() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".max_request_bytes", "expected i64"))
+            }
+        } else if key == "max_response_bytes" {
+            max_response_bytes = cursor.read_i64() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".max_response_bytes", "expected i64"))
+            }
+        } else if key == "bindings" {
+            cursor.expect_object_start() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".bindings", "expected object"))
+            }
+            while true {
+                let bkey_opt = cursor.next_object_field() catch {
+                    return Err(make_ir_error("INVALID_JSON", path + ".bindings", "malformed object"))
+                }
+                let Some(bkey) = bkey_opt else { break }
+                if bkey == "native-direct" {
+                    bind_native_direct = cursor.read_bool() catch {
+                        return Err(make_ir_error("INVALID_JSON", path + ".bindings.native-direct", "expected bool"))
+                    }
+                } else if bkey == "http" {
+                    cursor.expect_object_start() catch {
+                        return Err(make_ir_error("INVALID_JSON", path + ".bindings.http", "expected object"))
+                    }
+                    bind_http = true
+                    while true {
+                        let hkey_opt = cursor.next_object_field() catch {
+                            return Err(make_ir_error("INVALID_JSON", path + ".bindings.http", "malformed object"))
+                        }
+                        let Some(hkey) = hkey_opt else { break }
+                        if hkey == "enabled" {
+                            bind_http = cursor.read_bool() catch {
+                                return Err(make_ir_error("INVALID_JSON", path + ".bindings.http.enabled", "expected bool"))
+                            }
+                        } else if hkey == "method" {
+                            http_method = cursor.read_string() catch {
+                                return Err(make_ir_error("INVALID_JSON", path + ".bindings.http.method", "expected string"))
+                            }
+                        } else if hkey == "path" {
+                            http_path = cursor.read_string() catch {
+                                return Err(make_ir_error("INVALID_JSON", path + ".bindings.http.path", "expected string"))
+                            }
+                        } else {
+                            cursor.skip_value() catch {
+                                return Err(make_ir_error("INVALID_JSON", path + ".bindings.http." + hkey, "invalid value"))
+                            }
+                        }
+                    }
+                } else {
+                    cursor.skip_value() catch {
+                        return Err(make_ir_error("INVALID_JSON", path + ".bindings." + bkey, "invalid value"))
+                    }
+                }
+            }
+        } else if key == "mcp" {
+            cursor.expect_object_start() catch {
+                return Err(make_ir_error("INVALID_JSON", path + ".mcp", "expected object"))
+            }
+            while true {
+                let mkey_opt = cursor.next_object_field() catch {
+                    return Err(make_ir_error("INVALID_JSON", path + ".mcp", "malformed object"))
+                }
+                let Some(mkey) = mkey_opt else { break }
+                if mkey == "expose" {
+                    mcp_expose = cursor.read_bool() catch {
+                        return Err(make_ir_error("INVALID_JSON", path + ".mcp.expose", "expected bool"))
+                    }
+                } else if mkey == "tool_name" {
+                    mcp_tool_name = cursor.read_string() catch {
+                        return Err(make_ir_error("INVALID_JSON", path + ".mcp.tool_name", "expected string"))
+                    }
+                } else if mkey == "description" {
+                    mcp_description = cursor.read_string() catch {
+                        return Err(make_ir_error("INVALID_JSON", path + ".mcp.description", "expected string"))
+                    }
+                } else {
+                    cursor.skip_value() catch {
+                        return Err(make_ir_error("INVALID_JSON", path + ".mcp." + mkey, "invalid value"))
+                    }
+                }
+            }
+        } else {
+            cursor.skip_value() catch {
+                return Err(make_ir_error("INVALID_JSON", path + "." + key, "invalid value"))
+            }
+        }
+    }
+
+    return Ok(MethodDef {
+        method_id: method_id,
+        kova_name: kova_name,
+        request_type: request_type,
+        response_type: response_type,
+        errors: errors,
+        effect: effect,
+        idempotency: idempotency,
+        bind_native_direct: bind_native_direct,
+        bind_http: bind_http,
+        http_method: http_method,
+        http_path: http_path,
+        max_request_bytes: max_request_bytes,
+        max_response_bytes: max_response_bytes,
+        mcp_expose: mcp_expose,
+        mcp_tool_name: mcp_tool_name,
+        mcp_description: mcp_description,
+    })
+}
+
+@io
+pub fn parse_service_ir(json_text: String) -> Result[ServiceIr, IrValidationError] {
+    let cursor = JsonCursor.create(json_text)
+    cursor.expect_object_start() catch {
+        return Err(make_ir_error("INVALID_JSON", "$", "root must be a JSON object"))
+    }
+    let mut format = ""
+    let mut service_id = ""
+    let mut kova_name = ""
+    let mut major_version: i64 = 0
+    let mut minor_version: i64 = 0
+    let types = Vec[TypeDef].new()
+    let methods = Vec[MethodDef].new()
+
+    while true {
+        let key_opt = cursor.next_object_field() catch {
+            return Err(make_ir_error("INVALID_JSON", "$", "malformed root object"))
+        }
+        let Some(key) = key_opt else { break }
+        if key == "format" {
+            format = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", "$.format", "expected string"))
+            }
+        } else if key == "service_id" {
+            service_id = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", "$.service_id", "expected string"))
+            }
+        } else if key == "kova_name" {
+            kova_name = cursor.read_string() catch {
+                return Err(make_ir_error("INVALID_JSON", "$.kova_name", "expected string"))
+            }
+        } else if key == "major_version" {
+            major_version = cursor.read_i64() catch {
+                return Err(make_ir_error("INVALID_JSON", "$.major_version", "expected i64"))
+            }
+        } else if key == "minor_version" {
+            minor_version = cursor.read_i64() catch {
+                return Err(make_ir_error("INVALID_JSON", "$.minor_version", "expected i64"))
+            }
+        } else if key == "types" {
+            cursor.expect_array_start() catch {
+                return Err(make_ir_error("INVALID_JSON", "$.types", "expected array"))
+            }
+            let mut idx: i64 = 0
+            while true {
+                let has = cursor.next_array_elem() catch {
+                    return Err(make_ir_error("INVALID_JSON", "$.types", "malformed array"))
+                }
+                if !has { break }
+                let td = try parse_type_def(cursor, "$.types[" + fmt_i64(idx) + "]")
+                types.push(td)
+                idx = idx + 1
+            }
+        } else if key == "methods" {
+            cursor.expect_array_start() catch {
+                return Err(make_ir_error("INVALID_JSON", "$.methods", "expected array"))
+            }
+            let mut idx: i64 = 0
+            while true {
+                let has = cursor.next_array_elem() catch {
+                    return Err(make_ir_error("INVALID_JSON", "$.methods", "malformed array"))
+                }
+                if !has { break }
+                let m = try parse_method_def(cursor, "$.methods[" + fmt_i64(idx) + "]")
+                methods.push(m)
+                idx = idx + 1
+            }
+        } else {
+            cursor.skip_value() catch {
+                return Err(make_ir_error("INVALID_JSON", "$." + key, "invalid value"))
+            }
+        }
+    }
+    cursor.expect_eof() catch {
+        return Err(make_ir_error("INVALID_JSON", "$", "trailing tokens after root JSON"))
+    }
+    return Ok(ServiceIr {
+        format: format,
+        service_id: service_id,
+        kova_name: kova_name,
+        major_version: major_version,
+        minor_version: minor_version,
+        types: types,
+        methods: methods,
+    })
+}
+
+fn vec_contains_str(v: Vec[String], target: String) -> bool {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if v[i] == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn extract_base_type_ref(t: String) -> String {
+    let mut cur = t
+    let mut depth: i64 = 0
+    while depth < 4 {
+        let (kind, inner) = unwrap_container_type(cur)
+        if kind == "plain" {
+            return cur
+        }
+        cur = inner
+        depth = depth + 1
+    }
+    return cur
+}
+
+fn check_type_cycle_dfs(ir: ServiceIr, type_id: String, visiting: Vec[String]) -> bool {
+    if vec_contains_str(visiting, type_id) {
+        return true
+    }
+    let Some(td) = find_type_by_id(ir, type_id) else {
+        return false
+    }
+    if td.kind != "struct" {
+        return false
+    }
+    visiting.push(type_id)
+    let mut i: i64 = 0
+    while i < td.fields.len() {
+        let base_ref = extract_base_type_ref(td.fields[i].field_type)
+        if !is_primitive_portable_type(base_ref) {
+            if check_type_cycle_dfs(ir, base_ref, visiting) {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    let _ = visiting.pop()
+    return false
+}
+
+pub fn validate_service_ir(ir: ServiceIr) -> Vec[IrValidationError] {
+    let errs = Vec[IrValidationError].new()
+
+    if ir.format != SERVICE_IR_FORMAT {
+        errs.push(make_ir_error("UNSUPPORTED_FORMAT", "$.format",
+            "expected format 'kova.service.v1', got '" + ir.format + "'"))
+    }
+    if byte_len(ir.service_id) == 0 {
+        errs.push(make_ir_error("MISSING_SERVICE_ID", "$.service_id", "service_id must be non-empty"))
+    }
+    if !is_valid_kova_ident(ir.kova_name) {
+        errs.push(make_ir_error("INVALID_KOVA_NAME", "$.kova_name", "invalid Kova identifier: " + ir.kova_name))
+    }
+    if ir.major_version < 1 {
+        errs.push(make_ir_error("INVALID_VERSION", "$.major_version", "major_version must be >= 1"))
+    }
+    if ir.minor_version < 0 {
+        errs.push(make_ir_error("INVALID_VERSION", "$.minor_version", "minor_version must be >= 0"))
+    }
+
+    let seen_type_ids = Vec[String].new()
+    let seen_type_names = Vec[String].new()
+    let mut ti: i64 = 0
+    while ti < ir.types.len() {
+        let td = ir.types[ti]
+        let tpath = "$.types[" + fmt_i64(ti) + "]"
+        if byte_len(td.type_id) == 0 {
+            errs.push(make_ir_error("MISSING_TYPE_ID", tpath + ".type_id", "type_id must be non-empty"))
+        } else if vec_contains_str(seen_type_ids, td.type_id) {
+            errs.push(make_ir_error("DUPLICATE_TYPE_ID", tpath + ".type_id", "duplicate type_id: " + td.type_id))
+        } else {
+            seen_type_ids.push(td.type_id)
+        }
+
+        if !is_valid_kova_ident(td.kova_name) {
+            errs.push(make_ir_error("INVALID_KOVA_NAME", tpath + ".kova_name", "invalid type kova_name: " + td.kova_name))
+        } else if vec_contains_str(seen_type_names, td.kova_name) {
+            errs.push(make_ir_error("DUPLICATE_TYPE_NAME", tpath + ".kova_name", "duplicate type kova_name: " + td.kova_name))
+        } else {
+            seen_type_names.push(td.kova_name)
+        }
+
+        if td.kind == "struct" {
+            let seen_fids = Vec[String].new()
+            let seen_fnames = Vec[String].new()
+            let mut fi: i64 = 0
+            while fi < td.fields.len() {
+                let f = td.fields[fi]
+                let fpath = tpath + ".fields[" + fmt_i64(fi) + "]"
+                if byte_len(f.field_id) == 0 {
+                    errs.push(make_ir_error("MISSING_FIELD_ID", fpath + ".field_id", "field_id must be non-empty"))
+                } else if vec_contains_str(seen_fids, f.field_id) {
+                    errs.push(make_ir_error("DUPLICATE_FIELD_ID", fpath + ".field_id", "duplicate field_id: " + f.field_id))
+                } else {
+                    seen_fids.push(f.field_id)
+                }
+                if !is_valid_kova_ident(f.name) {
+                    errs.push(make_ir_error("INVALID_FIELD_NAME", fpath + ".name", "invalid field name: " + f.name))
+                } else if vec_contains_str(seen_fnames, f.name) {
+                    errs.push(make_ir_error("DUPLICATE_FIELD_NAME", fpath + ".name", "duplicate field name: " + f.name))
+                } else {
+                    seen_fnames.push(f.name)
+                }
+                if f.max_utf8_bytes < 0 {
+                    errs.push(make_ir_error("INVALID_BUDGET", fpath + ".max_utf8_bytes", "max_utf8_bytes must be >= 0"))
+                }
+                if f.max_items < 0 {
+                    errs.push(make_ir_error("INVALID_BUDGET", fpath + ".max_items", "max_items must be >= 0"))
+                }
+                if is_forbidden_non_portable_type(f.field_type) {
+                    errs.push(make_ir_error("NON_PORTABLE_TYPE", fpath + ".type",
+                        "non-portable type forbidden in DTO: " + f.field_type))
+                } else {
+                    let base_ref = extract_base_type_ref(f.field_type)
+                    if is_forbidden_non_portable_type(base_ref) {
+                        errs.push(make_ir_error("NON_PORTABLE_TYPE", fpath + ".type",
+                            "non-portable inner type forbidden in DTO: " + base_ref))
+                    }
+                }
+                fi = fi + 1
+            }
+        } else if td.kind == "enum" {
+            if td.variants.len() == 0 {
+                errs.push(make_ir_error("EMPTY_ENUM", tpath + ".variants", "enum must have at least one variant"))
+            }
+            let seen_vids = Vec[String].new()
+            let seen_vnames = Vec[String].new()
+            let mut vi: i64 = 0
+            while vi < td.variants.len() {
+                let v = td.variants[vi]
+                let vpath = tpath + ".variants[" + fmt_i64(vi) + "]"
+                if byte_len(v.variant_id) == 0 {
+                    errs.push(make_ir_error("MISSING_VARIANT_ID", vpath + ".variant_id", "variant_id must be non-empty"))
+                } else if vec_contains_str(seen_vids, v.variant_id) {
+                    errs.push(make_ir_error("DUPLICATE_VARIANT_ID", vpath + ".variant_id", "duplicate variant_id: " + v.variant_id))
+                } else {
+                    seen_vids.push(v.variant_id)
+                }
+                if !is_valid_kova_ident(v.name) {
+                    errs.push(make_ir_error("INVALID_VARIANT_NAME", vpath + ".name", "invalid variant name: " + v.name))
+                } else if vec_contains_str(seen_vnames, v.name) {
+                    errs.push(make_ir_error("DUPLICATE_VARIANT_NAME", vpath + ".name", "duplicate variant name: " + v.name))
+                } else {
+                    seen_vnames.push(v.name)
+                }
+                vi = vi + 1
+            }
+        } else {
+            errs.push(make_ir_error("INVALID_TYPE_KIND", tpath + ".kind", "expected 'struct' or 'enum', got: " + td.kind))
+        }
+        ti = ti + 1
+    }
+
+    // Check closed type graph and bounded recursion
+    let mut ti2: i64 = 0
+    while ti2 < ir.types.len() {
+        let td = ir.types[ti2]
+        let tpath = "$.types[" + fmt_i64(ti2) + "]"
+        if td.kind == "struct" {
+            let mut fi: i64 = 0
+            while fi < td.fields.len() {
+                let f = td.fields[fi]
+                let fpath = tpath + ".fields[" + fmt_i64(fi) + "].type"
+                if !is_forbidden_non_portable_type(f.field_type) {
+                    let base_ref = extract_base_type_ref(f.field_type)
+                    if !is_primitive_portable_type(base_ref) && !is_forbidden_non_portable_type(base_ref) {
+                        if !vec_contains_str(seen_type_ids, base_ref) {
+                            errs.push(make_ir_error("UNRESOLVED_TYPE_REF", fpath,
+                                "unresolved type reference: " + base_ref))
+                        }
+                    }
+                }
+                fi = fi + 1
+            }
+            let visiting = Vec[String].new()
+            if check_type_cycle_dfs(ir, td.type_id, visiting) {
+                errs.push(make_ir_error("UNBOUNDED_RECURSION", tpath,
+                    "unbounded recursive type cycle detected at type_id: " + td.type_id))
+            }
+        }
+        ti2 = ti2 + 1
+    }
+
+    // Validate methods
+    let seen_mids = Vec[String].new()
+    let seen_mnames = Vec[String].new()
+    let seen_routes = Vec[String].new()
+    let mut mi: i64 = 0
+    while mi < ir.methods.len() {
+        let m = ir.methods[mi]
+        let mpath = "$.methods[" + fmt_i64(mi) + "]"
+        if byte_len(m.method_id) == 0 {
+            errs.push(make_ir_error("MISSING_METHOD_ID", mpath + ".method_id", "method_id must be non-empty"))
+        } else if vec_contains_str(seen_mids, m.method_id) {
+            errs.push(make_ir_error("DUPLICATE_METHOD_ID", mpath + ".method_id", "duplicate method_id: " + m.method_id))
+        } else {
+            seen_mids.push(m.method_id)
+        }
+        if !is_valid_kova_ident(m.kova_name) {
+            errs.push(make_ir_error("INVALID_KOVA_NAME", mpath + ".kova_name", "invalid method kova_name: " + m.kova_name))
+        } else if vec_contains_str(seen_mnames, m.kova_name) {
+            errs.push(make_ir_error("DUPLICATE_METHOD_NAME", mpath + ".kova_name", "duplicate method kova_name: " + m.kova_name))
+        } else {
+            seen_mnames.push(m.kova_name)
+        }
+        if !vec_contains_str(seen_type_ids, m.request_type) {
+            errs.push(make_ir_error("UNRESOLVED_TYPE_REF", mpath + ".request_type",
+                "unresolved request_type: " + m.request_type))
+        }
+        if !vec_contains_str(seen_type_ids, m.response_type) {
+            errs.push(make_ir_error("UNRESOLVED_TYPE_REF", mpath + ".response_type",
+                "unresolved response_type: " + m.response_type))
+        }
+        if m.effect != "read" && m.effect != "write" && m.effect != "idempotent_write" {
+            errs.push(make_ir_error("INVALID_EFFECT", mpath + ".effect", "invalid effect: " + m.effect))
+        }
+        if m.idempotency != "none" && m.idempotency != "required" && m.idempotency != "optional" {
+            errs.push(make_ir_error("INVALID_IDEMPOTENCY", mpath + ".idempotency", "invalid idempotency: " + m.idempotency))
+        }
+        if m.max_request_bytes < 0 || m.max_response_bytes < 0 {
+            errs.push(make_ir_error("INVALID_BUDGET", mpath, "request/response byte limits must be >= 0"))
+        }
+        let mut ei: i64 = 0
+        while ei < m.errors.len() {
+            if !is_known_business_error(m.errors[ei]) {
+                errs.push(make_ir_error("UNKNOWN_ERROR_VARIANT", mpath + ".errors[" + fmt_i64(ei) + "]",
+                    "unknown business error variant: " + m.errors[ei]))
+            }
+            ei = ei + 1
+        }
+        if !m.bind_native_direct && !m.bind_http {
+            errs.push(make_ir_error("NO_BINDING_ENABLED", mpath + ".bindings",
+                "method must enable at least native-direct or http binding"))
+        }
+        if m.bind_http {
+            if m.http_method != "POST" && m.http_method != "GET" && m.http_method != "PUT" && m.http_method != "DELETE" {
+                errs.push(make_ir_error("INVALID_HTTP_METHOD", mpath + ".bindings.http.method",
+                    "unsupported HTTP method: " + m.http_method))
+            }
+            if !starts_with(m.http_path, "/") {
+                errs.push(make_ir_error("INVALID_HTTP_PATH", mpath + ".bindings.http.path",
+                    "HTTP path must start with '/': " + m.http_path))
+            } else {
+                let route_key = m.http_method + " " + m.http_path
+                if vec_contains_str(seen_routes, route_key) {
+                    errs.push(make_ir_error("DUPLICATE_HTTP_ROUTE", mpath + ".bindings.http.path",
+                        "duplicate HTTP route: " + route_key))
+                } else {
+                    seen_routes.push(route_key)
+                }
+            }
+        }
+        mi = mi + 1
+    }
+
+    return errs
+}

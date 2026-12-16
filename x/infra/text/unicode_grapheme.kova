@@ -6,9 +6,10 @@
 package x.infra.text.unicode_grapheme
 
 import std.bytes.{Bytes}
-import std.collections.{SlotKey, SlotMap, Vec}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, ArenaRef}
 import std.text.{byte_at, byte_len}
-import x.ui.effects.{io}
+import x.pal.effects.{io}
 
 pub const UNICODE_DATA_VERSION: String = "16.0.0"
 
@@ -285,8 +286,9 @@ pub fn count_uax29_graphemes_str(text: String) -> u32 {
     return clusters
 }
 
+@io
 pub fn collect_uax29_boundaries_str(text: String) -> Vec[u32] {
-    let out = Vec[u32].new()
+    let mut out = Vec[u32].new()
     let n = byte_len(text)
     let mut i: i64 = 0
     let mut st = Uax29State {}
@@ -308,10 +310,10 @@ pub fn collect_uax29_boundaries_str(text: String) -> Vec[u32] {
 
 @io
 pub fn segment_uax29_clusters_str(text: String) -> Vec[String] {
-    let out = Vec[String].new()
-    let mut stream = GraphemeStream.create()
-    stream.push_chunk(text, out)
-    stream.finish(out)
+    let mut out = Vec[String].new()
+    let stream = GraphemeStream.create()
+    stream.push_chunk(text, mut out)
+    stream.finish(mut out)
     stream.destroy()
     return out
 }
@@ -325,22 +327,145 @@ struct GraphemeStreamState {
     utf8_need: i64 = 0,
 }
 
+impl GraphemeStreamState {
+    fn decode_utf8_buf(self) -> u32 {
+        let s = self.utf8_buf.as_slice()
+        let n = s.len()
+        if n <= 0 { return 0 }
+        let b0 = builtin.lossy_to[u32](s[0])
+        if n == 1 {
+            return if b0 < 0x80 { b0 } else { 0xFFFD }
+        }
+        if n == 2 {
+            let b1 = builtin.lossy_to[u32](s[1])
+            if (b1 & 0xC0) != 0x80 { return 0xFFFD }
+            let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+            return if cp >= 0x80 { cp } else { 0xFFFD }
+        }
+        if n == 3 {
+            let b1 = builtin.lossy_to[u32](s[1])
+            let b2 = builtin.lossy_to[u32](s[2])
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return 0xFFFD }
+            let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) { return 0xFFFD }
+            return cp
+        }
+        if n == 4 {
+            let b1 = builtin.lossy_to[u32](s[1])
+            let b2 = builtin.lossy_to[u32](s[2])
+            let b3 = builtin.lossy_to[u32](s[3])
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return 0xFFFD }
+            let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+            if cp < 0x10000 || cp > 0x10FFFF { return 0xFFFD }
+            return cp
+        }
+        return 0xFFFD
+    }
+
+    fn feed_scalar_slice(mut self, cp: u32, raw_bytes: []u8, mut out_clusters: Vec[String]) -> void {
+        let gcb = classify_gcb(cp)
+        let (is_break, next_uax) = step_uax29(self.uax_state, gcb)
+        if is_break && self.pending_cluster.len() > 0 {
+            if let Ok(s) = self.pending_cluster.to_str() {
+                out_clusters.push(s)
+            }
+            self.pending_cluster.clear()
+        }
+        self.pending_cluster.append_bytes(raw_bytes) catch {}
+        self.uax_state = next_uax
+    }
+
+    fn feed_utf8_buf(mut self, cp: u32, mut out_clusters: Vec[String]) -> void {
+        let gcb = classify_gcb(cp)
+        let (is_break, next_uax) = step_uax29(self.uax_state, gcb)
+        if is_break && self.pending_cluster.len() > 0 {
+            if let Ok(s) = self.pending_cluster.to_str() {
+                out_clusters.push(s)
+            }
+            self.pending_cluster.clear()
+        }
+        let n = self.utf8_buf.len()
+        let mut k: i64 = 0
+        while k < n {
+            let b = self.utf8_buf.at(k) ?? 0
+            self.pending_cluster.push_byte(b) catch {}
+            k += 1
+        }
+        self.uax_state = next_uax
+    }
+
+    fn feed_fffd(mut self, mut out_clusters: Vec[String]) -> void {
+        let rep: [3]u8 = [0xEF, 0xBF, 0xBD]
+        self.feed_scalar_slice(0xFFFD, rep[0..3], mut out_clusters)
+    }
+
+    fn push_byte_one(mut self, b: u8, mut out_clusters: Vec[String]) -> bool {
+        if self.utf8_need == 0 {
+            let need = GraphemeStream.utf8_seq_len(b)
+            self.utf8_buf.clear()
+            self.utf8_buf.push_byte(b) catch {}
+            if need == 1 {
+                let cp = self.decode_utf8_buf()
+                self.feed_utf8_buf(cp, mut out_clusters)
+                self.utf8_buf.clear()
+            } else {
+                self.utf8_need = need
+            }
+            return true
+        }
+        if (b & 0xC0) != 0x80 {
+            self.feed_fffd(mut out_clusters)
+            self.utf8_buf.clear()
+            self.utf8_need = 0
+            return false
+        }
+        self.utf8_buf.push_byte(b) catch {}
+        if self.utf8_buf.len() >= self.utf8_need {
+            let cp = self.decode_utf8_buf()
+            self.feed_utf8_buf(cp, mut out_clusters)
+            self.utf8_buf.clear()
+            self.utf8_need = 0
+        }
+        return true
+    }
+
+    fn finish_inner(mut self, mut out_clusters: Vec[String]) -> void {
+        if self.utf8_need > 0 && self.utf8_buf.len() > 0 {
+            self.feed_fffd(mut out_clusters)
+            self.utf8_buf.clear()
+            self.utf8_need = 0
+        }
+        if self.pending_cluster.len() > 0 {
+            if let Ok(s) = self.pending_cluster.to_str() {
+                out_clusters.push(s)
+            }
+            self.pending_cluster.clear()
+        }
+        self.uax_state = Uax29State {}
+    }
+}
+
 pub struct GraphemeStream {
-    store: SlotMap[GraphemeStreamState],
-    key: SlotKey,
+    arena: ArenaMgr,
+    ptr: *mut GraphemeStreamState,
 }
 
 impl GraphemeStream {
     @io
     pub fn create() -> GraphemeStream {
-        let pc = Bytes.owned_with_capacity(32) catch { assert(false); return GraphemeStream.create() }
-        let ub = Bytes.owned_with_capacity(8) catch { pc.destroy(); assert(false); return GraphemeStream.create() }
-        let store = SlotMap[GraphemeStreamState].with_capacity(1)
-        let key = store.insert(GraphemeStreamState {
-            pending_cluster: pc,
-            utf8_buf: ub,
-        })
-        return GraphemeStream { store: store, key: key }
+        let arena = ArenaMgr.new(sizeof[GraphemeStreamState]() + 1024)
+        let r = ArenaRef[GraphemeStreamState].new(arena) ?? {
+            assert(false)
+            return GraphemeStream { arena: arena, ptr: unsafe { ptr.from_addr[*mut GraphemeStreamState](0) } }
+        }
+        let p = unsafe { ptr.from_addr[*mut GraphemeStreamState](r.address()) }
+        unsafe {
+            *p = GraphemeStreamState {
+                pending_cluster: Bytes.with_capacity(32),
+                utf8_buf: Bytes.with_capacity(8),
+            }
+        }
+        return GraphemeStream { arena: arena, ptr: p }
     }
 
     @pure
@@ -355,181 +480,45 @@ impl GraphemeStream {
         return 1
     }
 
-    fn decode_buf_scalar(buf: Bytes) -> u32 {
-        let n = buf.len()
-        if n <= 0 { return 0 }
-        let b0 = builtin.lossy_to[u32](buf.at(0) ?? 0)
-        if n == 1 {
-            return if b0 < 0x80 { b0 } else { 0xFFFD }
-        }
-        if n == 2 {
-            let b1 = builtin.lossy_to[u32](buf.at(1) ?? 0)
-            if (b1 & 0xC0) != 0x80 { return 0xFFFD }
-            let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
-            return if cp >= 0x80 { cp } else { 0xFFFD }
-        }
-        if n == 3 {
-            let b1 = builtin.lossy_to[u32](buf.at(1) ?? 0)
-            let b2 = builtin.lossy_to[u32](buf.at(2) ?? 0)
-            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return 0xFFFD }
-            let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
-            if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) { return 0xFFFD }
-            return cp
-        }
-        if n == 4 {
-            let b1 = builtin.lossy_to[u32](buf.at(1) ?? 0)
-            let b2 = builtin.lossy_to[u32](buf.at(2) ?? 0)
-            let b3 = builtin.lossy_to[u32](buf.at(3) ?? 0)
-            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return 0xFFFD }
-            let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
-            if cp < 0x10000 || cp > 0x10FFFF { return 0xFFFD }
-            return cp
-        }
-        return 0xFFFD
-    }
-
-    fn feed_scalar(st: GraphemeStreamState, cp: u32, raw_bytes: Bytes, out_clusters: Vec[String]) -> GraphemeStreamState {
-        let gcb = classify_gcb(cp)
-        let (is_break, next_uax) = step_uax29(st.uax_state, gcb)
-        if is_break && st.pending_cluster.len() > 0 {
-            if let Ok(s) = st.pending_cluster.to_str() {
-                out_clusters.push(s)
-            }
-            st.pending_cluster.clear()
-        }
-        st.pending_cluster.append_bytes(raw_bytes) catch {}
-        return GraphemeStreamState {
-            uax_state: next_uax,
-            pending_cluster: st.pending_cluster,
-            utf8_buf: st.utf8_buf,
-            utf8_need: st.utf8_need,
-        }
-    }
-
     @io
-    pub fn push_bytes(self, chunk: Bytes, out_clusters: Vec[String]) -> void {
-        let mut st = self.store.get(self.key) ?? { return }
-        let n = chunk.len()
+    pub fn push_bytes(self, chunk: Bytes, mut out_clusters: Vec[String]) -> void {
+        if builtin.addr(self.ptr) == 0 { return }
+        let s = chunk.as_slice()
+        let n = s.len()
         let mut i: i64 = 0
         while i < n {
-            let b = chunk.at(i) ?? 0
-            if st.utf8_need == 0 {
-                let need = GraphemeStream.utf8_seq_len(b)
-                st.utf8_buf.clear()
-                st.utf8_buf.push_byte(b) catch {}
-                if need == 1 {
-                    let cp = GraphemeStream.decode_buf_scalar(st.utf8_buf)
-                    st = GraphemeStream.feed_scalar(st, cp, st.utf8_buf, out_clusters)
-                    st.utf8_buf.clear()
-                } else {
-                    st.utf8_need = need
-                }
+            let b = s[i]
+            if unsafe { (*self.ptr).push_byte_one(b, mut out_clusters) } {
                 i += 1
-            } else {
-                if (b & 0xC0) != 0x80 {
-                    if let Ok(rep) = Bytes.with_capacity(3) {
-                        rep.push_byte(0xEF) catch {}
-                        rep.push_byte(0xBF) catch {}
-                        rep.push_byte(0xBD) catch {}
-                        st = GraphemeStream.feed_scalar(st, 0xFFFD, rep, out_clusters)
-                        rep.destroy()
-                    }
-                    st.utf8_buf.clear()
-                    st.utf8_need = 0
-                } else {
-                    st.utf8_buf.push_byte(b) catch {}
-                    if st.utf8_buf.len() >= st.utf8_need {
-                        let cp = GraphemeStream.decode_buf_scalar(st.utf8_buf)
-                        st = GraphemeStream.feed_scalar(st, cp, st.utf8_buf, out_clusters)
-                        st.utf8_buf.clear()
-                        st.utf8_need = 0
-                    }
-                    i += 1
-                }
             }
         }
-        let _ = self.store.set(self.key, st)
     }
 
     @io
-    pub fn push_chunk(self, chunk: String, out_clusters: Vec[String]) -> void {
-        let mut st = self.store.get(self.key) ?? { return }
+    pub fn push_chunk(self, chunk: String, mut out_clusters: Vec[String]) -> void {
+        if builtin.addr(self.ptr) == 0 { return }
         let n = byte_len(chunk)
         let mut i: i64 = 0
         while i < n {
             let b = builtin.lossy_to[u8](byte_at(chunk, i))
-            if st.utf8_need == 0 {
-                let need = GraphemeStream.utf8_seq_len(b)
-                st.utf8_buf.clear()
-                st.utf8_buf.push_byte(b) catch {}
-                if need == 1 {
-                    let cp = GraphemeStream.decode_buf_scalar(st.utf8_buf)
-                    st = GraphemeStream.feed_scalar(st, cp, st.utf8_buf, out_clusters)
-                    st.utf8_buf.clear()
-                } else {
-                    st.utf8_need = need
-                }
+            if unsafe { (*self.ptr).push_byte_one(b, mut out_clusters) } {
                 i += 1
-            } else {
-                if (b & 0xC0) != 0x80 {
-                    if let Ok(rep) = Bytes.with_capacity(3) {
-                        rep.push_byte(0xEF) catch {}
-                        rep.push_byte(0xBF) catch {}
-                        rep.push_byte(0xBD) catch {}
-                        st = GraphemeStream.feed_scalar(st, 0xFFFD, rep, out_clusters)
-                        rep.destroy()
-                    }
-                    st.utf8_buf.clear()
-                    st.utf8_need = 0
-                } else {
-                    st.utf8_buf.push_byte(b) catch {}
-                    if st.utf8_buf.len() >= st.utf8_need {
-                        let cp = GraphemeStream.decode_buf_scalar(st.utf8_buf)
-                        st = GraphemeStream.feed_scalar(st, cp, st.utf8_buf, out_clusters)
-                        st.utf8_buf.clear()
-                        st.utf8_need = 0
-                    }
-                    i += 1
-                }
             }
         }
-        let _ = self.store.set(self.key, st)
     }
 
     @io
-    pub fn finish(self, out_clusters: Vec[String]) -> void {
-        let mut st = self.store.get(self.key) ?? { return }
-        if st.utf8_need > 0 && st.utf8_buf.len() > 0 {
-            if let Ok(rep) = Bytes.with_capacity(3) {
-                rep.push_byte(0xEF) catch {}
-                rep.push_byte(0xBF) catch {}
-                rep.push_byte(0xBD) catch {}
-                st = GraphemeStream.feed_scalar(st, 0xFFFD, rep, out_clusters)
-                rep.destroy()
-            }
-            st.utf8_buf.clear()
-            st.utf8_need = 0
-        }
-        if st.pending_cluster.len() > 0 {
-            if let Ok(s) = st.pending_cluster.to_str() {
-                out_clusters.push(s)
-            }
-            st.pending_cluster.clear()
-        }
-        st.uax_state = Uax29State {}
-        let _ = self.store.set(self.key, st)
+    pub fn finish(self, mut out_clusters: Vec[String]) -> void {
+        if builtin.addr(self.ptr) == 0 { return }
+        unsafe { (*self.ptr).finish_inner(mut out_clusters) }
     }
 
     @io
     pub fn destroy(self) -> void {
-        if let Some(st) = self.store.remove(self.key) {
-            let pc = st.pending_cluster
-            let ub = st.utf8_buf
-            pc.destroy()
-            ub.destroy()
+        if builtin.addr(self.ptr) != 0 {
+            unsafe { builtin.drop_in_place[GraphemeStreamState](*self.ptr) }
         }
-        let store = self.store
-        store.destroy()
+        self.arena.destroy()
     }
 }
 

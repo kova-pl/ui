@@ -1,0 +1,393 @@
+//! Rendering-independent Application MCP Host core types, security context,
+//! monotonic deadlines, cooperative cancellation, budgets, and audit events.
+//!
+//! Zero GUI, renderer, GPU, `SimAgentSession`, or database driver dependencies.
+package x.app.mcp.types
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.sync.{Mutex}
+import std.text.{byte_at, byte_len, byte_slice}
+import std.time.{MonoInstant}
+
+pub const MCP_PROTOCOL_2026_07_28: String = "2026-07-28"
+pub const MCP_PROTOCOL_LEGACY_2025_06_18: String = "2025-06-18"
+
+// Standard JSON-RPC 2.0 & MCP protocol error codes (distinct from actionable business errors).
+pub const MCP_ERR_PARSE: i64 = -32700
+pub const MCP_ERR_INVALID_REQUEST: i64 = -32600
+pub const MCP_ERR_METHOD_NOT_FOUND: i64 = -32601
+pub const MCP_ERR_INVALID_PARAMS: i64 = -32602
+pub const MCP_ERR_INTERNAL: i64 = -32603
+
+pub const MCP_ERR_UNAUTHORIZED: i64 = -32001
+pub const MCP_ERR_NOT_INITIALIZED: i64 = -32002
+pub const MCP_ERR_FORBIDDEN: i64 = -32003
+pub const MCP_ERR_APPROVAL_REQUIRED: i64 = -32004
+pub const MCP_ERR_DEADLINE_EXCEEDED: i64 = -32008
+pub const MCP_ERR_CANCELLED: i64 = -32009
+pub const MCP_ERR_META_MISMATCH: i64 = -32010
+pub const MCP_ERR_INVALID_ORIGIN: i64 = -32011
+
+pub enum ProtocolProfile {
+    Modern2026_07_28,
+    Legacy2025_06_18,
+}
+
+pub enum EffectKind {
+    Read,
+    Write,
+}
+
+pub enum TrustOrigin {
+    Bootstrap,
+    StdioCredentials,
+    HttpAuth,
+}
+
+/// Trusted caller identity established ONLY by bootstrap / stdio credentials / HTTP auth.
+/// Request payload fields (`actor`, `admin`, `approved`) never establish or elevate identity.
+pub struct Principal {
+    pub subject: String,
+    pub audience: String,
+    pub scopes: Vec[String],
+    pub origin: TrustOrigin,
+}
+
+impl Principal {
+    pub fn create(subject: String, audience: String, scopes: Vec[String], origin: TrustOrigin) -> Principal {
+        return Principal {
+            subject: subject,
+            audience: audience,
+            scopes: scopes,
+            origin: origin,
+        }
+    }
+
+    pub fn has_scope(self, required: String) -> bool {
+        if required == "" { return true }
+        let mut i: i64 = 0
+        while i < self.scopes.len() {
+            let s = self.scopes.index_get(i)
+            if s == required || s == "*" { return true }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn clone_scopes(self) -> Vec[String] {
+        let out = Vec[String].with_capacity(self.scopes.len())
+        let mut i: i64 = 0
+        while i < self.scopes.len() {
+            out.push(self.scopes.index_get(i))
+            i += 1
+        }
+        return out
+    }
+}
+
+pub struct CallBudget {
+    pub max_rows: i64 = 200,
+    pub max_bytes: i64 = 65536,
+    pub default_timeout_ms: i64 = 5000,
+    pub max_timeout_ms: i64 = 30000,
+}
+
+impl CallBudget {
+    pub fn defaults() -> CallBudget {
+        return CallBudget {
+            max_rows: 200,
+            max_bytes: 65536,
+            default_timeout_ms: 5000,
+            max_timeout_ms: 30000,
+        }
+    }
+}
+
+struct CancelState {
+    cancelled: bool,
+    reason: String,
+}
+
+/// Shared cooperative cancellation flag bound to a single request's ownership.
+/// Cancellation propagates to request execution without inferring business rollback.
+pub struct CancelFlag {
+    state: Mutex[CancelState],
+}
+
+impl CancelFlag {
+    @io
+    pub fn create() -> CancelFlag {
+        return CancelFlag {
+            state: Mutex[CancelState].new(CancelState { cancelled: false, reason: "" }),
+        }
+    }
+
+    @io
+    pub fn cancel(self, reason: String) -> void {
+        let cur = self.state.get()
+        if !cur.cancelled {
+            self.state.set(CancelState { cancelled: true, reason: reason })
+        }
+    }
+
+    @io
+    pub fn is_cancelled(self) -> bool {
+        return self.state.get().cancelled
+    }
+
+    @io
+    pub fn reason(self) -> String {
+        return self.state.get().reason
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        self.state.destroy()
+    }
+}
+
+@io
+pub fn mcp_monotonic_now_ns() -> i64 {
+    return MonoInstant.now().mono_ns
+}
+
+/// Compute a monotonic deadline where a client-requested timeout can ONLY shorten
+/// the server's remaining budget, never expand it.
+pub fn compute_deadline_ns(now_ns: i64, budget: CallBudget, client_timeout_ms: Option[i64]) -> i64 {
+    let mut server_ms = budget.default_timeout_ms
+    if server_ms > budget.max_timeout_ms { server_ms = budget.max_timeout_ms }
+    if server_ms < 0 { server_ms = 0 }
+
+    let mut effective_ms = server_ms
+    if let Some(req_ms) = client_timeout_ms {
+        if req_ms <= 0 {
+            effective_ms = 0
+        } else if req_ms < effective_ms {
+            effective_ms = req_ms
+        }
+    }
+    let delta_ns = effective_ms * 1000000
+    if delta_ns > 9223372036854775807 - now_ns {
+        return 9223372036854775807
+    }
+    return now_ns + delta_ns
+}
+
+pub struct McpError {
+    pub code: i64,
+    pub kind: String,
+    pub message: String,
+    pub data_json: String,
+}
+
+impl McpError {
+    pub fn create(code: i64, kind: String, message: String, data_json: String) -> McpError {
+        return McpError { code: code, kind: kind, message: message, data_json: data_json }
+    }
+
+    pub fn parse_error(msg: String) -> McpError {
+        return McpError.create(MCP_ERR_PARSE, "parseError", msg, "")
+    }
+
+    pub fn invalid_request(msg: String) -> McpError {
+        return McpError.create(MCP_ERR_INVALID_REQUEST, "invalidRequest", msg, "")
+    }
+
+    pub fn method_not_found(msg: String) -> McpError {
+        return McpError.create(MCP_ERR_METHOD_NOT_FOUND, "methodNotFound", msg, "")
+    }
+
+    pub fn invalid_params(msg: String) -> McpError {
+        return McpError.create(MCP_ERR_INVALID_PARAMS, "invalidParams", msg, "")
+    }
+
+    pub fn unauthorized(msg: String) -> McpError {
+        return McpError.create(MCP_ERR_UNAUTHORIZED, "unauthorized", msg, "")
+    }
+
+    pub fn forbidden(msg: String) -> McpError {
+        return McpError.create(MCP_ERR_FORBIDDEN, "forbidden", msg, "")
+    }
+
+    pub fn approval_required(msg: String) -> McpError {
+        return McpError.create(MCP_ERR_APPROVAL_REQUIRED, "approvalRequired", msg, "")
+    }
+
+    pub fn deadline_exceeded(msg: String) -> McpError {
+        return McpError.create(MCP_ERR_DEADLINE_EXCEEDED, "deadlineExceeded", msg, "")
+    }
+
+    pub fn cancelled(msg: String) -> McpError {
+        return McpError.create(MCP_ERR_CANCELLED, "cancelled", msg, "")
+    }
+
+    pub fn meta_mismatch(msg: String) -> McpError {
+        return McpError.create(MCP_ERR_META_MISMATCH, "metaMismatch", msg, "")
+    }
+
+    pub fn invalid_origin(msg: String) -> McpError {
+        return McpError.create(MCP_ERR_INVALID_ORIGIN, "invalidOrigin", msg, "")
+    }
+
+    pub fn not_initialized(msg: String) -> McpError {
+        return McpError.create(MCP_ERR_NOT_INITIALIZED, "notInitialized", msg, "")
+    }
+}
+
+pub struct CallContext {
+    pub request_id: String,
+    pub principal: Principal,
+    pub profile: ProtocolProfile,
+    pub started_ns: i64,
+    pub deadline_ns: i64,
+    pub budget: CallBudget,
+    pub cancel: CancelFlag,
+    /// Optional out-of-band approval token passed to the application write hook.
+    /// Never trusted on its own; only the application's WriteApprovalHook validates it.
+    pub approval_token: String,
+}
+
+impl CallContext {
+    pub fn remaining_ns(self, now_ns: i64) -> i64 {
+        if now_ns >= self.deadline_ns { return 0 }
+        return self.deadline_ns - now_ns
+    }
+
+    pub fn is_expired(self, now_ns: i64) -> bool {
+        return now_ns >= self.deadline_ns
+    }
+
+    @io
+    pub fn is_cancelled(self) -> bool {
+        return self.cancel.is_cancelled()
+    }
+
+    @io
+    pub fn check_active(self, now_ns: i64) -> Result[void, McpError] {
+        if self.cancel.is_cancelled() {
+            let r = self.cancel.reason()
+            let msg = if r == "" { "request cancelled" } else { "request cancelled: " + r }
+            return Err(McpError.cancelled(msg))
+        }
+        if now_ns >= self.deadline_ns {
+            return Err(McpError.deadline_exceeded("request deadline exceeded"))
+        }
+        return Ok(void)
+    }
+}
+
+/// Application-level write intent passed to the WriteApprovalHook / ChangeSet policy.
+pub struct MutationIntent {
+    pub tool_name: String,
+    pub namespace: String,
+    pub principal_subject: String,
+    pub arguments_json: String,
+    pub approval_token: String,
+    pub request_id: String,
+}
+
+pub enum ApprovalDecision {
+    Allow,
+    RequireApproval(String),
+    Deny(String),
+}
+
+pub struct ToolSpec {
+    pub namespace: String,
+    pub name: String,
+    pub description: String,
+    pub effect: EffectKind,
+    pub required_scope: String,
+    pub input_schema_json: String,
+    pub output_schema_json: String,
+    pub result_type: String,
+}
+
+impl ToolSpec {
+    pub fn full_name(self) -> String {
+        if self.namespace == "" { return self.name }
+        return self.namespace + "." + self.name
+    }
+
+    pub fn effect_name(self) -> String {
+        return match self.effect {
+            .Read => "read",
+            .Write => "write",
+        }
+    }
+}
+
+pub struct ToolOutput {
+    pub result_type: String,
+    pub structured_json: String,
+    pub text: String,
+    pub is_error: bool,
+    pub row_count: i64,
+    pub truncated: bool,
+    pub truncation_reason: String,
+}
+
+impl ToolOutput {
+    pub fn ok(result_type: String, structured_json: String, text: String, row_count: i64) -> ToolOutput {
+        return ToolOutput {
+            result_type: result_type,
+            structured_json: structured_json,
+            text: text,
+            is_error: false,
+            row_count: row_count,
+            truncated: false,
+            truncation_reason: "",
+        }
+    }
+
+    pub fn business_error(code: String, message: String, actionable: String, retryable: bool) -> ToolOutput {
+        let retry_str = if retryable { "true" } else { "false" }
+        let structured = "{\"code\":\"" + escape_json_str(code) +
+            "\",\"message\":\"" + escape_json_str(message) +
+            "\",\"actionable\":\"" + escape_json_str(actionable) +
+            "\",\"retryable\":" + retry_str + "}"
+        return ToolOutput {
+            result_type: "application/vnd.kova.error+json",
+            structured_json: structured,
+            text: message,
+            is_error: true,
+            row_count: 0,
+            truncated: false,
+            truncation_reason: "",
+        }
+    }
+}
+
+pub struct AuditEvent {
+    pub request_id: String,
+    pub principal: String,
+    pub method: String,
+    pub tool_name: String,
+    pub effect: EffectKind,
+    pub outcome: String,
+    pub error_code: i64,
+    pub duration_us: i64,
+    pub row_count: i64,
+    pub byte_count: i64,
+    pub truncated: bool,
+}
+
+pub fn escape_json_str(input: String) -> String {
+    let n = byte_len(input)
+    let buf = Bytes.with_capacity(n + 16) catch { return "" }
+    defer buf.destroy()
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(input, i)
+        if b == 34 { buf.append_str("\\\"") catch { return "" } }
+        else if b == 92 { buf.append_str("\\\\") catch { return "" } }
+        else if b == 10 { buf.append_str("\\n") catch { return "" } }
+        else if b == 13 { buf.append_str("\\r") catch { return "" } }
+        else if b == 9 { buf.append_str("\\t") catch { return "" } }
+        else if b >= 0 && b < 32 { buf.push_byte(32) catch { return "" } }
+        else { buf.push_byte(builtin.lossy_to[u8](b)) catch { return "" } }
+        i += 1
+    }
+    return buf.to_str() catch { "" }
+}

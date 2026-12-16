@@ -1,0 +1,427 @@
+//! Bundle and artifact output helpers for the UI lowerer.
+
+package x.tooling.lowerer_emit
+
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_u64}
+import x.pal.sys.{
+    alloc_cstr, fs_copy, fs_is_file, fs_mkdir_p, fs_read_text, fs_write_bytes_ptr,
+    fs_write_text, slice_bytes_exact, kova_pal_calloc, kova_pal_free, kova_pal_fs_read_file
+}
+import x.tooling.ui_check.{path_join}
+import x.view_backend.kview_verifier.{
+    SignalCodecEntry, ViewHostRegistry, verify_kview_module, verify_kview_module_with_sidecar
+}
+import x.view_backend.kview_wire.{
+    KviewAgentArtifact, KviewEncodeOptions, encode_kview_agent_artifact,
+    encode_kview_module, encode_kview_module_default, read_kview_module_view
+}
+import x.view_backend.view_hir.{
+    CHILD_EACH, CHILD_WHEN, CODEC_BOOL, CODEC_SIGNAL_HANDLE8, CODEC_U32,
+    EXPR_READ_SIGNAL, ExprInstruction, Literal, PROP_SHADER_SOURCE, ROLE_EVENT_VOID,
+    UI_STATE_SCHEMAS_SCHEMA, ViewHirUnit, open_str, parse_json_doc, parse_view_hir_json,
+    property_schema, serialize_view_hir_json, str_byte, validate_json_bytes, view_hir_units_equal
+}
+
+pub struct EmitOutcome {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub view_hir_jsonl: String,
+    pub state_schemas_jsonl: String,
+}
+
+fn infer_unit_host_registry(unit: ViewHirUnit) -> (ViewHostRegistry, bool) {
+    let mut reg = ViewHostRegistry.for_unit(unit)
+    let sig_codecs = HashMap[u32, u16].new()
+
+    let mut ti: i64 = 0
+    while ti < unit.templates.len() {
+        let Some(vt) = unit.templates.get(ti) else { break }
+        let mut ni: i64 = 0
+        while ni < vt.nodes.len() {
+            let Some(nd) = vt.nodes.get(ni) else { break }
+            let mut ri: i64 = 0
+            while ri < nd.rx_bindings.len() {
+                let Some(rx) = nd.rx_bindings.get(ri) else { break }
+                if rx.expression.len() == 1 {
+                    let inst = rx.expression.get(0) ?? ExprInstruction { op: 0, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: 0 }
+                    if inst.op == EXPR_READ_SIGNAL {
+                        match property_schema(rx.property_id) {
+                            Some(ps) => { let _ = sig_codecs.insert(inst.import_idx, ps.codec_id) },
+                            None => {},
+                        }
+                    }
+                }
+                ri = ri + 1
+            }
+            let mut ci: i64 = 0
+            while ci < nd.children.len() {
+                let Some(cb) = nd.children.get(ci) else { break }
+                if (cb.kind == CHILD_WHEN || cb.kind == CHILD_EACH) && cb.expression.len() == 1 {
+                    let inst = cb.expression.get(0) ?? ExprInstruction { op: 0, value: Literal { codec_id: 0, bits: 0, text: "" }, import_idx: 0 }
+                    if inst.op == EXPR_READ_SIGNAL {
+                        let c = if cb.kind == CHILD_WHEN { CODEC_BOOL } else { CODEC_U32 }
+                        let _ = sig_codecs.insert(inst.import_idx, c)
+                    }
+                }
+                ci = ci + 1
+            }
+            ni = ni + 1
+        }
+        ti = ti + 1
+    }
+
+    let mut all_known = true
+    let mut fi: i64 = 0
+    while fi < unit.field_imports.len() {
+        let Some(f) = unit.field_imports.get(fi) else { break }
+        if f.codec_id == CODEC_SIGNAL_HANDLE8 {
+            match sig_codecs.get(builtin.lossy_to[u32](fi)) {
+                Some(sc) => {
+                    reg.signal_value_codecs.push(SignalCodecEntry {
+                        owner_type_id: f.owner_type_id,
+                        field_id: f.field_id,
+                        codec_id: sc,
+                    })
+                },
+                None => { all_known = false },
+            }
+        }
+        fi = fi + 1
+    }
+    let mut cbi: i64 = 0
+    while cbi < unit.callback_imports.len() {
+        let Some(cb) = unit.callback_imports.get(cbi) else { break }
+        if cb.role != ROLE_EVENT_VOID && cb.role != 3 {
+            all_known = false
+        }
+        cbi = cbi + 1
+    }
+    return (reg, all_known)
+}
+
+fn line_is_blank(s: String, start: i64, end: i64) -> bool {
+    let c = open_str(s)
+    let mut i = start
+    while i < end {
+        let ch = str_byte(c, i)
+        if ch != 32 && ch != 9 && ch != 13 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+@io
+pub fn emit_round_trip_view_hir_jsonl_file(jsonl_path: String) -> bool {
+    let Some(contents) = fs_read_text(jsonl_path) else { return false }
+    match validate_json_bytes(contents) {
+        Ok(_) => {},
+        Err(_) => { return false },
+    }
+    let c = open_str(contents)
+    let mut pos: i64 = 0
+    let mut record_count: i64 = 0
+    while pos < c.len {
+        let start = pos
+        let mut nl = pos
+        while nl < c.len && str_byte(c, nl) != 10 { nl = nl + 1 }
+        pos = if nl < c.len { nl + 1 } else { c.len }
+        if line_is_blank(contents, start, nl) { continue }
+        let line = slice_bytes_exact(contents, start, nl)
+        let doc = match parse_json_doc(line) {
+            Ok(d) => d,
+            Err(_) => { return false },
+        }
+        if doc.text(doc.at(doc.root, "schema")) == UI_STATE_SCHEMAS_SCHEMA {
+            record_count = record_count + 1
+            continue
+        }
+        let unit = match parse_view_hir_json(line) {
+            Ok(u) => u,
+            Err(_) => { return false },
+        }
+        let re_serialized = match serialize_view_hir_json(unit) {
+            Ok(s) => s,
+            Err(_) => { return false },
+        }
+        let reparsed = match parse_view_hir_json(re_serialized) {
+            Ok(u2) => u2,
+            Err(_) => { return false },
+        }
+        if !view_hir_units_equal(reparsed, unit) {
+            return false
+        }
+        let (reg, can_full_verify) = infer_unit_host_registry(unit)
+        if unit.agent_descriptors.is_empty() {
+            let wire = match encode_kview_module_default(unit) {
+                Ok(bs) => bs,
+                Err(_) => { return false },
+            }
+            match read_kview_module_view(wire) {
+                Ok(_) => {},
+                Err(_) => { return false },
+            }
+            if can_full_verify {
+                let ver = verify_kview_module(wire, reg, false)
+                if !ver.ok() { return false }
+            }
+        } else {
+            let art = match encode_kview_agent_artifact(unit, KviewEncodeOptions.default_opts()) {
+                Ok(a) => a,
+                Err(_) => { return false },
+            }
+            match read_kview_module_view(art.view) {
+                Ok(_) => {},
+                Err(_) => { return false },
+            }
+            if can_full_verify {
+                let ver = verify_kview_module_with_sidecar(art.view, reg, false, art.sidecar)
+                if !ver.ok() { return false }
+            }
+        }
+        record_count = record_count + 1
+    }
+    return record_count > 0
+}
+
+// Compare raw KVW1 bytes, including NULs. An identical artifact keeps its
+// mtime. Preserve normal bundle permissions for new and changed files.
+@io
+pub fn emit_publish_kview(path: String, move data: Vec[u8]) -> Result[bool, String] {
+    let cp = alloc_cstr(path)
+    if cp == 0 { return Err("path allocation failed") }
+    defer unsafe { kova_pal_free(cp) }
+    let len_box = unsafe { kova_pal_calloc(1, 8) }
+    if len_box == 0 { return Err("length allocation failed") }
+    defer unsafe { kova_pal_free(len_box) }
+    let old = unsafe { kova_pal_fs_read_file(cp, len_box) }
+    if old != 0 {
+        defer unsafe { kova_pal_free(old) }
+        let size = unsafe { ptr_load[usize](builtin.lossy_to[i64](len_box), 0) }
+        if size == builtin.lossy_to[usize](data.len()) {
+            let mut j: i64 = 0
+            while j < data.len() {
+                let b = unsafe { ptr_load[u8](builtin.lossy_to[i64](old), j) }
+                if b != data.index_get(j) { break }
+                j += 1
+            }
+            if j == data.len() { return Ok(false) }
+        }
+    }
+    let n = data.len()
+    let alloc_sz = if n > 0 { builtin.lossy_to[usize](n) } else { 1 }
+    let buf = unsafe { kova_pal_calloc(alloc_sz, 1) }
+    if buf == 0 { return Err("buffer allocation failed") }
+    let mut i: i64 = 0
+    while i < n {
+        let b = data.get(i) ?? 0
+        unsafe { ptr_store[u8](builtin.lossy_to[i64](buf.wrapping_add(builtin.lossy_to[usize](i))), 0, b) }
+        i = i + 1
+    }
+    let ok = fs_write_bytes_ptr(path, buf, builtin.lossy_to[usize](n), false)
+    unsafe { kova_pal_free(buf) }
+    if !ok { return Err("write failed") }
+    return Ok(true)
+}
+
+fn find_web_runtime_file(repo_root: String, discover_roots: fn() -> Vec[String], filename: String) -> String {
+    let rel = "web/runtime/" + filename
+    if repo_root != "" {
+        let p = path_join(repo_root, rel)
+        if fs_is_file(p) { return p }
+    }
+    if fs_is_file(rel) { return rel }
+    // Creating the bundle directory can make a source ancestor qualify as a UI root.
+    let roots = discover_roots()
+    let mut i: i64 = 0
+    while i < roots.len() {
+        let r = roots.get(i) ?? ""
+        let p = path_join(r, rel)
+        if fs_is_file(p) { return p }
+        i = i + 1
+    }
+    return ""
+}
+
+@io
+pub fn emit_web_bundle(
+    views: Vec[ViewHirUnit], target_dir: String, repo_root: String,
+    discover_roots: fn() -> Vec[String], view_hir_jsonl: String, state_schemas_jsonl: String,
+) -> EmitOutcome {
+    // Sort views by view_id ascending matching std::map<uint64_t, WebView> in ui_build.cpp
+    let ordered_views = views.clone()
+    ordered_views.sort_by(|a: ViewHirUnit, b: ViewHirUnit| -> bool {
+        return a.view_id < b.view_id
+    })
+
+    let mut has_shader = false
+    let mut i: i64 = 0
+    while i < ordered_views.len() {
+        let Some(unit) = ordered_views.get(i) else { break }
+        let mut ti: i64 = 0
+        while ti < unit.templates.len() {
+            let Some(vt) = unit.templates.get(ti) else { break }
+            let mut ni: i64 = 0
+            while ni < vt.nodes.len() {
+                let Some(nd) = vt.nodes.get(ni) else { break }
+                let mut pi: i64 = 0
+                while pi < nd.props.len() {
+                    let Some(pr) = nd.props.get(pi) else { break }
+                    if pr.property_id == PROP_SHADER_SOURCE {
+                        has_shader = true
+                    }
+                    pi = pi + 1
+                }
+                ni = ni + 1
+            }
+            ti = ti + 1
+        }
+        i = i + 1
+    }
+
+    let mut artifacts = Vec[KviewAgentArtifact].with_capacity(ordered_views.len())
+    let mut artifact_ids = Vec[String].with_capacity(ordered_views.len())
+
+    i = 0
+    while i < ordered_views.len() {
+        let Some(unit) = ordered_views.get(i) else { break }
+        let enc_opts = KviewEncodeOptions.default_opts()
+
+        if unit.agent_descriptors.is_empty() {
+            match encode_kview_module(unit, enc_opts) {
+                Ok(kbytes) => {
+                    artifacts.push(KviewAgentArtifact { view: kbytes, sidecar: "" })
+                    artifact_ids.push(fmt_u64(unit.view_id))
+                },
+                Err(e) => {
+                    return EmitOutcome {
+                        exit_code: 1,
+                        stdout: "",
+                        stderr: "kova-ui: " + e + "\n",
+                        view_hir_jsonl: "",
+                        state_schemas_jsonl: "",
+                    }
+                },
+            }
+        } else {
+            match encode_kview_agent_artifact(unit, enc_opts) {
+                Ok(art) => {
+                    artifacts.push(art)
+                    artifact_ids.push(fmt_u64(unit.view_id))
+                },
+                Err(e) => {
+                    return EmitOutcome {
+                        exit_code: 1,
+                        stdout: "",
+                        stderr: "kova-ui: " + e + "\n",
+                        view_hir_jsonl: "",
+                        state_schemas_jsonl: "",
+                    }
+                },
+            }
+        }
+        i = i + 1
+    }
+
+    if !fs_mkdir_p(target_dir) {
+        return EmitOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "kova-ui: cannot create output directory " + target_dir + "\n",
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+
+    i = 0
+    while i < artifacts.len() {
+        let id_str = artifact_ids.get(i) ?? ""
+        let Some(art) = artifacts.get(i) else { break }
+        if emit_publish_kview(path_join(target_dir, id_str + ".kview"), art.view).is_err() {
+            return EmitOutcome {
+                exit_code: 1,
+                stdout: "",
+                stderr: "kova-ui: cannot write " + id_str + ".kview\n",
+                view_hir_jsonl: "",
+                state_schemas_jsonl: "",
+            }
+        }
+        if art.sidecar != "" {
+            if !fs_write_text(path_join(target_dir, id_str + ".agent.v1.json"), art.sidecar, false) {
+                return EmitOutcome {
+                    exit_code: 1,
+                    stdout: "",
+                    stderr: "kova-ui: cannot write " + id_str + ".agent.v1.json\n",
+                    view_hir_jsonl: "",
+                    state_schemas_jsonl: "",
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    if has_shader {
+        let sh_src = find_web_runtime_file(repo_root, discover_roots, "kova-ui-shader.mjs")
+        if sh_src == "" || !fs_copy(sh_src, path_join(target_dir, "kova-ui-shader.mjs")) {
+            return EmitOutcome {
+                exit_code: 1,
+                stdout: "",
+                stderr: "kova-ui: cannot copy kova-ui-shader.mjs\n",
+                view_hir_jsonl: "",
+                state_schemas_jsonl: "",
+            }
+        }
+    }
+
+    let res_src = find_web_runtime_file(repo_root, discover_roots, "kova-ui-resume.mjs")
+    if res_src == "" || !fs_copy(res_src, path_join(target_dir, "kova-ui-resume.mjs")) {
+        return EmitOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "kova-ui: cannot copy kova-ui-resume.mjs\n",
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+    let a11y_src = find_web_runtime_file(repo_root, discover_roots, "kova-ui-a11y.mjs")
+    if a11y_src == "" || !fs_copy(a11y_src, path_join(target_dir, "kova-ui-a11y.mjs")) {
+        return EmitOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "kova-ui: cannot copy kova-ui-a11y.mjs\n",
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+    let hybrid_src = find_web_runtime_file(repo_root, discover_roots, "kova-ui-hybrid.mjs")
+    if hybrid_src != "" && !fs_copy(hybrid_src, path_join(target_dir, "kova-ui-hybrid.mjs")) {
+        return EmitOutcome {
+            exit_code: 1, stdout: "", stderr: "kova-ui: cannot copy kova-ui-hybrid.mjs\n",
+            view_hir_jsonl: "", state_schemas_jsonl: "",
+        }
+    }
+    let agent_src = find_web_runtime_file(repo_root, discover_roots, "kova-ui-agent.mjs")
+    if agent_src != "" {
+        let _ = fs_copy(agent_src, path_join(target_dir, "kova-ui-agent.mjs"))
+    }
+
+    let entry_html = "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Kova UI</title><style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#0b0d10}#kova-canvas{display:block;width:100%;height:100%}</style></head><body><canvas id=\"kova-canvas\"></canvas><script type=\"module\" src=\"./kova-ui-resume.mjs\"></script></body></html>\n"
+    if !fs_write_text(path_join(target_dir, "index.html"), entry_html, false) {
+        return EmitOutcome {
+            exit_code: 1,
+            stdout: "",
+            stderr: "kova-ui: cannot write index.html\n",
+            view_hir_jsonl: "",
+            state_schemas_jsonl: "",
+        }
+    }
+
+    return EmitOutcome {
+        exit_code: 0,
+        stdout: "",
+        stderr: "",
+        view_hir_jsonl: view_hir_jsonl,
+        state_schemas_jsonl: state_schemas_jsonl,
+    }
+}

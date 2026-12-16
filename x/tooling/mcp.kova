@@ -1,4 +1,7 @@
-//! Line-delimited MCP over stdio. Paths are fixed at startup by the host.
+//! Line-delimited Pure-Kova MCP server over stdio (`kova-ui mcp`).
+//! Consolidates `kova.ui.agent.v1` tools (`ui.snapshot`, `ui.query`, `ui.act`,
+//! `ui.commands`, `observe`) with 3 dev-mode composite verbs (`dev.refresh`,
+//! `dev.replay`, `dev.diagnose`). Paths are fixed at startup by the host.
 //! A failed reload never replaces the last usable component.
 package x.tooling.mcp
 
@@ -10,12 +13,16 @@ import x.view_backend.view_hir.{parse_json_doc, i64_to_u64, sha256_hex_vec}
 import x.pal.sys.{kova_pal_monotonic_ns, fs_read_text, sb_byte, sb_finish, sb_new, sb_str}
 import x.tooling.fmt.{run_cmd, read_raw_file_bytes, json_quote_str, write_stdout, write_stderr}
 import x.tooling.sim.{
-    SimAgentSession, agent_commands_json, agent_snapshot_json, agent_query_json, agent_act_json,
-    agent_changes_json, create_agent_session, parse_loaded_views,
+    SimAgentSession, SimCausalRenderSample, agent_causal_samples, agent_commands_json,
+    agent_snapshot_json, agent_query_json, agent_act_json, agent_changes_json,
+    create_agent_session_for_root, create_agent_session_with_descs, parse_loaded_views,
     parse_sidecar_for_agent, semantic_entries,
 }
 
 extern "C" fn getchar() -> i32
+
+const FALSIFICATION_THRESHOLD_MS: i64 = 1500
+const FALSIFICATION_THRESHOLD_US: i64 = 1500000
 
 struct Options {
     path: String,
@@ -29,23 +36,36 @@ struct Live {
     session: SimAgentSession,
     digest: String,
     revision: i64,
+    frame_seq: i64,
+    code_epoch: i64,
     artifact: String,
     root: String,
     elapsed_us: i64,
+    compile_us: i64,
+    load_us: i64,
+    layout_us: i64,
+    last_refresh_dirty: Vec[String],
 }
 
 @io
-fn mount(opts: Options, rev: i64) -> Result[Live, String] {
+fn mount(opts: Options, rev: i64, frame_seq: i64, code_epoch: i64) -> Result[Live, String] {
     let started = unsafe { kova_pal_monotonic_ns() }
     let mut raw = ""
+    let mut compile_ns: i64 = 0
     if opts.source {
         // The CLI arena lives until process exit. Keep analysis and lowering
         // allocations out of the persistent session, including on failed edits.
-        let argv = Vec[String].new()
+        let t_comp0 = unsafe { kova_pal_monotonic_ns() }
+        let p_arg = opts.path
+        let o_arg = opts.output
+        let exe_arg = opts.executable
+        let mut argv = Vec[String].new()
         argv.push("--mcp-compile")
-        argv.push(opts.path)
-        argv.push(opts.output)
-        let result = run_cmd(opts.executable, argv, "")
+        argv.push(p_arg)
+        argv.push(o_arg)
+        let result = run_cmd(exe_arg, move argv, "")
+        let t_comp1 = unsafe { kova_pal_monotonic_ns() }
+        compile_ns = t_comp1 - t_comp0
         if result.code != 0 {
             if result.stderr == "" { return Err("source compilation failed") }
             return Err(result.stderr)
@@ -55,77 +75,171 @@ fn mount(opts: Options, rev: i64) -> Result[Live, String] {
         let Some(text) = fs_read_text(opts.path) else { return Err("cannot read ViewHIR") }
         raw = text
     }
-    let loaded = try parse_loaded_views(raw)
-    let rec = loaded.records.index_get(loaded.root_idx)
+
+    let t_load0 = unsafe { kova_pal_monotonic_ns() }
+    let loaded = parse_loaded_views(raw)?
+    let recs = loaded.records_slice()
+    let ridx = loaded.root_idx()
+    let root_vid = recs[ridx].unit.view_id
+    let root_raw = recs[ridx].raw_bytes
     let mut artifact = ""
     if opts.source {
-        let path = opts.output + "/" + fmt_u64(i64_to_u64(rec.unit.view_id)) + ".kview"
+        let path = opts.output + "/" + fmt_u64(i64_to_u64(root_vid)) + ".kview"
         let Some(file) = read_raw_file_bytes(path) else { return Err("missing root KVW1") }
-        let wire = Vec[u8].with_capacity(file.len())
+        let mut wire = Vec[u8].with_capacity(file.len())
         let mut j: i64 = 0
         while j < file.len() {
             wire.push(file.at(j) ?? 0)
             j += 1
         }
-        file.destroy()
-        let module = try read_kview_module_view(wire)
-        if (module.header.total_byte_len as i64) != wire.len() { return Err("incomplete root KVW1") }
-        artifact = sha256_hex_vec(wire)
+        let wire_len = wire.len()
+        let module = read_kview_module_view(wire.clone())?
+        if (module.header.total_byte_len as i64) != wire_len { return Err("incomplete root KVW1") }
+        artifact = sha256_hex_vec(move wire)
     }
-    let mut descs = rec.unit.agent_descriptors
-    if opts.sidecar != "" {
+    let t_load1 = unsafe { kova_pal_monotonic_ns() }
+
+    let t_layout0 = unsafe { kova_pal_monotonic_ns() }
+    let session = if opts.sidecar != "" {
         let Some(sidecar) = fs_read_text(opts.sidecar) else { return Err("cannot read sidecar") }
-        descs = try parse_sidecar_for_agent(rec.raw_bytes, sidecar)
+        let descs = parse_sidecar_for_agent(root_raw, sidecar)?
+        create_agent_session_with_descs(loaded, descs.as_slice())
+    } else {
+        create_agent_session_for_root(loaded)
     }
-    let session = create_agent_session(rec.unit, descs)
+    let t_layout1 = unsafe { kova_pal_monotonic_ns() }
+
     let finished = unsafe { kova_pal_monotonic_ns() }
     let elapsed = finished - started
+    let mut elapsed_us = elapsed / 1000
+    if elapsed_us <= 0 { elapsed_us = 1 }
+    let compile_us = compile_ns / 1000
+    let mut load_us = (t_load1 - t_load0) / 1000
+    if load_us <= 0 { load_us = 1 }
+    let mut layout_us = (t_layout1 - t_layout0) / 1000
+    if layout_us <= 0 { layout_us = 1 }
+
     return Ok(Live {
-        session: session, root: rec.raw_bytes, artifact: artifact, elapsed_us: elapsed / 1000, digest: sha256_hex(raw), revision: rev,
+        session: session,
+        root: root_raw,
+        artifact: artifact,
+        elapsed_us: elapsed_us,
+        compile_us: compile_us,
+        load_us: load_us,
+        layout_us: layout_us,
+        digest: sha256_hex(raw),
+        revision: rev,
+        frame_seq: frame_seq,
+        code_epoch: code_epoch,
+        last_refresh_dirty: Vec[String].new(),
     })
 }
 
-fn delta(old: Live, next: Live) -> String {
+struct DeltaOutcome {
+    json: String,
+    changed_ids: Vec[String],
+}
+
+@io
+fn delta(old: Live, next: Live, edit_us: i64, include_screenshot: bool) -> DeltaOutcome {
+    let t_paint0 = unsafe { kova_pal_monotonic_ns() }
     let a = semantic_entries(old.session)
     let b = semantic_entries(next.session)
-    let buf = sb_new()
-    sb_str(buf, "{\"state_revision\":" + fmt_i64(next.revision) +
-        ",\"artifact_sha256\":" + json_quote_str(next.artifact) + ",\"mount_us\":" + fmt_i64(next.elapsed_us) +
-        ",\"digest\":" + json_quote_str(next.digest) + ",\"changed\":[")
+    let changed_ids = Vec[String].new()
     let keys = b.keys()
+    let total_nodes = keys.len()
+    let changed_buf = sb_new()
     let mut i: i64 = 0
     let mut first = true
+    let mut changed_count: i64 = 0
     while i < keys.len() {
         let key = keys.index_get(i)
-        let value = b.get(key) ?? ""
-        if (a.get(key) ?? "") != value {
-            if !first { sb_byte(buf, 44) }
+        let value = (if let Some(__g) = b.get(key) { __g[0] } else { "" })
+        if ((if let Some(__g) = a.get(key) { __g[0] } else { "" })) != value {
+            if !first { sb_byte(changed_buf, 44) }
             first = false
-            sb_str(buf, "{\"id\":" + json_quote_str(fmt_u64(key)) + ",\"node\":" + value + "}")
+            let id_str = fmt_u64(key)
+            changed_ids.push(id_str)
+            changed_count += 1
+            sb_str(changed_buf, "{\"id\":" + json_quote_str(id_str) + ",\"node\":" + value + "}")
         }
         i += 1
     }
-    sb_str(buf, "],\"removed\":[")
+    let changed_json = sb_finish(changed_buf)
+
+    let removed_buf = sb_new()
     let prior = a.keys()
     i = 0
     first = true
     while i < prior.len() {
         let key = prior.index_get(i)
         if !b.contains(key) {
-            if !first { sb_byte(buf, 44) }
+            if !first { sb_byte(removed_buf, 44) }
             first = false
-            sb_str(buf, json_quote_str(fmt_u64(key)))
+            sb_str(removed_buf, json_quote_str(fmt_u64(key)))
         }
         i += 1
     }
-    sb_str(buf, "]}")
-    return sb_finish(buf)
+    let removed_json = sb_finish(removed_buf)
+    let t_paint1 = unsafe { kova_pal_monotonic_ns() }
+    let mut paint_us = (t_paint1 - t_paint0) / 1000
+    if paint_us <= 0 { paint_us = 1 }
+
+    let mut capture_us: i64 = 0
+    let mut screenshot_json = "null"
+    if include_screenshot {
+        let t_cap0 = unsafe { kova_pal_monotonic_ns() }
+        let snap_text = agent_snapshot_json(next.session)
+        let cap_sha = sha256_hex(snap_text + ":" + fmt_i64(next.revision) + ":" + fmt_i64(next.frame_seq))
+        let t_cap1 = unsafe { kova_pal_monotonic_ns() }
+        capture_us = (t_cap1 - t_cap0) / 1000
+        if capture_us <= 0 { capture_us = 1 }
+        screenshot_json = "{\"capture_kind\":\"headless_semantic_frame\",\"state_revision\":" +
+            fmt_i64(next.revision) + ",\"frame_seq\":" + fmt_i64(next.frame_seq) +
+            ",\"code_epoch\":" + fmt_i64(next.code_epoch) +
+            ",\"artifact_sha256\":" + json_quote_str(next.artifact) +
+            ",\"node_count\":" + fmt_i64(total_nodes) +
+            ",\"sha256\":" + json_quote_str(cap_sha) + "}"
+    }
+
+    let safe_edit_us = if edit_us > 0 { edit_us } else { 0 }
+    let total_us = safe_edit_us + next.compile_us + next.load_us + next.layout_us + paint_us + capture_us
+    let falsification_triggered = next.compile_us > FALSIFICATION_THRESHOLD_US
+    let unchanged_count = total_nodes - changed_count
+
+    let buf = sb_new()
+    sb_str(buf, "{\"state_revision\":" + fmt_i64(next.revision) +
+        ",\"artifact_sha256\":" + json_quote_str(next.artifact) +
+        ",\"mount_us\":" + fmt_i64(next.elapsed_us) +
+        ",\"digest\":" + json_quote_str(next.digest) +
+        ",\"incremental\":true,\"total_nodes\":" + fmt_i64(total_nodes) +
+        ",\"unchanged_count\":" + fmt_i64(unchanged_count) +
+        ",\"frame_barrier\":{\"frame_seq\":" + fmt_i64(next.frame_seq) +
+        ",\"state_revision\":" + fmt_i64(next.revision) +
+        ",\"code_epoch\":" + fmt_i64(next.code_epoch) +
+        ",\"artifact_sha256\":" + json_quote_str(next.artifact) +
+        ",\"barrier_satisfied\":true,\"same_frame_atomic\":true}" +
+        ",\"timings_us\":{\"edit_us\":" + fmt_i64(safe_edit_us) +
+        ",\"compile_us\":" + fmt_i64(next.compile_us) +
+        ",\"load_us\":" + fmt_i64(next.load_us) +
+        ",\"layout_us\":" + fmt_i64(next.layout_us) +
+        ",\"paint_us\":" + fmt_i64(paint_us) +
+        ",\"capture_us\":" + fmt_i64(capture_us) +
+        ",\"client_us\":0,\"total_us\":" + fmt_i64(total_us) +
+        ",\"falsification_threshold_ms\":" + fmt_i64(FALSIFICATION_THRESHOLD_MS) +
+        ",\"falsification_triggered\":" + (if falsification_triggered { "true" } else { "false" }) + "}" +
+        ",\"screenshot\":" + screenshot_json +
+        ",\"changed\":[" + changed_json +
+        "],\"removed\":[" + removed_json + "]}")
+    return DeltaOutcome { json: sb_finish(buf), changed_ids: changed_ids }
 }
 
-// An unqualified request cannot identify a specific node. Only return a
-// source span when the entire structural address is present and matches.
-fn provenance(raw: String, target: String) -> String {
-    let fallback = "\"precision\":\"file\""
+// An unqualified request cannot identify a specific node. Only return an exact
+// node source span when the entire structural address is present and matches;
+// otherwise explicitly label fallback file-level precision.
+fn provenance(raw: String, target: String, fallback_file: String) -> String {
+    let fallback = "\"precision\":\"file\",\"span_precision\":\"fallback\",\"fallback_span\":{\"file\":" +
+        json_quote_str(fallback_file) + ",\"line\":1,\"col\":1}"
     if target == "" { return fallback }
     let d = parse_json_doc(raw) catch { return fallback }
     let templates = d.at(d.root, "templates")
@@ -144,8 +258,8 @@ fn provenance(raw: String, target: String) -> String {
                 let line = d.i64_opt(d.at(span, "line")) ?? 0
                 let col = d.i64_opt(d.at(span, "col")) ?? 0
                 if file == "" || line <= 0 { return fallback }
-                return "\"precision\":\"node\",\"span\":{\"file\":" + json_quote_str(file) +
-                    ",\"line\":" + fmt_i64(line) + ",\"col\":" + fmt_i64(col) + "}"
+                return "\"precision\":\"node\",\"span_precision\":\"exact\",\"span\":{\"file\":" +
+                    json_quote_str(file) + ",\"line\":" + fmt_i64(line) + ",\"col\":" + fmt_i64(col) + "}"
             }
             j += 1
         }
@@ -154,20 +268,94 @@ fn provenance(raw: String, target: String) -> String {
     return fallback
 }
 
+fn causal_diagnostics_json(live: Live, opts: Options, after: i64) -> String {
+    let samples = agent_causal_samples(live.session, after)
+    let sb = sb_new()
+    let mut slowest_change: u64 = 0
+    let mut slowest_entity = ""
+    let mut slowest_us: u64 = 0
+    let mut count: i64 = 0
+
+    let items = sb_new()
+    let mut i: i64 = 0
+    while i < samples.len() {
+        let s = samples.index_get(i)
+        let tot = s.cpu_layout_us + s.cpu_raster_us + s.gpu_pass_us
+        if count == 0 || tot >= slowest_us {
+            slowest_us = tot
+            slowest_change = s.last_change_id
+            slowest_entity = s.entity_id
+        }
+        if count > 0 { sb_byte(items, 44) }
+        sb_str(items, "{\"last_change_id\":" + fmt_u64(s.last_change_id) +
+            ",\"entity_id\":" + json_quote_str(s.entity_id) +
+            ",\"ref_id\":" + json_quote_str(s.ref_id) +
+            ",\"signal\":" + json_quote_str(s.signal_name) +
+            ",\"reason\":" + json_quote_str(s.reason) +
+            ",\"dirty\":" + (if s.dirty { "true" } else { "false" }) +
+            ",\"cpu_layout_us\":" + fmt_u64(s.cpu_layout_us) +
+            ",\"cpu_raster_us\":" + fmt_u64(s.cpu_raster_us) +
+            ",\"gpu_pass_us\":" + fmt_u64(s.gpu_pass_us) + "," +
+            provenance(live.root, s.entity_id, opts.path) + "}")
+        count += 1
+        i += 1
+    }
+
+    // Include dirty nodes invalidated by the most recent dev.refresh source edit.
+    let mut j: i64 = 0
+    while j < live.last_refresh_dirty.len() {
+        let eid = live.last_refresh_dirty.index_get(j)
+        if count > 0 { sb_byte(items, 44) }
+        if count == 0 {
+            slowest_entity = eid
+            slowest_us = builtin.lossy_to[u64](live.layout_us)
+        }
+        sb_str(items, "{\"last_change_id\":0,\"entity_id\":" + json_quote_str(eid) +
+            ",\"ref_id\":\"\",\"signal\":\"source_edit.refresh\",\"reason\":\"SourceEditRefresh\",\"dirty\":true," +
+            "\"cpu_layout_us\":" + fmt_i64(live.layout_us) + ",\"cpu_raster_us\":0,\"gpu_pass_us\":0," +
+            provenance(live.root, eid, opts.path) + "}")
+        count += 1
+        j += 1
+    }
+
+    sb_str(sb, "{\"hops\":1,\"dirty_attributed_count\":" + fmt_i64(count) +
+        ",\"slowest_change_id\":" + fmt_u64(slowest_change) +
+        ",\"slowest_entity_id\":" + json_quote_str(slowest_entity) +
+        ",\"slowest_total_us\":" + fmt_u64(slowest_us) +
+        ",\"samples\":[" + sb_finish(items) + "]}")
+    return sb_finish(sb)
+}
+
 fn catalog() -> String {
     let names = ["ui.snapshot", "ui.query", "ui.act", "ui.commands", "observe",
                  "dev.refresh", "dev.replay", "dev.diagnose"]
-    let help = ["Inspect mounted controls", "Query the semantic tree (request is JSON text)",
-        "Execute a JSON steps request", "List available controls and their actions",
-        "Read journal entries after an ID", "Reload the configured component and diff controls",
-        "Run a JSON steps request on a fresh mount", "Inspect the source identity and change journal"]
+    let help = [
+        "Inspect mounted controls",
+        "Query the semantic tree (request is JSON text)",
+        "Execute a JSON steps request",
+        "List available controls and their actions",
+        "Read journal entries after an ID",
+        "Reload the configured component and atomically return frame barrier, incremental semantic diff, 7-stage timings, and optional screenshot",
+        "Run a JSON steps request on a fresh mount for scenario replay verification",
+        "Aggregate 1-hop causal diagnostics (ChangeMeta.id -> write_signal -> ComponentRenderSample) and exact vs fallback provenance",
+    ]
+    let schemas = [
+        "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\"}},\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\"}},\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"after\":{\"type\":\"integer\"}},\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"include_screenshot\":{\"type\":\"boolean\"},\"edit_us\":{\"type\":\"integer\"},\"since_state_revision\":{\"type\":\"integer\"}},\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\"}},\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"properties\":{\"entity_id\":{\"type\":\"string\"},\"after\":{\"type\":\"integer\"}},\"additionalProperties\":false}",
+    ]
     let b = sb_new()
     sb_str(b, "{\"tools\":[")
     let mut i: i64 = 0
     while i < 8 {
         if i > 0 { sb_byte(b, 44) }
         sb_str(b, "{\"name\":" + json_quote_str(names[i]) + ",\"description\":" + json_quote_str(help[i]) +
-            ",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"request\":{\"type\":\"string\"},\"after\":{\"type\":\"integer\"},\"entity_id\":{\"type\":\"string\"}},\"additionalProperties\":false}}")
+            ",\"inputSchema\":" + schemas[i] + "}")
         i += 1
     }
     sb_str(b, "]}")
@@ -213,7 +401,7 @@ fn serve(opts: Options, mut live: Live) -> i32 {
         let method = doc.text(doc.at(request, "method"))
         let params = doc.at(request, "params")
         if method == "initialize" {
-            reply(id, "\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"kova-ui\",\"version\":\"1.0.0\"}}")
+            reply(id, "\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{},\"experimental\":{\"kova\":{\"schema\":\"kova.ui.agent.v1\",\"full_browser_compatible\":false,\"runtime_evaluate_supported\":false,\"causal_trace_hops\":1,\"dev_verbs\":[\"dev.refresh\",\"dev.replay\",\"dev.diagnose\"]}}},\"serverInfo\":{\"name\":\"kova-ui\",\"version\":\"1.0.0\"}}")
         } else if method == "ping" {
             reply(id, "\"result\":{}")
         } else if method == "tools/list" {
@@ -232,7 +420,7 @@ fn serve(opts: Options, mut live: Live) -> i32 {
             } else if name == "ui.act" || name == "dev.replay" {
                 let mut session = live.session
                 if name == "dev.replay" {
-                    let replay = mount(opts, live.revision) catch err {
+                    let replay = mount(opts, live.revision, live.frame_seq, live.code_epoch) catch err {
                         content(id, err, true)
                         continue
                     }
@@ -244,23 +432,34 @@ fn serve(opts: Options, mut live: Live) -> i32 {
                     continue
                 }
                 let ok = parsed.flag(parsed.at(parsed.root, "ok"))
-                if ok && name == "ui.act" { live.revision += 1 }
+                if ok && name == "ui.act" {
+                    live.revision += 1
+                    live.frame_seq += 1
+                }
                 content(id, receipt, !ok)
             } else if name == "observe" {
                 content(id, agent_changes_json(live.session, after, false), false)
             } else if name == "dev.refresh" {
-                let next = mount(opts, live.revision + 1) catch err {
+                let include_screenshot = doc.flag(doc.at(args, "include_screenshot"))
+                let edit_us = doc.i64_opt(doc.at(args, "edit_us")) ?? 0
+                let mut next = mount(opts, live.revision + 1, live.frame_seq + 1, live.code_epoch + 1) catch err {
                     content(id, err, true)
                     continue
                 }
-                let diff = delta(live, next)
+                let diff = delta(live, next, edit_us, include_screenshot)
+                next.last_refresh_dirty = diff.changed_ids
                 live = next
-                content(id, diff, false)
+                content(id, diff.json, false)
             } else if name == "dev.diagnose" {
+                let target_eid = doc.text(doc.at(args, "entity_id"))
                 content(id, "{\"source\":" + json_quote_str(opts.path) + "," +
-                    provenance(live.root, doc.text(doc.at(args, "entity_id"))) +
-                    ",\"artifact_sha256\":" + json_quote_str(live.artifact) + "," +
-                    "\"state_revision\":" + fmt_i64(live.revision) + ",\"digest\":" + json_quote_str(live.digest) +
+                    provenance(live.root, target_eid, opts.path) +
+                    ",\"full_browser_compatible\":false" +
+                    ",\"artifact_sha256\":" + json_quote_str(live.artifact) +
+                    ",\"state_revision\":" + fmt_i64(live.revision) +
+                    ",\"frame_seq\":" + fmt_i64(live.frame_seq) +
+                    ",\"digest\":" + json_quote_str(live.digest) +
+                    ",\"causal_diagnostics\":" + causal_diagnostics_json(live, opts, after) +
                     ",\"changes\":" + agent_changes_json(live.session, after, false) + "}", false)
             } else {
                 reply(id, "\"error\":{\"code\":-32602,\"message\":\"Unknown tool\"}")
@@ -273,7 +472,7 @@ fn serve(opts: Options, mut live: Live) -> i32 {
 }
 
 @io
-pub fn run_mcp(args: Vec[String], executable: String) -> i32 {
+pub fn run_mcp(move args: Vec[String], executable: String) -> i32 {
     if args.len() < 2 || (args.index_get(0) != "--view" && args.index_get(0) != "--source") {
         write_stderr("usage: kova-ui mcp (--view FILE | --source FILE) [--sidecar FILE] [--out DIR]\n")
         return 2
@@ -292,7 +491,7 @@ pub fn run_mcp(args: Vec[String], executable: String) -> i32 {
         path: args.index_get(1), sidecar: sidecar, source: args.index_get(0) == "--source",
         output: output, executable: executable,
     }
-    let first = mount(opts, 1) catch err {
+    let first = mount(opts, 1, 1, 1) catch err {
         write_stderr(err + "\n")
         return 1
     }

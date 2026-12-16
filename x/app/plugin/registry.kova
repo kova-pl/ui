@@ -1,0 +1,852 @@
+//! Runtime-decoupled `ContributionRegistry` for the Kova App SDK (KOV-1717).
+//!
+//! Manages:
+//! - Plugin discovery, verification, loading, activation, upgrade (monotonic generation),
+//!   draining/disable, and isolated vs fate-shared crash recovery.
+//! - Declarative contributions (`command`, `menu`, `keybinding`, `panel`, `view`, `inspector`,
+//!   `theme`, `settings`) with namespaced ID uniqueness, safety checks, and update budgets.
+//! - Open view/panel lifecycle (closing a view immediately blocks subsequent view actions).
+//! - Late callback / stale generation rejection.
+//! - 4-gate MCP tool registration & invocation (UI commands never auto-exposed).
+//! - Immutable append-only audit trail preserved across disable, upgrade, and crash.
+
+package x.app.plugin.registry
+
+import std.collections.{Vec}
+import x.app.plugin.lifecycle.{
+    PluginInstance,
+    PluginManifest,
+    apply_crash,
+    transition_state,
+    validate_manifest,
+}
+import x.app.plugin.mcp_gate.{McpToolSpec, evaluate_mcp_invocation}
+import x.app.plugin.permission.{
+    DelegationChain,
+    Principal,
+    chain_actor_id,
+    has_projected_permission,
+    project_permissions,
+    remove_scope,
+    resolve_delegation_scopes,
+}
+import x.app.plugin.types.{
+    AuditEntry,
+    AuditEventKind,
+    ClientTarget,
+    ContributionKind,
+    IsolationMode,
+    LifecycleState,
+    PluginError,
+    RenderSurfaceKind,
+    SemVer,
+    contains_unsafe_payload,
+    is_valid_namespaced_id,
+    vec_contains_str,
+}
+import x.app.plugin.view_model.{DeclarativeViewModel, validate_view_model}
+
+/// A declarative contribution registered by an active plugin instance.
+pub struct ContributionSpec {
+    pub id: String,
+    pub plugin_id: String,
+    pub generation: i64,
+    pub kind: ContributionKind,
+    pub title: String,
+    pub schema_version: String,
+    pub required_permission: String,
+    pub surface_kind: RenderSurfaceKind,
+    pub web_fallback: String,
+    pub unsupported_reason: String,
+    pub keybinding: String,
+    pub menu_group: String,
+    pub view_model: Option[DeclarativeViewModel],
+}
+
+/// Active or closed session for an opened declarative view/panel/inspector.
+pub struct ViewSession {
+    pub contribution_id: String,
+    pub plugin_id: String,
+    pub generation: i64,
+    pub is_open: bool,
+}
+
+/// Runtime-decoupled registry coordinating all plugins, contributions, views, MCP tools, and audit logs.
+pub struct ContributionRegistry {
+    pub host_version: SemVer,
+    pub host_abi: i64,
+    pub host_policy_scopes: Vec[String],
+    pub host_mcp_allowlist: Vec[String],
+    pub host_alive: bool,
+    pub plugins: Vec[PluginInstance],
+    pub contributions: Vec[ContributionSpec],
+    pub view_sessions: Vec[ViewSession],
+    pub mcp_tools: Vec[McpToolSpec],
+    pub audit_log: Vec[AuditEntry],
+    pub next_audit_seq: i64,
+}
+
+impl ContributionRegistry {
+    pub fn create(
+        host_version: SemVer,
+        host_abi: i64,
+        host_policy_scopes: Vec[String],
+        host_mcp_allowlist: Vec[String],
+    ) -> ContributionRegistry {
+        return ContributionRegistry {
+            host_version: host_version,
+            host_abi: host_abi,
+            host_policy_scopes: host_policy_scopes,
+            host_mcp_allowlist: host_mcp_allowlist,
+            host_alive: true,
+            plugins: Vec[PluginInstance].new(),
+            contributions: Vec[ContributionSpec].new(),
+            view_sessions: Vec[ViewSession].new(),
+            mcp_tools: Vec[McpToolSpec].new(),
+            audit_log: Vec[AuditEntry].new(),
+            next_audit_seq: 1,
+        }
+    }
+
+    pub fn record_audit(
+        mut self,
+        plugin_id: String,
+        generation: i64,
+        actor: String,
+        kind: AuditEventKind,
+        target_id: String,
+        allowed: bool,
+        detail: String,
+    ) -> void {
+        let entry = AuditEntry {
+            seq: self.next_audit_seq,
+            plugin_id: plugin_id,
+            generation: generation,
+            actor: actor,
+            kind: kind,
+            target_id: target_id,
+            allowed: allowed,
+            detail: detail,
+        }
+        self.next_audit_seq += 1
+        self.audit_log.push(entry)
+    }
+
+    pub fn find_plugin_index(self, plugin_id: String) -> i64 {
+        let n = self.plugins.len()
+        let mut i = 0
+        while i < n {
+            if self.plugins[i].manifest.plugin_id == plugin_id {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    pub fn find_contribution_index(self, contribution_id: String) -> i64 {
+        let n = self.contributions.len()
+        let mut i = 0
+        while i < n {
+            if self.contributions[i].id == contribution_id {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    pub fn find_view_session_index(self, contribution_id: String) -> i64 {
+        let n = self.view_sessions.len()
+        let mut i = 0
+        while i < n {
+            if self.view_sessions[i].contribution_id == contribution_id {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    pub fn find_mcp_tool_index(self, tool_id: String) -> i64 {
+        let n = self.mcp_tools.len()
+        let mut i = 0
+        while i < n {
+            if self.mcp_tools[i].tool_id == tool_id {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    /// Registers a newly discovered plugin manifest at generation 1 (`Discovered`).
+    pub fn register_plugin(mut self, manifest: PluginManifest) -> Result[i64, PluginError] {
+        if !self.host_alive {
+            return Err(PluginError.FateSharedHostTerminated)
+        }
+        let _ok = validate_manifest(manifest, self.host_version, self.host_abi) catch e {
+            self.record_audit(manifest.plugin_id, 0, "host", AuditEventKind.PluginRegistered, manifest.plugin_id, false, "manifest_invalid")
+            return Err(e)
+        }
+        if self.find_plugin_index(manifest.plugin_id) >= 0 {
+            self.record_audit(manifest.plugin_id, 0, "host", AuditEventKind.PluginRegistered, manifest.plugin_id, false, "duplicate_plugin_id")
+            return Err(PluginError.DuplicatePluginId)
+        }
+        let inst = PluginInstance {
+            manifest: manifest,
+            generation: 1,
+            state: LifecycleState.Discovered,
+            runtime_permissions: Vec[String].new(),
+            runtime_mcp_tools: Vec[String].new(),
+            updates_in_window: 0,
+            crash_count: 0,
+            host_compromised: false,
+        }
+        self.plugins.push(inst)
+        self.record_audit(manifest.plugin_id, 1, "host", AuditEventKind.PluginRegistered, manifest.plugin_id, true, "discovered")
+        return Ok(1)
+    }
+
+    /// Transitions a plugin along `Discovered -> Verified -> Loaded -> Active`.
+    pub fn transition_plugin(mut self, plugin_id: String, next: LifecycleState) -> Result[i64, PluginError] {
+        let idx = self.find_plugin_index(plugin_id)
+        if idx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let cur = self.plugins[idx]
+        let updated = transition_state(cur, next) catch e {
+            self.record_audit(plugin_id, cur.generation, "host", AuditEventKind.LifecycleChanged, plugin_id, false, "invalid_transition")
+            return Err(e)
+        }
+        let _ = self.plugins.set(idx, updated)
+        self.record_audit(plugin_id, updated.generation, "host", AuditEventKind.LifecycleChanged, plugin_id, true, "state_changed")
+        return Ok(updated.generation)
+    }
+
+    /// Convenience helper: `Discovered -> Verified -> Loaded -> Active` with runtime grants.
+    pub fn activate_plugin(
+        mut self,
+        plugin_id: String,
+        runtime_permissions: Vec[String],
+        runtime_mcp_tools: Vec[String],
+    ) -> Result[i64, PluginError] {
+        let idx = self.find_plugin_index(plugin_id)
+        if idx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let mut inst = self.plugins[idx]
+        if inst.state == LifecycleState.Discovered {
+            inst = transition_state(inst, LifecycleState.Verified) catch e { return Err(e) }
+        }
+        if inst.state == LifecycleState.Verified {
+            inst = transition_state(inst, LifecycleState.Loaded) catch e { return Err(e) }
+        }
+        if inst.state == LifecycleState.Loaded {
+            inst = transition_state(inst, LifecycleState.Active) catch e { return Err(e) }
+        } else {
+            return Err(PluginError.InvalidLifecycleTransition)
+        }
+        let active_inst = PluginInstance {
+            manifest: inst.manifest,
+            generation: inst.generation,
+            state: LifecycleState.Active,
+            runtime_permissions: runtime_permissions,
+            runtime_mcp_tools: runtime_mcp_tools,
+            updates_in_window: 0,
+            crash_count: inst.crash_count,
+            host_compromised: inst.host_compromised,
+        }
+        let _ = self.plugins.set(idx, active_inst)
+        self.record_audit(plugin_id, active_inst.generation, "host", AuditEventKind.LifecycleChanged, plugin_id, true, "activated")
+        return Ok(active_inst.generation)
+    }
+
+    /// Revokes all active contributions, open views, and MCP tools for a plugin (used during drain/disable/upgrade/crash).
+    /// Audit log entries are strictly preserved.
+    fn purge_plugin_registrations(mut self, plugin_id: String) -> void {
+        let kept_contribs = Vec[ContributionSpec].new()
+        let cn = self.contributions.len()
+        let mut i = 0
+        while i < cn {
+            if self.contributions[i].plugin_id != plugin_id {
+                kept_contribs.push(self.contributions[i])
+            }
+            i += 1
+        }
+        self.contributions = kept_contribs
+
+        let vn = self.view_sessions.len()
+        let mut j = 0
+        while j < vn {
+            let s = self.view_sessions[j]
+            if s.plugin_id == plugin_id && s.is_open {
+                let _ = self.view_sessions.set(j, ViewSession {
+                    contribution_id: s.contribution_id,
+                    plugin_id: s.plugin_id,
+                    generation: s.generation,
+                    is_open: false,
+                })
+            }
+            j += 1
+        }
+
+        let kept_mcp = Vec[McpToolSpec].new()
+        let mn = self.mcp_tools.len()
+        let mut k = 0
+        while k < mn {
+            if self.mcp_tools[k].plugin_id != plugin_id {
+                kept_mcp.push(self.mcp_tools[k])
+            }
+            k += 1
+        }
+        self.mcp_tools = kept_mcp
+    }
+
+    /// Immediately disables a plugin (`Active -> Draining -> Stopped`), revoking discovery & new calls.
+    pub fn disable_plugin(mut self, plugin_id: String) -> Result[i64, PluginError] {
+        let idx = self.find_plugin_index(plugin_id)
+        if idx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let mut inst = self.plugins[idx]
+        if inst.state == LifecycleState.Active {
+            inst = transition_state(inst, LifecycleState.Draining) catch e { return Err(e) }
+        }
+        if inst.state == LifecycleState.Draining || inst.state == LifecycleState.Loaded || inst.state == LifecycleState.Failed || inst.state == LifecycleState.RestartRequired {
+            inst = transition_state(inst, LifecycleState.Stopped) catch e { return Err(e) }
+        } else if inst.state != LifecycleState.Stopped {
+            return Err(PluginError.InvalidLifecycleTransition)
+        }
+        let _ = self.plugins.set(idx, inst)
+        self.purge_plugin_registrations(plugin_id)
+        self.record_audit(plugin_id, inst.generation, "host", AuditEventKind.PluginDisabled, plugin_id, true, "drained_and_stopped")
+        return Ok(inst.generation)
+    }
+
+    /// Upgrades a plugin: drains & stops old generation, purges old registrations,
+    /// validates new manifest, increments generation monotonically, and activates new generation.
+    pub fn upgrade_plugin(
+        mut self,
+        plugin_id: String,
+        new_manifest: PluginManifest,
+        new_runtime_permissions: Vec[String],
+        new_runtime_mcp_tools: Vec[String],
+    ) -> Result[i64, PluginError] {
+        let idx = self.find_plugin_index(plugin_id)
+        if idx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        if new_manifest.plugin_id != plugin_id {
+            return Err(PluginError.InvalidNamespacedId)
+        }
+        let _ok = validate_manifest(new_manifest, self.host_version, self.host_abi) catch e {
+            self.record_audit(plugin_id, self.plugins[idx].generation, "host", AuditEventKind.PluginUpgraded, plugin_id, false, "incompatible_upgrade")
+            return Err(e)
+        }
+
+        let mut inst = self.plugins[idx]
+        if inst.state == LifecycleState.Active {
+            inst = transition_state(inst, LifecycleState.Draining) catch e { return Err(e) }
+            inst = transition_state(inst, LifecycleState.Stopped) catch e { return Err(e) }
+        } else if inst.state != LifecycleState.Stopped && inst.state != LifecycleState.Failed && inst.state != LifecycleState.RestartRequired {
+            return Err(PluginError.InvalidLifecycleTransition)
+        }
+
+        self.purge_plugin_registrations(plugin_id)
+
+        let next_gen = inst.generation + 1
+        let upgraded = PluginInstance {
+            manifest: new_manifest,
+            generation: next_gen,
+            state: LifecycleState.Active,
+            runtime_permissions: new_runtime_permissions,
+            runtime_mcp_tools: new_runtime_mcp_tools,
+            updates_in_window: 0,
+            crash_count: inst.crash_count,
+            host_compromised: false,
+        }
+        let _ = self.plugins.set(idx, upgraded)
+        self.record_audit(plugin_id, next_gen, "host", AuditEventKind.PluginUpgraded, plugin_id, true, "generation_bumped_and_active")
+        return Ok(next_gen)
+    }
+
+    /// Registers a declarative contribution for an active plugin instance.
+    pub fn register_contribution(mut self, spec: ContributionSpec) -> Result[bool, PluginError] {
+        if !self.host_alive {
+            return Err(PluginError.FateSharedHostTerminated)
+        }
+        let idx = self.find_plugin_index(spec.plugin_id)
+        if idx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let inst = self.plugins[idx]
+        if inst.state != LifecycleState.Active {
+            return Err(PluginError.PluginNotActive)
+        }
+        if spec.generation != inst.generation {
+            return Err(PluginError.StaleGeneration)
+        }
+        if !is_valid_namespaced_id(spec.id, 3) {
+            return Err(PluginError.InvalidNamespacedId)
+        }
+        if self.find_contribution_index(spec.id) >= 0 {
+            self.record_audit(spec.plugin_id, spec.generation, "plugin", AuditEventKind.ContributionRegistered, spec.id, false, "duplicate_id")
+            return Err(PluginError.DuplicateContributionId)
+        }
+        if contains_unsafe_payload(spec.title) || contains_unsafe_payload(spec.web_fallback) || contains_unsafe_payload(spec.unsupported_reason) || contains_unsafe_payload(spec.keybinding) || contains_unsafe_payload(spec.menu_group) {
+            self.record_audit(spec.plugin_id, spec.generation, "plugin", AuditEventKind.ContributionRegistered, spec.id, false, "unsafe_content")
+            return Err(PluginError.UnsafeContentRejected)
+        }
+        if spec.surface_kind == RenderSurfaceKind.NativeDeep {
+            if spec.web_fallback == "" && spec.unsupported_reason == "" {
+                self.record_audit(spec.plugin_id, spec.generation, "plugin", AuditEventKind.ContributionRegistered, spec.id, false, "missing_web_fallback")
+                return Err(PluginError.MissingWebFallback)
+            }
+        }
+        match spec.view_model {
+            Some(vm) => {
+                let _v = validate_view_model(vm, inst.manifest.budget, inst.updates_in_window) catch e {
+                    self.record_audit(spec.plugin_id, spec.generation, "plugin", AuditEventKind.ContributionRegistered, spec.id, false, "view_model_rejected")
+                    return Err(e)
+                }
+            },
+            None => {},
+        }
+
+        self.contributions.push(spec)
+        self.record_audit(spec.plugin_id, spec.generation, "plugin", AuditEventKind.ContributionRegistered, spec.id, true, "registered")
+        return Ok(true)
+    }
+
+    /// Opens a registered view/panel/inspector session.
+    pub fn open_view(mut self, contribution_id: String, expected_generation: i64) -> Result[bool, PluginError] {
+        let cidx = self.find_contribution_index(contribution_id)
+        if cidx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let c = self.contributions[cidx]
+        let pidx = self.find_plugin_index(c.plugin_id)
+        if pidx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let inst = self.plugins[pidx]
+        if inst.state != LifecycleState.Active {
+            return Err(PluginError.PluginNotActive)
+        }
+        if expected_generation != inst.generation || c.generation != inst.generation {
+            return Err(PluginError.StaleGeneration)
+        }
+        let sidx = self.find_view_session_index(contribution_id)
+        let session = ViewSession {
+            contribution_id: contribution_id,
+            plugin_id: c.plugin_id,
+            generation: inst.generation,
+            is_open: true,
+        }
+        if sidx >= 0 {
+            let _ = self.view_sessions.set(sidx, session)
+        } else {
+            self.view_sessions.push(session)
+        }
+        self.record_audit(c.plugin_id, inst.generation, "ui", AuditEventKind.ViewOpened, contribution_id, true, "opened")
+        return Ok(true)
+    }
+
+    /// Closes an open view/panel/inspector. Subsequent actions on this view are rejected.
+    pub fn close_view(mut self, contribution_id: String) -> Result[bool, PluginError] {
+        let sidx = self.find_view_session_index(contribution_id)
+        if sidx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let s = self.view_sessions[sidx]
+        let _ = self.view_sessions.set(sidx, ViewSession {
+            contribution_id: s.contribution_id,
+            plugin_id: s.plugin_id,
+            generation: s.generation,
+            is_open: false,
+        })
+        self.record_audit(s.plugin_id, s.generation, "ui", AuditEventKind.ViewClosed, contribution_id, true, "closed")
+        return Ok(true)
+    }
+
+    /// Updates the declarative view model of an open view, enforcing update budgets & safety rules.
+    pub fn update_view_model(
+        mut self,
+        contribution_id: String,
+        expected_generation: i64,
+        new_vm: DeclarativeViewModel,
+    ) -> Result[bool, PluginError] {
+        let cidx = self.find_contribution_index(contribution_id)
+        if cidx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let c = self.contributions[cidx]
+        let pidx = self.find_plugin_index(c.plugin_id)
+        if pidx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let inst = self.plugins[pidx]
+        if inst.state != LifecycleState.Active {
+            return Err(PluginError.PluginNotActive)
+        }
+        if expected_generation != inst.generation || new_vm.generation != inst.generation {
+            return Err(PluginError.StaleGeneration)
+        }
+        let sidx = self.find_view_session_index(contribution_id)
+        if sidx < 0 || !self.view_sessions[sidx].is_open {
+            return Err(PluginError.ViewClosed)
+        }
+        let _v = validate_view_model(new_vm, inst.manifest.budget, inst.updates_in_window) catch e {
+            self.record_audit(c.plugin_id, inst.generation, "plugin", AuditEventKind.ViewUpdated, contribution_id, false, "budget_or_safety_rejected")
+            return Err(e)
+        }
+        let updated_inst = PluginInstance {
+            manifest: inst.manifest,
+            generation: inst.generation,
+            state: inst.state,
+            runtime_permissions: inst.runtime_permissions,
+            runtime_mcp_tools: inst.runtime_mcp_tools,
+            updates_in_window: inst.updates_in_window + 1,
+            crash_count: inst.crash_count,
+            host_compromised: inst.host_compromised,
+        }
+        let _ = self.plugins.set(pidx, updated_inst)
+        let updated_contrib = ContributionSpec {
+            id: c.id,
+            plugin_id: c.plugin_id,
+            generation: c.generation,
+            kind: c.kind,
+            title: c.title,
+            schema_version: c.schema_version,
+            required_permission: c.required_permission,
+            surface_kind: c.surface_kind,
+            web_fallback: c.web_fallback,
+            unsupported_reason: c.unsupported_reason,
+            keybinding: c.keybinding,
+            menu_group: c.menu_group,
+            view_model: Some(new_vm),
+        }
+        let _ = self.contributions.set(cidx, updated_contrib)
+        self.record_audit(c.plugin_id, inst.generation, "plugin", AuditEventKind.ViewUpdated, contribution_id, true, "updated")
+        return Ok(true)
+    }
+
+    /// Dispatches a declarative action from an open view/panel/inspector.
+    pub fn dispatch_view_action(
+        mut self,
+        contribution_id: String,
+        action_id: String,
+        expected_generation: i64,
+        chain: DelegationChain,
+    ) -> Result[bool, PluginError] {
+        let actor = chain_actor_id(chain)
+        let sidx = self.find_view_session_index(contribution_id)
+        if sidx < 0 || !self.view_sessions[sidx].is_open {
+            self.record_audit("", expected_generation, actor, AuditEventKind.CommandInvoked, action_id, false, "view_closed")
+            return Err(PluginError.ViewClosed)
+        }
+        let s = self.view_sessions[sidx]
+        let pidx = self.find_plugin_index(s.plugin_id)
+        if pidx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let inst = self.plugins[pidx]
+        if inst.state != LifecycleState.Active {
+            return Err(PluginError.PluginNotActive)
+        }
+        if expected_generation != inst.generation || s.generation != inst.generation {
+            self.record_audit(s.plugin_id, expected_generation, actor, AuditEventKind.CommandInvoked, action_id, false, "stale_generation")
+            return Err(PluginError.StaleGeneration)
+        }
+        let cidx = self.find_contribution_index(contribution_id)
+        if cidx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let c = self.contributions[cidx]
+        let principal_scopes = resolve_delegation_scopes(chain) catch e {
+            self.record_audit(s.plugin_id, inst.generation, actor, AuditEventKind.CommandInvoked, action_id, false, "delegation_denied")
+            return Err(e)
+        }
+        let projected = project_permissions(
+            principal_scopes,
+            self.host_policy_scopes,
+            inst.manifest.declared_permissions,
+            inst.runtime_permissions,
+        )
+        if !has_projected_permission(projected, c.required_permission) {
+            self.record_audit(s.plugin_id, inst.generation, actor, AuditEventKind.CommandInvoked, action_id, false, "permission_denied")
+            return Err(PluginError.PermissionDenied)
+        }
+        self.record_audit(s.plugin_id, inst.generation, actor, AuditEventKind.CommandInvoked, action_id, true, "view_action_dispatched")
+        return Ok(true)
+    }
+
+    /// Discovers active contributions visible to `client` and `principal` under 4-way permission projection.
+    pub fn discover_contributions(
+        self,
+        client: ClientTarget,
+        principal: Principal,
+    ) -> Vec[ContributionSpec] {
+        let out = Vec[ContributionSpec].new()
+        if !self.host_alive {
+            return out
+        }
+        let n = self.contributions.len()
+        let mut i = 0
+        while i < n {
+            let c = self.contributions[i]
+            let pidx = self.find_plugin_index(c.plugin_id)
+            if pidx >= 0 {
+                let inst = self.plugins[pidx]
+                if inst.state == LifecycleState.Active && c.generation == inst.generation {
+                    let projected = project_permissions(
+                        principal.scopes,
+                        self.host_policy_scopes,
+                        inst.manifest.declared_permissions,
+                        inst.runtime_permissions,
+                    )
+                    if has_projected_permission(projected, c.required_permission) {
+                        // Both NativeDesktop and WebBrowser consume the same declarative descriptions;
+                        // NativeDeep entries are guaranteed to carry web_fallback or unsupported_reason.
+                        let _ = client
+                        out.push(c)
+                    }
+                }
+            }
+            i += 1
+        }
+        return out
+    }
+
+    /// Invokes a registered command contribution with generation check, delegation validation, and 4-way projection.
+    pub fn invoke_command(
+        mut self,
+        command_id: String,
+        expected_generation: i64,
+        chain: DelegationChain,
+    ) -> Result[bool, PluginError] {
+        if !self.host_alive {
+            return Err(PluginError.FateSharedHostTerminated)
+        }
+        let actor = chain_actor_id(chain)
+        let cidx = self.find_contribution_index(command_id)
+        if cidx < 0 {
+            self.record_audit("", expected_generation, actor, AuditEventKind.CommandInvoked, command_id, false, "not_found")
+            return Err(PluginError.NotFound)
+        }
+        let c = self.contributions[cidx]
+        let pidx = self.find_plugin_index(c.plugin_id)
+        if pidx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let inst = self.plugins[pidx]
+        if inst.state != LifecycleState.Active {
+            self.record_audit(c.plugin_id, expected_generation, actor, AuditEventKind.CommandInvoked, command_id, false, "not_active")
+            return Err(PluginError.PluginNotActive)
+        }
+        if expected_generation != inst.generation || c.generation != inst.generation {
+            self.record_audit(c.plugin_id, expected_generation, actor, AuditEventKind.CommandInvoked, command_id, false, "stale_generation")
+            return Err(PluginError.StaleGeneration)
+        }
+        let principal_scopes = resolve_delegation_scopes(chain) catch e {
+            self.record_audit(c.plugin_id, inst.generation, actor, AuditEventKind.CommandInvoked, command_id, false, "delegation_escalation")
+            return Err(e)
+        }
+        let projected = project_permissions(
+            principal_scopes,
+            self.host_policy_scopes,
+            inst.manifest.declared_permissions,
+            inst.runtime_permissions,
+        )
+        if !has_projected_permission(projected, c.required_permission) {
+            self.record_audit(c.plugin_id, inst.generation, actor, AuditEventKind.CommandInvoked, command_id, false, "permission_denied")
+            return Err(PluginError.PermissionDenied)
+        }
+        self.record_audit(c.plugin_id, inst.generation, actor, AuditEventKind.CommandInvoked, command_id, true, "invoked")
+        return Ok(true)
+    }
+
+    /// Delivers an asynchronous callback targeting a plugin instance; rejects late/stale generations or inactive plugins.
+    pub fn deliver_callback(
+        mut self,
+        plugin_id: String,
+        callback_generation: i64,
+        callback_id: String,
+    ) -> Result[bool, PluginError] {
+        let pidx = self.find_plugin_index(plugin_id)
+        if pidx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let inst = self.plugins[pidx]
+        if inst.state != LifecycleState.Active {
+            self.record_audit(plugin_id, callback_generation, "runtime", AuditEventKind.CallbackDelivered, callback_id, false, "plugin_not_active")
+            return Err(PluginError.PluginNotActive)
+        }
+        if callback_generation != inst.generation {
+            self.record_audit(plugin_id, callback_generation, "runtime", AuditEventKind.CallbackDelivered, callback_id, false, "stale_generation")
+            return Err(PluginError.StaleGeneration)
+        }
+        self.record_audit(plugin_id, inst.generation, "runtime", AuditEventKind.CallbackDelivered, callback_id, true, "delivered")
+        return Ok(true)
+    }
+
+    /// Registers an MCP tool specification for an active plugin instance.
+    pub fn register_mcp_tool(mut self, spec: McpToolSpec) -> Result[bool, PluginError] {
+        let pidx = self.find_plugin_index(spec.plugin_id)
+        if pidx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let inst = self.plugins[pidx]
+        if inst.state != LifecycleState.Active {
+            return Err(PluginError.PluginNotActive)
+        }
+        if spec.generation != inst.generation {
+            return Err(PluginError.StaleGeneration)
+        }
+        if !is_valid_namespaced_id(spec.tool_id, 3) {
+            return Err(PluginError.InvalidNamespacedId)
+        }
+        if self.find_mcp_tool_index(spec.tool_id) >= 0 {
+            return Err(PluginError.DuplicateContributionId)
+        }
+        self.mcp_tools.push(spec)
+        return Ok(true)
+    }
+
+    /// Invokes an MCP tool through the 4-gate guard.
+    /// Explicitly rejects attempts to invoke a UI-only command as an MCP tool (`McpUiCommandNotAutoExposed`).
+    pub fn invoke_mcp_tool(
+        mut self,
+        tool_id: String,
+        expected_generation: i64,
+        chain: DelegationChain,
+    ) -> Result[bool, PluginError] {
+        if !self.host_alive {
+            return Err(PluginError.FateSharedHostTerminated)
+        }
+        let actor = chain_actor_id(chain)
+        let tidx = self.find_mcp_tool_index(tool_id)
+        if tidx < 0 {
+            // Check if this ID is a registered UI command -> explicitly report non-auto-exposure.
+            let cidx = self.find_contribution_index(tool_id)
+            if cidx >= 0 && self.contributions[cidx].kind == ContributionKind.Command {
+                self.record_audit(self.contributions[cidx].plugin_id, expected_generation, actor, AuditEventKind.McpToolInvoked, tool_id, false, "ui_command_not_auto_exposed")
+                return Err(PluginError.McpUiCommandNotAutoExposed)
+            }
+            self.record_audit("", expected_generation, actor, AuditEventKind.McpToolInvoked, tool_id, false, "not_found")
+            return Err(PluginError.NotFound)
+        }
+        let spec = self.mcp_tools[tidx]
+        let pidx = self.find_plugin_index(spec.plugin_id)
+        if pidx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let inst = self.plugins[pidx]
+        let _ok = evaluate_mcp_invocation(
+            inst,
+            spec,
+            expected_generation,
+            self.host_policy_scopes,
+            self.host_mcp_allowlist,
+            chain,
+        ) catch e {
+            self.record_audit(spec.plugin_id, expected_generation, actor, AuditEventKind.McpToolInvoked, tool_id, false, "mcp_gate_denied")
+            return Err(e)
+        }
+        self.record_audit(spec.plugin_id, inst.generation, actor, AuditEventKind.McpToolInvoked, tool_id, true, "mcp_invoked")
+        return Ok(true)
+    }
+
+    /// Revokes a host-level permission scope immediately.
+    pub fn revoke_host_permission(mut self, scope: String) -> void {
+        self.host_policy_scopes = remove_scope(self.host_policy_scopes, scope)
+        self.record_audit("host", 0, "host", AuditEventKind.PermissionRevoked, scope, true, "host_scope_revoked")
+    }
+
+    /// Revokes a tool from the host MCP allowlist immediately.
+    pub fn revoke_mcp_allowlist(mut self, tool_id: String) -> void {
+        self.host_mcp_allowlist = remove_scope(self.host_mcp_allowlist, tool_id)
+        self.record_audit("host", 0, "host", AuditEventKind.PermissionRevoked, tool_id, true, "mcp_allowlist_revoked")
+    }
+
+    /// Simulates a plugin crash:
+    /// - `Isolated`: plugin transitions to `Failed`, registrations purged, `host_alive` stays `true`.
+    /// - `TrustedInProcess` (`fate_shared == true`): sets `host_alive = false`, returns `Err(FateSharedHostTerminated)`.
+    pub fn report_plugin_crash(mut self, plugin_id: String, reason: String) -> Result[bool, PluginError] {
+        let idx = self.find_plugin_index(plugin_id)
+        if idx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let crashed = apply_crash(self.plugins[idx])
+        let _ = self.plugins.set(idx, crashed)
+        self.purge_plugin_registrations(plugin_id)
+        self.record_audit(plugin_id, crashed.generation, "supervisor", AuditEventKind.PluginCrashed, plugin_id, false, reason)
+        if crashed.host_compromised {
+            self.host_alive = false
+            return Err(PluginError.FateSharedHostTerminated)
+        }
+        return Ok(true)
+    }
+
+    /// Recovers a crashed `Isolated` plugin by bumping generation monotonically and re-activating it.
+    pub fn recover_isolated_plugin(
+        mut self,
+        plugin_id: String,
+        runtime_permissions: Vec[String],
+        runtime_mcp_tools: Vec[String],
+    ) -> Result[i64, PluginError] {
+        if !self.host_alive {
+            return Err(PluginError.FateSharedHostTerminated)
+        }
+        let idx = self.find_plugin_index(plugin_id)
+        if idx < 0 {
+            return Err(PluginError.NotFound)
+        }
+        let inst = self.plugins[idx]
+        if inst.manifest.isolation_mode != IsolationMode.Isolated {
+            return Err(PluginError.FateSharedHostTerminated)
+        }
+        if inst.state != LifecycleState.Failed && inst.state != LifecycleState.RestartRequired {
+            return Err(PluginError.InvalidLifecycleTransition)
+        }
+        let next_gen = inst.generation + 1
+        let recovered = PluginInstance {
+            manifest: inst.manifest,
+            generation: next_gen,
+            state: LifecycleState.Active,
+            runtime_permissions: runtime_permissions,
+            runtime_mcp_tools: runtime_mcp_tools,
+            updates_in_window: 0,
+            crash_count: inst.crash_count,
+            host_compromised: false,
+        }
+        let _ = self.plugins.set(idx, recovered)
+        self.record_audit(plugin_id, next_gen, "supervisor", AuditEventKind.PluginRecovered, plugin_id, true, "isolated_recovered")
+        return Ok(next_gen)
+    }
+
+    pub fn audit_count(self) -> i64 {
+        return self.audit_log.len()
+    }
+
+    pub fn plugin_generation(self, plugin_id: String) -> i64 {
+        let idx = self.find_plugin_index(plugin_id)
+        if idx < 0 {
+            return -1
+        }
+        return self.plugins[idx].generation
+    }
+
+    pub fn plugin_state(self, plugin_id: String) -> Option[LifecycleState] {
+        let idx = self.find_plugin_index(plugin_id)
+        if idx < 0 {
+            return None
+        }
+        return Some(self.plugins[idx].state)
+    }
+
+    pub fn is_host_policy_allowed(self, scope: String) -> bool {
+        return vec_contains_str(self.host_policy_scopes, scope)
+    }
+}

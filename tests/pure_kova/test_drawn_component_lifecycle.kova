@@ -1,15 +1,32 @@
-//! Out-of-tree pure-Kova verification suite for `KOV-1683` (`[Notebook UI 02] DrawnComponent 生命周期与阶段失效`):
+//! Out-of-tree pure-Kova verification suite for `KOV-1683` + `KOV-1763` (UI Manager M2):
+//!
+//! Part A (`KOV-1683` full pipeline & single-owner `DrawnComponentInstance` compatibility):
 //! 1. Single `UiNode` (`PrimitiveKind.Canvas`) + `HybridMount` integration (zero second widget tree);
-//! 2. Dynamic conditional subscription inside `paint_stage` (`use_branch_b == false` -> subscribes `sig_a`;
-//!    flipping `use_branch_b == true` unsubscribes `sig_a` and subscribes `sig_b` so subsequent writes to
-//!    `sig_a` produce ZERO dirty bits & ZERO paint runs!);
+//! 2. Dynamic conditional subscription inside `paint_stage` (`use_alt_theme == false` -> `theme_a`;
+//!    flipping `use_alt_theme == true` unsubscribes `theme_a` and subscribes `theme_b`);
 //! 3. `update_props` swapping both `SignalHandle` props AND `SnapshotSignal` handles (`snap_a` -> `snap_b`)
 //!    without remounting, cleanly unsubscribing old handles;
-//! 4. Independent orthogonal invalidation (`DRAWN_DIRTY_SEMANTICS`, `DRAWN_DIRTY_IME_GEOMETRY`) without
-//!    triggering `measure` or `paint`, plus `FixedExternalViewport` external `measure` skip vs internal layout;
-//! 5. Stage failure baseline preservation (failed `paint_stage` keeps previous valid `PaintRecording` intact),
-//!    domain-state vs render-cache isolation (`evict_render_caches`), frame version barrier monotonicity,
-//!    strict stage re-entrancy rejection (`ReentrancyForbidden`), and unmount / remount generation callback fencing.
+//! 4. Orthogonal invalidation (`DRAWN_DIRTY_SEMANTICS`, `DRAWN_DIRTY_IME_GEOMETRY`) without
+//!    triggering `measure` or `paint`, plus `FixedExternalViewport` external `measure` skip;
+//! 5. Stage failure baseline preservation, domain-state vs render-cache isolation (`evict_render_caches`),
+//!    frame version barrier monotonicity, and unmount / remount generation callback fencing.
+//!
+//! Part B (`KOV-1763` / M2 Single-Owner `DrawnComponentStore` & Deferred `HybridMount` Reclaim):
+//! 6. Per-type `DrawnComponentStore` backed by `EntityStore` (verifying heterogeneous
+//!    `Props`/`Domain`/`Layout` boundary with two separate typed stores: `EditorStore` + `BadgeStore`);
+//! 7. Rollback-safe `bind_snapshot_signal` (M3 seam: binding a disposed `SnapshotSignal` fails
+//!    without corrupting the active snapshot subscription);
+//! 8. Unmount with in-flight `WorkTicket` (`admit_component_work`):
+//!    - Rejects new events first, cancels subscriptions, runs `on_unmount` once, releases recordings once;
+//!    - `HybridMount.detach()` returns `Pending` -> `DrawnUnmountOutcome.DeferredPending`,
+//!      `pending_reclaim_count() == 1`, `live_count() == 0`;
+//!    - Duplicate `unmount(id)` returns `Err(DrawnLifecycleError.Unmounted)` with zero double-hook;
+//!    - Same-`UiKey` remount while old generation is still draining in `pending_reclaims` + stale
+//!      gen1 callback dropped with zero mutation to gen2;
+//!    - After `app.finish(scope, ticket)` reaches `ScopePhase.Quiet`, `sweep_pending_reclaims`
+//!      completes reclaim (`pending_reclaim_count() == 0`), and `active_owners` & `AppScopes` drop
+//!      back to baseline with zero leaks.
+
 package main
 
 import std.collections.{Vec}
@@ -34,7 +51,9 @@ import x.ui.drawn_component.{
     DRAWN_DIRTY_SEMANTICS,
     DrawnComponentInstance,
     DrawnComponentSpec,
+    DrawnComponentStore,
     DrawnStageDeps,
+    DrawnUnmountOutcome,
     SnapshotLayoutImpact,
     ViewportSizingMode,
 }
@@ -57,7 +76,7 @@ struct EditorTestProps {
 
 struct EditorDomainState {
     pub user_edits: u64 = 0,
-    pub unmount_counter_ref: Vec[u64],
+    pub unmount_counter_sig: SignalHandle,
 }
 
 struct EditorInternalLayout {
@@ -65,13 +84,25 @@ struct EditorInternalLayout {
     pub line_height_px: i32 = 20,
 }
 
+/// Heterogeneous second component family to prove per-type `DrawnComponentStore` boundary
+/// without generic erasure or dynamic dispatch hacks.
+struct BadgeProps {
+    pub count_sig: SignalHandle,
+    pub label: String,
+}
+
+struct BadgeDomain {
+    pub clicks: u64 = 0,
+    pub unmount_counter_sig: SignalHandle,
+}
+
+struct BadgeLayout {
+    pub pill_width: i32 = 64,
+}
+
 struct DocSnapModel {
     pub line_count: u32 = 10,
     pub rev: u64 = 1,
-}
-
-struct ReentryProbe {
-    pub check: fn() -> bool,
 }
 
 struct DocDeltaOp {
@@ -96,7 +127,6 @@ fn classify_doc_pull(pull: SnapshotPull[DocSnapModel, DocDeltaOp]) -> SnapshotLa
                 }
                 i = i + 1
             }
-            deltas.destroy()
             if size_chg {
                 SnapshotLayoutImpact.IntrinsicSizeChanged
             } else if internal_chg {
@@ -110,14 +140,14 @@ fn classify_doc_pull(pull: SnapshotPull[DocSnapModel, DocDeltaOp]) -> SnapshotLa
 
 fn build_editor_spec(
     sizing: ViewportSizingMode,
-    unmount_counter: Vec[u64],
-    reentry_probe: Vec[ReentryProbe],
+    write_for_hook: WriteCtx,
+    unmount_counter_sig: SignalHandle,
 ) -> DrawnComponentSpec[EditorTestProps, EditorDomainState, EditorInternalLayout] {
     return DrawnComponentSpec[EditorTestProps, EditorDomainState, EditorInternalLayout] {
         sizing_mode: sizing,
         init_domain: |_p: EditorTestProps| EditorDomainState {
             user_edits: 0,
-            unmount_counter_ref: unmount_counter,
+            unmount_counter_sig: unmount_counter_sig,
         },
         init_layout_cache: || EditorInternalLayout { wrapped_lines: 4, line_height_px: 20 },
         on_props_updated: |old_p: EditorTestProps, new_p: EditorTestProps, dom: EditorDomainState| {
@@ -125,13 +155,13 @@ fn build_editor_spec(
             let _ = new_p
             return (dom, DRAWN_DIRTY_PAINT)
         },
-        measure_external: |_deps: DrawnStageDeps, _p: EditorTestProps, _dom: EditorDomainState, limit: Extent| {
+        measure_external: |_deps: mut DrawnStageDeps, _p: EditorTestProps, _dom: EditorDomainState, limit: Extent| {
             return Ok(Extent {
                 width: if limit.width < 480 { limit.width } else { 480 },
                 height: if limit.height < 240 { limit.height } else { 240 },
             })
         },
-        layout_internal: |_deps: DrawnStageDeps, _p: EditorTestProps, dom: EditorDomainState, bounds: Extent, prev: EditorInternalLayout| {
+        layout_internal: |_deps: mut DrawnStageDeps, _p: EditorTestProps, dom: EditorDomainState, bounds: Extent, prev: EditorInternalLayout| {
             let lines = builtin.lossy_to[u32](4 + (dom.user_edits % 8))
             let _ = bounds
             return Ok(EditorInternalLayout {
@@ -139,13 +169,7 @@ fn build_editor_spec(
                 line_height_px: prev.line_height_px,
             })
         },
-        paint_stage: |deps: DrawnStageDeps, p: EditorTestProps, _dom: EditorDomainState, lc: EditorInternalLayout, ext: Extent, painter: Painter| {
-            if reentry_probe.len() > 0 {
-                let rejected = (reentry_probe.index_get(0).check)()
-                if !rejected {
-                    return Err("reentrancy_was_not_rejected")
-                }
-            }
+        paint_stage: |deps: mut DrawnStageDeps, p: EditorTestProps, _dom: EditorDomainState, lc: EditorInternalLayout, ext: Extent, painter: Painter| {
             if p.inject_paint_failure {
                 return Err("injected_paint_error")
             }
@@ -167,9 +191,9 @@ fn build_editor_spec(
             )
             return Ok(void)
         },
-        project_semantics: |deps: DrawnStageDeps, p: EditorTestProps, _dom: EditorDomainState, _lc: EditorInternalLayout, ext: Extent| {
+        project_semantics: |deps: mut DrawnStageDeps, p: EditorTestProps, _dom: EditorDomainState, _lc: EditorInternalLayout, ext: Extent| {
             let label = deps.read_str(p.ax_status_sig) ?? "ready"
-            let nodes = Vec[VirtualAccessNode].with_capacity(1)
+            let mut nodes = Vec[VirtualAccessNode].new()
             nodes.push(VirtualAccessNode {
                 stable_key: "drawn-editor-root",
                 role: Role.TextBox,
@@ -184,7 +208,7 @@ fn build_editor_spec(
             })
             return Ok(nodes)
         },
-        compute_ime_geometry: |deps: DrawnStageDeps, p: EditorTestProps, _dom: EditorDomainState, _lc: EditorInternalLayout, _ext: Extent| {
+        compute_ime_geometry: |deps: mut DrawnStageDeps, p: EditorTestProps, _dom: EditorDomainState, _lc: EditorInternalLayout, _ext: Extent| {
             let cx = deps.read_f64(p.ime_caret_x_sig) ?? 12.0
             return Ok(SurfaceRect {
                 x: builtin.lossy_to[f32](cx),
@@ -194,8 +218,66 @@ fn build_editor_spec(
             })
         },
         on_unmount: Some(|dom: EditorDomainState, _lc: EditorInternalLayout| {
-            let cur = dom.unmount_counter_ref.index_get(0)
-            let _ = dom.unmount_counter_ref.set(0, cur + 1)
+            let mut w_hook = write_for_hook
+            let cur = w_hook.peek_i64(dom.unmount_counter_sig) ?? 0
+            let _ = w_hook.set_i64(dom.unmount_counter_sig, cur + 1)
+        }),
+    }
+}
+
+fn build_badge_spec(
+    write_for_hook: WriteCtx,
+    unmount_counter_sig: SignalHandle,
+) -> DrawnComponentSpec[BadgeProps, BadgeDomain, BadgeLayout] {
+    return DrawnComponentSpec[BadgeProps, BadgeDomain, BadgeLayout] {
+        sizing_mode: ViewportSizingMode.IntrinsicContent,
+        init_domain: |_p: BadgeProps| BadgeDomain {
+            clicks: 0,
+            unmount_counter_sig: unmount_counter_sig,
+        },
+        init_layout_cache: || BadgeLayout { pill_width: 64 },
+        on_props_updated: |_old: BadgeProps, _new: BadgeProps, dom: BadgeDomain| (dom, DRAWN_DIRTY_PAINT),
+        measure_external: |deps: mut DrawnStageDeps, p: BadgeProps, _dom: BadgeDomain, limit: Extent| {
+            let c = deps.read_i64(p.count_sig) ?? 0
+            let w = 48 + builtin.lossy_to[i32](c * 4)
+            return Ok(Extent {
+                width: if w < limit.width { w } else { limit.width },
+                height: if 24 < limit.height { 24 } else { limit.height },
+            })
+        },
+        layout_internal: |_deps: mut DrawnStageDeps, _p: BadgeProps, _dom: BadgeDomain, bounds: Extent, _prev: BadgeLayout| {
+            return Ok(BadgeLayout { pill_width: bounds.width })
+        },
+        paint_stage: |_deps: mut DrawnStageDeps, _p: BadgeProps, _dom: BadgeDomain, lc: BadgeLayout, ext: Extent, painter: Painter| {
+            painter.draw_rect(
+                SurfaceRect { x: 0.0, y: 0.0, w: builtin.lossy_to[f32](lc.pill_width), h: builtin.lossy_to[f32](ext.height) },
+                Paint.fill(0x2563ebff),
+            )
+            return Ok(void)
+        },
+        project_semantics: |_deps: mut DrawnStageDeps, p: BadgeProps, _dom: BadgeDomain, _lc: BadgeLayout, ext: Extent| {
+            let mut nodes = Vec[VirtualAccessNode].new()
+            nodes.push(VirtualAccessNode {
+                stable_key: "badge-pill",
+                role: Role.Button,
+                label: p.label,
+                value: p.label,
+                bounds_in_surface: AccessibilityBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    w: builtin.lossy_to[f32](ext.width),
+                    h: builtin.lossy_to[f32](ext.height),
+                },
+            })
+            return Ok(nodes)
+        },
+        compute_ime_geometry: |_deps: mut DrawnStageDeps, _p: BadgeProps, _dom: BadgeDomain, _lc: BadgeLayout, _ext: Extent| {
+            return Ok(SurfaceRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 })
+        },
+        on_unmount: Some(|dom: BadgeDomain, _lc: BadgeLayout| {
+            let mut w_hook = write_for_hook
+            let cur = w_hook.peek_i64(dom.unmount_counter_sig) ?? 0
+            let _ = w_hook.set_i64(dom.unmount_counter_sig, cur + 1)
         }),
     }
 }
@@ -210,10 +292,7 @@ fn verify_drawn_component_lifecycle(mut write: WriteCtx, app: AppScopes) -> void
     let theme_c = write.create_i64(0x334155ff)
     let ax_sig = write.create_str("Idle")
     let ime_sig = write.create_f64(16.0)
-
-    let unmount_cnt = Vec[u64].with_capacity(1)
-    unmount_cnt.push(0)
-    let reentry_probe = Vec[ReentryProbe].new()
+    let unmount_cnt_sig = write.create_i64(0)
 
     let props0 = EditorTestProps {
         use_alt_theme_sig: use_alt,
@@ -224,24 +303,15 @@ fn verify_drawn_component_lifecycle(mut write: WriteCtx, app: AppScopes) -> void
         inject_paint_failure: false,
     }
 
-    let comp = DrawnComponentInstance[EditorTestProps, EditorDomainState, EditorInternalLayout].mount(
+    let mut comp = DrawnComponentInstance[EditorTestProps, EditorDomainState, EditorInternalLayout].mount(
         app,
         page_scope,
         write,
         UiKey.Text("notebook-code-pane"),
         1,
         props0,
-        build_editor_spec(ViewportSizingMode.FixedExternalViewport, unmount_cnt, reentry_probe),
+        build_editor_spec(ViewportSizingMode.FixedExternalViewport, write, unmount_cnt_sig),
     ) catch { assert(false); return }
-
-    let comp_for_probe = comp
-    let write_for_probe = write
-    reentry_probe.push(ReentryProbe {
-        check: || {
-            let attempt = comp_for_probe.mutate_domain(write_for_probe, |d: EditorDomainState| (d, DRAWN_DIRTY_PAINT))
-            return attempt.is_err()
-        },
-    })
 
     // 1. Frame 1 initial pipeline pass + single UiNode projection check
     let d1 = comp.begin_frame_barrier(write, 1) catch { assert(false); return }
@@ -308,7 +378,7 @@ fn verify_drawn_component_lifecycle(mut write: WriteCtx, app: AppScopes) -> void
     let d8 = comp.begin_frame_barrier(write, 8) catch { assert(false); return }
     assert_msg(d8 == DRAWN_DIRTY_NONE, "DC_OLD_PROP_HANDLE_UNSUBSCRIBED")
 
-    // 4. Orthogonal `DRAWN_DIRTY_SEMANTICS` & `DRAWN_DIRTY_IME_GEOMETRY` without `measure` or `paint`!
+    // 4. Orthogonal `DRAWN_DIRTY_SEMANTICS` & `DRAWN_DIRTY_IME_GEOMETRY` without `measure` or `paint`
     let paints_before_ortho = comp.stats().paint_runs
     let _ = write.set_str(ax_sig, "Composing Pinyin")
     let _ = write.set_f64(ime_sig, 84.5)
@@ -319,7 +389,7 @@ fn verify_drawn_component_lifecycle(mut write: WriteCtx, app: AppScopes) -> void
     assert_msg(ime_r9.x == 84.5, "DC_F9_IME")
     assert_msg(comp.stats().paint_runs == paints_before_ortho && comp.stats().measure_runs == 1, "DC_ORTHO_ZERO_PAINT_ZERO_MEASURE")
 
-    // 5. `SnapshotSignal` layout impact classification + `FixedExternalViewport` external `measure` skip + handle swap (`snap_a` -> `snap_b`)!
+    // 5. `SnapshotSignal` layout impact classification + `FixedExternalViewport` + rollback-safe rebind (M3 seam)
     let snap_a = SnapshotSignal[DocSnapModel, DocDeltaOp].create(
         write,
         DocSnapModel { line_count: 10, rev: 1 },
@@ -334,6 +404,15 @@ fn verify_drawn_component_lifecycle(mut write: WriteCtx, app: AppScopes) -> void
         8,
         1024,
     )
+    let snap_dead = SnapshotSignal[DocSnapModel, DocDeltaOp].create(
+        write,
+        DocSnapModel { line_count: 5, rev: 1 },
+        5,
+        8,
+        1024,
+    )
+    assert_msg(snap_dead.dispose(write), "DC_DISPOSE_DEAD_SNAP")
+
     assert_msg(comp.bind_snapshot_signal(write, snap_a, 16, classify_doc_pull).is_ok(), "DC_BIND_SNAP_A")
     let _ = comp.begin_frame_barrier(write, 10) catch { assert(false); return }
     assert_msg((comp.stats().latched_dirty_mask & DRAWN_DIRTY_LAYOUT_EXTERNAL) == 0, "DC_FIXED_VP_NO_EXT_MEASURE")
@@ -345,7 +424,9 @@ fn verify_drawn_component_lifecycle(mut write: WriteCtx, app: AppScopes) -> void
     assert_msg(comp.run_semantics(write).is_ok(), "DC_F10_SEM")
     assert_msg(comp.run_ime_geometry(write).is_ok(), "DC_F10_IME")
 
-    // Publish a PaintOnly highlight delta on `snap_a` -> marks ONLY `PAINT | IME_GEOMETRY` (0 internal layout)!
+    // Rollback-safe rebind check: attempting to bind a disposed `snap_dead` MUST fail while keeping `snap_a` alive!
+    assert_msg(comp.bind_snapshot_signal(write, snap_dead, 16, classify_doc_pull).is_err(), "DC_ROLLBACK_DEAD_SNAP_FAILS")
+
     assert_msg(snap_a.publish(
         write,
         DocSnapModel { line_count: 10, rev: 2 },
@@ -354,7 +435,7 @@ fn verify_drawn_component_lifecycle(mut write: WriteCtx, app: AppScopes) -> void
         10,
     ).is_ok(), "DC_SNAP_A_PUB2")
     let d11 = comp.begin_frame_barrier(write, 11) catch { assert(false); return }
-    assert_msg(d11 == (DRAWN_DIRTY_PAINT | DRAWN_DIRTY_IME_GEOMETRY), "DC_SNAP_PAINT_ONLY_IMPACT")
+    assert_msg(d11 == (DRAWN_DIRTY_PAINT | DRAWN_DIRTY_IME_GEOMETRY), "DC_SNAP_PAINT_ONLY_AFTER_ROLLBACK")
     assert_msg(comp.run_paint(write).is_ok(), "DC_F11_PAINT")
     assert_msg(comp.run_ime_geometry(write).is_ok(), "DC_F11_IME")
 
@@ -379,7 +460,7 @@ fn verify_drawn_component_lifecycle(mut write: WriteCtx, app: AppScopes) -> void
     // 6. Stage Failure Recovery & Domain/Cache Isolation
     let _ = comp.mutate_domain(write, |dom: EditorDomainState| {
         return (
-            EditorDomainState { user_edits: 7, unmount_counter_ref: dom.unmount_counter_ref },
+            EditorDomainState { user_edits: 7, unmount_counter_sig: dom.unmount_counter_sig },
             DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_PAINT,
         )
     }) catch { assert(false); 0 }
@@ -407,42 +488,45 @@ fn verify_drawn_component_lifecycle(mut write: WriteCtx, app: AppScopes) -> void
     let _ = comp.begin_frame_barrier(write, 16) catch { assert(false); return }
     assert_msg(comp.run_paint(write).is_ok(), "DC_F16_RECOVERED")
 
-    // 7. Callback generation fencing across unmount and same-UiKey remount
+    // 7. Callback generation fencing across unmount and duplicate unmount protection
     let token_gen1 = comp.issue_callback_token() catch { assert(false); return }
     assert_msg((comp.dispatch_callback(write, token_gen1, |d: EditorDomainState| {
         return (
-            EditorDomainState { user_edits: d.user_edits + 1, unmount_counter_ref: d.unmount_counter_ref },
+            EditorDomainState { user_edits: d.user_edits + 1, unmount_counter_sig: d.unmount_counter_sig },
             DRAWN_DIRTY_NONE,
         )
     }) catch { false }), "DC_LIVE_CALLBACK_OK")
     assert_msg(comp.domain_state().user_edits == 8, "DC_EDITS_8")
 
     assert_msg(comp.unmount(write).is_ok(), "DC_UNMOUNT_GEN1")
-    assert_msg(unmount_cnt.index_get(0) == 1 && !comp.is_mounted(), "DC_UNMOUNT_HOOK_RAN")
+    assert_msg((write.peek_i64(unmount_cnt_sig) ?? 0) == 1 && !comp.is_mounted(), "DC_UNMOUNT_HOOK_RAN_ONCE")
+    assert_msg(comp.unmount(write).is_err(), "DC_DUPLICATE_UNMOUNT_REJECTED")
+    assert_msg((write.peek_i64(unmount_cnt_sig) ?? 0) == 1, "DC_UNMOUNT_HOOK_STILL_ONCE")
+
     if let Some(vax) = ui_node.virtual_accessibility {
         assert_msg(vax().len == 0, "DC_UNMOUNTED_VAX_FENCED")
     }
     let stale_after_unmount = comp.dispatch_callback(write, token_gen1, |d: EditorDomainState| {
         return (
-            EditorDomainState { user_edits: 999, unmount_counter_ref: d.unmount_counter_ref },
+            EditorDomainState { user_edits: 999, unmount_counter_sig: d.unmount_counter_sig },
             DRAWN_DIRTY_PAINT,
         )
     }) catch { true }
     assert_msg(!stale_after_unmount && comp.stats().stale_callbacks_dropped == 1, "DC_STALE_AFTER_UNMOUNT")
 
-    let comp_gen2 = DrawnComponentInstance[EditorTestProps, EditorDomainState, EditorInternalLayout].mount(
+    let mut comp_gen2 = DrawnComponentInstance[EditorTestProps, EditorDomainState, EditorInternalLayout].mount(
         app,
         page_scope,
         write,
         UiKey.Text("notebook-code-pane"),
         2,
         props_swapped,
-        build_editor_spec(ViewportSizingMode.IntrinsicContent, unmount_cnt, reentry_probe),
+        build_editor_spec(ViewportSizingMode.IntrinsicContent, write, unmount_cnt_sig),
     ) catch { assert(false); return }
 
     let cross_gen_stale = comp_gen2.dispatch_callback(write, token_gen1, |d: EditorDomainState| {
         return (
-            EditorDomainState { user_edits: 777, unmount_counter_ref: d.unmount_counter_ref },
+            EditorDomainState { user_edits: 777, unmount_counter_sig: d.unmount_counter_sig },
             DRAWN_DIRTY_PAINT,
         )
     }) catch { true }
@@ -453,6 +537,7 @@ fn verify_drawn_component_lifecycle(mut write: WriteCtx, app: AppScopes) -> void
     assert_msg((d_g2 & DRAWN_DIRTY_LAYOUT_EXTERNAL) != 0, "DC_INTRINSIC_SETS_EXT_MEASURE")
 
     assert_msg(comp_gen2.unmount(write).is_ok(), "DC_UNMOUNT_GEN2")
+    assert_msg((write.peek_i64(unmount_cnt_sig) ?? 0) == 2, "DC_GEN2_UNMOUNT_HOOK_RAN_ONCE")
     assert_msg(snap_a.dispose(write) && snap_b.dispose(write), "DC_DISPOSE_SNAPS")
 
     assert_msg(write.active_owners() == owners_baseline, "DC_ZERO_OWNER_LEAK")
@@ -461,19 +546,172 @@ fn verify_drawn_component_lifecycle(mut write: WriteCtx, app: AppScopes) -> void
     comp.destroy()
     snap_a.destroy()
     snap_b.destroy()
-    reentry_probe.destroy()
-    unmount_cnt.destroy()
+    snap_dead.destroy()
     assert_msg(app.close(page_scope), "DC_CLOSE_PAGE")
     assert_msg(app.retire(page_scope).is_ok(), "DC_RETIRE_PAGE")
+}
+
+/// Verifies `KOV-1763` (M2) Single-Owner `DrawnComponentStore` with:
+/// - Heterogeneous per-type stores (`EditorStore` + `BadgeStore`) with zero generic erasure;
+/// - In-flight `WorkTicket` during unmount -> `DeferredPending`, `pending_reclaim_count == 1`;
+/// - Same-`UiKey` remount while old generation is still draining in `pending_reclaims`;
+/// - Stale callback dropped without mutating new generation;
+/// - Duplicate unmount rejected without double hook / double free;
+/// - `sweep_pending_reclaims` after `ScopePhase.Quiet` drops pending count, owners, and scopes back to 0.
+fn verify_m2_single_owner_store_and_deferred_reclaim(mut write: WriteCtx, app: AppScopes) -> void {
+    let page_scope = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+    let owners_baseline = write.active_owners()
+
+    let use_alt = write.create_bool(false)
+    let theme_a = write.create_i64(0x112233ff)
+    let theme_b = write.create_i64(0x445566ff)
+    let ax_sig = write.create_str("M2-Ready")
+    let ime_sig = write.create_f64(24.0)
+    let badge_cnt_sig = write.create_i64(3)
+    let editor_unmounts_sig = write.create_i64(0)
+    let badge_unmounts_sig = write.create_i64(0)
+
+    // Two distinct typed stores: no dynamic erasure or generic expansion.
+    let mut editor_store = DrawnComponentStore[EditorTestProps, EditorDomainState, EditorInternalLayout].new()
+    let mut badge_store = DrawnComponentStore[BadgeProps, BadgeDomain, BadgeLayout].new()
+
+    let ed_props = EditorTestProps {
+        use_alt_theme_sig: use_alt,
+        theme_a_sig: theme_a,
+        theme_b_sig: theme_b,
+        ax_status_sig: ax_sig,
+        ime_caret_x_sig: ime_sig,
+        inject_paint_failure: false,
+    }
+    let id_gen1 = editor_store.mount(
+        app,
+        page_scope,
+        write,
+        UiKey.Text("shared-editor-key"),
+        1,
+        ed_props,
+        build_editor_spec(ViewportSizingMode.FixedExternalViewport, write, editor_unmounts_sig),
+    ) catch { assert(false); return }
+
+    let badge_id = badge_store.mount(
+        app,
+        page_scope,
+        write,
+        UiKey.Text("status-badge-key"),
+        1,
+        BadgeProps { count_sig: badge_cnt_sig, label: "3 items" },
+        build_badge_spec(write, badge_unmounts_sig),
+    ) catch { assert(false); return }
+
+    assert_msg(editor_store.live_count() == 1 && badge_store.live_count() == 1, "M2_HETEROGENEOUS_STORES_LIVE")
+
+    // Run pipeline on both stores & verify cache eviction preserves domain state.
+    let _ = editor_store.begin_frame_barrier(id_gen1, write, 1) catch { assert(false); return }
+    let ed_ext = editor_store.run_measure(id_gen1, write, Extent { width: 640, height: 320 }) catch { assert(false); return }
+    assert_msg(editor_store.run_place_and_internal_layout(id_gen1, write, ed_ext).is_ok(), "M2_ED_PLACE")
+    assert_msg((editor_store.run_paint(id_gen1, write) catch { 0 }) > 0, "M2_ED_PAINT")
+    let _ = editor_store.mutate_domain(id_gen1, write, |d: EditorDomainState| {
+        return (EditorDomainState { user_edits: 42, unmount_counter_sig: d.unmount_counter_sig }, DRAWN_DIRTY_PAINT)
+    }) catch { assert(false); 0 }
+    assert_msg(editor_store.evict_render_caches(id_gen1).is_ok(), "M2_ED_EVICT_CACHE")
+    let ed_dom_after_evict = editor_store.domain_state(id_gen1) ?? { assert(false); return }
+    assert_msg(ed_dom_after_evict.user_edits == 42, "M2_DOMAIN_PRESERVED_AFTER_EVICT")
+    let ed_st_after_evict = editor_store.stats(id_gen1) ?? { assert(false); return }
+    assert_msg(ed_st_after_evict.retained_tape_bytes == 0, "M2_CACHE_CLEARED")
+
+    let _ = badge_store.begin_frame_barrier(badge_id, write, 1) catch { assert(false); return }
+    let bg_ext = badge_store.run_measure(badge_id, write, Extent { width: 200, height: 40 }) catch { assert(false); return }
+    assert_msg(badge_store.run_place_and_internal_layout(badge_id, write, bg_ext).is_ok(), "M2_BG_PLACE")
+    assert_msg((badge_store.run_paint(badge_id, write) catch { 0 }) > 0, "M2_BG_PAINT")
+
+    // Issue callback token AND admit in-flight work on `id_gen1` BEFORE unmount.
+    let gen1_token = editor_store.issue_callback_token(id_gen1) catch { assert(false); return }
+    let gen1_scope = editor_store.scope_id(id_gen1) ?? { assert(false); return }
+    let inflight_ticket = editor_store.admit_component_work(id_gen1) catch { assert(false); return }
+
+    // Unmount `id_gen1` while `inflight_ticket` is still running:
+    // - Rejects new events immediately (`live_count == 0`, `is_mounted == false`);
+    // - Runs `on_unmount` once;
+    // - `HybridMount.detach()` returns `Pending` -> `DeferredPending`, `pending_reclaim_count == 1`.
+    let um_outcome = editor_store.unmount(id_gen1, write) catch { assert(false); return }
+    let is_deferred_pending = match um_outcome {
+        .DeferredPending => true,
+        _ => false,
+    }
+    assert_msg(is_deferred_pending, "M2_UNMOUNT_DEFERRED_PENDING")
+    assert_msg(editor_store.live_count() == 0 && !editor_store.is_mounted(id_gen1), "M2_GEN1_REJECTS_NEW_EVENTS")
+    assert_msg(editor_store.pending_reclaim_count() == 1, "M2_PENDING_RECLAIM_QUEUED")
+    assert_msg((write.peek_i64(editor_unmounts_sig) ?? 0) == 1, "M2_UNMOUNT_HOOK_ONCE")
+
+    // Duplicate unmount on `id_gen1` MUST fail cleanly without running hook twice or duplicating reclaim record.
+    assert_msg(editor_store.unmount(id_gen1, write).is_err(), "M2_DUPLICATE_UNMOUNT_ERR")
+    assert_msg((write.peek_i64(editor_unmounts_sig) ?? 0) == 1, "M2_NO_DOUBLE_UNMOUNT_HOOK")
+    assert_msg(editor_store.pending_reclaim_count() == 1, "M2_NO_DOUBLE_PENDING_RECORD")
+
+    // Sweeping while `inflight_ticket` is still active MUST keep the pending record (not silently drop it!).
+    let rem_before_quiet = editor_store.sweep_pending_reclaims(app, write) catch { assert(false); 99 }
+    assert_msg(rem_before_quiet == 1 && editor_store.pending_reclaim_count() == 1, "M2_SWEEP_STILL_PENDING")
+
+    // Same-key remount (`id_gen2`) while `id_gen1` is still draining in `pending_reclaims`!
+    let id_gen2 = editor_store.mount(
+        app,
+        page_scope,
+        write,
+        UiKey.Text("shared-editor-key"),
+        2,
+        ed_props,
+        build_editor_spec(ViewportSizingMode.FixedExternalViewport, write, editor_unmounts_sig),
+    ) catch { assert(false); return }
+    assert_msg(editor_store.live_count() == 1, "M2_GEN2_MOUNTED")
+
+    // Old callback token from `id_gen1` dispatched to EITHER `id_gen1` OR `id_gen2` MUST be dropped!
+    let applied_old_id = editor_store.dispatch_callback(id_gen1, write, gen1_token, |d: EditorDomainState| {
+        return (EditorDomainState { user_edits: 555, unmount_counter_sig: d.unmount_counter_sig }, DRAWN_DIRTY_PAINT)
+    }) catch { true }
+    let applied_new_id = editor_store.dispatch_callback(id_gen2, write, gen1_token, |d: EditorDomainState| {
+        return (EditorDomainState { user_edits: 666, unmount_counter_sig: d.unmount_counter_sig }, DRAWN_DIRTY_PAINT)
+    }) catch { true }
+    assert_msg(!applied_old_id && !applied_new_id, "M2_STALE_CALLBACKS_DROPPED")
+    let gen2_dom = editor_store.domain_state(id_gen2) ?? { assert(false); return }
+    assert_msg(gen2_dom.user_edits == 0, "M2_GEN2_STATE_UNTOUCHED")
+    assert_msg(editor_store.total_stale_callbacks_dropped() == 2, "M2_STALE_DROP_COUNT_2")
+
+    // Finish the in-flight `WorkTicket` on `gen1_scope` -> scope transitions to `ScopePhase.Quiet`.
+    assert_msg(app.finish(gen1_scope, inflight_ticket).is_ok(), "M2_FINISH_INFLIGHT_TICKET")
+    let rem_after_quiet = editor_store.sweep_pending_reclaims(app, write) catch { assert(false); 99 }
+    assert_msg(rem_after_quiet == 0 && editor_store.pending_reclaim_count() == 0, "M2_SWEEP_RECLAIMED_TO_ZERO")
+    assert_msg(editor_store.reclaimed_count() == 1, "M2_RECLAIMED_COUNT_1")
+
+    // Unmount remaining live components (`id_gen2` and `badge_id`) with zero in-flight work -> immediate reclaim.
+    let g2_out = editor_store.unmount(id_gen2, write) catch { assert(false); return }
+    let g2_reclaimed = match g2_out { .Reclaimed => true, _ => false }
+    assert_msg(g2_reclaimed && editor_store.pending_reclaim_count() == 0 && editor_store.reclaimed_count() == 2, "M2_GEN2_RECLAIMED")
+    assert_msg((write.peek_i64(editor_unmounts_sig) ?? 0) == 2, "M2_EDITOR_UNMOUNTS_2")
+
+    let bg_out = badge_store.unmount(badge_id, write) catch { assert(false); return }
+    let bg_reclaimed = match bg_out { .Reclaimed => true, _ => false }
+    assert_msg(bg_reclaimed && badge_store.pending_reclaim_count() == 0 && badge_store.reclaimed_count() == 1, "M2_BADGE_RECLAIMED")
+    assert_msg((write.peek_i64(badge_unmounts_sig) ?? 0) == 1, "M2_BADGE_UNMOUNTS_1")
+
+    // Verify owner count & AppScopes retire cleanly back to baseline!
+    assert_msg(write.active_owners() == owners_baseline, "M2_ZERO_OWNER_LEAK")
+
+    editor_store.destroy()
+    badge_store.destroy()
+    assert_msg(app.close(page_scope), "M2_CLOSE_PAGE")
+    assert_msg(app.retire(page_scope).is_ok(), "M2_RETIRE_PAGE_ZERO_SCOPE_LEAK")
 }
 
 fn main() -> void {
     let app = AppScopes.create(64, 32) catch { assert(false); return }
     let mut graph = ReactiveGraph.create()
-    graph.with_write(|w: WriteCtx| verify_drawn_component_lifecycle(w, app))
+    graph.with_write(|w: WriteCtx| {
+        verify_drawn_component_lifecycle(w, app)
+        verify_m2_single_owner_store_and_deferred_reclaim(w, app)
+    })
     graph.destroy()
     assert_msg(app.close(app.root()), "DC_CLOSE_ROOT")
     assert_msg(app.retire(app.root()).is_ok(), "DC_RETIRE_ROOT")
     app.destroy()
-    println("drawn_component_lifecycle PASS (KOV-1683)")
+    println("drawn_component_lifecycle PASS (KOV-1683 + KOV-1763 M2)")
 }

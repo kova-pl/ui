@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {
     bindDragSource, bindDropTarget, createTransferImports, createWebTransfer,
     decodeTransfer, DropPhase, encodeTransfer,
-} from "../../src/view_backend/web_transfer.mjs";
+} from "../../web/runtime/web_transfer.mjs";
 
 const fromText = text => new TextEncoder().encode(text);
 const flush = () => new Promise(resolve => setImmediate(resolve));

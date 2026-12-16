@@ -69,6 +69,8 @@ add_test(NAME kova_supervisor_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 set_tests_properties(kova_supervisor_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
 add_test(NAME kova_app_scopes_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_app_scopes.kova")
+add_test(NAME kova_app_mcp_host_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_app_mcp_host.kova")
 add_test(NAME kova_desktop_sdk_contract_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_desktop_sdk_contract.kova")
 add_test(NAME kova_appkit_host_contract_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
@@ -107,6 +109,9 @@ add_test(NAME kova_ui_clock_controller_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 add_test(NAME kova_ui_kov1515_guards_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_kov1515_guards.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+add_test(NAME kova_ui_rendertape_color_token_themes_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_rendertape_color_token_themes.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 add_test(NAME kova_ui_fmt_lint_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_fmt_lint.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
@@ -115,6 +120,7 @@ add_test(NAME test_ui_package_cli COMMAND "${KOVA_UI_KOVA_BIN}" run
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 set_tests_properties(
     kova_app_scopes_tests
+    kova_app_mcp_host_tests
     kova_desktop_sdk_contract_tests
     kova_appkit_host_contract_tests
     kova_unified_input_ime_tests
@@ -130,12 +136,22 @@ set_tests_properties(
     kova_pure_tui_workbench_tests
     kova_ui_clock_controller_tests
     kova_ui_kov1515_guards_tests
+    kova_ui_rendertape_color_token_themes_tests
     kova_ui_fmt_lint_tests
     test_ui_package_cli
     PROPERTIES
         TIMEOUT 180
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
         ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_UI_SOURCE_DIR=${PROJECT_SOURCE_DIR};KOVA_UI_BIN=${KOVA_UI_EXE};KOVA_UI_SIM_BIN=${KOVA_UI_SIM_EXE};KOVA_UI_FIXTURES=${PROJECT_SOURCE_DIR}/conformance/fixtures;KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+if(UNIX)
+    add_test(NAME kova_pure_ansi_tui_host_hygiene_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ansi_tui_host_hygiene.kova"
+        "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+    set_tests_properties(kova_pure_ansi_tui_host_hygiene_tests PROPERTIES
+        TIMEOUT 180
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_UI_SOURCE_DIR=${PROJECT_SOURCE_DIR};KOVA_UI_BIN=${KOVA_UI_EXE};KOVA_UI_SIM_BIN=${KOVA_UI_SIM_EXE};KOVA_UI_FIXTURES=${PROJECT_SOURCE_DIR}/conformance/fixtures;KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+endif()
 
 # Pure-Kova CLI Conformance & 120k-Row Workbench Frame-Budget Traces.
 add_test(NAME kova_ui_verify_settings COMMAND "${KOVA_UI_EXE}" verify
@@ -426,6 +442,18 @@ set_tests_properties(kova_drawn_component_lifecycle_tests PROPERTIES
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
+add_test(NAME kova_subscription_owner_rollback_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_subscription_owner_rollback.kova")
+set_tests_properties(kova_subscription_owner_rollback_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+add_test(NAME kova_paragraph_cache_lease_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_paragraph_cache_lease.kova")
+set_tests_properties(kova_paragraph_cache_lease_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    LABELS "pure_kova;ui_manager;kov_1761"
+)
+
 add_test(NAME kova_retained_recording_and_paintslot_gen_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_retained_recording_and_paintslot_gen.kova")
 set_tests_properties(kova_retained_recording_and_paintslot_gen_tests PROPERTIES
@@ -495,9 +523,15 @@ set_tests_properties(kova_ui_kit_overlays_and_nav_tests PROPERTIES
 add_test(NAME kova_notebook_dual_engine_core_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_notebook_dual_engine_core.kova")
 set_tests_properties(kova_notebook_dual_engine_core_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
 add_test(NAME kova_ui_kit_full_showcase_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_ui_kit_full_showcase.kova")
 set_tests_properties(kova_ui_kit_full_showcase_tests PROPERTIES
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 120
+    ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+
 add_test(NAME kova_notebook_workbench_and_oracle_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_notebook_workbench_and_oracle.kova")
 set_tests_properties(kova_notebook_workbench_and_oracle_tests PROPERTIES

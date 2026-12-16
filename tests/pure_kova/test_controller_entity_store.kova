@@ -1,0 +1,268 @@
+//! KOV-1762 (M1) dedicated unit & regression test suite for `ControllerStore[T]`,
+//! generational `ControllerId`, value-only `MutationTicket`, and `DeferredReclaimQueue`.
+//!
+//! Covers:
+//! 1. KOV-1515 async epoch fencing: out-of-order dual requests accept only latest epoch,
+//!    stale tickets return `Err("stale_mutation")`.
+//! 2. Post-unmount & post-destroy guards: issuing new tickets fails with `Err("unmounted")`,
+//!    late commits return `Err("unmounted")`, cancel/destroy are idempotent, never double-drop.
+//! 3. Object generation vs business epoch separation + slot reuse after destroy while an
+//!    in-flight ticket from the destroyed instance returns late (must NOT update new occupant).
+//! 4. Cross-store and store-destroy/rebuild `store_epoch` isolation.
+//! 5. `Busy` window + `DeferredReclaimQueue` deterministic flush (`pending_reclaim_len() == 0`).
+//! 6. Repeated mount/unmount/destroy stress loop with non-trivial `@unique` `Drop` payload.
+//! 7. Validation failure (`@pure @no_alloc @no_suspend` validator) leaves state unchanged.
+
+package tests.pure_kova.test_controller_entity_store
+
+import std.collections.{Vec}
+import x.ui.controller.{
+    ChangeMeta, ChangeReason, ChangeSource, ControllerId, ControllerStore, MutationTicket,
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn validate_nonnegative(value: i64, _change: ChangeMeta) -> Result[void, String] {
+    if value < 0 { return Err("value must be nonnegative") }
+    return Ok(void)
+}
+
+@unique
+struct NonTrivialState {
+    tag: String,
+    items: Vec[i64],
+}
+
+impl NonTrivialState {
+    fn new(tag: String, seed: i64) -> NonTrivialState {
+        let mut items = Vec[i64].new()
+        items.push(seed)
+        items.push(seed + 1)
+        return NonTrivialState { tag: tag, items: move items }
+    }
+
+    fn sum(self) -> i64 {
+        let mut acc: i64 = 0
+        let mut i: i64 = 0
+        while i < self.items.len() {
+            acc += { let __s = self.items.as_slice(); __s[i] }
+            i += 1
+        }
+        return acc
+    }
+}
+
+impl Drop for NonTrivialState {
+    fn drop(move self) -> void {
+        let NonTrivialState { tag: _, items: move items } = move self
+        let _ = move items
+    }
+}
+
+fn read_i64(store: ControllerStore[i64], id: ControllerId) -> i64 {
+    return store.read_value(id, |v: i64| -> i64 { return v }) catch _ { -999999 }
+}
+
+// 1. KOV-1515 out-of-order dual requests + validator rejection.
+fn test_out_of_order_epoch_and_validation() -> void {
+    let meta = ChangeMeta.programmatic(ChangeReason.ActionResolved, true)
+    let mut store = ControllerStore[i64].new(1)
+    defer store.drop()
+
+    let id = store.create(10, Some(validate_nonnegative), None)
+    assert_eq(read_i64(store, id), 10)
+    assert_eq(store.current_epoch(id) catch _ { 99 }, builtin.lossy_to[u64](0))
+
+    let stale = store.issue_epoch(id) catch { assert_msg(false, "issue stale failed"); return }
+    let latest = store.issue_epoch(id) catch { assert_msg(false, "issue latest failed"); return }
+    assert_eq(stale.epoch(), builtin.lossy_to[u64](1))
+    assert_eq(latest.epoch(), builtin.lossy_to[u64](2))
+    assert_eq(store.in_flight_count(), 2)
+
+    // Latest arrives first and commits.
+    match store.commit_ticket(move latest, 42, meta) {
+        Ok(_) => {},
+        Err(msg) => assert_msg(false, "latest commit failed: " + msg),
+    }
+    assert_eq(read_i64(store, id), 42)
+    assert_eq(store.in_flight_count(), 1)
+
+    // Stale arrives second and must be rejected without clobbering 42.
+    match store.commit_ticket(move stale, 99, meta) {
+        Ok(_) => assert_msg(false, "stale commit must fail"),
+        Err(msg) => assert_eq(msg, "stale_mutation"),
+    }
+    assert_eq(read_i64(store, id), 42)
+    assert_eq(store.in_flight_count(), 0)
+
+    // Impure/invalid value rejected by pure validator leaves state intact.
+    let bad_meta = ChangeMeta { source: ChangeSource.Keyboard, reason: ChangeReason.InputChange }
+    match store.apply_change(id, -5, bad_meta) {
+        Ok(_) => assert_msg(false, "negative value must fail validation"),
+        Err(msg) => assert_eq(msg, "value must be nonnegative"),
+    }
+    assert_eq(read_i64(store, id), 42)
+}
+
+// 2. Post-unmount ticket refusal, destroy with in-flight tickets, and slot reuse isolation.
+fn test_unmount_destroy_and_slot_reuse_fence() -> void {
+    let meta = ChangeMeta.programmatic(ChangeReason.ActionResolved, true)
+    let mut store = ControllerStore[i64].new(1)
+    defer store.drop()
+
+    let id_v1 = store.create(100, None, None)
+    let inflight_commit = store.issue_epoch(id_v1) catch { assert_msg(false, "issue 1"); return }
+    let inflight_cancel = store.issue_epoch(id_v1) catch { assert_msg(false, "issue 2"); return }
+    assert_eq(inflight_commit.epoch(), builtin.lossy_to[u64](1))
+    assert_eq(inflight_cancel.epoch(), builtin.lossy_to[u64](2))
+
+    // Unmount blocks issuing any further tickets.
+    assert(store.unmount(id_v1))
+    assert(!store.is_mounted(id_v1))
+    match store.issue_epoch(id_v1) {
+        Ok(t) => {
+            t.discard()
+            assert_msg(false, "unmounted controller must not issue tickets")
+        },
+        Err(msg) => assert_eq(msg, "unmounted"),
+    }
+
+    // Destroy immediately reclaims the slot even while 2 tickets are still in-flight.
+    assert(store.destroy(id_v1))
+    assert(!store.destroy(id_v1))
+    assert(!store.is_alive(id_v1))
+    assert(store.is_empty())
+
+    // Create a brand new controller reusing the freed physical slot (new object generation).
+    let id_v2 = store.create(500, None, None)
+    assert(id_v2.index() == id_v1.index())
+    assert(id_v2.generation() != id_v1.generation())
+    assert(!id_v1.equals(id_v2))
+
+    // Late commit from destroyed id_v1 must be rejected and MUST NOT modify id_v2!
+    match store.commit_ticket(move inflight_commit, 777, meta) {
+        Ok(_) => assert_msg(false, "late commit from destroyed instance must fail"),
+        Err(msg) => assert_eq(msg, "unmounted"),
+    }
+    assert_eq(read_i64(store, id_v2), 500)
+
+    // Cancelling the remaining in-flight ticket is a clean no-op and does not disturb id_v2.
+    store.cancel_ticket(move inflight_cancel)
+    assert_eq(store.in_flight_count(), 0)
+    assert_eq(read_i64(store, id_v2), 500)
+}
+
+// 3. Store destroy/rebuild `store_epoch` guard prevents cross-store / rebuild collisions.
+fn test_store_epoch_isolation() -> void {
+    let meta = ChangeMeta.programmatic(ChangeReason.ActionResolved, true)
+    let mut old_ticket_opt: Option[MutationTicket] = None
+    {
+        let mut s1 = ControllerStore[i64].new(1)
+        let id1 = s1.create(11, None, None)
+        let t1 = s1.issue_epoch(id1) catch { assert_msg(false, "issue s1"); return }
+        old_ticket_opt = Some(move t1)
+        s1.drop()
+    }
+
+    let mut s2 = ControllerStore[i64].new(2)
+    defer s2.drop()
+    let id2 = s2.create(22, None, None)
+
+    if let Some(old_ticket) = move old_ticket_opt {
+        match s2.commit_ticket(move old_ticket, 999, meta) {
+            Ok(_) => assert_msg(false, "ticket from destroyed store_epoch=1 must be rejected"),
+            Err(msg) => assert_eq(msg, "unmounted"),
+        }
+    }
+    assert_eq(read_i64(s2, id2), 22)
+}
+
+// 4. Busy window + DeferredReclaimQueue deterministic reclamation.
+fn test_busy_deferred_reclaim_queue() -> void {
+    let meta = ChangeMeta.programmatic(ChangeReason.ActionResolved, true)
+    let mut store = ControllerStore[i64].new(1)
+    defer store.drop()
+
+    let a = store.create(1, None, None)
+    let b = store.create(2, None, None)
+    assert_eq(store.len(), 2)
+
+    store.enter_busy()
+    assert(store.is_busy())
+
+    // Destroy while busy marks unmounted/retiring immediately and queues for deferred reclaim.
+    assert(store.destroy(a))
+    assert(!store.destroy(a))
+    assert_eq(store.pending_reclaim_len(), 1)
+    assert(!store.is_mounted(a))
+
+    // Unmounted-retiring entity immediately rejects new tickets and commits even before flush.
+    match store.apply_change(a, 10, meta) {
+        Ok(_) => assert_msg(false, "retiring entity must reject writes"),
+        Err(msg) => assert_eq(msg, "unmounted"),
+    }
+
+    // flush_reclaim is a safe no-op while busy.
+    assert_eq(store.flush_reclaim(), 0)
+    assert_eq(store.len(), 2)
+
+    // Leaving the busy window automatically flushes the deferred reclaim queue.
+    let reclaimed = store.leave_busy()
+    assert_eq(reclaimed, 1)
+    assert_eq(store.pending_reclaim_len(), 0)
+    assert_eq(store.len(), 1)
+    assert(!store.is_alive(a))
+    assert(store.is_alive(b))
+
+    // Explicit defer_reclaim + manual flush_reclaim path.
+    assert(store.defer_reclaim(b))
+    assert_eq(store.pending_reclaim_len(), 1)
+    assert_eq(store.flush_reclaim(), 1)
+    assert_eq(store.pending_reclaim_len(), 0)
+    assert(store.is_empty())
+}
+
+// 5. Repeated mount/update/unmount/destroy stress test with non-trivial `@unique` Drop payload.
+fn test_non_trivial_drop_repeated_mount_cycles() -> void {
+    let meta = ChangeMeta.programmatic(ChangeReason.ActionResolved, true)
+    let mut store = ControllerStore[NonTrivialState].new(1)
+    defer store.drop()
+
+    let mut cycle: i64 = 0
+    while cycle < 64 {
+        let id = store.create(NonTrivialState.new("cycle", cycle), None, None)
+        let stale = store.issue_epoch(id) catch { assert_msg(false, "stale issue"); return }
+        let latest = store.issue_epoch(id) catch { assert_msg(false, "latest issue"); return }
+
+        match store.commit_ticket(move latest, NonTrivialState.new("updated", cycle + 100), meta) {
+            Ok(_) => {},
+            Err(msg) => assert_msg(false, "commit non-trivial failed: " + msg),
+        }
+        let sum = store.read_value(id, |s: NonTrivialState| -> i64 { return s.sum() }) catch _ { -1 }
+        assert_eq(sum, (cycle + 100) + (cycle + 101))
+
+        match store.commit_ticket(move stale, NonTrivialState.new("stale", 0), meta) {
+            Ok(_) => assert_msg(false, "stale non-trivial commit must fail"),
+            Err(msg) => assert_eq(msg, "stale_mutation"),
+        }
+
+        if cycle % 2 == 0 {
+            assert(store.destroy(id))
+        } else {
+            assert(store.defer_reclaim(id))
+            assert_eq(store.flush_reclaim(), 1)
+        }
+        assert_eq(store.pending_reclaim_len(), 0)
+        assert(store.is_empty())
+        cycle += 1
+    }
+}
+
+fn main() -> void {
+    test_out_of_order_epoch_and_validation()
+    test_unmount_destroy_and_slot_reuse_fence()
+    test_store_epoch_isolation()
+    test_busy_deferred_reclaim_queue()
+    test_non_trivial_drop_repeated_mount_cycles()
+}

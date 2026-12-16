@@ -2,7 +2,8 @@
 //! The provider supplies observed capabilities, never a guessed OS profile.
 package x.ui.desktop
 
-import std.collections.{SlotKey, SlotMap}
+import std.collections.{BoundedVec, SlotKey, SlotMap}
+import std.mem.{PoolMgr}
 import x.app.scope.{AppScopes, ScopeError, WorkTicket}
 import x.ui.{
     AsyncClipboardRequest, AsyncClipboardService, ClipboardBackendMode,
@@ -360,13 +361,24 @@ struct WindowQueueMeta {
     coalesced_resizes: u64 = 0,
 }
 
+struct DesktopWindowInner {
+    queue: SlotMap[QueuedWindowEvent],
+}
+
+fn dw_get_queued(queue: SlotMap[QueuedWindowEvent], key: SlotKey) -> Option[QueuedWindowEvent] {
+    if let Some(s) = queue.get(key) {
+        return Some(s[0])
+    }
+    return None
+}
+
 pub struct DesktopWindow {
     pub host: HostReport,
     pub mount: HybridMount,
     app: AppScopes,
-    queue: SlotMap[QueuedWindowEvent],
-    qstate: SlotMap[WindowQueueMeta],
-    qstate_key: SlotKey,
+    pool: PoolMgr,
+    ptr: *mut DesktopWindowInner,
+    qstate: BoundedVec[WindowQueueMeta],
 }
 
 impl DesktopWindow {
@@ -378,15 +390,23 @@ impl DesktopWindow {
             if err == ScopeError.Full { return Err(WindowError.Full) }
             return Err(WindowError.Inactive)
         }
-        let qstate = SlotMap[WindowQueueMeta].with_capacity(1)
-        let qstate_key = qstate.insert(WindowQueueMeta {})
+        let qstate = BoundedVec[WindowQueueMeta].new(1)
+        let _ = qstate.try_push(WindowQueueMeta {})
+        let pool = PoolMgr.new(sizeof[DesktopWindowInner](), 1)
+        let slot = pool.alloc_slot()
+        let p = unsafe { ptr.from_addr[*mut DesktopWindowInner](builtin.lossy_to[usize](slot)) }
+        unsafe {
+            *p = DesktopWindowInner {
+                queue: SlotMap[QueuedWindowEvent].with_capacity(MAX_WINDOW_EVENTS),
+            }
+        }
         return Ok(DesktopWindow {
             host: host,
             mount: mount,
             app: app,
-            queue: SlotMap[QueuedWindowEvent].with_capacity(MAX_WINDOW_EVENTS),
+            pool: pool,
+            ptr: p,
             qstate: qstate,
-            qstate_key: qstate_key,
         })
     }
 
@@ -395,27 +415,27 @@ impl DesktopWindow {
     }
 
     pub fn wake_count(self) -> u64 {
-        let st = self.qstate.get(self.qstate_key) ?? { return 0 }
-        return st.wake_count
+        if self.qstate.len() == 0 { return 0 }
+        return self.qstate.iter_get(0).wake_count
     }
 
     pub fn coalesced_resizes(self) -> u64 {
-        let st = self.qstate.get(self.qstate_key) ?? { return 0 }
-        return st.coalesced_resizes
+        if self.qstate.len() == 0 { return 0 }
+        return self.qstate.iter_get(0).coalesced_resizes
     }
 
     pub fn pending_events(self) -> i64 {
-        if !self.mount.active() { return 0 }
-        let st = self.qstate.get(self.qstate_key) ?? { return 0 }
-        return st.count
+        if !self.mount.active() || self.qstate.len() == 0 { return 0 }
+        return self.qstate.iter_get(0).count
     }
 
     @io
     fn clear_queue(self) -> void {
-        if let Some(mut st) = self.qstate.get(self.qstate_key) {
+        if self.qstate.len() > 0 {
+            let mut st = self.qstate.iter_get(0)
             let mut cur = st.head
             while let Some(k) = cur {
-                let node = self.queue.remove(k)
+                let node = unsafe { (*self.ptr).queue.remove(k) }
                 cur = match node {
                     Some(item) => item.next,
                     None => None,
@@ -425,7 +445,7 @@ impl DesktopWindow {
             st.tail = None
             st.count = 0
             st.has_wake = false
-            let _ = self.qstate.set(self.qstate_key, st)
+            if let Ok(_) = self.qstate.replace(0, st) {}
         }
     }
 
@@ -433,24 +453,24 @@ impl DesktopWindow {
     // Focus, Blur, Key, TextInput, ScaleChanged, MenuAction, NotificationAction and CloseRequested ordering.
     @io
     pub fn post_event(self, event: WindowEvent) -> Result[void, WindowError] {
-        if !self.mount.active() { return Err(WindowError.Inactive) }
+        if !self.mount.active() || self.qstate.len() == 0 { return Err(WindowError.Inactive) }
         let cur_gen = self.generation()
         if event.generation != 0 && event.generation != cur_gen {
             return Err(WindowError.StaleGeneration)
         }
-        let mut st = self.qstate.get(self.qstate_key) ?? { return Err(WindowError.Inactive) }
+        let mut st = self.qstate.iter_get(0)
         let stamped = WindowEvent { generation: cur_gen, ..event }
         if stamped.kind == WindowEventKind.Resize {
             if stamped.logical_size.width <= 0 || stamped.logical_size.height <= 0 || stamped.scale <= 0.0 {
                 return Err(WindowError.InvalidReport)
             }
             if let Some(tail_key) = st.tail {
-                if let Some(mut tail_node) = self.queue.get(tail_key) {
+                if let Some(mut tail_node) = dw_get_queued(unsafe { (*self.ptr).queue }, tail_key) {
                     if tail_node.event.kind == WindowEventKind.Resize {
                         tail_node.event = stamped
-                        let _ = self.queue.set(tail_key, tail_node)
+                        let _ = unsafe { (*self.ptr).queue.set(tail_key, tail_node) }
                         st.coalesced_resizes += 1
-                        let _ = self.qstate.set(self.qstate_key, st)
+                        if let Ok(_) = self.qstate.replace(0, st) {}
                         return Ok(void)
                     }
                 }
@@ -462,13 +482,13 @@ impl DesktopWindow {
         if st.count >= MAX_WINDOW_EVENTS {
             return Err(WindowError.Full)
         }
-        let new_key = self.queue.insert_reserved(QueuedWindowEvent { event: stamped }) catch {
+        let new_key = unsafe { (*self.ptr).queue.insert_reserved(QueuedWindowEvent { event: stamped }) } catch {
             return Err(WindowError.Full)
         }
         if let Some(tail_key) = st.tail {
-            if let Some(mut tail_node) = self.queue.get(tail_key) {
+            if let Some(mut tail_node) = dw_get_queued(unsafe { (*self.ptr).queue }, tail_key) {
                 tail_node.next = Some(new_key)
-                let _ = self.queue.set(tail_key, tail_node)
+                let _ = unsafe { (*self.ptr).queue.set(tail_key, tail_node) }
             }
         } else {
             st.head = Some(new_key)
@@ -478,7 +498,7 @@ impl DesktopWindow {
         if stamped.kind == WindowEventKind.Wake {
             st.has_wake = true
         }
-        let _ = self.qstate.set(self.qstate_key, st)
+        if let Ok(_) = self.qstate.replace(0, st) {}
         return Ok(void)
     }
 
@@ -656,12 +676,12 @@ impl DesktopWindow {
     // Signal the owning UI loop without delivering foreign data off-thread.
     @io
     pub fn wake(self, target_generation: u64) -> bool {
-        if !self.mount.active() { return false }
+        if !self.mount.active() || self.qstate.len() == 0 { return false }
         let cur_gen = self.generation()
         if target_generation != 0 && target_generation != cur_gen { return false }
-        let mut st = self.qstate.get(self.qstate_key) ?? { return false }
+        let mut st = self.qstate.iter_get(0)
         st.wake_count += 1
-        let _ = self.qstate.set(self.qstate_key, st)
+        if let Ok(_) = self.qstate.replace(0, st) {}
         self.post_event(WindowEvent { kind: WindowEventKind.Wake, generation: cur_gen }) catch {
             return false
         }
@@ -674,14 +694,15 @@ impl DesktopWindow {
             self.clear_queue()
             return None
         }
-        let mut st = self.qstate.get(self.qstate_key) ?? { return None }
+        if self.qstate.len() == 0 { return None }
+        let mut st = self.qstate.iter_get(0)
         let head_key = st.head ?? { return None }
-        let node = self.queue.remove(head_key) ?? { return None }
+        let node = unsafe { (*self.ptr).queue.remove(head_key) } ?? { return None }
         st.head = node.next
         if st.head.is_none() { st.tail = None }
         st.count -= 1
         if node.event.kind == WindowEventKind.Wake { st.has_wake = false }
-        let _ = self.qstate.set(self.qstate_key, st)
+        if let Ok(_) = self.qstate.replace(0, st) {}
         return Some(node.event)
     }
 
@@ -715,11 +736,11 @@ impl DesktopWindow {
     pub fn detach(self) -> Result[void, HybridError] {
         self.mount.detach() catch err { return Err(err) }
         self.clear_queue()
-        let _ = self.qstate.remove(self.qstate_key)
-        let queue = self.queue
-        let qstate = self.qstate
-        queue.destroy()
-        qstate.destroy()
+        self.qstate.destroy()
+        if builtin.addr(self.ptr) != 0 {
+            unsafe { builtin.drop_in_place[DesktopWindowInner](*self.ptr) }
+        }
+        unsafe { self.pool.destroy() }
         return Ok(void)
     }
 }

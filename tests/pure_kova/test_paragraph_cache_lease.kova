@@ -1,0 +1,195 @@
+//! Pure-Kova verification suite for `KOV-1761` (`[UI Manager M4]` Paragraph Cache Eviction &
+//! Short-Borrow vs Explicit-Lease Boundary):
+//! 1. Retained cache hit & miss + synchronous short borrow (`with_paragraph_sync`, 1 handle check per paragraph);
+//! 2. `TransientStream` same-slot new revision overwrite:
+//!    - Old `ParagraphId` immediately invalidated for new borrows;
+//!    - Active in-flight paint lease keeps old paragraph alive until final `release_lease`;
+//!    - Physical release executes strictly once on final return;
+//! 3. `RetainedImmutable` LRU eviction while in-flight paint holds a cross-frame lease:
+//!    - Evicted entry detached from cache index (old ID rejected by `with_paragraph_sync`);
+//!    - Multiple leases on same evicted paragraph keep it alive until the LAST lease returns;
+//!    - Duplicate `release_lease` rejected as `StaleLeaseToken` (zero double-free);
+//! 4. Lease byte budget enforcement (`LeaseBudgetExceeded` when detached retained bytes + request > budget);
+//! 5. Cache teardown (`destroy_or_retire`) while a lease is still active:
+//!    - Unleased paragraphs freed immediately;
+//!    - Leased paragraph survives teardown, remains readable via `read_leased`, and frees on last release;
+//!    - Final `residual_paragraphs() == 0`, `current_live_bytes == 0`, `retained_lease_bytes == 0`.
+
+package main
+
+import x.ui.paragraph_cache_lease.{
+    ParagraphLeaseCache,
+    ParagraphLeaseError,
+    ParagraphLeaseTier,
+    ParagraphMetricsSnapshot,
+}
+
+fn verify_short_borrow_and_transient_overwrite() -> void {
+    let mut cache = ParagraphLeaseCache.create(4, 4, 4096) catch { assert(false); return }
+
+    // 1. TransientStream rev=1 in slot 0 + synchronous short borrow (1 handle check per paragraph).
+    let p_rev1 = cache.shape_or_lookup(
+        ParagraphLeaseTier.TransientStream { revision: 1, slot_hint: 0 },
+        0x1001,
+        0x43c80000,
+        48,
+        2,
+        512,
+    ) catch { assert(false); return }
+
+    let glyphs1 = cache.with_paragraph_sync(p_rev1, |snap: ParagraphMetricsSnapshot| -> u32 {
+        return snap.glyph_count
+    }) catch { assert(false); 0 }
+    assert_msg(glyphs1 == 48, "M4_TRANSIENT_SYNC_BORROW_OK")
+
+    // Same revision + slot_hint hits transient cache.
+    let p_rev1_hit = cache.shape_or_lookup(
+        ParagraphLeaseTier.TransientStream { revision: 1, slot_hint: 0 },
+        0x1001,
+        0x43c80000,
+        48,
+        2,
+        512,
+    ) catch { assert(false); return }
+    assert_msg(cache.telemetry().transient_hits == 1, "M4_TRANSIENT_HIT_1")
+
+    // Acquire an explicit cross-frame lease simulating an in-flight paint pass on rev=1.
+    let lease_rev1 = cache.acquire_lease(p_rev1_hit) catch { assert(false); return }
+
+    // 2. Overwrite slot 0 with rev=2 while `lease_rev1` is still in flight!
+    let p_rev2 = cache.shape_or_lookup(
+        ParagraphLeaseTier.TransientStream { revision: 2, slot_hint: 0 },
+        0x1002,
+        0x43c80000,
+        64,
+        3,
+        768,
+    ) catch { assert(false); return }
+    assert_msg(cache.telemetry().transient_overwrites == 1, "M4_TRANSIENT_OVERWRITE_1")
+    assert_msg(cache.telemetry().physical_frees == 0, "M4_DEFERRED_FREE_WHILE_LEASED")
+    assert_msg(cache.telemetry().retained_lease_bytes == 512, "M4_RETAINED_LEASE_BYTES_512")
+
+    // Old ID MUST be rejected by new synchronous borrows & new lease acquires!
+    assert_msg(cache.with_paragraph_sync(p_rev1, |s: ParagraphMetricsSnapshot| s.glyph_count).is_err(), "M4_OLD_ID_REJECTED_SYNC")
+    assert_msg(cache.acquire_lease(p_rev1).is_err(), "M4_OLD_ID_REJECTED_LEASE")
+
+    // In-flight paint lease can STILL read valid rev=1 data safely!
+    let leased_glyphs = cache.read_leased(lease_rev1, |s: ParagraphMetricsSnapshot| -> u32 {
+        assert_msg(s.detached_from_cache, "M4_LEASE_SEES_DETACHED_FLAG")
+        return s.glyph_count
+    }) catch { assert(false); 0 }
+    assert_msg(leased_glyphs == 48, "M4_LEASE_READ_REV1_VALID")
+
+    // New rev=2 is live via short borrow.
+    let glyphs2 = cache.with_paragraph_sync(p_rev2, |s: ParagraphMetricsSnapshot| s.glyph_count) catch { assert(false); 0 }
+    assert_msg(glyphs2 == 64, "M4_REV2_LIVE")
+
+    // Release `lease_rev1` -> triggers physical free strictly ONCE.
+    let freed_on_release = cache.release_lease(lease_rev1) catch { assert(false); false }
+    assert_msg(freed_on_release, "M4_FREED_ON_LAST_LEASE_RETURN")
+    assert_msg(cache.telemetry().physical_frees == 1, "M4_PHYSICAL_FREE_ONCE")
+    assert_msg(cache.telemetry().retained_lease_bytes == 0, "M4_RETAINED_BYTES_ZERO")
+
+    // Duplicate release or read on released lease MUST fail cleanly.
+    assert_msg(cache.release_lease(lease_rev1).is_err(), "M4_NO_DOUBLE_RELEASE")
+    assert_msg(cache.read_leased(lease_rev1, |s: ParagraphMetricsSnapshot| s.glyph_count).is_err(), "M4_STALE_LEASE_READ_ERR")
+
+    let rem = cache.destroy_or_retire()
+    assert_msg(rem == 0 && cache.residual_paragraphs() == 0, "M4_TRANSIENT_CLEAN_TEARDOWN")
+    assert_msg(cache.telemetry().physical_frees == 2, "M4_ALL_2_FREED_ONCE")
+    cache.drop_cache()
+}
+
+fn verify_lru_eviction_multi_lease_budget_and_destroy() -> void {
+    // Capacity = 2 retained entries; retained lease byte budget = 1024 bytes.
+    let mut cache = ParagraphLeaseCache.create(2, 4, 1024) catch { assert(false); return }
+
+    let p1 = cache.shape_or_lookup(
+        ParagraphLeaseTier.RetainedImmutable { key_hash: 101, width_bits: 0x43c80000 },
+        101,
+        0x43c80000,
+        100,
+        4,
+        600,
+    ) catch { assert(false); return }
+
+    let p2 = cache.shape_or_lookup(
+        ParagraphLeaseTier.RetainedImmutable { key_hash: 102, width_bits: 0x43c80000 },
+        102,
+        0x43c80000,
+        120,
+        5,
+        600,
+    ) catch { assert(false); return }
+
+    // Touch p2 so p1 is the LRU victim.
+    let p2_hit = cache.shape_or_lookup(
+        ParagraphLeaseTier.RetainedImmutable { key_hash: 102, width_bits: 0x43c80000 },
+        102,
+        0x43c80000,
+        120,
+        5,
+        600,
+    ) catch { assert(false); return }
+    assert_msg(cache.telemetry().retained_hits == 1, "M4_RETAINED_HIT_1")
+
+    // Acquire TWO concurrent leases on p1 (simulating overlapped paint + accessibility read).
+    let l1_a = cache.acquire_lease(p1) catch { assert(false); return }
+    let l1_b = cache.acquire_lease(p1) catch { assert(false); return }
+
+    // Insert p3 -> evicts p1 (LRU), but p1 MUST NOT be physically freed while 2 leases are active!
+    let p3 = cache.shape_or_lookup(
+        ParagraphLeaseTier.RetainedImmutable { key_hash: 103, width_bits: 0x43c80000 },
+        103,
+        0x43c80000,
+        140,
+        6,
+        600,
+    ) catch { assert(false); return }
+    assert_msg(cache.telemetry().retained_evictions == 1, "M4_LRU_EVICTION_1")
+    assert_msg(cache.telemetry().physical_frees == 0, "M4_EVICTED_P1_STILL_ALIVE")
+    assert_msg(cache.telemetry().retained_lease_bytes == 600, "M4_DETACHED_P1_COUNTS_TO_BUDGET")
+    assert_msg(cache.with_paragraph_sync(p1, |s: ParagraphMetricsSnapshot| s.glyph_count).is_err(), "M4_EVICTED_P1_STALE_FOR_SYNC")
+
+    // Budget check: retained_lease_bytes (600) + p3 (600) = 1200 > 1024 -> LeaseBudgetExceeded!
+    let over_budget = cache.acquire_lease(p3)
+    let is_budget_err = match over_budget {
+        Err(ParagraphLeaseError.LeaseBudgetExceeded { .. }) => true,
+        _ => false,
+    }
+    assert_msg(is_budget_err && cache.telemetry().lease_budget_rejections == 1, "M4_LEASE_BUDGET_ENFORCED")
+
+    // Release first lease on p1 -> STILL 1 lease active, so NOT freed yet!
+    let freed_a = cache.release_lease(l1_a) catch { assert(false); true }
+    assert_msg(!freed_a && cache.telemetry().physical_frees == 0, "M4_STILL_ALIVE_AFTER_FIRST_RELEASE")
+
+    // Release second (final) lease on p1 -> physically freed strictly ONCE, budget drops back to 0!
+    let freed_b = cache.release_lease(l1_b) catch { assert(false); false }
+    assert_msg(freed_b && cache.telemetry().physical_frees == 1, "M4_FREED_ON_FINAL_LEASE")
+    assert_msg(cache.telemetry().retained_lease_bytes == 0, "M4_BUDGET_RECOVERED_TO_ZERO")
+
+    // Acquire a lease on p2_hit, then destroy cache while lease is still active!
+    let l2 = cache.acquire_lease(p2_hit) catch { assert(false); return }
+    let rem_after_destroy = cache.destroy_or_retire()
+    assert_msg(rem_after_destroy == 1, "M4_DESTROY_KEEPS_ONLY_LEASED_P2")
+    assert_msg(cache.telemetry().physical_frees == 2, "M4_P3_FREED_ON_DESTROY")
+    assert_msg(cache.with_paragraph_sync(p2_hit, |s: ParagraphMetricsSnapshot| s.glyph_count).is_err(), "M4_DESTROYED_REJECTS_SYNC")
+
+    // Active lease l2 remains readable after cache destroy, then frees p2 on final release!
+    let p2_glyphs = cache.read_leased(l2, |s: ParagraphMetricsSnapshot| s.glyph_count) catch { assert(false); 0 }
+    assert_msg(p2_glyphs == 120, "M4_LEASE_SURVIVES_CACHE_DESTROY")
+    let freed_l2 = cache.release_lease(l2) catch { assert(false); false }
+    assert_msg(freed_l2, "M4_P2_FREED_ON_FINAL_RELEASE")
+
+    let t = cache.telemetry()
+    assert_msg(cache.residual_paragraphs() == 0, "M4_ZERO_RESIDUAL_PARAGRAPHS")
+    assert_msg(t.current_live_bytes == 0 && t.retained_lease_bytes == 0, "M4_ZERO_LIVE_BYTES")
+    assert_msg(t.physical_frees == 3, "M4_EXACTLY_3_PHYSICAL_FREES")
+    cache.drop_cache()
+}
+
+fn main() -> void {
+    verify_short_borrow_and_transient_overwrite()
+    verify_lru_eviction_multi_lease_budget_and_destroy()
+    println("paragraph_cache_lease PASS (KOV-1761 M4)")
+}

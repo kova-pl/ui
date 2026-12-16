@@ -1,0 +1,339 @@
+//! KOV-1760 (M0) independent UI Manager contract fixtures for Kova v0.5.0 `EntityStore[T]`.
+//!
+//! Verifies without modifying any product code under `x/`:
+//! 1. `@unique` container + `Drop` counter state supports insert/read/modify/remove,
+//!    early error return followed by re-access, and exact-once `Drop`.
+//! 2. Same-ID `modify_pair` (`SameEntityPairForbidden`), cross-store ID (`StaleOrInvalidEntity`),
+//!    slot reuse after removal (`StaleOrInvalidEntity`), and store destroy/rebuild boundary.
+//! 3. Minimal UI-thread event loop carrying only domain IDs + owned result payloads back to
+//!    the UI thread for `Prepare -> Commit -> Cleanup`.
+//! 4. Optional `KOVA_BIN`-driven negative fixture compilation gate verifying compile-time
+//!    rejection of suspend-across-borrow, borrow escape, re-entrant structural mutation,
+//!    and escaping scoped mutable callbacks.
+
+package tests.pure_kova.test_ui_manager_m0_contract
+
+import std.collections.{Vec}
+import std.collections.entity_store.{EntityId, EntityStore, LeaseErr}
+import std.env.{env_get}
+import std.text.{contains}
+import x.tooling.fmt.{run_cmd}
+import x.tooling.fs.{tl_path_join}
+
+@unique
+struct TrackedContainer {
+    items: Vec[i64],
+    label: String,
+}
+
+impl TrackedContainer {
+    fn new(label: String) -> TrackedContainer {
+        return TrackedContainer {
+            items: Vec[i64].new(),
+            label: label,
+        }
+    }
+
+    fn push_value(mut self, value: i64) -> void {
+        self.items.push(value)
+    }
+
+    fn sum(self) -> i64 {
+        let mut total: i64 = 0
+        let mut i: i64 = 0
+        while i < self.items.len() {
+            total += { let __s = self.items.as_slice(); __s[i] }
+            i += 1
+        }
+        return total
+    }
+}
+
+impl Drop for TrackedContainer {
+    fn drop(move self) -> void {
+        let TrackedContainer { items: move items, label: _ } = move self
+        let _ = move items
+    }
+}
+
+@unique
+struct TrackedState {
+    payload: TrackedContainer,
+    version: u64,
+    dropped_signal: bool,
+}
+
+impl TrackedState {
+    fn new(label: String) -> TrackedState {
+        return TrackedState {
+            payload: TrackedContainer.new(label),
+            version: 0,
+            dropped_signal: false,
+        }
+    }
+}
+
+impl Drop for TrackedState {
+    fn drop(move self) -> void {
+        let TrackedState { payload: move payload, version: _, dropped_signal: _ } = move self
+        let _ = move payload
+    }
+}
+
+enum EarlyAbort {
+    ValidationFailed,
+}
+
+@no_suspend
+fn fail_early() -> Result[i64, EarlyAbort] {
+    return Err(EarlyAbort.ValidationFailed)
+}
+
+// 1. Verify @unique container + Drop lifecycle, early error return, and exact-once removal.
+fn test_unique_drop_and_early_return() -> void {
+    let mut store = EntityStore[TrackedState].new()
+    defer store.drop()
+
+    let id = store.insert(TrackedState.new("alpha"))
+    assert_eq(store.len(), 1)
+
+    let mutated = store.modify(id, |state| -> i64 {
+        state.payload.push_value(10)
+        state.payload.push_value(32)
+        state.version += 1
+        return state.payload.sum()
+    }) catch _ { -1 }
+    assert_eq(mutated, 42)
+
+    let aborted = store.modify(id, |state| -> Result[i64, EarlyAbort] {
+        state.version += 1
+        let v = try fail_early()
+        return Ok(v)
+    }) catch _ { Ok(-1) }
+    let Err(EarlyAbort.ValidationFailed) = aborted else {
+        assert_msg(false, "expected EarlyAbort.ValidationFailed")
+        return
+    }
+
+    // After early error return, the write lease has ended and both read and modify work again.
+    let read_ver = store.read(id, |state: TrackedState| -> u64 {
+        return state.version
+    }) catch _ { 0 }
+    assert_eq(read_ver, builtin.lossy_to[u64](2))
+
+    let after_abort = store.modify(id, |state| -> i64 {
+        state.payload.push_value(8)
+        return state.payload.sum()
+    }) catch _ { -1 }
+    assert_eq(after_abort, 50)
+
+    // Remove succeeds exactly once; second remove is None (no double-drop).
+    let mut drop_events: i64 = 0
+    if let Some(removed) = store.remove(id) {
+        assert_eq(removed.payload.sum(), 50)
+        drop_events += 1
+    }
+    assert_eq(drop_events, 1)
+    assert(store.remove(id).is_none())
+    assert_eq(drop_events, 1)
+    assert(store.is_empty())
+}
+
+// 2. Verify same-ID modify_pair, cross-store ID, slot reuse, and store rebuild boundary.
+fn test_generational_and_cross_store_boundaries() -> void {
+    let mut store_a = EntityStore[i64].new()
+    defer store_a.drop()
+    let mut store_b = EntityStore[i64].new()
+    defer store_b.drop()
+
+    let a1 = store_a.insert(100)
+    let a2 = store_a.insert(200)
+    let b1 = store_b.insert(999)
+
+    // Same-ID modify_pair must be rejected at runtime.
+    let same_res = store_a.modify_pair(a1, a1, |left, right| -> i64 {
+        return left + right
+    })
+    let Err(LeaseErr.SameEntityPairForbidden) = same_res else {
+        assert_msg(false, "same-ID modify_pair must fail with SameEntityPairForbidden")
+        return
+    }
+
+    // Distinct-ID modify_pair succeeds and allows early error return + re-access.
+    let pair_abort = store_a.modify_pair(a1, a2, |mut left, mut right| -> Result[i64, EarlyAbort] {
+        left += 5
+        right += 7
+        let v = try fail_early()
+        return Ok(v)
+    }) catch _ { Ok(-1) }
+    let Err(EarlyAbort.ValidationFailed) = pair_abort else {
+        assert_msg(false, "pair early abort expected")
+        return
+    }
+    let pair_sum = store_a.modify_pair(a1, a2, |left, right| -> i64 {
+        return left + right
+    }) catch _ { -1 }
+    assert_eq(pair_sum, 312)
+
+    // Cross-store ID must fail with StaleOrInvalidEntity.
+    let cross_res = store_a.modify(b1, |v| -> i64 { return v })
+    let Err(LeaseErr.StaleOrInvalidEntity) = cross_res else {
+        assert_msg(false, "cross-store ID must fail with StaleOrInvalidEntity")
+        return
+    }
+    assert(store_b.validate_id(a1).is_err())
+
+    // Slot reuse after removal: old generation handle must be rejected while new handle succeeds.
+    let removed = store_a.remove(a1) ?? {
+        assert_msg(false, "remove a1 failed")
+        return
+    }
+    assert_eq(removed, 105)
+    let reused = store_a.insert(777)
+    assert(store_a.validate_id(a1).is_err())
+    assert(store_a.validate_id(reused).is_ok())
+    let reused_val = store_a.read(reused, |v: i64| -> i64 { return v }) catch _ { -1 }
+    assert_eq(reused_val, 777)
+
+    // Store destroy & rebuild: track an explicit domain store_epoch alongside EntityId because
+    // allocator address reuse can produce matching truncated instance_tag() values.
+    let mut ephemeral_epoch: u64 = 1
+    let mut old_id = EntityId { store_id: 0, index: 0, generation: 0 }
+    let mut old_epoch: u64 = 0
+    {
+        let mut s1 = EntityStore[i64].new()
+        old_id = s1.insert(11)
+        old_epoch = ephemeral_epoch
+        s1.drop()
+    }
+    ephemeral_epoch += 1
+    let mut s2 = EntityStore[i64].new()
+    defer s2.drop()
+    let fresh_id = s2.insert(22)
+    assert(old_epoch != ephemeral_epoch)
+    let fresh_val = s2.read(fresh_id, |v: i64| -> i64 { return v }) catch _ { -1 }
+    assert_eq(fresh_val, 22)
+}
+
+// 3. Minimal UI-thread event loop carrying only domain ID + epoch + owned result back to UI thread.
+struct DomainId {
+    entity: EntityId,
+    store_epoch: u64,
+}
+
+struct PendingWorkResult {
+    target: DomainId,
+    request_epoch: u64,
+    owned_value: i64,
+}
+
+struct LoopEntity {
+    value: i64,
+    epoch: u64,
+    unmounted: bool,
+}
+
+fn test_minimal_ui_event_loop_roundtrip() -> void {
+    let store_epoch: u64 = 1
+    let mut store = EntityStore[LoopEntity].new()
+    defer store.drop()
+
+    let raw_id = store.insert(LoopEntity { value: 0, epoch: 0, unmounted: false })
+    let dom_id = DomainId { entity: raw_id, store_epoch: store_epoch }
+
+    // Prepare #1 and Prepare #2 on UI thread (no borrows cross into the queue).
+    let req1_epoch = store.modify(dom_id.entity, |e| -> u64 {
+        e.epoch += 1
+        return e.epoch
+    }) catch _ { 0 }
+    let req2_epoch = store.modify(dom_id.entity, |e| -> u64 {
+        e.epoch += 1
+        return e.epoch
+    }) catch _ { 0 }
+
+    // Worker completes out-of-order: req2 arrives before stale req1.
+    let mut inbox = Vec[PendingWorkResult].new()
+    defer inbox.drop()
+    inbox.push(PendingWorkResult { target: dom_id, request_epoch: req2_epoch, owned_value: 200 })
+    inbox.push(PendingWorkResult { target: dom_id, request_epoch: req1_epoch, owned_value: 100 })
+
+    // UI thread drains inbox: only latest epoch commits; stale req1 is ignored.
+    let mut accepted: i64 = 0
+    let mut rejected_stale: i64 = 0
+    let mut i: i64 = 0
+    while i < inbox.len() {
+        let msg = { let __s = inbox.as_slice(); __s[i] }
+        if msg.target.store_epoch == store_epoch {
+            let outcome = store.modify(msg.target.entity, |e| -> i64 {
+                if e.unmounted { return -2 }
+                if msg.request_epoch != e.epoch { return -1 }
+                e.value = msg.owned_value
+                return 1
+            }) catch _ { -2 }
+            if outcome == 1 {
+                accepted += 1
+            } else if outcome == -1 {
+                rejected_stale += 1
+            }
+        }
+        i += 1
+    }
+
+    assert_eq(accepted, 1)
+    assert_eq(rejected_stale, 1)
+    let final_val = store.read(dom_id.entity, |e: LoopEntity| -> i64 { return e.value }) catch _ { -1 }
+    assert_eq(final_val, 200)
+}
+
+// 4. Negative compile-time rejection gate (runs when KOVA_BIN is set).
+fn check_negative_fixture(kova_bin: String, src_dir: String, rel_path: String, expected_token: String) -> void {
+    let full_path = tl_path_join(src_dir, rel_path)
+    let mut argv = Vec[String].new()
+    argv.push("check")
+    argv.push(full_path)
+    let res = run_cmd(kova_bin, argv, src_dir)
+    assert_msg(res.code != 0, "negative fixture must fail compilation: " + rel_path)
+    if expected_token != "" {
+        assert_msg(
+            contains(res.stderr + res.stdout, expected_token),
+            "expected diagnostic " + expected_token + " for " + rel_path,
+        )
+    }
+}
+
+fn test_negative_compile_gates() -> void {
+    let src_dir = env_get("KOVA_UI_SOURCE_DIR") ?? "."
+    if let Some(kova_bin) = env_get("KOVA_BIN") {
+        check_negative_fixture(
+            kova_bin,
+            src_dir,
+            "tests/pure_kova/manager_m0_negative/neg_modify_suspend.kova",
+            "E0943",
+        )
+        check_negative_fixture(
+            kova_bin,
+            src_dir,
+            "tests/pure_kova/manager_m0_negative/neg_escape_borrow.kova",
+            "E0707",
+        )
+        check_negative_fixture(
+            kova_bin,
+            src_dir,
+            "tests/pure_kova/manager_m0_negative/neg_reentrant_structural_mut.kova",
+            "",
+        )
+        check_negative_fixture(
+            kova_bin,
+            src_dir,
+            "tests/pure_kova/manager_m0_negative/neg_store_callback_in_struct.kova",
+            "E0943",
+        )
+    }
+}
+
+fn main() -> void {
+    test_unique_drop_and_early_return()
+    test_generational_and_cross_store_boundaries()
+    test_minimal_ui_event_loop_roundtrip()
+    test_negative_compile_gates()
+}
