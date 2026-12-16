@@ -1,13 +1,18 @@
 # UI 异步状态与取消
 
-每个 `TaskOwner[T]` 在 UI 线程独占一组可独立挂载的值。`T` 需要满足 `Copy + Send`。后台任务接收可按值捕获的快照，返回 `Some(value)` 或 `None`。不要把 UI 上下文、借用切片或 `@unique` 资源放进任务。共享通道等句柄必须在任务结束前保持有效。
+每个 `TaskOwner[T]` 在 UI 线程独占一组可独立挂载的值。`T` 需要满足 `Copy + Send`。后台任务可接收满足 `Send` 的快照或具备同步析构的 `@unique` 作业，返回 `Some(value)` 或 `None`。不要把 UI 上下文、局部 Manager 或可能逃逸的借用切片放进任务。共享通道等句柄必须在任务结束前保持有效。
 
 ```kova
 import x.ui.task_owner.{TaskOwner, OwnerJob}
 import std.task.{TaskMgr, monotonic_now_ns}
 import std.time.{Deadline}
 
+@unique
 struct Value { n: i64 }
+
+impl Drop for Value {
+    fn drop(move self) { println(f"released {self.n}") }
+}
 
 impl OwnerJob for Value {
     type Output = i64
@@ -21,7 +26,9 @@ fn main() -> i64 {
     let mut owner = TaskOwner[i64].new(1)
     defer owner.drop()
     let id = owner.mount(10)
-    assert(owner.submit(id, workers, Value { n: 42 }))
+    let job = Value { n: 42 }
+    let accepted = owner.submit(id, workers, move job)
+    assert(accepted)
     assert(workers.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
     assert_eq(owner.pump(1), 1)
     assert_eq(owner.value(id) ?? -1, 42)
@@ -31,6 +38,15 @@ fn main() -> i64 {
 ```
 
 作业回调 `run(move self)` 最多执行一次，可将作业继续移交给其他函数。实现旧版 `run(self)` 时请改为显式 `move self`。
+
+提交前就要决定是否移交。调用 `owner.submit(id, workers, move job)` 或 `badge.refresh(id, workers, move source)` 后，即使返回 `false`，也不能取回或再次释放原变量。CountSource.load(self, key) 只在任务执行期间借用数据源，资源依然归作业拥有。
+
+| 场景 | 资源归属与清理 |
+|---|---|
+| ID 已失效或队列已满 | 提交方同步析构未运行的作业。原有已接纳任务仍可提交结果 |
+| 已入队但执行前被取消 | 任务系统释放未运行的闭包。不能依赖作业函数内部的 defer 释放捕获值 |
+| 运行期间取消 | 等待清理完成，先执行已注册的 defer，再释放仍持有的值。卸载后的结果不写回 |
+| 正常执行 | run 接管资源，可继续移交。显式移出的字段不再由原闭包释放 |
 
 示例用 `join` 固定断言时机，多实例测试见 [test_task_owner.kova](../tests/pure_kova/test_task_owner.kova)。实际 UI 按以下顺序工作。
 
@@ -48,5 +64,6 @@ fn main() -> i64 {
 ```sh
 "$KOVA_BIN" run --verify-llvm --sanitize=mem tests/pure_kova/test_task_owner.kova
 "$KOVA_BIN" run --verify-llvm --sanitize=mem tests/pure_kova/test_async_badge.kova
+python3 scripts/verify_owned_jobs.py "$KOVA_BIN"
 python3 tests/negative/check_task_owner.py "$KOVA_BIN"
 ```
