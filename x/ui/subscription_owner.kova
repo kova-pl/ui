@@ -38,11 +38,11 @@
 //! //       },
 //! //   )?
 //! //
-//! // Host-driven guarded callback (safe if callback calls `close` reentrantly):
-//! //   if let Some(tok) = self.snapshot_group.begin_callback(write, info.generation) {
-//! //       // ... invoke component handler (may call `self.snapshot_group.close(write)`) ...
-//! //       let _ = self.snapshot_group.end_callback(write, tok)
-//! //   }
+//! // Pass the binding captured at registration, even when handling a late event.
+//! //   let result = self.snapshot_group.with_callback(write, info, |owner| -> bool {
+//! //       if should_close { return owner.request_close(write) }
+//! //       return false
+//! //   })
 //! //
 //! // Unmount / teardown (idempotent across repeated calls in the same frame):
 //! //   let _ = self.snapshot_group.close(write)
@@ -87,6 +87,7 @@ pub enum SubscriptionCallbackAction {
 
 /// Immutable snapshot of a committed subscription binding.
 pub struct SubscriptionBindingInfo {
+    graph_instance: u64,
     pub child_owner: OwnerHandle,
     pub binding_handle: BindingHandle,
     pub source_signal: SignalHandle,
@@ -134,6 +135,7 @@ fn map_snapshot_error(err: SnapshotSignalError) -> SubscriptionOwnerError {
 @no_suspend
 fn make_binding_info(active: ActiveSubscription) -> SubscriptionBindingInfo {
     return SubscriptionBindingInfo {
+        graph_instance: active.graph_instance,
         child_owner: active.child_owner,
         binding_handle: active.binding_handle,
         source_signal: active.source_signal,
@@ -647,6 +649,31 @@ impl SubscriptionOwnerGroup {
         return Ok(make_binding_info(prepared))
     }
 
+    /// Invoke a synchronous handler only while the captured binding is live.
+    /// None means the event was rejected. Some preserves the handler's result,
+    /// even on an early return. Calling owner.request_close(write) fences immediately
+    /// and defers teardown until the outermost handler returns.
+    @io
+    pub fn with_callback[R](
+        mut self,
+        write: WriteCtx,
+        binding: SubscriptionBindingInfo,
+        run: @no_suspend fn(mut SubscriptionOwnerGroup) -> R,
+    ) -> Option[R] {
+        // Separate groups start with the same generation. Slot numbers can also
+        // repeat across graphs and after owner disposal.
+        let Some(active) = self.active_binding else { return None }
+        if binding.graph_instance != active.graph_instance ||
+           binding.child_owner.idx != active.child_owner.idx ||
+           binding.child_owner.generation != active.child_owner.generation {
+            return None
+        }
+        let Some(token) = self.begin_callback(write, binding.generation) else { return None }
+        let value = run(mut self)
+        let _ = self.end_callback(write, token)
+        return Some(value)
+    }
+
     /// Enters a host-driven guarded callback section for `expected_generation`.
     /// Returns `None` if the group is closed, pending close, fenced, or the generation is stale.
     @io
@@ -719,6 +746,23 @@ impl SubscriptionOwnerGroup {
         return false
     }
 
+    /// Fence a binding from its synchronous callback without running disposal
+    /// code on the handler stack. Outside a callback use close instead.
+    @io
+    @no_suspend
+    pub fn request_close(mut self, write: WriteCtx) -> bool {
+        if self.callback_depth == 0 || self.pending_close { return false }
+        let Some(active) = self.active_binding else { return false }
+        if active.graph_instance != write.graph_instance() { return false }
+        self.pending_close = true
+        self.generation = self.generation + 1
+        let mut wm = write
+        if wm.owner_is_live(active.child_owner) {
+            let _ = wm.set_bool(active.fenced_sig, true)
+        }
+        return true
+    }
+
     /// Idempotently closes and cleans up the active subscription group.
     ///
     /// - If invoked **during an active callback** (`callback_depth > 0`), immediately fences
@@ -735,18 +779,7 @@ impl SubscriptionOwnerGroup {
             return false
         }
         if active.graph_instance != write.graph_instance() { return false }
-        if self.callback_depth > 0 {
-            if self.pending_close {
-                return false
-            }
-            self.pending_close = true
-            self.generation = self.generation + 1
-            let mut wm = write
-            if wm.owner_is_live(active.child_owner) {
-                let _ = wm.set_bool(active.fenced_sig, true)
-            }
-            return true
-        }
+        if self.callback_depth > 0 { return self.request_close(write) }
         if write.is_in_compute_phase() {
             self.pending_close = true
             return false
