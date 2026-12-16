@@ -1,0 +1,136 @@
+//! Line-oriented notification panel. UI state never crosses the worker boundary.
+package main
+
+import std.io.{BufReader, Stdin, stdin}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+import x.ui.{ReactiveGraph, WriteCtx}
+import x.ui.async_badge.{AsyncBadge, CountSource}
+import x.ui.notice_tree.{NoticeTree, NoticeNode}
+import x.ui.subscription_owner.{SubscriptionCallbackAction, SubscriptionOwnerGroup}
+
+struct Inbox { title: String }
+impl NoticeNode for Inbox {
+    @no_suspend
+    fn line(self, count: i64) -> String { return self.title }
+}
+
+struct Unread { }
+impl NoticeNode for Unread {
+    @no_suspend
+    fn line(self, count: i64) -> String { return f"Unread  {count}" }
+}
+
+// The terminal feeds a local mailbox snapshot. Only this value is sent.
+struct Snapshot { unread: i64 }
+impl CountSource for Snapshot {
+    @io
+    fn load(self, key: i64) -> Option[i64] {
+        if key != 1 { return None }
+        return Some(self.unread)
+    }
+}
+
+// A line is one frame on this terminal host. It has a dedicated pool so
+// waiting here never blocks unrelated application tasks.
+@io
+fn finish_frame(mut badge: AsyncBadge, workers: TaskMgr) -> void {
+    let pending = badge.in_flight()
+    if pending == 0 { return }
+    let ready = workers.join(Deadline.at_ns(monotonic_now_ns() + 5000000000))
+    assert_msg(ready, "mailbox worker timeout")
+    let _ = badge.pump(pending)
+    assert_eq(badge.in_flight(), 0)
+}
+
+@io
+fn panel(move write: WriteCtx) -> void {
+    let mut ui = write
+    let workers = TaskMgr.isolated(2, 8)
+    defer workers.destroy()
+    let mut badge = AsyncBadge.new(1, 1)
+    defer badge.drop()
+    let mut tree = NoticeTree.new()
+    defer tree.drop()
+    let mut input = BufReader[Stdin].new(stdin(), 128)
+    defer input.drop()
+
+    let baseline = ui.active_bindings()
+    let nodes = ui.active_nodes()
+    let owners = ui.active_owners()
+    let mut quit = false
+    println("Inbox   [0-9] set unread   [x] reopen   [q] quit")
+    while !quit {
+        let parent = ui.push_owner()
+        let count = ui.create_i64(0)
+        let display = ui.create_i64(0)
+        ui.pop_owner()
+        let mut group = SubscriptionOwnerGroup.new(parent)
+        let binding = group.bind_signal_i64(ui, count, 2, 0, 1, |n: i64| {
+            let mut frame = write
+            let _ = frame.set_i64(display, n)
+            return SubscriptionCallbackAction.KeepAlive
+        }) catch {
+            let _ = group.destroy(ui)
+            let _ = ui.dispose_owner(parent)
+            println("Subscription unavailable")
+            break
+        }
+
+        let id = badge.mount(0)
+        let title: dyn NoticeNode = Inbox { title: "Inbox" }
+        let root = tree.mount(0, move title)
+        let row: dyn NoticeNode = Unread { }
+        let child = tree.mount(root, move row)
+        assert(root > 0 && child > 0)
+        println(tree.render(0))
+        while true {
+            let key = (input.read_byte() catch {
+                println("Terminal read failed")
+                None
+            }) ?? 113
+            if key == 113 { quit = true; break }
+            if key == 120 { break }
+            if key >= 48 && key <= 57 {
+                // "7x4" retires the old request before the UI can consume it.
+                let next = builtin.lossy_to[i64](key) - 48
+                if !badge.refresh(id, workers, Snapshot { unread: next }) {
+                    println("Inbox busy. Retry on the next line.")
+                }
+                continue
+            }
+            if key != 10 || badge.in_flight() == 0 { continue }
+            finish_frame(mut badge, workers)
+            let value = badge.value(id) ?? -1
+            let _ = ui.set_i64(count, value)
+            let _ = ui.flush_frame()
+            println(tree.render(ui.peek_i64(display) ?? -1))
+        }
+
+        let closed = group.with_callback(write, binding, |owner| -> bool {
+            return owner.request_close(write)
+        })
+        assert(closed ?? false)
+        assert(group.is_closed())
+        let _ = group.destroy(ui)
+        let disposed = ui.dispose_owner(parent)
+        assert(disposed)
+        assert(ui.active_bindings() == baseline)
+        assert(ui.active_owners() == owners)
+        assert(ui.active_nodes() == nodes)
+        let retired = badge.unmount(id)
+        let removed = tree.remove(root)
+        assert(retired && removed)
+        assert_eq(tree.len(), 0)
+        // Also bound the queue for a long line of reopen commands.
+        if badge.in_flight() >= 8 { finish_frame(mut badge, workers) }
+    }
+    finish_frame(mut badge, workers)
+}
+
+@io
+fn main() -> void {
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| { panel(move write) })
+    graph.destroy()
+}
