@@ -22,10 +22,10 @@ def run(*args):
                           stdout=subprocess.PIPE).stdout.splitlines()
 
 
-def check_trace(*args):
+def check_trace(expected, *args):
     lines = run(*args)
-    if lines != EXPECTED:
-        raise SystemExit(f"expected {EXPECTED!r}, got {lines!r}")
+    if lines != expected:
+        raise SystemExit(f"expected {expected!r}, got {lines!r}")
 
 
 def main():
@@ -36,16 +36,21 @@ def main():
     if not compiler:
         parser.error("compiler not found")
     kova = str(Path(compiler).resolve())
-    run(kova, "check", SOURCE)
-    with tempfile.TemporaryDirectory() as directory:
-        exe = Path(directory) / "jobs"
-        for mode in ("--opt=0", "--opt=2"):
-            run(kova, "build", SOURCE, "--verify-llvm", mode, "-o", exe)
-            for _ in range(12):
-                check_trace(exe)
-            print(f"PASS {mode} 12 runs, exact cleanup order", flush=True)
-    check_trace(kova, "run", SOURCE, "--verify-llvm", "--sanitize=mem")
-    print("PASS owned jobs with memory checking", flush=True)
+    for source, expected in (
+        (SOURCE, EXPECTED),
+        ("tests/pure_kova/test_owned_reply.kova",
+         ["drop 2", "drop 1", "drop 3", "unmounted", "drop 4", "settled"]),
+    ):
+        run(kova, "check", source)
+        with tempfile.TemporaryDirectory() as directory:
+            exe = Path(directory) / "jobs"
+            for mode in ("--opt=0", "--opt=2"):
+                run(kova, "build", source, "--verify-llvm", mode, "-o", exe)
+                for _ in range(12):
+                    check_trace(expected, exe)
+                print(f"PASS {source} {mode} 12 runs, exact cleanup order", flush=True)
+        check_trace(expected, kova, "run", source, "--verify-llvm", "--sanitize=mem")
+        print(f"PASS {source} with memory checking", flush=True)
 
 
 if __name__ == "__main__":

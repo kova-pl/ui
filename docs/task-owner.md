@@ -1,6 +1,6 @@
 # UI 异步状态与取消
 
-每个 `TaskOwner[T]` 在 UI 线程独占一组可独立挂载的值。`T` 需要满足 `Copy + Send`。后台任务可接收满足 `Send` 的快照或具备同步析构的 `@unique` 作业，返回 `Some(value)` 或 `None`。不要把 UI 上下文、局部 Manager 或可能逃逸的借用切片放进任务。共享通道等句柄必须在任务结束前保持有效。
+每个 `TaskOwner[T]` 在 UI 线程独占一组可独立挂载的值。`T` 需要满足 `Send`。只有 `Copy` 值可以直接通过 `owner.value(id)` 取快照。独占结果可用 `owner.read(id, |item: Payload| -> i64 { return item.tag })` 同步读取，回调不能移走或释放借入值。新结果发布时释放旧值，已过期的结果在 pump 时释放，卸载释放当前值。后台任务可接收满足 `Send` 的快照或具备同步析构的 `@unique` 作业，返回 `Some(value)` 或 `None`。不要把 UI 上下文、局部 Manager 或可能逃逸的借用切片放进任务。共享通道等句柄必须在任务结束前保持有效。
 
 ```kova
 import x.ui.task_owner.{TaskOwner, OwnerJob}

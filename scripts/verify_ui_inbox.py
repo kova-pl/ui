@@ -54,6 +54,7 @@ def main():
     frames([kova, "run", MAIN, "--verify-llvm", "--sanitize=mem"], CASES[:1])
     if args.app_only:
         return
+    run(sys.executable, "scripts/verify_owned_jobs.py", kova)
     for suite in ("notice_tree", "subscription_scope", "task_owner"):
         run(sys.executable, f"tests/negative/check_{suite}.py", kova)
     run(kova, "test", "tests/pure_kova/test_badge_contract.kova")
