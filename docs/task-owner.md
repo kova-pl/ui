@@ -12,7 +12,7 @@ struct Value { n: i64 }
 impl OwnerJob for Value {
     type Output = i64
     @io
-    fn run(self) -> Option[i64] { return Some(self.n) }
+    fn run(move self) -> Option[i64] { return Some(self.n) }
 }
 
 fn main() -> i64 {
@@ -29,6 +29,8 @@ fn main() -> i64 {
     return 0
 }
 ```
+
+作业回调 `run(move self)` 最多执行一次，可将作业继续移交给其他函数。实现旧版 `run(self)` 时请改为显式 `move self`。
 
 示例用 `join` 固定断言时机，多实例测试见 [test_task_owner.kova](../tests/pure_kova/test_task_owner.kova)。实际 UI 按以下顺序工作。
 
