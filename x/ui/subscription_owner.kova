@@ -106,6 +106,7 @@ pub struct CallbackGuardToken {
 }
 
 struct ActiveSubscription {
+    graph_instance: u64,
     child_owner: OwnerHandle,
     binding_handle: BindingHandle,
     source_signal: SignalHandle,
@@ -145,6 +146,7 @@ fn make_binding_info(active: ActiveSubscription) -> SubscriptionBindingInfo {
 /// Safe and idempotent even if the binding already self-closed inside a callback.
 @io
 fn cleanup_active_subscription(write: WriteCtx, active: ActiveSubscription) -> bool {
+    assert_msg(write.graph_instance() == active.graph_instance, "subscription must be destroyed in its owning graph")
     let mut wm = write
     let was_live = wm.owner_is_live(active.child_owner)
     if was_live {
@@ -246,6 +248,7 @@ fn prepare_snapshot_binding[S, D](
     }
 
     return Ok(ActiveSubscription {
+        graph_instance: wm.graph_instance(),
         child_owner: child_owner,
         binding_handle: binding_handle,
         source_signal: epoch_sig,
@@ -323,6 +326,7 @@ fn prepare_signal_i64_binding(
     let no_consumer: Option[SnapshotConsumerId] = None
     let no_unsub: Option[fn() -> bool] = None
     return Ok(ActiveSubscription {
+        graph_instance: wm.graph_instance(),
         child_owner: child_owner,
         binding_handle: binding_handle,
         source_signal: signal,
@@ -437,13 +441,26 @@ impl SubscriptionOwnerGroup {
             return false
         }
         let Some(active) = self.active_binding else { return false }
-        if !write.owner_is_live(active.child_owner) {
+        if write.graph_instance() != active.graph_instance || !write.owner_is_live(active.child_owner) {
             return false
         }
         if write.peek_bool(active.fenced_sig) ?? true {
             return false
         }
         return true
+    }
+
+    // Check the graph before even reconciling a self-closed binding. Looking up its
+    // graph-local owner in another graph could otherwise discard a healthy binding.
+    @no_suspend
+    fn prepare_error(self, write: WriteCtx) -> Option[SubscriptionOwnerError] {
+        if self.callback_depth > 0 { return Some(SubscriptionOwnerError.ReentrancyForbidden) }
+        if let Some(active) = self.active_binding {
+            if active.graph_instance != write.graph_instance() {
+                return Some(SubscriptionOwnerError.ForeignGraphOrInvalidSignal)
+            }
+        }
+        return None
     }
 
     /// Clears stale local state if the active binding already self-closed inside a callback.
@@ -473,9 +490,7 @@ impl SubscriptionOwnerGroup {
         dirty_tier: u8,
         on_pull: fn(SnapshotPull[S, D]) -> SubscriptionCallbackAction,
     ) -> Result[SubscriptionBindingInfo, SubscriptionOwnerError] {
-        if self.callback_depth > 0 {
-            return Err(SubscriptionOwnerError.ReentrancyForbidden)
-        }
+        if let Some(err) = self.prepare_error(write) { return Err(err) }
         self.reconcile_self_closed(write)
         if self.active_binding.is_some() {
             return Err(SubscriptionOwnerError.AlreadyBound)
@@ -523,9 +538,7 @@ impl SubscriptionOwnerGroup {
         dirty_tier: u8,
         on_pull: fn(SnapshotPull[S, D]) -> SubscriptionCallbackAction,
     ) -> Result[SubscriptionBindingInfo, SubscriptionOwnerError] {
-        if self.callback_depth > 0 {
-            return Err(SubscriptionOwnerError.ReentrancyForbidden)
-        }
+        if let Some(err) = self.prepare_error(write) { return Err(err) }
         let next_gen = self.generation + 1
         // Phase 1: Prepare candidate WITHOUT mutating or disposing the active binding.
         let prepared = match prepare_snapshot_binding[S, D](
@@ -568,9 +581,7 @@ impl SubscriptionOwnerGroup {
         dirty_tier: u8,
         on_value: fn(i64) -> SubscriptionCallbackAction,
     ) -> Result[SubscriptionBindingInfo, SubscriptionOwnerError] {
-        if self.callback_depth > 0 {
-            return Err(SubscriptionOwnerError.ReentrancyForbidden)
-        }
+        if let Some(err) = self.prepare_error(write) { return Err(err) }
         self.reconcile_self_closed(write)
         if self.active_binding.is_some() {
             return Err(SubscriptionOwnerError.AlreadyBound)
@@ -608,9 +619,7 @@ impl SubscriptionOwnerGroup {
         dirty_tier: u8,
         on_value: fn(i64) -> SubscriptionCallbackAction,
     ) -> Result[SubscriptionBindingInfo, SubscriptionOwnerError] {
-        if self.callback_depth > 0 {
-            return Err(SubscriptionOwnerError.ReentrancyForbidden)
-        }
+        if let Some(err) = self.prepare_error(write) { return Err(err) }
         let next_gen = self.generation + 1
         let prepared = match prepare_signal_i64_binding(
             self.parent_owner,
@@ -650,7 +659,7 @@ impl SubscriptionOwnerGroup {
             return None
         }
         let Some(active) = self.active_binding else { return None }
-        if active.generation != expected_generation {
+        if active.graph_instance != write.graph_instance() || active.generation != expected_generation {
             return None
         }
         if !write.owner_is_live(active.child_owner) {
@@ -685,7 +694,8 @@ impl SubscriptionOwnerGroup {
         let Some(bound) = self.active_binding else { return false }
         if self.callback_depth == 0 || token.nonce != self.current_nonce ||
            token.depth_at_entry != self.callback_depth - 1 || token.generation != bound.generation ||
-           token.graph_instance != write.graph_instance() || token.child_owner.idx != bound.child_owner.idx ||
+           token.graph_instance != write.graph_instance() || token.graph_instance != bound.graph_instance ||
+           token.child_owner.idx != bound.child_owner.idx ||
            token.child_owner.generation != bound.child_owner.generation {
             return false
         }
@@ -724,6 +734,7 @@ impl SubscriptionOwnerGroup {
             self.closed = true
             return false
         }
+        if active.graph_instance != write.graph_instance() { return false }
         if self.callback_depth > 0 {
             if self.pending_close {
                 return false
@@ -748,7 +759,7 @@ impl SubscriptionOwnerGroup {
         return cleanup_active_subscription(write, active)
     }
 
-    /// Consumes `self` and deterministically cleans up any active subscription.
+    /// Consumes `self`. An active subscription requires its original graph for destruction.
     @io
     pub fn destroy(move self, write: WriteCtx) -> bool {
         let SubscriptionOwnerGroup { active_binding: active_opt, .. } = move self
