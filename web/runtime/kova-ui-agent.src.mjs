@@ -22,12 +22,13 @@ const failure = code => ({ok: false, code})
 // Confirmation leases default to five minutes and abort temporary preparation.
 export function createAgent(state, {
   snapshot, query, prepareAct, commands = () => ({commands: []}),
-  allow, isLive, approvalTimeoutMs = 300000,
+  allow, isLive, isHumanEditing, approvalTimeoutMs = 300000,
 } = {}) {
   if (![snapshot, query, prepareAct, commands, state?.isHumanEditing].every(fn => typeof fn === "function"))
     throw new TypeError("kova: resumed root and semantic agent adapter required")
   let tail = Promise.resolve(), nextTurn = 0
   const guard = action => state.guardHumanFocus ? state.guardHumanFocus(action) : action()
+  const editing = () => state.isHumanEditing() || !!isHumanEditing?.()
   const alive = ref => {
     try {
       return !isLive || isLive(ref)
@@ -54,6 +55,8 @@ export function createAgent(state, {
           return fail(index, "invalid_structure")
       const {failed_step, steps} = await guard(() => prepareAct(request, {signal: lifetime}))
       if (failed_step) return fail(failed_step.index, failed_step.code)
+      const check = (ref, expects) =>
+        stopped() ? "cancelled" : !alive(ref) ? "stale_ref" : !expects && editing() ? "human_editing" : 0
       for (const [index, step] of request.steps.entries()) {
         const plan = steps[index]
         const ref = plan.ref
@@ -61,17 +64,15 @@ export function createAgent(state, {
         if (stopped()) return fail(index, "cancelled")
         if (plan.policy_kind === "Hidden") return fail(index, "target_not_found")
         if (plan.policy_kind === "Deny") return fail(index, "policy_denied")
-        if (!alive(ref)) return fail(index, "stale_ref")
-        if (!expects && state.isHumanEditing()) return fail(index, "human_editing")
+        let err = check(ref, expects)
+        if (err) return fail(index, err)
         if (plan.policy_kind === "Confirm" || plan.confirmation_prompt) {
           if (expects) return fail(index, "approval_denied")
           const approval = await authorize(
             "confirm", {turn_id, index, ref, step, prompt: plan.confirmation_prompt}, lifetime)
           if (approval !== true) return fail(index, approval)
+          if (err = check(ref, expects)) return fail(index, err)
         }
-        if (stopped()) return fail(index, "cancelled")
-        if (!alive(ref)) return fail(index, "stale_ref")
-        if (!expects && state.isHumanEditing()) return fail(index, "human_editing")
         const {code, committed = !expects && !code, value} =
           guard(() => plan.commit({kind: "Agent", turn_id}))
         if (!code || committed) receipt.steps.push({index, ref, action: step.action, committed})
@@ -148,6 +149,7 @@ export function createAgent(state, {
     query: (request = {}) => invoke("query", request),
     act: request => invoke("act", request),
     commands: (request = {}) => invoke("commands", request),
+    invoke: (operation, input, gate, signal) => invoke(operation, input, gate, signal),
   }
   bridges.set(agent, {invoke, document: state.root.ownerDocument})
   return agent
