@@ -1,0 +1,177 @@
+//! The driver compares the exact ordered drop trace. Private types and impls
+//! belong to this consumer. Neither the UI nor the compiler owns them.
+package tests.pure_kova.test_owned_jobs
+
+import std.io.{Reactor}
+import std.sync.{Completion}
+import std.task.{TaskMgr, worker_index, monotonic_now_ns, is_canceled}
+import std.time.{Deadline, Duration}
+import x.ui.task_owner.{TaskOwner, OwnerJob}
+import x.ui.async_badge.{AsyncBadge, CountSource}
+
+fn limit() -> Deadline {
+    return Deadline.at_ns(monotonic_now_ns() + 5000000000)
+}
+
+@unique
+struct Request { id: i64 }
+
+impl Drop for Request {
+    fn drop(move self) {
+        if self.id != 1 { assert_eq(worker_index(), -1) }
+        println(f"drop {self.id}")
+    }
+}
+
+@io
+fn forward(move request: Request) -> Option[i64] {
+    assert_eq(request.id, 1)
+    println("forward")
+    return Some(42)
+}
+
+impl OwnerJob for Request {
+    type Output = i64
+
+    @io
+    fn run(move self) -> Option[i64] {
+        return forward(move self)
+    }
+}
+
+@io
+fn reject_or_forward() {
+    let pool = TaskMgr.local(1)
+    defer pool.destroy()
+    let mut owner = TaskOwner[i64].new(1)
+    defer owner.drop()
+    let id = owner.mount(7)
+    let first = Request { id: 1 }
+    let full = Request { id: 2 }
+    assert(owner.submit(id, pool, move first))
+    assert(!owner.submit(id, pool, move full))
+    println("refused")
+    assert_eq(owner.in_flight(), 1)
+    assert(pool.join(limit()))
+    assert_eq(owner.pump(1), 1)
+    assert_eq(owner.value(id) ?? -1, 42)
+    assert_eq(owner.discarded(), 0)
+    assert(owner.unmount(id))
+    let stale = Request { id: 3 }
+    assert(!owner.submit(id, pool, move stale))
+    assert_eq(owner.in_flight(), 0)
+    println("stale")
+}
+
+@unique
+struct Mailbox { id: i64, started: Completion }
+
+impl Drop for Mailbox {
+    fn drop(move self) {
+        if self.id >= 6 { assert(worker_index() >= 0) }
+        if self.id == 5 { assert_eq(worker_index(), -1) }
+        println(f"drop {self.id}")
+    }
+}
+
+impl CountSource for Mailbox {
+    @io
+    fn load(self, key: i64) -> Option[i64] {
+        // Requests 4 and 5 must never enter the body.
+        if self.id == 7 { return Some(key + 2) }
+        assert_eq(self.id, 6)
+        assert_eq(key, 40)
+        assert(worker_index() >= 0)
+        let timer = Reactor.new()
+        defer timer.destroy()
+        defer println("defer")
+        self.started.complete()
+        assert(timer.sleep(Duration.from_ms(15000)).is_err())
+        assert(is_canceled())
+        return Some(999)
+    }
+}
+
+@io
+fn cancel_before_start() {
+    let pool = TaskMgr.local(1)
+    defer pool.destroy()
+    let started = Completion.new()
+    defer started.destroy()
+    let mut badge = AsyncBadge.new(40, 2)
+    defer badge.drop()
+    let id = badge.mount(0)
+    let waiting = Mailbox { id: 4, started: started }
+    let rejected = Mailbox { id: 5, started: started }
+    assert(badge.refresh(id, pool, move waiting))
+    assert(!badge.refresh(id, pool, move rejected))
+    assert_eq(pool.completed(), 0)
+    println("queued")
+    assert(badge.unmount(id))
+    let next = badge.mount(8)
+    assert(pool.join(limit()))
+    assert_eq(badge.pump(1), 0)
+    assert_eq(badge.in_flight(), 0)
+    assert_eq(badge.value(next) ?? -1, 8)
+    assert_eq(badge.discarded(), 1)
+    assert(badge.unmount(next))
+    println("drained")
+}
+
+@io
+fn cancel_after_start() {
+    let pool = TaskMgr.isolated(1, 2)
+    defer pool.destroy()
+    let started = Completion.new()
+    defer started.destroy()
+    let mut badge = AsyncBadge.new(40, 3)
+    defer badge.drop()
+    let id = badge.mount(0)
+    let source = Mailbox { id: 6, started: started }
+    assert(badge.refresh(id, pool, move source))
+    assert(started.wait_deadline(limit()).is_ok())
+    // A second task completing on the same carrier proves that load yielded.
+    let progress = Completion.new()
+    defer progress.destroy()
+    assert(pool.spawn(move || { progress.complete() }).is_ok())
+    assert(progress.wait_deadline(limit()).is_ok())
+    println("suspended")
+    assert(badge.unmount(id))
+    let next = badge.mount(42)
+    assert(pool.join(limit()))
+    assert_eq(badge.pump(1), 0)
+    assert_eq(badge.in_flight(), 0)
+    assert_eq(badge.value(next) ?? -1, 42)
+    assert_eq(badge.discarded(), 1)
+    assert(badge.unmount(next))
+    println("settled")
+}
+
+@io
+fn publish_once() {
+    let pool = TaskMgr.isolated(1, 1)
+    defer pool.destroy()
+    let started = Completion.new()
+    defer started.destroy()
+    let mut badge = AsyncBadge.new(40, 4)
+    defer badge.drop()
+    let id = badge.mount(7)
+    let source = Mailbox { id: 7, started: started }
+    assert(badge.refresh(id, pool, move source))
+    assert(pool.join(limit()))
+    assert_eq(badge.value(id) ?? -1, 7)
+    assert_eq(badge.pump(1), 1)
+    assert_eq(badge.value(id) ?? -1, 42)
+    assert_eq(badge.discarded(), 0)
+    assert_eq(badge.in_flight(), 0)
+    assert(badge.unmount(id))
+    println("published")
+}
+
+fn main() -> i64 {
+    reject_or_forward()
+    cancel_before_start()
+    cancel_after_start()
+    publish_once()
+    return 0
+}
