@@ -1,0 +1,580 @@
+//! KOV-1718 Native/Headless Data-Dense Public API Acceptance & Benchmark Suite (DBX-13 Unblock).
+//!
+//! Validates BOTH a DBX-style consumer (SQL-free, zero DB drivers/credentials) and a generic
+//! data/telemetry consumer against the installed public SDK surface (`x.ui.surfaces.types`):
+//! - 1,000,000 logical rows via SQL-free streaming mock DataProvider (unknown -> known total)
+//! - Strict row + byte memory budgets with deterministic LRU eviction & high-water marks
+//! - Frame-scoped `RowViewToken` fencing (prior-frame & evicted views rejected)
+//! - 2D virtualized grid windowing + left/right frozen columns
+//! - Cell/range selection + TSV copy payload extraction with byte cap
+//! - Inline edit + IME composition guard + pure `EditIntent` emission + async validation fencing
+//! - Incremental snapshot, late-result rejection, cancel, and reset
+//! - 10,000-object lazy tree (zero eager subtree materialization) + keyboard nav + VirtualAX
+//! - Generic Property / JSON / Hex inspector + VirtualAX
+//! - Real monotonic nanosecond P50/P95/P99 latency benchmarks against 60Hz/120Hz budgets.
+
+package main
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.time.{MonoInstant}
+import x.ui.surfaces.types.{
+    CellCoord, ColumnKey, ColumnPin, DATA_DENSE_VAX_MAX_NODES, DataBudgetConfig, DataDenseError,
+    DataGridColumnSpec, DataGridState, DataWindowStore, EditIntent, GridNavKey, GridViewport2D,
+    ImeEditPhase, InspectorMode, InspectorProperty, InspectorSurfaceState, LazyTreeNode,
+    LazyTreeState, RowKey, RowViewToken, TreeNavKey, TreeNodeKey, ValidationStatus,
+}
+
+// ============================================================================
+// SQL-free Mock DataProvider (1,000,000 logical rows, zero pre-allocation)
+// ============================================================================
+
+struct MockResultProvider {
+    logical_rows: i64,
+    col_count: i64,
+}
+
+impl MockResultProvider {
+    fn synthesize_row(self, row_index: i64) -> (RowKey, Vec[String]) {
+        let rkey = RowKey { value: 10000000 + builtin.lossy_to[u64](row_index) }
+        let mut cells = Vec[String].with_capacity(self.col_count)
+        let mut c: i64 = 0
+        while c < self.col_count {
+            if c == 0 {
+                cells.push("row-" + fmt_i64(row_index))
+            } else if c == 1 {
+                let st = if row_index % 3 == 0 { "ACTIVE" } else if row_index % 3 == 1 { "PENDING" } else { "ARCHIVED" }
+                cells.push(st)
+            } else if c == self.col_count - 1 {
+                cells.push("inspect")
+            } else {
+                cells.push("v" + fmt_i64(row_index % 997) + "_" + fmt_i64(c))
+            }
+            c += 1
+        }
+        return (rkey, cells)
+    }
+
+    fn load_window(
+        self,
+        mut store: DataWindowStore,
+        snap_gen: u64,
+        first_row: i64,
+        row_count: i64,
+        total_hint: Option[i64],
+    ) -> Result[i64, DataDenseError] {
+        let mut loaded: i64 = 0
+        let mut i: i64 = 0
+        while i < row_count {
+            let r = first_row + i
+            if r >= self.logical_rows { break }
+            let (rkey, cells) = self.synthesize_row(r)
+            let res = store.apply_snapshot_row(snap_gen, r, rkey, cells, total_hint)
+            match res {
+                Ok(_) => { loaded += 1 },
+                Err(e) => { return Err(e) },
+            }
+            i += 1
+        }
+        store.record_page_loaded()
+        return Ok(loaded)
+    }
+}
+
+fn build_dbx_columns(col_count: i64) -> Vec[DataGridColumnSpec] {
+    let mut cols = Vec[DataGridColumnSpec].with_capacity(col_count)
+    let mut i: i64 = 0
+    while i < col_count {
+        let pin = if i < 2 {
+            ColumnPin.Left
+        } else if i >= col_count - 2 {
+            ColumnPin.Right
+        } else {
+            ColumnPin.None
+        }
+        let editable = (i != 0 && i != col_count - 1)
+        let width: f32 = if i == 0 { 110.0 } else if i == 1 { 90.0 } else { 100.0 }
+        cols.push(DataGridColumnSpec {
+            key: ColumnKey { id: builtin.lossy_to[u64](i + 1), name: "col_" + fmt_i64(i) },
+            title: "Col " + fmt_i64(i),
+            width_px: width,
+            pin: pin,
+            editable: editable,
+            sortable: true,
+        })
+        i += 1
+    }
+    return cols
+}
+
+fn percentile_us(mut samples_ns: Vec[i64], pct: i64) -> i64 {
+    samples_ns.sort_by(|a: i64, b: i64| a < b)
+    let n = samples_ns.len()
+    if n <= 0 { return 0 }
+    let mut idx = (n * pct) / 100
+    if idx >= n { idx = n - 1 }
+    return samples_ns.index_get(idx) / 1000
+}
+
+// ============================================================================
+// 1. DBX-Style Consumer Acceptance (1M rows, 2D grid, budgets, fencing, edit/IME)
+// ============================================================================
+
+@io
+fn test_dbx_1m_rows_grid_budgets_fencing_and_edit() -> void {
+    let provider = MockResultProvider { logical_rows: 1000000, col_count: 40 }
+    let budget = DataBudgetConfig {
+        max_cached_rows: 128,
+        max_cached_bytes: 524288,
+        page_size: 32,
+        max_copy_bytes: 65536,
+    }
+    let mut store = DataWindowStore.create(budget) catch { assert(false); return }
+    let cols = build_dbx_columns(40)
+    let vp = GridViewport2D {
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        viewport_w: 1000.0,
+        viewport_h: 480.0,
+        row_height_px: 24.0,
+        overscan_rows: 4,
+        overscan_cols: 2,
+    }
+    let mut grid = DataGridState.create(cols, vp) catch { assert(false); return }
+
+    // Streaming open-ended load: total_rows starts as None (unknown).
+    let gen1 = store.begin_snapshot_load(None)
+    grid.sync_generation(gen1)
+    assert(store.total_rows.is_none())
+
+    let loaded0 = provider.load_window(mut store, gen1, 0, 32, None) catch { assert(false); return }
+    assert(loaded0 == 32)
+    assert(store.total_rows.is_none())
+    assert(store.effective_row_count() == 32)
+
+    // Stream resolves total logical row count to 1,000,000 without allocating 1M rows.
+    assert(store.set_total_rows(gen1, Some(1000000)).is_ok())
+    assert(store.effective_row_count() == 1000000)
+    assert(store.cached_row_count() == 32)
+
+    // 2D windowing at top (row 0, scroll_x = 0): 2 left-pinned, windowed scrollable, 2 right-pinned.
+    let w0 = grid.compute_window_2d(store.effective_row_count())
+    assert(w0.visible_row_begin == 0 && w0.visible_row_end == 20)
+    assert(w0.render_row_begin == 0 && w0.render_row_end == 24)
+    assert(w0.left_pinned_cols.len() == 2)
+    assert(w0.right_pinned_cols.len() == 2)
+    assert(w0.scrollable_cols.len() > 0 && w0.scrollable_cols.len() < 36)
+
+    // Scroll to row 500,000 and horizontal offset 1800px.
+    grid.scroll_to(1800.0, 500000.0 * 24.0, store.effective_row_count())
+    let w_mid = grid.compute_window_2d(store.effective_row_count())
+    assert(w_mid.visible_row_begin == 500000 && w_mid.visible_row_end == 500020)
+    assert(w_mid.left_pinned_cols.len() == 2 && w_mid.left_pinned_cols.index_get(0) == 0)
+    assert(w_mid.right_pinned_cols.len() == 2 && w_mid.right_pinned_cols.index_get(1) == 39)
+    assert(w_mid.scrollable_cols.index_get(0) >= 16)
+
+    let loaded_mid = provider.load_window(mut store, gen1, w_mid.render_row_begin, 32, Some(1000000)) catch { assert(false); return }
+    assert(loaded_mid == 32)
+
+    // Scroll to bottom (row 999,999).
+    grid.scroll_to(2600.0, 999999.0 * 24.0, store.effective_row_count())
+    let w_bot = grid.compute_window_2d(store.effective_row_count())
+    assert(w_bot.visible_row_end == 1000000)
+    let loaded_bot = provider.load_window(mut store, gen1, w_bot.render_row_begin, 32, Some(1000000)) catch { assert(false); return }
+    assert(loaded_bot > 0)
+
+    // Frame-scoped RowViewToken fencing: valid in current frame, rejected in next frame.
+    let _f1 = store.begin_frame()
+    let tok_opt = store.acquire_row_view(500005)
+    assert(tok_opt.is_some())
+    let tok = tok_opt ?? RowViewToken { row_index: 0, row_key: RowKey { value: 0 }, frame_epoch: 0, snapshot_gen: 0, slot_index: 0 }
+    let cell_ok = store.read_cell(tok, 0) catch { assert(false); return }
+    assert(cell_ok == "row-500005")
+
+    // Advance frame -> stale RowViewToken MUST be rejected!
+    let _f2 = store.begin_frame()
+    match store.read_cell(tok, 0) {
+        Err(e) => {
+            let is_stale = match e { .StaleRowView => true, _ => false }
+            assert(is_stale)
+        },
+        Ok(_) => { assert(false) },
+    }
+
+    // Budget enforcement across repeated page loads (never exceeds max_cached_rows or max_cached_bytes).
+    let mut jump: i64 = 0
+    while jump < 12 {
+        let base_r = 100000 + jump * 10000
+        let _ld = provider.load_window(mut store, gen1, base_r, 32, Some(1000000)) catch { assert(false); return }
+        assert(store.stats.cached_rows <= budget.max_cached_rows)
+        assert(store.stats.cached_bytes <= budget.max_cached_bytes)
+        jump += 1
+    }
+    assert(store.stats.eviction_count > 0)
+    assert(store.stats.high_water_rows <= budget.max_cached_rows)
+    assert(store.stats.high_water_bytes <= budget.max_cached_bytes)
+
+    // Cell & range selection + TSV copy payload extraction.
+    let _ld_top = provider.load_window(mut store, gen1, 0, 16, Some(1000000)) catch { assert(false); return }
+    assert(grid.select_cell(1, 0, store.effective_row_count()).is_ok())
+    assert(grid.extend_selection_to(2, 2, store.effective_row_count()).is_ok())
+    let tsv = grid.extract_copy_tsv(store, budget.max_copy_bytes) catch { assert(false); return }
+    assert(tsv == "row-1\tPENDING\tv1_2\nrow-2\tARCHIVED\tv2_2")
+    // Copy byte cap enforcement.
+    assert(grid.extract_copy_tsv(store, 8).is_err())
+
+    // Keyboard navigation: CtrlHome -> (0,0), Right -> (0,1), Shift+Down -> range (0,1)..(1,1).
+    assert(grid.handle_key(GridNavKey.CtrlHome, false, store.effective_row_count()).is_ok())
+    assert(grid.active_cell.row == 0 && grid.active_cell.col == 0)
+    assert(grid.handle_key(GridNavKey.Right, false, store.effective_row_count()).is_ok())
+    assert(grid.active_cell.row == 0 && grid.active_cell.col == 1)
+    assert(grid.handle_key(GridNavKey.Down, true, store.effective_row_count()).is_ok())
+    let (s_tl, s_br) = grid.selection.normalized()
+    assert(s_tl.row == 0 && s_tl.col == 1 && s_br.row == 1 && s_br.col == 1)
+
+    // Read-only column (col 0) rejects inline edit.
+    assert(grid.select_cell(1, 0, store.effective_row_count()).is_ok())
+    match grid.begin_edit(store) {
+        Err(e) => {
+            let is_ro = match e { .ReadOnlyCell => true, _ => false }
+            assert(is_ro)
+        },
+        Ok(_) => { assert(false) },
+    }
+
+    // Inline edit + IME composition guard + EditIntent + Async Validation fencing.
+    assert(grid.select_cell(1, 1, store.effective_row_count()).is_ok())
+    assert(grid.begin_edit(store).is_ok())
+    assert(grid.editing && grid.edit_original == "PENDING")
+    grid.ime_composition_update("zhong")
+    // Enter during active IME composition MUST be blocked with ImeComposing!
+    match grid.handle_key(GridNavKey.Enter, false, store.effective_row_count()) {
+        Err(e) => {
+            let is_ime = match e { .ImeComposing => true, _ => false }
+            assert(is_ime)
+        },
+        Ok(_) => { assert(false) },
+    }
+    // Escape during IME cancels preedit only (keeps inline edit session open).
+    assert(grid.handle_key(GridNavKey.Escape, false, store.effective_row_count()).is_ok())
+    assert(grid.editing && grid.ime_preedit == "")
+
+    // Commit IME text and commit cell edit -> emits pure EditIntent.
+    grid.update_draft("REVIEW_")
+    grid.ime_composition_update("通过")
+    grid.ime_composition_commit("通过")
+    let intent = grid.commit_edit(store) catch { assert(false); return }
+    assert(intent.row_index == 1 && intent.row_key.value == 10000001)
+    assert(intent.col_index == 1 && intent.column_key.name == "col_1")
+    assert(intent.old_value == "PENDING" && intent.new_value == "REVIEW_通过")
+    assert(intent.snapshot_gen == gen1)
+    let is_pending = match grid.validation.status { .Pending => true, _ => false }
+    assert(is_pending)
+
+    // Stale generation & wrong sequence validation responses are rejected.
+    let stale_v1 = grid.apply_validation(intent.intent_seq, gen1 - 1, true, "", "stale-gen")
+    assert(match stale_v1 { .StaleRejected => true, _ => false })
+    let stale_v2 = grid.apply_validation(intent.intent_seq + 99, gen1, true, "", "wrong-seq")
+    assert(match stale_v2 { .StaleRejected => true, _ => false })
+    assert(grid.stale_validations_rejected == 2)
+
+    // Matching validation transitions to Valid.
+    let ok_v = grid.apply_validation(intent.intent_seq, gen1, true, "OK", "accepted")
+    assert(match ok_v { .Valid => true, _ => false })
+
+    // Native VirtualAX projection on active 2D window (strictly <= 256 nodes).
+    grid.scroll_to(0.0, 0.0, store.effective_row_count())
+    let ax_nodes = grid.project_virtual_ax(store, store.effective_row_count())
+    assert(ax_nodes.len() > 0 && ax_nodes.len() <= DATA_DENSE_VAX_MAX_NODES)
+    let mut found_focused = false
+    let mut ai: i64 = 0
+    while ai < ax_nodes.len() {
+        let n = ax_nodes.index_get(ai)
+        if n.focused {
+            found_focused = true
+            assert(n.stable_key == "grid:r10000001:c2")
+        }
+        ai += 1
+    }
+    assert(found_focused)
+
+    // Cancel in-flight load -> late arrival rejected.
+    let gen_cancel = store.cancel_inflight()
+    grid.sync_generation(gen_cancel)
+    match provider.load_window(mut store, gen1, 0, 4, None) {
+        Err(e) => { assert(match e { .Cancelled => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+    assert(store.stats.late_results_rejected >= 1)
+
+    // New snapshot generation -> late arrival from old gen rejected with StaleGeneration.
+    let gen2 = store.begin_snapshot_load(Some(1000000))
+    grid.sync_generation(gen2)
+    match provider.load_window(mut store, gen1, 0, 4, None) {
+        Err(e) => { assert(match e { .StaleGeneration => true, _ => false }) },
+        Ok(_) => { assert(false) },
+    }
+
+    // Reset clears cached state & advances generation.
+    let gen_reset = store.reset()
+    grid.sync_generation(gen_reset)
+    assert(store.cached_row_count() == 0 && store.stats.cached_bytes == 0 && store.total_rows.is_none())
+    println("dbx_1m_grid_acceptance PASS")
+}
+
+// ============================================================================
+// 2. 10,000-Object Lazy Tree & Generic Property / JSON / Hex Inspector
+// ============================================================================
+
+fn make_lazy_children(parent_idx: i64, parent_key: TreeNodeKey, count: i64) -> Vec[LazyTreeNode] {
+    let mut out = Vec[LazyTreeNode].with_capacity(count)
+    let mut i: i64 = 0
+    while i < count {
+        let k = TreeNodeKey { value: 100000 + builtin.lossy_to[u64](parent_idx * 100 + i) }
+        out.push(LazyTreeNode {
+            key: k,
+            parent_key: Some(parent_key),
+            depth: 1,
+            label: "obj_" + fmt_i64(parent_idx) + "_" + fmt_i64(i),
+            kind_tag: "object",
+            has_children: false,
+            expanded: false,
+            children_loaded: true,
+            child_count_hint: 0,
+        })
+        i += 1
+    }
+    return out
+}
+
+@io
+fn test_10k_lazy_tree_and_generic_inspector() -> void {
+    // 100 root containers x 100 lazy children = 10,000 logical objects.
+    let mut roots = Vec[LazyTreeNode].with_capacity(100)
+    let mut i: i64 = 0
+    while i < 100 {
+        roots.push(LazyTreeNode {
+            key: TreeNodeKey { value: 1000 + builtin.lossy_to[u64](i) },
+            parent_key: None,
+            depth: 0,
+            label: "namespace_" + fmt_i64(i),
+            kind_tag: "namespace",
+            has_children: true,
+            expanded: false,
+            children_loaded: false,
+            child_count_hint: 100,
+        })
+        i += 1
+    }
+    let mut tree = LazyTreeState.create(roots, 10000)
+    assert(tree.total_logical_objects == 10000)
+    assert(tree.visible_count() == 100)
+
+    // Keyboard Down -> namespace_1, Right -> requests lazy child load!
+    assert(tree.handle_key(TreeNavKey.Down, 20).is_none())
+    assert(tree.focused_index == 1)
+    let load_req = tree.handle_key(TreeNavKey.Right, 20)
+    assert(load_req.is_some())
+    let req_key = load_req ?? TreeNodeKey { value: 0 }
+    assert(req_key.value == 1001)
+
+    let children = make_lazy_children(1, req_key, 100)
+    assert(tree.expand_with_children(req_key, children))
+    assert(tree.visible_count() == 200)
+
+    let (t0, t1) = tree.visible_window(240.0, 480.0, 24.0, 4)
+    assert(t0 == 6 && t1 == 34)
+
+    // Native VirtualAX for tree is bounded <= 256.
+    let tax = tree.project_virtual_ax(0.0, 480.0, 24.0)
+    assert(tax.len() == 20 && tax.len() <= DATA_DENSE_VAX_MAX_NODES)
+    assert(tax.index_get(1).focused && tax.index_get(1).value == "namespace:expanded")
+
+    // Keyboard Left collapses namespace_1 back to 100 visible rows.
+    assert(tree.handle_key(TreeNavKey.Left, 20).is_none())
+    assert(tree.visible_count() == 100)
+
+    // Generic Property / JSON / Hex Inspector.
+    let mut insp = InspectorSurfaceState.create()
+    let mut props = Vec[InspectorProperty].new()
+    props.push(InspectorProperty { name: "row_key", type_tag: "u64", value: "10000001", depth: 0 })
+    props.push(InspectorProperty { name: "status", type_tag: "string", value: "REVIEW_通过", depth: 0 })
+    insp.set_properties(props)
+    assert(insp.line_count() == 2)
+    assert(insp.copy_selected_text() == "row_key: 10000001")
+
+    insp.set_mode(InspectorMode.Json)
+    let mut jlines = Vec[String].new()
+    jlines.push("{")
+    jlines.push("  \"id\": 10000001,")
+    jlines.push("  \"status\": \"ACTIVE\"")
+    jlines.push("}")
+    insp.set_json_lines(jlines)
+    assert(insp.line_count() == 4)
+    insp.selected_row = 1
+    assert(insp.copy_selected_text() == "  \"id\": 10000001,")
+
+    insp.set_mode(InspectorMode.Hex)
+    let mut bytes = Vec[u8].new()
+    bytes.push(0x4B) // K
+    bytes.push(0x4F) // O
+    bytes.push(0x56) // V
+    bytes.push(0x41) // A
+    bytes.push(0x00)
+    bytes.push(0xFF)
+    insp.set_hex_bytes(bytes, 16)
+    assert(insp.line_count() == 1)
+    let hex_copy = insp.copy_selected_text()
+    assert(hex_copy == "0x0: 4B 4F 56 41 00 FF  |KOVA..|")
+    let iax = insp.project_virtual_ax(0.0, 240.0, 20.0)
+    assert(iax.len() == 1 && iax.index_get(0).focused)
+    println("lazy_tree_10k_and_inspector PASS")
+}
+
+// ============================================================================
+// 3. Generic Telemetry / Log Consumer (proves domain-agnostic public API)
+// ============================================================================
+
+@io
+fn test_generic_telemetry_consumer() -> void {
+    let budget = DataBudgetConfig { max_cached_rows: 64, max_cached_bytes: 131072, page_size: 16, max_copy_bytes: 16384 }
+    let mut store = DataWindowStore.create(budget) catch { assert(false); return }
+    let mut cols = Vec[DataGridColumnSpec].new()
+    cols.push(DataGridColumnSpec { key: ColumnKey { id: 1, name: "ts" }, title: "Timestamp", width_px: 140.0, pin: ColumnPin.Left, editable: false, sortable: true })
+    cols.push(DataGridColumnSpec { key: ColumnKey { id: 2, name: "svc" }, title: "Service", width_px: 120.0, pin: ColumnPin.None, editable: false, sortable: true })
+    cols.push(DataGridColumnSpec { key: ColumnKey { id: 3, name: "tag" }, title: "Tag", width_px: 160.0, pin: ColumnPin.None, editable: true, sortable: false })
+
+    let mut grid = DataGridState.create(cols, GridViewport2D { viewport_w: 640.0, viewport_h: 320.0 }) catch { assert(false); return }
+    let g = store.begin_snapshot_load(Some(50000))
+    grid.sync_generation(g)
+    let mut r: i64 = 0
+    while r < 20 {
+        let mut cells = Vec[String].new()
+        cells.push("2026-12-16T13:00:" + fmt_i64(r))
+        cells.push("ingest-worker")
+        cells.push("ok")
+        assert(store.apply_snapshot_row(g, r, RowKey { value: builtin.lossy_to[u64](r + 1) }, cells, Some(50000)).is_ok())
+        r += 1
+    }
+    assert(grid.select_cell(3, 2, store.effective_row_count()).is_ok())
+    assert(grid.begin_edit(store).is_ok())
+    grid.update_draft("triaged")
+    let intent = grid.commit_edit(store) catch { assert(false); return }
+    assert(intent.column_key.name == "tag" && intent.new_value == "triaged")
+    let inv = grid.apply_validation(intent.intent_seq, g, false, "E_LOCKED", "immutable tag")
+    assert(match inv { .Invalid => true, _ => false })
+    assert(grid.validation.code == "E_LOCKED")
+    println("generic_telemetry_consumer PASS")
+}
+
+// ============================================================================
+// 4. Real Monotonic Nanosecond Benchmarks (1M rows / 10k objects / 60Hz & 120Hz)
+// ============================================================================
+
+@io
+fn run_benchmarks() -> void {
+    let provider = MockResultProvider { logical_rows: 1000000, col_count: 40 }
+    let budget = DataBudgetConfig {
+        max_cached_rows: 128,
+        max_cached_bytes: 524288,
+        page_size: 24,
+        max_copy_bytes: 65536,
+    }
+    let mut store = DataWindowStore.create(budget) catch { assert(false); return }
+    let cols = build_dbx_columns(40)
+    let vp = GridViewport2D { viewport_w: 1280.0, viewport_h: 720.0, row_height_px: 24.0, overscan_rows: 4, overscan_cols: 2 }
+    let mut grid = DataGridState.create(cols, vp) catch { assert(false); return }
+    let g = store.begin_snapshot_load(Some(1000000))
+    grid.sync_generation(g)
+
+    // Bench 1: 1M-row 2D scroll + bounded page load + 2D window compute (200 iterations).
+    let mut scroll_samples = Vec[i64].with_capacity(200)
+    let mut it: i64 = 0
+    while it < 200 {
+        let target_row = (it * 4997) % 999900
+        let target_x = builtin.lossy_to[f32]((it * 137) % 2400)
+        let t0 = MonoInstant.now()
+        let _ep = store.begin_frame()
+        grid.scroll_to(target_x, builtin.lossy_to[f32](target_row) * 24.0, 1000000)
+        let win = grid.compute_window_2d(1000000)
+        let _ld = provider.load_window(mut store, g, win.render_row_begin, 24, Some(1000000)) catch { assert(false); return }
+        let dt = MonoInstant.now().saturating_duration_since(t0).as_nanos()
+        scroll_samples.push(dt)
+        it += 1
+    }
+
+    // Bench 2: Native VirtualAX projection on active 2D window (200 iterations).
+    let mut ax_samples = Vec[i64].with_capacity(200)
+    it = 0
+    while it < 200 {
+        let t0 = MonoInstant.now()
+        let ax = grid.project_virtual_ax(store, 1000000)
+        assert(ax.len() <= DATA_DENSE_VAX_MAX_NODES)
+        let dt = MonoInstant.now().saturating_duration_since(t0).as_nanos()
+        ax_samples.push(dt)
+        it += 1
+    }
+
+    // Bench 3: 10,000-object lazy tree expand + window + collapse (100 iterations).
+    let mut roots = Vec[LazyTreeNode].with_capacity(100)
+    let mut ri: i64 = 0
+    while ri < 100 {
+        roots.push(LazyTreeNode {
+            key: TreeNodeKey { value: 1000 + builtin.lossy_to[u64](ri) },
+            depth: 0,
+            label: "ns_" + fmt_i64(ri),
+            kind_tag: "namespace",
+            has_children: true,
+            child_count_hint: 100,
+        })
+        ri += 1
+    }
+    let mut tree = LazyTreeState.create(roots, 10000)
+    let mut tree_samples = Vec[i64].with_capacity(100)
+    it = 0
+    while it < 100 {
+        let idx = it % 100
+        let k = TreeNodeKey { value: 1000 + builtin.lossy_to[u64](idx) }
+        let t0 = MonoInstant.now()
+        let ch = make_lazy_children(idx, k, 100)
+        assert(tree.expand_with_children(k, ch))
+        let _win = tree.visible_window(builtin.lossy_to[f32](idx * 24), 480.0, 24.0, 4)
+        let _rem = tree.collapse(k)
+        let dt = MonoInstant.now().saturating_duration_since(t0).as_nanos()
+        tree_samples.push(dt)
+        it += 1
+    }
+
+    let scroll_p50 = percentile_us(scroll_samples, 50)
+    let scroll_p95 = percentile_us(scroll_samples, 95)
+    let scroll_p99 = percentile_us(scroll_samples, 99)
+    let ax_p50 = percentile_us(ax_samples, 50)
+    let ax_p95 = percentile_us(ax_samples, 95)
+    let ax_p99 = percentile_us(ax_samples, 99)
+    let tree_p50 = percentile_us(tree_samples, 50)
+    let tree_p95 = percentile_us(tree_samples, 95)
+    let tree_p99 = percentile_us(tree_samples, 99)
+
+    // Verify 120Hz frame budget (8,333 us) for all data-dense operations!
+    assert(scroll_p99 < 8333)
+    assert(ax_p99 < 8333)
+    assert(tree_p99 < 8333)
+    assert(store.stats.high_water_rows <= budget.max_cached_rows)
+    assert(store.stats.high_water_bytes <= budget.max_cached_bytes)
+
+    println("BENCH_1M_SCROLL_US p50=" + fmt_i64(scroll_p50) + " p95=" + fmt_i64(scroll_p95) + " p99=" + fmt_i64(scroll_p99))
+    println("BENCH_VAX_2D_US p50=" + fmt_i64(ax_p50) + " p95=" + fmt_i64(ax_p95) + " p99=" + fmt_i64(ax_p99))
+    println("BENCH_10K_TREE_US p50=" + fmt_i64(tree_p50) + " p95=" + fmt_i64(tree_p95) + " p99=" + fmt_i64(tree_p99))
+    println("MEMORY_BUDGET high_water_rows=" + fmt_i64(store.stats.high_water_rows) + "/" + fmt_i64(budget.max_cached_rows) +
+            " high_water_bytes=" + fmt_i64(store.stats.high_water_bytes) + "/" + fmt_i64(budget.max_cached_bytes) +
+            " evictions=" + fmt_u64(store.stats.eviction_count))
+}
+
+@io
+fn main() -> void {
+    test_dbx_1m_rows_grid_budgets_fencing_and_edit()
+    test_10k_lazy_tree_and_generic_inspector()
+    test_generic_telemetry_consumer()
+    run_benchmarks()
+    println("kov1718_data_dense_acceptance PASS")
+}
