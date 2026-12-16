@@ -1,0 +1,141 @@
+//! A keyed count badge backed by the UI's ControllerStore. The UI thread owns
+//! each ticket and scope. Only the source, key and reply channel go to a worker.
+package x.ui.async_badge
+
+import std.collections.{Deque}
+import std.sync.{Channel}
+import std.task.{TaskMgr, TaskScope}
+import std.time.{Deadline}
+import x.ui.controller.{ControllerId, ControllerStore, MutationTicket, ChangeMeta, ChangeReason}
+
+pub trait CountSource {
+    @io
+    fn load(self, key: i64) -> Option[i64]
+}
+
+@unique
+struct CountWork {
+    ticket: MutationTicket,
+    tasks: TaskScope,
+    replies: Channel[i64],
+}
+
+@unique
+pub struct AsyncBadge {
+    key: i64,
+    counts: ControllerStore[i64],
+    current: Option[ControllerId],
+    pending: Deque[CountWork],
+    ignored: i64,
+}
+
+impl AsyncBadge {
+    @io
+    pub fn new(key: i64, store_epoch: u64) -> AsyncBadge {
+        return AsyncBadge {
+            key: key,
+            counts: ControllerStore[i64].new(store_epoch),
+            current: None,
+            pending: Deque[CountWork].new(),
+            ignored: 0,
+        }
+    }
+
+    @io
+    pub fn mount(mut self, initial: i64) -> ControllerId {
+        assert_msg(self.current.is_none(), "unmount the previous badge first")
+        let id = self.counts.create(initial, None, None)
+        self.current = Some(id)
+        return id
+    }
+
+    @io
+    pub fn value(self, id: ControllerId) -> Option[i64] {
+        let count = self.counts.read_value(id, |n: i64| -> i64 { return n }) catch { return None }
+        return Some(count)
+    }
+
+    pub fn in_flight(self) -> i64 { return self.counts.in_flight_count() }
+    pub fn discarded(self) -> i64 { return self.ignored }
+
+    /// The manager must outlive all requests. Failed admission leaves the
+    /// previous request eligible to commit, so issue a ticket only on success.
+    @io
+    pub fn refresh[J: CountSource + Send](mut self, id: ControllerId, manager: TaskMgr, move source: J) -> bool {
+        if !self.counts.is_mounted(id) { return false }
+        let key = self.key
+        let tasks = TaskScope.new(manager, Deadline.none())
+        let replies = Channel[i64].new(1)
+        let admission = tasks.spawn(move || {
+            if let Some(count) = source.load(key) {
+                let _sent = replies.send(count).is_ok()
+            }
+        })
+        if admission.is_err() {
+            tasks.destroy()
+            replies.destroy()
+            return false
+        }
+        // Only this owner can retire the slot and no UI callback ran above.
+        let ticket = self.counts.issue_epoch(id) catch {
+            tasks.cancel()
+            tasks.destroy()
+            replies.destroy()
+            return false
+        }
+        self.pending.push_back(CountWork { ticket: move ticket, tasks: tasks, replies: replies })
+        return true
+    }
+
+    /// Retire the slot immediately. Cancellation never joins a worker here.
+    @io
+    pub fn unmount(mut self, id: ControllerId) -> bool {
+        if !self.counts.destroy(id) { return false }
+        self.current = None
+        for i in 0..self.pending.len() {
+            let Some(view) = self.pending.get(i) else { assert(false) }
+            if view[0].ticket.controller_id().equals(id) { view[0].tasks.cancel() }
+        }
+        return true
+    }
+
+    /// Poll a bounded number of requests at a frame boundary. A canceled worker
+    /// may already have published a result. Its channel stays alive through join.
+    @io
+    pub fn pump(mut self, budget: i64) -> i64 {
+        let limit = self.pending.len()
+        let mut applied = 0
+        let mut visited = 0
+        while visited < limit && visited < budget {
+            visited += 1
+            let Some(move work) = self.pending.pop_front() else { break }
+            if !work.tasks.poll() {
+                self.pending.push_back(move work)
+                continue
+            }
+            let CountWork { ticket: move ticket, tasks: tasks, replies: replies } = move work
+            let finished = tasks.join().is_ok()
+            tasks.destroy()
+            let reply = replies.try_recv()
+            replies.destroy()
+            if finished && reply.is_some() {
+                let change = ChangeMeta.programmatic(ChangeReason.ActionResolved, true)
+                let result = self.counts.commit_ticket(move ticket, reply ?? 0, change)
+                if result.is_ok() { applied += 1; continue }
+            } else {
+                self.counts.cancel_ticket(move ticket)
+            }
+            self.ignored += 1
+        }
+        return applied
+    }
+}
+
+impl Drop for AsyncBadge {
+    fn drop(move self) {
+        let AsyncBadge { counts: move counts, pending: move pending, current: current, .. } = move self
+        assert_msg(pending.is_empty() && current.is_none(), "unmount and pump the badge before dropping it")
+        pending.drop()
+        counts.drop()
+    }
+}
