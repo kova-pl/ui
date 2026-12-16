@@ -5,7 +5,7 @@ import x.ui.effects.{io}
 import x.ui.subscription_owner.{SubscriptionCallbackAction, SubscriptionOwnerGroup}
 
 @io
-fn run_scope(write: WriteCtx) -> void {
+fn run_scope(write: WriteCtx, foreign: WriteCtx) -> void {
     let mut wm = write
     let parent = wm.push_owner()
     let signal = wm.create_i64(17)
@@ -17,11 +17,84 @@ fn run_scope(write: WriteCtx) -> void {
     let info = group.bind_signal_i64(wm, signal, 2, 0, 1, |v: i64| {
         return SubscriptionCallbackAction.KeepAlive
     }) catch { assert_msg(false, "bind failed"); return }
-    let entered = group.with_callback(write, info, |owner| -> bool {
-        assert_eq(owner.callback_depth(), 1)
-        return owner.request_close(write)
+    assert(!group.request_close(write))
+    let failed = group.with_callback(write, info, |owner| -> Result[i64, String] {
+        if owner.is_in_callback() { return Err("rejected") }
+        return Ok(42)
+    })
+    let Some(outcome) = failed else { assert_msg(false, "lost callback error"); return }
+    assert(outcome.is_err())
+    assert_eq(group.callback_depth(), 0)
+    assert(group.is_bound(write))
+
+    // A sibling's binding can share a generation but not a child owner.
+    let mut sibling = SubscriptionOwnerGroup.new(parent)
+    let other = sibling.bind_signal_i64(wm, signal, 3, 0, 1, |v: i64| {
+        return SubscriptionCallbackAction.KeepAlive
+    }) catch { assert_msg(false, "sibling bind failed"); return }
+    assert_eq(other.generation, info.generation)
+    let wrong_owner = group.with_callback(write, other, |owner| -> bool {
+        assert_msg(false, "sibling handler ran")
+        return false
+    })
+    assert(wrong_owner.is_none())
+    assert(sibling.destroy(wm))
+
+    let wrong_graph = group.with_callback(foreign, info, |owner| -> bool {
+        assert_msg(false, "foreign handler ran")
+        return false
+    })
+    assert(wrong_graph.is_none())
+    let current = group.replace_signal_i64(wm, signal, 2, 0, 1, |v: i64| {
+        return SubscriptionCallbackAction.KeepAlive
+    }) catch { assert_msg(false, "replace failed"); return }
+    let stale = group.with_callback(write, info, |owner| -> bool {
+        assert_msg(false, "replaced handler ran")
+        return false
+    })
+    assert(stale.is_none())
+    assert_eq(group.callback_depth(), 0)
+
+    // A low-level host guard can wrap a scoped callback. The inner exit
+    // must fence further work but leave cleanup to the outermost exit.
+    let Some(outer) = group.begin_callback(write, current.generation) else {
+        assert_msg(false, "outer guard failed")
+        return
+    }
+    let entered = group.with_callback(write, current, |owner| -> bool {
+        assert_eq(owner.callback_depth(), 2)
+        assert(!owner.request_close(foreign))
+        assert(owner.request_close(write))
+        assert(!owner.request_close(write))
+        return owner.has_pending_close()
     })
     assert(entered ?? false)
+    assert_eq(group.callback_depth(), 1)
+    assert(wm.owner_is_live(current.child_owner))
+    let late = group.with_callback(write, current, |owner| -> bool {
+        assert_msg(false, "pending close handler ran")
+        return false
+    })
+    assert(late.is_none())
+    assert(group.end_callback(write, outer))
+    assert(!group.end_callback(write, outer))
+    assert(!wm.owner_is_live(current.child_owner))
+    assert(group.is_closed())
+
+    // No manual host guard in the normal case. Closing while returning an
+    // error must still unwind the guard and release the child exactly once.
+    let rebound = group.bind_signal_i64(wm, signal, 2, 0, 1, |v: i64| {
+        return SubscriptionCallbackAction.KeepAlive
+    }) catch { assert_msg(false, "rebind failed"); return }
+    let closed = group.with_callback(write, rebound, |owner| -> Result[i64, String] {
+        assert_eq(owner.callback_depth(), 1)
+        if owner.request_close(write) { return Err("closed") }
+        return Ok(17)
+    })
+    let Some(status) = closed else { assert_msg(false, "rebind handler skipped"); return }
+    assert(status.is_err())
+    assert(!wm.owner_is_live(rebound.child_owner))
+    assert(!group.close(wm))
     assert(group.is_closed())
     assert_eq(group.callback_depth(), 0)
     assert_eq(wm.active_owners(), owners)
@@ -34,6 +107,10 @@ fn run_scope(write: WriteCtx) -> void {
 @io
 fn main() -> void {
     let mut graph = ReactiveGraph.create()
-    graph.with_write(|w: WriteCtx| { run_scope(w) })
+    graph.with_write(|w: WriteCtx| {
+        let mut second = ReactiveGraph.create()
+        second.with_write(|foreign: WriteCtx| { run_scope(w, foreign) })
+        second.destroy()
+    })
     graph.destroy()
 }
