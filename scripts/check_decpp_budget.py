@@ -55,10 +55,12 @@ def main() -> int:
         "src_native_total": (count_lines(repo / "src"), budgets["src_native_total_max"]),
         "src_pal": (count_lines(repo / "src" / "pal"), budgets["src_pal_max"]),
         "src_ui": (count_lines(repo / "src" / "ui"), budgets["src_ui_max"]),
+        "src_obs": (count_lines(repo / "src" / "obs"), budgets.get("src_obs_max", 0)),
         "src_ui_host": (count_lines(repo / "src" / "ui_host"), budgets["src_ui_host_max"]),
         "src_runtime": (count_lines(repo / "src" / "runtime"), budgets["src_runtime_max"]),
         "include_kova": (count_lines(repo / "include" / "kova"), budgets["include_kova_max"]),
         "include_kova_ui": (count_lines(repo / "include" / "kova" / "ui"), budgets["include_kova_ui_max"]),
+        "include_kova_obs": (count_lines(repo / "include" / "kova" / "obs"), budgets.get("include_kova_obs_max", 0)),
         "include_kova_ui_host": (count_lines(repo / "include" / "kova" / "ui_host"), budgets["include_kova_ui_host_max"]),
         "tests_native": (count_lines(repo / "tests"), budgets["tests_native_max"]),
         "third_party_yyjson": (count_lines(repo / "third_party" / "yyjson"), budgets["third_party_yyjson_max"]),
@@ -74,9 +76,15 @@ def main() -> int:
     if budgets["src_ui_max"] == 0 and (repo / "src" / "ui").exists():
         if any((repo / "src" / "ui").rglob("*")):
             errors.append("src/ui directory still contains files despite 0 LOC budget")
+    if budgets.get("src_obs_max", 0) == 0 and (repo / "src" / "obs").exists():
+        if any((repo / "src" / "obs").rglob("*")):
+            errors.append("src/obs directory still contains files despite 0 LOC budget (use std.obs)")
     if budgets["include_kova_ui_max"] == 0 and (repo / "include" / "kova" / "ui").exists():
         if any((repo / "include" / "kova" / "ui").rglob("*")):
             errors.append("include/kova/ui directory still contains files despite 0 LOC budget")
+    if budgets.get("include_kova_obs_max", 0) == 0 and (repo / "include" / "kova" / "obs").exists():
+        if any((repo / "include" / "kova" / "obs").rglob("*")):
+            errors.append("include/kova/obs directory still contains files despite 0 LOC budget (use std.obs)")
     if budgets["third_party_yyjson_max"] == 0 and (repo / "third_party" / "yyjson").exists():
         errors.append("third_party/yyjson directory still exists despite 0 LOC budget")
 
