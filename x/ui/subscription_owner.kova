@@ -1,0 +1,784 @@
+//! Owner-Bound Subscription Group with Rollback-Safe Rebind (`KOV-1764` / M3).
+//!
+//! Manages a single-owner reactive subscription bound to a dedicated child `OwnerHandle`
+//! under a caller-owned parent `OwnerHandle`, enforcing the **"Prepare → Commit → Cleanup"**
+//! protocol so failed rebinds (e.g., targeting a disposed `SnapshotSignal` or foreign graph)
+//! NEVER corrupt or tear down the currently active subscription:
+//!
+//! 1. **Prepare**: Validate preconditions, register the new `SnapshotSignal` consumer,
+//!    create a fresh candidate child `OwnerHandle` via `write.push_owner_under(parent)`,
+//!    verify graph liveness, and attach the reactive binding — without touching the
+//!    existing active binding. Any failure immediately rolls back ONLY candidate resources.
+//! 2. **Commit**: Swap the active binding slot (`child_owner`, `binding_handle`,
+//!    `consumer_id`, monotonic `generation`) to the newly prepared binding.
+//! 3. **Cleanup**: Fence, unregister the previous consumer, and dispose the previous
+//!    child `OwnerHandle` strictly AFTER commit succeeds.
+//!
+//! Also handles **close during callback** (both via `SubscriptionCallbackAction.CloseSubscription`
+//! returned from reactive `on_pull`/`on_value` callbacks and via reentrant `close()` inside
+//! `begin_callback` / `end_callback` host-driven guards) and **multiple cancels in the same frame**
+//! idempotently without double-disposal or counter underflow.
+//!
+//! ### M2 (`DrawnComponent`) Wiring Example
+//! ```kova
+//! // Inside DrawnComponent state (owned under component `root_owner`):
+//! //   snapshot_group: SubscriptionOwnerGroup = SubscriptionOwnerGroup.new(root_owner)
+//! //
+//! // Initial bind or hot-swap rebind (rollback-safe if `next_snap` is disposed):
+//! //   let info = self.snapshot_group.replace_snapshot(
+//! //       write,
+//! //       next_snap,
+//! //       reset_chunk_units,
+//! //       target_ui_node,
+//! //       0,
+//! //       1,
+//! //       |pull: SnapshotPull[Snap, Delta]| {
+//! //           // classify pull -> mark dirty bits
+//! //           return SubscriptionCallbackAction.KeepAlive
+//! //       },
+//! //   )?
+//! //
+//! // Host-driven guarded callback (safe if callback calls `close` reentrantly):
+//! //   if let Some(tok) = self.snapshot_group.begin_callback(write, info.generation) {
+//! //       // ... invoke component handler (may call `self.snapshot_group.close(write)`) ...
+//! //       let _ = self.snapshot_group.end_callback(write, tok)
+//! //   }
+//! //
+//! // Unmount / teardown (idempotent across repeated calls in the same frame):
+//! //   let _ = self.snapshot_group.close(write)
+//! ```
+
+package x.ui.subscription_owner
+
+import x.ui.{
+    BindingHandle,
+    BindingSlot,
+    BindingSource,
+    OwnerHandle,
+    ReadCtx,
+    SignalHandle,
+    WriteCtx,
+}
+import x.ui.effects.{io}
+import x.ui.store.snapshot_signal.{
+    SnapshotConsumerId,
+    SnapshotPull,
+    SnapshotSignal,
+    SnapshotSignalError,
+}
+
+/// Failure reasons returned by `SubscriptionOwnerGroup` operations.
+pub enum SubscriptionOwnerError {
+    ComputePhaseForbidden,
+    ParentOwnerDead,
+    AlreadyBound,
+    SignalDisposed,
+    ForeignGraphOrInvalidSignal,
+    BindingRegistrationFailed,
+    ReentrancyForbidden,
+}
+
+/// Control action returned by reactive subscription callbacks (`on_pull` / `on_value`).
+/// Returning `CloseSubscription` safely fences subsequent deliveries, unregisters the
+/// consumer, and disposes the child `OwnerHandle` as soon as the callback returns.
+pub enum SubscriptionCallbackAction {
+    KeepAlive,
+    CloseSubscription,
+}
+
+/// Immutable snapshot of a committed subscription binding.
+pub struct SubscriptionBindingInfo {
+    pub child_owner: OwnerHandle,
+    pub binding_handle: BindingHandle,
+    pub source_signal: SignalHandle,
+    pub consumer_id: Option[SnapshotConsumerId],
+    pub generation: u64,
+}
+
+/// Token returned by `begin_callback` and consumed by `end_callback` to pair
+/// reentrancy depth tracking and deterministic deferred close execution.
+pub struct CallbackGuardToken {
+    generation: u64,
+    depth_at_entry: u32,
+}
+
+struct ActiveSubscription {
+    child_owner: OwnerHandle,
+    binding_handle: BindingHandle,
+    source_signal: SignalHandle,
+    armed_sig: SignalHandle,
+    fenced_sig: SignalHandle,
+    close_req_sig: SignalHandle,
+    consumer_id: Option[SnapshotConsumerId],
+    generation: u64,
+    unsubscribe: Option[fn() -> bool],
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn map_snapshot_error(err: SnapshotSignalError) -> SubscriptionOwnerError {
+    return match err {
+        .Disposed => SubscriptionOwnerError.SignalDisposed,
+        .ComputePhaseWriteForbidden => SubscriptionOwnerError.ComputePhaseForbidden,
+        .ForeignGraphOrDisposed => SubscriptionOwnerError.ForeignGraphOrInvalidSignal,
+        .InvalidConsumer => SubscriptionOwnerError.ForeignGraphOrInvalidSignal,
+        .EpochSuperseded(_, _) => SubscriptionOwnerError.ForeignGraphOrInvalidSignal,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn make_binding_info(active: ActiveSubscription) -> SubscriptionBindingInfo {
+    return SubscriptionBindingInfo {
+        child_owner: active.child_owner,
+        binding_handle: active.binding_handle,
+        source_signal: active.source_signal,
+        consumer_id: active.consumer_id,
+        generation: active.generation,
+    }
+}
+
+/// Phase 3 helper: fences, unregisters consumer, and disposes the child owner.
+/// Safe and idempotent even if the binding already self-closed inside a callback.
+@io
+fn cleanup_active_subscription(write: WriteCtx, active: ActiveSubscription) -> bool {
+    let mut wm = write
+    let was_live = wm.owner_is_live(active.child_owner)
+    if was_live {
+        let _ = wm.set_bool(active.fenced_sig, true)
+    }
+    let mut unsub_ok = false
+    if let Some(unsub) = active.unsubscribe {
+        unsub_ok = unsub()
+    }
+    let disp_ok = if was_live {
+        wm.dispose_owner(active.child_owner)
+    } else {
+        false
+    }
+    return disp_ok || unsub_ok
+}
+
+/// Phase 1 (Prepare) for `SnapshotSignal[S, D]`:
+/// Allocates a fresh candidate child `OwnerHandle` under `parent_owner`, registers a new
+/// consumer on `snap`, verifies graph liveness via `snap.peek_epoch`, and attaches the
+/// reactive `bind_i64` listener. On ANY failure, rolls back ONLY candidate resources and
+/// leaves any previously committed binding completely untouched.
+@io
+fn prepare_snapshot_binding[S, D](
+    parent_owner: OwnerHandle,
+    next_generation: u64,
+    write: WriteCtx,
+    snap: SnapshotSignal[S, D],
+    reset_chunk_units: u32,
+    target_ui_node: u32,
+    prop_id: u32,
+    dirty_tier: u8,
+    on_pull: fn(SnapshotPull[S, D]) -> SubscriptionCallbackAction,
+) -> Result[ActiveSubscription, SubscriptionOwnerError] {
+    let mut wm = write
+    if wm.is_in_compute_phase() {
+        return Err(SubscriptionOwnerError.ComputePhaseForbidden)
+    }
+    if !wm.owner_is_live(parent_owner) {
+        return Err(SubscriptionOwnerError.ParentOwnerDead)
+    }
+
+    let cid = match snap.register_consumer(reset_chunk_units) {
+        Ok(c) => c,
+        Err(err) => { return Err(map_snapshot_error(err)) },
+    }
+
+    let prev_owner = wm.current_owner()
+    let child_owner = wm.push_owner_under(parent_owner) ?? {
+        wm.restore_owner(prev_owner)
+        let _ = snap.unregister_consumer(cid)
+        return Err(SubscriptionOwnerError.ParentOwnerDead)
+    }
+
+    // All helper state signals live strictly under `child_owner`, so disposing
+    // `child_owner` cleans up every node in one atomic postorder pass.
+    let armed_sig = wm.create_bool(false)
+    let fenced_sig = wm.create_bool(false)
+    let close_req_sig = wm.create_bool(false)
+
+    // Verify `snap` belongs to this `ReactiveGraph` and is live (using `armed_sig`
+    // temporarily as a read-verification flag, then resetting it to `false`).
+    let graph_for_verify = wm
+    wm.with_read(|r: ReadCtx| {
+        let mut w_inner = graph_for_verify
+        if snap.peek_epoch(r).is_ok() {
+            let _ = w_inner.set_bool(armed_sig, true)
+        }
+    })
+    let snap_valid = wm.peek_bool(armed_sig) ?? false
+    if !snap_valid {
+        wm.restore_owner(prev_owner)
+        let _ = snap.unregister_consumer(cid)
+        let _ = wm.dispose_owner(child_owner)
+        return Err(SubscriptionOwnerError.ForeignGraphOrInvalidSignal)
+    }
+    let _ = wm.set_bool(armed_sig, false)
+
+    let epoch_sig = snap.epoch_signal()
+    let initial_word = wm.peek_i64(epoch_sig) ?? {
+        wm.restore_owner(prev_owner)
+        let _ = snap.unregister_consumer(cid)
+        let _ = wm.dispose_owner(child_owner)
+        return Err(SubscriptionOwnerError.ForeignGraphOrInvalidSignal)
+    }
+
+    let graph_for_cb = wm
+    let binding_opt = wm.bind_i64(
+        BindingSource.Signal(epoch_sig),
+        target_ui_node,
+        prop_id,
+        dirty_tier,
+        |_slot: BindingSlot, new_word: i64, _ctx: i64| {
+            let mut w_cb = graph_for_cb
+            if w_cb.peek_bool(fenced_sig) ?? true {
+                return
+            }
+            let is_armed = w_cb.peek_bool(armed_sig) ?? true
+            if !is_armed {
+                let _ = w_cb.set_bool(armed_sig, true)
+                if new_word == initial_word {
+                    return
+                }
+            }
+            w_cb.with_read(|r: ReadCtx| {
+                let mut w_inner = graph_for_cb
+                if let Ok(move pulled) = snap.pull(r, cid) {
+                    match on_pull(move pulled) {
+                        .KeepAlive => {},
+                        .CloseSubscription => {
+                            let _ = w_inner.set_bool(fenced_sig, true)
+                            let _ = w_inner.set_bool(close_req_sig, true)
+                        },
+                    }
+                }
+            })
+            if w_cb.peek_bool(close_req_sig) ?? false {
+                let _ = snap.unregister_consumer(cid)
+                let _ = w_cb.dispose_owner(child_owner)
+            }
+        },
+        0,
+    )
+    wm.restore_owner(prev_owner)
+
+    let binding_handle = binding_opt ?? {
+        let _ = snap.unregister_consumer(cid)
+        let _ = wm.dispose_owner(child_owner)
+        return Err(SubscriptionOwnerError.BindingRegistrationFailed)
+    }
+
+    return Ok(ActiveSubscription {
+        child_owner: child_owner,
+        binding_handle: binding_handle,
+        source_signal: epoch_sig,
+        armed_sig: armed_sig,
+        fenced_sig: fenced_sig,
+        close_req_sig: close_req_sig,
+        consumer_id: Some(cid),
+        generation: next_generation,
+        unsubscribe: Some(|| snap.unregister_consumer(cid)),
+    })
+}
+
+/// Phase 1 (Prepare) for a plain `i64` `SignalHandle` subscription.
+@io
+fn prepare_signal_i64_binding(
+    parent_owner: OwnerHandle,
+    next_generation: u64,
+    write: WriteCtx,
+    signal: SignalHandle,
+    target_ui_node: u32,
+    prop_id: u32,
+    dirty_tier: u8,
+    on_value: fn(i64) -> SubscriptionCallbackAction,
+) -> Result[ActiveSubscription, SubscriptionOwnerError] {
+    let mut wm = write
+    if wm.is_in_compute_phase() {
+        return Err(SubscriptionOwnerError.ComputePhaseForbidden)
+    }
+    if !wm.owner_is_live(parent_owner) {
+        return Err(SubscriptionOwnerError.ParentOwnerDead)
+    }
+    let initial_val = wm.peek_i64(signal) ?? {
+        return Err(SubscriptionOwnerError.SignalDisposed)
+    }
+
+    let prev_owner = wm.current_owner()
+    let child_owner = wm.push_owner_under(parent_owner) ?? {
+        wm.restore_owner(prev_owner)
+        return Err(SubscriptionOwnerError.ParentOwnerDead)
+    }
+
+    let armed_sig = wm.create_bool(false)
+    let fenced_sig = wm.create_bool(false)
+    let close_req_sig = wm.create_bool(false)
+
+    let graph_for_cb = wm
+    let binding_opt = wm.bind_i64(
+        BindingSource.Signal(signal),
+        target_ui_node,
+        prop_id,
+        dirty_tier,
+        |_slot: BindingSlot, new_val: i64, _ctx: i64| {
+            let mut w_cb = graph_for_cb
+            if w_cb.peek_bool(fenced_sig) ?? true {
+                return
+            }
+            let is_armed = w_cb.peek_bool(armed_sig) ?? true
+            if !is_armed {
+                let _ = w_cb.set_bool(armed_sig, true)
+                if new_val == initial_val {
+                    return
+                }
+            }
+            match on_value(new_val) {
+                .KeepAlive => {},
+                .CloseSubscription => {
+                    let _ = w_cb.set_bool(fenced_sig, true)
+                    let _ = w_cb.set_bool(close_req_sig, true)
+                },
+            }
+            if w_cb.peek_bool(close_req_sig) ?? false {
+                let _ = w_cb.dispose_owner(child_owner)
+            }
+        },
+        0,
+    )
+    wm.restore_owner(prev_owner)
+
+    let binding_handle = binding_opt ?? {
+        let _ = wm.dispose_owner(child_owner)
+        return Err(SubscriptionOwnerError.BindingRegistrationFailed)
+    }
+
+    let no_consumer: Option[SnapshotConsumerId] = None
+    let no_unsub: Option[fn() -> bool] = None
+    return Ok(ActiveSubscription {
+        child_owner: child_owner,
+        binding_handle: binding_handle,
+        source_signal: signal,
+        armed_sig: armed_sig,
+        fenced_sig: fenced_sig,
+        close_req_sig: close_req_sig,
+        consumer_id: no_consumer,
+        generation: next_generation,
+        unsubscribe: no_unsub,
+    })
+}
+
+/// Single-owner subscription group bound to a child `OwnerHandle` under `parent_owner`.
+///
+/// Guarantees rollback-safe rebinding via "Prepare → Commit → Cleanup", reentrant
+/// close-during-callback deferral, and idempotent multi-cancel teardown.
+@unique
+pub struct SubscriptionOwnerGroup {
+    parent_owner: OwnerHandle,
+    active_binding: Option[ActiveSubscription],
+    generation: u64,
+    callback_depth: u32,
+    pending_close: bool,
+    closed: bool,
+}
+
+impl SubscriptionOwnerGroup {
+    /// Creates an initially unbound subscription group anchored to `parent_owner`.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new(parent_owner: OwnerHandle) -> SubscriptionOwnerGroup {
+        let no_active: Option[ActiveSubscription] = None
+        return SubscriptionOwnerGroup {
+            parent_owner: parent_owner,
+            active_binding: no_active,
+            generation: 0,
+            callback_depth: 0,
+            pending_close: false,
+            closed: false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn parent_owner(self) -> OwnerHandle {
+        return self.parent_owner
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn generation(self) -> u64 {
+        return self.generation
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_closed(self) -> bool {
+        return self.closed
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_in_callback(self) -> bool {
+        return self.callback_depth > 0
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn callback_depth(self) -> u32 {
+        return self.callback_depth
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn has_pending_close(self) -> bool {
+        return self.pending_close
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn active_child_owner(self) -> Option[OwnerHandle] {
+        if let Some(active) = self.active_binding {
+            return Some(active.child_owner)
+        }
+        return None
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn active_consumer_id(self) -> Option[SnapshotConsumerId] {
+        if let Some(active) = self.active_binding {
+            return active.consumer_id
+        }
+        return None
+    }
+
+    /// Returns `true` iff this group has a live, unfenced active binding in `write`.
+    @io
+    pub fn is_bound(self, write: WriteCtx) -> bool {
+        if self.closed || self.pending_close {
+            return false
+        }
+        let Some(active) = self.active_binding else { return false }
+        if !write.owner_is_live(active.child_owner) {
+            return false
+        }
+        if write.peek_bool(active.fenced_sig) ?? true {
+            return false
+        }
+        return true
+    }
+
+    /// Clears stale local state if the active binding already self-closed inside a callback.
+    @io
+    fn reconcile_self_closed(mut self, write: WriteCtx) -> void {
+        if let Some(active) = self.active_binding {
+            if !write.owner_is_live(active.child_owner) {
+                let no_active: Option[ActiveSubscription] = None
+                self.active_binding = no_active
+                self.pending_close = false
+                self.closed = true
+            }
+        }
+    }
+
+    /// Binds an initial `SnapshotSignal[S, D]` subscription under a fresh child `OwnerHandle`.
+    /// Fails with `AlreadyBound` if a live binding is already active (use `replace_snapshot`).
+    /// On any preparation failure, candidate resources are rolled back and the group stays unbound.
+    @io
+    pub fn bind_snapshot[S, D](
+        mut self,
+        write: WriteCtx,
+        snap: SnapshotSignal[S, D],
+        reset_chunk_units: u32,
+        target_ui_node: u32,
+        prop_id: u32,
+        dirty_tier: u8,
+        on_pull: fn(SnapshotPull[S, D]) -> SubscriptionCallbackAction,
+    ) -> Result[SubscriptionBindingInfo, SubscriptionOwnerError] {
+        if self.callback_depth > 0 {
+            return Err(SubscriptionOwnerError.ReentrancyForbidden)
+        }
+        self.reconcile_self_closed(write)
+        if self.active_binding.is_some() {
+            return Err(SubscriptionOwnerError.AlreadyBound)
+        }
+        let next_gen = self.generation + 1
+        let prepared = match prepare_snapshot_binding[S, D](
+            self.parent_owner,
+            next_gen,
+            write,
+            snap,
+            reset_chunk_units,
+            target_ui_node,
+            prop_id,
+            dirty_tier,
+            on_pull,
+        ) {
+            Ok(p) => p,
+            Err(err) => { return Err(err) },
+        }
+        // Commit
+        self.generation = next_gen
+        self.active_binding = Some(prepared)
+        self.pending_close = false
+        self.closed = false
+        return Ok(make_binding_info(prepared))
+    }
+
+    /// Replaces the current subscription with `snap` using **"Prepare → Commit → Cleanup"**.
+    ///
+    /// - **Prepare**: Creates a candidate child `OwnerHandle` and registers `snap` WITHOUT
+    ///   touching the active binding. If `snap` is disposed or invalid, only the candidate
+    ///   is rolled back and the previous binding remains active and healthy.
+    /// - **Commit**: Swaps active state to the newly prepared binding.
+    /// - **Cleanup**: Fences, unregisters, and disposes the previous binding AFTER commit.
+    ///
+    /// Also works when currently unbound (acting as an initial bind with no old cleanup).
+    @io
+    pub fn replace_snapshot[S, D](
+        mut self,
+        write: WriteCtx,
+        snap: SnapshotSignal[S, D],
+        reset_chunk_units: u32,
+        target_ui_node: u32,
+        prop_id: u32,
+        dirty_tier: u8,
+        on_pull: fn(SnapshotPull[S, D]) -> SubscriptionCallbackAction,
+    ) -> Result[SubscriptionBindingInfo, SubscriptionOwnerError] {
+        if self.callback_depth > 0 {
+            return Err(SubscriptionOwnerError.ReentrancyForbidden)
+        }
+        let next_gen = self.generation + 1
+        // Phase 1: Prepare candidate WITHOUT mutating or disposing the active binding.
+        let prepared = match prepare_snapshot_binding[S, D](
+            self.parent_owner,
+            next_gen,
+            write,
+            snap,
+            reset_chunk_units,
+            target_ui_node,
+            prop_id,
+            dirty_tier,
+            on_pull,
+        ) {
+            Ok(p) => p,
+            Err(err) => { return Err(err) },
+        }
+
+        // Phase 2: Commit new binding atomically.
+        let prev_binding = self.active_binding
+        self.generation = next_gen
+        self.active_binding = Some(prepared)
+        self.pending_close = false
+        self.closed = false
+
+        // Phase 3: Cleanup previous binding strictly after commit.
+        if let Some(old) = prev_binding {
+            let _ = cleanup_active_subscription(write, old)
+        }
+        return Ok(make_binding_info(prepared))
+    }
+
+    /// Binds an initial `i64` `SignalHandle` subscription under a fresh child `OwnerHandle`.
+    @io
+    pub fn bind_signal_i64(
+        mut self,
+        write: WriteCtx,
+        signal: SignalHandle,
+        target_ui_node: u32,
+        prop_id: u32,
+        dirty_tier: u8,
+        on_value: fn(i64) -> SubscriptionCallbackAction,
+    ) -> Result[SubscriptionBindingInfo, SubscriptionOwnerError] {
+        if self.callback_depth > 0 {
+            return Err(SubscriptionOwnerError.ReentrancyForbidden)
+        }
+        self.reconcile_self_closed(write)
+        if self.active_binding.is_some() {
+            return Err(SubscriptionOwnerError.AlreadyBound)
+        }
+        let next_gen = self.generation + 1
+        let prepared = match prepare_signal_i64_binding(
+            self.parent_owner,
+            next_gen,
+            write,
+            signal,
+            target_ui_node,
+            prop_id,
+            dirty_tier,
+            on_value,
+        ) {
+            Ok(p) => p,
+            Err(err) => { return Err(err) },
+        }
+        self.generation = next_gen
+        self.active_binding = Some(prepared)
+        self.pending_close = false
+        self.closed = false
+        return Ok(make_binding_info(prepared))
+    }
+
+    /// Replaces the current subscription with an `i64` `SignalHandle` using
+    /// **"Prepare → Commit → Cleanup"**.
+    @io
+    pub fn replace_signal_i64(
+        mut self,
+        write: WriteCtx,
+        signal: SignalHandle,
+        target_ui_node: u32,
+        prop_id: u32,
+        dirty_tier: u8,
+        on_value: fn(i64) -> SubscriptionCallbackAction,
+    ) -> Result[SubscriptionBindingInfo, SubscriptionOwnerError] {
+        if self.callback_depth > 0 {
+            return Err(SubscriptionOwnerError.ReentrancyForbidden)
+        }
+        let next_gen = self.generation + 1
+        let prepared = match prepare_signal_i64_binding(
+            self.parent_owner,
+            next_gen,
+            write,
+            signal,
+            target_ui_node,
+            prop_id,
+            dirty_tier,
+            on_value,
+        ) {
+            Ok(p) => p,
+            Err(err) => { return Err(err) },
+        }
+
+        let prev_binding = self.active_binding
+        self.generation = next_gen
+        self.active_binding = Some(prepared)
+        self.pending_close = false
+        self.closed = false
+
+        if let Some(old) = prev_binding {
+            let _ = cleanup_active_subscription(write, old)
+        }
+        return Ok(make_binding_info(prepared))
+    }
+
+    /// Enters a host-driven guarded callback section for `expected_generation`.
+    /// Returns `None` if the group is closed, pending close, fenced, or the generation is stale.
+    @io
+    pub fn begin_callback(
+        mut self,
+        write: WriteCtx,
+        expected_generation: u64,
+    ) -> Option[CallbackGuardToken] {
+        if self.closed || self.pending_close {
+            return None
+        }
+        let Some(active) = self.active_binding else { return None }
+        if active.generation != expected_generation {
+            return None
+        }
+        if !write.owner_is_live(active.child_owner) {
+            return None
+        }
+        if write.peek_bool(active.fenced_sig) ?? true {
+            return None
+        }
+        let entry_depth = self.callback_depth
+        self.callback_depth = entry_depth + 1
+        return Some(CallbackGuardToken {
+            generation: expected_generation,
+            depth_at_entry: entry_depth,
+        })
+    }
+
+    /// Exits a guarded callback section. If `close()` was invoked reentrantly while the
+    /// callback was active, performs deferred consumer unregistration and child owner
+    /// disposal deterministically when the outermost callback exits (`callback_depth == 0`).
+    /// Returns `true` iff a deferred close completed on this exit.
+    @io
+    pub fn end_callback(mut self, write: WriteCtx, token: CallbackGuardToken) -> bool {
+        let _ = token
+        if self.callback_depth == 0 {
+            return false
+        }
+        self.callback_depth = self.callback_depth - 1
+        if self.callback_depth == 0 && self.pending_close {
+            if write.is_in_compute_phase() {
+                return false
+            }
+            let prev = self.active_binding
+            let no_active: Option[ActiveSubscription] = None
+            self.active_binding = no_active
+            self.pending_close = false
+            self.closed = true
+            if let Some(active) = prev {
+                let _ = cleanup_active_subscription(write, active)
+                return true
+            }
+            return false
+        }
+        return false
+    }
+
+    /// Idempotently closes and cleans up the active subscription group.
+    ///
+    /// - If invoked **during an active callback** (`callback_depth > 0`), immediately fences
+    ///   the active binding, advances `generation`, and marks `pending_close = true` so
+    ///   `end_callback` executes cleanup cleanly upon exit without corrupting state or
+    ///   double-disposing.
+    /// - Calling `close()` multiple times in the same frame is idempotent and returns `false`
+    ///   after the first close.
+    @io
+    pub fn close(mut self, write: WriteCtx) -> bool {
+        let Some(active) = self.active_binding else {
+            self.pending_close = false
+            self.closed = true
+            return false
+        }
+        if self.callback_depth > 0 {
+            if self.pending_close {
+                return false
+            }
+            self.pending_close = true
+            self.generation = self.generation + 1
+            let mut wm = write
+            if wm.owner_is_live(active.child_owner) {
+                let _ = wm.set_bool(active.fenced_sig, true)
+            }
+            return true
+        }
+        if write.is_in_compute_phase() {
+            self.pending_close = true
+            return false
+        }
+        let no_active: Option[ActiveSubscription] = None
+        self.active_binding = no_active
+        self.pending_close = false
+        self.closed = true
+        self.generation = self.generation + 1
+        return cleanup_active_subscription(write, active)
+    }
+
+    /// Consumes `self` and deterministically cleans up any active subscription.
+    @io
+    pub fn destroy(move self, write: WriteCtx) -> bool {
+        let SubscriptionOwnerGroup { active_binding: active_opt, .. } = move self
+        if let Some(active) = active_opt {
+            return cleanup_active_subscription(write, active)
+        }
+        return false
+    }
+}
