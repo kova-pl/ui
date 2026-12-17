@@ -107,8 +107,15 @@ def nm_symbols(sdk, arch, file, *flags):
     return {line.split()[0] for line in output.splitlines() if len(line.split()) == 4}
 
 
-def referenced_selectors(sdk, arch, path):
-    metadata = run("xcrun", "--sdk", sdk, "otool", "-arch", arch, "-ov", path)
+def implemented_selectors(metadata, classes):
+    # The compiler emits synthesized accessors, block properties and inline
+    # method definitions here regardless of how a source line was wrapped.
+    for match in re.finditer(r"(?m)^\s*imp\s+0x[0-9a-fA-F]+\s+[+-]\[(\w+) (\S+)\]\s*$", metadata):
+        if match[1] in classes and SELECTOR.fullmatch(match[2]):
+            yield match[2]
+
+
+def referenced_selectors(metadata):
     in_section = False
     for line in metadata.splitlines():
         if line.startswith("Contents of "):
@@ -129,6 +136,11 @@ def selector_token(selector):
 def inspect_slice(sdk, sysroot, arch, archives, sources, frameworks, platform, os_name):
     sdk_command = ("xcrun", "--sdk", sdk)
     imports, exports, selectors = set(), set(), set()
+    classes = {
+        match[1] for source in sources.values()
+        for match in re.finditer(r"@implementation\s+(Kova\w+)\b", source)
+    }
+    local_methods = set()
     minimum = set()
     for path in archives:
         details = run(*sdk_command, "otool", "-arch", arch, "-l", path)
@@ -138,7 +150,9 @@ def inspect_slice(sdk, sysroot, arch, archives, sources, frameworks, platform, o
         minimum.update(version for _, version in versions)
         imports.update(nm_symbols(sdk, arch, path, "-u"))
         exports.update(nm_symbols(sdk, arch, path, "-gU"))
-        selectors.update(referenced_selectors(sdk, arch, path))
+        metadata = run(*sdk_command, "otool", "-arch", arch, "-ov", path)
+        selectors.update(referenced_selectors(metadata))
+        local_methods.update(implemented_selectors(metadata, classes))
         for section in ("__cstring", "__objc_methname", "__objc_classname"):
             output = run(*sdk_command, "otool", "-arch", arch, "-v", "-s", "__TEXT", section, path)
             for line in output.splitlines():
@@ -163,20 +177,9 @@ def inspect_slice(sdk, sysroot, arch, archives, sources, frameworks, platform, o
         key = f"Objective-C selector {selector}"
         if selector.startswith("_") or PRIVATE_NAME.search(selector) or DYNAMIC_LOOKUP.search(selector):
             raise RuntimeError(f"forbidden {key}")
-        names[key] = selector_token(selector)
+        if selector not in local_methods:
+            names[key] = selector_token(selector)
 
-    local_properties = {
-        match[1] for source in sources.values()
-        for match in re.finditer(r"@property[^;]+?\b(\w+)\s*;", source)
-    }
-    local_methods = {
-        match[1] for source in sources.values()
-        for match in re.finditer(r"(?m)^\s*[+-]\s*\([^\n]*?\)\s*(\w+)", source)
-    }
-    local_methods.update(local_properties)
-    for selector in selectors:
-        if names.get(f"Objective-C selector {selector}", set()) & local_methods:
-            names.pop(f"Objective-C selector {selector}", None)
     found = sdk_tokens(sysroot, frameworks, set().union(*names.values()))
     if unknown := sorted(name for name, candidates in names.items() if not candidates & found):
         raise RuntimeError(f"{sdk}/{arch}: missing public SDK declarations:\n  " + "\n  ".join(unknown))
