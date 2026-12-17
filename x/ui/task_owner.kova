@@ -106,6 +106,35 @@ impl[T: Send] TaskOwner[T] {
         return true
     }
 
+    // Return a changed ID only once the worker and channel are retired.
+    // No controller lease or reference to the pending queue escapes.
+    @io
+    fn visit(mut self) -> Option[ControllerId] {
+        let Some(move work) = self.pending.pop_front() else { return None }
+        if !work.tasks.poll() {
+            self.pending.push_back(move work)
+            return None
+        }
+        let Pending { ticket: move ticket, tasks: tasks, replies: replies } = move work
+        let finished = tasks.join().is_ok()
+        tasks.destroy()
+        let reply = replies.try_recv()
+        replies.destroy()
+        if finished {
+            if let Some(move value) = reply {
+                let id = ticket.controller_id()
+                let change = ChangeMeta.programmatic(ChangeReason.ActionResolved, true)
+                let result = self.values.commit_ticket(move ticket, move value, change)
+                if result.is_ok() { return Some(id) }
+                self.ignored += 1
+                return None
+            }
+        }
+        self.values.cancel_ticket(move ticket)
+        self.ignored += 1
+        return None
+    }
+
     /// Visit at most budget requests once each, rotating busy jobs to the
     /// back. Drive a local TaskMgr separately. This method only collects results.
     /// Return the number actually published, not the number settled.
@@ -116,27 +145,7 @@ impl[T: Send] TaskOwner[T] {
         let mut visited = 0
         while visited < limit && visited < budget {
             visited += 1
-            let Some(move work) = self.pending.pop_front() else { break }
-            if !work.tasks.poll() {
-                self.pending.push_back(move work)
-                continue
-            }
-            let Pending { ticket: move ticket, tasks: tasks, replies: replies } = move work
-            let finished = tasks.join().is_ok()
-            tasks.destroy()
-            let reply = replies.try_recv()
-            replies.destroy()
-            if finished {
-                if let Some(move value) = reply {
-                    let change = ChangeMeta.programmatic(ChangeReason.ActionResolved, true)
-                    let result = self.values.commit_ticket(move ticket, move value, change)
-                    if result.is_ok() { applied += 1 }
-                    else { self.ignored += 1 }
-                    continue
-                }
-            }
-            self.values.cancel_ticket(move ticket)
-            self.ignored += 1
+            if self.visit().is_some() { applied += 1 }
         }
         return applied
     }
@@ -152,6 +161,24 @@ impl[T] Drop for TaskOwner[T] {
 }
 
 impl[T: Copy + Send] TaskOwner[T] {
+    /// Like pump, with one UI callback per newly published snapshot. Pass
+    /// the current frame's writer here, never into a worker or retained job.
+    @io
+    pub fn frame(mut self, budget: i64, publish: @no_suspend fn(ControllerId, T) -> void) -> i64 {
+        let limit = self.pending.len()
+        let mut applied = 0
+        let mut visited = 0
+        while visited < limit && visited < budget {
+            visited += 1
+            if let Some(id) = self.visit() {
+                let Some(snapshot) = self.value(id) else { assert(false) }
+                publish(id, snapshot)
+                applied += 1
+            }
+        }
+        return applied
+    }
+
     @io
     pub fn value(self, id: ControllerId) -> Option[T] {
         let value = self.values.read_value(id, |n: T| -> T { return n }) catch { return None }
