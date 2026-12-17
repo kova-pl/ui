@@ -58,7 +58,7 @@ def main():
     for suite in ("notice_tree", "subscription_scope", "task_owner"):
         run(sys.executable, f"tests/negative/check_{suite}.py", kova)
     run(kova, "test", "tests/pure_kova/test_badge_contract.kova")
-    for suite in ("task_owner", "async_badge", "controller_entity_store",
+    for suite in ("task_owner", "latest", "refresh", "async_badge", "controller_entity_store",
                   "subscription_owner_scope", "subscription_owner_rollback",
                   "notice_tree", "drawn_component_lifecycle", "composer_submission",
                   "dock_tab_storage", "markdown_storage", "patch_card_storage",
