@@ -36,6 +36,17 @@ def compile_source(*args, expected=0, env=None, cwd=None):
     return result.stdout
 
 
+def read_diagnostics(text):
+    # UI policy failures have a flat envelope. The compiler groups diagnostics
+    # per target, including errors emitted before UI lowering begins.
+    envelope = json.loads(text)
+    if "targets" in envelope:
+        target, = envelope["targets"]
+        assert target["status"] == "fail", target
+        return target["diagnostics"]
+    return envelope["diagnostics"]
+
+
 def emit_view(source, output, env=None):
     compile_source("ui", "check", source, f"--emit-view-hir={output}", env=env)
     subprocess.run([WIRE_TEST, "--round-trip", output], check=True)
@@ -100,9 +111,9 @@ def check_base_controls(temp):
 
     source = temp / "base.kova"
     source.write_text("package x.ui\nimport std.collections.{Vec}\nstruct LocalProps { children: Vec[[]i64] }\n")
-    diagnostics = json.loads(compile_source(
+    diagnostics = read_diagnostics(compile_source(
         "check", source, "--format=json", expected=1
-    ))["diagnostics"]
+    ))
     assert [d["code"] for d in diagnostics] == ["E0906"], diagnostics
 
 
@@ -113,11 +124,11 @@ def check_reactive_capabilities(temp):
     def rejects(name, body, code, message):
         source = temp / f"rx_{name}.kova"
         source.write_text("import x.ui\n" + body + "\n")
-        diagnostics = json.loads(compile_source(
+        diagnostics = read_diagnostics(compile_source(
             "check", source, "--format=json", expected=1
-        ))["diagnostics"]
+        ))
         assert any(
-            d["code"] == code and message in d["message"] and d["file"] == source.name
+            d["code"] == code and message in d["message"] and Path(d["file"]).name == source.name
             for d in diagnostics
         ), (name, diagnostics)
 
@@ -212,9 +223,9 @@ fn main() {{
         ui_source, = [item for item in json.loads(analysis.read_text())["sources"] if item["package"] == "x.ui"]
         assert ui_source.get("from_dependency") and not ui_source.get("from_bundled"), ui_source
         output = app / "view.jsonl"
-        diagnostics = json.loads(compile_source(
+        diagnostics = read_diagnostics(compile_source(
             "ui", "check", source, f"--emit-view-hir={output}", "--format=json", expected=1
-        ))["diagnostics"]
+        ))
         error, = diagnostics
         assert error["code"] == "E_UI_VIEW_HIR" and error["line"] == 5, error
         assert "overridden UI builder `Text`" in error["message"]
@@ -328,10 +339,11 @@ fn spans() -> UiNode {
 
 def check_diagnostics():
     cases = {
-        "effect_polymorphism": ("E0802", "requires unconditional `@no_suspend`"),
+        "callback": ("E_UI_SUSPENDING_VIEW", "cannot call suspendable function `<indirect>`"),
+        "effect_polymorphism": ("E0920", "`@effects_of` is retired in application source"),
         "extern": ("E_UI_VIEW_SUBSET", "a call to an extern C function"),
         "external_write": ("E_UI_VIEW_SUBSET", "a write to external mutable state"),
-        "kind": ("E0801", "`@view` cannot target enum"),
+        "kind": ("E0801", "`@x.ui.view` cannot target enum"),
         "suspend": ("E_UI_SUSPENDING_VIEW", "cannot call suspendable function `ui_view_suspend_neg.wait`"),
         "unsafe": ("E_UI_VIEW_SUBSET", "an unsafe block"),
         "while": ("E_UI_VIEW_SUBSET", "a while loop"),
@@ -339,9 +351,9 @@ def check_diagnostics():
     }
     for name, (code, message) in cases.items():
         source = FIXTURES / f"ui_view_{name}_neg.kova"
-        diagnostics = json.loads(compile_source(
+        diagnostics = read_diagnostics(compile_source(
             "ui", "check", source, "--format=json", expected=1
-        ))["diagnostics"]
+        ))
         assert any(
             d["code"] == code and message in d["message"]
             and Path(d["file"]).name == source.name and d["line"] > 0 and d["col"] > 0
@@ -369,9 +381,9 @@ def check_diagnostics():
         ("enum_dyn_trait_neg", "E0880"),        # `dyn` trait coercion / assoc-type / mutability negative diagnostics
         ("wb56_neg_comptime_view", "E0811"),    # `comptime` cannot construct `@unique` resource
     ]:
-        diagnostics = json.loads(compile_source(
+        diagnostics = read_diagnostics(compile_source(
             "check", FIXTURES / f"{name}.kova", "--format=json", expected=1
-        ))["diagnostics"]
+        ))
         assert any(d["code"] == code for d in diagnostics), (name, diagnostics)
 
 
@@ -383,9 +395,9 @@ def check_viewpoint_diagnostics():
     }
     for name, (code, lines) in cases.items():
         source = FIXTURES / f"{name}.kova"
-        diagnostics = json.loads(compile_source(
+        diagnostics = read_diagnostics(compile_source(
             "check", source, "--format=json", expected=1
-        ))["diagnostics"]
+        ))
         assert [(d["code"], d["line"]) for d in diagnostics] == [
             (code, line) for line in lines
         ], (name, diagnostics)
