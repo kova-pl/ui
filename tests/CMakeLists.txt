@@ -358,7 +358,7 @@ if(KOVA_NODE_EXECUTABLE)
         "${CMAKE_CURRENT_SOURCE_DIR}/wasm/test_web_transfer.mjs")
     set_tests_properties(kova_wasm_ui_resume PROPERTIES
         TIMEOUT 120
-        ENVIRONMENT "KOVA_SSR_TEST_BINARY=${KOVA_UI_EXE};KOVA_SDK_DIR=${KOVA_SDK_DIR}")
+        ENVIRONMENT "KOVA_SDK_DIR=${KOVA_SDK_DIR}")
 endif()
 
 # Live CDP / Dev-Session / Contract / App-Infra Python E2E Suites against Pure-Kova kova_ui_dev_host.
