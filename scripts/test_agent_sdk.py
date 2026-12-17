@@ -236,5 +236,7 @@ if __name__ == "__main__":
         gates(path)
         png_evidence(Path(tmp))
         asyncio.run(asyncio.wait_for(source_refresh(Path(tmp)), timeout=180))
-        accessibility_lint(Path(tmp))
+    # Both examples declare main. Sibling .kova files form one package.
+    with tempfile.TemporaryDirectory() as lint_tmp:
+        accessibility_lint(Path(lint_tmp))
     print("External MCP client, atomic refresh, component checks and seven negative cases passed")
