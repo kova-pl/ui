@@ -14,7 +14,7 @@ EXPORTS = (
     "x/ui/ffi/host_abi_exports.kova",
     "x/infra/compositor/scene_core.kova",
     "x/ui/text_layout.kova",
-    "x/infra/text/unicode_bidi.kova",
+    "x/infra/text/unicode_exports.kova",
     "tests/pure_kova/state_snap_migration_runner.kova",
     "x/pal/desktop_host_win32.kova",
 )
