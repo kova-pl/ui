@@ -61,22 +61,32 @@ that adapter. A native page can use the typed bindings directly.
 Run this from the repository root with the UI tool and compiler you built.
 
 ```sh
+python3 -B tests/test_showcase.py ./kova-out/bin/kova-ui examples/showcase "$KOVA_BIN"
 python3 -B tests/test_showcase_canvas.py ./kova-out/bin/kova-ui examples/showcase "$KOVA_BIN"
 ```
 
-This checks ViewHIR round-tripping, the state schema, the canvas host and
-its JavaScript assets. A repeated build must preserve the KView module's
+`kova_showcase_app` follows the exported ViewHIR tree from the root. It
+checks the title default, labels, typography, layout, theme slots, input
+binding, shader and all eight event targets. The packaged KView module
+must contain the same labels, callback names and shader source. The
+canvas host must include the root light and dark background colors and
+omit component markup, DOM handlers and atomic CSS. The native preview
+checks resolved input colors and exercises count, toggle, all three
+surface choices and note editing on the mounted graph.
+
+`kova_showcase_canvas` also checks ViewHIR round-tripping and browser
+module publication. A repeated build must preserve the KView module's
 modification time. A separate cache must produce the same module bytes.
-It also starts the development host once and runs the native event sequence.
-Browser rendering and GPU frame timing require separate measurements.
+Both checks start the development host once and run the native event
+sequence. Browser rendering and GPU frame timing require separate
+measurements.
 
 [The web architecture](../ARCHITECTURE.md) uses a canvas for drawing.
 KOV-1752 ([#269](https://github.com/kova-pl/ui/pull/269)) removed the
-DOM renderer and the CLI's `--emit-resume-fixture` command. Two older
-tests still check that historical contract. `kova_showcase_app` expects
-`app.css` and server-rendered component markup. The C++ SSR case in
-`kova_wasm_ui_resume` invokes the removed command. The canvas check
-runs independently and leaves both failures visible.
+DOM renderer and the CLI's `--emit-resume-fixture` command. To compare
+an archived SSR export against the former markup and CSS contract,
+run `python3 tests/legacy/showcase_dom.py path/to/old/export`. That
+historical check applies only to exports made before #269.
 
 ### 验证绑定文字
 
