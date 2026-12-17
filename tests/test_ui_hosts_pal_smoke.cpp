@@ -36,7 +36,7 @@ MountBatch build_sample_batch(FrameArena& arena) {
                              0, 0, arena.copy_string(name), {}};
         arena.push(op);
     };
-    auto push_bounds = [&](NodeId id, Rect r, float bw = 0, uint32_t order = 0) {
+    auto push_bounds = [&](NodeId id, kova::ui::Rect r, float bw = 0, uint32_t order = 0) {
         KovaMountOp op{};
         op.opcode = KOVA_MOUNT_SET_BOUNDS;
         op.node_id = id;
