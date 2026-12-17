@@ -30,7 +30,7 @@ def main(compiler: str) -> None:
     fixtures = {
         Path("examples/showcase/main.kova"),
         Path("benchmarks/bench_ui_reactive_10k.kova"),
-        Path("tests/stage1_conformance/ui_hybrid_chart_slice.kova"),
+        Path("examples/hybrid_chart/test_ui_hybrid_chart_slice.kova"),
         *Path("tests/fixtures").glob("*.kova"),
         *Path("tests/issues").rglob("*.kova"),
         *Path("tests/e2e").rglob("*.kova"),
