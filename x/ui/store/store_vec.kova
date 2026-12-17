@@ -24,7 +24,10 @@ struct StoreVecInner[K, T] {
     order: Vec[OrderedKey[K]],
 }
 
+@thread_bound
 pub struct StoreVec[K, T] {
+    graph_instance: u64,
+    lifetime: Option[ArenaRef[StoreVecInner[K, T]]],
     arena: ArenaMgr,
     ptr: *mut StoreVecInner[K, T],
     owner: OwnerHandle,
@@ -41,6 +44,22 @@ impl[K: HashKey, T] StoreVecInner[K, T] {
 }
 
 impl[K: HashKey, T] StoreVec[K, T] {
+    // Only the UI thread can retire the backing arena. A projection callback
+    // may do that synchronously, so validate again after it returns.
+    @io
+    @no_suspend
+    fn live(self) -> bool {
+        let marker = self.lifetime ?? { return false }
+        return marker.is_valid()
+    }
+
+    @io
+    @no_suspend
+    fn accepts(self, write: WriteCtx) -> bool {
+        return self.live() && write.graph_is_live() && write.graph_instance() == self.graph_instance &&
+            write.owner_is_live(self.owner)
+    }
+
     fn lookup_row(self, key: K) -> Option[StoreRow[T]] {
         return unsafe { (*self.ptr).lookup_row(key) }
     }
@@ -58,6 +77,8 @@ impl[K: HashKey, T] StoreVec[K, T] {
         let r = ArenaRef[StoreVecInner[K, T]].new(arena) ?? {
             assert(false)
             return StoreVec[K, T] {
+                lifetime: None,
+                graph_instance: graph.graph_instance(),
                 arena: arena,
                 ptr: unsafe { ptr.from_addr[*mut StoreVecInner[K, T]](0) },
                 owner: owner,
@@ -76,6 +97,8 @@ impl[K: HashKey, T] StoreVec[K, T] {
         return StoreVec[K, T] {
             arena: arena,
             ptr: p,
+            lifetime: Some(r),
+            graph_instance: graph.graph_instance(),
             owner: owner,
             revision: revision,
             selected: selected,
@@ -88,6 +111,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
     @io
     pub fn destroy(self, write: WriteCtx) {
         let mut graph = write
+        if !self.live() || !graph.graph_is_live() || graph.graph_instance() != self.graph_instance { return }
         assert(!graph.is_in_compute_phase())
         let _ = graph.dispose_owner(self.owner)
         if builtin.addr(self.ptr) != 0 {
@@ -100,17 +124,26 @@ impl[K: HashKey, T] StoreVec[K, T] {
     @io
     @no_suspend
     pub fn order_revision(self, track: TrackCtx) -> Option[i64] {
+        if !self.live() || track.graph_instance() != self.graph_instance { return None }
         return track.get_i64(self.revision)
     }
 
-    pub fn len(self) -> i64 { return unsafe { (*self.ptr).order.len() } }
+    @io
+    pub fn len(self) -> i64 {
+        if !self.live() { return 0 }
+        return unsafe { (*self.ptr).order.len() }
+    }
 
+    @io
     pub fn key_at(self, index: i64) -> Option[K] {
+        if !self.live() { return None }
         if index < 0 || index >= unsafe { (*self.ptr).order.len() } { return None }
         return Some(unsafe { (*self.ptr).order.index_get(index).key })
     }
 
+    @io
     pub fn row(self, key: K) -> Option[T] {
+        if !self.live() { return None }
         let row_val = self.lookup_row(key) ?? { return None }
         return Some(row_val.fields)
     }
@@ -126,12 +159,14 @@ impl[K: HashKey, T] StoreVec[K, T] {
     // that change membership, so commit only after it returns.
     @io
     pub fn append(self, write: WriteCtx, key: K, project: fn(WriteCtx) -> T) -> Option[T] {
+        if !self.accepts(write) { return None }
         if unsafe { (*self.ptr).rows.contains(key) } { return None }
         let mut graph = write
         let previous = graph.current_owner()
         let owner = graph.push_owner_under(self.owner) ?? { return None }
         let fields = project(graph)
         graph.restore_owner(previous)
+        if !self.accepts(graph) || !graph.owner_is_live(owner) { return None }
 
         if unsafe { (*self.ptr).rows.contains(key) } {
             let _ = graph.dispose_owner(owner)
@@ -161,6 +196,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
 
     @io
     pub fn move_to(self, write: WriteCtx, key: K, index: i64) -> bool {
+        if !self.accepts(write) { return false }
         if index < 0 || index >= unsafe { (*self.ptr).order.len() } { return false }
         let row_val = self.lookup_row(key) ?? { return false }
         let entry_token = row_val.token
@@ -182,6 +218,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
 
     @io
     pub fn remove(self, write: WriteCtx, key: K) -> bool {
+        if !self.accepts(write) { return false }
         let revision = self.next_revision(write) ?? { return false }
         let entry = unsafe { (*self.ptr).rows.remove(key) } ?? { return false }
         let order_idx = self.index_of(entry.token)
@@ -198,6 +235,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
 
     @io
     pub fn select(self, write: WriteCtx, key: Option[K]) -> bool {
+        if !self.accepts(write) { return false }
         let token = match key {
             Some(value) => {
                 let row_val = self.lookup_row(value) ?? { return false }
@@ -212,6 +250,7 @@ impl[K: HashKey, T] StoreVec[K, T] {
     // Tokens are never reused when a key is removed and reinserted.
     @io
     pub fn selected_rx(self, write: WriteCtx, key: K) -> Option[Rx[bool]] {
+        if !self.accepts(write) { return None }
         let selected = write.peek_i64(self.selected) ?? { return None }
         let row_val = self.lookup_row(key) ?? { return None }
         let entry_token = row_val.token
