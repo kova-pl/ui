@@ -69,37 +69,70 @@ def check_imports(unit, catalog):
     ]
 
 
+def check_view(temp):
+    hir_path = temp / "showcase.jsonl"
+    schema_path = temp / "showcase.schema.jsonl"
+    checked = run(
+        "check", SOURCE,
+        f"--emit-view-hir={hir_path}",
+        f"--emit-state-schemas={schema_path}",
+        "--format=json",
+    )
+    assert checked.stdout.strip() in ("", "{}", '{"diagnostics":[]}'), checked.stdout
+
+    units = [json.loads(line) for line in hir_path.read_text().splitlines() if line]
+    unit, = units
+    assert unit["module"] == "examples.showcase"
+    assert unit["fn_name"] == "showcase"
+
+    nodes = [node for template in unit["templates"] for node in template["nodes"]]
+    assert any(node["primitive"] == 6 for node in nodes), "Canvas/GPU primitives missing"
+    assert any(node["primitive"] == 5 for node in nodes), "interactive input missing"
+    assert any(
+        prop["property_id"] == 50 for node in nodes for prop in node["props"]
+    ), "shader source missing"
+    assert any(node["event_bindings"] for node in nodes), "interactive callbacks missing"
+    assert any(node["rx_bindings"] for node in nodes), "reactive bindings missing"
+
+    schemas = [json.loads(line) for line in schema_path.read_text().splitlines() if line]
+    assert len(schemas) == 1
+    check_imports(unit, schemas[0])
+    return hir_path, unit
+
+
+def check_hosts(temp):
+    dev = run(
+        "dev", SHOWCASE, "--once", "--agent-stream",
+        env={"KOVA_CACHE_DIR": str(temp / ".kova-cache")},
+    )
+    assert json.loads(dev.stdout)["event"] == "dev_ready", dev.stdout
+
+    native_cache = os.environ.get("KOVA_CACHE_DIR") or str(temp / ".kova-cache")
+    native = subprocess.run(
+        [str(KOVA_BIN), "run", str(SOURCE)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "KOVA_CACHE_DIR": native_cache},
+        timeout=120,
+    )
+    assert native.returncode == 0, (native.stdout, native.stderr)
+    assert native.stdout.splitlines() == [
+        "Live count: 12",
+        "Runtime: Paused",
+        "Surface: Canvas",
+        "Note: Ship the perceptual review.",
+        "Live count: 13",
+        "Runtime: Running",
+        "Surface: ShaderView",
+        "Note: Reviewed",
+    ], native.stdout
+
+
 def main():
     assert SOURCE.is_file()
     with TemporaryDirectory(prefix="kova-showcase-") as work:
         temp = Path(work)
-        hir_path = temp / "showcase.jsonl"
-        schema_path = temp / "showcase.schema.jsonl"
-        checked = run(
-            "check", SOURCE,
-            f"--emit-view-hir={hir_path}",
-            f"--emit-state-schemas={schema_path}",
-            "--format=json",
-        )
-        assert checked.stdout.strip() in ("", "{}", '{"diagnostics":[]}'), checked.stdout
-
-        units = [json.loads(line) for line in hir_path.read_text().splitlines() if line]
-        unit, = units
-        assert unit["module"] == "examples.showcase"
-        assert unit["fn_name"] == "showcase"
-
-        nodes = [node for template in unit["templates"] for node in template["nodes"]]
-        assert any(node["primitive"] == 6 for node in nodes), "Canvas/GPU primitives missing"
-        assert any(node["primitive"] == 5 for node in nodes), "interactive input missing"
-        assert any(
-            prop["property_id"] == 50 for node in nodes for prop in node["props"]
-        ), "shader source missing"
-        assert any(node["event_bindings"] for node in nodes), "interactive callbacks missing"
-        assert any(node["rx_bindings"] for node in nodes), "reactive bindings missing"
-
-        schemas = [json.loads(line) for line in schema_path.read_text().splitlines() if line]
-        assert len(schemas) == 1
-        check_imports(unit, schemas[0])
+        check_view(temp)
 
         web = temp / "web"
         run("build", SOURCE, "--target=web", "-o", web)
@@ -129,31 +162,7 @@ def main():
         assert {"background-color:#f5f7fbff", "border-color:#526078ff", "border-width:1px"} <= note_styles
         assert any(web.glob("*.kview")), "web build did not emit a KView module"
 
-        dev = run(
-            "dev", SHOWCASE, "--once", "--agent-stream",
-            env={"KOVA_CACHE_DIR": str(temp / ".kova-cache")},
-        )
-        assert json.loads(dev.stdout)["event"] == "dev_ready", dev.stdout
-
-        native_cache = os.environ.get("KOVA_CACHE_DIR") or str(temp / ".kova-cache")
-        native = subprocess.run(
-            [str(KOVA_BIN), "run", str(SOURCE)],
-            capture_output=True,
-            text=True,
-            env={**os.environ, "KOVA_CACHE_DIR": native_cache},
-            timeout=120,
-        )
-        assert native.returncode == 0, (native.stdout, native.stderr)
-        assert native.stdout.splitlines() == [
-            "Live count: 12",
-            "Runtime: Paused",
-            "Surface: Canvas",
-            "Note: Ship the perceptual review.",
-            "Live count: 13",
-            "Runtime: Running",
-            "Surface: ShaderView",
-            "Note: Reviewed",
-        ], native.stdout
+        check_hosts(temp)
 
 
 if __name__ == "__main__":
