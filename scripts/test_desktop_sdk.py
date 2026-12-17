@@ -90,9 +90,9 @@ def audit():
     metadata = json.loads((ROOT / CONTRACT).read_bytes())
     assert metadata['id'] == 'kova.ui.desktop.v1' and metadata['host_abi'] == 1
     assert metadata.get('schema_version') == '1.3'
-    assert metadata.get('tested_kova') == '0.5.0-breaking'
-    assert metadata.get('compiler_revision') == 'c553379fedce012616b94531eed01b7945a6a616'
-    assert metadata.get('compiler_binary_sha256') == '9d603c94f306a626f90c0daee85d32a785aa491baa2565b679ac4135b3498b07'
+    assert metadata.get('tested_kova') == '0.5.1-dev-u18'
+    assert metadata.get('compiler_revision') == '7d5c8d90f5df890df5362dd8c044feaa13cd21a2'
+    assert metadata.get('compiler_binary_sha256') == '79d3df1b66f4293e012687669249c5650ffdc72eaca8ad90edb863fdd6e70906'
     assert set(metadata.get('families', ())) == REQUIRED_FAMILIES
     header = ROOT / 'include/kova/ffi/kova_ui_host_abi.h'
     assert hashlib.sha256(header.read_bytes()).hexdigest() == metadata['host_header_sha256']
