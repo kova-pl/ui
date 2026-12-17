@@ -513,9 +513,17 @@ fn page() -> UiNode {
 }
 """
     source.write_text(before)
+    diagnostics = read_diagnostics(compile_source(
+        "ui", "check", source, "--format=json", expected=1
+    ))
+    assert any(d["code"] == "E0920" and "`@view`" in d["message"] for d in diagnostics), diagnostics
+    before = before.replace("@view", "@x.ui.view")
+    source.write_text(before)
+    scratch = temp / "preview-scratch"
+    scratch.mkdir()
     with subprocess.Popen([UI_TOOL, "dev", project, "--agent-stream"],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                          env=ui_env()) as process:
+                          env={**ui_env(), "TMPDIR": str(scratch)}) as process:
         line = Queue()
         reader = Thread(target=lambda: line.put(process.stdout.readline()), daemon=True)
         reader.start()
@@ -526,17 +534,28 @@ fn page() -> UiNode {
             assert ready["event"] == "dev_ready", ready
             url = f"http://127.0.0.1:{ready['port']}/"
 
-            def html():
+            def preview(after=0):
                 with urlopen(url, timeout=20) as response:
-                    return response.read()
+                    generation = int(response.headers["X-Kova-Generation"])
+                    page = response.read()
+                if generation <= after:
+                    return generation, b""
+                if b'<canvas id="kova-canvas"' in page:
+                    # The page is a fixed shell. Its view payload is compiled separately.
+                    artifact, = scratch.glob("kova-ui-*/web/*.kview")
+                    return generation, artifact.read_bytes()
+                return generation, page
 
-            assert b"bare view before" in html()
+            generation, initial = preview()
+            assert generation == ready["generation"] and b"bare view before" in initial
             edited = source.with_suffix(".new")
             edited.write_text(before.replace("bare view before", "bare view after"))
             edited.replace(source)
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
-                if b"bare view after" in html():
+                current, payload = preview(generation)
+                if current > generation and b"bare view after" in payload:
+                    assert b"bare view before" not in payload
                     break
                 time.sleep(0.05)
             else:
