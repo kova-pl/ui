@@ -1,0 +1,124 @@
+//! Bind latest requests directly to typed, mount-local state. Both the scope
+//! and the host live in the UI memory scope. Only jobs cross worker boundaries.
+package x.ui.refresh
+
+import std.collections.{Vec}
+import x.ui.binding.{UiScope, EventCtx, Bindable, State}
+import x.ui.controller.{ControllerId}
+import x.ui.latest.{Latest}
+import x.ui.task_owner.{OwnerJob}
+
+/// A read/write state and its single request key. Never sent to a worker.
+@thread_bound
+pub struct Refresh[T] {
+    scope: UiScope,
+    id: ControllerId,
+    pub state: State[T],
+}
+
+@thread_bound
+@unique
+pub struct RefreshHost[T] {
+    jobs: Latest[T],
+    slots: Vec[Option[Refresh[T]]],
+    next: i64,
+    closing: bool,
+}
+
+impl[T: Bindable + Send + Copy] RefreshHost[T] {
+    @io
+    pub fn new(workers: i64, capacity: i64) -> RefreshHost[T] {
+        return RefreshHost[T] {
+            jobs: Latest[T].new(workers, capacity),
+            slots: Vec[Option[Refresh[T]]].new(),
+            next: 0,
+            closing: false,
+        }
+    }
+
+    @io
+    pub fn bind(mut self, scope: UiScope, initial: T) -> Refresh[T] {
+        assert_msg(!self.closing && scope.is_open(), "refresh requires a live host and scope")
+        let id = self.jobs.mount(initial)
+        let target = Refresh[T] { scope: scope, id: id, state: scope.state(initial) }
+        let index = builtin.lossy_to[i64](id.index())
+        while self.slots.len() <= index { self.slots.push(None) }
+        assert(self.slots.set(index, Some(target)))
+        return target
+    }
+
+    @io
+    pub fn run_latest[J: OwnerJob[Output = T] + Send](mut self, target: Refresh[T], move job: J) -> bool {
+        if self.closing || !target.scope.is_open() { return false }
+        return self.jobs.run_latest(target.id, move job)
+    }
+
+    fn target(self, index: i64) -> Option[Refresh[T]] {
+        return self.slots.as_slice()[index]
+    }
+
+    @io
+    fn retire(mut self, index: i64, id: ControllerId) {
+        assert(self.jobs.unmount(id))
+        assert(self.slots.set(index, None))
+    }
+
+    /// Call outside reactive computation. Scan at most budget mount slots
+    /// and visit at most budget pending replies. Return dispatched updates,
+    /// including equal values. Closed scopes never receive writes even if
+    /// retirement is deferred to a later scan.
+    @io
+    pub fn frame(mut self, budget: i64) -> i64 {
+        let count = self.slots.len()
+        let mut scanned = 0
+        while scanned < count && scanned < budget {
+            let index = self.next
+            self.next = if index + 1 == count { 0 } else { index + 1 }
+            scanned += 1
+            if let Some(target) = self.target(index) {
+                if !target.scope.is_open() { self.retire(index, target.id) }
+            }
+        }
+        let limit = self.jobs.pending()
+        let mut visited = 0
+        let mut applied = 0
+        while visited < limit && visited < budget {
+            visited += 1
+            let Some(id) = self.jobs.visit() else { continue }
+            let index = builtin.lossy_to[i64](id.index())
+            let Some(target) = self.target(index) else { assert(false) }
+            assert(target.id.equals(id))
+            let Some(value) = self.jobs.value(id) else { assert(false) }
+            if target.scope.dispatch(|ctx: EventCtx| { let _ = ctx.set(target.state, value) }) {
+                applied += 1
+            } else if !target.scope.is_open() {
+                self.retire(index, id)
+            } else {
+                assert_msg(false, "run refresh frames outside reactive computation")
+            }
+        }
+        return applied
+    }
+
+    pub fn pending(self) -> i64 { return self.jobs.pending() }
+
+    /// Stop admission, retire every target and drain workers at shutdown.
+    /// A timeout leaves the host alive. Retry before destroying the host.
+    @io
+    pub fn shutdown(mut self, timeout_ns: i64) -> bool {
+        if !self.closing {
+            self.closing = true
+            for index in 0..self.slots.len() {
+                if let Some(target) = self.target(index) { self.retire(index, target.id) }
+            }
+        }
+        return self.jobs.settle(timeout_ns)
+    }
+
+    @io
+    pub fn destroy(move self) {
+        let RefreshHost { jobs: move jobs, slots: move slots, .. } = move self
+        slots.drop()
+        jobs.destroy()
+    }
+}

@@ -1,5 +1,24 @@
 # 最新请求与宿主帧循环
 
+## 业务页面
+
+常规图形页面用 `x.ui.refresh.{RefreshHost}` 直接绑定 [UiScope](../x/ui/binding.kova) 的类型化状态。给定下文的 `Fetch` 和当前的 `scope`，宿主创建一次 `let mut jobs = RefreshHost[i64].new(2, 8)`，业务只需要以下操作。
+
+```kova
+let unread = jobs.bind(scope, 0)
+if !jobs.run_latest(unread, Fetch { count: 42 }) {
+    println("Retry later")
+}
+```
+
+视图使用 `unread.state.rx()`，事件中用 `ctx.get(unread.state)` 读取。每次绑定都创建独立请求键。新请求覆盖相同绑定的旧请求。关闭 `scope` 立即使旧绑定无法再提交或写回。业务不需要保存任务句柄或等待工作线程。
+
+宿主在响应式计算之外，每帧调用一次 `let delivered = jobs.frame(4)`。这里最多轮询四个挂载槽和四个待处理任务。扫描到关闭的挂载时会请求取消，已完成的关闭挂载也不会收到旧回复。返回值统计已派发更新，包含新旧值相等的情形。刷新任务需要持有 `Send` 数据，结果需要满足 `Bindable + Send + Copy`。保持宿主及其借用字符串所在内存域存活，直至所有使用者退出。
+
+退出时用 `jobs.shutdown(5000000000)` 关闭接纳、取消仍在处理的工作并最多等待五秒。返回 `false` 时保持宿主存活并重试。成功后用 `jobs.destroy()` 释放宿主，不能在图形帧里阻塞等待。实际测试见 [test_refresh.kova](../tests/pure_kova/test_refresh.kova)。
+
+## 自定义宿主和终端程序
+
 同一页面可能同时刷新未读数和在线人数。每项各用一个挂载 ID，整个窗口共用一个 `Latest[i64]`。不同 ID 的作业互不覆盖。宿主保留任务池直到窗口退出。不要在每个列表项里创建线程池。
 
 ```kova
