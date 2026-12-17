@@ -64,6 +64,9 @@ target_link_libraries(kova_stage1_state_snap_migration PRIVATE kova_ui_runtime)
 add_test(NAME kova_handoff_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_handoff.kova")
 set_tests_properties(kova_handoff_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
+add_test(NAME kova_text_tape_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_text_tape.kova")
+set_tests_properties(kova_text_tape_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
 add_test(NAME kova_supervisor_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_supervisor.kova")
 set_tests_properties(kova_supervisor_tests PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 180)
@@ -314,6 +317,13 @@ add_test(NAME kova_showcase_app COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_showcase.py" "${KOVA_UI_EXE}"
     "${PROJECT_SOURCE_DIR}/examples/showcase" "${KOVA_UI_KOVA_BIN}")
 set_tests_properties(kova_showcase_app PROPERTIES
+    TIMEOUT 180
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+add_test(NAME kova_showcase_canvas COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_showcase_canvas.py" "${KOVA_UI_EXE}"
+    "${PROJECT_SOURCE_DIR}/examples/showcase" "${KOVA_UI_KOVA_BIN}")
+set_tests_properties(kova_showcase_canvas PROPERTIES
     TIMEOUT 180
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
