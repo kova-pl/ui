@@ -79,12 +79,14 @@ class UiEditBatchBuildAdapter:
         session: al.AgentUiDevLoopSession,
         *,
         kova_bin: pathlib.Path | None = None,
+        view_entry: str | None = None,
         compiler_fn: Callable[[pathlib.Path, list[str]], CompilerInvocationResult] | None = None,
         target_triple: str = "native-host-v1",
         abi_tag: str = "kova-ui-abi-v1",
     ) -> None:
         self.session = session
         self.kova_bin = kova_bin if kova_bin is not None else discover_default_kova_bin()
+        self.view_entry = view_entry
         self.compiler_fn = compiler_fn
         self.target_triple = target_triple
         self.abi_tag = abi_tag
@@ -219,12 +221,21 @@ class UiEditBatchBuildAdapter:
         tool = os.environ.get("KOVA_UI_BIN") or shutil.which("kova-ui")
         if not tool:
             raise ValueError("KOVA_UI_BIN unavailable, no .kview emitted")
+        # All declared sources were checked above. ViewHIR analysis accepts
+        # one entry source, resolved strictly inside the frozen snapshot.
+        source = snap_dir
+        if self.view_entry is not None:
+            entry = pathlib.Path(self.view_entry)
+            source = (snap_dir / entry).resolve()
+            if (entry.is_absolute() or not source.is_relative_to(snap_dir.resolve())
+                    or source.suffix != ".kova" or not source.is_file()):
+                raise ValueError("view_entry must name a frozen .kova source")
         # A fresh directory prevents stale artifacts from satisfying a failed invocation.
         with tempfile.TemporaryDirectory(dir=self.writable_artifacts_dir) as tmp:
             output = pathlib.Path(tmp)
             hir = output / "unit.jsonl"
             proc = subprocess.run(
-                [tool, "build", str(snap_dir), "--target=web", "-o", tmp, f"--emit-view-hir={hir}"],
+                [tool, "build", str(source), "--target=web", "-o", tmp, f"--emit-view-hir={hir}"],
                 env={**os.environ, "KOVA_BIN": str(self.kova_bin or "kova")},
                 text=True, capture_output=True, timeout=180,
             )
