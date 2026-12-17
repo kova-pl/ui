@@ -94,6 +94,12 @@ add_test(NAME kova_pure_tooling_cli_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
 add_test(NAME kova_pure_cdp_dev_host_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_cdp_dev_host.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+add_test(NAME kova_pure_cdp_document_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_cdp_document.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
+add_test(NAME kova_pure_cdp_focus_press_guard_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_cdp_focus_press_guard.kova"
+    "--link-lib=$<TARGET_FILE:kova_pal_sys>")
 add_test(NAME kova_pure_scene_core_tests COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/pure_kova/test_scene_core.kova"
     "--link-lib=$<TARGET_FILE:kova_pal_sys>")
@@ -131,6 +137,8 @@ set_tests_properties(
     kova_pure_view_backend_tests
     kova_pure_tooling_cli_tests
     kova_pure_cdp_dev_host_tests
+    kova_pure_cdp_document_tests
+    kova_pure_cdp_focus_press_guard_tests
     kova_pure_scene_core_tests
     kova_hybrid_sdk_tests
     kova_pure_tui_workbench_tests
