@@ -31,7 +31,7 @@
 package examples.notebook_workbench.notebook_engines
 
 import std.bytes.{Bytes}
-import std.collections.{BoundedVec, Vec}
+import std.collections.{Vec}
 import std.mem.{ArenaMgr, ArenaRef, ByteSize}
 import std.text.{byte_at, byte_len}
 import x.app.scope.{AppScopes, ScopeId, ScopeKind}
@@ -4086,19 +4086,20 @@ struct DualSessionInner {
     mode: NotebookEngineMode,
     anchor: NotebookCursorAnchor,
     switch_count: u64,
-    destroyed: bool,
 }
 
 /// Lossless dual-engine coordinator (`NOTE-8`) bridging `RichDocEngineController` (`RichWysiwyg`)
 /// and `CodeTextEngineController` + `CodeEditorStateHolder` (`LargeCodeText`) under a single
 /// child `ScopeId` with deterministic `active_owners == 0` teardown.
+@unique
+@thread_bound
 pub struct NotebookDualEngineSession {
     app: AppScopes,
     session_scope: ScopeId,
     code_holder: CodeEditorStateHolder,
     code_ctrl: CodeTextEngineController,
     rich_ctrl: RichDocEngineController,
-    inner: BoundedVec[DualSessionInner],
+    inner: DualSessionInner,
 }
 
 impl NotebookDualEngineSession {
@@ -4167,8 +4168,7 @@ impl NotebookDualEngineSession {
             bi = bi + 1
         }
         let first_id = if n_parsed > 0 { parsed_vec.index_get(0).block_id } else { 0 }
-        let inner = BoundedVec[DualSessionInner].with_capacity(1)
-        let _ = inner.try_push(DualSessionInner {
+        let inner = DualSessionInner {
             mode: initial_mode,
             anchor: NotebookCursorAnchor {
                 block_index: 0,
@@ -4178,8 +4178,7 @@ impl NotebookDualEngineSession {
                 line_index: 0,
             },
             switch_count: 0,
-            destroyed: false,
-        })
+        }
         return Ok(NotebookDualEngineSession {
             app: app,
             session_scope: sess_scope,
@@ -4190,15 +4189,15 @@ impl NotebookDualEngineSession {
         })
     }
 
-    pub fn mode(self) -> NotebookEngineMode { return self.inner.iter_get(0).mode }
-    pub fn cursor_anchor(self) -> NotebookCursorAnchor { return self.inner.iter_get(0).anchor }
-    pub fn switch_count(self) -> u64 { return self.inner.iter_get(0).switch_count }
+    pub fn mode(self) -> NotebookEngineMode { return self.inner.mode }
+    pub fn cursor_anchor(self) -> NotebookCursorAnchor { return self.inner.anchor }
+    pub fn switch_count(self) -> u64 { return self.inner.switch_count }
     pub fn code_holder(self) -> CodeEditorStateHolder { return self.code_holder }
     pub fn code_engine(self) -> CodeTextEngineController { return self.code_ctrl }
     pub fn rich_engine(self) -> RichDocEngineController { return self.rich_ctrl }
 
     pub fn current_markdown(self) -> String {
-        return match self.inner.iter_get(0).mode {
+        return match self.inner.mode {
             .RichWysiwyg => self.rich_ctrl.to_markdown(),
             .LargeCodeText => self.code_holder.raw_text(),
         }
@@ -4206,23 +4205,22 @@ impl NotebookDualEngineSession {
 
     /// Sets the logical cursor anchor while in `RichWysiwyg` mode so switching to `LargeCodeText`
     /// places the raw editor caret at the exact corresponding Markdown UTF-8 byte & line.
-    pub fn set_rich_cursor_anchor(self, block_index: u32, intra_block_utf8: u32) -> void {
-        let mut st = self.inner.iter_get(0)
+    pub fn set_rich_cursor_anchor(mut self, block_index: u32, intra_block_utf8: u32) -> void {
+        let mut st = self.inner
         let blks = self.rich_ctrl.clone_blocks()
         st.anchor = map_block_anchor_to_markdown_utf8(blks.as_slice(), block_index, intra_block_utf8)
-        match self.inner.replace(0, st) { Ok(_) => {}, Err(_) => {} }
+        self.inner = st
     }
 
     /// Losslessly switches between `RichWysiwyg` and `LargeCodeText`, round-tripping the full
     /// Markdown document and preserving the logical cursor/block anchor across engines.
     @io
     pub fn switch_mode(
-        self,
+        mut self,
         write: WriteCtx,
         target_mode: NotebookEngineMode,
     ) -> Result[NotebookCursorAnchor, String] {
-        let mut st = self.inner.iter_get(0)
-        if st.destroyed { return Err("session destroyed") }
+        let mut st = self.inner
         let same = match st.mode {
             .RichWysiwyg => match target_mode { .RichWysiwyg => true, _ => false },
             .LargeCodeText => match target_mode { .LargeCodeText => true, _ => false },
@@ -4251,7 +4249,7 @@ impl NotebookDualEngineSession {
                 st.mode = NotebookEngineMode.LargeCodeText
                 st.anchor = mapped
                 st.switch_count = st.switch_count + 1
-                match self.inner.replace(0, st) { Ok(_) => {}, Err(_) => {} }
+                self.inner = st
                 return Ok(mapped)
             },
             .RichWysiwyg => {
@@ -4286,14 +4284,14 @@ impl NotebookDualEngineSession {
                     st.mode = NotebookEngineMode.RichWysiwyg
                     st.anchor = final_anchor
                     st.switch_count = st.switch_count + 1
-                    match self.inner.replace(0, st) { Ok(_) => {}, Err(_) => {} }
+                    self.inner = st
                     return Ok(final_anchor)
                 }
 
                 st.mode = NotebookEngineMode.RichWysiwyg
                 st.anchor = mapped
                 st.switch_count = st.switch_count + 1
-                match self.inner.replace(0, st) { Ok(_) => {}, Err(_) => {} }
+                self.inner = st
                 return Ok(mapped)
             },
         }
@@ -4302,12 +4300,7 @@ impl NotebookDualEngineSession {
     /// Deterministically tears down both engines, disposes all `ReactiveGraph` owners
     /// (`active_owners == 0`), and closes + retires `session_scope`.
     @io
-    pub fn destroy(self, write: WriteCtx) -> Result[void, String] {
-        let mut st = self.inner.iter_get(0)
-        if st.destroyed { return Ok(void) }
-        st.destroyed = true
-        match self.inner.replace(0, st) { Ok(_) => {}, Err(_) => {} }
-
+    pub fn destroy(move self, write: WriteCtx) -> Result[void, String] {
         self.rich_ctrl.shutdown_and_destroy(write) catch {
             return Err("RichDocEngineController shutdown failed")
         }
@@ -4323,8 +4316,6 @@ impl NotebookDualEngineSession {
         self.app.retire(self.session_scope) catch {
             return Err("session_scope retire failed")
         }
-        let inn = self.inner
-        inn.destroy()
         return Ok(void)
     }
 }
