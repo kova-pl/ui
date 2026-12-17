@@ -293,7 +293,7 @@ def run(directory, paths, compiler):
     _run_one_consumer(compiler, directory, VP_SESSION_SAMPLE, 'vp_session.kova', 'viewport_session_lifecycle PASS')
     _run_one_consumer(compiler, directory, TEXT_MAPPING_SAMPLE, 'text_mapping_consumer.kova', 'fulltext_ax_and_text_mapping PASS')
     _run_one_consumer(compiler, directory, SNAPSHOT_SIGNAL_SAMPLE, 'snapshot_signal_consumer.kova', 'snapshot_signal PASS (KOV-1682)')
-    _run_one_consumer(compiler, directory, DRAWN_COMPONENT_SAMPLE, 'drawn_component_consumer.kova', 'drawn_component_lifecycle PASS (KOV-1683)')
+    _run_one_consumer(compiler, directory, DRAWN_COMPONENT_SAMPLE, 'drawn_component_consumer.kova', 'drawn_component_lifecycle PASS (KOV-1683 + KOV-1763 M2)')
     _run_one_consumer(compiler, directory, RETAINED_RECORDING_SAMPLE, 'retained_recording_consumer.kova', 'retained_recording_and_paintslot_gen PASS (KOV-1684)')
     _run_one_consumer(compiler, directory, SCROLL_DOMAIN_SAMPLE, 'scroll_domain_consumer.kova', 'independent_scroll_domain_damage PASS (KOV-1685)')
     _run_one_consumer(compiler, directory, INCREMENTAL_ORACLE_SAMPLE, 'incremental_oracle_consumer.kova', 'incremental_render_oracle PASS (KOV-1688)')
