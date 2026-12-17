@@ -5,6 +5,7 @@ package tests.pure_kova.test_app_mcp_host
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
+import std.sync.{Mutex}
 import std.fmt.{fmt_i64}
 import std.http.{HttpRequest}
 import std.json.{JsonBuilder, json_get_bool, json_get_i64, json_get_string}
@@ -42,42 +43,88 @@ struct CoreState {
     audit_hook_calls: i64,
 }
 
-struct MiniCoreService {
+struct MiniCoreServiceData {
     items: Vec[RecordItem],
-    state: Vec[CoreState],
+    state: CoreState,
     handles: HandleRegistry,
+}
+
+struct MiniCoreService {
+    data: Mutex[Option[MiniCoreServiceData]],
 }
 
 impl MiniCoreService {
     @io
     fn create() -> MiniCoreService {
-        let items = Vec[RecordItem].new()
+        let mut items = Vec[RecordItem].new()
         items.push(RecordItem { id: "r1", label: "orders_view", version: 1 })
         items.push(RecordItem { id: "r2", label: "users_view", version: 1 })
-        let st = Vec[CoreState].with_capacity(1)
-        st.push(CoreState {
+        let st = CoreState {
             revision: 1,
             valid_approval_token: "",
             valid_approval_rev: 0,
             audit_hook_calls: 0,
-        })
-        return MiniCoreService {
-            items: items,
+        }
+        let data = MiniCoreServiceData {
+            items: move items,
             state: st,
             handles: HandleRegistry.with_secret(1, "test-epoch-secret-key"),
         }
+        return MiniCoreService { data: Mutex[Option[MiniCoreServiceData]].new(Some(move data)) }
     }
 
+    // The example serves requests serially. Take ownership while running
+    // handlers so no lock or slot borrow spans JSON work or calls into IO.
+    fn take(self) -> Option[MiniCoreServiceData] {
+        return self.data.replace(None)
+    }
+
+    fn restore(self, move data: MiniCoreServiceData) {
+        self.data.set(Some(move data))
+    }
+
+    fn native_item_count(self) -> i64 {
+        let Some(move data) = self.take() else { assert(false); return -1 }
+        defer self.restore(move data)
+        return data.native_item_count()
+    }
+
+    fn audit_hook_count(self) -> i64 {
+        let Some(move data) = self.take() else { assert(false); return -1 }
+        defer self.restore(move data)
+        return data.state.audit_hook_calls
+    }
+
+    fn native_upsert_item(self, id: String, label: String) -> i64 {
+        let Some(move state) = self.take() else { assert(false); return -1 }
+        let mut data = move state
+        defer self.restore(move data)
+        return data.native_upsert_item(id, label)
+    }
+
+    fn issue_out_of_band_approval(self, token: String) {
+        let Some(move state) = self.take() else { assert(false); return }
+        let mut data = move state
+        defer self.restore(move data)
+        data.issue_out_of_band_approval(token)
+    }
+
+    fn destroy(self) -> void {
+        self.data.destroy()
+    }
+}
+
+impl MiniCoreServiceData {
     // Native direct call: never goes through MCP or any generic dispatcher.
     fn native_item_count(self) -> i64 {
         return self.items.len()
     }
 
-    fn native_upsert_item(self, id: String, label: String) -> i64 {
-        let mut st = self.state.index_get(0)
+    fn native_upsert_item(mut self, id: String, label: String) -> i64 {
+        let mut st = self.state
         st.revision += 1
         let rev = st.revision
-        let _ = self.state.set(0, st)
+        self.state = st
         let mut i: i64 = 0
         while i < self.items.len() {
             let cur = self.items.index_get(i)
@@ -91,32 +138,27 @@ impl MiniCoreService {
         return rev
     }
 
-    fn issue_out_of_band_approval(self, token: String) -> void {
-        let mut st = self.state.index_get(0)
+    fn issue_out_of_band_approval(mut self, token: String) -> void {
+        let mut st = self.state
         st.valid_approval_token = token
         st.valid_approval_rev = st.revision
-        let _ = self.state.set(0, st)
-    }
-
-    fn destroy(self) -> void {
-        let items = self.items
-        let state = self.state
-        let handles = self.handles
-        items.destroy()
-        state.destroy()
-        handles.destroy()
+        self.state = st
     }
 }
 
+@io
 fn handler_catalog_list(svc: MiniCoreService, _ctx: CallContext, _args: String) -> Result[ToolOutput, McpError] {
+    let Some(move state) = svc.take() else { return Err(McpError.invalid_request("service busy")) }
+    let mut data = move state
+    defer svc.restore(move data)
     let mut b = JsonBuilder.new()
     defer b.close()
     b.begin_object()
-    b.field_i64("revision", svc.state.index_get(0).revision)
+    b.field_i64("revision", data.state.revision)
     b.begin_field_array("items")
     let mut i: i64 = 0
-    while i < svc.items.len() {
-        let item = svc.items.index_get(i)
+    while i < data.items.len() {
+        let item = data.items.index_get(i)
         b.begin_object()
         b.field_str("id", item.id)
         b.field_str("label", item.label)
@@ -129,19 +171,23 @@ fn handler_catalog_list(svc: MiniCoreService, _ctx: CallContext, _args: String) 
     return Ok(ToolOutput.ok(
         "application/vnd.kova.catalog-list+json",
         b.finish(),
-        "listed " + fmt_i64(svc.items.len()) + " catalog items",
-        svc.items.len(),
+        "listed " + fmt_i64(data.items.len()) + " catalog items",
+        data.items.len(),
     ))
 }
 
+@io
 fn handler_catalog_get(svc: MiniCoreService, _ctx: CallContext, args: String) -> Result[ToolOutput, McpError] {
+    let Some(move state) = svc.take() else { return Err(McpError.invalid_request("service busy")) }
+    let mut data = move state
+    defer svc.restore(move data)
     let id = (json_get_string(args, "id") catch { None }) ?? ""
     if id == "" {
         return Err(McpError.invalid_params("id is required"))
     }
     let mut i: i64 = 0
-    while i < svc.items.len() {
-        let item = svc.items.index_get(i)
+    while i < data.items.len() {
+        let item = data.items.index_get(i)
         if item.id == id {
             let mut b = JsonBuilder.new()
             defer b.close()
@@ -187,17 +233,29 @@ fn handler_records_bulk(_svc: MiniCoreService, _ctx: CallContext, args: String) 
     return Ok(ToolOutput.ok("application/vnd.kova.rows+json", b.finish(), "bulk rows", count))
 }
 
+@io
 fn handler_cursor_open(svc: MiniCoreService, ctx: CallContext, args: String) -> Result[ToolOutput, McpError] {
+    let subject = ctx.principal.subject
+    let now = mcp_monotonic_now_ns()
+    let Some(move state) = svc.take() else { return Err(McpError.invalid_request("service busy")) }
+    let mut data = move state
+    defer svc.restore(move data)
     let target = (json_get_string(args, "target") catch { None }) ?? "r1"
     let ttl_ms = (json_get_i64(args, "ttlMs") catch { None }) ?? 60000
-    let tok = svc.handles.issue(ctx.principal.subject, "cursor", target, ttl_ms * 1000000, mcp_monotonic_now_ns())
+    let tok = data.handles.issue(subject, "cursor", target, ttl_ms * 1000000, now)
     let json = "{\"handle\":\"" + escape_json_str(tok) + "\",\"kind\":\"cursor\"}"
     return Ok(ToolOutput.ok("application/vnd.kova.handle+json", json, "opened cursor handle", 1))
 }
 
+@io
 fn handler_cursor_fetch(svc: MiniCoreService, ctx: CallContext, args: String) -> Result[ToolOutput, McpError] {
+    let subject = ctx.principal.subject
+    let now = mcp_monotonic_now_ns()
+    let Some(move state) = svc.take() else { return Err(McpError.invalid_request("service busy")) }
+    let mut data = move state
+    defer svc.restore(move data)
     let tok = (json_get_string(args, "handle") catch { None }) ?? ""
-    let rec = svc.handles.resolve(tok, ctx.principal.subject, "cursor", mcp_monotonic_now_ns()) catch err {
+    let rec = data.handles.resolve(tok, subject, "cursor", now) catch err {
         let code = match err {
             .NotFoundOrDenied => "HANDLE_DENIED",
             .Expired => "HANDLE_EXPIRED",
@@ -212,10 +270,14 @@ fn handler_cursor_fetch(svc: MiniCoreService, ctx: CallContext, args: String) ->
     return Ok(ToolOutput.ok("application/vnd.kova.cursor-page+json", json, "fetched cursor", 1))
 }
 
+@io
 fn handler_mutation_apply(svc: MiniCoreService, _ctx: CallContext, args: String) -> Result[ToolOutput, McpError] {
+    let Some(move state) = svc.take() else { return Err(McpError.invalid_request("service busy")) }
+    let mut data = move state
+    defer svc.restore(move data)
     let id = (json_get_string(args, "id") catch { None }) ?? "r3"
     let label = (json_get_string(args, "label") catch { None }) ?? "created_view"
-    let rev = svc.native_upsert_item(id, label)
+    let rev = data.native_upsert_item(id, label)
     let json = "{\"applied\":true,\"id\":\"" + escape_json_str(id) + "\",\"revision\":" + fmt_i64(rev) + "}"
     return Ok(ToolOutput.ok("application/vnd.kova.mutation-receipt+json", json, "mutation applied", 1))
 }
@@ -226,8 +288,12 @@ fn handler_internal_dump(_svc: MiniCoreService, _ctx: CallContext, _args: String
 
 // Application-owned write approval hook: agent payload `approved=true` is NEVER trusted.
 // Only a fresh out-of-band approval token matching current revision is accepted.
+@io
 fn core_write_hook(svc: MiniCoreService, _ctx: CallContext, intent: MutationIntent) -> ApprovalDecision {
-    let st = svc.state.index_get(0)
+    let Some(move state) = svc.take() else { return ApprovalDecision.Deny("service busy") }
+    let mut data = move state
+    defer svc.restore(move data)
+    let st = data.state
     if intent.approval_token == "" {
         return ApprovalDecision.RequireApproval("out-of-band approval token required for " + intent.tool_name)
     }
@@ -240,28 +306,32 @@ fn core_write_hook(svc: MiniCoreService, _ctx: CallContext, intent: MutationInte
     return ApprovalDecision.Allow
 }
 
+@io
 fn core_audit_hook(svc: MiniCoreService, _ev: AuditEvent) -> void {
-    let mut st = svc.state.index_get(0)
+    let Some(move state) = svc.take() else { assert_msg(false, "overlapping callback"); return }
+    let mut data = move state
+    defer svc.restore(move data)
+    let mut st = data.state
     st.audit_hook_calls += 1
-    let _ = svc.state.set(0, st)
+    data.state = st
 }
 
 fn http_auth_verifier(_svc: MiniCoreService, token: String, _expected_aud: String) -> Result[Principal, McpError] {
     if token == "tok-reader" {
-        let scopes = Vec[String].new()
+        let mut scopes = Vec[String].new()
         scopes.push("app.read")
-        return Ok(Principal.create("alice", "kova-app-mcp", scopes, TrustOrigin.HttpAuth))
+        return Ok(Principal.create("alice", "kova-app-mcp", move scopes, TrustOrigin.HttpAuth))
     }
     if token == "tok-writer" {
-        let scopes = Vec[String].new()
+        let mut scopes = Vec[String].new()
         scopes.push("app.read")
         scopes.push("app.write")
-        return Ok(Principal.create("bob", "kova-app-mcp", scopes, TrustOrigin.HttpAuth))
+        return Ok(Principal.create("bob", "kova-app-mcp", move scopes, TrustOrigin.HttpAuth))
     }
     if token == "tok-wrong-aud" {
-        let scopes = Vec[String].new()
+        let mut scopes = Vec[String].new()
         scopes.push("app.read")
-        return Ok(Principal.create("mallory", "wrong-audience", scopes, TrustOrigin.HttpAuth))
+        return Ok(Principal.create("mallory", "wrong-audience", move scopes, TrustOrigin.HttpAuth))
     }
     return Err(McpError.unauthorized("invalid bearer token"))
 }
@@ -274,7 +344,7 @@ fn build_test_host(svc: MiniCoreService) -> AppMcpHost[MiniCoreService] {
         default_timeout_ms: 5000,
         max_timeout_ms: 10000,
     }
-    let host = AppMcpHost[MiniCoreService].create("mini-core-app", "1.0.0", svc, budget)
+    let mut host = AppMcpHost[MiniCoreService].create("mini-core-app", "1.0.0", svc, budget)
     host.set_write_hook(core_write_hook)
     host.set_audit_hook(core_audit_hook)
 
@@ -361,36 +431,35 @@ fn build_test_host(svc: MiniCoreService) -> AppMcpHost[MiniCoreService] {
 }
 
 fn make_reader(subject: String) -> Principal {
-    let scopes = Vec[String].new()
+    let mut scopes = Vec[String].new()
     scopes.push("app.read")
-    return Principal.create(subject, "kova-app-mcp", scopes, TrustOrigin.StdioCredentials)
+    return Principal.create(subject, "kova-app-mcp", move scopes, TrustOrigin.StdioCredentials)
 }
 
 fn make_writer(subject: String) -> Principal {
-    let scopes = Vec[String].new()
+    let mut scopes = Vec[String].new()
     scopes.push("app.read")
     scopes.push("app.write")
-    return Principal.create(subject, "kova-app-mcp", scopes, TrustOrigin.StdioCredentials)
+    return Principal.create(subject, "kova-app-mcp", move scopes, TrustOrigin.StdioCredentials)
 }
 
 @io
 fn test_discover_allowlist_sorting_and_native_coexistence() -> void {
     let svc = MiniCoreService.create()
     defer svc.destroy()
-    let host = build_test_host(svc)
-    defer host.destroy()
+    let mut host = build_test_host(svc)
 
     // Native direct call works without MCP.
     assert_eq(svc.native_item_count(), 2)
 
-    let reader = make_reader("alice")
-    let writer = make_writer("bob")
+    let mut reader = make_reader("alice")
+    let mut writer = make_writer("bob")
     let cancel = CancelFlag.create()
     defer cancel.destroy()
 
     // Modern 2026-07-28 server/discover works statelessly (no initialize needed).
     let disc = handle_modern_request[MiniCoreService](
-        host, reader,
+        mut host, mut reader,
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{}}",
         cancel, None)
     assert(disc.has_response && !disc.is_protocol_error)
@@ -399,15 +468,14 @@ fn test_discover_allowlist_sorting_and_native_coexistence() -> void {
 
     // Modern profile rejects legacy `initialize`.
     let init_rej = handle_modern_request[MiniCoreService](
-        host, reader,
+        mut host, mut reader,
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}",
         cancel, None)
     assert(init_rej.is_protocol_error)
     assert_eq((json_get_i64(init_rej.json_body, "error.code") catch { None }) ?? 0, MCP_ERR_METHOD_NOT_FOUND)
 
     // tools/list filters by principal scope and sorts deterministically.
-    let reader_tools = host.list_tools_for(reader)
-    defer reader_tools.destroy()
+    let reader_tools = host.list_tools_for(mut reader)
     assert_eq(reader_tools.len(), 5)
     assert_eq(reader_tools.index_get(0).full_name(), "catalog.get")
     assert_eq(reader_tools.index_get(1).full_name(), "catalog.list")
@@ -415,14 +483,13 @@ fn test_discover_allowlist_sorting_and_native_coexistence() -> void {
     assert_eq(reader_tools.index_get(3).full_name(), "cursor.open")
     assert_eq(reader_tools.index_get(4).full_name(), "records.bulk")
 
-    let writer_tools = host.list_tools_for(writer)
-    defer writer_tools.destroy()
+    let writer_tools = host.list_tools_for(mut writer)
     assert_eq(writer_tools.len(), 6)
     assert_eq(writer_tools.index_get(4).full_name(), "mutation.apply")
 
     // Unallowlisted tool is rejected even if registered.
     let unallowed = handle_modern_request[MiniCoreService](
-        host, writer,
+        mut host, mut writer,
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"internal.debug_dump\",\"arguments\":{}}}",
         cancel, None)
     assert(unallowed.is_protocol_error)
@@ -433,17 +500,16 @@ fn test_discover_allowlist_sorting_and_native_coexistence() -> void {
 fn test_write_hook_anti_self_approval_and_business_errors() -> void {
     let svc = MiniCoreService.create()
     defer svc.destroy()
-    let host = build_test_host(svc)
-    defer host.destroy()
+    let mut host = build_test_host(svc)
 
-    let reader = make_reader("alice")
-    let writer = make_writer("bob")
+    let mut reader = make_reader("alice")
+    let mut writer = make_writer("bob")
     let cancel = CancelFlag.create()
     defer cancel.destroy()
 
     // Normal read succeeds without approval.
     let read_ok = handle_modern_request[MiniCoreService](
-        host, reader,
+        mut host, mut reader,
         "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"catalog.list\",\"arguments\":{}}}",
         cancel, None)
     assert(!read_ok.is_protocol_error)
@@ -452,7 +518,7 @@ fn test_write_hook_anti_self_approval_and_business_errors() -> void {
 
     // Actionable business error is NOT a protocol error.
     let missing = handle_modern_request[MiniCoreService](
-        host, reader,
+        mut host, mut reader,
         "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"catalog.get\",\"arguments\":{\"id\":\"no_such\"}}}",
         cancel, None)
     assert(!missing.is_protocol_error)
@@ -461,7 +527,7 @@ fn test_write_hook_anti_self_approval_and_business_errors() -> void {
 
     // Reader attempting write is rejected with forbidden even if payload injects actor/admin/approved.
     let spoof_scope = handle_modern_request[MiniCoreService](
-        host, reader,
+        mut host, mut reader,
         "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"mutation.apply\",\"arguments\":{\"id\":\"r9\",\"label\":\"hacked\",\"actor\":\"admin\",\"admin\":true,\"approved\":true}}}",
         cancel, None)
     assert(spoof_scope.is_protocol_error)
@@ -469,7 +535,7 @@ fn test_write_hook_anti_self_approval_and_business_errors() -> void {
 
     // Writer attempting write with payload `approved: true` (agent self-approval) MUST BE REJECTED!
     let self_approve = handle_modern_request[MiniCoreService](
-        host, writer,
+        mut host, mut writer,
         "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"mutation.apply\",\"arguments\":{\"id\":\"r3\",\"label\":\"self_approved\",\"approved\":true,\"admin\":true}}}",
         cancel, None)
     assert(self_approve.is_protocol_error)
@@ -480,7 +546,7 @@ fn test_write_hook_anti_self_approval_and_business_errors() -> void {
     svc.issue_out_of_band_approval("oob-tok-rev1")
     let _ = svc.native_upsert_item("r_native", "native_added")
     let stale_req = handle_modern_request[MiniCoreService](
-        host, writer,
+        mut host, mut writer,
         "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"mutation.apply\",\"_meta\":{\"approvalToken\":\"oob-tok-rev1\"},\"arguments\":{\"id\":\"r3\",\"label\":\"stale\"}}}",
         cancel, None)
     assert(stale_req.is_protocol_error)
@@ -489,7 +555,7 @@ fn test_write_hook_anti_self_approval_and_business_errors() -> void {
     // Issue fresh out-of-band approval for current revision -> succeeds!
     svc.issue_out_of_band_approval("oob-tok-rev2")
     let ok_write = handle_modern_request[MiniCoreService](
-        host, writer,
+        mut host, mut writer,
         "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"mutation.apply\",\"_meta\":{\"approvalToken\":\"oob-tok-rev2\"},\"arguments\":{\"id\":\"r3\",\"label\":\"approved_view\"}}}",
         cancel, None)
     assert(!ok_write.is_protocol_error)
@@ -566,15 +632,14 @@ fn test_deadline_budget_and_cancellation() -> void {
 
     let svc = MiniCoreService.create()
     defer svc.destroy()
-    let host = build_test_host(svc)
-    defer host.destroy()
-    let reader = make_reader("alice")
+    let mut host = build_test_host(svc)
+    let mut reader = make_reader("alice")
     let cancel = CancelFlag.create()
     defer cancel.destroy()
 
     // Immediate deadline expiration (`timeoutMs: 0`) -> deadlineExceeded (-32008).
     let expired = handle_modern_request[MiniCoreService](
-        host, reader,
+        mut host, mut reader,
         "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"catalog.list\",\"_meta\":{\"timeoutMs\":0},\"arguments\":{}}}",
         cancel, None)
     assert(expired.is_protocol_error)
@@ -582,7 +647,7 @@ fn test_deadline_budget_and_cancellation() -> void {
 
     // Budget enforcement: bulk rows exceed max_rows (5) and max_bytes (512) -> truncated with reason.
     let bulk = handle_modern_request[MiniCoreService](
-        host, reader,
+        mut host, mut reader,
         "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"records.bulk\",\"arguments\":{\"count\":40}}}",
         cancel, None)
     assert(!bulk.is_protocol_error)
@@ -590,14 +655,13 @@ fn test_deadline_budget_and_cancellation() -> void {
     assert_eq((json_get_string(bulk.json_body, "result.truncationReason") catch { None }) ?? "", "max_bytes_exceeded")
 
     // Stdio `notifications/cancelled` propagates to matching requestId without rolling back prior state.
-    let tracker = StdioCancelTracker.create()
-    defer tracker.destroy()
+    let mut tracker = StdioCancelTracker.create()
     let notif = process_stdio_line_modern[MiniCoreService](
-        host, reader, tracker,
+        mut host, mut reader, mut tracker,
         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":99,\"reason\":\"user_abort\"}}")
     assert(notif.is_none())
     let cancelled_reply = process_stdio_line_modern[MiniCoreService](
-        host, reader, tracker,
+        mut host, mut reader, mut tracker,
         "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"catalog.list\",\"arguments\":{}}}")
     let Some(cr) = cancelled_reply else { assert_msg(false, "expected cancel reply"); return }
     assert(cr.is_protocol_error)
@@ -607,13 +671,13 @@ fn test_deadline_budget_and_cancellation() -> void {
 
 @io
 fn make_http_req(method: String, path: String, headers: String, body_str: String) -> HttpRequest {
-    return match Bytes.owned_from_str(body_str) {
-        Ok(body) => HttpRequest {
+    return match Bytes.from_str(body_str) {
+        Ok(move body) => HttpRequest {
             method: method,
             path: path,
             query: "",
             headers: headers,
-            body: body,
+            body: move body,
         },
         Err(_) => {
             assert_msg(false, "oom")
@@ -626,12 +690,11 @@ fn make_http_req(method: String, path: String, headers: String, body_str: String
 fn test_http_security_gates_and_sse() -> void {
     let svc = MiniCoreService.create()
     defer svc.destroy()
-    let host = build_test_host(svc)
-    defer host.destroy()
+    let mut host = build_test_host(svc)
 
-    let origins = Vec[String].new()
+    let mut origins = Vec[String].new()
     origins.push("https://app.kova.local")
-    let cfg = HttpMcpConfig.create("/mcp", "kova-app-mcp", origins)
+    let mut cfg = HttpMcpConfig.create("/mcp", "kova-app-mcp", move origins)
     let cancel = CancelFlag.create()
     defer cancel.destroy()
 
@@ -641,9 +704,7 @@ fn test_http_security_gates_and_sse() -> void {
     let r1 = make_http_req("POST", "/mcp",
         "Origin: https://evil.example\r\nAuthorization: Bearer tok-reader\r\nMCP-Protocol-Version: 2026-07-28\r\n",
         valid_body)
-    defer r1.body.destroy()
-    let e1 = evaluate_http_request[MiniCoreService](host, cfg, http_auth_verifier, r1, cancel)
-    defer e1.response.body.destroy()
+    let e1 = evaluate_http_request[MiniCoreService](mut host, mut cfg, http_auth_verifier, move r1, cancel)
     assert_eq(e1.response.status, 403)
     assert_eq(e1.error_kind, "invalidOrigin")
     assert(contains(e1.response.body_text() catch { "" }, fmt_i64(MCP_ERR_INVALID_ORIGIN)))
@@ -652,9 +713,7 @@ fn test_http_security_gates_and_sse() -> void {
     let r2 = make_http_req("POST", "/mcp",
         "Origin: https://app.kova.local\r\nMCP-Protocol-Version: 2026-07-28\r\n",
         valid_body)
-    defer r2.body.destroy()
-    let e2 = evaluate_http_request[MiniCoreService](host, cfg, http_auth_verifier, r2, cancel)
-    defer e2.response.body.destroy()
+    let e2 = evaluate_http_request[MiniCoreService](mut host, mut cfg, http_auth_verifier, move r2, cancel)
     assert_eq(e2.response.status, 401)
     assert_eq(e2.error_kind, "unauthorized")
     assert(contains(e2.response.body_text() catch { "" }, fmt_i64(MCP_ERR_UNAUTHORIZED)))
@@ -663,9 +722,7 @@ fn test_http_security_gates_and_sse() -> void {
     let r3 = make_http_req("POST", "/mcp",
         "Origin: https://app.kova.local\r\nAuthorization: Bearer tok-wrong-aud\r\nMCP-Protocol-Version: 2026-07-28\r\n",
         valid_body)
-    defer r3.body.destroy()
-    let e3 = evaluate_http_request[MiniCoreService](host, cfg, http_auth_verifier, r3, cancel)
-    defer e3.response.body.destroy()
+    let e3 = evaluate_http_request[MiniCoreService](mut host, mut cfg, http_auth_verifier, move r3, cancel)
     assert_eq(e3.response.status, 403)
     assert_eq(e3.error_kind, "forbidden")
 
@@ -673,9 +730,7 @@ fn test_http_security_gates_and_sse() -> void {
     let r4 = make_http_req("POST", "/mcp",
         "Origin: https://app.kova.local\r\nAuthorization: Bearer tok-reader\r\nMCP-Protocol-Version: 2025-06-18\r\n",
         valid_body)
-    defer r4.body.destroy()
-    let e4 = evaluate_http_request[MiniCoreService](host, cfg, http_auth_verifier, r4, cancel)
-    defer e4.response.body.destroy()
+    let e4 = evaluate_http_request[MiniCoreService](mut host, mut cfg, http_auth_verifier, move r4, cancel)
     assert_eq(e4.response.status, 400)
     assert_eq(e4.error_kind, "metaMismatch")
     assert(contains(e4.response.body_text() catch { "" }, fmt_i64(MCP_ERR_META_MISMATCH)))
@@ -684,9 +739,7 @@ fn test_http_security_gates_and_sse() -> void {
     let r5 = make_http_req("POST", "/mcp",
         "Origin: https://app.kova.local\r\nAuthorization: Bearer tok-reader\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\n",
         valid_body)
-    defer r5.body.destroy()
-    let e5 = evaluate_http_request[MiniCoreService](host, cfg, http_auth_verifier, r5, cancel)
-    defer e5.response.body.destroy()
+    let e5 = evaluate_http_request[MiniCoreService](mut host, mut cfg, http_auth_verifier, move r5, cancel)
     assert_eq(e5.response.status, 400)
     assert_eq(e5.error_kind, "metaMismatch")
 
@@ -694,9 +747,7 @@ fn test_http_security_gates_and_sse() -> void {
     let r6 = make_http_req("POST", "/mcp",
         "Origin: https://app.kova.local\r\nAuthorization: Bearer tok-reader\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: catalog.get\r\n",
         valid_body)
-    defer r6.body.destroy()
-    let e6 = evaluate_http_request[MiniCoreService](host, cfg, http_auth_verifier, r6, cancel)
-    defer e6.response.body.destroy()
+    let e6 = evaluate_http_request[MiniCoreService](mut host, mut cfg, http_auth_verifier, move r6, cancel)
     assert_eq(e6.response.status, 400)
     assert_eq(e6.error_kind, "metaMismatch")
 
@@ -704,9 +755,7 @@ fn test_http_security_gates_and_sse() -> void {
     let r7 = make_http_req("POST", "/mcp",
         "Origin: https://app.kova.local\r\nAuthorization: Bearer tok-reader\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: catalog.list\r\n",
         valid_body)
-    defer r7.body.destroy()
-    let e7 = evaluate_http_request[MiniCoreService](host, cfg, http_auth_verifier, r7, cancel)
-    defer e7.response.body.destroy()
+    let e7 = evaluate_http_request[MiniCoreService](mut host, mut cfg, http_auth_verifier, move r7, cancel)
     assert_eq(e7.response.status, 200)
     assert(!e7.use_sse)
 
@@ -714,9 +763,7 @@ fn test_http_security_gates_and_sse() -> void {
     let r8 = make_http_req("POST", "/mcp",
         "Origin: https://app.kova.local\r\nAuthorization: Bearer tok-reader\r\nAccept: text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: catalog.list\r\n",
         valid_body)
-    defer r8.body.destroy()
-    let e8 = evaluate_http_request[MiniCoreService](host, cfg, http_auth_verifier, r8, cancel)
-    defer e8.response.body.destroy()
+    let e8 = evaluate_http_request[MiniCoreService](mut host, mut cfg, http_auth_verifier, move r8, cancel)
     assert(e8.use_sse && !e8.is_error)
     assert(contains(e8.sse_payload, "orders_view"))
 }
@@ -725,41 +772,39 @@ fn test_http_security_gates_and_sse() -> void {
 fn test_legacy_adapter_isolation() -> void {
     let svc = MiniCoreService.create()
     defer svc.destroy()
-    let host = build_test_host(svc)
-    defer host.destroy()
-    let adapter = LegacyMcpAdapter[MiniCoreService].create(host)
-    defer adapter.destroy()
+    let mut host = build_test_host(svc)
+    let mut adapter = LegacyMcpAdapter[MiniCoreService].create(move host)
 
-    let reader = make_reader("alice")
+    let mut reader = make_reader("alice")
     let cancel = CancelFlag.create()
     defer cancel.destroy()
 
     // Legacy rejects tools/list before initialize.
     let pre = adapter.handle_request(
-        reader, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}", cancel)
+        mut reader, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}", cancel)
     assert(pre.is_protocol_error)
     assert_eq((json_get_i64(pre.json_body, "error.code") catch { None }) ?? 0, MCP_ERR_NOT_INITIALIZED)
 
     // Legacy initialize succeeds with 2025-06-18.
     let init = adapter.handle_request(
-        reader, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"legacy-cli\"}}}", cancel)
+        mut reader, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"legacy-cli\"}}}", cancel)
     assert(!init.is_protocol_error)
     assert_eq((json_get_string(init.json_body, "result.protocolVersion") catch { None }) ?? "", MCP_PROTOCOL_LEGACY_2025_06_18)
     assert(adapter.is_initialized())
 
     // Legacy rejects modern `server/discover`.
     let disc = adapter.handle_request(
-        reader, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"server/discover\",\"params\":{}}", cancel)
+        mut reader, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"server/discover\",\"params\":{}}", cancel)
     assert(disc.is_protocol_error)
     assert_eq((json_get_i64(disc.json_body, "error.code") catch { None }) ?? 0, MCP_ERR_METHOD_NOT_FOUND)
 
     // Legacy tools/call works after initialize and shares host audit log.
     let call = adapter.handle_request(
-        reader, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"catalog.list\",\"arguments\":{}}}", cancel)
+        mut reader, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"catalog.list\",\"arguments\":{}}}", cancel)
     assert(!call.is_protocol_error)
     assert(contains(call.json_body, "orders_view"))
-    assert(host.audit_count() >= 1)
-    assert(svc.state.index_get(0).audit_hook_calls >= 1)
+    assert(adapter.host.audit_count() >= 1)
+    assert(svc.audit_hook_count() >= 1)
 }
 
 fn main() -> void {

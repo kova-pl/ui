@@ -9,6 +9,7 @@
 package tests.pure_kova.app_mcp_headless_server
 
 import std.collections.{Vec}
+import std.sync.{Mutex}
 import std.fmt.{fmt_i64}
 import std.http.{HttpServer}
 import std.io.{eprintln}
@@ -38,36 +39,56 @@ struct ServiceMeta {
     sse_disconnects: i64,
 }
 
-struct HeadlessCoreService {
+struct HeadlessCoreServiceData {
     items: Vec[ItemRec],
-    svc_meta: Vec[ServiceMeta],
+    svc_meta: ServiceMeta,
     handles: HandleRegistry,
+}
+
+struct HeadlessCoreService {
+    data: Mutex[Option[HeadlessCoreServiceData]],
 }
 
 impl HeadlessCoreService {
     @io
     fn create() -> HeadlessCoreService {
-        let items = Vec[ItemRec].new()
+        let mut items = Vec[ItemRec].new()
         items.push(ItemRec { id: "t1", label: "accounts", version: 1 })
         items.push(ItemRec { id: "t2", label: "invoices", version: 1 })
-        let svc_meta = Vec[ServiceMeta].with_capacity(1)
-        svc_meta.push(ServiceMeta {
+        let svc_meta = ServiceMeta {
             revision: 1,
             approval_token: "oob-approved-token-v1",
             sse_disconnects: 0,
-        })
-        return HeadlessCoreService {
-            items: items,
+        }
+        let data = HeadlessCoreServiceData {
+            items: move items,
             svc_meta: svc_meta,
             handles: HandleRegistry.with_secret(1, "headless-server-secret"),
         }
+        return HeadlessCoreService { data: Mutex[Option[HeadlessCoreServiceData]].new(Some(move data)) }
     }
 
-    fn upsert(self, id: String, label: String) -> i64 {
-        let mut m = self.svc_meta.index_get(0)
+    // The example serves requests serially. Take ownership while running
+    // handlers so no lock or slot borrow spans JSON work or calls into IO.
+    fn take(self) -> Option[HeadlessCoreServiceData] {
+        return self.data.replace(None)
+    }
+
+    fn restore(self, move data: HeadlessCoreServiceData) {
+        self.data.set(Some(move data))
+    }
+
+    fn destroy(self) -> void {
+        self.data.destroy()
+    }
+}
+
+impl HeadlessCoreServiceData {
+    fn upsert(mut self, id: String, label: String) -> i64 {
+        let mut m = self.svc_meta
         m.revision += 1
         let rev = m.revision
-        let _ = self.svc_meta.set(0, m)
+        self.svc_meta = m
         let mut i: i64 = 0
         while i < self.items.len() {
             let cur = self.items.index_get(i)
@@ -80,27 +101,22 @@ impl HeadlessCoreService {
         self.items.push(ItemRec { id: id, label: label, version: 1 })
         return rev
     }
-
-    fn destroy(self) -> void {
-        let items = self.items
-        let svc_meta = self.svc_meta
-        let handles = self.handles
-        items.destroy()
-        svc_meta.destroy()
-        handles.destroy()
-    }
 }
 
+@io
 fn tool_list(svc: HeadlessCoreService, _ctx: CallContext, _args: String) -> Result[ToolOutput, McpError] {
+    let Some(move state) = svc.take() else { return Err(McpError.invalid_request("service busy")) }
+    let mut data = move state
+    defer svc.restore(move data)
     let mut b = JsonBuilder.new()
     defer b.close()
     b.begin_object()
-    b.field_i64("revision", svc.svc_meta.index_get(0).revision)
-    b.field_i64("sseDisconnects", svc.svc_meta.index_get(0).sse_disconnects)
+    b.field_i64("revision", data.svc_meta.revision)
+    b.field_i64("sseDisconnects", data.svc_meta.sse_disconnects)
     b.begin_field_array("items")
     let mut i: i64 = 0
-    while i < svc.items.len() {
-        let it = svc.items.index_get(i)
+    while i < data.items.len() {
+        let it = data.items.index_get(i)
         b.begin_object()
         b.field_str("id", it.id)
         b.field_str("label", it.label)
@@ -110,20 +126,32 @@ fn tool_list(svc: HeadlessCoreService, _ctx: CallContext, _args: String) -> Resu
     }
     b.end_array()
     b.end_object()
-    return Ok(ToolOutput.ok("application/vnd.kova.catalog-list+json", b.finish(), "catalog items", svc.items.len()))
+    return Ok(ToolOutput.ok("application/vnd.kova.catalog-list+json", b.finish(), "catalog items", data.items.len()))
 }
 
+@io
 fn tool_cursor_open(svc: HeadlessCoreService, ctx: CallContext, args: String) -> Result[ToolOutput, McpError] {
+    let subject = ctx.principal.subject
+    let now = mcp_monotonic_now_ns()
+    let Some(move state) = svc.take() else { return Err(McpError.invalid_request("service busy")) }
+    let mut data = move state
+    defer svc.restore(move data)
     let target = (json_get_string(args, "target") catch { None }) ?? "t1"
     let ttl_ms = (json_get_i64(args, "ttlMs") catch { None }) ?? 60000
-    let tok = svc.handles.issue(ctx.principal.subject, "cursor", target, ttl_ms * 1000000, mcp_monotonic_now_ns())
+    let tok = data.handles.issue(subject, "cursor", target, ttl_ms * 1000000, now)
     let json = "{\"handle\":\"" + escape_json_str(tok) + "\"}"
     return Ok(ToolOutput.ok("application/vnd.kova.handle+json", json, "cursor opened", 1))
 }
 
+@io
 fn tool_cursor_fetch(svc: HeadlessCoreService, ctx: CallContext, args: String) -> Result[ToolOutput, McpError] {
+    let subject = ctx.principal.subject
+    let now = mcp_monotonic_now_ns()
+    let Some(move state) = svc.take() else { return Err(McpError.invalid_request("service busy")) }
+    let mut data = move state
+    defer svc.restore(move data)
     let tok = (json_get_string(args, "handle") catch { None }) ?? ""
-    let rec = svc.handles.resolve(tok, ctx.principal.subject, "cursor", mcp_monotonic_now_ns()) catch err {
+    let rec = data.handles.resolve(tok, subject, "cursor", now) catch err {
         let code = match err {
             .NotFoundOrDenied => "HANDLE_DENIED",
             .Expired => "HANDLE_EXPIRED",
@@ -138,19 +166,27 @@ fn tool_cursor_fetch(svc: HeadlessCoreService, ctx: CallContext, args: String) -
     return Ok(ToolOutput.ok("application/vnd.kova.cursor-page+json", json, "cursor fetched", 1))
 }
 
+@io
 fn tool_apply_change(svc: HeadlessCoreService, _ctx: CallContext, args: String) -> Result[ToolOutput, McpError] {
+    let Some(move state) = svc.take() else { return Err(McpError.invalid_request("service busy")) }
+    let mut data = move state
+    defer svc.restore(move data)
     let id = (json_get_string(args, "id") catch { None }) ?? "t3"
     let label = (json_get_string(args, "label") catch { None }) ?? "mutated"
-    let rev = svc.upsert(id, label)
+    let rev = data.upsert(id, label)
     let json = "{\"applied\":true,\"id\":\"" + escape_json_str(id) + "\",\"revision\":" + fmt_i64(rev) + "}"
     return Ok(ToolOutput.ok("application/vnd.kova.mutation-receipt+json", json, "change applied", 1))
 }
 
+@io
 fn write_policy(svc: HeadlessCoreService, _ctx: CallContext, intent: MutationIntent) -> ApprovalDecision {
+    let Some(move state) = svc.take() else { return ApprovalDecision.Deny("service busy") }
+    let mut data = move state
+    defer svc.restore(move data)
     if intent.approval_token == "" {
         return ApprovalDecision.RequireApproval("explicit out-of-band approval required")
     }
-    if intent.approval_token != svc.svc_meta.index_get(0).approval_token {
+    if intent.approval_token != data.svc_meta.approval_token {
         return ApprovalDecision.Deny("invalid approval token")
     }
     return ApprovalDecision.Allow
@@ -158,33 +194,37 @@ fn write_policy(svc: HeadlessCoreService, _ctx: CallContext, intent: MutationInt
 
 fn verify_http_auth(_svc: HeadlessCoreService, token: String, _expected_aud: String) -> Result[Principal, McpError] {
     if token == "reader-token" {
-        let scopes = Vec[String].new()
+        let mut scopes = Vec[String].new()
         scopes.push("core.read")
-        return Ok(Principal.create("alice", "kova-dbx-core", scopes, TrustOrigin.HttpAuth))
+        return Ok(Principal.create("alice", "kova-dbx-core", move scopes, TrustOrigin.HttpAuth))
     }
     if token == "writer-token" {
-        let scopes = Vec[String].new()
+        let mut scopes = Vec[String].new()
         scopes.push("core.read")
         scopes.push("core.write")
-        return Ok(Principal.create("bob", "kova-dbx-core", scopes, TrustOrigin.HttpAuth))
+        return Ok(Principal.create("bob", "kova-dbx-core", move scopes, TrustOrigin.HttpAuth))
     }
     if token == "wrong-aud-token" {
-        let scopes = Vec[String].new()
+        let mut scopes = Vec[String].new()
         scopes.push("core.read")
-        return Ok(Principal.create("eve", "other-service", scopes, TrustOrigin.HttpAuth))
+        return Ok(Principal.create("eve", "other-service", move scopes, TrustOrigin.HttpAuth))
     }
     return Err(McpError.unauthorized("unknown bearer token"))
 }
 
+@io
 fn on_sse_disconnect(svc: HeadlessCoreService, _subject: String, _reason: String) -> void {
-    let mut m = svc.svc_meta.index_get(0)
+    let Some(move state) = svc.take() else { assert_msg(false, "overlapping callback"); return }
+    let mut data = move state
+    defer svc.restore(move data)
+    let mut m = data.svc_meta
     m.sse_disconnects += 1
-    let _ = svc.svc_meta.set(0, m)
+    data.svc_meta = m
 }
 
 @io
 fn build_host(svc: HeadlessCoreService) -> AppMcpHost[HeadlessCoreService] {
-    let host = AppMcpHost[HeadlessCoreService].create("kova-headless-core", "1.0.0", svc, CallBudget.defaults())
+    let mut host = AppMcpHost[HeadlessCoreService].create("kova-headless-core", "1.0.0", svc, CallBudget.defaults())
     host.set_write_hook(write_policy)
 
     host.register_allowed_tool(ToolSpec {
@@ -240,51 +280,50 @@ fn main() -> i32 {
     let mode = if argv.len() >= 2 { argv.index_get(1) } else { "--stdio" }
     let svc = HeadlessCoreService.create()
     defer svc.destroy()
-    let host = build_host(svc)
-    defer host.destroy()
+    let mut host = build_host(svc)
 
     if mode == "--stdio" {
-        let scopes = Vec[String].new()
+        let mut scopes = Vec[String].new()
         scopes.push("core.read")
         scopes.push("core.write")
-        let principal = Principal.create("stdio-user", "kova-dbx-core", scopes, TrustOrigin.StdioCredentials)
-        return serve_stdio_modern[HeadlessCoreService](host, principal)
+        let mut principal = Principal.create("stdio-user", "kova-dbx-core", move scopes, TrustOrigin.StdioCredentials)
+        return serve_stdio_modern[HeadlessCoreService](mut host, mut principal)
     }
 
     if mode == "--stdio-legacy" {
-        let scopes = Vec[String].new()
+        let mut scopes = Vec[String].new()
         scopes.push("core.read")
-        let principal = Principal.create("legacy-user", "kova-dbx-core", scopes, TrustOrigin.StdioCredentials)
-        let adapter = LegacyMcpAdapter[HeadlessCoreService].create(host)
-        defer adapter.destroy()
-        return serve_stdio_legacy[HeadlessCoreService](adapter, principal)
+        let mut principal = Principal.create("legacy-user", "kova-dbx-core", move scopes, TrustOrigin.StdioCredentials)
+        let mut adapter = LegacyMcpAdapter[HeadlessCoreService].create(move host)
+        return serve_stdio_legacy[HeadlessCoreService](mut adapter, mut principal)
     }
 
     if mode == "--http" {
         let req_port = if argv.len() >= 3 { parse_i64(argv.index_get(2)) ?? 0 } else { 0 }
         let max_reqs = if argv.len() >= 4 { parse_i64(argv.index_get(3)) ?? 0 } else { 0 }
+        if req_port < 0 || req_port > 65535 { return 2 }
         let mut server = if req_port == 0 {
             HttpServer.bind_loopback() catch {
                 eprintln("failed to bind loopback HTTP server")
                 return 2
             }
         } else {
-            HttpServer.bind("127.0.0.1", req_port) catch {
+            HttpServer.bind("127.0.0.1", builtin.lossy_to[u16](req_port)) catch {
                 eprintln("failed to bind HTTP server on port " + fmt_i64(req_port))
                 return 2
             }
         }
         defer server.close()
         let bound_port = server.port()
-        eprintln("READY_PORT=" + fmt_i64(bound_port))
+        eprintln("READY_PORT=" + fmt_i64(builtin.to[i64](bound_port)))
 
-        let origins = Vec[String].new()
+        let mut origins = Vec[String].new()
         origins.push("https://dbx.kova.local")
         origins.push("http://127.0.0.1")
-        let mut cfg = HttpMcpConfig.create("/mcp", "kova-dbx-core", origins)
+        let mut cfg = HttpMcpConfig.create("/mcp", "kova-dbx-core", move origins)
         cfg.sse_probe_comments = 2
         let _ = serve_http_loop[HeadlessCoreService](
-            server, host, cfg, verify_http_auth, None, max_reqs, Some(on_sse_disconnect))
+            mut server, mut host, mut cfg, verify_http_auth, None, max_reqs, Some(on_sse_disconnect))
         return 0
     }
 
