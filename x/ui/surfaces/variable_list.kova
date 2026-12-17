@@ -7,7 +7,8 @@ package x.ui.surfaces.variable_list
 
 import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
-import std.mem.{ArenaMgr, ArenaRef, ByteSize}
+import std.mem.{ArenaMgr, ByteSize, UnsafeCell}
+import std.sync.{Mutex}
 import x.ui.effects.{io}
 import x.ui.surfaces.sum_tree.{SumTree}
 import x.ui.surfaces.types.{ScrollAnchorMode, ViewportWindowY, VirtualSlotRange}
@@ -161,9 +162,26 @@ struct VariableVirtualListInner {
     alive: bool,
 }
 
+struct VlReadCache {
+    len: i64 = 0,
+    total_height: f32 = 0.0,
+    viewport_width: f32 = 640.0,
+    viewport_height: f32 = 480.0,
+    overscan_px: f32 = 128.0,
+    scroll_y: f32 = 0.0,
+    detach_threshold_px: f32 = 8.0,
+    pinned_intra_y: f32 = 0.0,
+    anchor_kind: u64 = 2,
+    pinned_key: u64 = 0,
+    slot_cap: u32 = 32,
+    rebind_count: u64 = 0,
+}
+
 pub struct VariableVirtualList {
-    arena: ArenaMgr,
-    raw_ptr: *mut VariableVirtualListInner,
+    tree: SumTree,
+    cache_arena: ArenaMgr,
+    cache: UnsafeCell[VlReadCache],
+    inner: Mutex[Option[VariableVirtualListInner]],
 }
 
 impl VariableVirtualListInner {
@@ -775,6 +793,23 @@ impl VariableVirtualListInner {
         return Some(buf)
     }
 
+    fn snapshot_cache(self) -> VlReadCache {
+        return VlReadCache {
+            len: self.keys.len(),
+            total_height: self.tree.total_height(),
+            viewport_width: self.fs.index_get(0),
+            viewport_height: self.fs.index_get(1),
+            overscan_px: self.fs.index_get(2),
+            scroll_y: self.fs.index_get(3),
+            detach_threshold_px: self.fs.index_get(4),
+            pinned_intra_y: self.fs.index_get(5),
+            anchor_kind: self.us.index_get(0),
+            pinned_key: self.us.index_get(1),
+            slot_cap: builtin.lossy_to[u32](self.us.index_get(4)),
+            rebind_count: self.us.index_get(5),
+        }
+    }
+
     fn try_begin_destroy(mut self) -> bool {
         if !self.alive { return false }
         self.alive = false
@@ -784,6 +819,36 @@ impl VariableVirtualListInner {
 
 impl VariableVirtualList {
     @io
+    fn take_inner(self) -> Option[VariableVirtualListInner] {
+        let none_val: Option[VariableVirtualListInner] = None
+        return self.inner.replace(move none_val)
+    }
+
+    @io
+    fn put_inner(self, move state: VariableVirtualListInner) -> void {
+        self.cache.set(state.snapshot_cache())
+        let prev = self.inner.replace(Some(move state))
+        let _ = move prev
+    }
+
+    fn find_live_index_at_y_cached(self, n: i64, y: f32) -> (i64, f32) {
+        if n <= 0 { return (0, 0.0) }
+        let z: f32 = 0.0
+        if y <= z || y != y { return (0, 0.0) }
+        let total = self.tree.total_height()
+        if y >= total {
+            let last = n - 1
+            return (last, self.tree.prefix_y(last))
+        }
+        let (idx, top) = self.tree.find_index_at_y(y)
+        if idx >= n {
+            let last = n - 1
+            return (last, self.tree.prefix_y(last))
+        }
+        return (idx, top)
+    }
+
+    @io
     pub fn create(initial_len: i64,
         default_height: f32,
         viewport_width: f32,
@@ -791,167 +856,285 @@ impl VariableVirtualList {
         overscan_px: f32,
         slot_cap: u32,
         anchor: ScrollAnchorMode,) -> VariableVirtualList {
-        let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](sizeof[VariableVirtualListInner]() + 4096)))
-        let r = ArenaRef[VariableVirtualListInner].new(arena) ?? {
-            assert(false)
-            return VariableVirtualList { arena: arena, raw_ptr: unsafe { ptr.from_addr[*mut VariableVirtualListInner](0) } }
-        }
-        let p = unsafe { ptr.from_addr[*mut VariableVirtualListInner](r.address()) }
         let init_val = VariableVirtualListInner.create_inner(initial_len, default_height, viewport_width, viewport_height, overscan_px, slot_cap, anchor)
-        unsafe { *p = move init_val }
-        return VariableVirtualList { arena: arena, raw_ptr: p }
+        let tree = init_val.tree
+        let init_cache = init_val.snapshot_cache()
+        let cache_arena = ArenaMgr.new(ByteSize.b(4096))
+        let cache = with (mem: cache_arena) { UnsafeCell[VlReadCache].new(init_cache) }
+        return VariableVirtualList {
+            tree: tree,
+            cache_arena: cache_arena,
+            cache: cache,
+            inner: Mutex[Option[VariableVirtualListInner]].new(Some(move init_val)),
+        }
     }
 
     @io
     pub fn destroy(self) -> void {
-        let p = self.raw_ptr
-        if builtin.addr(p) != 0 {
-            if unsafe { (*p).try_begin_destroy() } {
-                let tree = unsafe { (*p).tree }
-                builtin.drop_in_place[VariableVirtualListInner](unsafe { *p })
-                tree.destroy()
-                self.arena.destroy()
-            }
+        let VariableVirtualList {
+            tree: _,
+            cache_arena: cache_arena,
+            cache: _,
+            inner: inner,
+        } = self
+        let none_val: Option[VariableVirtualListInner] = None
+        let mut state = inner.replace(move none_val) ?? { return }
+        if state.try_begin_destroy() {
+            state.tree.destroy()
+            let _ = move state
+            inner.destroy()
+            cache_arena.destroy()
+        } else {
+            let prev = inner.replace(Some(move state))
+            let _ = move prev
         }
     }
 
     pub fn len(self) -> i64 {
-        return unsafe { (*self.raw_ptr).len() }
+        return self.cache.get().len
     }
 
     pub fn total_height(self) -> f32 {
-        return unsafe { (*self.raw_ptr).total_height() }
+        return self.cache.get().total_height
     }
 
     pub fn scroll_y(self) -> f32 {
-        return unsafe { (*self.raw_ptr).scroll_y() }
+        return self.cache.get().scroll_y
     }
 
     pub fn rebind_count(self) -> u64 {
-        return unsafe { (*self.raw_ptr).rebind_count() }
+        return self.cache.get().rebind_count
     }
 
     pub fn slot_cap(self) -> u32 {
-        return unsafe { (*self.raw_ptr).slot_cap() }
+        return self.cache.get().slot_cap
     }
 
     pub fn item_top_y(self, index: i64) -> f32 {
-        return unsafe { (*self.raw_ptr).item_top_y(index) }
+        let c = self.cache.get()
+        if index <= 0 || c.len <= 0 { return 0.0 }
+        if index >= c.len { return c.total_height }
+        return self.tree.prefix_y(index)
     }
 
     pub fn item_height(self, index: i64) -> f32 {
-        return unsafe { (*self.raw_ptr).item_height(index) }
+        let c = self.cache.get()
+        if index < 0 || index >= c.len { return 0.0 }
+        return self.tree.height_at(index)
     }
 
     pub fn viewport_width(self) -> f32 {
-        return unsafe { (*self.raw_ptr).viewport_width() }
+        return self.cache.get().viewport_width
     }
 
     pub fn viewport_height(self) -> f32 {
-        return unsafe { (*self.raw_ptr).viewport_height() }
+        return self.cache.get().viewport_height
     }
 
     pub fn overscan_px(self) -> f32 {
-        return unsafe { (*self.raw_ptr).overscan_px() }
+        return self.cache.get().overscan_px
     }
 
+    @io
     pub fn item_key(self, index: i64) -> Option[u64] {
-        return unsafe { (*self.raw_ptr).item_key(index) }
+        let mut state = self.take_inner() ?? { return None }
+        let out = state.item_key(index)
+        self.put_inner(move state)
+        return out
     }
 
+    @io
     pub fn index_of_key(self, target_key: u64) -> Option[i64] {
-        return unsafe { (*self.raw_ptr).index_of_key(target_key) }
+        let mut state = self.take_inner() ?? { return None }
+        let out = state.index_of_key(target_key)
+        self.put_inner(move state)
+        return out
     }
 
     pub fn is_following_bottom(self) -> bool {
-        return unsafe { (*self.raw_ptr).is_following_bottom() }
+        return self.cache.get().anchor_kind == 0
     }
 
     pub fn anchor_mode(self) -> ScrollAnchorMode {
-        return unsafe { (*self.raw_ptr).anchor_mode() }
+        let c = self.cache.get()
+        if c.anchor_kind == 0 {
+            return ScrollAnchorMode.FollowBottom { detach_threshold_px: c.detach_threshold_px }
+        }
+        if c.anchor_kind == 1 {
+            return ScrollAnchorMode.PinItemOffset { item_key: c.pinned_key, intra_offset_y: c.pinned_intra_y }
+        }
+        return ScrollAnchorMode.FreeScroll { scroll_y: c.scroll_y }
     }
 
     @io
     pub fn set_item_key(self, index: i64, key: u64) -> void {
-        unsafe { (*self.raw_ptr).set_item_key(index, key) }
+        let mut state = self.take_inner() ?? { return }
+        state.set_item_key(index, key)
+        self.put_inner(move state)
     }
 
     @io
     pub fn set_anchor_mode(self, mode: ScrollAnchorMode) -> void {
-        unsafe { (*self.raw_ptr).set_anchor_mode(mode) }
+        let mut state = self.take_inner() ?? { return }
+        state.set_anchor_mode(mode)
+        self.put_inner(move state)
     }
 
     @io
     pub fn update_item_height(self, index: i64, new_height: f32) -> f32 {
-        return unsafe { (*self.raw_ptr).update_item_height(index, new_height) }
+        let mut state = self.take_inner() ?? { return 0.0 }
+        let out = state.update_item_height(index, new_height)
+        self.put_inner(move state)
+        return out
     }
 
     @io
     pub fn update_height_by_key(self, item_key: u64, new_height: f32) -> f32 {
-        return unsafe { (*self.raw_ptr).update_height_by_key(item_key, new_height) }
+        let mut state = self.take_inner() ?? { return 0.0 }
+        let out = state.update_height_by_key(item_key, new_height)
+        self.put_inner(move state)
+        return out
     }
 
     @io
     pub fn append_item(self, item_key: u64, height: f32) -> i64 {
-        return unsafe { (*self.raw_ptr).append_item(item_key, height) }
+        let mut state = self.take_inner() ?? { return -1 }
+        let out = state.append_item(item_key, height)
+        self.put_inner(move state)
+        return out
     }
 
     @io
     pub fn insert_item_at(self, index: i64, item_key: u64, height: f32) -> i64 {
-        return unsafe { (*self.raw_ptr).insert_item_at(index, item_key, height) }
+        let mut state = self.take_inner() ?? { return -1 }
+        let out = state.insert_item_at(index, item_key, height)
+        self.put_inner(move state)
+        return out
     }
 
     @io
     pub fn remove_by_key(self, item_key: u64) -> bool {
-        return unsafe { (*self.raw_ptr).remove_by_key(item_key) }
+        let mut state = self.take_inner() ?? { return false }
+        let out = state.remove_by_key(item_key)
+        self.put_inner(move state)
+        return out
     }
 
     @io
     pub fn move_key_to(self, item_key: u64, to_index: i64) -> bool {
-        return unsafe { (*self.raw_ptr).move_key_to(item_key, to_index) }
+        let mut state = self.take_inner() ?? { return false }
+        let out = state.move_key_to(item_key, to_index)
+        self.put_inner(move state)
+        return out
     }
 
     @io
     pub fn sync_keyed_items(self, keys: []u64, default_height: f32) -> void {
-        unsafe { (*self.raw_ptr).sync_keyed_items(keys, default_height) }
+        let mut owned_keys = Vec[u64].with_capacity(keys.len())
+        let mut i: i64 = 0
+        while i < keys.len() {
+            owned_keys.push(keys[i])
+            i = i + 1
+        }
+        let mut state = self.take_inner() ?? { return }
+        state.sync_keyed_items(owned_keys.as_slice(), default_height)
+        self.put_inner(move state)
     }
 
     @io
     pub fn prepend_items(self, keys: []u64, heights: []f32) -> f32 {
-        return unsafe { (*self.raw_ptr).prepend_items(keys, heights) }
+        let mut owned_keys = Vec[u64].with_capacity(keys.len())
+        let mut i: i64 = 0
+        while i < keys.len() {
+            owned_keys.push(keys[i])
+            i = i + 1
+        }
+        let mut owned_heights = Vec[f32].with_capacity(heights.len())
+        i = 0
+        while i < heights.len() {
+            owned_heights.push(heights[i])
+            i = i + 1
+        }
+        let mut state = self.take_inner() ?? { return 0.0 }
+        let out = state.prepend_items(owned_keys.as_slice(), owned_heights.as_slice())
+        self.put_inner(move state)
+        return out
     }
 
     @io
     pub fn scroll_by_wheel(self, delta_y: f32) -> f32 {
-        return unsafe { (*self.raw_ptr).scroll_by_wheel(delta_y) }
+        let mut state = self.take_inner() ?? { return 0.0 }
+        let out = state.scroll_by_wheel(delta_y)
+        self.put_inner(move state)
+        return out
     }
 
     @io
     pub fn resize_viewport(self, width: f32, height: f32) -> void {
-        unsafe { (*self.raw_ptr).resize_viewport(width, height) }
+        let mut state = self.take_inner() ?? { return }
+        state.resize_viewport(width, height)
+        self.put_inner(move state)
     }
 
     pub fn visible_range(self) -> VirtualSlotRange {
-        return unsafe { (*self.raw_ptr).visible_range() }
+        let c = self.cache.get()
+        if c.len <= 0 {
+            return VirtualSlotRange { first_index: 0, end_index: 0, total_height: 0.0, first_top_y: 0.0 }
+        }
+        let z: f32 = 0.0
+        let win_top = vl_max_f32(z, c.scroll_y - c.overscan_px)
+        let win_bot = c.scroll_y + c.viewport_height + c.overscan_px
+        let (first_idx, first_top) = self.find_live_index_at_y_cached(c.len, win_top)
+        let (last_cand, _) = self.find_live_index_at_y_cached(c.len, win_bot)
+        let max_span = builtin.to[i64](c.slot_cap)
+        let mut end_idx = if last_cand + 1 < c.len { last_cand + 1 } else { c.len }
+        if end_idx - first_idx > max_span {
+            end_idx = first_idx + max_span
+        }
+        return VirtualSlotRange {
+            first_index: first_idx,
+            end_index: end_idx,
+            total_height: c.total_height,
+            first_top_y: first_top,
+        }
     }
 
     pub fn child_viewport_window(self, item_index: i64) -> ViewportWindowY {
-        return unsafe { (*self.raw_ptr).child_viewport_window(item_index) }
+        let c = self.cache.get()
+        let z: f32 = 0.0
+        let item_top = self.item_top_y(item_index)
+        let item_h = self.item_height(item_index)
+        let local_top = vl_min_f32(item_h, vl_max_f32(z, c.scroll_y - item_top))
+        let local_bot = vl_min_f32(item_h, vl_max_f32(z, (c.scroll_y + c.viewport_height) - item_top))
+        return ViewportWindowY {
+            top_y: local_top,
+            bottom_y: local_bot,
+            overscan_px: c.overscan_px,
+        }
     }
 
     @io
     pub fn recycle_slots(self) -> Vec[RecycledSlotBinding] {
-        return unsafe { (*self.raw_ptr).recycle_slots() }
+        let mut state = self.take_inner() ?? { return Vec[RecycledSlotBinding].new() }
+        let out = state.recycle_slots()
+        self.put_inner(move state)
+        return out
     }
 
     @io
     pub fn build_initial_pool_mount_batch(self, root_node_id: u32, slot_base_node_id: u32) -> Option[Bytes] {
-        return unsafe { (*self.raw_ptr).build_initial_pool_mount_batch(root_node_id, slot_base_node_id) }
+        let mut state = self.take_inner() ?? { return None }
+        let out = state.build_initial_pool_mount_batch(root_node_id, slot_base_node_id)
+        self.put_inner(move state)
+        return out
     }
 
     @io
     pub fn build_scroll_update_mount_batch(self) -> Option[Bytes] {
-        return unsafe { (*self.raw_ptr).build_scroll_update_mount_batch() }
+        let mut state = self.take_inner() ?? { return None }
+        let out = state.build_scroll_update_mount_batch()
+        self.put_inner(move state)
+        return out
     }
 
 }

@@ -3,11 +3,14 @@
 //! so selection switches invalidate ONLY the outgoing and incoming key bindings (`O(1)`).
 //! Retired keys never reuse tokens, preventing stale `Rx[bool].selected` bindings from
 //! matching a deleted and re-inserted key.
+//!
+//! Pure safe Kova: zero raw pointers, zero `unsafe` blocks.
 
 package x.ui.selection
 
 import std.collections.{HashKey, HashMap}
-import std.mem.{ArenaMgr, ArenaRef, ByteSize}
+import std.mem.{UnsafeCell}
+import std.sync.{Mutex}
 import x.ui.{
     BindingHandle, BindingSlot, BindingSource, OwnerHandle, ReadCtx, Rx,
     SelectorHandle, SignalHandle, TrackCtx, UiKey, WriteCtx,
@@ -27,11 +30,6 @@ impl[K: HashKey] SelectionInner[K] {
         return Some(entry[0])
     }
 
-    fn lookup_key(self, token: i64) -> Option[K] {
-        let entry = self.keys.get(token) ?? { return None }
-        return Some(entry[0])
-    }
-
     fn ensure_token(mut self, key: K) -> Option[i64] {
         if let Some(existing) = self.tokens.get(key) {
             return Some(existing[0])
@@ -43,14 +41,26 @@ impl[K: HashKey] SelectionInner[K] {
         let _ = self.keys.insert(token, key)
         return Some(token)
     }
+
+    fn retire_token(mut self, key: K) -> Option[i64] {
+        let removed = self.tokens.remove(key) ?? { return None }
+        let _ = self.keys.remove(removed)
+        return Some(removed)
+    }
+
+    fn reset_all(mut self) -> void {
+        self.tokens.clear()
+        self.keys.clear()
+    }
 }
 
 @thread_bound
 pub struct Selection[K] {
     graph: StoreGraphIdentity,
-    lifetime: Option[ArenaRef[SelectionInner[K]]],
-    arena: ArenaMgr,
-    ptr: *mut SelectionInner[K],
+    alive: UnsafeCell[bool],
+    selected_token_cell: UnsafeCell[i64],
+    selected_key_cell: UnsafeCell[Option[K]],
+    inner: Mutex[Option[SelectionInner[K]]],
     owner: OwnerHandle,
     source: SignalHandle,
     selector: SelectorHandle,
@@ -60,8 +70,7 @@ impl[K: HashKey] Selection[K] {
     @io
     @no_suspend
     fn live(self) -> bool {
-        let marker = self.lifetime ?? { return false }
-        return marker.is_valid()
+        return self.alive.get()
     }
 
     @io
@@ -71,19 +80,43 @@ impl[K: HashKey] Selection[K] {
             write.owner_is_live(self.owner)
     }
 
-    fn lookup_token(self, key: K) -> Option[i64] {
-        if !self.live() { return None }
-        return unsafe { (*self.ptr).lookup_token(key) }
+    @no_suspend
+    fn sync_selected_cache(self, token: i64, key: Option[K]) -> void {
+        self.selected_token_cell.set(token)
+        self.selected_key_cell.set(if token > 0 { key } else { None })
     }
 
-    fn lookup_key(self, token: i64) -> Option[K] {
+    @no_suspend
+    fn lookup_selected_key_cached(self, token: i64) -> Option[K] {
         if token <= 0 || !self.live() { return None }
-        return unsafe { (*self.ptr).lookup_key(token) }
+        if token != self.selected_token_cell.get() { return None }
+        return self.selected_key_cell.get()
+    }
+
+    fn take_inner(self) -> Option[SelectionInner[K]] {
+        let none_val: Option[SelectionInner[K]] = None
+        return self.inner.replace(move none_val)
+    }
+
+    fn put_inner(self, move state: SelectionInner[K]) -> void {
+        let prev = self.inner.replace(Some(move state))
+        let _ = move prev
+    }
+
+    fn lookup_token(self, key: K) -> Option[i64] {
+        if !self.live() { return None }
+        let state = self.take_inner() ?? { return None }
+        let out = state.lookup_token(key)
+        self.put_inner(move state)
+        return out
     }
 
     fn ensure_token(self, key: K) -> Option[i64] {
         if !self.live() { return None }
-        return unsafe { (*self.ptr).ensure_token(key) }
+        let mut state = self.take_inner() ?? { return None }
+        let out = state.ensure_token(key)
+        self.put_inner(move state)
+        return out
     }
 
     @io
@@ -96,32 +129,17 @@ impl[K: HashKey] Selection[K] {
         let identity = StoreGraphIdentity.capture(graph)
         let source = graph.create_i64(0)
         let selector = graph.create_selector(source)
-        let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](sizeof[SelectionInner[K]]() + 4096)))
-        let r = ArenaRef[SelectionInner[K]].new(arena) ?? {
-            assert(false)
-            return Selection[K] {
-                graph: identity,
-                lifetime: None,
-                arena: arena,
-                ptr: unsafe { ptr.from_addr[*mut SelectionInner[K]](0) },
-                owner: owner,
-                source: source,
-                selector: selector,
-            }
-        }
-        let p = unsafe { ptr.from_addr[*mut SelectionInner[K]](r.address()) }
-        unsafe {
-            *p = SelectionInner[K] {
-                tokens: HashMap[K, i64].new(),
-                keys: HashMap[i64, K].new(),
-                next_token: 1,
-            }
+        let state = SelectionInner[K] {
+            tokens: HashMap[K, i64].new(),
+            keys: HashMap[i64, K].new(),
+            next_token: 1,
         }
         return Selection[K] {
             graph: identity,
-            lifetime: Some(r),
-            arena: arena,
-            ptr: p,
+            alive: UnsafeCell[bool].new(true),
+            selected_token_cell: UnsafeCell[i64].new(0),
+            selected_key_cell: UnsafeCell[Option[K]].new(None),
+            inner: Mutex[Option[SelectionInner[K]]].new(Some(move state)),
             owner: owner,
             source: source,
             selector: selector,
@@ -140,24 +158,17 @@ impl[K: HashKey] Selection[K] {
         let identity = StoreGraphIdentity.capture(graph)
         let source = graph.create_i64(0)
         let selector = graph.create_selector(source)
-        let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](sizeof[SelectionInner[K]]() + 4096)))
-        let r = ArenaRef[SelectionInner[K]].new(arena) ?? {
-            assert(false)
-            return None
-        }
-        let p = unsafe { ptr.from_addr[*mut SelectionInner[K]](r.address()) }
-        unsafe {
-            *p = SelectionInner[K] {
-                tokens: HashMap[K, i64].new(),
-                keys: HashMap[i64, K].new(),
-                next_token: 1,
-            }
+        let state = SelectionInner[K] {
+            tokens: HashMap[K, i64].new(),
+            keys: HashMap[i64, K].new(),
+            next_token: 1,
         }
         return Some(Selection[K] {
             graph: identity,
-            lifetime: Some(r),
-            arena: arena,
-            ptr: p,
+            alive: UnsafeCell[bool].new(true),
+            selected_token_cell: UnsafeCell[i64].new(0),
+            selected_key_cell: UnsafeCell[Option[K]].new(None),
+            inner: Mutex[Option[SelectionInner[K]]].new(Some(move state)),
             owner: owner,
             source: source,
             selector: selector,
@@ -169,11 +180,10 @@ impl[K: HashKey] Selection[K] {
         let mut graph = write
         if !self.live() || !graph.graph_is_live() || !self.graph.matches_write(graph) { return }
         assert(!graph.is_in_compute_phase())
+        self.alive.set(false)
+        self.sync_selected_cache(0, None)
         let _ = graph.dispose_owner(self.owner)
-        if builtin.addr(self.ptr) != 0 {
-            unsafe { builtin.drop_in_place[SelectionInner[K]](*self.ptr) }
-        }
-        self.arena.destroy()
+        self.inner.destroy()
     }
 
     @io
@@ -194,7 +204,10 @@ impl[K: HashKey] Selection[K] {
     @io
     pub fn registered_count(self) -> i64 {
         if !self.live() { return 0 }
-        return unsafe { (*self.ptr).tokens.len() }
+        let state = self.take_inner() ?? { return 0 }
+        let count = state.tokens.len()
+        self.put_inner(move state)
+        return count
     }
 
     @io
@@ -210,7 +223,11 @@ impl[K: HashKey] Selection[K] {
             None => 0,
         }
         let mut graph = write
-        return graph.set_i64(self.source, token)
+        let changed = graph.set_i64(self.source, token)
+        if (graph.peek_i64(self.source) ?? 0) == token {
+            self.sync_selected_cache(token, key)
+        }
+        return changed
     }
 
     @io
@@ -225,7 +242,11 @@ impl[K: HashKey] Selection[K] {
         if let Some(tok) = self.lookup_token(key) {
             if current == tok {
                 let mut graph = write
-                return graph.set_i64(self.source, 0)
+                let changed = graph.set_i64(self.source, 0)
+                if (graph.peek_i64(self.source) ?? 0) == 0 {
+                    self.sync_selected_cache(0, None)
+                }
+                return changed
             }
         }
         return self.select(write, Some(key))
@@ -236,11 +257,14 @@ impl[K: HashKey] Selection[K] {
     @io
     pub fn retire_key(self, write: WriteCtx, key: K) -> bool {
         if !self.accepts(write) || write.is_in_compute_phase() { return false }
-        let tok = unsafe { (*self.ptr).tokens.remove(key) } ?? { return false }
-        let _ = unsafe { (*self.ptr).keys.remove(tok) }
+        let mut state = self.take_inner() ?? { return false }
+        let retired = state.retire_token(key)
+        self.put_inner(move state)
+        let tok = retired ?? { return false }
         let mut graph = write
         if (graph.peek_i64(self.source) ?? 0) == tok {
             let _ = graph.set_i64(self.source, 0)
+            self.sync_selected_cache(0, None)
         }
         return true
     }
@@ -248,12 +272,12 @@ impl[K: HashKey] Selection[K] {
     @io
     pub fn reset_keys(self, write: WriteCtx) -> bool {
         if !self.accepts(write) || write.is_in_compute_phase() { return false }
-        unsafe {
-            (*self.ptr).tokens.clear()
-            (*self.ptr).keys.clear()
-        }
+        let mut state = self.take_inner() ?? { return false }
+        state.reset_all()
+        self.put_inner(move state)
         let mut graph = write
         let _ = graph.set_i64(self.source, 0)
+        self.sync_selected_cache(0, None)
         return true
     }
 
@@ -262,7 +286,7 @@ impl[K: HashKey] Selection[K] {
     pub fn selected_key(self, track: TrackCtx) -> Option[K] {
         if !self.live() || !self.graph.matches_track(track) { return None }
         let token = track.get_i64(self.source) ?? { return None }
-        return self.lookup_key(token)
+        return self.lookup_selected_key_cached(token)
     }
 
     @io
@@ -270,7 +294,7 @@ impl[K: HashKey] Selection[K] {
     pub fn peek_selected(self, read: ReadCtx) -> Option[K] {
         if !self.live() || !self.graph.matches_read(read) { return None }
         let token = read.peek_i64(self.source) ?? { return None }
-        return self.lookup_key(token)
+        return self.lookup_selected_key_cached(token)
     }
 
     @io
@@ -278,7 +302,7 @@ impl[K: HashKey] Selection[K] {
     pub fn peek_selected_write(self, write: WriteCtx) -> Option[K] {
         if !self.accepts(write) { return None }
         let token = write.peek_i64(self.source) ?? { return None }
-        return self.lookup_key(token)
+        return self.lookup_selected_key_cached(token)
     }
 
     @io
@@ -286,9 +310,8 @@ impl[K: HashKey] Selection[K] {
     pub fn is_selected(self, track: TrackCtx, key: K) -> bool {
         if !self.live() || !self.graph.matches_track(track) { return false }
         let selected = track.get_i64(self.source) ?? { return false }
-        if selected <= 0 { return false }
-        let tok = self.lookup_token(key) ?? { return false }
-        return selected == tok
+        let cur = self.lookup_selected_key_cached(selected) ?? { return false }
+        return cur == key
     }
 
     @io
@@ -296,9 +319,8 @@ impl[K: HashKey] Selection[K] {
     pub fn peek_is_selected(self, read: ReadCtx, key: K) -> bool {
         if !self.live() || !self.graph.matches_read(read) { return false }
         let selected = read.peek_i64(self.source) ?? { return false }
-        if selected <= 0 { return false }
-        let tok = self.lookup_token(key) ?? { return false }
-        return selected == tok
+        let cur = self.lookup_selected_key_cached(selected) ?? { return false }
+        return cur == key
     }
 
     @io
@@ -306,9 +328,8 @@ impl[K: HashKey] Selection[K] {
     pub fn peek_is_selected_write(self, write: WriteCtx, key: K) -> bool {
         if !self.accepts(write) { return false }
         let selected = write.peek_i64(self.source) ?? { return false }
-        if selected <= 0 { return false }
-        let tok = self.lookup_token(key) ?? { return false }
-        return selected == tok
+        let cur = self.lookup_selected_key_cached(selected) ?? { return false }
+        return cur == key
     }
 
     @io
