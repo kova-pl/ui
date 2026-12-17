@@ -7,6 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+/* Kova uses fixed-argument C calls. Keep variadic formatting on the C side. */
+int32_t kova_pal_format_g(char* out, size_t capacity, double value, int32_t precision) {
+    if (!out || !capacity || precision < 0 || precision > 17) return -1;
+    return snprintf(out, capacity, "%.*g", (int)precision, value);
+}
 void* kova_pal_calloc(size_t nmemb, size_t size) { return calloc(nmemb, size); } void  kova_pal_free(void* ptr) { free(ptr); }
 void  kova_pal_fast_exit(int32_t code) { _Exit((int)code); } static uint8_t* read_stream_all(FILE* fp, size_t* out_len) {
 size_t cap = 4096, len = 0; uint8_t* buf = (uint8_t*)malloc(cap); if (!buf) return NULL; while (!feof(fp)) { if (len + 4096 > cap) {
