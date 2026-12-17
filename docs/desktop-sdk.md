@@ -22,6 +22,20 @@ a slow-source `AsyncClipboardService` snapshot read, on-demand
 `AccessibilityState.project_on_demand` `VirtualAX` projection, and an ordered
 per-window event queue.
 
+## Application components
+
+Start with [typed state and events](binding.md), [view constructors](view.md)
+and [background refresh](latest.md). The export manifest lists the supported
+symbols. Build a page with `x.ui.view` and `x.ui.binding`. Use `x.ui.refresh`
+for mount-bound requests. Hosts that need explicit delivery control can use
+`x.ui.latest` and `x.ui.task_owner` directly.
+
+The installed SDK test compiles the [inbox](../cmd/inbox/main.kova) and
+[desktop business process](../examples/business_desktop/main.kova) outside
+this checkout. It verifies stale replies, form edits and the visible range
+of a 100,000-row list using the process protocol. Native AppKit interaction
+is covered separately by `scripts/verify_business_desktop.py`.
+
 ## Reproduce
 
 Run from the UI checkout with locked Kova `0.5.0-breaking` (`c553379fedce012616b94531eed01b7945a6a616`, binary SHA-256 `9d603c94f306a626f90c0daee85d32a785aa491baa2565b679ac4135b3498b07`) on `PATH` (older `0.4.5` archive `653c414a...` fails on `SlotMap.insert_reserved` / float bitcast).
@@ -137,6 +151,6 @@ Out-of-tree flagship applications (such as `notebook` Dual-Engine `CodeTextEngin
 ## Downstream dependency manifest & rollback
 
 * **Headless App SDK consumers (`KOV-1720`)**: depend only on the 3-file headless closure inside `desktop-sdk/` (`x/app/scope.kova`, `x/app/supervisor.kova`, `x/app/handoff.kova`) with zero `x.ui.*`, `x.infra.*`, `x.pal.*`, renderer, window, or GPU dependencies (`examples/desktop_sdk/headless_app_sdk_consumer.kova`). `OwnedReply` is the `@unique` byte-handoff primitive and does not require Native typed RPC serialization. Note honestly that lacking renderer/window/GPU dependencies does **not** imply browser/Wasm compatibility: `x.app.scope` and `x.app.supervisor` depend on `std.task` (`TaskScope`/`TaskMgr`) and host runtime threading/cancellation semantics that differ on Web/Wasm hosts.
-* **Kova model consumers**: depend only on the installed `desktop-sdk/` directory (`contracts/desktop-sdk-v1.json` + 91 `.kova` package files and 3 license files = 95 install entries, including the headless App SDK closure `x.app.{scope,supervisor,handoff}`, `x.ui.theme.palette`, `x.ui.paragraph_shaper`, all 10 `x.ui.surfaces.*` modules, and all 7 `x.ui.agent_views.*` modules).
+* **Kova model consumers**: depend only on the installed `desktop-sdk/` directory (`contracts/desktop-sdk-v1.json` + 102 `.kova` package files and 3 license files = 106 install entries, including the headless App SDK closure `x.app.{scope,supervisor,handoff}`, `x.ui.theme.palette`, `x.ui.paragraph_shaper`, 14 `x.ui.surfaces.*` modules, and 7 `x.ui.agent_views.*` modules).
 * **Native link consumers**: depend on `KovaDesktopConfig.cmake` (`KovaUI::Desktop`), `KOVA_SDK_DIR`, and platform libraries declared in `contracts/desktop-sdk-v1.json` (`pangocairo>=1.50` + `gtk4` on Linux; `Cocoa`/`CoreText`/`QuartzCore`/`IOSurface` on macOS; `Direct2D`/`DirectWrite`/`DComp`/`IMM32` on Windows; optional `libwebp`).
 * **Rollback**: `kova_ui_host_abi.h` SHA-256 remains frozen at `ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`. Reverting `feat/kov-1658-rich-surfaces-wave-a` to `68a2275` cleanly restores the 43-entry `KOV-1620` baseline without ABI breaks.

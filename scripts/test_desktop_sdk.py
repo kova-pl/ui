@@ -11,6 +11,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = Path('contracts/desktop-sdk-v1.json')
+INBOX = Path('cmd/inbox/main.kova')
+BUSINESS_MAIN = Path('examples/business_desktop/main.kova')
+BUSINESS_ACTIVITY = Path('examples/business_desktop/activity.kova')
 SAMPLE = ROOT / 'examples/desktop_sdk/main.kova'
 HEADLESS_APP_SDK_SAMPLE = ROOT / 'examples/desktop_sdk/headless_app_sdk_consumer.kova'
 PAINT_SAMPLE = ROOT / 'examples/desktop_sdk/paint_consumer.kova'
@@ -104,6 +107,14 @@ def audit():
             except ValueError as e:
                 raise ValueError(f'{file}: {e}') from e
     packages = metadata['packages']
+    public_only((ROOT / INBOX).read_text(), packages)
+    # Business code may import its own modules. Audit each one against the
+    # installed contract and resolve only exports present in consumer sources.
+    activity = (ROOT / BUSINESS_ACTIVITY).read_text()
+    public_only(activity, packages)
+    module = re.search(r'^package (examples\.\S+)', activity, re.M)[1]
+    exports = re.findall(r'^pub (?:struct|enum|fn|type|const|trait) (\w+)', activity, re.M)
+    public_only((ROOT / BUSINESS_MAIN).read_text(), {**packages, module: exports})
     headless_pkg_set = set(EXPECTED_HEADLESS_PACKAGES)
     headless_text = HEADLESS_APP_SDK_SAMPLE.read_text(encoding='utf8')
     public_only(headless_text, packages)
@@ -226,12 +237,41 @@ def _run_headless_isolated_consumer(compiler, directory, sample_path, expected_m
         print(f'[headless-isolated] {res.stdout.strip()}')
 
 
+def _run_business_consumers(compiler, directory):
+    """Use only installed files and application sources, without checkout imports."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / 'downstream'
+        shutil.copytree(directory, root)
+        for rel in (INBOX, BUSINESS_MAIN, BUSINESS_ACTIVITY):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / rel, root / rel)
+
+        def drive(source, commands):
+            binary = root / source.parent.name
+            subprocess.run([compiler, 'build', str(source), '--verify-llvm', '-o', str(binary)],
+                           cwd=root, check=True, timeout=180)
+            return subprocess.run([str(binary)], input=commands, text=True, cwd=root, check=True,
+                                  stdout=subprocess.PIPE, timeout=60).stdout.splitlines()
+
+        lines = drive(INBOX, '7x4\n28\nq\n')
+        assert [s.strip() for s in lines if s.startswith('  Unread')] == [
+            'Unread  0', 'Unread  0', 'Unread  4', 'Unread  8'
+        ], lines
+        lines = drive(BUSINESS_MAIN, 'edit\nRosa\nsave\nquit\n')
+        frames = [line.split() for line in lines if line.startswith('frame ')]
+        assert [f[1] for f in frames] == ['0', '1', '2'], frames
+        assert all(int(f[-1]) == 100000 and 0 < int(f[4]) - int(f[3]) < 100 for f in frames), frames
+        assert 'Unsaved changes' in lines and 'Saved · Rosa' in lines, lines
+        print('Installed SDK verified for inbox and desktop business process')
+
+
 def run(directory, paths, compiler):
     actual = {p.relative_to(directory) for p in directory.rglob('*') if p.is_file()}
     assert actual == paths, actual ^ paths
     for name in paths:
         assert (directory / name).read_bytes() == (ROOT / name).read_bytes(), name
     assert not any(p.is_symlink() for p in directory.rglob('*'))
+    _run_business_consumers(compiler, directory)
     _run_headless_isolated_consumer(
         compiler, directory, HEADLESS_APP_SDK_SAMPLE,
         'desktop-sdk.v1 headless_app_sdk_consumer PASS (KOV-1720)',
