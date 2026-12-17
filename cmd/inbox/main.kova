@@ -2,10 +2,9 @@
 package main
 
 import std.io.{BufReader, Stdin, stdin}
-import std.task.{TaskMgr, monotonic_now_ns}
-import std.time.{Deadline}
 import x.ui.{ReactiveGraph, WriteCtx}
-import x.ui.async_badge.{AsyncBadge, CountSource}
+import x.ui.latest.{Latest}
+import x.ui.task_owner.{OwnerJob}
 import x.ui.notice_tree.{NoticeTree, NoticeNode}
 import x.ui.subscription_owner.{SubscriptionCallbackAction, SubscriptionOwnerGroup}
 
@@ -23,33 +22,23 @@ impl NoticeNode for Unread {
 
 // The terminal feeds a local mailbox snapshot. Only this value is sent.
 struct Snapshot { unread: i64 }
-impl CountSource for Snapshot {
+impl OwnerJob for Snapshot {
+    type Output = i64
     @io
-    fn load(self, key: i64) -> Option[i64] {
-        if key != 1 { return None }
+    fn run(move self) -> Option[i64] {
         return Some(self.unread)
     }
 }
 
-// A line is one frame on this terminal host. It has a dedicated pool so
-// waiting here never blocks unrelated application tasks.
-@io
-fn finish_frame(mut badge: AsyncBadge, workers: TaskMgr) -> void {
-    let pending = badge.in_flight()
-    if pending == 0 { return }
-    let ready = workers.join(Deadline.at_ns(monotonic_now_ns() + 5000000000))
-    assert_msg(ready, "mailbox worker timeout")
-    let _ = badge.pump(pending)
-    assert_eq(badge.in_flight(), 0)
-}
+// Only the terminal host waits for an entire line. Graphical hosts use frame.
+const max_pending = 8
+const timeout_ns = 5000000000
 
 @io
 fn panel(move write: WriteCtx) -> void {
     let mut ui = write
-    let workers = TaskMgr.isolated(2, 8)
-    defer workers.destroy()
-    let mut badge = AsyncBadge.new(1, 1)
-    defer badge.drop()
+    let mut jobs = Latest[i64].new(2, max_pending)
+    defer jobs.destroy()
     let mut tree = NoticeTree.new()
     defer tree.drop()
     let mut input = BufReader[Stdin].new(stdin(), 128)
@@ -77,7 +66,7 @@ fn panel(move write: WriteCtx) -> void {
             break
         }
 
-        let id = badge.mount(0)
+        let id = jobs.mount(0)
         let title: dyn NoticeNode = Inbox { title: "Inbox" }
         let root = tree.mount(0, move title)
         let row: dyn NoticeNode = Unread { }
@@ -94,17 +83,19 @@ fn panel(move write: WriteCtx) -> void {
             if key >= 48 && key <= 57 {
                 // A completed worker still owns a reply until the UI pumps it.
                 // Bound pending replies even when stdin never sends a newline.
-                if badge.in_flight() >= 8 { finish_frame(mut badge, workers) }
+                if jobs.pending() >= max_pending {
+                    assert_msg(jobs.settle(timeout_ns), "mailbox worker timeout")
+                }
                 // "7x4" retires the old request before the UI can consume it.
                 let next = builtin.lossy_to[i64](key) - 48
-                if !badge.refresh(id, workers, Snapshot { unread: next }) {
+                if !jobs.run_latest(id, Snapshot { unread: next }) {
                     println("Inbox busy. Retry on the next line.")
                 }
                 continue
             }
-            if key != 10 || badge.in_flight() == 0 { continue }
-            finish_frame(mut badge, workers)
-            let value = badge.value(id) ?? -1
+            if key != 10 || jobs.pending() == 0 { continue }
+            assert_msg(jobs.settle(timeout_ns), "mailbox worker timeout")
+            let value = jobs.value(id) ?? -1
             let _ = ui.set_i64(count, value)
             let _ = ui.flush_frame()
             println(tree.render(ui.peek_i64(display) ?? -1))
@@ -121,12 +112,12 @@ fn panel(move write: WriteCtx) -> void {
         assert(ui.active_bindings() == baseline)
         assert(ui.active_owners() == owners)
         assert(ui.active_nodes() == nodes)
-        let retired = badge.unmount(id)
+        let retired = jobs.unmount(id)
         let removed = tree.remove(root)
         assert(retired && removed)
         assert_eq(tree.len(), 0)
     }
-    finish_frame(mut badge, workers)
+    assert_msg(jobs.settle(timeout_ns), "mailbox worker timeout")
 }
 
 @io
