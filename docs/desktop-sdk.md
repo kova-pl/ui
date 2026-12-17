@@ -38,7 +38,7 @@ is covered separately by `scripts/verify_business_desktop.py`.
 
 ## Reproduce
 
-Run from the UI checkout with locked Kova `0.5.1-dev-u18` (`7d5c8d90f5df890df5362dd8c044feaa13cd21a2`, binary SHA-256 `79d3df1b66f4293e012687669249c5650ffdc72eaca8ad90edb863fdd6e70906`) on `PATH` (older `0.4.5` archive `653c414a...` fails on `SlotMap.insert_reserved` / float bitcast).
+Run from the UI checkout with locked Kova `0.5.1-dev-u18` (`99ddb2f5b4baff5034420d7af470e29b154892fd`, binary SHA-256 `79d3df1b66f4293e012687669249c5650ffdc72eaca8ad90edb863fdd6e70906`) on `PATH` (older `0.4.5` archive `653c414a...` fails on `SlotMap.insert_reserved` / float bitcast).
 
 ```sh
 python3 scripts/test_desktop_sdk.py

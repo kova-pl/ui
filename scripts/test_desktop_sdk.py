@@ -91,7 +91,7 @@ def audit():
     assert metadata['id'] == 'kova.ui.desktop.v1' and metadata['host_abi'] == 1
     assert metadata.get('schema_version') == '1.3'
     assert metadata.get('tested_kova') == '0.5.1-dev-u18'
-    assert metadata.get('compiler_revision') == '7d5c8d90f5df890df5362dd8c044feaa13cd21a2'
+    assert metadata.get('compiler_revision') == '99ddb2f5b4baff5034420d7af470e29b154892fd'
     assert metadata.get('compiler_binary_sha256') == '79d3df1b66f4293e012687669249c5650ffdc72eaca8ad90edb863fdd6e70906'
     assert set(metadata.get('families', ())) == REQUIRED_FAMILIES
     header = ROOT / 'include/kova/ffi/kova_ui_host_abi.h'

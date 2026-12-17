@@ -27,7 +27,7 @@ source revision, not a published SDK. The macOS arm64 hash is for the Release
 stage-3 executable after `scripts/verify_bootstrap.sh`. Install the SDK from
 that checkout and copy `build/kova-stage3` to its `bin/kova` to reproduce it.
 
-Use the locked `kova 0.5.1-dev-u18` (`stage1 self-hosted`, commit `7d5c8d90f5df890df5362dd8c044feaa13cd21a2`,
+Use the locked `kova 0.5.1-dev-u18` (`stage1 self-hosted`, commit `99ddb2f5b4baff5034420d7af470e29b154892fd`,
 binary SHA-256 `79d3df1b66f4293e012687669249c5650ffdc72eaca8ad90edb863fdd6e70906`, UI baseline
 `3e60940fa1f2a023e7bfbc8a2f1bee21118a87ac`, frozen Host ABI v1 `ebdd1dfb68cebe7ec2d2c67bccedd1a231ed203d8b6ce679e9ea57c8d354d702`)
 compiler and SDK. Older `0.4.5` archives (`653c414a...`) are incompatible and fail on `SlotMap.insert_reserved` and
@@ -121,7 +121,7 @@ edit latency only from instrumented runs with the workload and build ID.
 ## Desktop Build & Verification
 
 Run the desktop build from the repository root with the locked Kova SDK
-(`kova 0.5.1-dev-u18` @ `7d5c8d90f5df890df5362dd8c044feaa13cd21a2`, binary SHA-256
+(`kova 0.5.1-dev-u18` @ `99ddb2f5b4baff5034420d7af470e29b154892fd`, binary SHA-256
 `79d3df1b66f4293e012687669249c5650ffdc72eaca8ad90edb863fdd6e70906`; older `0.4.5` archive `653c414a...`
 fails on `SlotMap.insert_reserved` / float bitcast). Keep the compiler and SDK on the same version.
 
