@@ -17,7 +17,7 @@ Exercises:
        (`precision == "file"`, `span_precision == "fallback"`).
      - `dev.replay` fresh-mount verification without mutating the live session journal.
   2. Native `kova_ui_dev_host` CDP verification (when host binary path is passed):
-     - `DOM.getDocument(withMetadata=True)` -> single-node update -> `DOM.getDocument(since_state_revision=...)`
+     - `DOM.getDocument(withMetadata=True)` -> button click -> `DOM.getDocument(since_state_revision=...)`
        returns `baseline == False` and only the changed node(s) (`unchanged_count > 0`, `len(nodes) < total_nodes`).
      - `KovaDev.recordDirtyRenderSample(lastChangeId=..., signalName=...)` ->
        `KovaDev.getRenderDiagnostics` returns `slowestChangeId`, `lastChangeId`, `signalName`, and `provenance`.
@@ -300,15 +300,27 @@ fn main() -> i64 { return 0 }
             assert total_nodes >= 2 and len(full["nodes"]) == total_nodes, full
             rev0 = full["state_revision"]
 
-            # Trigger a single-node state mutation via real CDP input click on button
-            btn_node = next((n for n in full["nodes"] if n.get("box")), full["nodes"][0])
+            # The first box is the root. Clicking it produces an empty diff.
+            def named(name):
+                for n in full["nodes"]:
+                    attrs = n["node"]["attributes"]
+                    if dict(zip(attrs[::2], attrs[1::2])).get("data-kova-name") == name:
+                        return n
+                raise AssertionError(f"missing control {name}")
+
+            btn_node = named("IncrementButton")
+            label = named("IncrementLabel")
             box = btn_node["box"]
             cx, cy = box[0] + box[2] / 2.0, box[1] + box[3] / 2.0
             sess._cdp_call("Input.dispatchMouseEvent", {"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1})
             sess._cdp_call("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1})
 
             inc = sess._cdp_call("DOM.getDocument", {"since_state_revision": rev0})
-            assert inc["baseline"] is False, inc
+            assert inc["baseline"] is False and inc["state_revision"] > rev0, inc
+            changed = {n["id"]: n["node"] for n in inc["nodes"]}
+            assert btn_node["id"] in changed, inc
+            assert changed[label["id"]]["nodeValue"] == "Clicks: 1", inc
+            assert len(changed) + inc["unchanged_count"] == total_nodes, inc
             assert inc["total_nodes"] == total_nodes, inc
             assert inc["unchanged_count"] > 0 and len(inc["nodes"]) < total_nodes, inc
 
@@ -319,7 +331,7 @@ fn main() -> i64 { return 0 }
                 "KovaDev.recordDirtyRenderSample",
                 {
                     "backendNodeId": nid,
-                    "instanceId": "btn_primary",
+                    "instanceId": "inst_btn_increment",
                     "paintInvalidationReason": "ReactiveSignalMutated",
                     "lastChangeId": 77,
                     "signalName": "counter.value",
