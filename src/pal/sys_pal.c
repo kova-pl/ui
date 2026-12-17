@@ -3,15 +3,14 @@
 #endif
 #include "kova/pal/kova_sys_pal.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-/* Kova uses fixed-argument C calls. Keep variadic formatting on the C side. */
 int32_t kova_pal_format_g(char* out, size_t capacity, double value, int32_t precision) {
-    if (!out || !capacity || precision < 0 || precision > 17) return -1;
-    return snprintf(out, capacity, "%.*g", (int)precision, value);
-}
+return snprintf(out, capacity, "%.*g", (int)precision, value); }
 void* kova_pal_calloc(size_t nmemb, size_t size) { return calloc(nmemb, size); } void  kova_pal_free(void* ptr) { free(ptr); }
 void  kova_pal_fast_exit(int32_t code) { _Exit((int)code); } static uint8_t* read_stream_all(FILE* fp, size_t* out_len) {
 size_t cap = 4096, len = 0; uint8_t* buf = (uint8_t*)malloc(cap); if (!buf) return NULL; while (!feof(fp)) { if (len + 4096 > cap) {
@@ -28,9 +27,7 @@ size_t got = fread(buf + len, 1, 4096, fp); len += got; if (got == 0) break; } b
 #pragma comment(lib, "ws2_32.lib")
 #endif
 #include <direct.h>
-#include <fcntl.h>
 #include <io.h>
-#include <sys/stat.h>
 #include <wchar.h>
 static void pal_init_binary_stdio(void) { (void)_set_fmode(_O_BINARY); (void)_setmode(_fileno(stdin), _O_BINARY);
 (void)_setmode(_fileno(stdout), _O_BINARY); (void)_setmode(_fileno(stderr), _O_BINARY); }
@@ -288,13 +285,11 @@ int unsetenv(const char* name) { if (!name || !*name) return -1; return _putenv_
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
