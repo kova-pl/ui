@@ -98,14 +98,20 @@ let component = HybridComponent[Meter] {
 ## Moving results and draining work
 
 Use [OwnedReply](../x/app/handoff.kova) for byte results. Construct an
-independent buffer with `from_text`, or call `copy_from` while the source
+independent buffer with `from_text`, or call `OwnedReply.copy_from(bytes.as_slice(), budget)` while the source
 Arena is still live. Pass an ancestor as the destination of `transfer`.
 The call consumes its input on success and failure. Destroy the successful
 reply once. The per-transfer limit covers that payload only. The producer
 still owes a final receipt. See [the Arena test](../tests/pure_kova/test_handoff.kova).
 
 Use [Supervisor](../x/app/supervisor.kova) for batches attached to a
-TaskMgr. Give each independently drained group its own scope. Reserve slots
+TaskMgr. Give each independently drained group its own scope. Implement
+`SupervisorJob` with `@io fn run(move self) -> void` on a `Send` record.
+Call `supervisor.spawn(bytes, external, move job)`. Admission consumes the
+job even on failure, so cleanup cannot depend on `run` being called.
+Keep borrowed synchronization handles valid through join. Perform all
+scope transitions on the owner loop. See the [headless example](../examples/desktop_sdk/headless_app_sdk_consumer.kova).
+Reserve slots
 and estimated bytes before spawning. A failed spawn releases both. Inspect
 job state by handle and read group totals through `usage()`. Publish through
 `claim` before joining. A join closes the owner and waits for the batch.
