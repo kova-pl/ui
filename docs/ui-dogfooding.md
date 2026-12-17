@@ -44,7 +44,8 @@ RefreshHost 的结果需满足 Bindable、Send 和 Copy，不能把任意拥有�
 export KOVA_BIN="$KOVA_SDK_DIR/bin/kova"
 export PATH="$KOVA_SDK_DIR/bin:$PATH"
 python3 scripts/check_kova_packages.py "$KOVA_BIN"
-kova build --release -Dbusiness=true -Dinbox=true -Ddesktopsdk=true
+kova build --release -Dbusiness=true -Dinbox=true
+kova build --release -Ddesktopsdk=true
 python3 scripts/test_desktop_sdk.py --installed kova-out/desktop-sdk
 python3 scripts/verify_ui_inbox.py "$KOVA_BIN"
 kova run tests/pure_kova/test_public_filter.kova --verify-llvm --sanitize=mem
