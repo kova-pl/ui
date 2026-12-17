@@ -1,0 +1,355 @@
+//! Keyed single-selection sugar over `ReactiveGraph` sparse `SelectorHandle` buckets.
+//! Maps any `HashKey` business key `K` to a monotonic non-zero `i64` token (`0` = none)
+//! so selection switches invalidate ONLY the outgoing and incoming key bindings (`O(1)`).
+//! Retired keys never reuse tokens, preventing stale `Rx[bool].selected` bindings from
+//! matching a deleted and re-inserted key.
+
+package x.ui.selection
+
+import std.collections.{HashKey, HashMap}
+import std.mem.{ArenaMgr, ArenaRef, ByteSize}
+import x.ui.{
+    BindingHandle, BindingSlot, BindingSource, OwnerHandle, ReadCtx, Rx,
+    SelectorHandle, SignalHandle, TrackCtx, UiKey, WriteCtx,
+}
+import x.ui.effects.{io}
+import x.ui.store.{StoreGraphIdentity}
+
+struct SelectionInner[K] {
+    tokens: HashMap[K, i64],
+    keys: HashMap[i64, K],
+    next_token: i64,
+}
+
+impl[K: HashKey] SelectionInner[K] {
+    fn lookup_token(self, key: K) -> Option[i64] {
+        let entry = self.tokens.get(key) ?? { return None }
+        return Some(entry[0])
+    }
+
+    fn lookup_key(self, token: i64) -> Option[K] {
+        let entry = self.keys.get(token) ?? { return None }
+        return Some(entry[0])
+    }
+
+    fn ensure_token(mut self, key: K) -> Option[i64] {
+        if let Some(existing) = self.tokens.get(key) {
+            return Some(existing[0])
+        }
+        let token = self.next_token
+        let next = token.checked_add(1) ?? { return None }
+        self.next_token = next
+        let _ = self.tokens.insert(key, { let __cp = token; __cp })
+        let _ = self.keys.insert(token, key)
+        return Some(token)
+    }
+}
+
+@thread_bound
+pub struct Selection[K] {
+    graph: StoreGraphIdentity,
+    lifetime: Option[ArenaRef[SelectionInner[K]]],
+    arena: ArenaMgr,
+    ptr: *mut SelectionInner[K],
+    owner: OwnerHandle,
+    source: SignalHandle,
+    selector: SelectorHandle,
+}
+
+impl[K: HashKey] Selection[K] {
+    @io
+    @no_suspend
+    fn live(self) -> bool {
+        let marker = self.lifetime ?? { return false }
+        return marker.is_valid()
+    }
+
+    @io
+    @no_suspend
+    fn accepts(self, write: WriteCtx) -> bool {
+        return self.live() && write.graph_is_live() && self.graph.matches_write(write) &&
+            write.owner_is_live(self.owner)
+    }
+
+    fn lookup_token(self, key: K) -> Option[i64] {
+        if !self.live() { return None }
+        return unsafe { (*self.ptr).lookup_token(key) }
+    }
+
+    fn lookup_key(self, token: i64) -> Option[K] {
+        if token <= 0 || !self.live() { return None }
+        return unsafe { (*self.ptr).lookup_key(token) }
+    }
+
+    fn ensure_token(self, key: K) -> Option[i64] {
+        if !self.live() { return None }
+        return unsafe { (*self.ptr).ensure_token(key) }
+    }
+
+    @io
+    pub fn create(write: WriteCtx) -> Selection[K] {
+        let mut graph = write
+        assert_msg(graph.graph_is_live() && !graph.is_in_compute_phase(), "selection requires a live graph outside compute")
+        let previous = graph.current_owner()
+        let owner = graph.push_owner()
+        defer { graph.restore_owner(previous) }
+        let identity = StoreGraphIdentity.capture(graph)
+        let source = graph.create_i64(0)
+        let selector = graph.create_selector(source)
+        let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](sizeof[SelectionInner[K]]() + 4096)))
+        let r = ArenaRef[SelectionInner[K]].new(arena) ?? {
+            assert(false)
+            return Selection[K] {
+                graph: identity,
+                lifetime: None,
+                arena: arena,
+                ptr: unsafe { ptr.from_addr[*mut SelectionInner[K]](0) },
+                owner: owner,
+                source: source,
+                selector: selector,
+            }
+        }
+        let p = unsafe { ptr.from_addr[*mut SelectionInner[K]](r.address()) }
+        unsafe {
+            *p = SelectionInner[K] {
+                tokens: HashMap[K, i64].new(),
+                keys: HashMap[i64, K].new(),
+                next_token: 1,
+            }
+        }
+        return Selection[K] {
+            graph: identity,
+            lifetime: Some(r),
+            arena: arena,
+            ptr: p,
+            owner: owner,
+            source: source,
+            selector: selector,
+        }
+    }
+
+    @io
+    pub fn create_under(write: WriteCtx, parent: OwnerHandle) -> Option[Selection[K]] {
+        let mut graph = write
+        if !graph.graph_is_live() || graph.is_in_compute_phase() || !graph.owner_is_live(parent) {
+            return None
+        }
+        let previous = graph.current_owner()
+        let owner = graph.push_owner_under(parent) ?? { return None }
+        defer { graph.restore_owner(previous) }
+        let identity = StoreGraphIdentity.capture(graph)
+        let source = graph.create_i64(0)
+        let selector = graph.create_selector(source)
+        let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](sizeof[SelectionInner[K]]() + 4096)))
+        let r = ArenaRef[SelectionInner[K]].new(arena) ?? {
+            assert(false)
+            return None
+        }
+        let p = unsafe { ptr.from_addr[*mut SelectionInner[K]](r.address()) }
+        unsafe {
+            *p = SelectionInner[K] {
+                tokens: HashMap[K, i64].new(),
+                keys: HashMap[i64, K].new(),
+                next_token: 1,
+            }
+        }
+        return Some(Selection[K] {
+            graph: identity,
+            lifetime: Some(r),
+            arena: arena,
+            ptr: p,
+            owner: owner,
+            source: source,
+            selector: selector,
+        })
+    }
+
+    @io
+    pub fn destroy(self, write: WriteCtx) -> void {
+        let mut graph = write
+        if !self.live() || !graph.graph_is_live() || !self.graph.matches_write(graph) { return }
+        assert(!graph.is_in_compute_phase())
+        let _ = graph.dispose_owner(self.owner)
+        if builtin.addr(self.ptr) != 0 {
+            unsafe { builtin.drop_in_place[SelectionInner[K]](*self.ptr) }
+        }
+        self.arena.destroy()
+    }
+
+    @io
+    @no_suspend
+    pub fn is_live(self, write: WriteCtx) -> bool {
+        return self.accepts(write)
+    }
+
+    @no_suspend
+    pub fn owner(self) -> OwnerHandle { return self.owner }
+
+    @no_suspend
+    pub fn signal_handle(self) -> SignalHandle { return self.source }
+
+    @no_suspend
+    pub fn selector_handle(self) -> SelectorHandle { return self.selector }
+
+    @io
+    pub fn registered_count(self) -> i64 {
+        if !self.live() { return 0 }
+        return unsafe { (*self.ptr).tokens.len() }
+    }
+
+    @io
+    pub fn token_for(self, key: K) -> Option[i64] {
+        return self.lookup_token(key)
+    }
+
+    @io
+    pub fn select(self, write: WriteCtx, key: Option[K]) -> bool {
+        if !self.accepts(write) || write.is_in_compute_phase() { return false }
+        let token = match key {
+            Some(value) => self.ensure_token(value) ?? { return false },
+            None => 0,
+        }
+        let mut graph = write
+        return graph.set_i64(self.source, token)
+    }
+
+    @io
+    pub fn clear(self, write: WriteCtx) -> bool {
+        return self.select(write, None)
+    }
+
+    @io
+    pub fn toggle(self, write: WriteCtx, key: K) -> bool {
+        if !self.accepts(write) || write.is_in_compute_phase() { return false }
+        let current = write.peek_i64(self.source) ?? 0
+        if let Some(tok) = self.lookup_token(key) {
+            if current == tok {
+                let mut graph = write
+                return graph.set_i64(self.source, 0)
+            }
+        }
+        return self.select(write, Some(key))
+    }
+
+    /// Retires `key`'s selection token so any stale `Rx[bool].selected` binding stays false
+    /// even if the same business key `K` is later re-inserted and re-selected.
+    @io
+    pub fn retire_key(self, write: WriteCtx, key: K) -> bool {
+        if !self.accepts(write) || write.is_in_compute_phase() { return false }
+        let tok = unsafe { (*self.ptr).tokens.remove(key) } ?? { return false }
+        let _ = unsafe { (*self.ptr).keys.remove(tok) }
+        let mut graph = write
+        if (graph.peek_i64(self.source) ?? 0) == tok {
+            let _ = graph.set_i64(self.source, 0)
+        }
+        return true
+    }
+
+    @io
+    pub fn reset_keys(self, write: WriteCtx) -> bool {
+        if !self.accepts(write) || write.is_in_compute_phase() { return false }
+        unsafe {
+            (*self.ptr).tokens.clear()
+            (*self.ptr).keys.clear()
+        }
+        let mut graph = write
+        let _ = graph.set_i64(self.source, 0)
+        return true
+    }
+
+    @io
+    @no_suspend
+    pub fn selected_key(self, track: TrackCtx) -> Option[K] {
+        if !self.live() || !self.graph.matches_track(track) { return None }
+        let token = track.get_i64(self.source) ?? { return None }
+        return self.lookup_key(token)
+    }
+
+    @io
+    @no_suspend
+    pub fn peek_selected(self, read: ReadCtx) -> Option[K] {
+        if !self.live() || !self.graph.matches_read(read) { return None }
+        let token = read.peek_i64(self.source) ?? { return None }
+        return self.lookup_key(token)
+    }
+
+    @io
+    @no_suspend
+    pub fn peek_selected_write(self, write: WriteCtx) -> Option[K] {
+        if !self.accepts(write) { return None }
+        let token = write.peek_i64(self.source) ?? { return None }
+        return self.lookup_key(token)
+    }
+
+    @io
+    @no_suspend
+    pub fn is_selected(self, track: TrackCtx, key: K) -> bool {
+        if !self.live() || !self.graph.matches_track(track) { return false }
+        let selected = track.get_i64(self.source) ?? { return false }
+        if selected <= 0 { return false }
+        let tok = self.lookup_token(key) ?? { return false }
+        return selected == tok
+    }
+
+    @io
+    @no_suspend
+    pub fn peek_is_selected(self, read: ReadCtx, key: K) -> bool {
+        if !self.live() || !self.graph.matches_read(read) { return false }
+        let selected = read.peek_i64(self.source) ?? { return false }
+        if selected <= 0 { return false }
+        let tok = self.lookup_token(key) ?? { return false }
+        return selected == tok
+    }
+
+    @io
+    @no_suspend
+    pub fn peek_is_selected_write(self, write: WriteCtx, key: K) -> bool {
+        if !self.accepts(write) { return false }
+        let selected = write.peek_i64(self.source) ?? { return false }
+        if selected <= 0 { return false }
+        let tok = self.lookup_token(key) ?? { return false }
+        return selected == tok
+    }
+
+    @io
+    pub fn selected_rx(self, write: WriteCtx, key: K) -> Option[Rx[bool]] {
+        if !self.accepts(write) { return None }
+        let selected = write.peek_i64(self.source) ?? { return None }
+        let token = self.ensure_token(key) ?? { return None }
+        return Some(Rx[bool].selected(self.selector, UiKey.Signed(token), selected == token))
+    }
+
+    @io
+    pub fn selected_rx_read(self, read: ReadCtx, key: K) -> Option[Rx[bool]] {
+        if !self.live() || !self.graph.matches_read(read) { return None }
+        let selected = read.peek_i64(self.source) ?? { return None }
+        let token = self.ensure_token(key) ?? { return None }
+        return Some(Rx[bool].selected(self.selector, UiKey.Signed(token), selected == token))
+    }
+
+    @io
+    pub fn bind_selected(
+        self,
+        write: WriteCtx,
+        key: K,
+        target_ui_node: u32,
+        prop_id: u32,
+        dirty_tier: u8,
+        callback: fn(BindingSlot, bool, i64) -> void,
+        ctx: i64,
+    ) -> Option[BindingHandle] {
+        let rx = self.selected_rx(write, key) ?? { return None }
+        let mut graph = write
+        return match rx.binding {
+            .Selected(selector, ui_key) => graph.bind_bool(
+                BindingSource.Selected { selector: selector, key: ui_key },
+                target_ui_node,
+                prop_id,
+                dirty_tier,
+                callback,
+                ctx,
+            ),
+            _ => None,
+        }
+    }
+}
