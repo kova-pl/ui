@@ -41,3 +41,17 @@ allocation domain of a retained node or handler alive while it is used.
 
 Run `kova run tests/pure_kova/test_view_constructors.kova --verify-llvm --sanitize=mem`
 to check nested children, field values and event dispatch.
+
+## Mounted and exported views
+
+In [Showcase](../examples/showcase/main.kova), `showcase_view` accepts
+`Rx` properties and actions. The mounted version creates typed state via
+`UiScope.mount`, calls `state.rx()`, and binds actions with
+`scope.action` or `scope.input`. A deferred `scope.close()` invalidates
+all those actions, including callbacks retained by the host. The native
+preview invokes one such callback after closing the scope but before
+destroying the graph.
+
+The exported `@x.ui.view` entry still uses `SignalHandle` fields in its
+wire schema and named callbacks for host linkage. These details belong to
+that adapter. A native page can use the typed bindings directly.
