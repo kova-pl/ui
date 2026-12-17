@@ -2,6 +2,22 @@
 
 ## 业务页面
 
+`jobs.bind(scope, initial)` 返回 `Refresh[T]`。把提交逻辑提取成函数时可以按下面的签名传参。调用方写 `submit_filter(mut jobs, target, scope, request)`，并在接收成功后清除请求。完整的[独立消费测试](../tests/pure_kova/test_public_filter.kova)演示了用户提交后继续编辑、请求合并和卸载重挂。
+
+```kova
+@io
+fn submit_filter(mut jobs: RefreshHost[i64], target: Refresh[i64],
+                 scope: UiScope, request: State[String]) -> bool {
+    let filter = scope.read(request.signal()) ?? ""
+    if filter == "" { return false }
+    if !jobs.run_latest(target, Fetch { filter: filter }) { return false }
+    clear(scope, request)
+    return true
+}
+```
+
+## 最小可运行示例
+
 常规图形页面用 `RefreshHost` 将异步结果写回 [UiScope](binding.md) 的类型化状态。下面是可运行的完整程序，输出 `Unread 42`。可在 UI 仓库新建一个目录，将示例保存为其中的 `main.kova`，然后在仓库根目录执行 `kova run 目录名/main.kova --verify-llvm`。
 
 按钮事件只表达请求。宿主在事件结束后通过 `scope.read(requested.signal())` 读取请求标记并提交任务，成功后才清除标记。这里用布尔状态合并同一帧内的多次点击。若需携带不同参数，可以保存最后一次输入和一个待提交标记。拒收后保留标记并在下一帧创建新作业，不能再次移交已经被消费的作业。

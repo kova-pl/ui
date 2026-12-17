@@ -13,6 +13,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = Path('contracts/desktop-sdk-v1.json')
 INBOX = Path('cmd/inbox/main.kova')
+FILTER = Path('tests/pure_kova/test_public_filter.kova')
 BUSINESS_MAIN = Path('examples/business_desktop/main.kova')
 BUSINESS_ACTIVITY = Path('examples/business_desktop/activity.kova')
 SAMPLE = ROOT / 'examples/desktop_sdk/main.kova'
@@ -248,17 +249,18 @@ def _run_business_consumers(compiler, directory):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / 'downstream'
         shutil.copytree(directory, root)
-        for rel in (INBOX, BUSINESS_MAIN, BUSINESS_ACTIVITY):
+        for rel in (INBOX, FILTER, BUSINESS_MAIN, BUSINESS_ACTIVITY):
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / rel, root / rel)
 
         def drive(source, commands):
-            binary = root / source.parent.name
+            binary = root / (source.stem if source == FILTER else source.parent.name)
             subprocess.run([compiler, 'build', str(source), '--verify-llvm', '-o', str(binary)],
                            cwd=root, check=True, timeout=180)
             return subprocess.run([str(binary)], input=commands, text=True, cwd=root, check=True,
                                   stdout=subprocess.PIPE, timeout=60).stdout.splitlines()
 
+        drive(FILTER, '')
         lines = drive(INBOX, '7x4\n28\nq\n')
         assert [s.strip() for s in lines if s.startswith('  Unread')] == [
             'Unread  0', 'Unread  0', 'Unread  4', 'Unread  8'
