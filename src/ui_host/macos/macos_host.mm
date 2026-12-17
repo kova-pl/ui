@@ -207,7 +207,7 @@ state_->panel = nil; } for (auto& [id, s] : state_->views) { if (auto* v = text_
 [state_->root.view removeFromSuperview]; } const MacOsHostOptions& MacOsNativeHost::options() const noexcept { return state_->options; }
 void MacOsNativeHost::attach_to_view(void* parent_view) { require_main_thread(); NSView* p = (__bridge NSView*)parent_view; NSView* v = state_->root.view;
 if (p == v || (p && [p isDescendantOf:v])) { throw std::invalid_argument("cannot embed an AppKit host in its own view tree"); } if (p != v.superview) { { const LayerTx tx; [v removeFromSuperview];
-if (p) { v.frame = p.bounds; v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable; [p addSubview:v]; [p layoutSubtreeIfNeeded]; } } [CATransaction flush]; } const LayerTx tx; for (const auto& [id, s] : state_->views) {
+if (p) { v.frame = p.bounds; v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable; [p addSubview:v]; [p layoutSubtreeIfNeeded]; } } [CATransaction flush]; } const LayerTx tx; for (auto& [id, s] : state_->views) {
 KovaSceneNodeSnapshotC sn{}; if (kova_scene_get_node(state_->scene, id, &sn)) { s.apply_composite(sn.presented_composite, sn.target_composite); state_->sync_virtual_ax(id, s); } }
 state_->refresh_text_input_geometry(); } void MacOsNativeHost::apply(ui::MountBatch batch) {
 require_main_thread(); state_->flush_deferred_text(); state_->sync_editing_flags(); for (uint32_t i = 0; i < batch.size(); ++i) { const auto op = batch.op(i);
