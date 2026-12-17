@@ -298,6 +298,17 @@ add_test(NAME kova_ui_workbench_table COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_workbench_table.kova")
 add_test(NAME kova_stage1_ui_rx_selector COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_rx_selector.kova")
+# The native allocator hooks instrument executable/static malloc, calloc
+# and realloc calls. Keep the portable capacity/semantic gate on every host.
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME kova_stage1_ui_rx_selector_native COMMAND "${KOVA_UI_KOVA_BIN}" bench
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_rx_selector_native.kova"
+        --iterations=1 --warmup=0 --track-alloc=native --json)
+    set_tests_properties(kova_stage1_ui_rx_selector_native PROPERTIES
+        TIMEOUT 180
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
+endif()
 add_test(NAME kova_stage1_ui_behaviors_base COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance/ui_behaviors_base.kova")
 add_test(NAME kova_stage1_ui_text_input_client COMMAND "${KOVA_UI_KOVA_BIN}" run

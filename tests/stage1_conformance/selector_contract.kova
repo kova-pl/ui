@@ -1,0 +1,330 @@
+import std.collections.{Vec}
+import std.mem.{UnsafeCell}
+import x.ui.{
+    BindingHandle, BindingSlot, BindingSource, DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT,
+    ReactiveGraph, Rx, SelectorHandle, UiKey, WriteCtx,
+}
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+struct Writes {
+    first: u32,
+    second: u32,
+    first_writes: i64 = 0,
+    second_writes: i64 = 0,
+    unrelated_writes: i64 = 0,
+    layout_writes: i64 = 0,
+    first_selected: bool = false,
+    second_selected: bool = false,
+}
+
+// One callback and one shared counter for the entire audit. Neither is
+// allocated per row or recreated during a sparse selection change.
+@thread_bound
+struct SelectionProbe {
+    state: UnsafeCell[Writes],
+    record: fn(BindingSlot, bool, i64) -> void,
+}
+
+fn write_selection(slot: BindingSlot, selected: bool, state: UnsafeCell[Writes]) {
+    let mut writes = state.get()
+    if slot.dirty_tier >= DIRTY_LAYOUT { writes.layout_writes += 1 }
+    if slot.target_ui_node == writes.first {
+        writes.first_writes += 1
+        writes.first_selected = selected
+    } else if slot.target_ui_node == writes.second {
+        writes.second_writes += 1
+        writes.second_selected = selected
+    } else {
+        writes.unrelated_writes += 1
+        assert(!selected)
+    }
+    state.set(writes)
+}
+
+fn bind_row(
+    mut graph: WriteCtx, selector: SelectorHandle, key: UiKey, row: u32, tier: u8, ctx: SelectionProbe,
+) -> BindingHandle {
+    let rx = Rx[bool].selected(selector, key, false)
+    let source = match rx.binding {
+        .Selected(handle, selected_key) => BindingSource.Selected { selector: handle, key: selected_key },
+        _ => {
+            assert_msg(false, "expected a selected binding")
+            BindingSource.Selected { selector: selector, key: key }
+        },
+    }
+    return graph.bind_bool(source, row, 0, tier, ctx.record, 0) ?? {
+        assert_msg(false, "could not bind selector row")
+        BindingHandle { idx: 0, generation: 0 }
+    }
+}
+
+fn row_key(row: i64) -> i64 { return row * 1000000007 }
+
+fn make_text_key(left: String, right: String) -> String { return left + right }
+
+fn check_sparse_switch(mut graph: WriteCtx, ctx: SelectionProbe, allocations: Option[fn() -> u64]) {
+    let initial_calls = if let Some(count) = allocations { count() } else { 0 }
+    let before_mount = graph.binding_capacity()
+    let owner = graph.push_owner()
+    let first = 31
+    let second = 9876
+    let layout_first = 7
+    let layout_second = 9998
+    let source = graph.create_i64(row_key(first))
+    let selector = graph.create_selector(source)
+    let mut rows = Vec[BindingHandle].with_capacity(10000)
+    ctx.state.set(Writes { first: builtin.lossy_to[u32](first), second: builtin.lossy_to[u32](second) })
+    let mut row = 0
+    while row < 10000 {
+        let tier = if row == layout_first || row == layout_second { DIRTY_LAYOUT } else { DIRTY_PAINT }
+        rows.push(bind_row(graph, selector, UiKey.Signed(row_key(row)), builtin.lossy_to[u32](row), tier, ctx))
+        row += 1
+    }
+    assert(graph.flush_frame())
+    let mut mounted = ctx.state.get()
+    assert_eq(mounted.first_writes, 1)
+    assert_eq(mounted.second_writes, 1)
+    assert_eq(mounted.unrelated_writes, 9998)
+    assert_eq(mounted.layout_writes, 2)
+    assert(mounted.first_selected && !mounted.second_selected)
+    mounted.layout_writes = 0
+    ctx.state.set(mounted)
+
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let mounted_capacity = graph.binding_capacity()
+    assert(mounted_capacity > before_mount && mounted_capacity >= 10000)
+    let mounted_calls = if let Some(count) = allocations { count() } else { 0 }
+    if allocations.is_some() {
+        assert_msg(mounted_calls > initial_calls, "native allocation hooks did not observe mount")
+    }
+    graph.begin_batch()
+    assert(graph.set_i64(source, row_key(777)))
+    assert(graph.set_i64(source, row_key(second)))
+    assert(graph.end_batch())
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, before)
+    assert_eq(graph.binding_capacity(), mounted_capacity)
+    if let Some(count) = allocations {
+        assert_msg(count() == mounted_calls, "sparse switch performed a native allocation")
+    }
+
+    let switched = ctx.state.get()
+    assert_eq(switched.first_writes + switched.second_writes, 4)
+    assert(!switched.first_selected && switched.second_selected)
+    assert_eq(switched.unrelated_writes, 9998)
+    assert_eq(switched.layout_writes, 0)
+
+    // Slot versions advance on evaluation, even when the value stays equal.
+    row = 0
+    while row < 10000 {
+        let slot = graph.binding_slot(rows.index_get(row)) ?? {
+            assert_msg(false, "missing selector slot")
+            return
+        }
+        let expected = if row == first || row == second { 2 } else { 1 }
+        assert_eq(builtin.lossy_to[i64](slot.last_seen_version), expected)
+        row += 1
+    }
+    assert(!graph.flush_frame())
+    assert(graph.dispose_owner(owner))
+    assert_eq(graph.active_edges(), 0)
+    assert_eq(graph.active_nodes(), 0)
+}
+
+fn check_shared_bucket(mut graph: WriteCtx, ctx: SelectionProbe) {
+    let owner = graph.push_owner()
+    let source = graph.create_i64(0)
+    let selector = graph.create_selector(source)
+    let same_key = -1
+    ctx.state.set(Writes { first: 0, second: 1 })
+    let first_owner = graph.push_owner()
+    let first = bind_row(graph, selector, UiKey.Signed(same_key), 0, DIRTY_PAINT, ctx)
+    let layout = bind_row(graph, selector, UiKey.Signed(7), 2, DIRTY_LAYOUT, ctx)
+    graph.pop_owner()
+    assert(graph.flush_frame())
+    let mut mounted = ctx.state.get()
+    assert_eq(mounted.layout_writes, 1)
+    mounted.layout_writes = 0
+    ctx.state.set(mounted)
+    let second = bind_row(graph, selector, UiKey.Signed(same_key), 1, DIRTY_COMPOSITE, ctx)
+    assert(graph.set_i64(source, same_key))
+    assert(graph.flush_frame())
+    let selected = ctx.state.get()
+    assert(selected.first_selected && selected.second_selected)
+    assert_eq(selected.first_writes, 2)
+    assert_eq(selected.second_writes, 1)
+
+    graph.begin_batch()
+    assert(graph.set_i64(source, 0))
+    assert(graph.set_i64(source, same_key))
+    assert(graph.end_batch())
+    let unchanged = ctx.state.get()
+    assert_eq(unchanged.first_writes, 2)
+    assert_eq(unchanged.second_writes, 1)
+
+    assert(graph.set_i64(source, 0))
+    assert(graph.flush_frame())
+    let deselected = ctx.state.get()
+    assert(!deselected.first_selected && !deselected.second_selected)
+    assert_eq(deselected.first_writes, 3)
+    assert_eq(deselected.second_writes, 2)
+    assert_eq(deselected.layout_writes, 0)
+    let layout_slot = graph.binding_slot(layout) ?? {
+        assert_msg(false, "missing layout observer slot")
+        return
+    }
+    assert_eq(layout_slot.last_seen_version, 1)
+
+    assert(graph.set_i64(source, same_key))
+    assert(graph.dispose_owner(first_owner))
+    assert(graph.flush_frame())
+    let surviving = ctx.state.get()
+    assert(!surviving.first_selected && surviving.second_selected)
+    assert_eq(surviving.first_writes, 3)
+    assert_eq(surviving.second_writes, 3)
+    assert(graph.binding_slot(first).is_none())
+    assert(graph.binding_slot(second).is_some())
+
+    let composite = Rx[bool].live_composite(source, false)
+    let paint = Rx[bool].live_paint(source, true)
+    assert(!composite.peek_once() && paint.peek_once())
+    assert(match composite.binding {
+        .LiveComposite(handle) => handle.idx == source.idx && handle.generation == source.generation,
+        _ => false,
+    })
+    assert(match paint.binding {
+        .LivePaint(handle) => handle.idx == source.idx && handle.generation == source.generation,
+        _ => false,
+    })
+    assert(graph.dispose_owner(owner))
+    assert_eq(graph.active_edges(), 0)
+    assert_eq(graph.active_nodes(), 0)
+}
+
+fn check_text_selector_case(
+    mut graph: WriteCtx, ctx: SelectionProbe,
+    first_key: String, second_key: String, layout_key: String, missing_key: String,
+) {
+    let owner = graph.push_owner()
+    let source = graph.create_str(first_key)
+    let selector = graph.create_selector(source)
+    ctx.state.set(Writes { first: 0, second: 1 })
+    let first = bind_row(graph, selector, UiKey.Text(first_key), 0, DIRTY_PAINT, ctx)
+    let second = bind_row(graph, selector, UiKey.Text(second_key), 1, DIRTY_PAINT, ctx)
+    let layout = bind_row(graph, selector, UiKey.Text(layout_key), 2, DIRTY_LAYOUT, ctx)
+    assert(graph.flush_frame())
+    let mut mounted = ctx.state.get()
+    assert(mounted.first_selected && !mounted.second_selected)
+    assert_eq(mounted.first_writes, 1)
+    assert_eq(mounted.second_writes, 1)
+    assert_eq(mounted.unrelated_writes, 1)
+    assert_eq(mounted.layout_writes, 1)
+    mounted.layout_writes = 0
+    ctx.state.set(mounted)
+
+    assert(graph.set_str(source, second_key))
+    assert(graph.flush_frame())
+    let switched = ctx.state.get()
+    assert(!switched.first_selected && switched.second_selected)
+    assert_eq(switched.first_writes, 2)
+    assert_eq(switched.second_writes, 2)
+    assert_eq(switched.layout_writes, 0)
+
+    assert(graph.set_str(source, missing_key))
+    assert(graph.flush_frame())
+    let missing = ctx.state.get()
+    assert(!missing.first_selected && !missing.second_selected)
+    assert_eq(missing.first_writes, 2)
+    assert_eq(missing.second_writes, 3)
+    assert_eq(missing.layout_writes, 0)
+
+    assert(graph.set_str(source, first_key))
+    assert(graph.flush_frame())
+    let restored = ctx.state.get()
+    assert(restored.first_selected && !restored.second_selected)
+    assert_eq(restored.first_writes, 3)
+    assert_eq(restored.second_writes, 3)
+    assert_eq(restored.layout_writes, 0)
+
+    let layout_slot = graph.binding_slot(layout) ?? {
+        assert_msg(false, "missing text layout observer slot")
+        return
+    }
+    assert_eq(layout_slot.last_seen_version, 1)
+    assert(graph.binding_slot(first).is_some())
+    assert(graph.binding_slot(second).is_some())
+    assert(graph.dispose_owner(owner))
+    assert_eq(graph.active_edges(), 0)
+    assert_eq(graph.active_nodes(), 0)
+}
+
+fn check_text_selector(mut graph: WriteCtx, ctx: SelectionProbe) {
+    // Short keys use inline (SSO) storage.
+    check_text_selector_case(graph, ctx, "row-aaa", "row-bbb", "row-ccc", "row-zzz")
+
+    // Construct long keys at runtime so they use heap-backed storage.
+    let first_key = make_text_key("row-long-key-", "aaaaaaaaaaaaaaaaaaaaaaaa")
+    let second_key = make_text_key("row-long-key-", "bbbbbbbbbbbbbbbbbbbbbbbb")
+    let layout_key = make_text_key("row-long-key-", "cccccccccccccccccccccccc")
+    let missing_key = make_text_key("row-long-key-", "zzzzzzzzzzzzzzzzzzzzzzzz")
+    assert(first_key.len() > 23)
+    check_text_selector_case(graph, ctx, first_key, second_key, layout_key, missing_key)
+}
+
+fn check_selector_lifetimes(mut graph: WriteCtx, ctx: SelectionProbe) {
+    let root = graph.push_owner()
+    let source_owner = graph.push_owner()
+    let source = graph.create_i64(4)
+    graph.pop_owner()
+    let selector_owner = graph.push_owner()
+    let selector = graph.create_selector(source)
+    graph.pop_owner()
+    let other_source = graph.create_i64(4)
+    let other = graph.create_selector(other_source)
+    ctx.state.set(Writes { first: 0, second: 1 })
+    let first = bind_row(graph, selector, UiKey.Signed(4), 0, DIRTY_PAINT, ctx)
+    let _ = bind_row(graph, other, UiKey.Signed(4), 1, DIRTY_PAINT, ctx)
+    assert(graph.flush_frame())
+
+    assert(graph.dispose_owner(source_owner))
+    assert(graph.flush_frame())
+    let surviving = ctx.state.get()
+    assert(!surviving.first_selected && surviving.second_selected)
+    assert_eq(surviving.first_writes, 2)
+    assert_eq(surviving.second_writes, 1)
+
+    assert(graph.dispose_owner(selector_owner))
+    assert(graph.flush_frame())
+    assert(graph.binding_slot(first).is_some())
+    let replacement = graph.create_selector(other_source)
+    assert(replacement.idx == selector.idx && replacement.generation != selector.generation)
+    assert(graph.bind_bool(
+        BindingSource.Selected {
+            selector: selector, key: UiKey.Signed(4),
+        }, 0, 0, DIRTY_PAINT, ctx.record, 0,
+    ).is_none())
+    assert(graph.dispose_owner(root))
+    assert_eq(graph.active_edges(), 0)
+    assert_eq(graph.active_nodes(), 0)
+}
+
+@io
+pub fn run_selector_contract(allocations: Option[fn() -> u64]) {
+    assert_eq(sizeof[SelectorHandle](), 8)
+    // Keep graph storage on the heap so growth is visible to the audit.
+    let state = UnsafeCell[Writes].new(Writes { first: 0, second: 1 })
+    let ctx = SelectionProbe {
+        state: state,
+        record: |slot: BindingSlot, selected: bool, _: i64| write_selection(slot, selected, state),
+    }
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| {
+        check_sparse_switch(write, ctx, allocations)
+        check_shared_bucket(write, ctx)
+        check_text_selector(write, ctx)
+        check_selector_lifetimes(write, ctx)
+    })
+    graph.destroy()
+}
