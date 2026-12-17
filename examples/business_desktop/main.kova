@@ -1,0 +1,168 @@
+//! A desktop inbox, account editor and virtual activity log. A small native
+//! host drives these UiNode callbacks over a private line-oriented pipe.
+package main
+
+import std.fmt.{Buf}
+import std.mem.{ArenaMgr, ByteSize}
+import std.io.{BufReader, Stdin, stdin, stdout, write_all}
+import examples.business_desktop.activity.{activity_log, event_text}
+import x.ui.{PrimitiveKind, ReactiveGraph, Rx, UiNode, WriteCtx}
+import x.ui.binding.{UiScope, EventCtx}
+import x.ui.latest.{Latest}
+import x.ui.task_owner.{OwnerJob}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+import x.ui.view.{column, button, text_field, bound_text}
+
+// A local mailbox snapshot. The worker owns the revision, not the UI graph.
+struct Scan { revision: i64 }
+impl OwnerJob for Scan {
+    type Output = i64
+    @io
+    fn run(move self) -> Option[i64] {
+        let mut count = 0
+        for i in 0..1000 {
+            if i % 100 < (self.revision % 10) + 1 { count += 1 }
+        }
+        return Some(count)
+    }
+}
+
+@io
+fn editor(scope: UiScope) -> UiNode {
+    let draft = scope.state("")
+    let saved = scope.state("")
+    let message = scope.state("Enter a display name")
+    return column([
+        text_field(draft.rx(), "Display name", scope.input(|ctx: EventCtx, text: String| {
+            let _ = ctx.set(draft, text)
+            let _ = ctx.set(message, "Unsaved changes")
+        })),
+        button("Save", scope.action(|ctx: EventCtx| {
+            let name = ctx.get(draft) ?? ""
+            let bytes = name.as_bytes()
+            if bytes.len() == 0 || bytes.len() > 32 || bytes[0] <= 32 || bytes[bytes.len() - 1] <= 32 {
+                let _ = ctx.set(message, "Use 1–32 UTF-8 bytes, no outer spaces")
+                return
+            }
+            let _ = ctx.set(saved, name)
+            let _ = ctx.set(message, f"Saved · {name}")
+        })),
+        bound_text(message.rx()),
+        button("Restore", scope.action(|ctx: EventCtx| {
+            let name = ctx.get(saved) ?? ""
+            let _ = ctx.set(draft, name)
+            let _ = ctx.set(message, if name == "" { "Enter a display name" } else { f"Saved · {name}" })
+        })),
+    ])
+}
+
+fn child(node: UiNode, index: i64) -> UiNode {
+    return node.children.get(index) ?? {
+        assert(false)
+        UiNode { kind: PrimitiveKind.View }
+    }
+}
+
+fn read(graph: WriteCtx, text: Rx[String]) -> String {
+    return match text.binding {
+        .Signal(id) => graph.peek_str(id) ?? text.initial,
+        _ => text.initial,
+    }
+}
+
+fn text_of(graph: WriteCtx, node: UiNode) -> String {
+    let text = node.text ?? { assert(false); return "" }
+    return read(graph, text)
+}
+
+@io
+fn present(graph: WriteCtx, form: UiNode, unread: UiNode,
+           log: VariableVirtualList, frame: i64, pending: i64) -> bool {
+    let range = log.visible_range()
+    let first = range.first_index
+    // visible_range includes the boundary item. Skip a row with no pixels inside.
+    let mut end = range.end_index
+    if end > first && log.item_top_y(end - 1) >= log.scroll_y() + log.viewport_height() { end -= 1 }
+    let value = child(form, 0).value ?? { return false }
+    let mut body = Buf.with_capacity(1024)
+    body.push_str(f"frame {frame} {pending} {first} {end} {log.len()}\n")
+    body.push_str(read(graph, value) + "\n")
+    body.push_str(text_of(graph, child(child(form, 1), 0)) + "\n")
+    body.push_str(text_of(graph, child(form, 2)) + "\n")
+    body.push_str(text_of(graph, child(child(form, 3), 0)) + "\n")
+    body.push_str(text_of(graph, unread) + "\n")
+    for index in first..end {
+        let units = builtin.lossy_to[i64](log.item_height(index) / 20.0)
+        body.push_str(f"{units} {event_text(index)}\n")
+    }
+    let mut out = stdout()
+    let packet = body.into_string()
+    return write_all(mut out, packet.as_bytes()).is_ok()
+}
+
+@io
+fn panel(move write: WriteCtx) -> void {
+    let mut graph = write
+    let scope = UiScope.mount(graph)
+    defer scope.close()
+    let form = editor(scope)
+    let on_input = child(form, 0).on_input ?? { assert(false); return }
+    let on_save = child(form, 1).on_click ?? { assert(false); return }
+    let on_restore = child(form, 3).on_click ?? { assert(false); return }
+    let count = scope.state("0 unread")
+    let unread = bound_text(count.rx())
+    let log = activity_log()
+    defer log.destroy()
+    let mut jobs = Latest[i64].new(2, 8)
+    defer jobs.destroy()
+    let mut id = jobs.mount(0)
+    let mut input = BufReader[Stdin].new(stdin(), 4096)
+    defer input.drop()
+    let mut frame = 0
+    let mut revision = 0
+    while true {
+        let _ = graph.flush_frame()
+        let scratch = ArenaMgr.new(ByteSize.b(65536))
+        let sent = with (mem: scratch) { present(graph, form, unread, log, frame, jobs.pending()) }
+        scratch.destroy()
+        if !sent { break }
+        let command = (input.read_line(64) catch { break }) ?? "quit"
+        if command == "quit" { break }
+        if command == "edit" {
+            let value = (input.read_line(4096) catch { break }) ?? { break }
+            on_input(value)
+        } else if command == "save" {
+            on_save()
+        } else if command == "restore" {
+            on_restore()
+        } else if command == "refresh" {
+            revision += 1
+            let accepted = jobs.run_latest(id, Scan { revision: revision })
+            let _ = scope.dispatch(|ctx: EventCtx| {
+                let _ = ctx.set(count, if accepted { "Refreshing" } else { "Busy" })
+            })
+        } else if command == "reopen" {
+            assert(jobs.unmount(id))
+            id = jobs.mount(0)
+            let _ = scope.dispatch(|ctx: EventCtx| { let _ = ctx.set(count, "0 unread") })
+        } else if command == "pump" {
+            let _ = jobs.frame(4, |owner, value| {
+                let _ = scope.dispatch(|ctx: EventCtx| { let _ = ctx.set(count, f"{value} unread") })
+            })
+        } else if command == "previous" {
+            let _ = log.scroll_by_wheel(-log.viewport_height())
+        } else if command == "next" {
+            let _ = log.scroll_by_wheel(log.viewport_height())
+        } else { break }
+        frame += 1
+    }
+    assert(jobs.unmount(id))
+    assert(jobs.settle(5000000000))
+}
+
+@io
+fn main() -> void {
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|write: WriteCtx| { panel(move write) })
+    graph.destroy()
+}
