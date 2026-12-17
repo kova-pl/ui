@@ -1,0 +1,1210 @@
+//! Track U-F (U16) Blind Business-App Dogfood: Keel Issue & Release Triage Workbench
+//!
+//! Built strictly with public `keel-ui` APIs (`x.ui.*`, `x.app.scope`, `std.*`) —
+//! zero internal shortcuts, zero raw pointers, zero `unsafe`, zero diagnostic suppressions.
+//!
+//! Exercises the complete U9–U15 stack end-to-end:
+//! 1. Nested `Model[T]` (`WorkspaceModel` -> `HeaderState`, `FilterState`, `TriageStats`)
+//!    with lazy field-signal GC, small-value dedup, subtree replacement, and batched updates.
+//! 2. Keyed `Collection[i64, IssueRow]` + `StoreVec[i64, MilestoneRow]` + `VariableVirtualList`
+//!    + O(1) sparse `Selection[i64]` (single-select active inspector) + per-item `Lens[bool]`
+//!    (multi-select bulk triage), insert/remove/replace/reorder/filter & ABA generation fencing.
+//! 3. Typed async `Resource[IssueDetail, String]` (`Idle | Loading | Ready | Failed`) +
+//!    deferred `EventCtx.run_latest(...)` button actions + latest-wins coalescing + retry +
+//!    unmount cancellation on drawer `UiScope.close()`.
+//! 4. End-to-end incremental dirty-tier chain (`DIRTY_TREE`, `DIRTY_COMPOSITE`, `DIRTY_PAINT`,
+//!    `DIRTY_LAYOUT`) verified pixel-for-pixel via `IncrementalChainOracle` (0-pixel RGBA8 diff).
+//! 5. Live `ReactiveTelemetryCollector` + `AgentBridge` + `DevReactiveTelemetryReport` +
+//!    `audit_ui_node_tree_with_telemetry` & `audit_reactive_telemetry` diagnostics assertions.
+
+package main
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, UnsafeCell}
+import std.sync.{Completion}
+import std.task.{is_canceled, monotonic_now_ns, worker_index}
+import std.text.{contains}
+import std.time.{Deadline}
+import x.app.scope.{AppScopes, ScopeKind}
+import x.ui.{
+    BindingSlot,
+    BindingSource,
+    DIRTY_COMPOSITE,
+    DIRTY_LAYOUT,
+    DIRTY_PAINT,
+    DIRTY_TREE,
+    FieldPathId,
+    ReactiveGraph,
+    ReadCtx,
+    Rx,
+    SignalHandle,
+    ThemePalette,
+    TrackCtx,
+    UiChildren,
+    UiKey,
+    VirtualAccessNode,
+    WriteCtx,
+}
+import x.ui.agent.{AgentBridge, AgentHost}
+import x.ui.binding.{EventCtx, UiScope}
+import x.ui.cdp_contract.{
+    ActionDeliveryStatus,
+    BusinessOutcomeStatus,
+    CodeAppliedStatus,
+    DevReactiveBudget,
+    DevSessionIdentity,
+    FourStageOutcome,
+    FrameCaptureStatus,
+    evaluate_reactive_budget,
+    format_cdp_reactive_telemetry_json,
+    is_layout_free_update,
+}
+import x.ui.collection.{Collection}
+import x.ui.drawn_component.{
+    DRAWN_DIRTY_NONE,
+    DRAWN_DIRTY_PAINT,
+    DrawnComponentSpec,
+    DrawnComponentStore,
+    DrawnStage,
+    ViewportSizingMode,
+}
+import x.ui.effects.{io}
+import x.ui.history.{History, UndoRestoration, UndoResult, UndoSkip, UndoSource}
+import x.ui.hybrid.{
+    DamageRectPx,
+    Extent,
+    PresentClockSource,
+    SurfaceBackendCaps,
+    SurfacePixelFormat,
+}
+import x.ui.incremental_oracle.{
+    CHAIN_INV_OK,
+    IncrementalChainOracle,
+    IncrementalChainStep,
+    damage_rect_from_surface_rect_offset,
+}
+import x.ui.kit.composites.{KitActionButton, KitActionButtonProps, Prominence}
+import x.ui.kit.diagnostics.{
+    ReactiveDiagnosticsThreshold,
+    audit_reactive_telemetry,
+    audit_ui_node_tree_with_telemetry,
+    format_audit_report_json,
+    format_reactive_diagnostics_json,
+}
+import x.ui.kit.primitives.{
+    KitStack,
+    KitStackProps,
+    KitSurface,
+    KitSurfaceProps,
+    KitText,
+    KitTextProps,
+}
+import x.ui.kit.tokens.{
+    BorderTone,
+    DesignArchetype,
+    KitRadius,
+    KitSpace,
+    SurfaceTone,
+    TextTone,
+    TypeRole,
+    resolve_kit_theme,
+}
+import x.ui.model.{ModelHost}
+import x.ui.observe.{
+    ObservedChange,
+    ReactiveTelemetryCollector,
+    ReactiveTelemetryCounters,
+    bind_observed_f64,
+    bind_observed_i64,
+    bind_observed_str,
+}
+import x.ui.paint.{Paint, Painter}
+import x.ui.resource.{
+    RESOURCE_STATUS_FAILED,
+    RESOURCE_STATUS_IDLE,
+    RESOURCE_STATUS_LOADING,
+    RESOURCE_STATUS_READY,
+    Resource,
+    ResourceHost,
+    ResourceJob,
+}
+import x.ui.scroll_domain.{IndependentScrollDomain}
+import x.ui.selection.{Selection}
+import x.ui.store.{Lens, StoreVec}
+import x.ui.surfaces.types.{ScrollAnchorMode, SurfaceRect}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+
+// ============================================================================
+// Domain Model: Issue & Release Triage Workbench
+// ============================================================================
+
+struct HeaderState {
+    title: String,
+    banner_rgba: i64,
+    sync_pulse_x: f64,
+    sync_pulse_rgba: i64,
+}
+
+struct FilterState {
+    query: String,
+    only_open: bool,
+    min_priority: i64,
+}
+
+struct TriageStats {
+    open_count: i64,
+    checked_count: i64,
+    detail_lines: i64,
+}
+
+struct WorkspaceModel {
+    header: HeaderState,
+    filters: FilterState,
+    stats: TriageStats,
+    internal_audit_note: String,
+}
+
+const SEG_HEADER: u32 = 1
+const SEG_FILTERS: u32 = 2
+const SEG_STATS: u32 = 3
+const SEG_AUDIT_NOTE: u32 = 4
+
+const SEG_H_TITLE: u32 = 1
+const SEG_H_BANNER: u32 = 2
+const SEG_H_PULSE_X: u32 = 3
+const SEG_H_PULSE_RGBA: u32 = 4
+
+const SEG_F_QUERY: u32 = 1
+const SEG_F_ONLY_OPEN: u32 = 2
+const SEG_F_MIN_PRIO: u32 = 3
+
+const SEG_S_OPEN_COUNT: u32 = 1
+const SEG_S_CHECKED_COUNT: u32 = 2
+const SEG_S_DETAIL_LINES: u32 = 3
+
+// Keyed Backlog Issue Row (`Collection[i64, IssueRow]`)
+struct IssueRow {
+    title: Lens[String],
+    open: Lens[bool],
+    priority: Lens[i64],
+    accent_rgba: Lens[i64],
+    checked: Lens[bool],
+}
+
+fn make_issue_row(
+    write: WriteCtx,
+    title: String,
+    open: bool,
+    priority: i64,
+    accent_rgba: i64,
+) -> IssueRow {
+    return IssueRow {
+        title: Lens[String].create(write, title),
+        open: Lens[bool].create(write, open),
+        priority: Lens[i64].create(write, priority),
+        accent_rgba: Lens[i64].create(write, accent_rgba),
+        checked: Lens[bool].create(write, false),
+    }
+}
+
+// Sidebar Milestone Row (`StoreVec[i64, MilestoneRow]`)
+struct MilestoneRow {
+    name: Lens[String],
+    progress_pct: Lens[i64],
+}
+
+fn make_milestone_row(write: WriteCtx, name: String, pct: i64) -> MilestoneRow {
+    return MilestoneRow {
+        name: Lens[String].create(write, name),
+        progress_pct: Lens[i64].create(write, pct),
+    }
+}
+
+// Async Issue Detail Payload (`Resource[IssueDetailPayload, String]`)
+struct IssueDetailPayload {
+    issue_id: i64,
+    summary: String,
+    comment_count: i64,
+}
+
+struct FetchIssueDetailJob {
+    issue_id: i64,
+    fail_mode: bool,
+}
+
+impl ResourceJob for FetchIssueDetailJob {
+    type Output = IssueDetailPayload
+    type Error = String
+
+    @io
+    fn run(move self) -> Option[Result[IssueDetailPayload, String]] {
+        assert(worker_index() >= 0)
+        if self.fail_mode {
+            return Some(Err(f"fetch_timeout:issue-{self.issue_id}"))
+        }
+        return Some(Ok(IssueDetailPayload {
+            issue_id: self.issue_id,
+            summary: f"Issue #{self.issue_id} root cause verified",
+            comment_count: self.issue_id % 17 + 3,
+        }))
+    }
+}
+
+struct GatedDrawerFetchJob {
+    issue_id: i64,
+    started: Completion,
+    release: Completion,
+}
+
+impl ResourceJob for GatedDrawerFetchJob {
+    type Output = IssueDetailPayload
+    type Error = String
+
+    @io
+    fn run(move self) -> Option[Result[IssueDetailPayload, String]] {
+        self.started.complete()
+        let _waited = self.release.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 3000000000)).is_ok()
+        if is_canceled() {
+            return None
+        }
+        return Some(Ok(IssueDetailPayload {
+            issue_id: self.issue_id,
+            summary: "late-drawer-result",
+            comment_count: 1,
+        }))
+    }
+}
+
+// ============================================================================
+// Drawn Workbench Panels for IncrementalChainOracle Verification
+// ============================================================================
+
+const WB_W: u32 = 160
+const WB_H: u32 = 120
+const WB_BG: u32 = 0x0f172aff
+
+struct PanelProps {
+    kind: i32,
+}
+
+struct PanelDomain {
+    fill_rgba: u32,
+    accent_rgba: u32,
+    lines_or_chars: i32,
+    pulse_x: f32,
+    pulse_rgba: u32,
+}
+
+struct PanelLayout {
+    box_w: i32,
+    box_h: i32,
+    wrapped_lines: i32,
+}
+
+fn empty_tape() -> Bytes {
+    return Bytes.with_capacity(64)
+}
+
+fn make_caps() -> SurfaceBackendCaps {
+    return SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm,
+        clock_source: PresentClockSource.CompositorMonotonic,
+        max_in_flight: 2,
+    }
+}
+
+fn build_panel_spec(
+    sizing: ViewportSizingMode,
+    fill_rgba: u32,
+    accent_rgba: u32,
+    lines_or_chars: i32,
+    pulse_x: f32,
+    pulse_rgba: u32,
+) -> DrawnComponentSpec[PanelProps, PanelDomain, PanelLayout] {
+    return DrawnComponentSpec[PanelProps, PanelDomain, PanelLayout] {
+        sizing_mode: sizing,
+        init_domain: |_p: PanelProps| PanelDomain {
+            fill_rgba: fill_rgba,
+            accent_rgba: accent_rgba,
+            lines_or_chars: lines_or_chars,
+            pulse_x: pulse_x,
+            pulse_rgba: pulse_rgba,
+        },
+        init_layout_cache: || PanelLayout { box_w: 160, box_h: 20, wrapped_lines: 2 },
+        on_props_updated: |_o: PanelProps, _n: PanelProps, dom: PanelDomain| (dom, DRAWN_DIRTY_NONE),
+        measure_external: |stage: DrawnStage, p: PanelProps, dom: PanelDomain, limit: Extent| {
+            let deps = stage.record()
+            let ext = if p.kind == 0 {
+                Extent { width: limit.width, height: 22 }
+            } else if p.kind == 1 {
+                // Intrinsic filter badge width scales with query length
+                let raw_w: i32 = 36 + dom.lines_or_chars * 4
+                let w: i32 = if raw_w < 40 { 40 } else if raw_w > limit.width { limit.width } else { raw_w }
+                Extent { width: w, height: 20 }
+            } else {
+                Extent { width: 144, height: 56 }
+            }
+            return (move deps, Ok(ext))
+        },
+        layout_internal: |stage: DrawnStage, p: PanelProps, dom: PanelDomain, bounds: Extent, _prev: PanelLayout| {
+            let deps = stage.record()
+            let lines: i32 = if p.kind == 2 {
+                if dom.lines_or_chars < 1 { 1 } else if dom.lines_or_chars > 5 { 5 } else { dom.lines_or_chars }
+            } else {
+                1
+            }
+            return (move deps, Ok(PanelLayout {
+                box_w: bounds.width,
+                box_h: bounds.height,
+                wrapped_lines: lines,
+            }))
+        },
+        paint_stage: |stage: DrawnStage, p: PanelProps, dom: PanelDomain, lc: PanelLayout, _ext: Extent, painter: Painter| {
+            let deps = stage.record()
+            let fw = builtin.lossy_to[f32](lc.box_w)
+            let fh = builtin.lossy_to[f32](lc.box_h)
+            if p.kind == 0 {
+                // Header banner + live sync pulse slot (DIRTY_COMPOSITE fast path)
+                painter.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: fw, h: fh }, Paint.fill(dom.fill_rgba))
+                let sx = painter.alloc_slot(dom.pulse_x) catch { return (move deps, Err("sx")) }
+                let sy = painter.alloc_slot(0.0) catch { return (move deps, Err("sy")) }
+                let (sr, sg, sb, sa) = painter.alloc_rgba_slots(dom.pulse_rgba) catch { return (move deps, Err("srgba")) }
+                painter.with_slot_translate(Some(sx), Some(sy), dom.pulse_x, 0.0, |pt: Painter| {
+                    pt.draw_rect_slot_rgba(SurfaceRect { x: 8.0, y: 5.0, w: 10.0, h: 12.0 }, sr, sg, sb, sa)
+                })
+            } else if p.kind == 1 {
+                // Status/Filter badge (DIRTY_PAINT color updates & DIRTY_LAYOUT width resize)
+                painter.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: fw, h: fh }, Paint.fill(dom.fill_rgba))
+                painter.draw_rect(SurfaceRect { x: 4.0, y: 4.0, w: 12.0, h: 12.0 }, Paint.fill(dom.accent_rgba))
+            } else {
+                // Issue detail pane (FixedExternalViewport, wrapped description bars)
+                painter.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: fw, h: fh }, Paint.fill(dom.fill_rgba))
+                let mut i: i32 = 0
+                while i < lc.wrapped_lines {
+                    let ly = 4.0 + builtin.lossy_to[f32](i * 10)
+                    let lw = builtin.lossy_to[f32](44 + ((i * 19) % 80))
+                    painter.draw_rect(SurfaceRect { x: 6.0, y: ly, w: lw, h: 6.0 }, Paint.fill(dom.accent_rgba))
+                    i = i + 1
+                }
+            }
+            return (move deps, Ok(void))
+        },
+        project_semantics: |stage: DrawnStage, _p: PanelProps, _dom: PanelDomain, _lc: PanelLayout, _ext: Extent| {
+            let deps = stage.record()
+            let nodes = Vec[VirtualAccessNode].new()
+            return (move deps, Ok(move nodes))
+        },
+        compute_ime_geometry: |stage: DrawnStage, _p: PanelProps, _dom: PanelDomain, _lc: PanelLayout, _ext: Extent| {
+            let deps = stage.record()
+            return (move deps, Ok(SurfaceRect { x: 0.0, y: 0.0, w: 2.0, h: 14.0 }))
+        },
+        on_unmount: None,
+    }
+}
+
+@io
+fn build_reference_workbench_tape(
+    header_rgba: u32,
+    pulse_x: f32,
+    pulse_rgba: u32,
+    badge_rgba: u32,
+    badge_accent: u32,
+    badge_chars: i32,
+    detail_lines: i32,
+    detail_accent: u32,
+    show_drawer: bool,
+) -> Bytes {
+    let p = Painter.create(builtin.lossy_to[f32](WB_W), builtin.lossy_to[f32](WB_H)) catch {
+        assert(false)
+        return empty_tape()
+    }
+    // Header at (0, 0) 160x22
+    p.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: 160.0, h: 22.0 }, Paint.fill(header_rgba))
+    p.draw_rect(SurfaceRect { x: 8.0 + pulse_x, y: 5.0, w: 10.0, h: 12.0 }, Paint.fill(pulse_rgba))
+
+    // Filter badge at (8, 30)
+    let raw_w: i32 = 36 + badge_chars * 4
+    let bw: i32 = if raw_w < 40 { 40 } else if raw_w > 144 { 144 } else { raw_w }
+    p.draw_rect(SurfaceRect { x: 8.0, y: 30.0, w: builtin.lossy_to[f32](bw), h: 20.0 }, Paint.fill(badge_rgba))
+    p.draw_rect(SurfaceRect { x: 12.0, y: 34.0, w: 12.0, h: 12.0 }, Paint.fill(badge_accent))
+
+    // Detail pane at (8, 56) 144x56
+    p.draw_rect(SurfaceRect { x: 8.0, y: 56.0, w: 144.0, h: 56.0 }, Paint.fill(0x111827ff))
+    let lines: i32 = if detail_lines < 1 { 1 } else if detail_lines > 5 { 5 } else { detail_lines }
+    let mut i: i32 = 0
+    while i < lines {
+        let ly = 56.0 + 4.0 + builtin.lossy_to[f32](i * 10)
+        let lw = builtin.lossy_to[f32](44 + ((i * 19) % 80))
+        p.draw_rect(SurfaceRect { x: 14.0, y: ly, w: lw, h: 6.0 }, Paint.fill(detail_accent))
+        i = i + 1
+    }
+    if show_drawer {
+        // Secondary drawer overlay bar at (116, 30) 40x20
+        p.draw_rect(SurfaceRect { x: 116.0, y: 30.0, w: 40.0, h: 20.0 }, Paint.fill(0x7c3aedff))
+    }
+
+    let rec = p.finish() catch { assert(false); return empty_tape() }
+    let mut out = empty_tape()
+    let no_clip: Option[SurfaceRect] = None
+    assert(rec.bake_resolved_tape_into(mut out, 0.0, 0.0, no_clip).is_ok())
+    rec.destroy()
+    return move out
+}
+
+fn empty_changes(_after_id: u64) -> []ObservedChange {
+    return []
+}
+
+fn empty_history() -> History {
+    return History.create(
+        || { return [] },
+        |_src: UndoSource| UndoResult {
+            reverted_entry_ids: Vec[u64].new(),
+            skipped: Vec[UndoSkip].new(),
+            restored_keyed_items: Vec[UndoRestoration].new(),
+        },
+    )
+}
+
+// ============================================================================
+// Pillar 1 + 2: Nested Model[T], Collection, StoreVec, VariableList & Selection
+// ============================================================================
+
+@io
+fn run_workbench_state_and_collection_flow(write: WriteCtx, collector: ReactiveTelemetryCollector) -> void {
+    let mut graph = write
+    let scope = UiScope.mount(graph)
+    defer scope.close()
+
+    // --- Pillar 1: Nested Model[WorkspaceModel] with lazy signals, dedup & batching ---
+    let mut model_host = ModelHost[WorkspaceModel].mount(scope, 1) catch {
+        assert_msg(false, "mount ModelHost")
+        return
+    }
+    defer model_host.drop()
+
+    let ws = model_host.create(WorkspaceModel {
+        header: HeaderState {
+            title: "Keel Triage Workbench",
+            banner_rgba: 0x1e293bff,
+            sync_pulse_x: 0.0,
+            sync_pulse_rgba: 0x22c55eff,
+        },
+        filters: FilterState {
+            query: "",
+            only_open: true,
+            min_priority: 1,
+        },
+        stats: TriageStats {
+            open_count: 4,
+            checked_count: 0,
+            detail_lines: 2,
+        },
+        internal_audit_note: "boot",
+    }) catch {
+        assert_msg(false, "create WorkspaceModel")
+        return
+    }
+
+    let header_sub = ws.owned_field[HeaderState](FieldPathId.of1(SEG_HEADER))
+    let filters_sub = ws.owned_field[FilterState](FieldPathId.of1(SEG_FILTERS))
+    let stats_sub = ws.owned_field[TriageStats](FieldPathId.of1(SEG_STATS))
+
+    let banner_f = header_sub.child_field[i64](SEG_H_BANNER, |m: WorkspaceModel| -> i64 { return m.header.banner_rgba })
+    let pulse_x_f = header_sub.child_field[f64](SEG_H_PULSE_X, |m: WorkspaceModel| -> f64 { return m.header.sync_pulse_x })
+    let query_f = filters_sub.child_field[String](SEG_F_QUERY, |m: WorkspaceModel| -> String { return m.filters.query })
+    let only_open_f = filters_sub.child_field[bool](SEG_F_ONLY_OPEN, |m: WorkspaceModel| -> bool { return m.filters.only_open })
+    let min_prio_f = filters_sub.child_field[i64](SEG_F_MIN_PRIO, |m: WorkspaceModel| -> i64 { return m.filters.min_priority })
+    let checked_f = stats_sub.child_field[i64](SEG_S_CHECKED_COUNT, |m: WorkspaceModel| -> i64 { return m.stats.checked_count })
+    let audit_note_f = ws.field_at[String](FieldPathId.of1(SEG_AUDIT_NOTE), |m: WorkspaceModel| -> String { return m.internal_audit_note })
+
+    // Unobserved field mutation allocates 0 lazy signals!
+    let st_pre = model_host.stats()
+    assert(model_host.set[String](audit_note_f, "triage-session-1", |mut m: WorkspaceModel, v: String| {
+        m.internal_audit_note = v
+    }) catch { false })
+    let st_post = model_host.stats()
+    assert_eq(st_post.total_lazy_allocations - st_pre.total_lazy_allocations, builtin.lossy_to[u64](0))
+    assert_eq(st_post.total_unobserved_writes - st_pre.total_unobserved_writes, builtin.lossy_to[u64](1))
+    assert(!model_host.field_signal_is_allocated(ws, FieldPathId.of1(SEG_AUDIT_NOTE)))
+
+    let filter_anc_hits = UnsafeCell[i64].new(0)
+    let query_hits = UnsafeCell[i64].new(0)
+    let min_prio_hits = UnsafeCell[i64].new(0)
+    let header_anc_hits = UnsafeCell[i64].new(0)
+    let checked_hits = UnsafeCell[i64].new(0)
+
+    let sub_f_anc = model_host.subscribe_version(ws, filters_sub.field_path(), DIRTY_LAYOUT, |_c: EventCtx, _v: i64| {
+        filter_anc_hits.set(filter_anc_hits.get() + 1)
+    }) catch { assert(false); return }
+    let sub_h_anc = model_host.subscribe_version(ws, header_sub.field_path(), DIRTY_PAINT, |_c: EventCtx, _v: i64| {
+        header_anc_hits.set(header_anc_hits.get() + 1)
+    }) catch { assert(false); return }
+    let sub_q = model_host.subscribe[String](query_f, DIRTY_LAYOUT, |_c: EventCtx, _v: String| {
+        query_hits.set(query_hits.get() + 1)
+    }) catch { assert(false); return }
+    let sub_p = model_host.subscribe[i64](min_prio_f, DIRTY_LAYOUT, |_c: EventCtx, _v: i64| {
+        min_prio_hits.set(min_prio_hits.get() + 1)
+    }) catch { assert(false); return }
+    let sub_c = model_host.subscribe[i64](checked_f, DIRTY_PAINT, |_c: EventCtx, _v: i64| {
+        checked_hits.set(checked_hits.get() + 1)
+    }) catch { assert(false); return }
+    let sub_banner = model_host.subscribe[i64](banner_f, DIRTY_PAINT, |_c: EventCtx, _v: i64| {}) catch {
+        assert(false); return
+    }
+    let _ = pulse_x_f
+    let _ = only_open_f
+
+    assert(graph.flush_frame())
+    assert_eq(filter_anc_hits.get(), 1)
+    assert_eq(header_anc_hits.get(), 1)
+    assert_eq(query_hits.get(), 1)
+    assert_eq(min_prio_hits.get(), 1)
+    assert_eq(checked_hits.get(), 1)
+
+    // Batched filter update: mutating query + min_priority in one batch fires filter ancestor ONCE
+    // and leaves header_anc & checked untouched!
+    assert(model_host.batch(|mut h: ModelHost[WorkspaceModel]| {
+        let _ = (h.set[String](query_f, "perf", |mut m: WorkspaceModel, v: String| { m.filters.query = v })).is_ok()
+        let _ = (h.set[i64](min_prio_f, 2, |mut m: WorkspaceModel, v: i64| { m.filters.min_priority = v })).is_ok()
+        // Dedup equal write inside batch:
+        let _ = (h.set[i64](min_prio_f, 2, |mut m: WorkspaceModel, v: i64| { m.filters.min_priority = v })).is_ok()
+    }) catch { false })
+    assert_eq(query_hits.get(), 2)
+    assert_eq(min_prio_hits.get(), 2)
+    assert_eq(filter_anc_hits.get(), 2)
+    assert_eq(header_anc_hits.get(), 1)
+    assert_eq(checked_hits.get(), 1)
+
+    // Lazy GC verification: unsubscribe banner_f and verify its lazy signal was reclaimed
+    let gc_before = model_host.stats().total_lazy_gcs
+    assert(model_host.unsubscribe(sub_banner))
+    assert(model_host.stats().total_lazy_gcs > gc_before)
+    assert(!model_host.field_signal_is_allocated(ws, banner_f.field_path()))
+
+    // --- Pillar 2: Collection + StoreVec + VariableVirtualList + Single/Multi Selection ---
+    let issues = Collection[i64, IssueRow].create(graph)
+    let i101 = issues.insert(graph, 101, |w: WriteCtx| make_issue_row(w, "Fix layout thrash", true, 1, 0xef4444ff)) ?? { assert(false); return }
+    let i102 = issues.insert(graph, 102, |w: WriteCtx| make_issue_row(w, "Optimize paint cache", true, 2, 0x3b82f6ff)) ?? { assert(false); return }
+    let i103 = issues.insert(graph, 103, |w: WriteCtx| make_issue_row(w, "Archive legacy doc", false, 3, 0x64748bff)) ?? { assert(false); return }
+    let i104 = issues.insert(graph, 104, |w: WriteCtx| make_issue_row(w, "Ship U16 dogfood", true, 1, 0x22c55eff)) ?? { assert(false); return }
+    assert_eq(issues.len(), 4)
+
+    // O(1) Sparse single-select active inspector via Selection[i64]
+    let active_sel = Selection[i64].create(graph)
+    let sel_101_hits = UnsafeCell[i64].new(0)
+    let sel_102_hits = UnsafeCell[i64].new(0)
+    let sel_104_hits = UnsafeCell[i64].new(0)
+    let sel_watch = graph.push_owner()
+    let m101 = graph.create_memo(|t: TrackCtx, _c: i64| -> i64 { if active_sel.is_selected(t, 101) { 1 } else { 0 } }, 0)
+    let m102 = graph.create_memo(|t: TrackCtx, _c: i64| -> i64 { if active_sel.is_selected(t, 102) { 1 } else { 0 } }, 0)
+    let m104 = graph.create_memo(|t: TrackCtx, _c: i64| -> i64 { if active_sel.is_selected(t, 104) { 1 } else { 0 } }, 0)
+    assert(bind_observed_i64(graph, collector, BindingSource.Memo(m101), 201, 1, DIRTY_PAINT, "sel.101", |_s: BindingSlot, _v: i64, _c: i64| {
+        sel_101_hits.set(sel_101_hits.get() + 1)
+    }, 0).is_some())
+    assert(bind_observed_i64(graph, collector, BindingSource.Memo(m102), 202, 1, DIRTY_PAINT, "sel.102", |_s: BindingSlot, _v: i64, _c: i64| {
+        sel_102_hits.set(sel_102_hits.get() + 1)
+    }, 0).is_some())
+    assert(bind_observed_i64(graph, collector, BindingSource.Memo(m104), 204, 1, DIRTY_PAINT, "sel.104", |_s: BindingSlot, _v: i64, _c: i64| {
+        sel_104_hits.set(sel_104_hits.get() + 1)
+    }, 0).is_some())
+    assert(active_sel.select(graph, Some(101)))
+    assert(graph.flush_frame())
+    let _ = collector.snapshot_and_reset()
+
+    // Switch single selection 101 -> 102: ONLY 101 and 102 fire, 104 untouched, layout-free!
+    let h101_pre = sel_101_hits.get()
+    let h102_pre = sel_102_hits.get()
+    let h104_pre = sel_104_hits.get()
+    assert(active_sel.select(graph, Some(102)))
+    assert(graph.flush_frame())
+    assert_eq(sel_101_hits.get(), h101_pre + 1)
+    assert_eq(sel_102_hits.get(), h102_pre + 1)
+    assert_eq(sel_104_hits.get(), h104_pre)
+    let sel_snap = collector.snapshot_and_reset()
+    assert_eq(sel_snap.totals.affected_bindings, builtin.lossy_to[u64](2))
+    assert_msg(sel_snap.totals.is_layout_free(), "O(1) selection switch must be layout-free")
+    sel_snap.destroy()
+
+    // Multi-select bulk triage via per-item `checked: Lens[bool]` (0 list-wide invalidation!)
+    let list_order_runs = UnsafeCell[i64].new(0)
+    let order_memo = graph.create_memo(|t: TrackCtx, _c: i64| -> i64 {
+        list_order_runs.set(list_order_runs.get() + 1)
+        return issues.order_revision(t) ?? 0
+    }, 0)
+    assert(graph.bind_i64(BindingSource.Memo(order_memo), 210, 1, DIRTY_LAYOUT, |_s: BindingSlot, _v: i64, _c: i64| {}, 0).is_some())
+    assert(graph.flush_frame())
+    let order_base = list_order_runs.get()
+
+    assert(issues.update_item(graph, i101.handle(), |w: WriteCtx, r: IssueRow| { let _ = r.checked.set(w, true) }))
+    assert(issues.update_item(graph, i104.handle(), |w: WriteCtx, r: IssueRow| { let _ = r.checked.set(w, true) }))
+    assert(model_host.set[i64](checked_f, 2, |mut m: WorkspaceModel, v: i64| { m.stats.checked_count = v }) catch { false })
+    assert(graph.flush_frame())
+    assert_eq(list_order_runs.get(), order_base) // zero list-wide invalidation!
+    assert_eq(checked_hits.get(), 2)
+    assert(i101.fields.checked.peek_write(graph) ?? false)
+    assert(!(i102.fields.checked.peek_write(graph) ?? true))
+    assert(i104.fields.checked.peek_write(graph) ?? false)
+
+    // Filter open issues + reorder by priority + sync to VariableVirtualList with variable heights
+    let vlist = VariableVirtualList.create(0, 44.0, 640.0, 220.0, 44.0, 8, ScrollAnchorMode.FreeScroll { scroll_y: 0.0 })
+    defer vlist.destroy()
+    // Reorder backlog: put P1 items (104, 101) first, then 102, 103
+    assert(issues.reorder(graph, [104, 101, 102, 103]))
+    // Build filtered open-only key slice -> [104, 101, 102] (excludes closed 103)
+    let mut open_keys = Vec[u64].new()
+    let mut idx: i64 = 0
+    while idx < issues.len() {
+        if let Some(it) = issues.item_at(idx) {
+            if it.fields.open.peek_write(graph) ?? false {
+                open_keys.push(builtin.lossy_to[u64](it.key))
+            }
+        }
+        idx = idx + 1
+    }
+    assert_eq(open_keys.len(), 3)
+    vlist.sync_keyed_items(open_keys.as_slice(), 44.0)
+    assert_eq(vlist.len(), 3)
+    assert_eq(vlist.item_key(0) ?? 0, 104)
+    assert_eq(vlist.item_key(1) ?? 0, 101)
+    assert_eq(vlist.item_key(2) ?? 0, 102)
+    // Expanded issue 101 row keeps its custom 96px height across removal of 104!
+    let _ = vlist.update_height_by_key(101, 96.0)
+    let slots0 = vlist.recycle_slots()
+    assert(slots0.index_get(0).rebound)
+    assert(issues.remove(graph, 104))
+    assert(!i104.is_live(graph))
+    // Re-sync filtered open keys -> [101, 102]
+    vlist.sync_keyed_items([101, 102], 44.0)
+    assert_eq(vlist.len(), 2)
+    assert_eq(vlist.item_key(0) ?? 0, 101)
+    assert(vlist.item_height(0) > 95.0 && vlist.item_height(0) < 97.0)
+    let slots1 = vlist.recycle_slots()
+    assert(slots1.index_get(0).rebound)
+    assert_eq(slots1.index_get(0).item_key, 101)
+
+    // Sidebar Milestones via StoreVec[i64, MilestoneRow]
+    let milestones = StoreVec[i64, MilestoneRow].create(graph)
+    assert(milestones.append(graph, 1, |w: WriteCtx| make_milestone_row(w, "v0.5.0 Field Reactive", 85)).is_some())
+    assert(milestones.append(graph, 2, |w: WriteCtx| make_milestone_row(w, "v0.5.1 Incremental GPU", 100)).is_some())
+    let tok1 = milestones.token_of(1) ?? -1
+    assert(tok1 > 0)
+    assert(milestones.replace(graph, 1, |w: WriteCtx| make_milestone_row(w, "v0.5.0 Field Reactive (GA)", 100)).is_some())
+    assert(milestones.row_if_token(1, tok1).is_none())
+    assert(milestones.select(graph, Some(1)))
+    assert_eq(milestones.peek_selected_key(graph) ?? -1, 1)
+    milestones.destroy(graph)
+
+    let _ = i103
+    assert(model_host.unsubscribe(sub_f_anc))
+    assert(model_host.unsubscribe(sub_h_anc))
+    assert(model_host.unsubscribe(sub_q))
+    assert(model_host.unsubscribe(sub_p))
+    assert(model_host.unsubscribe(sub_c))
+    assert(graph.dispose_owner(sel_watch))
+    active_sel.destroy(graph)
+    issues.destroy(graph)
+}
+
+// ============================================================================
+// Pillar 3: Async Resource[T, E] + EventCtx.run_latest + Unmount Cancellation
+// ============================================================================
+
+@io
+fn run_workbench_async_resource_flow(write: WriteCtx) -> void {
+    let mut graph = write
+    let mut res_host = ResourceHost[IssueDetailPayload, String].new(2, 8)
+    defer res_host.destroy()
+
+    let page = UiScope.mount(graph)
+    defer page.close()
+
+    let selected_issue = page.state(101)
+    let detail_res = res_host.bind(page)
+    assert(detail_res.is_idle())
+    assert_eq(detail_res.status().to_code(), RESOURCE_STATUS_IDLE)
+
+    let status_transitions = UnsafeCell[i64].new(0)
+    let last_status_code = UnsafeCell[i64].new(-1)
+    let Some(sub_st) = page.subscribe(detail_res.status_signal(), |_ctx: EventCtx, code: i64| {
+        status_transitions.set(status_transitions.get() + 1)
+        last_status_code.set(code)
+    }) else { assert(false); return }
+    defer { let _ = sub_st.cancel() }
+
+    let fetch_trigger = detail_res.trigger[FetchIssueDetailJob]()
+
+    // Deferred button action: zero borrow of `res_host` inside UI click handler!
+    let load_selected_click = page.action(|ctx: EventCtx| {
+        let id = ctx.get(selected_issue) ?? 0
+        assert(ctx.run_latest(fetch_trigger, FetchIssueDetailJob { issue_id: id, fail_mode: false }))
+    })
+    let load_failing_click = page.action(|ctx: EventCtx| {
+        let id = ctx.get(selected_issue) ?? 0
+        assert(ctx.run_latest(fetch_trigger, FetchIssueDetailJob { issue_id: id, fail_mode: true }))
+    })
+
+    // Rapid clicks 101 -> 102 -> 103 coalesce latest-wins before hitting worker!
+    load_selected_click()
+    assert(page.dispatch(|ctx: EventCtx| { let _ = ctx.set(selected_issue, 102) }))
+    load_selected_click()
+    assert(page.dispatch(|ctx: EventCtx| { let _ = ctx.set(selected_issue, 103) }))
+    load_selected_click()
+    assert_eq(res_host.queued(), 1)
+
+    // Pump frame -> Loading -> Ready(103)
+    assert(res_host.drain_until(8, 5000000000))
+    let _ = graph.flush_frame()
+    assert(detail_res.is_ready())
+    assert_eq(detail_res.status().to_code(), RESOURCE_STATUS_READY)
+    let loaded_id = res_host.read_ready(detail_res, |p: IssueDetailPayload| -> i64 { return p.issue_id }) ?? -1
+    assert_eq(loaded_id, 103)
+
+    // Trigger failure -> Failed(E) -> take_error -> retry -> Ready(103)
+    load_failing_click()
+    assert(res_host.drain_until(8, 5000000000))
+    let _ = graph.flush_frame()
+    assert(detail_res.is_failed())
+    assert_eq(detail_res.status().to_code(), RESOURCE_STATUS_FAILED)
+    let err_msg = res_host.read_error(detail_res, |e: String| -> String { return e }) ?? ""
+    assert(contains(err_msg, "fetch_timeout:issue-103"))
+    let Some(taken_err) = res_host.take_error(detail_res) else { assert(false); return }
+    let _ = graph.flush_frame()
+    assert(contains(taken_err, "issue-103"))
+    assert(detail_res.is_idle())
+
+    // Retry succeeds and hands off payload cleanly via take_ready
+    load_selected_click()
+    assert(res_host.drain_until(8, 5000000000))
+    let _ = graph.flush_frame()
+    assert(detail_res.is_ready())
+    let Some(payload) = res_host.take_ready(detail_res) else { assert(false); return }
+    let _ = graph.flush_frame()
+    assert_eq(payload.issue_id, 103)
+    assert(detail_res.is_idle())
+
+    // Unmount cancellation: open secondary drawer scope, start gated job, close drawer mid-flight!
+    let drawer = UiScope.mount(write)
+    let drawer_res = res_host.bind(drawer)
+    let started = Completion.new()
+    let release = Completion.new()
+    assert(res_host.run_latest(drawer_res, GatedDrawerFetchJob {
+        issue_id: 999,
+        started: started,
+        release: release,
+    }))
+    assert(drawer_res.is_loading())
+    assert_eq(drawer_res.status().to_code(), RESOURCE_STATUS_LOADING)
+    assert(started.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 3000000000)).is_ok())
+
+    // Unmount drawer while worker is blocked, then release worker and pump host frame.
+    drawer.close()
+    let _ = res_host.frame(8)
+    release.complete()
+    assert(res_host.status(drawer_res).is_none())
+    assert(status_transitions.get() >= 4)
+    let _ = last_status_code.get()
+    let _ = res_host.shutdown(3000000000)
+}
+
+// ============================================================================
+// Pillar 4 + 5: IncrementalChainOracle + Live Telemetry + Agent/Dev Diagnostics
+// ============================================================================
+
+@io
+fn run_workbench_incremental_and_diagnostics_flow(write: WriteCtx, collector: ReactiveTelemetryCollector) -> void {
+    let mut graph = write
+    let app = AppScopes.create(64, 32) catch { assert(false); return }
+    defer app.destroy()
+    let app_scope = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+
+    let mut store = DrawnComponentStore[PanelProps, PanelDomain, PanelLayout].new()
+    let hdr_id = store.mount(
+        app, app_scope, graph, UiKey.Signed(1), 1,
+        PanelProps { kind: 0 },
+        build_panel_spec(ViewportSizingMode.FixedExternalViewport, 0x1e293bff, 0, 0, 0.0, 0x22c55eff),
+    ) catch { assert(false); return }
+    let badge_id = store.mount(
+        app, app_scope, graph, UiKey.Signed(2), 1,
+        PanelProps { kind: 1 },
+        build_panel_spec(ViewportSizingMode.IntrinsicContent, 0x1d4ed8ff, 0x38bdf8ff, 4, 0.0, 0),
+    ) catch { assert(false); return }
+    let detail_id = store.mount(
+        app, app_scope, graph, UiKey.Signed(3), 1,
+        PanelProps { kind: 2 },
+        build_panel_spec(ViewportSizingMode.FixedExternalViewport, 0x111827ff, 0x94a3b8ff, 2, 0.0, 0),
+    ) catch { assert(false); return }
+
+    // Wire observed reactive signals for each dirty tier so collector captures real live updates
+    let sig_pulse = graph.create_f64(0.0)
+    let sig_badge_col = graph.create_i64(0x1d4ed8ff)
+    let sig_detail_lines = graph.create_i64(2)
+    let sig_drawer_open = graph.create_str("closed")
+
+    assert(bind_observed_f64(graph, collector, BindingSource.Signal(sig_pulse), 301, 1, DIRTY_COMPOSITE, "wb.sync_pulse_x", |_s: BindingSlot, _v: f64, _c: i64| {}, 0).is_some())
+    assert(bind_observed_i64(graph, collector, BindingSource.Signal(sig_badge_col), 302, 2, DIRTY_PAINT, "wb.badge_rgba", |_s: BindingSlot, _v: i64, _c: i64| {}, 0).is_some())
+    assert(bind_observed_i64(graph, collector, BindingSource.Signal(sig_detail_lines), 303, 3, DIRTY_LAYOUT, "wb.detail_lines", |_s: BindingSlot, _v: i64, _c: i64| {}, 0).is_some())
+    assert(bind_observed_str(graph, collector, BindingSource.Signal(sig_drawer_open), 304, 4, DIRTY_TREE, "wb.drawer_mode", |_s: BindingSlot, _v: String, _c: i64| {}, 0).is_some())
+    assert(graph.flush_frame())
+    let _ = collector.snapshot_and_reset()
+
+    let caps = make_caps()
+    let oracle = IncrementalChainOracle.create(WB_W, WB_H, 1.0, caps) catch { assert(false); return }
+    defer oracle.destroy()
+    let scroll_dom = IndependentScrollDomain.create(1, DamageRectPx { x: 0, y: 0, width: WB_W, height: WB_H }, 0, 0, WB_H)
+    defer scroll_dom.destroy()
+
+    let empty_dirty: [0]DamageRectPx = []
+    let empty_occ: [0]DamageRectPx = []
+    let no_clip: Option[SurfaceRect] = None
+
+    // Frame 1: Cold mount (DIRTY_TREE)
+    let _ = store.begin_frame_barrier(hdr_id, graph, 1) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(badge_id, graph, 1) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(detail_id, graph, 1) catch { assert(false); 0 }
+    let hdr_ext = store.run_measure(hdr_id, graph, Extent { width: 160, height: 22 }) catch { assert(false); Extent { width: 160, height: 22 } }
+    let badge_ext0 = store.run_measure(badge_id, graph, Extent { width: 144, height: 20 }) catch { assert(false); Extent { width: 52, height: 20 } }
+    let det_ext = store.run_measure(detail_id, graph, Extent { width: 144, height: 56 }) catch { assert(false); Extent { width: 144, height: 56 } }
+    assert(store.run_place_and_internal_layout(hdr_id, graph, hdr_ext).is_ok())
+    assert(store.run_place_and_internal_layout(badge_id, graph, badge_ext0).is_ok())
+    assert(store.run_place_and_internal_layout(detail_id, graph, det_ext).is_ok())
+    assert(store.run_paint(hdr_id, graph).is_ok())
+    assert(store.run_paint(badge_id, graph).is_ok())
+    assert(store.run_paint(detail_id, graph).is_ok())
+
+    let mut inc1 = empty_tape()
+    assert(store.bake_retained_tape_into(hdr_id, mut inc1, 0.0, 0.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(badge_id, mut inc1, 8.0, 30.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(detail_id, mut inc1, 8.0, 56.0, no_clip).is_ok())
+    let ref1 = build_reference_workbench_tape(0x1e293bff, 0.0, 0x22c55eff, 0x1d4ed8ff, 0x38bdf8ff, 4, 2, 0x94a3b8ff, false)
+    let p1 = scroll_dom.plan_scroll_frame(0, WB_W, WB_H, caps, oracle.pending_full_repaint_reason(), empty_dirty[0..0], empty_occ[0..0], 8)
+    let v1 = oracle.verify_chain_frame(move inc1, move ref1, move p1, IncrementalChainStep {
+        expected_tier: DIRTY_TREE,
+        reactive_writes: 4,
+        tree_rebuilds: 1,
+        external_measure_runs: 3,
+        internal_layout_runs: 3,
+        paint_rerecords: 3,
+    }, false, WB_BG) catch { assert(false); return }
+    assert_msg(v1.tier_invariants_ok && v1.invariant_violation_mask == CHAIN_INV_OK && v1.frame.mismatched_pixels == 0, "WB_F1_TREE")
+
+    // Frame 2: DIRTY_COMPOSITE pulse animation (0 tree rebuilds, 0 layout, 0 paint re-record, O(1) PaintSlot!)
+    assert(graph.set_f64(sig_pulse, 16.0))
+    assert(graph.flush_frame())
+    collector.sync_graph_counts(graph)
+    collector.record_flush()
+
+    let _ = store.mark_dirty_tier(hdr_id, DIRTY_COMPOSITE) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(hdr_id, graph, 2) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(badge_id, graph, 2) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(detail_id, graph, 2) catch { assert(false); 0 }
+    let _ = store.run_measure(hdr_id, graph, hdr_ext) catch { assert(false); hdr_ext }
+    let _ = store.run_measure(badge_id, graph, Extent { width: 144, height: 20 }) catch { assert(false); badge_ext0 }
+    let _ = store.run_measure(detail_id, graph, det_ext) catch { assert(false); det_ext }
+    assert(store.run_place_and_internal_layout(hdr_id, graph, hdr_ext).is_ok())
+    assert(store.run_place_and_internal_layout(badge_id, graph, badge_ext0).is_ok())
+    assert(store.run_place_and_internal_layout(detail_id, graph, det_ext).is_ok())
+    assert(store.run_paint(hdr_id, graph).is_ok())
+    assert(store.run_paint(badge_id, graph).is_ok())
+    assert(store.run_paint(detail_id, graph).is_ok())
+
+    let dmg_pulse = store.apply_translate_slot_fast(
+        hdr_id, 1, 2, 16.0, 0.0,
+        SurfaceRect { x: 8.0, y: 5.0, w: 10.0, h: 12.0 },
+    ) catch { assert(false); return }
+    let _ = store.apply_rgba_slot_fast(hdr_id, 3, 4, 5, 6, 0x4ade80ff, dmg_pulse) catch { assert(false); return }
+
+    let mut inc2 = empty_tape()
+    assert(store.bake_retained_tape_into(hdr_id, mut inc2, 0.0, 0.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(badge_id, mut inc2, 8.0, 30.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(detail_id, mut inc2, 8.0, 56.0, no_clip).is_ok())
+    let ref2 = build_reference_workbench_tape(0x1e293bff, 16.0, 0x4ade80ff, 0x1d4ed8ff, 0x38bdf8ff, 4, 2, 0x94a3b8ff, false)
+    let dmg2_px = damage_rect_from_surface_rect_offset(dmg_pulse, 0.0, 0.0, WB_W, WB_H) ?? { assert(false); return }
+    let d2: [1]DamageRectPx = [dmg2_px]
+    let p2 = scroll_dom.plan_scroll_frame(0, WB_W, WB_H, caps, oracle.pending_full_repaint_reason(), d2[0..1], empty_occ[0..0], 8)
+    let v2 = oracle.verify_chain_frame(move inc2, move ref2, move p2, IncrementalChainStep {
+        expected_tier: DIRTY_COMPOSITE,
+        reactive_writes: 1,
+        layout_cache_hits: 3,
+        paint_cache_hits: 3,
+        slot_fast_updates: 2,
+        sibling_subtrees_untouched: 2,
+    }, true, WB_BG) catch { assert(false); return }
+    assert_msg(v2.tier_invariants_ok && v2.frame.mismatched_pixels == 0, "WB_F2_COMPOSITE")
+
+    // Frame 3: DIRTY_PAINT badge tone flip (0 layout runs, layout cache hit, localized badge damage!)
+    assert(graph.set_i64(sig_badge_col, 0x0f766eff))
+    assert(graph.flush_frame())
+    collector.sync_graph_counts(graph)
+    collector.record_flush()
+
+    assert(store.mutate_domain(badge_id, graph, |d: PanelDomain| (PanelDomain {
+        fill_rgba: 0x0f766eff,
+        accent_rgba: d.accent_rgba,
+        lines_or_chars: d.lines_or_chars,
+        pulse_x: d.pulse_x,
+        pulse_rgba: d.pulse_rgba,
+    }, DRAWN_DIRTY_PAINT)).is_ok())
+    let _ = store.begin_frame_barrier(hdr_id, graph, 3) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(badge_id, graph, 3) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(detail_id, graph, 3) catch { assert(false); 0 }
+    let _ = store.run_measure(hdr_id, graph, hdr_ext) catch { assert(false); hdr_ext }
+    let _ = store.run_measure(badge_id, graph, Extent { width: 144, height: 20 }) catch { assert(false); badge_ext0 }
+    let _ = store.run_measure(detail_id, graph, det_ext) catch { assert(false); det_ext }
+    assert(store.run_place_and_internal_layout(hdr_id, graph, hdr_ext).is_ok())
+    assert(store.run_place_and_internal_layout(badge_id, graph, badge_ext0).is_ok())
+    assert(store.run_place_and_internal_layout(detail_id, graph, det_ext).is_ok())
+    assert(store.run_paint(hdr_id, graph).is_ok())
+    assert(store.run_paint(badge_id, graph).is_ok())
+    assert(store.run_paint(detail_id, graph).is_ok())
+
+    let mut inc3 = empty_tape()
+    assert(store.bake_retained_tape_into(hdr_id, mut inc3, 0.0, 0.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(badge_id, mut inc3, 8.0, 30.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(detail_id, mut inc3, 8.0, 56.0, no_clip).is_ok())
+    let ref3 = build_reference_workbench_tape(0x1e293bff, 16.0, 0x4ade80ff, 0x0f766eff, 0x38bdf8ff, 4, 2, 0x94a3b8ff, false)
+    let dmg3_px = damage_rect_from_surface_rect_offset(
+        SurfaceRect { x: 0.0, y: 0.0, w: builtin.lossy_to[f32](badge_ext0.width), h: 20.0 },
+        8.0, 30.0, WB_W, WB_H,
+    ) ?? { assert(false); return }
+    let d3: [1]DamageRectPx = [dmg3_px]
+    let p3 = scroll_dom.plan_scroll_frame(0, WB_W, WB_H, caps, oracle.pending_full_repaint_reason(), d3[0..1], empty_occ[0..0], 8)
+    let v3 = oracle.verify_chain_frame(move inc3, move ref3, move p3, IncrementalChainStep {
+        expected_tier: DIRTY_PAINT,
+        reactive_writes: 1,
+        layout_cache_hits: 3,
+        paint_rerecords: 1,
+        paint_cache_hits: 2,
+        sibling_subtrees_untouched: 2,
+    }, true, WB_BG) catch { assert(false); return }
+    assert_msg(v3.tier_invariants_ok && v3.frame.mismatched_pixels == 0, "WB_F3_PAINT")
+
+    // Check Pillar 5 on the layout-free window (Frames 2 + 3: COMPOSITE + PAINT only!)
+    let obs = collector.as_observation(empty_changes)
+    let bridge = AgentBridge.create(AgentHost {
+        snapshot: || "{\"app\":\"keel-triage-workbench\",\"open_issues\":3}",
+        query: |_q: String| "{\"matches\":3}",
+        act: |_a: String| "{\"ok\":true}",
+        observe: obs,
+        history: empty_history(),
+        inspect_accessibility: Some(|| "{\"role\":\"window\",\"name\":\"Keel Triage Workbench\"}"),
+    })
+    let lf_totals = bridge.reactive_totals() ?? ReactiveTelemetryCounters.zero()
+    assert_eq(lf_totals.affected_bindings, builtin.lossy_to[u64](2))
+    assert_eq(lf_totals.composite_updates, builtin.lossy_to[u64](1))
+    assert_eq(lf_totals.paint_updates, builtin.lossy_to[u64](1))
+    assert_msg(is_layout_free_update(lf_totals), "COMPOSITE + PAINT workbench window must be layout-free")
+
+    let session = DevSessionIdentity {
+        worktree_id: "wt-u16-dogfood",
+        application_run_id: "run-u16-001",
+        source_revision: "u16-dogfood",
+        build_identity: "u16-release-triage",
+        code_epoch: 1,
+        state_revision: 3,
+        frame_id: 3,
+        target_id: "triage-main",
+        cdp_session_id: "cdp-u16-001",
+    }
+    let outcome = FourStageOutcome {
+        code_applied: CodeAppliedStatus.Applied,
+        frame_capture_ready: FrameCaptureStatus.Ready,
+        action_delivered: ActionDeliveryStatus.Dispatched,
+        business_outcome: BusinessOutcomeStatus.Verified,
+    }
+    let gate = evaluate_reactive_budget(session, lf_totals, DevReactiveBudget {
+        max_affected_bindings: 4,
+        max_rebuilt_components: 0,
+        max_layout_passes: 0,
+        max_repainted_nodes: 4,
+        max_heap_allocations: 0,
+        require_layout_free: true,
+    })
+    assert_eq(gate.as_str(), "pass")
+
+    let Some(move snap_cdp) = bridge.reactive_telemetry() else { assert(false); return }
+    let cdp_json = format_cdp_reactive_telemetry_json(session, outcome, move snap_cdp)
+    assert(contains(cdp_json, "\"cdp_session_id\":\"cdp-u16-001\""))
+    assert(contains(cdp_json, "\"business_verified\":true"))
+    assert(contains(cdp_json, "\"layout_free\":true"))
+
+    let diag_view_json = bridge.diagnostics_view_json()
+    assert(contains(diag_view_json, "\"keel-triage-workbench\""))
+    assert(contains(diag_view_json, "\"wb.sync_pulse_x\""))
+    assert(contains(diag_view_json, "\"wb.badge_rgba\""))
+
+    // Audit workbench UI kit tree + live reactive telemetry snapshot
+    let theme = resolve_kit_theme(DesignArchetype.WorkbenchDense, ThemePalette.Light)
+    let wb_tree = KitSurface(KitSurfaceProps {
+        tone: SurfaceTone.Raised,
+        border: BorderTone.Subtle,
+        padding: KitSpace.Md,
+        radius: KitRadius.Lg,
+        children: UiChildren.from_slice([KitStack(KitStackProps {
+            gap: KitSpace.Sm,
+            children: UiChildren.from_slice([
+                KitText(KitTextProps {
+                    text: Rx[String].const("Keel Issue & Release Triage Workbench"),
+                    role: TypeRole.Title,
+                    tone: TextTone.Primary,
+                }),
+                KitActionButton(KitActionButtonProps {
+                    label: Rx[String].const("Refresh Selected Issue"),
+                    prominence: Prominence.Primary,
+                    archetype: DesignArchetype.WorkbenchDense,
+                }),
+            ]),
+        })]),
+    })
+    let Some(move snap_kit) = bridge.reactive_telemetry() else { assert(false); return }
+    let kit_report = audit_ui_node_tree_with_telemetry(wb_tree, 1280, 800, theme, move snap_kit)
+    assert_msg(kit_report.is_clean(), "workbench Kit tree must pass aesthetic + telemetry audit")
+    let kit_json = format_audit_report_json(move kit_report)
+    assert(contains(kit_json, "\"reactive_telemetry\":"))
+
+    let Some(move snap_rx_audit) = bridge.reactive_telemetry() else { assert(false); return }
+    let rx_audit = audit_reactive_telemetry(move snap_rx_audit, ReactiveDiagnosticsThreshold {
+        require_layout_free: true,
+        require_zero_heap_allocs: true,
+    })
+    assert_msg(rx_audit.is_clean(), "layout-free workbench window passes R1401-R1406")
+    let rx_audit_json = format_reactive_diagnostics_json(move rx_audit)
+    assert(contains(rx_audit_json, "\"clean\":true"))
+
+    // Reset telemetry window before Frame 4 (DIRTY_LAYOUT) & Frame 5 (DIRTY_TREE)
+    let _ = bridge.reset_reactive_telemetry_json()
+
+    // Frame 4: DIRTY_LAYOUT detail pane expands 2 -> 4 wrapped lines (0 tree rebuilds, header & badge untouched!)
+    assert(graph.set_i64(sig_detail_lines, 4))
+    assert(graph.flush_frame())
+    collector.sync_graph_counts(graph)
+    collector.record_flush()
+
+    let _ = store.mark_dirty_tier(detail_id, DIRTY_LAYOUT) catch { assert(false); 0 }
+    assert(store.mutate_domain(detail_id, graph, |d: PanelDomain| (PanelDomain {
+        fill_rgba: d.fill_rgba,
+        accent_rgba: d.accent_rgba,
+        lines_or_chars: 4,
+        pulse_x: d.pulse_x,
+        pulse_rgba: d.pulse_rgba,
+    }, DRAWN_DIRTY_PAINT)).is_ok())
+    let _ = store.begin_frame_barrier(hdr_id, graph, 4) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(badge_id, graph, 4) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(detail_id, graph, 4) catch { assert(false); 0 }
+    let _ = store.run_measure(hdr_id, graph, hdr_ext) catch { assert(false); hdr_ext }
+    let _ = store.run_measure(badge_id, graph, Extent { width: 144, height: 20 }) catch { assert(false); badge_ext0 }
+    let _ = store.run_measure(detail_id, graph, det_ext) catch { assert(false); det_ext }
+    assert(store.run_place_and_internal_layout(hdr_id, graph, hdr_ext).is_ok())
+    assert(store.run_place_and_internal_layout(badge_id, graph, badge_ext0).is_ok())
+    assert(store.run_place_and_internal_layout(detail_id, graph, det_ext).is_ok())
+    assert(store.run_paint(hdr_id, graph).is_ok())
+    assert(store.run_paint(badge_id, graph).is_ok())
+    assert(store.run_paint(detail_id, graph).is_ok())
+
+    let mut inc4 = empty_tape()
+    assert(store.bake_retained_tape_into(hdr_id, mut inc4, 0.0, 0.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(badge_id, mut inc4, 8.0, 30.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(detail_id, mut inc4, 8.0, 56.0, no_clip).is_ok())
+    let ref4 = build_reference_workbench_tape(0x1e293bff, 16.0, 0x4ade80ff, 0x0f766eff, 0x38bdf8ff, 4, 4, 0x94a3b8ff, false)
+    let dmg4_px = damage_rect_from_surface_rect_offset(SurfaceRect { x: 0.0, y: 0.0, w: 144.0, h: 56.0 }, 8.0, 56.0, WB_W, WB_H) ?? { assert(false); return }
+    let d4: [1]DamageRectPx = [dmg4_px]
+    let p4 = scroll_dom.plan_scroll_frame(0, WB_W, WB_H, caps, oracle.pending_full_repaint_reason(), d4[0..1], empty_occ[0..0], 8)
+    let v4 = oracle.verify_chain_frame(move inc4, move ref4, move p4, IncrementalChainStep {
+        expected_tier: DIRTY_LAYOUT,
+        reactive_writes: 1,
+        internal_layout_runs: 1,
+        layout_cache_hits: 2,
+        paint_rerecords: 1,
+        paint_cache_hits: 2,
+        sibling_subtrees_untouched: 2,
+    }, true, WB_BG) catch { assert(false); return }
+    assert_msg(v4.tier_invariants_ok && v4.frame.mismatched_pixels == 0, "WB_F4_LAYOUT")
+
+    // Frame 5: DIRTY_TREE structural drawer open (explicit tree rebuild verified with 0-pixel diff)
+    assert(graph.set_str(sig_drawer_open, "open"))
+    assert(graph.flush_frame())
+    collector.sync_graph_counts(graph)
+    collector.record_flush()
+
+    let drawer_id = store.mount(
+        app, app_scope, graph, UiKey.Signed(4), 1,
+        PanelProps { kind: 1 },
+        build_panel_spec(ViewportSizingMode.FixedExternalViewport, 0x7c3aedff, 0x7c3aedff, 0, 0.0, 0),
+    ) catch { assert(false); return }
+    let _ = store.begin_frame_barrier(drawer_id, graph, 5) catch { assert(false); 0 }
+    let drw_ext = Extent { width: 40, height: 20 }
+    let _ = store.run_measure(drawer_id, graph, drw_ext) catch { assert(false); drw_ext }
+    assert(store.run_place_and_internal_layout(drawer_id, graph, drw_ext).is_ok())
+    assert(store.run_paint(drawer_id, graph).is_ok())
+
+    let mut inc5 = empty_tape()
+    assert(store.bake_retained_tape_into(hdr_id, mut inc5, 0.0, 0.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(badge_id, mut inc5, 8.0, 30.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(detail_id, mut inc5, 8.0, 56.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(drawer_id, mut inc5, 116.0, 30.0, no_clip).is_ok())
+    let ref5 = build_reference_workbench_tape(0x1e293bff, 16.0, 0x4ade80ff, 0x0f766eff, 0x38bdf8ff, 4, 4, 0x94a3b8ff, true)
+    let dmg5_px = damage_rect_from_surface_rect_offset(SurfaceRect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }, 116.0, 30.0, WB_W, WB_H) ?? { assert(false); return }
+    let d5: [1]DamageRectPx = [dmg5_px]
+    let p5 = scroll_dom.plan_scroll_frame(0, WB_W, WB_H, caps, oracle.pending_full_repaint_reason(), d5[0..1], empty_occ[0..0], 8)
+    let v5 = oracle.verify_chain_frame(move inc5, move ref5, move p5, IncrementalChainStep {
+        expected_tier: DIRTY_TREE,
+        reactive_writes: 1,
+        tree_rebuilds: 1,
+        external_measure_runs: 1,
+        internal_layout_runs: 1,
+        paint_rerecords: 1,
+    }, false, WB_BG) catch { assert(false); return }
+    assert_msg(v5.tier_invariants_ok && v5.frame.mismatched_pixels == 0, "WB_F5_TREE_DRAWER")
+
+    let lt_totals = bridge.reactive_totals() ?? ReactiveTelemetryCounters.zero()
+    assert_eq(lt_totals.layout_updates, builtin.lossy_to[u64](1))
+    assert_eq(lt_totals.tree_updates, builtin.lossy_to[u64](1))
+    assert_msg(!is_layout_free_update(lt_totals), "LAYOUT + TREE window must NOT report layout-free")
+
+    let summary = oracle.summary()
+    assert_eq(summary.total_invariant_failures, builtin.lossy_to[u64](0))
+    assert_eq(summary.oracle_perf.total_mismatched_pixels, builtin.lossy_to[u64](0))
+    assert_eq(summary.composite_frames, builtin.lossy_to[u64](1))
+    assert_eq(summary.paint_frames, builtin.lossy_to[u64](1))
+    assert_eq(summary.layout_frames, builtin.lossy_to[u64](1))
+    assert_eq(summary.tree_frames, builtin.lossy_to[u64](2))
+    println(f"U16_WORKBENCH_ORACLE composite_dmg={summary.composite_damage_permille}pm paint_dmg={summary.paint_damage_permille}pm layout_dmg={summary.layout_damage_permille}pm pixel_savings={summary.oracle_perf.pixel_write_savings_permille}pm")
+
+    assert(store.unmount(drawer_id, graph).is_ok())
+    assert(store.unmount(detail_id, graph).is_ok())
+    assert(store.unmount(badge_id, graph).is_ok())
+    assert(store.unmount(hdr_id, graph).is_ok())
+    store.destroy()
+    assert(app.close(app_scope))
+    assert(app.retire(app_scope).is_ok())
+    assert(app.close(app.root()))
+    assert(app.retire(app.root()).is_ok())
+}
+
+@io
+fn main() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(4194304))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        let collector = ReactiveTelemetryCollector.create()
+        defer collector.destroy()
+
+        graph.with_write(|write: WriteCtx| {
+            run_workbench_state_and_collection_flow(write, collector)
+        })
+        graph.with_write(|write: WriteCtx| {
+            run_workbench_async_resource_flow(write)
+        })
+        graph.with_write(|write: WriteCtx| {
+            run_workbench_incremental_and_diagnostics_flow(write, collector)
+        })
+        graph.destroy()
+    }
+    println("dogfood_u16_workspace PASS")
+}

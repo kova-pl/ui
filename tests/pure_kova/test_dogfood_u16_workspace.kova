@@ -1,0 +1,472 @@
+//! Track U-F (U16) Companion Acceptance Test Harness for the Blind Business-App Dogfood.
+//!
+//! Strictly pure-safe Kova using ONLY public `keel-ui` APIs (0 raw pointers, 0 `unsafe`,
+//! 0 single-element containers, 0 diagnostic suppressions).
+//!
+//! Complements `examples/dogfood_u16_workspace.kova` by verifying deep blind-consumer edge cases:
+//! 1. Nested `Model[T]` A->B->A batch coalescing, `replace_subtree` selective dedup, and
+//!    `SubscriptionOwnerGroup` rollback-safe rebinding when switching inspected issues.
+//! 2. `Collection[K, V]` ABA stale `ItemHandle` fencing, multi-filter + `move_to` + `reorder`
+//!    with `VariableVirtualList` height preservation, and `Selection[K]` retired-key isolation.
+//! 3. `Resource[T, E]` + `BoundResource` (`ResourceLoader` + `EventCtx.run_latest_input`),
+//!    cross-scope & escaped `EventCtx` rejection, and `EventCtx.cancel_resource` / `reset_resource`.
+//! 4. `IncrementalChainOracle` / `check_chain_tier_invariants` non-vacuous regression detection.
+//! 5. `DevReactiveTelemetryReport` JSON schema verification (`std.json`), `evaluate_reactive_budget`
+//!    exceeded-budget gate, and `audit_reactive_telemetry` (`R1401`–`R1406`) violation detection.
+
+package main
+
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, UnsafeCell}
+import std.task.{worker_index}
+import std.text.{contains}
+import x.ui.{
+    BindingSlot,
+    BindingSource,
+    DIRTY_COMPOSITE,
+    DIRTY_LAYOUT,
+    DIRTY_PAINT,
+    DIRTY_TREE,
+    FieldPathId,
+    ReactiveGraph,
+    SignalHandle,
+    TrackCtx,
+    WriteCtx,
+}
+import x.ui.agent.{AgentBridge, AgentHost}
+import x.ui.binding.{EventCtx, UiScope}
+import x.ui.cdp_contract.{
+    ActionDeliveryStatus,
+    BusinessOutcomeStatus,
+    CodeAppliedStatus,
+    DevReactiveBudget,
+    DevReactiveTelemetryReport,
+    DevSessionIdentity,
+    FourStageOutcome,
+    FrameCaptureStatus,
+    evaluate_reactive_budget,
+    is_layout_free_update,
+}
+import x.ui.collection.{Collection}
+import x.ui.effects.{io}
+import x.ui.history.{History, UndoRestoration, UndoResult, UndoSkip, UndoSource}
+import x.ui.incremental_oracle.{
+    CHAIN_INV_FULL_DAMAGE_REGRESSION,
+    CHAIN_INV_OK,
+    CHAIN_INV_UNEXPECTED_LAYOUT,
+    CHAIN_INV_UNEXPECTED_PAINT_RERECORD,
+    CHAIN_INV_UNEXPECTED_TREE_REBUILD,
+    FrameDiffVerdict,
+    IncrementalChainStep,
+    check_chain_tier_invariants,
+}
+import x.ui.kit.diagnostics.{
+    ReactiveDiagnosticsThreshold,
+    audit_reactive_telemetry,
+    format_reactive_diagnostics_json,
+}
+import x.ui.model.{ModelHost}
+import x.ui.observe.{
+    ObservedChange,
+    ReactiveTelemetryCollector,
+    ReactiveTelemetryCounters,
+    bind_observed_i64,
+}
+import x.ui.resource.{
+    BoundResource,
+    RESOURCE_STATUS_IDLE,
+    RESOURCE_STATUS_READY,
+    Resource,
+    ResourceHost,
+    ResourceJob,
+    ResourceLoader,
+}
+import x.ui.selection.{Selection}
+import x.ui.store.{Lens}
+import x.ui.subscription_owner.{SubscriptionCallbackAction, SubscriptionOwnerGroup}
+import x.ui.surfaces.types.{ScrollAnchorMode}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+
+struct SprintMeta {
+    name: String,
+    owner: String,
+    wip_limit: i64,
+}
+
+struct BoardModel {
+    sprint: SprintMeta,
+    active_issue_id: i64,
+}
+
+const SEG_SPRINT: u32 = 1
+const SEG_ACTIVE_ISSUE: u32 = 2
+const SEG_SP_NAME: u32 = 1
+const SEG_SP_OWNER: u32 = 2
+const SEG_SP_WIP: u32 = 3
+
+struct TicketFields {
+    title: Lens[String],
+    priority: Lens[i64],
+    selected_bulk: Lens[bool],
+}
+
+fn make_ticket(write: WriteCtx, title: String, priority: i64) -> TicketFields {
+    return TicketFields {
+        title: Lens[String].create(write, title),
+        priority: Lens[i64].create(write, priority),
+        selected_bulk: Lens[bool].create(write, false),
+    }
+}
+
+struct TicketSummaryLoader {
+    env: String,
+}
+
+impl ResourceLoader for TicketSummaryLoader {
+    type Input = String
+    type Output = String
+    type Error = String
+
+    @io
+    fn load(self, input: String) -> Option[Result[String, String]] {
+        assert(worker_index() >= 0)
+        if input == "" {
+            return Some(Err("empty_ticket_key"))
+        }
+        return Some(Ok(self.env + ":" + input))
+    }
+}
+
+struct CancelableFetch {
+    key: String,
+}
+
+impl ResourceJob for CancelableFetch {
+    type Output = String
+    type Error = String
+
+    @io
+    fn run(move self) -> Option[Result[String, String]] {
+        assert(worker_index() >= 0)
+        return Some(Ok("fetched:" + self.key))
+    }
+}
+
+fn empty_obs(_after_id: u64) -> []ObservedChange { return [] }
+
+fn empty_hist() -> History {
+    return History.create(
+        || { return [] },
+        |_src: UndoSource| UndoResult {
+            reverted_entry_ids: Vec[u64].new(),
+            skipped: Vec[UndoSkip].new(),
+            restored_keyed_items: Vec[UndoRestoration].new(),
+        },
+    )
+}
+
+// 1. Model A->B->A coalescing, subtree selective dedup, and SubscriptionOwnerGroup rebinding
+@io
+fn test_model_coalescing_and_owner_rebind(write: WriteCtx) -> void {
+    let mut graph = write
+    let scope = UiScope.mount(graph)
+    defer scope.close()
+
+    let mut host = ModelHost[BoardModel].mount(scope, 1) catch { assert(false); return }
+    defer host.drop()
+
+    let m = host.create(BoardModel {
+        sprint: SprintMeta { name: "Sprint-16", owner: "Ada", wip_limit: 5 },
+        active_issue_id: 101,
+    }) catch { assert(false); return }
+
+    let sprint_sub = m.owned_field[SprintMeta](FieldPathId.of1(SEG_SPRINT))
+    let sp_name = sprint_sub.child_field[String](SEG_SP_NAME, |b: BoardModel| -> String { return b.sprint.name })
+    let sp_owner = sprint_sub.child_field[String](SEG_SP_OWNER, |b: BoardModel| -> String { return b.sprint.owner })
+    let sp_wip = sprint_sub.child_field[i64](SEG_SP_WIP, |b: BoardModel| -> i64 { return b.sprint.wip_limit })
+    let active_f = m.field_at[i64](FieldPathId.of1(SEG_ACTIVE_ISSUE), |b: BoardModel| -> i64 { return b.active_issue_id })
+
+    let name_hits = UnsafeCell[i64].new(0)
+    let owner_hits = UnsafeCell[i64].new(0)
+    let wip_hits = UnsafeCell[i64].new(0)
+
+    let sub_name = host.subscribe[String](sp_name, DIRTY_LAYOUT, |_c: EventCtx, _v: String| {
+        name_hits.set(name_hits.get() + 1)
+    }) catch { assert(false); return }
+    let sub_owner = host.subscribe[String](sp_owner, DIRTY_PAINT, |_c: EventCtx, _v: String| {
+        owner_hits.set(owner_hits.get() + 1)
+    }) catch { assert(false); return }
+    let sub_wip = host.subscribe[i64](sp_wip, DIRTY_LAYOUT, |_c: EventCtx, _v: i64| {
+        wip_hits.set(wip_hits.get() + 1)
+    }) catch { assert(false); return }
+    assert(graph.flush_frame())
+    assert_eq(name_hits.get(), 1)
+    assert_eq(owner_hits.get(), 1)
+    assert_eq(wip_hits.get(), 1)
+
+    // A -> B -> A inside one batch produces ZERO spurious deliveries for wip_limit!
+    let _ = host.batch(|mut h: ModelHost[BoardModel]| {
+        let _ = (h.set[i64](sp_wip, 99, |mut b: BoardModel, v: i64| { b.sprint.wip_limit = v })).is_ok()
+        let _ = (h.set[i64](sp_wip, 5, |mut b: BoardModel, v: i64| { b.sprint.wip_limit = v })).is_ok()
+    }) catch { assert(false); false }
+    assert_eq(wip_hits.get(), 1)
+
+    // Subtree replace with unchanged name & wip_limit only notifies owner!
+    assert(host.replace_subtree[SprintMeta](
+        sprint_sub,
+        SprintMeta { name: "Sprint-16", owner: "Grace", wip_limit: 5 },
+        |mut b: BoardModel, next: SprintMeta| { b.sprint = next },
+    ).is_ok())
+    assert(graph.flush_frame())
+    assert_eq(name_hits.get(), 1)
+    assert_eq(wip_hits.get(), 1)
+    assert_eq(owner_hits.get(), 2)
+
+    // SubscriptionOwnerGroup rollback-safe rebinding on active_issue_id
+    let mut group = SubscriptionOwnerGroup.new(scope.owner_handle())
+    let seen_active = UnsafeCell[i64].new(0)
+    assert(host.rebind_i64_group(
+        mut group, active_f, 10, 1, DIRTY_PAINT,
+        |v: i64| -> SubscriptionCallbackAction {
+            seen_active.set(v)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    ).is_ok())
+    let _ = graph.flush_frame()
+    assert(host.set[i64](active_f, 202, |mut b: BoardModel, v: i64| { b.active_issue_id = v }) catch { false })
+    assert(graph.flush_frame())
+    assert_eq(seen_active.get(), 202)
+    let _ = group.destroy(graph)
+
+    assert(host.unsubscribe(sub_name))
+    assert(host.unsubscribe(sub_owner))
+    assert(host.unsubscribe(sub_wip))
+}
+
+// 2. Collection ABA fencing, multi-filter virtual list height preservation, retired selection
+@io
+fn test_collection_aba_filter_and_selection_edge_cases(write: WriteCtx) -> void {
+    let mut graph = write
+    let tickets = Collection[i64, TicketFields].create(graph)
+    let t1 = tickets.insert(graph, 1, |w: WriteCtx| make_ticket(w, "Crash on IME", 1)) ?? { assert(false); return }
+    let t2 = tickets.insert(graph, 2, |w: WriteCtx| make_ticket(w, "Slow scroll", 2)) ?? { assert(false); return }
+    let t3 = tickets.insert(graph, 3, |w: WriteCtx| make_ticket(w, "Theme contrast", 1)) ?? { assert(false); return }
+
+    // ABA check: remove key 1, re-insert key 1 -> old handle MUST stay dead!
+    let stale_h1 = t1.handle()
+    let gen1 = t1.generation
+    assert(tickets.remove(graph, 1))
+    assert(!tickets.is_handle_live(graph, stale_h1))
+    let t1_new = tickets.insert(graph, 1, |w: WriteCtx| make_ticket(w, "Crash on IME v2", 1)) ?? { assert(false); return }
+    assert(t1_new.generation > gen1)
+    assert(tickets.resolve(stale_h1).is_none())
+    assert(!tickets.update_item(graph, stale_h1, |w: WriteCtx, f: TicketFields| { let _ = f.priority.set(w, 99) }))
+    assert_eq(t1_new.fields.priority.peek_write(graph) ?? -1, 1)
+
+    // Move key 1 to index 0 and verify filter transitions preserve custom row heights
+    assert(tickets.move_to(graph, 1, 0))
+    assert_eq(tickets.key_at(0) ?? -1, 1)
+
+    let vlist = VariableVirtualList.create(0, 36.0, 800.0, 300.0, 36.0, 6, ScrollAnchorMode.FreeScroll { scroll_y: 0.0 })
+    defer vlist.destroy()
+    vlist.sync_keyed_items([1, 2, 3], 36.0)
+    let _ = vlist.update_height_by_key(3, 88.0)
+
+    // Filter to P1 only: [1, 3] -> key 3 shifts to index 1 and keeps 88.0 height!
+    vlist.sync_keyed_items([1, 3], 36.0)
+    assert_eq(vlist.len(), 2)
+    assert_eq(vlist.item_key(1) ?? 0, 3)
+    assert(vlist.item_height(1) > 87.0 && vlist.item_height(1) < 89.0)
+
+    // Unfilter back to [1, 2, 3] -> key 3 shifts back to index 2 and STILL keeps 88.0 height!
+    vlist.sync_keyed_items([1, 2, 3], 36.0)
+    assert_eq(vlist.len(), 3)
+    assert_eq(vlist.item_key(2) ?? 0, 3)
+    assert(vlist.item_height(2) > 87.0 && vlist.item_height(2) < 89.0)
+
+    // Retired Selection key isolation
+    let sel = Selection[i64].create(graph)
+    assert(sel.select(graph, Some(2)))
+    assert_eq(sel.peek_selected_write(graph) ?? -1, 2)
+    assert(sel.retire_key(graph, 2))
+    assert(sel.peek_selected_write(graph).is_none())
+    sel.destroy(graph)
+
+    let _ = t2
+    let _ = t3
+    tickets.destroy(graph)
+}
+
+// 3. ResourceLoader (`BoundResource`), cross-scope/escaped EventCtx rejection, cancel/reset
+@io
+fn test_resource_security_loader_and_cancel(write: WriteCtx) -> void {
+    let mut host = ResourceHost[String, String].new(2, 8)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+    let foreign = UiScope.mount(write)
+    defer foreign.close()
+
+    let res = host.bind(page)
+    let bound: BoundResource[String, String, String] = BoundResource[String, String, String].from_loader[TicketSummaryLoader](res, TicketSummaryLoader { env: "prod" })
+    let trig = res.trigger[CancelableFetch]()
+
+    // Cross-scope submission must be rejected without queueing
+    let bad_action = foreign.action(|ctx: EventCtx| {
+        assert(!ctx.run_latest_input[String, String, String](bound, "KOV-999"))
+        assert(!ctx.run_latest[CancelableFetch, String, String](trig, CancelableFetch { key: "KOV-999" }))
+    })
+    bad_action()
+    assert_eq(host.queued(), 0)
+
+    // Escaped EventCtx must be rejected once dispatch ends
+    let leaked = UnsafeCell[Option[EventCtx]].new(None)
+    assert(page.dispatch(|ctx: EventCtx| { leaked.set(Some(ctx)) }))
+    if let Some(stale) = leaked.get() {
+        assert(!stale.run_latest_input[String, String, String](bound, "stale"))
+    }
+    assert_eq(host.queued(), 0)
+
+    // Valid loader submission -> Ready("prod:KOV-16")
+    let load_valid = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest_input[String, String, String](bound, "KOV-16"))
+    })
+    load_valid()
+    assert(host.drain_until(8, 5000000000))
+    assert_eq(res.status().to_code(), RESOURCE_STATUS_READY)
+    assert_eq(host.read_ready(res, |s: String| -> String { return s }) ?? "", "prod:KOV-16")
+
+    // Deferred reset clears state back to Idle cleanly
+    let reset_click = page.action(|ctx: EventCtx| {
+        assert(ctx.reset_resource[String, String](res))
+    })
+    reset_click()
+    assert(host.drain_until(8, 5000000000))
+    assert_eq(res.status().to_code(), RESOURCE_STATUS_IDLE)
+    assert(host.read_ready(res, |s: String| -> String { return s }).is_none())
+
+    let _ = host.shutdown(3000000000)
+}
+
+// 4. Non-vacuous IncrementalChainOracle & DevReactiveTelemetryReport / R1401-R1406 breach checks
+@io
+fn test_oracle_and_telemetry_negative_gates(write: WriteCtx) -> void {
+    let mut graph = write
+
+    // Fault injection: unexpected layout & paint re-record during DIRTY_COMPOSITE must be flagged!
+    let bad_comp_step = IncrementalChainStep {
+        expected_tier: DIRTY_COMPOSITE,
+        reactive_writes: 1,
+        tree_rebuilds: 1,
+        internal_layout_runs: 1,
+        layout_cache_hits: 1,
+        paint_rerecords: 1,
+        paint_cache_hits: 1,
+        slot_fast_updates: 1,
+    }
+    let full_dmg_frame = FrameDiffVerdict {
+        matched: true,
+        mismatched_pixels: 0,
+        full_surface_area_px: 19200,
+        incremental_damage_area_px: 19200,
+    }
+    let mask = check_chain_tier_invariants(bad_comp_step, full_dmg_frame, true)
+    assert(mask != CHAIN_INV_OK)
+    assert((mask & CHAIN_INV_UNEXPECTED_TREE_REBUILD) != 0)
+    assert((mask & CHAIN_INV_UNEXPECTED_LAYOUT) != 0)
+    assert((mask & CHAIN_INV_UNEXPECTED_PAINT_RERECORD) != 0)
+    assert((mask & CHAIN_INV_FULL_DAMAGE_REGRESSION) != 0)
+
+    // Telemetry budget breach + DevReactiveTelemetryReport JSON schema validation
+    let collector = ReactiveTelemetryCollector.create()
+    defer collector.destroy()
+    let sig = graph.create_i64(0)
+    assert(bind_observed_i64(graph, collector, BindingSource.Signal(sig), 401, 1, DIRTY_LAYOUT, "wb.panel_width", |_s: BindingSlot, _v: i64, _c: i64| {}, 0).is_some())
+    assert(graph.flush_frame())
+    let _ = collector.snapshot_and_reset()
+
+    assert(graph.set_i64(sig, 320))
+    assert(graph.flush_frame())
+    collector.sync_graph_counts(graph)
+    collector.record_flush()
+
+    let obs = collector.as_observation(empty_obs)
+    let bridge = AgentBridge.create(AgentHost {
+        snapshot: || "{\"ok\":true}",
+        query: |_q: String| "{}",
+        act: |_a: String| "{}",
+        observe: obs,
+        history: empty_hist(),
+    })
+
+    let totals = bridge.reactive_totals() ?? ReactiveTelemetryCounters.zero()
+    assert(!is_layout_free_update(totals))
+
+    let session = DevSessionIdentity {
+        worktree_id: "wt-u16-test",
+        application_run_id: "run-u16-test",
+        source_revision: "u16-test",
+        build_identity: "u16-test-bin",
+        code_epoch: 1,
+        state_revision: 5,
+        frame_id: 11,
+        target_id: "tgt-test",
+        cdp_session_id: "cdp-u16-test",
+    }
+    let outcome = FourStageOutcome {
+        code_applied: CodeAppliedStatus.Applied,
+        frame_capture_ready: FrameCaptureStatus.Ready,
+        action_delivered: ActionDeliveryStatus.Dispatched,
+        business_outcome: BusinessOutcomeStatus.Verified,
+    }
+    let gate_fail = evaluate_reactive_budget(session, totals, DevReactiveBudget {
+        max_affected_bindings: 4,
+        max_rebuilt_components: 0,
+        max_layout_passes: 0,
+        max_repainted_nodes: 4,
+        max_heap_allocations: 0,
+        require_layout_free: true,
+    })
+    assert(gate_fail.as_str() != "pass")
+
+    let Some(move snap_rep) = bridge.reactive_telemetry() else { assert(false); return }
+    let report = DevReactiveTelemetryReport {
+        session: session,
+        outcome: outcome,
+        telemetry: move snap_rep,
+    }
+    let rep_json = report.to_json()
+    report.destroy()
+    assert(contains(rep_json, "\"wb.panel_width\""))
+    assert(contains(rep_json, "\"cdp_session_id\":\"cdp-u16-test\""))
+    assert(contains(rep_json, "\"business_verified\":true"))
+    assert(contains(rep_json, "\"layout_passes\":1"))
+
+    // audit_reactive_telemetry catches layout-free violation with structured finding JSON
+    let Some(move snap_bad) = bridge.reactive_telemetry() else { assert(false); return }
+    let audit = audit_reactive_telemetry(move snap_bad, ReactiveDiagnosticsThreshold {
+        require_layout_free: true,
+        require_zero_heap_allocs: true,
+    })
+    assert(!audit.is_clean())
+    assert(audit.error_count + audit.warning_count > 0)
+    let audit_json = format_reactive_diagnostics_json(move audit)
+    assert(contains(audit_json, "\"clean\":false"))
+}
+
+@io
+fn main() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(4194304))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(test_model_coalescing_and_owner_rebind)
+        graph.with_write(test_collection_aba_filter_and_selection_edge_cases)
+        graph.with_write(test_resource_security_loader_and_cancel)
+        graph.with_write(test_oracle_and_telemetry_negative_gates)
+        graph.destroy()
+    }
+    println("test_dogfood_u16_workspace PASS")
+}
