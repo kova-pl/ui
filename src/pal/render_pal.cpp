@@ -390,7 +390,7 @@ if (renderer.captured) return renderer.result; } } } } entry.empty = true; retur
 CTFontRef base_ct = font->ct_fonts[style_idx & 3u]; if (!base_ct) { entry.empty = true; return entry; }
 CFStringRef cfs = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(utf8), static_cast<CFIndex>(len), kCFStringEncodingUTF8, false);
 if (!cfs) { entry.empty = true; return entry; } const void* keys[1] = {kCTFontAttributeName}; const void* vals[1] = {base_ct};
-CFDictionaryRef attrs = CFDictionaryCreate(nullptr, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeValueCallBacks);
+CFDictionaryRef attrs = CFDictionaryCreate(nullptr, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 CFAttributedStringRef astr = CFAttributedStringCreate(nullptr, cfs, attrs);
 CTLineRef line = CTLineCreateWithAttributedString(astr); CFRelease(astr); CFRelease(attrs); CFRelease(cfs);
 CGFloat asc = 0, dsc = 0, lead = 0; const double adv = CTLineGetTypographicBounds(line, &asc, &dsc, &lead);
