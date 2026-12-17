@@ -5,6 +5,8 @@
 > **Experimental:** Kova and its ecosystem packages are under active early development. APIs, syntax, tooling, and binary formats may change without notice and are not yet recommended for production use.
 
 Pure-Kova user-interface framework, high-performance self-drawn surfaces (`x.ui.surfaces`), streaming Agent views (`x.ui.agent_views`), and thin C11 native platform host runtime for the Kova programming language.
+[UI dogfooding and acceptance guide (U1–U8)](docs/ui-dogfooding.md)
+
 
 ## Architecture Highlights
 
