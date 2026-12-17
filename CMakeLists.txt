@@ -58,8 +58,14 @@ if(APPLE)
         find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
         set(command "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/inspect_public_api.py"
             --sdk "${sdk}" "$<TARGET_FILE:kova_apple_common>" "$<TARGET_FILE:${host}>")
-        add_custom_target(inspect-public-api COMMAND ${command}
-            DEPENDS kova_apple_common "${host}" VERBATIM)
+        set(dependencies kova_apple_common "${host}")
+        if(TARGET kova_ui)
+            list(APPEND command --engine-archive "$<TARGET_FILE:kova_ui>")
+            list(APPEND dependencies kova_ui)
+        endif()
+        add_custom_target(inspect-public-api
+            COMMAND "${Python3_EXECUTABLE}" -B "${PROJECT_SOURCE_DIR}/scripts/test_inspect_public_api.py"
+            COMMAND ${command} DEPENDS ${dependencies} VERBATIM)
         if(BUILD_TESTING)
             add_test(NAME inspect-public-api COMMAND ${command})
         endif()
