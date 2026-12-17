@@ -13,7 +13,11 @@ if !jobs.run_latest(unread, Fetch { count: 42 }) {
 
 视图使用 `unread.state.rx()`，事件中用 `ctx.get(unread.state)` 读取。每次绑定都创建独立请求键。新请求覆盖相同绑定的旧请求。关闭 `scope` 立即使旧绑定无法再提交或写回。业务不需要保存任务句柄或等待工作线程。
 
-宿主在响应式计算之外，每帧调用一次 `let delivered = jobs.frame(4)`。这里最多轮询四个挂载槽和四个待处理任务。扫描到关闭的挂载时会请求取消，已完成的关闭挂载也不会收到旧回复。返回值统计已派发更新，包含新旧值相等的情形。刷新任务需要持有 `Send` 数据，结果需要满足 `Bindable + Send + Copy`。保持宿主及其借用字符串所在内存域存活，直至所有使用者退出。
+宿主在响应式计算之外，每帧调用一次 `let delivered = jobs.frame(4)`。这里最多轮询四个挂载槽和四个待处理任务。扫描到关闭的挂载时会请求取消，已完成的关闭挂载也不会收到旧回复。返回值统计已派发更新，包含新旧值相等的情形。刷新任务需要持有 `Send` 数据，结果需要满足 `Bindable + Send + Copy`。
+
+类型化页面状态可以直接保存 `String`，但当前编译器的 `String` 不实现 `Copy`。因此 `RefreshHost[String]` 和 `Latest[String]` 会被拒绝。计数、状态码等可以用 `i64` 传回，再由界面格式化为文本。需要独占结果时请改用 [TaskOwner](task-owner.md) 的同步借用接口。保持宿主和 UI 借用数据所在内存域存活，直至所有使用者退出。
+
+`run_latest` 要求对宿主的独占可变访问。请在宿主处理输入事件时调用，例如 [桌面示例](../examples/business_desktop/main.kova)。保留的 `scope.action` 闭包可以通过事件状态表达刷新请求，由宿主在下一帧提交。不要在该闭包中保留宿主的可变借用。
 
 退出时用 `jobs.shutdown(5000000000)` 关闭接纳、取消仍在处理的工作并最多等待五秒。返回 `false` 时保持宿主存活并重试。成功后用 `jobs.destroy()` 释放宿主，不能在图形帧里阻塞等待。实际测试见 [test_refresh.kova](../tests/pure_kova/test_refresh.kova)。
 
