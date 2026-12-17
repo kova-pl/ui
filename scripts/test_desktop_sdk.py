@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,7 +41,8 @@ FORBIDDEN_SDK_DOMAIN = re.compile(r'\b(?:VtParser|SshSession|PtyHandle|TerminalP
 FORBIDDEN_DBX_DOMAIN = re.compile(r'\b(?:Dbx\w*|SqlEngine|QueryPlan|CatalogTable)\b')
 FORBIDDEN_HEADLESS_DEP_PREFIXES = ('x.ui', 'x.infra', 'x.pal', 'x.dev', 'x.tooling')
 FORBIDDEN_HEADLESS_LINK_LIBS = re.compile(
-    r'(?:libgtk|libcairo|libpango|libX11|libwayland|libGL|libEGL|libvulkan|libwgpu|libskia)',
+    r'(?:libgtk|libcairo|libpango|libX11|libwayland|libGL|libEGL|libvulkan|libwgpu|libskia|'
+    r'/(?:AppKit|Cocoa|CoreGraphics|CoreText|Metal|MetalKit|QuartzCore|OpenGL)\.framework/)',
     re.I,
 )
 REQUIRED_FAMILIES = {'App/Window', 'KeyEvent/TextInput', 'Surface', 'Font', 'Transfer', 'VirtualAX'}
@@ -222,15 +224,19 @@ def _run_headless_isolated_consumer(compiler, directory, sample_path, expected_m
         out_bin = root / 'headless_app_sdk_consumer_bin'
         subprocess.run([compiler, 'build', 'main.kova', '-o', str(out_bin)],
                        cwd=root, check=True, timeout=180)
-        readelf = shutil.which('readelf')
-        if readelf:
-            dyn = subprocess.run([readelf, '-d', str(out_bin)],
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
-            needed = [line for line in dyn.stdout.splitlines() if '(NEEDED)' in line]
-            for line in needed:
-                assert not FORBIDDEN_HEADLESS_LINK_LIBS.search(line), (
-                    f'headless binary unexpectedly linked renderer/window/GPU library: {line}'
-                )
+        if sys.platform == 'darwin':
+            dyn = subprocess.check_output(['otool', '-L', str(out_bin)], text=True, timeout=30)
+            needed = dyn.splitlines()[1:]
+        elif sys.platform.startswith('linux') and shutil.which('readelf'):
+            dyn = subprocess.check_output(['readelf', '-d', str(out_bin)], text=True, timeout=30)
+            needed = [line for line in dyn.splitlines() if '(NEEDED)' in line]
+        else:
+            print(f"Headless linkage inspection unavailable on {sys.platform}", file=sys.stderr)
+            needed = []
+        for line in needed:
+            assert not FORBIDDEN_HEADLESS_LINK_LIBS.search(line), (
+                f'headless binary unexpectedly linked renderer/window/GPU library: {line}'
+            )
         res = subprocess.run([str(out_bin)], cwd=root, check=True,
                              stdout=subprocess.PIPE, text=True, timeout=120)
         assert expected_marker in res.stdout, res.stdout
