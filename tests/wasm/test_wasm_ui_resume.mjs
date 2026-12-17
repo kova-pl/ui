@@ -1,10 +1,8 @@
 import assert from "node:assert/strict"
 import {execFileSync} from "node:child_process"
-import {mkdtempSync, readFileSync, rmSync} from "node:fs"
-import {tmpdir} from "node:os"
-import {join} from "node:path"
+import {createHash} from "node:crypto"
+import {readFileSync} from "node:fs"
 import test from "node:test"
-import {fileURLToPath} from "node:url"
 import {gzipSync} from "node:zlib"
 import {
   DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_TREE,
@@ -527,28 +525,14 @@ test("exact events decode percent captures and register event types introduced b
 function emittedResumeFixture() {
   const binary = process.env.KOVA_SSR_TEST_BINARY
   if (binary) return execFileSync(binary, ["--emit-resume-fixture"], {encoding: "utf8"})
-  const work = mkdtempSync(join(tmpdir(), "kova-resume-"))
-  try {
-    const fixture = join(work, "kova-ui-ssr")
-    const palObj = join(work, "sys_pal.o")
-    const palLib = join(work, "libsys_pal.a")
-    const cwd = fileURLToPath(new URL("../..", import.meta.url))
-    execFileSync(process.env.CC ?? "cc", [
-      "-O2", "-Iinclude", "-c", "src/pal/sys_pal.c", "-o", palObj,
-    ], {cwd})
-    execFileSync(process.env.AR ?? "ar", ["rcs", palLib, palObj], {cwd})
-    const kovaBin = process.env.KOVA_BIN ??
-      (process.env.KOVA_SDK_DIR ? join(process.env.KOVA_SDK_DIR, "bin", "kova") : "kova")
-    execFileSync(kovaBin, [
-      "build", "cmd/kova_ui/main.kova", `--link-lib=${palLib}`, "-o", fixture,
-    ], {cwd, env: {...process.env, KOVA_CACHE_DIR: join(work, "cache")}})
-    return execFileSync(fixture, ["--emit-resume-fixture"], {encoding: "utf8"})
-  } finally {
-    rmSync(work, {recursive: true, force: true})
-  }
+  // The CLI removed the DOM emitter in 14e9777. See fixtures/README.md.
+  const bytes = readFileSync(new URL("./fixtures/resume.html", import.meta.url))
+  assert.equal(createHash("sha256").update(bytes).digest("hex"),
+    "44d801c4b02261916a857e66dec31e829ba8889949b22ee16b915054cb057f0b", "legacy SSR markup changed")
+  return bytes.toString("utf8")
 }
 
-test("C++ SSR output resumes scoped rows, text, and exact event callbacks", async () => {
+test("Legacy Kova SSR output resumes scoped rows, text, and exact event callbacks", async () => {
   const html = emittedResumeFixture()
   assert.doesNotMatch(html, /<(?:script|link)\b|\.wasm\b/i, "SSR emits 0 B of blocking JS and WASM")
   const root = parseHTML(html)
