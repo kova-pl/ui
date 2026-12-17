@@ -2,14 +2,69 @@
 
 ## 业务页面
 
-常规图形页面用 `x.ui.refresh.{RefreshHost}` 直接绑定 [UiScope](../x/ui/binding.kova) 的类型化状态。给定下文的 `Fetch` 和当前的 `scope`，宿主创建一次 `let mut jobs = RefreshHost[i64].new(2, 8)`，业务只需要以下操作。
+常规图形页面用 `RefreshHost` 将异步结果写回 [UiScope](binding.md) 的类型化状态。下面是可运行的完整程序，输出 `Unread 42`。可在 UI 仓库新建一个目录，将示例保存为其中的 `main.kova`，然后在仓库根目录执行 `kova run 目录名/main.kova --verify-llvm`。
+
+按钮事件只表达请求。宿主在事件结束后通过 `scope.read(requested.signal())` 读取请求标记并提交任务，成功后才清除标记。这里用布尔状态合并同一帧内的多次点击。若需携带不同参数，可以保存最后一次输入和一个待提交标记。拒收后保留标记并在下一帧创建新作业，不能再次移交已经被消费的作业。
 
 ```kova
-let unread = jobs.bind(scope, 0)
-if !jobs.run_latest(unread, Fetch { count: 42 }) {
-    println("Retry later")
+package main
+
+import std.task.{monotonic_now_ns}
+import x.ui.{ReactiveGraph, WriteCtx}
+import x.ui.binding.{UiScope, EventCtx}
+import x.ui.refresh.{RefreshHost}
+import x.ui.task_owner.{OwnerJob}
+import x.ui.view.{button}
+
+struct Fetch { count: i64 }
+
+impl OwnerJob for Fetch {
+    type Output = i64
+    @io
+    fn run(move self) -> Option[i64] { return Some(self.count) }
+}
+
+@io
+fn inbox(write: WriteCtx) {
+    let scope = UiScope.mount(write)
+    defer scope.close()
+    let mut jobs = RefreshHost[i64].new(2, 8)
+    defer jobs.destroy()
+    let unread = jobs.bind(scope, 0)
+    let requested = scope.state(false)
+    let refresh = button("Refresh", scope.action(|ctx: EventCtx| {
+        let _ = ctx.set(requested, true)
+    }))
+
+    // Only the demo drives the button and frames itself.
+    let Some(click) = refresh.on_click else { assert(false) }
+    click()
+    click()
+    let deadline = monotonic_now_ns() + 5000000000
+    while true {
+        assert(monotonic_now_ns() < deadline)
+        if scope.read(requested.signal()) ?? false {
+            if jobs.run_latest(unread, Fetch { count: 42 }) {
+                let _ = scope.dispatch(|ctx: EventCtx| { let _ = ctx.set(requested, false) })
+            }
+        }
+        let _ = jobs.frame(4)
+        if jobs.pending() == 0 && !(scope.read(requested.signal()) ?? false) { break }
+    }
+    let count = scope.read(unread.state.signal()) ?? -1
+    assert_eq(count, 42)
+    println(f"Unread {count}")
+    assert(jobs.shutdown(5000000000))
+}
+
+fn main() {
+    let mut graph = ReactiveGraph.create()
+    defer graph.destroy()
+    graph.with_write(|write: WriteCtx| { inbox(write) })
 }
 ```
+
+示例为了独立运行而主动触发两次点击并循环推进。真实窗口由事件循环调用按钮，每帧只执行循环体中的一次请求检查和一次 `jobs.frame(4)`，不要在绘制回调中用循环等待。图形宿主持有整个窗口共用的 `RefreshHost`，只在窗口退出时关闭它。单个页面只需要关闭自己的 `scope`。
 
 视图使用 `unread.state.rx()`，事件中用 `ctx.get(unread.state)` 读取。每次绑定都创建独立请求键。新请求覆盖相同绑定的旧请求。关闭 `scope` 立即使旧绑定无法再提交或写回。业务不需要保存任务句柄或等待工作线程。
 
