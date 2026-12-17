@@ -19,6 +19,19 @@ pub trait OwnerJob {
     fn run(move self) -> Option[Self.Output]
 }
 
+/// UI-thread deferred spawner handed to `TaskOwner.admit_launcher`.
+/// Runs on the UI thread during host frame draining; spawns the concrete
+/// `Send` job onto `tasks` and sends its output to `replies`.
+pub type DeferredLauncher[T] = fn(TaskScope, Channel[T]) -> bool
+
+/// Result of visiting a single slot in `TaskOwner`'s pending queue.
+pub enum VisitOutcome {
+    Idle,
+    Busy,
+    Published(ControllerId),
+    Discarded(ControllerId),
+}
+
 @unique
 struct Pending[T] {
     ticket: MutationTicket,
@@ -51,10 +64,34 @@ impl[T: Send] TaskOwner[T] {
         return self.values.create(move initial, None, None)
     }
 
-    /// Read synchronously. The handler borrows the current value.
+    /// Read synchronously. The handler borrows the current value without copying.
     @io
+    @no_suspend
     pub fn read[R](self, id: ControllerId, reader: @no_suspend fn(T) -> R) -> Result[R, String] {
         return self.values.read_value(id, reader)
+    }
+
+    /// UI-thread exclusive ownership handoff: replaces the mounted value and
+    /// returns the previously owned `T` by move without requiring `Copy`.
+    @io
+    @no_suspend
+    pub fn replace(mut self, id: ControllerId, move value: T) -> Result[T, String] {
+        return self.values.replace_value(id, move value)
+    }
+
+    @no_suspend
+    pub fn is_mounted(self, id: ControllerId) -> bool {
+        return self.values.is_mounted(id)
+    }
+
+    /// Number of currently pending (in-flight or uncollected) tasks for `id`.
+    pub fn pending_for(self, id: ControllerId) -> i64 {
+        let mut count: i64 = 0
+        for i in 0..self.pending.len() {
+            let Some(view) = self.pending.get(i) else { assert(false) }
+            if view[0].ticket.controller_id().equals(id) { count += 1 }
+        }
+        return count
     }
 
     /// Includes retired requests until a pump has settled them.
@@ -78,6 +115,73 @@ impl[T: Send] TaskOwner[T] {
     @io
     pub fn run_latest[J: OwnerJob[Output = T] + Send](mut self, id: ControllerId, manager: TaskMgr, move job: J) -> bool {
         return self.admit(id, manager, move job, true)
+    }
+
+    /// Submit via a UI-thread deferred launcher without replacing prior work.
+    @io
+    pub fn submit_launcher(mut self, id: ControllerId, manager: TaskMgr, launcher: DeferredLauncher[T]) -> bool {
+        return self.admit_launcher(id, manager, launcher, false)
+    }
+
+    /// Submit via a UI-thread deferred launcher, cancelling superseded work on `id`.
+    @io
+    pub fn run_latest_launcher(mut self, id: ControllerId, manager: TaskMgr, launcher: DeferredLauncher[T]) -> bool {
+        return self.admit_launcher(id, manager, launcher, true)
+    }
+
+    /// Cancel all in-flight tasks for `id` and advance its mutation epoch so
+    /// late replies are fenced as stale, while keeping the slot mounted.
+    @io
+    pub fn cancel_id(mut self, id: ControllerId) -> bool {
+        if self.values.advance_epoch(id).is_err() { return false }
+        self.cancel_pending(id)
+        return true
+    }
+
+    /// Register an already-spawned `(TaskScope, Channel[T])` pair under a fresh
+    /// mutation epoch on `id`. On failure, cancels, joins, and destroys both.
+    @io
+    pub fn register_latest(mut self, id: ControllerId, tasks: TaskScope, replies: Channel[T]) -> bool {
+        if !self.values.is_mounted(id) {
+            tasks.cancel()
+            let _done = tasks.join().is_ok()
+            tasks.destroy()
+            replies.destroy()
+            return false
+        }
+        let ticket = self.values.issue_epoch(id) catch {
+            tasks.cancel()
+            let _done = tasks.join().is_ok()
+            tasks.destroy()
+            replies.destroy()
+            return false
+        }
+        self.cancel_pending(id)
+        self.pending.push_back(Pending[T] { ticket: move ticket, tasks: tasks, replies: replies })
+        return true
+    }
+
+    @io
+    fn admit_launcher(mut self, id: ControllerId, manager: TaskMgr, launcher: DeferredLauncher[T], cancel_previous: bool) -> bool {
+        if !self.values.is_mounted(id) { return false }
+        let tasks = TaskScope.new(manager, Deadline.none())
+        let replies = Channel[T].new(1)
+        if !launcher(tasks, replies) {
+            tasks.destroy()
+            replies.destroy()
+            return false
+        }
+        // No UI callback ran during admission, so this ID is still live.
+        let ticket = self.values.issue_epoch(id) catch {
+            tasks.cancel()
+            let _done = tasks.join().is_ok()
+            tasks.destroy()
+            replies.destroy()
+            return false
+        }
+        if cancel_previous { self.cancel_pending(id) }
+        self.pending.push_back(Pending[T] { ticket: move ticket, tasks: tasks, replies: replies })
+        return true
     }
 
     @io
@@ -124,33 +228,43 @@ impl[T: Send] TaskOwner[T] {
         }
     }
 
-    /// Try exactly one pending request. Return a changed ID only after
-    /// retiring its worker and channel. Busy requests rotate to the back.
+    /// Try exactly one pending request and report its detailed settlement outcome.
+    /// Busy requests rotate to the back.
     @io
-    pub fn visit(mut self) -> Option[ControllerId] {
-        let Some(move work) = self.pending.pop_front() else { return None }
+    pub fn visit_outcome(mut self) -> VisitOutcome {
+        let Some(move work) = self.pending.pop_front() else { return VisitOutcome.Idle }
         if !work.tasks.poll() {
             self.pending.push_back(move work)
-            return None
+            return VisitOutcome.Busy
         }
         let Pending { ticket: move ticket, tasks: tasks, replies: replies } = move work
+        let id = ticket.controller_id()
         let finished = tasks.join().is_ok()
         tasks.destroy()
         let reply = replies.try_recv()
         replies.destroy()
         if finished {
             if let Some(move value) = reply {
-                let id = ticket.controller_id()
                 let change = ChangeMeta.programmatic(ChangeReason.ActionResolved, true)
                 let result = self.values.commit_ticket(move ticket, move value, change)
-                if result.is_ok() { return Some(id) }
+                if result.is_ok() { return VisitOutcome.Published(id) }
                 self.ignored += 1
-                return None
+                return VisitOutcome.Discarded(id)
             }
         }
         self.values.cancel_ticket(move ticket)
         self.ignored += 1
-        return None
+        return VisitOutcome.Discarded(id)
+    }
+
+    /// Try exactly one pending request. Return a changed ID only after
+    /// retiring its worker and channel. Busy requests rotate to the back.
+    @io
+    pub fn visit(mut self) -> Option[ControllerId] {
+        return match self.visit_outcome() {
+            .Published(id) => Some(id),
+            _ => None,
+        }
     }
 
     /// Visit at most budget requests once each, rotating busy jobs to the
