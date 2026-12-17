@@ -7,6 +7,7 @@
 下面的控件限制音量范围。回调拿到校验通过后的值。请在 UI 线程和挂载使用的内存作用域内创建和使用控件。
 
 ```kova
+import std.mem.{ArenaMgr, ByteSize}
 import x.ui.controller.{Controller, ChangeMeta, ChangeReason}
 
 @pure
@@ -18,15 +19,19 @@ fn check_volume(value: i64, change: ChangeMeta) -> Result[void, String] {
 }
 
 fn main() {
-    let control = Controller[i64].create(30, Some(check_volume), None)
-    let alias = control
-    let edit = ChangeMeta.programmatic(ChangeReason.InputChange, true)
-    assert(alias.apply_change(80, edit).is_ok())
-    assert(control.apply_change(200, edit).is_err())
-    assert_eq(control.value(), 80)
-    control.unmount()
-    assert(alias.apply_change(20, edit).is_err())
-    control.destroy()
+    let arena = ArenaMgr.new(ByteSize.b(65536))
+    defer arena.destroy()
+    with (mem: arena) {
+        let control = Controller[i64].create(30, Some(check_volume), None)
+        let alias = control
+        let edit = ChangeMeta.programmatic(ChangeReason.InputChange, true)
+        assert(alias.apply_change(80, edit).is_ok())
+        assert(control.apply_change(200, edit).is_err())
+        assert_eq(control.value(), 80)
+        control.unmount()
+        assert(alias.apply_change(20, edit).is_err())
+        control.destroy()
+    }
 }
 ```
 
