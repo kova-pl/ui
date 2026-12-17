@@ -28,7 +28,8 @@
 
 package x.ui.drawn_component
 
-import std.collections.{BoundedVec, Vec}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
 import std.collections.entity_store.{EntityId, EntityStore}
 import x.app.scope.{AppScopes, ScopeId, ScopePhase, WorkTicket}
 import x.ui.{
@@ -37,6 +38,10 @@ import x.ui.{
     BindingSource,
     Canvas,
     CanvasProps,
+    DIRTY_COMPOSITE,
+    DIRTY_LAYOUT,
+    DIRTY_PAINT,
+    DIRTY_TREE,
     ListItems,
     OwnerHandle,
     ReadCtx,
@@ -58,6 +63,7 @@ import x.ui.hybrid.{
 import x.ui.paint.{
     PaintRecording,
     Painter,
+    rgba8_to_channels,
 }
 import x.ui.store.snapshot_signal.{
     SnapshotConsumerId,
@@ -155,6 +161,10 @@ pub struct DrawnComponentStats {
     pub paint_runs: u64 = 0,
     pub semantics_runs: u64 = 0,
     pub ime_runs: u64 = 0,
+    pub measure_cache_hits: u64 = 0,
+    pub layout_cache_hits: u64 = 0,
+    pub paint_cache_hits: u64 = 0,
+    pub slot_fast_runs: u64 = 0,
     pub stage_failures: u64 = 0,
     pub stale_callbacks_dropped: u64 = 0,
     pub retained_tape_bytes: i64 = 0,
@@ -326,6 +336,68 @@ fn dc_dirty_for_stage(stage_idx: i64, sizing: ViewportSizingMode) -> u32 {
 @pure
 @no_alloc
 @no_suspend
+pub fn classify_dirty_tier_bits(
+    dirty_tier: u8,
+    sizing_mode: ViewportSizingMode,
+) -> u32 {
+    if dirty_tier == DIRTY_COMPOSITE {
+        return DRAWN_DIRTY_SLOT_FAST
+    }
+    if dirty_tier == DIRTY_PAINT {
+        return DRAWN_DIRTY_PAINT
+    }
+    if dirty_tier == DIRTY_LAYOUT {
+        return match sizing_mode {
+            .FixedExternalViewport =>
+                DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_PAINT |
+                DRAWN_DIRTY_SEMANTICS | DRAWN_DIRTY_HIT_TEST | DRAWN_DIRTY_IME_GEOMETRY,
+            .IntrinsicContent =>
+                DRAWN_DIRTY_LAYOUT_EXTERNAL | DRAWN_DIRTY_LAYOUT_INTERNAL |
+                DRAWN_DIRTY_PAINT | DRAWN_DIRTY_SEMANTICS |
+                DRAWN_DIRTY_HIT_TEST | DRAWN_DIRTY_IME_GEOMETRY,
+        }
+    }
+    let _ = DIRTY_TREE
+    return DRAWN_DIRTY_TREE | DRAWN_DIRTY_LAYOUT_EXTERNAL |
+           DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_PAINT |
+           DRAWN_DIRTY_SEMANTICS | DRAWN_DIRTY_HIT_TEST | DRAWN_DIRTY_IME_GEOMETRY
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn dc_f32_min(a: f32, b: f32) -> f32 { return if a < b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn dc_f32_max(a: f32, b: f32) -> f32 { return if a > b { a } else { b } }
+
+@pure
+@no_alloc
+@no_suspend
+fn dc_f32_is_finite(v: f32) -> bool {
+    if v != v { return false }
+    let lim: f32 = 3.4e38
+    return v <= lim && v >= (0.0 - lim)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn dc_union_rects(a: SurfaceRect, b: SurfaceRect) -> SurfaceRect {
+    if a.w <= 0.0 || a.h <= 0.0 { return b }
+    if b.w <= 0.0 || b.h <= 0.0 { return a }
+    let x0 = dc_f32_min(a.x, b.x)
+    let y0 = dc_f32_min(a.y, b.y)
+    let x1 = dc_f32_max(a.x + a.w, b.x + b.w)
+    let y1 = dc_f32_max(a.y + a.h, b.y + b.h)
+    return SurfaceRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+@pure
+@no_alloc
+@no_suspend
 pub fn classify_snapshot_dirty_bits(
     impact: SnapshotLayoutImpact,
     sizing_mode: ViewportSizingMode,
@@ -387,6 +459,10 @@ struct DrawnComponentEntry[Props, DomainState, LayoutCache] {
     paint_runs: u64,
     semantics_runs: u64,
     ime_runs: u64,
+    measure_cache_hits: u64,
+    layout_cache_hits: u64,
+    paint_cache_hits: u64,
+    slot_fast_runs: u64,
     stage_failures: u64,
     stale_callbacks_dropped: u64,
     last_error: String,
@@ -422,6 +498,55 @@ fn dc_entry_retained_tape_len(retained: Option[PaintRecording]) -> i64 {
         return s.tape_len()
     }
     return 0
+}
+
+fn dc_build_ax_list_items(
+    move nodes: Vec[VirtualAccessNode],
+    empty_ax: VirtualAccessNode,
+) -> ListItems[VirtualAccessNode] {
+    let total = nodes.len()
+    if total <= 0 {
+        nodes.drop()
+        return ListItems[VirtualAccessNode] { len: 0, at: |_| empty_ax }
+    }
+    let mut chunk_start = ((total - 1) / 8) * 8
+    let mut acc = ListItems[VirtualAccessNode] { len: 0, at: |_| empty_ax }
+    while chunk_start >= 0 {
+        let rem = total - chunk_start
+        let chunk_n: i64 = if rem > 8 { 8 } else { rem }
+        let mut chunk: [8]VirtualAccessNode = [
+            empty_ax, empty_ax, empty_ax, empty_ax,
+            empty_ax, empty_ax, empty_ax, empty_ax,
+        ]
+        let mut i: i64 = 0
+        while i < chunk_n {
+            chunk[i] = nodes.index_get(chunk_start + i)
+            i = i + 1
+        }
+        let prev = acc
+        if prev.len == 0 {
+            acc = ListItems[VirtualAccessNode] {
+                len: chunk_n,
+                at: |idx: i64| {
+                    if idx >= 0 && idx < chunk_n { return chunk[idx] }
+                    return empty_ax
+                },
+            }
+        } else {
+            acc = ListItems[VirtualAccessNode] {
+                len: chunk_n + prev.len,
+                at: |idx: i64| {
+                    if idx >= 0 && idx < 8 { return chunk[idx] }
+                    if idx >= 8 { return (prev.at)(idx - 8) }
+                    return empty_ax
+                },
+            }
+        }
+        if chunk_start == 0 { break }
+        chunk_start = chunk_start - 8
+    }
+    nodes.drop()
+    return acc
 }
 
 @io
@@ -662,6 +787,10 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
             paint_runs: 0,
             semantics_runs: 0,
             ime_runs: 0,
+            measure_cache_hits: 0,
+            layout_cache_hits: 0,
+            paint_cache_hits: 0,
+            slot_fast_runs: 0,
             stage_failures: 0,
             stale_callbacks_dropped: 0,
             last_error: "",
@@ -751,6 +880,10 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
             paint_runs: slot[0].paint_runs,
             semantics_runs: slot[0].semantics_runs,
             ime_runs: slot[0].ime_runs,
+            measure_cache_hits: slot[0].measure_cache_hits,
+            layout_cache_hits: slot[0].layout_cache_hits,
+            paint_cache_hits: slot[0].paint_cache_hits,
+            slot_fast_runs: slot[0].slot_fast_runs,
             stage_failures: slot[0].stage_failures,
             stale_callbacks_dropped: slot[0].stale_callbacks_dropped,
             retained_tape_bytes: tape_b,
@@ -822,13 +955,13 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
                 ..base_props
             })
         } else {
-            // Read-only snapshot of >= 2 projected accessibility nodes (never a 1-element cell).
-            let ax_snap = BoundedVec[VirtualAccessNode].new(ax_len)
+            let mut ax_copy = Vec[VirtualAccessNode].with_capacity(ax_len)
             let mut ai: i64 = 0
             while ai < ax_len {
-                let _ = ax_snap.try_push(slot[0].ax_nodes.index_get(ai))
+                ax_copy.push(slot[0].ax_nodes.index_get(ai))
                 ai = ai + 1
             }
+            let ax_items = dc_build_ax_list_items(move ax_copy, empty_ax)
             Canvas(CanvasProps {
                 style: style,
                 virtual_accessibility: Some(|| {
@@ -838,10 +971,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
                             at: |_| empty_ax,
                         }
                     }
-                    return ListItems[VirtualAccessNode] {
-                        len: ax_snap.len(),
-                        at: |idx: i64| ax_snap.iter_get(idx),
-                    }
+                    return ax_items
                 }),
                 ..base_props
             })
@@ -939,6 +1069,194 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         slot[0].pending_dirty_mask = slot[0].pending_dirty_mask | dirty_bits
         slot[0].latched_dirty_mask = slot[0].latched_dirty_mask | dirty_bits
         return Ok(slot[0].latched_dirty_mask)
+    }
+
+    /// Propagates a reactive `x.ui` dirty tier (`DIRTY_COMPOSITE`, `DIRTY_PAINT`, `DIRTY_LAYOUT`,
+    /// `DIRTY_TREE`) onto `id` without invoking any stage eagerly.
+    @io
+    pub fn mark_dirty_tier(
+        mut self,
+        id: DrawnComponentId,
+        dirty_tier: u8,
+    ) -> Result[u32, DrawnLifecycleError] {
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if slot[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !slot[0].mounted || !slot[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        let bits = classify_dirty_tier_bits(dirty_tier, slot[0].sizing_mode)
+        slot[0].pending_dirty_mask = slot[0].pending_dirty_mask | bits
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask | bits
+        return Ok(slot[0].latched_dirty_mask)
+    }
+
+    /// Executes an `O(1)` `DIRTY_COMPOSITE` scalar `PaintSlot` mutation directly on `id`'s
+    /// retained `PaintRecording` with zero layout or paint re-recording.
+    @io
+    pub fn apply_scalar_slot_fast(
+        mut self,
+        id: DrawnComponentId,
+        slot_id: u32,
+        next_val: f32,
+        bounds: SurfaceRect,
+    ) -> Result[SurfaceRect, DrawnLifecycleError] {
+        if !dc_f32_is_finite(next_val) {
+            return Err(DrawnLifecycleError.InvalidBounds)
+        }
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if slot[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !slot[0].mounted || !slot[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        let Some(rec) = slot[0].retained else {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "no_retained_recording" })
+        }
+        rec.set_slot_by_id(slot_id, next_val) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "invalid_slot" })
+        }
+        slot[0].slot_fast_runs = slot[0].slot_fast_runs + 1
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask & (~DRAWN_DIRTY_SLOT_FAST)
+        slot[0].pending_dirty_mask = slot[0].pending_dirty_mask & (~DRAWN_DIRTY_SLOT_FAST)
+        return Ok(bounds)
+    }
+
+    /// Executes an `O(1)` `DIRTY_COMPOSITE` RGBA `PaintSlot` mutation on `id`'s retained
+    /// `PaintRecording` with zero layout or paint re-recording.
+    @io
+    pub fn apply_rgba_slot_fast(
+        mut self,
+        id: DrawnComponentId,
+        sr: u32,
+        sg: u32,
+        sb: u32,
+        sa: u32,
+        next_rgba8: u32,
+        bounds: SurfaceRect,
+    ) -> Result[SurfaceRect, DrawnLifecycleError] {
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if slot[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !slot[0].mounted || !slot[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        let Some(rec) = slot[0].retained else {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "no_retained_recording" })
+        }
+        let (r, g, b, a) = rgba8_to_channels(next_rgba8)
+        rec.set_slot_by_id(sr, r) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "invalid_slot" })
+        }
+        rec.set_slot_by_id(sg, g) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "invalid_slot" })
+        }
+        rec.set_slot_by_id(sb, b) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "invalid_slot" })
+        }
+        rec.set_slot_by_id(sa, a) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "invalid_slot" })
+        }
+        slot[0].slot_fast_runs = slot[0].slot_fast_runs + 1
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask & (~DRAWN_DIRTY_SLOT_FAST)
+        slot[0].pending_dirty_mask = slot[0].pending_dirty_mask & (~DRAWN_DIRTY_SLOT_FAST)
+        return Ok(bounds)
+    }
+
+    /// Executes an `O(1)` `DIRTY_COMPOSITE` translate `(dx, dy)` `PaintSlot` mutation on `id`'s
+    /// retained `PaintRecording`, returning the exact tight union `SurfaceRect` of old and new bounds.
+    @io
+    pub fn apply_translate_slot_fast(
+        mut self,
+        id: DrawnComponentId,
+        sx: u32,
+        sy: u32,
+        next_dx: f32,
+        next_dy: f32,
+        base_bounds: SurfaceRect,
+    ) -> Result[SurfaceRect, DrawnLifecycleError] {
+        if !dc_f32_is_finite(next_dx) || !dc_f32_is_finite(next_dy) {
+            return Err(DrawnLifecycleError.InvalidBounds)
+        }
+        let Some(mut slot) = self.entries.get_mut(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if slot[0].in_stage {
+            return Err(DrawnLifecycleError.ReentrancyForbidden)
+        }
+        if !slot[0].mounted || !slot[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        let Some(rec) = slot[0].retained else {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "no_retained_recording" })
+        }
+        let prev_dx = rec.slot_by_id(sx) ?? 0.0
+        let prev_dy = rec.slot_by_id(sy) ?? 0.0
+        rec.set_slot_by_id(sx, next_dx) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "invalid_slot" })
+        }
+        rec.set_slot_by_id(sy, next_dy) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "slot_fast", reason: "invalid_slot" })
+        }
+        slot[0].slot_fast_runs = slot[0].slot_fast_runs + 1
+        slot[0].latched_dirty_mask = slot[0].latched_dirty_mask & (~DRAWN_DIRTY_SLOT_FAST)
+        slot[0].pending_dirty_mask = slot[0].pending_dirty_mask & (~DRAWN_DIRTY_SLOT_FAST)
+        let old_r = SurfaceRect {
+            x: base_bounds.x + prev_dx,
+            y: base_bounds.y + prev_dy,
+            w: base_bounds.w,
+            h: base_bounds.h,
+        }
+        let new_r = SurfaceRect {
+            x: base_bounds.x + next_dx,
+            y: base_bounds.y + next_dy,
+            w: base_bounds.w,
+            h: base_bounds.h,
+        }
+        return Ok(dc_union_rects(old_r, new_r))
+    }
+
+    /// Bakes `id`'s retained `PaintRecording` (resolving live `PaintSlot` values in place) into
+    /// a shared-surface `RenderTape` (`Bytes`) without re-running `paint_stage`.
+    @io
+    pub fn bake_retained_tape_into(
+        self,
+        id: DrawnComponentId,
+        mut out: Bytes,
+        offset_x: f32,
+        offset_y: f32,
+        clip_rect: Option[SurfaceRect],
+    ) -> Result[void, DrawnLifecycleError] {
+        let Some(slot) = self.entries.get(id.entity) else {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        if !slot[0].mounted || !slot[0].hybrid_mount.active() {
+            return Err(DrawnLifecycleError.Unmounted)
+        }
+        let Some(rec) = slot[0].retained else {
+            return Err(DrawnLifecycleError.StageFailed { stage: "bake_tape", reason: "no_retained_recording" })
+        }
+        rec.bake_resolved_tape_into(mut out, offset_x, offset_y, clip_rect) catch {
+            return Err(DrawnLifecycleError.StageFailed { stage: "bake_tape", reason: "tape_bake_failed" })
+        }
+        return Ok(void)
+    }
+
+    pub fn retained_damage_bounds(self, id: DrawnComponentId) -> Option[SurfaceRect] {
+        let Some(slot) = self.entries.get(id.entity) else { return None }
+        if let Some(rec) = slot[0].retained {
+            return Some(rec.damage_bounds())
+        }
+        return None
     }
 
     /// Purges all render caches (`PaintRecording`, AX projection) on theme/DPI/device reset while
@@ -1219,6 +1537,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
             return Err(DrawnLifecycleError.Unmounted)
         }
         if before[0].has_measured_once && (before[0].latched_dirty_mask & DRAWN_DIRTY_LAYOUT_EXTERNAL) == 0 {
+            before[0].measure_cache_hits = before[0].measure_cache_hits + 1
             return Ok(before[0].measured_extent)
         }
 
@@ -1305,6 +1624,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         }
         let bounds_changed = before[0].placed_extent.width != bounds.width || before[0].placed_extent.height != bounds.height
         if !bounds_changed && (before[0].latched_dirty_mask & DRAWN_DIRTY_LAYOUT_INTERNAL) == 0 && before[0].internal_layout_runs > 0 {
+            before[0].layout_cache_hits = before[0].layout_cache_hits + 1
             return Ok(void)
         }
 
@@ -1383,6 +1703,7 @@ impl[Props, DomainState, LayoutCache] DrawnComponentStore[Props, DomainState, La
         }
         let has_retained = before[0].retained.is_some()
         if has_retained && (before[0].latched_dirty_mask & DRAWN_DIRTY_PAINT) == 0 {
+            before[0].paint_cache_hits = before[0].paint_cache_hits + 1
             let tape_b = dc_entry_retained_tape_len(before[0].retained)
             return Ok(tape_b)
         }
@@ -1883,6 +2204,69 @@ impl[Props, DomainState, LayoutCache] DrawnComponentInstance[Props, DomainState,
         if let Some(d) = self.store.domain_state(self.id) { self.cached_domain = d }
         if let Some(st) = self.store.stats(self.id) { self.cached_stats = st }
         return out
+    }
+
+    @io
+    pub fn mark_dirty_tier(mut self, dirty_tier: u8) -> Result[u32, DrawnLifecycleError] {
+        let out = self.store.mark_dirty_tier(self.id, dirty_tier)
+        if let Some(st) = self.store.stats(self.id) { self.cached_stats = st }
+        return out
+    }
+
+    @io
+    pub fn apply_scalar_slot_fast(
+        mut self,
+        slot_id: u32,
+        next_val: f32,
+        bounds: SurfaceRect,
+    ) -> Result[SurfaceRect, DrawnLifecycleError] {
+        let out = self.store.apply_scalar_slot_fast(self.id, slot_id, next_val, bounds)
+        if let Some(st) = self.store.stats(self.id) { self.cached_stats = st }
+        return out
+    }
+
+    @io
+    pub fn apply_rgba_slot_fast(
+        mut self,
+        sr: u32,
+        sg: u32,
+        sb: u32,
+        sa: u32,
+        next_rgba8: u32,
+        bounds: SurfaceRect,
+    ) -> Result[SurfaceRect, DrawnLifecycleError] {
+        let out = self.store.apply_rgba_slot_fast(self.id, sr, sg, sb, sa, next_rgba8, bounds)
+        if let Some(st) = self.store.stats(self.id) { self.cached_stats = st }
+        return out
+    }
+
+    @io
+    pub fn apply_translate_slot_fast(
+        mut self,
+        sx: u32,
+        sy: u32,
+        next_dx: f32,
+        next_dy: f32,
+        base_bounds: SurfaceRect,
+    ) -> Result[SurfaceRect, DrawnLifecycleError] {
+        let out = self.store.apply_translate_slot_fast(self.id, sx, sy, next_dx, next_dy, base_bounds)
+        if let Some(st) = self.store.stats(self.id) { self.cached_stats = st }
+        return out
+    }
+
+    @io
+    pub fn bake_retained_tape_into(
+        self,
+        mut out: Bytes,
+        offset_x: f32,
+        offset_y: f32,
+        clip_rect: Option[SurfaceRect],
+    ) -> Result[void, DrawnLifecycleError] {
+        return self.store.bake_retained_tape_into(self.id, mut out, offset_x, offset_y, clip_rect)
+    }
+
+    pub fn retained_damage_bounds(self) -> Option[SurfaceRect] {
+        return self.store.retained_damage_bounds(self.id)
     }
 
     @io

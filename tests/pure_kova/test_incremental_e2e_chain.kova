@@ -1,0 +1,1492 @@
+//! End-to-End Incremental Reactive Chain Verification Suite (`Track U-D / U14`):
+//!
+//! Verifies the full pipeline:
+//!   `Signal / Field / Collection change`
+//!     -> `Dirty tier (DIRTY_COMPOSITE / DIRTY_PAINT / DIRTY_LAYOUT / DIRTY_TREE)`
+//!     -> `Layout cache reuse & localized relayout`
+//!     -> `Retained paint / VersionedPaintSlot / GPU DamageRectPx`
+//!     -> `0-pixel RGBA8 divergence against full from-scratch rasterization`
+//!
+//! Scenarios covered:
+//! 1. Composed widgets & nested views (`Model[T]` + `Field` + `OwnedField` + `Collection` +
+//!    multi-component `DrawnComponentStore` + `RetainedRecordingArena` + batch/dedup coalescing);
+//! 2. High-frequency animations (`DIRTY_COMPOSITE`-only: 0 tree rebuilds, 0 layout runs,
+//!    0 paint re-records, O(1) `PaintSlot` updates, > 90% pixel-write savings, 0-pixel diff);
+//! 3. Color/paint-only updates (`DIRTY_PAINT`-only: 0 tree rebuilds, 0 layout runs,
+//!    layout cache reused, sibling retained recordings untouched, localized damage, 0-pixel diff);
+//! 4. Text resize / geometry updates (`DIRTY_LAYOUT`: localized relayout for both
+//!    `IntrinsicContent` and `FixedExternalViewport` without tree rebuild or sibling relayout);
+//! 5. Scrolling lists & keyed row edits (`VariableVirtualList` + `Collection[i64, RowFields]` +
+//!    `Selection[i64]` + `IndependentScrollDomain` ring-scroll: 1-row paint edit, O(1) 2-row
+//!    selection switch, O(log N) row height change with 0 `DIRTY_TREE`, multi-step ring-scroll,
+//!    and structural insert/remove ABA fencing);
+//! 6. Non-vacuous invariant & fault-injection checks (verifying tier invariant violations and
+//!    missing GPU damage rects are deterministically caught).
+
+package main
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, UnsafeCell}
+import x.app.scope.{AppScopes, ScopeKind}
+import x.ui.{
+    BindingSlot,
+    BindingSource,
+    DIRTY_COMPOSITE,
+    DIRTY_LAYOUT,
+    DIRTY_PAINT,
+    DIRTY_TREE,
+    FieldPathId,
+    ReactiveGraph,
+    ReadCtx,
+    TrackCtx,
+    UiKey,
+    VirtualAccessNode,
+    WriteCtx,
+}
+import x.ui.binding.{EventCtx, UiScope}
+import x.ui.collection.{Collection}
+import x.ui.drawn_component.{
+    DRAWN_DIRTY_NONE,
+    DRAWN_DIRTY_PAINT,
+    DRAWN_DIRTY_SLOT_FAST,
+    DrawnComponentSpec,
+    DrawnComponentStore,
+    DrawnStage,
+    ViewportSizingMode,
+    classify_dirty_tier_bits,
+}
+import x.ui.effects.{io}
+import x.ui.hybrid.{
+    DamageRectPx,
+    Extent,
+    FullRepaintReason,
+    PresentClockSource,
+    SurfaceBackendCaps,
+    SurfacePixelFormat,
+}
+import x.ui.incremental_oracle.{
+    CHAIN_INV_FULL_DAMAGE_REGRESSION,
+    CHAIN_INV_MISSING_LAYOUT_CACHE_HIT,
+    CHAIN_INV_MISSING_SLOT_FAST,
+    CHAIN_INV_OK,
+    CHAIN_INV_PIXEL_MISMATCH,
+    CHAIN_INV_UNEXPECTED_LAYOUT,
+    CHAIN_INV_UNEXPECTED_PAINT_RERECORD,
+    CHAIN_INV_UNEXPECTED_TREE_REBUILD,
+    FrameDiffVerdict,
+    IncrementalChainOracle,
+    IncrementalChainStep,
+    check_chain_tier_invariants,
+    damage_rect_from_surface_rect_offset,
+}
+import x.ui.model.{ModelHost}
+import x.ui.paint.{Paint, Painter}
+import x.ui.retained_recording.{
+    RetainedRecordingArena,
+    SubtreePlacement,
+    VersionedPaintSlot,
+}
+import x.ui.scroll_domain.{
+    IndependentScrollDomain,
+    ScrollPlanMode,
+}
+import x.ui.store.{Lens}
+import x.ui.surfaces.types.{ScrollAnchorMode, SurfaceRect}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+
+const SURFACE_W: u32 = 160
+const SURFACE_H: u32 = 120
+const SURFACE_BG: u32 = 0x0b1120ff
+
+// MountBatch wire constants mirrored from variable_list.kova for zero-DIRTY_TREE verification.
+const WIRE_OP_CREATE_NODE: u8 = 0
+const WIRE_OP_SET_COMPOSITE: u8 = 3
+const WIRE_OP_SET_BOUNDS: u8 = 5
+
+fn make_caps() -> SurfaceBackendCaps {
+    return SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm,
+        clock_source: PresentClockSource.CompositorMonotonic,
+        max_in_flight: 2,
+    }
+}
+
+fn empty_tape() -> Bytes {
+    return Bytes.with_capacity(64)
+}
+
+fn read_u32_le(s: []u8, pos: i64) -> u32 {
+    let b0 = builtin.to[u32](s[pos])
+    let b1 = builtin.to[u32](s[pos + 1]) << 8
+    let b2 = builtin.to[u32](s[pos + 2]) << 16
+    let b3 = builtin.to[u32](s[pos + 3]) << 24
+    return b0 | b1 | b2 | b3
+}
+
+fn count_mount_batch_ops(batch: []u8) -> (u32, u32, u32) {
+    if batch.len() < 16 { return (0, 0, 0) }
+    let op_count = read_u32_le(batch, 12)
+    let mut creates: u32 = 0
+    let mut composites: u32 = 0
+    let mut bounds_ops: u32 = 0
+    let mut i: u32 = 0
+    while i < op_count {
+        let off = 16 + builtin.to[i64](i) * 44
+        if off >= batch.len() { break }
+        let op = batch[off]
+        if op == WIRE_OP_CREATE_NODE { creates = creates + 1 }
+        else if op == WIRE_OP_SET_COMPOSITE { composites = composites + 1 }
+        else if op == WIRE_OP_SET_BOUNDS { bounds_ops = bounds_ops + 1 }
+        i = i + 1
+    }
+    return (creates, composites, bounds_ops)
+}
+
+// ============================================================================
+// Part 1: Composed Widgets (`Model[T]` + `Field` + `DrawnComponentStore` +
+//         `DIRTY_COMPOSITE` animation + `DIRTY_PAINT` color + `DIRTY_LAYOUT`
+//         intrinsic & fixed-viewport resize + batch/dedup coalescing)
+// ============================================================================
+
+struct BadgeMetrics {
+    unread: i64,
+    label_chars: i64,
+    badge_rgba: i64,
+    pulse_x: f64,
+    pulse_rgba: i64,
+}
+
+struct DashboardState {
+    header_rgba: i64,
+    doc_lines: i64,
+    doc_accent_rgba: i64,
+    metrics: BadgeMetrics,
+}
+
+const SEG_HEADER_RGBA: u32 = 1
+const SEG_DOC_LINES: u32 = 2
+const SEG_DOC_ACCENT: u32 = 3
+const SEG_METRICS: u32 = 4
+
+const SEG_M_UNREAD: u32 = 1
+const SEG_M_CHARS: u32 = 2
+const SEG_M_RGBA: u32 = 3
+const SEG_M_PULSE_X: u32 = 4
+const SEG_M_PULSE_RGBA: u32 = 5
+
+struct WidgetProps {
+    kind: i32,
+}
+
+struct WidgetDomain {
+    fill_rgba: u32,
+    accent_rgba: u32,
+    chars_or_lines: i32,
+    pulse_x: f32,
+    pulse_rgba: u32,
+}
+
+struct WidgetLayout {
+    box_w: i32,
+    box_h: i32,
+    wrapped_lines: i32,
+}
+
+fn build_widget_spec(
+    sizing: ViewportSizingMode,
+    init_fill: u32,
+    init_accent: u32,
+    init_n: i32,
+    init_px: f32,
+    init_prgba: u32,
+) -> DrawnComponentSpec[WidgetProps, WidgetDomain, WidgetLayout] {
+    return DrawnComponentSpec[WidgetProps, WidgetDomain, WidgetLayout] {
+        sizing_mode: sizing,
+        init_domain: |_p: WidgetProps| WidgetDomain {
+            fill_rgba: init_fill,
+            accent_rgba: init_accent,
+            chars_or_lines: init_n,
+            pulse_x: init_px,
+            pulse_rgba: init_prgba,
+        },
+        init_layout_cache: || WidgetLayout { box_w: 44, box_h: 20, wrapped_lines: 2 },
+        on_props_updated: |_o: WidgetProps, _n: WidgetProps, dom: WidgetDomain| (dom, DRAWN_DIRTY_NONE),
+        measure_external: |stage: DrawnStage, p: WidgetProps, dom: WidgetDomain, limit: Extent| {
+            let deps = stage.record()
+            let ext = if p.kind == 0 {
+                // Header bar: fixed full-width 160x20
+                Extent { width: limit.width, height: 20 }
+            } else if p.kind == 1 {
+                // IntrinsicContent StatusBadge: width grows/shrinks with label_chars!
+                let raw_w: i32 = 24 + dom.chars_or_lines * 4
+                let min_w: i32 = 28
+                let w: i32 = if raw_w < min_w { min_w } else if raw_w > limit.width { limit.width } else { raw_w }
+                Extent { width: w, height: 20 }
+            } else {
+                // FixedExternalViewport DocPane: outer viewport fixed at 144x56
+                Extent { width: 144, height: 56 }
+            }
+            return (move deps, Ok(ext))
+        },
+        layout_internal: |stage: DrawnStage, p: WidgetProps, dom: WidgetDomain, bounds: Extent, _prev: WidgetLayout| {
+            let deps = stage.record()
+            let one_i32: i32 = 1
+            let five_i32: i32 = 5
+            let lines: i32 = if p.kind == 2 {
+                if dom.chars_or_lines < one_i32 { one_i32 } else if dom.chars_or_lines > five_i32 { five_i32 } else { dom.chars_or_lines }
+            } else {
+                one_i32
+            }
+            return (move deps, Ok(WidgetLayout {
+                box_w: bounds.width,
+                box_h: bounds.height,
+                wrapped_lines: lines,
+            }))
+        },
+        paint_stage: |stage: DrawnStage, p: WidgetProps, dom: WidgetDomain, lc: WidgetLayout, _ext: Extent, painter: Painter| {
+            let deps = stage.record()
+            let fw = builtin.lossy_to[f32](lc.box_w)
+            let fh = builtin.lossy_to[f32](lc.box_h)
+            if p.kind == 0 {
+                // Header bar
+                painter.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: fw, h: fh }, Paint.fill(dom.fill_rgba))
+                painter.draw_rect(SurfaceRect { x: 8.0, y: 5.0, w: 48.0, h: 10.0 }, Paint.fill(dom.accent_rgba))
+            } else if p.kind == 1 {
+                // StatusBadge with live PaintSlots (slot 1=dx, 2=dy, 3..6=pulse RGBA) for DIRTY_COMPOSITE!
+                painter.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: fw, h: fh }, Paint.fill(dom.fill_rgba))
+                let sx = painter.alloc_slot(dom.pulse_x) catch { return (move deps, Err("slot_x")) }
+                let sy = painter.alloc_slot(0.0) catch { return (move deps, Err("slot_y")) }
+                let (sr, sg, sb, sa) = painter.alloc_rgba_slots(dom.pulse_rgba) catch { return (move deps, Err("slot_rgba")) }
+                painter.with_slot_translate(Some(sx), Some(sy), dom.pulse_x, 0.0, |pt: Painter| {
+                    pt.draw_rect_slot_rgba(SurfaceRect { x: 4.0, y: 4.0, w: 8.0, h: 12.0 }, sr, sg, sb, sa)
+                })
+            } else {
+                // FixedExternalViewport DocPane drawing `wrapped_lines` horizontal bars inside fixed 144x56 box
+                painter.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: fw, h: fh }, Paint.fill(dom.fill_rgba))
+                let mut li: i32 = 0
+                while li < lc.wrapped_lines {
+                    let ly = 4.0 + builtin.lossy_to[f32](li * 10)
+                    let lw = builtin.lossy_to[f32](40 + ((li * 23) % 88))
+                    painter.draw_rect(SurfaceRect { x: 6.0, y: ly, w: lw, h: 6.0 }, Paint.fill(dom.accent_rgba))
+                    li = li + 1
+                }
+            }
+            return (move deps, Ok(void))
+        },
+        project_semantics: |stage: DrawnStage, _p: WidgetProps, _dom: WidgetDomain, _lc: WidgetLayout, _ext: Extent| {
+            let deps = stage.record()
+            let nodes = Vec[VirtualAccessNode].new()
+            return (move deps, Ok(move nodes))
+        },
+        compute_ime_geometry: |stage: DrawnStage, _p: WidgetProps, _dom: WidgetDomain, _lc: WidgetLayout, _ext: Extent| {
+            let deps = stage.record()
+            return (move deps, Ok(SurfaceRect { x: 0.0, y: 0.0, w: 2.0, h: 14.0 }))
+        },
+        on_unmount: None,
+    }
+}
+
+@io
+fn build_reference_composed_tape(
+    header_rgba: u32,
+    badge_rgba: u32,
+    badge_chars: i32,
+    pulse_x: f32,
+    pulse_rgba: u32,
+    doc_lines: i32,
+    doc_accent: u32,
+) -> Bytes {
+    let p = Painter.create(builtin.lossy_to[f32](SURFACE_W), builtin.lossy_to[f32](SURFACE_H)) catch {
+        assert(false)
+        return empty_tape()
+    }
+    // Header at (0, 0), 160x20
+    p.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: 160.0, h: 20.0 }, Paint.fill(header_rgba))
+    p.draw_rect(SurfaceRect { x: 8.0, y: 5.0, w: 48.0, h: 10.0 }, Paint.fill(0x38bdf8ff))
+
+    // StatusBadge at (8, 28), width = clamp(24 + badge_chars * 4, 28..144), height = 20
+    let raw_bw: i32 = 24 + badge_chars * 4
+    let min_bw: i32 = 28
+    let max_bw: i32 = 144
+    let bw: i32 = if raw_bw < min_bw { min_bw } else if raw_bw > max_bw { max_bw } else { raw_bw }
+    p.draw_rect(SurfaceRect { x: 8.0, y: 28.0, w: builtin.lossy_to[f32](bw), h: 20.0 }, Paint.fill(badge_rgba))
+    p.draw_rect(SurfaceRect { x: 12.0 + pulse_x, y: 32.0, w: 8.0, h: 12.0 }, Paint.fill(pulse_rgba))
+
+    // DocPane at (8, 56), fixed 144x56
+    p.draw_rect(SurfaceRect { x: 8.0, y: 56.0, w: 144.0, h: 56.0 }, Paint.fill(0x111827ff))
+    let min_l: i32 = 1
+    let max_l: i32 = 5
+    let lines: i32 = if doc_lines < min_l { min_l } else if doc_lines > max_l { max_l } else { doc_lines }
+    let mut li: i32 = 0
+    while li < lines {
+        let ly = 56.0 + 4.0 + builtin.lossy_to[f32](li * 10)
+        let lw = builtin.lossy_to[f32](40 + ((li * 23) % 88))
+        p.draw_rect(SurfaceRect { x: 14.0, y: ly, w: lw, h: 6.0 }, Paint.fill(doc_accent))
+        li = li + 1
+    }
+
+    let rec = p.finish() catch {
+        assert(false)
+        return empty_tape()
+    }
+    let mut out = empty_tape()
+    let no_clip: Option[SurfaceRect] = None
+    assert_msg(rec.bake_resolved_tape_into(mut out, 0.0, 0.0, no_clip).is_ok(), "REF_COMP_BAKE")
+    rec.destroy()
+    return out
+}
+
+@io
+fn verify_composed_model_and_dirty_tiers(write: WriteCtx, app: AppScopes) -> void {
+    let mut graph = write
+    let scope = UiScope.mount(graph)
+    defer scope.close()
+
+    let mut host = ModelHost[DashboardState].mount(scope, 1) catch {
+        assert_msg(false, "E2E_MOUNT_HOST")
+        return
+    }
+    defer host.drop()
+
+    let model = host.create(DashboardState {
+        header_rgba: 0x1e293bff,
+        doc_lines: 2,
+        doc_accent_rgba: 0x94a3b8ff,
+        metrics: BadgeMetrics {
+            unread: 3,
+            label_chars: 5,
+            badge_rgba: 0x1d4ed8ff,
+            pulse_x: 0.0,
+            pulse_rgba: 0x22c55eff,
+        },
+    }) catch {
+        assert_msg(false, "E2E_CREATE_MODEL")
+        return
+    }
+
+    let header_rgba_f = model.field_at[i64](FieldPathId.of1(SEG_HEADER_RGBA), |s: DashboardState| -> i64 { return s.header_rgba })
+    let doc_lines_f = model.field_at[i64](FieldPathId.of1(SEG_DOC_LINES), |s: DashboardState| -> i64 { return s.doc_lines })
+    let doc_accent_f = model.field_at[i64](FieldPathId.of1(SEG_DOC_ACCENT), |s: DashboardState| -> i64 { return s.doc_accent_rgba })
+    let metrics_owned = model.owned_field[BadgeMetrics](FieldPathId.of1(SEG_METRICS))
+    let unread_f = metrics_owned.child_field[i64](SEG_M_UNREAD, |s: DashboardState| -> i64 { return s.metrics.unread })
+    let chars_f = metrics_owned.child_field[i64](SEG_M_CHARS, |s: DashboardState| -> i64 { return s.metrics.label_chars })
+    let badge_rgba_f = metrics_owned.child_field[i64](SEG_M_RGBA, |s: DashboardState| -> i64 { return s.metrics.badge_rgba })
+    let pulse_x_f = metrics_owned.child_field[f64](SEG_M_PULSE_X, |s: DashboardState| -> f64 { return s.metrics.pulse_x })
+    let pulse_rgba_f = metrics_owned.child_field[i64](SEG_M_PULSE_RGBA, |s: DashboardState| -> i64 { return s.metrics.pulse_rgba })
+
+    // Verify lazy Rx lowering preserves exact dirty tier metadata!
+    let rx_pulse = host.rx_composite[f64](pulse_x_f) catch { assert(false); return }
+    let rx_color = host.rx_paint[i64](badge_rgba_f) catch { assert(false); return }
+    assert_msg(!rx_pulse.is_const() && !rx_color.is_const(), "E2E_RX_LAZY_SIGNALS")
+    assert_msg(classify_dirty_tier_bits(DIRTY_COMPOSITE, ViewportSizingMode.IntrinsicContent) == DRAWN_DIRTY_SLOT_FAST, "E2E_TIER_COMP_BITS")
+    assert_msg(classify_dirty_tier_bits(DIRTY_PAINT, ViewportSizingMode.IntrinsicContent) == DRAWN_DIRTY_PAINT, "E2E_TIER_PAINT_BITS")
+
+    // Reactive probes capturing exact dirty tier and callback firing counts.
+    let hdr_cb_hits = UnsafeCell[i64].new(0)
+    let hdr_cb_val = UnsafeCell[i64].new(0x1e293bff)
+    let badge_color_hits = UnsafeCell[i64].new(0)
+    let badge_color_val = UnsafeCell[i64].new(0x1d4ed8ff)
+    let badge_chars_hits = UnsafeCell[i64].new(0)
+    let badge_chars_val = UnsafeCell[i64].new(5)
+    let badge_unread_hits = UnsafeCell[i64].new(0)
+    let badge_pulse_x_hits = UnsafeCell[i64].new(0)
+    let badge_pulse_x_val = UnsafeCell[f64].new(0.0)
+    let badge_pulse_rgba_hits = UnsafeCell[i64].new(0)
+    let badge_pulse_rgba_val = UnsafeCell[i64].new(0x22c55eff)
+    let doc_lines_hits = UnsafeCell[i64].new(0)
+    let doc_lines_val = UnsafeCell[i64].new(2)
+    let doc_accent_hits = UnsafeCell[i64].new(0)
+    let doc_accent_val = UnsafeCell[i64].new(0x94a3b8ff)
+    let metrics_anc_hits = UnsafeCell[i64].new(0)
+
+    let _ = host.subscribe[i64](header_rgba_f, DIRTY_PAINT, |_c: EventCtx, v: i64| {
+        hdr_cb_hits.set(hdr_cb_hits.get() + 1)
+        hdr_cb_val.set(v)
+    }) catch { assert(false); return }
+    let _ = host.subscribe[i64](badge_rgba_f, DIRTY_PAINT, |_c: EventCtx, v: i64| {
+        badge_color_hits.set(badge_color_hits.get() + 1)
+        badge_color_val.set(v)
+    }) catch { assert(false); return }
+    let _ = host.subscribe[i64](chars_f, DIRTY_LAYOUT, |_c: EventCtx, v: i64| {
+        badge_chars_hits.set(badge_chars_hits.get() + 1)
+        badge_chars_val.set(v)
+    }) catch { assert(false); return }
+    let _ = host.subscribe[i64](unread_f, DIRTY_PAINT, |_c: EventCtx, _v: i64| {
+        badge_unread_hits.set(badge_unread_hits.get() + 1)
+    }) catch { assert(false); return }
+    let _ = host.subscribe[f64](pulse_x_f, DIRTY_COMPOSITE, |_c: EventCtx, v: f64| {
+        badge_pulse_x_hits.set(badge_pulse_x_hits.get() + 1)
+        badge_pulse_x_val.set(v)
+    }) catch { assert(false); return }
+    let _ = host.subscribe[i64](pulse_rgba_f, DIRTY_COMPOSITE, |_c: EventCtx, v: i64| {
+        badge_pulse_rgba_hits.set(badge_pulse_rgba_hits.get() + 1)
+        badge_pulse_rgba_val.set(v)
+    }) catch { assert(false); return }
+    let _ = host.subscribe[i64](doc_lines_f, DIRTY_LAYOUT, |_c: EventCtx, v: i64| {
+        doc_lines_hits.set(doc_lines_hits.get() + 1)
+        doc_lines_val.set(v)
+    }) catch { assert(false); return }
+    let _ = host.subscribe[i64](doc_accent_f, DIRTY_PAINT, |_c: EventCtx, v: i64| {
+        doc_accent_hits.set(doc_accent_hits.get() + 1)
+        doc_accent_val.set(v)
+    }) catch { assert(false); return }
+    let _ = host.subscribe_version(model, metrics_owned.field_path(), DIRTY_PAINT, |_c: EventCtx, _v: i64| {
+        metrics_anc_hits.set(metrics_anc_hits.get() + 1)
+    }) catch { assert(false); return }
+
+    // Initial baseline flush
+    assert(graph.flush_frame())
+
+    let app_scope = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+    let mut store = DrawnComponentStore[WidgetProps, WidgetDomain, WidgetLayout].new()
+
+    let hdr_id = store.mount(
+        app, app_scope, graph, UiKey.Signed(1), 1,
+        WidgetProps { kind: 0 },
+        build_widget_spec(ViewportSizingMode.FixedExternalViewport, 0x1e293bff, 0x38bdf8ff, 0, 0.0, 0),
+    ) catch { assert(false); return }
+
+    let badge_id = store.mount(
+        app, app_scope, graph, UiKey.Signed(2), 1,
+        WidgetProps { kind: 1 },
+        build_widget_spec(ViewportSizingMode.IntrinsicContent, 0x1d4ed8ff, 0, 5, 0.0, 0x22c55eff),
+    ) catch { assert(false); return }
+
+    let doc_id = store.mount(
+        app, app_scope, graph, UiKey.Signed(3), 1,
+        WidgetProps { kind: 2 },
+        build_widget_spec(ViewportSizingMode.FixedExternalViewport, 0x111827ff, 0x94a3b8ff, 2, 0.0, 0),
+    ) catch { assert(false); return }
+
+    let caps = make_caps()
+    let oracle = IncrementalChainOracle.create(SURFACE_W, SURFACE_H, 1.0, caps) catch { assert(false); return }
+    let scroll_dom = IndependentScrollDomain.create(
+        1,
+        DamageRectPx { x: 0, y: 0, width: SURFACE_W, height: SURFACE_H },
+        0,
+        0,
+        SURFACE_H,
+    )
+
+    let empty_dirty: [0]DamageRectPx = []
+    let empty_occ: [0]DamageRectPx = []
+    let no_clip: Option[SurfaceRect] = None
+    let mut frame_id: u64 = 1
+
+    // ---- Frame 1: Cold start (DIRTY_TREE) ----
+    let _ = store.begin_frame_barrier(hdr_id, graph, frame_id) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(badge_id, graph, frame_id) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(doc_id, graph, frame_id) catch { assert(false); 0 }
+
+    let hdr_ext1 = store.run_measure(hdr_id, graph, Extent { width: 160, height: 20 }) catch { assert(false); Extent { width: 160, height: 20 } }
+    let badge_ext1 = store.run_measure(badge_id, graph, Extent { width: 144, height: 20 }) catch { assert(false); Extent { width: 44, height: 20 } }
+    let doc_ext1 = store.run_measure(doc_id, graph, Extent { width: 144, height: 56 }) catch { assert(false); Extent { width: 144, height: 56 } }
+    assert_eq(badge_ext1.width, 44)
+
+    assert(store.run_place_and_internal_layout(hdr_id, graph, hdr_ext1).is_ok())
+    assert(store.run_place_and_internal_layout(badge_id, graph, badge_ext1).is_ok())
+    assert(store.run_place_and_internal_layout(doc_id, graph, doc_ext1).is_ok())
+
+    assert(store.run_paint(hdr_id, graph).is_ok())
+    assert(store.run_paint(badge_id, graph).is_ok())
+    assert(store.run_paint(doc_id, graph).is_ok())
+
+    let mut inc1 = empty_tape()
+    assert(store.bake_retained_tape_into(hdr_id, mut inc1, 0.0, 0.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(badge_id, mut inc1, 8.0, 28.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(doc_id, mut inc1, 8.0, 56.0, no_clip).is_ok())
+    let mut ref1 = build_reference_composed_tape(0x1e293bff, 0x1d4ed8ff, 5, 0.0, 0x22c55eff, 2, 0x94a3b8ff)
+    let p1 = scroll_dom.plan_scroll_frame(0, SURFACE_W, SURFACE_H, caps, oracle.pending_full_repaint_reason(), empty_dirty[0..0], empty_occ[0..0], 8)
+    let v1 = oracle.verify_chain_frame(
+        move inc1,
+        move ref1,
+        move p1,
+        IncrementalChainStep {
+            expected_tier: DIRTY_TREE,
+            reactive_writes: 9,
+            tree_rebuilds: 1,
+            external_measure_runs: 3,
+            internal_layout_runs: 3,
+            paint_rerecords: 3,
+        },
+        false,
+        SURFACE_BG,
+    ) catch { assert(false); return }
+    assert_msg(v1.tier_invariants_ok && v1.frame.matched && v1.frame.mismatched_pixels == 0, "E2E_F1_COLD_START")
+
+    // ---- Dedup check: writing identical values produces 0 reactive fires and 0 dirty work ----
+    let prev_hdr_hits = hdr_cb_hits.get()
+    let prev_badge_color_hits = badge_color_hits.get()
+    let prev_metrics_anc = metrics_anc_hits.get()
+    assert(!(host.set[i64](header_rgba_f, 0x1e293bff, |mut s: DashboardState, v: i64| { s.header_rgba = v }) catch { true }))
+    assert(!(host.set[i64](badge_rgba_f, 0x1d4ed8ff, |mut s: DashboardState, v: i64| { s.metrics.badge_rgba = v }) catch { true }))
+    assert(!graph.flush_frame())
+    assert_eq(hdr_cb_hits.get(), prev_hdr_hits)
+    assert_eq(badge_color_hits.get(), prev_badge_color_hits)
+    assert_eq(metrics_anc_hits.get(), prev_metrics_anc)
+
+    // ---- Scenario 2: 12 high-frequency DIRTY_COMPOSITE animation frames ----
+    // Mutates pulse_x (0 -> 22px) + pulse_rgba via Model[T] DIRTY_COMPOSITE fields ->
+    // DrawnComponentStore.mark_dirty_tier(DIRTY_COMPOSITE) + apply_translate_slot_fast + apply_rgba_slot_fast.
+    // MUST have: 0 tree rebuilds, 0 measure runs, 0 internal layout runs, 0 paint re-records!
+    let mut anim_step: i32 = 1
+    let mut cur_badge_ext = badge_ext1
+    while anim_step <= 12 {
+        frame_id = frame_id + 1
+        let next_px = builtin.lossy_to[f64](anim_step * 2)
+        let next_prgba: i64 = if (anim_step % 2) == 0 { 0x22c55eff } else { 0x4ade8099 }
+        let before_px_hits = badge_pulse_x_hits.get()
+        let before_pr_hits = badge_pulse_rgba_hits.get()
+        let before_hdr_hits = hdr_cb_hits.get()
+        let before_doc_hits = doc_lines_hits.get()
+
+        let hs_before = store.stats(hdr_id) ?? { assert(false); return }
+        let bs_before = store.stats(badge_id) ?? { assert(false); return }
+        let ds_before = store.stats(doc_id) ?? { assert(false); return }
+
+        // Batch both animated composite fields into one frame!
+        graph.begin_batch()
+        assert(host.set[f64](pulse_x_f, next_px, |mut s: DashboardState, v: f64| { s.metrics.pulse_x = v }) catch { false })
+        assert(host.set[i64](pulse_rgba_f, next_prgba, |mut s: DashboardState, v: i64| { s.metrics.pulse_rgba = v }) catch { false })
+        assert(graph.end_batch())
+
+        // Reactive isolation: ONLY pulse_x and pulse_rgba (plus metrics ancestor) fired; header & doc untouched!
+        assert_eq(badge_pulse_x_hits.get(), before_px_hits + 1)
+        assert_eq(badge_pulse_rgba_hits.get(), before_pr_hits + 1)
+        assert_eq(hdr_cb_hits.get(), before_hdr_hits)
+        assert_eq(doc_lines_hits.get(), before_doc_hits)
+
+        // Propagate DIRTY_COMPOSITE strictly to StatusBadge
+        let _ = store.mark_dirty_tier(badge_id, DIRTY_COMPOSITE) catch { assert(false); 0 }
+        let _ = store.begin_frame_barrier(hdr_id, graph, frame_id) catch { assert(false); 0 }
+        let _ = store.begin_frame_barrier(badge_id, graph, frame_id) catch { assert(false); 0 }
+        let _ = store.begin_frame_barrier(doc_id, graph, frame_id) catch { assert(false); 0 }
+
+        // All 3 components run stage barriers -> ALL 3 hit measure/layout/paint caches (0 rebuilds)!
+        let _ = store.run_measure(hdr_id, graph, Extent { width: 160, height: 20 }) catch { assert(false); hdr_ext1 }
+        let _ = store.run_measure(badge_id, graph, Extent { width: 144, height: 20 }) catch { assert(false); cur_badge_ext }
+        let _ = store.run_measure(doc_id, graph, Extent { width: 144, height: 56 }) catch { assert(false); doc_ext1 }
+        assert(store.run_place_and_internal_layout(hdr_id, graph, hdr_ext1).is_ok())
+        assert(store.run_place_and_internal_layout(badge_id, graph, cur_badge_ext).is_ok())
+        assert(store.run_place_and_internal_layout(doc_id, graph, doc_ext1).is_ok())
+        assert(store.run_paint(hdr_id, graph).is_ok())
+        assert(store.run_paint(badge_id, graph).is_ok())
+        assert(store.run_paint(doc_id, graph).is_ok())
+
+        // Execute O(1) PaintSlot composite mutations directly on StatusBadge's retained recording!
+        let dmg_tr = store.apply_translate_slot_fast(
+            badge_id, 1, 2,
+            builtin.lossy_to[f32](badge_pulse_x_val.get()), 0.0,
+            SurfaceRect { x: 4.0, y: 4.0, w: 8.0, h: 12.0 },
+        ) catch { assert(false); return }
+        let _ = store.apply_rgba_slot_fast(
+            badge_id, 3, 4, 5, 6,
+            builtin.lossy_to[u32](badge_pulse_rgba_val.get()),
+            dmg_tr,
+        ) catch { assert(false); return }
+
+        let hs_after = store.stats(hdr_id) ?? { assert(false); return }
+        let bs_after = store.stats(badge_id) ?? { assert(false); return }
+        let ds_after = store.stats(doc_id) ?? { assert(false); return }
+
+        let d_measure = (hs_after.measure_runs - hs_before.measure_runs) +
+                        (bs_after.measure_runs - bs_before.measure_runs) +
+                        (ds_after.measure_runs - ds_before.measure_runs)
+        let d_layout = (hs_after.internal_layout_runs - hs_before.internal_layout_runs) +
+                       (bs_after.internal_layout_runs - bs_before.internal_layout_runs) +
+                       (ds_after.internal_layout_runs - ds_before.internal_layout_runs)
+        let d_paint = (hs_after.paint_runs - hs_before.paint_runs) +
+                      (bs_after.paint_runs - bs_before.paint_runs) +
+                      (ds_after.paint_runs - ds_before.paint_runs)
+        let d_lcache = (hs_after.layout_cache_hits - hs_before.layout_cache_hits) +
+                       (bs_after.layout_cache_hits - bs_before.layout_cache_hits) +
+                       (ds_after.layout_cache_hits - ds_before.layout_cache_hits)
+        let d_pcache = (hs_after.paint_cache_hits - hs_before.paint_cache_hits) +
+                       (bs_after.paint_cache_hits - bs_before.paint_cache_hits) +
+                       (ds_after.paint_cache_hits - ds_before.paint_cache_hits)
+        let d_slot_fast = bs_after.slot_fast_runs - bs_before.slot_fast_runs
+
+        assert_eq(d_measure, builtin.lossy_to[u64](0))
+        assert_eq(d_layout, builtin.lossy_to[u64](0))
+        assert_eq(d_paint, builtin.lossy_to[u64](0))
+        assert_eq(d_lcache, builtin.lossy_to[u64](3))
+        assert_eq(d_pcache, builtin.lossy_to[u64](3))
+        assert_eq(d_slot_fast, builtin.lossy_to[u64](2))
+
+        let dmg_px = damage_rect_from_surface_rect_offset(dmg_tr, 8.0, 28.0, SURFACE_W, SURFACE_H) ?? {
+            assert(false)
+            return
+        }
+        let d_arr: [1]DamageRectPx = [dmg_px]
+        let plan_c = scroll_dom.plan_scroll_frame(0, SURFACE_W, SURFACE_H, caps, oracle.pending_full_repaint_reason(), d_arr[0..1], empty_occ[0..0], 8)
+        let mut inc_c = empty_tape()
+        assert(store.bake_retained_tape_into(hdr_id, mut inc_c, 0.0, 0.0, no_clip).is_ok())
+        assert(store.bake_retained_tape_into(badge_id, mut inc_c, 8.0, 28.0, no_clip).is_ok())
+        assert(store.bake_retained_tape_into(doc_id, mut inc_c, 8.0, 56.0, no_clip).is_ok())
+        let mut ref_c = build_reference_composed_tape(
+            builtin.lossy_to[u32](hdr_cb_val.get()),
+            builtin.lossy_to[u32](badge_color_val.get()),
+            builtin.lossy_to[i32](badge_chars_val.get()),
+            builtin.lossy_to[f32](badge_pulse_x_val.get()),
+            builtin.lossy_to[u32](badge_pulse_rgba_val.get()),
+            builtin.lossy_to[i32](doc_lines_val.get()),
+            builtin.lossy_to[u32](doc_accent_val.get()),
+        )
+        let vc = oracle.verify_chain_frame(
+            move inc_c,
+            move ref_c,
+            move plan_c,
+            IncrementalChainStep {
+                expected_tier: DIRTY_COMPOSITE,
+                reactive_writes: 2,
+                tree_rebuilds: 0,
+                external_measure_runs: d_measure,
+                internal_layout_runs: d_layout,
+                layout_cache_hits: d_lcache,
+                paint_rerecords: d_paint,
+                paint_cache_hits: d_pcache,
+                slot_fast_updates: d_slot_fast,
+                sibling_subtrees_untouched: 2,
+            },
+            true,
+            SURFACE_BG,
+        ) catch { assert(false); return }
+        assert_msg(vc.tier_invariants_ok && vc.frame.matched && vc.frame.mismatched_pixels == 0, "E2E_COMPOSITE_FRAME_OK")
+        assert_msg(vc.frame.incremental_damage_area_px <= 240, "E2E_COMPOSITE_TIGHT_DAMAGE")
+        anim_step = anim_step + 1
+    }
+
+    // ---- Scenario 3: DIRTY_PAINT color-only updates (ZERO layout passes!) ----
+    // Update Header color only (plus test A->B->A coalescing on StatusBadge color so StatusBadge stays clean!)
+    frame_id = frame_id + 1
+    let hs_p0 = store.stats(hdr_id) ?? { assert(false); return }
+    let bs_p0 = store.stats(badge_id) ?? { assert(false); return }
+    let ds_p0 = store.stats(doc_id) ?? { assert(false); return }
+    let before_bc_hits = badge_color_hits.get()
+
+    graph.begin_batch()
+    assert(host.set[i64](header_rgba_f, 0x312e81ff, |mut s: DashboardState, v: i64| { s.header_rgba = v }) catch { false })
+    // A -> B -> A coalescing on badge_rgba inside the same batch: net change is 0 -> 0 callback fire!
+    assert(host.set[i64](badge_rgba_f, 0x991b1bff, |mut s: DashboardState, v: i64| { s.metrics.badge_rgba = v }) catch { false })
+    assert(host.set[i64](badge_rgba_f, 0x1d4ed8ff, |mut s: DashboardState, v: i64| { s.metrics.badge_rgba = v }) catch { false })
+    assert(graph.end_batch())
+    assert_eq(badge_color_hits.get(), before_bc_hits)
+
+    let next_hdr_rgba = builtin.lossy_to[u32](hdr_cb_val.get())
+    let _ = store.mutate_domain(hdr_id, graph, |dom: WidgetDomain| (
+        WidgetDomain { fill_rgba: next_hdr_rgba, ..dom },
+        classify_dirty_tier_bits(DIRTY_PAINT, ViewportSizingMode.FixedExternalViewport),
+    )) catch { assert(false); 0 }
+
+    let _ = store.begin_frame_barrier(hdr_id, graph, frame_id) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(badge_id, graph, frame_id) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(doc_id, graph, frame_id) catch { assert(false); 0 }
+
+    let _ = store.run_measure(hdr_id, graph, Extent { width: 160, height: 20 }) catch { assert(false); hdr_ext1 }
+    let _ = store.run_measure(badge_id, graph, Extent { width: 144, height: 20 }) catch { assert(false); cur_badge_ext }
+    let _ = store.run_measure(doc_id, graph, Extent { width: 144, height: 56 }) catch { assert(false); doc_ext1 }
+    assert(store.run_place_and_internal_layout(hdr_id, graph, hdr_ext1).is_ok())
+    assert(store.run_place_and_internal_layout(badge_id, graph, cur_badge_ext).is_ok())
+    assert(store.run_place_and_internal_layout(doc_id, graph, doc_ext1).is_ok())
+    assert(store.run_paint(hdr_id, graph).is_ok())
+    assert(store.run_paint(badge_id, graph).is_ok())
+    assert(store.run_paint(doc_id, graph).is_ok())
+
+    let hs_p1 = store.stats(hdr_id) ?? { assert(false); return }
+    let bs_p1 = store.stats(badge_id) ?? { assert(false); return }
+    let ds_p1 = store.stats(doc_id) ?? { assert(false); return }
+    // ZERO measure, ZERO layout; ONLY Header re-painted; Badge & Doc hit paint cache!
+    assert_eq(hs_p1.measure_runs - hs_p0.measure_runs, builtin.lossy_to[u64](0))
+    assert_eq(hs_p1.internal_layout_runs - hs_p0.internal_layout_runs, builtin.lossy_to[u64](0))
+    assert_eq(hs_p1.layout_cache_hits - hs_p0.layout_cache_hits, builtin.lossy_to[u64](1))
+    assert_eq(hs_p1.paint_runs - hs_p0.paint_runs, builtin.lossy_to[u64](1))
+    assert_eq(bs_p1.paint_runs - bs_p0.paint_runs, builtin.lossy_to[u64](0))
+    assert_eq(ds_p1.paint_runs - ds_p0.paint_runs, builtin.lossy_to[u64](0))
+    assert_eq(bs_p1.paint_cache_hits - bs_p0.paint_cache_hits, builtin.lossy_to[u64](1))
+    assert_eq(ds_p1.paint_cache_hits - ds_p0.paint_cache_hits, builtin.lossy_to[u64](1))
+
+    let dmg_hdr: [1]DamageRectPx = [DamageRectPx { x: 0, y: 0, width: 160, height: 20 }]
+    let plan_p = scroll_dom.plan_scroll_frame(0, SURFACE_W, SURFACE_H, caps, oracle.pending_full_repaint_reason(), dmg_hdr[0..1], empty_occ[0..0], 8)
+    let mut inc_p = empty_tape()
+    assert(store.bake_retained_tape_into(hdr_id, mut inc_p, 0.0, 0.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(badge_id, mut inc_p, 8.0, 28.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(doc_id, mut inc_p, 8.0, 56.0, no_clip).is_ok())
+    let mut ref_p = build_reference_composed_tape(
+        next_hdr_rgba,
+        builtin.lossy_to[u32](badge_color_val.get()),
+        builtin.lossy_to[i32](badge_chars_val.get()),
+        builtin.lossy_to[f32](badge_pulse_x_val.get()),
+        builtin.lossy_to[u32](badge_pulse_rgba_val.get()),
+        builtin.lossy_to[i32](doc_lines_val.get()),
+        builtin.lossy_to[u32](doc_accent_val.get()),
+    )
+    let vp = oracle.verify_chain_frame(
+        move inc_p,
+        move ref_p,
+        move plan_p,
+        IncrementalChainStep {
+            expected_tier: DIRTY_PAINT,
+            reactive_writes: 1,
+            tree_rebuilds: 0,
+            external_measure_runs: 0,
+            internal_layout_runs: 0,
+            layout_cache_hits: 3,
+            paint_rerecords: 1,
+            paint_cache_hits: 2,
+            sibling_subtrees_untouched: 2,
+        },
+        true,
+        SURFACE_BG,
+    ) catch { assert(false); return }
+    assert_msg(vp.tier_invariants_ok && vp.frame.matched && vp.frame.mismatched_pixels == 0, "E2E_PAINT_ONLY_OK")
+
+    // ---- Scenario 4a: DIRTY_LAYOUT text resize (IntrinsicContent grow 44px -> 84px, then shrink 84px -> 36px) ----
+    let resize_targets: [2]i64 = [15, 3]
+    let mut ri: i64 = 0
+    while ri < 2 {
+        frame_id = frame_id + 1
+        let hs_l0 = store.stats(hdr_id) ?? { assert(false); return }
+        let bs_l0 = store.stats(badge_id) ?? { assert(false); return }
+        let ds_l0 = store.stats(doc_id) ?? { assert(false); return }
+        let old_bw = cur_badge_ext.width
+
+        assert(host.set[i64](chars_f, resize_targets[ri], |mut s: DashboardState, v: i64| { s.metrics.label_chars = v }) catch { false })
+        assert(graph.flush_frame())
+        let next_chars = builtin.lossy_to[i32](badge_chars_val.get())
+        let cur_px = builtin.lossy_to[f32](badge_pulse_x_val.get())
+        let cur_prgba = builtin.lossy_to[u32](badge_pulse_rgba_val.get())
+
+        let _ = store.mutate_domain(badge_id, graph, |dom: WidgetDomain| (
+            WidgetDomain { chars_or_lines: next_chars, pulse_x: cur_px, pulse_rgba: cur_prgba, ..dom },
+            classify_dirty_tier_bits(DIRTY_LAYOUT, ViewportSizingMode.IntrinsicContent),
+        )) catch { assert(false); 0 }
+
+        let _ = store.begin_frame_barrier(hdr_id, graph, frame_id) catch { assert(false); 0 }
+        let _ = store.begin_frame_barrier(badge_id, graph, frame_id) catch { assert(false); 0 }
+        let _ = store.begin_frame_barrier(doc_id, graph, frame_id) catch { assert(false); 0 }
+
+        let _ = store.run_measure(hdr_id, graph, Extent { width: 160, height: 20 }) catch { assert(false); hdr_ext1 }
+        cur_badge_ext = store.run_measure(badge_id, graph, Extent { width: 144, height: 20 }) catch { assert(false); cur_badge_ext }
+        let _ = store.run_measure(doc_id, graph, Extent { width: 144, height: 56 }) catch { assert(false); doc_ext1 }
+        assert(store.run_place_and_internal_layout(hdr_id, graph, hdr_ext1).is_ok())
+        assert(store.run_place_and_internal_layout(badge_id, graph, cur_badge_ext).is_ok())
+        assert(store.run_place_and_internal_layout(doc_id, graph, doc_ext1).is_ok())
+        assert(store.run_paint(hdr_id, graph).is_ok())
+        assert(store.run_paint(badge_id, graph).is_ok())
+        assert(store.run_paint(doc_id, graph).is_ok())
+
+        let hs_l1 = store.stats(hdr_id) ?? { assert(false); return }
+        let bs_l1 = store.stats(badge_id) ?? { assert(false); return }
+        let ds_l1 = store.stats(doc_id) ?? { assert(false); return }
+
+        // Localized relayout: ONLY StatusBadge re-measured, re-laid-out, and re-painted; siblings reused all caches!
+        assert_eq(bs_l1.measure_runs - bs_l0.measure_runs, builtin.lossy_to[u64](1))
+        assert_eq(bs_l1.internal_layout_runs - bs_l0.internal_layout_runs, builtin.lossy_to[u64](1))
+        assert_eq(bs_l1.paint_runs - bs_l0.paint_runs, builtin.lossy_to[u64](1))
+        assert_eq(hs_l1.measure_runs - hs_l0.measure_runs, builtin.lossy_to[u64](0))
+        assert_eq(hs_l1.internal_layout_runs - hs_l0.internal_layout_runs, builtin.lossy_to[u64](0))
+        assert_eq(hs_l1.paint_runs - hs_l0.paint_runs, builtin.lossy_to[u64](0))
+        assert_eq(ds_l1.measure_runs - ds_l0.measure_runs, builtin.lossy_to[u64](0))
+        assert_eq(ds_l1.internal_layout_runs - ds_l0.internal_layout_runs, builtin.lossy_to[u64](0))
+        assert_eq(ds_l1.paint_runs - ds_l0.paint_runs, builtin.lossy_to[u64](0))
+
+        // Damage rect covers union(old_bounds, new_bounds) so both grow AND shrink are pixel-exact!
+        let max_bw = if old_bw > cur_badge_ext.width { old_bw } else { cur_badge_ext.width }
+        let dmg_badge: [1]DamageRectPx = [DamageRectPx {
+            x: 8, y: 28,
+            width: builtin.lossy_to[u32](max_bw),
+            height: 20,
+        }]
+        let plan_l = scroll_dom.plan_scroll_frame(0, SURFACE_W, SURFACE_H, caps, oracle.pending_full_repaint_reason(), dmg_badge[0..1], empty_occ[0..0], 8)
+        let mut inc_l = empty_tape()
+        assert(store.bake_retained_tape_into(hdr_id, mut inc_l, 0.0, 0.0, no_clip).is_ok())
+        assert(store.bake_retained_tape_into(badge_id, mut inc_l, 8.0, 28.0, no_clip).is_ok())
+        assert(store.bake_retained_tape_into(doc_id, mut inc_l, 8.0, 56.0, no_clip).is_ok())
+        let mut ref_l = build_reference_composed_tape(
+            builtin.lossy_to[u32](hdr_cb_val.get()),
+            builtin.lossy_to[u32](badge_color_val.get()),
+            next_chars,
+            cur_px,
+            cur_prgba,
+            builtin.lossy_to[i32](doc_lines_val.get()),
+            builtin.lossy_to[u32](doc_accent_val.get()),
+        )
+        let vl = oracle.verify_chain_frame(
+            move inc_l,
+            move ref_l,
+            move plan_l,
+            IncrementalChainStep {
+                expected_tier: DIRTY_LAYOUT,
+                reactive_writes: 1,
+                tree_rebuilds: 0,
+                external_measure_runs: 1,
+                internal_layout_runs: 1,
+                layout_cache_hits: 2,
+                paint_rerecords: 1,
+                paint_cache_hits: 2,
+                sibling_subtrees_untouched: 2,
+            },
+            true,
+            SURFACE_BG,
+        ) catch { assert(false); return }
+        assert_msg(vl.tier_invariants_ok && vl.frame.matched && vl.frame.mismatched_pixels == 0, "E2E_LAYOUT_INTRINSIC_OK")
+        ri = ri + 1
+    }
+
+    // ---- Scenario 4b: DIRTY_LAYOUT inside FixedExternalViewport (0 external measure runs!) ----
+    frame_id = frame_id + 1
+    let hs_f0 = store.stats(hdr_id) ?? { assert(false); return }
+    let bs_f0 = store.stats(badge_id) ?? { assert(false); return }
+    let ds_f0 = store.stats(doc_id) ?? { assert(false); return }
+
+    assert(host.set[i64](doc_lines_f, 5, |mut s: DashboardState, v: i64| { s.doc_lines = v }) catch { false })
+    assert(graph.flush_frame())
+    let next_doc_lines = builtin.lossy_to[i32](doc_lines_val.get())
+    let _ = store.mutate_domain(doc_id, graph, |dom: WidgetDomain| (
+        WidgetDomain { chars_or_lines: next_doc_lines, ..dom },
+        classify_dirty_tier_bits(DIRTY_LAYOUT, ViewportSizingMode.FixedExternalViewport),
+    )) catch { assert(false); 0 }
+
+    let _ = store.begin_frame_barrier(hdr_id, graph, frame_id) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(badge_id, graph, frame_id) catch { assert(false); 0 }
+    let _ = store.begin_frame_barrier(doc_id, graph, frame_id) catch { assert(false); 0 }
+
+    let _ = store.run_measure(hdr_id, graph, Extent { width: 160, height: 20 }) catch { assert(false); hdr_ext1 }
+    let _ = store.run_measure(badge_id, graph, Extent { width: 144, height: 20 }) catch { assert(false); cur_badge_ext }
+    let _ = store.run_measure(doc_id, graph, Extent { width: 144, height: 56 }) catch { assert(false); doc_ext1 }
+    assert(store.run_place_and_internal_layout(hdr_id, graph, hdr_ext1).is_ok())
+    assert(store.run_place_and_internal_layout(badge_id, graph, cur_badge_ext).is_ok())
+    assert(store.run_place_and_internal_layout(doc_id, graph, doc_ext1).is_ok())
+    assert(store.run_paint(hdr_id, graph).is_ok())
+    assert(store.run_paint(badge_id, graph).is_ok())
+    assert(store.run_paint(doc_id, graph).is_ok())
+
+    let hs_f1 = store.stats(hdr_id) ?? { assert(false); return }
+    let bs_f1 = store.stats(badge_id) ?? { assert(false); return }
+    let ds_f1 = store.stats(doc_id) ?? { assert(false); return }
+    // FixedExternalViewport: 0 external measure runs even on DocPane itself!
+    assert_eq(ds_f1.measure_runs - ds_f0.measure_runs, builtin.lossy_to[u64](0))
+    assert_eq(ds_f1.measure_cache_hits - ds_f0.measure_cache_hits, builtin.lossy_to[u64](1))
+    assert_eq(ds_f1.internal_layout_runs - ds_f0.internal_layout_runs, builtin.lossy_to[u64](1))
+    assert_eq(ds_f1.paint_runs - ds_f0.paint_runs, builtin.lossy_to[u64](1))
+    assert_eq(hs_f1.internal_layout_runs - hs_f0.internal_layout_runs, builtin.lossy_to[u64](0))
+    assert_eq(bs_f1.internal_layout_runs - bs_f0.internal_layout_runs, builtin.lossy_to[u64](0))
+
+    let dmg_doc: [1]DamageRectPx = [DamageRectPx { x: 8, y: 56, width: 144, height: 56 }]
+    let plan_f = scroll_dom.plan_scroll_frame(0, SURFACE_W, SURFACE_H, caps, oracle.pending_full_repaint_reason(), dmg_doc[0..1], empty_occ[0..0], 8)
+    let mut inc_f = empty_tape()
+    assert(store.bake_retained_tape_into(hdr_id, mut inc_f, 0.0, 0.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(badge_id, mut inc_f, 8.0, 28.0, no_clip).is_ok())
+    assert(store.bake_retained_tape_into(doc_id, mut inc_f, 8.0, 56.0, no_clip).is_ok())
+    let mut ref_f = build_reference_composed_tape(
+        builtin.lossy_to[u32](hdr_cb_val.get()),
+        builtin.lossy_to[u32](badge_color_val.get()),
+        builtin.lossy_to[i32](badge_chars_val.get()),
+        builtin.lossy_to[f32](badge_pulse_x_val.get()),
+        builtin.lossy_to[u32](badge_pulse_rgba_val.get()),
+        next_doc_lines,
+        builtin.lossy_to[u32](doc_accent_val.get()),
+    )
+    let vf = oracle.verify_chain_frame(
+        move inc_f,
+        move ref_f,
+        move plan_f,
+        IncrementalChainStep {
+            expected_tier: DIRTY_LAYOUT,
+            reactive_writes: 1,
+            tree_rebuilds: 0,
+            external_measure_runs: 0,
+            internal_layout_runs: 1,
+            layout_cache_hits: 2,
+            paint_rerecords: 1,
+            paint_cache_hits: 2,
+            sibling_subtrees_untouched: 2,
+        },
+        true,
+        SURFACE_BG,
+    ) catch { assert(false); return }
+    assert_msg(vf.tier_invariants_ok && vf.frame.matched && vf.frame.mismatched_pixels == 0, "E2E_LAYOUT_FIXED_VP_OK")
+
+    let csum = oracle.summary()
+    assert_eq(csum.composite_frames, builtin.lossy_to[u64](12))
+    assert_eq(csum.paint_frames, builtin.lossy_to[u64](1))
+    assert_eq(csum.layout_frames, builtin.lossy_to[u64](3))
+    assert_eq(csum.tree_frames, builtin.lossy_to[u64](1))
+    assert_eq(csum.total_invariant_failures, builtin.lossy_to[u64](0))
+    assert_eq(csum.oracle_perf.total_mismatched_pixels, builtin.lossy_to[u64](0))
+    assert_msg(csum.composite_damage_permille <= 20, "E2E_COMPOSITE_DAMAGE_UNDER_2_PCT")
+    assert_msg(csum.oracle_perf.pixel_write_savings_permille >= 800, "E2E_COMPOSED_SAVINGS_OVER_80_PCT")
+    println(f"e2e_composed: frames={csum.oracle_perf.frames_verified} comp_dmg={csum.composite_damage_permille}/1000 paint_dmg={csum.paint_damage_permille}/1000 layout_dmg={csum.layout_damage_permille}/1000 savings={csum.oracle_perf.pixel_write_savings_permille}/1000")
+
+    // Clean unmount & teardown
+    assert(store.unmount(hdr_id, graph).is_ok())
+    assert(store.unmount(badge_id, graph).is_ok())
+    assert(store.unmount(doc_id, graph).is_ok())
+    store.destroy()
+    assert_msg(app.close(app_scope), "E2E_CLOSE_APP_SCOPE")
+    assert_msg(app.retire(app_scope).is_ok(), "E2E_RETIRE_APP_SCOPE")
+    scroll_dom.destroy()
+    oracle.destroy()
+}
+
+// ============================================================================
+// Part 2: Scrolling Lists & Keyed Row Edits (`Collection[i64, ListRow]` +
+//         `Selection[i64]` + `VariableVirtualList` + `IndependentScrollDomain`
+//         + `RetainedRecordingArena` + `IncrementalChainOracle`)
+// ============================================================================
+
+struct ListRowFields {
+    accent_rgba: Lens[i64],
+    height_px: Lens[i64],
+}
+
+fn make_list_row(write: WriteCtx, accent: i64, height_px: i64) -> ListRowFields {
+    return ListRowFields {
+        accent_rgba: Lens[i64].create(write, accent),
+        height_px: Lens[i64].create(write, height_px),
+    }
+}
+
+@io
+fn record_keyed_list_arena(
+    arena: RetainedRecordingArena,
+    write: WriteCtx,
+    rows: Collection[i64, ListRowFields],
+    vlist: VariableVirtualList,
+    w: f32,
+    h: f32,
+) -> void {
+    // Subtree 10: pinned chrome (header 0..20, footer h-12..h)
+    let ph = Painter.create(w, h) catch { assert(false); return }
+    ph.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: w, h: 20.0 }, Paint.fill(0x1e293bff))
+    ph.draw_rect(SurfaceRect { x: 6.0, y: 5.0, w: 40.0, h: 10.0 }, Paint.fill(0x38bdf8ff))
+    ph.draw_rect(SurfaceRect { x: 0.0, y: h - 12.0, w: w, h: 12.0 }, Paint.fill(0x0f172aff))
+    let rec_hdr = ph.finish() catch { assert(false); return }
+    let _ = arena.commit_subtree(10, rec_hdr)
+
+    // Subtree 20: variable-height keyed rows laid out via `VariableVirtualList` prefix sums
+    let total_h = vlist.total_height()
+    let pb = Painter.create(w, if total_h > 1.0 { total_h } else { 1.0 }) catch { assert(false); return }
+    let sel_key = rows.peek_selected_write(write)
+    let n = rows.len()
+    let mut i: i64 = 0
+    while i < n {
+        let key = rows.key_at(i) ?? 0
+        let item = rows.item(key) ?? { assert(false); return }
+        let ry = vlist.item_top_y(i)
+        let rh = vlist.item_height(i)
+        let is_sel = match sel_key {
+            Some(sk) => sk == key,
+            None => false,
+        }
+        let row_bg: u32 = if is_sel {
+            0x334155ff
+        } else if (i % 2) == 0 {
+            0x0b1120ff
+        } else {
+            0x111827ff
+        }
+        let accent = builtin.lossy_to[u32](item.fields.accent_rgba.peek_write(write) ?? 0x94a3b8ff)
+        pb.draw_rect(SurfaceRect { x: 0.0, y: ry, w: w, h: rh }, Paint.fill(row_bg))
+        let bar_w = builtin.lossy_to[f32](28 + ((builtin.lossy_to[i32](key) * 17) % 84))
+        pb.draw_rect(SurfaceRect { x: 10.0, y: ry + 4.0, w: bar_w, h: rh - 8.0 }, Paint.fill(accent))
+        i = i + 1
+    }
+    let rec_body = pb.finish() catch { assert(false); return }
+    let _ = arena.commit_subtree(20, rec_body)
+}
+
+@io
+fn compose_list_tape(arena: RetainedRecordingArena, w: f32, h: f32, scroll_y_px: i32) -> Bytes {
+    let band_h = h - 32.0
+    let placements: [2]SubtreePlacement = [
+        SubtreePlacement {
+            subtree_key: 20,
+            offset_x: 0.0,
+            offset_y: 20.0 - builtin.lossy_to[f32](scroll_y_px),
+            clip_rect: Some(SurfaceRect { x: 0.0, y: 20.0, w: w, h: band_h }),
+        },
+        SubtreePlacement {
+            subtree_key: 10,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            clip_rect: None,
+        },
+    ]
+    return arena.compose_shared_surface_tape(placements[0..2]) catch {
+        assert(false)
+        return empty_tape()
+    }
+}
+
+@io
+fn build_reference_list_tape(
+    write: WriteCtx,
+    rows: Collection[i64, ListRowFields],
+    vlist: VariableVirtualList,
+    w: f32,
+    h: f32,
+    scroll_y_px: i32,
+) -> Bytes {
+    let tmp = RetainedRecordingArena.create()
+    record_keyed_list_arena(tmp, write, rows, vlist, w, h)
+    let tape = compose_list_tape(tmp, w, h, scroll_y_px)
+    tmp.destroy()
+    return tape
+}
+
+@io
+fn verify_scrolling_list_and_keyed_rows(write: WriteCtx) -> void {
+    let mut graph = write
+    let sw: u32 = 160
+    let sh: u32 = 112
+    let band_h: u32 = sh - 32 // 80px scroll band (header 20, footer 12)
+    let caps = make_caps()
+
+    let rows = Collection[i64, ListRowFields].create(graph)
+    let mut init_keys = Vec[u64].with_capacity(48)
+    let mut k: i64 = 0
+    while k < 48 {
+        let key = 1000 + k
+        let accent: i64 = if (k % 4) == 0 { 0xa78bfaff } else { 0x94a3b8ff }
+        let _ = rows.append(graph, key, |w: WriteCtx| make_list_row(w, accent, 16)) ?? {
+            assert(false)
+            return
+        }
+        init_keys.push(builtin.lossy_to[u64](key))
+        k = k + 1
+    }
+
+    let vlist = VariableVirtualList.create(
+        48, 16.0,
+        builtin.lossy_to[f32](sw),
+        builtin.lossy_to[f32](band_h),
+        32.0,
+        16,
+        ScrollAnchorMode.FreeScroll { scroll_y: 0.0 },
+    )
+    vlist.sync_keyed_items(init_keys.as_slice(), 16.0)
+    init_keys.drop()
+
+    // Bind reactive probes:
+    // - `list_order_runs` tracks Collection.order_revision (DIRTY_TREE structural changes only!)
+    // - per-row `accent` & `selection` bindings for rows 1001, 1002, 1003, 1020
+    let list_order_runs = UnsafeCell[i64].new(0)
+    let r1001_accent_runs = UnsafeCell[i64].new(0)
+    let r1002_accent_runs = UnsafeCell[i64].new(0)
+    let r1001_sel_runs = UnsafeCell[i64].new(0)
+    let r1002_sel_runs = UnsafeCell[i64].new(0)
+    let r1003_sel_runs = UnsafeCell[i64].new(0)
+    let r1020_sel_runs = UnsafeCell[i64].new(0)
+
+    let probe_owner = graph.push_owner()
+    let order_memo = graph.create_memo(|track: TrackCtx, _ctx: i64| -> i64 {
+        list_order_runs.set(list_order_runs.get() + 1)
+        return rows.order_revision(track) ?? 0
+    }, 0)
+    let _ = graph.bind_i64(BindingSource.Memo(order_memo), 0, 0, DIRTY_TREE, |_s: BindingSlot, _v: i64, _c: i64| {}, 0)
+
+    let item1 = rows.item(1001) ?? { assert(false); return }
+    let item2 = rows.item(1002) ?? { assert(false); return }
+    let item3 = rows.item(1003) ?? { assert(false); return }
+    let item20 = rows.item(1020) ?? { assert(false); return }
+    let _ = graph.bind_i64(BindingSource.Signal(item1.fields.accent_rgba.signal()), 1001, 0, DIRTY_PAINT, |_s: BindingSlot, _v: i64, _c: i64| {
+        r1001_accent_runs.set(r1001_accent_runs.get() + 1)
+    }, 0)
+    let _ = graph.bind_i64(BindingSource.Signal(item2.fields.accent_rgba.signal()), 1002, 0, DIRTY_PAINT, |_s: BindingSlot, _v: i64, _c: i64| {
+        r1002_accent_runs.set(r1002_accent_runs.get() + 1)
+    }, 0)
+    let _ = rows.bind_selected(graph, 1001, 1001, 1, DIRTY_PAINT, |_s: BindingSlot, _v: bool, _c: i64| {
+        r1001_sel_runs.set(r1001_sel_runs.get() + 1)
+    }, 0)
+    let _ = rows.bind_selected(graph, 1002, 1002, 1, DIRTY_PAINT, |_s: BindingSlot, _v: bool, _c: i64| {
+        r1002_sel_runs.set(r1002_sel_runs.get() + 1)
+    }, 0)
+    let _ = rows.bind_selected(graph, 1003, 1003, 1, DIRTY_PAINT, |_s: BindingSlot, _v: bool, _c: i64| {
+        r1003_sel_runs.set(r1003_sel_runs.get() + 1)
+    }, 0)
+    let _ = rows.bind_selected(graph, 1020, 1020, 1, DIRTY_PAINT, |_s: BindingSlot, _v: bool, _c: i64| {
+        r1020_sel_runs.set(r1020_sel_runs.get() + 1)
+    }, 0)
+    assert(graph.flush_frame())
+
+    let base_order_runs = list_order_runs.get()
+    let oracle = IncrementalChainOracle.create(sw, sh, 1.0, caps) catch { assert(false); return }
+    let scroll_dom = IndependentScrollDomain.create(
+        2,
+        DamageRectPx { x: 0, y: 0, width: sw, height: sh },
+        20,
+        12,
+        builtin.lossy_to[u32](vlist.total_height()),
+    )
+    let arena = RetainedRecordingArena.create()
+    let empty_dirty: [0]DamageRectPx = []
+    let empty_occ: [0]DamageRectPx = []
+
+    // Initial mount batch has OP_CREATE_NODE; scroll/update batches MUST have 0 OP_CREATE_NODE!
+    let init_batch = vlist.build_initial_pool_mount_batch(1, 2) ?? { assert(false); return }
+    let (init_creates, _, _) = count_mount_batch_ops(init_batch.as_slice())
+    assert_msg(init_creates == 17, "E2E_LIST_INIT_SLOTS")
+    init_batch.drop()
+
+    // Frame 1: Cold start (DIRTY_TREE)
+    record_keyed_list_arena(arena, graph, rows, vlist, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh))
+    let p1 = scroll_dom.plan_scroll_frame(0, sw, sh, caps, oracle.pending_full_repaint_reason(), empty_dirty[0..0], empty_occ[0..0], 8)
+    let mut ti1 = compose_list_tape(arena, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+    let mut tr1 = build_reference_list_tape(graph, rows, vlist, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+    let v1 = oracle.verify_chain_frame(
+        move ti1, move tr1, move p1,
+        IncrementalChainStep { expected_tier: DIRTY_TREE, tree_rebuilds: 1, paint_rerecords: 1 },
+        false, SURFACE_BG,
+    ) catch { assert(false); return }
+    assert_msg(v1.tier_invariants_ok && v1.frame.matched, "E2E_LIST_F1")
+
+    // ---- 5a. Keyed row paint-only edit on key 1001 ----
+    // MUST NOT bump order_revision or sibling row 1002; localized 1-row DamageRectPx!
+    let r1001_a_before = r1001_accent_runs.get()
+    let r1002_a_before = r1002_accent_runs.get()
+    assert(rows.update_item(graph, item1.handle(), |w: WriteCtx, f: ListRowFields| {
+        let _ = f.accent_rgba.set(w, 0x22c55eff)
+    }))
+    assert(graph.flush_frame())
+    assert_eq(list_order_runs.get(), base_order_runs)
+    assert_eq(r1001_accent_runs.get(), r1001_a_before + 1)
+    assert_eq(r1002_accent_runs.get(), r1002_a_before)
+
+    record_keyed_list_arena(arena, graph, rows, vlist, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh))
+    let row1_y = builtin.lossy_to[u32](20.0 + vlist.item_top_y(1))
+    let d_row1: [1]DamageRectPx = [DamageRectPx { x: 0, y: row1_y, width: sw, height: 16 }]
+    let p2 = scroll_dom.plan_scroll_frame(0, sw, sh, caps, oracle.pending_full_repaint_reason(), d_row1[0..1], empty_occ[0..0], 8)
+    let mut ti2 = compose_list_tape(arena, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+    let mut tr2 = build_reference_list_tape(graph, rows, vlist, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+    let v2 = oracle.verify_chain_frame(
+        move ti2, move tr2, move p2,
+        IncrementalChainStep {
+            expected_tier: DIRTY_PAINT,
+            reactive_writes: 1,
+            tree_rebuilds: 0,
+            external_measure_runs: 0,
+            internal_layout_runs: 0,
+            layout_cache_hits: 48,
+            paint_rerecords: 1,
+            sibling_subtrees_untouched: 47,
+        },
+        true, SURFACE_BG,
+    ) catch { assert(false); return }
+    assert_msg(v2.tier_invariants_ok && v2.frame.matched && v2.frame.incremental_damage_area_px == 2560, "E2E_LIST_ROW_PAINT_OK")
+
+    // ---- 5b. O(1) Keyed Selection switch (None -> 1001 -> 1003): ONLY old & new row notified! ----
+    let s1_0 = r1001_sel_runs.get()
+    let s2_0 = r1002_sel_runs.get()
+    let s3_0 = r1003_sel_runs.get()
+    let s20_0 = r1020_sel_runs.get()
+    assert(rows.select(graph, Some(1001)))
+    assert(graph.flush_frame())
+    assert_eq(r1001_sel_runs.get(), s1_0 + 1)
+    assert_eq(r1002_sel_runs.get(), s2_0)
+    assert_eq(r1003_sel_runs.get(), s3_0)
+    assert_eq(r1020_sel_runs.get(), s20_0)
+    assert_eq(list_order_runs.get(), base_order_runs)
+
+    record_keyed_list_arena(arena, graph, rows, vlist, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh))
+    let d_sel1: [1]DamageRectPx = [DamageRectPx { x: 0, y: 20 + 16, width: sw, height: 16 }]
+    let p3 = scroll_dom.plan_scroll_frame(0, sw, sh, caps, oracle.pending_full_repaint_reason(), d_sel1[0..1], empty_occ[0..0], 8)
+    let mut ti3 = compose_list_tape(arena, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+    let mut tr3 = build_reference_list_tape(graph, rows, vlist, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+    let v3 = oracle.verify_chain_frame(
+        move ti3, move tr3, move p3,
+        IncrementalChainStep {
+            expected_tier: DIRTY_PAINT,
+            reactive_writes: 1,
+            tree_rebuilds: 0,
+            layout_cache_hits: 48,
+            paint_rerecords: 1,
+            sibling_subtrees_untouched: 47,
+        },
+        true, SURFACE_BG,
+    ) catch { assert(false); return }
+    assert_msg(v3.tier_invariants_ok && v3.frame.matched, "E2E_LIST_SEL1_OK")
+
+    // Switch 1001 -> 1003: ONLY 1001 & 1003 fire (2 rows out of 48!); 1002 & 1020 untouched!
+    assert(rows.select(graph, Some(1003)))
+    assert(graph.flush_frame())
+    assert_eq(r1001_sel_runs.get(), s1_0 + 2)
+    assert_eq(r1003_sel_runs.get(), s3_0 + 1)
+    assert_eq(r1002_sel_runs.get(), s2_0)
+    assert_eq(r1020_sel_runs.get(), s20_0)
+    assert_eq(list_order_runs.get(), base_order_runs)
+
+    record_keyed_list_arena(arena, graph, rows, vlist, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh))
+    let d_sel2: [2]DamageRectPx = [
+        DamageRectPx { x: 0, y: 20 + 16, width: sw, height: 16 },
+        DamageRectPx { x: 0, y: 20 + 48, width: sw, height: 16 },
+    ]
+    let p4 = scroll_dom.plan_scroll_frame(0, sw, sh, caps, oracle.pending_full_repaint_reason(), d_sel2[0..2], empty_occ[0..0], 8)
+    let mut ti4 = compose_list_tape(arena, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+    let mut tr4 = build_reference_list_tape(graph, rows, vlist, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+    let v4 = oracle.verify_chain_frame(
+        move ti4, move tr4, move p4,
+        IncrementalChainStep {
+            expected_tier: DIRTY_PAINT,
+            reactive_writes: 2,
+            tree_rebuilds: 0,
+            layout_cache_hits: 48,
+            paint_rerecords: 1,
+            sibling_subtrees_untouched: 46,
+        },
+        true, SURFACE_BG,
+    ) catch { assert(false); return }
+    assert_msg(v4.tier_invariants_ok && v4.frame.matched, "E2E_LIST_SEL_SWITCH_OK")
+
+    // ---- 5c. Keyed row height change (DIRTY_LAYOUT localized from row 2 downward, 0 DIRTY_TREE!) ----
+    let delta_h = vlist.update_height_by_key(1002, 24.0)
+    assert_msg(delta_h > 7.9 && delta_h < 8.1, "E2E_LIST_HEIGHT_DELTA_8")
+    let upd_batch = vlist.build_scroll_update_mount_batch() ?? { assert(false); return }
+    let (upd_creates, upd_composites, _) = count_mount_batch_ops(upd_batch.as_slice())
+    assert_msg(upd_creates == 0 && upd_composites > 0, "E2E_LIST_HEIGHT_ZERO_DIRTY_TREE")
+    upd_batch.drop()
+    scroll_dom.set_content_height(builtin.lossy_to[u32](vlist.total_height()))
+
+    record_keyed_list_arena(arena, graph, rows, vlist, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh))
+    // Rows 0 & 1 (y = 20..52) are completely untouched; localized damage starts at row 2 (y = 52..100)!
+    let d_hchg: [1]DamageRectPx = [DamageRectPx { x: 0, y: 20 + 32, width: sw, height: 48 }]
+    let p5 = scroll_dom.plan_scroll_frame(0, sw, sh, caps, oracle.pending_full_repaint_reason(), d_hchg[0..1], empty_occ[0..0], 8)
+    let mut ti5 = compose_list_tape(arena, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+    let mut tr5 = build_reference_list_tape(graph, rows, vlist, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+    let v5 = oracle.verify_chain_frame(
+        move ti5, move tr5, move p5,
+        IncrementalChainStep {
+            expected_tier: DIRTY_LAYOUT,
+            reactive_writes: 1,
+            tree_rebuilds: 0,
+            internal_layout_runs: 1,
+            layout_cache_hits: 2,
+            paint_rerecords: 1,
+            sibling_subtrees_untouched: 2,
+        },
+        true, SURFACE_BG,
+    ) catch { assert(false); return }
+    assert_msg(v5.tier_invariants_ok && v5.frame.matched, "E2E_LIST_HEIGHT_LAYOUT_OK")
+
+    // ---- 5d. Smooth downward & upward wheel scroll (6 steps: RingBlit + OP_SET_COMPOSITE, 0 DIRTY_TREE!) ----
+    let deltas: [6]i32 = [16, 20, 24, 18, -16, -20]
+    let mut si: i64 = 0
+    while si < 6 {
+        let d = deltas[si]
+        let _ = vlist.scroll_by_wheel(builtin.lossy_to[f32](d))
+        let sb = vlist.build_scroll_update_mount_batch() ?? { assert(false); return }
+        let (sc, scomp, _) = count_mount_batch_ops(sb.as_slice())
+        assert_msg(sc == 0 && scomp > 0, "E2E_SCROLL_ZERO_DIRTY_TREE")
+        sb.drop()
+
+        let ps = scroll_dom.plan_scroll_frame(d, sw, sh, caps, oracle.pending_full_repaint_reason(), empty_dirty[0..0], empty_occ[0..0], 8)
+        let is_ring = match ps.mode { .RingBlitExposedStrip => true, _ => false }
+        assert_msg(is_ring, "E2E_SCROLL_RING_BLIT_MODE")
+
+        let mut tis = compose_list_tape(arena, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+        let mut trs = build_reference_list_tape(graph, rows, vlist, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+        let vs = oracle.verify_chain_frame(
+            move tis, move trs, move ps,
+            IncrementalChainStep {
+                expected_tier: DIRTY_COMPOSITE,
+                reactive_writes: 1,
+                tree_rebuilds: 0,
+                external_measure_runs: 0,
+                internal_layout_runs: 0,
+                layout_cache_hits: 48,
+                paint_rerecords: 0,
+                paint_cache_hits: 1,
+                slot_fast_updates: 1,
+                sibling_subtrees_untouched: 2,
+                list_rebinds: vlist.rebind_count(),
+            },
+            true, SURFACE_BG,
+        ) catch { assert(false); return }
+        assert_msg(vs.tier_invariants_ok && vs.frame.matched && vs.frame.mismatched_pixels == 0, "E2E_SCROLL_STEP_OK")
+        si = si + 1
+    }
+
+    // ---- 5e. Structural keyed insert & remove (DIRTY_TREE + ABA-proof handle fencing) ----
+    let removed_handle = item3.handle()
+    assert(rows.remove(graph, 1003))
+    let _ = rows.insert_at(graph, 2, 2001, |w: WriteCtx| make_list_row(w, 0xf97316ff, 16)) ?? {
+        assert(false)
+        return
+    }
+    assert(graph.flush_frame())
+    assert_msg(list_order_runs.get() > base_order_runs, "E2E_LIST_ORDER_REV_BUMPED")
+    assert_msg(!rows.is_handle_live(graph, removed_handle), "E2E_LIST_REMOVED_HANDLE_DEAD")
+
+    let mut next_keys = Vec[u64].with_capacity(rows.len())
+    let mut ki: i64 = 0
+    while ki < rows.len() {
+        next_keys.push(builtin.lossy_to[u64](rows.key_at(ki) ?? 0))
+        ki = ki + 1
+    }
+    vlist.sync_keyed_items(next_keys.as_slice(), 16.0)
+    next_keys.drop()
+    scroll_dom.set_content_height(builtin.lossy_to[u32](vlist.total_height()))
+
+    record_keyed_list_arena(arena, graph, rows, vlist, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh))
+    let d_band: [1]DamageRectPx = [DamageRectPx { x: 0, y: 20, width: sw, height: band_h }]
+    let p_tree = scroll_dom.plan_scroll_frame(0, sw, sh, caps, oracle.pending_full_repaint_reason(), d_band[0..1], empty_occ[0..0], 8)
+    let mut ti_t = compose_list_tape(arena, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+    let mut tr_t = build_reference_list_tape(graph, rows, vlist, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+    let vt = oracle.verify_chain_frame(
+        move ti_t, move tr_t, move p_tree,
+        IncrementalChainStep { expected_tier: DIRTY_TREE, reactive_writes: 2, tree_rebuilds: 1, paint_rerecords: 1 },
+        false, SURFACE_BG,
+    ) catch { assert(false); return }
+    assert_msg(vt.tier_invariants_ok && vt.frame.matched && vt.frame.mismatched_pixels == 0, "E2E_LIST_STRUCTURAL_OK")
+
+    let lsum = oracle.summary()
+    assert_eq(lsum.total_invariant_failures, builtin.lossy_to[u64](0))
+    assert_eq(lsum.oracle_perf.total_mismatched_pixels, builtin.lossy_to[u64](0))
+    assert_eq(lsum.oracle_perf.ring_scroll_blit_frames, builtin.lossy_to[u64](6))
+    assert_msg(lsum.oracle_perf.pixel_write_savings_permille >= 650, "E2E_LIST_SAVINGS_OVER_65_PCT")
+    println(f"e2e_list: frames={lsum.oracle_perf.frames_verified} ring_blits={lsum.oracle_perf.ring_scroll_blit_frames} comp_dmg={lsum.composite_damage_permille}/1000 paint_dmg={lsum.paint_damage_permille}/1000 savings={lsum.oracle_perf.pixel_write_savings_permille}/1000")
+
+    // ---- Scenario 6: Non-vacuous fault injection on live oracle ----
+    // Mutate a currently visible row in reference WITHOUT submitting damage -> MUST fail with pixel mismatch!
+    let vis_idx = (scroll_dom.scroll_y_px() / 16) + 1
+    let vis_key = rows.key_at(builtin.to[i64](vis_idx)) ?? 1001
+    let vis_item = rows.item(vis_key) ?? { assert(false); return }
+    let _ = vis_item.fields.accent_rgba.set(graph, 0xff00ffff)
+    let _ = graph.flush_frame()
+    let p_fault = scroll_dom.plan_scroll_frame(0, sw, sh, caps, FullRepaintReason.None, empty_dirty[0..0], empty_occ[0..0], 8)
+    let mut ti_stale = compose_list_tape(arena, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+    let mut tr_fresh = build_reference_list_tape(graph, rows, vlist, builtin.lossy_to[f32](sw), builtin.lossy_to[f32](sh), scroll_dom.scroll_y_px())
+    let v_fault = oracle.verify_chain_frame(
+        move ti_stale, move tr_fresh, move p_fault,
+        IncrementalChainStep {
+            expected_tier: DIRTY_PAINT,
+            layout_cache_hits: 48,
+            paint_rerecords: 0,
+        },
+        false, SURFACE_BG,
+    ) catch { assert(false); return }
+    assert_msg(!v_fault.tier_invariants_ok && !v_fault.frame.matched && v_fault.frame.mismatched_pixels > 0, "E2E_FAULT_CATCHES_MISSING_DAMAGE")
+    assert_msg((v_fault.invariant_violation_mask & CHAIN_INV_PIXEL_MISMATCH) != 0, "E2E_FAULT_MASK_PIXEL")
+
+    let _ = graph.dispose_owner(probe_owner)
+    rows.destroy(graph)
+    vlist.destroy()
+    arena.destroy()
+    scroll_dom.destroy()
+    oracle.destroy()
+}
+
+// ============================================================================
+// Part 3: Pure Tier-Invariant Negative Unit Checks (Non-Vacuous Gate)
+// ============================================================================
+
+fn verify_invariant_gate_non_vacuous() -> void {
+    let ok_partial = FrameDiffVerdict {
+        frame_index: 2,
+        matched: true,
+        mismatched_pixels: 0,
+        full_surface_area_px: 19200,
+        incremental_damage_area_px: 160,
+    }
+    let full_regressed = FrameDiffVerdict {
+        frame_index: 2,
+        matched: true,
+        mismatched_pixels: 0,
+        full_surface_area_px: 19200,
+        incremental_damage_area_px: 19200,
+    }
+
+    // 1. COMPOSITE with unexpected layout + paint rerecord + missing slot_fast -> caught!
+    let bad_comp = check_chain_tier_invariants(
+        IncrementalChainStep {
+            expected_tier: DIRTY_COMPOSITE,
+            internal_layout_runs: 1,
+            paint_rerecords: 1,
+            layout_cache_hits: 0,
+            paint_cache_hits: 0,
+            slot_fast_updates: 0,
+        },
+        ok_partial,
+        true,
+    )
+    assert_msg((bad_comp & CHAIN_INV_UNEXPECTED_LAYOUT) != 0, "NEG_COMP_LAYOUT")
+    assert_msg((bad_comp & CHAIN_INV_UNEXPECTED_PAINT_RERECORD) != 0, "NEG_COMP_PAINT")
+    assert_msg((bad_comp & CHAIN_INV_MISSING_LAYOUT_CACHE_HIT) != 0, "NEG_COMP_LCACHE")
+    assert_msg((bad_comp & CHAIN_INV_MISSING_SLOT_FAST) != 0, "NEG_COMP_SLOT")
+
+    // 2. PAINT with unexpected layout -> caught!
+    let bad_paint = check_chain_tier_invariants(
+        IncrementalChainStep {
+            expected_tier: DIRTY_PAINT,
+            external_measure_runs: 1,
+            layout_cache_hits: 0,
+            paint_rerecords: 1,
+        },
+        ok_partial,
+        true,
+    )
+    assert_msg((bad_paint & CHAIN_INV_UNEXPECTED_LAYOUT) != 0, "NEG_PAINT_LAYOUT")
+
+    // 3. LAYOUT with unexpected tree rebuild -> caught!
+    let bad_layout = check_chain_tier_invariants(
+        IncrementalChainStep {
+            expected_tier: DIRTY_LAYOUT,
+            tree_rebuilds: 1,
+            internal_layout_runs: 1,
+        },
+        ok_partial,
+        true,
+    )
+    assert_msg((bad_layout & CHAIN_INV_UNEXPECTED_TREE_REBUILD) != 0, "NEG_LAYOUT_TREE")
+
+    // 4. Full-surface damage regression on localized COMPOSITE -> caught!
+    let bad_dmg = check_chain_tier_invariants(
+        IncrementalChainStep {
+            expected_tier: DIRTY_COMPOSITE,
+            layout_cache_hits: 3,
+            paint_cache_hits: 3,
+            slot_fast_updates: 1,
+        },
+        full_regressed,
+        true,
+    )
+    assert_msg((bad_dmg & CHAIN_INV_FULL_DAMAGE_REGRESSION) != 0, "NEG_FULL_DAMAGE")
+
+    // 5. Valid COMPOSITE passes with CHAIN_INV_OK == 0!
+    let good_comp = check_chain_tier_invariants(
+        IncrementalChainStep {
+            expected_tier: DIRTY_COMPOSITE,
+            layout_cache_hits: 3,
+            paint_cache_hits: 3,
+            slot_fast_updates: 1,
+        },
+        ok_partial,
+        true,
+    )
+    assert_eq(good_comp, CHAIN_INV_OK)
+}
+
+@io
+fn main() -> void {
+    verify_invariant_gate_non_vacuous()
+    let arena = ArenaMgr.new(ByteSize.b(16777216))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        let app = AppScopes.create(64, 32) catch { assert(false); return }
+        graph.with_write(|w: WriteCtx| {
+            verify_composed_model_and_dirty_tiers(w, app)
+            verify_scrolling_list_and_keyed_rows(w)
+        })
+        graph.destroy()
+        assert_msg(app.close(app.root()), "E2E_CLOSE_ROOT")
+        assert_msg(app.retire(app.root()).is_ok(), "E2E_RETIRE_ROOT")
+        app.destroy()
+    }
+    println("incremental_e2e_chain PASS (Track U-D / U14)")
+}
