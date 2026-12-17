@@ -43,9 +43,6 @@ FORBIDDEN_HEADLESS_LINK_LIBS = re.compile(
 REQUIRED_FAMILIES = {'App/Window', 'KeyEvent/TextInput', 'Surface', 'Font', 'Transfer', 'VirtualAX'}
 EXPECTED_HEADLESS_PACKAGES = ('x.app.scope', 'x.app.supervisor', 'x.app.handoff')
 EXPECTED_HEADLESS_CLOSURE = ('x/app/scope.kova', 'x/app/supervisor.kova', 'x/app/handoff.kova')
-# KOV-1762 migrated x.ui.Controller -> ControllerId/ControllerStore/MutationTicket; allow legacy
-# test_ui_kit_forms/showcase imports until those UI kit fixtures finish migrating.
-MIGRATING_LEGACY_SYMBOLS = {'x.ui': {'Controller'}}
 
 
 def imports(text):
@@ -58,7 +55,7 @@ def public_only(text, packages):
     for pkg, symbols in imports(text):
         if pkg.startswith('std.'):
             continue
-        allowed = set(packages.get(pkg, ())) | MIGRATING_LEGACY_SYMBOLS.get(pkg, set())
+        allowed = set(packages.get(pkg, ()))
         if pkg not in packages or not symbols or symbols - allowed:
             raise ValueError(f'non-public consumer import {pkg} {sorted(symbols)}')
     if re.search(r'\b(?:extern|kova_gpu_\w+|kova_pal_\w+|kova_ui_host_\w+)\b', text):
