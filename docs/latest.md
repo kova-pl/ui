@@ -2,9 +2,11 @@
 
 ## 业务页面
 
-`jobs.bind(scope, initial)` 返回 `Refresh[T]`。把提交逻辑提取成函数时可以按下面的签名传参。调用方写 `submit_filter(mut jobs, target, scope, request)`，并在接收成功后清除请求。完整的[独立消费测试](../tests/pure_kova/test_public_filter.kova)演示了用户提交后继续编辑、请求合并和卸载重挂。
+`jobs.bind(scope, initial)` 返回 `Refresh[T]`。把提交逻辑提取成函数时可以按下面的签名传参。调用方写 `submit_filter(mut jobs, target, scope, request)`，并在接收成功后清除请求。`clear` 由页面定义，通过 `scope.dispatch` 把请求重置为空字符串。完整的[独立消费测试](../tests/pure_kova/test_public_filter.kova)演示了用户提交后继续编辑、请求合并和卸载重挂。
 
 ```kova
+import x.ui.refresh.{Refresh, RefreshHost}
+
 @io
 fn submit_filter(mut jobs: RefreshHost[i64], target: Refresh[i64],
                  scope: UiScope, request: State[String]) -> bool {

@@ -77,3 +77,23 @@ tests still check that historical contract. `kova_showcase_app` expects
 `app.css` and server-rendered component markup. The C++ SSR case in
 `kova_wasm_ui_resume` invokes the removed command. The canvas check
 runs independently and leaves both failures visible.
+
+### 验证绑定文字
+
+在宿主调用 `frame.flush_frame()` 后，可以从节点读取实际绑定的信号。
+下面的例子使用[筛选页](../tests/pure_kova/test_public_filter.kova)的第四个子节点。
+`text.initial` 只表示初始值。这里遇到静态文本或失效绑定就返回 None，避免测试误通过。
+
+```kova
+fn visible_title(frame: WriteCtx, page: UiNode) -> Option[String] {
+    let node = page.children.get(3) ?? { return None }
+    let text = node.text ?? { return None }
+    return match text.binding {
+        .Signal(id) => frame.peek_str(id),
+        _ => None,
+    }
+}
+```
+
+在测试里断言 `(visible_title(frame, page) ?? "") == "Users (2)"`。
+这能验证节点接到了正确的值。字形绘制和遮挡仍需窗口或像素测试。
