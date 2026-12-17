@@ -198,6 +198,16 @@ def main() -> int:
             assert float(composed_sum["totalComposeFrameMs"]) > 0.0
             assert composed_sum["activeBuildIdentity"] == rdy_new["buildIdentity"]
 
+            # The trace ring stores a snapshot. All timing fields must survive the copy.
+            event = adapter_a.get_trace()["trace"][-1]
+            times = event["timingsUs"]
+            assert times["editUs"] > 0 and times["compileUs"] > 0 and times["loadUs"] > 0, event
+            # Only the combined frame duration is measured by this host.
+            assert times["layoutUs"] + times["paintUs"] > 0, event
+            assert times["totalUs"] == sum(times[key] for key in (
+                "editUs", "compileUs", "loadUs", "layoutUs", "paintUs", "captureUs", "clientUs"
+            )), event
+
             # Now `sub_slow` finishes out of order -> MUST be rejected as SUPERSEDED_OLDER_BATCH!
             late_res = adapter_a.compile_and_register_artifact(sub_slow, snap_slow)
             assert late_res["stage"] == "rejected"
