@@ -121,6 +121,12 @@ def check_reactive_capabilities(temp):
     fixture = FIXTURES / "ui_reactive_graph.kova"
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
 
+    nested = subprocess.run(
+        [COMPILER, "run", fixture], capture_output=True, text=True,
+        env={**os.environ, "KOVA_TEST_REENTER_FLUSH": "1"},
+    )
+    assert nested.returncode != 0 and "E_UI_REENTRANT_FLUSH" in nested.stderr, nested
+
     def rejects(name, body, code, message):
         source = temp / f"rx_{name}.kova"
         source.write_text("import x.ui\n" + body + "\n")
