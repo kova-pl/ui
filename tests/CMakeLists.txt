@@ -416,6 +416,10 @@ if(Python3_Interpreter_FOUND)
             PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 60)
         set_tests_properties(kova_dual_worktree_signoff_tests
             PROPERTIES WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" TIMEOUT 90)
+        # Both invoke the compiler and lower real KVW1 snapshots while a live
+        # host serves timed WebSocket requests. Keep the existing deadlines.
+        set_tests_properties(kova_edit_batch_builder_tests kova_fixture_replay_tests
+            PROPERTIES RUN_SERIAL TRUE)
         set_property(TEST kova_edit_batch_builder_tests kova_fixture_replay_tests APPEND PROPERTY
             ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_UI_BIN=${KOVA_UI_EXE};KOVA_UI_SOURCE_DIR=${PROJECT_SOURCE_DIR};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
     endif()
