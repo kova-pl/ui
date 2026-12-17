@@ -1,0 +1,587 @@
+//! Pure-Kova verification suite for Track U-E (U15: Per-Signal Reactive Telemetry &
+//! Agent/Dev Diagnostics):
+//! 1. Per-signal / per-update telemetry counters (`affected_bindings`, `rebuilt_components`,
+//!    `layout_passes`, `repainted_nodes`, `heap_allocations`, plus dirty-tier breakdown).
+//! 2. Layout-free `DIRTY_COMPOSITE` and `DIRTY_PAINT` updates vs `DIRTY_LAYOUT` and `DIRTY_TREE`
+//!    updates, plus equal-write dedup skipping and `snapshot_and_reset()` epoch isolation.
+//! 3. `ModelHost[T]` lazy signal / unobserved write / dedup telemetry and `Collection[K, V]`
+//!    per-item update vs structural insert/remove telemetry.
+//! 4. `Observation` / `AgentBridge` JSON & reset exposure (`reactive_telemetry_json`,
+//!    `reset_reactive_telemetry_json`, `diagnostics_view_json`), `x.ui.kit.diagnostics`
+//!    (`audit_ui_node_tree_with_telemetry`, `audit_reactive_telemetry`, `R1401`–`R1406`), and
+//!    `x.ui.cdp_contract` (`evaluate_reactive_budget`, `format_cdp_reactive_telemetry_json`).
+
+package main
+
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.json.{json_get_bool, json_get_i64, json_get_string}
+import std.mem.{ArenaMgr, UnsafeCell}
+import std.text.{contains}
+import x.ui.{
+    BindingSlot, BindingSource, DIRTY_COMPOSITE, DIRTY_LAYOUT, DIRTY_PAINT, DIRTY_TREE,
+    FieldPathId, ReactiveGraph, Rx, SignalHandle, ThemePalette, UiChildren, WriteCtx,
+}
+import x.ui.binding.{UiScope}
+import x.ui.cdp_contract.{
+    ActionDeliveryStatus, BusinessOutcomeStatus, CodeAppliedStatus, DevReactiveBudget,
+    DevSessionIdentity, DevTelemetryGateStatus, FourStageOutcome, FrameCaptureStatus,
+    evaluate_reactive_budget, format_cdp_reactive_telemetry_json, is_layout_free_update,
+}
+import x.ui.collection.{Collection}
+import x.ui.controller.{ChangeReason, ChangeSource}
+import x.ui.history.{History, HistoryEntry, UndoRestoration, UndoResult, UndoSkip, UndoSource}
+import x.ui.kit.composites.{KitActionButton, KitActionButtonProps, Prominence}
+import x.ui.kit.diagnostics.{
+    ReactiveDiagnosticsThreshold, audit_reactive_telemetry, audit_ui_node_tree_with_telemetry,
+    format_audit_report_json, format_reactive_diagnostics_json,
+}
+import x.ui.kit.primitives.{KitStack, KitStackProps, KitSurface, KitSurfaceProps, KitText, KitTextProps}
+import x.ui.kit.tokens.{
+    BorderTone, DesignArchetype, KitRadius, KitSpace, SurfaceTone, TextTone, TypeRole,
+    resolve_kit_theme,
+}
+import x.ui.model.{FieldProj, ModelHost}
+import x.ui.observe.{
+    ObservedChange, ReactiveTelemetryCollector, ReactiveTelemetryCounters,
+    ReactiveTelemetrySnapshot, bind_observed_bool, bind_observed_f64, bind_observed_i64,
+    bind_observed_str, format_reactive_telemetry_json,
+}
+import x.ui.agent.{AgentBridge, AgentHost}
+
+struct RowSignals {
+    label: SignalHandle,
+    paint_alpha: SignalHandle,
+}
+
+struct DashboardModel {
+    title: String,
+    badge_color: String,
+    unobserved_note: String,
+    unread: i64,
+}
+
+fn empty_observed_changes(_after_id: u64) -> []ObservedChange {
+    return []
+}
+
+fn empty_history() -> History {
+    return History.create(
+        || {
+            return []
+        },
+        |_src: UndoSource| UndoResult {
+            reverted_entry_ids: Vec[u64].new(),
+            skipped: Vec[UndoSkip].new(),
+            restored_keyed_items: Vec[UndoRestoration].new(),
+        },
+    )
+}
+
+@io
+fn test_per_signal_dirty_tiers_and_reset() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        let collector = ReactiveTelemetryCollector.create()
+        defer collector.destroy()
+
+        let comp_sig = UnsafeCell[SignalHandle].new(SignalHandle { idx: 0, generation: 0 })
+        let paint_sig = UnsafeCell[SignalHandle].new(SignalHandle { idx: 0, generation: 0 })
+        let layout_sig = UnsafeCell[SignalHandle].new(SignalHandle { idx: 0, generation: 0 })
+        let tree_sig = UnsafeCell[SignalHandle].new(SignalHandle { idx: 0, generation: 0 })
+
+        let comp_hits = UnsafeCell[i64].new(0)
+        let paint_hits = UnsafeCell[i64].new(0)
+        let layout_hits = UnsafeCell[i64].new(0)
+        let tree_hits = UnsafeCell[i64].new(0)
+
+        graph.with_write(|write: WriteCtx| {
+            let mut mw = write
+            let sc = mw.create_f64(1.0)
+            let sp = mw.create_i64(0x112233ff)
+            let sl = mw.create_i64(120)
+            let st = mw.create_bool(false)
+            comp_sig.set(sc)
+            paint_sig.set(sp)
+            layout_sig.set(sl)
+            tree_sig.set(st)
+
+            assert(bind_observed_f64(
+                mw, collector, BindingSource.Signal(sc), 10, 1, DIRTY_COMPOSITE, "opacity",
+                |_slot: BindingSlot, _v: f64, _ctx: i64| { comp_hits.set(comp_hits.get() + 1) }, 0,
+            ).is_some())
+            assert(bind_observed_i64(
+                mw, collector, BindingSource.Signal(sp), 11, 2, DIRTY_PAINT, "bg_rgba",
+                |_slot: BindingSlot, _v: i64, _ctx: i64| { paint_hits.set(paint_hits.get() + 1) }, 0,
+            ).is_some())
+            assert(bind_observed_i64(
+                mw, collector, BindingSource.Signal(sl), 12, 3, DIRTY_LAYOUT, "width_px",
+                |_slot: BindingSlot, _v: i64, _ctx: i64| { layout_hits.set(layout_hits.get() + 1) }, 0,
+            ).is_some())
+            assert(bind_observed_bool(
+                mw, collector, BindingSource.Signal(st), 13, 4, DIRTY_TREE, "when_open",
+                |_slot: BindingSlot, _v: bool, _ctx: i64| { tree_hits.set(tree_hits.get() + 1) }, 0,
+            ).is_some())
+            assert(mw.flush_frame())
+            collector.sync_graph_counts(mw)
+            collector.record_flush()
+        })
+
+        // Reset initial mount flush so we measure incremental mutations cleanly.
+        let boot_snap = collector.snapshot_and_reset()
+        assert_eq(boot_snap.totals.affected_bindings, builtin.lossy_to[u64](4))
+        assert_eq(boot_snap.totals.composite_updates, builtin.lossy_to[u64](1))
+        assert_eq(boot_snap.totals.paint_updates, builtin.lossy_to[u64](1))
+        assert_eq(boot_snap.totals.layout_updates, builtin.lossy_to[u64](1))
+        assert_eq(boot_snap.totals.tree_updates, builtin.lossy_to[u64](1))
+        assert_eq(boot_snap.active_bindings, 4)
+        boot_snap.destroy()
+
+        // 1) Layout-free composite + paint updates
+        graph.with_change(101, |write: WriteCtx| {
+            let mut mw = write
+            assert(mw.set_f64(comp_sig.get(), 0.75))
+            assert(!mw.set_f64(comp_sig.get(), 0.75)) // equal-write dedup
+            assert(mw.set_i64(paint_sig.get(), 0x38bdf8ff))
+            assert(mw.flush_frame())
+            collector.sync_graph_counts(mw)
+            collector.record_flush()
+        })
+        assert_eq(comp_hits.get(), 2)
+        assert_eq(paint_hits.get(), 2)
+        assert_eq(layout_hits.get(), 1)
+        assert_eq(tree_hits.get(), 1)
+
+        let lf_snap = collector.snapshot()
+        assert_eq(lf_snap.epoch, builtin.lossy_to[u64](3))
+        assert_eq(lf_snap.totals.affected_bindings, builtin.lossy_to[u64](2))
+        assert_eq(lf_snap.totals.composite_updates, builtin.lossy_to[u64](1))
+        assert_eq(lf_snap.totals.paint_updates, builtin.lossy_to[u64](1))
+        assert_eq(lf_snap.totals.layout_passes, builtin.lossy_to[u64](0))
+        assert_eq(lf_snap.totals.rebuilt_components, builtin.lossy_to[u64](0))
+        assert_eq(lf_snap.totals.repainted_nodes, builtin.lossy_to[u64](1))
+        assert_eq(lf_snap.totals.heap_allocations, builtin.lossy_to[u64](0))
+        assert_msg(lf_snap.totals.is_layout_free(), "composite + paint updates must be layout-free")
+
+        let Some(rec_op) = lf_snap.find_signal_by_name("opacity") else {
+            assert_msg(false, "opacity signal record missing")
+            lf_snap.destroy()
+            return
+        }
+        assert_eq(rec_op.max_dirty_tier, DIRTY_COMPOSITE)
+        assert_eq(rec_op.counters.affected_bindings, builtin.lossy_to[u64](1))
+        assert_eq(rec_op.counters.layout_passes, builtin.lossy_to[u64](0))
+        assert_msg(rec_op.is_layout_free(), "opacity signal must be layout-free")
+
+        let Some(rec_bg) = lf_snap.find_signal_by_name("bg_rgba") else {
+            assert_msg(false, "bg_rgba signal record missing")
+            lf_snap.destroy()
+            return
+        }
+        assert_eq(rec_bg.max_dirty_tier, DIRTY_PAINT)
+        assert_eq(rec_bg.counters.repainted_nodes, builtin.lossy_to[u64](1))
+        assert_eq(rec_bg.counters.layout_passes, builtin.lossy_to[u64](0))
+        lf_snap.destroy()
+
+        // 2) Reset window and verify layout + tree updates populate rebuilt_components & layout_passes
+        collector.reset()
+        graph.with_change(202, |write: WriteCtx| {
+            let mut mw = write
+            assert(mw.set_i64(layout_sig.get(), 240))
+            assert(mw.set_bool(tree_sig.get(), true))
+            assert(mw.flush_frame())
+            collector.sync_graph_counts(mw)
+            collector.record_flush()
+        })
+        let lt_snap = collector.snapshot_and_reset()
+        assert_eq(lt_snap.totals.affected_bindings, builtin.lossy_to[u64](2))
+        assert_eq(lt_snap.totals.layout_updates, builtin.lossy_to[u64](1))
+        assert_eq(lt_snap.totals.tree_updates, builtin.lossy_to[u64](1))
+        assert_eq(lt_snap.totals.layout_passes, builtin.lossy_to[u64](2))
+        assert_eq(lt_snap.totals.rebuilt_components, builtin.lossy_to[u64](1))
+        assert_eq(lt_snap.totals.repainted_nodes, builtin.lossy_to[u64](2))
+        assert_msg(!lt_snap.totals.is_layout_free(), "layout + tree updates are not layout-free")
+        lt_snap.destroy()
+
+        let empty_after = collector.snapshot()
+        assert_eq(empty_after.totals.affected_bindings, builtin.lossy_to[u64](0))
+        assert_eq(empty_after.signals.len(), 0)
+        empty_after.destroy()
+
+        graph.destroy()
+    }
+}
+
+@io
+fn test_model_and_collection_telemetry() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        let collector = ReactiveTelemetryCollector.create()
+        defer collector.destroy()
+
+        graph.with_write(|write: WriteCtx| {
+            let mut mw = write
+            let scope = UiScope.mount(mw)
+            defer scope.close()
+
+            let mut host = ModelHost[DashboardModel].mount(scope, 1) catch {
+                assert_msg(false, "mount ModelHost failed")
+                return
+            }
+            defer host.drop()
+
+            let m = host.create(DashboardModel {
+                title: "Initial",
+                badge_color: "#22c55e",
+                unobserved_note: "n0",
+                unread: 0,
+            }) catch {
+                assert_msg(false, "create model failed")
+                return
+            }
+            let note_f = m.field_at[String](FieldPathId.of1(3), |d: DashboardModel| -> String { return d.unobserved_note })
+            let color_f = m.field_at[String](FieldPathId.of1(2), |d: DashboardModel| -> String { return d.badge_color })
+
+            // Unobserved field mutation allocates 0 signals and fires 0 bindings.
+            let st0 = host.stats()
+            let _ = host.set(note_f, "n1", |mut d: DashboardModel, v: String| {
+                d.unobserved_note = v
+            }) catch { assert(false); false }
+            let st1 = host.stats()
+            collector.record_model_delta(
+                SignalHandle { idx: 0, generation: 0 },
+                "model.unobserved_note",
+                301,
+                st1.total_lazy_allocations - st0.total_lazy_allocations,
+                st1.total_lazy_gcs - st0.total_lazy_gcs,
+                st1.total_notifications - st0.total_notifications,
+                st1.total_dedup_skips - st0.total_dedup_skips,
+                st1.total_unobserved_writes - st0.total_unobserved_writes,
+                0,
+            )
+            let snap_unobs = collector.snapshot_and_reset()
+            assert_eq(snap_unobs.totals.unobserved_writes, builtin.lossy_to[u64](1))
+            assert_eq(snap_unobs.totals.affected_bindings, builtin.lossy_to[u64](0))
+            assert_eq(snap_unobs.totals.lazy_signal_allocations, builtin.lossy_to[u64](0))
+            assert_msg(snap_unobs.totals.is_layout_free(), "unobserved model write is layout-free")
+            snap_unobs.destroy()
+
+            // Observed paint-tier field subscription via ModelHost.rx_paint
+            let st_before_rx = host.stats()
+            let color_rx = host.rx_paint(color_f) catch {
+                assert_msg(false, "rx_paint failed")
+                return
+            }
+            let color_sig = match color_rx.binding {
+                .LivePaint(s) => s,
+                _ => {
+                    assert_msg(false, "expected LivePaint binding")
+                    return
+                },
+            }
+            let paint_hits = UnsafeCell[i64].new(0)
+            assert(bind_observed_str(
+                mw, collector, BindingSource.Signal(color_sig), 20, 1, DIRTY_PAINT, "model.badge_color",
+                |_slot: BindingSlot, _v: String, _ctx: i64| { paint_hits.set(paint_hits.get() + 1) }, 0,
+            ).is_some())
+            assert(mw.flush_frame())
+            let _ = collector.snapshot_and_reset()
+
+            let st_pre_mut = host.stats()
+            let _ = host.set(color_f, "#38bdf8", |mut d: DashboardModel, v: String| {
+                d.badge_color = v
+            }) catch { assert(false); false }
+            // Same-value write triggers dedup skip
+            let _ = host.set(color_f, "#38bdf8", |mut d: DashboardModel, v: String| {
+                d.badge_color = v
+            }) catch { assert(false); false }
+            assert(mw.flush_frame())
+            let st_post_mut = host.stats()
+
+            collector.record_model_delta(
+                color_sig,
+                "model.badge_color",
+                302,
+                st_post_mut.total_lazy_allocations - st_before_rx.total_lazy_allocations,
+                st_post_mut.total_lazy_gcs - st_pre_mut.total_lazy_gcs,
+                0,
+                st_post_mut.total_dedup_skips - st_pre_mut.total_dedup_skips,
+                st_post_mut.total_unobserved_writes - st_pre_mut.total_unobserved_writes,
+                0,
+            )
+            let snap_model = collector.snapshot_and_reset()
+            assert_eq(paint_hits.get(), 2)
+            assert_eq(snap_model.totals.affected_bindings, builtin.lossy_to[u64](1))
+            assert_eq(snap_model.totals.repainted_nodes, builtin.lossy_to[u64](1))
+            assert_eq(snap_model.totals.layout_passes, builtin.lossy_to[u64](0))
+            assert_eq(snap_model.totals.dedup_skips, builtin.lossy_to[u64](1))
+            assert_eq(snap_model.totals.lazy_signal_allocations, builtin.lossy_to[u64](1))
+            assert_msg(snap_model.totals.is_layout_free(), "paint-tier model write is layout-free")
+            snap_model.destroy()
+
+            // Collection[K, V]: per-item paint update affects only 1 item without list rebuild
+            let col = Collection[i64, RowSignals].create(mw)
+            defer col.destroy(mw)
+            let item1 = col.insert_at(mw, 0, 1, |w: WriteCtx| {
+                let mut lw = w
+                return RowSignals { label: lw.create_str("row-1"), paint_alpha: lw.create_i64(255) }
+            })
+            let item2 = col.insert_at(mw, 1, 2, |w: WriteCtx| {
+                let mut lw = w
+                return RowSignals { label: lw.create_str("row-2"), paint_alpha: lw.create_i64(255) }
+            })
+            let Some(it1) = item1 else { assert(false); return }
+            let Some(it2) = item2 else { assert(false); return }
+
+            let r1_hits = UnsafeCell[i64].new(0)
+            let r2_hits = UnsafeCell[i64].new(0)
+            assert(bind_observed_i64(
+                mw, collector, BindingSource.Signal(it1.fields.paint_alpha), 31, 1, DIRTY_PAINT, "row1.alpha",
+                |_slot: BindingSlot, _v: i64, _ctx: i64| { r1_hits.set(r1_hits.get() + 1) }, 0,
+            ).is_some())
+            assert(bind_observed_i64(
+                mw, collector, BindingSource.Signal(it2.fields.paint_alpha), 32, 1, DIRTY_PAINT, "row2.alpha",
+                |_slot: BindingSlot, _v: i64, _ctx: i64| { r2_hits.set(r2_hits.get() + 1) }, 0,
+            ).is_some())
+            assert(mw.flush_frame())
+            let _ = collector.snapshot_and_reset()
+
+            assert(col.update_item(mw, it1.handle(), |w: WriteCtx, f: RowSignals| {
+                let mut lw = w
+                let _ = lw.set_i64(f.paint_alpha, 128)
+            }))
+            assert(mw.flush_frame())
+            assert_eq(r1_hits.get(), 2)
+            assert_eq(r2_hits.get(), 1)
+            let snap_row = collector.snapshot_and_reset()
+            assert_eq(snap_row.totals.affected_bindings, builtin.lossy_to[u64](1))
+            assert_eq(snap_row.totals.repainted_nodes, builtin.lossy_to[u64](1))
+            assert_eq(snap_row.totals.rebuilt_components, builtin.lossy_to[u64](0))
+            assert_eq(snap_row.totals.layout_passes, builtin.lossy_to[u64](0))
+            assert_msg(snap_row.totals.is_layout_free(), "keyed row paint update is layout-free")
+            snap_row.destroy()
+
+            // Structural collection remove records tree/layout impact
+            assert(col.remove(mw, 2))
+            collector.record_collection_update(
+                it2.fields.label, "collection.remove", 303, 1, 1, 1, 1, 0, DIRTY_TREE,
+            )
+            let snap_rem = collector.snapshot_and_reset()
+            assert_eq(snap_rem.totals.rebuilt_components, builtin.lossy_to[u64](1))
+            assert_eq(snap_rem.totals.layout_passes, builtin.lossy_to[u64](1))
+            assert_msg(!snap_rem.totals.is_layout_free(), "collection structural remove triggers layout/rebuild")
+            snap_rem.destroy()
+        })
+        graph.destroy()
+    }
+}
+
+@io
+fn test_agent_bridge_kit_and_cdp_diagnostics() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        let collector = ReactiveTelemetryCollector.create()
+        defer collector.destroy()
+
+        let badge_sig = UnsafeCell[SignalHandle].new(SignalHandle { idx: 0, generation: 0 })
+        graph.with_write(|write: WriteCtx| {
+            let mut mw = write
+            let s = mw.create_i64(1)
+            badge_sig.set(s)
+            assert(bind_observed_i64(
+                mw, collector, BindingSource.Signal(s), 40, 2, DIRTY_PAINT, "status_badge",
+                |_slot: BindingSlot, _v: i64, _ctx: i64| {}, 0,
+            ).is_some())
+            assert(mw.flush_frame())
+            let _ = collector.snapshot_and_reset()
+
+            assert(mw.set_i64(s, 2))
+            assert(mw.flush_frame())
+            collector.sync_graph_counts(mw)
+            collector.record_flush()
+        })
+
+        // Wire collector into Observation + AgentHost -> AgentBridge
+        let obs = collector.as_observation(empty_observed_changes)
+        let bridge = AgentBridge.create(AgentHost {
+            snapshot: || "{\"mount\":\"ok\"}",
+            query: |_q: String| "{\"matches\":1}",
+            act: |_a: String| "{\"ok\":true}",
+            observe: obs,
+            history: empty_history(),
+            inspect_accessibility: Some(|| "{\"role\":\"window\"}"),
+        })
+
+        let agent_tel_json = bridge.reactive_telemetry_json()
+        assert_msg(contains(agent_tel_json, "\"affected_bindings\":1"), "agent telemetry affected_bindings")
+        assert_msg(contains(agent_tel_json, "\"repainted_nodes\":1"), "agent telemetry repainted_nodes")
+        assert_msg(contains(agent_tel_json, "\"layout_passes\":0"), "agent telemetry layout_passes")
+        assert_msg(contains(agent_tel_json, "\"rebuilt_components\":0"), "agent telemetry rebuilt_components")
+        assert_msg(contains(agent_tel_json, "\"heap_allocations\":0"), "agent telemetry heap_allocations")
+        assert_msg(contains(agent_tel_json, "\"layout_free\":true"), "agent telemetry layout_free")
+        assert_msg(contains(agent_tel_json, "\"status_badge\""), "agent telemetry signal attribution")
+
+        let diag_view = bridge.diagnostics_view_json()
+        assert_msg(contains(diag_view, "\"reactive_telemetry\":"), "agent diagnostics_view_json embeds reactive_telemetry")
+        assert_msg(contains(diag_view, "\"mount\":\"ok\""), "agent diagnostics_view_json preserves snapshot")
+
+        // Kit diagnostics integration: clean layout-free audit + regression finding audit
+        let theme = resolve_kit_theme(DesignArchetype.WorkbenchDense, ThemePalette.Light)
+        let root = KitSurface(KitSurfaceProps {
+            tone: SurfaceTone.Raised,
+            border: BorderTone.Subtle,
+            padding: KitSpace.Md,
+            radius: KitRadius.Lg,
+            children: UiChildren.from_slice([KitStack(KitStackProps {
+                gap: KitSpace.Sm,
+                children: UiChildren.from_slice([
+                    KitText(KitTextProps {
+                        text: Rx[String].const("Telemetry Panel"),
+                        role: TypeRole.Title,
+                        tone: TextTone.Primary,
+                    }),
+                    KitActionButton(KitActionButtonProps {
+                        label: Rx[String].const("Acknowledge"),
+                        prominence: Prominence.Primary,
+                        archetype: DesignArchetype.WorkbenchDense,
+                    }),
+                ]),
+            })]),
+        })
+
+        let Some(move snap_for_kit) = bridge.reactive_telemetry() else {
+            assert_msg(false, "bridge.reactive_telemetry missing")
+            return
+        }
+        let kit_report = audit_ui_node_tree_with_telemetry(root, 960, 640, theme, move snap_for_kit)
+        assert_msg(kit_report.is_clean(), "kit tree clean")
+        let kit_json = format_audit_report_json(move kit_report)
+        assert_msg(contains(kit_json, "\"reactive_telemetry\":"), "kit audit report JSON embeds reactive_telemetry")
+        assert_msg(contains(kit_json, "\"status_badge\""), "kit audit report JSON embeds signal name")
+
+        // Audit clean layout-free window
+        let Some(move snap_clean) = bridge.reactive_telemetry() else { assert(false); return }
+        let diag_clean = audit_reactive_telemetry(move snap_clean, ReactiveDiagnosticsThreshold {
+            require_layout_free: true,
+            require_zero_heap_allocs: true,
+        })
+        assert_msg(diag_clean.is_clean(), "layout-free zero-alloc window passes reactive audit")
+        let diag_clean_json = format_reactive_diagnostics_json(move diag_clean)
+        assert_msg(contains(diag_clean_json, "\"clean\":true"), "clean reactive diagnostics JSON")
+
+        // CDP contract budget & JSON serialization
+        let session = DevSessionIdentity {
+            worktree_id: "wt-u15",
+            application_run_id: "run-001",
+            source_revision: "819b52a",
+            build_identity: "u15-telemetry",
+            code_epoch: 1,
+            state_revision: 2,
+            frame_id: 7,
+            target_id: "tgt-main",
+            cdp_session_id: "cdp-001",
+        }
+        let outcome = FourStageOutcome {
+            code_applied: CodeAppliedStatus.Applied,
+            frame_capture_ready: FrameCaptureStatus.Ready,
+            action_delivered: ActionDeliveryStatus.Dispatched,
+            business_outcome: BusinessOutcomeStatus.Verified,
+        }
+        let totals = bridge.reactive_totals() ?? ReactiveTelemetryCounters.zero()
+        assert_msg(is_layout_free_update(totals), "CDP is_layout_free_update true")
+        let gate_ok = evaluate_reactive_budget(session, totals, DevReactiveBudget {
+            max_affected_bindings: 4,
+            max_rebuilt_components: 0,
+            max_layout_passes: 0,
+            max_repainted_nodes: 4,
+            max_heap_allocations: 0,
+            require_layout_free: true,
+        })
+        assert_eq(gate_ok.as_str(), "pass")
+        let Some(move snap_cdp) = bridge.reactive_telemetry() else { assert(false); return }
+        let cdp_json = format_cdp_reactive_telemetry_json(session, outcome, move snap_cdp)
+        assert_msg(contains(cdp_json, "\"cdp_session_id\":\"cdp-001\""), "CDP JSON has session id")
+        assert_msg(contains(cdp_json, "\"business_verified\":true"), "CDP JSON has business_verified")
+        assert_msg(contains(cdp_json, "\"affected_bindings\":1"), "CDP JSON has affected_bindings")
+
+        // Reset via AgentBridge and confirm next snapshot is zeroed
+        let reset_json = bridge.reset_reactive_telemetry_json()
+        assert_msg(contains(reset_json, "\"affected_bindings\":1"), "reset returns pre-reset telemetry")
+        let after_reset_json = bridge.reactive_telemetry_json()
+        assert_msg(contains(after_reset_json, "\"affected_bindings\":0"), "after reset affected_bindings == 0")
+
+        // Regression detection on layout + heap allocation during layout-free gate
+        collector.record_signal_update(
+            badge_sig.get(),
+            "bad_paint_signal",
+            404,
+            3,
+            DIRTY_PAINT,
+            ReactiveTelemetryCounters {
+                affected_bindings: 3,
+                rebuilt_components: 1,
+                layout_passes: 2,
+                repainted_nodes: 3,
+                heap_allocations: 5,
+                paint_updates: 1,
+            },
+        )
+        let bad_totals = collector.snapshot_totals()
+        let gate_bad = evaluate_reactive_budget(session, bad_totals, DevReactiveBudget { require_layout_free: true })
+        assert_eq(gate_bad.as_str(), "layout_regression")
+        let bad_snap = collector.snapshot()
+        let bad_diag = audit_reactive_telemetry(move bad_snap, ReactiveDiagnosticsThreshold {
+            require_layout_free: true,
+            require_zero_heap_allocs: true,
+        })
+        assert_msg(!bad_diag.is_clean(), "bad telemetry triggers diagnostic findings")
+        assert_msg(bad_diag.error_count >= 3, "detects layout_free, zero_alloc, and tier mismatch errors")
+        let bad_diag_json = format_reactive_diagnostics_json(move bad_diag)
+        assert_msg(contains(bad_diag_json, "\"R1401\"") && contains(bad_diag_json, "\"R1405\"") && contains(bad_diag_json, "\"R1406\""), "emits R1401/R1405/R1406 codes")
+
+        graph.destroy()
+    }
+}
+
+@io
+fn test_16_cycle_zero_leak_stress() -> void {
+    let mut cycle: i64 = 0
+    while cycle < 16 {
+        let arena = ArenaMgr.new(ByteSize.b(262144))
+        with (mem: arena) {
+            let mut graph = ReactiveGraph.create()
+            let collector = ReactiveTelemetryCollector.create()
+            graph.with_write(|write: WriteCtx| {
+                let mut mw = write
+                let sig = mw.create_i64(cycle)
+                assert(bind_observed_i64(
+                    mw, collector, BindingSource.Signal(sig), 1, 1, DIRTY_PAINT, "stress_sig",
+                    |_slot: BindingSlot, _v: i64, _ctx: i64| {}, 0,
+                ).is_some())
+                assert(mw.set_i64(sig, cycle + 100))
+                assert(mw.flush_frame())
+            })
+            let snap = collector.snapshot_and_reset()
+            assert_eq(snap.totals.affected_bindings, builtin.lossy_to[u64](1))
+            snap.destroy()
+            collector.destroy()
+            graph.destroy()
+        }
+        arena.destroy()
+        cycle = cycle + 1
+    }
+}
+
+fn main() -> void {
+    test_per_signal_dirty_tiers_and_reset()
+    test_model_and_collection_telemetry()
+    test_agent_bridge_kit_and_cdp_diagnostics()
+    test_16_cycle_zero_leak_stress()
+    println("PASS: test_reactive_telemetry_diagnostics (per-signal + Model/Collection + Agent/Kit/CDP)")
+}

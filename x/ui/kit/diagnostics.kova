@@ -21,8 +21,12 @@ import std.fmt.{fmt_i64, fmt_u64}
 import std.text.{byte_at, byte_len}
 import x.ui.effects.{io}
 import x.ui.{
-    ColorToken, Display, Edges, FlexDir, FontToken, Overflow, PrimitiveKind,
+    ColorToken, DIRTY_LAYOUT, DIRTY_TREE, Display, Edges, FlexDir, FontToken, Overflow, PrimitiveKind,
     Role, Style, ThemePalette, UiControl, UiNode, encode_scalar_utf8,
+}
+import x.ui.observe.{
+    ReactiveTelemetryCounters, ReactiveTelemetrySnapshot, SignalTelemetryRecord,
+    format_reactive_counters_json, format_reactive_telemetry_json,
 }
 import x.ui.surfaces.types.{SurfaceRect}
 import x.ui.kit.tokens.{
@@ -130,6 +134,7 @@ pub struct AestheticAuditReport {
     pub warning_count: u32,
     pub boxes: Vec[SymbolicBoxNode],
     pub diagnostics: Vec[AestheticDiagnostic],
+    pub reactive_telemetry: Option[ReactiveTelemetrySnapshot] = None,
 }
 
 impl AestheticAuditReport {
@@ -942,19 +947,29 @@ fn fmt_f32_tenths(val: f32) -> String {
 
 @io
 pub fn format_audit_report_json(move report: AestheticAuditReport) -> String {
-    let pal_str = match report.palette { .Dark => "dark", .Light => "light" }
-    let mut json = "{\"archetype\":" + diag_escape_json_ascii(report.archetype.slug()) +
+    let AestheticAuditReport {
+        archetype: archetype,
+        palette: palette,
+        audited_node_count: audited_node_count,
+        error_count: error_count,
+        warning_count: warning_count,
+        boxes: move _boxes,
+        diagnostics: move diagnostics,
+        reactive_telemetry: move reactive_telemetry,
+    } = move report
+    let pal_str = match palette { .Dark => "dark", .Light => "light" }
+    let mut json = "{\"archetype\":" + diag_escape_json_ascii(archetype.slug()) +
         ",\"palette\":\"" + pal_str + "\"" +
-        ",\"audited_nodes\":" + fmt_u64(builtin.lossy_to[u64](report.audited_node_count)) +
-        ",\"errors\":" + fmt_u64(builtin.lossy_to[u64](report.error_count)) +
-        ",\"warnings\":" + fmt_u64(builtin.lossy_to[u64](report.warning_count)) +
+        ",\"audited_nodes\":" + fmt_u64(builtin.lossy_to[u64](audited_node_count)) +
+        ",\"errors\":" + fmt_u64(builtin.lossy_to[u64](error_count)) +
+        ",\"warnings\":" + fmt_u64(builtin.lossy_to[u64](warning_count)) +
         ",\"diagnostics\":["
     let mut i: i64 = 0
-    while i < report.diagnostics.len() {
+    while i < diagnostics.len() {
         if i > 0 {
             json = json + ","
         }
-        let d = report.diagnostics.index_get(i)
+        let d = diagnostics.index_get(i)
         json = json + "{\"code\":\"" + d.code.as_str() + "\"" +
             ",\"severity\":\"" + d.severity.as_str() + "\"" +
             ",\"node_id\":" + fmt_u64(builtin.lossy_to[u64](d.node_id)) +
@@ -968,6 +983,235 @@ pub fn format_audit_report_json(move report: AestheticAuditReport) -> String {
             ",\"message\":" + diag_escape_json_ascii(d.message) +
             ",\"remediation\":" + diag_escape_json_ascii(d.remediation) + "}"
         i += 1
+    }
+    json = json + "]"
+    match move reactive_telemetry {
+        Some(move snap) => {
+            json = json + ",\"reactive_telemetry\":" + snap.to_json()
+        },
+        None => {},
+    }
+    json = json + "}"
+    return json
+}
+
+@io
+pub fn attach_reactive_telemetry(
+    move report: AestheticAuditReport,
+    move telemetry: ReactiveTelemetrySnapshot,
+) -> AestheticAuditReport {
+    return AestheticAuditReport {
+        archetype: report.archetype,
+        palette: report.palette,
+        audited_node_count: report.audited_node_count,
+        error_count: report.error_count,
+        warning_count: report.warning_count,
+        boxes: move report.boxes,
+        diagnostics: move report.diagnostics,
+        reactive_telemetry: Some(move telemetry),
+    }
+}
+
+@io
+pub fn audit_ui_node_tree_with_telemetry(
+    root: UiNode,
+    viewport_w: i32,
+    viewport_h: i32,
+    theme: KitThemeResolved,
+    move telemetry: ReactiveTelemetrySnapshot,
+) -> AestheticAuditReport {
+    let report = audit_ui_node_tree(root, viewport_w, viewport_h, theme)
+    return attach_reactive_telemetry(move report, move telemetry)
+}
+
+pub struct ReactiveDiagnosticsThreshold {
+    pub warn_affected_bindings: u64 = 64,
+    pub warn_rebuilt_components: u64 = 16,
+    pub warn_layout_passes: u64 = 4,
+    pub warn_repainted_nodes: u64 = 32,
+    pub warn_heap_allocations: u64 = 64,
+    pub require_layout_free: bool = false,
+    pub require_zero_heap_allocs: bool = false,
+}
+
+pub struct ReactiveDiagnosticFinding {
+    pub code: String,
+    pub severity: DiagnosticSeverity,
+    pub signal_idx: u32 = 0,
+    pub signal_name: String = "",
+    pub measured_value: u64 = 0,
+    pub threshold_value: u64 = 0,
+    pub message: String,
+}
+
+pub struct ReactiveDiagnosticsReport {
+    pub snapshot: ReactiveTelemetrySnapshot,
+    pub findings: Vec[ReactiveDiagnosticFinding],
+    pub error_count: u32 = 0,
+    pub warning_count: u32 = 0,
+}
+
+impl ReactiveDiagnosticsReport {
+    pub fn is_clean(self) -> bool {
+        return self.error_count == 0 && self.warning_count == 0
+    }
+
+    @io
+    pub fn destroy(move self) -> void {}
+}
+
+@io
+pub fn audit_reactive_telemetry(
+    move snapshot: ReactiveTelemetrySnapshot,
+    threshold: ReactiveDiagnosticsThreshold,
+) -> ReactiveDiagnosticsReport {
+    let mut findings = Vec[ReactiveDiagnosticFinding].new()
+    let mut err_count: u32 = 0
+    let mut warn_count: u32 = 0
+    let totals = snapshot.totals
+
+    if threshold.require_layout_free && !totals.is_layout_free() {
+        err_count = err_count + 1
+        findings.push(ReactiveDiagnosticFinding {
+            code: "R1401",
+            severity: DiagnosticSeverity.Error,
+            measured_value: totals.layout_passes + totals.rebuilt_components,
+            threshold_value: 0,
+            message: "Layout or component rebuild occurred during a layout-free update window.",
+        })
+    } else if totals.layout_passes > threshold.warn_layout_passes {
+        warn_count = warn_count + 1
+        findings.push(ReactiveDiagnosticFinding {
+            code: "R1401",
+            severity: DiagnosticSeverity.Warning,
+            measured_value: totals.layout_passes,
+            threshold_value: threshold.warn_layout_passes,
+            message: "Reactive update triggered excessive layout passes.",
+        })
+    }
+
+    if totals.rebuilt_components > threshold.warn_rebuilt_components {
+        warn_count = warn_count + 1
+        findings.push(ReactiveDiagnosticFinding {
+            code: "R1402",
+            severity: DiagnosticSeverity.Warning,
+            measured_value: totals.rebuilt_components,
+            threshold_value: threshold.warn_rebuilt_components,
+            message: "Reactive update rebuilt more components than threshold.",
+        })
+    }
+
+    if totals.affected_bindings > threshold.warn_affected_bindings {
+        warn_count = warn_count + 1
+        findings.push(ReactiveDiagnosticFinding {
+            code: "R1403",
+            severity: DiagnosticSeverity.Warning,
+            measured_value: totals.affected_bindings,
+            threshold_value: threshold.warn_affected_bindings,
+            message: "Signal mutation fanned out to excessive affected bindings.",
+        })
+    }
+
+    if totals.repainted_nodes > threshold.warn_repainted_nodes {
+        warn_count = warn_count + 1
+        findings.push(ReactiveDiagnosticFinding {
+            code: "R1404",
+            severity: DiagnosticSeverity.Warning,
+            measured_value: totals.repainted_nodes,
+            threshold_value: threshold.warn_repainted_nodes,
+            message: "Reactive update repainted more nodes than threshold.",
+        })
+    }
+
+    if threshold.require_zero_heap_allocs && totals.heap_allocations > 0 {
+        err_count = err_count + 1
+        findings.push(ReactiveDiagnosticFinding {
+            code: "R1405",
+            severity: DiagnosticSeverity.Error,
+            measured_value: totals.heap_allocations,
+            threshold_value: 0,
+            message: "Unexpected heap allocation during zero-alloc reactive update.",
+        })
+    } else if totals.heap_allocations > threshold.warn_heap_allocations {
+        warn_count = warn_count + 1
+        findings.push(ReactiveDiagnosticFinding {
+            code: "R1405",
+            severity: DiagnosticSeverity.Warning,
+            measured_value: totals.heap_allocations,
+            threshold_value: threshold.warn_heap_allocations,
+            message: "Reactive update heap allocations exceeded threshold.",
+        })
+    }
+
+    let mut si: i64 = 0
+    while si < snapshot.signals.len() {
+        let sig: SignalTelemetryRecord = snapshot.signals.index_get(si)
+        if sig.max_dirty_tier < DIRTY_LAYOUT && sig.counters.layout_passes > 0 {
+            err_count = err_count + 1
+            findings.push(ReactiveDiagnosticFinding {
+                code: "R1406",
+                severity: DiagnosticSeverity.Error,
+                signal_idx: sig.signal_idx,
+                signal_name: sig.signal_name,
+                measured_value: sig.counters.layout_passes,
+                threshold_value: 0,
+                message: "Paint/composite signal triggered layout passes despite non-layout dirty tier.",
+            })
+        }
+        if sig.max_dirty_tier < DIRTY_TREE && sig.counters.rebuilt_components > 0 {
+            err_count = err_count + 1
+            findings.push(ReactiveDiagnosticFinding {
+                code: "R1406",
+                severity: DiagnosticSeverity.Error,
+                signal_idx: sig.signal_idx,
+                signal_name: sig.signal_name,
+                measured_value: sig.counters.rebuilt_components,
+                threshold_value: 0,
+                message: "Non-tree signal triggered component rebuilds.",
+            })
+        }
+        si = si + 1
+    }
+
+    return ReactiveDiagnosticsReport {
+        snapshot: move snapshot,
+        findings: move findings,
+        error_count: err_count,
+        warning_count: warn_count,
+    }
+}
+
+pub fn format_kit_telemetry_summary_json(counters: ReactiveTelemetryCounters) -> String {
+    return format_reactive_counters_json(counters)
+}
+
+@io
+pub fn format_reactive_diagnostics_json(move report: ReactiveDiagnosticsReport) -> String {
+    let ReactiveDiagnosticsReport {
+        snapshot: move snapshot,
+        findings: move findings,
+        error_count: error_count,
+        warning_count: warning_count,
+    } = move report
+    let mut json = "{\"errors\":" + fmt_u64(builtin.lossy_to[u64](error_count)) +
+        ",\"warnings\":" + fmt_u64(builtin.lossy_to[u64](warning_count)) +
+        ",\"clean\":" + (if error_count == 0 && warning_count == 0 { "true" } else { "false" }) +
+        ",\"telemetry\":" + snapshot.to_json() +
+        ",\"findings\":["
+    let mut i: i64 = 0
+    while i < findings.len() {
+        if i > 0 {
+            json = json + ","
+        }
+        let f = findings.index_get(i)
+        json = json + "{\"code\":" + diag_escape_json_ascii(f.code) +
+            ",\"severity\":\"" + f.severity.as_str() + "\"" +
+            ",\"signal_idx\":" + fmt_u64(builtin.lossy_to[u64](f.signal_idx)) +
+            ",\"signal_name\":" + diag_escape_json_ascii(f.signal_name) +
+            ",\"measured\":" + fmt_u64(f.measured_value) +
+            ",\"threshold\":" + fmt_u64(f.threshold_value) +
+            ",\"message\":" + diag_escape_json_ascii(f.message) + "}"
+        i = i + 1
     }
     json = json + "]}"
     return json
