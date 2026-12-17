@@ -1,0 +1,731 @@
+//! Typed `Model[T]`, `Field[T, F]`, `OwnedField[T, F]`, `FieldAccessor`,
+//! `OwnedFieldAccessor`, `TypedField[A]`, `TypedOwnedField[A]`, and `ModelHost[T]`
+//! over single-owner `ModelManager[T]` (`U9-U11`).
+//!
+//! Business structs stay ordinary Kova values (or `@unique` owned structs).
+//! Placing a value in `ModelHost[T]` yields a copyable, generation-checked
+//! `Model[T]` handle with zero eager signal allocation. Subscribing or
+//! requesting `rx(...)` lazily allocates a field signal that is automatically
+//! garbage-collected when its last subscriber leaves.
+
+package x.ui.model
+
+import x.ui.{
+    FieldPathId,
+    ModelId,
+    Rx,
+    SignalHandle,
+    WriteCtx,
+}
+import x.ui.binding.{Bindable, EventCtx, Subscription, UiScope}
+import x.ui.effects.{io}
+import x.ui.model_manager.{FieldHandoff, ModelError, ModelManager, ModelStats}
+import x.ui.subscription_owner.{
+    SubscriptionBindingInfo,
+    SubscriptionCallbackAction,
+    SubscriptionOwnerError,
+    SubscriptionOwnerGroup,
+}
+
+/// Pure copyable field handle (`ModelId` + `FieldPathId`). Carries zero raw pointers.
+pub struct FieldRef {
+    pub model: ModelId,
+    pub path: FieldPathId,
+}
+
+impl FieldRef {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn equals(self, other: FieldRef) -> bool {
+        return self.model.equals(other.model) && self.path.equals(other.path)
+    }
+}
+
+/// Static read-only projection from root type `T` to leaf type `F`.
+/// Forward-compatible with M14 compiler `field(Root.a.b)` projections.
+pub struct FieldProj[T, F] {
+    pub path: FieldPathId,
+    pub get: @no_suspend fn(T) -> F,
+}
+
+impl[T, F] FieldProj[T, F] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new(path: FieldPathId, get: @no_suspend fn(T) -> F) -> FieldProj[T, F] {
+        return FieldProj[T, F] { path: path, get: get }
+    }
+}
+
+/// Composes two read-only value projections (`T -> M` and `M -> F`) into a nested
+/// projection `T -> F` whose `FieldPathId` is `outer.path.concat(inner.path)`.
+@io
+@no_suspend
+pub fn compose_proj[T, M, F](
+    outer: FieldProj[T, M],
+    inner: FieldProj[M, F],
+) -> FieldProj[T, F] {
+    let o_get: @no_suspend fn(T) -> M = outer.get
+    let i_get: @no_suspend fn(M) -> F = inner.get
+    return FieldProj[T, F] {
+        path: outer.path.concat(inner.path),
+        get: |root: T| -> F { return i_get(o_get(root)) },
+    }
+}
+
+/// Typed capability handle pointing to a `Bindable` leaf field `F` of model `T`.
+pub struct Field[T, F] {
+    pub model: ModelId,
+    pub path: FieldPathId,
+    pub get_fn: @no_suspend fn(T) -> F,
+}
+
+impl[T, F] Field[T, F] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn handle(self) -> FieldRef {
+        return FieldRef { model: self.model, path: self.path }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn model_id(self) -> ModelId { return self.model }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn field_path(self) -> FieldPathId { return self.path }
+}
+
+/// Typed handle pointing to a composite or `@unique` non-`Copy` field `F` of model `T`.
+/// Carries only generation-checked `ModelId` + `FieldPathId` (zero raw pointers, zero closures).
+pub struct OwnedField[T, F] {
+    pub model: ModelId,
+    pub path: FieldPathId,
+}
+
+impl[T, F] OwnedField[T, F] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn handle(self) -> FieldRef {
+        return FieldRef { model: self.model, path: self.path }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn model_id(self) -> ModelId { return self.model }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn field_path(self) -> FieldPathId { return self.path }
+
+    /// Derives a child `Field[T, Leaf]` at `self.path.child(segment)`.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn child_field[Leaf](
+        self,
+        segment: u32,
+        get_fn: @no_suspend fn(T) -> Leaf,
+    ) -> Field[T, Leaf] {
+        return Field[T, Leaf] {
+            model: self.model,
+            path: self.path.child(segment),
+            get_fn: get_fn,
+        }
+    }
+
+    /// Derives a nested `OwnedField[T, Sub]` at `self.path.child(segment)`.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn child_owned[Sub](self, segment: u32) -> OwnedField[T, Sub] {
+        return OwnedField[T, Sub] {
+            model: self.model,
+            path: self.path.child(segment),
+        }
+    }
+}
+
+/// Generation-checked handle to a model value `T` owned by `ModelHost[T]` / `ModelManager[T]`.
+pub struct Model[T] {
+    id: ModelId,
+    graph_instance: u64,
+}
+
+impl[T] Model[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn id(self) -> ModelId { return self.id }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn graph_instance(self) -> u64 { return self.graph_instance }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn root_path(self) -> FieldPathId { return FieldPathId.root() }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn field[F](self, proj: FieldProj[T, F]) -> Field[T, F] {
+        return Field[T, F] {
+            model: self.id,
+            path: proj.path,
+            get_fn: proj.get,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn field_at[F](
+        self,
+        path: FieldPathId,
+        get_fn: @no_suspend fn(T) -> F,
+    ) -> Field[T, F] {
+        return Field[T, F] {
+            model: self.id,
+            path: path,
+            get_fn: get_fn,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn owned_field[F](self, path: FieldPathId) -> OwnedField[T, F] {
+        return OwnedField[T, F] {
+            model: self.id,
+            path: path,
+        }
+    }
+}
+
+/// Handle to an active subscription on a `Model[T]` field path.
+/// Cancelling via `host.unsubscribe(sub)` or closing the owning `UiScope`
+/// triggers lazy signal GC when the last subscriber leaves.
+@thread_bound
+pub struct FieldSubscription {
+    sub: Subscription,
+    model: ModelId,
+    path: FieldPathId,
+}
+
+impl FieldSubscription {
+    @no_suspend
+    @io
+    pub fn is_open(self) -> bool { return self.sub.is_open() }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn model_id(self) -> ModelId { return self.model }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn field_path(self) -> FieldPathId { return self.path }
+
+    /// Cancels the underlying reactive subscription directly. If this was the last
+    /// subscriber to the field's lazy signal, `ReactiveGraph` immediately auto-GCs
+    /// the signal node.
+    @no_suspend
+    @io
+    pub fn cancel(self) -> bool { return self.sub.cancel() }
+}
+
+/// Ergonomic UI-scope-bound host pairing a single-owner `ModelManager[T]` with a `UiScope`.
+@unique
+pub struct ModelHost[T] {
+    scope: UiScope,
+    manager: ModelManager[T],
+}
+
+impl[T] ModelHost[T] {
+    /// Mounts a single-owner `ModelHost[T]` under `scope`. Closing `scope` automatically
+    /// disposes all model owners and lazy field signals created through this host.
+    @io
+    pub fn mount(scope: UiScope, manager_epoch: u64) -> Result[ModelHost[T], ModelError] {
+        let Some(write) = scope.write_ctx() else { return Err(ModelError.OwnerDead) }
+        let manager = try ModelManager[T].new(write, scope.owner_handle(), manager_epoch)
+        return Ok(ModelHost[T] { scope: scope, manager: move manager })
+    }
+
+    @no_suspend
+    pub fn scope(self) -> UiScope { return self.scope }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn manager_epoch(self) -> u64 { return self.manager.manager_epoch() }
+
+    pub fn len(self) -> i64 { return self.manager.len() }
+
+    pub fn is_empty(self) -> bool { return self.manager.is_empty() }
+
+    pub fn stats(self) -> ModelStats { return self.manager.stats() }
+
+    @no_suspend
+    pub fn is_alive(self, model: Model[T]) -> bool { return self.manager.is_alive(model.id) }
+
+    @no_suspend
+    pub fn revision(self, model: Model[T]) -> Result[u64, ModelError] {
+        return self.manager.revision(model.id)
+    }
+
+    @no_suspend
+    @io
+    fn active_write(self) -> Result[WriteCtx, ModelError] {
+        let Some(w) = self.scope.write_ctx() else { return Err(ModelError.OwnerDead) }
+        return Ok(w)
+    }
+
+    @no_suspend
+    @io
+    fn event_write(self, ctx: EventCtx) -> Result[WriteCtx, ModelError] {
+        let Some(w) = ctx.write_ctx() else { return Err(ModelError.OwnerDead) }
+        if w.graph_instance() != self.manager.graph_instance() {
+            return Err(ModelError.ForeignGraph)
+        }
+        return Ok(w)
+    }
+
+    /// Creates a new `Model[T]` with zero eager signal allocations.
+    @io
+    pub fn create(mut self, move initial: T) -> Result[Model[T], ModelError] {
+        let write = try self.active_write()
+        let id = try self.manager.create(write, move initial)
+        return Ok(Model[T] { id: id, graph_instance: self.manager.graph_instance() })
+    }
+
+    /// Destroys a `Model[T]`, invalidating its `ModelId` and all derived `Field` handles
+    /// and cleaning up its lazy field signals.
+    @io
+    pub fn destroy(mut self, model: Model[T]) -> Result[bool, ModelError] {
+        let write = try self.active_write()
+        return self.manager.destroy(write, model.id)
+    }
+
+    @no_suspend
+    pub fn enter_busy(mut self) -> void { self.manager.enter_busy() }
+
+    @io
+    pub fn leave_busy(mut self) -> Result[i64, ModelError] {
+        let write = try self.active_write()
+        return Ok(self.manager.leave_busy(write))
+    }
+
+    @no_suspend
+    pub fn pending_reclaim_len(self) -> i64 { return self.manager.pending_reclaim_len() }
+
+    /// Lazily allocates (or reuses) a typed `SignalHandle` for `field`.
+    @io
+    @no_suspend
+    pub fn field_signal[F: Bindable](mut self, field: Field[T, F]) -> Result[SignalHandle, ModelError] {
+        let write = try self.active_write()
+        let (sig, _) = try self.manager.ensure_bindable_signal[F](write, field.model, field.path, field.get_fn)
+        return Ok(sig)
+    }
+
+    /// Lazily allocates (or reuses) a version `SignalHandle` for a composite/`@unique`/root path.
+    @io
+    @no_suspend
+    pub fn version_signal(mut self, model: Model[T], path: FieldPathId) -> Result[SignalHandle, ModelError] {
+        let write = try self.active_write()
+        let (sig, _) = try self.manager.ensure_version_signal(write, model.id, path)
+        return Ok(sig)
+    }
+
+    /// Lazily allocates a field signal and lowers it to `Rx[F]` for declarative UI properties.
+    @io
+    @no_suspend
+    pub fn rx[F: Bindable](mut self, field: Field[T, F]) -> Result[Rx[F], ModelError] {
+        let write = try self.active_write()
+        let (sig, cur) = try self.manager.ensure_bindable_signal[F](write, field.model, field.path, field.get_fn)
+        return Ok(Rx[F].from_field_signal(sig, cur))
+    }
+
+    /// Lazily allocates a field signal and lowers it to a `DIRTY_PAINT` `Rx[F]`.
+    @io
+    @no_suspend
+    pub fn rx_paint[F: Bindable](mut self, field: Field[T, F]) -> Result[Rx[F], ModelError] {
+        let write = try self.active_write()
+        let (sig, cur) = try self.manager.ensure_bindable_signal[F](write, field.model, field.path, field.get_fn)
+        return Ok(Rx[F].live_paint(sig, cur))
+    }
+
+    /// Lazily allocates a field signal and lowers it to a `DIRTY_COMPOSITE` `Rx[F]`.
+    @io
+    @no_suspend
+    pub fn rx_composite[F: Bindable](mut self, field: Field[T, F]) -> Result[Rx[F], ModelError] {
+        let write = try self.active_write()
+        let (sig, cur) = try self.manager.ensure_bindable_signal[F](write, field.model, field.path, field.get_fn)
+        return Ok(Rx[F].live_composite(sig, cur))
+    }
+
+    /// Subscribes to a `Bindable` field with lazy signal allocation and specified `dirty_tier`.
+    @io
+    pub fn subscribe[F: Bindable](
+        mut self,
+        field: Field[T, F],
+        dirty_tier: u8,
+        callback: @no_suspend fn(EventCtx, F) -> void,
+    ) -> Result[FieldSubscription, ModelError] {
+        let write = try self.active_write()
+        let (sig, cur) = try self.manager.ensure_bindable_signal[F](write, field.model, field.path, field.get_fn)
+        let sub = self.scope.subscribe_signal[F](sig, cur, dirty_tier, callback) ?? {
+            let _ = self.manager.gc_field_subscriptions(write, field.model) catch { 0 }
+            return Err(ModelError.SubscriptionRegistrationFailed)
+        }
+        return Ok(FieldSubscription { sub: sub, model: field.model, path: field.path })
+    }
+
+    /// Subscribes to version bumps on a composite struct, `@unique` field, or root path.
+    @io
+    pub fn subscribe_version(
+        mut self,
+        model: Model[T],
+        path: FieldPathId,
+        dirty_tier: u8,
+        callback: @no_suspend fn(EventCtx, i64) -> void,
+    ) -> Result[FieldSubscription, ModelError] {
+        let write = try self.active_write()
+        let (sig, ver) = try self.manager.ensure_version_signal(write, model.id, path)
+        let sub = self.scope.subscribe_signal[i64](sig, ver, dirty_tier, callback) ?? {
+            let _ = self.manager.gc_field_subscriptions(write, model.id) catch { 0 }
+            return Err(ModelError.SubscriptionRegistrationFailed)
+        }
+        return Ok(FieldSubscription { sub: sub, model: model.id, path: path })
+    }
+
+    /// Cancels `sub` and immediately GCs the field's subscription index entry + lazy signal
+    /// when no subscribers remain.
+    @io
+    @no_suspend
+    pub fn unsubscribe(mut self, sub: FieldSubscription) -> bool {
+        let cancelled = sub.cancel()
+        if let Some(write) = self.scope.write_ctx() {
+            let _ = self.manager.gc_field_subscriptions(write, sub.model) catch { 0 }
+        }
+        return cancelled
+    }
+
+    /// Synchronously reads a `Bindable` field without creating a subscription.
+    @io
+    @no_suspend
+    pub fn get[F: Bindable](mut self, field: Field[T, F]) -> Result[F, ModelError] {
+        return self.manager.get_field[F](field.model, field.get_fn)
+    }
+
+    /// Writes a `Bindable` field with small-value dedup and ancestor invalidation.
+    @io
+    @no_suspend
+    pub fn set[F: Bindable](
+        mut self,
+        field: Field[T, F],
+        value: F,
+        setter: @no_suspend fn(mut T, F) -> void,
+    ) -> Result[bool, ModelError] {
+        let write = try self.active_write()
+        return self.manager.set_field[F](write, field.model, field.path, value, field.get_fn, setter)
+    }
+
+    /// Synchronously borrows `T` (including `@unique` fields) without copying or cloning.
+    @io
+    @no_suspend
+    pub fn read[R](mut self, model: Model[T], reader: @no_suspend fn(T) -> R) -> Result[R, ModelError] {
+        return self.manager.read[R](model.id, reader)
+    }
+
+    /// Replaces a composite value-struct field `F` in place and notifies the field,
+    /// subscribed ancestors, and subscribed descendants (siblings untouched).
+    @io
+    @no_suspend
+    pub fn replace_subtree[F](
+        mut self,
+        field: OwnedField[T, F],
+        next: F,
+        setter: @no_suspend fn(mut T, F) -> void,
+    ) -> Result[void, ModelError] {
+        let write = try self.active_write()
+        return self.manager.replace_subtree[F](write, field.model, field.path, next, setter)
+    }
+
+    /// Transfers ownership of a `@unique` / non-`Copy` field value `next` into `T`
+    /// via `FieldHandoff[F]` without copying or cloning, deterministically dropping or
+    /// returning the replaced value, and notifying the field, ancestors, and descendants.
+    @io
+    pub fn replace_owned[F](
+        mut self,
+        field: OwnedField[T, F],
+        move next: F,
+        swapper: fn(mut T, mut FieldHandoff[F]) -> void,
+    ) -> Result[Option[F], ModelError] {
+        let write = try self.active_write()
+        return self.manager.replace_owned[F](write, field.model, field.path, move next, swapper)
+    }
+
+    /// Mutates a composite or `@unique` field in place and invalidates its path, ancestors, and descendants.
+    @io
+    pub fn modify[F, R](
+        mut self,
+        field: OwnedField[T, F],
+        modifier: fn(mut T) -> R,
+    ) -> Result[R, ModelError] {
+        let write = try self.active_write()
+        return self.manager.modify_field[R](write, field.model, field.path, modifier)
+    }
+
+    /// Mutates a model path in place and invalidates `path`, ancestors, and descendants.
+    @io
+    pub fn modify_path[R](
+        mut self,
+        model: Model[T],
+        path: FieldPathId,
+        modifier: fn(mut T) -> R,
+    ) -> Result[R, ModelError] {
+        let write = try self.active_write()
+        return self.manager.modify_field[R](write, model.id, path, modifier)
+    }
+
+    /// Replaces the entire root model `T`, returning the previous `T` and notifying all subscribed fields.
+    @io
+    @no_suspend
+    pub fn replace_model(mut self, model: Model[T], move next: T) -> Result[T, ModelError] {
+        let write = try self.active_write()
+        return self.manager.replace_model(write, model.id, move next)
+    }
+
+    // ---- EventCtx-gated accessors (reject expired/foreign EventCtx) ----
+
+    @io
+    @no_suspend
+    pub fn get_in[F: Bindable](mut self, ctx: EventCtx, field: Field[T, F]) -> Result[F, ModelError] {
+        let _ = try self.event_write(ctx)
+        return self.manager.get_field[F](field.model, field.get_fn)
+    }
+
+    @io
+    @no_suspend
+    pub fn set_in[F: Bindable](
+        mut self,
+        ctx: EventCtx,
+        field: Field[T, F],
+        value: F,
+        setter: @no_suspend fn(mut T, F) -> void,
+    ) -> Result[bool, ModelError] {
+        let write = try self.event_write(ctx)
+        return self.manager.set_field[F](write, field.model, field.path, value, field.get_fn, setter)
+    }
+
+    @io
+    @no_suspend
+    pub fn read_in[R](
+        mut self,
+        ctx: EventCtx,
+        model: Model[T],
+        reader: @no_suspend fn(T) -> R,
+    ) -> Result[R, ModelError] {
+        let _ = try self.event_write(ctx)
+        return self.manager.read[R](model.id, reader)
+    }
+
+    @io
+    @no_suspend
+    pub fn replace_subtree_in[F](
+        mut self,
+        ctx: EventCtx,
+        field: OwnedField[T, F],
+        next: F,
+        setter: @no_suspend fn(mut T, F) -> void,
+    ) -> Result[void, ModelError] {
+        let write = try self.event_write(ctx)
+        return self.manager.replace_subtree[F](write, field.model, field.path, next, setter)
+    }
+
+    @io
+    pub fn replace_owned_in[F](
+        mut self,
+        ctx: EventCtx,
+        field: OwnedField[T, F],
+        move next: F,
+        swapper: fn(mut T, mut FieldHandoff[F]) -> void,
+    ) -> Result[Option[F], ModelError] {
+        let write = try self.event_write(ctx)
+        return self.manager.replace_owned[F](write, field.model, field.path, move next, swapper)
+    }
+
+    @io
+    pub fn modify_path_in[R](
+        mut self,
+        ctx: EventCtx,
+        model: Model[T],
+        path: FieldPathId,
+        modifier: fn(mut T) -> R,
+    ) -> Result[R, ModelError] {
+        let write = try self.event_write(ctx)
+        return self.manager.modify_field[R](write, model.id, path, modifier)
+    }
+
+    @io
+    @no_suspend
+    pub fn replace_model_in(
+        mut self,
+        ctx: EventCtx,
+        model: Model[T],
+        move next: T,
+    ) -> Result[T, ModelError] {
+        let write = try self.event_write(ctx)
+        return self.manager.replace_model(write, model.id, move next)
+    }
+
+    /// Opens a reactive batch; pair with `end_batch()`. Nested batches coalesce until outermost exit.
+    @io
+    @no_suspend
+    pub fn begin_batch(self) -> Result[void, ModelError] {
+        let mut write = try self.active_write()
+        if write.is_in_compute_phase() { return Err(ModelError.ComputePhaseForbidden) }
+        write.begin_batch()
+        return Ok(void)
+    }
+
+    /// Closes a reactive batch, flushing only when the outermost batch exits.
+    @io
+    pub fn end_batch(self) -> Result[bool, ModelError] {
+        let mut write = try self.active_write()
+        if write.is_in_compute_phase() { return Err(ModelError.ComputePhaseForbidden) }
+        return Ok(write.end_batch())
+    }
+
+    /// Runs `action` inside a reactive batch; flushes once at exit if outermost.
+    @io
+    pub fn batch(mut self, action: @no_suspend fn(mut ModelHost[T]) -> void) -> Result[bool, ModelError] {
+        let mut write = try self.active_write()
+        if write.is_in_compute_phase() { return Err(ModelError.ComputePhaseForbidden) }
+        write.begin_batch()
+        action(mut self)
+        return Ok(write.end_batch())
+    }
+
+    @io
+    @no_suspend
+    pub fn active_field_subscriptions(mut self, model: Model[T]) -> Result[i64, ModelError] {
+        let write = try self.active_write()
+        return self.manager.active_field_subscriptions(write, model.id)
+    }
+
+    @io
+    @no_suspend
+    pub fn gc_field_subscriptions(mut self, model: Model[T]) -> Result[i64, ModelError] {
+        let write = try self.active_write()
+        return self.manager.gc_field_subscriptions(write, model.id)
+    }
+
+    @io
+    @no_suspend
+    pub fn field_signal_is_allocated(self, model: Model[T], path: FieldPathId) -> bool {
+        let Some(write) = self.scope.write_ctx() else { return false }
+        return self.manager.field_signal_is_allocated(write, model.id, path)
+    }
+
+    /// Rollback-safe rebind of a `SubscriptionOwnerGroup` onto a lazy `String` model field.
+    /// If `field` belongs to a destroyed/stale model, returns `Err` without disturbing the
+    /// group's existing active subscription.
+    @io
+    pub fn rebind_str_group(
+        mut self,
+        mut group: SubscriptionOwnerGroup,
+        field: Field[T, String],
+        target_ui_node: u32,
+        prop_id: u32,
+        dirty_tier: u8,
+        on_value: fn(String) -> SubscriptionCallbackAction,
+    ) -> Result[SubscriptionBindingInfo, SubscriptionOwnerError] {
+        let Some(write) = self.scope.write_ctx() else {
+            return Err(SubscriptionOwnerError.ParentOwnerDead)
+        }
+        let (sig, _) = self.manager.ensure_bindable_signal[String](
+            write,
+            field.model,
+            field.path,
+            field.get_fn,
+        ) catch {
+            return Err(SubscriptionOwnerError.SignalDisposed)
+        }
+        let res = group.replace_signal_str_with_cleanup(
+            write,
+            sig,
+            target_ui_node,
+            prop_id,
+            dirty_tier,
+            on_value,
+            None,
+        )
+        if res.is_err() {
+            let _ = self.manager.gc_field_subscriptions(write, field.model) catch { 0 }
+        }
+        return res
+    }
+
+    /// Rollback-safe rebind of a `SubscriptionOwnerGroup` onto a lazy `i64` model field.
+    @io
+    pub fn rebind_i64_group(
+        mut self,
+        mut group: SubscriptionOwnerGroup,
+        field: Field[T, i64],
+        target_ui_node: u32,
+        prop_id: u32,
+        dirty_tier: u8,
+        on_value: fn(i64) -> SubscriptionCallbackAction,
+    ) -> Result[SubscriptionBindingInfo, SubscriptionOwnerError] {
+        let Some(write) = self.scope.write_ctx() else {
+            return Err(SubscriptionOwnerError.ParentOwnerDead)
+        }
+        let (sig, _) = self.manager.ensure_bindable_signal[i64](
+            write,
+            field.model,
+            field.path,
+            field.get_fn,
+        ) catch {
+            return Err(SubscriptionOwnerError.SignalDisposed)
+        }
+        let res = group.replace_signal_i64_with_cleanup(
+            write,
+            sig,
+            target_ui_node,
+            prop_id,
+            dirty_tier,
+            on_value,
+            None,
+        )
+        if res.is_err() {
+            let _ = self.manager.gc_field_subscriptions(write, field.model) catch { 0 }
+        }
+        return res
+    }
+
+    @io
+    pub fn dispose_all(mut self) -> void {
+        if let Some(write) = self.scope.write_ctx() {
+            self.manager.dispose_all(write)
+        }
+    }
+}
+
+impl[T] Drop for ModelHost[T] {
+    fn drop(move self) -> void {
+        let ModelHost { scope: _, manager: move manager } = move self
+        let _ = move manager
+    }
+}

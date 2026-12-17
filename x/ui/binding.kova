@@ -27,11 +27,11 @@ pub trait Bindable: NoDrop {
 impl Bindable for i64 {
     @pure
     @no_suspend
-    fn encode_signal(self) -> SignalValue { return SignalValue.Int(self) }
+    pub fn encode_signal(self) -> SignalValue { return SignalValue.Int(self) }
 
     @pure
     @no_suspend
-    fn decode_signal(value: SignalValue) -> Option[i64] {
+    pub fn decode_signal(value: SignalValue) -> Option[i64] {
         return match value { .Int(v) => Some(v), _ => None }
     }
 }
@@ -39,11 +39,11 @@ impl Bindable for i64 {
 impl Bindable for f64 {
     @pure
     @no_suspend
-    fn encode_signal(self) -> SignalValue { return SignalValue.Real(self) }
+    pub fn encode_signal(self) -> SignalValue { return SignalValue.Real(self) }
 
     @pure
     @no_suspend
-    fn decode_signal(value: SignalValue) -> Option[f64] {
+    pub fn decode_signal(value: SignalValue) -> Option[f64] {
         return match value { .Real(v) => Some(v), _ => None }
     }
 }
@@ -51,11 +51,11 @@ impl Bindable for f64 {
 impl Bindable for bool {
     @pure
     @no_suspend
-    fn encode_signal(self) -> SignalValue { return SignalValue.Flag(self) }
+    pub fn encode_signal(self) -> SignalValue { return SignalValue.Flag(self) }
 
     @pure
     @no_suspend
-    fn decode_signal(value: SignalValue) -> Option[bool] {
+    pub fn decode_signal(value: SignalValue) -> Option[bool] {
         return match value { .Flag(v) => Some(v), _ => None }
     }
 }
@@ -63,11 +63,11 @@ impl Bindable for bool {
 impl Bindable for String {
     @pure
     @no_suspend
-    fn encode_signal(self) -> SignalValue { return SignalValue.Text(self) }
+    pub fn encode_signal(self) -> SignalValue { return SignalValue.Text(self) }
 
     @pure
     @no_suspend
-    fn decode_signal(value: SignalValue) -> Option[String] {
+    pub fn decode_signal(value: SignalValue) -> Option[String] {
         return match value { .Text(v) => Some(v), _ => None }
     }
 }
@@ -134,6 +134,29 @@ impl UiScope {
     pub fn is_open(self) -> bool {
         return !self.dispatch_state.get().closed && self.write.graph_is_live() &&
             self.write.owner_is_live(self.owner)
+    }
+
+    @no_suspend
+    pub fn owner_handle(self) -> OwnerHandle {
+        return self.owner
+    }
+
+    @no_suspend
+    pub fn graph_instance(self) -> u64 {
+        return self.write.graph_instance()
+    }
+
+    @no_suspend
+    pub fn is_dispatching(self) -> bool {
+        return self.dispatch_state.get().active != 0
+    }
+
+    /// Returns the scope's underlying `WriteCtx` only while the scope is open.
+    @no_suspend
+    @io
+    pub fn write_ctx(self) -> Option[WriteCtx] {
+        if !self.is_open() { return None }
+        return Some(self.write)
     }
 
     /// Revoke writes immediately, then reclaim on the outermost return.
@@ -237,9 +260,51 @@ impl UiScope {
     pub fn input(self, callback: @no_suspend fn(EventCtx, String) -> void) -> fn(String) -> void {
         return |value: String| { let _ = self.dispatch(|ctx: EventCtx| { callback(ctx, value) }) }
     }
+
+    /// Executes `callback` inside a reactive graph batch; nested batches coalesce and flush
+    /// once when the outermost batch exits.
+    @io
+    pub fn batch(self, callback: @no_suspend fn(EventCtx) -> void) -> bool {
+        if !self.is_open() || self.write.is_in_compute_phase() { return false }
+        let mut graph = self.write
+        graph.begin_batch()
+        let ok = self.dispatch(callback)
+        let _ = graph.end_batch()
+        return ok
+    }
 }
 
 impl EventCtx {
+    @no_suspend
+    @io
+    pub fn is_active(self) -> bool {
+        return self.scope.is_open() && self.scope.dispatch_state.get().active == self.invocation
+    }
+
+    @no_suspend
+    pub fn ui_scope(self) -> UiScope {
+        return self.scope
+    }
+
+    /// Returns the graph `WriteCtx` only while this `EventCtx` invocation is active.
+    /// Expired or superseded event contexts return `None`.
+    @no_suspend
+    @io
+    pub fn write_ctx(self) -> Option[WriteCtx] {
+        if !self.is_active() { return None }
+        return Some(self.scope.write)
+    }
+
+    /// Runs `callback` in a nested dispatch enclosed by a reactive batch.
+    @io
+    pub fn batch(self, callback: @no_suspend fn(EventCtx) -> void) -> bool {
+        if !self.is_active() || self.scope.write.is_in_compute_phase() { return false }
+        let mut graph = self.scope.write
+        graph.begin_batch()
+        let ok = self.scope.dispatch(callback)
+        let _ = graph.end_batch()
+        return ok
+    }
     @no_suspend
     @io
     fn permits[T](self, source: Signal[T]) -> bool {
@@ -329,6 +394,50 @@ impl UiScope {
                 deliver(SignalValue.Flag(v))
             }, 0),
             .Text(_) => graph.bind_str(input, 0, 0, 0, |_slot: BindingSlot, v: String, _ctx: i64| {
+                deliver(SignalValue.Text(v))
+            }, 0),
+        }
+        if binding.is_none() {
+            let _ = sub.cancel()
+            return None
+        }
+        return Some(sub)
+    }
+
+    /// Subscribes a child owner under this scope to any live graph-local `SignalHandle`
+    /// (such as a lazily allocated `Model[T]` field signal).
+    @io
+    pub fn subscribe_signal[T: Bindable](
+        self,
+        handle: SignalHandle,
+        initial: T,
+        dirty_tier: u8,
+        callback: @no_suspend fn(EventCtx, T) -> void,
+    ) -> Option[Subscription] {
+        if !self.is_open() || self.write.is_in_compute_phase() { return None }
+        let mut graph = self.write
+        if !graph.signal_is_live(handle) { return None }
+        let previous = graph.current_owner()
+        let child = graph.push_owner_under(self.owner) ?? { return None }
+        defer { graph.restore_owner(previous) }
+        let sub = Subscription { scope: self, child: child }
+        let deliver = |value: SignalValue| {
+            if !sub.is_open() { return }
+            let decoded = T.decode_signal(value) ?? { return }
+            let _ = self.dispatch(|ctx: EventCtx| { callback(ctx, decoded) })
+        }
+        let input = BindingSource.Signal(handle)
+        let binding: Option[BindingHandle] = match initial.encode_signal() {
+            .Int(_) => graph.bind_i64(input, 0, 0, dirty_tier, |_slot: BindingSlot, v: i64, _ctx: i64| {
+                deliver(SignalValue.Int(v))
+            }, 0),
+            .Real(_) => graph.bind_f64(input, 0, 0, dirty_tier, |_slot: BindingSlot, v: f64, _ctx: i64| {
+                deliver(SignalValue.Real(v))
+            }, 0),
+            .Flag(_) => graph.bind_bool(input, 0, 0, dirty_tier, |_slot: BindingSlot, v: bool, _ctx: i64| {
+                deliver(SignalValue.Flag(v))
+            }, 0),
+            .Text(_) => graph.bind_str(input, 0, 0, dirty_tier, |_slot: BindingSlot, v: String, _ctx: i64| {
                 deliver(SignalValue.Text(v))
             }, 0),
         }

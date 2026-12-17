@@ -57,6 +57,7 @@ impl GraphStorage {
         slab: MapCell[T],
         value_type: ValueType,
         value: T,
+        auto_gc: bool,
     ) -> SignalHandle {
         assert_msg(!self.is_in_compute_phase(), "cannot create a signal during compute")
         let slot = slab.insert(value)
@@ -64,6 +65,7 @@ impl GraphStorage {
             kind: NODE_SIGNAL,
             value_type: value_type,
             value_slot: slot,
+            auto_gc: auto_gc,
         })
         return SignalHandle { idx: builtin.lossy_to[u32](key.index), generation: key.generation }
     }
@@ -95,6 +97,23 @@ impl GraphStorage {
         let old = slab.get(node.value_slot) ?? { return false }
         if old.reactive_equal(value) { return false }
         let _ = slab.set(node.value_slot, value)
+        node.last_change_id = change_id
+        node.version += 1
+        let _ = self.nodes.set(key, node)
+        self.invalidate_subscribers(builtin.lossy_to[i32](handle.idx))
+        return true
+    }
+
+    @no_suspend
+    fn bump_signal_version_node(self, handle: SignalHandle, change_id: u64) -> bool {
+        if self.is_in_compute_phase() { return false }
+        let key = graph_slot(self.nodes, handle.idx, handle.generation)
+        let mut node = self.nodes.get(key) ?? { return false }
+        if node.kind != NODE_SIGNAL || node.state == DISPOSED { return false }
+        if node.value_type == ValueType.Int {
+            let current = self.i64_slab.get(node.value_slot) ?? 0
+            let _ = self.i64_slab.set(node.value_slot, current + 1)
+        }
         node.last_change_id = change_id
         node.version += 1
         let _ = self.nodes.set(key, node)
@@ -164,6 +183,7 @@ impl GraphStorage {
             self.save_edge(edge.next_dep, next)
         }
         src.first_sub_edge = index
+        src.sub_count += 1
         dst.first_dep_edge = index
         self.save_node(src_index, src)
         self.save_node(dst_index, dst)
@@ -178,11 +198,21 @@ impl GraphStorage {
         if edge.prev_sub == NO_LINK {
             let mut src = self.node_at(edge.src_node)
             src.first_sub_edge = edge.next_sub
+            if src.sub_count > 0 { src.sub_count -= 1 }
             self.save_node(edge.src_node, src)
+            if src.sub_count == 0 && src.kind == NODE_SIGNAL && src.auto_gc && src.state != DISPOSED {
+                self.gc_candidates.push(graph_slot(self.nodes, builtin.lossy_to[u32](edge.src_node), src.generation))
+            }
         } else {
             let mut prev = self.edge_at(edge.prev_sub)
             prev.next_sub = edge.next_sub
             self.save_edge(edge.prev_sub, prev)
+            let mut src = self.node_at(edge.src_node)
+            if src.sub_count > 0 { src.sub_count -= 1 }
+            self.save_node(edge.src_node, src)
+            if src.sub_count == 0 && src.kind == NODE_SIGNAL && src.auto_gc && src.state != DISPOSED {
+                self.gc_candidates.push(graph_slot(self.nodes, builtin.lossy_to[u32](edge.src_node), src.generation))
+            }
         }
         if edge.next_sub != NO_LINK {
             let mut next = self.edge_at(edge.next_sub)
@@ -246,6 +276,9 @@ impl GraphStorage {
         let mut state = self.state.get()
         state.tracking = previous
         self.state.set(state)
+        if previous == NO_LINK && state.disposing_depth == 0 {
+            self.drain_auto_gc()
+        }
     }
 
     @no_suspend

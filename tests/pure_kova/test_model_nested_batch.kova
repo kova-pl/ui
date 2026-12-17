@@ -1,0 +1,407 @@
+//! Pure-Kova test suite for Track U-A (U11):
+//! 1. Leaf write notifies leaf + subscribed ancestors only (siblings untouched);
+//! 2. Small-value dedup skips equal writes without bumping ancestors;
+//! 3. Parent struct replace notifies parent + ancestors + changed descendants (siblings untouched);
+//! 4. Whole-model replace notifies root and all subscribed fields;
+//! 5. Single batch, nested batch, and A->B->A coalescing;
+//! 6. Dirty tier preservation (`DIRTY_COMPOSITE`, `DIRTY_PAINT`, `DIRTY_LAYOUT`);
+//! 7. `SubscriptionOwnerGroup` rollback-safe rebinding on lazy `Model` fields.
+
+package main
+
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr, UnsafeCell}
+import x.ui.{
+    BindingSlot,
+    BindingSource,
+    DIRTY_COMPOSITE,
+    DIRTY_LAYOUT,
+    DIRTY_PAINT,
+    FieldPathId,
+    ReactiveGraph,
+    WriteCtx,
+}
+import x.ui.binding.{EventCtx, UiScope}
+import x.ui.model.{ModelHost}
+import x.ui.subscription_owner.{
+    SubscriptionCallbackAction,
+    SubscriptionOwnerError,
+    SubscriptionOwnerGroup,
+}
+
+struct Profile {
+    name: String,
+    avatar: String,
+    online: bool,
+}
+
+struct AppState {
+    profile: Profile,
+    unread: i64,
+    opacity: f64,
+}
+
+const SEG_PROFILE: u32 = 1
+const SEG_UNREAD: u32 = 2
+const SEG_OPACITY: u32 = 3
+
+const SEG_NAME: u32 = 1
+const SEG_AVATAR: u32 = 2
+const SEG_ONLINE: u32 = 3
+
+@io
+fn test_nested_invalidation_dedup_and_replace(write: WriteCtx) -> void {
+    let mut graph = write
+    let scope = UiScope.mount(graph)
+    defer scope.close()
+
+    let mut host = ModelHost[AppState].mount(scope, 1) catch {
+        assert_msg(false, "mount failed")
+        return
+    }
+    defer host.drop()
+
+    let model = host.create(AppState {
+        profile: Profile { name: "Ada", avatar: "ada.png", online: false },
+        unread: 0,
+        opacity: 1.0,
+    }) catch {
+        assert_msg(false, "create failed")
+        return
+    }
+
+    let profile_owned = model.owned_field[Profile](FieldPathId.of1(SEG_PROFILE))
+    let name_f = profile_owned.child_field[String](SEG_NAME, |s: AppState| -> String { return s.profile.name })
+    let avatar_f = profile_owned.child_field[String](SEG_AVATAR, |s: AppState| -> String { return s.profile.avatar })
+    let online_f = profile_owned.child_field[bool](SEG_ONLINE, |s: AppState| -> bool { return s.profile.online })
+    let unread_f = model.field_at[i64](FieldPathId.of1(SEG_UNREAD), |s: AppState| -> i64 { return s.unread })
+
+    let root_hits = UnsafeCell[i64].new(0)
+    let profile_hits = UnsafeCell[i64].new(0)
+    let name_hits = UnsafeCell[i64].new(0)
+    let avatar_hits = UnsafeCell[i64].new(0)
+    let online_hits = UnsafeCell[i64].new(0)
+    let unread_hits = UnsafeCell[i64].new(0)
+
+    let last_name = UnsafeCell[String].new("")
+    let last_avatar = UnsafeCell[String].new("")
+    let last_online = UnsafeCell[bool].new(false)
+    let last_unread = UnsafeCell[i64].new(-1)
+
+    let _ = host.subscribe_version(model, model.root_path(), DIRTY_LAYOUT, |_c: EventCtx, _v: i64| {
+        root_hits.set(root_hits.get() + 1)
+    }) catch { assert_msg(false, "sub root"); return }
+    let _ = host.subscribe_version(model, profile_owned.field_path(), DIRTY_LAYOUT, |_c: EventCtx, _v: i64| {
+        profile_hits.set(profile_hits.get() + 1)
+    }) catch { assert_msg(false, "sub profile"); return }
+    let _ = host.subscribe[String](name_f, DIRTY_LAYOUT, |_c: EventCtx, v: String| {
+        name_hits.set(name_hits.get() + 1)
+        last_name.set(v)
+    }) catch { assert_msg(false, "sub name"); return }
+    let _ = host.subscribe[String](avatar_f, DIRTY_PAINT, |_c: EventCtx, v: String| {
+        avatar_hits.set(avatar_hits.get() + 1)
+        last_avatar.set(v)
+    }) catch { assert_msg(false, "sub avatar"); return }
+    let _ = host.subscribe[bool](online_f, DIRTY_PAINT, |_c: EventCtx, v: bool| {
+        online_hits.set(online_hits.get() + 1)
+        last_online.set(v)
+    }) catch { assert_msg(false, "sub online"); return }
+    let _ = host.subscribe[i64](unread_f, DIRTY_LAYOUT, |_c: EventCtx, v: i64| {
+        unread_hits.set(unread_hits.get() + 1)
+        last_unread.set(v)
+    }) catch { assert_msg(false, "sub unread"); return }
+
+    // Initial delivery baseline (each fires once).
+    assert(graph.flush_frame())
+    assert_eq(root_hits.get(), 1)
+    assert_eq(profile_hits.get(), 1)
+    assert_eq(name_hits.get(), 1)
+    assert_eq(avatar_hits.get(), 1)
+    assert_eq(online_hits.get(), 1)
+    assert_eq(unread_hits.get(), 1)
+
+    // 1. Leaf write: profile.name -> notifies name, profile, root; siblings untouched!
+    assert(host.set[String](name_f, "Lin", |mut s: AppState, v: String| { s.profile.name = v }) catch { false })
+    assert(graph.flush_frame())
+    assert_eq(name_hits.get(), 2)
+    assert_eq(last_name.get(), "Lin")
+    assert_eq(profile_hits.get(), 2)
+    assert_eq(root_hits.get(), 2)
+    assert_eq(avatar_hits.get(), 1)
+    assert_eq(online_hits.get(), 1)
+    assert_eq(unread_hits.get(), 1)
+
+    // 2. Small-value dedup: equal writes do NOT fire leaf, parent, or root!
+    assert(!(host.set[String](name_f, "Lin", |mut s: AppState, v: String| { s.profile.name = v }) catch { true }))
+    assert(!(host.set[i64](unread_f, 0, |mut s: AppState, v: i64| { s.unread = v }) catch { true }))
+    assert(!(host.set[bool](online_f, false, |mut s: AppState, v: bool| { s.profile.online = v }) catch { true }))
+    assert(!graph.flush_frame())
+    assert_eq(name_hits.get(), 2)
+    assert_eq(profile_hits.get(), 2)
+    assert_eq(root_hits.get(), 2)
+    assert_eq(unread_hits.get(), 1)
+    assert_eq(host.stats().total_dedup_skips, builtin.lossy_to[u64](3))
+
+    // 3. Parent replace: replace profile with name unchanged ("Lin"), avatar & online changed.
+    // Notifies profile, root, avatar, online; dedups unchanged name; unread sibling untouched!
+    assert(host.replace_subtree[Profile](
+        profile_owned,
+        Profile { name: "Lin", avatar: "lin.png", online: true },
+        |mut s: AppState, next: Profile| { s.profile = next },
+    ).is_ok())
+    assert(graph.flush_frame())
+    assert_eq(profile_hits.get(), 3)
+    assert_eq(root_hits.get(), 3)
+    assert_eq(name_hits.get(), 2)
+    assert_eq(avatar_hits.get(), 2)
+    assert_eq(last_avatar.get(), "lin.png")
+    assert_eq(online_hits.get(), 2)
+    assert(last_online.get())
+    assert_eq(unread_hits.get(), 1)
+
+    // 4. Whole-model replace: notifies root + profile + all changed fields!
+    let old_model = host.replace_model(model, AppState {
+        profile: Profile { name: "Grace", avatar: "grace.png", online: false },
+        unread: 9,
+        opacity: 0.5,
+    }) catch {
+        assert_msg(false, "replace_model failed")
+        return
+    }
+    assert_eq(old_model.unread, 0)
+    assert(graph.flush_frame())
+    assert_eq(root_hits.get(), 4)
+    assert_eq(profile_hits.get(), 4)
+    assert_eq(name_hits.get(), 3)
+    assert_eq(last_name.get(), "Grace")
+    assert_eq(avatar_hits.get(), 3)
+    assert_eq(last_avatar.get(), "grace.png")
+    assert_eq(online_hits.get(), 3)
+    assert(!last_online.get())
+    assert_eq(unread_hits.get(), 2)
+    assert_eq(last_unread.get(), 9)
+}
+
+@io
+fn test_batching_and_coalescing(write: WriteCtx) -> void {
+    let mut graph = write
+    let scope = UiScope.mount(graph)
+    defer scope.close()
+
+    let mut host = ModelHost[AppState].mount(scope, 2) catch {
+        assert_msg(false, "mount failed")
+        return
+    }
+    defer host.drop()
+
+    let model = host.create(AppState {
+        profile: Profile { name: "Init", avatar: "a.png", online: false },
+        unread: 0,
+        opacity: 1.0,
+    }) catch {
+        assert_msg(false, "create failed")
+        return
+    }
+
+    let name_f = model.field_at[String](FieldPathId.of2(SEG_PROFILE, SEG_NAME), |s: AppState| -> String {
+        return s.profile.name
+    })
+    let unread_f = model.field_at[i64](FieldPathId.of1(SEG_UNREAD), |s: AppState| -> i64 { return s.unread })
+
+    let root_hits = UnsafeCell[i64].new(0)
+    let name_hits = UnsafeCell[i64].new(0)
+    let unread_hits = UnsafeCell[i64].new(0)
+    let last_name = UnsafeCell[String].new("")
+    let last_unread = UnsafeCell[i64].new(-1)
+
+    let _ = host.subscribe_version(model, model.root_path(), DIRTY_LAYOUT, |_c: EventCtx, _v: i64| {
+        root_hits.set(root_hits.get() + 1)
+    }) catch { assert_msg(false, "sub root"); return }
+    let _ = host.subscribe[String](name_f, DIRTY_LAYOUT, |_c: EventCtx, v: String| {
+        name_hits.set(name_hits.get() + 1)
+        last_name.set(v)
+    }) catch { assert_msg(false, "sub name"); return }
+    let _ = host.subscribe[i64](unread_f, DIRTY_LAYOUT, |_c: EventCtx, v: i64| {
+        unread_hits.set(unread_hits.get() + 1)
+        last_unread.set(v)
+    }) catch { assert_msg(false, "sub unread"); return }
+
+    assert(graph.flush_frame())
+    assert_eq(root_hits.get(), 1)
+    assert_eq(name_hits.get(), 1)
+    assert_eq(unread_hits.get(), 1)
+
+    // Single batch: 4 writes to unread + 3 writes to name -> 1 commit each!
+    let flushed = host.batch(|mut h: ModelHost[AppState]| {
+        assert(h.set[i64](unread_f, 1, |mut s: AppState, v: i64| { s.unread = v }) catch { false })
+        assert(h.set[i64](unread_f, 2, |mut s: AppState, v: i64| { s.unread = v }) catch { false })
+        assert(h.set[i64](unread_f, 3, |mut s: AppState, v: i64| { s.unread = v }) catch { false })
+        assert(h.set[i64](unread_f, 4, |mut s: AppState, v: i64| { s.unread = v }) catch { false })
+        assert(h.set[String](name_f, "A", |mut s: AppState, v: String| { s.profile.name = v }) catch { false })
+        assert(h.set[String](name_f, "B", |mut s: AppState, v: String| { s.profile.name = v }) catch { false })
+        assert(h.set[String](name_f, "C", |mut s: AppState, v: String| { s.profile.name = v }) catch { false })
+        // Still inside batch: zero new deliveries yet.
+        assert_eq(unread_hits.get(), 1)
+        assert_eq(name_hits.get(), 1)
+    }) catch { false }
+    assert(flushed)
+    assert_eq(unread_hits.get(), 2)
+    assert_eq(last_unread.get(), 4)
+    assert_eq(name_hits.get(), 2)
+    assert_eq(last_name.get(), "C")
+    assert_eq(root_hits.get(), 2)
+
+    // Nested batch: inner end_batch must NOT flush until outer batch exits.
+    assert(host.begin_batch().is_ok())
+    assert(host.set[i64](unread_f, 10, |mut s: AppState, v: i64| { s.unread = v }) catch { false })
+    assert(host.begin_batch().is_ok())
+    assert(host.set[i64](unread_f, 20, |mut s: AppState, v: i64| { s.unread = v }) catch { false })
+    let inner_flushed = host.end_batch() catch { true }
+    assert(!inner_flushed)
+    assert_eq(unread_hits.get(), 2)
+    assert(host.set[i64](unread_f, 30, |mut s: AppState, v: i64| { s.unread = v }) catch { false })
+    let outer_flushed = host.end_batch() catch { false }
+    assert(outer_flushed)
+    assert_eq(unread_hits.get(), 3)
+    assert_eq(last_unread.get(), 30)
+
+    // A -> B -> A coalescing in a batch: final value equals cached 30 -> 0 binding fires!
+    let _ = host.batch(|mut h: ModelHost[AppState]| {
+        assert(h.set[i64](unread_f, 999, |mut s: AppState, v: i64| { s.unread = v }) catch { false })
+        assert(h.set[i64](unread_f, 30, |mut s: AppState, v: i64| { s.unread = v }) catch { false })
+    }) catch { false }
+    assert_eq(unread_hits.get(), 3)
+    assert_eq(last_unread.get(), 30)
+}
+
+@io
+fn test_dirty_tiers_and_rollback_safe_rebind(write: WriteCtx) -> void {
+    let mut graph = write
+    let scope = UiScope.mount(graph)
+    defer scope.close()
+
+    let mut host = ModelHost[AppState].mount(scope, 3) catch {
+        assert_msg(false, "mount failed")
+        return
+    }
+    defer host.drop()
+
+    let model_a = host.create(AppState {
+        profile: Profile { name: "Alpha", avatar: "a.png", online: false },
+        unread: 1,
+        opacity: 0.8,
+    }) catch { assert_msg(false, "create a"); return }
+    let model_b = host.create(AppState {
+        profile: Profile { name: "Beta", avatar: "b.png", online: true },
+        unread: 2,
+        opacity: 0.4,
+    }) catch { assert_msg(false, "create b"); return }
+    let model_c = host.create(AppState {
+        profile: Profile { name: "Dead", avatar: "c.png", online: false },
+        unread: 3,
+        opacity: 0.0,
+    }) catch { assert_msg(false, "create c"); return }
+
+    // Verify dirty tier binding slots via Rx lowering.
+    let opacity_f = model_a.field_at[f64](FieldPathId.of1(SEG_OPACITY), |s: AppState| -> f64 { return s.opacity })
+    let rx_op = host.rx_composite[f64](opacity_f) catch { assert_msg(false, "rx_composite"); return }
+    assert_eq(rx_op.initial, 0.8)
+    let sig_op = host.field_signal[f64](opacity_f) catch { assert_msg(false, "sig_op"); return }
+    let seen_tier = UnsafeCell[u8].new(255)
+    let bh = graph.bind_f64(
+        BindingSource.Signal(sig_op),
+        77,
+        9,
+        DIRTY_COMPOSITE,
+        |slot: BindingSlot, _v: f64, _ctx: i64| { seen_tier.set(slot.dirty_tier) },
+        0,
+    )
+    assert(bh.is_some())
+    assert(graph.flush_frame())
+    assert_eq(seen_tier.get(), DIRTY_COMPOSITE)
+
+    // Rollback-safe SubscriptionOwnerGroup rebind across Model[T] lazy fields.
+    let name_a = model_a.field_at[String](FieldPathId.of2(SEG_PROFILE, SEG_NAME), |s: AppState| -> String {
+        return s.profile.name
+    })
+    let name_b = model_b.field_at[String](FieldPathId.of2(SEG_PROFILE, SEG_NAME), |s: AppState| -> String {
+        return s.profile.name
+    })
+    let name_c = model_c.field_at[String](FieldPathId.of2(SEG_PROFILE, SEG_NAME), |s: AppState| -> String {
+        return s.profile.name
+    })
+
+    let mut group = SubscriptionOwnerGroup.new(scope.owner_handle())
+    let observed = UnsafeCell[String].new("")
+
+    assert(host.rebind_str_group(
+        mut group,
+        name_a,
+        1,
+        1,
+        DIRTY_LAYOUT,
+        |v: String| -> SubscriptionCallbackAction {
+            observed.set(v)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    ).is_ok())
+    let _ = graph.flush_frame()
+    assert(host.set[String](name_a, "Alpha2", |mut s: AppState, v: String| { s.profile.name = v }) catch { false })
+    assert(graph.flush_frame())
+    assert_eq(observed.get(), "Alpha2")
+
+    // Rebind to model_b: model_a lazy signal is auto-GC'd when old binding cleans up!
+    assert(host.rebind_str_group(
+        mut group,
+        name_b,
+        1,
+        1,
+        DIRTY_LAYOUT,
+        |v: String| -> SubscriptionCallbackAction {
+            observed.set(v)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    ).is_ok())
+    assert(!host.field_signal_is_allocated(model_a, name_a.field_path()))
+    let _ = graph.flush_frame()
+
+    // Destroy model_c, then try rebinding to model_c -> MUST fail cleanly and keep model_b alive!
+    assert(host.destroy(model_c) catch { false })
+    match host.rebind_str_group(
+        mut group,
+        name_c,
+        1,
+        1,
+        DIRTY_LAYOUT,
+        |v: String| -> SubscriptionCallbackAction {
+            observed.set(v)
+            return SubscriptionCallbackAction.KeepAlive
+        },
+    ) {
+        Ok(_) => assert_msg(false, "rebind to destroyed model_c must fail"),
+        Err(err) => match err {
+            .SignalDisposed => {},
+            _ => assert_msg(false, "expected SignalDisposed"),
+        },
+    }
+    assert(group.is_bound(graph))
+    assert(host.set[String](name_b, "Beta2", |mut s: AppState, v: String| { s.profile.name = v }) catch { false })
+    assert(graph.flush_frame())
+    assert_eq(observed.get(), "Beta2")
+
+    let _ = group.destroy(graph)
+    assert(!host.field_signal_is_allocated(model_b, name_b.field_path()))
+}
+
+fn main() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(2097152))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(test_nested_invalidation_dedup_and_replace)
+        graph.with_write(test_batching_and_coalescing)
+        graph.with_write(test_dirty_tiers_and_rollback_safe_rebind)
+        graph.destroy()
+    }
+    println("test_model_nested_batch PASS")
+}
