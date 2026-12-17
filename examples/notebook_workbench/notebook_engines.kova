@@ -33,7 +33,7 @@ package examples.notebook_workbench.notebook_engines
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, ArenaRef, ByteSize}
-import std.text.{byte_at, byte_len}
+import std.text.{byte_at, byte_len, copy_string}
 import x.app.scope.{AppScopes, ScopeId, ScopeKind}
 import x.ui.{
     AccessibilityBounds,
@@ -2814,12 +2814,20 @@ pub struct RichDocComposeStats {
     pub viewport_clip: SurfaceRect,
 }
 
+@unique
 struct FocusedProseImeSession {
     block_id: u64,
     ime_buf: MappedImeEditorBuffer,
     client: TextInputClient,
     holds_focus_offscreen: bool,
-    holds_ime_offscreen: bool,
+}
+
+impl Drop for FocusedProseImeSession {
+    @io
+    fn drop(move self) -> void {
+        self.client.detach()
+        self.ime_buf.destroy()
+    }
 }
 
 struct EmbeddedCodeSlotEntry {
@@ -2859,7 +2867,8 @@ struct RichDocEngineControllerStore {
     focus: DualFocusChannel,
     sdoc: FullTextSemanticDoc,
     blocks: Vec[NotebookBlockSpec],
-    ime_session: Vec[FocusedProseImeSession],
+    ime_session: Option[FocusedProseImeSession],
+    holds_ime_offscreen: bool,
     code_slots: Vec[EmbeddedCodeSlotEntry],
     stamps: Vec[RichBlockRenderStamp],
     inner: RichControllerInner,
@@ -2954,7 +2963,8 @@ impl RichDocEngineControllerStore {
             focus: focus,
             sdoc: sdoc,
             blocks: move blocks,
-            ime_session: Vec[FocusedProseImeSession].new(),
+            ime_session: None,
+            holds_ime_offscreen: false,
             code_slots: Vec[EmbeddedCodeSlotEntry].new(),
             stamps: Vec[RichBlockRenderStamp].new(),
             inner: inner,
@@ -3190,8 +3200,8 @@ impl RichDocEngineControllerStore {
     }
 
     fn focused_block_id(mut self) -> Option[u64] {
-        if self.ime_session.len() == 0 { return None }
-        return Some(self.ime_session.index_get(0).block_id)
+        let Some(sess) = self.ime_session else { return None }
+        return Some(sess.block_id)
     }
 
     /// Attaches `MappedImeEditorBuffer` + `TextInputClient` + `DualFocusChannel` onto prose `block_id`
@@ -3225,20 +3235,18 @@ impl RichDocEngineControllerStore {
                 held_focus = true
             }
         }
-        self.ime_session.push(FocusedProseImeSession {
+        self.ime_session = Some(FocusedProseImeSession {
             block_id: block_id,
             ime_buf: ime_buf,
             client: client,
             holds_focus_offscreen: held_focus,
-            holds_ime_offscreen: false,
         })
         self.invalidate_block_stamp(block_id)
         return Ok(void)
     }
 
     fn ime_set_caret_display(mut self, display_utf16: u32, affinity: MappingAffinity) -> bool {
-        if self.ime_session.len() == 0 { return false }
-        let sess = self.ime_session.index_get(0)
+        let Some(sess) = self.ime_session else { return false }
         sess.ime_buf.set_caret_display(display_utf16, affinity)
         self.invalidate_block_stamp(sess.block_id)
         return true
@@ -3252,39 +3260,37 @@ impl RichDocEngineControllerStore {
         write: WriteCtx,
         preedit: String,
         selected_in_preedit: TextRange,) -> Result[void, String] {
-        if self.ime_session.len() == 0 {
+        let Some(sess) = self.ime_session else {
             return Err("no focused prose block")
         }
-        let mut sess = self.ime_session.index_get(0)
         if byte_len(preedit) > 0 {
-            if !sess.holds_ime_offscreen {
+            if !self.holds_ime_offscreen {
                 self.vpm.begin_interaction(write, sess.block_id, InteractionSessionKind.ImeComposition) catch {
                     return Err("ViewportSessionManager begin_interaction(ImeComposition) failed")
                 }
-                sess.holds_ime_offscreen = true
+                self.holds_ime_offscreen = true
             }
             sess.client.set_marked_text(None, preedit, selected_in_preedit)
         } else {
             sess.client.set_marked_text(None, "", TextRange { start: 0, end: 0 })
-            if sess.holds_ime_offscreen {
+            if self.holds_ime_offscreen {
                 let _ = self.vpm.end_interaction(write, sess.block_id, InteractionSessionKind.ImeComposition)
-                sess.holds_ime_offscreen = false
+                self.holds_ime_offscreen = false
             }
         }
-        let _ = self.ime_session.set(0, { let __cp = sess; __cp })
         self.invalidate_block_stamp(sess.block_id)
         return Ok(void)
     }
 
     @io
     fn ime_bounds_for_range(mut self, range: TextRange) -> Option[TextRect] {
-        if self.ime_session.len() == 0 { return None }
-        return self.ime_session.index_get(0).client.bounds_for_range(range)
+        let Some(sess) = self.ime_session else { return None }
+        return sess.client.bounds_for_range(range)
     }
 
     fn ime_active_display_text(mut self) -> Option[String] {
-        if self.ime_session.len() == 0 { return None }
-        return Some(self.ime_session.index_get(0).ime_buf.active_display_text())
+        let Some(sess) = self.ime_session else { return None }
+        return Some(sess.ime_buf.active_display_text())
     }
 
     /// Commits Chinese IME text (`replace_text`) back into the underlying Markdown block source,
@@ -3295,12 +3301,11 @@ impl RichDocEngineControllerStore {
         write: WriteCtx,
         committed: String,
         release_focus_if_offscreen: bool,) -> Result[String, String] {
-        if self.ime_session.len() == 0 {
+        let Some(sess) = self.ime_session else {
             return Err("no focused prose block")
         }
-        let mut sess = self.ime_session.index_get(0)
         sess.client.replace_text(None, committed)
-        let next_raw = sess.ime_buf.raw_text()
+        let next_raw = copy_string(sess.ime_buf.raw_text())
         let blk_id = sess.block_id
 
         let idx = self.find_block_index(blk_id)
@@ -3312,11 +3317,10 @@ impl RichDocEngineControllerStore {
             let _ = self.vlist.update_item_height(idx, new_h)
         }
 
-        if sess.holds_ime_offscreen {
+        if self.holds_ime_offscreen {
             let _ = self.vpm.end_interaction(write, blk_id, InteractionSessionKind.ImeComposition)
-            sess.holds_ime_offscreen = false
+            self.holds_ime_offscreen = false
         }
-        let _ = self.ime_session.set(0, { let __cp = sess; __cp })
         self.invalidate_block_stamp(blk_id)
 
         // If the block scrolled off-screen (or caller requested release), release focus hold & detach IME
@@ -3328,18 +3332,20 @@ impl RichDocEngineControllerStore {
 
     @io
     fn blur_focused_block(mut self, write: WriteCtx) -> void {
-        if self.ime_session.len() == 0 { return }
-        let sess = self.ime_session.index_get(0)
+        let Some(sess) = self.ime_session else { return }
         let blk_id = sess.block_id
-        let _ = self.ime_session.pop()
-        if sess.holds_ime_offscreen {
+        let held_focus = sess.holds_focus_offscreen
+        let held_ime = self.holds_ime_offscreen
+        // Retire before releasing the interaction holds. A nested close
+        // must not find the previous session or detach its client twice.
+        self.holds_ime_offscreen = false
+        self.ime_session = None
+        if held_ime {
             let _ = self.vpm.end_interaction(write, blk_id, InteractionSessionKind.ImeComposition)
         }
-        if sess.holds_focus_offscreen {
+        if held_focus {
             let _ = self.vpm.end_interaction(write, blk_id, InteractionSessionKind.KeyboardFocus)
         }
-        sess.client.detach()
-        sess.ime_buf.destroy()
         self.focus.request(None, ChangeSource.Programmatic, |_| {})
         self.invalidate_block_stamp(blk_id)
     }
@@ -3461,9 +3467,9 @@ impl RichDocEngineControllerStore {
     fn ensure_prose_block_subtree_recorded(mut self, spec: NotebookBlockSpec, block_h: f32) -> Result[u64, RetainedRecordingError] {
         let st = self.inner
         let sub_key = RICHDOC_PROSE_SUBTREE_BASE + spec.block_id
-        let is_focused = self.ime_session.len() > 0 && self.ime_session.index_get(0).block_id == spec.block_id
+        let is_focused = self.focused_block_id() == Some(spec.block_id)
         let text_for_hash = if is_focused {
-            self.ime_session.index_get(0).ime_buf.active_display_text()
+            self.ime_active_display_text() ?? ""
         } else {
             spec.to_markdown_block()
         }
@@ -3514,7 +3520,7 @@ impl RichDocEngineControllerStore {
 
         let avail_w = nb_f32_max(48.0, content_w - text_x - 4.0)
         if is_focused {
-            let sess = self.ime_session.index_get(0)
+            let Some(sess) = self.ime_session else { return Err(RetainedRecordingError.TapeComposeFailed) }
             let active_disp = sess.ime_buf.active_display_text()
             let mut sp = Vec[ParaTextSpan].new()
             let mut bx = Vec[ParaInlineBoxSpec].new()
@@ -3716,6 +3722,7 @@ impl Drop for RichDocEngineControllerStore {
             blocks: move blocks, ime_session: move ime_session,
             code_slots: move code_slots, stamps: move stamps, ..
         } = move self
+        if let Some(move sess) = ime_session { sess.drop() }
         vpm.destroy()
         vlist.destroy()
         arena.destroy()
@@ -3723,7 +3730,6 @@ impl Drop for RichDocEngineControllerStore {
         sdoc.destroy()
         cache.destroy()
         blocks.drop()
-        ime_session.drop()
         code_slots.drop()
         stamps.drop()
     }
