@@ -3,7 +3,7 @@
 
 package x.pal.sys
 
-import std.mem.{UnsafeCell}
+import std.bytes.{Bytes}
 import std.collections.{BoundedVec, Vec}
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len}
@@ -276,51 +276,37 @@ pub fn kova_pal_encode_png_rgba(
 
 // Copies share the same storage. The owner must finish or destroy it once.
 pub struct StringBuffer {
-    cell: UnsafeCell[Option[BoundedVec[u8]]],
+    chunks: BoundedVec[BoundedVec[u8]],
 }
 
 pub fn sb_new() -> StringBuffer {
-    return StringBuffer { cell: UnsafeCell[Option[BoundedVec[u8]]].new(Some(BoundedVec[u8].new(64))) }
+    // 32 doublings from 64 bytes cover the entire u32 String length range.
+    // Both the chunk directory and its payload are released by sb_destroy.
+    let chunks = BoundedVec[BoundedVec[u8]].new(32)
+    let _ = chunks.try_push(BoundedVec[u8].new(64))
+    return StringBuffer { chunks: chunks }
 }
 
-fn sb_grow(cur: BoundedVec[u8], min_extra: i64) -> BoundedVec[u8] {
-    let used = cur.len()
-    let mut next_cap = cur.capacity() * 2
-    if next_cap < 64 { next_cap = 64 }
-    while next_cap < used + min_extra {
-        next_cap = next_cap * 2
-    }
-    let next = BoundedVec[u8].new(next_cap)
-    let mut i: i64 = 0
-    while i < used {
-        let _ = next.try_push(cur.iter_get(i))
-        i += 1
-    }
-    cur.destroy()
+fn sb_tail(h: StringBuffer, extra: i64) -> BoundedVec[u8] {
+    let cur = h.chunks.iter_get(h.chunks.len() - 1)
+    if cur.remaining() >= extra { return cur }
+    let mut capacity = cur.capacity() * 2
+    if capacity < extra { capacity = extra }
+    let next = BoundedVec[u8].new(capacity)
+    assert_msg(h.chunks.try_push(next), "string buffer exceeds maximum string length")
     return next
 }
 
 pub fn sb_byte(h: StringBuffer, b: u8) -> void {
-    let mut cur = h.cell.get() ?? { return }
-    if cur.is_full() {
-        cur = sb_grow(cur, 1)
-        h.cell.set(Some(cur))
-    }
-    let _ = cur.try_push(b)
+    let _ = sb_tail(h, 1).try_push(b)
 }
 
 pub fn sb_str(h: StringBuffer, s: String) -> void {
-    let mut cur = h.cell.get() ?? { return }
     let len = byte_len(s)
     if len <= 0 { return }
-    if cur.remaining() < len {
-        cur = sb_grow(cur, len)
-        h.cell.set(Some(cur))
-    }
-    let mut i: i64 = 0
-    while i < len {
+    let cur = sb_tail(h, len)
+    for i in 0..len {
         let _ = cur.try_push(builtin.truncate[u8](byte_at(s, i)))
-        i += 1
     }
 }
 
@@ -329,17 +315,40 @@ pub fn sb_i64(h: StringBuffer, v: i64) -> void {
 }
 
 pub fn sb_destroy(h: StringBuffer) -> void {
-    let cur = h.cell.get() ?? { return }
-    h.cell.set(None)
-    cur.destroy()
+    for i in 0..h.chunks.len() {
+        h.chunks.iter_get(i).destroy()
+    }
+    h.chunks.destroy()
 }
 
 pub fn sb_finish(h: StringBuffer) -> String {
-    let cur = h.cell.get() ?? { return "" }
-    h.cell.set(None)
-    let out = snapshot_bvec(cur, 0, cur.len())
-    cur.destroy()
-    return out
+    defer sb_destroy(h)
+    let mut size: i64 = 0
+    for i in 0..h.chunks.len() {
+        size += h.chunks.iter_get(i).len()
+    }
+    if size == 0 { return "" }
+    let mut text = Bytes.with_capacity(size)
+    for i in 0..h.chunks.len() {
+        let cur = h.chunks.iter_get(i)
+        for j in 0..cur.len() {
+            text.push_byte(cur.iter_get(j)) catch _ { assert_msg(false, "cannot fill string buffer") }
+        }
+    }
+    // Snapshot valid text once, even when a multibyte scalar spans chunks.
+    // Binary callers can still request NUL or partial UTF-8 sequences.
+    match text.to_str() {
+        Ok(s) => { return s },
+        Err(.InvalidText) => {
+            let mut raw = ""
+            for i in 0..h.chunks.len() {
+                let cur = h.chunks.iter_get(i)
+                raw = raw + raw_text_bvec(cur, 0, cur.len())
+            }
+            return raw
+        },
+        Err(_) => { assert_msg(false, "cannot allocate string snapshot"); return "" },
+    }
 }
 
 // Materialize a half-open byte range, including NUL and partial UTF-8 scalars.
@@ -360,32 +369,9 @@ pub fn slice_bytes_exact(s: String, start: i64, end: i64) -> String {
     return sb_finish(buf)
 }
 
-fn bvec_index_of_byte(data: BoundedVec[u8], needle: u8, start: i64, end: i64) -> Option[i64] {
-    let mut i = start
-    while i < end {
-        if data.iter_get(i) == needle {
-            return Some(i)
-        }
-        i += 1
-    }
-    return None
-}
-
-fn snapshot_bvec(bytes: BoundedVec[u8], start: i64, end: i64) -> String {
-    if start >= end { return "" }
-    if let Some(nul) = bvec_index_of_byte(bytes, 0, start, end) {
-        if nul < end {
-            if end - start == 1 { return "\x00" }
-            let mid = start + (end - start) / 2
-            return snapshot_bvec(bytes, start, mid) + snapshot_bvec(bytes, mid, end)
-        }
-    }
-    return raw_text_bvec(bytes, start, end)
-}
-
 fn raw_text_bvec(bytes: BoundedVec[u8], start: i64, end: i64) -> String {
     let raw_bytes: [256]String = [
-        "", "\x01", "\x02", "\x03", "\x04", "\x05", "\x06", "\x07",
+        "\x00", "\x01", "\x02", "\x03", "\x04", "\x05", "\x06", "\x07",
         "\x08", "\x09", "\x0a", "\x0b", "\x0c", "\x0d", "\x0e", "\x0f",
         "\x10", "\x11", "\x12", "\x13", "\x14", "\x15", "\x16", "\x17",
         "\x18", "\x19", "\x1a", "\x1b", "\x1c", "\x1d", "\x1e", "\x1f",
@@ -418,18 +404,16 @@ fn raw_text_bvec(bytes: BoundedVec[u8], start: i64, end: i64) -> String {
         "\xf0", "\xf1", "\xf2", "\xf3", "\xf4", "\xf5", "\xf6", "\xf7",
         "\xf8", "\xf9", "\xfa", "\xfb", "\xfc", "\xfd", "\xfe", "\xff",
     ]
-    if end - start <= 16 {
-        let mut chunk = ""
-        let mut i = start
-        while i < end {
-            let b = bytes.iter_get(i)
-            chunk = chunk + raw_bytes[builtin.to[i64](b)]
-            i += 1
-        }
-        return chunk
+    if end - start > 16 {
+        let mid = start + (end - start) / 2
+        return raw_text_bvec(bytes, start, mid) + raw_text_bvec(bytes, mid, end)
     }
-    let mid = start + (end - start) / 2
-    return raw_text_bvec(bytes, start, mid) + raw_text_bvec(bytes, mid, end)
+    let mut chunk = ""
+    for i in start..end {
+        let b = bytes.iter_get(i)
+        chunk = chunk + raw_bytes[builtin.to[i64](b)]
+    }
+    return chunk
 }
 
 @io
