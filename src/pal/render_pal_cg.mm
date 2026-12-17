@@ -7,11 +7,8 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
-#include <numbers>
-#include <string>
 #include <vector>
 namespace {
-constexpr CGFloat kPi = std::numbers::pi_v<CGFloat>;
 struct Color4 { CGFloat r = 0, g = 0, b = 0, a = 1; };
 struct Shadow4 { Color4 c{0, 0, 0, 0}; CGFloat dx = 0, dy = 0, blur = 0; };
 struct GradStop { CGFloat off; Color4 c; };
@@ -66,10 +63,9 @@ void unpremul_rgba(const uint8_t* src, uint8_t* dst, uint32_t d_str, uint32_t w,
         const uint8_t* sr = src + size_t(y) * w * 4u; uint8_t* dr = dst + size_t(y) * d_str;
         for (int x = x0; x < x1; ++x) {
             const uint8_t* p = sr + x * 4u; const uint32_t a = p[3]; uint8_t* d = dr + x * 4u;
-            if (!a) d[0] = d[1] = d[2] = d[3] = 0;
-            else if (a == 255) { d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; d[3] = 255; }
-            else { d[0] = uint8_t(std::min(255u, (p[0] * 255u + a / 2u) / a)); d[1] = uint8_t(std::min(255u, (p[1] * 255u + a / 2u) / a));
-                   d[2] = uint8_t(std::min(255u, (p[2] * 255u + a / 2u) / a)); d[3] = uint8_t(a); }
+            if (a == 255) { std::memcpy(d, p, 4); continue; }
+            d[3] = uint8_t(a);
+            for (int c = 0; c < 3; ++c) d[c] = a ? uint8_t(std::min(255u, (p[c] * 255u + a / 2u) / a)) : 0;
         }
     }
 }
@@ -160,9 +156,13 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
                 CGContextSaveGState(ctx); CGContextTranslateCTM(ctx, v[0], v[1] + v[3]); CGContextScaleCTM(ctx, 1, -1);
                 CGContextDrawImage(ctx, CGRectMake(0, 0, v[2], v[3]), im); CGContextRestoreGState(ctx); CGImageRelease(im); CGDataProviderRelease(dp); } break; }
         case 29: if (masks.size() >= 16) { ok = false; break; } masks.push_back({st, {{}, 1, {0, CGFloat(v[0]), CGFloat(v[1]), CGFloat(v[2]), CGFloat(v[3])}, st.m, {}}, stk.size()});
-            agrad = &masks.back().pt; CGContextSaveGState(ctx); CGContextBeginTransparencyLayer(ctx, nullptr); break;
+            agrad = &masks.back().pt; CGContextBeginTransparencyLayer(ctx, nullptr); CGContextSaveGState(ctx); break;
         case 30: if (masks.empty() || masks.back().d != stk.size()) { ok = false; break; }
-            st = std::move(masks.back().sv); masks.pop_back(); CGContextEndTransparencyLayer(ctx); CGContextRestoreGState(ctx); break;
+            CGContextRestoreGState(ctx); CGContextSetBlendMode(ctx, kCGBlendModeDestinationIn);
+            if (CGGradientRef gr = make_cg_grad(cs, masks.back().pt.stops)) { const auto& g = masks.back().pt.g;
+                CGContextDrawLinearGradient(ctx, gr, CGPointMake(g[1], g[2]), CGPointMake(g[3], g[4]), kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
+                CGGradientRelease(gr); } else ok = false;
+            st = std::move(masks.back().sv); masks.pop_back(); CGContextEndTransparencyLayer(ctx); break;
         default: ok = false; break;
         }
     }
