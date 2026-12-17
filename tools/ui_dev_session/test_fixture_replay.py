@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """KOV-626 (UI W3): Cross-Platform Native Host E2E Suite for Fixture, Recovery & Bounded Replay.
 
-Verifies against live C++ `kova_ui_dev_host` (`linux_gtk4` & `macos_appkit`):
+Verifies against live Kova `kova_ui_dev_host` (`linux_gtk4` & `macos_appkit`):
   1. Dual verification (`verify_dual_hot_and_clean`: hot update vs clean process restart) of
      form input + deterministic async search + modal popup + scroll -> 100% RGBA/PNG pixel parity,
      identical business state & scroll offset, and explainable `application_run_id` rotation.
@@ -26,6 +26,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "ui_dev_session"))
 import agent_loop_cli as al  # noqa: E402
+import edit_batch_builder as ebb  # noqa: E402
 import fixture_replay as fr  # noqa: E402
 
 
@@ -42,7 +43,13 @@ def main() -> int:
         wt = base / "wt_w3"
         (wt / "app").mkdir(parents=True)
         (wt / "app" / "dev_view.kova").write_text(
-            "\n".join(f"// line {i} Kova W3 fixture source" for i in range(1, 45)) + "\n",
+            """package app.dev_view
+import x.ui
+@x.ui.view
+pub fn workspace() -> UiNode {
+    return Text(TextProps { text: Rx.const("Workspace") })
+}
+""",
             encoding="utf-8",
         )
 
@@ -114,11 +121,21 @@ def main() -> int:
             )
             assert bundle_ok.to_manifest()["schema"] == "kova.ui.w3_scenario_replay.v1"
 
+            adapter = ebb.UiEditBatchBuildAdapter(sess, view_entry="app/dev_view.kova")
+            batch, frozen = adapter.submit_batch(
+                declared_files=["app/dev_view.kova"], batch_id="workspace_v2", is_checkpoint=True,
+            )
+            assert frozen is not None, batch
+            ready = adapter.compile_and_register_artifact(batch, frozen)
+            assert ready["stage"] == "artifact_ready" and ready["artifactSha256"], ready
+            loaded = adapter.load_ready(compose_frame=True)
+            assert loaded["frameRefreshed"] and loaded["activeBuildIdentity"] == ready["buildIdentity"], loaded
             dual = fr.verify_dual_hot_and_clean(
                 sess,
                 fix,
-                updated_source_revision="rev_w3_v2",
-                updated_build_identity="bld_w3_v2_0002",
+                updated_source_revision=loaded["activeSourceRevision"],
+                updated_build_identity=ready["buildIdentity"],
+                candidate_sha256=ready["artifactSha256"],
                 bundle=bundle_ok,
                 canned_get_responses={"kovar": ["item_alpha", "item_beta"]},
             )
@@ -126,7 +143,7 @@ def main() -> int:
             assert dual["clean_restarted_run"]["verified"] is True
             assert dual["business_state_identical"] is True
             assert dual["pixel_identical"] is True
-            assert dual["unexplained_regressions"] == []
+            assert dual["unexplained_regressions"] == [], dual["unexplained_regressions"]
             assert "application_run_id_rotated_on_clean_restart" in dual["explained_differences"]
             assert dual["clean_restarted_run"]["business_state"]["search_results"] == [
                 "item_alpha",
