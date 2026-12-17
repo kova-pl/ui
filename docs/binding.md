@@ -80,6 +80,10 @@ fn mirror(scope: UiScope, unread: Signal[i64], title: State[String]) -> bool {
 
 订阅由挂载持有。需要提前取消时保存返回的 `Subscription` 并调用 `sub.cancel()`。首次成功取消返回 `true`。关闭整个挂载时，无需逐个取消。不要在回调内递归刷新。
 
+## 在宿主中读取快照
+
+事件结束后，宿主用 `scope.read(state.signal())` 读取一次最新值。它只读，不创建订阅，也不触发刷新。跨图、跨挂载、作用域已关闭、当前作用域正在派发事件或图处于计算阶段时返回 `None`。回调内部继续用 `ctx.get(state)` 或 `ctx.read(signal)`。从按钮发起后台任务的完整例子见[最新请求与宿主帧循环](latest.md)。
+
 ## 生命周期约定
 
 - 事件及订阅回调必须同步。只在当前回调内使用 `EventCtx`。嵌套事件执行时，外层上下文暂停写入，内层退出后恢复。退出后保存的上下文不能再读写。
