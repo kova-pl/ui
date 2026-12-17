@@ -264,19 +264,27 @@ set_tests_properties(kova_ui_canvas kova_stage1_ui_shaped_paragraph kova_pure_m1
 add_test(NAME kova_kview_runtime_link COMMAND "${KOVA_UI_KOVA_BIN}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/kview_runtime_link.kova"
     "--link-lib=$<TARGET_FILE:kova_kview_rt>")
-add_test(NAME kova_stage1_ui_views COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_ui_views.py"
-    "${KOVA_UI_KOVA_BIN}" "${KOVA_UI_EXE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance" "${KOVA_UI_EXE}")
+set(view_tests_script "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_ui_views.py")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${view_tests_script}")
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${view_tests_script}" --list-groups
+    OUTPUT_VARIABLE view_groups OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+set(view_tests)
+foreach(group IN LISTS view_groups)
+    set(view_test kova_stage1_ui_views_${group})
+    list(APPEND view_tests "${view_test}")
+    add_test(NAME "${view_test}" COMMAND "${Python3_EXECUTABLE}" "${view_tests_script}"
+        "${KOVA_UI_KOVA_BIN}" "${KOVA_UI_EXE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/stage1_conformance" "${KOVA_UI_EXE}" "${group}")
+endforeach()
 add_test(NAME kova_stage1_state_snap COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_state_snap.py"
     "${KOVA_UI_KOVA_BIN}" "$<TARGET_FILE:kova_stage1_state_snap_migration>" "${KOVA_UI_EXE}")
-set_tests_properties(kova_kview_runtime_link kova_stage1_ui_views kova_stage1_state_snap PROPERTIES
+set_tests_properties(kova_kview_runtime_link ${view_tests} kova_stage1_state_snap PROPERTIES
     TIMEOUT 180
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 if(WIN32)
-    set_tests_properties(kova_stage1_ui_views PROPERTIES TIMEOUT 600)
+    set_tests_properties(${view_tests} PROPERTIES TIMEOUT 600)
     set_tests_properties(kova_stage1_state_snap PROPERTIES TIMEOUT 360)
 endif()
 

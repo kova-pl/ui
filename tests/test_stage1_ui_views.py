@@ -11,6 +11,20 @@ from threading import Thread
 from urllib.request import urlopen
 
 
+# CTest discovers this same list so every check runs in exactly one group.
+GROUPS = {
+    "basic": ("basic", "base_controls", "props"),
+    "reactive": ("reactive_capabilities", "dependency_ui_override"),
+    "layout": ("flex_boundaries", "color_tokens", "call_spans"),
+    "diagnostics": ("diagnostics", "viewpoint_diagnostics"),
+    "preview": ("child_contract", "bare_view_refresh", "independent_preview_state"),
+    "fields": ("reactive_fields", "each", "image"),
+    "render": ("first_frame_constants", "gpu_view"),
+}
+if sys.argv[1:] == ["--list-groups"]:
+    print(";".join(GROUPS))
+    sys.exit(0)
+
 COMPILER = Path(sys.argv[1]).resolve()
 if len(sys.argv) == 2:
     WIRE_TEST = COMPILER.with_name("kova_view_wire_tests" + COMPILER.suffix)
@@ -660,25 +674,21 @@ def check_gpu_view(temp):
     assert "<canvas" in html
 
 
-# Generated source files resolve the standalone x.ui package from an ancestor.
-with TemporaryDirectory(prefix=".kova-ui-views-", dir=FIXTURES.parent) as work:
-    temp = Path(work)
-    check_basic(temp)
-    check_base_controls(temp)
-    check_reactive_capabilities(temp)
+def check_props(temp):
     fixture = FIXTURES / "ui_props_basic.kova"
     assert compile_source("run", fixture) == fixture.with_suffix(".stdout").read_text()
-    check_dependency_ui_override(temp)
-    check_flex_boundaries(temp)
-    check_color_tokens(temp)
-    check_call_spans(temp)
-    check_diagnostics()
-    check_viewpoint_diagnostics()
-    check_child_contract(temp)
-    check_bare_view_refresh(temp)
-    check_independent_preview_state(temp)
-    check_reactive_fields(temp)
-    check_each(temp)
-    check_image(temp)
-    check_first_frame_constants(temp)
-    check_gpu_view(temp)
+
+
+checks = {name[6:]: fn for name, fn in globals().items() if name.startswith("check_")}
+registered = [name for group in GROUPS.values() for name in group]
+assert sorted(registered) == sorted(checks), "Every view test must be registered exactly once."
+
+# Generated source files resolve the standalone x.ui package from an ancestor.
+for group in ([sys.argv[5]] if len(sys.argv) > 5 else GROUPS):
+    with TemporaryDirectory(prefix=".kova-ui-views-", dir=FIXTURES.parent) as work:
+        for name in GROUPS[group]:
+            print(f"Checking {name}", flush=True)
+            if name in ("diagnostics", "viewpoint_diagnostics"):
+                checks[name]()
+            else:
+                checks[name](Path(work))
