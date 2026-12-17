@@ -25,6 +25,50 @@ def run(*args, expected=0, env=None):
     return result
 
 
+def owner_type_id(name):
+    # ViewHIR v1 encodes the qualified owner name with FNV-1a 64.
+    digest = 14695981039346656037
+    for byte in name.encode("utf-8"):
+        digest = ((digest ^ byte) * 1099511628211) & ((1 << 64) - 1)
+    return digest
+
+
+def check_imports(unit, catalog):
+    state, = catalog["ui_state_schemas"]
+    assert state["declaring_type"] == "examples.showcase.ShowcaseState"
+    fields = state["fields"]
+    assert [field["field_name"] for field in fields] == [
+        "count", "running", "mode", "note", "title",
+    ]
+    assert [field["is_signal"] for field in fields] == [True] * 4 + [False]
+
+    # Theme tokens are separate field reads. Count and verify both owners so
+    # replacing a state read with a palette read cannot satisfy the test.
+    expected = [
+        (owner_type_id(state["declaring_type"]), index, field["codec_id"],
+         field["offset"], field["width"], field["align"])
+        for index, field in enumerate(fields)
+    ]
+    expected.extend(
+        (owner_type_id("x.ui.ThemeSlot"), slot, 4, (slot - 1) * 4, 4, 4)
+        for slot in range(1, 8)
+    )
+    actual = [
+        (item["owner_type_id"], item["field_id"], item["codec_id"],
+         item["offset"], item["width"], item["align"])
+        for item in unit["field_imports"]
+    ]
+    assert sorted(actual) == sorted(expected), actual
+    assert sorted(item["name"] for item in unit["callback_imports"]) == [
+        "examples.showcase.choose_canvas",
+        "examples.showcase.choose_gpu",
+        "examples.showcase.choose_shader",
+        "examples.showcase.increment_count",
+        "examples.showcase.toggle_running",
+        "examples.showcase.update_note",
+    ]
+
+
 def main():
     assert SOURCE.is_file()
     with TemporaryDirectory(prefix="kova-showcase-") as work:
@@ -43,8 +87,6 @@ def main():
         unit, = units
         assert unit["module"] == "examples.showcase"
         assert unit["fn_name"] == "showcase"
-        assert len(unit["field_imports"]) == 5
-        assert len(unit["callback_imports"]) == 6
 
         nodes = [node for template in unit["templates"] for node in template["nodes"]]
         assert any(node["primitive"] == 6 for node in nodes), "Canvas/GPU primitives missing"
@@ -57,7 +99,7 @@ def main():
 
         schemas = [json.loads(line) for line in schema_path.read_text().splitlines() if line]
         assert len(schemas) == 1
-        assert "ShowcaseState" in json.dumps(schemas[0]), schemas[0]
+        check_imports(unit, schemas[0])
 
         web = temp / "web"
         run("build", SOURCE, "--target=web", "-o", web)
