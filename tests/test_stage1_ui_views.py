@@ -624,27 +624,55 @@ fn reactive(state: ref State) -> UiNode {
 }
 """)
     unit, = emit_view(source, temp / "reactive.jsonl")
-    assert [(f["codec_id"], f["field_id"], f["offset"], f["width"], f["align"]) for f in unit["field_imports"]] == [
+    assert unit["field_imports"][:2] == [theme_import(i) for i in (1, 2)]
+    state_fields = unit["field_imports"][2:]
+    assert [(f["codec_id"], f["field_id"], f["offset"], f["width"], f["align"]) for f in state_fields] == [
         (9, 1, 4, 8, 4),
         (9, 2, 12, 8, 4),
         (8, 3, 24, 24, 8),
     ]
     root, label, snapshot, caption = unit["templates"][0]["nodes"]
-    assert not snapshot["rx_bindings"]
+    assert_bindings(root, DEFAULT_THEME)
+    assert_bindings(label, DEFAULT_TEXT_THEME + [(9, 2, 2)])
+    assert_bindings(snapshot, DEFAULT_TEXT_THEME)
+    assert_bindings(caption, DEFAULT_TEXT_THEME + [(9, 1, 4)])
     initial, = [p["value"]["text"] for p in snapshot["props"] if p["property_id"] == 9]
     assert initial == "initial"
-    read, = label["rx_bindings"][0]["expression"]
-    assert read["op"] == 2 and read["import_idx"] == 0
     branch, = [edge for edge in root["children"] if edge["kind"] == 1]
-    assert branch["expression"][0]["op"] == 2 and branch["expression"][0]["import_idx"] == 1
-    read, = caption["rx_bindings"][0]["expression"]
-    assert read["op"] == 1 and read["import_idx"] == 2
+    read, = branch["expression"]
+    assert read["op"] == 2 and read["import_idx"] == 3
 
     web = temp / "reactive-web"
     compile_source("ui", "build", source, "--target=web", "-o", web)
     html = (web / "index.html").read_text(encoding="utf-8")
-    assert "Signal initial value &amp; text" in html, html
-    assert "Field initial value &amp; static storage" in html, html
+    if '<canvas id="kova-canvas"' in html:
+        artifact, = web.glob("*.kview")
+        assert b"initial" in artifact.read_bytes()
+        # Canvas has a static shell. Exercise the same view's initial data at runtime.
+        runner = temp / "preview.kova"
+        runner.write_text(source.read_text() + """
+fn main() -> i64 {
+    let state: ref State = new State {
+        enabled: true,
+        label: SignalHandle { idx: 1, generation: 1 },
+        branch: SignalHandle { idx: 2, generation: 1 },
+    }
+    let root = reactive(state)
+    let first = root.children.get(0) ?? { return 1 }
+    let last = root.children.get(3) ?? { return 2 }
+    let signal = first.text ?? { return 3 }
+    let caption = last.text ?? { return 4 }
+    println(signal.peek_once())
+    println(caption.peek_once())
+    return 0
+}
+""")
+        assert compile_source("run", runner).splitlines() == [
+            "Signal initial value & text", "Field initial value & static storage",
+        ]
+    else:
+        assert "Signal initial value &amp; text" in html, html
+        assert "Field initial value &amp; static storage" in html, html
     ready = json.loads(compile_source("ui", "dev", project, "--once", "--agent-stream"))
     assert ready["event"] == "dev_ready", ready
 
