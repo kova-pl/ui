@@ -1,0 +1,407 @@
+//! U13 non-`Copy` / `@unique` exclusive handoff & Owner unmount cancellation tests.
+//!
+//! Verifies:
+//! 1. Non-`Copy` `@unique` payload `T` and error `E` (with `Vec[i64]` + custom `Drop`)
+//!    round-trip through worker -> Channel -> Manager (`ControllerStore`/`SlotMap`) ->
+//!    zero-copy synchronous `read_ready`/`read_error` AND exclusive ownership extraction
+//!    via `take_ready`/`take_error` with exact drop accounting (no double-drop, no leak).
+//! 2. Direct `host.run_latest` with `@unique` `ResourceJob` drops cleanly on UI thread
+//!    when rejected and on worker thread when admitted.
+//! 3. Owner unmount (`UiScope.close()`) cancels both queued deferred submissions (never
+//!    spawned) and in-flight workers (`is_canceled() == true`), discards late `@unique`
+//!    replies without writing to the closed scope, and prevents slot-reuse corruption.
+//! 4. In-flight superseding via `EventCtx.run_latest` cancels the superseded worker and
+//!    drops its stale `@unique` payload cleanly while publishing only the newest result.
+//! 5. `Latest[T]` directly supports non-`Copy` `@unique` types with `read` and `replace`.
+package tests.pure_kova.test_resource_handoff_and_cancel
+
+import std.bytes.bytesize.{ByteSize}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+import std.sync.{Completion}
+import std.task.{is_canceled, monotonic_now_ns, worker_index}
+import std.time.{Deadline}
+import x.ui.{ReactiveGraph, WriteCtx}
+import x.ui.binding.{UiScope, EventCtx}
+import x.ui.latest.{Latest}
+import x.ui.resource.{ResourceHost, ResourceJob}
+import x.ui.task_owner.{OwnerJob}
+
+@unique
+struct OwnedBundle {
+    tag: String,
+    items: Vec[i64],
+    dropped: Option[Completion],
+}
+
+impl OwnedBundle {
+    fn make(tag: String, count: i64, dropped: Option[Completion]) -> OwnedBundle {
+        let mut items = Vec[i64].new()
+        let mut i: i64 = 0
+        while i < count {
+            items.push(i + 1)
+            i += 1
+        }
+        return OwnedBundle { tag: tag, items: move items, dropped: dropped }
+    }
+
+    @no_suspend
+    fn sum(self) -> i64 {
+        let s = self.items.as_slice()
+        let mut total: i64 = 0
+        for i in 0..s.len() {
+            total += s[i]
+        }
+        return total
+    }
+}
+
+impl Drop for OwnedBundle {
+    fn drop(move self) -> void {
+        let OwnedBundle { tag: _, items: move items, dropped: dropped } = move self
+        items.drop()
+        if let Some(done) = dropped {
+            done.complete()
+        }
+    }
+}
+
+@unique
+struct OwnedErr {
+    code: i64,
+    detail: String,
+    extra: Vec[i64],
+    dropped: Option[Completion],
+}
+
+impl OwnedErr {
+    fn make(code: i64, detail: String, dropped: Option[Completion]) -> OwnedErr {
+        let mut extra = Vec[i64].new()
+        extra.push(code + 0)
+        return OwnedErr { code: code, detail: detail, extra: move extra, dropped: dropped }
+    }
+}
+
+impl Drop for OwnedErr {
+    fn drop(move self) -> void {
+        let OwnedErr { code: _, detail: _, extra: move extra, dropped: dropped } = move self
+        extra.drop()
+        if let Some(done) = dropped {
+            done.complete()
+        }
+    }
+}
+
+struct FetchBundle {
+    tag: String,
+    count: i64,
+    fail: bool,
+    payload_dropped: Option[Completion],
+}
+
+impl ResourceJob for FetchBundle {
+    type Output = OwnedBundle
+    type Error = OwnedErr
+
+    @io
+    fn run(move self) -> Option[Result[OwnedBundle, OwnedErr]] {
+        assert(worker_index() >= 0)
+        if self.fail {
+            return Some(Err(OwnedErr.make(503, self.tag, self.payload_dropped)))
+        }
+        return Some(Ok(OwnedBundle.make(self.tag, self.count, self.payload_dropped)))
+    }
+}
+
+struct SlowCancellableBundle {
+    entered: Completion,
+    gate: Completion,
+    canceled_seen: Completion,
+    payload_dropped: Completion,
+    tag: String,
+}
+
+impl ResourceJob for SlowCancellableBundle {
+    type Output = OwnedBundle
+    type Error = OwnedErr
+
+    @io
+    fn run(move self) -> Option[Result[OwnedBundle, OwnedErr]] {
+        self.entered.complete()
+        assert(self.gate.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000)).is_err())
+        assert(is_canceled())
+        self.canceled_seen.complete()
+        // Intentionally emit a late @unique payload; Manager must fence & drop it cleanly.
+        return Some(Ok(OwnedBundle.make(self.tag, 5, Some(self.payload_dropped))))
+    }
+}
+
+@unique
+struct UniqueRejectedJob {
+    dropped_on_ui: Completion,
+}
+
+impl Drop for UniqueRejectedJob {
+    fn drop(move self) -> void {
+        assert_eq(worker_index(), -1)
+        self.dropped_on_ui.complete()
+    }
+}
+
+impl ResourceJob for UniqueRejectedJob {
+    type Output = OwnedBundle
+    type Error = OwnedErr
+
+    @io
+    fn run(move self) -> Option[Result[OwnedBundle, OwnedErr]] {
+        assert(false)
+        return None
+    }
+}
+
+struct LatestBundleJob {
+    tag: String,
+    count: i64,
+}
+
+impl OwnerJob for LatestBundleJob {
+    type Output = OwnedBundle
+
+    @io
+    fn run(move self) -> Option[OwnedBundle] {
+        return Some(OwnedBundle.make(self.tag, self.count, None))
+    }
+}
+
+fn limit() -> Deadline {
+    return Deadline.at_ns(monotonic_now_ns() + 5000000000)
+}
+
+@io
+fn test_exclusive_non_copy_handoff(write: WriteCtx) -> void {
+    let mut host = ResourceHost[OwnedBundle, OwnedErr].new(2, 4)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let res = host.bind(page)
+    let trig = res.trigger[FetchBundle]()
+
+    let ok_dropped = Completion.new()
+    defer ok_dropped.destroy()
+    let err_dropped = Completion.new()
+    defer err_dropped.destroy()
+
+    // 1. Deferred button submission produces non-Copy @unique OwnedBundle.
+    let click_ok = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig, FetchBundle {
+            tag: "users",
+            count: 4,
+            fail: false,
+            payload_dropped: Some(ok_dropped),
+        }))
+    })
+    click_ok()
+    assert(host.drain_until(4, 5000000000))
+    assert(res.is_ready())
+
+    // Synchronous zero-copy read through Manager.
+    let sum = host.read_ready(res, |b: OwnedBundle| -> i64 { return b.sum() }) ?? -1
+    assert_eq(sum, 10)
+    let tag = host.read_ready(res, |b: OwnedBundle| -> String { return b.tag }) ?? ""
+    assert_eq(tag, "users")
+
+    // Exclusive ownership handoff OUT of Manager via take_ready (no Copy!).
+    let Some(move extracted) = host.take_ready(res) else { assert(false); return }
+    assert(res.is_idle())
+    assert(host.read_ready(res, |b: OwnedBundle| -> i64 { return b.sum() }).is_none())
+    assert_eq(extracted.tag, "users")
+    assert_eq(extracted.sum(), 10)
+    extracted.drop()
+    assert(ok_dropped.wait_deadline(limit()).is_ok())
+
+    // 2. Non-Copy @unique OwnedErr handoff via Failed -> read_error -> take_error.
+    let click_err = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig, FetchBundle {
+            tag: "service_down",
+            count: 0,
+            fail: true,
+            payload_dropped: Some(err_dropped),
+        }))
+    })
+    click_err()
+    assert(host.drain_until(4, 5000000000))
+    assert(res.is_failed())
+    assert_eq(host.read_error(res, |e: OwnedErr| -> i64 { return e.code }) ?? -1, 503)
+    let Some(move err_val) = host.take_error(res) else { assert(false); return }
+    assert(res.is_idle())
+    assert_eq(err_val.code, 503)
+    assert_eq(err_val.detail, "service_down")
+    err_val.drop()
+    assert(err_dropped.wait_deadline(limit()).is_ok())
+
+    // 3. Direct host.run_latest with @unique job rejected after shutdown drops on UI thread.
+    assert(host.shutdown(5000000000))
+    let rejected_drop = Completion.new()
+    defer rejected_drop.destroy()
+    assert(!host.run_latest(res, UniqueRejectedJob { dropped_on_ui: rejected_drop }))
+    assert(rejected_drop.wait_deadline(limit()).is_ok())
+}
+
+@io
+fn test_owner_unmount_cancellation_and_slot_reuse(write: WriteCtx) -> void {
+    let mut host = ResourceHost[OwnedBundle, OwnedErr].new(1, 2)
+    defer host.destroy()
+
+    let entered = Completion.new()
+    defer entered.destroy()
+    let gate = Completion.new()
+    defer gate.destroy()
+    let canceled_seen = Completion.new()
+    defer canceled_seen.destroy()
+    let stale_dropped = Completion.new()
+    defer stale_dropped.destroy()
+
+    // Case A: In-flight worker cancelled on UiScope.close(), late @unique payload dropped.
+    let old_page = UiScope.mount(write)
+    let old_res = host.bind(old_page)
+    assert(host.run_latest(old_res, SlowCancellableBundle {
+        entered: entered,
+        gate: gate,
+        canceled_seen: canceled_seen,
+        payload_dropped: stale_dropped,
+        tag: "stale_unmounted",
+    }))
+    assert(entered.wait_deadline(limit()).is_ok())
+    assert(old_res.is_loading())
+
+    // Unmount owner!
+    old_page.close()
+    // Pump frame to retire closed scope and cancel worker.
+    assert_eq(host.frame(2), 0)
+    assert(canceled_seen.wait_deadline(limit()).is_ok())
+
+    // Mount a brand-new scope reusing the retired slot while old worker settles.
+    let fresh_page = UiScope.mount(write)
+    defer fresh_page.close()
+    let fresh_res = host.bind_ready(fresh_page, OwnedBundle.make("fresh", 3, None))
+    assert(host.drain_until(2, 5000000000))
+    assert(stale_dropped.wait_deadline(limit()).is_ok())
+
+    // Stale unmounted handle must remain invalid; fresh slot must be untouched.
+    assert(host.status(old_res).is_none())
+    assert(fresh_res.is_ready())
+    assert_eq(host.read_ready(fresh_res, |b: OwnedBundle| -> String { return b.tag }) ?? "", "fresh")
+    assert_eq(host.read_ready(fresh_res, |b: OwnedBundle| -> i64 { return b.sum() }) ?? -1, 6)
+
+    // Case B: Queued deferred submission never spawns if scope closes before host.frame().
+    let ephemeral = UiScope.mount(write)
+    let eph_res = host.bind(ephemeral)
+    let eph_trig = eph_res.trigger[FetchBundle]()
+    assert(ephemeral.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(eph_trig, FetchBundle {
+            tag: "never_run",
+            count: 2,
+            fail: false,
+            payload_dropped: None,
+        }))
+    }))
+    assert_eq(host.queued(), 1)
+    ephemeral.close()
+    assert_eq(host.frame(4), 0)
+    assert_eq(host.queued(), 0)
+    assert_eq(host.pending(), 0)
+    assert(host.status(eph_res).is_none())
+
+    assert(host.shutdown(5000000000))
+}
+
+@io
+fn test_inflight_superseding_cancels_old_worker(write: WriteCtx) -> void {
+    let mut host = ResourceHost[OwnedBundle, OwnedErr].new(1, 2)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let res = host.bind(page)
+    let fast_trig = res.trigger[FetchBundle]()
+
+    let entered = Completion.new()
+    defer entered.destroy()
+    let gate = Completion.new()
+    defer gate.destroy()
+    let canceled_seen = Completion.new()
+    defer canceled_seen.destroy()
+    let old_payload_dropped = Completion.new()
+    defer old_payload_dropped.destroy()
+
+    // Start slow job 1.
+    assert(host.run_latest(res, SlowCancellableBundle {
+        entered: entered,
+        gate: gate,
+        canceled_seen: canceled_seen,
+        payload_dropped: old_payload_dropped,
+        tag: "superseded",
+    }))
+    assert(entered.wait_deadline(limit()).is_ok())
+
+    // Supersede with fast job 2 via EventCtx.run_latest from a button closure!
+    let click_fast = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest(fast_trig, FetchBundle {
+            tag: "winner",
+            count: 3,
+            fail: false,
+            payload_dropped: None,
+        }))
+    })
+    click_fast()
+    assert_eq(host.queued(), 1)
+
+    // Drain until settled: job 1 cancelled & dropped, job 2 wins!
+    assert(host.drain_until(4, 5000000000))
+    assert(canceled_seen.wait_deadline(limit()).is_ok())
+    assert(old_payload_dropped.wait_deadline(limit()).is_ok())
+    assert(res.is_ready())
+    assert_eq(host.read_ready(res, |b: OwnedBundle| -> String { return b.tag }) ?? "", "winner")
+    assert_eq(host.read_ready(res, |b: OwnedBundle| -> i64 { return b.sum() }) ?? -1, 6)
+    assert_eq(host.discarded(), 1)
+
+    assert(host.shutdown(5000000000))
+}
+
+@io
+fn test_latest_non_copy_direct() -> void {
+    let mut latest = Latest[OwnedBundle].new(1, 2)
+    defer latest.destroy()
+
+    let id = latest.mount(OwnedBundle.make("init", 1, None))
+    assert_eq((latest.read(id, |b: OwnedBundle| -> String { return b.tag }) catch { "" }), "init")
+    assert(latest.run_latest(id, LatestBundleJob { tag: "updated", count: 4 }))
+    assert(latest.settle(5000000000))
+    assert_eq((latest.read(id, |b: OwnedBundle| -> i64 { return b.sum() }) catch { -1 }), 10)
+    let old = latest.replace(id, OwnedBundle.make("swapped", 2, None)) catch { assert(false); return }
+    assert_eq(old.tag, "updated")
+    assert_eq(old.sum(), 10)
+    old.drop()
+    assert_eq((latest.read(id, |b: OwnedBundle| -> String { return b.tag }) catch { "" }), "swapped")
+    assert(latest.unmount(id))
+}
+
+fn main() -> void {
+    test_latest_non_copy_direct()
+    let arena = ArenaMgr.new(ByteSize.b(2097152))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|write: WriteCtx| {
+            test_exclusive_non_copy_handoff(write)
+            test_owner_unmount_cancellation_and_slot_reuse(write)
+            test_inflight_superseding_cancels_old_worker(write)
+            assert_eq(write.active_nodes(), 0)
+            assert_eq(write.active_owners(), 0)
+        })
+        graph.destroy()
+    }
+}

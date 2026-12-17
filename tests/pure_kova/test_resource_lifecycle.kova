@@ -1,0 +1,347 @@
+//! U13 lifecycle & deferred EventCtx submission tests for `Resource[T, E]` and `RefreshHost[T]`.
+//!
+//! Verifies:
+//! 1. `Resource[T, E]` state machine: `Idle -> Loading -> Ready(T)` and `Failed(E)`.
+//! 2. Reactive signal notifications (`status_signal`, `is_loading_signal`, `version_signal`).
+//! 3. `EventCtx.run_latest(...)` & `EventCtx.run_latest_input(...)` inside `@no_suspend`
+//!    `UiScope.action` button closures WITHOUT borrowing `ResourceHost`.
+//! 4. Rapid repeated clicks coalesce latest-wins on the UI thread before hitting workers,
+//!    including multiple heterogeneous triggers targeting the same `Resource[T, E]`.
+//! 5. Stale/escaped `EventCtx` and cross-scope `EventCtx` submissions are rejected.
+//! 6. `EventCtx.cancel_resource` / `EventCtx.reset_resource` and worker returning `None`
+//!    never leave a resource stuck in `Loading`.
+//! 7. `RefreshHost[T]` deferred `EventCtx.run_latest_refresh` without borrowing `RefreshHost`,
+//!    preserving queued clicks under capacity pressure and discarding on shutdown.
+package tests.pure_kova.test_resource_lifecycle
+
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr, UnsafeCell}
+import std.sync.{Completion}
+import std.task.{monotonic_now_ns, worker_index}
+import std.time.{Deadline}
+import x.ui.{ReactiveGraph, WriteCtx}
+import x.ui.binding.{UiScope, EventCtx}
+import x.ui.refresh.{RefreshHost}
+import x.ui.resource.{
+    BoundResource,
+    RESOURCE_STATUS_FAILED,
+    RESOURCE_STATUS_IDLE,
+    RESOURCE_STATUS_LOADING,
+    RESOURCE_STATUS_READY,
+    ResourceHost,
+    ResourceJob,
+    ResourceLoader,
+    ResourceStatus,
+}
+import x.ui.task_owner.{OwnerJob}
+
+struct SearchByName {
+    query: String,
+}
+
+impl ResourceJob for SearchByName {
+    type Output = String
+    type Error = String
+
+    @io
+    fn run(move self) -> Option[Result[String, String]] {
+        assert(worker_index() >= 0)
+        if self.query == "boom" {
+            return Some(Err("query_failed:" + self.query))
+        }
+        if self.query == "abort" {
+            return None
+        }
+        return Some(Ok("name:" + self.query))
+    }
+}
+
+struct SearchById {
+    id: i64,
+}
+
+impl ResourceJob for SearchById {
+    type Output = String
+    type Error = String
+
+    @io
+    fn run(move self) -> Option[Result[String, String]] {
+        assert(worker_index() >= 0)
+        return Some(Ok(f"id:{self.id}"))
+    }
+}
+
+struct DirectoryLoader {
+    prefix: String,
+}
+
+impl ResourceLoader for DirectoryLoader {
+    type Input = String
+    type Output = String
+    type Error = String
+
+    @io
+    fn load(self, input: String) -> Option[Result[String, String]] {
+        assert(worker_index() >= 0)
+        if input == "" {
+            return Some(Err("empty_query"))
+        }
+        return Some(Ok(self.prefix + ":" + input))
+    }
+}
+
+struct CountJob {
+    value: i64,
+}
+
+impl OwnerJob for CountJob {
+    type Output = i64
+
+    @io
+    fn run(move self) -> Option[i64] {
+        return Some(self.value)
+    }
+}
+
+struct GatedCountJob {
+    entered: Completion,
+    release: Completion,
+    value: i64,
+}
+
+impl OwnerJob for GatedCountJob {
+    type Output = i64
+
+    @io
+    fn run(move self) -> Option[i64] {
+        self.entered.complete()
+        let _waited = self.release.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000)).is_ok()
+        return Some(self.value)
+    }
+}
+
+@io
+fn test_resource_states_and_deferred_button_closures(write: WriteCtx) -> void {
+    let mut host = ResourceHost[String, String].new(2, 8)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+    let other = UiScope.mount(write)
+    defer other.close()
+
+    let input = page.state("ada")
+    let users = host.bind(page)
+    assert(users.is_idle())
+    assert_eq(users.status().to_code(), RESOURCE_STATUS_IDLE)
+    assert(host.read_ready(users, |v: String| -> String { return v }).is_none())
+    assert(host.read_error(users, |e: String| -> String { return e }).is_none())
+
+    // Observe reactive status & version changes through UiScope.subscribe.
+    let last_status = UnsafeCell[i64].new(-1)
+    let version_hits = UnsafeCell[i64].new(0)
+    let Some(sub_status) = page.subscribe(users.status_signal(), |_ctx: EventCtx, code: i64| {
+        last_status.set(code)
+    }) else { assert(false); return }
+    let Some(sub_ver) = page.subscribe(users.version_signal(), |_ctx: EventCtx, _v: i64| {
+        version_hits.set(version_hits.get() + 1)
+    }) else { assert(false); return }
+    defer {
+        let _ = sub_status.cancel()
+        let _ = sub_ver.cancel()
+    }
+
+    // Two heterogeneous triggers driving the SAME Resource[String, String] without
+    // borrowing `host` inside button closures.
+    let by_name = users.trigger[SearchByName]()
+    let by_id = users.trigger[SearchById]()
+
+    let search_click = page.action(|ctx: EventCtx| {
+        let q = ctx.get(input) ?? ""
+        assert(ctx.run_latest(by_name, SearchByName { query: q }))
+    })
+    let id_click = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest(by_id, SearchById { id: 42 }))
+    })
+    let bad_cross_scope = other.action(|ctx: EventCtx| {
+        assert(!ctx.run_latest(by_name, SearchByName { query: "intruder" }))
+    })
+
+    // Cross-scope submission must be rejected without queueing anything.
+    bad_cross_scope()
+    assert_eq(host.queued(), 0)
+
+    // Escaped EventCtx must also be rejected once dispatch finishes.
+    let escaped = UnsafeCell[Option[EventCtx]].new(None)
+    assert(page.dispatch(|ctx: EventCtx| { escaped.set(Some(ctx)) }))
+    if let Some(stale_ctx) = escaped.get() {
+        assert(!stale_ctx.run_latest(by_name, SearchByName { query: "stale" }))
+    }
+    assert_eq(host.queued(), 0)
+
+    // Rapid clicks before host.frame() coalesce latest-wins (by_name -> by_id).
+    search_click()
+    assert_eq(host.queued(), 1)
+    id_click()
+    assert_eq(host.queued(), 1)
+
+    // First frame drains the coalesced submission and transitions to Loading.
+    let _ = host.frame(4)
+    assert_eq(host.queued(), 0)
+    assert(users.is_loading() || users.is_ready())
+
+    // Auto-pump until quiescent.
+    assert(host.drain_until(4, 5000000000))
+    assert(users.is_ready())
+    assert_eq(users.status().to_code(), RESOURCE_STATUS_READY)
+    assert_eq(host.read_ready(users, |v: String| -> String { return v }) ?? "", "id:42")
+    assert_eq(host.read_error(users, |e: String| -> String { return e }) ?? "", "")
+    assert_eq(host.pending(), 0)
+
+    // Now run a failing query through `search_click` -> transitions to Failed(E).
+    assert(page.dispatch(|ctx: EventCtx| { let _ = ctx.set(input, "boom") }))
+    search_click()
+    assert(host.drain_until(4, 5000000000))
+    assert(users.is_failed())
+    assert_eq(users.status().to_code(), RESOURCE_STATUS_FAILED)
+    assert(host.read_ready(users, |v: String| -> String { return v }).is_none())
+    assert_eq(host.read_error(users, |e: String| -> String { return e }) ?? "", "query_failed:boom")
+
+    // Worker returning None must settle back to Idle (never stuck in Loading).
+    assert(page.dispatch(|ctx: EventCtx| { let _ = ctx.set(input, "abort") }))
+    search_click()
+    assert(host.drain_until(4, 5000000000))
+    assert(users.is_idle())
+    assert_eq(users.status().to_code(), RESOURCE_STATUS_IDLE)
+
+    // Recover back to Ready via normal query, then reset via EventCtx.reset_resource.
+    assert(page.dispatch(|ctx: EventCtx| { let _ = ctx.set(input, "lin") }))
+    search_click()
+    assert(host.drain_until(4, 5000000000))
+    assert(users.is_ready())
+    assert_eq(host.read_ready(users, |v: String| -> String { return v }) ?? "", "name:lin")
+
+    let reset_click = page.action(|ctx: EventCtx| {
+        assert(ctx.reset_resource(users))
+    })
+    reset_click()
+    assert_eq(host.queued(), 1)
+    assert(host.drain_until(4, 5000000000))
+    assert(users.is_idle())
+    assert(host.read_ready(users, |v: String| -> String { return v }).is_none())
+
+    // Flush reactive graph bindings so subscriptions observe final state.
+    let mut graph = write
+    let _ = graph.flush_frame()
+    assert_eq(last_status.get(), RESOURCE_STATUS_IDLE)
+    assert(version_hits.get() >= 1)
+
+    // BoundResource[String, String, String] loader ergonomics.
+    let dir_res = host.bind(page)
+    let dir = BoundResource[String, String, String].from_loader(dir_res, DirectoryLoader { prefix: "dir" })
+    let run_dir = page.action(|ctx: EventCtx| {
+        let q = ctx.get(input) ?? ""
+        assert(ctx.run_latest_input(dir, q))
+    })
+    run_dir()
+    assert(host.drain_until(4, 5000000000))
+    assert(dir.is_ready())
+    assert_eq(host.read_ready(dir.resource, |v: String| -> String { return v }) ?? "", "dir:lin")
+
+    // Empty query fails via BoundResource.
+    assert(page.dispatch(|ctx: EventCtx| { let _ = ctx.set(input, "") }))
+    run_dir()
+    assert(host.drain_until(4, 5000000000))
+    assert(dir.is_failed())
+    assert_eq(host.read_error(dir.resource, |e: String| -> String { return e }) ?? "", "empty_query")
+
+    assert(host.shutdown(5000000000))
+    // Post-shutdown EventCtx submissions are rejected immediately.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(!ctx.run_latest(by_name, SearchByName { query: "after_shutdown" }))
+        assert(!ctx.run_latest_input(dir, "after_shutdown"))
+        assert(!ctx.cancel_resource(users))
+    }))
+    assert_eq(host.queued(), 0)
+}
+
+@io
+fn test_refresh_deferred_queue_and_capacity_preservation(write: WriteCtx) -> void {
+    let mut host = RefreshHost[i64].new(1, 1)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let a = host.bind(page, 0)
+    let b = host.bind(page, 0)
+    let trig_a = a.trigger[CountJob]()
+    let trig_b = b.trigger[CountJob]()
+
+    let entered = Completion.new()
+    defer entered.destroy()
+    let release = Completion.new()
+    defer release.destroy()
+
+    // Occupy the single capacity slot on `a`.
+    assert(host.run_latest(a, GatedCountJob { entered: entered, release: release, value: 11 }))
+    assert(entered.wait_deadline(Deadline.at_ns(monotonic_now_ns() + 5000000000)).is_ok())
+
+    // Click button for `b` twice while pool capacity is saturated (NO RefreshHost borrow!).
+    let click_b1 = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_b, CountJob { value: 22 }))
+    })
+    let click_b2 = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_b, CountJob { value: 33 }))
+    })
+    click_b1()
+    click_b2()
+    assert_eq(host.queued(), 1)
+    assert(b.has_pending_submit())
+
+    // Frame while saturated must keep `b` safely queued rather than dropping the click.
+    assert_eq(host.frame(4), 0)
+    assert_eq(host.queued(), 1)
+
+    // Release `a`, then pump frames until both `a` and deferred `b` finish.
+    release.complete()
+    let limit = monotonic_now_ns() + 5000000000
+    while host.has_work() {
+        assert(monotonic_now_ns() < limit)
+        let _ = host.frame(4)
+    }
+
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(a.state) ?? -1, 11)
+        assert_eq(ctx.get(b.state) ?? -1, 33)
+    }))
+
+    // Shutdown discards any queued deferred submission without spawning it.
+    let click_a = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest_refresh(trig_a, CountJob { value: 999 }))
+    })
+    click_a()
+    assert_eq(host.queued(), 1)
+    assert(host.shutdown(5000000000))
+    assert_eq(host.queued(), 0)
+    assert(!host.has_work())
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert_eq(ctx.get(a.state) ?? -1, 11)
+        assert(!ctx.run_latest_refresh(trig_a, CountJob { value: 888 }))
+    }))
+}
+
+fn main() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(2097152))
+    defer arena.destroy()
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(|write: WriteCtx| {
+            test_resource_states_and_deferred_button_closures(write)
+            test_refresh_deferred_queue_and_capacity_preservation(write)
+            assert_eq(write.active_nodes(), 0)
+            assert_eq(write.active_owners(), 0)
+        })
+        graph.destroy()
+    }
+}
