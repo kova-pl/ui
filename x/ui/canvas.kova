@@ -5,11 +5,12 @@
 package x.ui.canvas
 
 import std.bytes.{Bytes}
-import std.collections.{BoundedVec, Vec}
+import std.collections.{Vec}
 import std.text.{byte_at, byte_len}
 import x.infra.render.damage.{compute_initial_tape_damage, compute_tape_damage_rects}
 import x.infra.render.hit_test.{tape_is_point_in_path, tape_is_point_in_stroke}
 import x.infra.render.tape.{
+    TapeError,
     OP_ARC_TO,
     OP_BEGIN_PATH,
     OP_CLIP,
@@ -55,7 +56,6 @@ import x.ui.effects.{io}
 import x.ui.paint.{
     PaintRecording,
     RRect,
-    append_tape_bytes,
     emit_draw_text_to_tape,
     emit_rrect_contour_to_tape,
 }
@@ -149,10 +149,45 @@ struct CanvasHeaderRaw {
 }
 
 struct CanvasStateRaw {
-    hdr: BoundedVec[CanvasHeaderRaw],
+    hdr: CanvasHeaderRaw,
     tape: Bytes,
     cur_slots: Vec[f32],
     prev_slots: Vec[f32],
+}
+
+impl CanvasStateRaw {
+    @io
+    fn emit(mut self, opcode: u32, flags: u32, args: []u64) -> Result[void, TapeError] {
+        return tape_emit_op_flags(mut self.tape, opcode, flags, args)
+    }
+
+    @io
+    fn push_word(mut self, word: u32) -> Result[void, TapeError] {
+        return tape_push_u32(mut self.tape, word)
+    }
+
+    @io
+    fn append_path(mut self, src: Bytes) -> Result[void, TapeError] {
+        self.tape.append_bytes(src.as_slice()) catch { return Err(TapeError.OutOfMemory) }
+        return Ok(void)
+    }
+
+    @io
+    fn emit_rrect(mut self, rrect: RRect, flags: u32) -> Result[void, TapeError] {
+        return emit_rrect_contour_to_tape(mut self.tape, rrect, false, flags)
+    }
+
+    @io
+    fn emit_text(mut self, text: String, x: u64, y: u64, size: u64,
+                 family: String, tabular: bool) -> Result[void, TapeError] {
+        return emit_draw_text_to_tape(mut self.tape, text, x, y, size, family, tabular)
+    }
+
+    fn set_header(mut self, header: CanvasHeaderRaw) -> void { self.hdr = header }
+
+    fn current_slots(self) -> ([64]f32, i64) {
+        return cv_fill_slots64(self.cur_slots.as_slice())
+    }
 }
 
 struct Path2DRaw {
@@ -185,12 +220,12 @@ fn cv_state_ptr(handle: usize) -> *mut CanvasStateRaw {
 
 fn cv_load_hdr(handle: usize) -> CanvasHeaderRaw {
     let p = cv_state_ptr(handle)
-    return unsafe { (*p).hdr.iter_get(0) }
+    return unsafe { (*p).hdr }
 }
 
 fn cv_store_hdr(handle: usize, h: CanvasHeaderRaw) -> void {
     let p = cv_state_ptr(handle)
-    if let Ok(_) = unsafe { (*p).hdr.replace(0, h) } {}
+    unsafe { (*p).set_header(h) }
 }
 
 fn cv_zero_slots64() -> [64]f32 {
@@ -265,14 +300,13 @@ impl Canvas {
             unsafe { kova_pal_free(rgba_ptr) }
             return Err(CanvasError.OutOfMemory)
         }
-        let hdr = BoundedVec[CanvasHeaderRaw].new(1)
-        let _ = hdr.try_push(CanvasHeaderRaw {
+        let hdr = CanvasHeaderRaw {
             width: width,
             height: height,
             rgba_ptr: rgba_ptr,
             tape_dirty: true,
             has_painted: false,
-        })
+        }
         let p = unsafe { ptr.from_addr[*mut CanvasStateRaw](raw_ptr) }
         unsafe {
             *p = CanvasStateRaw {
@@ -432,7 +466,6 @@ impl Canvas {
         let p = cv_state_ptr(self.handle)
         let h = cv_load_hdr(self.handle)
         if h.rgba_ptr != 0 { unsafe { kova_pal_free(h.rgba_ptr) } }
-        unsafe { (*p).hdr.destroy() }
         unsafe { builtin.drop_in_place[CanvasStateRaw](*p) }
         unsafe { kova_pal_free(self.handle) }
     }
@@ -539,7 +572,7 @@ impl CanvasContext2D {
             words[i] = self.word(values[i])
             i = i + 1
         }
-        unsafe { tape_emit_op_flags((*p).tape, opcode, flags, words[0..values.len()]) }
+        unsafe { (*p).emit(opcode, flags, words[0..values.len()]) }
             catch { assert_msg(false, "could not record canvas operation"); return }
         h.tape_dirty = true
         cv_store_hdr(self.handle, h)
@@ -583,7 +616,7 @@ impl CanvasContext2D {
         let p_path = unsafe { ptr.from_addr[*mut Path2DRaw](path.handle) }
         let p = cv_state_ptr(self.handle)
         let mut h = cv_load_hdr(self.handle)
-        unsafe { append_tape_bytes((*p).tape, (*p_path).tape) } catch { assert_msg(false, "append_path oom"); return }
+        unsafe { (*p).append_path((*p_path).tape) } catch { assert_msg(false, "append_path oom"); return }
         h.tape_dirty = true
         cv_store_hdr(self.handle, h)
     }
@@ -593,7 +626,7 @@ impl CanvasContext2D {
         let p = cv_state_ptr(self.handle)
         let mut h = cv_load_hdr(self.handle)
         let zero_u32: u32 = 0
-        unsafe { emit_rrect_contour_to_tape((*p).tape, rrect, false, zero_u32) } catch {
+        unsafe { (*p).emit_rrect(rrect, zero_u32) } catch {
             assert_msg(false, "rrect_contour oom")
             return
         }
@@ -688,8 +721,7 @@ impl CanvasContext2D {
         let p = cv_state_ptr(self.handle)
         let mut h = cv_load_hdr(self.handle)
         unsafe {
-            emit_draw_text_to_tape(
-                (*p).tape,
+            (*p).emit_text(
                 text,
                 self.word(x),
                 self.word(y),
@@ -738,8 +770,8 @@ impl CanvasContext2D {
             let c = if sp_idx >= 0 && sp_idx < colors.len() { colors[sp_idx] }
                     else { CanvasColor.rgba(0.0, 0.0, 0.0, 1.0) }
             let args: [6]u64 = [wx, wy, self.word(c.r), self.word(c.g), self.word(c.b), self.word(c.a)]
-            unsafe { tape_emit_op_flags((*p).tape, OP_DRAW_PARAGRAPH_SPAN, 0, args[0..6]) } catch { return Err(CanvasError.OutOfMemory) }
-            unsafe { tape_push_u32((*p).tape, builtin.lossy_to[u32](blen)) } catch { return Err(CanvasError.OutOfMemory) }
+            unsafe { (*p).emit(OP_DRAW_PARAGRAPH_SPAN, 0, args[0..6]) } catch { return Err(CanvasError.OutOfMemory) }
+            unsafe { (*p).push_word(builtin.lossy_to[u32](blen)) } catch { return Err(CanvasError.OutOfMemory) }
             let blen_i64 = builtin.lossy_to[i64](blen)
             let old_tlen = unsafe { (*p).tape.len() }
             unsafe { (*p).tape.try_reserve(blen) } catch { return Err(CanvasError.OutOfMemory) }
@@ -772,9 +804,9 @@ impl CanvasContext2D {
         let p = cv_state_ptr(self.handle)
         let mut h_st = cv_load_hdr(self.handle)
         let args: [4]u64 = [self.word(x), self.word(y), self.word(w), self.word(h)]
-        unsafe { tape_emit_op_flags((*p).tape, OP_DRAW_BITMAP, 0, args[0..4]) } catch { return Err(CanvasError.OutOfMemory) }
-        unsafe { tape_push_u32((*p).tape, bmp.width) } catch { return Err(CanvasError.OutOfMemory) }
-        unsafe { tape_push_u32((*p).tape, bmp.height) } catch { return Err(CanvasError.OutOfMemory) }
+        unsafe { (*p).emit(OP_DRAW_BITMAP, 0, args[0..4]) } catch { return Err(CanvasError.OutOfMemory) }
+        unsafe { (*p).push_word(bmp.width) } catch { return Err(CanvasError.OutOfMemory) }
+        unsafe { (*p).push_word(bmp.height) } catch { return Err(CanvasError.OutOfMemory) }
         let nb = builtin.to[usize](bmp.width) * builtin.to[usize](bmp.height) * 4
         let mut i: usize = 0
         while i < nb {
@@ -792,7 +824,7 @@ impl CanvasContext2D {
         let p = cv_state_ptr(self.handle)
         let sz_word = self.word(font.size)
         let is_anim = (sz_word >> 32) != 0
-        let (ms_buf, ms_n) = cv_fill_slots64(unsafe { (*p).cur_slots.as_slice() })
+        let (ms_buf, ms_n) = unsafe { (*p).current_slots() }
         let fsize = tape_resolve_word(builtin.lossy_to[u32](sz_word & 0xffffffff), is_anim, ms_buf[0..ms_n])
             catch { return Err(CanvasError.Backend) }
         let tp = alloc_cstr(text)
@@ -833,7 +865,7 @@ impl CanvasContext2D {
         assert_msg(cv_is_finite(x) && cv_is_finite(y), "canvas path query failed")
         let p = cv_state_ptr(self.handle)
         let even_odd = match rule { FillRule.NonZero => false, FillRule.EvenOdd => true }
-        let (hp_buf, hp_n) = cv_fill_slots64(unsafe { (*p).cur_slots.as_slice() })
+        let (hp_buf, hp_n) = unsafe { (*p).current_slots() }
         return unsafe { tape_is_point_in_path((*p).tape, x, y, even_odd, hp_buf[0..hp_n]) }
     }
 
@@ -841,7 +873,7 @@ impl CanvasContext2D {
     pub fn is_point_in_stroke(self, x: f32, y: f32) -> bool {
         assert_msg(cv_is_finite(x) && cv_is_finite(y), "canvas stroke query failed")
         let p = cv_state_ptr(self.handle)
-        let (hs_buf, hs_n) = cv_fill_slots64(unsafe { (*p).cur_slots.as_slice() })
+        let (hs_buf, hs_n) = unsafe { (*p).current_slots() }
         return unsafe { tape_is_point_in_stroke((*p).tape, x, y, hs_buf[0..hs_n]) }
     }
 }
