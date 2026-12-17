@@ -1,0 +1,659 @@
+//! Conformance suite for U12:
+//! - Keyed `Collection[K, V]` with generation-checked `ItemHandle[K]` invalidation (ABA-safe)
+//! - Per-item field updates with zero list-wide or sibling invalidation
+//! - `Selection[K]` O(1) sparse bucket sugar over `Selector` & retired-key isolation
+//! - Owner subtree disposal & foreign `ReactiveGraph` isolation
+//! - `StoreVec` keyed extensions & `VariableVirtualList` keyed sync/rebind detection
+
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize, UnsafeCell}
+import x.ui.{
+    BindingHandle, BindingSlot, BindingSource, DIRTY_LAYOUT, DIRTY_PAINT,
+    ReactiveGraph, ReadCtx, TrackCtx, WriteCtx,
+}
+import x.ui.collection.{Collection, CollectionItem, ItemHandle}
+import x.ui.selection.{Selection}
+import x.ui.store.{Lens, Store, StoreVec, store_batch}
+import x.ui.surfaces.types.{ScrollAnchorMode}
+import x.ui.surfaces.variable_list.{VariableVirtualList}
+
+struct UserFields {
+    name: Lens[String],
+    online: Lens[bool],
+    score: Lens[i64],
+}
+
+fn make_user(write: WriteCtx, name: String, online: bool, score: i64) -> UserFields {
+    return UserFields {
+        name: Lens[String].create(write, name),
+        online: Lens[bool].create(write, online),
+        score: Lens[i64].create(write, score),
+    }
+}
+
+fn make_long_key(prefix: String, suffix: String) -> String {
+    return prefix + suffix
+}
+
+struct InvalidationProbe {
+    list_runs: i64 = 0,
+    list_writes: i64 = 0,
+    u1_name_runs: i64 = 0,
+    u1_score_runs: i64 = 0,
+    u2_name_runs: i64 = 0,
+    u2_score_runs: i64 = 0,
+    u1_score_val: i64 = 0,
+}
+
+struct SelectionStats {
+    first_id: u32 = 17,
+    second_id: u32 = 888,
+    first_writes: i64 = 0,
+    second_writes: i64 = 0,
+    unrelated_writes: i64 = 0,
+    layout_writes: i64 = 0,
+    first_selected: bool = false,
+    second_selected: bool = false,
+}
+
+fn test_collection_generation_and_aba(mut write: WriteCtx) {
+    let users = Collection[String, UserFields].create(write)
+    let long_a = make_long_key("user-long-key-", "aaaaaaaaaaaaaaaaaaaaaaaa")
+    let long_b = make_long_key("user-long-key-", "bbbbbbbbbbbbbbbbbbbbbbbb")
+    assert(long_a.len() > 23)
+
+    let ada = users.insert(write, long_a, |w: WriteCtx| make_user(w, "Ada", true, 10)) ?? {
+        assert_msg(false, "insert ada failed")
+        return
+    }
+    let lin = users.append(write, "lin", |w: WriteCtx| make_user(w, "Lin", false, 20)) ?? {
+        assert_msg(false, "insert lin failed")
+        return
+    }
+    let grace = users.insert_at(write, 1, long_b, |w: WriteCtx| make_user(w, "Grace", true, 30)) ?? {
+        assert_msg(false, "insert grace failed")
+        return
+    }
+    assert(users.insert(write, long_a, |w: WriteCtx| make_user(w, "Dup", false, 0)).is_none())
+
+    assert_eq(users.len(), 3)
+    assert(!users.is_empty())
+    assert(users.contains(long_a))
+    assert_eq(users.key_at(0) ?? "", long_a)
+    assert_eq(users.key_at(1) ?? "", long_b)
+    assert_eq(users.key_at(2) ?? "", "lin")
+    assert_eq(users.index_of(long_b) ?? -1, 1)
+    assert_eq(users.index_of_handle(grace.handle()) ?? -1, 1)
+
+    let ada_handle = ada.handle()
+    let gen1 = ada.generation
+    assert(ada.is_live(write))
+    assert(users.is_handle_live(write, ada_handle))
+    assert(users.resolve(ada_handle).is_some())
+
+    // Delete `long_a` -> old handle & lenses must become immediately invalid.
+    assert(users.remove(write, long_a))
+    assert_eq(users.len(), 2)
+    assert(!users.contains(long_a))
+    assert(!ada.is_live(write))
+    assert(!users.is_handle_live(write, ada_handle))
+    assert(users.resolve(ada_handle).is_none())
+    assert(users.resolve_live(write, ada_handle).is_none())
+    assert(!users.update_item(write, ada_handle, |w: WriteCtx, f: UserFields| {
+        let _ = f.score.set(w, 999)
+    }))
+    assert(!users.remove_handle(write, ada_handle))
+    assert(!users.move_handle(write, ada_handle, 0))
+    assert(!users.select_handle(write, ada_handle))
+    assert(!ada.fields.score.set(write, 999))
+    write.with_read(|read: ReadCtx| {
+        assert(ada.fields.score.peek(read).is_none())
+        assert(!ada.fields.score.is_live(read))
+    })
+
+    // Re-insert SAME key `long_a`: new generation, old handle stays invalid (no ABA!).
+    let ada_reborn = users.insert(write, long_a, |w: WriteCtx| make_user(w, "Ada Reborn", true, 42)) ?? {
+        assert_msg(false, "re-insert ada failed")
+        return
+    }
+    assert(ada_reborn.generation > gen1)
+    assert(ada_reborn.is_live(write))
+    assert(users.resolve(ada_reborn.handle()).is_some())
+    assert(users.resolve(ada_handle).is_none())
+    assert(!users.remove_handle(write, ada_handle))
+    assert(users.contains(long_a))
+    assert(!users.update_item(write, ada_handle, |w: WriteCtx, f: UserFields| {
+        let _ = f.score.set(w, -1)
+    }))
+    assert_eq(ada_reborn.fields.score.peek_write(write) ?? -1, 42)
+    assert(!users.select_handle(write, ada_handle))
+    assert(!ada.fields.score.set(write, 777))
+
+    // `replace` assigns a new generation, invalidates old handle, keeps order index,
+    // and preserves business-key selection while rejecting old handle selection.
+    assert(ada_reborn.fields.score.is_live_write(write))
+    write.with_read(|read: ReadCtx| {
+        assert_eq((ada_reborn.fields.score.rx_peek(read) ?? { assert(false); return }).initial, 42)
+    })
+    assert(users.select(write, Some(long_a)))
+    let reborn_handle = ada_reborn.handle()
+    let idx_before = users.index_of(long_a) ?? -1
+    let ada_replaced = users.replace(write, long_a, |w: WriteCtx| make_user(w, "Ada v3", false, 84)) ?? {
+        assert_msg(false, "replace ada failed")
+        return
+    }
+    assert(ada_replaced.generation > ada_reborn.generation)
+    assert_eq(users.index_of(long_a) ?? -1, idx_before)
+    assert_eq(users.peek_selected_write(write) ?? "", long_a)
+    write.with_read(|read: ReadCtx| { assert_eq(users.peek_selected_key(read) ?? "", long_a) })
+    assert(users.resolve(reborn_handle).is_none())
+    assert(!reborn_handle.is_live(write))
+    assert(!ada_reborn.fields.score.set(write, 123))
+    assert(ada_replaced.is_live(write))
+    assert_eq(ada_replaced.fields.score.peek_write(write) ?? -1, 84)
+    assert(users.toggle_selection(write, long_a))
+    assert(users.peek_selected_write(write).is_none())
+    assert(users.select_handle(write, ada_replaced.handle()))
+    assert(users.selected_rx_handle(write, ada_replaced.handle()).is_some())
+    assert(users.clear_selection(write))
+    assert(lin.is_live(write))
+
+    users.destroy(write)
+    assert_eq(write.active_nodes(), 0)
+    assert_eq(write.active_owners(), 0)
+}
+
+fn test_per_item_updates_zero_list_invalidation(mut write: WriteCtx) {
+    let users = Collection[i64, UserFields].create(write)
+    let u1 = users.insert(write, 101, |w: WriteCtx| make_user(w, "Ada", true, 10)) ?? {
+        assert(false)
+        return
+    }
+    let u2 = users.insert(write, 102, |w: WriteCtx| make_user(w, "Lin", false, 20)) ?? {
+        assert(false)
+        return
+    }
+    let _u3 = users.insert(write, 103, |w: WriteCtx| make_user(w, "Grace", true, 30)) ?? {
+        assert(false)
+        return
+    }
+
+    let probe = UnsafeCell[InvalidationProbe].new(InvalidationProbe {})
+    let p_addr = builtin.lossy_to[i64](0)
+    let u1_box = UnsafeCell[UserFields].new(u1.fields)
+    let u2_box = UnsafeCell[UserFields].new(u2.fields)
+    let col_box = UnsafeCell[Collection[i64, UserFields]].new(users)
+
+    let watch = write.push_owner()
+    let list_memo = write.create_memo(|track: TrackCtx, _ctx: i64| -> i64 {
+        let mut p = probe.get()
+        p.list_runs += 1
+        probe.set(p)
+        let _ = col_box.get().order_revision(track)
+        return col_box.get().tracked_len(track) ?? -1
+    }, p_addr)
+    let _ = write.bind_i64(
+        BindingSource.Memo(list_memo), 1, 0, DIRTY_LAYOUT,
+        |_slot: BindingSlot, _v: i64, _c: i64| {
+            let mut p = probe.get()
+            p.list_writes += 1
+            probe.set(p)
+        }, p_addr,
+    )
+
+    let m_u1_name = write.create_memo_str(|track: TrackCtx, _ctx: i64| -> String {
+        let mut p = probe.get()
+        p.u1_name_runs += 1
+        probe.set(p)
+        return u1_box.get().name.get(track) ?? ""
+    }, p_addr)
+    let m_u1_score = write.create_memo(|track: TrackCtx, _ctx: i64| -> i64 {
+        let mut p = probe.get()
+        p.u1_score_runs += 1
+        probe.set(p)
+        return u1_box.get().score.get(track) ?? -1
+    }, p_addr)
+    let m_u2_name = write.create_memo_str(|track: TrackCtx, _ctx: i64| -> String {
+        let mut p = probe.get()
+        p.u2_name_runs += 1
+        probe.set(p)
+        return u2_box.get().name.get(track) ?? ""
+    }, p_addr)
+    let m_u2_score = write.create_memo(|track: TrackCtx, _ctx: i64| -> i64 {
+        let mut p = probe.get()
+        p.u2_score_runs += 1
+        probe.set(p)
+        return u2_box.get().score.get(track) ?? -1
+    }, p_addr)
+
+    let _ = write.bind_str(
+        BindingSource.Memo(m_u1_name), 2, 0, DIRTY_PAINT,
+        |_s: BindingSlot, _v: String, _c: i64| {}, p_addr,
+    )
+    let _ = write.bind_i64(
+        BindingSource.Memo(m_u1_score), 3, 0, DIRTY_PAINT,
+        |_s: BindingSlot, v: i64, _c: i64| {
+            let mut p = probe.get()
+            p.u1_score_val = v
+            probe.set(p)
+        }, p_addr,
+    )
+    let _ = write.bind_str(
+        BindingSource.Memo(m_u2_name), 4, 0, DIRTY_PAINT,
+        |_s: BindingSlot, _v: String, _c: i64| {}, p_addr,
+    )
+    let _ = write.bind_i64(
+        BindingSource.Memo(m_u2_score), 5, 0, DIRTY_PAINT,
+        |_s: BindingSlot, _v: i64, _c: i64| {}, p_addr,
+    )
+
+    assert(write.flush_frame())
+    let p0 = probe.get()
+    assert_eq(p0.list_runs, 1)
+    assert_eq(p0.list_writes, 1)
+    assert_eq(p0.u1_name_runs, 1)
+    assert_eq(p0.u1_score_runs, 1)
+    assert_eq(p0.u2_name_runs, 1)
+    assert_eq(p0.u2_score_runs, 1)
+    assert_eq(p0.u1_score_val, 10)
+
+    // Per-item field update on 101.score: ONLY u1_score runs! Zero list/sibling runs!
+    assert(users.update_item(write, u1.handle(), |w: WriteCtx, f: UserFields| {
+        assert(f.score.update(w, |cur: i64| cur + 5))
+    }))
+    assert(write.flush_frame())
+    let p1 = probe.get()
+    assert_eq(p1.u1_score_runs - p0.u1_score_runs, 1)
+    assert_eq(p1.u1_score_val, 15)
+    assert_eq(p1.list_runs - p0.list_runs, 0)
+    assert_eq(p1.list_writes - p0.list_writes, 0)
+    assert_eq(p1.u1_name_runs - p0.u1_name_runs, 0)
+    assert_eq(p1.u2_name_runs - p0.u2_name_runs, 0)
+    assert_eq(p1.u2_score_runs - p0.u2_score_runs, 0)
+
+    // Upsert existing key 102: updates in-place, zero list invalidation, same generation.
+    let gen2_before = users.generation_of(102) ?? 0
+    let u2_up = users.upsert(
+        write, 102,
+        |w: WriteCtx| make_user(w, "Unused", false, 0),
+        |w: WriteCtx, item: CollectionItem[i64, UserFields]| {
+            assert(item.fields.score.set(w, 25))
+        },
+    ) ?? { assert(false); return }
+    assert_eq(u2_up.generation, gen2_before)
+    assert(write.flush_frame())
+    let p2 = probe.get()
+    assert_eq(p2.list_runs - p1.list_runs, 0)
+    assert_eq(p2.u2_score_runs - p1.u2_score_runs, 1)
+    assert_eq(p2.u1_score_runs - p1.u1_score_runs, 0)
+
+    // Upsert new key 104: bumps order_revision, zero item field invalidations!
+    let _u4 = users.upsert(
+        write, 104,
+        |w: WriteCtx| make_user(w, "New", true, 40),
+        |_w: WriteCtx, _item: CollectionItem[i64, UserFields]| { assert(false) },
+    ) ?? { assert(false); return }
+    assert(write.flush_frame())
+    let p3 = probe.get()
+    assert_eq(p3.list_runs - p2.list_runs, 1)
+    assert_eq(p3.list_writes - p2.list_writes, 1)
+    assert_eq(p3.u1_score_runs - p2.u1_score_runs, 0)
+    assert_eq(p3.u2_score_runs - p2.u2_score_runs, 0)
+
+    // Reorder / move_to: bumps order_revision, preserves handles & field memos untouched!
+    assert(users.move_to(write, 101, 3))
+    assert(write.flush_frame())
+    let p4 = probe.get()
+    assert_eq(p4.list_runs - p3.list_runs, 1)
+    assert_eq(p4.u1_score_runs - p3.u1_score_runs, 0)
+    assert_eq(p4.u2_score_runs - p3.u2_score_runs, 0)
+    assert(users.is_handle_live(write, u1.handle()))
+    assert_eq(users.index_of(101) ?? -1, 3)
+
+    assert(users.reorder(write, [104, 102, 101, 103]))
+    assert(write.flush_frame())
+    let p5 = probe.get()
+    assert_eq(p5.list_runs - p4.list_runs, 1)
+    assert_eq(users.key_at(0) ?? -1, 104)
+    assert_eq(users.key_at(2) ?? -1, 101)
+    assert(users.is_handle_live(write, u1.handle()))
+    // Invalid reorder (duplicate or wrong length or missing key) returns false
+    assert(!users.reorder(write, [104, 102, 101]))
+    assert(!users.reorder(write, [104, 102, 102, 103]))
+    assert(!users.reorder(write, [104, 102, 999, 103]))
+
+    // Batch multiple field updates + rx_write check
+    let rx_name = u1.fields.name.rx_write(write) ?? { assert(false); return }
+    assert_eq(rx_name.initial, "Ada")
+    assert(store_batch(write, |batch: WriteCtx| {
+        assert(u1.fields.name.set(batch, "Ada Lovelace"))
+        assert(u1.fields.score.set(batch, 99))
+    }))
+    let p6 = probe.get()
+    assert_eq(p6.u1_name_runs - p5.u1_name_runs, 1)
+    assert_eq(p6.u1_score_runs - p5.u1_score_runs, 1)
+    assert_eq(p6.u1_score_val, 99)
+    assert_eq(p6.list_runs - p5.list_runs, 0)
+
+    // Prepend and clear
+    assert(users.prepend(write, 100, |w: WriteCtx| make_user(w, "First", true, 1)).is_some())
+    assert_eq(users.key_at(0) ?? -1, 100)
+    assert(write.flush_frame())
+    assert_eq(users.clear(write), 5)
+    assert(users.is_empty())
+    assert(!u1.is_live(write))
+    assert(write.flush_frame())
+
+    assert(write.dispose_owner(watch))
+    users.destroy(write)
+    assert_eq(write.active_nodes(), 0)
+    assert_eq(write.active_owners(), 0)
+}
+
+fn test_selection_sugar_sparse_and_retire(mut write: WriteCtx) {
+    let sel = Selection[String].create(write)
+    let stats = UnsafeCell[SelectionStats].new(SelectionStats { first_id: 17, second_id: 888 })
+    let owner = write.push_owner()
+
+    let mut handles = Vec[BindingHandle].with_capacity(1000)
+    let mut i: i64 = 0
+    while i < 1000 {
+        let key = if i == 888 {
+            make_long_key("sel-long-row-", "aaaaaaaaaaaaaaaaaaaaaaaa")
+        } else {
+            f"sel-row-{i}"
+        }
+        let ui_id = builtin.lossy_to[u32](i)
+        let h = sel.bind_selected(
+            write, key, ui_id, 0, DIRTY_PAINT,
+            |slot: BindingSlot, selected: bool, _c: i64| {
+                let mut s = stats.get()
+                if slot.dirty_tier >= DIRTY_LAYOUT { s.layout_writes += 1 }
+                if slot.target_ui_node == s.first_id {
+                    s.first_writes += 1
+                    s.first_selected = selected
+                } else if slot.target_ui_node == s.second_id {
+                    s.second_writes += 1
+                    s.second_selected = selected
+                } else {
+                    s.unrelated_writes += 1
+                    assert(!selected)
+                }
+                stats.set(s)
+            },
+            0,
+        ) ?? {
+            assert_msg(false, "bind_selected failed")
+            return
+        }
+        handles.push(h)
+        i += 1
+    }
+
+    let long_888 = make_long_key("sel-long-row-", "aaaaaaaaaaaaaaaaaaaaaaaa")
+    assert(sel.select(write, Some("sel-row-17")))
+    assert(write.flush_frame())
+    let s0 = stats.get()
+    assert_eq(s0.first_writes, 1)
+    assert_eq(s0.second_writes, 1)
+    assert_eq(s0.unrelated_writes, 998)
+    assert(s0.first_selected && !s0.second_selected)
+
+    // Batch switch 17 -> 500 -> 888: ONLY 17 and 888 fire! Zero unrelated writes!
+    assert(store_batch(write, |batch: WriteCtx| {
+        assert(sel.select(batch, Some("sel-row-500")))
+        assert(sel.select(batch, Some(long_888)))
+    }))
+    let s1 = stats.get()
+    assert_eq(s1.first_writes, 2)
+    assert_eq(s1.second_writes, 2)
+    assert_eq(s1.unrelated_writes, 998)
+    assert_eq(s1.layout_writes, 0)
+    assert(!s1.first_selected && s1.second_selected)
+
+    write.with_read(|read: ReadCtx| {
+        assert_eq(sel.peek_selected(read) ?? "", long_888)
+        assert(sel.peek_is_selected(read, long_888))
+        assert(!sel.peek_is_selected(read, "sel-row-17"))
+    })
+
+    // Toggle deselects, then toggle re-selects.
+    assert(sel.toggle(write, long_888))
+    assert(write.flush_frame())
+    let s2 = stats.get()
+    assert_eq(s2.second_writes, 3)
+    assert(!s2.second_selected)
+
+    assert(sel.toggle(write, long_888))
+    assert(write.flush_frame())
+    let s3 = stats.get()
+    assert_eq(s3.second_writes, 4)
+    assert(s3.second_selected)
+
+    // Retire `long_888` -> clears selection, invalidates old binding token forever!
+    assert(sel.retire_key(write, long_888))
+    assert(write.flush_frame())
+    let s4 = stats.get()
+    assert_eq(s4.second_writes, 5)
+    assert(!s4.second_selected)
+
+    // Re-register & re-select `long_888` on a new binding: old binding stays false!
+    let fresh_selected = UnsafeCell[bool].new(false)
+    let _fresh_h = sel.bind_selected(
+        write, long_888, 9999, 0, DIRTY_PAINT,
+        |_slot: BindingSlot, v: bool, _c: i64| { fresh_selected.set(v) },
+        0,
+    ) ?? { assert(false); return }
+    assert(sel.select(write, Some(long_888)))
+    assert(write.flush_frame())
+    let s5 = stats.get()
+    assert_eq(s5.second_writes, 5)
+    assert(!s5.second_selected)
+    assert(fresh_selected.get())
+
+    assert(write.dispose_owner(owner))
+    sel.destroy(write)
+    assert_eq(write.active_nodes(), 0)
+    assert_eq(write.active_owners(), 0)
+}
+
+fn test_owner_subtree_collection(mut write: WriteCtx) {
+    let parent = write.push_owner()
+    if let Some(col) = Collection[i64, UserFields].create_under(write, parent) {
+        if let Some(store) = Store[UserFields].create_under(write, parent, |w: WriteCtx| make_user(w, "S", true, 1)) {
+            write.pop_owner()
+            let item = col.insert(write, 1, |w: WriteCtx| make_user(w, "A", true, 1)) ?? { assert(false); return }
+            assert(col.select(write, Some(1)))
+            assert(store.is_live(write))
+
+            assert(write.dispose_owner(parent))
+            assert(!col.is_live(write))
+            assert(!store.is_live(write))
+            assert(!item.is_live(write))
+            assert(!item.fields.score.set(write, 50))
+
+            col.destroy(write)
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+    assert_eq(write.active_nodes(), 0)
+    assert_eq(write.active_owners(), 0)
+}
+
+fn test_owner_subtree_selection_and_store_vec(mut write: WriteCtx) {
+    let parent = write.push_owner()
+    if let Some(sel) = Selection[i64].create_under(write, parent) {
+        write.pop_owner()
+        assert(sel.select(write, Some(7)))
+        assert(write.dispose_owner(parent))
+        assert(!sel.is_live(write))
+        sel.destroy(write)
+    } else {
+        assert(false)
+    }
+    assert_eq(write.active_nodes(), 0)
+    assert_eq(write.active_owners(), 0)
+
+    let parent2 = write.push_owner()
+    if let Some(svec) = StoreVec[i64, UserFields].create_under(write, parent2) {
+        write.pop_owner()
+        assert(svec.append(write, 1, |w: WriteCtx| make_user(w, "V", false, 2)).is_some())
+        assert(write.dispose_owner(parent2))
+        assert(!svec.is_live(write))
+        svec.destroy(write)
+    } else {
+        assert(false)
+    }
+    assert_eq(write.active_nodes(), 0)
+    assert_eq(write.active_owners(), 0)
+}
+
+fn test_foreign_graph_isolation(mut write: WriteCtx) {
+    let col = Collection[i64, UserFields].create(write)
+    let item = col.insert(write, 1, |w: WriteCtx| make_user(w, "A", true, 1)) ?? { assert(false); return }
+    assert(col.select(write, Some(1)))
+
+    let mut other = ReactiveGraph.create()
+    other.with_write(|foreign: WriteCtx| {
+        assert(!col.is_live(foreign))
+        assert(col.insert(foreign, 2, |w: WriteCtx| make_user(w, "F", false, 0)).is_none())
+        assert(!col.remove(foreign, 1))
+        assert(!col.select(foreign, Some(1)))
+        assert(!item.is_live(foreign))
+        col.destroy(foreign)
+    })
+    other.destroy()
+
+    assert(col.is_live(write))
+    assert(col.contains(1))
+    col.destroy(write)
+
+    let sel = Selection[i64].create(write)
+    assert(sel.select(write, Some(5)))
+    let mut other2 = ReactiveGraph.create()
+    other2.with_write(|foreign: WriteCtx| {
+        assert(!sel.is_live(foreign))
+        assert(!sel.select(foreign, Some(5)))
+        sel.destroy(foreign)
+    })
+    other2.destroy()
+    assert(sel.is_live(write))
+    sel.destroy(write)
+}
+
+fn test_collection_selection_and_variable_list_sync(mut write: WriteCtx) {
+    let col = Collection[i64, UserFields].create(write)
+    let _ = col.insert(write, 11, |w: WriteCtx| make_user(w, "One", true, 1)) ?? { assert(false); return }
+    let _ = col.insert(write, 22, |w: WriteCtx| make_user(w, "Two", true, 2)) ?? { assert(false); return }
+    let _ = col.insert(write, 33, |w: WriteCtx| make_user(w, "Three", false, 3)) ?? { assert(false); return }
+
+    let selected_box = UnsafeCell[i64].new(-1)
+    let col_box = UnsafeCell[Collection[i64, UserFields]].new(col)
+    let watch = write.push_owner()
+    let sel_memo = write.create_memo(|track: TrackCtx, _c: i64| -> i64 {
+        return col_box.get().selected_key(track) ?? 0
+    }, 0)
+    let _ = write.bind_i64(
+        BindingSource.Memo(sel_memo), 1, 0, DIRTY_PAINT,
+        |_s: BindingSlot, v: i64, _c: i64| { selected_box.set(v) }, 0,
+    )
+    assert(col.select(write, Some(22)))
+    assert(write.flush_frame())
+    assert_eq(selected_box.get(), 22)
+
+    // Removing selected key clears selection to 0 (None).
+    assert(col.remove(write, 22))
+    assert(write.flush_frame())
+    assert_eq(selected_box.get(), 0)
+
+    // Sync to VariableVirtualList, customize height by key, then mutate & resync!
+    let vlist = VariableVirtualList.create(0, 40.0, 640.0, 240.0, 40.0, 8, ScrollAnchorMode.FreeScroll { scroll_y: 0.0 })
+    defer vlist.destroy()
+    col.sync_virtual_list(vlist, |k: i64| builtin.lossy_to[u64](k), 40.0)
+    assert_eq(vlist.len(), 2)
+    assert_eq(vlist.item_key(0) ?? 0, 11)
+    assert_eq(vlist.item_key(1) ?? 0, 33)
+
+    let _ = vlist.update_height_by_key(33, 120.0)
+    let slots0 = vlist.recycle_slots()
+    assert(slots0.index_get(0).rebound)
+    assert(slots0.index_get(1).rebound)
+    assert_eq(slots0.index_get(0).item_key, 11)
+
+    // Remove 11 -> 33 shifts to index 0, keeping its 120.0 height AND triggering rebound == true!
+    assert(col.remove(write, 11))
+    col.sync_virtual_list(vlist, |k: i64| builtin.lossy_to[u64](k), 40.0)
+    assert_eq(vlist.len(), 1)
+    assert_eq(vlist.item_key(0) ?? 0, 33)
+    assert(vlist.item_height(0) > 119.0 && vlist.item_height(0) < 121.0)
+    let slots1 = vlist.recycle_slots()
+    assert(slots1.index_get(0).rebound)
+    assert_eq(slots1.index_get(0).item_key, 33)
+
+    // Direct VariableVirtualList keyed ops
+    assert_eq(vlist.insert_item_at(0, 44, 60.0), 0)
+    assert_eq(vlist.len(), 2)
+    assert_eq(vlist.item_key(0) ?? 0, 44)
+    assert(vlist.move_key_to(33, 0))
+    assert_eq(vlist.item_key(0) ?? 0, 33)
+    assert(vlist.remove_by_key(44))
+    assert_eq(vlist.len(), 1)
+    assert(vlist.build_scroll_update_mount_batch().is_some())
+
+    // Reentrant insert inside project callback: duplicate key rolls back cleanly
+    let outer_re = col.insert(write, 99, |w: WriteCtx| -> UserFields {
+        let f = make_user(w, "Outer", false, 1)
+        assert(col.insert(w, 99, |w2: WriteCtx| make_user(w2, "Inner", true, 2)).is_some())
+        return f
+    })
+    assert(outer_re.is_none())
+    assert(col.contains(99))
+    let inner_fields = col.fields_of(99) ?? { assert(false); return }
+    assert_eq(inner_fields.score.peek_write(write) ?? -1, 2)
+
+    assert(write.dispose_owner(watch))
+    col.destroy(write)
+    assert_eq(write.active_nodes(), 0)
+    assert_eq(write.active_owners(), 0)
+}
+
+fn test_store_vec_extensions(mut write: WriteCtx) {
+    let vec = StoreVec[i64, UserFields].create(write)
+    assert(vec.insert_at(write, 0, 10, |w: WriteCtx| make_user(w, "A", true, 1)).is_some())
+    assert(vec.insert_at(write, 0, 20, |w: WriteCtx| make_user(w, "B", false, 2)).is_some())
+    assert_eq(vec.index_of_key(20) ?? -1, 0)
+    let tok10 = vec.token_of(10) ?? -1
+    assert(tok10 > 0)
+    assert(vec.row_if_token(10, tok10).is_some())
+    assert(vec.replace(write, 10, |w: WriteCtx| make_user(w, "A2", true, 99)).is_some())
+    let tok10_new = vec.token_of(10) ?? -1
+    assert(tok10_new > tok10)
+    assert(vec.row_if_token(10, tok10).is_none())
+    assert(vec.row_if_token(10, tok10_new).is_some())
+    assert(vec.select(write, Some(10)))
+    assert_eq(vec.peek_selected_key(write) ?? -1, 10)
+    assert_eq(vec.clear(write), 2)
+    assert_eq(vec.len(), 0)
+    vec.destroy(write)
+    assert_eq(write.active_nodes(), 0)
+}
+
+fn main() {
+    let arena = ArenaMgr.create(ByteSize.b(2097152))
+    defer { arena.destroy() }
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(test_collection_generation_and_aba)
+        graph.with_write(test_per_item_updates_zero_list_invalidation)
+        graph.with_write(test_selection_sugar_sparse_and_retire)
+        graph.with_write(test_owner_subtree_collection)
+        graph.with_write(test_owner_subtree_selection_and_store_vec)
+        graph.with_write(test_foreign_graph_isolation)
+        graph.with_write(test_collection_selection_and_variable_list_sync)
+        graph.with_write(test_store_vec_extensions)
+        graph.destroy()
+    }
+}

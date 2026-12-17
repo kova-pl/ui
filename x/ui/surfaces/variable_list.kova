@@ -6,7 +6,7 @@
 package x.ui.surfaces.variable_list
 
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import std.collections.{HashMap, Vec}
 import std.mem.{ArenaMgr, ArenaRef, ByteSize}
 import x.ui.effects.{io}
 import x.ui.surfaces.sum_tree.{SumTree}
@@ -153,8 +153,10 @@ fn vl_emit_composite_op(mut b: Bytes, node_id: u32, tx: f32, ty: f32, opacity: f
 // us layout: [0] anchor_kind, [1] pinned_key, [2] root_node_id, [3] slot_base_node_id, [4] slot_cap, [5] rebind_count
 struct VariableVirtualListInner {
     tree: SumTree,
+    retired_trees: Vec[SumTree],
     keys: Vec[u64],
     slot_assigned: Vec[i64],
+    slot_keys: Vec[u64],
     fs: Vec[f32],
     us: Vec[u64],
     alive: bool,
@@ -186,9 +188,11 @@ impl VariableVirtualListInner {
         let one_u32: u32 = 1
         let scap: u32 = if slot_cap == 0 { builtin.lossy_to[u32](32) } else if slot_cap < one_u32 { one_u32 } else { slot_cap }
         let mut slot_assigned = Vec[i64].with_capacity(builtin.to[i64](scap))
+        let mut slot_keys = Vec[u64].with_capacity(builtin.to[i64](scap))
         let mut s: u32 = 0
         while s < scap {
             slot_assigned.push(-1)
+            slot_keys.push(0)
             s = s + one_u32
         }
         let mut ak: u64 = 2
@@ -230,8 +234,10 @@ impl VariableVirtualListInner {
         let mut vlist = VariableVirtualListInner {
             alive: true,
             tree: tree,
+            retired_trees: Vec[SumTree].new(),
             keys: move keys,
             slot_assigned: move slot_assigned,
+            slot_keys: move slot_keys,
             fs: move fs,
             us: move us,
         }
@@ -344,6 +350,27 @@ impl VariableVirtualListInner {
         return delta
     }
 
+    @io
+    fn rebuild_tree(mut self, heights: []f32) -> void {
+        let old_tree = self.tree
+        let next_tree = SumTree.create(0, 0.0)
+        let n = heights.len()
+        let mut i: i64 = 0
+        while i < n {
+            let _ = next_tree.push_height(heights[i])
+            i = i + 1
+        }
+        self.retired_trees.push(old_tree)
+        self.tree = next_tree
+    }
+
+    @io
+    fn update_height_by_key(mut self, item_key: u64, new_height: f32) -> f32 {
+        let idx = vl_find_key_index(self.keys.as_slice(), item_key)
+        if idx < 0 { return 0.0 }
+        return self.update_item_height(idx, new_height)
+    }
+
     /// Appends a new item `(key, height)` and sticks to bottom when `FollowBottom` is active.
     @io
     fn append_item(mut self, item_key: u64, height: f32) -> i64 {
@@ -351,6 +378,112 @@ impl VariableVirtualListInner {
         self.keys.push({ let __cp = item_key; __cp })
         self.reconcile_anchor_scroll()
         return idx
+    }
+
+    @io
+    fn insert_item_at(mut self, index: i64, item_key: u64, height: f32) -> i64 {
+        let n = self.keys.len()
+        let clamped = if index < 0 { 0 } else if index > n { n } else { index }
+        if clamped == n {
+            return self.append_item(item_key, height)
+        }
+        let mut heights = Vec[f32].with_capacity(n + 1)
+        let mut i: i64 = 0
+        while i < clamped {
+            heights.push(self.tree.height_at(i))
+            i = i + 1
+        }
+        heights.push({ let __cp = height; __cp })
+        while i < n {
+            heights.push(self.tree.height_at(i))
+            i = i + 1
+        }
+        assert(self.keys.insert(clamped, { let __cp = item_key; __cp }).is_ok())
+        self.rebuild_tree(heights.as_slice())
+        self.reconcile_anchor_scroll()
+        return clamped
+    }
+
+    @io
+    fn remove_by_key(mut self, item_key: u64) -> bool {
+        let n = self.keys.len()
+        let idx = vl_find_key_index(self.keys.as_slice(), item_key)
+        if idx < 0 { return false }
+        if self.us.index_get(0) == 1 && self.us.index_get(1) == item_key {
+            if n <= 1 {
+                let _ = self.us.set(0, 2)
+                let _ = self.us.set(1, 0)
+            } else if idx + 1 < n {
+                let _ = self.us.set(1, self.keys.index_get(idx + 1))
+            } else {
+                let _ = self.us.set(1, self.keys.index_get(idx - 1))
+            }
+        }
+        let mut heights = Vec[f32].with_capacity(if n > 1 { n - 1 } else { 1 })
+        let mut i: i64 = 0
+        while i < n {
+            if i != idx {
+                heights.push(self.tree.height_at(i))
+            }
+            i = i + 1
+        }
+        let _ = self.keys.remove(idx)
+        self.rebuild_tree(heights.as_slice())
+        self.reconcile_anchor_scroll()
+        return true
+    }
+
+    @io
+    fn move_key_to(mut self, item_key: u64, to_index: i64) -> bool {
+        let n = self.keys.len()
+        if to_index < 0 || to_index >= n { return false }
+        let from = vl_find_key_index(self.keys.as_slice(), item_key)
+        if from < 0 || from == to_index { return false }
+        let mut heights = Vec[f32].with_capacity(n)
+        let mut i: i64 = 0
+        while i < n {
+            heights.push(self.tree.height_at(i))
+            i = i + 1
+        }
+        let moved_key = self.keys.index_get(from)
+        let moved_h = heights.index_get(from)
+        let step = if from < to_index { 1 } else { -1 }
+        let mut cursor = from
+        while cursor != to_index {
+            let _ = self.keys.set(cursor, self.keys.index_get(cursor + step))
+            let _ = heights.set(cursor, heights.index_get(cursor + step))
+            cursor += step
+        }
+        let _ = self.keys.set(to_index, moved_key)
+        let _ = heights.set(to_index, moved_h)
+        self.rebuild_tree(heights.as_slice())
+        self.reconcile_anchor_scroll()
+        return true
+    }
+
+    @io
+    fn sync_keyed_items(mut self, keys: []u64, default_height: f32) -> void {
+        let old_n = self.keys.len()
+        let mut old_heights = HashMap[u64, f32].new()
+        let mut i: i64 = 0
+        while i < old_n {
+            let _ = old_heights.insert(self.keys.index_get(i), self.tree.height_at(i))
+            i = i + 1
+        }
+        let new_n = keys.len()
+        let mut next_keys = Vec[u64].with_capacity(if new_n > 0 { new_n } else { 1 })
+        let mut next_heights = Vec[f32].with_capacity(if new_n > 0 { new_n } else { 1 })
+        i = 0
+        while i < new_n {
+            let k = keys[i]
+            let h = if let Some(prev_h) = old_heights.get(k) { prev_h[0] } else { default_height }
+            next_keys.push({ let __cp = k; __cp })
+            next_heights.push({ let __cp = h; __cp })
+            i = i + 1
+        }
+        self.keys = move next_keys
+        self.rebuild_tree(next_heights.as_slice())
+        self.reconcile_anchor_scroll()
     }
 
     /// Prepends history items at index 0 while maintaining `PinItemOffset` / visual stability.
@@ -500,10 +633,13 @@ impl VariableVirtualListInner {
         while idx < rng.end_index {
             let slot_i = idx % scap_i64
             let slot_u32 = builtin.lossy_to[u32](slot_i)
+            let cur_key = self.keys.index_get(idx)
             let prev_item = self.slot_assigned.index_get(slot_i)
-            let rebound = prev_item != idx
+            let prev_key = self.slot_keys.index_get(slot_i)
+            let rebound = prev_item != idx || prev_key != cur_key
             if rebound {
                 let _ = self.slot_assigned.set(slot_i, { let __cp = idx; __cp })
+                let _ = self.slot_keys.set(slot_i, { let __cp = cur_key; __cp })
                 rebinds = rebinds + 1
             }
             let h = self.tree.height_at(idx)
@@ -512,7 +648,7 @@ impl VariableVirtualListInner {
                 slot_index: slot_u32,
                 node_id: slot_base + slot_u32,
                 item_index: idx,
-                item_key: self.keys.index_get(idx),
+                item_key: cur_key,
                 top_y: cur_y,
                 visual_y: cur_y - sy,
                 height: h,
@@ -636,7 +772,19 @@ impl VariableVirtualList {
         if builtin.addr(p) != 0 {
             if unsafe { (*p).try_begin_destroy() } {
                 let tree = unsafe { (*p).tree }
+                let mut retired_count = unsafe { (*p).retired_trees.len() }
+                let mut retired = Vec[SumTree].with_capacity(if retired_count > 0 { retired_count } else { 1 })
+                let mut i: i64 = 0
+                while i < retired_count {
+                    retired.push(unsafe { (*p).retired_trees.index_get(i) })
+                    i = i + 1
+                }
                 builtin.drop_in_place[VariableVirtualListInner](unsafe { *p })
+                i = 0
+                while i < retired_count {
+                    retired.index_get(i).destroy()
+                    i = i + 1
+                }
                 tree.destroy()
                 self.arena.destroy()
             }
@@ -715,8 +863,33 @@ impl VariableVirtualList {
     }
 
     @io
+    pub fn update_height_by_key(self, item_key: u64, new_height: f32) -> f32 {
+        return unsafe { (*self.raw_ptr).update_height_by_key(item_key, new_height) }
+    }
+
+    @io
     pub fn append_item(self, item_key: u64, height: f32) -> i64 {
         return unsafe { (*self.raw_ptr).append_item(item_key, height) }
+    }
+
+    @io
+    pub fn insert_item_at(self, index: i64, item_key: u64, height: f32) -> i64 {
+        return unsafe { (*self.raw_ptr).insert_item_at(index, item_key, height) }
+    }
+
+    @io
+    pub fn remove_by_key(self, item_key: u64) -> bool {
+        return unsafe { (*self.raw_ptr).remove_by_key(item_key) }
+    }
+
+    @io
+    pub fn move_key_to(self, item_key: u64, to_index: i64) -> bool {
+        return unsafe { (*self.raw_ptr).move_key_to(item_key, to_index) }
+    }
+
+    @io
+    pub fn sync_keyed_items(self, keys: []u64, default_height: f32) -> void {
+        unsafe { (*self.raw_ptr).sync_keyed_items(keys, default_height) }
     }
 
     @io
