@@ -4,6 +4,7 @@
 package tests.pure_kova.test_cdp_dev_host
 
 import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize}
 import std.process.{exit}
 import std.text.{byte_at, byte_len}
 import x.dev.cdp_handlers.{
@@ -24,12 +25,19 @@ import x.dev.fast_refresh.{
 }
 import x.dev.ws_http.{
     WsFrameStatus, append_ws_masked_frame, compute_websocket_accept_key,
-    decode_websocket_frame_raw, extract_query_param, i64_to_str, jdoc_parse, rawbuf_append_str,
+    decode_websocket_frame_raw, extract_query_param, i64_to_str, jdoc_parse, json_quote, rawbuf_append_str,
     rawbuf_free, rawbuf_new, sha256_hex_ptr, split_lines_keep_empty, str_contains,
     try_parse_http_from_rawbuf, url_decode,
 }
 import x.pal.sys.{
-    alloc_cstr, kova_pal_calloc, kova_pal_free, sb_byte, sb_finish, sb_new, sb_str, slice_bytes_exact,
+    alloc_cstr, fs_remove_all, kova_pal_calloc, kova_pal_free, sb_byte, sb_finish, sb_new, sb_str, slice_bytes_exact,
+}
+
+import x.tooling.lowerer_emit.{emit_publish_kview}
+import x.tooling.fmt.{make_scratch_dir}
+import x.view_backend.view_hir.{PRIM_VIEW, ViewNode, ViewTemplate, new_view_hir_unit, new_view_node, sha256_hex_vec}
+import x.view_backend.kview_wire.{
+    compute_state_layout_fingerprint, encode_kview_module_default, make_target_abi_id,
 }
 
 fn tcdh_assert(cond: bool, label: String) -> void {
@@ -307,10 +315,12 @@ fn tcdh_send_rpc(
 }
 
 fn tcdh_test_router_and_all_cdp_handlers() -> void {
-    let session = dev_session_new("wt_purekova_01", "/tmp/wt_purekova_01", "PureKovaApp", HostBackendKind.Gtk4)
+    let root = make_scratch_dir("")
+    defer { let _ = fs_remove_all(root) }
+    let session = dev_session_new("wt_purekova_01", root, "PureKovaApp", HostBackendKind.Gtk4)
     let mut cfg = default_launch_config()
     cfg.worktree_id = "wt_purekova_01"
-    cfg.worktree_root = "/tmp/wt_purekova_01"
+    cfg.worktree_root = root
     cfg.application_run_id = "run_purekova_0001"
     cfg.source_revision = "rev_init_001"
     cfg.build_identity = "bld_init_001"
@@ -320,7 +330,7 @@ fn tcdh_test_router_and_all_cdp_handlers() -> void {
     cfg.pid = 4242
     cfg.start_time_ns = 1000000000
     cfg.run_token = "tok_purekova_01"
-    cfg.profile_dir = "/tmp/wt_purekova_01/.profile/run_purekova_0001"
+    cfg.profile_dir = root + "/.profile/run_purekova_0001"
 
     match session.launch(cfg) {
         Ok(_) => {},
@@ -466,9 +476,39 @@ fn tcdh_test_router_and_all_cdp_handlers() -> void {
         "{\"batchId\":\"b1\",\"declaredFiles\":[\"app/a.kova\",\"app/b.kova\"],\"inlineFiles\":[{\"relativePath\":\"app/a.kova\",\"content\":\"fn a() {}\"},{\"relativePath\":\"app/b.kova\",\"content\":\"fn b() {}\"}],\"isCheckpoint\":true}",
     )
     tcdh_assert(str_contains(sub_reply, "\"stage\":\"submitted\""), "edit-batch submitted")
-    let comp_reply = tcdh_send_rpc(
+    let rejected = tcdh_send_rpc(
         router, ctrl_cid, 15, ctrl_sid, "KovaDev.completeEditBatchArtifact",
         "{\"batchSeq\":1,\"compileOk\":true,\"compileMs\":4.5}",
+    )
+    tcdh_assert(
+        str_contains(rejected, "MISSING_KVIEW") && str_contains(rejected, "\"frameRefreshed\":false"),
+        "compileOk alone cannot publish a frame",
+    )
+
+    let mut unit = new_view_hir_unit()
+    unit.view_id = 1
+    unit.module = "app.cdp"
+    unit.fn_name = "BatchView"
+    unit.target_abi_id = make_target_abi_id(builtin.lossy_to[u8](sizeof[usize]()))
+    unit.state_layout_fingerprint = compute_state_layout_fingerprint(unit.target_abi_id, unit.field_imports)
+    let mut nodes = Vec[ViewNode].new()
+    nodes.push(new_view_node(0, PRIM_VIEW))
+    unit.templates.push(ViewTemplate { template_id: 0, nodes: move nodes })
+    let wire = encode_kview_module_default(unit) catch err {
+        tcdh_assert(false, "encode KView: " + err)
+        return
+    }
+    let digest = sha256_hex_vec(wire)
+    let path = root + "/batch.kview"
+    let published = emit_publish_kview(path, move wire) catch err {
+        tcdh_assert(false, "publish KView: " + err)
+        return
+    }
+    tcdh_assert(published, "publish KVW1 fixture")
+    let comp_reply = tcdh_send_rpc(
+        router, ctrl_cid, 16, ctrl_sid, "KovaDev.completeEditBatchArtifact",
+        "{\"batchSeq\":1,\"compileOk\":true,\"compileMs\":4.5,\"writableOutputPath\":" +
+        json_quote(path) + ",\"artifactSha256\":" + json_quote(digest) + "}",
     )
     tcdh_assert(
         str_contains(comp_reply, "\"stage\":\"artifact_ready\"") &&
@@ -476,7 +516,7 @@ fn tcdh_test_router_and_all_cdp_handlers() -> void {
         "compile completion does not falsely claim frameRefreshed",
     )
     let load_reply = tcdh_send_rpc(
-        router, ctrl_cid, 16, ctrl_sid, "KovaDev.loadReadyEditBatches",
+        router, ctrl_cid, 17, ctrl_sid, "KovaDev.loadReadyEditBatches",
         "{\"composeFrame\":true}",
     )
     tcdh_assert(
@@ -495,7 +535,11 @@ fn tcdh_run_all() -> void {
     tcdh_test_byte_slicing()
     tcdh_test_ws_http_and_json()
     tcdh_test_fast_refresh_and_lifecycle_adapter()
-    tcdh_test_router_and_all_cdp_handlers()
+    let arena = ArenaMgr.new(ByteSize.b(536870912))
+    defer arena.destroy()
+    with (mem: arena) {
+        tcdh_test_router_and_all_cdp_handlers()
+    }
     println("[PASS] test_cdp_dev_host.kova: all Pure-Kova CDP & Dev-Host checks passed")
 }
 
