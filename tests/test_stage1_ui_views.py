@@ -301,6 +301,24 @@ fn intrinsic_row() -> UiNode {
     }
 
 
+def theme_import(slot):
+    # FNV-1a 64 of x.ui.ThemeSlot. Each slot contains one RGBA u32.
+    return {"owner_type_id": 13696243921683907190, "field_id": slot,
+            "codec_id": 4, "offset": 4 * (slot - 1), "align": 4, "width": 4}
+
+
+def assert_bindings(node, expected):
+    bindings = []
+    for binding in node["rx_bindings"]:
+        read, = binding["expression"]
+        bindings.append((binding["property_id"], read["op"], read["import_idx"]))
+    assert bindings == expected, bindings
+
+
+DEFAULT_THEME = [(4, 1, 0), (6, 1, 0)]
+DEFAULT_TEXT_THEME = DEFAULT_THEME + [(5, 1, 1)]
+
+
 def check_color_tokens(temp):
     source = temp / "colors.kova"
     source.write_text("""import x.ui
@@ -318,16 +336,27 @@ fn colors() -> UiNode {
 }
 """)
     unit, = emit_view(source, temp / "colors.jsonl")
-    _, default, accent = unit["templates"][0]["nodes"]
-    for node, expected in [(default, 0x172033FF), (accent, 0x2563EBFF)]:
-        color, = [p["value"] for p in node["props"] if p["property_id"] == 5]
-        assert color == {"codec_id": 4, "bits": expected, "text": ""}
-    style = unit["style_constants"][accent["style_idx"]]["props"]
-    colors = {p["property_id"]: p["value"] for p in style if p["property_id"] in (4, 6)}
-    assert colors == {
-        4: {"codec_id": 4, "bits": 0x2563EBFF, "text": ""},
-        6: {"codec_id": 4, "bits": 0xDCE2ECFF, "text": ""},
-    }
+    root, default, accent = unit["templates"][0]["nodes"]
+    assert unit["field_imports"] == [theme_import(i) for i in (1, 2, 7, 6)]
+    assert_bindings(root, DEFAULT_THEME)
+    assert_bindings(default, DEFAULT_TEXT_THEME)
+    assert_bindings(accent, [(4, 1, 2), (6, 1, 3), (5, 1, 2)])
+    for node in (default, accent):
+        style = unit["style_constants"][node["style_idx"]]["props"]
+        assert not any(p["property_id"] in (4, 5, 6) for p in node["props"] + style)
+
+    # Verify the runtime colors too, without requiring the compiler to hard-code Light.
+    palette = temp / "palette.kova"
+    palette.write_text("""import x.ui.theme.palette.{palette_resolve_slot_rgba}
+fn main() -> i64 {
+    assert_eq(palette_resolve_slot_rgba(2, false) ?? 0, 0x172033ff)
+    assert_eq(palette_resolve_slot_rgba(7, false) ?? 0, 0x2563ebff)
+    assert_eq(palette_resolve_slot_rgba(6, false) ?? 0, 0xdce2ecff)
+    assert_eq(palette_resolve_slot_rgba(7, true) ?? 0, 0x93c5fdff)
+    return 0
+}
+""")
+    compile_source("run", palette)
 
 
 def check_call_spans(temp):
@@ -657,7 +686,9 @@ fn first_frame() -> UiNode {
     grid = {p["property_id"]: p["value"] for p in unit["style_constants"][root["style_idx"]]["props"]}
     assert grid[33]["bits"] == 2 and grid[44]["text"] == "40px auto 1fr"
     assert struct.unpack("<f", struct.pack("<I", grid[10]["bits"])) == (160,)
-    assert not label["rx_bindings"]
+    assert unit["field_imports"] == [theme_import(i) for i in (1, 2)]
+    assert_bindings(root, DEFAULT_THEME)
+    assert_bindings(label, DEFAULT_TEXT_THEME)
     assert any(p["property_id"] == 9 and p["value"]["text"] == "Count: 00" for p in label["props"])
     numeric = unit["style_constants"][label["style_idx"]]["props"]
     assert any(p["property_id"] == 43 and p["value"]["bits"] == 1 for p in numeric)
