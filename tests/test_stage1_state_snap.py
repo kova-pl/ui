@@ -138,7 +138,10 @@ struct Outer {
 def check_annotation():
     document = json.loads(kova("ui", "check", FIXTURES / "ui_state_snap_target_neg.kova",
                                "--format=json", expected=1))
-    assert {d["code"] for d in document["diagnostics"]} == {"E0801"}
+    assert document["checked"] == document["failed"] == 1
+    target, = document["targets"]
+    assert target["status"] == "fail"
+    assert {d["code"] for d in target["diagnostics"]} == {"E0801"}
     document = json.loads(kova("check", FIXTURES / "core_i5_pos_view_local.kova", "--emit-sema-json"))
     assert "ui_state_schemas" not in document and "state_layout_fingerprint" not in document
 
