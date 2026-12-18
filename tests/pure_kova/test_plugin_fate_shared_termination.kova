@@ -1,0 +1,547 @@
+//! Dedicated regression tests for fate-shared host termination enforcement
+//! across all execution paths in `ContributionRegistry` (PR-04 / R4-06).
+
+package tests.pure_kova.test_plugin_fate_shared_termination
+
+import std.collections.{Vec}
+import x.app.plugin.lifecycle.{PluginManifest}
+import x.app.plugin.mcp_gate.{McpToolSpec}
+import x.app.plugin.permission.{DelegationChain, Principal}
+import x.app.plugin.registry.{ContributionRegistry, ContributionSpec}
+import x.app.plugin.types.{
+    ClientTarget,
+    ContributionKind,
+    HostCompat,
+    IsolationMode,
+    LifecycleState,
+    PluginError,
+    RenderSurfaceKind,
+    RuntimeKind,
+    SemVer,
+    UpdateBudget,
+}
+import x.app.plugin.view_model.{DeclarativeViewModel, ViewNode}
+
+fn sv(maj: i64, min: i64, pat: i64) -> SemVer {
+    return SemVer { major: maj, minor: min, patch: pat }
+}
+
+fn default_budget() -> UpdateBudget {
+    return UpdateBudget {
+        max_tree_depth: 4,
+        max_node_count: 8,
+        max_payload_bytes: 2048,
+        max_updates_per_window: 5,
+    }
+}
+
+fn default_compat() -> HostCompat {
+    return HostCompat {
+        min_host: sv(0, 4, 0),
+        max_host: sv(1, 0, 0),
+        abi_version: 1,
+    }
+}
+
+fn vec1(a: String) -> Vec[String] {
+    let mut v = Vec[String].new()
+    v.push(a)
+    return v
+}
+
+fn vec2(a: String, b: String) -> Vec[String] {
+    let mut v = Vec[String].new()
+    v.push(a)
+    v.push(b)
+    return v
+}
+
+fn vec3(a: String, b: String, c: String) -> Vec[String] {
+    let mut v = Vec[String].new()
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    return v
+}
+
+fn single_chain(id: String, move scopes: Vec[String]) -> DelegationChain {
+    let mut hops = Vec[Principal].new()
+    hops.push(Principal { id: id, scopes: move scopes })
+    return DelegationChain { hops: move hops }
+}
+
+fn make_manifest(
+    plugin_id: String,
+    rt: RuntimeKind,
+    iso: IsolationMode,
+    fate_shared: bool,
+    move perms: Vec[String],
+    move mcp_tools: Vec[String],
+) -> PluginManifest {
+    return PluginManifest {
+        plugin_id: plugin_id,
+        version: sv(1, 0, 0),
+        schema_version: "kova.plugin.v1",
+        host_compat: default_compat(),
+        runtime_kind: rt,
+        isolation_mode: iso,
+        fate_shared: fate_shared,
+        declared_permissions: move perms,
+        declared_mcp_tools: move mcp_tools,
+        budget: default_budget(),
+    }
+}
+
+fn make_cmd(id: String, plugin_id: String, generation: i64, title: String, perm: String) -> ContributionSpec {
+    return ContributionSpec {
+        id: id,
+        plugin_id: plugin_id,
+        generation: generation,
+        kind: ContributionKind.Command,
+        title: title,
+        schema_version: "kova.contrib.v1",
+        required_permission: perm,
+        surface_kind: RenderSurfaceKind.DeclarativeStandard,
+        web_fallback: "",
+        unsupported_reason: "",
+        keybinding: "",
+        menu_group: "plugins",
+        view_model: None,
+    }
+}
+
+fn make_vm(contribution_id: String, plugin_id: String, generation: i64, title: String) -> DeclarativeViewModel {
+    let mut nodes = Vec[ViewNode].new()
+    nodes.push(ViewNode {
+        node_id: "root",
+        role: "panel",
+        label: title,
+        value: "ready",
+        action_id: contribution_id + ".refresh",
+        depth: 1,
+    })
+    return DeclarativeViewModel {
+        contribution_id: contribution_id,
+        plugin_id: plugin_id,
+        generation: generation,
+        title: title,
+        schema_version: "kova.vm.v1",
+        surface_kind: RenderSurfaceKind.DeclarativeStandard,
+        web_fallback: "",
+        unsupported_reason: "",
+        nodes: move nodes,
+        payload_bytes: 128,
+    }
+}
+
+fn make_inspector(
+    id: String,
+    plugin_id: String,
+    generation: i64,
+    title: String,
+    perm: String,
+) -> ContributionSpec {
+    let vm = make_vm(id, plugin_id, generation, title)
+    return ContributionSpec {
+        id: id,
+        plugin_id: plugin_id,
+        generation: generation,
+        kind: ContributionKind.Inspector,
+        title: title,
+        schema_version: "kova.contrib.v1",
+        required_permission: perm,
+        surface_kind: RenderSurfaceKind.DeclarativeStandard,
+        web_fallback: "",
+        unsupported_reason: "",
+        keybinding: "",
+        menu_group: "inspectors",
+        view_model: Some(move vm),
+    }
+}
+
+fn make_mcp_tool(tool_id: String, plugin_id: String, generation: i64) -> McpToolSpec {
+    return McpToolSpec {
+        tool_id: tool_id,
+        plugin_id: plugin_id,
+        generation: generation,
+        required_permission: "mcp.write",
+        is_write_capable: true,
+        description: "Test MCP tool",
+        schema_version: "kova.mcp.v1",
+    }
+}
+
+fn is_err_code[T](res: Result[T, PluginError], expected: PluginError) -> bool {
+    return match res {
+        Ok(_) => false,
+        Err(e) => e == expected,
+    }
+}
+
+/// 1. After a `TrustedInProcess` plugin crashes, all 8 execution entry points MUST reject
+///    operations with `Err(PluginError.FateSharedHostTerminated)` for both the crashed plugin
+///    and sibling plugins, without mutating state, generation, sessions, contributions, or MCP tools.
+fn test_fate_shared_crash_blocks_all_eight_paths_and_siblings() -> void {
+    let policy = vec3("ui.command.invoke", "ui.inspector.read", "mcp.write")
+    let allowlist = vec2("acme.sibling.tool_live", "acme.sibling.tool_after_crash")
+    let mut reg = ContributionRegistry.create(sv(0, 4, 5), 1, policy.clone(), move allowlist)
+
+    // TrustedInProcess (fate-shared) plugin
+    let trusted_m = make_manifest(
+        "acme.trusted",
+        RuntimeKind.Native,
+        IsolationMode.TrustedInProcess,
+        true,
+        policy.clone(),
+        vec1("acme.trusted.tool_after_crash"),
+    )
+    let _ = reg.register_plugin(move trusted_m) catch { assert_msg(false, "reg trusted"); return }
+    let _ = reg.activate_plugin("acme.trusted", policy.clone(), vec1("acme.trusted.tool_after_crash")) catch {
+        assert_msg(false, "act trusted")
+        return
+    }
+    assert(reg.register_contribution(make_inspector(
+        "acme.trusted.inspector",
+        "acme.trusted",
+        1,
+        "Trusted Inspector",
+        "ui.inspector.read",
+    )).is_ok())
+    assert(reg.open_view("acme.trusted.inspector", 1).is_ok())
+
+    // Active sibling plugin with an open view and a second unopened view
+    let sib_m = make_manifest(
+        "acme.sibling",
+        RuntimeKind.JsScript,
+        IsolationMode.Isolated,
+        false,
+        policy.clone(),
+        vec2("acme.sibling.tool_live", "acme.sibling.tool_after_crash"),
+    )
+    let _ = reg.register_plugin(move sib_m) catch { assert_msg(false, "reg sibling"); return }
+    let _ = reg.activate_plugin(
+        "acme.sibling",
+        policy.clone(),
+        vec2("acme.sibling.tool_live", "acme.sibling.tool_after_crash"),
+    ) catch {
+        assert_msg(false, "act sibling")
+        return
+    }
+    assert(reg.register_contribution(make_inspector(
+        "acme.sibling.open_panel",
+        "acme.sibling",
+        1,
+        "Sibling Open Panel",
+        "ui.inspector.read",
+    )).is_ok())
+    assert(reg.register_contribution(make_inspector(
+        "acme.sibling.closed_panel",
+        "acme.sibling",
+        1,
+        "Sibling Closed Panel",
+        "ui.inspector.read",
+    )).is_ok())
+    assert(reg.open_view("acme.sibling.open_panel", 1).is_ok())
+    assert(reg.register_mcp_tool(make_mcp_tool("acme.sibling.tool_live", "acme.sibling", 1)).is_ok())
+
+    // Discovered (not yet activated) sibling plugin to test activate_plugin / transition_plugin
+    let pending_m = make_manifest(
+        "acme.pending",
+        RuntimeKind.JsScript,
+        IsolationMode.Isolated,
+        false,
+        policy.clone(),
+        Vec[String].new(),
+    )
+    let _ = reg.register_plugin(move pending_m) catch { assert_msg(false, "reg pending"); return }
+
+    // Trigger fate-shared crash
+    let audit_before_crash = reg.audit_count()
+    assert(is_err_code(
+        reg.report_plugin_crash("acme.trusted", "in_process_abort"),
+        PluginError.FateSharedHostTerminated,
+    ))
+    assert(!reg.host_alive)
+    assert(reg.audit_count() > audit_before_crash)
+
+    // Snapshot state immediately after crash
+    let trusted_idx = reg.find_plugin_index("acme.trusted")
+    let sib_idx = reg.find_plugin_index("acme.sibling")
+    let pending_idx = reg.find_plugin_index("acme.pending")
+    assert(trusted_idx >= 0 && sib_idx >= 0 && pending_idx >= 0)
+    assert(reg.plugins.as_slice()[trusted_idx].host_compromised)
+    assert_eq(reg.plugin_generation("acme.trusted"), 1)
+    assert_eq(reg.plugin_generation("acme.sibling"), 1)
+    assert_eq(reg.plugin_generation("acme.pending"), 1)
+    let contrib_count_after_crash = reg.contributions.len()
+    let session_count_after_crash = reg.view_sessions.len()
+    let mcp_count_after_crash = reg.mcp_tools.len()
+    let sib_updates_after_crash = reg.plugins.as_slice()[sib_idx].updates_in_window
+    let audit_after_crash = reg.audit_count()
+
+    let chain = single_chain("user:alice", policy.clone())
+
+    // --- Check all 8 entry points on the crashed TrustedInProcess plugin ---
+
+    // 1. transition_plugin
+    assert(is_err_code(
+        reg.transition_plugin("acme.trusted", LifecycleState.Loaded),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // 2. activate_plugin
+    assert(is_err_code(
+        reg.activate_plugin("acme.trusted", policy.clone(), Vec[String].new()),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // 3. upgrade_plugin (MUST NOT clear host_compromised, bump generation, or reactivate)
+    let mut trusted_v2 = make_manifest(
+        "acme.trusted",
+        RuntimeKind.Native,
+        IsolationMode.TrustedInProcess,
+        true,
+        policy.clone(),
+        Vec[String].new(),
+    )
+    trusted_v2.version = sv(2, 0, 0)
+    assert(is_err_code(
+        reg.upgrade_plugin("acme.trusted", move trusted_v2, policy.clone(), Vec[String].new()),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // 4. open_view
+    assert(is_err_code(
+        reg.open_view("acme.trusted.inspector", 1),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // 5. update_view_model
+    assert(is_err_code(
+        reg.update_view_model(
+            "acme.trusted.inspector",
+            1,
+            make_vm("acme.trusted.inspector", "acme.trusted", 1, "Updated Trusted"),
+        ),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // 6. dispatch_view_action
+    assert(is_err_code(
+        reg.dispatch_view_action("acme.trusted.inspector", "refresh", 1, chain.hops.as_slice()),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // 7. deliver_callback
+    assert(is_err_code(
+        reg.deliver_callback("acme.trusted", 1, "cb.trusted.late"),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // 8. register_mcp_tool
+    assert(is_err_code(
+        reg.register_mcp_tool(make_mcp_tool("acme.trusted.tool_after_crash", "acme.trusted", 1)),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // --- Check all 8 entry points on sibling plugins in the same terminated host ---
+
+    // 1. transition_plugin (both active sibling and pending sibling)
+    assert(is_err_code(
+        reg.transition_plugin("acme.pending", LifecycleState.Verified),
+        PluginError.FateSharedHostTerminated,
+    ))
+    assert(is_err_code(
+        reg.transition_plugin("acme.sibling", LifecycleState.Draining),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // 2. activate_plugin (pending sibling cannot be activated)
+    assert(is_err_code(
+        reg.activate_plugin("acme.pending", policy.clone(), Vec[String].new()),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // 3. upgrade_plugin (active sibling cannot be upgraded)
+    let mut sib_v2 = make_manifest(
+        "acme.sibling",
+        RuntimeKind.JsScript,
+        IsolationMode.Isolated,
+        false,
+        policy.clone(),
+        Vec[String].new(),
+    )
+    sib_v2.version = sv(2, 0, 0)
+    assert(is_err_code(
+        reg.upgrade_plugin("acme.sibling", move sib_v2, policy.clone(), Vec[String].new()),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // 4. open_view (unopened sibling panel cannot open a new session)
+    assert(is_err_code(
+        reg.open_view("acme.sibling.closed_panel", 1),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // 5. update_view_model (already-open sibling panel cannot update view model)
+    assert(is_err_code(
+        reg.update_view_model(
+            "acme.sibling.open_panel",
+            1,
+            make_vm("acme.sibling.open_panel", "acme.sibling", 1, "Mutated Sibling"),
+        ),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // 6. dispatch_view_action (already-open sibling panel cannot dispatch actions)
+    assert(is_err_code(
+        reg.dispatch_view_action("acme.sibling.open_panel", "refresh", 1, chain.hops.as_slice()),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // 7. deliver_callback (active sibling cannot receive callbacks)
+    assert(is_err_code(
+        reg.deliver_callback("acme.sibling", 1, "cb.sibling.after_crash"),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // 8. register_mcp_tool (active sibling cannot register new MCP tools)
+    assert(is_err_code(
+        reg.register_mcp_tool(make_mcp_tool("acme.sibling.tool_after_crash", "acme.sibling", 1)),
+        PluginError.FateSharedHostTerminated,
+    ))
+
+    // --- Verify zero state mutation from any of the rejected operations ---
+    let trusted_state = reg.plugin_state("acme.trusted") ?? { assert_msg(false, "trusted state"); return }
+    assert(trusted_state == LifecycleState.Failed)
+    assert(reg.plugins.as_slice()[trusted_idx].host_compromised)
+    assert_eq(reg.plugin_generation("acme.trusted"), 1)
+
+    let pending_state = reg.plugin_state("acme.pending") ?? { assert_msg(false, "pending state"); return }
+    assert(pending_state == LifecycleState.Discovered)
+    assert_eq(reg.plugin_generation("acme.pending"), 1)
+
+    let sib_state = reg.plugin_state("acme.sibling") ?? { assert_msg(false, "sibling state"); return }
+    assert(sib_state == LifecycleState.Active)
+    assert_eq(reg.plugin_generation("acme.sibling"), 1)
+    assert_eq(reg.plugins.as_slice()[sib_idx].updates_in_window, sib_updates_after_crash)
+
+    assert_eq(reg.contributions.len(), contrib_count_after_crash)
+    assert_eq(reg.view_sessions.len(), session_count_after_crash)
+    assert_eq(reg.find_view_session_index("acme.sibling.closed_panel"), -1)
+    assert_eq(reg.mcp_tools.len(), mcp_count_after_crash)
+    assert_eq(reg.find_mcp_tool_index("acme.sibling.tool_after_crash"), -1)
+    assert_eq(reg.audit_count(), audit_after_crash)
+
+    // --- Verify read-only diagnostics and one-way resource cleanup remain available ---
+    assert_eq(reg.discover_contributions(ClientTarget.NativeDesktop, policy.as_slice()).len(), 0)
+    assert(reg.close_view("acme.sibling.open_panel").is_ok())
+    let sib_sidx = reg.find_view_session_index("acme.sibling.open_panel")
+    assert(sib_sidx >= 0 && !reg.view_sessions[sib_sidx].is_open)
+    assert(reg.disable_plugin("acme.sibling").is_ok())
+    let sib_stopped = reg.plugin_state("acme.sibling") ?? { assert_msg(false, "sib stopped"); return }
+    assert(sib_stopped == LifecycleState.Stopped)
+    assert(reg.audit_count() > audit_after_crash)
+}
+
+/// 2. An `Isolated` plugin crash MUST NOT terminate the host:
+///    - Sibling plugins continue working across execution paths.
+///    - The crashed `Isolated` plugin recovers with monotonically increasing generation.
+///    - Legal upgrades on the live host remain fully functional.
+fn test_isolated_crash_sibling_continuity_and_recovery() -> void {
+    let policy = vec3("ui.command.invoke", "ui.inspector.read", "mcp.write")
+    let allowlist = vec2("acme.sibling.tool_v1", "acme.isolated.tool_v2")
+    let mut reg = ContributionRegistry.create(sv(0, 4, 5), 1, policy.clone(), move allowlist)
+
+    let iso_m = make_manifest(
+        "acme.isolated",
+        RuntimeKind.JsScript,
+        IsolationMode.Isolated,
+        false,
+        policy.clone(),
+        vec1("acme.isolated.tool_v2"),
+    )
+    let sib_m = make_manifest(
+        "acme.sibling",
+        RuntimeKind.Native,
+        IsolationMode.Isolated,
+        false,
+        policy.clone(),
+        vec1("acme.sibling.tool_v1"),
+    )
+    let _ = reg.register_plugin(move iso_m) catch { assert_msg(false, "reg iso"); return }
+    let _ = reg.register_plugin(move sib_m) catch { assert_msg(false, "reg sib"); return }
+    let _ = reg.activate_plugin("acme.isolated", policy.clone(), vec1("acme.isolated.tool_v2")) catch {
+        assert_msg(false, "act iso")
+        return
+    }
+    let _ = reg.activate_plugin("acme.sibling", policy.clone(), vec1("acme.sibling.tool_v1")) catch {
+        assert_msg(false, "act sib")
+        return
+    }
+    assert(reg.register_contribution(make_inspector(
+        "acme.sibling.panel",
+        "acme.sibling",
+        1,
+        "Sibling Panel",
+        "ui.inspector.read",
+    )).is_ok())
+
+    // Crash the isolated plugin
+    assert(reg.report_plugin_crash("acme.isolated", "script_oom").is_ok())
+    assert(reg.host_alive)
+    let iso_failed = reg.plugin_state("acme.isolated") ?? { assert_msg(false, "iso failed"); return }
+    assert(iso_failed == LifecycleState.Failed)
+    assert_eq(reg.plugin_generation("acme.isolated"), 1)
+
+    // Sibling continues operating normally across view, callback, and MCP paths
+    let chain = single_chain("user:alice", policy.clone())
+    assert(reg.open_view("acme.sibling.panel", 1).is_ok())
+    assert(reg.update_view_model(
+        "acme.sibling.panel",
+        1,
+        make_vm("acme.sibling.panel", "acme.sibling", 1, "Sibling Updated"),
+    ).is_ok())
+    assert(reg.dispatch_view_action("acme.sibling.panel", "refresh", 1, chain.hops.as_slice()).is_ok())
+    assert(reg.deliver_callback("acme.sibling", 1, "cb.sib.ok").is_ok())
+    assert(reg.register_mcp_tool(make_mcp_tool("acme.sibling.tool_v1", "acme.sibling", 1)).is_ok())
+    assert(reg.invoke_mcp_tool("acme.sibling.tool_v1", 1, chain.hops.as_slice()).is_ok())
+
+    // Isolated plugin recovers successfully with monotonically incremented generation (1 -> 2)
+    let gen2 = reg.recover_isolated_plugin("acme.isolated", policy.clone(), vec1("acme.isolated.tool_v2")) catch {
+        assert_msg(false, "recover iso")
+        return
+    }
+    assert_eq(gen2, 2)
+    assert_eq(reg.plugin_generation("acme.isolated"), 2)
+    let iso_active = reg.plugin_state("acme.isolated") ?? { assert_msg(false, "iso active"); return }
+    assert(iso_active == LifecycleState.Active)
+    assert(reg.deliver_callback("acme.isolated", 2, "cb.iso.recovered").is_ok())
+    assert(reg.register_mcp_tool(make_mcp_tool("acme.isolated.tool_v2", "acme.isolated", 2)).is_ok())
+    assert(reg.invoke_mcp_tool("acme.isolated.tool_v2", 2, chain.hops.as_slice()).is_ok())
+
+    // Legal upgrade on live host still works (generation 2 -> 3)
+    let mut iso_v3 = make_manifest(
+        "acme.isolated",
+        RuntimeKind.JsScript,
+        IsolationMode.Isolated,
+        false,
+        policy.clone(),
+        Vec[String].new(),
+    )
+    iso_v3.version = sv(2, 0, 0)
+    let gen3 = reg.upgrade_plugin("acme.isolated", move iso_v3, policy.clone(), Vec[String].new()) catch {
+        assert_msg(false, "upgrade iso on live host")
+        return
+    }
+    assert_eq(gen3, 3)
+    assert_eq(reg.plugin_generation("acme.isolated"), 3)
+    assert(reg.register_contribution(make_cmd("acme.isolated.ping", "acme.isolated", 3, "Ping v3", "ui.command.invoke")).is_ok())
+    assert(reg.invoke_command("acme.isolated.ping", 3, chain.hops.as_slice()).is_ok())
+}
+
+fn main() -> void {
+    test_fate_shared_crash_blocks_all_eight_paths_and_siblings()
+    test_isolated_crash_sibling_continuity_and_recovery()
+    println("PR-04 fate-shared host termination tests: ALL PASSED")
+}
