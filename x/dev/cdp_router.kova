@@ -6,6 +6,7 @@
 package x.dev.cdp_router
 
 import std.collections.{HashMap, Vec}
+import std.sync.{Mutex}
 import std.text.{byte_at, byte_len}
 import x.dev.dev_session.{
     CDP_ERR_CAPABILITY_UNSUPPORTED, CDP_ERR_INVALID_REQUEST, CDP_ERR_METHOD_NOT_SUPPORTED,
@@ -16,7 +17,7 @@ import x.dev.ws_http.{
     JDoc, append_json_escaped, i64_to_str, jdoc_parse, json_quote, str_find, str_starts_with,
     u64_to_str,
 }
-import x.pal.sys.{kova_pal_calloc, slice_bytes_exact, sb_byte, sb_finish, sb_i64, sb_new, sb_str}
+import x.pal.sys.{slice_bytes_exact, sb_byte, sb_finish, sb_i64, sb_new, sb_str}
 
 pub struct CdpOutboundEvent {
     pub client_id: u64,
@@ -180,29 +181,6 @@ struct DetachListenerEntry {
 }
 
 
-fn __cr_mut_slice[T](data: i64, count: i64) -> []mut T {
-    let base = if count == 0 { 0 } else { data }
-    let words: [2]usize = [builtin.lossy_to[usize](base), builtin.lossy_to[usize](count)]
-    let header = words[0..2]
-    let address = unsafe { builtin.lossy_to[i64](builtin.addr(header.as_ptr())) }
-    return unsafe { ptr_load[[]mut T](address, 0) }
-}
-
-fn __alloc_CdpRouterCell() -> i64 {
-    let addr = builtin.lossy_to[i64](unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[CdpRouterCell]())) })
-    let mut s = __cr_mut_slice[CdpRouterCell](addr, 1)
-    s[0].next_client_id = 1
-    s[0].action_sequence = 0
-    s[0].clients = Vec[ClientRecord].new()
-    s[0].sessions = Vec[SessionRecord].new()
-    s[0].target_controllers = HashMap[String, String].new()
-    s[0].retired_sessions = HashMap[String, bool].new()
-    s[0].retired_targets = HashMap[String, bool].new()
-    s[0].domain_handlers = Vec[DomainHandlerEntry].new()
-    s[0].detach_listeners = Vec[DetachListenerEntry].new()
-    return addr
-}
-
 struct CdpRouterCell {
     next_client_id: u64,
     action_sequence: u64,
@@ -217,13 +195,23 @@ struct CdpRouterCell {
 
 pub struct CdpRouter {
     session: DevSession,
-    cell_addr: i64,
+    state: Mutex[Option[CdpRouterCell]],
 }
 
 @io
 pub fn cdp_router_new(session: DevSession) -> CdpRouter {
-    let cell_addr = __alloc_CdpRouterCell()
-    return CdpRouter { session: session, cell_addr: cell_addr }
+    let state = CdpRouterCell {
+        next_client_id: 1,
+        action_sequence: 0,
+        clients: Vec[ClientRecord].new(),
+        sessions: Vec[SessionRecord].new(),
+        target_controllers: HashMap[String, String].new(),
+        retired_sessions: HashMap[String, bool].new(),
+        retired_targets: HashMap[String, bool].new(),
+        domain_handlers: Vec[DomainHandlerEntry].new(),
+        detach_listeners: Vec[DetachListenerEntry].new(),
+    }
+    return CdpRouter { session: session, state: Mutex[Option[CdpRouterCell]].new(Some(move state)) }
 }
 
 fn find_client_idx(clients: []ClientRecord, client_id: u64) -> i64 {
@@ -336,18 +324,17 @@ fn notify_listeners(move listeners: Vec[DetachListenerEntry], move pairs: Vec[De
 }
 
 fn detach_sessions_for_target_in_cell(
-    cell_addr: i64,
+    mut st: CdpRouterCell,
     target_id: String,
     reason: String,
     mut out_events: Vec[CdpOutboundEvent],
     mut detached_pairs: Vec[DetachedSession],
 ) -> void {
-    let mut st = __cr_mut_slice[CdpRouterCell](cell_addr, 1)
-    let _ = st[0].target_controllers.remove({ let t = target_id; t })
+    let _ = st.target_controllers.remove({ let t = target_id; t })
     let mut to_remove = Vec[String].new()
     let mut i: i64 = 0
-    while i < st[0].sessions.len() {
-        let srec = st[0].sessions.index_get(i)
+    while i < st.sessions.len() {
+        let srec = st.sessions.index_get(i)
         if srec.target_id == target_id {
             to_remove.push(srec.cdp_session_id)
         }
@@ -358,44 +345,78 @@ fn detach_sessions_for_target_in_cell(
     let mut k: i64 = 0
     while k < to_remove.len() {
         let sid = to_remove.index_get(k)
-        let sidx = {
-            let ss = st[0].sessions.as_slice()
-            find_session_idx(ss, sid)
-        }
+        let sidx = st.find_session_idx(sid)
         if sidx >= 0 {
-            let srec = st[0].sessions.index_get(sidx)
+            let srec = st.sessions.index_get(sidx)
             let s_tid = srec.target_id
             let owner_cid = srec.owner_client_id
             let params = "{\"sessionId\":" + json_quote(sid) +
                          ",\"targetId\":" + json_quote(s_tid) +
                          ",\"reason\":" + json_quote(reason) + "}"
-            let cidx = {
-                let cs = st[0].clients.as_slice()
-                find_client_idx(cs, owner_cid)
-            }
+            let cidx = st.find_client_idx(owner_cid)
             if cidx >= 0 {
-                let next_owned = {
-                    let cs = st[0].clients.as_slice()
-                    remove_owned_session(cs[cidx].owned_sessions.as_slice(), sid)
-                }
-                {
-                    let mut cs_mut = st[0].clients.as_mut_slice()
-                    cs_mut[cidx].owned_sessions = move next_owned
-                }
+                st.remove_owned(cidx, sid)
                 out_events.push(CdpOutboundEvent {
                     client_id: owner_cid,
                     json_payload: format_cdp_session_event("Target.detachedFromTarget", "", params),
                 })
             }
-            let _ = st[0].retired_sessions.insert({ let s = sid; s }, true)
-            let _ = st[0].sessions.remove(sidx)
+            let _ = st.retired_sessions.insert({ let s = sid; s }, true)
+            let _ = st.sessions.remove(sidx)
             detached_pairs.push(DetachedSession { session_id: sid, target_id: s_tid })
         }
         k = k + 1
     }
 }
 
+impl CdpRouterCell {
+    fn find_session_idx(self, sid: String) -> i64 {
+        return find_session_idx(self.sessions.as_slice(), sid)
+    }
+
+    fn find_client_idx(self, id: u64) -> i64 {
+        return find_client_idx(self.clients.as_slice(), id)
+    }
+
+    fn format_target_info_for_window(self, id: String, window: WindowTarget) -> String {
+        return format_target_info_for_window(self.sessions.as_slice(), id, window)
+    }
+
+    fn default_session(self, index: i64) -> String {
+        let clients = self.clients.as_slice()
+        return clients[index].default_session_id
+    }
+
+    fn remove_owned(mut self, index: i64, sid: String) -> void {
+        let mut client = self.clients.remove(index) ?? { return }
+        let next = remove_owned_session(client.owned_sessions.as_slice(), sid)
+        client.owned_sessions = move next
+        let restored = self.clients.insert_reserved(index, move client)
+        assert_msg(restored.is_ok(), "missing client slot")
+    }
+}
+
 impl CdpRouter {
+    // Publish the updated state before invoking listeners or domain handlers
+    // so a nested router operation sees all changes made so far.
+    @io
+    fn take_state(self) -> CdpRouterCell {
+        let empty: Option[CdpRouterCell] = None
+        let value = self.state.replace(move empty)
+        match move value {
+            Some(move state) => { return move state },
+            None => {
+                assert_msg(false, "concurrent CdpRouter operation")
+                return self.take_state()
+            },
+        }
+    }
+
+    @io
+    fn restore(self, move state: CdpRouterCell) -> void {
+        self.state.set(Some(move state))
+    }
+
     pub fn dev_session(self) -> DevSession {
         return self.session
     }
@@ -406,45 +427,61 @@ impl CdpRouter {
         domain_prefix: String,
         handler: fn(DevSession, CdpRouter, CdpDomainDispatchContext) -> CdpDomainHandlerResult,
     ) -> void {
-        let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-        st[0].domain_handlers.push(DomainHandlerEntry {
+        let mut st = self.take_state()
+        st.domain_handlers.push(DomainHandlerEntry {
             domain_prefix: domain_prefix,
             invoke: handler,
         })
+        self.restore(move st)
     }
 
     @io
     pub fn register_session_detach_listener(self, listener: fn(String, String) -> void) -> void {
-        let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-        st[0].detach_listeners.push(DetachListenerEntry { on_detach: listener })
+        let mut st = self.take_state()
+        st.detach_listeners.push(DetachListenerEntry { on_detach: listener })
+        self.restore(move st)
     }
 
+    @io
     pub fn connected_client_count(self) -> usize {
-        return builtin.lossy_to[usize](__cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].clients.len())
+        let mut st = self.take_state()
+        let result = builtin.lossy_to[usize](st.clients.len())
+        self.restore(move st)
+        return result
     }
 
+    @io
     pub fn attached_session_count(self) -> usize {
-        return builtin.lossy_to[usize](__cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].sessions.len())
+        let mut st = self.take_state()
+        let result = builtin.lossy_to[usize](st.sessions.len())
+        self.restore(move st)
+        return result
     }
 
+    @io
     pub fn controller_session_for_target(self, target_id: String) -> String {
-        return (if __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].target_controllers.contains(target_id) { __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].target_controllers.index_get(target_id) } else { "" })
+        let mut st = self.take_state()
+        let result = (if st.target_controllers.contains(target_id) { st.target_controllers.index_get(target_id) } else { "" })
+        self.restore(move st)
+        return result
     }
 
+    @io
     pub fn owner_client_for_session(self, cdp_session_id: String) -> u64 {
-        let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-        let idx = {
-            let ss = st[0].sessions.as_slice()
-            find_session_idx(ss, cdp_session_id)
-        }
-        if idx < 0 { return 0 }
-        return st[0].sessions.index_get(idx).owner_client_id
+        let mut st = self.take_state()
+        let idx = st.find_session_idx(cdp_session_id)
+        let result = if idx < 0 { builtin.lossy_to[u64](0) } else { st.sessions.index_get(idx).owner_client_id }
+        self.restore(move st)
+        return result
     }
 
+    @io
     pub fn is_session_attached(self, cdp_session_id: String) -> bool {
-        let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-        let ss = st[0].sessions.as_slice()
-        return find_session_idx(ss, cdp_session_id) >= 0
+        let mut st = self.take_state()
+        let ss = st.sessions.as_slice()
+        let result = find_session_idx(ss, cdp_session_id) >= 0
+        self.restore(move st)
+        return result
     }
 
     @io
@@ -506,37 +543,43 @@ impl CdpRouter {
 
     @io
     pub fn connect_browser_client(self, requested_run_id: String) -> (u64, String) {
+        let mut st = self.take_state()
         if !self.session.is_ready() {
+            self.restore(move st)
             return (builtin.lossy_to[u64](0), "STALE_TARGET_OR_SESSION: no active process")
         }
         let cfg = self.session.active_config()
         if byte_len(requested_run_id) > 0 && requested_run_id != cfg.application_run_id {
+            self.restore(move st)
             return (builtin.lossy_to[u64](0), "STALE_TARGET_OR_SESSION: run_id mismatch")
         }
-        let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-        let cid = st[0].next_client_id
-        st[0].next_client_id = st[0].next_client_id + 1
-        st[0].clients.push(ClientRecord {
+        let cid = st.next_client_id
+        st.next_client_id = st.next_client_id + 1
+        st.clients.push(ClientRecord {
             client_id: cid,
             discover_targets: false,
             default_session_id: "",
             owned_sessions: Vec[String].new(),
         })
+        self.restore(move st)
         return (cid, "")
     }
 
     @io
     pub fn connect_page_client(self, target_id: String, role: String) -> (u64, String, String) {
+        let mut st = self.take_state()
         if !self.session.is_ready() {
+            self.restore(move st)
             return (builtin.lossy_to[u64](0), "", "STALE_TARGET_OR_SESSION: no active process")
         }
         {
-            let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-            if st[0].retired_targets.contains(target_id) {
+            if st.retired_targets.contains(target_id) {
+                self.restore(move st)
                 return (builtin.lossy_to[u64](0), "", "STALE_TARGET_OR_SESSION: target retired")
             }
             let normalized_role_chk = if role == "controller" { "controller" } else { "observer" }
-            if normalized_role_chk == "controller" && st[0].target_controllers.contains(target_id) {
+            if normalized_role_chk == "controller" && st.target_controllers.contains(target_id) {
+                self.restore(move st)
                 return (builtin.lossy_to[u64](0), "", "CONTROLLER_ALREADY_ATTACHED")
             }
         }
@@ -544,6 +587,7 @@ impl CdpRouter {
         let handle = match self.session.attach_cdp_session(target_id, normalized_role) {
             Some(h) => h,
             None => {
+                self.restore(move st)
                 return (builtin.lossy_to[u64](0), "", "STALE_TARGET_OR_SESSION: target not open")
             },
         }
@@ -552,16 +596,15 @@ impl CdpRouter {
         let pgen = self.session.process_generation()
         let mut owned = Vec[String].new()
         owned.push({ let s = h_sid; s })
-        let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-        let cid = st[0].next_client_id
-        st[0].next_client_id = st[0].next_client_id + 1
-        st[0].clients.push(ClientRecord {
+        let cid = st.next_client_id
+        st.next_client_id = st.next_client_id + 1
+        st.clients.push(ClientRecord {
             client_id: cid,
             discover_targets: false,
             default_session_id: { let s = h_sid; s },
             owned_sessions: move owned,
         })
-        st[0].sessions.push(SessionRecord {
+        st.sessions.push(SessionRecord {
             cdp_session_id: { let s = h_sid; s },
             owner_client_id: cid,
             application_run_id: cfg.application_run_id,
@@ -571,30 +614,27 @@ impl CdpRouter {
             flatten: true,
         })
         if normalized_role == "controller" {
-            let _ = st[0].target_controllers.insert({ let t = target_id; t }, { let s = h_sid; s })
+            let _ = st.target_controllers.insert({ let t = target_id; t }, { let s = h_sid; s })
         }
+        self.restore(move st)
         return (cid, h_sid, "")
     }
 
     @io
     pub fn disconnect_client(self, client_id: u64) -> Vec[CdpOutboundEvent] {
+        let mut st = self.take_state()
         let mut events = Vec[CdpOutboundEvent].new()
-        let cidx_init = {
-            let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-            let cs = st[0].clients.as_slice()
-            find_client_idx(cs, client_id)
-        }
+        let cidx_init = st.find_client_idx(client_id)
         if cidx_init < 0 {
+            self.restore(move st)
             return events
         }
         let owned = {
-            let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-            let cs = st[0].clients.as_slice()
+            let cs = st.clients.as_slice()
             cs[cidx_init].owned_sessions.clone()
         }
         let listeners = {
-            let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-            st[0].detach_listeners.clone()
+            st.detach_listeners.clone()
         }
         let has_proc = self.session.has_active_process()
         let wt_id = if has_proc { self.session.active_config().worktree_id } else { "" }
@@ -603,22 +643,17 @@ impl CdpRouter {
         let mut i: i64 = 0
         while i < owned.len() {
             let sid = owned.index_get(i)
-            let sidx = {
-                let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                let ss = st[0].sessions.as_slice()
-                find_session_idx(ss, sid)
-            }
+            let sidx = st.find_session_idx(sid)
             if sidx >= 0 {
                 let tid = {
-                    let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                    let srec = st[0].sessions.index_get(sidx)
+                    let srec = st.sessions.index_get(sidx)
                     let t = srec.target_id
-                    let cur_ctrl = if st[0].target_controllers.contains(t) { st[0].target_controllers.index_get(t) } else { "" }
+                    let cur_ctrl = if st.target_controllers.contains(t) { st.target_controllers.index_get(t) } else { "" }
                     if cur_ctrl == sid {
-                        let _ = st[0].target_controllers.remove({ let tc = t; tc })
+                        let _ = st.target_controllers.remove({ let tc = t; tc })
                     }
-                    let _ = st[0].retired_sessions.insert({ let sc = sid; sc }, true)
-                    let _ = st[0].sessions.remove(sidx)
+                    let _ = st.retired_sessions.insert({ let sc = sid; sc }, true)
+                    let _ = st.sessions.remove(sidx)
                     t
                 }
                 if has_proc {
@@ -632,20 +667,15 @@ impl CdpRouter {
                     while wi < wins.len() {
                         let w = wins.index_get(wi)
                         if w.target_id == tid {
-                            let info = {
-                                let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                                let ss = st[0].sessions.as_slice()
-                                format_target_info_for_window(ss, wt_id, w)
-                            }
+                            let info = st.format_target_info_for_window(wt_id, w)
                             let ev = format_cdp_session_event(
                                 "Target.targetInfoChanged", "", "{\"targetInfo\":" + info + "}",
                             )
-                            let n_cls = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].clients.len()
+                            let n_cls = st.clients.len()
                             let mut oi: i64 = 0
                             while oi < n_cls {
                                 let (oc_cid, oc_disc) = {
-                                    let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                                    let cs = st[0].clients.as_slice()
+                                    let cs = st.clients.as_slice()
                                     (cs[oi].client_id, cs[oi].discover_targets)
                                 }
                                 if oc_cid != client_id && oc_disc {
@@ -662,43 +692,40 @@ impl CdpRouter {
             i = i + 1
         }
         {
-            let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-            let ridx = {
-                let cs = st[0].clients.as_slice()
-                find_client_idx(cs, client_id)
-            }
+            let ridx = st.find_client_idx(client_id)
             if ridx >= 0 {
-                let _ = st[0].clients.remove(ridx)
+                let _ = st.clients.remove(ridx)
             }
         }
 
+        self.restore(move st)
         notify_listeners(move listeners, move detached_pairs)
         return events
     }
 
     @io
     pub fn open_window(self, title: String, kind: WindowKind) -> (Option[WindowTarget], Vec[CdpOutboundEvent]) {
+        let mut st = self.take_state()
         let mut events = Vec[CdpOutboundEvent].new()
         if !self.session.has_active_process() {
+            self.restore(move st)
             return (None, move events)
         }
         let created = match self.session.open_window(title, kind) {
             Some(w) => w,
-            None => { return (None, move events) },
+            None => {
+                self.restore(move st)
+                return (None, move events)
+            },
         }
         let wt_id = self.session.active_config().worktree_id
-        let info = {
-            let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-            let ss = st[0].sessions.as_slice()
-            format_target_info_for_window(ss, wt_id, created)
-        }
+        let info = st.format_target_info_for_window(wt_id, created)
         let payload = format_cdp_session_event("Target.targetCreated", "", "{\"targetInfo\":" + info + "}")
-        let n_cls = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].clients.len()
+        let n_cls = st.clients.len()
         let mut i: i64 = 0
         while i < n_cls {
             let (c_cid, c_disc) = {
-                let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                let cs = st[0].clients.as_slice()
+                let cs = st.clients.as_slice()
                 (cs[i].client_id, cs[i].discover_targets)
             }
             if c_disc {
@@ -706,13 +733,16 @@ impl CdpRouter {
             }
             i = i + 1
         }
+        self.restore(move st)
         return (Some(created), move events)
     }
 
     @io
     pub fn close_window(self, target_id: String) -> (bool, Vec[CdpOutboundEvent]) {
+        let mut st = self.take_state()
         let mut events = Vec[CdpOutboundEvent].new()
         if !self.session.has_active_process() {
+            self.restore(move st)
             return (false, move events)
         }
         let wins = self.session.live_windows()
@@ -727,27 +757,26 @@ impl CdpRouter {
             wi = wi + 1
         }
         if !exists {
+            self.restore(move st)
             return (false, move events)
         }
 
-        let listeners = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].detach_listeners.clone()
+        let listeners = st.detach_listeners.clone()
         let mut detached_pairs = Vec[DetachedSession].new()
-        detach_sessions_for_target_in_cell(self.cell_addr, target_id, "target_closed", mut events, mut detached_pairs)
+        detach_sessions_for_target_in_cell(mut st, target_id, "target_closed", mut events, mut detached_pairs)
         let closed = self.session.close_window(target_id)
         if closed {
             {
-                let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                let _ = st[0].retired_targets.insert({ let t = target_id; t }, true)
+                let _ = st.retired_targets.insert({ let t = target_id; t }, true)
             }
             let payload = format_cdp_session_event(
                 "Target.targetDestroyed", "", "{\"targetId\":" + json_quote(target_id) + "}",
             )
-            let n_cls = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].clients.len()
+            let n_cls = st.clients.len()
             let mut ci: i64 = 0
             while ci < n_cls {
                 let (c_cid, c_disc) = {
-                    let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                    let cs = st[0].clients.as_slice()
+                    let cs = st.clients.as_slice()
                     (cs[ci].client_id, cs[ci].discover_targets)
                 }
                 if c_disc {
@@ -757,14 +786,16 @@ impl CdpRouter {
             }
         }
 
+        self.restore(move st)
         notify_listeners(move listeners, move detached_pairs)
         return (closed, move events)
     }
 
     @io
     pub fn restart_process(self, new_config: DevHostLaunchConfig) -> (bool, Vec[CdpOutboundEvent], String) {
+        let mut st = self.take_state()
         let mut events = Vec[CdpOutboundEvent].new()
-        let listeners = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].detach_listeners.clone()
+        let listeners = st.detach_listeners.clone()
         let mut all_detached = Vec[DetachedSession].new()
 
         if self.session.has_active_process() {
@@ -773,20 +804,18 @@ impl CdpRouter {
             while wi < old_wins.len() {
                 let w = old_wins.index_get(wi)
                 let w_tid = w.target_id
-                detach_sessions_for_target_in_cell(self.cell_addr, w_tid, "process_restarted", mut events, mut all_detached)
+                detach_sessions_for_target_in_cell(mut st, w_tid, "process_restarted", mut events, mut all_detached)
                 {
-                    let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                    let _ = st[0].retired_targets.insert({ let t = w_tid; t }, true)
+                    let _ = st.retired_targets.insert({ let t = w_tid; t }, true)
                 }
                 let payload = format_cdp_session_event(
                     "Target.targetDestroyed", "", "{\"targetId\":" + json_quote(w_tid) + "}",
                 )
-                let n_cls = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].clients.len()
+                let n_cls = st.clients.len()
                 let mut ci: i64 = 0
                 while ci < n_cls {
                     let (c_cid, c_disc) = {
-                        let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                        let cs = st[0].clients.as_slice()
+                        let cs = st.clients.as_slice()
                         (cs[ci].client_id, cs[ci].discover_targets)
                     }
                     if c_disc {
@@ -799,25 +828,26 @@ impl CdpRouter {
         }
 
         {
-            let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-            st[0].target_controllers.clear()
+            st.target_controllers.clear()
             let mut si: i64 = 0
-            while si < st[0].sessions.len() {
-                let _ = st[0].retired_sessions.insert(st[0].sessions.index_get(si).cdp_session_id, true)
+            while si < st.sessions.len() {
+                let _ = st.retired_sessions.insert(st.sessions.index_get(si).cdp_session_id, true)
                 si = si + 1
             }
-            st[0].sessions = Vec[SessionRecord].new()
+            st.sessions = Vec[SessionRecord].new()
             let mut ci2: i64 = 0
-            let n_cls2 = st[0].clients.len()
+            let n_cls2 = st.clients.len()
             while ci2 < n_cls2 {
-                let mut cs_mut = st[0].clients.as_mut_slice()
+                let mut cs_mut = st.clients.as_mut_slice()
                 cs_mut[ci2].owned_sessions = Vec[String].new()
                 cs_mut[ci2].default_session_id = ""
                 ci2 = ci2 + 1
             }
         }
 
+        self.restore(move st)
         notify_listeners(move listeners, move all_detached)
+        let st = self.take_state()
 
         match self.session.restart(new_config) {
             Ok(_) => {
@@ -827,20 +857,15 @@ impl CdpRouter {
                     let mut nwi: i64 = 0
                     while nwi < new_wins.len() {
                         let w = new_wins.index_get(nwi)
-                        let info = {
-                            let st_after = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                            let ss = st_after[0].sessions.as_slice()
-                            format_target_info_for_window(ss, wt_id, w)
-                        }
+                        let info = st.format_target_info_for_window(wt_id, w)
                         let payload = format_cdp_session_event(
                             "Target.targetCreated", "", "{\"targetInfo\":" + info + "}",
                         )
-                        let n_cls = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].clients.len()
+                        let n_cls = st.clients.len()
                         let mut k: i64 = 0
                         while k < n_cls {
                             let (c_cid, c_disc) = {
-                                let st_after = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                                let cs = st_after[0].clients.as_slice()
+                                let cs = st.clients.as_slice()
                                 (cs[k].client_id, cs[k].discover_targets)
                             }
                             if c_disc {
@@ -851,9 +876,11 @@ impl CdpRouter {
                         nwi = nwi + 1
                     }
                 }
+                self.restore(move st)
                 return (true, move events, "")
             },
             Err(e) => {
+                self.restore(move st)
                 return (false, move events, e)
             },
         }
@@ -861,8 +888,9 @@ impl CdpRouter {
 
     @io
     pub fn shutdown_session(self) -> Vec[CdpOutboundEvent] {
+        let mut st = self.take_state()
         let mut events = Vec[CdpOutboundEvent].new()
-        let listeners = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].detach_listeners.clone()
+        let listeners = st.detach_listeners.clone()
         let mut all_detached = Vec[DetachedSession].new()
 
         if self.session.has_active_process() {
@@ -871,20 +899,18 @@ impl CdpRouter {
             while wi < wins.len() {
                 let w = wins.index_get(wi)
                 let w_tid = w.target_id
-                detach_sessions_for_target_in_cell(self.cell_addr, w_tid, "host_shutdown", mut events, mut all_detached)
+                detach_sessions_for_target_in_cell(mut st, w_tid, "host_shutdown", mut events, mut all_detached)
                 {
-                    let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                    let _ = st[0].retired_targets.insert({ let t = w_tid; t }, true)
+                    let _ = st.retired_targets.insert({ let t = w_tid; t }, true)
                 }
                 let payload = format_cdp_session_event(
                     "Target.targetDestroyed", "", "{\"targetId\":" + json_quote(w_tid) + "}",
                 )
-                let n_cls = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].clients.len()
+                let n_cls = st.clients.len()
                 let mut ci: i64 = 0
                 while ci < n_cls {
                     let (c_cid, c_disc) = {
-                        let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                        let cs = st[0].clients.as_slice()
+                        let cs = st.clients.as_slice()
                         (cs[ci].client_id, cs[ci].discover_targets)
                     }
                     if c_disc {
@@ -896,11 +922,11 @@ impl CdpRouter {
             }
         }
         {
-            let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-            st[0].target_controllers.clear()
-            st[0].sessions = Vec[SessionRecord].new()
+            st.target_controllers.clear()
+            st.sessions = Vec[SessionRecord].new()
         }
 
+        self.restore(move st)
         notify_listeners(move listeners, move all_detached)
         self.session.shutdown()
         return events
@@ -908,13 +934,11 @@ impl CdpRouter {
 
     @io
     pub fn handle_message(self, client_id: u64, raw_json: String) -> CdpWireBatch {
+        let mut st = self.take_state()
         let mut events = Vec[CdpOutboundEvent].new()
-        let cidx = {
-            let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-            let cs = st[0].clients.as_slice()
-            find_client_idx(cs, client_id)
-        }
+        let cidx = st.find_client_idx(client_id)
         if cidx < 0 {
+            self.restore(move st)
             return CdpWireBatch {
                 reply: format_rpc_error("null", "", CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: disconnected client"),
                 events: move events,
@@ -924,6 +948,7 @@ impl CdpRouter {
         let doc = match jdoc_parse(raw_json) {
             Ok(move d) => d,
             Err(ex) => {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error("null", "", CDP_ERR_PARSE_ERROR, "PARSE_ERROR: " + ex),
                     events: move events,
@@ -931,6 +956,7 @@ impl CdpRouter {
             },
         }
         if !doc.is_obj(doc.root) {
+            self.restore(move st)
             return CdpWireBatch {
                 reply: format_rpc_error("null", "", CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: root must be a JSON object"),
                 events: move events,
@@ -939,6 +965,7 @@ impl CdpRouter {
 
         let id_idx = doc.at(doc.root, "id")
         if !doc.is_num(id_idx) || doc.i64_opt(id_idx).is_none() {
+            self.restore(move st)
             return CdpWireBatch {
                 reply: format_rpc_error("null", "", CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: integer 'id' is required"),
                 events: move events,
@@ -947,6 +974,7 @@ impl CdpRouter {
         let id_raw = doc.raw_num(id_idx)
         let method = doc.str_val(doc.at(doc.root, "method"))
         if byte_len(method) == 0 {
+            self.restore(move st)
             return CdpWireBatch {
                 reply: format_rpc_error(id_raw, "", CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: string 'method' is required"),
                 events: move events,
@@ -954,17 +982,14 @@ impl CdpRouter {
         }
         let params_idx = doc.at(doc.root, "params")
         let mut session_id = doc.str_val(doc.at(doc.root, "sessionId"))
-        let def_sid = {
-            let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-            let cs = st[0].clients.as_slice()
-            cs[cidx].default_session_id
-        }
+        let def_sid = st.default_session(cidx)
         if byte_len(session_id) == 0 && byte_len(def_sid) > 0 &&
            !str_starts_with(method, "Target.") && !str_starts_with(method, "Browser.") {
             session_id = def_sid
         }
 
         if !self.session.is_ready() {
+            self.restore(move st)
             return CdpWireBatch {
                 reply: format_rpc_error(id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: dev host process is not active"),
                 events: move events,
@@ -984,12 +1009,9 @@ impl CdpRouter {
             flatten: true,
         }
         if byte_len(session_id) > 0 {
-            let sidx = {
-                let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                let ss = st[0].sessions.as_slice()
-                find_session_idx(ss, session_id)
-            }
+            let sidx = st.find_session_idx(session_id)
             if sidx < 0 {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(
                         id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION,
@@ -998,10 +1020,11 @@ impl CdpRouter {
                     events: move events,
                 }
             }
-            let sr = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].sessions.index_get(sidx)
+            let sr = st.sessions.index_get(sidx)
             if sr.application_run_id != cfg.application_run_id ||
                sr.process_generation != pgen ||
                sr.owner_client_id != client_id {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(
                         id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION,
@@ -1022,6 +1045,7 @@ impl CdpRouter {
                       ",\"revision\":" + json_quote(cfg.source_revision) +
                       ",\"userAgent\":" + json_quote(caps.product) +
                       ",\"jsVersion\":\"\"}"
+            self.restore(move st)
             return CdpWireBatch {
                 reply: format_rpc_result(id_raw, session_id, res),
                 events: move events,
@@ -1037,15 +1061,12 @@ impl CdpRouter {
             while i < wins.len() {
                 if i > 0 { sb_byte(b, 44) }
                 let w = wins.index_get(i)
-                let info = {
-                    let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                    let ss = st[0].sessions.as_slice()
-                    format_target_info_for_window(ss, cfg.worktree_id, w)
-                }
+                let info = st.format_target_info_for_window(cfg.worktree_id, w)
                 sb_str(b, info)
                 i = i + 1
             }
             sb_str(b, "]}")
+            self.restore(move st)
             return CdpWireBatch {
                 reply: format_rpc_result(id_raw, session_id, sb_finish(b)),
                 events: move events,
@@ -1056,6 +1077,7 @@ impl CdpRouter {
         if method == "Target.setDiscoverTargets" {
             let disc_idx = doc.at(params_idx, "discover")
             if !doc.is_obj(params_idx) || !doc.is_bool(disc_idx) {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(id_raw, session_id, CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: boolean params.discover required"),
                     events: move events,
@@ -1063,8 +1085,7 @@ impl CdpRouter {
             }
             let discover = doc.flag(disc_idx)
             let was_discovering = {
-                let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                let mut cs = st[0].clients.as_mut_slice()
+                let mut cs = st.clients.as_mut_slice()
                 let prev = cs[cidx].discover_targets
                 cs[cidx].discover_targets = discover
                 prev
@@ -1074,11 +1095,7 @@ impl CdpRouter {
                 let mut wi: i64 = 0
                 while wi < wins.len() {
                     let w = wins.index_get(wi)
-                    let info = {
-                        let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                        let ss = st[0].sessions.as_slice()
-                        format_target_info_for_window(ss, cfg.worktree_id, w)
-                    }
+                    let info = st.format_target_info_for_window(cfg.worktree_id, w)
                     events.push(CdpOutboundEvent {
                         client_id: client_id,
                         json_payload: format_cdp_session_event("Target.targetCreated", "", "{\"targetInfo\":" + info + "}"),
@@ -1086,6 +1103,7 @@ impl CdpRouter {
                     wi = wi + 1
                 }
             }
+            self.restore(move st)
             return CdpWireBatch {
                 reply: format_rpc_result(id_raw, session_id, "{}"),
                 events: move events,
@@ -1096,12 +1114,14 @@ impl CdpRouter {
         if method == "Target.attachToTarget" {
             let target_id = doc.str_val(doc.at(params_idx, "targetId"))
             if byte_len(target_id) == 0 {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(id_raw, session_id, CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: string params.targetId required"),
                     events: move events,
                 }
             }
-            if __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].retired_targets.contains(target_id) {
+            if st.retired_targets.contains(target_id) {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(
                         id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION,
@@ -1130,18 +1150,20 @@ impl CdpRouter {
                 wi = wi + 1
             }
             if !found_win {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: unknown or closed targetId"),
                     events: move events,
                 }
             }
 
-            let has_ctrl = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].target_controllers.contains(target_id)
+            let has_ctrl = st.target_controllers.contains(target_id)
             let mut requested_role = doc.str_val(doc.at(params_idx, "role"))
             let explicit_controller = requested_role == "controller"
             if byte_len(requested_role) == 0 {
                 requested_role = if has_ctrl { "observer" } else { "controller" }
             } else if requested_role != "controller" && requested_role != "observer" {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(id_raw, session_id, CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: role must be 'controller' or 'observer'"),
                     events: move events,
@@ -1149,6 +1171,7 @@ impl CdpRouter {
             }
 
             if explicit_controller && has_ctrl {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(
                         id_raw, session_id, CDP_ERR_CAPABILITY_UNSUPPORTED,
@@ -1161,6 +1184,7 @@ impl CdpRouter {
             let handle = match self.session.attach_cdp_session(target_id, requested_role) {
                 Some(h) => h,
                 None => {
+                    self.restore(move st)
                     return CdpWireBatch {
                         reply: format_rpc_error(id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: failed to attach session"),
                         events: move events,
@@ -1172,8 +1196,7 @@ impl CdpRouter {
             let flat_idx = doc.at(params_idx, "flatten")
             let flatten = !doc.is_bool(flat_idx) || doc.flag(flat_idx)
             {
-                let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                st[0].sessions.push(SessionRecord {
+                st.sessions.push(SessionRecord {
                     cdp_session_id: { let s = h_sid; s },
                     owner_client_id: client_id,
                     application_run_id: cfg.application_run_id,
@@ -1183,19 +1206,15 @@ impl CdpRouter {
                     flatten: flatten,
                 })
                 {
-                    let mut cs = st[0].clients.as_mut_slice()
+                    let mut cs = st.clients.as_mut_slice()
                     cs[cidx].owned_sessions.push({ let s = h_sid; s })
                 }
                 if requested_role == "controller" {
-                    let _ = st[0].target_controllers.insert({ let t = target_id; t }, { let s = h_sid; s })
+                    let _ = st.target_controllers.insert({ let t = target_id; t }, { let s = h_sid; s })
                 }
             }
 
-            let info = {
-                let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                let ss = st[0].sessions.as_slice()
-                format_target_info_for_window(ss, cfg.worktree_id, matched_win)
-            }
+            let info = st.format_target_info_for_window(cfg.worktree_id, matched_win)
             let ev_params = "{\"sessionId\":" + json_quote(h_sid) +
                             ",\"targetInfo\":" + info +
                             ",\"waitingForDebugger\":false}"
@@ -1203,6 +1222,7 @@ impl CdpRouter {
                 client_id: client_id,
                 json_payload: format_cdp_session_event("Target.attachedToTarget", "", ev_params),
             })
+            self.restore(move st)
             return CdpWireBatch {
                 reply: format_rpc_result(id_raw, session_id, "{\"sessionId\":" + json_quote(h_sid) + "}"),
                 events: move events,
@@ -1213,17 +1233,15 @@ impl CdpRouter {
         if method == "Target.detachFromTarget" {
             let target_sid = doc.str_val(doc.at(params_idx, "sessionId"))
             if byte_len(target_sid) == 0 {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(id_raw, session_id, CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: string params.sessionId required"),
                     events: move events,
                 }
             }
-            let sidx = {
-                let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                let ss = st[0].sessions.as_slice()
-                find_session_idx(ss, target_sid)
-            }
-            if sidx < 0 || __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].sessions.index_get(sidx).owner_client_id != client_id {
+            let sidx = st.find_session_idx(target_sid)
+            if sidx < 0 || st.sessions.index_get(sidx).owner_client_id != client_id {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(
                         id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION,
@@ -1232,30 +1250,22 @@ impl CdpRouter {
                     events: move events,
                 }
             }
-            let tid = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].sessions.index_get(sidx).target_id
+            let tid = st.sessions.index_get(sidx).target_id
             {
-                let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                let cur_ctrl = if st[0].target_controllers.contains(tid) { st[0].target_controllers.index_get(tid) } else { "" }
+                let cur_ctrl = if st.target_controllers.contains(tid) { st.target_controllers.index_get(tid) } else { "" }
                 if cur_ctrl == target_sid {
-                    let _ = st[0].target_controllers.remove({ let t = tid; t })
+                    let _ = st.target_controllers.remove({ let t = tid; t })
                 }
             }
             let _ = self.session.detach_cdp_session(target_sid)
             let listeners = {
-                let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                let next_owned = {
-                    let cs = st[0].clients.as_slice()
-                    remove_owned_session(cs[cidx].owned_sessions.as_slice(), target_sid)
-                }
-                {
-                    let mut cs_mut = st[0].clients.as_mut_slice()
-                    cs_mut[cidx].owned_sessions = move next_owned
-                }
-                let _ = st[0].retired_sessions.insert({ let s = target_sid; s }, true)
-                let _ = st[0].sessions.remove(sidx)
-                st[0].detach_listeners.clone()
+                st.remove_owned(cidx, target_sid)
+                let _ = st.retired_sessions.insert({ let s = target_sid; s }, true)
+                let _ = st.sessions.remove(sidx)
+                st.detach_listeners.clone()
             }
 
+            self.restore(move st)
             for i in 0..listeners.len() {
                 let listener = listeners.index_get(i)
                 listener.on_detach(target_sid, tid)
@@ -1277,6 +1287,7 @@ impl CdpRouter {
         if method == "Target.createTarget" {
             let title = doc.str_or(doc.at(params_idx, "title"), "Kova Window")
             let kind = parse_window_kind(doc.str_or(doc.at(params_idx, "type"), "native_window"))
+            self.restore(move st)
             let mut created_res = self.open_window(title, kind)
             match created_res.0 {
                 Some(created) => {
@@ -1298,11 +1309,13 @@ impl CdpRouter {
         if method == "Target.closeTarget" {
             let target_id = doc.str_val(doc.at(params_idx, "targetId"))
             if byte_len(target_id) == 0 {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(id_raw, session_id, CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: string params.targetId required"),
                     events: move events,
                 }
             }
+            self.restore(move st)
             let mut close_res = self.close_window(target_id)
             if !close_res.0 {
                 return CdpWireBatch {
@@ -1322,6 +1335,7 @@ impl CdpRouter {
         // --- KovaDev.dispatch ---
         if method == "KovaDev.dispatch" {
             if !has_active_session {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(
                         id_raw, session_id, CDP_ERR_STALE_TARGET_OR_SESSION,
@@ -1333,6 +1347,7 @@ impl CdpRouter {
             let action = doc.str_val(doc.at(params_idx, "action"))
             let payload = doc.str_val(doc.at(params_idx, "payload"))
             if byte_len(action) == 0 {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(id_raw, session_id, CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: params.action required"),
                     events: move events,
@@ -1340,6 +1355,7 @@ impl CdpRouter {
             }
             let is_read_only = action == "accessibility.tree"
             if !is_read_only && active_srec.role != "controller" {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(
                         id_raw, session_id, CDP_ERR_CAPABILITY_UNSUPPORTED,
@@ -1349,9 +1365,8 @@ impl CdpRouter {
                 }
             }
             let seq = {
-                let mut st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
-                st[0].action_sequence = st[0].action_sequence + 1
-                st[0].action_sequence
+                st.action_sequence = st.action_sequence + 1
+                st.action_sequence
             }
 
             let env = HostMessageEnvelope {
@@ -1364,6 +1379,7 @@ impl CdpRouter {
             }
             let res = self.session.dispatch(env)
             if !res.ok {
+                self.restore(move st)
                 return CdpWireBatch {
                     reply: format_rpc_error(id_raw, session_id, res.cdp_error_code, res.error_code + ": " + res.message),
                     events: move events,
@@ -1373,11 +1389,15 @@ impl CdpRouter {
                       ",\"stateRevision\":" + u64_to_str(res.state_revision) +
                       ",\"frameId\":" + u64_to_str(res.frame_id) +
                       ",\"detail\":" + json_quote(res.message) + "}"
+            self.restore(move st)
             return CdpWireBatch {
                 reply: format_rpc_result(id_raw, session_id, out),
                 events: move events,
             }
         }
+
+        let handlers_copy = st.domain_handlers.clone()
+        self.restore(move st)
 
         // --- Registered downstream domain handlers (LIFO per domain) ---
         let dot = str_find(method, ".", 0)
@@ -1385,10 +1405,9 @@ impl CdpRouter {
             let domain = slice_bytes_exact(method, 0, dot)
             let mut any_for_domain = false
             {
-                let st = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)
                 let mut hi: i64 = 0
-                while hi < st[0].domain_handlers.len() {
-                    if st[0].domain_handlers.index_get(hi).domain_prefix == domain {
+                while hi < handlers_copy.len() {
+                    if handlers_copy.index_get(hi).domain_prefix == domain {
                         any_for_domain = true
                         break
                     }
@@ -1416,7 +1435,6 @@ impl CdpRouter {
                     doc: move doc,
                     params_idx: params_idx,
                 }
-                let handlers_copy = __cr_mut_slice[CdpRouterCell](self.cell_addr, 1)[0].domain_handlers.clone()
                 let mut r = handlers_copy.len() - 1
                 while r >= 0 {
                     let entry = handlers_copy.index_get(r)
