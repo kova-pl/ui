@@ -42,7 +42,22 @@ CTFontRef make_font(const Style& s) {
     if (base && traits) {
         if (auto styled = CTFontCreateCopyWithSymbolicTraits(base, s.size, nullptr, traits, traits)) {
             CFRelease(base);
-            return styled;
+            base = styled;
+        }
+    }
+    if (base && (s.flags & 4)) {
+        NSDictionary* settings = @{
+            (__bridge NSString*)kCTFontFeatureSettingsAttribute : @[@{
+                (__bridge NSString*)kCTFontFeatureTypeIdentifierKey : @(kNumberSpacingType),
+                (__bridge NSString*)kCTFontFeatureSelectorIdentifierKey : @(kMonospacedNumbersSelector)
+            }]
+        };
+        auto descriptor = owned(CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)settings));
+        if (descriptor) {
+            if (auto tabular = CTFontCreateCopyWithAttributes(base, s.size, nullptr, descriptor.get())) {
+                CFRelease(base);
+                base = tabular;
+            }
         }
     }
     return base;
@@ -127,6 +142,8 @@ void append_run(Native& p, CTRunRef run, NSString* text, float baseline) {
     CTRunGetAdvances(run, {}, advances.data());
     CTRunGetStringIndices(run, {}, indices.data());
     auto& bytes = p.outlines;
+    uint32_t strike = UINT32_MAX;
+    float left = INFINITY, right = -INFINITY;
     size_t header = SIZE_MAX;
     uint32_t count = 0;
     for (CFIndex g = 0; g < n; ++g) {
@@ -143,6 +160,11 @@ void append_run(Native& p, CTRunRef run, NSString* text, float baseline) {
         p.cells.push_back({uint32_t(cluster.location), 0, uint32_t(p.lines.size()),
                            rtl ? end : x, rtl ? x : end, float(ascent), float(descent)});
         if (!font || p.span[i] == UINT32_MAX) continue;
+        if (p.styles[p.span[i]].flags & 2) {
+            strike = p.span[i];
+            left = std::min(left, x);
+            right = std::max(right, end);
+        }
         CGAffineTransform tx = CGAffineTransformMake(1, 0, 0, -1, pos.x, baseline-pos.y);
         auto path = owned(CTFontCreatePathForGlyph(font, glyphs[g], &tx));
         if (!path) continue;
@@ -150,6 +172,12 @@ void append_run(Native& p, CTRunRef run, NSString* text, float baseline) {
         append_path(bytes, path.get(), count);
     }
     if (header != SIZE_MAX) p.end_path(header, count);
+    if (right > left) {
+        float height = float(CTFontGetXHeight(font));
+        float thickness = std::max(1.f, float(CTFontGetUnderlineThickness(font)));
+        float center = baseline - 0.5f * (height > 0 ? height : float(ascent));
+        p.rectangle(strike, left, center - thickness/2, right, center + thickness/2);
+    }
 }
 
 bool shape_native(Native& p, float width, kova_pal_shaped_paragraph_c_t* out) {

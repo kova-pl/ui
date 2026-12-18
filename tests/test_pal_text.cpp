@@ -34,7 +34,13 @@ struct Shape : kova_pal_shaped_paragraph_c_t {
         return sum;
     }
 
-    unsigned path_spans(bool single = false) const {
+    struct Bar {
+        unsigned span;
+        float left, right;
+        bool found = false;
+    };
+
+    unsigned path_spans(bool single = false, Bar* bar = nullptr, unsigned* contours = nullptr) const {
         unsigned mask = 0;
         size_t i = 0;
         while (i < outline_byte_len) {
@@ -49,6 +55,20 @@ struct Shape : kova_pal_shaped_paragraph_c_t {
                 CHECK(i < outline_byte_len);
                 unsigned op = outline_bytes[i++];
                 CHECK(op <= 3);
+                if (op == 3 && contours) ++*contours;
+                if (bar && header[0] == bar->span && op == 0 && header[1]-j >= 5 &&
+                    i+36 <= outline_byte_len && outline_bytes[i+8] == 1 && outline_bytes[i+17] == 1 &&
+                    outline_bytes[i+26] == 1 && outline_bytes[i+35] == 3) {
+                    float xy[8];
+                    for (unsigned k = 0; k < 4; ++k) std::memcpy(xy+2*k, outline_bytes+i+9*k, 8);
+                    if (std::abs(xy[0]-bar->left) < 0.01f && std::abs(xy[2]-bar->right) < 0.01f &&
+                        xy[0] == xy[6] && xy[2] == xy[4] && xy[1] == xy[3] && xy[5] == xy[7] &&
+                        xy[1] > lines[0].baseline-lines[0].ascent && xy[1] < xy[5] && xy[5] < lines[0].baseline) {
+                        std::printf("strike span %u x=[%.9g,%.9g] y=[%.9g,%.9g] baseline=%.9g\n",
+                                    header[0], xy[0], xy[2], xy[1], xy[5], lines[0].baseline);
+                        bar->found = true;
+                    }
+                }
                 i += op == 3 ? 0 : op == 2 ? 24 : 8;
             }
         }
@@ -79,6 +99,23 @@ int main() {
     const uint8_t invalid[] = {0xff};
     CHECK(!kova_pal_measure_canvas_text(invalid, 1, nullptr, 0, 16, 0, &w, &ascent, &descent));
 #endif
+
+    Span digits{0,3,0,16,400,4};
+    Shape ones("111", false, &digits), eights("888", false, &digits);
+    CHECK(std::abs(ones.advances("tabular 111", 3) - eights.advances("tabular 888", 3)) < 0.01f);
+
+    Span strike{0,3,0,16,400,2};
+    Shape struck("MMM", false, &strike);
+    unsigned plain_count = 0, strike_count = 0;
+    Shape::Bar bar{0, 0, wide.bounds_w};
+    wide.path_spans(true, nullptr, &plain_count);
+    struck.path_spans(true, &bar, &strike_count);
+    std::printf("MMM contours plain=%u struck=%u\n", plain_count, strike_count);
+    CHECK(bar.found && strike_count == plain_count + 1);
+    Span styled[] = {{0,1,0,16,400,0}, {1,4,0,16,400,2}};
+    Shape second("iMMM", false, styled, 2);
+    Shape::Bar partial{1, second.cells[1].leading_x, second.bounds_w};
+    CHECK(second.path_spans(false, &partial) == 3 && partial.found);
 
     Span spans[] = {{0,8,0,12,400,0}, {8,9,0,30,700,0}};
     Box box{8,9,12,2};

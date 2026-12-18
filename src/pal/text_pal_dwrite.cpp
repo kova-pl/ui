@@ -64,6 +64,7 @@ bool tabular(IDWriteFactory* factory, IDWriteTextLayout* layout, DWRITE_TEXT_RAN
 // the layout is released. Distinct drawing effects separate same-font spans.
 struct Inline final : IDWriteInlineObject {
     kova::pal::Box box{};
+    uint32_t span = UINT32_MAX;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** dst) override {
         if (!dst) return E_POINTER;
         *dst = nullptr;
@@ -107,7 +108,19 @@ struct Renderer final : IDWriteTextRenderer {
     HRESULT STDMETHODCALLTYPE GetCurrentTransform(void*, DWRITE_MATRIX* m) override { *m = {1,0,0,1,0,0}; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void*, FLOAT* v) override { *v = 1; return S_OK; }
     HRESULT STDMETHODCALLTYPE DrawUnderline(void*, FLOAT, FLOAT, const DWRITE_UNDERLINE*, IUnknown*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT, FLOAT, const DWRITE_STRIKETHROUGH*, IUnknown*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT x, FLOAT y,
+        const DWRITE_STRIKETHROUGH* line, IUnknown* effect) override {
+        // SetDrawingEffect supplies the owning span even across font fallback.
+        if (!effect || !line) return E_INVALIDARG;
+        auto span = static_cast<Inline*>(effect)->span;
+        if (span >= p.styles.size()) return E_INVALIDARG;
+        if (line->readingDirection == DWRITE_READING_DIRECTION_RIGHT_TO_LEFT) x -= line->width;
+        float top = y + line->offset;
+        try {
+            p.rectangle(span, x, top, x + line->width, top + line->thickness);
+            return S_OK;
+        } catch (...) { return E_OUTOFMEMORY; }
+    }
     HRESULT STDMETHODCALLTYPE DrawInlineObject(void*, FLOAT, FLOAT, IDWriteInlineObject*, BOOL, BOOL, IUnknown*) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE DrawGlyphRun(void*, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE mode,
         const DWRITE_GLYPH_RUN* run, const DWRITE_GLYPH_RUN_DESCRIPTION* desc, IUnknown* effect) override {
@@ -159,11 +172,13 @@ bool shape_native(Native& p, float width, kova_pal_shaped_paragraph_c_t* out) {
         i = end;
         if (index == UINT32_MAX) continue;
         auto& s = p.styles[index];
+        effects[index].span = index;
         if (FAILED(layout->SetDrawingEffect(&effects[index], range)) ||
             FAILED(layout->SetFontFamilyName(s.token == 4 ? L"Consolas" : L"Segoe UI", range)) ||
             FAILED(layout->SetFontSize(s.size, range)) ||
             FAILED(layout->SetFontWeight(DWRITE_FONT_WEIGHT(std::clamp(s.weight,1u,999u)), range)) ||
             FAILED(layout->SetFontStyle(s.flags & 1 ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL, range)) ||
+            ((s.flags & 2) && FAILED(layout->SetStrikethrough(TRUE, range))) ||
             ((s.flags & 4) && !tabular(factory.Get(), layout.Get(), range))) return false;
     }
     DWRITE_TEXT_METRICS metrics{};

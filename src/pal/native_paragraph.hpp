@@ -90,6 +90,23 @@ template<class Unit> struct Paragraph {
         std::memcpy(dst, &count, 4);
     }
 
+    // Coordinates are in paragraph space (positive y down), like glyph paths.
+    void rectangle(uint32_t span_index, float left, float top, float right, float bottom) {
+        size_t header = begin_path(span_index);
+        auto point = [&](uint8_t op, float x, float y) {
+            outlines.push_back(op);
+            float xy[]{x, y};
+            auto bytes = reinterpret_cast<const uint8_t*>(xy);
+            outlines.insert(outlines.end(), bytes, bytes + sizeof(xy));
+        };
+        point(0, left, top);
+        point(1, right, top);
+        point(1, right, bottom);
+        point(1, left, bottom);
+        outlines.push_back(3);
+        end_path(header, 5);
+    }
+
     template<class T> static bool copy(T*& dst, const std::vector<T>& src) {
         if (src.empty()) return true;
         dst = static_cast<T*>(std::calloc(src.size(), sizeof(T)));
