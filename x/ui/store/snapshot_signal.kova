@@ -13,7 +13,7 @@ package x.ui.store.snapshot_signal
 
 import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
-import std.mem.{ArenaMgr, ArenaRef}
+import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
 import x.ui.{
     OwnerHandle,
     ReadCtx,
@@ -177,8 +177,7 @@ struct SnapshotSignalState[S] {
     release_hook: Option[fn(S) -> void],
 }
 
-struct SnapshotSignalInner[S, D] {
-    state_ptr: *mut SnapshotSignalState[S],
+struct SnapshotSignalInner[D] {
     ring: Vec[DeltaEnvelope[D]],
     consumers: Vec[SnapshotConsumerSlot],
 }
@@ -229,13 +228,8 @@ pub struct SnapshotSignal[S, D] {
     owner: OwnerHandle,
     epoch_sig: SignalHandle,
     arena: ArenaMgr,
-    ptr: *mut SnapshotSignalInner[S, D],
-}
-
-@no_suspend
-fn ss_load_state[S, D](p: *mut SnapshotSignalInner[S, D]) -> SnapshotSignalState[S] {
-    let sp = unsafe { (*p).state_ptr }
-    return unsafe { *sp }
+    state: UnsafeCell[SnapshotSignalState[S]],
+    ptr: *mut SnapshotSignalInner[D],
 }
 
 impl[S, D] SnapshotSignal[S, D] {
@@ -282,31 +276,10 @@ impl[S, D] SnapshotSignal[S, D] {
         let cookie = ss_derive_cookie(owner, sig, cap_d, cap_b)
         let _ = graph.set_i64(sig, ss_pack_signal_word(cookie, 1))
 
-        let size = sizeof[SnapshotSignalInner[S, D]]() + sizeof[SnapshotSignalState[S]]() + 4096
+        let size = sizeof[SnapshotSignalInner[D]]() + sizeof[SnapshotSignalState[S]]() + 4096
         let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](size)))
-        let r = ArenaRef[SnapshotSignalInner[S, D]].new(arena) ?? {
-            assert(false)
-            return SnapshotSignal[S, D] {
-                graph_instance: graph.graph_instance(),
-                owner: owner,
-                epoch_sig: sig,
-                arena: arena,
-                ptr: unsafe { ptr.from_addr[*mut SnapshotSignalInner[S, D]](0) },
-            }
-        }
-        let rs = ArenaRef[SnapshotSignalState[S]].new(arena) ?? {
-            assert(false)
-            return SnapshotSignal[S, D] {
-                graph_instance: graph.graph_instance(),
-                owner: owner,
-                epoch_sig: sig,
-                arena: arena,
-                ptr: unsafe { ptr.from_addr[*mut SnapshotSignalInner[S, D]](0) },
-            }
-        }
-        let sp = unsafe { ptr.from_addr[*mut SnapshotSignalState[S]](rs.address()) }
-        unsafe {
-            *sp = SnapshotSignalState[S] {
+        let state = with (mem: arena) {
+            UnsafeCell[SnapshotSignalState[S]].new(SnapshotSignalState[S] {
                 current_snapshot: initial,
                 current_epoch: 1,
                 total_units_hint: total_units_hint,
@@ -320,21 +293,29 @@ impl[S, D] SnapshotSignal[S, D] {
                 cookie_hi15: cookie,
                 disposed: false,
                 release_hook: release_snapshot,
+            })
+        }
+        let r = ArenaRef[SnapshotSignalInner[D]].new(arena) ?? {
+            assert(false)
+            return SnapshotSignal[S, D] {
+                graph_instance: graph.graph_instance(), owner: owner, epoch_sig: sig,
+                arena: arena, state: state, ptr: unsafe { ptr.from_addr[*mut SnapshotSignalInner[D]](0) },
             }
         }
-        let p = unsafe { ptr.from_addr[*mut SnapshotSignalInner[S, D]](r.address()) }
-        unsafe {
-            *p = SnapshotSignalInner[S, D] {
-                state_ptr: sp,
+        let p = unsafe {
+            let ptr_inner = ptr.from_addr[*mut SnapshotSignalInner[D]](r.address())
+            *ptr_inner = SnapshotSignalInner[D] {
                 ring: Vec[DeltaEnvelope[D]].new(),
                 consumers: Vec[SnapshotConsumerSlot].new(),
             }
+            ptr_inner
         }
         return SnapshotSignal[S, D] {
             graph_instance: graph.graph_instance(),
             owner: owner,
             epoch_sig: sig,
             arena: arena,
+            state: state,
             ptr: p,
         }
     }
@@ -343,34 +324,7 @@ impl[S, D] SnapshotSignal[S, D] {
     pub fn epoch_signal(self) -> SignalHandle { return self.epoch_sig }
 
     pub fn stats(self) -> SnapshotRingStats {
-        let p = self.ptr
-        let mut live_c: u32 = 0
-        let mut ci: i64 = 0
-        let c_len = unsafe { (*p).consumers.len() }
-        while ci < c_len {
-            if unsafe { (*p).consumers.index_get(ci).active } {
-                live_c = live_c + 1
-            }
-            ci = ci + 1
-        }
-        let r_len = unsafe { (*p).ring.len() }
-        let cur_ep = ss_load_state[S, D](p).current_epoch
-        let oldest = if r_len > 0 {
-            unsafe { (*p).ring.index_get(0).from_epoch }
-        } else {
-            cur_ep
-        }
-        return SnapshotRingStats {
-            current_epoch: cur_ep,
-            oldest_delta_from_epoch: oldest,
-            buffered_deltas: builtin.lossy_to[u32](r_len),
-            buffered_bytes: ss_load_state[S, D](p).buffered_bytes,
-            max_deltas: ss_load_state[S, D](p).max_deltas,
-            max_bytes: ss_load_state[S, D](p).max_bytes,
-            retired_snapshots: ss_load_state[S, D](p).retired_snapshots,
-            jumbo_resets: ss_load_state[S, D](p).jumbo_resets,
-            active_consumers: live_c,
-        }
+        return unsafe { (*self.ptr).stats[S](self.state.get()) }
     }
 
     /// Registers an independent consumer cursor starting at `last_seen_epoch = 0`
@@ -379,66 +333,14 @@ impl[S, D] SnapshotSignal[S, D] {
         self,
         default_reset_chunk_units: u32,
     ) -> Result[SnapshotConsumerId, SnapshotSignalError] {
-        let p = self.ptr
-        if ss_load_state[S, D](p).disposed {
+        if self.state.get().disposed {
             return Err(SnapshotSignalError.Disposed)
         }
-        let chunk_u: u32 = if default_reset_chunk_units == 0 { 64 } else { default_reset_chunk_units }
-        let mut i: i64 = 0
-        let c_len = unsafe { (*p).consumers.len() }
-        while i < c_len {
-            let slot = unsafe { (*p).consumers.index_get(i) }
-            if !slot.active {
-                let next_gen = slot.generation + 1
-                let _ = unsafe {
-                    (*p).consumers.set(i, SnapshotConsumerSlot {
-                        active: true,
-                        generation: next_gen,
-                        last_seen_epoch: 0,
-                        reset_chunk_units: chunk_u,
-                    })
-                }
-                return Ok(SnapshotConsumerId {
-                    slot: builtin.lossy_to[u32](i),
-                    generation: next_gen,
-                })
-            }
-            i = i + 1
-        }
-        let idx = c_len
-        unsafe {
-            (*p).consumers.push(SnapshotConsumerSlot {
-                active: true,
-                generation: 1,
-                last_seen_epoch: 0,
-                reset_chunk_units: chunk_u,
-            })
-        }
-        return Ok(SnapshotConsumerId {
-            slot: builtin.lossy_to[u32](idx),
-            generation: 1,
-        })
+        return unsafe { (*self.ptr).register(default_reset_chunk_units) }
     }
 
     pub fn unregister_consumer(self, consumer: SnapshotConsumerId) -> bool {
-        let p = self.ptr
-        let idx = builtin.to[i64](consumer.slot)
-        if idx < 0 || idx >= unsafe { (*p).consumers.len() } {
-            return false
-        }
-        let cur = unsafe { (*p).consumers.index_get(idx) }
-        if !cur.active || cur.generation != consumer.generation {
-            return false
-        }
-        let _ = unsafe {
-            (*p).consumers.set(idx, SnapshotConsumerSlot {
-                active: false,
-                generation: cur.generation + 1,
-                last_seen_epoch: 0,
-                reset_chunk_units: cur.reset_chunk_units,
-            })
-        }
-        return true
+        return unsafe { (*self.ptr).unregister(consumer) }
     }
 
     /// Read the packed value used by graph bindings, without exposing a read context.
@@ -448,8 +350,7 @@ impl[S, D] SnapshotSignal[S, D] {
         if write.graph_instance() != self.graph_instance {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
-        let p = self.ptr
-        if ss_load_state[S, D](p).disposed {
+        if self.state.get().disposed {
             return Err(SnapshotSignalError.Disposed)
         }
         if !write.owner_is_live(self.owner) {
@@ -458,11 +359,11 @@ impl[S, D] SnapshotSignal[S, D] {
         let raw_cur = write.peek_i64(self.epoch_sig) ?? {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
-        let cookie = ss_load_state[S, D](p).cookie_hi15
+        let cookie = self.state.get().cookie_hi15
         let sig_epoch = ss_verify_signal_word(raw_cur, cookie) ?? {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
-        let prev_epoch = ss_load_state[S, D](p).current_epoch
+        let prev_epoch = self.state.get().current_epoch
         if sig_epoch != prev_epoch {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
@@ -485,53 +386,19 @@ impl[S, D] SnapshotSignal[S, D] {
             return Err(SnapshotSignalError.ComputePhaseWriteForbidden)
         }
         let _ = self.validated_epoch_word(graph)?
-        let p = self.ptr
-        let sp = unsafe { (*p).state_ptr }
-        let mut st = unsafe { *sp }
+        let mut st = self.state.get()
         let cookie = st.cookie_hi15
         let prev_epoch = st.current_epoch
         let prev_snap = st.current_snapshot
         let next_epoch = prev_epoch + 1
-        let d_bytes = builtin.to[u64](approx_bytes)
-        let max_b = st.max_bytes
-
-        if d_bytes > max_b {
-            // Single jumbo delta exceeds total ring byte budget: clear ring in one step.
-            unsafe { (*p).ring.clear() }
-            st.buffered_bytes = 0
-            st.jumbo_resets = st.jumbo_resets + 1
-            st.last_jumbo_epoch = next_epoch
-            st.last_evict_was_bytes = true
-        } else {
-            unsafe {
-                (*p).ring.push(DeltaEnvelope[D] {
-                    from_epoch: prev_epoch,
-                    to_epoch: next_epoch,
-                    approx_bytes: approx_bytes,
-                    delta: delta,
-                })
-            }
-            st.buffered_bytes = st.buffered_bytes + d_bytes
-
-            let max_cnt = builtin.to[i64](st.max_deltas)
-            while unsafe { (*p).ring.len() } > max_cnt || st.buffered_bytes > max_b {
-                let over_bytes = st.buffered_bytes > max_b
-                if let Some(evicted) = unsafe { (*p).ring.remove(0) } {
-                    let ev_b = builtin.to[u64](evicted.approx_bytes)
-                    st.buffered_bytes = if st.buffered_bytes >= ev_b { st.buffered_bytes - ev_b } else { 0 }
-                    st.last_evict_was_bytes = over_bytes
-                } else {
-                    break
-                }
-            }
-        }
+        unsafe { (*self.ptr).retain_delta[S](mut st, next_epoch, delta, approx_bytes) }
 
         let hook = st.release_hook
         st.current_snapshot = next_snapshot
         st.current_epoch = next_epoch
         st.total_units_hint = total_units_hint
         st.retired_snapshots = st.retired_snapshots + 1
-        unsafe { *sp = st }
+        self.state.set(st)
 
         if let Some(rel) = hook {
             rel(prev_snap)
@@ -548,17 +415,16 @@ impl[S, D] SnapshotSignal[S, D] {
         if track.graph_instance() != self.graph_instance {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
-        let p = self.ptr
-        if ss_load_state[S, D](p).disposed {
+        if self.state.get().disposed {
             return Err(SnapshotSignalError.Disposed)
         }
         let raw = track.get_i64(self.epoch_sig) ?? {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
-        let ep = ss_verify_signal_word(raw, ss_load_state[S, D](p).cookie_hi15) ?? {
+        let ep = ss_verify_signal_word(raw, self.state.get().cookie_hi15) ?? {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
-        if ep != ss_load_state[S, D](p).current_epoch {
+        if ep != self.state.get().current_epoch {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
         return Ok(ep)
@@ -571,17 +437,16 @@ impl[S, D] SnapshotSignal[S, D] {
         if read.graph_instance() != self.graph_instance {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
-        let p = self.ptr
-        if ss_load_state[S, D](p).disposed {
+        if self.state.get().disposed {
             return Err(SnapshotSignalError.Disposed)
         }
         let raw = read.peek_i64(self.epoch_sig) ?? {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
-        let ep = ss_verify_signal_word(raw, ss_load_state[S, D](p).cookie_hi15) ?? {
+        let ep = ss_verify_signal_word(raw, self.state.get().cookie_hi15) ?? {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
-        if ep != ss_load_state[S, D](p).current_epoch {
+        if ep != self.state.get().current_epoch {
             return Err(SnapshotSignalError.ForeignGraphOrDisposed)
         }
         return Ok(ep)
@@ -592,7 +457,7 @@ impl[S, D] SnapshotSignal[S, D] {
     @no_suspend
     pub fn peek_snapshot(self, read: ReadCtx) -> Result[S, SnapshotSignalError] {
         let _ = self.peek_epoch(read)?
-        return Ok(ss_load_state[S, D](self.ptr).current_snapshot)
+        return Ok(self.state.get().current_snapshot)
     }
 
     fn pull_after_verified_epoch(
@@ -600,107 +465,7 @@ impl[S, D] SnapshotSignal[S, D] {
         live_epoch: u64,
         consumer: SnapshotConsumerId,
     ) -> Result[SnapshotPull[S, D], SnapshotSignalError] {
-        let p = self.ptr
-        let idx = builtin.to[i64](consumer.slot)
-        if idx < 0 || idx >= unsafe { (*p).consumers.len() } {
-            return Err(SnapshotSignalError.InvalidConsumer)
-        }
-        let mut slot = unsafe { (*p).consumers.index_get(idx) }
-        if !slot.active || slot.generation != consumer.generation {
-            return Err(SnapshotSignalError.InvalidConsumer)
-        }
-
-        // 1. Idempotent duplicate pull at same epoch -> Unchanged
-        if slot.last_seen_epoch == live_epoch {
-            return Ok(SnapshotPull.Unchanged {
-                epoch: live_epoch,
-                snapshot: ss_load_state[S, D](p).current_snapshot,
-            })
-        }
-
-        let prev_seen = slot.last_seen_epoch
-        let chunk_units = slot.reset_chunk_units
-        slot.last_seen_epoch = live_epoch
-        let _ = unsafe { (*p).consumers.set(idx, slot) }
-        let units_hint = ss_load_state[S, D](p).total_units_hint
-
-        // 2. First pull from newly registered consumer -> InitialBootstrap FullReset
-        if prev_seen == 0 {
-            return Ok(SnapshotPull.FullReset {
-                epoch: live_epoch,
-                snapshot: ss_load_state[S, D](p).current_snapshot,
-                reason: FullResetReason.InitialBootstrap,
-                reset_plan: ChunkedResetPlan.begin(live_epoch, units_hint, chunk_units),
-            })
-        }
-
-        // 3. Check if a jumbo delta occurred since `prev_seen` or if `prev_seen` fell off the ring
-        if ss_load_state[S, D](p).last_jumbo_epoch > prev_seen {
-            return Ok(SnapshotPull.FullReset {
-                epoch: live_epoch,
-                snapshot: ss_load_state[S, D](p).current_snapshot,
-                reason: FullResetReason.JumboDeltaReset,
-                reset_plan: ChunkedResetPlan.begin(live_epoch, units_hint, chunk_units),
-            })
-        }
-
-        let r_len = unsafe { (*p).ring.len() }
-        let evict_bytes = ss_load_state[S, D](p).last_evict_was_bytes
-        if r_len == 0 || unsafe { (*p).ring.index_get(0).from_epoch } > prev_seen {
-            let reason = if evict_bytes {
-                FullResetReason.ByteBudgetOverflow
-            } else {
-                FullResetReason.CountRingOverflow
-            }
-            return Ok(SnapshotPull.FullReset {
-                epoch: live_epoch,
-                snapshot: ss_load_state[S, D](p).current_snapshot,
-                reason: reason,
-                reset_plan: ChunkedResetPlan.begin(live_epoch, units_hint, chunk_units),
-            })
-        }
-
-        // 4. Locate exact contiguous chain `prev_seen -> ... -> live_epoch`
-        let mut deltas = Vec[DeltaEnvelope[D]].new()
-        let mut expected_from = prev_seen
-        let mut bytes_acc: u64 = 0
-        let mut ri: i64 = 0
-        while ri < r_len {
-            let env = unsafe { (*p).ring.index_get(ri) }
-            if env.from_epoch == expected_from {
-                let approx_b = env.approx_bytes
-                let to_ep = env.to_epoch
-                deltas.push(env)
-                bytes_acc = bytes_acc + builtin.to[u64](approx_b)
-                expected_from = to_ep
-                if expected_from == live_epoch {
-                    break
-                }
-            }
-            ri = ri + 1
-        }
-
-        if expected_from != live_epoch {
-            deltas.drop()
-            let reason = if evict_bytes {
-                FullResetReason.ByteBudgetOverflow
-            } else {
-                FullResetReason.CountRingOverflow
-            }
-            return Ok(SnapshotPull.FullReset {
-                epoch: live_epoch,
-                snapshot: ss_load_state[S, D](p).current_snapshot,
-                reason: reason,
-                reset_plan: ChunkedResetPlan.begin(live_epoch, units_hint, chunk_units),
-            })
-        }
-
-        return Ok(SnapshotPull.Incremental {
-            epoch: live_epoch,
-            snapshot: ss_load_state[S, D](p).current_snapshot,
-            deltas: move deltas,
-            total_delta_bytes: bytes_acc,
-        })
+        return unsafe { (*self.ptr).pull[S](self.state.get(), live_epoch, consumer) }
     }
 
     /// Pulls changes for `consumer` via `ReadCtx` without creating a reactive dependency edge.
@@ -743,8 +508,7 @@ impl[S, D] SnapshotSignal[S, D] {
         if write.graph_instance() != self.graph_instance {
             return false
         }
-        let p = self.ptr
-        if ss_load_state[S, D](p).disposed {
+        if self.state.get().disposed {
             return false
         }
         let mut graph = write
@@ -752,19 +516,18 @@ impl[S, D] SnapshotSignal[S, D] {
             return false
         }
         let raw_cur = graph.peek_i64(self.epoch_sig) ?? { return false }
-        if ss_verify_signal_word(raw_cur, ss_load_state[S, D](p).cookie_hi15).is_none() {
+        if ss_verify_signal_word(raw_cur, self.state.get().cookie_hi15).is_none() {
             return false
         }
         let disposed_ok = graph.dispose_owner(self.owner)
-        let sp = unsafe { (*p).state_ptr }
-        let mut st = unsafe { *sp }
+        let mut st = self.state.get()
         let last_snap = st.current_snapshot
         let hook = st.release_hook
         st.disposed = true
         st.buffered_bytes = 0
         st.retired_snapshots = st.retired_snapshots + 1
-        unsafe { *sp = st }
-        unsafe { (*p).ring.clear() }
+        self.state.set(st)
+        unsafe { (*self.ptr).ring.clear() }
         if let Some(rel) = hook {
             rel(last_snap)
         }
@@ -774,8 +537,232 @@ impl[S, D] SnapshotSignal[S, D] {
     /// Releases heap containers owned by the `SnapshotSignal` handle.
     pub fn destroy(self) -> void {
         if builtin.addr(self.ptr) != 0 {
-            unsafe { builtin.drop_in_place[SnapshotSignalInner[S, D]](*self.ptr) }
+            unsafe { builtin.drop_in_place[SnapshotSignalInner[D]](*self.ptr) }
         }
         self.arena.destroy()
+    }
+}
+
+// Keep vector borrows local to a single operation. Release callbacks and
+// graph notifications run only after these methods return.
+impl[D] SnapshotSignalInner[D] {
+    fn stats[S](self, state: SnapshotSignalState[S]) -> SnapshotRingStats {
+        let mut live_c: u32 = 0
+        let mut ci: i64 = 0
+        let c_len = self.consumers.len()
+        while ci < c_len {
+            if self.consumers.index_get(ci).active {
+                live_c = live_c + 1
+            }
+            ci = ci + 1
+        }
+        let r_len = self.ring.len()
+        let cur_ep = state.current_epoch
+        let oldest = if r_len > 0 {
+            self.ring.index_get(0).from_epoch
+        } else {
+            cur_ep
+        }
+        return SnapshotRingStats {
+            current_epoch: cur_ep,
+            oldest_delta_from_epoch: oldest,
+            buffered_deltas: builtin.lossy_to[u32](r_len),
+            buffered_bytes: state.buffered_bytes,
+            max_deltas: state.max_deltas,
+            max_bytes: state.max_bytes,
+            retired_snapshots: state.retired_snapshots,
+            jumbo_resets: state.jumbo_resets,
+            active_consumers: live_c,
+        }
+    }
+
+    fn register(mut self, default_reset_chunk_units: u32) -> Result[SnapshotConsumerId, SnapshotSignalError] {
+        let chunk_u: u32 = if default_reset_chunk_units == 0 { 64 } else { default_reset_chunk_units }
+        let mut i: i64 = 0
+        let c_len = self.consumers.len()
+        while i < c_len {
+            let slot = self.consumers.index_get(i)
+            if !slot.active {
+                let next_gen = slot.generation + 1
+                let _ = self.consumers.set(i, SnapshotConsumerSlot {
+                    active: true,
+                    generation: next_gen,
+                    last_seen_epoch: 0,
+                    reset_chunk_units: chunk_u,
+                })
+                return Ok(SnapshotConsumerId {
+                    slot: builtin.lossy_to[u32](i),
+                    generation: next_gen,
+                })
+            }
+            i = i + 1
+        }
+        let idx = c_len
+        self.consumers.push(SnapshotConsumerSlot {
+            active: true,
+            generation: 1,
+            last_seen_epoch: 0,
+            reset_chunk_units: chunk_u,
+        })
+        return Ok(SnapshotConsumerId {
+            slot: builtin.lossy_to[u32](idx),
+            generation: 1,
+        })
+    }
+
+    fn unregister(mut self, consumer: SnapshotConsumerId) -> bool {
+        let idx = builtin.to[i64](consumer.slot)
+        if idx < 0 || idx >= self.consumers.len() {
+            return false
+        }
+        let cur = self.consumers.index_get(idx)
+        if !cur.active || cur.generation != consumer.generation {
+            return false
+        }
+        let _ = self.consumers.set(idx, SnapshotConsumerSlot {
+            active: false,
+            generation: cur.generation + 1,
+            last_seen_epoch: 0,
+            reset_chunk_units: cur.reset_chunk_units,
+        })
+        return true
+    }
+
+    fn retain_delta[S](mut self, mut st: SnapshotSignalState[S], next_epoch: u64, delta: D, approx_bytes: u32) -> void {
+        let prev_epoch = st.current_epoch
+        let d_bytes = builtin.to[u64](approx_bytes)
+        let max_b = st.max_bytes
+
+        if d_bytes > max_b {
+            // Single jumbo delta exceeds total ring byte budget: clear ring in one step.
+            self.ring.clear()
+            st.buffered_bytes = 0
+            st.jumbo_resets = st.jumbo_resets + 1
+            st.last_jumbo_epoch = next_epoch
+            st.last_evict_was_bytes = true
+        } else {
+            self.ring.push(DeltaEnvelope[D] {
+                from_epoch: prev_epoch,
+                to_epoch: next_epoch,
+                approx_bytes: approx_bytes,
+                delta: delta,
+            })
+            st.buffered_bytes = st.buffered_bytes + d_bytes
+
+            let max_cnt = builtin.to[i64](st.max_deltas)
+            while self.ring.len() > max_cnt || st.buffered_bytes > max_b {
+                let over_bytes = st.buffered_bytes > max_b
+                if let Some(evicted) = self.ring.remove(0) {
+                    let ev_b = builtin.to[u64](evicted.approx_bytes)
+                    st.buffered_bytes = if st.buffered_bytes >= ev_b { st.buffered_bytes - ev_b } else { 0 }
+                    st.last_evict_was_bytes = over_bytes
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    fn pull[S](mut self, state: SnapshotSignalState[S], live_epoch: u64, consumer: SnapshotConsumerId) -> Result[SnapshotPull[S, D], SnapshotSignalError] {
+        let idx = builtin.to[i64](consumer.slot)
+        if idx < 0 || idx >= self.consumers.len() {
+            return Err(SnapshotSignalError.InvalidConsumer)
+        }
+        let mut slot = self.consumers.index_get(idx)
+        if !slot.active || slot.generation != consumer.generation {
+            return Err(SnapshotSignalError.InvalidConsumer)
+        }
+
+        // 1. Idempotent duplicate pull at same epoch -> Unchanged
+        if slot.last_seen_epoch == live_epoch {
+            return Ok(SnapshotPull.Unchanged {
+                epoch: live_epoch,
+                snapshot: state.current_snapshot,
+            })
+        }
+
+        let prev_seen = slot.last_seen_epoch
+        let chunk_units = slot.reset_chunk_units
+        slot.last_seen_epoch = live_epoch
+        let _ = self.consumers.set(idx, slot)
+        let units_hint = state.total_units_hint
+
+        // 2. First pull from newly registered consumer -> InitialBootstrap FullReset
+        if prev_seen == 0 {
+            return Ok(SnapshotPull.FullReset {
+                epoch: live_epoch,
+                snapshot: state.current_snapshot,
+                reason: FullResetReason.InitialBootstrap,
+                reset_plan: ChunkedResetPlan.begin(live_epoch, units_hint, chunk_units),
+            })
+        }
+
+        // 3. Check if a jumbo delta occurred since `prev_seen` or if `prev_seen` fell off the ring
+        if state.last_jumbo_epoch > prev_seen {
+            return Ok(SnapshotPull.FullReset {
+                epoch: live_epoch,
+                snapshot: state.current_snapshot,
+                reason: FullResetReason.JumboDeltaReset,
+                reset_plan: ChunkedResetPlan.begin(live_epoch, units_hint, chunk_units),
+            })
+        }
+
+        let r_len = self.ring.len()
+        let evict_bytes = state.last_evict_was_bytes
+        if r_len == 0 || self.ring.index_get(0).from_epoch > prev_seen {
+            let reason = if evict_bytes {
+                FullResetReason.ByteBudgetOverflow
+            } else {
+                FullResetReason.CountRingOverflow
+            }
+            return Ok(SnapshotPull.FullReset {
+                epoch: live_epoch,
+                snapshot: state.current_snapshot,
+                reason: reason,
+                reset_plan: ChunkedResetPlan.begin(live_epoch, units_hint, chunk_units),
+            })
+        }
+
+        // 4. Locate exact contiguous chain `prev_seen -> ... -> live_epoch`
+        let mut deltas = Vec[DeltaEnvelope[D]].new()
+        let mut expected_from = prev_seen
+        let mut bytes_acc: u64 = 0
+        let mut ri: i64 = 0
+        while ri < r_len {
+            let env = self.ring.index_get(ri)
+            if env.from_epoch == expected_from {
+                let approx_b = env.approx_bytes
+                let to_ep = env.to_epoch
+                deltas.push(env)
+                bytes_acc = bytes_acc + builtin.to[u64](approx_b)
+                expected_from = to_ep
+                if expected_from == live_epoch {
+                    break
+                }
+            }
+            ri = ri + 1
+        }
+
+        if expected_from != live_epoch {
+            deltas.drop()
+            let reason = if evict_bytes {
+                FullResetReason.ByteBudgetOverflow
+            } else {
+                FullResetReason.CountRingOverflow
+            }
+            return Ok(SnapshotPull.FullReset {
+                epoch: live_epoch,
+                snapshot: state.current_snapshot,
+                reason: reason,
+                reset_plan: ChunkedResetPlan.begin(live_epoch, units_hint, chunk_units),
+            })
+        }
+
+        return Ok(SnapshotPull.Incremental {
+            epoch: live_epoch,
+            snapshot: state.current_snapshot,
+            deltas: move deltas,
+            total_delta_bytes: bytes_acc,
+        })
     }
 }
