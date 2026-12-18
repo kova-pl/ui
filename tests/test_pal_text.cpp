@@ -117,6 +117,16 @@ int main() {
     Shape::Bar partial{1, second.cells[1].leading_x, second.bounds_w};
     CHECK(second.path_spans(false, &partial) == 3 && partial.found);
 
+#ifdef __APPLE__
+    Shape emoji("😀"), spaces(" \t\n\u200b");
+    unsigned emoji_contours = 0;
+    CHECK(emoji.cell_count == 1 && emoji.cells[0].utf16_end == 2 && emoji.bounds_w > 0);
+    CHECK(emoji.path_spans(true, nullptr, &emoji_contours) == 1 && emoji_contours >= 2);
+    CHECK(spaces.outline_byte_len == 0);
+    std::printf("emoji contours=%u advance=%.9g whitespace bytes=%u\n",
+                emoji_contours, emoji.bounds_w, spaces.outline_byte_len);
+#endif
+
     Span spans[] = {{0,8,0,12,400,0}, {8,9,0,30,700,0}};
     Box box{8,9,12,2};
     Shape mixed("中😀MM", false, spans, 2, &box);

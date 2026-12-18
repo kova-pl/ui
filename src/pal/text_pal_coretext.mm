@@ -125,6 +125,18 @@ void append_path(std::vector<uint8_t>& bytes, CGPathRef path, uint32_t& count) {
     });
 }
 
+// The paragraph tape carries only vector paths. For bitmap-only color glyphs,
+// leave a hollow marker inside the ink bounds without changing the advance.
+CGPathRef bitmap_marker(CTFontRef font, CGGlyph glyph, const CGAffineTransform& tx) {
+    if (!(CTFontGetSymbolicTraits(font) & kCTFontColorGlyphsTrait)) return nullptr;
+    CGRect ink = CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, &glyph, nullptr, 1);
+    if (CGRectIsEmpty(ink)) return nullptr;
+    CGFloat thickness = std::min(ink.size.width, ink.size.height) / 12;
+    auto frame = owned(CGPathCreateWithRect(CGRectInset(ink, thickness/2, thickness/2), &tx));
+    return frame ? CGPathCreateCopyByStrokingPath(frame.get(), nullptr, thickness,
+                                                  kCGLineCapButt, kCGLineJoinMiter, 4) : nullptr;
+}
+
 void append_run(Native& p, CTRunRef run, NSString* text, float baseline) {
     const CFIndex n = CTRunGetGlyphCount(run);
     if (!n) return;
@@ -167,7 +179,11 @@ void append_run(Native& p, CTRunRef run, NSString* text, float baseline) {
         }
         CGAffineTransform tx = CGAffineTransformMake(1, 0, 0, -1, pos.x, baseline-pos.y);
         auto path = owned(CTFontCreatePathForGlyph(font, glyphs[g], &tx));
-        if (!path) continue;
+        if ((!path || CGPathIsEmpty(path.get())) && end > x &&
+            ![[NSCharacterSet whitespaceAndNewlineCharacterSet] characterIsMember:p.text[i]]) {
+            path.reset(bitmap_marker(font, glyphs[g], tx));
+        }
+        if (!path || CGPathIsEmpty(path.get())) continue;
         if (header == SIZE_MAX) header = p.begin_path(p.span[i]);
         append_path(bytes, path.get(), count);
     }
