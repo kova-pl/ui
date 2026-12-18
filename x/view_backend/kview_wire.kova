@@ -3,12 +3,13 @@
 package x.view_backend.kview_wire
 
 import std.collections.{HashMap, Vec}
+import std.encoding.{ByteString}
 import std.math.{is_inf, is_nan}
 import std.text.{is_valid_utf8}
-import x.pal.sys.{kova_pal_calloc, sb_byte, sb_finish, sb_new}
+import x.pal.sys.{sb_byte, sb_finish, sb_new}
 import x.view_backend.agent_schema.{
     AgentSchemaNode, compute_agent_schema_digests_slice,
-    project_agent_schema_slices, serialize_agent_sidecar_bytes, slot_key_u64
+    project_agent_schema_slices, serialize_agent_sidecar_slices, slot_key_u64
 }
 import x.view_backend.view_hir.{
     BOUNDARY_REPAINT_LAYER, CHILD_EACH, CHILD_NODE, CHILD_VIEW, CHILD_WHEN,
@@ -16,7 +17,7 @@ import x.view_backend.view_hir.{
     EXPR_LITERAL, EXPR_READ_FIELD, EXPR_READ_SIGNAL, EXPR_DISPATCH_THUNK,
     ExprInstruction, FieldImport, Literal, NO_INDEX, PRIM_CANVAS, PropertyWrite,
     SourceSpan, StyleConstant, VIEW_HIR_SCHEMA, ViewHirUnit, ViewNode, ViewTemplate,
-    bits_to_f32, open_str, property_schema, sha256_bytes_vec, str_byte
+    bits_to_f32, open_str, property_schema, sha256_hex_slice, hex_to_bytes_exact, str_byte
 }
 
 pub const KVIEW_MAGIC: u32 = 0x3157564b
@@ -105,65 +106,37 @@ pub struct KviewHeader {
     pub reserved: u16,
 }
 
-fn __kw_mut_slice[T](data: i64, count: i64) -> []mut T {
-    let base = if count == 0 { 0 } else { data }
-    let words: [2]usize = [builtin.lossy_to[usize](base), builtin.lossy_to[usize](count)]
-    let header = words[0..2]
-    let address = unsafe { builtin.lossy_to[i64](builtin.addr(header.as_ptr())) }
-    return unsafe { ptr_load[[]mut T](address, 0) }
-}
-
-fn __kw_ro_slice[T](data: i64, count: i64) -> []T {
-    let base = if count == 0 { 0 } else { data }
-    let words: [2]usize = [builtin.lossy_to[usize](base), builtin.lossy_to[usize](count)]
-    let header = words[0..2]
-    let address = unsafe { builtin.lossy_to[i64](builtin.addr(header.as_ptr())) }
-    return unsafe { ptr_load[[]T](address, 0) }
-}
-
+// Immutable bytes keep independent cursor copies valid after the source Vec drops.
 pub struct KviewBytesRef {
-    cell_addr: i64,
-    data_addr: i64,
-    byte_len: i64,
-}
-
-struct KviewBytesCell {
-    bytes: Vec[u8],
+    data: ByteString,
 }
 
 @io
 pub fn kview_share_bytes(bytes: []u8) -> KviewBytesRef {
-    let n = bytes.len()
-    let mut copy = Vec[u8].with_capacity(n)
-    let mut i: i64 = 0
-    while i < n {
-        copy.push(bytes[i])
-        i = i + 1
-    }
-    let cs = copy.as_slice()
-    let data_addr = if n == 0 { 0 } else { unsafe { builtin.lossy_to[i64](builtin.addr(cs.as_ptr())) } }
-    let cell_addr = builtin.lossy_to[i64](unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[KviewBytesCell]())) })
-    let mut cell_s = __kw_mut_slice[KviewBytesCell](cell_addr, 1)
-    cell_s[0].bytes = move copy
-    return KviewBytesRef { cell_addr: cell_addr, data_addr: data_addr, byte_len: n }
+    return KviewBytesRef { data: ByteString.from_slice(bytes) }
 }
 
 impl KviewBytesRef {
     pub fn empty() -> KviewBytesRef {
-        return KviewBytesRef { cell_addr: 0, data_addr: 0, byte_len: 0 }
+        let empty: []u8 = []
+        return KviewBytesRef { data: ByteString.from_slice(empty) }
     }
-    pub fn as_slice(self) -> []u8 {
-        return __kw_ro_slice[u8](self.data_addr, self.byte_len)
-    }
-    pub fn len(self) -> i64 {
-        return self.byte_len
-    }
+
+    pub fn as_slice(self) -> ByteString { return self.data }
+    pub fn len(self) -> i64 { return self.data.len() }
     pub fn byte_or(self, idx: i64, fallback: u8) -> u8 {
-        if self.data_addr == 0 || idx < 0 || idx >= self.byte_len {
-            return fallback
-        }
-        let s = __kw_ro_slice[u8](self.data_addr, self.byte_len)
-        return s[idx]
+        return self.data.at(idx) ?? fallback
+    }
+
+    fn word(self, pos: i64) -> u32 {
+        return (self.byte_or(pos, 0) as u32) | ((self.byte_or(pos + 1, 0) as u32) << 8) |
+            ((self.byte_or(pos + 2, 0) as u32) << 16) | ((self.byte_or(pos + 3, 0) as u32) << 24)
+    }
+
+    fn copy_range(self, start: i64, len: i64) -> Vec[u8] {
+        let mut out = Vec[u8].with_capacity(len)
+        for i in 0..len { out.push(self.byte_or(start + i, 0)) }
+        return out
     }
 }
 
@@ -235,7 +208,7 @@ pub fn is_canvas_tape_target_node(node: ViewNode) -> bool {
 // UTF-8 Slice Validator & CanvasTape Validator
 // ============================================================================
 
-pub fn valid_utf8_slice(bytes: []u8, start: i64, len: i64) -> bool {
+fn wire_valid_utf8_bytes(bytes: []u8, start: i64, len: i64) -> bool {
     let end = start + len
     if start < 0 || len < 0 || end > bytes.len() { return false }
     let mut i = start
@@ -272,13 +245,19 @@ pub fn valid_utf8_slice(bytes: []u8, start: i64, len: i64) -> bool {
     return true
 }
 
-pub fn slice_to_string_lossless(bytes: []u8, start: i64, len: i64) -> String {
-    let n = bytes.len()
+pub fn valid_utf8_slice(bytes: ByteString, start: i64, len: i64) -> bool {
+    if start < 0 || len < 0 || start > bytes.len() - len { return false }
+    let source = KviewBytesRef { data: bytes }
+    let part = source.copy_range(start, len)
+    return wire_valid_utf8_bytes(part.as_slice(), 0, len)
+}
+
+pub fn slice_to_string_lossless(bytes: ByteString, start: i64, len: i64) -> String {
     let buf = sb_new()
     let mut i: i64 = 0
     while i < len {
         let idx = start + i
-        sb_byte(buf, if idx >= 0 && idx < n { bytes[idx] } else { 0 })
+        sb_byte(buf, bytes.at(idx) ?? 0)
         i = i + 1
     }
     return sb_finish(buf)
@@ -532,7 +511,7 @@ pub fn validate_canvas_tape_slice(bytes: []u8, start: i64, len: i64) -> Result[b
             if flen > end - pos { return Err("truncated canvas command") }
             let f_start = pos
             pos = pos + flen
-            if !valid_utf8_slice(bytes, t_start, tlen) || !valid_utf8_slice(bytes, f_start, flen) {
+            if !wire_valid_utf8_bytes(bytes, t_start, tlen) || !wire_valid_utf8_bytes(bytes, f_start, flen) {
                 return Err("invalid canvas text UTF-8")
             }
         } else if opcode == 27 {
@@ -713,7 +692,7 @@ pub fn compute_state_layout_fingerprint(abi: u32, fields: Vec[FieldImport]) -> u
         write_field_import(mut material, f)
         i = i + 1
     }
-    let hash = sha256_bytes_vec(material)
+    let hash = hex_to_bytes_exact(sha256_hex_slice(material.as_slice()), 32) ?? Vec[u8].new()
     let hs = hash.as_slice()
     let lo = read_u32_le_slice_at(hs, 0) as u64
     let hi = read_u32_le_slice_at(hs, 4) as u64
@@ -744,74 +723,63 @@ struct CanvasSectionResult {
     uses_prose: bool,
 }
 
-struct WireStringPoolInner {
+struct WireStringPool {
     indexes: HashMap[String, u32],
     bytes: Vec[u8],
     count: u32,
 }
 
-struct WireStringPool {
-    addr: i64,
-}
-
 fn new_string_pool() -> WireStringPool {
-    let addr = builtin.lossy_to[i64](unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[WireStringPoolInner]())) })
-    let mut s = __kw_mut_slice[WireStringPoolInner](addr, 1)
-    s[0].indexes = HashMap[String, u32].new()
-    s[0].bytes = Vec[u8].new()
-    s[0].count = 0
-    return WireStringPool { addr: addr }
+    return WireStringPool { indexes: HashMap[String, u32].new(), bytes: Vec[u8].new(), count: 0 }
 }
 
-fn pool_intern(pool: WireStringPool, val: String) -> Result[(WireStringPool, u32), String] {
-    let mut s = __kw_mut_slice[WireStringPoolInner](pool.addr, 1)
-    if s[0].indexes.contains(val) {
-        return Ok((pool, s[0].indexes.index_get(val)))
+fn pool_intern(mut pool: WireStringPool, val: String) -> Result[u32, String] {
+    if pool.indexes.contains(val) {
+        return Ok(pool.indexes.index_get(val))
     }
     if !is_valid_utf8(val) {
         return Err("invalid KVW1 string UTF-8")
     }
-    let idx = wire_size_u32(s[0].count as u64)?
+    let idx = wire_size_u32(pool.count as u64)?
     let c = open_str(val)
     let blen = wire_size_u32(builtin.lossy_to[u64](c.len))?
-    let _ = s[0].indexes.insert(val, idx + 0)
-    s[0].bytes.push(builtin.lossy_to[u8](blen & 255))
-    s[0].bytes.push(builtin.lossy_to[u8]((blen >> 8) & 255))
-    s[0].bytes.push(builtin.lossy_to[u8]((blen >> 16) & 255))
-    s[0].bytes.push(builtin.lossy_to[u8]((blen >> 24) & 255))
+    let _ = pool.indexes.insert(val, idx + 0)
+    pool.bytes.push(builtin.lossy_to[u8](blen & 255))
+    pool.bytes.push(builtin.lossy_to[u8]((blen >> 8) & 255))
+    pool.bytes.push(builtin.lossy_to[u8]((blen >> 16) & 255))
+    pool.bytes.push(builtin.lossy_to[u8]((blen >> 24) & 255))
     let mut bi: i64 = 0
     while bi < c.len {
-        s[0].bytes.push(builtin.lossy_to[u8](str_byte(c, bi)))
+        pool.bytes.push(builtin.lossy_to[u8](str_byte(c, bi)))
         bi = bi + 1
     }
-    s[0].count = s[0].count + 1
-    return Ok((pool, idx))
+    pool.count = pool.count + 1
+    return Ok(idx)
 }
 
-fn write_wire_literal(mut out: Vec[u8], mut pool: WireStringPool, lit: Literal) -> Result[WireStringPool, String] {
+fn write_wire_literal(mut out: Vec[u8], mut pool: WireStringPool, lit: Literal) -> Result[void, String] {
     write_u16(mut out, lit.codec_id)
     write_u16(mut out, 0)
     let mut bits = lit.bits
     if lit.codec_id == CODEC_GERMAN_STRING24 {
         if bits != 0 { return Err("string literal has scalar bits") }
-        let (p1, sidx) = pool_intern(pool, lit.text)?
-        pool = p1
+        let sidx = pool_intern(mut pool, lit.text)?
         bits = sidx as u64
     } else if lit.text != "" {
         return Err("scalar literal has string text")
     }
     write_u64(mut out, bits)
-    return Ok(pool)
+    return Ok(void)
 }
 
-fn write_wire_property(mut out: Vec[u8], pool: WireStringPool, prop: PropertyWrite) -> Result[WireStringPool, String] {
+fn write_wire_property(mut out: Vec[u8], mut pool: WireStringPool, prop: PropertyWrite) -> Result[void, String] {
     write_u16(mut out, prop.property_id)
     write_u8(mut out, prop.dirty_tier)
     write_u8(mut out, 0)
-    return write_wire_literal(mut out, pool, prop.value)
+    return write_wire_literal(mut out, mut pool, prop.value)
 }
 
-fn encode_styles_section(mut pool: WireStringPool, styles: []StyleConstant) -> Result[PoolSectionResult, String] {
+fn encode_styles_section(move mut pool: WireStringPool, styles: []StyleConstant) -> Result[PoolSectionResult, String] {
     let mut bytes = Vec[u8].new()
     let count = wire_size_u32(builtin.lossy_to[u64](styles.len()))?
     let mut si: i64 = 0
@@ -839,102 +807,89 @@ fn encode_styles_section(mut pool: WireStringPool, styles: []StyleConstant) -> R
             }
             has_prev = true
             prev_id = p.property_id
-            pool = write_wire_property(mut bytes, pool, p)?
+            write_wire_property(mut bytes, mut pool, p)?
             pi = pi + 1
         }
         si = si + 1
     }
-    return Ok(PoolSectionResult { pool: pool, sec: SectionData { bytes: move bytes, count: count } })
-}
-
-struct ProgEncStateInner {
-    prog_bytes: Vec[u8],
-    smap_bytes: Vec[u8],
+    return Ok(PoolSectionResult { pool: move pool, sec: SectionData { bytes: move bytes, count: count } })
 }
 
 struct ProgEncState {
     pool: WireStringPool,
-    addr: i64,
+    prog_bytes: Vec[u8],
+    smap_bytes: Vec[u8],
     include_smap: bool,
     smap_count: u32,
     uses_expressions: bool,
 }
 
-fn new_prog_enc_state(pool: WireStringPool, move prog_bytes: Vec[u8], include_smap: bool) -> ProgEncState {
-    let addr = builtin.lossy_to[i64](unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[ProgEncStateInner]())) })
-    let mut s = __kw_mut_slice[ProgEncStateInner](addr, 1)
-    s[0].prog_bytes = move prog_bytes
-    s[0].smap_bytes = Vec[u8].new()
+fn new_prog_enc_state(move pool: WireStringPool, move prog_bytes: Vec[u8], include_smap: bool) -> ProgEncState {
     return ProgEncState {
-        pool: pool,
-        addr: addr,
+        pool: move pool,
+        prog_bytes: move prog_bytes,
+        smap_bytes: Vec[u8].new(),
         include_smap: include_smap,
         smap_count: 0,
         uses_expressions: false,
     }
 }
 
-fn prog_write_u8(st: ProgEncState, v: u8) -> void {
-    let mut inner = __kw_mut_slice[ProgEncStateInner](st.addr, 1)
-    inner[0].prog_bytes.push(v)
+fn prog_write_u8(mut st: ProgEncState, v: u8) -> void {
+    st.prog_bytes.push(v)
 }
 
-fn prog_write_u16(st: ProgEncState, v: u16) -> void {
-    let mut inner = __kw_mut_slice[ProgEncStateInner](st.addr, 1)
-    inner[0].prog_bytes.push(builtin.lossy_to[u8](v & 255))
-    inner[0].prog_bytes.push(builtin.lossy_to[u8]((v >> 8) & 255))
+fn prog_write_u16(mut st: ProgEncState, v: u16) -> void {
+    st.prog_bytes.push(builtin.lossy_to[u8](v & 255))
+    st.prog_bytes.push(builtin.lossy_to[u8]((v >> 8) & 255))
 }
 
-fn prog_write_u32(st: ProgEncState, v: u32) -> void {
-    let mut inner = __kw_mut_slice[ProgEncStateInner](st.addr, 1)
-    inner[0].prog_bytes.push(builtin.lossy_to[u8](v & 255))
-    inner[0].prog_bytes.push(builtin.lossy_to[u8]((v >> 8) & 255))
-    inner[0].prog_bytes.push(builtin.lossy_to[u8]((v >> 16) & 255))
-    inner[0].prog_bytes.push(builtin.lossy_to[u8]((v >> 24) & 255))
+fn prog_write_u32(mut st: ProgEncState, v: u32) -> void {
+    st.prog_bytes.push(builtin.lossy_to[u8](v & 255))
+    st.prog_bytes.push(builtin.lossy_to[u8]((v >> 8) & 255))
+    st.prog_bytes.push(builtin.lossy_to[u8]((v >> 16) & 255))
+    st.prog_bytes.push(builtin.lossy_to[u8]((v >> 24) & 255))
 }
 
-fn prog_write_u64(st: ProgEncState, v: u64) -> void {
-    prog_write_u32(st, builtin.lossy_to[u32](v & 4294967295))
-    prog_write_u32(st, builtin.lossy_to[u32]((v >> 32) & 4294967295))
+fn prog_write_u64(mut st: ProgEncState, v: u64) -> void {
+    prog_write_u32(mut st, builtin.lossy_to[u32](v & 4294967295))
+    prog_write_u32(mut st, builtin.lossy_to[u32]((v >> 32) & 4294967295))
 }
 
-fn prog_patch_u32(st: ProgEncState, offset: i64, v: u32) -> void {
-    let mut inner = __kw_mut_slice[ProgEncStateInner](st.addr, 1)
-    let _ = inner[0].prog_bytes.set(offset, builtin.lossy_to[u8](v & 255))
-    let _ = inner[0].prog_bytes.set(offset + 1, builtin.lossy_to[u8]((v >> 8) & 255))
-    let _ = inner[0].prog_bytes.set(offset + 2, builtin.lossy_to[u8]((v >> 16) & 255))
-    let _ = inner[0].prog_bytes.set(offset + 3, builtin.lossy_to[u8]((v >> 24) & 255))
+fn prog_patch_u32(mut st: ProgEncState, offset: i64, v: u32) -> void {
+    let _ = st.prog_bytes.set(offset, builtin.lossy_to[u8](v & 255))
+    let _ = st.prog_bytes.set(offset + 1, builtin.lossy_to[u8]((v >> 8) & 255))
+    let _ = st.prog_bytes.set(offset + 2, builtin.lossy_to[u8]((v >> 16) & 255))
+    let _ = st.prog_bytes.set(offset + 3, builtin.lossy_to[u8]((v >> 24) & 255))
 }
 
-fn smap_write_u32(st: ProgEncState, v: u32) -> void {
-    let mut inner = __kw_mut_slice[ProgEncStateInner](st.addr, 1)
-    inner[0].smap_bytes.push(builtin.lossy_to[u8](v & 255))
-    inner[0].smap_bytes.push(builtin.lossy_to[u8]((v >> 8) & 255))
-    inner[0].smap_bytes.push(builtin.lossy_to[u8]((v >> 16) & 255))
-    inner[0].smap_bytes.push(builtin.lossy_to[u8]((v >> 24) & 255))
+fn smap_write_u32(mut st: ProgEncState, v: u32) -> void {
+    st.smap_bytes.push(builtin.lossy_to[u8](v & 255))
+    st.smap_bytes.push(builtin.lossy_to[u8]((v >> 8) & 255))
+    st.smap_bytes.push(builtin.lossy_to[u8]((v >> 16) & 255))
+    st.smap_bytes.push(builtin.lossy_to[u8]((v >> 24) & 255))
 }
 
-fn prog_write_literal(mut st: ProgEncState, lit: Literal) -> Result[ProgEncState, String] {
-    prog_write_u16(st, lit.codec_id)
-    prog_write_u16(st, 0)
+fn prog_write_literal(mut st: ProgEncState, lit: Literal) -> Result[void, String] {
+    prog_write_u16(mut st, lit.codec_id)
+    prog_write_u16(mut st, 0)
     let mut bits = lit.bits
     if lit.codec_id == CODEC_GERMAN_STRING24 {
         if bits != 0 { return Err("string literal has scalar bits") }
-        let (p1, sidx) = pool_intern(st.pool, lit.text)?
-        st.pool = p1
+        let sidx = pool_intern(mut st.pool, lit.text)?
         bits = sidx as u64
     } else if lit.text != "" {
         return Err("scalar literal has string text")
     }
-    prog_write_u64(st, bits)
-    return Ok(st)
+    prog_write_u64(mut st, bits)
+    return Ok(void)
 }
 
-fn prog_write_property(st: ProgEncState, prop: PropertyWrite) -> Result[ProgEncState, String] {
-    prog_write_u16(st, prop.property_id)
-    prog_write_u8(st, prop.dirty_tier)
-    prog_write_u8(st, 0)
-    return prog_write_literal(st, prop.value)
+fn prog_write_property(mut st: ProgEncState, prop: PropertyWrite) -> Result[void, String] {
+    prog_write_u16(mut st, prop.property_id)
+    prog_write_u8(mut st, prop.dirty_tier)
+    prog_write_u8(mut st, 0)
+    return prog_write_literal(mut st, prop.value)
 }
 
 fn expr_op_to_wire(op: u8) -> Option[u8] {
@@ -958,7 +913,7 @@ fn expr_op_to_wire(op: u8) -> Option[u8] {
     }
 }
 
-fn encode_prog_expression(mut st: ProgEncState, code: []ExprInstruction) -> Result[ProgEncState, String] {
+fn encode_prog_expression(mut st: ProgEncState, code: []ExprInstruction) -> Result[void, String] {
     if code.len() == 0 {
         return Err("missing view expression")
     }
@@ -969,100 +924,87 @@ fn encode_prog_expression(mut st: ProgEncState, code: []ExprInstruction) -> Resu
         let Some(wop) = expr_op_to_wire(inst.op) else {
             return Err("unknown ViewHIR expression opcode")
         }
-        prog_write_u8(st, wop)
+        prog_write_u8(mut st, wop)
         if inst.op == EXPR_LITERAL {
-            st = prog_write_literal(st, inst.value)?
+            prog_write_literal(mut st, inst.value)?
         } else if inst.op == EXPR_READ_FIELD || inst.op == EXPR_READ_SIGNAL || inst.op == EXPR_DISPATCH_THUNK {
-            prog_write_u32(st, inst.import_idx)
+            prog_write_u32(mut st, inst.import_idx)
         }
         i = i + 1
     }
-    return Ok(st)
+    return Ok(void)
 }
 
-fn encode_prog_open_node(mut st: ProgEncState, nodes: []ViewNode, node_idx: i64) -> Result[ProgEncState, String] {
-    let inner = __kw_mut_slice[ProgEncStateInner](st.addr, 1)
+fn encode_prog_open_node(mut st: ProgEncState, nodes: []ViewNode, node_idx: i64) -> Result[void, String] {
     if st.include_smap && nodes[node_idx].source_span.file != "" {
-        let pc = wire_size_u32(builtin.lossy_to[u64](inner[0].prog_bytes.len()))?
-        let (p1, fidx) = pool_intern(st.pool, nodes[node_idx].source_span.file)?
-        st.pool = p1
-        smap_write_u32(st, pc)
-        smap_write_u32(st, fidx)
-        smap_write_u32(st, nodes[node_idx].source_span.line)
-        smap_write_u32(st, nodes[node_idx].source_span.col)
+        let pc = wire_size_u32(builtin.lossy_to[u64](st.prog_bytes.len()))?
+        let fidx = pool_intern(mut st.pool, nodes[node_idx].source_span.file)?
+        smap_write_u32(mut st, pc)
+        smap_write_u32(mut st, fidx)
+        smap_write_u32(mut st, nodes[node_idx].source_span.line)
+        smap_write_u32(mut st, nodes[node_idx].source_span.col)
         st.smap_count = st.smap_count + 1
     }
-    prog_write_u8(st, OP_OPEN_NODE)
-    prog_write_u8(st, nodes[node_idx].primitive)
-    prog_write_u8(st, nodes[node_idx].dirty_tier)
-    prog_write_u8(st, nodes[node_idx].boundary_flags)
-    prog_write_u32(st, nodes[node_idx].structural_slot_id)
-    prog_write_u32(st, nodes[node_idx].style_idx)
+    prog_write_u8(mut st, OP_OPEN_NODE)
+    prog_write_u8(mut st, nodes[node_idx].primitive)
+    prog_write_u8(mut st, nodes[node_idx].dirty_tier)
+    prog_write_u8(mut st, nodes[node_idx].boundary_flags)
+    prog_write_u32(mut st, nodes[node_idx].structural_slot_id)
+    prog_write_u32(mut st, nodes[node_idx].style_idx)
 
-    let props = nodes[node_idx].props.as_slice()
-    let mut i: i64 = 0
-    while i < props.len() {
-        prog_write_u8(st, OP_SET_LITERAL_PROPERTY)
-        st = prog_write_property(st, props[i])?
-        i = i + 1
-    }
-    let bags = nodes[node_idx].platform_bags.as_slice()
-    i = 0
-    while i < bags.len() {
-        let bprops = bags[i].props.as_slice()
-        let mut j: i64 = 0
-        while j < bprops.len() {
-            prog_write_u8(st, OP_SET_PLATFORM_PROPERTY)
-            prog_write_u8(st, bags[i].platform_mask)
-            st = prog_write_property(st, bprops[j])?
-            j = j + 1
+    for node in nodes[node_idx..node_idx + 1] {
+        for prop in node.props.as_slice() {
+            prog_write_u8(mut st, OP_SET_LITERAL_PROPERTY)
+            prog_write_property(mut st, prop)?
         }
-        i = i + 1
-    }
-    let rxs = nodes[node_idx].rx_bindings.as_slice()
-    i = 0
-    while i < rxs.len() {
-        st = encode_prog_expression(st, rxs[i].expression.as_slice())?
-        prog_write_u8(st, OP_WRITE_PROPERTY)
-        prog_write_u16(st, rxs[i].property_id)
-        prog_write_u8(st, rxs[i].dirty_tier)
-        let Some(schema) = property_schema(rxs[i].property_id) else {
-            return Err("unknown reactive property")
+        for bag in node.platform_bags.as_slice() {
+            for prop in bag.props.as_slice() {
+                prog_write_u8(mut st, OP_SET_PLATFORM_PROPERTY)
+                prog_write_u8(mut st, bag.platform_mask)
+                prog_write_property(mut st, prop)?
+            }
         }
-        prog_write_u16(st, schema.codec_id)
-        i = i + 1
+        for binding in node.rx_bindings.as_slice() {
+            encode_prog_expression(mut st, binding.expression.as_slice())?
+            prog_write_u8(mut st, OP_WRITE_PROPERTY)
+            prog_write_u16(mut st, binding.property_id)
+            prog_write_u8(mut st, binding.dirty_tier)
+            let Some(schema) = property_schema(binding.property_id) else {
+                return Err("unknown reactive property")
+            }
+            prog_write_u16(mut st, schema.codec_id)
+        }
+        for event in node.event_bindings.as_slice() {
+            prog_write_u8(mut st, OP_BIND_EVENT)
+            prog_write_u32(mut st, event.event_id)
+            prog_write_u32(mut st, event.callback_idx)
+        }
     }
-    let evs = nodes[node_idx].event_bindings.as_slice()
-    i = 0
-    while i < evs.len() {
-        prog_write_u8(st, OP_BIND_EVENT)
-        prog_write_u32(st, evs[i].event_id)
-        prog_write_u32(st, evs[i].callback_idx)
-        i = i + 1
-    }
-    return Ok(st)
+    return Ok(void)
 }
 
-fn encode_prog_invoke(mut st: ProgEncState, children: []ChildBinding, child_idx: i64) -> Result[ProgEncState, String] {
-    let ckind = children[child_idx].kind
-    if ckind == CHILD_WHEN {
-        st = encode_prog_expression(st, children[child_idx].expression.as_slice())?
-        prog_write_u8(st, OP_WHEN)
-    } else if ckind == CHILD_EACH {
-        st = encode_prog_expression(st, children[child_idx].expression.as_slice())?
-        prog_write_u8(st, OP_EACH)
-    } else if ckind == CHILD_VIEW {
-        prog_write_u8(st, OP_INVOKE_CHILD)
-    } else {
-        return Err("unknown ViewHIR child kind")
+fn encode_prog_invoke(mut st: ProgEncState, children: []ChildBinding, child_idx: i64) -> Result[void, String] {
+    for child in children[child_idx..child_idx + 1] {
+        let ckind = child.kind
+        if ckind == CHILD_WHEN {
+            encode_prog_expression(mut st, child.expression.as_slice())?
+            prog_write_u8(mut st, OP_WHEN)
+        } else if ckind == CHILD_EACH {
+            encode_prog_expression(mut st, child.expression.as_slice())?
+            prog_write_u8(mut st, OP_EACH)
+        } else if ckind == CHILD_VIEW {
+            prog_write_u8(mut st, OP_INVOKE_CHILD)
+        } else {
+            return Err("unknown ViewHIR child kind")
+        }
+        prog_write_u8(mut st, DIRTY_TREE)
+        prog_write_u32(mut st, child.structural_slot_id)
+        prog_write_u32(mut st, child.index)
+        if ckind == CHILD_WHEN {
+            prog_write_u32(mut st, child.else_template)
+        }
     }
-    prog_write_u8(st, DIRTY_TREE)
-    prog_write_u32(st, children[child_idx].structural_slot_id)
-    prog_write_u32(st, children[child_idx].index)
-    if ckind == CHILD_WHEN {
-        prog_write_u32(st, children[child_idx].else_template)
-    }
-    return Ok(st)
+    return Ok(void)
 }
 
 struct NodeStackFrame {
@@ -1070,8 +1012,7 @@ struct NodeStackFrame {
     next_child: i64,
 }
 
-fn encode_prog_template(mut st: ProgEncState, view_s: []ViewTemplate) -> Result[ProgEncState, String] {
-    let nodes = view_s[0].nodes.as_slice()
+fn encode_prog_template(mut st: ProgEncState, nodes: []ViewNode) -> Result[void, String] {
     let n = nodes.len()
     let mut has_parent = Vec[bool].with_capacity(n)
     let mut i: i64 = 0
@@ -1079,9 +1020,8 @@ fn encode_prog_template(mut st: ProgEncState, view_s: []ViewTemplate) -> Result[
         has_parent.push(false)
         i = i + 1
     }
-    i = 0
-    while i < n {
-        let children = nodes[i].children.as_slice()
+    for node in nodes {
+        let children = node.children.as_slice()
         let mut ci: i64 = 0
         while ci < children.len() {
             if children[ci].kind == CHILD_NODE {
@@ -1093,7 +1033,6 @@ fn encode_prog_template(mut st: ProgEncState, view_s: []ViewTemplate) -> Result[
             }
             ci = ci + 1
         }
-        i = i + 1
     }
 
     let mut stack = Vec[NodeStackFrame].new()
@@ -1101,7 +1040,7 @@ fn encode_prog_template(mut st: ProgEncState, view_s: []ViewTemplate) -> Result[
     let mut root: i64 = 0
     while root < n {
         if !has_parent.index_get(root) {
-            st = encode_prog_open_node(st, nodes, root)?
+            encode_prog_open_node(mut st, nodes, root)?
             stack.push(NodeStackFrame { node_idx: root + 0, next_child: 0 })
             opened = opened + 1
 
@@ -1111,23 +1050,25 @@ fn encode_prog_template(mut st: ProgEncState, view_s: []ViewTemplate) -> Result[
                 if frame.node_idx < 0 || frame.node_idx >= n {
                     return Err("missing ViewHIR node")
                 }
-                let cur_children = nodes[frame.node_idx].children.as_slice()
-                if frame.next_child == cur_children.len() {
-                    prog_write_u8(st, OP_CLOSE_NODE)
-                    let _ = stack.pop()
-                    continue
-                }
-                let _ = stack.set(top_i, NodeStackFrame { node_idx: frame.node_idx, next_child: frame.next_child + 1 })
-                if cur_children[frame.next_child].kind == CHILD_NODE {
-                    let cidx = cur_children[frame.next_child].index as i64
-                    if cidx < 0 || cidx >= n {
-                        return Err("invalid ViewHIR node reference")
+                for node in nodes[frame.node_idx..frame.node_idx + 1] {
+                    let cur_children = node.children.as_slice()
+                    if frame.next_child == cur_children.len() {
+                        prog_write_u8(mut st, OP_CLOSE_NODE)
+                        let _ = stack.pop()
+                        break
                     }
-                    st = encode_prog_open_node(st, nodes, cidx)?
-                    stack.push(NodeStackFrame { node_idx: cidx + 0, next_child: 0 })
-                    opened = opened + 1
-                } else {
-                    st = encode_prog_invoke(st, cur_children, frame.next_child)?
+                    let _ = stack.set(top_i, NodeStackFrame { node_idx: frame.node_idx, next_child: frame.next_child + 1 })
+                    if cur_children[frame.next_child].kind == CHILD_NODE {
+                        let cidx = cur_children[frame.next_child].index as i64
+                        if cidx < 0 || cidx >= n {
+                            return Err("invalid ViewHIR node reference")
+                        }
+                        encode_prog_open_node(mut st, nodes, cidx)?
+                        stack.push(NodeStackFrame { node_idx: cidx + 0, next_child: 0 })
+                        opened = opened + 1
+                    } else {
+                        encode_prog_invoke(mut st, cur_children, frame.next_child)?
+                    }
                 }
             }
         }
@@ -1137,11 +1078,11 @@ fn encode_prog_template(mut st: ProgEncState, view_s: []ViewTemplate) -> Result[
     if opened != n {
         return Err("cycle in ViewHIR nodes")
     }
-    return Ok(st)
+    return Ok(void)
 }
 
 fn encode_programs_section(
-    pool: WireStringPool,
+    move pool: WireStringPool,
     templates: []ViewTemplate,
     include_smap: bool,
     mut sections: Vec[SectionData],
@@ -1158,36 +1099,35 @@ fn encode_programs_section(
         zi = zi + 1
     }
 
-    let mut st = new_prog_enc_state(pool, move prog_bytes, include_smap)
+    let mut st = new_prog_enc_state(move pool, move prog_bytes, include_smap)
 
     let mut ti: i64 = 0
     while ti < templates.len() {
-        let inner0 = __kw_mut_slice[ProgEncStateInner](st.addr, 1)
-        let offset = wire_size_u32(builtin.lossy_to[u64](inner0[0].prog_bytes.len()))?
+        let offset = wire_size_u32(builtin.lossy_to[u64](st.prog_bytes.len()))?
         let entry = ti * (KVIEW_PROGRAM_ENTRY_SIZE as i64)
-        prog_patch_u32(st, entry, templates[ti].template_id)
-        prog_patch_u32(st, entry + 4, offset)
-        st = encode_prog_template(st, templates[ti..ti + 1])?
-        let inner1 = __kw_mut_slice[ProgEncStateInner](st.addr, 1)
-        let end_sz = wire_size_u32(builtin.lossy_to[u64](inner1[0].prog_bytes.len()))?
-        prog_patch_u32(st, entry + 8, end_sz - offset)
+        prog_patch_u32(mut st, entry, templates[ti].template_id)
+        prog_patch_u32(mut st, entry + 4, offset)
+        for template in templates[ti..ti + 1] {
+            encode_prog_template(mut st, template.nodes.as_slice())?
+        }
+        let end_sz = wire_size_u32(builtin.lossy_to[u64](st.prog_bytes.len()))?
+        prog_patch_u32(mut st, entry + 8, end_sz - offset)
         ti = ti + 1
     }
 
-    let inner_fin = __kw_mut_slice[ProgEncStateInner](st.addr, 1)
-    let out_prog = inner_fin[0].prog_bytes.clone()
+    let out_prog = move st.prog_bytes
     set_section_slot(mut sections, 5, SectionData { bytes: move out_prog, count: count })
     if include_smap {
-        let out_smap = inner_fin[0].smap_bytes.clone()
+        let out_smap = move st.smap_bytes
         set_section_slot(mut sections, 7, SectionData { bytes: move out_smap, count: st.smap_count })
     }
     return Ok(ProgSectionsResult {
-        pool: st.pool,
+        pool: move st.pool,
         uses_expressions: st.uses_expressions,
     })
 }
 
-fn encode_html_section(mut pool: WireStringPool, frags: []String, css: []String) -> Result[PoolSectionResult, String] {
+fn encode_html_section(move mut pool: WireStringPool, frags: []String, css: []String) -> Result[PoolSectionResult, String] {
     let frag_count = wire_size_u32(builtin.lossy_to[u64](frags.len()))?
     let css_count = wire_size_u32(builtin.lossy_to[u64](css.len()))?
     let total_count = wire_size_u32((frag_count as u64) + (css_count as u64))?
@@ -1196,19 +1136,17 @@ fn encode_html_section(mut pool: WireStringPool, frags: []String, css: []String)
     write_u32(mut bytes, css_count)
     let mut i: i64 = 0
     while i < frags.len() {
-        let (p1, idx) = pool_intern(pool, frags[i])?
-        pool = p1
+        let idx = pool_intern(mut pool, frags[i])?
         write_u32(mut bytes, idx)
         i = i + 1
     }
     i = 0
     while i < css.len() {
-        let (p1, idx) = pool_intern(pool, css[i])?
-        pool = p1
+        let idx = pool_intern(mut pool, css[i])?
         write_u32(mut bytes, idx)
         i = i + 1
     }
-    return Ok(PoolSectionResult { pool: pool, sec: SectionData { bytes: move bytes, count: total_count } })
+    return Ok(PoolSectionResult { pool: move pool, sec: SectionData { bytes: move bytes, count: total_count } })
 }
 
 struct OrderedCanvasBindingMeta {
@@ -1261,12 +1199,11 @@ fn encode_canvas_tapes_section(
         i = i + 1
     }
 
-    let mut ti: i64 = 0
-    while ti < templates.len() {
-        let vnodes = templates[ti].nodes.as_slice()
+    for template in templates {
+        let vnodes = template.nodes.as_slice()
         let mut ni: i64 = 0
         while ni < vnodes.len() {
-            let key = slot_key_u64(templates[ti].template_id, vnodes[ni].structural_slot_id)
+            let key = slot_key_u64(template.template_id, vnodes[ni].structural_slot_id)
             if index_by_key.contains(key) {
                 let bidx = index_by_key.index_get(key)
                 let mut b = bindings.index_get(bidx)
@@ -1281,7 +1218,6 @@ fn encode_canvas_tapes_section(
             }
             ni = ni + 1
         }
-        ti = ti + 1
     }
 
     let count = wire_size_u32(builtin.lossy_to[u64](tapes.len()))?
@@ -1293,23 +1229,25 @@ fn encode_canvas_tapes_section(
         if !b.found {
             return Err("unknown KVW1 canvas tape slot")
         }
-        let tape_s = tapes[b.tape_idx].bytes.as_slice()
-        if validate_canvas_tape_bytes_slice(tape_s)? {
-            uses_prose = true
+        for tape in tapes[b.tape_idx..b.tape_idx + 1] {
+            let tape_s = tape.bytes.as_slice()
+            if validate_canvas_tape_bytes_slice(tape_s)? {
+                uses_prose = true
+            }
+            let tlen = wire_size_u32(builtin.lossy_to[u64](tape_s.len()))?
+            let _ = wire_size_u32((builtin.lossy_to[u64](out.len())) + 12 + (tlen as u64))?
+            write_u32(mut out, b.template_id)
+            write_u32(mut out, b.structural_slot_id)
+            write_u32(mut out, tlen)
+            append_bytes(mut out, tape_s)
         }
-        let tlen = wire_size_u32(builtin.lossy_to[u64](tape_s.len()))?
-        let _ = wire_size_u32((builtin.lossy_to[u64](out.len())) + 12 + (tlen as u64))?
-        write_u32(mut out, b.template_id)
-        write_u32(mut out, b.structural_slot_id)
-        write_u32(mut out, tlen)
-        append_bytes(mut out, tape_s)
         i = i + 1
     }
     return Ok(CanvasSectionResult { sec: SectionData { bytes: move out, count: count }, uses_prose: uses_prose })
 }
 
 fn encode_agents_section(
-    mut pool: WireStringPool,
+    move mut pool: WireStringPool,
     nodes: []AgentSchemaNode,
 ) -> Result[PoolSectionResult, String] {
     let count = wire_size_u32(builtin.lossy_to[u64](nodes.len()))?
@@ -1319,10 +1257,9 @@ fn encode_agents_section(
     let mut out = Vec[u8].with_capacity(payload_start as i64)
     let mut payload = Vec[u8].new()
 
-    let mut i: i64 = 0
-    while i < nodes.len() {
-        let hidden = nodes[i].descriptor.has_policy_kind && nodes[i].descriptor.policy_kind == 3
-        let acts = nodes[i].descriptor.actions.as_slice()
+    for node in nodes {
+        let hidden = node.descriptor.has_policy_kind && node.descriptor.policy_kind == 3
+        let acts = node.descriptor.actions.as_slice()
         if acts.len() > 65535 {
             return Err("too many KVW1 agent actions")
         }
@@ -1330,49 +1267,43 @@ fn encode_agents_section(
         if hidden {
             write_u32(mut payload, 0)
         } else {
-            let secs = nodes[i].descriptor.section_chain.as_slice()
+            let secs = node.descriptor.section_chain.as_slice()
             write_u32(mut payload, wire_size_u32(builtin.lossy_to[u64](secs.len()))?)
             let mut si: i64 = 0
             while si < secs.len() {
-                let (p1, sidx) = pool_intern(pool, secs[si])?
-                pool = p1
+                let sidx = pool_intern(mut pool, secs[si])?
                 write_u32(mut payload, sidx)
                 si = si + 1
             }
         }
         let actions_off = wire_size_u32((payload_start as u64) + (builtin.lossy_to[u64](payload.len())))?
-        let mut ai: i64 = 0
-        while ai < acts.len() {
-            let (p1, nidx) = pool_intern(pool, acts[ai].name)?
-            pool = p1
+        for action in acts {
+            let nidx = pool_intern(mut pool, action.name)?
             write_u32(mut payload, nidx)
-            write_u32(mut payload, acts[ai].callback_import)
-            let act_args = acts[ai].args.as_slice()
+            write_u32(mut payload, action.callback_import)
+            let act_args = action.args.as_slice()
             write_u32(mut payload, wire_size_u32(builtin.lossy_to[u64](act_args.len()))?)
             let mut ci: i64 = 0
             while ci < act_args.len() {
                 write_u32(mut payload, act_args[ci] as u32)
                 ci = ci + 1
             }
-            ai = ai + 1
         }
 
         let mut kind_idx = NO_INDEX
         let mut label_idx = NO_INDEX
         if !hidden {
-            let (p1, kidx) = pool_intern(pool, nodes[i].descriptor.component_kind)?
-            pool = p1
+            let kidx = pool_intern(mut pool, node.descriptor.component_kind)?
             kind_idx = kidx
-            let (p2, lidx) = pool_intern(pool, nodes[i].descriptor.label)?
-            pool = p2
+            let lidx = pool_intern(mut pool, node.descriptor.label)?
             label_idx = lidx
         }
-        let row_slot = if nodes[i].descriptor.has_row_text_slot { nodes[i].descriptor.row_text_slot } else { NO_INDEX }
-        let pol_flags: u16 = (nodes[i].descriptor.policy_kind as u16) | ((nodes[i].descriptor.agent_flags as u16) << 8)
+        let row_slot = if node.descriptor.has_row_text_slot { node.descriptor.row_text_slot } else { NO_INDEX }
+        let pol_flags: u16 = (node.descriptor.policy_kind as u16) | ((node.descriptor.agent_flags as u16) << 8)
         let act_count: u16 = builtin.lossy_to[u16](acts.len())
 
-        write_u32(mut out, nodes[i].descriptor.template_id)
-        write_u32(mut out, nodes[i].descriptor.structural_slot_id)
+        write_u32(mut out, node.descriptor.template_id)
+        write_u32(mut out, node.descriptor.structural_slot_id)
         write_u32(mut out, kind_idx)
         write_u32(mut out, label_idx)
         write_u32(mut out, section_list_off)
@@ -1380,14 +1311,13 @@ fn encode_agents_section(
         write_u16(mut out, pol_flags)
         write_u16(mut out, act_count)
         write_u32(mut out, actions_off)
-        i = i + 1
     }
 
     let digests = compute_agent_schema_digests_slice(nodes)?
     append_bytes(mut out, digests.schema.as_slice())
     append_bytes(mut out, digests.policy.as_slice())
     append_bytes(mut out, payload.as_slice())
-    return Ok(PoolSectionResult { pool: pool, sec: SectionData { bytes: move out, count: count } })
+    return Ok(PoolSectionResult { pool: move pool, sec: SectionData { bytes: move out, count: count } })
 }
 
 fn section_tag_by_index(idx: i64) -> u32 {
@@ -1470,8 +1400,8 @@ fn encode_kview_with_agents_slices(
     }
 
     // 1: STYL
-    let styl_res = encode_styles_section(pool, u_styles)?
-    pool = styl_res.pool
+    let styl_res = encode_styles_section(move pool, u_styles)?
+    pool = move styl_res.pool
     set_section_slot(mut sections, 1, move styl_res.sec)
 
     // 2: FIMP
@@ -1494,8 +1424,7 @@ fn encode_kview_with_agents_slices(
         write_u8(mut cimp_bytes, cimps[i].role)
         write_u8(mut cimp_bytes, if cimps[i].package_callable { 1 } else { 0 })
         write_u16(mut cimp_bytes, 0)
-        let (p_cb, nidx) = pool_intern(pool, cimps[i].name)?
-        pool = p_cb
+        let nidx = pool_intern(mut pool, cimps[i].name)?
         write_u32(mut cimp_bytes, nidx)
         i = i + 1
     }
@@ -1508,8 +1437,7 @@ fn encode_kview_with_agents_slices(
     while i < chlds.len() {
         write_u64(mut chld_bytes, chlds[i].child_view_id)
         write_u64(mut chld_bytes, chlds[i].bmeta_contract_hash)
-        let (p_ch, nidx) = pool_intern(pool, chlds[i].name)?
-        pool = p_ch
+        let nidx = pool_intern(mut pool, chlds[i].name)?
         write_u32(mut chld_bytes, nidx)
         write_u32(mut chld_bytes, 0)
         i = i + 1
@@ -1517,8 +1445,8 @@ fn encode_kview_with_agents_slices(
     set_section_slot(mut sections, 4, SectionData { bytes: move chld_bytes, count: chld_count })
 
     // 5: PROG (+ 7: SMAP)
-    let prog_res = encode_programs_section(pool, tmpls_s, inc_smap, mut sections)?
-    pool = prog_res.pool
+    let prog_res = encode_programs_section(move pool, tmpls_s, inc_smap, mut sections)?
+    pool = move prog_res.pool
     if prog_res.uses_expressions {
         features = features | FEAT_EXPR_BYTECODE
     }
@@ -1537,8 +1465,8 @@ fn encode_kview_with_agents_slices(
     match move opts.html {
         Some(h) => {
             features = features | FEAT_SSR_SECTION
-            let html_res = encode_html_section(pool, h.fragments.as_slice(), h.atomic_css.as_slice())?
-            pool = html_res.pool
+            let html_res = encode_html_section(move pool, h.fragments.as_slice(), h.atomic_css.as_slice())?
+            pool = move html_res.pool
             set_section_slot(mut sections, 6, move html_res.sec)
         },
         None => {},
@@ -1546,8 +1474,8 @@ fn encode_kview_with_agents_slices(
 
     // 8: AGNT
     if agents.len() > 0 {
-        let agnt_res = encode_agents_section(pool, agents)?
-        pool = agnt_res.pool
+        let agnt_res = encode_agents_section(move pool, agents)?
+        pool = move agnt_res.pool
         set_section_slot(mut sections, 8, move agnt_res.sec)
     }
 
@@ -1558,9 +1486,8 @@ fn encode_kview_with_agents_slices(
     }
 
     // 0: STRP finalized last
-    let pool_inner = __kw_mut_slice[WireStringPoolInner](pool.addr, 1)
-    let strp_bytes = pool_inner[0].bytes.clone()
-    let strp_count = pool_inner[0].count
+    let strp_bytes = move pool.bytes
+    let strp_count = pool.count
     set_section_slot(mut sections, 0, SectionData { bytes: move strp_bytes, count: strp_count })
 
     let mut sec_count: u16 = 6
@@ -1595,20 +1522,20 @@ fn encode_kview_with_agents_slices(
     let secs_s = sections.as_slice()
     let mut dir_off = KVIEW_HEADER_SIZE as i64
     si = 0
-    while si < 10 {
+    for section in secs_s {
         let tag = section_tag_by_index(si)
         let skip = (tag == TAG_HTML && !has_html) ||
                    (tag == TAG_SMAP && !inc_smap) ||
                    (tag == TAG_AGNT && agents.len() == 0) ||
                    (tag == TAG_CTAP && !has_canvas)
         if !skip {
-            let sec_bytes = secs_s[si].bytes.as_slice()
+            let sec_bytes = section.bytes.as_slice()
             let off = pad_section_bytes(mut out)?
             let slen = wire_size_u32(builtin.lossy_to[u64](sec_bytes.len()))?
             patch_u32(mut out, dir_off, tag)
             patch_u32(mut out, dir_off + 4, off)
             patch_u32(mut out, dir_off + 8, slen)
-            patch_u32(mut out, dir_off + 12, secs_s[si].count)
+            patch_u32(mut out, dir_off + 12, section.count)
             dir_off = dir_off + (KVIEW_DIRECTORY_ENTRY_SIZE as i64)
             append_bytes(mut out, sec_bytes)
         }
@@ -1672,8 +1599,13 @@ pub fn encode_kview_module_default(unit: ViewHirUnit) -> Result[Vec[u8], String]
 }
 
 @io
-pub fn encode_kview_agent_artifact(unit: ViewHirUnit, move options: KviewEncodeOptions) -> Result[KviewAgentArtifact, String] {
-    let agents = if options.include_agent_schema {
+fn wire_sidecar(agents: []AgentSchemaNode, mut view: Vec[u8]) -> Result[String, String] {
+    return serialize_agent_sidecar_slices(agents, view.as_slice())
+}
+
+@io
+pub fn encode_kview_agent_artifact(mut unit: ViewHirUnit, move options: KviewEncodeOptions) -> Result[KviewAgentArtifact, String] {
+    let mut agents = if options.include_agent_schema {
         project_agent_schema_slices(
             unit.agent_descriptors.as_slice(),
             unit.templates.as_slice(),
@@ -1683,8 +1615,13 @@ pub fn encode_kview_agent_artifact(unit: ViewHirUnit, move options: KviewEncodeO
     } else {
         Vec[AgentSchemaNode].new()
     }
+    return encode_agent_artifact_parts(mut unit, move options, mut agents)
+}
+
+@io
+fn encode_agent_artifact_parts(mut unit: ViewHirUnit, move options: KviewEncodeOptions, mut agents: Vec[AgentSchemaNode]) -> Result[KviewAgentArtifact, String] {
     let ag_s = agents.as_slice()
-    let view = encode_kview_with_agents_slices(
+    let mut view = encode_kview_with_agents_slices(
         unit.schema,
         unit.target_abi_id,
         unit.state_layout_fingerprint,
@@ -1696,7 +1633,7 @@ pub fn encode_kview_agent_artifact(unit: ViewHirUnit, move options: KviewEncodeO
         move options,
         ag_s,
     )?
-    let sidecar = serialize_agent_sidecar_bytes(agents, view)?
+    let sidecar = wire_sidecar(ag_s, mut view)?
     return Ok(KviewAgentArtifact { view: move view, sidecar: sidecar })
 }
 
@@ -1765,15 +1702,14 @@ pub fn cursor_read_u16(mut cur: KviewCursor) -> Result[(KviewCursor, u16), Strin
 pub fn cursor_read_u32(mut cur: KviewCursor) -> Result[(KviewCursor, u32), String] {
     let (c1, p) = cursor_take(cur, 4)?
     cur = c1
-    return Ok((cur, read_u32_le_slice_at(cur.bytes.as_slice(), p)))
+    return Ok((cur, cur.bytes.word(p)))
 }
 
 pub fn cursor_read_u64(mut cur: KviewCursor) -> Result[(KviewCursor, u64), String] {
     let (c1, p) = cursor_take(cur, 8)?
     cur = c1
-    let s = cur.bytes.as_slice()
-    let lo = read_u32_le_slice_at(s, p) as u64
-    let hi = read_u32_le_slice_at(s, p + 4) as u64
+    let lo = cur.bytes.word(p) as u64
+    let hi = cur.bytes.word(p + 4) as u64
     return Ok((cur, lo | (hi << 32)))
 }
 
@@ -1850,8 +1786,8 @@ pub fn canvas_tape_reader_next(mut r: KviewCanvasTapeReader) -> Result[(KviewCan
     let (c3, blen) = cursor_read_u32(c2)?
     let (c4, bstart) = cursor_take(c3, blen as i64)?
     r.cursor = c4
-    let raw_s = r.cursor.bytes.as_slice()
-    if validate_canvas_tape_slice(raw_s, bstart, blen as i64)? {
+    let tape_bytes = r.cursor.bytes.copy_range(bstart, blen as i64)
+    if validate_canvas_tape_bytes_slice(tape_bytes.as_slice())? {
         r.uses_prose = true
     }
     r.remaining_records = r.remaining_records - 1
@@ -1860,7 +1796,6 @@ pub fn canvas_tape_reader_next(mut r: KviewCanvasTapeReader) -> Result[(KviewCan
     }
     r.has_previous = true
     r.previous_key = key
-    let tape_bytes = copy_subvec(raw_s, bstart, blen as i64)
     return Ok((r, KviewCanvasTape {
         template_id: tid,
         structural_slot_id: sid,
@@ -2149,11 +2084,10 @@ pub fn read_kview_agents(section: KviewSection) -> Result[KviewAgentTable, Strin
     let (c3, pol_start) = cursor_take(c2, KVIEW_AGENT_DIGEST_SIZE as i64)?
     let pay_len = c3.remaining()
     let (_, pay_start) = cursor_take(c3, pay_len)?
-    let raw_s = section.bytes.as_slice()
     return Ok(KviewAgentTable {
         records_cursor: KviewCursor.from_shared_slice(section.bytes, rec_start, rec_bytes),
-        schema_digest: copy_subvec(raw_s, sch_start, KVIEW_AGENT_DIGEST_SIZE as i64),
-        policy_digest: copy_subvec(raw_s, pol_start, KVIEW_AGENT_DIGEST_SIZE as i64),
+        schema_digest: section.bytes.copy_range(sch_start, KVIEW_AGENT_DIGEST_SIZE as i64),
+        policy_digest: section.bytes.copy_range(pol_start, KVIEW_AGENT_DIGEST_SIZE as i64),
         payload_cursor: KviewCursor.from_shared_slice(section.bytes, pay_start, pay_len),
     })
 }
