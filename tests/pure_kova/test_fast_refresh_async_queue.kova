@@ -1,0 +1,466 @@
+//! Standalone Pure-Kova regression tests for `NativeUiLifecycleAdapter` async task
+//! retirement, FIFO queue promotion within budget, early-completion rejection, and
+//! PreserveState stale-generation contract (R4-07).
+
+package tests.pure_kova.test_fast_refresh_async_queue
+
+import std.process.{exit}
+import x.dev.fast_refresh.{
+    ArtifactContract, AsyncDeliveryStatus, LifecycleBudgetStatus, NativeUiLifecycleAdapter,
+    RefreshStatus, UiCompatibilityAction, UiLifecycleBudget, UiOwnerSpec, UiUpdateDescriptor,
+    dev_isolation_controller_new, fast_refresh_coordinator_new, native_ui_lifecycle_adapter_new,
+}
+
+fn frq_assert(cond: bool, label: String) -> void {
+    if !cond {
+        println("[FAIL] test_fast_refresh_async_queue: " + label)
+        exit(1)
+    }
+}
+
+fn frq_assert_value(
+    adapter: NativeUiLifecycleAdapter,
+    owner_id: u64,
+    expected: String,
+    label: String,
+) -> void {
+    match adapter.control_value(owner_id) {
+        Some(v) => {
+            frq_assert(v == expected, label)
+        },
+        None => {
+            frq_assert(false, label + " (expected Some, got None)")
+        },
+    }
+}
+
+fn frq_base_contract() -> ArtifactContract {
+    return ArtifactContract {
+        view_hir_digest: 100,
+        code_cgu_digest: 200,
+        state_layout_fingerprint: 300,
+        callback_sig_digest: 400,
+        capture_contract_digest: 500,
+    }
+}
+
+fn frq_code_changed_contract() -> ArtifactContract {
+    return ArtifactContract {
+        view_hir_digest: 101,
+        code_cgu_digest: 201,
+        state_layout_fingerprint: 300,
+        callback_sig_digest: 400,
+        capture_contract_digest: 500,
+    }
+}
+
+fn frq_owner_spec(key: String, initial_value: String) -> UiOwnerSpec {
+    return UiOwnerSpec {
+        stable_key: key,
+        control_kind: "Input",
+        schema_fingerprint: 10,
+        initializer_fingerprint: 20,
+        input_fingerprint: 30,
+        initial_value: initial_value,
+    }
+}
+
+fn test_fifo_promotion_and_early_completion_guard() -> void {
+    let iso = dev_isolation_controller_new(1)
+    let coord = fast_refresh_coordinator_new(iso, 1, frq_base_contract())
+    let adapter = native_ui_lifecycle_adapter_new(coord, UiLifecycleBudget {
+        max_live_owners: 8,
+        max_in_flight_tasks: 1,
+        max_retained_retired_generations: 2,
+        queue_when_async_full: true,
+    })
+
+    let owner = adapter.mount_control(frq_owner_spec("fifo_owner", "init"))
+    frq_assert(owner > 0, "mount fifo_owner")
+
+    let (st1, t1) = adapter.start_async_task(owner)
+    let (st2, t2) = adapter.start_async_task(owner)
+    let (st3, t3) = adapter.start_async_task(owner)
+    frq_assert(st1 == LifecycleBudgetStatus.Admitted && t1 > 0, "t1 admitted")
+    frq_assert(st2 == LifecycleBudgetStatus.Queued && t2 > 0, "t2 queued")
+    frq_assert(st3 == LifecycleBudgetStatus.Queued && t3 > 0, "t3 queued")
+
+    let m0 = adapter.metrics()
+    frq_assert(m0.in_flight_async_tasks == 1 && m0.queued_async_tasks == 2 && m0.total_cleanups_executed == 0,
+        "initial metrics with 1 in-flight and 2 queued")
+
+    // Queued tasks must not commit early or mutate owner state.
+    frq_assert(
+        adapter.complete_async_task(t2, "early_t2") == AsyncDeliveryStatus.RejectedNotAdmitted,
+        "t2 premature completion rejected as RejectedNotAdmitted",
+    )
+    frq_assert(
+        adapter.complete_async_task(t3, "early_t3") == AsyncDeliveryStatus.RejectedNotAdmitted,
+        "t3 premature completion rejected as RejectedNotAdmitted",
+    )
+    frq_assert_value(adapter, owner, "init", "early completions must not write owner value")
+
+    let m1 = adapter.metrics()
+    frq_assert(
+        m1.in_flight_async_tasks == 1 && m1.queued_async_tasks == 2 &&
+        m1.total_cleanups_executed == 0 && m1.stale_async_rejections == 2,
+        "early completions leave queue and cleanup metrics intact",
+    )
+
+    // Completing t1 frees budget and promotes t2 (FIFO), leaving t3 queued.
+    frq_assert(adapter.complete_async_task(t1, "v1") == AsyncDeliveryStatus.Committed, "t1 commits")
+    frq_assert_value(adapter, owner, "v1", "t1 wrote v1")
+
+    let m2 = adapter.metrics()
+    frq_assert(
+        m2.in_flight_async_tasks == 1 && m2.queued_async_tasks == 1 && m2.total_cleanups_executed == 1,
+        "t1 completion promoted t2 and executed 1 cleanup",
+    )
+
+    // t3 is still queued behind t2 (strict FIFO).
+    frq_assert(
+        adapter.complete_async_task(t3, "still_queued_t3") == AsyncDeliveryStatus.RejectedNotAdmitted,
+        "t3 remains queued while t2 is in-flight",
+    )
+    frq_assert_value(adapter, owner, "v1", "rejected t3 does not overwrite v1")
+
+    // Completing t2 promotes t3.
+    frq_assert(adapter.complete_async_task(t2, "v2") == AsyncDeliveryStatus.Committed, "t2 commits after promotion")
+    frq_assert_value(adapter, owner, "v2", "t2 wrote v2")
+
+    // Duplicate completion of t2 must not double-clean or overwrite.
+    frq_assert(
+        adapter.complete_async_task(t2, "dup_v2") == AsyncDeliveryStatus.RejectedOwnerReplacedOrUnmounted,
+        "duplicate t2 completion rejected",
+    )
+    frq_assert_value(adapter, owner, "v2", "duplicate t2 does not overwrite v2")
+
+    let m3 = adapter.metrics()
+    frq_assert(
+        m3.in_flight_async_tasks == 1 && m3.queued_async_tasks == 0 &&
+        m3.total_cleanups_executed == 2 && m3.stale_async_rejections == 4,
+        "t2 completion promoted t3 with no duplicate cleanup",
+    )
+
+    // Completing t3 drains the queue completely.
+    frq_assert(adapter.complete_async_task(t3, "v3") == AsyncDeliveryStatus.Committed, "t3 commits after promotion")
+    frq_assert_value(adapter, owner, "v3", "t3 wrote v3")
+
+    let m4 = adapter.metrics()
+    frq_assert(
+        m4.in_flight_async_tasks == 0 && m4.queued_async_tasks == 0 && m4.total_cleanups_executed == 3,
+        "all 3 tasks completed and cleaned up once each",
+    )
+}
+
+fn test_full_budget_no_queue_and_zero_capacity() -> void {
+    // Part A: full capacity with queueing disabled rejects new work until budget frees.
+    let iso_a = dev_isolation_controller_new(1)
+    let coord_a = fast_refresh_coordinator_new(iso_a, 1, frq_base_contract())
+    let adapter_a = native_ui_lifecycle_adapter_new(coord_a, UiLifecycleBudget {
+        max_live_owners: 4,
+        max_in_flight_tasks: 1,
+        max_retained_retired_generations: 1,
+        queue_when_async_full: false,
+    })
+    let owner_a = adapter_a.mount_control(frq_owner_spec("no_queue_owner", "a0"))
+    let (st1, t1) = adapter_a.start_async_task(owner_a)
+    let (st2, t2) = adapter_a.start_async_task(owner_a)
+    frq_assert(st1 == LifecycleBudgetStatus.Admitted && t1 > 0, "first task admitted")
+    frq_assert(st2 == LifecycleBudgetStatus.RejectedOverBudget && t2 == 0, "second task rejected when queueing disabled")
+    let ma = adapter_a.metrics()
+    frq_assert(ma.in_flight_async_tasks == 1 && ma.queued_async_tasks == 0, "no_queue metrics stay within budget")
+    frq_assert(adapter_a.complete_async_task(t1, "a1") == AsyncDeliveryStatus.Committed, "t1 completes")
+    let (st3, t3) = adapter_a.start_async_task(owner_a)
+    frq_assert(st3 == LifecycleBudgetStatus.Admitted && t3 > 0, "budget reopened after t1 completion")
+
+    // Part B: max_in_flight_tasks == 0 with queueing disabled never admits.
+    let iso_b = dev_isolation_controller_new(1)
+    let coord_b = fast_refresh_coordinator_new(iso_b, 1, frq_base_contract())
+    let adapter_b = native_ui_lifecycle_adapter_new(coord_b, UiLifecycleBudget {
+        max_live_owners: 4,
+        max_in_flight_tasks: 0,
+        max_retained_retired_generations: 1,
+        queue_when_async_full: false,
+    })
+    let owner_b = adapter_b.mount_control(frq_owner_spec("zero_cap_no_q", "b0"))
+    let (zb_st, zb_tid) = adapter_b.start_async_task(owner_b)
+    frq_assert(zb_st == LifecycleBudgetStatus.RejectedOverBudget && zb_tid == 0, "zero cap rejects when queueing disabled")
+    let mb = adapter_b.metrics()
+    frq_assert(mb.in_flight_async_tasks == 0 && mb.queued_async_tasks == 0, "zero cap keeps in_flight == 0")
+
+    // Part C: max_in_flight_tasks == 0 with queueing enabled queues but never admits or promotes.
+    let iso_c = dev_isolation_controller_new(1)
+    let coord_c = fast_refresh_coordinator_new(iso_c, 1, frq_base_contract())
+    let adapter_c = native_ui_lifecycle_adapter_new(coord_c, UiLifecycleBudget {
+        max_live_owners: 4,
+        max_in_flight_tasks: 0,
+        max_retained_retired_generations: 1,
+        queue_when_async_full: true,
+    })
+    let owner_c = adapter_c.mount_control(frq_owner_spec("zero_cap_q", "c0"))
+    let (zc1, t_zc1) = adapter_c.start_async_task(owner_c)
+    let (zc2, t_zc2) = adapter_c.start_async_task(owner_c)
+    frq_assert(zc1 == LifecycleBudgetStatus.Queued && t_zc1 > 0, "zero cap queues first task")
+    frq_assert(zc2 == LifecycleBudgetStatus.Queued && t_zc2 > 0, "zero cap queues second task")
+    frq_assert(
+        adapter_c.complete_async_task(t_zc1, "nope") == AsyncDeliveryStatus.RejectedNotAdmitted,
+        "zero cap queued task cannot complete",
+    )
+    frq_assert_value(adapter_c, owner_c, "c0", "zero cap owner value untouched")
+    let mc1 = adapter_c.metrics()
+    frq_assert(mc1.in_flight_async_tasks == 0 && mc1.queued_async_tasks == 2 && mc1.total_cleanups_executed == 0,
+        "zero cap maintains in_flight == 0 <= max_in_flight_tasks")
+    frq_assert(adapter_c.unmount_control(owner_c), "unmount zero cap owner")
+    let mc2 = adapter_c.metrics()
+    frq_assert(
+        mc2.live_owners == 0 && mc2.in_flight_async_tasks == 0 &&
+        mc2.queued_async_tasks == 0 && mc2.total_cleanups_executed == 3,
+        "unmount retires both queued tasks without promoting",
+    )
+}
+
+fn test_unmount_retires_tasks_and_promotes_other_owner() -> void {
+    let iso = dev_isolation_controller_new(1)
+    let coord = fast_refresh_coordinator_new(iso, 1, frq_base_contract())
+    let adapter = native_ui_lifecycle_adapter_new(coord, UiLifecycleBudget {
+        max_live_owners: 8,
+        max_in_flight_tasks: 1,
+        max_retained_retired_generations: 2,
+        queue_when_async_full: true,
+    })
+
+    let owner_a = adapter.mount_control(frq_owner_spec("owner_a", "a0"))
+    let owner_b = adapter.mount_control(frq_owner_spec("owner_b", "b0"))
+    let (sa1, ta1) = adapter.start_async_task(owner_a)
+    let (sa2, ta2) = adapter.start_async_task(owner_a)
+    let (sb1, tb1) = adapter.start_async_task(owner_b)
+    frq_assert(sa1 == LifecycleBudgetStatus.Admitted && ta1 > 0, "ta1 admitted")
+    frq_assert(sa2 == LifecycleBudgetStatus.Queued && ta2 > 0, "ta2 queued")
+    frq_assert(sb1 == LifecycleBudgetStatus.Queued && tb1 > 0, "tb1 queued")
+
+    // Unmounting owner A retires ta1 and ta2, freeing the slot to promote tb1.
+    frq_assert(adapter.unmount_control(owner_a), "unmount owner A")
+    let m1 = adapter.metrics()
+    frq_assert(
+        m1.live_owners == 1 && m1.in_flight_async_tasks == 1 &&
+        m1.queued_async_tasks == 0 && m1.total_cleanups_executed == 3,
+        "unmount retired 2 owner A tasks, incremented cleanup, and promoted tb1",
+    )
+
+    // Late callbacks for retired owner A tasks must be rejected without extra cleanups.
+    frq_assert(
+        adapter.complete_async_task(ta1, "late_a1") == AsyncDeliveryStatus.RejectedOwnerReplacedOrUnmounted,
+        "late ta1 rejected after unmount",
+    )
+    frq_assert(
+        adapter.complete_async_task(ta2, "late_a2") == AsyncDeliveryStatus.RejectedOwnerReplacedOrUnmounted,
+        "late ta2 rejected after unmount",
+    )
+    let m2 = adapter.metrics()
+    frq_assert(m2.total_cleanups_executed == 3 && m2.stale_async_rejections == 2,
+        "late callbacks after unmount do not double-clean")
+
+    // Promoted tb1 commits cleanly.
+    frq_assert(adapter.complete_async_task(tb1, "b1") == AsyncDeliveryStatus.Committed, "promoted tb1 commits")
+    frq_assert_value(adapter, owner_b, "b1", "owner B received b1")
+    let m3 = adapter.metrics()
+    frq_assert(
+        m3.live_owners == 1 && m3.in_flight_async_tasks == 0 &&
+        m3.queued_async_tasks == 0 && m3.total_cleanups_executed == 4,
+        "post-unmount promotion completed cleanly",
+    )
+}
+
+fn test_local_owner_reset_and_initializer_reset_release_budget() -> void {
+    // Part A: LocalOwnerReset retires old epoch tasks and promotes waiting owner B.
+    let iso_a = dev_isolation_controller_new(1)
+    let coord_a = fast_refresh_coordinator_new(iso_a, 1, frq_base_contract())
+    let adapter_a = native_ui_lifecycle_adapter_new(coord_a, UiLifecycleBudget {
+        max_live_owners: 8,
+        max_in_flight_tasks: 1,
+        max_retained_retired_generations: 2,
+        queue_when_async_full: true,
+    })
+
+    let owner_a = adapter_a.mount_control(frq_owner_spec("reset_local_a", "a0"))
+    let owner_b = adapter_a.mount_control(frq_owner_spec("reset_local_b", "b0"))
+    let (_, ta1) = adapter_a.start_async_task(owner_a)
+    let (_, ta2) = adapter_a.start_async_task(owner_a)
+    let (_, tb1) = adapter_a.start_async_task(owner_b)
+
+    let rec_local = adapter_a.reconcile_owner_update(owner_a, UiUpdateDescriptor {
+        abi_compatible: true,
+        closure_capture_compatible: true,
+        metadata_known: true,
+        new_schema_fingerprint: 11,
+        new_initializer_fingerprint: 20,
+        new_initial_value: "a_reset",
+        explicit_reset: true,
+    })
+    frq_assert(rec_local.action == UiCompatibilityAction.LocalOwnerReset, "LocalOwnerReset action")
+    frq_assert_value(adapter_a, owner_a, "a_reset", "owner A reset value applied")
+
+    let ml1 = adapter_a.metrics()
+    frq_assert(
+        ml1.in_flight_async_tasks == 1 && ml1.queued_async_tasks == 0 && ml1.total_cleanups_executed == 3,
+        "LocalOwnerReset retired 2 old-epoch tasks (+1 owner reset cleanup) and promoted tb1",
+    )
+    frq_assert(
+        adapter_a.complete_async_task(ta1, "stale_ta1") == AsyncDeliveryStatus.RejectedOwnerReplacedOrUnmounted,
+        "old-epoch ta1 rejected after LocalOwnerReset",
+    )
+    frq_assert(
+        adapter_a.complete_async_task(ta2, "stale_ta2") == AsyncDeliveryStatus.RejectedOwnerReplacedOrUnmounted,
+        "old-epoch ta2 rejected after LocalOwnerReset",
+    )
+    let ml2 = adapter_a.metrics()
+    frq_assert(ml2.total_cleanups_executed == 3, "late old-epoch callbacks after LocalOwnerReset do not double-clean")
+    frq_assert(adapter_a.complete_async_task(tb1, "b1") == AsyncDeliveryStatus.Committed, "tb1 commits after LocalOwnerReset")
+    frq_assert_value(adapter_a, owner_b, "b1", "owner B updated to b1")
+
+    let (st_new_a, ta_new) = adapter_a.start_async_task(owner_a)
+    frq_assert(st_new_a == LifecycleBudgetStatus.Admitted && ta_new > 0, "new epoch task on A admitted")
+    frq_assert(adapter_a.complete_async_task(ta_new, "a_new") == AsyncDeliveryStatus.Committed, "new epoch task on A commits")
+    frq_assert_value(adapter_a, owner_a, "a_new", "owner A updated in new epoch")
+
+    // Part B: InitializerReset retires old epoch tasks and promotes waiting owner B.
+    let iso_b = dev_isolation_controller_new(1)
+    let coord_b = fast_refresh_coordinator_new(iso_b, 1, frq_base_contract())
+    let adapter_b = native_ui_lifecycle_adapter_new(coord_b, UiLifecycleBudget {
+        max_live_owners: 8,
+        max_in_flight_tasks: 1,
+        max_retained_retired_generations: 2,
+        queue_when_async_full: true,
+    })
+
+    let init_a = adapter_b.mount_control(frq_owner_spec("reset_init_a", "ia0"))
+    let init_b = adapter_b.mount_control(frq_owner_spec("reset_init_b", "ib0"))
+    let (_, tia1) = adapter_b.start_async_task(init_a)
+    let (_, tia2) = adapter_b.start_async_task(init_a)
+    let (_, tib1) = adapter_b.start_async_task(init_b)
+
+    let rec_init = adapter_b.reconcile_owner_update(init_a, UiUpdateDescriptor {
+        abi_compatible: true,
+        closure_capture_compatible: true,
+        metadata_known: true,
+        new_schema_fingerprint: 10,
+        new_initializer_fingerprint: 21,
+        new_initial_value: "ia_reinit",
+        explicit_reset: false,
+    })
+    frq_assert(rec_init.action == UiCompatibilityAction.InitializerReset, "InitializerReset action")
+    frq_assert_value(adapter_b, init_a, "ia_reinit", "owner A reinitialized")
+
+    let mi1 = adapter_b.metrics()
+    frq_assert(
+        mi1.in_flight_async_tasks == 1 && mi1.queued_async_tasks == 0 && mi1.total_cleanups_executed == 2,
+        "InitializerReset retired 2 old-epoch tasks and promoted tib1",
+    )
+    frq_assert(
+        adapter_b.complete_async_task(tia1, "stale_tia1") == AsyncDeliveryStatus.RejectedOwnerReplacedOrUnmounted,
+        "old-epoch tia1 rejected after InitializerReset",
+    )
+    let mi2 = adapter_b.metrics()
+    frq_assert(mi2.total_cleanups_executed == 2, "late callback after InitializerReset does not double-clean")
+    frq_assert(adapter_b.complete_async_task(tib1, "ib1") == AsyncDeliveryStatus.Committed, "tib1 commits after InitializerReset")
+    frq_assert_value(adapter_b, init_b, "ib1", "owner B updated to ib1")
+
+    let (st_new_ia, tia_new) = adapter_b.start_async_task(init_a)
+    frq_assert(st_new_ia == LifecycleBudgetStatus.Admitted && tia_new > 0, "new epoch task admitted after InitializerReset")
+    frq_assert(adapter_b.complete_async_task(tia_new, "ia_new") == AsyncDeliveryStatus.Committed, "new epoch task commits after InitializerReset")
+    frq_assert_value(adapter_b, init_a, "ia_new", "owner A updated after InitializerReset")
+}
+
+fn test_preserve_state_keeps_stale_generation_rejection_contract() -> void {
+    let iso = dev_isolation_controller_new(1)
+    let coord = fast_refresh_coordinator_new(iso, 1, frq_base_contract())
+    let adapter = native_ui_lifecycle_adapter_new(coord, UiLifecycleBudget {
+        max_live_owners: 8,
+        max_in_flight_tasks: 1,
+        max_retained_retired_generations: 2,
+        queue_when_async_full: true,
+    })
+
+    let owner = adapter.mount_control(frq_owner_spec("preserve_owner", "v0"))
+    let (st1, t1) = adapter.start_async_task(owner)
+    let (st2, t2) = adapter.start_async_task(owner)
+    frq_assert(st1 == LifecycleBudgetStatus.Admitted && st2 == LifecycleBudgetStatus.Queued, "gen 1 tasks scheduled")
+
+    let pub_res = coord.publish_refresh(2, frq_code_changed_contract(), None, None)
+    frq_assert(pub_res.status == RefreshStatus.Published, "publish gen 2")
+
+    let rec = adapter.reconcile_owner_update(owner, UiUpdateDescriptor {
+        abi_compatible: true,
+        closure_capture_compatible: true,
+        metadata_known: true,
+        new_schema_fingerprint: 10,
+        new_initializer_fingerprint: 20,
+        new_initial_value: "unused",
+        explicit_reset: false,
+    })
+    frq_assert(rec.action == UiCompatibilityAction.PreserveState, "PreserveState on compatible update")
+
+    // Schedule a gen 2 task behind gen 1 queued task.
+    let (st3, t3) = adapter.start_async_task(owner)
+    frq_assert(st3 == LifecycleBudgetStatus.Queued && t3 > 0, "gen 2 task queued while gen 1 task in-flight")
+
+    // Completing gen 1 tasks must still return RejectedStaleGeneration and promote FIFO.
+    frq_assert(
+        adapter.complete_async_task(t1, "stale1") == AsyncDeliveryStatus.RejectedStaleGeneration,
+        "gen 1 in-flight task returns RejectedStaleGeneration",
+    )
+    frq_assert_value(adapter, owner, "v0", "stale gen 1 t1 does not mutate owner")
+    let m1 = adapter.metrics()
+    frq_assert(
+        m1.in_flight_async_tasks == 1 && m1.queued_async_tasks == 1 &&
+        m1.total_cleanups_executed == 1 && m1.stale_async_rejections == 1,
+        "t1 rejected as stale gen and promoted t2",
+    )
+
+    frq_assert(
+        adapter.complete_async_task(t2, "stale2") == AsyncDeliveryStatus.RejectedStaleGeneration,
+        "gen 1 promoted task returns RejectedStaleGeneration",
+    )
+    frq_assert_value(adapter, owner, "v0", "stale gen 1 t2 does not mutate owner")
+    let m2 = adapter.metrics()
+    frq_assert(
+        m2.in_flight_async_tasks == 1 && m2.queued_async_tasks == 0 &&
+        m2.total_cleanups_executed == 2 && m2.stale_async_rejections == 2,
+        "t2 rejected as stale gen and promoted gen 2 t3",
+    )
+
+    // Promoted gen 2 task commits cleanly.
+    frq_assert(adapter.complete_async_task(t3, "fresh2") == AsyncDeliveryStatus.Committed, "gen 2 t3 commits")
+    frq_assert_value(adapter, owner, "fresh2", "owner updated by gen 2 t3")
+
+    // Duplicate callback for t1 must not double-clean.
+    frq_assert(
+        adapter.complete_async_task(t1, "stale1_dup") == AsyncDeliveryStatus.RejectedOwnerReplacedOrUnmounted,
+        "duplicate stale t1 rejected without double-clean",
+    )
+    let m3 = adapter.metrics()
+    frq_assert(
+        m3.in_flight_async_tasks == 0 && m3.queued_async_tasks == 0 &&
+        m3.total_cleanups_executed == 3 && m3.stale_async_rejections == 3,
+        "final PreserveState metrics accurate",
+    )
+}
+
+fn frq_run_all() -> void {
+    test_fifo_promotion_and_early_completion_guard()
+    test_full_budget_no_queue_and_zero_capacity()
+    test_unmount_retires_tasks_and_promotes_other_owner()
+    test_local_owner_reset_and_initializer_reset_release_budget()
+    test_preserve_state_keeps_stale_generation_rejection_contract()
+    println("[PASS] test_fast_refresh_async_queue.kova: all Fast Refresh async queue & retirement checks passed")
+}
+
+fn main() -> void {
+    frq_run_all()
+}
+
+@test("pure kova fast refresh async task retirement and fifo queue promotion")
+fn test_fast_refresh_async_queue_suite() {
+    frq_run_all()
+}

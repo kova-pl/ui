@@ -812,6 +812,7 @@ pub enum AsyncDeliveryStatus {
     RejectedOwnerReplacedOrUnmounted,
     RejectedInputMismatch,
     RejectedSchemaMismatch,
+    RejectedNotAdmitted,
 }
 
 pub enum LifecycleBudgetStatus {
@@ -1010,47 +1011,7 @@ impl NativeUiLifecycleAdapter {
     @io
     pub fn start_async_task(self, owner_id: u64) -> (LifecycleBudgetStatus, u64) {
         return self.state_cell.with_mut[(LifecycleBudgetStatus, u64)](|mut st: LifecycleAdapterState| {
-            let mut found_idx: i64 = -1
-            let mut i: i64 = 0
-            while i < st.owners.len() {
-                let o = st.owners.index_get(i)
-                if o.alive && o.owner_id == owner_id {
-                    found_idx = i
-                    break
-                }
-                i = i + 1
-            }
-            if found_idx < 0 {
-                return (LifecycleBudgetStatus.RejectedOverBudget, builtin.lossy_to[u64](0))
-            }
-            let mut in_flight: u32 = 0
-            let mut k: i64 = 0
-            while k < st.tasks.len() {
-                let t = st.tasks.index_get(k)
-                if !t.completed && !t.queued {
-                    in_flight = in_flight + 1
-                }
-                k = k + 1
-            }
-            let queued = in_flight >= st.budget.max_in_flight_tasks
-            if queued && !st.budget.queue_when_async_full {
-                return (LifecycleBudgetStatus.RejectedOverBudget, builtin.lossy_to[u64](0))
-            }
-            let o = st.owners.index_get(found_idx)
-            let tid = st.next_task_id
-            st.next_task_id = st.next_task_id + 1
-            st.tasks.push(AsyncTaskRecord {
-                task_id: tid,
-                owner_id: owner_id,
-                target_mount_epoch: o.mount_epoch,
-                issued_generation: o.generation,
-                expected_schema_fp: o.schema_fingerprint,
-                expected_input_fp: o.input_fingerprint,
-                queued: queued,
-                completed: false,
-            })
-            let bstat = if queued { LifecycleBudgetStatus.Queued } else { LifecycleBudgetStatus.Admitted }
-            return (bstat, tid)
+            return st.start_async_task(owner_id)
         }) catch { return (LifecycleBudgetStatus.RejectedOverBudget, builtin.lossy_to[u64](0)) }
     }
 
@@ -1092,130 +1053,236 @@ impl NativeUiLifecycleAdapter {
 
 impl LifecycleAdapterState {
     @no_suspend
-    fn unmount_control(mut self, owner_id: u64) -> bool {
+    fn find_live_owner_index(self, owner_id: u64) -> i64 {
         let mut i: i64 = 0
         while i < self.owners.len() {
-            let mut o = self.owners.index_get(i)
+            let o = self.owners.index_get(i)
             if o.alive && o.owner_id == owner_id {
-                o.alive = false
-                let _ = self.owners.set(i, o)
-                self.total_cleanups = self.total_cleanups + 1
-                return true
-            }
-            i = i + 1
-        }
-        return false
-    }
-
-    @no_suspend
-    fn update_owner_input(mut self, owner_id: u64, new_input_fp: u64) -> bool {
-        let mut i: i64 = 0
-        while i < self.owners.len() {
-            let mut o = self.owners.index_get(i)
-            if o.alive && o.owner_id == owner_id {
-                o.input_fingerprint = new_input_fp
-                let _ = self.owners.set(i, o)
-                return true
-            }
-            i = i + 1
-        }
-        return false
-    }
-
-    @no_suspend
-    fn reconcile_owner_update(mut self, active_gen: u64, owner_id: u64, upd: UiUpdateDescriptor) -> i64 {
-        let mut i: i64 = 0
-        while i < self.owners.len() {
-            let mut o = self.owners.index_get(i)
-            if o.alive && o.owner_id == owner_id {
-                let prev_gen = o.generation
-                let prev_ep = o.mount_epoch
-                if !upd.metadata_known || !upd.abi_compatible {
-                    let rec = LifecycleResetReceipt {
-                        owner_id: owner_id,
-                        stable_key: o.stable_key,
-                        action: UiCompatibilityAction.RestartRequired,
-                        previous_generation: prev_gen,
-                        new_generation: prev_gen,
-                        previous_mount_epoch: prev_ep,
-                        new_mount_epoch: prev_ep,
-                        state_reset: false,
-                        initializer_reapplied: false,
-                        reason: "abi_or_metadata_incompatible",
-                    }
-                    self.receipts.push(rec)
-                    return self.receipts.len() - 1
-                }
-                let o_key = o.stable_key
-                if upd.explicit_reset || !upd.closure_capture_compatible ||
-                   o.schema_fingerprint != upd.new_schema_fingerprint {
-                    let new_ep = self.next_mount_epoch
-                    self.next_mount_epoch = self.next_mount_epoch + 1
-                    self.total_cleanups = self.total_cleanups + 1
-                    o.mount_epoch = new_ep
-                    o.generation = active_gen
-                    o.schema_fingerprint = upd.new_schema_fingerprint
-                    o.initializer_fingerprint = upd.new_initializer_fingerprint
-                    o.current_value = upd.new_initial_value
-                    let _ = self.owners.set(i, o)
-                    let rec = LifecycleResetReceipt {
-                        owner_id: owner_id,
-                        stable_key: o_key,
-                        action: UiCompatibilityAction.LocalOwnerReset,
-                        previous_generation: prev_gen,
-                        new_generation: active_gen,
-                        previous_mount_epoch: prev_ep,
-                        new_mount_epoch: new_ep,
-                        state_reset: true,
-                        initializer_reapplied: true,
-                        reason: "local_owner_reset",
-                    }
-                    self.receipts.push(rec)
-                    return self.receipts.len() - 1
-                }
-                if o.initializer_fingerprint != upd.new_initializer_fingerprint {
-                    let new_ep = self.next_mount_epoch
-                    self.next_mount_epoch = self.next_mount_epoch + 1
-                    o.mount_epoch = new_ep
-                    o.generation = active_gen
-                    o.initializer_fingerprint = upd.new_initializer_fingerprint
-                    o.current_value = upd.new_initial_value
-                    let _ = self.owners.set(i, o)
-                    let rec = LifecycleResetReceipt {
-                        owner_id: owner_id,
-                        stable_key: o_key,
-                        action: UiCompatibilityAction.InitializerReset,
-                        previous_generation: prev_gen,
-                        new_generation: active_gen,
-                        previous_mount_epoch: prev_ep,
-                        new_mount_epoch: new_ep,
-                        state_reset: true,
-                        initializer_reapplied: true,
-                        reason: "initializer_changed",
-                    }
-                    self.receipts.push(rec)
-                    return self.receipts.len() - 1
-                }
-                o.generation = active_gen
-                let _ = self.owners.set(i, o)
-                let rec = LifecycleResetReceipt {
-                    owner_id: owner_id,
-                    stable_key: o_key,
-                    action: UiCompatibilityAction.PreserveState,
-                    previous_generation: prev_gen,
-                    new_generation: active_gen,
-                    previous_mount_epoch: prev_ep,
-                    new_mount_epoch: prev_ep,
-                    state_reset: false,
-                    initializer_reapplied: false,
-                    reason: "preserved_in_place",
-                }
-                self.receipts.push(rec)
-                return self.receipts.len() - 1
+                return i
             }
             i = i + 1
         }
         return -1
+    }
+
+    @no_suspend
+    fn count_in_flight_tasks(self) -> u32 {
+        let mut in_flight: u32 = 0
+        let mut k: i64 = 0
+        while k < self.tasks.len() {
+            let t = self.tasks.index_get(k)
+            if !t.completed && !t.queued {
+                in_flight = in_flight + 1
+            }
+            k = k + 1
+        }
+        return in_flight
+    }
+
+    @no_suspend
+    fn is_task_owner_epoch_valid(self, owner_id: u64, target_mount_epoch: u64) -> bool {
+        let oi = self.find_live_owner_index(owner_id)
+        if oi < 0 {
+            return false
+        }
+        let o = self.owners.index_get(oi)
+        return o.mount_epoch == target_mount_epoch
+    }
+
+    @no_suspend
+    fn retire_owner_tasks(mut self, owner_id: u64, only_stale_epoch: bool, active_mount_epoch: u64) -> void {
+        let mut k: i64 = 0
+        while k < self.tasks.len() {
+            let mut t = self.tasks.index_get(k)
+            if !t.completed && t.owner_id == owner_id {
+                if !only_stale_epoch || t.target_mount_epoch != active_mount_epoch {
+                    t.completed = true
+                    t.queued = false
+                    let _ = self.tasks.set(k, t)
+                    self.total_cleanups = self.total_cleanups + 1
+                }
+            }
+            k = k + 1
+        }
+    }
+
+    @no_suspend
+    fn promote_queued_tasks(mut self) -> void {
+        if self.budget.max_in_flight_tasks == 0 {
+            return
+        }
+        let mut in_flight = self.count_in_flight_tasks()
+        let mut k: i64 = 0
+        while k < self.tasks.len() {
+            let mut t = self.tasks.index_get(k)
+            if !t.completed && t.queued {
+                if !self.is_task_owner_epoch_valid(t.owner_id, t.target_mount_epoch) {
+                    t.completed = true
+                    t.queued = false
+                    let _ = self.tasks.set(k, t)
+                    self.total_cleanups = self.total_cleanups + 1
+                } else if in_flight < self.budget.max_in_flight_tasks {
+                    t.queued = false
+                    let _ = self.tasks.set(k, t)
+                    in_flight = in_flight + 1
+                } else {
+                    break
+                }
+            }
+            k = k + 1
+        }
+    }
+
+    @no_suspend
+    fn start_async_task(mut self, owner_id: u64) -> (LifecycleBudgetStatus, u64) {
+        let found_idx = self.find_live_owner_index(owner_id)
+        if found_idx < 0 {
+            return (LifecycleBudgetStatus.RejectedOverBudget, builtin.lossy_to[u64](0))
+        }
+        let in_flight = self.count_in_flight_tasks()
+        let queued = in_flight >= self.budget.max_in_flight_tasks
+        if queued && !self.budget.queue_when_async_full {
+            return (LifecycleBudgetStatus.RejectedOverBudget, builtin.lossy_to[u64](0))
+        }
+        let o = self.owners.index_get(found_idx)
+        let tid = self.next_task_id
+        self.next_task_id = self.next_task_id + 1
+        self.tasks.push(AsyncTaskRecord {
+            task_id: tid,
+            owner_id: owner_id,
+            target_mount_epoch: o.mount_epoch,
+            issued_generation: o.generation,
+            expected_schema_fp: o.schema_fingerprint,
+            expected_input_fp: o.input_fingerprint,
+            queued: queued,
+            completed: false,
+        })
+        let bstat = if queued { LifecycleBudgetStatus.Queued } else { LifecycleBudgetStatus.Admitted }
+        return (bstat, tid)
+    }
+
+    @no_suspend
+    fn unmount_control(mut self, owner_id: u64) -> bool {
+        let i = self.find_live_owner_index(owner_id)
+        if i < 0 {
+            return false
+        }
+        let mut o = self.owners.index_get(i)
+        o.alive = false
+        let _ = self.owners.set(i, o)
+        self.total_cleanups = self.total_cleanups + 1
+        self.retire_owner_tasks(owner_id, false, 0)
+        self.promote_queued_tasks()
+        return true
+    }
+
+    @no_suspend
+    fn update_owner_input(mut self, owner_id: u64, new_input_fp: u64) -> bool {
+        let i = self.find_live_owner_index(owner_id)
+        if i < 0 {
+            return false
+        }
+        let mut o = self.owners.index_get(i)
+        o.input_fingerprint = new_input_fp
+        let _ = self.owners.set(i, o)
+        return true
+    }
+
+    @no_suspend
+    fn reconcile_owner_update(mut self, active_gen: u64, owner_id: u64, upd: UiUpdateDescriptor) -> i64 {
+        let i = self.find_live_owner_index(owner_id)
+        if i < 0 {
+            return -1
+        }
+        let mut o = self.owners.index_get(i)
+        let prev_gen = o.generation
+        let prev_ep = o.mount_epoch
+        if !upd.metadata_known || !upd.abi_compatible {
+            let rec = LifecycleResetReceipt {
+                owner_id: owner_id,
+                stable_key: o.stable_key,
+                action: UiCompatibilityAction.RestartRequired,
+                previous_generation: prev_gen,
+                new_generation: prev_gen,
+                previous_mount_epoch: prev_ep,
+                new_mount_epoch: prev_ep,
+                state_reset: false,
+                initializer_reapplied: false,
+                reason: "abi_or_metadata_incompatible",
+            }
+            self.receipts.push(rec)
+            return self.receipts.len() - 1
+        }
+        let o_key = o.stable_key
+        if upd.explicit_reset || !upd.closure_capture_compatible ||
+           o.schema_fingerprint != upd.new_schema_fingerprint {
+            let new_ep = self.next_mount_epoch
+            self.next_mount_epoch = self.next_mount_epoch + 1
+            self.total_cleanups = self.total_cleanups + 1
+            o.mount_epoch = new_ep
+            o.generation = active_gen
+            o.schema_fingerprint = upd.new_schema_fingerprint
+            o.initializer_fingerprint = upd.new_initializer_fingerprint
+            o.current_value = upd.new_initial_value
+            let _ = self.owners.set(i, o)
+            self.retire_owner_tasks(owner_id, true, new_ep)
+            self.promote_queued_tasks()
+            let rec = LifecycleResetReceipt {
+                owner_id: owner_id,
+                stable_key: o_key,
+                action: UiCompatibilityAction.LocalOwnerReset,
+                previous_generation: prev_gen,
+                new_generation: active_gen,
+                previous_mount_epoch: prev_ep,
+                new_mount_epoch: new_ep,
+                state_reset: true,
+                initializer_reapplied: true,
+                reason: "local_owner_reset",
+            }
+            self.receipts.push(rec)
+            return self.receipts.len() - 1
+        }
+        if o.initializer_fingerprint != upd.new_initializer_fingerprint {
+            let new_ep = self.next_mount_epoch
+            self.next_mount_epoch = self.next_mount_epoch + 1
+            o.mount_epoch = new_ep
+            o.generation = active_gen
+            o.initializer_fingerprint = upd.new_initializer_fingerprint
+            o.current_value = upd.new_initial_value
+            let _ = self.owners.set(i, o)
+            self.retire_owner_tasks(owner_id, true, new_ep)
+            self.promote_queued_tasks()
+            let rec = LifecycleResetReceipt {
+                owner_id: owner_id,
+                stable_key: o_key,
+                action: UiCompatibilityAction.InitializerReset,
+                previous_generation: prev_gen,
+                new_generation: active_gen,
+                previous_mount_epoch: prev_ep,
+                new_mount_epoch: new_ep,
+                state_reset: true,
+                initializer_reapplied: true,
+                reason: "initializer_changed",
+            }
+            self.receipts.push(rec)
+            return self.receipts.len() - 1
+        }
+        o.generation = active_gen
+        let _ = self.owners.set(i, o)
+        let rec = LifecycleResetReceipt {
+            owner_id: owner_id,
+            stable_key: o_key,
+            action: UiCompatibilityAction.PreserveState,
+            previous_generation: prev_gen,
+            new_generation: active_gen,
+            previous_mount_epoch: prev_ep,
+            new_mount_epoch: prev_ep,
+            state_reset: false,
+            initializer_reapplied: false,
+            reason: "preserved_in_place",
+        }
+        self.receipts.push(rec)
+        return self.receipts.len() - 1
     }
 
     @no_suspend
@@ -1235,25 +1302,22 @@ impl LifecycleAdapterState {
             return AsyncDeliveryStatus.RejectedOwnerReplacedOrUnmounted
         }
         let mut t = self.tasks.index_get(ti)
+        if t.queued {
+            self.stale_rejections = self.stale_rejections + 1
+            return AsyncDeliveryStatus.RejectedNotAdmitted
+        }
         let t_owner_id = t.owner_id
         let t_target_mount_epoch = t.target_mount_epoch
         let t_issued_generation = t.issued_generation
         let t_expected_schema_fp = t.expected_schema_fp
         let t_expected_input_fp = t.expected_input_fp
         t.completed = true
+        t.queued = false
         let _ = self.tasks.set(ti, t)
         self.total_cleanups = self.total_cleanups + 1
+        self.promote_queued_tasks()
 
-        let mut oi: i64 = -1
-        let mut i: i64 = 0
-        while i < self.owners.len() {
-            let o = self.owners.index_get(i)
-            if o.alive && o.owner_id == t_owner_id {
-                oi = i
-                break
-            }
-            i = i + 1
-        }
+        let oi = self.find_live_owner_index(t_owner_id)
         if oi < 0 {
             self.stale_rejections = self.stale_rejections + 1
             return AsyncDeliveryStatus.RejectedOwnerReplacedOrUnmounted
