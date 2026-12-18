@@ -1,0 +1,81 @@
+#include "kova/pal/kova_render_pal.h"
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #expr); std::exit(1); } } while (0)
+
+struct Span { uint32_t start, end, token; float size; uint32_t weight, flags; };
+struct Box { uint32_t offset; float width, ascent, descent; };
+
+struct Shape : kova_pal_shaped_paragraph_c_t {
+    Shape(const char* text, bool fixed = false, const Span* spans = nullptr, size_t count = 1,
+          const Box* box = nullptr, float width = 500) {
+        Span style{0, uint32_t(std::strlen(text)), 0, 16, 400, 0};
+        CHECK(kova_pal_shape_paragraph(reinterpret_cast<const uint8_t*>(text), std::strlen(text),
+            reinterpret_cast<const uint8_t*>(spans ? spans : &style), count,
+            reinterpret_cast<const uint8_t*>(box), box ? 1 : 0, width, fixed, this));
+    }
+    ~Shape() { kova_pal_shaped_paragraph_free(this); }
+
+    float advances(const char* label, unsigned expected) const {
+        CHECK(line_count == 1 && cell_count == expected);
+        float sum = 0;
+        std::printf("%s", label);
+        for (unsigned i = 0; i < cell_count; ++i) {
+            float advance = cells[i].trailing_x - cells[i].leading_x;
+            CHECK(advance > 0);
+            std::printf(" %.12g", advance);
+            sum += advance;
+        }
+        std::printf(" total %.12g\n", sum);
+        CHECK(std::abs(sum - bounds_w) < 0.01f);
+        return sum;
+    }
+
+    unsigned path_spans(bool single = false) const {
+        unsigned mask = 0;
+        size_t i = 0;
+        while (i < outline_byte_len) {
+            CHECK(!single || !i);
+            CHECK(i + 8 <= outline_byte_len);
+            uint32_t header[2];
+            std::memcpy(header, outline_bytes+i, 8);
+            CHECK(header[0] < 32 && header[1] > 0);
+            mask |= 1u << header[0];
+            i += 8;
+            for (unsigned j = 0; j < header[1]; ++j) {
+                CHECK(i < outline_byte_len);
+                unsigned op = outline_bytes[i++];
+                CHECK(op <= 3);
+                i += op == 3 ? 0 : op == 2 ? 24 : 8;
+            }
+        }
+        CHECK(i == outline_byte_len);
+        return mask;
+    }
+};
+
+int main() {
+    Shape narrow("iii"), wide("MMM"), cjk("中文");
+    float a = narrow.advances("iii", 3), b = wide.advances("MMM", 3), c = cjk.advances("中文", 2);
+    CHECK(b > a && c != a && b != c);
+    CHECK(narrow.path_spans() == 1 && narrow.outline_byte_len > 64);
+    CHECK(Shape("iii", true).bounds_w == 24 && Shape("MMM", true).bounds_w == 24);
+    CHECK(Shape("中文", true).bounds_w == 32 && Shape("😀", true).cells[0].utf16_end == 2);
+
+    Span spans[] = {{0,8,0,12,400,0}, {8,9,0,30,700,0}};
+    Box box{8,9,12,2};
+    Shape mixed("中😀MM", false, spans, 2, &box);
+    CHECK(mixed.cell_count == 5 && mixed.box_count == 1);
+    CHECK(mixed.cells[1].utf16_start == 1 && mixed.cells[1].utf16_end == 3);
+    CHECK(mixed.cells[3].utf16_start == 4 && mixed.cells[3].utf16_end == 4);
+    CHECK(mixed.cells[4].utf16_end == 5 && mixed.cells[4].ascent > mixed.cells[2].ascent);
+    CHECK(mixed.path_spans() == 3);
+    Span same[] = {{0,1,0,16,400,0}, {1,2,0,16,400,0}};
+    CHECK(Shape("AB", false, same, 2).path_spans() == 3);
+    Shape wrapped("MMM", false, nullptr, 1, nullptr, b/2);
+    CHECK(wrapped.line_count > 1 && wrapped.path_spans(true) == 1);
+    CHECK(Shape("A\n").line_count == 2 && Shape("").line_count == 1);
+}
