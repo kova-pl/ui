@@ -74,7 +74,7 @@ extern "C" { void kova_pal_shaped_paragraph_free(kova_pal_shaped_paragraph_c_t* 
     std::free(s->lines); std::free(s->cells); std::free(s->boxes); std::free(s->outline_bytes); std::memset(s, 0, sizeof(*s)); }
 bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const uint8_t* spans_le, size_t span_cnt,
     const uint8_t* boxes_le, size_t box_cnt, float max_w, uint32_t deterministic, kova_pal_shaped_paragraph_c_t* out) {
-    if (!out || std::isnan(max_w) || max_w < 0.f) return false; std::memset(out, 0, sizeof(*out)); std::vector<SpanIn> spans(span_cnt);
+    if (!out || (utf8_len && !utf8_raw) || (span_cnt && !spans_le) || (box_cnt && !boxes_le) || utf8_len > INT32_MAX || std::isnan(max_w) || max_w < 0.f) return false; std::memset(out, 0, sizeof(*out)); std::vector<SpanIn> spans(span_cnt);
     for (size_t i = 0; i < span_cnt; ++i) { const uint8_t* p = spans_le + i * 24;
         spans[i] = {rd32(p), rd32(p + 4), rd32(p + 8), rdf(p + 12), rd32(p + 16), rd32(p + 20)}; } std::vector<BoxIn> boxes(box_cnt);
     for (size_t i = 0; i < box_cnt; ++i) { const uint8_t* p = boxes_le + i * 16;
@@ -208,7 +208,7 @@ bool kova_pal_shape_paragraph(const uint8_t* utf8_raw, size_t utf8_len, const ui
     out->lines = copy_pod(lines); out->cells = copy_pod(cells); out->boxes = copy_pod(box_rects); out->outline_bytes = copy_pod(outlines);
     return true; } bool kova_pal_measure_canvas_text(const uint8_t* utf8, size_t utf8_len, const uint8_t* fam_u8, size_t fam_len,
     float font_size, uint32_t tabular_nums, float* out_w, float* out_asc, float* out_desc) {
-    if (!out_w || !out_asc || !out_desc || !std::isfinite(font_size) || font_size <= 0.f) return false; PangoLayout* lay = tl_layout();
+    if (!out_w || !out_asc || !out_desc || (utf8_len && !utf8) || (fam_len && !fam_u8) || utf8_len > INT32_MAX || !std::isfinite(font_size) || font_size <= 0.f) return false; PangoLayout* lay = tl_layout();
     auto* desc = pango_font_description_new();
     std::string fam(reinterpret_cast<const char*>(fam_u8 ? fam_u8 : reinterpret_cast<const uint8_t*>("")), fam_len);
     pango_font_description_set_family(desc, fam.empty() ? "sans-serif" : fam.c_str());
