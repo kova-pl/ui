@@ -50,6 +50,7 @@
 
 package x.ui.subscription_owner
 
+import std.mem.{UnsafeCell}
 import x.ui.{
     BindingHandle,
     BindingSlot,
@@ -106,15 +107,20 @@ pub struct CallbackGuardToken {
     depth_at_entry: u32,
 }
 
-struct ActiveSubscription {
+struct BindingCleanup {
     graph_instance: u64,
     child_owner: OwnerHandle,
+    fenced_sig: SignalHandle,
+    cleaned: UnsafeCell[bool],
+    unsubscribe: Option[fn() -> bool],
+}
+
+struct ActiveSubscription {
     binding_handle: BindingHandle,
     source_signal: SignalHandle,
-    fenced_sig: SignalHandle,
     consumer_id: Option[SnapshotConsumerId],
     generation: u64,
-    unsubscribe: Option[fn() -> bool],
+    cleanup: BindingCleanup,
 }
 
 @pure
@@ -135,8 +141,8 @@ fn map_snapshot_error(err: SnapshotSignalError) -> SubscriptionOwnerError {
 @no_suspend
 fn make_binding_info(active: ActiveSubscription) -> SubscriptionBindingInfo {
     return SubscriptionBindingInfo {
-        graph_instance: active.graph_instance,
-        child_owner: active.child_owner,
+        graph_instance: active.cleanup.graph_instance,
+        child_owner: active.cleanup.child_owner,
         binding_handle: active.binding_handle,
         source_signal: active.source_signal,
         consumer_id: active.consumer_id,
@@ -144,26 +150,59 @@ fn make_binding_info(active: ActiveSubscription) -> SubscriptionBindingInfo {
     }
 }
 
-/// Phase 3 helper: fences, unregisters consumer, and disposes the child owner.
-/// Safe and idempotent even if the binding already self-closed inside a callback.
 @io
-fn cleanup_active_subscription(write: WriteCtx, active: ActiveSubscription) -> bool {
-    assert_msg(write.graph_instance() == active.graph_instance, "subscription must be destroyed in its owning graph")
+fn make_binding_cleanup(
+    graph_instance: u64,
+    child_owner: OwnerHandle,
+    fenced_sig: SignalHandle,
+    unsubscribe: Option[fn() -> bool],
+) -> BindingCleanup {
+    return BindingCleanup {
+        graph_instance: graph_instance,
+        child_owner: child_owner,
+        fenced_sig: fenced_sig,
+        cleaned: UnsafeCell[bool].new(false),
+        unsubscribe: unsubscribe,
+    }
+}
+
+/// Shared one-shot cleanup helper invoked by callback self-close, explicit `close`,
+/// `destroy`, `replace_*`, `end_callback`, and `reconcile_self_closed`.
+///
+/// The `cleaned` state lives in an `UnsafeCell[bool]` independent of `child_owner`,
+/// guaranteeing that:
+/// - a binding that already self-closed inside its callback never runs `unsubscribe` twice;
+/// - a binding whose `child_owner` (or `parent_owner`) was disposed externally still runs
+///   its pending `unsubscribe` hook exactly once when reconciled, closed, replaced, or destroyed.
+@io
+fn execute_binding_cleanup(write: WriteCtx, cleanup: BindingCleanup) -> bool {
+    assert_msg(write.graph_instance() == cleanup.graph_instance, "subscription must be destroyed in its owning graph")
+    if cleanup.cleaned.get() {
+        return false
+    }
+    cleanup.cleaned.set(true)
     let mut wm = write
-    let was_live = wm.owner_is_live(active.child_owner)
+    let was_live = wm.owner_is_live(cleanup.child_owner)
     if was_live {
-        let _ = wm.set_bool(active.fenced_sig, true)
+        let _ = wm.set_bool(cleanup.fenced_sig, true)
     }
     let mut unsub_ok = false
-    if let Some(unsub) = active.unsubscribe {
+    if let Some(unsub) = cleanup.unsubscribe {
         unsub_ok = unsub()
     }
     let disp_ok = if was_live {
-        wm.dispose_owner(active.child_owner)
+        wm.dispose_owner(cleanup.child_owner)
     } else {
         false
     }
     return disp_ok || unsub_ok
+}
+
+/// Phase 3 helper: fences, unregisters consumer / runs cleanup hook, and disposes the child owner.
+/// Safe and idempotent across callback self-close, external owner disposal, close, replace, and destroy.
+@io
+fn cleanup_active_subscription(write: WriteCtx, active: ActiveSubscription) -> bool {
+    return execute_binding_cleanup(write, active.cleanup)
 }
 
 /// Phase 1 (Prepare) for `SnapshotSignal[S, D]`:
@@ -211,8 +250,15 @@ fn prepare_snapshot_binding[S, D](
 
     // All helper state signals live strictly under `child_owner`, so disposing
     // `child_owner` cleans up every node in one atomic postorder pass.
+    // Cleanup completion state lives independently in `BindingCleanup.cleaned`.
     let armed_sig = wm.create_bool(false)
     let fenced_sig = wm.create_bool(false)
+    let cleanup = make_binding_cleanup(
+        wm.graph_instance(),
+        child_owner,
+        fenced_sig,
+        Some(|| snap.unregister_consumer(cid)),
+    )
 
     let graph_for_cb = wm
     let binding_opt = wm.bind_i64(
@@ -222,7 +268,7 @@ fn prepare_snapshot_binding[S, D](
         dirty_tier,
         |_slot: BindingSlot, new_word: i64, _ctx: i64| {
             let mut w_cb = graph_for_cb
-            if w_cb.peek_bool(fenced_sig) ?? true {
+            if cleanup.cleaned.get() || (w_cb.peek_bool(fenced_sig) ?? true) {
                 return
             }
             let is_armed = w_cb.peek_bool(armed_sig) ?? true
@@ -234,9 +280,7 @@ fn prepare_snapshot_binding[S, D](
             }
             let pulled = snap.pull_for_write(w_cb, cid) catch { return }
             if let SubscriptionCallbackAction.CloseSubscription = on_pull(pulled) {
-                let _ = w_cb.set_bool(fenced_sig, true)
-                let _ = snap.unregister_consumer(cid)
-                let _ = w_cb.dispose_owner(child_owner)
+                let _ = execute_binding_cleanup(w_cb, cleanup)
             }
         },
         0,
@@ -244,20 +288,16 @@ fn prepare_snapshot_binding[S, D](
     wm.restore_owner(prev_owner)
 
     let binding_handle = binding_opt ?? {
-        let _ = snap.unregister_consumer(cid)
-        let _ = wm.dispose_owner(child_owner)
+        let _ = execute_binding_cleanup(wm, cleanup)
         return Err(SubscriptionOwnerError.BindingRegistrationFailed)
     }
 
     return Ok(ActiveSubscription {
-        graph_instance: wm.graph_instance(),
-        child_owner: child_owner,
         binding_handle: binding_handle,
         source_signal: epoch_sig,
-        fenced_sig: fenced_sig,
         consumer_id: Some(cid),
         generation: next_generation,
-        unsubscribe: Some(|| snap.unregister_consumer(cid)),
+        cleanup: cleanup,
     })
 }
 
@@ -273,70 +313,18 @@ fn prepare_signal_i64_binding(
     dirty_tier: u8,
     on_value: fn(i64) -> SubscriptionCallbackAction,
 ) -> Result[ActiveSubscription, SubscriptionOwnerError] {
-    let mut wm = write
-    if wm.is_in_compute_phase() {
-        return Err(SubscriptionOwnerError.ComputePhaseForbidden)
-    }
-    if !wm.owner_is_live(parent_owner) {
-        return Err(SubscriptionOwnerError.ParentOwnerDead)
-    }
-    let initial_val = wm.peek_i64(signal) ?? {
-        return Err(SubscriptionOwnerError.SignalDisposed)
-    }
-
-    let prev_owner = wm.current_owner()
-    let child_owner = wm.push_owner_under(parent_owner) ?? {
-        wm.restore_owner(prev_owner)
-        return Err(SubscriptionOwnerError.ParentOwnerDead)
-    }
-
-    let armed_sig = wm.create_bool(false)
-    let fenced_sig = wm.create_bool(false)
-
-    let graph_for_cb = wm
-    let binding_opt = wm.bind_i64(
-        BindingSource.Signal(signal),
+    let no_cleanup: Option[fn() -> bool] = None
+    return prepare_signal_i64_binding_with_cleanup(
+        parent_owner,
+        next_generation,
+        write,
+        signal,
         target_ui_node,
         prop_id,
         dirty_tier,
-        |_slot: BindingSlot, new_val: i64, _ctx: i64| {
-            let mut w_cb = graph_for_cb
-            if w_cb.peek_bool(fenced_sig) ?? true {
-                return
-            }
-            let is_armed = w_cb.peek_bool(armed_sig) ?? true
-            if !is_armed {
-                let _ = w_cb.set_bool(armed_sig, true)
-                if new_val == initial_val {
-                    return
-                }
-            }
-            if let SubscriptionCallbackAction.CloseSubscription = on_value(new_val) {
-                let _ = w_cb.set_bool(fenced_sig, true)
-                let _ = w_cb.dispose_owner(child_owner)
-            }
-        },
-        0,
+        on_value,
+        no_cleanup,
     )
-    wm.restore_owner(prev_owner)
-
-    let binding_handle = binding_opt ?? {
-        let _ = wm.dispose_owner(child_owner)
-        return Err(SubscriptionOwnerError.BindingRegistrationFailed)
-    }
-
-    let no_consumer: Option[SnapshotConsumerId] = None
-    let no_unsub: Option[fn() -> bool] = None
-    return Ok(ActiveSubscription {
-        graph_instance: wm.graph_instance(),
-        child_owner: child_owner,
-        binding_handle: binding_handle,
-        source_signal: signal,
-        fenced_sig: fenced_sig,
-        consumer_id: no_consumer,
-        generation: next_generation,
-        unsubscribe: no_unsub,
-    })
 }
 
 /// Phase 1 (Prepare) for a plain `i64` or version `SignalHandle` with an optional
@@ -372,9 +360,14 @@ fn prepare_signal_i64_binding_with_cleanup(
 
     let armed_sig = wm.create_bool(false)
     let fenced_sig = wm.create_bool(false)
+    let cleanup = make_binding_cleanup(
+        wm.graph_instance(),
+        child_owner,
+        fenced_sig,
+        on_cleanup,
+    )
 
     let graph_for_cb = wm
-    let cleanup_for_cb = on_cleanup
     let binding_opt = wm.bind_i64(
         BindingSource.Signal(signal),
         target_ui_node,
@@ -382,7 +375,7 @@ fn prepare_signal_i64_binding_with_cleanup(
         dirty_tier,
         |_slot: BindingSlot, new_val: i64, _ctx: i64| {
             let mut w_cb = graph_for_cb
-            if w_cb.peek_bool(fenced_sig) ?? true {
+            if cleanup.cleaned.get() || (w_cb.peek_bool(fenced_sig) ?? true) {
                 return
             }
             let is_armed = w_cb.peek_bool(armed_sig) ?? true
@@ -393,9 +386,7 @@ fn prepare_signal_i64_binding_with_cleanup(
                 }
             }
             if let SubscriptionCallbackAction.CloseSubscription = on_value(new_val) {
-                let _ = w_cb.set_bool(fenced_sig, true)
-                let _ = w_cb.dispose_owner(child_owner)
-                if let Some(unsub) = cleanup_for_cb { let _ = unsub() }
+                let _ = execute_binding_cleanup(w_cb, cleanup)
             }
         },
         0,
@@ -409,14 +400,11 @@ fn prepare_signal_i64_binding_with_cleanup(
 
     let no_consumer: Option[SnapshotConsumerId] = None
     return Ok(ActiveSubscription {
-        graph_instance: wm.graph_instance(),
-        child_owner: child_owner,
         binding_handle: binding_handle,
         source_signal: signal,
-        fenced_sig: fenced_sig,
         consumer_id: no_consumer,
         generation: next_generation,
-        unsubscribe: on_cleanup,
+        cleanup: cleanup,
     })
 }
 
@@ -452,9 +440,14 @@ fn prepare_signal_str_binding_with_cleanup(
 
     let armed_sig = wm.create_bool(false)
     let fenced_sig = wm.create_bool(false)
+    let cleanup = make_binding_cleanup(
+        wm.graph_instance(),
+        child_owner,
+        fenced_sig,
+        on_cleanup,
+    )
 
     let graph_for_cb = wm
-    let cleanup_for_cb = on_cleanup
     let binding_opt = wm.bind_str(
         BindingSource.Signal(signal),
         target_ui_node,
@@ -462,7 +455,7 @@ fn prepare_signal_str_binding_with_cleanup(
         dirty_tier,
         |_slot: BindingSlot, new_val: String, _ctx: i64| {
             let mut w_cb = graph_for_cb
-            if w_cb.peek_bool(fenced_sig) ?? true {
+            if cleanup.cleaned.get() || (w_cb.peek_bool(fenced_sig) ?? true) {
                 return
             }
             let is_armed = w_cb.peek_bool(armed_sig) ?? true
@@ -473,9 +466,7 @@ fn prepare_signal_str_binding_with_cleanup(
                 }
             }
             if let SubscriptionCallbackAction.CloseSubscription = on_value(new_val) {
-                let _ = w_cb.set_bool(fenced_sig, true)
-                let _ = w_cb.dispose_owner(child_owner)
-                if let Some(unsub) = cleanup_for_cb { let _ = unsub() }
+                let _ = execute_binding_cleanup(w_cb, cleanup)
             }
         },
         0,
@@ -489,14 +480,11 @@ fn prepare_signal_str_binding_with_cleanup(
 
     let no_consumer: Option[SnapshotConsumerId] = None
     return Ok(ActiveSubscription {
-        graph_instance: wm.graph_instance(),
-        child_owner: child_owner,
         binding_handle: binding_handle,
         source_signal: signal,
-        fenced_sig: fenced_sig,
         consumer_id: no_consumer,
         generation: next_generation,
-        unsubscribe: on_cleanup,
+        cleanup: cleanup,
     })
 }
 
@@ -582,7 +570,7 @@ impl SubscriptionOwnerGroup {
     @no_suspend
     pub fn active_child_owner(self) -> Option[OwnerHandle] {
         if let Some(active) = self.active_binding {
-            return Some(active.child_owner)
+            return Some(active.cleanup.child_owner)
         }
         return None
     }
@@ -604,10 +592,13 @@ impl SubscriptionOwnerGroup {
             return false
         }
         let Some(active) = self.active_binding else { return false }
-        if write.graph_instance() != active.graph_instance || !write.owner_is_live(active.child_owner) {
+        if active.cleanup.cleaned.get() {
             return false
         }
-        if write.peek_bool(active.fenced_sig) ?? true {
+        if write.graph_instance() != active.cleanup.graph_instance || !write.owner_is_live(active.cleanup.child_owner) {
+            return false
+        }
+        if write.peek_bool(active.cleanup.fenced_sig) ?? true {
             return false
         }
         return true
@@ -619,22 +610,27 @@ impl SubscriptionOwnerGroup {
     fn prepare_error(self, write: WriteCtx) -> Option[SubscriptionOwnerError] {
         if self.callback_depth > 0 { return Some(SubscriptionOwnerError.ReentrancyForbidden) }
         if let Some(active) = self.active_binding {
-            if active.graph_instance != write.graph_instance() {
+            if active.cleanup.graph_instance != write.graph_instance() {
                 return Some(SubscriptionOwnerError.ForeignGraphOrInvalidSignal)
             }
         }
         return None
     }
 
-    /// Clears stale local state if the active binding already self-closed inside a callback.
+    /// Clears stale local state if the active binding already self-closed or its child
+    /// owner was disposed externally, ensuring any pending cleanup executes exactly once.
     @io
     fn reconcile_self_closed(mut self, write: WriteCtx) -> void {
+        if write.is_in_compute_phase() {
+            return
+        }
         if let Some(active) = self.active_binding {
-            if !write.owner_is_live(active.child_owner) {
+            if active.cleanup.cleaned.get() || !write.owner_is_live(active.cleanup.child_owner) {
                 let no_active: Option[ActiveSubscription] = None
                 self.active_binding = no_active
                 self.pending_close = false
                 self.closed = true
+                let _ = cleanup_active_subscription(write, active)
             }
         }
     }
@@ -910,9 +906,9 @@ impl SubscriptionOwnerGroup {
         // Separate groups start with the same generation. Slot numbers can also
         // repeat across graphs and after owner disposal.
         let Some(active) = self.active_binding else { return None }
-        if binding.graph_instance != active.graph_instance ||
-           binding.child_owner.idx != active.child_owner.idx ||
-           binding.child_owner.generation != active.child_owner.generation {
+        if binding.graph_instance != active.cleanup.graph_instance ||
+           binding.child_owner.idx != active.cleanup.child_owner.idx ||
+           binding.child_owner.generation != active.cleanup.child_owner.generation {
             return None
         }
         let Some(token) = self.begin_callback(write, binding.generation) else { return None }
@@ -933,13 +929,13 @@ impl SubscriptionOwnerGroup {
             return None
         }
         let Some(active) = self.active_binding else { return None }
-        if active.graph_instance != write.graph_instance() || active.generation != expected_generation {
+        if active.cleanup.graph_instance != write.graph_instance() || active.generation != expected_generation {
             return None
         }
-        if !write.owner_is_live(active.child_owner) {
+        if active.cleanup.cleaned.get() || !write.owner_is_live(active.cleanup.child_owner) {
             return None
         }
-        if write.peek_bool(active.fenced_sig) ?? true {
+        if write.peek_bool(active.cleanup.fenced_sig) ?? true {
             return None
         }
         let entry_depth = self.callback_depth
@@ -949,7 +945,7 @@ impl SubscriptionOwnerGroup {
         self.next_nonce = self.next_nonce + 1
         return Some(CallbackGuardToken {
             graph_instance: write.graph_instance(),
-            child_owner: active.child_owner,
+            child_owner: active.cleanup.child_owner,
             nonce: self.current_nonce,
             previous_nonce: previous_nonce,
             generation: expected_generation,
@@ -968,9 +964,9 @@ impl SubscriptionOwnerGroup {
         let Some(bound) = self.active_binding else { return false }
         if self.callback_depth == 0 || token.nonce != self.current_nonce ||
            token.depth_at_entry != self.callback_depth - 1 || token.generation != bound.generation ||
-           token.graph_instance != write.graph_instance() || token.graph_instance != bound.graph_instance ||
-           token.child_owner.idx != bound.child_owner.idx ||
-           token.child_owner.generation != bound.child_owner.generation {
+           token.graph_instance != write.graph_instance() || token.graph_instance != bound.cleanup.graph_instance ||
+           token.child_owner.idx != bound.cleanup.child_owner.idx ||
+           token.child_owner.generation != bound.cleanup.child_owner.generation {
             return false
         }
         self.current_nonce = token.previous_nonce
@@ -1000,12 +996,12 @@ impl SubscriptionOwnerGroup {
     pub fn request_close(mut self, write: WriteCtx) -> bool {
         if self.callback_depth == 0 || self.pending_close { return false }
         let Some(active) = self.active_binding else { return false }
-        if active.graph_instance != write.graph_instance() { return false }
+        if active.cleanup.graph_instance != write.graph_instance() { return false }
         self.pending_close = true
         self.generation = self.generation + 1
         let mut wm = write
-        if wm.owner_is_live(active.child_owner) {
-            let _ = wm.set_bool(active.fenced_sig, true)
+        if wm.owner_is_live(active.cleanup.child_owner) {
+            let _ = wm.set_bool(active.cleanup.fenced_sig, true)
         }
         return true
     }
@@ -1025,7 +1021,7 @@ impl SubscriptionOwnerGroup {
             self.closed = true
             return false
         }
-        if active.graph_instance != write.graph_instance() { return false }
+        if active.cleanup.graph_instance != write.graph_instance() { return false }
         if self.callback_depth > 0 { return self.request_close(write) }
         if write.is_in_compute_phase() {
             self.pending_close = true
