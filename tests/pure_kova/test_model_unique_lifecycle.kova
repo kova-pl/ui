@@ -5,23 +5,30 @@
 //! 4. Cross-manager (`manager_epoch` / `manager_id`) & cross-graph handle isolation;
 //! 5. Expired `EventCtx` rejection via `get_in` / `set_in` / `read_in` / `replace_in`;
 //! 6. Busy window + deferred reclaim deterministic drop;
-//! 7. Clean `UiScope.close()` teardown leaving zero leaked nodes/owners.
+//! 7. Clean `UiScope.close()` teardown leaving zero leaked nodes/owners;
+//! 8. Compute-phase `ModelManager.destroy()` rejection (`ComputePhaseForbidden`),
+//!    unified `ForeignGraph` validation order, invariant preservation, and busy-window reclaim.
 
 package main
 
 import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, UnsafeCell}
+import std.mem.shared_handle.{LocalHandle}
 import x.ui.{
     DIRTY_LAYOUT,
     DIRTY_PAINT,
     FieldPathId,
+    ModelId,
+    OwnerHandle,
     ReactiveGraph,
+    SignalHandle,
+    TrackCtx,
     WriteCtx,
 }
 import x.ui.binding.{EventCtx, UiScope}
 import x.ui.model.{ModelHost}
-import x.ui.model_manager.{FieldHandoff, ModelError}
+import x.ui.model_manager.{FieldHandoff, ModelError, ModelManager}
 
 @unique
 struct OwnedImage {
@@ -280,6 +287,212 @@ fn test_generation_reuse_cross_host_and_event_gating(write: WriteCtx, foreign: W
     assert_eq(drops.get(), 2)
 }
 
+@io
+fn test_destroy_compute_phase_guard(write: WriteCtx, foreign: WriteCtx) -> void {
+    let mut graph = write
+    let scope = UiScope.mount(graph)
+    defer scope.close()
+
+    let drops = UnsafeCell[i64].new(0)
+    let mgr = ModelManager[Document].new(graph, scope.owner_handle(), 20) catch {
+        assert_msg(false, "new ModelManager failed")
+        return
+    }
+    let mgr_box = LocalHandle[ModelManager[Document]].new(move mgr)
+
+    // Baseline before creating the model (same compute context baseline).
+    let owners_before_create = graph.active_owners()
+    let nodes_before_create = graph.active_nodes()
+
+    // Create a model and allocate a lazy field signal on it.
+    let opt_doc_id = mgr_box.with_mut[Option[ModelId]](|mut m: ModelManager[Document]| -> Option[ModelId] {
+        let id = m.create(graph, Document.new("ComputeGuard", 7, 300, drops)) catch { return None }
+        return Some(id)
+    }) catch { None }
+    let Some(doc_id) = opt_doc_id else {
+        mgr_box.close() catch {}
+        assert_msg(false, "create doc failed")
+        return
+    }
+
+    let opt_sig = mgr_box.with_mut[Option[SignalHandle]](|mut m: ModelManager[Document]| -> Option[SignalHandle] {
+        let (sig, init_title) = m.ensure_bindable_signal[String](
+            graph,
+            doc_id,
+            FieldPathId.of1(SEG_TITLE),
+            |d: Document| -> String { return d.title },
+        ) catch { return None }
+        assert_eq(init_title, "ComputeGuard")
+        return Some(sig)
+    }) catch { None }
+    let Some(title_sig) = opt_sig else {
+        mgr_box.close() catch {}
+        assert_msg(false, "ensure_bindable_signal failed")
+        return
+    }
+
+    let opt_owner = mgr_box.with_ref[Option[OwnerHandle]](|m: ModelManager[Document]| -> Option[OwnerHandle] {
+        let owner = m.model_owner(doc_id) catch { return None }
+        return Some(owner)
+    }) catch { None }
+    let Some(doc_owner) = opt_owner else {
+        mgr_box.close() catch {}
+        assert_msg(false, "model_owner failed")
+        return
+    }
+
+    let owners_with_model = graph.active_owners()
+    let nodes_with_model = graph.active_nodes()
+    assert_eq(owners_with_model, owners_before_create + 1)
+    assert_eq(nodes_with_model, nodes_before_create + 1)
+    assert(graph.owner_is_live(doc_owner))
+    assert(graph.signal_is_live(title_sig))
+
+    // 1. Destroy inside compute phase MUST fail with ComputePhaseForbidden;
+    //    foreign graph MUST fail with ForeignGraph first (unified check_write order).
+    let compute_same_code = UnsafeCell[i64].new(0)
+    let compute_foreign_code = UnsafeCell[i64].new(0)
+    let prev_owner = graph.current_owner()
+    let memo_owner = graph.push_owner()
+    let guard_memo = graph.create_memo(|_cx: TrackCtx, _ctx: i64| -> i64 {
+        assert(write.is_in_compute_phase())
+        let same_res = mgr_box.with_mut[i64](|mut m: ModelManager[Document]| -> i64 {
+            return match m.destroy(write, doc_id) {
+                Ok(_) => 1,
+                Err(err) => match err {
+                    .ComputePhaseForbidden => 2,
+                    .ForeignGraph => 3,
+                    _ => 4,
+                },
+            }
+        }) catch { -1 }
+        compute_same_code.set(same_res)
+        let foreign_res = mgr_box.with_mut[i64](|mut m: ModelManager[Document]| -> i64 {
+            return match m.destroy(foreign, doc_id) {
+                Ok(_) => 1,
+                Err(err) => match err {
+                    .ComputePhaseForbidden => 2,
+                    .ForeignGraph => 3,
+                    _ => 4,
+                },
+            }
+        }) catch { -1 }
+        compute_foreign_code.set(foreign_res)
+        return same_res * 10 + foreign_res
+    }, 0)
+    graph.restore_owner(prev_owner)
+
+    assert_eq(graph.refresh_memo(guard_memo) ?? -1, 23)
+    assert_eq(compute_same_code.get(), 2)
+    assert_eq(compute_foreign_code.get(), 3)
+    assert(graph.dispose_owner(memo_owner))
+
+    // 2. After rejected compute-phase destroy, model, owner, signal, and reclaim queue remain intact.
+    let owners_after_reject = graph.active_owners()
+    let nodes_after_reject = graph.active_nodes()
+    assert_eq(owners_after_reject, owners_with_model)
+    assert_eq(nodes_after_reject, nodes_with_model)
+    assert(graph.owner_is_live(doc_owner))
+    assert(graph.signal_is_live(title_sig))
+    assert_eq(drops.get(), 0)
+
+    let intact_sum = mgr_box.with_mut[i64](|mut m: ModelManager[Document]| -> i64 {
+        assert(m.is_alive(doc_id))
+        assert_eq(m.pending_reclaim_len(), 0)
+        let title_now = m.get_field[String](doc_id, |d: Document| -> String { return d.title }) catch { "" }
+        assert_eq(title_now, "ComputeGuard")
+        return m.read[i64](doc_id, |d: Document| -> i64 {
+            return d.paragraph_sum() + d.hero.checksum()
+        }) catch { -1 }
+    }) catch { -1 }
+    assert_eq(intact_sum, (7 + 17) + (300 + 14 + 15))
+
+    // 3. Foreign graph outside compute phase MUST return ForeignGraph without mutating state.
+    let outside_foreign_code = mgr_box.with_mut[i64](|mut m: ModelManager[Document]| -> i64 {
+        return match m.destroy(foreign, doc_id) {
+            Ok(_) => 1,
+            Err(err) => match err {
+                .ForeignGraph => 3,
+                _ => 4,
+            },
+        }
+    }) catch { -1 }
+    assert_eq(outside_foreign_code, 3)
+    assert_eq(graph.active_owners(), owners_with_model)
+    assert_eq(graph.active_nodes(), nodes_with_model)
+    assert_eq(drops.get(), 0)
+
+    // 4. Normal destroy after compute phase disposes owner & lazy signal and drops @unique model once.
+    let destroyed_ok = mgr_box.with_mut[bool](|mut m: ModelManager[Document]| -> bool {
+        let ok = m.destroy(write, doc_id) catch { return false }
+        assert(!m.is_alive(doc_id))
+        assert_eq(m.pending_reclaim_len(), 0)
+        return ok
+    }) catch { false }
+    assert(destroyed_ok)
+    assert(!graph.owner_is_live(doc_owner))
+    assert(!graph.signal_is_live(title_sig))
+    assert_eq(drops.get(), 1)
+    let owners_after_destroy = graph.active_owners()
+    let nodes_after_destroy = graph.active_nodes()
+    assert_eq(owners_after_destroy, owners_before_create)
+    assert_eq(nodes_after_destroy, nodes_before_create)
+
+    // 5. Busy window normal destroy preserves deferred slot reclamation.
+    let opt_doc2_id = mgr_box.with_mut[Option[ModelId]](|mut m: ModelManager[Document]| -> Option[ModelId] {
+        let id = m.create(graph, Document.new("BusyGuard", 9, 400, drops)) catch { return None }
+        return Some(id)
+    }) catch { None }
+    let Some(doc2_id) = opt_doc2_id else {
+        mgr_box.close() catch {}
+        assert_msg(false, "create doc2 failed")
+        return
+    }
+    let opt_sig2 = mgr_box.with_mut[Option[SignalHandle]](|mut m: ModelManager[Document]| -> Option[SignalHandle] {
+        let (sig, _) = m.ensure_bindable_signal[String](
+            graph,
+            doc2_id,
+            FieldPathId.of1(SEG_TITLE),
+            |d: Document| -> String { return d.title },
+        ) catch { return None }
+        return Some(sig)
+    }) catch { None }
+    let Some(title_sig2) = opt_sig2 else {
+        mgr_box.close() catch {}
+        assert_msg(false, "ensure_bindable_signal doc2 failed")
+        return
+    }
+    let opt_owner2 = mgr_box.with_ref[Option[OwnerHandle]](|m: ModelManager[Document]| -> Option[OwnerHandle] {
+        let owner = m.model_owner(doc2_id) catch { return None }
+        return Some(owner)
+    }) catch { None }
+    let Some(doc2_owner) = opt_owner2 else {
+        mgr_box.close() catch {}
+        assert_msg(false, "model_owner doc2 failed")
+        return
+    }
+
+    let busy_reclaimed = mgr_box.with_mut[i64](|mut m: ModelManager[Document]| -> i64 {
+        m.enter_busy()
+        let ok = m.destroy(write, doc2_id) catch { return -1 }
+        assert(ok)
+        assert(!m.is_alive(doc2_id))
+        assert_eq(m.pending_reclaim_len(), 1)
+        assert_eq(drops.get(), 1)
+        assert(!graph.owner_is_live(doc2_owner))
+        assert(!graph.signal_is_live(title_sig2))
+        let reclaimed = m.leave_busy(write)
+        assert_eq(m.pending_reclaim_len(), 0)
+        return reclaimed
+    }) catch { -1 }
+    assert_eq(busy_reclaimed, 1)
+    assert_eq(drops.get(), 2)
+    assert_eq(graph.active_owners(), owners_before_create)
+    assert_eq(graph.active_nodes(), nodes_before_create)
+
+    mgr_box.close() catch { assert_msg(false, "close mgr_box failed") }
+}
+
 fn main() -> void {
     let arena = ArenaMgr.new(ByteSize.b(2097152))
     defer arena.destroy()
@@ -290,6 +503,7 @@ fn main() -> void {
             let mut other = ReactiveGraph.create()
             other.with_write(|foreign: WriteCtx| {
                 test_generation_reuse_cross_host_and_event_gating(write, foreign)
+                test_destroy_compute_phase_guard(write, foreign)
             })
             other.destroy()
             assert_eq(write.active_nodes(), 0)
