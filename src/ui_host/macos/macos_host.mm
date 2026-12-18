@@ -157,7 +157,7 @@ bool slot_is_editing(const NodeSlot& n) { return n.field && (n.field.currentEdit
 struct MacOsNativeHost::State { MacOsHostOptions options; KovaScene* scene = nullptr; NodeSlot root;
 std::unordered_map<NodeId, NodeSlot> views; ui::HatchRegistry hatches; std::unordered_map<NodeId, ui::Hatch<ui::AppKitView>> hatch_keys;
 std::unordered_map<NodeId, std::unique_ptr<GpuMount>> gpu_mounts; CADisplayLink* display_link = nil; NSTimer* display_timer = nil; bool human_editing = false;
-KovaPanel* panel = nil; bool panel_non_activating = true; NSWindow* std_win = nil; KovaWindowDelegate* win_del = nil; NSMenu* app_menu = nil; KovaMenuTarget* menu_tgt = nil; std::vector<MacOsMenuItem> menu_items; std::shared_ptr<std::atomic<uint64_t>> live_gen = std::make_shared<std::atomic<uint64_t>>(0); std::atomic<uint64_t> stale_wakes{0}; std::atomic<bool> win_open{false}, wake_queued{false}; mutable std::mutex ev_mu; std::deque<MacOsDesktopEvent> ev_q;
+KovaPanel* panel = nil; bool panel_non_activating = true; NSWindow* std_win = nil; KovaWindowDelegate* win_del = nil; NSMenu* app_menu = nil; KovaMenuTarget* menu_tgt = nil; std::vector<MacOsMenuItem> menu_items; std::shared_ptr<State*> alive = std::make_shared<State*>(this); std::shared_ptr<std::atomic<uint64_t>> live_gen = std::make_shared<std::atomic<uint64_t>>(0); std::atomic<uint64_t> stale_wakes{0}; std::atomic<bool> win_open{false}, wake_queued{false}; mutable std::mutex ev_mu; std::deque<MacOsDesktopEvent> ev_q;
 void push_ev(MacOsDesktopEvent e) { if (!win_open.load()) { ++stale_wakes; return; } const uint64_t g = live_gen->load(); if (e.generation && e.generation != g) { ++stale_wakes; return; } e.generation = g; std::lock_guard lk(ev_mu); if (e.kind == MacOsEventKind::Resize && !ev_q.empty() && ev_q.back().kind == MacOsEventKind::Resize) { ev_q.back() = e; return; } if (ev_q.size() < 256) ev_q.push_back(e); } KovaPanel* confirmation_panel = nil; KovaConfirmationTarget* confirmation_target = nil; std::function<void(bool)> confirmation_resolution; std::string confirmation_text;
 explicit State(MacOsHostOptions opts) : options(std::move(opts)), scene(kova_scene_create(KOVA_SCENE_FLAG_NONE)) {} ~State() { if (scene) { kova_scene_destroy(scene); } } NodeSlot& get(NodeId id) { if (id == kNoNode) { return root; }
 auto it = views.find(id); if (it == views.end()) { throw std::out_of_range("unknown macOS host node"); } return it->second; } void update_display_link(MacOsNativeHost* host) { if (gpu_mounts.empty()) {
@@ -200,7 +200,7 @@ KovaSceneNodeSnapshotC sn{}; if (kova_scene_get_node(scene, id, &sn)) { sync_nod
 [NSApp setActivationPolicy:options.activation_policy == MacOsActivationPolicy::Accessory ? NSApplicationActivationPolicyAccessory
 : (options.activation_policy == MacOsActivationPolicy::Prohibited ? NSApplicationActivationPolicyProhibited : NSApplicationActivationPolicyRegular)];
 state_ = std::make_unique<State>(std::move(options)); state_->root.view = [[KovaFlippedView alloc] initWithFrame:NSZeroRect]; state_->root.view.wantsLayer = YES; }
-MacOsNativeHost::~MacOsNativeHost() { assert([NSThread isMainThread]); state_->hatches.clear(); state_->gpu_mounts.clear(); state_->update_display_link(this);
+MacOsNativeHost::~MacOsNativeHost() { assert([NSThread isMainThread]); state_->alive.reset(); state_->hatches.clear(); state_->gpu_mounts.clear(); state_->update_display_link(this);
 if (state_->confirmation_panel) { state_->confirmation_target.resolution = nil; [state_->confirmation_panel orderOut:nil]; state_->confirmation_panel = nil;
 } if (state_->std_win) { close_window(); } if (state_->panel) { [state_->panel orderOut:nil]; if (state_->root.view.superview == state_->panel.contentView) { [state_->root.view removeFromSuperview]; }
 state_->panel = nil; } for (auto& [id, s] : state_->views) { if (auto* v = text_input_view(s.view)) { v->client.reset(); } [s.view removeFromSuperview]; }
@@ -360,8 +360,8 @@ bool MacOsNativeHost::window_open() const noexcept { return state_->win_open.loa
 uint64_t MacOsNativeHost::window_generation() const noexcept { return state_->live_gen->load(); }
 bool MacOsNativeHost::wake_async(uint64_t exp) noexcept { if (!state_->win_open.load()) { ++state_->stale_wakes; return false; }
 const uint64_t cur = state_->live_gen->load(); if (exp && exp != cur) { ++state_->stale_wakes; return false; }
-if (state_->wake_queued.exchange(true)) return true; auto token = state_->live_gen; State* st = state_.get();
-CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ if (token->load() != cur || !st->win_open.load()) { ++st->stale_wakes; return; } st->wake_queued.store(false); st->push_ev({MacOsEventKind::Wake, cur}); });
+if (state_->wake_queued.exchange(true)) return true; std::weak_ptr<State*> weak_st = state_->alive;
+CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ auto guard = weak_st.lock(); if (!guard || !*guard) return; State* st = *guard; if (st->live_gen->load() != cur || !st->win_open.load()) { ++st->stale_wakes; return; } st->wake_queued.store(false); st->push_ev({MacOsEventKind::Wake, cur}); });
 CFRunLoopWakeUp(CFRunLoopGetMain()); return true; }
 void MacOsNativeHost::set_menu_items(std::span<const MacOsMenuItem> items) { require_main_thread(); state_->menu_items.assign(items.begin(), items.end());
 if (!state_->menu_tgt) { state_->menu_tgt = [KovaMenuTarget new]; State* st = state_.get(); state_->menu_tgt.handler = ^(uint32_t aid) { st->push_ev({MacOsEventKind::MenuAction, st->live_gen->load(), 0, 0, 0, 0, aid, 1.0f}); }; }
