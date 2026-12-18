@@ -64,19 +64,35 @@ pub struct RichInputPaintProps {
 fn ris_max_f32(a: f32, b: f32) -> f32 { return if a > b { a } else { b } }
 fn ris_min_f32(a: f32, b: f32) -> f32 { return if a < b { a } else { b } }
 
+fn ris_normalize_utf8_boundary(s: String, byte_off: u32) -> u32 {
+    let n = byte_len(s)
+    if n <= 0 { return 0 }
+    let mut idx = builtin.to[i64](byte_off)
+    if idx <= 0 { return 0 }
+    if idx >= n { return builtin.lossy_to[u32](n) }
+    if (byte_at(s, idx) & 0xc0) != 0x80 {
+        return builtin.lossy_to[u32](idx)
+    }
+    while idx > 0 && (byte_at(s, idx) & 0xc0) == 0x80 {
+        idx = idx - 1
+    }
+    return builtin.lossy_to[u32](idx)
+}
+
 fn ris_slice_str(s: String, start: i64, end: i64) -> String {
     let n = byte_len(s)
-    let lo = if start < 0 { 0 } else if start > n { n } else { start }
-    let hi = if end < lo { lo } else if end > n { n } else { end }
+    let clamped_lo = if start < 0 { 0 } else if start > n { n } else { start }
+    let clamped_hi = if end < clamped_lo { clamped_lo } else if end > n { n } else { end }
+    let lo = builtin.to[i64](ris_normalize_utf8_boundary(s, builtin.lossy_to[u32](clamped_lo)))
+    let hi = builtin.to[i64](ris_normalize_utf8_boundary(s, builtin.lossy_to[u32](clamped_hi)))
     if lo >= hi { return "" }
     return s[lo..hi] + ""
 }
 
 fn ris_prev_utf8_boundary(s: String, cur_byte: u32) -> u32 {
-    if cur_byte == 0 { return 0 }
-    let n = byte_len(s)
-    let mut idx = builtin.to[i64](cur_byte) - 1
-    if idx >= n { idx = n - 1 }
+    let norm = ris_normalize_utf8_boundary(s, cur_byte)
+    if norm == 0 { return 0 }
+    let mut idx = builtin.to[i64](norm) - 1
     while idx > 0 && (byte_at(s, idx) & 0xc0) == 0x80 {
         idx = idx - 1
     }
@@ -166,63 +182,102 @@ impl RichInputSurfaceInner {
     fn clamped_height_px(mut self) -> f32 { return self.fs.index_get(5) }
     fn internal_scroll_y(mut self) -> f32 { return self.fs.index_get(7) }
     fn caret_byte_offset(mut self) -> u32 { return builtin.lossy_to[u32](self.us.index_get(2)) }
+    fn selection_start_byte(mut self) -> u32 { return builtin.lossy_to[u32](self.us.index_get(3)) }
+    fn selection_end_byte(mut self) -> u32 { return builtin.lossy_to[u32](self.us.index_get(4)) }
+    fn chip_id_at(mut self, index: i64) -> u32 {
+        if index < 0 || index >= self.chips.len() { return 0 }
+        return self.chips.index_get(index).chip_id
+    }
+    fn chip_byte_offset_at(mut self, index: i64) -> u32 {
+        if index < 0 || index >= self.chips.len() { return 0 }
+        return self.chips.index_get(index).byte_offset
+    }
     fn last_tape_len(mut self) -> i64 { return builtin.lossy_to[i64](self.us.index_get(6)) }
 
     fn bump_revision(mut self) -> void {
         let _ = self.us.set(1, self.us.index_get(1) + 1)
     }
 
-    /// Inserts UTF-8 text at the current caret, shifting all `AtomicChip`s at `>= caret_byte`.
+    /// Shared UTF-8-safe edit helper: replaces normalized selection `[start, end)` (or inserts at normalized caret),
+    /// removes zero-width `AtomicChip`s inside `[start, end)`, shifts surviving chips at `>= end`, and collapses selection.
     @io
-    fn insert_text(mut self, inserted: String) -> void {
+    fn apply_text_edit(mut self, inserted: String) -> void {
         let ilen = byte_len(inserted)
         if ilen <= 0 { return }
         let cur_text = self.str_v.index_get(0)
         let old_len = byte_len(cur_text)
-        let caret_b = builtin.lossy_to[u32](self.us.index_get(2))
-        let c_i64 = if builtin.to[i64](caret_b) <= old_len { builtin.to[i64](caret_b) } else { old_len }
-        let prefix = ris_slice_str(cur_text, 0, c_i64)
-        let suffix = ris_slice_str(cur_text, c_i64, old_len)
+        let caret_b = ris_normalize_utf8_boundary(cur_text, builtin.lossy_to[u32](self.us.index_get(2)))
+        let raw_s = ris_normalize_utf8_boundary(cur_text, builtin.lossy_to[u32](self.us.index_get(3)))
+        let raw_e = ris_normalize_utf8_boundary(cur_text, builtin.lossy_to[u32](self.us.index_get(4)))
+        let sel_lo = if raw_s <= raw_e { raw_s } else { raw_e }
+        let sel_hi = if raw_s <= raw_e { raw_e } else { raw_s }
+        let has_selection = sel_hi > sel_lo
+        let rep_start = if has_selection { sel_lo } else { caret_b }
+        let rep_end = if has_selection { sel_hi } else { caret_b }
+
+        let s_i64 = builtin.to[i64](rep_start)
+        let e_i64 = builtin.to[i64](rep_end)
+        let prefix = ris_slice_str(cur_text, 0, s_i64)
+        let suffix = ris_slice_str(cur_text, e_i64, old_len)
         let _ = self.str_v.set(0, prefix + inserted + suffix)
 
-        let delta_u32 = builtin.lossy_to[u32](ilen)
+        let removed_len = e_i64 - s_i64
+        let mut write_idx: i64 = 0
         let mut i: i64 = 0
         while i < self.chips.len() {
             let mut ch = self.chips.index_get(i)
-            if ch.byte_offset >= caret_b {
-                ch.byte_offset = ch.byte_offset + delta_u32
-                let _ = self.chips.set(i, { let __cp = ch; __cp })
+            if ch.byte_offset >= rep_start && ch.byte_offset < rep_end {
+                // Chip falls inside the replaced half-open interval [rep_start, rep_end): remove it.
+            } else {
+                if ch.byte_offset >= rep_end {
+                    let next_off = builtin.to[i64](ch.byte_offset) - removed_len + ilen
+                    ch.byte_offset = builtin.lossy_to[u32](if next_off < 0 { 0 } else { next_off })
+                }
+                let _ = self.chips.set(write_idx, { let __cp = ch; __cp })
+                write_idx = write_idx + 1
             }
             i = i + 1
         }
-        let next_caret = builtin.lossy_to[u32](c_i64) + delta_u32
+        while self.chips.len() > write_idx {
+            let _ = self.chips.pop()
+        }
+
+        let next_caret = builtin.lossy_to[u32](s_i64 + ilen)
         let _ = self.us.set(2, builtin.to[u64](next_caret))
         let _ = self.us.set(3, builtin.to[u64](next_caret))
         let _ = self.us.set(4, builtin.to[u64](next_caret))
         self.bump_revision()
     }
 
-    /// Sets or updates active IME preedit composition string (rendered with composition underline at caret).
+    /// Inserts UTF-8 text at the current caret (or replaces active selection `[start, end)`),
+    /// removing chips inside `[start, end)` and shifting `AtomicChip`s at `>= end`.
+    @io
+    fn insert_text(mut self, inserted: String) -> void {
+        self.apply_text_edit(inserted)
+    }
+
+    /// Sets or updates active IME preedit composition string (rendered with composition underline).
+    /// Preserves base text and selection state so cancellation restores them losslessly.
     fn set_ime_composition(mut self, preedit: String, cursor_byte_in_preedit: u32) -> void {
-        let plen = builtin.lossy_to[u32](byte_len(preedit))
-        let clamped = if cursor_byte_in_preedit <= plen { cursor_byte_in_preedit } else { plen }
+        let clamped = ris_normalize_utf8_boundary(preedit, cursor_byte_in_preedit)
         let _ = self.str_v.set(2, { let __cp = preedit; __cp })
         let _ = self.us.set(5, builtin.to[u64](clamped))
         self.bump_revision()
     }
 
-    /// Clears active IME preedit composition without committing text.
+    /// Clears active IME preedit composition without committing text or altering base selection.
     fn clear_ime_composition(mut self) -> void {
         let _ = self.str_v.set(2, "")
         let _ = self.us.set(5, 0)
         self.bump_revision()
     }
 
-    /// Commits active IME preedit (or explicit `committed` text) at the caret and clears composition state.
+    /// Commits active IME preedit (or explicit `committed` text) via the shared edit path
+    /// and clears composition state so preedit is never duplicated.
     @io
     fn commit_ime_composition(mut self, committed: String) -> void {
         self.clear_ime_composition()
-        self.insert_text(committed)
+        self.apply_text_edit(committed)
     }
 
     /// Inserts an indivisible `AtomicChip` at the current caret via zero-width UTF-16 `ParaInlineBoxSpec`
@@ -231,7 +286,7 @@ impl RichInputSurfaceInner {
     fn insert_atomic_chip(mut self, trigger_byte: u8, label: String, payload: String, explicit_width: f32) -> u32 {
         let cid = builtin.lossy_to[u32](self.us.index_get(0))
         let _ = self.us.set(0, builtin.to[u64](cid + 1))
-        let caret_b = builtin.lossy_to[u32](self.us.index_get(2))
+        let caret_b = ris_normalize_utf8_boundary(self.str_v.index_get(0), builtin.lossy_to[u32](self.us.index_get(2)))
         let font_px = self.fs.index_get(2)
         let auto_w = 16.0 + builtin.lossy_to[f32](byte_len(label)) * 7.6
         let w = if explicit_width > 4.0 { explicit_width } else { auto_w }
@@ -269,7 +324,7 @@ impl RichInputSurfaceInner {
     /// Atomic Backspace: removes the rightmost `AtomicChip` at `caret_byte` if present, else deletes 1 UTF-8 scalar.
     @io
     fn backspace_atomic(mut self) -> bool {
-        let caret_b = builtin.lossy_to[u32](self.us.index_get(2))
+        let caret_b = ris_normalize_utf8_boundary(self.str_v.index_get(0), builtin.lossy_to[u32](self.us.index_get(2)))
         let mut hit_chip_idx: i64 = -1
         let mut i = self.chips.len() - 1
         while i >= 0 {
@@ -332,21 +387,27 @@ impl RichInputSurfaceInner {
     fn set_caret_utf16(mut self, utf16_off: u32) -> void {
         let cur_text = self.str_v.index_get(0)
         let b = utf16_offset_to_utf8_byte(cur_text, utf16_off)
-        let bu = builtin.lossy_to[u32](b)
+        let bu = ris_normalize_utf8_boundary(cur_text, builtin.lossy_to[u32](b))
         let _ = self.us.set(2, builtin.to[u64](bu))
         let _ = self.us.set(3, builtin.to[u64](bu))
         let _ = self.us.set(4, builtin.to[u64](bu))
+        if byte_len(self.str_v.index_get(2)) > 0 {
+            self.bump_revision()
+        }
     }
 
     fn set_selection_bytes(mut self, anchor_byte: u32, focus_byte: u32) -> void {
-        let n = builtin.lossy_to[u32](byte_len(self.str_v.index_get(0)))
-        let a = if anchor_byte <= n { anchor_byte } else { n }
-        let f = if focus_byte <= n { focus_byte } else { n }
+        let cur_text = self.str_v.index_get(0)
+        let a = ris_normalize_utf8_boundary(cur_text, anchor_byte)
+        let f = ris_normalize_utf8_boundary(cur_text, focus_byte)
         let s = if a < f { a } else { f }
         let e = if a < f { f } else { a }
         let _ = self.us.set(2, builtin.to[u64](f))
         let _ = self.us.set(3, builtin.to[u64](s))
         let _ = self.us.set(4, builtin.to[u64](e))
+        if byte_len(self.str_v.index_get(2)) > 0 {
+            self.bump_revision()
+        }
     }
 
     /// Hit-tests local surface coordinates `(local_x, local_y)` and moves caret to the hit byte offset.
@@ -388,10 +449,13 @@ impl RichInputSurfaceInner {
             wrap_w,
             strut,
         ) catch { return 0 }
-        let hit_b = para.hit_test_point(local_x - pad, local_y - pad + scroll_y)
+        let hit_b = ris_normalize_utf8_boundary(cur_text, para.hit_test_point(local_x - pad, local_y - pad + scroll_y))
         let _ = self.us.set(2, builtin.to[u64](hit_b))
         let _ = self.us.set(3, builtin.to[u64](hit_b))
         let _ = self.us.set(4, builtin.to[u64](hit_b))
+        if byte_len(self.str_v.index_get(2)) > 0 {
+            self.bump_revision()
+        }
         return hit_b
     }
 
@@ -414,18 +478,24 @@ impl RichInputSurfaceInner {
         let max_height_px = self.fs.index_get(4)
         let mut scroll_y = self.fs.index_get(7)
 
-        let caret_byte = builtin.lossy_to[u32](self.us.index_get(2))
-        let sel_start_byte = builtin.lossy_to[u32](self.us.index_get(3))
-        let sel_end_byte = builtin.lossy_to[u32](self.us.index_get(4))
-        let ime_cur = builtin.lossy_to[u32](self.us.index_get(5))
+        let caret_byte = ris_normalize_utf8_boundary(base_text, builtin.lossy_to[u32](self.us.index_get(2)))
+        let raw_sel_s = ris_normalize_utf8_boundary(base_text, builtin.lossy_to[u32](self.us.index_get(3)))
+        let raw_sel_e = ris_normalize_utf8_boundary(base_text, builtin.lossy_to[u32](self.us.index_get(4)))
+        let sel_start_byte = if raw_sel_s <= raw_sel_e { raw_sel_s } else { raw_sel_e }
+        let sel_end_byte = if raw_sel_s <= raw_sel_e { raw_sel_e } else { raw_sel_s }
+        let has_selection = sel_end_byte > sel_start_byte
+        let ime_cur = ris_normalize_utf8_boundary(preedit, builtin.lossy_to[u32](self.us.index_get(5)))
         let rev = builtin.lossy_to[u32](self.us.index_get(1))
 
         let pre_len_i64 = byte_len(preedit)
         let pre_len_u32 = builtin.lossy_to[u32](pre_len_i64)
         let base_len_i64 = byte_len(base_text)
-        let c_i64 = if builtin.to[i64](caret_byte) <= base_len_i64 { builtin.to[i64](caret_byte) } else { base_len_i64 }
+        let pre_start_byte = if has_selection { sel_start_byte } else { caret_byte }
+        let pre_end_base_byte = if has_selection { sel_end_byte } else { caret_byte }
         let display_text = if pre_len_i64 > 0 {
-            ris_slice_str(base_text, 0, c_i64) + preedit + ris_slice_str(base_text, c_i64, base_len_i64)
+            ris_slice_str(base_text, 0, builtin.to[i64](pre_start_byte)) +
+            preedit +
+            ris_slice_str(base_text, builtin.to[i64](pre_end_base_byte), base_len_i64)
         } else {
             base_text
         }
@@ -441,20 +511,39 @@ impl RichInputSurfaceInner {
 
         let bx_n = self.chips.len()
         let mut bx_vec = Vec[ParaInlineBoxSpec].with_capacity(bx_n)
+        let mut vis_chip_indices = Vec[i64].with_capacity(bx_n)
         let mut bi: i64 = 0
         while bi < bx_n {
             let ch = self.chips.index_get(bi)
-            let shifted_off = if pre_len_u32 > 0 && ch.byte_offset > caret_byte {
-                ch.byte_offset + pre_len_u32
-            } else {
-                ch.byte_offset
+            let hidden_by_preedit = pre_len_u32 > 0 && has_selection &&
+                                    ch.byte_offset >= sel_start_byte && ch.byte_offset < sel_end_byte
+            if !hidden_by_preedit {
+                let shifted_off = if pre_len_u32 > 0 {
+                    if has_selection {
+                        if ch.byte_offset >= sel_end_byte {
+                            let next_off = builtin.to[i64](ch.byte_offset) -
+                                           (builtin.to[i64](sel_end_byte) - builtin.to[i64](sel_start_byte)) +
+                                           pre_len_i64
+                            builtin.lossy_to[u32](if next_off < 0 { 0 } else { next_off })
+                        } else {
+                            ch.byte_offset
+                        }
+                    } else if ch.byte_offset > caret_byte {
+                        ch.byte_offset + pre_len_u32
+                    } else {
+                        ch.byte_offset
+                    }
+                } else {
+                    ch.byte_offset
+                }
+                bx_vec.push(ParaInlineBoxSpec {
+                    byte_offset: shifted_off,
+                    width: ch.width,
+                    ascent: ch.ascent,
+                    descent: ch.descent,
+                })
+                vis_chip_indices.push(bi)
             }
-            bx_vec.push(ParaInlineBoxSpec {
-                byte_offset: shifted_off,
-                width: ch.width,
-                ascent: ch.ascent,
-                descent: ch.descent,
-            })
             bi = bi + 1
         }
 
@@ -471,6 +560,7 @@ impl RichInputSurfaceInner {
         let tier = PureParagraphCacheTier.TransientStream { revision: rev, slot_hint: 0 }
         let sp_len: i64 = sp_vec.len()
         let para = self.cache.shape_tiered(tier, display_text, move sp_vec, move bx_vec, wrap_w, strut) catch {
+            vis_chip_indices.drop()
             return RichInputSnapshot {
                 text: base_text,
                 ghost_text: ghost_text,
@@ -502,23 +592,32 @@ impl RichInputSurfaceInner {
         let _ = self.fs.set(5, { let __cp = clamped_h; __cp })
         let _ = self.fs.set(6, { let __cp = content_h; __cp })
 
-        let effective_caret_byte = if pre_len_u32 > 0 { caret_byte + ime_cur } else { caret_byte }
+        let effective_caret_byte = if pre_len_u32 > 0 { pre_start_byte + ime_cur } else { caret_byte }
         let caret_u16 = utf8_byte_to_utf16_offset(display_text, effective_caret_byte)
         let base_caret_u16 = utf8_byte_to_utf16_offset(base_text, caret_byte)
-        let sel_s_u16 = utf8_byte_to_utf16_offset(base_text, sel_start_byte)
-        let sel_e_u16 = utf8_byte_to_utf16_offset(base_text, sel_end_byte)
+        let ime_sel_s_u16 = if pre_len_u32 > 0 {
+            caret_u16
+        } else {
+            utf8_byte_to_utf16_offset(display_text, sel_start_byte)
+        }
+        let ime_sel_e_u16 = if pre_len_u32 > 0 {
+            caret_u16
+        } else {
+            utf8_byte_to_utf16_offset(display_text, sel_end_byte)
+        }
 
         let mut cm_raw = para.caret_metrics(caret_u16, true)
-        let mut cbi: i64 = 0
-        while cbi < bx_n {
-            if self.chips.index_get(cbi).byte_offset == caret_byte && pre_len_u32 == 0 {
-                let cbr = para.inline_box_rect(builtin.lossy_to[usize](cbi))
+        let mut vci: i64 = 0
+        while vci < vis_chip_indices.len() {
+            let orig_idx = vis_chip_indices.index_get(vci)
+            if self.chips.index_get(orig_idx).byte_offset == caret_byte && pre_len_u32 == 0 {
+                let cbr = para.inline_box_rect(builtin.lossy_to[usize](vci))
                 if cbr.x + cbr.w > cm_raw.rect.x {
                     cm_raw.rect.x = cbr.x + cbr.w
                     cm_raw.rect.y = cbr.y
                 }
             }
-            cbi = cbi + 1
+            vci = vci + 1
         }
 
         let inner_h = clamped_h - padding_px * 2.0
@@ -543,8 +642,8 @@ impl RichInputSurfaceInner {
             para,
             caret_u16,
             true,
-            sel_s_u16,
-            sel_e_u16,
+            ime_sel_s_u16,
+            ime_sel_e_u16,
             0.0,
             scroll_y,
             content_world,
@@ -569,8 +668,8 @@ impl RichInputSurfaceInner {
         painter.draw_rrect(box_rr, Paint.fill(theme.code_bg_rgba))
         painter.draw_rrect(box_rr, Paint.stroke_inside(0x334155cc, 1.0))
 
-        if sel_e_u16 > sel_s_u16 && pre_len_u32 == 0 {
-            let srects = para.selection_rects(sel_s_u16, sel_e_u16)
+        if ime_sel_e_u16 > ime_sel_s_u16 && pre_len_u32 == 0 {
+            let srects = para.selection_rects(ime_sel_s_u16, ime_sel_e_u16)
             let mut si: i64 = 0
             while si < srects.len() {
                 let sr = srects.index_get(si)
@@ -592,10 +691,10 @@ impl RichInputSurfaceInner {
             para.draw(painter, padding_px, padding_px - scroll_y, theme.fg_rgba)
         }
 
-        bi = 0
-        while bi < bx_n {
-            let ch = self.chips.index_get(bi)
-            let br = para.inline_box_rect(builtin.lossy_to[usize](bi))
+        let mut vbi: i64 = 0
+        while vbi < vis_chip_indices.len() {
+            let ch = self.chips.index_get(vis_chip_indices.index_get(vbi))
+            let br = para.inline_box_rect(builtin.lossy_to[usize](vbi))
             let cx = padding_px + br.x
             let cy = padding_px - scroll_y + br.y
             let chip_rr = RRect.uniform(SurfaceRect { x: cx, y: cy, w: br.w, h: br.h }, 4.0)
@@ -608,12 +707,13 @@ impl RichInputSurfaceInner {
                 }
                 destroy_shaped_runs(move cruns)
             }
-            bi = bi + 1
+            vbi = vbi + 1
         }
+        vis_chip_indices.drop()
 
         // Active IME composition preedit underline
         if pre_len_u32 > 0 {
-            let pre_rects = para.selection_rects_for_range(caret_byte, caret_byte + pre_len_u32)
+            let pre_rects = para.selection_rects_for_range(pre_start_byte, pre_start_byte + pre_len_u32)
             let mut pri: i64 = 0
             while pri < pre_rects.len() {
                 let pr = pre_rects.index_get(pri)
@@ -799,6 +899,22 @@ impl RichInputSurface {
 
     pub fn caret_byte_offset(self) -> u32 {
         return unsafe { (*self.raw_ptr).caret_byte_offset() }
+    }
+
+    pub fn selection_start_byte(self) -> u32 {
+        return unsafe { (*self.raw_ptr).selection_start_byte() }
+    }
+
+    pub fn selection_end_byte(self) -> u32 {
+        return unsafe { (*self.raw_ptr).selection_end_byte() }
+    }
+
+    pub fn chip_id_at(self, index: i64) -> u32 {
+        return unsafe { (*self.raw_ptr).chip_id_at(index) }
+    }
+
+    pub fn chip_byte_offset_at(self, index: i64) -> u32 {
+        return unsafe { (*self.raw_ptr).chip_byte_offset_at(index) }
     }
 
     pub fn last_tape_len(self) -> i64 {
