@@ -10,6 +10,7 @@
 
 package main
 
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import x.app.scope.{AppScopes}
 import x.infra.render.damage.{compute_initial_tape_damage, compute_tape_damage_rects}
@@ -18,7 +19,10 @@ import x.infra.render.tape.{
     OP_POP_MASK,
     OP_PUSH_LINEAR_MASK,
     OP_RECT,
+    OP_RESTORE,
     OP_ROUNDED_RECT,
+    OP_SAVE,
+    OP_SHADOW,
     TapeRect,
     tape_read_u32,
 }
@@ -398,11 +402,106 @@ fn test_shaped_run_text_and_paint_component_hybrid(graph: WriteCtx, app: AppScop
     assert_msg(win.close() && win.detach().is_ok(), "clean window teardown")
 }
 
+fn read_tape_f32(tape: Bytes, pos: i64) -> f32 {
+    let w = tape_read_u32(tape, pos) catch {
+        assert_msg(false, "read_tape_f32 out of bounds")
+        return 0.0
+    }
+    return builtin.bitcast[f32](w)
+}
+
+@io
+fn test_draw_shadow_wire_encoding_and_damage() -> void {
+    let eps: f32 = 1e-4
+    let vp = TapeRect { x: 0.0, y: 0.0, w: 320.0, h: 200.0 }
+    let empty_slots: [0]f32 = []
+
+    // 1. Asymmetric RGBA (0x336699cc -> r=0.2, g=0.4, b=0.6, a=0.8) with non-zero offset (+12, -6) and blur 10.
+    let p_asym = Painter.create(320.0, 200.0) catch { assert_msg(false, "create p_asym"); return }
+    p_asym.draw_shadow(
+        RRect.from_rect(SurfaceRect { x: 40.0, y: 50.0, w: 80.0, h: 40.0 }),
+        BoxShadow { offset_x: 12.0, offset_y: -6.0, blur_radius: 10.0, spread_radius: 0.0, rgba8: 0x336699cc },
+    )
+    let rec_asym = p_asym.finish() catch { assert_msg(false, "finish p_asym"); return }
+    defer rec_asym.destroy()
+    let tape_asym = rec_asym.clone_tape_bytes() catch { assert_msg(false, "clone tape_asym"); return }
+    assert_eq(tape_asym.len(), 124)
+
+    let save_hdr = tape_read_u32(tape_asym, 0) catch { assert_msg(false, "read save_hdr"); return }
+    assert_eq(builtin.to[i64](save_hdr & 255), builtin.to[i64](OP_SAVE))
+    let sh_hdr = tape_read_u32(tape_asym, 4) catch { assert_msg(false, "read sh_hdr"); return }
+    assert_eq(builtin.to[i64](sh_hdr & 255), builtin.to[i64](OP_SHADOW))
+    assert_eq(builtin.to[i64]((sh_hdr >> 8) & 255), 7)
+    assert_msg(approx_eq(read_tape_f32(tape_asym, 8), 0.2, eps), "shadow wire arg0 == r (0.2)")
+    assert_msg(approx_eq(read_tape_f32(tape_asym, 12), 0.4, eps), "shadow wire arg1 == g (0.4)")
+    assert_msg(approx_eq(read_tape_f32(tape_asym, 16), 0.6, eps), "shadow wire arg2 == b (0.6)")
+    assert_msg(approx_eq(read_tape_f32(tape_asym, 20), 0.8, eps), "shadow wire arg3 == a (0.8)")
+    assert_msg(approx_eq(read_tape_f32(tape_asym, 24), 12.0, eps), "shadow wire arg4 == offset_x (12.0)")
+    assert_msg(approx_eq(read_tape_f32(tape_asym, 28), -6.0, eps), "shadow wire arg5 == offset_y (-6.0)")
+    assert_msg(approx_eq(read_tape_f32(tape_asym, 32), 10.0, eps), "shadow wire arg6 == blur (10.0)")
+
+    let clr_hdr = tape_read_u32(tape_asym, 88) catch { assert_msg(false, "read clr_hdr"); return }
+    assert_eq(builtin.to[i64](clr_hdr & 255), builtin.to[i64](OP_SHADOW))
+    assert_eq(builtin.to[i64]((clr_hdr >> 8) & 255), 7)
+    let mut ci: i64 = 0
+    while ci < 7 {
+        assert_msg(approx_eq(read_tape_f32(tape_asym, 92 + ci * 4), 0.0, eps), "shadow clear arg == 0.0")
+        ci = ci + 1
+    }
+    let rst_hdr = tape_read_u32(tape_asym, 120) catch { assert_msg(false, "read rst_hdr"); return }
+    assert_eq(builtin.to[i64](rst_hdr & 255), builtin.to[i64](OP_RESTORE))
+
+    // Damage must expand by offset (+12, -6) and blur (10): x=[39..143], y=[33..95] -> w=104, h=62.
+    let dmg_asym = compute_initial_tape_damage(tape_asym, empty_slots[0..0], vp) catch {
+        assert_msg(false, "compute_initial_tape_damage asym shadow")
+        return
+    }
+    assert_eq(dmg_asym.len(), 1)
+    let da = dmg_asym.index_get(0)
+    assert_msg(approx_eq(da.x, 39.0, eps) && approx_eq(da.y, 33.0, eps), "asym shadow damage origin (39, 33)")
+    assert_msg(approx_eq(da.w, 104.0, eps) && approx_eq(da.h, 62.0, eps), "asym shadow damage size (104, 62)")
+
+    // 2. Black transparent shadow (0x00000044 -> r=0, g=0, b=0, a=68/255) with non-zero offset (-8, +14) and blur 12.
+    //    Previously failed because r=0 was placed in slot 3 (sh_a), causing damage.kova to skip shadow expansion!
+    let p_blk = Painter.create(320.0, 200.0) catch { assert_msg(false, "create p_blk"); return }
+    p_blk.draw_shadow(
+        RRect.uniform(SurfaceRect { x: 60.0, y: 60.0, w: 100.0, h: 50.0 }, 8.0),
+        BoxShadow { offset_x: -8.0, offset_y: 14.0, blur_radius: 12.0, spread_radius: 0.0, rgba8: 0x00000044 },
+    )
+    let rec_blk = p_blk.finish() catch { assert_msg(false, "finish p_blk"); return }
+    defer rec_blk.destroy()
+    let tape_blk = rec_blk.clone_tape_bytes() catch { assert_msg(false, "clone tape_blk"); return }
+    assert_eq(tape_blk.len(), 128)
+
+    let sh_blk_hdr = tape_read_u32(tape_blk, 4) catch { assert_msg(false, "read sh_blk_hdr"); return }
+    assert_eq(builtin.to[i64](sh_blk_hdr & 255), builtin.to[i64](OP_SHADOW))
+    assert_eq(builtin.to[i64]((sh_blk_hdr >> 8) & 255), 7)
+    let expected_a: f32 = 68.0 / 255.0
+    assert_msg(approx_eq(read_tape_f32(tape_blk, 8), 0.0, eps), "black shadow wire arg0 == r (0.0)")
+    assert_msg(approx_eq(read_tape_f32(tape_blk, 12), 0.0, eps), "black shadow wire arg1 == g (0.0)")
+    assert_msg(approx_eq(read_tape_f32(tape_blk, 16), 0.0, eps), "black shadow wire arg2 == b (0.0)")
+    assert_msg(approx_eq(read_tape_f32(tape_blk, 20), expected_a, eps), "black shadow wire arg3 == a (68/255)")
+    assert_msg(approx_eq(read_tape_f32(tape_blk, 24), -8.0, eps), "black shadow wire arg4 == offset_x (-8.0)")
+    assert_msg(approx_eq(read_tape_f32(tape_blk, 28), 14.0, eps), "black shadow wire arg5 == offset_y (14.0)")
+    assert_msg(approx_eq(read_tape_f32(tape_blk, 32), 12.0, eps), "black shadow wire arg6 == blur (12.0)")
+
+    // Damage must expand by offset (-8, +14) and blur (12): x=[39..165], y=[59..137] -> w=126, h=78.
+    let dmg_blk = compute_initial_tape_damage(tape_blk, empty_slots[0..0], vp) catch {
+        assert_msg(false, "compute_initial_tape_damage black transparent shadow")
+        return
+    }
+    assert_eq(dmg_blk.len(), 1)
+    let db = dmg_blk.index_get(0)
+    assert_msg(approx_eq(db.x, 39.0, eps) && approx_eq(db.y, 59.0, eps), "black shadow damage origin (39, 59)")
+    assert_msg(approx_eq(db.w, 126.0, eps) && approx_eq(db.h, 78.0, eps), "black shadow damage size (126, 78)")
+}
+
 @io
 fn main() -> void {
     test_rrect_normalization_and_stroke_alignment()
     test_path_builder_fast_downgrade_and_bezier_tight_bounds()
     test_scoped_stack_layers_and_120hz_paint_slots()
+    test_draw_shadow_wire_encoding_and_damage()
     let app = AppScopes.create(4, 2) catch { assert_msg(false, "AppScopes"); return }
     let mut graph = ReactiveGraph.create()
     graph.with_write(|write: WriteCtx| test_shaped_run_text_and_paint_component_hybrid(write, app))
