@@ -134,7 +134,9 @@ python3 scripts/run_sdk_ctests.py --test-dir build
 ```
 
 [`mod.kova`](mod.kova) declares the CLI, simulator, dev host, system PAL
-and C ABI object exports. The default desktop graph installs these under
+and C ABI object exports. KView is an optional `kview_rt` target and is not
+compiled or linked by default; pass `-Dkview=true` when a host imports
+`x.runtime.kview_rt`. The default desktop graph installs these under
 `kova-out/bin` and `kova-out/obj` before invoking CMake for native libraries,
 platform hosts and CTest adapters in `build/`. Run `kova build --release`
 after changing Kova sources. Use `kova build --release -Dnative=false`

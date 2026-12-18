@@ -177,25 +177,28 @@ if(WIN32)
     target_link_libraries(kova_pal_sys INTERFACE ws2_32)
 endif()
 
-# Pure-Kova KView VM + Ed25519 signature verifier archive.
-kova_import_object(KOVA_KVIEW_RT_OBJ "kova_kview_rt_pure.o")
-add_library(kova_kview_rt STATIC
-    "${KOVA_KVIEW_RT_OBJ}"
-    src/runtime/rt_ed25519.c
-    third_party/monocypher/monocypher.c
-    third_party/monocypher/monocypher-ed25519.c
-)
-target_include_directories(kova_kview_rt PUBLIC include PRIVATE third_party/monocypher)
-target_link_libraries(kova_kview_rt PUBLIC kova_sdk_headers)
-set_target_properties(kova_kview_rt PROPERTIES
-    OUTPUT_NAME kova_kview_rt PREFIX lib SUFFIX .a POSITION_INDEPENDENT_CODE ON)
-if(MSVC)
-    set_property(TARGET kova_kview_rt PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
-endif()
-if(UNIX)
-    target_link_libraries(kova_kview_rt PRIVATE m)
-elseif(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
-    target_compile_options(kova_kview_rt PRIVATE /experimental:c11atomics)
+# Optional Pure-Kova KView VM + Ed25519 signature verifier archive.
+option(KOVA_UI_ENABLE_KVIEW_RT "Build and test the optional KView runtime package" OFF)
+if(KOVA_UI_ENABLE_KVIEW_RT)
+    kova_import_object(KOVA_KVIEW_RT_OBJ "kova_kview_rt_pure.o")
+    add_library(kova_kview_rt STATIC
+        "${KOVA_KVIEW_RT_OBJ}"
+        src/runtime/rt_ed25519.c
+        third_party/monocypher/monocypher.c
+        third_party/monocypher/monocypher-ed25519.c
+    )
+    target_include_directories(kova_kview_rt PUBLIC include PRIVATE third_party/monocypher)
+    target_link_libraries(kova_kview_rt PUBLIC kova_sdk_headers)
+    set_target_properties(kova_kview_rt PROPERTIES
+        OUTPUT_NAME kova_kview_rt PREFIX lib SUFFIX .a POSITION_INDEPENDENT_CODE ON)
+    if(MSVC)
+        set_property(TARGET kova_kview_rt PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    endif()
+    if(UNIX)
+        target_link_libraries(kova_kview_rt PRIVATE m)
+    elseif(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
+        target_compile_options(kova_kview_rt PRIVATE /experimental:c11atomics)
+    endif()
 endif()
 
 set(KOVA_UI_RUNTIME_TARGET "" CACHE STRING "Override the target triple of the KView runtime archive")
@@ -237,12 +240,14 @@ if(NOT kova_runtime_targets)
 endif()
 list(TRANSFORM kova_runtime_targets REPLACE "^arm64-" "aarch64-")
 list(REMOVE_DUPLICATES kova_runtime_targets)
-foreach(triple IN LISTS kova_runtime_targets)
-    if(NOT triple MATCHES "^[A-Za-z0-9][A-Za-z0-9_.-]*$" OR NOT triple MATCHES "-")
-        message(FATAL_ERROR "Cannot identify the KView runtime target. Set KOVA_UI_RUNTIME_TARGET to its target triple.")
-    endif()
-    install(TARGETS kova_kview_rt ARCHIVE DESTINATION "lib/${triple}" COMPONENT KViewRuntime)
-endforeach()
+if(KOVA_UI_ENABLE_KVIEW_RT)
+    foreach(triple IN LISTS kova_runtime_targets)
+        if(NOT triple MATCHES "^[A-Za-z0-9][A-Za-z0-9_.-]*$" OR NOT triple MATCHES "-")
+            message(FATAL_ERROR "Cannot identify the KView runtime target. Set KOVA_UI_RUNTIME_TARGET to its target triple.")
+        endif()
+        install(TARGETS kova_kview_rt ARCHIVE DESTINATION "lib/${triple}" COMPONENT KViewRuntime)
+    endforeach()
+endif()
 
 set(KOVA_UI_CANVAS_BACKEND "auto" CACHE STRING "Offscreen canvas raster backend: auto|d2d|cg|cairo")
 set_property(CACHE KOVA_UI_CANVAS_BACKEND PROPERTY STRINGS auto d2d cg cairo)

@@ -35,9 +35,11 @@ kova_ui_test(kova_ui_host_c_abi_tests test_ui_host_c_abi.cpp kova_ui)
 kova_ui_test(test_ui_host_android test_ui_host_android.cpp kova_ui_host_android)
 kova_ui_test(kova_ui_hosts_pal_smoke_tests test_ui_hosts_pal_smoke.cpp
     kova_ui_host_gtk4 kova_ui_host_win32 kova_ui_host_android kova_ui_host_gpui Threads::Threads)
-kova_ui_test(kova_ed25519_sandbox_tests test_ed25519_sandbox.cpp kova_kview_rt)
-if(MSVC)
-    set_property(TARGET kova_ed25519_sandbox_tests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+if(TARGET kova_kview_rt)
+    kova_ui_test(kova_ed25519_sandbox_tests test_ed25519_sandbox.cpp kova_kview_rt)
+    if(MSVC)
+        set_property(TARGET kova_ed25519_sandbox_tests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    endif()
 endif()
 kova_ui_test(kova_ui_gpu_view_tests test_ui_gpu_view.cpp kova_ui_host_win32 Threads::Threads)
 set_tests_properties(kova_ui_gpu_view_tests PROPERTIES TIMEOUT 30)
@@ -271,9 +273,15 @@ set_tests_properties(kova_ui_canvas kova_stage1_ui_shaped_paragraph kova_pure_m1
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")
 
-add_test(NAME kova_kview_runtime_link COMMAND "${KOVA_UI_KOVA_BIN}" run
-    "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/kview_runtime_link.kova"
-    "--link-lib=$<TARGET_FILE:kova_kview_rt>")
+set(kview_runtime_tests)
+if(TARGET kova_kview_rt)
+    add_test(NAME kova_kview_runtime_link COMMAND "${KOVA_UI_KOVA_BIN}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/kview_runtime_link.kova"
+        "--link-lib=$<TARGET_FILE:kova_kview_rt>")
+    add_test(NAME kova_kview_package_opt_in COMMAND "${KOVA_UI_KOVA_BIN}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/kview_package_opt_in.kova")
+    list(APPEND kview_runtime_tests kova_kview_runtime_link kova_kview_package_opt_in)
+endif()
 set(view_tests_script "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_ui_views.py")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${view_tests_script}")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${view_tests_script}" --list-groups
@@ -289,7 +297,7 @@ endforeach()
 add_test(NAME kova_stage1_state_snap COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_stage1_state_snap.py"
     "${KOVA_UI_KOVA_BIN}" "$<TARGET_FILE:kova_stage1_state_snap_migration>" "${KOVA_UI_EXE}")
-set_tests_properties(kova_kview_runtime_link ${view_tests} kova_stage1_state_snap PROPERTIES
+set_tests_properties(${kview_runtime_tests} ${view_tests} kova_stage1_state_snap PROPERTIES
     TIMEOUT 180
     WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${KOVA_UI_KOVA_BIN};KOVA_CACHE_DIR=${PROJECT_BINARY_DIR}/.kova-cache")

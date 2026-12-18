@@ -25,9 +25,9 @@ fi
 cd "$repo_dir"
 export KOVA_BIN="$compiler"
 export PATH="$(dirname "$compiler"):$PATH"
-"$compiler" build --release
+"$compiler" build --release -Dkview=true
 python3 scripts/check_decpp_budget.py --strict
-python3 scripts/run_sdk_ctests.py --test-dir build
+python3 scripts/run_sdk_ctests.py --test-dir build --require-kview
 ./kova-out/bin/kova-ui verify --fixtures conformance/fixtures \
     --evidence build/ui-evidence.jsonl \
     --host-binary sim=kova-out/bin/kova_ui_sim --require-hosts sim --format=json
