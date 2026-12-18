@@ -13,6 +13,10 @@ const focusableRoles = new Set([
   "Button", "Link", "ListItem", "Option", "TextBox", "MenuItem", "Tab", "TreeItem",
 ])
 
+const clickableRoles = new Set([
+  "Button", "Link", "ListItem", "Option", "MenuItem", "Tab", "TreeItem",
+])
+
 export const MAX_VIRTUAL_AX_NODES = 256
 export const DIRTY_NONE = 0
 export const DIRTY_COMPOSITE = 1
@@ -53,6 +57,21 @@ function normalizePolicy(descriptor) {
   if (typeof raw === "string" && POLICY_NAMES.includes(raw)) return raw
   if (typeof descriptor.flags === "number") return decodeVirtualAxPolicy(descriptor.flags)
   return "Allow"
+}
+
+function makeScopedKey(surfaceId, stableKey) {
+  return `${surfaceId}::${stableKey}`
+}
+
+function canPerformAction(fragment, action) {
+  if (!fragment || typeof action !== "string" || !action) return false
+  if (action === "scrollIntoView" || action === "expect") return true
+  if (fragment.disabled) return false
+  if (action === "focus") return Boolean(fragment.focusable)
+  if (action === "click" || action === "activate" || action === "press") {
+    return Boolean(fragment.clickable)
+  }
+  return true
 }
 
 function localRect(rect, {a, b, c, d}, tx = 0, ty = 0) {
@@ -147,10 +166,12 @@ function project(surface, read, win, remainingBudget) {
     }
 
     const numFlags = Number(flags) || 0
-    const clickable = Boolean(descriptor.clickable || (numFlags & VAX_FLAG_CLICKABLE))
+    const disabled = Boolean(descriptor.disabled || (numFlags & VAX_FLAG_DISABLED))
+    const clickable = !disabled && Boolean(
+      descriptor.clickable ?? ((numFlags & VAX_FLAG_CLICKABLE) !== 0 || clickableRoles.has(role)),
+    )
     const focused = Boolean(descriptor.focused || (numFlags & VAX_FLAG_FOCUSED))
     const selected = Boolean(descriptor.selected || (numFlags & VAX_FLAG_SELECTED))
-    const disabled = Boolean(descriptor.disabled || (numFlags & VAX_FLAG_DISABLED))
     const focusable = !disabled && Boolean(
       descriptor.focusable ?? (clickable || focused || focusableRoles.has(role)),
     )
@@ -184,11 +205,12 @@ function setOrRemoveAttr(node, name, value) {
 
 function updateElement(node, fragment) {
   const {
-    stable_key, role, heading_level, label, value, badge, role_description, bounds,
+    stable_key, surface_id, role, heading_level, label, value, badge, role_description, bounds,
     node_id, virtual_id, backend_node_id, selected, disabled, focusable,
   } = fragment
   let mutated = false
   if (setOrRemoveAttr(node, "data-kova-virtual-key", stable_key)) mutated = true
+  if (setOrRemoveAttr(node, "data-kova-surface-id", surface_id || null)) mutated = true
   if (setOrRemoveAttr(node, "data-kova-backend-node-id", backend_node_id != null ? backend_node_id.toString() : null)) mutated = true
   if (setOrRemoveAttr(node, "data-kova-node-id", node_id != null ? String(node_id) : null)) mutated = true
   if (setOrRemoveAttr(node, "data-kova-virtual-id", virtual_id != null ? String(virtual_id) : null)) mutated = true
@@ -277,10 +299,15 @@ function focusElement(el, document) {
 export function createAccessibilityOverlay(state, options = {}) {
   const root = state.root, document = root.ownerDocument, win = document.defaultView
   const providers = new Map(), elements = new Map()
-  const nodeMeta = new WeakMap(), keyToEntry = new Map()
+  const surfaceIds = new WeakMap()
+  const nodeMeta = new WeakMap(), nodeInstanceIds = new WeakMap()
+  const scopedEntries = new Map(), byStableKey = new Map()
   const maxNodes = Math.max(1, Math.min(MAX_VIRTUAL_AX_NODES, Number(options.maxNodes) || MAX_VIRTUAL_AX_NODES))
+  let nextSurfaceSeq = 0, nextNodeInstanceSeq = 0
   let active = false, overlay = null, frame = null, disposed = false
-  let focusedKey = null, lastViewportSignature = undefined
+  let focusedScopedKey = null, focusedDomSynced = false
+  let programmaticFocusNode = null
+  let lastViewportSignature = undefined
   let lastSnapshot = []
   const metrics = {
     refreshCount: 0,
@@ -290,14 +317,112 @@ export function createAccessibilityOverlay(state, options = {}) {
     domRemovals: 0,
   }
 
+  const getSurfaceId = surface => {
+    let id = surfaceIds.get(surface)
+    if (!id) {
+      id = `s${++nextSurfaceSeq}`
+      surfaceIds.set(surface, id)
+    }
+    return id
+  }
+
   const rendered = surface => surface === root || root.contains(surface)
-  const remove = node => node?.parentNode?.removeChild(node)
+  const remove = node => {
+    if (!node) return
+    if (document.activeElement === node) {
+      node.blur?.()
+      try {
+        if (document.activeElement === node) document.activeElement = document.body ?? null
+      } catch {
+        // Real browser clears activeElement on DOM removal.
+      }
+    }
+    nodeMeta.delete(node)
+    node.parentNode?.removeChild(node)
+  }
   const schedule = () => {
-    if (!active || frame !== null) return
+    if (!active || disposed || frame !== null) return
     frame = win.requestAnimationFrame(() => {
       frame = null
       try { refresh() } catch (error) { state.lastError = error }
     })
+  }
+
+  function clearVirtualFocus({ notify = true, tabStepBackward = undefined } = {}) {
+    const hadFocus = focusedScopedKey !== null
+    focusedScopedKey = null
+    focusedDomSynced = false
+    if (hadFocus && tabStepBackward !== undefined) {
+      options.tabStep?.(tabStepBackward, null)
+    }
+    if (hadFocus && notify) {
+      options.onFocusChange?.(null)
+    }
+    return hadFocus
+  }
+
+  function syncFocusWithActiveElement() {
+    if (focusedScopedKey === null) return
+    const entry = scopedEntries.get(focusedScopedKey)
+    if (!entry || !entry.fragment.focusable || entry.fragment.disabled) {
+      clearVirtualFocus()
+      return
+    }
+    const activeEl = document.activeElement
+    if (!activeEl) {
+      if (focusedDomSynced) clearVirtualFocus()
+      return
+    }
+    if (activeEl === entry.node) return
+    if (overlay && overlay.contains?.(activeEl)) {
+      const otherMeta = nodeMeta.get(activeEl)
+      if (otherMeta && otherMeta.focusable && !otherMeta.disabled && scopedEntries.has(otherMeta.scoped_key)) {
+        focusedScopedKey = otherMeta.scoped_key
+        focusedDomSynced = true
+        return
+      }
+    }
+    if (focusedDomSynced || activeEl !== document.body) {
+      clearVirtualFocus()
+    }
+  }
+
+  function resolveEntry(target, surface = null) {
+    if (target == null) return null
+    if (surface) {
+      if (typeof target !== "string" || !target) return null
+      const sid = surfaceIds.get(surface)
+      if (!sid) return null
+      return scopedEntries.get(makeScopedKey(sid, target)) ?? null
+    }
+    if (typeof target === "string") {
+      if (!target) return null
+      const exact = scopedEntries.get(target)
+      if (exact) return exact
+      const matches = byStableKey.get(target)
+      if (matches && matches.length === 1) return matches[0]
+      return null
+    }
+    if (typeof target === "bigint" || typeof target === "number") {
+      const wanted = BigInt(target)
+      let match = null
+      for (const item of scopedEntries.values()) {
+        if (item.fragment.backend_node_id === wanted) {
+          if (match) return null
+          match = item
+        }
+      }
+      return match
+    }
+    if (typeof target === "object") {
+      if (typeof target.scoped_key === "string") {
+        return scopedEntries.get(target.scoped_key) ?? null
+      }
+      if (target.surface && typeof target.stable_key === "string") {
+        return resolveEntry(target.stable_key, target.surface)
+      }
+    }
+    return null
   }
 
   function emitAction(action, meta, detail = undefined) {
@@ -308,6 +433,8 @@ export function createAccessibilityOverlay(state, options = {}) {
       node_id: meta.node_id,
       virtual_id: meta.virtual_id,
       stable_key: meta.stable_key,
+      scoped_key: meta.scoped_key,
+      surface_id: meta.surface_id,
       role: meta.role,
       label: meta.label,
       value: meta.value,
@@ -322,33 +449,83 @@ export function createAccessibilityOverlay(state, options = {}) {
     return true
   }
 
+  function commitVirtualFocus(entry, { detail = undefined, triggerDomFocus = true, tabStepBackward = undefined } = {}) {
+    if (!active || disposed || !entry) return false
+    const current = scopedEntries.get(entry.fragment.scoped_key)
+    if (!current || current.node !== entry.node) return false
+    if (!canPerformAction(current.fragment, "focus")) return false
+
+    const changed = focusedScopedKey !== current.fragment.scoped_key
+    focusedScopedKey = current.fragment.scoped_key
+    focusedDomSynced = true
+    if (tabStepBackward !== undefined) {
+      options.tabStep?.(tabStepBackward, current.fragment)
+    }
+    if (triggerDomFocus) {
+      programmaticFocusNode = current.node
+      try {
+        focusElement(current.node, document)
+      } finally {
+        programmaticFocusNode = null
+      }
+    }
+    if (changed) {
+      options.onFocusChange?.(current.fragment)
+      return emitAction("focus", current.fragment, detail)
+    }
+    return true
+  }
+
+  function handleExternalFocus(event) {
+    if (!active || disposed || focusedScopedKey === null) return
+    const target = event?.target ?? document.activeElement
+    if (!target) return
+    if (programmaticFocusNode && target === programmaticFocusNode) return
+    if (overlay && overlay.contains?.(target)) return
+    clearVirtualFocus()
+  }
+
   function bindOverlayNode(node) {
     node.addEventListener?.("click", () => {
+      if (!active || disposed) return
       const meta = nodeMeta.get(node)
-      if (!meta || meta.disabled) return
+      if (!meta || !canPerformAction(meta, "click")) return
       emitAction("click", meta)
     })
     node.addEventListener?.("focus", () => {
+      if (!active || disposed || programmaticFocusNode === node) return
       const meta = nodeMeta.get(node)
-      if (!meta) return
-      focusedKey = meta.stable_key
-      options.onFocusChange?.(meta)
-      emitAction("focus", meta)
+      if (!meta || !canPerformAction(meta, "focus")) return
+      const entry = scopedEntries.get(meta.scoped_key)
+      if (!entry || entry.node !== node) return
+      commitVirtualFocus(entry, { triggerDomFocus: false })
+    })
+    node.addEventListener?.("blur", () => {
+      if (!active || disposed || programmaticFocusNode) return
+      const meta = nodeMeta.get(node)
+      if (!meta || focusedScopedKey !== meta.scoped_key) return
+      const activeEl = document.activeElement
+      if (!activeEl || activeEl === node || !overlay || !overlay.contains?.(activeEl)) {
+        clearVirtualFocus()
+      }
     })
     node.addEventListener?.("kova-scroll-into-view", ev => {
+      if (!active || disposed) return
       const meta = nodeMeta.get(node)
-      if (!meta) return
+      if (!meta || !canPerformAction(meta, "scrollIntoView")) return
       emitAction("scrollIntoView", meta, ev?.detail)
     })
     node.scrollIntoView = arg => {
+      if (!active || disposed) return
       const meta = nodeMeta.get(node)
-      if (!meta) return
+      if (!meta || !canPerformAction(meta, "scrollIntoView")) return
       emitAction("scrollIntoView", meta, arg)
     }
   }
 
   function refresh() {
     if (!active || disposed) return []
+    syncFocusWithActiveElement()
     metrics.refreshCount++
     const sources = new Map(providers)
     if (typeof options.readSurface === "function") {
@@ -391,29 +568,57 @@ export function createAccessibilityOverlay(state, options = {}) {
       elements.delete(surface)
     }
     const snapshot = []
-    keyToEntry.clear()
+    scopedEntries.clear()
+    byStableKey.clear()
     let previous = null
     for (const [surface, fragments] of projected) {
+      const surfaceId = getSurfaceId(surface)
       const old = elements.get(surface) ?? new Map(), next = new Map()
       for (const fragment of fragments) {
         let node = old.get(fragment.stable_key)
+        let instanceId
         if (!node) {
           node = document.createElement("div")
+          instanceId = ++nextNodeInstanceSeq
+          nodeInstanceIds.set(node, instanceId)
           bindOverlayNode(node)
           metrics.domCreations++
         } else {
           old.delete(fragment.stable_key)
+          instanceId = nodeInstanceIds.get(node)
+          if (!instanceId) {
+            instanceId = ++nextNodeInstanceSeq
+            nodeInstanceIds.set(node, instanceId)
+          }
         }
-        if (updateElement(node, fragment)) metrics.domMutations++
+        const scopedKey = makeScopedKey(surfaceId, fragment.stable_key)
+        const entry = {
+          ...fragment,
+          surface_id: surfaceId,
+          scoped_key: scopedKey,
+          instance_id: instanceId,
+          surface_slot: surface.getAttribute("data-kova-node"),
+          surface,
+        }
+        if (updateElement(node, entry)) metrics.domMutations++
         const position = previous ? previous.nextSibling : overlay.firstChild
         if (position !== node) overlay.insertBefore(node, position)
         previous = node
         next.set(fragment.stable_key, node)
-        const entry = {...fragment, surface_slot: surface.getAttribute("data-kova-node"), surface}
         nodeMeta.set(node, entry)
-        keyToEntry.set(fragment.stable_key, {node, fragment: entry})
+        const record = {node, fragment: entry}
+        scopedEntries.set(scopedKey, record)
+        let bucket = byStableKey.get(fragment.stable_key)
+        if (!bucket) {
+          bucket = []
+          byStableKey.set(fragment.stable_key, bucket)
+        }
+        bucket.push(record)
         snapshot.push(entry)
-        if (fragment.focused && focusedKey === null) focusedKey = fragment.stable_key
+        if (entry.focused && entry.focusable && !entry.disabled && focusedScopedKey === null) {
+          focusedScopedKey = scopedKey
+          focusedDomSynced = false
+        }
       }
       for (const node of old.values()) {
         remove(node)
@@ -421,7 +626,12 @@ export function createAccessibilityOverlay(state, options = {}) {
       }
       elements.set(surface, next)
     }
-    if (focusedKey !== null && !keyToEntry.has(focusedKey)) focusedKey = null
+    if (focusedScopedKey !== null) {
+      const focusedEntry = scopedEntries.get(focusedScopedKey)
+      if (!focusedEntry || !focusedEntry.fragment.focusable || focusedEntry.fragment.disabled) {
+        clearVirtualFocus()
+      }
+    }
     lastSnapshot = snapshot
     return snapshot
   }
@@ -444,9 +654,9 @@ export function createAccessibilityOverlay(state, options = {}) {
       const surfaceNodes = elements.get(surface)
       if (surfaceNodes) {
         for (const [key, el] of surfaceNodes) {
-          const entry = keyToEntry.get(key)
-          if (entry?.fragment.focusable) {
-            ring.push({kind: "virtual", element: el, fragment: entry.fragment, key})
+          const fragment = nodeMeta.get(el)
+          if (fragment && fragment.surface === surface && fragment.focusable && !fragment.disabled) {
+            ring.push({kind: "virtual", element: el, fragment, key, scopedKey: fragment.scoped_key})
           }
         }
       }
@@ -458,14 +668,15 @@ export function createAccessibilityOverlay(state, options = {}) {
     return ring
   }
 
-  function stepFocus(backward = false) {
+  function stepFocusWithRing(backward = false, prebuiltRing = null) {
     if (!active || disposed) return null
-    const ring = buildFocusRing()
+    syncFocusWithActiveElement()
+    const ring = prebuiltRing ?? buildFocusRing()
     if (ring.length === 0) return null
     const activeEl = document.activeElement
     let curIdx = ring.findIndex(item => item.element === activeEl)
-    if (curIdx === -1 && focusedKey !== null) {
-      curIdx = ring.findIndex(item => item.kind === "virtual" && item.key === focusedKey)
+    if (curIdx === -1 && focusedScopedKey !== null) {
+      curIdx = ring.findIndex(item => item.kind === "virtual" && item.scopedKey === focusedScopedKey)
     }
     if (curIdx === -1 && activeEl && elements.has(activeEl)) {
       // Focus is currently on a canvas element itself; enter its first/last virtual child.
@@ -476,12 +687,11 @@ export function createAccessibilityOverlay(state, options = {}) {
       if (surfaceVirtualIndices.length > 0) {
         const targetIdx = backward ? surfaceVirtualIndices.at(-1) : surfaceVirtualIndices[0]
         const target = ring[targetIdx]
-        focusedKey = target.key
-        options.tabStep?.(backward, target.fragment)
-        focusElement(target.element, document)
-        options.onFocusChange?.(target.fragment)
-        emitAction("focus", target.fragment)
-        return target
+        const entry = scopedEntries.get(target.scopedKey)
+        if (entry && commitVirtualFocus(entry, { triggerDomFocus: true, tabStepBackward: backward })) {
+          return target
+        }
+        return null
       }
     }
     let nextIdx
@@ -492,45 +702,50 @@ export function createAccessibilityOverlay(state, options = {}) {
     }
     // Never trap focus inside the canvas or document boundaries.
     if (nextIdx < 0 || nextIdx >= ring.length) {
-      if (focusedKey !== null) {
-        focusedKey = null
-        options.tabStep?.(backward, null)
-        options.onFocusChange?.(null)
-      }
+      clearVirtualFocus({ tabStepBackward: backward })
       return null
     }
     const target = ring[nextIdx]
     if (target.kind === "virtual") {
-      focusedKey = target.key
-      options.tabStep?.(backward, target.fragment)
-      focusElement(target.element, document)
-      options.onFocusChange?.(target.fragment)
-      emitAction("focus", target.fragment)
-      return target
+      const entry = scopedEntries.get(target.scopedKey)
+      if (entry && commitVirtualFocus(entry, { triggerDomFocus: true, tabStepBackward: backward })) {
+        return target
+      }
+      return null
     }
     // Exiting canvas to native DOM control!
-    if (focusedKey !== null) {
-      focusedKey = null
-      options.tabStep?.(backward, null)
-      options.onFocusChange?.(null)
-    }
+    clearVirtualFocus({ tabStepBackward: backward })
     focusElement(target.element, document)
     return target
   }
 
+  function stepFocus(backward = false) {
+    return stepFocusWithRing(backward, null)
+  }
+
   function handleKeyDown(event) {
-    if (!active || disposed || !event || event.key !== "Tab") return false
+    if (!active || disposed || !event || event.key !== "Tab" ||
+        event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return false
+    syncFocusWithActiveElement()
     const ring = buildFocusRing()
     if (ring.length === 0) return false
     const activeEl = document.activeElement
     const curIdx = ring.findIndex(item => item.element === activeEl)
+    const effectiveIdx = curIdx >= 0
+      ? curIdx
+      : (focusedScopedKey !== null
+          ? ring.findIndex(item => item.kind === "virtual" && item.scopedKey === focusedScopedKey)
+          : -1)
     const backward = Boolean(event.shiftKey)
-    const onSurface = activeEl && elements.has(activeEl)
-    const inVirtual = (curIdx >= 0 && ring[curIdx].kind === "virtual") || focusedKey !== null
-    const nextIdx = curIdx >= 0 ? (backward ? curIdx - 1 : curIdx + 1) : -1
+    const onSurfaceWithVirtuals = Boolean(
+      activeEl && elements.has(activeEl) &&
+      ring.some(item => item.kind === "virtual" && item.fragment.surface === activeEl),
+    )
+    const inVirtual = effectiveIdx >= 0 && ring[effectiveIdx].kind === "virtual"
+    const nextIdx = effectiveIdx >= 0 ? (backward ? effectiveIdx - 1 : effectiveIdx + 1) : -1
     const enteringVirtual = nextIdx >= 0 && nextIdx < ring.length && ring[nextIdx].kind === "virtual"
-    if (!onSurface && !inVirtual && !enteringVirtual) return false
-    const moved = stepFocus(backward)
+    if (!onSurfaceWithVirtuals && !inVirtual && !enteringVirtual) return false
+    const moved = stepFocusWithRing(backward, ring)
     if (moved) {
       event.preventDefault?.()
       return true
@@ -545,17 +760,26 @@ export function createAccessibilityOverlay(state, options = {}) {
       win.addEventListener("scroll", schedule, true)
       win.addEventListener("resize", schedule)
       win.addEventListener("keydown", handleKeyDown, true)
+      win.addEventListener("focus", handleExternalFocus, true)
+      document.addEventListener?.("focusin", handleExternalFocus, true)
     } else {
       win.removeEventListener("scroll", schedule, true)
       win.removeEventListener("resize", schedule)
       win.removeEventListener("keydown", handleKeyDown, true)
+      win.removeEventListener("focus", handleExternalFocus, true)
+      document.removeEventListener?.("focusin", handleExternalFocus, true)
       if (frame !== null) win.cancelAnimationFrame(frame)
       frame = null
+      for (const nodes of elements.values()) {
+        for (const node of nodes.values()) remove(node)
+      }
       remove(overlay)
       overlay = null
       elements.clear()
-      keyToEntry.clear()
-      focusedKey = null
+      scopedEntries.clear()
+      byStableKey.clear()
+      clearVirtualFocus()
+      lastViewportSignature = undefined
       lastSnapshot = []
     }
     options.onActivity?.(active)
@@ -567,6 +791,7 @@ export function createAccessibilityOverlay(state, options = {}) {
     attach(surface, read) {
       if (disposed || !rendered(surface) || !["A", "CANVAS", "DIV"].includes(surface.tagName) ||
           typeof read !== "function") throw new TypeError("kova: virtual accessibility requires a Canvas or View")
+      getSurfaceId(surface)
       providers.set(surface, read)
       schedule()
       return () => {
@@ -596,39 +821,36 @@ export function createAccessibilityOverlay(state, options = {}) {
       return true
     },
     dispatchSemanticAction(target, action, detail) {
-      let entry = null
-      if (typeof target === "string") {
-        entry = keyToEntry.get(target)
-      } else if (typeof target === "bigint" || typeof target === "number") {
-        const wanted = BigInt(target)
-        for (const item of keyToEntry.values()) {
-          if (item.fragment.backend_node_id === wanted) { entry = item; break }
-        }
-      }
-      if (!entry) return false
+      if (!active || disposed) return false
+      const entry = resolveEntry(target)
+      if (!entry || !canPerformAction(entry.fragment, action)) return false
       if (action === "focus") {
-        focusedKey = entry.fragment.stable_key
-        focusElement(entry.node, document)
-        options.onFocusChange?.(entry.fragment)
+        return commitVirtualFocus(entry, { detail, triggerDomFocus: true })
       }
       return emitAction(action, entry.fragment, detail)
     },
     getFocusedNode() {
-      return focusedKey ? (keyToEntry.get(focusedKey)?.fragment ?? null) : null
+      syncFocusWithActiveElement()
+      return focusedScopedKey ? (scopedEntries.get(focusedScopedKey)?.fragment ?? null) : null
     },
     getFocusRect() {
-      const focused = focusedKey ? keyToEntry.get(focusedKey)?.fragment : null
+      syncFocusWithActiveElement()
+      const focused = focusedScopedKey ? scopedEntries.get(focusedScopedKey)?.fragment : null
       return focused ? {...focused.bounds} : null
     },
-    getElementByKey(stableKey) {
-      return keyToEntry.get(stableKey)?.node ?? null
+    getElementByKey(stableKey, surface = null) {
+      return resolveEntry(stableKey, surface)?.node ?? null
     },
     getMetrics() {
+      syncFocusWithActiveElement()
+      const focused = focusedScopedKey ? (scopedEntries.get(focusedScopedKey)?.fragment ?? null) : null
       return {
         ...metrics,
-        nodeCount: keyToEntry.size,
+        nodeCount: scopedEntries.size,
         maxNodes,
-        focusedKey,
+        focusedKey: focused?.stable_key ?? null,
+        focusedScopedKey,
+        focusedSurfaceId: focused?.surface_id ?? null,
       }
     },
     stepFocus,
@@ -646,6 +868,26 @@ export function createAccessibilityOverlay(state, options = {}) {
   return manager
 }
 
+function resolveAgentEntry(entries, ref) {
+  if (typeof ref !== "string" || !ref) return { entry: null, ambiguous: false }
+  for (const item of entries) {
+    if (item.scoped_key === ref) return { entry: item, ambiguous: false }
+  }
+  let match = null
+  for (const item of entries) {
+    if (item.stable_key === ref) {
+      if (match) return { entry: null, ambiguous: true }
+      match = item
+    }
+  }
+  return { entry: match, ambiguous: false }
+}
+
+function buildConfirmationPrompt(target, action) {
+  return target.confirmation_prompt ||
+    (target.policy_kind === "Confirm" ? `Confirm ${action} on ${target.label || target.stable_key}` : "")
+}
+
 export function createCanvasAgentAdapter(overlayManager, {
   allow,
   isHumanEditing,
@@ -656,7 +898,9 @@ export function createCanvasAgentAdapter(overlayManager, {
   const entries = () => overlayManager.snapshot()
   const visibleEntries = () => entries().filter(item => item.policy_kind !== "Hidden")
   const toAgentEntry = item => ({
-    ref: item.stable_key,
+    ref: item.scoped_key,
+    stable_key: item.stable_key,
+    surface_id: item.surface_id,
     node_id: item.node_id,
     virtual_id: item.virtual_id,
     backend_node_id: item.backend_node_id != null ? item.backend_node_id.toString() : null,
@@ -664,6 +908,7 @@ export function createCanvasAgentAdapter(overlayManager, {
     label: item.label,
     value: item.value,
     badge: item.badge,
+    clickable: item.clickable,
     focusable: item.focusable,
     focused: item.focused,
     selected: item.selected,
@@ -677,7 +922,8 @@ export function createCanvasAgentAdapter(overlayManager, {
     isHumanEditing,
     commands,
     isLive(ref) {
-      return entries().some(item => item.stable_key === ref && item.policy_kind !== "Hidden")
+      const { entry, ambiguous } = resolveAgentEntry(visibleEntries(), ref)
+      return !ambiguous && Boolean(entry)
     },
     snapshot() {
       return {ok: true, entries: visibleEntries().map(toAgentEntry)}
@@ -696,27 +942,85 @@ export function createCanvasAgentAdapter(overlayManager, {
       return {ok: true, entries: matched.map(toAgentEntry)}
     },
     prepareAct(request) {
-      const all = entries()
-      const byRef = new Map(all.map(item => [item.stable_key, item]))
+      const visible = visibleEntries()
       const steps = []
       for (let i = 0; i < request.steps.length; i++) {
         const step = request.steps[i]
-        const target = byRef.get(step.ref)
+        const { entry: target, ambiguous } = resolveAgentEntry(visible, step.ref)
+        if (ambiguous) return {failed_step: {index: i, code: "ambiguous_ref"}}
         if (!target) return {failed_step: {index: i, code: "target_not_found"}}
-        steps.push({
-          ref: target.stable_key,
+
+        const preparedPrompt = buildConfirmationPrompt(target, step.action)
+        const prepared = {
+          stepRef: step.ref,
+          scoped_key: target.scoped_key,
+          surface_id: target.surface_id,
+          stable_key: target.stable_key,
+          instance_id: target.instance_id,
+          backend_node_id: target.backend_node_id,
+          role: target.role,
+          label: target.label,
           policy_kind: target.policy_kind,
-          confirmation_prompt: target.confirmation_prompt || (target.policy_kind === "Confirm" ? `Confirm ${step.action} on ${target.label || target.stable_key}` : ""),
+          confirmation_prompt: preparedPrompt,
+          wasConfirmed: target.policy_kind === "Confirm" || Boolean(target.confirmation_prompt),
+        }
+
+        steps.push({
+          ref: step.ref,
+          policy_kind: target.policy_kind,
+          confirmation_prompt: preparedPrompt,
           commit(ctx) {
+            const latestAll = entries()
+            const latestVisible = latestAll.filter(item => item.policy_kind !== "Hidden")
+            const { entry: latest, ambiguous: nowAmbiguous } = resolveAgentEntry(latestVisible, prepared.stepRef)
+            if (nowAmbiguous) return {committed: false, code: "ambiguous_ref"}
+            if (!latest) {
+              const hiddenMatch = latestAll.find(item => item.scoped_key === prepared.scoped_key)
+              if (hiddenMatch && hiddenMatch.policy_kind === "Hidden") {
+                return {committed: false, code: "target_not_found"}
+              }
+              return {committed: false, code: "stale_ref"}
+            }
+            if (
+              latest.scoped_key !== prepared.scoped_key ||
+              latest.surface_id !== prepared.surface_id ||
+              latest.instance_id !== prepared.instance_id ||
+              latest.backend_node_id !== prepared.backend_node_id ||
+              latest.role !== prepared.role
+            ) {
+              return {committed: false, code: "stale_ref"}
+            }
+            if (latest.policy_kind === "Hidden") {
+              return {committed: false, code: "target_not_found"}
+            }
+            if (latest.policy_kind === "Deny") {
+              return {committed: false, code: "policy_denied"}
+            }
+            const latestNeedsConfirm = latest.policy_kind === "Confirm" || Boolean(latest.confirmation_prompt)
+            const latestPrompt = buildConfirmationPrompt(latest, step.action)
             if (step.action === "expect") {
-              const current = typeof readValue === "function" ? readValue(target) : (target.value || target.badge || target.label)
+              if (latestNeedsConfirm) return {committed: false, code: "approval_denied"}
+              const current = typeof readValue === "function"
+                ? readValue(latest)
+                : (latest.value || latest.badge || latest.label)
               return {committed: false, value: current}
             }
-            if (typeof onCommit === "function") {
-              return onCommit(target, step, ctx) ?? {committed: true}
+            if (latestNeedsConfirm) {
+              if (!prepared.wasConfirmed) {
+                return {committed: false, code: "approval_denied"}
+              }
+              if (latestPrompt !== prepared.confirmation_prompt || latest.label !== prepared.label) {
+                return {committed: false, code: "approval_denied"}
+              }
             }
-            const ok = overlayManager.dispatchSemanticAction(target.stable_key, step.action, step.args)
-            return ok ? {committed: true} : {code: "action_failed"}
+            if (!canPerformAction(latest, step.action)) {
+              return {committed: false, code: "action_failed"}
+            }
+            if (typeof onCommit === "function") {
+              return onCommit(latest, step, ctx) ?? {committed: true}
+            }
+            const ok = overlayManager.dispatchSemanticAction(latest.scoped_key, step.action, step.args)
+            return ok ? {committed: true} : {committed: false, code: "action_failed"}
           },
         })
       }

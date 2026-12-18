@@ -624,15 +624,18 @@ test("Web Agent MCP enforces Allow/Confirm/Deny/Hidden policies and rejects act 
 
   const agent = createAgent(state, adapter)
 
-  // 1. snapshot() and query() must omit Hidden nodes while exposing Allow/Confirm/Deny with 64-bit IDs.
+  // 1. snapshot() and query() must omit Hidden nodes while exposing Allow/Confirm/Deny with 64-bit IDs and surface-scoped refs.
   const snap = await agent.invoke("snapshot")
   assert.equal(snap.ok, true)
-  assert.equal(snap.entries.some(e => e.ref === "secret-token"), false, "Hidden node must never appear in snapshot")
-  assert.equal(snap.entries.find(e => e.ref === "btn-build")?.backend_node_id, encodeVirtualAxBackendId(10, 1).toString())
+  assert.equal(snap.entries.some(e => e.stable_key === "secret-token" || e.ref.endsWith("::secret-token")), false, "Hidden node must never appear in snapshot")
+  const buildEntry = snap.entries.find(e => e.stable_key === "btn-build")
+  assert.ok(buildEntry, "btn-build must appear in snapshot")
+  assert.equal(buildEntry.backend_node_id, encodeVirtualAxBackendId(10, 1).toString())
+  assert.ok(buildEntry.surface_id && buildEntry.ref.startsWith(`${buildEntry.surface_id}::`), "Agent ref must be surface-scoped")
 
   const q = await agent.invoke("query", { kind: "Button" })
   assert.equal(q.ok, true)
-  assert.deepEqual(q.entries.map(e => e.ref), ["btn-build", "btn-deploy", "btn-delete"])
+  assert.deepEqual(q.entries.map(e => e.stable_key), ["btn-build", "btn-deploy", "btn-delete"])
 
   // 2. Allow executes cleanly.
   const rAllow = await agent.invoke("act", { steps: [{ ref: "btn-build", action: "click", args: [] }] })
@@ -711,4 +714,517 @@ test("Kova SceneCore and x/ui/a11y wire <=256 Web VirtualAxSubtree export, 64-bi
   assert.match(sceneCoreKova, /scrollIntoView/)
   assert.match(sceneJsonKova, /fn emit_web_virtual_ax_entry\(/)
   assert.match(sceneJsonKova, /fn vax_policy_name_str\(/)
+})
+
+
+test("PR-06: single Tab dispatches focus strictly once, deduplicates programmatic and DOM focus, and reuses one focus ring", () => {
+  const { document, win } = createMockEnv({ width: 1000, height: 600 })
+  const root = document.createElement("div")
+  const beforeBtn = document.createElement("button")
+  const canvas = document.createElement("canvas")
+  canvas._rect = { left: 20, top: 20, right: 620, bottom: 420 }
+  canvas.offsetWidth = 600
+  canvas.offsetHeight = 400
+  const afterBtn = document.createElement("button")
+  document.body.appendChild(root)
+  root.appendChild(beforeBtn)
+  root.appendChild(canvas)
+  root.appendChild(afterBtn)
+
+  let focusActions = 0
+  let focusChanges = 0
+  let focusRingBuilds = 0
+  const origHasAttr = beforeBtn.hasAttribute.bind(beforeBtn)
+  beforeBtn.hasAttribute = name => {
+    if (name === "disabled") focusRingBuilds++
+    return origHasAttr(name)
+  }
+
+  const manager = createAccessibilityOverlay(
+    { root, isHumanEditing: () => false, disposed: false },
+    {
+      active: true,
+      focusScopeRoot: root,
+      onAction(payload) {
+        if (payload.action === "focus") focusActions++
+      },
+      onFocusChange() {
+        focusChanges++
+      },
+    },
+  )
+  manager.attach(canvas, () => [
+    { stable_key: "btn-a", node_id: 1, virtual_id: 1, role: "Button", label: "A", bounds_in_surface: { x: 10, y: 10, w: 80, h: 30 } },
+    { stable_key: "btn-b", node_id: 1, virtual_id: 2, role: "Button", label: "B", bounds_in_surface: { x: 100, y: 10, w: 80, h: 30 } },
+  ])
+  manager.refresh()
+
+  beforeBtn.focus()
+  focusActions = 0
+  focusChanges = 0
+  focusRingBuilds = 0
+
+  // Single Tab from beforeBtn into btn-a: strictly 1 focus action, 1 focus change, 1 focus ring build.
+  const tab1 = win.dispatchKeyDown("Tab")
+  assert.equal(tab1.defaultPrevented, true)
+  assert.equal(manager.getFocusedNode()?.stable_key, "btn-a")
+  assert.equal(focusActions, 1)
+  assert.equal(focusChanges, 1)
+  assert.equal(focusRingBuilds, 1, "handleKeyDown must build the focus ring only once per Tab")
+
+  // Re-focusing the already-focused element via DOM focus() or dispatchSemanticAction must not emit duplicate focus actions.
+  manager.getElementByKey("btn-a").focus()
+  assert.equal(manager.dispatchSemanticAction("btn-a", "focus"), true)
+  assert.equal(focusActions, 1)
+  assert.equal(focusChanges, 1)
+
+  // Programmatic dispatchSemanticAction to btn-b emits strictly 1 focus action.
+  assert.equal(manager.dispatchSemanticAction("btn-b", "focus"), true)
+  assert.equal(manager.getFocusedNode()?.stable_key, "btn-b")
+  assert.equal(focusActions, 2)
+  assert.equal(focusChanges, 2)
+
+    manager.dispose()
+})
+
+test("PR-06: external native focus clears stale virtual focus and native-to-native Tab does not call preventDefault", () => {
+  const { document, win, winListeners } = createMockEnv({ width: 1000, height: 600 })
+  const docListeners = new Map()
+  document.addEventListener = (type, fn) => {
+    let set = docListeners.get(type)
+    if (!set) { set = new Set(); docListeners.set(type, set) }
+    set.add(fn)
+  }
+  document.removeEventListener = (type, fn) => {
+    docListeners.get(type)?.delete(fn)
+  }
+
+  const root = document.createElement("div")
+  const navBtn1 = document.createElement("button")
+  const navBtn2 = document.createElement("button")
+  const canvas = document.createElement("canvas")
+  canvas._rect = { left: 20, top: 60, right: 620, bottom: 360 }
+  canvas.offsetWidth = 600
+  canvas.offsetHeight = 300
+  const footerBtn1 = document.createElement("button")
+  const footerBtn2 = document.createElement("button")
+
+  document.body.appendChild(root)
+  root.appendChild(navBtn1)
+  root.appendChild(navBtn2)
+  root.appendChild(canvas)
+  root.appendChild(footerBtn1)
+  root.appendChild(footerBtn2)
+
+  const focusHistory = []
+  const manager = createAccessibilityOverlay(
+    { root, isHumanEditing: () => false, disposed: false },
+    {
+      active: true,
+      focusScopeRoot: root,
+      onFocusChange(meta) {
+        focusHistory.push(meta ? meta.stable_key : null)
+      },
+    },
+  )
+  manager.attach(canvas, () => [
+    { stable_key: "v-btn", node_id: 2, virtual_id: 1, role: "Button", label: "Virtual", bounds_in_surface: { x: 10, y: 10, w: 100, h: 30 } },
+  ])
+  manager.refresh()
+
+  // Focus virtual node first.
+  navBtn2.focus()
+  const enter = win.dispatchKeyDown("Tab")
+  assert.equal(enter.defaultPrevented, true)
+  assert.equal(manager.getFocusedNode()?.stable_key, "v-btn")
+
+  // External native control gains focus (both via MockDOM activeElement change and focusin event).
+  navBtn1.focus()
+  for (const fn of [...(docListeners.get("focusin") ?? [])]) fn({ type: "focusin", target: navBtn1 })
+  assert.equal(manager.getFocusedNode(), null)
+  assert.equal(manager.getFocusRect(), null)
+  assert.equal(focusHistory.at(-1), null)
+
+  // Native-to-native Tab (navBtn1 -> navBtn2) must NOT be intercepted.
+  const nativeTab1 = win.dispatchKeyDown("Tab")
+  assert.equal(nativeTab1.defaultPrevented, false)
+
+  // Focus virtual again, then move focus externally without dispatching focusin (MockDOM-only activeElement shift).
+  navBtn2.focus()
+  assert.equal(win.dispatchKeyDown("Tab").defaultPrevented, true)
+  assert.equal(manager.getFocusedNode()?.stable_key, "v-btn")
+  footerBtn1.focus()
+  // Native-to-native Tab (footerBtn1 -> footerBtn2) must clear stale virtual focus and NOT call preventDefault.
+  const nativeTab2 = win.dispatchKeyDown("Tab")
+  assert.equal(nativeTab2.defaultPrevented, false)
+  assert.equal(manager.getFocusedNode(), null)
+
+  // Dispose removes all window and document listeners cleanly.
+  manager.dispose()
+  assert.equal(winListeners.get("keydown")?.size ?? 0, 0)
+  assert.equal(winListeners.get("scroll")?.size ?? 0, 0)
+  assert.equal(winListeners.get("resize")?.size ?? 0, 0)
+  assert.equal(winListeners.get("focus")?.size ?? 0, 0)
+  assert.equal(docListeners.get("focusin")?.size ?? 0, 0)
+})
+
+test("PR-06: two surfaces with identical stable_key isolate focus, actions, metrics, lookup, and Agent refs", async () => {
+  const { document, win } = createMockEnv({ width: 1200, height: 700 })
+  const root = document.createElement("div")
+  const canvasA = document.createElement("canvas")
+  canvasA.setAttribute("data-kova-node", "surface-a")
+  canvasA._rect = { left: 10, top: 10, right: 410, bottom: 210 }
+  canvasA.offsetWidth = 400
+  canvasA.offsetHeight = 200
+
+  const canvasB = document.createElement("canvas")
+  canvasB.setAttribute("data-kova-node", "surface-b")
+  canvasB._rect = { left: 500, top: 10, right: 900, bottom: 210 }
+  canvasB.offsetWidth = 400
+  canvasB.offsetHeight = 200
+
+  document.body.appendChild(root)
+  root.appendChild(canvasA)
+  root.appendChild(canvasB)
+
+  const actions = []
+  const state = { root, isHumanEditing: () => false, disposed: false }
+  const manager = createAccessibilityOverlay(state, {
+    active: true,
+    focusScopeRoot: root,
+    onAction(payload) {
+      actions.push(payload)
+    },
+  })
+
+  let includeA = true
+  manager.attach(canvasA, () => (includeA ? [
+    { stable_key: "btn-save", node_id: 10, virtual_id: 1, role: "Button", label: "Save A", bounds_in_surface: { x: 10, y: 20, w: 80, h: 30 } },
+    { stable_key: "only-a", node_id: 10, virtual_id: 2, role: "Button", label: "Only A", bounds_in_surface: { x: 100, y: 20, w: 80, h: 30 } },
+  ] : []))
+  manager.attach(canvasB, () => [
+    { stable_key: "btn-save", node_id: 20, virtual_id: 1, role: "Button", label: "Save B", bounds_in_surface: { x: 15, y: 25, w: 90, h: 34 } },
+  ])
+  const snap = manager.refresh()
+
+  // Metrics count all 3 nodes without overwriting colliding stable_key.
+  assert.equal(snap.length, 3)
+  assert.equal(manager.getMetrics().nodeCount, 3)
+
+  const entryA = snap.find(n => n.surface === canvasA && n.stable_key === "btn-save")
+  const entryB = snap.find(n => n.surface === canvasB && n.stable_key === "btn-save")
+  assert.ok(entryA && entryB)
+  assert.notEqual(entryA.surface_id, entryB.surface_id)
+  assert.notEqual(entryA.scoped_key, entryB.scoped_key)
+
+  // Bare ambiguous key is deterministically rejected; unique bare key and scoped/surface lookups succeed.
+  assert.equal(manager.getElementByKey("btn-save"), null)
+  assert.ok(manager.getElementByKey("only-a"))
+  const elA = manager.getElementByKey("btn-save", canvasA)
+  const elB = manager.getElementByKey("btn-save", canvasB)
+  assert.ok(elA && elB && elA !== elB)
+  assert.equal(manager.getElementByKey(entryA.scoped_key), elA)
+  assert.equal(manager.getElementByKey(entryB.scoped_key), elB)
+
+  assert.equal(manager.dispatchSemanticAction("btn-save", "click"), false)
+  assert.equal(actions.length, 0)
+  assert.equal(manager.dispatchSemanticAction(entryA.scoped_key, "click"), true)
+  assert.equal(manager.dispatchSemanticAction(entryB.scoped_key, "click"), true)
+  assert.equal(actions.length, 2)
+  assert.equal(actions[0].surface, canvasA)
+  assert.equal(actions[0].backend_node_id, encodeVirtualAxBackendId(10, 1))
+  assert.equal(actions[1].surface, canvasB)
+  assert.equal(actions[1].backend_node_id, encodeVirtualAxBackendId(20, 1))
+
+  // Tab traverses A's btn-save -> A's only-a -> B's btn-save with exact per-surface bounds.
+  const step1 = manager.stepFocus(false)
+  assert.equal(step1.fragment.surface, canvasA)
+  assert.equal(step1.fragment.stable_key, "btn-save")
+  assert.deepEqual(manager.getFocusRect(), { x: 20, y: 30, w: 80, h: 30 })
+
+  const step2 = manager.stepFocus(false)
+  assert.equal(step2.fragment.stable_key, "only-a")
+
+  const step3 = manager.stepFocus(false)
+  assert.equal(step3.fragment.surface, canvasB)
+  assert.equal(step3.fragment.stable_key, "btn-save")
+  assert.deepEqual(manager.getFocusRect(), { x: 515, y: 35, w: 90, h: 34 })
+
+  // Agent refs distinguish surfaces and remain stable; bare ambiguous key is rejected.
+  const adapter = createCanvasAgentAdapter(manager, { allow: () => true })
+  const agent = createAgent(state, adapter)
+  const agentSnap = await agent.invoke("snapshot")
+  const saveEntries = agentSnap.entries.filter(e => e.stable_key === "btn-save")
+  assert.equal(saveEntries.length, 2)
+  assert.notEqual(saveEntries[0].ref, saveEntries[1].ref)
+  assert.equal(saveEntries[0].ref, entryA.scoped_key)
+  assert.equal(saveEntries[1].ref, entryB.scoped_key)
+
+  const ambigAct = await agent.invoke("act", { steps: [{ ref: "btn-save", action: "click", args: [] }] })
+  assert.equal(ambigAct.ok, false)
+  assert.equal(ambigAct.failed_step.code, "ambiguous_ref")
+
+  const scopedActB = await agent.invoke("act", { steps: [{ ref: entryB.scoped_key, action: "click", args: [] }] })
+  assert.equal(scopedActB.ok, true)
+  assert.equal(actions.at(-1).surface, canvasB)
+  assert.equal(actions.at(-1).backend_node_id, encodeVirtualAxBackendId(20, 1))
+
+  // Removing focused node on canvasA clears focus (does not fall back to canvasB's same stable_key).
+  assert.equal(manager.dispatchSemanticAction(entryA.scoped_key, "focus"), true)
+  assert.equal(manager.getFocusedNode()?.surface, canvasA)
+  includeA = false
+  manager.refresh()
+  assert.equal(manager.getFocusedNode(), null)
+  assert.equal(manager.getFocusRect(), null)
+
+  // Surface B's ref stays stable even after Surface A's nodes disappear.
+  const agentSnapAfter = await agent.invoke("snapshot")
+  assert.equal(agentSnapAfter.entries.length, 1)
+  assert.equal(agentSnapAfter.entries[0].ref, entryB.scoped_key)
+
+  manager.dispose()
+})
+
+test("PR-06: action capability checks enforce disabled and focusable/clickable while preserving scrollIntoView across DOM, dispatch, and Agent paths", async () => {
+  const { document } = createMockEnv({ width: 800, height: 600 })
+  const root = document.createElement("div")
+  const canvas = document.createElement("canvas")
+  canvas._rect = { left: 0, top: 0, right: 800, bottom: 600 }
+  canvas.offsetWidth = 800
+  canvas.offsetHeight = 600
+  document.body.appendChild(root)
+  root.appendChild(canvas)
+
+  const dispatched = []
+  const state = { root, isHumanEditing: () => false, disposed: false }
+  const manager = createAccessibilityOverlay(state, {
+    active: true,
+    onAction(payload) {
+      dispatched.push({ key: payload.stable_key, action: payload.action })
+    },
+  })
+  manager.attach(canvas, () => [
+    { stable_key: "btn-locked", node_id: 1, virtual_id: 1, role: "Button", label: "Locked", flags: VAX_FLAG_DISABLED, bounds_in_surface: { x: 10, y: 10, w: 100, h: 30 } },
+    { stable_key: "hdr-static", node_id: 1, virtual_id: 2, role: "Heading", heading_level: 2, label: "Overview", bounds_in_surface: { x: 10, y: 50, w: 200, h: 24 } },
+  ])
+  manager.refresh()
+
+  // Direct dispatchSemanticAction capability checks.
+  assert.equal(manager.dispatchSemanticAction("btn-locked", "focus"), false)
+  assert.equal(manager.dispatchSemanticAction("btn-locked", "click"), false)
+  assert.equal(manager.dispatchSemanticAction("btn-locked", "scrollIntoView"), true)
+  assert.equal(manager.dispatchSemanticAction("hdr-static", "focus"), false)
+  assert.equal(manager.dispatchSemanticAction("hdr-static", "click"), false)
+  assert.equal(manager.dispatchSemanticAction("hdr-static", "scrollIntoView"), true)
+
+  // DOM overlay node listeners enforce the same capability checks.
+  const lockedEl = manager.getElementByKey("btn-locked")
+  const hdrEl = manager.getElementByKey("hdr-static")
+  lockedEl.focus()
+  lockedEl.click()
+  hdrEl.focus()
+  hdrEl.click()
+  assert.deepEqual(dispatched, [
+    { key: "btn-locked", action: "scrollIntoView" },
+    { key: "hdr-static", action: "scrollIntoView" },
+  ])
+  assert.equal(manager.getFocusedNode(), null)
+
+  // Both default dispatch path and custom onCommit path in Agent enforce capability checks identically.
+  let customCommitCalls = 0
+  const defaultAgent = createAgent(state, createCanvasAgentAdapter(manager, { allow: () => true }))
+  const customAgent = createAgent(state, createCanvasAgentAdapter(manager, {
+    allow: () => true,
+    onCommit() {
+      customCommitCalls++
+      return { committed: true }
+    },
+  }))
+
+  for (const ag of [defaultAgent, customAgent]) {
+    const rDisabledClick = await ag.invoke("act", { steps: [{ ref: "btn-locked", action: "click", args: [] }] })
+    assert.equal(rDisabledClick.ok, false)
+    assert.equal(rDisabledClick.failed_step.code, "action_failed")
+
+    const rDisabledFocus = await ag.invoke("act", { steps: [{ ref: "btn-locked", action: "focus", args: [] }] })
+    assert.equal(rDisabledFocus.ok, false)
+    assert.equal(rDisabledFocus.failed_step.code, "action_failed")
+
+    const rHeadingClick = await ag.invoke("act", { steps: [{ ref: "hdr-static", action: "click", args: [] }] })
+    assert.equal(rHeadingClick.ok, false)
+    assert.equal(rHeadingClick.failed_step.code, "action_failed")
+
+    const rHeadingFocus = await ag.invoke("act", { steps: [{ ref: "hdr-static", action: "focus", args: [] }] })
+    assert.equal(rHeadingFocus.ok, false)
+    assert.equal(rHeadingFocus.failed_step.code, "action_failed")
+
+    const rHeadingScroll = await ag.invoke("act", { steps: [{ ref: "hdr-static", action: "scrollIntoView", args: [] }] })
+    assert.equal(rHeadingScroll.ok, true)
+  }
+  assert.equal(customCommitCalls, 1, "custom onCommit must only run for the valid scrollIntoView action")
+
+  manager.dispose()
+})
+
+test("PR-06: Agent revalidates policy changes, target deletion/same-key recreation, and reads latest values on multi-step expect", async () => {
+  const { document } = createMockEnv({ width: 900, height: 600 })
+  const root = document.createElement("div")
+  const canvas = document.createElement("canvas")
+  canvas._rect = { left: 0, top: 0, right: 900, bottom: 600 }
+  canvas.offsetWidth = 900
+  canvas.offsetHeight = 600
+  document.body.appendChild(root)
+  root.appendChild(canvas)
+
+  let counter = 0
+  let step2Policy = "Allow"
+  let confirmNode = {
+    stable_key: "btn-action",
+    node_id: 5,
+    virtual_id: 1,
+    role: "Button",
+    label: "Deploy Staging",
+    policy_kind: "Confirm",
+    confirmation_prompt: "Deploy to staging?",
+    disabled: false,
+    bounds_in_surface: { x: 10, y: 10, w: 140, h: 36 },
+  }
+  let includeConfirmNode = true
+
+  const state = { root, isHumanEditing: () => false, disposed: false }
+  const manager = createAccessibilityOverlay(state, { active: true })
+  manager.attach(canvas, () => {
+    const list = [
+      {
+        stable_key: "btn-inc",
+        node_id: 5,
+        virtual_id: 10,
+        role: "Button",
+        label: "Increment",
+        policy_kind: "Allow",
+        bounds_in_surface: { x: 10, y: 60, w: 100, h: 32 },
+      },
+      {
+        stable_key: "status-count",
+        node_id: 5,
+        virtual_id: 11,
+        role: "Status",
+        label: "Count",
+        value: `count=${counter}`,
+        policy_kind: "Allow",
+        bounds_in_surface: { x: 120, y: 60, w: 120, h: 32 },
+      },
+      {
+        stable_key: "btn-step2",
+        node_id: 5,
+        virtual_id: 12,
+        role: "Button",
+        label: "Follow-up",
+        policy_kind: step2Policy,
+        bounds_in_surface: { x: 250, y: 60, w: 120, h: 32 },
+      },
+    ]
+    if (includeConfirmNode) list.push({ ...confirmNode })
+    return list
+  })
+  manager.refresh()
+
+  let onAllowHook = null
+  const committed = []
+  const adapter = createCanvasAgentAdapter(manager, {
+    async allow(req) {
+      if (req.reason === "confirm" && typeof onAllowHook === "function") {
+        await onAllowHook(req)
+      }
+      return true
+    },
+    onCommit(target, step) {
+      committed.push({ key: target.stable_key, action: step.action, backend_node_id: target.backend_node_id })
+      if (target.stable_key === "btn-inc") {
+        counter++
+        step2Policy = "Confirm"
+      }
+      return { committed: true }
+    },
+  })
+  const agent = createAgent(state, adapter)
+
+  // 1. Policy degrades Confirm -> Deny while waiting for approval.
+  onAllowHook = () => { confirmNode.policy_kind = "Deny" }
+  const rToDeny = await agent.invoke("act", { steps: [{ ref: "btn-action", action: "click", args: [] }] })
+  assert.equal(rToDeny.ok, false)
+  assert.equal(rToDeny.failed_step.code, "policy_denied")
+  assert.equal(committed.length, 0)
+
+  // 2. Policy degrades Confirm -> Hidden while waiting for approval.
+  confirmNode.policy_kind = "Confirm"
+  onAllowHook = () => { confirmNode.policy_kind = "Hidden" }
+  const rToHidden = await agent.invoke("act", { steps: [{ ref: "btn-action", action: "click", args: [] }] })
+  assert.equal(rToHidden.ok, false)
+  assert.ok(rToHidden.failed_step.code === "stale_ref" || rToHidden.failed_step.code === "target_not_found")
+  assert.equal(committed.length, 0)
+
+  // 3. Target becomes disabled while waiting for approval.
+  confirmNode.policy_kind = "Confirm"
+  onAllowHook = () => { confirmNode.disabled = true }
+  const rToDisabled = await agent.invoke("act", { steps: [{ ref: "btn-action", action: "click", args: [] }] })
+  assert.equal(rToDisabled.ok, false)
+  assert.equal(rToDisabled.failed_step.code, "action_failed")
+  assert.equal(committed.length, 0)
+
+  // 4. Confirmation prompt materially changes while waiting for approval.
+  confirmNode.disabled = false
+  confirmNode.confirmation_prompt = "Deploy to staging?"
+  onAllowHook = () => { confirmNode.confirmation_prompt = "Deploy to PRODUCTION?" }
+  const rPromptChanged = await agent.invoke("act", { steps: [{ ref: "btn-action", action: "click", args: [] }] })
+  assert.equal(rPromptChanged.ok, false)
+  assert.equal(rPromptChanged.failed_step.code, "approval_denied")
+  assert.equal(committed.length, 0)
+
+  // 5. Target deleted while waiting for approval.
+  confirmNode.confirmation_prompt = "Deploy to staging?"
+  onAllowHook = () => { includeConfirmNode = false }
+  const rDeleted = await agent.invoke("act", { steps: [{ ref: "btn-action", action: "click", args: [] }] })
+  assert.equal(rDeleted.ok, false)
+  assert.equal(rDeleted.failed_step.code, "stale_ref")
+  assert.equal(committed.length, 0)
+
+  // 6. Target deleted and recreated with the SAME stable_key & backend_node_id while waiting for approval.
+  includeConfirmNode = true
+  manager.refresh()
+  onAllowHook = () => {
+    includeConfirmNode = false
+    manager.refresh()
+    includeConfirmNode = true
+    manager.refresh()
+  }
+  const rRecreated = await agent.invoke("act", { steps: [{ ref: "btn-action", action: "click", args: [] }] })
+  assert.equal(rRecreated.ok, false)
+  assert.equal(rRecreated.failed_step.code, "stale_ref")
+  assert.equal(committed.length, 0)
+
+  // 7. Multi-step act: step 0 mutates state -> step 1 expect reads LATEST value; step 2 escalated Allow->Confirm is rejected.
+  onAllowHook = null
+  const rMulti = await agent.invoke("act", {
+    steps: [
+      { ref: "btn-inc", action: "click", args: [] },
+      { ref: "status-count", action: "expect", args: [] },
+    ],
+  })
+  assert.equal(rMulti.ok, true)
+  assert.equal(rMulti.values["status-count"], "count=1")
+
+  // Reset step2Policy to Allow, then step 0 flips it to Confirm before step 1 commits -> must reject with approval_denied.
+  step2Policy = "Allow"
+  const rEscalated = await agent.invoke("act", {
+    steps: [
+      { ref: "btn-inc", action: "click", args: [] },
+      { ref: "btn-step2", action: "click", args: [] },
+    ],
+  })
+  assert.equal(rEscalated.ok, false)
+  assert.equal(rEscalated.failed_step.index, 1)
+  assert.equal(rEscalated.failed_step.code, "approval_denied")
+
+  manager.dispose()
 })
