@@ -58,12 +58,12 @@ void premul_from_rgba(const uint8_t* rgba, uint32_t src_stride, uint8_t* bgra, i
 extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, uint32_t height, uint32_t stride,
     const uint8_t* tape_bytes, size_t tape_len, const float* anim_slots, size_t slot_count,
     const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) {
-    if (!rgba || width == 0 || height == 0 || stride < width * 4u || (!tape_bytes && tape_len > 0)) return false;
+    if (!rgba || !width || !height || width > uint32_t(INT32_MAX) || height > uint32_t(INT32_MAX) || width > stride / 4u || (!tape_bytes && tape_len > 0) || (!clip_rects && clip_count > 0)) return false;
     cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, int(width), int(height));
-    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) { cairo_surface_destroy(surf); return false; }
-    const int cstride = cairo_image_surface_get_stride(surf); uint8_t* cdata = cairo_image_surface_get_data(surf);
+    const int cstride = surf ? cairo_image_surface_get_stride(surf) : 0; uint8_t* cdata = surf ? cairo_image_surface_get_data(surf) : nullptr;
+    if (!surf || cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS || !cdata || cstride < 0 || uint32_t(cstride) < width * 4u) { if (surf) cairo_surface_destroy(surf); return false; }
     premul_from_rgba(rgba, stride, cdata, cstride, width, height); cairo_surface_mark_dirty(surf);
-    cairo_t* cr = cairo_create(surf); cairo_set_tolerance(cr, 0.01); if (clip_rects && clip_count > 0) { cairo_new_path(cr);
+    cairo_t* cr = cairo_create(surf); if (!cr || cairo_status(cr) != CAIRO_STATUS_SUCCESS) { if (cr) cairo_destroy(cr); cairo_surface_destroy(surf); return false; } cairo_set_tolerance(cr, 0.01); if (clip_rects && clip_count > 0) { cairo_new_path(cr);
         for (size_t i = 0; i < clip_count; ++i) cairo_rectangle(cr, clip_rects[i].x, clip_rects[i].y, clip_rects[i].w, clip_rects[i].h);
         cairo_clip(cr); }
     if (clear_clips) { cairo_save(cr); cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR); cairo_paint(cr); cairo_restore(cr); }
@@ -160,18 +160,18 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
             cairo_set_matrix(cr, &st.m); cairo_set_fill_rule(cr, CAIRO_FILL_RULE_WINDING);
             Paint ink{clamp_c(v + 2), nullptr, {}}; emit_draw(cr, false, ink, st.shadow);
             cairo_restore(cr); cairo_new_path(cr); cairo_append_path(cr, sv); cairo_path_destroy(sv); break; } case 28: {
-            uint32_t bw = 0, bh = 0; if (!rd_u32(p, end, bw) || !rd_u32(p, end, bh) || bw == 0 || bh == 0) { ok = false; break; }
-            const size_t nb = size_t(bw) * bh * 4u; if (size_t(end - p) < nb) { ok = false; break; } const uint8_t* px = p; p += nb;
+            uint32_t bw = 0, bh = 0; if (!rd_u32(p, end, bw) || !rd_u32(p, end, bh) || !bw || !bh || bw > uint32_t(INT32_MAX) / 4u || bh > uint32_t(INT32_MAX) || bw > size_t(end - p) / 4u / bh) { ok = false; break; }
+            const uint32_t bsrc_stride = bw * 4u; const size_t nb = size_t(bsrc_stride) * bh; const uint8_t* px = p; p += nb;
             if (!st.valid || v[2] <= 0 || v[3] <= 0) break;
             cairo_surface_t* bs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, int(bw), int(bh));
-            premul_from_rgba(px, bw * 4u, cairo_image_surface_get_data(bs), cairo_image_surface_get_stride(bs), bw, bh);
-            cairo_surface_mark_dirty(bs);
+            uint8_t* bdata = bs ? cairo_image_surface_get_data(bs) : nullptr; const int bstride = bs ? cairo_image_surface_get_stride(bs) : 0;
+            if (!bs || cairo_surface_status(bs) != CAIRO_STATUS_SUCCESS || !bdata || bstride < 0 || uint32_t(bstride) < bsrc_stride) { if (bs) cairo_surface_destroy(bs); ok = false; break; }
+            premul_from_rgba(px, bsrc_stride, bdata, bstride, bw, bh); cairo_surface_mark_dirty(bs);
+            cairo_pattern_t* pat = cairo_pattern_create_for_surface(bs); if (!pat || cairo_pattern_status(pat) != CAIRO_STATUS_SUCCESS) { if (pat) cairo_pattern_destroy(pat); cairo_surface_destroy(bs); ok = false; break; }
             cairo_path_t* sv = cairo_copy_path(cr); cairo_save(cr); cairo_new_path(cr); cairo_rectangle(cr, v[0], v[1], v[2], v[3]);
             cairo_translate(cr, v[0], v[1]); cairo_scale(cr, v[2] / bw, v[3] / bh); cairo_matrix_t bm; cairo_get_matrix(cr, &bm);
-            cairo_pattern_t* pat = cairo_pattern_create_for_surface(bs); cairo_pattern_set_extend(pat, CAIRO_EXTEND_PAD);
-            cairo_set_matrix(cr, &st.m); emit_draw(cr, false, st.fill, st.shadow, pat, &bm);
-            cairo_pattern_destroy(pat); cairo_surface_destroy(bs);
-            cairo_restore(cr); cairo_new_path(cr); cairo_append_path(cr, sv); cairo_path_destroy(sv); break; } case 29: {
+            cairo_pattern_set_extend(pat, CAIRO_EXTEND_PAD); cairo_set_matrix(cr, &st.m); emit_draw(cr, false, st.fill, st.shadow, pat, &bm);
+            cairo_pattern_destroy(pat); cairo_surface_destroy(bs); cairo_restore(cr); cairo_new_path(cr); cairo_append_path(cr, sv); cairo_path_destroy(sv); break; } case 29: {
             if (masks.size() >= 16) { ok = false; break; }
             masks.push_back({st, {}, stack.size()}); cairo_push_group(cr); cairo_reset_clip(cr); active_grad = &masks.back().pt;
             cairo_pattern_t* pat = cairo_pattern_create_linear(v[0], v[1], v[2], v[3]);
