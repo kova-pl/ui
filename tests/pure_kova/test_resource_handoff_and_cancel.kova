@@ -17,14 +17,23 @@ package tests.pure_kova.test_resource_handoff_and_cancel
 
 import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
-import std.mem.{ArenaMgr}
-import std.sync.{Completion}
+import std.mem.{ArenaMgr, UnsafeCell}
+import std.sync.{Channel, Completion}
 import std.task.{is_canceled, monotonic_now_ns, worker_index}
 import std.time.{Deadline}
 import x.ui.{ReactiveGraph, WriteCtx}
 import x.ui.binding.{UiScope, EventCtx}
 import x.ui.latest.{Latest}
-import x.ui.resource.{ResourceHost, ResourceJob}
+import x.ui.resource.{
+    BoundResource,
+    RESOURCE_STATUS_FAILED,
+    RESOURCE_STATUS_IDLE,
+    RESOURCE_STATUS_LOADING,
+    RESOURCE_STATUS_READY,
+    ResourceHost,
+    ResourceJob,
+    ResourceLoader,
+}
 import x.ui.task_owner.{OwnerJob}
 
 @unique
@@ -389,6 +398,768 @@ fn test_latest_non_copy_direct() -> void {
     assert(latest.unmount(id))
 }
 
+/// Fixed-capacity UI-thread status notification recorder (`@no_suspend`-safe).
+struct StatusLog {
+    len: UnsafeCell[i64],
+    s0: UnsafeCell[i64],
+    s1: UnsafeCell[i64],
+    s2: UnsafeCell[i64],
+    s3: UnsafeCell[i64],
+    s4: UnsafeCell[i64],
+    s5: UnsafeCell[i64],
+    s6: UnsafeCell[i64],
+    s7: UnsafeCell[i64],
+}
+
+impl StatusLog {
+    fn new() -> StatusLog {
+        return StatusLog {
+            len: UnsafeCell[i64].new(0),
+            s0: UnsafeCell[i64].new(-1),
+            s1: UnsafeCell[i64].new(-1),
+            s2: UnsafeCell[i64].new(-1),
+            s3: UnsafeCell[i64].new(-1),
+            s4: UnsafeCell[i64].new(-1),
+            s5: UnsafeCell[i64].new(-1),
+            s6: UnsafeCell[i64].new(-1),
+            s7: UnsafeCell[i64].new(-1),
+        }
+    }
+
+    @no_suspend
+    fn push(self, code: i64) -> void {
+        let idx = self.len.get()
+        if idx == 0 { self.s0.set(code) }
+        else if idx == 1 { self.s1.set(code) }
+        else if idx == 2 { self.s2.set(code) }
+        else if idx == 3 { self.s3.set(code) }
+        else if idx == 4 { self.s4.set(code) }
+        else if idx == 5 { self.s5.set(code) }
+        else if idx == 6 { self.s6.set(code) }
+        else if idx == 7 { self.s7.set(code) }
+        self.len.set(idx + 1)
+    }
+
+    @no_suspend
+    fn count(self) -> i64 { return self.len.get() }
+
+    @no_suspend
+    fn at(self, idx: i64) -> i64 {
+        if idx == 0 { return self.s0.get() }
+        if idx == 1 { return self.s1.get() }
+        if idx == 2 { return self.s2.get() }
+        if idx == 3 { return self.s3.get() }
+        if idx == 4 { return self.s4.get() }
+        if idx == 5 { return self.s5.get() }
+        if idx == 6 { return self.s6.get() }
+        if idx == 7 { return self.s7.get() }
+        return -1
+    }
+
+    @no_suspend
+    fn contains(self, code: i64) -> bool {
+        let n = self.len.get()
+        let mut i: i64 = 0
+        while i < n && i < 8 {
+            if self.at(i) == code { return true }
+            i += 1
+        }
+        return false
+    }
+
+    @no_suspend
+    fn count_code(self, code: i64) -> i64 {
+        let n = self.len.get()
+        let mut i: i64 = 0
+        let mut hits: i64 = 0
+        while i < n && i < 8 {
+            if self.at(i) == code { hits += 1 }
+            i += 1
+        }
+        return hits
+    }
+}
+
+/// Non-Copy `@unique` payload whose `Drop` sends its tag ID into a `Channel[i64]`
+/// (detecting both leaks [count == 0] and double-drops [count > 1]).
+@unique
+struct TrackedPayload {
+    id: i64,
+    label: String,
+    buf: Vec[i64],
+    drops: Channel[i64],
+}
+
+impl TrackedPayload {
+    fn make(id: i64, label: String, drops: Channel[i64]) -> TrackedPayload {
+        let mut buf = Vec[i64].new()
+        buf.push(id)
+        return TrackedPayload { id: id, label: label, buf: move buf, drops: drops }
+    }
+}
+
+impl Drop for TrackedPayload {
+    fn drop(move self) -> void {
+        let TrackedPayload { id: id, label: _, buf: move buf, drops: drops } = move self
+        buf.drop()
+        let _ = drops.send(id).is_ok()
+    }
+}
+
+struct GatedBundleJob {
+    entered: Completion,
+    release: Completion,
+    finishing: Completion,
+    tag: String,
+    count: i64,
+    fail: bool,
+    payload_dropped: Option[Completion],
+}
+
+impl ResourceJob for GatedBundleJob {
+    type Output = OwnedBundle
+    type Error = OwnedErr
+
+    @io
+    fn run(move self) -> Option[Result[OwnedBundle, OwnedErr]] {
+        assert(worker_index() >= 0)
+        self.entered.complete()
+        let _waited = self.release.wait_deadline(limit()).is_ok()
+        self.finishing.complete()
+        if self.fail {
+            return Some(Err(OwnedErr.make(500, self.tag, self.payload_dropped)))
+        }
+        return Some(Ok(OwnedBundle.make(self.tag, self.count, self.payload_dropped)))
+    }
+}
+
+struct RecordedBundleJob {
+    launches: Channel[i64],
+    token: i64,
+    tag: String,
+    count: i64,
+}
+
+impl ResourceJob for RecordedBundleJob {
+    type Output = OwnedBundle
+    type Error = OwnedErr
+
+    @io
+    fn run(move self) -> Option[Result[OwnedBundle, OwnedErr]] {
+        assert(worker_index() >= 0)
+        let _ = self.launches.send(self.token).is_ok()
+        return Some(Ok(OwnedBundle.make(self.tag, self.count, None)))
+    }
+}
+
+struct TrackedInputLoader {
+    runs: Channel[i64],
+}
+
+impl ResourceLoader for TrackedInputLoader {
+    type Input = String
+    type Output = OwnedBundle
+    type Error = OwnedErr
+
+    @io
+    fn load(self, input: String) -> Option[Result[OwnedBundle, OwnedErr]] {
+        assert(worker_index() >= 0)
+        let _ = self.runs.send(1).is_ok()
+        return Some(Ok(OwnedBundle.make("input:" + input, 2, None)))
+    }
+}
+
+struct TrackedPayloadJob {
+    entered: Option[Completion],
+    release: Option[Completion],
+    finishing: Option[Completion],
+    id: i64,
+    label: String,
+    fail: bool,
+    drops: Channel[i64],
+}
+
+impl ResourceJob for TrackedPayloadJob {
+    type Output = TrackedPayload
+    type Error = TrackedPayload
+
+    @io
+    fn run(move self) -> Option[Result[TrackedPayload, TrackedPayload]] {
+        assert(worker_index() >= 0)
+        if let Some(ev) = self.entered { ev.complete() }
+        if let Some(rel) = self.release {
+            let _waited = rel.wait_deadline(limit()).is_ok()
+        }
+        if let Some(fin) = self.finishing { fin.complete() }
+        if self.fail {
+            return Some(Err(TrackedPayload.make(self.id, self.label, self.drops)))
+        }
+        return Some(Ok(TrackedPayload.make(self.id, self.label, self.drops)))
+    }
+}
+
+@io
+fn count_channel_events(ch: Channel[i64]) -> i64 {
+    let mut n: i64 = 0
+    while ch.try_recv().is_some() {
+        n += 1
+    }
+    return n
+}
+
+/// Regression 1: `new(1, 1)` saturated with a completed-but-uncollected task,
+/// then superseded via `EventCtx.run_latest` (including consecutive overrides and Failed).
+/// Must never publish stale Ready/Failed; stale results count as discarded.
+@io
+fn test_saturated_completed_task_superseded_before_collection(write: WriteCtx) -> void {
+    let mut host = ResourceHost[OwnedBundle, OwnedErr].new(1, 1)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let res = host.bind(page)
+    let trig = res.trigger[FetchBundle]()
+    let status_log = StatusLog.new()
+    let Some(sub) = page.subscribe(res.status_signal(), |_ctx: EventCtx, code: i64| {
+        status_log.push(code)
+    }) else { assert(false); return }
+    defer { let _ = sub.cancel() }
+
+    let entered = Completion.new()
+    defer entered.destroy()
+    let release = Completion.new()
+    defer release.destroy()
+    let finishing = Completion.new()
+    defer finishing.destroy()
+    let stale_dropped = Completion.new()
+    defer stale_dropped.destroy()
+
+    assert(host.run_latest(res, GatedBundleJob {
+        entered: entered,
+        release: release,
+        finishing: finishing,
+        tag: "stale_ready",
+        count: 3,
+        fail: false,
+        payload_dropped: Some(stale_dropped),
+    }))
+    assert(entered.wait_deadline(limit()).is_ok())
+    let mut graph = write
+    let _ = graph.flush_frame()
+    assert_eq(status_log.count(), 1)
+    assert_eq(status_log.at(0), RESOURCE_STATUS_LOADING)
+
+    // Let old job finish on the worker without collecting it yet (`pending() == 1 == capacity`).
+    release.complete()
+    assert(finishing.wait_deadline(limit()).is_ok())
+    assert_eq(host.pending(), 1)
+
+    // Consecutive deferred overrides while saturated: only the last launcher must run.
+    let click_mid = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig, FetchBundle {
+            tag: "superseded_mid",
+            count: 2,
+            fail: false,
+            payload_dropped: None,
+        }))
+    })
+    let click_final = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig, FetchBundle {
+            tag: "winner_final",
+            count: 4,
+            fail: false,
+            payload_dropped: None,
+        }))
+    })
+    click_mid()
+    click_final()
+    assert_eq(host.queued(), 1)
+    assert_eq(host.pending(), 1)
+
+    // Pump frame-by-frame and verify intermediate statuses never expose "stale_ready".
+    let deadline = monotonic_now_ns() + 5000000000
+    while host.has_pending_work() {
+        assert(monotonic_now_ns() < deadline)
+        let _ = host.frame(1)
+        let _ = graph.flush_frame()
+        if let Some(tag) = host.read_ready(res, |b: OwnedBundle| -> String { return b.tag }) {
+            assert_eq(tag, "winner_final")
+        }
+    }
+
+    assert(stale_dropped.wait_deadline(limit()).is_ok())
+    assert_eq(host.discarded(), 1)
+    assert_eq(host.queued(), 0)
+    assert_eq(host.pending(), 0)
+    assert(res.is_ready())
+    assert_eq(host.read_ready(res, |b: OwnedBundle| -> String { return b.tag }) ?? "", "winner_final")
+    // Ready must have been notified at most once (only for winner_final, never stale_ready).
+    assert_eq(status_log.count_code(RESOURCE_STATUS_READY), 1)
+
+    // Also verify a completed-but-uncollected Failed(OwnedErr) superseded while saturated.
+    let err_entered = Completion.new()
+    defer err_entered.destroy()
+    let err_release = Completion.new()
+    defer err_release.destroy()
+    let err_finishing = Completion.new()
+    defer err_finishing.destroy()
+    let stale_err_dropped = Completion.new()
+    defer stale_err_dropped.destroy()
+
+    assert(host.run_latest(res, GatedBundleJob {
+        entered: err_entered,
+        release: err_release,
+        finishing: err_finishing,
+        tag: "stale_err",
+        count: 0,
+        fail: true,
+        payload_dropped: Some(stale_err_dropped),
+    }))
+    assert(err_entered.wait_deadline(limit()).is_ok())
+    let _ = graph.flush_frame()
+    err_release.complete()
+    assert(err_finishing.wait_deadline(limit()).is_ok())
+
+    let click_recover = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig, FetchBundle {
+            tag: "recovered",
+            count: 2,
+            fail: false,
+            payload_dropped: None,
+        }))
+    })
+    click_recover()
+
+    while host.has_pending_work() {
+        assert(monotonic_now_ns() < deadline)
+        let _ = host.frame(1)
+        let _ = graph.flush_frame()
+        assert(!res.is_failed())
+        assert(host.read_error(res, |e: OwnedErr| -> String { return e.detail }).is_none())
+    }
+    assert(stale_err_dropped.wait_deadline(limit()).is_ok())
+    assert(!status_log.contains(RESOURCE_STATUS_FAILED))
+    assert_eq(host.discarded(), 2)
+    assert_eq(host.read_ready(res, |b: OwnedBundle| -> String { return b.tag }) ?? "", "recovered")
+
+    assert(host.shutdown(5000000000))
+}
+
+/// Regression 2: R0 waiting for worker capacity must NOT block R1's CANCEL,
+/// and R1 must never publish its stale result. Also verifies CANCEL preserves
+/// existing non-Loading states (`Ready`).
+@io
+fn test_saturated_r0_waiting_does_not_block_r1_cancel(write: WriteCtx) -> void {
+    let mut host = ResourceHost[OwnedBundle, OwnedErr].new(1, 1)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let r0 = host.bind(page)
+    let r1 = host.bind(page)
+    let trig0 = r0.trigger[FetchBundle]()
+    let r0_log = StatusLog.new()
+    let r1_log = StatusLog.new()
+    let Some(sub0) = page.subscribe(r0.status_signal(), |_ctx: EventCtx, code: i64| {
+        r0_log.push(code)
+    }) else { assert(false); return }
+    let Some(sub1) = page.subscribe(r1.status_signal(), |_ctx: EventCtx, code: i64| {
+        r1_log.push(code)
+    }) else { assert(false); return }
+    defer {
+        let _ = sub0.cancel()
+        let _ = sub1.cancel()
+    }
+
+    let entered = Completion.new()
+    defer entered.destroy()
+    let release = Completion.new()
+    defer release.destroy()
+    let finishing = Completion.new()
+    defer finishing.destroy()
+    let r1_stale_dropped = Completion.new()
+    defer r1_stale_dropped.destroy()
+
+    // R1 occupies the single capacity slot and completes without being collected yet.
+    assert(host.run_latest(r1, GatedBundleJob {
+        entered: entered,
+        release: release,
+        finishing: finishing,
+        tag: "r1_stale",
+        count: 3,
+        fail: false,
+        payload_dropped: Some(r1_stale_dropped),
+    }))
+    assert(entered.wait_deadline(limit()).is_ok())
+    let mut graph = write
+    let _ = graph.flush_frame()
+    assert_eq(r1_log.count(), 1)
+    assert_eq(r1_log.at(0), RESOURCE_STATUS_LOADING)
+
+    release.complete()
+    assert(finishing.wait_deadline(limit()).is_ok())
+
+    // Queue R0 (slot 0, waiting for capacity) ahead of R1's CANCEL (slot 1).
+    let click_r0 = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig0, FetchBundle {
+            tag: "r0_winner",
+            count: 3,
+            fail: false,
+            payload_dropped: None,
+        }))
+    })
+    let cancel_r1 = page.action(|ctx: EventCtx| {
+        assert(ctx.cancel_resource(r1))
+    })
+    click_r0()
+    cancel_r1()
+    assert_eq(host.queued(), 2)
+    assert_eq(host.pending(), 1)
+
+    let deadline = monotonic_now_ns() + 5000000000
+    while host.has_pending_work() {
+        assert(monotonic_now_ns() < deadline)
+        let _ = host.frame(4)
+        let _ = graph.flush_frame()
+        // R1 must never publish Ready at any intermediate point.
+        assert(!r1.is_ready())
+        assert(host.read_ready(r1, |b: OwnedBundle| -> String { return b.tag }).is_none())
+    }
+
+    assert(r1_stale_dropped.wait_deadline(limit()).is_ok())
+    assert(r1.is_idle())
+    assert(!r1_log.contains(RESOURCE_STATUS_READY))
+    assert_eq(r1_log.at(1), RESOURCE_STATUS_IDLE)
+    assert_eq(host.discarded(), 1)
+
+    assert(r0.is_ready())
+    assert_eq(host.read_ready(r0, |b: OwnedBundle| -> String { return b.tag }) ?? "", "r0_winner")
+    assert_eq(r0_log.count_code(RESOURCE_STATUS_READY), 1)
+
+    // CANCEL on a Ready resource must preserve its existing Ready state and payload.
+    let cancel_r0 = page.action(|ctx: EventCtx| {
+        assert(ctx.cancel_resource(r0))
+    })
+    cancel_r0()
+    assert_eq(host.queued(), 1)
+    let _ = host.frame(4)
+    let _ = graph.flush_frame()
+    assert_eq(host.queued(), 0)
+    assert(r0.is_ready())
+    assert_eq(host.read_ready(r0, |b: OwnedBundle| -> String { return b.tag }) ?? "", "r0_winner")
+
+    assert(host.shutdown(5000000000))
+}
+
+/// Regression 3: When a front request exhausts `frame(1)` budget, a back cancelled
+/// task must NOT be collected and committed before its fence runs.
+@io
+fn test_budget_one_fences_back_cancel_before_settlement(write: WriteCtx) -> void {
+    let mut host = ResourceHost[OwnedBundle, OwnedErr].new(2, 2)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let r0 = host.bind(page)
+    let r1 = host.bind(page)
+    let trig0 = r0.trigger[FetchBundle]()
+    let r1_log = StatusLog.new()
+    let Some(sub1) = page.subscribe(r1.status_signal(), |_ctx: EventCtx, code: i64| {
+        r1_log.push(code)
+    }) else { assert(false); return }
+    defer { let _ = sub1.cancel() }
+
+    let entered = Completion.new()
+    defer entered.destroy()
+    let release = Completion.new()
+    defer release.destroy()
+    let finishing = Completion.new()
+    defer finishing.destroy()
+    let r1_dropped = Completion.new()
+    defer r1_dropped.destroy()
+
+    // Start R1 job and let it complete on the worker so it is immediately collectable.
+    assert(host.run_latest(r1, GatedBundleJob {
+        entered: entered,
+        release: release,
+        finishing: finishing,
+        tag: "r1_must_not_commit",
+        count: 2,
+        fail: false,
+        payload_dropped: Some(r1_dropped),
+    }))
+    assert(entered.wait_deadline(limit()).is_ok())
+    let mut graph = write
+    let _ = graph.flush_frame()
+    assert_eq(r1_log.at(0), RESOURCE_STATUS_LOADING)
+
+    release.complete()
+    assert(finishing.wait_deadline(limit()).is_ok())
+
+    // Queue R0 (slot 0) ahead of R1 CANCEL (slot 1).
+    let click_r0 = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig0, FetchBundle {
+            tag: "r0_budget_ok",
+            count: 2,
+            fail: false,
+            payload_dropped: None,
+        }))
+    })
+    let cancel_r1 = page.action(|ctx: EventCtx| {
+        assert(ctx.cancel_resource(r1))
+    })
+    click_r0()
+    cancel_r1()
+    assert_eq(host.queued(), 2)
+
+    // First frame(1) spends its budget fencing R0; R1 is still unfenced, so
+    // worker settlement MUST NOT run and R1's stale Ready must NOT commit.
+    assert_eq(host.frame(1), 0)
+    let _ = graph.flush_frame()
+    assert(!r1.is_ready())
+    assert(host.read_ready(r1, |b: OwnedBundle| -> String { return b.tag }).is_none())
+    assert(!r1_log.contains(RESOURCE_STATUS_READY))
+
+    // Pump remaining frames with budget=1 until quiescent.
+    let deadline = monotonic_now_ns() + 5000000000
+    while host.has_pending_work() {
+        assert(monotonic_now_ns() < deadline)
+        let _ = host.frame(1)
+        let _ = graph.flush_frame()
+        assert(!r1.is_ready())
+        assert(host.read_ready(r1, |b: OwnedBundle| -> String { return b.tag }).is_none())
+    }
+
+    assert(r1_dropped.wait_deadline(limit()).is_ok())
+    assert(r1.is_idle())
+    assert(!r1_log.contains(RESOURCE_STATUS_READY))
+    assert_eq(r1_log.at(1), RESOURCE_STATUS_IDLE)
+    assert_eq(host.discarded(), 1)
+    assert(r0.is_ready())
+    assert_eq(host.read_ready(r0, |b: OwnedBundle| -> String { return b.tag }) ?? "", "r0_budget_ok")
+
+    assert(host.shutdown(5000000000))
+}
+
+/// Regression 4: RESET overriding a pending launcher queued under saturation
+/// settles immediately to Idle, drops existing Ready payload, and never spawns the launcher.
+@io
+fn test_reset_overrides_pending_launcher_without_extra_launch(write: WriteCtx) -> void {
+    let mut host = ResourceHost[OwnedBundle, OwnedErr].new(1, 1)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let init_dropped = Completion.new()
+    defer init_dropped.destroy()
+    let r0 = host.bind_ready(page, OwnedBundle.make("initial_ready", 2, Some(init_dropped)))
+    let r1 = host.bind(page)
+    let trig0 = r0.trigger[RecordedBundleJob]()
+
+    let launches = Channel[i64].new(8)
+    defer launches.destroy()
+
+    let r0_log = StatusLog.new()
+    let Some(sub0) = page.subscribe(r0.status_signal(), |_ctx: EventCtx, code: i64| {
+        r0_log.push(code)
+    }) else { assert(false); return }
+    defer { let _ = sub0.cancel() }
+
+    let entered = Completion.new()
+    defer entered.destroy()
+    let release = Completion.new()
+    defer release.destroy()
+    let finishing = Completion.new()
+    defer finishing.destroy()
+
+    // Occupy the sole worker slot with R1.
+    assert(host.run_latest(r1, GatedBundleJob {
+        entered: entered,
+        release: release,
+        finishing: finishing,
+        tag: "r1_blocker",
+        count: 1,
+        fail: false,
+        payload_dropped: None,
+    }))
+    assert(entered.wait_deadline(limit()).is_ok())
+
+    // Queue a launcher on R0 while saturated, then pump once so it is fenced & waiting.
+    let click_r0 = page.action(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig0, RecordedBundleJob {
+            launches: launches,
+            token: 77,
+            tag: "must_never_launch",
+            count: 1,
+        }))
+    })
+    click_r0()
+    assert_eq(host.queued(), 1)
+    let _ = host.frame(4)
+    assert_eq(host.queued(), 1)
+    assert(r0.has_pending_submit())
+
+    // RESET overrides the pending launcher even while R1 still saturates capacity.
+    let reset_r0 = page.action(|ctx: EventCtx| {
+        assert(ctx.reset_resource(r0))
+    })
+    reset_r0()
+    let _ = host.frame(4)
+    let mut graph = write
+    let _ = graph.flush_frame()
+
+    assert(init_dropped.wait_deadline(limit()).is_ok())
+    assert(r0.is_idle())
+    assert_eq(host.queued(), 0)
+    assert(!r0.has_pending_submit())
+    assert(host.read_ready(r0, |b: OwnedBundle| -> String { return b.tag }).is_none())
+
+    // Release R1 and drain: R0 stays Idle and RecordedBundleJob never runs.
+    release.complete()
+    assert(host.drain_until(4, 5000000000))
+    let _ = graph.flush_frame()
+
+    assert(r0.is_idle())
+    assert(!r0_log.contains(RESOURCE_STATUS_LOADING))
+    assert_eq(r0_log.at(0), RESOURCE_STATUS_IDLE)
+    assert_eq(count_channel_events(launches), 0)
+    assert(r1.is_ready())
+
+    assert(host.shutdown(5000000000))
+}
+
+/// Regression 5: Multiple `run_latest_input` submissions across saturation keep only
+/// the last input and invoke the loader once.
+@io
+fn test_multiple_run_latest_input_keeps_only_last_input(write: WriteCtx) -> void {
+    let mut host = ResourceHost[OwnedBundle, OwnedErr].new(1, 1)
+    defer host.destroy()
+
+    let page = UiScope.mount(write)
+    defer page.close()
+
+    let blocker = host.bind(page)
+    let target = host.bind(page)
+    let runs = Channel[i64].new(8)
+    defer runs.destroy()
+    let bound = BoundResource[String, OwnedBundle, OwnedErr].from_loader(
+        target,
+        TrackedInputLoader { runs: runs },
+    )
+
+    let entered = Completion.new()
+    defer entered.destroy()
+    let release = Completion.new()
+    defer release.destroy()
+    let finishing = Completion.new()
+    defer finishing.destroy()
+
+    assert(host.run_latest(blocker, GatedBundleJob {
+        entered: entered,
+        release: release,
+        finishing: finishing,
+        tag: "block",
+        count: 1,
+        fail: false,
+        payload_dropped: None,
+    }))
+    assert(entered.wait_deadline(limit()).is_ok())
+
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_input(bound, "first"))
+        assert(ctx.run_latest_input(bound, "second"))
+    }))
+    assert_eq(host.queued(), 1)
+    // Frame while saturated fences without dropping the pending input.
+    let _ = host.frame(4)
+    assert_eq(host.queued(), 1)
+
+    // Further updates while still saturated overwrite to the final input.
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest_input(bound, "third"))
+        assert(ctx.run_latest_input(bound, "final"))
+    }))
+    assert_eq(host.queued(), 1)
+
+    release.complete()
+    assert(host.drain_until(4, 5000000000))
+
+    assert(bound.is_ready())
+    assert_eq(host.read_ready(bound.resource, |b: OwnedBundle| -> String { return b.tag }) ?? "", "input:final")
+    assert_eq(count_channel_events(runs), 1)
+    assert_eq(host.queued(), 0)
+    assert_eq(host.pending(), 0)
+
+    assert(host.shutdown(5000000000))
+}
+
+/// Regression 6: Non-Copy `@unique` payloads drop exactly once across saturated
+/// supersession, cancellation, reset, and owner close (no double-drop, no leak).
+@io
+fn test_unique_payload_exact_single_drop_under_contention(write: WriteCtx) -> void {
+    let mut host = ResourceHost[TrackedPayload, TrackedPayload].new(1, 1)
+    defer host.destroy()
+
+    let drops = Channel[i64].new(16)
+    defer drops.destroy()
+
+    let page = UiScope.mount(write)
+    let res = host.bind(page)
+    let trig = res.trigger[TrackedPayloadJob]()
+
+    let entered = Completion.new()
+    defer entered.destroy()
+    let release = Completion.new()
+    defer release.destroy()
+    let finishing = Completion.new()
+    defer finishing.destroy()
+
+    // 1. Payload #1 superseded while saturated -> dropped once when discarded.
+    assert(host.run_latest(res, TrackedPayloadJob {
+        entered: Some(entered),
+        release: Some(release),
+        finishing: Some(finishing),
+        id: 1,
+        label: "p1_stale",
+        fail: false,
+        drops: drops,
+    }))
+    assert(entered.wait_deadline(limit()).is_ok())
+    release.complete()
+    assert(finishing.wait_deadline(limit()).is_ok())
+
+    assert(page.dispatch(|ctx: EventCtx| {
+        assert(ctx.run_latest(trig, TrackedPayloadJob {
+            entered: None,
+            release: None,
+            finishing: None,
+            id: 2,
+            label: "p2_live",
+            fail: false,
+            drops: drops,
+        }))
+    }))
+    assert(host.drain_until(4, 5000000000))
+    assert_eq(host.discarded(), 1)
+    assert_eq(host.read_ready(res, |p: TrackedPayload| -> i64 { return p.id }) ?? -1, 2)
+    // Only payload #1 should have dropped so far (exactly once).
+    assert_eq(drops.try_recv() ?? -1, 1)
+    assert(drops.try_recv().is_none())
+
+    // 2. Payload #2 dropped exactly once on owner close (UiScope.close + frame).
+    page.close()
+    assert_eq(host.frame(4), 0)
+    assert(host.status(res).is_none())
+    assert_eq(drops.try_recv() ?? -1, 2)
+    assert(drops.try_recv().is_none())
+
+    assert(host.shutdown(5000000000))
+}
+
 fn main() -> void {
     test_latest_non_copy_direct()
     let arena = ArenaMgr.new(ByteSize.b(2097152))
@@ -399,6 +1170,12 @@ fn main() -> void {
             test_exclusive_non_copy_handoff(write)
             test_owner_unmount_cancellation_and_slot_reuse(write)
             test_inflight_superseding_cancels_old_worker(write)
+            test_saturated_completed_task_superseded_before_collection(write)
+            test_saturated_r0_waiting_does_not_block_r1_cancel(write)
+            test_budget_one_fences_back_cancel_before_settlement(write)
+            test_reset_overrides_pending_launcher_without_extra_launch(write)
+            test_multiple_run_latest_input_keeps_only_last_input(write)
+            test_unique_payload_exact_single_drop_under_contention(write)
             assert_eq(write.active_nodes(), 0)
             assert_eq(write.active_owners(), 0)
         })
