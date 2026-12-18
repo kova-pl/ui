@@ -333,3 +333,106 @@ test("compiled freestanding SceneCore + RenderTape Wasm module has zero env/wasi
     assert.equal(submittedFrames[i].ops[3].opcode, OP_FILL)
   }
 })
+
+test("overflowing u32 slice lengths and element-stride multiplications fail closed without RangeError or partial writes", () => {
+  const memory = new WebAssembly.Memory({initial: 1, maximum: 4})
+  const mem = createWasmMemoryBridge(() => memory)
+  const U32_WRAP_ZERO = 0x1_0000_0000
+  const U32_WRAP_FOUR = 0x1_0000_0004
+  const F32_WRAP_ZERO = 0x4000_0000 // 0x4000_0000 * 4 === 0x1_0000_0000
+  const F32_WRAP_ONE = 0x4000_0001 // 0x4000_0001 * 4 === 0x1_0000_0004
+  const CELL_WRAP_OVER = 153_391_690 // 153_391_690 * 28 === 0x1_0000_0018
+
+  // 1. Byte lengths exceeding u32 range are rejected before any narrowing
+  for (const badLen of [U32_WRAP_ZERO, U32_WRAP_FOUR, 0x2_0000_0000, Number.MAX_SAFE_INTEGER]) {
+    const s = validateLinearSlice(memory, 64, badLen)
+    assert.equal(s.ok, false)
+    assert.equal(s.code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+
+    const rBytes = mem.readBytesCopy(64, badLen)
+    assert.equal(rBytes.ok, false)
+    assert.equal(rBytes.code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+
+    const rUtf8 = mem.readUtf8(64, badLen)
+    assert.equal(rUtf8.ok, false)
+    assert.equal(rUtf8.code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+
+    const rTape = mem.readRenderTape(64, badLen)
+    assert.equal(rTape.ok, false)
+    assert.equal(rTape.code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+  }
+
+  // 2. 4-byte element array multiplication overflow (f32 & u32) fails closed with no RangeError
+  for (const badCount of [F32_WRAP_ZERO, F32_WRAP_ONE, Number.MAX_SAFE_INTEGER]) {
+    const rF32 = mem.readF32ArrayCopy(64, badCount)
+    assert.equal(rF32.ok, false)
+    assert.equal(rF32.code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+
+    const rU32 = mem.readU32ArrayCopy(64, badCount)
+    assert.equal(rU32.ok, false)
+    assert.equal(rU32.code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+  }
+
+  // 3. 28-byte ShapedCell multiplication overflow fails closed with no RangeError
+  for (const badCells of [CELL_WRAP_OVER, 0x1000_0000, Number.MAX_SAFE_INTEGER]) {
+    const rCells = mem.readShapedCells(64, badCells)
+    assert.equal(rCells.ok, false)
+    assert.equal(rCells.code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+  }
+
+  // 4. Null pointer + genuine zero length vs. null pointer + non-zero / overflowing length,
+  //    and Wasm signed i32 pointer conversion semantics
+  assert.equal(validateLinearSlice(memory, 0, 0).ok, true)
+  assert.deepEqual(mem.readBytesCopy(0, 0), {ok: true, code: 0, bytes: new Uint8Array(0)})
+  assert.deepEqual(mem.readF32ArrayCopy(0, 0), {ok: true, code: 0, values: new Float32Array(0)})
+  assert.deepEqual(mem.readU32ArrayCopy(0, 0), {ok: true, code: 0, values: new Uint32Array(0)})
+  assert.deepEqual(mem.readShapedCells(0, 0), {ok: true, code: 0, cells: []})
+  assert.deepEqual(mem.writeBytes(0, new Uint8Array(0), 0), {ok: true, code: 0, written: 0})
+  assert.deepEqual(mem.writeF32Array(0, 0, []), {ok: true, code: 0, written: 0})
+  assert.deepEqual(mem.writeShapedCells(0, 0, []), {ok: true, code: 0, written: 0})
+
+  assert.equal(validateLinearSlice(memory, 0, 4).code, WEB_PAL_ERR_INVALID_ARG)
+  assert.equal(validateLinearSlice(memory, 0, U32_WRAP_ZERO).ok, false)
+  assert.equal(validateLinearSlice(memory, 0, U32_WRAP_ZERO).code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+  assert.equal(validateLinearSlice(memory, -1, 0).code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+  assert.equal(validateLinearSlice(memory, -0x8000_0000, 4).code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+  assert.equal(validateLinearSlice(memory, 0x1_0000_0040, 4).code, WEB_PAL_ERR_INVALID_ARG)
+
+  // 5. Failed writes leave target linear memory completely unchanged (no partial writes)
+  const sentinelPtr = 1024
+  const sentinelLen = 64
+  const sentinel = new Uint8Array(sentinelLen).fill(0x5a)
+  assert.equal(mem.writeBytes(sentinelPtr, sentinel, sentinelLen).ok, true)
+
+  const sampleCells = [
+    {glyphId: 7, clusterStart: 0, clusterEnd: 1, advanceX: 8, offsetX: 0, offsetY: 0, flags: 0},
+    {glyphId: 8, clusterStart: 1, clusterEnd: 2, advanceX: 8, offsetX: 0, offsetY: 0, flags: 0},
+  ]
+
+  assert.equal(mem.writeBytes(sentinelPtr, new Uint8Array([1, 2, 3, 4]), U32_WRAP_FOUR).code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+  assert.equal(mem.writeF32Array(sentinelPtr, F32_WRAP_ZERO, [1.5, 2.5]).code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+  assert.equal(mem.writeF32Array(sentinelPtr, F32_WRAP_ONE, [1.5, 2.5]).code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+  assert.equal(mem.writeShapedCells(sentinelPtr, CELL_WRAP_OVER * SHAPED_CELL_BYTES, sampleCells).code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+  assert.equal(mem.writeFontGridMetrics(sentinelPtr, U32_WRAP_ZERO + FONT_GRID_METRICS_BYTES, {cellWidth: 9}).code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+
+  assert.deepEqual(new Uint8Array(memory.buffer, sentinelPtr, sentinelLen), sentinel)
+
+  // Tail-of-memory partial-write guard
+  const tailPtr = memory.buffer.byteLength - 4
+  const tailSentinel = new Uint8Array([0xa1, 0xb2, 0xc3, 0xd4])
+  assert.equal(mem.writeBytes(tailPtr, tailSentinel, 4).ok, true)
+  assert.equal(mem.writeF32Array(tailPtr, 2, [1.0, 2.0]).code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+  assert.equal(mem.writeShapedCells(tailPtr, SHAPED_CELL_BYTES, [sampleCells[0]]).code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+  assert.deepEqual(new Uint8Array(memory.buffer, tailPtr, 4), tailSentinel)
+
+  // 6. Re-acquire valid ArrayBuffer after memory.grow while still rejecting overflowing lengths
+  const detachedBuf = memory.buffer
+  memory.grow(1)
+  assert.equal(detachedBuf.byteLength, 0)
+  const grownPtr = 65536 + 128
+  assert.equal(validateLinearSlice(memory, grownPtr, U32_WRAP_ZERO).code, WEB_PAL_ERR_OUT_OF_BOUNDS)
+  assert.equal(mem.writeF32Array(grownPtr, 2, [3.25, -4.5]).ok, true)
+  const grownRead = mem.readF32ArrayCopy(grownPtr, 2)
+  assert.equal(grownRead.ok, true)
+  assert.deepEqual([...grownRead.values], [3.25, -4.5])
+})
