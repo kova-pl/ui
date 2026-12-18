@@ -258,6 +258,249 @@ void test_surface_slots_and_2d_compositor() {
     kova_ui_host_destroy(host);
 }
 
+
+/* PR-02 (R5-2): Atlas Packing Bounds (Oversized + Exhausted Space) & Cache Hit Preservation */
+void test_glyph_atlas_packing_bounds_and_cache() {
+    kova_glyph_atlas_t* atlas = kova_glyph_atlas_create(64, 64);
+    check(atlas != nullptr, "create 64x64 glyph atlas");
+
+    // 1. Oversized unpackable glyphs must not publish invalid rects or mutate shelf/upload state,
+    //    while preserving positive horizontal advances for text layout.
+    std::array<kova_shaped_glyph_c_t, 8> big_glyphs{};
+    const size_t nbig = kova_glyph_atlas_shape_run(
+        atlas, "sans-serif", 96.0f, 1.0f, "MW", 2, big_glyphs.data(), big_glyphs.size());
+    check(nbig >= 1, "oversized run still shapes glyphs");
+    for (size_t i = 0; i < nbig; ++i) {
+        check(big_glyphs[i].x_advance > 0.0f, "oversized glyph preserves positive advance");
+        check(big_glyphs[i].atlas_w == 0 && big_glyphs[i].atlas_h == 0 &&
+                  big_glyphs[i].atlas_x == 0 && big_glyphs[i].atlas_y == 0,
+              "oversized unpackable glyph publishes empty atlas rect");
+    }
+    kova_glyph_atlas_stats_c_t st0{};
+    kova_glyph_atlas_get_stats(atlas, &st0);
+    check(st0.cache_misses == 0 && st0.upload_epoch == 0,
+          "failed oversized packing does not increment misses or upload_epoch");
+
+    // 2. Normal packing after failed oversized pack still succeeds, stays in-bounds, and hits cache on repeat.
+    std::array<kova_shaped_glyph_c_t, 16> ok_glyphs{};
+    const size_t nok1 = kova_glyph_atlas_shape_run(
+        atlas, "monospace", 12.0f, 1.0f, "Kova", 4, ok_glyphs.data(), ok_glyphs.size());
+    check(nok1 >= 4, "normal run shapes after oversized failure");
+    uint32_t packed_ok = 0;
+    for (size_t i = 0; i < nok1; ++i) {
+        check(ok_glyphs[i].x_advance > 0.0f, "normal glyph positive advance");
+        if (ok_glyphs[i].atlas_w > 0 || ok_glyphs[i].atlas_h > 0) {
+            check(ok_glyphs[i].atlas_w > 0 && ok_glyphs[i].atlas_h > 0 &&
+                      ok_glyphs[i].atlas_x + ok_glyphs[i].atlas_w <= 64u &&
+                      ok_glyphs[i].atlas_y + ok_glyphs[i].atlas_h <= 64u,
+                  "packed glyph rect lies strictly inside 64x64 atlas");
+            packed_ok += 1;
+        }
+    }
+    check(packed_ok >= 4, "normal glyphs pack cleanly into 64x64 atlas");
+    kova_glyph_atlas_stats_c_t st1{};
+    kova_glyph_atlas_get_stats(atlas, &st1);
+    check(st1.cache_misses > 0 && st1.upload_epoch > 0, "normal glyphs populate atlas");
+
+    const size_t nok2 = kova_glyph_atlas_shape_run(
+        atlas, "monospace", 12.0f, 1.0f, "Kova", 4, ok_glyphs.data(), ok_glyphs.size());
+    check(nok2 == nok1, "repeat run count matches");
+    kova_glyph_atlas_stats_c_t st2{};
+    kova_glyph_atlas_get_stats(atlas, &st2);
+    check(st2.upload_epoch == st1.upload_epoch && st2.cache_hits > st1.cache_hits,
+          "repeat run hits atlas cache with zero redundant uploads");
+
+    // 3. Exhaust remaining 64x64 atlas capacity: all published rects stay in-bounds and overflowed glyphs stay empty.
+    const std::string_view full_text =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()";
+    std::array<kova_shaped_glyph_c_t, 96> fill_glyphs{};
+    const size_t nfill = kova_glyph_atlas_shape_run(
+        atlas, "sans-serif", 16.0f, 1.0f, full_text.data(), full_text.size(),
+        fill_glyphs.data(), fill_glyphs.size());
+    check(nfill >= full_text.size(), "atlas exhaustion run shapes all characters");
+    uint32_t overflow_empty = 0;
+    for (size_t i = 0; i < nfill; ++i) {
+        check(fill_glyphs[i].x_advance > 0.0f, "exhausted-atlas glyph preserves advance");
+        if (fill_glyphs[i].atlas_w == 0 && fill_glyphs[i].atlas_h == 0) {
+            check(fill_glyphs[i].atlas_x == 0 && fill_glyphs[i].atlas_y == 0,
+                  "unpacked glyph has zeroed atlas origin");
+            overflow_empty += 1;
+        } else {
+            check(fill_glyphs[i].atlas_w > 0 && fill_glyphs[i].atlas_h > 0 &&
+                      fill_glyphs[i].atlas_x + fill_glyphs[i].atlas_w <= 64u &&
+                      fill_glyphs[i].atlas_y + fill_glyphs[i].atlas_h <= 64u,
+                  "every packed glyph rect stays inside 64x64 atlas");
+        }
+    }
+    check(overflow_empty > 0, "64x64 atlas exercises remaining-space exhaustion");
+
+    // Rendering an oversized unpackable run onto a texture must succeed cleanly without OOB reads.
+    kova_ui_host_t* host = kova_ui_host_create(128.0f, 128.0f);
+    kova_gpu_device_t* dev = kova_gpu_device_create_for_host(host);
+    kova_gpu_texture_handle_c_t tex{};
+    check(kova_gpu_texture_create(dev, 128, 128, &tex), "create scratch texture for oversized glyph draw");
+    check(kova_gpu_clear_texture(dev, tex, {16, 16, 20, 255}), "clear scratch texture");
+    check(kova_render_2d_draw_glyph_run(dev, tex, atlas, "sans-serif", 96.0f, 8.0f, 96.0f, "MW", 2,
+                                        {255, 255, 255, 255}),
+          "draw oversized unpackable run without OOB");
+
+    kova_gpu_device_destroy(dev);
+    kova_ui_host_destroy(host);
+    kova_glyph_atlas_destroy(atlas);
+}
+
+/* PR-02 (R5-2): MonoGrid Ring Addressing, Geometry Changes, Seam Draws & Negative-Bearing Clipping */
+void test_mono_grid_ring_addressing_and_negative_bearing() {
+    constexpr uint32_t kCols = 16;
+    constexpr uint32_t kRows = 8;
+    constexpr uint32_t kW = 160;
+    constexpr uint32_t kH = 128;
+    constexpr uint32_t kBg = 0x12161EFFu;
+
+    kova_ui_host_t* host = kova_ui_host_create(static_cast<float>(kW), static_cast<float>(kH));
+    kova_gpu_device_t* dev = kova_gpu_device_create_for_host(host);
+    kova_pal_mono_font_t* font = kova_pal_mono_font_create("monospace", 14.0f, 1.0f);
+    check(host != nullptr && dev != nullptr && font != nullptr, "create host, device, mono font");
+
+    kova_gpu_texture_handle_c_t tex_inc{}, tex_ref{};
+    check(kova_gpu_texture_create(dev, kW, kH, &tex_inc) && kova_gpu_texture_create(dev, kW, kH, &tex_ref),
+          "create incremental and reference textures");
+
+    auto make_row_content = [](uint16_t row, uint32_t content_id,
+                               std::vector<kova_mono_bg_span_c_t>& spans,
+                               std::vector<kova_mono_glyph_inst_c_t>& glyphs) {
+        const uint32_t span_col =
+            ((0x30u + (content_id * 29u) % 160u) << 24) |
+            ((0x40u + (content_id * 53u) % 160u) << 16) |
+            ((0x50u + (content_id * 71u) % 160u) << 8) | 0xFFu;
+        spans.push_back({row, 0, 10, 0, span_col, 0.0f});
+        spans.push_back({row, 10, 5, 1, 0xC84060A0u, 4.0f});
+        // First-column glyphs across regular/bold/italic/underline styles exercise negative bearing clipping.
+        static constexpr uint32_t kCol0Cps[4] = {'j', 'f', 'g', '/'};
+        const uint8_t st = static_cast<uint8_t>((content_id & 3u) | ((content_id & 1u) ? 4u : 0u));
+        glyphs.push_back({kCol0Cps[content_id & 3u], 0, row, 0xF0F4FFFFu, 1, st, 0});
+        glyphs.push_back({static_cast<uint32_t>('A' + (content_id % 26u)), 2, row, 0x80E0FFFFu, 1, 1, 0});
+        glyphs.push_back({static_cast<uint32_t>('0' + (content_id % 10u)), 4, row, 0xFFE080FFu, 1, 4, 0});
+        // Color emoji codepoint (renders via color_slab when emoji font is present, mono fallback otherwise).
+        glyphs.push_back({0x1F600u, 6, row, 0xFFFFFFFFu, 2, 0, 0});
+    };
+
+    auto make_batch = [&](float pad, float cell_h, bool full_clear, const uint64_t* dirty_mask,
+                          const std::vector<kova_mono_bg_span_c_t>& spans,
+                          const std::vector<kova_mono_glyph_inst_c_t>& glyphs) {
+        kova_mono_grid_batch_c_t b{};
+        b.cols = kCols;
+        b.rows = kRows;
+        b.padding_px = pad;
+        b.cell_w_px = 10.0f;
+        b.cell_h_px = cell_h;
+        b.baseline_px = std::min(12.0f, cell_h - 2.0f);
+        b.default_bg_rgba8 = kBg;
+        b.full_clear = full_clear;
+        b.dirty_row_bitset = dirty_mask;
+        b.dirty_bitset_words = dirty_mask ? 1u : 0u;
+        b.bg_spans = spans.empty() ? nullptr : spans.data();
+        b.bg_span_count = static_cast<uint32_t>(spans.size());
+        b.glyphs = glyphs.empty() ? nullptr : glyphs.data();
+        b.glyph_count = static_cast<uint32_t>(glyphs.size());
+        return b;
+    };
+
+    // 1. Initial full draw (pad = 0, cell_h = 16) including col=0 negative-bearing italic glyphs.
+    std::vector<kova_mono_bg_span_c_t> init_spans;
+    std::vector<kova_mono_glyph_inst_c_t> init_glyphs;
+    for (uint16_t r = 0; r < kRows; ++r) make_row_content(r, r, init_spans, init_glyphs);
+    const auto b_init = make_batch(0.0f, 16.0f, true, nullptr, init_spans, init_glyphs);
+    check(kova_pal_draw_mono_grid_to_texture(dev, tex_inc, font, &b_init), "initial full draw into tex_inc");
+
+    // 2. Scroll +2 rows on compatible integer geometry -> ring activates (origin_y = 32, seam at logical y = 96).
+    std::vector<kova_mono_bg_span_c_t> scroll_spans;
+    std::vector<kova_mono_glyph_inst_c_t> scroll_glyphs;
+    make_row_content(6, 8, scroll_spans, scroll_glyphs);
+    make_row_content(7, 9, scroll_spans, scroll_glyphs);
+    const uint64_t dirty_scroll = (1ull << 6) | (1ull << 7);
+    const auto b_scroll = make_batch(0.0f, 16.0f, false, &dirty_scroll, scroll_spans, scroll_glyphs);
+    const kova_mono_grid_scroll_c_t sc_up{2, 0, kRows, 0};
+    check(kova_pal_draw_mono_grid_to_texture_scroll(dev, tex_inc, font, &b_scroll, &sc_up),
+          "ring scroll +2 rows");
+    check(kova_pal_texture_is_ring_active(dev, tex_inc),
+          "compatible integer geometry keeps ring scroll fast path active");
+
+    // 3. Incremental draw on rows 5 & 6 right across the ring seam (y=80..96 and y=96..112).
+    std::vector<kova_mono_bg_span_c_t> seam_spans;
+    std::vector<kova_mono_glyph_inst_c_t> seam_glyphs;
+    make_row_content(5, 15, seam_spans, seam_glyphs);
+    make_row_content(6, 16, seam_spans, seam_glyphs);
+    const uint64_t dirty_seam = (1ull << 5) | (1ull << 6);
+    const auto b_seam = make_batch(0.0f, 16.0f, false, &dirty_seam, seam_spans, seam_glyphs);
+    check(kova_pal_draw_mono_grid_to_texture(dev, tex_inc, font, &b_seam),
+          "incremental draw adjacent to ring seam");
+    check(kova_pal_texture_is_ring_active(dev, tex_inc),
+          "compatible incremental draw preserves active ring");
+
+    // Independent full redraw of the exact logical final state (rows: 2,3,4,5,6,15,16,9) into tex_ref.
+    std::vector<kova_mono_bg_span_c_t> ref_spans;
+    std::vector<kova_mono_glyph_inst_c_t> ref_glyphs;
+    const uint32_t expected_ids[kRows] = {2, 3, 4, 5, 6, 15, 16, 9};
+    for (uint16_t r = 0; r < kRows; ++r) make_row_content(r, expected_ids[r], ref_spans, ref_glyphs);
+    const auto b_ref = make_batch(0.0f, 16.0f, true, nullptr, ref_spans, ref_glyphs);
+    check(kova_pal_draw_mono_grid_to_texture(dev, tex_ref, font, &b_ref), "independent full redraw into tex_ref");
+
+    std::vector<uint8_t> rgba_inc(static_cast<size_t>(kW) * kH * 4u, 0);
+    std::vector<uint8_t> rgba_ref(static_cast<size_t>(kW) * kH * 4u, 0);
+    check(kova_gpu_texture_readback_rgba(dev, tex_inc, rgba_inc.data(), rgba_inc.size()) &&
+              kova_gpu_texture_readback_rgba(dev, tex_ref, rgba_ref.data(), rgba_ref.size()),
+          "readback ring incremental and full redraw textures");
+    check(rgba_inc == rgba_ref, "ring incremental output matches independent full redraw pixel-for-pixel");
+
+    // 4. Integer padding change (0 -> 4) while ring is active: row 5 [84, 100) straddles old seam y=96.
+    std::vector<uint8_t> linear_ref = rgba_ref;
+    std::vector<kova_mono_bg_span_c_t> pad_spans;
+    std::vector<kova_mono_glyph_inst_c_t> pad_glyphs;
+    make_row_content(5, 21, pad_spans, pad_glyphs);
+    make_row_content(6, 22, pad_spans, pad_glyphs);
+    const uint64_t dirty_pad = (1ull << 5) | (1ull << 6);
+    const auto b_pad = make_batch(4.0f, 16.0f, false, &dirty_pad, pad_spans, pad_glyphs);
+    check(kova_pal_draw_mono_grid_to_texture(dev, tex_inc, font, &b_pad),
+          "incremental draw after integer padding change");
+    check(!kova_pal_texture_is_ring_active(dev, tex_inc),
+          "incompatible integer padding change materializes active ring");
+    check(kova_pal_draw_mono_grid_rgba(linear_ref.data(), kW, kH, kW * 4u, font, &b_pad),
+          "linear reference draw after integer padding change");
+    check(kova_gpu_texture_readback_rgba(dev, tex_inc, rgba_inc.data(), rgba_inc.size()),
+          "readback after integer padding change");
+    check(rgba_inc == linear_ref, "integer padding change matches linear reference pixel-for-pixel");
+
+    // 5. Re-establish active ring (pad = 0, cell_h = 16, origin_y = 32), then change integer cell_h (16 -> 14):
+    //    row 6 [84, 98) directly straddles old seam y=96.
+    check(kova_pal_draw_mono_grid_to_texture(dev, tex_inc, font, &b_init), "reset full grid before cell_h change");
+    check(kova_pal_draw_mono_grid_to_texture_scroll(dev, tex_inc, font, &b_scroll, &sc_up),
+          "re-activate ring before cell_h change");
+    check(kova_pal_texture_is_ring_active(dev, tex_inc), "ring re-activated");
+    check(kova_gpu_texture_readback_rgba(dev, tex_inc, linear_ref.data(), linear_ref.size()),
+          "snapshot linear reference before cell_h change");
+
+    std::vector<kova_mono_bg_span_c_t> ch_spans;
+    std::vector<kova_mono_glyph_inst_c_t> ch_glyphs;
+    make_row_content(6, 31, ch_spans, ch_glyphs);
+    make_row_content(7, 32, ch_spans, ch_glyphs);
+    const uint64_t dirty_ch = (1ull << 6) | (1ull << 7);
+    const auto b_ch = make_batch(0.0f, 14.0f, false, &dirty_ch, ch_spans, ch_glyphs);
+    check(kova_pal_draw_mono_grid_to_texture(dev, tex_inc, font, &b_ch),
+          "incremental draw after integer cell_h change");
+    check(!kova_pal_texture_is_ring_active(dev, tex_inc),
+          "incompatible integer cell_h change materializes active ring");
+    check(kova_pal_draw_mono_grid_rgba(linear_ref.data(), kW, kH, kW * 4u, font, &b_ch),
+          "linear reference draw after integer cell_h change");
+    check(kova_gpu_texture_readback_rgba(dev, tex_inc, rgba_inc.data(), rgba_inc.size()),
+          "readback after integer cell_h change");
+    check(rgba_inc == linear_ref, "integer cell_h change matches linear reference pixel-for-pixel");
+
+    kova_pal_mono_font_destroy(font);
+    kova_gpu_device_destroy(dev);
+    kova_ui_host_destroy(host);
+}
+
 } // namespace
 
 int main() {
@@ -265,6 +508,8 @@ int main() {
     test_shared_gpu_device_triangle_and_loss();
     test_harfbuzz_glyph_atlas_shaping();
     test_surface_slots_and_2d_compositor();
+    test_glyph_atlas_packing_bounds_and_cache();
+    test_mono_grid_ring_addressing_and_negative_bearing();
     std::puts("PASS: App Infra Stage 1 native & PAL C11 ABI tests passed");
     return 0;
 }
