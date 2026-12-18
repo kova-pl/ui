@@ -182,6 +182,9 @@ endforeach()
 
 # Stage-1 Conformance, Self-Drawn Surfaces, Agent Views & PAL Link Arguments (zero ICU!).
 set(kova_ui_pal_link_args "--link-lib=$<TARGET_FILE:kova_ui>")
+if(NOT WIN32)
+    list(APPEND kova_ui_pal_link_args "--link-lib=$<TARGET_FILE:PNG::PNG>")
+endif()
 if(ZLIB_FOUND)
     list(APPEND kova_ui_pal_link_args "--link-lib=$<TARGET_FILE:ZLIB::ZLIB>")
 endif()

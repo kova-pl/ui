@@ -32,5 +32,7 @@ int main() {
         }
         ok &= check(image.data(), 128, 128, gradient ? "gradient" : "solid");
     }
+    const uint8_t samples[] = {42,17,99,255, 0,0,0,0, 200,100,50,128, 13,241,77,1, 255,128,64,200};
+    ok &= check(samples, 5, 1, "alpha");
     return !ok;
 }
