@@ -22,8 +22,11 @@ import x.ui.paint.{
     Painter,
 }
 import x.ui.retained_recording.{
+    PaintSlotKind,
     RetainedRecordingArena,
+    RetainedRecordingError,
     SubtreePlacement,
+    VersionedPaintSlot,
 }
 import x.ui.surfaces.types.{SurfaceRect}
 
@@ -162,7 +165,277 @@ fn verify_retained_recording_and_slot_generations() -> void {
     arena.destroy()
 }
 
+fn approx_eq(a: f32, b: f32) -> bool {
+    let d = a - b
+    return d > -0.001 && d < 0.001
+}
+
+fn inspect_resolved_translate_and_rgba(tape: []u8) -> (f32, f32, f32, f32, f32, f32) {
+    let n = tape.len()
+    let mut pos: i64 = 0
+    let mut last_dx: f32 = -9999.0
+    let mut last_dy: f32 = -9999.0
+    let mut last_r: f32 = -1.0
+    let mut last_g: f32 = -1.0
+    let mut last_b: f32 = -1.0
+    let mut last_a: f32 = -1.0
+    while pos + 4 <= n {
+        let hdr = tape_read_u32_slice(tape, pos) catch { break }
+        let opcode = hdr & 255
+        let argc = (hdr >> 8) & 255
+        pos = pos + 4
+        if opcode == OP_TRANSLATE && argc == 2 && pos + 8 <= n {
+            let w_x = tape_read_u32_slice(tape, pos) catch { 0 }
+            let w_y = tape_read_u32_slice(tape, pos + 4) catch { 0 }
+            last_dx = builtin.bitcast[f32](w_x)
+            last_dy = builtin.bitcast[f32](w_y)
+        }
+        if opcode == OP_FILL_COLOR && argc == 4 && pos + 16 <= n {
+            let w_r = tape_read_u32_slice(tape, pos) catch { 0 }
+            let w_g = tape_read_u32_slice(tape, pos + 4) catch { 0 }
+            let w_b = tape_read_u32_slice(tape, pos + 8) catch { 0 }
+            let w_a = tape_read_u32_slice(tape, pos + 12) catch { 0 }
+            last_r = builtin.bitcast[f32](w_r)
+            last_g = builtin.bitcast[f32](w_g)
+            last_b = builtin.bitcast[f32](w_b)
+            last_a = builtin.bitcast[f32](w_a)
+        }
+        pos = pos + builtin.to[i64](argc) * 4
+        if opcode == 26 && pos + 8 <= n {
+            let tlen = tape_read_u32_slice(tape, pos) catch { 0 }
+            let flen = tape_read_u32_slice(tape, pos + 4) catch { 0 }
+            pos = pos + 8 + builtin.to[i64](tlen) + builtin.to[i64](flen)
+        } else if opcode == 28 && pos + 8 <= n {
+            let bw = tape_read_u32_slice(tape, pos) catch { 0 }
+            let bh = tape_read_u32_slice(tape, pos + 4) catch { 0 }
+            pos = pos + 8 + builtin.to[i64](bw) * builtin.to[i64](bh) * 4
+        }
+    }
+    return (last_dx, last_dy, last_r, last_g, last_b, last_a)
+}
+
+fn read_subtree_slots(arena: RetainedRecordingArena, subtree_key: u64) -> (f32, f32, f32, f32, f32, f32) {
+    let placements: [1]SubtreePlacement = [
+        SubtreePlacement { subtree_key: subtree_key, offset_x: 0.0, offset_y: 0.0, clip_rect: None },
+    ]
+    let mut tape = arena.compose_shared_surface_tape(placements[0..1]) catch {
+        assert_msg(false, "RR_READ_SUBTREE_SLOTS_COMPOSE")
+        return (-1.0, -1.0, -1.0, -1.0, -1.0, -1.0)
+    }
+    return inspect_resolved_translate_and_rgba(tape.as_slice())
+}
+
+fn is_non_finite_or_invalid(res: Result[SurfaceRect, RetainedRecordingError]) -> bool {
+    return match res {
+        Err(RetainedRecordingError.NonFiniteOrInvalidSlot) => true,
+        _ => false,
+    }
+}
+
+fn is_kind_mismatch(res: Result[SurfaceRect, RetainedRecordingError]) -> bool {
+    return match res {
+        Err(RetainedRecordingError.SlotKindMismatch) => true,
+        _ => false,
+    }
+}
+
+fn verify_compound_slot_atomicity_regressions() -> void {
+    let arena = RetainedRecordingArena.create()
+    let base_rect = SurfaceRect { x: 0.0, y: 0.0, w: 2.0, h: 18.0 }
+
+    let p1 = Painter.create(300.0, 120.0) catch { assert(false); return }
+    let sx = p1.alloc_slot(10.0) catch { assert(false); return }
+    let sy = p1.alloc_slot(20.0) catch { assert(false); return }
+    let (sr, sg, sb, sa) = p1.alloc_rgba_slots(0x336699cc) catch { assert(false); return }
+    p1.with_slot_translate(Some(sx), Some(sy), 10.0, 20.0, |p: Painter| {
+        p.draw_rect_slot_rgba(base_rect, sr, sg, sb, sa)
+    })
+    let rec1 = p1.finish() catch { assert(false); return }
+    let orig_tape_len = rec1.tape_len()
+    let g1 = arena.commit_subtree(300, rec1)
+    assert_msg(g1 == 1, "RR_ATOMIC_G1")
+
+    let v_trans = arena.bind_translate_slot(300, sx, sy, base_rect) catch { assert(false); return }
+    let v_rgba = arena.bind_rgba_slot(300, sr, sg, sb, sa, base_rect) catch { assert(false); return }
+
+    let (dx0, dy0, r0, g0, b0, a0) = read_subtree_slots(arena, 300)
+    assert_msg(dx0 == 10.0 && dy0 == 20.0, "RR_ATOMIC_INIT_TRANS")
+    assert_msg(approx_eq(r0, 51.0 / 255.0) && approx_eq(g0, 102.0 / 255.0) && approx_eq(b0, 153.0 / 255.0) && approx_eq(a0, 204.0 / 255.0), "RR_ATOMIC_INIT_RGBA")
+
+    let st_before = arena.stats()
+
+    // 1. Two-slot (TranslateXY): trailing zero ID, trailing OOB ID, leading zero ID, non-finite values, kind mismatch.
+    let bad_trans_s1_zero = VersionedPaintSlot {
+        subtree_key: 300,
+        recording_generation: g1,
+        kind: PaintSlotKind.TranslateXY,
+        s0: sx.id(),
+        s1: 0,
+        base_bounds: base_rect,
+    }
+    assert_msg(is_non_finite_or_invalid(arena.mutate_translate_slot(bad_trans_s1_zero, 77.0, 88.0)), "RR_ATOMIC_TRANS_S1_ZERO")
+
+    let bad_trans_s1_oob = VersionedPaintSlot {
+        subtree_key: 300,
+        recording_generation: g1,
+        kind: PaintSlotKind.TranslateXY,
+        s0: sx.id(),
+        s1: 99,
+        base_bounds: base_rect,
+    }
+    assert_msg(is_non_finite_or_invalid(arena.mutate_translate_slot(bad_trans_s1_oob, 77.0, 88.0)), "RR_ATOMIC_TRANS_S1_OOB")
+
+    let bad_trans_s0_zero = VersionedPaintSlot {
+        subtree_key: 300,
+        recording_generation: g1,
+        kind: PaintSlotKind.TranslateXY,
+        s0: 0,
+        s1: sy.id(),
+        base_bounds: base_rect,
+    }
+    assert_msg(is_non_finite_or_invalid(arena.mutate_translate_slot(bad_trans_s0_zero, 77.0, 88.0)), "RR_ATOMIC_TRANS_S0_ZERO")
+
+    let nan_bits: u32 = 0x7fc00000
+    let inf_bits: u32 = 0x7f800000
+    let nan_f: f32 = builtin.bitcast[f32](nan_bits)
+    let inf_f: f32 = builtin.bitcast[f32](inf_bits)
+    assert_msg(is_non_finite_or_invalid(arena.mutate_translate_slot(v_trans, 77.0, nan_f)), "RR_ATOMIC_TRANS_NAN_DY")
+    assert_msg(is_non_finite_or_invalid(arena.mutate_translate_slot(v_trans, 77.0, inf_f)), "RR_ATOMIC_TRANS_INF_DY")
+
+    let bad_trans_kind = VersionedPaintSlot {
+        subtree_key: 300,
+        recording_generation: g1,
+        kind: PaintSlotKind.ScalarF32,
+        s0: sx.id(),
+        s1: sy.id(),
+        base_bounds: base_rect,
+    }
+    assert_msg(is_kind_mismatch(arena.mutate_translate_slot(bad_trans_kind, 77.0, 88.0)), "RR_ATOMIC_TRANS_KIND")
+
+    let st_after_trans_err = arena.stats()
+    assert_msg(
+        st_after_trans_err.slot_fast_updates == st_before.slot_fast_updates &&
+        st_after_trans_err.stale_slot_rejections == st_before.stale_slot_rejections &&
+        st_after_trans_err.total_commits == st_before.total_commits,
+        "RR_ATOMIC_TRANS_STATS_UNCHANGED",
+    )
+
+    // 2. Four-slot (ColorRgba8): trailing zero ID, trailing OOB ID, middle zero/OOB ID, kind mismatch.
+    let bad_rgba_s3_zero = VersionedPaintSlot {
+        subtree_key: 300,
+        recording_generation: g1,
+        kind: PaintSlotKind.ColorRgba8,
+        s0: sr.id(),
+        s1: sg.id(),
+        s2: sb.id(),
+        s3: 0,
+        base_bounds: base_rect,
+    }
+    assert_msg(is_non_finite_or_invalid(arena.mutate_rgba_slot(bad_rgba_s3_zero, 0xff0000ff)), "RR_ATOMIC_RGBA_S3_ZERO")
+
+    let bad_rgba_s3_oob = VersionedPaintSlot {
+        subtree_key: 300,
+        recording_generation: g1,
+        kind: PaintSlotKind.ColorRgba8,
+        s0: sr.id(),
+        s1: sg.id(),
+        s2: sb.id(),
+        s3: 99,
+        base_bounds: base_rect,
+    }
+    assert_msg(is_non_finite_or_invalid(arena.mutate_rgba_slot(bad_rgba_s3_oob, 0xff0000ff)), "RR_ATOMIC_RGBA_S3_OOB")
+
+    let bad_rgba_s2_zero = VersionedPaintSlot {
+        subtree_key: 300,
+        recording_generation: g1,
+        kind: PaintSlotKind.ColorRgba8,
+        s0: sr.id(),
+        s1: sg.id(),
+        s2: 0,
+        s3: sa.id(),
+        base_bounds: base_rect,
+    }
+    assert_msg(is_non_finite_or_invalid(arena.mutate_rgba_slot(bad_rgba_s2_zero, 0xff0000ff)), "RR_ATOMIC_RGBA_S2_ZERO")
+
+    let bad_rgba_s2_oob = VersionedPaintSlot {
+        subtree_key: 300,
+        recording_generation: g1,
+        kind: PaintSlotKind.ColorRgba8,
+        s0: sr.id(),
+        s1: sg.id(),
+        s2: 99,
+        s3: sa.id(),
+        base_bounds: base_rect,
+    }
+    assert_msg(is_non_finite_or_invalid(arena.mutate_rgba_slot(bad_rgba_s2_oob, 0xff0000ff)), "RR_ATOMIC_RGBA_S2_OOB")
+
+    let bad_rgba_kind = VersionedPaintSlot {
+        subtree_key: 300,
+        recording_generation: g1,
+        kind: PaintSlotKind.TranslateXY,
+        s0: sr.id(),
+        s1: sg.id(),
+        s2: sb.id(),
+        s3: sa.id(),
+        base_bounds: base_rect,
+    }
+    assert_msg(is_kind_mismatch(arena.mutate_rgba_slot(bad_rgba_kind, 0xff0000ff)), "RR_ATOMIC_RGBA_KIND")
+
+    let st_after_rgba_err = arena.stats()
+    assert_msg(
+        st_after_rgba_err.slot_fast_updates == st_before.slot_fast_updates &&
+        st_after_rgba_err.stale_slot_rejections == st_before.stale_slot_rejections &&
+        st_after_rgba_err.total_commits == st_before.total_commits,
+        "RR_ATOMIC_RGBA_STATS_UNCHANGED",
+    )
+    assert_msg((arena.subtree_tape_len(300) ?? 0) == orig_tape_len, "RR_ATOMIC_TAPE_LEN_UNCHANGED")
+
+    // Verify NONE of the earlier valid slots (sx, sy, sr, sg, sb, sa) were mutated by any failed call.
+    let (dx1, dy1, r1, g1c, b1, a1) = read_subtree_slots(arena, 300)
+    assert_msg(dx1 == 10.0 && dy1 == 20.0, "RR_ATOMIC_TRANS_SLOTS_PRESERVED")
+    assert_msg(approx_eq(r1, r0) && approx_eq(g1c, g0) && approx_eq(b1, b0) && approx_eq(a1, a0), "RR_ATOMIC_RGBA_SLOTS_PRESERVED")
+
+    // Follow-up valid 2-slot update must still see previous dx == 10.0, dy == 20.0 in union damage.
+    let dmg_ok = arena.mutate_translate_slot(v_trans, 30.0, 20.0) catch { assert(false); return }
+    assert_msg(dmg_ok.x == 10.0 && dmg_ok.w == 22.0 && dmg_ok.h == 18.0, "RR_ATOMIC_FOLLOWUP_UNION_DMG")
+    assert_msg(arena.stats().slot_fast_updates == st_before.slot_fast_updates + 1, "RR_ATOMIC_VALID_FAST_UPDATE_INC")
+
+    // 3. Stale generation regression for compound 2-slot and 4-slot handles:
+    // Re-commit subtree 300 (generation 1 -> 2) and ensure stale g1 handles are rejected without clobbering g2 slots.
+    let p2 = Painter.create(300.0, 120.0) catch { assert(false); return }
+    let sx2 = p2.alloc_slot(5.0) catch { assert(false); return }
+    let sy2 = p2.alloc_slot(6.0) catch { assert(false); return }
+    let (sr2, sg2, sb2, sa2) = p2.alloc_rgba_slots(0x11223344) catch { assert(false); return }
+    p2.with_slot_translate(Some(sx2), Some(sy2), 5.0, 6.0, |p: Painter| {
+        p.draw_rect_slot_rgba(base_rect, sr2, sg2, sb2, sa2)
+    })
+    let rec2 = p2.finish() catch { assert(false); return }
+    let g2 = arena.commit_subtree(300, rec2)
+    assert_msg(g2 == 2, "RR_ATOMIC_G2")
+
+    let st_before_stale = arena.stats()
+    assert_msg(arena.mutate_translate_slot(v_trans, 99.0, 99.0).is_err(), "RR_ATOMIC_STALE_G1_TRANS")
+    assert_msg(arena.mutate_rgba_slot(v_rgba, 0xffffffff).is_err(), "RR_ATOMIC_STALE_G1_RGBA")
+    let st_after_stale = arena.stats()
+    assert_msg(
+        st_after_stale.slot_fast_updates == st_before_stale.slot_fast_updates &&
+        st_after_stale.stale_slot_rejections == st_before_stale.stale_slot_rejections + 2,
+        "RR_ATOMIC_STALE_STATS",
+    )
+
+    let (dx2, dy2, r2, g2c, b2, a2) = read_subtree_slots(arena, 300)
+    assert_msg(dx2 == 5.0 && dy2 == 6.0, "RR_ATOMIC_G2_TRANS_PRESERVED")
+    assert_msg(
+        approx_eq(r2, 17.0 / 255.0) && approx_eq(g2c, 34.0 / 255.0) &&
+        approx_eq(b2, 51.0 / 255.0) && approx_eq(a2, 68.0 / 255.0),
+        "RR_ATOMIC_G2_RGBA_PRESERVED",
+    )
+
+    arena.destroy()
+}
+
 fn main() -> void {
     verify_retained_recording_and_slot_generations()
+    verify_compound_slot_atomicity_regressions()
     println("retained_recording_and_paintslot_gen PASS (KOV-1684)")
 }
