@@ -1,0 +1,757 @@
+//! ViewHIR data model, JSON/JSONL loader, and safe runtime heap-allocation audit counter
+//! for `x.tooling.sim`.
+
+package x.tooling.sim
+
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64}
+import std.json.{JsonCursor}
+import std.mem.audit.{audit_enabled, audit_set_enabled, audit_snapshot}
+import std.text.{byte_at, byte_len}
+import x.view_backend.view_hir.{parse_u64_decimal, parse_u64_wrapping_int_str, u64_to_i64}
+import x.tooling.fmt.{str_slice, str_trim_ascii}
+
+// ============================================================================
+// Safe Runtime Heap Allocation Audit Counter (`std.mem.audit`)
+// Uses Kova's zero-overhead atomic runtime audit storage with zero dynamic
+// linker patching or OS allocator hook overrides.
+// ============================================================================
+
+@io
+fn sim_alloc_counter_ensure() -> bool {
+    audit_set_enabled(true)
+    return audit_enabled()
+}
+
+@io
+fn sim_alloc_counter_read() -> i64 {
+    return builtin.lossy_to[i64](audit_snapshot().alloc_count)
+}
+
+// ============================================================================
+// ViewHIR Data Model & JSON / JSONL Loader
+// ============================================================================
+
+const SIM_PROP_SYNTH_EVENT_BINDING: i64 = 9001
+
+pub struct SimLiteral {
+    pub codec_id: i64,
+    pub bits: i64,
+    pub text: String,
+}
+
+pub struct SimPropWrite {
+    pub property_id: i64,
+    pub dirty_tier: i64,
+    pub value: SimLiteral,
+}
+
+pub struct SimStyleConst {
+    pub props: Vec[SimPropWrite],
+}
+
+pub struct SimChildEdge {
+    pub kind: i64,
+    pub index: i64,
+    pub else_template: i64,
+    pub structural_slot_id: i64,
+}
+
+pub struct SimViewNode {
+    pub structural_slot_id: i64,
+    pub primitive: i64,
+    pub style_idx: i64,
+    pub props: Vec[SimPropWrite],
+    pub children: Vec[SimChildEdge],
+}
+
+pub struct SimViewTemplate {
+    pub template_id: i64,
+    pub nodes: Vec[SimViewNode],
+}
+
+pub struct SimChildImport {
+    pub child_view_id: i64,
+    pub name: String,
+}
+
+pub struct SimAgentItem {
+    pub label: String,
+    pub value_json: String,
+    pub value_lit: SimLiteral,
+}
+
+pub struct SimAgentDomain {
+    pub kind: String,
+    pub has_range: bool,
+    pub min_val: f64,
+    pub max_val: f64,
+    pub step_val: f64,
+    pub items: Vec[SimAgentItem],
+}
+
+pub struct SimAgentAction {
+    pub name: String,
+    pub callback_import: i64,
+    pub args: Vec[i64],
+}
+
+pub struct SimAgentDesc {
+    pub template_id: i64,
+    pub structural_slot_id: i64,
+    pub component_kind: String,
+    pub label: String,
+    pub section_chain: Vec[String],
+    pub has_row_text_slot: bool,
+    pub row_text_slot: i64,
+    pub domain: SimAgentDomain,
+    pub policy_kind: String,
+    pub confirmation_prompt: String,
+    pub output_mask: String,
+    pub agent_flags: i64,
+    pub actions: Vec[SimAgentAction],
+}
+
+pub struct SimViewHirUnit {
+    pub view_id: i64,
+    pub module_name: String,
+    pub fn_name: String,
+    pub child_imports: Vec[SimChildImport],
+    pub style_constants: Vec[SimStyleConst],
+    pub templates: Vec[SimViewTemplate],
+    pub agent_descriptors: Vec[SimAgentDesc],
+}
+
+pub struct SimLoadedViewRecord {
+    pub unit: SimViewHirUnit,
+    pub raw_bytes: String,
+}
+
+pub struct SimLoadedViews {
+    records: Vec[SimLoadedViewRecord],
+    by_id: HashMap[i64, i64],
+    root_index: i64,
+}
+
+fn new_sim_loaded_views(move records: Vec[SimLoadedViewRecord], move by_id: HashMap[i64, i64], root_idx: i64) -> SimLoadedViews {
+    return SimLoadedViews { records: move records, by_id: move by_id, root_index: root_idx }
+}
+
+impl SimLoadedViews {
+    pub fn root_idx(self) -> i64 { return self.root_index }
+
+    pub fn records_slice(self) -> []SimLoadedViewRecord {
+        return self.records.as_slice()
+    }
+
+    pub fn root_raw_bytes(self) -> String {
+        let rs = self.records.as_slice()
+        return rs[self.root_index].raw_bytes
+    }
+
+    pub fn lookup_by_id(self, id: i64) -> Option[i64] {
+        if !self.by_id.contains(id) { return None }
+        return Some(self.by_id.index_get(id))
+    }
+}
+
+fn sim_default_lit() -> SimLiteral {
+    return SimLiteral { codec_id: 0, bits: 0, text: "" }
+}
+
+fn parse_sim_literal(raw: String) -> Result[SimLiteral, String] {
+    let cur = JsonCursor.create(raw)
+    cur.expect_object_start() catch { return Err("invalid ViewHIR Literal") }
+    let mut cid: i64 = 0
+    let mut bits: i64 = 0
+    let mut text = ""
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid ViewHIR Literal field") }) else {
+            break
+        }
+        if k == "codec_id" {
+            cid = cur.read_i64() catch { return Err("invalid Literal.codec_id") }
+        } else if k == "bits" {
+            let raw_bits = cur.read_raw_value() catch { return Err("missing literal bits") }
+            let Some(word) = parse_u64_wrapping_int_str(raw_bits) else { return Err("invalid literal bits") }
+            bits = u64_to_i64(word)
+        } else if k == "text" {
+            text = cur.read_string() catch { return Err("invalid Literal.text") }
+        } else {
+            cur.skip_value() catch { return Err("invalid Literal member") }
+        }
+    }
+    return Ok(SimLiteral { codec_id: cid, bits: bits, text: text })
+}
+
+fn parse_sim_prop_write(raw: String) -> Result[SimPropWrite, String] {
+    let cur = JsonCursor.create(raw)
+    cur.expect_object_start() catch { return Err("invalid ViewHIR PropertyWrite") }
+    let mut pid: i64 = 0
+    let mut dt: i64 = 0
+    let mut val = sim_default_lit()
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid PropertyWrite") }) else {
+            break
+        }
+        if k == "property_id" {
+            pid = cur.read_i64() catch { return Err("invalid property_id") }
+        } else if k == "dirty_tier" {
+            dt = cur.read_i64() catch { 0 }
+        } else if k == "value" {
+            let vraw = cur.read_raw_value() catch { return Err("invalid PropertyWrite.value") }
+            val = parse_sim_literal(vraw)?
+        } else {
+            cur.skip_value() catch { return Err("invalid PropertyWrite field") }
+        }
+    }
+    return Ok(SimPropWrite { property_id: pid, dirty_tier: dt, value: val })
+}
+
+fn parse_sim_props_array(raw: String) -> Result[Vec[SimPropWrite], String] {
+    let mut out = Vec[SimPropWrite].new()
+    let cur = JsonCursor.create(raw)
+    cur.expect_array_start() catch { return Err("expected props array") }
+    while (cur.next_array_elem() catch { return Err("invalid props array") }) {
+        let eraw = cur.read_raw_value() catch { return Err("invalid prop elem") }
+        out.push(parse_sim_prop_write(eraw)?)
+    }
+    return Ok(out)
+}
+
+fn parse_sim_view_node(raw: String) -> Result[SimViewNode, String] {
+    let cur = JsonCursor.create(raw)
+    cur.expect_object_start() catch { return Err("invalid ViewNode") }
+    let mut slot: i64 = 0
+    let mut prim: i64 = 0
+    let mut style_idx: i64 = 4294967295
+    let mut props = Vec[SimPropWrite].new()
+    let mut extra_props = Vec[SimPropWrite].new()
+    let mut children = Vec[SimChildEdge].new()
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid ViewNode field") }) else {
+            break
+        }
+        if k == "structural_slot_id" || k == "slot" {
+            slot = cur.read_i64() catch { 0 }
+        } else if k == "primitive" {
+            prim = cur.read_i64() catch { return Err("invalid ViewNode.primitive") }
+        } else if k == "kind" {
+            let ks = cur.read_string() catch { "" }
+            if ks == "text" { prim = 1 }
+            else if ks == "input" { prim = 3 }
+            else if ks == "scroll" || ks == "list" { prim = 5 }
+            else if ks == "overlay" { prim = 8 }
+        } else if k == "label" || k == "value" {
+            let txt = cur.read_string() catch { "" }
+            if txt != "" {
+                extra_props.push(SimPropWrite {
+                    property_id: 9,
+                    dirty_tier: 2,
+                    value: SimLiteral { codec_id: 8, bits: 0, text: txt },
+                })
+            }
+        } else if k == "style_idx" {
+            style_idx = cur.read_i64() catch { return Err("invalid ViewNode.style_idx") }
+        } else if k == "props" {
+            let praw = cur.read_raw_value() catch { return Err("invalid ViewNode.props") }
+            props = parse_sim_props_array(praw)?
+        } else if k == "event_bindings" {
+            cur.expect_array_start() catch { return Err("invalid ViewNode.event_bindings") }
+            while (cur.next_array_elem() catch { return Err("invalid event_binding") }) {
+                cur.expect_object_start() catch { return Err("invalid event_binding obj") }
+                let mut eid: i64 = 0
+                let mut cb_idx: i64 = 0
+                while true {
+                    let Some(ek) = (cur.next_object_field() catch { return Err("invalid event_binding field") }) else {
+                        break
+                    }
+                    if ek == "event_id" { eid = cur.read_i64() catch { 0 } }
+                    else if ek == "callback_idx" { cb_idx = cur.read_i64() catch { 0 } }
+                    else { cur.skip_value() catch { return Err("invalid event_binding value") } }
+                }
+                extra_props.push(SimPropWrite {
+                    property_id: SIM_PROP_SYNTH_EVENT_BINDING,
+                    dirty_tier: 0,
+                    value: SimLiteral { codec_id: 2, bits: eid, text: fmt_i64(cb_idx) },
+                })
+            }
+        } else if k == "children" {
+            cur.expect_array_start() catch { return Err("invalid ViewNode.children") }
+            while (cur.next_array_elem() catch { return Err("invalid child edge") }) {
+                cur.expect_object_start() catch { return Err("invalid child edge obj") }
+                let mut ck: i64 = 0
+                let mut ci: i64 = 0
+                let mut ce: i64 = 4294967295
+                let mut cs: i64 = 0
+                while true {
+                    let Some(ckey) = (cur.next_object_field() catch { return Err("invalid child field") }) else {
+                        break
+                    }
+                    if ckey == "kind" { ck = cur.read_i64() catch { return Err("invalid child kind") } }
+                    else if ckey == "index" { ci = cur.read_i64() catch { return Err("invalid child index") } }
+                    else if ckey == "else_template" { ce = cur.read_i64() catch { 4294967295 } }
+                    else if ckey == "structural_slot_id" { cs = cur.read_i64() catch { 0 } }
+                    else { cur.skip_value() catch { return Err("invalid child value") } }
+                }
+                children.push(SimChildEdge {
+                    kind: ck,
+                    index: ci,
+                    else_template: ce,
+                    structural_slot_id: cs,
+                })
+            }
+        } else {
+            cur.skip_value() catch { return Err("invalid ViewNode value") }
+        }
+    }
+    let mut epi: i64 = 0
+    while epi < extra_props.len() {
+        props.push(extra_props.index_get(epi))
+        epi = epi + 1
+    }
+    return Ok(SimViewNode {
+        structural_slot_id: slot,
+        primitive: prim,
+        style_idx: style_idx,
+        props: move props,
+        children: move children,
+    })
+}
+
+fn domain_kind_name_from_any(raw: String) -> Result[String, String] {
+    let trimmed = str_trim_ascii(raw)
+    if tl_str_starts_with(trimmed, "\"") {
+        let cur = JsonCursor.create(trimmed)
+        let s = cur.read_string() catch { return Err("invalid domain kind") }
+        if s == "None" || s == "Bool" || s == "Text" || s == "Number" || s == "ClosedItems" {
+            return Ok(s)
+        }
+        return Err("invalid domain kind")
+    }
+    let cur = JsonCursor.create(trimmed)
+    let code = cur.read_i64() catch { return Err("invalid domain kind") }
+    return match code {
+        0 => Ok("None"),
+        1 => Ok("Bool"),
+        2 => Ok("Text"),
+        3 => Ok("Number"),
+        4 => Ok("ClosedItems"),
+        _ => Err("invalid domain kind"),
+    }
+}
+
+fn policy_name_from_any(raw: String) -> Result[String, String] {
+    let trimmed = str_trim_ascii(raw)
+    if tl_str_starts_with(trimmed, "\"") {
+        let cur = JsonCursor.create(trimmed)
+        let s = cur.read_string() catch { return Err("invalid policy_kind") }
+        return Ok(s)
+    }
+    let cur = JsonCursor.create(trimmed)
+    let code = cur.read_i64() catch { return Err("invalid policy_kind") }
+    return match code {
+        0 => Ok("Allow"),
+        1 => Ok("Confirm"),
+        2 => Ok("Secret"),
+        3 => Ok("Hidden"),
+        4 => Ok("Redact"),
+        5 => Ok("Deny"),
+        _ => Err("invalid policy_kind"),
+    }
+}
+
+fn parse_sim_agent_domain(raw: String) -> Result[SimAgentDomain, String] {
+    let cur = JsonCursor.create(raw)
+    cur.expect_object_start() catch { return Err("invalid value_domain") }
+    let mut kind = "None"
+    let mut has_range = false
+    let mut min_v = 0.0
+    let mut max_v = 0.0
+    let mut step_v = 1.0
+    let mut items = Vec[SimAgentItem].new()
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid domain field") }) else {
+            break
+        }
+        if k == "kind" {
+            let kraw = cur.read_raw_value() catch { return Err("invalid domain.kind") }
+            kind = domain_kind_name_from_any(kraw)?
+        } else if k == "min" {
+            has_range = true
+            min_v = cur.read_f64() catch { 0.0 }
+        } else if k == "max" {
+            has_range = true
+            max_v = cur.read_f64() catch { 0.0 }
+        } else if k == "step" {
+            has_range = true
+            step_v = cur.read_f64() catch { 1.0 }
+        } else if k == "items" {
+            cur.expect_array_start() catch { return Err("invalid domain.items") }
+            while (cur.next_array_elem() catch { return Err("invalid domain item") }) {
+                cur.expect_object_start() catch { return Err("invalid domain item obj") }
+                let mut lbl = ""
+                let mut vjson = "null"
+                let mut vlit = sim_default_lit()
+                while true {
+                    let Some(ik) = (cur.next_object_field() catch { return Err("invalid item field") }) else {
+                        break
+                    }
+                    if ik == "label" {
+                        lbl = cur.read_string() catch { "" }
+                    } else if ik == "value" {
+                        let vr = str_trim_ascii(cur.read_raw_value() catch { "null" })
+                        if tl_str_starts_with(vr, "\"") {
+                            let vc = JsonCursor.create(vr)
+                            let sv = vc.read_string() catch { "" }
+                            vjson = json_quote_str(sv)
+                            vlit = SimLiteral { codec_id: 8, bits: 0, text: sv }
+                        } else if vr == "true" || vr == "false" {
+                            let bv = vr == "true"
+                            vjson = if bv { "true" } else { "false" }
+                            vlit = SimLiteral { codec_id: 1, bits: if bv { 1 } else { 0 }, text: "" }
+                        } else {
+                            let vc = JsonCursor.create(vr)
+                            let iv = vc.read_i64() catch { 0 }
+                            vjson = fmt_i64(iv)
+                            vlit = SimLiteral { codec_id: 3, bits: iv, text: "" }
+                        }
+                    } else {
+                        cur.skip_value() catch { return Err("invalid item member") }
+                    }
+                }
+                items.push(SimAgentItem { label: lbl, value_json: vjson, value_lit: vlit })
+            }
+        } else {
+            cur.skip_value() catch { return Err("invalid domain member") }
+        }
+    }
+    return Ok(SimAgentDomain {
+        kind: kind,
+        has_range: has_range,
+        min_val: min_v,
+        max_val: max_v,
+        step_val: step_v,
+        items: move items,
+    })
+}
+
+fn parse_sim_agent_desc(raw: String) -> Result[SimAgentDesc, String] {
+    let cur = JsonCursor.create(raw)
+    cur.expect_object_start() catch { return Err("invalid agent descriptor") }
+    let mut tid: i64 = 0
+    let mut sid: i64 = 0
+    let mut comp = ""
+    let mut lbl = ""
+    let mut sec = Vec[String].new()
+    let mut has_rts = false
+    let mut rts: i64 = 0
+    let mut dom = SimAgentDomain {
+        kind: "None",
+        has_range: false,
+        min_val: 0.0,
+        max_val: 0.0,
+        step_val: 1.0,
+        items: Vec[SimAgentItem].new(),
+    }
+    let mut policy = "Allow"
+    let mut prompt = ""
+    let mut mask = ""
+    let mut flags: i64 = 0
+    let mut actions = Vec[SimAgentAction].new()
+
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid descriptor field") }) else {
+            break
+        }
+        if k == "template_id" {
+            tid = cur.read_i64() catch { 0 }
+        } else if k == "structural_slot_id" {
+            sid = cur.read_i64() catch { 0 }
+        } else if k == "component_kind" {
+            comp = cur.read_string() catch { "" }
+        } else if k == "label" {
+            lbl = cur.read_string() catch { "" }
+        } else if k == "section_chain" {
+            cur.expect_array_start() catch { return Err("invalid section_chain") }
+            while (cur.next_array_elem() catch { return Err("invalid section") }) {
+                sec.push(cur.read_string() catch { "" })
+            }
+        } else if k == "row_text_slot" {
+            if cur.is_null() {
+                cur.read_null() catch { return Err("invalid row_text_slot") }
+            } else {
+                has_rts = true
+                rts = cur.read_i64() catch { 0 }
+            }
+        } else if k == "value_domain" {
+            let draw = cur.read_raw_value() catch { return Err("invalid value_domain") }
+            dom = parse_sim_agent_domain(draw)?
+        } else if k == "policy_kind" {
+            let praw = cur.read_raw_value() catch { return Err("invalid policy_kind") }
+            policy = policy_name_from_any(praw)?
+        } else if k == "confirmation_prompt" {
+            prompt = cur.read_string() catch { "" }
+        } else if k == "output_mask" {
+            let mraw = cur.read_raw_value() catch { "\"\"" }
+            mask = policy_name_from_any(mraw) catch { "" }
+        } else if k == "agent_flags" {
+            flags = cur.read_i64() catch { 0 }
+        } else if k == "actions" {
+            cur.expect_array_start() catch { return Err("invalid actions") }
+            while (cur.next_array_elem() catch { return Err("invalid action") }) {
+                cur.expect_object_start() catch { return Err("invalid action obj") }
+                let mut aname = ""
+                let mut acb: i64 = 0
+                let mut aargs = Vec[i64].new()
+                while true {
+                    let Some(ak) = (cur.next_object_field() catch { return Err("invalid action field") }) else {
+                        break
+                    }
+                    if ak == "name" { aname = cur.read_string() catch { "" } }
+                    else if ak == "callback_import" { acb = cur.read_i64() catch { 0 } }
+                    else if ak == "args" {
+                        cur.expect_array_start() catch { return Err("invalid action.args") }
+                        while (cur.next_array_elem() catch { return Err("invalid arg codec") }) {
+                            aargs.push(cur.read_i64() catch { 0 })
+                        }
+                    } else {
+                        cur.skip_value() catch { return Err("invalid action member") }
+                    }
+                }
+                actions.push(SimAgentAction { name: aname, callback_import: acb, args: move aargs })
+            }
+        } else {
+            cur.skip_value() catch { return Err("invalid descriptor member") }
+        }
+    }
+    return Ok(SimAgentDesc {
+        template_id: tid,
+        structural_slot_id: sid,
+        component_kind: comp,
+        label: lbl,
+        section_chain: move sec,
+        has_row_text_slot: has_rts,
+        row_text_slot: rts,
+        domain: move dom,
+        policy_kind: policy,
+        confirmation_prompt: prompt,
+        output_mask: mask,
+        agent_flags: flags,
+        actions: move actions,
+    })
+}
+
+@io
+pub fn parse_single_view_hir_unit(json_text: String) -> Result[SimViewHirUnit, String] {
+    let cur = JsonCursor.create(json_text)
+    cur.expect_object_start() catch { return Err("invalid ViewHIR JSON object") }
+    let mut schema = ""
+    let mut view_id: i64 = 0
+    let mut mod_name = ""
+    let mut fn_name = ""
+    let mut child_imports = Vec[SimChildImport].new()
+    let mut style_constants = Vec[SimStyleConst].new()
+    let mut templates = Vec[SimViewTemplate].new()
+    let mut agent_descriptors = Vec[SimAgentDesc].new()
+    let mut saw_templates = false
+
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid ViewHIR JSON field") }) else {
+            break
+        }
+        if k == "schema" {
+            schema = cur.read_string() catch { return Err("invalid ViewHIR schema") }
+        } else if k == "view_id" {
+            let number = cur.read_raw_value() catch { return Err("missing unsigned view ID") }
+            let Some(parsed_id) = parse_u64_decimal(number) else { return Err("invalid unsigned view ID") }
+            view_id = u64_to_i64(parsed_id)
+        } else if k == "module" {
+            mod_name = cur.read_string() catch { "" }
+        } else if k == "fn_name" {
+            fn_name = cur.read_string() catch { "" }
+        } else if k == "child_imports" {
+            cur.expect_array_start() catch { return Err("invalid child_imports") }
+            while (cur.next_array_elem() catch { return Err("invalid child_import") }) {
+                cur.expect_object_start() catch { return Err("invalid child_import obj") }
+                let mut cid: i64 = 0
+                let mut cname = ""
+                while true {
+                    let Some(ck) = (cur.next_object_field() catch { return Err("invalid child_import field") }) else {
+                        break
+                    }
+                    if ck == "child_view_id" {
+                        let number = cur.read_raw_value() catch { return Err("missing unsigned view ID") }
+                        let Some(parsed_id) = parse_u64_decimal(number) else { return Err("invalid unsigned view ID") }
+                        cid = u64_to_i64(parsed_id)
+                    } else if ck == "name" {
+                        cname = cur.read_string() catch { "" }
+                    } else {
+                        cur.skip_value() catch { return Err("invalid child_import member") }
+                    }
+                }
+                child_imports.push(SimChildImport { child_view_id: cid, name: cname })
+            }
+        } else if k == "style_constants" || k == "style_consts" {
+            cur.expect_array_start() catch { return Err("invalid style_constants") }
+            while (cur.next_array_elem() catch { return Err("invalid style_constant") }) {
+                cur.expect_object_start() catch { return Err("invalid style_constant obj") }
+                let mut sprops = Vec[SimPropWrite].new()
+                while true {
+                    let Some(sk) = (cur.next_object_field() catch { return Err("invalid style_constant field") }) else {
+                        break
+                    }
+                    if sk == "props" {
+                        let praw = cur.read_raw_value() catch { return Err("invalid style props") }
+                        sprops = parse_sim_props_array(praw)?
+                    } else {
+                        cur.skip_value() catch { return Err("invalid style member") }
+                    }
+                }
+                style_constants.push(SimStyleConst { props: move sprops })
+            }
+        } else if k == "templates" {
+            saw_templates = true
+            cur.expect_array_start() catch { return Err("invalid ViewHIR templates") }
+            while (cur.next_array_elem() catch { return Err("invalid ViewTemplate") }) {
+                cur.expect_object_start() catch { return Err("invalid ViewTemplate obj") }
+                let mut tid: i64 = 0
+                let mut nodes = Vec[SimViewNode].new()
+                while true {
+                    let Some(tk) = (cur.next_object_field() catch { return Err("invalid ViewTemplate field") }) else {
+                        break
+                    }
+                    if tk == "template_id" {
+                        tid = cur.read_i64() catch { 0 }
+                    } else if tk == "nodes" {
+                        cur.expect_array_start() catch { return Err("invalid ViewTemplate.nodes") }
+                        while (cur.next_array_elem() catch { return Err("invalid ViewNode elem") }) {
+                            let nraw = cur.read_raw_value() catch { return Err("invalid ViewNode") }
+                            nodes.push(parse_sim_view_node(nraw)?)
+                        }
+                    } else {
+                        cur.skip_value() catch { return Err("invalid ViewTemplate member") }
+                    }
+                }
+                templates.push(SimViewTemplate { template_id: tid, nodes: move nodes })
+            }
+        } else if k == "agent_descriptors" {
+            cur.expect_array_start() catch { return Err("invalid agent_descriptors") }
+            while (cur.next_array_elem() catch { return Err("invalid agent_descriptor") }) {
+                let draw = cur.read_raw_value() catch { return Err("invalid agent_descriptor") }
+                agent_descriptors.push(parse_sim_agent_desc(draw)?)
+            }
+        } else {
+            cur.skip_value() catch { return Err("invalid ViewHIR field") }
+        }
+    }
+    cur.expect_eof() catch { return Err("trailing garbage in ViewHIR JSON") }
+    if schema != "" && schema != "kova.view_hir.v1" && schema != "keel.view_hir.v1" {
+        return Err("unsupported ViewHIR schema '" + schema + "'")
+    }
+    if !saw_templates {
+        return Err("missing templates in ViewHIR JSON")
+    }
+    return Ok(SimViewHirUnit {
+        view_id: view_id,
+        module_name: mod_name,
+        fn_name: fn_name,
+        child_imports: move child_imports,
+        style_constants: move style_constants,
+        templates: move templates,
+        agent_descriptors: move agent_descriptors,
+    })
+}
+
+fn record_schema_of_line(line: String) -> Result[String, String] {
+    let cur = JsonCursor.create(line)
+    cur.expect_object_start() catch { return Err("not a single-line JSON object") }
+    let mut schema = ""
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("incomplete JSON line") }) else {
+            break
+        }
+        if k == "schema" {
+            schema = cur.read_string() catch { "" }
+        } else {
+            cur.skip_value() catch { return Err("incomplete JSON value") }
+        }
+    }
+    cur.expect_eof() catch { return Err("trailing tokens on line") }
+    return Ok(schema)
+}
+
+@io
+pub fn parse_loaded_views(contents: String) -> Result[SimLoadedViews, String] {
+    let mut records = Vec[SimLoadedViewRecord].new()
+    let n = byte_len(contents)
+    let mut pos: i64 = 0
+    let mut first_record = true
+    while pos < n {
+        let nl = tl_str_find_byte(contents, 10, pos)
+        let end = if nl < 0 { n } else { nl }
+        let line_raw = str_slice(contents, pos, end)
+        let has_more = nl >= 0 && (nl + 1 < n)
+        pos = if nl < 0 { n } else { nl + 1 }
+        if str_trim_ascii(line_raw) == "" {
+            continue
+        }
+        let clean_line = if tl_str_ends_with(line_raw, "\r") {
+            str_slice(line_raw, 0, byte_len(line_raw) - 1)
+        } else {
+            line_raw
+        }
+        match record_schema_of_line(clean_line) {
+            Ok(schema) => {
+                if schema != "kova.ui_state_schemas.v1" {
+                    let unit = parse_single_view_hir_unit(clean_line)?
+                    records.push(SimLoadedViewRecord { unit: move unit, raw_bytes: clean_line })
+                }
+                first_record = false
+            },
+            Err(line_err) => {
+                if !first_record || !has_more {
+                    return Err(line_err)
+                }
+                let unit = parse_single_view_hir_unit(contents)?
+                records.push(SimLoadedViewRecord { unit: move unit, raw_bytes: contents })
+                break
+            },
+        }
+    }
+    if records.is_empty() {
+        return Err("input contains no ViewHIR records")
+    }
+    let mut by_id = HashMap[i64, i64].new()
+    let mut child_ids = HashMap[i64, bool].new()
+    let recs_s = records.as_slice()
+    let mut i: i64 = 0
+    while i < recs_s.len() {
+        let vid = recs_s[i].unit.view_id
+        if by_id.contains(vid) {
+            return Err("duplicate ViewHIR unit " + fmt_i64(vid))
+        }
+        let _ = by_id.insert(vid, i + 0)
+        let cimps_s = recs_s[i].unit.child_imports.as_slice()
+        let mut ci: i64 = 0
+        while ci < cimps_s.len() {
+            let _ = child_ids.insert(cimps_s[ci].child_view_id, true)
+            ci = ci + 1
+        }
+        i = i + 1
+    }
+    let mut root_idx: i64 = -1
+    let mut ri: i64 = 0
+    while ri < recs_s.len() {
+        if !child_ids.contains(recs_s[ri].unit.view_id) {
+            root_idx = ri
+            break
+        }
+        ri = ri + 1
+    }
+    if root_idx < 0 {
+        return Err("input contains no root ViewHIR unit")
+    }
+    return Ok(new_sim_loaded_views(move records, move by_id, root_idx))
+}
+

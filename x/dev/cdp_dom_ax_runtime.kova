@@ -1,0 +1,787 @@
+//! DOM, Accessibility, Runtime CDP domain handlers, and `KovaDev.*` render
+//! diagnostics / virtual rows / node provenance handlers for `x.dev.cdp_handlers`.
+
+package x.dev.cdp_handlers
+
+import cdp_state
+import std.collections.{HashMap, Vec}
+import std.math.{abs_i64, max_f64, max_i64, min_f64, min_i64}
+import std.text.{byte_at, byte_len}
+import x.dev.cdp.protocol.{
+    find_scene_node_idx, format_string_array_json, should_redact_node, write_ax_node_json, write_dom_node_json,
+}
+import x.dev.cdp_router.{
+    CdpDomainDispatchContext, CdpDomainHandlerResult, CdpOutboundEvent, CdpRouter, cdp_err,
+    cdp_ok, cdp_ok_with_events, cdp_unhandled, format_cdp_session_event,
+}
+import x.dev.dev_session.{
+    CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, CDP_ERR_CAPABILITY_UNSUPPORTED,
+    CDP_ERR_CAPTURE_BACKEND_FAILED, CDP_ERR_COORDINATE_OUT_OF_CLIP, CDP_ERR_FRAME_BARRIER_TIMEOUT,
+    CDP_ERR_INVALID_REQUEST, CDP_ERR_METHOD_NOT_SUPPORTED, CDP_ERR_RESOURCE_OVER_BUDGET,
+    CDP_ERR_STALE_TARGET_OR_SESSION, DevHostLaunchConfig, DevSceneNodeSnapshot, DevSession,
+    HostMessageEnvelope, MinimalDevAppSnapshot, default_launch_config, dev_session_new,
+}
+import x.dev.ws_http.{
+    append_json_escaped, base64_encode_ptr, fmt_f64_fixed, fmt_num, i64_to_str, is_path_within_dir,
+    json_quote, norm_join_path, parent_dir_of, sha256_hex_ptr, sha256_hex_str, str_contains,
+    str_starts_with, u32_to_str, u64_to_str,
+}
+import x.pal.sys.{
+    slice_bytes_exact,
+    fs_is_file, fs_mkdir_p, fs_read_text, fs_write_atomic_text, fs_write_text, kova_pal_calloc,
+    kova_pal_encode_png_rgba, kova_pal_free, kova_pal_monotonic_ns, sb_byte, sb_finish, sb_i64,
+    sb_new, sb_str,
+}
+
+
+impl CdpHandlersCell {
+    @io
+    fn reload_candidate(mut self, build: String, revision: String) -> Result[String, String] {
+        if self.active_build == "" || build != self.active_build || revision != self.active_source {
+            return Err("candidate was not loaded from this edit batch")
+        }
+        let fresh = load_edit_module(self.active_path, self.active_digest)?
+        self.active_module = Some(fresh)
+        return Ok(self.active_digest)
+    }
+
+    @io
+    fn dispatch_dom(mut self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
+        if ctx.method == "DOM.enable" {
+            let _ = self.enabled_session_domains.insert(ctx.cdp_session_id + "|DOM", true)
+            return cdp_ok("{}")
+        }
+        if ctx.method == "DOM.disable" {
+            let _ = self.enabled_session_domains.remove(ctx.cdp_session_id + "|DOM")
+            return cdp_ok("{}")
+        }
+        if !self.session.is_ready() {
+            return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: no active process")
+        }
+
+        let p = ctx.params_idx
+        let cfg = self.session.active_config()
+        let vw = if cfg.window_width > 0 { cfg.window_width as f64 } else { 720.0 }
+        let vh = if cfg.window_height > 0 { cfg.window_height as f64 } else { 520.0 }
+        let nodes = self.session.inspect_scene_nodes(ctx.target_id)
+
+        if ctx.method == "DOM.getContentQuads" {
+            let mut qid = ctx.doc.i64_or(ctx.doc.at(p, "backendNodeId"), 0)
+            if qid <= 0 { qid = ctx.doc.i64_or(ctx.doc.at(p, "nodeId"), 0) }
+            if qid <= 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: integer backendNodeId or nodeId required")
+            }
+            let nidx = {
+                let ns = nodes.as_slice()
+                find_scene_node_idx(ns, qid)
+            }
+            if nidx < 0 {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: stale backendNodeId")
+            }
+            let box = {
+                let ns = nodes.as_slice()
+                compute_viewport_clipped_box(ns, nidx, vw, vh, 1.0)
+            }
+            if !box.in_clip {
+                return cdp_err(CDP_ERR_COORDINATE_OUT_OF_CLIP, "COORDINATE_OUT_OF_CLIP: node scrolled outside clip")
+            }
+            let x0 = fmt_num(box.x)
+            let y0 = fmt_num(box.y)
+            let x1 = fmt_num(box.x + box.w)
+            let y1 = fmt_num(box.y + box.h)
+            let res = "{\"quads\":[[" + x0 + "," + y0 + "," + x1 + "," + y0 + "," +
+                      x1 + "," + y1 + "," + x0 + "," + y1 + "]]}"
+            return cdp_ok(res)
+        }
+
+        if ctx.method == "DOM.focus" {
+            if ctx.session_role != "controller" {
+                return cdp_err(
+                    CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
+                    "ACTION_OCCLUDED_OR_DISABLED: observer session cannot call DOM.focus",
+                )
+            }
+            let mut qid = ctx.doc.i64_or(ctx.doc.at(p, "backendNodeId"), 0)
+            if qid <= 0 { qid = ctx.doc.i64_or(ctx.doc.at(p, "nodeId"), 0) }
+            if qid <= 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: backendNodeId required for DOM.focus")
+            }
+            let nidx = {
+                let ns = nodes.as_slice()
+                find_scene_node_idx(ns, qid)
+            }
+            if nidx < 0 {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: stale backendNodeId")
+            }
+            let payload = {
+                let ns = nodes.as_slice()
+                i64_to_str(ns[nidx].backend_node_id) + ":" + ns[nidx].instance_id
+            }
+            let res = self.session.dispatch(HostMessageEnvelope {
+                application_run_id: ctx.application_run_id,
+                target_id: ctx.target_id,
+                cdp_session_id: ctx.cdp_session_id,
+                process_generation: ctx.process_generation,
+                method: "control.focus",
+                payload: { let pl = payload; pl },
+            })
+            if !res.ok || res.message != "focused=" + payload {
+                return cdp_err(CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, "ACTION_OCCLUDED_OR_DISABLED: focus rejected")
+            }
+            return cdp_ok("{}")
+        }
+
+        if ctx.method == "DOM.resolveNode" {
+            let mut qid = ctx.doc.i64_or(ctx.doc.at(p, "backendNodeId"), 0)
+            if qid <= 0 { qid = ctx.doc.i64_or(ctx.doc.at(p, "nodeId"), 0) }
+            if qid <= 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: integer backendNodeId required")
+            }
+            let nidx = {
+                let ns = nodes.as_slice()
+                find_scene_node_idx(ns, qid)
+            }
+            if nidx < 0 {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: stale backendNodeId")
+            }
+            let (f_prim, f_inst) = {
+                let ns_rn = nodes.as_slice()
+                (ns_rn[nidx].primitive, ns_rn[nidx].instance_id)
+            }
+            let oid = {
+                let oseq = self.next_object_seq
+                self.next_object_seq = oseq + 1
+                let id_s = "kova_obj_g" + u64_to_str(ctx.process_generation) + "_" + i64_to_str(qid) + "_" + u64_to_str(oseq)
+                self.remote_objects.push(RemoteNodeObject {
+                    object_id: { let s = id_s; s },
+                    cdp_session_id: ctx.cdp_session_id,
+                    target_id: ctx.target_id,
+                    process_generation: ctx.process_generation,
+                    backend_node_id: qid,
+                })
+                id_s
+            }
+            let res = "{\"object\":{\"type\":\"object\",\"subtype\":\"node\",\"className\":" +
+                      json_quote("Kova" + f_prim) +
+                      ",\"description\":" + json_quote(f_prim + "#" + f_inst) +
+                      ",\"objectId\":" + json_quote(oid) + "}}"
+            return cdp_ok(res)
+        }
+
+        if nodes.len() == 0 {
+            return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: target scene unavailable")
+        }
+
+        if ctx.method == "DOM.getDocument" {
+            if ctx.doc.flag(ctx.doc.at(p, "withMetadata")) || ctx.doc.is_num(ctx.doc.at(p, "since_state_revision")) {
+                let rev = self.session.state_revision()
+                let since = ctx.doc.i64_or(ctx.doc.at(p, "since_state_revision"), -1)
+                let incremental = {
+                    since >= 0 && since == self.snapshot_revision &&
+                    self.snapshot_run == cfg.application_run_id && self.snapshot_target == ctx.target_id &&
+                    self.snapshot_session == ctx.cdp_session_id
+                }
+                let mut hashes = HashMap[i64, String].new()
+                let buf = sb_new()
+                sb_str(buf, "{\"state_revision\":" + u64_to_str(rev) + ",\"baseline\":")
+                sb_str(buf, if incremental { "false" } else { "true" })
+                sb_str(buf, ",\"nodes\":[")
+                let mut first = true
+                let n_cnt = nodes.len()
+                let mut changed_count: i64 = 0
+                let mut idx: i64 = 0
+                while idx < n_cnt {
+                    let ns_q = nodes.as_slice()
+                    let box = compute_viewport_clipped_box(ns_q, idx, vw, vh, 1.0)
+                    let redacted = should_redact_node(ns_q, idx, self.protected_instance_ids, self.protected_backend_node_ids)
+                    let n_bid = ns_q[idx].backend_node_id
+                    let n_pbid = ns_q[idx].parent_backend_node_id
+                    let prov = ns_q[idx].provenance
+                    let item = sb_new()
+                    sb_str(item, "{\"id\":" + json_quote(i64_to_str(n_bid)))
+                    sb_str(item, ",\"parent\":" + json_quote(i64_to_str(n_pbid)))
+                    sb_str(item, ",\"box\":")
+                    if box.in_clip {
+                        sb_str(item, "[" + fmt_num(box.x) + "," + fmt_num(box.y) + "," +
+                            fmt_num(box.w) + "," + fmt_num(box.h) + "]")
+                    } else { sb_str(item, "null") }
+                    sb_str(item, ",\"provenance\":")
+                    if prov.resolved && !redacted {
+                        sb_str(item, "{\"file\":" + json_quote(prov.relative_file) +
+                            ",\"line\":" + u32_to_str(prov.line) + ",\"column\":" + u32_to_str(prov.column) + "}")
+                    } else { sb_str(item, "null") }
+                    sb_str(item, ",\"node\":")
+                    {
+                        let ns = nodes.as_slice()
+                        write_dom_node_json(item, ns, idx, 0, self.protected_instance_ids, self.protected_backend_node_ids)
+                    }
+                    sb_byte(item, 125)
+                    let row = sb_finish(item)
+                    let digest = sha256_hex_str(row)
+                    let _ = hashes.insert(n_bid + 0, { let d = digest; d })
+                    let prev_dig = {
+                        if self.snapshot_hashes.contains(n_bid) { self.snapshot_hashes.index_get(n_bid) } else { "" }
+                    }
+                    if !incremental || prev_dig != digest {
+                        if !first { sb_byte(buf, 44) }
+                        first = false
+                        changed_count += 1
+                        sb_str(buf, row)
+                    }
+                    idx += 1
+                }
+                sb_str(buf, "],\"removed\":[")
+                if incremental {
+                    let ids = self.snapshot_hashes.keys()
+                    let mut k: i64 = 0
+                    first = true
+                    while k < ids.len() {
+                        let id = ids.index_get(k)
+                        if !hashes.contains(id) {
+                            if !first { sb_byte(buf, 44) }
+                            first = false
+                            append_json_escaped(buf, i64_to_str(id))
+                        }
+                        k += 1
+                    }
+                }
+                sb_str(buf, "],\"total_nodes\":")
+                sb_i64(buf, nodes.len())
+                sb_str(buf, ",\"unchanged_count\":")
+                sb_i64(buf, nodes.len() - changed_count)
+                sb_byte(buf, 125)
+                if self.session.state_revision() != rev {
+                    return cdp_err(CDP_ERR_FRAME_BARRIER_TIMEOUT, "FRAME_BARRIER_TIMEOUT: changed during snapshot")
+                }
+                {
+                    self.snapshot_hashes = move hashes
+                    self.snapshot_run = cfg.application_run_id
+                    self.snapshot_target = ctx.target_id
+                    self.snapshot_session = ctx.cdp_session_id
+                    self.snapshot_revision = builtin.lossy_to[i64](rev)
+                }
+                return cdp_ok(sb_finish(buf))
+            }
+            let depth = if ctx.doc.is_obj(p) && ctx.doc.is_num(ctx.doc.at(p, "depth")) {
+                ctx.doc.i64_or(ctx.doc.at(p, "depth"), -1)
+            } else {
+                -1
+            }
+            let b = sb_new()
+            sb_str(b, "{\"root\":{\"nodeId\":1,\"backendNodeId\":1,\"nodeType\":9,\"nodeName\":\"#document\",\"localName\":\"\",\"nodeValue\":\"\",\"childNodeCount\":1,\"children\":[")
+            {
+                let ns_doc = nodes.as_slice()
+                let mut root_idx: i64 = -1
+                let mut ri_doc: i64 = 0
+                while ri_doc < ns_doc.len() {
+                    if ns_doc[ri_doc].parent_backend_node_id == 0 {
+                        root_idx = ri_doc
+                        break
+                    }
+                    ri_doc = ri_doc + 1
+                }
+                if root_idx >= 0 {
+                    write_dom_node_json(b, ns_doc, root_idx, depth, self.protected_instance_ids, self.protected_backend_node_ids)
+                }
+            }
+            sb_str(b, "]}}")
+            return cdp_ok(sb_finish(b))
+        }
+
+        if ctx.method == "DOM.getBoxModel" {
+            let mut qid = ctx.doc.i64_or(ctx.doc.at(p, "backendNodeId"), 0)
+            if qid <= 0 { qid = ctx.doc.i64_or(ctx.doc.at(p, "nodeId"), 0) }
+            if qid <= 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: integer backendNodeId required")
+            }
+            let nidx = {
+                let ns_bm = nodes.as_slice()
+                find_scene_node_idx(ns_bm, qid)
+            }
+            if nidx < 0 {
+                return cdp_err(
+                    CDP_ERR_STALE_TARGET_OR_SESSION,
+                    "STALE_TARGET_OR_SESSION: backendNodeId deleted, reordered-out, or stale",
+                )
+            }
+            let mut scale = ctx.doc.f64_or(ctx.doc.at(p, "deviceScaleFactor"), 1.0)
+            if scale <= 0.0 { scale = 1.0 }
+            let box = {
+                let ns_bm = nodes.as_slice()
+                compute_viewport_clipped_box(ns_bm, nidx, vw, vh, scale)
+            }
+            if !box.in_clip {
+                return cdp_err(
+                    CDP_ERR_COORDINATE_OUT_OF_CLIP,
+                    "COORDINATE_OUT_OF_CLIP: node scrolled or clipped outside viewport",
+                )
+            }
+            let x0 = fmt_num(box.x)
+            let y0 = fmt_num(box.y)
+            let x1 = fmt_num(box.x + box.w)
+            let y1 = fmt_num(box.y + box.h)
+            let quad = "[" + x0 + "," + y0 + "," + x1 + "," + y0 + "," +
+                       x1 + "," + y1 + "," + x0 + "," + y1 + "]"
+            let res = "{\"model\":{\"content\":" + quad + ",\"padding\":" + quad +
+                      ",\"border\":" + quad + ",\"margin\":" + quad +
+                      ",\"width\":" + fmt_num(box.w) + ",\"height\":" + fmt_num(box.h) + "}}"
+            return cdp_ok(res)
+        }
+
+        return cdp_err(CDP_ERR_METHOD_NOT_SUPPORTED, "METHOD_NOT_SUPPORTED: " + ctx.method)
+    }
+
+    @io
+    fn dispatch_accessibility(mut self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
+        if ctx.method == "Accessibility.enable" {
+            let _ = self.enabled_session_domains.insert(ctx.cdp_session_id + "|Accessibility", true)
+            return cdp_ok("{}")
+        }
+        if ctx.method == "Accessibility.disable" {
+            let _ = self.enabled_session_domains.remove(ctx.cdp_session_id + "|Accessibility")
+            return cdp_ok("{}")
+        }
+        if !self.session.is_ready() {
+            return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: no active process")
+        }
+        let nodes = self.session.inspect_scene_nodes(ctx.target_id)
+        if nodes.len() == 0 {
+            return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: target scene unavailable")
+        }
+
+        if ctx.method == "Accessibility.getFullAXTree" {
+            let b = sb_new()
+            sb_str(b, "{\"nodes\":[")
+            let n_cnt = nodes.len()
+            let mut i: i64 = 0
+            while i < n_cnt {
+                if i > 0 { sb_byte(b, 44) }
+                {
+                    let ns = nodes.as_slice()
+                    write_ax_node_json(b, ns, i, self.protected_instance_ids, self.protected_backend_node_ids)
+                }
+                i = i + 1
+            }
+            sb_str(b, "]}")
+            return cdp_ok(sb_finish(b))
+        }
+
+        if ctx.method == "Accessibility.getPartialAXTree" {
+            let qid = ctx.doc.i64_or(ctx.doc.at(ctx.params_idx, "backendNodeId"), 0)
+            if qid <= 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: integer backendNodeId required")
+            }
+            let nidx = {
+                let ns_ax = nodes.as_slice()
+                find_scene_node_idx(ns_ax, qid)
+            }
+            if nidx < 0 {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: stale backendNodeId")
+            }
+            let b = sb_new()
+            sb_str(b, "{\"nodes\":[")
+            {
+                let ns_ax = nodes.as_slice()
+                write_ax_node_json(b, ns_ax, nidx, self.protected_instance_ids, self.protected_backend_node_ids)
+            }
+            sb_str(b, "]}")
+            return cdp_ok(sb_finish(b))
+        }
+
+        return cdp_err(CDP_ERR_METHOD_NOT_SUPPORTED, "METHOD_NOT_SUPPORTED: " + ctx.method)
+    }
+
+    @io
+    fn dispatch_runtime(mut self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
+        if ctx.method == "Runtime.enable" {
+            let _ = self.enabled_session_domains.insert(ctx.cdp_session_id + "|Runtime", true)
+            return cdp_ok("{}")
+        }
+        if ctx.method == "Runtime.disable" {
+            let _ = self.enabled_session_domains.remove(ctx.cdp_session_id + "|Runtime")
+            return cdp_ok("{}")
+        }
+
+        let p = ctx.params_idx
+
+        if ctx.method == "Runtime.releaseObject" {
+            let oid = ctx.doc.str_val(ctx.doc.at(p, "objectId"))
+            if byte_len(oid) == 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: string objectId required")
+            }
+            let mut found = false
+            let mut kept = Vec[RemoteNodeObject].new()
+            let mut i: i64 = 0
+            while i < self.remote_objects.len() {
+                let ro = self.remote_objects.index_get(i)
+                if !found && ro.object_id == oid && ro.cdp_session_id == ctx.cdp_session_id {
+                    found = true
+                } else {
+                    kept.push(ro)
+                }
+                i = i + 1
+            }
+            if !found {
+                return cdp_err(
+                    CDP_ERR_STALE_TARGET_OR_SESSION,
+                    "STALE_TARGET_OR_SESSION: objectId already released or unknown",
+                )
+            }
+            self.remote_objects = move kept
+            return cdp_ok("{}")
+        }
+
+        if ctx.method == "Runtime.getProperties" {
+            let oid = ctx.doc.str_val(ctx.doc.at(p, "objectId"))
+            if byte_len(oid) == 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: string objectId required")
+            }
+            let mut ridx: i64 = -1
+            let mut i: i64 = 0
+            while i < self.remote_objects.len() {
+                let ro = self.remote_objects.index_get(i)
+                if ro.object_id == oid &&
+                   ro.cdp_session_id == ctx.cdp_session_id &&
+                   ro.process_generation == ctx.process_generation {
+                    ridx = i
+                    break
+                }
+                i = i + 1
+            }
+            if ridx < 0 {
+                return cdp_err(
+                    CDP_ERR_STALE_TARGET_OR_SESSION,
+                    "STALE_TARGET_OR_SESSION: stale or released RemoteObject handle",
+                )
+            }
+            let robj = self.remote_objects.index_get(ridx)
+            if !self.session.is_ready() {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: no active process")
+            }
+            let nodes = self.session.inspect_scene_nodes(robj.target_id)
+            let nidx = {
+                let ns = nodes.as_slice()
+                find_scene_node_idx(ns, robj.backend_node_id)
+            }
+            if nidx < 0 {
+                return cdp_err(
+                    CDP_ERR_STALE_TARGET_OR_SESSION,
+                    "STALE_TARGET_OR_SESSION: underlying UI node unmounted or reloaded",
+                )
+            }
+            let (f_role, f_name, f_val, f_tpl, f_inst, f_en, f_foc) = {
+                let ns_gp = nodes.as_slice()
+                (
+                    ns_gp[nidx].role,
+                    ns_gp[nidx].name,
+                    ns_gp[nidx].value,
+                    ns_gp[nidx].template_id,
+                    ns_gp[nidx].instance_id,
+                    ns_gp[nidx].enabled,
+                    ns_gp[nidx].focused,
+                )
+            }
+            let b = sb_new()
+            sb_str(b, "{\"result\":[")
+            sb_str(b, "{\"name\":\"role\",\"value\":{\"type\":\"string\",\"value\":")
+            append_json_escaped(b, f_role)
+            sb_str(b, "},\"writable\":false,\"configurable\":false,\"enumerable\":true,\"isOwn\":true},")
+            sb_str(b, "{\"name\":\"name\",\"value\":{\"type\":\"string\",\"value\":")
+            append_json_escaped(b, f_name)
+            sb_str(b, "},\"writable\":false,\"configurable\":false,\"enumerable\":true,\"isOwn\":true},")
+            sb_str(b, "{\"name\":\"value\",\"value\":{\"type\":\"string\",\"value\":")
+            append_json_escaped(b, f_val)
+            sb_str(b, "},\"writable\":false,\"configurable\":false,\"enumerable\":true,\"isOwn\":true},")
+            sb_str(b, "{\"name\":\"templateId\",\"value\":{\"type\":\"string\",\"value\":")
+            append_json_escaped(b, f_tpl)
+            sb_str(b, "},\"writable\":false,\"configurable\":false,\"enumerable\":true,\"isOwn\":true},")
+            sb_str(b, "{\"name\":\"instanceId\",\"value\":{\"type\":\"string\",\"value\":")
+            append_json_escaped(b, f_inst)
+            sb_str(b, "},\"writable\":false,\"configurable\":false,\"enumerable\":true,\"isOwn\":true},")
+            sb_str(b, "{\"name\":\"enabled\",\"value\":{\"type\":\"boolean\",\"value\":")
+            sb_str(b, if f_en { "true" } else { "false" })
+            sb_str(b, "},\"writable\":false,\"configurable\":false,\"enumerable\":true,\"isOwn\":true},")
+            sb_str(b, "{\"name\":\"focused\",\"value\":{\"type\":\"boolean\",\"value\":")
+            sb_str(b, if f_foc { "true" } else { "false" })
+            sb_str(b, "},\"writable\":false,\"configurable\":false,\"enumerable\":true,\"isOwn\":true}]}")
+            return cdp_ok(sb_finish(b))
+        }
+
+        return cdp_err(
+            CDP_ERR_METHOD_NOT_SUPPORTED,
+            "METHOD_NOT_SUPPORTED: " + ctx.method + " is forbidden on native KovaUI host (no arbitrary JS evaluation)",
+        )
+    }
+
+
+    @io
+    fn dispatch_kovadev_dom_ax(mut self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
+        let p = ctx.params_idx
+        // --- 1. DOM/AX Render Diagnostics, Virtual Rows & Node Provenance ---
+        if ctx.method == "KovaDev.configureRenderDiagnostics" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY: controller required")
+            }
+            if ctx.doc.is_bool(ctx.doc.at(p, "enabled")) {
+                self.diagnostics_enabled = ctx.doc.flag(ctx.doc.at(p, "enabled"))
+                if !self.diagnostics_enabled {
+                    self.dirty_entries = Vec[DirtyComponentDiagnosticEntry].new()
+                }
+            }
+            if ctx.doc.flag(ctx.doc.at(p, "clearEntries")) {
+                self.dirty_entries = Vec[DirtyComponentDiagnosticEntry].new()
+            }
+            let pi_idx = ctx.doc.at(p, "protectedInstanceIds")
+            if ctx.doc.is_arr(pi_idx) {
+                self.protected_instance_ids.clear()
+                let items = ctx.doc.items(pi_idx)
+                let mut i: i64 = 0
+                while i < items.len() {
+                    let s = ctx.doc.str_val(items.index_get(i))
+                    if byte_len(s) > 0 {
+                        let _ = self.protected_instance_ids.insert(s, true)
+                    }
+                    i = i + 1
+                }
+            }
+            let pn_idx = ctx.doc.at(p, "protectedBackendNodeIds")
+            if ctx.doc.is_arr(pn_idx) {
+                self.protected_backend_node_ids.clear()
+                let items = ctx.doc.items(pn_idx)
+                let mut i: i64 = 0
+                while i < items.len() {
+                    match ctx.doc.i64_opt(items.index_get(i)) {
+                        Some(nid) => { let _ = self.protected_backend_node_ids.insert(nid, true) },
+                        None => {},
+                    }
+                    i = i + 1
+                }
+            }
+            let en = self.diagnostics_enabled
+            return cdp_ok(if en { "{\"ok\":true,\"enabled\":true}" } else { "{\"ok\":true,\"enabled\":false}" })
+        }
+
+        if ctx.method == "KovaDev.recordDirtyRenderSample" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY: controller required")
+            }
+            if !self.diagnostics_enabled {
+                return cdp_ok("{\"ok\":true,\"recorded\":false}")
+            }
+            let cl_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "cpuLayoutUs"), 0))
+            let cr_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "cpuRasterUs"), 0))
+            let gp_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "gpuPassUs"), 0))
+            let ab_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "atlasBytes"), 0))
+            let bb_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "bufferBytes"), 0))
+            let cid_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "lastChangeId"), 0))
+            self.dirty_entries.push(DirtyComponentDiagnosticEntry {
+                backend_node_id: ctx.doc.i64_or(ctx.doc.at(p, "backendNodeId"), 0),
+                instance_id: ctx.doc.str_val(ctx.doc.at(p, "instanceId")),
+                paint_invalidation_reason: ctx.doc.str_or(ctx.doc.at(p, "paintInvalidationReason"), "state_signal_mutated"),
+                last_change_id: builtin.lossy_to[u64](cid_i),
+                signal_name: ctx.doc.str_val(ctx.doc.at(p, "signalName")),
+                cpu_layout_us: builtin.lossy_to[u64](cl_i),
+                cpu_raster_us: builtin.lossy_to[u64](cr_i),
+                gpu_pass_us: builtin.lossy_to[u64](gp_i),
+                atlas_bytes: builtin.lossy_to[u64](ab_i),
+                buffer_bytes: builtin.lossy_to[u64](bb_i),
+            })
+            return cdp_ok("{\"ok\":true,\"recorded\":true}")
+        }
+
+        if ctx.method == "KovaDev.getRenderDiagnostics" {
+            if !self.diagnostics_enabled {
+                return cdp_ok(
+                    "{\"enabled\":false,\"nodesScanned\":0,\"dirtyCount\":0,\"slowestBackendNodeId\":0,\"slowestChangeId\":0,\"slowestTotalUs\":0,\"totalAttributedBytes\":0,\"entries\":[]}",
+                )
+            }
+            let dom_nodes = self.session.inspect_scene_nodes(ctx.target_id)
+            let diagnostic_nodes = dom_nodes.as_slice()
+            let mut slowest_id: i64 = 0
+            let mut slowest_change_id: u64 = 0
+            let mut slowest_us: u64 = 0
+            let mut total_bytes: u64 = 0
+            let eb = sb_new()
+            sb_byte(eb, 91)
+            let mut i: i64 = 0
+            while i < self.dirty_entries.len() {
+                if i > 0 { sb_byte(eb, 44) }
+                let e = self.dirty_entries.index_get(i)
+                let tot_us = e.cpu_layout_us + e.cpu_raster_us + e.gpu_pass_us
+                if i == 0 || tot_us > slowest_us {
+                    slowest_us = tot_us
+                    slowest_id = e.backend_node_id
+                    slowest_change_id = e.last_change_id
+                }
+                total_bytes = total_bytes + e.atlas_bytes + e.buffer_bytes
+                sb_str(eb, "{\"backendNodeId\":")
+                sb_i64(eb, e.backend_node_id)
+                sb_str(eb, ",\"instanceId\":")
+                append_json_escaped(eb, e.instance_id)
+                sb_str(eb, ",\"paintInvalidationReason\":")
+                append_json_escaped(eb, e.paint_invalidation_reason)
+                sb_str(eb, ",\"lastChangeId\":")
+                sb_str(eb, u64_to_str(e.last_change_id))
+                sb_str(eb, ",\"signalName\":")
+                append_json_escaped(eb, e.signal_name)
+                sb_str(eb, ",\"cpuLayoutUs\":")
+                sb_str(eb, u64_to_str(e.cpu_layout_us))
+                sb_str(eb, ",\"cpuRasterUs\":")
+                sb_str(eb, u64_to_str(e.cpu_raster_us))
+                sb_str(eb, ",\"gpuPassUs\":")
+                sb_str(eb, u64_to_str(e.gpu_pass_us))
+                sb_str(eb, ",\"totalUs\":")
+                sb_str(eb, u64_to_str(tot_us))
+                sb_str(eb, ",\"atlasBytes\":")
+                sb_str(eb, u64_to_str(e.atlas_bytes))
+                sb_str(eb, ",\"bufferBytes\":")
+                sb_str(eb, u64_to_str(e.buffer_bytes))
+                let mut prov_found = false
+                let mut di: i64 = 0
+                while di < diagnostic_nodes.len() {
+                    if diagnostic_nodes[di].backend_node_id == e.backend_node_id && diagnostic_nodes[di].provenance.resolved &&
+                       !should_redact_node(diagnostic_nodes, di, self.protected_instance_ids, self.protected_backend_node_ids) {
+                        sb_str(eb, ",\"provenance\":{\"precision\":\"node\",\"span_precision\":\"exact\",\"file\":")
+                        append_json_escaped(eb, diagnostic_nodes[di].provenance.relative_file)
+                        sb_str(eb, ",\"line\":")
+                        sb_str(eb, u32_to_str(diagnostic_nodes[di].provenance.line))
+                        sb_str(eb, ",\"column\":")
+                        sb_str(eb, u32_to_str(diagnostic_nodes[di].provenance.column))
+                        sb_byte(eb, 125)
+                        prov_found = true
+                        break
+                    }
+                    di = di + 1
+                }
+                if !prov_found {
+                    sb_str(eb, ",\"provenance\":{\"precision\":\"file\",\"span_precision\":\"fallback\"}")
+                }
+                sb_byte(eb, 125)
+                i = i + 1
+            }
+            sb_byte(eb, 93)
+            let entries_json = sb_finish(eb)
+            let cnt = i64_to_str(self.dirty_entries.len())
+            let res = "{\"enabled\":true,\"nodesScanned\":" + cnt +
+                      ",\"dirtyCount\":" + cnt +
+                      ",\"slowestBackendNodeId\":" + i64_to_str(slowest_id) +
+                      ",\"slowestChangeId\":" + u64_to_str(slowest_change_id) +
+                      ",\"slowestTotalUs\":" + u64_to_str(slowest_us) +
+                      ",\"totalAttributedBytes\":" + u64_to_str(total_bytes) +
+                      ",\"entries\":" + entries_json + "}"
+            return cdp_ok(res)
+        }
+
+        if ctx.method == "KovaDev.queryVirtualRows" {
+            let scroll_y = max_f64(0.0, ctx.doc.f64_or(ctx.doc.at(p, "scrollY"), 0.0))
+            let viewport_h = max_f64(1.0, ctx.doc.f64_or(ctx.doc.at(p, "viewportHeight"), 120.0))
+            let row_h = max_f64(1.0, ctx.doc.f64_or(ctx.doc.at(p, "rowHeight"), 18.0))
+            let total_rows_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "totalRows"), 0))
+            let overscan_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "overscan"), 2))
+            let total_rows = builtin.lossy_to[u32](total_rows_i)
+            let overscan = builtin.lossy_to[u32](overscan_i)
+            let echo_protected = ctx.doc.flag(ctx.doc.at(p, "echoProtected"))
+            let row_prefix = ctx.doc.str_or(ctx.doc.at(p, "rowPrefix"), "virtual_row_")
+
+            let mut start_row: u32 = 0
+            let mut end_row: u32 = 0
+            if total_rows > 0 {
+                let raw_first_i = max_i64(0, builtin.lossy_to[i64]((scroll_y / row_h).floor()))
+                let raw_first = builtin.lossy_to[u32](raw_first_i)
+                start_row = if raw_first > overscan { raw_first - overscan } else { builtin.lossy_to[u32](0) }
+                let vis_i = max_i64(0, builtin.lossy_to[i64]((viewport_h / row_h).ceil()))
+                let vis = (builtin.lossy_to[u32](vis_i)) + 1 + (overscan * 2)
+                end_row = if start_row + vis < total_rows { start_row + vis } else { total_rows }
+            }
+
+            let rb = sb_new()
+            sb_byte(rb, 91)
+            let mut r = start_row
+            while r < end_row {
+                if r > start_row { sb_byte(rb, 44) }
+                let txt = if echo_protected { "[REDACTED]" } else { row_prefix + u32_to_str(r) }
+                sb_str(rb, "{\"rowIndex\":")
+                sb_str(rb, u32_to_str(r))
+                sb_str(rb, ",\"y\":")
+                sb_str(rb, fmt_num((r as f64) * row_h))
+                sb_str(rb, ",\"height\":")
+                sb_str(rb, fmt_num(row_h))
+                sb_str(rb, ",\"redacted\":")
+                sb_str(rb, if echo_protected { "true" } else { "false" })
+                sb_str(rb, ",\"text\":")
+                append_json_escaped(rb, txt)
+                sb_byte(rb, 125)
+                r = r + 1
+            }
+            sb_byte(rb, 93)
+            let out = "{\"startRow\":" + u32_to_str(start_row) +
+                      ",\"endRow\":" + u32_to_str(end_row) +
+                      ",\"materializedCount\":" + u32_to_str(end_row - start_row) +
+                      ",\"totalRows\":" + u32_to_str(total_rows) +
+                      ",\"rows\":" + sb_finish(rb) + "}"
+            return cdp_ok(out)
+        }
+
+        if ctx.method == "KovaDev.getNodeProvenance" {
+            if !self.session.has_active_process() {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: no active process")
+            }
+            let qid = ctx.doc.i64_or(ctx.doc.at(p, "backendNodeId"), 0)
+            if qid <= 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: integer backendNodeId required")
+            }
+            let nodes = self.session.inspect_scene_nodes(ctx.target_id)
+            let ns_prov = nodes.as_slice()
+            let nidx = find_scene_node_idx(ns_prov, qid)
+            if nidx < 0 {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: stale backendNodeId")
+            }
+            let n_bid = ns_prov[nidx].backend_node_id
+            let n_tpl = ns_prov[nidx].template_id
+            let n_inst = ns_prov[nidx].instance_id
+            let prov = ns_prov[nidx].provenance
+            let cfg = self.session.active_config()
+            let srev = if byte_len(prov.build_source_revision) == 0 { cfg.source_revision } else { prov.build_source_revision }
+            let bid = if byte_len(prov.build_identity) == 0 { cfg.build_identity } else { prov.build_identity }
+            let b = sb_new()
+            sb_str(b, "{\"node_id\":")
+            append_json_escaped(b, "node_" + i64_to_str(n_bid))
+            sb_str(b, ",\"backend_node_id\":")
+            sb_i64(b, n_bid)
+            sb_str(b, ",\"template_id\":")
+            append_json_escaped(b, n_tpl)
+            sb_str(b, ",\"instance_id\":")
+            append_json_escaped(b, n_inst)
+            sb_str(b, ",\"native_peer_id\":")
+            append_json_escaped(b, ns_prov[nidx].native_peer_id)
+            sb_str(b, ",\"worktree_id\":")
+            append_json_escaped(b, cfg.worktree_id)
+            sb_str(b, ",\"worktree_root\":")
+            append_json_escaped(b, cfg.worktree_root)
+            sb_str(b, ",\"source_revision\":")
+            append_json_escaped(b, srev)
+            sb_str(b, ",\"build_identity\":")
+            append_json_escaped(b, bid)
+            if !prov.resolved || byte_len(prov.relative_file) == 0 {
+                sb_str(b, ",\"status\":\"missing\",\"file\":null,\"line\":null,\"column\":null}")
+            } else {
+                let mapped = norm_join_path(cfg.worktree_root, prov.relative_file)
+                let ln: u32 = if prov.line > 0 { prov.line } else { builtin.lossy_to[u32](1) }
+                let cl: u32 = if prov.column > 0 { prov.column } else { builtin.lossy_to[u32](1) }
+                sb_str(b, ",\"status\":\"resolved\",\"file\":")
+                append_json_escaped(b, mapped)
+                sb_str(b, ",\"line\":")
+                sb_str(b, u32_to_str(ln))
+                sb_str(b, ",\"column\":")
+                sb_str(b, u32_to_str(cl))
+                sb_str(b, ",\"frozen_source_snippet\":")
+                append_json_escaped(b, prov.frozen_snippet)
+                sb_byte(b, 125)
+            }
+            return cdp_ok(sb_finish(b))
+        }
+
+
+        return cdp_unhandled()
+    }
+}
