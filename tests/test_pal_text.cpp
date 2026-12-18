@@ -65,6 +65,21 @@ int main() {
     CHECK(Shape("iii", true).bounds_w == 24 && Shape("MMM", true).bounds_w == 24);
     CHECK(Shape("中文", true).bounds_w == 32 && Shape("😀", true).cells[0].utf16_end == 2);
 
+#ifdef _WIN32
+    auto measure = [](const char* text) {
+        float w, ascent, descent;
+        CHECK(kova_pal_measure_canvas_text(reinterpret_cast<const uint8_t*>(text), std::strlen(text),
+            reinterpret_cast<const uint8_t*>("Segoe UI"), 8, 16, 0, &w, &ascent, &descent));
+        CHECK(ascent > 0 && descent >= 0);
+        return w;
+    };
+    CHECK(measure("") == 0 && measure("iii ") > measure("iii"));
+    CHECK(measure("MMM") > measure("iii") && std::abs(measure("中文") - c) < 0.01f);
+    float w, ascent, descent;
+    const uint8_t invalid[] = {0xff};
+    CHECK(!kova_pal_measure_canvas_text(invalid, 1, nullptr, 0, 16, 0, &w, &ascent, &descent));
+#endif
+
     Span spans[] = {{0,8,0,12,400,0}, {8,9,0,30,700,0}};
     Box box{8,9,12,2};
     Shape mixed("中😀MM", false, spans, 2, &box);
