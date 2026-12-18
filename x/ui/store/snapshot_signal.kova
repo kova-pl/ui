@@ -182,6 +182,61 @@ struct SnapshotSignalInner[D] {
     consumers: Vec[SnapshotConsumerSlot],
 }
 
+// SnapshotSignal is a copyable handle captured across read/write closures.
+// Keep its owned vectors in one arena slot and restore them via a lease
+// before any release callback or graph notification runs.
+struct SnapshotInnerCell[D] {
+    available: UnsafeCell[Option[*mut SnapshotSignalInner[D]]],
+}
+
+@unique
+struct SnapshotInnerLease[D] {
+    cell: SnapshotInnerCell[D],
+    slot: *mut SnapshotSignalInner[D],
+    inner: SnapshotSignalInner[D],
+}
+
+impl[D] Drop for SnapshotInnerLease[D] {
+    fn drop(move self) -> void {
+        let SnapshotInnerLease { cell: cell, slot: slot, inner: move inner } = move self
+        unsafe { *slot = move inner }
+        cell.available.set(Some(slot))
+    }
+}
+
+impl[D] SnapshotInnerCell[D] {
+    fn new(arena: ArenaMgr, move inner: SnapshotSignalInner[D]) -> SnapshotInnerCell[D] {
+        let available = with (mem: arena) { UnsafeCell[Option[*mut SnapshotSignalInner[D]]].new(None) }
+        let slot = ArenaRef[SnapshotSignalInner[D]].new(arena) ?? {
+            assert(false)
+            return SnapshotInnerCell[D] { available: available }
+        }
+        unsafe {
+            let p = ptr.from_addr[*mut SnapshotSignalInner[D]](slot.address())
+            *p = move inner
+            available.set(Some(p))
+        }
+        return SnapshotInnerCell[D] { available: available }
+    }
+
+    @no_suspend
+    fn borrow(self) -> SnapshotInnerLease[D] {
+        let p = self.available.get() ?? {
+            assert_msg(false, "snapshot signal storage already borrowed or destroyed")
+            unsafe { ptr.from_addr[*mut SnapshotSignalInner[D]](0) }
+        }
+        self.available.set(None)
+        let inner = unsafe { *p }
+        return SnapshotInnerLease[D] { cell: self, slot: p, inner: move inner }
+    }
+
+    fn destroy(self) -> void {
+        let p = self.available.get() ?? { return }
+        self.available.set(None)
+        unsafe { builtin.drop_in_place[SnapshotSignalInner[D]](*p) }
+    }
+}
+
 @pure
 @no_alloc
 @no_suspend
@@ -229,7 +284,7 @@ pub struct SnapshotSignal[S, D] {
     epoch_sig: SignalHandle,
     arena: ArenaMgr,
     state: UnsafeCell[SnapshotSignalState[S]],
-    ptr: *mut SnapshotSignalInner[D],
+    inner: SnapshotInnerCell[D],
 }
 
 impl[S, D] SnapshotSignal[S, D] {
@@ -295,28 +350,17 @@ impl[S, D] SnapshotSignal[S, D] {
                 release_hook: release_snapshot,
             })
         }
-        let r = ArenaRef[SnapshotSignalInner[D]].new(arena) ?? {
-            assert(false)
-            return SnapshotSignal[S, D] {
-                graph_instance: graph.graph_instance(), owner: owner, epoch_sig: sig,
-                arena: arena, state: state, ptr: unsafe { ptr.from_addr[*mut SnapshotSignalInner[D]](0) },
-            }
-        }
-        let p = unsafe {
-            let ptr_inner = ptr.from_addr[*mut SnapshotSignalInner[D]](r.address())
-            *ptr_inner = SnapshotSignalInner[D] {
-                ring: Vec[DeltaEnvelope[D]].new(),
-                consumers: Vec[SnapshotConsumerSlot].new(),
-            }
-            ptr_inner
-        }
+        let inner = SnapshotInnerCell[D].new(arena, SnapshotSignalInner[D] {
+            ring: Vec[DeltaEnvelope[D]].new(),
+            consumers: Vec[SnapshotConsumerSlot].new(),
+        })
         return SnapshotSignal[S, D] {
             graph_instance: graph.graph_instance(),
             owner: owner,
             epoch_sig: sig,
             arena: arena,
             state: state,
-            ptr: p,
+            inner: inner,
         }
     }
 
@@ -324,7 +368,8 @@ impl[S, D] SnapshotSignal[S, D] {
     pub fn epoch_signal(self) -> SignalHandle { return self.epoch_sig }
 
     pub fn stats(self) -> SnapshotRingStats {
-        return unsafe { (*self.ptr).stats[S](self.state.get()) }
+        let lease = self.inner.borrow()
+        return lease.inner.stats[S](self.state.get())
     }
 
     /// Registers an independent consumer cursor starting at `last_seen_epoch = 0`
@@ -336,11 +381,13 @@ impl[S, D] SnapshotSignal[S, D] {
         if self.state.get().disposed {
             return Err(SnapshotSignalError.Disposed)
         }
-        return unsafe { (*self.ptr).register(default_reset_chunk_units) }
+        let mut lease = self.inner.borrow()
+        return lease.inner.register(default_reset_chunk_units)
     }
 
     pub fn unregister_consumer(self, consumer: SnapshotConsumerId) -> bool {
-        return unsafe { (*self.ptr).unregister(consumer) }
+        let mut lease = self.inner.borrow()
+        return lease.inner.unregister(consumer)
     }
 
     /// Read the packed value used by graph bindings, without exposing a read context.
@@ -391,7 +438,10 @@ impl[S, D] SnapshotSignal[S, D] {
         let prev_epoch = st.current_epoch
         let prev_snap = st.current_snapshot
         let next_epoch = prev_epoch + 1
-        unsafe { (*self.ptr).retain_delta[S](mut st, next_epoch, delta, approx_bytes) }
+        {
+            let mut lease = self.inner.borrow()
+            lease.inner.retain_delta[S](mut st, next_epoch, delta, approx_bytes)
+        }
 
         let hook = st.release_hook
         st.current_snapshot = next_snapshot
@@ -465,7 +515,8 @@ impl[S, D] SnapshotSignal[S, D] {
         live_epoch: u64,
         consumer: SnapshotConsumerId,
     ) -> Result[SnapshotPull[S, D], SnapshotSignalError] {
-        return unsafe { (*self.ptr).pull[S](self.state.get(), live_epoch, consumer) }
+        let mut lease = self.inner.borrow()
+        return lease.inner.pull[S](self.state.get(), live_epoch, consumer)
     }
 
     /// Pulls changes for `consumer` via `ReadCtx` without creating a reactive dependency edge.
@@ -527,7 +578,10 @@ impl[S, D] SnapshotSignal[S, D] {
         st.buffered_bytes = 0
         st.retired_snapshots = st.retired_snapshots + 1
         self.state.set(st)
-        unsafe { (*self.ptr).ring.clear() }
+        {
+            let mut lease = self.inner.borrow()
+            lease.inner.ring.clear()
+        }
         if let Some(rel) = hook {
             rel(last_snap)
         }
@@ -536,9 +590,7 @@ impl[S, D] SnapshotSignal[S, D] {
 
     /// Releases heap containers owned by the `SnapshotSignal` handle.
     pub fn destroy(self) -> void {
-        if builtin.addr(self.ptr) != 0 {
-            unsafe { builtin.drop_in_place[SnapshotSignalInner[D]](*self.ptr) }
-        }
+        self.inner.destroy()
         self.arena.destroy()
     }
 }
