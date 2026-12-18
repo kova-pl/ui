@@ -1091,30 +1091,39 @@ export function createWebSurfaceManager(options = {}) {
   let nextSlotId = 1
   let nextImageTicket = 1
   let sharedGpuReady = null
+  let resolvedGpuPipe = null
+  let gpuEpoch = 0
   let lastDevice = null
+  let disposed = false
 
   function queryCapabilities() {
     return detectBrowserCapabilities(env)
   }
 
   async function initGpuBackend(forceFresh = false) {
+    if (disposed) return null
     if (forceFresh) {
+      gpuEpoch++
       resetSharedGpuDevice(lastDevice)
       sharedGpuReady = null
+      resolvedGpuPipe = null
     }
     if (!env?.navigator?.gpu) return null
     if (!sharedGpuReady) {
-      sharedGpuReady = (async () => {
+      const epoch = gpuEpoch
+      const pending = (async () => {
         const device = await getSharedGpuDevice(env)
-        if (!device) return null
+        if (!device || disposed || epoch !== gpuEpoch) return null
         lastDevice = device
         const pipe = await prewarmWebGpuSdfPipeline(env, device)
-        if (!pipe) return null
+        if (!pipe || disposed || epoch !== gpuEpoch) return null
+        resolvedGpuPipe = pipe
         return pipe
       })().catch(() => {
-        sharedGpuReady = null
+        if (sharedGpuReady === pending) sharedGpuReady = null
         return null
       })
+      sharedGpuReady = pending
     }
     return sharedGpuReady
   }
@@ -1125,7 +1134,14 @@ export function createWebSurfaceManager(options = {}) {
   }
 
   const unsubLost = onSharedGpuDeviceLost((info, lostDev) => {
-    for (const s of surfaces.values()) {
+    if (disposed) return
+    if (!lostDev || lastDevice === lostDev || resolvedGpuPipe?.device === lostDev) {
+      gpuEpoch++
+      sharedGpuReady = null
+      resolvedGpuPipe = null
+      if (!lostDev || lastDevice === lostDev) lastDevice = null
+    }
+    for (const s of Array.from(surfaces.values())) {
       if (s.phase === SurfaceSlotPhase.Destroyed) continue
       if (!lostDev || s.gpu?.device === lostDev) {
         s.phase = SurfaceSlotPhase.DeviceLost
@@ -1166,35 +1182,47 @@ export function createWebSurfaceManager(options = {}) {
     const { device, format, bindGroupLayout, pipeline, sampler } = pipe
     const context = s.canvas?.getContext?.('webgpu')
     if (!context) return false
-    context.configure({ device, format, alphaMode: 'premultiplied' })
-    const BufUsage = env?.GPUBufferUsage ?? globalThis.GPUBufferUsage ?? {
-      UNIFORM: 64, STORAGE: 128, COPY_DST: 8,
+    let globalsBuffer = null
+    let instanceBuffer = null
+    let atlas = null
+    try {
+      context.configure({ device, format, alphaMode: 'premultiplied' })
+      const BufUsage = env?.GPUBufferUsage ?? globalThis.GPUBufferUsage ?? {
+        UNIFORM: 64, STORAGE: 128, COPY_DST: 8,
+      }
+      globalsBuffer = device.createBuffer({
+        size: 32,
+        usage: BufUsage.UNIFORM | BufUsage.COPY_DST,
+      })
+      const instanceCapacity = 1024
+      instanceBuffer = device.createBuffer({
+        size: instanceCapacity * SDF_INSTANCE_BYTES,
+        usage: BufUsage.STORAGE | BufUsage.COPY_DST,
+      })
+      atlas = createZeroCopyVectorAtlas(device, env, options.atlasSize ?? 1024)
+      const bindGroup = device.createBindGroup({
+        layout: bindGroupLayout,
+        entries: [
+          { binding: 0, resource: { buffer: globalsBuffer } },
+          { binding: 1, resource: { buffer: instanceBuffer } },
+          { binding: 2, resource: atlas.view },
+          { binding: 3, resource: sampler },
+        ],
+      })
+      s.gpu = {
+        device, format, context, bindGroupLayout, pipeline, sampler,
+        globalsBuffer, instanceBuffer, instanceCapacity, atlas, bindGroup,
+      }
+      s.ctx2d = null
+      s.backend = RenderBackendKind.WebGpuSdfPrimary
+      return true
+    } catch {
+      try { context.unconfigure?.() } catch {}
+      try { globalsBuffer?.destroy?.() } catch {}
+      try { instanceBuffer?.destroy?.() } catch {}
+      try { atlas?.destroy?.() } catch {}
+      return false
     }
-    const globalsBuffer = device.createBuffer({
-      size: 32,
-      usage: BufUsage.UNIFORM | BufUsage.COPY_DST,
-    })
-    const instanceCapacity = 1024
-    const instanceBuffer = device.createBuffer({
-      size: instanceCapacity * SDF_INSTANCE_BYTES,
-      usage: BufUsage.STORAGE | BufUsage.COPY_DST,
-    })
-    const atlas = createZeroCopyVectorAtlas(device, env, options.atlasSize ?? 1024)
-    const bindGroup = device.createBindGroup({
-      layout: bindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: globalsBuffer } },
-        { binding: 1, resource: { buffer: instanceBuffer } },
-        { binding: 2, resource: atlas.view },
-        { binding: 3, resource: sampler },
-      ],
-    })
-    s.gpu = {
-      device, format, context, bindGroupLayout, pipeline, sampler,
-      globalsBuffer, instanceBuffer, instanceCapacity, atlas, bindGroup,
-    }
-    s.backend = RenderBackendKind.WebGpuSdfPrimary
-    return true
   }
 
   function bindCanvas2dToSurface(s) {
@@ -1206,6 +1234,7 @@ export function createWebSurfaceManager(options = {}) {
   }
 
   async function createSurfaceAsync({ canvas, canvasDomSlot = 0, logicalW, logicalH, dpr = 1, preferredBackend = 0 }) {
+    if (disposed) return { ok: false, code: WEB_PAL_ERR_STALE_HANDLE, handle: 0n }
     const el = canvas ?? canvasRegistry.get(canvasDomSlot)
     if (!el || logicalW <= 0 || logicalH <= 0 || dpr <= 0) {
       return { ok: false, code: WEB_PAL_ERR_INVALID_ARG, handle: 0n }
@@ -1215,6 +1244,7 @@ export function createWebSurfaceManager(options = {}) {
     const handle = packSurfaceHandle(generation, slotId)
     const s = {
       slotId, generation, handle, canvas: el,
+      preferredBackend,
       phase: SurfaceSlotPhase.Created,
       backend: RenderBackendKind.Unavailable,
       logicalW, logicalH, dpr,
@@ -1240,6 +1270,7 @@ export function createWebSurfaceManager(options = {}) {
     let bound = false
     if (preferredBackend !== RenderBackendKind.Canvas2dFallback && env?.navigator?.gpu) {
       const pipe = await initGpuBackend(false)
+      if (disposed) return { ok: false, code: WEB_PAL_ERR_STALE_HANDLE, handle: 0n }
       if (pipe) bound = bindGpuResourcesToSurface(s, pipe)
     }
     if (!bound) {
@@ -1285,26 +1316,87 @@ export function createWebSurfaceManager(options = {}) {
     s.gpu = null
   }
 
-  async function recoverSurfaceAsync(handle) {
-    const s = lookupSurface(handle) ?? surfaces.get(unpackSurfaceHandle(handle).slotId)
-    if (!s || s.phase === SurfaceSlotPhase.Destroyed) {
-      return { ok: false, code: WEB_PAL_ERR_STALE_HANDLE, handle: 0n }
-    }
-    s.phase = SurfaceSlotPhase.DeviceLost
-    releaseSurfaceGpu(s)
-    s.generation++
-    s.handle = packSurfaceHandle(s.generation, s.slotId)
-    s.needsFullRepaint = true
+  function isSurfaceCurrent(s, targetGen) {
+    return !disposed &&
+      surfaces.get(s.slotId) === s &&
+      s.phase !== SurfaceSlotPhase.Destroyed &&
+      s.generation === targetGen
+  }
 
+  function destroyRebuiltLayers(layers) {
+    for (const item of layers) {
+      try { item.gpuLayer?.destroy?.() } catch {}
+    }
+  }
+
+  async function completeSurfaceRecoveryAsync(s, targetGen) {
     let bound = false
-    if (env?.navigator?.gpu) {
-      const pipe = await initGpuBackend(true)
-      if (pipe) {
-        bound = bindGpuResourcesToSurface(s, pipe)
-        for (const layer of s.customLayers) {
-          layer.gpuLayer = await createCustomShaderLayer(pipe.device, pipe.format, layer.source, layer.uniforms)
+    const canUseGpu = s.preferredBackend !== RenderBackendKind.Canvas2dFallback && !s.ctx2d && !!env?.navigator?.gpu
+    if (canUseGpu) {
+      gpuEpoch++
+      const epoch = gpuEpoch
+      resetSharedGpuDevice(lastDevice)
+      sharedGpuReady = null
+      resolvedGpuPipe = null
+      let device = null
+      try {
+        device = await getSharedGpuDevice(env)
+      } catch {
+        device = null
+      }
+      if (!isSurfaceCurrent(s, targetGen)) {
+        return { ok: false, code: WEB_PAL_ERR_STALE_HANDLE, handle: 0n }
+      }
+      if (device) {
+        if (!disposed && epoch === gpuEpoch) lastDevice = device
+        let pipe = null
+        try {
+          pipe = await prewarmWebGpuSdfPipeline(env, device)
+        } catch {
+          pipe = null
+        }
+        if (!isSurfaceCurrent(s, targetGen)) {
+          return { ok: false, code: WEB_PAL_ERR_STALE_HANDLE, handle: 0n }
+        }
+        if (pipe) {
+          if (!disposed && epoch === gpuEpoch) {
+            resolvedGpuPipe = pipe
+            sharedGpuReady = Promise.resolve(pipe)
+          }
+          const layerSnapshot = s.customLayers.slice()
+          const rebuiltLayers = []
+          for (const layer of layerSnapshot) {
+            let gpuLayer = null
+            try {
+              gpuLayer = await createCustomShaderLayer(pipe.device, pipe.format, layer.source, layer.uniforms, env)
+            } catch {
+              destroyRebuiltLayers(rebuiltLayers)
+              if (!isSurfaceCurrent(s, targetGen)) {
+                return { ok: false, code: WEB_PAL_ERR_STALE_HANDLE, handle: 0n }
+              }
+              return { ok: false, code: WEB_PAL_ERR_DEVICE_LOST, handle: 0n }
+            }
+            if (!isSurfaceCurrent(s, targetGen)) {
+              try { gpuLayer?.destroy?.() } catch {}
+              destroyRebuiltLayers(rebuiltLayers)
+              return { ok: false, code: WEB_PAL_ERR_STALE_HANDLE, handle: 0n }
+            }
+            rebuiltLayers.push({ layer, gpuLayer })
+          }
+          bound = bindGpuResourcesToSurface(s, pipe)
+          if (bound) {
+            for (const item of rebuiltLayers) {
+              if (s.customLayers.includes(item.layer)) item.layer.gpuLayer = item.gpuLayer
+              else { try { item.gpuLayer?.destroy?.() } catch {} }
+            }
+          } else {
+            destroyRebuiltLayers(rebuiltLayers)
+          }
         }
       }
+    }
+    if (!isSurfaceCurrent(s, targetGen)) {
+      return { ok: false, code: WEB_PAL_ERR_STALE_HANDLE, handle: 0n }
     }
     if (!bound) bound = bindCanvas2dToSurface(s)
     if (!bound) return { ok: false, code: WEB_PAL_ERR_DEVICE_LOST, handle: 0n }
@@ -1321,6 +1413,27 @@ export function createWebSurfaceManager(options = {}) {
       recoveryReceipt = presentFrame(s.handle, BigInt(s.resizeEpoch))
     }
     return { ok: true, code: WEB_PAL_OK, handle: s.handle, phase: s.phase, receipt: recoveryReceipt }
+  }
+
+  function beginSurfaceRecovery(handle) {
+    if (disposed) return null
+    const s = lookupSurface(handle)
+    if (!s) return null
+    s.phase = SurfaceSlotPhase.DeviceLost
+    releaseSurfaceGpu(s)
+    s.generation++
+    const targetGen = s.generation
+    const nextHandle = packSurfaceHandle(targetGen, s.slotId)
+    s.handle = nextHandle
+    s.needsFullRepaint = true
+    const promise = completeSurfaceRecoveryAsync(s, targetGen)
+    return { handle: nextHandle, promise }
+  }
+
+  function recoverSurfaceAsync(handle) {
+    const tx = beginSurfaceRecovery(handle)
+    if (!tx) return Promise.resolve({ ok: false, code: WEB_PAL_ERR_STALE_HANDLE, handle: 0n })
+    return tx.promise
   }
 
   function submitDecodedTape(handle, frameId, ops, damageRects = null, scrollBlit = null) {
@@ -1549,7 +1662,13 @@ export function createWebSurfaceManager(options = {}) {
   async function attachCustomShaderLayer(handle, { source, uniforms = '', clipRect = null }) {
     const s = lookupSurface(handle)
     if (!s || !s.gpu) return { ok: false, code: WEB_PAL_ERR_UNSUPPORTED }
-    const gpuLayer = await createCustomShaderLayer(s.gpu.device, s.gpu.format, source, uniforms)
+    const targetGen = s.generation
+    const expectedDevice = s.gpu.device
+    const gpuLayer = await createCustomShaderLayer(expectedDevice, s.gpu.format, source, uniforms, env)
+    if (!isSurfaceCurrent(s, targetGen) || !s.gpu || s.gpu.device !== expectedDevice) {
+      try { gpuLayer?.destroy?.() } catch {}
+      return { ok: false, code: WEB_PAL_ERR_STALE_HANDLE }
+    }
     const entry = { source, uniforms, clipRect, gpuLayer }
     s.customLayers.push(entry)
     s.needsFullRepaint = true
@@ -1571,6 +1690,7 @@ export function createWebSurfaceManager(options = {}) {
   const webPalImports = {
     web_pal_query_capabilities: () => queryCapabilities(),
     web_pal_surface_create: (canvasDomSlot, logicalW, logicalH, dpr, preferredBackend) => {
+      if (disposed) return BigInt(WEB_PAL_ERR_STALE_HANDLE)
       const el = canvasRegistry.get(canvasDomSlot)
       if (!el || logicalW <= 0 || logicalH <= 0 || dpr <= 0) return BigInt(WEB_PAL_ERR_INVALID_ARG)
       const slotId = nextSlotId++
@@ -1578,8 +1698,9 @@ export function createWebSurfaceManager(options = {}) {
       const handle = packSurfaceHandle(generation, slotId)
       const s = {
         slotId, generation, handle, canvas: el,
-        phase: SurfaceSlotPhase.Active,
-        backend: RenderBackendKind.Canvas2dFallback,
+        preferredBackend,
+        phase: SurfaceSlotPhase.Created,
+        backend: RenderBackendKind.Unavailable,
         logicalW, logicalH, dpr,
         pixelWidth: snapPhysicalPx(logicalW, dpr),
         pixelHeight: snapPhysicalPx(logicalH, dpr),
@@ -1590,14 +1711,15 @@ export function createWebSurfaceManager(options = {}) {
         stats: { submissions: 0, drawCalls: 0, skippedStaticFrames: 0, recoveries: 0, complexAtlasUploads: 0 },
         resizeObserver: null,
       }
-      if (preferredBackend !== RenderBackendKind.Canvas2dFallback && sharedGpuReady) {
-        sharedGpuReady.then(pipe => {
-          if (pipe && s.phase === SurfaceSlotPhase.Active && !s.gpu) {
-            if (bindGpuResourcesToSurface(s, pipe)) s.needsFullRepaint = true
-          }
-        }).catch(() => {})
+      let bound = false
+      if (preferredBackend !== RenderBackendKind.Canvas2dFallback && resolvedGpuPipe) {
+        bound = bindGpuResourcesToSurface(s, resolvedGpuPipe)
       }
-      bindCanvas2dToSurface(s)
+      if (!bound) {
+        bound = bindCanvas2dToSurface(s)
+      }
+      if (!bound) return BigInt(WEB_PAL_ERR_UNSUPPORTED)
+      s.phase = SurfaceSlotPhase.Active
       applyBackingSize(s, logicalW, logicalH, dpr)
       surfaces.set(slotId, s)
       return handle
@@ -1651,31 +1773,34 @@ export function createWebSurfaceManager(options = {}) {
     },
     web_pal_surface_present: (surfaceHandle, frameId) => presentFrame(surfaceHandle, frameId).code,
     web_pal_surface_recover_device: (surfaceHandle) => {
-      const s = lookupSurface(surfaceHandle) ?? surfaces.get(unpackSurfaceHandle(surfaceHandle).slotId)
-      if (!s || s.phase === SurfaceSlotPhase.Destroyed) return BigInt(WEB_PAL_ERR_STALE_HANDLE)
-      s.generation++
-      s.handle = packSurfaceHandle(s.generation, s.slotId)
-      s.phase = SurfaceSlotPhase.Active
-      s.needsFullRepaint = true
-      s.stats.recoveries++
-      recoverSurfaceAsync(s.handle).catch(() => {})
-      return s.handle
+      const tx = beginSurfaceRecovery(surfaceHandle)
+      if (!tx) return BigInt(WEB_PAL_ERR_STALE_HANDLE)
+      tx.promise.catch(() => {})
+      return tx.handle
     },
     web_pal_surface_destroy: (surfaceHandle) => destroySurface(surfaceHandle),
     web_pal_image_decode_async: (srcPtr, srcLen, isUrl) => {
+      if (disposed) return WEB_PAL_ERR_STALE_HANDLE
       if (!memBridge) return WEB_PAL_ERR_UNSUPPORTED
       const r = memBridge.readBytesCopy(srcPtr, srcLen)
       if (!r.ok) return r.code
       const ticket = nextImageTicket++
-      const rec = { status: WEB_PAL_PENDING, width: 0, height: 0, textureId: ticket, bitmap: null }
+      const rec = { status: WEB_PAL_PENDING, width: 0, height: 0, textureId: ticket, bitmap: null, destroyed: false }
       images.set(ticket, rec)
       if (typeof env?.createImageBitmap === 'function' && typeof env?.Blob === 'function' && !isUrl) {
         env.createImageBitmap(new env.Blob([r.bytes])).then(bmp => {
+          if (disposed || rec.destroyed || images.get(ticket) !== rec) {
+            try { bmp?.close?.() } catch {}
+            return
+          }
           rec.bitmap = bmp
           rec.width = bmp.width >>> 0
           rec.height = bmp.height >>> 0
           rec.status = WEB_PAL_OK
-        }).catch(() => { rec.status = WEB_PAL_ERR_INVALID_ARG })
+        }).catch(() => {
+          if (disposed || rec.destroyed || images.get(ticket) !== rec) return
+          rec.status = WEB_PAL_ERR_INVALID_ARG
+        })
       } else {
         rec.status = WEB_PAL_OK
       }
@@ -1683,7 +1808,7 @@ export function createWebSurfaceManager(options = {}) {
     },
     web_pal_image_poll: (ticket, outMetaPtr, outMetaCap) => {
       const rec = images.get(ticket)
-      if (!rec) return WEB_PAL_ERR_STALE_HANDLE
+      if (!rec || rec.destroyed) return WEB_PAL_ERR_STALE_HANDLE
       if (rec.status !== WEB_PAL_OK) return rec.status
       if (outMetaCap < 12) return WEB_PAL_ERR_OUT_OF_BOUNDS
       const sc = validateLinearSlice(memory, outMetaPtr, 12)
@@ -1697,7 +1822,9 @@ export function createWebSurfaceManager(options = {}) {
     web_pal_image_destroy: (textureId) => {
       const rec = images.get(textureId)
       if (!rec) return WEB_PAL_ERR_STALE_HANDLE
-      rec.bitmap?.close?.()
+      rec.destroyed = true
+      try { rec.bitmap?.close?.() } catch {}
+      rec.bitmap = null
       images.delete(textureId)
       return WEB_PAL_OK
     },
@@ -1717,8 +1844,19 @@ export function createWebSurfaceManager(options = {}) {
     getSurface: (handle) => lookupSurface(handle),
     webPalImports,
     dispose() {
+      if (disposed) return
+      disposed = true
+      gpuEpoch++
       unsubLost()
+      sharedGpuReady = null
+      resolvedGpuPipe = null
       for (const s of Array.from(surfaces.values())) destroySurface(s.handle)
+      for (const [ticket, rec] of Array.from(images.entries())) {
+        rec.destroyed = true
+        try { rec.bitmap?.close?.() } catch {}
+        rec.bitmap = null
+        images.delete(ticket)
+      }
     },
   }
 }
