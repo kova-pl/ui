@@ -341,7 +341,7 @@ install(FILES web/runtime/kova-ui-resume.mjs web/runtime/kova-ui-resume.src.mjs
     web/runtime/kova-ui-shader.mjs web/runtime/kova-ui-a11y.mjs
     web/runtime/kova-ui-hatch.c
     DESTINATION web/runtime)
-install(DIRECTORY x/ui x/pal x/runtime x/infra x/view_backend x/tooling x/dev DESTINATION x)
+install(DIRECTORY x/ui x/pal x/runtime x/infra x/view_backend x/app DESTINATION x)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)
