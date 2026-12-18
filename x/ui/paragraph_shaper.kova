@@ -119,6 +119,25 @@ pub fn fnv1a_para_hash(s: String) -> u64 {
     return h
 }
 
+/// Returns the largest valid UTF-8 character boundary `<= max_bytes` in `s`.
+@pure
+@no_alloc
+@no_suspend
+pub fn utf8_probe_end(s: String, max_bytes: i64) -> i64 {
+    let n = s.len()
+    if max_bytes <= 0 || n <= 0 {
+        return 0
+    }
+    if n <= max_bytes {
+        return n
+    }
+    let mut end = max_bytes
+    while end > 0 && (builtin.to[i64](s[end]) & 0xc0) == 0x80 {
+        end = end - 1
+    }
+    return end
+}
+
 /// Converts a UTF-16 code-unit offset inside a valid UTF-8 `String` into a byte offset,
 /// clamping mid-surrogate targets cleanly to the leading scalar boundary.
 @pure
@@ -268,6 +287,9 @@ struct PureParagraphInner {
     items: Vec[PlacedParagraphItem],
     box_rects: Vec[SurfaceRect],
     runs: Vec[PositionedShapedRun],
+    spans: Vec[ParaTextSpan],
+    inline_boxes: Vec[ParaInlineBoxSpec],
+    strut: ParaStrutMetrics,
     utf16_len: u32,
 }
 
@@ -327,8 +349,10 @@ impl PureParagraph {
         let base_size = if base_gm.cell_h_px > 4.0 { base_gm.cell_h_px / 1.35 } else { 14.0 }
 
         // Keep probe call through TextShaper so KOV-1611 fast/slow telemetry & classification stay engaged
-        if byte_len(text) > 0 {
-            let probe_runs = shaper.shape_line(if byte_len(text) <= 64 { text } else { text[0..64] + "" })
+        let probe_end = utf8_probe_end(text, 64)
+        if probe_end > 0 {
+            let probe_text = if probe_end == byte_len(text) { text } else { text[0..probe_end] + "" }
+            let probe_runs = shaper.shape_line(probe_text)
             probe_runs.drop()
         }
 
@@ -827,6 +851,9 @@ impl PureParagraph {
                 items: move items,
                 box_rects: move box_rects,
                 runs: move runs,
+                spans: move spans,
+                inline_boxes: move inline_boxes,
+                strut: strut,
                 utf16_len: cur_u16,
             }
             ptr_inner
@@ -897,6 +924,23 @@ impl PureParagraph {
         let u0 = utf8_byte_to_utf16_offset(self.text, byte_start)
         let u1 = utf8_byte_to_utf16_offset(self.text, byte_end)
         return self.selection_rects(u0, u1)
+    }
+
+    fn matches_cache_identity(
+        self,
+        text: String,
+        spans: []ParaTextSpan,
+        inline_boxes: []ParaInlineBoxSpec,
+        strut: ParaStrutMetrics,
+    ) -> bool {
+        if self.text != text {
+            return false
+        }
+        let addr = unsafe { builtin.addr(self.ptr) }
+        if addr == 0 {
+            return false
+        }
+        return unsafe { (*self.ptr).matches_cache_identity(spans, inline_boxes, strut) }
     }
 }
 
@@ -1105,6 +1149,17 @@ impl PureParagraphInner {
         }
         return out
     }
+
+    fn matches_cache_identity(
+        self,
+        spans: []ParaTextSpan,
+        inline_boxes: []ParaInlineBoxSpec,
+        strut: ParaStrutMetrics,
+    ) -> bool {
+        return ps_strut_equal(self.strut, strut) &&
+               ps_spans_equal(self.spans.as_slice(), spans) &&
+               ps_boxes_equal(self.inline_boxes.as_slice(), inline_boxes)
+    }
 }
 
 /// Computes box-aware IME candidate window anchor & caret geometry clamped inside `viewport_bounds`.
@@ -1150,33 +1205,120 @@ pub fn compute_pure_box_aware_ime_geometry(
     }
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn ps_fnv_mix(h: u64, v: u64) -> u64 {
+    let prime: u64 = 0x100000001b3
+    return (h ^ v).wrapping_mul(prime)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ps_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        return 0
+    }
+    return builtin.bitcast[u32](v)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ps_spans_equal(a: []ParaTextSpan, b: []ParaTextSpan) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < a.len() {
+        let sa = a[i]
+        let sb = b[i]
+        if sa.byte_range.start != sb.byte_range.start ||
+           sa.byte_range.end != sb.byte_range.end ||
+           sa.font_token != sb.font_token ||
+           ps_f32_bits(sa.font_size) != ps_f32_bits(sb.font_size) ||
+           sa.weight != sb.weight ||
+           sa.italic != sb.italic ||
+           sa.monospace != sb.monospace ||
+           sa.tabular_nums != sb.tabular_nums ||
+           sa.fg_rgba != sb.fg_rgba {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ps_boxes_equal(a: []ParaInlineBoxSpec, b: []ParaInlineBoxSpec) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < a.len() {
+        let ba = a[i]
+        let bb = b[i]
+        if ba.byte_offset != bb.byte_offset ||
+           ps_f32_bits(ba.width) != ps_f32_bits(bb.width) ||
+           ps_f32_bits(ba.ascent) != ps_f32_bits(bb.ascent) ||
+           ps_f32_bits(ba.descent) != ps_f32_bits(bb.descent) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ps_strut_equal(a: ParaStrutMetrics, b: ParaStrutMetrics) -> bool {
+    if a.enabled != b.enabled {
+        return false
+    }
+    if !a.enabled {
+        return true
+    }
+    return ps_f32_bits(a.min_ascent) == ps_f32_bits(b.min_ascent) &&
+           ps_f32_bits(a.min_descent) == ps_f32_bits(b.min_descent)
+}
+
+@pure
+@no_alloc
+@no_suspend
 fn ps_hash_style_and_boxes(spans: []ParaTextSpan, boxes: []ParaInlineBoxSpec, strut: ParaStrutMetrics) -> u64 {
     let mut h: u64 = 0x9e3779b97f4a7c15
-    let prime: u64 = 0x100000001b3
+    h = ps_fnv_mix(h, builtin.lossy_to[u64](spans.len()))
     let mut i: i64 = 0
     while i < spans.len() {
         let sp = spans[i]
-        let packed = (builtin.to[u64](sp.byte_range.start) << 32) |
-                     builtin.to[u64](sp.byte_range.end) ^
-                     (builtin.to[u64](builtin.lossy_to[u32](sp.font_size * 16.0)) << 16) ^
-                     builtin.to[u64](sp.weight) ^
-                     (builtin.to[u64](sp.fg_rgba) << 1)
-        h = (h ^ packed).wrapping_mul(prime)
+        let mut flags: u64 = builtin.to[u64](sp.font_token)
+        if sp.italic { flags = flags | 256 }
+        if sp.monospace { flags = flags | 512 }
+        if sp.tabular_nums { flags = flags | 1024 }
+        h = ps_fnv_mix(h, (builtin.to[u64](sp.byte_range.start) << 32) | builtin.to[u64](sp.byte_range.end))
+        h = ps_fnv_mix(h, (builtin.to[u64](ps_f32_bits(sp.font_size)) << 32) | builtin.to[u64](sp.weight))
+        h = ps_fnv_mix(h, (builtin.to[u64](sp.fg_rgba) << 32) | flags)
         i = i + 1
     }
+    h = ps_fnv_mix(h, 0x517cc1b727220a95)
+    h = ps_fnv_mix(h, builtin.lossy_to[u64](boxes.len()))
     let mut bi: i64 = 0
     while bi < boxes.len() {
         let bx = boxes[bi]
-        let bpack = (builtin.to[u64](bx.byte_offset) << 32) ^
-                    (builtin.to[u64](builtin.lossy_to[u32](bx.width * 16.0)) << 12) ^
-                    builtin.to[u64](builtin.lossy_to[u32]((bx.ascent + bx.descent) * 16.0))
-        h = (h ^ bpack).wrapping_mul(prime)
+        h = ps_fnv_mix(h, (builtin.to[u64](bx.byte_offset) << 32) | builtin.to[u64](ps_f32_bits(bx.width)))
+        h = ps_fnv_mix(h, (builtin.to[u64](ps_f32_bits(bx.ascent)) << 32) | builtin.to[u64](ps_f32_bits(bx.descent)))
         bi = bi + 1
     }
+    h = ps_fnv_mix(h, 0x2545f4914f6cdd1d)
     if strut.enabled {
-        let spack = (builtin.to[u64](builtin.lossy_to[u32](strut.min_ascent * 16.0)) << 16) ^
-                    builtin.to[u64](builtin.lossy_to[u32](strut.min_descent * 16.0))
-        h = (h ^ spack).wrapping_mul(prime)
+        h = ps_fnv_mix(h, 1)
+        h = ps_fnv_mix(h, (builtin.to[u64](ps_f32_bits(strut.min_ascent)) << 32) | builtin.to[u64](ps_f32_bits(strut.min_descent)))
+    } else {
+        h = ps_fnv_mix(h, 0)
     }
     return h
 }
@@ -1184,7 +1326,7 @@ fn ps_hash_style_and_boxes(spans: []ParaTextSpan, boxes: []ParaInlineBoxSpec, st
 struct PureRetainedCacheEntry {
     text_hash: u64,
     style_hash: u64,
-    width_q4: u32,
+    width_bits: u32,
     last_used_tick: u64,
     para: PureParagraph,
 }
@@ -1194,7 +1336,7 @@ struct PureTransientCacheSlot {
     revision: u32,
     text_hash: u64,
     style_hash: u64,
-    width_q4: u32,
+    width_bits: u32,
     para: Option[PureParagraph],
 }
 
@@ -1249,7 +1391,7 @@ impl PureParagraphCache {
                 revision: 0,
                 text_hash: 0,
                 style_hash: 0,
-                width_q4: 0,
+                width_bits: 0,
                 para: None,
             })
             ti = ti + 1
@@ -1373,7 +1515,11 @@ impl PureParagraphCacheInner {
         max_width: f32,
         strut: ParaStrutMetrics,
     ) -> Result[PureParagraph, ParagraphShapeError] {
-        let width_q4 = builtin.lossy_to[u32](ps_max_f32(1.0, max_width) * 16.0)
+        if max_width <= 0.0 || max_width != max_width {
+            return Err(ParagraphShapeError.InvalidWidth)
+        }
+        let wrap_w = if max_width >= 8.0 { max_width } else { 8.0 }
+        let width_bits = ps_f32_bits(wrap_w)
         let style_h = ps_hash_style_and_boxes(spans.as_slice(), inline_boxes.as_slice(), strut)
 
         match tier {
@@ -1385,7 +1531,8 @@ impl PureParagraphCacheInner {
                 let mut i: i64 = 0
                 while i < self.retained.len() {
                     let mut e = self.retained.index_get(i)
-                    if e.text_hash == th && e.style_hash == style_h && e.width_q4 == width_q4 {
+                    if e.text_hash == th && e.style_hash == style_h && e.width_bits == width_bits &&
+                       e.para.matches_cache_identity(text, spans.as_slice(), inline_boxes.as_slice(), strut) {
                         let hit_para = e.para
                         e.last_used_tick = tick
                         let _ = self.retained.set(i, e)
@@ -1415,7 +1562,7 @@ impl PureParagraphCacheInner {
                     let _ = self.retained.set(victim_idx, PureRetainedCacheEntry {
                         text_hash: th,
                         style_hash: style_h,
-                        width_q4: width_q4,
+                        width_bits: width_bits,
                         last_used_tick: tick,
                         para: shaped_keep,
                     })
@@ -1425,7 +1572,7 @@ impl PureParagraphCacheInner {
                     self.retained.push(PureRetainedCacheEntry {
                         text_hash: th,
                         style_hash: style_h,
-                        width_q4: width_q4,
+                        width_bits: width_bits,
                         last_used_tick: tick,
                         para: shaped_keep,
                     })
@@ -1438,10 +1585,12 @@ impl PureParagraphCacheInner {
                 let th = fnv1a_para_hash(text)
                 let cur = self.transient.index_get(slot_idx)
                 if cur.occupied && cur.revision == rev && cur.text_hash == th &&
-                   cur.style_hash == style_h && cur.width_q4 == width_q4 {
+                   cur.style_hash == style_h && cur.width_bits == width_bits {
                     if let Some(p) = cur.para {
-                        self.stats.transient_hits += 1
-                        return Ok(p)
+                        if p.matches_cache_identity(text, spans.as_slice(), inline_boxes.as_slice(), strut) {
+                            self.stats.transient_hits += 1
+                            return Ok(p)
+                        }
                     }
                 }
                 let shaped = PureParagraph.shape(self.font, self.shaper, text, move spans, move inline_boxes, max_width, strut)?
@@ -1454,7 +1603,7 @@ impl PureParagraphCacheInner {
                     revision: rev,
                     text_hash: th,
                     style_hash: style_h,
-                    width_q4: width_q4,
+                    width_bits: width_bits,
                     para: Some(shaped),
                 })
                 self.stats.transient_shapes += 1
