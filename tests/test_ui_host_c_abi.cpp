@@ -1,150 +1,148 @@
 #include "kova/ffi/kova_ui_host_abi.h"
-
 #include <array>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
-namespace {
+extern "C" {
+uintptr_t* kova_pal_global_slot(uint32_t idx);
+void* kova_transfer_write(uintptr_t endpoint, const uint8_t* data, size_t size);
+void* kova_transfer_read(uintptr_t endpoint);
+int64_t kova_transfer_poll(void* ticket);
+int32_t kova_transfer_copy(void* ticket, uint8_t* out, size_t size);
+void kova_transfer_destroy(void* ticket);
+}
 
-void check(bool cond, const char* msg) {
-    if (!cond) throw std::runtime_error(msg);
+namespace {
+void check(bool cond, const char* msg) { if (!cond) throw std::runtime_error(msg); }
+void set_alloc_fail_on(uintptr_t nth) { *kova_pal_global_slot(3) = nth; }
+uintptr_t alloc_count() { return *kova_pal_global_slot(4); }
+uintptr_t free_count() { return *kova_pal_global_slot(5); }
+
+void check_px(kova_ui_host_t* h, uint32_t c, int x, int y, uint8_t r, uint8_t g, uint8_t b, const char* msg) {
+    kova_ui_rgba_c_t px{};
+    check(kova_ui_host_sample_drawn_pixel(h, c, x, y, &px) && px.r == r && px.g == g && px.b == b, msg);
+}
+
+void check_clip(const std::array<uint8_t, 13>& expected, const char* msg) {
+    std::array<uint8_t, 13> out{};
+    void* rt = kova_transfer_read(1);
+    check(rt != nullptr && kova_transfer_poll(rt) == 13 && kova_transfer_copy(rt, out.data(), out.size()) == 1 && out == expected, msg);
+    kova_transfer_destroy(rt);
 }
 
 void test_hybrid_drawn_vertical_slice_c_abi() {
     check(kova_ui_host_abi_version() == KOVA_UI_ABI_VERSION, "ABI version mismatch");
-
     kova_ui_host_t* host = kova_ui_host_create(420.0f, 280.0f);
     check(host != nullptr, "create host");
+    const kova_ui_node_desc_c_t root_d{KOVA_UI_PRIM_VIEW, KOVA_UI_DIR_COLUMN, 0, 420.0f, 280.0f, 0.0f, 8.0f, 12.0f, false, "HybridPanel", nullptr};
+    const kova_ui_node_desc_c_t title_d{KOVA_UI_PRIM_TEXT, 0, 0, 0.0f, 24.0f, 0.0f, 0.0f, 0.0f, false, nullptr, "Telemetry Metrics"};
+    const kova_ui_node_desc_c_t in_d{KOVA_UI_PRIM_INPUT, 0, 10, 0.0f, 32.0f, 0.0f, 0.0f, 0.0f, true, "Metrics Filter", ""};
+    const kova_ui_node_desc_c_t chart_d{KOVA_UI_PRIM_CANVAS, 0, 6, 0.0f, 140.0f, 0.0f, 0.0f, 0.0f, true, "Latency Distribution Chart", nullptr};
+    const kova_ui_node_desc_c_t btn_d{KOVA_UI_PRIM_VIEW, 0, 4, 0.0f, 32.0f, 0.0f, 0.0f, 0.0f, true, "Reset Filter", "Reset Filter"};
+    const uint32_t root = kova_ui_host_mount_node(host, KOVA_UI_NO_NODE, &root_d);
+    const uint32_t title = kova_ui_host_mount_node(host, root, &title_d), input = kova_ui_host_mount_node(host, root, &in_d);
+    const uint32_t chart = kova_ui_host_mount_node(host, root, &chart_d), button = kova_ui_host_mount_node(host, root, &btn_d);
+    check(root && title && input && chart && button && kova_ui_host_commit(host) == 1, "mount & commit");
 
-    // Root Column container: padding 12, gap 8
-    kova_ui_node_desc_c_t root_desc{};
-    root_desc.primitive = KOVA_UI_PRIM_VIEW;
-    root_desc.direction = KOVA_UI_DIR_COLUMN;
-    root_desc.width = 420.0f;
-    root_desc.height = 280.0f;
-    root_desc.gap = 8.0f;
-    root_desc.padding = 12.0f;
-    root_desc.name = "HybridPanel";
-    const uint32_t root = kova_ui_host_mount_node(host, KOVA_UI_NO_NODE, &root_desc);
-    check(root != KOVA_UI_NO_NODE, "mount root");
+    kova_ui_rect_c_t in_r{}, chart_r{}, btn_r{};
+    check(kova_ui_host_node_bounds(host, input, &in_r) && kova_ui_host_node_bounds(host, chart, &chart_r) &&
+              kova_ui_host_node_bounds(host, button, &btn_r), "node bounds");
+    check(std::fabs(chart_r.w - 396.0f) < 0.5f && std::fabs(chart_r.h - 140.0f) < 0.5f && in_r.y < chart_r.y && chart_r.y < btn_r.y, "layout");
 
-    // 1. Header Text
-    kova_ui_node_desc_c_t title_desc{};
-    title_desc.primitive = KOVA_UI_PRIM_TEXT;
-    title_desc.height = 24.0f;
-    title_desc.text = "Telemetry Metrics";
-    const uint32_t title = kova_ui_host_mount_node(host, root, &title_desc);
-    check(title != KOVA_UI_NO_NODE, "mount title");
-
-    // 2. Native Input (focusable #1)
-    kova_ui_node_desc_c_t input_desc{};
-    input_desc.primitive = KOVA_UI_PRIM_INPUT;
-    input_desc.height = 32.0f;
-    input_desc.role = 10; // Role::TextBox
-    input_desc.focusable = true;
-    input_desc.name = "Metrics Filter";
-    input_desc.text = "";
-    const uint32_t input = kova_ui_host_mount_node(host, root, &input_desc);
-    check(input != KOVA_UI_NO_NODE, "mount native input");
-
-    // 3. Embedded Self-Drawn GPU/Canvas Chart Surface (focusable #2)
-    kova_ui_node_desc_c_t chart_desc{};
-    chart_desc.primitive = KOVA_UI_PRIM_CANVAS;
-    chart_desc.height = 140.0f;
-    chart_desc.role = 6; // Role::Image
-    chart_desc.focusable = true;
-    chart_desc.name = "Latency Distribution Chart";
-    const uint32_t chart = kova_ui_host_mount_node(host, root, &chart_desc);
-    check(chart != KOVA_UI_NO_NODE, "mount drawn chart");
-
-    // 4. Native Sibling Button (focusable #3)
-    kova_ui_node_desc_c_t btn_desc{};
-    btn_desc.primitive = KOVA_UI_PRIM_VIEW;
-    btn_desc.height = 32.0f;
-    btn_desc.role = 4; // Role::Button
-    btn_desc.focusable = true;
-    btn_desc.name = "Reset Filter";
-    btn_desc.text = "Reset Filter";
-    const uint32_t button = kova_ui_host_mount_node(host, root, &btn_desc);
-    check(button != KOVA_UI_NO_NODE, "mount native button");
-
-    check(kova_ui_host_commit(host) == 1, "first commit epoch");
-
-    // Verify parent Flex layout bounds for Native Input, Drawn Chart, and Native Button
-    kova_ui_rect_c_t in_rect{}, chart_rect{}, btn_rect{};
-    check(kova_ui_host_node_bounds(host, input, &in_rect), "input bounds");
-    check(kova_ui_host_node_bounds(host, chart, &chart_rect), "chart bounds");
-    check(kova_ui_host_node_bounds(host, button, &btn_rect), "button bounds");
-    check(std::fabs(chart_rect.w - 396.0f) < 0.5f && std::fabs(chart_rect.h - 140.0f) < 0.5f,
-          "parent allocated exact 396x140 bounds to drawn chart");
-    check(in_rect.y < chart_rect.y && chart_rect.y < btn_rect.y,
-          "vertical flow order Input -> Drawn Chart -> Button");
-
-    // Paint self-drawn bars into the chart surface & verify real offscreen RGBA pixels
     const std::array<kova_ui_draw_bar_c_t, 3> bars{{
         {{10.0f, 40.0f, 80.0f, 90.0f}, {56, 173, 250, 255}, 0.0f, "p50: 1.2ms"},
         {{110.0f, 20.0f, 80.0f, 110.0f}, {40, 210, 140, 255}, 0.0f, "p95: 3.4ms"},
         {{210.0f, 60.0f, 80.0f, 70.0f}, {245, 166, 35, 255}, 0.0f, "p99: 6.1ms"},
     }};
-    check(kova_ui_host_paint_drawn_bars(host, chart, {18, 23, 36, 255}, bars.data(), bars.size()),
-          "paint drawn bars");
+    check(kova_ui_host_paint_drawn_bars(host, chart, {18, 23, 36, 255}, bars.data(), bars.size()), "paint drawn bars");
+    check_px(host, chart, 4, 4, 18, 23, 36, "bg pixel exact");
+    check_px(host, chart, 30, 70, 56, 173, 250, "bar 1 pixel exact");
+    check_px(host, chart, 130, 50, 40, 210, 140, "bar 2 pixel exact");
 
-    kova_ui_rgba_c_t bg_px{}, bar1_px{}, bar2_px{};
-    check(kova_ui_host_sample_drawn_pixel(host, chart, 4, 4, &bg_px), "sample background pixel");
-    check(kova_ui_host_sample_drawn_pixel(host, chart, 30, 70, &bar1_px), "sample bar 1 pixel");
-    check(kova_ui_host_sample_drawn_pixel(host, chart, 130, 50, &bar2_px), "sample bar 2 pixel");
-    check(bg_px.r == 18 && bg_px.g == 23 && bg_px.b == 36, "offscreen background pixel exact");
-    check(bar1_px.r == 56 && bar1_px.g == 173 && bar1_px.b == 250, "offscreen bar 1 pixel exact");
-    check(bar2_px.r == 40 && bar2_px.g == 210 && bar2_px.b == 140, "offscreen bar 2 pixel exact");
-
-    // Verify keyboard Tab focus ring: Native Input -> Drawn Chart -> Native Button -> Native Input
-    check(kova_ui_host_focused_node(host) == input, "initial focus on native input");
-    check(kova_ui_host_input_text(host, input, "latency", 7), "type in native input");
+    check(kova_ui_host_focused_node(host) == input && kova_ui_host_input_text(host, input, "latency", 7), "type in input");
     char text_buf[64]{};
-    check(kova_ui_host_get_text(host, input, text_buf, sizeof(text_buf)) == 7 &&
-              std::string_view(text_buf) == "latency",
-          "native input retains typed text");
+    check(kova_ui_host_get_text(host, input, text_buf, sizeof(text_buf)) == 7 && std::string_view(text_buf) == "latency", "retain text");
+    check(kova_ui_host_tab_step(host, false) == chart && kova_ui_host_tab_step(host, false) == button &&
+              kova_ui_host_tab_step(host, false) == input && kova_ui_host_tab_step(host, true) == button, "tab ring");
 
-    check(kova_ui_host_tab_step(host, false) == chart, "Tab moves focus from Input to Drawn Chart");
-    check(kova_ui_host_tab_step(host, false) == button, "Tab moves focus from Drawn Chart to Native Button");
-    check(kova_ui_host_tab_step(host, false) == input, "Tab wraps back to Native Input");
-    check(kova_ui_host_tab_step(host, true) == button, "Shift+Tab moves backward to Native Button");
-
-    // Verify pointer hit-testing and click routing across Drawn Chart vs Native Button
     uint32_t hit = 0;
-    check(kova_ui_host_click_at(host, chart_rect.x + 40.0f, chart_rect.y + 60.0f, &hit) && hit == chart,
-          "click inside chart routes to drawn surface");
-    check(kova_ui_host_focused_node(host) == chart && kova_ui_host_click_count(host, chart) == 1,
-          "drawn chart click updates focus and handler count");
+    check(kova_ui_host_click_at(host, chart_r.x + 40.0f, chart_r.y + 60.0f, &hit) && hit == chart &&
+              kova_ui_host_focused_node(host) == chart && kova_ui_host_click_count(host, chart) == 1, "chart click");
+    check(kova_ui_host_click_at(host, btn_r.x + 20.0f, btn_r.y + 10.0f, &hit) && hit == button &&
+              kova_ui_host_focused_node(host) == button && kova_ui_host_click_count(host, button) == 1, "button click");
 
-    check(kova_ui_host_click_at(host, btn_rect.x + 20.0f, btn_rect.y + 10.0f, &hit) && hit == button,
-          "click inside sibling button routes to native button without canvas swallowing");
-    check(kova_ui_host_focused_node(host) == button && kova_ui_host_click_count(host, button) == 1,
-          "native button click updates focus and handler count");
-
-    // Verify Virtual Accessibility / CDP semantic tree includes both native siblings & virtual chart bars
     const size_t a11y_len = kova_ui_host_accessibility_json(host, nullptr, 0);
-    check(a11y_len > 0, "accessibility JSON non-empty");
+    check(a11y_len > 0, "a11y non-empty");
     std::vector<char> a11y_buf(a11y_len + 1, 0);
     (void)kova_ui_host_accessibility_json(host, a11y_buf.data(), a11y_buf.size());
     const std::string a11y_json(a11y_buf.data());
-    check(a11y_json.find("Metrics Filter") != std::string::npos &&
-              a11y_json.find("Latency Distribution Chart") != std::string::npos &&
-              a11y_json.find("p95: 3.4ms") != std::string::npos &&
-              a11y_json.find("Reset Filter") != std::string::npos,
-          "semantic tree exposes native input, drawn chart, virtual bars, and native button");
-
+    check(a11y_json.find("Metrics Filter") != std::string::npos && a11y_json.find("Latency Distribution Chart") != std::string::npos &&
+              a11y_json.find("p95: 3.4ms") != std::string::npos && a11y_json.find("Reset Filter") != std::string::npos, "a11y tree");
     kova_ui_host_destroy(host);
 }
 
+void test_alloc_failure_atomicity() {
+    set_alloc_fail_on(0);
+    const uintptr_t a0 = alloc_count(), f0 = free_count();
+    kova_ui_host_t* host = kova_ui_host_create(120.0f, 80.0f);
+    check(host != nullptr, "oom host");
+    const kova_ui_node_desc_c_t root_d{KOVA_UI_PRIM_VIEW, KOVA_UI_DIR_COLUMN, 0, 120.0f, 80.0f, 0.0f, 0.0f, 0.0f, false, "R", nullptr};
+    const kova_ui_node_desc_c_t cvs_d{KOVA_UI_PRIM_CANVAS, 0, 6, 100.0f, 60.0f, 0.0f, 0.0f, 0.0f, true, "C", nullptr};
+    const uint32_t root = kova_ui_host_mount_node(host, KOVA_UI_NO_NODE, &root_d), cvs = kova_ui_host_mount_node(host, root, &cvs_d);
+    check(cvs != KOVA_UI_NO_NODE && kova_ui_host_commit(host) == 1, "oom mount/commit");
+    const kova_ui_draw_bar_c_t bar1{{10.0f, 10.0f, 20.0f, 20.0f}, {200, 50, 60, 255}, 0.0f, "b1"};
+    const kova_ui_draw_bar_c_t bar2{{10.0f, 10.0f, 20.0f, 20.0f}, {90, 180, 70, 255}, 0.0f, "b2"};
+    kova_ui_rgba_c_t px{};
+
+    set_alloc_fail_on(1);
+    check(!kova_ui_host_paint_drawn_bars(host, cvs, {10, 20, 30, 255}, &bar1, 1), "first paint OOM");
+    check(alloc_count() == a0 && free_count() == f0 && !kova_ui_host_sample_drawn_pixel(host, cvs, 5, 5, &px), "no surface on first OOM");
+    check(kova_ui_host_paint_drawn_bars(host, cvs, {10, 20, 30, 255}, &bar1, 1) && alloc_count() == a0 + 1 && free_count() == f0, "retry first paint");
+    check_px(host, cvs, 2, 2, 10, 20, 30, "first bg");
+    check_px(host, cvs, 15, 15, 200, 50, 60, "first bar");
+
+    set_alloc_fail_on(1);
+    check(!kova_ui_host_paint_drawn_bars(host, cvs, {40, 50, 60, 255}, &bar2, 1) && alloc_count() == a0 + 1 && free_count() == f0, "replace paint OOM");
+    check_px(host, cvs, 2, 2, 10, 20, 30, "preserved bg");
+    check_px(host, cvs, 15, 15, 200, 50, 60, "preserved bar");
+    check(kova_ui_host_paint_drawn_bars(host, cvs, {40, 50, 60, 255}, &bar2, 1) && alloc_count() == a0 + 2 && free_count() == f0 + 1, "retry replace");
+    check_px(host, cvs, 2, 2, 40, 50, 60, "new bg");
+    check_px(host, cvs, 15, 15, 90, 180, 70, "new bar");
+    kova_ui_host_destroy(host);
+    check(alloc_count() - a0 == free_count() - f0, "canvas alloc/free parity");
+
+    const std::array<uint8_t, 13> env1{'K', 'V', 'T', '1', 1, 0, 0, 0, 'a', 'l', 'p', 'h', 'a'};
+    const std::array<uint8_t, 13> env2{'K', 'V', 'T', '1', 1, 0, 0, 0, 'b', 'e', 't', 'a', '!'};
+    void* wt = kova_transfer_write(1, env1.data(), env1.size());
+    check(wt != nullptr && kova_transfer_poll(wt) == 0, "seed clipboard");
+    kova_transfer_destroy(wt);
+    const uintptr_t ta = alloc_count(), tf = free_count();
+    set_alloc_fail_on(1);
+    check(kova_transfer_write(1, env2.data(), env2.size()) == nullptr && alloc_count() == ta && free_count() == tf, "write copy OOM");
+    set_alloc_fail_on(2);
+    check(kova_transfer_write(1, env2.data(), env2.size()) == nullptr && alloc_count() == ta + 1 && free_count() == tf + 1, "write ticket OOM");
+    check_clip(env1, "clipboard preserved after write OOM");
+    check(alloc_count() == ta + 3 && free_count() == tf + 3, "read parity");
+    set_alloc_fail_on(1);
+    check(kova_transfer_read(1) == nullptr && alloc_count() == ta + 3 && free_count() == tf + 3, "read ticket OOM");
+    set_alloc_fail_on(2);
+    check(kova_transfer_read(1) == nullptr && alloc_count() == ta + 4 && free_count() == tf + 4, "read copy OOM cleans ticket");
+    wt = kova_transfer_write(1, env2.data(), env2.size());
+    check(wt != nullptr && kova_transfer_poll(wt) == 0, "retry write env2");
+    kova_transfer_destroy(wt);
+    check_clip(env2, "read env2");
+    check(alloc_count() == ta + 8 && free_count() == tf + 8, "transfer replace & read parity");
+    set_alloc_fail_on(0);
+}
 } // namespace
 
 int main() {
     test_hybrid_drawn_vertical_slice_c_abi();
+    test_alloc_failure_atomicity();
     std::puts("Thin native host C ABI & KOV-945 hybrid drawn slice tests PASS");
     return 0;
 }
