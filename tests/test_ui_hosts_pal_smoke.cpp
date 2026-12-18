@@ -226,18 +226,50 @@ void test_gpui_host() {
     assert(surf.hit_test(260, 45) == 4);
     assert(surf.focus(2) && surf.focused_node() == 2);
 
-    size_t boxes = 0, texts = 0;
-    struct PaintCount { size_t* b; size_t* t; } pc{&boxes, &texts};
+    constexpr std::string_view kAct = R"({"ref":"n2","action":"set_text","args":"reentrant query"})";
+    struct PaintState {
+        KovaGpuiView* view;
+        std::string_view act_json;
+        bool try_reenter = true;
+        size_t boxes = 0, texts = 0, reentrant_sink_calls = 0;
+        int reentrant_rc = KOVA_GPUI_OK;
+        std::string node2_text{};
+    } st{view, kAct};
     KovaGpuiPainter painter{};
-    painter.context = &pc;
-    painter.box = [](void* c, const KovaGpuiPaintContext*, const KovaMountPaint*, float) { ++(*static_cast<PaintCount*>(c)->b); };
-    painter.text = [](void* c, const KovaGpuiPaintContext*, const KovaGpuiText* t) {
-        ++(*static_cast<PaintCount*>(c)->t);
+    painter.context = &st;
+    painter.box = [](void* c, const KovaGpuiPaintContext* ctx, const KovaMountPaint*, float) {
+        auto* s = static_cast<PaintState*>(c);
+        ++s->boxes;
+        if (s->try_reenter && ctx->node == 2) {
+            s->reentrant_rc = kova_gpui_view_act(
+                s->view, s->act_json.data(), s->act_json.size(),
+                [](void* out, const char*, size_t) { ++(*static_cast<size_t*>(out)); },
+                &s->reentrant_sink_calls);
+        }
+    };
+    painter.text = [](void* c, const KovaGpuiPaintContext* ctx, const KovaGpuiText* t) {
+        auto* s = static_cast<PaintState*>(c);
+        ++s->texts;
+        if (ctx->node == 2) { s->node2_text.assign(t->utf8, t->len); }
         if (t->span_count > 0) { assert(t->spans[0].color == 0x2563ebff); }
     };
     assert(kova_gpui_view_paint(view, &painter) == KOVA_GPUI_OK);
-    assert(boxes == 1 && texts == 2);
+    assert(st.boxes == 1 && st.texts == 2);
+    assert(st.reentrant_rc == KOVA_GPUI_INVALID && st.reentrant_sink_calls == 0);
+    assert(st.node2_text == "initial query");
     assert(surf.agent_snapshot().find("Modal") != std::string::npos);
+
+    std::string act_reply;
+    assert(kova_gpui_view_act(
+               view, kAct.data(), kAct.size(),
+               [](void* out, const char* j, size_t n) { static_cast<std::string*>(out)->assign(j, n); },
+               &act_reply) == KOVA_GPUI_OK);
+    assert(act_reply.find("\"ok\":true") != std::string::npos);
+    st.try_reenter = false;
+    st.node2_text.clear();
+    assert(kova_gpui_view_paint(view, &painter) == KOVA_GPUI_OK);
+    assert(st.node2_text == "reentrant query");
+    assert(surf.agent_snapshot().find("reentrant query") != std::string::npos);
     kova_gpui_view_destroy(view);
 }
 } // namespace
