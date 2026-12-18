@@ -30,6 +30,7 @@
 package main
 
 import std.collections.{Vec}
+import std.mem.{UnsafeCell}
 import x.app.scope.{AppScopes, ScopeKind}
 import x.ui.{
     AccessibilityBounds,
@@ -38,6 +39,7 @@ import x.ui.{
     ReactiveGraph,
     Role,
     SignalHandle,
+    TrackCtx,
     UiKey,
     VirtualAccessNode,
     WriteCtx,
@@ -714,12 +716,82 @@ fn verify_m2_single_owner_store_and_deferred_reclaim(mut write: WriteCtx, app: A
     assert_msg(app.retire(page_scope).is_ok(), "M2_RETIRE_PAGE_ZERO_SCOPE_LEAK")
 }
 
+fn verify_nested_batch_and_effect_apply_deferral(mut write: WriteCtx) -> void {
+    let owner = write.push_owner()
+    let src = write.create_i64(0)
+    let dst = write.create_i64(0)
+    let a_runs = UnsafeCell[i64].new(0)
+    let b_runs = UnsafeCell[i64].new(0)
+    let b_last = UnsafeCell[i64].new(-1)
+    let apply_inner_flushed = UnsafeCell[bool].new(true)
+    let apply_outer_flushed = UnsafeCell[bool].new(true)
+
+    let _ = write.create_effect(
+        |track: TrackCtx, _: i64| track.get_i64(src) ?? 0,
+        |ctx: WriteCtx, value: i64, _: i64| {
+            let mut w = ctx
+            a_runs.set(a_runs.get() + 1)
+            if value > 0 {
+                w.begin_batch()
+                w.begin_batch()
+                let _ = w.set_i64(dst, value * 10)
+                apply_inner_flushed.set(w.end_batch())
+                apply_outer_flushed.set(w.end_batch())
+                assert_msg(w.batch_depth() == 0, "RB_APPLY_BATCH_DEPTH_ZERO")
+            }
+        },
+        0,
+    )
+    let _ = write.create_effect(
+        |track: TrackCtx, _: i64| track.get_i64(dst) ?? 0,
+        |_ctx: WriteCtx, value: i64, _: i64| {
+            b_runs.set(b_runs.get() + 1)
+            b_last.set(value)
+        },
+        0,
+    )
+
+    assert_msg(write.flush_frame(), "RB_INIT_FLUSH")
+    assert_msg(a_runs.get() == 1 && b_runs.get() == 1 && b_last.get() == 0, "RB_INIT_COUNTS")
+
+    // Nested batch outside flush: inner end_batch must not commit; outer end_batch commits once.
+    write.begin_batch()
+    assert_msg(write.batch_depth() == 1, "RB_NESTED_DEPTH_1")
+    let _ = write.set_i64(src, 1)
+    write.begin_batch()
+    assert_msg(write.batch_depth() == 2, "RB_NESTED_DEPTH_2")
+    let _ = write.set_i64(src, 2)
+    assert_msg(!write.end_batch(), "RB_INNER_END_NO_FLUSH")
+    assert_msg(write.batch_depth() == 1, "RB_AFTER_INNER_DEPTH_1")
+    assert_msg(a_runs.get() == 1 && b_runs.get() == 1, "RB_INNER_END_NO_EFFECT_RUN")
+
+    let _ = write.set_i64(src, 3)
+    // Outermost end_batch flushes Frame 1: effect A runs once with value=3 and writes dst=30
+    // inside a nested batch during apply. Both end_batch calls inside apply must defer without
+    // triggering E_UI_REENTRANT_FLUSH, leaving effect B for the next frame.
+    assert_msg(write.end_batch(), "RB_OUTER_END_FLUSHES")
+    assert_msg(write.batch_depth() == 0, "RB_AFTER_OUTER_DEPTH_0")
+    assert_msg(a_runs.get() == 2, "RB_A_RAN_ONCE_FOR_COALESCED_BATCH")
+    assert_msg(!apply_inner_flushed.get(), "RB_APPLY_INNER_END_DEFERRED")
+    assert_msg(!apply_outer_flushed.get(), "RB_APPLY_OUTER_END_DEFERRED")
+    assert_msg(b_runs.get() == 1 && b_last.get() == 0, "RB_B_DEFERRED_TO_NEXT_FRAME")
+    assert_msg((write.peek_i64(dst) ?? 0) == 30, "RB_DST_WRITTEN_DURING_APPLY")
+
+    // Next frame flushes the write deferred from effect A's apply batch.
+    assert_msg(write.flush_frame(), "RB_NEXT_FRAME_FLUSHES_DEFERRED_APPLY_WRITE")
+    assert_msg(a_runs.get() == 2 && b_runs.get() == 2 && b_last.get() == 30, "RB_B_RAN_ON_NEXT_FRAME")
+    assert_msg(!write.flush_frame(), "RB_SETTLED_CLEAN")
+
+    assert_msg(write.dispose_owner(owner), "RB_DISPOSE_OWNER")
+}
+
 fn main() -> void {
     let app = AppScopes.create(64, 32) catch { assert(false); return }
     let mut graph = ReactiveGraph.create()
     graph.with_write(|w: WriteCtx| {
         verify_drawn_component_lifecycle(w, app)
         verify_m2_single_owner_store_and_deferred_reclaim(w, app)
+        verify_nested_batch_and_effect_apply_deferral(w)
     })
     graph.destroy()
     assert_msg(app.close(app.root()), "DC_CLOSE_ROOT")

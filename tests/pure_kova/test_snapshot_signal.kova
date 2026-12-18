@@ -13,6 +13,7 @@ package main
 
 import std.collections.{BoundedVec, Vec}
 import std.collections.entity_store.{EntityId, EntityStore}
+import std.mem.{UnsafeCell}
 import x.ui.{
     MemoHandle,
     ReadCtx,
@@ -485,9 +486,113 @@ fn verify_200_random_transactions_against_oracle(write: WriteCtx) -> void {
     snap.destroy()
 }
 
+fn verify_release_hook_observes_published_epoch() -> void {
+    let mut graph = ReactiveGraph.create()
+    graph.with_write(|w: WriteCtx| {
+        let sig_cell = UnsafeCell[Option[SnapshotSignal[DocDigestSnap, LineMutationDelta]]].new(None)
+        let consumer_cell = UnsafeCell[Option[SnapshotConsumerId]].new(None)
+        let hook_calls = UnsafeCell[i64].new(0)
+        let observed_epoch = UnsafeCell[u64].new(0)
+        let observed_checksum = UnsafeCell[u64].new(0)
+        let observed_old_checksum = UnsafeCell[u64].new(0)
+        let observed_pull_epoch = UnsafeCell[u64].new(0)
+        let observed_disposed_err = UnsafeCell[bool].new(false)
+
+        let sig = SnapshotSignal[DocDigestSnap, LineMutationDelta].create_with_release(
+            w,
+            DocDigestSnap { doc_id: 7, line_count: 10, checksum: 100 },
+            10,
+            4,
+            256,
+            Some(|old: DocDigestSnap| {
+                let call_idx = hook_calls.get() + 1
+                hook_calls.set(call_idx)
+                observed_old_checksum.set(old.checksum)
+                if let Some(live_sig) = sig_cell.get() {
+                    if call_idx <= 2 {
+                        assert_msg(live_sig.validated_epoch_word(w).is_ok(), "SS_HOOK_VALIDATED_EPOCH_WORD")
+                        w.with_read(|r: ReadCtx| {
+                            let ep = live_sig.peek_epoch(r) catch { assert(false); 0 }
+                            let cur = live_sig.peek_snapshot(r) catch {
+                                assert(false)
+                                DocDigestSnap {}
+                            }
+                            observed_epoch.set(ep)
+                            observed_checksum.set(cur.checksum)
+                            if let Some(cid) = consumer_cell.get() {
+                                let pulled = live_sig.pull(r, cid) catch { assert(false); return }
+                                match pulled {
+                                    .Incremental(p_ep, p_snap, deltas, _) => {
+                                        assert_msg(
+                                            p_ep == ep && p_snap.checksum == cur.checksum && deltas.len() == 1,
+                                            "SS_HOOK_PULL_CONSISTENT",
+                                        )
+                                        observed_pull_epoch.set(p_ep)
+                                    },
+                                    _ => {
+                                        assert_msg(false, "SS_HOOK_PULL_EXPECTED_INCREMENTAL")
+                                    },
+                                }
+                            }
+                        })
+                    } else {
+                        w.with_read(|r: ReadCtx| {
+                            observed_disposed_err.set(live_sig.peek_epoch(r).is_err())
+                        })
+                    }
+                }
+            }),
+        )
+        sig_cell.set(Some(sig))
+
+        let cid = sig.register_consumer(8) catch { assert(false); return }
+        consumer_cell.set(Some(cid))
+        w.with_read(|r: ReadCtx| {
+            let boot = sig.pull(r, cid) catch { assert(false); return }
+            let mut is_boot = false
+            if let .FullReset(ep, _, _, _) = boot { is_boot = ep == 1 }
+            assert_msg(is_boot, "SS_HOOK_BOOT_E1")
+        })
+
+        let e2 = sig.publish(
+            w,
+            DocDigestSnap { doc_id: 7, line_count: 11, checksum: 200 },
+            LineMutationDelta { slot_idx: 1, xor_mask: 2, line_count_after: 11 },
+            32,
+            11,
+        ) catch { assert(false); 0 }
+        assert_msg(e2 == 2, "SS_HOOK_PUB_E2")
+        assert_msg(hook_calls.get() == 1, "SS_HOOK_ONCE_E2")
+        assert_msg(observed_old_checksum.get() == 100, "SS_HOOK_OLD_E1")
+        assert_msg(observed_epoch.get() == 2 && observed_checksum.get() == 200, "SS_HOOK_SEES_NEW_E2")
+        assert_msg(observed_pull_epoch.get() == 2, "SS_HOOK_PULL_E2")
+
+        let e3 = sig.publish(
+            w,
+            DocDigestSnap { doc_id: 7, line_count: 12, checksum: 300 },
+            LineMutationDelta { slot_idx: 2, xor_mask: 3, line_count_after: 12 },
+            32,
+            12,
+        ) catch { assert(false); 0 }
+        assert_msg(e3 == 3, "SS_HOOK_PUB_E3")
+        assert_msg(hook_calls.get() == 2, "SS_HOOK_ONCE_E3")
+        assert_msg(observed_old_checksum.get() == 200, "SS_HOOK_OLD_E2")
+        assert_msg(observed_epoch.get() == 3 && observed_checksum.get() == 300, "SS_HOOK_SEES_NEW_E3")
+        assert_msg(observed_pull_epoch.get() == 3, "SS_HOOK_PULL_E3")
+
+        assert_msg(sig.dispose(w), "SS_HOOK_DISPOSE")
+        assert_msg(hook_calls.get() == 3, "SS_HOOK_ONCE_DISPOSE")
+        assert_msg(observed_old_checksum.get() == 300, "SS_HOOK_OLD_E3")
+        assert_msg(observed_disposed_err.get(), "SS_HOOK_DISPOSE_SEES_DISPOSED")
+        sig.destroy()
+    })
+    graph.destroy()
+}
+
 @io
 fn main() -> void {
     verify_multi_speed_quotas_jumbo_and_release()
+    verify_release_hook_observes_published_epoch()
     let mut graph = ReactiveGraph.create()
     graph.with_write(verify_200_random_transactions_against_oracle)
     graph.destroy()
