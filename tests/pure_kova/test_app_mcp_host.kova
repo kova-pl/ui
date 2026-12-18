@@ -8,13 +8,13 @@ import std.collections.{Vec}
 import std.sync.{Mutex}
 import std.fmt.{fmt_i64}
 import std.http.{HttpRequest}
-import std.json.{JsonBuilder, json_get_bool, json_get_i64, json_get_string}
-import std.text.{contains}
+import std.json.{JsonBuilder, JsonCursor, json_get_bool, json_get_i64, json_get_string}
+import std.text.{byte_at, byte_len, contains}
 import x.app.mcp.handle.{HandleError, HandleRegistry}
 import x.app.mcp.http.{HttpMcpConfig, evaluate_http_request}
 import x.app.mcp.legacy.{LegacyMcpAdapter}
 import x.app.mcp.protocol.{handle_modern_request}
-import x.app.mcp.registry.{AppMcpHost}
+import x.app.mcp.registry.{AppMcpHost, tool_output_payload_bytes}
 import x.app.mcp.stdio.{StdioCancelTracker, process_stdio_line_modern}
 import x.app.mcp.types.{
     ApprovalDecision, AuditEvent, CallBudget, CallContext, CancelFlag, EffectKind,
@@ -22,7 +22,7 @@ import x.app.mcp.types.{
     MCP_ERR_FORBIDDEN, MCP_ERR_INVALID_ORIGIN, MCP_ERR_INVALID_PARAMS,
     MCP_ERR_META_MISMATCH, MCP_ERR_METHOD_NOT_FOUND, MCP_ERR_NOT_INITIALIZED,
     MCP_ERR_UNAUTHORIZED, MCP_PROTOCOL_2026_07_28, MCP_PROTOCOL_LEGACY_2025_06_18,
-    McpError, MutationIntent, Principal, ToolOutput, ToolSpec, TrustOrigin,
+    McpError, MutationIntent, Principal, ProtocolProfile, ToolOutput, ToolSpec, TrustOrigin,
     compute_deadline_ns, escape_json_str, mcp_monotonic_now_ns,
 }
 
@@ -807,18 +807,324 @@ fn test_legacy_adapter_isolation() -> void {
     assert(svc.audit_hook_count() >= 1)
 }
 
+fn assert_valid_utf8(s: String) -> void {
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b >= 0 && b < 128 {
+            i += 1
+        } else if b >= 194 && b <= 223 {
+            assert_msg(i + 2 <= n, "truncated 2-byte UTF-8 sequence")
+            let b1 = byte_at(s, i + 1)
+            assert_msg(b1 >= 128 && b1 < 192, "invalid 2-byte UTF-8 continuation")
+            i += 2
+        } else if b >= 224 && b <= 239 {
+            assert_msg(i + 3 <= n, "truncated 3-byte UTF-8 sequence")
+            let b1 = byte_at(s, i + 1)
+            let b2 = byte_at(s, i + 2)
+            assert_msg(b1 >= 128 && b1 < 192 && b2 >= 128 && b2 < 192, "invalid 3-byte UTF-8 continuation")
+            if b == 224 { assert_msg(b1 >= 160, "overlong 3-byte UTF-8") }
+            if b == 237 { assert_msg(b1 < 160, "surrogate UTF-8") }
+            i += 3
+        } else if b >= 240 && b <= 244 {
+            assert_msg(i + 4 <= n, "truncated 4-byte UTF-8 sequence")
+            let b1 = byte_at(s, i + 1)
+            let b2 = byte_at(s, i + 2)
+            let b3 = byte_at(s, i + 3)
+            assert_msg(b1 >= 128 && b1 < 192 && b2 >= 128 && b2 < 192 && b3 >= 128 && b3 < 192, "invalid 4-byte UTF-8 continuation")
+            if b == 240 { assert_msg(b1 >= 144, "overlong 4-byte UTF-8") }
+            if b == 244 { assert_msg(b1 < 144, "out-of-range 4-byte UTF-8") }
+            i += 4
+        } else {
+            assert_msg(false, "invalid UTF-8 lead byte")
+            return
+        }
+    }
+}
+
+fn assert_valid_json_object(raw: String) -> void {
+    let cursor = JsonCursor.new(raw)
+    cursor.expect_object_start() catch {
+        assert_msg(false, "expected valid JSON object start")
+        return
+    }
+    while true {
+        let key_opt = cursor.next_object_field() catch {
+            assert_msg(false, "malformed JSON object field")
+            return
+        }
+        let Some(_key) = key_opt else { break }
+        cursor.skip_value() catch {
+            assert_msg(false, "malformed JSON field value")
+            return
+        }
+    }
+    cursor.expect_eof() catch {
+        assert_msg(false, "trailing garbage after JSON object")
+    }
+}
+
+fn handler_text_heavy(_svc: MiniCoreService, _ctx: CallContext, _args: String) -> Result[ToolOutput, McpError] {
+    let text = "中文文本\"反斜杠\\测试0123456789中文文本\"反斜杠\\测试0123456789中文文本\"反斜杠\\测试0123456789"
+    return Ok(ToolOutput.ok("application/json", "{"ok":true}", text, 1))
+}
+
+@io
+fn test_utf8_escape_and_text_budget() -> void {
+    let svc = MiniCoreService.create()
+    defer svc.destroy()
+    let mut host = build_test_host(svc)
+
+    host.register_allowed_tool(ToolSpec {
+        namespace: "budget",
+        name: "text_heavy",
+        description: "Return small structured JSON with large text payload",
+        effect: EffectKind.Read,
+        required_scope: "app.read",
+        input_schema_json: "{"type":"object"}",
+        output_schema_json: "{"type":"object"}",
+        result_type: "application/json",
+    }, handler_text_heavy)
+
+    // 1. Chinese UTF-8 truncation: sweep tight budgets across all mod-3 boundaries.
+    let raw_zh = ToolOutput.ok(
+        "application/json",
+        "{"msg":"你好世界中文截断测试数据你好世界中文截断测试数据你好世界中文截断测试数据你好世界中文截断测试数据"}",
+        "",
+        1,
+    )
+    let mut cap: i64 = 114
+    while cap <= 145 {
+        let out = host.enforce_budget(raw_zh, CallBudget {
+            max_rows: 5, max_bytes: cap, default_timeout_ms: 5000, max_timeout_ms: 10000,
+        })
+        assert(out.truncated)
+        assert_eq(out.truncation_reason, "max_bytes_exceeded")
+        assert(tool_output_payload_bytes(out) <= cap)
+        assert_valid_utf8(out.structured_json)
+        assert_valid_utf8(out.text)
+        assert_valid_json_object(out.structured_json)
+        assert((json_get_bool(out.structured_json, "truncated") catch { None }) ?? false)
+        cap += 1
+    }
+
+    // 2. Four-byte emoji truncation: sweep tight budgets across all mod-4 boundaries.
+    let raw_emoji = ToolOutput.ok(
+        "application/json",
+        "{"emoji":"🚀🎉🔥🌊🚀🎉🔥🌊🚀🎉🔥🌊🚀🎉🔥🌊🚀🎉🔥🌊🚀🎉🔥🌊🚀🎉🔥🌊🚀🎉🔥🌊"}",
+        "",
+        1,
+    )
+    let mut ecap: i64 = 114
+    while ecap <= 145 {
+        let out = host.enforce_budget(raw_emoji, CallBudget {
+            max_rows: 5, max_bytes: ecap, default_timeout_ms: 5000, max_timeout_ms: 10000,
+        })
+        assert(out.truncated)
+        assert_eq(out.truncation_reason, "max_bytes_exceeded")
+        assert(tool_output_payload_bytes(out) <= ecap)
+        assert_valid_utf8(out.structured_json)
+        assert_valid_json_object(out.structured_json)
+        assert((json_get_bool(out.structured_json, "truncated") catch { None }) ?? false)
+        ecap += 1
+    }
+
+    // 3. Heavy quotes and backslashes: post-escape byte count must stay within budget.
+    let raw_quotes = ToolOutput.ok(
+        "application/json",
+        "{"q":"\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\\"\\"}",
+        "",
+        1,
+    )
+    let mut qcap: i64 = 100
+    while qcap <= 170 {
+        let out = host.enforce_budget(raw_quotes, CallBudget {
+            max_rows: 5, max_bytes: qcap, default_timeout_ms: 5000, max_timeout_ms: 10000,
+        })
+        assert(out.truncated)
+        assert_eq(out.truncation_reason, "max_bytes_exceeded")
+        assert(tool_output_payload_bytes(out) <= qcap)
+        assert_valid_utf8(out.structured_json)
+        assert_valid_json_object(out.structured_json)
+        qcap += 5
+    }
+
+    // 4. Budget < 160 bytes: no hardcoded 32-byte preview; preview shortened or omitted cleanly.
+    let sub160_omit = host.enforce_budget(raw_zh, CallBudget {
+        max_rows: 5, max_bytes: 100, default_timeout_ms: 5000, max_timeout_ms: 10000,
+    })
+    assert(tool_output_payload_bytes(sub160_omit) <= 100)
+    assert_valid_json_object(sub160_omit.structured_json)
+    assert((json_get_string(sub160_omit.structured_json, "preview") catch { None }).is_none())
+
+    let sub160_compact = host.enforce_budget(raw_zh, CallBudget {
+        max_rows: 5, max_bytes: 40, default_timeout_ms: 5000, max_timeout_ms: 10000,
+    })
+    assert_eq(sub160_compact.structured_json, "{"truncated":true}")
+    assert_eq(tool_output_payload_bytes(sub160_compact), 18)
+
+    // 5. Tiny / impossible budgets: deterministic minimal degradation or protocol error.
+    let tiny_ok = host.enforce_budget(raw_zh, CallBudget {
+        max_rows: 5, max_bytes: 10, default_timeout_ms: 5000, max_timeout_ms: 10000,
+    })
+    assert_eq(tiny_ok.structured_json, "{}")
+    assert_eq(tiny_ok.text, "")
+    assert_eq(tool_output_payload_bytes(tiny_ok), 2)
+    assert(tiny_ok.truncated)
+    assert_eq(tiny_ok.truncation_reason, "max_bytes_exceeded")
+
+    let mut tiny_host = AppMcpHost[MiniCoreService].create(
+        "tiny-app", "1.0.0", svc,
+        CallBudget { max_rows: 5, max_bytes: 1, default_timeout_ms: 5000, max_timeout_ms: 10000 },
+    )
+    tiny_host.register_allowed_tool(ToolSpec {
+        namespace: "catalog",
+        name: "list",
+        description: "List catalog items",
+        effect: EffectKind.Read,
+        required_scope: "app.read",
+        input_schema_json: "{"type":"object"}",
+        output_schema_json: "{"type":"object"}",
+        result_type: "application/json",
+    }, handler_catalog_list)
+    let mut reader = make_reader("alice")
+    let cancel = CancelFlag.create()
+    defer cancel.destroy()
+    let tiny_reply = handle_modern_request[MiniCoreService](
+        mut tiny_host, mut reader,
+        "{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"catalog.list","arguments":{}}}",
+        cancel, None)
+    assert(tiny_reply.is_protocol_error)
+    assert_eq((json_get_i64(tiny_reply.json_body, "error.code") catch { None }) ?? 0, MCP_ERR_INVALID_PARAMS)
+    let Some(tiny_ev) = tiny_host.audit_at(tiny_host.audit_count() - 1) else {
+        assert_msg(false, "expected audit event for impossible budget")
+        return
+    }
+    assert_eq(tiny_ev.outcome, "error")
+    assert_eq(tiny_ev.byte_count, 0)
+
+    // 6. Small structured JSON + large text: text cannot bypass budget and stays valid UTF-8.
+    let raw_big_text = ToolOutput.ok(
+        "application/json",
+        "{"ok":true}",
+        "中文前缀\"引号\\测试内容🚀🎉中文前缀\"引号\\测试内容🚀🎉中文前缀\"引号\\测试内容🚀🎉",
+        1,
+    )
+    let bounded_text = host.enforce_budget(raw_big_text, CallBudget {
+        max_rows: 5, max_bytes: 40, default_timeout_ms: 5000, max_timeout_ms: 10000,
+    })
+    assert_eq(bounded_text.structured_json, "{"ok":true}")
+    assert(bounded_text.truncated)
+    assert_eq(bounded_text.truncation_reason, "max_bytes_exceeded")
+    assert(tool_output_payload_bytes(bounded_text) <= 40)
+    assert_valid_utf8(bounded_text.text)
+
+    // Exact structured fit leaves 0 bytes for text -> text cleared cleanly.
+    let bounded_zero_text = host.enforce_budget(raw_big_text, CallBudget {
+        max_rows: 5, max_bytes: 11, default_timeout_ms: 5000, max_timeout_ms: 10000,
+    })
+    assert_eq(bounded_zero_text.structured_json, "{"ok":true}")
+    assert_eq(bounded_zero_text.text, "")
+    assert_eq(tool_output_payload_bytes(bounded_zero_text), 11)
+    assert(bounded_zero_text.truncated)
+    assert_eq(bounded_zero_text.truncation_reason, "max_bytes_exceeded")
+
+    // 7. Row and byte limits exceeded simultaneously: preserve existing truncationReason priority.
+    let rows_only = host.enforce_budget(
+        ToolOutput.ok("application/json", "{"rows":20}", "ok", 20),
+        CallBudget { max_rows: 5, max_bytes: 512, default_timeout_ms: 5000, max_timeout_ms: 10000 },
+    )
+    assert(rows_only.truncated)
+    assert_eq(rows_only.truncation_reason, "max_rows_exceeded")
+
+    let rows_and_bytes = host.enforce_budget(
+        ToolOutput.ok("application/json", raw_zh.structured_json, "", 20),
+        CallBudget { max_rows: 5, max_bytes: 120, default_timeout_ms: 5000, max_timeout_ms: 10000 },
+    )
+    assert(rows_and_bytes.truncated)
+    assert_eq(rows_and_bytes.truncation_reason, "max_bytes_exceeded")
+    assert(tool_output_payload_bytes(rows_and_bytes) <= 120)
+
+    // 8. Normal non-exceeding output preserves business content verbatim.
+    let raw_normal = ToolOutput.ok("application/json", "{"id":"r1","label":"你好🚀"}", "found r1", 1)
+    let normal_out = host.enforce_budget(raw_normal, CallBudget {
+        max_rows: 5, max_bytes: 512, default_timeout_ms: 5000, max_timeout_ms: 10000,
+    })
+    assert(!normal_out.truncated)
+    assert_eq(normal_out.truncation_reason, "")
+    assert_eq(normal_out.structured_json, raw_normal.structured_json)
+    assert_eq(normal_out.text, raw_normal.text)
+
+    // 9. Audit byte_count matches unified payload accounting end-to-end.
+    let mut text_host = AppMcpHost[MiniCoreService].create(
+        "budget-audit-app", "1.0.0", svc,
+        CallBudget { max_rows: 5, max_bytes: 64, default_timeout_ms: 5000, max_timeout_ms: 10000 },
+    )
+    text_host.register_allowed_tool(ToolSpec {
+        namespace: "budget",
+        name: "text_heavy",
+        description: "Return small structured JSON with large text payload",
+        effect: EffectKind.Read,
+        required_scope: "app.read",
+        input_schema_json: "{\"type\":\"object\"}",
+        output_schema_json: "{\"type\":\"object\"}",
+        result_type: "application/json",
+    }, handler_text_heavy)
+    let now_ns = mcp_monotonic_now_ns()
+    let mut direct_ctx = CallContext {
+        request_id: "31",
+        principal: reader.snapshot(),
+        profile: ProtocolProfile.Modern2026_07_28,
+        started_ns: now_ns,
+        deadline_ns: compute_deadline_ns(now_ns, text_host.default_budget, None),
+        budget: text_host.default_budget,
+        cancel: cancel,
+        approval_token: "",
+    }
+    match text_host.invoke_tool(mut direct_ctx, "budget.text_heavy", "{}") {
+        Ok(invoked_out) => {
+            assert(invoked_out.truncated)
+            assert_eq(invoked_out.truncation_reason, "max_bytes_exceeded")
+            assert_eq(invoked_out.structured_json, "{\"ok\":true}")
+            assert_valid_utf8(invoked_out.text)
+            let expected_audit_bytes = tool_output_payload_bytes(invoked_out)
+            assert(expected_audit_bytes <= 64)
+            let Some(audit_ev) = text_host.audit_at(text_host.audit_count() - 1) else {
+                assert_msg(false, "expected audit event for budget.text_heavy")
+                return
+            }
+            assert(audit_ev.truncated)
+            assert_eq(audit_ev.byte_count, expected_audit_bytes)
+        },
+        Err(_) => assert_msg(false, "expected budget.text_heavy to succeed with truncation"),
+    }
+    let text_reply = handle_modern_request[MiniCoreService](
+        mut text_host, mut reader,
+        "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"budget.text_heavy\",\"arguments\":{}}}",
+        cancel, None)
+    assert(!text_reply.is_protocol_error)
+    assert_valid_json_object(text_reply.json_body)
+    assert_valid_utf8(text_reply.json_body)
+    assert((json_get_bool(text_reply.json_body, "result.truncated") catch { None }) ?? false)
+    assert_eq((json_get_string(text_reply.json_body, "result.truncationReason") catch { None }) ?? "", "max_bytes_exceeded")
+    assert((json_get_bool(text_reply.json_body, "result.structuredContent.ok") catch { None }) ?? false)
+}
+
 fn main() -> void {
     test_discover_allowlist_sorting_and_native_coexistence()
-    println("  [1/6] discover/allowlist/sorting/native: PASS")
+    println("  [1/7] discover/allowlist/sorting/native: PASS")
     test_write_hook_anti_self_approval_and_business_errors()
-    println("  [2/6] write-hook/anti-self-approval/business-errors: PASS")
+    println("  [2/7] write-hook/anti-self-approval/business-errors: PASS")
     test_opaque_handle_security()
-    println("  [3/6] opaque-handle-security: PASS")
+    println("  [3/7] opaque-handle-security: PASS")
     test_deadline_budget_and_cancellation()
-    println("  [4/6] deadline/budget/cancellation: PASS")
+    println("  [4/7] deadline/budget/cancellation: PASS")
     test_http_security_gates_and_sse()
-    println("  [5/6] http-security-gates/sse: PASS")
+    println("  [5/7] http-security-gates/sse: PASS")
     test_legacy_adapter_isolation()
-    println("  [6/6] legacy-adapter-isolation: PASS")
-    println("test_app_mcp_host: ALL 6 SUITES PASSED")
+    println("  [6/7] legacy-adapter-isolation: PASS")
+    test_utf8_escape_and_text_budget()
+    println("  [7/7] utf8-escape-and-text-budget: PASS")
+    println("test_app_mcp_host: ALL 7 SUITES PASSED")
 }
