@@ -135,8 +135,10 @@ pub struct Resource[T, E] {
     pending_launcher: UnsafeCell[Option[DeferredLauncher[ResourceState[T, E]]]],
     pending_action: UnsafeCell[i64],
     has_deferred: UnsafeCell[bool],
+    needs_fence: UnsafeCell[bool],
     host_closing: UnsafeCell[bool],
     host_queued: UnsafeCell[i64],
+    host_unfenced: UnsafeCell[i64],
 }
 
 /// Copyable UI-thread job trigger bound to a concrete `ResourceJob[Output = T, Error = E]`.
@@ -206,6 +208,10 @@ impl[T, E] Resource[T, E] {
         if !self.has_deferred.get() {
             self.has_deferred.set(true)
             self.host_queued.set(self.host_queued.get() + 1)
+        }
+        if !self.needs_fence.get() {
+            self.needs_fence.set(true)
+            self.host_unfenced.set(self.host_unfenced.get() + 1)
         }
     }
 }
@@ -378,10 +384,12 @@ pub struct ResourceHost[T, E] {
     jobs: Latest[ResourceState[T, E]],
     slots: Vec[Option[Resource[T, E]]],
     scan_cursor: i64,
+    fence_cursor: i64,
     drain_cursor: i64,
     closing: bool,
     closing_flag: UnsafeCell[bool],
     queued_count: UnsafeCell[i64],
+    unfenced_count: UnsafeCell[i64],
 }
 
 impl[T: Send, E: Send] ResourceHost[T, E] {
@@ -391,10 +399,12 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
             jobs: Latest[ResourceState[T, E]].new(workers, capacity),
             slots: Vec[Option[Resource[T, E]]].new(),
             scan_cursor: 0,
+            fence_cursor: 0,
             drain_cursor: 0,
             closing: false,
             closing_flag: UnsafeCell[bool].new(false),
             queued_count: UnsafeCell[i64].new(0),
+            unfenced_count: UnsafeCell[i64].new(0),
         }
     }
 
@@ -417,8 +427,10 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
             pending_launcher: UnsafeCell[Option[DeferredLauncher[ResourceState[T, E]]]].new(None),
             pending_action: UnsafeCell[i64].new(DEFERRED_ACTION_NONE),
             has_deferred: UnsafeCell[bool].new(false),
+            needs_fence: UnsafeCell[bool].new(false),
             host_closing: self.closing_flag,
             host_queued: self.queued_count,
+            host_unfenced: self.unfenced_count,
         }
         let index = builtin.lossy_to[i64](id.index())
         while self.slots.len() <= index { self.slots.push(None) }
@@ -445,8 +457,10 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
             pending_launcher: UnsafeCell[Option[DeferredLauncher[ResourceState[T, E]]]].new(None),
             pending_action: UnsafeCell[i64].new(DEFERRED_ACTION_NONE),
             has_deferred: UnsafeCell[bool].new(false),
+            needs_fence: UnsafeCell[bool].new(false),
             host_closing: self.closing_flag,
             host_queued: self.queued_count,
+            host_unfenced: self.unfenced_count,
         }
         let index = builtin.lossy_to[i64](id.index())
         while self.slots.len() <= index { self.slots.push(None) }
@@ -470,9 +484,19 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
     }
 
     @no_suspend
+    fn clear_fence(self, target: Resource[T, E]) -> void {
+        if target.needs_fence.get() {
+            target.needs_fence.set(false)
+            let u = self.unfenced_count.get()
+            if u > 0 { self.unfenced_count.set(u - 1) }
+        }
+    }
+
+    @no_suspend
     fn clear_deferred(self, target: Resource[T, E]) -> void {
         target.pending_launcher.set(None)
         target.pending_action.set(DEFERRED_ACTION_NONE)
+        self.clear_fence(target)
         if target.has_deferred.get() {
             target.has_deferred.set(false)
             let q = self.queued_count.get()
@@ -683,18 +707,20 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
         }
     }
 
+    /// Fence superseded or canceled deferred requests (advancing epoch and
+    /// applying CANCEL/RESET) without requiring worker capacity. Bounded by `budget`.
     @io
-    fn drain_deferred(mut self, budget: i64) -> i64 {
+    fn fence_deferred(mut self, budget: i64) -> i64 {
         let count = self.slots.len()
-        if count == 0 || budget <= 0 || self.queued_count.get() <= 0 { return 0 }
+        if count == 0 || budget <= 0 || self.unfenced_count.get() <= 0 { return 0 }
         let mut scanned: i64 = 0
         let mut processed: i64 = 0
-        while scanned < count && processed < budget && self.queued_count.get() > 0 {
-            let index = self.drain_cursor
-            self.drain_cursor = if index + 1 == count { 0 } else { index + 1 }
+        while scanned < count && processed < budget && self.unfenced_count.get() > 0 {
+            let index = self.fence_cursor
+            self.fence_cursor = if index + 1 == count { 0 } else { index + 1 }
             scanned += 1
             let Some(target) = self.target(index) else { continue }
-            if !target.has_deferred.get() { continue }
+            if !target.needs_fence.get() { continue }
             if self.closing || !target.scope.is_open() {
                 self.retire(index, target.id)
                 processed += 1
@@ -711,14 +737,48 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
                 processed += 1
                 continue
             }
-            let Some(launcher) = target.pending_launcher.get() else {
+            if target.pending_launcher.get().is_none() {
                 self.clear_deferred(target)
                 continue
             }
-            // Preserve the deferred submission when the worker pool is saturated
-            // so the next frame submits automatically without dropping clicks.
+            // Advance epoch and cancel superseded in-flight work immediately,
+            // while preserving the queued launcher until worker capacity frees up.
+            self.clear_fence(target)
+            let _ = self.jobs.cancel(target.id)
+            processed += 1
+        }
+        return processed
+    }
+
+    /// Launch already-fenced deferred launchers while worker capacity is available.
+    @io
+    fn launch_deferred(mut self, budget: i64) -> i64 {
+        let count = self.slots.len()
+        if count == 0 || budget <= 0 || self.queued_count.get() <= 0 { return 0 }
+        let mut scanned: i64 = 0
+        let mut processed: i64 = 0
+        while scanned < count && processed < budget && self.queued_count.get() > 0 {
+            // Preserve deferred launchers when the worker pool is saturated so
+            // subsequent frames launch automatically without dropping clicks.
             if self.jobs.pending() >= self.jobs.capacity() {
                 break
+            }
+            let index = self.drain_cursor
+            self.drain_cursor = if index + 1 == count { 0 } else { index + 1 }
+            scanned += 1
+            let Some(target) = self.target(index) else { continue }
+            if !target.has_deferred.get() || target.needs_fence.get() { continue }
+            if self.closing || !target.scope.is_open() {
+                self.retire(index, target.id)
+                processed += 1
+                continue
+            }
+            if target.pending_action.get() != DEFERRED_ACTION_NONE {
+                continue
+            }
+            let Some(launcher) = target.pending_launcher.get() else {
+                self.clear_deferred(target)
+                continue
             }
             self.clear_deferred(target)
             if self.jobs.run_latest_launcher(target.id, launcher) {
@@ -732,8 +792,11 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
 
     /// Drive one bounded host frame:
     /// 1. Scan up to `budget` slots for closed `UiScope`s and cancel/retire them.
-    /// 2. Drain up to `budget` deferred `EventCtx.run_latest` / cancel / reset entries.
-    /// 3. Visit up to `budget` worker completions and publish reactive updates.
+    /// 2. Fence up to `budget` deferred supersessions, cancels, and resets.
+    ///    If unfenced requests remain after exhausting `budget`, skip worker
+    ///    settlement this frame so stale results cannot commit before fencing.
+    /// 3. Launch up to `budget` fenced deferred launchers when capacity permits.
+    /// 4. Visit up to `budget` worker completions and publish reactive updates.
     /// Returns the number of newly published resource state transitions.
     @io
     pub fn frame(mut self, budget: i64) -> i64 {
@@ -748,11 +811,15 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
                 if !target.scope.is_open() { self.retire(index, target.id) }
             }
         }
-        let drained = self.drain_deferred(budget)
+        let _ = self.fence_deferred(budget)
+        if self.unfenced_count.get() > 0 {
+            return 0
+        }
+        let launched = self.launch_deferred(budget)
         let limit = self.jobs.pending()
         let mut visited: i64 = 0
         let mut applied: i64 = 0
-        while visited < limit && visited < budget {
+        while visited < limit && visited < budget && self.unfenced_count.get() == 0 {
             visited += 1
             match self.jobs.visit_outcome() {
                 .Idle => { break },
@@ -791,8 +858,8 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
                 },
             }
         }
-        if self.queued_count.get() > 0 && drained < budget {
-            let _ = self.drain_deferred(budget - drained)
+        if self.queued_count.get() > 0 && self.unfenced_count.get() == 0 && launched < budget {
+            let _ = self.launch_deferred(budget - launched)
         }
         return applied
     }
@@ -800,7 +867,9 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
     pub fn pending(self) -> i64 { return self.jobs.pending() }
     pub fn queued(self) -> i64 { return self.queued_count.get() }
     pub fn discarded(self) -> i64 { return self.jobs.discarded() }
-    pub fn has_pending_work(self) -> bool { return self.jobs.pending() > 0 || self.queued_count.get() > 0 }
+    pub fn has_pending_work(self) -> bool {
+        return self.jobs.pending() > 0 || self.queued_count.get() > 0 || self.unfenced_count.get() > 0
+    }
 
     /// Host auto-pump helper: runs up to `max_frames` non-blocking frames while
     /// deferred submissions or in-flight workers remain, returning total applied updates.
@@ -844,6 +913,7 @@ impl[T: Send, E: Send] ResourceHost[T, E] {
                 }
             }
             self.queued_count.set(0)
+            self.unfenced_count.set(0)
         }
         return self.jobs.settle(timeout_ns)
     }
