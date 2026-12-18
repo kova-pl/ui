@@ -47,6 +47,10 @@ const RDS_ROLE_HEADING: u8 = 2
 const RDS_ROLE_TEXT: u8 = 3
 const RDS_ROLE_LINK: u8 = 5
 const RDS_MAX_VIRTUAL_AX: i64 = 256
+const RDS_TOP_INSET_Y: f32 = 8.0
+const RDS_MIN_CONTENT_W: f32 = 32.0
+const RDS_MIN_BLOCK_H: f32 = 18.0
+const RDS_THEMATIC_BREAK_H: f32 = 12.0
 
 pub struct RichDocFrameOutput {
     pub total_height_px: f32,
@@ -82,6 +86,46 @@ struct RichDocumentSurfaceInner {
 pub struct RichDocumentSurface {
     arena: ArenaMgr,
     raw_ptr: *mut RichDocumentSurfaceInner,
+}
+
+struct BlockBoxGeometry {
+    indent_x: f32,
+    pad_y: f32,
+    avail_w: f32,
+}
+
+fn compute_block_box_geometry(kind: RichBlockKind, width_px: f32, padding_x: f32) -> BlockBoxGeometry {
+    let mut indent_x: f32 = padding_x
+    let mut pad_y: f32 = 0.0
+    let one_u8: u8 = 1
+    match kind {
+        .BlockQuote(d) => {
+            let eff_d: u8 = if d == 0 { one_u8 } else { d }
+            indent_x = padding_x + builtin.lossy_to[f32](eff_d) * 14.0
+        },
+        .ListItem(_ord, _num, d, _chk) => {
+            indent_x = padding_x + 18.0 + builtin.lossy_to[f32](d) * 14.0
+        },
+        .CodeFence(_lang, _closed) => {
+            indent_x = padding_x + 10.0
+            pad_y = 8.0
+        },
+        .MathBlockFallback(_) => {
+            indent_x = padding_x + 12.0
+            pad_y = 8.0
+        },
+        _ => {},
+    }
+    let avail_w = if width_px - indent_x - padding_x > RDS_MIN_CONTENT_W {
+        width_px - indent_x - padding_x
+    } else {
+        RDS_MIN_CONTENT_W
+    }
+    return BlockBoxGeometry {
+        indent_x: indent_x,
+        pad_y: pad_y,
+        avail_w: avail_w,
+    }
 }
 
 impl RichDocumentSurfaceInner {
@@ -197,6 +241,77 @@ impl RichDocumentSurfaceInner {
         return Some(para)
     }
 
+    /// Computes shared per-block layout metrics and shaped paragraphs used by both painting and hit-testing.
+    @io
+    fn layout_blocks_slice(mut self,
+        bs: []RichDocBlock,
+        theme: SurfaceThemeTokens,
+        mut metrics: Vec[BlockLayoutMetric],
+        mut paras: Vec[Option[PureParagraph]],
+        mut overlay_slots: Vec[BlockDecorationSlot],
+        collect_overlays: bool,) -> f32 {
+        let width_px = self.fs.index_get(0)
+        let padding_x = self.fs.index_get(2)
+        let block_gap_y = self.fs.index_get(3)
+        let n = bs.len()
+        let mut cur_y: f32 = RDS_TOP_INSET_Y
+        let mut i: i64 = 0
+        while i < n {
+            let geom = compute_block_box_geometry(bs[i].kind, width_px, padding_x)
+            let opt_p = RichDocumentSurfaceInner.shape_block(
+                self.cache,
+                bs,
+                i,
+                geom.avail_w,
+                builtin.lossy_to[u8](i & 3),
+                theme,
+            )
+
+            let mut bh: f32 = RDS_MIN_BLOCK_H
+            let mut u16_len: u32 = 0
+            let bkind_i = bs[i].kind
+            match bkind_i {
+                .ThematicBreak => { bh = RDS_THEMATIC_BREAK_H },
+                .CustomSlotBlock(skey, _tag, sh) => {
+                    bh = sh
+                    if collect_overlays {
+                        let cell_h: u32 = 20
+                        let one_u32: u32 = 1
+                        let span_r: u32 = builtin.lossy_to[u32]((sh + 19.0) / 20.0)
+                        overlay_slots.push(BlockDecorationSlot {
+                            slot_key: skey,
+                            anchor_row: builtin.lossy_to[u32](cur_y / 20.0),
+                            span_rows: if span_r == 0 { one_u32 } else { span_r },
+                            cell_h_px: cell_h,
+                            y_px: cur_y,
+                            height_px: bh,
+                        })
+                    }
+                },
+                _ => {
+                    if let Some(p) = opt_p {
+                        let b = p.bounds()
+                        bh = b.h + geom.pad_y * 2.0
+                        if bh < RDS_MIN_BLOCK_H { bh = RDS_MIN_BLOCK_H }
+                        u16_len = p.utf16_length()
+                    }
+                },
+            }
+            paras.push(move opt_p)
+            metrics.push(BlockLayoutMetric {
+                block_index: builtin.lossy_to[u32](i),
+                top_y: cur_y,
+                height_px: bh,
+                content_x: geom.indent_x,
+                content_y: cur_y + geom.pad_y,
+                utf16_len: u16_len,
+            })
+            cur_y = cur_y + bh + block_gap_y
+            i = i + 1
+        }
+        return cur_y
+    }
+
     /// Measures all blocks via dual-tier `PureParagraphCache` and draws strictly the blocks
     /// intersecting `window: ViewportWindowY` into `painter: Painter`.
     @io
@@ -208,7 +323,6 @@ impl RichDocumentSurfaceInner {
         let width_px = self.fs.index_get(0)
         let canvas_h = self.fs.index_get(1)
         let padding_x = self.fs.index_get(2)
-        let block_gap_y = self.fs.index_get(3)
         let cur_sel = self.selected
 
         let n = bs.len()
@@ -217,81 +331,14 @@ impl RichDocumentSurfaceInner {
         let mut overlay_slots = Vec[BlockDecorationSlot].new()
         let mut ax_badges = Vec[VirtualAxBadge].new()
 
-        let mut cur_y: f32 = 8.0
-        let mut i: i64 = 0
-        while i < n {
-            let mut indent_x: f32 = padding_x
-            let mut pad_y: f32 = 0.0
-            let one_u8: u8 = 1
-            let bkind_i = bs[i].kind
-            match bkind_i {
-                .BlockQuote(d) => {
-                    let eff_d: u8 = if d == 0 { one_u8 } else { d }
-                    indent_x = padding_x + builtin.lossy_to[f32](eff_d) * 14.0
-                },
-                .ListItem(_ord, _num, d, _chk) => {
-                    indent_x = padding_x + 18.0 + builtin.lossy_to[f32](d) * 14.0
-                },
-                .CodeFence(_lang, _closed) => {
-                    indent_x = padding_x + 10.0
-                    pad_y = 8.0
-                },
-                .MathBlockFallback(_) => {
-                    indent_x = padding_x + 12.0
-                    pad_y = 8.0
-                },
-                _ => {},
-            }
-            let avail_w = if width_px - indent_x - padding_x > 32.0 {
-                width_px - indent_x - padding_x
-            } else {
-                32.0
-            }
-
-            let opt_p = RichDocumentSurfaceInner.shape_block(self.cache, bs, i, avail_w, builtin.lossy_to[u8](i & 3), theme)
-
-            let mut bh: f32 = 16.0
-            let mut u16_len: u32 = 0
-            let bkind_i = bs[i].kind
-            match bkind_i {
-                .ThematicBreak => { bh = 12.0 },
-                .CustomSlotBlock(skey, _tag, sh) => {
-                    bh = sh
-                    let cell_h: u32 = 20
-                    let one_u32: u32 = 1
-                    let span_r: u32 = builtin.lossy_to[u32]((sh + 19.0) / 20.0)
-                    overlay_slots.push(BlockDecorationSlot {
-                        slot_key: skey,
-                        anchor_row: builtin.lossy_to[u32](cur_y / 20.0),
-                        span_rows: if span_r == 0 { one_u32 } else { span_r },
-                        cell_h_px: cell_h,
-                        y_px: cur_y,
-                        height_px: bh,
-                    })
-                },
-                _ => {
-                    if let Some(p) = opt_p {
-                        let b = p.bounds()
-                        bh = b.h + pad_y * 2.0
-                        if bh < 18.0 { bh = 18.0 }
-                        u16_len = p.utf16_length()
-                    }
-                },
-            }
-            paras.push(move opt_p)
-            metrics.push(BlockLayoutMetric {
-                block_index: builtin.lossy_to[u32](i),
-                top_y: cur_y,
-                height_px: bh,
-                content_x: indent_x,
-                content_y: cur_y + pad_y,
-                utf16_len: u16_len,
-            })
-            cur_y = cur_y + bh + block_gap_y
-            i = i + 1
-        }
-
-        let total_h = cur_y
+        let total_h = self.layout_blocks_slice(
+            bs,
+            theme,
+            mut metrics,
+            mut paras,
+            mut overlay_slots,
+            true,
+        )
         let _ = self.fs.set(4, { let __cp = total_h; __cp })
 
         painter.draw_rect(SurfaceRect { x: 0.0, y: 0.0, w: width_px, h: canvas_h }, Paint.fill(theme.bg_rgba))
@@ -315,7 +362,7 @@ impl RichDocumentSurfaceInner {
         let mut drawn: u32 = 0
         let mut culled: u32 = 0
         let mut next_vid: u32 = 1
-        i = 0
+        let mut i: i64 = 0
         while i < n {
             let bm = metrics.index_get(i)
             if !window.intersects(bm.top_y, bm.height_px) {
@@ -491,36 +538,18 @@ impl RichDocumentSurfaceInner {
         doc_x: f32,
         doc_y: f32,
         theme: SurfaceThemeTokens,) -> SurfaceSelectionPoint {
-        let width_px = self.fs.index_get(0)
-        let padding_x = self.fs.index_get(2)
-        let block_gap_y = self.fs.index_get(3)
         let n = bs.len()
         let mut metrics = Vec[BlockLayoutMetric].with_capacity(if n > 0 { n } else { 4 })
         let mut paras = Vec[Option[PureParagraph]].with_capacity(if n > 0 { n } else { 4 })
-        let mut cur_y: f32 = 8.0
-        let mut i: i64 = 0
-        while i < n {
-            let avail_w = if width_px - padding_x * 2.0 > 32.0 { width_px - padding_x * 2.0 } else { 32.0 }
-            let opt_p = RichDocumentSurfaceInner.shape_block(self.cache, bs, i, avail_w, builtin.lossy_to[u8](i & 3), theme)
-            let mut bh: f32 = 18.0
-            let mut u16_len: u32 = 0
-            if let Some(p) = opt_p {
-                bh = p.bounds().h
-                if bh < 18.0 { bh = 18.0 }
-                u16_len = p.utf16_length()
-            }
-            paras.push(move opt_p)
-            metrics.push(BlockLayoutMetric {
-                block_index: builtin.lossy_to[u32](i),
-                top_y: cur_y,
-                height_px: bh,
-                content_x: padding_x,
-                content_y: cur_y,
-                utf16_len: u16_len,
-            })
-            cur_y = cur_y + bh + block_gap_y
-            i = i + 1
-        }
+        let mut unused_overlays = Vec[BlockDecorationSlot].new()
+        let _ = self.layout_blocks_slice(
+            bs,
+            theme,
+            mut metrics,
+            mut paras,
+            mut unused_overlays,
+            false,
+        )
         return hit_test_document_point(metrics.as_slice(), paras.as_slice(), doc_x, doc_y)
     }
 
