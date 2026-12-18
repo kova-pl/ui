@@ -1,0 +1,1021 @@
+//! Targeted input dispatch, z-order hit testing, gesture tracking, UTF-8 editing,
+//! and `KovaDev.*` input receipt handlers for `x.dev.cdp_handlers`.
+
+package x.dev.cdp_handlers
+
+import cdp_state
+import std.collections.{HashMap, Vec}
+import std.math.{abs_i64, max_f64, max_i64, min_f64, min_i64}
+import std.text.{byte_at, byte_len}
+import x.dev.cdp.protocol.{
+    find_scene_node_idx, format_string_array_json, should_redact_node, write_ax_node_json, write_dom_node_json,
+}
+import x.dev.cdp_router.{
+    CdpDomainDispatchContext, CdpDomainHandlerResult, CdpOutboundEvent, CdpRouter, cdp_err,
+    cdp_ok, cdp_ok_with_events, cdp_unhandled, format_cdp_session_event,
+}
+import x.dev.dev_session.{
+    CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, CDP_ERR_CAPABILITY_UNSUPPORTED,
+    CDP_ERR_CAPTURE_BACKEND_FAILED, CDP_ERR_COORDINATE_OUT_OF_CLIP, CDP_ERR_FRAME_BARRIER_TIMEOUT,
+    CDP_ERR_INVALID_REQUEST, CDP_ERR_METHOD_NOT_SUPPORTED, CDP_ERR_RESOURCE_OVER_BUDGET,
+    CDP_ERR_STALE_TARGET_OR_SESSION, DevHostLaunchConfig, DevSceneNodeSnapshot, DevSession,
+    HostMessageEnvelope, MinimalDevAppSnapshot, default_launch_config, dev_session_new,
+}
+import x.dev.ws_http.{
+    append_json_escaped, base64_encode_ptr, fmt_f64_fixed, fmt_num, i64_to_str, is_path_within_dir,
+    json_quote, norm_join_path, parent_dir_of, sha256_hex_ptr, sha256_hex_str, str_contains,
+    str_starts_with, u32_to_str, u64_to_str,
+}
+import x.pal.sys.{
+    slice_bytes_exact,
+    fs_is_file, fs_mkdir_p, fs_read_text, fs_write_atomic_text, fs_write_text, kova_pal_calloc,
+    kova_pal_encode_png_rgba, kova_pal_free, kova_pal_monotonic_ns, sb_byte, sb_finish, sb_i64,
+    sb_new, sb_str,
+}
+
+
+pub fn apply_mouse_press_gesture(
+    pressed_mask: u32,
+    active_press_id: i64,
+    eff_mask: u32,
+    target_backend_node_id: i64,
+    focus_ok: bool,
+) -> (u32, i64) {
+    if !focus_ok {
+        return (pressed_mask & (eff_mask ^ 0xFFFFFFFF), 0)
+    }
+    return (pressed_mask | eff_mask, target_backend_node_id)
+}
+
+pub fn pop_last_utf8_codepoint(s: String) -> String {
+    let n = byte_len(s)
+    if n <= 0 { return "" }
+    let mut idx = n - 1
+    while idx > 0 {
+        let b = builtin.lossy_to[u32](byte_at(s, idx))
+        if b >= 128 && b < 192 {
+            idx = idx - 1
+        } else {
+            break
+        }
+    }
+    if idx <= 0 { return "" }
+    return slice_bytes_exact(s, 0, idx)
+}
+
+pub fn consume_mouse_release_gesture(
+    pressed_mask: u32,
+    active_press_id: i64,
+    eff_mask: u32,
+    target_backend_node_id: i64,
+) -> (bool, u32, i64) {
+    let had_press = ((pressed_mask & eff_mask) != 0) &&
+                    (active_press_id == target_backend_node_id)
+    return (had_press, pressed_mask & (eff_mask ^ 0xFFFFFFFF), 0)
+}
+
+
+fn format_input_receipt_json(r: TargetedInputReceipt) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"ok\":")
+    sb_str(b, if r.ok { "true" } else { "false" })
+    sb_str(b, ",\"cdp_error_code\":")
+    sb_i64(b, r.cdp_error_code as i64)
+    sb_str(b, ",\"error_code\":")
+    append_json_escaped(b, r.error_code)
+    sb_str(b, ",\"method\":")
+    append_json_escaped(b, r.method)
+    sb_str(b, ",\"target_id\":")
+    append_json_escaped(b, r.target_id)
+    sb_str(b, ",\"cdp_session_id\":")
+    append_json_escaped(b, r.cdp_session_id)
+    sb_str(b, ",\"viewport_x\":")
+    sb_str(b, fmt_f64_fixed(r.viewport_x, 6))
+    sb_str(b, ",\"viewport_y\":")
+    sb_str(b, fmt_f64_fixed(r.viewport_y, 6))
+    sb_str(b, ",\"hit_backend_node_id\":")
+    sb_i64(b, r.hit_backend_node_id)
+    sb_str(b, ",\"hit_role\":")
+    append_json_escaped(b, r.hit_role)
+    sb_str(b, ",\"hit_instance_id\":")
+    append_json_escaped(b, r.hit_instance_id)
+    sb_str(b, ",\"state_revision\":")
+    sb_str(b, u64_to_str(r.state_revision))
+    sb_str(b, ",\"frame_id\":")
+    sb_str(b, u64_to_str(r.frame_id))
+    sb_str(b, ",\"detail\":")
+    append_json_escaped(b, r.detail)
+    sb_str(b, ",\"outcomes\":{\"code_applied\":\"applied\",\"frame_capture_ready\":\"ready\",\"action_delivered\":")
+    append_json_escaped(b, r.action_delivered)
+    sb_str(b, ",\"business_outcome\":")
+    append_json_escaped(b, r.business_outcome)
+    sb_str(b, "}}")
+    return sb_finish(b)
+}
+
+
+// ============================================================================
+// Hit Testing Helpers for Targeted Input
+// ============================================================================
+
+struct HitBox {
+    node_idx: i64,
+    z_layer: i32,
+    paint_order: i64,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    effective_enabled: bool,
+}
+
+fn build_paint_hit_boxes(
+    nodes: []DevSceneNodeSnapshot,
+    popup_open: bool,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Vec[HitBox] {
+    let mut boxes = Vec[HitBox].new()
+    let mut idx: i64 = 0
+    while idx < nodes.len() {
+        let chain = build_ancestor_idx_chain(nodes, idx)
+        let mut inside_overlay = false
+        let mut ci: i64 = 0
+        while ci < chain.len() {
+            let cidx = chain.index_get(ci)
+            if nodes[cidx].primitive == "OVERLAY" || nodes[cidx].role == "dialog" {
+                inside_overlay = true
+            }
+            ci = ci + 1
+        }
+        if !inside_overlay || popup_open {
+            let mut origin_x = 0.0
+            let mut origin_y = 0.0
+            let mut clip_x0 = 0.0
+            let mut clip_y0 = 0.0
+            let mut clip_x1 = viewport_w
+            let mut clip_y1 = viewport_h
+            let mut eff_enabled = true
+
+            let mut i: i64 = 0
+            while i < chain.len() {
+                let nidx = chain.index_get(i)
+                eff_enabled = eff_enabled && nodes[nidx].enabled
+                let mut nx = origin_x + nodes[nidx].local_x
+                let mut ny = origin_y + nodes[nidx].local_y
+                let mut nw = nodes[nidx].width
+                let mut nh = nodes[nidx].height
+                if nodes[nidx].primitive == "OVERLAY" || nodes[nidx].role == "dialog" {
+                    nx = 0.0
+                    ny = 0.0
+                    nw = max_f64(nw, 320.0)
+                    nh = max_f64(nh, 160.0)
+                    clip_x0 = 0.0
+                    clip_y0 = 0.0
+                    clip_x1 = viewport_w
+                    clip_y1 = viewport_h
+                }
+                if i + 1 == chain.len() {
+                    let x0 = max_f64(nx, clip_x0)
+                    let y0 = max_f64(ny, clip_y0)
+                    let x1 = min_f64(nx + nw, clip_x1)
+                    let y1 = min_f64(ny + nh, clip_y1)
+                    if x1 > x0 && y1 > y0 {
+                        boxes.push(HitBox {
+                            node_idx: idx + 0,
+                            z_layer: if inside_overlay { 100 } else { 0 },
+                            paint_order: idx + 0,
+                            x0: x0,
+                            y0: y0,
+                            x1: x1,
+                            y1: y1,
+                            effective_enabled: eff_enabled,
+                        })
+                    }
+                    break
+                }
+                if nodes[nidx].clips_children {
+                    clip_x0 = max_f64(clip_x0, nx)
+                    clip_y0 = max_f64(clip_y0, ny)
+                    clip_x1 = min_f64(clip_x1, nx + nw)
+                    clip_y1 = min_f64(clip_y1, ny + nh)
+                }
+                origin_x = nx - nodes[nidx].scroll_x
+                origin_y = ny - nodes[nidx].scroll_y
+                i = i + 1
+            }
+        }
+        idx = idx + 1
+    }
+    return boxes
+}
+
+fn promote_to_interactive_ancestor_idx(nodes: []DevSceneNodeSnapshot, hit_idx: i64) -> i64 {
+    let mut cur_idx = hit_idx
+    while cur_idx >= 0 && cur_idx < nodes.len() {
+        let r = nodes[cur_idx].role
+        let pr = nodes[cur_idx].primitive
+        if r == "button" || r == "textbox" || r == "listitem" ||
+           r == "dialog" || pr == "INPUT" || pr == "OVERLAY" {
+            return cur_idx
+        }
+        let pbid = nodes[cur_idx].parent_backend_node_id
+        if pbid == 0 { break }
+        cur_idx = find_scene_node_idx(nodes, pbid)
+    }
+    return hit_idx
+}
+
+fn button_name_to_mask(btn: String) -> u32 {
+    if btn == "left" { return 1 }
+    if btn == "right" { return 2 }
+    if btn == "middle" { return 4 }
+    if btn == "back" { return 8 }
+    if btn == "forward" { return 16 }
+    return 0
+}
+
+
+
+impl CdpHandlersCell {
+    fn find_or_create_gesture_idx(mut self, sid: String, tid: String) -> i64 {
+        {
+            let mut gs = self.gestures.as_mut_slice()
+            let mut i: i64 = 0
+            while i < gs.len() {
+                if gs[i].session_id == sid {
+                    gs[i].target_id = tid
+                    return i
+                }
+                i = i + 1
+            }
+        }
+        let idx = self.gestures.len()
+        self.gestures.push(GestureSessionState {
+            session_id: sid,
+            target_id: tid,
+            pressed_buttons_mask: 0,
+            active_modifiers: 0,
+            active_press_backend_node_id: 0,
+            pressed_keys: Vec[String].new(),
+            last_pointer_x: 0.0,
+            last_pointer_y: 0.0,
+            cleanup_epochs: 0,
+        })
+        return idx
+    }
+
+    fn save_input_receipt(mut self, rec: TargetedInputReceipt) -> void {
+        self.last_input_receipt = rec
+    }
+
+    @io
+    fn dispatch_input(mut self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
+        if !self.session.is_ready() {
+            self.save_input_receipt(TargetedInputReceipt {
+                ok: false,
+                cdp_error_code: CDP_ERR_STALE_TARGET_OR_SESSION,
+                error_code: "STALE_TARGET_OR_SESSION",
+                method: ctx.method,
+                target_id: ctx.target_id,
+                cdp_session_id: ctx.cdp_session_id,
+                viewport_x: 0.0,
+                viewport_y: 0.0,
+                hit_backend_node_id: 0,
+                hit_role: "",
+                hit_instance_id: "",
+                action_delivered: "stale_target",
+                business_outcome: "not_checked",
+                state_revision: 0,
+                frame_id: 0,
+                detail: "no active dev host process",
+            })
+            return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: no active dev host process")
+        }
+
+        if ctx.session_role != "controller" {
+            self.save_input_receipt(TargetedInputReceipt {
+                ok: false,
+                cdp_error_code: CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
+                error_code: "ACTION_OCCLUDED_OR_DISABLED",
+                method: ctx.method,
+                target_id: ctx.target_id,
+                cdp_session_id: ctx.cdp_session_id,
+                viewport_x: 0.0,
+                viewport_y: 0.0,
+                hit_backend_node_id: 0,
+                hit_role: "",
+                hit_instance_id: "",
+                action_delivered: "rejected",
+                business_outcome: "not_checked",
+                state_revision: self.session.state_revision(),
+                frame_id: self.session.frame_id(),
+                detail: "observer session cannot dispatch targeted input",
+            })
+            return cdp_err(
+                CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
+                "ACTION_OCCLUDED_OR_DISABLED: observer session cannot dispatch input",
+            )
+        }
+
+        if self.session.capabilities().backend == "headless_cdp_harness" {
+            self.save_input_receipt(TargetedInputReceipt {
+                ok: false,
+                cdp_error_code: CDP_ERR_CAPABILITY_UNSUPPORTED,
+                error_code: "CAPABILITY_UNSUPPORTED",
+                method: ctx.method,
+                target_id: ctx.target_id,
+                cdp_session_id: ctx.cdp_session_id,
+                viewport_x: 0.0,
+                viewport_y: 0.0,
+                hit_backend_node_id: 0,
+                hit_role: "",
+                hit_instance_id: "",
+                action_delivered: "rejected",
+                business_outcome: "not_checked",
+                state_revision: 0,
+                frame_id: 0,
+                detail: "headless harness supports semantic_invoke_only, not spatial Input.*",
+            })
+            return cdp_err(
+                CDP_ERR_CAPABILITY_UNSUPPORTED,
+                "CAPABILITY_UNSUPPORTED: spatial Input.* unavailable on headless_cdp_harness",
+            )
+        }
+
+        let gidx = self.find_or_create_gesture_idx(ctx.cdp_session_id, ctx.target_id)
+        let p = ctx.params_idx
+        let cfg = self.session.active_config()
+        let vw = if cfg.window_width > 0 { cfg.window_width as f64 } else { 720.0 }
+        let vh = if cfg.window_height > 0 { cfg.window_height as f64 } else { 520.0 }
+
+        if ctx.method == "Input.dispatchMouseEvent" {
+            let ev_type = ctx.doc.str_val(ctx.doc.at(p, "type"))
+            if ev_type != "mouseMoved" && ev_type != "mousePressed" &&
+               ev_type != "mouseReleased" && ev_type != "mouseWheel" {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: unsupported mouse event type")
+            }
+            if !ctx.doc.is_num(ctx.doc.at(p, "x")) || !ctx.doc.is_num(ctx.doc.at(p, "y")) {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: numeric x and y required")
+            }
+            let raw_x = ctx.doc.f64_or(ctx.doc.at(p, "x"), -1.0)
+            let raw_y = ctx.doc.f64_or(ctx.doc.at(p, "y"), -1.0)
+            let dsf = ctx.doc.f64_or(ctx.doc.at(p, "deviceScaleFactor"), 1.0)
+            let out_sx = ctx.doc.f64_or(ctx.doc.at(p, "outputScaleX"), 1.0)
+            let out_sy = ctx.doc.f64_or(ctx.doc.at(p, "outputScaleY"), 1.0)
+            let clip_x = ctx.doc.f64_or(ctx.doc.at(p, "clipX"), 0.0)
+            let clip_y = ctx.doc.f64_or(ctx.doc.at(p, "clipY"), 0.0)
+            let sx = if dsf * out_sx > 0.0 { dsf * out_sx } else { 1.0 }
+            let sy = if dsf * out_sy > 0.0 { dsf * out_sy } else { 1.0 }
+            let vx = clip_x + (raw_x / sx)
+            let vy = clip_y + (raw_y / sy)
+
+            if vx < 0.0 || vy < 0.0 || vx >= vw || vy >= vh {
+                self.save_input_receipt(TargetedInputReceipt {
+                    ok: false,
+                    cdp_error_code: CDP_ERR_COORDINATE_OUT_OF_CLIP,
+                    error_code: "COORDINATE_OUT_OF_CLIP",
+                    method: ctx.method,
+                    target_id: ctx.target_id,
+                    cdp_session_id: ctx.cdp_session_id,
+                    viewport_x: vx,
+                    viewport_y: vy,
+                    hit_backend_node_id: 0,
+                    hit_role: "",
+                    hit_instance_id: "",
+                    action_delivered: "rejected",
+                    business_outcome: "not_checked",
+                    state_revision: self.session.state_revision(),
+                    frame_id: self.session.frame_id(),
+                    detail: "mouse coordinates outside target viewport",
+                })
+                return cdp_err(CDP_ERR_COORDINATE_OUT_OF_CLIP, "COORDINATE_OUT_OF_CLIP: coordinates outside target viewport")
+            }
+
+            {
+                let mut gs = self.gestures.as_mut_slice()
+                gs[gidx].last_pointer_x = vx
+                gs[gidx].last_pointer_y = vy
+                if ctx.doc.is_num(ctx.doc.at(p, "modifiers")) {
+                    let mv = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "modifiers"), 0))
+                    gs[gidx].active_modifiers = builtin.lossy_to[u32](mv)
+                }
+            }
+
+            let snap = self.session.app_snapshot(ctx.target_id)
+            let nodes = self.session.inspect_scene_nodes(ctx.target_id)
+            let ns_hit = nodes.as_slice()
+            let boxes = build_paint_hit_boxes(ns_hit, snap.popup_open, vw, vh)
+
+            let mut top_bidx: i64 = -1
+            let mut occluded_bidx: i64 = -1
+            let mut bi: i64 = 0
+            while bi < boxes.len() {
+                let b = boxes.index_get(bi)
+                if vx >= b.x0 && vx < b.x1 && vy >= b.y0 && vy < b.y1 {
+                    if top_bidx < 0 {
+                        top_bidx = bi
+                    } else {
+                        let cur_top = boxes.index_get(top_bidx)
+                        if b.z_layer > cur_top.z_layer ||
+                           (b.z_layer == cur_top.z_layer && b.paint_order >= cur_top.paint_order) {
+                            if b.z_layer > cur_top.z_layer {
+                                occluded_bidx = top_bidx
+                            }
+                            top_bidx = bi
+                        } else if cur_top.z_layer > b.z_layer {
+                            occluded_bidx = bi
+                        }
+                    }
+                }
+                bi = bi + 1
+            }
+
+            if top_bidx < 0 {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: scene empty")
+            }
+            let top_hit = boxes.index_get(top_bidx)
+            let target_nidx = promote_to_interactive_ancestor_idx(ns_hit, top_hit.node_idx)
+            let tn_bid = ns_hit[target_nidx].backend_node_id
+            let tn_role = ns_hit[target_nidx].role
+            let tn_inst = ns_hit[target_nidx].instance_id
+            let tn_enabled = ns_hit[target_nidx].enabled
+            let tn_prim = ns_hit[target_nidx].primitive
+
+            if ev_type == "mouseWheel" {
+                if top_hit.z_layer > 0 && occluded_bidx >= 0 {
+                    self.save_input_receipt(TargetedInputReceipt {
+                        ok: false,
+                        cdp_error_code: CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
+                        error_code: "ACTION_OCCLUDED_OR_DISABLED",
+                        method: ctx.method,
+                        target_id: ctx.target_id,
+                        cdp_session_id: ctx.cdp_session_id,
+                        viewport_x: vx,
+                        viewport_y: vy,
+                        hit_backend_node_id: tn_bid,
+                        hit_role: tn_role,
+                        hit_instance_id: tn_inst,
+                        action_delivered: "occluded",
+                        business_outcome: "not_checked",
+                        state_revision: self.session.state_revision(),
+                        frame_id: self.session.frame_id(),
+                        detail: "wheel event occluded by modal overlay",
+                    })
+                    return cdp_err(
+                        CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
+                        "ACTION_OCCLUDED_OR_DISABLED: wheel target occluded by modal popup",
+                    )
+                }
+                let dy = ctx.doc.f64_or(ctx.doc.at(p, "deltaY"), 0.0)
+                let next_scroll = max_f64(0.0, snap.scroll_y + dy)
+                let res = self.session.dispatch(HostMessageEnvelope {
+                    application_run_id: ctx.application_run_id,
+                    target_id: ctx.target_id,
+                    cdp_session_id: ctx.cdp_session_id,
+                    process_generation: ctx.process_generation,
+                    method: "scroll.set_y",
+                    payload: fmt_f64_fixed(next_scroll, 6),
+                })
+                self.save_input_receipt(TargetedInputReceipt {
+                    ok: res.ok,
+                    cdp_error_code: res.cdp_error_code,
+                    error_code: res.error_code,
+                    method: ctx.method,
+                    target_id: ctx.target_id,
+                    cdp_session_id: ctx.cdp_session_id,
+                    viewport_x: vx,
+                    viewport_y: vy,
+                    hit_backend_node_id: tn_bid,
+                    hit_role: tn_role,
+                    hit_instance_id: tn_inst,
+                    action_delivered: "dispatched",
+                    business_outcome: "not_checked",
+                    state_revision: res.state_revision,
+                    frame_id: res.frame_id,
+                    detail: res.message,
+                })
+                return cdp_ok("{}")
+            }
+
+            if (ev_type == "mousePressed" || ev_type == "mouseReleased") && top_hit.z_layer > 0 && occluded_bidx >= 0 {
+                let mut gs2 = self.gestures.as_mut_slice()
+                gs2[gidx].pressed_buttons_mask = 0
+                gs2[gidx].active_press_backend_node_id = 0
+                self.save_input_receipt(TargetedInputReceipt {
+                    ok: false,
+                    cdp_error_code: CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
+                    error_code: "ACTION_OCCLUDED_OR_DISABLED",
+                    method: ctx.method,
+                    target_id: ctx.target_id,
+                    cdp_session_id: ctx.cdp_session_id,
+                    viewport_x: vx,
+                    viewport_y: vy,
+                    hit_backend_node_id: tn_bid,
+                    hit_role: tn_role,
+                    hit_instance_id: tn_inst,
+                    action_delivered: "occluded",
+                    business_outcome: "not_checked",
+                    state_revision: self.session.state_revision(),
+                    frame_id: self.session.frame_id(),
+                    detail: "target occluded by higher z-order modal dialog",
+                })
+                return cdp_err(
+                    CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
+                    "ACTION_OCCLUDED_OR_DISABLED: control occluded by modal dialog",
+                )
+            }
+
+            if (ev_type == "mousePressed" || ev_type == "mouseReleased") &&
+               (!top_hit.effective_enabled || !tn_enabled) {
+                let mut gs2 = self.gestures.as_mut_slice()
+                gs2[gidx].pressed_buttons_mask = 0
+                gs2[gidx].active_press_backend_node_id = 0
+                self.save_input_receipt(TargetedInputReceipt {
+                    ok: false,
+                    cdp_error_code: CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
+                    error_code: "ACTION_OCCLUDED_OR_DISABLED",
+                    method: ctx.method,
+                    target_id: ctx.target_id,
+                    cdp_session_id: ctx.cdp_session_id,
+                    viewport_x: vx,
+                    viewport_y: vy,
+                    hit_backend_node_id: tn_bid,
+                    hit_role: tn_role,
+                    hit_instance_id: tn_inst,
+                    action_delivered: "disabled",
+                    business_outcome: "not_checked",
+                    state_revision: self.session.state_revision(),
+                    frame_id: self.session.frame_id(),
+                    detail: "target control is disabled",
+                })
+                return cdp_err(
+                    CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
+                    "ACTION_OCCLUDED_OR_DISABLED: target control is disabled",
+                )
+            }
+
+            let raw_mask = button_name_to_mask(ctx.doc.str_or(ctx.doc.at(p, "button"), "left"))
+            let eff_mask: u32 = if raw_mask != 0 { raw_mask } else { builtin.lossy_to[u32](1) }
+            let mut latest_srev = self.session.state_revision()
+            let mut latest_fid = self.session.frame_id()
+            let mut detail = "hit=" + tn_inst
+
+            if ev_type == "mousePressed" {
+                let role = tn_role
+                let focusable_role = tn_prim == "INPUT" || role == "textbox" || role == "button" ||
+                    role == "link" || role == "option" || role == "menuitem" || role == "tab" ||
+                    role == "treeitem" || role == "checkbox" || role == "radio" || role == "switch" ||
+                    role == "slider" || role == "combobox" || role == "spinbutton" || role == "searchbox" ||
+                    role == "listitem"
+                if focusable_role {
+                    let focus_payload = i64_to_str(tn_bid) + ":" + tn_inst
+                    let fres = self.session.dispatch(HostMessageEnvelope {
+                        application_run_id: ctx.application_run_id,
+                        target_id: ctx.target_id,
+                        cdp_session_id: ctx.cdp_session_id,
+                        process_generation: ctx.process_generation,
+                        method: "control.focus",
+                        payload: focus_payload,
+                    })
+                    if !fres.ok || fres.message != "focused=" + focus_payload {
+                        let mut gs_rej = self.gestures.as_mut_slice()
+                        let (next_mask, next_id) = apply_mouse_press_gesture(
+                            gs_rej[gidx].pressed_buttons_mask,
+                            gs_rej[gidx].active_press_backend_node_id,
+                            eff_mask,
+                            tn_bid,
+                            false,
+                        )
+                        gs_rej[gidx].pressed_buttons_mask = next_mask
+                        gs_rej[gidx].active_press_backend_node_id = next_id
+                        return cdp_err(CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, "ACTION_OCCLUDED_OR_DISABLED: focus rejected")
+                    }
+                    latest_srev = fres.state_revision
+                    latest_fid = fres.frame_id
+                    detail = fres.message
+                }
+                let mut gs_p = self.gestures.as_mut_slice()
+                let (next_mask, next_id) = apply_mouse_press_gesture(
+                    gs_p[gidx].pressed_buttons_mask,
+                    gs_p[gidx].active_press_backend_node_id,
+                    eff_mask,
+                    tn_bid,
+                    true,
+                )
+                gs_p[gidx].pressed_buttons_mask = next_mask
+                gs_p[gidx].active_press_backend_node_id = next_id
+            } else if ev_type == "mouseReleased" {
+                let mut gs_r = self.gestures.as_mut_slice()
+                let (had_press, next_mask, next_id) = consume_mouse_release_gesture(
+                    gs_r[gidx].pressed_buttons_mask,
+                    gs_r[gidx].active_press_backend_node_id,
+                    eff_mask,
+                    tn_bid,
+                )
+                gs_r[gidx].pressed_buttons_mask = next_mask
+                gs_r[gidx].active_press_backend_node_id = next_id
+                if had_press && tn_role == "button" {
+                    let cres = self.session.dispatch(HostMessageEnvelope {
+                        application_run_id: ctx.application_run_id,
+                        target_id: ctx.target_id,
+                        cdp_session_id: ctx.cdp_session_id,
+                        process_generation: ctx.process_generation,
+                        method: "button.click",
+                        payload: "",
+                    })
+                    latest_srev = cres.state_revision
+                    latest_fid = cres.frame_id
+                    detail = cres.message
+                }
+            }
+
+            self.save_input_receipt(TargetedInputReceipt {
+                ok: true,
+                cdp_error_code: 0,
+                error_code: "",
+                method: ctx.method,
+                target_id: ctx.target_id,
+                cdp_session_id: ctx.cdp_session_id,
+                viewport_x: vx,
+                viewport_y: vy,
+                hit_backend_node_id: tn_bid,
+                hit_role: tn_role,
+                hit_instance_id: tn_inst,
+                action_delivered: "dispatched",
+                business_outcome: "not_checked",
+                state_revision: latest_srev,
+                frame_id: latest_fid,
+                detail: detail,
+            })
+            return cdp_ok("{}")
+        }
+
+        if ctx.method == "Input.dispatchKeyEvent" {
+            let ev_type = ctx.doc.str_val(ctx.doc.at(p, "type"))
+            if ev_type != "keyDown" && ev_type != "rawKeyDown" && ev_type != "keyUp" && ev_type != "char" {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: unsupported key event type")
+            }
+            let key = ctx.doc.str_val(ctx.doc.at(p, "key"))
+            let text = ctx.doc.str_val(ctx.doc.at(p, "text"))
+            {
+                let mut gs_k = self.gestures.as_mut_slice()
+                if ctx.doc.is_num(ctx.doc.at(p, "modifiers")) {
+                    let mv = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "modifiers"), 0))
+                    gs_k[gidx].active_modifiers = builtin.lossy_to[u32](mv)
+                }
+            }
+            if ev_type == "keyUp" {
+                if byte_len(key) > 0 {
+                    let mut gs_ku = self.gestures.as_mut_slice()
+                    let mut kept = Vec[String].new()
+                    let mut ki: i64 = 0
+                    while ki < gs_ku[gidx].pressed_keys.len() {
+                        let pk = gs_ku[gidx].pressed_keys.index_get(ki)
+                        if pk != key { kept.push(pk) }
+                        ki = ki + 1
+                    }
+                    gs_ku[gidx].pressed_keys = move kept
+                }
+                self.save_input_receipt(TargetedInputReceipt {
+                    ok: true,
+                    cdp_error_code: 0,
+                    error_code: "",
+                    method: ctx.method,
+                    target_id: ctx.target_id,
+                    cdp_session_id: ctx.cdp_session_id,
+                    viewport_x: 0.0,
+                    viewport_y: 0.0,
+                    hit_backend_node_id: 0,
+                    hit_role: "",
+                    hit_instance_id: "",
+                    action_delivered: "dispatched",
+                    business_outcome: "not_checked",
+                    state_revision: self.session.state_revision(),
+                    frame_id: self.session.frame_id(),
+                    detail: "keyUp=" + key,
+                })
+                return cdp_ok("{}")
+            }
+
+            if (ev_type == "keyDown" || ev_type == "rawKeyDown") && byte_len(key) > 0 {
+                let mut gs_kd = self.gestures.as_mut_slice()
+                let mut has_k = false
+                let mut ki: i64 = 0
+                while ki < gs_kd[gidx].pressed_keys.len() {
+                    if gs_kd[gidx].pressed_keys.index_get(ki) == key {
+                        has_k = true
+                        break
+                    }
+                    ki = ki + 1
+                }
+                if !has_k { gs_kd[gidx].pressed_keys.push({ let k = key; k }) }
+            }
+
+            let snap = self.session.app_snapshot(ctx.target_id)
+            if snap.popup_open && key == "Escape" {
+                let pres = self.session.dispatch(HostMessageEnvelope {
+                    application_run_id: ctx.application_run_id,
+                    target_id: ctx.target_id,
+                    cdp_session_id: ctx.cdp_session_id,
+                    process_generation: ctx.process_generation,
+                    method: "popup.close",
+                    payload: "",
+                })
+                self.save_input_receipt(TargetedInputReceipt {
+                    ok: pres.ok,
+                    cdp_error_code: 0,
+                    error_code: "",
+                    method: ctx.method,
+                    target_id: ctx.target_id,
+                    cdp_session_id: ctx.cdp_session_id,
+                    viewport_x: 0.0,
+                    viewport_y: 0.0,
+                    hit_backend_node_id: 0,
+                    hit_role: "",
+                    hit_instance_id: "",
+                    action_delivered: "dispatched",
+                    business_outcome: "not_checked",
+                    state_revision: pres.state_revision,
+                    frame_id: pres.frame_id,
+                    detail: pres.message,
+                })
+                return cdp_ok("{}")
+            }
+
+            let nodes = self.session.inspect_scene_nodes(ctx.target_id)
+            let ns_key = nodes.as_slice()
+            let mut f_idx: i64 = -1
+            let mut ni: i64 = 0
+            while ni < ns_key.len() {
+                if ns_key[ni].focused {
+                    f_idx = ni
+                    break
+                }
+                ni = ni + 1
+            }
+            if f_idx < 0 {
+                self.save_input_receipt(TargetedInputReceipt {
+                    ok: false,
+                    cdp_error_code: CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
+                    error_code: "ACTION_OCCLUDED_OR_DISABLED",
+                    method: ctx.method,
+                    target_id: ctx.target_id,
+                    cdp_session_id: ctx.cdp_session_id,
+                    viewport_x: 0.0,
+                    viewport_y: 0.0,
+                    hit_backend_node_id: 0,
+                    hit_role: "",
+                    hit_instance_id: "",
+                    action_delivered: "rejected",
+                    business_outcome: "not_checked",
+                    state_revision: self.session.state_revision(),
+                    frame_id: self.session.frame_id(),
+                    detail: "no focused control in target window",
+                })
+                return cdp_err(CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, "ACTION_OCCLUDED_OR_DISABLED: no focused control in target")
+            }
+            let f_bid = ns_key[f_idx].backend_node_id
+            let f_role = ns_key[f_idx].role
+            let f_inst = ns_key[f_idx].instance_id
+            let f_enabled = ns_key[f_idx].enabled
+            let f_prim = ns_key[f_idx].primitive
+            if snap.popup_open {
+                self.save_input_receipt(TargetedInputReceipt {
+                    ok: false,
+                    cdp_error_code: CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
+                    error_code: "ACTION_OCCLUDED_OR_DISABLED",
+                    method: ctx.method,
+                    target_id: ctx.target_id,
+                    cdp_session_id: ctx.cdp_session_id,
+                    viewport_x: 0.0,
+                    viewport_y: 0.0,
+                    hit_backend_node_id: f_bid,
+                    hit_role: f_role,
+                    hit_instance_id: f_inst,
+                    action_delivered: "occluded",
+                    business_outcome: "not_checked",
+                    state_revision: self.session.state_revision(),
+                    frame_id: self.session.frame_id(),
+                    detail: "focused control occluded by open modal popup",
+                })
+                return cdp_err(CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, "ACTION_OCCLUDED_OR_DISABLED: modal popup active")
+            }
+            if !f_enabled {
+                self.save_input_receipt(TargetedInputReceipt {
+                    ok: false,
+                    cdp_error_code: CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
+                    error_code: "ACTION_OCCLUDED_OR_DISABLED",
+                    method: ctx.method,
+                    target_id: ctx.target_id,
+                    cdp_session_id: ctx.cdp_session_id,
+                    viewport_x: 0.0,
+                    viewport_y: 0.0,
+                    hit_backend_node_id: f_bid,
+                    hit_role: f_role,
+                    hit_instance_id: f_inst,
+                    action_delivered: "disabled",
+                    business_outcome: "not_checked",
+                    state_revision: self.session.state_revision(),
+                    frame_id: self.session.frame_id(),
+                    detail: "focused control disabled",
+                })
+                return cdp_err(CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, "ACTION_OCCLUDED_OR_DISABLED: focused control disabled")
+            }
+
+            let mut srev = self.session.state_revision()
+            let mut fid = self.session.frame_id()
+            let mut detail = "key_noop"
+            if f_role == "textbox" || f_prim == "INPUT" {
+                let mut cur_text = snap.input_text
+                let mut mutated = false
+                if key == "Backspace" && (ev_type == "keyDown" || ev_type == "rawKeyDown") {
+                    let clen = byte_len(cur_text)
+                    if clen > 0 {
+                        cur_text = pop_last_utf8_codepoint(cur_text)
+                        mutated = true
+                    }
+                } else if byte_len(text) > 0 && (ev_type == "keyDown" || ev_type == "char") {
+                    cur_text = cur_text + text
+                    mutated = true
+                }
+                if mutated {
+                    let ires = self.session.dispatch(HostMessageEnvelope {
+                        application_run_id: ctx.application_run_id,
+                        target_id: ctx.target_id,
+                        cdp_session_id: ctx.cdp_session_id,
+                        process_generation: ctx.process_generation,
+                        method: "input.set_text",
+                        payload: cur_text,
+                    })
+                    srev = ires.state_revision
+                    fid = ires.frame_id
+                    detail = ires.message
+                }
+            } else if f_role == "button" && (key == "Enter" || key == " ") &&
+                      (ev_type == "keyDown" || ev_type == "rawKeyDown") {
+                let bres = self.session.dispatch(HostMessageEnvelope {
+                    application_run_id: ctx.application_run_id,
+                    target_id: ctx.target_id,
+                    cdp_session_id: ctx.cdp_session_id,
+                    process_generation: ctx.process_generation,
+                    method: "button.click",
+                    payload: "",
+                })
+                srev = bres.state_revision
+                fid = bres.frame_id
+                detail = bres.message
+            }
+
+            self.save_input_receipt(TargetedInputReceipt {
+                ok: true,
+                cdp_error_code: 0,
+                error_code: "",
+                method: ctx.method,
+                target_id: ctx.target_id,
+                cdp_session_id: ctx.cdp_session_id,
+                viewport_x: 0.0,
+                viewport_y: 0.0,
+                hit_backend_node_id: f_bid,
+                hit_role: f_role,
+                hit_instance_id: f_inst,
+                action_delivered: "dispatched",
+                business_outcome: "not_checked",
+                state_revision: srev,
+                frame_id: fid,
+                detail: detail,
+            })
+            return cdp_ok("{}")
+        }
+
+        if ctx.method == "Input.insertText" {
+            let text = ctx.doc.str_val(ctx.doc.at(p, "text"))
+            let snap = self.session.app_snapshot(ctx.target_id)
+            let nodes = self.session.inspect_scene_nodes(ctx.target_id)
+            let ns_ins = nodes.as_slice()
+            let mut f_idx: i64 = -1
+            let mut ni: i64 = 0
+            while ni < ns_ins.len() {
+                if ns_ins[ni].focused && (ns_ins[ni].role == "textbox" || ns_ins[ni].primitive == "INPUT") {
+                    f_idx = ni
+                    break
+                }
+                ni = ni + 1
+            }
+            if f_idx < 0 || !ns_ins[f_idx].enabled || snap.popup_open {
+                let ad = if f_idx < 0 { "rejected" } else if snap.popup_open { "occluded" } else { "disabled" }
+                self.save_input_receipt(TargetedInputReceipt {
+                    ok: false,
+                    cdp_error_code: CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
+                    error_code: "ACTION_OCCLUDED_OR_DISABLED",
+                    method: ctx.method,
+                    target_id: ctx.target_id,
+                    cdp_session_id: ctx.cdp_session_id,
+                    viewport_x: 0.0,
+                    viewport_y: 0.0,
+                    hit_backend_node_id: 0,
+                    hit_role: "",
+                    hit_instance_id: "",
+                    action_delivered: ad,
+                    business_outcome: "not_checked",
+                    state_revision: self.session.state_revision(),
+                    frame_id: self.session.frame_id(),
+                    detail: "no enabled unoccluded focused textbox",
+                })
+                return cdp_err(
+                    CDP_ERR_ACTION_OCCLUDED_OR_DISABLED,
+                    "ACTION_OCCLUDED_OR_DISABLED: focused enabled textbox required for insertText",
+                )
+            }
+            let fi_bid = ns_ins[f_idx].backend_node_id
+            let fi_role = ns_ins[f_idx].role
+            let fi_inst = ns_ins[f_idx].instance_id
+            let ires = self.session.dispatch(HostMessageEnvelope {
+                application_run_id: ctx.application_run_id,
+                target_id: ctx.target_id,
+                cdp_session_id: ctx.cdp_session_id,
+                process_generation: ctx.process_generation,
+                method: "input.set_text",
+                payload: snap.input_text + text,
+            })
+            self.save_input_receipt(TargetedInputReceipt {
+                ok: ires.ok,
+                cdp_error_code: 0,
+                error_code: "",
+                method: ctx.method,
+                target_id: ctx.target_id,
+                cdp_session_id: ctx.cdp_session_id,
+                viewport_x: 0.0,
+                viewport_y: 0.0,
+                hit_backend_node_id: fi_bid,
+                hit_role: fi_role,
+                hit_instance_id: fi_inst,
+                action_delivered: "dispatched",
+                business_outcome: "not_checked",
+                state_revision: ires.state_revision,
+                frame_id: ires.frame_id,
+                detail: ires.message,
+            })
+            return cdp_ok("{}")
+        }
+
+        return cdp_err(CDP_ERR_METHOD_NOT_SUPPORTED, "METHOD_NOT_SUPPORTED: " + ctx.method)
+    }
+
+
+    @io
+    fn dispatch_kovadev_input(mut self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
+        let p = ctx.params_idx
+        // --- 4. Targeted Input KovaDev Extensions ---
+        if ctx.method == "KovaDev.getLastInputReceipt" {
+            return cdp_ok(format_input_receipt_json(self.last_input_receipt))
+        }
+
+        if ctx.method == "KovaDev.getGestureState" {
+            let qsid = ctx.doc.str_or(ctx.doc.at(p, "sessionId"), ctx.cdp_session_id)
+            let mut pmask: u32 = 0
+            let mut amod: u32 = 0
+            let mut apress: i64 = 0
+            let mut pkeys: i64 = 0
+            let mut cep: u64 = 0
+            let gs_ro = self.gestures.as_slice()
+            let mut i: i64 = 0
+            while i < gs_ro.len() {
+                if gs_ro[i].session_id == qsid {
+                    pmask = gs_ro[i].pressed_buttons_mask
+                    amod = gs_ro[i].active_modifiers
+                    apress = gs_ro[i].active_press_backend_node_id
+                    pkeys = gs_ro[i].pressed_keys.len()
+                    cep = gs_ro[i].cleanup_epochs
+                    break
+                }
+                i = i + 1
+            }
+            let out = "{\"sessionId\":" + json_quote(qsid) +
+                      ",\"pressedButtonsMask\":" + u32_to_str(pmask) +
+                      ",\"activeModifiers\":" + u32_to_str(amod) +
+                      ",\"activePressBackendNodeId\":" + i64_to_str(apress) +
+                      ",\"pressedKeyCount\":" + i64_to_str(pkeys) +
+                      ",\"cleanupEpochs\":" + u64_to_str(cep) + "}"
+            return cdp_ok(out)
+        }
+
+        if ctx.method == "KovaDev.cancelAllGestures" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, "ACTION_OCCLUDED_OR_DISABLED: controller role required")
+            }
+            let gidx = self.find_or_create_gesture_idx(ctx.cdp_session_id, ctx.target_id)
+            let mut gs_c = self.gestures.as_mut_slice()
+            gs_c[gidx].pressed_buttons_mask = 0
+            gs_c[gidx].active_modifiers = 0
+            gs_c[gidx].active_press_backend_node_id = 0
+            gs_c[gidx].pressed_keys = Vec[String].new()
+            gs_c[gidx].cleanup_epochs = gs_c[gidx].cleanup_epochs + 1
+            let cep = gs_c[gidx].cleanup_epochs
+            return cdp_ok("{\"cleaned\":true,\"cleanupEpochs\":" + u64_to_str(cep) + "}")
+        }
+
+
+        return cdp_unhandled()
+    }
+}

@@ -1,0 +1,1355 @@
+//! In-process semantic agent bridge session (`snapshot`, `query`, `act`, `changes`,
+//! `undo`, causal render samples, and stable semantic entries) for `x.tooling.sim`.
+
+package x.tooling.sim
+
+import sim_hir_loader
+import std.collections.{HashMap, Vec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.json.{JsonCursor}
+import std.text.{byte_at, byte_len}
+import x.pal.sys.{sb_byte, sb_finish, sb_i64, StringBuffer, sb_new, sb_str}
+import x.tooling.fmt.{
+    json_quote_str, tl_str_contains, tl_str_ends_with, tl_str_find_byte, str_lt, str_slice,
+    tl_str_starts_with, str_trim_ascii,
+}
+
+
+// ============================================================================
+// In-Process Agent Bridge Session (`--agent <view> --sidecar <manifest>`)
+// ============================================================================
+
+struct SimAgentMountNode {
+    handle_gen: i64,
+    ref_str: String,
+    parent_idx: i64,
+    desc: SimAgentDesc,
+    has_val: bool,
+    val: SimLiteral,
+    has_default_bool: bool,
+    default_bool: bool,
+    has_is_set: bool,
+    is_set: bool,
+    has_is_open: bool,
+    is_open: bool,
+    version: i64,
+    last_change_id: u64 = 0,
+}
+
+pub struct SimCausalRenderSample {
+    pub last_change_id: u64,
+    pub entity_id: String,
+    pub ref_id: String,
+    pub signal_name: String,
+    pub reason: String,
+    pub dirty: bool,
+    pub cpu_layout_us: u64,
+    pub cpu_raster_us: u64,
+    pub gpu_pass_us: u64,
+}
+
+struct SimJournalEntry {
+    id: i64,
+    node_idx: i64,
+    ref_id: String,
+    label: String,
+    key: String,
+    has_prev: bool,
+    prev: SimLiteral,
+    has_val: bool,
+    val: SimLiteral,
+    turn_id: i64,
+    reason: String,
+    reverted: bool,
+    redacted: bool,
+}
+
+pub struct SimAgentSession {
+    nodes: Vec[SimAgentMountNode],
+    journal: Vec[SimJournalEntry],
+    dirty_samples: Vec[SimCausalRenderSample],
+    turn_id: i64,
+    now_ms: i64,
+}
+
+impl SimAgentSession {
+    pub fn set_now_ms(mut self, ms: i64) -> void { self.now_ms = ms }
+    pub fn now_ms_val(self) -> i64 { return self.now_ms }
+}
+
+fn new_sim_agent_session() -> SimAgentSession {
+    return SimAgentSession {
+        nodes: Vec[SimAgentMountNode].new(),
+        journal: Vec[SimJournalEntry].new(),
+        dirty_samples: Vec[SimCausalRenderSample].new(),
+        turn_id: 1, now_ms: 0,
+    }
+}
+
+fn clone_agent_desc(descs: []SimAgentDesc, di: i64) -> SimAgentDesc {
+    let mut sec = Vec[String].with_capacity(descs[di].section_chain.len())
+    let mut si: i64 = 0
+    while si < descs[di].section_chain.len() {
+        sec.push(descs[di].section_chain.index_get(si))
+        si = si + 1
+    }
+    let ditems = descs[di].domain.items.as_slice()
+    let mut items = Vec[SimAgentItem].with_capacity(ditems.len())
+    let mut ii: i64 = 0
+    while ii < ditems.len() {
+        items.push(ditems[ii])
+        ii = ii + 1
+    }
+    let dom = SimAgentDomain {
+        kind: descs[di].domain.kind,
+        has_range: descs[di].domain.has_range,
+        min_val: descs[di].domain.min_val,
+        max_val: descs[di].domain.max_val,
+        step_val: descs[di].domain.step_val,
+        items: move items,
+    }
+    let dacts = descs[di].actions.as_slice()
+    let mut acts = Vec[SimAgentAction].with_capacity(dacts.len())
+    let mut ai: i64 = 0
+    while ai < dacts.len() {
+        let mut aargs = Vec[i64].with_capacity(dacts[ai].args.len())
+        let mut ki: i64 = 0
+        while ki < dacts[ai].args.len() {
+            aargs.push(dacts[ai].args.index_get(ki))
+            ki = ki + 1
+        }
+        acts.push(SimAgentAction {
+            name: dacts[ai].name,
+            callback_import: dacts[ai].callback_import,
+            args: move aargs,
+        })
+        ai = ai + 1
+    }
+    return SimAgentDesc {
+        template_id: descs[di].template_id,
+        structural_slot_id: descs[di].structural_slot_id,
+        component_kind: descs[di].component_kind,
+        label: descs[di].label,
+        section_chain: move sec,
+        has_row_text_slot: descs[di].has_row_text_slot,
+        row_text_slot: descs[di].row_text_slot,
+        domain: move dom,
+        policy_kind: descs[di].policy_kind,
+        confirmation_prompt: descs[di].confirmation_prompt,
+        output_mask: descs[di].output_mask,
+        agent_flags: descs[di].agent_flags,
+        actions: move acts,
+    }
+}
+
+fn sim_lit_to_json(has_v: bool, v: SimLiteral) -> String {
+    if !has_v {
+        return "null"
+    }
+    if v.codec_id == 1 {
+        return if v.bits != 0 { "true" } else { "false" }
+    }
+    if v.codec_id == 2 || v.codec_id == 4 || v.codec_id == 9 {
+        return fmt_i64(v.bits)
+    }
+    if v.codec_id == 3 || v.codec_id == 5 {
+        return json_quote_str(fmt_i64(v.bits))
+    }
+    if v.codec_id == 8 {
+        return json_quote_str(v.text)
+    }
+    return fmt_i64(v.bits)
+}
+
+fn sim_lit_to_plain_str(has_v: bool, v: SimLiteral) -> String {
+    if !has_v {
+        return ""
+    }
+    if v.codec_id == 1 {
+        return if v.bits != 0 { "true" } else { "false" }
+    }
+    if v.codec_id == 8 {
+        return v.text
+    }
+    return fmt_i64(v.bits)
+}
+
+fn sim_value_codec_slices(acts: []SimAgentAction, dom_kind: String) -> i64 {
+    let mut i: i64 = 0
+    while i < acts.len() {
+        if acts[i].name == "set_value" && acts[i].args.len() == 1 {
+            return acts[i].args.index_get(0)
+        }
+        i = i + 1
+    }
+    if dom_kind == "Bool" {
+        return 1
+    }
+    if dom_kind == "Text" {
+        return 8
+    }
+    return 0
+}
+
+@io
+pub fn parse_sidecar_for_agent(view_raw: String, sidecar_raw: String) -> Result[Vec[SimAgentDesc], String] {
+    let cur = JsonCursor.create(sidecar_raw)
+    cur.expect_object_start() catch { return Err("invalid sidecar JSON") }
+    let mut schema = ""
+    let mut vdig = ""
+    let mut nodes_raw = ""
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return Err("invalid sidecar field") }) else {
+            break
+        }
+        if k == "schema" {
+            schema = cur.read_string() catch { "" }
+        } else if k == "view_digest" {
+            vdig = cur.read_string() catch { "" }
+        } else if k == "nodes" {
+            nodes_raw = cur.read_raw_value() catch { "" }
+        } else {
+            cur.skip_value() catch { return Err("invalid sidecar member") }
+        }
+    }
+    if schema != "kova.ui.agent.v1" {
+        return Err("unsupported agent sidecar schema")
+    }
+    if vdig != sha256_hex(view_raw) {
+        return Err("agent view_digest mismatch")
+    }
+    let mut out = Vec[SimAgentDesc].new()
+    let ncur = JsonCursor.create(nodes_raw)
+    ncur.expect_array_start() catch { return Err("invalid sidecar nodes") }
+    while (ncur.next_array_elem() catch { return Err("invalid sidecar node") }) {
+        let nraw = ncur.read_raw_value() catch { return Err("invalid sidecar node") }
+        out.push(parse_sim_agent_desc(nraw)?)
+    }
+    return Ok(out)
+}
+
+fn mount_agent_slot(
+    mut session: SimAgentSession,
+    descs: []SimAgentDesc,
+    mut mounted: HashMap[String, bool],
+    tid: i64,
+    slot: i64,
+    parent_idx: i64,
+) -> i64 {
+    let key = fmt_i64(tid) + ":" + fmt_i64(slot)
+    if mounted.contains(key) {
+        return -1
+    }
+    let mut di: i64 = 0
+    while di < descs.len() {
+        if descs[di].template_id == tid && descs[di].structural_slot_id == slot {
+            let _ = mounted.insert(key, true)
+            let codec = sim_value_codec_slices(descs[di].actions.as_slice(), descs[di].domain.kind)
+            let mut has_v = false
+            let mut v = sim_default_lit()
+            let ditems = descs[di].domain.items.as_slice()
+            if descs[di].domain.kind == "Bool" {
+                has_v = true
+                v = SimLiteral { codec_id: 1, bits: 0, text: "" }
+            } else if descs[di].domain.kind == "Text" {
+                has_v = true
+                v = SimLiteral { codec_id: 8, bits: 0, text: "" }
+            } else if descs[di].domain.kind == "ClosedItems" && ditems.len() > 0 {
+                has_v = true
+                v = ditems[0].value_lit
+            }
+            let reveals = (descs[di].agent_flags & 2) != 0
+            let owned_desc = clone_agent_desc(descs, di)
+            let idx = session.nodes.len()
+            let hgen = idx + 1
+            session.nodes.push(SimAgentMountNode {
+                handle_gen: hgen,
+                ref_str: "c" + fmt_i64(hgen),
+                parent_idx: parent_idx,
+                desc: move owned_desc,
+                has_val: has_v,
+                val: v,
+                has_default_bool: codec == 1,
+                default_bool: false,
+                has_is_set: false,
+                is_set: false,
+                has_is_open: reveals,
+                is_open: false,
+                version: 0,
+            })
+            return idx
+        }
+        di = di + 1
+    }
+    return -1
+}
+
+fn mount_agent_node_tree(
+    mut session: SimAgentSession,
+    tmpls: []SimViewTemplate,
+    descs: []SimAgentDesc,
+    mut mounted: HashMap[String, bool],
+    mut visited_tmpls: HashMap[i64, bool],
+    tid: i64,
+    node_idx: i64,
+    parent_idx: i64,
+    mut visited_nodes: HashMap[i64, bool],
+) -> void {
+    let tidx = find_template_idx(tmpls, tid)
+    if tidx < 0 { return }
+    let nodes = tmpls[tidx].nodes.as_slice()
+    if node_idx < 0 || node_idx >= nodes.len() || visited_nodes.contains(node_idx) {
+        return
+    }
+    let _ = visited_nodes.insert(node_idx + 0, true)
+    let m_idx = mount_agent_slot(mut session, descs, mut mounted, tid, nodes[node_idx].structural_slot_id, parent_idx)
+    let cur_parent = if m_idx >= 0 { m_idx } else { parent_idx }
+    let edges = nodes[node_idx].children.as_slice()
+    let mut ci: i64 = 0
+    while ci < edges.len() {
+        let edge = edges[ci]
+        if edge.kind == 0 {
+            mount_agent_node_tree(mut session, tmpls, descs, mut mounted, mut visited_tmpls, tid, edge.index, cur_parent, mut visited_nodes)
+        } else if edge.kind == 1 || edge.kind == 2 {
+            mount_agent_template_tree(mut session, tmpls, descs, mut mounted, mut visited_tmpls, edge.index, cur_parent)
+        }
+        ci = ci + 1
+    }
+}
+
+fn mount_agent_template_tree(
+    mut session: SimAgentSession,
+    tmpls: []SimViewTemplate,
+    descs: []SimAgentDesc,
+    mut mounted: HashMap[String, bool],
+    mut visited_tmpls: HashMap[i64, bool],
+    tid: i64,
+    parent_idx: i64,
+) -> void {
+    if visited_tmpls.contains(tid) {
+        return
+    }
+    let _ = visited_tmpls.insert(tid + 0, true)
+    let tidx = find_template_idx(tmpls, tid)
+    if tidx < 0 { return }
+    let nodes = tmpls[tidx].nodes.as_slice()
+    let mut has_parent = HashMap[i64, bool].new()
+    let mut i: i64 = 0
+    while i < nodes.len() {
+        let edges = nodes[i].children.as_slice()
+        let mut k: i64 = 0
+        while k < edges.len() {
+            if edges[k].kind == 0 {
+                let _ = has_parent.insert(edges[k].index, true)
+            }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    let mut visited_nodes = HashMap[i64, bool].new()
+    let mut r: i64 = 0
+    while r < nodes.len() {
+        if !has_parent.contains(r) {
+            mount_agent_node_tree(mut session, tmpls, descs, mut mounted, mut visited_tmpls, tid, r, parent_idx, mut visited_nodes)
+        }
+        r = r + 1
+    }
+}
+
+@io
+pub fn create_agent_session_slices(tmpls: []SimViewTemplate, descs: []SimAgentDesc) -> SimAgentSession {
+    let mut session = new_sim_agent_session()
+    let mut mounted = HashMap[String, bool].new()
+    let mut visited_tmpls = HashMap[i64, bool].new()
+    if tmpls.len() > 0 {
+        mount_agent_template_tree(
+            mut session,
+            tmpls,
+            descs,
+            mut mounted,
+            mut visited_tmpls,
+            tmpls[0].template_id,
+            -1,
+        )
+    }
+    let mut di: i64 = 0
+    while di < descs.len() {
+        let _ = mount_agent_slot(mut session, descs, mut mounted, descs[di].template_id, descs[di].structural_slot_id, -1)
+        di = di + 1
+    }
+    return session
+}
+
+@io
+pub fn create_agent_session_for_root(views: SimLoadedViews) -> SimAgentSession {
+    let recs = views.records_slice()
+    let ridx = views.root_idx()
+    return create_agent_session_slices(
+        recs[ridx].unit.templates.as_slice(),
+        recs[ridx].unit.agent_descriptors.as_slice(),
+    )
+}
+
+@io
+pub fn create_agent_session_with_descs(views: SimLoadedViews, descs: []SimAgentDesc) -> SimAgentSession {
+    let recs = views.records_slice()
+    let ridx = views.root_idx()
+    return create_agent_session_slices(
+        recs[ridx].unit.templates.as_slice(),
+        descs,
+    )
+}
+
+@io
+pub fn create_agent_session(move unit: SimViewHirUnit, move descs: Vec[SimAgentDesc]) -> SimAgentSession {
+    return create_agent_session_slices(unit.templates.as_slice(), descs.as_slice())
+}
+
+fn node_is_hidden(ns: []SimAgentMountNode, idx: i64) -> bool {
+    let mut cur = idx
+    while cur >= 0 {
+        if ns[cur].desc.policy_kind == "Hidden" {
+            return true
+        }
+        cur = ns[cur].parent_idx
+    }
+    return false
+}
+
+fn node_is_masked_at(ns: []SimAgentMountNode, idx: i64) -> bool {
+    let pk = ns[idx].desc.policy_kind
+    let om = ns[idx].desc.output_mask
+    return pk == "Secret" || pk == "Redact" || om == "Secret" || om == "Redact"
+}
+
+fn node_is_active(ns: []SimAgentMountNode, idx: i64) -> bool {
+    if node_is_hidden(ns, idx) {
+        return false
+    }
+    let mut p = ns[idx].parent_idx
+    while p >= 0 {
+        if ns[p].has_is_open && !ns[p].is_open {
+            return false
+        }
+        p = ns[p].parent_idx
+    }
+    return true
+}
+
+fn render_agent_entry_json_at(ns: []SimAgentMountNode, idx: i64) -> String {
+    let masked = node_is_masked_at(ns, idx)
+    let pk = ns[idx].desc.policy_kind
+    let om = ns[idx].desc.output_mask
+    let denied = pk == "Deny"
+    let b = sb_new()
+    sb_str(b, "{\"ref\":")
+    sb_str(b, json_quote_str(ns[idx].ref_str))
+    sb_str(b, ",\"component\":")
+    sb_str(b, json_quote_str(ns[idx].desc.component_kind))
+    sb_str(b, ",\"label\":")
+    sb_str(b, json_quote_str(ns[idx].desc.label))
+    sb_str(b, ",\"policy_kind\":")
+    sb_str(b, json_quote_str(pk))
+    if denied && om != "" {
+        sb_str(b, ",\"output_mask\":")
+        sb_str(b, json_quote_str(om))
+    }
+    if !ns[idx].desc.section_chain.is_empty() {
+        sb_str(b, ",\"section_chain\":[")
+        let mut i: i64 = 0
+        while i < ns[idx].desc.section_chain.len() {
+            if i > 0 { sb_byte(b, 44) }
+            sb_str(b, json_quote_str(ns[idx].desc.section_chain.index_get(i)))
+            i = i + 1
+        }
+        sb_byte(b, 93)
+    }
+    let is_default_bool = ns[idx].has_val && ns[idx].val.codec_id == 1 &&
+        ns[idx].has_default_bool && ((ns[idx].val.bits != 0) == ns[idx].default_bool)
+    if masked {
+        sb_str(b, ",\"value\":\"[redacted]\"")
+    } else if ns[idx].has_val && !is_default_bool {
+        sb_str(b, ",\"value\":")
+        sb_str(b, sim_lit_to_json(true, ns[idx].val))
+    }
+    if ns[idx].has_is_set {
+        let key = if pk == "Secret" || om == "Secret" { "filled" } else { "is_set" }
+        sb_str(b, ",\"" + key + "\":")
+        sb_str(b, if ns[idx].is_set { "true" } else { "false" })
+    }
+    if ns[idx].has_is_open {
+        sb_str(b, ",\"is_open\":")
+        sb_str(b, if ns[idx].is_open { "true" } else { "false" })
+    }
+    if ns[idx].desc.confirmation_prompt != "" {
+        sb_str(b, ",\"confirmation_prompt\":")
+        sb_str(b, json_quote_str(ns[idx].desc.confirmation_prompt))
+    }
+    let acts = ns[idx].desc.actions.as_slice()
+    if !denied && acts.len() > 0 {
+        sb_str(b, ",\"actions\":[")
+        let mut ai: i64 = 0
+        while ai < acts.len() {
+            if ai > 0 { sb_byte(b, 44) }
+            sb_str(b, json_quote_str(acts[ai].name))
+            ai = ai + 1
+        }
+        sb_byte(b, 93)
+    } else if denied {
+        sb_str(b, ",\"actions\":[]")
+    }
+    let ditems = ns[idx].desc.domain.items.as_slice()
+    if !masked && ditems.len() > 10 {
+        sb_str(b, ",\"more\":")
+        sb_i64(b, ditems.len())
+    } else if !masked && ditems.len() > 0 {
+        sb_str(b, ",\"items\":[")
+        let mut ii: i64 = 0
+        while ii < ditems.len() {
+            if ii > 0 { sb_byte(b, 44) }
+            let it = ditems[ii]
+            sb_str(b, "{\"value\":")
+            sb_str(b, it.value_json)
+            sb_str(b, ",\"label\":")
+            sb_str(b, json_quote_str(it.label))
+            sb_byte(b, 125)
+            ii = ii + 1
+        }
+        sb_byte(b, 93)
+    }
+    sb_byte(b, 125)
+    return sb_finish(b)
+}
+
+// Command discovery must not expose current values or hidden controls.
+@io
+pub fn agent_commands_json(session: SimAgentSession) -> String {
+    let ns = session.nodes.as_slice()
+    let b = sb_new()
+    sb_byte(b, 91)
+    let mut first = true
+    let mut i: i64 = 0
+    while i < ns.len() {
+        if !node_is_hidden(ns, i) && node_is_active(ns, i) && ns[i].desc.policy_kind != "Deny" {
+            let acts = ns[i].desc.actions.as_slice()
+            let mut j: i64 = 0
+            while j < acts.len() {
+                if !first { sb_byte(b, 44) }
+                first = false
+                sb_str(b, "{\"ref\":" + json_quote_str(ns[i].ref_str) + ",\"action\":" + json_quote_str(acts[j].name) +
+                    ",\"policy_kind\":" + json_quote_str(ns[i].desc.policy_kind) + ",\"arg_codecs\":[")
+                let mut k: i64 = 0
+                while k < acts[j].args.len() {
+                    if k > 0 { sb_byte(b, 44) }
+                    sb_i64(b, acts[j].args.index_get(k))
+                    k += 1
+                }
+                sb_str(b, "]}")
+                j += 1
+            }
+        }
+        i += 1
+    }
+    sb_byte(b, 93)
+    return sb_finish(b)
+}
+
+struct SimClosedPath {
+    parts: Vec[String],
+}
+
+@io
+pub fn agent_snapshot_json(session: SimAgentSession) -> String {
+    let ns = session.nodes.as_slice()
+    let mut entries = Vec[String].new()
+    let mut closed_paths = Vec[SimClosedPath].new()
+    let mut i: i64 = 0
+    while i < ns.len() {
+        if !node_is_hidden(ns, i) {
+            let active = node_is_active(ns, i)
+            if active && ns[i].has_is_open && !ns[i].is_open && ((ns[i].desc.agent_flags & 2) != 0) {
+                let mut path = ns[i].desc.section_chain.clone()
+                path.push(ns[i].desc.label)
+                closed_paths.push(SimClosedPath { parts: move path })
+            }
+            if active {
+                entries.push(render_agent_entry_json_at(ns, i))
+            }
+        }
+        i = i + 1
+    }
+    let b = sb_new()
+    sb_byte(b, 91)
+    let limit: i64 = if entries.len() > 100 { 100 } else { entries.len() }
+    let mut k: i64 = 0
+    while k < limit {
+        if k > 0 { sb_byte(b, 44) }
+        sb_str(b, entries.index_get(k))
+        k = k + 1
+    }
+    let mut has_prev = limit > 0
+    if entries.len() > 100 {
+        if has_prev { sb_byte(b, 44) }
+        sb_str(b, "{\"ref\":\"more\",\"component\":\"more\",\"more\":")
+        sb_i64(b, entries.len() - 100)
+        sb_byte(b, 125)
+        has_prev = true
+    }
+    let cps = closed_paths.as_slice()
+    if cps.len() > 0 {
+        if has_prev { sb_byte(b, 44) }
+        sb_str(b, "{\"ref\":\"closed\",\"component\":\"closed\",\"closed\":[")
+        let mut ci: i64 = 0
+        while ci < cps.len() {
+            if ci > 0 { sb_byte(b, 44) }
+            let ps = cps[ci].parts.as_slice()
+            sb_byte(b, 91)
+            let mut pi: i64 = 0
+            while pi < ps.len() {
+                if pi > 0 { sb_byte(b, 44) }
+                sb_str(b, json_quote_str(ps[pi]))
+                pi = pi + 1
+            }
+            sb_byte(b, 93)
+            ci = ci + 1
+        }
+        sb_str(b, "]}")
+    }
+    sb_byte(b, 93)
+    return sb_finish(b)
+}
+
+fn ascii_lower_str(s: String) -> String {
+    let n = byte_len(s)
+    let b = sb_new()
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        let lc: i64 = if c >= 65 && c <= 90 { c + 32 } else { c }
+        sb_byte(b, builtin.lossy_to[u8](lc))
+        i = i + 1
+    }
+    return sb_finish(b)
+}
+
+fn ascii_eq_fold(a: String, b: String) -> bool {
+    return ascii_lower_str(a) == ascii_lower_str(b)
+}
+
+fn word_match_in(needle: String, haystack: String) -> bool {
+    if needle == "" || haystack == "" {
+        return false
+    }
+    let ln = ascii_lower_str(needle)
+    let lh = ascii_lower_str(haystack)
+    return tl_str_contains(lh, ln)
+}
+
+fn split_address_parts(addr: String) -> Vec[String] {
+    let mut out = Vec[String].new()
+    let mut rest = str_trim_ascii(addr)
+    while true {
+        let n = byte_len(rest)
+        let mut split_at: i64 = -1
+        let mut i: i64 = 0
+        while i + 3 <= n {
+            if str_slice(rest, i, i + 3) == " > " {
+                split_at = i
+                break
+            }
+            i = i + 1
+        }
+        if split_at < 0 {
+            out.push(str_trim_ascii(rest))
+            break
+        }
+        out.push(str_trim_ascii(str_slice(rest, 0, split_at)))
+        rest = str_slice(rest, split_at + 3, n)
+    }
+    return out
+}
+
+fn resolve_agent_target(ns: []SimAgentMountNode, ref_text: String) -> Result[i64, String] {
+    if tl_str_starts_with(ref_text, "d:") {
+        return Err("stale_ref")
+    }
+    if byte_len(ref_text) >= 2 && byte_at(ref_text, 0) == 99 {
+        let mut all_digits = true
+        let mut k: i64 = 1
+        while k < byte_len(ref_text) {
+            let c = byte_at(ref_text, k)
+            if c < 48 || c > 57 {
+                all_digits = false
+                break
+            }
+            k = k + 1
+        }
+        if all_digits {
+            let mut i: i64 = 0
+            while i < ns.len() {
+                if ns[i].ref_str == ref_text {
+                    if node_is_hidden(ns, i) {
+                        return Err("target_not_found")
+                    }
+                    return Ok(i)
+                }
+                i = i + 1
+            }
+            return Err("stale_ref")
+        }
+    }
+
+    let parts = split_address_parts(ref_text)
+    let leaf = parts.index_get(parts.len() - 1)
+    let mut matches = Vec[i64].new()
+    let mut i: i64 = 0
+    while i < ns.len() {
+        if !node_is_hidden(ns, i) {
+            let mut sec_ok = true
+            if parts.len() > 1 {
+                if parts.len() != ns[i].desc.section_chain.len() + 1 {
+                    sec_ok = false
+                } else {
+                    let mut si: i64 = 0
+                    while si < ns[i].desc.section_chain.len() {
+                        if !ascii_eq_fold(parts.index_get(si), ns[i].desc.section_chain.index_get(si)) {
+                            sec_ok = false
+                            break
+                        }
+                        si = si + 1
+                    }
+                }
+            }
+            let lbl = ns[i].desc.label
+            if sec_ok && (ascii_eq_fold(lbl, leaf) || word_match_in(leaf, lbl)) {
+                matches.push(i + 0)
+            }
+        }
+        i = i + 1
+    }
+    if matches.is_empty() {
+        return Err("target_not_found")
+    }
+    if matches.len() > 1 {
+        let mut exact = Vec[i64].new()
+        let mut mi: i64 = 0
+        while mi < matches.len() {
+            let idx = matches.index_get(mi)
+            if ascii_eq_fold(ns[idx].desc.label, leaf) {
+                exact.push(idx + 0)
+            }
+            mi = mi + 1
+        }
+        if exact.len() == 1 {
+            return Ok(exact.index_get(0))
+        }
+        return Err("ambiguous_target")
+    }
+    return Ok(matches.index_get(0))
+}
+
+@io
+pub fn agent_query_json(session: SimAgentSession, req_raw: String) -> String {
+    let cur = JsonCursor.create(req_raw)
+    cur.expect_object_start() catch { return "{\"code\":\"invalid_structure\"}" }
+    let mut qtext = ""
+    let mut qkind = ""
+    while true {
+        let Some(k) = (cur.next_object_field() catch { return "{\"code\":\"invalid_structure\"}" }) else {
+            break
+        }
+        if k == "text" {
+            qtext = cur.read_string() catch { return "{\"code\":\"invalid_structure\"}" }
+        } else if k == "kind" {
+            qkind = cur.read_string() catch { return "{\"code\":\"invalid_structure\"}" }
+        } else if k == "closed" || k == "probe_closed" {
+            let _ = cur.read_bool() catch { return "{\"code\":\"invalid_structure\"}" }
+        } else if k == "from" {
+            let _ = cur.read_i64() catch { return "{\"code\":\"invalid_structure\"}" }
+        } else if k == "within" {
+            let _ = cur.read_string() catch { return "{\"code\":\"invalid_structure\"}" }
+        } else {
+            return "{\"code\":\"invalid_structure\"}"
+        }
+    }
+    let ns = session.nodes.as_slice()
+    let b = sb_new()
+    sb_str(b, "{\"entries\":[")
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    while i < ns.len() {
+        if node_is_active(ns, i) {
+            let kind_ok = qkind == "" || ascii_eq_fold(qkind, ns[i].desc.component_kind)
+            let text_ok = qtext == "" || word_match_in(qtext, ns[i].desc.label)
+            if kind_ok && text_ok {
+                if count > 0 { sb_byte(b, 44) }
+                sb_str(b, render_agent_entry_json_at(ns, i))
+                count = count + 1
+            }
+        }
+        i = i + 1
+    }
+    sb_str(b, "]}")
+    return sb_finish(b)
+}
+
+fn parse_arg_for_codec(raw_arg: String, codec_id: i64) -> Result[SimLiteral, String] {
+    let trimmed = str_trim_ascii(raw_arg)
+    if codec_id == 1 {
+        let cur = JsonCursor.create(trimmed)
+        let bv = cur.read_bool() catch { return Err("invalid_structure") }
+        return Ok(SimLiteral { codec_id: 1, bits: if bv { 1 } else { 0 }, text: "" })
+    }
+    if codec_id == 8 {
+        let cur = JsonCursor.create(trimmed)
+        let sv = cur.read_string() catch { return Err("invalid_structure") }
+        return Ok(SimLiteral { codec_id: 8, bits: 0, text: sv })
+    }
+    if tl_str_starts_with(trimmed, "\"") {
+        let cur = JsonCursor.create(trimmed)
+        let sv = cur.read_string() catch { return Err("invalid_structure") }
+        let mut acc: i64 = 0
+        let mut neg = false
+        let mut i: i64 = 0
+        if byte_len(sv) > 0 && byte_at(sv, 0) == 45 {
+            neg = true
+            i = 1
+        }
+        while i < byte_len(sv) {
+            let c = byte_at(sv, i)
+            if c < 48 || c > 57 { return Err("invalid_structure") }
+            acc = acc * 10 + (c - 48)
+            i = i + 1
+        }
+        return Ok(SimLiteral { codec_id: codec_id, bits: if neg { -acc } else { acc }, text: "" })
+    }
+    let cur = JsonCursor.create(trimmed)
+    let iv = cur.read_i64() catch { return Err("invalid_structure") }
+    return Ok(SimLiteral { codec_id: codec_id, bits: iv, text: "" })
+}
+
+fn reason_for_agent_action(action: String, domain_kind: String) -> String {
+    if action == "set_value" {
+        if domain_kind == "ClosedItems" { return "ItemPress" }
+        if domain_kind == "Bool" { return "Press" }
+        return "InputChange"
+    }
+    if tl_str_starts_with(action, "set_") { return "InputChange" }
+    if action == "clear" { return "ClearPress" }
+    if action == "press" { return "Press" }
+    if action == "remove" { return "ItemRemoved" }
+    return "Imperative"
+}
+
+struct PreparedActStep {
+    node_idx: i64,
+    action: String,
+    args: Vec[SimLiteral],
+}
+
+fn failed_act_receipt(turn_id: i64, step_idx: i64, has_idx: bool, code: String) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"turn_id\":")
+    sb_i64(b, turn_id)
+    sb_str(b, ",\"ok\":false,\"steps\":[],\"reveals\":[],\"values\":{},\"failed_step\":{\"index\":")
+    if has_idx {
+        sb_i64(b, step_idx)
+    } else {
+        sb_str(b, "null")
+    }
+    sb_str(b, ",\"code\":")
+    sb_str(b, json_quote_str(code))
+    sb_str(b, "}}")
+    return sb_finish(b)
+}
+
+@io
+pub fn agent_act_json(mut session: SimAgentSession, req_raw: String) -> String {
+    let turn_id = {
+        let t = session.turn_id
+        session.turn_id = t + 1
+        t
+    }
+
+    let cur = JsonCursor.create(req_raw)
+    cur.expect_object_start() catch {
+        return failed_act_receipt(turn_id, 0, false, "invalid_structure")
+    }
+    let mut steps_raw = ""
+    let mut saw_steps = false
+    while true {
+        let Some(k) = (cur.next_object_field() catch {
+            return failed_act_receipt(turn_id, 0, false, "invalid_structure")
+        }) else {
+            break
+        }
+        if k == "steps" {
+            saw_steps = true
+            steps_raw = cur.read_raw_value() catch {
+                return failed_act_receipt(turn_id, 0, false, "invalid_structure")
+            }
+        } else {
+            return failed_act_receipt(turn_id, 0, false, "invalid_structure")
+        }
+    }
+    if !saw_steps {
+        return failed_act_receipt(turn_id, 0, false, "invalid_structure")
+    }
+
+    let scur = JsonCursor.create(steps_raw)
+    scur.expect_array_start() catch {
+        return failed_act_receipt(turn_id, 0, false, "invalid_structure")
+    }
+    let ns_ro = session.nodes.as_slice()
+    let mut prepared = Vec[PreparedActStep].new()
+    let mut sidx: i64 = 0
+    while (scur.next_array_elem() catch {
+        return failed_act_receipt(turn_id, 0, false, "invalid_structure")
+    }) {
+        scur.expect_object_start() catch {
+            return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+        }
+        let mut ref_str = ""
+        let mut act_name = ""
+        let mut raw_args = Vec[String].new()
+        let mut saw_ref = false
+        let mut saw_act = false
+        let mut step_confirmed = false
+        while true {
+            let Some(sk) = (scur.next_object_field() catch {
+                return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+            }) else {
+                break
+            }
+            if sk == "ref" {
+                saw_ref = true
+                ref_str = scur.read_string() catch {
+                    return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+                }
+            } else if sk == "action" {
+                saw_act = true
+                act_name = scur.read_string() catch {
+                    return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+                }
+            } else if sk == "args" {
+                scur.expect_array_start() catch {
+                    return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+                }
+                while (scur.next_array_elem() catch {
+                    return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+                }) {
+                    raw_args.push(scur.read_raw_value() catch {
+                        return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+                    })
+                }
+            } else if sk == "confirmed" {
+                step_confirmed = scur.read_bool() catch {
+                    return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+                }
+            } else {
+                return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+            }
+        }
+        if !saw_ref || !saw_act {
+            return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+        }
+        let target_idx = resolve_agent_target(ns_ro, ref_str) catch code {
+            return failed_act_receipt(turn_id, sidx, true, code)
+        }
+        let pk = ns_ro[target_idx].desc.policy_kind
+        if pk == "Deny" {
+            return failed_act_receipt(turn_id, sidx, true, "policy_denied")
+        }
+        if pk == "Confirm" {
+            if act_name == "expect" {
+                return failed_act_receipt(turn_id, sidx, true, "policy_denied")
+            }
+            if !step_confirmed {
+                return failed_act_receipt(turn_id, sidx, true, "approval_denied")
+            }
+        }
+        let acts = ns_ro[target_idx].desc.actions.as_slice()
+        let dom_kind = ns_ro[target_idx].desc.domain.kind
+        let mut parsed_args = Vec[SimLiteral].new()
+        if act_name == "expect" {
+            let vcodec = sim_value_codec_slices(acts, dom_kind)
+            if raw_args.len() != 1 || vcodec == 0 || pk == "Secret" {
+                return failed_act_receipt(turn_id, sidx, true, "unsupported_action")
+            }
+            let lit = parse_arg_for_codec(raw_args.index_get(0), vcodec) catch err_code {
+                return failed_act_receipt(turn_id, sidx, true, err_code)
+            }
+            parsed_args.push(lit)
+        } else {
+            let mut found_ai: i64 = -1
+            let mut ai: i64 = 0
+            while ai < acts.len() {
+                if acts[ai].name == act_name {
+                    found_ai = ai
+                    break
+                }
+                ai = ai + 1
+            }
+            if found_ai < 0 {
+                return failed_act_receipt(turn_id, sidx, true, "unsupported_action")
+            }
+            if raw_args.len() != acts[found_ai].args.len() {
+                return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+            }
+            let mut pi: i64 = 0
+            while pi < raw_args.len() {
+                let lit = parse_arg_for_codec(raw_args.index_get(pi), acts[found_ai].args.index_get(pi)) catch err_code {
+                    return failed_act_receipt(turn_id, sidx, true, err_code)
+                }
+                parsed_args.push(lit)
+                pi = pi + 1
+            }
+            if act_name == "set_value" && dom_kind == "ClosedItems" && !parsed_args.is_empty() {
+                let want = parsed_args.index_get(0)
+                let ditems = ns_ro[target_idx].desc.domain.items.as_slice()
+                let mut domain_ok = false
+                let mut di: i64 = 0
+                while di < ditems.len() {
+                    let opt = ditems[di].value_lit
+                    if opt.codec_id == want.codec_id && opt.bits == want.bits && opt.text == want.text {
+                        domain_ok = true
+                        break
+                    }
+                    di = di + 1
+                }
+                if !domain_ok {
+                    return failed_act_receipt(turn_id, sidx, true, "invalid_structure")
+                }
+            }
+        }
+        prepared.push(PreparedActStep { node_idx: target_idx, action: act_name, args: move parsed_args })
+        sidx = sidx + 1
+    }
+
+    let mut step_receipts = Vec[String].new()
+    let mut reveal_receipts = Vec[String].new()
+    let mut value_nodes = Vec[i64].new()
+
+    let prep_total = prepared.len()
+    prepared.reverse()
+    let mut ei: i64 = 0
+    while ei < prep_total {
+        let cur_step = match prepared.pop() {
+            Some(move st_v) => st_v,
+            None => { break },
+        }
+        let node_idx = cur_step.node_idx
+        let act_str = cur_step.action
+        let jid = session.journal.len() + 1
+        let mut change: Option[SimJournalEntry] = None
+        let mut sample: Option[SimCausalRenderSample] = None;
+        {
+            let mut ns = session.nodes.as_mut_slice()
+
+            // Auto-disclose closed ancestors if needed
+            let mut anc_chain = Vec[i64].new()
+            let mut p = ns[node_idx].parent_idx
+            while p >= 0 {
+                anc_chain.push(p + 0)
+                p = ns[p].parent_idx
+            }
+            anc_chain.reverse()
+            let mut ai: i64 = 0
+            while ai < anc_chain.len() {
+                let aidx = anc_chain.index_get(ai)
+                if ns[aidx].has_is_open && !ns[aidx].is_open {
+                    ns[aidx].is_open = true
+                    ns[aidx].version = ns[aidx].version + 1
+                    let mut path = ns[aidx].desc.section_chain.clone()
+                    path.push(ns[aidx].desc.label)
+                    let rb = sb_new()
+                    sb_str(rb, "{\"index\":")
+                    sb_i64(rb, ei)
+                    sb_str(rb, ",\"section_chain\":[")
+                    let mut qi: i64 = 0
+                    while qi < path.len() {
+                        if qi > 0 { sb_byte(rb, 44) }
+                        sb_str(rb, json_quote_str(path.index_get(qi)))
+                        qi = qi + 1
+                    }
+                    sb_str(rb, "]}")
+                    reveal_receipts.push(sb_finish(rb))
+                }
+                ai = ai + 1
+            }
+
+            if act_str == "expect" {
+                let want = cur_step.args.index_get(0)
+                let ok = ns[node_idx].has_val && ns[node_idx].val.codec_id == want.codec_id &&
+                    ns[node_idx].val.bits == want.bits && ns[node_idx].val.text == want.text
+                if !ok {
+                    return failed_act_receipt(turn_id, ei, true, "expectation_failed")
+                }
+                step_receipts.push(
+                    "{\"index\":" + fmt_i64(ei) + ",\"ref\":" + json_quote_str(ns[node_idx].ref_str) +
+                    ",\"action\":\"expect\",\"committed\":false}",
+                )
+            } else {
+                let prev_has = ns[node_idx].has_val
+                let prev_val = ns[node_idx].val
+                ns[node_idx].version = ns[node_idx].version + 1
+                if act_str == "set_value" {
+                    let w0 = cur_step.args.index_get(0)
+                    ns[node_idx].has_val = true
+                    ns[node_idx].val = w0
+                    ns[node_idx].has_is_set = true
+                    ns[node_idx].is_set = true
+                } else if act_str == "clear" {
+                    ns[node_idx].has_val = false
+                    ns[node_idx].val = sim_default_lit()
+                    ns[node_idx].has_is_set = true
+                    ns[node_idx].is_set = false
+                } else if act_str == "open" {
+                    ns[node_idx].has_is_open = true
+                    ns[node_idx].is_open = true
+                }
+
+                let pk = ns[node_idx].desc.policy_kind
+                let om = ns[node_idx].desc.output_mask
+                let is_secret = pk == "Secret" || om == "Secret"
+                let is_redact = pk == "Redact" || om == "Redact"
+                let nref = ns[node_idx].ref_str
+                let nlbl = ns[node_idx].desc.label
+                let nhas = ns[node_idx].has_val
+                let nval = ns[node_idx].val
+                let ndom_kind = ns[node_idx].desc.domain.kind
+                if !is_secret && (act_str == "set_value" || act_str == "clear") {
+                    let change_u64 = builtin.lossy_to[u64](jid)
+                    ns[node_idx].last_change_id = change_u64
+                    change = Some(SimJournalEntry {
+                        id: jid,
+                        node_idx: node_idx,
+                        ref_id: nref,
+                        label: nlbl,
+                        key: "value",
+                        has_prev: prev_has,
+                        prev: prev_val,
+                        has_val: nhas,
+                        val: nval,
+                        turn_id: turn_id,
+                        reason: reason_for_agent_action(act_str, ndom_kind),
+                        reverted: false,
+                        redacted: is_redact,
+                    })
+                    let entity_key = (builtin.lossy_to[u64](ns[node_idx].desc.template_id) << 32) |
+                        builtin.lossy_to[u64](ns[node_idx].desc.structural_slot_id)
+                    let sig_label = if nlbl != "" { nlbl } else { nref }
+                    sample = Some(SimCausalRenderSample {
+                        last_change_id: change_u64,
+                        entity_id: fmt_u64(entity_key),
+                        ref_id: nref,
+                        signal_name: sig_label + ".value",
+                        reason: "ReactiveSignalMutated",
+                        dirty: true,
+                        cpu_layout_us: 1,
+                        cpu_raster_us: 1,
+                        gpu_pass_us: 0,
+                    })
+                }
+
+                step_receipts.push(
+                    "{\"index\":" + fmt_i64(ei) + ",\"ref\":" + json_quote_str(nref) +
+                    ",\"action\":" + json_quote_str(act_str) + ",\"committed\":true}",
+                )
+                let mut seen_v = false
+                let mut vi: i64 = 0
+                while vi < value_nodes.len() {
+                    if value_nodes.index_get(vi) == node_idx {
+                        seen_v = true
+                        break
+                    }
+                    vi = vi + 1
+                }
+                if !seen_v {
+                    value_nodes.push(node_idx + 0)
+                }
+            }
+        }
+        if let Some(entry) = change { session.journal.push(entry) }
+        if let Some(dirty) = sample { session.dirty_samples.push(dirty) }
+        ei = ei + 1
+    }
+
+    let b = sb_new()
+    sb_str(b, "{\"turn_id\":")
+    sb_i64(b, turn_id)
+    sb_str(b, ",\"ok\":true,\"steps\":[")
+    let mut si: i64 = 0
+    while si < step_receipts.len() {
+        if si > 0 { sb_byte(b, 44) }
+        sb_str(b, step_receipts.index_get(si))
+        si = si + 1
+    }
+    sb_str(b, "],\"reveals\":[")
+    let mut ri: i64 = 0
+    while ri < reveal_receipts.len() {
+        if ri > 0 { sb_byte(b, 44) }
+        sb_str(b, reveal_receipts.index_get(ri))
+        ri = ri + 1
+    }
+    sb_str(b, "],\"values\":{")
+    let ns_fin = session.nodes.as_slice()
+    let mut vcount: i64 = 0
+    let mut vi: i64 = 0
+    while vi < value_nodes.len() {
+        let vidx = value_nodes.index_get(vi)
+        let masked = node_is_masked_at(ns_fin, vidx)
+        if ns_fin[vidx].has_val || masked {
+            if vcount > 0 { sb_byte(b, 44) }
+            sb_str(b, json_quote_str(ns_fin[vidx].ref_str))
+            sb_byte(b, 58)
+            if masked {
+                sb_str(b, "\"[redacted]\"")
+            } else {
+                sb_str(b, sim_lit_to_json(ns_fin[vidx].has_val, ns_fin[vidx].val))
+            }
+            vcount = vcount + 1
+        }
+        vi = vi + 1
+    }
+    sb_str(b, "}}")
+    return sb_finish(b)
+}
+
+fn render_journal_entry_json(e: SimJournalEntry) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"id\":")
+    sb_i64(b, e.id)
+    sb_str(b, ",\"ref_id\":")
+    sb_str(b, json_quote_str(e.ref_id))
+    sb_str(b, ",\"label\":")
+    sb_str(b, json_quote_str(e.label))
+    sb_str(b, ",\"key\":")
+    sb_str(b, json_quote_str(e.key))
+    sb_str(b, ",\"previous\":")
+    sb_str(b, if e.redacted { "\"[redacted]\"" } else { sim_lit_to_json(e.has_prev, e.prev) })
+    sb_str(b, ",\"value\":")
+    sb_str(b, if e.redacted { "\"[redacted]\"" } else { sim_lit_to_json(e.has_val, e.val) })
+    sb_str(b, ",\"source\":{\"kind\":\"Agent\",\"turn_id\":")
+    sb_i64(b, e.turn_id)
+    sb_str(b, "},\"reason\":")
+    sb_str(b, json_quote_str(e.reason))
+    sb_str(b, ",\"reverted\":")
+    sb_str(b, if e.reverted { "true" } else { "false" })
+    sb_str(b, ",\"redacted\":")
+    sb_str(b, if e.redacted { "true" } else { "false" })
+    sb_byte(b, 125)
+    return sb_finish(b)
+}
+
+@io
+pub fn agent_changes_json(session: SimAgentSession, after_id: i64, human_only: bool) -> String {
+    if human_only {
+        return "[]"
+    }
+    let b = sb_new()
+    sb_byte(b, 91)
+    let mut out_count: i64 = 0
+    let mut i: i64 = 0
+    while i < session.journal.len() {
+        let e = session.journal.index_get(i)
+        if e.id > after_id {
+            if out_count > 0 { sb_byte(b, 44) }
+            sb_str(b, render_journal_entry_json(e))
+            out_count = out_count + 1
+        }
+        i = i + 1
+    }
+    sb_byte(b, 93)
+    return sb_finish(b)
+}
+
+fn agent_undo_json(mut session: SimAgentSession) -> String {
+    let turn_id = session.turn_id
+    session.turn_id = turn_id + 1
+
+    let mut reverted_ids = Vec[i64].new()
+    let mut restored_nodes = HashMap[i64, bool].new()
+    let mut earliest_by_node = HashMap[i64, SimJournalEntry].new()
+    let mut i: i64 = 0
+    while i < session.journal.len() {
+        let e = session.journal.index_get(i)
+        if !e.reverted {
+            if !earliest_by_node.contains(e.node_idx) {
+                let _ = earliest_by_node.insert(e.node_idx, e)
+            }
+        }
+        i = i + 1
+    }
+
+    let mut j = session.journal.len()
+    while j > 0 {
+        j = j - 1
+        let mut e = session.journal.index_get(j)
+        if !e.reverted {
+            let nidx = e.node_idx
+            let eid = e.id
+            if !restored_nodes.contains(nidx) {
+                let _ = restored_nodes.insert(nidx, true)
+                if earliest_by_node.contains(nidx) {
+                    let base = earliest_by_node.index_get(nidx)
+                    let mut ns = session.nodes.as_mut_slice()
+                    ns[nidx].version = ns[nidx].version + 1
+                    ns[nidx].has_val = base.has_prev
+                    ns[nidx].val = base.prev
+                    ns[nidx].has_is_set = true
+                    ns[nidx].is_set = base.has_prev
+                }
+            }
+            e.reverted = true
+            let _ = session.journal.set(j, e)
+            reverted_ids.push(eid)
+        }
+    }
+
+    let b = sb_new()
+    sb_str(b, "{\"turn_id\":")
+    sb_i64(b, turn_id)
+    sb_str(b, ",\"reverted_entry_ids\":[")
+    let mut ri: i64 = 0
+    while ri < reverted_ids.len() {
+        if ri > 0 { sb_byte(b, 44) }
+        sb_i64(b, reverted_ids.index_get(ri))
+        ri = ri + 1
+    }
+    sb_str(b, "],\"skipped\":[],\"restored_keyed_items\":[]}")
+    return sb_finish(b)
+}
+
+
+// A stable key uses both halves of the structural address. Never correlate
+// by label or by current traversal order. Hidden values stay redacted.
+@io
+pub fn semantic_entries(session: SimAgentSession) -> HashMap[u64, String] {
+    let ns = session.nodes.as_slice()
+    let mut entries = HashMap[u64, String].new()
+    let mut i: i64 = 0
+    while i < ns.len() {
+        if !node_is_hidden(ns, i) && node_is_active(ns, i) {
+            let key = (builtin.lossy_to[u64](ns[i].desc.template_id) << 32) |
+                builtin.lossy_to[u64](ns[i].desc.structural_slot_id)
+            let _ = entries.insert(key, render_agent_entry_json_at(ns, i))
+        }
+        i += 1
+    }
+    return entries
+}
+
+pub fn agent_causal_samples(session: SimAgentSession, after_change_id: i64) -> Vec[SimCausalRenderSample] {
+    let mut out = Vec[SimCausalRenderSample].new()
+    let mut i: i64 = 0
+    while i < session.dirty_samples.len() {
+        let s = session.dirty_samples.index_get(i)
+        if builtin.lossy_to[i64](s.last_change_id) > after_change_id {
+            out.push(s)
+        }
+        i += 1
+    }
+    return move out
+}

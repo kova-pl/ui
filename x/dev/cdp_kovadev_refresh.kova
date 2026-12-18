@@ -1,0 +1,1141 @@
+//! Incremental hot-refresh state seeding, keyed patching, GPU fence ledger,
+//! IME preedit migration, and clean-start parity verification for `x.dev.cdp_handlers`.
+
+package x.dev.cdp_handlers
+
+import cdp_state
+import std.collections.{HashMap, Vec}
+import std.math.{abs_i64, max_f64, max_i64, min_f64, min_i64}
+import std.text.{byte_at, byte_len}
+import x.dev.cdp.protocol.{
+    find_scene_node_idx, format_string_array_json, should_redact_node, write_ax_node_json, write_dom_node_json,
+}
+import x.dev.cdp_router.{
+    CdpDomainDispatchContext, CdpDomainHandlerResult, CdpOutboundEvent, CdpRouter, cdp_err,
+    cdp_ok, cdp_ok_with_events, cdp_unhandled, format_cdp_session_event,
+}
+import x.dev.dev_session.{
+    CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, CDP_ERR_CAPABILITY_UNSUPPORTED,
+    CDP_ERR_CAPTURE_BACKEND_FAILED, CDP_ERR_COORDINATE_OUT_OF_CLIP, CDP_ERR_FRAME_BARRIER_TIMEOUT,
+    CDP_ERR_INVALID_REQUEST, CDP_ERR_METHOD_NOT_SUPPORTED, CDP_ERR_RESOURCE_OVER_BUDGET,
+    CDP_ERR_STALE_TARGET_OR_SESSION, DevHostLaunchConfig, DevSceneNodeSnapshot, DevSession,
+    HostMessageEnvelope, MinimalDevAppSnapshot, default_launch_config, dev_session_new,
+}
+import x.dev.ws_http.{
+    append_json_escaped, base64_encode_ptr, fmt_f64_fixed, fmt_num, i64_to_str, is_path_within_dir,
+    json_quote, norm_join_path, parent_dir_of, sha256_hex_ptr, sha256_hex_str, str_contains,
+    str_starts_with, u32_to_str, u64_to_str,
+}
+import x.pal.sys.{
+    slice_bytes_exact,
+    fs_is_file, fs_mkdir_p, fs_read_text, fs_write_atomic_text, fs_write_text, kova_pal_calloc,
+    kova_pal_encode_png_rgba, kova_pal_free, kova_pal_monotonic_ns, sb_byte, sb_finish, sb_i64,
+    sb_new, sb_str,
+}
+
+
+fn format_hot_refresh_ledger_json(l: HotRefreshResourceLedgerSnapshot) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"sharedGpuDeviceGeneration\":")
+    sb_str(b, u64_to_str(l.shared_gpu_device_generation))
+    sb_str(b, ",\"glyphAtlasGeneration\":")
+    sb_str(b, u64_to_str(l.glyph_atlas_generation))
+    sb_str(b, ",\"gpuDeviceRecreationCount\":")
+    sb_str(b, u32_to_str(l.gpu_device_recreation_count))
+    sb_str(b, ",\"compatibleRefreshCount\":")
+    sb_str(b, u32_to_str(l.compatible_refresh_count))
+    sb_str(b, ",\"pendingRetiredGpuResources\":")
+    sb_str(b, u32_to_str(l.pending_retired_gpu_resources))
+    sb_str(b, ",\"retireRequiredGpuFence\":")
+    sb_str(b, u64_to_str(l.retire_required_gpu_fence))
+    sb_str(b, ",\"completedGpuFence\":")
+    sb_str(b, u64_to_str(l.completed_gpu_fence))
+    sb_str(b, ",\"reclaimedGpuResourcesTotal\":")
+    sb_str(b, u32_to_str(l.reclaimed_gpu_resources_total))
+    sb_byte(b, 125)
+    return sb_finish(b)
+}
+
+fn format_incremental_refresh_receipt_json(move r: IncrementalRefreshReceipt) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"ok\":")
+    sb_str(b, if r.ok { "true" } else { "false" })
+    sb_str(b, ",\"actualStrategy\":")
+    append_json_escaped(b, r.actual_strategy)
+    sb_str(b, ",\"actualLoader\":")
+    append_json_escaped(b, r.actual_loader)
+    sb_str(b, ",\"blockedUnverifiedFunctionPatch\":")
+    sb_str(b, if r.blocked_unverified_function_patch { "true" } else { "false" })
+    sb_str(b, ",\"claimsSubMsCompileToFrame\":")
+    sb_str(b, if r.claims_sub_ms_compile_to_frame { "true" } else { "false" })
+    sb_str(b, ",\"stateReset\":")
+    sb_str(b, if r.state_reset { "true" } else { "false" })
+    sb_str(b, ",\"fallbackReason\":")
+    append_json_escaped(b, r.fallback_reason)
+    sb_str(b, ",\"sharedGpuDeviceGeneration\":")
+    sb_str(b, u64_to_str(r.shared_gpu_device_generation))
+    sb_str(b, ",\"glyphAtlasGeneration\":")
+    sb_str(b, u64_to_str(r.glyph_atlas_generation))
+    sb_str(b, ",\"gpuDeviceRecreationCount\":")
+    sb_str(b, u32_to_str(r.gpu_device_recreation_count))
+    sb_str(b, ",\"pendingRetiredGpuResources\":")
+    sb_str(b, u32_to_str(r.pending_retired_gpu_resources))
+    sb_str(b, ",\"retireRequiredGpuFence\":")
+    sb_str(b, u64_to_str(r.retire_required_gpu_fence))
+    sb_str(b, ",\"imePreeditPreserved\":")
+    sb_str(b, if r.ime_preedit_preserved { "true" } else { "false" })
+    sb_str(b, ",\"imePreeditCanceledOnIncompatibility\":")
+    sb_str(b, if r.ime_preedit_canceled_on_incompatibility { "true" } else { "false" })
+    sb_str(b, ",\"reusedKeys\":")
+    { let s = r.reused_keys.as_slice(); sb_str(b, format_string_array_json(s)) }
+    sb_str(b, ",\"remountedKeys\":")
+    { let s = r.remounted_keys.as_slice(); sb_str(b, format_string_array_json(s)) }
+    sb_str(b, ",\"unmountedKeys\":")
+    { let s = r.unmounted_keys.as_slice(); sb_str(b, format_string_array_json(s)) }
+    sb_str(b, ",\"invalidatedDerivedKeys\":")
+    { let s = r.invalidated_derived_keys.as_slice(); sb_str(b, format_string_array_json(s)) }
+    sb_str(b, ",\"recomputedDerivedCount\":")
+    sb_str(b, u32_to_str(r.recomputed_derived_count))
+    sb_str(b, ",\"controls\":[")
+    let mut i: i64 = 0
+    while i < r.controls.len() {
+        if i > 0 { sb_byte(b, 44) }
+        let c = r.controls.index_get(i)
+        sb_str(b, "{\"stableKey\":")
+        append_json_escaped(b, c.identity.stable_key)
+        sb_str(b, ",\"widgetType\":")
+        append_json_escaped(b, c.identity.widget_type)
+        sb_str(b, ",\"schemaVersion\":")
+        sb_str(b, u32_to_str(c.identity.schema_version))
+        sb_str(b, ",\"childIndex\":")
+        sb_str(b, u32_to_str(c.child_index))
+        sb_str(b, ",\"sourceLine\":")
+        sb_str(b, u32_to_str(c.source_line))
+        sb_str(b, ",\"mountGeneration\":")
+        sb_str(b, u64_to_str(c.mount_generation))
+        sb_str(b, ",\"textValue\":")
+        append_json_escaped(b, c.text_value)
+        sb_str(b, ",\"selectionStart\":")
+        sb_str(b, u32_to_str(c.selection_start))
+        sb_str(b, ",\"selectionEnd\":")
+        sb_str(b, u32_to_str(c.selection_end))
+        sb_str(b, ",\"scrollY\":")
+        sb_str(b, fmt_num(c.scroll_y))
+        sb_str(b, ",\"width\":")
+        sb_str(b, fmt_num(c.width))
+        sb_str(b, ",\"imeComposing\":")
+        sb_str(b, if c.ime_composing { "true" } else { "false" })
+        sb_str(b, ",\"imePreeditText\":")
+        append_json_escaped(b, c.ime_preedit_text)
+        sb_str(b, ",\"imeCaretStart\":")
+        sb_str(b, u32_to_str(c.ime_caret_start))
+        sb_str(b, ",\"imeCaretEnd\":")
+        sb_str(b, u32_to_str(c.ime_caret_end))
+        sb_str(b, ",\"derivedOutput\":")
+        append_json_escaped(b, c.derived_output)
+        sb_byte(b, 125)
+        i = i + 1
+    }
+    sb_str(b, "],\"barrier\":{\"stage\":")
+    append_json_escaped(b, r.barrier.stage)
+    sb_str(b, ",\"status\":")
+    append_json_escaped(b, r.barrier.status)
+    sb_str(b, ",\"buildIdentity\":")
+    append_json_escaped(b, r.barrier.build_identity)
+    sb_str(b, ",\"sourceRevision\":")
+    append_json_escaped(b, r.barrier.source_revision)
+    sb_str(b, ",\"codeEpoch\":")
+    sb_str(b, u64_to_str(r.barrier.code_epoch))
+    sb_str(b, ",\"stateRevision\":")
+    sb_str(b, u64_to_str(r.barrier.state_revision))
+    sb_str(b, ",\"frameId\":")
+    sb_str(b, u64_to_str(r.barrier.frame_id))
+    sb_str(b, ",\"contentSha256\":")
+    append_json_escaped(b, r.barrier.content_sha256)
+    sb_str(b, ",\"envelope\":")
+    sb_str(b, if byte_len(r.barrier.observation_envelope_json) > 0 { r.barrier.observation_envelope_json } else { "null" })
+    sb_str(b, "}}")
+    return sb_finish(b)
+}
+
+
+
+fn ch_compute_derived_value(
+    controls: []LiveControlStateSnapshot,
+    spec: RefreshControlSpec,
+    button_clicks: u64,
+    input_text: String,
+) -> String {
+    let pfx = if byte_len(spec.derived_prefix) == 0 { "Clicks: " } else { spec.derived_prefix }
+    let mut input_val = input_text
+    let mut i: i64 = 0
+    while i < controls.len() {
+        if controls[i].identity.widget_type == "Input" {
+            input_val = controls[i].text_value
+            break
+        }
+        i = i + 1
+    }
+    return pfx + u64_to_str(button_clicks) + " [" + input_val + "]"
+}
+
+
+impl CdpHandlersCell {
+    fn ensure_refresh_controls_seeded(mut self, target_id: String) -> void {
+        if self.refresh_seeded { return }
+        let app = self.session.app_snapshot(target_id)
+        let cfg = self.session.active_config()
+        let w = if cfg.window_width > 0 { cfg.window_width as f64 } else { 720.0 }
+
+        self.live_controls = Vec[LiveControlStateSnapshot].new()
+        let mg0 = self.next_mount_generation
+        let mg1 = mg0 + 1
+        let mg2 = mg0 + 2
+        let mg3 = mg0 + 3
+        self.next_mount_generation = mg0 + 4
+
+        self.live_controls.push(LiveControlStateSnapshot {
+            identity: StableControlTriple { stable_key: "inst_header_0", widget_type: "Header", schema_version: 1 },
+            child_index: 0,
+            source_line: 14,
+            mount_generation: mg0,
+            text_value: app.loaded_resource_label,
+            selection_start: 0,
+            selection_end: 0,
+            scroll_y: 0.0,
+            width: w - 32.0,
+            derived_output: "",
+            ime_composing: false,
+            ime_preedit_text: "",
+            ime_caret_start: 0,
+            ime_caret_end: 0,
+        })
+        let clicks_lbl = "Clicks: " + u64_to_str(app.button_clicks)
+        self.live_controls.push(LiveControlStateSnapshot {
+            identity: StableControlTriple { stable_key: "inst_btn_increment", widget_type: "Button", schema_version: 1 },
+            child_index: 1,
+            source_line: 18,
+            mount_generation: mg1,
+            text_value: clicks_lbl,
+            selection_start: 0,
+            selection_end: 0,
+            scroll_y: 0.0,
+            width: app.button_width,
+            derived_output: clicks_lbl,
+            ime_composing: false,
+            ime_preedit_text: "",
+            ime_caret_start: 0,
+            ime_caret_end: 0,
+        })
+        self.live_controls.push(LiveControlStateSnapshot {
+            identity: StableControlTriple { stable_key: "inst_input_primary", widget_type: "Input", schema_version: 1 },
+            child_index: 2,
+            source_line: 23,
+            mount_generation: mg2,
+            text_value: app.input_text,
+            selection_start: app.selection_start,
+            selection_end: app.selection_end,
+            scroll_y: 0.0,
+            width: 280.0,
+            derived_output: "",
+            ime_composing: false,
+            ime_preedit_text: "",
+            ime_caret_start: 0,
+            ime_caret_end: 0,
+        })
+        self.live_controls.push(LiveControlStateSnapshot {
+            identity: StableControlTriple { stable_key: "inst_scroll_0", widget_type: "Scroll", schema_version: 1 },
+            child_index: 3,
+            source_line: 27,
+            mount_generation: mg3,
+            text_value: "",
+            selection_start: 0,
+            selection_end: 0,
+            scroll_y: app.scroll_y,
+            width: 320.0,
+            derived_output: "",
+            ime_composing: false,
+            ime_preedit_text: "",
+            ime_caret_start: 0,
+            ime_caret_end: 0,
+        })
+
+        self.derived_cache_keys = Vec[String].new()
+        self.derived_cache_keys.push("button_summary")
+        let _ = self.derived_cache.insert("button_summary", DerivedCacheEntry {
+            fn_fingerprint: 1,
+            input_revision: self.input_state_revision,
+            cached_output: clicks_lbl,
+        })
+
+        self.last_applied_controls = Vec[RefreshControlSpec].new()
+        self.last_applied_controls.push(RefreshControlSpec {
+            identity: StableControlTriple { stable_key: "inst_header_0", widget_type: "Header", schema_version: 1 },
+            child_index: 0,
+            source_line: 14,
+            label_or_initial_text: app.loaded_resource_label,
+            width: w - 32.0,
+            derived_key: "",
+            derived_fn_fingerprint: 0,
+            derived_prefix: "",
+        })
+        self.last_applied_controls.push(RefreshControlSpec {
+            identity: StableControlTriple { stable_key: "inst_btn_increment", widget_type: "Button", schema_version: 1 },
+            child_index: 1,
+            source_line: 18,
+            label_or_initial_text: "Clicks: 0",
+            width: 180.0,
+            derived_key: "button_summary",
+            derived_fn_fingerprint: 1,
+            derived_prefix: "Clicks: ",
+        })
+        self.last_applied_controls.push(RefreshControlSpec {
+            identity: StableControlTriple { stable_key: "inst_input_primary", widget_type: "Input", schema_version: 1 },
+            child_index: 2,
+            source_line: 23,
+            label_or_initial_text: "initial",
+            width: 280.0,
+            derived_key: "",
+            derived_fn_fingerprint: 0,
+            derived_prefix: "",
+        })
+        self.last_applied_controls.push(RefreshControlSpec {
+            identity: StableControlTriple { stable_key: "inst_scroll_0", widget_type: "Scroll", schema_version: 1 },
+            child_index: 3,
+            source_line: 27,
+            label_or_initial_text: "",
+            width: 320.0,
+            derived_key: "",
+            derived_fn_fingerprint: 0,
+            derived_prefix: "",
+        })
+        self.refresh_seeded = true
+    }
+
+    fn sync_controls_to_host(
+        mut self,
+        target_id: String,
+        cdp_session_id: String,
+        state_was_reset: bool,
+    ) -> void {
+        let cfg = self.session.active_config()
+        let pgen = self.session.process_generation()
+
+        if state_was_reset {
+            let mut reset_input = "initial"
+            let mut i: i64 = 0
+            while i < self.live_controls.len() {
+                let c = self.live_controls.index_get(i)
+                if c.identity.widget_type == "Input" {
+                    reset_input = c.text_value
+                    break
+                }
+                i = i + 1
+            }
+            let _ = self.session.dispatch(HostMessageEnvelope {
+                application_run_id: cfg.application_run_id,
+                target_id: target_id,
+                cdp_session_id: cdp_session_id,
+                process_generation: pgen,
+                method: "scene.apply_fixture",
+                payload: "clean_reset\n/main\n0\n0.0\n0\n" + reset_input,
+            })
+        }
+
+        let _ = self.session.dispatch(HostMessageEnvelope {
+            application_run_id: cfg.application_run_id,
+            target_id: target_id,
+            cdp_session_id: cdp_session_id,
+            process_generation: pgen,
+            method: "scene.prepend_banner",
+            payload: self.active_prepended_banner,
+        })
+
+        let mut i: i64 = 0
+        while i < self.live_controls.len() {
+            let c = self.live_controls.index_get(i)
+            if c.identity.widget_type == "Header" {
+                if byte_len(c.text_value) > 0 {
+                    let _ = self.session.dispatch(HostMessageEnvelope {
+                        application_run_id: cfg.application_run_id,
+                        target_id: target_id,
+                        cdp_session_id: cdp_session_id,
+                        process_generation: pgen,
+                        method: "header.set_text",
+                        payload: c.text_value,
+                    })
+                }
+            } else if c.identity.widget_type == "Button" {
+                let _ = self.session.dispatch(HostMessageEnvelope {
+                    application_run_id: cfg.application_run_id,
+                    target_id: target_id,
+                    cdp_session_id: cdp_session_id,
+                    process_generation: pgen,
+                    method: "button.set_width",
+                    payload: fmt_f64_fixed(c.width, 6),
+                })
+                let lbl = if byte_len(c.derived_output) > 0 { c.derived_output } else { c.text_value }
+                if byte_len(lbl) > 0 {
+                    let _ = self.session.dispatch(HostMessageEnvelope {
+                        application_run_id: cfg.application_run_id,
+                        target_id: target_id,
+                        cdp_session_id: cdp_session_id,
+                        process_generation: pgen,
+                        method: "button.set_label",
+                        payload: lbl,
+                    })
+                }
+            } else if c.identity.widget_type == "Input" {
+                let _ = self.session.dispatch(HostMessageEnvelope {
+                    application_run_id: cfg.application_run_id,
+                    target_id: target_id,
+                    cdp_session_id: cdp_session_id,
+                    process_generation: pgen,
+                    method: "input.set_text",
+                    payload: c.text_value,
+                })
+                let _ = self.session.dispatch(HostMessageEnvelope {
+                    application_run_id: cfg.application_run_id,
+                    target_id: target_id,
+                    cdp_session_id: cdp_session_id,
+                    process_generation: pgen,
+                    method: "input.set_selection",
+                    payload: u32_to_str(c.selection_start) + ":" + u32_to_str(c.selection_end),
+                })
+            } else if c.identity.widget_type == "Scroll" {
+                let _ = self.session.dispatch(HostMessageEnvelope {
+                    application_run_id: cfg.application_run_id,
+                    target_id: target_id,
+                    cdp_session_id: cdp_session_id,
+                    process_generation: pgen,
+                    method: "scroll.set_y",
+                    payload: fmt_f64_fixed(c.scroll_y, 6),
+                })
+            }
+            i = i + 1
+        }
+    }
+
+    @io
+    fn dispatch_kovadev_refresh(mut self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
+        let p = ctx.params_idx
+        // --- 8. Incremental Refresh ---
+        if ctx.method == "KovaDev.getIncrementalRefreshPolicy" {
+            let en = self.allow_verified_function_patch
+            let out = "{\"selectedDefaultStrategy\":\"keyed_incremental_patch\",\"fallbackStrategy\":\"clean_reset_rebuild\",\"defaultLoaderMechanism\":\"conservative_module_reload\",\"verifiedFunctionPatchEnabled\":" +
+                      (if en { "true" } else { "false" }) +
+                      ",\"claimsSubMsCompileToFrame\":false,\"matchingKey\":\"(stable_key,widget_type,schema_version)\"}"
+            return cdp_ok(out)
+        }
+
+        if ctx.method == "KovaDev.getHotRefreshResourceLedger" {
+            return cdp_ok(format_hot_refresh_ledger_json(self.gpu_ledger))
+        }
+
+        if ctx.method == "KovaDev.advanceRefreshGpuFence" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY: controller required")
+            }
+            let fence_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "completedFence"), 0))
+            let fence = builtin.lossy_to[u64](fence_i)
+            if fence > self.gpu_ledger.completed_gpu_fence {
+                self.gpu_ledger.completed_gpu_fence = fence
+            }
+            let mut freed: u32 = 0
+            if self.gpu_ledger.pending_retired_gpu_resources > 0 &&
+               self.gpu_ledger.completed_gpu_fence >= self.gpu_ledger.retire_required_gpu_fence {
+                freed = self.gpu_ledger.pending_retired_gpu_resources
+                self.gpu_ledger.pending_retired_gpu_resources = 0
+                self.gpu_ledger.reclaimed_gpu_resources_total = self.gpu_ledger.reclaimed_gpu_resources_total + freed
+            }
+            let ljson = format_hot_refresh_ledger_json(self.gpu_ledger)
+            return cdp_ok("{\"ok\":true,\"reclaimedNow\":" + u32_to_str(freed) + ",\"ledger\":" + ljson + "}")
+        }
+
+        if ctx.method == "KovaDev.setControlImePreedit" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY: controller required")
+            }
+            let key = ctx.doc.str_val(ctx.doc.at(p, "stableKey"))
+            if byte_len(key) == 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: stableKey required")
+            }
+            if !self.session.is_ready() {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "CONTROL_NOT_FOUND_OR_STALE_TARGET: " + key)
+            }
+            self.ensure_refresh_controls_seeded(ctx.target_id)
+            let comp_idx = ctx.doc.at(p, "composing")
+            let composing = !ctx.doc.is_bool(comp_idx) || ctx.doc.flag(comp_idx)
+            let preedit = ctx.doc.str_val(ctx.doc.at(p, "preeditText"))
+            let cs_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "caretStart"), 0))
+            let ce_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "caretEnd"), 0))
+
+            let mut found = false
+            let mut i: i64 = 0
+            while i < self.live_controls.len() {
+                let mut c = self.live_controls.index_get(i)
+                if c.identity.stable_key == key {
+                    c.ime_composing = composing
+                    c.ime_preedit_text = if composing { preedit } else { "" }
+                    c.ime_caret_start = if composing { builtin.lossy_to[u32](cs_i) } else { builtin.lossy_to[u32](0) }
+                    c.ime_caret_end = if composing { builtin.lossy_to[u32](ce_i) } else { builtin.lossy_to[u32](0) }
+                    let _ = self.live_controls.set(i, c)
+                    found = true
+                    break
+                }
+                i = i + 1
+            }
+            if !found {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "CONTROL_NOT_FOUND_OR_STALE_TARGET: " + key)
+            }
+            return cdp_ok("{\"ok\":true}")
+        }
+
+        if ctx.method == "KovaDev.setControlTransientState" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY: controller required")
+            }
+            let key = ctx.doc.str_val(ctx.doc.at(p, "stableKey"))
+            if byte_len(key) == 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: stableKey required")
+            }
+            if !self.session.is_ready() {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "CONTROL_NOT_FOUND_OR_STALE_TARGET: " + key)
+            }
+            self.ensure_refresh_controls_seeded(ctx.target_id)
+            let mut found = false
+            let mut i: i64 = 0
+            while i < self.live_controls.len() {
+                let mut c = self.live_controls.index_get(i)
+                if c.identity.stable_key == key {
+                    let tv_idx = ctx.doc.at(p, "textValue")
+                    if ctx.doc.is_str(tv_idx) {
+                        c.text_value = ctx.doc.str_val(tv_idx)
+                        self.input_state_revision = self.input_state_revision + 1
+                    }
+                    match ctx.doc.i64_opt(ctx.doc.at(p, "selectionStart")) {
+                        Some(ss) => {
+                            let sc = max_i64(0, ss)
+                            c.selection_start = builtin.lossy_to[u32](sc)
+                        },
+                        None => {},
+                    }
+                    match ctx.doc.i64_opt(ctx.doc.at(p, "selectionEnd")) {
+                        Some(se) => {
+                            let ec = max_i64(0, se)
+                            c.selection_end = builtin.lossy_to[u32](ec)
+                        },
+                        None => {},
+                    }
+                    match ctx.doc.f64_opt(ctx.doc.at(p, "scrollY")) {
+                        Some(sy) => { c.scroll_y = sy },
+                        None => {},
+                    }
+                    let _ = self.live_controls.set(i, c)
+                    found = true
+                    break
+                }
+                i = i + 1
+            }
+            if !found {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "CONTROL_NOT_FOUND_OR_STALE_TARGET: " + key)
+            }
+            self.sync_controls_to_host(ctx.target_id, ctx.cdp_session_id, false)
+            return cdp_ok("{\"ok\":true}")
+        }
+
+        if ctx.method == "KovaDev.applyIncrementalRefresh" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY: controller required")
+            }
+            let build_id = ctx.doc.str_val(ctx.doc.at(p, "buildIdentity"))
+            if byte_len(build_id) == 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: buildIdentity required")
+            }
+            if !self.session.is_ready() {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: no active process")
+            }
+            self.ensure_refresh_controls_seeded(ctx.target_id)
+
+            let raw_cat = ctx.doc.str_or(ctx.doc.at(p, "editCategory"), "copy")
+            let edit_cat = if raw_cat == "style" || raw_cat == "structure_sibling" ||
+                              raw_cat == "callback_or_derived" || raw_cat == "state_schema" ||
+                              raw_cat == "initializer" || raw_cat == "incompatible_abi" {
+                raw_cat
+            } else {
+                "copy"
+            }
+            let raw_loader = ctx.doc.str_or(ctx.doc.at(p, "requestedLoader"), "conservative_module_reload")
+            let req_loader = if raw_loader == "same_abi_function_patch" || raw_loader == "clean_process_restart" {
+                raw_loader
+            } else {
+                "conservative_module_reload"
+            }
+            let ssv_i = ctx.doc.i64_or(ctx.doc.at(p, "stateSchemaVersion"), builtin.lossy_to[i64](self.active_state_schema_version))
+            let ifp_i = ctx.doc.i64_or(ctx.doc.at(p, "initializerFingerprint"), builtin.lossy_to[i64](self.active_initializer_fingerprint))
+            let abi_idx = ctx.doc.at(p, "abiCompatible")
+            let abi_compat = !ctx.doc.is_bool(abi_idx) || ctx.doc.flag(abi_idx)
+            let explicit_reset = ctx.doc.flag(ctx.doc.at(p, "explicitCleanReset"))
+            let ck_idx = ctx.doc.at(p, "isCheckpoint")
+            let is_ckpt = !ctx.doc.is_bool(ck_idx) || ctx.doc.flag(ck_idx)
+
+            let mut parsed_controls = Vec[RefreshControlSpec].new()
+            let c_arr = ctx.doc.at(p, "controls")
+            if ctx.doc.is_arr(c_arr) {
+                let items = ctx.doc.items(c_arr)
+                let mut i: i64 = 0
+                while i < items.len() {
+                    let it = items.index_get(i)
+                    let sv_i = max_i64(1, ctx.doc.i64_or(ctx.doc.at(it, "schemaVersion"), 1))
+                    let ci_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(it, "childIndex"), 0))
+                    let sl_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(it, "sourceLine"), 0))
+                    let dfp_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(it, "derivedFnFingerprint"), 0))
+                    parsed_controls.push(RefreshControlSpec {
+                        identity: StableControlTriple {
+                            stable_key: ctx.doc.str_val(ctx.doc.at(it, "stableKey")),
+                            widget_type: ctx.doc.str_or(ctx.doc.at(it, "widgetType"), "View"),
+                            schema_version: builtin.lossy_to[u32](sv_i),
+                        },
+                        child_index: builtin.lossy_to[u32](ci_i),
+                        source_line: builtin.lossy_to[u32](sl_i),
+                        label_or_initial_text: ctx.doc.str_val(ctx.doc.at(it, "labelOrInitialText")),
+                        width: ctx.doc.f64_or(ctx.doc.at(it, "width"), 180.0),
+                        derived_key: ctx.doc.str_val(ctx.doc.at(it, "derivedKey")),
+                        derived_fn_fingerprint: builtin.lossy_to[u64](dfp_i),
+                        derived_prefix: ctx.doc.str_val(ctx.doc.at(it, "derivedPrefix")),
+                    })
+                    i = i + 1
+                }
+            }
+
+            let eff_specs = if parsed_controls.len() == 0 {
+                self.last_applied_controls.clone()
+            } else {
+                move parsed_controls
+            }
+
+            let batch = RefreshBatchSpec {
+                source_revision: ctx.doc.str_val(ctx.doc.at(p, "sourceRevision")),
+                build_identity: build_id,
+                edit_category: edit_cat,
+                requested_loader: req_loader,
+                state_schema_version: builtin.lossy_to[u64](max_i64(0, ssv_i)),
+                initializer_fingerprint: builtin.lossy_to[u64](max_i64(0, ifp_i)),
+                abi_compatible: abi_compat,
+                explicit_clean_reset: explicit_reset,
+                is_checkpoint: is_ckpt,
+                prepended_banner_text: ctx.doc.str_val(ctx.doc.at(p, "prependedBannerText")),
+            }
+
+            let mut actual_loader = batch.requested_loader
+            let mut blocked_patch = false
+            if !batch.abi_compatible || batch.edit_category == "incompatible_abi" {
+                actual_loader = "clean_process_restart"
+                blocked_patch = batch.requested_loader == "same_abi_function_patch"
+            } else if batch.requested_loader == "same_abi_function_patch" && !self.allow_verified_function_patch {
+                actual_loader = "conservative_module_reload"
+                blocked_patch = true
+            }
+
+            let mut needs_clean_reset = false
+            let mut fallback_reason = "none"
+            let mut ime_preserved = false
+            let mut ime_canceled = false
+
+            if batch.explicit_clean_reset {
+                needs_clean_reset = true
+                fallback_reason = "explicit_clean_reset"
+            } else if !batch.abi_compatible || batch.edit_category == "incompatible_abi" {
+                needs_clean_reset = true
+                fallback_reason = "incompatible_abi"
+            } else if batch.state_schema_version != self.active_state_schema_version ||
+                      batch.edit_category == "state_schema" {
+                needs_clean_reset = true
+                fallback_reason = "state_schema_changed"
+            } else if batch.initializer_fingerprint != self.active_initializer_fingerprint ||
+                      batch.edit_category == "initializer" {
+                needs_clean_reset = true
+                fallback_reason = "initializer_changed"
+            } else {
+                let mut oi: i64 = 0
+                while oi < self.live_controls.len() {
+                    let old_c = self.live_controls.index_get(oi)
+                    if old_c.ime_composing {
+                        let mut compat_found = false
+                        let mut si: i64 = 0
+                        while si < eff_specs.len() {
+                            if same_control_triple(eff_specs.index_get(si).identity, old_c.identity) {
+                                compat_found = true
+                                break
+                            }
+                            si = si + 1
+                        }
+                        if !compat_found {
+                            needs_clean_reset = true
+                            ime_canceled = true
+                            fallback_reason = "active_ime_control_incompatible_signature"
+                            break
+                        }
+                    }
+                    oi = oi + 1
+                }
+            }
+
+            let mut reused_keys = Vec[String].new()
+            let mut remounted_keys = Vec[String].new()
+            let mut unmounted_keys = Vec[String].new()
+            let mut invalidated_derived_keys = Vec[String].new()
+            let mut recomputed_derived_count: u32 = 0
+            let mut actual_strategy = "keyed_incremental_patch"
+            let mut state_reset = false
+
+            if needs_clean_reset {
+                actual_strategy = "clean_reset_rebuild"
+                state_reset = true
+                let mut retired_gpu_objs: u32 = 0
+                let mut oi: i64 = 0
+                while oi < self.live_controls.len() {
+                    let old_c = self.live_controls.index_get(oi)
+                    if old_c.ime_composing { ime_canceled = true }
+                    unmounted_keys.push(old_c.identity.stable_key)
+                    retired_gpu_objs = retired_gpu_objs + 1
+                    oi = oi + 1
+                }
+                let mut di: i64 = 0
+                while di < self.derived_cache_keys.len() {
+                    invalidated_derived_keys.push(self.derived_cache_keys.index_get(di))
+                    di = di + 1
+                }
+                if retired_gpu_objs > 0 {
+                    let submit_fence = self.next_submit_gpu_fence
+                    self.next_submit_gpu_fence = self.next_submit_gpu_fence + 1
+                    self.gpu_ledger.pending_retired_gpu_resources = self.gpu_ledger.pending_retired_gpu_resources + retired_gpu_objs
+                    if submit_fence > self.gpu_ledger.retire_required_gpu_fence {
+                        self.gpu_ledger.retire_required_gpu_fence = submit_fence
+                    }
+                }
+                self.derived_cache_keys = Vec[String].new()
+                self.derived_cache.clear()
+                self.live_controls = Vec[LiveControlStateSnapshot].new()
+                self.active_state_schema_version = batch.state_schema_version
+                self.active_initializer_fingerprint = batch.initializer_fingerprint
+                self.active_prepended_banner = batch.prepended_banner_text
+                self.input_state_revision = self.input_state_revision + 1
+
+                let mut si: i64 = 0
+                while si < eff_specs.len() {
+                    let sp = eff_specs.index_get(si)
+                    let mg = self.next_mount_generation
+                    self.next_mount_generation = self.next_mount_generation + 1
+                    remounted_keys.push({ let k = sp.identity.stable_key; k })
+                    self.live_controls.push(LiveControlStateSnapshot {
+                        identity: sp.identity,
+                        child_index: sp.child_index,
+                        source_line: sp.source_line,
+                        mount_generation: mg,
+                        text_value: sp.label_or_initial_text,
+                        selection_start: 0,
+                        selection_end: 0,
+                        scroll_y: 0.0,
+                        width: if sp.width > 0.0 { sp.width } else { 180.0 },
+                        derived_output: "",
+                        ime_composing: false,
+                        ime_preedit_text: "",
+                        ime_caret_start: 0,
+                        ime_caret_end: 0,
+                    })
+                    si = si + 1
+                }
+                self.sync_controls_to_host(ctx.target_id, ctx.cdp_session_id, true)
+
+                let reset_app = self.session.app_snapshot(ctx.target_id)
+                let reset_clicks = reset_app.button_clicks
+                let reset_in_txt = reset_app.input_text
+                let mut si2: i64 = 0
+                while si2 < eff_specs.len() {
+                    let sp = eff_specs.index_get(si2)
+                    let sp_dk = sp.derived_key
+                    if byte_len(sp_dk) > 0 {
+                        let val = {
+                            let lcs = self.live_controls.as_slice()
+                            ch_compute_derived_value(lcs, sp, reset_clicks, { let it = reset_in_txt; it })
+                        }
+                        let mut lc = self.live_controls.index_get(si2)
+                        lc.derived_output = { let v = val; v }
+                        let _ = self.live_controls.set(si2, lc)
+                        if !self.derived_cache.contains(sp_dk) {
+                            self.derived_cache_keys.push({ let dk = sp_dk; dk })
+                        }
+                        let _ = self.derived_cache.insert(sp_dk, DerivedCacheEntry {
+                            fn_fingerprint: sp.derived_fn_fingerprint,
+                            input_revision: self.input_state_revision,
+                            cached_output: val,
+                        })
+                        recomputed_derived_count = recomputed_derived_count + 1
+                    }
+                    si2 = si2 + 1
+                }
+                self.sync_controls_to_host(ctx.target_id, ctx.cdp_session_id, false)
+            } else {
+                self.active_prepended_banner = batch.prepended_banner_text
+                self.gpu_ledger.compatible_refresh_count = self.gpu_ledger.compatible_refresh_count + 1
+
+                let mut next_controls = Vec[LiveControlStateSnapshot].new()
+                let mut old_matched = Vec[bool].new()
+                let mut mi: i64 = 0
+                while mi < self.live_controls.len() {
+                    old_matched.push(false)
+                    mi = mi + 1
+                }
+
+                let mut si: i64 = 0
+                while si < eff_specs.len() {
+                    let sp = eff_specs.index_get(si)
+                    let mut match_idx: i64 = -1
+                    let mut j: i64 = 0
+                    while j < self.live_controls.len() {
+                        if !old_matched.index_get(j) && same_control_triple(self.live_controls.index_get(j).identity, sp.identity) {
+                            match_idx = j
+                            let _ = old_matched.set(j, true)
+                            break
+                        }
+                        j = j + 1
+                    }
+                    if match_idx >= 0 {
+                        let mut reused = self.live_controls.index_get(match_idx)
+                        reused.child_index = sp.child_index
+                        reused.source_line = sp.source_line
+                        if sp.width > 0.0 { reused.width = sp.width }
+                        if reused.identity.widget_type != "Input" &&
+                           reused.identity.widget_type != "Scroll" &&
+                           byte_len(sp.label_or_initial_text) > 0 {
+                            reused.text_value = sp.label_or_initial_text
+                        }
+                        if reused.ime_composing { ime_preserved = true }
+                        reused_keys.push({ let k = reused.identity.stable_key; k })
+                        next_controls.push(reused)
+                    } else {
+                        let mg = self.next_mount_generation
+                        self.next_mount_generation = self.next_mount_generation + 1
+                        remounted_keys.push({ let k = sp.identity.stable_key; k })
+                        next_controls.push(LiveControlStateSnapshot {
+                            identity: sp.identity,
+                            child_index: sp.child_index,
+                            source_line: sp.source_line,
+                            mount_generation: mg,
+                            text_value: sp.label_or_initial_text,
+                            selection_start: 0,
+                            selection_end: 0,
+                            scroll_y: 0.0,
+                            width: if sp.width > 0.0 { sp.width } else { 180.0 },
+                            derived_output: "",
+                            ime_composing: false,
+                            ime_preedit_text: "",
+                            ime_caret_start: 0,
+                            ime_caret_end: 0,
+                        })
+                    }
+                    si = si + 1
+                }
+
+                let mut retired_unmounted: u32 = 0
+                let mut uj: i64 = 0
+                while uj < self.live_controls.len() {
+                    if !old_matched.index_get(uj) {
+                        unmounted_keys.push(self.live_controls.index_get(uj).identity.stable_key)
+                        retired_unmounted = retired_unmounted + 1
+                    }
+                    uj = uj + 1
+                }
+                if retired_unmounted > 0 {
+                    let submit_fence = self.next_submit_gpu_fence
+                    self.next_submit_gpu_fence = self.next_submit_gpu_fence + 1
+                    self.gpu_ledger.pending_retired_gpu_resources = self.gpu_ledger.pending_retired_gpu_resources + retired_unmounted
+                    if submit_fence > self.gpu_ledger.retire_required_gpu_fence {
+                        self.gpu_ledger.retire_required_gpu_fence = submit_fence
+                    }
+                }
+                self.live_controls = move next_controls
+
+                let cur_app = self.session.app_snapshot(ctx.target_id)
+                let cur_clicks = cur_app.button_clicks
+                let cur_in_txt = cur_app.input_text
+                let mut di: i64 = 0
+                while di < eff_specs.len() {
+                    let sp = eff_specs.index_get(di)
+                    let sp_dk = sp.derived_key
+                    if byte_len(sp_dk) > 0 {
+                        let has_c = self.derived_cache.contains(sp_dk)
+                        let cached = if has_c { self.derived_cache.index_get(sp_dk) } else { DerivedCacheEntry { fn_fingerprint: 0, input_revision: 0, cached_output: "" } }
+                        let force_inv = (batch.edit_category == "callback_or_derived") ||
+                                        (!has_c) ||
+                                        (cached.fn_fingerprint != sp.derived_fn_fingerprint) ||
+                                        (cached.input_revision != self.input_state_revision)
+                        if force_inv {
+                            invalidated_derived_keys.push({ let dk = sp_dk; dk })
+                            let recomp = {
+                                let lcs = self.live_controls.as_slice()
+                                ch_compute_derived_value(lcs, sp, cur_clicks, { let it = cur_in_txt; it })
+                            }
+                            if !has_c { self.derived_cache_keys.push({ let dk = sp_dk; dk }) }
+                            let _ = self.derived_cache.insert(sp_dk, DerivedCacheEntry {
+                                fn_fingerprint: sp.derived_fn_fingerprint,
+                                input_revision: self.input_state_revision,
+                                cached_output: { let rc = recomp; rc },
+                            })
+                            let mut lc = self.live_controls.index_get(di)
+                            lc.derived_output = recomp
+                            let _ = self.live_controls.set(di, lc)
+                            recomputed_derived_count = recomputed_derived_count + 1
+                        } else {
+                            let mut lc = self.live_controls.index_get(di)
+                            lc.derived_output = cached.cached_output
+                            let _ = self.live_controls.set(di, lc)
+                        }
+                    }
+                    di = di + 1
+                }
+                self.sync_controls_to_host(ctx.target_id, ctx.cdp_session_id, false)
+            }
+
+            self.last_applied_controls = move eff_specs
+            let eff_srev = if byte_len(batch.source_revision) == 0 {
+                self.session.active_config().source_revision
+            } else {
+                batch.source_revision
+            }
+            let ledger_snap = self.gpu_ledger
+            let controls_snap = self.live_controls.clone()
+
+            let mut pb_vec = Vec[PendingBuildBatch].new()
+            pb_vec.push(PendingBuildBatch {
+                source_revision: eff_srev,
+                build_identity: batch.build_identity,
+                resource_path: "",
+                is_checkpoint: batch.is_checkpoint,
+                continuous_animation: false,
+            })
+            let milestones = self.publish_build_burst(pb_vec, ctx.target_id, ctx.cdp_session_id, 3, 0)
+            let b_rec = if milestones.len() > 0 {
+                milestones.index_get(milestones.len() - 1)
+            } else {
+                empty_barrier_record()
+            }
+            let ok_flag = milestones.len() > 0 && b_rec.status == "ready"
+
+            let receipt = IncrementalRefreshReceipt {
+                ok: ok_flag,
+                actual_strategy: actual_strategy,
+                actual_loader: actual_loader,
+                blocked_unverified_function_patch: blocked_patch,
+                claims_sub_ms_compile_to_frame: false,
+                state_reset: state_reset,
+                fallback_reason: fallback_reason,
+                shared_gpu_device_generation: ledger_snap.shared_gpu_device_generation,
+                glyph_atlas_generation: ledger_snap.glyph_atlas_generation,
+                gpu_device_recreation_count: ledger_snap.gpu_device_recreation_count,
+                pending_retired_gpu_resources: ledger_snap.pending_retired_gpu_resources,
+                retire_required_gpu_fence: ledger_snap.retire_required_gpu_fence,
+                ime_preedit_preserved: ime_preserved,
+                ime_preedit_canceled_on_incompatibility: ime_canceled,
+                reused_keys: move reused_keys,
+                remounted_keys: move remounted_keys,
+                unmounted_keys: move unmounted_keys,
+                invalidated_derived_keys: move invalidated_derived_keys,
+                recomputed_derived_count: recomputed_derived_count,
+                controls: move controls_snap,
+                barrier: b_rec,
+            }
+            return cdp_ok(format_incremental_refresh_receipt_json(move receipt))
+        }
+
+        if ctx.method == "KovaDev.verifyCleanStartParity" {
+            if !self.session.is_ready() {
+                return cdp_ok("{\"ok\":false,\"rgbaMatch\":false,\"semanticMatch\":false,\"incrementalRgbaSha256\":\"\",\"coldStartRgbaSha256\":\"\",\"mismatchDetail\":\"no_active_live_process\"}")
+            }
+            self.ensure_refresh_controls_seeded(ctx.target_id)
+            let inc_cap = self.capture_target_frame(ctx.target_id, ctx.cdp_session_id, default_capture_clip())
+            if !inc_cap.ok {
+                let md = "incremental_capture_failed:" + inc_cap.error_code
+                return cdp_ok("{\"ok\":false,\"rgbaMatch\":false,\"semanticMatch\":false,\"incrementalRgbaSha256\":\"\",\"coldStartRgbaSha256\":\"\",\"mismatchDetail\":" + json_quote(md) + "}")
+            }
+
+            let live_cfg = self.session.active_config()
+            let cold_session = dev_session_new(
+                live_cfg.worktree_id,
+                live_cfg.worktree_root,
+                live_cfg.app_name,
+                self.session.backend_kind(),
+            )
+            let mut cold_cfg = live_cfg
+            cold_cfg.application_run_id = live_cfg.application_run_id + "_cold_parity"
+            cold_cfg.run_token = live_cfg.run_token + "_cold"
+            match cold_session.launch(cold_cfg) {
+                Ok(_) => {},
+                Err(_) => {
+                    return cdp_ok("{\"ok\":false,\"rgbaMatch\":false,\"semanticMatch\":false,\"incrementalRgbaSha256\":" + json_quote(inc_cap.rgba_sha256) + ",\"coldStartRgbaSha256\":\"\",\"mismatchDetail\":\"cold_start_launch_failed\"}")
+                },
+            }
+
+            let cold_tid = cold_session.live_windows().index_get(0).target_id
+            let cold_sid = match cold_session.attach_cdp_session(cold_tid, "controller") {
+                Some(h) => h.cdp_session_id,
+                None => "",
+            }
+            let cold_pgen = cold_session.process_generation()
+            let live_app = self.session.app_snapshot(ctx.target_id)
+
+            let mut ck: u64 = 0
+            while ck < live_app.button_clicks {
+                let _ = cold_session.dispatch(HostMessageEnvelope {
+                    application_run_id: cold_cfg.application_run_id,
+                    target_id: cold_tid,
+                    cdp_session_id: cold_sid,
+                    process_generation: cold_pgen,
+                    method: "button.click",
+                    payload: "",
+                })
+                ck = ck + 1
+            }
+            if live_app.popup_open {
+                let _ = cold_session.dispatch(HostMessageEnvelope {
+                    application_run_id: cold_cfg.application_run_id,
+                    target_id: cold_tid,
+                    cdp_session_id: cold_sid,
+                    process_generation: cold_pgen,
+                    method: "popup.open",
+                    payload: "Kova Dev Popup",
+                })
+            }
+
+            let _ = cold_session.dispatch(HostMessageEnvelope {
+                application_run_id: cold_cfg.application_run_id,
+                target_id: cold_tid,
+                cdp_session_id: cold_sid,
+                process_generation: cold_pgen,
+                method: "scene.prepend_banner",
+                payload: self.active_prepended_banner,
+            })
+
+            let mut ci: i64 = 0
+            while ci < self.live_controls.len() {
+                let c = self.live_controls.index_get(ci)
+                if c.identity.widget_type == "Header" && byte_len(c.text_value) > 0 {
+                    let _ = cold_session.dispatch(HostMessageEnvelope {
+                        application_run_id: cold_cfg.application_run_id,
+                        target_id: cold_tid,
+                        cdp_session_id: cold_sid,
+                        process_generation: cold_pgen,
+                        method: "header.set_text",
+                        payload: c.text_value,
+                    })
+                } else if c.identity.widget_type == "Button" {
+                    let _ = cold_session.dispatch(HostMessageEnvelope {
+                        application_run_id: cold_cfg.application_run_id,
+                        target_id: cold_tid,
+                        cdp_session_id: cold_sid,
+                        process_generation: cold_pgen,
+                        method: "button.set_width",
+                        payload: fmt_f64_fixed(c.width, 6),
+                    })
+                    let lbl = if byte_len(c.derived_output) > 0 { c.derived_output } else { c.text_value }
+                    if byte_len(lbl) > 0 {
+                        let _ = cold_session.dispatch(HostMessageEnvelope {
+                            application_run_id: cold_cfg.application_run_id,
+                            target_id: cold_tid,
+                            cdp_session_id: cold_sid,
+                            process_generation: cold_pgen,
+                            method: "button.set_label",
+                            payload: lbl,
+                        })
+                    }
+                } else if c.identity.widget_type == "Input" {
+                    let _ = cold_session.dispatch(HostMessageEnvelope {
+                        application_run_id: cold_cfg.application_run_id,
+                        target_id: cold_tid,
+                        cdp_session_id: cold_sid,
+                        process_generation: cold_pgen,
+                        method: "input.set_text",
+                        payload: c.text_value,
+                    })
+                    let _ = cold_session.dispatch(HostMessageEnvelope {
+                        application_run_id: cold_cfg.application_run_id,
+                        target_id: cold_tid,
+                        cdp_session_id: cold_sid,
+                        process_generation: cold_pgen,
+                        method: "input.set_selection",
+                        payload: u32_to_str(c.selection_start) + ":" + u32_to_str(c.selection_end),
+                    })
+                } else if c.identity.widget_type == "Scroll" {
+                    let _ = cold_session.dispatch(HostMessageEnvelope {
+                        application_run_id: cold_cfg.application_run_id,
+                        target_id: cold_tid,
+                        cdp_session_id: cold_sid,
+                        process_generation: cold_pgen,
+                        method: "scroll.set_y",
+                        payload: fmt_f64_fixed(c.scroll_y, 6),
+                    })
+                }
+                ci = ci + 1
+            }
+
+            let cold_nodes = cold_session.inspect_scene_nodes(cold_tid)
+            let cold_app = cold_session.app_snapshot(cold_tid)
+            let cw: u32 = if cold_cfg.window_width > 0 { cold_cfg.window_width } else { builtin.lossy_to[u32](720) }
+            let ch: u32 = if cold_cfg.window_height > 0 { cold_cfg.window_height } else { builtin.lossy_to[u32](520) }
+            let (cold_rgba_ptr, cold_rgba_len) = {
+                let cns = cold_nodes.as_slice()
+                rasterize_scene_rgba_alloc(
+                    cns, cold_app.popup_open, 0.0, 0.0, 1.0, cw, ch, self.headless_cfg,
+                )
+            }
+            let cold_rgba_sha = sha256_hex_ptr(cold_rgba_ptr, cold_rgba_len)
+            if cold_rgba_ptr != 0 {
+                unsafe { kova_pal_free(cold_rgba_ptr) }
+            }
+
+            let rgba_match = inc_cap.rgba_sha256 == cold_rgba_sha
+            let inc_nodes = self.session.inspect_scene_nodes(ctx.target_id)
+            let mut sem_ok = (inc_nodes.len() == cold_nodes.len()) &&
+                             (live_app.input_text == cold_app.input_text) &&
+                             (live_app.selection_start == cold_app.selection_start) &&
+                             (live_app.selection_end == cold_app.selection_end) &&
+                             (live_app.scroll_y == cold_app.scroll_y)
+            let mut mismatch_detail = ""
+            if !sem_ok {
+                mismatch_detail = "app_snapshot_or_node_count_mismatch"
+            } else {
+                {
+                    let ins = inc_nodes.as_slice()
+                    let cns = cold_nodes.as_slice()
+                    let mut ni: i64 = 0
+                    while ni < ins.len() {
+                        if ins[ni].role != cns[ni].role || ins[ni].name != cns[ni].name || ins[ni].value != cns[ni].value ||
+                           ins[ni].local_x != cns[ni].local_x || ins[ni].local_y != cns[ni].local_y ||
+                           ins[ni].width != cns[ni].width || ins[ni].height != cns[ni].height || ins[ni].scroll_y != cns[ni].scroll_y {
+                            sem_ok = false
+                            mismatch_detail = "node_semantic_mismatch_at_" + i64_to_str(ni)
+                            break
+                        }
+                        ni = ni + 1
+                    }
+                }
+            }
+            if !rgba_match && byte_len(mismatch_detail) == 0 {
+                mismatch_detail = "rgba_pixel_sha256_mismatch"
+            }
+            cold_session.shutdown()
+            let all_ok = rgba_match && sem_ok
+            let out = "{\"ok\":" + (if all_ok { "true" } else { "false" }) +
+                      ",\"rgbaMatch\":" + (if rgba_match { "true" } else { "false" }) +
+                      ",\"semanticMatch\":" + (if sem_ok { "true" } else { "false" }) +
+                      ",\"incrementalRgbaSha256\":" + json_quote(inc_cap.rgba_sha256) +
+                      ",\"coldStartRgbaSha256\":" + json_quote(cold_rgba_sha) +
+                      ",\"mismatchDetail\":" + json_quote(mismatch_detail) + "}"
+            return cdp_ok(out)
+        }
+
+
+        return cdp_unhandled()
+    }
+}

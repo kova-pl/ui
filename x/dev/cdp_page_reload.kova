@@ -1,0 +1,805 @@
+//! Page domain handlers, fixture management, clean restart, LKG fallback,
+//! and `KovaDev.*` reload baseline handlers for `x.dev.cdp_handlers`.
+
+package x.dev.cdp_handlers
+
+import cdp_state
+import cdp_capture_screencast
+import std.collections.{HashMap, Vec}
+import std.math.{abs_i64, max_f64, max_i64, min_f64, min_i64}
+import std.text.{byte_at, byte_len}
+import x.dev.cdp.protocol.{
+    find_scene_node_idx, format_string_array_json, should_redact_node, write_ax_node_json, write_dom_node_json,
+}
+import x.dev.cdp_router.{
+    CdpDomainDispatchContext, CdpDomainHandlerResult, CdpOutboundEvent, CdpRouter, cdp_err,
+    cdp_ok, cdp_ok_with_events, cdp_unhandled, format_cdp_session_event,
+}
+import x.dev.dev_session.{
+    CDP_ERR_ACTION_OCCLUDED_OR_DISABLED, CDP_ERR_CAPABILITY_UNSUPPORTED,
+    CDP_ERR_CAPTURE_BACKEND_FAILED, CDP_ERR_COORDINATE_OUT_OF_CLIP, CDP_ERR_FRAME_BARRIER_TIMEOUT,
+    CDP_ERR_INVALID_REQUEST, CDP_ERR_METHOD_NOT_SUPPORTED, CDP_ERR_RESOURCE_OVER_BUDGET,
+    CDP_ERR_STALE_TARGET_OR_SESSION, DevHostLaunchConfig, DevSceneNodeSnapshot, DevSession,
+    HostMessageEnvelope, MinimalDevAppSnapshot, default_launch_config, dev_session_new,
+}
+import x.dev.ws_http.{
+    append_json_escaped, base64_encode_ptr, fmt_f64_fixed, fmt_num, i64_to_str, is_path_within_dir,
+    json_quote, norm_join_path, parent_dir_of, sha256_hex_ptr, sha256_hex_str, str_contains,
+    str_starts_with, u32_to_str, u64_to_str,
+}
+import x.pal.sys.{
+    slice_bytes_exact,
+    fs_is_file, fs_mkdir_p, fs_read_text, fs_write_atomic_text, fs_write_text, kova_pal_calloc,
+    kova_pal_encode_png_rgba, kova_pal_free, kova_pal_monotonic_ns, sb_byte, sb_finish, sb_i64,
+    sb_new, sb_str,
+}
+
+
+// ============================================================================
+// Formatting Helpers for Reload, Input, Barrier, Refresh, Budget, EditBatch
+// ============================================================================
+
+fn format_reload_outcome_json(o: DevReloadOutcome) -> String {
+    let b = sb_new()
+    sb_str(b, "{\"ok\":")
+    sb_str(b, if o.ok { "true" } else { "false" })
+    sb_str(b, ",\"strategy\":")
+    append_json_escaped(b, o.strategy)
+    sb_str(b, ",\"diagnostic\":")
+    append_json_escaped(b, o.diagnostic)
+    sb_str(b, ",\"stateReset\":")
+    sb_str(b, if o.state_reset { "true" } else { "false" })
+    sb_str(b, ",\"fellBackToLkg\":")
+    sb_str(b, if o.fell_back_to_lkg { "true" } else { "false" })
+    sb_str(b, ",\"imeEphemeralPreserved\":false,\"sideEffectsRolledBack\":false,\"applicationRunId\":")
+    append_json_escaped(b, o.active_run_id)
+    sb_str(b, ",\"sourceRevision\":")
+    append_json_escaped(b, o.active_source_revision)
+    sb_str(b, ",\"buildIdentity\":")
+    append_json_escaped(b, o.active_build_identity)
+    sb_str(b, ",\"codeEpoch\":")
+    sb_str(b, u64_to_str(o.code_epoch))
+    sb_str(b, ",\"stateRevision\":")
+    sb_str(b, u64_to_str(o.state_revision))
+    sb_str(b, ",\"frameId\":")
+    sb_str(b, u64_to_str(o.frame_id))
+    sb_str(b, ",\"fixtureId\":")
+    append_json_escaped(b, o.active_fixture_id)
+    sb_byte(b, 125)
+    return sb_finish(b)
+}
+
+fn encode_fixture_payload(fx: DevSceneFixtureSpec) -> String {
+    return fx.fixture_id + "\n" +
+           fx.entry_route + "\n" +
+           u64_to_str(fx.initial_button_clicks) + "\n" +
+           fmt_f64_fixed(fx.initial_scroll_y, 6) + "\n" +
+           (if fx.initial_popup_open { "1" } else { "0" }) + "\n" +
+           fx.initial_input_text
+}
+
+
+
+impl CdpHandlersCell {
+    fn capture_lkg_if_valid(mut self) -> void {
+        if self.session.is_ready() {
+            self.has_lkg_config = true
+            self.lkg_config = self.session.active_config()
+        }
+    }
+
+    fn find_fixture_by_id(mut self, fx_id: String) -> Option[DevSceneFixtureSpec] {
+        let mut i: i64 = 0
+        while i < self.fixtures.len() {
+            let fx = self.fixtures.index_get(i)
+            if fx.fixture_id == fx_id {
+                return Some(fx)
+            }
+            i = i + 1
+        }
+        return None
+    }
+
+    fn apply_fixture_internal(
+        mut self,
+        target_id: String,
+        fx: DevSceneFixtureSpec,
+        strategy_label: String,
+    ) -> DevReloadOutcome {
+        self.capture_lkg_if_valid()
+        let cfg = self.session.active_config()
+        let res = self.session.dispatch(HostMessageEnvelope {
+            application_run_id: cfg.application_run_id,
+            target_id: target_id,
+            cdp_session_id: "",
+            process_generation: self.session.process_generation(),
+            method: "scene.apply_fixture",
+            payload: encode_fixture_payload(fx),
+        })
+        if !res.ok {
+            let fail = DevReloadOutcome {
+                ok: false,
+                cdp_error_code: res.cdp_error_code,
+                error_code: res.error_code,
+                strategy: strategy_label,
+                diagnostic: res.message,
+                state_reset: false,
+                fell_back_to_lkg: false,
+                active_run_id: cfg.application_run_id,
+                active_source_revision: cfg.source_revision,
+                active_build_identity: cfg.build_identity,
+                code_epoch: self.session.code_epoch(),
+                state_revision: self.session.state_revision(),
+                frame_id: self.session.frame_id(),
+                active_fixture_id: self.active_fixture_id,
+            }
+            self.last_reload_outcome = fail
+            return fail
+        }
+        self.active_fixture_id = fx.fixture_id
+        let ok = DevReloadOutcome {
+            ok: true,
+            cdp_error_code: 0,
+            error_code: "",
+            strategy: strategy_label,
+            diagnostic: "scene reset to controlled fixture baseline",
+            state_reset: true,
+            fell_back_to_lkg: false,
+            active_run_id: cfg.application_run_id,
+            active_source_revision: cfg.source_revision,
+            active_build_identity: cfg.build_identity,
+            code_epoch: self.session.code_epoch(),
+            state_revision: self.session.state_revision(),
+            frame_id: self.session.frame_id(),
+            active_fixture_id: fx.fixture_id,
+        }
+        self.last_reload_outcome = ok
+        return ok
+    }
+
+    fn execute_clean_restart(mut self, spec: DevArtifactUpdateSpec, fixture_id: String) -> DevReloadOutcome {
+        self.capture_lkg_if_valid()
+        if byte_len(spec.worktree_id) > 0 && spec.worktree_id != self.session.worktree_id() {
+            let rej = DevReloadOutcome {
+                ok: false,
+                cdp_error_code: CDP_ERR_CAPABILITY_UNSUPPORTED,
+                error_code: "CROSS_WORKTREE_ARTIFACT_FORBIDDEN",
+                strategy: "rejected_keep_current",
+                diagnostic: "cannot restart into artifact from another worktree",
+                state_reset: false,
+                fell_back_to_lkg: false,
+                active_run_id: "",
+                active_source_revision: "",
+                active_build_identity: "",
+                code_epoch: 0,
+                state_revision: 0,
+                frame_id: 0,
+                active_fixture_id: self.active_fixture_id,
+            }
+            self.last_reload_outcome = rej
+            return rej
+        }
+        if !spec.compile_verified {
+            let has_cur = self.session.has_active_process()
+            let cur_cfg = self.session.active_config()
+            let rej = DevReloadOutcome {
+                ok: false,
+                cdp_error_code: CDP_ERR_CAPABILITY_UNSUPPORTED,
+                error_code: "COMPILE_OR_VERIFY_FAILED",
+                strategy: "rejected_keep_current",
+                diagnostic: "refusing clean restart into unverified artifact",
+                state_reset: false,
+                fell_back_to_lkg: false,
+                active_run_id: if has_cur { cur_cfg.application_run_id } else { "" },
+                active_source_revision: if has_cur { cur_cfg.source_revision } else { "" },
+                active_build_identity: if has_cur { cur_cfg.build_identity } else { "" },
+                code_epoch: if has_cur { self.session.code_epoch() } else { builtin.lossy_to[u64](0) },
+                state_revision: if has_cur { self.session.state_revision() } else { builtin.lossy_to[u64](0) },
+                frame_id: if has_cur { self.session.frame_id() } else { builtin.lossy_to[u64](0) },
+                active_fixture_id: self.active_fixture_id,
+            }
+            self.last_reload_outcome = rej
+            return rej
+        }
+
+        let target_fx_id = if byte_len(fixture_id) == 0 { self.active_fixture_id } else { fixture_id }
+        let fx = match self.find_fixture_by_id(target_fx_id) {
+            Some(f) => f,
+            None => {
+                return DevReloadOutcome {
+                    ok: false,
+                    cdp_error_code: CDP_ERR_INVALID_REQUEST,
+                    error_code: "UNKNOWN_FIXTURE",
+                    strategy: "",
+                    diagnostic: "requested restart fixture does not exist",
+                    state_reset: false,
+                    fell_back_to_lkg: false,
+                    active_run_id: "",
+                    active_source_revision: "",
+                    active_build_identity: "",
+                    code_epoch: 0,
+                    state_revision: 0,
+                    frame_id: 0,
+                    active_fixture_id: self.active_fixture_id,
+                }
+            },
+        }
+
+        let base_cfg = if self.has_lkg_config {
+            self.lkg_config
+        } else if self.session.has_active_process() {
+            self.session.active_config()
+        } else {
+            default_launch_config()
+        }
+        let mut next_cfg = base_cfg
+        next_cfg.application_run_id = if byte_len(spec.application_run_id) == 0 {
+            "run_restart_g" + u64_to_str(self.session.current_generation() + 1) + "_0001"
+        } else {
+            spec.application_run_id
+        }
+        if byte_len(spec.source_revision) > 0 { next_cfg.source_revision = spec.source_revision }
+        if byte_len(spec.build_identity) > 0 { next_cfg.build_identity = spec.build_identity }
+        if byte_len(spec.resource_path) > 0 { next_cfg.resource_path = spec.resource_path }
+
+        if spec.simulate_startup_failure {
+            if !self.has_lkg_config {
+                return DevReloadOutcome {
+                    ok: false,
+                    cdp_error_code: CDP_ERR_CAPABILITY_UNSUPPORTED,
+                    error_code: "STARTUP_FAILED_NO_LKG",
+                    strategy: "startup_failed_no_lkg",
+                    diagnostic: "candidate failed on startup and no LKG artifact was recorded",
+                    state_reset: true,
+                    fell_back_to_lkg: false,
+                    active_run_id: "",
+                    active_source_revision: "",
+                    active_build_identity: "",
+                    code_epoch: 0,
+                    state_revision: 0,
+                    frame_id: 0,
+                    active_fixture_id: target_fx_id,
+                }
+            }
+            let mut recovery_cfg = self.lkg_config
+            recovery_cfg.application_run_id = "run_lkg_recover_g" + u64_to_str(self.session.current_generation() + 1) + "_0001"
+            let (recovered, _, _) = self.router.restart_process(recovery_cfg)
+            if recovered && self.session.is_ready() {
+                let rwins = self.session.live_windows()
+                if rwins.len() > 0 {
+                    let _ = self.apply_fixture_internal(rwins.index_get(0).target_id, fx, "fallback_to_lkg")
+                }
+                let mpath = self.session.active_config().manifest_path
+                if byte_len(mpath) > 0 {
+                    let _ = fs_write_atomic_text(mpath, self.session.manifest_json() + "\n")
+                }
+            }
+            let rhas = self.session.has_active_process()
+            let rcfg = self.session.active_config()
+            let lkg_out = DevReloadOutcome {
+                ok: false,
+                cdp_error_code: CDP_ERR_CAPABILITY_UNSUPPORTED,
+                error_code: "STARTUP_FAILED_RECOVERED_LKG",
+                strategy: "fallback_to_lkg",
+                diagnostic: "candidate crashed/failed at startup; automatically restarted LKG build (" +
+                            recovery_cfg.build_identity + ") with stateReset=true",
+                state_reset: true,
+                fell_back_to_lkg: recovered,
+                active_run_id: if rhas { rcfg.application_run_id } else { "" },
+                active_source_revision: if rhas { rcfg.source_revision } else { "" },
+                active_build_identity: if rhas { rcfg.build_identity } else { "" },
+                code_epoch: if rhas { self.session.code_epoch() } else { builtin.lossy_to[u64](0) },
+                state_revision: if rhas { self.session.state_revision() } else { builtin.lossy_to[u64](0) },
+                frame_id: if rhas { self.session.frame_id() } else { builtin.lossy_to[u64](0) },
+                active_fixture_id: target_fx_id,
+            }
+            self.last_reload_outcome = lkg_out
+            return lkg_out
+        }
+
+        let (rok, _, rerr) = self.router.restart_process(next_cfg)
+        if !rok {
+            return DevReloadOutcome {
+                ok: false,
+                cdp_error_code: CDP_ERR_CAPABILITY_UNSUPPORTED,
+                error_code: "RESTART_FAILED",
+                strategy: "restart_failed",
+                diagnostic: rerr,
+                state_reset: true,
+                fell_back_to_lkg: false,
+                active_run_id: "",
+                active_source_revision: "",
+                active_build_identity: "",
+                code_epoch: 0,
+                state_revision: 0,
+                frame_id: 0,
+                active_fixture_id: target_fx_id,
+            }
+        }
+
+        let nwins = self.session.live_windows()
+        if nwins.len() > 0 {
+            let _ = self.apply_fixture_internal(nwins.index_get(0).target_id, fx, "clean_restart_reset")
+        }
+        self.capture_lkg_if_valid()
+        let ncfg = self.session.active_config()
+        if byte_len(ncfg.manifest_path) > 0 {
+            let _ = fs_write_atomic_text(ncfg.manifest_path, self.session.manifest_json() + "\n")
+        }
+        let ok_out = DevReloadOutcome {
+            ok: true,
+            cdp_error_code: 0,
+            error_code: "",
+            strategy: "clean_restart_reset",
+            diagnostic: "clean process restart completed and entered controlled fixture",
+            state_reset: true,
+            fell_back_to_lkg: false,
+            active_run_id: ncfg.application_run_id,
+            active_source_revision: ncfg.source_revision,
+            active_build_identity: ncfg.build_identity,
+            code_epoch: self.session.code_epoch(),
+            state_revision: self.session.state_revision(),
+            frame_id: self.session.frame_id(),
+            active_fixture_id: self.active_fixture_id,
+        }
+        self.last_reload_outcome = ok_out
+        return ok_out
+    }
+
+    fn execute_apply_update(mut self, update: DevArtifactUpdateSpec) -> DevReloadOutcome {
+        if !self.session.is_ready() {
+            return DevReloadOutcome {
+                ok: false,
+                cdp_error_code: CDP_ERR_STALE_TARGET_OR_SESSION,
+                error_code: "STALE_TARGET_OR_SESSION",
+                strategy: "",
+                diagnostic: "no active dev host process",
+                state_reset: false,
+                fell_back_to_lkg: false,
+                active_run_id: "",
+                active_source_revision: "",
+                active_build_identity: "",
+                code_epoch: 0,
+                state_revision: 0,
+                frame_id: 0,
+                active_fixture_id: "",
+            }
+        }
+        self.capture_lkg_if_valid()
+        let cfg = self.session.active_config()
+
+        if byte_len(update.worktree_id) > 0 && update.worktree_id != self.session.worktree_id() {
+            let rej = DevReloadOutcome {
+                ok: false,
+                cdp_error_code: CDP_ERR_CAPABILITY_UNSUPPORTED,
+                error_code: "CROSS_WORKTREE_ARTIFACT_FORBIDDEN",
+                strategy: "rejected_keep_current",
+                diagnostic: "artifact worktree_id mismatch; keeping active build intact",
+                state_reset: false,
+                fell_back_to_lkg: false,
+                active_run_id: cfg.application_run_id,
+                active_source_revision: cfg.source_revision,
+                active_build_identity: cfg.build_identity,
+                code_epoch: self.session.code_epoch(),
+                state_revision: self.session.state_revision(),
+                frame_id: self.session.frame_id(),
+                active_fixture_id: self.active_fixture_id,
+            }
+            self.last_reload_outcome = rej
+            return rej
+        }
+
+        if !update.compile_verified {
+            let rej = DevReloadOutcome {
+                ok: false,
+                cdp_error_code: CDP_ERR_CAPABILITY_UNSUPPORTED,
+                error_code: "COMPILE_OR_VERIFY_FAILED",
+                strategy: "rejected_keep_current",
+                diagnostic: "candidate failed compilation/verification; current running build preserved",
+                state_reset: false,
+                fell_back_to_lkg: false,
+                active_run_id: cfg.application_run_id,
+                active_source_revision: cfg.source_revision,
+                active_build_identity: cfg.build_identity,
+                code_epoch: self.session.code_epoch(),
+                state_revision: self.session.state_revision(),
+                frame_id: self.session.frame_id(),
+                active_fixture_id: self.active_fixture_id,
+            }
+            self.last_reload_outcome = rej
+            return rej
+        }
+
+        if !update.state_schema_compatible && !update.allow_reset_fallback {
+            let rej = DevReloadOutcome {
+                ok: false,
+                cdp_error_code: CDP_ERR_CAPABILITY_UNSUPPORTED,
+                error_code: "STATE_RESET_REQUIRED",
+                strategy: "rejected_keep_current",
+                diagnostic: "state schema incompatible; pass allowResetFallback=true or call cleanRestart",
+                state_reset: false,
+                fell_back_to_lkg: false,
+                active_run_id: cfg.application_run_id,
+                active_source_revision: cfg.source_revision,
+                active_build_identity: cfg.build_identity,
+                code_epoch: self.session.code_epoch(),
+                state_revision: self.session.state_revision(),
+                frame_id: self.session.frame_id(),
+                active_fixture_id: self.active_fixture_id,
+            }
+            self.last_reload_outcome = rej
+            return rej
+        }
+
+        if update.state_schema_compatible && !update.simulate_startup_failure {
+            self.session.apply_in_place_code_epoch(update.source_revision, update.build_identity, update.resource_path)
+            self.capture_lkg_if_valid()
+            let ncfg = self.session.active_config()
+            let ok_out = DevReloadOutcome {
+                ok: true,
+                cdp_error_code: 0,
+                error_code: "",
+                strategy: "preserve_state_refresh",
+                diagnostic: "applied compatible build epoch while preserving business state",
+                state_reset: false,
+                fell_back_to_lkg: false,
+                active_run_id: ncfg.application_run_id,
+                active_source_revision: ncfg.source_revision,
+                active_build_identity: ncfg.build_identity,
+                code_epoch: self.session.code_epoch(),
+                state_revision: self.session.state_revision(),
+                frame_id: self.session.frame_id(),
+                active_fixture_id: self.active_fixture_id,
+            }
+            self.last_reload_outcome = ok_out
+            return ok_out
+        }
+
+        return self.execute_clean_restart(update, self.active_fixture_id)
+    }
+
+    @io
+    fn dispatch_page(mut self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
+        if ctx.method == "Page.enable" {
+            let _ = self.enabled_session_domains.insert(ctx.cdp_session_id + "|Page", true)
+            return cdp_ok("{}")
+        }
+        if ctx.method == "Page.disable" {
+            let _ = self.enabled_session_domains.remove(ctx.cdp_session_id + "|Page")
+            return cdp_ok("{}")
+        }
+        if ctx.method == "Page.navigate" {
+            return cdp_err(
+                CDP_ERR_METHOD_NOT_SUPPORTED,
+                "METHOD_NOT_SUPPORTED: Page.navigate is unsupported on native KovaUI host",
+            )
+        }
+        if !self.session.is_ready() {
+            return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: no active process")
+        }
+
+        let p = ctx.params_idx
+        let cfg = self.session.active_config()
+
+        if ctx.method == "Page.getFrameTree" {
+            let res = "{\"frameTree\":{\"frame\":{\"id\":" + json_quote(ctx.target_id) +
+                      ",\"loaderId\":" + json_quote(cfg.application_run_id) +
+                      ",\"url\":" + json_quote("kova://window/" + ctx.target_id) +
+                      ",\"domainAndRegistry\":\"kova.local\",\"securityOrigin\":\"kova://window\",\"mimeType\":\"application/x-kova-native-ui\"}}}"
+            return cdp_ok(res)
+        }
+
+        if ctx.method == "Page.startScreencast" {
+            let fmt = ctx.doc.str_or(ctx.doc.at(p, "format"), "png")
+            if fmt != "png" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "CAPABILITY_UNSUPPORTED: only format=png supported")
+            }
+            let mw_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "maxWidth"), 0))
+            let mh_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "maxHeight"), 0))
+            let nth_i = max_i64(1, ctx.doc.i64_or(ctx.doc.at(p, "everyNthFrame"), 1))
+            let max_unack_i = ch_clamp_i64(ctx.doc.i64_or(ctx.doc.at(p, "maxUnackedFrames"), 2), 1, 8)
+
+            let sidx = {
+                let mut found_s: i64 = -1
+                {
+                    let ss = self.streams.as_slice()
+                    let mut i: i64 = 0
+                    while i < ss.len() {
+                        if ss[i].cdp_session_id == ctx.cdp_session_id {
+                            found_s = i
+                            break
+                        }
+                        i = i + 1
+                    }
+                }
+                if found_s < 0 {
+                    found_s = self.streams.len()
+                    self.streams.push(ScreencastStreamRecord {
+                        cdp_session_id: ctx.cdp_session_id,
+                        client_id: ctx.client_id,
+                        target_id: ctx.target_id,
+                        active: true,
+                        max_width: builtin.lossy_to[u32](mw_i),
+                        max_height: builtin.lossy_to[u32](mh_i),
+                        every_nth_frame: builtin.lossy_to[u32](nth_i),
+                        max_unacked_frames: builtin.lossy_to[u32](max_unack_i),
+                        unacked_frame_ids: Vec[i64].new(),
+                        coalesced_dirty_pending: false,
+                        change_seq: 0,
+                        frames_emitted: 0,
+                        frames_acked: 0,
+                        unchanged_skips: 0,
+                        backpressure_coalesced: 0,
+                        last_damage_x: 0,
+                        last_damage_y: 0,
+                        last_damage_width: 0,
+                        last_damage_height: 0,
+                        last_emitted_rgba_sha256: "",
+                    })
+                } else {
+                    let mut ss = self.streams.as_mut_slice()
+                    ss[found_s].client_id = ctx.client_id
+                    ss[found_s].target_id = ctx.target_id
+                    ss[found_s].active = true
+                    ss[found_s].max_width = builtin.lossy_to[u32](mw_i)
+                    ss[found_s].max_height = builtin.lossy_to[u32](mh_i)
+                    ss[found_s].every_nth_frame = builtin.lossy_to[u32](nth_i)
+                    ss[found_s].max_unacked_frames = builtin.lossy_to[u32](max_unack_i)
+                    ss[found_s].unacked_frame_ids = Vec[i64].new()
+                    ss[found_s].coalesced_dirty_pending = false
+                    ss[found_s].last_emitted_rgba_sha256 = ""
+                }
+                found_s
+            }
+
+            let mut evs = Vec[CdpOutboundEvent].new()
+            let (ok, err_c, err_m) = self.sample_stream_at_index(sidx, true, mut evs)
+            if !ok {
+                let mut ss = self.streams.as_mut_slice()
+                ss[sidx].active = false
+                return cdp_err(err_c, err_m)
+            }
+            return cdp_ok_with_events("{}", move evs)
+        }
+
+        if ctx.method == "Page.stopScreencast" {
+            let mut ss = self.streams.as_mut_slice()
+            let mut i: i64 = 0
+            while i < ss.len() {
+                if ss[i].cdp_session_id == ctx.cdp_session_id {
+                    ss[i].active = false
+                    ss[i].unacked_frame_ids = Vec[i64].new()
+                    ss[i].coalesced_dirty_pending = false
+                }
+                i = i + 1
+            }
+            return cdp_ok("{}")
+        }
+
+        if ctx.method == "Page.screencastFrameAck" {
+            let ack_seq = ctx.doc.i64_or(ctx.doc.at(p, "sessionId"), 0)
+            if ack_seq <= 0 {
+                return cdp_err(CDP_ERR_INVALID_REQUEST, "INVALID_REQUEST: integer params.sessionId required")
+            }
+            let mut evs = Vec[CdpOutboundEvent].new()
+            let (sidx, need_sample) = {
+                let mut found_s: i64 = -1
+                {
+                    let ss = self.streams.as_slice()
+                    let mut i: i64 = 0
+                    while i < ss.len() {
+                        if ss[i].cdp_session_id == ctx.cdp_session_id {
+                            found_s = i
+                            break
+                        }
+                        i = i + 1
+                    }
+                }
+                let mut do_sample = false
+                if found_s >= 0 {
+                    let mut ss = self.streams.as_mut_slice()
+                    if ss[found_s].active {
+                        let old_ids = ss[found_s].unacked_frame_ids.clone()
+                        let mut kept = Vec[i64].new()
+                        let mut erased = false
+                        let mut k: i64 = 0
+                        while k < old_ids.len() {
+                            let fid = old_ids.index_get(k)
+                            if !erased && fid == ack_seq {
+                                erased = true
+                            } else {
+                                kept.push(fid)
+                            }
+                            k = k + 1
+                        }
+                        ss[found_s].unacked_frame_ids = move kept
+                        if erased { ss[found_s].frames_acked = ss[found_s].frames_acked + 1 }
+                        do_sample = ss[found_s].coalesced_dirty_pending && (builtin.lossy_to[u32](ss[found_s].unacked_frame_ids.len())) < ss[found_s].max_unacked_frames
+                    }
+                }
+                (found_s, do_sample)
+            }
+            if sidx >= 0 && need_sample {
+                let _ = self.sample_stream_at_index(sidx, false, mut evs)
+            }
+            return cdp_ok_with_events("{}", move evs)
+        }
+
+        if ctx.method == "Page.getLayoutMetrics" {
+            let vw: u32 = if cfg.window_width > 0 { cfg.window_width } else { builtin.lossy_to[u32](720) }
+            let vh: u32 = if cfg.window_height > 0 { cfg.window_height } else { builtin.lossy_to[u32](520) }
+            let snap = self.session.app_snapshot(ctx.target_id)
+            let calc_h = builtin.lossy_to[u32](92 + snap.scroll_items.len() * 28)
+            let content_h: u32 = if calc_h > vh { calc_h } else { vh }
+            let py = builtin.lossy_to[i64](snap.scroll_y.round())
+            let res = "{\"cssLayoutViewport\":{\"pageX\":0,\"pageY\":" + i64_to_str(py) +
+                      ",\"clientWidth\":" + u32_to_str(vw) + ",\"clientHeight\":" + u32_to_str(vh) +
+                      "},\"cssVisualViewport\":{\"offsetX\":0,\"offsetY\":0,\"pageX\":0,\"pageY\":" +
+                      i64_to_str(py) + ",\"clientWidth\":" + u32_to_str(vw) +
+                      ",\"clientHeight\":" + u32_to_str(vh) +
+                      ",\"scale\":1,\"zoom\":1},\"cssContentSize\":{\"x\":0,\"y\":0,\"width\":" +
+                      u32_to_str(vw) + ",\"height\":" + u32_to_str(content_h) + "}}"
+            return cdp_ok(res)
+        }
+
+        if ctx.method == "Page.captureScreenshot" {
+            if ctx.doc.flag(ctx.doc.at(p, "cancelRequested")) {
+                return cdp_err(CDP_ERR_FRAME_BARRIER_TIMEOUT, "REQUEST_CANCELLED: screenshot capture cancelled by client")
+            }
+            let fmt = ctx.doc.str_or(ctx.doc.at(p, "format"), "png")
+            if fmt != "png" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "CAPABILITY_UNSUPPORTED: only format=png is supported in v1")
+            }
+            let mut clip = default_capture_clip()
+            clip.device_scale_factor = ctx.doc.f64_or(ctx.doc.at(p, "deviceScaleFactor"), 1.0)
+            let cobj = ctx.doc.at(p, "clip")
+            if ctx.doc.is_obj(cobj) {
+                clip.has_clip = true
+                clip.x = ctx.doc.f64_or(ctx.doc.at(cobj, "x"), 0.0)
+                clip.y = ctx.doc.f64_or(ctx.doc.at(cobj, "y"), 0.0)
+                clip.width = ctx.doc.f64_or(ctx.doc.at(cobj, "width"), 0.0)
+                clip.height = ctx.doc.f64_or(ctx.doc.at(cobj, "height"), 0.0)
+                clip.scale = ctx.doc.f64_or(ctx.doc.at(cobj, "scale"), 1.0)
+            }
+            let frame = self.capture_target_frame(ctx.target_id, ctx.cdp_session_id, clip)
+            if !frame.ok {
+                return cdp_err(frame.cdp_error_code, frame.error_code + ": " + frame.diagnostic)
+            }
+            return cdp_ok("{\"data\":" + json_quote(frame.base64_png) + "}")
+        }
+
+        if ctx.method == "Page.reload" {
+            if ctx.session_role != "controller" {
+                return cdp_err(
+                    CDP_ERR_CAPABILITY_UNSUPPORTED,
+                    "OBSERVER_READ_ONLY: observer session cannot execute Page.reload",
+                )
+            }
+            let active_fx_id = self.active_fixture_id
+            let fx = match self.find_fixture_by_id(active_fx_id) {
+                Some(f) => f,
+                None => {
+                    return cdp_err(CDP_ERR_INVALID_REQUEST, "UNKNOWN_FIXTURE: active fixture missing")
+                },
+            }
+            let out = self.apply_fixture_internal(ctx.target_id, fx, "page_reload_reset")
+            if !out.ok {
+                return cdp_err(out.cdp_error_code, out.error_code + ": " + out.diagnostic)
+            }
+            return cdp_ok("{}")
+        }
+
+        return cdp_err(CDP_ERR_METHOD_NOT_SUPPORTED, "METHOD_NOT_SUPPORTED: " + ctx.method)
+    }
+
+
+    @io
+    fn dispatch_kovadev_reload(mut self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
+        let p = ctx.params_idx
+        // --- 3. Reload Baseline & Fixtures ---
+        if ctx.method == "KovaDev.registerFixture" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY")
+            }
+            let fx_id = ctx.doc.str_val(ctx.doc.at(p, "fixtureId"))
+            if byte_len(fx_id) == 0 {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "INVALID_FIXTURE: fixture_id required")
+            }
+            let mut wt_id = ctx.doc.str_val(ctx.doc.at(p, "worktreeId"))
+            if byte_len(wt_id) == 0 { wt_id = self.session.worktree_id() }
+            if wt_id != self.session.worktree_id() {
+                return cdp_err(
+                    CDP_ERR_CAPABILITY_UNSUPPORTED,
+                    "CROSS_WORKTREE_FIXTURE_FORBIDDEN: fixture worktree_id does not match session",
+                )
+            }
+            let ic_i = max_i64(0, ctx.doc.i64_or(ctx.doc.at(p, "initialClicks"), 0))
+            let new_fx = DevSceneFixtureSpec {
+                fixture_id: fx_id,
+                worktree_id: wt_id,
+                entry_route: ctx.doc.str_or(ctx.doc.at(p, "entryRoute"), "/main"),
+                initial_button_clicks: builtin.lossy_to[u64](ic_i),
+                initial_input_text: ctx.doc.str_or(ctx.doc.at(p, "initialInputText"), "initial"),
+                initial_scroll_y: ctx.doc.f64_or(ctx.doc.at(p, "initialScrollY"), 0.0),
+                initial_popup_open: ctx.doc.flag(ctx.doc.at(p, "initialPopupOpen")),
+            }
+            let mut found_i: i64 = -1
+            let mut i: i64 = 0
+            while i < self.fixtures.len() {
+                if self.fixtures.index_get(i).fixture_id == fx_id {
+                    found_i = i
+                    break
+                }
+                i = i + 1
+            }
+            if found_i >= 0 {
+                let _ = self.fixtures.set(found_i, move new_fx)
+            } else {
+                self.fixtures.push(move new_fx)
+            }
+            return cdp_ok("{\"registered\":true}")
+        }
+
+        if ctx.method == "KovaDev.enterFixture" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY")
+            }
+            if !self.session.is_ready() {
+                return cdp_err(CDP_ERR_STALE_TARGET_OR_SESSION, "STALE_TARGET_OR_SESSION: no active dev host process")
+            }
+            let fx_id = ctx.doc.str_val(ctx.doc.at(p, "fixtureId"))
+            let fx = match self.find_fixture_by_id(fx_id) {
+                Some(f) => f,
+                None => {
+                    return cdp_err(CDP_ERR_INVALID_REQUEST, "UNKNOWN_FIXTURE: fixture not registered in current worktree")
+                },
+            }
+            if fx.worktree_id != self.session.worktree_id() {
+                return cdp_err(
+                    CDP_ERR_CAPABILITY_UNSUPPORTED,
+                    "CROSS_WORKTREE_FIXTURE_FORBIDDEN: cannot enter fixture owned by another worktree",
+                )
+            }
+            let out = self.apply_fixture_internal(ctx.target_id, fx, "enter_fixture_reset")
+            if !out.ok {
+                return cdp_err(out.cdp_error_code, out.error_code + ": " + out.diagnostic)
+            }
+            return cdp_ok(format_reload_outcome_json(out))
+        }
+
+        if ctx.method == "KovaDev.refreshPreserveState" || ctx.method == "KovaDev.cleanRestart" {
+            if ctx.session_role != "controller" {
+                return cdp_err(CDP_ERR_CAPABILITY_UNSUPPORTED, "OBSERVER_READ_ONLY")
+            }
+            let cv_idx = ctx.doc.at(p, "compileVerified")
+            let sc_idx = ctx.doc.at(p, "stateSchemaCompatible")
+            let spec = DevArtifactUpdateSpec {
+                worktree_id: ctx.doc.str_val(ctx.doc.at(p, "worktreeId")),
+                application_run_id: ctx.doc.str_val(ctx.doc.at(p, "applicationRunId")),
+                source_revision: ctx.doc.str_val(ctx.doc.at(p, "sourceRevision")),
+                build_identity: ctx.doc.str_val(ctx.doc.at(p, "buildIdentity")),
+                resource_path: ctx.doc.str_val(ctx.doc.at(p, "resourcePath")),
+                compile_verified: !ctx.doc.is_bool(cv_idx) || ctx.doc.flag(cv_idx),
+                state_schema_compatible: !ctx.doc.is_bool(sc_idx) || ctx.doc.flag(sc_idx),
+                allow_reset_fallback: ctx.doc.flag(ctx.doc.at(p, "allowResetFallback")),
+                simulate_startup_failure: ctx.doc.flag(ctx.doc.at(p, "simulateStartupFailure")),
+            }
+            let out = if ctx.method == "KovaDev.cleanRestart" {
+                self.execute_clean_restart(spec, ctx.doc.str_val(ctx.doc.at(p, "fixtureId")))
+            } else {
+                self.execute_apply_update(spec)
+            }
+            if !out.ok {
+                return cdp_err(out.cdp_error_code, out.error_code + ": " + out.diagnostic)
+            }
+            return cdp_ok(format_reload_outcome_json(out))
+        }
+
+        if ctx.method == "KovaDev.getLastReloadOutcome" {
+            return cdp_ok(format_reload_outcome_json(self.last_reload_outcome))
+        }
+
+
+        return cdp_unhandled()
+    }
+}
