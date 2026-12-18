@@ -13,7 +13,6 @@ import scene_wire
 import scene_spring
 import scene_json_agent
 import std.mem.pinned_buffer.{PinnedBuffer}
-import std.collections.{Vec}
 import std.fmt.{fmt_u64}
 import std.text.{byte_at, byte_len}
 import x.pal.sys.{
@@ -31,7 +30,7 @@ struct SceneStorage {
     offsets: PinnedBuffer[u32],
     cursors: PinnedBuffer[u32],
     scratch: PinnedBuffer[u64],
-    ops: Vec[RenderPassOpC],
+    ops: PinnedBuffer[RenderPassOpC],
 }
 
 // Exported entry points check for null. The host owns a live scene until
@@ -46,6 +45,12 @@ fn scene_header(scene: usize) -> SceneCoreRaw {
 
 fn publish_header(scene: usize, st: SceneCoreRaw) -> void {
     unsafe { ptr_store[SceneCoreRaw](builtin.lossy_to[i64](scene), 0, st) }
+}
+
+fn free_pal_buf(ptr_val: usize) -> void {
+    if ptr_val != 0 {
+        unsafe { kova_pal_free(ptr_val) }
+    }
 }
 
 // C callers may omit individual results. A non-null destination must
@@ -402,7 +407,7 @@ impl SceneStorage {
         }
         stack.free()
 
-        st.pass_ops_ptr = unsafe { builtin.addr(self.ops.as_slice().as_ptr()) }
+        st.pass_ops_ptr = self.ops.ptr_addr()
         st.pass_ops_cap = builtin.lossy_to[u32](self.ops.capacity())
 
         // Build 16x16 CSR spatial grid
@@ -502,6 +507,60 @@ impl SceneStorage {
         self.header = st
         return st
     }
+
+    fn find_pass_op_self(self, node_id: u32, out_op: usize) -> bool {
+        let st = self.header
+        let mut i: u32 = 0
+        while i < st.pass_ops_len {
+            if (st.pass_node_ids.get(i as i64) ?? 0) == node_id {
+                if out_op != 0 {
+                    write_scene_output[RenderPassOpC](out_op, self.pass_op(i))
+                }
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    fn hit_test_self(
+        mut self,
+        vp: SceneRectC,
+        x: f32, y: f32,
+        out_op: usize, out_local_x: usize, out_local_y: usize,
+    ) -> u32 {
+        let st = self.rebuild_render_pass_and_grid(vp)
+
+        let mut begin: u32 = 0
+        let mut k = st.pass_ops_len
+        if st.grid_ready {
+            if !rect_contains(st.indexed_vp, x, y) { return 0 }
+            let gx = clamp_i32(builtin.lossy_to[i32]((x - st.indexed_vp.x) * ((builtin.lossy_to[f32](GRID_DIM)) / st.indexed_vp.w)), 0, GRID_DIM - 1)
+            let gy = clamp_i32(builtin.lossy_to[i32]((y - st.indexed_vp.y) * ((builtin.lossy_to[f32](GRID_DIM)) / st.indexed_vp.h)), 0, GRID_DIM - 1)
+            let cell = builtin.to[i64](gy * GRID_DIM + gx)
+            let offsets = self.offsets.as_slice()
+            begin = offsets[cell]
+            k = offsets[cell + 1]
+        }
+
+        // Both the grid and the fallback visit candidates in reverse paint order.
+        while k > begin {
+            k = k - 1
+            let idx = if st.grid_ready { st.grid_entries.get(k as i64) ?? 0 } else { k }
+            let op = self.pass_op(idx)
+            if op.visible == 0 || !rect_contains(op.clip_rect, x, y) || !rect_contains(op.world_bounds, x, y) {
+                continue
+            }
+            let (ok, lx, ly) = inverse_map_point_impl(op.world_transform, x, y)
+            if ok && rect_contains(op.local_bounds, lx, ly) {
+                write_scene_output[RenderPassOpC](out_op, op)
+                write_scene_output[f32](out_local_x, lx)
+                write_scene_output[f32](out_local_y, ly)
+                return op.node_id
+            }
+        }
+        return 0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -555,7 +614,7 @@ pub fn kova_scene_create(flags: u32) -> usize {
             offsets: move offsets,
             cursors: move cursors,
             scratch: move scratch,
-            ops: Vec[RenderPassOpC].new(),
+            ops: PinnedBuffer[RenderPassOpC].new(),
         }
     }
     return raw_ptr
@@ -578,7 +637,7 @@ impl SceneStorage {
         while p < self.pages.len() {
             let page = self.pages.as_slice()[p]
             if page != 0 {
-                unsafe { kova_pal_free(page) }
+                free_pal_buf(page)
                 self.pages.set(p, 0) catch { assert_msg(false, "scene buffer index out of bounds") }
             }
             p += 1
@@ -1057,7 +1116,7 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
             let copied_ptr = alloc_copy_bytes_nul(t_src, t_len)
 
             if node_is_editing(st, node) {
-                if node.deferred.text_ptr != 0 { unsafe { kova_pal_free(node.deferred.text_ptr) } }
+                free_pal_buf(node.deferred.text_ptr)
                 node.deferred = DeferredText {
                     pending: true,
                     text_ptr: copied_ptr,
@@ -1070,12 +1129,10 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
                     tabular_nums: tab,
                 }
             } else {
-                if node.deferred.text_ptr != 0 {
-                    unsafe { kova_pal_free(node.deferred.text_ptr) }
-                    node.deferred.text_ptr = 0
-                }
+                free_pal_buf(node.deferred.text_ptr)
+                node.deferred.text_ptr = 0
                 node.deferred.pending = false
-                if node.text_ptr != 0 { unsafe { kova_pal_free(node.text_ptr) } }
+                free_pal_buf(node.text_ptr)
                 node.text_ptr = copied_ptr
                 node.text_len = t_len
                 node.font_token = ftok
@@ -1105,7 +1162,7 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
             let n_end = read_le32(bytes, op_off.wrapping_add(8))
             let n_len = read_le32(bytes, op_off.wrapping_add(12))
             let n_src = if n_len > 0 { bytes.wrapping_add(len.wrapping_sub(n_end as usize)) } else { 0 }
-            if node.name_ptr != 0 { unsafe { kova_pal_free(node.name_ptr) } }
+            free_pal_buf(node.name_ptr)
             node.name_ptr = alloc_copy_bytes_nul(n_src, n_len)
             node.name_len = n_len
             let _ = st.nodes.set((slot - 1) as i64, node)
@@ -1116,7 +1173,7 @@ pub fn kova_scene_apply_mount_batch(scene: usize, bytes: usize, len: usize, out_
             let s_end = read_le32(bytes, op_off.wrapping_add(8))
             let s_cnt = read_le32(bytes, op_off.wrapping_add(12))
             let s_src = if s_cnt > 0 { bytes.wrapping_add(len.wrapping_sub(s_end as usize)) } else { 0 }
-            if node.spans_ptr != 0 { unsafe { kova_pal_free(node.spans_ptr) } }
+            free_pal_buf(node.spans_ptr)
             node.spans_ptr = alloc_copy_spans(s_src, s_cnt)
             node.span_count = s_cnt
             let _ = st.nodes.set((slot - 1) as i64, node)
@@ -1197,7 +1254,7 @@ pub fn kova_scene_flush_deferred_text(scene: usize) -> u32 {
         match st.nodes.get(i) {
             Some(mut n) => {
                 if n.alive && n.deferred.pending && !node_is_editing(st, n) {
-                    if n.text_ptr != 0 { unsafe { kova_pal_free(n.text_ptr) } }
+                    free_pal_buf(n.text_ptr)
                     n.text_ptr = n.deferred.text_ptr
                     n.text_len = n.deferred.text_len
                     n.font_token = n.deferred.font_token
@@ -1455,19 +1512,7 @@ pub fn kova_scene_build_render_pass(scene: usize, vx: f32, vy: f32, vw: f32, vh:
 @export
 pub fn kova_scene_find_pass_op(scene: usize, node_id: u32, out_op: usize) -> bool {
     if scene == 0 || node_id == 0 { return false }
-    let st = scene_header(scene)
-    let mut i: u32 = 0
-    while i < st.pass_ops_len {
-        if (st.pass_node_ids.get(i as i64) ?? 0) == node_id {
-            if out_op != 0 {
-                let op = unsafe { (*scene_storage(scene)).pass_op(i) }
-                write_scene_output[RenderPassOpC](out_op, op)
-            }
-            return true
-        }
-        i = i + 1
-    }
-    return false
+    return unsafe { (*scene_storage(scene)).find_pass_op_self(node_id, out_op) }
 }
 
 @io
@@ -1481,37 +1526,7 @@ pub fn kova_scene_hit_test(
     if scene == 0 || !is_finite_f32(x) || !is_finite_f32(y) { return 0 }
     let vp = SceneRectC { x: vx, y: vy, w: vw, h: vh }
     if !valid_rect_impl(vp) { return 0 }
-    let st = unsafe { (*scene_storage(scene)).rebuild_render_pass_and_grid(vp) }
-
-    let mut begin: u32 = 0
-    let mut k = st.pass_ops_len
-    if st.grid_ready {
-        if !rect_contains(st.indexed_vp, x, y) { return 0 }
-        let gx = clamp_i32(builtin.lossy_to[i32]((x - st.indexed_vp.x) * ((builtin.lossy_to[f32](GRID_DIM)) / st.indexed_vp.w)), 0, GRID_DIM - 1)
-        let gy = clamp_i32(builtin.lossy_to[i32]((y - st.indexed_vp.y) * ((builtin.lossy_to[f32](GRID_DIM)) / st.indexed_vp.h)), 0, GRID_DIM - 1)
-        let cell = builtin.to[i64](gy * GRID_DIM + gx)
-        let offsets = unsafe { (*scene_storage(scene)).offsets.as_slice() }
-        begin = offsets[cell]
-        k = offsets[cell + 1]
-    }
-
-    // Both the grid and the fallback visit candidates in reverse paint order.
-    while k > begin {
-        k = k - 1
-        let idx = if st.grid_ready { st.grid_entries.get(k as i64) ?? 0 } else { k }
-        let op = unsafe { (*scene_storage(scene)).pass_op(idx) }
-        if op.visible == 0 || !rect_contains(op.clip_rect, x, y) || !rect_contains(op.world_bounds, x, y) {
-            continue
-        }
-        let (ok, lx, ly) = inverse_map_point_impl(op.world_transform, x, y)
-        if ok && rect_contains(op.local_bounds, lx, ly) {
-            write_scene_output[RenderPassOpC](out_op, op)
-            write_scene_output[f32](out_local_x, lx)
-            write_scene_output[f32](out_local_y, ly)
-            return op.node_id
-        }
-    }
-    return 0
+    return unsafe { (*scene_storage(scene)).hit_test_self(vp, x, y, out_op, out_local_x, out_local_y) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1954,7 +1969,7 @@ pub fn kova_scene_agent_act_json(
     } else if action_s == "set_value" || action_s == "set_text" {
         let arg_val = extract_json_field(raw, "args")
         let new_ptr = alloc_cstr(arg_val)
-        if node.text_ptr != 0 { unsafe { kova_pal_free(node.text_ptr) } }
+        free_pal_buf(node.text_ptr)
         node.text_ptr = new_ptr
         node.text_len = builtin.lossy_to[u32](byte_len(arg_val))
         let _ = st.nodes.set((slot - 1) as i64, node)
