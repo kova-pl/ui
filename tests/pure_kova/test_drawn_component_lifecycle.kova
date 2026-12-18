@@ -58,6 +58,7 @@ import x.ui.drawn_component.{
     DrawnUnmountOutcome,
     SnapshotLayoutImpact,
     ViewportSizingMode,
+    dc_component_ids_equal,
 }
 import x.ui.hybrid.{Extent}
 import x.ui.paint.{Paint, Painter}
@@ -785,6 +786,275 @@ fn verify_nested_batch_and_effect_apply_deferral(mut write: WriteCtx) -> void {
     assert_msg(write.dispose_owner(owner), "RB_DISPOSE_OWNER")
 }
 
+fn build_measure_probe_spec(
+    sizing: ViewportSizingMode,
+    write_for_hook: WriteCtx,
+    unmount_counter_sig: SignalHandle,
+    fail_measure_sig: SignalHandle,
+) -> DrawnComponentSpec[EditorTestProps, EditorDomainState, EditorInternalLayout] {
+    let base = build_editor_spec(sizing, write_for_hook, unmount_counter_sig)
+    return DrawnComponentSpec[EditorTestProps, EditorDomainState, EditorInternalLayout] {
+        sizing_mode: base.sizing_mode,
+        init_domain: base.init_domain,
+        init_layout_cache: base.init_layout_cache,
+        on_props_updated: base.on_props_updated,
+        measure_external: |stage: DrawnStage, _p: EditorTestProps, _dom: EditorDomainState, limit: Extent| {
+            let deps = stage.record()
+            if (write_for_hook.peek_bool(fail_measure_sig) ?? false) {
+                return (move deps, Err("injected_measure_error"))
+            }
+            return (move deps, Ok(Extent {
+                width: if limit.width < 480 { limit.width } else { 480 },
+                height: if limit.height < 240 { limit.height } else { 240 },
+            }))
+        },
+        layout_internal: base.layout_internal,
+        paint_stage: base.paint_stage,
+        project_semantics: base.project_semantics,
+        compute_ime_geometry: base.compute_ime_geometry,
+        on_unmount: base.on_unmount,
+    }
+}
+
+/// Regression tests for `run_measure` constraint cache key validation and `evict_render_caches`
+/// sizing-mode invalidation:
+/// - Continuous shrink, expand, width-only change, height-only change, and same-limit cache hit;
+/// - Failed measurement preserves prior successful cache and does not poison `measured_limit`;
+/// - `evict_render_caches` keeps external measure cached on `FixedExternalViewport` while
+///   invalidating external layout (both pending and latched masks) on `IntrinsicContent`,
+///   preserving Props, DomainState, and component identity.
+fn verify_measure_limit_cache_and_eviction(mut write: WriteCtx, app: AppScopes) -> void {
+    let page_scope = app.open(app.root(), ScopeKind.Session) catch { assert(false); return }
+    let owners_baseline = write.active_owners()
+
+    let use_alt = write.create_bool(false)
+    let theme_a = write.create_i64(0x1e293bff)
+    let theme_b = write.create_i64(0x0f172aff)
+    let ax_sig = write.create_str("MeasureReady")
+    let ime_sig = write.create_f64(12.0)
+    let unmount_cnt_sig = write.create_i64(0)
+    let fail_measure_sig = write.create_bool(false)
+
+    let props0 = EditorTestProps {
+        use_alt_theme_sig: use_alt,
+        theme_a_sig: theme_a,
+        theme_b_sig: theme_b,
+        ax_status_sig: ax_sig,
+        ime_caret_x_sig: ime_sig,
+        inject_paint_failure: false,
+    }
+
+    // Part 1: FixedExternalViewport constraint transitions, failure preservation & eviction.
+    let mut comp_fixed = DrawnComponentInstance[EditorTestProps, EditorDomainState, EditorInternalLayout].mount(
+        app,
+        page_scope,
+        write,
+        UiKey.Text("measure-fixed-vp"),
+        10,
+        props0,
+        build_measure_probe_spec(
+            ViewportSizingMode.FixedExternalViewport,
+            write,
+            unmount_cnt_sig,
+            fail_measure_sig,
+        ),
+    ) catch { assert(false); return }
+
+    let fixed_id_before = comp_fixed.component_id()
+    let _ = comp_fixed.begin_frame_barrier(write, 1) catch { assert(false); return }
+
+    // Initial measure at (800, 600) -> natural (480, 240).
+    let m0 = comp_fixed.run_measure(write, Extent { width: 800, height: 600 }) catch { assert(false); return }
+    assert_msg(m0.width == 480 && m0.height == 240, "DC_MC_INIT_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 1 && comp_fixed.stats().measure_cache_hits == 0, "DC_MC_INIT_COUNTS")
+
+    // Same-limit hit -> measure_runs stays 1, measure_cache_hits becomes 1.
+    let m_hit0 = comp_fixed.run_measure(write, Extent { width: 800, height: 600 }) catch { assert(false); return }
+    assert_msg(m_hit0.width == 480 && m_hit0.height == 240, "DC_MC_SAME_HIT0_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 1 && comp_fixed.stats().measure_cache_hits == 1, "DC_MC_SAME_HIT0_COUNTS")
+
+    // Internal edit on FixedExternalViewport with same limit stays a fast cache hit.
+    let _ = comp_fixed.mutate_domain(write, |d: EditorDomainState| {
+        return (
+            EditorDomainState { user_edits: 13, unmount_counter_sig: d.unmount_counter_sig },
+            DRAWN_DIRTY_LAYOUT_INTERNAL | DRAWN_DIRTY_PAINT,
+        )
+    }) catch { assert(false); 0 }
+    let _ = comp_fixed.begin_frame_barrier(write, 2) catch { assert(false); return }
+    let m_hit1 = comp_fixed.run_measure(write, Extent { width: 800, height: 600 }) catch { assert(false); return }
+    assert_msg(m_hit1.width == 480 && m_hit1.height == 240, "DC_MC_FIXED_EDIT_HIT_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 1 && comp_fixed.stats().measure_cache_hits == 2, "DC_MC_FIXED_EDIT_HIT_COUNTS")
+
+    // Continuous shrink #1: (800, 600) -> (320, 200), result must not exceed new limit.
+    let m_s1 = comp_fixed.run_measure(write, Extent { width: 320, height: 200 }) catch { assert(false); return }
+    assert_msg(m_s1.width == 320 && m_s1.height == 200 && m_s1.width <= 320 && m_s1.height <= 200, "DC_MC_SHRINK1_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 2 && comp_fixed.stats().measure_cache_hits == 2, "DC_MC_SHRINK1_COUNTS")
+
+    // Continuous shrink #2: (320, 200) -> (180, 120), result must not exceed new limit.
+    let m_s2 = comp_fixed.run_measure(write, Extent { width: 180, height: 120 }) catch { assert(false); return }
+    assert_msg(m_s2.width == 180 && m_s2.height == 120 && m_s2.width <= 180 && m_s2.height <= 120, "DC_MC_SHRINK2_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 3 && comp_fixed.stats().measure_cache_hits == 2, "DC_MC_SHRINK2_COUNTS")
+
+    // Same-limit hit after shrink.
+    let m_s2_hit = comp_fixed.run_measure(write, Extent { width: 180, height: 120 }) catch { assert(false); return }
+    assert_msg(m_s2_hit.width == 180 && m_s2_hit.height == 120, "DC_MC_SHRINK2_HIT_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 3 && comp_fixed.stats().measure_cache_hits == 3, "DC_MC_SHRINK2_HIT_COUNTS")
+
+    // Expand #1: (180, 120) -> (400, 220).
+    let m_e1 = comp_fixed.run_measure(write, Extent { width: 400, height: 220 }) catch { assert(false); return }
+    assert_msg(m_e1.width == 400 && m_e1.height == 220, "DC_MC_EXPAND1_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 4 && comp_fixed.stats().measure_cache_hits == 3, "DC_MC_EXPAND1_COUNTS")
+
+    // Expand #2: (400, 220) -> (800, 600).
+    let m_e2 = comp_fixed.run_measure(write, Extent { width: 800, height: 600 }) catch { assert(false); return }
+    assert_msg(m_e2.width == 480 && m_e2.height == 240, "DC_MC_EXPAND2_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 5 && comp_fixed.stats().measure_cache_hits == 3, "DC_MC_EXPAND2_COUNTS")
+
+    // Width-only change: (800, 600) -> (300, 600).
+    let m_w = comp_fixed.run_measure(write, Extent { width: 300, height: 600 }) catch { assert(false); return }
+    assert_msg(m_w.width == 300 && m_w.height == 240 && m_w.width <= 300, "DC_MC_WIDTH_ONLY_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 6 && comp_fixed.stats().measure_cache_hits == 3, "DC_MC_WIDTH_ONLY_COUNTS")
+
+    // Same-limit hit after width-only change.
+    let m_w_hit = comp_fixed.run_measure(write, Extent { width: 300, height: 600 }) catch { assert(false); return }
+    assert_msg(m_w_hit.width == 300 && m_w_hit.height == 240, "DC_MC_WIDTH_ONLY_HIT_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 6 && comp_fixed.stats().measure_cache_hits == 4, "DC_MC_WIDTH_ONLY_HIT_COUNTS")
+
+    // Height-only change: (300, 600) -> (300, 150).
+    let m_h = comp_fixed.run_measure(write, Extent { width: 300, height: 150 }) catch { assert(false); return }
+    assert_msg(m_h.width == 300 && m_h.height == 150 && m_h.height <= 150, "DC_MC_HEIGHT_ONLY_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 7 && comp_fixed.stats().measure_cache_hits == 4, "DC_MC_HEIGHT_ONLY_COUNTS")
+
+    // Same-limit hit after height-only change.
+    let m_h_hit = comp_fixed.run_measure(write, Extent { width: 300, height: 150 }) catch { assert(false); return }
+    assert_msg(m_h_hit.width == 300 && m_h_hit.height == 150, "DC_MC_HEIGHT_ONLY_HIT_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 7 && comp_fixed.stats().measure_cache_hits == 5, "DC_MC_HEIGHT_ONLY_HIT_COUNTS")
+
+    // Failed measure under new limit (200, 100) must NOT poison previous successful cache (300, 150).
+    let _ = write.set_bool(fail_measure_sig, true)
+    assert_msg(comp_fixed.run_measure(write, Extent { width: 200, height: 100 }).is_err(), "DC_MC_FAIL_NEW_LIMIT_ERR")
+    assert_msg(
+        comp_fixed.stats().stage_failures == 1 &&
+        comp_fixed.stats().measure_runs == 7 &&
+        comp_fixed.stats().measure_cache_hits == 5,
+        "DC_MC_FAIL_NO_RUN_NO_HIT",
+    )
+
+    // Prior successful limit (300, 150) still hits cache cleanly even while failure injection is enabled.
+    let m_prev_ok = comp_fixed.run_measure(write, Extent { width: 300, height: 150 }) catch { assert(false); return }
+    assert_msg(m_prev_ok.width == 300 && m_prev_ok.height == 150, "DC_MC_PREV_CACHE_PRESERVED_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 7 && comp_fixed.stats().measure_cache_hits == 6, "DC_MC_PREV_CACHE_PRESERVED_COUNTS")
+
+    // Once failure clears, retrying (200, 100) misses cache and commits the new limit.
+    let _ = write.set_bool(fail_measure_sig, false)
+    let m_rec = comp_fixed.run_measure(write, Extent { width: 200, height: 100 }) catch { assert(false); return }
+    assert_msg(m_rec.width == 200 && m_rec.height == 100, "DC_MC_RECOVER_NEW_LIMIT_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 8 && comp_fixed.stats().measure_cache_hits == 6, "DC_MC_RECOVER_NEW_LIMIT_COUNTS")
+
+    // Eviction on FixedExternalViewport: clears render caches without setting DRAWN_DIRTY_LAYOUT_EXTERNAL.
+    assert_msg(comp_fixed.run_place_and_internal_layout(write, m_rec).is_ok(), "DC_MC_FIXED_PLACE")
+    assert_msg((comp_fixed.run_paint(write) catch { 0 }) > 0, "DC_MC_FIXED_PAINT")
+    assert_msg(comp_fixed.evict_render_caches().is_ok(), "DC_MC_FIXED_EVICT")
+    let st_fixed_evict = comp_fixed.stats()
+    assert_msg(st_fixed_evict.retained_tape_bytes == 0, "DC_MC_FIXED_EVICT_CLEARS_TAPE")
+    assert_msg((st_fixed_evict.pending_dirty_mask & DRAWN_DIRTY_LAYOUT_EXTERNAL) == 0, "DC_MC_FIXED_EVICT_PENDING_NO_EXT")
+    assert_msg((st_fixed_evict.latched_dirty_mask & DRAWN_DIRTY_LAYOUT_EXTERNAL) == 0, "DC_MC_FIXED_EVICT_LATCHED_NO_EXT")
+    assert_msg((st_fixed_evict.pending_dirty_mask & DRAWN_DIRTY_LAYOUT_INTERNAL) != 0, "DC_MC_FIXED_EVICT_PENDING_INT")
+    assert_msg((st_fixed_evict.latched_dirty_mask & DRAWN_DIRTY_LAYOUT_INTERNAL) != 0, "DC_MC_FIXED_EVICT_LATCHED_INT")
+    let fixed_key_ok = match comp_fixed.key() { .Text(k) => k == "measure-fixed-vp", _ => false }
+    assert_msg(
+        comp_fixed.domain_state().user_edits == 13 &&
+        (write.peek_i64(comp_fixed.props().theme_a_sig) ?? 0) == 0x1e293bff &&
+        comp_fixed.mount_generation() == 10 &&
+        fixed_key_ok &&
+        dc_component_ids_equal(comp_fixed.component_id(), fixed_id_before),
+        "DC_MC_FIXED_EVICT_PRESERVES_STATE_AND_IDENTITY",
+    )
+
+    let _ = comp_fixed.begin_frame_barrier(write, 3) catch { assert(false); return }
+    let m_fixed_post_evict = comp_fixed.run_measure(write, Extent { width: 200, height: 100 }) catch { assert(false); return }
+    assert_msg(m_fixed_post_evict.width == 200 && m_fixed_post_evict.height == 100, "DC_MC_FIXED_POST_EVICT_HIT_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 8 && comp_fixed.stats().measure_cache_hits == 7, "DC_MC_FIXED_POST_EVICT_HIT_COUNTS")
+
+    let m_fixed_post_evict_resize = comp_fixed.run_measure(write, Extent { width: 160, height: 100 }) catch { assert(false); return }
+    assert_msg(m_fixed_post_evict_resize.width == 160 && m_fixed_post_evict_resize.height == 100, "DC_MC_FIXED_POST_EVICT_RESIZE_EXTENT")
+    assert_msg(comp_fixed.stats().measure_runs == 9 && comp_fixed.stats().measure_cache_hits == 7, "DC_MC_FIXED_POST_EVICT_RESIZE_COUNTS")
+
+    assert_msg(comp_fixed.unmount(write).is_ok(), "DC_MC_UNMOUNT_FIXED")
+    comp_fixed.destroy()
+
+    // Part 2: IntrinsicContent eviction invalidates external layout on both pending & latched masks.
+    let mut comp_intrinsic = DrawnComponentInstance[EditorTestProps, EditorDomainState, EditorInternalLayout].mount(
+        app,
+        page_scope,
+        write,
+        UiKey.Text("measure-intrinsic"),
+        20,
+        props0,
+        build_measure_probe_spec(
+            ViewportSizingMode.IntrinsicContent,
+            write,
+            unmount_cnt_sig,
+            fail_measure_sig,
+        ),
+    ) catch { assert(false); return }
+
+    let intrinsic_id_before = comp_intrinsic.component_id()
+    let _ = comp_intrinsic.begin_frame_barrier(write, 1) catch { assert(false); return }
+    let mi0 = comp_intrinsic.run_measure(write, Extent { width: 600, height: 400 }) catch { assert(false); return }
+    assert_msg(mi0.width == 480 && mi0.height == 240, "DC_MC_INTRINSIC_INIT_EXTENT")
+    assert_msg(comp_intrinsic.stats().measure_runs == 1 && comp_intrinsic.stats().measure_cache_hits == 0, "DC_MC_INTRINSIC_INIT_COUNTS")
+
+    let mi_hit = comp_intrinsic.run_measure(write, Extent { width: 600, height: 400 }) catch { assert(false); return }
+    assert_msg(mi_hit.width == 480 && mi_hit.height == 240, "DC_MC_INTRINSIC_HIT_EXTENT")
+    assert_msg(comp_intrinsic.stats().measure_runs == 1 && comp_intrinsic.stats().measure_cache_hits == 1, "DC_MC_INTRINSIC_HIT_COUNTS")
+
+    assert_msg(comp_intrinsic.run_place_and_internal_layout(write, mi0).is_ok(), "DC_MC_INTRINSIC_PLACE")
+    assert_msg((comp_intrinsic.run_paint(write) catch { 0 }) > 0, "DC_MC_INTRINSIC_PAINT")
+    let _ = comp_intrinsic.mutate_domain(write, |d: EditorDomainState| {
+        return (
+            EditorDomainState { user_edits: 21, unmount_counter_sig: d.unmount_counter_sig },
+            DRAWN_DIRTY_PAINT,
+        )
+    }) catch { assert(false); 0 }
+
+    assert_msg(comp_intrinsic.evict_render_caches().is_ok(), "DC_MC_INTRINSIC_EVICT")
+    let st_int_evict = comp_intrinsic.stats()
+    assert_msg(st_int_evict.retained_tape_bytes == 0, "DC_MC_INTRINSIC_EVICT_CLEARS_TAPE")
+    assert_msg((st_int_evict.pending_dirty_mask & DRAWN_DIRTY_LAYOUT_EXTERNAL) != 0, "DC_MC_INTRINSIC_EVICT_PENDING_EXT")
+    assert_msg((st_int_evict.latched_dirty_mask & DRAWN_DIRTY_LAYOUT_EXTERNAL) != 0, "DC_MC_INTRINSIC_EVICT_LATCHED_EXT")
+    assert_msg((st_int_evict.pending_dirty_mask & DRAWN_DIRTY_LAYOUT_INTERNAL) != 0, "DC_MC_INTRINSIC_EVICT_PENDING_INT")
+    assert_msg((st_int_evict.latched_dirty_mask & DRAWN_DIRTY_LAYOUT_INTERNAL) != 0, "DC_MC_INTRINSIC_EVICT_LATCHED_INT")
+    let intrinsic_key_ok = match comp_intrinsic.key() { .Text(k) => k == "measure-intrinsic", _ => false }
+    assert_msg(
+        comp_intrinsic.domain_state().user_edits == 21 &&
+        (write.peek_i64(comp_intrinsic.props().theme_a_sig) ?? 0) == 0x1e293bff &&
+        comp_intrinsic.mount_generation() == 20 &&
+        intrinsic_key_ok &&
+        dc_component_ids_equal(comp_intrinsic.component_id(), intrinsic_id_before),
+        "DC_MC_INTRINSIC_EVICT_PRESERVES_STATE_AND_IDENTITY",
+    )
+
+    let d_int2 = comp_intrinsic.begin_frame_barrier(write, 2) catch { assert(false); return }
+    assert_msg((d_int2 & DRAWN_DIRTY_LAYOUT_EXTERNAL) != 0, "DC_MC_INTRINSIC_BARRIER_HAS_EXT")
+    // Same limit (600, 400) MUST re-measure after eviction on IntrinsicContent!
+    let mi_post_evict = comp_intrinsic.run_measure(write, Extent { width: 600, height: 400 }) catch { assert(false); return }
+    assert_msg(mi_post_evict.width == 480 && mi_post_evict.height == 240, "DC_MC_INTRINSIC_POST_EVICT_EXTENT")
+    assert_msg(comp_intrinsic.stats().measure_runs == 2 && comp_intrinsic.stats().measure_cache_hits == 1, "DC_MC_INTRINSIC_POST_EVICT_MISS")
+
+    // Subsequent same-limit measure after clean re-measure hits cache again.
+    let mi_post_hit = comp_intrinsic.run_measure(write, Extent { width: 600, height: 400 }) catch { assert(false); return }
+    assert_msg(mi_post_hit.width == 480 && mi_post_hit.height == 240, "DC_MC_INTRINSIC_POST_HIT_EXTENT")
+    assert_msg(comp_intrinsic.stats().measure_runs == 2 && comp_intrinsic.stats().measure_cache_hits == 2, "DC_MC_INTRINSIC_POST_HIT_COUNTS")
+
+    assert_msg(comp_intrinsic.unmount(write).is_ok(), "DC_MC_UNMOUNT_INTRINSIC")
+    comp_intrinsic.destroy()
+
+    assert_msg(write.active_owners() == owners_baseline, "DC_MC_ZERO_OWNER_LEAK")
+    assert_msg(app.close(page_scope), "DC_MC_CLOSE_PAGE")
+    assert_msg(app.retire(page_scope).is_ok(), "DC_MC_RETIRE_PAGE")
+}
+
 fn main() -> void {
     let app = AppScopes.create(64, 32) catch { assert(false); return }
     let mut graph = ReactiveGraph.create()
@@ -792,6 +1062,7 @@ fn main() -> void {
         verify_drawn_component_lifecycle(w, app)
         verify_m2_single_owner_store_and_deferred_reclaim(w, app)
         verify_nested_batch_and_effect_apply_deferral(w)
+        verify_measure_limit_cache_and_eviction(w, app)
     })
     graph.destroy()
     assert_msg(app.close(app.root()), "DC_CLOSE_ROOT")
