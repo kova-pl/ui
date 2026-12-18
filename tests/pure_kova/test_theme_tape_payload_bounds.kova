@@ -1,0 +1,499 @@
+//! Standalone regression suite for RenderTape variable-length payload preservation
+//! and overflow-safe bounds validation in `x.ui.theme` (`R4-02`).
+
+package tests.pure_kova.test_theme_tape_payload_bounds
+
+import std.bytes.{Bytes}
+import x.infra.render.tape.{
+    OP_BEGIN_PATH, OP_DRAW_BITMAP, OP_DRAW_PARAGRAPH_SPAN, OP_DRAW_TEXT, OP_FILL_COLOR,
+    OP_STROKE_COLOR, TapeError, encode_literal_word, encode_slot_word,
+    tape_emit_fill_color_slot, tape_emit_op, tape_emit_op_flags, tape_emit_stroke_color_slot,
+    tape_has_color_token_flag, tape_push_u32, tape_read_u32_slice,
+}
+import x.ui.{ColorToken, ThemePalette}
+import x.ui.theme.{
+    resolve_tape_for_theme, resolve_tape_for_theme_into, tape_contains_symbolic_color_tokens,
+    tape_symbolic_color_slot_count,
+}
+
+fn pack_rgba_f32(r: f32, g: f32, b: f32, a: f32) -> u32 {
+    let clamp_byte = |v: f32| -> u32 {
+        let z: f32 = 0.0
+        let one: f32 = 1.0
+        let clamped: f32 = if v <= z { z } else if v >= one { one } else { v }
+        return builtin.lossy_to[u32](clamped * 255.0 + 0.5) & 255
+    }
+    return (clamp_byte(r) << 24) | (clamp_byte(g) << 16) | (clamp_byte(b) << 8) | clamp_byte(a)
+}
+
+@io
+fn emit_paragraph_span(mut buf: Bytes, x: u64, y: u64, payload: []u8) -> void {
+    let args: [6]u64 = [
+        x, y,
+        encode_literal_word(0.25), encode_literal_word(0.5),
+        encode_literal_word(0.75), encode_literal_word(1.0),
+    ]
+    assert_msg(tape_emit_op_flags(mut buf, OP_DRAW_PARAGRAPH_SPAN, 0, args[0..6]).is_ok(), "emit paragraph header")
+    assert_msg(tape_push_u32(mut buf, builtin.lossy_to[u32](payload.len())).is_ok(), "emit paragraph blen")
+    if payload.len() > 0 {
+        buf.append_bytes(payload) catch { assert_msg(false, "append paragraph payload"); return }
+    }
+}
+
+@io
+fn emit_draw_text(mut buf: Bytes, x: u64, y: u64, size: u64, text: []u8, family: []u8) -> void {
+    let args: [3]u64 = [x, y, size]
+    assert_msg(tape_emit_op_flags(mut buf, OP_DRAW_TEXT, 1, args[0..3]).is_ok(), "emit draw_text header")
+    assert_msg(tape_push_u32(mut buf, builtin.lossy_to[u32](text.len())).is_ok(), "emit draw_text tlen")
+    assert_msg(tape_push_u32(mut buf, builtin.lossy_to[u32](family.len())).is_ok(), "emit draw_text flen")
+    if text.len() > 0 {
+        buf.append_bytes(text) catch { assert_msg(false, "append draw_text text"); return }
+    }
+    if family.len() > 0 {
+        buf.append_bytes(family) catch { assert_msg(false, "append draw_text family"); return }
+    }
+}
+
+@io
+fn emit_draw_bitmap(mut buf: Bytes, bw: u32, bh: u32, pixels: []u8) -> void {
+    let args: [4]u64 = [
+        encode_literal_word(10.0), encode_literal_word(20.0),
+        encode_literal_word(32.0), encode_literal_word(16.0),
+    ]
+    assert_msg(tape_emit_op_flags(mut buf, OP_DRAW_BITMAP, 0, args[0..4]).is_ok(), "emit draw_bitmap header")
+    assert_msg(tape_push_u32(mut buf, bw).is_ok(), "emit draw_bitmap bw")
+    assert_msg(tape_push_u32(mut buf, bh).is_ok(), "emit draw_bitmap bh")
+    if pixels.len() > 0 {
+        buf.append_bytes(pixels) catch { assert_msg(false, "append draw_bitmap pixels"); return }
+    }
+}
+
+fn assert_slice_eq(actual: []u8, expected: []u8, label: String) -> void {
+    assert_msg(actual.len() == expected.len(), label + ": length mismatch")
+    let mut i: i64 = 0
+    while i < expected.len() {
+        assert_msg(actual[i] == expected[i], label + ": byte mismatch")
+        i = i + 1
+    }
+}
+
+@io
+fn assert_both_invalid_tape(tape: []u8, label: String) -> void {
+    let empty_slots: [0]f32 = []
+    match resolve_tape_for_theme(tape, empty_slots[0..0], ThemePalette.Light) {
+        Err(TapeError.InvalidTape) => {},
+        _ => assert_msg(false, label + ": resolve_tape_for_theme(Light) must return InvalidTape"),
+    }
+    match resolve_tape_for_theme(tape, empty_slots[0..0], ThemePalette.Dark) {
+        Err(TapeError.InvalidTape) => {},
+        _ => assert_msg(false, label + ": resolve_tape_for_theme(Dark) must return InvalidTape"),
+    }
+    let mut dst = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc dst"); return }
+    match resolve_tape_for_theme_into(tape, mut dst, empty_slots[0..0], ThemePalette.Light) {
+        Err(TapeError.InvalidTape) => {},
+        _ => assert_msg(false, label + ": resolve_tape_for_theme_into must return InvalidTape"),
+    }
+    match tape_symbolic_color_slot_count(tape) {
+        Err(TapeError.InvalidTape) => {},
+        _ => assert_msg(false, label + ": tape_symbolic_color_slot_count must return InvalidTape"),
+    }
+    match tape_contains_symbolic_color_tokens(tape) {
+        Err(TapeError.InvalidTape) => {},
+        _ => assert_msg(false, label + ": tape_contains_symbolic_color_tokens must return InvalidTape"),
+    }
+}
+
+fn read_u32_or_fail(s: []u8, pos: i64, label: String) -> u32 {
+    let v = tape_read_u32_slice(s, pos) catch {
+        assert_msg(false, label)
+        return 0
+    }
+    return v
+}
+
+@io
+fn test_paragraph_span_then_fill_color_token() -> void {
+    let mut raw = Bytes.try_with_capacity(128) catch { assert_msg(false, "alloc raw"); return }
+    // Outline payload bytes intentionally include values that look like color-token headers if misparsed.
+    let outline: [13]u8 = [
+        0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x80, 0x41,
+        0x10, 0x01, 0x00, 0x10, 0x03,
+    ]
+    emit_paragraph_span(mut raw, encode_slot_word(1), encode_literal_word(12.5), outline[0..13])
+    assert_msg(tape_emit_fill_color_slot(mut raw, ColorToken.Accent.slot()).is_ok(), "emit fill token")
+
+    let cnt = tape_symbolic_color_slot_count(raw.as_slice()) catch {
+        assert_msg(false, "slot count failed"); return
+    }
+    assert_eq(cnt, builtin.lossy_to[u32](1))
+    let has_tok = tape_contains_symbolic_color_tokens(raw.as_slice()) catch {
+        assert_msg(false, "contains tokens failed"); return
+    }
+    assert_msg(has_tok, "must detect trailing fill color token after paragraph")
+
+    let anim_slots: [1]f32 = [42.25]
+    let light_out = resolve_tape_for_theme(raw.as_slice(), anim_slots[0..1], ThemePalette.Light) catch {
+        assert_msg(false, "resolve Light failed"); return
+    }
+    let dark_out = resolve_tape_for_theme(raw.as_slice(), anim_slots[0..1], ThemePalette.Dark) catch {
+        assert_msg(false, "resolve Dark failed"); return
+    }
+
+    // Verify Light output layout, animated arg resolution, exact outline bytes, and expanded color token.
+    let ls = light_out.as_slice()
+    let mut pos: i64 = 0
+    let hdr0 = read_u32_or_fail(ls, pos, "light hdr0")
+    pos = pos + 4
+    assert_eq(hdr0 & 255, OP_DRAW_PARAGRAPH_SPAN)
+    assert_eq((hdr0 >> 8) & 255, builtin.lossy_to[u32](6))
+    assert_eq((hdr0 >> 16) & 255, builtin.lossy_to[u32](0))
+    let x_resolved = builtin.bitcast[f32](read_u32_or_fail(ls, pos, "light x"))
+    assert_msg(x_resolved == 42.25, "animated x slot on paragraph must resolve")
+    pos = pos + 24
+    let blen = read_u32_or_fail(ls, pos, "light blen")
+    pos = pos + 4
+    assert_eq(blen, builtin.lossy_to[u32](13))
+    assert_slice_eq(ls[pos..pos + 13], outline[0..13], "light paragraph outline")
+    pos = pos + 13
+
+    let hdr1 = read_u32_or_fail(ls, pos, "light hdr1")
+    pos = pos + 4
+    assert_eq(hdr1 & 255, OP_FILL_COLOR)
+    assert_eq((hdr1 >> 8) & 255, builtin.lossy_to[u32](4))
+    assert_msg(!tape_has_color_token_flag((hdr1 >> 24) & 255), "color token flag cleared")
+    let lr = builtin.bitcast[f32](read_u32_or_fail(ls, pos, "lr"))
+    let lg = builtin.bitcast[f32](read_u32_or_fail(ls, pos + 4, "lg"))
+    let lb = builtin.bitcast[f32](read_u32_or_fail(ls, pos + 8, "lb"))
+    let la = builtin.bitcast[f32](read_u32_or_fail(ls, pos + 12, "la"))
+    pos = pos + 16
+    assert_eq(pos, ls.len())
+    assert_eq(pack_rgba_f32(lr, lg, lb, la), ColorToken.Accent.resolve(ThemePalette.Light))
+
+    // Verify Dark output preserves outline bytes and expands Accent to Dark palette.
+    let ds = dark_out.as_slice()
+    assert_eq(ds.len(), ls.len())
+    assert_slice_eq(ds[32..45], outline[0..13], "dark paragraph outline")
+    let dr = builtin.bitcast[f32](read_u32_or_fail(ds, 49, "dr"))
+    let dg = builtin.bitcast[f32](read_u32_or_fail(ds, 53, "dg"))
+    let db = builtin.bitcast[f32](read_u32_or_fail(ds, 57, "db"))
+    let da = builtin.bitcast[f32](read_u32_or_fail(ds, 61, "da"))
+    assert_eq(pack_rgba_f32(dr, dg, db, da), ColorToken.Accent.resolve(ThemePalette.Dark))
+}
+
+@io
+fn test_consecutive_paragraphs_and_empty_paragraph() -> void {
+    let mut raw = Bytes.try_with_capacity(256) catch { assert_msg(false, "alloc raw"); return }
+    let p1: [10]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let p2: [0]u8 = []
+    let p3: [7]u8 = [0xfe, 0xed, 0xfa, 0xce, 0x11, 0x22, 0x33]
+    let p4: [1]u8 = [0x03]
+
+    emit_paragraph_span(mut raw, encode_literal_word(1.0), encode_literal_word(2.0), p1[0..10])
+    emit_paragraph_span(mut raw, encode_literal_word(3.0), encode_literal_word(4.0), p2[0..0])
+    emit_paragraph_span(mut raw, encode_literal_word(5.0), encode_literal_word(6.0), p3[0..7])
+    assert_msg(tape_emit_stroke_color_slot(mut raw, ColorToken.BorderSubtle.slot()).is_ok(), "emit stroke token")
+    emit_paragraph_span(mut raw, encode_literal_word(7.0), encode_literal_word(8.0), p4[0..1])
+    assert_msg(tape_emit_fill_color_slot(mut raw, ColorToken.Danger.slot()).is_ok(), "emit fill token")
+
+    let cnt = tape_symbolic_color_slot_count(raw.as_slice()) catch {
+        assert_msg(false, "consecutive paragraph slot count failed"); return
+    }
+    assert_eq(cnt, builtin.lossy_to[u32](2))
+
+    let empty_slots: [0]f32 = []
+    let resolved = resolve_tape_for_theme(raw.as_slice(), empty_slots[0..0], ThemePalette.Dark) catch {
+        assert_msg(false, "consecutive paragraph resolve failed"); return
+    }
+    let s = resolved.as_slice()
+    let mut pos: i64 = 0
+
+    // Paragraph 1 (10 bytes)
+    assert_eq(read_u32_or_fail(s, pos, "p1 hdr") & 255, OP_DRAW_PARAGRAPH_SPAN)
+    pos = pos + 28
+    assert_eq(read_u32_or_fail(s, pos, "p1 blen"), builtin.lossy_to[u32](10))
+    pos = pos + 4
+    assert_slice_eq(s[pos..pos + 10], p1[0..10], "p1 bytes")
+    pos = pos + 10
+
+    // Paragraph 2 (empty: 0 bytes)
+    assert_eq(read_u32_or_fail(s, pos, "p2 hdr") & 255, OP_DRAW_PARAGRAPH_SPAN)
+    pos = pos + 28
+    assert_eq(read_u32_or_fail(s, pos, "p2 blen"), builtin.lossy_to[u32](0))
+    pos = pos + 4
+
+    // Paragraph 3 (7 bytes)
+    assert_eq(read_u32_or_fail(s, pos, "p3 hdr") & 255, OP_DRAW_PARAGRAPH_SPAN)
+    pos = pos + 28
+    assert_eq(read_u32_or_fail(s, pos, "p3 blen"), builtin.lossy_to[u32](7))
+    pos = pos + 4
+    assert_slice_eq(s[pos..pos + 7], p3[0..7], "p3 bytes")
+    pos = pos + 7
+
+    // Stroke color token expanded
+    let shdr = read_u32_or_fail(s, pos, "stroke hdr")
+    pos = pos + 4
+    assert_eq(shdr & 255, OP_STROKE_COLOR)
+    assert_eq((shdr >> 8) & 255, builtin.lossy_to[u32](4))
+    let sr = builtin.bitcast[f32](read_u32_or_fail(s, pos, "sr"))
+    let sg = builtin.bitcast[f32](read_u32_or_fail(s, pos + 4, "sg"))
+    let sb = builtin.bitcast[f32](read_u32_or_fail(s, pos + 8, "sb"))
+    let sa = builtin.bitcast[f32](read_u32_or_fail(s, pos + 12, "sa"))
+    assert_eq(pack_rgba_f32(sr, sg, sb, sa), ColorToken.BorderSubtle.resolve(ThemePalette.Dark))
+    pos = pos + 16
+
+    // Paragraph 4 (1 byte)
+    assert_eq(read_u32_or_fail(s, pos, "p4 hdr") & 255, OP_DRAW_PARAGRAPH_SPAN)
+    pos = pos + 28
+    assert_eq(read_u32_or_fail(s, pos, "p4 blen"), builtin.lossy_to[u32](1))
+    pos = pos + 4
+    assert_slice_eq(s[pos..pos + 1], p4[0..1], "p4 bytes")
+    pos = pos + 1
+
+    // Fill color token expanded
+    let fhdr = read_u32_or_fail(s, pos, "fill hdr")
+    pos = pos + 4
+    assert_eq(fhdr & 255, OP_FILL_COLOR)
+    assert_eq((fhdr >> 8) & 255, builtin.lossy_to[u32](4))
+    let fr = builtin.bitcast[f32](read_u32_or_fail(s, pos, "fr"))
+    let fg = builtin.bitcast[f32](read_u32_or_fail(s, pos + 4, "fg"))
+    let fb = builtin.bitcast[f32](read_u32_or_fail(s, pos + 8, "fb"))
+    let fa = builtin.bitcast[f32](read_u32_or_fail(s, pos + 12, "fa"))
+    assert_eq(pack_rgba_f32(fr, fg, fb, fa), ColorToken.Danger.resolve(ThemePalette.Dark))
+    pos = pos + 16
+    assert_eq(pos, s.len())
+
+    // Standalone empty paragraph at EOF is valid with 0 symbolic color tokens.
+    let mut only_empty = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc only_empty"); return }
+    emit_paragraph_span(mut only_empty, encode_literal_word(0.0), encode_literal_word(0.0), p2[0..0])
+    let empty_cnt = tape_symbolic_color_slot_count(only_empty.as_slice()) catch {
+        assert_msg(false, "only_empty slot count failed"); return
+    }
+    assert_eq(empty_cnt, builtin.lossy_to[u32](0))
+    let empty_res = resolve_tape_for_theme(only_empty.as_slice(), empty_slots[0..0], ThemePalette.Light) catch {
+        assert_msg(false, "only_empty resolve failed"); return
+    }
+    assert_slice_eq(empty_res.as_slice(), only_empty.as_slice(), "only_empty roundtrip")
+}
+
+@io
+fn test_text_and_bitmap_regression() -> void {
+    let mut raw = Bytes.try_with_capacity(128) catch { assert_msg(false, "alloc raw"); return }
+    let text_bytes: [5]u8 = [72, 101, 108, 108, 111] // "Hello"
+    let fam_bytes: [5]u8 = [73, 110, 116, 101, 114]  // "Inter"
+    let bmp_pixels: [8]u8 = [255, 0, 128, 255, 16, 32, 64, 255]
+
+    emit_draw_text(
+        mut raw,
+        encode_literal_word(12.0),
+        encode_literal_word(24.0),
+        encode_slot_word(1),
+        text_bytes[0..5],
+        fam_bytes[0..5],
+    )
+    emit_draw_bitmap(mut raw, builtin.lossy_to[u32](2), builtin.lossy_to[u32](1), bmp_pixels[0..8])
+    assert_msg(tape_emit_fill_color_slot(mut raw, ColorToken.Success.slot()).is_ok(), "emit success token")
+
+    let cnt = tape_symbolic_color_slot_count(raw.as_slice()) catch {
+        assert_msg(false, "text+bitmap slot count failed"); return
+    }
+    assert_eq(cnt, builtin.lossy_to[u32](1))
+
+    let anim_slots: [1]f32 = [18.0]
+    let resolved = resolve_tape_for_theme(raw.as_slice(), anim_slots[0..1], ThemePalette.Light) catch {
+        assert_msg(false, "text+bitmap resolve failed"); return
+    }
+    let s = resolved.as_slice()
+    let mut pos: i64 = 0
+
+    // OP_DRAW_TEXT: header(4) + 3 args(12) + tlen(4) + flen(4) + text(5) + fam(5) = 34
+    let thdr = read_u32_or_fail(s, pos, "text hdr")
+    pos = pos + 4
+    assert_eq(thdr & 255, OP_DRAW_TEXT)
+    assert_eq((thdr >> 8) & 255, builtin.lossy_to[u32](3))
+    assert_eq((thdr >> 24) & 255, builtin.lossy_to[u32](1))
+    let resolved_sz = builtin.bitcast[f32](read_u32_or_fail(s, pos + 8, "text size"))
+    assert_msg(resolved_sz == 18.0, "animated text size must resolve")
+    pos = pos + 12
+    assert_eq(read_u32_or_fail(s, pos, "tlen"), builtin.lossy_to[u32](5))
+    assert_eq(read_u32_or_fail(s, pos + 4, "flen"), builtin.lossy_to[u32](5))
+    pos = pos + 8
+    assert_slice_eq(s[pos..pos + 5], text_bytes[0..5], "text payload")
+    pos = pos + 5
+    assert_slice_eq(s[pos..pos + 5], fam_bytes[0..5], "family payload")
+    pos = pos + 5
+
+    // OP_DRAW_BITMAP: header(4) + 4 args(16) + bw(4) + bh(4) + pixels(8) = 36
+    let bhdr = read_u32_or_fail(s, pos, "bitmap hdr")
+    pos = pos + 4
+    assert_eq(bhdr & 255, OP_DRAW_BITMAP)
+    assert_eq((bhdr >> 8) & 255, builtin.lossy_to[u32](4))
+    pos = pos + 16
+    assert_eq(read_u32_or_fail(s, pos, "bw"), builtin.lossy_to[u32](2))
+    assert_eq(read_u32_or_fail(s, pos + 4, "bh"), builtin.lossy_to[u32](1))
+    pos = pos + 8
+    assert_slice_eq(s[pos..pos + 8], bmp_pixels[0..8], "bitmap pixels")
+    pos = pos + 8
+
+    // OP_FILL_COLOR expanded: header(4) + 4 args(16) = 20
+    let fhdr = read_u32_or_fail(s, pos, "fill hdr")
+    pos = pos + 4
+    assert_eq(fhdr & 255, OP_FILL_COLOR)
+    assert_eq((fhdr >> 8) & 255, builtin.lossy_to[u32](4))
+    let fr = builtin.bitcast[f32](read_u32_or_fail(s, pos, "fr"))
+    let fg = builtin.bitcast[f32](read_u32_or_fail(s, pos + 4, "fg"))
+    let fb = builtin.bitcast[f32](read_u32_or_fail(s, pos + 8, "fb"))
+    let fa = builtin.bitcast[f32](read_u32_or_fail(s, pos + 12, "fa"))
+    assert_eq(pack_rgba_f32(fr, fg, fb, fa), ColorToken.Success.resolve(ThemePalette.Light))
+    pos = pos + 16
+    assert_eq(pos, s.len())
+}
+
+@io
+fn test_truncation_and_insufficient_payloads() -> void {
+    // 1. Paragraph truncated blen field (0, 1, 2, 3 bytes after args)
+    let mut trunc_len: i64 = 0
+    while trunc_len < 4 {
+        let mut buf = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc"); return }
+        let args: [6]u64 = [0, 0, 0, 0, 0, 0]
+        assert_msg(tape_emit_op_flags(mut buf, OP_DRAW_PARAGRAPH_SPAN, 0, args[0..6]).is_ok(), "emit para")
+        let mut bi: i64 = 0
+        while bi < trunc_len {
+            buf.push_byte(builtin.lossy_to[u8](bi + 1)) catch { assert_msg(false, "push"); return }
+            bi = bi + 1
+        }
+        assert_both_invalid_tape(buf.as_slice(), "paragraph truncated blen")
+        trunc_len = trunc_len + 1
+    }
+
+    // 2. Paragraph insufficient payload bytes (declares 10, has 9)
+    let mut para_short = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc"); return }
+    let p_args: [6]u64 = [0, 0, 0, 0, 0, 0]
+    assert_msg(tape_emit_op_flags(mut para_short, OP_DRAW_PARAGRAPH_SPAN, 0, p_args[0..6]).is_ok(), "emit para")
+    assert_msg(tape_push_u32(mut para_short, builtin.lossy_to[u32](10)).is_ok(), "push blen")
+    let nine: [9]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    para_short.append_bytes(nine[0..9]) catch { assert_msg(false, "append"); return }
+    assert_both_invalid_tape(para_short.as_slice(), "paragraph short payload")
+
+    // 3. Paragraph huge blen = 0xffffffff
+    let mut para_huge = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc"); return }
+    assert_msg(tape_emit_op_flags(mut para_huge, OP_DRAW_PARAGRAPH_SPAN, 0, p_args[0..6]).is_ok(), "emit para")
+    assert_msg(tape_push_u32(mut para_huge, builtin.lossy_to[u32](0xffffffff)).is_ok(), "push huge blen")
+    assert_both_invalid_tape(para_huge.as_slice(), "paragraph huge blen")
+
+    // 4. Text truncated length header (0, 4 bytes after args)
+    let mut text_trunc_0 = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc"); return }
+    let t_args: [3]u64 = [0, 0, 0]
+    assert_msg(tape_emit_op_flags(mut text_trunc_0, OP_DRAW_TEXT, 0, t_args[0..3]).is_ok(), "emit text")
+    assert_both_invalid_tape(text_trunc_0.as_slice(), "text missing tlen/flen")
+
+    let mut text_trunc_4 = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc"); return }
+    assert_msg(tape_emit_op_flags(mut text_trunc_4, OP_DRAW_TEXT, 0, t_args[0..3]).is_ok(), "emit text")
+    assert_msg(tape_push_u32(mut text_trunc_4, builtin.lossy_to[u32](4)).is_ok(), "push tlen")
+    assert_both_invalid_tape(text_trunc_4.as_slice(), "text missing flen")
+
+    // 5. Text insufficient payload (tlen=5, flen=5, only 9 bytes) and huge lengths
+    let mut text_short = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc"); return }
+    assert_msg(tape_emit_op_flags(mut text_short, OP_DRAW_TEXT, 0, t_args[0..3]).is_ok(), "emit text")
+    assert_msg(tape_push_u32(mut text_short, builtin.lossy_to[u32](5)).is_ok(), "push tlen")
+    assert_msg(tape_push_u32(mut text_short, builtin.lossy_to[u32](5)).is_ok(), "push flen")
+    text_short.append_bytes(nine[0..9]) catch { assert_msg(false, "append"); return }
+    assert_both_invalid_tape(text_short.as_slice(), "text short payload")
+
+    let mut text_huge = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc"); return }
+    assert_msg(tape_emit_op_flags(mut text_huge, OP_DRAW_TEXT, 0, t_args[0..3]).is_ok(), "emit text")
+    assert_msg(tape_push_u32(mut text_huge, builtin.lossy_to[u32](0xffffffff)).is_ok(), "push huge tlen")
+    assert_msg(tape_push_u32(mut text_huge, builtin.lossy_to[u32](0xffffffff)).is_ok(), "push huge flen")
+    assert_both_invalid_tape(text_huge.as_slice(), "text huge lengths")
+
+    // 6. Bitmap truncated header and insufficient pixels
+    let b_args: [4]u64 = [0, 0, 0, 0]
+    let mut bmp_trunc = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc"); return }
+    assert_msg(tape_emit_op_flags(mut bmp_trunc, OP_DRAW_BITMAP, 0, b_args[0..4]).is_ok(), "emit bmp")
+    assert_msg(tape_push_u32(mut bmp_trunc, builtin.lossy_to[u32](2)).is_ok(), "push bw")
+    assert_both_invalid_tape(bmp_trunc.as_slice(), "bitmap missing bh")
+
+    let mut bmp_short = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc"); return }
+    assert_msg(tape_emit_op_flags(mut bmp_short, OP_DRAW_BITMAP, 0, b_args[0..4]).is_ok(), "emit bmp")
+    assert_msg(tape_push_u32(mut bmp_short, builtin.lossy_to[u32](2)).is_ok(), "push bw")
+    assert_msg(tape_push_u32(mut bmp_short, builtin.lossy_to[u32](2)).is_ok(), "push bh")
+    let fifteen: [15]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    bmp_short.append_bytes(fifteen[0..15]) catch { assert_msg(false, "append"); return }
+    assert_both_invalid_tape(bmp_short.as_slice(), "bitmap short pixels")
+}
+
+@io
+fn test_huge_bitmap_dimensions_overflow_safe() -> void {
+    let b_args: [4]u64 = [0, 0, 0, 0]
+    let sample_pixels: [8]u8 = [1, 2, 3, 4, 5, 6, 7, 8]
+
+    // bw * bh * 4 == 2^63 -> signed i64 overflow to i64::MIN if multiplied naively!
+    let mut ovf1 = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc"); return }
+    assert_msg(tape_emit_op_flags(mut ovf1, OP_DRAW_BITMAP, 0, b_args[0..4]).is_ok(), "emit bmp")
+    assert_msg(tape_push_u32(mut ovf1, builtin.lossy_to[u32](0x40000000)).is_ok(), "push bw")
+    assert_msg(tape_push_u32(mut ovf1, builtin.lossy_to[u32](0x80000000)).is_ok(), "push bh")
+    ovf1.append_bytes(sample_pixels[0..8]) catch { assert_msg(false, "append"); return }
+    assert_both_invalid_tape(ovf1.as_slice(), "bitmap 0x40000000 x 0x80000000 overflow")
+
+    // bw = 0xffffffff, bh = 0xffffffff
+    let mut ovf2 = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc"); return }
+    assert_msg(tape_emit_op_flags(mut ovf2, OP_DRAW_BITMAP, 0, b_args[0..4]).is_ok(), "emit bmp")
+    assert_msg(tape_push_u32(mut ovf2, builtin.lossy_to[u32](0xffffffff)).is_ok(), "push bw")
+    assert_msg(tape_push_u32(mut ovf2, builtin.lossy_to[u32](0xffffffff)).is_ok(), "push bh")
+    ovf2.append_bytes(sample_pixels[0..8]) catch { assert_msg(false, "append"); return }
+    assert_both_invalid_tape(ovf2.as_slice(), "bitmap u32_max x u32_max overflow")
+
+    // bw = 1, bh = 0xffffffff (tests second division check bh > max_pixels / bw)
+    let mut ovf3 = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc"); return }
+    assert_msg(tape_emit_op_flags(mut ovf3, OP_DRAW_BITMAP, 0, b_args[0..4]).is_ok(), "emit bmp")
+    assert_msg(tape_push_u32(mut ovf3, builtin.lossy_to[u32](1)).is_ok(), "push bw")
+    assert_msg(tape_push_u32(mut ovf3, builtin.lossy_to[u32](0xffffffff)).is_ok(), "push bh")
+    ovf3.append_bytes(sample_pixels[0..8]) catch { assert_msg(false, "append"); return }
+    assert_both_invalid_tape(ovf3.as_slice(), "bitmap 1 x u32_max")
+
+    // bw = 65536, bh = 65536 (16 GiB)
+    let mut ovf4 = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc"); return }
+    assert_msg(tape_emit_op_flags(mut ovf4, OP_DRAW_BITMAP, 0, b_args[0..4]).is_ok(), "emit bmp")
+    assert_msg(tape_push_u32(mut ovf4, builtin.lossy_to[u32](65536)).is_ok(), "push bw")
+    assert_msg(tape_push_u32(mut ovf4, builtin.lossy_to[u32](65536)).is_ok(), "push bh")
+    ovf4.append_bytes(sample_pixels[0..8]) catch { assert_msg(false, "append"); return }
+    assert_both_invalid_tape(ovf4.as_slice(), "bitmap 65536 x 65536")
+}
+
+@io
+fn test_trailing_extra_bytes_rejected() -> void {
+    // Trailing 1, 2, 3 bytes after valid op stream must fail with InvalidTape on both traversals.
+    let mut extra: i64 = 1
+    while extra <= 3 {
+        let mut raw = Bytes.try_with_capacity(64) catch { assert_msg(false, "alloc"); return }
+        let no_args: [0]u64 = []
+        assert_msg(tape_emit_op(mut raw, OP_BEGIN_PATH, no_args[0..0]).is_ok(), "emit begin_path")
+        assert_msg(tape_emit_fill_color_slot(mut raw, ColorToken.Accent.slot()).is_ok(), "emit fill token")
+        let mut ei: i64 = 0
+        while ei < extra {
+            raw.push_byte(builtin.lossy_to[u8](0xa0 + ei)) catch { assert_msg(false, "push extra"); return }
+            ei = ei + 1
+        }
+        assert_both_invalid_tape(raw.as_slice(), "trailing extra bytes after ops")
+
+        // Also bare 1, 2, 3 bytes with no preceding ops.
+        let mut bare = Bytes.try_with_capacity(8) catch { assert_msg(false, "alloc bare"); return }
+        ei = 0
+        while ei < extra {
+            bare.push_byte(builtin.lossy_to[u8](0x50 + ei)) catch { assert_msg(false, "push bare"); return }
+            ei = ei + 1
+        }
+        assert_both_invalid_tape(bare.as_slice(), "bare trailing bytes")
+
+        extra = extra + 1
+    }
+}
+
+@io
+fn main() -> void {
+    test_paragraph_span_then_fill_color_token()
+    test_consecutive_paragraphs_and_empty_paragraph()
+    test_text_and_bitmap_regression()
+    test_truncation_and_insufficient_payloads()
+    test_huge_bitmap_dimensions_overflow_safe()
+    test_trailing_extra_bytes_rejected()
+}

@@ -9,9 +9,9 @@ package x.ui.theme
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import x.infra.render.tape.{
-    OP_COLOR_STOP, OP_DRAW_BITMAP, OP_DRAW_TEXT, OP_FILL_COLOR, OP_SHADOW, OP_STROKE_COLOR,
-    TAPE_FLAG_COLOR_TOKEN, TapeError, encode_literal_word, tape_emit_op_flags,
-    tape_has_color_token_flag, tape_push_u32, tape_read_u32_slice, tape_resolve_word,
+    OP_COLOR_STOP, OP_DRAW_BITMAP, OP_DRAW_PARAGRAPH_SPAN, OP_DRAW_TEXT, OP_FILL_COLOR, OP_SHADOW,
+    OP_STROKE_COLOR, TAPE_FLAG_COLOR_TOKEN, TapeError, encode_literal_word, tape_emit_op_flags,
+    tape_has_color_token_flag, tape_read_u32_slice, tape_resolve_word,
 }
 import x.ui.effects.{io}
 import x.ui.paint.{rgba8_to_channels}
@@ -68,6 +68,44 @@ pub fn resolve_surface_theme(palette: ThemePalette) -> SurfaceThemeTokens {
     }
 }
 
+/// Validates and computes the total trailing variable-length byte span (length header + payload)
+/// for variable-length RenderTape opcodes (`OP_DRAW_TEXT`, `OP_DRAW_PARAGRAPH_SPAN`,
+/// `OP_DRAW_BITMAP`) using remaining-capacity checks and overflow-safe division.
+fn tape_var_payload_total_len(src: []u8, pos: i64, opcode: u32) -> Result[i64, TapeError] {
+    let n = src.len()
+    if pos < 0 || pos > n { return Err(TapeError.InvalidTape) }
+    let rem_all = n - pos
+    if opcode == OP_DRAW_TEXT {
+        if rem_all < 8 { return Err(TapeError.InvalidTape) }
+        let tlen = builtin.to[i64](tape_read_u32_slice(src, pos)?)
+        let flen = builtin.to[i64](tape_read_u32_slice(src, pos + 4)?)
+        let rem = rem_all - 8
+        let payload_n = tlen + flen
+        if payload_n > rem { return Err(TapeError.InvalidTape) }
+        return Ok(8 + payload_n)
+    } else if opcode == OP_DRAW_PARAGRAPH_SPAN {
+        if rem_all < 4 { return Err(TapeError.InvalidTape) }
+        let blen = builtin.to[i64](tape_read_u32_slice(src, pos)?)
+        let rem = rem_all - 4
+        if blen > rem { return Err(TapeError.InvalidTape) }
+        return Ok(4 + blen)
+    } else if opcode == OP_DRAW_BITMAP {
+        if rem_all < 8 { return Err(TapeError.InvalidTape) }
+        let bw = builtin.to[i64](tape_read_u32_slice(src, pos)?)
+        let bh = builtin.to[i64](tape_read_u32_slice(src, pos + 4)?)
+        let rem = rem_all - 8
+        let mut payload_n: i64 = 0
+        if bw > 0 && bh > 0 {
+            let max_pixels = rem / 4
+            if bw > max_pixels { return Err(TapeError.InvalidTape) }
+            if bh > max_pixels / bw { return Err(TapeError.InvalidTape) }
+            payload_n = bw * bh * 4
+        }
+        return Ok(8 + payload_n)
+    }
+    return Ok(0)
+}
+
 /// Resolves a binary `RenderTape` stream into `dst`, expanding every symbolic `TAPE_FLAG_COLOR_TOKEN`
 /// opcode (`OP_FILL_COLOR`, `OP_STROKE_COLOR`, `OP_COLOR_STOP`, `OP_SHADOW`) using `palette` and
 /// resolving any animated `f32` slots from `anim_slots`.
@@ -81,7 +119,7 @@ pub fn resolve_tape_for_theme_into(
     let n = src.len()
     let mut pos: i64 = 0
     let one_u32: u32 = 1
-    while pos + 4 <= n {
+    while n - pos >= 4 {
         let hdr = tape_read_u32_slice(src, pos)?
         let opcode = hdr & 255
         let argc = (hdr >> 8) & 255
@@ -89,6 +127,8 @@ pub fn resolve_tape_for_theme_into(
         let flags = (hdr >> 24) & 255
         pos = pos + 4
         if argc > 7 { return Err(TapeError.InvalidTape) }
+        let args_bytes = builtin.to[i64](argc) * 4
+        if args_bytes > n - pos { return Err(TapeError.InvalidTape) }
 
         let mut raw_words: [7]u32 = [0, 0, 0, 0, 0, 0, 0]
         let mut ai: u32 = 0
@@ -147,28 +187,13 @@ pub fn resolve_tape_for_theme_into(
             tape_emit_op_flags(mut dst, opcode, flags, resolved_args[0..builtin.to[i64](argc)])?
         }
 
-        if opcode == OP_DRAW_TEXT {
-            let tlen = tape_read_u32_slice(src, pos)?
-            let flen = tape_read_u32_slice(src, pos + 4)?
-            pos = pos + 8
-            tape_push_u32(mut dst, tlen)?
-            tape_push_u32(mut dst, flen)?
-            let payload_n = builtin.to[i64](tlen) + builtin.to[i64](flen)
-            if pos + payload_n > n { return Err(TapeError.InvalidTape) }
-            dst.append_bytes(src[pos..pos + payload_n]) catch { return Err(TapeError.OutOfMemory) }
-            pos = pos + payload_n
-        } else if opcode == OP_DRAW_BITMAP {
-            let bw = tape_read_u32_slice(src, pos)?
-            let bh = tape_read_u32_slice(src, pos + 4)?
-            pos = pos + 8
-            tape_push_u32(mut dst, bw)?
-            tape_push_u32(mut dst, bh)?
-            let payload_n = builtin.to[i64](bw) * builtin.to[i64](bh) * 4
-            if pos + payload_n > n { return Err(TapeError.InvalidTape) }
-            dst.append_bytes(src[pos..pos + payload_n]) catch { return Err(TapeError.OutOfMemory) }
-            pos = pos + payload_n
+        let var_total = tape_var_payload_total_len(src, pos, opcode)?
+        if var_total > 0 {
+            dst.append_bytes(src[pos..pos + var_total]) catch { return Err(TapeError.OutOfMemory) }
+            pos = pos + var_total
         }
     }
+    if pos != n { return Err(TapeError.InvalidTape) }
     return Ok(void)
 }
 
@@ -191,30 +216,24 @@ pub fn tape_symbolic_color_slot_count(tape: []u8) -> Result[u32, TapeError] {
     let n = tape.len()
     let mut pos: i64 = 0
     let mut count: u32 = 0
-    while pos + 4 <= n {
+    while n - pos >= 4 {
         let hdr = tape_read_u32_slice(tape, pos)?
         let opcode = hdr & 255
         let argc = (hdr >> 8) & 255
         let flags = (hdr >> 24) & 255
+        pos = pos + 4
         if argc > 7 { return Err(TapeError.InvalidTape) }
-        pos = pos + 4 + builtin.to[i64](argc) * 4
-        if pos > n { return Err(TapeError.InvalidTape) }
+        let args_bytes = builtin.to[i64](argc) * 4
+        if args_bytes > n - pos { return Err(TapeError.InvalidTape) }
+        pos = pos + args_bytes
         if tape_has_color_token_flag(flags) &&
            (opcode == OP_FILL_COLOR || opcode == OP_STROKE_COLOR || opcode == OP_COLOR_STOP || opcode == OP_SHADOW) {
             count = count + 1
         }
-        if opcode == OP_DRAW_TEXT {
-            let tlen = tape_read_u32_slice(tape, pos)?
-            let flen = tape_read_u32_slice(tape, pos + 4)?
-            pos = pos + 8 + builtin.to[i64](tlen) + builtin.to[i64](flen)
-            if pos > n { return Err(TapeError.InvalidTape) }
-        } else if opcode == OP_DRAW_BITMAP {
-            let bw = tape_read_u32_slice(tape, pos)?
-            let bh = tape_read_u32_slice(tape, pos + 4)?
-            pos = pos + 8 + builtin.to[i64](bw) * builtin.to[i64](bh) * 4
-            if pos > n { return Err(TapeError.InvalidTape) }
-        }
+        let var_total = tape_var_payload_total_len(tape, pos, opcode)?
+        pos = pos + var_total
     }
+    if pos != n { return Err(TapeError.InvalidTape) }
     return Ok(count)
 }
 
