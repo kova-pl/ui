@@ -8,7 +8,8 @@ package x.ui.agent_views.timeline
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.mem.{PoolMgr}
+import std.mem.{UnsafeCell}
+import std.mem.shared_handle.{LocalHandle}
 import x.ui.agent_views.markdown_view.{StreamingMarkdownView}
 import x.ui.effects.{io}
 import x.ui.paragraph_shaper.{PureTextBackend}
@@ -32,19 +33,11 @@ struct TimelineTurnEntry {
     fixed_height_px: f32,
 }
 
-// fs layout: [0] viewport_width, [1] viewport_height
-// us layout: [0] last_drawn_turns, [1] alive
-struct AgentTimelineInner {
-    vlist_s: VariableVirtualList,
-    shared_surf: RichDocumentSurface,
-    turns: Vec[TimelineTurnEntry],
-    fs: Vec[f32],
-    us: Vec[u64],
-}
-
 pub struct AgentTimeline {
-    pool: PoolMgr,
-    ptr: *mut AgentTimelineInner,
+    list: VariableVirtualList,
+    surface: RichDocumentSurface,
+    turns: LocalHandle[Vec[TimelineTurnEntry]],
+    drawn: UnsafeCell[u32],
 }
 
 impl AgentTimeline {
@@ -62,70 +55,65 @@ impl AgentTimeline {
             ScrollAnchorMode.FollowBottom { detach_threshold_px: AGENT_WHEEL_DETACH_THRESHOLD_PX },
         )
         let shared_surface = RichDocumentSurface.create(vw, builtin.lossy_to[i32](vh), backend)
-        let mut fs = Vec[f32].with_capacity(2)
-        fs.push(vw)
-        fs.push(vh)
-        let mut us = Vec[u64].with_capacity(2)
-        us.push(0)
-        us.push(1)
-        let pool = PoolMgr.new(sizeof[AgentTimelineInner](), 1)
-        let slot = pool.alloc_slot()
-        let p = unsafe { ptr.from_addr[*mut AgentTimelineInner](builtin.lossy_to[usize](slot)) }
-        unsafe {
-            *p = AgentTimelineInner {
-                vlist_s: vlist,
-                shared_surf: shared_surface,
-                turns: Vec[TimelineTurnEntry].new(),
-                fs: move fs,
-                us: move us,
-            }
+        return AgentTimeline {
+            list: vlist,
+            surface: shared_surface,
+            turns: LocalHandle[Vec[TimelineTurnEntry]].new(Vec[TimelineTurnEntry].new()),
+            drawn: UnsafeCell[u32].new(0),
         }
-        return AgentTimeline { pool: pool, ptr: p }
     }
 
     @io
     pub fn destroy(self) -> void {
-        if builtin.addr(self.ptr) != 0 {
-            if unsafe { (*self.ptr).us.len() } >= 2 && unsafe { (*self.ptr).us.index_get(1) } != 0 {
-                let _ = unsafe { (*self.ptr).us.set(1, 0) }
-                let mut i: i64 = 0
-                let n = unsafe { (*self.ptr).turns.len() }
-                while i < n {
-                    let e = unsafe { (*self.ptr).turns.index_get(i) }
-                    if let Some(mv) = e.md_view {
-                        mv.destroy()
-                    }
-                    i = i + 1
-                }
-                unsafe { (*self.ptr).shared_surf.destroy() }
-                unsafe { (*self.ptr).vlist_s.destroy() }
+        if self.turns.is_closed() { return }
+        let mut i: i64 = 0
+        while i < self.turn_count() {
+            if let Some(mv) = self.turn_at(i).md_view {
+                mv.destroy()
             }
-            unsafe { builtin.drop_in_place[AgentTimelineInner](*self.ptr) }
+            i = i + 1
         }
-        unsafe { self.pool.destroy() }
+        self.turns.close() catch { assert(false) }
+        self.surface.destroy()
+        self.list.destroy()
     }
 
-    pub fn vlist(self) -> VariableVirtualList { return unsafe { (*self.ptr).vlist_s } }
-    pub fn shared_surface(self) -> RichDocumentSurface { return unsafe { (*self.ptr).shared_surf } }
-    pub fn turn_count(self) -> i64 { return unsafe { (*self.ptr).turns.len() } }
-    pub fn scroll_y(self) -> f32 { return unsafe { (*self.ptr).vlist_s.scroll_y() } }
-    pub fn total_height(self) -> f32 { return unsafe { (*self.ptr).vlist_s.total_height() } }
-    pub fn is_following_bottom(self) -> bool { return unsafe { (*self.ptr).vlist_s.is_following_bottom() } }
-    pub fn last_drawn_turns(self) -> u32 { return builtin.lossy_to[u32](unsafe { (*self.ptr).us.index_get(0) }) }
+    fn turn_at(self, index: i64) -> TimelineTurnEntry {
+        return self.turns.with_ref[TimelineTurnEntry](|items: Vec[TimelineTurnEntry]| {
+            return items.index_get(index)
+        }) catch {
+            assert_msg(false, "turn read after timeline destruction")
+            return TimelineTurnEntry {
+                turn_key: 0, kind: AgentTurnKind.UserPrompt, md_view: None, fixed_height_px: 0.0,
+            }
+        }
+    }
+
+    fn append_turn(self, entry: TimelineTurnEntry) -> void {
+        self.turns.with_mut[void](|mut items: Vec[TimelineTurnEntry]| {
+            items.push(entry)
+        }) catch { assert(false) }
+    }
+
+    pub fn vlist(self) -> VariableVirtualList { return self.list }
+    pub fn shared_surface(self) -> RichDocumentSurface { return self.surface }
+    pub fn turn_count(self) -> i64 { return self.turns.with_ref[i64](|items: Vec[TimelineTurnEntry]| { return items.len() }) catch { 0 } }
+    pub fn scroll_y(self) -> f32 { return self.list.scroll_y() }
+    pub fn total_height(self) -> f32 { return self.list.total_height() }
+    pub fn is_following_bottom(self) -> bool { return self.list.is_following_bottom() }
+    pub fn last_drawn_turns(self) -> u32 { return self.drawn.get() }
 
     /// Appends a user or fixed-height card turn (`Thinking` / `PatchCard`) and returns its turn index.
     @io
     pub fn push_card_turn(self, turn_key: u64, kind: AgentTurnKind, initial_height_px: f32) -> i64 {
         let h = if initial_height_px > 16.0 { initial_height_px } else { 48.0 }
-        let idx = unsafe { (*self.ptr).vlist_s.append_item(turn_key, h) }
-        unsafe {
-            (*self.ptr).turns.push(TimelineTurnEntry {
-                turn_key: turn_key,
-                kind: kind,
-                md_view: None,
-                fixed_height_px: h,
-            })
-        }
+        let idx = self.list.append_item(turn_key, h)
+        self.append_turn(TimelineTurnEntry {
+            turn_key: turn_key,
+            kind: kind,
+            md_view: None,
+            fixed_height_px: h,
+        })
         return idx
     }
 
@@ -137,31 +125,29 @@ impl AgentTimeline {
         turn_key: u64,
         theme: SurfaceThemeTokens,
     ) -> (i64, StreamingMarkdownView) {
-        let mv = StreamingMarkdownView.create_with_shared_surface(unsafe { (*self.ptr).shared_surf }, theme)
-        let idx = unsafe { (*self.ptr).vlist_s.append_item(turn_key, 36.0) }
-        unsafe {
-            (*self.ptr).turns.push(TimelineTurnEntry {
-                turn_key: turn_key,
-                kind: AgentTurnKind.AssistantMarkdown,
-                md_view: Some(mv),
-                fixed_height_px: 36.0,
-            })
-        }
+        let mv = StreamingMarkdownView.create_with_shared_surface(self.surface, theme)
+        let idx = self.list.append_item(turn_key, 36.0)
+        self.append_turn(TimelineTurnEntry {
+            turn_key: turn_key,
+            kind: AgentTurnKind.AssistantMarkdown,
+            md_view: Some(mv),
+            fixed_height_px: 36.0,
+        })
         return (idx, mv)
     }
 
     /// Appends streaming tokens to `turn_index`, re-measures via projected `ViewportWindowY`, and updates `SumTree`.
     @io
     pub fn stream_tokens_to_turn(self, turn_index: i64, chunk: String, theme: SurfaceThemeTokens) -> f32 {
-        if turn_index < 0 || turn_index >= unsafe { (*self.ptr).turns.len() } { return 0.0 }
-        let entry = unsafe { (*self.ptr).turns.index_get(turn_index) }
+        if turn_index < 0 || turn_index >= self.turn_count() { return 0.0 }
+        let entry = self.turn_at(turn_index)
         if let Some(mv) = entry.md_view {
             mv.append_chunk_str(chunk)
-            let cwin = unsafe { (*self.ptr).vlist_s.child_viewport_window(turn_index) }
+            let cwin = self.list.child_viewport_window(turn_index)
             let out = mv.render_window(cwin, theme)
             let nh = if out.total_height_px > 24.0 { out.total_height_px } else { 24.0 }
             out.destroy()
-            let _ = unsafe { (*self.ptr).vlist_s.update_item_height(turn_index, nh) }
+            let _ = self.list.update_item_height(turn_index, nh)
             return nh
         }
         return entry.fixed_height_px
@@ -170,60 +156,60 @@ impl AgentTimeline {
     /// Toggles a collapsible `<thinking>` or tool card height while preserving `PinItemOffset` (`0.0px` jump).
     @io
     pub fn set_turn_height(self, turn_index: i64, new_height_px: f32) -> f32 {
-        if turn_index < 0 || turn_index >= unsafe { (*self.ptr).turns.len() } { return 0.0 }
-        let mut e = unsafe { (*self.ptr).turns.index_get(turn_index) }
+        if turn_index < 0 || turn_index >= self.turn_count() { return 0.0 }
+        let mut e = self.turn_at(turn_index)
         e.fixed_height_px = new_height_px
-        let _ = unsafe { (*self.ptr).turns.set(turn_index, e) }
-        return unsafe { (*self.ptr).vlist_s.update_item_height(turn_index, new_height_px) }
+        self.turns.with_mut[void](|mut items: Vec[TimelineTurnEntry]| {
+            let _ = items.set(turn_index, e)
+        }) catch { return 0.0 }
+        return self.list.update_item_height(turn_index, new_height_px)
     }
 
     /// Single-frame wheel handler (`delta_y <= -8.0px` detaches `FollowBottom` into `PinItemOffset`).
     @io
     pub fn on_wheel(self, delta_y: f32) -> f32 {
-        return unsafe { (*self.ptr).vlist_s.scroll_by_wheel(delta_y) }
+        return self.list.scroll_by_wheel(delta_y)
     }
 
     /// Re-attaches `FollowBottom` ("Return to latest output" floating button).
     @io
     pub fn jump_to_bottom(self) -> void {
-        unsafe {
-            (*self.ptr).vlist_s.set_anchor_mode(
-                ScrollAnchorMode.FollowBottom { detach_threshold_px: AGENT_WHEEL_DETACH_THRESHOLD_PX }
-            )
-        }
+        self.list.set_anchor_mode(
+            ScrollAnchorMode.FollowBottom { detach_threshold_px: AGENT_WHEEL_DETACH_THRESHOLD_PX }
+        )
     }
 
     /// Renders only visible turns inside the active `VariableVirtualList` window.
     @io
     pub fn render_visible_turns(self, theme: SurfaceThemeTokens) -> u32 {
-        let rng = unsafe { (*self.ptr).vlist_s.visible_range() }
+        let rng = self.list.visible_range()
         let mut drawn: u32 = 0
         let mut idx = rng.first_index
-        let n = unsafe { (*self.ptr).turns.len() }
+        let n = self.turn_count()
         while idx < rng.end_index {
             if idx >= 0 && idx < n {
-                let entry = unsafe { (*self.ptr).turns.index_get(idx) }
+                let entry = self.turn_at(idx)
                 if let Some(mv) = entry.md_view {
-                    let cwin: ViewportWindowY = unsafe { (*self.ptr).vlist_s.child_viewport_window(idx) }
+                    let cwin: ViewportWindowY = self.list.child_viewport_window(idx)
                     let fr = mv.render_window(cwin, theme)
-                    let _ = unsafe { (*self.ptr).vlist_s.update_item_height(idx, fr.total_height_px) }
+                    let _ = self.list.update_item_height(idx, fr.total_height_px)
                     fr.destroy()
                 }
                 drawn = drawn + 1
             }
             idx = idx + 1
         }
-        let _ = unsafe { (*self.ptr).us.set(0, builtin.to[u64](drawn)) }
+        self.drawn.set(drawn)
         return drawn
     }
 
     @io
     pub fn build_initial_mount_batch(self, root_id: u32, slot_base_id: u32) -> Option[Bytes] {
-        return unsafe { (*self.ptr).vlist_s.build_initial_pool_mount_batch(root_id, slot_base_id) }
+        return self.list.build_initial_pool_mount_batch(root_id, slot_base_id)
     }
 
     @io
     pub fn build_frame_update_mount_batch(self) -> Option[Bytes] {
-        return unsafe { (*self.ptr).vlist_s.build_scroll_update_mount_batch() }
+        return self.list.build_scroll_update_mount_batch()
     }
 }
