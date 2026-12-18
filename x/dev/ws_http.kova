@@ -308,11 +308,18 @@ pub fn parse_i64_str(s: String) -> Option[i64] {
         i = 1
     }
     if i >= n { return None }
+    let limit: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    let max_div10: u64 = limit / 10
+    let max_mod10: u64 = limit % 10
     let mut acc: u64 = 0
     while i < n {
         let c = byte_at(t, i)
         if c < 48 || c > 57 { return None }
-        acc = acc.wrapping_mul(10).wrapping_add(builtin.lossy_to[u64](c - 48))
+        let digit = builtin.lossy_to[u64](c - 48)
+        if acc > max_div10 || (acc == max_div10 && digit > max_mod10) {
+            return None
+        }
+        acc = acc * 10 + digit
         i = i + 1
     }
     if neg {
@@ -584,18 +591,50 @@ fn jparse_string_lit(src: String, start: i64) -> JStrRes {
                     sb_destroy(b)
                     return JStrRes { ok: false, next_pos: p, val: "", err: "invalid \\u hex" }
                 }
-                let cp = builtin.lossy_to[u32]((h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
+                let u1 = builtin.lossy_to[u32]((h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
+                let mut cp: u32 = u1
+                if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                    sb_destroy(b)
+                    return JStrRes { ok: false, next_pos: p, val: "", err: "unexpected lone low surrogate in \\u escape" }
+                } else if u1 >= 0xD800 && u1 <= 0xDBFF {
+                    let q = p + 5
+                    if q + 5 >= n || byte_at(src, q) != 92 || byte_at(src, q + 1) != 117 {
+                        sb_destroy(b)
+                        return JStrRes { ok: false, next_pos: p, val: "", err: "unpaired high surrogate in \\u escape" }
+                    }
+                    let l0 = hex_nibble_val(byte_at(src, q + 2))
+                    let l1 = hex_nibble_val(byte_at(src, q + 3))
+                    let l2 = hex_nibble_val(byte_at(src, q + 4))
+                    let l3 = hex_nibble_val(byte_at(src, q + 5))
+                    if l0 < 0 || l1 < 0 || l2 < 0 || l3 < 0 {
+                        sb_destroy(b)
+                        return JStrRes { ok: false, next_pos: q + 1, val: "", err: "invalid \\u hex" }
+                    }
+                    let u2 = builtin.lossy_to[u32]((l0 << 12) | (l1 << 8) | (l2 << 4) | l3)
+                    if u2 < 0xDC00 || u2 > 0xDFFF {
+                        sb_destroy(b)
+                        return JStrRes { ok: false, next_pos: q + 1, val: "", err: "invalid low surrogate in \\u escape" }
+                    }
+                    cp = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00))
+                    p = q + 5
+                } else {
+                    p = p + 4
+                }
                 if cp < 0x80 {
                     sb_byte(b, builtin.lossy_to[u8](cp))
                 } else if cp < 0x800 {
                     sb_byte(b, builtin.lossy_to[u8](0xC0 | (cp >> 6)))
                     sb_byte(b, builtin.lossy_to[u8](0x80 | (cp & 0x3F)))
-                } else {
+                } else if cp < 0x10000 {
                     sb_byte(b, builtin.lossy_to[u8](0xE0 | (cp >> 12)))
                     sb_byte(b, builtin.lossy_to[u8](0x80 | ((cp >> 6) & 0x3F)))
                     sb_byte(b, builtin.lossy_to[u8](0x80 | (cp & 0x3F)))
+                } else {
+                    sb_byte(b, builtin.lossy_to[u8](0xF0 | (cp >> 18)))
+                    sb_byte(b, builtin.lossy_to[u8](0x80 | ((cp >> 12) & 0x3F)))
+                    sb_byte(b, builtin.lossy_to[u8](0x80 | ((cp >> 6) & 0x3F)))
+                    sb_byte(b, builtin.lossy_to[u8](0x80 | (cp & 0x3F)))
                 }
-                p = p + 4
             } else {
                 sb_destroy(b)
                 return JStrRes { ok: false, next_pos: p, val: "", err: "invalid JSON escape" }
@@ -1374,12 +1413,15 @@ pub struct ParsedHttpHeader {
     pub ws_key: String,
 }
 
+pub const HTTP_MAX_HEADER_BYTES: usize = 32768
+
 pub fn try_parse_http_from_rawbuf(rx: RawBuf) -> ParsedHttpHeader {
     let mut hdr_end: usize = 0
     let mut found = false
-    if rx.len >= 4 {
+    let scan_len = if rx.len > HTTP_MAX_HEADER_BYTES { HTTP_MAX_HEADER_BYTES } else { rx.len }
+    if scan_len >= 4 {
         let mut i: usize = 0
-        let limit = rx.len.wrapping_sub(4)
+        let limit = scan_len.wrapping_sub(4)
         while i <= limit {
             if rawbuf_u8_at(rx, i) == 13 &&
                rawbuf_u8_at(rx, i.wrapping_add(1)) == 10 &&
@@ -1395,7 +1437,7 @@ pub fn try_parse_http_from_rawbuf(rx: RawBuf) -> ParsedHttpHeader {
     if !found {
         return ParsedHttpHeader {
             found: false,
-            header_too_large: rx.len > 32768,
+            header_too_large: rx.len > HTTP_MAX_HEADER_BYTES,
             consumed_bytes: 0,
             method: "",
             path: "",
@@ -1465,6 +1507,9 @@ pub fn decode_websocket_frame_raw(rx: RawBuf, require_client_mask: bool) -> Deco
     }
     let fin = (b0 & 0x80) != 0
     let opcode = b0 & 0x0F
+    if (opcode >= 0x3 && opcode <= 0x7) || opcode >= 0xB {
+        return empty_ws_frame(WsFrameStatus.ProtocolError, "reserved_opcode")
+    }
     let masked = (b1 & 0x80) != 0
     if require_client_mask && !masked {
         return empty_ws_frame(WsFrameStatus.ProtocolError, "client_frame_must_be_masked")
@@ -1473,6 +1518,9 @@ pub fn decode_websocket_frame_raw(rx: RawBuf, require_client_mask: bool) -> Deco
     let mut pos: usize = 2
     if (opcode & 0x08) != 0 && (!fin || payload_len > 125) {
         return empty_ws_frame(WsFrameStatus.ProtocolError, "invalid_control_frame")
+    }
+    if opcode == 0x8 && payload_len == 1 {
+        return empty_ws_frame(WsFrameStatus.ProtocolError, "invalid_close_payload_length")
     }
     if payload_len == 126 {
         if rx.len < pos.wrapping_add(2) {
