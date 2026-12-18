@@ -7,6 +7,7 @@ package x.ui.surfaces.mono_code_surface
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, ArenaRef, ByteSize}
+import std.mem.shared_handle.{LocalHandle}
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len}
 import x.ui.effects.{io}
@@ -718,14 +719,61 @@ impl MonoCodeSurfaceRaw {
 }
 
 
-pub struct MonoCodeSurface {
+const MCS_MAX_DIM_PX: i64 = 2147483647
+const MCS_MAX_PIXELS: i64 = 2305843009213693951
+
+struct MonoCodeSurfaceSlot {
     arena: ArenaMgr,
     raw_ptr: *mut MonoCodeSurfaceRaw,
 }
 
+@io
+fn mcs_destroy_raw(arena: ArenaMgr, p_raw: *mut MonoCodeSurfaceRaw) -> void {
+    if builtin.addr(p_raw) != 0 {
+        if unsafe { (*p_raw).try_begin_destroy() } {
+            let font = unsafe { (*p_raw).font }
+            builtin.drop_in_place[MonoCodeSurfaceRaw](unsafe { *p_raw })
+            font.destroy()
+        }
+    }
+    arena.destroy()
+}
+
+pub struct MonoCodeSurface {
+    slot: Option[LocalHandle[MonoCodeSurfaceSlot]],
+}
+
 impl MonoCodeSurface {
+    fn inactive() -> MonoCodeSurface {
+        return MonoCodeSurface { slot: None }
+    }
+
+    fn active_raw(self) -> Option[*mut MonoCodeSurfaceRaw] {
+        let Some(slot) = self.slot else { return None }
+        if slot.is_closed() { return None }
+        let addr = slot.with_ref[usize](|st: MonoCodeSurfaceSlot| {
+            return builtin.addr(st.raw_ptr)
+        }) catch {
+            return None
+        }
+        if addr == 0 { return None }
+        return Some(unsafe { ptr.from_addr[*mut MonoCodeSurfaceRaw](addr) })
+    }
+
     @io
     pub fn create(cols: u32, rows: u32, gutter_cols: u32, font_px: f32, dpi_scale: f32) -> MonoCodeSurface {
+        return MonoCodeSurface.create_with_fault(cols, rows, gutter_cols, font_px, dpi_scale, 0)
+    }
+
+    @io
+    pub fn create_with_fault(
+        cols: u32,
+        rows: u32,
+        gutter_cols: u32,
+        font_px: f32,
+        dpi_scale: f32,
+        fault_stage: u8,
+    ) -> MonoCodeSurface {
         let c: u32 = if cols < 16 { 16 } else { cols }
         let r: u32 = if rows < 2 { 2 } else { rows }
         let g: u32 = if gutter_cols > c / 2 { 6 } else { gutter_cols }
@@ -742,17 +790,30 @@ impl MonoCodeSurface {
         let gm = font.grid_metrics()
         let cw_int: u32 = builtin.lossy_to[u32](if gm.cell_w_px >= 6.0 { gm.cell_w_px + 0.5 } else { 8.0 })
         let ch_int: u32 = builtin.lossy_to[u32](if gm.cell_h_px >= 12.0 { gm.cell_h_px + 0.5 } else { 18.0 })
-        let w_px: u32 = c * cw_int
-        let h_px: u32 = r * ch_int
-        let total_bytes = builtin.to[i64](w_px * h_px) * 4
+        let w_i64 = builtin.to[i64](c) * builtin.to[i64](cw_int)
+        let h_i64 = builtin.to[i64](r) * builtin.to[i64](ch_int)
+        if w_i64 <= 0 || h_i64 <= 0 || w_i64 > MCS_MAX_DIM_PX || h_i64 > MCS_MAX_DIM_PX {
+            font.destroy()
+            return MonoCodeSurface.inactive()
+        }
+        let px_total = w_i64 * h_i64
+        if px_total <= 0 || px_total > MCS_MAX_PIXELS {
+            font.destroy()
+            return MonoCodeSurface.inactive()
+        }
+        let w_px: u32 = builtin.lossy_to[u32](w_i64)
+        let h_px: u32 = builtin.lossy_to[u32](h_i64)
+        let total_bytes = px_total * 4
+        if fault_stage == 1 {
+            font.destroy()
+            return MonoCodeSurface.inactive()
+        }
         let mut rgba_buf = Bytes.try_with_capacity(total_bytes) catch {
-            assert_msg(false, "MonoCodeSurface RGBA allocation failed")
-            let empty_arena = ArenaMgr.new(ByteSize.b(64))
-            return MonoCodeSurface { arena: empty_arena, raw_ptr: unsafe { ptr.from_addr[*mut MonoCodeSurfaceRaw](0) } }
+            font.destroy()
+            return MonoCodeSurface.inactive()
         }
         rgba_buf.set_len(total_bytes)
         let rgba_addr = builtin.lossy_to[i64](builtin.addr(rgba_buf.as_mut_ptr()))
-        let px_total = builtin.to[i64](w_px * h_px)
         let mut zi: i64 = 0
         while zi < px_total {
             unsafe { ptr_store[u32](rgba_addr, zi, 0) }
@@ -760,9 +821,15 @@ impl MonoCodeSurface {
         }
 
         let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](sizeof[MonoCodeSurfaceRaw]() + 4096)))
-        let r_ref = ArenaRef[MonoCodeSurfaceRaw].new(arena) ?? {
+        let r_ref_opt: Option[ArenaRef[MonoCodeSurfaceRaw]] = if fault_stage == 2 {
+            None
+        } else {
+            ArenaRef[MonoCodeSurfaceRaw].new(arena)
+        }
+        let r_ref = r_ref_opt ?? {
             font.destroy()
-            return MonoCodeSurface { arena: arena, raw_ptr: unsafe { ptr.from_addr[*mut MonoCodeSurfaceRaw](0) } }
+            arena.destroy()
+            return MonoCodeSurface.inactive()
         }
         let p_raw = unsafe { ptr.from_addr[*mut MonoCodeSurfaceRaw](r_ref.address()) }
         unsafe { *p_raw = MonoCodeSurfaceRaw {
@@ -787,66 +854,92 @@ impl MonoCodeSurface {
             scroll_blit_frames: 0,
             full_draw_frames: 0,
         } }
-        return MonoCodeSurface { arena: arena, raw_ptr: p_raw }
+        if fault_stage == 3 {
+            mcs_destroy_raw(arena, p_raw)
+            return MonoCodeSurface.inactive()
+        }
+        let slot = LocalHandle[MonoCodeSurfaceSlot].try_new(MonoCodeSurfaceSlot {
+            arena: arena,
+            raw_ptr: p_raw,
+        }) catch {
+            mcs_destroy_raw(arena, p_raw)
+            return MonoCodeSurface.inactive()
+        }
+        return MonoCodeSurface { slot: Some(slot) }
     }
 
     @io
     pub fn destroy(self) -> void {
-        let p = self.raw_ptr
-        if builtin.addr(p) != 0 {
-            if unsafe { (*p).try_begin_destroy() } {
-                let font = unsafe { (*p).font }
-                builtin.drop_in_place[MonoCodeSurfaceRaw](unsafe { *p })
-                font.destroy()
-                self.arena.destroy()
-            }
+        let Some(slot) = self.slot else { return }
+        if slot.is_closed() { return }
+        let taken = slot.with_mut[Option[MonoCodeSurfaceSlot]](|mut st: MonoCodeSurfaceSlot| {
+            if builtin.addr(st.raw_ptr) == 0 { return None }
+            let out = MonoCodeSurfaceSlot { arena: st.arena, raw_ptr: st.raw_ptr }
+            st.raw_ptr = unsafe { ptr.from_addr[*mut MonoCodeSurfaceRaw](0) }
+            return Some(out)
+        }) catch {
+            return
         }
+        slot.close() catch {}
+        let Some(st) = taken else { return }
+        mcs_destroy_raw(st.arena, st.raw_ptr)
     }
 
     pub fn width_px(self) -> u32 {
-        return unsafe { (*self.raw_ptr).width_px() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).width_px() }
     }
 
     pub fn height_px(self) -> u32 {
-        return unsafe { (*self.raw_ptr).height_px() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).height_px() }
     }
 
     pub fn cell_w_px(self) -> u32 {
-        return unsafe { (*self.raw_ptr).cell_w_px() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).cell_w_px() }
     }
 
     pub fn cell_h_px(self) -> u32 {
-        return unsafe { (*self.raw_ptr).cell_h_px() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).cell_h_px() }
     }
 
     pub fn gutter_cols(self) -> u32 {
-        return unsafe { (*self.raw_ptr).gutter_cols() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).gutter_cols() }
     }
 
     pub fn rgba_ptr(self) -> usize {
-        return unsafe { (*self.raw_ptr).rgba_ptr() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).rgba_ptr() }
     }
 
     pub fn last_glyph_count(self) -> u32 {
-        return unsafe { (*self.raw_ptr).last_glyph_count() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).last_glyph_count() }
     }
 
     pub fn last_bg_span_count(self) -> u32 {
-        return unsafe { (*self.raw_ptr).last_bg_span_count() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).last_bg_span_count() }
     }
 
     pub fn scroll_blit_frames(self) -> u64 {
-        return unsafe { (*self.raw_ptr).scroll_blit_frames() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).scroll_blit_frames() }
     }
 
     pub fn full_draw_frames(self) -> u64 {
-        return unsafe { (*self.raw_ptr).full_draw_frames() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).full_draw_frames() }
     }
 
     pub fn project_decoration_slots(self,
         first_line: i64,
         decos: []MonoCodeDecorationReq,) -> Vec[BlockDecorationSlot] {
-        return unsafe { (*self.raw_ptr).project_decoration_slots(first_line, decos) }
+        let Some(p) = self.active_raw() else { return Vec[BlockDecorationSlot].new() }
+        return unsafe { (*p).project_decoration_slots(first_line, decos) }
     }
 
     pub fn hit_test_code_offset(self,
@@ -854,14 +947,16 @@ impl MonoCodeSurface {
         y_px: f32,
         lines: []MonoCodeLine,
         allow_horizontal_overflow: bool,) -> Option[i64] {
-        return unsafe { (*self.raw_ptr).hit_test_code_offset(x_px, y_px, lines, allow_horizontal_overflow) }
+        let Some(p) = self.active_raw() else { return None }
+        return unsafe { (*p).hit_test_code_offset(x_px, y_px, lines, allow_horizontal_overflow) }
     }
 
     pub fn selection_to_highlights(self,
         lines: []MonoCodeLine,
         selection: EditorSelectionState,
         rgba8: u32,) -> Vec[MonoWordHighlight] {
-        return unsafe { (*self.raw_ptr).selection_to_highlights(lines, selection, rgba8) }
+        let Some(p) = self.active_raw() else { return Vec[MonoWordHighlight].new() }
+        return unsafe { (*p).selection_to_highlights(lines, selection, rgba8) }
     }
 
     pub fn extract_selected_code(lines: []MonoCodeLine,
@@ -876,11 +971,15 @@ impl MonoCodeSurface {
         lines: []MonoCodeLine,
         highlights: []MonoWordHighlight,
         theme: SurfaceThemeTokens,) -> bool {
-        return unsafe { (*self.raw_ptr).render_window(first_line, lines, highlights, theme) }
+        let Some(p) = self.active_raw() else { return false }
+        return unsafe { (*p).render_window(first_line, lines, highlights, theme) }
     }
 
     pub fn build_sibling_ui(self, style: Style, overlay_children: UiChildren) -> UiNode {
-        return unsafe { (*self.raw_ptr).build_sibling_ui(style, overlay_children) }
+        let Some(p) = self.active_raw() else {
+            return View(ViewProps { style: style, role: Role.Group, children: overlay_children })
+        }
+        return unsafe { (*p).build_sibling_ui(style, overlay_children) }
     }
 
 }
