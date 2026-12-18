@@ -657,6 +657,308 @@ pub fn test_queue_pop(q: usize) -> Option[DesktopEventC] {
 }
 
 // ============================================================================
+// Transactional Dual Frame Buffer Growth (Prepare + Commit)
+// ============================================================================
+
+pub struct FrameBufferEnsureResult {
+    pub ok: bool,
+    pub alloc_attempts: u32,
+    pub alloc_successes: u32,
+    pub freed_count: u32,
+}
+
+pub struct FrameBufferStateView {
+    pub rgba_ptr: usize,
+    pub rgba_len: usize,
+    pub rgba_cap: usize,
+    pub bgra_ptr: usize,
+    pub bgra_len: usize,
+    pub bgra_cap: usize,
+}
+
+struct FrameBufferPrep {
+    ok: bool,
+    rgba_grown: bool,
+    bgra_grown: bool,
+    new_rgba_ptr: usize,
+    new_bgra_ptr: usize,
+    alloc_attempts: u32,
+    alloc_successes: u32,
+    rollback_frees: u32,
+}
+
+@io
+fn frame_alloc_for_ensure(bytes_needed: usize, attempt_idx: u32, fail_on_attempt: u32) -> usize {
+    if fail_on_attempt != 0 && attempt_idx == fail_on_attempt {
+        return 0
+    }
+    return host_calloc(1, bytes_needed)
+}
+
+@io
+fn frame_buffers_prepare(st: WinHostState, bytes_needed: usize, fail_on_attempt: u32) -> FrameBufferPrep {
+    let mut plan = FrameBufferPrep {
+        ok: true,
+        rgba_grown: false,
+        bgra_grown: false,
+        new_rgba_ptr: 0,
+        new_bgra_ptr: 0,
+        alloc_attempts: 0,
+        alloc_successes: 0,
+        rollback_frees: 0,
+    }
+    if bytes_needed == 0 {
+        return plan
+    }
+    let need_rgba = st.rgba_frame_ptr == 0 || st.rgba_frame_cap < bytes_needed
+    let need_bgra = st.bgra_stage_ptr == 0 || st.bgra_stage_cap < bytes_needed
+
+    if need_rgba {
+        plan.alloc_attempts += 1
+        let cand_rgba = frame_alloc_for_ensure(bytes_needed, plan.alloc_attempts, fail_on_attempt)
+        if cand_rgba == 0 {
+            plan.ok = false
+            return plan
+        }
+        plan.alloc_successes += 1
+        plan.rgba_grown = true
+        plan.new_rgba_ptr = cand_rgba
+    }
+
+    if need_bgra {
+        plan.alloc_attempts += 1
+        let cand_bgra = frame_alloc_for_ensure(bytes_needed, plan.alloc_attempts, fail_on_attempt)
+        if cand_bgra == 0 {
+            if plan.rgba_grown && plan.new_rgba_ptr != 0 {
+                host_free(plan.new_rgba_ptr)
+                plan.rollback_frees += 1
+                plan.new_rgba_ptr = 0
+                plan.rgba_grown = false
+            }
+            plan.ok = false
+            return plan
+        }
+        plan.alloc_successes += 1
+        plan.bgra_grown = true
+        plan.new_bgra_ptr = cand_bgra
+    }
+
+    return plan
+}
+
+@io
+fn frame_buffers_commit(st_ptr: usize, st_in: WinHostState, bytes_needed: usize, plan: FrameBufferPrep) -> u32 {
+    let mut st = st_in
+    let old_rgba = st.rgba_frame_ptr
+    let old_bgra = st.bgra_stage_ptr
+
+    if plan.rgba_grown {
+        st.rgba_frame_ptr = plan.new_rgba_ptr
+        st.rgba_frame_cap = bytes_needed
+    }
+    if plan.bgra_grown {
+        st.bgra_stage_ptr = plan.new_bgra_ptr
+        st.bgra_stage_cap = bytes_needed
+    }
+    st.rgba_frame_len = bytes_needed
+    st.bgra_stage_len = bytes_needed
+    unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
+
+    let mut old_frees: u32 = 0
+    if plan.rgba_grown && old_rgba != 0 {
+        host_free(old_rgba)
+        old_frees += 1
+    }
+    if plan.bgra_grown && old_bgra != 0 {
+        host_free(old_bgra)
+        old_frees += 1
+    }
+    return old_frees
+}
+
+@io
+fn host_ensure_frame_buffers_with_fault(
+    st_ptr: usize,
+    bytes_needed: usize,
+    fail_on_attempt: u32,
+) -> FrameBufferEnsureResult {
+    if st_ptr == 0 {
+        return FrameBufferEnsureResult {
+            ok: false,
+            alloc_attempts: 0,
+            alloc_successes: 0,
+            freed_count: 0,
+        }
+    }
+    let st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
+    let plan = frame_buffers_prepare(st, bytes_needed, fail_on_attempt)
+    if !plan.ok {
+        return FrameBufferEnsureResult {
+            ok: false,
+            alloc_attempts: plan.alloc_attempts,
+            alloc_successes: plan.alloc_successes,
+            freed_count: plan.rollback_frees,
+        }
+    }
+    let old_frees = frame_buffers_commit(st_ptr, st, bytes_needed, plan)
+    return FrameBufferEnsureResult {
+        ok: true,
+        alloc_attempts: plan.alloc_attempts,
+        alloc_successes: plan.alloc_successes,
+        freed_count: old_frees,
+    }
+}
+
+@io
+pub fn test_frame_state_create() -> usize {
+    return host_calloc(1, 256)
+}
+
+@io
+pub fn test_frame_state_destroy(h: usize) -> u32 {
+    if h == 0 { return 0 }
+    let st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](h), 0) }
+    let mut freed: u32 = 0
+    if st.rgba_frame_ptr != 0 {
+        host_free(st.rgba_frame_ptr)
+        freed += 1
+    }
+    if st.bgra_stage_ptr != 0 {
+        host_free(st.bgra_stage_ptr)
+        freed += 1
+    }
+    host_free(h)
+    return freed
+}
+
+@io
+pub fn test_frame_state_seed_caps(h: usize, rgba_cap: usize, bgra_cap: usize) -> u32 {
+    if h == 0 { return 0 }
+    let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](h), 0) }
+    let mut allocated: u32 = 0
+    if rgba_cap > 0 {
+        let p = host_calloc(1, rgba_cap)
+        if p != 0 {
+            if st.rgba_frame_ptr != 0 {
+                host_free(st.rgba_frame_ptr)
+            }
+            st.rgba_frame_ptr = p
+            st.rgba_frame_cap = rgba_cap
+            st.rgba_frame_len = rgba_cap
+            allocated += 1
+        }
+    }
+    if bgra_cap > 0 {
+        let p = host_calloc(1, bgra_cap)
+        if p != 0 {
+            if st.bgra_stage_ptr != 0 {
+                host_free(st.bgra_stage_ptr)
+            }
+            st.bgra_stage_ptr = p
+            st.bgra_stage_cap = bgra_cap
+            st.bgra_stage_len = bgra_cap
+            allocated += 1
+        }
+    }
+    unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](h), 0, st) }
+    return allocated
+}
+
+@io
+pub fn test_frame_state_ensure(h: usize, bytes_needed: usize, fail_on_attempt: u32) -> FrameBufferEnsureResult {
+    return host_ensure_frame_buffers_with_fault(h, bytes_needed, fail_on_attempt)
+}
+
+@io
+pub fn test_frame_state_view(h: usize) -> FrameBufferStateView {
+    if h == 0 {
+        return FrameBufferStateView {
+            rgba_ptr: 0,
+            rgba_len: 0,
+            rgba_cap: 0,
+            bgra_ptr: 0,
+            bgra_len: 0,
+            bgra_cap: 0,
+        }
+    }
+    let st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](h), 0) }
+    return FrameBufferStateView {
+        rgba_ptr: st.rgba_frame_ptr,
+        rgba_len: st.rgba_frame_len,
+        rgba_cap: st.rgba_frame_cap,
+        bgra_ptr: st.bgra_stage_ptr,
+        bgra_len: st.bgra_stage_len,
+        bgra_cap: st.bgra_stage_cap,
+    }
+}
+
+@io
+pub fn test_frame_state_fill(h: usize, rgba_byte: u8, bgra_byte: u8) -> bool {
+    if h == 0 { return false }
+    let st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](h), 0) }
+    if st.rgba_frame_ptr != 0 && st.rgba_frame_len > 0 {
+        let base = builtin.lossy_to[i64](st.rgba_frame_ptr)
+        let n = builtin.lossy_to[i64](st.rgba_frame_len)
+        let mut i: i64 = 0
+        while i < n {
+            unsafe { ptr_store[u8](base, i, rgba_byte) }
+            i += 1
+        }
+    }
+    if st.bgra_stage_ptr != 0 && st.bgra_stage_len > 0 {
+        let base = builtin.lossy_to[i64](st.bgra_stage_ptr)
+        let n = builtin.lossy_to[i64](st.bgra_stage_len)
+        let mut i: i64 = 0
+        while i < n {
+            unsafe { ptr_store[u8](base, i, bgra_byte) }
+            i += 1
+        }
+    }
+    return true
+}
+
+@io
+pub fn test_frame_state_check_bytes(
+    h: usize,
+    rgba_byte: u8,
+    rgba_check_len: usize,
+    bgra_byte: u8,
+    bgra_check_len: usize,
+) -> bool {
+    if h == 0 { return false }
+    let st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](h), 0) }
+    if rgba_check_len > 0 {
+        if st.rgba_frame_ptr == 0 || st.rgba_frame_cap < rgba_check_len {
+            return false
+        }
+        let base = builtin.lossy_to[i64](st.rgba_frame_ptr)
+        let n = builtin.lossy_to[i64](rgba_check_len)
+        let mut i: i64 = 0
+        while i < n {
+            if unsafe { ptr_load[u8](base, i) } != rgba_byte {
+                return false
+            }
+            i += 1
+        }
+    }
+    if bgra_check_len > 0 {
+        if st.bgra_stage_ptr == 0 || st.bgra_stage_cap < bgra_check_len {
+            return false
+        }
+        let base = builtin.lossy_to[i64](st.bgra_stage_ptr)
+        let n = builtin.lossy_to[i64](bgra_check_len)
+        let mut i: i64 = 0
+        while i < n {
+            if unsafe { ptr_load[u8](base, i) } != bgra_byte {
+                return false
+            }
+            i += 1
+        }
+    }
+    return true
+}
+
+// ============================================================================
 // Win32 FFI + GDI Implementation (`@cfg(target_os: "windows")`)
 // ============================================================================
 
@@ -1581,25 +1883,8 @@ fn win_ensure_font(st_ptr: usize, family_utf8: usize, font_size_pt: f32) -> bool
 @cfg(target_os: "windows")
 @io
 fn win_ensure_frame_buffers(st_ptr: usize, bytes_needed: usize) -> bool {
-    let mut st = unsafe { ptr_load[WinHostState](builtin.lossy_to[i64](st_ptr), 0) }
-    if st.rgba_frame_cap < bytes_needed {
-        let nb = host_calloc(1, bytes_needed)
-        if nb == 0 { return false }
-        host_free(st.rgba_frame_ptr)
-        st.rgba_frame_ptr = nb
-        st.rgba_frame_cap = bytes_needed
-    }
-    if st.bgra_stage_cap < bytes_needed {
-        let nb = host_calloc(1, bytes_needed)
-        if nb == 0 { return false }
-        host_free(st.bgra_stage_ptr)
-        st.bgra_stage_ptr = nb
-        st.bgra_stage_cap = bytes_needed
-    }
-    st.rgba_frame_len = bytes_needed
-    st.bgra_stage_len = bytes_needed
-    unsafe { ptr_store[WinHostState](builtin.lossy_to[i64](st_ptr), 0, st) }
-    return true
+    let res = host_ensure_frame_buffers_with_fault(st_ptr, bytes_needed, 0)
+    return res.ok
 }
 
 @cfg(target_os: "windows")
