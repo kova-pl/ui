@@ -60,12 +60,14 @@ import x.ui.workbench.data_table.{VirtualDataTable, VirtualTableProps}
 import x.ui.workbench.diff_state.{DiffMode, DiffRowKind}
 import x.ui.workbench.editor_state.{
     CaretMoveCommand,
+    EditorByteRange,
     EmptySelectionCopyPolicy,
     PointerSelectionState,
     SelectionLanguage,
     TextEditSession,
     TripleClickMode,
     clamp_grapheme_boundary,
+    clamp_utf8_char_boundary,
     detect_selection_language,
     hit_test_mono_line_byte,
     paragraph_range_at,
@@ -338,10 +340,196 @@ fn test_portable_surfaces_table_shaper_and_vax() -> void {
     })
 }
 
+fn assert_valid_selection_invariants(ed: TextEditSession) -> void {
+    let n = ed.text.len()
+    assert_msg(ed.selection.anchor >= 0 && ed.selection.anchor <= n, "selection anchor within text bounds")
+    assert_msg(ed.selection.cursor >= 0 && ed.selection.cursor <= n, "selection cursor within text bounds")
+    assert_eq(clamp_utf8_char_boundary(ed.text, ed.selection.anchor), ed.selection.anchor)
+    assert_eq(clamp_utf8_char_boundary(ed.text, ed.selection.cursor), ed.selection.cursor)
+}
+
+@io
+fn test_ime_stale_pending_range_invalidation_and_utf8_invariants() -> void {
+    // 1. Immediate commit after empty preedit preserves replacement range, and pure copy does not drop it.
+    let mut base = TextEditSession.create("alpha beta gamma", false, false)
+    base.selection.anchor = 6
+    base.selection.cursor = 10 // "beta"
+    base = base.set_ime_preedit("b", 1)
+    base = base.set_ime_preedit("", 0)
+    assert_msg(base.pending_ime_commit_range.is_some(), "empty preedit keeps pending commit range")
+    assert_eq(base.copy_selected(EmptySelectionCopyPolicy.NoOp) ?? "", "beta")
+    assert_msg(base.pending_ime_commit_range.is_some(), "pure copy preserves pending IME range")
+    let mut imm = base
+    imm = imm.commit_text("BETA")
+    assert_eq(imm.text, "alpha BETA gamma")
+    assert_eq(imm.selection.anchor, 10)
+    assert_eq(imm.selection.cursor, 10)
+    assert_msg(imm.pending_ime_commit_range.is_none(), "commit clears pending range")
+    assert_valid_selection_invariants(imm)
+
+    // 2. Empty preedit -> move_caret (early-return Left/Right collapse, normal move, Shift-extend) -> commit.
+    let mut m_left = base
+    m_left = m_left.move_caret(CaretMoveCommand.Left, false)
+    assert_msg(m_left.pending_ime_commit_range.is_none(), "move_caret Left early return invalidates pending range")
+    m_left = m_left.commit_text("X")
+    assert_eq(m_left.text, "alpha Xbeta gamma")
+    assert_eq(m_left.selection.cursor, 7)
+    assert_valid_selection_invariants(m_left)
+
+    let mut m_right = base
+    m_right = m_right.move_caret(CaretMoveCommand.Right, false)
+    assert_msg(m_right.pending_ime_commit_range.is_none(), "move_caret Right early return invalidates pending range")
+    m_right = m_right.commit_text("Y")
+    assert_eq(m_right.text, "alpha betaY gamma")
+    assert_eq(m_right.selection.cursor, 11)
+    assert_valid_selection_invariants(m_right)
+
+    let mut m_end = base
+    m_end = m_end.move_caret(CaretMoveCommand.DocumentEnd, false)
+    assert_msg(m_end.pending_ime_commit_range.is_none(), "move_caret DocumentEnd invalidates pending range")
+    m_end = m_end.commit_text("!")
+    assert_eq(m_end.text, "alpha beta gamma!")
+    assert_eq(m_end.selection.cursor, 17)
+    assert_valid_selection_invariants(m_end)
+
+    let mut m_shift = base
+    m_shift = m_shift.move_caret(CaretMoveCommand.Right, true)
+    assert_msg(m_shift.pending_ime_commit_range.is_none(), "Shift-extend invalidates pending range")
+    assert_eq(m_shift.selection.anchor, 6)
+    assert_eq(m_shift.selection.cursor, 11)
+    m_shift = m_shift.commit_text("Z ")
+    assert_eq(m_shift.text, "alpha Z gamma")
+    assert_eq(m_shift.selection.cursor, 8)
+    assert_valid_selection_invariants(m_shift)
+
+    // 3. Empty preedit -> select_all -> commit replaces full buffer, not stale pending range.
+    let mut sa = base
+    sa = sa.select_all()
+    assert_msg(sa.pending_ime_commit_range.is_none(), "select_all invalidates pending range")
+    sa = sa.commit_text("replaced")
+    assert_eq(sa.text, "replaced")
+    assert_eq(sa.selection.anchor, 8)
+    assert_eq(sa.selection.cursor, 8)
+    assert_valid_selection_invariants(sa)
+
+    // 4. Empty preedit -> normal selection cut_selected -> commit inserts at post-cut cursor.
+    let (mut cut_ed, cut_txt) = base.cut_selected(EmptySelectionCopyPolicy.NoOp)
+    assert_eq(cut_txt ?? "", "beta")
+    assert_eq(cut_ed.text, "alpha  gamma")
+    assert_msg(cut_ed.pending_ime_commit_range.is_none(), "cut_selected invalidates pending range")
+    cut_ed = cut_ed.commit_text("NEW")
+    assert_eq(cut_ed.text, "alpha NEW gamma")
+    assert_eq(cut_ed.selection.cursor, 9)
+    assert_valid_selection_invariants(cut_ed)
+
+    // 5. Empty preedit -> WholeLine cut_selected -> commit stays in-bounds at post-cut line start.
+    let mut wl = TextEditSession.create("line1\nline2_long\nline3", false, false)
+    wl.selection.anchor = 16
+    wl.selection.cursor = 16
+    wl = wl.set_ime_preedit("l2", 2)
+    wl = wl.set_ime_preedit("", 0)
+    let (mut wl_after, wl_cut) = wl.cut_selected(EmptySelectionCopyPolicy.WholeLine)
+    assert_eq(wl_cut ?? "", "line2_long\n")
+    assert_eq(wl_after.text, "line1\nline3")
+    assert_msg(wl_after.pending_ime_commit_range.is_none(), "WholeLine cut invalidates pending range")
+    assert_valid_selection_invariants(wl_after)
+    wl_after = wl_after.commit_text("mid\n")
+    assert_eq(wl_after.text, "line1\nmid\nline3")
+    assert_eq(wl_after.selection.cursor, 10)
+    assert_valid_selection_invariants(wl_after)
+
+    // 6. Escape collapsing selection or cancelling stale pending IME range before commit.
+    let mut esc1 = TextEditSession.create("fn old_name() {}", false, false)
+    esc1.selection.anchor = 3
+    esc1.selection.cursor = 11
+    esc1 = esc1.set_ime_preedit("xin", 3)
+    esc1 = esc1.set_ime_preedit("", 0)
+    let (mut esc1_after, handled1) = esc1.handle_escape()
+    assert_msg(handled1 && esc1_after.selection.is_collapsed(), "Escape collapses selection")
+    assert_msg(esc1_after.pending_ime_commit_range.is_none(), "Escape clears pending range when collapsing selection")
+    esc1_after = esc1_after.commit_text("_2")
+    assert_eq(esc1_after.text, "fn old_name_2() {}")
+    assert_eq(esc1_after.selection.cursor, 13)
+    assert_valid_selection_invariants(esc1_after)
+
+    let mut esc2 = TextEditSession.create("abcdef", false, false)
+    esc2.pending_ime_commit_range = Some(EditorByteRange { begin: 2, end: 5 })
+    let (esc2_after, handled2) = esc2.handle_escape()
+    assert_msg(handled2 && esc2_after.pending_ime_commit_range.is_none(), "Escape cancels stale pending range on collapsed selection")
+    let (mut esc2_idle, handled2_again) = esc2_after.handle_escape()
+    assert_msg(!handled2_again, "second Escape is a no-op once stale state is cleared")
+    esc2_idle = esc2_idle.commit_text("Z")
+    assert_eq(esc2_idle.text, "Zabcdef")
+    assert_eq(esc2_idle.selection.cursor, 1)
+    assert_valid_selection_invariants(esc2_idle)
+
+    // 7. Chinese, emoji, and combining characters + UTF-8 boundary normalization before splice/caret calc.
+    let comb = "e" + encode_scalar_utf8(0x0301)
+    let uni_text = "你好🚀" + comb + "界"
+    let mut uni_ed = TextEditSession.create(uni_text, false, false)
+    uni_ed.selection.anchor = 3
+    uni_ed.selection.cursor = 10 // "好🚀"
+    uni_ed = uni_ed.set_ime_preedit("测试", 6)
+    uni_ed = uni_ed.set_ime_preedit("", 0)
+    uni_ed = uni_ed.move_caret(CaretMoveCommand.Right, false)
+    assert_eq(uni_ed.selection.cursor, 10)
+    uni_ed = uni_ed.commit_text("🌟")
+    assert_eq(uni_ed.text, "你好🚀🌟" + comb + "界")
+    assert_eq(uni_ed.selection.cursor, 14)
+    assert_valid_selection_invariants(uni_ed)
+
+    // Unaligned mid-UTF-8 pending range normalizes consistently for both splice and cursor calculation.
+    let mut norm_ed = TextEditSession.create(uni_text, false, false)
+    norm_ed.pending_ime_commit_range = Some(EditorByteRange { begin: 1, end: 8 }) // snaps to 0..6 ("你好")
+    norm_ed = norm_ed.commit_text("🔥")
+    assert_eq(norm_ed.text, "🔥🚀" + comb + "界")
+    assert_eq(norm_ed.selection.anchor, 4)
+    assert_eq(norm_ed.selection.cursor, 4)
+    assert_valid_selection_invariants(norm_ed)
+
+    // Out-of-bounds pending range clamps to text end without producing out-of-bounds cursor.
+    let mut oob_ed = TextEditSession.create("中文", false, false)
+    oob_ed.pending_ime_commit_range = Some(EditorByteRange { begin: 99, end: 120 })
+    oob_ed = oob_ed.commit_text("!")
+    assert_eq(oob_ed.text, "中文!")
+    assert_eq(oob_ed.selection.anchor, 7)
+    assert_eq(oob_ed.selection.cursor, 7)
+    assert_valid_selection_invariants(oob_ed)
+
+    // 8. Read-only editor and empty text edge cases.
+    let mut ro = TextEditSession.create("只读文本", true, false)
+    ro = ro.select_all()
+    ro = ro.set_ime_preedit("abc", 3)
+    ro = ro.set_ime_preedit("", 0)
+    assert_msg(ro.preedit_range.is_none() && ro.pending_ime_commit_range.is_none(), "read_only ignores IME preedit")
+    ro = ro.commit_text("edit")
+    assert_eq(ro.text, "只读文本")
+    let (ro_cut_ed, ro_cut) = ro.cut_selected(EmptySelectionCopyPolicy.WholeLine)
+    assert_msg(ro_cut.is_none() && ro_cut_ed.text == "只读文本", "read_only blocks WholeLine cut")
+    assert_eq(ro_cut_ed.copy_selected(EmptySelectionCopyPolicy.NoOp) ?? "", "只读文本")
+    assert_valid_selection_invariants(ro_cut_ed)
+
+    let mut empty = TextEditSession.create("", false, true)
+    empty = empty.set_ime_preedit("ni", 2)
+    empty = empty.set_ime_preedit("", 0)
+    empty = empty.move_caret(CaretMoveCommand.Left, false)
+    assert_msg(empty.pending_ime_commit_range.is_none(), "empty text move_caret clears pending range")
+    empty = empty.select_all()
+    let (mut empty_after, empty_cut) = empty.cut_selected(EmptySelectionCopyPolicy.WholeLine)
+    assert_msg(empty_cut.is_none(), "empty text WholeLine cut is None")
+    assert_valid_selection_invariants(empty_after)
+    empty_after = empty_after.commit_text("你好\r\n世界")
+    assert_eq(empty_after.text, "你好 世界")
+    assert_eq(empty_after.selection.anchor, 13)
+    assert_eq(empty_after.selection.cursor, 13)
+    assert_valid_selection_invariants(empty_after)
+}
+
 fn main() -> void {
     test_jihuayu_text_word_paragraph_and_utf16_boundaries()
     test_pointer_drag_threshold_multiclick_and_hit_test()
     test_keyboard_collapse_sticky_column_ime_and_copy()
+    test_ime_stale_pending_range_invalidation_and_utf8_invariants()
     test_portable_surfaces_table_shaper_and_vax()
     println("Desktop SDK v1.1 surfaces, jihuayu/text selection & copy, KOV-1611 shaper, and VirtualAX tests passed")
 }

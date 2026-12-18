@@ -880,10 +880,21 @@ fn step_word_right(text: String, from_offset: i64) -> i64 {
     return n
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn normalize_utf8_range(text: String, range: EditorByteRange) -> EditorByteRange {
+    let lo = clamp_utf8_char_boundary(text, range.begin)
+    let raw_hi = if range.end < lo { lo } else { range.end }
+    let hi = clamp_utf8_char_boundary(text, raw_hi)
+    return EditorByteRange { begin: lo, end: if hi < lo { lo } else { hi } }
+}
+
 fn splice_utf8_range(base: String, range: EditorByteRange, inserted: String) -> String {
     let n = str_byte_len(base)
-    let lo = clamp_utf8_char_boundary(base, range.begin)
-    let hi = clamp_utf8_char_boundary(base, if range.end < lo { lo } else { range.end })
+    let norm = normalize_utf8_range(base, range)
+    let lo = norm.begin
+    let hi = norm.end
     let ins_len = str_byte_len(inserted)
     let mut out = Bytes.try_with_capacity(n - (hi - lo) + ins_len + 8) catch { return base }
     let mut i: i64 = 0
@@ -972,10 +983,13 @@ impl TextEditSession {
         let n = str_byte_len(self.text)
         self.selection = EditorSelectionState { anchor: 0, cursor: n }
         self.preferred_column_cols = -1
+        self.pending_ime_commit_range = None
         return self
     }
 
-    /// `Escape` clears active IME preedit first, else collapses any non-empty selection.
+    /// `Escape` clears active IME preedit first, else collapses any non-empty selection
+    /// (invalidating any stale `pending_ime_commit_range`), else cancels a stale
+    /// `pending_ime_commit_range` if present.
     pub fn handle_escape(mut self) -> (TextEditSession, bool) {
         if self.preedit_range.is_some() || str_byte_len(self.preedit_text) > 0 {
             self.preedit_text = ""
@@ -988,6 +1002,11 @@ impl TextEditSession {
             let cur = clamp_utf8_char_boundary(self.text, self.selection.cursor)
             self.selection = EditorSelectionState.collapsed(cur)
             self.preferred_column_cols = -1
+            self.pending_ime_commit_range = None
+            return (self, true)
+        }
+        if self.pending_ime_commit_range.is_some() {
+            self.pending_ime_commit_range = None
             return (self, true)
         }
         return (self, false)
@@ -995,11 +1014,16 @@ impl TextEditSession {
 
     @io
     pub fn move_caret(mut self, cmd: CaretMoveCommand, extend_selection: bool) -> TextEditSession {
+        self.pending_ime_commit_range = None
         let n = str_byte_len(self.text)
         let cur = clamp_grapheme_boundary(self.text, self.selection.cursor)
         let anch = clamp_grapheme_boundary(self.text, self.selection.anchor)
         let has_sel = anch != cur
-        let r = self.selection.range()
+        let r = if anch <= cur {
+            EditorByteRange { begin: anch, end: cur }
+        } else {
+            EditorByteRange { begin: cur, end: anch }
+        }
 
         // Non-Shift collapse on directional keys without stepping an extra character (`jihuayu/text` parity)
         if has_sel && !extend_selection {
@@ -1120,24 +1144,32 @@ impl TextEditSession {
     pub fn cut_selected(mut self, policy: EmptySelectionCopyPolicy) -> (TextEditSession, Option[String]) {
         if self.read_only { return (self, None) }
         if !self.selection.is_collapsed() {
-            let r = self.selection.range()
+            let r = normalize_utf8_range(self.text, self.selection.range())
             let copied = slice_utf8_range(self.text, r)
             self.text = splice_utf8_range(self.text, r, "")
-            self.selection = EditorSelectionState.collapsed(r.begin)
+            self.selection = EditorSelectionState.collapsed(clamp_utf8_char_boundary(self.text, r.begin))
             self.preferred_column_cols = -1
+            self.preedit_text = ""
+            self.preedit_caret_byte = 0
+            self.preedit_range = None
+            self.pending_ime_commit_range = None
             return (self, Some(copied))
         }
         match policy {
             .NoOp => { return (self, None) },
             .WholeLine => {
                 if str_byte_len(self.text) == 0 { return (self, None) }
-                let lr = line_range_at(self.text, self.selection.cursor, true)
+                let lr = normalize_utf8_range(self.text, line_range_at(self.text, self.selection.cursor, true))
                 let raw = slice_utf8_range(self.text, lr)
                 let rn = str_byte_len(raw)
                 let copied = if rn > 0 && str_byte_at(raw, rn - 1) == 10 { raw } else { raw + "\n" }
                 self.text = splice_utf8_range(self.text, lr, "")
                 self.selection = EditorSelectionState.collapsed(clamp_utf8_char_boundary(self.text, lr.begin))
                 self.preferred_column_cols = -1
+                self.preedit_text = ""
+                self.preedit_caret_byte = 0
+                self.preedit_range = None
+                self.pending_ime_commit_range = None
                 return (self, Some(copied))
             },
         }
@@ -1150,32 +1182,35 @@ impl TextEditSession {
         if self.read_only { return self }
         if str_byte_len(preedit) == 0 {
             if let Some(active_range) = self.preedit_range {
-                self.pending_ime_commit_range = Some(active_range)
+                self.pending_ime_commit_range = Some(normalize_utf8_range(self.text, active_range))
             }
             self.preedit_text = ""
             self.preedit_caret_byte = 0
             self.preedit_range = None
             return self
         }
-        let rep = self.preedit_range ?? self.pending_ime_commit_range ?? self.selection.range()
+        let raw_rep = self.preedit_range ?? self.pending_ime_commit_range ?? self.selection.range()
+        let rep = normalize_utf8_range(self.text, raw_rep)
         self.preedit_range = Some(rep)
         self.pending_ime_commit_range = None
         self.preedit_text = preedit
-        self.preedit_caret_byte = clamp_byte_offset(caret_byte, 0, str_byte_len(preedit))
+        self.preedit_caret_byte = clamp_utf8_char_boundary(preedit, caret_byte)
         return self
     }
 
     /// Commits typed, pasted, or IME-finalized text into the buffer (normalizing `\r\n` / `\r`).
     pub fn commit_text(mut self, inserted: String) -> TextEditSession {
         if self.read_only { return self }
-        let target = self.preedit_range ?? self.pending_ime_commit_range ?? self.selection.range()
+        let raw_target = self.preedit_range ?? self.pending_ime_commit_range ?? self.selection.range()
+        let target = normalize_utf8_range(self.text, raw_target)
         self.preedit_text = ""
         self.preedit_caret_byte = 0
         self.preedit_range = None
         self.pending_ime_commit_range = None
         let clean = normalize_inserted_text(inserted, self.single_line)
         self.text = splice_utf8_range(self.text, target, clean)
-        self.selection = EditorSelectionState.after_edit(target, str_byte_len(clean))
+        let next_sel = EditorSelectionState.after_edit(target, str_byte_len(clean))
+        self.selection = EditorSelectionState.collapsed(clamp_utf8_char_boundary(self.text, next_sel.cursor))
         self.preferred_column_cols = -1
         return self
     }
