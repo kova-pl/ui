@@ -1,0 +1,288 @@
+//! Lifetime, idempotent destruction, alias sharing, and late-timer tests for ToastQueue.
+
+package main
+
+import std.mem.{ArenaMgr, ByteSize, UnsafeCell}
+
+import x.ui.behaviors.focus.{DualFocusChannel, HumanFocus}
+import x.ui.behaviors.toast.{ToastQueue, ToastSeverity, ToastSpec}
+import x.ui.clock.{SeekableClock, TimerCallback, TimerHandle, UiClock}
+import x.ui.controller.{ChangeMeta, ChangeReason, ChangeSource}
+import x.ui.effects.{io}
+
+struct LateTimerClock {
+    inner: SeekableClock,
+    captured: UnsafeCell[Option[TimerCallback]],
+    canceled: UnsafeCell[i64],
+}
+
+impl LateTimerClock {
+    fn create(start_ms: u64) -> LateTimerClock {
+        return LateTimerClock {
+            inner: SeekableClock.create(start_ms),
+            captured: UnsafeCell[Option[TimerCallback]].new(None),
+            canceled: UnsafeCell[i64].new(0),
+        }
+    }
+
+    fn cancel_count(self) -> i64 {
+        return self.canceled.get()
+    }
+
+    fn fire_captured(self) -> bool {
+        let Some(cb) = self.captured.get() else { return false }
+        cb()
+        return true
+    }
+
+    @io
+    fn destroy(self) -> void {
+        self.inner.destroy()
+    }
+}
+
+impl UiClock for LateTimerClock {
+    @no_suspend
+    pub fn now_ms(self) -> u64 { return self.inner.now_ms() }
+
+    @no_suspend
+    @io
+    pub fn schedule(self, delay_ms: u64, cb: TimerCallback) -> TimerHandle {
+        self.captured.set(Some(cb))
+        return self.inner.schedule(delay_ms, cb)
+    }
+
+    @no_suspend
+    pub fn cancel(self, handle: TimerHandle) -> void {
+        self.canceled.set(self.canceled.get() + 1)
+        self.inner.cancel(handle)
+    }
+}
+
+fn human_escape() -> ChangeMeta {
+    return ChangeMeta {
+        source: ChangeSource.Keyboard,
+        reason: ChangeReason.EscapeKey,
+    }
+}
+
+fn test_normal_queue_semantics() -> void {
+    let clock = SeekableClock.create(1000)
+    let focus = DualFocusChannel.create()
+    focus.observe_human(HumanFocus { target: Some(42), composing: false })
+    let toasts = ToastQueue[String].create(2, 4)
+
+    let id1 = toasts.push(clock, ToastSpec[String] {
+        payload: "First",
+        severity: ToastSeverity.Success,
+        dedupe_key: "k1",
+        duration_ms: Some(builtin.lossy_to[u64](2000)),
+    }) ?? { assert(false); return }
+    let id2 = toasts.push(clock, ToastSpec[String] {
+        payload: "Second",
+        severity: ToastSeverity.Info,
+        duration_ms: Some(builtin.lossy_to[u64](3000)),
+    }) ?? { assert(false); return }
+    let id3 = toasts.push(clock, ToastSpec[String] {
+        payload: "Third",
+        severity: ToastSeverity.Warning,
+        duration_ms: Some(builtin.lossy_to[u64](1500)),
+    }) ?? { assert(false); return }
+
+    assert_eq(toasts.visible_count(), 2)
+    assert_eq(toasts.queued_count(), 1)
+
+    // Deduplication updates in place and resets countdown.
+    clock.advance(1000)
+    let deduped = toasts.push(clock, ToastSpec[String] {
+        payload: "First updated",
+        severity: ToastSeverity.Success,
+        dedupe_key: "k1",
+        duration_ms: Some(builtin.lossy_to[u64](2000)),
+    }) ?? { assert(false); return }
+    assert_eq(deduped, id1)
+    let v0 = toasts.visible_at(0) ?? { assert(false); return }
+    assert_eq(v0.payload, "First updated")
+
+    // Pause preserves remaining time; resume promotes waiting toast in order.
+    clock.advance(500)
+    assert(toasts.pause(clock))
+    assert(toasts.is_paused())
+    assert(!toasts.pause(clock))
+    clock.advance(4000)
+    assert_eq(toasts.visible_count(), 2)
+    assert_eq(toasts.expired_count(), builtin.lossy_to[u64](0))
+
+    assert(toasts.resume(clock))
+    assert(!toasts.is_paused())
+    assert(!toasts.resume(clock))
+    clock.advance(1500)
+    assert_eq(toasts.expired_count(), builtin.lossy_to[u64](2))
+    assert_eq(toasts.visible_count(), 1)
+    assert_eq(toasts.queued_count(), 0)
+    let promoted = toasts.visible_at(0) ?? { assert(false); return }
+    assert_eq(promoted.id, id3)
+
+    toasts.destroy(clock)
+    focus.destroy()
+    clock.destroy()
+}
+
+fn test_repeat_and_alias_destroy() -> void {
+    let clock = SeekableClock.create(5000)
+    let focus = DualFocusChannel.create()
+    focus.observe_human(HumanFocus { target: Some(77), composing: false })
+
+    let toasts = ToastQueue[String].create(2, 4)
+    let alias = toasts
+
+    let id1 = toasts.push(clock, ToastSpec[String] {
+        payload: "Visible",
+        severity: ToastSeverity.Info,
+        duration_ms: Some(builtin.lossy_to[u64](2000)),
+    }) ?? { assert(false); return }
+    let _ = toasts.push(clock, ToastSpec[String] {
+        payload: "Visible 2",
+        severity: ToastSeverity.Info,
+        duration_ms: Some(builtin.lossy_to[u64](2500)),
+    })
+    let _ = toasts.push(clock, ToastSpec[String] {
+        payload: "Queued",
+        severity: ToastSeverity.Warning,
+        duration_ms: Some(builtin.lossy_to[u64](1500)),
+    })
+    assert_eq(alias.visible_count(), 2)
+    assert_eq(alias.queued_count(), 1)
+
+    // Destroy via alias, then repeat destroy on both original and alias.
+    alias.destroy(clock)
+    toasts.destroy(clock)
+    alias.destroy(clock)
+
+    assert(clock.is_quiescent())
+
+    // Queries return empty/zero without re-borrowing self.ptr.
+    assert_eq(toasts.visible_count(), 0)
+    assert_eq(toasts.queued_count(), 0)
+    assert(toasts.visible_at(0).is_none())
+    assert_eq(alias.visible_count(), 0)
+    assert_eq(alias.queued_count(), 0)
+    assert(alias.visible_at(0).is_none())
+
+    // Mutating operations return None/false and leave state unchanged.
+    assert(toasts.push(clock, ToastSpec[String] { payload: "After destroy" }).is_none())
+    assert(alias.push(clock, ToastSpec[String] { payload: "After destroy alias" }).is_none())
+    assert(!toasts.pause(clock))
+    assert(!alias.pause(clock))
+    assert(!toasts.is_paused())
+    assert(!toasts.resume(clock))
+    assert(!alias.resume(clock))
+    assert(!toasts.dismiss(clock, id1, human_escape(), focus))
+    assert(!alias.dismiss(clock, id1, human_escape(), focus))
+
+    // Void operations are safe no-ops after destroy.
+    toasts.clear(clock)
+    alias.clear(clock)
+    toasts.sync_region_interaction(clock, true, 77, focus)
+    assert(!toasts.is_paused())
+    toasts.sync_region_interaction(clock, false, 77, focus)
+    assert(!toasts.is_paused())
+
+    focus.destroy()
+    clock.destroy()
+}
+
+fn test_destroy_while_paused_blocks_resume() -> void {
+    let clock = SeekableClock.create(2000)
+    let focus = DualFocusChannel.create()
+    let toasts = ToastQueue[String].create(2, 2)
+    let alias = toasts
+
+    let _ = toasts.push(clock, ToastSpec[String] {
+        payload: "Paused toast",
+        severity: ToastSeverity.Info,
+        duration_ms: Some(builtin.lossy_to[u64](3000)),
+    })
+    assert(toasts.pause(clock))
+    assert(alias.is_paused())
+
+    toasts.destroy(clock)
+    alias.destroy(clock)
+
+    assert_eq(toasts.visible_count(), 0)
+    assert_eq(toasts.queued_count(), 0)
+    assert(toasts.is_paused())
+    assert(!toasts.resume(clock))
+    assert(!alias.resume(clock))
+    assert(!toasts.pause(clock))
+    toasts.sync_region_interaction(clock, false, 10, focus)
+    assert(toasts.is_paused())
+
+    focus.destroy()
+    clock.destroy()
+}
+
+fn test_late_timer_callback_after_destroy() -> void {
+    let late_clock = LateTimerClock.create(3000)
+    let toasts = ToastQueue[String].create(2, 2)
+    let alias = toasts
+
+    let _ = toasts.push(late_clock, ToastSpec[String] {
+        payload: "Expiring",
+        severity: ToastSeverity.Info,
+        duration_ms: Some(builtin.lossy_to[u64](1000)),
+    })
+    assert_eq(toasts.visible_count(), 1)
+    assert_eq(toasts.expired_count(), builtin.lossy_to[u64](0))
+
+    toasts.destroy(late_clock)
+    assert(late_clock.cancel_count() >= 1)
+
+    // Simulate a late-arriving timer callback firing after queue destruction.
+    assert(late_clock.fire_captured())
+
+    assert_eq(toasts.visible_count(), 0)
+    assert_eq(toasts.queued_count(), 0)
+    assert_eq(toasts.expired_count(), builtin.lossy_to[u64](0))
+    assert_eq(alias.expired_count(), builtin.lossy_to[u64](0))
+
+    // Subsequent repeated destroy remains safe.
+    alias.destroy(late_clock)
+    late_clock.destroy()
+}
+
+fn test_scoped_arena_reclamation() -> void {
+    // Verify ToastQueue liveness cells follow the caller's mem arena without leaking.
+    let mut round: i64 = 0
+    while round < 4 {
+        let scoped = ArenaMgr.new(ByteSize.b(65536))
+        with (mem: scoped) {
+            let clock = SeekableClock.create(100)
+            let toasts = ToastQueue[String].create(2, 2)
+            let alias = toasts
+            let _ = toasts.push(clock, ToastSpec[String] {
+                payload: "Scoped",
+                duration_ms: Some(builtin.lossy_to[u64](500)),
+            })
+            toasts.destroy(clock)
+            alias.destroy(clock)
+            assert_eq(toasts.visible_count(), 0)
+            assert(toasts.push(clock, ToastSpec[String] { payload: "Blocked" }).is_none())
+            clock.destroy()
+        }
+        scoped.destroy()
+        round += 1
+    }
+}
+
+fn main() {
+    let memory = ArenaMgr.new(ByteSize.b(16777216))
+    defer memory.destroy()
+    with (mem: memory) {
+        test_normal_queue_semantics()
+        test_repeat_and_alias_destroy()
+        test_destroy_while_paused_blocks_resume()
+        test_late_timer_callback_after_destroy()
+        test_scoped_arena_reclamation()
+    }
+}
