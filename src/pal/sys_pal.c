@@ -9,6 +9,31 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(_WIN32) || defined(KOVA_PAL_TEST_QPC_SCALE)
+static int64_t pal_qpc_ticks_to_ns(int64_t ticks, int64_t freq) {
+    const uint64_t ns_per_sec = 1000000000ULL, max_ns = (uint64_t)INT64_MAX;
+    if (ticks <= 0 || freq <= 0) return 0;
+    uint64_t t = (uint64_t)ticks, f = (uint64_t)freq;
+    uint64_t whole_sec = t / f, rem = t % f;
+    if (whole_sec > max_ns / ns_per_sec) return INT64_MAX;
+    uint64_t whole_ns = whole_sec * ns_per_sec, rem_ns = 0;
+    if (rem <= UINT64_MAX / ns_per_sec) {
+        rem_ns = (rem * ns_per_sec) / f;
+    } else {
+        uint64_t acc = 0;
+        for (int bit = 29; bit >= 0; --bit) {
+            rem_ns <<= 1; acc <<= 1;
+            if (acc >= f) { acc -= f; ++rem_ns; }
+            if ((ns_per_sec >> bit) & 1ULL) {
+                acc += rem;
+                if (acc >= f) { acc -= f; ++rem_ns; }
+            }
+        }
+    }
+    if (rem_ns > max_ns - whole_ns) return INT64_MAX;
+    return (int64_t)(whole_ns + rem_ns);
+}
+#endif
 int32_t kova_pal_format_g(char* out, size_t capacity, double value, int32_t precision) {
 return snprintf(out, capacity, "%.*g", (int)precision, value); }
 void* kova_pal_calloc(size_t nmemb, size_t size) { return calloc(nmemb, size); } void  kova_pal_free(void* ptr) { free(ptr); }
@@ -228,8 +253,9 @@ if (fd >= 0) closesocket((SOCKET)fd); } int64_t kova_pal_proc_pid(void) { return
 int64_t kova_pal_proc_start_time_ns(int64_t pid) { HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid); if (!h) return 1;
 FILETIME ct, et, kt, ut; int64_t res = 1; if (GetProcessTimes(h, &ct, &et, &kt, &ut)) { ULARGE_INTEGER u; u.LowPart = ct.dwLowDateTime;
 u.HighPart = ct.dwHighDateTime; if (u.QuadPart > 116444736000000000ULL) { res = (int64_t)((u.QuadPart - 116444736000000000ULL) * 100ULL); } }
-CloseHandle(h); return res > 0 ? res : 1; } int64_t kova_pal_monotonic_ns(void) { LARGE_INTEGER freq, now; QueryPerformanceFrequency(&freq);
-QueryPerformanceCounter(&now); return (int64_t)((now.QuadPart * 1000000000LL) / freq.QuadPart); } void kova_pal_sleep_ms(uint32_t ms) { Sleep(ms); }
+CloseHandle(h); return res > 0 ? res : 1; } int64_t kova_pal_monotonic_ns(void) { LARGE_INTEGER freq, now;
+if (!QueryPerformanceFrequency(&freq) || !QueryPerformanceCounter(&now)) return 0;
+return pal_qpc_ticks_to_ns((int64_t)now.QuadPart, (int64_t)freq.QuadPart); } void kova_pal_sleep_ms(uint32_t ms) { Sleep(ms); }
 int64_t kova_pal_file_mtime_ns(const char* path_utf8) { wchar_t* wpath = pal_utf8_to_wide_early(path_utf8); if (!wpath) return -1;
 WIN32_FILE_ATTRIBUTE_DATA data; BOOL ok = GetFileAttributesExW(wpath, GetFileExInfoStandard, &data); free(wpath); if (!ok) return -1;
 ULARGE_INTEGER u; u.LowPart = data.ftLastWriteTime.dwLowDateTime; u.HighPart = data.ftLastWriteTime.dwHighDateTime;
