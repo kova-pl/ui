@@ -1,0 +1,321 @@
+//! R8 PR-02 DataGrid row-index bounds & TSV single-lookup regression + benchmark suite.
+
+package main
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.time.{Instant}
+import x.ui.surfaces.types.{
+    ColumnKey, ColumnPin, DataBudgetConfig, DataDenseError, DataGridColumnSpec,
+    DataGridState, DataWindowStore, GridViewport2D, RowKey,
+}
+
+fn make_columns(col_count: i64) -> Vec[DataGridColumnSpec] {
+    let mut cols = Vec[DataGridColumnSpec].with_capacity(col_count)
+    let mut i: i64 = 0
+    while i < col_count {
+        cols.push(DataGridColumnSpec {
+            key: ColumnKey { id: builtin.lossy_to[u64](i + 1), name: "c_" + fmt_i64(i) },
+            title: "C" + fmt_i64(i),
+            width_px: 100.0,
+            pin: ColumnPin.None,
+            editable: true,
+            sortable: true,
+        })
+        i += 1
+    }
+    return cols
+}
+
+fn make_single_cell(val: String) -> Vec[String] {
+    let mut cells = Vec[String].with_capacity(1)
+    cells.push(val)
+    return cells
+}
+
+fn is_out_of_bounds(err: DataDenseError) -> bool {
+    return match err { .OutOfBounds => true, _ => false }
+}
+
+fn is_cancelled(err: DataDenseError) -> bool {
+    return match err { .Cancelled => true, _ => false }
+}
+
+fn is_stale_generation(err: DataDenseError) -> bool {
+    return match err { .StaleGeneration => true, _ => false }
+}
+
+fn is_budget_exceeded(err: DataDenseError) -> bool {
+    return match err { .BudgetExceeded => true, _ => false }
+}
+
+@io
+fn test_apply_snapshot_row_bounds_and_priority() -> void {
+    let budget = DataBudgetConfig {
+        max_cached_rows: 16,
+        max_cached_bytes: 65536,
+        page_size: 8,
+        max_copy_bytes: 4096,
+    }
+    let mut store = DataWindowStore.create(budget) catch { assert(false); return }
+    let gen = store.begin_snapshot_load(None)
+
+    // Seed baseline row 0 so we can verify invalid writes leave existing state untouched.
+    let base_cells = make_single_cell("base-0")
+    assert(store.apply_snapshot_row(gen, 0, RowKey { value: 1 }, move base_cells, None).is_ok())
+    assert(store.total_rows.is_none())
+    assert(store.known_loaded_end == 1)
+    assert(store.cached_row_count() == 1)
+
+    let prev_bytes = store.stats.cached_bytes
+    let prev_evictions = store.stats.eviction_count
+    let prev_rejected = store.stats.late_results_rejected
+    let prev_epoch = store.frame_epoch
+
+    // i64::MAX (9223372036854775807) has unrepresentable known_loaded_end (row_index + 1)
+    // and must return OutOfBounds without mutating total_rows, known_loaded_end, cache, or stats.
+    let max_idx_cells = make_single_cell("overflow-row")
+    match store.apply_snapshot_row(gen, 9223372036854775807, RowKey { value: 99 }, move max_idx_cells, Some(100)) {
+        Err(e) => { assert(is_out_of_bounds(e)) },
+        Ok(_) => { assert(false) },
+    }
+    assert(store.total_rows.is_none())
+    assert(store.known_loaded_end == 1)
+    assert(store.cached_row_count() == 1)
+    assert(store.stats.cached_rows == 1)
+    assert(store.stats.cached_bytes == prev_bytes)
+    assert(store.stats.eviction_count == prev_evictions)
+    assert(store.stats.late_results_rejected == prev_rejected)
+    assert(store.frame_epoch == prev_epoch)
+    assert(store.read_cell_direct(9223372036854775807, 0).is_none())
+
+    // Negative indices (-1 and i64::MIN) also return OutOfBounds with zero state mutation.
+    let neg_one_cells = make_single_cell("neg-1")
+    match store.apply_snapshot_row(gen, -1, RowKey { value: 100 }, move neg_one_cells, Some(50)) {
+        Err(e) => { assert(is_out_of_bounds(e)) },
+        Ok(_) => { assert(false) },
+    }
+    let min_idx_cells = make_single_cell("neg-min")
+    match store.apply_snapshot_row(gen, -9223372036854775807 - 1, RowKey { value: 101 }, move min_idx_cells, Some(50)) {
+        Err(e) => { assert(is_out_of_bounds(e)) },
+        Ok(_) => { assert(false) },
+    }
+    assert(store.total_rows.is_none())
+    assert(store.known_loaded_end == 1)
+    assert(store.cached_row_count() == 1)
+    assert(store.stats.cached_bytes == prev_bytes)
+
+    // Maximum representable index (i64::MAX - 1 = 9223372036854775806) succeeds cleanly.
+    let max_valid_idx: i64 = 9223372036854775806
+    let edge_cells = make_single_cell("edge-max")
+    assert(store.apply_snapshot_row(gen, max_valid_idx, RowKey { value: 102 }, move edge_cells, None).is_ok())
+    assert(store.known_loaded_end == 9223372036854775807)
+    assert(store.effective_row_count() == 9223372036854775807)
+    assert(store.cached_row_count() == 2)
+    let edge_val = store.read_cell_direct(max_valid_idx, 0) ?? ""
+    assert(edge_val == "edge-max")
+
+    // Error priority: StaleGeneration takes precedence over OutOfBounds.
+    let stale_cells = make_single_cell("stale")
+    match store.apply_snapshot_row(gen - 1, 9223372036854775807, RowKey { value: 103 }, move stale_cells, None) {
+        Err(e) => { assert(is_stale_generation(e)) },
+        Ok(_) => { assert(false) },
+    }
+    assert(store.stats.late_results_rejected == prev_rejected + 1)
+
+    // Error priority: Cancelled takes precedence over OutOfBounds and StaleGeneration.
+    let _cancel_gen = store.cancel_inflight()
+    let cancel_cells = make_single_cell("cancelled")
+    match store.apply_snapshot_row(gen, 9223372036854775807, RowKey { value: 104 }, move cancel_cells, None) {
+        Err(e) => { assert(is_cancelled(e)) },
+        Ok(_) => { assert(false) },
+    }
+    assert(store.stats.late_results_rejected == prev_rejected + 2)
+    println("test_apply_snapshot_row_bounds_and_priority PASS")
+}
+
+@io
+fn test_extract_copy_tsv_direction_sparse_utf8_and_no_lru_mutation() -> void {
+    // Cache capacity of 3 lets us verify LRU order is untouched by TSV export.
+    let budget = DataBudgetConfig {
+        max_cached_rows: 3,
+        max_cached_bytes: 65536,
+        page_size: 4,
+        max_copy_bytes: 4096,
+    }
+    let mut store = DataWindowStore.create(budget) catch { assert(false); return }
+    let cols = make_columns(4)
+    let vp = GridViewport2D { viewport_w: 640.0, viewport_h: 320.0 }
+    let mut grid = DataGridState.create(move cols, vp) catch { assert(false); return }
+
+    let gen = store.begin_snapshot_load(Some(10))
+    grid.sync_generation(gen)
+
+    // Row 0: Chinese + Emoji + ASCII (oldest in LRU).
+    let mut r0 = Vec[String].with_capacity(4)
+    r0.push("中文")
+    r0.push("🚀")
+    r0.push("c2")
+    r0.push("c3")
+    assert(store.apply_snapshot_row(gen, 0, RowKey { value: 10 }, move r0, Some(10)).is_ok())
+
+    // Row 1: intentionally missing (sparse cache).
+
+    // Row 2: empty row (0 cells).
+    let r2 = Vec[String].new()
+    assert(store.apply_snapshot_row(gen, 2, RowKey { value: 12 }, move r2, Some(10)).is_ok())
+
+    // Row 3: partial row (missing cols 2 and 3).
+    let mut r3 = Vec[String].with_capacity(2)
+    r3.push("only0")
+    r3.push("Emoji🔥")
+    assert(store.apply_snapshot_row(gen, 3, RowKey { value: 13 }, move r3, Some(10)).is_ok())
+
+    let expected = "中文\t🚀\tc2\tc3\n\t\t\t\n\t\t\t\nonly0\tEmoji🔥\t\t"
+    let epoch_before = store.frame_epoch
+    let evictions_before = store.stats.eviction_count
+
+    // Forward selection: (0,0) -> (3,3).
+    assert(grid.select_cell(0, 0, store.effective_row_count()).is_ok())
+    assert(grid.extend_selection_to(3, 3, store.effective_row_count()).is_ok())
+    let fwd = grid.extract_copy_tsv(store, 4096) catch { assert(false); return }
+    assert(fwd == expected)
+
+    // Reverse selection: (3,3) -> (0,0) must match forward selection byte-for-byte.
+    assert(grid.select_cell(3, 3, store.effective_row_count()).is_ok())
+    assert(grid.extend_selection_to(0, 0, store.effective_row_count()).is_ok())
+    let rev = grid.extract_copy_tsv(store, 4096) catch { assert(false); return }
+    assert(rev == fwd)
+
+    // Cross-diagonal selections: (3,0) -> (0,3) and (0,3) -> (3,0).
+    assert(grid.select_cell(3, 0, store.effective_row_count()).is_ok())
+    assert(grid.extend_selection_to(0, 3, store.effective_row_count()).is_ok())
+    let diag1 = grid.extract_copy_tsv(store, 4096) catch { assert(false); return }
+    assert(diag1 == fwd)
+
+    assert(grid.select_cell(0, 3, store.effective_row_count()).is_ok())
+    assert(grid.extend_selection_to(3, 0, store.effective_row_count()).is_ok())
+    let diag2 = grid.extract_copy_tsv(store, 4096) catch { assert(false); return }
+    assert(diag2 == fwd)
+
+    // Export row 0 alone; must NOT refresh row 0's LRU tick or frame_epoch.
+    assert(grid.select_cell(0, 0, store.effective_row_count()).is_ok())
+    assert(grid.extend_selection_to(0, 3, store.effective_row_count()).is_ok())
+    let row0_tsv = grid.extract_copy_tsv(store, 4096) catch { assert(false); return }
+    assert(row0_tsv == "中文\t🚀\tc2\tc3")
+    assert(store.frame_epoch == epoch_before)
+    assert(store.stats.eviction_count == evictions_before)
+
+    // Inserting row 4 into a 3-row cache must still evict row 0 (the oldest).
+    let r4 = make_single_cell("row4")
+    assert(store.apply_snapshot_row(gen, 4, RowKey { value: 14 }, move r4, Some(10)).is_ok())
+    assert(store.stats.eviction_count == 1)
+    assert(store.row_key_at(0).is_none())
+    assert(store.row_key_at(2).is_some())
+    assert(store.row_key_at(3).is_some())
+    assert(store.row_key_at(4).is_some())
+    println("test_extract_copy_tsv_direction_sparse_utf8_and_no_lru_mutation PASS")
+}
+
+@io
+fn test_extract_copy_tsv_budget_semantics() -> void {
+    let budget = DataBudgetConfig {
+        max_cached_rows: 16,
+        max_cached_bytes: 65536,
+        page_size: 8,
+        max_copy_bytes: 4096,
+    }
+    let mut store = DataWindowStore.create(budget) catch { assert(false); return }
+    let cols = make_columns(1)
+    let vp = GridViewport2D { viewport_w: 320.0, viewport_h: 240.0 }
+    let mut grid = DataGridState.create(move cols, vp) catch { assert(false); return }
+
+    let gen = store.begin_snapshot_load(Some(3))
+    grid.sync_generation(gen)
+
+    let mut r: i64 = 0
+    while r < 3 {
+        let cells = make_single_cell("aa")
+        assert(store.apply_snapshot_row(gen, r, RowKey { value: builtin.lossy_to[u64](r + 1) }, move cells, Some(3)).is_ok())
+        r += 1
+    }
+
+    assert(grid.select_cell(0, 0, store.effective_row_count()).is_ok())
+    assert(grid.extend_selection_to(2, 0, store.effective_row_count()).is_ok())
+
+    // Three rows of "aa" -> "aa\naa\naa" (8 bytes).
+    // Budget 5 must fail with BudgetExceeded.
+    match grid.extract_copy_tsv(store, 5) {
+        Err(e) => { assert(is_budget_exceeded(e)) },
+        Ok(_) => { assert(false) },
+    }
+    // Budget 7 must also fail with BudgetExceeded.
+    match grid.extract_copy_tsv(store, 7) {
+        Err(e) => { assert(is_budget_exceeded(e)) },
+        Ok(_) => { assert(false) },
+    }
+    // Budget 8 must succeed with the exact 8-byte output.
+    let exact = grid.extract_copy_tsv(store, 8) catch { assert(false); return }
+    assert(exact == "aa\naa\naa")
+    assert(exact.len() == 8)
+    println("test_extract_copy_tsv_budget_semantics PASS")
+}
+
+@io
+fn bench_large_selection_extract_copy_tsv() -> void {
+    let row_count: i64 = 256
+    let col_count: i64 = 32
+    let budget = DataBudgetConfig {
+        max_cached_rows: row_count,
+        max_cached_bytes: 4194304,
+        page_size: 64,
+        max_copy_bytes: 1048576,
+    }
+    let mut store = DataWindowStore.create(budget) catch { assert(false); return }
+    let cols = make_columns(col_count)
+    let vp = GridViewport2D { viewport_w: 1280.0, viewport_h: 720.0 }
+    let mut grid = DataGridState.create(move cols, vp) catch { assert(false); return }
+
+    let gen = store.begin_snapshot_load(Some(row_count))
+    grid.sync_generation(gen)
+
+    let mut r: i64 = 0
+    while r < row_count {
+        let mut cells = Vec[String].with_capacity(col_count)
+        let mut c: i64 = 0
+        while c < col_count {
+            cells.push("r" + fmt_i64(r) + "c" + fmt_i64(c))
+            c += 1
+        }
+        assert(store.apply_snapshot_row(gen, r, RowKey { value: builtin.lossy_to[u64](r + 1) }, move cells, Some(row_count)).is_ok())
+        r += 1
+    }
+
+    // Select 128 rows x 32 cols = 4,096 cells from a 256-row cache.
+    assert(grid.select_cell(64, 0, store.effective_row_count()).is_ok())
+    assert(grid.extend_selection_to(191, col_count - 1, store.effective_row_count()).is_ok())
+
+    let iterations: i64 = 20
+    let t0 = Instant.now()
+    let mut it: i64 = 0
+    let mut last_len: i64 = 0
+    while it < iterations {
+        let out = grid.extract_copy_tsv(store, budget.max_copy_bytes) catch { assert(false); return }
+        assert(out.len() > 0 && out.len() <= budget.max_copy_bytes)
+        last_len = out.len()
+        it += 1
+    }
+    let total_ns = Instant.now().saturating_duration_since(t0).as_nanos()
+    let avg_us = (total_ns / iterations) / 1000
+    println("BENCH_R8_LARGE_TSV_EXPORT rows=128 cols=32 cache=256 iters=" + fmt_i64(iterations) +
+            " bytes=" + fmt_i64(last_len) + " avg_us=" + fmt_i64(avg_us))
+}
+
+@io
+fn main() -> void {
+    test_apply_snapshot_row_bounds_and_priority()
+    test_extract_copy_tsv_direction_sparse_utf8_and_no_lru_mutation()
+    test_extract_copy_tsv_budget_semantics()
+    bench_large_selection_extract_copy_tsv()
+    println("test_r8_data_grid_rows PASS")
+}
