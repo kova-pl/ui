@@ -1,0 +1,473 @@
+//! Regression and performance-trend tests for bounded TUI input buffering
+//! and cursor-based streaming consumption (R10 PR-05).
+
+package tests.pure_kova.test_r10_tui_input
+
+import std.task.{monotonic_now_ns}
+import std.text.{byte_len}
+import x.pal.sys.{sb_byte, sb_finish, sb_new, slice_bytes_exact}
+import x.ui.tui.cell_buffer.{ansi_escape, encode_utf8}
+import x.ui.tui.input.{
+    InputEventKind,
+    InputParser,
+    KeyCode,
+    MAX_CSI_BYTES,
+    MAX_DCS_BYTES,
+    MAX_OSC_BYTES,
+    MAX_PASTE_BYTES,
+}
+
+fn repeat_ascii(ch: String, count: i64) -> String {
+    let mut acc = ""
+    let mut base = ch
+    let mut n = count
+    while n > 0 {
+        if (n & 1) != 0 {
+            acc = acc + base
+        }
+        n = n >> 1
+        if n > 0 {
+            base = base + base
+        }
+    }
+    return acc
+}
+
+fn raw_bytes_3(a: u8, b: u8, c: u8) -> String {
+    let buf = sb_new()
+    sb_byte(buf, a)
+    sb_byte(buf, b)
+    sb_byte(buf, c)
+    return sb_finish(buf)
+}
+
+fn test_one_mib_plain_text_single_and_chunked() -> void {
+    let total: i64 = 1048576
+    let payload = repeat_ascii("a", total)
+    assert_eq(byte_len(payload), total)
+
+    // Single 1 MiB feed.
+    let mut single_parser = InputParser.create()
+    let single_events = single_parser.feed(payload)
+    assert_eq(single_events.len(), total)
+    assert_eq(single_events.index_get(0).kind, InputEventKind.Text)
+    assert_eq(single_events.index_get(0).text, "a")
+    assert_eq(single_events.index_get(total / 2).text, "a")
+    assert_eq(single_events.index_get(total - 1).text, "a")
+    assert_eq(single_parser.pending_len(), 0)
+    single_events.drop()
+
+    // Chunked 1 MiB feed (1024 chunks x 1024 bytes).
+    let mut chunk_parser = InputParser.create()
+    let chunk = repeat_ascii("b", 1024)
+    let mut count: i64 = 0
+    for _ in 0..1024 {
+        let ev = chunk_parser.feed(chunk)
+        assert_eq(ev.len(), 1024)
+        assert_eq(ev.index_get(0).text, "b")
+        assert_eq(ev.index_get(1023).text, "b")
+        count += ev.len()
+        ev.drop()
+    }
+    assert_eq(count, total)
+    assert_eq(chunk_parser.pending_len(), 0)
+}
+
+fn feed_unicode_byte_by_byte(code: u32, expected: String) -> void {
+    let encoded = encode_utf8(code)
+    let size = byte_len(encoded)
+    assert(size >= 2)
+    let mut parser = InputParser.create()
+    let mut i: i64 = 0
+    while i < size - 1 {
+        let piece = slice_bytes_exact(encoded, i, i + 1)
+        let ev = parser.feed(piece)
+        assert_eq(ev.len(), 0)
+        assert_eq(parser.pending_len(), builtin.lossy_to[i32](i + 1))
+        ev.drop()
+        i += 1
+    }
+    let last = slice_bytes_exact(encoded, size - 1, size)
+    let done = parser.feed(last)
+    assert_eq(done.len(), 1)
+    assert_eq(done.index_get(0).kind, InputEventKind.Text)
+    assert_eq(done.index_get(0).key, KeyCode.Character(code))
+    assert_eq(done.index_get(0).text, expected)
+    assert_eq(parser.pending_len(), 0)
+    done.drop()
+}
+
+fn test_byte_by_byte_cross_chunk_unicode_and_crlf() -> void {
+    feed_unicode_byte_by_byte(0x00e9, "é")
+    feed_unicode_byte_by_byte(0x754c, "界")
+    feed_unicode_byte_by_byte(0x1f600, "😀")
+
+    // Verify CRLF merge across chunks stays intact with cursor consumption.
+    let mut parser = InputParser.create()
+    let r = parser.feed("\r")
+    assert_eq(r.len(), 1)
+    assert_eq(r.index_get(0).key, KeyCode.Enter)
+    r.drop()
+
+    let lf_x = parser.feed("\nx")
+    assert_eq(lf_x.len(), 1)
+    assert_eq(lf_x.index_get(0).text, "x")
+    lf_x.drop()
+}
+
+fn test_paste_overflow_discard_and_recovery() -> void {
+    let esc = ansi_escape()
+    let mut parser = InputParser.create()
+
+    let start_chunk = esc + "[200~"
+    let ev0 = parser.feed(start_chunk)
+    assert_eq(ev0.len(), 0)
+    assert_eq(parser.in_paste(), true)
+    ev0.drop()
+
+    // Exceed MAX_PASTE_BYTES across multiple chunks; no payload bytes may become keys.
+    let block = repeat_ascii("p", 8192)
+    let mut fed: i64 = 0
+    while fed <= MAX_PASTE_BYTES + 16384 {
+        let ev = parser.feed(block)
+        assert_eq(ev.len(), 0)
+        assert_eq(parser.in_paste(), true)
+        assert_eq(parser.escape_pending(), false)
+        ev.drop()
+        fed += 8192
+    }
+    assert(parser.pending_len() <= 5)
+
+    // Escape timeout during discard must not reinterpret buffered bytes.
+    let esc_flush = parser.flush_escape()
+    assert_eq(esc_flush.len(), 0)
+    esc_flush.drop()
+
+    // End marker split across chunks still resynchronizes cleanly.
+    let split_end_1 = esc + "[20"
+    let ev_s1 = parser.feed(split_end_1)
+    assert_eq(ev_s1.len(), 0)
+    assert_eq(parser.in_paste(), true)
+    ev_s1.drop()
+
+    let split_end_2 = "1~z"
+    let ev_s2 = parser.feed(split_end_2)
+    assert_eq(ev_s2.len(), 1)
+    assert_eq(ev_s2.index_get(0).kind, InputEventKind.Text)
+    assert_eq(ev_s2.index_get(0).text, "z")
+    assert_eq(parser.in_paste(), false)
+    assert_eq(parser.pending_len(), 0)
+    ev_s2.drop()
+
+    // Single huge feed containing over-limit paste + trailing normal key.
+    let huge_paste = esc + "[200~" + repeat_ascii("q", MAX_PASTE_BYTES + 4096) + esc + "[201~k"
+    let ev_huge = parser.feed(huge_paste)
+    assert_eq(ev_huge.len(), 1)
+    assert_eq(ev_huge.index_get(0).text, "k")
+    assert_eq(parser.in_paste(), false)
+    assert_eq(parser.pending_len(), 0)
+    ev_huge.drop()
+
+    // EOF recovery while discarding an unclosed over-limit paste.
+    let unclosed = esc + "[200~" + repeat_ascii("r", MAX_PASTE_BYTES + 4096)
+    let ev_u = parser.feed(unclosed)
+    assert_eq(ev_u.len(), 0)
+    ev_u.drop()
+    let ev_eof = parser.flush()
+    assert_eq(ev_eof.len(), 0)
+    assert_eq(parser.in_paste(), false)
+    assert_eq(parser.pending_len(), 0)
+    ev_eof.drop()
+    let after_eof = parser.feed("ok")
+    assert_eq(after_eof.len(), 2)
+    assert_eq(after_eof.index_get(0).text, "o")
+    assert_eq(after_eof.index_get(1).text, "k")
+    after_eof.drop()
+}
+
+fn test_osc_dcs_csi_overflow_and_recovery() -> void {
+    let esc = ansi_escape()
+    let bel = encode_utf8(7)
+    let mut parser = InputParser.create()
+
+    // OSC overflow + split ST (ESC \) terminator recovery.
+    let osc_big = esc + "]0;" + repeat_ascii("o", MAX_OSC_BYTES + 2048) + esc
+    let ev_osc1 = parser.feed(osc_big)
+    assert_eq(ev_osc1.len(), 0)
+    assert_eq(parser.escape_pending(), false)
+    assert(parser.pending_len() <= 1)
+    ev_osc1.drop()
+
+    let osc_t = parser.flush_escape()
+    assert_eq(osc_t.len(), 0)
+    osc_t.drop()
+
+    let ev_osc2 = parser.feed("\\m")
+    assert_eq(ev_osc2.len(), 1)
+    assert_eq(ev_osc2.index_get(0).text, "m")
+    assert_eq(parser.pending_len(), 0)
+    ev_osc2.drop()
+
+    // OSC overflow + BEL terminator recovery.
+    let osc_bel = esc + "]0;" + repeat_ascii("o", MAX_OSC_BYTES + 1024) + bel + "n"
+    let ev_osc3 = parser.feed(osc_bel)
+    assert_eq(ev_osc3.len(), 1)
+    assert_eq(ev_osc3.index_get(0).text, "n")
+    ev_osc3.drop()
+
+    // DCS overflow + split ST (ESC \) terminator recovery.
+    let dcs_big = esc + "P" + repeat_ascii("d", MAX_DCS_BYTES + 2048) + esc
+    let ev_dcs1 = parser.feed(dcs_big)
+    assert_eq(ev_dcs1.len(), 0)
+    assert_eq(parser.escape_pending(), false)
+    assert(parser.pending_len() <= 1)
+    ev_dcs1.drop()
+
+    let dcs_t = parser.flush_escape()
+    assert_eq(dcs_t.len(), 0)
+    dcs_t.drop()
+
+    let ev_dcs2 = parser.feed("\\w")
+    assert_eq(ev_dcs2.len(), 1)
+    assert_eq(ev_dcs2.index_get(0).text, "w")
+    assert_eq(parser.pending_len(), 0)
+    ev_dcs2.drop()
+
+    // CSI overflow + final byte discard + recovery.
+    let csi_big = esc + "[" + repeat_ascii("1", MAX_CSI_BYTES + 256)
+    let ev_csi1 = parser.feed(csi_big)
+    assert_eq(ev_csi1.len(), 0)
+    assert_eq(parser.escape_pending(), false)
+    assert_eq(parser.pending_len(), 0)
+    ev_csi1.drop()
+
+    let ev_csi2 = parser.feed("Ax")
+    assert_eq(ev_csi2.len(), 1)
+    assert_eq(ev_csi2.index_get(0).kind, InputEventKind.Text)
+    assert_eq(ev_csi2.index_get(0).text, "x")
+    ev_csi2.drop()
+
+    // CSI overflow interrupted by a new valid CSI sequence.
+    let csi_interrupted = esc + "[" + repeat_ascii("2", MAX_CSI_BYTES + 128) + esc + "[B"
+    let ev_csi3 = parser.feed(csi_interrupted)
+    assert_eq(ev_csi3.len(), 1)
+    assert_eq(ev_csi3.index_get(0).key, KeyCode.Down)
+    ev_csi3.drop()
+
+    // Unclosed CSI overflow recovers after EOF flush.
+    let csi_eof = esc + "[" + repeat_ascii("3", MAX_CSI_BYTES + 128)
+    let ev_csi4 = parser.feed(csi_eof)
+    assert_eq(ev_csi4.len(), 0)
+    ev_csi4.drop()
+    let flushed = parser.flush()
+    assert_eq(flushed.len(), 0)
+    flushed.drop()
+    let after = parser.feed("y")
+    assert_eq(after.len(), 1)
+    assert_eq(after.index_get(0).text, "y")
+    after.drop()
+}
+
+fn test_split_terminators_across_boundaries() -> void {
+    let esc = ansi_escape()
+    let mut parser = InputParser.create()
+
+    // Normal paste with ESC [ 2 0 1 ~ split at 1-byte boundaries.
+    let paste_body = esc + "[200~line1\r\nline2"
+    let e0 = parser.feed(paste_body)
+    assert_eq(e0.len(), 0)
+    e0.drop()
+
+    let end_marker = esc + "[201~"
+    let end_len = byte_len(end_marker)
+    let mut i: i64 = 0
+    while i < end_len - 1 {
+        let p = slice_bytes_exact(end_marker, i, i + 1)
+        let ev = parser.feed(p)
+        assert_eq(ev.len(), 0)
+        assert_eq(parser.in_paste(), true)
+        ev.drop()
+        i += 1
+    }
+    let last_p = slice_bytes_exact(end_marker, end_len - 1, end_len)
+    let e_done = parser.feed(last_p)
+    assert_eq(e_done.len(), 1)
+    assert_eq(e_done.index_get(0).kind, InputEventKind.Paste)
+    assert_eq(e_done.index_get(0).text, "line1\nline2")
+    assert_eq(parser.in_paste(), false)
+    e_done.drop()
+
+    // Normal OSC with ST split across chunk boundary.
+    let osc1 = esc + "]0;title" + esc
+    let e_o1 = parser.feed(osc1)
+    assert_eq(e_o1.len(), 0)
+    e_o1.drop()
+    let e_o2 = parser.feed("\\a")
+    assert_eq(e_o2.len(), 1)
+    assert_eq(e_o2.index_get(0).text, "a")
+    e_o2.drop()
+
+    // Normal DCS with ST split across chunk boundary.
+    let dcs1 = esc + "Ppayload" + esc
+    let e_d1 = parser.feed(dcs1)
+    assert_eq(e_d1.len(), 0)
+    e_d1.drop()
+    let e_d2 = parser.feed("\\b")
+    assert_eq(e_d2.len(), 1)
+    assert_eq(e_d2.index_get(0).text, "b")
+    e_d2.drop()
+}
+
+fn test_invalid_mouse_reports_and_following_keys() -> void {
+    let esc = ansi_escape()
+    let mut parser = InputParser.create()
+
+    // Invalid X10: raw button byte < 32, followed by normal key 'a'.
+    let bad_btn = esc + "[M" + raw_bytes_3(1, 35, 33) + "a"
+    let e1 = parser.feed(bad_btn)
+    assert_eq(e1.len(), 1)
+    assert_eq(e1.index_get(0).kind, InputEventKind.Text)
+    assert_eq(e1.index_get(0).text, "a")
+    e1.drop()
+
+    // Invalid X10: raw x == 32 (would decode to 0), followed by 'b'.
+    let bad_x = esc + "[M" + raw_bytes_3(32, 32, 33) + "b"
+    let e2 = parser.feed(bad_x)
+    assert_eq(e2.len(), 1)
+    assert_eq(e2.index_get(0).kind, InputEventKind.Text)
+    assert_eq(e2.index_get(0).text, "b")
+    e2.drop()
+
+    // Invalid X10: raw y == 32 (would decode to 0), followed by 'c'.
+    let bad_y = esc + "[M" + raw_bytes_3(32, 35, 32) + "c"
+    let e3 = parser.feed(bad_y)
+    assert_eq(e3.len(), 1)
+    assert_eq(e3.index_get(0).kind, InputEventKind.Text)
+    assert_eq(e3.index_get(0).text, "c")
+    e3.drop()
+
+    // Invalid X10: all control/NUL payload bytes, followed by Up arrow.
+    let bad_all = esc + "[M" + raw_bytes_3(0, 1, 2) + esc + "[A"
+    let e4 = parser.feed(bad_all)
+    assert_eq(e4.len(), 1)
+    assert_eq(e4.index_get(0).kind, InputEventKind.Key)
+    assert_eq(e4.index_get(0).key, KeyCode.Up)
+    e4.drop()
+
+    // Invalid SGR mouse reports: empty button, zero coordinate, extra field.
+    let bad_sgr = esc + "[<;10;2Mx" + esc + "[<0;0;2My" + esc + "[<0;10;2;9Mz"
+    let e5 = parser.feed(bad_sgr)
+    assert_eq(e5.len(), 3)
+    assert_eq(e5.index_get(0).text, "x")
+    assert_eq(e5.index_get(1).text, "y")
+    assert_eq(e5.index_get(2).text, "z")
+    e5.drop()
+
+    // Valid X10 and SGR mouse reports continue to decode properly.
+    let valid_mouse = esc + "[M #!" + esc + "[<0;10;2M"
+    let e6 = parser.feed(valid_mouse)
+    assert_eq(e6.len(), 2)
+    assert_eq(e6.index_get(0).kind, InputEventKind.MouseDown)
+    assert_eq(e6.index_get(0).button, 1)
+    assert_eq(e6.index_get(0).x, 2)
+    assert_eq(e6.index_get(0).y, 0)
+    assert_eq(e6.index_get(1).kind, InputEventKind.MouseDown)
+    assert_eq(e6.index_get(1).button, 1)
+    assert_eq(e6.index_get(1).x, 9)
+    assert_eq(e6.index_get(1).y, 1)
+    e6.drop()
+}
+
+fn test_copied_paste_parser_independent_state() -> void {
+    let esc = ansi_escape()
+    let mut base = InputParser.create()
+    let prefix = esc + "[200~hello\r"
+    let e0 = base.feed(prefix)
+    assert_eq(e0.len(), 0)
+    assert_eq(base.in_paste(), true)
+    assert_eq(base.pending_len(), 6)
+    e0.drop()
+
+    let mut branch_a = base
+    let mut branch_b = base
+
+    let tail_a = "\nalpha" + esc + "[201~"
+    let ev_a = branch_a.feed(tail_a)
+    assert_eq(ev_a.len(), 1)
+    assert_eq(ev_a.index_get(0).kind, InputEventKind.Paste)
+    assert_eq(ev_a.index_get(0).text, "hello\nalpha")
+    assert_eq(branch_a.in_paste(), false)
+    ev_a.drop()
+
+    // branch_b and base must be unaffected by branch_a.
+    assert_eq(branch_b.in_paste(), true)
+    assert_eq(branch_b.pending_len(), 6)
+    assert_eq(base.in_paste(), true)
+    assert_eq(base.pending_len(), 6)
+
+    let tail_b = "\nbeta" + esc + "[201~"
+    let ev_b = branch_b.feed(tail_b)
+    assert_eq(ev_b.len(), 1)
+    assert_eq(ev_b.index_get(0).kind, InputEventKind.Paste)
+    assert_eq(ev_b.index_get(0).text, "hello\nbeta")
+    assert_eq(branch_b.in_paste(), false)
+    ev_b.drop()
+
+    let tail_base = esc + "[201~"
+    let ev_base = base.feed(tail_base)
+    assert_eq(ev_base.len(), 1)
+    assert_eq(ev_base.index_get(0).kind, InputEventKind.Paste)
+    assert_eq(ev_base.index_get(0).text, "hello\n")
+    assert_eq(base.in_paste(), false)
+    ev_base.drop()
+}
+
+fn bench_plain_size(size: i64) -> i64 {
+    let payload = repeat_ascii("x", size)
+    let mut parser = InputParser.create()
+    let t0 = monotonic_now_ns()
+    let events = parser.feed(payload)
+    let t1 = monotonic_now_ns()
+    assert_eq(events.len(), size)
+    assert_eq(parser.pending_len(), 0)
+    events.drop()
+    let elapsed = t1 - t0
+    return if elapsed > 0 { elapsed } else { 1 }
+}
+
+fn test_linear_scaling_performance_trend() -> void {
+    let t_64k = bench_plain_size(65536)
+    let t_128k = bench_plain_size(131072)
+    let t_256k = bench_plain_size(262144)
+    let t_512k = bench_plain_size(524288)
+    let t_1m = bench_plain_size(1048576)
+
+    // 1 MiB is 16x 64 KiB. O(N^2) would scale ~256x; allow generous CI headroom
+    // while decisively rejecting quadratic blowup.
+    let baseline = if t_64k > 1000000 { t_64k } else { 1000000 }
+    assert_msg(t_128k > 0 && t_256k > 0 && t_512k > 0, "intermediate sizes timed")
+    assert_msg(
+        t_1m <= baseline * 64 + 200000000,
+        "1 MiB plain-text parsing should scale linearly rather than quadratically",
+    )
+}
+
+fn run_all() -> void {
+    test_one_mib_plain_text_single_and_chunked()
+    test_byte_by_byte_cross_chunk_unicode_and_crlf()
+    test_paste_overflow_discard_and_recovery()
+    test_osc_dcs_csi_overflow_and_recovery()
+    test_split_terminators_across_boundaries()
+    test_invalid_mouse_reports_and_following_keys()
+    test_copied_paste_parser_independent_state()
+    test_linear_scaling_performance_trend()
+}
+
+fn main() -> void {
+    run_all()
+}
+
+@test("r10 tui input bounded buffering and cursor decoding")
+fn test_case_1() {
+    run_all()
+}
