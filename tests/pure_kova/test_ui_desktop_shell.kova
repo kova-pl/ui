@@ -1,0 +1,537 @@
+//! Pure-Kova verification suite for KOV-1780:
+//! - Desktop OS Shell bridge (`DesktopShellBridge`, `DesktopShellRequest`)
+//! - Strict `open_url` allowlist, empty-host, length-limit & shell metacharacter injection guard
+//! - `reveal_in_file_manager` local absolute path validation, UNC rejection & dispatch
+//! - `GlobalShortcutSpec` / `GlobalShortcutSpecC` registration, conflict codes, trigger & unregister
+//! - Multi-display DPI & workspace enumeration + NaN/Inf/overflow/negative-coord + `DisplayMetricsC`
+//! - Live `SystemAppearance` watch auto-syncing `ThemeRuntime` reactive signals & `follow_system=false`
+
+package tests.pure_kova.test_ui_desktop_shell
+
+import std.collections.{Vec}
+import std.text.{byte_len}
+import x.ui.desktop_shell_bridge.{
+    APPEARANCE_CODE_DARK,
+    APPEARANCE_CODE_HIGH_CONTRAST,
+    APPEARANCE_CODE_LIGHT,
+    DesktopDisplayInfo,
+    DesktopShellBridge,
+    DesktopShellError,
+    DesktopShellEvent,
+    DesktopShellRequest,
+    DesktopShellResponse,
+    DisplayMetricsC,
+    GlobalShortcutSpecC,
+    MAX_SHELL_INPUT_BYTES,
+    SHELL_ERR_DISALLOWED_URL,
+    SHELL_ERR_INVALID_ARG,
+    SHELL_ERR_NOT_FOUND,
+    SHELL_ERR_SHORTCUT_CONFLICT,
+    appearance_from_code,
+    appearance_to_code,
+    validate_reveal_path,
+    validate_shell_open_url,
+    validate_shortcut_spec,
+}
+import x.ui.platform_services.{
+    GlobalShortcutSpec,
+    MOD_ALT,
+    MOD_CTRL,
+    MOD_SHIFT,
+    MOD_SUPER,
+    SystemAppearance,
+}
+import x.ui.state.signal.{
+    DepId,
+    EffectId,
+    StateRuntime,
+    StateValue,
+}
+import x.ui.theme.theme_runtime.{
+    DensityMode,
+    ThemeMode,
+    ThemeRuntime,
+}
+
+@pure
+@no_suspend
+fn shell_theme_noop_effect(_id: EffectId, _epoch: u64, _values: []StateValue) -> void {
+    return
+}
+
+fn repeat_char_a(count: i64) -> String {
+    let mut chunk = "aaaaaaaaaaaaaaaa" // 16
+    let mut out = ""
+    let mut rem = count
+    while rem >= 16 {
+        out = out + chunk
+        rem -= 16
+    }
+    while rem > 0 {
+        out = out + "a"
+        rem -= 1
+    }
+    return out
+}
+
+// =============================================================================
+// 1. open_url Security Allowlist & Shell Metacharacter Injection Guard
+// =============================================================================
+
+@test("open_url allows https/http/mailto and blocks dangerous schemes, malformed hosts, length limit, and shell metacharacters")
+fn test_open_url_security_boundary() -> void {
+    let mut shell = DesktopShellBridge.new()
+
+    // Allowed URLs (including query params with '&' and case-insensitive schemes)
+    assert(shell.open_url("https://kova-lang.org/docs?tab=ui&v=2#shell").is_ok())
+    assert(shell.open_url("http://127.0.0.1:8080/health").is_ok())
+    assert(shell.open_url("HTTPS://EXAMPLE.COM/Path_1").is_ok())
+    assert(shell.open_url("mailto:core@kova-lang.org").is_ok())
+    assert(shell.open_url("MAILTO:dev@kova-lang.org?subject=Hi").is_ok())
+    assert_eq(shell.opened_urls.len(), 5)
+
+    // Blocked dangerous schemes
+    let r_file = shell.open_url("file:///etc/passwd")
+    assert(r_file.is_err())
+    match r_file {
+        Err(err) => { assert_eq(err.status_code(), SHELL_ERR_DISALLOWED_URL) },
+        _ => { assert_msg(false, "expected DisallowedUrl for file://") },
+    }
+
+    assert(shell.open_url("javascript:alert(1)").is_err())
+    assert(shell.open_url("JAVASCRIPT:void(0)").is_err())
+    assert(shell.open_url("data:text/html,<script>alert(1)</script>").is_err())
+    assert(shell.open_url("ftp://example.com/file.bin").is_err())
+    assert(shell.open_url("ms-msdt:/id").is_err())
+
+    // Blocked malformed HTTP(S) and mailto URLs
+    match shell.open_url("http://:8080/path") {
+        Err(err) => { assert_eq(err.status_code(), SHELL_ERR_DISALLOWED_URL) },
+        _ => { assert_msg(false, "expected DisallowedUrl for http://:8080/path") },
+    }
+    assert(shell.open_url("mailto:@kova-lang.org").is_err())
+    assert(shell.open_url("mailto:user@").is_err())
+    assert(shell.open_url("mailto:no-at?body=a@b.com").is_err())
+
+    // Blocked shell metacharacter injection attempts even on https://
+    assert(shell.open_url("https://example.com/$(whoami)").is_err())
+    assert(shell.open_url("https://example.com/`id`").is_err())
+    assert(shell.open_url("https://example.com/a;rm-rf").is_err())
+    assert(shell.open_url("https://example.com/a|cat").is_err())
+    assert(shell.open_url("https://example.com/a\"b").is_err())
+    assert(shell.open_url("https://example.com/a'b").is_err())
+    assert(shell.open_url("https://example.com/a\\b").is_err())
+    assert(shell.open_url("https://example.com/a\nb").is_err())
+    assert(shell.open_url("https://example.com/has space").is_err())
+    assert(shell.open_url("").is_err())
+
+    assert_eq(shell.rejected_urls.len(), 20)
+    assert(validate_shell_open_url("https://kova-lang.org/ok").is_ok())
+
+    // Exact MAX_SHELL_INPUT_BYTES (4096) allowed; 4097 rejected
+    let prefix = "https://example.com/"
+    let url_4096 = prefix + repeat_char_a(MAX_SHELL_INPUT_BYTES - byte_len(prefix))
+    let url_4097 = url_4096 + "a"
+    assert_eq(byte_len(url_4096), MAX_SHELL_INPUT_BYTES)
+    assert_eq(byte_len(url_4097), MAX_SHELL_INPUT_BYTES + 1)
+    assert(validate_shell_open_url(url_4096).is_ok())
+    assert(validate_shell_open_url(url_4097).is_err())
+
+    // Dispatch through DesktopShellRequest.OpenUrl
+    match shell.dispatch(DesktopShellRequest.OpenUrl("https://kova-lang.org/guide")) {
+        Ok(.UrlOpened(u)) => { assert(u == "https://kova-lang.org/guide") },
+        _ => { assert_msg(false, "expected UrlOpened") },
+    }
+}
+
+// =============================================================================
+// 2. reveal_in_file_manager Validation & Dispatch
+// =============================================================================
+
+@test("reveal_in_file_manager validates local absolute paths, allows parentheses, blocks UNC/relative/oversized")
+fn test_reveal_in_file_manager() -> void {
+    let mut shell = DesktopShellBridge.new()
+
+    // Valid UNIX and Windows local absolute paths (including common parentheses)
+    match shell.dispatch(DesktopShellRequest.RevealInFileManager("/Users/dev/project/main.kova")) {
+        Ok(.RevealedPath(p)) => { assert(p == "/Users/dev/project/main.kova") },
+        _ => { assert_msg(false, "expected RevealedPath for POSIX path") },
+    }
+    match shell.dispatch(DesktopShellRequest.RevealInFileManager("/Users/dev/Downloads/report (1).pdf")) {
+        Ok(.RevealedPath(p)) => { assert(p == "/Users/dev/Downloads/report (1).pdf") },
+        _ => { assert_msg(false, "expected RevealedPath for POSIX path with parens") },
+    }
+    match shell.dispatch(DesktopShellRequest.RevealInFileManager("C:\\Users\\dev\\main.kova")) {
+        Ok(.RevealedPath(p)) => { assert(p == "C:\\Users\\dev\\main.kova") },
+        _ => { assert_msg(false, "expected RevealedPath for Win32 path") },
+    }
+    match shell.dispatch(DesktopShellRequest.RevealInFileManager("C:\\Program Files (x86)\\Kova\\app.exe")) {
+        Ok(.RevealedPath(p)) => { assert(p == "C:\\Program Files (x86)\\Kova\\app.exe") },
+        _ => { assert_msg(false, "expected RevealedPath for Win32 path with parens") },
+    }
+    assert_eq(shell.revealed_paths.len(), 4)
+
+    // Exact MAX_SHELL_INPUT_BYTES (4096) allowed; 4097 rejected
+    let p_prefix = "/tmp/"
+    let path_4096 = p_prefix + repeat_char_a(MAX_SHELL_INPUT_BYTES - byte_len(p_prefix))
+    let path_4097 = path_4096 + "a"
+    assert_eq(byte_len(path_4096), MAX_SHELL_INPUT_BYTES)
+    assert(validate_reveal_path(path_4096).is_ok())
+    assert(validate_reveal_path(path_4097).is_err())
+
+    // UNC network paths and non-absolute / pseudo-protocol strings rejected
+    assert(validate_reveal_path("\\\\attacker.com\\share\\x").is_err())
+    assert(validate_reveal_path("//attacker.com/share/x").is_err())
+    assert(validate_reveal_path("relative/file.txt").is_err())
+    assert(validate_reveal_path("C:relative.txt").is_err())
+    assert(validate_reveal_path("javascript:alert(1)").is_err())
+
+    // Invalid control/metachar paths rejected with SHELL_ERR_INVALID_ARG
+    assert(validate_reveal_path("").is_err())
+    assert(validate_reveal_path("/tmp/bad\npath").is_err())
+    assert(validate_reveal_path("/tmp/$(evil)").is_err())
+    assert(validate_reveal_path("/tmp/a;b").is_err())
+    match shell.reveal_in_file_manager("/tmp/`whoami`") {
+        Err(err) => { assert_eq(err.status_code(), SHELL_ERR_INVALID_ARG) },
+        _ => { assert_msg(false, "expected InvalidArgument for metachar path") },
+    }
+}
+
+// =============================================================================
+// 3. GlobalShortcut Registration, Conflict Codes & Unregistration
+// =============================================================================
+
+@test("global shortcuts enforce conflict error codes, trigger events, C ABI round-trip, and unregister")
+fn test_global_shortcuts_lifecycle_and_conflicts() -> void {
+    let mut shell = DesktopShellBridge.new()
+
+    let spec1 = GlobalShortcutSpec {
+        id: 101,
+        key_code: 75, // 'K'
+        mods: MOD_SUPER | MOD_SHIFT,
+    }
+    assert(validate_shortcut_spec(spec1).is_ok())
+
+    // GlobalShortcutSpecC wire round-trip
+    let c_spec = GlobalShortcutSpecC.from_spec(spec1)
+    let rt_spec = c_spec.to_spec()
+    assert_eq(rt_spec.id, 101)
+    assert_eq(rt_spec.key_code, 75)
+    assert_eq(rt_spec.mods, MOD_SUPER | MOD_SHIFT)
+
+    match shell.dispatch(DesktopShellRequest.RegisterGlobalShortcut(spec1)) {
+        Ok(.ShortcutRegistered(id)) => { assert_eq(id, 101) },
+        _ => { assert_msg(false, "expected ShortcutRegistered(101)") },
+    }
+    assert_eq(shell.shortcut_count(), 1)
+
+    // Duplicate ID -> ShortcutConflict(101)
+    match shell.register_shortcut(GlobalShortcutSpec { id: 101, key_code: 80, mods: MOD_CTRL }) {
+        Err(.ShortcutConflict(cid)) => { assert_eq(cid, 101) },
+        _ => { assert_msg(false, "expected ShortcutConflict on duplicate id") },
+    }
+
+    // Duplicate (key_code, mods) combo -> ShortcutConflict(101) with SHELL_ERR_SHORTCUT_CONFLICT
+    let dup_combo = shell.register_shortcut(GlobalShortcutSpec {
+        id: 102,
+        key_code: 75,
+        mods: MOD_SUPER | MOD_SHIFT,
+    })
+    match dup_combo {
+        Err(err) => { assert_eq(err.status_code(), SHELL_ERR_SHORTCUT_CONFLICT) },
+        _ => { assert_msg(false, "expected ShortcutConflict on duplicate key combo") },
+    }
+
+    // Invalid modifier bit (> 0x0F) or zero id/key_code rejected
+    assert(shell.register_shortcut(GlobalShortcutSpec { id: 0, key_code: 65, mods: MOD_ALT }).is_err())
+    assert(shell.register_shortcut(GlobalShortcutSpec { id: 103, key_code: 0, mods: MOD_ALT }).is_err())
+    assert(shell.register_shortcut(GlobalShortcutSpec { id: 104, key_code: 65, mods: 0x80 }).is_err())
+
+    // Trigger registered shortcut and drain event
+    let hit = shell.notify_shortcut_triggered(75, MOD_SUPER | MOD_SHIFT) ?? {
+        assert_msg(false, "expected shortcut trigger")
+        return
+    }
+    assert_eq(hit, 101)
+    assert(shell.notify_shortcut_triggered(75, MOD_CTRL).is_none())
+
+    let evs = shell.drain_events()
+    assert_eq(evs.len(), 1)
+    match evs.index_get(0) {
+        .GlobalShortcutTriggered(tid) => { assert_eq(tid, 101) },
+        _ => { assert_msg(false, "expected GlobalShortcutTriggered(101)") },
+    }
+
+    // Unregister succeeds once, then returns NotFound
+    match shell.dispatch(DesktopShellRequest.UnregisterGlobalShortcut(101)) {
+        Ok(.ShortcutUnregistered(uid)) => { assert_eq(uid, 101) },
+        _ => { assert_msg(false, "expected ShortcutUnregistered(101)") },
+    }
+    assert_eq(shell.shortcut_count(), 0)
+    match shell.unregister_shortcut(101) {
+        Err(err) => { assert_eq(err.status_code(), SHELL_ERR_NOT_FOUND) },
+        _ => { assert_msg(false, "expected NotFound on second unregister") },
+    }
+}
+
+// =============================================================================
+// 4. Multi-Display DPI & Workspace Enumeration + C ABI Conversion
+// =============================================================================
+
+@test("multi-display DPI, workspace geometry, NaN/Inf/negative coords, DisplaysChanged, and C ABI round-trip")
+fn test_multi_display_dpi_and_workspace() -> void {
+    let mut shell = DesktopShellBridge.new()
+
+    // Reject empty or invalid display lists (zero scale, NaN, Inf, and sum overflow)
+    assert(shell.update_displays(Vec[DesktopDisplayInfo].new()).is_err())
+    let mut bad = Vec[DesktopDisplayInfo].new()
+    bad.push(DesktopDisplayInfo {
+        display_id: 1,
+        x: 0.0, y: 0.0, w: 1920.0, h: 1080.0,
+        work_x: 0.0, work_y: 0.0, work_w: 1920.0, work_h: 1040.0,
+        scale_factor: 0.0,
+        primary: true,
+    })
+    assert(shell.update_displays(move bad).is_err())
+
+    let zero_f: f32 = 0.0
+    let nan_f: f32 = zero_f / zero_f
+    let inf_f: f32 = 1.0 / zero_f
+
+    let mut bad_nan = Vec[DesktopDisplayInfo].new()
+    bad_nan.push(DesktopDisplayInfo {
+        display_id: 2,
+        x: nan_f, y: 0.0, w: 1920.0, h: 1080.0,
+        work_x: 0.0, work_y: 0.0, work_w: 1920.0, work_h: 1040.0,
+        scale_factor: 1.0,
+        primary: true,
+    })
+    assert(shell.update_displays(move bad_nan).is_err())
+
+    let mut bad_inf = Vec[DesktopDisplayInfo].new()
+    bad_inf.push(DesktopDisplayInfo {
+        display_id: 3,
+        x: 0.0, y: 0.0, w: inf_f, h: 1080.0,
+        work_x: 0.0, work_y: 0.0, work_w: 1920.0, work_h: 1040.0,
+        scale_factor: 1.0,
+        primary: true,
+    })
+    assert(shell.update_displays(move bad_inf).is_err())
+
+    let mut bad_overflow = Vec[DesktopDisplayInfo].new()
+    bad_overflow.push(DesktopDisplayInfo {
+        display_id: 4,
+        x: 2.0e38, y: 0.0, w: 2.0e38, h: 1080.0,
+        work_x: 0.0, work_y: 0.0, work_w: 1920.0, work_h: 1040.0,
+        scale_factor: 1.0,
+        primary: true,
+    })
+    assert(shell.update_displays(move bad_overflow).is_err())
+
+    // Dual display: Retina primary (2.0x) + external 4K monitor (1.5x)
+    let mut dual = Vec[DesktopDisplayInfo].new()
+    dual.push(DesktopDisplayInfo {
+        display_id: 10,
+        x: 0.0, y: 0.0, w: 1728.0, h: 1117.0,
+        work_x: 0.0, work_y: 37.0, work_w: 1728.0, work_h: 1010.0,
+        scale_factor: 2.0,
+        primary: true,
+    })
+    dual.push(DesktopDisplayInfo {
+        display_id: 20,
+        x: 1728.0, y: 0.0, w: 2560.0, h: 1440.0,
+        work_x: 1728.0, work_y: 25.0, work_w: 2560.0, work_h: 1375.0,
+        scale_factor: 1.5,
+        primary: false,
+    })
+    assert(shell.update_displays(move dual).is_ok())
+
+    // Assert DisplaysChanged(2) event emitted by update_displays
+    let disp_evs = shell.drain_events()
+    assert_eq(disp_evs.len(), 1)
+    match disp_evs.index_get(0) {
+        .DisplaysChanged(cnt) => { assert_eq(cnt, 2) },
+        _ => { assert_msg(false, "expected DisplaysChanged(2)") },
+    }
+
+    // Dispatch EnumerateDisplays
+    match shell.dispatch(DesktopShellRequest.EnumerateDisplays) {
+        Ok(.Displays(move list)) => {
+            assert_eq(list.len(), 2)
+            let d0 = list.index_get(0)
+            let d1 = list.index_get(1)
+            assert_eq(d0.display_id, 10)
+            assert(d0.primary)
+            assert(d0.scale_factor == 2.0)
+            assert(d0.work_h == 1010.0)
+            assert_eq(d1.display_id, 20)
+            assert(!d1.primary)
+            assert(d1.scale_factor == 1.5)
+
+            // Verify C ABI wire struct round-trip
+            let c_struct: DisplayMetricsC = d1.to_c()
+            let roundtrip = DesktopDisplayInfo.from_c(c_struct)
+            assert_eq(roundtrip.display_id, 20)
+            assert(roundtrip.work_x == 1728.0 && roundtrip.work_h == 1375.0)
+            assert(roundtrip.scale_factor == 1.5 && !roundtrip.primary)
+        },
+        _ => { assert_msg(false, "expected Displays response") },
+    }
+
+    // Point-based DPI lookup across displays + off-screen fallback to primary
+    assert(shell.effective_scale_for_point(500.0, 500.0) == 2.0)
+    assert(shell.effective_scale_for_point(2000.0, 400.0) == 1.5)
+    assert(shell.effective_scale_for_point(-999.0, -999.0) == 2.0)
+
+    // Negative-coordinate secondary display positioned left/above primary
+    let mut neg_layout = Vec[DesktopDisplayInfo].new()
+    neg_layout.push(DesktopDisplayInfo {
+        display_id: 10,
+        x: 0.0, y: 0.0, w: 1728.0, h: 1117.0,
+        work_x: 0.0, work_y: 37.0, work_w: 1728.0, work_h: 1010.0,
+        scale_factor: 2.0,
+        primary: true,
+    })
+    neg_layout.push(DesktopDisplayInfo {
+        display_id: 30,
+        x: -1920.0, y: -120.0, w: 1920.0, h: 1080.0,
+        work_x: -1920.0, work_y: -120.0, work_w: 1920.0, work_h: 1040.0,
+        scale_factor: 1.25,
+        primary: false,
+    })
+    assert(shell.update_displays(move neg_layout).is_ok())
+    assert(shell.effective_scale_for_point(-500.0, -50.0) == 1.25)
+    assert(shell.effective_scale_for_point(100.0, 100.0) == 2.0)
+    assert(shell.effective_scale_for_point(-3000.0, 0.0) == 2.0)
+
+    // Compatible DisplayMetrics snapshot for WindowManagerState clamping
+    let metrics = shell.display_metrics_snapshot()
+    assert_eq(metrics.len(), 2)
+    assert_eq(metrics.index_get(0).display_id, 10)
+    assert(metrics.index_get(0).scale_factor == 2.0)
+}
+
+// =============================================================================
+// 5. SystemAppearance Live Watch Auto-Syncing ThemeRuntime
+// =============================================================================
+
+@test("system appearance changes auto-sync ThemeRuntime with no-op suppression, watch toggle, and follow_system=false")
+fn test_system_appearance_auto_sync_theme_runtime() -> void {
+    let mut rt = StateRuntime.new()
+    let mut theme = ThemeRuntime.new(mut rt, ThemeMode.Light, DensityMode.Default)
+    let mut shell = DesktopShellBridge.new()
+
+    // Wire code round-trips
+    assert_eq(appearance_to_code(SystemAppearance.Light), APPEARANCE_CODE_LIGHT)
+    assert_eq(appearance_to_code(SystemAppearance.Dark), APPEARANCE_CODE_DARK)
+    assert_eq(appearance_to_code(SystemAppearance.HighContrast), APPEARANCE_CODE_HIGH_CONTRAST)
+    assert(appearance_from_code(APPEARANCE_CODE_DARK).equals(SystemAppearance.Dark))
+    assert(appearance_from_code(APPEARANCE_CODE_HIGH_CONTRAST).equals(SystemAppearance.HighContrast))
+    assert(appearance_from_code(99).equals(SystemAppearance.Light))
+
+    // Subscribe an Effect to ThemeRuntime's backing signal
+    let mut deps = Vec[DepId].new()
+    deps.push(DepId.Signal(theme.signal()))
+    let eff = rt.create_effect(deps.as_slice(), Some(shell_theme_noop_effect)) catch {
+        assert_msg(false, "create effect")
+        return
+    }
+    assert_eq(rt.effect_run_count(eff) catch { 999 }, 1)
+
+    // OS switches to Dark -> ThemeRuntime bumps signal & effect runs
+    let bumped_dark = shell.on_system_appearance_changed(
+        SystemAppearance.Dark,
+        mut theme,
+        mut rt,
+    ) catch {
+        assert_msg(false, "sync dark")
+        return
+    }
+    assert(bumped_dark)
+    assert(theme.mode().equals(ThemeMode.Dark))
+    assert(shell.system_appearance().equals(SystemAppearance.Dark))
+    assert_eq(shell.appearance_sync_count(), 1)
+    assert_eq(rt.effect_run_count(eff) catch { 999 }, 2)
+
+    // QuerySystemAppearance reflects Dark
+    match shell.dispatch(DesktopShellRequest.QuerySystemAppearance) {
+        Ok(.Appearance(a)) => { assert(a.equals(SystemAppearance.Dark)) },
+        _ => { assert_msg(false, "expected Appearance(Dark)") },
+    }
+
+    // Duplicate Dark notification is suppressed as no-op
+    let bumped_dup = shell.on_system_appearance_changed(
+        SystemAppearance.Dark,
+        mut theme,
+        mut rt,
+    ) catch {
+        assert_msg(false, "sync dup dark")
+        return
+    }
+    assert(!bumped_dup)
+    assert_eq(shell.appearance_sync_count(), 1)
+    assert_eq(rt.effect_run_count(eff) catch { 999 }, 2)
+
+    // Pause appearance watch -> HighContrast change does not bump ThemeRuntime
+    shell.set_appearance_watch(false)
+    let bumped_paused = shell.on_system_appearance_changed(
+        SystemAppearance.HighContrast,
+        mut theme,
+        mut rt,
+    ) catch {
+        assert_msg(false, "sync paused")
+        return
+    }
+    assert(!bumped_paused)
+    assert(theme.mode().equals(ThemeMode.Dark))
+    assert_eq(rt.effect_run_count(eff) catch { 999 }, 2)
+
+    // Re-enable watch and explicitly sync current HighContrast appearance into ThemeRuntime
+    shell.set_appearance_watch(true)
+    let bumped_hc = shell.sync_appearance_to_theme(mut theme, mut rt) catch {
+        assert_msg(false, "explicit sync hc")
+        return
+    }
+    assert(bumped_hc)
+    assert(theme.mode().equals(ThemeMode.HighContrast))
+    assert_eq(shell.appearance_sync_count(), 2)
+    assert_eq(rt.effect_run_count(eff) catch { 999 }, 3)
+
+    // Drain events contains the Dark AppearanceChanged event emitted while watch was active
+    let evs = shell.drain_events()
+    assert_eq(evs.len(), 1)
+    match evs.index_get(0) {
+        .AppearanceChanged(a) => { assert(a.equals(SystemAppearance.Dark)) },
+        _ => { assert_msg(false, "expected AppearanceChanged(Dark)") },
+    }
+
+    // follow_system = false -> OS change updates shell.system_appearance() without bumping ThemeRuntime
+    theme.set_follow_system(false)
+    let bumped_nofollow = shell.on_system_appearance_changed(
+        SystemAppearance.Light,
+        mut theme,
+        mut rt,
+    ) catch {
+        assert_msg(false, "sync follow_system=false")
+        return
+    }
+    assert(!bumped_nofollow)
+    assert(shell.system_appearance().equals(SystemAppearance.Light))
+    assert(theme.mode().equals(ThemeMode.HighContrast))
+    assert_eq(shell.appearance_sync_count(), 2)
+    assert_eq(rt.effect_run_count(eff) catch { 999 }, 3)
+    let evs_nf = shell.drain_events()
+    assert_eq(evs_nf.len(), 1)
+    match evs_nf.index_get(0) {
+        .AppearanceChanged(a) => { assert(a.equals(SystemAppearance.Light)) },
+        _ => { assert_msg(false, "expected AppearanceChanged(Light)") },
+    }
+
+    // Re-enable follow_system and dispose theme signal -> on_system_appearance_changed fails atomically
+    theme.set_follow_system(true)
+    assert(rt.dispose_effect(eff).is_ok())
+    assert(theme.dispose(mut rt).is_ok())
+    assert(shell.on_system_appearance_changed(SystemAppearance.Dark, mut theme, mut rt).is_err())
+    assert(shell.system_appearance().equals(SystemAppearance.Light))
+    assert_eq(shell.drain_events().len(), 0)
+}

@@ -1,0 +1,748 @@
+//! Pure-Kova Desktop OS Shell bridge (KOV-1780).
+//!
+//! Aligns with the frozen `x.ui.platform_services` contract (`GlobalShortcutSpec`,
+//! `DisplayMetrics`, `SystemAppearance`, `validate_open_url`) and automatically
+//! synchronizes OS appearance changes into `x.ui.theme.theme_runtime.ThemeRuntime`.
+//! Mirrors the C ABI constants and `@repr(c)` structs implemented by:
+//! - `src/ui_host/macos/desktop_shell_macos.mm`
+//! - `src/ui_host/win32/desktop_shell_win32.cpp`
+
+package x.ui.desktop_shell_bridge
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+import x.ui.platform_services.{
+    DisplayMetrics,
+    GlobalShortcutSpec,
+    MOD_ALT,
+    MOD_CTRL,
+    MOD_SHIFT,
+    MOD_SUPER,
+    SystemAppearance,
+    validate_open_url,
+}
+import x.ui.state.signal.{StateError, StateRuntime}
+import x.ui.theme.theme_runtime.{ThemeRuntime}
+
+// =============================================================================
+// C ABI Status & Enum Codes (matching desktop_shell_macos.mm & desktop_shell_win32.cpp)
+// =============================================================================
+
+pub const SHELL_OK: i32 = 0
+pub const SHELL_ERR_INVALID_ARG: i32 = -1
+pub const SHELL_ERR_DISALLOWED_URL: i32 = -2
+pub const SHELL_ERR_SHORTCUT_CONFLICT: i32 = -3
+pub const SHELL_ERR_NOT_FOUND: i32 = -4
+pub const SHELL_ERR_OS_FAILURE: i32 = -5
+pub const SHELL_ERR_UNSUPPORTED: i32 = -6
+
+pub const APPEARANCE_CODE_LIGHT: u32 = 0
+pub const APPEARANCE_CODE_DARK: u32 = 1
+pub const APPEARANCE_CODE_HIGH_CONTRAST: u32 = 2
+
+pub const MAX_SHELL_INPUT_BYTES: i64 = 4096
+pub const MAX_SHELL_HISTORY_LEN: i64 = 256
+
+// =============================================================================
+// C ABI Wire Structs
+// =============================================================================
+
+@repr(c)
+pub struct DisplayMetricsC {
+    pub display_id: u64 = 0,
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub w: f32 = 0.0,
+    pub h: f32 = 0.0,
+    pub work_x: f32 = 0.0,
+    pub work_y: f32 = 0.0,
+    pub work_w: f32 = 0.0,
+    pub work_h: f32 = 0.0,
+    pub scale_factor: f32 = 1.0,
+    pub primary: u32 = 0,
+    pub _pad: u32 = 0,
+}
+
+@repr(c)
+pub struct GlobalShortcutSpecC {
+    pub id: u64 = 0,
+    pub key_code: u32 = 0,
+    pub mods: u8 = 0,
+    pub _pad0: u8 = 0,
+    pub _pad1: u8 = 0,
+    pub _pad2: u8 = 0,
+}
+
+impl GlobalShortcutSpecC {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn from_spec(spec: GlobalShortcutSpec) -> GlobalShortcutSpecC {
+        return GlobalShortcutSpecC {
+            id: spec.id,
+            key_code: spec.key_code,
+            mods: spec.mods,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_spec(self) -> GlobalShortcutSpec {
+        return GlobalShortcutSpec {
+            id: self.id,
+            key_code: self.key_code,
+            mods: self.mods,
+        }
+    }
+}
+
+// =============================================================================
+// Helpers
+// =============================================================================
+
+@pure
+@no_alloc
+@no_suspend
+fn is_f32_finite(v: f32) -> bool {
+    if v != v {
+        return false
+    }
+    if v > 3.4e38 || v < -3.4e38 {
+        return false
+    }
+    return true
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_ascii_alpha(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_shell_metachar(b: i64) -> bool {
+    // Reject `, $, ;, |, <, >, ", ', \, (, ), {, }
+    return b == 96 || b == 36 || b == 59 || b == 124 ||
+           b == 60 || b == 62 || b == 34 || b == 39 ||
+           b == 92 || b == 40 || b == 41 || b == 123 || b == 125
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_path_metachar(b: i64) -> bool {
+    // Windows paths legitimately use '\' (92); reject control chars & shell injection chars.
+    return b < 32 || b == 127 || b == 96 || b == 36 ||
+           b == 59 || b == 124 || b == 60 || b == 62 ||
+           b == 34 || b == 39
+}
+
+fn is_local_absolute_path(path: String) -> bool {
+    let n = byte_len(path)
+    if n == 0 {
+        return false
+    }
+    let b0 = byte_at(path, 0)
+    // Single-slash POSIX absolute path (rejects UNC/network "//...").
+    if b0 == 47 {
+        return n == 1 || byte_at(path, 1) != 47
+    }
+    // Windows drive-letter absolute path "[A-Za-z]:\" or "[A-Za-z]:/" (rejects "\\..." UNC/device).
+    if n >= 3 && is_ascii_alpha(b0) && byte_at(path, 1) == 58 {
+        let b2 = byte_at(path, 2)
+        return b2 == 92 || b2 == 47
+    }
+    return false
+}
+
+fn push_bounded_string(mut list: Vec[String], value: String) -> void {
+    while list.len() >= MAX_SHELL_HISTORY_LEN {
+        let _ = list.remove(0)
+    }
+    list.push(value)
+}
+
+fn push_bounded_event(mut list: Vec[DesktopShellEvent], ev: DesktopShellEvent) -> void {
+    while list.len() >= MAX_SHELL_HISTORY_LEN {
+        let _ = list.remove(0)
+    }
+    list.push(ev)
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn appearance_from_code(code: u32) -> SystemAppearance {
+    if code == APPEARANCE_CODE_DARK {
+        return SystemAppearance.Dark
+    }
+    if code == APPEARANCE_CODE_HIGH_CONTRAST {
+        return SystemAppearance.HighContrast
+    }
+    return SystemAppearance.Light
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn appearance_to_code(appearance: SystemAppearance) -> u32 {
+    return match appearance {
+        .Light => APPEARANCE_CODE_LIGHT,
+        .Dark => APPEARANCE_CODE_DARK,
+        .HighContrast => APPEARANCE_CODE_HIGH_CONTRAST,
+    }
+}
+
+// =============================================================================
+// Desktop Shell Request / Response / Error / Display Types
+// =============================================================================
+
+pub struct DesktopDisplayInfo {
+    pub display_id: u64,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub work_x: f32,
+    pub work_y: f32,
+    pub work_w: f32,
+    pub work_h: f32,
+    pub scale_factor: f32 = 1.0,
+    pub primary: bool = false,
+}
+
+impl DesktopDisplayInfo {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_valid(self) -> bool {
+        return is_f32_finite(self.x) && is_f32_finite(self.y) &&
+               is_f32_finite(self.w) && is_f32_finite(self.h) &&
+               is_f32_finite(self.x + self.w) && is_f32_finite(self.y + self.h) &&
+               is_f32_finite(self.work_x) && is_f32_finite(self.work_y) &&
+               is_f32_finite(self.work_w) && is_f32_finite(self.work_h) &&
+               is_f32_finite(self.work_x + self.work_w) && is_f32_finite(self.work_y + self.work_h) &&
+               is_f32_finite(self.scale_factor) &&
+               self.w > 0.0 && self.h > 0.0 &&
+               self.work_w > 0.0 && self.work_h > 0.0 &&
+               self.scale_factor > 0.0
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_display_metrics(self) -> DisplayMetrics {
+        return DisplayMetrics {
+            display_id: self.display_id,
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+            scale_factor: self.scale_factor,
+            primary: self.primary,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn to_c(self) -> DisplayMetricsC {
+        return DisplayMetricsC {
+            display_id: self.display_id,
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+            work_x: self.work_x,
+            work_y: self.work_y,
+            work_w: self.work_w,
+            work_h: self.work_h,
+            scale_factor: self.scale_factor,
+            primary: if self.primary { 1 } else { 0 },
+            _pad: 0,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn from_c(raw: DisplayMetricsC) -> DesktopDisplayInfo {
+        return DesktopDisplayInfo {
+            display_id: raw.display_id,
+            x: raw.x,
+            y: raw.y,
+            w: raw.w,
+            h: raw.h,
+            work_x: raw.work_x,
+            work_y: raw.work_y,
+            work_w: raw.work_w,
+            work_h: raw.work_h,
+            scale_factor: raw.scale_factor,
+            primary: raw.primary != 0,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn contains_point(self, px: f32, py: f32) -> bool {
+        return px >= self.x && px < (self.x + self.w) &&
+               py >= self.y && py < (self.y + self.h)
+    }
+}
+
+pub enum DesktopShellRequest {
+    OpenUrl(String),
+    RevealInFileManager(String),
+    RegisterGlobalShortcut(GlobalShortcutSpec),
+    UnregisterGlobalShortcut(u64),
+    EnumerateDisplays,
+    QuerySystemAppearance,
+}
+
+pub enum DesktopShellResponse {
+    UrlOpened(String),
+    RevealedPath(String),
+    ShortcutRegistered(u64),
+    ShortcutUnregistered(u64),
+    Displays(Vec[DesktopDisplayInfo]),
+    Appearance(SystemAppearance),
+}
+
+pub enum DesktopShellError {
+    InvalidArgument(String),
+    DisallowedUrl(String),
+    ShortcutConflict(u64),
+    NotFound(String),
+    OsFailure(String),
+    Unsupported,
+}
+
+impl DesktopShellError {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn status_code(self) -> i32 {
+        return match self {
+            .InvalidArgument(_) => SHELL_ERR_INVALID_ARG,
+            .DisallowedUrl(_) => SHELL_ERR_DISALLOWED_URL,
+            .ShortcutConflict(_) => SHELL_ERR_SHORTCUT_CONFLICT,
+            .NotFound(_) => SHELL_ERR_NOT_FOUND,
+            .OsFailure(_) => SHELL_ERR_OS_FAILURE,
+            .Unsupported => SHELL_ERR_UNSUPPORTED,
+        }
+    }
+}
+
+pub enum DesktopShellEvent {
+    GlobalShortcutTriggered(u64),
+    AppearanceChanged(SystemAppearance),
+    DisplaysChanged(u64),
+}
+
+// =============================================================================
+// Security Boundary Validators
+// =============================================================================
+
+/// Strict URL validator for `open_url`:
+/// - Enforces `x.ui.platform_services.validate_open_url` allowlist (`https://`,
+///   `http://`, `mailto:`, no control chars or whitespace, valid host/address).
+/// - Rejects empty-host authority starting with `:` (e.g. `http://:8080/path`),
+///   shell metacharacters (`` ` ``, `$`, `;`, `|`, `<`, `>`, `"`, `'`, `\`,
+///   `(`, `)`, `{`, `}`), and oversized URLs (`> 4096` bytes).
+pub fn validate_shell_open_url(url: String) -> Result[String, DesktopShellError] {
+    let n = byte_len(url)
+    if n == 0 || n > MAX_SHELL_INPUT_BYTES {
+        return Err(DesktopShellError.DisallowedUrl("URL is empty or exceeds maximum length"))
+    }
+    let mut colon: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(url, i)
+        if is_shell_metachar(b) {
+            return Err(DesktopShellError.DisallowedUrl("URL contains disallowed shell metacharacter"))
+        }
+        if b == 58 && colon < 0 {
+            colon = i
+        }
+        i += 1
+    }
+    if colon > 0 && colon + 3 < n &&
+       byte_at(url, colon + 1) == 47 && byte_at(url, colon + 2) == 47 &&
+       byte_at(url, colon + 3) == 58 {
+        return Err(DesktopShellError.DisallowedUrl("HTTP(S) URL has empty host"))
+    }
+    match validate_open_url(url) {
+        Ok(valid) => return Ok(valid),
+        Err(reason) => return Err(DesktopShellError.DisallowedUrl(reason)),
+    }
+}
+
+/// Validates a local absolute filesystem path before handing it to `reveal_in_file_manager`.
+/// Rejects relative paths, UNC/network paths (`\\...`, `//...`), control chars, and shell metachars.
+pub fn validate_reveal_path(path: String) -> Result[String, DesktopShellError] {
+    let n = byte_len(path)
+    if n == 0 || n > MAX_SHELL_INPUT_BYTES {
+        return Err(DesktopShellError.InvalidArgument("reveal path is empty or exceeds maximum length"))
+    }
+    if !is_local_absolute_path(path) {
+        return Err(DesktopShellError.InvalidArgument("reveal path must be a local absolute path"))
+    }
+    let mut i: i64 = 0
+    while i < n {
+        if is_path_metachar(byte_at(path, i)) {
+            return Err(DesktopShellError.InvalidArgument("reveal path contains disallowed character"))
+        }
+        i += 1
+    }
+    return Ok(path)
+}
+
+/// Validates a `GlobalShortcutSpec` modifier bitmask and identifiers.
+@pure
+@no_alloc
+@no_suspend
+pub fn validate_shortcut_spec(spec: GlobalShortcutSpec) -> Result[void, DesktopShellError] {
+    if spec.id == 0 {
+        return Err(DesktopShellError.InvalidArgument("shortcut id must be non-zero"))
+    }
+    if spec.key_code == 0 {
+        return Err(DesktopShellError.InvalidArgument("shortcut key_code must be non-zero"))
+    }
+    let allowed_mods: u8 = MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER
+    if (spec.mods & allowed_mods) != spec.mods {
+        return Err(DesktopShellError.InvalidArgument("shortcut mods contains unknown modifier bits"))
+    }
+    return Ok(void)
+}
+
+// =============================================================================
+// DesktopShellBridge
+// =============================================================================
+
+/// Stateful cross-platform Desktop OS Shell bridge.
+///
+/// Coordinates validated `open_url` / `reveal_in_file_manager` dispatch,
+/// conflict-checked global shortcuts, multi-display DPI & workspace queries,
+/// and live `SystemAppearance` -> `ThemeRuntime` synchronization.
+pub struct DesktopShellBridge {
+    displays: Vec[DesktopDisplayInfo],
+    appearance: SystemAppearance,
+    appearance_watch_enabled: bool = true,
+    shortcuts: Vec[GlobalShortcutSpec],
+    pub opened_urls: Vec[String],
+    pub rejected_urls: Vec[String],
+    pub revealed_paths: Vec[String],
+    pending_events: Vec[DesktopShellEvent],
+    appearance_sync_count: u64 = 0,
+}
+
+impl DesktopShellBridge {
+    pub fn new() -> DesktopShellBridge {
+        let mut displays = Vec[DesktopDisplayInfo].new()
+        displays.push(DesktopDisplayInfo {
+            display_id: 1,
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+            work_x: 0.0,
+            work_y: 25.0,
+            work_w: 1920.0,
+            work_h: 1015.0,
+            scale_factor: 1.0,
+            primary: true,
+        })
+        return DesktopShellBridge {
+            displays: move displays,
+            appearance: SystemAppearance.Light,
+            appearance_watch_enabled: true,
+            shortcuts: Vec[GlobalShortcutSpec].new(),
+            opened_urls: Vec[String].new(),
+            rejected_urls: Vec[String].new(),
+            revealed_paths: Vec[String].new(),
+            pending_events: Vec[DesktopShellEvent].new(),
+            appearance_sync_count: 0,
+        }
+    }
+
+    pub fn dispatch(
+        mut self,
+        req: DesktopShellRequest,
+    ) -> Result[DesktopShellResponse, DesktopShellError] {
+        return match req {
+            .OpenUrl(url) => {
+                let opened = self.open_url(url)?
+                Ok(DesktopShellResponse.UrlOpened(opened))
+            },
+            .RevealInFileManager(path) => {
+                let revealed = self.reveal_in_file_manager(path)?
+                Ok(DesktopShellResponse.RevealedPath(revealed))
+            },
+            .RegisterGlobalShortcut(spec) => {
+                let sid = spec.id
+                self.register_shortcut(spec)?
+                Ok(DesktopShellResponse.ShortcutRegistered(sid))
+            },
+            .UnregisterGlobalShortcut(id) => {
+                self.unregister_shortcut(id)?
+                Ok(DesktopShellResponse.ShortcutUnregistered(id))
+            },
+            .EnumerateDisplays => {
+                let list = self.displays_snapshot()
+                Ok(DesktopShellResponse.Displays(move list))
+            },
+            .QuerySystemAppearance => {
+                Ok(DesktopShellResponse.Appearance(self.appearance))
+            },
+        }
+    }
+
+    // --- 1. open_url ---
+
+    pub fn open_url(mut self, url: String) -> Result[String, DesktopShellError] {
+        match validate_shell_open_url(url) {
+            Ok(valid) => {
+                push_bounded_string(mut self.opened_urls, valid + "")
+                return Ok(valid)
+            },
+            Err(err) => {
+                push_bounded_string(mut self.rejected_urls, url)
+                return Err(err)
+            },
+        }
+    }
+
+    // --- 2. reveal_in_file_manager ---
+
+    pub fn reveal_in_file_manager(mut self, path: String) -> Result[String, DesktopShellError] {
+        let valid = validate_reveal_path(path)?
+        push_bounded_string(mut self.revealed_paths, valid + "")
+        return Ok(valid)
+    }
+
+    // --- 3. Global Shortcuts ---
+
+    pub fn register_shortcut(
+        mut self,
+        spec: GlobalShortcutSpec,
+    ) -> Result[void, DesktopShellError] {
+        validate_shortcut_spec(spec)?
+        let mut i: i64 = 0
+        while i < self.shortcuts.len() {
+            let existing = self.shortcuts.index_get(i)
+            if existing.id == spec.id {
+                return Err(DesktopShellError.ShortcutConflict(existing.id))
+            }
+            if existing.key_code == spec.key_code && existing.mods == spec.mods {
+                return Err(DesktopShellError.ShortcutConflict(existing.id))
+            }
+            i += 1
+        }
+        self.shortcuts.push(spec)
+        return Ok(void)
+    }
+
+    pub fn unregister_shortcut(mut self, id: u64) -> Result[void, DesktopShellError] {
+        let mut next = Vec[GlobalShortcutSpec].new()
+        let mut removed = false
+        let mut i: i64 = 0
+        while i < self.shortcuts.len() {
+            let spec = self.shortcuts.index_get(i)
+            if spec.id == id {
+                removed = true
+            } else {
+                next.push(spec)
+            }
+            i += 1
+        }
+        self.shortcuts = move next
+        if !removed {
+            return Err(DesktopShellError.NotFound("global shortcut id not registered"))
+        }
+        return Ok(void)
+    }
+
+    pub fn shortcut_count(self) -> i64 {
+        return self.shortcuts.len()
+    }
+
+    pub fn notify_shortcut_triggered(mut self, key_code: u32, mods: u8) -> Option[u64] {
+        let mut i: i64 = 0
+        while i < self.shortcuts.len() {
+            let spec = self.shortcuts.index_get(i)
+            if spec.key_code == key_code && spec.mods == mods {
+                let matched = spec.id
+                push_bounded_event(
+                    mut self.pending_events,
+                    DesktopShellEvent.GlobalShortcutTriggered(matched + 0),
+                )
+                return Some(matched)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    // --- 4. Multi-Display DPI & Workspace Enumeration ---
+
+    pub fn update_displays(
+        mut self,
+        move displays: Vec[DesktopDisplayInfo],
+    ) -> Result[void, DesktopShellError] {
+        if displays.len() == 0 {
+            return Err(DesktopShellError.InvalidArgument("display list cannot be empty"))
+        }
+        let mut i: i64 = 0
+        while i < displays.len() {
+            if !displays.index_get(i).is_valid() {
+                return Err(DesktopShellError.InvalidArgument("display metrics contain invalid geometry or scale"))
+            }
+            i += 1
+        }
+        let count = builtin.lossy_to[u64](displays.len())
+        self.displays = move displays
+        push_bounded_event(mut self.pending_events, DesktopShellEvent.DisplaysChanged(count))
+        return Ok(void)
+    }
+
+    pub fn displays_snapshot(self) -> Vec[DesktopDisplayInfo] {
+        let mut out = Vec[DesktopDisplayInfo].with_capacity(self.displays.len())
+        let mut i: i64 = 0
+        while i < self.displays.len() {
+            out.push(self.displays.index_get(i))
+            i += 1
+        }
+        return out
+    }
+
+    pub fn display_metrics_snapshot(self) -> Vec[DisplayMetrics] {
+        let mut out = Vec[DisplayMetrics].with_capacity(self.displays.len())
+        let mut i: i64 = 0
+        while i < self.displays.len() {
+            out.push(self.displays.index_get(i).to_display_metrics())
+            i += 1
+        }
+        return out
+    }
+
+    pub fn primary_display(self) -> Option[DesktopDisplayInfo] {
+        let mut i: i64 = 0
+        while i < self.displays.len() {
+            let d = self.displays.index_get(i)
+            if d.primary && d.is_valid() {
+                return Some(d)
+            }
+            i += 1
+        }
+        if self.displays.len() > 0 && self.displays.index_get(0).is_valid() {
+            return Some(self.displays.index_get(0))
+        }
+        return None
+    }
+
+    /// Returns the DPI scale factor for the display containing `(x, y)`,
+    /// falling back to the primary display scale or `1.0`.
+    pub fn effective_scale_for_point(self, x: f32, y: f32) -> f32 {
+        let mut i: i64 = 0
+        while i < self.displays.len() {
+            let d = self.displays.index_get(i)
+            if d.is_valid() && d.contains_point(x, y) {
+                return d.scale_factor
+            }
+            i += 1
+        }
+        if let Some(prim) = self.primary_display() {
+            return prim.scale_factor
+        }
+        return 1.0
+    }
+
+    // --- 5. System Appearance & ThemeRuntime Auto-Sync ---
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn system_appearance(self) -> SystemAppearance {
+        return self.appearance
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn appearance_watch_enabled(self) -> bool {
+        return self.appearance_watch_enabled
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn appearance_sync_count(self) -> u64 {
+        return self.appearance_sync_count
+    }
+
+    pub fn set_appearance_watch(mut self, enabled: bool) -> void {
+        self.appearance_watch_enabled = enabled
+    }
+
+    /// Applies an observed OS appearance change and automatically synchronizes
+    /// `ThemeRuntime` (when `appearance_watch_enabled` is true).
+    /// Returns `Ok(true)` if `ThemeRuntime` bumped its backing signal.
+    pub fn on_system_appearance_changed(
+        mut self,
+        appearance: SystemAppearance,
+        mut theme: ThemeRuntime,
+        mut rt: StateRuntime,
+    ) -> Result[bool, StateError] {
+        let changed = !self.appearance.equals(appearance)
+        if !self.appearance_watch_enabled {
+            if changed {
+                self.appearance = appearance
+            }
+            return Ok(false)
+        }
+        let bumped = theme.sync_system_appearance(mut rt, appearance)?
+        if changed {
+            self.appearance = appearance
+            push_bounded_event(
+                mut self.pending_events,
+                DesktopShellEvent.AppearanceChanged(appearance),
+            )
+        }
+        if bumped {
+            self.appearance_sync_count += 1
+        }
+        return Ok(bumped)
+    }
+
+    /// Explicitly synchronizes the bridge's current `SystemAppearance` into `ThemeRuntime`.
+    pub fn sync_appearance_to_theme(
+        mut self,
+        mut theme: ThemeRuntime,
+        mut rt: StateRuntime,
+    ) -> Result[bool, StateError] {
+        let bumped = theme.sync_system_appearance(mut rt, self.appearance)?
+        if bumped {
+            self.appearance_sync_count += 1
+        }
+        return Ok(bumped)
+    }
+
+    pub fn drain_events(mut self) -> Vec[DesktopShellEvent] {
+        let mut out = Vec[DesktopShellEvent].with_capacity(self.pending_events.len())
+        let mut i: i64 = 0
+        while i < self.pending_events.len() {
+            out.push(self.pending_events.index_get(i))
+            i += 1
+        }
+        self.pending_events = Vec[DesktopShellEvent].new()
+        return out
+    }
+}
