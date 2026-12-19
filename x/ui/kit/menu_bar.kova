@@ -4,7 +4,7 @@
 //! 1. Unified reactive menu model (`MenuBarSpec`, `MenuEntry` covering Action,
 //!    Checkbox, RadioGroup, Separator, and Submenu) with dynamic `enabled` and
 //!    `checked` signal bindings (`x.ui.state.signal`), shortcut badge formatting,
-//!    and bidirectional `CommandRouter` action ID mapping.
+//!    shortcut key dispatch, and bidirectional `CommandRouter` action ID mapping.
 //! 2. Self-drawn desktop/web mode (Win/Linux/Web) built on `LayoutStyleC`
 //!    horizontal main bar + M0 `OverlayPortalStack` (`OverlayLayer.Menu`)
 //!    cascading submenus, hover auto-switch between adjacent top-level menus,
@@ -49,15 +49,34 @@ pub const DEFAULT_MENU_ITEM_HEIGHT: f32 = 28.0
 pub const DEFAULT_MENU_SEPARATOR_HEIGHT: f32 = 9.0
 pub const DEFAULT_SAFE_TRIANGLE_DELAY_MS: u64 = 250
 
-const ASCII_UPPER: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+const MB_ASCII_UPPER: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+const MB_MOD_MASK: u8 = MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER
 
 // =============================================================================
-// Helpers (ASCII & 2D Safe-Triangle Geometry)
+// Helpers (ASCII, Numeric Safety & 2D Safe-Triangle Geometry)
 // =============================================================================
 
 @pure
 @no_suspend
-fn ascii_to_lower_byte(b: u8) -> u8 {
+fn mb_finite_f32(v: f32) -> bool {
+    return (builtin.bitcast[u32](v) & 2139095040) != 2139095040
+}
+
+@pure
+@no_suspend
+fn mb_clamp_min_f32(v: f32, fallback: f32, min_v: f32) -> f32 {
+    if !mb_finite_f32(v) || v <= 0.0 {
+        return fallback
+    }
+    if v < min_v {
+        return min_v
+    }
+    return v
+}
+
+@pure
+@no_suspend
+fn mb_ascii_to_lower_byte(b: u8) -> u8 {
     if b >= 65 && b <= 90 {
         return b + 32
     }
@@ -66,28 +85,66 @@ fn ascii_to_lower_byte(b: u8) -> u8 {
 
 @pure
 @no_suspend
-fn is_ascii_alnum(b: u8) -> bool {
+fn mb_is_ascii_alnum(b: u8) -> bool {
     if b >= 48 && b <= 57 { return true }
     if b >= 65 && b <= 90 { return true }
     if b >= 97 && b <= 122 { return true }
     return false
 }
 
-fn ascii_upper_string(s: String) -> String {
+fn mb_ascii_upper_string(s: String) -> String {
     let n = byte_len(s)
     let mut out = ""
+    let mut seg_start: i64 = 0
     let mut i: i64 = 0
     while i < n {
         let b = byte_at(s, i)
         if b >= 97 && b <= 122 {
-            let idx = builtin.lossy_to[i64](b - 97)
-            out = out + byte_slice(ASCII_UPPER, idx, idx + 1)
-        } else {
-            out = out + byte_slice(s, i, i + 1)
+            if i > seg_start {
+                out = out + byte_slice(s, seg_start, i)
+            }
+            let idx = b - 97
+            out = out + byte_slice(MB_ASCII_UPPER, idx, idx + 1)
+            seg_start = i + 1
         }
         i += 1
     }
+    if seg_start < n {
+        out = out + byte_slice(s, seg_start, n)
+    }
     return out
+}
+
+fn mb_is_macos_system_shortcut(key_lower: String, modifiers: u8) -> bool {
+    if (modifiers & MOD_SUPER) == 0 {
+        return false
+    }
+    let nm = modifiers & MB_MOD_MASK
+    let mut code: i64 = -1
+    if key_lower == "tab" {
+        code = 9
+    } else if key_lower == "space" {
+        code = 32
+    } else if byte_len(key_lower) == 1 {
+        code = byte_at(key_lower, 0)
+    }
+    if code < 0 {
+        return false
+    }
+    if nm == MOD_SUPER && (code == 113 || code == 104 || code == 109 ||
+        code == 9 || code == 32 || code == 96) {
+        return true
+    }
+    if nm == (MOD_SUPER | MOD_ALT) && code == 104 {
+        return true
+    }
+    if nm == (MOD_SUPER | MOD_CTRL) && code == 102 {
+        return true
+    }
+    if nm == (MOD_SUPER | MOD_SHIFT) && (code == 51 || code == 52 || code == 53) {
+        return true
+    }
+    return false
 }
 
 /// Extracts the first `&<alnum>` mnemonic byte (lowercased ASCII) from a label.
@@ -104,8 +161,11 @@ pub fn extract_mnemonic(label: String) -> u8 {
                     i += 2
                     continue
                 }
-                if is_ascii_alnum(next) {
-                    return ascii_to_lower_byte(next)
+                if next >= 0 && next <= 127 {
+                    let next_u8 = builtin.lossy_to[u8](next)
+                    if mb_is_ascii_alnum(next_u8) {
+                        return mb_ascii_to_lower_byte(next_u8)
+                    }
                 }
             }
         }
@@ -114,40 +174,59 @@ pub fn extract_mnemonic(label: String) -> u8 {
     return 0
 }
 
-/// Strips mnemonic `&` markers for display (converting `&&` into a literal `&`).
+/// Strips the first `&<alnum>` mnemonic marker for display (converting `&&`
+/// into a literal `&`), while preserving literal ampersands (e.g. `R & D`) and
+/// multi-byte UTF-8 sequences intact.
 pub fn strip_mnemonic_markers(label: String) -> String {
     let n = byte_len(label)
     let mut out = ""
+    let mut seg_start: i64 = 0
     let mut i: i64 = 0
+    let mut stripped_mnemonic = false
     while i < n {
         let b = byte_at(label, i)
         if b == 38 { // '&'
             if i + 1 < n {
                 let next = byte_at(label, i + 1)
                 if next == 38 {
+                    if i > seg_start {
+                        out = out + byte_slice(label, seg_start, i)
+                    }
                     out = out + "&"
                     i += 2
+                    seg_start = i
                     continue
                 }
-                i += 1
-                continue
+                if !stripped_mnemonic && next >= 0 && next <= 127 {
+                    let next_u8 = builtin.lossy_to[u8](next)
+                    if mb_is_ascii_alnum(next_u8) {
+                        if i > seg_start {
+                            out = out + byte_slice(label, seg_start, i)
+                        }
+                        stripped_mnemonic = true
+                        i += 1
+                        seg_start = i
+                        continue
+                    }
+                }
             }
-            i += 1
-            continue
         }
-        out = out + byte_slice(label, i, i + 1)
         i += 1
+    }
+    if seg_start < n {
+        out = out + byte_slice(label, seg_start, n)
     }
     return out
 }
 
 @pure
 @no_suspend
-fn tri_cross(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+fn mb_tri_cross(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     return (px - bx) * (ay - by) - (ax - bx) * (py - by)
 }
 
 /// Returns true if `(px, py)` lies inside or on the boundary of triangle `(a, b, c)`.
+/// Non-finite (NaN / Inf) inputs or intermediate values always return false.
 @pure
 @no_suspend
 pub fn point_in_triangle(
@@ -160,9 +239,18 @@ pub fn point_in_triangle(
     cx: f32,
     cy: f32,
 ) -> bool {
-    let d1 = tri_cross(px, py, ax, ay, bx, by)
-    let d2 = tri_cross(px, py, bx, by, cx, cy)
-    let d3 = tri_cross(px, py, cx, cy, ax, ay)
+    if !mb_finite_f32(px) || !mb_finite_f32(py) ||
+        !mb_finite_f32(ax) || !mb_finite_f32(ay) ||
+        !mb_finite_f32(bx) || !mb_finite_f32(by) ||
+        !mb_finite_f32(cx) || !mb_finite_f32(cy) {
+        return false
+    }
+    let d1 = mb_tri_cross(px, py, ax, ay, bx, by)
+    let d2 = mb_tri_cross(px, py, bx, by, cx, cy)
+    let d3 = mb_tri_cross(px, py, cx, cy, ax, ay)
+    if !mb_finite_f32(d1) || !mb_finite_f32(d2) || !mb_finite_f32(d3) {
+        return false
+    }
     let has_neg = (d1 < 0.0) || (d2 < 0.0) || (d3 < 0.0)
     let has_pos = (d1 > 0.0) || (d2 > 0.0) || (d3 > 0.0)
     return !(has_neg && has_pos)
@@ -225,13 +313,24 @@ impl MenuShortcut {
         return byte_len(self.key) == 0
     }
 
+    /// Case-insensitive key + masked modifier matching against an incoming key press.
+    pub fn matches(self, key: String, modifiers: u8) -> bool {
+        if byte_len(self.key) == 0 || byte_len(key) == 0 {
+            return false
+        }
+        if (self.modifiers & MB_MOD_MASK) != (modifiers & MB_MOD_MASK) {
+            return false
+        }
+        return to_lower(self.key) == to_lower(key)
+    }
+
     /// Formats a platform-appropriate shortcut badge string (e.g. `⇧⌘P` on macOS,
     /// `Ctrl+Shift+P` on Windows/Linux/Web).
     pub fn format_badge(self, macos: bool) -> String {
         if byte_len(self.key) == 0 {
             return ""
         }
-        let key_upper = ascii_upper_string(self.key)
+        let key_upper = mb_ascii_upper_string(self.key)
         if macos {
             let mut out = ""
             if (self.modifiers & MOD_CTRL) != 0 { out = out + "⌃" }
@@ -248,12 +347,35 @@ impl MenuShortcut {
         return out + key_upper
     }
 
-    /// Returns the lowercased single-key string for macOS `NSMenuItem.keyEquivalent`.
+    /// Returns the single-scalar key string for macOS `NSMenuItem.keyEquivalent`,
+    /// filtering out reserved macOS system shortcuts and unmapped multi-char names.
     pub fn key_equivalent_macos(self) -> String {
         if byte_len(self.key) == 0 {
             return ""
         }
-        return to_lower(self.key)
+        let low = to_lower(self.key)
+        if mb_is_macos_system_shortcut(low, self.modifiers) {
+            return ""
+        }
+        if low == "enter" || low == "return" {
+            return "\r"
+        }
+        if low == "tab" {
+            return "\t"
+        }
+        if low == "backspace" {
+            return "\u{0008}"
+        }
+        if low == "escape" || low == "esc" {
+            return "\u{001b}"
+        }
+        if low == "space" {
+            return " "
+        }
+        if byte_len(low) == 1 {
+            return low
+        }
+        return ""
     }
 }
 
@@ -416,7 +538,7 @@ impl MenuEntry {
             action_id: self.action_id,
             command_id: self.command_id,
             radio_group_id: self.radio_group_id,
-            mnemonic: ascii_to_lower_byte(ch_ascii),
+            mnemonic: mb_ascii_to_lower_byte(ch_ascii),
             enabled: self.enabled,
             checked: self.checked,
             enabled_sig: self.enabled_sig,
@@ -690,17 +812,30 @@ impl MenuBarSpec {
     }
 
     pub fn is_entry_enabled(self, rt: StateRuntime, id: u64) -> Result[bool, StateError] {
-        let entry = self.find_entry(id) ?? { return Ok(false) }
-        if entry.kind.equals(MenuEntryKind.Separator) {
+        let mut cur_id = id
+        let mut steps: i64 = 0
+        while cur_id != 0 && steps < 64 {
+            let entry = self.find_entry(cur_id) ?? { return Ok(false) }
+            if entry.kind.equals(MenuEntryKind.Separator) {
+                return Ok(false)
+            }
+            let mut own_enabled = entry.enabled
+            if let Some(sig) = entry.enabled_sig {
+                let val = rt.get_signal(sig)?
+                if let Some(b) = val.as_bool() {
+                    own_enabled = b
+                }
+            }
+            if !own_enabled {
+                return Ok(false)
+            }
+            cur_id = entry.parent_id
+            steps += 1
+        }
+        if cur_id != 0 {
             return Ok(false)
         }
-        if let Some(sig) = entry.enabled_sig {
-            let val = rt.get_signal(sig)?
-            if let Some(b) = val.as_bool() {
-                return Ok(b)
-            }
-        }
-        return Ok(entry.enabled)
+        return Ok(steps > 0)
     }
 
     pub fn is_entry_checked(self, rt: StateRuntime, id: u64) -> Result[bool, StateError] {
@@ -806,7 +941,7 @@ impl MenuBarSpec {
 // 4. LayoutStyleC Builders & Self-Drawn Scene Mounting
 // =============================================================================
 
-fn dim_points(v: f32) -> LayoutDimC {
+fn mb_dim_points(v: f32) -> LayoutDimC {
     return LayoutDimC { kind: LayoutDimensionKind.Points.code(), value: v }
 }
 
@@ -815,7 +950,7 @@ pub fn menu_bar_layout_style(height: f32) -> LayoutStyleC {
     style.display = LayoutDisplay.Flex.code()
     style.flex_dir = LayoutFlexDir.Row.code()
     style.align_items = LayoutAlign.Center.code()
-    style.height = dim_points(height)
+    style.height = mb_dim_points(height)
     style.padding = [0.0, 8.0, 0.0, 8.0]
     return style
 }
@@ -824,13 +959,13 @@ pub fn menu_popup_layout_style(width: f32) -> LayoutStyleC {
     let mut style = column_style(2.0, 4.0)
     style.display = LayoutDisplay.Flex.code()
     style.flex_dir = LayoutFlexDir.Column.code()
-    style.width = dim_points(width)
+    style.width = mb_dim_points(width)
     return style
 }
 
 pub fn menu_item_layout_style(height: f32) -> LayoutStyleC {
     let mut style = row_style(8.0, 0.0)
-    style.height = dim_points(height)
+    style.height = mb_dim_points(height)
     style.padding = [0.0, 10.0, 0.0, 10.0]
     return style
 }
@@ -946,14 +1081,16 @@ impl KitMenuBar {
         viewport_w: f32,
         viewport_h: f32,
     ) -> KitMenuBar {
+        let safe_vw = mb_clamp_min_f32(viewport_w, 1280.0, 1.0)
+        let safe_vh = mb_clamp_min_f32(viewport_h, 800.0, 1.0)
         return KitMenuBar {
             mode: mode,
             spec: move spec,
             bar_node_id: bar_node_id,
             bar_height: DEFAULT_MENU_BAR_HEIGHT,
             popup_width: DEFAULT_MENU_POPUP_WIDTH,
-            viewport_w: viewport_w,
-            viewport_h: viewport_h,
+            viewport_w: safe_vw,
+            viewport_h: safe_vh,
             open_path: Vec[u64].new(),
             open_overlay_ids: Vec[u64].new(),
             popup_rects: Vec[MenuPopupRect].new(),
@@ -967,6 +1104,22 @@ impl KitMenuBar {
             last_pointer_y: 0.0,
             has_pointer: false,
         }
+    }
+
+    pub fn entry_scene_node_id(self, entry_id: u64) -> Option[u64] {
+        if self.bar_node_id == 0 || self.bar_node_id > 4294967295 || entry_id == 0 {
+            return None
+        }
+        if self.bar_node_id <= 4294967 {
+            let base = self.bar_node_id * 1000
+            if entry_id <= 4294967295 - base {
+                let nid = base + entry_id
+                if nid != 0 && nid <= 4294967295 && nid != self.bar_node_id {
+                    return Some(nid)
+                }
+            }
+        }
+        return None
     }
 
     pub fn is_open(self) -> bool {
@@ -1003,6 +1156,7 @@ impl KitMenuBar {
     }
 
     fn find_top_bar_rect(self, entry_id: u64) -> OverlayRect {
+        let bar_h = mb_clamp_min_f32(self.bar_height, DEFAULT_MENU_BAR_HEIGHT, 16.0)
         let mut i: i64 = 0
         while i < self.top_bar_rects.len() {
             let item = self.top_bar_rects.index_get(i)
@@ -1017,11 +1171,11 @@ impl KitMenuBar {
         while idx < tops.len() {
             if tops.index_get(idx).id == entry_id {
                 let x = 8.0 + builtin.lossy_to[f32](idx) * 84.0
-                return OverlayRect(x, 0.0, 80.0, self.bar_height)
+                return OverlayRect(x, 0.0, 80.0, bar_h)
             }
             idx += 1
         }
-        return OverlayRect(8.0, 0.0, 80.0, self.bar_height)
+        return OverlayRect(8.0, 0.0, 80.0, bar_h)
     }
 
     fn estimate_popup_height(self, submenu_id: u64) -> f32 {
@@ -1087,7 +1241,9 @@ impl KitMenuBar {
             let child = children.index_get(i)
             if !child.kind.equals(MenuEntryKind.Separator) &&
                 self.spec.is_entry_enabled(rt, child.id)? {
-                focusables.push(child.id)
+                if let Some(nid) = self.entry_scene_node_id(child.id) {
+                    focusables.push(nid)
+                }
             }
             i += 1
         }
@@ -1095,14 +1251,22 @@ impl KitMenuBar {
     }
 
     /// Mounts the self-drawn horizontal menu bar and top-level buttons into `SceneGraph`.
+    /// In `MenuPlatformMode.NativeMacOs`, returns an empty mount list without mutating `scene`.
     pub fn mount_bar(
         mut self,
         mut scene: SceneGraph,
         parent_id: u64,
         theme: KitThemeTokens,
     ) -> Result[Vec[KitMount], String] {
-        if self.bar_node_id == 0 {
-            return Err("menu bar node id must be nonzero")
+        let is_macos = match self.mode {
+            .NativeMacOs => true,
+            .SelfDrawn => false,
+        }
+        if is_macos {
+            return Ok(Vec[KitMount].new())
+        }
+        if self.bar_node_id == 0 || self.bar_node_id > 4294967295 {
+            return Err("menu bar node id must be in u32 range 1..=4294967295")
         }
         if scene.contains(self.bar_node_id) {
             return Err("menu bar node id already mounted")
@@ -1110,6 +1274,12 @@ impl KitMenuBar {
         if parent_id != 0 && !scene.contains(parent_id) {
             return Err("menu bar parent is not mounted")
         }
+        let bar_h = mb_clamp_min_f32(self.bar_height, DEFAULT_MENU_BAR_HEIGHT, 16.0)
+        self.bar_height = bar_h
+        let min_item_h: f32 = 1.0
+        let raw_item_h: f32 = bar_h - 4.0
+        let item_h: f32 = if raw_item_h < min_item_h { min_item_h } else { raw_item_h }
+
         let mut mounts = Vec[KitMount].new()
         let mut bar_node = SceneNode.new(self.bar_node_id, parent_id)
         bar_node.style = NodePaintStyle {
@@ -1123,7 +1293,7 @@ impl KitMenuBar {
         }
         mounts.push(KitMount {
             node_id: self.bar_node_id,
-            style: menu_bar_layout_style(self.bar_height),
+            style: menu_bar_layout_style(bar_h),
         })
 
         let tops = self.spec.top_level_entries()
@@ -1131,10 +1301,13 @@ impl KitMenuBar {
         let mut i: i64 = 0
         while i < tops.len() {
             let item = tops.index_get(i)
-            let item_node_id = self.bar_node_id * 1000 + item.id
+            let item_node_id = self.entry_scene_node_id(item.id) ?? {
+                return Err("menu bar item node id out of u32 range")
+            }
             let label = item.display_label()
             let est_w: f32 = 24.0 + builtin.lossy_to[f32](byte_len(label)) * 8.0
-            let w = if est_w < 56.0 { 56.0 } else { est_w }
+            let min_w: f32 = 56.0
+            let w: f32 = if est_w < min_w { min_w } else { est_w }
             let active = self.open_path.len() > 0 && self.open_path.index_get(0) == item.id
             let mut item_node = SceneNode.new(item_node_id, self.bar_node_id)
             item_node.style = NodePaintStyle {
@@ -1151,10 +1324,10 @@ impl KitMenuBar {
             if !scene.insert_node(item_node) {
                 return Err("scene rejected menu bar item")
             }
-            self.set_top_bar_rect(item.id, OverlayRect(x, 0.0, w, self.bar_height))
+            self.set_top_bar_rect(item.id, OverlayRect(x, 0.0, w, bar_h))
             mounts.push(KitMount {
                 node_id: item_node_id,
-                style: fixed_box_style(w, self.bar_height - 4.0),
+                style: fixed_box_style(w, item_h),
             })
             x = x + w + 4.0
             i += 1
@@ -1205,16 +1378,20 @@ impl KitMenuBar {
         if !self.spec.is_entry_enabled(rt, top_id)? {
             return Ok(false)
         }
+        let root_nid = self.entry_scene_node_id(top_id) ?? { return Ok(false) }
         self.close_all(mut portals)
 
+        let vp_w = mb_clamp_min_f32(self.viewport_w, 1280.0, 1.0)
+        let vp_h = mb_clamp_min_f32(self.viewport_h, 800.0, 1.0)
+        let pop_w = mb_clamp_min_f32(self.popup_width, DEFAULT_MENU_POPUP_WIDTH, 32.0)
         let anchor = self.find_top_bar_rect(top_id)
         let popup_h = self.estimate_popup_height(top_id)
         let bounds = solve_portal_anchor(
             anchor,
-            self.popup_width,
+            pop_w,
             popup_h,
-            self.viewport_w,
-            self.viewport_h,
+            vp_w,
+            vp_h,
             true,
             2.0,
         )
@@ -1223,7 +1400,7 @@ impl KitMenuBar {
         let focusables = self.collect_focusable_children(rt, top_id)?
         let spec = OverlaySpec {
             overlay_id: overlay_id,
-            root_node_id: self.bar_node_id * 1000 + top_id,
+            root_node_id: root_nid,
             layer: OverlayLayer.Menu,
             bounds: bounds,
             modal_backdrop: false,
@@ -1262,6 +1439,7 @@ impl KitMenuBar {
         if !self.spec.is_entry_enabled(rt, submenu_id)? {
             return Ok(false)
         }
+        let root_nid = self.entry_scene_node_id(submenu_id) ?? { return Ok(false) }
         // Locate parent submenu depth in open_path.
         let mut parent_depth: i64 = -1
         let mut d: i64 = 0
@@ -1282,38 +1460,58 @@ impl KitMenuBar {
         }
         self.close_from_depth(mut portals, parent_depth + 1)
 
+        let vp_w = mb_clamp_min_f32(self.viewport_w, 1280.0, 1.0)
+        let vp_h = mb_clamp_min_f32(self.viewport_h, 800.0, 1.0)
+        let pop_w = mb_clamp_min_f32(self.popup_width, DEFAULT_MENU_POPUP_WIDTH, 32.0)
+        let max_w: f32 = if vp_w > 8.0 { vp_w - 8.0 } else { vp_w }
+        let eff_w: f32 = if pop_w > max_w { max_w } else { pop_w }
+
         let parent_rect = self.popup_rects.index_get(parent_depth).rect
         let row_y = parent_rect.y + self.entry_row_y_offset(entry.parent_id, submenu_id)
-        let popup_h = self.estimate_popup_height(submenu_id)
+        let raw_h = self.estimate_popup_height(submenu_id)
+        let max_h: f32 = if vp_h > 8.0 { vp_h - 8.0 } else { vp_h }
+        let eff_h: f32 = if raw_h > max_h { max_h } else { raw_h }
+        let pad_x: f32 = if vp_w > 8.0 { 4.0 } else { 0.0 }
+        let pad_y: f32 = if vp_h > 8.0 { 4.0 } else { 0.0 }
+
         // Prefer placing to the right of parent popup; flip left if overflowing viewport.
-        let mut sub_x = parent_rect.x + parent_rect.w - 2.0
-        if sub_x + self.popup_width > self.viewport_w - 4.0 {
-            sub_x = parent_rect.x - self.popup_width + 2.0
-            if sub_x < 4.0 {
-                sub_x = 4.0
+        let mut sub_x: f32 = parent_rect.x + parent_rect.w - 2.0
+        if sub_x + eff_w > vp_w - pad_x {
+            sub_x = parent_rect.x - eff_w + 2.0
+            if sub_x < pad_x {
+                sub_x = pad_x
             }
         }
-        let mut sub_y = row_y
-        if sub_y + popup_h > self.viewport_h - 4.0 {
-            sub_y = self.viewport_h - 4.0 - popup_h
-            if sub_y < 4.0 {
-                sub_y = 4.0
+        if sub_x + eff_w > vp_w - pad_x {
+            sub_x = vp_w - pad_x - eff_w
+            if sub_x < 0.0 {
+                sub_x = 0.0
             }
         }
-        let bounds = OverlayRect(sub_x, sub_y, self.popup_width, popup_h)
+        let mut sub_y: f32 = row_y
+        if sub_y + eff_h > vp_h - pad_y {
+            sub_y = vp_h - pad_y - eff_h
+            if sub_y < pad_y {
+                sub_y = pad_y
+            }
+        }
+        if sub_y < 0.0 {
+            sub_y = 0.0
+        }
+        let bounds = OverlayRect(sub_x, sub_y, eff_w, eff_h)
         let overlay_id = self.next_overlay_id
         self.next_overlay_id += 1
         let focusables = self.collect_focusable_children(rt, submenu_id)?
         let spec = OverlaySpec {
             overlay_id: overlay_id,
-            root_node_id: self.bar_node_id * 1000 + submenu_id,
+            root_node_id: root_nid,
             layer: OverlayLayer.Menu,
             bounds: bounds,
             modal_backdrop: false,
             dismiss_on_outside_click: true,
             dismiss_on_esc: true,
             trap_focus: true,
-            restore_focus_node_id: Some(self.bar_node_id * 1000 + entry.parent_id),
+            restore_focus_node_id: self.entry_scene_node_id(entry.parent_id),
             focusable_nodes: move focusables,
         }
         if !portals.push_overlay(move spec) {
@@ -1386,6 +1584,9 @@ impl KitMenuBar {
         py: f32,
         now_ms: u64,
     ) -> Result[bool, StateError] {
+        if !mb_finite_f32(px) || !mb_finite_f32(py) {
+            return Ok(false)
+        }
         let prev_x = if self.has_pointer { self.last_pointer_x } else { px }
         let prev_y = if self.has_pointer { self.last_pointer_y } else { py }
         self.last_pointer_x = px
@@ -1393,10 +1594,6 @@ impl KitMenuBar {
         self.has_pointer = true
 
         let entry = self.spec.find_entry(entry_id) ?? { return Ok(false) }
-        if entry.kind.equals(MenuEntryKind.Separator) ||
-            !self.spec.is_entry_enabled(rt, entry_id)? {
-            return Ok(false)
-        }
 
         // Find the open depth of this item's parent submenu.
         let mut depth: i64 = -1
@@ -1409,6 +1606,14 @@ impl KitMenuBar {
             d += 1
         }
         if depth < 0 {
+            return Ok(false)
+        }
+
+        if entry.kind.equals(MenuEntryKind.Separator) ||
+            !self.spec.is_entry_enabled(rt, entry_id)? {
+            if self.safe_triangle.active && !self.safe_triangle.contains_point(px, py) {
+                self.safe_triangle.clear()
+            }
             return Ok(false)
         }
 
@@ -1715,8 +1920,9 @@ impl KitMenuBar {
                     self.alt_mnemonic_active = false
                     return Ok(None)
                 }
-                let _ = portals.dismiss_top_on_esc()
-                let _ = self.open_overlay_ids.pop()
+                if let Some(oid) = self.open_overlay_ids.pop() {
+                    let _ = portals.dismiss_overlay(oid)
+                }
                 let closed_sub = self.open_path.pop() ?? { return Ok(None) }
                 let _ = self.popup_rects.pop()
                 self.safe_triangle.clear()
@@ -1741,7 +1947,7 @@ impl KitMenuBar {
         ch_ascii: u8,
         alt_held: bool,
     ) -> Result[Option[u32], StateError] {
-        let needle = ascii_to_lower_byte(ch_ascii)
+        let needle = mb_ascii_to_lower_byte(ch_ascii)
         if needle == 0 {
             return Ok(None)
         }
@@ -1770,6 +1976,41 @@ impl KitMenuBar {
             let child = children.index_get(i)
             if child.mnemonic == needle && self.spec.is_entry_enabled(rt, child.id)? {
                 return self.activate_entry(mut rt, mut portals, mut router, child.id)
+            }
+            i += 1
+        }
+        return Ok(None)
+    }
+
+    /// Dispatches a keyboard shortcut against enabled leaf menu entries, toggling
+    /// Checkbox / Radio state, routing to `CommandRouter`, and closing open menus.
+    pub fn on_shortcut_key(
+        mut self,
+        mut rt: StateRuntime,
+        mut portals: OverlayPortalStack,
+        mut router: CommandRouter,
+        key: String,
+        modifiers: u8,
+    ) -> Result[Option[u32], StateError] {
+        if byte_len(key) == 0 {
+            return Ok(None)
+        }
+        let is_macos = match self.mode {
+            .NativeMacOs => true,
+            .SelfDrawn => false,
+        }
+        if is_macos && mb_is_macos_system_shortcut(to_lower(key), modifiers) {
+            return Ok(None)
+        }
+        let mut i: i64 = 0
+        while i < self.spec.entries.len() {
+            let e = self.spec.entries.index_get(i)
+            if !e.kind.equals(MenuEntryKind.Separator) &&
+                !e.kind.equals(MenuEntryKind.Submenu) &&
+                e.shortcut.matches(key, modifiers) {
+                if self.spec.is_entry_enabled(rt, e.id)? {
+                    return self.activate_entry(mut rt, mut portals, mut router, e.id)
+                }
             }
             i += 1
         }
