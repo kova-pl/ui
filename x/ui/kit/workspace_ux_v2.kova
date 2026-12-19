@@ -17,11 +17,48 @@
 
 package x.ui.kit.workspace_ux_v2
 
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.json.{JsonBuilder, JsonCursor}
 import std.text.{byte_at, byte_len, byte_slice, contains, to_lower}
-import x.ui.{AsyncClipboardService, MIME_TEXT, TransferError}
+import x.ui.{
+    AsyncClipboardService,
+    ClipboardWrite,
+    KEY_ARROW_DOWN,
+    KEY_ARROW_LEFT,
+    KEY_ARROW_RIGHT,
+    KEY_ARROW_UP,
+    KEY_BACKSPACE,
+    KEY_DELETE,
+    KEY_END,
+    KEY_ENTER,
+    KEY_ESCAPE,
+    KEY_F1,
+    KEY_F10,
+    KEY_F11,
+    KEY_F12,
+    KEY_F2,
+    KEY_F3,
+    KEY_F4,
+    KEY_F5,
+    KEY_F6,
+    KEY_F7,
+    KEY_F8,
+    KEY_F9,
+    KEY_HOME,
+    KEY_INSERT,
+    KEY_PAGE_DOWN,
+    KEY_PAGE_UP,
+    KEY_TAB,
+    MAX_CLIPBOARD_LIMIT_BYTES,
+    MIME_TEXT,
+    Transfer,
+    TransferData,
+    TransferError,
+    TransferFormat,
+    TransferItem,
+}
 import x.ui.effects.{io}
 import x.ui.kit.v2_components.{
     KitMount,
@@ -68,8 +105,15 @@ pub const DEFAULT_CHEATSHEET_DIALOG_H: f32 = 480.0
 
 const SPLIT_JSON_SCHEMA_VERSION: i64 = 1
 const MAX_SPLIT_NESTING_DEPTH: i64 = 64
+const UX_U32_MAX_U64: u64 = 4294967295
+const UX_U64_MAX: u64 = 18446744073709551615
+const SPLIT_HANDLE_SLOT_STRIDE: u64 = 4096
+const SPLIT_MAX_DIVIDERS_PER_GROUP: i64 = 4094
+const DEFAULT_SPLIT_HANDLE_ID_BASE: u64 = 900000
+const DEFAULT_NOTIFICATION_MAX_ITEMS: i64 = 256
 const UX_ASCII_UPPER: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 const UX_ASCII_DIGITS: String = "0123456789"
+const UX_ASCII_PRINTABLE: String = "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
 
 // =============================================================================
 // Internal Helpers (Numeric Safety, Formatting & Scene Mounting)
@@ -85,6 +129,15 @@ fn ux_finite_f32(v: f32) -> bool {
 @no_suspend
 fn ux_finite_f64(v: f64) -> bool {
     return (builtin.bitcast[u64](v) & 9218868437227405312) != 9218868437227405312
+}
+
+@pure
+@no_suspend
+fn ux_sat_inc_u64(v: u64) -> u64 {
+    if v == UX_U64_MAX {
+        return UX_U64_MAX
+    }
+    return v + 1
 }
 
 @pure
@@ -134,8 +187,11 @@ fn ux_mount_node(
     style: LayoutStyleC,
     paint: NodePaintStyle,
 ) -> Result[KitMount, String] {
-    if node_id == 0 {
-        return Err("workspace_ux node id must be nonzero")
+    if node_id == 0 || node_id > UX_U32_MAX_U64 {
+        return Err("workspace_ux node id must fit non-zero u32 layout contract")
+    }
+    if parent_id > UX_U32_MAX_U64 {
+        return Err("workspace_ux parent node id must fit u32 layout contract")
     }
     if scene.contains(node_id) {
         return Err("workspace_ux node id already mounted")
@@ -205,6 +261,7 @@ pub struct SplitGroup {
     pub group_id: u64,
     pub axis: SplitAxis,
     pub divider_px: f32 = DEFAULT_SPLIT_DIVIDER_PX,
+    group_slot: u64 = 1,
 }
 
 pub struct SplitPaneEntry {
@@ -295,7 +352,14 @@ struct SplitLayoutTask {
     depth: i64,
 }
 
+struct SplitMountTask {
+    group_id: u64,
+    container_node_id: u64,
+    depth: i64,
+}
+
 struct ParsedPaneRatio {
+    group_id: u64,
     pane_id: u64,
     ratio: f32,
     collapsed: bool,
@@ -305,8 +369,10 @@ struct ParsedPaneRatio {
 
 pub struct KitSplitPane {
     pub root_group_id: u64,
+    pub handle_id_base: u64 = DEFAULT_SPLIT_HANDLE_ID_BASE,
     groups: Vec[SplitGroup],
     panes: Vec[SplitPaneEntry],
+    next_group_slot: u64 = 2,
     drag: SplitDragState,
     last_click_group_id: u64 = 0,
     last_click_divider: i64 = -1,
@@ -327,11 +393,14 @@ impl KitSplitPane {
             group_id: safe_root,
             axis: axis,
             divider_px: safe_div,
+            group_slot: 1,
         })
         return KitSplitPane {
             root_group_id: safe_root,
+            handle_id_base: DEFAULT_SPLIT_HANDLE_ID_BASE,
             groups: move groups,
             panes: Vec[SplitPaneEntry].new(),
+            next_group_slot: 2,
             drag: SplitDragState {},
             last_click_group_id: 0,
             last_click_divider: -1,
@@ -391,15 +460,26 @@ impl KitSplitPane {
         if group_id == 0 || self.find_group_index(group_id) >= 0 {
             return false
         }
+        let slot = self.next_group_slot
+        let base = if self.handle_id_base > 0 && self.handle_id_base < UX_U32_MAX_U64 {
+            self.handle_id_base
+        } else {
+            DEFAULT_SPLIT_HANDLE_ID_BASE
+        }
+        if slot > (UX_U32_MAX_U64 - base) / SPLIT_HANDLE_SLOT_STRIDE {
+            return false
+        }
         let safe_div = if ux_finite_f32(divider_px) && divider_px >= 1.0 {
             divider_px
         } else {
             DEFAULT_SPLIT_DIVIDER_PX
         }
+        self.next_group_slot = ux_sat_inc_u64(slot)
         self.groups.push(SplitGroup {
             group_id: group_id,
             axis: axis,
             divider_px: safe_div,
+            group_slot: slot,
         })
         return true
     }
@@ -416,7 +496,53 @@ impl KitSplitPane {
         return self.add_pane_internal(group_id, pane_id, 0, default_ratio, min_px, collapsible)
     }
 
+    fn group_reaches_target(self, start_group_id: u64, target_group_id: u64) -> bool {
+        let mut stack = Vec[u64].new()
+        let mut visited = Vec[u64].new()
+        stack.push(start_group_id)
+        while stack.len() > 0 {
+            let gid = stack.remove(stack.len() - 1) ?? { break }
+            if gid == target_group_id {
+                return true
+            }
+            let mut seen = false
+            let mut vi: i64 = 0
+            while vi < visited.len() {
+                if visited.index_get(vi) == gid {
+                    seen = true
+                    break
+                }
+                vi += 1
+            }
+            if seen {
+                continue
+            }
+            visited.push(gid)
+            let mut i: i64 = 0
+            while i < self.panes.len() {
+                let p = self.panes.index_get(i)
+                if p.group_id == gid && p.child_group_id != 0 {
+                    stack.push(p.child_group_id)
+                }
+                i += 1
+            }
+        }
+        return false
+    }
+
+    fn is_child_group_attached(self, child_group_id: u64) -> bool {
+        let mut i: i64 = 0
+        while i < self.panes.len() {
+            if self.panes.index_get(i).child_group_id == child_group_id {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
     /// Adds a pane hosting a nested child split group (`child_group_id`).
+    /// Rejects root attachment, shared child groups (DAGs), and cycles.
     pub fn add_nested_pane(
         mut self,
         group_id: u64,
@@ -426,10 +552,16 @@ impl KitSplitPane {
         min_px: f32,
         collapsible: bool,
     ) -> bool {
-        if child_group_id == 0 || child_group_id == group_id {
+        if child_group_id == 0 || child_group_id == group_id || child_group_id == self.root_group_id {
             return false
         }
         if self.find_group_index(child_group_id) < 0 {
+            return false
+        }
+        if self.is_child_group_attached(child_group_id) {
+            return false
+        }
+        if self.group_reaches_target(child_group_id, group_id) {
             return false
         }
         return self.add_pane_internal(
@@ -451,7 +583,14 @@ impl KitSplitPane {
         min_px: f32,
         collapsible: bool,
     ) -> bool {
-        if pane_id == 0 || self.find_group_index(group_id) < 0 || self.find_pane_index(pane_id) >= 0 {
+        if pane_id == 0 || pane_id > UX_U32_MAX_U64 || self.find_group_index(group_id) < 0 || self.find_pane_index(pane_id) >= 0 {
+            return false
+        }
+        let existing_in_group = self.group_pane_indices(group_id)
+        if existing_in_group.len() >= SPLIT_MAX_DIVIDERS_PER_GROUP {
+            return false
+        }
+        if self.is_own_divider_handle(pane_id) {
             return false
         }
         let safe_ratio = if ux_finite_f32(default_ratio) && default_ratio > 0.0 {
@@ -637,36 +776,120 @@ impl KitSplitPane {
         let idx_b = idxs.index_get(divider_index + 1)
         let mut pa = self.panes.index_get(idx_a)
         let mut pb = self.panes.index_get(idx_b)
-        let combined = pa.ratio + pb.ratio
         let def_sum = pa.default_ratio + pb.default_ratio
-        if combined <= 0.0001 || def_sum <= 0.0001 {
+        if def_sum <= 0.0001 {
             return self.reset_group_to_default(group_id)
         }
+        let was_collapsed = pa.collapsed || pb.collapsed
         pa.collapsed = false
         pb.collapsed = false
-        pa.ratio = combined * (pa.default_ratio / def_sum)
-        pb.ratio = combined * (pb.default_ratio / def_sum)
-        pa.saved_ratio = pa.ratio
-        pb.saved_ratio = pb.ratio
+
+        if idxs.len() > 2 && was_collapsed {
+            let mut other_default_sum: f32 = 0.0
+            let mut other_ratio_sum: f32 = 0.0
+            let mut k: i64 = 0
+            while k < idxs.len() {
+                if k != divider_index && k != divider_index + 1 {
+                    let other = self.panes.index_get(idxs.index_get(k))
+                    if !other.collapsed {
+                        other_default_sum = other_default_sum + other.default_ratio
+                        other_ratio_sum = other_ratio_sum + other.ratio
+                    }
+                }
+                k += 1
+            }
+            if other_default_sum > 0.0001 && other_ratio_sum > 0.0001 {
+                pa.ratio = other_ratio_sum * (pa.default_ratio / other_default_sum)
+                pb.ratio = other_ratio_sum * (pb.default_ratio / other_default_sum)
+            } else {
+                pa.ratio = pa.default_ratio
+                pb.ratio = pb.default_ratio
+            }
+        } else {
+            let combined = pa.ratio + pb.ratio
+            if combined <= 0.0001 {
+                return self.reset_group_to_default(group_id)
+            }
+            pa.ratio = combined * (pa.default_ratio / def_sum)
+            pb.ratio = combined * (pb.default_ratio / def_sum)
+        }
         let _ = self.panes.set(idx_a, pa)
         let _ = self.panes.set(idx_b, pb)
         self.normalize_group(group_id)
+        let mut pa_norm = self.panes.index_get(idx_a)
+        let mut pb_norm = self.panes.index_get(idx_b)
+        pa_norm.saved_ratio = pa_norm.ratio
+        pb_norm.saved_ratio = pb_norm.ratio
+        let _ = self.panes.set(idx_a, pa_norm)
+        let _ = self.panes.set(idx_b, pb_norm)
         return true
     }
 
-    /// Deterministic non-zero handle `node_id` for Pointer Capture and SceneGraph mounting.
+    /// Deterministic non-zero u32-safe handle `node_id` for Pointer Capture and SceneGraph mounting.
     pub fn divider_handle_node_id(self, group_id: u64, divider_index: i64) -> u64 {
-        let safe_idx: u64 = if divider_index >= 0 {
+        let base = if self.handle_id_base > 0 && self.handle_id_base < UX_U32_MAX_U64 - SPLIT_HANDLE_SLOT_STRIDE {
+            self.handle_id_base
+        } else {
+            DEFAULT_SPLIT_HANDLE_ID_BASE
+        }
+        let safe_idx: u64 = if divider_index >= 0 && divider_index < SPLIT_MAX_DIVIDERS_PER_GROUP {
             builtin.lossy_to[u64](divider_index) + 1
+        } else if divider_index >= SPLIT_MAX_DIVIDERS_PER_GROUP {
+            builtin.lossy_to[u64](SPLIT_MAX_DIVIDERS_PER_GROUP)
         } else {
             1
         }
-        return 900000 + group_id * 1000 + safe_idx
+        let gidx = self.find_group_index(group_id)
+        let slot: u64 = if gidx >= 0 {
+            self.groups.index_get(gidx).group_slot
+        } else {
+            (group_id % 100000) + 1
+        }
+        let max_slot = (UX_U32_MAX_U64 - base) / SPLIT_HANDLE_SLOT_STRIDE
+        let safe_slot = if slot <= max_slot { slot } else { (slot % max_slot) + 1 }
+        return base + safe_slot * SPLIT_HANDLE_SLOT_STRIDE + safe_idx
+    }
+
+    fn is_own_divider_handle(self, node_id: u64) -> bool {
+        let mut gi: i64 = 0
+        while gi < self.groups.len() {
+            let gid = self.groups.index_get(gi).group_id
+            let idxs = self.group_pane_indices(gid)
+            let mut di: i64 = 0
+            while di + 1 < idxs.len() {
+                if self.divider_handle_node_id(gid, di) == node_id {
+                    return true
+                }
+                di += 1
+            }
+            gi += 1
+        }
+        return false
+    }
+
+    fn clear_active_drag(mut self, mut captures: PointerCaptureTable) -> Option[EventDispatchStep] {
+        if !self.drag.active {
+            return None
+        }
+        let old_pid = self.drag.pointer_id
+        self.drag = SplitDragState {}
+        return captures.release_capture(old_pid)
     }
 
     /// Explicit double-click handler for a divider handle: resets adjacent panes to defaults.
     pub fn on_divider_double_click(mut self, group_id: u64, divider_index: i64) -> bool {
-        self.drag.active = false
+        self.drag = SplitDragState {}
+        return self.reset_divider_to_default(group_id, divider_index)
+    }
+
+    /// Explicit double-click handler that also releases any active M0 `PointerCaptureTable` capture.
+    pub fn on_divider_double_click_with_capture(
+        mut self,
+        mut captures: PointerCaptureTable,
+        group_id: u64,
+        divider_index: i64,
+    ) -> bool {
+        let _ = self.clear_active_drag(mut captures)
         return self.reset_divider_to_default(group_id, divider_index)
     }
 
@@ -695,11 +918,17 @@ impl KitSplitPane {
             return false
         }
 
-        // Detect double-click on the same divider handle -> reset to default ratios.
+        // Detect double-click on the same divider handle -> clear active drag/capture & reset.
         if self.last_click_group_id == group_id &&
             self.last_click_divider == divider_index &&
             now_ms >= self.last_click_ms &&
             (now_ms - self.last_click_ms) <= self.double_click_threshold_ms {
+            let _ = self.clear_active_drag(mut captures)
+            if let Some(cap_node) = captures.captured_node(pointer_id) {
+                if self.is_own_divider_handle(cap_node) {
+                    let _ = captures.release_capture(pointer_id)
+                }
+            }
             self.last_click_group_id = 0
             self.last_click_divider = -1
             self.last_click_ms = 0
@@ -718,6 +947,8 @@ impl KitSplitPane {
             return false
         }
 
+        // Release any stale drag/capture before starting a new drag.
+        let _ = self.clear_active_drag(mut captures)
         let pa = self.panes.index_get(idxs.index_get(divider_index))
         let pb = self.panes.index_get(idxs.index_get(divider_index + 1))
         let handle_id = self.divider_handle_node_id(group_id, divider_index)
@@ -778,28 +1009,66 @@ impl KitSplitPane {
         let mut collapsed_a = false
         let mut collapsed_b = false
 
-        // Auto-snap collapse if dragged strictly below min_px on a collapsible pane.
-        if target_a < min_ratio_a {
-            if pa.collapsible {
-                collapsed_a = true
-                target_a = 0.0
-                target_b = pair_total
+        // Solve min_px & auto-snap collapse constraints without breaching either side's min_px.
+        if !pa.collapsible && !pb.collapsible {
+            if min_ratio_a + min_ratio_b >= pair_total {
+                let min_sum = pa.min_px + pb.min_px
+                if min_sum > 0.0001 {
+                    target_a = pair_total * (pa.min_px / min_sum)
+                } else {
+                    target_a = pair_total * 0.5
+                }
+                target_b = pair_total - target_a
             } else {
-                target_a = min_ratio_a
+                target_a = ux_clamp_f32(target_a, min_ratio_a, pair_total - min_ratio_b)
                 target_b = pair_total - target_a
             }
-        } else if target_b < min_ratio_b {
-            if pb.collapsible {
+        } else if !pa.collapsible && pb.collapsible {
+            let eff_min_a = ux_clamp_f32(min_ratio_a, 0.0, pair_total)
+            if target_a < eff_min_a {
+                target_a = eff_min_a
+            }
+            target_b = pair_total - target_a
+            if target_b < min_ratio_b {
                 collapsed_b = true
                 target_b = 0.0
                 target_a = pair_total
-            } else {
-                target_b = min_ratio_b
-                target_a = pair_total - target_b
+            }
+        } else if pa.collapsible && !pb.collapsible {
+            let eff_min_b = ux_clamp_f32(min_ratio_b, 0.0, pair_total)
+            if target_b < eff_min_b {
+                target_b = eff_min_b
+            }
+            target_a = pair_total - target_b
+            if target_a < min_ratio_a {
+                collapsed_a = true
+                target_a = 0.0
+                target_b = pair_total
+            }
+        } else {
+            // Both collapsible: never collapse both simultaneously.
+            if target_a < min_ratio_a && target_b < min_ratio_b {
+                if target_a <= target_b {
+                    collapsed_a = true
+                    target_a = 0.0
+                    target_b = pair_total
+                } else {
+                    collapsed_b = true
+                    target_b = 0.0
+                    target_a = pair_total
+                }
+            } else if target_a < min_ratio_a {
+                collapsed_a = true
+                target_a = 0.0
+                target_b = pair_total
+            } else if target_b < min_ratio_b {
+                collapsed_b = true
+                target_b = 0.0
+                target_a = pair_total
             }
         }
 
-        // Guard against both panes collapsing simultaneously or going negative.
+        // Guard against floating-point underflow.
         if target_a < 0.0 {
             target_a = 0.0
             target_b = pair_total
@@ -838,13 +1107,16 @@ impl KitSplitPane {
         mut captures: PointerCaptureTable,
         pointer_id: u32,
     ) -> Option[EventDispatchStep] {
-        if !self.drag.active || self.drag.pointer_id != pointer_id {
-            return None
+        if self.drag.active && self.drag.pointer_id == pointer_id {
+            self.drag = SplitDragState {}
+            return captures.release_capture(pointer_id)
         }
-        self.drag.active = false
-        self.drag.pointer_id = 0
-        self.drag.handle_node_id = 0
-        return captures.release_capture(pointer_id)
+        if let Some(cap_node) = captures.captured_node(pointer_id) {
+            if self.is_own_divider_handle(cap_node) {
+                return captures.release_capture(pointer_id)
+            }
+        }
+        return None
     }
 
     /// Computes concrete pixel rectangles for all nested panes and divider handles.
@@ -1032,12 +1304,18 @@ impl KitSplitPane {
                     cursor.expect_object_start() catch {
                         return Err("group entry must be an object")
                     }
+                    let mut gid_i64: i64 = -1
+                    let mut group_panes = Vec[ParsedPaneRatio].new()
                     while true {
                         let gkey_opt = cursor.next_object_field() catch {
                             return Err("malformed group object")
                         }
                         let Some(gkey) = gkey_opt else { break }
-                        if gkey == "panes" {
+                        if gkey == "group_id" {
+                            gid_i64 = cursor.read_i64() catch {
+                                return Err("group_id must be an integer")
+                            }
+                        } else if gkey == "panes" {
                             cursor.expect_array_start() catch {
                                 return Err("panes must be an array")
                             }
@@ -1093,7 +1371,8 @@ impl KitSplitPane {
                                 if has_saved && (!ux_finite_f64(saved_f64) || saved_f64 < 0.0 || saved_f64 > 1.0) {
                                     return Err("pane saved_ratio out of [0, 1] range")
                                 }
-                                parsed.push(ParsedPaneRatio {
+                                group_panes.push(ParsedPaneRatio {
+                                    group_id: 0,
                                     pane_id: builtin.lossy_to[u64](pid),
                                     ratio: builtin.lossy_to[f32](ratio_f64),
                                     collapsed: collapsed,
@@ -1106,6 +1385,17 @@ impl KitSplitPane {
                                 return Err("invalid group field value")
                             }
                         }
+                    }
+                    if gid_i64 <= 0 {
+                        return Err("group_id must be positive")
+                    }
+                    let gid_u64 = builtin.lossy_to[u64](gid_i64)
+                    let mut gp_idx: i64 = 0
+                    while gp_idx < group_panes.len() {
+                        let mut rec = group_panes.index_get(gp_idx)
+                        rec.group_id = gid_u64
+                        parsed.push(rec)
+                        gp_idx += 1
                     }
                 }
             } else {
@@ -1122,6 +1412,31 @@ impl KitSplitPane {
         }
         if !saw_groups {
             return Err("missing groups array in split pane JSON")
+        }
+
+        // Atomic validation: reject duplicate pane_ids, group_id mismatches, and empty topology match.
+        let mut matched_count: i64 = 0
+        let mut vi: i64 = 0
+        while vi < parsed.len() {
+            let rec = parsed.index_get(vi)
+            let mut vj: i64 = vi + 1
+            while vj < parsed.len() {
+                if parsed.index_get(vj).pane_id == rec.pane_id {
+                    return Err("duplicate pane_id in split pane JSON")
+                }
+                vj += 1
+            }
+            let pidx = self.find_pane_index(rec.pane_id)
+            if pidx >= 0 {
+                if self.panes.index_get(pidx).group_id != rec.group_id {
+                    return Err("pane group_id mismatch")
+                }
+                matched_count += 1
+            }
+            vi += 1
+        }
+        if self.panes.len() > 0 && matched_count == 0 {
+            return Err("no matching panes in split pane JSON")
         }
 
         // Apply parsed ratios to matching panes and re-normalize every group.
@@ -1184,62 +1499,117 @@ impl KitSplitPane {
         )?
         mounts.push(root_mount)
 
-        let idxs = self.group_pane_indices(self.root_group_id)
-        let mut i: i64 = 0
-        while i < idxs.len() {
-            let p = self.panes.index_get(idxs.index_get(i))
-            let p_style = if p.collapsed {
-                fixed_box_style(0.0, 0.0)
-            } else {
-                flex_fill_style(p.ratio)
-            }
-            let p_mount = ux_mount_node(
-                mut scene,
-                p.pane_id,
-                root_node_id,
-                p_style,
-                NodePaintStyle {
-                    background_rgba: theme.surface_rgba,
-                    border_rgba: theme.border_rgba,
-                    border_width: 0.0,
-                    corner_radius: 0.0,
-                },
-            )?
-            mounts.push(p_mount)
+        let mut stack = Vec[SplitMountTask].new()
+        let mut visited_groups = Vec[u64].new()
+        stack.push(SplitMountTask {
+            group_id: self.root_group_id,
+            container_node_id: root_node_id,
+            depth: 0,
+        })
 
-            if i + 1 < idxs.len() {
-                let handle_id = self.divider_handle_node_id(self.root_group_id, i)
-                let is_active = self.drag.active && self.drag.handle_node_id == handle_id
-                let d_style = if root_grp.axis.equals(SplitAxis.Horizontal) {
-                    LayoutStyleC {
-                        display: LayoutDisplay.Block.code(),
-                        width: ux_dim_points(root_grp.divider_px),
-                        padding: [0.0, 0.0, 0.0, 0.0],
-                        margin: [0.0, 0.0, 0.0, 0.0],
-                    }
-                } else {
-                    LayoutStyleC {
-                        display: LayoutDisplay.Block.code(),
-                        height: ux_dim_points(root_grp.divider_px),
-                        padding: [0.0, 0.0, 0.0, 0.0],
-                        margin: [0.0, 0.0, 0.0, 0.0],
-                    }
+        while stack.len() > 0 {
+            let task = stack.remove(stack.len() - 1) ?? { break }
+            if task.depth >= MAX_SPLIT_NESTING_DEPTH {
+                continue
+            }
+            let mut already_visited = false
+            let mut vi: i64 = 0
+            while vi < visited_groups.len() {
+                if visited_groups.index_get(vi) == task.group_id {
+                    already_visited = true
+                    break
                 }
-                let d_mount = ux_mount_node(
+                vi += 1
+            }
+            if already_visited {
+                continue
+            }
+            visited_groups.push(task.group_id)
+
+            let gidx = self.find_group_index(task.group_id)
+            if gidx < 0 {
+                continue
+            }
+            let grp = self.groups.index_get(gidx)
+            let idxs = self.group_pane_indices(task.group_id)
+            let mut i: i64 = 0
+            while i < idxs.len() {
+                let p = self.panes.index_get(idxs.index_get(i))
+                let child_gidx = if !p.collapsed && p.child_group_id != 0 {
+                    self.find_group_index(p.child_group_id)
+                } else {
+                    -1
+                }
+                let p_style = if p.collapsed {
+                    fixed_box_style(0.0, 0.0)
+                } else if child_gidx >= 0 {
+                    let cgrp = self.groups.index_get(child_gidx)
+                    let mut nested_style = if cgrp.axis.equals(SplitAxis.Horizontal) {
+                        row_style(0.0, 0.0)
+                    } else {
+                        column_style(0.0, 0.0)
+                    }
+                    nested_style.flex_grow = p.ratio
+                    nested_style
+                } else {
+                    flex_fill_style(p.ratio)
+                }
+                let p_mount = ux_mount_node(
                     mut scene,
-                    handle_id,
-                    root_node_id,
-                    d_style,
+                    p.pane_id,
+                    task.container_node_id,
+                    p_style,
                     NodePaintStyle {
-                        background_rgba: if is_active { theme.accent_rgba } else { theme.border_rgba },
-                        border_rgba: if is_active { theme.focus_ring_rgba } else { 0 },
-                        border_width: if is_active { 1.0 } else { 0.0 },
+                        background_rgba: theme.surface_rgba,
+                        border_rgba: theme.border_rgba,
+                        border_width: 0.0,
                         corner_radius: 0.0,
                     },
                 )?
-                mounts.push(d_mount)
+                mounts.push(p_mount)
+
+                if child_gidx >= 0 {
+                    stack.push(SplitMountTask {
+                        group_id: p.child_group_id,
+                        container_node_id: p.pane_id,
+                        depth: task.depth + 1,
+                    })
+                }
+
+                if i + 1 < idxs.len() {
+                    let handle_id = self.divider_handle_node_id(task.group_id, i)
+                    let is_active = self.drag.active && self.drag.handle_node_id == handle_id
+                    let d_style = if grp.axis.equals(SplitAxis.Horizontal) {
+                        LayoutStyleC {
+                            display: LayoutDisplay.Block.code(),
+                            width: ux_dim_points(grp.divider_px),
+                            padding: [0.0, 0.0, 0.0, 0.0],
+                            margin: [0.0, 0.0, 0.0, 0.0],
+                        }
+                    } else {
+                        LayoutStyleC {
+                            display: LayoutDisplay.Block.code(),
+                            height: ux_dim_points(grp.divider_px),
+                            padding: [0.0, 0.0, 0.0, 0.0],
+                            margin: [0.0, 0.0, 0.0, 0.0],
+                        }
+                    }
+                    let d_mount = ux_mount_node(
+                        mut scene,
+                        handle_id,
+                        task.container_node_id,
+                        d_style,
+                        NodePaintStyle {
+                            background_rgba: if is_active { theme.accent_rgba } else { theme.border_rgba },
+                            border_rgba: if is_active { theme.focus_ring_rgba } else { 0 },
+                            border_width: if is_active { 1.0 } else { 0.0 },
+                            corner_radius: 0.0,
+                        },
+                    )?
+                    mounts.push(d_mount)
+                }
+                i += 1
             }
-            i += 1
         }
         return Ok(move mounts)
     }
@@ -1330,6 +1700,7 @@ pub struct KitNotificationCenter {
     pub root_node_id: u64,
     pub popover_width: f32 = DEFAULT_NOTIFICATION_POPOVER_W,
     pub popover_height: f32 = DEFAULT_NOTIFICATION_POPOVER_H,
+    pub max_items: i64 = DEFAULT_NOTIFICATION_MAX_ITEMS,
     unread_signal: SignalId,
     items: Vec[NotificationItem],
     actions: Vec[NotificationAction],
@@ -1357,6 +1728,7 @@ impl KitNotificationCenter {
             root_node_id: safe_nid,
             popover_width: DEFAULT_NOTIFICATION_POPOVER_W,
             popover_height: DEFAULT_NOTIFICATION_POPOVER_H,
+            max_items: DEFAULT_NOTIFICATION_MAX_ITEMS,
             unread_signal: unread_sig,
             items: Vec[NotificationItem].new(),
             actions: Vec[NotificationAction].new(),
@@ -1423,6 +1795,7 @@ impl KitNotificationCenter {
     }
 
     /// Appends a new unread notification and updates the reactive unread badge signal.
+    /// Evicts the oldest notifications (and their actions) if `max_items` is exceeded.
     pub fn push(
         mut self,
         mut rt: StateRuntime,
@@ -1433,7 +1806,7 @@ impl KitNotificationCenter {
         timestamp_ms: u64,
     ) -> Result[u64, StateError] {
         let id = self.next_id
-        self.next_id += 1
+        self.next_id = ux_sat_inc_u64(self.next_id)
         self.items.push(NotificationItem {
             id: id,
             level: level,
@@ -1443,11 +1816,27 @@ impl KitNotificationCenter {
             timestamp_ms: timestamp_ms,
             read: false,
         })
+        if self.max_items > 0 {
+            while self.items.len() > self.max_items {
+                let evicted = self.items.remove(0) ?? { break }
+                let mut next_actions = Vec[NotificationAction].new()
+                let mut j: i64 = 0
+                while j < self.actions.len() {
+                    let a = self.actions.index_get(j)
+                    if a.notification_id != evicted.id {
+                        next_actions.push(a)
+                    }
+                    j += 1
+                }
+                self.actions = move next_actions
+            }
+        }
         self.sync_unread_signal(mut rt)?
         return Ok(id)
     }
 
     /// Attaches an action button to an existing notification.
+    /// Deduplicates by `(notification_id, action_id)` by updating existing labels/flags in place.
     pub fn add_action(
         mut self,
         notification_id: u64,
@@ -1469,6 +1858,17 @@ impl KitNotificationCenter {
         }
         if !found {
             return false
+        }
+        let mut ai: i64 = 0
+        while ai < self.actions.len() {
+            let mut existing = self.actions.index_get(ai)
+            if existing.notification_id == notification_id && existing.action_id == action_id {
+                existing.label = label
+                existing.dismiss_on_click = dismiss_on_click
+                let _ = self.actions.set(ai, existing)
+                return true
+            }
+            ai += 1
         }
         self.actions.push(NotificationAction {
             notification_id: notification_id,
@@ -1625,7 +2025,7 @@ impl KitNotificationCenter {
         if !found {
             return Ok(false)
         }
-        self.action_dispatch_count += 1
+        self.action_dispatch_count = ux_sat_inc_u64(self.action_dispatch_count)
         self.last_action_notification_id = notification_id
         self.last_action_id = action_id
         on_action(notification_id, action_id)
@@ -1635,6 +2035,38 @@ impl KitNotificationCenter {
             let _ = self.mark_read(mut rt, notification_id)?
         }
         return Ok(true)
+    }
+
+    fn safe_popover_width(self) -> f32 {
+        if !ux_finite_f32(self.popover_width) || self.popover_width < 96.0 {
+            return DEFAULT_NOTIFICATION_POPOVER_W
+        }
+        return ux_clamp_f32(self.popover_width, 96.0, 4096.0)
+    }
+
+    fn safe_popover_height(self) -> f32 {
+        if !ux_finite_f32(self.popover_height) || self.popover_height < 96.0 {
+            return DEFAULT_NOTIFICATION_POPOVER_H
+        }
+        return ux_clamp_f32(self.popover_height, 96.0, 4096.0)
+    }
+
+    /// Synchronizes local `open` state with `OverlayPortalStack` (e.g. after backdrop/outside click).
+    pub fn sync_open_with_portals(mut self, portals: OverlayPortalStack) -> bool {
+        let ordered = portals.ordered_overlay_ids()
+        let mut present = false
+        let mut i: i64 = 0
+        while i < ordered.len() {
+            if ordered.index_get(i) == self.overlay_id {
+                present = true
+                break
+            }
+            i += 1
+        }
+        if !present {
+            self.open = false
+        }
+        return self.open
     }
 
     /// Opens the notification center on M0 `OverlayPortalStack` using `OverlayLayer.Popover`.
@@ -1649,18 +2081,51 @@ impl KitNotificationCenter {
         if self.open {
             let _ = portals.dismiss_overlay(self.overlay_id)
         }
+        let pw = self.safe_popover_width()
+        let ph = self.safe_popover_height()
+        let safe_vw = if ux_finite_f32(viewport_w) && viewport_w > 0.0 {
+            ux_clamp_f32(viewport_w, 120.0, 16384.0)
+        } else {
+            pw + 32.0
+        }
+        let safe_vh = if ux_finite_f32(viewport_h) && viewport_h > 0.0 {
+            ux_clamp_f32(viewport_h, 120.0, 16384.0)
+        } else {
+            ph + 32.0
+        }
+        let safe_anchor = OverlayRect(
+            if ux_finite_f32(anchor.x) { anchor.x } else { 0.0 },
+            if ux_finite_f32(anchor.y) { anchor.y } else { 0.0 },
+            if ux_finite_f32(anchor.w) && anchor.w >= 0.0 { anchor.w } else { 0.0 },
+            if ux_finite_f32(anchor.h) && anchor.h >= 0.0 { anchor.h } else { 0.0 },
+        )
         let bounds = solve_portal_anchor(
-            anchor,
-            self.popover_width,
-            self.popover_height,
-            viewport_w,
-            viewport_h,
+            safe_anchor,
+            pw,
+            ph,
+            safe_vw,
+            safe_vh,
             true,
             8.0,
         )
         let mut focusables = Vec[u64].new()
         focusables.push(self.root_node_id + 1) // Filter bar
         focusables.push(self.root_node_id + 2) // Mark all read button
+        let visible = self.filtered_items()
+        let mut next_id: u64 = self.root_node_id + 10
+        let mut vi: i64 = 0
+        while vi < visible.len() {
+            let item = visible.index_get(vi)
+            next_id = ux_sat_inc_u64(next_id) // card node id
+            let item_actions = self.actions_for(item.id)
+            let mut ai: i64 = 0
+            while ai < item_actions.len() {
+                focusables.push(next_id)
+                next_id = ux_sat_inc_u64(next_id)
+                ai += 1
+            }
+            vi += 1
+        }
         let ok = portals.push_overlay(OverlaySpec {
             overlay_id: self.overlay_id,
             root_node_id: self.root_node_id,
@@ -1686,6 +2151,14 @@ impl KitNotificationCenter {
     }
 
     pub fn on_escape(mut self, mut portals: OverlayPortalStack) -> Option[DismissedOverlay] {
+        let _ = self.sync_open_with_portals(portals)
+        if !self.open {
+            return None
+        }
+        let ordered = portals.ordered_overlay_ids()
+        if ordered.len() == 0 || ordered.index_get(ordered.len() - 1) != self.overlay_id {
+            return None
+        }
         let dismissed = portals.dismiss_top_on_esc() ?? { return None }
         if dismissed.overlay_id == self.overlay_id {
             self.open = false
@@ -1693,7 +2166,8 @@ impl KitNotificationCenter {
         return Some(dismissed)
     }
 
-    /// Mounts the notification center popover panel and filtered items into M0 `SceneGraph`.
+    /// Mounts the notification center popover panel, focusable header controls,
+    /// filtered item cards, and per-item action buttons into M0 `SceneGraph`.
     pub fn mount_popover_to_scene(
         self,
         mut scene: SceneGraph,
@@ -1704,6 +2178,8 @@ impl KitNotificationCenter {
         if !self.open {
             return Ok(move mounts)
         }
+        let pw = self.safe_popover_width()
+        let inner_w = if pw > 24.0 { pw - 24.0 } else { 72.0 }
         let panel_mount = ux_mount_node(
             mut scene,
             self.root_node_id,
@@ -1723,11 +2199,51 @@ impl KitNotificationCenter {
         )?
         mounts.push(panel_mount)
 
+        let filter_bar_mount = ux_mount_node(
+            mut scene,
+            self.root_node_id + 1,
+            self.root_node_id,
+            fixed_box_style(inner_w, 28.0),
+            NodePaintStyle {
+                background_rgba: theme.canvas_rgba,
+                border_rgba: theme.border_rgba,
+                border_width: 1.0,
+                corner_radius: 4.0,
+                text: "Filter",
+                text_color_rgba: theme.muted_text_rgba,
+                font_size: 12.0,
+                text_offset_x: 8.0,
+                text_offset_y: 6.0,
+            },
+        )?
+        mounts.push(filter_bar_mount)
+
+        let mark_all_mount = ux_mount_node(
+            mut scene,
+            self.root_node_id + 2,
+            self.root_node_id,
+            fixed_box_style(inner_w, 28.0),
+            NodePaintStyle {
+                background_rgba: theme.raised_rgba,
+                border_rgba: theme.border_rgba,
+                border_width: 1.0,
+                corner_radius: 4.0,
+                text: "Mark all read",
+                text_color_rgba: theme.text_rgba,
+                font_size: 12.0,
+                text_offset_x: 8.0,
+                text_offset_y: 6.0,
+            },
+        )?
+        mounts.push(mark_all_mount)
+
         let visible = self.filtered_items()
+        let mut next_id: u64 = self.root_node_id + 10
         let mut i: i64 = 0
         while i < visible.len() {
             let item = visible.index_get(i)
-            let card_id = self.root_node_id + 100 + item.id
+            let card_id = next_id
+            next_id = ux_sat_inc_u64(next_id)
             let bg = if item.read { theme.surface_rgba } else { theme.raised_rgba }
             let border: u32 = match item.level {
                 .Error => 0xEF4444FF,
@@ -1738,7 +2254,7 @@ impl KitNotificationCenter {
                 mut scene,
                 card_id,
                 self.root_node_id,
-                fixed_box_style(self.popover_width - 24.0, 64.0),
+                fixed_box_style(inner_w, 64.0),
                 NodePaintStyle {
                     background_rgba: bg,
                     border_rgba: border,
@@ -1752,6 +2268,33 @@ impl KitNotificationCenter {
                 },
             )?
             mounts.push(card_mount)
+
+            let item_actions = self.actions_for(item.id)
+            let mut ai: i64 = 0
+            while ai < item_actions.len() {
+                let act = item_actions.index_get(ai)
+                let btn_id = next_id
+                next_id = ux_sat_inc_u64(next_id)
+                let btn_mount = ux_mount_node(
+                    mut scene,
+                    btn_id,
+                    card_id,
+                    fixed_box_style(120.0, 26.0),
+                    NodePaintStyle {
+                        background_rgba: theme.accent_rgba,
+                        border_rgba: theme.border_rgba,
+                        border_width: 1.0,
+                        corner_radius: 4.0,
+                        text: act.label,
+                        text_color_rgba: theme.text_rgba,
+                        font_size: 12.0,
+                        text_offset_x: 8.0,
+                        text_offset_y: 5.0,
+                    },
+                )?
+                mounts.push(btn_mount)
+                ai += 1
+            }
             i += 1
         }
         return Ok(move mounts)
@@ -1772,8 +2315,36 @@ pub enum ShortcutPlatformStyle {
     Standard,
 }
 
-/// Formats a numeric key code into a human-readable keycap label (e.g. `75` -> `"K"`).
+/// Formats a numeric key code (M0 `LogicalKey` `0x110000+` or Unicode/ASCII scalar)
+/// into a human-readable keycap label (e.g. `75` -> `"K"`, `KEY_ENTER` -> `"Enter"`).
 pub fn format_key_code(key_code: u32) -> String {
+    if key_code == KEY_ENTER || key_code == 13 { return "Enter" }
+    if key_code == KEY_TAB || key_code == 9 { return "Tab" }
+    if key_code == KEY_ESCAPE || key_code == 27 { return "Esc" }
+    if key_code == KEY_BACKSPACE || key_code == 8 { return "Backspace" }
+    if key_code == KEY_DELETE { return "Delete" }
+    if key_code == KEY_INSERT { return "Insert" }
+    if key_code == KEY_HOME { return "Home" }
+    if key_code == KEY_END { return "End" }
+    if key_code == KEY_PAGE_UP { return "PageUp" }
+    if key_code == KEY_PAGE_DOWN { return "PageDown" }
+    if key_code == KEY_ARROW_LEFT { return "Left" }
+    if key_code == KEY_ARROW_RIGHT { return "Right" }
+    if key_code == KEY_ARROW_UP { return "Up" }
+    if key_code == KEY_ARROW_DOWN { return "Down" }
+    if key_code == KEY_F1 { return "F1" }
+    if key_code == KEY_F2 { return "F2" }
+    if key_code == KEY_F3 { return "F3" }
+    if key_code == KEY_F4 { return "F4" }
+    if key_code == KEY_F5 { return "F5" }
+    if key_code == KEY_F6 { return "F6" }
+    if key_code == KEY_F7 { return "F7" }
+    if key_code == KEY_F8 { return "F8" }
+    if key_code == KEY_F9 { return "F9" }
+    if key_code == KEY_F10 { return "F10" }
+    if key_code == KEY_F11 { return "F11" }
+    if key_code == KEY_F12 { return "F12" }
+    if key_code == 32 { return "Space" }
     if key_code >= 65 && key_code <= 90 {
         let idx = builtin.to[i64](key_code - 65)
         return byte_slice(UX_ASCII_UPPER, idx, idx + 1)
@@ -1786,15 +2357,10 @@ pub fn format_key_code(key_code: u32) -> String {
         let idx = builtin.to[i64](key_code - 48)
         return byte_slice(UX_ASCII_DIGITS, idx, idx + 1)
     }
-    if key_code == 13 { return "Enter" }
-    if key_code == 27 { return "Esc" }
-    if key_code == 9 { return "Tab" }
-    if key_code == 32 { return "Space" }
-    if key_code == 8 { return "Backspace" }
-    if key_code == 47 { return "/" }
-    if key_code == 44 { return "," }
-    if key_code == 46 { return "." }
-    if key_code == 92 { return "\\" }
+    if key_code >= 33 && key_code <= 126 {
+        let idx = builtin.to[i64](key_code - 33)
+        return byte_slice(UX_ASCII_PRINTABLE, idx, idx + 1)
+    }
     return "Key#" + fmt_u64(builtin.to[u64](key_code))
 }
 
@@ -1931,6 +2497,35 @@ impl KitShortcutCheatSheet {
         self.style = style
     }
 
+    fn upsert_catalog_entry(mut self, entry: ShortcutEntry) -> void {
+        let mut next = Vec[ShortcutEntry].new()
+        let mut updated_same = false
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let e = self.entries.index_get(i)
+            let same_binding = e.scope == entry.scope &&
+                e.has_second == entry.has_second &&
+                e.first.key_code == entry.first.key_code &&
+                e.first.mods == entry.first.mods &&
+                (!entry.has_second || (e.second.key_code == entry.second.key_code && e.second.mods == entry.second.mods))
+            if same_binding && e.command_id == entry.command_id {
+                if !updated_same {
+                    next.push(entry)
+                    updated_same = true
+                }
+            } else if same_binding && e.priority <= entry.priority {
+                // Drop shadowed duplicate catalog entry.
+            } else {
+                next.push(e)
+            }
+            i += 1
+        }
+        if !updated_same {
+            next.push(entry)
+        }
+        self.entries = move next
+    }
+
     /// Registers a single-stroke binding directly into M0 `ChordKeymapRouter` and
     /// mirrors it in the cheat sheet catalog.
     pub fn bind_single(
@@ -1945,7 +2540,7 @@ impl KitShortcutCheatSheet {
         if !router.bind_single(stroke, scope, priority, command_id) {
             return false
         }
-        self.entries.push(ShortcutEntry {
+        self.upsert_catalog_entry(ShortcutEntry {
             command_id: command_id,
             title: if byte_len(title) > 0 { title } else { command_id },
             scope: scope,
@@ -1972,7 +2567,7 @@ impl KitShortcutCheatSheet {
         if !router.bind_chord(first, second, scope, priority, command_id) {
             return false
         }
-        self.entries.push(ShortcutEntry {
+        self.upsert_catalog_entry(ShortcutEntry {
             command_id: command_id,
             title: if byte_len(title) > 0 { title } else { command_id },
             scope: scope,
@@ -2011,28 +2606,43 @@ impl KitShortcutCheatSheet {
 
     /// Live-verifies that feeding `command_id`'s recorded stroke(s) into M0 `ChordKeymapRouter`
     /// under its scope resolves to `KeymapMatch.Matched(command_id)`.
+    /// Always clears any pending chord state on exit so the router is never polluted.
     pub fn verify_entry_via_router(
         self,
         mut router: ChordKeymapRouter,
         command_id: String,
         now_ms: u64,
     ) -> bool {
+        defer router.clear_pending_chord()
         let mut i: i64 = 0
         while i < self.entries.len() {
             let e = self.entries.index_get(i)
             if e.command_id == command_id {
                 router.clear_pending_chord()
-                let m1 = router.feed_key(e.first.key_code, e.first.mods, now_ms, e.scope)
                 if !e.has_second {
-                    let matched = m1.matched_command() ?? { return false }
-                    return matched == command_id
+                    let m1 = router.feed_key(e.first.key_code, e.first.mods, now_ms, e.scope)
+                    if let Some(matched) = m1.matched_command() {
+                        if matched == command_id {
+                            return true
+                        }
+                    }
+                } else {
+                    let timeout = router.chord_timeout_ms()
+                    if timeout > 0 {
+                        let dt: u64 = if timeout > 1 { 1 } else { 0 }
+                        let t1: u64 = if now_ms > UX_U64_MAX - dt { UX_U64_MAX - dt } else { now_ms }
+                        let t2: u64 = t1 + dt
+                        let m1 = router.feed_key(e.first.key_code, e.first.mods, t1, e.scope)
+                        if m1.is_pending() {
+                            let m2 = router.feed_key(e.second.key_code, e.second.mods, t2, e.scope)
+                            if let Some(matched) = m2.matched_command() {
+                                if matched == command_id {
+                                    return true
+                                }
+                            }
+                        }
+                    }
                 }
-                if !m1.is_pending() {
-                    return false
-                }
-                let m2 = router.feed_key(e.second.key_code, e.second.mods, now_ms + 50, e.scope)
-                let matched = m2.matched_command() ?? { return false }
-                return matched == command_id
             }
             i += 1
         }
@@ -2091,17 +2701,14 @@ impl KitShortcutCheatSheet {
         return move filtered
     }
 
-    /// Returns scope group headers (`scope_label`, `entry_count`, `start_index`) for
-    /// the current `filtered_entries_grouped()` projection.
-    pub fn scope_groups(self) -> Vec[ShortcutScopeSummary] {
-        let sorted = self.filtered_entries_grouped()
+    fn build_scope_groups(sorted: []ShortcutEntry) -> Vec[ShortcutScopeSummary] {
         let mut groups = Vec[ShortcutScopeSummary].new()
         let mut i: i64 = 0
         while i < sorted.len() {
-            let scope_label = sorted.index_get(i).display_scope()
+            let scope_label = sorted[i].display_scope()
             let start = i
             let mut count: i64 = 0
-            while i < sorted.len() && sorted.index_get(i).display_scope() == scope_label {
+            while i < sorted.len() && sorted[i].display_scope() == scope_label {
                 count += 1
                 i += 1
             }
@@ -2112,6 +2719,31 @@ impl KitShortcutCheatSheet {
             })
         }
         return move groups
+    }
+
+    /// Returns scope group headers (`scope_label`, `entry_count`, `start_index`) for
+    /// the current `filtered_entries_grouped()` projection.
+    pub fn scope_groups(self) -> Vec[ShortcutScopeSummary] {
+        let sorted = self.filtered_entries_grouped()
+        return KitShortcutCheatSheet.build_scope_groups(sorted.as_slice())
+    }
+
+    /// Synchronizes local `open` state with `OverlayPortalStack`.
+    pub fn sync_open_with_portals(mut self, portals: OverlayPortalStack) -> bool {
+        let ordered = portals.ordered_overlay_ids()
+        let mut present = false
+        let mut i: i64 = 0
+        while i < ordered.len() {
+            if ordered.index_get(i) == self.overlay_id {
+                present = true
+                break
+            }
+            i += 1
+        }
+        if !present {
+            self.open = false
+        }
+        return self.open
     }
 
     /// Opens the searchable cheat sheet dialog on M0 `OverlayPortalStack` (`OverlayLayer.Modal`).
@@ -2125,18 +2757,28 @@ impl KitShortcutCheatSheet {
         if self.open {
             let _ = portals.dismiss_overlay(self.overlay_id)
         }
-        let w = if viewport_w - 32.0 < DEFAULT_CHEATSHEET_DIALOG_W {
-            if viewport_w - 32.0 > 120.0 { viewport_w - 32.0 } else { 120.0 }
+        let safe_vw = if ux_finite_f32(viewport_w) && viewport_w > 0.0 {
+            ux_clamp_f32(viewport_w, 152.0, 16384.0)
+        } else {
+            DEFAULT_CHEATSHEET_DIALOG_W + 32.0
+        }
+        let safe_vh = if ux_finite_f32(viewport_h) && viewport_h > 0.0 {
+            ux_clamp_f32(viewport_h, 152.0, 16384.0)
+        } else {
+            DEFAULT_CHEATSHEET_DIALOG_H + 32.0
+        }
+        let w = if safe_vw - 32.0 < DEFAULT_CHEATSHEET_DIALOG_W {
+            if safe_vw - 32.0 > 120.0 { safe_vw - 32.0 } else { 120.0 }
         } else {
             DEFAULT_CHEATSHEET_DIALOG_W
         }
-        let h = if viewport_h - 32.0 < DEFAULT_CHEATSHEET_DIALOG_H {
-            if viewport_h - 32.0 > 120.0 { viewport_h - 32.0 } else { 120.0 }
+        let h = if safe_vh - 32.0 < DEFAULT_CHEATSHEET_DIALOG_H {
+            if safe_vh - 32.0 > 120.0 { safe_vh - 32.0 } else { 120.0 }
         } else {
             DEFAULT_CHEATSHEET_DIALOG_H
         }
-        let x = if viewport_w > w { (viewport_w - w) * 0.5 } else { 0.0 }
-        let y = if viewport_h > h { (viewport_h - h) * 0.5 } else { 0.0 }
+        let x = if safe_vw > w { (safe_vw - w) * 0.5 } else { 0.0 }
+        let y = if safe_vh > h { (safe_vh - h) * 0.5 } else { 0.0 }
         let bounds = OverlayRect(x, y, w, h)
         let mut focusables = Vec[u64].new()
         focusables.push(self.root_node_id + 1) // Search input
@@ -2165,6 +2807,14 @@ impl KitShortcutCheatSheet {
     }
 
     pub fn on_escape(mut self, mut portals: OverlayPortalStack) -> Option[DismissedOverlay] {
+        let _ = self.sync_open_with_portals(portals)
+        if !self.open {
+            return None
+        }
+        let ordered = portals.ordered_overlay_ids()
+        if ordered.len() == 0 || ordered.index_get(ordered.len() - 1) != self.overlay_id {
+            return None
+        }
         let dismissed = portals.dismiss_top_on_esc() ?? { return None }
         if dismissed.overlay_id == self.overlay_id {
             self.open = false
@@ -2183,6 +2833,11 @@ impl KitShortcutCheatSheet {
         let mut mounts = Vec[KitMount].new()
         if !self.open {
             return Ok(move mounts)
+        }
+        let inner_w = if ux_finite_f32(self.last_bounds.w) && self.last_bounds.w > 32.0 {
+            self.last_bounds.w - 32.0
+        } else {
+            120.0
         }
         let dialog_mount = ux_mount_node(
             mut scene,
@@ -2207,7 +2862,7 @@ impl KitShortcutCheatSheet {
             mut scene,
             self.root_node_id + 1,
             self.root_node_id,
-            fixed_box_style(self.last_bounds.w - 32.0, 34.0),
+            fixed_box_style(inner_w, 34.0),
             NodePaintStyle {
                 background_rgba: theme.raised_rgba,
                 border_rgba: theme.focus_ring_rgba,
@@ -2223,16 +2878,18 @@ impl KitShortcutCheatSheet {
         mounts.push(search_mount)
 
         let sorted = self.filtered_entries_grouped()
-        let groups = self.scope_groups()
+        let groups = KitShortcutCheatSheet.build_scope_groups(sorted.as_slice())
+        let mut next_id: u64 = self.root_node_id + 10
         let mut g: i64 = 0
         while g < groups.len() {
             let grp = groups.index_get(g)
-            let header_id = self.root_node_id + 100 + builtin.lossy_to[u64](g)
+            let header_id = next_id
+            next_id = ux_sat_inc_u64(next_id)
             let header_mount = ux_mount_node(
                 mut scene,
                 header_id,
                 self.root_node_id,
-                fixed_box_style(self.last_bounds.w - 32.0, 24.0),
+                fixed_box_style(inner_w, 24.0),
                 NodePaintStyle {
                     background_rgba: theme.canvas_rgba,
                     border_rgba: 0,
@@ -2251,13 +2908,14 @@ impl KitShortcutCheatSheet {
             while k < grp.entry_count {
                 let row_idx = grp.start_index + k
                 let e = sorted.index_get(row_idx)
-                let row_id = self.root_node_id + 1000 + builtin.lossy_to[u64](row_idx)
+                let row_id = next_id
+                next_id = ux_sat_inc_u64(next_id)
                 let badge = e.formatted_shortcut(self.style)
                 let row_mount = ux_mount_node(
                     mut scene,
                     row_id,
                     self.root_node_id,
-                    fixed_box_style(self.last_bounds.w - 32.0, 30.0),
+                    fixed_box_style(inner_w, 30.0),
                     NodePaintStyle {
                         background_rgba: theme.raised_rgba,
                         border_rgba: theme.border_rgba,
@@ -2382,7 +3040,7 @@ impl KitErrorBoundary {
         timestamp_ms: u64,
     ) -> Result[void, StateError] {
         self.faulted = true
-        self.error_count += 1
+        self.error_count = ux_sat_inc_u64(self.error_count)
         self.current_error = Some(ErrorDiagnostic {
             error_code: if byte_len(error_code) > 0 { error_code } else { "ERR_UNKNOWN" },
             message: message,
@@ -2433,7 +3091,46 @@ impl KitErrorBoundary {
         return b.finish()
     }
 
-    /// Copies the formatted diagnostic summary to `AsyncClipboardService` (`text/plain`).
+    /// Builds a validated `TransferData` (`text/plain`) payload for the active diagnostic
+    /// summary, ready for M0 `Transfer.write_clipboard` on native or web hosts.
+    pub fn build_diagnostic_transfer_data(self) -> Result[TransferData, TransferError] {
+        let summary = self.format_diagnostic_summary()
+        let n = byte_len(summary)
+        if n == 0 {
+            return Err(TransferError.Empty)
+        }
+        if n > MAX_CLIPBOARD_LIMIT_BYTES {
+            return Err(TransferError.ExceedsLimit)
+        }
+        let payload = Bytes.from_str(summary) catch {
+            return Err(TransferError.OutOfMemory)
+        }
+        let mut formats = Vec[TransferFormat].with_capacity(1)
+        formats.push(TransferFormat {
+            mime: MIME_TEXT,
+            bytes: move payload,
+        })
+        let mut items = Vec[TransferItem].with_capacity(1)
+        items.push(TransferItem { formats: move formats })
+        return Ok(TransferData { items: move items })
+    }
+
+    /// Writes the formatted diagnostic summary to the real host clipboard via M0 `Transfer`.
+    @io
+    pub fn write_diagnostic_to_clipboard(
+        mut self,
+        transfer: Transfer,
+    ) -> Result[ClipboardWrite, TransferError] {
+        let summary = self.format_diagnostic_summary()
+        let data = self.build_diagnostic_transfer_data()?
+        let ticket = transfer.write_clipboard(move data)?
+        self.last_copied_summary = summary
+        return Ok(ticket)
+    }
+
+    /// Pure-memory test helper that seeds `AsyncClipboardService` (`text/plain`).
+    /// Only succeeds under `ClipboardBackendMode.ExplicitMemoryTest`; production callers
+    /// must use `write_diagnostic_to_clipboard(transfer)`.
     @io
     pub fn copy_diagnostic_summary(
         mut self,
@@ -2456,7 +3153,7 @@ impl KitErrorBoundary {
         }
         self.faulted = false
         self.current_error = None
-        self.retry_count += 1
+        self.retry_count = ux_sat_inc_u64(self.retry_count)
         let _ = rt.set_signal_bool(self.faulted_signal, false)?
         let _ = rt.set_signal_u64(self.retry_signal, self.retry_count)?
         return Ok(self.retry_count)
