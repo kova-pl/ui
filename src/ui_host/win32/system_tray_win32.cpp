@@ -79,7 +79,7 @@ namespace {
 constexpr size_t kMaxTrayMenuItems = 1024;
 constexpr int kMaxSubmenuDepth = 8;
 
-bool is_safe_local_icon_path(std::string_view p) noexcept {
+[[maybe_unused]] bool is_safe_local_icon_path(std::string_view p) noexcept {
     if (p.empty()) {
         return false;
     }

@@ -129,7 +129,16 @@ namespace kova::ui_host {
 class MacOsWindowManager {
 public:
     MacOsWindowManager() = default;
-    ~MacOsWindowManager() { close_all(); }
+    ~MacOsWindowManager() {
+        close_all();
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto& [id, e] : entries_) {
+            (void)id;
+            if (e.delegate) {
+                e.delegate->manager = nullptr;
+            }
+        }
+    }
     MacOsWindowManager(const MacOsWindowManager&) = delete;
     MacOsWindowManager& operator=(const MacOsWindowManager&) = delete;
 
@@ -348,10 +357,15 @@ int32_t kova_macos_wm_set_bounds(void* m, uint64_t id, float x, float y, float w
 }
 int32_t kova_macos_wm_set_drag_regions(void* m, uint64_t id, const float* d, size_t dc, const float* e, size_t ec) {
     try {
-        if (!m) return 0;
+        if (!m || (dc > 0 && !d) || (ec > 0 && !e)) return 0;
+        constexpr size_t kMaxDragRegions = 1024;
+        const size_t safe_dc = std::min(dc, kMaxDragRegions);
+        const size_t safe_ec = std::min(ec, kMaxDragRegions);
         std::vector<kova::ui_host::MacDragRect> drags, excls;
-        if (d) for (size_t i = 0; i < dc; ++i) drags.push_back({d[i*4], d[i*4+1], d[i*4+2], d[i*4+3]});
-        if (e) for (size_t i = 0; i < ec; ++i) excls.push_back({e[i*4], e[i*4+1], e[i*4+2], e[i*4+3]});
+        drags.reserve(safe_dc);
+        excls.reserve(safe_ec);
+        for (size_t i = 0; i < safe_dc; ++i) drags.push_back({d[i*4], d[i*4+1], d[i*4+2], d[i*4+3]});
+        for (size_t i = 0; i < safe_ec; ++i) excls.push_back({e[i*4], e[i*4+1], e[i*4+2], e[i*4+3]});
         return static_cast<kova::ui_host::MacOsWindowManager*>(m)->set_frameless_drag_regions(id, std::move(drags), std::move(excls)) ? 1 : 0;
     } catch (...) { return 0; }
 }

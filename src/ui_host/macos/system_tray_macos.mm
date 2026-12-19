@@ -279,8 +279,14 @@ NSImage* resolve_tray_image(const TrayIconSpec& spec) {
 namespace kova::ui_host {
 
 class MacOsSystemTray {
+    struct LifeToken {
+        std::mutex mu;
+        MacOsSystemTray* ptr;
+        explicit LifeToken(MacOsSystemTray* p) noexcept : ptr(p) {}
+    };
+
 public:
-    MacOsSystemTray() : alive_(std::make_shared<std::atomic<MacOsSystemTray*>>(this)) {}
+    MacOsSystemTray() : alive_(std::make_shared<LifeToken>(this)) {}
     ~MacOsSystemTray() { destroy(); }
 
     MacOsSystemTray(const MacOsSystemTray&) = delete;
@@ -377,7 +383,10 @@ public:
     }
 
     void destroy() {
-        alive_->store(nullptr, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> life_lock(alive_->mu);
+            alive_->ptr = nullptr;
+        }
         NSStatusItem* item = nil;
         KovaSystemTrayTarget* tgt = nil;
         {
@@ -444,9 +453,10 @@ private:
             sync_appkit_on_main();
             return;
         }
-        std::shared_ptr<std::atomic<MacOsSystemTray*>> alive = alive_;
+        std::shared_ptr<LifeToken> alive = alive_;
         CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
-            if (auto* self_ptr = alive->load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> life_lock(alive->mu);
+            if (auto* self_ptr = alive->ptr) {
                 self_ptr->sync_appkit_on_main();
             }
         });
@@ -454,9 +464,6 @@ private:
     }
 
     void sync_appkit_on_main() {
-        if (alive_->load(std::memory_order_acquire) == nullptr) {
-            return;
-        }
         bool vis = false;
         bool open_on_left = false;
         TrayIconSpec icon_snap;
@@ -492,14 +499,16 @@ private:
         target_ = [[KovaSystemTrayTarget alloc] init];
         target_.statusItem = status_item_;
         target_.openMenuOnLeftClick = open_on_left ? YES : NO;
-        std::shared_ptr<std::atomic<MacOsSystemTray*>> alive = alive_;
+        std::shared_ptr<LifeToken> alive = alive_;
         target_.onButtonEvent = ^(TrayEventKind kind) {
-            if (auto* self_ptr = alive->load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> life_lock(alive->mu);
+            if (auto* self_ptr = alive->ptr) {
                 self_ptr->push_event(TrayEventRecord{kind, 0, false});
             }
         };
         target_.onMenuItemActivated = ^(uint64_t item_id) {
-            if (auto* self_ptr = alive->load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> life_lock(alive->mu);
+            if (auto* self_ptr = alive->ptr) {
                 (void)self_ptr->activate_menu_item(item_id);
             }
         };
@@ -596,7 +605,7 @@ private:
         target_.contextMenu = build_menu_for_parent(items, 0, 0, ancestors);
     }
 
-    std::shared_ptr<std::atomic<MacOsSystemTray*>> alive_;
+    std::shared_ptr<LifeToken> alive_;
     mutable std::mutex state_mu_;
     NSStatusItem* status_item_ = nil;
     KovaSystemTrayTarget* target_ = nil;
