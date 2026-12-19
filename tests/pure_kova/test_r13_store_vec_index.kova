@@ -1,0 +1,494 @@
+//! Regression and invariant tests for StoreVec cached row positions (R13-07).
+
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize, UnsafeCell}
+import x.ui.{ReactiveGraph, TrackCtx, WriteCtx}
+import x.ui.store.{Lens, StoreVec}
+
+struct Row {
+    value: Lens[i64],
+}
+
+fn make_row(write: WriteCtx, initial: i64) -> Row {
+    return Row { value: Lens[i64].create(write, initial) }
+}
+
+fn assert_bijection(rows: StoreVec[i64, Row], expected: []i64) {
+    let n = expected.len()
+    assert_eq(rows.len(), n)
+    assert(rows.key_at(-1).is_none())
+    assert(rows.key_at(n).is_none())
+    let mut i: i64 = 0
+    while i < n {
+        let k = expected[i]
+        assert(rows.contains(k))
+        let at_i = rows.key_at(i) ?? -1
+        assert_eq(at_i, k)
+        let idx = rows.index_of_key(k) ?? -1
+        assert_eq(idx, i)
+        let tok = rows.token_of(k) ?? -1
+        assert(tok > 0)
+        assert(rows.row_if_token(k, tok).is_some())
+        i += 1
+    }
+}
+
+fn ref_move(mut ref_order: Vec[i64], from: i64, to: i64) {
+    let moved = ref_order.index_get(from)
+    let step: i64 = if from < to { 1 } else { -1 }
+    let mut cursor = from
+    while cursor != to {
+        let next_val = ref_order.index_get(cursor + step)
+        let _ = ref_order.set(cursor, next_val)
+        cursor += step
+    }
+    let _ = ref_order.set(to, moved)
+}
+
+fn test_bulk_2048_replace_and_reverse_tail_pop(mut write: WriteCtx) {
+    let rows = StoreVec[i64, Row].create(write)
+    let owners_base = write.active_owners()
+    let nodes_base = write.active_nodes()
+
+    let count: i64 = 2048
+    let mut old_tokens = Vec[i64].with_capacity(count)
+    let mut old_lenses = Vec[Lens[i64]].with_capacity(count)
+
+    let mut i: i64 = 0
+    while i < count {
+        let k = i + 1
+        let r = rows.append(write, k, |w: WriteCtx| make_row(w, k * 10)) ?? {
+            assert(false)
+            return
+        }
+        assert_eq(rows.index_of_key(k) ?? -1, i)
+        assert_eq(rows.key_at(i) ?? -1, k)
+        let tok = rows.token_of(k) ?? -1
+        assert(tok > 0)
+        old_tokens.push(tok)
+        old_lenses.push(r.value)
+        i += 1
+    }
+
+    assert_eq(rows.len(), count)
+    assert_eq(write.active_owners(), owners_base + count)
+    assert_eq(write.active_nodes(), nodes_base + count)
+
+    // Full keyed replace across all 2,048 rows: indices stay intact, tokens advance, old owners die.
+    i = 0
+    while i < count {
+        let k = i + 1
+        let old_tok = old_tokens.index_get(i)
+        let old_lens = old_lenses.index_get(i)
+        let replaced = rows.replace(write, k, |w: WriteCtx| make_row(w, k * 100 + 7)) ?? {
+            assert(false)
+            return
+        }
+        assert_eq(rows.index_of_key(k) ?? -1, i)
+        assert_eq(rows.key_at(i) ?? -1, k)
+        let new_tok = rows.token_of(k) ?? -1
+        assert(new_tok > old_tok)
+        assert(rows.row_if_token(k, old_tok).is_none())
+        assert(rows.row_if_token(k, new_tok).is_some())
+        assert(!old_lens.set(write, 999))
+        assert_eq(replaced.value.peek_write(write) ?? -1, k * 100 + 7)
+        i += 1
+    }
+
+    assert_eq(rows.len(), count)
+    assert_eq(write.active_owners(), owners_base + count)
+    assert_eq(write.active_nodes(), nodes_base + count)
+
+    // Reverse sequential tail deletion: O(1) tail pops, zero owner leaks.
+    let mut rem = count - 1
+    while rem >= 0 {
+        let k = rem + 1
+        assert(rows.remove(write, k))
+        assert(!rows.contains(k))
+        assert(rows.index_of_key(k).is_none())
+        assert_eq(rows.len(), rem)
+        if rem > 0 {
+            assert_eq(rows.key_at(0) ?? -1, 1)
+            assert_eq(rows.index_of_key(1) ?? -1, 0)
+            assert_eq(rows.key_at(rem - 1) ?? -1, rem)
+            assert_eq(rows.index_of_key(rem) ?? -1, rem - 1)
+        }
+        rem -= 1
+    }
+
+    assert_eq(rows.len(), 0)
+    assert_eq(write.active_owners(), owners_base)
+    assert_eq(write.active_nodes(), nodes_base)
+
+    rows.destroy(write)
+    assert_eq(write.active_owners(), 0)
+    assert_eq(write.active_nodes(), 0)
+}
+
+fn test_insert_remove_move_and_failures(mut write: WriteCtx) {
+    let rows = StoreVec[i64, Row].create(write)
+    let rows_box = UnsafeCell[StoreVec[i64, Row]].new(rows)
+    let watch = write.push_owner()
+    let rev_memo = write.create_memo(|track: TrackCtx, _c: i64| -> i64 {
+        return rows_box.get().order_revision(track) ?? -1
+    }, 0)
+    write.pop_owner()
+
+    let mut expected = Vec[i64].new()
+    assert_bijection(rows, expected.as_slice())
+
+    // Head, tail, middle inserts.
+    assert(rows.insert_at(write, 0, 10, |w: WriteCtx| make_row(w, 10)).is_some())
+    expected.push(10)
+    assert_bijection(rows, expected.as_slice())
+
+    assert(rows.append(write, 30, |w: WriteCtx| make_row(w, 30)).is_some())
+    expected.push(30)
+    assert_bijection(rows, expected.as_slice())
+
+    assert(rows.insert_at(write, 1, 20, |w: WriteCtx| make_row(w, 20)).is_some())
+    assert(expected.insert(1, 20).is_ok())
+    assert_bijection(rows, expected.as_slice())
+
+    assert(rows.insert_at(write, 0, 5, |w: WriteCtx| make_row(w, 5)).is_some())
+    assert(expected.insert(0, 5).is_ok())
+    assert_bijection(rows, expected.as_slice())
+
+    assert(rows.insert_at(write, 4, 40, |w: WriteCtx| make_row(w, 40)).is_some())
+    expected.push(40)
+    assert_bijection(rows, expected.as_slice())
+
+    // Move forward, backward, and same-position; verify token/field/owner preservation.
+    let tok20 = rows.token_of(20) ?? -1
+    let row20_before = rows.row(20) ?? { assert(false); return }
+    let field20_id = row20_before.value.field_id().index as i64
+    let owners_before_move = write.active_owners()
+    let rev_before_move = write.refresh_memo(rev_memo) ?? -1
+
+    // Forward move: index 2 -> 4
+    assert(rows.move_to(write, 20, 4))
+    ref_move(mut expected, 2, 4)
+    assert_bijection(rows, expected.as_slice())
+    assert_eq(rows.token_of(20) ?? -1, tok20)
+    let row20_fwd = rows.row(20) ?? { assert(false); return }
+    assert_eq(row20_fwd.value.field_id().index as i64, field20_id)
+    assert_eq(row20_fwd.value.peek_write(write) ?? -1, 20)
+    assert_eq(write.active_owners(), owners_before_move)
+    assert_eq(write.refresh_memo(rev_memo) ?? -1, rev_before_move + 1)
+
+    // Backward move: index 4 -> 0
+    assert(rows.move_to(write, 20, 0))
+    ref_move(mut expected, 4, 0)
+    assert_bijection(rows, expected.as_slice())
+    assert_eq(rows.token_of(20) ?? -1, tok20)
+    let row20_bwd = rows.row(20) ?? { assert(false); return }
+    assert_eq(row20_bwd.value.field_id().index as i64, field20_id)
+    assert_eq(write.active_owners(), owners_before_move)
+
+    // Same-position move returns false and does not bump revision.
+    let rev_same = write.refresh_memo(rev_memo) ?? -1
+    assert(!rows.move_to(write, 20, 0))
+    assert_eq(write.refresh_memo(rev_memo) ?? -1, rev_same)
+    assert_bijection(rows, expected.as_slice())
+
+    // Failed operations do not alter order, selection, or revision.
+    assert(rows.select(write, Some(10)))
+    let rev_stable = write.refresh_memo(rev_memo) ?? -1
+    assert(rows.append(write, 10, |w: WriteCtx| make_row(w, 999)).is_none())
+    assert(rows.insert_at(write, -1, 99, |w: WriteCtx| make_row(w, 99)).is_none())
+    assert(rows.insert_at(write, 6, 99, |w: WriteCtx| make_row(w, 99)).is_none())
+    assert(rows.replace(write, 999, |w: WriteCtx| make_row(w, 999)).is_none())
+    assert(!rows.move_to(write, 10, -1))
+    assert(!rows.move_to(write, 10, 5))
+    assert(!rows.move_to(write, 999, 0))
+    assert(!rows.remove(write, 999))
+    assert_eq(write.refresh_memo(rev_memo) ?? -1, rev_stable)
+    assert_eq(rows.peek_selected_key(write) ?? -1, 10)
+    assert_bijection(rows, expected.as_slice())
+
+    // Head, middle (selected), and tail removals.
+    // Current expected: [20, 5, 10, 30, 40]
+    assert(rows.remove(write, 20))
+    let _ = expected.remove(0)
+    assert_bijection(rows, expected.as_slice())
+    assert_eq(rows.peek_selected_key(write) ?? -1, 10)
+
+    // Remove middle selected key 10 (at index 1).
+    assert(rows.remove(write, 10))
+    let _ = expected.remove(1)
+    assert_bijection(rows, expected.as_slice())
+    assert(rows.peek_selected_key(write).is_none())
+
+    // Remove tail key 40 (at index 2).
+    assert(rows.remove(write, 40))
+    let _ = expected.remove(2)
+    assert_bijection(rows, expected.as_slice())
+
+    assert(write.dispose_owner(watch))
+    rows.destroy(write)
+    assert_eq(write.active_owners(), 0)
+    assert_eq(write.active_nodes(), 0)
+}
+
+fn test_selection_replace_remove_and_owner_lifecycle(mut write: WriteCtx) {
+    let rows = StoreVec[i64, Row].create(write)
+    let _ = rows.append(write, 100, |w: WriteCtx| make_row(w, 100)) ?? { assert(false); return }
+    let old_row200 = rows.append(write, 200, |w: WriteCtx| make_row(w, 200)) ?? { assert(false); return }
+    let _ = rows.append(write, 300, |w: WriteCtx| make_row(w, 300)) ?? { assert(false); return }
+
+    let rows_box = UnsafeCell[StoreVec[i64, Row]].new(rows)
+    let watch = write.push_owner()
+    let is_sel_memo = write.create_memo(|track: TrackCtx, _c: i64| -> i64 {
+        return if rows_box.get().is_selected(track, 200) { 1 } else { 0 }
+    }, 0)
+    write.pop_owner()
+
+    assert(rows.select(write, Some(200)))
+    assert_eq(rows.peek_selected_key(write) ?? -1, 200)
+    assert_eq(write.refresh_memo(is_sel_memo) ?? -1, 1)
+
+    let old_tok200 = rows.token_of(200) ?? -1
+    let owners_before = write.active_owners()
+
+    // Replace selected row: keeps logical selection & index, advances token, disposes old owner.
+    let new_row200 = rows.replace(write, 200, |w: WriteCtx| make_row(w, 2002)) ?? { assert(false); return }
+    let new_tok200 = rows.token_of(200) ?? -1
+    assert(new_tok200 > old_tok200)
+    assert_eq(rows.index_of_key(200) ?? -1, 1)
+    assert_eq(rows.key_at(1) ?? -1, 200)
+    assert(rows.row_if_token(200, old_tok200).is_none())
+    assert(rows.row_if_token(200, new_tok200).is_some())
+    assert(!old_row200.value.set(write, 777))
+    assert_eq(new_row200.value.peek_write(write) ?? -1, 2002)
+    assert_eq(write.active_owners(), owners_before)
+    assert_eq(rows.peek_selected_key(write) ?? -1, 200)
+    assert_eq(write.refresh_memo(is_sel_memo) ?? -1, 1)
+
+    // Remove selected row: clears selection and disposes new owner.
+    assert(rows.remove(write, 200))
+    assert(rows.peek_selected_key(write).is_none())
+    assert_eq(write.refresh_memo(is_sel_memo) ?? -1, 0)
+    assert(!new_row200.value.set(write, 888))
+    assert(rows.row_if_token(200, new_tok200).is_none())
+    assert_eq(rows.len(), 2)
+    assert_eq(rows.index_of_key(100) ?? -1, 0)
+    assert_eq(rows.index_of_key(300) ?? -1, 1)
+
+    assert(write.dispose_owner(watch))
+    rows.destroy(write)
+    assert_eq(write.active_owners(), 0)
+    assert_eq(write.active_nodes(), 0)
+}
+
+fn test_clear_and_reuse(mut write: WriteCtx) {
+    let rows = StoreVec[i64, Row].create(write)
+    let owners_base = write.active_owners()
+    let nodes_base = write.active_nodes()
+
+    let mut i: i64 = 1
+    while i <= 20 {
+        assert(rows.append(write, i, |w: WriteCtx| make_row(w, i)).is_some())
+        i += 1
+    }
+    assert(rows.select(write, Some(7)))
+    let old_tok7 = rows.token_of(7) ?? -1
+    let old_row7 = rows.row(7) ?? { assert(false); return }
+
+    assert_eq(rows.clear(write), 20)
+    assert_eq(rows.len(), 0)
+    assert(!rows.contains(7))
+    assert(rows.index_of_key(7).is_none())
+    assert(rows.key_at(0).is_none())
+    assert(rows.peek_selected_key(write).is_none())
+    assert(rows.row_if_token(7, old_tok7).is_none())
+    assert(!old_row7.value.set(write, 123))
+    assert_eq(write.active_owners(), owners_base)
+    assert_eq(write.active_nodes(), nodes_base)
+    assert_eq(rows.clear(write), 0)
+
+    // Reuse after clear with previously used and new keys.
+    assert(rows.append(write, 7, |w: WriteCtx| make_row(w, 70)).is_some())
+    assert(rows.append(write, 8, |w: WriteCtx| make_row(w, 80)).is_some())
+    assert(rows.append(write, 9, |w: WriteCtx| make_row(w, 90)).is_some())
+    assert(rows.insert_at(write, 0, 1, |w: WriteCtx| make_row(w, 10)).is_some())
+
+    let new_tok7 = rows.token_of(7) ?? -1
+    assert(new_tok7 > old_tok7)
+    assert(rows.row_if_token(7, old_tok7).is_none())
+    assert(rows.row_if_token(7, new_tok7).is_some())
+
+    let mut expected = Vec[i64].new()
+    expected.push(1)
+    expected.push(7)
+    expected.push(8)
+    expected.push(9)
+    assert_bijection(rows, expected.as_slice())
+
+    rows.destroy(write)
+    assert_eq(write.active_owners(), 0)
+    assert_eq(write.active_nodes(), 0)
+}
+
+fn test_reentrant_projection_append_and_replace(mut write: WriteCtx) {
+    let rows = StoreVec[i64, Row].create(write)
+    let owners_base = write.active_owners()
+
+    // Reentrant append during outer append: inner commits at 0, outer commits at 1.
+    let outer1 = rows.append(write, 1, |w: WriteCtx| -> Row {
+        let r = make_row(w, 1)
+        assert(rows.append(w, 2, |w2: WriteCtx| make_row(w2, 2)).is_some())
+        return r
+    })
+    assert(outer1.is_some())
+    let mut expected = Vec[i64].new()
+    expected.push(2)
+    expected.push(1)
+    assert_bijection(rows, expected.as_slice())
+
+    // Reentrant append during insert_at(0, 3): inner appends 4, outer inserts 3 at 0 -> [3, 2, 1, 4].
+    let outer3 = rows.insert_at(write, 0, 3, |w: WriteCtx| -> Row {
+        let r = make_row(w, 3)
+        assert(rows.append(w, 4, |w2: WriteCtx| make_row(w2, 4)).is_some())
+        return r
+    })
+    assert(outer3.is_some())
+    expected.push(4)
+    assert(expected.insert(0, 3).is_ok())
+    assert_bijection(rows, expected.as_slice())
+
+    // Reentrant duplicate-key append: outer must roll back cleanly without leaking owner.
+    let dup = rows.append(write, 5, |w: WriteCtx| -> Row {
+        let r = make_row(w, 50)
+        assert(rows.append(w, 5, |w2: WriteCtx| make_row(w2, 5)).is_some())
+        return r
+    })
+    assert(dup.is_none())
+    expected.push(5)
+    assert_bijection(rows, expected.as_slice())
+    assert_eq(write.active_owners(), owners_base + 5)
+
+    // Reentrant move + append during replace(1): key 1 moves 2 -> 0 before outer commits.
+    let old_tok1 = rows.token_of(1) ?? -1
+    let replaced1 = rows.replace(write, 1, |w: WriteCtx| -> Row {
+        let r = make_row(w, 1111)
+        assert(rows.move_to(w, 1, 0))
+        assert(rows.append(w, 6, |w2: WriteCtx| make_row(w2, 6)).is_some())
+        return r
+    }) ?? {
+        assert(false)
+        return
+    }
+    ref_move(mut expected, 2, 0)
+    expected.push(6)
+    assert_bijection(rows, expected.as_slice())
+    assert_eq(rows.index_of_key(1) ?? -1, 0)
+    assert_eq(replaced1.value.peek_write(write) ?? -1, 1111)
+    assert((rows.token_of(1) ?? -1) > old_tok1)
+    assert(rows.row_if_token(1, old_tok1).is_none())
+    assert_eq(write.active_owners(), owners_base + 6)
+
+    rows.destroy(write)
+    assert_eq(write.active_owners(), 0)
+    assert_eq(write.active_nodes(), 0)
+}
+
+fn test_seeded_differential_against_reference_vec(mut write: WriteCtx) {
+    let rows = StoreVec[i64, Row].create(write)
+    let owners_base = write.active_owners()
+    let mut ref_order = Vec[i64].new()
+    let mut prng: u64 = 0x9e3779b97f4a7c15
+    let mut next_key: i64 = 1
+    let mut step: i64 = 0
+
+    while step < 400 {
+        prng = prng ^ (prng >> 12)
+        prng = prng ^ (prng << 25)
+        prng = prng ^ (prng >> 27)
+        let rnd = prng.wrapping_mul(0x2545f4914f6cdd1d)
+        let op = builtin.lossy_to[i64](rnd % 10)
+        let n = ref_order.len()
+
+        if n == 0 || op <= 2 {
+            // Append new key
+            let k = next_key
+            next_key += 1
+            assert(rows.append(write, k, |w: WriteCtx| make_row(w, k)).is_some())
+            ref_order.push(k)
+        } else if op == 3 {
+            // Insert at random index [0..=n]
+            let k = next_key
+            next_key += 1
+            let idx = builtin.lossy_to[i64]((rnd >> 8) % builtin.lossy_to[u64](n + 1))
+            assert(rows.insert_at(write, idx, k, |w: WriteCtx| make_row(w, k)).is_some())
+            assert(ref_order.insert(idx, k).is_ok())
+        } else if op == 4 || op == 5 {
+            // Replace random existing key
+            let idx = builtin.lossy_to[i64]((rnd >> 8) % builtin.lossy_to[u64](n))
+            let k = ref_order.index_get(idx)
+            let old_tok = rows.token_of(k) ?? -1
+            assert(rows.replace(write, k, |w: WriteCtx| make_row(w, step + 1000)).is_some())
+            let new_tok = rows.token_of(k) ?? -1
+            assert(new_tok > old_tok)
+            assert(rows.row_if_token(k, old_tok).is_none())
+            assert_eq(rows.index_of_key(k) ?? -1, idx)
+        } else if op == 6 || op == 7 {
+            // Move random existing key to random target [0..n)
+            let from = builtin.lossy_to[i64]((rnd >> 8) % builtin.lossy_to[u64](n))
+            let to = builtin.lossy_to[i64]((rnd >> 20) % builtin.lossy_to[u64](n))
+            let k = ref_order.index_get(from)
+            let moved = rows.move_to(write, k, to)
+            if from == to {
+                assert(!moved)
+            } else {
+                assert(moved)
+                ref_move(mut ref_order, from, to)
+            }
+        } else if op == 8 {
+            // Remove random existing key
+            let idx = builtin.lossy_to[i64]((rnd >> 8) % builtin.lossy_to[u64](n))
+            let k = ref_order.index_get(idx)
+            let old_tok = rows.token_of(k) ?? -1
+            assert(rows.remove(write, k))
+            let _ = ref_order.remove(idx)
+            assert(!rows.contains(k))
+            assert(rows.index_of_key(k).is_none())
+            assert(rows.row_if_token(k, old_tok).is_none())
+        } else {
+            // Periodic select or clear+reuse
+            if (step % 79) == 0 {
+                let cleared = rows.clear(write)
+                assert_eq(cleared, n)
+                ref_order.clear()
+                assert(rows.peek_selected_key(write).is_none())
+            } else {
+                let idx = builtin.lossy_to[i64]((rnd >> 8) % builtin.lossy_to[u64](n))
+                let k = ref_order.index_get(idx)
+                let _ = rows.select(write, Some(k))
+                assert_eq(rows.peek_selected_key(write) ?? -1, k)
+            }
+        }
+
+        assert_bijection(rows, ref_order.as_slice())
+        assert_eq(write.active_owners(), owners_base + ref_order.len())
+        step += 1
+    }
+
+    rows.destroy(write)
+    assert_eq(write.active_owners(), 0)
+    assert_eq(write.active_nodes(), 0)
+}
+
+fn main() {
+    let arena = ArenaMgr.create(ByteSize.b(16777216))
+    defer { arena.destroy() }
+    with (mem: arena) {
+        let mut graph = ReactiveGraph.create()
+        graph.with_write(test_bulk_2048_replace_and_reverse_tail_pop)
+        graph.with_write(test_insert_remove_move_and_failures)
+        graph.with_write(test_selection_replace_remove_and_owner_lifecycle)
+        graph.with_write(test_clear_and_reuse)
+        graph.with_write(test_reentrant_projection_append_and_replace)
+        graph.with_write(test_seeded_differential_against_reference_vec)
+        graph.destroy()
+    }
+}
