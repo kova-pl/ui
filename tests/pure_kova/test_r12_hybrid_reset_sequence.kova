@@ -1,0 +1,261 @@
+//! Regression tests for PR-05: synthetic KeyAction.Reset during focus switch
+//! must not consume a host event sequence number (`last_seq`).
+//! Covers continuous host sequences across all four real event entry points:
+//! - route_key
+//! - route_composition
+//! - route_character_text
+//! - route_pointer_capture
+//! Plus duplicate/out-of-order rejection, stale focus generation fencing,
+//! no-op reset invariants, cleanup behavior, and IME post-commit dedup.
+package main
+
+import x.ui.{
+    CompositionEvent, CompositionPhase, HID_KEY_A, HostInputPlatform,
+    InputDispatchOutcome, KeyAction, KeyEvent, PointerButton, PointerEvent,
+    PointerKind,
+}
+import x.ui.behaviors.focus.{DualFocusChannel}
+import x.ui.hybrid_input.{InputReject, UnifiedInputSession}
+
+fn assert_key_reject(res: Result[InputDispatchOutcome, InputReject], expected: InputReject) -> void {
+    match res {
+        Err(err) => { assert(err == expected) },
+        Ok(_) => { assert(false) },
+    }
+}
+
+fn assert_void_reject(res: Result[void, InputReject], expected: InputReject) -> void {
+    match res {
+        Err(err) => { assert(err == expected) },
+        Ok(_) => { assert(false) },
+    }
+}
+
+fn assert_pointer_reject(res: Result[i64, InputReject], expected: InputReject) -> void {
+    match res {
+        Err(err) => { assert(err == expected) },
+        Ok(_) => { assert(false) },
+    }
+}
+
+fn make_key_down(seq: u64, focus_gen: u64, ts_ms: u64) -> KeyEvent {
+    return KeyEvent {
+        key: 97,
+        code: HID_KEY_A,
+        mods: 0,
+        repeat: false,
+        timestamp_ms: ts_ms,
+        action: KeyAction.Down,
+        seq: seq,
+        focus_generation: focus_gen,
+    }
+}
+
+fn verify_route_key_after_reset() -> void {
+    let mut session = UnifiedInputSession { platform: HostInputPlatform.Gtk4 }
+    let r_a = session.switch_focus(101, false, None, 10)
+    let gen_a = r_a.new_focus_generation
+    assert(gen_a == 2 && r_a.reset_key.is_none() && session.last_seq == 0)
+
+    // Target A receives Down with seq=1
+    let down_res = session.route_key(make_key_down(1, gen_a, 11), false)
+    assert(down_res.is_ok())
+    assert(session.last_seq == 1 && session.held_code == HID_KEY_A && session.held_logical == 97)
+
+    // Switch to Target B -> synthetic Reset must not advance last_seq
+    let r_b = session.switch_focus(202, false, None, 20)
+    let gen_b = r_b.new_focus_generation
+    assert(gen_b == gen_a + 1)
+    let reset_ev = r_b.reset_key ?? { assert(false); return }
+    assert(reset_ev.action == KeyAction.Reset)
+    assert(reset_ev.code == HID_KEY_A && reset_ev.key == 97)
+    assert(reset_ev.focus_generation == gen_a && reset_ev.timestamp_ms == 20)
+    assert(reset_ev.seq == 0 && reset_ev.mods == 0 && !reset_ev.repeat)
+    assert(session.held_code == 0 && session.held_logical == 0)
+    assert(session.last_seq == 1)
+
+    // Target B receives next consecutive host event seq=2 via route_key
+    assert(session.route_key(make_key_down(2, gen_b, 21), false).is_ok())
+    assert(session.last_seq == 2)
+
+    // Duplicate seq=2 and out-of-order seq=1 are still rejected
+    assert_key_reject(session.route_key(make_key_down(2, gen_b, 22), false), InputReject.DuplicateSequence)
+    assert_key_reject(session.route_key(make_key_down(1, gen_b, 23), false), InputReject.DuplicateSequence)
+
+    // Stale focus generation is still rejected
+    assert_key_reject(session.route_key(make_key_down(3, gen_a, 24), false), InputReject.StaleFocusGeneration)
+    assert(session.last_seq == 2)
+}
+
+fn verify_route_composition_after_reset() -> void {
+    let mut session = UnifiedInputSession { platform: HostInputPlatform.AppKit }
+    let r_a = session.switch_focus(101, false, None, 10)
+    let gen_a = r_a.new_focus_generation
+    assert(session.route_key(make_key_down(1, gen_a, 11), false).is_ok())
+    assert(session.last_seq == 1)
+
+    let r_b = session.switch_focus(202, false, None, 25)
+    let gen_b = r_b.new_focus_generation
+    let reset_ev = r_b.reset_key ?? { assert(false); return }
+    assert(reset_ev.action == KeyAction.Reset && reset_ev.seq == 0)
+    assert(reset_ev.code == HID_KEY_A && reset_ev.key == 97)
+    assert(reset_ev.focus_generation == gen_a && reset_ev.timestamp_ms == 25)
+    assert(session.last_seq == 1 && session.held_code == 0 && session.held_logical == 0)
+
+    // Target B receives next consecutive host event seq=2 via route_composition
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Begin, text: "ni", cursor_utf8_offset: 2,
+        seq: 2, focus_generation: gen_b,
+    }, None).is_ok())
+    assert(session.last_seq == 2 && session.composing && session.preedit_text == "ni")
+
+    // Duplicate seq=2 and out-of-order seq=1 are rejected
+    assert_void_reject(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Update, text: "nihao", cursor_utf8_offset: 5,
+        seq: 2, focus_generation: gen_b,
+    }, None), InputReject.DuplicateSequence)
+    assert_void_reject(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Update, text: "old", cursor_utf8_offset: 3,
+        seq: 1, focus_generation: gen_b,
+    }, None), InputReject.DuplicateSequence)
+
+    // Stale focus generation update is rejected
+    assert_void_reject(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Update, text: "stale", cursor_utf8_offset: 5,
+        seq: 3, focus_generation: gen_a,
+    }, None), InputReject.StaleFocusGeneration)
+    assert(session.last_seq == 2)
+}
+
+fn verify_route_character_text_after_reset() -> void {
+    let mut session = UnifiedInputSession { platform: HostInputPlatform.Win32 }
+    let r_a = session.switch_focus(101, false, None, 10)
+    let gen_a = r_a.new_focus_generation
+    assert(session.route_key(make_key_down(1, gen_a, 11), false).is_ok())
+    assert(session.last_seq == 1)
+
+    let r_b = session.switch_focus(202, true, None, 35)
+    let gen_b = r_b.new_focus_generation
+    let reset_ev = r_b.reset_key ?? { assert(false); return }
+    assert(reset_ev.action == KeyAction.Reset && reset_ev.seq == 0)
+    assert(reset_ev.code == HID_KEY_A && reset_ev.key == 97)
+    assert(reset_ev.focus_generation == gen_a && reset_ev.timestamp_ms == 35)
+    assert(session.last_seq == 1 && session.held_code == 0 && session.held_logical == 0)
+
+    // Target B receives next consecutive host event seq=2 via route_character_text
+    assert(session.route_character_text(2, gen_b, "b").is_ok())
+    assert(session.last_seq == 2 && session.committed_native == "b")
+
+    // Duplicate seq=2 and out-of-order seq=1 are rejected
+    assert_void_reject(session.route_character_text(2, gen_b, "b"), InputReject.DuplicateSequence)
+    assert_void_reject(session.route_character_text(1, gen_b, "x"), InputReject.DuplicateSequence)
+
+    // Stale focus generation is rejected
+    assert_void_reject(session.route_character_text(3, gen_a, "c"), InputReject.StaleFocusGeneration)
+    assert(session.last_seq == 2 && session.committed_native == "b")
+}
+
+fn verify_route_pointer_capture_after_reset() -> void {
+    let mut session = UnifiedInputSession { platform: HostInputPlatform.Gtk4 }
+    let r_a = session.switch_focus(101, false, None, 10)
+    let gen_a = r_a.new_focus_generation
+    assert(session.route_key(make_key_down(1, gen_a, 11), false).is_ok())
+    assert(session.last_seq == 1)
+
+    let r_b = session.switch_focus(202, false, None, 45)
+    let gen_b = r_b.new_focus_generation
+    let reset_ev = r_b.reset_key ?? { assert(false); return }
+    assert(reset_ev.action == KeyAction.Reset && reset_ev.seq == 0)
+    assert(reset_ev.code == HID_KEY_A && reset_ev.key == 97)
+    assert(reset_ev.focus_generation == gen_a && reset_ev.timestamp_ms == 45)
+    assert(session.last_seq == 1 && session.held_code == 0 && session.held_logical == 0)
+
+    // Target B receives next consecutive host event seq=2 via route_pointer_capture
+    let cap_res = session.route_pointer_capture(PointerEvent {
+        kind: PointerKind.Down, x: 16.0, y: 24.0, button: PointerButton.Primary,
+        clicks: 1, mods: 0, timestamp_ms: 46, seq: 2, focus_generation: gen_b,
+    }, 202) catch { assert(false); return }
+    assert(cap_res == 202 && session.captured_target == 202 && session.last_seq == 2)
+
+    // Duplicate seq=2 and out-of-order seq=1 are rejected
+    assert_pointer_reject(session.route_pointer_capture(PointerEvent {
+        kind: PointerKind.Move, x: 20.0, y: 28.0, button: PointerButton.Primary,
+        clicks: 1, mods: 0, timestamp_ms: 47, seq: 2, focus_generation: gen_b,
+    }, 202), InputReject.DuplicateSequence)
+    assert_pointer_reject(session.route_pointer_capture(PointerEvent {
+        kind: PointerKind.Move, x: 22.0, y: 30.0, button: PointerButton.Primary,
+        clicks: 1, mods: 0, timestamp_ms: 48, seq: 1, focus_generation: gen_b,
+    }, 202), InputReject.DuplicateSequence)
+
+    // Stale focus generation is rejected
+    assert_pointer_reject(session.route_pointer_capture(PointerEvent {
+        kind: PointerKind.Move, x: 24.0, y: 32.0, button: PointerButton.Primary,
+        clicks: 1, mods: 0, timestamp_ms: 49, seq: 3, focus_generation: gen_a,
+    }, 202), InputReject.StaleFocusGeneration)
+    assert(session.last_seq == 2)
+}
+
+@io
+fn verify_reset_edge_invariants_and_ime_dedup() -> void {
+    let focus_ch = DualFocusChannel.create()
+    defer focus_ch.destroy()
+
+    let mut session = UnifiedInputSession { platform: HostInputPlatform.Win32 }
+
+    // 1. Switching focus without a held physical key must NOT emit a synthetic Reset
+    let r0 = session.switch_focus(101, false, Some(focus_ch), 10)
+    assert(r0.reset_key.is_none() && session.last_seq == 0)
+    let r1 = session.switch_focus(102, false, Some(focus_ch), 11)
+    let gen_a = r1.new_focus_generation
+    assert(r1.reset_key.is_none() && session.last_seq == 0 && gen_a == 3)
+
+    // Hold physical key + capture pointer + start IME preedit on target 102
+    assert(session.route_key(make_key_down(1, gen_a, 12), false).is_ok())
+    let cap = session.route_pointer_capture(PointerEvent {
+        kind: PointerKind.Down, x: 10.0, y: 10.0, button: PointerButton.Primary,
+        clicks: 1, mods: 0, timestamp_ms: 13, seq: 2, focus_generation: gen_a,
+    }, 102) catch { assert(false); return }
+    assert(cap == 102)
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Begin, text: "zhong", cursor_utf8_offset: 5,
+        seq: 3, focus_generation: gen_a,
+    }, Some(focus_ch)).is_ok())
+    assert(session.last_seq == 3 && session.composing && focus_ch.human().composing)
+
+    // 2. Setting the exact same focus target again must NOT emit an extra Reset or bump generation
+    let r_same = session.switch_focus(102, false, Some(focus_ch), 14)
+    assert(r_same.new_focus_generation == gen_a)
+    assert(!r_same.cancelled_ime && r_same.released_capture_target == 0 && r_same.reset_key.is_none())
+    assert(session.held_code == HID_KEY_A && session.last_seq == 3 && session.composing)
+
+    // 3. Switching to Target B cancels IME, releases capture, emits unnumbered Reset, preserves last_seq
+    let r_b = session.switch_focus(202, false, Some(focus_ch), 60)
+    let gen_b = r_b.new_focus_generation
+    assert(gen_b == gen_a + 1)
+    assert(r_b.cancelled_ime && r_b.released_capture_target == 102)
+    assert(!session.composing && session.preedit_text == "" && session.captured_target == 0)
+    assert(!focus_ch.human().composing)
+    let reset_ev = r_b.reset_key ?? { assert(false); return }
+    assert(reset_ev.action == KeyAction.Reset && reset_ev.seq == 0)
+    assert(reset_ev.code == HID_KEY_A && reset_ev.key == 97)
+    assert(reset_ev.focus_generation == gen_a && reset_ev.timestamp_ms == 60)
+    assert(session.held_code == 0 && session.held_logical == 0 && session.last_seq == 3)
+
+    // 4. IME commit with consecutive seq=4 succeeds and post-commit text dedup remains intact
+    assert(session.route_composition(CompositionEvent {
+        phase: CompositionPhase.Commit, text: "中文", cursor_utf8_offset: 0,
+        seq: 4, focus_generation: gen_b,
+    }, Some(focus_ch)).is_ok())
+    assert(session.last_seq == 4 && session.committed_drawn == "中文")
+    assert_void_reject(session.route_character_text(5, gen_b, "中文"), InputReject.DuplicatePostCommitText)
+    assert(session.last_seq == 5 && session.committed_drawn == "中文")
+}
+
+fn main() -> void {
+    verify_route_key_after_reset()
+    verify_route_composition_after_reset()
+    verify_route_character_text_after_reset()
+    verify_route_pointer_capture_after_reset()
+    verify_reset_edge_invariants_and_ime_dedup()
+    println("test_r12_hybrid_reset_sequence: PASS")
+}
