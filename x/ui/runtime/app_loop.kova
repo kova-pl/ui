@@ -1,0 +1,923 @@
+//! Unified 4-core deterministic UI frame loop (`AppFrameLoop`).
+//!
+//! Bridges:
+//! 1. Reactive state (`StateRuntime`, `ModelStore`, `ResourceTracker`)
+//! 2. Native Flexbox/Grid/Block layout (`TaffyLayoutEngine`, `LayoutSnapshot`)
+//! 3. Retained scene graph, incremental `DamageRect`, frustum culling & RTP2
+//!    `DisplayList` recording into zero-churn `FrameScratch`
+//! 4. Monotonic-generation hot-reload state preservation (`HotReloadVault`)
+package x.ui.runtime.app_loop
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, parse_i64, parse_u64, split_vec}
+import std.url.{percent_decode}
+import x.dev.hot_reload_state.{
+    HotReloadVault, RestoreOutcome, VAULT_FORMAT, VaultStats, decode_vault,
+}
+import x.ui.frame_arena.{FrameScratch, FrameScratchConfig, FrameScratchStats}
+import x.ui.layout.layout_contract.{
+    LayoutBoxC, LayoutDirtyTracker, LayoutSnapshot, LayoutStyleC,
+}
+import x.ui.layout.taffy_bridge.{
+    BOX_FLAG_CLIPS_CHILDREN, BOX_FLAG_POINTER_NONE, BOX_FLAG_VISIBLE,
+    TaffyLayoutEngine,
+}
+import x.ui.scene.display_list.{DisplayList, DisplayListError, DisplayOp}
+import x.ui.scene.render_pipeline.{
+    RenderFrameResult, RenderViewport, SceneRenderer,
+}
+import x.ui.scene.retained_scene.{
+    DIRTY_LAYOUT, DIRTY_PAINT, DamageRect, NodePaintStyle, SceneGraph,
+    SceneNode, node_id_to_layout_u32,
+}
+import x.ui.state.model.{
+    HotRestoreReport, HotSnapshot, ModelError, ModelHandle, ModelStore,
+    decode_hot_snapshot,
+}
+import x.ui.state.resource.{ResourceTracker}
+import x.ui.state.signal.{StateRuntime}
+
+const MODEL_STORE_VAULT_KEY: String = "__kova_model_store__"
+const MODEL_STORE_SCHEMA_HASH: u64 = 5426630789427058225 // "KOVAMSV1"
+const FNV1A_OFFSET_BASIS: u64 = 14695981039346656037
+const FNV1A_PRIME: u64 = 1099511628211
+
+fn model_schema_hash(type_tag: String, schema_version: u32) -> u64 {
+    let mut h: u64 = FNV1A_OFFSET_BASIS
+    let n = byte_len(type_tag)
+    let mut i: i64 = 0
+    while i < n {
+        let b = builtin.to[u64](builtin.lossy_to[u8](byte_at(type_tag, i)))
+        h = (h ^ b).wrapping_mul(FNV1A_PRIME)
+        i += 1
+    }
+    let v = builtin.to[u64](schema_version)
+    h = (h ^ (v & 255)).wrapping_mul(FNV1A_PRIME)
+    h = (h ^ ((v >> 8) & 255)).wrapping_mul(FNV1A_PRIME)
+    h = (h ^ ((v >> 16) & 255)).wrapping_mul(FNV1A_PRIME)
+    h = (h ^ ((v >> 24) & 255)).wrapping_mul(FNV1A_PRIME)
+    if h == 0 { return 1 }
+    return h
+}
+
+fn display_list_err_msg(err: DisplayListError) -> String {
+    return match err {
+        .ClipStackUnderflow => "display_list: clip stack underflow",
+        .UnclosedClipStack => "display_list: unclosed clip stack",
+        .OpacityStackUnderflow => "display_list: opacity stack underflow",
+        .UnclosedOpacityStack => "display_list: unclosed opacity stack",
+        .TransformStackUnderflow => "display_list: transform stack underflow",
+        .UnclosedTransformStack => "display_list: unclosed transform stack",
+        .NonFiniteGeometry => "display_list: non-finite geometry",
+        .AlreadyFinalized => "display_list: already finalized",
+        .ScratchAllocationFailed => "display_list: scratch allocation failed",
+    }
+}
+
+fn model_err_msg(err: ModelError) -> String {
+    return match err {
+        .NotFound => "model: not found",
+        .Disposed => "model: disposed",
+        .DuplicateKey => "model: duplicate key",
+        .NothingToUndo => "model: nothing to undo",
+        .NothingToRedo => "model: nothing to redo",
+        .InvalidSnapshot => "model: invalid snapshot",
+        .InvalidCapacity => "model: invalid capacity",
+        .SignalError => "model: signal error",
+    }
+}
+
+// Parses canonical KLHP1 wire text emitted by `HotReloadVault.encode_vault()`.
+// Accepts the 8-field `V` record format (`V <key> <hash> <gen> R <rgen> <claimed> <payload>`).
+fn decode_klhp1_vault_compat(text: String) -> Result[HotReloadVault, String] {
+    let lines = split_vec(text, "\n")
+    if lines.len() < 3 || lines.index_get(0) != VAULT_FORMAT {
+        return Err("hot_reload: bad KLHP1 header")
+    }
+    let mut vault = HotReloadVault.new()
+    let mut saw_generation = false
+    let mut saw_stats = false
+    let mut seen_keys = Vec[String].new()
+    let mut idx: i64 = 1
+    while idx < lines.len() {
+        let line = lines.index_get(idx)
+        idx += 1
+        if byte_len(line) == 0 { continue }
+        let fields = split_vec(line, " ")
+        let tag = fields.index_get(0)
+        if tag == "G" {
+            if saw_generation || fields.len() != 2 {
+                return Err("hot_reload: malformed G record")
+            }
+            let generation = parse_u64(fields.index_get(1)) ?? {
+                return Err("hot_reload: invalid generation")
+            }
+            if generation > 0 {
+                let _ = vault.begin_reload(generation)
+            }
+            saw_generation = true
+        } else if tag == "S" {
+            if saw_stats || fields.len() != 6 {
+                return Err("hot_reload: malformed S record")
+            }
+            let mut s_i: i64 = 1
+            while s_i < 6 {
+                let n = parse_i64(fields.index_get(s_i)) ?? {
+                    return Err("hot_reload: invalid S counter")
+                }
+                if n < 0 { return Err("hot_reload: negative S counter") }
+                s_i += 1
+            }
+            saw_stats = true
+        } else if tag == "V" {
+            if !saw_generation || fields.len() != 8 {
+                return Err("hot_reload: malformed V record")
+            }
+            let key = percent_decode(fields.index_get(1)) catch {
+                return Err("hot_reload: invalid encoded key")
+            }
+            if byte_len(key) == 0 {
+                return Err("hot_reload: empty key")
+            }
+            let mut k_i: i64 = 0
+            while k_i < seen_keys.len() {
+                if seen_keys.index_get(k_i) == key {
+                    return Err("hot_reload: duplicate key")
+                }
+                k_i += 1
+            }
+            let key_seen = percent_decode(fields.index_get(1)) catch {
+                return Err("hot_reload: invalid encoded key")
+            }
+            seen_keys.push(key_seen)
+            let schema_hash = parse_u64(fields.index_get(2)) ?? {
+                return Err("hot_reload: invalid schema hash")
+            }
+            let slot_gen = parse_u64(fields.index_get(3)) ?? {
+                return Err("hot_reload: invalid slot generation")
+            }
+            if slot_gen > vault.generation() {
+                return Err("hot_reload: slot generation exceeds vault generation")
+            }
+            if fields.index_get(4) != "R" {
+                return Err("hot_reload: missing R marker")
+            }
+            let restored_gen = parse_u64(fields.index_get(5)) ?? {
+                return Err("hot_reload: invalid restored generation")
+            }
+            if restored_gen != 0 && restored_gen != slot_gen {
+                return Err("hot_reload: inconsistent restored generation")
+            }
+            let claimed_str = fields.index_get(6)
+            if claimed_str != "0" && claimed_str != "1" {
+                return Err("hot_reload: invalid claimed flag")
+            }
+            let payload = percent_decode(fields.index_get(7)) catch {
+                return Err("hot_reload: invalid encoded payload")
+            }
+            if !vault.preserve(key, schema_hash, payload) {
+                return Err("hot_reload: failed to preserve decoded slot")
+            }
+            if claimed_str == "1" {
+                let key_claim = percent_decode(fields.index_get(1)) catch {
+                    return Err("hot_reload: invalid encoded key")
+                }
+                let _ = vault.restore(key_claim, schema_hash)
+            }
+        } else {
+            return Err("hot_reload: unknown record tag")
+        }
+    }
+    if !saw_generation || !saw_stats {
+        return Err("hot_reload: incomplete KLHP1 wire")
+    }
+    return Ok(vault)
+}
+
+pub struct AppFrameReport {
+    pub frame_index: u64 = 0,
+    pub layout_recomputed: bool = false,
+    pub layout_skipped: bool = false,
+    pub incremental_repaint: bool = false,
+    pub state_changed: bool = false,
+    pub state_flushed_effects: u64 = 0,
+    pub state_epoch: u64 = 0,
+    pub visited_nodes: i64 = 0,
+    pub painted_nodes: i64 = 0,
+    pub culled_nodes: i64 = 0,
+    pub emitted_ops: i64 = 0,
+    pub tape_digest: u64 = 0,
+    pub scratch_bytes: i64 = 0,
+    pub hit_box_count: i64 = 0,
+    pub damage_rect: DamageRect = DamageRect {},
+}
+
+@unique
+pub struct AppFrameLoop {
+    pub state: StateRuntime,
+    pub models: ModelStore,
+    pub resources: ResourceTracker,
+    layout_engine: TaffyLayoutEngine,
+    layout_dirty_tracker: LayoutDirtyTracker,
+    pub scene: SceneGraph,
+    renderer: SceneRenderer,
+    scratch: FrameScratch,
+    vault: HotReloadVault,
+    latest_snapshot: LayoutSnapshot,
+    latest_display_list: DisplayList,
+    has_snapshot: bool = false,
+    viewport_w: f32 = 0.0,
+    viewport_h: f32 = 0.0,
+    root_node_id: u64 = 0,
+    frame_counter: u64 = 0,
+    layout_dirty: bool = true,
+    paint_dirty: bool = true,
+    last_state_epoch: u64 = 0,
+    last_hit_box_count: i64 = 0,
+}
+
+impl Drop for AppFrameLoop {
+    fn drop(move self) -> void {
+        let AppFrameLoop {
+            state: move _state,
+            models: move _models,
+            resources: move _resources,
+            layout_engine: move le,
+            layout_dirty_tracker: move _ldt,
+            scene: move _scene,
+            renderer: _renderer,
+            scratch: move sc_raw,
+            vault: move v_raw,
+            latest_snapshot: move _snap,
+            latest_display_list: move _dl,
+            has_snapshot: _hs,
+            viewport_w: _vw,
+            viewport_h: _vh,
+            root_node_id: _rid,
+            frame_counter: _fc,
+            layout_dirty: _ld,
+            paint_dirty: _pd,
+            last_state_epoch: _lse,
+            last_hit_box_count: _lhbc,
+        } = move self
+        let mut sc = move sc_raw
+        let mut v = move v_raw
+        sc.destroy()
+        v.clear()
+        le.drop()
+    }
+}
+
+impl AppFrameLoop {
+    @io
+    pub fn new(viewport_w: f32, viewport_h: f32) -> AppFrameLoop {
+        return AppFrameLoop.with_scratch_config(viewport_w, viewport_h, FrameScratchConfig {})
+    }
+
+    @io
+    pub fn with_scratch_config(
+        viewport_w: f32,
+        viewport_h: f32,
+        scratch_cfg: FrameScratchConfig,
+    ) -> AppFrameLoop {
+        let mut vw: f32 = viewport_w
+        if vw < 0.0 { vw = 0.0 }
+        let mut vh: f32 = viewport_h
+        if vh < 0.0 { vh = 0.0 }
+        return AppFrameLoop {
+            state: StateRuntime.new(),
+            models: ModelStore.new(),
+            resources: ResourceTracker.new(),
+            layout_engine: TaffyLayoutEngine.new(),
+            layout_dirty_tracker: LayoutDirtyTracker.new(),
+            scene: SceneGraph.new(),
+            renderer: SceneRenderer.new(),
+            scratch: FrameScratch.new(scratch_cfg),
+            vault: HotReloadVault.new(),
+            latest_snapshot: LayoutSnapshot.new(),
+            latest_display_list: DisplayList.new(),
+            has_snapshot: false,
+            viewport_w: vw,
+            viewport_h: vh,
+            root_node_id: 0,
+            frame_counter: 0,
+            layout_dirty: true,
+            paint_dirty: true,
+            last_state_epoch: 0,
+            last_hit_box_count: 0,
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        return self.layout_engine.is_valid()
+    }
+
+    @io
+    pub fn destroy(mut self) -> void {
+        self.layout_engine.destroy()
+        self.scratch.destroy()
+        self.vault.clear()
+        self.latest_display_list.clear()
+        self.has_snapshot = false
+        self.last_hit_box_count = 0
+    }
+
+    pub fn frame_index(self) -> u64 {
+        return self.frame_counter
+    }
+
+    pub fn root_id(self) -> u64 {
+        return self.root_node_id
+    }
+
+    pub fn set_root(mut self, id: u64) -> Result[void, String] {
+        if !self.scene.contains(id) {
+            return Err("set_root: node not found in scene")
+        }
+        let _ = node_id_to_layout_u32(id) ?? {
+            return Err("set_root: node id out of u32 range")
+        }
+        self.root_node_id = id
+        self.layout_dirty = true
+        self.paint_dirty = true
+        return Ok(void)
+    }
+
+    pub fn set_viewport(mut self, viewport_w: f32, viewport_h: f32) -> void {
+        let mut vw: f32 = viewport_w
+        if vw < 0.0 { vw = 0.0 }
+        let mut vh: f32 = viewport_h
+        if vh < 0.0 { vh = 0.0 }
+        if vw != self.viewport_w || vh != self.viewport_h {
+            self.viewport_w = vw
+            self.viewport_h = vh
+            self.layout_dirty = true
+            self.paint_dirty = true
+        }
+    }
+
+    pub fn viewport(self) -> RenderViewport {
+        return RenderViewport.new(0.0, 0.0, self.viewport_w, self.viewport_h)
+    }
+
+    pub fn scratch_stats(self) -> FrameScratchStats {
+        return self.scratch.stats()
+    }
+
+    pub fn vault_stats(self) -> VaultStats {
+        return self.vault.stats()
+    }
+
+    pub fn last_op_count(self) -> i64 {
+        return self.latest_display_list.op_count()
+    }
+
+    pub fn last_display_op(self, idx: i64) -> Option[DisplayOp] {
+        return self.latest_display_list.get_op(idx)
+    }
+
+    pub fn get_layout_box(self, id: u64) -> Option[LayoutBoxC] {
+        if !self.has_snapshot { return None }
+        let lid = node_id_to_layout_u32(id) ?? { return None }
+        return self.latest_snapshot.get(lid)
+    }
+
+    pub fn dispatch_pointer_hit(self, x: f32, y: f32) -> Option[u64] {
+        if !self.has_snapshot { return None }
+        let hit = self.latest_snapshot.hit_test(x, y) ?? { return None }
+        return Some(builtin.to[u64](hit))
+    }
+
+    @io
+    fn sync_parent_children_to_taffy(mut self, parent_id: u64) -> Result[void, String] {
+        let plid = node_id_to_layout_u32(parent_id) ?? {
+            return Err("sync_parent_children: invalid parent id")
+        }
+        let kids = self.scene.children_of(parent_id)
+        let mut kids_u32 = Vec[u32].with_capacity(kids.len())
+        let mut i: i64 = 0
+        while i < kids.len() {
+            let cid = kids.index_get(i)
+            let clid = node_id_to_layout_u32(cid) ?? {
+                return Err("sync_parent_children: invalid child id")
+            }
+            kids_u32.push(clid)
+            i += 1
+        }
+        self.layout_engine.set_children(plid, kids_u32.as_slice())?
+        return Ok(void)
+    }
+
+    @io
+    pub fn register_node(
+        mut self,
+        id: u64,
+        parent_id: u64,
+        style: LayoutStyleC,
+        paint_style: NodePaintStyle,
+    ) -> Result[void, String] {
+        let lid = node_id_to_layout_u32(id) ?? {
+            return Err("register_node: node id must be in 1..=u32::MAX")
+        }
+        if parent_id != 0 {
+            let _ = node_id_to_layout_u32(parent_id) ?? {
+                return Err("register_node: parent id must be in 1..=u32::MAX")
+            }
+            if !self.scene.contains(parent_id) {
+                return Err("register_node: parent node not registered")
+            }
+        }
+        let mut sn = SceneNode.new(id, parent_id)
+        sn.style = paint_style
+        if !self.scene.insert_node(sn) {
+            return Err("register_node: duplicate or invalid scene node")
+        }
+        self.layout_engine.upsert_leaf(lid, style)?
+        if parent_id == 0 {
+            if self.root_node_id == 0 {
+                self.root_node_id = id
+            }
+        } else {
+            self.sync_parent_children_to_taffy(parent_id)?
+        }
+        self.layout_dirty_tracker.mark_dirty(lid)
+        self.layout_dirty = true
+        self.paint_dirty = true
+        return Ok(void)
+    }
+
+    @io
+    pub fn set_children(mut self, parent_id: u64, children: []u64) -> Result[void, String] {
+        let plid = node_id_to_layout_u32(parent_id) ?? {
+            return Err("set_children: invalid parent id")
+        }
+        if !self.scene.contains(parent_id) {
+            return Err("set_children: parent node not found")
+        }
+        let mut kids_u32 = Vec[u32].with_capacity(children.len())
+        let mut i: i64 = 0
+        while i < children.len() {
+            let cid = children[i]
+            let clid = node_id_to_layout_u32(cid) ?? {
+                return Err("set_children: invalid child id")
+            }
+            if !self.scene.contains(cid) {
+                return Err("set_children: child node not found")
+            }
+            kids_u32.push(clid)
+            i += 1
+        }
+        self.layout_engine.set_children(plid, kids_u32.as_slice())?
+        let _ = self.scene.mark_dirty_with_tracker(
+            parent_id,
+            DIRTY_LAYOUT | DIRTY_PAINT,
+            mut self.layout_dirty_tracker,
+        )
+        self.layout_dirty = true
+        self.paint_dirty = true
+        return Ok(void)
+    }
+
+    @io
+    pub fn update_style(mut self, id: u64, style: LayoutStyleC) -> Result[void, String] {
+        let lid = node_id_to_layout_u32(id) ?? {
+            return Err("update_style: invalid node id")
+        }
+        if !self.scene.contains(id) {
+            return Err("update_style: node not found")
+        }
+        self.layout_engine.set_style(lid, style)?
+        let _ = self.scene.mark_dirty_with_tracker(
+            id,
+            DIRTY_LAYOUT | DIRTY_PAINT,
+            mut self.layout_dirty_tracker,
+        )
+        self.layout_dirty = true
+        self.paint_dirty = true
+        return Ok(void)
+    }
+
+    pub fn update_paint(mut self, id: u64, paint_style: NodePaintStyle) -> Result[void, String] {
+        if !self.scene.set_style(id, paint_style) {
+            return Err("update_paint: node not found")
+        }
+        self.paint_dirty = true
+        return Ok(void)
+    }
+
+    @io
+    pub fn set_clips_children(mut self, id: u64, clips: bool) -> Result[void, String] {
+        let lid = node_id_to_layout_u32(id) ?? {
+            return Err("set_clips_children: invalid node id")
+        }
+        if !self.scene.set_clips_children(id, clips) {
+            return Err("set_clips_children: node not found")
+        }
+        let mut z: i32 = 0
+        let mut vis = true
+        if let Some(node) = self.scene.get_node(id) {
+            z = node.z_order
+            vis = node.visible
+        }
+        let mut flags: u32 = if vis { BOX_FLAG_VISIBLE } else { 0 }
+        if clips { flags = flags | BOX_FLAG_CLIPS_CHILDREN }
+        self.layout_engine.set_node_meta(lid, flags, z)?
+        self.layout_dirty_tracker.mark_dirty(lid)
+        self.layout_dirty = true
+        self.paint_dirty = true
+        return Ok(void)
+    }
+
+    @io
+    pub fn set_node_meta(mut self, id: u64, flags: u32, z_index: i32) -> Result[void, String] {
+        let lid = node_id_to_layout_u32(id) ?? {
+            return Err("set_node_meta: invalid node id")
+        }
+        if !self.scene.contains(id) {
+            return Err("set_node_meta: node not found")
+        }
+        let _ = self.scene.set_z_order(id, z_index)
+        let _ = self.scene.set_clips_children(id, (flags & BOX_FLAG_CLIPS_CHILDREN) != 0)
+        let _ = self.scene.set_visible(id, (flags & BOX_FLAG_VISIBLE) != 0)
+        self.layout_engine.set_node_meta(lid, flags, z_index)?
+        self.layout_dirty_tracker.mark_dirty(lid)
+        self.layout_dirty = true
+        self.paint_dirty = true
+        return Ok(void)
+    }
+
+    @io
+    pub fn set_grid_rows(mut self, id: u64, grid_rows: u32) -> Result[void, String] {
+        let lid = node_id_to_layout_u32(id) ?? {
+            return Err("set_grid_rows: invalid node id")
+        }
+        if !self.scene.contains(id) {
+            return Err("set_grid_rows: node not found")
+        }
+        self.layout_engine.set_grid_rows(lid, grid_rows)?
+        let _ = self.scene.mark_dirty_with_tracker(
+            id,
+            DIRTY_LAYOUT | DIRTY_PAINT,
+            mut self.layout_dirty_tracker,
+        )
+        self.layout_dirty = true
+        self.paint_dirty = true
+        return Ok(void)
+    }
+
+    @io
+    pub fn set_visible(mut self, id: u64, visible: bool) -> Result[void, String] {
+        let lid = node_id_to_layout_u32(id) ?? {
+            return Err("set_visible: invalid node id")
+        }
+        if !self.scene.set_visible(id, visible) {
+            return Err("set_visible: node not found")
+        }
+        let mut z: i32 = 0
+        let mut clips = false
+        if let Some(node) = self.scene.get_node(id) {
+            z = node.z_order
+            clips = node.clips_children
+        }
+        let mut flags: u32 = if visible { BOX_FLAG_VISIBLE } else { 0 }
+        if clips { flags = flags | BOX_FLAG_CLIPS_CHILDREN }
+        self.layout_engine.set_node_meta(lid, flags, z)?
+        self.layout_dirty_tracker.mark_dirty(lid)
+        self.layout_dirty = true
+        self.paint_dirty = true
+        return Ok(void)
+    }
+
+    pub fn set_opacity(mut self, id: u64, opacity: f32) -> Result[void, String] {
+        if !self.scene.set_opacity(id, opacity) {
+            return Err("set_opacity: node not found or invalid opacity")
+        }
+        self.paint_dirty = true
+        return Ok(void)
+    }
+
+    pub fn set_scroll_offset(mut self, id: u64, scroll_x: f32, scroll_y: f32) -> Result[void, String] {
+        if !self.scene.set_scroll_offset(id, scroll_x, scroll_y) {
+            return Err("set_scroll_offset: node not found or invalid offset")
+        }
+        self.paint_dirty = true
+        return Ok(void)
+    }
+
+    @io
+    pub fn remove_node(mut self, id: u64) -> Result[void, String] {
+        let node = self.scene.get_node(id) ?? {
+            return Err("remove_node: node not found")
+        }
+        let parent_id = node.parent_id
+        if !self.scene.remove_node(id) {
+            return Err("remove_node: failed to remove node")
+        }
+        if id == self.root_node_id {
+            let roots = self.scene.root_ids()
+            if roots.len() > 0 {
+                self.root_node_id = roots.index_get(0)
+            } else {
+                self.root_node_id = 0
+            }
+        } else if parent_id != 0 {
+            self.sync_parent_children_to_taffy(parent_id)?
+        }
+        self.layout_dirty = true
+        self.paint_dirty = true
+        return Ok(void)
+    }
+
+    pub fn mark_layout_dirty(mut self, id: u64) -> Result[void, String] {
+        let lid = node_id_to_layout_u32(id) ?? {
+            return Err("mark_layout_dirty: invalid node id")
+        }
+        if !self.scene.mark_dirty_with_tracker(
+            id,
+            DIRTY_LAYOUT | DIRTY_PAINT,
+            mut self.layout_dirty_tracker,
+        ) {
+            return Err("mark_layout_dirty: node not found")
+        }
+        let _ = lid
+        self.layout_dirty = true
+        self.paint_dirty = true
+        return Ok(void)
+    }
+
+    pub fn mark_paint_dirty(mut self, id: u64) -> Result[void, String] {
+        if !self.scene.mark_dirty(id, DIRTY_PAINT) {
+            return Err("mark_paint_dirty: node not found")
+        }
+        self.paint_dirty = true
+        return Ok(void)
+    }
+
+    // Convenience wrappers over ModelStore + StateRuntime so app code can mutate
+    // models cleanly on a single loop instance.
+    pub fn create_model(
+        mut self,
+        type_tag: String,
+        model_key: String,
+        schema_version: u32,
+        initial_payload: String,
+    ) -> Result[ModelHandle, String] {
+        return match self.models.create_model(
+            mut self.state,
+            type_tag,
+            model_key,
+            schema_version,
+            initial_payload,
+        ) {
+            Ok(h) => Ok(h),
+            Err(e) => Err(model_err_msg(e)),
+        }
+    }
+
+    pub fn commit_model(
+        mut self,
+        handle: ModelHandle,
+        next_payload: String,
+        label: String,
+    ) -> Result[u64, String] {
+        return match self.models.commit_revision(mut self.state, handle, next_payload, label) {
+            Ok(rev) => Ok(rev),
+            Err(e) => Err(model_err_msg(e)),
+        }
+    }
+
+    pub fn find_model(self, type_tag: String, model_key: String) -> Option[ModelHandle] {
+        return self.models.find_model(type_tag, model_key)
+    }
+
+    pub fn model_payload(self, handle: ModelHandle) -> Result[String, String] {
+        return match self.models.get_payload(handle) {
+            Ok(p) => Ok(p),
+            Err(e) => Err(model_err_msg(e)),
+        }
+    }
+
+    fn count_snapshot_boxes(self) -> i64 {
+        if !self.has_snapshot || self.root_node_id == 0 {
+            return 0
+        }
+        let root_id: u64 = self.root_node_id
+        let mut stack = Vec[u64].new()
+        stack.push(root_id)
+        let mut count: i64 = 0
+        while stack.len() > 0 {
+            let cur = stack.pop() ?? { break }
+            if let Some(lid) = node_id_to_layout_u32(cur) {
+                if self.latest_snapshot.get(lid).is_some() {
+                    count += 1
+                }
+            }
+            let kids = self.scene.children_of(cur)
+            let mut i: i64 = 0
+            while i < kids.len() {
+                stack.push(kids.index_get(i))
+                i += 1
+            }
+        }
+        return count
+    }
+
+    /// Executes one deterministic UI frame:
+    /// 1. Flushes pending reactive state updates when unbatched and tracks epoch.
+    /// 2. Recomputes Taffy layout ONLY when layout is dirty (skips relayout on clean frames).
+    /// 3. Renders into `FrameScratch` with viewport culling or incremental `DamageRect` repaint.
+    /// 4. Finalizes RTP2 `DisplayList` + `FrameScratch.end_frame()` (performed inside `SceneRenderer`).
+    @io
+    pub fn tick_frame(mut self) -> Result[AppFrameReport, String] {
+        if !self.layout_engine.is_valid() {
+            return Err("tick_frame: loop has been destroyed")
+        }
+        if self.root_node_id == 0 {
+            return Err("tick_frame: no root node registered")
+        }
+        let root_lid = node_id_to_layout_u32(self.root_node_id) ?? {
+            return Err("tick_frame: invalid root node id")
+        }
+
+        // 1. Flush pending reactive state updates (respecting active batches).
+        let mut flushed_effects: u64 = 0
+        if self.state.batch_depth() == 0 {
+            match self.state.flush() {
+                Ok(n) => { flushed_effects = n },
+                Err(_) => { return Err("tick_frame: reactive state flush failed") },
+            }
+        }
+        let cur_epoch = self.state.epoch()
+        let state_changed = cur_epoch != self.last_state_epoch
+        self.last_state_epoch = cur_epoch
+
+        // 2. Sync any externally tracked layout dirtiness and recompute Taffy ONLY if dirty.
+        if self.layout_dirty_tracker.dirty_count() > 0 {
+            let _ = self.scene.sync_dirty_from_layout(mut self.layout_dirty_tracker)
+            self.layout_dirty = true
+        }
+
+        let initial_frame = !self.has_snapshot
+        let need_layout = initial_frame || self.layout_dirty
+        let mut layout_recomputed = false
+        if need_layout {
+            let snap = self.layout_engine.compute_snapshot(
+                root_lid,
+                self.viewport_w,
+                self.viewport_h,
+            )?
+            self.latest_snapshot = move snap
+            self.has_snapshot = true
+            self.layout_dirty_tracker.clear_all()
+            self.layout_dirty = false
+            layout_recomputed = true
+            self.last_hit_box_count = self.count_snapshot_boxes()
+        }
+
+        // 3. Render with viewport culling or incremental DamageRect repaint into FrameScratch.
+        // Note: `SceneRenderer.render` / `render_damage` call `scratch.begin_frame()`,
+        // record the RTP2 tape into `FrameScratch`, and call `scratch.end_frame()`.
+        let vp = RenderViewport.new(0.0, 0.0, self.viewport_w, self.viewport_h)
+        let mut damage = DamageRect.empty()
+        let mut incremental_repaint = false
+        let render_res = if !layout_recomputed && self.paint_dirty {
+            damage = self.scene.compute_damage_rect(mut self.latest_snapshot)
+            if !damage.is_empty() {
+                incremental_repaint = true
+                self.renderer.render_damage(
+                    mut self.scene,
+                    mut self.latest_snapshot,
+                    vp,
+                    damage,
+                    mut self.scratch,
+                )
+            } else {
+                self.renderer.render(
+                    mut self.scene,
+                    mut self.latest_snapshot,
+                    vp,
+                    mut self.scratch,
+                )
+            }
+        } else {
+            if layout_recomputed {
+                damage = self.scene.compute_damage_rect(mut self.latest_snapshot)
+            }
+            self.renderer.render(
+                mut self.scene,
+                mut self.latest_snapshot,
+                vp,
+                mut self.scratch,
+            )
+        }
+
+        let frame_out = match move render_res {
+            Ok(move r) => move r,
+            Err(e) => { return Err(display_list_err_msg(e)) },
+        }
+
+        if layout_recomputed || self.paint_dirty {
+            self.scene.commit_frame(mut self.latest_snapshot)
+            self.paint_dirty = false
+        }
+
+        self.frame_counter += 1
+        let stats = frame_out.stats
+        self.latest_display_list = move frame_out.display_list
+
+        return Ok(AppFrameReport {
+            frame_index: self.frame_counter,
+            layout_recomputed: layout_recomputed,
+            layout_skipped: !layout_recomputed,
+            incremental_repaint: incremental_repaint,
+            state_changed: state_changed,
+            state_flushed_effects: flushed_effects,
+            state_epoch: cur_epoch,
+            visited_nodes: stats.visited_nodes,
+            painted_nodes: stats.painted_nodes,
+            culled_nodes: stats.culled_nodes,
+            emitted_ops: stats.emitted_ops,
+            tape_digest: stats.tape_digest,
+            scratch_bytes: stats.scratch_bytes,
+            hit_box_count: self.last_hit_box_count,
+            damage_rect: damage,
+        })
+    }
+
+    /// Exports all live `ModelStore` state into `HotReloadVault` under generation `generation`
+    /// and encodes the canonical `KLHP1` wire snapshot.
+    pub fn export_hot_reload_wire(mut self, generation: u64) -> Result[String, String] {
+        if generation == 0 {
+            return Err("export_hot_reload_wire: generation must be > 0")
+        }
+        if !self.vault.begin_reload(generation) {
+            return Err("export_hot_reload_wire: generation must strictly increase")
+        }
+        let snap = self.models.export_hot_snapshot()
+        let encoded_models = snap.encode()
+        let mut i: i64 = 0
+        while i < snap.entries.len() {
+            let e = snap.entries.index_get(i)
+            let slot_key = "model:" + e.type_tag + ":" + e.model_key
+            let schema_hash = model_schema_hash(e.type_tag, e.schema_version)
+            if !self.vault.preserve(slot_key, schema_hash, e.payload) {
+                return Err("export_hot_reload_wire: failed to preserve model slot")
+            }
+            i += 1
+        }
+        if !self.vault.preserve(MODEL_STORE_VAULT_KEY, MODEL_STORE_SCHEMA_HASH, encoded_models) {
+            return Err("export_hot_reload_wire: failed to preserve model store manifest")
+        }
+        return Ok(self.vault.encode_vault())
+    }
+
+    /// Decodes a `KLHP1` hot-reload wire snapshot into `HotReloadVault`, verifies
+    /// schema hashes, and restores all models into `ModelStore` (bumping backing signals).
+    pub fn restore_hot_reload_wire(mut self, wire: String) -> Result[HotRestoreReport, String] {
+        let mut decoded = match move decode_vault(wire) {
+            Ok(move v) => move v,
+            Err(_) => decode_klhp1_vault_compat(wire)?,
+        }
+        let manifest_payload = match decoded.restore(MODEL_STORE_VAULT_KEY, MODEL_STORE_SCHEMA_HASH) {
+            .Restored(p) => p,
+            .SchemaMismatch => {
+                decoded.clear()
+                return Err("restore_hot_reload_wire: model store schema mismatch")
+            },
+            .Missing => {
+                decoded.clear()
+                return Err("restore_hot_reload_wire: missing model store manifest")
+            },
+        }
+        let snap = match decode_hot_snapshot(manifest_payload) {
+            Ok(move s) => move s,
+            Err(e) => {
+                decoded.clear()
+                return Err(model_err_msg(e))
+            },
+        }
+
+        // Claim matching per-model vault slots so vault stats reflect restored models.
+        let mut i: i64 = 0
+        while i < snap.entries.len() {
+            let e = snap.entries.index_get(i)
+            let slot_key = "model:" + e.type_tag + ":" + e.model_key
+            let schema_hash = model_schema_hash(e.type_tag, e.schema_version)
+            let _ = decoded.restore(slot_key, schema_hash)
+            i += 1
+        }
+
+        let report = match self.models.restore_hot_snapshot(mut self.state, move snap) {
+            Ok(r) => r,
+            Err(e) => {
+                decoded.clear()
+                return Err(model_err_msg(e))
+            },
+        }
+
+        self.vault.clear()
+        self.vault = move decoded
+        self.paint_dirty = true
+        return Ok(report)
+    }
+}

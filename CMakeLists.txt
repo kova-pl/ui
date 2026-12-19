@@ -22,6 +22,12 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
 endif()
 option(KOVA_UI_ENABLE_GTK4 "Enable native GTK 4 and Pango rendering" ${_kova_gtk4_default})
 option(KOVA_UI_ENABLE_WEBP "Enable WebP image encode/decode support via libwebp" ON)
+find_program(KOVA_UI_CARGO_BIN NAMES cargo DOC "Path to Cargo for building third_party/taffy_c_abi")
+set(_kova_taffy_default OFF)
+if(KOVA_UI_CARGO_BIN AND EXISTS "${PROJECT_SOURCE_DIR}/third_party/taffy_c_abi/Cargo.toml")
+    set(_kova_taffy_default ON)
+endif()
+option(KOVA_UI_ENABLE_TAFFY "Build and expose the Rust Taffy C ABI static library (kova_taffy_c_abi)" ${_kova_taffy_default})
 if(NOT DEFINED KOVA_UI_KOVA_BIN)
     if(NOT "$ENV{KOVA_BIN}" STREQUAL "")
         set(KOVA_UI_KOVA_BIN "$ENV{KOVA_BIN}" CACHE FILEPATH "Path to an external kova executable")
@@ -175,6 +181,44 @@ if(MSVC)
 endif()
 if(WIN32)
     target_link_libraries(kova_pal_sys INTERFACE ws2_32)
+endif()
+
+# Optional/auto Rust Taffy C ABI static library (third_party/taffy_c_abi -> kova_taffy_c_abi).
+if(KOVA_UI_ENABLE_TAFFY)
+    if(NOT KOVA_UI_CARGO_BIN)
+        message(FATAL_ERROR "KOVA_UI_ENABLE_TAFFY is ON, but cargo was not found on PATH.")
+    endif()
+    set(KOVA_TAFFY_MANIFEST "${PROJECT_SOURCE_DIR}/third_party/taffy_c_abi/Cargo.toml")
+    if(MSVC)
+        set(KOVA_TAFFY_LIB_PATH "${PROJECT_SOURCE_DIR}/third_party/taffy_c_abi/target/release/kova_taffy_c_abi.lib")
+    else()
+        set(KOVA_TAFFY_LIB_PATH "${PROJECT_SOURCE_DIR}/third_party/taffy_c_abi/target/release/libkova_taffy_c_abi.a")
+    endif()
+    add_custom_command(
+        OUTPUT "${KOVA_TAFFY_LIB_PATH}"
+        COMMAND "${KOVA_UI_CARGO_BIN}" build --release --manifest-path "${KOVA_TAFFY_MANIFEST}"
+        DEPENDS
+            "${KOVA_TAFFY_MANIFEST}"
+            "${PROJECT_SOURCE_DIR}/third_party/taffy_c_abi/Cargo.lock"
+            "${PROJECT_SOURCE_DIR}/third_party/taffy_c_abi/src/lib.rs"
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        COMMENT "Building Rust Taffy C ABI static library (kova_taffy_c_abi)"
+        VERBATIM)
+    add_custom_target(kova_taffy_c_abi_build DEPENDS "${KOVA_TAFFY_LIB_PATH}")
+    add_library(kova_taffy_c_abi STATIC IMPORTED GLOBAL)
+    set_target_properties(kova_taffy_c_abi PROPERTIES
+        IMPORTED_LOCATION "${KOVA_TAFFY_LIB_PATH}")
+    add_dependencies(kova_taffy_c_abi kova_taffy_c_abi_build)
+    if(WIN32)
+        set_target_properties(kova_taffy_c_abi PROPERTIES
+            INTERFACE_LINK_LIBRARIES "ws2_32;userenv;bcrypt;ntdll")
+    elseif(APPLE)
+        set_target_properties(kova_taffy_c_abi PROPERTIES
+            INTERFACE_LINK_LIBRARIES "m;pthread")
+    elseif(UNIX)
+        set_target_properties(kova_taffy_c_abi PROPERTIES
+            INTERFACE_LINK_LIBRARIES "m;pthread;dl")
+    endif()
 endif()
 
 set(KOVA_UI_CANVAS_BACKEND "auto" CACHE STRING "Offscreen canvas raster backend: auto|d2d|cg|cairo")
