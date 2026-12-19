@@ -18,6 +18,7 @@ package tests.pure_kova.test_resource_handoff_and_cancel
 import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, UnsafeCell}
+import rt.atomic.{atomic_fetch_add_usize}
 import std.sync.{Channel, Completion}
 import std.task.{is_canceled, monotonic_now_ns, worker_index}
 import std.time.{Deadline}
@@ -480,20 +481,19 @@ impl StatusLog {
     }
 }
 
-/// Non-Copy `@unique` payload whose `Drop` sends its tag ID into a `Channel[i64]`
-/// (detecting both leaks [count == 0] and double-drops [count > 1]).
+/// Check drop order synchronously and count released payloads.
 @unique
 struct TrackedPayload {
     id: i64,
     label: String,
     buf: Vec[i64],
-    drops: Channel[i64],
+    drops: usize,
 }
 
 impl TrackedPayload {
-    fn make(id: i64, label: String, drops: Channel[i64]) -> TrackedPayload {
+    fn make(id: i64, label: String, drops: usize) -> TrackedPayload {
         let mut buf = Vec[i64].new()
-        buf.push(id)
+        buf.push(builtin.to[i64](id))
         return TrackedPayload { id: id, label: label, buf: move buf, drops: drops }
     }
 }
@@ -502,7 +502,7 @@ impl Drop for TrackedPayload {
     fn drop(move self) -> void {
         let TrackedPayload { id: id, label: _, buf: move buf, drops: drops } = move self
         buf.drop()
-        let _ = drops.send(id).is_ok()
+        assert_eq(atomic_fetch_add_usize(drops, 1), builtin.lossy_to[usize](id - 1))
     }
 }
 
@@ -576,7 +576,7 @@ struct TrackedPayloadJob {
     id: i64,
     label: String,
     fail: bool,
-    drops: Channel[i64],
+    drops: usize,
 }
 
 impl ResourceJob for TrackedPayloadJob {
@@ -1101,11 +1101,13 @@ fn test_multiple_run_latest_input_keeps_only_last_input(write: WriteCtx) -> void
 /// supersession, cancellation, reset, and owner close (no double-drop, no leak).
 @io
 fn test_unique_payload_exact_single_drop_under_contention(write: WriteCtx) -> void {
+    // Stable storage outlives host shutdown and every pending drop.
+    let mut counter = Vec[usize].with_capacity(1)
+    counter.push(0)
+    let drops = builtin.addr(counter.as_mut_slice().as_ptr())
+
     let mut host = ResourceHost[TrackedPayload, TrackedPayload].new(1, 1)
     defer host.destroy()
-
-    let drops = Channel[i64].new(16)
-    defer drops.destroy()
 
     let page = UiScope.mount(write)
     let res = host.bind(page)
@@ -1147,15 +1149,13 @@ fn test_unique_payload_exact_single_drop_under_contention(write: WriteCtx) -> vo
     assert_eq(host.discarded(), 1)
     assert_eq(host.read_ready(res, |p: TrackedPayload| -> i64 { return p.id }) ?? -1, 2)
     // Only payload #1 should have dropped so far (exactly once).
-    assert_eq(drops.try_recv() ?? -1, 1)
-    assert(drops.try_recv().is_none())
+    assert_eq(atomic_fetch_add_usize(drops, 0), 1)
 
     // 2. Payload #2 dropped exactly once on owner close (UiScope.close + frame).
     page.close()
     assert_eq(host.frame(4), 0)
     assert(host.status(res).is_none())
-    assert_eq(drops.try_recv() ?? -1, 2)
-    assert(drops.try_recv().is_none())
+    assert_eq(atomic_fetch_add_usize(drops, 0), 2)
 
     assert(host.shutdown(5000000000))
 }
