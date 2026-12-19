@@ -73,17 +73,14 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
     const uint8_t* tape_bytes, size_t tape_len, const float* anim_slots, size_t slot_count,
     const kova_ui_rect_c_t* clip_rects, size_t clip_count, bool clear_clips) {
     if (!rgba || !width || !height || width > uint32_t(INT32_MAX) || height > uint32_t(INT32_MAX) || width > stride / 4u || width > SIZE_MAX / 4u / height || (!tape_bytes && tape_len > 0) || (!clip_rects && clip_count > 0)) return false;
-    std::unique_ptr<uint8_t[]> pm(new (std::nothrow) uint8_t[size_t(width) * height * 4u]()); if (!pm) return false;
-    premul_rgba(rgba, stride, pm.get(), width, height); CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB(); if (!cs) return false;
+    std::unique_ptr<uint8_t[]> pm(new (std::nothrow) uint8_t[size_t(width) * height * 4u]()); if (!pm) return false; premul_rgba(rgba, stride, pm.get(), width, height); CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB(); if (!cs) return false;
     CGContextRef ctx = CGBitmapContextCreate(pm.get(), width, height, 8, size_t(width) * 4u, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
     if (!ctx) { CGColorSpaceRelease(cs); return false; }
     CGContextTranslateCTM(ctx, 0, height); CGContextScaleCTM(ctx, 1, -1);
     if (clip_rects && clip_count > 0) {
         std::vector<CGRect> rs; rs.reserve(clip_count);
         for (size_t i = 0; i < clip_count; ++i) rs.push_back(CGRectMake(clip_rects[i].x, clip_rects[i].y, clip_rects[i].w, clip_rects[i].h));
-        CGContextClipToRects(ctx, rs.data(), rs.size());
-    }
-    if (clear_clips) CGContextClearRect(ctx, CGRectMake(0, 0, width, height));
+        CGContextClipToRects(ctx, rs.data(), rs.size()); } if (clear_clips) CGContextClearRect(ctx, CGRectMake(0, 0, width, height));
     CGMutablePathRef path = CGPathCreateMutable(); if (!path) { CGContextRelease(ctx); CGColorSpaceRelease(cs); return false; } State st; std::vector<State> stk; Paint* agrad = nullptr;
     struct Mask { State sv; Paint pt; size_t d; }; std::vector<Mask> masks;
     const uint8_t* p = tape_bytes; const uint8_t* end = tape_bytes + tape_len; bool ok = true;
@@ -152,8 +149,7 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
             std::unique_ptr<uint8_t[]> bpm(new (std::nothrow) uint8_t[nb]); if (!bpm) { ok = false; break; }
             premul_rgba(px, bstr, bpm.get(), bw, bh); CGDataProviderRef dp = CGDataProviderCreateWithData(nullptr, bpm.get(), nb, nullptr); if (!dp) { ok = false; break; }
             CGImageRef im = CGImageCreate(bw, bh, 8, 32, bstr, cs, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big, dp, nullptr, true, kCGRenderingIntentDefault);
-            if (!im) { CGDataProviderRelease(dp); ok = false; break; }
-            CGContextSaveGState(ctx); CGContextTranslateCTM(ctx, v[0], v[1] + v[3]); CGContextScaleCTM(ctx, 1, -1);
+            if (!im) { CGDataProviderRelease(dp); ok = false; break; } CGContextSaveGState(ctx); CGContextTranslateCTM(ctx, v[0], v[1] + v[3]); CGContextScaleCTM(ctx, 1, -1);
             CGContextDrawImage(ctx, CGRectMake(0, 0, v[2], v[3]), im); CGContextRestoreGState(ctx); CGImageRelease(im); CGDataProviderRelease(dp); break; }
         case 29: if (masks.size() >= 16) { ok = false; break; } masks.push_back({st, {{}, 1, {0, CGFloat(v[0]), CGFloat(v[1]), CGFloat(v[2]), CGFloat(v[3])}, st.m, {}}, stk.size()});
             agrad = &masks.back().pt; CGContextBeginTransparencyLayer(ctx, nullptr); CGContextSaveGState(ctx); break;
@@ -167,12 +163,9 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
         }
     }
     if (!masks.empty()) ok = false;
-    if (ok) {
-        if (clip_rects && clip_count > 0) for (size_t i = 0; i < clip_count; ++i)
+    if (ok) { if (clip_rects && clip_count > 0) for (size_t i = 0; i < clip_count; ++i)
             unpremul_rgba(pm.get(), rgba, stride, width, std::max(0, int(std::floor(clip_rects[i].x))), std::max(0, int(std::floor(clip_rects[i].y))),
                           std::min(int(width), int(std::ceil(clip_rects[i].x + clip_rects[i].w))), std::min(int(height), int(std::ceil(clip_rects[i].y + clip_rects[i].h))));
-        else unpremul_rgba(pm.get(), rgba, stride, width, 0, 0, int(width), int(height));
-    }
-    CGPathRelease(path); CGContextRelease(ctx); CGColorSpaceRelease(cs); return ok;
+        else unpremul_rgba(pm.get(), rgba, stride, width, 0, 0, int(width), int(height)); } CGPathRelease(path); CGContextRelease(ctx); CGColorSpaceRelease(cs); return ok;
 }
 #endif

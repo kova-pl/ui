@@ -161,8 +161,7 @@ extern "C" bool kova_pal_render_tape_replay_rgba(uint8_t* rgba, uint32_t width, 
             Paint ink{clamp_c(v + 2), nullptr, {}}; emit_draw(cr, false, ink, st.shadow);
             cairo_restore(cr); cairo_new_path(cr); cairo_append_path(cr, sv); cairo_path_destroy(sv); break; } case 28: {
             uint32_t bw = 0, bh = 0; if (!rd_u32(p, end, bw) || !rd_u32(p, end, bh) || !bw || !bh || bw > uint32_t(INT32_MAX) / 4u || bh > uint32_t(INT32_MAX) || bw > size_t(end - p) / 4u / bh) { ok = false; break; }
-            const uint32_t bsrc_stride = bw * 4u; const size_t nb = size_t(bsrc_stride) * bh; const uint8_t* px = p; p += nb;
-            if (!st.valid || v[2] <= 0 || v[3] <= 0) break;
+            const uint32_t bsrc_stride = bw * 4u; const size_t nb = size_t(bsrc_stride) * bh; const uint8_t* px = p; p += nb; if (!st.valid || v[2] <= 0 || v[3] <= 0) break;
             cairo_surface_t* bs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, int(bw), int(bh));
             uint8_t* bdata = bs ? cairo_image_surface_get_data(bs) : nullptr; const int bstride = bs ? cairo_image_surface_get_stride(bs) : 0;
             if (!bs || cairo_surface_status(bs) != CAIRO_STATUS_SUCCESS || !bdata || bstride < 0 || uint32_t(bstride) < bsrc_stride) { if (bs) cairo_surface_destroy(bs); ok = false; break; }

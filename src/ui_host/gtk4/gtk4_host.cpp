@@ -393,8 +393,7 @@ return text_measurement(id); } _GskRenderNode* gtk4_text_render_node(const Gtk4P
 #endif
 uint32_t Gtk4NativeHost::active_native_window_count() noexcept { return g_gtk4_native_windows.load(std::memory_order_relaxed); } void Gtk4NativeHost::set_scale_factor(float s) { if (!std::isfinite(s) || s <= 0.0f || s > 8.0f) throw std::invalid_argument("invalid GTK4 scale"); impl_->scale_override = s; }
 Gtk4HostError Gtk4NativeHost::open_desktop_window(bool native_req, std::string* reason) { if (impl_->desktop_open.load(std::memory_order_acquire)) (void)close_desktop_window(); if (!native_req) {
-std::unique_lock lk(impl_->owner_ctx_mutex); impl_->owner_tid = std::this_thread::get_id();
-impl_->desktop_native.store(false, std::memory_order_release); impl_->desktop_gen.fetch_add(1, std::memory_order_acq_rel); impl_->desktop_open.store(true, std::memory_order_release);
+std::unique_lock lk(impl_->owner_ctx_mutex); impl_->owner_tid = std::this_thread::get_id(); impl_->desktop_native.store(false, std::memory_order_release); impl_->desktop_gen.fetch_add(1, std::memory_order_acq_rel); impl_->desktop_open.store(true, std::memory_order_release);
 #if defined(KOVA_HAVE_GTK4)
 auto prev_ctx = impl_->detach_owner_ctx_locked();
 #endif
@@ -409,20 +408,17 @@ if (!initialize_native(reason)) return Gtk4HostError::BackendInitFailed; auto lo
 } Gtk4HostError Gtk4NativeHost::close_desktop_window() noexcept {
 std::unique_lock lk(impl_->owner_ctx_mutex); if (!impl_->desktop_open.exchange(false, std::memory_order_acq_rel)) return Gtk4HostError::Inactive; impl_->desktop_gen.fetch_add(1, std::memory_order_acq_rel); impl_->desktop_native.store(false, std::memory_order_release);
 #if defined(KOVA_HAVE_GTK4)
-auto ctx = impl_->detach_owner_ctx_locked(); lk.unlock();
-shutdown_native(); if (ctx) { for (int i = 0; i < 8; ++i) g_main_context_iteration(ctx.get(), FALSE); }
+auto ctx = impl_->detach_owner_ctx_locked(); lk.unlock(); shutdown_native(); if (ctx) { for (int i = 0; i < 8; ++i) g_main_context_iteration(ctx.get(), FALSE); }
 #endif
 return Gtk4HostError::None; } bool Gtk4NativeHost::wake_desktop_loop(uint64_t gen) noexcept {
 std::unique_lock lk(impl_->owner_ctx_mutex); if (!impl_->desktop_open.load(std::memory_order_acquire)) return false; const uint64_t cur = impl_->desktop_gen.load(std::memory_order_acquire); if (gen != 0 && gen != cur) return false; impl_->wake_seq.fetch_add(1, std::memory_order_acq_rel);
 #if defined(KOVA_HAVE_GTK4)
-auto ctx = impl_->acquire_owner_ctx_locked(); lk.unlock();
-if (ctx) g_main_context_wakeup(ctx.get());
+auto ctx = impl_->acquire_owner_ctx_locked(); lk.unlock(); if (ctx) g_main_context_wakeup(ctx.get());
 #endif
 return true; } Gtk4HostError Gtk4NativeHost::pump_desktop_loop([[maybe_unused]] uint32_t max_steps) {
 std::unique_lock lk(impl_->owner_ctx_mutex); if (!impl_->desktop_open.load(std::memory_order_acquire)) return Gtk4HostError::Inactive; if (std::this_thread::get_id() != impl_->owner_tid) return Gtk4HostError::WrongThread;
 #if defined(KOVA_HAVE_GTK4)
-auto ctx = impl_->desktop_native.load() ? impl_->acquire_owner_ctx_locked() : Impl::own_main_context(); lk.unlock();
-if (ctx) { for (uint32_t i = 0; i < max_steps; ++i) { if (!g_main_context_iteration(ctx.get(), FALSE)) break; } }
+auto ctx = impl_->desktop_native.load() ? impl_->acquire_owner_ctx_locked() : Impl::own_main_context(); lk.unlock(); if (ctx) { for (uint32_t i = 0; i < max_steps; ++i) { if (!g_main_context_iteration(ctx.get(), FALSE)) break; } }
 #endif
 return Gtk4HostError::None; } Gtk4HostSnapshot Gtk4NativeHost::desktop_snapshot() const noexcept { Gtk4HostSnapshot s{}; s.native_windows = active_native_window_count(); s.generation = impl_->desktop_gen.load(); s.wake_count = impl_->wake_seq.load();
 s.logical_w = int32_t(std::lround(impl_->view_size.w)); s.logical_h = int32_t(std::lround(impl_->view_size.h)); s.scale = impl_->scale_override > 0.0f ? impl_->scale_override : 1.0f;

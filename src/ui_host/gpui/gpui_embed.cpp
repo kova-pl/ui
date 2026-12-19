@@ -82,9 +82,7 @@ std::string GpuiEmbedSurface::agent_snapshot() const { return scene_read_json([&
 std::string GpuiEmbedSurface::agent_query(std::string_view r) const { return scene_read_json([&](char* b, size_t c) { return kova_scene_agent_query_json(impl_->scene, r.data(), r.size(), b, c); }); }
 std::string GpuiEmbedSurface::agent_act(std::string_view r) { impl_->check_mutation();
 // Agent edits can replace text borrowed by the cached render pass.
-return scene_read_json([&](char* b, size_t c) { const auto n = kova_scene_agent_act_json(impl_->scene, r.data(), r.size(), b, c);
-kova_scene_mark_geometry_dirty(impl_->scene); return n; }); }
-} struct KovaGpuiView { kova::ui_host::GpuiEmbedSurface surface; };
+return scene_read_json([&](char* b, size_t c) { const auto n = kova_scene_agent_act_json(impl_->scene, r.data(), r.size(), b, c); kova_scene_mark_geometry_dirty(impl_->scene); return n; }); } } struct KovaGpuiView { kova::ui_host::GpuiEmbedSurface surface; };
 namespace kova::ui_host { GpuiEmbedSurface& gpui_embed_surface(KovaGpuiView& v) noexcept { return v.surface; } } namespace {
 template <class W> int guarded(KovaGpuiView* v, W work) noexcept { if (!v) return KOVA_GPUI_INVALID; try {
 if constexpr (std::is_same_v<decltype(work(v->surface)), bool>) return work(v->surface) ? KOVA_GPUI_OK : KOVA_GPUI_UNHANDLED;

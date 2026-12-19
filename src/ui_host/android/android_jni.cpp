@@ -32,23 +32,16 @@ jmethodID submit = nullptr, measure = nullptr, editing = nullptr, marked = nullp
 jmethodID await = nullptr, cancel = nullptr, run_on_ui = nullptr; ~Binding() { if (!vm) return;
 try { Env e(vm); if (view) e->DeleteGlobalRef(view); if (measurer) e->DeleteGlobalRef(measurer); } catch (...) {} } };
 struct UiCallback { const std::function<void()>* dispatch = nullptr; std::exception_ptr failure; }; struct GpuBufferRelease {
-JavaVM* vm = nullptr; std::atomic<jobject> callback{nullptr};
-bool has_callback() const noexcept { return callback.load(std::memory_order_acquire) != nullptr; }
-void release_ref(JNIEnv* env = nullptr) noexcept { const auto cb = callback.exchange(nullptr, std::memory_order_acq_rel); if (!cb) return;
-if (env) { env->DeleteGlobalRef(cb); return; } if (!vm) return; try { Env e(vm); e->DeleteGlobalRef(cb); } catch (...) {} }
-void complete() noexcept { const auto cb = callback.exchange(nullptr, std::memory_order_acq_rel); if (!cb || !vm) return; try { Env e(vm);
-try { const LocalRef cls(e, required(e, e->FindClass("java/lang/Runnable"))); e->CallVoidMethod(cb, required(e, e->GetMethodID(cls, "run", "()V")));
-if (e->ExceptionCheck()) e->ExceptionClear(); } catch (...) { if (e->ExceptionCheck()) e->ExceptionClear(); } e->DeleteGlobalRef(cb); } catch (...) {} }
-~GpuBufferRelease() { release_ref(); } }; struct GpuControl {
+JavaVM* vm = nullptr; std::atomic<jobject> callback{nullptr}; bool has_callback() const noexcept { return callback.load(std::memory_order_acquire) != nullptr; }
+void release_ref(JNIEnv* env = nullptr) noexcept { const auto cb = callback.exchange(nullptr, std::memory_order_acq_rel); if (!cb) return; if (env) { env->DeleteGlobalRef(cb); return; } if (!vm) return; try { Env e(vm); e->DeleteGlobalRef(cb); } catch (...) {} }
+void complete() noexcept { const auto cb = callback.exchange(nullptr, std::memory_order_acq_rel); if (!cb || !vm) return; try { Env e(vm); try { const LocalRef cls(e, required(e, e->FindClass("java/lang/Runnable"))); e->CallVoidMethod(cb, required(e, e->GetMethodID(cls, "run", "()V")));
+if (e->ExceptionCheck()) e->ExceptionClear(); } catch (...) { if (e->ExceptionCheck()) e->ExceptionClear(); } e->DeleteGlobalRef(cb); } catch (...) {} } ~GpuBufferRelease() { release_ref(); } }; struct GpuControl {
 JavaVM* vm = nullptr; ASurfaceControl* control = nullptr; std::mutex mutex; std::deque<std::shared_ptr<GpuBufferRelease>> pending; bool destroyed = false;
 ~GpuControl() { if (control) { if (__builtin_available(android 29, *)) ASurfaceControl_release(control); } } }; using GpuControlHandle = std::shared_ptr<GpuControl>;
 GpuControlHandle gpu_control(jlong h) { auto* p = reinterpret_cast<GpuControlHandle*>(h); return p ? *p : GpuControlHandle{}; }
-void wait_fence(int fence) noexcept { pollfd pfd{fence, POLLIN, 0}; while (poll(&pfd, 1, -1) < 0 && errno == EINTR) {} close(fence); }
-void complete_after_release(int fence, std::vector<std::shared_ptr<GpuBufferRelease>> rels) {
-const bool any = std::any_of(rels.begin(), rels.end(), [](const auto& r) { return r && r->has_callback(); });
-if (!any) { if (fence >= 0) close(fence); return; }
-const auto finish = [rels = std::move(rels)] { for (const auto& r : rels) if (r) r->complete(); }; if (fence < 0) { finish(); return; }
-try { std::thread([fence, finish] { wait_fence(fence); finish(); }).detach(); } catch (...) { wait_fence(fence); finish(); } }
+void wait_fence(int fence) noexcept { pollfd pfd{fence, POLLIN, 0}; while (poll(&pfd, 1, -1) < 0 && errno == EINTR) {} close(fence); } void complete_after_release(int fence, std::vector<std::shared_ptr<GpuBufferRelease>> rels) {
+const bool any = std::any_of(rels.begin(), rels.end(), [](const auto& r) { return r && r->has_callback(); }); if (!any) { if (fence >= 0) close(fence); return; }
+const auto finish = [rels = std::move(rels)] { for (const auto& r : rels) if (r) r->complete(); }; if (fence < 0) { finish(); return; } try { std::thread([fence, finish] { wait_fence(fence); finish(); }).detach(); } catch (...) { wait_fence(fence); finish(); } }
 struct PresentCompletion { GpuControlHandle state; std::shared_ptr<GpuBufferRelease> previous; };
 struct DestroyCompletion { GpuControlHandle state; std::vector<std::shared_ptr<GpuBufferRelease>> pending; };
 void present_complete(void* ctx, ASurfaceTransactionStats* stats) { std::unique_ptr<PresentCompletion> c(static_cast<PresentCompletion*>(ctx));
@@ -94,8 +87,7 @@ if (!data || size < 0) throw std::invalid_argument("MountBatch requires a direct
 const kova::ui_host::LocalRef cls(env, kova::ui_host::required(env, env->GetObjectClass(view)));
 const auto mid = kova::ui_host::method(env, cls, "submitKovaFrame", "(Ljava/nio/ByteBuffer;)V"); kova::ui_host::AndroidNativeHost host({
 .submit = [&](auto bytes) { kova::ui_host::submit(env, view, mid, bytes); }, .measure = [](auto, auto, auto, auto) { return kova::ui::ShapedText{}; }, });
-host.apply(kova::ui::MountBatch({data, static_cast<size_t>(size)})); } catch (const std::exception& err) {
-if (const kova::ui_host::LocalRef cls(env, env->FindClass("java/lang/IllegalArgumentException")); cls) env->ThrowNew(cls, err.what()); } }
+host.apply(kova::ui::MountBatch({data, static_cast<size_t>(size)})); } catch (const std::exception& err) { if (const kova::ui_host::LocalRef cls(env, env->FindClass("java/lang/IllegalArgumentException")); cls) env->ThrowNew(cls, err.what()); } }
 extern "C" JNIEXPORT jlong JNICALL Java_org_kova_ui_KovaGpuView_nativeCreateControl(JNIEnv* env, jobject, jobject surface) { using namespace kova::ui_host;
 if (__builtin_available(android 29, *)) { auto* win = ANativeWindow_fromSurface(env, surface); if (!win) return 0;
 auto* ctrl = ASurfaceControl_createFromWindow(win, "Kova GpuView"); ANativeWindow_release(win); if (!ctrl) return 0; JavaVM* vm = nullptr;
@@ -114,22 +106,16 @@ auto* hw = AHardwareBuffer_fromHardwareBuffer(env, buffer); if (!hw) return JNI_
 if (!d.width || !d.height || d.width > INT32_MAX || d.height > INT32_MAX || !(d.usage & AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE)) return JNI_FALSE;
 const int fd = fence < 0 ? -1 : dup(fence); if (fence >= 0 && fd < 0) return JNI_FALSE; auto* tx = ASurfaceTransaction_create();
 if (!tx) { if (fd >= 0) close(fd); return JNI_FALSE; } auto rel = std::make_shared<GpuBufferRelease>(); rel->vm = st->vm; if (released) {
-const auto ref = env->NewGlobalRef(released); if (!ref) { if (fd >= 0) close(fd); ASurfaceTransaction_delete(tx); return JNI_FALSE; }
-rel->callback.store(ref, std::memory_order_release); } {
-const std::lock_guard lk(st->mutex); if (st->destroyed) { if (fd >= 0) close(fd); rel->release_ref(env);
-ASurfaceTransaction_delete(tx); return JNI_FALSE; } auto prev = st->pending.empty() ? nullptr : st->pending.back();
-auto pc = std::make_unique<PresentCompletion>(PresentCompletion{st, std::move(prev)}); st->pending.push_back(rel);
+const auto ref = env->NewGlobalRef(released); if (!ref) { if (fd >= 0) close(fd); ASurfaceTransaction_delete(tx); return JNI_FALSE; } rel->callback.store(ref, std::memory_order_release); } { const std::lock_guard lk(st->mutex); if (st->destroyed) { if (fd >= 0) close(fd); rel->release_ref(env);
+ASurfaceTransaction_delete(tx); return JNI_FALSE; } auto prev = st->pending.empty() ? nullptr : st->pending.back(); auto pc = std::make_unique<PresentCompletion>(PresentCompletion{st, std::move(prev)}); st->pending.push_back(rel);
 ASurfaceTransaction_setGeometry(tx, st->control, ARect{0, 0, int32_t(d.width), int32_t(d.height)}, ARect{0, 0, width, height}, 0);
 ASurfaceTransaction_setBuffer(tx, st->control, hw, fd); ASurfaceTransaction_setVisibility(tx, st->control, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
-ASurfaceTransaction_setOnComplete(tx, pc.release(), present_complete); ASurfaceTransaction_apply(tx); } ASurfaceTransaction_delete(tx);
-return JNI_TRUE; } return JNI_FALSE; }
+ASurfaceTransaction_setOnComplete(tx, pc.release(), present_complete); ASurfaceTransaction_apply(tx); } ASurfaceTransaction_delete(tx); return JNI_TRUE; } return JNI_FALSE; }
 extern "C" JNIEXPORT jbyteArray JNICALL Java_org_kova_ui_KovaView_nativeAccessibilityTreeJson(JNIEnv* env, jobject, jlong host_ptr) {
 auto* h = reinterpret_cast<kova::ui_host::AndroidNativeHost*>(host_ptr); return h ? kova::ui_host::utf8(env, h->accessibility_tree_json()) : nullptr; }
 extern "C" JNIEXPORT jbyteArray JNICALL Java_org_kova_ui_KovaView_nativeVirtualAxSubtree(JNIEnv* env, jobject, jlong host_ptr, jint node_id) {
 auto* h = reinterpret_cast<kova::ui_host::AndroidNativeHost*>(host_ptr); if (!h) return nullptr;
 const auto kids = h->virtual_ax_children(static_cast<kova::ui::NodeId>(node_id)); std::string out;
 for (const auto& k : kids) { const auto& d = k.descriptor; out += d.stable_key; out.push_back('\t'); out += std::to_string(uint32_t(d.role)); out.push_back('\t');
-out += d.label; out.push_back('\t'); out += d.value; out.push_back('\t'); out += std::to_string(int(d.bounds_in_surface.x)); out.push_back('\t');
-out += std::to_string(int(d.bounds_in_surface.y)); out.push_back('\t'); out += std::to_string(int(d.bounds_in_surface.w)); out.push_back('\t');
-out += std::to_string(int(d.bounds_in_surface.h)); out.push_back('\t'); out += std::to_string(d.metadata.heading_level.value_or(0)); out.push_back('\n'); }
-return kova::ui_host::utf8(env, out); }
+out += d.label; out.push_back('\t'); out += d.value; out.push_back('\t'); out += std::to_string(int(d.bounds_in_surface.x)); out.push_back('\t'); out += std::to_string(int(d.bounds_in_surface.y)); out.push_back('\t'); out += std::to_string(int(d.bounds_in_surface.w)); out.push_back('\t');
+out += std::to_string(int(d.bounds_in_surface.h)); out.push_back('\t'); out += std::to_string(d.metadata.heading_level.value_or(0)); out.push_back('\n'); } return kova::ui_host::utf8(env, out); }

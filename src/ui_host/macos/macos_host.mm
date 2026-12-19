@@ -359,8 +359,7 @@ state_->win_del.onEvent = nil; state_->win_del = nil; state_->human_editing = fa
 bool MacOsNativeHost::window_open() const noexcept { return state_->win_open.load(); }
 uint64_t MacOsNativeHost::window_generation() const noexcept { return state_->live_gen->load(); }
 bool MacOsNativeHost::wake_async(uint64_t exp) noexcept { if (!state_->win_open.load()) { ++state_->stale_wakes; return false; }
-const uint64_t cur = state_->live_gen->load(); if (exp && exp != cur) { ++state_->stale_wakes; return false; }
-if (state_->wake_queued.exchange(true)) return true; std::weak_ptr<State*> weak_st = state_->alive;
+const uint64_t cur = state_->live_gen->load(); if (exp && exp != cur) { ++state_->stale_wakes; return false; } if (state_->wake_queued.exchange(true)) return true; std::weak_ptr<State*> weak_st = state_->alive;
 CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{ auto guard = weak_st.lock(); if (!guard || !*guard) return; State* st = *guard; if (st->live_gen->load() != cur || !st->win_open.load()) { ++st->stale_wakes; return; } st->wake_queued.store(false); st->push_ev({MacOsEventKind::Wake, cur}); });
 CFRunLoopWakeUp(CFRunLoopGetMain()); return true; }
 void MacOsNativeHost::set_menu_items(std::span<const MacOsMenuItem> items) { require_main_thread(); state_->menu_items.assign(items.begin(), items.end());
