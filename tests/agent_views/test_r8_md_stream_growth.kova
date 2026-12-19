@@ -1,0 +1,395 @@
+//! Regression & growth-trend test suite for `KovaStreamMarkdown` (R8 PR-04):
+//! Uses the pure-Kova parser directly without native PAL link dependencies.
+//! Covers:
+//! 1. 8 / 16 / 32 KiB single-line streaming in 4-byte chunks across pure-feed,
+//!    periodic-preview, and per-chunk-preview workloads.
+//! 2. 1-byte UTF-8 streaming invariance across CJK and 4-byte Emoji.
+//! 3. Long code fences & super-long single-line code sealing and live preview.
+//! 4. Repeated `blocks()` reads, observable `block_count()`/`immutable_block_count()`
+//!    consistency, and stable logical `block_id` on unsealed paragraphs.
+//! 5. Repeated `[1` and `$a` inline sequences matching cold-start full parse.
+//! 6. Unclosed display math (`$$`) and unclosed code fence `finalize()` behavior.
+//! 7. 120-line code fence honoring `MAX_ACTIVE_FENCE_LINES == 48`.
+
+import std.bytes.{Bytes}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len}
+import std.time.{Instant}
+import x.ui.agent_views.md_stream.{KovaStreamMarkdown, MAX_ACTIVE_FENCE_LINES}
+import x.ui.surfaces.rich_doc_model.{RichDocBlock}
+import x.ui.surfaces.types.{InlineEmbedKind}
+
+fn embed_kind_tag(k: InlineEmbedKind) -> u8 {
+    return match k {
+        .AtomicChip => 1,
+        .CitationPill => 2,
+        .PasteFoldChip => 3,
+        .InlineBadge => 4,
+        .MathInlineFallback => 5,
+    }
+}
+
+fn assert_blocks_match_full(actual: []RichDocBlock, expected: []RichDocBlock) -> void {
+    assert_eq(actual.len(), expected.len())
+    let mut i: i64 = 0
+    while i < actual.len() {
+        assert_eq(actual[i].text, expected[i].text)
+        assert_eq(actual[i].immutable, expected[i].immutable)
+        assert_eq(actual[i].embeds.len(), expected[i].embeds.len())
+        let mut ei: i64 = 0
+        while ei < actual[i].embeds.len() {
+            let ae = actual[i].embeds.index_get(ei)
+            let ee = expected[i].embeds.index_get(ei)
+            assert_eq(embed_kind_tag(ae.kind), embed_kind_tag(ee.kind))
+            assert_eq(ae.byte_offset, ee.byte_offset)
+            assert_eq(ae.label, ee.label)
+            assert_eq(ae.target_ref, ee.target_ref)
+            ei = ei + 1
+        }
+        i = i + 1
+    }
+}
+
+fn repeat_pattern(pat: String, count: i64) -> String {
+    let plen = byte_len(pat)
+    let mut buf = Bytes.try_with_capacity(plen * count + 16) catch {
+        assert_msg(false, "repeat_pattern alloc failed")
+        return ""
+    }
+    let mut i: i64 = 0
+    while i < count {
+        let mut k: i64 = 0
+        while k < plen {
+            buf.push_byte(builtin.lossy_to[u8](byte_at(pat, k))) catch {}
+            k = k + 1
+        }
+        i = i + 1
+    }
+    let out = buf.to_str() catch { "" }
+    buf.drop()
+    return out
+}
+
+fn feed_chunked_bytes(
+    parser: KovaStreamMarkdown,
+    src_bytes: []u8,
+    chunk_size: i64,
+    read_every: i64,
+) -> i64 {
+    let total = src_bytes.len()
+    let mut pos: i64 = 0
+    let mut chunks: i64 = 0
+    let mut reads: i64 = 0
+    while pos < total {
+        let end = if pos + chunk_size <= total { pos + chunk_size } else { total }
+        parser.feed_slice(src_bytes[pos..end])
+        chunks = chunks + 1
+        if read_every > 0 && (chunks % read_every) == 0 {
+            let blks = parser.blocks()
+            assert_eq(parser.block_count(), blks.len())
+            reads = reads + 1
+        }
+        pos = end
+    }
+    return reads
+}
+
+fn measure_single_line_workload(target_bytes: i64, read_every: i64) -> i64 {
+    let unit = "abcd"
+    let reps = target_bytes / 4
+    let line = repeat_pattern(unit, reps)
+    assert_eq(byte_len(line), target_bytes)
+
+    let raw = Bytes.from_str(line) catch {
+        assert_msg(false, "Bytes.from_str failed")
+        return 0
+    }
+    let sl = raw.as_slice()
+
+    let p = KovaStreamMarkdown.create(14.0, 13.0)
+    defer p.destroy()
+
+    let start = Instant.now()
+    let _ = feed_chunked_bytes(p, sl, 4, read_every)
+    p.finalize()
+    let elapsed_us = start.elapsed_ns() / 1000
+
+    let blks = p.blocks()
+    let bsl = blks.as_slice()
+    assert_eq(bsl.len(), 1)
+    assert_eq(p.block_count(), 1)
+    assert_eq(p.immutable_block_count(), 1)
+    assert_eq(byte_len(bsl[0].text), target_bytes)
+    assert_eq(bsl[0].text, line)
+    assert_eq(bsl[0].immutable, true)
+    assert_eq(p.carry_len(), 0)
+    return elapsed_us
+}
+
+fn test_single_line_4b_growth_workloads() -> void {
+    // Pure feed workload: 8 KiB, 16 KiB, 32 KiB in 4-byte chunks
+    let pure_8k = measure_single_line_workload(8192, 0)
+    let pure_16k = measure_single_line_workload(16384, 0)
+    let pure_32k = measure_single_line_workload(32768, 0)
+
+    // Periodic preview read workload: read blocks() every 128 chunks (512 bytes)
+    let periodic_8k = measure_single_line_workload(8192, 128)
+    let periodic_16k = measure_single_line_workload(16384, 128)
+    let periodic_32k = measure_single_line_workload(32768, 128)
+
+    // Per-chunk preview read workload: read blocks() on every 4-byte chunk
+    let per_chunk_1k = measure_single_line_workload(1024, 1)
+
+    println(
+        "r8_md_stream_growth pure_feed_us(8k/16k/32k)=" +
+        fmt_i64(pure_8k) + "/" + fmt_i64(pure_16k) + "/" + fmt_i64(pure_32k) +
+        " periodic_us(8k/16k/32k)=" +
+        fmt_i64(periodic_8k) + "/" + fmt_i64(periodic_16k) + "/" + fmt_i64(periodic_32k) +
+        " per_chunk_1k_us=" + fmt_i64(per_chunk_1k),
+    )
+}
+
+fn test_utf8_1byte_cjk_emoji_invariance() -> void {
+    let doc = "# 中文流式测试 🚀🔥\n\n" +
+        "逐字节切分多字节中文与表情符号：你好世界 🌍✨，行内引用 [1.2] 与公式 $a+b=c$。\n\n" +
+        "```kova\nlet msg = \"你好🚀\"\n```\n"
+
+    let p_full = KovaStreamMarkdown.create(14.0, 13.0)
+    defer p_full.destroy()
+    p_full.feed_str(doc)
+    p_full.finalize()
+    let expected = p_full.blocks()
+
+    let raw = Bytes.from_str(doc) catch {
+        assert_msg(false, "utf8 Bytes.from_str failed")
+        return
+    }
+    let sl = raw.as_slice()
+
+    let p_1b = KovaStreamMarkdown.create(14.0, 13.0)
+    defer p_1b.destroy()
+    let mut i: i64 = 0
+    while i < sl.len() {
+        p_1b.feed_slice(sl[i..i + 1])
+        i = i + 1
+    }
+    assert_eq(p_1b.carry_len(), 0)
+    p_1b.finalize()
+
+    let actual = p_1b.blocks()
+    assert_blocks_match_full(actual.as_slice(), expected.as_slice())
+    assert_eq(p_1b.block_count(), actual.len())
+    assert_eq(p_1b.immutable_block_count(), actual.len())
+}
+
+fn test_long_code_fence_and_super_long_code_line() -> void {
+    let long_code = repeat_pattern("let_x_1234_", 1024) // 11,264 bytes single code line
+    let doc = "```kova\n" + long_code + "\nlet tail = 42\n```\n"
+
+    let p_full = KovaStreamMarkdown.create(14.0, 13.0)
+    defer p_full.destroy()
+    p_full.feed_str(doc)
+    p_full.finalize()
+    let expected = p_full.blocks()
+
+    let raw = Bytes.from_str(doc) catch {
+        assert_msg(false, "code fence Bytes.from_str failed")
+        return
+    }
+    let sl = raw.as_slice()
+
+    let p = KovaStreamMarkdown.create(14.0, 13.0)
+    defer p.destroy()
+
+    let mid = sl.len() / 2
+    let _ = feed_chunked_bytes(p, sl[0..mid], 4, 0)
+    let mid_blks = p.blocks()
+    let mid_sl = mid_blks.as_slice()
+    assert_eq(mid_sl.len(), 1)
+    assert_eq(p.block_count(), 1)
+    assert_eq(p.immutable_block_count(), 0)
+    assert_eq(mid_sl[0].immutable, false)
+    let mid_bid = mid_sl[0].block_id
+
+    let _ = feed_chunked_bytes(p, sl[mid..sl.len()], 4, 0)
+    p.finalize()
+    let final_blks = p.blocks()
+    let final_sl = final_blks.as_slice()
+    assert_blocks_match_full(final_sl, expected.as_slice())
+    assert_eq(final_sl[0].block_id, mid_bid)
+    assert_eq(p.immutable_block_count(), final_sl.len())
+}
+
+fn test_repeated_blocks_reads_and_stable_block_id() -> void {
+    let p = KovaStreamMarkdown.create(14.0, 13.0)
+    defer p.destroy()
+
+    p.feed_str("hello")
+    assert_eq(p.block_count(), 1)
+    assert_eq(p.immutable_block_count(), 0)
+
+    let b1 = p.blocks()
+    let s1 = b1.as_slice()
+    assert_eq(s1.len(), 1)
+    assert_eq(s1[0].text, "hello")
+    assert_eq(s1[0].immutable, false)
+    let bid = s1[0].block_id
+
+    // Consecutive read without new feed must remain identical
+    let b1_again = p.blocks()
+    let s1_again = b1_again.as_slice()
+    assert_eq(s1_again.len(), 1)
+    assert_eq(s1_again[0].text, "hello")
+    assert_eq(s1_again[0].block_id, bid)
+
+    // Append partial line without newline
+    p.feed_str(" world [1]")
+    assert_eq(p.block_count(), 1)
+    let b2 = p.blocks()
+    let s2 = b2.as_slice()
+    assert_eq(s2.len(), 1)
+    assert_eq(s2[0].block_id, bid)
+    assert_eq(s2[0].text, "hello world ")
+    assert_eq(s2[0].embeds.len(), 1)
+    assert_eq(s2[0].immutable, false)
+
+    // Complete line and add second line in same paragraph
+    p.feed_str("\nline2")
+    assert_eq(p.block_count(), 1)
+    let b3 = p.blocks()
+    let s3 = b3.as_slice()
+    assert_eq(s3.len(), 1)
+    assert_eq(s3[0].block_id, bid)
+    assert_eq(s3[0].text, "hello world  line2")
+    assert_eq(s3[0].immutable, false)
+
+    // Seal via blank line: block_id stays stable and becomes immutable
+    p.feed_str("\n\n")
+    assert_eq(p.block_count(), 1)
+    assert_eq(p.immutable_block_count(), 1)
+    let b4 = p.blocks()
+    let s4 = b4.as_slice()
+    assert_eq(s4.len(), 1)
+    assert_eq(s4[0].block_id, bid)
+    assert_eq(s4[0].immutable, true)
+
+    p.finalize()
+    assert_eq(p.block_count(), 1)
+    assert_eq(p.immutable_block_count(), 1)
+}
+
+fn test_repeated_cite_and_math_sequences() -> void {
+    // 1. Repeated `[1` sequence: must match cold-start full parse
+    let cite_seq = repeat_pattern("[1", 512)
+    let p_cite_full = KovaStreamMarkdown.create(14.0, 13.0)
+    defer p_cite_full.destroy()
+    p_cite_full.feed_str(cite_seq)
+    p_cite_full.finalize()
+    let cite_expected = p_cite_full.blocks()
+
+    let cite_raw = Bytes.from_str(cite_seq) catch { assert_msg(false, "cite bytes"); return }
+    let p_cite_stream = KovaStreamMarkdown.create(14.0, 13.0)
+    defer p_cite_stream.destroy()
+    let _ = feed_chunked_bytes(p_cite_stream, cite_raw.as_slice(), 4, 64)
+    p_cite_stream.finalize()
+    let cite_actual = p_cite_stream.blocks()
+    let cite_sl = cite_actual.as_slice()
+    assert_blocks_match_full(cite_sl, cite_expected.as_slice())
+    assert_eq(cite_sl[0].embeds.len(), 0)
+
+    // 2. Repeated `$a` sequence: pairs of `$a$` parse as inline math embeds, matching cold-start
+    let math_seq = repeat_pattern("$a", 512)
+    let p_math_full = KovaStreamMarkdown.create(14.0, 13.0)
+    defer p_math_full.destroy()
+    p_math_full.feed_str(math_seq)
+    p_math_full.finalize()
+    let math_expected = p_math_full.blocks()
+
+    let math_raw = Bytes.from_str(math_seq) catch { assert_msg(false, "math bytes"); return }
+    let p_math_stream = KovaStreamMarkdown.create(14.0, 13.0)
+    defer p_math_stream.destroy()
+    let _ = feed_chunked_bytes(p_math_stream, math_raw.as_slice(), 4, 64)
+    p_math_stream.finalize()
+    let math_actual = p_math_stream.blocks()
+    let math_sl = math_actual.as_slice()
+    assert_blocks_match_full(math_sl, math_expected.as_slice())
+    assert_msg(math_sl[0].embeds.len() > 0, "$a repeated sequence produces paired inline math embeds")
+}
+
+fn test_unclosed_math_and_fence_finalize() -> void {
+    // Unclosed display math block
+    let p_math = KovaStreamMarkdown.create(14.0, 13.0)
+    defer p_math.destroy()
+    p_math.feed_str("$$\nx^2 + y^2 = z^2")
+    p_math.finalize()
+    let m_blks = p_math.blocks()
+    let m_sl = m_blks.as_slice()
+    assert_eq(m_sl.len(), 1)
+    assert_eq(p_math.block_count(), 1)
+    assert_eq(p_math.immutable_block_count(), 1)
+    assert_eq(m_sl[0].text, "x^2 + y^2 = z^2")
+    assert_eq(m_sl[0].immutable, true)
+
+    // Unclosed code fence with trailing partial line (no trailing newline)
+    let p_fence = KovaStreamMarkdown.create(14.0, 13.0)
+    defer p_fence.destroy()
+    p_fence.feed_str("```kova\nlet a = 1\nlet b = 2")
+    assert_eq(p_fence.block_count(), 1)
+    assert_eq(p_fence.immutable_block_count(), 0)
+    let preview = p_fence.blocks()
+    let prev_sl = preview.as_slice()
+    assert_eq(prev_sl.len(), 1)
+    assert_eq(prev_sl[0].text, "let a = 1\nlet b = 2")
+    assert_eq(prev_sl[0].immutable, false)
+
+    p_fence.finalize()
+    let sealed = p_fence.blocks()
+    let seal_sl = sealed.as_slice()
+    assert_eq(seal_sl.len(), 1)
+    assert_eq(p_fence.block_count(), 1)
+    assert_eq(p_fence.immutable_block_count(), 1)
+    assert_eq(seal_sl[0].text, "let a = 1\nlet b = 2")
+    assert_eq(seal_sl[0].immutable, true)
+}
+
+fn test_120_line_code_fence_48_line_sealing_contract() -> void {
+    assert_eq(MAX_ACTIVE_FENCE_LINES, 48)
+    let p = KovaStreamMarkdown.create(14.0, 13.0)
+    defer p.destroy()
+
+    p.feed_str("# Fence Contract\n\n```kova\n")
+    let mut ln: i64 = 0
+    while ln < 120 {
+        p.feed_str("let row_" + fmt_i64(ln) + " = " + fmt_i64(ln) + "\n")
+        ln = ln + 1
+    }
+
+    // 1 heading + 2 sealed 48-line blocks + 1 active 24-line tail = 4 blocks
+    assert_eq(p.immutable_block_count(), 3)
+    assert_eq(p.block_count(), 4)
+    let mid_blks = p.blocks()
+    let mid_sl = mid_blks.as_slice()
+    assert_eq(mid_sl.len(), 4)
+    assert_eq(mid_sl[0].immutable, true)
+    assert_eq(mid_sl[1].immutable, true)
+    assert_eq(mid_sl[2].immutable, true)
+    assert_eq(mid_sl[3].immutable, false)
+
+    p.feed_str("```\n")
+    p.finalize()
+    let end_blks = p.blocks()
+    assert_eq(end_blks.len(), 4)
+    assert_eq(p.block_count(), 4)
+    assert_eq(p.immutable_block_count(), 4)
+}
+
+fn main() -> void {
+    test_single_line_4b_growth_workloads()
+    test_utf8_1byte_cjk_emoji_invariance()
+    test_long_code_fence_and_super_long_code_line()
+    test_repeated_blocks_reads_and_stable_block_id()
+    test_repeated_cite_and_math_sequences()
+    test_unclosed_math_and_fence_finalize()
+    test_120_line_code_fence_48_line_sealing_contract()
+    println("test_r8_md_stream_growth PASS")
+}

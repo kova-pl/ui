@@ -236,7 +236,7 @@ fn mds_build_inline_rich_block(
 struct KovaStreamMarkdownInner {
     carry: Vec[u8],
     blocks_v: Vec[RichDocBlock],
-    line_buf: String,
+    line_buf: Bytes,
     fence_lang: String,
     fence_acc: String,
     math_acc: String,
@@ -251,6 +251,7 @@ struct KovaStreamMarkdownInner {
     thinking_slot_key: u64,
     thinking_lines: u64,
     revision: u64,
+    preview_dirty: bool,
 }
 
 impl KovaStreamMarkdownInner {
@@ -267,6 +268,37 @@ impl KovaStreamMarkdownInner {
         }
         return (false, true, 0, 0)
     }
+    fn line_buf_trimmed_len(self) -> i64 {
+        let n = self.line_buf.len()
+        if n <= 0 { return 0 }
+        let last = self.line_buf.at(n - 1) ?? 0
+        return if last == 13 { n - 1 } else { n }
+    }
+
+    fn line_buf_to_str(self) -> String {
+        if self.line_buf.len() <= 0 { return "" }
+        return self.line_buf.to_str() catch { "" }
+    }
+
+    fn visible_block_count(self) -> i64 {
+        let n = self.blocks_v.len()
+        if !self.preview_dirty { return n }
+        let (has_tail, tail_imm, _, tail_kind) = self.tail_meta()
+        if self.mode == 0 {
+            if byte_len(self.para_acc) > 0 || self.line_buf_trimmed_len() > 0 {
+                return if has_tail && !tail_imm && tail_kind == 1 { n } else { n + 1 }
+            }
+            return n
+        }
+        if self.mode == 1 {
+            if byte_len(self.fence_acc) > 0 || self.fence_lines > 0 || self.line_buf.len() > 0 {
+                return if has_tail && !tail_imm && tail_kind == 2 { n } else { n + 1 }
+            }
+            return n
+        }
+        return n
+    }
+
     fn count_immutable(self) -> i64 {
         let mut cnt: i64 = 0
         let mut i: i64 = 0
@@ -327,10 +359,11 @@ impl KovaStreamMarkdown {
         let p = unsafe {
             let raw = ptr.from_addr[*mut KovaStreamMarkdownInner](builtin.lossy_to[usize](slot))
             if slot != 0 {
+                let line_buf = Bytes.try_with_capacity(128) catch { Bytes.new() }
                 *raw = KovaStreamMarkdownInner {
                     carry: Vec[u8].with_capacity(4),
                     blocks_v: Vec[RichDocBlock].new(),
-                    line_buf: "",
+                    line_buf: move line_buf,
                     fence_lang: "",
                     fence_acc: "",
                     math_acc: "",
@@ -345,6 +378,7 @@ impl KovaStreamMarkdown {
                     thinking_slot_key: 0,
                     thinking_lines: 0,
                     revision: 0,
+                    preview_dirty: false,
                 }
             }
             raw
@@ -388,12 +422,15 @@ impl KovaStreamMarkdown {
 
     pub fn blocks(self) -> Vec[RichDocBlock] {
         if builtin.addr(self.ptr) == 0 { return Vec[RichDocBlock].new() }
-        return unsafe { (*self.ptr).clone_blocks() }
+        return unsafe {
+            (*self.ptr).sync_preview_if_dirty()
+            (*self.ptr).clone_blocks()
+        }
     }
 
     pub fn block_count(self) -> i64 {
         if builtin.addr(self.ptr) == 0 { return 0 }
-        return unsafe { (*self.ptr).blocks_v.len() }
+        return unsafe { (*self.ptr).visible_block_count() }
     }
 
     pub fn carry_len(self) -> u8 {
@@ -438,7 +475,10 @@ impl KovaStreamMarkdownInner {
     fn flush_paragraph(mut self, seal: bool) -> void {
         let para_acc = self.para_acc
         if byte_len(para_acc) == 0 {
-            if seal { self.drop_unsealed_tail() }
+            if seal {
+                self.drop_unsealed_tail()
+                self.preview_dirty = false
+            }
             return
         }
         let rev = self.bump_rev()
@@ -457,6 +497,7 @@ impl KovaStreamMarkdownInner {
         self.replace_or_push_tail(move blk, reuse_tail)
         if seal {
             self.para_acc = ""
+            self.preview_dirty = false
         }
     }
 
@@ -465,8 +506,12 @@ impl KovaStreamMarkdownInner {
         let fence_lines = builtin.lossy_to[u32](self.fence_lines)
         let (has_tail, tail_imm, tail_bid, tail_kind) = self.tail_meta()
         if seal && byte_len(fence_acc) == 0 && fence_lines == 0 && has_tail {
-            if tail_imm { return }
+            if tail_imm {
+                self.preview_dirty = false
+                return
+            }
             self.drop_unsealed_tail()
+            self.preview_dirty = false
             return
         }
         let rev = self.bump_rev()
@@ -481,6 +526,7 @@ impl KovaStreamMarkdownInner {
         if seal {
             self.fence_acc = ""
             self.fence_lines = 0
+            self.preview_dirty = false
         }
     }
 
@@ -505,7 +551,7 @@ impl KovaStreamMarkdownInner {
             if next_fl >= MAX_ACTIVE_FENCE_LINES {
                 self.sync_active_fence(true)
             } else {
-                self.sync_active_fence(false)
+                self.preview_dirty = true
             }
             return
         }
@@ -682,19 +728,27 @@ impl KovaStreamMarkdownInner {
 
         let cur_p = self.para_acc
         self.para_acc = if byte_len(cur_p) > 0 { cur_p + " " + line } else { line }
-        self.flush_paragraph(false)
+        self.preview_dirty = true
     }
 
-    fn refresh_live_partial_line(mut self) -> void {
-        let line_buf = self.line_buf
-        if byte_len(line_buf) == 0 { return }
+    fn sync_preview_if_dirty(mut self) -> void {
+        if !self.preview_dirty { return }
+        self.preview_dirty = false
         let mode = self.mode
+        let has_partial = self.line_buf.len() > 0
         if mode == 0 {
             let saved = self.para_acc
+            if !has_partial {
+                if byte_len(saved) > 0 {
+                    self.flush_paragraph(false)
+                }
+                return
+            }
+            let partial = mds_trim_cr(self.line_buf_to_str())
             let preview = if byte_len(saved) > 0 {
-                saved + " " + mds_trim_cr(line_buf)
+                saved + " " + partial
             } else {
-                mds_trim_cr(line_buf)
+                partial
             }
             if byte_len(preview) > 0 {
                 self.para_acc = preview
@@ -703,7 +757,14 @@ impl KovaStreamMarkdownInner {
             }
         } else if mode == 1 {
             let saved_f = self.fence_acc
-            let preview_f = if byte_len(saved_f) > 0 { saved_f + "\n" + mds_trim_cr(line_buf) } else { mds_trim_cr(line_buf) }
+            if !has_partial {
+                if byte_len(saved_f) > 0 || self.fence_lines > 0 {
+                    self.sync_active_fence(false)
+                }
+                return
+            }
+            let partial_f = mds_trim_cr(self.line_buf_to_str())
+            let preview_f = if byte_len(saved_f) > 0 { saved_f + "\n" + partial_f } else { partial_f }
             self.fence_acc = preview_f
             self.sync_active_fence(false)
             self.fence_acc = saved_f
@@ -722,26 +783,21 @@ impl KovaStreamMarkdownInner {
         }
         if valid_n <= 0 { return }
 
+        let merged_sl = merged.as_slice()
         let mut seg_start: i64 = 0
         let mut pos: i64 = 0
         while pos < valid_n {
-            if merged.index_get(pos) == 10 {
-                let line_prefix = self.line_buf
-                let lp_len = byte_len(line_prefix)
-                let mut b_acc = Bytes.try_with_capacity(lp_len + (pos - seg_start) + 4) catch { return }
-                let mut pi: i64 = 0
-                while pi < lp_len {
-                    b_acc.push_byte(builtin.lossy_to[u8](byte_at(line_prefix, pi))) catch {}
-                    pi = pi + 1
+            if merged_sl[pos] == 10 {
+                if pos > seg_start {
+                    self.line_buf.append_bytes(merged_sl[seg_start..pos]) catch { return }
                 }
-                let mut k = seg_start
-                while k < pos {
-                    b_acc.push_byte(merged.index_get(k)) catch {}
-                    k = k + 1
+                let full_line = if self.line_buf.len() > 0 {
+                    let s = self.line_buf.to_str() catch { "" }
+                    self.line_buf.clear()
+                    s
+                } else {
+                    ""
                 }
-                let full_line = b_acc.to_str() catch { "" }
-                b_acc.drop()
-                self.line_buf = ""
                 self.process_complete_line(full_line)
                 seg_start = pos + 1
             }
@@ -749,24 +805,9 @@ impl KovaStreamMarkdownInner {
         }
 
         if seg_start < valid_n {
-            let line_prefix = self.line_buf
-            let lp_len = byte_len(line_prefix)
-            let mut b_tail = Bytes.try_with_capacity(lp_len + (valid_n - seg_start) + 4) catch { return }
-            let mut pi: i64 = 0
-            while pi < lp_len {
-                b_tail.push_byte(builtin.lossy_to[u8](byte_at(line_prefix, pi))) catch {}
-                pi = pi + 1
-            }
-            let mut k = seg_start
-            while k < valid_n {
-                b_tail.push_byte(merged.index_get(k)) catch {}
-                k = k + 1
-            }
-            let tail_str = b_tail.to_str() catch { "" }
-            b_tail.drop()
-            self.line_buf = tail_str
+            self.line_buf.append_bytes(merged_sl[seg_start..valid_n]) catch { return }
+            self.preview_dirty = true
         }
-        self.refresh_live_partial_line()
     }
 
     /// Safe pure-Kova byte-slice streaming entry point (handles 1..3 byte split UTF-8 sequences cleanly).
@@ -828,19 +869,20 @@ impl KovaStreamMarkdownInner {
     @io
     fn finalize(mut self) -> void {
         self.carry.clear()
-        let line_buf = self.line_buf
-        if byte_len(line_buf) > 0 {
-            self.line_buf = ""
-            self.process_complete_line(line_buf)
+        if self.line_buf.len() > 0 {
+            let pending_line = self.line_buf.to_str() catch { "" }
+            self.line_buf.clear()
+            self.process_complete_line(pending_line)
         }
         let mode = self.mode
         if mode == 1 {
             let fence_acc = self.fence_acc
             let (has_tail_f, tail_imm_f, _, _) = self.tail_meta()
-            if byte_len(fence_acc) > 0 || (has_tail_f && !tail_imm_f) {
+            if byte_len(fence_acc) > 0 || self.fence_lines > 0 || (has_tail_f && !tail_imm_f) {
                 self.sync_active_fence(true)
             }
             self.mode = 0
+            self.fence_lang = ""
         } else if mode == 2 {
             let rev = self.bump_rev()
             let bid = self.alloc_block_id()
@@ -850,5 +892,6 @@ impl KovaStreamMarkdownInner {
         } else {
             self.flush_paragraph(true)
         }
+        self.preview_dirty = false
     }
 }
