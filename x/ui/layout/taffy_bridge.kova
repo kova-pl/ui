@@ -1,0 +1,345 @@
+//! Safe Kova bridge over the Rust Taffy C ABI static library (`kova_taffy_c_abi`).
+//! Drives Flexbox, CSS Grid, and Block layout and materializes `LayoutSnapshot`s
+//! matching `x.ui.layout.layout_contract`.
+package x.ui.layout.taffy_bridge
+
+import std.collections.{Vec}
+import x.ui.layout.layout_contract.{
+    LayoutDisplay, LayoutFlexDir, LayoutAlign, LayoutJustify, LayoutDimensionKind,
+    LayoutDimC, LayoutStyleC, LayoutBoxC, LayoutSnapshot,
+    MeasureRequestC, MeasureResultC,
+}
+
+pub const BOX_FLAG_VISIBLE: u32 = 1
+pub const BOX_FLAG_CLIPS_CHILDREN: u32 = 2
+pub const BOX_FLAG_POINTER_NONE: u32 = 4
+
+pub fn dim_auto() -> LayoutDimC {
+    return LayoutDimC { kind: LayoutDimensionKind.Auto.code(), value: 0.0 }
+}
+
+pub fn dim_px(value: f32) -> LayoutDimC {
+    return LayoutDimC { kind: LayoutDimensionKind.Points.code(), value: value }
+}
+
+pub fn dim_pct(fraction: f32) -> LayoutDimC {
+    return LayoutDimC { kind: LayoutDimensionKind.Percent.code(), value: fraction }
+}
+
+@no_suspend
+extern "C" fn kova_taffy_new() -> usize
+@no_suspend
+extern "C" fn kova_taffy_free(h: usize) -> void
+@no_suspend
+extern "C" fn kova_taffy_clear(h: usize) -> void
+@no_suspend
+extern "C" fn kova_taffy_new_leaf(h: usize, node_id: u64, style: *const LayoutStyleC) -> i32
+@no_suspend
+extern "C" fn kova_taffy_new_with_children(
+    h: usize,
+    node_id: u64,
+    style: *const LayoutStyleC,
+    children_ptr: *const u64,
+    children_len: usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_taffy_set_style(h: usize, node_id: u64, style: *const LayoutStyleC) -> i32
+@no_suspend
+extern "C" fn kova_taffy_set_children(
+    h: usize,
+    node_id: u64,
+    children_ptr: *const u64,
+    children_len: usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_taffy_set_node_meta(h: usize, node_id: u64, flags: u32, z_index: i32) -> i32
+@no_suspend
+extern "C" fn kova_taffy_set_grid_rows(h: usize, node_id: u64, grid_rows: u32) -> i32
+@no_suspend
+extern "C" fn kova_taffy_mark_dirty(h: usize, node_id: u64) -> i32
+@no_suspend
+extern "C" fn kova_taffy_compute_layout(
+    h: usize,
+    root_id: u64,
+    avail_w: f32,
+    avail_h: f32,
+    measure_cb: usize,
+    user_ctx: usize,
+) -> i32
+@no_suspend
+extern "C" fn kova_taffy_get_layout_box(h: usize, node_id: u64, out_box: *mut LayoutBoxC) -> i32
+@no_suspend
+extern "C" fn kova_taffy_collect_snapshot(
+    h: usize,
+    root_id: u64,
+    out_boxes: *mut LayoutBoxC,
+    capacity: usize,
+) -> usize
+
+fn status_err(op: String, code: i32) -> String {
+    if code == -1 { return op + ": null handle or buffer" }
+    if code == -2 { return op + ": invalid node id" }
+    if code == -3 { return op + ": node not found" }
+    if code == -4 { return op + ": taffy layout error" }
+    if code == -5 { return op + ": native panic caught at FFI boundary" }
+    return op + ": unknown error"
+}
+
+fn fill_children_u64(mut scratch: Vec[u64], children: []u32) -> void {
+    scratch.clear()
+    let mut i: i64 = 0
+    while i < children.len() {
+        scratch.push(builtin.to[u64](children[i]))
+        i += 1
+    }
+}
+
+/// Owned, RAII-safe handle to a native Taffy layout tree.
+@unique
+pub struct TaffyLayoutEngine {
+    handle: usize,
+    style_buf: Vec[LayoutStyleC],
+    children_buf: Vec[u64],
+    box_buf: Vec[LayoutBoxC],
+}
+
+impl Drop for TaffyLayoutEngine {
+    fn drop(move self) -> void {
+        let TaffyLayoutEngine {
+            handle: h,
+            style_buf: move sb,
+            children_buf: move cb,
+            box_buf: move bb,
+        } = move self
+        if h != 0 {
+            unsafe { kova_taffy_free(h) }
+        }
+        sb.drop()
+        cb.drop()
+        bb.drop()
+    }
+}
+
+impl TaffyLayoutEngine {
+    @io
+    pub fn new() -> TaffyLayoutEngine {
+        let h = unsafe { kova_taffy_new() }
+        let mut style_buf = Vec[LayoutStyleC].with_capacity(1)
+        style_buf.push(LayoutStyleC {
+            padding: [0.0, 0.0, 0.0, 0.0],
+            margin: [0.0, 0.0, 0.0, 0.0],
+        })
+        return TaffyLayoutEngine {
+            handle: h,
+            style_buf: move style_buf,
+            children_buf: Vec[u64].with_capacity(8),
+            box_buf: Vec[LayoutBoxC].with_capacity(16),
+        }
+    }
+
+    pub fn is_valid(self) -> bool {
+        return self.handle != 0
+    }
+
+    @io
+    pub fn destroy(mut self) -> void {
+        if self.handle != 0 {
+            unsafe { kova_taffy_free(self.handle) }
+            self.handle = 0
+        }
+    }
+
+    @io
+    pub fn clear(mut self) -> void {
+        if self.handle != 0 {
+            unsafe { kova_taffy_clear(self.handle) }
+        }
+    }
+
+    fn stage_style(mut self, style: LayoutStyleC) -> *const LayoutStyleC {
+        let _ = self.style_buf.set(0, style)
+        let s = self.style_buf.as_slice()
+        return unsafe { ptr.from_addr[*const LayoutStyleC](builtin.addr(s.as_ptr())) }
+    }
+
+    @io
+    pub fn upsert_leaf(mut self, id: u32, style: LayoutStyleC) -> Result[void, String] {
+        if self.handle == 0 { return Err("upsert_leaf: destroyed engine") }
+        let style_ptr = self.stage_style(style)
+        let rc = unsafe { kova_taffy_new_leaf(self.handle, builtin.to[u64](id), style_ptr) }
+        if rc != 0 { return Err(status_err("upsert_leaf", rc)) }
+        return Ok(void)
+    }
+
+    @io
+    pub fn upsert_container(
+        mut self,
+        id: u32,
+        style: LayoutStyleC,
+        children: []u32,
+    ) -> Result[void, String] {
+        if self.handle == 0 { return Err("upsert_container: destroyed engine") }
+        let style_ptr = self.stage_style(style)
+        fill_children_u64(mut self.children_buf, children)
+        let c_len = builtin.lossy_to[usize](self.children_buf.len())
+        let c_ptr = if c_len == 0 {
+            unsafe { ptr.from_addr[*const u64](0) }
+        } else {
+            let cs = self.children_buf.as_slice()
+            unsafe { ptr.from_addr[*const u64](builtin.addr(cs.as_ptr())) }
+        }
+        let rc = unsafe {
+            kova_taffy_new_with_children(
+                self.handle,
+                builtin.to[u64](id),
+                style_ptr,
+                c_ptr,
+                c_len,
+            )
+        }
+        if rc != 0 { return Err(status_err("upsert_container", rc)) }
+        return Ok(void)
+    }
+
+    @io
+    pub fn set_style(mut self, id: u32, style: LayoutStyleC) -> Result[void, String] {
+        if self.handle == 0 { return Err("set_style: destroyed engine") }
+        let style_ptr = self.stage_style(style)
+        let rc = unsafe { kova_taffy_set_style(self.handle, builtin.to[u64](id), style_ptr) }
+        if rc != 0 { return Err(status_err("set_style", rc)) }
+        return Ok(void)
+    }
+
+    @io
+    pub fn set_children(mut self, id: u32, children: []u32) -> Result[void, String] {
+        if self.handle == 0 { return Err("set_children: destroyed engine") }
+        fill_children_u64(mut self.children_buf, children)
+        let c_len = builtin.lossy_to[usize](self.children_buf.len())
+        let c_ptr = if c_len == 0 {
+            unsafe { ptr.from_addr[*const u64](0) }
+        } else {
+            let cs = self.children_buf.as_slice()
+            unsafe { ptr.from_addr[*const u64](builtin.addr(cs.as_ptr())) }
+        }
+        let rc = unsafe {
+            kova_taffy_set_children(self.handle, builtin.to[u64](id), c_ptr, c_len)
+        }
+        if rc != 0 { return Err(status_err("set_children", rc)) }
+        return Ok(void)
+    }
+
+    @io
+    pub fn set_node_meta(mut self, id: u32, flags: u32, z_index: i32) -> Result[void, String] {
+        if self.handle == 0 { return Err("set_node_meta: destroyed engine") }
+        let rc = unsafe { kova_taffy_set_node_meta(self.handle, builtin.to[u64](id), flags, z_index) }
+        if rc != 0 { return Err(status_err("set_node_meta", rc)) }
+        return Ok(void)
+    }
+
+    @io
+    pub fn set_clips_children(mut self, id: u32, clips: bool) -> Result[void, String] {
+        let flags: u32 = if clips { BOX_FLAG_VISIBLE | BOX_FLAG_CLIPS_CHILDREN } else { BOX_FLAG_VISIBLE }
+        return self.set_node_meta(id, flags, 0)
+    }
+
+    @io
+    pub fn set_grid_rows(mut self, id: u32, grid_rows: u32) -> Result[void, String] {
+        if self.handle == 0 { return Err("set_grid_rows: destroyed engine") }
+        let rc = unsafe { kova_taffy_set_grid_rows(self.handle, builtin.to[u64](id), grid_rows) }
+        if rc != 0 { return Err(status_err("set_grid_rows", rc)) }
+        return Ok(void)
+    }
+
+    @io
+    pub fn mark_dirty(mut self, id: u32) -> Result[void, String] {
+        if self.handle == 0 { return Err("mark_dirty: destroyed engine") }
+        let rc = unsafe { kova_taffy_mark_dirty(self.handle, builtin.to[u64](id)) }
+        if rc != 0 { return Err(status_err("mark_dirty", rc)) }
+        return Ok(void)
+    }
+
+    @io
+    pub fn get_layout_box(mut self, id: u32) -> Option[LayoutBoxC] {
+        if self.handle == 0 { return None }
+        if self.box_buf.len() == 0 {
+            self.box_buf.push(LayoutBoxC { node_id: 0 })
+        }
+        let bs = self.box_buf.as_slice()
+        let out_ptr = unsafe { ptr.from_addr[*mut LayoutBoxC](builtin.addr(bs.as_ptr())) }
+        let rc = unsafe { kova_taffy_get_layout_box(self.handle, builtin.to[u64](id), out_ptr) }
+        if rc != 0 { return None }
+        return Some(self.box_buf.index_get(0))
+    }
+
+    @io
+    pub fn compute_snapshot(
+        mut self,
+        root_id: u32,
+        avail_w: f32,
+        avail_h: f32,
+    ) -> Result[LayoutSnapshot, String] {
+        return self.compute_snapshot_with_measure(root_id, avail_w, avail_h, 0, 0)
+    }
+
+    @io
+    pub fn compute_snapshot_with_measure(
+        mut self,
+        root_id: u32,
+        avail_w: f32,
+        avail_h: f32,
+        measure_cb: usize,
+        user_ctx: usize,
+    ) -> Result[LayoutSnapshot, String] {
+        if self.handle == 0 { return Err("compute_snapshot: destroyed engine") }
+        let rc = unsafe {
+            kova_taffy_compute_layout(
+                self.handle,
+                builtin.to[u64](root_id),
+                avail_w,
+                avail_h,
+                measure_cb,
+                user_ctx,
+            )
+        }
+        if rc != 0 { return Err(status_err("compute_layout", rc)) }
+
+        let null_ptr = unsafe { ptr.from_addr[*mut LayoutBoxC](0) }
+        let total_u = unsafe {
+            kova_taffy_collect_snapshot(self.handle, builtin.to[u64](root_id), null_ptr, 0)
+        }
+        let total = builtin.lossy_to[i64](total_u)
+        if total <= 0 {
+            return Err("collect_snapshot: empty tree")
+        }
+
+        self.box_buf.clear()
+        let mut i: i64 = 0
+        while i < total {
+            self.box_buf.push(LayoutBoxC { node_id: 0 })
+            i += 1
+        }
+        let bs = self.box_buf.as_slice()
+        let out_ptr = unsafe { ptr.from_addr[*mut LayoutBoxC](builtin.addr(bs.as_ptr())) }
+        let written_u = unsafe {
+            kova_taffy_collect_snapshot(
+                self.handle,
+                builtin.to[u64](root_id),
+                out_ptr,
+                total_u,
+            )
+        }
+        let written = builtin.lossy_to[i64](written_u)
+        let count = if written < total { written } else { total }
+
+        let mut snap = LayoutSnapshot.new()
+        let mut k: i64 = 0
+        while k < count {
+            let b = self.box_buf.index_get(k)
+            if !snap.push(b) {
+                return Err("compute_snapshot: failed to insert layout box into snapshot")
+            }
+            k += 1
+        }
+        return Ok(move snap)
+    }
+}
