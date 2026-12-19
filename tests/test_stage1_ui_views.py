@@ -542,7 +542,7 @@ fn page() -> UiNode {
                     return generation, b""
                 if b'<canvas id="kova-canvas"' in page:
                     # The page is a fixed shell. Its view payload is compiled separately.
-                    artifact, = scratch.glob("kova-ui-*/web/*.kview")
+                    artifact, = scratch.glob("kova-ui-*/web/*.view.json")
                     return generation, artifact.read_bytes()
                 return generation, page
 
@@ -646,7 +646,7 @@ fn reactive(state: ref State) -> UiNode {
     compile_source("ui", "build", source, "--target=web", "-o", web)
     html = (web / "index.html").read_text(encoding="utf-8")
     if '<canvas id="kova-canvas"' in html:
-        artifact, = web.glob("*.kview")
+        artifact, = web.glob("*.view.json")
         assert b"initial" in artifact.read_bytes()
         # Canvas has a static shell. Exercise the same view's initial data at runtime.
         runner = temp / "preview.kova"

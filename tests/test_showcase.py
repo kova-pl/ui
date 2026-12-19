@@ -137,7 +137,7 @@ STYLE = {
 }
 
 
-def check_scene(unit, module):
+def check_scene(unit):
     """Follow actual child edges so an unused style or callback cannot pass."""
     nodes = unit["templates"][0]["nodes"]
     assert sum(node["primitive"] == 5 for node in nodes) == 1
@@ -167,7 +167,7 @@ def check_scene(unit, module):
 
     def label(node, text, font):
         assert node["primitive"] == 1
-        assert value(node, 9)["text"] == text and text.encode() in module, text
+        assert value(node, 9)["text"] == text, text
         assert value(node, 23)["bits"] == font, text
 
     def binding(node, prop, op, owner, field):
@@ -181,7 +181,7 @@ def check_scene(unit, module):
         listener, = node["event_bindings"]
         assert listener["event_id"] == event_id
         target = unit["callback_imports"][listener["callback_idx"]]["name"]
-        assert target == f"examples.showcase.{name}" and target.encode() in module, target
+        assert target == f"examples.showcase.{name}", target
 
     page = nodes[0]
     header, kpis, body, footer = children(page)
@@ -229,7 +229,7 @@ def check_scene(unit, module):
     label(caption, "ShaderView", 1)
     style(surface, width=528, height=180)
     source = value(surface, 50)["text"]
-    assert "fn shade(uv: vec2f)" in source and source.encode() in module
+    assert "fn shade(uv: vec2f)" in source
     canvas_lane, gpu_lane = children(lanes)
     for group, name, action in (
         (canvas_lane, "Canvas", "choose_canvas"),
@@ -257,11 +257,12 @@ def main():
         assert not re.search(r"<(?:input|button|span|div)\b|data-kova-(?:on-|wgsl)", html, re.I)
         assert "Kova UI Showcase" not in html and "Ship the perceptual review." not in html
         assert (web / "kova-ui-shader.mjs").stat().st_size > 0
-        artifact, = web.glob("*.kview")
-        assert artifact.stem == str(unit["view_id"])
-        module = artifact.read_bytes()
-        assert module.startswith(b"KVW1")
-        check_scene(unit, module)
+        artifact, = web.glob("*.view.json")
+        assert artifact.name.removesuffix(".view.json") == str(unit["view_id"])
+        module = json.loads(artifact.read_bytes())
+        assert module["view_id"] == unit["view_id"]
+        check_scene(unit)
+        check_scene(module)
         check_hosts(temp)
 
 

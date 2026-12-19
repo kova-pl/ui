@@ -220,7 +220,7 @@ class UiEditBatchBuildAdapter:
     def _lower_snapshot(self, snap_dir: pathlib.Path, build_id: str) -> pathlib.Path:
         tool = os.environ.get("KOVA_UI_BIN") or shutil.which("kova-ui")
         if not tool:
-            raise ValueError("KOVA_UI_BIN unavailable, no .kview emitted")
+            raise ValueError("KOVA_UI_BIN unavailable, no .view.json emitted")
         # All declared sources were checked above. ViewHIR analysis accepts
         # one entry source, resolved strictly inside the frozen snapshot.
         source = snap_dir
@@ -248,11 +248,12 @@ class UiEditBatchBuildAdapter:
             roots = units.keys() - children
             if len(roots) != 1:
                 raise ValueError("expected one root ViewHIR unit")
-            artifact = output / f"{next(iter(roots))}.kview"
+            artifact = output / f"{next(iter(roots))}.view.json"
             data = artifact.read_bytes()
-            if len(data) < 32 or data[:4] != b"KVW1" or int.from_bytes(data[16:20], "little") != len(data):
-                raise ValueError("incomplete KVW1 module")
-            target = self.writable_artifacts_dir / f"{build_id}-{hashlib.sha256(data).hexdigest()}.kview"
+            view = json.loads(data)
+            if view.get("schema") != "kova.view_hir.v1" or int(view["view_id"]) not in roots:
+                raise ValueError("incomplete ViewHIR module")
+            target = self.writable_artifacts_dir / f"{build_id}-{hashlib.sha256(data).hexdigest()}.view.json"
             artifact.replace(target)
             return target
 
@@ -281,7 +282,7 @@ class UiEditBatchBuildAdapter:
             try:
                 out_path = self._lower_snapshot(snap_dir, bld_id)
                 digest = hashlib.sha256(out_path.read_bytes()).hexdigest()
-                comp.verification_stage = "kview_artifact"
+                comp.verification_stage = "view_hir_artifact"
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 comp.ok = False
                 comp.diagnostics.append(str(exc))

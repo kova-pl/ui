@@ -11,7 +11,7 @@ import x.pal.sys.{
     fs_is_file, fs_mkdir_p, fs_remove_all, fs_write_text,
 }
 import x.tooling.lowerer.{
-    UiCheckOptions, publish_kview, build_web_bundle,
+    UiCheckOptions, build_web_bundle,
     round_trip_view_hir_jsonl_file, run_ui_check,
 }
 import x.tooling.state_snap.{decode_kir_string_bytes, ui_fnv1a_64}
@@ -20,17 +20,7 @@ import x.view_backend.agent_schema.{
     compute_agent_schema_digests_slice, digest_to_hex_slice, generate_view_hir_agent_sidecar,
     project_agent_schema, verify_view_hir_agent_sidecar,
 }
-import x.view_backend.kview_verifier.{
-    SignalCodecEntry, ViewHostRegistry, verify_kview_module, verify_kview_module_with_sidecar,
-}
-import x.view_backend.incremental.{ViewPlan, UpdateReason}
-import x.view_backend.kview_wire.{
-    FEAT_CANVAS_PROSE, FEAT_SANDBOX_PKG, KviewCanvasTape, KviewReactiveBindingSummary,
-    KVIEW_HEADER_SIZE, KVIEW_MAGIC, KviewEncodeOptions, OP_READ_FIELD, OP_WRITE_PROPERTY,
-    TAG_PROG, compute_state_layout_fingerprint, encode_kview_agent_artifact,
-    encode_kview_module, encode_kview_module_default, make_target_abi_id,
-    read_kview_module_view, read_kview_program, validate_canvas_tape_bytes_slice,
-}
+import x.tooling.lowerer_emit.{publish_view_hir}
 import x.view_backend.view_hir.{
     AgentAction, AgentItem,
     AgentNodeDescriptor, AgentValueDomain, BOUNDARY_RELAYOUT_RIGID,
@@ -97,7 +87,7 @@ fn build_sample_hir_unit() -> ViewHirUnit {
     unit.view_id = 0x123456789abcdef0
     unit.module = "app.dashboard"
     unit.fn_name = "MainCard"
-    unit.target_abi_id = make_target_abi_id(8)
+    unit.target_abi_id = (1 << 16) | 8
 
     unit.field_imports.push(FieldImport {
         owner_type_id: 9001,
@@ -115,7 +105,7 @@ fn build_sample_hir_unit() -> ViewHirUnit {
         offset: 24,
         width: 8,
     })
-    unit.state_layout_fingerprint = compute_state_layout_fingerprint(unit.target_abi_id, mut unit.field_imports)
+    unit.state_layout_fingerprint = ui_fnv1a_64(unit.module)
 
     unit.callback_imports.push(CallbackImport {
         callback_id: 7701,
@@ -297,328 +287,6 @@ fn test_view_hir_roundtrip_and_folding() -> void {
 }
 
 // ============================================================================
-// 2. KVW1 Binary Wire & Verifier (Positive + Negative Tampering)
-// ============================================================================
-
-fn test_kview_wire_and_verifier() -> void {
-    let mut unit = build_sample_hir_unit()
-    let mut reg = ViewHostRegistry.for_unit(mut unit)
-
-    let mut wire = match encode_kview_module_default(mut unit) {
-        Ok(move bs) => bs,
-        Err(e) => {
-            assert_msg(false, "encode_kview_module_default failed: " + e)
-            return
-        },
-    }
-    assert_msg(wire.len() > KVIEW_HEADER_SIZE as i64, "wire length exceeds 32-byte header")
-
-    let mv = match read_kview_module_view(mut wire) {
-        Ok(move m) => m,
-        Err(e) => {
-            assert_msg(false, "read_kview_module_view failed: " + e)
-            return
-        },
-    }
-    assert_eq(mv.header.magic as i64, KVIEW_MAGIC as i64)
-    assert_eq(mv.header.target_abi_id as i64, unit.target_abi_id as i64)
-    assert_eq(mv.header.state_layout_fingerprint, unit.state_layout_fingerprint)
-
-    let ver_ok = verify_kview_module(mut wire, mut reg, false)
-    assert_msg(ver_ok.ok(), "verify_kview_module positive check failed: " + ver_ok.diagnostic)
-
-    let mut plan = ViewPlan.compile(mut wire, mut reg, 1) catch e { assert_msg(false, e); return }
-    let mut other = ViewPlan.compile(mut wire, mut reg, 2) catch e { assert_msg(false, e); return }
-    assert(plan.reusable(mut plan) && !plan.reusable(mut other))
-    let untouched: @no_suspend fn([]KviewReactiveBindingSummary) -> void = |site: []KviewReactiveBindingSummary| { assert(false) }
-    let fields: [2]u32 = [0, 0]
-    let unused: [1]u32 = [1]
-    let invalid: [2]u32 = [0, 2]
-    assert(plan.visit(true, unused[0..1], untouched).reason == UpdateReason.Unchanged)
-    assert(plan.visit(false, fields[0..2], untouched).reason == UpdateReason.Replacement)
-    assert(plan.visit(true, invalid[0..2], untouched).reason == UpdateReason.UnknownImport)
-    let local = plan.visit(true, fields[0..2], |site: []KviewReactiveBindingSummary| {
-        assert(site[0].structural_slot_id == 101 && site[0].property_id == PROP_TEXT)
-        assert(site[0].end_offset > site[0].expr_offset)
-    })
-    assert(local.reason == UpdateReason.Properties)
-    assert(local.evaluated == 1 && local.layout == 1 && local.paint == 1)
-
-    // Negative 1: Bad magic bytes
-    let mut bad_magic = wire.clone()
-    let _ = bad_magic.set(3, 48) // '0' instead of '1' ("KVW0")
-    assert(ViewPlan.compile(mut bad_magic, mut reg, 1).is_err())
-    let ver_magic = verify_kview_module(mut bad_magic, mut reg, false)
-    assert_msg(!ver_magic.ok(), "bad magic must fail verification")
-
-    // Negative 2: Truncated buffer
-    let mut truncated = Vec[u8].new()
-    let mut ti: i64 = 0
-    while ti < 20 {
-        let Some(bs) = wire.get(ti) else { break }
-        truncated.push(bs[0])
-        ti = ti + 1
-    }
-    let ver_trunc = verify_kview_module(mut truncated, mut reg, false)
-    assert_msg(!ver_trunc.ok(), "truncated KVW1 must fail verification")
-
-    // Negative 3: State layout fingerprint mismatch
-    let mut wrong_fp_reg = ViewHostRegistry.for_unit(mut unit)
-    wrong_fp_reg.state_layout_fingerprint = wrong_fp_reg.state_layout_fingerprint ^ 1
-    let ver_fp = verify_kview_module(mut wire, mut wrong_fp_reg, false)
-    assert_msg(!ver_fp.ok(), "mismatched state_layout_fingerprint must fail verification")
-
-    // Negative 4: Out-of-bounds field index & invalid opcode inside PROG bytecode
-    let Some(prog_sec) = mv.section(TAG_PROG) else {
-        assert_msg(false, "missing PROG section")
-        return
-    }
-    let prog0 = match read_kview_program(prog_sec, 0) {
-        Ok(move p) => p,
-        Err(e) => {
-            assert_msg(false, "read_kview_program failed: " + e)
-            return
-        },
-    }
-    // Mutate OP_READ_FIELD operand (u32 = 0 -> u32 = 999) inside bytecode
-    let mut found_read_field = false
-    let mut bi: i64 = prog0.slice_start
-    let bend = prog0.slice_start + prog0.slice_len
-    while bi + 5 < bend {
-        let b0 = if let Some(ws) = wire.get(bi) { ws[0] } else { 0 }
-        let b1 = if let Some(ws) = wire.get(bi + 1) { ws[0] } else { 1 }
-        let b2 = if let Some(ws) = wire.get(bi + 2) { ws[0] } else { 1 }
-        let b3 = if let Some(ws) = wire.get(bi + 3) { ws[0] } else { 1 }
-        let b4 = if let Some(ws) = wire.get(bi + 4) { ws[0] } else { 1 }
-        let b5 = if let Some(ws) = wire.get(bi + 5) { ws[0] } else { 0 }
-        if b0 == OP_READ_FIELD && b1 == 0 && b2 == 0 && b3 == 0 && b4 == 0 && b5 == OP_WRITE_PROPERTY {
-            let mut oob_wire = wire.clone()
-            let _ = oob_wire.set(bi + 1, 231) // field index 231 (out of bounds)
-            let ver_oob = verify_kview_module(mut oob_wire, mut reg, false)
-            assert_msg(!ver_oob.ok(), "out-of-bounds field import in PROG must fail verification")
-
-            let mut bad_op_wire = wire.clone()
-            let _ = bad_op_wire.set(bi, 0xfe) // unknown opcode 0xfe
-            let ver_bad_op = verify_kview_module(mut bad_op_wire, mut reg, false)
-            assert_msg(!ver_bad_op.ok(), "unknown opcode 0xfe in PROG must fail verification")
-            found_read_field = true
-            break
-        }
-        bi = bi + 1
-    }
-    assert_msg(found_read_field, "located OP_READ_FIELD in encoded PROG section")
-
-    // CanvasTape validation: balanced Save(10)/Restore(11) passes; unbalanced Restore(11) fails
-    let mut valid_tape = Vec[u8].new()
-    valid_tape.push(10); valid_tape.push(0); valid_tape.push(0); valid_tape.push(0)
-    valid_tape.push(11); valid_tape.push(0); valid_tape.push(0); valid_tape.push(0)
-    match validate_canvas_tape_bytes_slice(valid_tape.as_slice()) {
-        Ok(uses_prose) => assert_msg(!uses_prose, "balanced Save/Restore canvas tape valid (non-prose)"),
-        Err(e) => assert_msg(false, "valid canvas tape rejected: " + e),
-    }
-
-    let mut bad_tape = Vec[u8].new()
-    bad_tape.push(29); bad_tape.push(0); bad_tape.push(0); bad_tape.push(0)
-    match validate_canvas_tape_bytes_slice(bad_tape.as_slice()) {
-        Ok(_) => assert_msg(false, "unbalanced PopMask canvas tape must fail"),
-        Err(_) => {},
-    }
-
-    test_kview_structural_property_deps()
-    test_kview_minor_version_compat()
-}
-
-fn test_kview_structural_property_deps() -> void {
-    let mut unit = new_view_hir_unit()
-    unit.view_id = 0x51a051a0
-    unit.module = "app.reactive"
-    unit.fn_name = "StructuralProps"
-    unit.target_abi_id = make_target_abi_id(8)
-
-    unit.field_imports.push(FieldImport {
-        owner_type_id: 9101, field_id: 1, codec_id: CODEC_U32, align: 4, offset: 0, width: 4,
-    })
-    unit.field_imports.push(FieldImport {
-        owner_type_id: 9101, field_id: 2, codec_id: CODEC_BOOL, align: 1, offset: 4, width: 1,
-    })
-    unit.field_imports.push(FieldImport {
-        owner_type_id: 9101, field_id: 3, codec_id: CODEC_BOOL, align: 1, offset: 5, width: 1,
-    })
-    unit.field_imports.push(FieldImport {
-        owner_type_id: 9101, field_id: 4, codec_id: CODEC_SIGNAL_HANDLE8, align: 8, offset: 8, width: 8,
-    })
-    unit.field_imports.push(FieldImport {
-        owner_type_id: 9101, field_id: 5, codec_id: CODEC_U32, align: 4, offset: 16, width: 4,
-    })
-    unit.state_layout_fingerprint = compute_state_layout_fingerprint(unit.target_abi_id, mut unit.field_imports)
-
-    let mut root = new_view_node(100, PRIM_VIEW)
-    root.dirty_tier = DIRTY_LAYOUT
-
-    // Normal property (single field 0)
-    let mut e_bg = Vec[ExprInstruction].new()
-    e_bg.push(ExprInstruction { op: EXPR_READ_FIELD, value: empty_literal(), import_idx: 0 })
-    root.rx_bindings.push(ReactiveBinding { property_id: PROP_BG, dirty_tier: DIRTY_PAINT, expression: move e_bg })
-
-    // Normal property (mixed expression with fields 0 and 4)
-    let mut e_color = Vec[ExprInstruction].new()
-    e_color.push(ExprInstruction { op: EXPR_READ_FIELD, value: empty_literal(), import_idx: 0 })
-    e_color.push(ExprInstruction { op: EXPR_READ_FIELD, value: empty_literal(), import_idx: 4 })
-    e_color.push(ExprInstruction { op: EXPR_ADD, value: empty_literal(), import_idx: 0 })
-    e_color.push(ExprInstruction { op: EXPR_LITERAL, value: Literal { codec_id: CODEC_U32, bits: 1, text: "" }, import_idx: 0 })
-    e_color.push(ExprInstruction { op: EXPR_ADD, value: empty_literal(), import_idx: 0 })
-    root.rx_bindings.push(ReactiveBinding { property_id: PROP_COLOR, dirty_tier: DIRTY_PAINT, expression: move e_color })
-
-    // DIRTY_TREE property (single field 1)
-    let mut e_tree = Vec[ExprInstruction].new()
-    e_tree.push(ExprInstruction { op: EXPR_READ_FIELD, value: empty_literal(), import_idx: 1 })
-    root.rx_bindings.push(ReactiveBinding {
-        property_id: PROP_DRAW_SUBTREE_BOUNDARY,
-        dirty_tier: DIRTY_TREE,
-        expression: move e_tree,
-    })
-
-    // DIRTY_TREE property (mixed expression with field 2 and signal 3)
-    let mut e_mixed_tree = Vec[ExprInstruction].new()
-    e_mixed_tree.push(ExprInstruction { op: EXPR_READ_FIELD, value: empty_literal(), import_idx: 2 })
-    e_mixed_tree.push(ExprInstruction { op: EXPR_READ_SIGNAL, value: empty_literal(), import_idx: 3 })
-    e_mixed_tree.push(ExprInstruction { op: EXPR_AND, value: empty_literal(), import_idx: 0 })
-    e_mixed_tree.push(ExprInstruction { op: EXPR_NOT, value: empty_literal(), import_idx: 0 })
-    root.rx_bindings.push(ReactiveBinding {
-        property_id: PROP_VIRTUAL_ACCESSIBILITY,
-        dirty_tier: DIRTY_TREE,
-        expression: move e_mixed_tree,
-    })
-
-    let mut nodes = Vec[ViewNode].new()
-    nodes.push(move root)
-    unit.templates.push(ViewTemplate { template_id: 0, nodes: move nodes })
-
-    let mut reg = ViewHostRegistry.for_unit(mut unit)
-    reg.signal_value_codecs.push(SignalCodecEntry {
-        owner_type_id: 9101,
-        field_id: 4,
-        codec_id: CODEC_BOOL,
-    })
-
-    let mut wire = encode_kview_module_default(mut unit) catch e { assert_msg(false, e); return }
-    let ver = verify_kview_module(mut wire, mut reg, false)
-    assert_msg(ver.ok(), "structural property module must verify: " + ver.diagnostic)
-
-    let mut plan = ViewPlan.compile(mut wire, mut reg, 1) catch e { assert_msg(false, e); return }
-    let noop: @no_suspend fn([]KviewReactiveBindingSummary) -> void = |_site: []KviewReactiveBindingSummary| {}
-    let f0: [1]u32 = [0]
-    let f1: [1]u32 = [1]
-    let f2: [1]u32 = [2]
-    let f3: [1]u32 = [3]
-    let f4: [1]u32 = [4]
-    let f04: [2]u32 = [0, 4]
-    let f03: [2]u32 = [0, 3]
-
-    let s0 = plan.visit(true, f0[0..1], noop)
-    assert(s0.reason == UpdateReason.Properties && s0.evaluated == 2 && s0.paint == 2 && s0.layout == 0)
-    let s4 = plan.visit(true, f4[0..1], noop)
-    assert(s4.reason == UpdateReason.Properties && s4.evaluated == 1 && s4.paint == 1 && s4.layout == 0)
-    let s04 = plan.visit(true, f04[0..2], noop)
-    assert(s04.reason == UpdateReason.Properties && s04.evaluated == 2 && s04.paint == 2 && s04.layout == 0)
-    assert(plan.visit(true, f1[0..1], noop).reason == UpdateReason.Structure)
-    assert(plan.visit(true, f2[0..1], noop).reason == UpdateReason.Structure)
-    assert(plan.visit(true, f3[0..1], noop).reason == UpdateReason.Structure)
-    assert(plan.visit(true, f03[0..2], noop).reason == UpdateReason.Structure)
-}
-
-fn test_kview_minor_version_compat() -> void {
-    let mut unit = build_sample_hir_unit()
-    let mut reg = ViewHostRegistry.for_unit(mut unit)
-
-    // 1. Valid KVW1 minor 0 (no AGNT, no CTAP)
-    let opts0 = KviewEncodeOptions {
-        required_features: 0,
-        html: None,
-        include_source_map: false,
-        include_agent_schema: false,
-        canvas_tapes: Vec[KviewCanvasTape].new(),
-    }
-    let mut wire0 = encode_kview_module(mut unit, move opts0) catch e { assert_msg(false, e); return }
-    let mv0 = read_kview_module_view(mut wire0) catch e { assert_msg(false, e); return }
-    assert_eq(mv0.header.wire_minor as i64, 0)
-    let ver0 = verify_kview_module(mut wire0, mut reg, false)
-    assert_msg(ver0.ok(), "valid KVW1 minor 0 must verify: " + ver0.diagnostic)
-
-    // 2. Valid KVW1 minor 1 (non-prose CTAP)
-    let mut basic_tape = Vec[u8].new()
-    basic_tape.push(10); basic_tape.push(0); basic_tape.push(0); basic_tape.push(0)
-    basic_tape.push(11); basic_tape.push(0); basic_tape.push(0); basic_tape.push(0)
-    let mut tapes1 = Vec[KviewCanvasTape].new()
-    tapes1.push(KviewCanvasTape { template_id: 0, structural_slot_id: 102, bytes: move basic_tape })
-    let opts1 = KviewEncodeOptions {
-        required_features: 0,
-        html: None,
-        include_source_map: false,
-        include_agent_schema: false,
-        canvas_tapes: move tapes1,
-    }
-    let mut wire1 = encode_kview_module(mut unit, move opts1) catch e { assert_msg(false, e); return }
-    let mv1 = read_kview_module_view(mut wire1) catch e { assert_msg(false, e); return }
-    assert_eq(mv1.header.wire_minor as i64, 1)
-    let ver1 = verify_kview_module(mut wire1, mut reg, false)
-    assert_msg(ver1.ok(), "valid KVW1 minor 1 must verify: " + ver1.diagnostic)
-
-    // 3. Valid KVW1 minor 2 (prose CTAP: PushMask(28, 4 ops) + PopMask(29, 0 ops))
-    let mut prose_tape = Vec[u8].new()
-    prose_tape.push(28); prose_tape.push(4); prose_tape.push(0); prose_tape.push(0)
-    let mut zi: i64 = 0
-    while zi < 16 {
-        prose_tape.push(0)
-        zi = zi + 1
-    }
-    prose_tape.push(29); prose_tape.push(0); prose_tape.push(0); prose_tape.push(0)
-    let mut tapes2 = Vec[KviewCanvasTape].new()
-    tapes2.push(KviewCanvasTape { template_id: 0, structural_slot_id: 102, bytes: move prose_tape })
-    let opts2 = KviewEncodeOptions {
-        required_features: 0,
-        html: None,
-        include_source_map: false,
-        include_agent_schema: false,
-        canvas_tapes: move tapes2,
-    }
-    let mut wire2 = encode_kview_module(mut unit, move opts2) catch e { assert_msg(false, e); return }
-    let mv2 = read_kview_module_view(mut wire2) catch e { assert_msg(false, e); return }
-    assert_eq(mv2.header.wire_minor as i64, 2)
-    assert_msg((mv2.header.required_features & FEAT_CANVAS_PROSE) != 0, "minor 2 must require FEAT_CANVAS_PROSE")
-    let ver2 = verify_kview_module(mut wire2, mut reg, false)
-    assert_msg(ver2.ok(), "valid KVW1 minor 2 must verify: " + ver2.diagnostic)
-
-    // 4. Unsupported version (minor 3) rejected
-    let mut bad_minor = wire2.clone()
-    let _ = bad_minor.set(6, 3)
-    let _ = bad_minor.set(7, 0)
-    assert_msg(read_kview_module_view(mut bad_minor).is_err(), "minor 3 must fail wire reader")
-    assert_msg(!verify_kview_module(mut bad_minor, mut reg, false).ok(), "minor 3 must fail verifier")
-
-    // 5. Feature mismatches: minor 1 with prose feature, minor 2 without prose feature, native sandbox flag
-    let mut prose_on_minor1 = wire2.clone()
-    let _ = prose_on_minor1.set(6, 1)
-    assert_msg(read_kview_module_view(mut prose_on_minor1).is_err(), "FEAT_CANVAS_PROSE on minor 1 must fail")
-    assert_msg(!verify_kview_module(mut prose_on_minor1, mut reg, false).ok(), "FEAT_CANVAS_PROSE on minor 1 must fail verifier")
-
-    let mut missing_prose_feat = wire2.clone()
-    let feat_b0 = missing_prose_feat.index_get(8)
-    let _ = missing_prose_feat.set(8, feat_b0 & (255 ^ builtin.lossy_to[u8](FEAT_CANVAS_PROSE)))
-    assert_msg(read_kview_module_view(mut missing_prose_feat).is_err(), "prose CTAP without FEAT_CANVAS_PROSE must fail")
-    assert_msg(!verify_kview_module(mut missing_prose_feat, mut reg, false).ok(), "prose CTAP without FEAT_CANVAS_PROSE must fail verifier")
-
-    let mut sandbox_in_native = wire2.clone()
-    let _ = sandbox_in_native.set(8, feat_b0 | builtin.lossy_to[u8](FEAT_SANDBOX_PKG))
-    assert_msg(!verify_kview_module(mut sandbox_in_native, mut reg, false).ok(), "FEAT_SANDBOX_PKG in native mode must fail verifier")
-
-    // 6. Verifier rejection on structurally valid minor 2 module (mismatched fingerprint)
-    let mut bad_fp_reg = ViewHostRegistry.for_unit(mut unit)
-    bad_fp_reg.state_layout_fingerprint = bad_fp_reg.state_layout_fingerprint ^ 1
-    assert_msg(!verify_kview_module(mut wire2, mut bad_fp_reg, false).ok(), "minor 2 verifier rejection on fingerprint mismatch")
-}
-
-// ============================================================================
 // 3. ViewHIR checking and Web artifact generation
 // ============================================================================
 
@@ -627,13 +295,12 @@ fn test_view_hir_publication() -> void {
     let _ = fs_remove_all(get_scratch_dir())
     assert_msg(fs_mkdir_p(get_scratch_dir()), "mkdir scratch dir")
 
-    let cache_path = get_scratch_dir() + "/local.kview"
+    let cache_path = get_scratch_dir() + "/local.view.json"
     let mut sample = build_sample_hir_unit()
-    let mut blob = encode_kview_module_default(mut sample) catch { assert(false); return }
-    let first = publish_kview(cache_path, blob.clone()) catch { assert(false); return }
-    let second = publish_kview(cache_path, blob.clone()) catch { assert(false); return }
-    let _ = blob.set(blob.len() - 1, blob.index_get(blob.len() - 1) ^ 1)
-    let third = publish_kview(cache_path, blob.clone()) catch { assert(false); return }
+    let json = sample.serialize_json() catch { assert(false); return }
+    let first = publish_view_hir(cache_path, json) catch { assert(false); return }
+    let second = publish_view_hir(cache_path, json) catch { assert(false); return }
+    let third = publish_view_hir(cache_path, json + "\n") catch { assert(false); return }
     assert(first && !second && third)
     let basic_jsonl = get_scratch_dir() + "/ui_view_basic.jsonl"
     let basic_chk = run_ui_check(UiCheckOptions {
@@ -762,8 +429,8 @@ fn make_agent_test_unit(expose_sensitive: bool) -> ViewHirUnit {
     unit.view_id = 0xa9e17001
     unit.module = "app.auth"
     unit.fn_name = "LoginPanel"
-    unit.target_abi_id = make_target_abi_id(8)
-    unit.state_layout_fingerprint = compute_state_layout_fingerprint(unit.target_abi_id, mut unit.field_imports)
+    unit.target_abi_id = (1 << 16) | 8
+    unit.state_layout_fingerprint = ui_fnv1a_64(unit.module)
 
     unit.callback_imports.push(CallbackImport {
         callback_id: 3001,
@@ -861,7 +528,7 @@ fn test_agent_schema_and_sidecar() -> void {
         Err(e) => assert_msg(str_has(e, "E_UI_SENSITIVE_EXPOSED"), "expected E_UI_SENSITIVE_EXPOSED, got: " + e),
     }
 
-    // 2. Valid projection, digests, JSON sidecar & KVW1 binary sidecar verification
+    // 2. Valid projection, digests, JSON sidecar verification
     let mut good_unit = make_agent_test_unit(false)
     let mut projected = match project_agent_schema(mut good_unit, true) {
         Ok(move ns) => ns,
@@ -910,27 +577,8 @@ fn test_agent_schema_and_sidecar() -> void {
         Err(e) => assert_msg(false, "verify_view_hir_agent_sidecar failed: " + e),
     }
 
-    let mut art = match encode_kview_agent_artifact(mut good_unit, KviewEncodeOptions.default_opts()) {
-        Ok(move a) => a,
-        Err(e) => {
-            assert_msg(false, "encode_kview_agent_artifact failed: " + e)
-            return
-        },
-    }
-    let mut reg = ViewHostRegistry.for_unit(mut good_unit)
-    let mut cb = reg.callback_imports.remove(0) ?? { assert(false); return }
-    cb.parameters.push(CODEC_GERMAN_STRING24)
-    assert(reg.callback_imports.insert(0, move cb).is_ok())
-    let ver_ok = verify_kview_module_with_sidecar(mut art.view, mut reg, false, art.sidecar)
-    assert_msg(ver_ok.ok(), "verify_kview_module_with_sidecar positive failed: " + ver_ok.diagnostic)
-
-    // Tampered sidecar must fail verification
-    let tampered_sidecar = art.sidecar + " "
-    // Whitespace alone doesn't alter JSON parse, so tamper a label inside sidecar JSON:
     let broken_sidecar = "{\"schema\":\"kova.ui.agent.v1\",\"nodes\":[]}"
-    let ver_bad = verify_kview_module_with_sidecar(mut art.view, mut reg, false, broken_sidecar)
-    assert_msg(!ver_bad.ok(), "tampered agent sidecar must fail AGNT digest verification")
-    let _ = tampered_sidecar
+    assert_msg(verify_view_hir_agent_sidecar(hir_json, broken_sidecar).is_err(), "reject invalid sidecar")
 }
 
 // ============================================================================
@@ -1121,16 +769,15 @@ fn run_case(name: String, body: fn() -> void) -> void {
 }
 
 fn run_all() -> void {
-    run_case("[1/7] ViewHIR roundtrip & constant folding...", test_view_hir_roundtrip_and_folding)
-    run_case("[2/7] KVW1 wire & verifier...", test_kview_wire_and_verifier)
-    run_case("[3/7] ViewHIR checks & publication...", test_view_hir_publication)
+    run_case("ViewHIR roundtrip & constant folding...", test_view_hir_roundtrip_and_folding)
+    run_case("ViewHIR checks & publication...", test_view_hir_publication)
     run_case("Showcase web bundle...", test_showcase_web_bundle)
     run_case("GPU web bundle...", test_gpu_web_bundle)
-    run_case("[4/7] WGSL validator & uniform layout...", test_wgsl_validator_and_uniforms)
-    run_case("[5/7] AgentSchema projection, attenuation & sidecars...", test_agent_schema_and_sidecar)
-    run_case("[6/7] StateSnap layouts, FNV-1a & embedded-NUL defaults...", test_state_snap_layouts_and_nul_defaults)
+    run_case("WGSL validator & uniform layout...", test_wgsl_validator_and_uniforms)
+    run_case("AgentSchema projection, attenuation & sidecars...", test_agent_schema_and_sidecar)
+    run_case("StateSnap layouts, FNV-1a & embedded-NUL defaults...", test_state_snap_layouts_and_nul_defaults)
     run_case("Nested state catalog...", test_nested_state)
-    run_case("[7/7] Negative UI subset & lowering diagnostics...", test_negative_diagnostics)
+    run_case("Negative UI subset & lowering diagnostics...", test_negative_diagnostics)
     let _ = fs_remove_all(get_scratch_dir())
 }
 
