@@ -1,0 +1,258 @@
+//! Unified media asset cache: compute fit rectangles, describe vector/shadow
+//! payloads, enforce a byte budget with pinned-aware LRU, and select DPI keys.
+package x.ui.runtime.asset_cache
+
+import std.collections.{HashMap, Vec}
+
+pub enum ImageFitMode { Contain, Cover, Fill, ScaleDown, None }
+
+pub struct ImageRects {
+    pub src_x: f32 = 0.0,
+    pub src_y: f32 = 0.0,
+    pub src_w: f32 = 0.0,
+    pub src_h: f32 = 0.0,
+    pub dst_x: f32 = 0.0,
+    pub dst_y: f32 = 0.0,
+    pub dst_w: f32 = 0.0,
+    pub dst_h: f32 = 0.0,
+}
+
+pub enum VectorPathCmd {
+    MoveTo(f32, f32),
+    LineTo(f32, f32),
+    QuadTo(f32, f32, f32, f32),
+    CubicTo(f32, f32, f32, f32, f32, f32),
+    Close,
+}
+
+pub struct BoxShadowSpec {
+    pub offset_x: f32 = 0.0,
+    pub offset_y: f32 = 0.0,
+    pub blur_radius: f32 = 0.0,
+    pub spread_radius: f32 = 0.0,
+    pub rgba: u32 = 0,
+    pub inset: bool = false,
+}
+
+fn cache_finite(value: f32) -> bool {
+    return (builtin.bitcast[u32](value) & 2139095040) != 2139095040
+}
+
+fn cache_min(a: f32, b: f32) -> f32 {
+    if a < b { return a }
+    return b
+}
+
+fn cache_max(a: f32, b: f32) -> f32 {
+    if a > b { return a }
+    return b
+}
+
+pub fn compute_image_fit_rects(src_w: f32, src_h: f32, dst_w: f32, dst_h: f32, fit: ImageFitMode) -> ImageRects {
+    let mut out = ImageRects {}
+    if !cache_finite(src_w) || !cache_finite(src_h) || !cache_finite(dst_w) || !cache_finite(dst_h) {
+        return out
+    }
+    if src_w <= 0.0 || src_h <= 0.0 || dst_w <= 0.0 || dst_h <= 0.0 {
+        return out
+    }
+    out.src_w = src_w
+    out.src_h = src_h
+
+    if fit == ImageFitMode.Fill {
+        out.dst_w = dst_w
+        out.dst_h = dst_h
+        return out
+    }
+    if fit == ImageFitMode.None {
+        out.dst_w = src_w
+        out.dst_h = src_h
+        out.dst_x = (dst_w - src_w) / 2.0
+        out.dst_y = (dst_h - src_h) / 2.0
+        return out
+    }
+
+    let scale_x = dst_w / src_w
+    let scale_y = dst_h / src_h
+    let mut scale = if fit == ImageFitMode.Contain || fit == ImageFitMode.ScaleDown {
+        cache_min(scale_x, scale_y)
+    } else {
+        cache_max(scale_x, scale_y)
+    }
+    if fit == ImageFitMode.ScaleDown && scale > 1.0 { scale = 1.0 }
+    if !cache_finite(scale) || scale <= 0.0 { return out }
+
+    let render_w = src_w * scale
+    let render_h = src_h * scale
+    if fit == ImageFitMode.Cover {
+        if render_w > dst_w {
+            out.src_x = (render_w - dst_w) / (2.0 * scale)
+            out.src_w = dst_w / scale
+        }
+        if render_h > dst_h {
+            out.src_y = (render_h - dst_h) / (2.0 * scale)
+            out.src_h = dst_h / scale
+        }
+        out.dst_w = dst_w
+        out.dst_h = dst_h
+        return out
+    }
+
+    out.dst_w = cache_min(render_w, dst_w)
+    out.dst_h = cache_min(render_h, dst_h)
+    out.dst_x = (dst_w - out.dst_w) / 2.0
+    out.dst_y = (dst_h - out.dst_h) / 2.0
+    return out
+}
+
+struct AssetEntry {
+    bytes: usize,
+    ref_count: u32,
+    last_tick: u64,
+}
+
+impl AssetEntry {
+    fn is_pinned(self) -> bool { return self.ref_count > 0 }
+}
+
+pub struct AssetCache {
+    max_bytes: usize,
+    used_bytes: usize,
+    tick: u64,
+    entries: HashMap[String, AssetEntry],
+}
+
+impl AssetCache {
+    pub fn new(max_bytes: usize) -> AssetCache {
+        return AssetCache {
+            max_bytes: max_bytes,
+            used_bytes: 0,
+            tick: 0,
+            entries: HashMap[String, AssetEntry].new(),
+        }
+    }
+
+    pub fn used_bytes(self) -> usize { return self.used_bytes }
+    pub fn max_bytes(self) -> usize { return self.max_bytes }
+    pub fn len(self) -> i64 { return self.entries.len() }
+    pub fn contains(self, key: String) -> bool { return self.entries.contains(key) }
+
+    fn next_tick(mut self) -> u64 {
+        self.tick += 1
+        return self.tick
+    }
+
+    fn find_lru(self, exclude_key: String) -> Option[String] {
+        let keys = self.entries.keys()
+        let mut winner: Option[String] = None
+        let mut winner_tick: u64 = 0
+        let mut i: i64 = 0
+        while i < keys.len() {
+            let key = keys.index_get(i)
+            if key != exclude_key {
+                if let Some(entry) = self.entries.get(key) {
+                    if !entry[0].is_pinned() && (winner.is_none() || entry[0].last_tick < winner_tick) {
+                        winner = Some(key)
+                        winner_tick = entry[0].last_tick
+                    }
+                }
+            }
+            i += 1
+        }
+        return winner
+    }
+
+    fn evict_until_fits(mut self, additional: usize, exclude_key: String) -> bool {
+        let mut projected = self.used_bytes + additional
+        while projected > self.max_bytes {
+            let victim = self.find_lru(exclude_key) ?? { return false }
+            let removed = self.entries.remove(victim) ?? { return false }
+            self.used_bytes -= removed.bytes
+            projected -= removed.bytes
+        }
+        return true
+    }
+
+    pub fn insert(mut self, key: String, bytes: usize) -> bool {
+        if bytes > self.max_bytes { return false }
+        let mut exists = false
+        let mut existing_bytes: usize = 0
+        if let Some(entry) = self.entries.get(key) {
+            exists = true
+            existing_bytes = entry[0].bytes
+        }
+        let additional = if bytes > existing_bytes { bytes - existing_bytes } else { 0 }
+        let projected = self.used_bytes + additional
+        if projected > self.max_bytes && !self.evict_until_fits(additional, key) { return false }
+
+        let tick = self.next_tick()
+        if exists {
+            self.used_bytes = self.used_bytes - existing_bytes + bytes
+            if let Some(mut entry) = self.entries.get_mut(key) {
+                entry[0].last_tick = tick
+            }
+        } else {
+            let _ = self.entries.insert(key, AssetEntry { bytes: bytes, ref_count: 0, last_tick: tick })
+            self.used_bytes += bytes
+        }
+        return true
+    }
+
+    pub fn touch(mut self, key: String) -> bool {
+        let tick = self.next_tick()
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            entry[0].last_tick = tick
+        } else {
+            return false
+        }
+        return true
+    }
+
+    pub fn pin(mut self, key: String) -> bool {
+        let tick = self.next_tick()
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            if entry[0].ref_count == 4294967295 { return false }
+            entry[0].ref_count += 1
+            entry[0].last_tick = tick
+        } else {
+            return false
+        }
+        return true
+    }
+
+    pub fn unpin(mut self, key: String) -> bool {
+        let tick = self.next_tick()
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            if entry[0].ref_count == 0 { return false }
+            entry[0].ref_count -= 1
+            entry[0].last_tick = tick
+        } else {
+            return false
+        }
+        return true
+    }
+
+    pub fn ref_count(self, key: String) -> u32 {
+        let entry = self.entries.get(key) ?? { return 0 }
+        return entry[0].ref_count
+    }
+
+    pub fn remove(mut self, key: String) -> bool {
+        let entry = self.entries.remove(key) ?? { return false }
+        self.used_bytes -= entry.bytes
+        return true
+    }
+
+    pub fn evict_one(mut self) -> Option[String] {
+        let victim = self.find_lru("") ?? { return None }
+        let removed = self.entries.remove(victim) ?? { return None }
+        self.used_bytes -= removed.bytes
+        return Some(victim)
+    }
+}
+
+pub fn select_dpi_variant(key: String, scale_factor: f32) -> String {
+    if !cache_finite(scale_factor) || scale_factor < 1.5 { return key + "@1x" }
+    if scale_factor < 2.5 { return key + "@2x" }
+    return key + "@3x"
+}
