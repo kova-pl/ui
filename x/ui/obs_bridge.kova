@@ -1,0 +1,145 @@
+//! Single-writer UI flight recorder. Callers supply monotonic nanoseconds.
+package x.ui.obs_bridge
+
+import std.collections.{Vec}
+
+pub const UI_OBS_EV_TIME_EPOCH: u16 = 0x0001
+pub const UI_OBS_EV_RING_FREEZE: u16 = 0x0002
+pub const UI_OBS_EV_ARENA_BORROW: u16 = 0x2001
+pub const UI_OBS_EV_POOL_MISS: u16 = 0x2002
+pub const UI_OBS_EV_UI_FRAME_BEGIN: u16 = 0x7001
+pub const UI_OBS_EV_UI_FRAME_END: u16 = 0x7002
+pub const UI_OBS_EV_UI_REACTIVE_FLUSH: u16 = 0x7003
+pub const UI_OBS_EV_UI_SCROLL_FALLBACK: u16 = 0x7004
+pub const UI_OBS_EV_UI_CACHE_PRESSURE: u16 = 0x7005
+pub const UI_OBS_EV_UI_FAST_REFRESH: u16 = 0x7006
+
+pub struct UiObsRecord {
+    pub delta_ticks: u32 = 0,
+    pub event_kind: u16,
+    pub flags: u16 = 0,
+    pub task_id: u32 = 0,
+    pub loc_id: u32 = 0,
+    pub arg0: u64,
+    pub arg1: u64 = 0,
+}
+
+pub struct UiObsRecorder {
+    slots: Vec[UiObsRecord],
+    capacity: i64,
+    enabled: bool,
+    head: i64 = 0,
+    dropped_events: u64 = 0,
+    origin_ticks: u64 = 0,
+    origin_unix_ns: u64 = 0,
+    last_epoch_ticks: u64 = 0,
+    machine: u16 = 0,
+    worker_id: u32 = 0,
+}
+
+impl UiObsRecorder {
+    pub fn new(capacity: i64, enabled: bool) -> UiObsRecorder {
+        let size = if capacity < 16 { 16 } else if capacity > 4092 { 4092 } else { capacity }
+        return UiObsRecorder {
+            slots: Vec[UiObsRecord].with_capacity(size), capacity: size, enabled: enabled,
+        }
+    }
+
+    pub fn destroy(mut self) -> void {
+        self.enabled = false
+        self.slots = Vec[UiObsRecord].new()
+        self.head = 0
+        self.dropped_events = 0
+        self.last_epoch_ticks = self.origin_ticks
+    }
+
+    pub fn set_enabled(mut self, enabled: bool) -> void {
+        self.enabled = enabled
+    }
+
+    // Configure the clock before emitting the first record.
+    pub fn set_origin(mut self, origin_ticks: u64, origin_unix_ns: u64) -> void {
+        self.origin_ticks = origin_ticks
+        self.origin_unix_ns = origin_unix_ns
+        self.last_epoch_ticks = origin_ticks
+    }
+
+    pub fn set_identity(mut self, machine: u16, worker_id: u32) -> void {
+        self.machine = machine
+        self.worker_id = worker_id
+    }
+
+    fn retained(self, index: i64) -> UiObsRecord {
+        return self.slots[(self.head + index) % self.capacity]
+    }
+
+    fn publish(mut self, record: UiObsRecord) -> void {
+        if record.event_kind == UI_OBS_EV_TIME_EPOCH {
+            self.last_epoch_ticks = record.arg0
+        }
+        if self.slots.len() < self.capacity {
+            self.slots.push(record)
+        } else {
+            let oldest = self.slots[self.head]
+            // Keep retained deltas decodable when their epoch marker falls out.
+            if oldest.event_kind == UI_OBS_EV_TIME_EPOCH {
+                if self.origin_unix_ns != 0 {
+                    self.origin_unix_ns = self.origin_unix_ns.wrapping_add(oldest.arg0.wrapping_sub(self.origin_ticks))
+                }
+                self.origin_ticks = oldest.arg0
+            }
+            let _ = self.slots.set(self.head, record)
+            self.head = (self.head + 1) % self.capacity
+            self.dropped_events += 1
+        }
+    }
+
+    pub fn emit_raw(mut self, now_ticks: u64, kind: u16, flags: u16, task_id: u32,
+                    loc_id: u32, arg0: u64, arg1: u64) -> void {
+        if !self.enabled { return }
+        let mut delta = now_ticks.wrapping_sub(self.last_epoch_ticks)
+        if kind == UI_OBS_EV_TIME_EPOCH {
+            delta = 0
+        } else if now_ticks < self.last_epoch_ticks || delta > 4294967295 {
+            self.publish(UiObsRecord { event_kind: UI_OBS_EV_TIME_EPOCH, arg0: now_ticks })
+            delta = 0
+        }
+        self.publish(UiObsRecord {
+            delta_ticks: builtin.truncate[u32](delta), event_kind: kind, flags: flags,
+            task_id: task_id, loc_id: loc_id, arg0: arg0, arg1: arg1,
+        })
+    }
+
+    pub fn emit_frame_begin(mut self, now_ticks: u64, frame_seq: u64, budget_ns: u64) -> void {
+        self.emit_raw(now_ticks, UI_OBS_EV_UI_FRAME_BEGIN, 0, 0, 0, frame_seq, budget_ns)
+    }
+
+    pub fn emit_frame_end(mut self, now_ticks: u64, frame_seq: u64, elapsed_ns: u64,
+                          budget_ns: u64, loc_id: u32) -> void {
+        if !self.enabled { return }
+        let flags: u16 = if elapsed_ns > budget_ns { 1 } else { 0 }
+        self.emit_raw(now_ticks, UI_OBS_EV_UI_FRAME_END, flags, 0, loc_id, frame_seq, elapsed_ns)
+    }
+
+    pub fn emit_reactive_flush(mut self, now_ticks: u64, dirty_nodes: u64, cascade_depth: u64, loc_id: u32) -> void {
+        self.emit_raw(now_ticks, UI_OBS_EV_UI_REACTIVE_FLUSH, 0, 0, loc_id, dirty_nodes, cascade_depth)
+    }
+
+    pub fn emit_scroll_fallback(mut self, now_ticks: u64, reason: u64, damage_rects: u64, loc_id: u32) -> void {
+        self.emit_raw(now_ticks, UI_OBS_EV_UI_SCROLL_FALLBACK, 0, 0, loc_id, reason, damage_rects)
+    }
+
+    pub fn emit_cache_pressure(mut self, now_ticks: u64, cache_kind: u64, evicted_or_misses: u64, loc_id: u32) -> void {
+        self.emit_raw(now_ticks, UI_OBS_EV_UI_CACHE_PRESSURE, 0, 0, loc_id, cache_kind, evicted_or_misses)
+    }
+
+    pub fn emit_fast_refresh(mut self, now_ticks: u64, refresh_epoch: u64, elapsed_ns: u64, loc_id: u32) -> void {
+        self.emit_raw(now_ticks, UI_OBS_EV_UI_FAST_REFRESH, 0, 0, loc_id, refresh_epoch, elapsed_ns)
+    }
+
+    pub fn emit_arena_pressure(mut self, now_ticks: u64, is_pool_miss: bool, bytes: u64, loc_id: u32) -> void {
+        if !self.enabled { return }
+        let kind = if is_pool_miss { UI_OBS_EV_POOL_MISS } else { UI_OBS_EV_ARENA_BORROW }
+        self.emit_raw(now_ticks, kind, 0, 0, loc_id, bytes, 0)
+    }
+}
