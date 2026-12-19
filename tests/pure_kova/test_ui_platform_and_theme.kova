@@ -1,0 +1,683 @@
+//! Pure-Kova verification suite for KOV-1776:
+//! - Frozen Desktop Platform Services contract & HeadlessPlatformMock
+//!   (File Dialog, Multi-Window Manager, System Tray, Desktop Shell)
+//! - Signal-reactive ThemeRuntime composing with x.ui.state.signal
+
+package tests.pure_kova.test_ui_platform_and_theme
+
+import std.collections.{Vec}
+import x.ui.platform_services.{
+    CloseDecision,
+    DisplayMetrics,
+    FileDialogMode,
+    FileDialogRequest,
+    FileDialogResult,
+    FileFilter,
+    GlobalShortcutSpec,
+    HeadlessPlatformMock,
+    MOD_CTRL,
+    MOD_SHIFT,
+    SystemAppearance,
+    TrayCheckboxToggle,
+    TrayEvent,
+    TrayIconSpec,
+    TrayMenuItem,
+    TrayMenuItemKind,
+    WindowBounds,
+    WindowConfig,
+    WindowId,
+    WindowKind,
+    WindowManagerError,
+    WindowManagerState,
+    clamp_bounds_to_displays,
+    decode_and_clamp_window_manager_state,
+    decode_window_manager_state,
+    validate_file_dialog_request,
+    validate_open_url,
+}
+import x.ui.state.signal.{
+    DepId,
+    EffectId,
+    StateError,
+    StateRuntime,
+    StateValue,
+}
+import x.ui.theme.palette.{palette_resolve_slot_rgba}
+import x.ui.theme.theme_runtime.{
+    DensityMode,
+    ThemeMode,
+    ThemeRuntime,
+    ThemeTokens,
+    resolve_theme_tokens,
+}
+
+@pure
+@no_suspend
+fn veto_window_2(id: WindowId) -> CloseDecision {
+    if id.id == 2 {
+        return CloseDecision.Veto
+    }
+    return CloseDecision.Allow
+}
+
+@pure
+@no_suspend
+fn eval_theme_rev_x10(args: []StateValue) -> StateValue {
+    let rev = args[0].as_u64() ?? 0
+    return StateValue.Uint(rev * 10)
+}
+
+@pure
+@no_suspend
+fn theme_noop_effect(_id: EffectId, _epoch: u64, _values: []StateValue) -> void {
+    return
+}
+
+// =============================================================================
+// 1. File Dialog Contract & HeadlessPlatformMock
+// =============================================================================
+
+@test("file dialog FIFO responses, cardinality guard, and request validation")
+fn test_file_dialog_contract_and_mock() -> void {
+    let mut mock = HeadlessPlatformMock.new()
+
+    // Empty queue defaults to Cancelled.
+    let r_empty = mock.show_file_dialog(FileDialogRequest.new(FileDialogMode.OpenFile, "Open"))
+    assert(r_empty.is_cancelled())
+    assert_eq(mock.dialog_history.len(), 1)
+
+    // Enqueue single accepted path, multi accepted paths, and an error.
+    let mut one_path = Vec[String].new()
+    one_path.push("/workspace/readme.md")
+    mock.enqueue_file_dialog_result(FileDialogResult.Accepted(move one_path))
+
+    let mut two_paths = Vec[String].new()
+    two_paths.push("/workspace/a.kova")
+    two_paths.push("/workspace/b.kova")
+    mock.enqueue_file_dialog_result(FileDialogResult.Accepted(move two_paths))
+
+    let mut two_paths_bad = Vec[String].new()
+    two_paths_bad.push("/workspace/x.kova")
+    two_paths_bad.push("/workspace/y.kova")
+    mock.enqueue_file_dialog_result(FileDialogResult.Accepted(move two_paths_bad))
+
+    mock.enqueue_file_dialog_result(FileDialogResult.Error("permission denied"))
+
+    // 1) OpenFile with valid FileFilter succeeds with 1 path.
+    let mut exts = Vec[String].new()
+    exts.push("md")
+    exts.push("txt")
+    let mut filters = Vec[FileFilter].new()
+    filters.push(FileFilter.new("Documents", move exts))
+    let req1 = FileDialogRequest {
+        mode: FileDialogMode.OpenFile,
+        title: "Select Document",
+        default_dir: "/workspace",
+        default_name: "readme.md",
+        filters: move filters,
+    }
+    match mock.show_file_dialog(move req1) {
+        .Accepted(move paths) => {
+            assert_eq(paths.len(), 1)
+            assert(paths.index_get(0) == "/workspace/readme.md")
+        },
+        _ => { assert_msg(false, "expected Accepted(1 path)") },
+    }
+
+    // 2) OpenMultiple succeeds with 2 paths.
+    match mock.show_file_dialog(FileDialogRequest.new(FileDialogMode.OpenMultiple, "Select Sources")) {
+        .Accepted(move paths) => {
+            assert_eq(paths.len(), 2)
+            assert(paths.index_get(0) == "/workspace/a.kova")
+            assert(paths.index_get(1) == "/workspace/b.kova")
+        },
+        _ => { assert_msg(false, "expected Accepted(2 paths)") },
+    }
+
+    // 3) SaveFile rejects multiple paths via cardinality guard.
+    let r_card = mock.show_file_dialog(FileDialogRequest.new(FileDialogMode.SaveFile, "Save As"))
+    assert(r_card.is_error())
+
+    // 4) Queued Error propagates cleanly.
+    let r_err = mock.show_file_dialog(FileDialogRequest.new(FileDialogMode.OpenDirectory, "Pick Dir"))
+    assert(r_err.is_error())
+
+    // Validation rejects control characters and path separators in default_name / filters.
+    let bad_title = FileDialogRequest.new(FileDialogMode.OpenFile, "Bad\nTitle")
+    assert(bad_title.validate().is_err())
+    assert(validate_file_dialog_request(move bad_title).is_err())
+
+    let bad_name = FileDialogRequest {
+        mode: FileDialogMode.SaveFile,
+        title: "Save",
+        default_dir: "",
+        default_name: "../escape.txt",
+        filters: Vec[FileFilter].new(),
+    }
+    assert(bad_name.validate().is_err())
+    assert(validate_file_dialog_request(move bad_name).is_err())
+
+    let mut bad_exts = Vec[String].new()
+    bad_exts.push("kov/a")
+    let mut bad_filters = Vec[FileFilter].new()
+    bad_filters.push(FileFilter.new("Broken", move bad_exts))
+    let bad_filter_req = FileDialogRequest {
+        mode: FileDialogMode.OpenFile,
+        title: "Open",
+        default_dir: "",
+        default_name: "",
+        filters: move bad_filters,
+    }
+    assert(mock.show_file_dialog(move bad_filter_req).is_error())
+}
+
+// =============================================================================
+// 2. Multi-Window Manager: Handle Table, Modal Blocking & Close Veto Hook
+// =============================================================================
+
+@test("multi-window modal blocking, close veto hook, and cascade force_close")
+fn test_window_manager_modal_and_close_veto() -> void {
+    let mut mock = HeadlessPlatformMock.new()
+
+    // Invalid bounds rejected.
+    let bad_bounds = mock.open_window(WindowConfig {
+        title: "Zero",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 0.0, y: 0.0, w: 0.0, h: 400.0, maximized: false },
+    })
+    assert(bad_bounds.is_err())
+
+    // Missing parent rejected.
+    let bad_parent = mock.open_window(WindowConfig {
+        title: "Orphan",
+        kind: WindowKind.Modal,
+        bounds: WindowBounds { x: 100.0, y: 100.0, w: 400.0, h: 300.0, maximized: false },
+        parent: Some(WindowId { id: 999 }),
+    })
+    assert(bad_parent.is_err())
+
+    // Open main window (id=1) and secondary window (id=2).
+    let main_win = mock.open_window(WindowConfig {
+        title: "Main Workspace",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 100.0, y: 100.0, w: 1000.0, h: 700.0, maximized: false },
+    }) catch { assert_msg(false, "open main"); return }
+    assert_eq(main_win.id, 1)
+
+    let doc_win = mock.open_window(WindowConfig {
+        title: "Unsaved Document",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 200.0, y: 140.0, w: 800.0, h: 600.0, maximized: false },
+    }) catch { assert_msg(false, "open doc"); return }
+    assert_eq(doc_win.id, 2)
+
+    // Open a Modal child on main_win (id=3).
+    let modal_win = mock.open_window(WindowConfig {
+        title: "Confirm Settings",
+        kind: WindowKind.Modal,
+        bounds: WindowBounds { x: 400.0, y: 300.0, w: 420.0, h: 260.0, maximized: false },
+        parent: Some(main_win),
+    }) catch { assert_msg(false, "open modal"); return }
+    assert(mock.windows.is_blocked_by_modal(main_win))
+    assert_eq(mock.windows.modal_children(main_win).len(), 1)
+
+    // Parent cannot be focused or gracefully closed while modal child is alive.
+    match mock.focus_window(main_win) {
+        Err(.BlockedByModal(mid)) => { assert_eq(mid.id, modal_win.id) },
+        _ => { assert_msg(false, "expected BlockedByModal on focus") },
+    }
+    match mock.request_close_window(main_win) {
+        Err(.BlockedByModal(mid)) => { assert_eq(mid.id, modal_win.id) },
+        _ => { assert_msg(false, "expected BlockedByModal on close") },
+    }
+
+    // Closing modal unblocks main_win and restores focus to main_win.
+    assert(mock.request_close_window(modal_win).is_ok())
+    assert(!mock.windows.is_blocked_by_modal(main_win))
+    let focused = mock.windows.focused_window() ?? { assert_msg(false, "no focus"); return }
+    assert_eq(focused.id, main_win.id)
+
+    // Register close-veto hook that vetoes id=2.
+    mock.windows.set_close_veto_hook(Some(veto_window_2))
+    match mock.request_close_window(doc_win) {
+        Err(.CloseVetoed(vid)) => { assert_eq(vid.id, doc_win.id) },
+        _ => { assert_msg(false, "expected CloseVetoed by hook") },
+    }
+    let rec2 = mock.windows.get(doc_win) ?? { assert_msg(false, "doc_win missing"); return }
+    assert_eq(rec2.close_veto_count, 1)
+
+    // Per-window veto flag also blocks close even when hook allows id=1.
+    assert(mock.windows.set_close_veto(main_win, true).is_ok())
+    match mock.request_close_window(main_win) {
+        Err(.CloseVetoed(vid)) => { assert_eq(vid.id, main_win.id) },
+        _ => { assert_msg(false, "expected CloseVetoed by per-window flag") },
+    }
+
+    // Open a Tool child on doc_win, then force_close(doc_win) bypasses veto and cascades!
+    let tool_win = mock.open_window(WindowConfig {
+        title: "Inspector",
+        kind: WindowKind.Tool,
+        bounds: WindowBounds { x: 900.0, y: 140.0, w: 320.0, h: 500.0, maximized: false },
+        parent: Some(doc_win),
+    }) catch { assert_msg(false, "open tool"); return }
+    assert_eq(mock.windows.active_count(), 3)
+
+    assert(mock.force_close_window(doc_win).is_ok())
+    assert(mock.windows.get(doc_win).is_none())
+    assert(mock.windows.get(tool_win).is_none())
+    assert_eq(mock.windows.active_count(), 1)
+
+    // Clearing per-window veto allows graceful close of main_win.
+    assert(mock.windows.set_close_veto(main_win, false).is_ok())
+    assert(mock.request_close_window(main_win).is_ok())
+    assert_eq(mock.windows.active_count(), 0)
+}
+
+// =============================================================================
+// 3. Multi-Display Bounds Clamping & Unplugged Monitor Rescue
+// =============================================================================
+
+@test("multi-display clamping rescues windows stranded on unplugged external monitor")
+fn test_multi_display_clamping_and_monitor_unplug() -> void {
+    let mut mock = HeadlessPlatformMock.new()
+
+    // Connect primary 1920x1080 + external 2560x1440 to the right.
+    let mut dual = Vec[DisplayMetrics].new()
+    dual.push(DisplayMetrics {
+        display_id: 1, x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, scale_factor: 2.0, primary: true,
+    })
+    dual.push(DisplayMetrics {
+        display_id: 2, x: 1920.0, y: 0.0, w: 2560.0, h: 1440.0, scale_factor: 1.0, primary: false,
+    })
+    assert_eq(mock.set_displays(move dual), 0)
+
+    // Open window on the external monitor and one on the primary monitor.
+    let ext_win = mock.open_window(WindowConfig {
+        title: "External Monitor Window",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 2400.0, y: 200.0, w: 1400.0, h: 900.0, maximized: false },
+    }) catch { assert_msg(false, "open ext"); return }
+    let prim_win = mock.open_window(WindowConfig {
+        title: "Primary Window",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 100.0, y: 100.0, w: 800.0, h: 600.0, maximized: false },
+    }) catch { assert_msg(false, "open prim"); return }
+
+    let ext_before = mock.windows.get(ext_win) ?? { assert_msg(false, "ext missing"); return }
+    assert(ext_before.bounds.x == 2400.0)
+
+    // Unplug external monitor -> only primary 1920x1080 remains!
+    let mut single = Vec[DisplayMetrics].new()
+    single.push(DisplayMetrics {
+        display_id: 1, x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, scale_factor: 2.0, primary: true,
+    })
+    let adjusted = mock.set_displays(move single)
+    assert_eq(adjusted, 1)
+
+    // External window MUST now sit completely inside [0..1920] x [0..1080].
+    let ext_after = mock.windows.get(ext_win) ?? { assert_msg(false, "ext missing after"); return }
+    assert(ext_after.bounds.x >= 0.0)
+    assert(ext_after.bounds.y >= 0.0)
+    assert(ext_after.bounds.x + ext_after.bounds.w <= 1920.0)
+    assert(ext_after.bounds.y + ext_after.bounds.h <= 1080.0)
+
+    // Primary window stayed untouched.
+    let prim_after = mock.windows.get(prim_win) ?? { assert_msg(false, "prim missing"); return }
+    assert(prim_after.bounds.x == 100.0 && prim_after.bounds.y == 100.0)
+
+    // Oversized & maximized clamping edge cases.
+    let mut one_disp = Vec[DisplayMetrics].new()
+    one_disp.push(DisplayMetrics {
+        display_id: 1, x: 0.0, y: 0.0, w: 1280.0, h: 720.0, scale_factor: 1.0, primary: true,
+    })
+    let oversized = clamp_bounds_to_displays(
+        WindowBounds { x: -500.0, y: -300.0, w: 3000.0, h: 2000.0, maximized: false },
+        160.0,
+        120.0,
+        one_disp.as_slice(),
+    )
+    assert(oversized.x == 0.0 && oversized.y == 0.0 && oversized.w == 1280.0 && oversized.h == 720.0)
+
+    let max_b = clamp_bounds_to_displays(
+        WindowBounds { x: 4000.0, y: 2000.0, w: 600.0, h: 400.0, maximized: true },
+        160.0,
+        120.0,
+        one_disp.as_slice(),
+    )
+    assert(max_b.maximized && max_b.x == 0.0 && max_b.y == 0.0 && max_b.w == 1280.0 && max_b.h == 720.0)
+}
+
+// =============================================================================
+// 4. Window Manager Wire Encode/Decode Persistence
+// =============================================================================
+
+@test("window manager wire persistence round-trips faithfully and rejects corruption")
+fn test_window_manager_wire_persistence() -> void {
+    let mut displays = Vec[DisplayMetrics].new()
+    displays.push(DisplayMetrics {
+        display_id: 1, x: 0.0, y: 0.0, w: 1920.0, h: 1080.0, scale_factor: 1.0, primary: true,
+    })
+    displays.push(DisplayMetrics {
+        display_id: 2, x: 1920.0, y: 0.0, w: 1920.0, h: 1080.0, scale_factor: 1.0, primary: false,
+    })
+
+    let mut wm = WindowManagerState.new()
+    let w1 = wm.create_window(WindowConfig {
+        title: "Editor: main.kova (unsaved)",
+        kind: WindowKind.Normal,
+        bounds: WindowBounds { x: 120.5, y: 80.25, w: 1100.0, h: 720.0, maximized: false },
+        resizable: true,
+        min_w: 320.0,
+        min_h: 240.0,
+        visible: true,
+        close_veto_enabled: true,
+    }, displays.as_slice()) catch { assert_msg(false, "w1"); return }
+
+    let w2 = wm.create_window(WindowConfig {
+        title: "Floating Palette",
+        kind: WindowKind.Tool,
+        bounds: WindowBounds { x: 2100.0, y: 150.0, w: 360.0, h: 520.0, maximized: false },
+        parent: Some(w1),
+        resizable: false,
+        min_w: 200.0,
+        min_h: 200.0,
+        visible: true,
+        close_veto_enabled: false,
+    }, displays.as_slice()) catch { assert_msg(false, "w2"); return }
+
+    let _ = wm.create_window(WindowConfig {
+        title: "Splash",
+        kind: WindowKind.Frameless,
+        bounds: WindowBounds { x: 640.0, y: 360.0, w: 480.0, h: 300.0, maximized: false },
+        visible: false,
+    }, displays.as_slice()) catch { assert_msg(false, "w3"); return }
+
+    let wire1 = wm.encode_wire()
+    let restored = decode_window_manager_state(wire1) catch { assert_msg(false, "decode wire"); return }
+    assert_eq(restored.active_count(), 3)
+    assert(restored.encode_wire() == wire1)
+
+    let r1 = restored.get(w1) ?? { assert_msg(false, "r1 missing"); return }
+    assert(r1.title == "Editor: main.kova (unsaved)")
+    assert(r1.bounds.x == 120.5 && r1.bounds.y == 80.25)
+    assert(r1.close_veto_enabled)
+
+    let r2 = restored.get(w2) ?? { assert_msg(false, "r2 missing"); return }
+    assert(r2.kind.equals(WindowKind.Tool))
+    assert(!r2.resizable)
+    let r2_parent = r2.parent ?? { assert_msg(false, "r2 parent missing"); return }
+    assert_eq(r2_parent.id, w1.id)
+
+    let rfoc = restored.focused_window() ?? { assert_msg(false, "focused missing"); return }
+    assert_eq(rfoc.id, w2.id)
+
+    // Restore onto a smaller single display -> w2 at x=2100 gets clamped back onto primary!
+    let mut small = Vec[DisplayMetrics].new()
+    small.push(DisplayMetrics {
+        display_id: 1, x: 0.0, y: 0.0, w: 1280.0, h: 720.0, scale_factor: 1.0, primary: true,
+    })
+    let clamped_wm = decode_and_clamp_window_manager_state(wire1, small.as_slice()) catch {
+        assert_msg(false, "decode_and_clamp");
+        return
+    }
+    let c2 = clamped_wm.get(w2) ?? { assert_msg(false, "c2 missing"); return }
+    assert(c2.bounds.x >= 0.0 && c2.bounds.x + c2.bounds.w <= 1280.0)
+
+    // Malformed wire snapshots must fail cleanly.
+    assert(decode_window_manager_state("BAD_HDR\nM 2 0\n").is_err())
+    assert(decode_window_manager_state("KWM1\nM 2 99\n").is_err())
+    assert(decode_window_manager_state("KWM1\nM 3 0\nW 1 0 1 0 0 1120403456 1120403456 0 1 1120403456 1120403456 1 0 Self\n").is_err())
+    assert(decode_window_manager_state("KWM1\nM 3 0\nW 1 0 99 0 0 1120403456 1120403456 0 1 1120403456 1120403456 1 0 Dangling\n").is_err())
+    assert(decode_window_manager_state("KWM1\nM 3 0\nW 1 0 0 short\n").is_err())
+}
+
+// =============================================================================
+// 5. System Tray Contract
+// =============================================================================
+
+@test("system tray menu actions, checkbox toggles, submenus, and event draining")
+fn test_system_tray_contract() -> void {
+    let mut mock = HeadlessPlatformMock.new()
+    mock.set_tray_visible(true)
+    mock.set_tray_icon(TrayIconSpec {
+        icon_id: "app-status-idle",
+        tooltip: "Keel Studio",
+        template_icon: true,
+        badge_text: "2",
+    })
+    assert(mock.tray.visible)
+    assert(mock.tray.icon.tooltip == "Keel Studio")
+
+    let mut menu = Vec[TrayMenuItem].new()
+    menu.push(TrayMenuItem.action(1, "Show Window"))
+    menu.push(TrayMenuItem.checkbox(2, "Launch at Login", false))
+    menu.push(TrayMenuItem.separator(3))
+    menu.push(TrayMenuItem.submenu(4, "Profiles"))
+    menu.push(TrayMenuItem.action(5, "Work").with_parent(4))
+    menu.push(TrayMenuItem.action(6, "Disabled Action").with_enabled(false))
+    mock.set_tray_menu(move menu)
+
+    assert_eq(mock.tray.submenu_children(4).len(), 1)
+
+    // Action activation
+    match mock.simulate_tray_menu_click(1) {
+        Ok(.MenuItemActivated(id)) => { assert_eq(id, 1) },
+        _ => { assert_msg(false, "expected MenuItemActivated(1)") },
+    }
+
+    // Checkbox toggles false -> true -> false
+    match mock.simulate_tray_menu_click(2) {
+        Ok(.CheckboxToggled(toggle)) => {
+            assert_eq(toggle.item_id, 2)
+            assert(toggle.checked)
+        },
+        _ => { assert_msg(false, "expected CheckboxToggled(true)") },
+    }
+    match mock.simulate_tray_menu_click(2) {
+        Ok(.CheckboxToggled(toggle)) => {
+            assert_eq(toggle.item_id, 2)
+            assert(!toggle.checked)
+        },
+        _ => { assert_msg(false, "expected CheckboxToggled(false)") },
+    }
+
+    // Submenu child action succeeds; separator, submenu container, disabled, missing all fail.
+    assert(mock.simulate_tray_menu_click(5).is_ok())
+    assert(mock.simulate_tray_menu_click(3).is_err())
+    assert(mock.simulate_tray_menu_click(4).is_err())
+    assert(mock.simulate_tray_menu_click(6).is_err())
+    assert(mock.simulate_tray_menu_click(999).is_err())
+
+    mock.tray.emit_icon_click()
+    mock.tray.emit_icon_double_click()
+    let events = mock.drain_tray_events()
+    assert_eq(events.len(), 6)
+    assert_eq(mock.drain_tray_events().len(), 0)
+}
+
+// =============================================================================
+// 6. Desktop Shell: Strict URL Allowlist & Global Shortcuts
+// =============================================================================
+
+@test("desktop shell validate_open_url allowlist and global shortcut registry")
+fn test_desktop_shell_url_and_shortcuts() -> void {
+    let mut mock = HeadlessPlatformMock.new()
+
+    // Allowed URLs
+    assert(mock.open_url("https://example.com/docs?v=1#top").is_ok())
+    assert(mock.open_url("http://localhost:8080/health").is_ok())
+    assert(mock.open_url("HTTPS://EXAMPLE.ORG/CaseInsensitive").is_ok())
+    assert(mock.open_url("mailto:team@example.com").is_ok())
+    assert(mock.open_url("MAILTO:dev@example.org?subject=Hello").is_ok())
+    assert_eq(mock.opened_urls.len(), 5)
+
+    // Rejected URLs: dangerous schemes, control chars, newlines, whitespace, malformed authority
+    assert(mock.open_url("file:///etc/passwd").is_err())
+    assert(mock.open_url("javascript:alert(1)").is_err())
+    assert(mock.open_url("JAVASCRIPT:void(0)").is_err())
+    assert(mock.open_url("data:text/html,<script>x</script>").is_err())
+    assert(mock.open_url("ftp://files.example.com/a").is_err())
+    assert(mock.open_url("https://example.com/a\nEvil-Header: 1").is_err())
+    assert(mock.open_url("https://example.com/a\r\nb").is_err())
+    assert(mock.open_url("https://example.com/a\tb").is_err())
+    assert(mock.open_url("https://example.com/has space").is_err())
+    assert(mock.open_url("https:///empty-host").is_err())
+    assert(mock.open_url("mailto:not-an-email").is_err())
+    assert(mock.open_url("").is_err())
+    assert(validate_open_url("relative/path").is_err())
+    assert_eq(mock.rejected_urls.len(), 12)
+
+    // Global shortcuts: register, conflict detection, simulate, unregister
+    assert(mock.register_shortcut(GlobalShortcutSpec {
+        id: 10, key_code: 75, mods: MOD_CTRL | MOD_SHIFT,
+    }).is_ok())
+    // Duplicate ID rejected
+    assert(mock.register_shortcut(GlobalShortcutSpec {
+        id: 10, key_code: 80, mods: MOD_CTRL,
+    }).is_err())
+    // Duplicate (key_code, mods) combo rejected
+    assert(mock.register_shortcut(GlobalShortcutSpec {
+        id: 11, key_code: 75, mods: MOD_CTRL | MOD_SHIFT,
+    }).is_err())
+    // Zero id / key_code rejected
+    assert(mock.register_shortcut(GlobalShortcutSpec { id: 0, key_code: 65, mods: MOD_CTRL }).is_err())
+    assert(mock.register_shortcut(GlobalShortcutSpec { id: 12, key_code: 0, mods: MOD_CTRL }).is_err())
+
+    let hit = mock.simulate_shortcut_press(75, MOD_CTRL | MOD_SHIFT) ?? {
+        assert_msg(false, "expected shortcut trigger");
+        return
+    }
+    assert_eq(hit, 10)
+    assert(mock.simulate_shortcut_press(75, MOD_CTRL).is_none())
+    assert_eq(mock.triggered_shortcuts.len(), 1)
+
+    assert(mock.unregister_shortcut(10))
+    assert(!mock.unregister_shortcut(10))
+    assert(mock.simulate_shortcut_press(75, MOD_CTRL | MOD_SHIFT).is_none())
+}
+
+// =============================================================================
+// 7. Signal-Reactive ThemeRuntime + No-Op Suppression + OS Sync
+// =============================================================================
+
+@test("ThemeRuntime reacts via StateRuntime signal with strict no-op suppression")
+fn test_theme_runtime_reactive_signals_and_tokens() -> void {
+    let mut rt = StateRuntime.new()
+    let mut theme = ThemeRuntime.new_default(mut rt)
+    let mut mock = HeadlessPlatformMock.new()
+
+    // Subscribe both a ComputedId and an EffectId to ThemeRuntime's backing SignalId.
+    let mut deps = Vec[DepId].new()
+    deps.push(DepId.Signal(theme.signal()))
+    let derived = rt.create_computed(deps.as_slice(), eval_theme_rev_x10) catch {
+        assert_msg(false, "create computed");
+        return
+    }
+    let eff = rt.create_effect(deps.as_slice(), Some(theme_noop_effect)) catch {
+        assert_msg(false, "create effect");
+        return
+    }
+
+    // Initial state: Light + Default, revision 1, effect ran once on attach.
+    assert(theme.mode().equals(ThemeMode.Light))
+    assert(theme.density().equals(DensityMode.Default))
+    assert_eq(theme.revision(), 1)
+    assert_eq(rt.effect_run_count(eff) catch { 999 }, 1)
+    let v0 = rt.get_computed(derived) catch { assert_msg(false, "get_computed 0"); return }
+    assert_eq(v0.as_u64() ?? 0, 10)
+    assert_eq(rt.computed_recompute_count(derived) catch { 999 }, 1)
+
+    // Light tokens match single-source-of-truth x.ui.theme.palette.
+    let light_tokens = theme.tokens()
+    assert_eq(light_tokens.surface, palette_resolve_slot_rgba(4, false) ?? 0)
+    assert_eq(light_tokens.text_primary, palette_resolve_slot_rgba(2, false) ?? 0)
+    assert_eq(light_tokens.accent, palette_resolve_slot_rgba(7, false) ?? 0)
+    assert_eq(light_tokens.focus_ring, palette_resolve_slot_rgba(23, false) ?? 0)
+
+    // No-op set_mode(Light) and set_density(Default) MUST NOT bump signal or flush effect!
+    let noop1 = theme.set_mode(mut rt, ThemeMode.Light) catch { assert_msg(false, "noop1"); return }
+    let noop2 = theme.set_density(mut rt, DensityMode.Default) catch { assert_msg(false, "noop2"); return }
+    assert(!noop1)
+    assert(!noop2)
+    assert_eq(theme.revision(), 1)
+    assert_eq(theme.noop_suppressions(), 2)
+    assert_eq(rt.effect_run_count(eff) catch { 999 }, 1)
+    assert_eq(rt.computed_recompute_count(derived) catch { 999 }, 1)
+
+    // Switch mode via OS appearance sync (HeadlessPlatformMock -> ThemeRuntime).
+    assert(mock.set_system_appearance(SystemAppearance.Dark))
+    assert(!mock.set_system_appearance(SystemAppearance.Dark))
+    let synced_dark = theme.sync_system_appearance(mut rt, mock.system_appearance()) catch {
+        assert_msg(false, "sync dark");
+        return
+    }
+    assert(synced_dark)
+    assert(theme.mode().equals(ThemeMode.Dark))
+    assert_eq(theme.revision(), 2)
+    assert_eq(rt.effect_run_count(eff) catch { 999 }, 2)
+    let v1 = rt.get_computed(derived) catch { assert_msg(false, "get_computed 1"); return }
+    assert_eq(v1.as_u64() ?? 0, 20)
+    assert_eq(rt.computed_recompute_count(derived) catch { 999 }, 2)
+
+    let dark_tokens = theme.tokens()
+    assert_eq(dark_tokens.surface, palette_resolve_slot_rgba(4, true) ?? 0)
+    assert(dark_tokens.surface != light_tokens.surface)
+    assert(dark_tokens.text_primary != light_tokens.text_primary)
+
+    // Repeated sync with same Dark appearance is suppressed!
+    let synced_again = theme.sync_system_appearance(mut rt, SystemAppearance.Dark) catch {
+        assert_msg(false, "sync dark again");
+        return
+    }
+    assert(!synced_again)
+    assert_eq(theme.revision(), 2)
+    assert_eq(theme.noop_suppressions(), 3)
+    assert_eq(rt.effect_run_count(eff) catch { 999 }, 2)
+
+    // Disabling follow_system suppresses OS HighContrast sync.
+    theme.set_follow_system(false)
+    let ignored_hc = theme.sync_system_appearance(mut rt, SystemAppearance.HighContrast) catch {
+        assert_msg(false, "sync ignored");
+        return
+    }
+    assert(!ignored_hc)
+    assert(theme.mode().equals(ThemeMode.Dark))
+    assert_eq(theme.noop_suppressions(), 4)
+    assert_eq(rt.effect_run_count(eff) catch { 999 }, 2)
+
+    // Explicit set_mode(HighContrast) + set_density(Compact) + set_density(Comfortable).
+    assert(theme.set_mode(mut rt, ThemeMode.HighContrast) catch { assert_msg(false, "hc"); return })
+    let hc_tokens = theme.tokens()
+    assert_eq(hc_tokens.surface, 0x000000ff)
+    assert_eq(hc_tokens.text_primary, 0xffffffff)
+    assert_eq(hc_tokens.focus_ring, 0xffff00ff)
+    assert_eq(rt.effect_run_count(eff) catch { 999 }, 3)
+
+    assert(theme.set_density(mut rt, DensityMode.Compact) catch { assert_msg(false, "compact"); return })
+    let compact_t = theme.tokens()
+    assert_eq(rt.effect_run_count(eff) catch { 999 }, 4)
+
+    assert(theme.set_density(mut rt, DensityMode.Comfortable) catch { assert_msg(false, "comfortable"); return })
+    let comfort_t = theme.tokens()
+    assert_eq(rt.effect_run_count(eff) catch { 999 }, 5)
+
+    // Verify monotonic density scales: Compact < Default < Comfortable.
+    let default_t = resolve_theme_tokens(ThemeMode.HighContrast, DensityMode.Default)
+    assert(compact_t.space_md < default_t.space_md && default_t.space_md < comfort_t.space_md)
+    assert(compact_t.radius_md < default_t.radius_md && default_t.radius_md < comfort_t.radius_md)
+    assert(compact_t.font_md < default_t.font_md && default_t.font_md < comfort_t.font_md)
+    assert(compact_t.font_mono < default_t.font_mono && default_t.font_mono < comfort_t.font_mono)
+
+    // Dispose cleans up backing signal in StateRuntime.
+    assert(rt.dispose_effect(eff).is_ok())
+    assert(rt.dispose_computed(derived).is_ok())
+    assert(theme.dispose(mut rt).is_ok())
+    assert_eq(rt.stats().active_signals, 0)
+
+    let after_dispose = theme.set_mode(mut rt, ThemeMode.Light)
+    let is_disposed = match after_dispose {
+        Err(.Disposed) => true,
+        _ => false,
+    }
+    assert(is_disposed)
+}
