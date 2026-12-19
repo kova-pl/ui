@@ -1,5 +1,6 @@
 #include "kova/ui_host/macos_host.hpp"
 #include "kova/ui_host/apple_common.hpp"
+#include "rtp2_decoder.hpp"
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 #include <algorithm>
@@ -374,3 +375,164 @@ for (const auto& it : state_->menu_items) { if (!it.key_equivalent.empty() && ui
 if (!it.enabled) return std::nullopt; state_->push_ev({MacOsEventKind::MenuAction, state_->live_gen->load(), 0, 0, 0, 0, it.action_id, 1.0f}); return it.action_id; } } return std::nullopt; }
 std::optional<MacOsDesktopEvent> MacOsNativeHost::next_desktop_event() { require_main_thread(); if (!state_->win_open.load()) return std::nullopt; std::lock_guard lk(state_->ev_mu); if (state_->ev_q.empty()) return std::nullopt; auto e = state_->ev_q.front(); state_->ev_q.pop_front(); return e; }
 uint64_t MacOsNativeHost::stale_wake_drops() const noexcept { return state_->stale_wakes.load(); } }
+
+extern "C" int32_t kova_macos_host_submit_rtp2_tape(
+    void* cg_context,
+    const uint8_t* tape_bytes,
+    size_t tape_len,
+    kova::ui_host::rtp2::Rtp2FrameSummary* out_summary) noexcept {
+  using namespace kova::ui_host::rtp2;
+  if (!cg_context) {
+    const Rtp2FrameSummary summary = validate_rtp2(tape_bytes, tape_len);
+    if (out_summary) *out_summary = summary;
+    return static_cast<int32_t>(summary.status);
+  }
+
+  CGContextRef ctx = static_cast<CGContextRef>(cg_context);
+  float opacity_stack[128];
+  size_t opacity_sp = 0;
+  float current_opacity = 1.0f;
+
+  auto add_rounded_rect = [](CGContextRef c, CGRect rect, float radius) noexcept {
+    const CGFloat cr = std::min<CGFloat>(
+        static_cast<CGFloat>(radius),
+        std::min(rect.size.width, rect.size.height) * 0.5);
+    if (cr > 0.0) {
+      CGPathRef path = CGPathCreateWithRoundedRect(rect, cr, cr, nullptr);
+      if (path) {
+        CGContextAddPath(c, path);
+        CGPathRelease(path);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const Rtp2FrameSummary summary = decode_rtp2(
+      tape_bytes, tape_len, [&](const Rtp2Command& cmd) noexcept {
+        switch (cmd.opcode) {
+          case Rtp2Opcode::PushClip: {
+            CGContextSaveGState(ctx);
+            const CGRect r = CGRectMake(cmd.clip.x, cmd.clip.y,
+                                        cmd.clip.width, cmd.clip.height);
+            if (cmd.clip.corner_radius > 0.0f &&
+                add_rounded_rect(ctx, r, cmd.clip.corner_radius)) {
+              CGContextClip(ctx);
+            } else {
+              CGContextClipToRect(ctx, r);
+            }
+            break;
+          }
+          case Rtp2Opcode::PopClip: {
+            CGContextRestoreGState(ctx);
+            break;
+          }
+          case Rtp2Opcode::FillRect: {
+            const auto col = unpack_rgba8(cmd.fill.color_rgba);
+            CGContextSetRGBFillColor(ctx, col.r / 255.0, col.g / 255.0,
+                                     col.b / 255.0, col.a / 255.0);
+            const CGRect r = CGRectMake(cmd.fill.x, cmd.fill.y,
+                                        cmd.fill.width, cmd.fill.height);
+            if (cmd.fill.corner_radius > 0.0f &&
+                add_rounded_rect(ctx, r, cmd.fill.corner_radius)) {
+              CGContextFillPath(ctx);
+            } else {
+              CGContextFillRect(ctx, r);
+            }
+            break;
+          }
+          case Rtp2Opcode::StrokeRect: {
+            const auto col = unpack_rgba8(cmd.stroke.color_rgba);
+            CGContextSetRGBStrokeColor(ctx, col.r / 255.0, col.g / 255.0,
+                                       col.b / 255.0, col.a / 255.0);
+            CGContextSetLineWidth(ctx, cmd.stroke.stroke_width);
+            const CGRect r = CGRectMake(cmd.stroke.x, cmd.stroke.y,
+                                        cmd.stroke.width, cmd.stroke.height);
+            if (cmd.stroke.corner_radius > 0.0f &&
+                add_rounded_rect(ctx, r, cmd.stroke.corner_radius)) {
+              CGContextStrokePath(ctx);
+            } else {
+              CGContextStrokeRect(ctx, r);
+            }
+            break;
+          }
+          case Rtp2Opcode::DrawTextRun: {
+            if (cmd.text.text.empty() || cmd.text.font_size <= 0.0f) break;
+            CGContextSaveGState(ctx);
+            CFStringRef str = CFStringCreateWithBytes(
+                kCFAllocatorDefault,
+                reinterpret_cast<const UInt8*>(cmd.text.text.data()),
+                static_cast<CFIndex>(cmd.text.text.size()),
+                kCFStringEncodingUTF8, false);
+            if (str) {
+              CTFontRef font = kova::ui_host::apple_common::create_font(
+                  0, static_cast<CGFloat>(cmd.text.font_size));
+              const auto col = unpack_rgba8(cmd.text.color_rgba);
+              CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+              const CGFloat comps[4] = {
+                  col.r / 255.0, col.g / 255.0, col.b / 255.0, col.a / 255.0};
+              CGColorRef cg_color = cs ? CGColorCreate(cs, comps) : nullptr;
+              const void* keys[2] = {
+                  kCTFontAttributeName, kCTForegroundColorAttributeName};
+              const void* vals[2] = {font, cg_color};
+              const CFIndex count = cg_color ? 2 : 1;
+              CFDictionaryRef attrs = CFDictionaryCreate(
+                  kCFAllocatorDefault, keys, vals, count,
+                  &kCFTypeDictionaryKeyCallBacks,
+                  &kCFTypeDictionaryValueCallBacks);
+              CFAttributedStringRef attr_str = attrs
+                  ? CFAttributedStringCreate(kCFAllocatorDefault, str, attrs)
+                  : nullptr;
+              CTLineRef line = attr_str
+                  ? CTLineCreateWithAttributedString(attr_str)
+                  : nullptr;
+              if (line) {
+                CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
+                CGContextSetTextPosition(ctx, cmd.text.x, cmd.text.y);
+                CTLineDraw(line, ctx);
+                CFRelease(line);
+              }
+              if (attr_str) CFRelease(attr_str);
+              if (attrs) CFRelease(attrs);
+              if (cg_color) CFRelease(cg_color);
+              if (cs) CFRelease(cs);
+              if (font) CFRelease(font);
+              CFRelease(str);
+            }
+            CGContextRestoreGState(ctx);
+            break;
+          }
+          case Rtp2Opcode::PushOpacity: {
+            CGContextSaveGState(ctx);
+            if (opacity_sp < 128) opacity_stack[opacity_sp] = current_opacity;
+            ++opacity_sp;
+            current_opacity *= cmd.opacity.opacity;
+            CGContextSetAlpha(ctx, current_opacity);
+            break;
+          }
+          case Rtp2Opcode::PopOpacity: {
+            if (opacity_sp > 0) {
+              --opacity_sp;
+              if (opacity_sp < 128) current_opacity = opacity_stack[opacity_sp];
+            }
+            CGContextRestoreGState(ctx);
+            break;
+          }
+          case Rtp2Opcode::PushTransform: {
+            CGContextSaveGState(ctx);
+            CGContextTranslateCTM(ctx, cmd.transform.translate_x,
+                                  cmd.transform.translate_y);
+            CGContextScaleCTM(ctx, cmd.transform.scale_x,
+                              cmd.transform.scale_y);
+            break;
+          }
+          case Rtp2Opcode::PopTransform: {
+            CGContextRestoreGState(ctx);
+            break;
+          }
+        }
+      });
+
+  if (out_summary) *out_summary = summary;
+  return static_cast<int32_t>(summary.status);
+}
