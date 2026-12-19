@@ -1,0 +1,291 @@
+//! VSync-aligned frame scheduler with zero-CPU idle sleep, dirty-flag
+//! coalescing, one-shot timers, animation convergence, and reduced-motion
+//! snapping. Pure Kova with no host or platform dependencies.
+package x.ui.runtime.frame_scheduler
+
+import std.math.{FloatMath}
+import std.collections.{Vec}
+
+pub const DEFAULT_FRAME_BUDGET_MS_60HZ: u64 = 16
+pub const DEFAULT_FRAME_BUDGET_MS_120HZ: u64 = 8
+
+pub enum WakeReason {
+    IdleSleep,
+    ImmediateDirty,
+    NextVsync { ms: u64 },
+    TimerDue { ms: u64 },
+}
+
+pub enum EasingKind {
+    Linear,
+    EaseOut,
+    SpringDamped,
+}
+
+pub struct AnimationTrack {
+    pub start: f32,
+    pub target: f32,
+    pub value: f32,
+    pub velocity: f32,
+    pub epsilon: f32,
+    pub easing: EasingKind,
+    pub duration_ms: u64,
+    pub elapsed_ms: u64,
+    pub converged: bool,
+}
+
+impl AnimationTrack {
+    pub fn new(start: f32, target: f32, epsilon: f32, easing: EasingKind, duration_ms: u64) -> AnimationTrack {
+        let safe_epsilon = if fs_finite(epsilon) && epsilon > 0.0 { epsilon } else { 0.5 }
+        let safe_start = fs_sanitize(start, 0.0)
+        let safe_target = fs_sanitize(target, safe_start)
+        let settled = fs_abs(safe_target - safe_start) <= safe_epsilon
+        return AnimationTrack {
+            start: safe_start,
+            target: safe_target,
+            value: if settled { safe_target } else { safe_start },
+            velocity: 0.0,
+            epsilon: safe_epsilon,
+            easing: easing,
+            duration_ms: duration_ms,
+            elapsed_ms: if settled { duration_ms } else { 0 },
+            converged: settled,
+        }
+    }
+    pub fn is_converged(self) -> bool { return self.converged }
+    pub fn set_target(mut self, target: f32) -> void {
+        let safe_target = fs_sanitize(target, self.value)
+        if self.converged && fs_abs(safe_target - self.value) <= self.epsilon {
+            self.target = safe_target
+            self.value = safe_target
+            return
+        }
+        self.start = self.value
+        self.target = safe_target
+        self.elapsed_ms = 0
+        self.velocity = 0.0
+        self.converged = fs_abs(safe_target - self.value) <= self.epsilon
+    }
+}
+
+pub struct ScheduledTimer {
+    pub token: u64,
+    pub due_ms: u64,
+}
+
+pub struct SchedulerTickReport {
+    pub should_render: bool,
+    pub active_animations: u32,
+    pub fired_timers: u32,
+    pub wake_next: WakeReason,
+}
+
+pub struct FrameScheduler {
+    pub signal_dirty: bool,
+    pub layout_dirty: bool,
+    pub paint_dirty: bool,
+    pub frame_budget_ms: u64,
+    pub prefers_reduced_motion: bool,
+    pub animations: Vec[AnimationTrack],
+    pub timers: Vec[ScheduledTimer],
+    next_timer_token: u64,
+    last_step_ms: u64,
+}
+
+impl FrameScheduler {
+    pub fn new() -> FrameScheduler {
+        return FrameScheduler.new_with_policy()
+    }
+
+    pub fn new_with_policy() -> FrameScheduler {
+        return FrameScheduler {
+            signal_dirty: false,
+            layout_dirty: false,
+            paint_dirty: false,
+            frame_budget_ms: DEFAULT_FRAME_BUDGET_MS_60HZ,
+            prefers_reduced_motion: false,
+            animations: Vec[AnimationTrack].new(),
+            timers: Vec[ScheduledTimer].new(),
+            next_timer_token: 1,
+            last_step_ms: 0,
+        }
+    }
+
+    pub fn with_refresh_hz(hz: u32) -> FrameScheduler {
+        let mut scheduler = FrameScheduler.new()
+        scheduler.set_refresh_hz(hz)
+        return scheduler
+    }
+
+    pub fn set_refresh_hz(mut self, hz: u32) -> void {
+        if hz >= 100 {
+            self.frame_budget_ms = DEFAULT_FRAME_BUDGET_MS_120HZ
+        } else {
+            self.frame_budget_ms = DEFAULT_FRAME_BUDGET_MS_60HZ
+        }
+    }
+
+    pub fn mark_signal_dirty(mut self) -> void { self.signal_dirty = true }
+
+    pub fn mark_layout_dirty(mut self) -> void { self.layout_dirty = true }
+
+    pub fn mark_paint_dirty(mut self) -> void { self.paint_dirty = true }
+
+    pub fn is_idle(self) -> bool {
+        return !self.signal_dirty && !self.layout_dirty && !self.paint_dirty &&
+            self.timers.len() == 0 && self.active_animation_count() == 0
+    }
+
+    pub fn active_animation_count(self) -> u32 {
+        let mut count: u32 = 0
+        let mut i: i64 = 0
+        while i < self.animations.len() {
+            if !self.animations.index_get(i).converged {
+                count = count + 1
+            }
+            i = i + 1
+        }
+        return count
+    }
+
+    pub fn add_animation(mut self, track: AnimationTrack) -> i64 {
+        let index = self.animations.len()
+        self.animations.push(track)
+        return index
+    }
+
+    pub fn animation(self, index: i64) -> Option[[]AnimationTrack] {
+        let n = self.animations.len()
+        if index < 0 || index >= n { return None }
+        return self.animations.get(index)
+    }
+
+    pub fn schedule_once(mut self, now_ms: u64, delay_ms: u64) -> u64 {
+        let token = self.next_timer_token
+        self.next_timer_token = token + 1
+        self.timers.push(ScheduledTimer { token: token, due_ms: now_ms + delay_ms })
+        return token
+    }
+
+    pub fn cancel_timer(mut self, token: u64) -> bool {
+        let mut i: i64 = 0
+        while i < self.timers.len() {
+            if self.timers.index_get(i).token == token {
+                let _ = self.timers.remove(i)
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    pub fn pending_timers(self) -> i64 { return self.timers.len() }
+
+    pub fn step(mut self, now_ms: u64) -> SchedulerTickReport {
+        let elapsed = if now_ms > self.last_step_ms { now_ms - self.last_step_ms } else { 0 }
+        self.last_step_ms = now_ms
+        let mut fired: u32 = 0
+        let mut i: i64 = 0
+        while i < self.timers.len() {
+            if self.timers.index_get(i).due_ms <= now_ms {
+                let _ = self.timers.remove(i)
+                fired = fired + 1
+            } else {
+                i = i + 1
+            }
+        }
+        let mut active: u32 = 0
+        let mut a: i64 = 0
+        while a < self.animations.len() {
+            let Some(mut track_view) = self.animations.get_mut(a) else { break }
+            let mut track = track_view[0]
+            let was_converged = track.converged
+            let mut still_active = false
+            if !track.converged {
+                if self.prefers_reduced_motion {
+                    track.value = track.target
+                    track.velocity = 0.0
+                    track.converged = true
+                } else {
+                    track.elapsed_ms = track.elapsed_ms + elapsed
+                    track.value = fs_interpolate(track)
+                    if fs_abs(track.target - track.value) <= track.epsilon {
+                        track.value = track.target
+                        track.velocity = 0.0
+                        track.converged = true
+                    }
+                }
+                let _ = self.animations.set(a, move track)
+            }
+            if !was_converged { still_active = true }
+            if still_active { active = active + 1 }
+            a = a + 1
+        }
+        let dirty = self.signal_dirty || self.layout_dirty || self.paint_dirty
+        self.signal_dirty = false
+        self.layout_dirty = false
+        self.paint_dirty = false
+        let should_render = dirty || fired > 0 || active > 0
+        let wake_next = if dirty {
+            WakeReason.NextVsync { ms: self.frame_budget_ms }
+        } else if active > 0 {
+            WakeReason.NextVsync { ms: self.frame_budget_ms }
+        } else if self.timers.len() > 0 {
+            let mut earliest = self.timers.index_get(0).due_ms
+            let mut t: i64 = 1
+            while t < self.timers.len() {
+                let due = self.timers.index_get(t).due_ms
+                if due < earliest { earliest = due }
+                t = t + 1
+            }
+            WakeReason.TimerDue { ms: earliest }
+        } else {
+            WakeReason.IdleSleep
+        }
+        return SchedulerTickReport {
+            should_render: should_render,
+            active_animations: active,
+            fired_timers: fired,
+            wake_next: wake_next,
+        }
+    }
+}
+
+fn fs_is_nan(value: f32) -> bool {
+    return value != value
+}
+
+fn fs_is_inf(value: f32) -> bool {
+    return !fs_is_nan(value) && fs_is_nan(value - value)
+}
+
+fn fs_finite(value: f32) -> bool {
+    return !fs_is_nan(value) && !fs_is_inf(value)
+}
+
+fn fs_abs(value: f32) -> f32 { return value.abs() }
+
+fn fs_sanitize(value: f32, fallback: f32) -> f32 {
+    if fs_finite(value) { return value }
+    if fs_finite(fallback) { return fallback }
+    return 0.0
+}
+
+fn fs_interpolate(track: AnimationTrack) -> f32 {
+    if track.duration_ms == 0 {
+        return track.target
+    }
+    let one: f32 = 1.0
+    let ratio: f32 = if track.elapsed_ms >= track.duration_ms {
+        one
+    } else {
+        builtin.lossy_to[f32](track.elapsed_ms) / builtin.lossy_to[f32](track.duration_ms)
+    }
+    let eased = match track.easing {
+        .Linear => { ratio },
+        .EaseOut => { one - (one - ratio) * (one - ratio) },
+        .SpringDamped => { ratio },
+    }
+    let delta = track.target - track.start
+    return track.start + delta * eased
+}
