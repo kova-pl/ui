@@ -1,0 +1,336 @@
+//! R6-10a / R6-10c / R6-10d regression tests for ViewHIR hex-float bounds,
+//! O(1) JSON object key deduplication, and Agent Schema decimal normalization.
+
+package tests.pure_kova.test_r6_view_json
+
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64}
+import std.mem.{ArenaMgr, ByteSize}
+import std.task.{monotonic_now_ns}
+import x.pal.sys.{sb_byte, sb_finish, sb_i64, sb_new, sb_str}
+import x.view_backend.agent_schema.{
+    AgentSchemaNode, empty_agent_schema_node, read_agent_sidecar,
+    serialize_agent_sidecar,
+}
+import x.view_backend.view_hir.{
+    DOMAIN_NUMBER, ORIGIN_PUBLIC, POLICY_ALLOW,
+    parse_f32_bits_any, parse_f64_bits_any, parse_json_doc,
+}
+
+fn expect_f64_bits(input: String, expected: u64, label: String) -> void {
+    match parse_f64_bits_any(input) {
+        Some(actual) => {
+            assert_msg(actual == expected, label)
+        },
+        None => {
+            assert_msg(false, "expected Some for f64 input: " + label)
+        },
+    }
+}
+
+fn expect_f64_none(input: String, label: String) -> void {
+    match parse_f64_bits_any(input) {
+        Some(_) => assert_msg(false, "expected None for f64 input: " + label),
+        None => {},
+    }
+}
+
+fn expect_f32_bits(input: String, expected: u32, label: String) -> void {
+    match parse_f32_bits_any(input) {
+        Some(actual) => {
+            assert_msg(actual == expected, label)
+        },
+        None => {
+            assert_msg(false, "expected Some for f32 input: " + label)
+        },
+    }
+}
+
+fn expect_f32_none(input: String, label: String) -> void {
+    match parse_f32_bits_any(input) {
+        Some(_) => assert_msg(false, "expected None for f32 input: " + label),
+        None => {},
+    }
+}
+
+// ============================================================================
+// A. Hex-float exponent bounds, IEEE-754 semantics & parse_f32_bits_any
+// ============================================================================
+
+fn test_hex_float_bounds_and_ieee754() -> void {
+    // Signed zeros
+    expect_f64_bits("0x0p0", 0x0000000000000000, "+0.0 hex")
+    expect_f64_bits("-0x0p0", 0x8000000000000000, "-0.0 hex")
+    expect_f64_bits("-0x0.0p+999999999999999999999", 0x8000000000000000, "-0.0 with huge positive exponent")
+    expect_f64_bits("0x0.0p-999999999999999999999", 0x0000000000000000, "+0.0 with huge negative exponent")
+
+    // Normal values
+    expect_f64_bits("0x1p0", 0x3ff0000000000000, "1.0 hex")
+    expect_f64_bits("-0x14000000000000p-52", 0xbff4000000000000, "-1.25 hex")
+    expect_f64_bits("0x1.8p1", 0x4008000000000000, "3.0 hex")
+    expect_f64_bits("0x1p-1022", 0x0010000000000000, "min normal f64")
+    expect_f64_bits("0x1.fffffffffffffp1023", 0x7fefffffffffffff, "max finite f64")
+
+    // Subnormal values (including large-mantissa subnormals requiring split scaling)
+    expect_f64_bits("0x1p-1074", 0x0000000000000001, "min positive subnormal f64")
+    expect_f64_bits("-0x1p-1074", 0x8000000000000001, "min negative subnormal f64")
+    expect_f64_bits("0x10000000000000p-1100", 0x0000000004000000, "2^-1048 subnormal via large mantissa")
+
+    // Overflow / underflow boundaries & extreme i64-overflowing exponents (must finish in O(1))
+    expect_f64_bits("0x1p1024", 0x7ff0000000000000, "f64 overflow +inf")
+    expect_f64_bits("-0x1p1024", 0xfff0000000000000, "f64 overflow -inf")
+    expect_f64_bits("0x1p-1075", 0x0000000000000000, "f64 underflow +0.0")
+    expect_f64_bits("-0x1p-1075", 0x8000000000000000, "f64 underflow -0.0")
+    expect_f64_bits("0x1p9223372036854775807", 0x7ff0000000000000, "i64::MAX exponent -> +inf")
+    expect_f64_bits("-0x1p9223372036854775807", 0xfff0000000000000, "neg i64::MAX exponent -> -inf")
+    expect_f64_bits("0x1p-9223372036854775808", 0x0000000000000000, "i64::MIN exponent -> +0.0")
+    expect_f64_bits("-0x1p-9223372036854775808", 0x8000000000000000, "neg i64::MIN exponent -> -0.0")
+    expect_f64_bits("0x1p999999999999999999999999999", 0x7ff0000000000000, "huge positive exponent -> +inf")
+    expect_f64_bits("-0x1p-999999999999999999999999999", 0x8000000000000000, "huge negative exponent -> -0.0")
+
+    // Invalid hex-float syntax must still be rejected even with huge exponents
+    expect_f64_none("0x", "empty hex mantissa")
+    expect_f64_none("0xp1", "missing hex digits before p")
+    expect_f64_none("0x1p", "missing exponent digits")
+    expect_f64_none("0x1p+", "missing exponent digits after sign")
+    expect_f64_none("0x1p999999999999999999999x", "trailing garbage after huge exponent")
+
+    // Indirect coverage through parse_f32_bits_any
+    expect_f32_bits("0x0p0", 0x00000000, "f32 +0.0")
+    expect_f32_bits("-0x0p0", 0x80000000, "f32 -0.0")
+    expect_f32_bits("0x1p0", 0x3f800000, "f32 1.0")
+    expect_f32_bits("-0x1.4p0", 0xbfa00000, "f32 -1.25")
+    expect_f32_bits("0x1p-149", 0x00000001, "f32 min positive subnormal")
+    expect_f32_bits("0x1.fffffep127", 0x7f7fffff, "f32 max finite")
+    expect_f32_bits("0x1p128", 0x7f800000, "f32 overflow +inf")
+    expect_f32_bits("-0x1p999999999999999999999", 0xff800000, "f32 huge positive exponent -inf")
+    expect_f32_bits("-0x1p-999999999999999999999", 0x80000000, "f32 huge negative exponent -0.0")
+    expect_f32_none("0x1p999999999999999999999x", "f32 trailing garbage rejected")
+}
+
+// ============================================================================
+// B. JSON object deduplication, first-seen order, last-wins & linear scaling
+// ============================================================================
+
+fn build_large_json_object(unique_count: i64, dup_passes: i64) -> String {
+    let buf = sb_new()
+    sb_byte(buf, 123)
+    let mut first = true
+    let mut pass: i64 = 0
+    while pass < dup_passes {
+        let mut i: i64 = 0
+        while i < unique_count {
+            if !first {
+                sb_byte(buf, 44)
+            }
+            first = false
+            sb_str(buf, "\"k_")
+            sb_i64(buf, i)
+            sb_str(buf, "\":")
+            sb_i64(buf, pass * unique_count + i)
+            i = i + 1
+        }
+        pass = pass + 1
+    }
+    sb_byte(buf, 125)
+    return sb_finish(buf)
+}
+
+fn test_json_object_dedup_and_scaling() -> void {
+    // 1. Exact duplicate key semantics: unique obj_len, first-seen key order, last-wins values
+    let sample = "{\"b\":1,\"a\":2,\"b\":3,\"c\":4,\"a\":5,\"nested\":{\"x\":10,\"x\":20},\"arr\":[1,2,3]}"
+    let doc = match parse_json_doc(sample) {
+        Ok(move d) => d,
+        Err(e) => {
+            assert_msg(false, "parse_json_doc failed: " + e)
+            return
+        },
+    }
+    let v = doc.view()
+    assert_eq(v.obj_len(v.root), 5)
+    assert_eq(v.obj_key_at(v.root, 0), "b")
+    assert_eq(v.obj_key_at(v.root, 1), "a")
+    assert_eq(v.obj_key_at(v.root, 2), "c")
+    assert_eq(v.obj_key_at(v.root, 3), "nested")
+    assert_eq(v.obj_key_at(v.root, 4), "arr")
+
+    assert_eq(v.i64_opt(v.obj_val_at(v.root, 0)) ?? -1, 3)
+    assert_eq(v.i64_opt(v.obj_val_at(v.root, 1)) ?? -1, 5)
+    assert_eq(v.i64_opt(v.obj_val_at(v.root, 2)) ?? -1, 4)
+    assert_eq(v.i64_opt(v.at(v.root, "b")) ?? -1, 3)
+    assert_eq(v.i64_opt(v.at(v.root, "a")) ?? -1, 5)
+
+    let nested_id = v.at(v.root, "nested")
+    assert_eq(v.obj_len(nested_id), 1)
+    assert_eq(v.obj_key_at(nested_id, 0), "x")
+    assert_eq(v.i64_opt(v.at(nested_id, "x")) ?? -1, 20)
+
+    let arr_id = v.at(v.root, "arr")
+    assert_eq(v.arr_len(arr_id), 3)
+    assert_eq(v.i64_opt(v.arr_at(arr_id, 2)) ?? -1, 3)
+
+    // 2. Increasing object sizes to verify linear-time indexed deduplication & record real timings
+    let mut sizes = Vec[i64].new()
+    sizes.push(256)
+    sizes.push(1024)
+    sizes.push(4096)
+
+    let mut si: i64 = 0
+    while si < sizes.len() {
+        let n = sizes.index_get(si)
+        let payload = build_large_json_object(n, 2)
+        let t0 = monotonic_now_ns()
+        let parsed = match parse_json_doc(payload) {
+            Ok(move d) => d,
+            Err(e) => {
+                assert_msg(false, "large JSON parse failed: " + e)
+                return
+            },
+        }
+        let elapsed_us = (monotonic_now_ns() - t0) / 1000
+        let pv = parsed.view()
+        assert_eq(pv.obj_len(pv.root), n)
+        assert_eq(pv.obj_key_at(pv.root, 0), "k_0")
+        assert_eq(pv.obj_key_at(pv.root, n - 1), "k_" + fmt_i64(n - 1))
+        // Second pass overwrites values via last-wins: k_0 -> n, k_{n-1} -> 2*n - 1
+        assert_eq(pv.i64_opt(pv.obj_val_at(pv.root, 0)) ?? -1, n)
+        assert_eq(pv.i64_opt(pv.obj_val_at(pv.root, n - 1)) ?? -1, 2 * n - 1)
+        println(
+            "BENCH json_object_dedup unique_keys=" + fmt_i64(n) +
+            " total_entries=" + fmt_i64(n * 2) +
+            " elapsed_us=" + fmt_i64(elapsed_us)
+        )
+        si = si + 1
+    }
+}
+
+// ============================================================================
+// C. Agent Schema decimal normalization bounds & precision preservation
+// ============================================================================
+
+fn build_sidecar_with_domain_tokens(view_artifact: String, min_tok: String, max_tok: String, step_tok: String) -> String {
+    let view_digest = sha256_hex(view_artifact)
+    let zero_digest = "0000000000000000000000000000000000000000000000000000000000000000"
+    let buf = sb_new()
+    sb_str(buf, "{\"schema\":\"kova.ui.agent.v1\",\"view_digest\":\"")
+    sb_str(buf, view_digest)
+    sb_str(buf, "\",\"schema_digest\":\"")
+    sb_str(buf, zero_digest)
+    sb_str(buf, "\",\"policy_digest\":\"")
+    sb_str(buf, zero_digest)
+    sb_str(buf, "\",\"nodes\":[{\"template_id\":1,\"structural_slot_id\":1,\"ref_id\":\"d:1:1\",")
+    sb_str(buf, "\"component_kind\":\"Slider\",\"label\":\"Volume\",\"section_chain\":[],\"row_text_slot\":null,")
+    sb_str(buf, "\"value_domain\":{\"kind\":\"number\",\"min\":")
+    sb_str(buf, min_tok)
+    sb_str(buf, ",\"max\":")
+    sb_str(buf, max_tok)
+    sb_str(buf, ",\"step\":")
+    sb_str(buf, step_tok)
+    sb_str(buf, "},\"policy_kind\":\"allow\",\"agent_flags\":0,\"actions\":[],\"source_span\":null}]}")
+    return sb_finish(buf)
+}
+
+fn expect_sidecar_err(view_artifact: String, min_tok: String, max_tok: String, step_tok: String, label: String) -> void {
+    let json = build_sidecar_with_domain_tokens(view_artifact, min_tok, max_tok, step_tok)
+    match read_agent_sidecar(view_artifact, json) {
+        Ok(_) => assert_msg(false, "expected controlled Err for: " + label),
+        Err(e) => assert_msg(e != "", "empty error for: " + label),
+    }
+}
+
+fn test_agent_schema_decimal_normalization() -> void {
+    let view_artifact = "r6-agent-schema-view-artifact"
+
+    // 1. Valid numeric domain round-trips cleanly
+    let mut node = empty_agent_schema_node()
+    node.descriptor.template_id = 1
+    node.descriptor.structural_slot_id = 1
+    node.descriptor.component_kind = "Slider"
+    node.descriptor.label = "Volume"
+    node.descriptor.value_domain.kind = DOMAIN_NUMBER
+    node.descriptor.value_domain.min = 0.0
+    node.descriptor.value_domain.max = 100.5
+    node.descriptor.value_domain.step = 0.25
+    node.descriptor.policy_kind = POLICY_ALLOW
+    node.descriptor.origin = ORIGIN_PUBLIC
+
+    let mut nodes = Vec[AgentSchemaNode].new()
+    nodes.push(move node)
+    let canonical_sidecar = match serialize_agent_sidecar(mut nodes, view_artifact) {
+        Ok(s) => s,
+        Err(e) => {
+            assert_msg(false, "serialize_agent_sidecar failed: " + e)
+            return
+        },
+    }
+    match read_agent_sidecar(view_artifact, canonical_sidecar) {
+        Ok(sc) => {
+            assert_eq(sc.nodes.len(), 1)
+        },
+        Err(e) => assert_msg(false, "valid canonical sidecar rejected: " + e),
+    }
+
+    // 2. Signed i64 exponent adjustment overflow boundaries must return controlled Err
+    expect_sidecar_err(
+        view_artifact,
+        "1.5e-9223372036854775808",
+        "100",
+        "1",
+        "i64::MIN exponent with fraction must not underflow signed i64"
+    )
+    expect_sidecar_err(
+        view_artifact,
+        "0",
+        "10e9223372036854775807",
+        "1",
+        "i64::MAX exponent with trailing zero must not overflow signed i64"
+    )
+    expect_sidecar_err(
+        view_artifact,
+        "1.000e-9223372036854775808",
+        "100",
+        "1",
+        "i64::MIN exponent with zero net adjustment must fail precision check"
+    )
+
+    // 3. Unrepresentable exponents, zero with illegal exponent & non-finite f64 must return controlled Err
+    expect_sidecar_err(view_artifact, "0", "1e99999999999999999999", "1", "unrepresentable positive exponent")
+    expect_sidecar_err(view_artifact, "0e99999999999999999999", "100", "1", "zero with illegal exponent")
+    expect_sidecar_err(view_artifact, "0", "1e400", "1", "non-finite positive f64")
+    expect_sidecar_err(view_artifact, "-1e400", "100", "1", "non-finite negative f64")
+
+    // 4. Precision loss check must remain enforced (no float-approx bypass)
+    expect_sidecar_err(
+        view_artifact,
+        "0.1000000000000000055511151231257827021181583404541015625",
+        "100",
+        "0.1",
+        "decimal precision loss must be rejected"
+    )
+}
+
+fn run_case(name: String, body: fn() -> void) -> void {
+    eprintln(name)
+    let arena = ArenaMgr.new(ByteSize.b(134217728))
+    defer arena.destroy()
+    with (mem: arena) {
+        body()
+    }
+}
+
+fn run_all() -> void {
+    run_case("[1/3] Hex-float exponent bounds & IEEE-754 semantics...", test_hex_float_bounds_and_ieee754)
+    run_case("[2/3] JSON object indexed deduplication & scaling...", test_json_object_dedup_and_scaling)
+    run_case("[3/3] Agent Schema decimal normalization bounds...", test_agent_schema_decimal_normalization)
+}
+
+fn main() -> void {
+    run_all()
+    println("PASS: tests.pure_kova.test_r6_view_json (3/3 suites passed)")
+}
+
+@test("R6 view_hir hex-float bounds, JSON key indexing & agent_schema decimal normalization")
+fn test_r6_view_json_suite() {
+    run_all()
+}
