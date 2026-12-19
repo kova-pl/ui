@@ -80,7 +80,10 @@ const NodeId foc = focused_node(); return foc && impl_->input.key && impl_->inpu
 void GpuiEmbedSurface::set_approval_banner(std::optional<std::string> p) { std::lock_guard lk(impl_->approval_mutex); impl_->approval = std::move(p); }
 std::string GpuiEmbedSurface::agent_snapshot() const { return scene_read_json([&](char* b, size_t c) { return kova_scene_agent_snapshot_json(impl_->scene, b, c); }); }
 std::string GpuiEmbedSurface::agent_query(std::string_view r) const { return scene_read_json([&](char* b, size_t c) { return kova_scene_agent_query_json(impl_->scene, r.data(), r.size(), b, c); }); }
-std::string GpuiEmbedSurface::agent_act(std::string_view r) { impl_->check_mutation(); return scene_read_json([&](char* b, size_t c) { return kova_scene_agent_act_json(impl_->scene, r.data(), r.size(), b, c); }); }
+std::string GpuiEmbedSurface::agent_act(std::string_view r) { impl_->check_mutation();
+// Agent edits can replace text borrowed by the cached render pass.
+return scene_read_json([&](char* b, size_t c) { const auto n = kova_scene_agent_act_json(impl_->scene, r.data(), r.size(), b, c);
+kova_scene_mark_geometry_dirty(impl_->scene); return n; }); }
 } struct KovaGpuiView { kova::ui_host::GpuiEmbedSurface surface; };
 namespace kova::ui_host { GpuiEmbedSurface& gpui_embed_surface(KovaGpuiView& v) noexcept { return v.surface; } } namespace {
 template <class W> int guarded(KovaGpuiView* v, W work) noexcept { if (!v) return KOVA_GPUI_INVALID; try {
