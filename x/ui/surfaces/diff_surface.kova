@@ -7,6 +7,7 @@ package x.ui.surfaces.diff_surface
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, ArenaRef, ByteSize}
+import std.mem.shared_handle.{LocalHandle}
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len}
 import x.ui.effects.{io}
@@ -473,14 +474,58 @@ impl DiffSurfaceRaw {
 }
 
 
-pub struct DiffSurface {
+const DS_MAX_DIM_PX: i64 = 2147483647
+const DS_MAX_PIXELS: i64 = 2305843009213693951
+
+@unique
+struct DiffSurfaceSlot {
     arena: ArenaMgr,
     raw_ptr: *mut DiffSurfaceRaw,
 }
 
+impl Drop for DiffSurfaceSlot {
+    fn drop(move self) -> void {
+        let raw = self.raw_ptr
+        if unsafe { (*raw).try_begin_destroy() } {
+            let font = unsafe { (*raw).font }
+            builtin.drop_in_place[DiffSurfaceRaw](unsafe { *raw })
+            font.destroy()
+        }
+        self.arena.destroy()
+    }
+}
+
+pub struct DiffSurface {
+    // Only dereference while the shared slot is open.
+    raw_addr: usize,
+    slot: Option[LocalHandle[DiffSurfaceSlot]],
+}
+
 impl DiffSurface {
+    fn inactive() -> DiffSurface {
+        return DiffSurface { slot: None, raw_addr: 0 }
+    }
+
+    fn active_raw(self) -> Option[*mut DiffSurfaceRaw] {
+        let Some(slot) = self.slot else { return None }
+        if slot.is_closed() { return None }
+        return Some(unsafe { ptr.from_addr[*mut DiffSurfaceRaw](self.raw_addr) })
+    }
+
     @io
     pub fn create(cols: u32, rows: u32, gutter_cols: u32, font_px: f32, dpi_scale: f32) -> DiffSurface {
+        return DiffSurface.create_with_fault(cols, rows, gutter_cols, font_px, dpi_scale, 0)
+    }
+
+    @io
+    pub fn create_with_fault(
+        cols: u32,
+        rows: u32,
+        gutter_cols: u32,
+        font_px: f32,
+        dpi_scale: f32,
+        fault_stage: u8,
+    ) -> DiffSurface {
         let c: u32 = if cols < 24 { 24 } else { cols }
         let r: u32 = if rows < 2 { 2 } else { rows }
         let g: u32 = if gutter_cols < 4 { 5 } else { gutter_cols }
@@ -497,17 +542,30 @@ impl DiffSurface {
         let gm = font.grid_metrics()
         let cw_int: u32 = builtin.lossy_to[u32](if gm.cell_w_px >= 6.0 { gm.cell_w_px + 0.5 } else { 8.0 })
         let ch_int: u32 = builtin.lossy_to[u32](if gm.cell_h_px >= 12.0 { gm.cell_h_px + 0.5 } else { 18.0 })
-        let w_px: u32 = c * cw_int
-        let h_px: u32 = r * ch_int
-        let total_bytes = builtin.to[i64](w_px * h_px) * 4
+        let w_i64 = builtin.to[i64](c) * builtin.to[i64](cw_int)
+        let h_i64 = builtin.to[i64](r) * builtin.to[i64](ch_int)
+        if w_i64 <= 0 || h_i64 <= 0 || w_i64 > DS_MAX_DIM_PX || h_i64 > DS_MAX_DIM_PX {
+            font.destroy()
+            return DiffSurface.inactive()
+        }
+        let px_total = w_i64 * h_i64
+        if px_total <= 0 || px_total > DS_MAX_PIXELS {
+            font.destroy()
+            return DiffSurface.inactive()
+        }
+        let w_px: u32 = builtin.lossy_to[u32](w_i64)
+        let h_px: u32 = builtin.lossy_to[u32](h_i64)
+        let total_bytes = px_total * 4
+        if fault_stage == 1 {
+            font.destroy()
+            return DiffSurface.inactive()
+        }
         let mut rgba_buf = Bytes.try_with_capacity(total_bytes) catch {
-            assert_msg(false, "DiffSurface RGBA allocation failed")
-            let empty_arena = ArenaMgr.new(ByteSize.b(64))
-            return DiffSurface { arena: empty_arena, raw_ptr: unsafe { ptr.from_addr[*mut DiffSurfaceRaw](0) } }
+            font.destroy()
+            return DiffSurface.inactive()
         }
         rgba_buf.set_len(total_bytes)
         let rgba_addr = builtin.lossy_to[i64](builtin.addr(rgba_buf.as_mut_ptr()))
-        let px_total = builtin.to[i64](w_px * h_px)
         let mut zi: i64 = 0
         while zi < px_total {
             unsafe { ptr_store[u32](rgba_addr, zi, 0) }
@@ -515,9 +573,16 @@ impl DiffSurface {
         }
 
         let arena = ArenaMgr.new(ByteSize.b(builtin.lossy_to[u64](sizeof[DiffSurfaceRaw]() + 4096)))
-        let r_ref = ArenaRef[DiffSurfaceRaw].new(arena) ?? {
+        let r_ref_opt: Option[ArenaRef[DiffSurfaceRaw]] = if fault_stage == 2 {
+            None
+        } else {
+            ArenaRef[DiffSurfaceRaw].new(arena)
+        }
+        let r_ref = r_ref_opt ?? {
+            rgba_buf.drop()
             font.destroy()
-            return DiffSurface { arena: arena, raw_ptr: unsafe { ptr.from_addr[*mut DiffSurfaceRaw](0) } }
+            arena.destroy()
+            return DiffSurface.inactive()
         }
         let p_raw = unsafe { ptr.from_addr[*mut DiffSurfaceRaw](r_ref.address()) }
         unsafe { *p_raw = DiffSurfaceRaw {
@@ -538,52 +603,65 @@ impl DiffSurface {
             last_bg_layer1_count: 0,
             last_glyph_count: 0,
         } }
-        return DiffSurface { arena: arena, raw_ptr: p_raw }
+        let owned = DiffSurfaceSlot { arena: arena, raw_ptr: p_raw }
+        if fault_stage == 3 { return DiffSurface.inactive() }
+        let slot = LocalHandle[DiffSurfaceSlot].try_new(move owned) catch {
+            return DiffSurface.inactive()
+        }
+        return DiffSurface { slot: Some(slot), raw_addr: builtin.addr(p_raw) }
+    }
+
+    pub fn clone_handle(self) -> DiffSurface {
+        let Some(slot) = self.slot else { return DiffSurface.inactive() }
+        if slot.is_closed() { return DiffSurface.inactive() }
+        return DiffSurface { slot: Some(slot.clone_handle()), raw_addr: self.raw_addr }
     }
 
     @io
     pub fn destroy(self) -> void {
-        let p = self.raw_ptr
-        if builtin.addr(p) != 0 {
-            if unsafe { (*p).try_begin_destroy() } {
-                let font = unsafe { (*p).font }
-                builtin.drop_in_place[DiffSurfaceRaw](unsafe { *p })
-                font.destroy()
-                self.arena.destroy()
-            }
-        }
+        let Some(slot) = self.slot else { return }
+        if slot.is_closed() { return }
+        slot.close() catch {}
     }
 
     pub fn width_px(self) -> u32 {
-        return unsafe { (*self.raw_ptr).width_px() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).width_px() }
     }
 
     pub fn height_px(self) -> u32 {
-        return unsafe { (*self.raw_ptr).height_px() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).height_px() }
     }
 
     pub fn cell_h_px(self) -> u32 {
-        return unsafe { (*self.raw_ptr).cell_h_px() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).cell_h_px() }
     }
 
     pub fn rgba_ptr(self) -> usize {
-        return unsafe { (*self.raw_ptr).rgba_ptr() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).rgba_ptr() }
     }
 
     pub fn last_bg_layer0_count(self) -> u32 {
-        return unsafe { (*self.raw_ptr).last_bg_layer0_count() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).last_bg_layer0_count() }
     }
 
     pub fn last_bg_layer1_count(self) -> u32 {
-        return unsafe { (*self.raw_ptr).last_bg_layer1_count() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).last_bg_layer1_count() }
     }
 
     pub fn last_glyph_count(self) -> u32 {
-        return unsafe { (*self.raw_ptr).last_glyph_count() }
+        let Some(p) = self.active_raw() else { return 0 }
+        return unsafe { (*p).last_glyph_count() }
     }
 
     pub fn hit_test_copy_pane(self, mode: DiffMode, x_px: f32) -> DiffCopyPane {
-        return unsafe { (*self.raw_ptr).hit_test_copy_pane(mode, x_px) }
+        let Some(p) = self.active_raw() else { return DiffCopyPane.UnifiedClean }
+        return unsafe { (*p).hit_test_copy_pane(mode, x_px) }
     }
 
     @io
@@ -591,7 +669,11 @@ impl DiffSurface {
         mode: DiffMode,
         diff_rows: Vec[DiffSurfaceRow],
         theme: SurfaceThemeTokens,) -> (bool, Vec[BlockDecorationSlot]) {
-        return unsafe { (*self.raw_ptr).render_diff(mode, diff_rows.as_slice(), theme) }
+        let Some(p) = self.active_raw() else {
+            let mut empty = Vec[BlockDecorationSlot].new()
+            return (false, move empty)
+        }
+        return unsafe { (*p).render_diff(mode, diff_rows.as_slice(), theme) }
     }
 
     @io
@@ -599,11 +681,18 @@ impl DiffSurface {
         mode: DiffMode,
         rows: []DiffSurfaceRow,
         theme: SurfaceThemeTokens,) -> (bool, Vec[BlockDecorationSlot]) {
-        return unsafe { (*self.raw_ptr).render_diff(mode, rows, theme) }
+        let Some(p) = self.active_raw() else {
+            let mut empty = Vec[BlockDecorationSlot].new()
+            return (false, move empty)
+        }
+        return unsafe { (*p).render_diff(mode, rows, theme) }
     }
 
     pub fn build_sibling_ui(self, style: Style, overlay_controls: UiChildren) -> UiNode {
-        return unsafe { (*self.raw_ptr).build_sibling_ui(style, overlay_controls) }
+        let Some(p) = self.active_raw() else {
+            return View(ViewProps { style: style, role: Role.Group, children: overlay_controls })
+        }
+        return unsafe { (*p).build_sibling_ui(style, overlay_controls) }
     }
 
 }

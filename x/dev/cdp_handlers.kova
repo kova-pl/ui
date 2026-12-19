@@ -19,7 +19,7 @@ import std.mem.shared_handle.{LocalHandle}
 import x.dev.cdp_router.{
     CdpDomainDispatchContext, CdpDomainHandlerResult, CdpOutboundEvent, CdpRouter, cdp_unhandled,
 }
-import x.dev.dev_session.{DevSession, default_launch_config}
+import x.dev.dev_session.{CDP_ERR_STALE_TARGET_OR_SESSION, DevSession, default_launch_config}
 import x.pal.sys.{kova_pal_calloc}
 
 // ============================================================================
@@ -43,13 +43,11 @@ pub fn install_all_cdp_handlers(session: DevSession, router: CdpRouter) -> CdpHa
 
     let cell_addr = unsafe { kova_pal_calloc(1, builtin.lossy_to[usize](sizeof[CdpHandlersCell]())) }
     assert_msg(cell_addr != 0, "CdpHandlersCell allocation failed")
-    let liveness = LocalHandle[CdpSuiteLiveness].new(CdpSuiteLiveness { owner: cell_addr })
     let cell_p = ch_cell_ptr(cell_addr)
     unsafe {
         *cell_p = CdpHandlersCell {
             session: session,
             router: router,
-            liveness: move liveness,
             active_module: None,
             active_path: "",
             active_digest: "",
@@ -91,6 +89,8 @@ pub fn install_all_cdp_handlers(session: DevSession, router: CdpRouter) -> CdpHa
             },
 
             gestures: Vec[GestureSessionState].new(),
+            detached_gesture_epochs: Vec[DetachedGestureEpochRecord].new(),
+            gesture_cleanup_epochs: 0,
             last_input_receipt: TargetedInputReceipt {
                 ok: false,
                 cdp_error_code: 0,
@@ -112,6 +112,7 @@ pub fn install_all_cdp_handlers(session: DevSession, router: CdpRouter) -> CdpHa
 
             inject_backend_failure: false,
             inject_stale_texture_reuse: false,
+            drawn_rgba_owned: false,
             headless_cfg: default_headless_capture_config(),
             explicit_native_islands: Vec[NativeIslandHoleSpec].new(),
             explicit_occlusions: Vec[OcclusionRegionSpec].new(),
@@ -193,13 +194,23 @@ pub fn install_all_cdp_handlers(session: DevSession, router: CdpRouter) -> CdpHa
         }
     }
 
-    let suite = CdpHandlerSuite { session: session, router: router, cell_addr: cell_addr }
-
-    router.register_session_detach_listener(|sid: String, tid: String| -> void {
-        suite.on_session_detached(sid, tid)
+    let router_owner_id = router.allocate_handler_owner_id()
+    let owner = LocalHandle[CdpSuiteOwner].new(CdpSuiteOwner {
+        cell_addr: cell_addr,
+        router_owner_id: router_owner_id,
+        accepting_dispatch: true,
     })
+    let suite = CdpHandlerSuite { session: session, router: router, owner: move owner }
 
-    router.register_domain_handler(
+    router.register_session_detach_listener_for_owner(
+        router_owner_id,
+        |sid: String, tid: String| -> void {
+            suite.on_session_detached(sid, tid)
+        },
+    )
+
+    router.register_domain_handler_for_owner(
+        router_owner_id,
         "DOM",
         |s: DevSession, r: CdpRouter, ctx: CdpDomainDispatchContext| -> CdpDomainHandlerResult {
             let _ = s
@@ -207,7 +218,8 @@ pub fn install_all_cdp_handlers(session: DevSession, router: CdpRouter) -> CdpHa
             return suite.dispatch_dom(ctx)
         },
     )
-    router.register_domain_handler(
+    router.register_domain_handler_for_owner(
+        router_owner_id,
         "Accessibility",
         |s: DevSession, r: CdpRouter, ctx: CdpDomainDispatchContext| -> CdpDomainHandlerResult {
             let _ = s
@@ -215,7 +227,8 @@ pub fn install_all_cdp_handlers(session: DevSession, router: CdpRouter) -> CdpHa
             return suite.dispatch_accessibility(ctx)
         },
     )
-    router.register_domain_handler(
+    router.register_domain_handler_for_owner(
+        router_owner_id,
         "Page",
         |s: DevSession, r: CdpRouter, ctx: CdpDomainDispatchContext| -> CdpDomainHandlerResult {
             let _ = s
@@ -223,7 +236,8 @@ pub fn install_all_cdp_handlers(session: DevSession, router: CdpRouter) -> CdpHa
             return suite.dispatch_page(ctx)
         },
     )
-    router.register_domain_handler(
+    router.register_domain_handler_for_owner(
+        router_owner_id,
         "Input",
         |s: DevSession, r: CdpRouter, ctx: CdpDomainDispatchContext| -> CdpDomainHandlerResult {
             let _ = s
@@ -231,7 +245,8 @@ pub fn install_all_cdp_handlers(session: DevSession, router: CdpRouter) -> CdpHa
             return suite.dispatch_input(ctx)
         },
     )
-    router.register_domain_handler(
+    router.register_domain_handler_for_owner(
+        router_owner_id,
         "Runtime",
         |s: DevSession, r: CdpRouter, ctx: CdpDomainDispatchContext| -> CdpDomainHandlerResult {
             let _ = s
@@ -239,7 +254,8 @@ pub fn install_all_cdp_handlers(session: DevSession, router: CdpRouter) -> CdpHa
             return suite.dispatch_runtime(ctx)
         },
     )
-    router.register_domain_handler(
+    router.register_domain_handler_for_owner(
+        router_owner_id,
         "KovaDev",
         |s: DevSession, r: CdpRouter, ctx: CdpDomainDispatchContext| -> CdpDomainHandlerResult {
             let _ = s
@@ -247,7 +263,8 @@ pub fn install_all_cdp_handlers(session: DevSession, router: CdpRouter) -> CdpHa
             return suite.dispatch_kovadev(ctx)
         },
     )
-    router.register_domain_handler(
+    router.register_domain_handler_for_owner(
+        router_owner_id,
         "KovaUI",
         |s: DevSession, r: CdpRouter, ctx: CdpDomainDispatchContext| -> CdpDomainHandlerResult {
             let _ = s
@@ -315,25 +332,114 @@ impl CdpHandlersCell {
 // ============================================================================
 
 impl CdpHandlerSuite {
+    pub fn clone_handle(self) -> CdpHandlerSuite {
+        return CdpHandlerSuite {
+            session: self.session, router: self.router, owner: self.owner.clone_handle(),
+        }
+    }
+
+    fn live_cell_addr(self) -> usize {
+        if self.owner.is_closed() {
+            return builtin.lossy_to[usize](0)
+        }
+        return self.owner.with_ref[usize](|o: CdpSuiteOwner| {
+            if !o.accepting_dispatch {
+                return builtin.lossy_to[usize](0)
+            }
+            return o.cell_addr
+        }) catch { return builtin.lossy_to[usize](0) }
+    }
+
+    pub fn is_live(self) -> bool {
+        return self.live_cell_addr() != 0
+    }
+
+    @io
+    pub fn shutdown(self) -> void {
+        if self.owner.is_closed() {
+            return
+        }
+        let (reg_id, cell_addr) = self.owner.with_mut[(u64, usize)](|mut o: CdpSuiteOwner| {
+            if !o.accepting_dispatch {
+                return (builtin.lossy_to[u64](0), builtin.lossy_to[usize](0))
+            }
+            o.accepting_dispatch = false
+            return (o.router_owner_id, o.cell_addr)
+        }) catch {
+            return
+        }
+        if reg_id != 0 {
+            self.router.unregister_owner_handlers(reg_id)
+        }
+        if cell_addr != 0 {
+            let p = ch_cell_ptr(cell_addr)
+            unsafe { (*p).release_capture_buffers() }
+        }
+        self.owner.close() catch {}
+    }
+
     @io
     pub fn on_session_detached(self, sid: String, tid: String) -> void {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return }
+        let p = ch_cell_ptr(addr)
         unsafe { (*p).on_session_detached(sid, tid) }
     }
 
     pub fn is_domain_enabled(self, cdp_session_id: String, domain: String) -> bool {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return false }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).is_domain_enabled(cdp_session_id, domain) }
     }
 
     pub fn live_remote_object_count(self) -> usize {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return builtin.lossy_to[usize](0) }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).live_remote_object_count() }
     }
 
     pub fn active_screencast_count(self) -> usize {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return builtin.lossy_to[usize](0) }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).active_screencast_count() }
+    }
+
+    pub fn live_gesture_session_count(self) -> usize {
+        let addr = self.live_cell_addr()
+        if addr == 0 { return builtin.lossy_to[usize](0) }
+        let p = ch_cell_ptr(addr)
+        return unsafe { (*p).live_gesture_session_count() }
+    }
+
+    pub fn detached_gesture_epoch_count(self) -> usize {
+        let addr = self.live_cell_addr()
+        if addr == 0 { return builtin.lossy_to[usize](0) }
+        let p = ch_cell_ptr(addr)
+        return unsafe { (*p).detached_gesture_epoch_count() }
+    }
+
+    pub fn total_gesture_cleanup_epochs(self) -> u64 {
+        let addr = self.live_cell_addr()
+        if addr == 0 { return builtin.lossy_to[u64](0) }
+        let p = ch_cell_ptr(addr)
+        return unsafe { (*p).total_gesture_cleanup_epochs() }
+    }
+
+    pub fn texture_history_count(self) -> usize {
+        let addr = self.live_cell_addr()
+        if addr == 0 { return builtin.lossy_to[usize](0) }
+        let p = ch_cell_ptr(addr)
+        return unsafe { (*p).texture_history_count() }
+    }
+
+    pub fn has_owned_drawn_surface(self) -> bool {
+        let addr = self.live_cell_addr()
+        if addr == 0 { return false }
+        let p = ch_cell_ptr(addr)
+        return unsafe { (*p).has_owned_drawn_surface() }
     }
 
     @io
@@ -346,7 +452,9 @@ impl CdpHandlerSuite {
         rgba_ptr: usize,
         rgba_len: usize,
     ) -> void {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return }
+        let p = ch_cell_ptr(addr)
         unsafe { (*p).attach_drawn_surface_readback(x, y, width, height, rgba_ptr, rgba_len) }
     }
 
@@ -357,13 +465,24 @@ impl CdpHandlerSuite {
         cdp_session_id: String,
         clip: CaptureClipSpec,
     ) -> NativeCaptureFrame {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 {
+            let mut f = empty_capture_frame()
+            f.ok = false
+            f.cdp_error_code = CDP_ERR_STALE_TARGET_OR_SESSION
+            f.error_code = "STALE_TARGET_OR_SESSION"
+            f.diagnostic = "CDP handler suite shut down"
+            return f
+        }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).capture_target_frame(target_id, cdp_session_id, clip) }
     }
 
     @io
     pub fn pump_all_active_streams(self) -> Vec[CdpOutboundEvent] {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return Vec[CdpOutboundEvent].new() }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).pump_all_active_streams() }
     }
 
@@ -376,19 +495,25 @@ impl CdpHandlerSuite {
         max_coherence_retries: u32,
         simulated_desync_attempts: u32,
     ) -> Vec[BarrierMilestoneRecord] {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return Vec[BarrierMilestoneRecord].new() }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).publish_build_burst(burst, target_id, cdp_session_id, max_coherence_retries, simulated_desync_attempts) }
     }
 
     @io
     pub fn reload_candidate(self, build: String, revision: String) -> Result[String, String] {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return Err("CDP handler suite shut down") }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).reload_candidate(build, revision) }
     }
 
     @io
     pub fn dispatch_input(self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return cdp_unhandled() }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).dispatch_input(ctx) }
     }
 
@@ -398,49 +523,65 @@ impl CdpHandlerSuite {
         cand: ProcessOwnershipCandidate,
         tolerance_ns: i64,
     ) -> String {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return "suite_shut_down" }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).verify_process_ownership(cand, tolerance_ns) }
     }
 
     @io
     pub fn reserve_evidence_bytes(self, bytes: u64) -> bool {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return false }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).reserve_evidence_bytes(bytes) }
     }
 
     @io
     pub fn dispatch_kovaui(self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return cdp_unhandled() }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).dispatch_kovaui(ctx) }
     }
 
     @io
     fn dispatch_dom(self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return cdp_unhandled() }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).dispatch_dom(ctx) }
     }
 
     @io
     fn dispatch_accessibility(self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return cdp_unhandled() }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).dispatch_accessibility(ctx) }
     }
 
     @io
     fn dispatch_runtime(self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return cdp_unhandled() }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).dispatch_runtime(ctx) }
     }
 
     @io
     fn dispatch_page(self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return cdp_unhandled() }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).dispatch_page(ctx) }
     }
 
     @io
     fn dispatch_kovadev(self, ctx: CdpDomainDispatchContext) -> CdpDomainHandlerResult {
-        let p = ch_cell_ptr(self.cell_addr)
+        let addr = self.live_cell_addr()
+        if addr == 0 { return cdp_unhandled() }
+        let p = ch_cell_ptr(addr)
         return unsafe { (*p).dispatch_kovadev(ctx) }
     }
 }

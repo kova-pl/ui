@@ -13,12 +13,14 @@
 
 package x.ui.kit.violation_overlay
 
+import std.bytes.{Bytes}
 import std.collections.{BoundedVec, Vec}
 import std.fmt.{fmt_i64, fmt_u64}
+import std.mem.{UnsafeCell}
 import std.text.{byte_at, byte_len}
 import x.ui.effects.{io}
 import x.ui.{
-    ColorToken, Edges, FontCacheKey, FontToken, ResolvedFontTier, Style, UiNode, encode_scalar_utf8,
+    ColorToken, Edges, FontCacheKey, FontToken, ResolvedFontTier, Style, UiNode,
 }
 import x.ui.surfaces.types.{SurfaceRect}
 import x.ui.text_shaper.{ShapedGlyphCluster, ShapedRun, TextDirection}
@@ -123,9 +125,10 @@ struct BadgeRunMeta {
 }
 
 @io
-fn bump_stat(counts: BoundedVec[u32], idx: i64, delta: u32) -> void {
-    let cur = counts.iter_get(idx)
-    if let Ok(_) = counts.replace(idx, cur + delta) {}
+fn bump_stat(counts: UnsafeCell[[4]u32], idx: i64, delta: u32) -> void {
+    let mut values = counts.get()
+    values[idx] += delta
+    counts.set(values)
 }
 
 @io
@@ -137,7 +140,7 @@ fn draw_single_violation(
     cfg: ViolationOverlayConfig,
     badge_meta: Option[BadgeRunMeta],
     badge_clusters: BoundedVec[ShapedGlyphCluster],
-    counts: BoundedVec[u32],
+    counts: UnsafeCell[[4]u32],
 ) -> void {
     let box_rect = clamp_box_to_viewport(diag.bounds, vp_w, vp_h)
     if box_rect.w <= 0.0 || box_rect.h <= 0.0 {
@@ -240,15 +243,10 @@ pub fn render_violation_overlay(
         return OverlayRenderStats { stripped_for_release: false }
     }
 
-    let counts = BoundedVec[u32].new(4)
-    let _ = counts.try_push(0)
-    let _ = counts.try_push(0)
-    let _ = counts.try_push(0)
-    let _ = counts.try_push(0)
-    defer counts.destroy()
+    let counts = UnsafeCell[[4]u32].new([0; 4])
 
     let diag_count = diagnostics.len()
-    let diag_buf = BoundedVec[AestheticDiagnostic].new(diag_count)
+    let mut diag_buf = BoundedVec[AestheticDiagnostic].new(diag_count)
     defer diag_buf.destroy()
     let mut di: i64 = 0
     while di < diag_count {
@@ -274,7 +272,7 @@ pub fn render_violation_overlay(
             degraded_complex_fallback: run.degraded_complex_fallback,
         })
     }
-    let badge_clusters = BoundedVec[ShapedGlyphCluster].new(cluster_cap)
+    let mut badge_clusters = BoundedVec[ShapedGlyphCluster].new(cluster_cap)
     defer badge_clusters.destroy()
     if let Some(run) = optional_badge_run {
         let mut rci: i64 = 0
@@ -296,10 +294,10 @@ pub fn render_violation_overlay(
 
     let stats = OverlayRenderStats {
         stripped_for_release: false,
-        boxes_drawn: counts.iter_get(0),
-        hatch_lines_drawn: counts.iter_get(1),
-        guide_rects_drawn: counts.iter_get(2),
-        badges_emitted: counts.iter_get(3),
+        boxes_drawn: counts.get()[0],
+        hatch_lines_drawn: counts.get()[1],
+        guide_rects_drawn: counts.get()[2],
+        badges_emitted: counts.get()[3],
     }
     return stats
 }
@@ -600,51 +598,83 @@ pub fn count_raw_non_token_leaks(move entries: Vec[TokenProvenanceEntry]) -> u32
     return count_raw_leaks_slice(entries.as_slice())
 }
 
-fn escape_prov_json(s: String) -> String {
-    let mut out = "\""
+@pure
+@no_alloc
+@no_suspend
+fn prov_hex_digit_u8(nibble: i64) -> u8 {
+    if nibble < 10 {
+        return builtin.lossy_to[u8](48 + nibble)
+    }
+    return builtin.lossy_to[u8](87 + nibble)
+}
+
+fn append_prov_json_escaped(mut buf: Bytes, s: String) -> void {
+    buf.push_byte(34) catch {}
     let n = byte_len(s)
     let mut i: i64 = 0
     while i < n {
         let ch = byte_at(s, i)
         if ch == 34 {
-            out = out + "\\\""
+            buf.append_str("\\\"") catch {}
         } else if ch == 92 {
-            out = out + "\\\\"
+            buf.append_str("\\\\") catch {}
+        } else if ch == 8 {
+            buf.append_str("\\b") catch {}
+        } else if ch == 12 {
+            buf.append_str("\\f") catch {}
         } else if ch == 10 {
-            out = out + "\\n"
+            buf.append_str("\\n") catch {}
         } else if ch == 13 {
-            out = out + "\\r"
+            buf.append_str("\\r") catch {}
         } else if ch == 9 {
-            out = out + "\\t"
+            buf.append_str("\\t") catch {}
+        } else if ch >= 0 && ch < 32 {
+            let hi: i64 = ch / 16
+            let lo: i64 = ch - hi * 16
+            buf.append_str("\\u00") catch {}
+            buf.push_byte(prov_hex_digit_u8(hi)) catch {}
+            buf.push_byte(prov_hex_digit_u8(lo)) catch {}
         } else {
-            out = out + encode_scalar_utf8(builtin.lossy_to[u32](ch))
+            buf.push_byte(builtin.lossy_to[u8](ch)) catch {}
         }
-        i = i + 1
+        i += 1
     }
-    return out + "\""
+    buf.push_byte(34) catch {}
 }
 
 @io
 pub fn format_token_provenance_json(node_id: u32, move entries: Vec[TokenProvenanceEntry]) -> String {
     let leaks = count_raw_leaks_slice(entries.as_slice())
     let clean_str = if leaks == 0 { "true" } else { "false" }
-    let mut json = "{\"nodeId\":" + fmt_u64(builtin.lossy_to[u64](node_id)) +
-        ",\"rawLeakCount\":" + fmt_u64(builtin.lossy_to[u64](leaks)) +
-        ",\"allClosedTokens\":" + clean_str +
-        ",\"entries\":["
+    let est_cap: i64 = 128 + entries.len() * 128
+    let mut buf = Bytes.try_with_capacity(est_cap) catch { return "{}" }
+    buf.append_str("{\"nodeId\":") catch {}
+    buf.append_str(fmt_u64(builtin.lossy_to[u64](node_id))) catch {}
+    buf.append_str(",\"rawLeakCount\":") catch {}
+    buf.append_str(fmt_u64(builtin.lossy_to[u64](leaks))) catch {}
+    buf.append_str(",\"allClosedTokens\":") catch {}
+    buf.append_str(clean_str) catch {}
+    buf.append_str(",\"entries\":[") catch {}
     let mut i: i64 = 0
     while i < entries.len() {
         if i > 0 {
-            json = json + ","
+            buf.push_byte(44) catch {}
         }
         let e = entries.index_get(i)
         let raw_flag = if e.is_raw_non_token { "true" } else { "false" }
-        json = json + "{\"property\":" + escape_prov_json(e.property) +
-            ",\"resolvedValue\":" + escape_prov_json(e.resolved_value) +
-            ",\"cssToken\":" + escape_prov_json(e.css_token) +
-            ",\"isRawNonToken\":" + raw_flag + "}"
+        buf.append_str("{\"property\":") catch {}
+        append_prov_json_escaped(mut buf, e.property)
+        buf.append_str(",\"resolvedValue\":") catch {}
+        append_prov_json_escaped(mut buf, e.resolved_value)
+        buf.append_str(",\"cssToken\":") catch {}
+        append_prov_json_escaped(mut buf, e.css_token)
+        buf.append_str(",\"isRawNonToken\":") catch {}
+        buf.append_str(raw_flag) catch {}
+        buf.push_byte(125) catch {}
         i = i + 1
     }
-    json = json + "]}"
-    return json
+    buf.append_str("]}") catch {}
+    let out = buf.to_str() catch { "{}" }
+    buf.drop()
+    return out
 }

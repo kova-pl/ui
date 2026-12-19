@@ -122,6 +122,19 @@ impl[T] Drop for QueueLease[T] {
     }
 }
 
+// Only the final release owns the arena. Other handle operations can
+// return without retiring it, including reentrant calls.
+@unique
+struct ToastArenaRelease {
+    arena: ArenaMgr,
+}
+
+impl Drop for ToastArenaRelease {
+    fn drop(move self) -> void {
+        self.arena.destroy()
+    }
+}
+
 pub struct ToastQueue[T] {
     pub max_visible: i64 = 3,
     pub max_queued: i64 = 32,
@@ -135,9 +148,9 @@ impl[T] ToastQueue[T] {
     pub fn create(max_visible: i64, max_queued: i64) -> ToastQueue[T] {
         let vis_cap = if max_visible > 0 { max_visible } else { 1 }
         let queue_cap = if max_queued >= 0 { max_queued } else { 0 }
+        let state = UnsafeCell[ToastQueueState].new(ToastQueueState {})
+        let busy = UnsafeCell[bool].new(false)
         let arena = ArenaMgr.new(ByteSize.b(4096))
-        let state = with (mem: arena) { UnsafeCell[ToastQueueState].new(ToastQueueState {}) }
-        let busy = with (mem: arena) { UnsafeCell[bool].new(false) }
         let slot = ArenaRef[QueueSlot[T]].new(arena) ?? {
             assert(false)
             return ToastQueue[T] {
@@ -161,6 +174,7 @@ impl[T] ToastQueue[T] {
 
     @no_suspend
     fn borrow(self) -> QueueLease[T] {
+        assert_msg(!self.state.get().closed, "toast queue destroyed")
         assert_msg(!self.busy.get(), "toast queue reentry")
         self.busy.set(true)
         let QueueSlot { data: move data } = unsafe { *self.ptr }
@@ -246,6 +260,7 @@ impl[T] ToastQueue[T] {
     pub fn expired_count(self) -> u64 { return self.state.get().expired_count }
 
     pub fn visible_at(self, index: i64) -> Option[ToastView[T]] {
+        if self.state.get().closed { return None }
         if index < 0 || index >= self.visible_count() { return None }
         let rec = self.record(true, index) ?? { return None }
         return Some(ToastView[T] {
@@ -261,6 +276,7 @@ impl[T] ToastQueue[T] {
     @no_suspend
     fn arm_record[C: UiClock](self, clock: C, index: i64) -> void {
         let state = self.state.get()
+        if state.closed { return }
         let mut rec = self.record(true, index) ?? { return }
         if let Some(old_timer) = rec.timer {
             clock.cancel(old_timer)
@@ -282,6 +298,7 @@ impl[T] ToastQueue[T] {
 
     @no_suspend
     fn promote_waiting[C: UiClock](self, clock: C) -> void {
+        if self.state.get().closed { return }
         while self.visible_count() < self.max_visible && self.queued_count() > 0 {
             let idx = self.visible_count()
             self.promote()
@@ -291,7 +308,8 @@ impl[T] ToastQueue[T] {
 
     @no_suspend
     fn expire_on_timer[C: UiClock](self, clock: C, key: PoolHandle[ToastRecord[T]]) -> void {
-        if self.state.get().closed || self.state.get().paused { return }
+        let state = self.state.get()
+        if state.closed || state.paused { return }
         let mut idx: i64 = 0
         while idx < self.visible_count() && !self.key(true, idx).eq(key) {
             idx += 1
@@ -366,7 +384,7 @@ impl[T] ToastQueue[T] {
     @io
     pub fn pause[C: UiClock](self, clock: C) -> bool {
         let mut st = self.state.get()
-        if st.paused { return false }
+        if st.closed || st.paused { return false }
         let now = clock.now_ms()
         st.paused = true
         st.paused_at_ms = now
@@ -395,7 +413,7 @@ impl[T] ToastQueue[T] {
     @io
     pub fn resume[C: UiClock](self, clock: C) -> bool {
         let mut st = self.state.get()
-        if !st.paused { return false }
+        if st.closed || !st.paused { return false }
         st.paused = false
         self.state.set(st)
         let mut i = 0
@@ -416,6 +434,7 @@ impl[T] ToastQueue[T] {
         region_node_id: i64,
         focus: DualFocusChannel,
     ) -> void {
+        if self.state.get().closed { return }
         let human_inside = match focus.human().target {
             Some(target) => target == region_node_id && region_node_id >= 0,
             None => false,
@@ -459,6 +478,7 @@ impl[T] ToastQueue[T] {
 
     @io
     pub fn clear[C: UiClock](self, clock: C) -> void {
+        if self.state.get().closed { return }
         while self.visible_count() > 0 {
             let index = self.visible_count() - 1
             let rec = self.remove(true, index) ?? { return }
@@ -472,12 +492,15 @@ impl[T] ToastQueue[T] {
 
     @io
     pub fn destroy[C: UiClock](self, clock: C) -> void {
+        if self.state.get().closed { return }
+        self.clear(clock)
         let mut state = self.state.get()
         if state.closed { return }
-        self.clear(clock)
         state.closed = true
         self.state.set(state)
-        unsafe { builtin.drop_in_place[QueueSlot[T]](*self.ptr) }
-        self.arena.destroy()
+        if builtin.addr(self.ptr) != 0 {
+            unsafe { builtin.drop_in_place[QueueSlot[T]](*self.ptr) }
+        }
+        let release = ToastArenaRelease { arena: self.arena }
     }
 }

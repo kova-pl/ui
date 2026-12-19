@@ -1,0 +1,369 @@
+//! Regression and invariant tests for VirtualWorkbenchList viewport validation,
+//! scrollbar geometry clamping, removed-row exclusion across layout/overlays/AX/focus,
+//! 150k-row prepend anchor round-trip, and consecutive deletion scaling (`fix/ui-p2-r10-pr-04`).
+
+package main
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.mem.{UnsafeCell}
+import std.time.{Instant}
+import x.ui.workbench.window.{
+    VirtualRowItem,
+    VirtualScrollbarMetrics,
+    VirtualWorkbenchError,
+    VirtualWorkbenchList,
+    clamp_scroll_offset,
+    fixed_window,
+    text_window,
+}
+
+fn div_f32(a: f32, b: f32) -> f32 {
+    return a / b
+}
+
+fn div_f64(a: f64, b: f64) -> f64 {
+    return a / b
+}
+
+fn make_row(index: i64, key: u64) -> VirtualRowItem {
+    return VirtualRowItem {
+        key: key,
+        label: "row",
+    }
+}
+
+fn make_label(index: i64, key: u64) -> String {
+    return "row"
+}
+
+fn assert_scrollbar_invariants(sb: VirtualScrollbarMetrics) -> void {
+    assert(sb.viewport_height_px > 0.0)
+    assert(sb.thumb_height_px >= 0.0)
+    assert(sb.thumb_height_px <= sb.viewport_height_px)
+    assert(sb.thumb_top_px >= 0.0)
+    assert(sb.thumb_top_px + sb.thumb_height_px <= sb.viewport_height_px + 0.0001)
+}
+
+@io
+fn test_nonfinite_viewport_and_window_conversions() -> void {
+    let nan32 = div_f32(0.0, 0.0)
+    let pos_inf32 = div_f32(1.0, 0.0)
+    let neg_inf32 = div_f32(-1.0, 0.0)
+
+    // Non-finite row height, viewport width, and viewport height must all be rejected.
+    assert(VirtualWorkbenchList.create(100, nan32, 320.0, 240.0, 4).is_err())
+    assert(VirtualWorkbenchList.create(100, pos_inf32, 320.0, 240.0, 4).is_err())
+    assert(VirtualWorkbenchList.create(100, neg_inf32, 320.0, 240.0, 4).is_err())
+
+    assert(VirtualWorkbenchList.create(100, 24.0, nan32, 240.0, 4).is_err())
+    assert(VirtualWorkbenchList.create(100, 24.0, pos_inf32, 240.0, 4).is_err())
+    assert(VirtualWorkbenchList.create(100, 24.0, neg_inf32, 240.0, 4).is_err())
+
+    assert(VirtualWorkbenchList.create(100, 24.0, 320.0, nan32, 4).is_err())
+    assert(VirtualWorkbenchList.create(100, 24.0, 320.0, pos_inf32, 4).is_err())
+    assert(VirtualWorkbenchList.create(100, 24.0, 320.0, neg_inf32, 4).is_err())
+
+    // fixed_window, text_window, and clamp_scroll_offset must guard non-finite and overflow intermediates.
+    let nan64 = div_f64(0.0, 0.0)
+    let pos_inf64 = div_f64(1.0, 0.0)
+    let neg_inf64 = div_f64(-1.0, 0.0)
+
+    let w_nan = fixed_window(100, nan64, 0.0, 240.0)
+    assert(w_nan.begin == 0 && w_nan.end == 0)
+    let w_inf_ext = fixed_window(100, pos_inf64, 0.0, 240.0)
+    assert(w_inf_ext.begin == 0 && w_inf_ext.end == 0)
+    let w_inf_off = fixed_window(100, 24.0, pos_inf64, 240.0)
+    assert(w_inf_off.begin == 0 && w_inf_off.end == 0)
+    let w_ninf_off = fixed_window(100, 24.0, neg_inf64, 240.0)
+    assert(w_ninf_off.begin == 0 && w_ninf_off.end == 0)
+    let w_inf_vp = fixed_window(100, 24.0, 0.0, pos_inf64)
+    assert(w_inf_vp.begin == 0 && w_inf_vp.end == 0)
+    let w_nan_vp = fixed_window(100, 24.0, 0.0, nan64)
+    assert(w_nan_vp.begin == 0 && w_nan_vp.end == 0)
+
+    // Huge finite intermediates that would overflow i64 or produce +Inf on division.
+    let w_huge = fixed_window(100, 1e-300, 1e300, 1e300)
+    assert(w_huge.begin >= 0 && w_huge.begin <= w_huge.end && w_huge.end <= 100)
+    let w_huge_vp = fixed_window(100, 1.0, 0.0, 1e300)
+    assert(w_huge_vp.begin == 0 && w_huge_vp.end == 100)
+
+    let tw_nan = text_window(nan64, 240.0, 12.0)
+    assert(tw_nan.begin == 0 && tw_nan.end == 0)
+    let tw_inf = text_window(pos_inf64, 240.0, 12.0)
+    assert(tw_inf.begin == 0 && tw_inf.end == 0)
+    let tw_huge = text_window(1e300, 1e300, 1e-300)
+    assert(tw_huge.begin >= 0 && tw_huge.begin <= tw_huge.end)
+
+    assert(clamp_scroll_offset(nan64, 1000.0, 240.0) == 0.0)
+    assert(clamp_scroll_offset(neg_inf64, 1000.0, 240.0) == 0.0)
+    assert(clamp_scroll_offset(pos_inf64, 1000.0, 240.0) == 760.0)
+    assert(clamp_scroll_offset(100.0, nan64, 240.0) == 0.0)
+    assert(clamp_scroll_offset(100.0, 1000.0, pos_inf64) == 0.0)
+}
+
+@io
+fn test_small_viewports_and_scrollbar_geometry() -> void {
+    // Test tiny viewports (1, 8, 15, 16px) plus normal viewport (240px) at top, middle, bottom.
+    let mut heights = Vec[f32].new()
+    heights.push(1.0)
+    heights.push(8.0)
+    heights.push(15.0)
+    heights.push(16.0)
+    heights.push(240.0)
+
+    let mut hi: i64 = 0
+    while hi < heights.len() {
+        let vp_h = heights.index_get(hi)
+        let vlist = VirtualWorkbenchList.create(1000, 24.0, 320.0, vp_h, 2) catch {
+            assert(false)
+            return
+        }
+        let max_scroll: f32 = 1000.0 * 24.0 - vp_h
+
+        // Top
+        let _ = vlist.scroll_to(0.0) catch { assert(false); return }
+        let sb_top = vlist.scrollbar_metrics() catch { assert(false); return }
+        assert(sb_top.visible)
+        assert_scrollbar_invariants(sb_top)
+        assert(sb_top.thumb_top_px == 0.0)
+
+        // Middle
+        let _ = vlist.scroll_to(max_scroll * 0.5) catch { assert(false); return }
+        let sb_mid = vlist.scrollbar_metrics() catch { assert(false); return }
+        assert(sb_mid.visible)
+        assert_scrollbar_invariants(sb_mid)
+
+        // Bottom
+        let _ = vlist.scroll_to(max_scroll) catch { assert(false); return }
+        let sb_bot = vlist.scrollbar_metrics() catch { assert(false); return }
+        assert(sb_bot.visible)
+        assert_scrollbar_invariants(sb_bot)
+        if vp_h > 16.0 {
+            assert(sb_mid.thumb_top_px > sb_top.thumb_top_px)
+            assert(sb_bot.thumb_top_px > sb_mid.thumb_top_px)
+            let expected_bot = vp_h - sb_bot.thumb_height_px
+            assert(sb_bot.thumb_top_px >= expected_bot - 0.01 && sb_bot.thumb_top_px <= expected_bot + 0.01)
+        } else {
+            // For vp_h <= 16px, thumb fills viewport height and thumb_top stays 0.
+            assert(sb_bot.thumb_height_px == vp_h)
+            assert(sb_bot.thumb_top_px == 0.0)
+        }
+
+        vlist.free_storage()
+        hi += 1
+    }
+}
+
+@io
+fn test_removed_row_exclusion_from_layout_overlays_ax_and_focus() -> void {
+    // 20 rows, 24px each, 120px viewport (5 visible rows: [0, 5)), overscan = 2 (render: [0, 7)).
+    let vlist = VirtualWorkbenchList.create(20, 24.0, 320.0, 120.0, 2) catch {
+        assert(false)
+        return
+    }
+    let key2: u64 = 100002
+    let key3: u64 = 100003
+    let _ = vlist.update_badge_by_key(key2, "ERR") catch { assert(false); return }
+    let _ = vlist.update_badge_by_key(key3, "OK") catch { assert(false); return }
+    assert(vlist.set_focused_key(key2).is_ok())
+
+    // Before removal: 2 visible badges, 7 laid out rows, 5 AX nodes.
+    let ov_before = vlist.project_visible_overlays() catch { assert(false); return }
+    assert(ov_before.len() == 2)
+    let ax_before = vlist.project_virtual_ax(make_label) catch { assert(false); return }
+    assert(ax_before.len() == 5)
+
+    // Remove visible badged & focused row key2 -> focus moves to key3.
+    let restored = vlist.remove_and_restore_focus(key2) catch { assert(false); return }
+    assert(restored == Some(key3))
+    assert(vlist.focused_key() == Some(key3))
+
+    // Removed key must be excluded from row_supplier & laid_out_count must match actual supplier calls.
+    let supplied_count = UnsafeCell[i64].new(0)
+    let snap = vlist.layout_window(|idx: i64, k: u64| -> VirtualRowItem {
+        assert(k != key2)
+        supplied_count.set(supplied_count.get() + 1)
+        return make_row(idx, k)
+    }) catch { assert(false); return }
+    assert(snap.visible_begin == 0 && snap.visible_end == 5)
+    assert(snap.render_begin == 0 && snap.render_end == 7)
+    assert(snap.laid_out_count == 6)
+    assert(supplied_count.get() == 6)
+
+
+    // Removed key must not appear in badge overlays.
+    let ov_after = vlist.project_visible_overlays() catch { assert(false); return }
+    assert(ov_after.len() == 1)
+    assert(ov_after.index_get(0).row_key == key3)
+
+    // Removed key must not enter AX projection or label_for_row callback.
+    let ax_count = UnsafeCell[i64].new(0)
+    let ax_after = vlist.project_virtual_ax(|idx: i64, k: u64| -> String {
+        assert(k != key2)
+        ax_count.set(ax_count.get() + 1)
+        return "item"
+    }) catch { assert(false); return }
+    assert(ax_after.len() == 4)
+    assert(ax_count.get() == 4)
+
+
+    // Removed key must be rejected as a focus, badge, or re-removal target.
+    match vlist.set_focused_key(key2) {
+        Err(e) => { assert(e == VirtualWorkbenchError.KeyNotFound) },
+        Ok(_) => { assert(false) },
+    }
+    match vlist.update_badge_by_key(key2, "LATE") {
+        Err(e) => { assert(e == VirtualWorkbenchError.KeyNotFound) },
+        Ok(_) => { assert(false) },
+    }
+    match vlist.remove_and_restore_focus(key2) {
+        Err(e) => { assert(e == VirtualWorkbenchError.KeyNotFound) },
+        Ok(_) => { assert(false) },
+    }
+
+    vlist.free_storage()
+}
+
+@io
+fn test_focus_recovery_with_neighbor_runs_and_empty_list() -> void {
+    // 10 rows: keys 100000..100009.
+    let vlist = VirtualWorkbenchList.create(10, 24.0, 320.0, 240.0, 2) catch {
+        assert(false)
+        return
+    }
+    // Focus row 5 (100005). Remove consecutive neighbors on both sides: 100004 and 100006.
+    assert(vlist.set_focused_key(100005).is_ok())
+    assert((vlist.remove_and_restore_focus(100004) catch { assert(false); return }) == Some(100005))
+    assert((vlist.remove_and_restore_focus(100006) catch { assert(false); return }) == Some(100005))
+    // Equal distance (dist 2 to both 100003 and 100007): successor 100007 must win!
+    let r1 = vlist.remove_and_restore_focus(100005) catch { assert(false); return }
+    assert(r1 == Some(100007))
+
+    // Remove 100008 and 100009 so no successor exists for 100007; removing 100007 must fall back to 100003.
+    let _ = vlist.remove_and_restore_focus(100008) catch { assert(false); return }
+    let _ = vlist.remove_and_restore_focus(100009) catch { assert(false); return }
+    let r2 = vlist.remove_and_restore_focus(100007) catch { assert(false); return }
+    assert(r2 == Some(100003))
+
+    // Remove remaining rows 100000, 100001, 100002, then 100003 (the last surviving row).
+    let _ = vlist.remove_and_restore_focus(100000) catch { assert(false); return }
+    let _ = vlist.remove_and_restore_focus(100001) catch { assert(false); return }
+    let _ = vlist.remove_and_restore_focus(100002) catch { assert(false); return }
+    let r_empty = vlist.remove_and_restore_focus(100003) catch { assert(false); return }
+    assert(r_empty.is_none())
+    assert(vlist.focused_key().is_none())
+
+    // Layout, overlays, and AX on an all-deleted list must all be empty with laid_out_count == 0.
+    let snap = vlist.layout_window(make_row) catch { assert(false); return }
+    assert(snap.laid_out_count == 0)
+    assert(snap.visible_begin >= 0 && snap.visible_begin <= snap.visible_end && snap.visible_end <= snap.total_rows)
+    let ovs = vlist.project_visible_overlays() catch { assert(false); return }
+    assert(ovs.len() == 0)
+    let ax = vlist.project_virtual_ax(make_label) catch { assert(false); return }
+    assert(ax.len() == 0)
+
+    vlist.free_storage()
+}
+
+@io
+fn test_150k_prepend_old_key_and_anchor_roundtrip() -> void {
+    let vlist = VirtualWorkbenchList.create(1000, 24.0, 320.0, 240.0, 4) catch {
+        assert(false)
+        return
+    }
+    // Anchor on row 100 (key 100100) + 6px intra-row offset -> scroll_top = 2406.0.
+    let s0 = vlist.scroll_to(2406.0) catch { assert(false); return }
+    assert(s0 > 2405.9 && s0 < 2406.1)
+    let old_key: u64 = 100103
+    assert(vlist.set_focused_key(old_key).is_ok())
+    let _ = vlist.update_badge_by_key(old_key, "PINNED") catch { assert(false); return }
+
+    // Prepend 150,000 rows above the viewport (causes base_key_offset = -150000).
+    let anchored = vlist.prepend_rows_preserving_anchor(150000) catch { assert(false); return }
+    // Expected scroll_top = (100 + 150000) * 24 + 6 = 3602406.0.
+    assert(anchored > 3602405.0 && anchored < 3602407.0)
+
+    let snap = vlist.layout_window(make_row) catch { assert(false); return }
+    assert(snap.total_rows == 151000)
+    assert(snap.visible_begin == 150100 && snap.visible_end == 150111)
+    assert(snap.laid_out_count == 19)
+
+    // Old key 100103 must still be visible in overlays at the same intra-viewport Y (66px).
+    let ovs = vlist.project_visible_overlays() catch { assert(false); return }
+    assert(ovs.len() == 1)
+    assert(ovs.index_get(0).row_key == old_key && ovs.index_get(0).badge == "PINNED")
+    assert(ovs.index_get(0).y_in_viewport_px > 65.5 && ovs.index_get(0).y_in_viewport_px < 66.5)
+
+    // Scroll to very top (row 0, wrapped key) and verify newly prepended keys round-trip cleanly.
+    let _ = vlist.scroll_to(0.0) catch { assert(false); return }
+    let top_keys = UnsafeCell[[2]u64].new([0; 2])
+    let snap_top = vlist.layout_window(|idx: i64, k: u64| -> VirtualRowItem {
+        if idx < 2 {
+            let mut keys = top_keys.get()
+            keys[idx] = k
+            top_keys.set(keys)
+        }
+        return make_row(idx, k)
+    }) catch { assert(false); return }
+    assert(snap_top.visible_begin == 0 && snap_top.laid_out_count == 14)
+    let first_prepended_key = top_keys.get()[0]
+    assert(vlist.set_focused_key(first_prepended_key).is_ok())
+    let next_focus = vlist.remove_and_restore_focus(first_prepended_key) catch { assert(false); return }
+    assert(next_focus == Some(top_keys.get()[1]))
+
+    vlist.free_storage()
+}
+
+@io
+fn measure_consecutive_deletions(count: i64) -> i64 {
+    let total = count + 64
+    let vlist = VirtualWorkbenchList.create(total, 24.0, 320.0, 240.0, 4) catch {
+        assert(false)
+        return 0
+    }
+    let start_key: u64 = 100000
+    assert(vlist.set_focused_key(start_key).is_ok())
+
+    let t0 = Instant.now()
+    let mut i: i64 = 0
+    while i < count {
+        let k = start_key.wrapping_add(builtin.lossy_to[u64](i))
+        let res = vlist.remove_and_restore_focus(k) catch {
+            assert(false)
+            return 0
+        }
+        let expected_next = start_key.wrapping_add(builtin.lossy_to[u64](i + 1))
+        assert(res == Some(expected_next))
+        i += 1
+    }
+    // Also verify layout_window skips the entire deleted prefix cleanly without scanning removed rows.
+    let snap = vlist.layout_window(make_row) catch {
+        assert(false)
+        return 0
+    }
+    assert(snap.laid_out_count == 0)
+    let elapsed_ns = Instant.now().saturating_duration_since(t0).as_nanos()
+    vlist.free_storage()
+    return elapsed_ns
+}
+
+@io
+fn test_consecutive_deletion_scaling_trend() -> void {
+    let ns_1k = measure_consecutive_deletions(1000)
+    let ns_5k = measure_consecutive_deletions(5000)
+    let ns_10k = measure_consecutive_deletions(10000)
+    println("consecutive_deletions_ns: 1k=" + fmt_i64(ns_1k) + " 5k=" + fmt_i64(ns_5k) + " 10k=" + fmt_i64(ns_10k))
+    // Sanity bound: 10k consecutive deletions must not exhibit O(N^2) blowup (well under 5 seconds even under mem sanitizer).
+    assert(ns_10k < 5000000000)
+}
+
+fn main() -> void {
+    test_nonfinite_viewport_and_window_conversions()
+    test_small_viewports_and_scrollbar_geometry()
+    test_removed_row_exclusion_from_layout_overlays_ax_and_focus()
+    test_focus_recovery_with_neighbor_runs_and_empty_list()
+    test_150k_prepend_old_key_and_anchor_roundtrip()
+    test_consecutive_deletion_scaling_trend()
+    println("test_r10_workbench_window passed")
+}

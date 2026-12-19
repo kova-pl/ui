@@ -7,7 +7,8 @@
 //! - Native Input <-> custom-drawn widget focus switch without double-commit or focus stealing.
 package main
 
-import std.collections.{BoundedVec, Vec}
+import std.collections.{Vec}
+import std.mem.{UnsafeCell}
 import x.app.scope.{AppScopes}
 import x.infra.platform.input_ime_router.{
     ImePhase, InputActorOrigin, InputImeRouter, RouterRejectReason,
@@ -233,14 +234,14 @@ fn verify_ime_hold_blur_and_dual_focus(write: WriteCtx, app: AppScopes) -> void 
         assert(false)
         return
     }
-    let wheel_deltas = BoundedVec[f32].with_capacity(16)
-    defer wheel_deltas.destroy()
+    let wheel_count = UnsafeCell[i64].new(0)
     let builder = RectComponent[i32] {
         measure: |_d: i32| Extent { width: 200, height: 120 },
         surface: |_d: i32| CanvasProps {
             on_wheel: Some(|w: WheelEvent| {
                 if w.precise && w.phase == WheelPhase.Momentum {
-                    let _ = wheel_deltas.try_push({ let __cp = w.dy; __cp })
+                    assert(abs_f32(w.dy + 18.5) < 0.01)
+                    unsafe { wheel_count.set(wheel_count.get() + 1) }
                     return true
                 }
                 return false
@@ -275,7 +276,7 @@ fn verify_ime_hold_blur_and_dual_focus(write: WriteCtx, app: AppScopes) -> void 
     let w_drawn = WheelEvent { dx: 0.0, dy: -18.5, precise: true, phase: WheelPhase.Momentum, mods: 0, x: 140.0, y: 60.0 }
     assert(region.dispatch_wheel(placement, w_native) == Route.Native)
     assert(region.dispatch_wheel(placement, w_drawn) == Route.Handled)
-    assert(wheel_deltas.len() == 1 && abs_f32(wheel_deltas.iter_get(0) + 18.5) < 0.01)
+    assert(unsafe { wheel_count.get() } == 1)
 
     // Verify native Input edit respects active human IME composition deferral
     let native_ed = placement.node.children.get(1) ?? { assert(false); return }
@@ -303,8 +304,155 @@ fn verify_ime_hold_blur_and_dual_focus(write: WriteCtx, app: AppScopes) -> void 
     assert(low.committed_utf8 == "拼")
 }
 
+fn verify_ime_commit_dedup_focus_generation() -> void {
+    // 1. Cross-node focus switch clears post-commit dedup while preserving seq monotonicity
+    let mut r = InputImeRouter {}
+    r.focus_target(1, false)
+    let g1 = r.focus_generation
+    let c1 = r.commit_ime_text(10, "a")
+    match c1 {
+        Ok(committed) => { assert(committed == "a") },
+        Err(_) => { assert(false) },
+    }
+    assert(r.last_commit_seq == 10 && r.last_commit_chunk == "a")
+    assert(r.is_post_commit_duplicate(11, "a"))
+
+    r.focus_target(2, false)
+    let g2 = r.focus_generation
+    assert(g2 > g1)
+    assert(r.last_commit_seq == 0 && r.last_commit_chunk == "")
+    assert(r.last_dispatched_seq == 10)
+    assert(!r.is_post_commit_duplicate(11, "a"))
+
+    // Stale event sequence must still be rejected after focus switch
+    let stale_eq = r.dispatch_text_input(10, InputActorOrigin.HumanInteractive, "a")
+    match stale_eq {
+        Err(reason) => { assert(reason == RouterRejectReason.DuplicateEventSequence) },
+        Ok(_) => { assert(false) },
+    }
+    let stale_lt = r.dispatch_text_input(9, InputActorOrigin.HumanInteractive, "a")
+    match stale_lt {
+        Err(reason) => { assert(reason == RouterRejectReason.DuplicateEventSequence) },
+        Ok(_) => { assert(false) },
+    }
+
+    // Same character on the newly focused node with seq 11 must succeed
+    let next_node = r.dispatch_text_input(11, InputActorOrigin.HumanInteractive, "a")
+    match next_node {
+        Ok(target) => { assert(target == 2) },
+        Err(_) => { assert(false) },
+    }
+    assert(r.committed_utf8 == "aa")
+
+    // 2. Same-node, same-focus dedup continues to reject duplicate post-commit char
+    let c2 = r.commit_ime_text(20, "b")
+    match c2 {
+        Ok(committed) => { assert(committed == "aab") },
+        Err(_) => { assert(false) },
+    }
+    let same_dup = r.dispatch_text_input(21, InputActorOrigin.HumanInteractive, "b")
+    match same_dup {
+        Err(reason) => { assert(reason == RouterRejectReason.DuplicatePostCommitChar) },
+        Ok(_) => { assert(false) },
+    }
+    assert(r.committed_utf8 == "aab")
+
+    // 3. Re-focusing the exact same target without generation change preserves dedup
+    let c3 = r.commit_ime_text(30, "c")
+    match c3 {
+        Ok(committed) => { assert(committed == "aabc") },
+        Err(_) => { assert(false) },
+    }
+    let g_same = r.focus_generation
+    r.focus_target(2, false)
+    assert(r.focus_generation == g_same)
+    assert(r.last_commit_seq == 30 && r.last_commit_chunk == "c")
+    assert(r.is_post_commit_duplicate(31, "c"))
+    let same_refocus_dup = r.dispatch_text_input(31, InputActorOrigin.HumanInteractive, "c")
+    match same_refocus_dup {
+        Err(reason) => { assert(reason == RouterRejectReason.DuplicatePostCommitChar) },
+        Ok(_) => { assert(false) },
+    }
+    assert(r.committed_utf8 == "aabc")
+
+    // 4. Blur (on_focus_lost) clears dedup even when re-entering the same node
+    let c4 = r.commit_ime_text(40, "d")
+    match c4 {
+        Ok(committed) => { assert(committed == "aabcd") },
+        Err(_) => { assert(false) },
+    }
+    let g_before_blur = r.focus_generation
+    let lost_key = r.on_focus_lost(0)
+    assert(lost_key.is_none())
+    assert(r.focus_generation > g_before_blur)
+    assert(r.last_commit_seq == 0 && r.last_commit_chunk == "")
+    assert(r.last_dispatched_seq == 40)
+    assert(!r.is_post_commit_duplicate(41, "d"))
+
+    let g_after_blur = r.focus_generation
+    r.focus_target(2, false)
+    assert(r.focus_generation > g_after_blur)
+    let stale_after_blur = r.dispatch_text_input(40, InputActorOrigin.HumanInteractive, "d")
+    match stale_after_blur {
+        Err(reason) => { assert(reason == RouterRejectReason.DuplicateEventSequence) },
+        Ok(_) => { assert(false) },
+    }
+    let reenter_ok = r.dispatch_text_input(41, InputActorOrigin.HumanInteractive, "d")
+    match reenter_ok {
+        Ok(target) => { assert(target == 2) },
+        Err(_) => { assert(false) },
+    }
+    assert(r.committed_utf8 == "aabcdd")
+
+    // 5. Same node_id switching from native (false) to drawn (true) clears dedup
+    let c5 = r.commit_ime_text(50, "e")
+    match c5 {
+        Ok(committed) => { assert(committed == "aabcdde") },
+        Err(_) => { assert(false) },
+    }
+    let g_native = r.focus_generation
+    r.focus_target(2, true)
+    assert(r.focus_generation > g_native)
+    assert(r.focused_node_id == 2 && r.focused_is_drawn)
+    assert(r.last_commit_seq == 0 && r.last_commit_chunk == "")
+    assert(!r.is_post_commit_duplicate(51, "e"))
+    let drawn_ok = r.dispatch_text_input(51, InputActorOrigin.HumanInteractive, "e")
+    match drawn_ok {
+        Ok(target) => { assert(target == 2) },
+        Err(_) => { assert(false) },
+    }
+    assert(r.committed_utf8 == "aabcddee")
+
+    // 6. Multi-byte Chinese characters: accepted across focus switch, rejected within same focus
+    let c6 = r.commit_ime_text(60, "你好")
+    match c6 {
+        Ok(committed) => { assert(committed == "aabcddee你好") },
+        Err(_) => { assert(false) },
+    }
+    r.focus_target(3, true)
+    let zh_cross_ok = r.dispatch_text_input(61, InputActorOrigin.HumanInteractive, "你好")
+    match zh_cross_ok {
+        Ok(target) => { assert(target == 3) },
+        Err(_) => { assert(false) },
+    }
+    assert(r.committed_utf8 == "aabcddee你好你好")
+
+    let c7 = r.commit_ime_text(62, "世界")
+    match c7 {
+        Ok(committed) => { assert(committed == "aabcddee你好你好世界") },
+        Err(_) => { assert(false) },
+    }
+    let zh_same_dup = r.dispatch_text_input(63, InputActorOrigin.HumanInteractive, "世界")
+    match zh_same_dup {
+        Err(reason) => { assert(reason == RouterRejectReason.DuplicatePostCommitChar) },
+        Ok(_) => { assert(false) },
+    }
+    assert(r.committed_utf8 == "aabcddee你好你好世界")
+}
+
 fn main() -> void {
     verify_three_host_key_parity()
+    verify_ime_commit_dedup_focus_generation()
     let app = AppScopes.create(4, 4) catch { assert(false); return }
     let mut graph = ReactiveGraph.create()
     graph.with_write(|write: WriteCtx| verify_ime_hold_blur_and_dual_focus(write, app))

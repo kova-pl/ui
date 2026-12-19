@@ -192,8 +192,181 @@ fn verify_lru_eviction_multi_lease_budget_and_destroy() -> void {
 }
 
 @io
+fn verify_zero_retained_capacity_and_repeated_retire() -> void {
+    // Zero retained capacity MUST keep transient ring usable while rejecting RetainedImmutable
+    // before inserting any unindexed entry into the store.
+    let mut cache = ParagraphLeaseCache.create(0, 4, 1024) catch { assert(false); return }
+
+    // 1. Repeated zero-capacity RetainedImmutable requests fail with InvalidCapacity and leak 0 bytes/entries.
+    let mut i: u64 = 0
+    while i < 64 {
+        let rej = cache.shape_or_lookup(
+            ParagraphLeaseTier.RetainedImmutable { key_hash: 1000 + i, width_bits: 0x43c80000 },
+            1000 + i,
+            0x43c80000,
+            32,
+            1,
+            512,
+        )
+        let is_invalid_cap = match rej {
+            Err(ParagraphLeaseError.InvalidCapacity) => true,
+            _ => false,
+        }
+        assert_msg(is_invalid_cap, "M4_ZERO_RETAINED_CAP_REJECTS_RETAINED_INSERT")
+        i = i + 1
+    }
+    let t_after_rej = cache.telemetry()
+    assert_msg(cache.residual_paragraphs() == 0, "M4_ZERO_CAP_NO_UNINDEXED_ENTRIES")
+    assert_msg(t_after_rej.live_entries == 0 && t_after_rej.current_live_bytes == 0, "M4_ZERO_CAP_ZERO_LIVE_BYTES")
+    assert_msg(t_after_rej.peak_live_bytes == 0 && t_after_rej.physical_frees == 0, "M4_ZERO_CAP_NO_STORE_ALLOC")
+    assert_msg(t_after_rej.retained_misses == 0, "M4_ZERO_CAP_NO_RETAINED_MISS_MUTATION")
+
+    // 2. TransientStream ring remains fully functional at retained_cap == 0.
+    let p_t1 = cache.shape_or_lookup(
+        ParagraphLeaseTier.TransientStream { revision: 1, slot_hint: 0 },
+        0x2001,
+        0x43c80000,
+        40,
+        2,
+        256,
+    ) catch { assert(false); return }
+    let g_t1 = cache.with_paragraph_sync(p_t1, |s: ParagraphMetricsSnapshot| s.glyph_count) catch { assert(false); 0 }
+    assert_msg(g_t1 == 40, "M4_ZERO_CAP_TRANSIENT_SYNC_OK")
+
+    let p_t1_hit = cache.shape_or_lookup(
+        ParagraphLeaseTier.TransientStream { revision: 1, slot_hint: 0 },
+        0x2001,
+        0x43c80000,
+        40,
+        2,
+        256,
+    ) catch { assert(false); return }
+    assert_msg(cache.telemetry().transient_hits == 1, "M4_ZERO_CAP_TRANSIENT_HIT_1")
+
+    // Acquire lease on p_t1, then overwrite slot 0 with p_t2.
+    let lease_t1 = cache.acquire_lease(p_t1_hit) catch { assert(false); return }
+    let p_t2 = cache.shape_or_lookup(
+        ParagraphLeaseTier.TransientStream { revision: 2, slot_hint: 0 },
+        0x2002,
+        0x43c80000,
+        72,
+        3,
+        384,
+    ) catch { assert(false); return }
+    assert_msg(cache.telemetry().transient_overwrites == 1, "M4_ZERO_CAP_TRANSIENT_OVERWRITE_1")
+    assert_msg(cache.telemetry().retained_lease_bytes == 256, "M4_ZERO_CAP_DETACHED_LEASE_BUDGET_256")
+    assert_msg(cache.with_paragraph_sync(p_t1, |s: ParagraphMetricsSnapshot| s.glyph_count).is_err(), "M4_ZERO_CAP_OLD_TRANSIENT_STALE")
+
+    let leased_t1_glyphs = cache.read_leased(lease_t1, |s: ParagraphMetricsSnapshot| -> u32 {
+        assert_msg(s.detached_from_cache, "M4_ZERO_CAP_LEASE_T1_DETACHED")
+        return s.glyph_count
+    }) catch { assert(false); 0 }
+    assert_msg(leased_t1_glyphs == 40, "M4_ZERO_CAP_LEASE_T1_READABLE")
+
+    let g_t2 = cache.with_paragraph_sync(p_t2, |s: ParagraphMetricsSnapshot| s.glyph_count) catch { assert(false); 0 }
+    assert_msg(g_t2 == 72, "M4_ZERO_CAP_TRANSIENT_REV2_LIVE")
+
+    // Add a second transient slot entry and pin a lease across destroy_or_retire.
+    let p_t3 = cache.shape_or_lookup(
+        ParagraphLeaseTier.TransientStream { revision: 1, slot_hint: 1 },
+        0x2003,
+        0x43c80000,
+        16,
+        1,
+        128,
+    ) catch { assert(false); return }
+    let lease_t3 = cache.acquire_lease(p_t3) catch { assert(false); return }
+
+    // Additional RetainedImmutable attempts while transient entries are live still fail without mutating state.
+    let mut j: u64 = 0
+    while j < 16 {
+        let rej2 = cache.shape_or_lookup(
+            ParagraphLeaseTier.RetainedImmutable { key_hash: 2000 + j, width_bits: 0x43c80000 },
+            2000 + j,
+            0x43c80000,
+            24,
+            1,
+            256,
+        )
+        let is_invalid_cap2 = match rej2 {
+            Err(ParagraphLeaseError.InvalidCapacity) => true,
+            _ => false,
+        }
+        assert_msg(is_invalid_cap2, "M4_ZERO_CAP_REJECTS_WHILE_TRANSIENT_LIVE")
+        j = j + 1
+    }
+    assert_msg(cache.residual_paragraphs() == 3, "M4_ZERO_CAP_ONLY_3_TRANSIENT_ENTRIES")
+    assert_msg(cache.telemetry().current_live_bytes == 768, "M4_ZERO_CAP_LIVE_BYTES_768")
+
+    // Release lease_t1 -> frees p_t1 strictly once.
+    let freed_t1 = cache.release_lease(lease_t1) catch { assert(false); false }
+    assert_msg(freed_t1 && cache.telemetry().physical_frees == 1, "M4_ZERO_CAP_FREED_T1_ONCE")
+    assert_msg(cache.telemetry().retained_lease_bytes == 0, "M4_ZERO_CAP_DETACHED_BYTES_ZERO")
+
+    // 3. Destroy cache and verify repeated destroy_or_retire is idempotent.
+    let rem1 = cache.destroy_or_retire()
+    assert_msg(rem1 == 1 && cache.residual_paragraphs() == 1, "M4_ZERO_CAP_DESTROY_KEEPS_LEASED_T3")
+    assert_msg(cache.telemetry().physical_frees == 2, "M4_ZERO_CAP_P_T2_FREED_ON_DESTROY")
+    assert_msg(cache.telemetry().retained_lease_bytes == 128, "M4_ZERO_CAP_T3_DETACHED_BYTES_128")
+
+    let rem2 = cache.destroy_or_retire()
+    assert_msg(rem2 == 1 && cache.residual_paragraphs() == 1, "M4_ZERO_CAP_REPEAT_RETIRE_IDEMPOTENT")
+    assert_msg(cache.telemetry().physical_frees == 2, "M4_ZERO_CAP_REPEAT_RETIRE_NO_DOUBLE_FREE")
+    assert_msg(cache.telemetry().retained_lease_bytes == 128, "M4_ZERO_CAP_REPEAT_RETIRE_NO_DOUBLE_BUDGET")
+
+    // Destroyed cache rejects both RetainedImmutable and TransientStream with CacheDestroyed.
+    let after_destroy_retained = cache.shape_or_lookup(
+        ParagraphLeaseTier.RetainedImmutable { key_hash: 9999, width_bits: 0x43c80000 },
+        9999,
+        0x43c80000,
+        10,
+        1,
+        64,
+    )
+    let is_destroyed_retained = match after_destroy_retained {
+        Err(ParagraphLeaseError.CacheDestroyed) => true,
+        _ => false,
+    }
+    assert_msg(is_destroyed_retained, "M4_ZERO_CAP_DESTROYED_REJECTS_RETAINED")
+
+    let after_destroy_transient = cache.shape_or_lookup(
+        ParagraphLeaseTier.TransientStream { revision: 3, slot_hint: 0 },
+        0x2004,
+        0x43c80000,
+        10,
+        1,
+        64,
+    )
+    let is_destroyed_transient = match after_destroy_transient {
+        Err(ParagraphLeaseError.CacheDestroyed) => true,
+        _ => false,
+    }
+    assert_msg(is_destroyed_transient, "M4_ZERO_CAP_DESTROYED_REJECTS_TRANSIENT")
+
+    // Leased p_t3 remains readable after repeated retire and frees strictly once on release.
+    let leased_t3_glyphs = cache.read_leased(lease_t3, |s: ParagraphMetricsSnapshot| -> u32 {
+        assert_msg(s.detached_from_cache, "M4_ZERO_CAP_LEASE_T3_DETACHED")
+        return s.glyph_count
+    }) catch { assert(false); 0 }
+    assert_msg(leased_t3_glyphs == 16, "M4_ZERO_CAP_LEASE_T3_READABLE_AFTER_RETIRE")
+
+    let freed_t3 = cache.release_lease(lease_t3) catch { assert(false); false }
+    assert_msg(freed_t3, "M4_ZERO_CAP_T3_FREED_ON_FINAL_RELEASE")
+
+    let rem3 = cache.destroy_or_retire()
+    assert_msg(rem3 == 0 && cache.residual_paragraphs() == 0, "M4_ZERO_CAP_FINAL_RESIDUAL_ZERO")
+
+    let t_final = cache.telemetry()
+    assert_msg(t_final.current_live_bytes == 0 && t_final.retained_lease_bytes == 0, "M4_ZERO_CAP_FINAL_BYTES_ZERO")
+    assert_msg(t_final.live_entries == 0 && t_final.active_leases == 0, "M4_ZERO_CAP_FINAL_COUNTS_ZERO")
+    assert_msg(t_final.physical_frees == 3, "M4_ZERO_CAP_EXACTLY_3_PHYSICAL_FREES")
+    cache.drop_cache()
+}
+
+@io
 fn main() -> void {
     verify_short_borrow_and_transient_overwrite()
     verify_lru_eviction_multi_lease_budget_and_destroy()
+    verify_zero_retained_capacity_and_repeated_retire()
     println("paragraph_cache_lease PASS (KOV-1761 M4)")
 }

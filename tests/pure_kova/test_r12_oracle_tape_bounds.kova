@@ -1,0 +1,427 @@
+//! Regression & bounds-safety test suite for `x.ui.incremental_oracle` RenderTape decoding (`PR-02`).
+//! Verifies:
+//! 1. Valid 7-argument instruction (`OP_ELLIPSE_TO`, `argc == 7`) decodes cleanly and preserves trailing draws;
+//! 2. Malformed headers with `argc > 7` stop slice decoding without extra draws while keeping valid prefix output;
+//! 3. Truncated argument streams stop slice decoding cleanly without fabricating zeroed draws;
+//! 4. Incomplete `OP_DRAW_BITMAP` width/height dimension headers stop slice decoding cleanly;
+//! 5. Bitmap payloads exceeding remaining bytes (including `i64` multiplication-overflow dimensions) stop cleanly;
+//! 6. Boundary dimensions (`0x0`) and valid small bitmaps (`1x1`, `2x2`) advance cursor strictly and keep trailing draws;
+//! 7. Existing normal-frame zero-diff verification and missing-damage fault detection remain intact.
+package main
+
+import std.bytes.{Bytes}
+import x.infra.render.tape.{
+    OP_BEGIN_PATH,
+    OP_DRAW_BITMAP,
+    OP_ELLIPSE_TO,
+    OP_FILL,
+    OP_FILL_COLOR,
+    OP_RECT,
+    encode_literal_word,
+    tape_emit_op,
+    tape_push_u32,
+}
+import x.ui.hybrid.{
+    DamageRectPx,
+    FullRepaintReason,
+    PresentClockSource,
+    SurfaceBackendCaps,
+    SurfacePixelFormat,
+}
+import x.ui.incremental_oracle.{
+    IncrementalDifferentialOracle,
+    rasterize_tape_slice_rects_rgba8,
+}
+import x.ui.scroll_domain.{
+    IndependentScrollDomain,
+}
+
+const TEST_BG_RGBA8: u32 = 0x102030ff
+const PREFIX_RED_RGBA8: u32 = 0xff0000ff
+const TRAIL_GREEN_RGBA8: u32 = 0x00ff00ff
+
+fn push_u32_checked(mut tape: Bytes, v: u32) -> void {
+    tape_push_u32(mut tape, v) catch {
+        assert_msg(false, "R12_PUSH_U32_OOM")
+        return
+    }
+}
+
+fn push_f32_checked(mut tape: Bytes, v: f32) -> void {
+    push_u32_checked(mut tape, builtin.bitcast[u32](v))
+}
+
+fn push_byte_checked(mut tape: Bytes, b: u8) -> void {
+    tape.push_byte(b) catch {
+        assert_msg(false, "R12_PUSH_BYTE_OOM")
+        return
+    }
+}
+
+fn emit_solid_rect(
+    mut tape: Bytes,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) -> void {
+    let empty: [0]u64 = []
+    let rect_args: [4]u64 = [
+        encode_literal_word(x),
+        encode_literal_word(y),
+        encode_literal_word(w),
+        encode_literal_word(h),
+    ]
+    let col_args: [4]u64 = [
+        encode_literal_word(r),
+        encode_literal_word(g),
+        encode_literal_word(b),
+        encode_literal_word(a),
+    ]
+    tape_emit_op(mut tape, OP_BEGIN_PATH, empty[0..0]) catch { assert_msg(false, "R12_EMIT_BP"); return }
+    tape_emit_op(mut tape, OP_RECT, rect_args[0..4]) catch { assert_msg(false, "R12_EMIT_RECT"); return }
+    tape_emit_op(mut tape, OP_FILL_COLOR, col_args[0..4]) catch { assert_msg(false, "R12_EMIT_COLOR"); return }
+    tape_emit_op(mut tape, OP_FILL, empty[0..0]) catch { assert_msg(false, "R12_EMIT_FILL"); return }
+}
+
+fn emit_prefix_red(mut tape: Bytes) -> void {
+    emit_solid_rect(mut tape, 0.0, 0.0, 4.0, 4.0, 1.0, 0.0, 0.0, 1.0)
+}
+
+fn emit_trailing_green(mut tape: Bytes) -> void {
+    emit_solid_rect(mut tape, 8.0, 0.0, 4.0, 4.0, 0.0, 1.0, 0.0, 1.0)
+}
+
+fn emit_bitmap_header_4args(mut tape: Bytes) -> void {
+    let a4: [4]u64 = [
+        encode_literal_word(0.0),
+        encode_literal_word(0.0),
+        encode_literal_word(4.0),
+        encode_literal_word(4.0),
+    ]
+    tape_emit_op(mut tape, OP_DRAW_BITMAP, a4[0..4]) catch { assert_msg(false, "R12_EMIT_BMP"); return }
+}
+
+fn count_color(px: []u32, target: u32) -> i64 {
+    let mut c: i64 = 0
+    let mut i: i64 = 0
+    while i < px.len() {
+        if px[i] == target {
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return c
+}
+
+fn verify_valid_seven_arg_instruction() -> void {
+    let mut tape = Bytes.with_capacity(256)
+    emit_prefix_red(mut tape)
+    let a7: [7]u64 = [
+        encode_literal_word(4.0),
+        encode_literal_word(4.0),
+        encode_literal_word(0.0),
+        encode_literal_word(0.0),
+        encode_literal_word(1.0),
+        encode_literal_word(8.0),
+        encode_literal_word(8.0),
+    ]
+    tape_emit_op(mut tape, OP_ELLIPSE_TO, a7[0..7]) catch { assert_msg(false, "R12_EMIT_7ARG"); return }
+    emit_trailing_green(mut tape)
+
+    let rects: [1]DamageRectPx = [DamageRectPx { x: 0, y: 0, width: 16, height: 16 }]
+    let px = rasterize_tape_slice_rects_rgba8(tape.as_slice(), 16, 16, TEST_BG_RGBA8, rects[0..1])
+    let s = px.as_slice()
+    assert_msg(count_color(s, PREFIX_RED_RGBA8) == 16, "R12_7ARG_PREFIX_KEPT")
+    assert_msg(count_color(s, TRAIL_GREEN_RGBA8) == 16, "R12_7ARG_TRAIL_DRAWN")
+    assert_msg(count_color(s, TEST_BG_RGBA8) == 224, "R12_7ARG_BG_EXACT")
+    px.drop()
+}
+
+fn verify_invalid_argc_over_seven() -> void {
+    // Case 1: argc = 8 on OP_RECT followed by 8 args and a trailing green draw
+    let mut tape1 = Bytes.with_capacity(256)
+    emit_prefix_red(mut tape1)
+    let bad_hdr_8: u32 = (OP_RECT & 255) | (8 << 8)
+    push_u32_checked(mut tape1, bad_hdr_8)
+    let mut i: u32 = 0
+    while i < 8 {
+        push_f32_checked(mut tape1, builtin.lossy_to[f32](i))
+        i = i + 1
+    }
+    emit_trailing_green(mut tape1)
+
+    let rects: [1]DamageRectPx = [DamageRectPx { x: 0, y: 0, width: 16, height: 16 }]
+    let px1 = rasterize_tape_slice_rects_rgba8(tape1.as_slice(), 16, 16, TEST_BG_RGBA8, rects[0..1])
+    let s1 = px1.as_slice()
+    assert_msg(count_color(s1, PREFIX_RED_RGBA8) == 16, "R12_ARGC8_PREFIX_KEPT")
+    assert_msg(count_color(s1, TRAIL_GREEN_RGBA8) == 0, "R12_ARGC8_NO_TRAIL_DRAW")
+    assert_msg(count_color(s1, TEST_BG_RGBA8) == 240, "R12_ARGC8_NO_EXTRA_DRAW")
+    px1.drop()
+
+    // Case 2: argc = 255 on OP_FILL_COLOR
+    let mut tape2 = Bytes.with_capacity(256)
+    emit_prefix_red(mut tape2)
+    let bad_hdr_255: u32 = (OP_FILL_COLOR & 255) | (255 << 8)
+    push_u32_checked(mut tape2, bad_hdr_255)
+    push_f32_checked(mut tape2, 0.0)
+    push_f32_checked(mut tape2, 1.0)
+    push_f32_checked(mut tape2, 0.0)
+    push_f32_checked(mut tape2, 1.0)
+    emit_trailing_green(mut tape2)
+
+    let px2 = rasterize_tape_slice_rects_rgba8(tape2.as_slice(), 16, 16, TEST_BG_RGBA8, rects[0..1])
+    let s2 = px2.as_slice()
+    assert_msg(count_color(s2, PREFIX_RED_RGBA8) == 16, "R12_ARGC255_PREFIX_KEPT")
+    assert_msg(count_color(s2, TRAIL_GREEN_RGBA8) == 0, "R12_ARGC255_NO_TRAIL_DRAW")
+    assert_msg(count_color(s2, TEST_BG_RGBA8) == 240, "R12_ARGC255_NO_EXTRA_DRAW")
+    px2.drop()
+}
+
+fn verify_truncated_arguments() -> void {
+    let rects: [1]DamageRectPx = [DamageRectPx { x: 0, y: 0, width: 16, height: 16 }]
+
+    // Case 1: OP_RECT declares argc=4 but only 2 float words remain
+    let mut tape1 = Bytes.with_capacity(128)
+    emit_prefix_red(mut tape1)
+    let hdr_rect: u32 = (OP_RECT & 255) | (4 << 8)
+    push_u32_checked(mut tape1, hdr_rect)
+    push_f32_checked(mut tape1, 8.0)
+    push_f32_checked(mut tape1, 0.0)
+
+    let px1 = rasterize_tape_slice_rects_rgba8(tape1.as_slice(), 16, 16, TEST_BG_RGBA8, rects[0..1])
+    let s1 = px1.as_slice()
+    assert_msg(count_color(s1, PREFIX_RED_RGBA8) == 16, "R12_TRUNC_ARGS_PREFIX_KEPT")
+    assert_msg(count_color(s1, TEST_BG_RGBA8) == 240, "R12_TRUNC_ARGS_NO_EXTRA_DRAW")
+    px1.drop()
+
+    // Case 2: OP_FILL_COLOR declares argc=4 with 10 trailing bytes (unaligned partial word)
+    let mut tape2 = Bytes.with_capacity(128)
+    emit_prefix_red(mut tape2)
+    let hdr_col: u32 = (OP_FILL_COLOR & 255) | (4 << 8)
+    push_u32_checked(mut tape2, hdr_col)
+    push_f32_checked(mut tape2, 0.0)
+    push_f32_checked(mut tape2, 1.0)
+    push_byte_checked(mut tape2, 0xaa)
+    push_byte_checked(mut tape2, 0xbb)
+
+    let px2 = rasterize_tape_slice_rects_rgba8(tape2.as_slice(), 16, 16, TEST_BG_RGBA8, rects[0..1])
+    let s2 = px2.as_slice()
+    assert_msg(count_color(s2, PREFIX_RED_RGBA8) == 16, "R12_TRUNC_PARTIAL_PREFIX_KEPT")
+    assert_msg(count_color(s2, TEST_BG_RGBA8) == 240, "R12_TRUNC_PARTIAL_NO_EXTRA_DRAW")
+    px2.drop()
+}
+
+fn verify_incomplete_bitmap_dimensions() -> void {
+    let rects: [1]DamageRectPx = [DamageRectPx { x: 0, y: 0, width: 16, height: 16 }]
+
+    // Case 1: 0 bytes after OP_DRAW_BITMAP args (missing both width and height)
+    let mut tape0 = Bytes.with_capacity(128)
+    emit_prefix_red(mut tape0)
+    emit_bitmap_header_4args(mut tape0)
+    let px0 = rasterize_tape_slice_rects_rgba8(tape0.as_slice(), 16, 16, TEST_BG_RGBA8, rects[0..1])
+    let s0 = px0.as_slice()
+    assert_msg(count_color(s0, PREFIX_RED_RGBA8) == 16, "R12_BMP_DIM0_PREFIX_KEPT")
+    assert_msg(count_color(s0, TEST_BG_RGBA8) == 240, "R12_BMP_DIM0_BG_EXACT")
+    px0.drop()
+
+    // Case 2: 4 bytes after OP_DRAW_BITMAP args (width present, height missing)
+    let mut tape4 = Bytes.with_capacity(128)
+    emit_prefix_red(mut tape4)
+    emit_bitmap_header_4args(mut tape4)
+    push_u32_checked(mut tape4, 1)
+    let px4 = rasterize_tape_slice_rects_rgba8(tape4.as_slice(), 16, 16, TEST_BG_RGBA8, rects[0..1])
+    let s4 = px4.as_slice()
+    assert_msg(count_color(s4, PREFIX_RED_RGBA8) == 16, "R12_BMP_DIM4_PREFIX_KEPT")
+    assert_msg(count_color(s4, TEST_BG_RGBA8) == 240, "R12_BMP_DIM4_BG_EXACT")
+    px4.drop()
+
+    // Case 3: 6 bytes after OP_DRAW_BITMAP args (height truncated to 2 bytes)
+    let mut tape6 = Bytes.with_capacity(128)
+    emit_prefix_red(mut tape6)
+    emit_bitmap_header_4args(mut tape6)
+    push_u32_checked(mut tape6, 1)
+    push_byte_checked(mut tape6, 1)
+    push_byte_checked(mut tape6, 0)
+    let px6 = rasterize_tape_slice_rects_rgba8(tape6.as_slice(), 16, 16, TEST_BG_RGBA8, rects[0..1])
+    let s6 = px6.as_slice()
+    assert_msg(count_color(s6, PREFIX_RED_RGBA8) == 16, "R12_BMP_DIM6_PREFIX_KEPT")
+    assert_msg(count_color(s6, TEST_BG_RGBA8) == 240, "R12_BMP_DIM6_BG_EXACT")
+    px6.drop()
+}
+
+fn verify_bitmap_payload_exceeding_remaining_bytes() -> void {
+    let rects: [1]DamageRectPx = [DamageRectPx { x: 0, y: 0, width: 16, height: 16 }]
+
+    // Case 1: 2x2 requires 16 bytes, only 12 bytes provided
+    let mut tape_short = Bytes.with_capacity(128)
+    emit_prefix_red(mut tape_short)
+    emit_bitmap_header_4args(mut tape_short)
+    push_u32_checked(mut tape_short, 2)
+    push_u32_checked(mut tape_short, 2)
+    push_u32_checked(mut tape_short, 0xffffffff)
+    push_u32_checked(mut tape_short, 0xffffffff)
+    push_u32_checked(mut tape_short, 0xffffffff)
+    let px_short = rasterize_tape_slice_rects_rgba8(tape_short.as_slice(), 16, 16, TEST_BG_RGBA8, rects[0..1])
+    let ss = px_short.as_slice()
+    assert_msg(count_color(ss, PREFIX_RED_RGBA8) == 16, "R12_BMP_SHORT_PREFIX_KEPT")
+    assert_msg(count_color(ss, TEST_BG_RGBA8) == 240, "R12_BMP_SHORT_BG_EXACT")
+    px_short.drop()
+
+    // Case 2: Huge u32::MAX x u32::MAX dimensions that would overflow i64 multiplication
+    let mut tape_max = Bytes.with_capacity(256)
+    emit_prefix_red(mut tape_max)
+    emit_bitmap_header_4args(mut tape_max)
+    push_u32_checked(mut tape_max, 0xffffffff)
+    push_u32_checked(mut tape_max, 0xffffffff)
+    emit_trailing_green(mut tape_max)
+    let px_max = rasterize_tape_slice_rects_rgba8(tape_max.as_slice(), 16, 16, TEST_BG_RGBA8, rects[0..1])
+    let sm = px_max.as_slice()
+    assert_msg(count_color(sm, PREFIX_RED_RGBA8) == 16, "R12_BMP_MAX_PREFIX_KEPT")
+    assert_msg(count_color(sm, TRAIL_GREEN_RGBA8) == 0, "R12_BMP_MAX_NO_TRAIL_DRAW")
+    assert_msg(count_color(sm, TEST_BG_RGBA8) == 240, "R12_BMP_MAX_BG_EXACT")
+    px_max.drop()
+
+    // Case 3: Dimensions that overflow bw * bh * 4 (0x40000001 x 4)
+    let mut tape_ovf = Bytes.with_capacity(256)
+    emit_prefix_red(mut tape_ovf)
+    emit_bitmap_header_4args(mut tape_ovf)
+    push_u32_checked(mut tape_ovf, 0x40000001)
+    push_u32_checked(mut tape_ovf, 4)
+    emit_trailing_green(mut tape_ovf)
+    let px_ovf = rasterize_tape_slice_rects_rgba8(tape_ovf.as_slice(), 16, 16, TEST_BG_RGBA8, rects[0..1])
+    let so = px_ovf.as_slice()
+    assert_msg(count_color(so, PREFIX_RED_RGBA8) == 16, "R12_BMP_OVF_PREFIX_KEPT")
+    assert_msg(count_color(so, TRAIL_GREEN_RGBA8) == 0, "R12_BMP_OVF_NO_TRAIL_DRAW")
+    assert_msg(count_color(so, TEST_BG_RGBA8) == 240, "R12_BMP_OVF_BG_EXACT")
+    px_ovf.drop()
+}
+
+fn verify_boundary_and_valid_small_bitmaps() -> void {
+    let rects: [1]DamageRectPx = [DamageRectPx { x: 0, y: 0, width: 16, height: 16 }]
+
+    // Case 1: 0x0 boundary bitmap (0 payload bytes) followed by trailing green rect
+    let mut tape_zero = Bytes.with_capacity(256)
+    emit_prefix_red(mut tape_zero)
+    emit_bitmap_header_4args(mut tape_zero)
+    push_u32_checked(mut tape_zero, 0)
+    push_u32_checked(mut tape_zero, 0)
+    emit_trailing_green(mut tape_zero)
+    let px_zero = rasterize_tape_slice_rects_rgba8(tape_zero.as_slice(), 16, 16, TEST_BG_RGBA8, rects[0..1])
+    let sz = px_zero.as_slice()
+    assert_msg(count_color(sz, PREFIX_RED_RGBA8) == 16, "R12_BMP_0X0_PREFIX_KEPT")
+    assert_msg(count_color(sz, TRAIL_GREEN_RGBA8) == 16, "R12_BMP_0X0_TRAIL_DRAWN")
+    assert_msg(count_color(sz, TEST_BG_RGBA8) == 224, "R12_BMP_0X0_BG_EXACT")
+    px_zero.drop()
+
+    // Case 2: Valid 1x1 bitmap (exact 4 payload bytes) followed by trailing green rect
+    let mut tape_1x1 = Bytes.with_capacity(256)
+    emit_prefix_red(mut tape_1x1)
+    emit_bitmap_header_4args(mut tape_1x1)
+    push_u32_checked(mut tape_1x1, 1)
+    push_u32_checked(mut tape_1x1, 1)
+    push_u32_checked(mut tape_1x1, 0x112233ff)
+    emit_trailing_green(mut tape_1x1)
+    let px_1x1 = rasterize_tape_slice_rects_rgba8(tape_1x1.as_slice(), 16, 16, TEST_BG_RGBA8, rects[0..1])
+    let s1 = px_1x1.as_slice()
+    assert_msg(count_color(s1, PREFIX_RED_RGBA8) == 16, "R12_BMP_1X1_PREFIX_KEPT")
+    assert_msg(count_color(s1, TRAIL_GREEN_RGBA8) == 16, "R12_BMP_1X1_TRAIL_DRAWN")
+    assert_msg(count_color(s1, TEST_BG_RGBA8) == 224, "R12_BMP_1X1_BG_EXACT")
+    px_1x1.drop()
+
+    // Case 3: Valid 2x2 bitmap (exact 16 payload bytes) followed by trailing green rect
+    let mut tape_2x2 = Bytes.with_capacity(256)
+    emit_prefix_red(mut tape_2x2)
+    emit_bitmap_header_4args(mut tape_2x2)
+    push_u32_checked(mut tape_2x2, 2)
+    push_u32_checked(mut tape_2x2, 2)
+    let mut pi: u32 = 0
+    while pi < 4 {
+        push_u32_checked(mut tape_2x2, 0x445566ff)
+        pi = pi + 1
+    }
+    emit_trailing_green(mut tape_2x2)
+    let px_2x2 = rasterize_tape_slice_rects_rgba8(tape_2x2.as_slice(), 16, 16, TEST_BG_RGBA8, rects[0..1])
+    let s2 = px_2x2.as_slice()
+    assert_msg(count_color(s2, PREFIX_RED_RGBA8) == 16, "R12_BMP_2X2_PREFIX_KEPT")
+    assert_msg(count_color(s2, TRAIL_GREEN_RGBA8) == 16, "R12_BMP_2X2_TRAIL_DRAWN")
+    assert_msg(count_color(s2, TEST_BG_RGBA8) == 224, "R12_BMP_2X2_BG_EXACT")
+    px_2x2.drop()
+}
+
+fn verify_oracle_zero_diff_and_missing_damage() -> void {
+    let caps = SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm,
+        clock_source: PresentClockSource.CompositorMonotonic,
+        max_in_flight: 2,
+    }
+    let sw: u32 = 64
+    let sh: u32 = 64
+    let oracle = IncrementalDifferentialOracle.create(sw, sh, 1.0, caps) catch { assert(false); return }
+    let scroll_dom = IndependentScrollDomain.create(
+        1,
+        DamageRectPx { x: 0, y: 0, width: sw, height: sh },
+        0,
+        0,
+        64,
+    )
+    let empty_dirty: [0]DamageRectPx = []
+    let empty_occ: [0]DamageRectPx = []
+
+    // Frame 1: Cold start full surface match
+    let p1 = scroll_dom.plan_scroll_frame(0, sw, sh, caps, oracle.pending_full_repaint_reason(), empty_dirty[0..0], empty_occ[0..0], 8)
+    let mut t_inc1 = Bytes.with_capacity(256)
+    emit_solid_rect(mut t_inc1, 4.0, 4.0, 16.0, 16.0, 0.0, 0.0, 1.0, 1.0)
+    let mut t_ref1 = Bytes.with_capacity(256)
+    emit_solid_rect(mut t_ref1, 4.0, 4.0, 16.0, 16.0, 0.0, 0.0, 1.0, 1.0)
+    let v1 = oracle.verify_frame(move t_inc1, move t_ref1, move p1, false, TEST_BG_RGBA8) catch { assert(false); return }
+    assert_msg(v1.matched && v1.mismatched_pixels == 0 && v1.max_channel_error == 0, "R12_ORACLE_F1_ZERO_DIFF")
+
+    // Frame 2: Partial damage update matches with 0-pixel divergence
+    let dirty2: [1]DamageRectPx = [DamageRectPx { x: 28, y: 28, width: 12, height: 12 }]
+    let p2 = scroll_dom.plan_scroll_frame(0, sw, sh, caps, oracle.pending_full_repaint_reason(), dirty2[0..1], empty_occ[0..0], 8)
+    let mut t_inc2 = Bytes.with_capacity(256)
+    emit_solid_rect(mut t_inc2, 4.0, 4.0, 16.0, 16.0, 0.0, 0.0, 1.0, 1.0)
+    emit_solid_rect(mut t_inc2, 28.0, 28.0, 12.0, 12.0, 0.0, 1.0, 0.0, 1.0)
+    let mut t_ref2 = Bytes.with_capacity(256)
+    emit_solid_rect(mut t_ref2, 4.0, 4.0, 16.0, 16.0, 0.0, 0.0, 1.0, 1.0)
+    emit_solid_rect(mut t_ref2, 28.0, 28.0, 12.0, 12.0, 0.0, 1.0, 0.0, 1.0)
+    let v2 = oracle.verify_frame(move t_inc2, move t_ref2, move p2, false, TEST_BG_RGBA8) catch { assert(false); return }
+    assert_msg(v2.matched && v2.mismatched_pixels == 0 && v2.max_channel_error == 0, "R12_ORACLE_F2_ZERO_DIFF")
+
+    let perf = oracle.summary()
+    assert_msg(perf.frames_verified == 2 && perf.total_mismatched_pixels == 0 && perf.max_channel_error == 0, "R12_ORACLE_SUMMARY_ZERO_DIFF")
+
+    // Frame 3: Deliberately omit damage rect for a mutated reference draw -> must be caught
+    let p_fault = scroll_dom.plan_scroll_frame(0, sw, sh, caps, FullRepaintReason.None, empty_dirty[0..0], empty_occ[0..0], 8)
+    let mut t_stale = Bytes.with_capacity(256)
+    emit_solid_rect(mut t_stale, 4.0, 4.0, 16.0, 16.0, 0.0, 0.0, 1.0, 1.0)
+    emit_solid_rect(mut t_stale, 28.0, 28.0, 12.0, 12.0, 0.0, 1.0, 0.0, 1.0)
+    let mut t_mut = Bytes.with_capacity(256)
+    emit_solid_rect(mut t_mut, 4.0, 4.0, 16.0, 16.0, 0.0, 0.0, 1.0, 1.0)
+    emit_solid_rect(mut t_mut, 28.0, 28.0, 12.0, 12.0, 0.0, 1.0, 0.0, 1.0)
+    emit_solid_rect(mut t_mut, 44.0, 4.0, 12.0, 12.0, 1.0, 0.0, 0.0, 1.0)
+    let v_fault = oracle.verify_frame(move t_stale, move t_mut, move p_fault, false, TEST_BG_RGBA8) catch { assert(false); return }
+    assert_msg(!v_fault.matched && v_fault.mismatched_pixels > 0, "R12_ORACLE_CATCHES_MISSING_DAMAGE")
+
+    scroll_dom.destroy()
+    oracle.destroy()
+}
+
+fn main() -> void {
+    verify_valid_seven_arg_instruction()
+    verify_invalid_argc_over_seven()
+    verify_truncated_arguments()
+    verify_incomplete_bitmap_dimensions()
+    verify_bitmap_payload_exceeding_remaining_bytes()
+    verify_boundary_and_valid_small_bitmaps()
+    verify_oracle_zero_diff_and_missing_damage()
+    println("r12_oracle_tape_bounds PASS")
+}

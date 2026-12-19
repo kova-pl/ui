@@ -3,9 +3,9 @@
 
 package x.dev.cdp_handlers
 
-import std.mem.shared_handle.{LocalHandle, LocalWeak}
+import std.mem.shared_handle.{LocalHandle}
 import x.view_backend.kview_wire.{KviewModuleView, read_kview_module_view}
-import x.view_backend.view_hir.{sha256_hex_vec}
+import std.crypto.{sha256_hex_slice}
 import x.tooling.fmt.{read_raw_file_bytes}
 import std.collections.{HashMap, Vec}
 import std.math.{abs_i64, max_f64, max_i64, min_f64, min_i64}
@@ -296,6 +296,13 @@ struct DevReloadOutcome {
 }
 
 // 4. Targeted Input
+const MAX_DETACHED_GESTURE_EPOCH_RECORDS: i64 = 16
+
+struct DetachedGestureEpochRecord {
+    session_id: String,
+    cleanup_epochs: u64,
+}
+
 struct GestureSessionState {
     session_id: String,
     target_id: String,
@@ -753,8 +760,8 @@ fn load_edit_module(path: String, digest: String) -> Result[KviewModuleView, Str
         i += 1
     }
     raw.drop()
-    if sha256_hex_vec(bytes) != digest { return Err("KVW1 changed since compilation") }
-    return read_kview_module_view(bytes)
+    if sha256_hex_slice(bytes.as_slice()) != digest { return Err("KVW1 changed since compilation") }
+    return read_kview_module_view(mut bytes)
 }
 
 
@@ -763,13 +770,26 @@ fn load_edit_module(path: String, digest: String) -> Result[KviewModuleView, Str
 // ============================================================================
 
 @unique
-struct CdpSuiteLiveness {
-    owner: usize,
+struct CdpSuiteOwner {
+    cell_addr: usize,
+    router_owner_id: u64,
+    accepting_dispatch: bool,
 }
 
-impl Drop for CdpSuiteLiveness {
+impl Drop for CdpSuiteOwner {
     fn drop(move self) -> void {
-        let CdpSuiteLiveness { owner: _owner } = move self
+        let CdpSuiteOwner {
+            cell_addr: cell_addr,
+            router_owner_id: _router_owner_id,
+            accepting_dispatch: _accepting_dispatch,
+        } = move self
+        if cell_addr != 0 {
+            let p = ch_cell_ptr(cell_addr)
+            unsafe {
+                builtin.drop_in_place[CdpHandlersCell](*p)
+                kova_pal_free(cell_addr)
+            }
+        }
     }
 }
 
@@ -777,7 +797,6 @@ impl Drop for CdpSuiteLiveness {
 struct CdpHandlersCell {
     session: DevSession,
     router: CdpRouter,
-    liveness: LocalHandle[CdpSuiteLiveness],
     active_module: Option[KviewModuleView] = None,
     active_path: String = "",
     active_digest: String = "",
@@ -808,11 +827,14 @@ struct CdpHandlersCell {
 
     // 4. Targeted input
     gestures: Vec[GestureSessionState],
+    detached_gesture_epochs: Vec[DetachedGestureEpochRecord],
+    gesture_cleanup_epochs: u64,
     last_input_receipt: TargetedInputReceipt,
 
     // 5. Native capture
     inject_backend_failure: bool,
     inject_stale_texture_reuse: bool,
+    drawn_rgba_owned: bool,
     headless_cfg: HeadlessCaptureConfig,
     explicit_native_islands: Vec[NativeIslandHoleSpec],
     explicit_occlusions: Vec[OcclusionRegionSpec],
@@ -884,7 +906,6 @@ impl Drop for CdpHandlersCell {
         let CdpHandlersCell {
             session: _session,
             router: _router,
-            liveness: move liveness,
             active_module: move _active_module,
             active_path: _active_path,
             active_digest: _active_digest,
@@ -908,16 +929,19 @@ impl Drop for CdpHandlersCell {
             lkg_config: _lkg_config,
             last_reload_outcome: _last_reload_outcome,
             gestures: move _gestures,
+            detached_gesture_epochs: move _detached_gesture_epochs,
+            gesture_cleanup_epochs: _gesture_cleanup_epochs,
             last_input_receipt: _last_input_receipt,
             inject_backend_failure: _inject_backend_failure,
             inject_stale_texture_reuse: _inject_stale_texture_reuse,
-            headless_cfg: _headless_cfg,
+            drawn_rgba_owned: drawn_rgba_owned,
+            headless_cfg: headless_cfg,
             explicit_native_islands: move _explicit_native_islands,
             explicit_occlusions: move _explicit_occlusions,
             gpu_device_lost: _gpu_device_lost,
             auto_recover_device_loss: _auto_recover_device_loss,
             gpu_device_generation: _gpu_device_generation,
-            texture_history: move _texture_history,
+            texture_history: move texture_history,
             last_capture_receipt: move _last_capture_receipt,
             next_screencast_frame_seq: _next_screencast_frame_seq,
             streams: move _streams,
@@ -963,7 +987,17 @@ impl Drop for CdpHandlersCell {
             eb_trace_ring: move _eb_trace_ring,
             kovaui_overlay_enabled: _kovaui_overlay_enabled,
         } = move self
-        liveness.close() catch {}
+        let mut ti: i64 = 0
+        while ti < texture_history.len() {
+            let h = texture_history.index_get(ti)
+            if h.last_rgba_ptr != 0 {
+                unsafe { kova_pal_free(h.last_rgba_ptr) }
+            }
+            ti = ti + 1
+        }
+        if drawn_rgba_owned && headless_cfg.drawn_rgba_ptr != 0 {
+            unsafe { kova_pal_free(headless_cfg.drawn_rgba_ptr) }
+        }
     }
 }
 
@@ -975,7 +1009,7 @@ fn ch_cell_ptr(addr: usize) -> *mut CdpHandlersCell {
 pub struct CdpHandlerSuite {
     session: DevSession,
     router: CdpRouter,
-    cell_addr: usize,
+    owner: LocalHandle[CdpSuiteOwner],
 }
 
 impl CdpHandlersCell {
@@ -998,35 +1032,52 @@ impl CdpHandlersCell {
         }
         self.remote_objects = move kept_objs
 
-        // 2. Targeted input: cancel session gestures & increment cleanup_epochs
-        let mut g_found = false
-        let n_gest = self.gestures.len()
+        // 2. Targeted input: retire detached session gestures without creating
+        //    permanent records for sessions that never had gesture state.
+        let _ = tid
+        let mut detached_had_gesture = false
+        let mut detached_cleanup_epoch: u64 = 0
         let mut gi: i64 = 0
-        while gi < n_gest {
-            let mut gs = self.gestures.as_mut_slice()
-            if gs[gi].session_id == sid {
-                gs[gi].pressed_buttons_mask = 0
-                gs[gi].active_modifiers = 0
-                gs[gi].active_press_backend_node_id = 0
-                gs[gi].pressed_keys = Vec[String].new()
-                gs[gi].cleanup_epochs = gs[gi].cleanup_epochs + 1
-                g_found = true
-                break
+        while gi < self.gestures.len() {
+            let matched = {
+                let gs = self.gestures.as_slice()
+                if gs[gi].session_id == sid {
+                    detached_had_gesture = true
+                    detached_cleanup_epoch = gs[gi].cleanup_epochs + 1
+                    true
+                } else {
+                    false
+                }
             }
-            gi = gi + 1
+            if matched {
+                let _ = self.gestures.remove(gi)
+            } else {
+                gi = gi + 1
+            }
         }
-        if !g_found {
-            self.gestures.push(GestureSessionState {
-                session_id: { let s = sid; s },
-                target_id: tid,
-                pressed_buttons_mask: 0,
-                active_modifiers: 0,
-                active_press_backend_node_id: 0,
-                pressed_keys: Vec[String].new(),
-                last_pointer_x: 0.0,
-                last_pointer_y: 0.0,
-                cleanup_epochs: 1,
-            })
+        if detached_had_gesture {
+            self.gesture_cleanup_epochs = self.gesture_cleanup_epochs + 1
+            let mut updated_detached = false
+            let n_det = self.detached_gesture_epochs.len()
+            let mut di: i64 = 0
+            while di < n_det {
+                let mut ds = self.detached_gesture_epochs.as_mut_slice()
+                if ds[di].session_id == sid {
+                    ds[di].cleanup_epochs = detached_cleanup_epoch
+                    updated_detached = true
+                    break
+                }
+                di = di + 1
+            }
+            if !updated_detached {
+                if self.detached_gesture_epochs.len() >= MAX_DETACHED_GESTURE_EPOCH_RECORDS {
+                    let _ = self.detached_gesture_epochs.remove(0)
+                }
+                self.detached_gesture_epochs.push(DetachedGestureEpochRecord {
+                    session_id: { let s = sid; s },
+                    cleanup_epochs: detached_cleanup_epoch,
+                })
+            }
         }
 
         // 3. Screencast: stop session stream
@@ -1087,4 +1138,23 @@ impl CdpHandlersCell {
         return n
     }
 
+    fn live_gesture_session_count(mut self) -> usize {
+        return builtin.lossy_to[usize](self.gestures.len())
+    }
+
+    fn detached_gesture_epoch_count(mut self) -> usize {
+        return builtin.lossy_to[usize](self.detached_gesture_epochs.len())
+    }
+
+    fn total_gesture_cleanup_epochs(mut self) -> u64 {
+        return self.gesture_cleanup_epochs
+    }
+
+    fn texture_history_count(mut self) -> usize {
+        return builtin.lossy_to[usize](self.texture_history.len())
+    }
+
+    fn has_owned_drawn_surface(mut self) -> bool {
+        return self.drawn_rgba_owned && self.headless_cfg.drawn_rgba_ptr != 0
+    }
 }

@@ -1,0 +1,357 @@
+//! R10 PR-01 lifetime and reentrancy tests for FormScope and FieldControl.
+
+package main
+
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{ArenaMgr, UnsafeCell}
+import x.ui.behaviors.form.{FieldControl, FieldFlags, FieldInfo, FormScope}
+import x.ui.controller.{ChangeMeta, ChangeReason, ChangeSource}
+
+fn press() -> ChangeMeta {
+    return ChangeMeta {
+        source: ChangeSource.Keyboard,
+        reason: ChangeReason.Press,
+        committed: true,
+    }
+}
+
+fn uncommitted() -> ChangeMeta {
+    return ChangeMeta {
+        source: ChangeSource.Keyboard,
+        reason: ChangeReason.Press,
+        committed: false,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn is_reset_reason(reason: ChangeReason) -> bool {
+    return match reason {
+        .Reset => true,
+        _ => false,
+    }
+}
+
+fn test_root_destroyed_before_fields_unmount() -> void {
+    let root = FormScope.create(FieldFlags {})
+    let child = root.child(FieldFlags {})
+    let f1 = FieldControl[String].create(
+        root, FieldInfo { name: "f1" }, "init_1", FieldFlags {}, None, None,
+    )
+    let f2 = FieldControl[String].create(
+        child, FieldInfo { name: "f2" }, "init_2", FieldFlags {}, None, None,
+    )
+    let f3 = FieldControl[bool].create(
+        child, FieldInfo { name: "f3" }, false, FieldFlags {}, None, None,
+    )
+
+    assert(f1.apply_change("edited_1", press()).is_ok())
+    assert(f2.apply_change("edited_2", press()).is_ok())
+    assert(f3.toggle(press()).is_ok())
+    assert_eq(f1.value(), "edited_1")
+    assert_eq(f2.value(), "edited_2")
+    assert(f3.value())
+
+    // Destroy root first, then unmount/destroy multiple fields.
+    root.destroy()
+
+    f1.unmount()
+    assert(f1.apply_change("after_unmount", press()).is_err())
+    f1.destroy()
+
+    f2.destroy()
+    assert(f2.apply_change("after_destroy", press()).is_err())
+
+    f3.unmount()
+    assert(f3.toggle(press()).is_err())
+    f3.destroy()
+
+    // Registering a new field on a destroyed scope must not touch freed pool
+    // or attach an active reset callback, and must still retire cleanly.
+    let late_notifies = UnsafeCell[i64].new(0)
+    let late = FieldControl[String].create(
+        child,
+        FieldInfo { name: "late" },
+        "late_default",
+        FieldFlags {},
+        None,
+        Some(|_, change| {
+            if is_reset_reason(change.reason) {
+                late_notifies.set(late_notifies.get() + 1)
+            }
+        }),
+    )
+    assert(late.apply_change("late_edited", press()).is_ok())
+    root.reset(press())
+    child.reset(press())
+    assert_eq(late_notifies.get(), 0)
+    assert_eq(late.value(), "late_edited")
+    late.destroy()
+    assert(late.apply_change("after_late_destroy", press()).is_err())
+
+    child.destroy()
+}
+
+fn test_root_destroyed_before_child_reset() -> void {
+    let root = FormScope.create(FieldFlags {})
+    let child = root.child(FieldFlags {})
+    let grandchild = child.child(FieldFlags {})
+    let reset_calls = UnsafeCell[i64].new(0)
+
+    let field = FieldControl[String].create(
+        grandchild,
+        FieldInfo { name: "nested" },
+        "default",
+        FieldFlags {},
+        None,
+        Some(|_, change| {
+            if is_reset_reason(change.reason) {
+                reset_calls.set(reset_calls.get() + 1)
+            }
+        }),
+    )
+    assert(field.apply_change("modified", press()).is_ok())
+
+    root.destroy()
+    child.reset(press())
+    grandchild.reset(press())
+    root.reset(press())
+
+    assert_eq(reset_calls.get(), 0)
+    assert_eq(field.value(), "modified")
+
+    field.destroy()
+    assert(field.apply_change("retired", press()).is_err())
+    grandchild.destroy()
+    child.destroy()
+}
+
+fn test_normal_order_and_semantics() -> void {
+    let root = FormScope.create(FieldFlags {})
+    let child = root.child(FieldFlags {})
+    let reset_reasons = UnsafeCell[i64].new(0)
+
+    let f_root = FieldControl[String].create(
+        root,
+        FieldInfo { name: "root_field" },
+        "r_default",
+        FieldFlags {},
+        None,
+        Some(|_, change| {
+            if is_reset_reason(change.reason) {
+                reset_reasons.set(reset_reasons.get() + 1)
+            }
+        }),
+    )
+    let f_child = FieldControl[String].create(
+        child,
+        FieldInfo { name: "child_field" },
+        "c_default",
+        FieldFlags {},
+        None,
+        Some(|_, change| {
+            if is_reset_reason(change.reason) {
+                reset_reasons.set(reset_reasons.get() + 1)
+            }
+        }),
+    )
+
+    assert(f_root.apply_change("r_changed", press()).is_ok())
+    assert(f_child.apply_change("c_changed", press()).is_ok())
+
+    // Inherited read_only and disabled flags.
+    root.set_flags(FieldFlags { read_only: true })
+    assert(f_child.flags().read_only)
+    assert(f_child.apply_change("blocked", press()).is_err())
+    root.set_flags(FieldFlags { disabled: true })
+    assert(f_child.flags().disabled)
+    assert(f_child.apply_change("blocked", press()).is_err())
+    root.set_flags(FieldFlags {})
+
+    // Uncommitted reset must be ignored.
+    child.reset(uncommitted())
+    assert_eq(f_root.value(), "r_changed")
+    assert_eq(f_child.value(), "c_changed")
+    assert_eq(reset_reasons.get(), 0)
+
+    // Child destruction must not dispose the shared root registry.
+    child.destroy()
+    root.reset(press())
+    assert_eq(f_root.value(), "r_default")
+    assert_eq(f_child.value(), "c_default")
+    assert_eq(reset_reasons.get(), 2)
+
+    f_child.destroy()
+    f_root.destroy()
+    root.destroy()
+}
+
+fn test_reentrant_root_destroy_in_reset() -> void {
+    let root = FormScope.create(FieldFlags {})
+    let f1_resets = UnsafeCell[i64].new(0)
+    let later_resets = UnsafeCell[i64].new(0)
+
+    let f1 = FieldControl[String].create(
+        root,
+        FieldInfo { name: "killer" },
+        "d1",
+        FieldFlags {},
+        None,
+        Some(|_, change| {
+            if is_reset_reason(change.reason) {
+                f1_resets.set(f1_resets.get() + 1)
+                root.destroy()
+            }
+        }),
+    )
+    let f2 = FieldControl[String].create(
+        root,
+        FieldInfo { name: "victim_2" },
+        "d2",
+        FieldFlags {},
+        None,
+        Some(|_, change| {
+            if is_reset_reason(change.reason) {
+                later_resets.set(later_resets.get() + 1)
+            }
+        }),
+    )
+    let f3 = FieldControl[String].create(
+        root,
+        FieldInfo { name: "victim_3" },
+        "d3",
+        FieldFlags {},
+        None,
+        Some(|_, change| {
+            if is_reset_reason(change.reason) {
+                later_resets.set(later_resets.get() + 1)
+            }
+        }),
+    )
+
+    assert(f1.apply_change("m1", press()).is_ok())
+    assert(f2.apply_change("m2", press()).is_ok())
+    assert(f3.apply_change("m3", press()).is_ok())
+
+    root.reset(press())
+
+    assert_eq(f1_resets.get(), 1)
+    assert_eq(f1.value(), "d1")
+    // Once root is destroyed inside f1's reset callback, traversal stops safely.
+    assert_eq(later_resets.get(), 0)
+    assert_eq(f2.value(), "m2")
+    assert_eq(f3.value(), "m3")
+
+    f1.destroy()
+    f2.destroy()
+    f3.destroy()
+    assert(f1.apply_change("x", press()).is_err())
+    assert(f2.apply_change("x", press()).is_err())
+    assert(f3.apply_change("x", press()).is_err())
+}
+
+fn test_reentrant_unmount_other_field_in_reset() -> void {
+    let root = FormScope.create(FieldFlags {})
+    let target_cell = UnsafeCell[Option[FieldControl[String]]].new(None)
+    let f2_resets = UnsafeCell[i64].new(0)
+    let f3_resets = UnsafeCell[i64].new(0)
+
+    let f1 = FieldControl[String].create(
+        root,
+        FieldInfo { name: "unmounter" },
+        "d1",
+        FieldFlags {},
+        None,
+        Some(|_, change| {
+            if is_reset_reason(change.reason) {
+                if let Some(other) = target_cell.get() {
+                    other.unmount()
+                }
+            }
+        }),
+    )
+    let f2 = FieldControl[String].create(
+        root,
+        FieldInfo { name: "unmounted_mid_reset" },
+        "d2",
+        FieldFlags {},
+        None,
+        Some(|_, change| {
+            if is_reset_reason(change.reason) {
+                f2_resets.set(f2_resets.get() + 1)
+            }
+        }),
+    )
+    let f3 = FieldControl[String].create(
+        root,
+        FieldInfo { name: "survivor" },
+        "d3",
+        FieldFlags {},
+        None,
+        Some(|_, change| {
+            if is_reset_reason(change.reason) {
+                f3_resets.set(f3_resets.get() + 1)
+            }
+        }),
+    )
+    target_cell.set(Some(f2))
+
+    assert(f1.apply_change("m1", press()).is_ok())
+    assert(f2.apply_change("m2", press()).is_ok())
+    assert(f3.apply_change("m3", press()).is_ok())
+
+    root.reset(press())
+
+    assert_eq(f1.value(), "d1")
+    // f2 was unmounted by f1's reset callback, so its reset callback is skipped.
+    assert_eq(f2_resets.get(), 0)
+    assert_eq(f2.value(), "m2")
+    assert(f2.apply_change("after_mid_unmount", press()).is_err())
+    // f3 remains live and is reset normally.
+    assert_eq(f3_resets.get(), 1)
+    assert_eq(f3.value(), "d3")
+
+    f1.destroy()
+    f2.destroy()
+    f3.destroy()
+    root.destroy()
+}
+
+fn test_duplicate_root_handle_destroy() -> void {
+    let root = FormScope.create(FieldFlags {})
+    let root_copy_1 = root
+    let root_copy_2 = root
+    let child = root.child(FieldFlags {})
+    let field = FieldControl[String].create(
+        child, FieldInfo { name: "dup" }, "default", FieldFlags {}, None, None,
+    )
+    assert(field.apply_change("edited", press()).is_ok())
+
+    root.destroy()
+    root_copy_1.destroy()
+    root_copy_2.destroy()
+    root.destroy()
+
+    root_copy_1.reset(press())
+    root_copy_2.reset(press())
+    child.reset(press())
+    assert_eq(field.value(), "edited")
+
+    field.destroy()
+    assert(field.apply_change("retired", press()).is_err())
+    child.destroy()
+}
+
+fn main() {
+    let arena = ArenaMgr.new(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) {
+        test_root_destroyed_before_fields_unmount()
+        test_root_destroyed_before_child_reset()
+        test_normal_order_and_semantics()
+        test_reentrant_root_destroy_in_reset()
+        test_reentrant_unmount_other_field_in_reset()
+        test_duplicate_root_handle_destroy()
+    }
+}

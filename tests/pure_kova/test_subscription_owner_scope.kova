@@ -1,8 +1,18 @@
 package main
 
+import std.mem.{UnsafeCell}
 import x.ui.{ReactiveGraph, WriteCtx}
 import x.ui.effects.{io}
+import x.ui.store.snapshot_signal.{SnapshotPull, SnapshotSignal}
 import x.ui.subscription_owner.{SubscriptionCallbackAction, SubscriptionOwnerGroup}
+
+struct ScopeSnap {
+    pub value: i64 = 0,
+}
+
+struct ScopeDelta {
+    pub delta: i64 = 0,
+}
 
 @io
 fn run_scope(write: WriteCtx, foreign: WriteCtx) -> void {
@@ -100,7 +110,72 @@ fn run_scope(write: WriteCtx, foreign: WriteCtx) -> void {
     assert_eq(wm.active_owners(), owners)
     assert_eq(wm.active_nodes(), nodes)
     assert_eq(wm.active_bindings(), bindings)
+
+    // Non-idempotent cleanup hook inside scoped `with_callback` + `request_close`
+    // must stay deferred until exit and execute exactly once across close/destroy.
+    let scoped_cleanups = UnsafeCell[i64].new(0)
+    let guarded = group.replace_signal_i64_with_cleanup(
+        wm,
+        signal,
+        2,
+        0,
+        1,
+        |_v: i64| { return SubscriptionCallbackAction.KeepAlive },
+        Some(|| -> bool {
+            scoped_cleanups.set(scoped_cleanups.get() + 1)
+            return true
+        }),
+    ) catch { assert_msg(false, "cleanup bind failed"); return }
+    let deferred_ok = group.with_callback(write, guarded, |owner| -> bool {
+        assert(owner.request_close(write))
+        assert_eq(scoped_cleanups.get(), 0)
+        return owner.has_pending_close()
+    })
+    assert(deferred_ok ?? false)
+    assert_eq(scoped_cleanups.get(), 1)
+    assert(!wm.owner_is_live(guarded.child_owner))
+    assert(!group.close(wm))
+    assert_eq(scoped_cleanups.get(), 1)
+
+    // External child owner disposal before reconcile must not leak SnapshotSignal active_consumers.
+    let snap = SnapshotSignal[ScopeSnap, ScopeDelta].create(wm, ScopeSnap { value: 1 }, 16, 4, 256)
+    let snap_owners = wm.active_owners()
+    let snap_nodes = wm.active_nodes()
+    let snap_bindings = wm.active_bindings()
+    let snap_info = group.bind_snapshot(
+        wm,
+        snap,
+        8,
+        2,
+        0,
+        1,
+        |_pull: SnapshotPull[ScopeSnap, ScopeDelta]| { return SubscriptionCallbackAction.KeepAlive },
+    ) catch { assert_msg(false, "snapshot bind failed"); return }
+    assert_eq(snap.stats().active_consumers, 1)
+    assert(wm.dispose_owner(snap_info.child_owner))
+    let dead_cb = group.with_callback(write, snap_info, |_owner| -> bool {
+        assert_msg(false, "disposed child handler ran")
+        return false
+    })
+    assert(dead_cb.is_none())
+    let rebound_after_ext = group.bind_signal_i64(wm, signal, 2, 0, 1, |_v: i64| {
+        return SubscriptionCallbackAction.KeepAlive
+    }) catch { assert_msg(false, "reconcile rebind failed"); return }
+    assert_eq(snap.stats().active_consumers, 0)
+    assert(wm.owner_is_live(rebound_after_ext.child_owner))
+    assert(group.close(wm))
+    assert(!group.close(wm))
+    assert_eq(snap.stats().active_consumers, 0)
+    assert_eq(wm.active_owners(), snap_owners)
+    assert_eq(wm.active_nodes(), snap_nodes)
+    assert_eq(wm.active_bindings(), snap_bindings)
+
     let _ = group.destroy(wm)
+    let _ = snap.dispose(wm)
+    snap.destroy()
+    assert_eq(wm.active_owners(), owners)
+    assert_eq(wm.active_nodes(), nodes)
+    assert_eq(wm.active_bindings(), bindings)
     assert(wm.dispose_owner(parent))
 }
 

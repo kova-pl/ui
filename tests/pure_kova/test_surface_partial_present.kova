@@ -343,8 +343,184 @@ fn verify_4k_partial_budget_and_unknown_clock() -> void {
     println(f"test_surface_partial_present 4K cursor update ns: P50={p50} P95={p95} P99={p99}")
 }
 
+@io
+fn verify_generation_reclamation_and_stale_damage_reset() -> void {
+    let surf = BoundedSurfacePresenter.create(256, 192, 1.0, SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm,
+        clock_source: PresentClockSource.CompositorMonotonic,
+        max_in_flight: 2,
+    }) catch { assert(false); return }
+    defer surf.destroy()
+
+    let other = BoundedSurfacePresenter.create(64, 48, 1.0, SurfaceBackendCaps {
+        shared_texture: false,
+        partial_present: true,
+        ring_scroll: true,
+        target_format: SurfacePixelFormat.Bgra8Unorm,
+        clock_source: PresentClockSource.CompositorMonotonic,
+        max_in_flight: 2,
+    }) catch { assert(false); return }
+    defer other.destroy()
+
+    let fill_word: u32 = 0x336699FF
+    let fill_col = [fill_word]
+
+    // Baseline telemetry before invalidation cycles
+    let rb_base = surf.explicit_readback_rgba8() catch { assert(false); return }
+    assert(rb_base.len() == 256 * 192)
+    assert(surf.readback_count() == 1 && surf.full_color_swizzle_count() == 1)
+
+    // 1. Multi-round acquire + resize without retiring old frames (> original max_in_flight + 4 capacity)
+    let mut round: u32 = 0
+    while round < 16 {
+        let a1 = surf.acquire_frame() catch { assert(false); return }
+        let a2 = surf.acquire_frame() catch { assert(false); return }
+        assert(surf.in_flight_count() == 2)
+        match surf.acquire_frame() {
+            Err(err) => { assert(err == HybridError.Busy) },
+            Ok(_) => { assert(false) },
+        }
+        let next_w: u32 = if (round & 1) == 0 { 192 } else { 256 }
+        let next_h: u32 = if (round & 1) == 0 { 144 } else { 192 }
+        let prev_gen = surf.generation()
+        let new_gen = surf.notify_resize_or_scale(next_w, next_h, 1.0) catch { assert(false); return }
+        assert(new_gen == prev_gen + 1)
+        assert(surf.in_flight_count() == 0)
+        assert(surf.pending_full_repaint_reason() == FullRepaintReason.ResizeOrScale)
+        assert(a1.generation == prev_gen && a2.generation == prev_gen)
+        round += 1
+    }
+    // Cumulative telemetry preserved across resize cycles
+    assert(surf.readback_count() == 1 && surf.full_color_swizzle_count() == 1)
+
+    // 2. Shrinking surface clears stale coalesced dirty rect while preserving coalesced count telemetry
+    surf.coalesce_busy_invalidation(DamageRectPx { x: 180, y: 120, width: 64, height: 48 }, 24)
+    assert(surf.coalesced_dirty_rect().is_some())
+    let gen_before_shrink = surf.generation()
+    let gen_shrink = surf.notify_resize_or_scale(64, 48, 1.0) catch { assert(false); return }
+    assert(gen_shrink == gen_before_shrink + 1)
+    assert(surf.coalesced_dirty_rect().is_none())
+
+    // 3. Late retire of an old-generation frame after a new-generation frame acquires a slot
+    let f_old = surf.acquire_frame() catch { assert(false); return }
+    assert(f_old.required_full_repaint == FullRepaintReason.ResizeOrScale)
+    let gen_after_old = surf.notify_resize_or_scale(80, 60, 1.0) catch { assert(false); return }
+    assert(gen_after_old == f_old.generation + 1 && surf.in_flight_count() == 0)
+    let f_new = surf.acquire_frame() catch { assert(false); return }
+    assert(f_new.generation == gen_after_old && surf.in_flight_count() == 1)
+    let rect_80x60 = [DamageRectPx { x: 0, y: 0, width: 80, height: 60 }]
+    // Old frame submit still returns StaleGeneration
+    match surf.submit_frame(f_old, 9000, ScrollBlitDesc {}, rect_80x60, None, fill_col) {
+        Err(err) => { assert(err == HybridError.StaleGeneration) },
+        Ok(_) => { assert(false) },
+    }
+    // Late retire of old frame returns Dropped without disturbing `f_new` or `in_flight_count`
+    let late_old = surf.retire_frame(f_old, 9100, false) catch { assert(false); return }
+    assert(late_old.status == FramePresentStatus.Dropped)
+    assert(late_old.frame_id == f_old.frame_id && late_old.generation == f_old.generation)
+    assert(late_old.present_mono_ns == 0)
+    assert(late_old.telemetry.in_flight_count == 1)
+    assert(late_old.telemetry.coalesced_invalidations >= 1)
+    assert(surf.in_flight_count() == 1)
+    // `f_new` remains intact and completes cleanly
+    let sub_new = surf.submit_frame(f_new, 9200, ScrollBlitDesc {}, rect_80x60, None, fill_col) catch {
+        assert(false)
+        return
+    }
+    assert(sub_new.telemetry.full_repaint_reason == FullRepaintReason.ResizeOrScale)
+    assert(sub_new.telemetry.coalesced_invalidations >= 1)
+    let ret_new = surf.retire_frame(f_new, 9300, false) catch { assert(false); return }
+    assert(ret_new.status == FramePresentStatus.Presented && ret_new.present_mono_ns == 9300)
+    assert(surf.in_flight_count() == 0)
+
+    // 4. Multi-round device lost & recover (> original reserved capacity) without persistent Busy
+    let mut loss_round: u32 = 0
+    while loss_round < 12 {
+        let l1 = surf.acquire_frame() catch { assert(false); return }
+        let l2 = surf.acquire_frame() catch { assert(false); return }
+        assert(surf.in_flight_count() == 2)
+        surf.coalesce_busy_invalidation(DamageRectPx { x: 4, y: 4, width: 16, height: 16 }, 12)
+        let gen_pre_loss = surf.generation()
+        surf.notify_device_lost()
+        // `notify_device_lost` must NOT bump generation, must reclaim slots & clear stale damage
+        assert(surf.generation() == gen_pre_loss)
+        assert(surf.in_flight_count() == 0)
+        assert(surf.coalesced_dirty_rect().is_none())
+        // Retire during device lost keeps consistent Dropped lifecycle semantics
+        let ret_during_loss = surf.retire_frame(l1, 10000 + builtin.lossy_to[u64](loss_round), false) catch {
+            assert(false)
+            return
+        }
+        assert(ret_during_loss.status == FramePresentStatus.Dropped && ret_during_loss.present_mono_ns == 0)
+        assert(surf.in_flight_count() == 0)
+        let gen_rec = surf.recover_device() catch { assert(false); return }
+        // `notify_device_lost` + `recover_device` increments generation exactly once
+        assert(gen_rec == gen_pre_loss + 1)
+        assert(surf.in_flight_count() == 0)
+        assert(surf.pending_full_repaint_reason() == FullRepaintReason.DeviceRecreated)
+        // Old frame from before recovery still returns StaleGeneration on submit and Dropped on retire
+        match surf.submit_frame(l2, 10500, ScrollBlitDesc {}, rect_80x60, None, fill_col) {
+            Err(err) => { assert(err == HybridError.StaleGeneration) },
+            Ok(_) => { assert(false) },
+        }
+        let ret_after_rec = surf.retire_frame(l2, 10600, false) catch { assert(false); return }
+        assert(ret_after_rec.status == FramePresentStatus.Dropped && surf.in_flight_count() == 0)
+        loss_round += 1
+    }
+
+    // 5. First submit after recovery preserves `DeviceRecreated` full repaint contract
+    let f_rec = surf.acquire_frame() catch { assert(false); return }
+    assert(f_rec.required_full_repaint == FullRepaintReason.DeviceRecreated)
+    let sub_rec = surf.submit_frame(f_rec, 12000, ScrollBlitDesc {}, rect_80x60, None, fill_col) catch {
+        assert(false)
+        return
+    }
+    assert(sub_rec.telemetry.full_repaint_reason == FullRepaintReason.DeviceRecreated)
+    let ret_rec = surf.retire_frame(f_rec, 12100, false) catch { assert(false); return }
+    assert(ret_rec.status == FramePresentStatus.Presented && surf.in_flight_count() == 0)
+
+    // 6. Current-generation duplicate retire & foreign handle do not underflow or evict live frames,
+    //    and hitting `max_in_flight` still returns Busy.
+    let c1 = surf.acquire_frame() catch { assert(false); return }
+    let c2 = surf.acquire_frame() catch { assert(false); return }
+    assert(c1.required_full_repaint == FullRepaintReason.None)
+    assert(surf.in_flight_count() == 2)
+    match surf.acquire_frame() {
+        Err(err) => { assert(err == HybridError.Busy) },
+        Ok(_) => { assert(false) },
+    }
+    let foreign = other.acquire_frame() catch { assert(false); return }
+    match surf.retire_frame(foreign, 12200, false) {
+        Err(err) => { assert(err == HybridError.StaleGeneration) },
+        Ok(_) => { assert(false) },
+    }
+    assert(surf.in_flight_count() == 2)
+    assert(other.retire_frame(foreign, 12250, true).is_ok())
+
+    let ret_c1 = surf.retire_frame(c1, 12300, true) catch { assert(false); return }
+    assert(ret_c1.status == FramePresentStatus.Dropped && surf.in_flight_count() == 1)
+    // Duplicate retire of `c1` in current generation MUST error and leave `c2` / count untouched
+    match surf.retire_frame(c1, 12400, true) {
+        Err(err) => { assert(err == HybridError.StaleGeneration) },
+        Ok(_) => { assert(false) },
+    }
+    assert(surf.in_flight_count() == 1)
+    let sub_c2 = surf.submit_frame(c2, 12500, ScrollBlitDesc {}, rect_80x60, None, fill_col) catch {
+        assert(false)
+        return
+    }
+    assert(sub_c2.status == FramePresentStatus.Submitted)
+    let ret_c2 = surf.retire_frame(c2, 12600, false) catch { assert(false); return }
+    assert(ret_c2.status == FramePresentStatus.Presented && surf.in_flight_count() == 0)
+    assert(surf.readback_count() == 1 && surf.full_color_swizzle_count() == 1)
+}
+
 fn main() -> void {
     verify_grid_replay_and_receipts()
     verify_4k_partial_budget_and_unknown_clock()
+    verify_generation_reclamation_and_stale_damage_reset()
     println("test_surface_partial_present: PASS")
 }

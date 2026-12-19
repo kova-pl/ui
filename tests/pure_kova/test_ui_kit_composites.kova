@@ -12,13 +12,16 @@
 package main
 
 import std.mem.{ByteSize, ArenaMgr}
+import std.testing.{TestDomain}
+import std.text.{contains}
+import x.infra.render.tape.{OP_BEGIN_PATH, OP_FILL, OP_STROKE, tape_read_u32_slice}
 import x.ui.{
     Canvas, CanvasProps, Display, Edges, FontVariantNumeric, Justify,
     ListItems, PrimitiveKind, Role, Rx, Style, ThemePalette, UiChildren,
     UiControl, UiNode,
 }
 import x.ui.hybrid.{Extent}
-import x.ui.paint.{Painter}
+import x.ui.paint.{PaintRecording, Painter, TAPE_FLAG_FAST_PRIMITIVE, TAPE_FLAG_FAST_RRECT4}
 import x.ui.kit.tokens.{
     DesignArchetype, KitSpace, TypeRole, resolve_kit_theme,
 }
@@ -35,6 +38,9 @@ import x.ui.kit.composites.{
     TrackGridProps, VisualIsland, VisualIslandProps, draw_kit_chart,
     kit_chart_paint_component, render_kit_data_cell, solve_anchor_overlay,
 }
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
 
 fn verify_prominence_quota_and_buttons() -> void {
     let scope = ProminenceScope.standard()
@@ -381,15 +387,181 @@ fn verify_tier3_visual_island() -> void {
     }
 }
 
+fn assert_sparkline_fill_and_stroke_ops(rec: PaintRecording) -> void {
+    let tape = rec.clone_tape_bytes() catch {
+        assert_msg(false, "clone SparklineArea tape bytes")
+        return
+    }
+    let slice = tape.as_slice()
+    let n = slice.len()
+    let mut pos: i64 = 0
+    let mut fill_ops: i64 = 0
+    let mut stroke_ops: i64 = 0
+    let mut slow_fills: i64 = 0
+    let mut slow_strokes: i64 = 0
+    let mut in_slow_path = false
+    let fast_mask: u32 = TAPE_FLAG_FAST_PRIMITIVE | TAPE_FLAG_FAST_RRECT4
+    while pos + 4 <= n {
+        let hdr = tape_read_u32_slice(slice, pos) catch {
+            assert_msg(false, "read SparklineArea tape header")
+            return
+        }
+        let opcode: u32 = hdr & 255
+        let argc: i64 = builtin.to[i64]((hdr >> 8) & 255)
+        let flags: u32 = (hdr >> 24) & 255
+        pos = pos + 4 + argc * 4
+        assert(pos <= n)
+        if opcode == OP_BEGIN_PATH {
+            in_slow_path = (flags & fast_mask) == 0
+        } else if opcode == OP_FILL {
+            fill_ops += 1
+            if in_slow_path {
+                slow_fills += 1
+                in_slow_path = false
+            }
+        } else if opcode == OP_STROKE {
+            stroke_ops += 1
+            if in_slow_path {
+                slow_strokes += 1
+                in_slow_path = false
+            }
+        }
+    }
+    assert(pos == n)
+    assert_msg(fill_ops >= 2, "SparklineArea must emit card and area fill ops")
+    assert_msg(stroke_ops >= 4, "SparklineArea must emit border, guide, and line stroke ops")
+    assert_eq(slow_fills, 1)
+    assert_eq(slow_strokes, 1)
+}
+
+// A successful finish transfers the painter arena to the recording.
+fn check_sparkline_draw(props: KitChartProps, ext: Extent, inspect_ops: bool) -> void {
+    let painter = Painter.create(240.0, 96.0) catch { assert(false); return }
+    draw_kit_chart(props, ext, painter)
+    let rec = painter.finish() catch { assert(false); return }
+    assert(rec.fast_path_ops() == 4)
+    assert(rec.slow_path_ops() == 2)
+    assert(rec.tape_len() > 0)
+    if inspect_ops { assert_sparkline_fill_and_stroke_ops(rec) }
+    rec.destroy()
+}
+
+fn verify_sparkline_area_builder_arena_hygiene() -> void {
+    // Phase 1: Full-category TestDomain audit across 5,000 multi-point SparklineArea draws
+    // plus single-point and empty series boundary checks.
+    let td = TestDomain.create(1704)
+    defer td.destroy()
+    assert_msg(td.track_alloc("all"), "failed to enable TestDomain 'all' tracking")
+
+    let loop_arena = ArenaMgr.new(ByteSize.b(1048576))
+    with (mem: loop_arena) {
+        let theme = resolve_kit_theme(DesignArchetype.DataCommand, ThemePalette.Dark)
+        let series = ListItems[f32].from_array[4]([12.0, 28.0, 19.0, 44.0])
+        let spark_props = KitChartProps {
+            title: "Render Latency",
+            values: series,
+            style_kind: ChartSeriesStyle.SparklineArea,
+            theme: theme,
+            width_px: 240,
+            height_px: 96,
+        }
+        let ext = Extent { width: 240, height: 96 }
+
+        let mut iter: i64 = 0
+        while iter < 5000 {
+            check_sparkline_draw(spark_props, ext, iter == 0 || iter == 4999)
+            iter += 1
+        }
+
+        let single_props = KitChartProps {
+            title: "Single Point",
+            values: ListItems[f32].from_array[1]([24.0]),
+            style_kind: ChartSeriesStyle.SparklineArea,
+            theme: theme,
+            width_px: 240,
+            height_px: 96,
+        }
+        if let Ok(p_one) = Painter.create(240.0, 96.0) {
+            draw_kit_chart(single_props, ext, p_one)
+            if let Ok(rec_one) = p_one.finish() {
+                assert(rec_one.fast_path_ops() == 5)
+                assert(rec_one.slow_path_ops() == 0)
+                rec_one.destroy()
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+
+        let empty_props = KitChartProps {
+            title: "Empty Series",
+            values: ListItems[f32] { len: 0, at: |_idx: i64| 0.0 },
+            style_kind: ChartSeriesStyle.SparklineArea,
+            theme: theme,
+            width_px: 240,
+            height_px: 96,
+        }
+        if let Ok(p_empty) = Painter.create(240.0, 96.0) {
+            draw_kit_chart(empty_props, ext, p_empty)
+            if let Ok(rec_empty) = p_empty.finish() {
+                assert(rec_empty.fast_path_ops() == 4)
+                assert(rec_empty.slow_path_ops() == 0)
+                rec_empty.destroy()
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+    }
+    loop_arena.destroy()
+    td.stop_tracking()
+
+    assert_msg(td.audit(), "SparklineArea TestDomain 'all' audit failed")
+    let report = td.audit_json()
+    assert_msg(contains(report, "\"clean\":true"), "SparklineArea audit must be clean: " + report)
+    assert_msg(contains(report, "\"live_sites\":[]"), "SparklineArea live_sites must be empty: " + report)
+    assert_msg(contains(report, "\"live_allocations\":0"), "SparklineArea live_allocations must be 0: " + report)
+
+    // Phase 2: Runtime collection handle & byte accounting parity across repeated draws.
+    let phase2_arena = ArenaMgr.new(ByteSize.b(65536))
+    defer phase2_arena.destroy()
+    with (mem: phase2_arena) {
+        let theme = resolve_kit_theme(DesignArchetype.DataCommand, ThemePalette.Dark)
+        let series = ListItems[f32].from_array[4]([12.0, 28.0, 19.0, 44.0])
+        let spark_props = KitChartProps {
+            title: "Render Latency",
+            values: series,
+            style_kind: ChartSeriesStyle.SparklineArea,
+            theme: theme,
+            width_px: 240,
+            height_px: 96,
+        }
+        let ext = Extent { width: 240, height: 96 }
+        let base_handles = unsafe { keel_rt_audit_live_handles() }
+        let base_bytes = unsafe { keel_rt_audit_live_bytes() }
+
+        let mut hi: i64 = 0
+        while hi < 64 {
+            check_sparkline_draw(spark_props, ext, false)
+            hi += 1
+        }
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, base_handles)
+        assert_eq(unsafe { keel_rt_audit_live_bytes() }, base_bytes)
+    }
+}
+
 fn main() -> void {
     let arena = ArenaMgr.new(ByteSize.b(16777216))
-    defer arena.destroy()
     with (mem: arena) {
         verify_prominence_quota_and_buttons()
         verify_four_state_async_boundary()
         verify_tier1_composites()
         verify_tier2_composites()
         verify_tier3_visual_island()
-        println("ui_kit_composites PASS (KOV-1662)")
     }
+    arena.destroy()
+    verify_sparkline_area_builder_arena_hygiene()
+    println("ui_kit_composites PASS (KOV-1662)")
 }

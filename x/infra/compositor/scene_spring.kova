@@ -10,17 +10,163 @@ import scene_wire
 // Spring physics (Euler stiffness/damping & Critically-Damped closed-form)
 // ---------------------------------------------------------------------------
 
-fn step_euler_1d(val: f32, vel: f32, target: f32, stiffness: f32, damping: f32, dt: f32, eps: f32) -> (f32, f32, bool) {
-    if abs_f32(val - target) <= 0.0 && abs_f32(vel) <= 0.0 {
-        return (target, 0.0, true)
+// Symplectic Euler stability limits for a damped harmonic oscillator:
+//   det(M) = 1 - c*h  (strictly positive & well inside |det(M)| < 1 for c*h <= 0.8)
+//   Jury stability: k*h^2 + 2*c*h < 4  (enforced at <= 2.0, plus k*h^2 <= 0.8)
+const EULER_MAX_DAMP_STEP: f64 = 0.8
+const EULER_MAX_STIFF_STEP_SQ: f64 = 0.8
+const EULER_MAX_QUAD_STEP: f64 = 2.0
+const EULER_MAX_SUBSTEPS: i64 = 64
+const EULER_LONG_PAUSE_DT: f64 = 2.0
+
+fn sqrt_f64(x: f64) -> f64 {
+    if !is_finite_f64(x) || x <= 0.0 { return 0.0 }
+    let mut s: f64 = x
+    let mut scale: f64 = 1.0
+    while s >= 4.0 {
+        s = s * 0.25
+        scale = scale * 2.0
     }
+    while s < 0.25 && s > 0.0 {
+        s = s * 4.0
+        scale = scale * 0.5
+    }
+    let mut g: f64 = 0.5 * (s + 1.0) * scale
+    let mut i: i64 = 0
+    while i < 8 {
+        g = 0.5 * (g + x / g)
+        i = i + 1
+    }
+    return g
+}
+
+fn euler_max_stable_dt(stiffness: f32, damping: f32) -> f64 {
+    let k: f64 = stiffness as f64
+    let c: f64 = damping as f64
+    let mut limit: f64 = EULER_LONG_PAUSE_DT
+    if c > 0.0 {
+        let h_damp: f64 = EULER_MAX_DAMP_STEP / c
+        if h_damp < limit { limit = h_damp }
+    }
+    if k > 0.0 {
+        let h_stiff: f64 = sqrt_f64(EULER_MAX_STIFF_STEP_SQ / k)
+        if h_stiff < limit { limit = h_stiff }
+        // Numerically stable positive root of k*h^2 + 2*c*h = EULER_MAX_QUAD_STEP:
+        // h = EULER_MAX_QUAD_STEP / (c + sqrt(c^2 + EULER_MAX_QUAD_STEP * k))
+        let disc: f64 = c * c + EULER_MAX_QUAD_STEP * k
+        let denom: f64 = c + sqrt_f64(disc)
+        if denom > 0.0 {
+            let h_quad: f64 = EULER_MAX_QUAD_STEP / denom
+            if h_quad < limit { limit = h_quad }
+        }
+    }
+    return limit
+}
+
+fn step_euler_single_1d(
+    val: f32,
+    vel: f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    dt: f32,
+    eps: f32,
+) -> (f32, f32, bool) {
     let force: f32 = -stiffness * (val - target) - damping * vel
     let next_vel: f32 = vel + force * dt
     let next_val: f32 = val + next_vel * dt
+    if !is_finite_f32(next_val) || !is_finite_f32(next_vel) {
+        return (target, 0.0, true)
+    }
     if abs_f32(next_val - target) <= eps && abs_f32(next_vel) <= eps {
         return (target, 0.0, true)
     }
     return (next_val, next_vel, false)
+}
+
+fn step_euler_1d(val: f32, vel: f32, target: f32, stiffness: f32, damping: f32, dt: f32, eps: f32) -> (f32, f32, bool) {
+    if !is_finite_f32(target) {
+        return (0.0, 0.0, true)
+    }
+    if !is_finite_f32(val) || !is_finite_f32(vel) || !is_finite_f32(stiffness) || !is_finite_f32(damping) {
+        return (target, 0.0, true)
+    }
+    if abs_f32(val - target) <= 0.0 && abs_f32(vel) <= 0.0 {
+        return (target, 0.0, true)
+    }
+    if !(dt > 0.0) || !is_finite_f32(dt) {
+        return (val, vel, false)
+    }
+    let safe_eps: f32 = if is_finite_f32(eps) && eps >= 0.0 { eps } else { 0.0 }
+    let k: f32 = if stiffness > 0.0 { stiffness } else { 0.0 }
+    let c: f32 = if damping > 0.0 { damping } else { 0.0 }
+
+    let dt64: f64 = dt as f64
+    // Recovery policy for multi-second pauses: settle positive-damped springs immediately.
+    if dt64 >= EULER_LONG_PAUSE_DT && k > 0.0 && c > 0.0 {
+        return (target, 0.0, true)
+    }
+
+    let max_dt: f64 = euler_max_stable_dt(k, c)
+    // Preserve exact original single-step integration on normal frames within stability bounds.
+    if dt64 <= max_dt {
+        return step_euler_single_1d(val, vel, target, k, c, dt, safe_eps)
+    }
+
+    // Bounded substepping for large dt; cap simulated work at EULER_MAX_SUBSTEPS * max_dt
+    // when the frame exceeds the per-frame substep budget.
+    let raw_steps: f64 = dt64 / max_dt
+    let mut steps: i64 = EULER_MAX_SUBSTEPS
+    let mut sub_dt64: f64 = max_dt
+    if raw_steps <= (builtin.lossy_to[f64](EULER_MAX_SUBSTEPS)) {
+        let floor_steps: i64 = builtin.lossy_to[i64](raw_steps)
+        steps = if (builtin.lossy_to[f64](floor_steps)) < raw_steps {
+            floor_steps + 1
+        } else {
+            floor_steps
+        }
+        if steps < 1 { steps = 1 }
+        if steps > EULER_MAX_SUBSTEPS { steps = EULER_MAX_SUBSTEPS }
+        sub_dt64 = dt64 / (builtin.lossy_to[f64](steps))
+    }
+    if !is_finite_f64(sub_dt64) || !(sub_dt64 > 0.0) {
+        if k > 0.0 && c > 0.0 {
+            return (target, 0.0, true)
+        }
+        return (val, vel, false)
+    }
+
+    // Accumulate substeps in f64 to avoid f32 ULP stalling on small sub_dt for stiff springs.
+    let k64: f64 = k as f64
+    let c64: f64 = c as f64
+    let target64: f64 = target as f64
+    let eps64: f64 = safe_eps as f64
+    let mut cur_val: f64 = val as f64
+    let mut cur_vel: f64 = vel as f64
+    let mut i: i64 = 0
+    while i < steps {
+        let force: f64 = -k64 * (cur_val - target64) - c64 * cur_vel
+        let next_vel: f64 = cur_vel + force * sub_dt64
+        let next_val: f64 = cur_val + next_vel * sub_dt64
+        if !is_finite_f64(next_val) || !is_finite_f64(next_vel) {
+            return (target, 0.0, true)
+        }
+        if abs_f64(next_val - target64) <= eps64 && abs_f64(next_vel) <= eps64 {
+            return (target, 0.0, true)
+        }
+        cur_val = next_val
+        cur_vel = next_vel
+        i = i + 1
+    }
+    let out_val: f32 = builtin.lossy_to[f32](cur_val)
+    let out_vel: f32 = builtin.lossy_to[f32](cur_vel)
+    if !is_finite_f32(out_val) || !is_finite_f32(out_vel) {
+        return (target, 0.0, true)
+    }
+    if abs_f32(out_val - target) <= safe_eps && abs_f32(out_vel) <= safe_eps {
+        return (target, 0.0, true)
+    }
+    return (out_val, out_vel, false)
 }
 
 fn default_spring_state() -> NodeSpringState {
@@ -55,17 +201,19 @@ fn retarget_node_composite(mut n: SceneNode, next: SceneCompositeC, auto_spring:
     if use_mode == 1 {
         let mut sp = n.spring
         sp.mode = 1
+        let target_op = clamp_f32(next.opacity, 0.0, 1.0)
         let diff = abs_f32(n.presented_comp.a - next.a) +
                    abs_f32(n.presented_comp.b - next.b) +
                    abs_f32(n.presented_comp.c - next.c) +
                    abs_f32(n.presented_comp.d - next.d) +
                    abs_f32(n.presented_comp.tx - next.tx) +
                    abs_f32(n.presented_comp.ty - next.ty) +
-                   abs_f32(n.presented_comp.opacity - next.opacity)
+                   abs_f32(n.presented_comp.opacity - target_op)
         let vel_mag = abs_f32(sp.vel_a) + abs_f32(sp.vel_b) + abs_f32(sp.vel_c) +
                       abs_f32(sp.vel_d) + abs_f32(sp.vel_tx) + abs_f32(sp.vel_ty) + abs_f32(sp.vel_op)
         if diff <= 0.0001 && vel_mag <= 0.0001 {
             n.presented_comp = next
+            n.presented_comp.opacity = target_op
             sp.active = false
         } else {
             sp.active = true
@@ -123,14 +271,15 @@ fn step_node_spring(mut n: SceneNode, dt: f32) -> SceneNode {
         let (d, vd, sd) = step_euler_1d(p.d, sp.vel_d, t.d, sp.stiffness, sp.damping, dt, 0.0001)
         let (tx, vtx, stx) = step_euler_1d(p.tx, sp.vel_tx, t.tx, sp.stiffness, sp.damping, dt, 0.0001)
         let (ty, vty, sty) = step_euler_1d(p.ty, sp.vel_ty, t.ty, sp.stiffness, sp.damping, dt, 0.0001)
-        let (op, vop, sop) = step_euler_1d(p.opacity, sp.vel_op, t.opacity, sp.stiffness, sp.damping, dt, 0.0001)
+        let target_op = clamp_f32(t.opacity, 0.0, 1.0)
+        let (op, vop, sop) = step_euler_1d(p.opacity, sp.vel_op, target_op, sp.stiffness, sp.damping, dt, 0.0001)
         p.a = a
         p.b = b
         p.c = c
         p.d = d
         p.tx = tx
         p.ty = ty
-        p.opacity = op
+        p.opacity = clamp_f32(op, 0.0, 1.0)
         sp.vel_a = va
         sp.vel_b = vb
         sp.vel_c = vc
@@ -302,4 +451,3 @@ fn scene_spring_springs_active(scene: usize) -> bool {
     }
     return false
 }
-

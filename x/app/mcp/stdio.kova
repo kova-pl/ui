@@ -3,20 +3,176 @@
 //! - stdout emits ONLY JSON-RPC protocol messages (one JSON object per line)
 //! - diagnostics and logs go strictly to stderr (`std.io.eprintln`)
 //! - trusted `Principal` is established from startup bootstrap credentials
-//! - handles `notifications/cancelled` by propagating cancellation to request ownership
+//! - input frames are strictly bounded by actual input bytes read (including CR/LF)
+//! - handles `notifications/cancelled` with bounded count and cumulative byte storage
 //!   without inferring business rollback.
 package x.app.mcp.stdio
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.io.{BufReader, Stdin, stdin, eprintln}
-import std.text.{trim_ascii}
+import std.text.{byte_at, byte_len, trim_ascii}
 import x.app.mcp.legacy.{LegacyMcpAdapter}
 import x.app.mcp.protocol.{ProtocolReply, handle_modern_request, json_field_raw, json_field_string, parse_rpc_request}
 import x.app.mcp.registry.{AppMcpHost}
 import x.app.mcp.types.{CancelFlag, Principal}
 
-const MAX_STDIO_LINE_BYTES: i64 = 4194304
+/// Maximum raw input bytes accepted for a single stdio line frame (including CR/LF).
+pub const MAX_STDIO_LINE_BYTES: i64 = 4194304
+
+/// Maximum number of pending `notifications/cancelled` records retained simultaneously.
+pub const MAX_PENDING_CANCELS: i64 = 1024
+
+/// Maximum cumulative bytes across all retained `request_id` and `reason` strings.
+pub const MAX_PENDING_CANCEL_BYTES: i64 = 262144
+
+pub enum StdioLineReadStatus {
+    Ok,
+    Eof,
+    TooLong,
+    IoError,
+}
+
+pub struct StdioLineReadResult {
+    pub status: StdioLineReadStatus,
+    pub line: String,
+    pub bytes_read: i64,
+    pub next_offset: i64,
+}
+
+enum FeedByteResult {
+    Continue,
+    Complete,
+    TooLong,
+    AllocError,
+}
+
+struct StdioLineDecoder {
+    buf: Bytes,
+    bytes_read: i64,
+    max_line_bytes: i64,
+    pending_cr: bool,
+}
+
+impl StdioLineDecoder {
+    fn create(max_line_bytes: i64) -> StdioLineDecoder {
+        let cap = if max_line_bytes > 0 && max_line_bytes < 256 { max_line_bytes } else { 256 }
+        return StdioLineDecoder {
+            buf: Bytes.with_capacity(cap),
+            bytes_read: 0,
+            max_line_bytes: max_line_bytes,
+            pending_cr: false,
+        }
+    }
+
+    /// Feed one raw input byte. Every byte actually read (payload, CR, and LF)
+    /// is accounted against `max_line_bytes`:
+    /// - LF-terminated frame: `payload_bytes + 1 <= max_line_bytes` (LF stripped)
+    /// - CRLF-terminated frame: `payload_bytes + 2 <= max_line_bytes` (CRLF stripped)
+    /// - EOF-terminated frame: `payload_bytes <= max_line_bytes`
+    /// - Bare CR not immediately followed by LF is counted and preserved in the buffer.
+    fn feed_byte(mut self, c: u8) -> FeedByteResult {
+        self.bytes_read += 1
+        if self.max_line_bytes <= 0 || self.bytes_read > self.max_line_bytes {
+            return FeedByteResult.TooLong
+        }
+        if c == 10 {
+            self.pending_cr = false
+            return FeedByteResult.Complete
+        }
+        if self.pending_cr {
+            self.buf.push_byte(13) catch { return FeedByteResult.AllocError }
+            self.pending_cr = false
+        }
+        if c == 13 {
+            self.pending_cr = true
+            return FeedByteResult.Continue
+        }
+        self.buf.push_byte(c) catch { return FeedByteResult.AllocError }
+        return FeedByteResult.Continue
+    }
+
+    fn finish_line(self, next_offset: i64) -> StdioLineReadResult {
+        let text = self.buf.to_str() catch { "" }
+        return StdioLineReadResult {
+            status: StdioLineReadStatus.Ok,
+            line: text,
+            bytes_read: self.bytes_read,
+            next_offset: next_offset,
+        }
+    }
+
+    fn finish_eof(mut self, next_offset: i64) -> StdioLineReadResult {
+        if self.bytes_read == 0 {
+            return StdioLineReadResult {
+                status: StdioLineReadStatus.Eof,
+                line: "",
+                bytes_read: 0,
+                next_offset: next_offset,
+            }
+        }
+        if self.pending_cr {
+            self.buf.push_byte(13) catch {
+                return StdioLineReadResult {
+                    status: StdioLineReadStatus.IoError,
+                    line: "",
+                    bytes_read: self.bytes_read,
+                    next_offset: next_offset,
+                }
+            }
+            self.pending_cr = false
+        }
+        let text = self.buf.to_str() catch { "" }
+        return StdioLineReadResult {
+            status: StdioLineReadStatus.Ok,
+            line: text,
+            bytes_read: self.bytes_read,
+            next_offset: next_offset,
+        }
+    }
+}
+
+/// Deterministic in-memory stdio line reader sharing the exact same framing
+/// and byte-limit state machine as live `read_stdin_line`.
+pub fn read_stdio_line_from_str(input: String, start_offset: i64, max_line_bytes: i64) -> StdioLineReadResult {
+    let total = byte_len(input)
+    let mut pos = if start_offset < 0 { 0 } else { start_offset }
+    if pos >= total {
+        return StdioLineReadResult {
+            status: StdioLineReadStatus.Eof,
+            line: "",
+            bytes_read: 0,
+            next_offset: total,
+        }
+    }
+    let mut dec = StdioLineDecoder.create(max_line_bytes)
+    while pos < total {
+        let b = byte_at(input, pos)
+        pos += 1
+        let c = builtin.lossy_to[u8](b)
+        match dec.feed_byte(c) {
+            .Continue => {},
+            .Complete => { return dec.finish_line(pos) },
+            .TooLong => {
+                return StdioLineReadResult {
+                    status: StdioLineReadStatus.TooLong,
+                    line: "",
+                    bytes_read: dec.bytes_read,
+                    next_offset: pos,
+                }
+            },
+            .AllocError => {
+                return StdioLineReadResult {
+                    status: StdioLineReadStatus.IoError,
+                    line: "",
+                    bytes_read: dec.bytes_read,
+                    next_offset: pos,
+                }
+            },
+        }
+    }
+    return dec.finish_eof(pos)
+}
 
 @io
 pub fn write_protocol_line(json_line: String) -> void {
@@ -24,25 +180,62 @@ pub fn write_protocol_line(json_line: String) -> void {
 }
 
 @io
-fn read_stdin_line(mut input: BufReader[Stdin]) -> Option[String] {
-    let mut buf = Bytes.with_capacity(256)
-    let mut count: i64 = 0
+fn read_stdin_line_with_limit(mut input: BufReader[Stdin], max_line_bytes: i64) -> StdioLineReadResult {
+    let mut dec = StdioLineDecoder.create(max_line_bytes)
     while true {
-        let Some(c) = input.read_byte() catch { return None } else {
-            if count == 0 { return None }
-            break
+        let Some(c) = input.read_byte() catch {
+            return StdioLineReadResult {
+                status: StdioLineReadStatus.IoError,
+                line: "",
+                bytes_read: dec.bytes_read,
+                next_offset: 0,
+            }
+        } else {
+            return dec.finish_eof(0)
         }
-        if c == 10 { break }
-        if c == 13 { continue }
-        count += 1
-        if count > MAX_STDIO_LINE_BYTES {
-            eprintln("[app-mcp-stdio] line exceeds maximum length")
-            return None
+        match dec.feed_byte(c) {
+            .Continue => {},
+            .Complete => { return dec.finish_line(0) },
+            .TooLong => {
+                eprintln("[app-mcp-stdio] line exceeds maximum length")
+                return StdioLineReadResult {
+                    status: StdioLineReadStatus.TooLong,
+                    line: "",
+                    bytes_read: dec.bytes_read,
+                    next_offset: 0,
+                }
+            },
+            .AllocError => {
+                return StdioLineReadResult {
+                    status: StdioLineReadStatus.IoError,
+                    line: "",
+                    bytes_read: dec.bytes_read,
+                    next_offset: 0,
+                }
+            },
         }
-        buf.push_byte(c) catch { return None }
     }
-    let text = buf.to_str() catch { return Some("") }
-    return Some(text)
+    return StdioLineReadResult {
+        status: StdioLineReadStatus.Eof,
+        line: "",
+        bytes_read: dec.bytes_read,
+        next_offset: 0,
+    }
+}
+
+@io
+fn read_stdin_line(mut input: BufReader[Stdin]) -> Option[String] {
+    let res = read_stdin_line_with_limit(mut input, MAX_STDIO_LINE_BYTES)
+    return match res.status {
+        .Ok => Some(res.line),
+        .Eof => None,
+        .TooLong => None,
+        .IoError => None,
+    }
+}
+
+fn cancel_entry_bytes(request_id: String, reason: String) -> i64 {
+    return byte_len(request_id) + byte_len(reason)
 }
 
 struct CancelledEntry {
@@ -50,19 +243,108 @@ struct CancelledEntry {
     reason: String,
 }
 
-/// Tracks `notifications/cancelled` by requestId for stdio transport.
+/// Tracks `notifications/cancelled` by requestId for stdio transport
+/// with deterministic entry-count and cumulative byte bounds.
 pub struct StdioCancelTracker {
     entries: Vec[CancelledEntry],
+    total_bytes: i64,
+    max_entries: i64,
+    max_total_bytes: i64,
+    evicted_count: i64,
+    rejected_count: i64,
 }
 
 impl StdioCancelTracker {
     pub fn create() -> StdioCancelTracker {
-        return StdioCancelTracker { entries: Vec[CancelledEntry].new() }
+        return StdioCancelTracker.with_limits(MAX_PENDING_CANCELS, MAX_PENDING_CANCEL_BYTES)
+    }
+
+    pub fn with_limits(max_entries: i64, max_total_bytes: i64) -> StdioCancelTracker {
+        let bounded_entries = if max_entries < 0 { 0 } else { max_entries }
+        let bounded_bytes = if max_total_bytes < 0 { 0 } else { max_total_bytes }
+        return StdioCancelTracker {
+            entries: Vec[CancelledEntry].new(),
+            total_bytes: 0,
+            max_entries: bounded_entries,
+            max_total_bytes: bounded_bytes,
+            evicted_count: 0,
+            rejected_count: 0,
+        }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn total_bytes(self) -> i64 {
+        return self.total_bytes
+    }
+
+    pub fn max_entries(self) -> i64 {
+        return self.max_entries
+    }
+
+    pub fn max_total_bytes(self) -> i64 {
+        return self.max_total_bytes
+    }
+
+    pub fn evicted_count(self) -> i64 {
+        return self.evicted_count
+    }
+
+    pub fn rejected_count(self) -> i64 {
+        return self.rejected_count
+    }
+
+    /// Record a pending cancellation with bounded count and cumulative
+    /// `request_id + reason` byte storage.
+    ///
+    /// - Empty `request_id` is ignored (returns false).
+    /// - Entries whose own byte size exceeds `max_total_bytes` (or when limits
+    ///   are zero) are rejected without evicting existing records.
+    /// - Duplicate `request_id` replaces the existing record (updating `reason`
+    ///   and refreshing FIFO recency) so each ID is stored at most once.
+    /// - When full by count or byte budget, evicts oldest entries in FIFO order
+    ///   until the new entry fits while keeping `len()` and `total_bytes()` exact.
+    pub fn try_record_cancel(mut self, request_id: String, reason: String) -> bool {
+        if request_id == "" { return false }
+        let new_bytes = cancel_entry_bytes(request_id, reason)
+        if self.max_entries <= 0 || self.max_total_bytes <= 0 || new_bytes > self.max_total_bytes {
+            self.rejected_count += 1
+            return false
+        }
+
+        // Deduplicate by request_id: remove prior entry before budget check/push.
+        let mut i: i64 = 0
+        while i < self.entries.len() {
+            let existing = self.entries.index_get(i)
+            if existing.request_id == request_id {
+                let old_bytes = cancel_entry_bytes(existing.request_id, existing.reason)
+                let _ = self.entries.remove(i)
+                self.total_bytes -= old_bytes
+                if self.total_bytes < 0 { self.total_bytes = 0 }
+                break
+            }
+            i += 1
+        }
+
+        // Deterministic FIFO eviction until count and byte limits are satisfied.
+        while self.entries.len() > 0 && (self.entries.len() >= self.max_entries || new_bytes > self.max_total_bytes - self.total_bytes) {
+            let oldest = self.entries.index_get(0)
+            let oldest_bytes = cancel_entry_bytes(oldest.request_id, oldest.reason)
+            let _ = self.entries.remove(0)
+            self.total_bytes -= oldest_bytes
+            if self.total_bytes < 0 { self.total_bytes = 0 }
+            self.evicted_count += 1
+        }
+
+        self.entries.push(CancelledEntry { request_id: request_id, reason: reason })
+        self.total_bytes += new_bytes
+        return true
     }
 
     pub fn record_cancel(mut self, request_id: String, reason: String) -> void {
-        if request_id == "" { return }
-        self.entries.push(CancelledEntry { request_id: request_id, reason: reason })
+        let _ = self.try_record_cancel(request_id, reason)
     }
 
     /// Returns Some(reason) if request_id was cancelled via `notifications/cancelled`.
@@ -71,8 +353,12 @@ impl StdioCancelTracker {
         while i < self.entries.len() {
             let e = self.entries.index_get(i)
             if e.request_id == request_id {
+                let entry_bytes = cancel_entry_bytes(e.request_id, e.reason)
+                let reason = e.reason
                 let _ = self.entries.remove(i)
-                return Some(e.reason)
+                self.total_bytes -= entry_bytes
+                if self.total_bytes < 0 { self.total_bytes = 0 }
+                return Some(reason)
             }
             i += 1
         }
@@ -80,23 +366,34 @@ impl StdioCancelTracker {
     }
 }
 
+@io
+fn record_cancel_notification(mut tracker: StdioCancelTracker, params_raw: String, mode_tag: String) -> void {
+    let target_id = json_field_raw(params_raw, "requestId") ?? ""
+    let reason = json_field_string(params_raw, "reason") ?? "stdio_notification_cancelled"
+    if target_id == "" { return }
+    if tracker.try_record_cancel(target_id, reason) {
+        eprintln("[app-mcp-stdio] " + mode_tag + " cancelled requestId=" + target_id + " reason=" + reason)
+    } else {
+        eprintln("[app-mcp-stdio] " + mode_tag + " dropped cancel requestId=" + target_id + " (exceeds cancel storage budget)")
+    }
+}
+
 /// Process a single line of stdio input in modern `2026-07-28` mode.
 /// Exported for deterministic unit testing as well as live `serve_stdio_modern`.
 @io
 pub fn process_stdio_line_modern[S](mut host: AppMcpHost[S], mut principal: Principal,
-                                             mut tracker: StdioCancelTracker, raw_line: String) -> Option[ProtocolReply] {
+                                     mut tracker: StdioCancelTracker, raw_line: String) -> Option[ProtocolReply] {
+    if byte_len(raw_line) > MAX_STDIO_LINE_BYTES {
+        eprintln("[app-mcp-stdio] line exceeds maximum length")
+        return None
+    }
     let line = trim_ascii(raw_line)
     if line == "" { return None }
 
     // Intercept `notifications/cancelled` per MCP cancellation spec.
     if let Ok(req) = parse_rpc_request(line) {
         if req.method == "notifications/cancelled" {
-            let target_id = json_field_raw(req.params_raw, "requestId") ?? ""
-            let reason = json_field_string(req.params_raw, "reason") ?? "stdio_notification_cancelled"
-            if target_id != "" {
-                tracker.record_cancel(target_id, reason)
-                eprintln("[app-mcp-stdio] cancelled requestId=" + target_id + " reason=" + reason)
-            }
+            record_cancel_notification(mut tracker, req.params_raw, "modern")
             return None
         }
         let cancel = CancelFlag.create()
@@ -114,6 +411,42 @@ pub fn process_stdio_line_modern[S](mut host: AppMcpHost[S], mut principal: Prin
     let cancel = CancelFlag.create()
     defer cancel.destroy()
     let reply = handle_modern_request[S](mut host, mut principal, line, cancel, None)
+    if !reply.has_response { return None }
+    return Some(reply)
+}
+
+/// Process a single line of stdio input in isolated legacy `2025-06-18` mode.
+/// Shares the exact same line-length and cancellation storage bounds as modern mode.
+@io
+pub fn process_stdio_line_legacy[S](mut adapter: LegacyMcpAdapter[S], mut principal: Principal,
+                                    mut tracker: StdioCancelTracker, raw_line: String) -> Option[ProtocolReply] {
+    if byte_len(raw_line) > MAX_STDIO_LINE_BYTES {
+        eprintln("[app-mcp-stdio] line exceeds maximum length")
+        return None
+    }
+    let trimmed = trim_ascii(raw_line)
+    if trimmed == "" { return None }
+
+    if let Ok(req) = parse_rpc_request(trimmed) {
+        if req.method == "notifications/cancelled" {
+            record_cancel_notification(mut tracker, req.params_raw, "legacy")
+            return None
+        }
+        let cancel = CancelFlag.create()
+        defer cancel.destroy()
+        if req.has_id {
+            if let Some(reason) = tracker.consume_cancel(req.id_raw) {
+                cancel.cancel(reason)
+            }
+        }
+        let reply = adapter.handle_request(mut principal, trimmed, cancel)
+        if !reply.has_response { return None }
+        return Some(reply)
+    }
+
+    let cancel = CancelFlag.create()
+    defer cancel.destroy()
+    let reply = adapter.handle_request(mut principal, trimmed, cancel)
     if !reply.has_response { return None }
     return Some(reply)
 }
@@ -142,35 +475,7 @@ pub fn serve_stdio_legacy[S](mut adapter: LegacyMcpAdapter[S], mut principal: Pr
     let mut input = BufReader[Stdin].new(stdin(), 4096)
     while true {
         let Some(line) = read_stdin_line(mut input) else { break }
-        let trimmed = trim_ascii(line)
-        if trimmed == "" { continue }
-        if let Ok(req) = parse_rpc_request(trimmed) {
-            if req.method == "notifications/cancelled" {
-                let target_id = json_field_raw(req.params_raw, "requestId") ?? ""
-                let reason = json_field_string(req.params_raw, "reason") ?? "stdio_notification_cancelled"
-                if target_id != "" {
-                    tracker.record_cancel(target_id, reason)
-                    eprintln("[app-mcp-stdio] legacy cancelled requestId=" + target_id)
-                }
-                continue
-            }
-            let cancel = CancelFlag.create()
-            defer cancel.destroy()
-            if req.has_id {
-                if let Some(reason) = tracker.consume_cancel(req.id_raw) {
-                    cancel.cancel(reason)
-                }
-            }
-            let reply = adapter.handle_request(mut principal, trimmed, cancel)
-            if reply.has_response {
-                write_protocol_line(reply.json_body)
-            }
-            continue
-        }
-        let cancel = CancelFlag.create()
-        defer cancel.destroy()
-        let reply = adapter.handle_request(mut principal, trimmed, cancel)
-        if reply.has_response {
+        if let Some(reply) = process_stdio_line_legacy[S](mut adapter, mut principal, mut tracker, line) {
             write_protocol_line(reply.json_body)
         }
     }

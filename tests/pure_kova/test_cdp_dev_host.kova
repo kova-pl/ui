@@ -7,11 +7,14 @@ import std.collections.{Vec}
 import std.process.{exit}
 import std.text.{byte_at, byte_len}
 import x.dev.cdp_handlers.{
-    ProcessOwnershipCandidate, evaluate_capture_pixel_tolerance_ptr, install_all_cdp_handlers,
+    ProcessOwnershipCandidate, default_capture_clip, evaluate_capture_pixel_tolerance_ptr,
+    install_all_cdp_handlers,
 }
-import x.dev.cdp_router.{CdpRouter, cdp_router_new}
+import x.dev.cdp_router.{
+    CdpDomainDispatchContext, CdpDomainHandlerResult, CdpRouter, cdp_router_new,
+}
 import x.dev.dev_session.{
-    HostBackendKind, default_launch_config, dev_session_new,
+    DevSession, HostBackendKind, default_launch_config, dev_session_new,
 }
 import x.dev.fast_refresh.{
     ArtifactContract, AsyncDeliveryStatus, DevHostState, FastRefreshPath, InstanceKey,
@@ -34,9 +37,14 @@ import x.pal.sys.{
 
 import x.tooling.lowerer_emit.{emit_publish_kview}
 import x.tooling.fmt.{make_scratch_dir}
-import x.view_backend.view_hir.{PRIM_VIEW, ViewNode, ViewTemplate, new_view_hir_unit, new_view_node, sha256_hex_vec}
+import x.view_backend.view_hir.{PRIM_VIEW, ViewNode, ViewTemplate, new_view_hir_unit, new_view_node}
+import std.crypto.{sha256_hex_slice}
 import x.view_backend.kview_wire.{
     compute_state_layout_fingerprint, encode_kview_module_default, make_target_abi_id,
+}
+
+fn tcdh_digest(mut wire: Vec[u8]) -> String {
+    return sha256_hex_slice(wire.as_slice())
 }
 
 fn tcdh_assert(cond: bool, label: String) -> void {
@@ -70,7 +78,7 @@ fn tcdh_test_string_buffer() -> void {
         "UTF-8 scalar can straddle two chunks")
 
     let long_buf = sb_new()
-    sb_str(long_buf, "before\x00after-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789")
+    sb_str(long_buf, "before\0after-0123456789-0123456789-0123456789-0123456789-0123456789-0123456789")
     let long_text = sb_finish(long_buf)
     tcdh_assert(byte_len(long_text) == 78 && byte_at(long_text, 6) == 0 &&
         byte_at(long_text, 7) == 97 && byte_at(long_text, 77) == 57,
@@ -78,7 +86,7 @@ fn tcdh_test_string_buffer() -> void {
 }
 
 fn tcdh_test_byte_slicing() -> void {
-    let input = "hello\x00world"
+    let input = "hello\0world"
     let middle = slice_bytes_exact(input, 2, 9)
     tcdh_assert(byte_len(middle) == 7 && byte_at(middle, 0) == 108 &&
         byte_at(middle, 3) == 0 && byte_at(middle, 4) == 119 && byte_at(middle, 6) == 114,
@@ -88,7 +96,7 @@ fn tcdh_test_byte_slicing() -> void {
     tcdh_assert(byte_len(partial) == 1 && byte_at(partial, 0) == 169,
         "slice can start inside a UTF-8 scalar")
 
-    let mut lines = split_lines_keep_empty("first\nhello\x00world\r\n")
+    let mut lines = split_lines_keep_empty("first\nhello\0world\r\n")
     let l2 = if let Some(s2) = lines.get(2) { s2[0] } else { "missing" }
     tcdh_assert(lines.len() == 3 && l2 == "", "split keeps trailing empty line")
     let line = if let Some(s1) = lines.get(1) { s1[0] } else { "" }
@@ -345,7 +353,6 @@ fn tcdh_test_router_and_all_cdp_handlers() -> void {
     cfg.application_run_id = "run_purekova_0001"
     cfg.source_revision = "rev_init_001"
     cfg.build_identity = "bld_init_001"
-    cfg.endpoint_host = "127.0.0.1"
     cfg.endpoint_port = 19222
     cfg.endpoint_bind_verified = true
     cfg.pid = 4242
@@ -511,15 +518,15 @@ fn tcdh_test_router_and_all_cdp_handlers() -> void {
     unit.module = "app.cdp"
     unit.fn_name = "BatchView"
     unit.target_abi_id = make_target_abi_id(builtin.lossy_to[u8](sizeof[usize]()))
-    unit.state_layout_fingerprint = compute_state_layout_fingerprint(unit.target_abi_id, unit.field_imports)
+    unit.state_layout_fingerprint = compute_state_layout_fingerprint(unit.target_abi_id, mut unit.field_imports)
     let mut nodes = Vec[ViewNode].new()
     nodes.push(new_view_node(0, PRIM_VIEW))
     unit.templates.push(ViewTemplate { template_id: 0, nodes: move nodes })
-    let wire = encode_kview_module_default(unit) catch err {
+    let mut wire = encode_kview_module_default(mut unit) catch err {
         tcdh_assert(false, "encode KView: " + err)
         return
     }
-    let digest = sha256_hex_vec(wire)
+    let digest = tcdh_digest(mut wire)
     let path = root + "/batch.kview"
     let published = emit_publish_kview(path, move wire) catch err {
         tcdh_assert(false, "publish KView: " + err)
@@ -549,6 +556,168 @@ fn tcdh_test_router_and_all_cdp_handlers() -> void {
     let mut _ = router.disconnect_client(obs_cid)
     let mut _ = router.disconnect_client(ctrl_cid)
     let mut _ = router.shutdown_session()
+    suite.shutdown()
+    suite.shutdown()
+}
+
+fn tcdh_test_cdp_suite_lifecycle_and_buffers() -> void {
+    let root = make_scratch_dir("")
+    defer { let _ = fs_remove_all(root) }
+    let session = dev_session_new("wt_cdp_life_01", root, "PureKovaLifecycleApp", HostBackendKind.Gtk4)
+    let mut cfg = default_launch_config()
+    cfg.worktree_id = "wt_cdp_life_01"
+    cfg.worktree_root = root
+    cfg.application_run_id = "run_cdp_life_0001"
+    cfg.source_revision = "rev_life_001"
+    cfg.build_identity = "bld_life_001"
+    cfg.endpoint_port = 19223
+    cfg.endpoint_bind_verified = true
+    cfg.pid = 5151
+    cfg.start_time_ns = 2000000000
+    cfg.run_token = "tok_cdp_life_01"
+    cfg.profile_dir = root + "/.profile/run_cdp_life_0001"
+
+    match session.launch(cfg) {
+        Ok(_) => {},
+        Err(e) => { tcdh_assert(false, "lifecycle session.launch failed: " + e) },
+    }
+    let router = cdp_router_new(session)
+    let main_tid = session.live_windows().index_get(0).target_id
+
+    // 1. Repeated install/shutdown + shared facade double-shutdown idempotency
+    let suite1 = install_all_cdp_handlers(session, router)
+    let suite1_copy = suite1.clone_handle()
+    tcdh_assert(suite1.is_live() && suite1_copy.is_live(), "suite1 and copied facade live after install")
+    tcdh_assert(
+        router.registered_domain_handler_count() == 7 && router.registered_detach_listener_count() == 1,
+        "install registered 7 domain handlers and 1 detach listener",
+    )
+    suite1.shutdown()
+    suite1.shutdown()
+    suite1_copy.shutdown()
+    tcdh_assert(!suite1.is_live() && !suite1_copy.is_live(), "suite1 and copied facade retired after shutdown")
+    tcdh_assert(
+        router.registered_domain_handler_count() == 0 && router.registered_detach_listener_count() == 0,
+        "shutdown unregistered suite1 handlers and detach listener",
+    )
+
+    // 2. Re-install on the same router + stale callback copy safety after shutdown
+    let suite2 = install_all_cdp_handlers(session, router)
+    let (cid_stale, sid_stale, err_stale) = router.connect_page_client(main_tid, "controller")
+    tcdh_assert(err_stale == "" && cid_stale > 0 && byte_len(sid_stale) > 0, "connected page client for suite2")
+    let dom_live = tcdh_send_rpc(router, cid_stale, 100, sid_stale, "DOM.getDocument", "{\"depth\":0}")
+    tcdh_assert(!str_contains(dom_live, "\"error\""), "re-installed suite2 handles DOM.getDocument")
+
+    // Register external callback copies capturing suite2 (simulating historical callback copies)
+    router.register_domain_handler(
+        "KovaUI",
+        |s: DevSession, r: CdpRouter, ctx: CdpDomainDispatchContext| -> CdpDomainHandlerResult {
+            let _ = s
+            let _ = r
+            return suite2.dispatch_kovaui(ctx)
+        },
+    )
+    router.register_session_detach_listener(|sid: String, tid: String| -> void {
+        suite2.on_session_detached(sid, tid)
+    })
+
+    suite2.shutdown()
+    tcdh_assert(!suite2.is_live(), "suite2 shut down")
+
+    // Invoking expired domain callback copy must safely return METHOD_NOT_SUPPORTED without accessing destroyed state
+    let stale_reply = tcdh_send_rpc(router, cid_stale, 101, sid_stale, "KovaUI.getOverlayState", "{}")
+    tcdh_assert(str_contains(stale_reply, "METHOD_NOT_SUPPORTED"), "expired callback copy does not access destroyed cell")
+    // Invoking expired detach listener copy must complete safely
+    let _ = router.disconnect_client(cid_stale)
+    let dead_frame = suite2.capture_target_frame(main_tid, sid_stale, default_capture_clip())
+    tcdh_assert(!dead_frame.ok && dead_frame.error_code == "STALE_TARGET_OR_SESSION", "capture on shut-down suite fails closed")
+    tcdh_assert(suite2.pump_all_active_streams().len() == 0, "pump on shut-down suite returns empty")
+    tcdh_assert(!suite2.reserve_evidence_bytes(64), "reserve_evidence_bytes on shut-down suite returns false")
+
+    // 3. Consecutive screenshot replacement + borrowed external RGBA buffer preservation
+    let router2 = cdp_router_new(session)
+    let suite3 = install_all_cdp_handlers(session, router2)
+    let (cid_cap, sid_cap, err_cap) = router2.connect_page_client(main_tid, "controller")
+    tcdh_assert(err_cap == "" && cid_cap > 0 && byte_len(sid_cap) > 0, "connected client for capture replacement")
+
+    let ext_rgba = unsafe { kova_pal_calloc(16, 1) }
+    tcdh_assert(ext_rgba != 0, "allocated external RGBA buffer")
+    unsafe {
+        ptr_store[u8](builtin.lossy_to[i64](ext_rgba), 0, 17)
+        ptr_store[u8](builtin.lossy_to[i64](ext_rgba.wrapping_add(1)), 0, 34)
+        ptr_store[u8](builtin.lossy_to[i64](ext_rgba.wrapping_add(2)), 0, 51)
+        ptr_store[u8](builtin.lossy_to[i64](ext_rgba.wrapping_add(3)), 0, 255)
+    }
+    suite3.attach_drawn_surface_readback(0, 0, 2, 2, ext_rgba, 16)
+    tcdh_assert(suite3.has_owned_drawn_surface(), "drawn surface readback copied into owned buffer")
+    // Replace drawn readback copy a second time to verify replacement frees prior owned copy
+    suite3.attach_drawn_surface_readback(4, 4, 2, 2, ext_rgba, 16)
+    tcdh_assert(suite3.has_owned_drawn_surface(), "replaced drawn surface readback stays owned")
+
+    let f1 = suite3.capture_target_frame(main_tid, sid_cap, default_capture_clip())
+    tcdh_assert(f1.ok && suite3.texture_history_count() == 1, "first capture populates single texture history slot")
+    let _ = tcdh_send_rpc(
+        router2, cid_cap, 200, sid_cap, "KovaDev.dispatch",
+        "{\"action\":\"button.click\",\"payload\":\"\"}",
+    )
+    let f2 = suite3.capture_target_frame(main_tid, sid_cap, default_capture_clip())
+    tcdh_assert(f2.ok && suite3.texture_history_count() == 1, "second capture replaces texture history in place")
+    let f3 = suite3.capture_target_frame(main_tid, sid_cap, default_capture_clip())
+    tcdh_assert(f3.ok && suite3.texture_history_count() == 1 && f3.rgba_sha256 == f2.rgba_sha256, "third capture reuses slot deterministically")
+
+    // 4. Repeated connect/disconnect without gestures must not create permanent gesture records
+    let _ = router2.disconnect_client(cid_cap)
+    let mut cycle: i64 = 0
+    while cycle < 16 {
+        let (tmp_cid, tmp_sid, tmp_err) = router2.connect_page_client(main_tid, "observer")
+        tcdh_assert(tmp_err == "" && tmp_cid > 0 && byte_len(tmp_sid) > 0, "connect observer cycle")
+        let _ = router2.disconnect_client(tmp_cid)
+        cycle = cycle + 1
+    }
+    tcdh_assert(
+        suite3.live_gesture_session_count() == 0 &&
+        suite3.detached_gesture_epoch_count() == 0 &&
+        suite3.total_gesture_cleanup_epochs() == 0,
+        "non-gesture connect/disconnect cycles create zero permanent gesture records",
+    )
+
+    // Controller with active gesture cleans up on disconnect while preserving cleanupEpochs
+    let (c_cid, c_sid, c_err) = router2.connect_page_client(main_tid, "controller")
+    let (o_cid, o_sid, o_err) = router2.connect_page_client(main_tid, "observer")
+    tcdh_assert(c_err == "" && o_err == "", "connected controller and observer for gesture detach test")
+    let press_rep = tcdh_send_rpc(
+        router2, c_cid, 210, c_sid, "Input.dispatchMouseEvent",
+        "{\"type\":\"mousePressed\",\"x\":40,\"y\":40,\"button\":\"left\"}",
+    )
+    tcdh_assert(!str_contains(press_rep, "\"error\""), "controller mousePressed succeeded")
+    tcdh_assert(suite3.live_gesture_session_count() == 1, "live gesture tracked for active controller")
+    let _ = router2.disconnect_client(c_cid)
+    tcdh_assert(
+        suite3.live_gesture_session_count() == 0 && suite3.total_gesture_cleanup_epochs() == 1,
+        "detached controller gesture removed and cleanup epoch recorded",
+    )
+    let gs_reply = tcdh_send_rpc(
+        router2, o_cid, 211, o_sid, "KovaDev.getGestureState",
+        "{\"sessionId\":" + json_quote(c_sid) + "}",
+    )
+    tcdh_assert(
+        str_contains(gs_reply, "\"pressedButtonsMask\":0") &&
+        str_contains(gs_reply, "\"activePressBackendNodeId\":0") &&
+        str_contains(gs_reply, "\"cleanupEpochs\":1"),
+        "detached gesture state reports cleared press and preserved cleanupEpochs",
+    )
+
+    let _ = router2.disconnect_client(o_cid)
+    let _ = router2.shutdown_session()
+    suite3.shutdown()
+
+    // Borrowed external RGBA buffer must remain intact and un-freed after suite shutdown
+    let b0 = unsafe { ptr_load[u8](builtin.lossy_to[i64](ext_rgba), 0) }
+    let b1 = unsafe { ptr_load[u8](builtin.lossy_to[i64](ext_rgba.wrapping_add(1)), 0) }
+    let b2 = unsafe { ptr_load[u8](builtin.lossy_to[i64](ext_rgba.wrapping_add(2)), 0) }
+    let b3 = unsafe { ptr_load[u8](builtin.lossy_to[i64](ext_rgba.wrapping_add(3)), 0) }
+    tcdh_assert(b0 == 17 && b1 == 34 && b2 == 51 && b3 == 255, "borrowed external RGBA buffer untouched by suite teardown")
+    unsafe { kova_pal_free(ext_rgba) }
 }
 
 fn tcdh_run_all() -> void {
@@ -557,6 +726,7 @@ fn tcdh_run_all() -> void {
     tcdh_test_ws_http_and_json()
     tcdh_test_fast_refresh_and_lifecycle_adapter()
     tcdh_test_router_and_all_cdp_handlers()
+    tcdh_test_cdp_suite_lifecycle_and_buffers()
     println("[PASS] test_cdp_dev_host.kova: all Pure-Kova CDP & Dev-Host checks passed")
 }
 

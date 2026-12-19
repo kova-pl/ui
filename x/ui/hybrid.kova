@@ -183,10 +183,18 @@ struct BoundedSurfacePresenterInner {
     state: PresenterState,
     pixels: Vec[u32],
     inflight: SlotMap[InFlightEntry],
+    active_keys: Vec[SlotKey],
 }
 
 impl BoundedSurfacePresenterInner {
     fn update_state(mut self, state: PresenterState) -> void { self.state = state }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn bsp_same_slot_key(a: SlotKey, b: SlotKey) -> bool {
+    return a.index == b.index && a.generation == b.generation && a.instance == b.instance
 }
 
 fn bsp_get_inflight(inflight: SlotMap[InFlightEntry], key: SlotKey) -> Option[InFlightEntry] {
@@ -230,6 +238,7 @@ impl BoundedSurfacePresenter {
                 state: pstate,
                 pixels: move pixels,
                 inflight: SlotMap[InFlightEntry].with_capacity(builtin.lossy_to[i64](caps.max_in_flight) + 4),
+                active_keys: Vec[SlotKey].with_capacity(builtin.lossy_to[i64](caps.max_in_flight)),
             }
         }
         return Ok(BoundedSurfacePresenter {
@@ -242,6 +251,53 @@ impl BoundedSurfacePresenter {
 
     fn set_state(self, state: PresenterState) -> void {
         unsafe { (*self.ptr).update_state(state) }
+    }
+
+    fn clear_active_inflight_slots(self) -> void {
+        let len = (unsafe { (*self.ptr).active_keys }).len()
+        let mut i: i64 = 0
+        while i < len {
+            let key = (unsafe { (*self.ptr).active_keys }).index_get(i)
+            let _ = (unsafe { (*self.ptr).inflight }).remove(key)
+            i += 1
+        }
+        (unsafe { (*self.ptr).active_keys }).clear()
+    }
+
+    fn untrack_active_key(self, target: SlotKey) -> void {
+        let len = (unsafe { (*self.ptr).active_keys }).len()
+        let mut i: i64 = 0
+        while i < len {
+            let cur = (unsafe { (*self.ptr).active_keys }).index_get(i)
+            if bsp_same_slot_key(cur, target) {
+                let last_idx = len - 1
+                if i < last_idx {
+                    let last = (unsafe { (*self.ptr).active_keys }).index_get(last_idx)
+                    let _ = (unsafe { (*self.ptr).active_keys }).set(i, last)
+                }
+                let _ = (unsafe { (*self.ptr).active_keys }).pop()
+                return
+            }
+            i += 1
+        }
+    }
+
+    // Reclaim all bounded in-flight slots and clear stale ring/coalesced damage state
+    // while preserving cumulative telemetry counters.
+    fn invalidate_inflight_and_damage(self, mut st: PresenterState) -> PresenterState {
+        self.clear_active_inflight_slots()
+        st.in_flight = 0
+        st.ring_active = false
+        st.ring_origin_y = 0
+        st.ring_band_y0 = 0
+        st.ring_band_y1 = 0
+        st.has_coalesced_dirty = false
+        st.coalesced_x0 = 0
+        st.coalesced_y0 = 0
+        st.coalesced_x1 = 0
+        st.coalesced_y1 = 0
+        st.coalesced_scroll_px = 0
+        return st
     }
 
     pub fn generation(self) -> u64 {
@@ -338,6 +394,7 @@ impl BoundedSurfacePresenter {
             self.set_state(st)
             return Err(HybridError.Busy)
         }
+        (unsafe { (*self.ptr).active_keys }).push(SlotKey { index: key.index, generation: key.generation, instance: key.instance })
         let w_px = st.width_px
         let h_px = st.height_px
         let sc_val = st.scale
@@ -562,12 +619,60 @@ impl BoundedSurfacePresenter {
     ) -> Result[FrameReceipt, HybridError] {
         if builtin.addr(self.ptr) == 0 { return Err(HybridError.Inactive) }
         let mut st = self.state()
-        let entry = (unsafe { (*self.ptr).inflight }).remove(acq.slot_key) ?? { return Err(HybridError.StaleGeneration) }
-        if acq.generation == st.generation && st.in_flight > 0 {
+        let is_current_active = !st.lost && acq.generation == st.generation
+        if !is_current_active {
+            let inflight_tag = (unsafe { (*self.ptr).inflight }).instance_tag()
+            let valid_stale_gen = if st.lost {
+                acq.generation >= 1 && acq.generation <= st.generation
+            } else {
+                acq.generation >= 1 && acq.generation < st.generation
+            }
+            if !valid_stale_gen || acq.frame_id == 0 || acq.frame_id >= st.next_frame_id || acq.slot_key.instance != inflight_tag {
+                return Err(HybridError.StaleGeneration)
+            }
+            // Inspect slot identity before any removal so a late stale handle never evicts a live frame.
+            if let Some(existing) = bsp_get_inflight(unsafe { (*self.ptr).inflight }, acq.slot_key) {
+                if existing.frame_id == acq.frame_id && existing.generation == acq.generation {
+                    let _ = (unsafe { (*self.ptr).inflight }).remove(acq.slot_key)
+                    self.untrack_active_key(acq.slot_key)
+                }
+            }
+            let telemetry = FrameTelemetry {
+                frame_id: acq.frame_id,
+                generation: acq.generation,
+                full_repaint_reason: acq.required_full_repaint,
+                readback_count: st.total_readback_count,
+                readback_bytes: st.total_readback_bytes,
+                full_color_swizzle_count: st.total_full_swizzles,
+                in_flight_count: st.in_flight,
+                coalesced_invalidations: st.coalesced_count,
+            }
+            return Ok(FrameReceipt {
+                frame_id: acq.frame_id,
+                generation: acq.generation,
+                status: FramePresentStatus.Dropped,
+                submit_mono_ns: 0,
+                present_mono_ns: 0,
+                telemetry: telemetry,
+            })
+        }
+
+        // Verify slot identity before removal so duplicate or invalid current-generation handles
+        // never remove another live frame or decrement `in_flight`.
+        let entry = bsp_get_inflight(unsafe { (*self.ptr).inflight }, acq.slot_key) ?? {
+            return Err(HybridError.StaleGeneration)
+        }
+        if entry.frame_id != acq.frame_id || entry.generation != acq.generation {
+            return Err(HybridError.StaleGeneration)
+        }
+        let removed = (unsafe { (*self.ptr).inflight }).remove(acq.slot_key) ?? {
+            return Err(HybridError.StaleGeneration)
+        }
+        self.untrack_active_key(acq.slot_key)
+        if st.in_flight > 0 {
             st.in_flight -= 1
         }
-        let stale = acq.generation != st.generation || st.lost
-        let status = if dropped || stale || !entry.submitted {
+        let status = if dropped || !removed.submitted {
             FramePresentStatus.Dropped
         } else if st.caps.clock_source == PresentClockSource.None || observed_present_ns == 0 {
             FramePresentStatus.Unknown
@@ -580,14 +685,14 @@ impl BoundedSurfacePresenter {
             readback_count: st.total_readback_count,
             readback_bytes: st.total_readback_bytes,
             full_color_swizzle_count: st.total_full_swizzles,
-            ..entry.telemetry
+            ..removed.telemetry
         }
         self.set_state(st)
         return Ok(FrameReceipt {
-            frame_id: entry.frame_id,
-            generation: entry.generation,
+            frame_id: removed.frame_id,
+            generation: removed.generation,
             status: status,
-            submit_mono_ns: entry.submit_mono_ns,
+            submit_mono_ns: removed.submit_mono_ns,
             present_mono_ns: present_ns,
             telemetry: telemetry,
         })
@@ -599,16 +704,11 @@ impl BoundedSurfacePresenter {
             return Err(HybridError.InvalidSize)
         }
         if builtin.addr(self.ptr) == 0 { return Err(HybridError.Inactive) }
-        let mut st = self.state()
+        let mut st = self.invalidate_inflight_and_damage(self.state())
         st.width_px = width_px
         st.height_px = height_px
         st.scale = scale
         st.generation += 1
-        st.in_flight = 0
-        st.ring_active = false
-        st.ring_origin_y = 0
-        st.ring_band_y0 = 0
-        st.ring_band_y1 = 0
         st.pending_full_reason = FullRepaintReason.ResizeOrScale
         let total = builtin.lossy_to[i64](width_px) * builtin.lossy_to[i64](height_px)
         (unsafe { (*self.ptr).pixels }).clear()
@@ -636,11 +736,8 @@ impl BoundedSurfacePresenter {
     @io
     pub fn notify_device_lost(self) -> void {
         if builtin.addr(self.ptr) != 0 {
-            let mut st = self.state()
+            let mut st = self.invalidate_inflight_and_damage(self.state())
             st.lost = true
-            st.in_flight = 0
-            st.ring_active = false
-            st.ring_origin_y = 0
             self.set_state(st)
         }
     }
@@ -648,12 +745,9 @@ impl BoundedSurfacePresenter {
     @io
     pub fn recover_device(self) -> Result[u64, HybridError] {
         if builtin.addr(self.ptr) == 0 { return Err(HybridError.Inactive) }
-        let mut st = self.state()
+        let mut st = self.invalidate_inflight_and_damage(self.state())
         st.lost = false
         st.generation += 1
-        st.in_flight = 0
-        st.ring_active = false
-        st.ring_origin_y = 0
         st.pending_full_reason = FullRepaintReason.DeviceRecreated
         let mut i: i64 = 0
         while i < (unsafe { (*self.ptr).pixels }).len() {

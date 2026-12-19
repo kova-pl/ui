@@ -3,6 +3,8 @@
 //! - Atomic Backspace deletes an `AtomicChip` in 1 keypress without corrupting surrounding text
 //! - `GhostText` inline completion preview + `Tab` acceptance
 //! - Auto-height growth & `max_height_px` internal scroll clamping
+//! - UTF-8 scalar boundary normalization (Chinese + Emoji), directional selections,
+//!   selection replacement with chip boundary removal/shifting, and display-text IME preedit geometry
 
 import x.ui.paragraph_shaper.{PureTextBackend}
 import x.ui.surfaces.rich_input_surface.{RichInputSurface}
@@ -11,6 +13,196 @@ import x.ui.surfaces.types.{SurfaceRect, SurfaceThemeTokens}
 fn abs_f(v: f32) -> f32 {
     let z: f32 = 0.0
     return if v < z { z - v } else { v }
+}
+
+fn test_utf8_selection_and_direction() -> void {
+    let input = RichInputSurface.create(320.0, 36.0, 96.0, 14.0, PureTextBackend.Deterministic)
+    defer input.destroy()
+
+    // Chinese UTF-8: "你好世界" -> 4 chars x 3 bytes = 12 bytes (boundaries: 0, 3, 6, 9, 12)
+    input.insert_text("你好世界")
+    assert_eq(input.caret_byte_offset(), 12)
+
+    // Valid UTF-8 boundaries remain unchanged (forward selection)
+    input.set_selection_bytes(3, 9)
+    assert_eq(input.selection_start_byte(), 3)
+    assert_eq(input.selection_end_byte(), 9)
+    assert_eq(input.caret_byte_offset(), 9)
+
+    // Reverse selection preserves anchor/focus direction (caret stays at focus)
+    input.set_selection_bytes(9, 3)
+    assert_eq(input.selection_start_byte(), 3)
+    assert_eq(input.selection_end_byte(), 9)
+    assert_eq(input.caret_byte_offset(), 3)
+
+    // Mid-scalar byte offsets normalize cleanly to UTF-8 scalar starts (10 -> 9, 4 -> 3)
+    input.set_selection_bytes(10, 4)
+    assert_eq(input.selection_start_byte(), 3)
+    assert_eq(input.selection_end_byte(), 9)
+    assert_eq(input.caret_byte_offset(), 3)
+
+    // Replacing reverse selection [3, 9) with shorter ASCII collapses selection and updates caret
+    input.insert_text("!")
+    assert_eq(input.text(), "你!界")
+    assert_eq(input.caret_byte_offset(), 4)
+    assert_eq(input.selection_start_byte(), 4)
+    assert_eq(input.selection_end_byte(), 4)
+
+    // Emoji UTF-8: "A😀B🚀C" -> boundaries: 0('A'), 1('😀'), 5('B'), 6('🚀'), 10('C'), 11
+    let emoji = RichInputSurface.create(320.0, 36.0, 96.0, 14.0, PureTextBackend.Deterministic)
+    defer emoji.destroy()
+    emoji.insert_text("A😀B🚀C")
+    assert_eq(emoji.caret_byte_offset(), 11)
+
+    // Reverse mid-emoji selection: 8 -> 6 ('🚀'), 3 -> 1 ('😀')
+    emoji.set_selection_bytes(8, 3)
+    assert_eq(emoji.selection_start_byte(), 1)
+    assert_eq(emoji.selection_end_byte(), 6)
+    assert_eq(emoji.caret_byte_offset(), 1)
+
+    // Replace [1, 6) (5 bytes) with longer Emoji sequence "🌟🎉" (8 bytes)
+    emoji.insert_text("🌟🎉")
+    assert_eq(emoji.text(), "A🌟🎉🚀C")
+    assert_eq(emoji.caret_byte_offset(), 9)
+    assert_eq(emoji.selection_start_byte(), 9)
+    assert_eq(emoji.selection_end_byte(), 9)
+
+    // Collapsed mid-scalar offsets (2 and 4 both inside '🌟' [1, 5)) normalize to 1 without splitting
+    emoji.set_selection_bytes(2, 4)
+    assert_eq(emoji.selection_start_byte(), 1)
+    assert_eq(emoji.selection_end_byte(), 1)
+    assert_eq(emoji.caret_byte_offset(), 1)
+    emoji.insert_text("X")
+    assert_eq(emoji.text(), "AX🌟🎉🚀C")
+    assert_eq(emoji.caret_byte_offset(), 2)
+}
+
+fn test_selection_replacement_chip_boundaries() -> void {
+    let input = RichInputSurface.create(320.0, 36.0, 96.0, 14.0, PureTextBackend.Deterministic)
+    defer input.destroy()
+
+    input.insert_text("abcdefgh")
+    input.set_selection_bytes(2, 2)
+    let cid1 = input.insert_atomic_chip(64, "@c1", "c1", 24.0)
+    input.set_selection_bytes(4, 4)
+    let cid2 = input.insert_atomic_chip(64, "@c2", "c2", 24.0)
+    input.set_selection_bytes(6, 6)
+    let cid3 = input.insert_atomic_chip(64, "@c3", "c3", 24.0)
+    input.set_selection_bytes(8, 8)
+    let cid4 = input.insert_atomic_chip(64, "@c4", "c4", 24.0)
+    assert_eq(input.chip_count(), 4)
+
+    // Reverse selection [2, 6) replaced with shorter "Z" (1 byte < 4 bytes):
+    // chips at 2 (== start) and 4 (in (start, end)) are deleted;
+    // chips at 6 (== end) and 8 (> end) survive in order with shifted offsets 3 and 5.
+    input.set_selection_bytes(6, 2)
+    input.insert_text("Z")
+    assert_eq(input.text(), "abZgh")
+    assert_eq(input.caret_byte_offset(), 3)
+    assert_eq(input.selection_start_byte(), 3)
+    assert_eq(input.selection_end_byte(), 3)
+    assert_eq(input.chip_count(), 2)
+    assert_eq(input.chip_id_at(0), cid3)
+    assert_eq(input.chip_byte_offset_at(0), 3)
+    assert_eq(input.chip_id_at(1), cid4)
+    assert_eq(input.chip_byte_offset_at(1), 5)
+
+    // Add a chip before the next replacement range at offset 1
+    input.set_selection_bytes(1, 1)
+    let cid0 = input.insert_atomic_chip(64, "@c0", "c0", 24.0)
+    assert_eq(input.chip_count(), 3)
+
+    // Forward selection [2, 3) ("Z", 1 byte) replaced with longer "12345" (5 bytes > 1 byte):
+    // cid0 at 1 stays at 1; cid3 at 3 shifts to 7; cid4 at 5 shifts to 9.
+    input.set_selection_bytes(2, 3)
+    input.insert_text("12345")
+    assert_eq(input.text(), "ab12345gh")
+    assert_eq(input.caret_byte_offset(), 7)
+    assert_eq(input.selection_start_byte(), 7)
+    assert_eq(input.selection_end_byte(), 7)
+    assert_eq(input.chip_count(), 3)
+    assert_eq(input.chip_id_at(0), cid0)
+    assert_eq(input.chip_byte_offset_at(0), 1)
+    assert_eq(input.chip_id_at(1), cid3)
+    assert_eq(input.chip_byte_offset_at(1), 7)
+    assert_eq(input.chip_id_at(2), cid4)
+    assert_eq(input.chip_byte_offset_at(2), 9)
+}
+
+fn test_ime_preedit_geometry_cancel_and_commit(world: SurfaceRect, vp: SurfaceRect, theme: SurfaceThemeTokens) -> void {
+    let input = RichInputSurface.create(320.0, 36.0, 96.0, 14.0, PureTextBackend.Deterministic)
+    defer input.destroy()
+
+    input.insert_text("你好世界")
+    input.set_selection_bytes(0, 0)
+    let cid_pre = input.insert_atomic_chip(64, "@pre", "pre", 24.0)
+    input.set_selection_bytes(6, 6)
+    let cid_mid = input.insert_atomic_chip(64, "@mid", "mid", 24.0)
+    input.set_selection_bytes(12, 12)
+    let cid_end = input.insert_atomic_chip(64, "@end", "end", 24.0)
+    assert_eq(input.chip_count(), 3)
+
+    // Reverse-select "世界" [6, 12)
+    input.set_selection_bytes(12, 6)
+    let snap_sel = input.layout_and_paint(world, vp, theme)
+    assert_msg(snap_sel.ime_geometry.selection_rect_count > 0, "base selection reports highlight rects before preedit")
+
+    // Active IME preedit uses display-text coordinates; mid-UTF-8 cursor 4 normalizes to 3 (after '拼')
+    input.set_ime_composition("拼写", 0)
+    let snap_pre0 = input.layout_and_paint(world, vp, theme)
+    input.set_ime_composition("拼写", 4)
+    let snap_pre_mid = input.layout_and_paint(world, vp, theme)
+    input.set_ime_composition("拼写", 6)
+    let snap_pre_end = input.layout_and_paint(world, vp, theme)
+
+    assert_eq(snap_pre_mid.text, "你好世界")
+    assert_eq(snap_pre_mid.ime_preedit, "拼写")
+    assert_eq(snap_pre_mid.chip_count, 3)
+    assert_eq(snap_pre_mid.ime_geometry.selection_rect_count, 0)
+    assert_msg(
+        snap_pre0.ime_geometry.ime_candidate_anchor.x < snap_pre_mid.ime_geometry.ime_candidate_anchor.x,
+        "IME candidate anchor advances in display-text coordinates at normalized mid-preedit cursor",
+    )
+    assert_msg(
+        snap_pre_mid.ime_geometry.ime_candidate_anchor.x < snap_pre_end.ime_geometry.ime_candidate_anchor.x,
+        "IME candidate anchor advances further at end of preedit",
+    )
+
+    // Cancelling IME composition leaves base text, chips, and selection intact and recoverable
+    input.clear_ime_composition()
+    assert_eq(input.text(), "你好世界")
+    assert_eq(input.ime_preedit(), "")
+    assert_eq(input.chip_count(), 3)
+    assert_eq(input.caret_byte_offset(), 6)
+    assert_eq(input.selection_start_byte(), 6)
+    assert_eq(input.selection_end_byte(), 12)
+    let snap_cancel = input.layout_and_paint(world, vp, theme)
+    assert_msg(snap_cancel.ime_geometry.selection_rect_count > 0, "base selection recovers after IME cancel")
+
+    // Empty IME commit clears preedit without modifying base text or selection
+    input.set_ime_composition("zhongwen", 8)
+    input.commit_ime_composition("")
+    assert_eq(input.ime_preedit(), "")
+    assert_eq(input.text(), "你好世界")
+    assert_eq(input.chip_count(), 3)
+    assert_eq(input.selection_start_byte(), 6)
+    assert_eq(input.selection_end_byte(), 12)
+
+    // Non-empty IME commit replaces [6, 12) cleanly without duplicating preedit,
+    // removes cid_mid at 6, keeps cid_pre at 0, and shifts cid_end from 12 to 16.
+    input.set_ime_composition("zhong", 5)
+    input.commit_ime_composition("中文🎉")
+    assert_eq(input.ime_preedit(), "")
+    assert_eq(input.text(), "你好中文🎉")
+    assert_eq(input.caret_byte_offset(), 16)
+    assert_eq(input.selection_start_byte(), 16)
+    assert_eq(input.selection_end_byte(), 16)
+    assert_eq(input.chip_count(), 2)
+    assert_eq(input.chip_id_at(0), cid_pre)
+    assert_eq(input.chip_byte_offset_at(0), 0)
+    assert_eq(input.chip_id_at(1), cid_end)
+    assert_eq(input.chip_byte_offset_at(1), 16)
+    let _ = cid_mid
 }
 
 fn main() -> void {
@@ -56,4 +248,8 @@ fn main() -> void {
     assert_msg(abs_f(snap_multi.clamped_height_px - 96.0) < 0.01, "auto-height clamps at max_height_px=96")
     assert_msg(snap_multi.content_height_px > 96.0, "total content exceeds max_height_px")
     assert_msg(snap_multi.internal_scroll_y > 0.0, "internal vertical scroll activates above max_height_px")
+
+    test_utf8_selection_and_direction()
+    test_selection_replacement_chip_boundaries()
+    test_ime_preedit_geometry_cancel_and_commit(world, vp, theme)
 }

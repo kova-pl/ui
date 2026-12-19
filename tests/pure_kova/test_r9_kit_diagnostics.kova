@@ -1,0 +1,579 @@
+//! R9 PR-01 verification suite for `x.ui.kit.diagnostics` & `x.ui.kit.violation_overlay`:
+//! 1. RFC 8259 JSON string escaping & UTF-8 round-trip (`é`, `⌘`, `日本語`, emoji, `"`, `\`,
+//!    and all 32 ASCII control characters `U+0000`..`U+001F`) across aesthetic audit reports,
+//!    reactive diagnostics reports, and token provenance JSON serialization.
+//! 2. Linearized symbolic audit traversal (`SymbolicBoxIndex`) invariants: sparse node IDs,
+//!    multi-level trees, same-parent interactive sibling gaps (including `parent_id == 0` and
+//!    interleaved non-interactive nodes), missing parents, VisualIsland Canvas parent contracts,
+//!    and multi-CTA prominence overload.
+//! 3. Standalone audit benchmarks for 500, 1000, 2000, and 5000 nodes with separate timings
+//!    for layout solving, audit traversal, and JSON formatting.
+
+package main
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.json.{json_get_string}
+import std.mem.{ArenaMgr, ByteSize}
+import std.task.{monotonic_now_ns}
+import std.text.{byte_at, byte_len}
+import x.ui.{
+    ColorToken, Container, ContainerProps, Edges, Overflow,
+    PrimitiveKind, Role, Row, RowProps, Rx, Style, Text, TextProps, ThemePalette,
+    UiChildren, UiNode, View, ViewProps,
+}
+import x.ui.surfaces.types.{SurfaceRect}
+import x.ui.observe.{
+    ReactiveTelemetryCounters, ReactiveTelemetrySnapshot, SignalTelemetryRecord,
+}
+import x.ui.kit.tokens.{
+    DesignArchetype, resolve_kit_theme,
+}
+import x.ui.kit.diagnostics.{
+    AestheticAuditReport, AestheticCode, AestheticDiagnostic, DiagnosticSeverity,
+    ReactiveDiagnosticFinding, ReactiveDiagnosticsReport, SymbolicBoxNode,
+    audit_symbolic_boxes, format_audit_report_json, format_reactive_diagnostics_json,
+    resolve_symbolic_boxes,
+}
+import x.ui.kit.violation_overlay.{
+    TokenProvenanceEntry, format_token_provenance_json,
+}
+
+fn hex_val(b: i64) -> i64 {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 97 && b <= 102 {
+        return 10 + (b - 97)
+    }
+    if b >= 65 && b <= 70 {
+        return 10 + (b - 65)
+    }
+    return -1
+}
+
+/// Verifies no raw unescaped control character (`0x00..0x1F`) appears anywhere in `json`.
+fn assert_no_raw_control_bytes(json: String) -> void {
+    let n = byte_len(json)
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(json, i)
+        assert_msg(b >= 32, "JSON output must not contain unescaped U+0000..U+001F control bytes")
+        i += 1
+    }
+}
+
+/// Finds `"<key>":` in `json`, decodes the immediately following JSON string value
+/// (supporting `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\u00XX`, and raw UTF-8 bytes),
+/// and returns the decoded string for exact byte-for-byte round-trip verification.
+fn extract_and_unescape_json_string_field(json: String, key: String) -> String {
+    let needle = "\"" + key + "\":\""
+    let hl = byte_len(json)
+    let nl = byte_len(needle)
+    let mut pos: i64 = -1
+    let mut i: i64 = 0
+    while i <= hl - nl {
+        let mut j: i64 = 0
+        let mut ok = true
+        while j < nl {
+            if byte_at(json, i + j) != byte_at(needle, j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            pos = i + nl
+            break
+        }
+        i += 1
+    }
+    assert_msg(pos >= 0, "JSON string field not found")
+
+    let mut out = Bytes.try_with_capacity(128) catch {
+        assert(false)
+        return ""
+    }
+    let mut k: i64 = pos
+    let mut closed = false
+    while k < hl {
+        let b = byte_at(json, k)
+        if b == 34 {
+            closed = true
+            break
+        }
+        if b == 92 {
+            assert_msg(k + 1 < hl, "dangling backslash in JSON string")
+            let esc = byte_at(json, k + 1)
+            if esc == 34 {
+                out.push_byte(34) catch { assert(false) }
+                k += 2
+            } else if esc == 92 {
+                out.push_byte(92) catch { assert(false) }
+                k += 2
+            } else if esc == 47 {
+                out.push_byte(47) catch { assert(false) }
+                k += 2
+            } else if esc == 98 {
+                out.push_byte(8) catch { assert(false) }
+                k += 2
+            } else if esc == 102 {
+                out.push_byte(12) catch { assert(false) }
+                k += 2
+            } else if esc == 110 {
+                out.push_byte(10) catch { assert(false) }
+                k += 2
+            } else if esc == 114 {
+                out.push_byte(13) catch { assert(false) }
+                k += 2
+            } else if esc == 116 {
+                out.push_byte(9) catch { assert(false) }
+                k += 2
+            } else if esc == 117 {
+                assert_msg(k + 5 < hl, "truncated \\uXXXX escape")
+                let d0 = hex_val(byte_at(json, k + 2))
+                let d1 = hex_val(byte_at(json, k + 3))
+                let d2 = hex_val(byte_at(json, k + 4))
+                let d3 = hex_val(byte_at(json, k + 5))
+                assert_msg(d0 == 0 && d1 == 0 && d2 >= 0 && d3 >= 0, "expected \\u00XX control escape")
+                out.push_byte(builtin.lossy_to[u8](d2 * 16 + d3)) catch { assert(false) }
+                k += 6
+            } else {
+                assert_msg(false, "unexpected JSON escape sequence")
+                break
+            }
+        } else {
+            out.push_byte(builtin.lossy_to[u8](b)) catch { assert(false) }
+            k += 1
+        }
+    }
+    assert_msg(closed, "unterminated JSON string")
+    let decoded = out.to_str() catch { "" }
+    out.drop()
+    return decoded
+}
+
+/// Builds a payload containing UTF-8 (`é`, `⌘`, `日本語`, `🚀`), `"`, `\`, and all 32
+/// ASCII control characters (`U+0000` through `U+001F`).
+fn build_full_json_roundtrip_payload() -> String {
+    let mut buf = Bytes.try_with_capacity(128) catch {
+        assert(false)
+        return ""
+    }
+    buf.append_str("café ⌘ 日本語 🚀 \"quoted\" \\slash\\ ") catch { assert(false) }
+    let mut c: i64 = 0
+    while c < 32 {
+        buf.push_byte(builtin.lossy_to[u8](c)) catch { assert(false) }
+        c += 1
+    }
+    buf.append_str(" end") catch { assert(false) }
+    let s = buf.to_str() catch { "" }
+    buf.drop()
+    return s
+}
+
+/// Builds a non-NUL UTF-8 + quote + backslash + control payload for `std.json.json_get_string` interop.
+fn build_std_json_payload() -> String {
+    let mut buf = Bytes.try_with_capacity(96) catch {
+        assert(false)
+        return ""
+    }
+    buf.append_str("é⌘日本語🚀 \"q\" \\b\\ ") catch { assert(false) }
+    let mut c: i64 = 1
+    while c < 32 {
+        buf.push_byte(builtin.lossy_to[u8](c)) catch { assert(false) }
+        c += 1
+    }
+    let s = buf.to_str() catch { "" }
+    buf.drop()
+    return s
+}
+
+fn assert_bytes_equal(actual: String, expected: String) -> void {
+    let al = byte_len(actual)
+    let el = byte_len(expected)
+    assert_eq(al, el)
+    let mut i: i64 = 0
+    while i < al {
+        assert_eq(byte_at(actual, i), byte_at(expected, i))
+        i += 1
+    }
+}
+
+@io
+fn verify_json_encoding_roundtrips() -> void {
+    let payload = build_full_json_roundtrip_payload()
+    let std_payload = build_std_json_payload()
+
+    // 1. AestheticAuditReport JSON round-trip
+    let mut diags = Vec[AestheticDiagnostic].new()
+    diags.push(AestheticDiagnostic {
+        code: AestheticCode.W1301,
+        severity: DiagnosticSeverity.Error,
+        node_id: 42,
+        parent_id: 7,
+        bounds: SurfaceRect { x: 1.5, y: 2.0, w: 120.0, h: 32.5 },
+        measured_value: 28.4,
+        threshold_value: 60.0,
+        message: payload,
+        remediation: std_payload,
+    })
+    let aesthetic_report = AestheticAuditReport {
+        archetype: DesignArchetype.WorkbenchDense,
+        palette: ThemePalette.Light,
+        audited_node_count: 1,
+        error_count: 1,
+        warning_count: 0,
+        boxes: Vec[SymbolicBoxNode].new(),
+        diagnostics: move diags,
+    }
+    let aesthetic_json = format_audit_report_json(move aesthetic_report)
+    assert_no_raw_control_bytes(aesthetic_json)
+    assert_bytes_equal(extract_and_unescape_json_string_field(aesthetic_json, "message"), payload)
+    assert_bytes_equal(extract_and_unescape_json_string_field(aesthetic_json, "remediation"), std_payload)
+
+    // 2. ReactiveDiagnosticsReport JSON round-trip
+    let snap = ReactiveTelemetrySnapshot {
+        epoch: 1,
+        totals: ReactiveTelemetryCounters.zero(),
+        signals: Vec[SignalTelemetryRecord].new(),
+    }
+    let mut findings = Vec[ReactiveDiagnosticFinding].new()
+    findings.push(ReactiveDiagnosticFinding {
+        code: "R1401",
+        severity: DiagnosticSeverity.Error,
+        signal_idx: 9,
+        signal_name: payload,
+        measured_value: 3,
+        threshold_value: 0,
+        message: std_payload,
+    })
+    let reactive_report = ReactiveDiagnosticsReport {
+        snapshot: move snap,
+        findings: move findings,
+        error_count: 1,
+        warning_count: 0,
+    }
+    let reactive_json = format_reactive_diagnostics_json(move reactive_report)
+    assert_no_raw_control_bytes(reactive_json)
+    assert_bytes_equal(extract_and_unescape_json_string_field(reactive_json, "signal_name"), payload)
+    assert_bytes_equal(extract_and_unescape_json_string_field(reactive_json, "message"), std_payload)
+
+    // 3. TokenProvenanceEntry JSON round-trip
+    let mut entries = Vec[TokenProvenanceEntry].new()
+    entries.push(TokenProvenanceEntry {
+        property: std_payload,
+        resolved_value: payload,
+        css_token: "café-⌘-日本語-🚀",
+        is_raw_non_token: true,
+    })
+    let prov_json = format_token_provenance_json(777, move entries)
+    assert_no_raw_control_bytes(prov_json)
+    assert_bytes_equal(extract_and_unescape_json_string_field(prov_json, "property"), std_payload)
+    assert_bytes_equal(extract_and_unescape_json_string_field(prov_json, "resolvedValue"), payload)
+    assert_bytes_equal(extract_and_unescape_json_string_field(prov_json, "cssToken"), "café-⌘-日本語-🚀")
+
+    // Interop check with std.json.json_get_string on a top-level string field
+    let wrapped = "{\"text\":" + "\"" + "café ⌘ 日本語 🚀" + "\"}"
+    let decoded = json_get_string(wrapped, "text") catch { assert(false); return }
+    if let Some(parsed) = decoded {
+        assert_bytes_equal(parsed, "café ⌘ 日本語 🚀")
+    } else {
+        assert_msg(false, "std.json.json_get_string failed on UTF-8 text")
+    }
+}
+
+@io
+fn verify_linear_index_edge_cases() -> void {
+    let theme = resolve_kit_theme(DesignArchetype.WorkbenchDense, ThemePalette.Light)
+    let mut boxes = Vec[SymbolicBoxNode].new()
+
+    // Sparse IDs far above box count (proves no max-ID array allocation):
+    // Root: 100_000_001 (parent 0), radius=12, pad=8 -> concentric inner = 4
+    boxes.push(SymbolicBoxNode {
+        node_id: 100000001,
+        parent_id: 0,
+        kind: PrimitiveKind.View,
+        bounds: SurfaceRect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 },
+        padding: Edges.all(8),
+        radius_px: 12,
+        effective_bg_rgba: 0xffffffff,
+    })
+
+    // Top-level interactive siblings (parent_id == 0) with 1px gap -> W1302 jammed gap on 100000003
+    boxes.push(SymbolicBoxNode {
+        node_id: 100000002,
+        parent_id: 0,
+        kind: PrimitiveKind.View,
+        role: Role.Button,
+        bounds: SurfaceRect { x: 10.0, y: 620.0, w: 40.0, h: 32.0 },
+        is_interactive: true,
+        effective_bg_rgba: 0xffffffff,
+    })
+    boxes.push(SymbolicBoxNode {
+        node_id: 100000003,
+        parent_id: 0,
+        kind: PrimitiveKind.View,
+        role: Role.Button,
+        bounds: SurfaceRect { x: 51.0, y: 620.0, w: 40.0, h: 32.0 },
+        is_interactive: true,
+        effective_bg_rgba: 0xffffffff,
+    })
+
+    // Level 2 card: 200_000_007 (parent 100_000_001), radius=12 -> W1303 concentric pinch
+    // Also acts as VisualIsland contract container (role_description non-empty + Overflow.Hidden)
+    boxes.push(SymbolicBoxNode {
+        node_id: 200000007,
+        parent_id: 100000001,
+        kind: PrimitiveKind.View,
+        role_description: "kit-visual-island:sparkline",
+        bounds: SurfaceRect { x: 8.0, y: 8.0, w: 400.0, h: 300.0 },
+        padding: Edges.all(8),
+        radius_px: 12,
+        overflow: Overflow.Hidden,
+        effective_bg_rgba: 0xffffffff,
+    })
+
+    // Level 3: Canvas inside VisualIsland parent -> must NOT trigger W1306
+    boxes.push(SymbolicBoxNode {
+        node_id: 300000001,
+        parent_id: 200000007,
+        kind: PrimitiveKind.Canvas,
+        role: Role.None,
+        bounds: SurfaceRect { x: 16.0, y: 16.0, w: 120.0, h: 48.0 },
+        effective_bg_rgba: 0xffffffff,
+    })
+
+    // Level 3: Three Primary CTAs under 200_000_007 -> W1305 quota (measured=3.0)
+    // Plus interactive sibling 1 & 2 separated by a non-interactive spacer node, gap=2px -> W1302 jammed gap on 300000003
+    // Interactive sibling 2 & 3 separated by 10px -> no jammed gap on 300000004
+    boxes.push(SymbolicBoxNode {
+        node_id: 300000002,
+        parent_id: 200000007,
+        kind: PrimitiveKind.View,
+        role: Role.Button,
+        bounds: SurfaceRect { x: 16.0, y: 80.0, w: 60.0, h: 32.0 },
+        is_interactive: true,
+        is_primary_cta: true,
+        effective_bg_rgba: 0xffffffff,
+    })
+    boxes.push(SymbolicBoxNode {
+        node_id: 300000099,
+        parent_id: 200000007,
+        kind: PrimitiveKind.View,
+        bounds: SurfaceRect { x: 76.0, y: 80.0, w: 2.0, h: 32.0 },
+        is_interactive: false,
+        effective_bg_rgba: 0xffffffff,
+    })
+    boxes.push(SymbolicBoxNode {
+        node_id: 300000003,
+        parent_id: 200000007,
+        kind: PrimitiveKind.View,
+        role: Role.Button,
+        bounds: SurfaceRect { x: 78.0, y: 80.0, w: 60.0, h: 32.0 },
+        is_interactive: true,
+        is_primary_cta: true,
+        effective_bg_rgba: 0xffffffff,
+    })
+    boxes.push(SymbolicBoxNode {
+        node_id: 300000004,
+        parent_id: 200000007,
+        kind: PrimitiveKind.View,
+        role: Role.Button,
+        bounds: SurfaceRect { x: 148.0, y: 80.0, w: 60.0, h: 32.0 },
+        is_interactive: true,
+        is_primary_cta: true,
+        effective_bg_rgba: 0xffffffff,
+    })
+
+    // Level 3: Heading inversion h2 (16px) -> h3 (22px) under 200_000_007 -> W1305 on 300000006
+    boxes.push(SymbolicBoxNode {
+        node_id: 300000005,
+        parent_id: 200000007,
+        kind: PrimitiveKind.Text,
+        role: Role.Heading,
+        heading_level: 2,
+        bounds: SurfaceRect { x: 16.0, y: 120.0, w: 200.0, h: 24.0 },
+        has_custom_fg_bg: true,
+        fg_rgba: 0x111827ff,
+        effective_bg_rgba: 0xffffffff,
+        font_size_px: 16,
+        text_sample: "Heading Two",
+    })
+    boxes.push(SymbolicBoxNode {
+        node_id: 300000006,
+        parent_id: 200000007,
+        kind: PrimitiveKind.Text,
+        role: Role.Heading,
+        heading_level: 3,
+        bounds: SurfaceRect { x: 16.0, y: 150.0, w: 200.0, h: 30.0 },
+        has_custom_fg_bg: true,
+        fg_rgba: 0x111827ff,
+        effective_bg_rgba: 0xffffffff,
+        font_size_px: 22,
+        text_sample: "Larger Heading Three",
+    })
+
+    // Missing parent (999_999_999 not in boxes):
+    // 1. Radius 12 node with missing parent -> must NOT trigger W1303
+    boxes.push(SymbolicBoxNode {
+        node_id: 400000001,
+        parent_id: 999999999,
+        kind: PrimitiveKind.View,
+        bounds: SurfaceRect { x: 16.0, y: 200.0, w: 100.0, h: 40.0 },
+        radius_px: 12,
+        effective_bg_rgba: 0xffffffff,
+    })
+    // 2. Unlabelled Canvas with missing parent -> MUST trigger W1306
+    boxes.push(SymbolicBoxNode {
+        node_id: 400000002,
+        parent_id: 999999999,
+        kind: PrimitiveKind.Canvas,
+        role: Role.None,
+        bounds: SurfaceRect { x: 16.0, y: 250.0, w: 100.0, h: 40.0 },
+        effective_bg_rgba: 0xffffffff,
+    })
+
+    let report = audit_symbolic_boxes(move boxes, theme)
+    assert_eq(report.error_count, builtin.lossy_to[u32](0))
+    assert_eq(report.count_by_code(AestheticCode.W1302), builtin.lossy_to[u32](2))
+    assert_eq(report.count_by_code(AestheticCode.W1303), builtin.lossy_to[u32](1))
+    assert_eq(report.count_by_code(AestheticCode.W1305), builtin.lossy_to[u32](2))
+    assert_eq(report.count_by_code(AestheticCode.W1306), builtin.lossy_to[u32](1))
+
+    // Verify exact deterministic diagnostic order & key node IDs
+    assert_eq(report.diagnostics.len(), 6)
+    let d0 = report.diagnostics.index_get(0)
+    assert_eq(d0.code.as_str(), "W1302")
+    assert_eq(d0.node_id, builtin.lossy_to[u32](100000003))
+    let d1 = report.diagnostics.index_get(1)
+    assert_eq(d1.code.as_str(), "W1303")
+    assert_eq(d1.node_id, builtin.lossy_to[u32](200000007))
+    let d2 = report.diagnostics.index_get(2)
+    assert_eq(d2.code.as_str(), "W1305")
+    assert_eq(d2.node_id, builtin.lossy_to[u32](300000006))
+    let d3 = report.diagnostics.index_get(3)
+    assert_eq(d3.code.as_str(), "W1305")
+    assert_eq(d3.node_id, builtin.lossy_to[u32](200000007))
+    assert(d3.measured_value > 2.9 && d3.measured_value < 3.1)
+    let d4 = report.diagnostics.index_get(4)
+    assert_eq(d4.code.as_str(), "W1302")
+    assert_eq(d4.node_id, builtin.lossy_to[u32](300000003))
+    let d5 = report.diagnostics.index_get(5)
+    assert_eq(d5.code.as_str(), "W1306")
+    assert_eq(d5.node_id, builtin.lossy_to[u32](400000002))
+
+    report.destroy()
+}
+
+/// Builds a deterministic multi-level `UiNode` tree with exactly `target_nodes` nodes
+/// (1 root + `groups` 5-node cards + remainder leaf nodes).
+@io
+fn build_benchmark_children(target_nodes: i64) -> Vec[UiNode] {
+    let groups: i64 = (target_nodes - 1) / 5
+    let rem: i64 = (target_nodes - 1) - groups * 5
+    let mut children = Vec[UiNode].with_capacity(groups + rem)
+
+    let mut g: i64 = 0
+    while g < groups {
+        let lbl = Text(TextProps {
+            text: Rx[String].const("Row summary item"),
+            color: ColorToken.FgPrimary,
+        })
+        let b1 = Container(ContainerProps {
+            style: Style { width: 48, height: 32, bg: ColorToken.Accent },
+            role: Role.Button,
+            role_description: "kit-cta:primary",
+            children: UiChildren.from_slice([]),
+        })
+        let b2 = Container(ContainerProps {
+            style: Style { width: 48, height: 32, bg: ColorToken.SurfaceCard },
+            role: Role.Button,
+            children: UiChildren.from_slice([]),
+        })
+        let row = Row(RowProps {
+            gap: 8,
+            children: UiChildren.from_slice([b1, b2]),
+        })
+        let card = Container(ContainerProps {
+            style: Style {
+                padding: Edges.all(8),
+                gap: 8,
+                radius: 8,
+                border_width: 1,
+                bg: ColorToken.SurfaceCard,
+                border_color: ColorToken.BorderSubtle,
+            },
+            children: UiChildren.from_slice([lbl, row]),
+        })
+        children.push(card)
+        g += 1
+    }
+
+    let mut r: i64 = 0
+    while r < rem {
+        children.push(View(ViewProps {
+            style: Style { height: 24, radius: 4, bg: ColorToken.SurfaceCard },
+            children: UiChildren.from_slice([]),
+        }))
+        r += 1
+    }
+
+    return move children
+}
+
+@io
+fn run_single_benchmark(target_nodes: i64) -> void {
+    let arena = ArenaMgr.new(ByteSize.b(67108864))
+    defer arena.destroy()
+    with (mem: arena) {
+        let theme = resolve_kit_theme(DesignArchetype.WorkbenchDense, ThemePalette.Light)
+        let children = build_benchmark_children(target_nodes)
+        let root = Container(ContainerProps {
+            style: Style { padding: Edges.all(8), gap: 8, bg: ColorToken.Surface },
+            children: UiChildren.from_slice(children.as_slice()),
+        })
+
+        let t0 = monotonic_now_ns()
+        let boxes = resolve_symbolic_boxes(root, 1280, 900, theme)
+        let t1 = monotonic_now_ns()
+        assert_eq(boxes.len(), target_nodes)
+
+        let report = audit_symbolic_boxes(move boxes, theme)
+        let t2 = monotonic_now_ns()
+        let diag_count = report.diagnostics.len()
+
+        let json_out = format_audit_report_json(move report)
+        let t3 = monotonic_now_ns()
+        let json_bytes = byte_len(json_out)
+        assert(json_bytes > 64)
+
+        let layout_us = (t1 - t0) / 1000
+        let audit_us = (t2 - t1) / 1000
+        let json_us = (t3 - t2) / 1000
+        println(
+            "BENCH_R9_KIT_DIAGNOSTICS nodes=" + fmt_i64(target_nodes) +
+            " layout_us=" + fmt_i64(layout_us) +
+            " audit_us=" + fmt_i64(audit_us) +
+            " json_us=" + fmt_i64(json_us) +
+            " diags=" + fmt_i64(diag_count) +
+            " json_bytes=" + fmt_i64(json_bytes)
+        )
+    }
+}
+
+fn main() -> void {
+    let arena = ArenaMgr.new(ByteSize.b(16777216))
+    with (mem: arena) {
+        verify_json_encoding_roundtrips()
+        verify_linear_index_edge_cases()
+    }
+    arena.destroy()
+
+    run_single_benchmark(500)
+    run_single_benchmark(1000)
+    run_single_benchmark(2000)
+    run_single_benchmark(5000)
+    println("PASS: test_r9_kit_diagnostics (JSON UTF-8/ctrl round-trip + linear index + 500..5000 benchmarks)")
+}
